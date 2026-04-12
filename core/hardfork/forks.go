@@ -1,4 +1,4 @@
-package forks
+package hardfork
 
 import "github.com/tronprotocol/go-tron/core/state"
 
