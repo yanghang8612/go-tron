@@ -1,4 +1,4 @@
-package jsonrpc
+package jsonrpc_test
 
 import (
 	"encoding/json"
@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tronprotocol/go-tron/internal/jsonrpc"
 	"github.com/tronprotocol/go-tron/internal/rpc"
 )
 
@@ -19,7 +20,7 @@ import (
 // that will delete the corresponding arms of api.go's dispatch switch.
 func TestWeb3API_FrameworkParity(t *testing.T) {
 	srv := rpc.NewServer()
-	if err := srv.RegisterName("web3", new(Web3API)); err != nil {
+	if err := srv.RegisterName("web3", new(jsonrpc.Web3API)); err != nil {
 		t.Fatalf("RegisterName: %v", err)
 	}
 	defer srv.Stop()
