@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"hash/maphash"
 	"io"
 	"math"
 	"os"
@@ -100,10 +101,19 @@ func getCDCEntry(p []byte) cdcEntry {
 }
 
 type cdcDictionaryEntry struct {
-	digest  [sha256.Size]byte
-	bytes   []byte
-	entry   cdcEntry
-	ordinal uint32
+	digest      [sha256.Size]byte
+	fingerprint cdcChunkFingerprint
+	bytes       []byte
+	entry       cdcEntry
+	ordinal     uint32
+}
+
+// A fingerprint is only a bounded candidate index, never a content proof.
+// Each key retains at most one live primary-dictionary entry. A collision can
+// cost one full byte comparison before falling back to the original SHA path.
+type cdcChunkFingerprint struct {
+	hash uint64
+	size int
 }
 
 type cdcStreamWriter struct {
@@ -125,6 +135,9 @@ type cdcStreamWriter struct {
 	split                    historychunk.Splitter
 	logical, physical, count uint64 // count excludes retained first chunk
 	dictionary               map[[sha256.Size]byte]*list.Element
+	fingerprints             map[cdcChunkFingerprint]*list.Element
+	fingerprintSeed          maphash.Seed
+	fingerprintForTest       func([]byte) uint64 // nil uses seeded maphash; collision tests only
 	lru                      list.List
 	dictionaryBytes          int
 	closed                   bool
@@ -133,6 +146,7 @@ type cdcStreamWriter struct {
 
 type cdcWriteStats struct {
 	InputBytes, AnchorBytes, ReusedBytes, Anchors, References uint64
+	ReusedDigestChunks, ReusedDigestBytes                     uint64
 	Pipeline                                                  cdcPipelineStats
 }
 
@@ -186,6 +200,8 @@ func (w *cdcStreamWriter) initialize() (err error) {
 	w.first = make([]byte, 0, w.prefixSize)
 	w.chunk = make([]byte, 0, historychunk.MaxSize)
 	w.dictionary = make(map[[sha256.Size]byte]*list.Element)
+	w.fingerprints = make(map[cdcChunkFingerprint]*list.Element)
+	w.fingerprintSeed = maphash.MakeSeed()
 	w.physical = compressedBlockHeaderSize
 	var header [compressedBlockHeaderSize]byte
 	copy(header[:8], compressedBlockMagic)
@@ -310,7 +326,7 @@ func (w *cdcStreamWriter) flushChunkContext(ctx context.Context) error {
 		return w.flushChunkParallel(ctx)
 	}
 	e := cdcEntry{logical: w.logical - uint64(len(w.chunk)), anchor: cdcAnchor}
-	digest := sha256.Sum256(w.chunk)
+	digest, fingerprint := w.chunkDigest()
 	if candidate := w.dictionary[digest]; candidate != nil && bytes.Equal(candidate.Value.(*cdcDictionaryEntry).bytes, w.chunk) {
 		old := candidate.Value.(*cdcDictionaryEntry)
 		e.physical, e.stored, e.anchor = old.entry.physical, old.entry.stored, old.ordinal
@@ -330,7 +346,7 @@ func (w *cdcStreamWriter) flushChunkContext(ctx context.Context) error {
 			return err
 		}
 		w.physical += e.stored
-		w.remember(digest, e, uint32(w.count+1))
+		w.remember(digest, fingerprint, e, uint32(w.count+1))
 		w.stats.Anchors++
 		w.stats.AnchorBytes += uint64(len(w.chunk))
 	}
@@ -358,7 +374,7 @@ func (w *cdcStreamWriter) flushChunkParallel(ctx context.Context) error {
 		return err
 	}
 	e := cdcEntry{logical: w.logical - uint64(len(w.chunk)), anchor: cdcAnchor}
-	digest := sha256.Sum256(w.chunk)
+	digest, fingerprint := w.chunkDigest()
 	item := cdcPendingChunk{entry: e, rawLength: len(w.chunk)}
 	if candidate := w.dictionary[digest]; candidate != nil && bytes.Equal(candidate.Value.(*cdcDictionaryEntry).bytes, w.chunk) {
 		item.anchor = candidate.Value.(*cdcDictionaryEntry)
@@ -367,7 +383,7 @@ func (w *cdcStreamWriter) flushChunkParallel(ctx context.Context) error {
 		w.stats.References++
 		w.stats.ReusedBytes += uint64(len(w.chunk))
 	} else {
-		item.anchor = w.remember(digest, e, uint32(w.count+1))
+		item.anchor = w.remember(digest, fingerprint, e, uint32(w.count+1))
 		job, err := w.pipeline.submit(item.anchor.bytes)
 		if err != nil {
 			return err
@@ -382,9 +398,35 @@ func (w *cdcStreamWriter) flushChunkParallel(ctx context.Context) error {
 	return nil
 }
 
-func (w *cdcStreamWriter) remember(digest [sha256.Size]byte, entry cdcEntry, ordinal uint32) *cdcDictionaryEntry {
+// chunkDigest reuses a SHA only after proving exact equality with an immutable
+// byte slice owned by the current primary dictionary. The primary lookup below
+// still chooses the anchor and updates LRU in exactly the original order. The
+// secondary index never holds pending/retired anchors after dictionary eviction.
+func (w *cdcStreamWriter) chunkDigest() ([sha256.Size]byte, cdcChunkFingerprint) {
+	hash := uint64(0)
+	if w.fingerprintForTest != nil {
+		hash = w.fingerprintForTest(w.chunk)
+	} else {
+		hash = maphash.Bytes(w.fingerprintSeed, w.chunk)
+	}
+	fingerprint := cdcChunkFingerprint{hash: hash, size: len(w.chunk)}
+	if candidate := w.fingerprints[fingerprint]; candidate != nil {
+		old := candidate.Value.(*cdcDictionaryEntry)
+		if w.dictionary[old.digest] == candidate && bytes.Equal(old.bytes, w.chunk) {
+			w.stats.ReusedDigestChunks++
+			w.stats.ReusedDigestBytes += uint64(len(w.chunk))
+			return old.digest, fingerprint
+		}
+	}
+	return sha256.Sum256(w.chunk), fingerprint
+}
+
+func (w *cdcStreamWriter) remember(digest [sha256.Size]byte, fingerprint cdcChunkFingerprint, entry cdcEntry, ordinal uint32) *cdcDictionaryEntry {
 	remove := func(element *list.Element) {
 		old := element.Value.(*cdcDictionaryEntry)
+		if w.fingerprints[old.fingerprint] == element {
+			delete(w.fingerprints, old.fingerprint)
+		}
 		delete(w.dictionary, old.digest)
 		w.dictionaryBytes -= len(old.bytes)
 		w.lru.Remove(element)
@@ -395,8 +437,9 @@ func (w *cdcStreamWriter) remember(digest [sha256.Size]byte, entry cdcEntry, ord
 	for w.dictionaryBytes+len(w.chunk) > cdcDictionaryBytes || w.lru.Len() >= cdcDictionaryEntries {
 		remove(w.lru.Back())
 	}
-	value := &cdcDictionaryEntry{digest: digest, bytes: append([]byte(nil), w.chunk...), entry: entry, ordinal: ordinal}
+	value := &cdcDictionaryEntry{digest: digest, fingerprint: fingerprint, bytes: append([]byte(nil), w.chunk...), entry: entry, ordinal: ordinal}
 	w.dictionary[digest] = w.lru.PushFront(value)
+	w.fingerprints[fingerprint] = w.dictionary[digest]
 	w.dictionaryBytes += len(value.bytes)
 	return value
 }
@@ -434,6 +477,7 @@ func (w *cdcStreamWriter) FinishWithMetadataContext(ctx context.Context, path st
 	}
 	w.stopPipeline() // all tasks joined before the retained first frame/finalization
 	w.dictionary = nil
+	w.fingerprints = nil
 	w.lru.Init()
 	w.dictionaryBytes = 0
 	w.metadata.dst = contextWriter{ctx: ctx, w: w.body}
@@ -556,6 +600,7 @@ func (w *cdcStreamWriter) Abort() {
 	w.enc = nil // shared EncodeAll pool; owned by the process
 	w.first, w.chunk, w.encoded = nil, nil, nil
 	w.dictionary = nil
+	w.fingerprints = nil
 	w.lru.Init()
 	w.bodyWriter, w.tableWriter = nil, nil
 	w.closed = true
