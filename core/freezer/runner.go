@@ -356,6 +356,13 @@ type TransactionIndexCompactor interface {
 	CompactTransactionIndexTail() (bool, error)
 }
 
+const busyTransactionIndexCompactMaxRows = uint64(16_000_000)
+
+type transactionIndexBoundedCompactor interface {
+	HasBoundedTransactionIndexCompaction(maxRows uint64) bool
+	CompactTransactionIndexBoundedContext(ctx context.Context, maxRows uint64) (bool, error)
+}
+
 type transactionIndexContextCompactor interface {
 	CompactTransactionIndexTailContext(context.Context) (bool, error)
 }
@@ -1349,6 +1356,18 @@ func (r *Runner) maintainTransactionIndexOnceContext(ctx context.Context) (bool,
 		}
 	}
 	if coverage >= v2Coverage {
+		if syncActive {
+			if bc, ok := r.freezer.(transactionIndexBoundedCompactor); ok {
+				merged, err := bc.CompactTransactionIndexBoundedContext(ctx, busyTransactionIndexCompactMaxRows)
+				if err != nil {
+					return false, err
+				}
+				if merged {
+					logTransactionIndexDetail(ctx, "Freezer: bounded-merged transaction index pair")
+					return true, nil
+				}
+			}
+		}
 		return false, nil
 	}
 	target := r.transactionIndexMaintenanceEnd(coverage, v2Coverage)

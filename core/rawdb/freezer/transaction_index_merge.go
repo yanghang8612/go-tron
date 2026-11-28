@@ -25,38 +25,58 @@ func CompactTransactionIndexTail(ancientDir string) (TransactionIndexBuildResult
 	return CompactTransactionIndexTailContext(context.Background(), ancientDir)
 }
 
+type transactionIndexMergeOutcome struct {
+	result     TransactionIndexBuildResult
+	mergeAt    int
+	left       transactionIndexManifestRun
+	right      transactionIndexManifestRun
+	mergedDecl transactionIndexManifestRun
+	obsolete   []string
+}
+
 // CompactTransactionIndexTailContext is CompactTransactionIndexTail with
 // cancellation propagated through run verification/build and checked again
 // immediately before manifest publication.
 func CompactTransactionIndexTailContext(ctx context.Context, ancientDir string) (TransactionIndexBuildResult, []string, bool, error) {
-	var zero TransactionIndexBuildResult
+	outcome, merged, err := compactTransactionIndexContext(ctx, ancientDir, 0)
+	if err != nil || !merged {
+		return TransactionIndexBuildResult{}, nil, false, err
+	}
+	return outcome.result, outcome.obsolete, true, nil
+}
+
+// CompactTransactionIndexBoundedContext merges the rightmost eligible adjacent
+// pair whose combined row count does not exceed maxRows (unlimited when 0).
+func CompactTransactionIndexBoundedContext(ctx context.Context, ancientDir string, maxRows uint64) (TransactionIndexBuildResult, []string, bool, error) {
+	outcome, merged, err := compactTransactionIndexContext(ctx, ancientDir, maxRows)
+	if err != nil || !merged {
+		return TransactionIndexBuildResult{}, nil, false, err
+	}
+	return outcome.result, outcome.obsolete, true, nil
+}
+
+func compactTransactionIndexContext(ctx context.Context, ancientDir string, maxRows uint64) (transactionIndexMergeOutcome, bool, error) {
+	var zero transactionIndexMergeOutcome
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return zero, nil, false, err
+		return zero, false, err
 	}
 	base := filepath.Join(ancientDir, transactionIndexDirectoryName)
 	manifest, err := readTransactionIndexManifest(base)
 	if errors.Is(err, os.ErrNotExist) || len(manifest.Runs) < 2 {
-		return zero, nil, false, nil
+		return zero, false, nil
 	}
 	if err != nil {
-		return zero, nil, false, err
+		return zero, false, err
 	}
 	if err := validateTransactionIndexManifestContext(ctx, manifest); err != nil {
-		return zero, nil, false, err
+		return zero, false, err
 	}
-	mergeAt := -1
-	for i := len(manifest.Runs) - 2; i >= 0; i-- {
-		left, right := manifest.Runs[i], manifest.Runs[i+1]
-		if transactionIndexRunsCanMerge(left, right) {
-			mergeAt = i
-			break
-		}
-	}
-	if mergeAt < 0 {
-		return zero, nil, false, nil
+	mergeAt, ok := selectTransactionIndexMergePair(manifest, maxRows)
+	if !ok {
+		return zero, false, nil
 	}
 	leftDecl := manifest.Runs[mergeAt]
 	rightDecl := manifest.Runs[mergeAt+1]
@@ -65,27 +85,49 @@ func CompactTransactionIndexTailContext(ctx context.Context, ancientDir string) 
 	rightPath := filepath.Join(runsDir, rightDecl.File)
 	left, err := OpenTransactionIndexRun(leftPath)
 	if err != nil {
-		return zero, nil, false, fmt.Errorf("open left transaction index run: %w", err)
+		return zero, false, fmt.Errorf("open left transaction index run: %w", err)
 	}
 	defer left.Close()
 	right, err := OpenTransactionIndexRun(rightPath)
 	if err != nil {
-		return zero, nil, false, fmt.Errorf("open right transaction index run: %w", err)
+		return zero, false, fmt.Errorf("open right transaction index run: %w", err)
 	}
 	defer right.Close()
 	if left.EndBlock() != right.StartBlock() {
-		return zero, nil, false, nil
+		return zero, false, nil
 	}
 
 	mergedPath := TransactionIndexRunPath(ancientDir, left.StartBlock(), right.EndBlock())
 	result, err := buildOrRecoverMergedTransactionIndexContext(ctx, mergedPath, left, right)
 	if err != nil {
-		return zero, nil, false, err
+		return zero, false, err
 	}
-	if err := publishTransactionIndexMergeContext(ctx, ancientDir, result, mergeAt, leftDecl, rightDecl); err != nil {
-		return zero, nil, false, err
+	mergedDecl, err := publishTransactionIndexMergeContext(ctx, ancientDir, result, mergeAt, leftDecl, rightDecl)
+	if err != nil {
+		return zero, false, err
 	}
-	return result, []string{leftPath, rightPath}, true, nil
+	return transactionIndexMergeOutcome{
+		result:     result,
+		mergeAt:    mergeAt,
+		left:       leftDecl,
+		right:      rightDecl,
+		mergedDecl: mergedDecl,
+		obsolete:   []string{leftPath, rightPath},
+	}, true, nil
+}
+
+func selectTransactionIndexMergePair(manifest transactionIndexManifest, maxRows uint64) (int, bool) {
+	for i := len(manifest.Runs) - 2; i >= 0; i-- {
+		left, right := manifest.Runs[i], manifest.Runs[i+1]
+		if !transactionIndexRunsCanMerge(left, right) {
+			continue
+		}
+		if maxRows > 0 && (left.Rows > maxRows || right.Rows > maxRows-left.Rows) {
+			continue
+		}
+		return i, true
+	}
+	return -1, false
 }
 
 func transactionIndexRunsCanMerge(left, right transactionIndexManifestRun) bool {
@@ -110,11 +152,29 @@ func buildOrRecoverMergedTransactionIndex(path string, left, right *TransactionI
 	return buildOrRecoverMergedTransactionIndexContext(context.Background(), path, left, right)
 }
 
+func mergedTransactionIndexPrefixBits(left, right *TransactionIndexRun) uint32 {
+	minPrefix := min(left.PrefixBits(), right.PrefixBits())
+	maxPrefix := max(left.PrefixBits(), right.PrefixBits(), transactionIndexDefaultPrefixBits)
+	if maxPrefix > transactionIndexMaxPrefixBits {
+		maxPrefix = transactionIndexMaxPrefixBits
+	}
+	totalRows := left.Rows() + right.Rows()
+	wantedBuckets := ceilDivUint64(totalRows, transactionIndexTargetBucketRows)
+	bits := uint32(0)
+	for buckets := uint64(1); buckets < wantedBuckets && bits < maxPrefix; buckets <<= 1 {
+		bits++
+	}
+	if bits < minPrefix {
+		bits = minPrefix
+	}
+	return bits
+}
+
 func buildOrRecoverMergedTransactionIndexContext(ctx context.Context, path string, left, right *TransactionIndexRun) (TransactionIndexBuildResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	prefixBits := min(left.PrefixBits(), right.PrefixBits())
+	prefixBits := mergedTransactionIndexPrefixBits(left, right)
 	if run, err := OpenTransactionIndexRun(path); err == nil {
 		defer run.Close()
 		if run.StartBlock() != left.StartBlock() || run.EndBlock() != right.EndBlock() ||
@@ -242,32 +302,34 @@ func syntheticTransactionIndexHash(prefix uint32, fingerprint, tie uint64, prefi
 }
 
 func publishTransactionIndexMerge(ancientDir string, result TransactionIndexBuildResult, mergeAt int, left, right transactionIndexManifestRun) error {
-	return publishTransactionIndexMergeContext(context.Background(), ancientDir, result, mergeAt, left, right)
+	_, err := publishTransactionIndexMergeContext(context.Background(), ancientDir, result, mergeAt, left, right)
+	return err
 }
 
-func publishTransactionIndexMergeContext(ctx context.Context, ancientDir string, result TransactionIndexBuildResult, mergeAt int, left, right transactionIndexManifestRun) error {
+func publishTransactionIndexMergeContext(ctx context.Context, ancientDir string, result TransactionIndexBuildResult, mergeAt int, left, right transactionIndexManifestRun) (transactionIndexManifestRun, error) {
+	var zero transactionIndexManifestRun
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return zero, err
 	}
 	base := filepath.Join(ancientDir, transactionIndexDirectoryName)
 	if err := verifyTransactionIndexBuildResultContext(ctx, ancientDir, result); err != nil {
-		return err
+		return zero, err
 	}
 	manifest, err := readTransactionIndexManifest(base)
 	if err != nil {
-		return err
+		return zero, err
 	}
 	if err := validateTransactionIndexManifestContext(ctx, manifest); err != nil {
-		return err
+		return zero, err
 	}
 	if mergeAt < 0 || mergeAt+1 >= len(manifest.Runs) || manifest.Runs[mergeAt] != left || manifest.Runs[mergeAt+1] != right {
-		return errors.New("transaction index merge: manifest pair changed")
+		return zero, errors.New("transaction index merge: manifest pair changed")
 	}
 	if result.StartBlock != left.StartBlock || result.EndBlock != right.EndBlock || result.Rows != left.Rows+right.Rows {
-		return errors.New("transaction index merge: build result does not cover manifest tail")
+		return zero, errors.New("transaction index merge: build result does not cover manifest tail")
 	}
 	merged := transactionIndexManifestRun{
 		File:       filepath.Base(result.Path),
@@ -285,7 +347,10 @@ func publishTransactionIndexMergeContext(ctx context.Context, ancientDir string,
 	runs = append(runs, manifest.Runs[mergeAt+2:]...)
 	manifest.Runs = runs
 	if err := ctx.Err(); err != nil {
-		return err
+		return zero, err
 	}
-	return writeTransactionIndexManifest(base, manifest)
+	if err := writeTransactionIndexManifest(base, manifest); err != nil {
+		return zero, err
+	}
+	return merged, nil
 }

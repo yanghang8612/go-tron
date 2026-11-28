@@ -105,7 +105,7 @@ func TestTransactionIndexRunRoundTrip(t *testing.T) {
 		}
 	}
 	missing := entries[100].Hash
-	missing[9] ^= 0x80
+	missing[7] ^= 0x01
 	locations, err := run.Candidates(missing)
 	if err != nil {
 		t.Fatal(err)
@@ -163,7 +163,7 @@ func TestTransactionIndexRunDetectsBucketCorruption(t *testing.T) {
 		t.Fatal(err)
 	}
 	prefix, _ := transactionIndexPrefixFingerprint(entry.Hash, run.prefixBits)
-	offset := run.directory[prefix] + transactionIndexBucketHeaderSize
+	offset := run.bucketOffset(prefix) + run.bucketHeaderSize()
 	if err := run.Close(); err != nil {
 		t.Fatal(err)
 	}
