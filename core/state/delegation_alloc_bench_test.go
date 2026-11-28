@@ -6,6 +6,7 @@ import (
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/rawdb"
 )
 
 // Every iteration reads the same rooted input. The million-entry row exceeds
@@ -58,5 +59,26 @@ func BenchmarkDelegationPagedLoadMutation(b *testing.B) {
 				})
 			}
 		})
+	}
+}
+
+func BenchmarkReadDelegatedResourceV2(b *testing.B) {
+	s := newTestStateDB(b)
+	from := testAddr(0x91)
+	to := testAddr(0x92)
+	if err := s.WriteDelegatedResourceV2(from, to, true, &rawdb.DelegatedResource{
+		From:                    from,
+		To:                      to,
+		FrozenBalanceForEnergy:  1_000_000,
+		ExpireTimeForEnergy:     123456,
+	}); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if got := s.ReadDelegatedResourceV2(from, to, true); got == nil {
+			b.Fatal("expected delegated resource")
+		}
 	}
 }

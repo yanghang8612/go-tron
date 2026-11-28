@@ -131,8 +131,18 @@ func TestLoadedAccountProtoReusedThenBoundedAtCommit(t *testing.T) {
 	if obj.accountProtoLoaded || obj.accountProto != nil {
 		t.Fatal("account mutation did not consume/invalidate the loaded proto")
 	}
-	change, ok := mutated.journal.entries[len(mutated.journal.entries)-1].(accountChange)
-	if !ok || !bytes.Equal(change.prev, envelope.AccountProto) {
+	var change accountChange
+	switch entry := mutated.journal.entries[len(mutated.journal.entries)-1].(type) {
+	case accountChange:
+		change = entry
+	case *accountChange:
+		if entry != nil {
+			change = *entry
+		}
+	default:
+		t.Fatalf("journal entry type = %T, want accountChange", mutated.journal.entries[len(mutated.journal.entries)-1])
+	}
+	if !bytes.Equal(change.prev, envelope.AccountProto) {
 		t.Fatalf("journal pre-image = %x, want durable proto %x", change.prev, envelope.AccountProto)
 	}
 	if !change.prevProtoLoaded {

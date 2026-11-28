@@ -44,7 +44,7 @@ func mlDsaSigner(t *testing.T, message []byte) ([]byte, []byte, tcommon.Address)
 // ValidateTxEnvelope. A live DynamicProperties is wired so the default
 // `active_default_operations` bitmap (matching java-tron mainnet) flows
 // through to MakeDefaultActivePermission.
-func newValidatorState(t *testing.T) (*state.StateDB, *state.DynamicProperties) {
+func newValidatorState(t testing.TB) (*state.StateDB, *state.DynamicProperties) {
 	t.Helper()
 	diskdb := ethrawdb.NewMemoryDatabase()
 	sdb := state.NewDatabase(diskdb)
@@ -771,5 +771,22 @@ func TestValidateTxEnvelope_AccountPermissionUpdate_ActivePermissionAllowed(t *t
 
 	if err := ValidateTxEnvelope(tx, statedb, true); err != nil {
 		t.Fatalf("expected active permission to authorize AccountPermissionUpdateContract, got %v", err)
+	}
+}
+
+func BenchmarkValidateTxEnvelope(b *testing.B) {
+	statedb, dp := newValidatorState(b)
+	ownerKey, owner := keyAndAddr(b)
+	_, recipient := keyAndAddr(b)
+	statedb.CreateAccount(owner, corepb.AccountType_Normal)
+	statedb.ApplyDefaultAccountPermissions(owner, dp)
+
+	tx := buildTransferTx(b, owner, recipient, 100, 0, ownerKey)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := ValidateTxEnvelope(tx, statedb, true, dp); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

@@ -123,13 +123,11 @@ func (s *StateDB) ReadDelegatedResourceLegacyStrict(from, to tcommon.Address) (*
 }
 
 func (s *StateDB) ReadDelegatedResourceV2(from, to tcommon.Address, locked bool) *rawdb.DelegatedResource {
-	var keyBuf [64]byte
-	return s.readDelegatedResourceByKey(rawdb.AppendDelegatedResourceV2StateKey(keyBuf[:0], from, to, locked))
+	return s.readDelegatedResourceByKey(rawdb.AppendDelegatedResourceV2StateKey(s.delegKeyScratch[:0], from, to, locked))
 }
 
 func (s *StateDB) ReadDelegatedResourceV2Strict(from, to tcommon.Address, locked bool) (*rawdb.DelegatedResource, bool, error) {
-	var keyBuf [64]byte
-	return s.readDelegatedResourceByKeyStrict(rawdb.AppendDelegatedResourceV2StateKey(keyBuf[:0], from, to, locked), fmt.Sprintf("delegated resource v2 locked=%v", locked))
+	return s.readDelegatedResourceByKeyStrict(rawdb.AppendDelegatedResourceV2StateKey(s.delegKeyScratch[:0], from, to, locked), fmt.Sprintf("delegated resource v2 locked=%v", locked))
 }
 
 func (s *StateDB) readDelegatedResourceByKey(key []byte) *rawdb.DelegatedResource {
@@ -166,8 +164,7 @@ func (s *StateDB) WriteDelegatedResourceLegacy(from, to tcommon.Address, dr *raw
 }
 
 func (s *StateDB) WriteDelegatedResourceV2(from, to tcommon.Address, locked bool, dr *rawdb.DelegatedResource) error {
-	var keyBuf [64]byte
-	return s.writeDelegatedResourceByKey(rawdb.AppendDelegatedResourceV2StateKey(keyBuf[:0], from, to, locked), dr)
+	return s.writeDelegatedResourceByKey(rawdb.AppendDelegatedResourceV2StateKey(s.delegKeyScratch[:0], from, to, locked), dr)
 }
 
 func (s *StateDB) writeDelegatedResourceByKey(key []byte, dr *rawdb.DelegatedResource) error {
@@ -179,8 +176,7 @@ func (s *StateDB) DeleteDelegatedResourceLegacy(from, to tcommon.Address) error 
 }
 
 func (s *StateDB) DeleteDelegatedResourceV2(from, to tcommon.Address, locked bool) error {
-	var keyBuf [64]byte
-	return s.deleteSystemDelegation(rawdb.AppendDelegatedResourceV2StateKey(keyBuf[:0], from, to, locked))
+	return s.deleteSystemDelegation(rawdb.AppendDelegatedResourceV2StateKey(s.delegKeyScratch[:0], from, to, locked))
 }
 
 func (s *StateDB) UnlockExpiredDelegatedResource(from, to tcommon.Address, now int64) error {
@@ -412,8 +408,7 @@ func (s *StateDB) WriteDrAccountIndexDelegate(v2 bool, from, to []byte, timestam
 	if err != nil {
 		return fmt.Errorf("dr account index: marshal from: %w", err)
 	}
-	var keyBuf [64]byte
-	if err := s.writeSystemDelegation(rawdb.AppendDrAccountIndexStateKey(keyBuf[:0], fromDir, from, to), fromPayload); err != nil {
+	if err := s.writeSystemDelegation(rawdb.AppendDrAccountIndexStateKey(s.delegKeyScratch[:0], fromDir, from, to), fromPayload); err != nil {
 		return err
 	}
 
@@ -424,7 +419,7 @@ func (s *StateDB) WriteDrAccountIndexDelegate(v2 bool, from, to []byte, timestam
 	if err != nil {
 		return fmt.Errorf("dr account index: marshal to: %w", err)
 	}
-	return s.writeSystemDelegation(rawdb.AppendDrAccountIndexStateKey(keyBuf[:0], toDir, to, from), toPayload)
+	return s.writeSystemDelegation(rawdb.AppendDrAccountIndexStateKey(s.delegKeyScratch[:0], toDir, to, from), toPayload)
 }
 
 func (s *StateDB) WriteDrAccountIndexUnDelegate(v2 bool, from, to []byte) error {
@@ -435,16 +430,14 @@ func (s *StateDB) WriteDrAccountIndexUnDelegate(v2 bool, from, to []byte) error 
 	if v2 {
 		fromDir, toDir = rawdb.DrAccIdxV2From, rawdb.DrAccIdxV2To
 	}
-	var keyBuf [64]byte
-	if err := s.deleteSystemDelegation(rawdb.AppendDrAccountIndexStateKey(keyBuf[:0], fromDir, from, to)); err != nil {
+	if err := s.deleteSystemDelegation(rawdb.AppendDrAccountIndexStateKey(s.delegKeyScratch[:0], fromDir, from, to)); err != nil {
 		return err
 	}
-	return s.deleteSystemDelegation(rawdb.AppendDrAccountIndexStateKey(keyBuf[:0], toDir, to, from))
+	return s.deleteSystemDelegation(rawdb.AppendDrAccountIndexStateKey(s.delegKeyScratch[:0], toDir, to, from))
 }
 
 func (s *StateDB) ReadDrAccountIndexEntry(dir rawdb.DrAccIdxDirection, anchor, counterparty []byte) *corepb.DelegatedResourceAccountIndex {
-	var keyBuf [64]byte
-	data, ok := s.readSystemDelegationForDecoding(rawdb.AppendDrAccountIndexStateKey(keyBuf[:0], dir, anchor, counterparty))
+	data, ok := s.readSystemDelegationForDecoding(rawdb.AppendDrAccountIndexStateKey(s.delegKeyScratch[:0], dir, anchor, counterparty))
 	if !ok {
 		return nil
 	}
@@ -461,8 +454,7 @@ func (s *StateDB) ReadDrAccountIndexEntry(dir rawdb.DrAccIdxDirection, anchor, c
 }
 
 func (s *StateDB) ReadDrAccountIndexEntryStrict(dir rawdb.DrAccIdxDirection, anchor, counterparty []byte) (*corepb.DelegatedResourceAccountIndex, bool, error) {
-	var keyBuf [64]byte
-	return s.readDrAccountIndexByKeyStrict(rawdb.AppendDrAccountIndexStateKey(keyBuf[:0], dir, anchor, counterparty), fmt.Sprintf("dr account index entry dir=%d", dir))
+	return s.readDrAccountIndexByKeyStrict(rawdb.AppendDrAccountIndexStateKey(s.delegKeyScratch[:0], dir, anchor, counterparty), fmt.Sprintf("dr account index entry dir=%d", dir))
 }
 
 func (s *StateDB) readDrAccountIndexByKeyStrict(key []byte, context string) (*corepb.DelegatedResourceAccountIndex, bool, error) {
