@@ -31,6 +31,29 @@ type accountChange struct {
 	prevSelfDestruct bool
 }
 
+var accountChangePool = sync.Pool{
+	New: func() any { return new(accountChange) },
+}
+
+func acquireAccountChange(addr tcommon.Address, prev, prevLatest []byte, prevProtoLoaded, prevDeleted, prevCreated, prevSelfDestruct bool) *accountChange {
+	e := accountChangePool.Get().(*accountChange)
+	*e = accountChange{
+		address:          addr,
+		prev:             prev,
+		prevLatest:       prevLatest,
+		prevProtoLoaded:  prevProtoLoaded,
+		prevDeleted:      prevDeleted,
+		prevCreated:      prevCreated,
+		prevSelfDestruct: prevSelfDestruct,
+	}
+	return e
+}
+
+func (e *accountChange) release() {
+	*e = accountChange{}
+	accountChangePool.Put(e)
+}
+
 // accountScalarChange is the compact history-disabled pre-image for the hot
 // Account fields changed by balance and resource accounting. These fields are
 // deliberately captured as one group: the first scalar write in a snapshot
@@ -462,6 +485,8 @@ func journalEntryTouchesShielded(entry journalChange) bool {
 		return e.address == tcommon.SystemAccountAddress
 	case accountChange:
 		return e.address == tcommon.SystemAccountAddress
+	case *accountChange:
+		return e != nil && e.address == tcommon.SystemAccountAddress
 	case selfDestructChange:
 		return e.address == tcommon.SystemAccountAddress
 	}

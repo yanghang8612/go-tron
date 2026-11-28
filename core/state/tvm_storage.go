@@ -123,7 +123,8 @@ func (v *TVMStorage) Read(s *StateDB, addr tcommon.Address, slot tcommon.Hash) (
 			return tcommon.Hash{}, false, true, nil
 		}
 	}
-	raw, found, err = s.getAccountKVForDecoding(addr, kvdomains.ContractStorage, legacy[:])
+	s.storageRowKeyScratch = legacy
+	raw, found, err = s.getAccountKVForDecoding(addr, kvdomains.ContractStorage, s.storageRowKeyScratch[:])
 	if err != nil {
 		return tcommon.Hash{}, false, false, err
 	}
@@ -163,11 +164,13 @@ func (v *TVMStorage) Write(s *StateDB, addr tcommon.Address, slot, value tcommon
 }
 
 func writeOptimizedStorage(s *StateDB, addr tcommon.Address, key []byte, legacy, value tcommon.Hash, preserveLegacy bool) error {
-	if err := s.SetAccountKV(addr, kvdomains.ContractStorage, key, value[:]); err != nil {
+	s.storageRowValScratch = value
+	if err := s.SetAccountKV(addr, kvdomains.ContractStorage, key, s.storageRowValScratch[:]); err != nil {
 		return err
 	}
 	if !preserveLegacy {
-		return s.DeleteAccountKV(addr, kvdomains.ContractStorage, legacy[:])
+		s.storageRowKeyScratch = legacy
+		return s.DeleteAccountKV(addr, kvdomains.ContractStorage, s.storageRowKeyScratch[:])
 	}
 	return nil
 }
@@ -187,7 +190,8 @@ func (s *StateDB) ReadLegacyTVMStorageRow(addr tcommon.Address, slot, key tcommo
 	if obj == nil || obj.deleted {
 		return tcommon.Hash{}, nil, false, false, false, nil
 	}
-	if _, physical := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, key[:]); !physical {
+	s.storageRowKeyScratch = key
+	if _, physical := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, s.storageRowKeyScratch[:]); !physical {
 		if _, dirty := obj.dirtyStorage[slot]; dirty {
 			s.recordStorageRead(addr, slot)
 			row := obj.storage[slot]
@@ -195,7 +199,7 @@ func (s *StateDB) ReadLegacyTVMStorageRow(addr tcommon.Address, slot, key tcommo
 			return row.value, nil, false, false, row.exists, nil
 		}
 	}
-	raw, exists, err := s.getAccountKVForDecodingFromObject(obj, addr, kvdomains.ContractStorage, key[:])
+	raw, exists, err := s.getAccountKVForDecodingFromObject(obj, addr, kvdomains.ContractStorage, s.storageRowKeyScratch[:])
 	if err != nil || !exists {
 		return tcommon.Hash{}, nil, false, false, exists, err
 	}
@@ -215,15 +219,17 @@ func (s *StateDB) WriteLegacyTVMStorageRow(addr tcommon.Address, key, value tcom
 	if err := s.Error(); err != nil {
 		return err
 	}
+	s.storageRowKeyScratch = key
 	if value == (tcommon.Hash{}) {
-		return s.DeleteAccountKV(addr, kvdomains.ContractStorage, key[:])
+		return s.DeleteAccountKV(addr, kvdomains.ContractStorage, s.storageRowKeyScratch[:])
 	}
+	s.storageRowValScratch = value
 	if before != nil {
-		err := s.setAccountKVWithPrev(addr, kvdomains.ContractStorage, key[:], value[:], true, before, true, true)
+		err := s.setAccountKVWithPrev(addr, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, before, true, true)
 		if err != nil {
 			return s.recordStateError("write legacy TVM row", err)
 		}
 		return nil
 	}
-	return s.SetAccountKV(addr, kvdomains.ContractStorage, key[:], value[:])
+	return s.SetAccountKV(addr, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:])
 }

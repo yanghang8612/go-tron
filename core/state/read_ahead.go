@@ -387,11 +387,16 @@ func (p *StateReadAhead) ObserveContractSlots(contract tcommon.Address, generati
 	}
 }
 
+func (p *StateReadAhead) blockAlreadyPassed(blockNumber uint64) bool {
+	applying := p.applyingBlock.Load()
+	return applying > 0 && blockNumber < applying
+}
+
 func (p *StateReadAhead) worker() {
 	defer p.workersWG.Done()
 	for job := range p.work {
 		p.releaseBytes(job.bytes)
-		if job.epoch != p.epoch.Load() {
+		if job.epoch != p.epoch.Load() || p.blockAlreadyPassed(job.block.Number()) {
 			p.stale.Add(1)
 			stateReadAheadStaleCounter.Inc(1)
 			p.pendingWG.Done()
@@ -492,7 +497,7 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 	var metaIDs map[int]tcommon.Address
 	stale := errors.New("state read-ahead epoch changed")
 	err := accounts.Execute(p.db, func(id int, encoded []byte, ok bool, err error) error {
-		if job.epoch != p.epoch.Load() {
+		if job.epoch != p.epoch.Load() || p.blockAlreadyPassed(job.block.Number()) {
 			return stale
 		}
 		p.recordRow(ok, err)
@@ -566,6 +571,7 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 	}
 	if sysGen, ok := generations[tcommon.SystemAccountAddress]; ok && len(delegations) > 0 {
 		seenDelegations := make(map[[tcommon.AddressLength * 2]byte]struct{}, len(delegations))
+		var delegKeyBuf [64]byte
 		for _, d := range delegations {
 			var pair [tcommon.AddressLength * 2]byte
 			copy(pair[:tcommon.AddressLength], d.owner[:])
@@ -574,10 +580,10 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 				continue
 			}
 			seenDelegations[pair] = struct{}{}
-			rows.AddKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDelegation, rawdb.DelegatedResourceV2StateKey(d.owner, d.receiver, false))
-			rows.AddKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDelegation, rawdb.DelegatedResourceV2StateKey(d.owner, d.receiver, true))
-			rows.AddKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDelegation, rawdb.DrAccountIndexStateKey(rawdb.DrAccIdxV2From, d.owner[:], d.receiver[:]))
-			rows.AddKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDelegation, rawdb.DrAccountIndexStateKey(rawdb.DrAccIdxV2To, d.receiver[:], d.owner[:]))
+			rows.AddKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDelegation, rawdb.AppendDelegatedResourceV2StateKey(delegKeyBuf[:0], d.owner, d.receiver, false))
+			rows.AddKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDelegation, rawdb.AppendDelegatedResourceV2StateKey(delegKeyBuf[:0], d.owner, d.receiver, true))
+			rows.AddKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDelegation, rawdb.AppendDrAccountIndexStateKey(delegKeyBuf[:0], rawdb.DrAccIdxV2From, d.owner[:], d.receiver[:]))
+			rows.AddKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDelegation, rawdb.AppendDrAccountIndexStateKey(delegKeyBuf[:0], rawdb.DrAccIdxV2To, d.receiver[:], d.owner[:]))
 		}
 	}
 	if sysGen, ok := generations[tcommon.SystemAccountAddress]; ok && len(rewardOwners) > 0 {
@@ -707,10 +713,37 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 		p.assetPlanFullRows.Add(planFullRows)
 		stateReadAheadAssetPlanFullCounter.Inc(int64(planFullRows))
 	}
-	var storagePlanned, storageCapped uint64
-	var storageRowIDs map[int]struct{}
-	if len(storageTriggers) > 0 && p.slotLearner != nil && p.layoutCache != nil {
+	err = rows.Execute(p.db, func(id int, value []byte, present bool, err error) error {
+		if job.epoch != p.epoch.Load() || p.blockAlreadyPassed(job.block.Number()) {
+			return stale
+		}
+		p.recordRow(present, err)
+		if err == nil && present {
+			if addr, isMeta := metaIDs[id]; isMeta {
+				if gen, hasGen := generations[addr]; hasGen {
+					p.layoutCache.setEncoded(addr, gen, value)
+				}
+			}
+		}
+		return nil
+	})
+	if errors.Is(err, stale) {
+		return false
+	}
+	if err != nil {
+		p.recordError()
+	}
+
+	// Stage 2B executes speculative TRC20 storage prefetches only after all
+	// deterministic account/permission/resource/asset rows are already warm, and
+	// sheds storage work once canonical execution catches up within one block so
+	// speculative storage reads never starve foreground permission/resource I/O.
+	applying := p.applyingBlock.Load()
+	if len(storageTriggers) > 0 && p.slotLearner != nil && p.layoutCache != nil && (applying == 0 || job.block.Number() > applying+1) {
 		useOptimized := p.useOptimizedStorage != nil && p.useOptimizedStorage()
+		storageRows := rawdb.NewStatePrefetchPlan(maxStoragePrefetchRows)
+		var storagePlanned, storageCapped uint64
+		nextStorageID := 0
 		var predicted [16]tcommon.Hash
 		var optKeyBuf [OptimizedStorageRowKeyLength]byte
 		for _, trig := range storageTriggers {
@@ -733,14 +766,9 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 					continue
 				}
 				legacyKey := storageRowKeyWithLayout(slot, layout.prefix, layout.hashSlot)
-				if id := rows.AddKV(trig.contract, gen, kvdomains.ContractStorage, legacyKey[:]); id >= 0 {
-					if storageRowIDs == nil {
-						storageRowIDs = make(map[int]struct{}, len(slots)*2)
-					}
-					if _, exists := storageRowIDs[id]; !exists {
-						storageRowIDs[id] = struct{}{}
-						storagePlanned++
-					}
+				if id := storageRows.AddKV(trig.contract, gen, kvdomains.ContractStorage, legacyKey[:]); id == nextStorageID {
+					nextStorageID++
+					storagePlanned++
 				}
 				if useOptimized {
 					if storagePlanned >= maxStoragePrefetchRows {
@@ -748,62 +776,56 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 						continue
 					}
 					optKey := appendOptimizedStorageRowKeyWithAddrHash(optKeyBuf[:0], layout.addrHash, slot)
-					if id := rows.AddKV(trig.contract, gen, kvdomains.ContractStorage, optKey); id >= 0 {
-						if storageRowIDs == nil {
-							storageRowIDs = make(map[int]struct{}, len(slots)*2)
-						}
-						if _, exists := storageRowIDs[id]; !exists {
-							storageRowIDs[id] = struct{}{}
-							storagePlanned++
-						}
+					if id := storageRows.AddKV(trig.contract, gen, kvdomains.ContractStorage, optKey); id == nextStorageID {
+						nextStorageID++
+						storagePlanned++
 					}
 				}
 			}
 		}
-	}
-	if storagePlanned > 0 {
-		p.storageRows.Add(storagePlanned)
-		stateReadAheadStorageRowsCounter.Inc(int64(storagePlanned))
-	}
-	if storageCapped > 0 {
-		p.storageCappedAttempts.Add(storageCapped)
-		stateReadAheadStorageCappedCounter.Inc(int64(storageCapped))
-	}
-	var storagePresent, storageMissing uint64
-	err = rows.Execute(p.db, func(id int, value []byte, present bool, err error) error {
-		if job.epoch != p.epoch.Load() {
-			return stale
+		if storagePlanned > 0 {
+			p.storageRows.Add(storagePlanned)
+			stateReadAheadStorageRowsCounter.Inc(int64(storagePlanned))
 		}
-		p.recordRow(present, err)
-		if err == nil && present {
-			if addr, isMeta := metaIDs[id]; isMeta {
-				if gen, hasGen := generations[addr]; hasGen {
-					p.layoutCache.setEncoded(addr, gen, value)
+		if storageCapped > 0 {
+			p.storageCappedAttempts.Add(storageCapped)
+			stateReadAheadStorageCappedCounter.Inc(int64(storageCapped))
+		}
+		if storagePlanned > 0 {
+			var storagePresent, storageMissing uint64
+			errStorageBehind := errors.New("state read-ahead storage behind apply")
+			err = storageRows.Execute(p.db, func(_ int, _ []byte, present bool, err error) error {
+				if job.epoch != p.epoch.Load() {
+					return stale
 				}
+				if curApplying := p.applyingBlock.Load(); curApplying > 0 && job.block.Number() <= curApplying {
+					return errStorageBehind
+				}
+				p.recordRow(present, err)
+				if err == nil {
+					if present {
+						storagePresent++
+					} else {
+						storageMissing++
+					}
+				}
+				return nil
+			})
+			if storagePresent > 0 {
+				p.storagePresent.Add(storagePresent)
+				stateReadAheadStoragePresentCounter.Inc(int64(storagePresent))
+			}
+			if storageMissing > 0 {
+				p.storageMissing.Add(storageMissing)
+				stateReadAheadStorageMissingCounter.Inc(int64(storageMissing))
+			}
+			if errors.Is(err, stale) {
+				return false
+			}
+			if err != nil && !errors.Is(err, errStorageBehind) {
+				p.recordError()
 			}
 		}
-		if _, isStorage := storageRowIDs[id]; isStorage && err == nil {
-			if present {
-				storagePresent++
-			} else {
-				storageMissing++
-			}
-		}
-		return nil
-	})
-	if storagePresent > 0 {
-		p.storagePresent.Add(storagePresent)
-		stateReadAheadStoragePresentCounter.Inc(int64(storagePresent))
-	}
-	if storageMissing > 0 {
-		p.storageMissing.Add(storageMissing)
-		stateReadAheadStorageMissingCounter.Inc(int64(storageMissing))
-	}
-	if errors.Is(err, stale) {
-		return false
-	}
-	if err != nil {
-		p.recordError()
 	}
 	return job.epoch == p.epoch.Load()
 }

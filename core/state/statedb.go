@@ -110,6 +110,12 @@ type StateDB struct {
 	// accept arbitrary address slices; append grows beyond this scratch when
 	// necessary without changing key bytes.
 	delegRewardKeyScratch [64]byte
+	// Physical TVM legacy storage keys/values and V2 delegation/index keys are
+	// borrowed synchronously across interface calls; keeping them on StateDB
+	// prevents stack arrays from escaping to the heap.
+	storageRowKeyScratch [tcommon.HashLength]byte
+	storageRowValScratch [tcommon.HashLength]byte
+	delegKeyScratch      [64]byte
 
 	// lastStateObject is a single-entry lookup cache for the account map. TVM
 	// execution commonly performs long runs of SLOAD/SSTORE and account queries
@@ -232,6 +238,9 @@ type StateDB struct {
 	// reference: slices transferred to blockbuffer retain their backing arrays.
 	// Failed commits deliberately keep the arena intact with the dirty entries.
 	kvEntryArena kvEntryArena
+	// journalLatestArena slabs account-latest pre-images recorded for temporal
+	// history capture across a block, reset alongside the journal at commit.
+	journalLatestArena kvEntryArena
 
 	journal   *journal
 	snapshots []int // journal length at each snapshot
@@ -4730,13 +4739,16 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	defer func() { accountKVLatestWriter.commitment = nil }()
 	accountKVLatestWriter.commitBlock = opts.BlockNumber
 	accountKVLatestWriter.deepAsync = opts.DeepAsync
+	var beforeArena kvEntryArena
 	for _, plan := range plans {
 		if plan.kvPlan != nil {
 			for _, item := range plan.kvPlan.items {
 				if item.entry.prevLoaded {
 					var before []byte
 					if item.entry.prevExists {
-						before = rawdb.EncodeStateKVLatestValue(item.entry.prev)
+						buf := beforeArena.alloc(rawdb.StateKVLatestValueSize(item.entry.prev))
+						before = rawdb.AppendStateKVLatestValue(buf[:0], item.entry.prev)
+						before = before[:len(before):len(before)]
 					}
 					commitmentState.recordKVLatestBefore(plan.addr, plan.obj.accountKVGeneration, item.domain, item.logicalKey, before, item.entry.prevExists, true, true)
 				}
@@ -5356,9 +5368,17 @@ func (s *StateDB) journalAccountPreimage(addr tcommon.Address, obj *stateObject)
 	}
 	if boundary, ok := s.accountJournalBoundary(); ok {
 		if pos, exists := s.accountJournalPos[addr]; exists && pos >= boundary && pos < s.journal.length() {
-			if change, valid := s.journal.entries[pos].(accountChange); valid && change.address == addr {
-				obj.invalidateAccountProto()
-				return
+			switch change := s.journal.entries[pos].(type) {
+			case accountChange:
+				if change.address == addr {
+					obj.invalidateAccountProto()
+					return
+				}
+			case *accountChange:
+				if change != nil && change.address == addr {
+					obj.invalidateAccountProto()
+					return
+				}
 			}
 		}
 	}
@@ -5370,23 +5390,23 @@ func (s *StateDB) journalAccountPreimage(addr tcommon.Address, obj *stateObject)
 		var err error
 		prev, err = obj.deterministicAccountProto()
 		if err == nil && !obj.deleted && !obj.selfDestructed {
-			latest, err := encodeAccountLatestObjectFromProto(obj, prev, true)
-			if err == nil {
-				prevLatest = latest
-			}
+			size := stateAccountV5EncodedSize(prev, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
+			buf := s.journalLatestArena.alloc(size)
+			prevLatest = appendStateAccountV2Fields(buf[:0], StateAccountVersion, prev, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
+			prevLatest = prevLatest[:len(prevLatest):len(prevLatest)]
 		}
 		obj.invalidateAccountProto()
 	}
 	pos := s.journal.length()
-	s.journal.append(accountChange{
-		address:          addr,
-		prev:             prev,
-		prevLatest:       prevLatest,
-		prevProtoLoaded:  prevProtoLoaded,
-		prevDeleted:      obj != nil && obj.deleted,
-		prevCreated:      obj != nil && obj.created,
-		prevSelfDestruct: obj != nil && obj.selfDestructed,
-	})
+	s.journal.append(acquireAccountChange(
+		addr,
+		prev,
+		prevLatest,
+		prevProtoLoaded,
+		obj != nil && obj.deleted,
+		obj != nil && obj.created,
+		obj != nil && obj.selfDestructed,
+	))
 	if len(s.snapshots) > 0 {
 		if s.accountJournalPos == nil {
 			s.accountJournalPos = make(map[tcommon.Address]int)
@@ -5413,6 +5433,11 @@ func (s *StateDB) journalAccountScalars(addr tcommon.Address, obj *stateObject) 
 			switch change := s.journal.entries[pos].(type) {
 			case accountChange:
 				if change.address == addr {
+					obj.invalidateAccountProto()
+					return
+				}
+			case *accountChange:
+				if change != nil && change.address == addr {
 					obj.invalidateAccountProto()
 					return
 				}
@@ -5468,6 +5493,7 @@ func (s *StateDB) accountJournalBoundary() (int, bool) {
 
 func (s *StateDB) resetJournal() {
 	s.journal.reset()
+	s.journalLatestArena.reset()
 	s.snapshots = s.snapshots[:0]
 	s.balanceTraceSnapshots = s.balanceTraceSnapshots[:0]
 	clear(s.accountJournalPos)

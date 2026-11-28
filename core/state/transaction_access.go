@@ -500,6 +500,16 @@ func (r *TransactionAccessRecorder) recordJournalWrite(entry journalChange) {
 			r.record(TransactionAccessKey{Kind: TransactionAccessAccount, Address: change.address}, TransactionAccessWrite)
 		}
 		return
+	case *accountChange:
+		if change == nil {
+			r.markWriteUnsupported()
+			return
+		}
+		full, fields := r.AccountWriteCoverage(change.address)
+		if !full && !fields {
+			r.record(TransactionAccessKey{Kind: TransactionAccessAccount, Address: change.address}, TransactionAccessWrite)
+		}
+		return
 	case *accountScalarChange:
 		if change == nil {
 			r.markWriteUnsupported()
@@ -978,6 +988,15 @@ func (s *StateDB) VisitTransactionAccessWritesSince(mark int, visit func(Transac
 func transactionWriteFromJournal(entry journalChange) TransactionWrite {
 	switch change := entry.(type) {
 	case accountChange:
+		kind := TransactionWriteAccount
+		if change.prev == nil {
+			kind = TransactionWriteAccountCreate
+		}
+		return TransactionWrite{Kind: kind, Address: change.address}
+	case *accountChange:
+		if change == nil {
+			return TransactionWrite{Kind: TransactionWriteUnknown}
+		}
 		kind := TransactionWriteAccount
 		if change.prev == nil {
 			kind = TransactionWriteAccountCreate

@@ -399,6 +399,21 @@ func (s *StateDB) appendJournalDomainChanges(dst []*rawdb.StateDomainChange, ent
 				prevExist: len(e.prevLatest) > 0 && !e.prevDeleted,
 			}
 			scratch.accountKeys = append(scratch.accountKeys, e.address)
+		case *accountChange:
+			if e == nil {
+				continue
+			}
+			if scratch.accounts == nil {
+				scratch.accounts = make(map[tcommon.Address]accountDomainJournalTouch)
+			} else if _, ok := scratch.accounts[e.address]; ok {
+				continue
+			}
+			scratch.accounts[e.address] = accountDomainJournalTouch{
+				addr:      e.address,
+				prev:      e.prevLatest,
+				prevExist: len(e.prevLatest) > 0 && !e.prevDeleted,
+			}
+			scratch.accountKeys = append(scratch.accountKeys, e.address)
 		case codeChange:
 			if scratch.accounts == nil {
 				scratch.accounts = make(map[tcommon.Address]accountDomainJournalTouch)

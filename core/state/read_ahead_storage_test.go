@@ -300,3 +300,104 @@ func TestStateReadAheadPrefetchesLearnedTRC20Storage(t *testing.T) {
 		})
 	}
 }
+
+func TestStateReadAheadStagePriorityAndBehindApplyShedding(t *testing.T) {
+	disk := rawdb.NewMemoryDatabase()
+	contract := readAheadAddress(0x71)
+	owner := readAheadAddress(0x72)
+	to := readAheadAddress(0x73)
+
+	meta := &contractpb.SmartContract{OriginAddress: owner.Bytes(), TrxHash: []byte{1, 2, 3}}
+	metaEncoded, err := statecodec.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	permEncoded, err := statecodec.Marshal(&corepb.Permission{Type: corepb.Permission_Owner, Id: 0, Threshold: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	contractEnv, err := (&StateAccountV3{Version: StateAccountVersion, AccountKVGeneration: 3}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerEnv, err := (&StateAccountV3{Version: StateAccountVersion, AccountKVGeneration: 2}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStateAccountLatest(disk, contract, contractEnv); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStateAccountLatest(disk, owner, ownerEnv); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStateKVLatest(disk, owner, 2, kvdomains.AccountPermissionAux, accountOwnerPermissionKey, permEncoded); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStateKVLatest(disk, contract, 3, kvdomains.ContractMetadata, contractMetaKVKey, metaEncoded); err != nil {
+		t.Fatal(err)
+	}
+
+	caller20 := [20]byte(owner[1:21])
+	to20 := [20]byte(to[1:21])
+	slotFrom := testMapSlot(caller20, 2)
+	slotTo := testMapSlot(to20, 2)
+	legacyKeyFrom := LegacyStorageRowKey(contract, slotFrom, meta)
+	if err := rawdb.WriteStateKVLatest(disk, contract, 3, kvdomains.ContractStorage, legacyKeyFrom[:], []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+
+	base := &readAheadCountingReader{KeyValueReader: disk}
+	buffer := blockbuffer.New(base)
+	buffer.SetBaseReadCacheSize(1 << 20)
+	prefetcher := NewStateReadAhead(buffer, StateReadAheadConfig{Workers: 1, QueueBlocks: 8, QueueBytes: 1 << 20})
+	prefetcher.Start()
+	defer prefetcher.Close()
+
+	// Warm metadata on block 1 and teach the ERC20 template (two distinct samples).
+	b1 := testTriggerBlock(t, 1, owner, contract, testTRC20Calldata(selectorERC20Transfer, to20))
+	prefetcher.EnqueueBlocks([]*types.Block{b1})
+	prefetcher.Wait()
+	ownerAlt := readAheadAddress(0x74)
+	toAlt := readAheadAddress(0x75)
+	caller20Alt := [20]byte(ownerAlt[1:21])
+	to20Alt := [20]byte(toAlt[1:21])
+	prefetcher.ObserveContractSlots(contract, 3, selectorERC20Transfer, caller20Alt, to20Alt, [20]byte{}, []tcommon.Hash{testMapSlot(caller20Alt, 2), testMapSlot(to20Alt, 2)})
+	prefetcher.ObserveContractSlots(contract, 3, selectorERC20Transfer, caller20, to20, [20]byte{}, []tcommon.Hash{slotFrom, slotTo})
+
+	// 1. Strictly passed block (< applyingBlock) is skipped as stale with zero durable reads.
+	prefetcher.MarkApplying(10)
+	readsBefore := base.gets.Load()
+	bPassed := testTriggerBlock(t, 9, owner, contract, testTRC20Calldata(selectorERC20Transfer, to20))
+	prefetcher.EnqueueBlocks([]*types.Block{bPassed})
+	prefetcher.Wait()
+	if got := base.gets.Load(); got != readsBefore {
+		t.Fatalf("passed block still read durable base: before=%d after=%d", readsBefore, got)
+	}
+	if st := prefetcher.Stats(); st.StaleBlocks == 0 {
+		t.Fatalf("expected passed block to increment StaleBlocks, got %+v", st)
+	}
+
+	// 2. Caught-up block (applyingBlock+1) still warms Stage 2A permissions, while shedding Stage 2B storage.
+	storageRowsBefore := prefetcher.Stats().StorageRows
+	bCaughtUp := testTriggerBlock(t, 11, owner, contract, testTRC20Calldata(selectorERC20Transfer, to20))
+	prefetcher.EnqueueBlocks([]*types.Block{bCaughtUp})
+	prefetcher.Wait()
+	if got := prefetcher.Stats().StorageRows; got != storageRowsBefore {
+		t.Fatalf("expected Stage 2B storage shed at applying+1, storage rows %d -> %d", storageRowsBefore, got)
+	}
+	readsBefore = base.gets.Load()
+	if got, ok, err := rawdb.ReadStateKVLatestNoCopy(buffer, owner, 2, kvdomains.AccountPermissionAux, accountOwnerPermissionKey); err != nil || !ok || len(got) == 0 {
+		t.Fatalf("Stage 2A owner permission missing: ok=%v err=%v", ok, err)
+	}
+	if got := base.gets.Load(); got != readsBefore {
+		t.Fatalf("Stage 2A owner permission missed cache after caught-up warmup: %d -> %d", readsBefore, got)
+	}
+
+	// 3. Ahead block (> applyingBlock+1) warms Stage 2B storage rows too.
+	bAhead := testTriggerBlock(t, 12, owner, contract, testTRC20Calldata(selectorERC20Transfer, to20))
+	prefetcher.EnqueueBlocks([]*types.Block{bAhead})
+	prefetcher.Wait()
+	if got := prefetcher.Stats().StorageRows; got <= storageRowsBefore {
+		t.Fatalf("expected Stage 2B storage warmup ahead of apply, storage rows stayed %d", got)
+	}
+}

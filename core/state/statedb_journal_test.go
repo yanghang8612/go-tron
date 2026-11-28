@@ -54,6 +54,22 @@ func newMapRichJournalAccount(addr tcommon.Address, entries int) *stateObject {
 	return obj
 }
 
+func requireAccountChangeEntry(t testing.TB, entry journalChange) accountChange {
+	t.Helper()
+	switch change := entry.(type) {
+	case accountChange:
+		return change
+	case *accountChange:
+		if change == nil {
+			t.Fatalf("journal entry is nil *accountChange")
+		}
+		return *change
+	default:
+		t.Fatalf("journal entry type = %T, want accountChange", entry)
+		return accountChange{}
+	}
+}
+
 func TestJournalAccountLatestEnvelopeContainsSameAccountProto(t *testing.T) {
 	addr := testAddr(0x7a)
 	obj := newMapRichJournalAccount(addr, 8)
@@ -63,10 +79,7 @@ func TestJournalAccountLatestEnvelopeContainsSameAccountProto(t *testing.T) {
 	if len(sdb.journal.entries) != 1 {
 		t.Fatalf("journal entries = %d, want 1", len(sdb.journal.entries))
 	}
-	change, ok := sdb.journal.entries[0].(accountChange)
-	if !ok {
-		t.Fatalf("journal entry type = %T, want accountChange", sdb.journal.entries[0])
-	}
+	change := requireAccountChangeEntry(t, sdb.journal.entries[0])
 	envelope, err := DecodeStateAccountV2(change.prevLatest)
 	if err != nil {
 		t.Fatalf("decode previous account latest: %v", err)
@@ -102,7 +115,7 @@ func TestJournalAccountDeletedObjectOmitsLatestEnvelope(t *testing.T) {
 			sdb := &StateDB{journal: newJournal()}
 
 			sdb.journalAccount(addr, obj)
-			change := sdb.journal.entries[0].(accountChange)
+			change := requireAccountChangeEntry(t, sdb.journal.entries[0])
 			if len(change.prev) == 0 {
 				t.Fatal("revert pre-image must retain the account protobuf")
 			}
@@ -217,7 +230,7 @@ func TestJournalAccountDomainFlushStartsNewPreimageInterval(t *testing.T) {
 	if got := len(sdb.journal.entries); got != 2 {
 		t.Fatalf("journal entries across domain flush = %d, want 2", got)
 	}
-	second := sdb.journal.entries[1].(accountChange)
+	second := requireAccountChangeEntry(t, sdb.journal.entries[1])
 	prev, err := types.UnmarshalAccount(second.prev, addr)
 	if err != nil {
 		t.Fatalf("decode second pre-image: %v", err)
@@ -237,7 +250,7 @@ func TestJournalAccountReusesAndInvalidatesDeterministicProto(t *testing.T) {
 	sdb := &StateDB{journal: newJournal()}
 
 	sdb.journalAccount(addr, obj)
-	change := sdb.journal.entries[0].(accountChange)
+	change := requireAccountChangeEntry(t, sdb.journal.entries[0])
 	if len(change.prev) == 0 || &change.prev[0] != &cached[0] {
 		t.Fatal("journal did not reuse the cached deterministic account bytes")
 	}
@@ -420,10 +433,7 @@ func TestAccountScalarJournalHistoryEnabledKeepsFullPreimage(t *testing.T) {
 	if got := len(sdb.journal.entries); got != 2 {
 		t.Fatalf("history journal entries = %d, want account + resource KV", got)
 	}
-	change, ok := sdb.journal.entries[0].(accountChange)
-	if !ok {
-		t.Fatalf("history journal type = %T, want accountChange", sdb.journal.entries[0])
-	}
+	change := requireAccountChangeEntry(t, sdb.journal.entries[0])
 	if !bytes.Equal(change.prev, original) {
 		t.Fatal("history-enabled scalar write did not retain exact Account pre-image")
 	}
@@ -533,6 +543,26 @@ func BenchmarkJournalAccountMapRich(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		sdb.journal.entries = sdb.journal.entries[:0]
 		sdb.journalAccount(addr, obj)
+	}
+}
+
+func BenchmarkJournalAccountPreimageHistoryEnabled(b *testing.B) {
+	addr := testAddr(0x8c)
+	obj := newMapRichJournalAccount(addr, 8)
+	cached, err := obj.account.MarshalStorageCoreV4()
+	if err != nil {
+		b.Fatal(err)
+	}
+	sdb := &StateDB{journal: newJournal()}
+	sdb.changeSet.enabled = true
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if i&255 == 0 {
+			sdb.resetJournal()
+		}
+		obj.accountProto = cached
+		sdb.journalAccountScalars(addr, obj)
 	}
 }
 

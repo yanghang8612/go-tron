@@ -226,3 +226,39 @@ func BenchmarkReadLegacyTVMStorageRow(b *testing.B) {
 		benchLegacyStorageBoolSink = exists
 	}
 }
+
+func BenchmarkWriteLegacyTVMStorageRow(b *testing.B) {
+	s := newTestStateDB(b)
+	addr := testAddr(0x57)
+	slot := tcommon.Hash{31: 12}
+	key := s.LegacyTVMStorageRowKey(addr, slot)
+	prev := tcommon.Hash{0: 1, 31: 9}
+	next := tcommon.Hash{0: 2, 31: 10}
+	if err := s.SetAccountKV(addr, kvdomains.ContractStorage, key[:], prev[:]); err != nil {
+		b.Fatal(err)
+	}
+	root, err := s.Commit()
+	if err != nil {
+		b.Fatal(err)
+	}
+	reopened, err := New(root, s.db)
+	if err != nil {
+		b.Fatal(err)
+	}
+	before := prev[:]
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		val := next
+		if i&1 == 1 {
+			val = prev
+		}
+		if err := reopened.WriteLegacyTVMStorageRow(addr, key, val, before); err != nil {
+			b.Fatal(err)
+		}
+		if i&255 == 255 {
+			reopened.resetJournal()
+			reopened.kvEntryArena.reset()
+		}
+	}
+}

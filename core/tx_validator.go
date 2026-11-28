@@ -241,30 +241,32 @@ func ValidateTxEnvelope(tx *types.Transaction, statedb *state.StateDB, multiSigB
 	// weights as ECDSA signatures. Their derived address must be unique across
 	// both schemes, so a hybrid transaction cannot count the same permission
 	// key twice. java-tron enables each scheme independently by proposal.
-	digest := tx.Hash()
-	for _, auth := range pqSigs {
-		if dp == nil || !pqTxSchemeAllowed(auth.GetScheme(), dp) {
-			return ErrInvalidTxSignature
+	if len(pqSigs) > 0 {
+		digest := tx.Hash()
+		for _, auth := range pqSigs {
+			if dp == nil || !pqTxSchemeAllowed(auth.GetScheme(), dp) {
+				return ErrInvalidTxSignature
+			}
+			addr, err := pq.Address(auth.GetScheme(), auth.GetPublicKey())
+			if err != nil {
+				return ErrInvalidTxSignature
+			}
+			if _, duplicate := seenAddr[addr]; duplicate {
+				return ErrDuplicateSignature
+			}
+			seenAddr[addr] = struct{}{}
+			w := types.KeyWeight(perm, addr)
+			if w == 0 {
+				return ErrUnauthorizedSigner
+			}
+			if err := pq.Validate(auth, addr, digest[:]); err != nil {
+				return ErrInvalidTxSignature
+			}
+			if w > 0 && totalWeight > math.MaxInt64-w {
+				return ErrSignatureWeightOverflow
+			}
+			totalWeight += w
 		}
-		addr, err := pq.Address(auth.GetScheme(), auth.GetPublicKey())
-		if err != nil {
-			return ErrInvalidTxSignature
-		}
-		if _, duplicate := seenAddr[addr]; duplicate {
-			return ErrDuplicateSignature
-		}
-		seenAddr[addr] = struct{}{}
-		w := types.KeyWeight(perm, addr)
-		if w == 0 {
-			return ErrUnauthorizedSigner
-		}
-		if err := pq.Validate(auth, addr, digest[:]); err != nil {
-			return ErrInvalidTxSignature
-		}
-		if w > 0 && totalWeight > math.MaxInt64-w {
-			return ErrSignatureWeightOverflow
-		}
-		totalWeight += w
 	}
 	if totalWeight < perm.Threshold {
 		return ErrInsufficientWeight
