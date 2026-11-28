@@ -116,6 +116,11 @@ func (r *Runner) deferTransactionIndexPressure(now time.Time, delay time.Duratio
 	r.deferTransactionIndexBudget(now, b.pressureRecheck.Sub(now), heavyMaintenanceDeferredResource, reason)
 }
 
+func (r *Runner) hasBoundedTransactionIndexCompaction() bool {
+	bc, ok := r.freezer.(transactionIndexBoundedCompactor)
+	return ok && bc.HasBoundedTransactionIndexCompaction(busyTransactionIndexCompactMaxRows)
+}
+
 func (r *Runner) beginTransactionIndexBudget() (*heavyMaintenanceLease, bool) {
 	b := &r.txIndexBudget
 	b.mu.Lock()
@@ -134,7 +139,8 @@ func (r *Runner) beginTransactionIndexBudget() (*heavyMaintenanceLease, bool) {
 		return nil, false
 	}
 	debt, valid := r.transactionIndexCandidate()
-	if valid && debt == 0 {
+	compactReady := valid && debt == 0 && r.hasBoundedTransactionIndexCompaction()
+	if valid && debt == 0 && !compactReady {
 		b.cancelReservation()
 		b.retry = time.Time{}
 		b.pressureRecheck = time.Time{}
@@ -154,12 +160,16 @@ func (r *Runner) beginTransactionIndexBudget() (*heavyMaintenanceLease, bool) {
 		return nil, false
 	}
 	if reason.unknown() || !valid {
-		if last := r.lastTxIndexCatchupMaintenance.Load(); last > 0 {
+		if last := r.lastTxIndexCatchupMaintenance.Load(); last > 0 && !compactReady {
 			b.conservativeUntil = maxTime(b.conservativeUntil, time.Unix(0, last).Add(r.cfg.CatchupMaintenanceInterval))
 		}
 	}
 	if reason.soft() {
 		r.deferTransactionIndexPressure(now, transactionIndexPressureRecheck, txIndexWaitSoft)
+		return nil, false
+	}
+	if compactReady && reason.unknown() {
+		r.deferTransactionIndexPressure(now, transactionIndexHardRecheck, txIndexWaitConservative)
 		return nil, false
 	}
 	deadline := maxTime(b.notBefore, b.conservativeUntil)
@@ -203,12 +213,12 @@ func (r *Runner) beginTransactionIndexBudget() (*heavyMaintenanceLease, bool) {
 	if !ok {
 		cooldown := r.cfg.HeavyWorkGate.CooldownRemaining()
 		wait := cooldown
-		if healthy && valid && cooldown > 7*time.Second {
+		if healthy && valid && !compactReady && cooldown > 7*time.Second {
 			// Do not let a ten-second reservation expire before a longer
 			// existing recovery deadline. Recheck once near that deadline.
 			b.cancelReservation()
 			wait = cooldown - 6*time.Second
-		} else if healthy && valid && !b.reservation.Active() {
+		} else if healthy && valid && !compactReady && !b.reservation.Active() {
 			b.reservation = r.cfg.HeavyWorkGate.ReserveNext(10 * time.Second)
 		}
 		r.deferTransactionIndexBudget(now, wait, heavyMaintenanceDeferredResource, txIndexWaitGate)

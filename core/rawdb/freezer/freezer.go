@@ -499,11 +499,32 @@ func (f *Freezer) PublishTransactionIndexRun(result TransactionIndexBuildResult)
 	return nil
 }
 
+func (f *Freezer) HasBoundedTransactionIndexCompaction(maxRows uint64) bool {
+	if f == nil {
+		return false
+	}
+	f.v2Mu.RLock()
+	defer f.v2Mu.RUnlock()
+	if f.readonly || f.txIndex == nil || len(f.txIndex.manifestRuns) < 2 {
+		return false
+	}
+	_, ok := selectTransactionIndexMergePair(transactionIndexManifest{Runs: f.txIndex.manifestRuns}, maxRows)
+	return ok
+}
+
 func (f *Freezer) CompactTransactionIndexTail() (bool, error) {
 	return f.CompactTransactionIndexTailContext(context.Background())
 }
 
 func (f *Freezer) CompactTransactionIndexTailContext(ctx context.Context) (bool, error) {
+	return f.compactTransactionIndexContext(ctx, 0)
+}
+
+func (f *Freezer) CompactTransactionIndexBoundedContext(ctx context.Context, maxRows uint64) (bool, error) {
+	return f.compactTransactionIndexContext(ctx, maxRows)
+}
+
+func (f *Freezer) compactTransactionIndexContext(ctx context.Context, maxRows uint64) (bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -539,19 +560,51 @@ func (f *Freezer) CompactTransactionIndexTailContext(ctx context.Context) (bool,
 	if err := ctx.Err(); err != nil {
 		return cleanup.Files > 0, err
 	}
-	_, _, merged, err := CompactTransactionIndexTailContext(ctx, f.datadir)
+	outcome, merged, err := compactTransactionIndexContext(ctx, f.datadir, maxRows)
 	if err != nil || !merged {
 		return cleanup.Files > 0, err
 	}
 	if err := ctx.Err(); err != nil {
 		return true, err
 	}
-	store, err := OpenTransactionIndexStore(f.datadir)
-	if err != nil {
-		return false, err
+	swapped := false
+	if mergedRun, err := OpenTransactionIndexRun(outcome.result.Path); err == nil {
+		var oldLeft, oldRight *TransactionIndexRun
+		f.v2Mu.Lock()
+		if f.txIndex == current && outcome.mergeAt >= 0 && outcome.mergeAt+1 < len(current.runs) &&
+			len(current.runs) == len(current.manifestRuns) &&
+			current.manifestRuns[outcome.mergeAt] == outcome.left &&
+			current.manifestRuns[outcome.mergeAt+1] == outcome.right {
+			oldLeft, oldRight = current.runs[outcome.mergeAt], current.runs[outcome.mergeAt+1]
+			newRuns := make([]*TransactionIndexRun, 0, len(current.runs)-1)
+			newRuns = append(newRuns, current.runs[:outcome.mergeAt]...)
+			newRuns = append(newRuns, mergedRun)
+			newRuns = append(newRuns, current.runs[outcome.mergeAt+2:]...)
+			newManifest := make([]transactionIndexManifestRun, 0, len(current.manifestRuns)-1)
+			newManifest = append(newManifest, current.manifestRuns[:outcome.mergeAt]...)
+			newManifest = append(newManifest, outcome.mergedDecl)
+			newManifest = append(newManifest, current.manifestRuns[outcome.mergeAt+2:]...)
+			current.runs = newRuns
+			current.manifestRuns = newManifest
+			swapped = true
+		}
+		f.v2Mu.Unlock()
+		if swapped {
+			_ = oldLeft.Close()
+			_ = oldRight.Close()
+		} else {
+			_ = mergedRun.Close()
+		}
 	}
-	f.replaceTransactionIndexStore(store)
-	if _, err := cleanupUnreferencedTransactionIndexRunsContext(ctx, f.datadir, store); err != nil {
+	if !swapped {
+		store, err := OpenTransactionIndexStore(f.datadir)
+		if err != nil {
+			return false, err
+		}
+		f.replaceTransactionIndexStore(store)
+		current = store
+	}
+	if _, err := cleanupUnreferencedTransactionIndexRunsContext(ctx, f.datadir, current); err != nil {
 		return true, err
 	}
 	return true, nil

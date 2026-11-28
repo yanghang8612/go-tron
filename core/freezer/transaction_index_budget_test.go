@@ -2,6 +2,7 @@ package freezer
 
 import (
 	"context"
+	"encoding/binary"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tronprotocol/go-tron/core/maintenance"
+	"github.com/tronprotocol/go-tron/core/rawdb"
 	rawdbfreezer "github.com/tronprotocol/go-tron/core/rawdb/freezer"
 )
 
@@ -328,5 +330,155 @@ func TestTransactionIndexFailedBatchKeepsDefaultGlobalRecovery(t *testing.T) {
 	}
 	if remaining := gate.CooldownRemaining(); remaining < 5*time.Second || remaining > 7*time.Second {
 		t.Fatalf("failed batch received accelerated global recovery: %s", remaining)
+	}
+}
+
+type boundedBudgetFreezerStore struct {
+	*freezerWriter
+}
+
+func (s *boundedBudgetFreezerStore) HasBoundedTransactionIndexCompaction(maxRows uint64) bool {
+	return s.f.HasBoundedTransactionIndexCompaction(maxRows)
+}
+
+func (s *boundedBudgetFreezerStore) CompactTransactionIndexBoundedContext(ctx context.Context, maxRows uint64) (bool, error) {
+	return s.f.CompactTransactionIndexBoundedContext(ctx, maxRows)
+}
+
+func TestTransactionIndexBudgetBoundedCompactionDuringCatchup(t *testing.T) {
+	fz := newFreezer(t)
+	for number := uint64(0); number < 8; number++ {
+		if _, err := fz.ModifyAncients(func(op rawdb.AncientWriteOp) error {
+			if err := op.AppendRaw(rawdbAncientBlocks, number, blockBytes(number)); err != nil {
+				return err
+			}
+			if err := op.AppendRaw(rawdbAncientTxInfos, number, txInfosBytes(number)); err != nil {
+				return err
+			}
+			return op.AppendRaw(rawdbAncientStateRoots, number, stateRootBytes(number))
+		}); err != nil {
+			t.Fatalf("append block %d: %v", number, err)
+		}
+	}
+	store := &boundedBudgetFreezerStore{freezerWriter: wrapFreezer(fz).(*freezerWriter)}
+	chain := newFakeChain()
+	t.Cleanup(func() { _ = chain.db.Close() })
+
+	// Promote all 8 blocks into V2 coverage before publishing 2 tx-index runs.
+	if _, err := fz.MigrateV2(rawdbfreezer.V2MigrationOptions{
+		Tables:        []string{rawdbAncientBlocks, rawdbAncientTxInfos, rawdbAncientStateRoots},
+		FrameBlocks:   2,
+		SegmentBlocks: 4,
+		MaxSegments:   2,
+	}); err != nil || fz.V2Coverage() != 8 {
+		t.Fatalf("MigrateV2 coverage=%d err=%v", fz.V2Coverage(), err)
+	}
+
+	ancientDir, err := fz.AncientDatadir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var allEntries []rawdbfreezer.TransactionIndexEntry
+	for seg := uint64(0); seg < 2; seg++ {
+		start, end := seg*4, seg*4+4
+		entries := make([]rawdbfreezer.TransactionIndexEntry, 4)
+		for i := range entries {
+			entries[i].Hash[0] = byte(seg*10 + uint64(i) + 1)
+			binary.BigEndian.PutUint64(entries[i].Hash[8:], uint64(i+1))
+			loc, err := rawdb.EncodeTransactionLocation(start+uint64(i), i)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries[i].Location = loc
+		}
+		allEntries = append(allEntries, entries...)
+		res, err := rawdbfreezer.BuildTransactionIndexRun(rawdbfreezer.TransactionIndexRunPath(ancientDir, start, end), rawdbfreezer.TransactionIndexBuildOptions{
+			PrefixBits: 8,
+			StartBlock: start,
+			EndBlock:   end,
+			Iterate: func(yield func(rawdbfreezer.TransactionIndexEntry) error) error {
+				for _, entry := range entries {
+					if err := yield(entry); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fz.PublishTransactionIndexRun(res); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rawdb.WriteStageProgress(chain.db, rawdb.StageFreezerTxIndexPrune, 8); err != nil {
+		t.Fatal(err)
+	}
+	if !fz.HasBoundedTransactionIndexCompaction(busyTransactionIndexCompactMaxRows) {
+		t.Fatal("expected bounded tx-index compaction candidate before runner pass")
+	}
+
+	gate := maintenance.NewHeavyWorkGate()
+	probe := func() maintenance.StoragePressure { return maintenance.StoragePressure{} }
+	r := New(chain, store, Config{
+		Enabled:                    true,
+		V2Enabled:                  true,
+		TransactionIndexEnabled:    true,
+		HeavyWorkGate:              gate,
+		SyncActive:                 func() bool { return true },
+		TransactionIndexLoadProbe:  func() maintenance.StoragePressure { return probe() },
+		CatchupMaintenanceInterval: 5 * time.Minute,
+		Interval:                   time.Hour,
+	})
+
+	// 1. Unknown/unhealthy pressure skips optional bounded compaction.
+	if changed, err := r.MaintainTransactionIndexOnce(); err != nil || changed {
+		t.Fatalf("unhealthy bounded compaction = %t/%v, want skipped", changed, err)
+	}
+	if !r.txIndexBudget.conservativeUntil.IsZero() {
+		t.Fatalf("unhealthy optional compaction armed conservative interval: %s", r.txIndexBudget.conservativeUntil)
+	}
+
+	// 2. Held gate skips optional bounded compaction without reserving HeavyWorkGate.
+	probe = healthyTransactionIndexPressure
+	r.txIndexBudget.mu.Lock()
+	r.txIndexBudget.pressure = transactionIndexPressureState{}
+	r.txIndexBudget.pressureRecheck = time.Time{}
+	r.txIndexBudget.retry = time.Time{}
+	r.txIndexBudget.mu.Unlock()
+	releaseOther, ok := gate.TryAcquire()
+	if !ok {
+		t.Fatal("could not acquire gate")
+	}
+	if changed, err := r.MaintainTransactionIndexOnce(); err != nil || changed || r.txIndexBudget.reservation.Active() {
+		releaseOther()
+		t.Fatalf("held gate bounded compaction = %t/%v reserved=%t", changed, err, r.txIndexBudget.reservation.Active())
+	}
+	releaseOther()
+
+	// 3. Healthy pressure + free gate merges [0,4)+[4,8) while SyncActive == true.
+	r.txIndexBudget.mu.Lock()
+	r.txIndexBudget.retry = time.Time{}
+	r.txIndexBudget.mu.Unlock()
+	if changed, err := r.MaintainTransactionIndexOnce(); err != nil || !changed {
+		t.Fatalf("healthy bounded compaction = %t/%v, want merged", changed, err)
+	}
+	if fz.HasBoundedTransactionIndexCompaction(busyTransactionIndexCompactMaxRows) {
+		t.Fatal("expected no bounded compaction candidate after merging to single run")
+	}
+	for _, entry := range allEntries {
+		locs, err := fz.TransactionIndexCandidates(entry.Hash)
+		if err != nil || len(locs) != 1 || locs[0] != entry.Location {
+			t.Fatalf("post-merge candidate %x = %v err=%v, want [%d]", entry.Hash[:8], locs, err, entry.Location)
+		}
+	}
+
+	// 4. With no remaining bounded pair, retry deadline clears cleanly.
+	r.txIndexBudget.mu.Lock()
+	r.txIndexBudget.notBefore = time.Time{}
+	r.txIndexBudget.mu.Unlock()
+	if changed, err := r.MaintainTransactionIndexOnce(); err != nil || changed || !r.transactionIndexRetryDeadline().IsZero() {
+		t.Fatalf("idle after bounded merge = %t/%v retry=%s", changed, err, r.transactionIndexRetryDeadline())
 	}
 }

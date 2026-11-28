@@ -63,6 +63,8 @@ type freezerStore struct {
 
 var _ interface {
 	CompactTransactionIndexTailContext(context.Context) (bool, error)
+	HasBoundedTransactionIndexCompaction(uint64) bool
+	CompactTransactionIndexBoundedContext(context.Context, uint64) (bool, error)
 } = (*freezerStore)(nil)
 
 func newFreezerStore(f *rawdbfreezer.Freezer) chainfreezer.FreezerStore {
@@ -118,6 +120,14 @@ func (s *freezerStore) CompactTransactionIndexTail() (bool, error) {
 
 func (s *freezerStore) CompactTransactionIndexTailContext(ctx context.Context) (bool, error) {
 	return s.f.CompactTransactionIndexTailContext(ctx)
+}
+
+func (s *freezerStore) HasBoundedTransactionIndexCompaction(maxRows uint64) bool {
+	return s.f.HasBoundedTransactionIndexCompaction(maxRows)
+}
+
+func (s *freezerStore) CompactTransactionIndexBoundedContext(ctx context.Context, maxRows uint64) (bool, error) {
+	return s.f.CompactTransactionIndexBoundedContext(ctx, maxRows)
 }
 
 func makeFreezerConfig(ctx *cli.Context) chainfreezer.Config {
