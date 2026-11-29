@@ -309,10 +309,11 @@ type reqCacheKey struct {
 }
 
 const (
-	cacheKindAccount    uint8 = 0
-	cacheKindCode       uint8 = 1
-	cacheKindStorage    uint8 = 2
-	cacheKindStorageOpt uint8 = 3
+	cacheKindAccount        uint8 = 0
+	cacheKindCode           uint8 = 1
+	cacheKindStorage        uint8 = 2
+	cacheKindStorageOpt     uint8 = 3
+	cacheKindContractLayout uint8 = 4
 )
 
 // accountCacheEntry holds both the unmarshalled account and its
@@ -865,17 +866,10 @@ func (r *PersistentHistoryReader) storageFromStateDomain(addr tcommon.Address, s
 	}
 	generation := envelope.AccountKVGeneration
 
-	var meta *contractpb.SmartContract
-	metaBytes, metaOK, err := r.readStateKVAsOf(addr, generation, kvdomains.ContractMetadata, contractMetaKVKey, blockNum, r.headNum)
+	ctxDesc := fmt.Sprintf("storage value at block %d", blockNum)
+	meta, err := r.storageLayoutMetaAt(addr, generation, blockNum, ctxDesc)
 	if err != nil {
 		return tcommon.Hash{}, false, err
-	}
-	ctxDesc := fmt.Sprintf("storage value at block %d", blockNum)
-	if metaOK && len(metaBytes) > 0 {
-		meta = new(contractpb.SmartContract)
-		if err := statecodec.Unmarshal(metaBytes, meta); err != nil {
-			return tcommon.Hash{}, false, fmt.Errorf("decode contract metadata for storage key %s (%s): %w", addr.Hex(), ctxDesc, err)
-		}
 	}
 
 	legacy := javaStorageRowKey(addr, slot, meta)
@@ -904,6 +898,46 @@ func (r *PersistentHistoryReader) storageFromStateDomain(addr tcommon.Address, s
 	raw := vals[string(legacy[:])]
 	value, err := decodeStorageValueHash(ctxDesc, raw)
 	return value, err == nil, err
+}
+
+// storageLayoutMetaAt resolves the contract metadata fields (TrxHash, Version)
+// needed to derive ContractStorage row keys. Since TrxHash and Version are
+// immutable within a single AccountKVGeneration, an identical head generation
+// with present head metadata avoids any historical ContractMetadata scan.
+func (r *PersistentHistoryReader) storageLayoutMetaAt(addr tcommon.Address, generation, blockNum uint64, ctxDesc string) (*contractpb.SmartContract, error) {
+	cacheKey := reqCacheKey{kind: cacheKindContractLayout, addr: addr, blockNum: blockNum}
+	if cached, ok := r.cache[cacheKey]; ok {
+		return cached.(*contractpb.SmartContract), nil
+	}
+	if latest, err := r.latestAtHead(); err == nil && latest != nil {
+		if headGen, _, genErr := latest.KVGeneration(addr); genErr == nil && headGen == generation {
+			headMetaBytes, headMetaOK, metaErr := latest.KVLatest(addr, generation, kvdomains.ContractMetadata, contractMetaKVKey)
+			if metaErr != nil {
+				return nil, metaErr
+			}
+			if headMetaOK && len(headMetaBytes) > 0 {
+				meta := new(contractpb.SmartContract)
+				if err := statecodec.Unmarshal(headMetaBytes, meta); err != nil {
+					return nil, fmt.Errorf("decode contract metadata for storage key %s (%s): %w", addr.Hex(), ctxDesc, err)
+				}
+				r.cache[cacheKey] = meta
+				return meta, nil
+			}
+		}
+	}
+	metaBytes, metaOK, err := r.readStateKVAsOf(addr, generation, kvdomains.ContractMetadata, contractMetaKVKey, blockNum, r.headNum)
+	if err != nil {
+		return nil, err
+	}
+	var meta *contractpb.SmartContract
+	if metaOK && len(metaBytes) > 0 {
+		meta = new(contractpb.SmartContract)
+		if err := statecodec.Unmarshal(metaBytes, meta); err != nil {
+			return nil, fmt.Errorf("decode contract metadata for storage key %s (%s): %w", addr.Hex(), ctxDesc, err)
+		}
+	}
+	r.cache[cacheKey] = meta
+	return meta, nil
 }
 
 func (r *PersistentHistoryReader) readStateAccountLatestAsOf(owner tcommon.Address, targetBlock, headBlock uint64) ([]byte, bool, error) {

@@ -105,7 +105,7 @@ func (p *historyOrderedReads) consume(active func([]byte) bool, emit func([]byte
 	if len(keys) == 0 {
 		return nil
 	}
-	if result.retry || len(keys) != len(t.keys) {
+	if result.retry || (result.err != nil && len(keys) != len(t.keys)) {
 		select {
 		case historyReadAheadAdmission <- struct{}{}:
 			defer func() { <-historyReadAheadAdmission }()
@@ -118,6 +118,9 @@ func (p *historyOrderedReads) consume(active func([]byte) bool, emit func([]byte
 		return result.err
 	}
 	for _, row := range result.rows {
+		if !active(row.key) {
+			continue
+		}
 		if _, err := emit(row.key, row.change); err != nil {
 			return err
 		}

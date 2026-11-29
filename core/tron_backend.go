@@ -3105,12 +3105,8 @@ func (b *TronBackend) ValidateAddress(addr string) (bool, string) {
 		}
 		return false, "Invalid Base58Check address"
 	}
-	hexStr := addr
-	if strings.HasPrefix(hexStr, "0x") || strings.HasPrefix(hexStr, "0X") {
-		hexStr = hexStr[2:]
-	}
-	if len(hexStr) == 42 {
-		if raw, err := hex.DecodeString(hexStr); err == nil {
+	if len(addr) == 42 {
+		if raw, err := hex.DecodeString(addr); err == nil {
 			if raw[0] == tcommon.AddressPrefixMainnet {
 				return true, "Hex string format"
 			}

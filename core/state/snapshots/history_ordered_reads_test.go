@@ -107,3 +107,36 @@ func TestHistoryPhysicalPagesCoalesceDescendingFooters(t *testing.T) {
 		t.Fatal("descending footer reads did not share their final page", source.calls)
 	}
 }
+
+func TestHistoryOrderedReadsReusesSuccessfulPrunedBatch(t *testing.T) {
+	p := newHistoryOrderedReads(context.Background(), func(_ []byte, c *rawdb.StateDomainChange) bool { return c != nil })
+	defer p.close()
+	calls := 0
+	keys := [][]byte{[]byte("resolved"), []byte("still-needed")}
+	p.submit(&historyReadAheadTask{keys: keys, read: func(_ context.Context, ks [][]byte, emit func([]byte, *rawdb.StateDomainChange) (bool, error)) error {
+		calls++
+		for _, k := range ks {
+			if _, err := emit(k, &rawdb.StateDomainChange{TxNum: 5, Prev: append([]byte("val-"), k...)}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}})
+	var emitted []string
+	err := p.consume(
+		func(k []byte) bool { return string(k) == "still-needed" },
+		func(k []byte, _ *rawdb.StateDomainChange) (bool, error) {
+			emitted = append(emitted, string(k))
+			return false, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("consume error: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("t.read called %d times, want 1 (reuse speculative rows)", calls)
+	}
+	if len(emitted) != 1 || emitted[0] != "still-needed" {
+		t.Fatalf("emitted = %v, want [still-needed]", emitted)
+	}
+}
