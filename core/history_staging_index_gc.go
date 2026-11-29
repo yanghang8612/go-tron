@@ -284,11 +284,10 @@ func (w *HistoryStagingIndexGC) RunOnce(ctx context.Context) (err error) {
 	var result rawdb.StateChangePostingPruneChunkResult
 	if w.directoryPhase {
 		phase = "directory"
-		// All posting writes finish in foreground FlushFinal before the async
-		// fold enqueue. Async folding changes commitment/stage/metadata only.
-		// chainmu therefore freezes the families inspected here, even while
-		// inflight topology can be promoted or atomically flushed in parallel.
-		// IndexMu also spans the complete directory-first ETL load.
+		// Async commit may have deferred FlushFinal's posting writes onto the
+		// commit worker; drain pending commits under chainmu before capturing the
+		// directory-GC snapshot so every committed block's posting rows are visible.
+		bc.WaitForCommitSettled()
 		view, snapshotErr := bc.buffer.TryNewReadSnapshot()
 		if errors.Is(snapshotErr, blockbuffer.ErrReadSnapshotBusy) {
 			w.add("deferred/snapshot_busy", 1)

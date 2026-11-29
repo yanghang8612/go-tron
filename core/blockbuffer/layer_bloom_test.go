@@ -183,6 +183,7 @@ func BenchmarkCommittedLayerStackLookup(b *testing.B) {
 			key := fmt.Sprintf("layer-key-%04d", i)
 			s := l.shardForString(key)
 			s.writes = map[string][]byte{key: []byte("value")}
+			s.markFlag(layerShardFlagNonEmpty)
 			if withBloom {
 				l.buildBloom()
 			}

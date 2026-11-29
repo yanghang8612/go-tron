@@ -20,3 +20,25 @@ func (w *historyStagingRecordingWriter) Put(key, value []byte) error {
 	}
 	return w.Buffer.Put(key, value)
 }
+
+type asyncCommitHistoryLayerWriter struct {
+	*blockbuffer.LayerView
+	buffer *blockbuffer.Buffer
+	layer  blockbuffer.InflightHandle
+}
+
+func (w *asyncCommitHistoryLayerWriter) StateHistoryChunkWritesAtomic() bool {
+	return w.buffer.StateHistoryChunkWritesAtomicForLayer(w.layer)
+}
+
+type historyStagingLayerWriter struct {
+	*asyncCommitHistoryLayerWriter
+	hasher *rawdb.HistoryStagingBlockHasher
+}
+
+func (w *historyStagingLayerWriter) Put(key, value []byte) error {
+	if _, err := w.hasher.MaybeAdd(key, value); err != nil {
+		return err
+	}
+	return w.LayerView.Put(key, value)
+}

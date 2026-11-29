@@ -1357,6 +1357,16 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 	if obj != nil && !obj.deleted {
 		return obj
 	}
+	prevStartLatestLoaded := false
+	var prevStartLatest []byte
+	prevStartLatestExists := false
+	if obj != nil && obj.deleted {
+		prevStartLatestLoaded = obj.blockStartLatestLoaded
+		prevStartLatest = obj.blockStartLatest
+		prevStartLatestExists = obj.blockStartLatestExists
+	} else if s.Error() == nil && s.transactionVersionedReader == nil {
+		prevStartLatestLoaded = true
+	}
 	// Journal the pre-create shape so revert can restore either a truly
 	// missing account or a pending-delete object from an earlier tx in the
 	// same block.
@@ -1368,6 +1378,9 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 	s.settleOversizedStorageSample(addr)
 	obj = s.newEmptyStateObject(addr)
 	obj.accountKVGeneration = nextGeneration
+	obj.blockStartLatest = prevStartLatest
+	obj.blockStartLatestExists = prevStartLatestExists
+	obj.blockStartLatestLoaded = prevStartLatestLoaded
 	// A non-zero generation means this is a recreate after SELFDESTRUCT: the
 	// counter was bumped past the destroyed incarnation, which is semantically a
 	// generation reset (a fresh KV namespace). Record it exactly as
@@ -4057,7 +4070,10 @@ type accountCommitPlan struct {
 	kvPlan               *accountKVCommitPlan
 	hadKVDirty           bool
 	physicalStorageDirty bool
-	accountLatestDirty   bool
+	accountLatestDirty           bool
+	committedAccountLatest       []byte
+	committedAccountLatestExists bool
+	committedAccountLatestWritten bool
 	// accountProtoSize is measured without marshaling during the first commit
 	// pass, then reused to append the protobuf directly into the value arena.
 	accountProtoSize int
@@ -4421,6 +4437,9 @@ func (s *StateDB) writeFlatAccountLatestWithPlan(plan *accountCommitPlan, commit
 	obj := plan.obj
 	addr := plan.addr
 	if plan.deleteAccount {
+		if obj.blockStartLatestLoaded && commitment != nil && !commitment.hasAccountLatestBefore(addr) {
+			commitment.recordAccountLatestBefore(addr, obj.blockStartLatest, obj.blockStartLatestExists, true)
+		}
 		if len(physicalKey) == 0 {
 			physicalKey = rawdb.StateAccountLatestCommitmentKey(addr)
 		}
@@ -4455,6 +4474,9 @@ func (s *StateDB) writeFlatAccountLatestWithPlan(plan *accountCommitPlan, commit
 	if !accountLatestExists {
 		return nil
 	}
+	if obj.blockStartLatestLoaded && commitment != nil && !commitment.hasAccountLatestBefore(addr) {
+		commitment.recordAccountLatestBefore(addr, obj.blockStartLatest, obj.blockStartLatestExists, true)
+	}
 	if len(physicalKey) == 0 {
 		physicalKey = rawdb.StateAccountLatestCommitmentKey(addr)
 	}
@@ -4467,6 +4489,9 @@ func (s *StateDB) writeFlatAccountLatestWithPlan(plan *accountCommitPlan, commit
 	if err := latestWriter.writeAccountLatestOwnedByKey(addr, physicalKey, accountLatestData); err != nil {
 		return err
 	}
+	plan.committedAccountLatest = accountLatestData
+	plan.committedAccountLatestExists = true
+	plan.committedAccountLatestWritten = true
 	commitment.recordAccountLatestTouch(addr)
 	return nil
 }
@@ -4564,6 +4589,9 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 		obj.contractMetaDirty = false
 		obj.releaseStorage()
 		obj.releaseDirtyStorage()
+		obj.blockStartLatest = nil
+		obj.blockStartLatestExists = false
+		obj.blockStartLatestLoaded = true
 		obj.dirty = false
 		return
 	}
@@ -4578,6 +4606,11 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 	}
 	if obj.contractMetaDirty {
 		obj.contractMetaDirty = false
+	}
+	if plan.committedAccountLatestWritten {
+		obj.blockStartLatest = plan.committedAccountLatest
+		obj.blockStartLatestExists = plan.committedAccountLatestExists
+		obj.blockStartLatestLoaded = true
 	}
 	obj.accountDirty = false
 	// Origins are only needed between the first SSTORE and this commit. Detach
@@ -5227,6 +5260,9 @@ func (s *StateDB) getStateObjectWithoutAccess(addr tcommon.Address) *stateObject
 			// copy if the account stayed read-only.
 			obj.accountProto = envelope.AccountProto
 			obj.accountProtoLoaded = true
+			obj.blockStartLatest = bytes.Clone(data)
+			obj.blockStartLatestExists = true
+			obj.blockStartLatestLoaded = true
 			obj.accountKVRoot = envelope.AccountKVRoot
 			obj.accountKVGeneration = envelope.AccountKVGeneration
 			obj.accountKVGenerationDirty = false

@@ -2068,27 +2068,62 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	if err := dynProps.FlushRooted(statedb); err != nil {
 		return fmt.Errorf("flush rooted dynamic properties: %w", err)
 	}
+	var deferredHist *deferredHistoryFlush
+	asyncCommitPath := bc.asyncCommit && plan.commit != nil
 	if domainChangeStage != nil {
-		if err := domainChangeStage.FlushFinal(); err != nil {
-			return fmt.Errorf("flush block-final domain changes: %w", err)
-		}
-		if manager := bc.historyStaging.Load(); manager != nil {
-			epoch := bc.historyStagingReplayEpoch.Load()
-			if epoch == 0 {
-				epoch, err = manager.CurrentEpoch()
-				if err != nil {
-					return fmt.Errorf("history staging: read canonical epoch: %w", err)
+		deferrable := false
+		if asyncCommitPath {
+			changes, pubCfg, ok, collectErr := domainChangeStage.CollectFinal()
+			if collectErr != nil {
+				return fmt.Errorf("collect block-final domain changes: %w", collectErr)
+			}
+			if ok {
+				deferrable = true
+				deferredHist = &deferredHistoryFlush{
+					changes:    changes,
+					cfg:        pubCfg,
+					hasChanges: len(changes) > 0,
+				}
+				if manager := bc.historyStaging.Load(); manager != nil {
+					epoch := bc.historyStagingReplayEpoch.Load()
+					if epoch == 0 {
+						epoch, err = manager.CurrentEpoch()
+						if err != nil {
+							return fmt.Errorf("history staging: read canonical epoch: %w", err)
+						}
+					}
+					if historyStagingHasher == nil || plan.txRange == nil {
+						return errors.New("history staging: canonical history receipt has no block journal or tx range")
+					}
+					deferredHist.stagingHasher = historyStagingHasher
+					deferredHist.stagingEpoch = epoch
+					deferredHist.beginTxNum = plan.txRange.BeginTxNum
+					deferredHist.endTxNum = plan.txRange.EndTxNum
 				}
 			}
-			if historyStagingHasher == nil || plan.txRange == nil {
-				return errors.New("history staging: canonical history receipt has no block journal or tx range")
+		}
+		if !deferrable {
+			if err := domainChangeStage.FlushFinal(); err != nil {
+				return fmt.Errorf("flush block-final domain changes: %w", err)
 			}
-			complete, err := historyStagingHasher.Finish(block.Hash(), epoch, plan.txRange.BeginTxNum, plan.txRange.EndTxNum)
-			if err != nil {
-				return fmt.Errorf("history staging: complete canonical block %d: %w", block.Number(), err)
-			}
-			if err := rawdb.WriteHistoryStagingBlockComplete(bc.buffer, complete); err != nil {
-				return fmt.Errorf("history staging: write canonical block completion: %w", err)
+			if manager := bc.historyStaging.Load(); manager != nil {
+				epoch := bc.historyStagingReplayEpoch.Load()
+				if epoch == 0 {
+					epoch, err = manager.CurrentEpoch()
+					if err != nil {
+						return fmt.Errorf("history staging: read canonical epoch: %w", err)
+					}
+				}
+				if historyStagingHasher == nil || plan.txRange == nil {
+					return errors.New("history staging: canonical history receipt has no block journal or tx range")
+				}
+				complete, err := historyStagingHasher.Finish(block.Hash(), epoch, plan.txRange.BeginTxNum, plan.txRange.EndTxNum)
+				if err != nil {
+					return fmt.Errorf("history staging: complete canonical block %d: %w", block.Number(), err)
+				}
+				if err := rawdb.WriteHistoryStagingBlockComplete(bc.buffer, complete); err != nil {
+					return fmt.Errorf("history staging: write canonical block completion: %w", err)
+				}
 			}
 		}
 	}
@@ -2126,13 +2161,13 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	// it falls through to the synchronous commit below. With async off this guard
 	// is skipped entirely and the synchronous commit runs unchanged —
 	// byte-identical.
-	if bc.asyncCommit && plan.commit != nil {
+	if asyncCommitPath {
 		// The worker owns the commitment fold and publish tail. It combines
 		// those durations with the foreground snapshot and publishes exactly
 		// once after both halves complete; the foreground defer must not expose
 		// a partial per-block sample.
 		applyStatsDeferred = true
-		return bc.commitAsync(block, blockData, plan, statedb, dynProps, &stats, commitOpts, wasMaintenanceBlock, maintOldWitnesses, maintNewWitnesses, rewardAcctAddrs, txInfos, balanceTraceData)
+		return bc.commitAsync(block, blockData, plan, statedb, dynProps, &stats, commitOpts, wasMaintenanceBlock, maintOldWitnesses, maintNewWitnesses, rewardAcctAddrs, txInfos, balanceTraceData, deferredHist)
 	}
 
 	commitResult, err := plan.CommitState(block, commitOpts)

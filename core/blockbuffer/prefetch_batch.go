@@ -103,6 +103,17 @@ func (b *Buffer) PrefetchBatch(keys [][]byte, visit func(int, []byte, bool, erro
 		prefetchRecheckCachedPresent.Inc(cachedPresent)
 		prefetchRecheckCachedAbsent.Inc(cachedAbsent)
 	}()
+	var batchBuf [128]baseReadCachePrefetchItem
+	batch := batchBuf[:0]
+	var valueSlab []byte
+	flushCacheBatch := func() {
+		if len(batch) > 0 {
+			cache.prefetchBatch(batch)
+			batch = batch[:0]
+			valueSlab = valueSlab[:0]
+		}
+	}
+	defer flushCacheBatch()
 	for _, request := range pending {
 		key := keys[request.index]
 		attempts++
@@ -125,8 +136,18 @@ func (b *Buffer) PrefetchBatch(keys [][]byte, visit func(int, []byte, bool, erro
 		// nor a newly recycled cache allocation may escape its ownership scope.
 		var visitErr error
 		present, readErr := cursor.View(key, func(value []byte) error {
-			cache.prefetchIfEpoch(key, value, request.epoch)
+			start := len(valueSlab)
+			valueSlab = append(valueSlab, value...)
+			copiedValue := valueSlab[start:len(valueSlab):len(valueSlab)]
+			batch = append(batch, baseReadCachePrefetchItem{
+				key:   key,
+				value: copiedValue,
+				epoch: request.epoch,
+			})
 			visitErr = visit(request.index, value, true, nil)
+			if len(batch) == cap(batch) || len(valueSlab) >= 64<<10 {
+				flushCacheBatch()
+			}
 			return nil
 		})
 		if visitErr != nil {
@@ -138,7 +159,14 @@ func (b *Buffer) PrefetchBatch(keys [][]byte, visit func(int, []byte, bool, erro
 				// error. After a failed View, preserve the original retry path.
 				stableVersion = false
 			} else {
-				cache.prefetchMissingIfEpoch(key, request.epoch)
+				batch = append(batch, baseReadCachePrefetchItem{
+					key:     key,
+					epoch:   request.epoch,
+					missing: true,
+				})
+				if len(batch) == cap(batch) {
+					flushCacheBatch()
+				}
 			}
 			if err := visit(request.index, nil, false, readErr); err != nil {
 				return err

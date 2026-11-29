@@ -343,3 +343,66 @@ func TestPrefetchBatchRechecksSameSnapshot(t *testing.T) {
 		})
 	}
 }
+
+func TestPrefetchBatchMultiShardCoalescedAndConcurrentReaders(t *testing.T) {
+	disk, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := disk.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	const totalKeys = 300
+	keys := make([][]byte, 0, totalKeys)
+	for i := 0; i < totalKeys; i++ {
+		k := []byte(fmt.Sprintf("state-kv-batch-%04d", i))
+		keys = append(keys, k)
+		if i%3 != 0 {
+			if err := disk.Put(k, []byte(fmt.Sprintf("val-%04d", i))); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	b := New(disk)
+	b.SetBaseReadCacheSize(2 << 20)
+
+	errCh := make(chan error, 2)
+	go func() {
+		errCh <- b.PrefetchBatch(keys, func(i int, value []byte, present bool, err error) error {
+			if err != nil {
+				return err
+			}
+			wantPresent := i%3 != 0
+			if present != wantPresent {
+				return fmt.Errorf("row %d present=%t, want %t", i, present, wantPresent)
+			}
+			if wantPresent && string(value) != fmt.Sprintf("val-%04d", i) {
+				return fmt.Errorf("row %d value=%q", i, value)
+			}
+			return nil
+		})
+	}()
+	go func() {
+		for _, k := range keys {
+			_, _ = b.GetNoCopyCached(k)
+		}
+		errCh <- nil
+	}()
+	for range 2 {
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, k := range keys {
+		got, err := b.GetNoCopyCached(k)
+		if i%3 == 0 {
+			if !b.IsKeyNotFound(err) {
+				t.Fatalf("row %d expected ErrNotFound, got %v", i, err)
+			}
+		} else if err != nil || string(got) != fmt.Sprintf("val-%04d", i) {
+			t.Fatalf("row %d cached mismatch: %q / %v", i, got, err)
+		}
+	}
+}

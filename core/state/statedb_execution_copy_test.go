@@ -22,6 +22,7 @@ func TestStateObjectCopyFieldPolicy(t *testing.T) {
 		"wrapperEscaped": "reset-private-wrapper", "cacheTouched": "reset-working-set",
 		"cacheGeneration": "reset-working-set", "accountProto": "deep-copy-or-reencode",
 		"accountProtoLoaded": "reset-owned-by-copy", "dirty": "copy", "accountDirty": "copy",
+		"blockStartLatest": "reset-cache", "blockStartLatestExists": "reset-cache", "blockStartLatestLoaded": "reset-cache",
 		"accountMapsLoaded": "copy", "accountPermissionsLoaded": "copy",
 		"accountPermissionPoint": "deep-copy", "accountPermissionPointID": "copy",
 		"accountPermissionPointLoaded": "copy", "witnessPermissionSigner": "copy",

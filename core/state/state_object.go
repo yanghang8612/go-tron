@@ -131,6 +131,12 @@ type stateObject struct {
 	// rooted KV/storage/code changes so net-zero KV overlays can skip account
 	// trie updates at commit.
 	accountDirty bool
+	// blockStartLatest caches the pre-block flat AccountLatest envelope bytes
+	// when hydrated or committed on a reused StateDB so DomainCommitmentState can
+	// record account before-images without re-reading blockbuffer or Pebble.
+	blockStartLatest       []byte
+	blockStartLatestExists bool
+	blockStartLatestLoaded bool
 	// Split account fields are materialized only for full Account responses or
 	// the typed mutators that need them.
 	accountMapsLoaded        bool
