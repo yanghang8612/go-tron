@@ -374,3 +374,81 @@ func TestMetadataHistoryRoutingRetirementProtectsReadersAndPublishedPages(t *tes
 		})
 	}
 }
+
+func TestMetadataHistoryRoutingRequestCacheAvoidsMultiQueryThrash(t *testing.T) {
+	dir, m, queries := routingFixture(t)
+	// Build multiple single-source pages so at least 2 metadata routing pages exist.
+	for pass := 0; pass < 3; pass++ {
+		if _, built, err := BuildMetadataHistoryRoutingContext(context.Background(), dir, m, 1); err != nil || !built {
+			if pass < 2 {
+				t.Fatalf("build page %d: built=%v err=%v", pass, built, err)
+			}
+			break
+		} else {
+			ref, _, _ := BuildMetadataHistoryRoutingContext(context.Background(), dir, m, 1)
+			m, err = NewAggregator(dir).Integrate(m.VisibleTxStart, m.VisibleTxEnd, []SegmentRef{ref})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var pageRefs []SegmentRef
+	for _, ref := range m.Segments {
+		if ref.Kind == SegmentMetadataHistoryRouting {
+			pageRefs = append(pageRefs, ref)
+		}
+	}
+	if len(pageRefs) < 2 {
+		t.Fatalf("expected >= 2 metadata routing pages, got %d", len(pageRefs))
+	}
+
+	// Verify metadataHistoryRoutingReader retains both pages without evicting the first page.
+	reader := newMetadataHistoryRoutingReader(m)
+	var sourceRefs []SegmentRef
+	for _, ref := range m.Segments {
+		if ref.Kind == SegmentHistory && ref.normalizedDataset() == SegmentDatasetStateDomainChange {
+			sourceRefs = append(sourceRefs, ref)
+		}
+	}
+	cfg := DefaultDomainRegistry().byDataset[SegmentDatasetStateDomainChange]
+	for i := 0; i < 2 && i < len(sourceRefs); i++ {
+		accRef, ok := cfg.HistoryAccessorRef(m, sourceRefs[i])
+		if !ok {
+			t.Fatalf("missing accessor for %s", sourceRefs[i].Path)
+		}
+		pairID := systemHistoryRoutingPairID(sourceRefs[i], accRef)
+		if _, covered, err := reader.source(context.Background(), dir, sourceRefs[i], pairID); err != nil || !covered {
+			t.Fatalf("source %d lookup: covered=%v err=%v", i, covered, err)
+		}
+	}
+	if len(reader.pages) < 2 {
+		t.Fatalf("expected request cache to retain >= 2 pages, got %d", len(reader.pages))
+	}
+
+	// Verify batch lookup succeeds across multiple queries and rejects corrupt on-disk page on a fresh request.
+	metaQ := queries[7]
+	missingMeta := metaQ
+	missingMeta.Key = []byte("other-missing-metadata")
+	pinned, err := OpenPinnedManager(dir, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pinned.FirstStateDomainChangesContext(context.Background(), 1, 3, []StateHistoryQuery{metaQ, missingMeta}); err != nil {
+		t.Fatalf("FirstStateDomainChangesContext multi-meta: %v", err)
+	}
+	corruptData, err := os.ReadFile(filepath.Join(dir, pageRefs[0].Path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptData[len(corruptData)-1] ^= 1
+	if err := os.WriteFile(filepath.Join(dir, pageRefs[0].Path), corruptData, 0600); err != nil {
+		t.Fatal(err)
+	}
+	freshReader, err := OpenPinnedManager(dir, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := freshReader.FirstStateDomainChangesContext(context.Background(), 1, 3, []StateHistoryQuery{metaQ}); err == nil {
+		t.Fatal("corrupt on-disk metadata routing page accepted by fresh request")
+	}
+}

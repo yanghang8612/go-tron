@@ -2735,6 +2735,7 @@ func TestPersistentHistoryReaderOptimizedStorageUsesMetadataAndMasksLegacy(t *te
 type recordingBatchedColdHistoryStub struct {
 	batchedColdHistoryStub
 	keyBatches [][][]byte
+	domains    []kvdomains.KVDomain
 }
 
 func (s *recordingBatchedColdHistoryStub) FirstStateDomainChangesByKeysContext(ctx context.Context, fromTxNum, toTxNum uint64, flatDomain rawdb.StateFlatDomain, owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, keys [][]byte) (map[string]*rawdb.StateDomainChange, error) {
@@ -2743,6 +2744,7 @@ func (s *recordingBatchedColdHistoryStub) FirstStateDomainChangesByKeysContext(c
 		cp[i] = append([]byte(nil), k...)
 	}
 	s.keyBatches = append(s.keyBatches, cp)
+	s.domains = append(s.domains, domain)
 	return s.batchedColdHistoryStub.FirstStateDomainChangesByKeysContext(ctx, fromTxNum, toTxNum, flatDomain, owner, generation, domain, keys)
 }
 
@@ -2813,5 +2815,73 @@ func TestPersistentHistoryReaderStorageAtSkipsOptimizedBeforeActivationAndBatche
 	}
 	if !foundStorageBatch {
 		t.Fatalf("expected single 2-key ContractStorage batch after activation, got batches=%+v", coldB.keyBatches)
+	}
+}
+
+func TestPersistentHistoryReaderStorageAtSkipsColdMetadataScanWhenSameGeneration(t *testing.T) {
+	f := newHistoryFixture(t)
+	contract := testAddr(0x86)
+	slot := tcommon.Hash{0xD3}
+	want1 := tcommon.HexToHash("cafe01")
+	want2 := tcommon.HexToHash("cafe02")
+
+	// Block 1: deploy contract (TrxHash + Version=1) and set initial storage value.
+	f.applyBlock(tcommon.Hash{1}, func(s *StateDB) {
+		s.CreateAccount(contract, corepb.AccountType_Contract)
+		s.SetContract(contract, &contractpb.SmartContract{
+			ContractAddress: contract.Bytes(),
+			TrxHash:         bytes.Repeat([]byte{0x44}, 32),
+			Version:         1,
+		})
+		s.SetState(contract, slot, want1)
+	})
+	// Block 2: empty block inside cold range when prunedThrough=2.
+	f.applyBlock(tcommon.Hash{2}, func(*StateDB) {})
+	// Block 3: overwrite storage in hot range (>2), same generation.
+	f.applyBlock(tcommon.Hash{3}, func(s *StateDB) {
+		s.SetState(contract, slot, want2)
+	})
+	// Block 4: advance head without altering contract metadata or generation.
+	f.applyBlock(tcommon.Hash{4}, func(*StateDB) {})
+
+	// Case A: same generation at head -> StorageAt(block 1) queries cold range (1,2]
+	// for ContractStorage, but must NOT query cold ContractMetadata.
+	coldSameGen := &recordingBatchedColdHistoryStub{}
+	rSame := NewPersistentHistoryReaderWithColdHistory(f.disk, f.state, f.head, coldSameGen)
+	if err := rSame.SetHotHistoryBlockRange(2, f.head); err != nil {
+		t.Fatal(err)
+	}
+	got1, err := rSame.StorageAt(contract, slot, 1)
+	if err != nil || got1 != want1 {
+		t.Fatalf("same-gen StorageAt(1) = %x, %v; want %x", got1, err, want1)
+	}
+	if len(coldSameGen.domains) == 0 {
+		t.Fatalf("expected cold history query for ContractStorage, got none")
+	}
+	for _, d := range coldSameGen.domains {
+		if d == kvdomains.ContractMetadata {
+			t.Fatalf("unexpected cold ContractMetadata query when head generation matches: domains=%+v", coldSameGen.domains)
+		}
+	}
+
+	// Case B: SelfDestruct + redeploy bumps generation -> must fall back cleanly.
+	f.applyBlock(tcommon.Hash{5}, func(s *StateDB) { s.SelfDestruct(contract) })
+	f.applyBlock(tcommon.Hash{6}, func(s *StateDB) {
+		s.CreateAccount(contract, corepb.AccountType_Contract)
+		s.SetContract(contract, &contractpb.SmartContract{
+			ContractAddress: contract.Bytes(),
+			TrxHash:         bytes.Repeat([]byte{0x55}, 32),
+			Version:         0,
+		})
+		s.SetState(contract, slot, tcommon.HexToHash("beef"))
+	})
+	coldDiffGen := &recordingBatchedColdHistoryStub{}
+	rDiff := NewPersistentHistoryReaderWithColdHistory(f.disk, f.state, f.head, coldDiffGen)
+	if err := rDiff.SetHotHistoryBlockRange(1, f.head); err != nil {
+		t.Fatal(err)
+	}
+	gotOld, err := rDiff.StorageAt(contract, slot, 1)
+	if err != nil || gotOld != want1 {
+		t.Fatalf("cross-gen StorageAt(1) = %x, %v; want %x", gotOld, err, want1)
 	}
 }

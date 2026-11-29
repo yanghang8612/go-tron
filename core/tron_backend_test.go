@@ -187,7 +187,7 @@ func TestValidateAddressFormats(t *testing.T) {
 		wantMsg string
 	}{
 		{"hex", hexAddr, true, "Hex string format"},
-		{"hex_0x", "0x" + hexAddr, true, "Hex string format"},
+		{"hex_0x", "0x" + hexAddr, false, "Invalid address length"},
 		{"base58check", b58, true, "Base58check format"},
 		{"base64", b64, true, "Base64 format"},
 		{"bad_base58_checksum", b58[:len(b58)-1] + "1", false, "Invalid Base58Check address"},

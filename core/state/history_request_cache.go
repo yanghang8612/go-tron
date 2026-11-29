@@ -250,6 +250,13 @@ func (r *PersistentHistoryReader) PrefetchExecutionAt(block uint64, caller, cont
 				add(kvdomains.SystemForkVote, rawdb.ForkStatsStateKey(version))
 			}
 		} else {
+			if latest, err := r.latestAtHead(); err == nil && latest != nil {
+				if headGen, _, genErr := latest.KVGeneration(owner); genErr == nil && headGen == envelope.AccountKVGeneration {
+					if _, headMetaOK, metaErr := latest.KVLatest(owner, envelope.AccountKVGeneration, kvdomains.ContractMetadata, contractMetaKVKey); metaErr == nil && !headMetaOK {
+						continue
+					}
+				}
+			}
 			add(kvdomains.ContractMetadata, contractMetaKVKey)
 		}
 	}

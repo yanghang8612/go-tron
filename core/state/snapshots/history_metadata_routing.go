@@ -22,8 +22,59 @@ const metadataRoutingPageSources = 256
 const metadataRoutingBloomBytes = 1024
 const metadataRoutingHeaderBytes = 32
 const metadataRoutingMaxPageBytes = metadataRoutingHeaderBytes + metadataRoutingPageSources*(40+metadataRoutingBloomBytes)
+const metadataRoutingSharedCachePages = 64
+const metadataRoutingRequestCachePages = 128
 
 var metadataRoutingMagic = [8]byte{'G', 'T', 'M', 'E', 'T', 'R', '0', '1'}
+
+type metadataRoutingCacheKey struct {
+	digest    [sha256.Size]byte
+	rows      uint64
+	fromTxNum uint64
+	toTxNum   uint64
+}
+
+type metadataRoutingPageCache struct {
+	mu      sync.Mutex
+	entries map[metadataRoutingCacheKey]map[[32]byte]metadataSourceFilter
+	fifo    []metadataRoutingCacheKey
+	next    int
+	limit   int
+}
+
+var sharedMetadataHistoryRouting = &metadataRoutingPageCache{limit: metadataRoutingSharedCachePages}
+
+func (c *metadataRoutingPageCache) get(key metadataRoutingCacheKey) (map[[32]byte]metadataSourceFilter, bool) {
+	if c == nil || c.limit <= 0 {
+		return nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	rows, ok := c.entries[key]
+	return rows, ok
+}
+
+func (c *metadataRoutingPageCache) put(key metadataRoutingCacheKey, rows map[[32]byte]metadataSourceFilter) {
+	if c == nil || c.limit <= 0 || rows == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[metadataRoutingCacheKey]map[[32]byte]metadataSourceFilter, c.limit)
+	}
+	if _, ok := c.entries[key]; ok {
+		return
+	}
+	if len(c.fifo) < c.limit {
+		c.fifo = append(c.fifo, key)
+	} else {
+		delete(c.entries, c.fifo[c.next])
+		c.fifo[c.next] = key
+		c.next = (c.next + 1) % c.limit
+	}
+	c.entries[key] = rows
+}
 
 var metadataRoutingRefreshCursor struct {
 	sync.Mutex
@@ -108,6 +159,10 @@ func readMetadataHistoryRouting(ctx context.Context, dir string, ref SegmentRef)
 	if fmt.Sprintf("sha256:%x", sum) != ref.Checksum {
 		return nil, errors.New("snapshots: metadata routing checksum mismatch")
 	}
+	cacheKey := metadataRoutingCacheKey{digest: sum, rows: ref.Rows, fromTxNum: ref.FromTxNum, toTxNum: ref.ToTxNum}
+	if cached, ok := sharedMetadataHistoryRouting.get(cacheKey); ok {
+		return cached, nil
+	}
 	if !bytes.Equal(data[:8], metadataRoutingMagic[:]) || binary.BigEndian.Uint32(data[8:12]) != 1 || binary.BigEndian.Uint32(data[12:16]) != uint32(ref.Rows) || binary.BigEndian.Uint64(data[16:24]) != ref.FromTxNum || binary.BigEndian.Uint64(data[24:32]) != ref.ToTxNum {
 		return nil, errors.New("snapshots: metadata routing header mismatch")
 	}
@@ -141,15 +196,17 @@ func readMetadataHistoryRouting(ctx context.Context, dir string, ref SegmentRef)
 	if pos != len(data) {
 		return nil, errors.New("snapshots: trailing metadata routing data")
 	}
+	sharedMetadataHistoryRouting.put(cacheKey, rows)
 	return rows, nil
 }
 
-// A request keeps only one authenticated page at a time. Source history refs
-// are visited in range order; worst-case resident filter bytes stay page-sized.
+// A request keeps a bounded cache of authenticated pages in FIFO order so multi-key
+// batches across newHistoryCandidatePlan and FirstStateDomainChangesContext never
+// repeatedly reopen or re-parse the same routing pages.
 type metadataHistoryRoutingReader struct {
-	refs   []SegmentRef
-	loaded string
-	rows   map[[32]byte]metadataSourceFilter
+	refs  []SegmentRef
+	pages map[string]map[[32]byte]metadataSourceFilter
+	order []string
 }
 
 func newMetadataHistoryRoutingReader(manifest *Manifest) *metadataHistoryRoutingReader {
@@ -169,14 +226,25 @@ func (r *metadataHistoryRoutingReader) source(ctx context.Context, dir string, h
 		return metadataSourceFilter{}, false, nil
 	}
 	ref := r.refs[i]
-	if r.loaded != ref.Path {
-		rows, err := readMetadataHistoryRouting(ctx, dir, ref)
+	rows, ok := r.pages[ref.Path]
+	if !ok {
+		var err error
+		rows, err = readMetadataHistoryRouting(ctx, dir, ref)
 		if err != nil {
 			return metadataSourceFilter{}, false, err
 		}
-		r.rows, r.loaded = rows, ref.Path
+		if r.pages == nil {
+			r.pages = make(map[string]map[[32]byte]metadataSourceFilter)
+		}
+		if len(r.order) >= metadataRoutingRequestCachePages {
+			evict := r.order[0]
+			r.order = r.order[1:]
+			delete(r.pages, evict)
+		}
+		r.pages[ref.Path] = rows
+		r.order = append(r.order, ref.Path)
 	}
-	f, found := r.rows[id]
+	f, found := rows[id]
 	return f, found, nil
 }
 
