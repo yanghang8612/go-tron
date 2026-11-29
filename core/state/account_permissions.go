@@ -95,32 +95,65 @@ func (s *StateDB) WitnessPermissionAddress(addr common.Address) common.Address {
 // The returned permission is read-only. Pending writes and deletes are visible
 // because the decoding read merges the StateDB dirty overlay with the latest
 // store while retaining the public GetAccountKV ownership boundary.
+func accountPermissionRowKey(id int32) ([]byte, bool) {
+	switch id {
+	case 0:
+		return accountOwnerPermissionKey, true
+	case 1:
+		return accountWitnessPermissionKey, true
+	default:
+		if id < 2 {
+			return nil, false
+		}
+		return accountActivePermissionKey(id), true
+	}
+}
+
 func (s *StateDB) AccountPermissionByID(addr common.Address, id int32) (_ *corepb.Permission, err error) {
 	defer func() {
 		if err != nil {
 			err = s.recordStateError(fmt.Sprintf("read account permission %s id=%d", addr.Hex(), id), err)
 		}
 	}()
-	var key []byte
-	switch id {
-	case 0:
-		key = accountOwnerPermissionKey
-	case 1:
-		key = accountWitnessPermissionKey
-	default:
-		if id < 2 {
-			return nil, nil
-		}
-		key = accountActivePermissionKey(id)
+	key, valid := accountPermissionRowKey(id)
+	if !valid {
+		return nil, nil
 	}
-	// Cached permission materialization may outlive a transaction boundary.
-	// Record the exact row before consulting it so a preceding permission update
-	// still invalidates a worker result that hits the object cache.
-	s.recordAccountKVRead(addr, kvdomains.AccountPermissionAux, key)
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
 	if obj == nil || obj.deleted {
 		return nil, nil
 	}
+	return s.accountPermissionByKeyFromObject(obj, addr, id, key)
+}
+
+// AccountPermissionOrMissing checks account existence and resolves permission
+// id in a single stateObject lookup for transaction envelope validation.
+func (s *StateDB) AccountPermissionOrMissing(addr common.Address, id int32) (_ *corepb.Permission, exists bool, err error) {
+	defer func() {
+		if err != nil {
+			err = s.recordStateError(fmt.Sprintf("read account permission %s id=%d", addr.Hex(), id), err)
+		}
+	}()
+	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	if obj == nil || obj.deleted {
+		return nil, false, nil
+	}
+	key, valid := accountPermissionRowKey(id)
+	if !valid {
+		return nil, true, nil
+	}
+	perm, err := s.accountPermissionByKeyFromObject(obj, addr, id, key)
+	if err != nil {
+		return nil, true, err
+	}
+	return perm, true, nil
+}
+
+func (s *StateDB) accountPermissionByKeyFromObject(obj *stateObject, addr common.Address, id int32, key []byte) (*corepb.Permission, error) {
+	// Cached permission materialization may outlive a transaction boundary.
+	// Record the exact row before consulting it so a preceding permission update
+	// still invalidates a worker result that hits the object cache.
+	s.recordAccountKVRead(addr, kvdomains.AccountPermissionAux, key)
 
 	// Reuse an already-materialized permission set. This preserves the existing
 	// live-object semantics for callers that obtained and retained GetAccount's

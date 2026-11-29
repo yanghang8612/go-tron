@@ -2069,11 +2069,17 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 		return fmt.Errorf("flush rooted dynamic properties: %w", err)
 	}
 	var deferredHist *deferredHistoryFlush
+	historyHandedOff := false
+	defer func() {
+		if !historyHandedOff && deferredHist != nil && deferredHist.release != nil {
+			deferredHist.release()
+		}
+	}()
 	asyncCommitPath := bc.asyncCommit && plan.commit != nil
 	if domainChangeStage != nil {
 		deferrable := false
 		if asyncCommitPath {
-			changes, pubCfg, ok, collectErr := domainChangeStage.CollectFinal()
+			changes, pubCfg, releaseArena, ok, collectErr := domainChangeStage.CollectFinal()
 			if collectErr != nil {
 				return fmt.Errorf("collect block-final domain changes: %w", collectErr)
 			}
@@ -2082,6 +2088,7 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 				deferredHist = &deferredHistoryFlush{
 					changes:    changes,
 					cfg:        pubCfg,
+					release:    releaseArena,
 					hasChanges: len(changes) > 0,
 				}
 				if manager := bc.historyStaging.Load(); manager != nil {
@@ -2167,6 +2174,7 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 		// once after both halves complete; the foreground defer must not expose
 		// a partial per-block sample.
 		applyStatsDeferred = true
+		historyHandedOff = true
 		return bc.commitAsync(block, blockData, plan, statedb, dynProps, &stats, commitOpts, wasMaintenanceBlock, maintOldWitnesses, maintNewWitnesses, rewardAcctAddrs, txInfos, balanceTraceData, deferredHist)
 	}
 

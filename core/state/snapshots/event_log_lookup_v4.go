@@ -460,34 +460,56 @@ func readEventLogLookupV4KeyBlockBytes(file io.ReaderAt, offset, length uint64, 
 }
 
 func readEventLogLookupV4Records(file io.ReaderAt, offset, length uint64, h eventLogLookupV4Header, block eventLogLookupV4Block) ([]eventLogLookupV4Record, uint64, error) {
+	records, _, _, storedLen, err := decodeEventLogLookupV4Block(file, offset, length, h, block, true)
+	if err != nil {
+		return nil, 0, err
+	}
+	return records, storedLen, nil
+}
+
+func readEventLogLookupV4KeySlab(file io.ReaderAt, offset, length uint64, h eventLogLookupV4Header, block eventLogLookupV4Block) ([]byte, uint32, uint64, error) {
+	_, keySlab, keyCount, storedLen, err := decodeEventLogLookupV4Block(file, offset, length, h, block, false)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return keySlab, keyCount, storedLen, nil
+}
+
+func decodeEventLogLookupV4Block(file io.ReaderAt, offset, length uint64, h eventLogLookupV4Header, block eventLogLookupV4Block, wantRecords bool) ([]eventLogLookupV4Record, []byte, uint32, uint64, error) {
 	var storedScratch, decodedScratch []byte
 	decoded, storedLen, err := readEventLogLookupV4KeyBlockBytes(file, offset, length, h, block, &storedScratch, &decodedScratch)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, 0, err
 	}
 	keyDataStart := offset + eventLogLookupV4HeaderSize + h.blockDirLen
 	postingStart := keyDataStart + h.keyDataLen
 	cursor := 0
 	postingCursor := block.basePostingOff
-	records := make([]eventLogLookupV4Record, 0, block.keyCount)
+	keySize := int(h.keySize)
+	keySlab := make([]byte, int(block.keyCount)*keySize)
+	var records []eventLogLookupV4Record
+	if wantRecords {
+		records = make([]eventLogLookupV4Record, 0, block.keyCount)
+	}
 	var previous []byte
 	for i := uint32(0); i < block.keyCount; i++ {
 		prefix, err := consumeEventLogV4LookupUvarint(decoded, &cursor)
 		if err != nil || prefix > uint64(len(previous)) || prefix > uint64(h.keySize) || (i == 0 && prefix != 0) {
-			return nil, 0, errors.New("snapshots: invalid V5 compact lookup key prefix")
+			return nil, nil, 0, 0, errors.New("snapshots: invalid V5 compact lookup key prefix")
 		}
-		suffixLen := int(h.keySize) - int(prefix)
+		suffixLen := keySize - int(prefix)
 		if suffixLen > len(decoded)-cursor {
-			return nil, 0, io.ErrUnexpectedEOF
+			return nil, nil, 0, 0, io.ErrUnexpectedEOF
 		}
-		key := make([]byte, h.keySize)
+		keyOff := int(i) * keySize
+		key := keySlab[keyOff : keyOff+keySize : keyOff+keySize]
 		copy(key, previous[:prefix])
 		copy(key[prefix:], decoded[cursor:cursor+suffixLen])
 		cursor += suffixLen
 
 		tag, err := consumeEventLogV4LookupUvarint(decoded, &cursor)
 		if err != nil {
-			return nil, 0, err
+			return nil, nil, 0, 0, err
 		}
 		rec := eventLogLookupV4Record{key: key}
 		if tag&1 == 0 {
@@ -497,23 +519,23 @@ func readEventLogLookupV4Records(file io.ReaderAt, offset, length uint64, h even
 		} else {
 			countDelta := tag >> 1
 			if countDelta > math.MaxUint64-2 {
-				return nil, 0, errors.New("snapshots: V5 compact lookup posting count overflows")
+				return nil, nil, 0, 0, errors.New("snapshots: V5 compact lookup posting count overflows")
 			}
 			postingCount := countDelta + 2
 			postingLen, err := consumeEventLogV4LookupUvarint(decoded, &cursor)
 			if err != nil {
-				return nil, 0, err
+				return nil, nil, 0, 0, err
 			}
 			if len(decoded)-cursor < 4 {
-				return nil, 0, io.ErrUnexpectedEOF
+				return nil, nil, 0, 0, io.ErrUnexpectedEOF
 			}
 			checksum := binary.BigEndian.Uint32(decoded[cursor : cursor+4])
 			cursor += 4
 			if postingCursor > h.postingDataLen || postingLen > h.postingDataLen-postingCursor || postingStart+postingCursor+postingLen > offset+length {
-				return nil, 0, errors.New("snapshots: V5 compact lookup postings outside section")
+				return nil, nil, 0, 0, errors.New("snapshots: V5 compact lookup postings outside section")
 			}
 			if postingCount > postingLen {
-				return nil, 0, errors.New("snapshots: V5 compact lookup posting count exceeds encoded bytes")
+				return nil, nil, 0, 0, errors.New("snapshots: V5 compact lookup posting count exceeds encoded bytes")
 			}
 			rec.postingOff = postingCursor
 			rec.postingLen = postingLen
@@ -522,18 +544,20 @@ func readEventLogLookupV4Records(file io.ReaderAt, offset, length uint64, h even
 			postingCursor += postingLen
 		}
 		if i == 0 && !bytes.Equal(key, block.firstKey) {
-			return nil, 0, errors.New("snapshots: V5 compact lookup first key mismatch")
+			return nil, nil, 0, 0, errors.New("snapshots: V5 compact lookup first key mismatch")
 		}
 		if i > 0 && bytes.Compare(previous, key) >= 0 {
-			return nil, 0, errors.New("snapshots: V5 compact lookup keys not sorted")
+			return nil, nil, 0, 0, errors.New("snapshots: V5 compact lookup keys not sorted")
 		}
-		records = append(records, rec)
+		if wantRecords {
+			records = append(records, rec)
+		}
 		previous = key
 	}
 	if cursor != len(decoded) {
-		return nil, 0, errors.New("snapshots: V5 compact lookup key block trailing bytes")
+		return nil, nil, 0, 0, errors.New("snapshots: V5 compact lookup key block trailing bytes")
 	}
-	return records, storedLen, nil
+	return records, keySlab, block.keyCount, storedLen, nil
 }
 
 func readEventLogLookupV4RecordRows(file io.ReaderAt, offset, length uint64, h eventLogLookupV4Header, record eventLogLookupV4Record, maxRows uint64) ([]uint64, error) {

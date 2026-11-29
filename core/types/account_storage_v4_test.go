@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"testing"
 
+	"github.com/tronprotocol/go-tron/common"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -116,3 +117,67 @@ func TestAccountStorageCoreV4SparseOverheadIsBounded(t *testing.T) {
 		t.Fatalf("sparse native size = %d, legacy protobuf = %d", len(native), len(legacy))
 	}
 }
+
+func TestUnmarshalAccountStorageCoreV4OwnerElidedSingleAlloc(t *testing.T) {
+	owner := common.BytesToAddress([]byte{0x41, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa})
+	pb := &corepb.Account{
+		Address:               owner[:],
+		Type:                  corepb.AccountType_Normal,
+		Balance:               987654321,
+		NetUsage:              1200,
+		LatestOprationTime:    1700000000000,
+		FreeNetUsage:          300,
+		LatestConsumeFreeTime: 1699999999000,
+		NetWindowSize:         28800,
+		NetWindowOptimized:    true,
+	}
+	encoded, err := NewAccountFromPB(pb).MarshalStorageCoreV4(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := UnmarshalAccountStorageCoreV4(encoded, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Address() != owner || got.Balance() != pb.Balance || got.Proto().GetNetUsage() != pb.NetUsage || !got.Proto().GetNetWindowOptimized() {
+		t.Fatalf("roundtrip mismatch: %+v", got.Proto())
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		acc, err := UnmarshalAccountStorageCoreV4(encoded, owner)
+		if err != nil || acc == nil {
+			t.Fatalf("unexpected err=%v acc=%v", err, acc)
+		}
+	})
+	if allocs > 1 {
+		t.Fatalf("UnmarshalAccountStorageCoreV4 allocs = %.1f, want <= 1", allocs)
+	}
+}
+
+func BenchmarkUnmarshalAccountStorageCoreV4(b *testing.B) {
+	owner := common.BytesToAddress([]byte{0x41, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa})
+	pb := &corepb.Account{
+		Address:               owner[:],
+		Balance:               987654321,
+		NetUsage:              1200,
+		LatestOprationTime:    1700000000000,
+		FreeNetUsage:          300,
+		LatestConsumeFreeTime: 1699999999000,
+		NetWindowSize:         28800,
+		NetWindowOptimized:    true,
+	}
+	encoded, err := NewAccountFromPB(pb).MarshalStorageCoreV4(owner)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		acc, err := UnmarshalAccountStorageCoreV4(encoded, owner)
+		if err != nil {
+			b.Fatal(err)
+		}
+		benchmarkUnmarshaledAccount = acc
+	}
+}
+
+var benchmarkUnmarshaledAccount *Account

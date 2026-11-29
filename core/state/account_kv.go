@@ -168,6 +168,7 @@ type accountKVLatestBatch struct {
 	// across the entire inflight window each block. If commitBlock ever moves
 	// backward, pendingBlocksBroken falls back safely to the full-map scan.
 	pendingBlocks       []pendingBlockKeys
+	freeBlockBuckets    []pendingBlockKeys
 	pendingBlocksHead   int
 	pendingBlocksBroken bool
 	generation          func(tcommon.Address) (uint64, error)
@@ -768,7 +769,11 @@ func (w *accountKVLatestBatch) prunePendingWithBatchState(cutoff uint64, provenN
 		return
 	}
 	if len(w.pending) == 0 && len(w.accountPending) == 0 && len(w.generationPending) == 0 {
-		w.pendingBlocks = nil
+		for i := w.pendingBlocksHead; i < len(w.pendingBlocks); i++ {
+			w.recyclePendingBlockBucket(w.pendingBlocks[i])
+			w.pendingBlocks[i] = pendingBlockKeys{}
+		}
+		w.pendingBlocks = w.pendingBlocks[:0]
 		w.pendingBlocksHead = 0
 		w.pendingBlocksBroken = false
 		return
@@ -855,6 +860,7 @@ func (w *accountKVLatestBatch) prunePendingWithBatchState(cutoff uint64, provenN
 			b.generation = b.generation[:keepGen]
 
 			if len(b.kv) == 0 && len(b.account) == 0 && len(b.generation) == 0 {
+				w.recyclePendingBlockBucket(*b)
 				*b = pendingBlockKeys{}
 			} else {
 				if dst != end {
@@ -1471,6 +1477,40 @@ func (w *accountKVLatestBatch) pendingPrefixKeys(group accountKVLatestPendingGro
 	return keys, true
 }
 
+func (w *accountKVLatestBatch) recyclePendingBlockBucket(b pendingBlockKeys) {
+	clear(b.kv)
+	b.number = 0
+	if cap(b.kv) > 16384 {
+		b.kv = nil
+	} else {
+		b.kv = b.kv[:0]
+	}
+	if cap(b.account) > 4096 {
+		b.account = nil
+	} else {
+		b.account = b.account[:0]
+	}
+	if cap(b.generation) > 4096 {
+		b.generation = nil
+	} else {
+		b.generation = b.generation[:0]
+	}
+	if len(w.freeBlockBuckets) < 16 && (cap(b.kv) > 0 || cap(b.account) > 0 || cap(b.generation) > 0) {
+		w.freeBlockBuckets = append(w.freeBlockBuckets, b)
+	}
+}
+
+func (w *accountKVLatestBatch) takePendingBlockBucket(blockNum uint64) pendingBlockKeys {
+	if n := len(w.freeBlockBuckets); n > 0 {
+		b := w.freeBlockBuckets[n-1]
+		w.freeBlockBuckets[n-1] = pendingBlockKeys{}
+		w.freeBlockBuckets = w.freeBlockBuckets[:n-1]
+		b.number = blockNum
+		return b
+	}
+	return pendingBlockKeys{number: blockNum}
+}
+
 func (w *accountKVLatestBatch) currentPendingBlockBucket() *pendingBlockKeys {
 	if w.pendingBlocksBroken {
 		return nil
@@ -1483,12 +1523,14 @@ func (w *accountKVLatestBatch) currentPendingBlockBucket() *pendingBlockKeys {
 		if w.commitBlock < last.number {
 			w.pendingBlocksBroken = true
 			clear(w.pendingBlocks)
+			clear(w.freeBlockBuckets)
 			w.pendingBlocks = nil
+			w.freeBlockBuckets = nil
 			w.pendingBlocksHead = 0
 			return nil
 		}
 	}
-	w.pendingBlocks = append(w.pendingBlocks, pendingBlockKeys{number: w.commitBlock})
+	w.pendingBlocks = append(w.pendingBlocks, w.takePendingBlockBucket(w.commitBlock))
 	return &w.pendingBlocks[len(w.pendingBlocks)-1]
 }
 

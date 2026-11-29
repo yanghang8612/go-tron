@@ -69,6 +69,7 @@ func resolveCommitPipelineDepth() int {
 type deferredHistoryFlush struct {
 	changes       []*rawdb.StateDomainChange
 	cfg           state.StateDomainChangePublicationConfig
+	release       func()
 	hasChanges    bool
 	stagingHasher *rawdb.HistoryStagingBlockHasher
 	stagingEpoch  uint64
@@ -204,6 +205,12 @@ func (bc *BlockChain) commitAsync(
 	balanceTrace *blockBalanceTraceData,
 	deferredHistory *deferredHistoryFlush,
 ) (retErr error) {
+	historyHandedOff := false
+	defer func() {
+		if !historyHandedOff && deferredHistory != nil && deferredHistory.release != nil {
+			deferredHistory.release()
+		}
+	}()
 	// 1. Write latest-domain rows to the scope + capture the fold inputs. On the
 	//    deep pipeline (depth>2) tag the scoped latest writer so its prunePending
 	//    verifies durability before dropping read-your-writes overlay entries — the
@@ -280,6 +287,7 @@ func (bc *BlockChain) commitAsync(
 	//    block's layer.
 	plan.txInfoBatchHandedOff = true
 	capturedHandedOff = true
+	historyHandedOff = true
 	bc.enqueueCommit(job)
 
 	// 6. Flush the scope's latest-domain rows + drop solidified buffer layers,
@@ -431,6 +439,9 @@ func (bc *BlockChain) discardCommitJob(job *commitJob) {
 	bc.commitPending.done()
 	job.txInfoBatchPool.release(job.txInfoBatch)
 	job.captured.Release()
+	if job.deferredHistory != nil && job.deferredHistory.release != nil {
+		job.deferredHistory.release()
+	}
 	bc.buffer.DiscardInflight(job.layer)
 }
 
@@ -438,6 +449,9 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 	defer bc.commitPending.done()
 	defer job.txInfoBatchPool.release(job.txInfoBatch)
 	defer job.captured.Release()
+	if job.deferredHistory != nil && job.deferredHistory.release != nil {
+		defer job.deferredHistory.release()
+	}
 	if errPtr := bc.commitErr.Load(); errPtr != nil {
 		bc.buffer.DiscardInflight(job.layer)
 		return

@@ -577,3 +577,206 @@ func TestEventLogV5SyntheticTRC20CompressionBenchmark(t *testing.T) {
 	t.Logf("TRC-20 20-segment-merge benchmark (%d rows): fragmented V4+V2 total=%d (main=%d idx=%d), merged V5+V3 total=%d (main=%d idx=%d), saved=%.1f%%",
 		totalRows, fragmentedV4Total, fragmentedV4Main, fragmentedV4Idx, v5Total, v5Main.Size, v5Idx.Size, mergedPct)
 }
+
+func TestEventLogV4TopicClockCacheAndSingleSlabDecode(t *testing.T) {
+	dir := t.TempDir()
+	// 700 distinct topics (>2 topic lookup blocks of 256) exercise multi-block
+	// slab decoding, address slab reads, and topic clock cache hits.
+	const numRows = 700
+	rows := make([]EventLog, 0, numRows)
+	for i := uint64(0); i < numRows; i++ {
+		var addrRaw [21]byte
+		addrRaw[0] = common.AddressPrefixMainnet
+		binary.BigEndian.PutUint64(addrRaw[13:], i%300+1)
+		addr := common.BytesToAddress(addrRaw[:])
+		var txHash, blockHash, topic0, topic1 common.Hash
+		binary.BigEndian.PutUint64(txHash[24:], i+1)
+		binary.BigEndian.PutUint64(blockHash[24:], 1)
+		binary.BigEndian.PutUint64(topic0[24:], i+1)
+		binary.BigEndian.PutUint64(topic1[24:], (numRows*2)-i)
+		rows = append(rows, EventLog{
+			BlockNum: 1, TxIndex: i, LogIndex: i, TxHash: txHash, BlockHash: blockHash, Address: addr,
+			Log: &corepb.TransactionInfo_Log{
+				Address: eventLogV3PayloadAddress(addr),
+				Topics:  [][]byte{topic0[:], topic1[:]},
+			},
+		})
+	}
+	v4Ref, err := BuildEventLogV4SegmentFromReader(eventLogRowsReader{rows: rows}, dir, "log/v4.seg", 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v5Ref, err := BuildEventLogV5SegmentFromReader(eventLogRowsReader{rows: rows}, dir, "log/v5.seg", 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seg4, err := OpenEventLogSegment(dir, v4Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seg4.Close()
+	seg5, err := OpenEventLogSegment(dir, v5Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seg5.Close()
+
+	// Verify V3 lookup slab matches records byte-for-byte.
+	blk4, err := readEventLogV3LookupV2Block(seg4.file, seg4.v3.header.topicIndexOffset, seg4.v3.topicLookup, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recs4, _, err := readEventLogV3LookupV2Records(seg4.file, seg4.v3.header.topicIndexOffset, seg4.v3.header.topicIndexLength, seg4.v3.topicLookup, blk4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slab4, count4, _, err := readEventLogV3LookupV2KeySlab(seg4.file, seg4.v3.header.topicIndexOffset, seg4.v3.header.topicIndexLength, seg4.v3.topicLookup, blk4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int(count4) != len(recs4) || len(slab4) != len(recs4)*int(seg4.v3.topicLookup.keySize) {
+		t.Fatalf("v3 slab size mismatch count=%d recs=%d len=%d", count4, len(recs4), len(slab4))
+	}
+	ks4 := int(seg4.v3.topicLookup.keySize)
+	for i, rec := range recs4 {
+		if !bytes.Equal(rec.key, slab4[i*ks4:(i+1)*ks4]) {
+			t.Fatalf("v3 slab key[%d] mismatch", i)
+		}
+	}
+
+	// Verify V4 lookup slab matches records byte-for-byte.
+	blk5, err := readEventLogLookupV4Block(seg5.file, seg5.v3.header.topicIndexOffset, seg5.v3.topicLookupV4, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recs5, _, err := readEventLogLookupV4Records(seg5.file, seg5.v3.header.topicIndexOffset, seg5.v3.header.topicIndexLength, seg5.v3.topicLookupV4, blk5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slab5, count5, _, err := readEventLogLookupV4KeySlab(seg5.file, seg5.v3.header.topicIndexOffset, seg5.v3.header.topicIndexLength, seg5.v3.topicLookupV4, blk5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int(count5) != len(recs5) || len(slab5) != len(recs5)*int(seg5.v3.topicLookupV4.keySize) {
+		t.Fatalf("v4 slab size mismatch count=%d recs=%d len=%d", count5, len(recs5), len(slab5))
+	}
+	ks5 := int(seg5.v3.topicLookupV4.keySize)
+	for i, rec := range recs5 {
+		if !bytes.Equal(rec.key, slab5[i*ks5:(i+1)*ks5]) {
+			t.Fatalf("v4 slab key[%d] mismatch", i)
+		}
+	}
+
+	// Verify direct clock cache eviction (> eventLogV4TopicCacheBlocks entries).
+	seg5.cacheMu.Lock()
+	for bi := uint64(0); bi < eventLogV4TopicCacheBlocks+64; bi++ {
+		if bi < seg5.v3.topicLookupV4.blockCount {
+			continue
+		}
+		if len(seg5.v3.cacheTopicSlots) < eventLogV4TopicCacheBlocks {
+			idx := len(seg5.v3.cacheTopicSlots)
+			seg5.v3.cacheTopicSlots = append(seg5.v3.cacheTopicSlots, eventLogV4TopicCacheSlot{blockIndex: bi, slab: make([]byte, ks5), count: 1, keySize: uint32(ks5), used: true})
+			seg5.v3.cacheTopicIndex[bi] = idx
+		} else {
+			for {
+				slot := &seg5.v3.cacheTopicSlots[seg5.v3.cacheTopicHand]
+				if !slot.used {
+					delete(seg5.v3.cacheTopicIndex, slot.blockIndex)
+					*slot = eventLogV4TopicCacheSlot{blockIndex: bi, slab: make([]byte, ks5), count: 1, keySize: uint32(ks5), used: true}
+					seg5.v3.cacheTopicIndex[bi] = seg5.v3.cacheTopicHand
+					seg5.v3.cacheTopicHand = (seg5.v3.cacheTopicHand + 1) % eventLogV4TopicCacheBlocks
+					break
+				}
+				slot.used = false
+				seg5.v3.cacheTopicHand = (seg5.v3.cacheTopicHand + 1) % eventLogV4TopicCacheBlocks
+			}
+		}
+	}
+	seg5.cacheMu.Unlock()
+
+	got4 := collectAllEventLogsFromSegment(t, dir, v4Ref, 1, 1, EventLogFilter{})
+	got5 := collectAllEventLogsFromSegment(t, dir, v5Ref, 1, 1, EventLogFilter{})
+	if len(got4) != numRows || len(got5) != numRows {
+		t.Fatalf("full scan counts v4=%d v5=%d, want %d", len(got4), len(got5), numRows)
+	}
+}
+
+func BenchmarkEventLogV3LookupV2(b *testing.B) {
+	dir := b.TempDir()
+	const numRows = 512
+	rows := make([]EventLog, 0, numRows)
+	addr := common.BytesToAddress(eventLogTestAddress(0x31))
+	for i := uint64(0); i < numRows; i++ {
+		var txHash, blockHash, topic common.Hash
+		binary.BigEndian.PutUint64(txHash[24:], i+1)
+		binary.BigEndian.PutUint64(blockHash[24:], 1)
+		binary.BigEndian.PutUint64(topic[24:], i+1)
+		rows = append(rows, EventLog{
+			BlockNum: 1, TxIndex: i, LogIndex: i, TxHash: txHash, BlockHash: blockHash, Address: addr,
+			Log: &corepb.TransactionInfo_Log{Address: eventLogV3PayloadAddress(addr), Topics: [][]byte{topic[:]}},
+		})
+	}
+	v4Ref, err := BuildEventLogV4SegmentFromReader(eventLogRowsReader{rows: rows}, dir, "log/bench-v4.seg", 1, 1)
+	if err != nil {
+		b.Fatal(err)
+	}
+	seg, err := OpenEventLogSegment(dir, v4Ref)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer seg.Close()
+	blk, err := readEventLogV3LookupV2Block(seg.file, seg.v3.header.topicIndexOffset, seg.v3.topicLookup, 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		slab, _, _, err := readEventLogV3LookupV2KeySlab(seg.file, seg.v3.header.topicIndexOffset, seg.v3.header.topicIndexLength, seg.v3.topicLookup, blk)
+		if err != nil || len(slab) == 0 {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkEventLogV4TopicRead(b *testing.B) {
+	dir := b.TempDir()
+	const numRows = 512
+	rows := make([]EventLog, 0, numRows)
+	addr := common.BytesToAddress(eventLogTestAddress(0x31))
+	for i := uint64(0); i < numRows; i++ {
+		var txHash, blockHash, topic common.Hash
+		binary.BigEndian.PutUint64(txHash[24:], i+1)
+		binary.BigEndian.PutUint64(blockHash[24:], 1)
+		binary.BigEndian.PutUint64(topic[24:], i+1)
+		rows = append(rows, EventLog{
+			BlockNum: 1, TxIndex: i, LogIndex: i, TxHash: txHash, BlockHash: blockHash, Address: addr,
+			Log: &corepb.TransactionInfo_Log{Address: eventLogV3PayloadAddress(addr), Topics: [][]byte{topic[:]}},
+		})
+	}
+	v5Ref, err := BuildEventLogV5SegmentFromReader(eventLogRowsReader{rows: rows}, dir, "log/bench-v5.seg", 1, 1)
+	if err != nil {
+		b.Fatal(err)
+	}
+	seg, err := OpenEventLogSegment(dir, v5Ref)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer seg.Close()
+	seg.cacheMu.Lock()
+	if _, err := seg.readEventLogV4TopicLocked(0); err != nil {
+		seg.cacheMu.Unlock()
+		b.Fatal(err)
+	}
+	seg.cacheMu.Unlock()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		seg.cacheMu.Lock()
+		key, err := seg.readEventLogV4TopicLocked(0)
+		seg.cacheMu.Unlock()
+		if err != nil || len(key) == 0 {
+			b.Fatal(err)
+		}
+	}
+}

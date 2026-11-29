@@ -122,8 +122,11 @@ func ValidateTxEnvelope(tx *types.Transaction, statedb *state.StateDB, multiSigB
 	}
 
 	permID := contract.PermissionId
-	var perm *corepb.Permission
-	if !statedb.AccountExists(ownerAddr) {
+	perm, accountExists, err := statedb.AccountPermissionOrMissing(ownerAddr, permID)
+	if err != nil {
+		return err
+	}
+	if !accountExists {
 		// Account not yet materialized. java-tron's
 		// AccountCapsule.getDefaultPermission returns a single-key Owner
 		// permission keyed on ownerAddr — works for first-tx onboarding
@@ -141,24 +144,18 @@ func ValidateTxEnvelope(tx *types.Transaction, statedb *state.StateDB, multiSigB
 		default:
 			return ErrPermissionNotFound
 		}
-	} else {
-		perm, err = statedb.AccountPermissionByID(ownerAddr, permID)
-		if err != nil {
-			return err
+	} else if perm == nil {
+		// Legacy account materialized before the multi-sign fork
+		// stored an explicit owner_permission, OR a fresh account
+		// created via on-chain side-effect (Transfer-to-new-address)
+		// that never ran ApplyDefaultAccountPermissions. java-tron
+		// rebuilds the default Owner permission on the fly for these
+		// when permission_id == 0. Without this fallback every such
+		// historical account becomes unspendable — chain-split shape.
+		if permID != 0 {
+			return ErrPermissionNotFound
 		}
-		if perm == nil {
-			// Legacy account materialized before the multi-sign fork
-			// stored an explicit owner_permission, OR a fresh account
-			// created via on-chain side-effect (Transfer-to-new-address)
-			// that never ran ApplyDefaultAccountPermissions. java-tron
-			// rebuilds the default Owner permission on the fly for these
-			// when permission_id == 0. Without this fallback every such
-			// historical account becomes unspendable — chain-split shape.
-			if permID != 0 {
-				return ErrPermissionNotFound
-			}
-			return validateDefaultOwnerPermission(tx, ownerAddr, dp, sigs, pqSigs)
-		}
+		return validateDefaultOwnerPermission(tx, ownerAddr, dp, sigs, pqSigs)
 	}
 
 	if !types.OperationAllowed(perm, contract.Type) {
