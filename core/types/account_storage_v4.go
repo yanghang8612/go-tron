@@ -274,6 +274,36 @@ func (d *accountStorageV4Decoder) i64() (int64, error) {
 	return accountStorageV4Unsigned(value), nil
 }
 
+func (d *accountStorageV4Decoder) readBytesField(fields uint32, bit uint, target *[]byte) error {
+	if fields&(1<<bit) == 0 {
+		return nil
+	}
+	value, err := d.bytes()
+	if err != nil {
+		return err
+	}
+	if len(value) == 0 {
+		return fmt.Errorf("account storage-v4 field bit %d is present with empty bytes", bit)
+	}
+	*target = value
+	return nil
+}
+
+func (d *accountStorageV4Decoder) readIntField(fields uint32, bit uint, target *int64) error {
+	if fields&(1<<bit) == 0 {
+		return nil
+	}
+	value, err := d.i64()
+	if err != nil {
+		return err
+	}
+	if value == 0 {
+		return fmt.Errorf("account storage-v4 field bit %d is present with zero value", bit)
+	}
+	*target = value
+	return nil
+}
+
 // UnmarshalAccountStorageCoreV4 decodes only the internal v4 storage core.
 // Complete java-tron protobuf accounts continue to use UnmarshalAccount.
 func UnmarshalAccountStorageCoreV4(data []byte, owner ...common.Address) (*Account, error) {
@@ -296,37 +326,11 @@ func UnmarshalAccountStorageCoreV4(data []byte, owner ...common.Address) (*Accou
 	if fields&accountStorageOwnerAddress != 0 && len(owner) != 1 {
 		return nil, errors.New("owner-elided account core requires row owner")
 	}
-	d := &accountStorageV4Decoder{data: data, off: 9}
-	pb := new(corepb.Account)
-	getBytes := func(bit uint, target *[]byte) error {
-		if fields&(1<<bit) == 0 {
-			return nil
-		}
-		value, err := d.bytes()
-		if err != nil {
-			return err
-		}
-		if len(value) == 0 {
-			return fmt.Errorf("account storage-v4 field bit %d is present with empty bytes", bit)
-		}
-		*target = value
-		return nil
-	}
-	getInt := func(bit uint, target *int64) error {
-		if fields&(1<<bit) == 0 {
-			return nil
-		}
-		value, err := d.i64()
-		if err != nil {
-			return err
-		}
-		if value == 0 {
-			return fmt.Errorf("account storage-v4 field bit %d is present with zero value", bit)
-		}
-		*target = value
-		return nil
-	}
-	if err := getBytes(0, &pb.AccountName); err != nil {
+	d := accountStorageV4Decoder{data: data, off: 9}
+	decoded := new(decodedAccount)
+	pb := &decoded.pb
+	decoded.account.pb = pb
+	if err := d.readBytesField(fields, 0, &pb.AccountName); err != nil {
 		return nil, err
 	}
 	if fields&(1<<1) != 0 {
@@ -342,73 +346,88 @@ func UnmarshalAccountStorageCoreV4(data []byte, owner ...common.Address) (*Accou
 		}
 		pb.Type = corepb.AccountType(value)
 	}
-	if err := getBytes(2, &pb.Address); err != nil {
+	if err := d.readBytesField(fields, 2, &pb.Address); err != nil {
 		return nil, err
 	}
 	if fields&accountStorageOwnerAddress != 0 {
-		pb.Address = bytes.Clone(owner[0][:])
+		copy(decoded.byteArena[:common.AddressLength], owner[0][:])
+		pb.Address = decoded.byteArena[:common.AddressLength:common.AddressLength]
 	}
-	for _, field := range []struct {
-		bit    uint
-		target *int64
-	}{
-		{3, &pb.Balance}, {4, &pb.NetUsage},
-		{5, &pb.AcquiredDelegatedFrozenBalanceForBandwidth},
-		{6, &pb.DelegatedFrozenBalanceForBandwidth}, {7, &pb.OldTronPower},
-		{9, &pb.CreateTime}, {10, &pb.LatestOprationTime}, {11, &pb.Allowance},
-		{12, &pb.LatestWithdrawTime},
-	} {
-		if err := getInt(field.bit, field.target); err != nil {
-			return nil, err
-		}
+	if err := d.readIntField(fields, 3, &pb.Balance); err != nil {
+		return nil, err
+	}
+	if err := d.readIntField(fields, 4, &pb.NetUsage); err != nil {
+		return nil, err
+	}
+	if err := d.readIntField(fields, 5, &pb.AcquiredDelegatedFrozenBalanceForBandwidth); err != nil {
+		return nil, err
+	}
+	if err := d.readIntField(fields, 6, &pb.DelegatedFrozenBalanceForBandwidth); err != nil {
+		return nil, err
+	}
+	if err := d.readIntField(fields, 7, &pb.OldTronPower); err != nil {
+		return nil, err
 	}
 	pb.AssetOptimized = fields&(1<<8) != 0
-	if err := getBytes(13, &pb.Code); err != nil {
+	if err := d.readIntField(fields, 9, &pb.CreateTime); err != nil {
+		return nil, err
+	}
+	if err := d.readIntField(fields, 10, &pb.LatestOprationTime); err != nil {
+		return nil, err
+	}
+	if err := d.readIntField(fields, 11, &pb.Allowance); err != nil {
+		return nil, err
+	}
+	if err := d.readIntField(fields, 12, &pb.LatestWithdrawTime); err != nil {
+		return nil, err
+	}
+	if err := d.readBytesField(fields, 13, &pb.Code); err != nil {
 		return nil, err
 	}
 	pb.IsWitness = fields&(1<<14) != 0
 	pb.IsCommittee = fields&(1<<15) != 0
-	if err := getBytes(16, &pb.AssetIssuedName); err != nil {
+	if err := d.readBytesField(fields, 16, &pb.AssetIssuedName); err != nil {
 		return nil, err
 	}
-	if err := getBytes(17, &pb.AssetIssued_ID); err != nil {
+	if err := d.readBytesField(fields, 17, &pb.AssetIssued_ID); err != nil {
 		return nil, err
 	}
-	for _, field := range []struct {
-		bit    uint
-		target *int64
-	}{
-		{18, &pb.FreeNetUsage}, {19, &pb.LatestConsumeTime}, {20, &pb.LatestConsumeFreeTime},
-	} {
-		if err := getInt(field.bit, field.target); err != nil {
-			return nil, err
-		}
-	}
-	if err := getBytes(21, &pb.AccountId); err != nil {
+	if err := d.readIntField(fields, 18, &pb.FreeNetUsage); err != nil {
 		return nil, err
 	}
-	if err := getInt(22, &pb.NetWindowSize); err != nil {
+	if err := d.readIntField(fields, 19, &pb.LatestConsumeTime); err != nil {
+		return nil, err
+	}
+	if err := d.readIntField(fields, 20, &pb.LatestConsumeFreeTime); err != nil {
+		return nil, err
+	}
+	if err := d.readBytesField(fields, 21, &pb.AccountId); err != nil {
+		return nil, err
+	}
+	if err := d.readIntField(fields, 22, &pb.NetWindowSize); err != nil {
 		return nil, err
 	}
 	pb.NetWindowOptimized = fields&(1<<23) != 0
-	if err := getBytes(24, &pb.CodeHash); err != nil {
+	if err := d.readBytesField(fields, 24, &pb.CodeHash); err != nil {
 		return nil, err
 	}
-	if err := getInt(25, &pb.DelegatedFrozenV2BalanceForBandwidth); err != nil {
+	if err := d.readIntField(fields, 25, &pb.DelegatedFrozenV2BalanceForBandwidth); err != nil {
 		return nil, err
 	}
-	if err := getInt(26, &pb.AcquiredDelegatedFrozenV2BalanceForBandwidth); err != nil {
+	if err := d.readIntField(fields, 26, &pb.AcquiredDelegatedFrozenV2BalanceForBandwidth); err != nil {
 		return nil, err
 	}
 	var unknown []byte
-	if err := getBytes(27, &unknown); err != nil {
+	if err := d.readBytesField(fields, 27, &unknown); err != nil {
 		return nil, err
 	}
 	if d.off != len(data) {
 		return nil, fmt.Errorf("account storage-v4 has %d trailing bytes", len(data)-d.off)
 	}
-	pb.ProtoReflect().SetUnknown(unknown)
-	return NewAccountFromPB(pb), nil
+	if len(unknown) != 0 {
+		pb.ProtoReflect().SetUnknown(unknown)
+	}
+	return &decoded.account, nil
 }
 
 func validateAccountStorageOwnerFlag(version byte, fields uint32) error {

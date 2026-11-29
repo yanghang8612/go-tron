@@ -206,6 +206,51 @@ func TestAccountPermissionByIDCachesPointReadAndInvalidates(t *testing.T) {
 	}
 }
 
+func TestAccountPermissionOrMissing(t *testing.T) {
+	sdb := newTestStateDB(t)
+	missingAddr := testAddr(0x81)
+	if perm, exists, err := sdb.AccountPermissionOrMissing(missingAddr, 0); err != nil || exists || perm != nil {
+		t.Fatalf("missing account = (%v, %t, %v), want (nil, false, nil)", perm, exists, err)
+	}
+
+	addr := testAddr(0x82)
+	sdb.CreateAccount(addr, corepb.AccountType_Normal)
+	owner := splitTestPermission(corepb.Permission_Owner, 0, "owner", 0x51)
+	active := splitTestPermission(corepb.Permission_Active, 2, "active", 0x52)
+	sdb.SetPermissions(addr, owner, nil, []*corepb.Permission{active})
+	root, err := sdb.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := New(root, sdb.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm, exists, err := reopened.AccountPermissionOrMissing(addr, -1); err != nil || !exists || perm != nil {
+		t.Fatalf("invalid permission id = (%v, %t, %v), want (nil, true, nil)", perm, exists, err)
+	}
+	if perm, exists, err := reopened.AccountPermissionOrMissing(addr, 9); err != nil || !exists || perm != nil {
+		t.Fatalf("absent permission row = (%v, %t, %v), want (nil, true, nil)", perm, exists, err)
+	}
+	if perm, exists, err := reopened.AccountPermissionOrMissing(addr, 0); err != nil || !exists || !proto.Equal(perm, owner) {
+		t.Fatalf("point owner = (%+v, %t, %v), want owner", perm, exists, err)
+	}
+	if perm, exists, err := reopened.AccountPermissionOrMissing(addr, 0); err != nil || !exists || !proto.Equal(perm, owner) {
+		t.Fatalf("cached point owner = (%+v, %t, %v), want owner", perm, exists, err)
+	}
+	if acc := reopened.GetAccount(addr); acc == nil {
+		t.Fatal("expected account after GetAccount")
+	}
+	if perm, exists, err := reopened.AccountPermissionOrMissing(addr, 2); err != nil || !exists || !proto.Equal(perm, active) {
+		t.Fatalf("materialized active = (%+v, %t, %v), want active", perm, exists, err)
+	}
+	reopened.DeleteAccount(addr)
+	if perm, exists, err := reopened.AccountPermissionOrMissing(addr, 0); err != nil || exists || perm != nil {
+		t.Fatalf("deleted account = (%v, %t, %v), want (nil, false, nil)", perm, exists, err)
+	}
+}
+
 func TestWitnessPermissionAddressCachesPointReadAndInvalidates(t *testing.T) {
 	sdb := newTestStateDB(t)
 	addr := testAddr(0x98)

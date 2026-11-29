@@ -6,34 +6,113 @@ import (
 	"encoding/binary"
 	"fmt"
 	"slices"
+	"sync"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
 
+const (
+	domainChangeArenaInitChanges    = 128
+	domainChangeArenaMaxSlabChanges = 512
+	domainChangeArenaInitBytes      = 8192
+	domainChangeArenaMaxSlabBytes   = 32768
+	domainChangeArenaRetainMaxSlabs = 8
+)
+
+var domainChangeBlockArenaPool = sync.Pool{
+	New: func() any {
+		return &domainChangeBlockArena{}
+	},
+}
+
 // domainChangeBlockArena slab-allocates rawdb.StateDomainChange values and
-// small copied payloads for the duration of a single block capture. Each
-// block starts with a zero arena, so external callers retaining returned
-// slices keep ownership without cross-block mutation or pool contention.
+// small copied payloads for the duration of a single block capture. The async
+// history publish tail owns the arena until finishCommitJob completes, then
+// clears pointers and returns the bounded slabs to domainChangeBlockArenaPool.
 type domainChangeBlockArena struct {
-	changeSlab []rawdb.StateDomainChange
-	changeIdx  int
-	byteSlab   []byte
+	changeSlabs   [][]rawdb.StateDomainChange
+	changeSlabIdx int
+	changeUsed    int
+	changeIdx     int
+	byteSlabs     [][]byte
+	byteSlabIdx   int
+	byteUsed      int
+	byteSlab      []byte
+}
+
+func acquireDomainChangeBlockArena() *domainChangeBlockArena {
+	return domainChangeBlockArenaPool.Get().(*domainChangeBlockArena)
+}
+
+func (a *domainChangeBlockArena) Release() {
+	if a == nil {
+		return
+	}
+	for i := 0; i < a.changeUsed && i < len(a.changeSlabs); i++ {
+		used := len(a.changeSlabs[i])
+		if i == a.changeSlabIdx && a.changeIdx < used {
+			used = a.changeIdx
+		}
+		clear(a.changeSlabs[i][:used])
+	}
+	if len(a.changeSlabs) > domainChangeArenaRetainMaxSlabs {
+		clear(a.changeSlabs[domainChangeArenaRetainMaxSlabs:])
+		a.changeSlabs = a.changeSlabs[:domainChangeArenaRetainMaxSlabs]
+	}
+	keptBytes := 0
+	for i := range a.byteSlabs {
+		if cap(a.byteSlabs[i]) <= domainChangeArenaMaxSlabBytes && keptBytes < domainChangeArenaRetainMaxSlabs {
+			a.byteSlabs[keptBytes] = a.byteSlabs[i][:0]
+			keptBytes++
+		}
+	}
+	clear(a.byteSlabs[keptBytes:])
+	a.byteSlabs = a.byteSlabs[:keptBytes]
+	a.changeSlabIdx = 0
+	a.changeUsed = 0
+	a.changeIdx = 0
+	a.byteSlabIdx = 0
+	a.byteUsed = 0
+	a.byteSlab = nil
+	domainChangeBlockArenaPool.Put(a)
+}
+
+func (a *domainChangeBlockArena) rewindByteSlab(start int, rewindable bool) {
+	if rewindable && start <= len(a.byteSlab) {
+		a.byteSlab = a.byteSlab[:start]
+	}
 }
 
 func (a *domainChangeBlockArena) allocChange() *rawdb.StateDomainChange {
-	if a.changeIdx >= len(a.changeSlab) {
-		capHint := len(a.changeSlab) * 2
-		if capHint < 64 {
-			capHint = 64
-		} else if capHint > 512 {
-			capHint = 512
+	if a.changeUsed == 0 {
+		if len(a.changeSlabs) == 0 {
+			a.changeSlabs = append(a.changeSlabs, make([]rawdb.StateDomainChange, domainChangeArenaInitChanges))
 		}
-		a.changeSlab = make([]rawdb.StateDomainChange, capHint)
+		a.changeSlabIdx = 0
+		a.changeUsed = 1
 		a.changeIdx = 0
+	} else if a.changeIdx >= len(a.changeSlabs[a.changeSlabIdx]) {
+		nextIdx := a.changeSlabIdx + 1
+		if nextIdx < len(a.changeSlabs) {
+			a.changeSlabIdx = nextIdx
+			a.changeUsed = max(a.changeUsed, nextIdx+1)
+			a.changeIdx = 0
+		} else {
+			capHint := len(a.changeSlabs[a.changeSlabIdx]) * 2
+			if capHint < domainChangeArenaInitChanges {
+				capHint = domainChangeArenaInitChanges
+			} else if capHint > domainChangeArenaMaxSlabChanges {
+				capHint = domainChangeArenaMaxSlabChanges
+			}
+			a.changeSlabs = append(a.changeSlabs, make([]rawdb.StateDomainChange, capHint))
+			a.changeSlabIdx = nextIdx
+			a.changeUsed = len(a.changeSlabs)
+			a.changeIdx = 0
+		}
 	}
-	c := &a.changeSlab[a.changeIdx]
+	c := &a.changeSlabs[a.changeSlabIdx][a.changeIdx]
 	a.changeIdx++
 	return c
 }
@@ -56,17 +135,39 @@ func (a *domainChangeBlockArena) ensureByteSpace(n int) {
 	if cap(a.byteSlab)-len(a.byteSlab) >= n {
 		return
 	}
-	slabCap := 8192
+	startIdx := a.byteSlabIdx + 1
+	if a.byteUsed == 0 {
+		startIdx = 0
+	}
+	for idx := startIdx; idx < len(a.byteSlabs); idx++ {
+		if cap(a.byteSlabs[idx]) >= n {
+			a.byteSlabIdx = idx
+			a.byteUsed = max(a.byteUsed, idx+1)
+			a.byteSlab = a.byteSlabs[idx][:0]
+			return
+		}
+	}
+	slabCap := domainChangeArenaInitBytes
 	if cap(a.byteSlab) > 0 {
 		slabCap = cap(a.byteSlab) * 2
-		if slabCap > 32768 {
-			slabCap = 32768
+		if slabCap > domainChangeArenaMaxSlabBytes {
+			slabCap = domainChangeArenaMaxSlabBytes
 		}
 	}
 	if slabCap < n {
 		slabCap = n
 	}
-	a.byteSlab = make([]byte, 0, slabCap)
+	slab := make([]byte, 0, slabCap)
+	if a.byteUsed == 0 && len(a.byteSlabs) > 0 {
+		a.byteSlabs[0] = slab
+		a.byteSlabIdx = 0
+		a.byteUsed = 1
+	} else {
+		a.byteSlabs = append(a.byteSlabs, slab)
+		a.byteSlabIdx = len(a.byteSlabs) - 1
+		a.byteUsed = len(a.byteSlabs)
+	}
+	a.byteSlab = slab
 }
 
 func (a *domainChangeBlockArena) copyBytes(src []byte) []byte {
@@ -629,15 +730,13 @@ func (s *StateDB) accountJournalDomainChange(touch accountDomainJournalTouch) (*
 	if obj == nil {
 		obj = s.stateObjects[touch.addr]
 	}
-	arena := &s.changeSet.arena
+	arena := s.changeSet.ensureArena()
 	next, nextExist, rewindStart, rewindable, err := arena.appendAccountLatest(obj, true)
 	if err != nil {
 		return nil, err
 	}
 	if touch.prevExist == nextExist && (!nextExist || bytes.Equal(touch.prev, next)) {
-		if rewindable && rewindStart <= len(arena.byteSlab) {
-			arena.byteSlab = arena.byteSlab[:rewindStart]
-		}
+		arena.rewindByteSlab(rewindStart, rewindable)
 		return nil, nil
 	}
 	prev := arena.copyBytes(touch.prev)
@@ -661,7 +760,7 @@ func (s *StateDB) generationJournalDomainChange(touch generationDomainJournalTou
 	if touch.prevExist && touch.prev == obj.accountKVGeneration {
 		return nil, nil
 	}
-	arena := &s.changeSet.arena
+	arena := s.changeSet.ensureArena()
 	next := arena.encodeUint64(obj.accountKVGeneration)
 	var prev []byte
 	if touch.prevExist {
@@ -713,7 +812,7 @@ func (s *StateDB) kvJournalDomainChange(touch kvDomainJournalTouch) (*rawdb.Stat
 	if prevExist == nextExist && (!nextExist || bytes.Equal(prev, next)) {
 		return nil, nil
 	}
-	arena := &s.changeSet.arena
+	arena := s.changeSet.ensureArena()
 	key := arena.copyStringBytes(touch.keyStr)
 	if !prevOwned && len(prev) > 0 {
 		prev = arena.copyBytes(prev)
@@ -747,7 +846,7 @@ func (s *StateDB) storageJournalDomainChange(touch storageDomainJournalTouch) (*
 	if touch.prevExist == nextExist && (!nextExist || touch.prev == value) {
 		return nil, nil
 	}
-	arena := &s.changeSet.arena
+	arena := s.changeSet.ensureArena()
 	var prev []byte
 	if touch.prevExist {
 		prev = arena.copyBytes(touch.prev[:])

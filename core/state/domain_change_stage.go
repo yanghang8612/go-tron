@@ -94,22 +94,27 @@ func (s *DomainChangeStage) FlushFinal() error {
 
 // CollectFinal collects the remaining block-final journal deltas and, when the
 // stage uses the canonical StateDomainChangeRunner, detaches the immutable change
-// slice and publication config so an ordered commit worker can encode and write
-// the history block off the foreground critical path.
-func (s *DomainChangeStage) CollectFinal() ([]*rawdb.StateDomainChange, StateDomainChangePublicationConfig, bool, error) {
+// slice, publication config, and pooled arena release callback so an ordered
+// commit worker can encode and write the history block off the foreground critical path.
+func (s *DomainChangeStage) CollectFinal() ([]*rawdb.StateDomainChange, StateDomainChangePublicationConfig, func(), bool, error) {
 	if s == nil || s.state == nil {
-		return nil, StateDomainChangePublicationConfig{}, true, nil
+		return nil, StateDomainChangePublicationConfig{}, nil, true, nil
 	}
 	if err := s.collectPending(s.state.changeSet.journalMark, s.tx.EndTxNum); err != nil {
-		return nil, StateDomainChangePublicationConfig{}, false, err
+		return nil, StateDomainChangePublicationConfig{}, nil, false, err
 	}
 	runner, ok := s.publisher.(StateDomainChangeRunner)
 	if !ok {
-		return nil, StateDomainChangePublicationConfig{}, false, nil
+		return nil, StateDomainChangePublicationConfig{}, nil, false, nil
 	}
 	changes := s.pending
 	s.pending = nil
-	return changes, runner.cfg, true, nil
+	arena := s.state.detachDomainChangeArena()
+	var release func()
+	if arena != nil {
+		release = arena.Release
+	}
+	return changes, runner.cfg, release, true, nil
 }
 
 func (s *DomainChangeStage) collectPending(mark int, txNum uint64) error {

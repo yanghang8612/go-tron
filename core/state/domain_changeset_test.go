@@ -871,3 +871,38 @@ func BenchmarkCollectDomainChangesSince(b *testing.B) {
 }
 
 var benchmarkCollectedDomainChanges []*rawdb.StateDomainChange
+
+func TestDomainChangeBlockArenaPoolMultiSlabRewindAndReuse(t *testing.T) {
+	arena := acquireDomainChangeBlockArena()
+	var kept []*rawdb.StateDomainChange
+	for i := 0; i < domainChangeArenaInitChanges+40; i++ {
+		c := arena.allocChange()
+		c.BlockNum = uint64(i + 1)
+		c.Key = arena.copyStringBytes("key-payload-data")
+		kept = append(kept, c)
+	}
+	arena.ensureByteSpace(64)
+	beforeLen := len(arena.byteSlab)
+	_ = arena.allocBytes(32)
+	arena.rewindByteSlab(beforeLen, true)
+	if len(arena.byteSlab) != beforeLen {
+		t.Fatalf("rewindByteSlab len = %d, want %d", len(arena.byteSlab), beforeLen)
+	}
+	for i, c := range kept {
+		if c.BlockNum != uint64(i+1) || string(c.Key) != "key-payload-data" {
+			t.Fatalf("entry %d corrupted before release: %+v", i, *c)
+		}
+	}
+	arena.Release()
+
+	reused := acquireDomainChangeBlockArena()
+	defer reused.Release()
+	c0 := reused.allocChange()
+	if c0.BlockNum != 0 || len(c0.Key) != 0 {
+		t.Fatalf("released arena retained stale fields: %+v", *c0)
+	}
+	p := reused.copyStringBytes("next-block")
+	if string(p) != "next-block" {
+		t.Fatalf("reused byte slab mismatch: %q", p)
+	}
+}

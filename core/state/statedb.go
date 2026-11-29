@@ -943,7 +943,23 @@ type domainChangeSetCapture struct {
 	captureAtCommit bool
 	enabled         bool
 	scratch         *domainChangeCollectScratch
-	arena           domainChangeBlockArena
+	arena           *domainChangeBlockArena
+}
+
+func (c *domainChangeSetCapture) ensureArena() *domainChangeBlockArena {
+	if c.arena == nil {
+		c.arena = acquireDomainChangeBlockArena()
+	}
+	return c.arena
+}
+
+func (s *StateDB) detachDomainChangeArena() *domainChangeBlockArena {
+	if s == nil {
+		return nil
+	}
+	arena := s.changeSet.arena
+	s.changeSet.arena = nil
+	return arena
 }
 
 // AccountSnapshot is a compact view of the account envelope needed to hydrate
@@ -1087,6 +1103,7 @@ func (s *StateDB) SetDomainChangeSetWriterRange(writer ethdb.KeyValueWriter, blo
 		captureAtCommit: true,
 		enabled:         true,
 		scratch:         scratch,
+		arena:           acquireDomainChangeBlockArena(),
 	}
 }
 
@@ -4640,7 +4657,7 @@ func (s *StateDB) CommitWithStatsOptions(opts CommitOptions) (tcommon.Hash, Comm
 	return s.commitWithStatsOptions(opts, nil)
 }
 
-func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope) (tcommon.Hash, CommitStats, error) {
+func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope) (hashRet tcommon.Hash, statsRet CommitStats, retErr error) {
 	if err := scope.checkAtomicParent(); err != nil {
 		return tcommon.Hash{}, CommitStats{}, err
 	}
@@ -5244,30 +5261,33 @@ func (s *StateDB) getStateObjectWithoutAccess(addr tcommon.Address) *stateObject
 	if err != nil {
 		s.setError(fmt.Errorf("read rooted account %s: %w", addr.Hex(), err))
 	} else if ok {
-		var envelope StateAccountV3
-		if decodeErr := decodeStateAccountV3Into(data, &envelope); decodeErr != nil {
+		ownedData := bytes.Clone(data)
+		var accountKVRoot, codeHash tcommon.Hash
+		if fields, decodeErr := splitStateAccountV3(ownedData); decodeErr != nil {
 			s.setError(fmt.Errorf("decode rooted account envelope %s: %w", addr.Hex(), decodeErr))
-		} else if acc, decodeErr := types.UnmarshalAccountStorageCoreV4(envelope.AccountProto, addr); decodeErr != nil {
-			s.setError(fmt.Errorf("decode rooted account core %s: %w", addr.Hex(), decodeErr))
-		} else if acc.Address() != addr {
-			s.setError(fmt.Errorf("rooted account address mismatch: key %s, value %s", addr.Hex(), acc.Address().Hex()))
 		} else {
-			stateObjectCacheHydrationCounter.Inc(1)
-			obj = s.newStateObject(addr, acc)
-			// DecodeStateAccountV2 owns AccountProto. Retain those exact durable bytes as
-			// a potential journal pre-image instead of immediately re-marshaling the
-			// account on its first mutation. A successful block commit releases this
-			// copy if the account stayed read-only.
-			obj.accountProto = envelope.AccountProto
-			obj.accountProtoLoaded = true
-			obj.blockStartLatest = bytes.Clone(data)
-			obj.blockStartLatestExists = true
-			obj.blockStartLatestLoaded = true
-			obj.accountKVRoot = envelope.AccountKVRoot
-			obj.accountKVGeneration = envelope.AccountKVGeneration
-			obj.accountKVGenerationDirty = false
-			obj.codeHash = envelope.CodeHash
-			obj.dirtySet = s.dirtyObjects
+			copy(accountKVRoot[:], fields.accountKVRoot)
+			copy(codeHash[:], fields.codeHash)
+			if acc, decodeErr := types.UnmarshalAccountStorageCoreV4(fields.accountProto, addr); decodeErr != nil {
+				s.setError(fmt.Errorf("decode rooted account core %s: %w", addr.Hex(), decodeErr))
+			} else if acc.Address() != addr {
+				s.setError(fmt.Errorf("rooted account address mismatch: key %s, value %s", addr.Hex(), acc.Address().Hex()))
+			} else {
+				stateObjectCacheHydrationCounter.Inc(1)
+				obj = s.newStateObject(addr, acc)
+				// ownedData owns the immutable durable envelope bytes, so slicing
+				// fields.accountProto avoids a second heap copy for hot hydration.
+				obj.accountProto = fields.accountProto[:len(fields.accountProto):len(fields.accountProto)]
+				obj.accountProtoLoaded = true
+				obj.blockStartLatest = ownedData
+				obj.blockStartLatestExists = true
+				obj.blockStartLatestLoaded = true
+				obj.accountKVRoot = accountKVRoot
+				obj.accountKVGeneration = fields.accountKVGeneration
+				obj.accountKVGenerationDirty = false
+				obj.codeHash = codeHash
+				obj.dirtySet = s.dirtyObjects
+			}
 		}
 	}
 	if s.transactionVersionedReader != nil {
