@@ -885,6 +885,7 @@ func (dp *DynamicProperties) readInt(key string) int64 {
 	if dp == nil {
 		return 0
 	}
+	dp.ensureLazyInt(key)
 	dp.recordDynamicAccess(TransactionAccessDynamicInt, key, TransactionAccessRead)
 	return dp.props[key]
 }
@@ -893,6 +894,7 @@ func (dp *DynamicProperties) readString(key string) string {
 	if dp == nil {
 		return ""
 	}
+	dp.ensureLazyString(key)
 	dp.recordDynamicAccess(TransactionAccessDynamicString, key, TransactionAccessRead)
 	return dp.stringProps[key]
 }

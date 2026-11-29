@@ -236,12 +236,7 @@ func (r *PersistentHistoryReader) PrefetchExecutionAt(block uint64, caller, cont
 			queries = append(queries, snapshots.StateHistoryQuery{FlatDomain: rawdb.StateFlatDomainKVLatest, Owner: owner, Generation: envelope.AccountKVGeneration, Domain: domain, Key: key})
 		}
 		if owner == common.SystemAccountAddress {
-			for key := range defaultProps {
-				if !isDerivedDPKey(key) {
-					add(kvdomains.SystemDynamicProperty, []byte(key))
-				}
-			}
-			for key := range defaultStringProps {
+			for _, key := range tvmExecutionDPKeys {
 				if !isDerivedDPKey(key) {
 					add(kvdomains.SystemDynamicProperty, []byte(key))
 				}

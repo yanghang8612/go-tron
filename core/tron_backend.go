@@ -382,13 +382,15 @@ func (b *TronBackend) triggerConstantContractAtRoot(ctx context.Context, owner, 
 	}
 
 	stakeGuardVersion := forks.Version4822(b.chain.effectiveGenesisHash() == params.NileGenesisHash)
+	var dp *state.DynamicProperties
 	if history != nil {
 		if err := history.PrefetchExecutionAt(historyBlock, owner, contractAddr, []int32{27, 35, stakeGuardVersion, stakeGuardVersion + 1}); err != nil {
 			return nil, err
 		}
+		dp, err = b.executionTVMDynamicPropertiesStrict(statedbCopy, block)
+	} else {
+		dp, err = b.executionDynamicPropertiesStrict(statedbCopy, block)
 	}
-
-	dp, err := b.executionDynamicPropertiesStrict(statedbCopy, block)
 	if err != nil {
 		return nil, fmt.Errorf("load constant-call dynamic properties: %w", err)
 	}
@@ -442,6 +444,9 @@ func (b *TronBackend) triggerConstantContractAtRoot(ctx context.Context, owner, 
 
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
+	}
+	if dpErr := dp.LazyError(); dpErr != nil {
+		return nil, dpErr
 	}
 
 	if vmErr != nil {
@@ -1163,6 +1168,19 @@ func (b *TronBackend) executionDynamicPropertiesStrict(statedb *state.StateDB, b
 	dp, err := b.dynamicPropertiesFromStateStrict(statedb)
 	if err != nil {
 		return nil, err
+	}
+	if block != nil {
+		dp.SetLatestBlockHeaderNumber(int64(block.Number()))
+		dp.SetLatestBlockHeaderTimestamp(block.Timestamp())
+		dp.SetLatestBlockHeaderHash(block.Hash())
+	}
+	return dp, nil
+}
+
+func (b *TronBackend) executionTVMDynamicPropertiesStrict(statedb *state.StateDB, block *types.Block) (*state.DynamicProperties, error) {
+	dp, err := state.LoadTVMExecutionDynamicPropertiesStrict(b.dynamicPropertyReader(), statedb)
+	if err != nil {
+		return nil, fmt.Errorf("load dynamic properties: %w", err)
 	}
 	if block != nil {
 		dp.SetLatestBlockHeaderNumber(int64(block.Number()))
