@@ -631,3 +631,92 @@ func TestColdBuilderHistoryMergeDoesNotStarveBehindHeavyRouting(t *testing.T) {
 		t.Fatalf("turn 4 should advance heavy routing after settled event logs: %+v", t4)
 	}
 }
+
+func TestEventLogCompactorNewestFirstPrioritizesHighBlocksAndDrainsAll(t *testing.T) {
+	dir := t.TempDir()
+	addr := common.BytesToAddress(eventLogTestAddress(0x88))
+	topicShared := common.Hash{0xbb}
+
+	var allRows []EventLog
+	var oldRefs []SegmentRef
+	for seg := uint64(0); seg < 6; seg++ {
+		from := seg*10 + 1
+		to := from + 9
+		var segRows []EventLog
+		for b := from; b <= to; b++ {
+			var txHash, blkHash, uniqTopic common.Hash
+			binary.BigEndian.PutUint64(txHash[24:], b*10)
+			binary.BigEndian.PutUint64(blkHash[24:], b)
+			binary.BigEndian.PutUint64(uniqTopic[24:], b)
+			row := EventLog{
+				BlockNum: b, TxIndex: 0, LogIndex: 0, TxHash: txHash, BlockHash: blkHash, Address: addr,
+				Log: &corepb.TransactionInfo_Log{
+					Address: eventLogV3PayloadAddress(addr),
+					Topics:  [][]byte{topicShared[:], uniqTopic[:]},
+					Data:    []byte("newest-first-payload"),
+				},
+			}
+			segRows = append(segRows, row)
+			allRows = append(allRows, row)
+		}
+		evRef, idxRef := buildV4TestPairForCompactor(t, dir, from, to, common.Hash{byte(seg + 1)}, segRows)
+		oldRefs = append(oldRefs, evRef, idxRef)
+	}
+	if err := PublishManifest(dir, NewManifest(1, 1, oldRefs)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pass 1: NewestFirst picks highest-block batch [31..60] first.
+	pass1, err := CompactEventLogs(dir, EventLogCompactionConfig{
+		TargetBlocks: 30,
+		NewestFirst:  true,
+	})
+	if err != nil {
+		t.Fatalf("pass 1: %v", err)
+	}
+	if !pass1.Compacted || pass1.FromBlock != 31 || pass1.ToBlock != 60 || pass1.SourceSegments != 3 {
+		t.Fatalf("pass 1 got [%d,%d] sources=%d compacted=%t, want [31,60]/3", pass1.FromBlock, pass1.ToBlock, pass1.SourceSegments, pass1.Compacted)
+	}
+
+	// Pass 2: MaxToBlockHint=30 sweeps downward cleanly to [1..30].
+	pass2, err := CompactEventLogs(dir, EventLogCompactionConfig{
+		TargetBlocks:   30,
+		NewestFirst:    true,
+		MaxToBlockHint: pass1.FromBlock - 1,
+	})
+	if err != nil {
+		t.Fatalf("pass 2: %v", err)
+	}
+	if !pass2.Compacted || pass2.FromBlock != 1 || pass2.ToBlock != 30 || pass2.SourceSegments != 3 {
+		t.Fatalf("pass 2 got [%d,%d] sources=%d compacted=%t, want [1,30]/3", pass2.FromBlock, pass2.ToBlock, pass2.SourceSegments, pass2.Compacted)
+	}
+
+	// Pass 3: Nothing remains even with empty hint.
+	pass3, err := CompactEventLogs(dir, EventLogCompactionConfig{
+		TargetBlocks: 30,
+		NewestFirst:  true,
+	})
+	if err != nil {
+		t.Fatalf("pass 3: %v", err)
+	}
+	if pass3.Compacted {
+		t.Fatalf("pass 3 unexpectedly compacted: %+v", pass3)
+	}
+
+	mgr, err := OpenManager(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []EventLog
+	if err := mgr.IterateEventLogs(1, 60, EventLogFilter{
+		Topics: [][]common.Hash{{topicShared}},
+	}, func(row EventLog) (bool, error) {
+		got = append(got, row)
+		return true, nil
+	}); err != nil {
+		t.Fatalf("IterateEventLogs: %v", err)
+	}
+	if len(got) != len(allRows) {
+		t.Fatalf("IterateEventLogs got %d rows, want %d", len(got), len(allRows))
+	}
+}

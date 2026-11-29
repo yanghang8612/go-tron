@@ -24,19 +24,20 @@ const (
 // Protected by Runner.passMu. A merge recovery belongs to optional compaction,
 // independently of the deadline for publishing and pruning new cold history.
 type historyCompactionBudgetState struct {
-	notBefore                  time.Time
-	pending                    bool
-	pendingAt                  time.Time
-	inputCosts                 *historyCompactionCostCache
-	outerMetrics               *historyCompactionOuterMetrics
-	routingRetiredCursor       retiredMetadataSweepCursor
-	systemRouting              systemRoutingRefreshState
-	preferMetadata             bool
-	nonEventCompactionTurns    int
+	notBefore                   time.Time
+	pending                     bool
+	pendingAt                   time.Time
+	inputCosts                  *historyCompactionCostCache
+	outerMetrics                *historyCompactionOuterMetrics
+	routingRetiredCursor        retiredMetadataSweepCursor
+	systemRouting               systemRoutingRefreshState
+	preferMetadata              bool
+	nonEventCompactionTurns     int
 	heavyRoutingCompactionTurns int
-	eventLogCompactHintBlk     uint64
-	eventLogCompactIdleGen     uint64
-	eventLogCompactLastBusy    bool
+	eventLogCompactHintBlk      uint64
+	eventLogCompactMaxToHint    uint64
+	eventLogCompactIdleGen      uint64
+	eventLogCompactLastBusy     bool
 }
 
 // Consume one priority opportunity, never a history admission deadline. Without
@@ -123,6 +124,7 @@ func (r *Runner) syncEventLogCompactionMode(busy bool) {
 			// Transitioning from busy (128 MiB cap) to idle (256 MiB cap) can
 			// settle earlier partial merges into full 65k-block segments.
 			r.compactionBudget.eventLogCompactHintBlk = 0
+			r.compactionBudget.eventLogCompactMaxToHint = 0
 		}
 		r.compactionBudget.eventLogCompactLastBusy = busy
 	}
@@ -134,8 +136,12 @@ func (r *Runner) effectiveEventLogCompactionConfig(busy bool) EventLogCompaction
 	if evCfg.VerificationCache == nil {
 		evCfg.VerificationCache = r.cfg.ColdChainVerificationCache
 	}
+	evCfg.NewestFirst = true
 	if evCfg.MinFromBlockHint == 0 {
 		evCfg.MinFromBlockHint = r.compactionBudget.eventLogCompactHintBlk
+	}
+	if evCfg.MaxToBlockHint == 0 {
+		evCfg.MaxToBlockHint = r.compactionBudget.eventLogCompactMaxToHint
 	}
 	if busy && evCfg.MaxSourceMainBytes > busyEventLogCompactionMaxSourceMainBytes {
 		evCfg.MaxSourceMainBytes = busyEventLogCompactionMaxSourceMainBytes
@@ -154,10 +160,11 @@ func (r *Runner) hasPotentialEventLogCompaction(manifest *Manifest, busy bool) b
 	evCfg := r.effectiveEventLogCompactionConfig(busy)
 	if !sameMode && !busy {
 		evCfg.MinFromBlockHint = 0
+		evCfg.MaxToBlockHint = 0
 	}
 	evRefs := eventLogRefs(manifest)
 	startIdx := 0
-	if evCfg.MinFromBlockHint > 0 {
+	if !evCfg.NewestFirst && evCfg.MinFromBlockHint > 0 {
 		startIdx = sort.Search(len(evRefs), func(i int) bool {
 			return evRefs[i].FromTxNum >= evCfg.MinFromBlockHint
 		})
@@ -216,7 +223,18 @@ func (r *Runner) tryCompactEventLogs(ctx context.Context, busy bool) (EventLogCo
 		if evRes.ToBlock-evRes.FromBlock == math.MaxUint64 {
 			span = math.MaxUint64
 		}
-		if span >= resolved.TargetBlocks || evRes.NewMainBytes >= resolved.MaxSourceMainBytes/2 {
+		settled := span >= resolved.TargetBlocks || evRes.NewMainBytes >= resolved.MaxSourceMainBytes/2
+		if resolved.NewestFirst {
+			if settled {
+				if evRes.FromBlock > 0 {
+					r.compactionBudget.eventLogCompactMaxToHint = evRes.FromBlock - 1
+				} else {
+					r.compactionBudget.eventLogCompactMaxToHint = 0
+				}
+			} else {
+				r.compactionBudget.eventLogCompactMaxToHint = evRes.ToBlock
+			}
+		} else if settled {
 			if evRes.ToBlock < math.MaxUint64 {
 				r.compactionBudget.eventLogCompactHintBlk = evRes.ToBlock + 1
 			} else {
@@ -239,6 +257,7 @@ func (r *Runner) tryCompactEventLogs(ctx context.Context, busy bool) (EventLogCo
 	}
 	if evRes.Generation > 0 {
 		r.compactionBudget.eventLogCompactIdleGen = evRes.Generation
+		r.compactionBudget.eventLogCompactMaxToHint = 0
 	}
 	r.compactionBudget.nonEventCompactionTurns = 0
 	return evRes, false, nil
