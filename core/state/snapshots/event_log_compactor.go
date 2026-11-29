@@ -49,6 +49,11 @@ type EventLogCompactionConfig struct {
 	// without reopening their file headers on every pass. When empty or nothing
 	// is found after the hint, callers only probe the prefix if needed.
 	MinFromBlockHint uint64
+	// NewestFirst selects the highest-block eligible run first (sweeping down
+	// from dense high blocks) instead of ascending from block 0.
+	NewestFirst bool
+	// MaxToBlockHint bounds NewestFirst probes below already-settled high blocks.
+	MaxToBlockHint uint64
 }
 
 func (c EventLogCompactionConfig) withDefaults() EventLogCompactionConfig {
@@ -351,83 +356,19 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 		return span >= cfg.TargetBlocks || refs[i].Size >= cfg.MaxSourceMainBytes/2, nil
 	}
 
-	startIdx := 0
-	if cfg.MinFromBlockHint > 0 {
-		startIdx = sort.Search(len(refs), func(i int) bool {
-			return refs[i].FromTxNum >= cfg.MinFromBlockHint
-		})
-	}
-
-	for start := startIdx; start < len(refs); start++ {
-		settled, err := isSettled(start)
-		if err != nil {
-			return eventLogCompactionSelection{}, false, err
-		}
-		if settled {
-			continue
-		}
-		// Never start inside the middle of a multi-segment legacy index boundary.
-		if crossesStartingIndexBoundary(idxRefs, refs[start].FromTxNum) {
-			continue
-		}
-		end := start
-		sumBytes := refs[start].Size
-		startVer, err := mainVersion(start)
-		if err != nil {
-			return eventLogCompactionSelection{}, false, err
-		}
-		hasLegacy := startVer != EventLogSegmentV5Version
-
-		for next := start + 1; next < len(refs); next++ {
-			if next-start+1 > cfg.MaxSourceSegments {
-				break
-			}
-			if refs[next-1].ToTxNum == math.MaxUint64 || refs[next].FromTxNum != refs[next-1].ToTxNum+1 {
-				break
-			}
-			nextSettled, err := isSettled(next)
+	finalizeSelection := func(start, end int) (eventLogCompactionSelection, bool, error) {
+		var sumBytes uint64
+		hasLegacy := false
+		for i := start; i <= end; i++ {
+			sumBytes += refs[i].Size
+			ver, err := mainVersion(i)
 			if err != nil {
 				return eventLogCompactionSelection{}, false, err
 			}
-			if nextSettled {
-				break
-			}
-			if refs[next].ToTxNum-refs[start].FromTxNum >= cfg.TargetBlocks {
-				break
-			}
-			if refs[next].Size > cfg.MaxSourceMainBytes-sumBytes {
-				break
-			}
-			end = next
-			sumBytes += refs[next].Size
-			nextVer, err := mainVersion(next)
-			if err != nil {
-				return eventLogCompactionSelection{}, false, err
-			}
-			if nextVer != EventLogSegmentV5Version {
+			if ver != EventLogSegmentV5Version {
 				hasLegacy = true
 			}
 		}
-
-		// Trim end if any overlapping index extends past refs[end].ToTxNum.
-		for end >= start {
-			toBlock := refs[end].ToTxNum
-			crossed := false
-			for _, idx := range eventLogRefsForIndex(idxRefs, SegmentRef{FromTxNum: refs[start].FromTxNum, ToTxNum: toBlock}) {
-				if idx.FromTxNum < refs[start].FromTxNum || idx.ToTxNum > toBlock {
-					crossed = true
-					break
-				}
-			}
-			if !crossed {
-				break
-			}
-			end--
-		}
-		if end < start {
-			continue
-		}
-
 		fromBlock, toBlock := refs[start].FromTxNum, refs[end].ToTxNum
 		overlapping := eventLogRefsForIndex(idxRefs, SegmentRef{FromTxNum: fromBlock, ToTxNum: toBlock})
 		for _, idx := range overlapping {
@@ -451,10 +392,10 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 				span = math.MaxUint64
 			}
 			if count < 2 {
-				continue
+				return eventLogCompactionSelection{}, false, nil
 			}
 			if count < cfg.MinV5MergeSegments && span < cfg.TargetBlocks/2 && sumBytes < cfg.MaxSourceMainBytes/2 {
-				continue
+				return eventLogCompactionSelection{}, false, nil
 			}
 		}
 
@@ -470,6 +411,155 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 		}
 		return sel, true, nil
 	}
+
+	if cfg.NewestFirst {
+		selectNewestFirst := func(highIdx, lowIdx int) (eventLogCompactionSelection, bool, error) {
+			for end := highIdx; end >= lowIdx; end-- {
+				settled, err := isSettled(end)
+				if err != nil {
+					return eventLogCompactionSelection{}, false, err
+				}
+				if settled || crossesEndingIndexBoundary(idxRefs, refs[end].ToTxNum) {
+					continue
+				}
+				start := end
+				sumBytes := refs[end].Size
+				for prev := end - 1; prev >= 0; prev-- {
+					if end-prev+1 > cfg.MaxSourceSegments {
+						break
+					}
+					if refs[prev].ToTxNum == math.MaxUint64 || refs[prev+1].FromTxNum != refs[prev].ToTxNum+1 {
+						break
+					}
+					prevSettled, err := isSettled(prev)
+					if err != nil {
+						return eventLogCompactionSelection{}, false, err
+					}
+					if prevSettled {
+						break
+					}
+					if refs[end].ToTxNum-refs[prev].FromTxNum >= cfg.TargetBlocks {
+						break
+					}
+					if refs[prev].Size > cfg.MaxSourceMainBytes-sumBytes {
+						break
+					}
+					start = prev
+					sumBytes += refs[prev].Size
+				}
+				for start <= end {
+					fromBlock := refs[start].FromTxNum
+					crossed := false
+					for _, idx := range eventLogRefsForIndex(idxRefs, SegmentRef{FromTxNum: fromBlock, ToTxNum: refs[end].ToTxNum}) {
+						if idx.FromTxNum < fromBlock || idx.ToTxNum > refs[end].ToTxNum {
+							crossed = true
+							break
+						}
+					}
+					if !crossed {
+						break
+					}
+					start++
+				}
+				if start > end {
+					continue
+				}
+				if sel, ok, err := finalizeSelection(start, end); err != nil || ok {
+					return sel, ok, err
+				}
+			}
+			return eventLogCompactionSelection{}, false, nil
+		}
+
+		endLimit := len(refs) - 1
+		if cfg.MaxToBlockHint > 0 {
+			pos := sort.Search(len(refs), func(i int) bool {
+				return refs[i].ToTxNum > cfg.MaxToBlockHint
+			})
+			endLimit = pos - 1
+		}
+		if endLimit >= 0 {
+			if sel, ok, err := selectNewestFirst(endLimit, 0); err != nil || ok {
+				return sel, ok, err
+			}
+		}
+		if endLimit < len(refs)-1 {
+			return selectNewestFirst(len(refs)-1, endLimit+1)
+		}
+		return eventLogCompactionSelection{}, false, nil
+	}
+
+	startIdx := 0
+	if cfg.MinFromBlockHint > 0 {
+		startIdx = sort.Search(len(refs), func(i int) bool {
+			return refs[i].FromTxNum >= cfg.MinFromBlockHint
+		})
+	}
+
+	for start := startIdx; start < len(refs); start++ {
+		settled, err := isSettled(start)
+		if err != nil {
+			return eventLogCompactionSelection{}, false, err
+		}
+		if settled {
+			continue
+		}
+		// Never start inside the middle of a multi-segment legacy index boundary.
+		if crossesStartingIndexBoundary(idxRefs, refs[start].FromTxNum) {
+			continue
+		}
+		end := start
+		sumBytes := refs[start].Size
+		if _, err := mainVersion(start); err != nil {
+			return eventLogCompactionSelection{}, false, err
+		}
+
+		for next := start + 1; next < len(refs); next++ {
+			if next-start+1 > cfg.MaxSourceSegments {
+				break
+			}
+			if refs[next-1].ToTxNum == math.MaxUint64 || refs[next].FromTxNum != refs[next-1].ToTxNum+1 {
+				break
+			}
+			nextSettled, err := isSettled(next)
+			if err != nil {
+				return eventLogCompactionSelection{}, false, err
+			}
+			if nextSettled {
+				break
+			}
+			if refs[next].ToTxNum-refs[start].FromTxNum >= cfg.TargetBlocks {
+				break
+			}
+			if refs[next].Size > cfg.MaxSourceMainBytes-sumBytes {
+				break
+			}
+			end = next
+			sumBytes += refs[next].Size
+		}
+
+		// Trim end if any overlapping index extends past refs[end].ToTxNum.
+		for end >= start {
+			toBlock := refs[end].ToTxNum
+			crossed := false
+			for _, idx := range eventLogRefsForIndex(idxRefs, SegmentRef{FromTxNum: refs[start].FromTxNum, ToTxNum: toBlock}) {
+				if idx.FromTxNum < refs[start].FromTxNum || idx.ToTxNum > toBlock {
+					crossed = true
+					break
+				}
+			}
+			if !crossed {
+				break
+			}
+			end--
+		}
+		if end < start {
+			continue
+		}
+		if sel, ok, err := finalizeSelection(start, end); err != nil || ok {
+			return sel, ok, err
+		}
+	}
 	return eventLogCompactionSelection{}, false, nil
 }
 
@@ -479,6 +569,18 @@ func crossesStartingIndexBoundary(idxRefs []SegmentRef, fromBlock uint64) bool {
 	})
 	for i := pos; i < len(idxRefs) && idxRefs[i].FromTxNum < fromBlock; i++ {
 		if idxRefs[i].ToTxNum >= fromBlock {
+			return true
+		}
+	}
+	return false
+}
+
+func crossesEndingIndexBoundary(idxRefs []SegmentRef, toBlock uint64) bool {
+	pos := sort.Search(len(idxRefs), func(i int) bool {
+		return idxRefs[i].ToTxNum > toBlock
+	})
+	for i := pos; i < len(idxRefs) && idxRefs[i].FromTxNum <= toBlock; i++ {
+		if idxRefs[i].ToTxNum > toBlock {
 			return true
 		}
 	}
