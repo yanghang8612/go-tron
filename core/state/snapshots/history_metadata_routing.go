@@ -260,11 +260,32 @@ func buildMetadataHistoryRoutingContext(ctx context.Context, dir string, manifes
 }
 
 func buildMetadataHistoryRoutingWithBudget(ctx context.Context, dir string, manifest *Manifest, maxNew int, startTx uint64, nextTx *uint64, work smallSystemRoutingWorkLimit) (SegmentRef, bool, error) {
+	return buildMetadataHistoryRoutingWithOptions(ctx, dir, manifest, maxNew, startTx, nextTx, work, 0)
+}
+
+func buildMetadataHistoryRoutingWithOptions(ctx context.Context, dir string, manifest *Manifest, maxNew int, startTx uint64, nextTx *uint64, work smallSystemRoutingWorkLimit, minTailRows int) (SegmentRef, bool, error) {
 	if manifest == nil || maxNew < 1 {
 		return SegmentRef{}, false, nil
 	}
 	manifest = manifestLookupView(manifest)
 	reader := newMetadataHistoryRoutingReader(manifest)
+	var maxCoveredToTx uint64
+	tailUncovered := 0
+	if minTailRows > 0 {
+		for _, ref := range reader.refs {
+			if ref.ToTxNum > maxCoveredToTx {
+				maxCoveredToTx = ref.ToTxNum
+			}
+		}
+		for _, h := range manifest.Segments {
+			if h.Kind != SegmentHistory || h.normalizedDataset() != SegmentDatasetStateDomainChange || !isStateDomainChangeBinarySegmentPath(h.Path) {
+				continue
+			}
+			if h.FromTxNum > maxCoveredToTx {
+				tailUncovered++
+			}
+		}
+	}
 	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
 	rows := make(map[[32]byte]metadataSourceFilter)
 	var from, to uint64
@@ -286,6 +307,12 @@ func buildMetadataHistoryRoutingWithBudget(ctx context.Context, dir string, mani
 		}
 		if h.ToTxNum < startTx {
 			continue
+		}
+		if minTailRows > 0 && len(rows) == 0 && h.FromTxNum > maxCoveredToTx && tailUncovered < minTailRows {
+			if nextTx != nil {
+				*nextTx = h.FromTxNum
+			}
+			break
 		}
 		a, ok := cfg.HistoryAccessorRef(manifest, h)
 		if !ok {
@@ -484,7 +511,11 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 	}
 	metadataRoutingRefreshCursor.Unlock()
 	next := start
-	ref, built, err := buildMetadataHistoryRoutingWithBudget(ctx, dir, m, metadataRoutingPageSources, start, &next, smallSystemRoutingWorkLimit{bytes: 128 << 20, duration: 2 * time.Second})
+	minTailRows := 0
+	if busy {
+		minTailRows = systemHistoryRoutingMaxNewSources
+	}
+	ref, built, err := buildMetadataHistoryRoutingWithOptions(ctx, dir, m, metadataRoutingPageSources, start, &next, smallSystemRoutingWorkLimit{bytes: 128 << 20, duration: 2 * time.Second}, minTailRows)
 	if err == nil {
 		metadataRoutingRefreshCursor.Lock()
 		metadataRoutingRefreshCursor.dir, metadataRoutingRefreshCursor.nextTx = dir, next
