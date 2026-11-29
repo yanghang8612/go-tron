@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
@@ -362,5 +363,107 @@ func TestHistoryExecutionPrefetchRangeHintDoesNotProveAbsence(t *testing.T) {
 				t.Fatalf("hint end %d: demand/mixed calls %d/%d", end, cold.calls, cold.mixed)
 			}
 		})
+	}
+}
+
+func TestHistoryExecutionPrefetchOnlyTargetsTVMExecutionDPKeys(t *testing.T) {
+	caller, contract := testAddr(0x74), testAddr(0x75)
+	envelope := encodeStateAccountV2Fields(StateAccountVersion, []byte{1}, EmptyKVRoot, 0, common.Hash{})
+	cold := &historyMemoCold{}
+	r := newHistoryMemoReader(t, cold, true)
+	r.latest = &recordingHotStateLatestReader{account: map[common.Address][]byte{
+		contract:                    envelope,
+		common.SystemAccountAddress: envelope,
+	}}
+	if err := r.PrefetchExecutionAt(1, caller, contract, []int32{27, 35}); err != nil {
+		t.Fatal(err)
+	}
+	if cold.mixed != 2 {
+		t.Fatalf("expected 2 prefetch batches, got %d", cold.mixed)
+	}
+	seenDP := make(map[string]bool)
+	for _, q := range cold.plans[1] {
+		if q.Domain == kvdomains.SystemDynamicProperty {
+			seenDP[string(q.Key)] = true
+		}
+	}
+	if len(seenDP) != len(tvmExecutionDPKeys) {
+		t.Fatalf("prefetched %d DP keys, want %d", len(seenDP), len(tvmExecutionDPKeys))
+	}
+	for _, wantKey := range tvmExecutionDPKeys {
+		if !seenDP[wantKey] {
+			t.Fatalf("missing core TVM DP key %q from prefetch", wantKey)
+		}
+	}
+	for _, excluded := range []string{
+		"block_energy_usage",
+		"total_energy_average_usage",
+		"total_net_weight",
+		"total_energy_weight",
+		"total_energy_current_limit",
+		"burn_trx_amount",
+		"block_filled_slots",
+	} {
+		if seenDP[excluded] {
+			t.Fatalf("unexpected high-churn/rare DP key %q in execution prefetch", excluded)
+		}
+	}
+}
+
+func TestLoadTVMExecutionDynamicPropertiesStrictLazyLoadsOnDemand(t *testing.T) {
+	f := newHistoryFixture(t)
+	var feeBuf, weightBuf, burnBuf [8]byte
+	binary.BigEndian.PutUint64(feeBuf[:], 420)
+	binary.BigEndian.PutUint64(weightBuf[:], 123_456_789)
+	binary.BigEndian.PutUint64(burnBuf[:], 987_654)
+
+	f.applyBlock(common.Hash{1}, func(s *StateDB) {
+		s.CreateAccount(common.SystemAccountAddress, 0)
+		if err := s.SetAccountKV(common.SystemAccountAddress, kvdomains.SystemDynamicProperty, []byte("energy_fee"), feeBuf[:]); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetAccountKV(common.SystemAccountAddress, kvdomains.SystemDynamicProperty, []byte("total_net_weight"), weightBuf[:]); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetAccountKV(common.SystemAccountAddress, kvdomains.SystemDynamicProperty, []byte("burn_trx_amount"), burnBuf[:]); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	dp, err := LoadTVMExecutionDynamicPropertiesStrict(f.disk, f.state)
+	if err != nil {
+		t.Fatalf("LoadTVMExecutionDynamicPropertiesStrict: %v", err)
+	}
+	// Core key loaded eagerly.
+	if dp.EnergyFee() != 420 {
+		t.Fatalf("EnergyFee = %d, want 420", dp.EnergyFee())
+	}
+	// Non-core keys skipped eagerly (still at default 0 in map before access), then lazy-loaded on demand.
+	if dp.props["total_net_weight"] != 0 || dp.props["burn_trx_amount"] != 0 {
+		t.Fatalf("expected non-core DP keys not loaded eagerly: netWeight=%d burn=%d", dp.props["total_net_weight"], dp.props["burn_trx_amount"])
+	}
+	if got := dp.TotalNetWeight(); got != 123_456_789 {
+		t.Fatalf("lazy TotalNetWeight = %d, want 123456789", got)
+	}
+	if got, ok := dp.Get("burn_trx_amount"); !ok || got != 987_654 {
+		t.Fatalf("lazy Get(burn_trx_amount) = (%d, %v), want (987654, true)", got, ok)
+	}
+	if dp.LazyError() != nil {
+		t.Fatalf("unexpected LazyError: %v", dp.LazyError())
+	}
+
+	// Corrupt non-8-byte value must surface via LazyError on access.
+	f.applyBlock(common.Hash{2}, func(s *StateDB) {
+		if err := s.SetAccountKV(common.SystemAccountAddress, kvdomains.SystemDynamicProperty, []byte("total_energy_weight"), []byte{1, 2, 3}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	dp2, err := LoadTVMExecutionDynamicPropertiesStrict(f.disk, f.state)
+	if err != nil {
+		t.Fatalf("LoadTVMExecutionDynamicPropertiesStrict corrupt setup: %v", err)
+	}
+	_ = dp2.TotalEnergyWeight()
+	if dp2.LazyError() == nil || !strings.Contains(dp2.LazyError().Error(), "want 8") {
+		t.Fatalf("expected LazyError for corrupt DP length, got %v", dp2.LazyError())
 	}
 }

@@ -22,6 +22,7 @@ func TestDynamicPropertiesCopyFieldPolicy(t *testing.T) {
 		"transactionAccess":     "reset-recorder",
 		"journal":               "reset-history",
 		"snapshots":             "reset-history",
+		"lazyLoader":            "reset-lazy",
 	}
 	typ := reflect.TypeOf(DynamicProperties{})
 	if len(policies) != typ.NumField() {
