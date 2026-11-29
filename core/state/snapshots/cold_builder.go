@@ -44,6 +44,7 @@ const (
 	// bounds proportionally instead of inheriting wall-clock constants.
 	forcedBusyRecoveryWorkMultiplier = int64(4)
 	coldSnapshotDutyCyclePPM         = uint64(1_000_000)
+	defaultSyncEventLogMinUncappedBlocks = uint64(4096)
 )
 
 // DefaultLatestBuildBlocks is the default latest-snapshot build cadence
@@ -219,6 +220,13 @@ type Config struct {
 	// successful build can unblock at least one complete freezer segment. Zero
 	// falls back to BatchBlocks.
 	SyncEventLogCatchupBlocks uint64
+	// SyncEventLogMinUncappedBlocks is the minimum forward block gap required
+	// before sync-time EventLogIndependentFrontier catch-up builds an event-log
+	// segment while the chain head has not yet reached SyncEventLogTargetBlock
+	// (i.e. before the next V2 freezer segment can be frozen). Zero scales
+	// automatically to min(4096, SyncEventLogCatchupBlocks/16) when
+	// SyncEventLogCatchupBlocks >= 1024 (and 0 for smaller test configs).
+	SyncEventLogMinUncappedBlocks uint64
 	// SyncEventLogTargetBlock returns the inclusive event-log block required by
 	// the next direct-V2 freezer segment. With EventLogIndependentFrontier,
 	// the target also applies while idle. Sync-time catch-up does not run past it
@@ -2556,6 +2564,19 @@ func (r *Runner) syncEventLogCatchupEnabled() bool {
 	return r != nil && r.cfg.BuildEventLogs && r.cfg.BuildEventLogsWhileSyncing
 }
 
+func (r *Runner) syncEventLogMinUncappedBlocks() uint64 {
+	if r == nil || !r.cfg.EventLogIndependentFrontier || !r.throughputCatchup() || !r.historySyncBudgetActive() {
+		return 0
+	}
+	if r.cfg.SyncEventLogMinUncappedBlocks > 0 {
+		return r.cfg.SyncEventLogMinUncappedBlocks
+	}
+	if r.cfg.SyncEventLogCatchupBlocks < 1024 {
+		return 0
+	}
+	return min(defaultSyncEventLogMinUncappedBlocks, r.cfg.SyncEventLogCatchupBlocks/16)
+}
+
 // derivedSidecarCatchupPass publishes at most one bounded missing range per
 // configured sidecar family. State-derived sidecars use hash-bound
 // StageSnapshotBuild; opted-in freezer event work instead uses solid/Finish and
@@ -2832,30 +2853,45 @@ func (r *Runner) derivedSidecarCatchupPlan(manifest *Manifest, publishedBlock ui
 			}
 		}
 		if next, ok := nextEventLogCatchupRange(manifest, eventTargetBlock, batchBlocks); ok {
-			if r.cfg.EventLogIndependentFrontier {
-				// Repairing an interrupted companion can expand the overlap
-				// component. It cannot escape the next segment's demand or the
-				// authenticated source cap; truncating would retire a wider ref.
-				if next.to > eventDemandBlock {
-					requestedFrom := uint64(1)
-					if covered, ok := eventLogBuildBlockFromManifest(manifest); ok && covered < ^uint64(0) {
-						requestedFrom = covered + 1
-					}
-					return plan, fmt.Errorf("%w: requested [%d,%d], connected repair [%d,%d]; rebuild the complete companion offline before resuming", ErrEventLogCompanionRepairRequired, requestedFrom, eventDemandBlock, next.from, next.to)
+			throttledUncapped := false
+			if minUncapped := r.syncEventLogMinUncappedBlocks(); minUncapped > 0 && !plan.eventTargetCapped {
+				covered := uint64(0)
+				if c, ok := eventLogBuildBlockFromManifest(manifest); ok {
+					covered = c
 				}
-				cap, err := r.independentEventSourceCap(r.chain.DB())
-				if err != nil {
-					return plan, err
-				}
-				if next.to > cap {
-					return plan, fmt.Errorf("snapshots: event repair range end %d exceeds solid/Finish %d", next.to, cap)
-				}
-				plan.eventAnchor, err = r.snapshotBuildStageBoundaryHash(r.chain.DB(), rawdb.StageSnapshotEventLogBuild, next.to)
-				if err != nil {
-					return plan, err
+				// Only throttle forward uncapped catch-up (never a connected overlap
+				// repair where next.from <= covered). Once cap reaches the next V2
+				// freezer target (plan.eventTargetCapped == true), any tail runs at once.
+				if next.from > covered && eventTargetBlock >= covered && eventTargetBlock-covered < minUncapped {
+					throttledUncapped = true
 				}
 			}
-			plan.event = &next
+			if !throttledUncapped {
+				if r.cfg.EventLogIndependentFrontier {
+					// Repairing an interrupted companion can expand the overlap
+					// component. It cannot escape the next segment's demand or the
+					// authenticated source cap; truncating would retire a wider ref.
+					if next.to > eventDemandBlock {
+						requestedFrom := uint64(1)
+						if covered, ok := eventLogBuildBlockFromManifest(manifest); ok && covered < ^uint64(0) {
+							requestedFrom = covered + 1
+						}
+						return plan, fmt.Errorf("%w: requested [%d,%d], connected repair [%d,%d]; rebuild the complete companion offline before resuming", ErrEventLogCompanionRepairRequired, requestedFrom, eventDemandBlock, next.from, next.to)
+					}
+					cap, err := r.independentEventSourceCap(r.chain.DB())
+					if err != nil {
+						return plan, err
+					}
+					if next.to > cap {
+						return plan, fmt.Errorf("snapshots: event repair range end %d exceeds solid/Finish %d", next.to, cap)
+					}
+					plan.eventAnchor, err = r.snapshotBuildStageBoundaryHash(r.chain.DB(), rawdb.StageSnapshotEventLogBuild, next.to)
+					if err != nil {
+						return plan, err
+					}
+				}
+				plan.event = &next
+			}
 		}
 	}
 	if r.cfg.BuildSectionBlooms {

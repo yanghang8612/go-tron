@@ -52,6 +52,9 @@ type EventLogCompactionConfig struct {
 	// NewestFirst selects the highest-block eligible run first (sweeping down
 	// from dense high blocks) instead of ascending from block 0.
 	NewestFirst bool
+	// PreferLegacy prioritizes runs containing legacy (< V5 main or < V3 /
+	// missing index) segments before consolidating already-V5+V3 segments.
+	PreferLegacy bool
 	// MaxToBlockHint bounds NewestFirst probes below already-settled high blocks.
 	MaxToBlockHint uint64
 }
@@ -356,7 +359,31 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 		return span >= cfg.TargetBlocks || refs[i].Size >= cfg.MaxSourceMainBytes/2, nil
 	}
 
-	finalizeSelection := func(start, end int) (eventLogCompactionSelection, bool, error) {
+	isSegmentLegacy := func(i int) (bool, error) {
+		ver, err := mainVersion(i)
+		if err != nil {
+			return false, err
+		}
+		if ver != EventLogSegmentV5Version {
+			return true, nil
+		}
+		overlapping := eventLogRefsForIndex(idxRefs, refs[i])
+		if len(overlapping) == 0 || !eventLogRangeCoveredByRefs(overlapping, refs[i].FromTxNum, refs[i].ToTxNum) {
+			return true, nil
+		}
+		for _, idx := range overlapping {
+			iVer, err := idxVersion(idx)
+			if err != nil {
+				return false, err
+			}
+			if iVer != EventLogIndexV3Version {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+
+	finalizeSelection := func(start, end int, requireLegacy bool) (eventLogCompactionSelection, bool, error) {
 		var sumBytes uint64
 		hasLegacy := false
 		for i := start; i <= end; i++ {
@@ -383,6 +410,9 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 		}
 		if len(overlapping) == 0 || !eventLogRangeCoveredByRefs(overlapping, fromBlock, toBlock) {
 			hasLegacy = true
+		}
+		if requireLegacy && !hasLegacy {
+			return eventLogCompactionSelection{}, false, nil
 		}
 
 		count := end - start + 1
@@ -413,7 +443,7 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 	}
 
 	if cfg.NewestFirst {
-		selectNewestFirst := func(highIdx, lowIdx int) (eventLogCompactionSelection, bool, error) {
+		selectNewestFirst := func(highIdx, lowIdx int, legacyOnly bool) (eventLogCompactionSelection, bool, error) {
 			for end := highIdx; end >= lowIdx; end-- {
 				settled, err := isSettled(end)
 				if err != nil {
@@ -421,6 +451,15 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 				}
 				if settled || crossesEndingIndexBoundary(idxRefs, refs[end].ToTxNum) {
 					continue
+				}
+				if legacyOnly {
+					leg, err := isSegmentLegacy(end)
+					if err != nil {
+						return eventLogCompactionSelection{}, false, err
+					}
+					if !leg {
+						continue
+					}
 				}
 				start := end
 				sumBytes := refs[end].Size
@@ -464,7 +503,7 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 				if start > end {
 					continue
 				}
-				if sel, ok, err := finalizeSelection(start, end); err != nil || ok {
+				if sel, ok, err := finalizeSelection(start, end, legacyOnly); err != nil || ok {
 					return sel, ok, err
 				}
 			}
@@ -478,15 +517,23 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 			})
 			endLimit = pos - 1
 		}
-		if endLimit >= 0 {
-			if sel, ok, err := selectNewestFirst(endLimit, 0); err != nil || ok {
+		runNewestFirstPass := func(legacyOnly bool) (eventLogCompactionSelection, bool, error) {
+			if endLimit >= 0 {
+				if sel, ok, err := selectNewestFirst(endLimit, 0, legacyOnly); err != nil || ok {
+					return sel, ok, err
+				}
+			}
+			if endLimit < len(refs)-1 {
+				return selectNewestFirst(len(refs)-1, endLimit+1, legacyOnly)
+			}
+			return eventLogCompactionSelection{}, false, nil
+		}
+		if cfg.PreferLegacy {
+			if sel, ok, err := runNewestFirstPass(true); err != nil || ok {
 				return sel, ok, err
 			}
 		}
-		if endLimit < len(refs)-1 {
-			return selectNewestFirst(len(refs)-1, endLimit+1)
-		}
-		return eventLogCompactionSelection{}, false, nil
+		return runNewestFirstPass(false)
 	}
 
 	startIdx := 0
@@ -496,71 +543,88 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 		})
 	}
 
-	for start := startIdx; start < len(refs); start++ {
-		settled, err := isSettled(start)
-		if err != nil {
-			return eventLogCompactionSelection{}, false, err
-		}
-		if settled {
-			continue
-		}
-		// Never start inside the middle of a multi-segment legacy index boundary.
-		if crossesStartingIndexBoundary(idxRefs, refs[start].FromTxNum) {
-			continue
-		}
-		end := start
-		sumBytes := refs[start].Size
-		if _, err := mainVersion(start); err != nil {
-			return eventLogCompactionSelection{}, false, err
-		}
-
-		for next := start + 1; next < len(refs); next++ {
-			if next-start+1 > cfg.MaxSourceSegments {
-				break
-			}
-			if refs[next-1].ToTxNum == math.MaxUint64 || refs[next].FromTxNum != refs[next-1].ToTxNum+1 {
-				break
-			}
-			nextSettled, err := isSettled(next)
+	selectAscending := func(legacyOnly bool) (eventLogCompactionSelection, bool, error) {
+		for start := startIdx; start < len(refs); start++ {
+			settled, err := isSettled(start)
 			if err != nil {
 				return eventLogCompactionSelection{}, false, err
 			}
-			if nextSettled {
-				break
+			if settled {
+				continue
 			}
-			if refs[next].ToTxNum-refs[start].FromTxNum >= cfg.TargetBlocks {
-				break
+			// Never start inside the middle of a multi-segment legacy index boundary.
+			if crossesStartingIndexBoundary(idxRefs, refs[start].FromTxNum) {
+				continue
 			}
-			if refs[next].Size > cfg.MaxSourceMainBytes-sumBytes {
-				break
-			}
-			end = next
-			sumBytes += refs[next].Size
-		}
-
-		// Trim end if any overlapping index extends past refs[end].ToTxNum.
-		for end >= start {
-			toBlock := refs[end].ToTxNum
-			crossed := false
-			for _, idx := range eventLogRefsForIndex(idxRefs, SegmentRef{FromTxNum: refs[start].FromTxNum, ToTxNum: toBlock}) {
-				if idx.FromTxNum < refs[start].FromTxNum || idx.ToTxNum > toBlock {
-					crossed = true
-					break
+			if legacyOnly {
+				leg, err := isSegmentLegacy(start)
+				if err != nil {
+					return eventLogCompactionSelection{}, false, err
+				}
+				if !leg {
+					continue
 				}
 			}
-			if !crossed {
-				break
+			end := start
+			sumBytes := refs[start].Size
+			if _, err := mainVersion(start); err != nil {
+				return eventLogCompactionSelection{}, false, err
 			}
-			end--
+
+			for next := start + 1; next < len(refs); next++ {
+				if next-start+1 > cfg.MaxSourceSegments {
+					break
+				}
+				if refs[next-1].ToTxNum == math.MaxUint64 || refs[next].FromTxNum != refs[next-1].ToTxNum+1 {
+					break
+				}
+				nextSettled, err := isSettled(next)
+				if err != nil {
+					return eventLogCompactionSelection{}, false, err
+				}
+				if nextSettled {
+					break
+				}
+				if refs[next].ToTxNum-refs[start].FromTxNum >= cfg.TargetBlocks {
+					break
+				}
+				if refs[next].Size > cfg.MaxSourceMainBytes-sumBytes {
+					break
+				}
+				end = next
+				sumBytes += refs[next].Size
+			}
+
+			// Trim end if any overlapping index extends past refs[end].ToTxNum.
+			for end >= start {
+				toBlock := refs[end].ToTxNum
+				crossed := false
+				for _, idx := range eventLogRefsForIndex(idxRefs, SegmentRef{FromTxNum: refs[start].FromTxNum, ToTxNum: toBlock}) {
+					if idx.FromTxNum < refs[start].FromTxNum || idx.ToTxNum > toBlock {
+						crossed = true
+						break
+					}
+				}
+				if !crossed {
+					break
+				}
+				end--
+			}
+			if end < start {
+				continue
+			}
+			if sel, ok, err := finalizeSelection(start, end, legacyOnly); err != nil || ok {
+				return sel, ok, err
+			}
 		}
-		if end < start {
-			continue
-		}
-		if sel, ok, err := finalizeSelection(start, end); err != nil || ok {
+		return eventLogCompactionSelection{}, false, nil
+	}
+	if cfg.PreferLegacy {
+		if sel, ok, err := selectAscending(true); err != nil || ok {
 			return sel, ok, err
 		}
 	}
-	return eventLogCompactionSelection{}, false, nil
+	return selectAscending(false)
 }
 
 func crossesStartingIndexBoundary(idxRefs []SegmentRef, fromBlock uint64) bool {
