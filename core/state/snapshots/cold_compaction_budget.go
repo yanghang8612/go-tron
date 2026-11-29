@@ -18,6 +18,7 @@ const (
 	busyHistoryCompactionNoCandidateRetry    = 30 * time.Second
 	busyEventLogCompactionMaxSourceMainBytes = uint64(128 << 20)
 	eventLogCompactionFairShareInterval      = 1
+	routingCompactionFairShareInterval       = 1
 	heavyRoutingCompactionFairShareInterval  = 1
 )
 
@@ -33,6 +34,7 @@ type historyCompactionBudgetState struct {
 	systemRouting               systemRoutingRefreshState
 	preferMetadata              bool
 	nonEventCompactionTurns     int
+	routingCompactionTurns      int
 	heavyRoutingCompactionTurns int
 	eventLogCompactHintBlk      uint64
 	eventLogCompactMaxToHint    uint64
@@ -415,15 +417,11 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 	}
 	// The small singleton routing index removes cross-segment negative reads
 	// without rewriting canonical rows or enlarging streaming merge budgets.
-	deferHeavyRouting := r.compactionBudget.heavyRoutingCompactionTurns >= heavyRoutingCompactionFairShareInterval
-	if r.cfg.HistoryDataset == SegmentDatasetStateDomainChange {
-		if !r.cfg.RetainObsoleteSegments {
-			pruned, pruneErr := pruneRetiredHistoryRoutingContext(ctx, r.cfg.Dir, r.compactionBudget.routingRetiredCursor)
-			if pruneErr != nil {
-				return total, pruneErr
-			}
-			r.compactionBudget.routingRetiredCursor = pruned.Next
-		}
+	// During busy catch-up, also yield after each lightweight routing turn so
+	// continuous leaf publication cannot permanently starve history merges.
+	deferLightRouting := busy && r.compactionBudget.routingCompactionTurns >= routingCompactionFairShareInterval
+	deferHeavyRouting := deferLightRouting || r.compactionBudget.heavyRoutingCompactionTurns >= heavyRoutingCompactionFairShareInterval
+	runLightRouting := func() (bool, error) {
 		// Alternate the two lightweight families. Returning after every
 		// successful small batch used to starve metadata until all sources
 		// were covered, leaving expensive query fallback for hours.
@@ -436,11 +434,31 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 		for _, refresh := range families {
 			built, routeErr := refresh()
 			if routeErr != nil {
-				return total, routeErr
+				return false, routeErr
 			}
 			if built {
 				r.compactionBudget.preferMetadata = !r.compactionBudget.preferMetadata
+				r.compactionBudget.routingCompactionTurns++
 				r.compactionBudget.nonEventCompactionTurns++
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	if r.cfg.HistoryDataset == SegmentDatasetStateDomainChange {
+		if !r.cfg.RetainObsoleteSegments {
+			pruned, pruneErr := pruneRetiredHistoryRoutingContext(ctx, r.cfg.Dir, r.compactionBudget.routingRetiredCursor)
+			if pruneErr != nil {
+				return total, pruneErr
+			}
+			r.compactionBudget.routingRetiredCursor = pruned.Next
+		}
+		if !deferLightRouting {
+			built, routeErr := runLightRouting()
+			if routeErr != nil {
+				return total, routeErr
+			}
+			if built {
 				return HistoryCompactionResult{Dataset: SegmentDatasetStateDomainChange, RoutingBuilt: true}, nil
 			}
 		}
@@ -451,6 +469,7 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 			}
 			if built {
 				r.compactionBudget.heavyRoutingCompactionTurns++
+				r.compactionBudget.routingCompactionTurns++
 				r.compactionBudget.nonEventCompactionTurns++
 				return HistoryCompactionResult{Dataset: SegmentDatasetStateDomainChange, RoutingBuilt: true}, nil
 			}
@@ -492,8 +511,18 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 		}
 		if !result.Merged {
 			if !total.Merged && !total.RoutingBuilt {
-				if deferHeavyRouting && r.cfg.HistoryDataset == SegmentDatasetStateDomainChange {
+				if (deferLightRouting || deferHeavyRouting) && r.cfg.HistoryDataset == SegmentDatasetStateDomainChange {
+					r.compactionBudget.routingCompactionTurns = 0
 					r.compactionBudget.heavyRoutingCompactionTurns = 0
+					if deferLightRouting {
+						built, routeErr := runLightRouting()
+						if routeErr != nil {
+							return total, routeErr
+						}
+						if built {
+							return HistoryCompactionResult{Dataset: SegmentDatasetStateDomainChange, RoutingBuilt: true}, nil
+						}
+					}
 					built, expansionDenied, routeErr := r.refreshHeavyHistoryRouting(ctx, busy, routingLimits)
 					if routeErr != nil {
 						return total, routeErr
@@ -524,6 +553,7 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 			}
 			return total, nil
 		}
+		r.compactionBudget.routingCompactionTurns = 0
 		r.compactionBudget.heavyRoutingCompactionTurns = 0
 		r.compactionBudget.nonEventCompactionTurns++
 		mergeHistoryCompactionResult(&total, result)

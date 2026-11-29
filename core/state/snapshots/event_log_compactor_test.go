@@ -525,12 +525,8 @@ func TestColdBuilderEventLogCompactionSoftLoadArmsPendingAndBusyCap(t *testing.T
 	}
 }
 
-func TestColdBuilderHistoryMergeDoesNotStarveBehindHeavyRouting(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-	addr := common.BytesToAddress(eventLogTestAddress(0x79))
-
-	const totalLeaves = 140
+func seedHistoryLeavesAndEventPairs(t *testing.T, dir string, addr common.Address, totalLeaves uint64) {
+	t.Helper()
 	dsCfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
 	var refs []SegmentRef
 	for block := uint64(1); block <= totalLeaves; block++ {
@@ -562,6 +558,15 @@ func TestColdBuilderHistoryMergeDoesNotStarveBehindHeavyRouting(t *testing.T) {
 	if err := PublishManifest(dir, NewManifest(1, totalLeaves, refs)); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestColdBuilderHistoryMergeDoesNotStarveBehindHeavyRouting(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	addr := common.BytesToAddress(eventLogTestAddress(0x79))
+
+	const totalLeaves = 140
+	seedHistoryLeavesAndEventPairs(t, dir, addr, totalLeaves)
 
 	// Drain small & metadata routing families so only heavy account-history-routing
 	// (>1 batch of 64), history leaf merges (8 at a time), and event-log compaction remain.
@@ -831,5 +836,68 @@ func TestEventLogCompactorNewestFirstPreferLegacySkipsV5TailAndFallsBack(t *test
 	}
 	if len(got) != len(allRows) {
 		t.Fatalf("IterateEventLogs got %d rows, want %d", len(got), len(allRows))
+	}
+}
+
+func TestColdBuilderHistoryMergeDoesNotStarveBehindLightweightRouting(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	addr := common.BytesToAddress(eventLogTestAddress(0x7a))
+
+	seedHistoryLeavesAndEventPairs(t, dir, addr, 140)
+
+	runner := NewRunner(&priorityCompactionTestChain{idle: false}, Config{
+		Dir:                dir,
+		Enabled:            true,
+		HistoryDataset:     SegmentDatasetStateDomainChange,
+		HistoryCatchupMode: HistoryCatchupThroughput,
+		CompactMaxSteps:    busyHistoryCompactionSources,
+		BuildEventLogs:     true,
+		CompactEventLogs:   true,
+		HeavyWorkGate:      maintenance.NewHeavyWorkGate(),
+		MetricsNamespace:   "test/" + strings.ReplaceAll(t.Name(), "/", "_") + "/",
+	})
+	t.Cleanup(runner.cancel)
+
+	// Turn 1: lightweight routing (small-system/metadata) runs first and sets routingCompactionTurns=1.
+	t1, err := runner.compactHistory(ctx, true)
+	if err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	if !t1.RoutingBuilt || t1.Merged || t1.EventLogsCompacted {
+		t.Fatalf("turn 1 should build lightweight routing: %+v", t1)
+	}
+
+	// Turn 2: event-log compaction gets fair share.
+	runner.compactionBudget.notBefore = time.Time{}
+	runner.cfg.HeavyWorkGate = maintenance.NewHeavyWorkGate()
+	t2, err := runner.compactHistory(ctx, true)
+	if err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	if !t2.EventLogsCompacted || t2.RoutingBuilt || t2.Merged {
+		t.Fatalf("turn 2 should compact event logs: %+v", t2)
+	}
+
+	// Turn 3: lightweight routing yields so history leaf compaction merges 8 leaves instead of ping-ponging!
+	runner.compactionBudget.notBefore = time.Time{}
+	runner.cfg.HeavyWorkGate = maintenance.NewHeavyWorkGate()
+	t3, err := runner.compactHistory(ctx, true)
+	if err != nil {
+		t.Fatalf("turn 3: %v", err)
+	}
+	if !t3.Merged || t3.InputSources != busyHistoryCompactionSources || t3.RoutingBuilt || t3.EventLogsCompacted {
+		t.Fatalf("turn 3 should merge %d history leaves without lightweight-routing starvation: %+v", busyHistoryCompactionSources, t3)
+	}
+
+	// Turn 4: event logs are settled, and routing yield was reset, so lightweight routing resumes cleanly.
+	runner.compactionBudget.notBefore = time.Time{}
+	runner.cfg.HeavyWorkGate = maintenance.NewHeavyWorkGate()
+	t4, err := runner.compactHistory(ctx, true)
+	if err != nil {
+		t.Fatalf("turn 4: %v", err)
+	}
+	if !t4.RoutingBuilt || t4.Merged || t4.EventLogsCompacted {
+		t.Fatalf("turn 4 should resume lightweight routing after yielding one merge turn: %+v", t4)
 	}
 }
