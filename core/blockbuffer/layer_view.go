@@ -239,13 +239,14 @@ func (b *Buffer) putIntoKeyPartsStringsOwnedValuesFromKeyArena(l *layer, first [
 		}
 		s := &l.shards[shard]
 		s.mu.Lock()
+		s.markFlag(layerShardFlagNonEmpty)
 		// The packed branch writer can introduce many generic keys at once.
 		// Invalidate a previously built sorted iterator index once per shard,
 		// rather than checking membership for every emitted branch.
 		if s.prefixBucketIndex != nil {
 			s.prefixBucketIndex.invalidateIteratorKeys()
 		}
-		if !s.commitmentReserved {
+		if s.flags.Load()&layerShardFlagCommitmentReserved == 0 {
 			// Estimate total branch rows from this sibling's batch size and the
 			// fold's reservation hint, then spread them across the physical-key
 			// shards. Multiplying this shard's tiny observed count by every
@@ -260,7 +261,7 @@ func (b *Buffer) putIntoKeyPartsStringsOwnedValuesFromKeyArena(l *layer, first [
 				reserved[key] = value
 			}
 			s.writes = reserved
-			s.commitmentReserved = true
+			s.markFlag(layerShardFlagCommitmentReserved)
 		}
 		for entry := head; entry != 0; entry = links[entry-1].next {
 			i := entry - 1
@@ -303,6 +304,7 @@ func (b *Buffer) putIntoString(l *layer, key string, value []byte) {
 func (b *Buffer) putIntoStringOwnedValue(l *layer, key string, value []byte) {
 	s := l.shardForString(key)
 	s.mu.Lock()
+	s.markFlag(layerShardFlagNonEmpty)
 	l.addBloomString(key)
 	s.trackPrefixBucketKeyBeforeMutation(key)
 	s.trackIteratorKeyBeforeMutation(key)
@@ -330,6 +332,7 @@ func (b *Buffer) deleteIntoStateKVLatest(l *layer, prefix []byte, accountID comm
 func (b *Buffer) deleteIntoString(l *layer, key string) {
 	s := l.shardForString(key)
 	s.mu.Lock()
+	s.markFlag(layerShardFlagNonEmpty)
 	l.addBloomString(key)
 	s.trackPrefixBucketKeyBeforeMutation(key)
 	s.trackIteratorKeyBeforeMutation(key)

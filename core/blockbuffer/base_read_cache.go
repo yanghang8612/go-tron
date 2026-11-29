@@ -746,17 +746,93 @@ func (c *baseReadCache) setEntryAtVersion(key, value []byte, missing, expose, fo
 	}
 
 	s.mu.Lock()
+	storedValue, admitted, inserted := c.insertEntryLocked(s, key, value, missing, expose, force, epoch, version, checkVersion, depth, commitment, other, diagnosticDepth, charge)
+	if inserted {
+		s.evict()
+		s.compactIfSparse()
+	}
+	s.mu.Unlock()
+	return storedValue, admitted
+}
+
+type baseReadCachePrefetchItem struct {
+	key     []byte
+	value   []byte
+	epoch   baseReadCacheEpoch
+	missing bool
+}
+
+// prefetchBatch groups prefetch admissions by shard so each shard takes
+// s.mu.Lock(), runs s.evict(), and compacts at most once per batch instead of
+// once per key.
+func (c *baseReadCache) prefetchBatch(items []baseReadCachePrefetchItem) {
+	if c == nil || len(items) == 0 {
+		return
+	}
+	var heads [baseReadCacheShardCount]int
+	var tails [baseReadCacheShardCount]int
+	var nextBuf [128]int
+	next := nextBuf[:0]
+	if len(items) > len(nextBuf) {
+		next = make([]int, len(items))
+	} else {
+		next = nextBuf[:len(items)]
+	}
+	for i := range items {
+		shard := baseReadCacheShardIndex(items[i].key)
+		idx := i + 1
+		next[i] = 0
+		if tails[shard] == 0 {
+			heads[shard] = idx
+		} else {
+			next[tails[shard]-1] = idx
+		}
+		tails[shard] = idx
+	}
+	for shard := range c.shards {
+		idx := heads[shard]
+		if idx == 0 {
+			continue
+		}
+		s := &c.shards[shard]
+		s.mu.Lock()
+		inserted := false
+		for idx != 0 {
+			item := &items[idx-1]
+			idx = next[idx-1]
+			depth, commitment := c.commitmentKeyDepthBytes(item.key)
+			other := c.flushAdmissionPrefix != "" && !commitment
+			diagnosticDepth := baseReadCacheDiagnosticDepth(depth, commitment)
+			charge := len(item.key) + len(item.value) + baseReadCacheEntryOverhead
+			if charge > s.limit {
+				continue
+			}
+			if _, _, added := c.insertEntryLocked(s, item.key, item.value, item.missing, false, true, item.epoch, 0, false, depth, commitment, other, diagnosticDepth, charge); added {
+				inserted = true
+				if s.used > s.limit+s.limit/4 {
+					s.evict()
+				}
+			}
+		}
+		if inserted {
+			s.evict()
+			s.compactIfSparse()
+		}
+		s.mu.Unlock()
+	}
+}
+
+func (c *baseReadCache) insertEntryLocked(s *baseReadCacheShard, key, value []byte, missing, expose, force bool, epoch baseReadCacheEpoch, version uint64, checkVersion bool, depth int, commitment, other bool, diagnosticDepth uint8, charge int) ([]byte, bool, bool) {
 	if (checkVersion && c.version.Load() != version) || c.invalidations[epoch.slot].Load() != epoch.value {
 		s.recordDiagnosticReason(diagnosticDepth, baseReadCacheDiagnosticEpochRejected)
-		s.mu.Unlock()
-		return value, false
+		return value, false, false
 	}
 	// Another reader may have observed the same miss/epoch and completed its
 	// durable read while this caller was in Pebble. Reuse that immutable value
 	// instead of copying the same key/value again, appending a stale queue entry,
 	// and replacing an entry from the identical durable generation.
 	if current, ok := s.entries[string(key)]; ok {
-		if _, commitment := c.commitmentKeyDepthBytes(key); commitment {
+		if commitment {
 			commitmentParentDurablePublishRaceCounter.Inc(1)
 			if force {
 				commitmentParentPrefetchPublishRaceCounter.Inc(1)
@@ -773,8 +849,7 @@ func (c *baseReadCache) setEntryAtVersion(key, value []byte, missing, expose, fo
 		if expose && value != nil {
 			current.exposed.Store(true)
 		}
-		s.mu.Unlock()
-		return value, true
+		return value, true, false
 	}
 	trunk := !missing && c.isCommitmentTrunkKey(key) && s.trunkUsed+charge <= s.trunkLimit
 	window := false
@@ -791,13 +866,11 @@ func (c *baseReadCache) setEntryAtVersion(key, value []byte, missing, expose, fo
 			} else {
 				s.recordDiagnosticReason(diagnosticDepth, baseReadCacheDiagnosticWindowBypassed)
 				baseReadCacheWindowAdmissionBypassedCounter.Inc(1)
-				s.mu.Unlock()
-				return value, false
+				return value, false, false
 			}
 		} else if !s.admitWithDiagnostics(key, other, diagnosticDepth) {
 			s.recordDiagnosticReason(diagnosticDepth, baseReadCacheDiagnosticProbationRejected)
-			s.mu.Unlock()
-			return value, false
+			return value, false, false
 		}
 	}
 	entryVersion := c.version.Load()
@@ -814,8 +887,7 @@ func (c *baseReadCache) setEntryAtVersion(key, value []byte, missing, expose, fo
 		if !s.admitWithDiagnostics(key, other, diagnosticDepth) {
 			s.recordDiagnosticReason(diagnosticDepth, baseReadCacheDiagnosticProbationRejected)
 			s.recycleEntry(entry)
-			s.mu.Unlock()
-			return value, false
+			return value, false, false
 		}
 	}
 	if window && entry.charge > s.windowLimit {
@@ -823,8 +895,7 @@ func (c *baseReadCache) setEntryAtVersion(key, value []byte, missing, expose, fo
 		// first-sighting fingerprint, but never exceed the hard window bound.
 		s.recordDiagnosticReason(diagnosticDepth, baseReadCacheDiagnosticWindowCapacityRejected)
 		s.recycleEntry(entry)
-		s.mu.Unlock()
-		return value, false
+		return value, false, false
 	}
 	entry.nonCommitment = other
 	entry.trunk = trunk
@@ -855,10 +926,7 @@ func (c *baseReadCache) setEntryAtVersion(key, value []byte, missing, expose, fo
 		s.queue = append(s.queue, entry)
 	}
 	s.used += entry.charge
-	s.evict()
-	s.compactIfSparse()
-	s.mu.Unlock()
-	return storedValue, true
+	return storedValue, true, true
 }
 
 // setFlushed refreshes an already-cached key from a successfully flushed

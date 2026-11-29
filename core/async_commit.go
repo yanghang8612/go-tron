@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/metrics"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/blockbuffer"
@@ -65,6 +66,16 @@ func resolveCommitPipelineDepth() int {
 // (dynProps, cycleRewards) so the worker never reads foreground-mutable state
 // of a LATER block — see commitAsync. blockData aliases the staged layer value;
 // both the worker and buffer only read it.
+type deferredHistoryFlush struct {
+	changes       []*rawdb.StateDomainChange
+	cfg           state.StateDomainChangePublicationConfig
+	hasChanges    bool
+	stagingHasher *rawdb.HistoryStagingBlockHasher
+	stagingEpoch  uint64
+	beginTxNum    uint64
+	endTxNum      uint64
+}
+
 type commitJob struct {
 	plan              *canonicalBlockExecution
 	block             *types.Block
@@ -78,6 +89,7 @@ type commitJob struct {
 	txInfoBatch       *transactionInfoBatch
 	txInfoBatchPool   *transactionInfoBatchPool
 	balanceTrace      *blockBalanceTraceData
+	deferredHistory   *deferredHistoryFlush
 	wasMaintenance    bool
 	maintOldWitnesses []tcommon.Address
 	maintNewWitnesses []tcommon.Address
@@ -190,6 +202,7 @@ func (bc *BlockChain) commitAsync(
 	rewardAcctAddrs []tcommon.Address,
 	txInfos []*corepb.TransactionInfo,
 	balanceTrace *blockBalanceTraceData,
+	deferredHistory *deferredHistoryFlush,
 ) (retErr error) {
 	// 1. Write latest-domain rows to the scope + capture the fold inputs. On the
 	//    deep pipeline (depth>2) tag the scoped latest writer so its prunePending
@@ -245,6 +258,7 @@ func (bc *BlockChain) commitAsync(
 		cycleRewards:      bc.cycleRewards.Snapshot(),
 		txInfos:           txInfos,
 		balanceTrace:      balanceTrace,
+		deferredHistory:   deferredHistory,
 		wasMaintenance:    wasMaintenanceBlock,
 		maintOldWitnesses: maintOldWitnesses,
 		maintNewWitnesses: maintNewWitnesses,
@@ -439,6 +453,38 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 	if err := job.plan.finishCommitState(); err != nil {
 		bc.failCommit(job, fmt.Errorf("async commit finish state block %d: %w", job.block.Number(), err))
 		return
+	}
+	if h := job.deferredHistory; h != nil {
+		layerWriter := &asyncCommitHistoryLayerWriter{
+			LayerView: index,
+			buffer:    bc.buffer,
+			layer:     job.layer,
+		}
+		var stageWriter ethdb.KeyValueWriter = layerWriter
+		if h.stagingHasher != nil {
+			stageWriter = &historyStagingLayerWriter{
+				asyncCommitHistoryLayerWriter: layerWriter,
+				hasher:                        h.stagingHasher,
+			}
+		}
+		if h.hasChanges {
+			runner := state.NewStateDomainChangeRunner(stageWriter, h.cfg)
+			if err := runner.PublishStateDomainChangeBlock(h.changes); err != nil {
+				bc.failCommit(job, fmt.Errorf("async commit flush domain changes block %d: %w", job.block.Number(), err))
+				return
+			}
+		}
+		if h.stagingHasher != nil {
+			complete, err := h.stagingHasher.Finish(job.block.Hash(), h.stagingEpoch, h.beginTxNum, h.endTxNum)
+			if err != nil {
+				bc.failCommit(job, fmt.Errorf("async commit history staging finish block %d: %w", job.block.Number(), err))
+				return
+			}
+			if err := rawdb.WriteHistoryStagingBlockComplete(index, complete); err != nil {
+				bc.failCommit(job, fmt.Errorf("async commit history staging complete block %d: %w", job.block.Number(), err))
+				return
+			}
+		}
 	}
 	job.deferredStateCommit += time.Since(phaseStarted)
 

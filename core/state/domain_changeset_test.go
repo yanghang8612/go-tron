@@ -764,6 +764,47 @@ func hasDomainChange(changes []*rawdb.StateDomainChange, owner tcommon.Address, 
 	return false
 }
 
+func TestDomainChangeCollectSmallSliceAndPromotion(t *testing.T) {
+	for _, count := range []int{4, 12} {
+		disk := ethrawdb.NewMemoryDatabase()
+		sdb, err := New(tcommon.Hash(ethtypes.EmptyRootHash), NewDatabase(disk))
+		if err != nil {
+			t.Fatal(err)
+		}
+		addrs := make([]tcommon.Address, count)
+		for i := range count {
+			addrs[i] = testAddr(byte(0xa0 + count - i)) // unsorted order
+			sdb.CreateAccount(addrs[i], corepb.AccountType_Normal)
+			_ = sdb.SetAccountKV(addrs[i], kvdomains.SystemReward, []byte{byte(i + 1)}, []byte("v0"))
+		}
+		if _, err := sdb.Commit(); err != nil {
+			t.Fatal(err)
+		}
+
+		changeDB := ethrawdb.NewMemoryDatabase()
+		sdb.BeginDomainChangeJournalCapture(changeDB, 2, tcommon.Hash{0x02}, 10, 20)
+		mark := sdb.DomainChangeJournalMark()
+		for i := range count {
+			sdb.AddBalance(addrs[i], int64(i+1))
+			_ = sdb.SetAccountKV(addrs[i], kvdomains.SystemReward, []byte{byte(i + 1)}, []byte("v1"))
+		}
+		changes, err := sdb.collectDomainChangesSince(mark, 11)
+		if err != nil {
+			t.Fatalf("count=%d collect: %v", count, err)
+		}
+		want := count * 2
+		if len(changes) != want {
+			t.Fatalf("count=%d changes=%d, want %d", count, len(changes), want)
+		}
+		for i := 1; i < len(changes); i++ {
+			prev, cur := changes[i-1], changes[i]
+			if prev.FlatDomain == cur.FlatDomain && bytes.Compare(prev.Owner[:], cur.Owner[:]) > 0 {
+				t.Fatalf("count=%d changes not sorted at %d: %x > %x", count, i, prev.Owner, cur.Owner)
+			}
+		}
+	}
+}
+
 func BenchmarkPrepareAccountDomainChange(b *testing.B) {
 	payload := bytes.Repeat([]byte{0xab}, 16*1024)
 	capture := domainChangeSetCapture{

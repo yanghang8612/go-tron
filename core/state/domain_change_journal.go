@@ -128,11 +128,15 @@ type storageDomainTouchKey struct {
 	slot tcommon.Hash
 }
 
+const smallDomainChangeTouchThreshold = 8
+
 type domainChangeCollectScratch struct {
 	accounts       map[tcommon.Address]accountDomainJournalTouch
 	kvs            map[kvDomainTouchKey]kvDomainJournalTouch
 	storages       map[storageDomainTouchKey]storageDomainJournalTouch
 	generations    map[tcommon.Address]generationDomainJournalTouch
+	accountList    []accountDomainJournalTouch
+	kvList         []kvDomainJournalTouch
 	accountKeys    []tcommon.Address
 	generationKeys []tcommon.Address
 	kvKeys         []kvDomainTouchKey
@@ -141,12 +145,14 @@ type domainChangeCollectScratch struct {
 
 type accountDomainJournalTouch struct {
 	addr      tcommon.Address
+	obj       *stateObject
 	prev      []byte
 	prevExist bool
 }
 
 type kvDomainJournalTouch struct {
 	addr       tcommon.Address
+	obj        *stateObject
 	mapKey     string
 	domain     kvdomains.KVDomain
 	keyStr     string
@@ -196,12 +202,62 @@ func (s *StateDB) journalDeletedAccountGeneration(obj *stateObject) error {
 	return nil
 }
 
+func (s *StateDB) collectAccountJournalTouch(scratch *domainChangeCollectScratch, addr tcommon.Address, prevLatest []byte, prevDeleted bool) {
+	prevExist := len(prevLatest) > 0 && !prevDeleted
+	if len(scratch.accounts) == 0 {
+		for i := range scratch.accountList {
+			if scratch.accountList[i].addr == addr {
+				return
+			}
+		}
+		touch := accountDomainJournalTouch{
+			addr:      addr,
+			obj:       s.stateObjects[addr],
+			prev:      prevLatest,
+			prevExist: prevExist,
+		}
+		if len(scratch.accountList) < smallDomainChangeTouchThreshold {
+			scratch.accountList = append(scratch.accountList, touch)
+			return
+		}
+		if scratch.accounts == nil {
+			scratch.accounts = make(map[tcommon.Address]accountDomainJournalTouch, smallDomainChangeTouchThreshold*2)
+		}
+		for i := range scratch.accountList {
+			existing := scratch.accountList[i]
+			scratch.accounts[existing.addr] = existing
+			scratch.accountKeys = append(scratch.accountKeys, existing.addr)
+		}
+		clear(scratch.accountList)
+		scratch.accountList = scratch.accountList[:0]
+		scratch.accounts[addr] = touch
+		scratch.accountKeys = append(scratch.accountKeys, addr)
+		return
+	}
+	if _, ok := scratch.accounts[addr]; ok {
+		return
+	}
+	scratch.accounts[addr] = accountDomainJournalTouch{
+		addr:      addr,
+		obj:       s.stateObjects[addr],
+		prev:      prevLatest,
+		prevExist: prevExist,
+	}
+	scratch.accountKeys = append(scratch.accountKeys, addr)
+}
+
 func (s *StateDB) collectKVJournalTouch(scratch *domainChangeCollectScratch, e *kvChange) {
 	if e == nil {
 		return
 	}
-	id := kvDomainTouchKey{addr: e.address, mapKey: e.mapKey}
-	if scratch.kvs != nil {
+	if len(scratch.kvs) == 0 {
+		for i := range scratch.kvList {
+			if scratch.kvList[i].addr == e.address && scratch.kvList[i].mapKey == e.mapKey {
+				return
+			}
+		}
+	} else {
+		id := kvDomainTouchKey{addr: e.address, mapKey: e.mapKey}
 		if _, ok := scratch.kvs[id]; ok {
 			return
 		}
@@ -214,11 +270,9 @@ func (s *StateDB) collectKVJournalTouch(scratch *domainChangeCollectScratch, e *
 	if !ok {
 		return
 	}
-	if scratch.kvs == nil {
-		scratch.kvs = make(map[kvDomainTouchKey]kvDomainJournalTouch)
-	}
 	touch := kvDomainJournalTouch{
 		addr:   e.address,
+		obj:    obj,
 		mapKey: e.mapKey,
 		domain: domain,
 		keyStr: keyStr,
@@ -234,6 +288,24 @@ func (s *StateDB) collectKVJournalTouch(scratch *domainChangeCollectScratch, e *
 		touch.prevExist = cur.prevExists
 		touch.prev = cur.prev
 	}
+	if len(scratch.kvs) == 0 {
+		if len(scratch.kvList) < smallDomainChangeTouchThreshold {
+			scratch.kvList = append(scratch.kvList, touch)
+			return
+		}
+		if scratch.kvs == nil {
+			scratch.kvs = make(map[kvDomainTouchKey]kvDomainJournalTouch, smallDomainChangeTouchThreshold*2)
+		}
+		for i := range scratch.kvList {
+			existing := scratch.kvList[i]
+			k := kvDomainTouchKey{addr: existing.addr, mapKey: existing.mapKey}
+			scratch.kvs[k] = existing
+			scratch.kvKeys = append(scratch.kvKeys, k)
+		}
+		clear(scratch.kvList)
+		scratch.kvList = scratch.kvList[:0]
+	}
+	id := kvDomainTouchKey{addr: e.address, mapKey: e.mapKey}
 	scratch.kvs[id] = touch
 	scratch.kvKeys = append(scratch.kvKeys, id)
 }
@@ -319,6 +391,14 @@ func (s *StateDB) appendJournalDomainChanges(dst []*rawdb.StateDomainChange, ent
 		s.changeSet.scratch = scratch
 	}
 	defer func() {
+		if len(scratch.accountList) > 0 {
+			clear(scratch.accountList)
+			scratch.accountList = scratch.accountList[:0]
+		}
+		if len(scratch.kvList) > 0 {
+			clear(scratch.kvList)
+			scratch.kvList = scratch.kvList[:0]
+		}
 		if n := len(scratch.accountKeys); n > 0 {
 			if n > maxRetainedTouchScratch {
 				scratch.accounts = nil
@@ -388,44 +468,14 @@ func (s *StateDB) appendJournalDomainChanges(dst []*rawdb.StateDomainChange, ent
 	for _, entry := range entries {
 		switch e := entry.(type) {
 		case accountChange:
-			if scratch.accounts == nil {
-				scratch.accounts = make(map[tcommon.Address]accountDomainJournalTouch)
-			} else if _, ok := scratch.accounts[e.address]; ok {
-				continue
-			}
-			scratch.accounts[e.address] = accountDomainJournalTouch{
-				addr:      e.address,
-				prev:      e.prevLatest,
-				prevExist: len(e.prevLatest) > 0 && !e.prevDeleted,
-			}
-			scratch.accountKeys = append(scratch.accountKeys, e.address)
+			s.collectAccountJournalTouch(scratch, e.address, e.prevLatest, e.prevDeleted)
 		case *accountChange:
 			if e == nil {
 				continue
 			}
-			if scratch.accounts == nil {
-				scratch.accounts = make(map[tcommon.Address]accountDomainJournalTouch)
-			} else if _, ok := scratch.accounts[e.address]; ok {
-				continue
-			}
-			scratch.accounts[e.address] = accountDomainJournalTouch{
-				addr:      e.address,
-				prev:      e.prevLatest,
-				prevExist: len(e.prevLatest) > 0 && !e.prevDeleted,
-			}
-			scratch.accountKeys = append(scratch.accountKeys, e.address)
+			s.collectAccountJournalTouch(scratch, e.address, e.prevLatest, e.prevDeleted)
 		case codeChange:
-			if scratch.accounts == nil {
-				scratch.accounts = make(map[tcommon.Address]accountDomainJournalTouch)
-			} else if _, ok := scratch.accounts[e.address]; ok {
-				continue
-			}
-			scratch.accounts[e.address] = accountDomainJournalTouch{
-				addr:      e.address,
-				prev:      e.prevLatest,
-				prevExist: len(e.prevLatest) > 0,
-			}
-			scratch.accountKeys = append(scratch.accountKeys, e.address)
+			s.collectAccountJournalTouch(scratch, e.address, e.prevLatest, false)
 		case kvChange:
 			s.collectKVJournalTouch(scratch, &e)
 		case *kvChange:
@@ -474,16 +524,33 @@ func (s *StateDB) appendJournalDomainChanges(dst []*rawdb.StateDomainChange, ent
 		}
 	}
 
-	if len(scratch.accountKeys) > 1 {
-		slices.SortFunc(scratch.accountKeys, func(a, b tcommon.Address) int { return bytes.Compare(a[:], b[:]) })
-	}
-	for _, addr := range scratch.accountKeys {
-		change, err := s.accountJournalDomainChange(scratch.accounts[addr])
-		if err != nil {
-			return nil, err
+	if len(scratch.accountList) > 0 {
+		if len(scratch.accountList) > 1 {
+			slices.SortFunc(scratch.accountList, func(a, b accountDomainJournalTouch) int { return bytes.Compare(a.addr[:], b.addr[:]) })
 		}
-		if change != nil {
-			dst = append(dst, s.prepareJournalDomainChange(change))
+		for i := range scratch.accountList {
+			change, err := s.accountJournalDomainChange(scratch.accountList[i])
+			if err != nil {
+				return nil, err
+			}
+			if change != nil {
+				dst = append(dst, s.prepareJournalDomainChange(change))
+			}
+		}
+		clear(scratch.accountList)
+		scratch.accountList = scratch.accountList[:0]
+	} else if len(scratch.accountKeys) > 0 {
+		if len(scratch.accountKeys) > 1 {
+			slices.SortFunc(scratch.accountKeys, func(a, b tcommon.Address) int { return bytes.Compare(a[:], b[:]) })
+		}
+		for _, addr := range scratch.accountKeys {
+			change, err := s.accountJournalDomainChange(scratch.accounts[addr])
+			if err != nil {
+				return nil, err
+			}
+			if change != nil {
+				dst = append(dst, s.prepareJournalDomainChange(change))
+			}
 		}
 	}
 	if len(scratch.generationKeys) > 1 {
@@ -498,21 +565,43 @@ func (s *StateDB) appendJournalDomainChanges(dst []*rawdb.StateDomainChange, ent
 			dst = append(dst, s.prepareJournalDomainChange(change))
 		}
 	}
-	if len(scratch.kvKeys) > 1 {
-		slices.SortFunc(scratch.kvKeys, func(a, b kvDomainTouchKey) int {
-			if c := bytes.Compare(a.addr[:], b.addr[:]); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.mapKey, b.mapKey)
-		})
-	}
-	for _, id := range scratch.kvKeys {
-		change, err := s.kvJournalDomainChange(scratch.kvs[id])
-		if err != nil {
-			return nil, err
+	if len(scratch.kvList) > 0 {
+		if len(scratch.kvList) > 1 {
+			slices.SortFunc(scratch.kvList, func(a, b kvDomainJournalTouch) int {
+				if c := bytes.Compare(a.addr[:], b.addr[:]); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.mapKey, b.mapKey)
+			})
 		}
-		if change != nil {
-			dst = append(dst, s.prepareJournalDomainChange(change))
+		for i := range scratch.kvList {
+			change, err := s.kvJournalDomainChange(scratch.kvList[i])
+			if err != nil {
+				return nil, err
+			}
+			if change != nil {
+				dst = append(dst, s.prepareJournalDomainChange(change))
+			}
+		}
+		clear(scratch.kvList)
+		scratch.kvList = scratch.kvList[:0]
+	} else if len(scratch.kvKeys) > 0 {
+		if len(scratch.kvKeys) > 1 {
+			slices.SortFunc(scratch.kvKeys, func(a, b kvDomainTouchKey) int {
+				if c := bytes.Compare(a.addr[:], b.addr[:]); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.mapKey, b.mapKey)
+			})
+		}
+		for _, id := range scratch.kvKeys {
+			change, err := s.kvJournalDomainChange(scratch.kvs[id])
+			if err != nil {
+				return nil, err
+			}
+			if change != nil {
+				dst = append(dst, s.prepareJournalDomainChange(change))
+			}
 		}
 	}
 	if len(scratch.storageKeys) > 1 {
@@ -536,7 +625,10 @@ func (s *StateDB) appendJournalDomainChanges(dst []*rawdb.StateDomainChange, ent
 }
 
 func (s *StateDB) accountJournalDomainChange(touch accountDomainJournalTouch) (*rawdb.StateDomainChange, error) {
-	obj := s.stateObjects[touch.addr]
+	obj := touch.obj
+	if obj == nil {
+		obj = s.stateObjects[touch.addr]
+	}
 	arena := &s.changeSet.arena
 	next, nextExist, rewindStart, rewindable, err := arena.appendAccountLatest(obj, true)
 	if err != nil {
@@ -588,7 +680,10 @@ func (s *StateDB) generationJournalDomainChange(touch generationDomainJournalTou
 }
 
 func (s *StateDB) kvJournalDomainChange(touch kvDomainJournalTouch) (*rawdb.StateDomainChange, error) {
-	obj := s.stateObjects[touch.addr]
+	obj := touch.obj
+	if obj == nil {
+		obj = s.stateObjects[touch.addr]
+	}
 	if obj == nil || obj.deleted || obj.selfDestructed {
 		return nil, nil
 	}

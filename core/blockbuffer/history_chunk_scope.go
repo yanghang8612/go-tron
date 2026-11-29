@@ -35,6 +35,24 @@ func (b *Buffer) StateHistoryChunkWritesAtomic() bool {
 	return l != nil && l.owner == b && l.state == layerInflight
 }
 
+// StateHistoryChunkWritesAtomicForLayer reports whether an ordered async-commit
+// worker writing strictly into handle h's still-in-flight layer preserves the
+// same single-layer atomic chunk+pack commit invariant.
+func (b *Buffer) StateHistoryChunkWritesAtomicForLayer(h InflightHandle) bool {
+	if b == nil {
+		return false
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if _, ok := b.base.(ethdb.Batcher); !ok {
+		return false
+	}
+	if !pointread.SupportsKeyValueSnapshots(b.base) {
+		return false
+	}
+	return h.l != nil && h.l.owner == b && h.l.state == layerInflight
+}
+
 var _ pointread.KeyValueSnapshotter = (*Buffer)(nil)
 var _ pointread.KeyValueSnapshot = (*ReadSnapshot)(nil)
 var _ pointread.PinnedKeyValueView = (*ReadSnapshot)(nil)

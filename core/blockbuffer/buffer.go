@@ -314,9 +314,20 @@ type layerShard struct {
 	// byte-identical rows.
 	durableWrites      map[string][]byte
 	prefixBucketIndex  *layerPrefixBucketIndex
-	pendingOwnedPuts   uint32
-	commitmentReserved bool
-	_                  [3]byte
+	pendingOwnedPuts uint32
+	flags            atomic.Uint32
+}
+
+const (
+	layerShardFlagNonEmpty uint32 = 1 << iota
+	layerShardFlagCommitmentReserved
+)
+
+// markFlag sets flag on s.flags. Callers must hold s.mu.Lock() to serialize updates.
+func (s *layerShard) markFlag(flag uint32) {
+	if cur := s.flags.Load(); cur&flag == 0 {
+		s.flags.Store(cur | flag)
+	}
 }
 
 // layerPrefixBucketIndex is the lazily allocated per-shard iterator index. Its
@@ -1545,6 +1556,7 @@ func applyBatchOpToLayer(target *layer, op *bufferBatchOp) {
 	s := target.shardForString(k)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.markFlag(layerShardFlagNonEmpty)
 	if op.reservedOwnedPut {
 		if s.pendingOwnedPuts == 0 {
 			panic("blockbuffer: owned batch reservation underflow")
@@ -2185,6 +2197,9 @@ func (l *layer) lookupHash(key []byte, keyHash uint64) (v []byte, found, tomb bo
 
 func (l *layer) lookupMap(key []byte) (v []byte, found, tomb bool) {
 	s := l.shardForBytes(key)
+	if s.flags.Load()&layerShardFlagNonEmpty == 0 {
+		return nil, false, false
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	// Writes vastly outnumber tombstones during sync. Probe them first so a

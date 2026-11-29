@@ -6,6 +6,7 @@ import (
 
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
+	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/params"
 )
 
@@ -186,5 +187,73 @@ func TestHistoryStagingRestartSyncPublishesNewEpochOnlyAfterReplay(t *testing.T)
 	}
 	if epoch, err := manager.CurrentEpoch(); err != nil || epoch != 3 {
 		t.Fatalf("recovered epoch = %d, err=%v", epoch, err)
+	}
+}
+
+func TestHistoryStagingAsyncDeferredFlushFinalUnwindsOnFoldError(t *testing.T) {
+	hot, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage, err := rawdb.NewHistoryStagingPebbleDB(t.TempDir(), 16, 16, false)
+	if err != nil {
+		_ = hot.Close()
+		t.Fatal(err)
+	}
+	cfg := cloneMainnetChainConfig()
+	cfg.HistoryEnabled = true
+	genesis := &params.Genesis{
+		Config:            cfg,
+		Accounts:          []params.GenesisAccount{{Address: testInsertAddr(1), Balance: 99_000_000_000_000_000}},
+		DynamicProperties: map[string]int64{"next_maintenance_time": 1<<62 - 1},
+	}
+	_, genesisHash, err := SetupGenesisBlock(hot, genesis)
+	if err != nil {
+		_ = stage.Close()
+		_ = hot.Close()
+		t.Fatal(err)
+	}
+	bc, err := NewBlockChain(hot, state.NewDatabase(rawdb.WrapKeyValueStore(hot)), cfg)
+	if err != nil {
+		_ = stage.Close()
+		_ = hot.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = bc.Close(); _ = stage.Close(); _ = hot.Close() })
+	identity := rawdb.HistoryStagingIdentity{
+		Version: rawdb.HistoryStagingFormatVersion, GenesisHash: genesisHash,
+		NetworkID: 1, SourceID: [32]byte{1}, TargetID: [32]byte{2},
+	}
+	manager, err := rawdb.NewHistoryStagingManager(hot, stage, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := bc.SetHistoryStagingManager(manager); err != nil {
+		t.Fatal(err)
+	}
+	bc.SetAsyncCommit(true)
+
+	SetCommitFoldHookForTest(func(blockNum uint64) error {
+		if blockNum == 2 {
+			return context.Canceled
+		}
+		return nil
+	})
+	defer SetCommitFoldHookForTest(nil)
+
+	b1 := buildTransferBlock(t, 1, 3000, genesisHash, testInsertAddr(1), 5_000_000)
+	b2 := buildTransferBlock(t, 2, 6000, b1.Hash(), testInsertAddr(1), 5_000_000)
+	if err := bc.InsertBlocks([]*types.Block{b1, b2}); err == nil {
+		t.Fatal("expected async commit fold failure on block 2")
+	}
+	bc.WaitForCommitSettled()
+	if got := bc.CurrentBlock().Number(); got != 1 {
+		t.Fatalf("head after unwind = %d, want 1", got)
+	}
+	if _, present, err := rawdb.ReadHistoryStagingBlockComplete(bc.buffer, 1, 2); err != nil || present {
+		t.Fatalf("failed block 2 receipt leaked into buffer: present=%t err=%v", present, err)
 	}
 }
