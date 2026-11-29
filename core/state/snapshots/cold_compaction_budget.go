@@ -13,8 +13,8 @@ import (
 const (
 	busyHistoryCompactionInputBytes          = uint64(128 << 20)
 	busyHistoryCompactionLogicalBytes        = uint64(512 << 20)
-	busyHistoryCompactionInputRecords        = uint64(400_000)
-	busyHistoryCompactionSources             = uint64(8)
+	busyHistoryCompactionInputRecords        = uint64(2_000_000)
+	busyHistoryCompactionSources             = uint64(16)
 	busyHistoryCompactionNoCandidateRetry    = 30 * time.Second
 	busyEventLogCompactionMaxSourceMainBytes = uint64(128 << 20)
 	eventLogCompactionFairShareInterval      = 1

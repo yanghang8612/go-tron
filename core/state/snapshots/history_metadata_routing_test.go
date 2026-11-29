@@ -452,3 +452,93 @@ func TestMetadataHistoryRoutingRequestCacheAvoidsMultiQueryThrash(t *testing.T) 
 		t.Fatal("corrupt on-disk metadata routing page accepted by fresh request")
 	}
 }
+
+func TestMetadataHistoryRoutingBusyWaitsForTailBatchAndIdleFlushes(t *testing.T) {
+	ctx := context.Background()
+	dir, m, _ := routingFixture(t)
+	m = addMetadataRouting(t, dir, m, 256)
+
+	var initialPages int
+	var maxHistoryTo uint64
+	for _, ref := range m.Segments {
+		if ref.Kind == SegmentMetadataHistoryRouting {
+			initialPages++
+		}
+		if ref.Kind == SegmentHistory && ref.normalizedDataset() == SegmentDatasetStateDomainChange && ref.ToTxNum > maxHistoryTo {
+			maxHistoryTo = ref.ToTxNum
+		}
+	}
+	if initialPages != 1 || maxHistoryTo == 0 {
+		t.Fatalf("unexpected fixture state: pages=%d maxHistoryTo=%d", initialPages, maxHistoryTo)
+	}
+
+	db := rawdb.NewMemoryDatabase()
+	defer db.Close()
+	var tail []SegmentRef
+	for n := uint64(1); n <= 2; n++ {
+		tx := maxHistoryTo + n
+		if err := rawdb.WriteStateTxRange(db, tx, common.Hash{byte(tx)}, tx, tx); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStateDomainChange(db, &rawdb.StateDomainChange{
+			BlockNum: tx, BlockHash: common.Hash{byte(tx)}, TxNum: tx, Seq: 1,
+			FlatDomain: rawdb.StateFlatDomainKVLatest, Owner: common.Address{0x41, 3},
+			Generation: 3, Domain: kvdomains.ContractMetadata, Key: []byte("meta"),
+			PrevExists: true, Prev: []byte{byte(tx)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		builtRefs, err := BuildStateDomainChangeHistorySegmentsFromDB(db, dir, tx, tx, fmt.Sprintf("history/state-domain-change-route-%d.seg", tx))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tail = append(tail, builtRefs...)
+	}
+	var err error
+	m, err = NewAggregator(dir).Integrate(m.VisibleTxStart, maxHistoryTo+2, tail)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		built, err := refreshMetadataHistoryRoutingContext(ctx, dir, true)
+		if err != nil || built {
+			t.Fatalf("busy attempt %d built=%v err=%v, want false/nil for 2-source tail", attempt, built, err)
+		}
+	}
+	afterBusy, err := LoadProductionManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages := 0
+	for _, ref := range afterBusy.Segments {
+		if ref.Kind == SegmentMetadataHistoryRouting {
+			pages++
+		}
+	}
+	if pages != initialPages {
+		t.Fatalf("busy refresh emitted tiny tail page: pages=%d, want %d", pages, initialPages)
+	}
+
+	built, err := refreshMetadataHistoryRoutingContext(ctx, dir, false)
+	if err != nil || !built {
+		t.Fatalf("idle refresh built=%v err=%v, want true/nil", built, err)
+	}
+	afterIdle, err := LoadProductionManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tailPage SegmentRef
+	pages = 0
+	for _, ref := range afterIdle.Segments {
+		if ref.Kind == SegmentMetadataHistoryRouting {
+			pages++
+			if ref.ToTxNum == maxHistoryTo+2 {
+				tailPage = ref
+			}
+		}
+	}
+	if pages != initialPages+1 || tailPage.Rows != 2 || tailPage.FromTxNum != maxHistoryTo+1 {
+		t.Fatalf("idle refresh did not flush 2-source tail page: pages=%d tailPage=%+v", pages, tailPage)
+	}
+}
