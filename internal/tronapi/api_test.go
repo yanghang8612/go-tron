@@ -58,6 +58,8 @@ type stubBackend struct {
 	accountIDAtErr          error
 	contractErr             error
 	contractAtErr           error
+	contracts               map[common.Address]*contractpb.SmartContract
+	triggerResult           *tronapi.TriggerResult
 	blockErr                error
 	hashErr                 error
 	txErr                   error
@@ -119,6 +121,9 @@ func (s *stubBackend) GetContract(addr common.Address) (*contractpb.SmartContrac
 	if s.contractErr != nil {
 		return nil, s.contractErr
 	}
+	if s.contracts != nil {
+		return s.contracts[addr], nil
+	}
 	return nil, nil
 }
 func (s *stubBackend) GetContractAt(addr common.Address, blockNum uint64) (*contractpb.SmartContract, error) {
@@ -128,7 +133,7 @@ func (s *stubBackend) GetContractAt(addr common.Address, blockNum uint64) (*cont
 	return nil, nil
 }
 func (s *stubBackend) TriggerConstantContract(owner, contract common.Address, data []byte, energyLimit int64) (*tronapi.TriggerResult, error) {
-	return nil, nil
+	return s.triggerResult, nil
 }
 func (s *stubBackend) TriggerConstantContractAt(owner, contract common.Address, data []byte, energyLimit int64, blockNum uint64) (*tronapi.TriggerResult, error) {
 	return nil, nil
@@ -808,6 +813,47 @@ func TestGetContractPreservesNotFoundErrorAsEmpty(t *testing.T) {
 	}
 }
 
+func TestGetContractPopulatesCodeHashFromBytecode(t *testing.T) {
+	bytecode := []byte{0x60, 0x80, 0x60, 0x40, 0x52}
+	sc := &contractpb.SmartContract{
+		ContractAddress: common.FromHex("4100000000000000000000000000000000000000aa"),
+		Bytecode:        bytecode,
+	}
+	stub := &stubBackend{
+		contracts: map[common.Address]*contractpb.SmartContract{
+			common.BytesToAddress(sc.ContractAddress): sc,
+		},
+	}
+	srv := newTestServer(t, stub)
+	defer srv.Close()
+
+	got := postJSON(t, srv.URL+"/wallet/getcontract", `{"value":"4100000000000000000000000000000000000000aa"}`)
+	wantHash := hex.EncodeToString(common.Keccak256(bytecode).Bytes())
+	if got["code_hash"] != wantHash {
+		t.Fatalf("code_hash = %v, want %v", got["code_hash"], wantHash)
+	}
+	if len(sc.CodeHash) != 0 {
+		t.Fatal("handleGetContract mutated cached SmartContract")
+	}
+}
+
+func TestTriggerConstantContractIncludesExecutionTimeUs(t *testing.T) {
+	stub := &stubBackend{
+		triggerResult: &tronapi.TriggerResult{
+			EnergyUsed: 100,
+			Result:     []byte{0x01},
+		},
+	}
+	srv := newTestServer(t, stub)
+	defer srv.Close()
+
+	got := postJSON(t, srv.URL+"/wallet/triggerconstantcontract",
+		`{"owner_address":"410000000000000000000000000000000000000001","contract_address":"410000000000000000000000000000000000000002","data":"0x"}`)
+	if _, ok := got["execution_time_us"].(float64); !ok {
+		t.Fatalf("missing numeric execution_time_us in response: %v", got)
+	}
+}
+
 func TestGetAccountBalanceTrace(t *testing.T) {
 	addr := make([]byte, common.AddressLength)
 	addr[0] = common.AddressPrefixMainnet
@@ -866,6 +912,13 @@ func TestGetAccountBalanceTraceBackendErrorReturnsInternal(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("getaccountbalance status = %d, want 500", resp.StatusCode)
+	}
+	var errBody map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&errBody); err != nil {
+		t.Fatalf("decode JSON error body: %v", err)
+	}
+	if errBody["Error"] != "read account balance trace segment" {
+		t.Fatalf("error body = %v, want Error field", errBody)
 	}
 	if stub.lastAccountBalanceReq == nil {
 		t.Fatal("backend was not called")
@@ -1715,6 +1768,27 @@ func TestGetProposalByIdFound(t *testing.T) {
 	result := postJSON(t, srv.URL+"/wallet/getproposalbyid", `{"id":1}`)
 	if result["proposal_id"].(float64) != 1 {
 		t.Fatalf("expected proposal_id=1, got %v", result)
+	}
+	if _, hasApprovals := result["approvals"]; hasApprovals {
+		t.Fatalf("expected empty approvals to be omitted from JSON, got %v", result["approvals"])
+	}
+}
+
+func TestGetProposalByIdDisapprovedOmitsEmptyApprovals(t *testing.T) {
+	stub := &stubBackend{
+		proposals: []*tronapi.ProposalInfo{{
+			ProposalID: 9,
+			State:      "DISAPPROVED",
+		}},
+	}
+	srv := newTestServer(t, stub)
+	defer srv.Close()
+	result := postJSON(t, srv.URL+"/wallet/getproposalbyid", `{"id":9}`)
+	if result["state"] != "DISAPPROVED" {
+		t.Fatalf("state = %v, want DISAPPROVED", result["state"])
+	}
+	if _, hasApprovals := result["approvals"]; hasApprovals {
+		t.Fatalf("expected empty approvals to be omitted from JSON, got %v", result["approvals"])
 	}
 }
 func TestGetProposalByIdNotFound(t *testing.T) {

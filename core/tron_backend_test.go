@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	statesnapshots "github.com/tronprotocol/go-tron/core/state/snapshots"
 	"github.com/tronprotocol/go-tron/core/types"
+	tcrypto "github.com/tronprotocol/go-tron/crypto"
 	"github.com/tronprotocol/go-tron/internal/jsonrpc"
 	"github.com/tronprotocol/go-tron/internal/tronapi"
 	"github.com/tronprotocol/go-tron/params"
@@ -114,6 +116,91 @@ func TestTronBackend_ChainID(t *testing.T) {
 		t.Log("ChainID is 0 (test chain)")
 	}
 	_ = id // compile check
+
+	// Mainnet must preserve MainnetChainConfig.ChainID == 1 for storage compatibility,
+	// while TronBackend.ChainID() reports java-tron's low-4-byte genesis ID (728126428).
+	if params.MainnetChainConfig.ChainID != 1 {
+		t.Fatalf("params.MainnetChainConfig.ChainID = %d, want 1", params.MainnetChainConfig.ChainID)
+	}
+	mainnetBackend := &TronBackend{chain: &BlockChain{config: &params.ChainConfig{
+		ChainID:     params.MainnetChainConfig.ChainID,
+		GenesisHash: params.MainnetGenesisHash,
+	}}}
+	if got := mainnetBackend.ChainID(); got != 728126428 {
+		t.Fatalf("mainnet Backend.ChainID() = %d, want 728126428", got)
+	}
+	nileBackend := &TronBackend{chain: &BlockChain{config: params.NileChainConfig}}
+	if got := nileBackend.ChainID(); got != 3448148188 {
+		t.Fatalf("nile Backend.ChainID() = %d, want 3448148188", got)
+	}
+	customBackend := &TronBackend{chain: &BlockChain{config: &params.ChainConfig{ChainID: 42}}}
+	if got := customBackend.ChainID(); got != 42 {
+		t.Fatalf("custom Backend.ChainID() = %d, want 42", got)
+	}
+}
+
+func TestProposalInfoFromRawStatesAndEmptyApprovals(t *testing.T) {
+	states := []struct {
+		raw  int32
+		want string
+	}{
+		{rawdb.ProposalStatePending, "PENDING"},
+		{rawdb.ProposalStateApproved, "APPROVED"},
+		{rawdb.ProposalStateDisapproved, "DISAPPROVED"},
+		{rawdb.ProposalStateCanceled, "CANCELED"},
+	}
+	for _, tc := range states {
+		info := proposalInfoFromRaw(&rawdb.Proposal{
+			ID:    1,
+			State: tc.raw,
+		})
+		if info.State != tc.want {
+			t.Fatalf("state %d -> %q, want %q", tc.raw, info.State, tc.want)
+		}
+		if info.Approvals != nil {
+			t.Fatalf("state %d empty approvals = %#v, want nil", tc.raw, info.Approvals)
+		}
+	}
+	approver := testCoreAddr(7)
+	withApprovals := proposalInfoFromRaw(&rawdb.Proposal{
+		ID:        2,
+		State:     rawdb.ProposalStateApproved,
+		Approvals: []tcommon.Address{approver},
+	})
+	if len(withApprovals.Approvals) != 1 {
+		t.Fatalf("approvals len = %d, want 1", len(withApprovals.Approvals))
+	}
+}
+
+func TestValidateAddressFormats(t *testing.T) {
+	b := &TronBackend{}
+	addr := testCoreAddr(0x42)
+	hexAddr := hex.EncodeToString(addr[:])
+	// Encode Base58Check & Base64 directly from known address bytes.
+	b58 := tcrypto.AddressToBase58(addr)
+	b64 := base64.StdEncoding.EncodeToString(addr[:])
+
+	for _, tc := range []struct {
+		name    string
+		input   string
+		wantOK  bool
+		wantMsg string
+	}{
+		{"hex", hexAddr, true, "Hex string format"},
+		{"hex_0x", "0x" + hexAddr, true, "Hex string format"},
+		{"base58check", b58, true, "Base58check format"},
+		{"base64", b64, true, "Base64 format"},
+		{"bad_base58_checksum", b58[:len(b58)-1] + "1", false, "Invalid Base58Check address"},
+		{"bad_prefix_hex", "42" + hexAddr[2:], false, "Invalid address prefix"},
+		{"short", "411234", false, "Invalid address length"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, msg := b.ValidateAddress(tc.input)
+			if ok != tc.wantOK || msg != tc.wantMsg {
+				t.Fatalf("ValidateAddress(%q) = (%v, %q), want (%v, %q)", tc.input, ok, msg, tc.wantOK, tc.wantMsg)
+			}
+		})
+	}
 }
 
 // TestTronBackend_BlockNumber verifies BlockNumber returns a valid block number.
@@ -922,13 +1009,25 @@ func TestTronBackend_GetAccountBalanceTrace(t *testing.T) {
 		t.Fatalf("response block hash = %x, want %x", resp.GetBlockIdentifier().GetHash(), block1.Hash().Bytes())
 	}
 
-	missingOwner := testCoreAddr(10)
+	untracedOwner := testCoreAddr(10)
+	if _, err := backend.GetAccountBalanceTrace(&contractpb.AccountBalanceRequest{
+		AccountIdentifier: &contractpb.AccountIdentifier{Address: untracedOwner.Bytes()},
+		BlockIdentifier:   testBackendBalanceBlockID(block2),
+	}); err == nil {
+		t.Fatal("GetAccountBalanceTrace returned nil error on untraced block with history disabled")
+	}
+
+	if err := rawdb.WriteBlockBalanceTrace(bc.db, int64(block2.Number()), &contractpb.BlockBalanceTrace{
+		BlockIdentifier: testBackendBalanceBlockID(block2),
+	}); err != nil {
+		t.Fatalf("WriteBlockBalanceTrace block2: %v", err)
+	}
 	resp, err = backend.GetAccountBalanceTrace(&contractpb.AccountBalanceRequest{
-		AccountIdentifier: &contractpb.AccountIdentifier{Address: missingOwner.Bytes()},
+		AccountIdentifier: &contractpb.AccountIdentifier{Address: untracedOwner.Bytes()},
 		BlockIdentifier:   testBackendBalanceBlockID(block2),
 	})
 	if err != nil {
-		t.Fatalf("GetAccountBalanceTrace missing owner: %v", err)
+		t.Fatalf("GetAccountBalanceTrace missing owner on traced block: %v", err)
 	}
 	if resp.GetBalance() != 0 || resp.GetBlockIdentifier().GetNumber() != int64(block2.Number()) {
 		t.Fatalf("missing owner response = balance %d block %d, want balance 0 block %d",

@@ -65,10 +65,13 @@ type stubBackend struct {
 	// (used to exercise the history-disabled gate at the handler layer).
 	// Otherwise they return the at* values, letting a test assert the
 	// handler routed to the archive path rather than the live one.
-	atErr            error
-	balanceAt        int64
-	balanceAtContext func(context.Context, common.Address, uint64) (int64, error)
-	codeAt           []byte
+	atErr                error
+	balanceAt            int64
+	balanceAtContext     func(context.Context, common.Address, uint64) (int64, error)
+	estimateAtContext    func(context.Context, *common.Address, *common.Address, []byte, int64, uint64) (uint64, error)
+	traceTxContext       func(context.Context, common.Hash, *tracers.TraceConfig) (interface{}, error)
+	traceBlockContext    func(context.Context, *types.Block, *tracers.TraceConfig) ([]jsonrpc.BlockTraceResult, error)
+	codeAt               []byte
 	storageAt        common.Hash
 	liveErr          error
 
@@ -220,6 +223,12 @@ func (s *stubBackend) TraceTransaction(hash common.Hash, cfg *tracers.TraceConfi
 	}
 	return s.traceResult, nil
 }
+func (s *stubBackend) TraceTransactionContext(ctx context.Context, hash common.Hash, cfg *tracers.TraceConfig) (interface{}, error) {
+	if s.traceTxContext != nil {
+		return s.traceTxContext(ctx, hash, cfg)
+	}
+	return s.TraceTransaction(hash, cfg)
+}
 func (s *stubBackend) TraceBlock(block *types.Block, cfg *tracers.TraceConfig) ([]jsonrpc.BlockTraceResult, error) {
 	s.gotTraceBlockObj = block
 	s.gotTraceCfg = cfg
@@ -245,6 +254,12 @@ func (s *stubBackend) TraceBlock(block *types.Block, cfg *tracers.TraceConfig) (
 		results = append(results, item)
 	}
 	return results, nil
+}
+func (s *stubBackend) TraceBlockContext(ctx context.Context, block *types.Block, cfg *tracers.TraceConfig) ([]jsonrpc.BlockTraceResult, error) {
+	if s.traceBlockContext != nil {
+		return s.traceBlockContext(ctx, block, cfg)
+	}
+	return s.TraceBlock(block, cfg)
 }
 func (s *stubBackend) GetLogs(filter jsonrpc.LogFilter) ([]*jsonrpc.RPCLog, error) {
 	if s.getLogs != nil {
@@ -289,6 +304,12 @@ func (s *stubBackend) EstimateGasAt(from, to *common.Address, data []byte, value
 		return 0, s.atErr
 	}
 	return s.estimateGasAt, nil
+}
+func (s *stubBackend) EstimateGasAtContext(ctx context.Context, from, to *common.Address, data []byte, value int64, blockNum uint64) (uint64, error) {
+	if s.estimateAtContext != nil {
+		return s.estimateAtContext(ctx, from, to, data, value, blockNum)
+	}
+	return s.EstimateGasAt(from, to, data, value, blockNum)
 }
 func (s *stubBackend) SubscribeBlocks(_ chan<- *types.Block)   {}
 func (s *stubBackend) UnsubscribeBlocks(_ chan<- *types.Block) {}
@@ -394,12 +415,21 @@ func TestEthSyncingReturnsLiveProgress(t *testing.T) {
 }
 
 func TestEthGetBalance(t *testing.T) {
-	// 1_000_000 SUN × 1e12 = 1e18 = "0xde0b6b3a7640000"
+	// 1_000_000 SUN = "0xf4240"
 	srv := newTestServer(t, &stubBackend{balance: 1_000_000})
 	defer srv.Close()
 	resp := rpcCall(t, srv, "eth_getBalance", []interface{}{"0x4101020304050607080900010203040506070809", "latest"})
-	if _, ok := resp["result"].(string); !ok {
-		t.Fatalf("eth_getBalance result should be a hex string, got %v", resp["result"])
+	if resp["result"] != "0xf4240" {
+		t.Fatalf("eth_getBalance result = %v, want 0xf4240", resp["result"])
+	}
+}
+
+func TestEthGetBalanceNegative(t *testing.T) {
+	srv := newTestServer(t, &stubBackend{balance: -9222875799430268715})
+	defer srv.Close()
+	resp := rpcCall(t, srv, "eth_getBalance", []interface{}{"0x4101020304050607080900010203040506070809", "latest"})
+	if resp["result"] != "0x8001c353476978d5" {
+		t.Fatalf("eth_getBalance negative result = %v, want 0x8001c353476978d5", resp["result"])
 	}
 }
 

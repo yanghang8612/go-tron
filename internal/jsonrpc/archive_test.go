@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -27,11 +26,9 @@ import (
 
 const archiveTestAddr = "0x4101020304050607080900010203040506070809"
 
-// sunToWeiHex mirrors the handler's SUN→wei scaling (× 1e12) for building
-// expected eth_getBalance results.
+// sunToWeiHex formats a SUN balance as raw 64-bit hex matching java-tron's eth_getBalance.
 func sunToWeiHex(sun int64) string {
-	wei := new(big.Int).Mul(big.NewInt(sun), big.NewInt(1_000_000_000_000))
-	return fmt.Sprintf("0x%x", wei)
+	return fmt.Sprintf("0x%x", uint64(sun))
 }
 
 // rpcCallRaw issues a JSON-RPC call and returns the decoded response WITHOUT
@@ -222,5 +219,22 @@ func TestEthArchive_GateError(t *testing.T) {
 	}
 	if got := rpcCallRaw(t, srv, "eth_estimateGas", []interface{}{tx, "latest"}); got["error"] != nil {
 		t.Fatalf("eth_estimateGas(latest) should succeed via live path, got %v", got["error"])
+	}
+}
+
+func TestEthEstimateGas_ArchivePropagatesRequestContext(t *testing.T) {
+	backend := &stubBackend{blockNumber: 100}
+	backend.estimateAtContext = func(ctx context.Context, _, _ *common.Address, _ []byte, _ int64, blockNum uint64) (uint64, error) {
+		if blockNum != 8 {
+			t.Fatalf("blockNum = %d, want 8", blockNum)
+		}
+		return 0, ctx.Err()
+	}
+	api := jsonrpc.NewEthAPI(backend, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	block := "0x8"
+	if _, err := api.EstimateGas(ctx, jsonrpc.CallArgsForTest(archiveTestAddr, "0x70a08231"), &block); !errors.Is(err, context.Canceled) {
+		t.Fatalf("EstimateGas canceled context err = %v, want context.Canceled", err)
 	}
 }

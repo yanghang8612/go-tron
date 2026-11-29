@@ -217,12 +217,17 @@ func (api *API) getAccountById(w http.ResponseWriter, r *http.Request) {
 
 func (api *API) handleGetAccountById(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
 	accountID := r.URL.Query().Get("account_id")
+	visible := r.URL.Query().Get("visible") == "true"
 	if accountID == "" {
 		var body struct {
 			AccountID string `json:"account_id"`
+			Visible   bool   `json:"visible"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
 			accountID = body.AccountID
+			if body.Visible {
+				visible = true
+			}
 		}
 	}
 	var (
@@ -250,7 +255,7 @@ func (api *API) handleGetAccountById(w http.ResponseWriter, r *http.Request, bou
 		writeEmptyJSON(w)
 		return
 	}
-	writeTronJSON(w, acc.Proto())
+	writeTronJSONVisible(w, WireFormatAccount(acc.Proto()), visible)
 }
 
 func (api *API) getAccountNet(w http.ResponseWriter, r *http.Request) {

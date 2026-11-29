@@ -3,6 +3,7 @@ package state
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sort"
@@ -236,6 +237,9 @@ type PersistentHistoryReader struct {
 	firstMemo           map[historyFirstKey]*rawdb.StateDomainChange
 	firstMemoBytes      int
 	firstMemoPinned     bool
+
+	headStorageOptKnown   bool
+	headStorageOptEnabled bool
 }
 
 // readerDB is the KV surface the reader needs: point Get/Has reads plus
@@ -305,9 +309,10 @@ type reqCacheKey struct {
 }
 
 const (
-	cacheKindAccount uint8 = 0
-	cacheKindCode    uint8 = 1
-	cacheKindStorage uint8 = 2
+	cacheKindAccount    uint8 = 0
+	cacheKindCode       uint8 = 1
+	cacheKindStorage    uint8 = 2
+	cacheKindStorageOpt uint8 = 3
 )
 
 // accountCacheEntry holds both the unmarshalled account and its
@@ -754,6 +759,94 @@ func (r *PersistentHistoryReader) codeFromStateDomain(addr tcommon.Address, bloc
 	return code, true, nil
 }
 
+func dpIntFlagEnabled(raw []byte) bool {
+	return len(raw) == 8 && binary.BigEndian.Uint64(raw) != 0
+}
+
+// storageOptimizationPossiblyEnabledAt reports whether TVM storage key
+// optimization (params 99/102) could have produced OptimizedStorageRowKey rows
+// by blockNum. On DP-initialized chains where neither flag is active at head,
+// no 48-byte rows exist anywhere in history, avoiding a guaranteed-miss cold
+// scan on every historical StorageAt call. Minimal fixtures without rooted DP
+// keys fall back to checking both keys.
+func (r *PersistentHistoryReader) storageOptimizationPossiblyEnabledAt(blockNum uint64) (bool, error) {
+	if r == nil {
+		return true, nil
+	}
+	if !r.headStorageOptKnown {
+		latest, err := r.latestAtHead()
+		if err != nil {
+			return false, err
+		}
+		sysGen, _, err := latest.KVGeneration(tcommon.SystemAccountAddress)
+		if err != nil {
+			return false, err
+		}
+		_, hasChainDP, err := latest.KVLatest(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDynamicProperty, []byte("maintenance_time_interval"))
+		if err != nil {
+			return false, err
+		}
+		if !hasChainDP {
+			r.headStorageOptKnown = true
+			r.headStorageOptEnabled = true
+		} else {
+			optStorage, _, err := latest.KVLatest(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDynamicProperty, []byte("allow_optimize_tvm_storage"))
+			if err != nil {
+				return false, err
+			}
+			optKey, _, err := latest.KVLatest(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDynamicProperty, []byte("allow_optimize_tvm_storage_key"))
+			if err != nil {
+				return false, err
+			}
+			r.headStorageOptKnown = true
+			r.headStorageOptEnabled = dpIntFlagEnabled(optStorage) || dpIntFlagEnabled(optKey)
+		}
+	}
+	if !r.headStorageOptEnabled {
+		return false, nil
+	}
+	if blockNum >= r.headNum {
+		return true, nil
+	}
+	cacheKey := reqCacheKey{kind: cacheKindStorageOpt, blockNum: blockNum}
+	if v, ok := r.cache[cacheKey]; ok {
+		return v.(bool), nil
+	}
+	latest, err := r.latestAtHead()
+	if err != nil {
+		return false, err
+	}
+	sysGen, _, err := latest.KVGeneration(tcommon.SystemAccountAddress)
+	if err != nil {
+		return false, err
+	}
+	_, hasChainDP, err := latest.KVLatest(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDynamicProperty, []byte("maintenance_time_interval"))
+	if err != nil {
+		return false, err
+	}
+	if !hasChainDP {
+		r.cache[cacheKey] = true
+		return true, nil
+	}
+	// Check as-of blockNum. In case SystemAccountAddress generation ever changed
+	// across blocks, use readStateAccountKVAsOf for each flag.
+	optStorage, _, err := r.readStateAccountKVAsOf(tcommon.SystemAccountAddress, kvdomains.SystemDynamicProperty, []byte("allow_optimize_tvm_storage"), blockNum, r.headNum)
+	if err != nil {
+		return false, err
+	}
+	if dpIntFlagEnabled(optStorage) {
+		r.cache[cacheKey] = true
+		return true, nil
+	}
+	optKey, _, err := r.readStateAccountKVAsOf(tcommon.SystemAccountAddress, kvdomains.SystemDynamicProperty, []byte("allow_optimize_tvm_storage_key"), blockNum, r.headNum)
+	if err != nil {
+		return false, err
+	}
+	enabled := dpIntFlagEnabled(optKey)
+	r.cache[cacheKey] = enabled
+	return enabled, nil
+}
+
 func (r *PersistentHistoryReader) storageFromStateDomain(addr tcommon.Address, slot tcommon.Hash, blockNum uint64) (tcommon.Hash, bool, error) {
 	ok, err := r.stateDomainHistoryAvailable()
 	if err != nil || !ok {
@@ -771,10 +864,45 @@ func (r *PersistentHistoryReader) storageFromStateDomain(addr tcommon.Address, s
 		return tcommon.Hash{}, false, err
 	}
 	generation := envelope.AccountKVGeneration
-	read := func(domain kvdomains.KVDomain, key []byte) ([]byte, bool, error) {
-		return r.readStateKVAsOf(addr, generation, domain, key, blockNum, r.headNum)
+
+	var meta *contractpb.SmartContract
+	metaBytes, metaOK, err := r.readStateKVAsOf(addr, generation, kvdomains.ContractMetadata, contractMetaKVKey, blockNum, r.headNum)
+	if err != nil {
+		return tcommon.Hash{}, false, err
 	}
-	value, err := readStorageRows(addr, slot, fmt.Sprintf("storage value at block %d", blockNum), read)
+	ctxDesc := fmt.Sprintf("storage value at block %d", blockNum)
+	if metaOK && len(metaBytes) > 0 {
+		meta = new(contractpb.SmartContract)
+		if err := statecodec.Unmarshal(metaBytes, meta); err != nil {
+			return tcommon.Hash{}, false, fmt.Errorf("decode contract metadata for storage key %s (%s): %w", addr.Hex(), ctxDesc, err)
+		}
+	}
+
+	legacy := javaStorageRowKey(addr, slot, meta)
+	possible, err := r.storageOptimizationPossiblyEnabledAt(blockNum)
+	if err != nil {
+		return tcommon.Hash{}, false, err
+	}
+	if !possible {
+		raw, _, err := r.readStateKVAsOf(addr, generation, kvdomains.ContractStorage, legacy[:], blockNum, r.headNum)
+		if err != nil {
+			return tcommon.Hash{}, false, err
+		}
+		value, err := decodeStorageValueHash(ctxDesc, raw)
+		return value, err == nil, err
+	}
+
+	optKey := OptimizedStorageRowKey(addr, slot, meta)
+	vals, err := r.readStateKVBatchAsOf(addr, generation, kvdomains.ContractStorage, [][]byte{optKey, legacy[:]}, blockNum, r.headNum)
+	if err != nil {
+		return tcommon.Hash{}, false, err
+	}
+	if raw, found := vals[string(optKey)]; found {
+		value, err := decodeStorageValueHash(ctxDesc, raw)
+		return value, err == nil, err
+	}
+	raw := vals[string(legacy[:])]
+	value, err := decodeStorageValueHash(ctxDesc, raw)
 	return value, err == nil, err
 }
 

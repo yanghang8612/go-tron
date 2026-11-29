@@ -132,7 +132,7 @@ type ProposalInfo struct {
 	Parameters      []ProposalParameterEntry `json:"parameters"`
 	ExpirationTime  int64                    `json:"expiration_time"`
 	CreateTime      int64                    `json:"create_time"`
-	Approvals       []string                 `json:"approvals"`
+	Approvals       []string                 `json:"approvals,omitempty"`
 	State           string                   `json:"state"`
 }
 

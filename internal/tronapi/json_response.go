@@ -27,11 +27,16 @@ func withTronJSONOptions(next http.Handler) http.Handler {
 
 func responseTronJSON(w http.ResponseWriter) tronJSON {
 	_, enabled := w.(tronJSONResponse)
-	return tronJSON(enabled)
+	return tronJSON{int64AsString: enabled}
+}
+
+func (opts tronJSON) withVisible(v bool) tronJSON {
+	opts.visible = v
+	return opts
 }
 
 func (opts tronJSON) int64(n int64) any {
-	if opts {
+	if opts.int64AsString {
 		return strconv.FormatInt(n, 10)
 	}
 	return n
@@ -41,7 +46,7 @@ func (opts tronJSON) int64(n int64) any {
 // fields all represent int64 values in the upstream protobuf schema.
 func (opts tronJSON) marshalInt64Fields(doc any) ([]byte, error) {
 	encoded, err := json.Marshal(doc)
-	if err != nil || !opts {
+	if err != nil || !opts.int64AsString {
 		return encoded, err
 	}
 	decoder := json.NewDecoder(bytes.NewReader(encoded))

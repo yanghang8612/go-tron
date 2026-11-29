@@ -257,7 +257,7 @@ func (s *SolidityServer) GetAccount(_ context.Context, in *corepb.Account) (*cor
 	if acc == nil {
 		return &corepb.Account{}, nil
 	}
-	return acc.Proto(), nil
+	return tronapi.WireFormatAccount(acc.Proto()), nil
 }
 
 func (s *SolidityServer) GetAccountById(_ context.Context, in *corepb.Account) (*corepb.Account, error) {
@@ -276,7 +276,7 @@ func (s *SolidityServer) GetAccountById(_ context.Context, in *corepb.Account) (
 		if acc == nil {
 			return &corepb.Account{}, nil
 		}
-		return acc.Proto(), nil
+		return tronapi.WireFormatAccount(acc.Proto()), nil
 	}
 	if len(in.AccountId) > 0 {
 		acc, err := s.backend.GetAccountByIdAt(in.AccountId, s.solidNum())
@@ -289,7 +289,7 @@ func (s *SolidityServer) GetAccountById(_ context.Context, in *corepb.Account) (
 		if acc == nil {
 			return &corepb.Account{}, nil
 		}
-		return acc.Proto(), nil
+		return tronapi.WireFormatAccount(acc.Proto()), nil
 	}
 	return &corepb.Account{}, nil
 }

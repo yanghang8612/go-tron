@@ -84,6 +84,9 @@ func hexToAddress(h string) common.Address {
 // java-tron seeds drop the connection at TRON Hello.
 var MainnetParentHash = mustHashFromHex("e58f33f9baf9305dc6f82b9f1934ea8f0ade2defb951258d50167028c780351f")
 
+// MainnetGenesisHash is the live TRON mainnet genesis blockID (low 4 bytes 0x2b6653dc = 728126428).
+var MainnetGenesisHash = mustHashFromHex("00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc")
+
 func mustHashFromHex(h string) common.Hash {
 	b, err := hex.DecodeString(h)
 	if err != nil {

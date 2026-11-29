@@ -13,7 +13,10 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 
+	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/crypto"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -21,11 +24,15 @@ import (
 
 // marshalTronJSON converts a protobuf message to TRON-compatible JSON.
 func marshalTronJSON(msg proto.Message) ([]byte, error) {
-	return tronJSON(false).marshal(msg)
+	return (tronJSON{}).marshal(msg)
 }
 
-// tronJSON controls whether protobuf 64-bit integers are encoded as strings.
-type tronJSON bool
+// tronJSON controls whether protobuf 64-bit integers are encoded as strings
+// and whether visible address/string formatting is applied.
+type tronJSON struct {
+	int64AsString bool
+	visible       bool
+}
 
 func (opts tronJSON) marshal(msg proto.Message) ([]byte, error) {
 	if msg == nil {
@@ -107,6 +114,15 @@ func (opts tronJSON) marshalSingular(fd protoreflect.FieldDescriptor, val protor
 		if fd.FullName() == "protocol.Account.asset_issued_ID" {
 			return string(b)
 		}
+		if opts.visible {
+			if fd.FullName() == "protocol.Account.account_name" {
+				return string(b)
+			}
+			name := string(fd.Name())
+			if len(b) == 21 && b[0] == 0x41 && (name == "address" || strings.HasSuffix(name, "_address") || name == "vote_address") {
+				return crypto.AddressToBase58(common.BytesToAddress(b))
+			}
+		}
 		return hex.EncodeToString(b)
 
 	case protoreflect.MessageKind, protoreflect.GroupKind:
@@ -126,7 +142,7 @@ func (opts tronJSON) marshalSingular(fd protoreflect.FieldDescriptor, val protor
 		return int32(val.Int())
 
 	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
-		if opts {
+		if opts.int64AsString {
 			return strconv.FormatInt(val.Int(), 10)
 		}
 		return val.Int()
@@ -135,7 +151,7 @@ func (opts tronJSON) marshalSingular(fd protoreflect.FieldDescriptor, val protor
 		return uint32(val.Uint())
 
 	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
-		if opts {
+		if opts.int64AsString {
 			return strconv.FormatUint(val.Uint(), 10)
 		}
 		return val.Uint()
@@ -157,7 +173,7 @@ func (opts tronJSON) marshalSingular(fd protoreflect.FieldDescriptor, val protor
 	}
 }
 
-// marshalAny handles google.protobuf.Any: shows @type + unpacked inner fields.
+// marshalAny handles google.protobuf.Any using java-tron's type_url/value wire format.
 func (opts tronJSON) marshalAny(msg protoreflect.Message) map[string]any {
 	typeURLFD := msg.Descriptor().Fields().ByName("type_url")
 	valueFD := msg.Descriptor().Fields().ByName("value")
@@ -166,22 +182,15 @@ func (opts tronJSON) marshalAny(msg protoreflect.Message) map[string]any {
 	valueBytes := msg.Get(valueFD).Bytes()
 
 	result := map[string]any{
-		"@type": typeURL,
+		"type_url": typeURL,
 	}
 
-	// Try to unpack and inline the inner message fields
 	if len(valueBytes) > 0 {
 		inner, err := unpackAny(typeURL, valueBytes)
 		if err == nil {
-			for k, v := range opts.marshalMessage(inner.ProtoReflect()) {
-				result[k] = v
-			}
+			result["value"] = opts.marshalMessage(inner.ProtoReflect())
 			return result
 		}
-	}
-
-	// Fallback: show raw value as hex
-	if len(valueBytes) > 0 {
 		result["value"] = hex.EncodeToString(valueBytes)
 	}
 	return result
@@ -214,7 +223,7 @@ func unpackAny(typeURL string, value []byte) (proto.Message, error) {
 
 // MarshalBlock converts a Block proto to JSON, adding blockID and txID fields.
 func MarshalBlock(msg proto.Message) ([]byte, error) {
-	return json.Marshal(tronJSON(false).block(msg))
+	return json.Marshal((tronJSON{}).block(msg))
 }
 
 func (opts tronJSON) block(msg proto.Message) map[string]any {

@@ -14,7 +14,7 @@ func TestEthAPIBlockTagMethodsUseArchiveBackends(t *testing.T) {
 	file := parseJSONRPCSource(t, "ethapi.go")
 	expected := map[string][]string{
 		"Call":                {"Call", "CallAtContext"},
-		"EstimateGas":         {"EstimateGas", "EstimateGasAt"},
+		"EstimateGas":         {"EstimateGas", "EstimateGasAtContext"},
 		"GetBalance":          {"GetBalance", "GetBalanceAtContext"},
 		"GetCode":             {"GetCode", "GetCodeAtContext"},
 		"GetStorageAt":        {"GetStorageAt", "GetStorageAtBlockContext"},
@@ -318,6 +318,7 @@ func jsonRPCArchiveBackendMethods() map[string]struct{} {
 		"CallAtContext":            {},
 		"EstimateGas":              {},
 		"EstimateGasAt":            {},
+		"EstimateGasAtContext":     {},
 		"GetBalance":               {},
 		"GetBalanceAt":             {},
 		"GetBalanceAtContext":      {},

@@ -415,3 +415,26 @@ func TestQueryTailEarlyHitDoesNotFillEntireRange(t *testing.T) {
 		t.Fatalf("budget fallback rescanned: first=%d next=%d", firstMoves, base.moves)
 	}
 }
+
+func TestPreferDirectStateHistoryWindowWidened(t *testing.T) {
+	f, _ := queryTailFixture(t)
+	view, release, err := AcquireStateHistoryReadView(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if preferDirectStateHistoryWindow(view, 100, 127) {
+		t.Fatal("expected unpinned view to bypass direct window")
+	}
+	cached := WithStateHistoryQueryTailCache(view)
+	const head = uint64(1000)
+	if !preferDirectStateHistoryWindow(cached, head-27, head) {
+		t.Fatal("expected 27-block window behind head to use direct state history window")
+	}
+	if !preferDirectStateHistoryWindow(cached, head-64, head) {
+		t.Fatal("expected 64-block boundary window behind head to use direct state history window")
+	}
+	if preferDirectStateHistoryWindow(cached, head-65, head) {
+		t.Fatal("expected >64-block window behind head to fall back to posting index")
+	}
+}

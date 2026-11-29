@@ -1184,3 +1184,73 @@ func testChainDBEventLogBlockWithTransactions(number uint64, txCount int) (*core
 	})
 	return block, txHashes
 }
+
+func TestChainDBIterateAuthenticatedEventLogsVerifiesHashWithoutTxInfoReads(t *testing.T) {
+	t.Parallel()
+
+	block, txHash := testChainDBEventLogBlock(20)
+	addr := testChainDBEventLogAddress(0x20)
+	validRow := EventLog{
+		BlockNum:  block.Number(),
+		TxIndex:   0,
+		LogIndex:  0,
+		BlockHash: block.Hash(),
+		TxHash:    txHash,
+		Address:   addr,
+		Log:       &corepb.TransactionInfo_Log{Address: []byte{0x20}, Data: []byte{0xaa}},
+	}
+
+	cdb := NewMemoryChainDB()
+	if err := WriteBlock(cdb, block); err != nil {
+		t.Fatalf("WriteBlock: %v", err)
+	}
+	// Seed corrupt TransactionInfo bytes so IterateCoveredEventLogs would fail if called,
+	// proving IterateAuthenticatedEventLogs avoids full block/txinfo reads.
+	if err := cdb.Put(txInfoBlockKey(block.Number()), []byte("corrupt-txinfo")); err != nil {
+		t.Fatalf("Put corrupt txinfo: %v", err)
+	}
+	reader := &recordingCoveredEventLogReader{
+		covered: true,
+		rows:    []EventLog{validRow},
+	}
+	cdb.SetEventLogReader(reader)
+
+	var got []EventLog
+	covered, err := cdb.IterateAuthenticatedEventLogs(block.Number(), block.Number(), EventLogFilter{}, func(row EventLog) (bool, error) {
+		got = append(got, row)
+		return true, nil
+	})
+	if err != nil || !covered || len(got) != 1 {
+		t.Fatalf("IterateAuthenticatedEventLogs = covered %v rows %d err %v, want 1 row", covered, len(got), err)
+	}
+
+	// Canonical hash mismatch must be rejected.
+	badHash := validRow
+	badHash.BlockHash = common.Hash{0xff}
+	reader.rows = []EventLog{badHash}
+	if _, err := cdb.IterateAuthenticatedEventLogs(block.Number(), block.Number(), EventLogFilter{}, func(EventLog) (bool, error) {
+		return true, nil
+	}); err == nil || !strings.Contains(err.Error(), "does not match canonical hash") {
+		t.Fatalf("expected canonical hash mismatch error, got %v", err)
+	}
+
+	// Out-of-range block must be rejected.
+	outOfRange := validRow
+	outOfRange.BlockNum = block.Number() + 1
+	reader.rows = []EventLog{outOfRange}
+	if _, err := cdb.IterateAuthenticatedEventLogs(block.Number(), block.Number(), EventLogFilter{}, func(EventLog) (bool, error) {
+		return true, nil
+	}); err == nil || !strings.Contains(err.Error(), "outside covered range") {
+		t.Fatalf("expected out-of-range error, got %v", err)
+	}
+
+	// Non-monotonic position must be rejected.
+	row2 := validRow
+	row2.LogIndex = 1
+	reader.rows = []EventLog{row2, validRow}
+	if _, err := cdb.IterateAuthenticatedEventLogs(block.Number(), block.Number(), EventLogFilter{}, func(EventLog) (bool, error) {
+		return true, nil
+	}); err == nil || !strings.Contains(err.Error(), "is not after previous") {
+		t.Fatalf("expected non-monotonic position error, got %v", err)
+	}
+}

@@ -4,7 +4,12 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/crypto"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 // java-tron's JsonFormat serializes proto map fields as their underlying
@@ -73,12 +78,109 @@ func TestMarshalTronJSON_Int64AsStringPreservesPrecisionInMaps(t *testing.T) {
 		Balance: 9007199254740993,
 		AssetV2: map[string]int64{"1": 9007199254740993},
 	}
-	data, err := tronJSON(true).marshal(account)
+	data, err := (tronJSON{int64AsString: true}).marshal(account)
 	if err != nil {
 		t.Fatal(err)
 	}
 	const want = `{"assetV2":[{"key":"1","value":"9007199254740993"}],"balance":"9007199254740993"}`
 	if string(data) != want {
 		t.Fatalf("marshal: got %s; want %s", data, want)
+	}
+}
+
+func TestMarshalTronJSON_VisibleFormattingAndAnyWireFormat(t *testing.T) {
+	addr := common.Address{0x41, 0x01, 0x02, 0x03, 0x04}
+	voteAddr := common.Address{0x41, 0x09, 0x08, 0x07, 0x06}
+	acc := &corepb.Account{
+		Address:     addr.Bytes(),
+		AccountName: []byte("Alice"),
+		Votes: []*corepb.Vote{{
+			VoteAddress: voteAddr.Bytes(),
+			VoteCount:   10,
+		}},
+	}
+	b, err := (tronJSON{visible: true}).marshal(acc)
+	if err != nil {
+		t.Fatalf("marshal visible: %v", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if out["address"] != crypto.AddressToBase58(addr) {
+		t.Fatalf("visible address = %v, want %v", out["address"], crypto.AddressToBase58(addr))
+	}
+	if out["account_name"] != "Alice" {
+		t.Fatalf("visible account_name = %v, want Alice", out["account_name"])
+	}
+	votes := out["votes"].([]any)
+	v0 := votes[0].(map[string]any)
+	if v0["vote_address"] != crypto.AddressToBase58(voteAddr) {
+		t.Fatalf("visible vote_address = %v, want %v", v0["vote_address"], crypto.AddressToBase58(voteAddr))
+	}
+
+	rawContract, err := proto.Marshal(&contractpb.TransferContract{
+		OwnerAddress: addr.Bytes(),
+		ToAddress:    voteAddr.Bytes(),
+		Amount:       100,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Contract: []*corepb.Transaction_Contract{{
+				Type: corepb.Transaction_Contract_TransferContract,
+				Parameter: &anypb.Any{
+					TypeUrl: "type.googleapis.com/protocol.TransferContract",
+					Value:   rawContract,
+				},
+			}},
+		},
+	}
+	tb, err := (tronJSON{visible: true}).marshal(tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tout map[string]any
+	if err := json.Unmarshal(tb, &tout); err != nil {
+		t.Fatal(err)
+	}
+	param := tout["raw_data"].(map[string]any)["contract"].([]any)[0].(map[string]any)["parameter"].(map[string]any)
+	if _, hasAtType := param["@type"]; hasAtType {
+		t.Fatalf("unexpected @type in Any JSON: %v", param)
+	}
+	if param["type_url"] != "type.googleapis.com/protocol.TransferContract" {
+		t.Fatalf("type_url = %v", param["type_url"])
+	}
+	val, ok := param["value"].(map[string]any)
+	if !ok {
+		t.Fatalf("value = %T (%v), want map[string]any", param["value"], param["value"])
+	}
+	if val["owner_address"] != crypto.AddressToBase58(addr) || val["to_address"] != crypto.AddressToBase58(voteAddr) {
+		t.Fatalf("visible Any inner addresses = %v", val)
+	}
+}
+
+func TestWireFormatAccount_ConsumeTimesConvertedFromSlots(t *testing.T) {
+	raw := &corepb.Account{
+		LatestConsumeTime:     591_627_589,
+		LatestConsumeFreeTime: 1_700_000_000_000, // already ms: must not be scaled again
+		AccountResource: &corepb.Account_AccountResource{
+			LatestConsumeTimeForEnergy: 100,
+		},
+	}
+	got := WireFormatAccount(raw)
+	if got.GetLatestConsumeTime() != 591_627_589*3000 {
+		t.Fatalf("LatestConsumeTime = %d, want %d", got.GetLatestConsumeTime(), int64(591_627_589)*3000)
+	}
+	if got.GetLatestConsumeFreeTime() != 1_700_000_000_000 {
+		t.Fatalf("LatestConsumeFreeTime = %d, want unchanged ms", got.GetLatestConsumeFreeTime())
+	}
+	if got.GetAccountResource().GetLatestConsumeTimeForEnergy() != 300_000 {
+		t.Fatalf("LatestConsumeTimeForEnergy = %d, want 300000", got.GetAccountResource().GetLatestConsumeTimeForEnergy())
+	}
+	if raw.GetLatestConsumeTime() != 591_627_589 {
+		t.Fatal("WireFormatAccount mutated input proto")
 	}
 }

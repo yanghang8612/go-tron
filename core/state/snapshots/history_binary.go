@@ -2937,12 +2937,6 @@ func iterateStateDomainChangeBinarySegmentByAccessorKeysFile(ctx context.Context
 	if err := validateSegment(ref, ref.FromTxNum, ref.ToTxNum); err != nil {
 		return err
 	}
-	segmentFile, segmentSize, _, err := openHistorySegmentForReadContext(ctx, dir, ref, cbCacheBlocks, false)
-	if err != nil {
-		return err
-	}
-	defer segmentFile.Close()
-
 	accessorFile, accessorHeader, accessorSize, err := openStateDomainChangeBinaryAccessorReaderContext(ctx, dir, accessorRef)
 	if err != nil {
 		return err
@@ -2956,23 +2950,59 @@ func iterateStateDomainChangeBinarySegmentByAccessorKeysFile(ctx context.Context
 	if accessorHeader.fromTxNum != ref.FromTxNum || accessorHeader.toTxNum != ref.ToTxNum {
 		return fmt.Errorf("snapshots: state-domain-change binary accessor %q range [%d,%d], want [%d,%d]", accessorRef.Path, accessorHeader.fromTxNum, accessorHeader.toTxNum, ref.FromTxNum, ref.ToTxNum)
 	}
-	if isStateDomainChangeKeyAccessor(accessorHeader.version) {
-		if history, ok := segmentFile.(*stateDomainChangeHistoryReader); ok {
-			if err := history.attachV6Accessor(accessorFile, accessorSize); err != nil {
-				return err
-			}
-			accessorOwned = false
+
+	var (
+		segmentFile historySegmentReader
+		segmentSize uint64
+		segOpened   bool
+	)
+	defer func() {
+		if segmentFile != nil {
+			_ = segmentFile.Close()
 		}
+	}()
+	openSegment := func() (io.ReaderAt, uint64, error) {
+		if segOpened {
+			return segmentFile, segmentSize, nil
+		}
+		sf, ss, _, err := openHistorySegmentForReadContext(ctx, dir, ref, cbCacheBlocks, false)
+		if err != nil {
+			return nil, 0, err
+		}
+		if isStateDomainChangeKeyAccessor(accessorHeader.version) {
+			if history, ok := sf.(*stateDomainChangeHistoryReader); ok {
+				if err := history.attachV6Accessor(accessorFile, accessorSize); err != nil {
+					_ = sf.Close()
+					return nil, 0, err
+				}
+				accessorOwned = false
+			}
+		}
+		if isStateDomainChangeFramedAccessor(accessorHeader.version) {
+			if err := verifyStateDomainChangeBinaryKeyDictionaryPair(sf, contextReaderAt{ctx: ctx, r: accessorFile}, accessorSize); err != nil {
+				_ = sf.Close()
+				return nil, 0, err
+			}
+		}
+		segmentFile = sf
+		segmentSize = ss
+		segOpened = true
+		return segmentFile, segmentSize, nil
 	}
+
 	if isStateDomainChangeFramedAccessor(accessorHeader.version) {
-		return iterateStateDomainChangeBinarySegmentByAccessorV7KeysContext(ctx, segmentFile, segmentSize, contextReaderAt{ctx: ctx, r: accessorFile}, accessorSize, lookupKeys, fromTxNum, toTxNum, fn)
+		return iterateStateDomainChangeBinarySegmentByAccessorV7KeysLazyContext(ctx, openSegment, contextReaderAt{ctx: ctx, r: accessorFile}, accessorSize, lookupKeys, fromTxNum, toTxNum, fn)
+	}
+	seg, segSize, err := openSegment()
+	if err != nil {
+		return err
 	}
 	for _, lookupKey := range lookupKeys {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		cont := true
-		err := iterateStateDomainChangeBinarySegmentByOpenAccessorKey(segmentFile, segmentSize, contextReaderAt{ctx: ctx, r: accessorFile}, accessorHeader, accessorSize, lookupKey, fromTxNum, toTxNum, func(change *rawdb.StateDomainChange) (bool, error) {
+		err := iterateStateDomainChangeBinarySegmentByOpenAccessorKey(seg, segSize, contextReaderAt{ctx: ctx, r: accessorFile}, accessorHeader, accessorSize, lookupKey, fromTxNum, toTxNum, func(change *rawdb.StateDomainChange) (bool, error) {
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}

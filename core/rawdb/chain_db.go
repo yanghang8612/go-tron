@@ -433,6 +433,65 @@ func (db *ChainDB) IterateCoveredEventLogs(fromBlock, toBlock uint64, filter Eve
 	return true, db.IterateEventLogs(fromBlock, toBlock, iterFilter, db.coveredEventLogValidator(fromBlock, toBlock, filter, fn))
 }
 
+// IterateAuthenticatedEventLogs streams event logs from a cold CoveredEventLogReader
+// while verifying structural row invariants, monotonic position, filter match,
+// and canonical block hash (via ReadBlockHashByNumberStrict cached per BlockNum)
+// without re-reading full blocks or TransactionInfo slices for every matched row.
+// When the attached reader is not a CoveredEventLogReader it falls back to
+// IterateCoveredEventLogs.
+func (db *ChainDB) IterateAuthenticatedEventLogs(fromBlock, toBlock uint64, filter EventLogFilter, fn func(EventLog) (bool, error)) (bool, error) {
+	if db == nil || db.eventLog == nil {
+		return false, nil
+	}
+	if reader, ok := db.eventLog.(CoveredEventLogReader); ok {
+		return reader.IterateCoveredEventLogs(fromBlock, toBlock, filter, db.authenticatedEventLogValidator(fromBlock, toBlock, filter, fn))
+	}
+	return db.IterateCoveredEventLogs(fromBlock, toBlock, filter, fn)
+}
+
+func (db *ChainDB) authenticatedEventLogValidator(fromBlock, toBlock uint64, filter EventLogFilter, fn func(EventLog) (bool, error)) func(EventLog) (bool, error) {
+	var (
+		last            EventLog
+		hasLast         bool
+		canonicalHashes = make(map[uint64]common.Hash)
+		canonicalExists = make(map[uint64]bool)
+	)
+	return func(row EventLog) (bool, error) {
+		if err := validateCoveredEventLogRow(fromBlock, toBlock, row); err != nil {
+			return false, err
+		}
+		if !coveredEventLogRowMatchesFilter(row, filter) {
+			return true, nil
+		}
+		if db != nil {
+			canonicalHash, cached := canonicalHashes[row.BlockNum]
+			exists := canonicalExists[row.BlockNum]
+			if !cached {
+				var err error
+				canonicalHash, exists, err = ReadBlockHashByNumberStrict(db, row.BlockNum)
+				if err != nil {
+					return false, fmt.Errorf("rawdb: cold event log row block=%d canonical hash read: %w", row.BlockNum, err)
+				}
+				canonicalHashes[row.BlockNum] = canonicalHash
+				canonicalExists[row.BlockNum] = exists
+			}
+			if exists && row.BlockHash != canonicalHash {
+				return false, fmt.Errorf("rawdb: cold event log row block=%d hash %x does not match canonical hash %x", row.BlockNum, row.BlockHash, canonicalHash)
+			}
+		}
+		if hasLast && compareEventLogPosition(row, last) <= 0 {
+			return false, fmt.Errorf(
+				"rawdb: cold event log row block=%d tx=%d log=%d is not after previous block=%d tx=%d log=%d",
+				row.BlockNum, row.TxIndex, row.LogIndex,
+				last.BlockNum, last.TxIndex, last.LogIndex,
+			)
+		}
+		hasLast = true
+		last = row
+		return fn(row)
+	}
+}
+
 func (db *ChainDB) coveredEventLogValidator(fromBlock, toBlock uint64, filter EventLogFilter, fn func(EventLog) (bool, error)) func(EventLog) (bool, error) {
 	var (
 		last        EventLog

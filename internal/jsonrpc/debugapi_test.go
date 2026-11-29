@@ -2,6 +2,7 @@ package jsonrpc_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
@@ -9,8 +10,10 @@ import (
 	"testing"
 
 	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/internal/jsonrpc"
 	"github.com/tronprotocol/go-tron/internal/rpc"
+	"github.com/tronprotocol/go-tron/vm/tracers"
 )
 
 func debugServer(t *testing.T, be jsonrpc.Backend) *httptest.Server {
@@ -218,5 +221,32 @@ func TestDebugAPI_TraceBlockUnknownBlockErrors(t *testing.T) {
 	_, errObj := postRPC(t, ts.URL, body)
 	if errObj == nil || !strings.Contains(errObj.Message, "block not found") {
 		t.Fatalf("debug_traceBlockByNumber error = %+v, want block not found", errObj)
+	}
+}
+
+func TestDebugAPI_PropagatesRequestContext(t *testing.T) {
+	block := buildFreezeBlock()
+	be := &stubBackend{
+		blockNumber: block.Number(),
+		block:       block,
+		traceTxContext: func(ctx context.Context, _ common.Hash, _ *tracers.TraceConfig) (interface{}, error) {
+			return nil, ctx.Err()
+		},
+		traceBlockContext: func(ctx context.Context, _ *types.Block, _ *tracers.TraceConfig) ([]jsonrpc.BlockTraceResult, error) {
+			return nil, ctx.Err()
+		},
+	}
+	api := jsonrpc.NewDebugAPI(be)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := api.TraceTransaction(ctx, "0x"+strings.Repeat("ab", 32), nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("TraceTransaction canceled err = %v, want context.Canceled", err)
+	}
+	if _, err := api.TraceBlockByNumber(ctx, "0x64", nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("TraceBlockByNumber canceled err = %v, want context.Canceled", err)
+	}
+	if _, err := api.TraceBlockByHash(ctx, freezeBlockHashHex(), nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("TraceBlockByHash canceled err = %v, want context.Canceled", err)
 	}
 }
