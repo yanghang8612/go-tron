@@ -364,3 +364,76 @@ func TestHistoryRecordColumns1PassSpeedAndSavings(t *testing.T) {
 	t.Logf("16x128KiB pages: Format2=%d B (%v/page), 1-pass Format5=%d B (%v/page), savings=-%.2f%%, cpu_ratio=%.2fx",
 		f2Bytes, durF2/numPages, f5Bytes, durF5/numPages, savePct, float64(durF5)/float64(durF2))
 }
+
+func TestV12LazySegmentOpenSkipsSegmentOnAccessorMiss(t *testing.T) {
+	dir := t.TempDir()
+	db := rawdb.NewMemoryDatabase()
+	defer db.Close()
+	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
+	owner := common.Address{0x41, 0x77}
+	presentKey := []byte("slot-present")
+	absentKey := []byte("slot-absent")
+
+	const fromTx, toTx = uint64(100), uint64(110)
+	if err := rawdb.WriteStateTxRange(db, 10, common.Hash{0x10}, fromTx, fromTx); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStateDomainChangeBlockRows(db, []*rawdb.StateDomainChange{{
+		BlockNum:   10,
+		BlockHash:  common.Hash{0x10},
+		TxNum:      105,
+		Seq:        1,
+		FlatDomain: rawdb.StateFlatDomainKVLatest,
+		Owner:      owner,
+		Generation: 1,
+		Domain:     kvdomains.ContractStorage,
+		Key:        presentKey,
+		PrevExists: true,
+		Prev:       []byte("v1"),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStateTxRange(db, 11, common.Hash{0x11}, toTx, toTx); err != nil {
+		t.Fatal(err)
+	}
+
+	refs, err := BuildStateDomainChangeHistorySegmentsFromDB(db, dir, fromTx, toTx, cfg.HistoryPath(fromTx, toTx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hRef, aRef SegmentRef
+	for _, r := range refs {
+		if r.Kind == SegmentHistory {
+			hRef = r
+		} else if r.Kind == SegmentAccessor {
+			aRef = r
+		}
+	}
+	// Remove .seg file so any eager open fails.
+	if err := os.Remove(filepath.Join(dir, hRef.Path)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Absent key and out-of-range tx query must succeed with zero hits without opening .seg.
+	absentLookup := stateDomainChangeBinaryAccessorLookupKey(rawdb.StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, absentKey)
+	presentLookup := stateDomainChangeBinaryAccessorLookupKey(rawdb.StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, presentKey)
+	hits := 0
+	if err := iterateStateDomainChangeBinarySegmentByAccessorKeysFile(context.Background(), dir, hRef, aRef, [][]byte{absentLookup}, fromTx, toTx, func([]byte, *rawdb.StateDomainChange) (bool, error) {
+		hits++
+		return true, nil
+	}); err != nil || hits != 0 {
+		t.Fatalf("absent lookup with removed .seg = hits=%d err=%v, want 0/nil", hits, err)
+	}
+	if err := iterateStateDomainChangeBinarySegmentByAccessorKeysFile(context.Background(), dir, hRef, aRef, [][]byte{presentLookup}, 106, toTx, func([]byte, *rawdb.StateDomainChange) (bool, error) {
+		hits++
+		return true, nil
+	}); err != nil || hits != 0 {
+		t.Fatalf("out-of-range lookup with removed .seg = hits=%d err=%v, want 0/nil", hits, err)
+	}
+	// In-range matching key opens .seg lazily and surfaces the missing-file error.
+	if err := iterateStateDomainChangeBinarySegmentByAccessorKeysFile(context.Background(), dir, hRef, aRef, [][]byte{presentLookup}, fromTx, toTx, func([]byte, *rawdb.StateDomainChange) (bool, error) {
+		return true, nil
+	}); err == nil {
+		t.Fatal("in-range matching lookup with removed .seg succeeded, want open error")
+	}
+}

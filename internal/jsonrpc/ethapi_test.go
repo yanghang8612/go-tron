@@ -105,7 +105,7 @@ func TestEthAPI_SimpleFrameworkParity(t *testing.T) {
 // TestEthAPI_AccountFrameworkParity proves the param-bearing account readers
 // (getBalance/getTransactionCount/getCode/getStorageAt) dispatch through the
 // framework — including TRON 21-byte address parsing, the optional "latest"
-// block tag, and getBalance's 1e12 scaling — with output byte-identical to the
+// block tag, and raw SUN hex output — with output byte-identical to the
 // frozen corpus.
 func TestEthAPI_AccountFrameworkParity(t *testing.T) {
 	ts := ethParityServer(t)
@@ -114,7 +114,7 @@ func TestEthAPI_AccountFrameworkParity(t *testing.T) {
 		{
 			"getBalance",
 			`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["` + addr + `","latest"]}`,
-			`"0xde0b6b3a7640000"`,
+			`"0xf4240"`,
 		},
 		{
 			"getTransactionCount",

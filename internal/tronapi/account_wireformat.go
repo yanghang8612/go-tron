@@ -5,17 +5,13 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// wireSortFrozenV2 returns a clone of acc with its FrozenV2 list rewritten
-// to match java-tron's Wallet.getAccount output: exactly one entry per
-// ResourceCode (BANDWIDTH, ENERGY, TRON_POWER) in enum order, with
-// 0-amount placeholders for resources the account hasn't frozen.
-//
-// Mirrors java-tron's Wallet.sortFrozenV2List
-// (framework/src/main/java/org/tron/core/Wallet.java) so that
-// /wallet/getaccount responses are byte-equivalent across implementations.
+// WireFormatAccount returns a clone of acc normalized for TRON API responses:
+//   - FrozenV2 has one entry per ResourceCode (BANDWIDTH, ENERGY, TRON_POWER) in enum order.
+//   - LatestConsumeTime, LatestConsumeFreeTime, and AccountResource.LatestConsumeTimeForEnergy
+//     are converted from internal 3-second slots to milliseconds (* 3000) when in slot units.
 //
 // The actual on-disk account is unchanged.
-func wireSortFrozenV2(acc *corepb.Account) *corepb.Account {
+func WireFormatAccount(acc *corepb.Account) *corepb.Account {
 	if acc == nil {
 		return nil
 	}
@@ -37,5 +33,21 @@ func wireSortFrozenV2(acc *corepb.Account) *corepb.Account {
 		}
 		out.FrozenV2 = append(out.FrozenV2, entry)
 	}
+	out.LatestConsumeTime = slotToMilliseconds(out.LatestConsumeTime)
+	out.LatestConsumeFreeTime = slotToMilliseconds(out.LatestConsumeFreeTime)
+	if out.AccountResource != nil {
+		out.AccountResource.LatestConsumeTimeForEnergy = slotToMilliseconds(out.AccountResource.LatestConsumeTimeForEnergy)
+	}
 	return out
+}
+
+func slotToMilliseconds(v int64) int64 {
+	if v > 0 && v < 1_000_000_000_000 {
+		return v * 3000
+	}
+	return v
+}
+
+func wireSortFrozenV2(acc *corepb.Account) *corepb.Account {
+	return WireFormatAccount(acc)
 }

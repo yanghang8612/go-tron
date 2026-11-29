@@ -651,6 +651,26 @@ func TestGetAccount_PreservesNotFoundErrorAsEmpty(t *testing.T) {
 	}
 }
 
+func TestGetAccount_ConsumeTimesScaledToMilliseconds(t *testing.T) {
+	acct := types.NewAccountFromPB(&corepb.Account{
+		Address:               make([]byte, 21),
+		LatestConsumeTime:     120,
+		LatestConsumeFreeTime: 50,
+		AccountResource: &corepb.Account_AccountResource{
+			LatestConsumeTimeForEnergy: 10,
+		},
+	})
+	client := newTestClient(t, &testBackend{account: acct})
+	resp, err := client.GetAccount(context.Background(), &corepb.Account{Address: make([]byte, 21)})
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if resp.GetLatestConsumeTime() != 360_000 || resp.GetLatestConsumeFreeTime() != 150_000 || resp.GetAccountResource().GetLatestConsumeTimeForEnergy() != 30_000 {
+		t.Fatalf("consume times = %d/%d/%d, want 360000/150000/30000",
+			resp.GetLatestConsumeTime(), resp.GetLatestConsumeFreeTime(), resp.GetAccountResource().GetLatestConsumeTimeForEnergy())
+	}
+}
+
 func TestGetAccountById_BackendErrorReturnsInternal(t *testing.T) {
 	backendErr := errors.New("state history: cold account-id index corrupt")
 	client := newTestClient(t, &testBackend{accountIDErr: backendErr})

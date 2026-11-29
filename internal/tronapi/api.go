@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
@@ -275,7 +276,7 @@ func (api *API) handleGetAccount(w http.ResponseWriter, r *http.Request, boundFn
 		writeEmptyJSON(w)
 		return
 	}
-	writeTronJSON(w, wireSortFrozenV2(acc.Proto()))
+	writeTronJSONVisible(w, WireFormatAccount(acc.Proto()), visible)
 }
 
 func (api *API) broadcastTransaction(w http.ResponseWriter, r *http.Request) {
@@ -379,7 +380,11 @@ func (api *API) getTxPoolCount(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeTronJSON(w http.ResponseWriter, msg proto.Message) {
-	data, err := responseTronJSON(w).marshal(msg)
+	writeTronJSONVisible(w, msg, false)
+}
+
+func writeTronJSONVisible(w http.ResponseWriter, msg proto.Message, visible bool) {
+	data, err := responseTronJSON(w).withVisible(visible).marshal(msg)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -395,6 +400,13 @@ func writeBlockJSON(w http.ResponseWriter, msg proto.Message) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Write(data)
+}
+
+func writeJSONError(w http.ResponseWriter, statusCode int, err error) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusCode)
+	data, _ := json.Marshal(map[string]string{"Error": err.Error()})
 	w.Write(data)
 }
 
@@ -458,7 +470,12 @@ func (api *API) handleGetContract(w http.ResponseWriter, r *http.Request, boundF
 		writeEmptyJSON(w)
 		return
 	}
-	writeTronJSON(w, sc)
+	if len(sc.CodeHash) == 0 && len(sc.Bytecode) > 0 {
+		cloned := proto.Clone(sc).(*contractpb.SmartContract)
+		cloned.CodeHash = crypto.Keccak256(cloned.Bytecode)
+		sc = cloned
+	}
+	writeTronJSONVisible(w, sc, visible)
 }
 
 func (api *API) triggerConstantContract(w http.ResponseWriter, r *http.Request) {
@@ -519,6 +536,7 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		}
 	}
 
+	start := time.Now()
 	var result *TriggerResult
 	if boundFn == nil {
 		result, err = api.backend.TriggerConstantContract(owner, contract, data, 30_000_000)
@@ -534,6 +552,7 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		"result": map[string]interface{}{
 			"result": err == nil,
 		},
+		"execution_time_us": time.Since(start).Microseconds(),
 	}
 	if result != nil {
 		resp["energy_used"] = result.EnergyUsed
@@ -1042,7 +1061,7 @@ func (api *API) handleGetAccountBalance(w http.ResponseWriter, r *http.Request, 
 	}
 	resp, err := api.backend.GetAccountBalanceTrace(req)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeTronJSON(w, resp)
@@ -1063,7 +1082,7 @@ func (api *API) handleGetBlockBalanceTrace(w http.ResponseWriter, r *http.Reques
 	}
 	trace, err := api.backend.GetBlockBalanceTrace(id)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeTronJSON(w, trace)
@@ -1957,7 +1976,7 @@ func (api *API) handleGetReward(w http.ResponseWriter, r *http.Request, boundFn 
 		return
 	}
 	var result any = info
-	if info != nil && responseTronJSON(w) {
+	if info != nil && responseTronJSON(w).int64AsString {
 		result = map[string]any{"reward": responseTronJSON(w).int64(info.Reward)}
 	}
 	data, _ := json.Marshal(result)

@@ -3,6 +3,7 @@ package state
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"strings"
 	"sync/atomic"
@@ -2728,5 +2729,89 @@ func TestPersistentHistoryReaderOptimizedStorageUsesMetadataAndMasksLegacy(t *te
 	}
 	if got, err := readFlatStorageLatest(f.disk, addr, slot); err != nil || got != (tcommon.Hash{}) {
 		t.Fatalf("flat latest storage = %x, %v; want zero", got, err)
+	}
+}
+
+type recordingBatchedColdHistoryStub struct {
+	batchedColdHistoryStub
+	keyBatches [][][]byte
+}
+
+func (s *recordingBatchedColdHistoryStub) FirstStateDomainChangesByKeysContext(ctx context.Context, fromTxNum, toTxNum uint64, flatDomain rawdb.StateFlatDomain, owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, keys [][]byte) (map[string]*rawdb.StateDomainChange, error) {
+	cp := make([][]byte, len(keys))
+	for i, k := range keys {
+		cp[i] = append([]byte(nil), k...)
+	}
+	s.keyBatches = append(s.keyBatches, cp)
+	return s.batchedColdHistoryStub.FirstStateDomainChangesByKeysContext(ctx, fromTxNum, toTxNum, flatDomain, owner, generation, domain, keys)
+}
+
+func TestPersistentHistoryReaderStorageAtSkipsOptimizedBeforeActivationAndBatchesAfter(t *testing.T) {
+	f := newHistoryFixture(t)
+	addr, slot := testAddr(0x85), tcommon.Hash{0xD2}
+	legacy := tcommon.HexToHash("1111")
+	optimized := tcommon.HexToHash("2222")
+
+	var intervalBuf, oneBuf [8]byte
+	binary.BigEndian.PutUint64(intervalBuf[:], 21_600_000)
+	binary.BigEndian.PutUint64(oneBuf[:], 1)
+
+	// Block 1: rooted chain DP present, optimization flags unset -> only legacy key.
+	f.applyBlock(tcommon.Hash{1}, func(s *StateDB) {
+		s.CreateAccount(tcommon.SystemAccountAddress, corepb.AccountType_Normal)
+		if err := s.SetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemDynamicProperty, []byte("maintenance_time_interval"), intervalBuf[:]); err != nil {
+			t.Fatal(err)
+		}
+		s.CreateAccount(addr, corepb.AccountType_Contract)
+		s.SetState(addr, slot, legacy)
+	})
+	// Block 2: enable allow_optimize_tvm_storage_key and write optimized row.
+	f.applyBlock(tcommon.Hash{2}, func(s *StateDB) {
+		if err := s.SetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemDynamicProperty, []byte("allow_optimize_tvm_storage_key"), oneBuf[:]); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetAccountKV(addr, kvdomains.ContractStorage, OptimizedStorageRowKey(addr, slot, nil), optimized[:]); err != nil {
+			t.Fatal(err)
+		}
+	})
+	// Block 3: advance head so block 2 is historical too.
+	f.applyBlock(tcommon.Hash{3}, func(s *StateDB) {})
+
+	// Subcase A: before activation (block 1), no 48-byte OptimizedStorageRowKey lookup is issued.
+	coldA := &recordingBatchedColdHistoryStub{}
+	rA := NewPersistentHistoryReaderWithColdHistory(f.disk, f.state, f.head, coldA)
+	if err := rA.SetHotHistoryBlockRange(1, f.head); err != nil {
+		t.Fatal(err)
+	}
+	got1, err := rA.StorageAt(addr, slot, 1)
+	if err != nil || got1 != legacy {
+		t.Fatalf("StorageAt(1) = %x, %v; want %x", got1, err, legacy)
+	}
+	for _, batch := range coldA.keyBatches {
+		for _, k := range batch {
+			if len(k) == OptimizedStorageRowKeyLength {
+				t.Fatalf("unexpected 48-byte OptimizedStorageRowKey query before activation: %x", k)
+			}
+		}
+	}
+
+	// Subcase B: after activation (block 2), optKey + legacy are queried together in one ContractStorage batch.
+	coldB := &recordingBatchedColdHistoryStub{}
+	rB := NewPersistentHistoryReaderWithColdHistory(f.disk, f.state, f.head, coldB)
+	if err := rB.SetHotHistoryBlockRange(2, f.head); err != nil {
+		t.Fatal(err)
+	}
+	got2, err := rB.StorageAt(addr, slot, 2)
+	if err != nil || got2 != optimized {
+		t.Fatalf("StorageAt(2) = %x, %v; want %x", got2, err, optimized)
+	}
+	foundStorageBatch := false
+	for _, batch := range coldB.keyBatches {
+		if len(batch) == 2 && bytes.Equal(batch[0], OptimizedStorageRowKey(addr, slot, nil)) {
+			foundStorageBatch = true
+		}
+	}
+	if !foundStorageBatch {
+		t.Fatalf("expected single 2-key ContractStorage batch after activation, got batches=%+v", coldB.keyBatches)
 	}
 }

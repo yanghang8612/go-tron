@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"net/http/httptest"
@@ -209,6 +210,44 @@ func TestArchiveQuery_BalanceAtBlock(t *testing.T) {
 					addr[:4], n, got, oracle.Balance())
 			}
 		}
+	}
+}
+
+func TestArchiveQuery_GetAccountBalanceTraceFallsBackToHistory(t *testing.T) {
+	b, witness, recipient := archiveBackend(t)
+	bc := b.chain
+
+	parent := bc.genesisBlock.Hash()
+	var running int64
+	var blocks []*types.Block
+	for n := int64(1); n <= 3; n++ {
+		amount := n * 1000
+		blk := buildTransferBlock(t, n, n*3000, parent, witness, amount)
+		if err := bc.InsertBlock(blk); err != nil {
+			t.Fatalf("insert block %d: %v", n, err)
+		}
+		blocks = append(blocks, blk)
+		parent = blk.Hash()
+		running += amount
+	}
+	// Query block 2 without any AccountTrace / BlockBalanceTrace rows: must
+	// reconstruct the historical balance (1000+2000=3000) via GetBalanceAt.
+	blk2 := blocks[1]
+	resp, err := b.GetAccountBalanceTrace(&contractpb.AccountBalanceRequest{
+		AccountIdentifier: &contractpb.AccountIdentifier{Address: recipient.Bytes()},
+		BlockIdentifier: &contractpb.BlockBalanceTrace_BlockIdentifier{
+			Hash:   blk2.Hash().Bytes(),
+			Number: int64(blk2.Number()),
+		},
+	})
+	if err != nil {
+		t.Fatalf("GetAccountBalanceTrace archive fallback: %v", err)
+	}
+	if resp.GetBalance() != 3000 {
+		t.Fatalf("GetAccountBalanceTrace fallback balance = %d, want 3000 (final=%d)", resp.GetBalance(), running)
+	}
+	if resp.GetBlockIdentifier().GetNumber() != 2 {
+		t.Fatalf("GetAccountBalanceTrace block = %d, want 2", resp.GetBlockIdentifier().GetNumber())
 	}
 }
 
@@ -3019,5 +3058,128 @@ func TestArchiveQuery_FutureBlockRejected(t *testing.T) {
 	}
 	if _, err := b.EstimateGasAt(&witness, &recipient, nil, 0, future); err == nil {
 		t.Fatal("EstimateGasAt empty-data future block returned nil error")
+	}
+}
+
+func TestArchiveConstantCallUsesArchiveTimeoutBudgetAndRespectsContext(t *testing.T) {
+	b, witness, _ := archiveBackend(t)
+	bc := b.chain
+
+	parent := bc.genesisBlock.Hash()
+	var block1, block2 *types.Block
+	for n := int64(1); n <= 2; n++ {
+		blk := buildTransferBlock(t, n, n*3000, parent, witness, n*1000)
+		if err := bc.InsertBlock(blk); err != nil {
+			t.Fatalf("insert block %d: %v", n, err)
+		}
+		parent = blk.Hash()
+		if n == 1 {
+			block1 = blk
+		} else {
+			block2 = blk
+		}
+	}
+
+	// Contract bytecode: loop 250_000 times (>5ms) then return 0x42 in 32 bytes.
+	// PC 0: PUSH3 0x03d090 (250_000)
+	// PC 4: JUMPDEST
+	// PC 5: PUSH1 1
+	// PC 7: SWAP1
+	// PC 8: SUB
+	// PC 9: DUP1
+	// PC 10: PUSH1 4
+	// PC 12: JUMPI
+	// PC 13: POP
+	// PC 14: PUSH1 0x42; PUSH1 0; MSTORE; PUSH1 0x20; PUSH1 0; RETURN
+	loopCode := []byte{
+		0x62, 0x03, 0xd0, 0x90,
+		0x5b,
+		0x60, 0x01,
+		0x90,
+		0x03,
+		0x80,
+		0x60, 0x04,
+		0x57,
+		0x50,
+		0x60, 0x42, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+	}
+	contractAddr := testInsertAddr(77)
+	root := bc.StateRootAtBlock(0)
+	bc.buffer.BeginBlock(block1.Hash(), block1.Number())
+	statedb, err := bc.openState(root)
+	if err != nil {
+		t.Fatalf("open state: %v", err)
+	}
+	statedb.SetDomainChangeSetWriter(bc.buffer, block1.Number(), block1.Hash())
+	statedb.CreateAccount(contractAddr, corepb.AccountType_Contract)
+	statedb.SetCode(contractAddr, loopCode)
+	statedb.SetContract(contractAddr, &contractpb.SmartContract{
+		ContractAddress: contractAddr.Bytes(),
+		Name:            "loop",
+		Bytecode:        loopCode,
+	})
+	// Force live MaxCpuTimeOfOneTx = 1ms to prove archive call does not inherit
+	// the live block-execution wall-clock deadline.
+	var cpuBuf [8]byte
+	binary.BigEndian.PutUint64(cpuBuf[:], 1)
+	if err := statedb.SetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemDynamicProperty, []byte("max_cpu_time_of_one_tx"), cpuBuf[:]); err != nil {
+		t.Fatalf("set max_cpu_time_of_one_tx: %v", err)
+	}
+	root, err = commitArchiveFixture(t, bc, statedb)
+	if err != nil {
+		t.Fatalf("commit block 1: %v", err)
+	}
+	if err := rawdb.WriteBlockStateRoot(bc.buffer, block1.Hash(), root); err != nil {
+		t.Fatalf("write block1 state root: %v", err)
+	}
+	bc.buffer.CommitBlock()
+
+	// Also commit block 2 state root so block 2 is valid head.
+	bc.buffer.BeginBlock(block2.Hash(), block2.Number())
+	statedb2, err := bc.openState(root)
+	if err != nil {
+		t.Fatalf("open state block2: %v", err)
+	}
+	statedb2.SetDomainChangeSetWriter(bc.buffer, block2.Number(), block2.Hash())
+	root2, err := commitArchiveFixture(t, bc, statedb2)
+	if err != nil {
+		t.Fatalf("commit block 2: %v", err)
+	}
+	if err := rawdb.WriteBlockStateRoot(bc.buffer, block2.Hash(), root2); err != nil {
+		t.Fatalf("write block2 state root: %v", err)
+	}
+	bc.buffer.CommitBlock()
+	b.chain.DynProps().Set("max_cpu_time_of_one_tx", 1)
+
+	// Live call uses the 1ms live budget and times out.
+	if _, err := b.Call(&witness, &contractAddr, nil, 0); err == nil {
+		t.Fatal("expected live Call with 1ms MaxCpuTimeOfOneTx to time out, got nil error")
+	}
+
+	// Historical call uses the archive constant-call budget and succeeds.
+	got, err := b.CallAtContext(context.Background(), &witness, &contractAddr, nil, 0, block1.Number())
+	if err != nil {
+		t.Fatalf("CallAtContext(block1) failed: %v", err)
+	}
+	if len(got) != 32 || got[31] != 0x42 {
+		t.Fatalf("CallAtContext(block1) = %x, want trailing 0x42", got)
+	}
+
+	gas, err := b.EstimateGasAtContext(context.Background(), &witness, &contractAddr, []byte{0x01}, 0, block1.Number())
+	if err != nil || gas == 0 {
+		t.Fatalf("EstimateGasAtContext(block1) = %d, %v; want positive energy", gas, err)
+	}
+
+	// Context cancellation aborts EstimateGasAtContext, TraceTransactionContext, TraceBlockContext.
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := b.EstimateGasAtContext(canceled, &witness, &contractAddr, []byte{0x01}, 0, block1.Number()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("EstimateGasAtContext(canceled) err = %v, want context.Canceled", err)
+	}
+	if _, err := b.TraceTransactionContext(canceled, tcommon.Hash{0x01}, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("TraceTransactionContext(canceled) err = %v, want context.Canceled", err)
+	}
+	if _, err := b.TraceBlockContext(canceled, block1, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("TraceBlockContext(canceled) err = %v, want context.Canceled", err)
 	}
 }

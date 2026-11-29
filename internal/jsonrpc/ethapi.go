@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-	"math/big"
 	"strconv"
 	"strings"
 
@@ -19,6 +18,11 @@ type callArgs struct {
 	Data  string  `json:"data"`
 	Input *string `json:"input"`
 	Value string  `json:"value"`
+}
+
+// CallArgsForTest constructs a callArgs for external package tests.
+func CallArgsForTest(to, data string) callArgs {
+	return callArgs{To: to, Data: data}
 }
 
 // callData validates both aliases and gives an explicitly supplied input precedence.
@@ -175,9 +179,7 @@ func (e *EthAPI) GetBalance(ctx context.Context, addrHex string, block *string) 
 	} else if balSUN, err = e.backend.GetBalanceAtContext(ctx, addr, blockNum); err != nil {
 		return "", err
 	}
-	// Multiply by 1e12 using big.Int to avoid int64 overflow for large balances.
-	wei := new(big.Int).Mul(big.NewInt(balSUN), big.NewInt(1_000_000_000_000))
-	return fmt.Sprintf("0x%x", wei), nil
+	return fmt.Sprintf("0x%x", uint64(balSUN)), nil
 }
 
 // GetTransactionCount serves eth_getTransactionCount: TRON has no nonces, so it
@@ -284,7 +286,7 @@ func (e *EthAPI) Call(ctx context.Context, tx callArgs, block *string) (string, 
 // as 0x-hex. Both from and to are optional (to may be nil for creation-style
 // estimates, unlike eth_call). A numeric block tag estimates against archive
 // state; latest/pending uses the live head state.
-func (e *EthAPI) EstimateGas(tx callArgs, block *string) (string, error) {
+func (e *EthAPI) EstimateGas(ctx context.Context, tx callArgs, block *string) (string, error) {
 	var from, to *common.Address
 	if tx.From != "" {
 		a, err := parseCompatibleAddress(tx.From)
@@ -312,7 +314,7 @@ func (e *EthAPI) EstimateGas(tx callArgs, block *string) (string, error) {
 	if isLatest {
 		energy, err = e.backend.EstimateGas(from, to, data, parseCallValue(tx.Value))
 	} else {
-		energy, err = e.backend.EstimateGasAt(from, to, data, parseCallValue(tx.Value), blockNum)
+		energy, err = e.backend.EstimateGasAtContext(ctx, from, to, data, parseCallValue(tx.Value), blockNum)
 	}
 	if err != nil {
 		return "", err

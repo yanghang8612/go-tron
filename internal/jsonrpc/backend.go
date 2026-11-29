@@ -205,11 +205,14 @@ type Backend interface {
 	TraceCall(from, to *common.Address, data []byte, value int64, blockNumber *uint64, cfg *tracers.TraceConfig) (interface{}, error)
 	TraceCallContext(ctx context.Context, from, to *common.Address, data []byte, value int64, blockNumber *uint64, cfg *tracers.TraceConfig) (interface{}, error)
 	TraceTransaction(hash common.Hash, cfg *tracers.TraceConfig) (interface{}, error)
+	TraceTransactionContext(ctx context.Context, hash common.Hash, cfg *tracers.TraceConfig) (interface{}, error)
 	TraceBlock(block *types.Block, cfg *tracers.TraceConfig) ([]BlockTraceResult, error)
+	TraceBlockContext(ctx context.Context, block *types.Block, cfg *tracers.TraceConfig) ([]BlockTraceResult, error)
 
 	// EstimateGas simulates execution and returns energy used.
 	EstimateGas(from, to *common.Address, data []byte, value int64) (uint64, error)
 	EstimateGasAt(from, to *common.Address, data []byte, value int64, blockNum uint64) (uint64, error)
+	EstimateGasAtContext(ctx context.Context, from, to *common.Address, data []byte, value int64, blockNum uint64) (uint64, error)
 
 	// Log queries
 	GetLogs(filter LogFilter) ([]*RPCLog, error)

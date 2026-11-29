@@ -1721,7 +1721,7 @@ func ReadFirstStateKVChangesByKeysBlockRangeContext(ctx context.Context, db Stat
 // historical posting frame below its lower bound. A request with a pinned
 // owner-tail cache can share one small canonical range scan across all keys.
 // This is only a cost choice: use the same repaired rows and Tx/key predicates.
-const stateHistoryDirectWindowBlocks = 16
+const stateHistoryDirectWindowBlocks = 64
 
 func preferDirectStateHistoryWindow(db StateKVHistoryReader, target, head uint64) bool {
 	_, request := db.(*stateHistoryQueryTailView)

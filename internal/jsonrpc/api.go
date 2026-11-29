@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
@@ -514,9 +513,7 @@ func (api *API) ethGetBalance(params json.RawMessage) (interface{}, error) {
 	} else if balSUN, err = api.backend.GetBalanceAt(addr, blockNum); err != nil {
 		return nil, err
 	}
-	// Multiply by 1e12 using big.Int to avoid int64 overflow for large balances.
-	wei := new(big.Int).Mul(big.NewInt(balSUN), big.NewInt(1_000_000_000_000))
-	return fmt.Sprintf("0x%x", wei), nil
+	return fmt.Sprintf("0x%x", uint64(balSUN)), nil
 }
 func (api *API) ethGetTransactionCount(_ json.RawMessage) (interface{}, error) {
 	// TRON has no nonces. Always return 0.

@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -28,6 +29,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/core/zksnark"
+	tcrypto "github.com/tronprotocol/go-tron/crypto"
 	"github.com/tronprotocol/go-tron/internal/jsonrpc"
 	"github.com/tronprotocol/go-tron/internal/tronapi"
 	"github.com/tronprotocol/go-tron/params"
@@ -320,7 +322,7 @@ func (b *TronBackend) TriggerConstantContract(owner, contractAddr tcommon.Addres
 	if current != nil {
 		historyBlock = current.Number()
 	}
-	return b.triggerConstantContractAtRoot(owner, contractAddr, data, energyLimit, root, current, nil, historyBlock)
+	return b.triggerConstantContractAtRoot(context.Background(), owner, contractAddr, data, energyLimit, root, current, nil, historyBlock)
 }
 
 func (b *TronBackend) TriggerConstantContractAt(owner, contractAddr tcommon.Address, data []byte, energyLimit int64, blockNum uint64) (*tronapi.TriggerResult, error) {
@@ -341,7 +343,7 @@ func (b *TronBackend) TriggerConstantContractAtContext(ctx context.Context, owne
 	if err != nil {
 		return nil, err
 	}
-	return b.triggerConstantContractAtRoot(owner, contractAddr, data, energyLimit, root, block, session.reader, blockNum)
+	return b.triggerConstantContractAtRoot(ctx, owner, contractAddr, data, energyLimit, root, block, session.reader, blockNum)
 }
 
 func (b *TronBackend) archiveExecutionRoot(blockNum uint64, session *archiveStateSession) (tcommon.Hash, error) {
@@ -359,7 +361,14 @@ func (b *TronBackend) archiveExecutionRoot(blockNum uint64, session *archiveStat
 	return tcommon.Hash{}, fmt.Errorf("state root for block %d not available", blockNum)
 }
 
-func (b *TronBackend) triggerConstantContractAtRoot(owner, contractAddr tcommon.Address, data []byte, energyLimit int64, root tcommon.Hash, block *types.Block, history *state.PersistentHistoryReader, historyBlock uint64) (*tronapi.TriggerResult, error) {
+const defaultArchiveConstantCallTimeout = 30 * time.Second
+
+func (b *TronBackend) triggerConstantContractAtRoot(ctx context.Context, owner, contractAddr tcommon.Address, data []byte, energyLimit int64, root tcommon.Hash, block *types.Block, history *state.PersistentHistoryReader, historyBlock uint64) (*tronapi.TriggerResult, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if block == nil {
 		return nil, fmt.Errorf("block context not available")
 	}
@@ -395,9 +404,21 @@ func (b *TronBackend) triggerConstantContractAtRoot(owner, contractAddr tcommon.
 		dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval())
 	timeout := b.constantCallTimeout
 	if timeout == 0 {
-		timeout = time.Duration(dp.MaxCpuTimeOfOneTx()) * time.Millisecond
+		if history != nil {
+			// Historical archive reads can exceed the live 80ms block-execution
+			// wall-clock budget due to cold snapshot seeks/decompression.
+			timeout = defaultArchiveConstantCallTimeout
+		} else {
+			timeout = time.Duration(dp.MaxCpuTimeOfOneTx()) * time.Millisecond
+		}
 	}
-	cfg.Deadline = time.Now().Add(timeout)
+	deadline := time.Now().Add(timeout)
+	if ctx != nil {
+		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+		}
+	}
+	cfg.Deadline = deadline
 	// Opt-in opcode trace for sync-stall diagnosis (GTRON_TVM_TRACE=<file>):
 	// install a FileLogger tracer when the env var is set; nil/zero overhead
 	// otherwise. Superseded by debug_traceCall for richer JSON traces.
@@ -417,6 +438,10 @@ func (b *TronBackend) triggerConstantContractAtRoot(owner, contractAddr tcommon.
 
 	if fileTracer != nil {
 		_ = fileTracer.Flush(fmt.Sprintf("TriggerConstantContract %x energyUsed=%d err=%v", contractAddr[1:5], energyUsed, vmErr))
+	}
+
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 
 	if vmErr != nil {
@@ -590,6 +615,15 @@ func (b *TronBackend) traceStateContextContext(ctx context.Context, blockNumber 
 // disagrees with the recorded block (the exact case debug_traceTransaction is
 // meant to diagnose).
 func (b *TronBackend) TraceTransaction(hash tcommon.Hash, cfg *tracers.TraceConfig) (interface{}, error) {
+	return b.TraceTransactionContext(context.Background(), hash, cfg)
+}
+
+func (b *TronBackend) TraceTransactionContext(ctx context.Context, hash tcommon.Hash, cfg *tracers.TraceConfig) (interface{}, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	blockNum, ok, err := rawdb.ReadTransactionIndexStrict(b.chain.chaindb, hash[:])
 	if err != nil {
 		return nil, err
@@ -621,7 +655,7 @@ func (b *TronBackend) TraceTransaction(hash tcommon.Hash, cfg *tracers.TraceConf
 	// Reproduce the tx's pre-state: open the parent block's post-state and replay
 	// this block's transactions up to and including the target.
 	parentNum := blockNum - 1
-	session, err := b.archiveStateAt(parentNum)
+	session, err := b.archiveStateAt(parentNum, ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -638,6 +672,11 @@ func (b *TronBackend) TraceTransaction(hash tcommon.Hash, cfg *tracers.TraceConf
 	if err != nil {
 		return nil, fmt.Errorf("load transaction trace dynamic properties: %w", err)
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 
 	tracer, err := tracers.New(cfg)
 	if err != nil {
@@ -647,6 +686,10 @@ func (b *TronBackend) TraceTransaction(hash tcommon.Hash, cfg *tracers.TraceConf
 	_, perr := ProcessBlockTraced(statedbCopy, dp, block, b.chain.vmKV(b.chain.buffer),
 		b.chain.ActiveWitnesses(), b.chain.GenesisTimestamp(), b.chain.Config().EnergyLimitForkBlockNum(),
 		false, b.chain.versionPassCache, txIndex, tracer, b.chain.effectiveGenesisHash())
+
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 
 	res, gerr := tracer.GetResult()
 	if gerr != nil {
@@ -664,6 +707,15 @@ func (b *TronBackend) TraceTransaction(hash tcommon.Hash, cfg *tracers.TraceConf
 // installing one tracer per transaction. Unlike TraceTransaction, it does not
 // need the tx-hash lookup index after the caller has resolved the block.
 func (b *TronBackend) TraceBlock(block *types.Block, cfg *tracers.TraceConfig) ([]jsonrpc.BlockTraceResult, error) {
+	return b.TraceBlockContext(context.Background(), block, cfg)
+}
+
+func (b *TronBackend) TraceBlockContext(ctx context.Context, block *types.Block, cfg *tracers.TraceConfig) ([]jsonrpc.BlockTraceResult, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if block == nil {
 		return nil, fmt.Errorf("block not found")
 	}
@@ -688,7 +740,7 @@ func (b *TronBackend) TraceBlock(block *types.Block, cfg *tracers.TraceConfig) (
 	}
 
 	parentNum := block.Number() - 1
-	session, err := b.archiveStateAt(parentNum)
+	session, err := b.archiveStateAt(parentNum, ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -704,6 +756,11 @@ func (b *TronBackend) TraceBlock(block *types.Block, cfg *tracers.TraceConfig) (
 	dp, err := b.executionDynamicPropertiesStrict(statedbCopy, block)
 	if err != nil {
 		return nil, fmt.Errorf("load block trace dynamic properties: %w", err)
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 
 	selected := make([]bool, len(txs))
@@ -1521,14 +1578,19 @@ func (b *TronBackend) ListProposalsAt(blockNum uint64) ([]*tronapi.ProposalInfo,
 
 func proposalInfoFromRaw(p *rawdb.Proposal) *tronapi.ProposalInfo {
 	params := proposalParametersToList(p.Parameters)
-	approvals := make([]string, len(p.Approvals))
-	for i, a := range p.Approvals {
-		approvals[i] = hex.EncodeToString(a[:])
+	var approvals []string
+	if len(p.Approvals) > 0 {
+		approvals = make([]string, len(p.Approvals))
+		for i, a := range p.Approvals {
+			approvals[i] = hex.EncodeToString(a[:])
+		}
 	}
 	stateStr := "PENDING"
 	switch p.State {
 	case rawdb.ProposalStateApproved:
 		stateStr = "APPROVED"
+	case rawdb.ProposalStateDisapproved:
+		stateStr = "DISAPPROVED"
 	case rawdb.ProposalStateCanceled:
 		stateStr = "CANCELED"
 	}
@@ -3036,11 +3098,29 @@ func (b *TronBackend) GetProposalByIDAt(id int64, blockNum uint64) (*tronapi.Pro
 }
 
 func (b *TronBackend) ValidateAddress(addr string) (bool, string) {
-	raw := tcommon.FromHex(addr)
-	if len(raw) == 21 && raw[0] == 0x41 {
-		return true, "Hex string format"
+	if len(addr) == 34 && addr[0] == 'T' {
+		parsed, err := tcrypto.Base58ToAddress(addr)
+		if err == nil && parsed[0] == tcommon.AddressPrefixMainnet {
+			return true, "Base58check format"
+		}
+		return false, "Invalid Base58Check address"
 	}
-	if len(raw) == 21 {
+	hexStr := addr
+	if strings.HasPrefix(hexStr, "0x") || strings.HasPrefix(hexStr, "0X") {
+		hexStr = hexStr[2:]
+	}
+	if len(hexStr) == 42 {
+		if raw, err := hex.DecodeString(hexStr); err == nil {
+			if raw[0] == tcommon.AddressPrefixMainnet {
+				return true, "Hex string format"
+			}
+			return false, "Invalid address prefix"
+		}
+	}
+	if raw, err := base64.StdEncoding.DecodeString(addr); err == nil && len(raw) == tcommon.AddressLength {
+		if raw[0] == tcommon.AddressPrefixMainnet {
+			return true, "Base64 format"
+		}
 		return false, "Invalid address prefix"
 	}
 	return false, "Invalid address length"
@@ -3492,6 +3572,10 @@ func stageStatusDetailsHaveReadError(details []string) bool {
 }
 
 func (b *TronBackend) ChainID() int64 {
+	genHash := b.chain.effectiveGenesisHash()
+	if genHash == params.MainnetGenesisHash || genHash == params.NileGenesisHash {
+		return int64(binary.BigEndian.Uint32(genHash[28:32]))
+	}
 	return b.chain.Config().ChainID
 }
 
@@ -3594,6 +3678,24 @@ func (b *TronBackend) GetAccountBalanceTrace(req *contractpb.AccountBalanceReque
 		return nil, err
 	}
 	if !ok {
+		cfg := b.chain.Config()
+		if cfg != nil && cfg.HistoryEnabled {
+			bal, err := b.GetBalanceAt(tcommon.BytesToAddress(accountID.GetAddress()), block.Number())
+			if err != nil {
+				return nil, err
+			}
+			return &contractpb.AccountBalanceResponse{
+				Balance:         bal,
+				BlockIdentifier: requestedID,
+			}, nil
+		}
+		_, traceOK, err := rawdb.ReadBlockBalanceTraceStrict(b.chain.chaindb, int64(block.Number()))
+		if err != nil {
+			return nil, err
+		}
+		if !traceOK {
+			return nil, fmt.Errorf("balance trace unavailable for block %d", block.Number())
+		}
 		return &contractpb.AccountBalanceResponse{
 			Balance:         0,
 			BlockIdentifier: requestedID,
@@ -4153,6 +4255,10 @@ func (b *TronBackend) EstimateGas(from, to *tcommon.Address, data []byte, value 
 }
 
 func (b *TronBackend) EstimateGasAt(from, to *tcommon.Address, data []byte, value int64, blockNum uint64) (uint64, error) {
+	return b.EstimateGasAtContext(context.Background(), from, to, data, value, blockNum)
+}
+
+func (b *TronBackend) EstimateGasAtContext(ctx context.Context, from, to *tcommon.Address, data []byte, value int64, blockNum uint64) (uint64, error) {
 	fromAddr := tcommon.Address{}
 	if from != nil {
 		fromAddr = *from
@@ -4161,14 +4267,14 @@ func (b *TronBackend) EstimateGasAt(from, to *tcommon.Address, data []byte, valu
 		return 0, fmt.Errorf("eth_estimateGas: 'to' required for contract call")
 	}
 	if len(data) == 0 {
-		session, err := b.archiveStateAt(blockNum)
+		session, err := b.archiveStateAt(blockNum, ctx)
 		if err != nil {
 			return 0, err
 		}
-		session.Close()
+		defer session.Close()
 		return 0, nil // plain TRX transfer costs no energy
 	}
-	result, err := b.TriggerConstantContractAt(fromAddr, *to, data, 30_000_000, blockNum)
+	result, err := b.TriggerConstantContractAtContext(ctx, fromAddr, *to, data, 30_000_000, blockNum)
 	if err != nil {
 		return 0, err
 	}
@@ -4440,7 +4546,7 @@ func (b *TronBackend) getLogsFromColdEventLogs(fromBlock, toBlock uint64, filter
 		Topics:    filter.Topics,
 	}
 	logs := make([]*jsonrpc.RPCLog, 0)
-	covered, err := db.IterateCoveredEventLogs(fromBlock, toBlock, coldFilter, func(row rawdb.EventLog) (bool, error) {
+	covered, err := db.IterateAuthenticatedEventLogs(fromBlock, toBlock, coldFilter, func(row rawdb.EventLog) (bool, error) {
 		if row.BlockNum < fromBlock || row.BlockNum > toBlock {
 			return true, nil
 		}

@@ -183,6 +183,18 @@ func (r *PersistentHistoryReader) PrefetchExecutionAt(block uint64, caller, cont
 	if err != nil {
 		return r.contextError()
 	}
+	accounts := []common.Address{common.SystemAccountAddress, contract}
+	// An omitted eth_call sender is the empty address. Its optional prefetch
+	// cannot supply the system/contract generations needed below and can walk
+	// every AccountID-zero candidate without an exact owner match. Leave that
+	// address to ordinary demand reads, including any actual caller-state use.
+	if caller != (common.Address{}) {
+		accounts = append(accounts, caller)
+	}
+	// Plan hot-tail batching even when no cold segment overlaps [target, head],
+	// because hot-history eth_call still reads SystemAccountAddress + contract.
+	rawdb.PlanStateHistoryQueryTailOwners(r.db, accounts)
+
 	// Planning pays for itself only if this span can visit a cold segment.
 	// A manifest is merely a cost hint here: skipping optional prefetch does
 	// not skip, memoize, or prove any authoritative demand-read result.
@@ -200,15 +212,6 @@ func (r *PersistentHistoryReader) PrefetchExecutionAt(block uint64, caller, cont
 			return nil
 		}
 	}
-	accounts := []common.Address{common.SystemAccountAddress, contract}
-	// An omitted eth_call sender is the empty address. Its optional prefetch
-	// cannot supply the system/contract generations needed below and can walk
-	// every AccountID-zero candidate without an exact owner match. Leave that
-	// address to ordinary demand reads, including any actual caller-state use.
-	if caller != (common.Address{}) {
-		accounts = append(accounts, caller)
-	}
-	rawdb.PlanStateHistoryQueryTailOwners(r.db, accounts)
 	queries := make([]snapshots.StateHistoryQuery, 0, 3)
 	for _, owner := range accounts {
 		queries = append(queries, snapshots.StateHistoryQuery{FlatDomain: rawdb.StateFlatDomainAccountLatest, Owner: owner})

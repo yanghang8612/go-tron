@@ -119,7 +119,7 @@ func (s *Server) GetAccount(_ context.Context, in *corepb.Account) (*corepb.Acco
 	if acc == nil {
 		return &corepb.Account{}, nil
 	}
-	return acc.Proto(), nil
+	return tronapi.WireFormatAccount(acc.Proto()), nil
 }
 
 func (s *Server) GetAccountBalance(_ context.Context, in *contractpb.AccountBalanceRequest) (*contractpb.AccountBalanceResponse, error) {
@@ -446,7 +446,7 @@ func (s *Server) GetAccountById(_ context.Context, in *corepb.Account) (*corepb.
 		if acc == nil {
 			return &corepb.Account{}, nil
 		}
-		return acc.Proto(), nil
+		return tronapi.WireFormatAccount(acc.Proto()), nil
 	}
 	if len(in.AccountId) > 0 {
 		acc, err := s.backend.GetAccountById(in.AccountId)
@@ -459,7 +459,7 @@ func (s *Server) GetAccountById(_ context.Context, in *corepb.Account) (*corepb.
 		if acc == nil {
 			return &corepb.Account{}, nil
 		}
-		return acc.Proto(), nil
+		return tronapi.WireFormatAccount(acc.Proto()), nil
 	}
 	return &corepb.Account{}, nil
 }

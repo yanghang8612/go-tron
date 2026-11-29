@@ -55,15 +55,15 @@ func (d *DebugAPI) TraceCall(ctx context.Context, tx callArgs, block *string, co
 
 // TraceTransaction serves debug_traceTransaction: re-execute a historical
 // transaction from its parent state with the configured tracer.
-func (d *DebugAPI) TraceTransaction(hashHex string, config *tracers.TraceConfig) (interface{}, error) {
+func (d *DebugAPI) TraceTransaction(ctx context.Context, hashHex string, config *tracers.TraceConfig) (interface{}, error) {
 	var hash common.Hash
 	copy(hash[:], common.FromHex(hashHex))
-	return d.backend.TraceTransaction(hash, config)
+	return d.backend.TraceTransactionContext(ctx, hash, config)
 }
 
 // TraceBlockByNumber serves debug_traceBlockByNumber by resolving the selected
 // canonical block and delegating whole-block replay to the backend.
-func (d *DebugAPI) TraceBlockByNumber(blockParam string, config *tracers.TraceConfig) ([]BlockTraceResult, error) {
+func (d *DebugAPI) TraceBlockByNumber(ctx context.Context, blockParam string, config *tracers.TraceConfig) ([]BlockTraceResult, error) {
 	block, err := blockByNumberOrHash(d.backend, blockParam)
 	if err != nil {
 		return nil, err
@@ -71,12 +71,12 @@ func (d *DebugAPI) TraceBlockByNumber(blockParam string, config *tracers.TraceCo
 	if block == nil {
 		return nil, fmt.Errorf("block not found")
 	}
-	return d.backend.TraceBlock(block, config)
+	return d.backend.TraceBlockContext(ctx, block, config)
 }
 
 // TraceBlockByHash serves debug_traceBlockByHash by resolving the block through
 // the archive-aware hash lookup path and delegating whole-block replay.
-func (d *DebugAPI) TraceBlockByHash(hashHex string, config *tracers.TraceConfig) ([]BlockTraceResult, error) {
+func (d *DebugAPI) TraceBlockByHash(ctx context.Context, hashHex string, config *tracers.TraceConfig) ([]BlockTraceResult, error) {
 	var hash common.Hash
 	copy(hash[:], common.FromHex(hashHex))
 	block, err := d.backend.GetBlockByHash(hash)
@@ -89,7 +89,7 @@ func (d *DebugAPI) TraceBlockByHash(hashHex string, config *tracers.TraceConfig)
 	if block == nil {
 		return nil, fmt.Errorf("block not found")
 	}
-	return d.backend.TraceBlock(block, config)
+	return d.backend.TraceBlockContext(ctx, block, config)
 }
 
 // resolveTraceBlock maps a block tag to a *uint64 block number: a nil/empty tag

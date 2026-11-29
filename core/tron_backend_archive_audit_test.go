@@ -26,7 +26,7 @@ func TestArchiveStateAtCallersCloseSession(t *testing.T) {
 
 	expectedCallers := map[string]int{
 		"CanDelegateResourceAt":                1,
-		"EstimateGasAt":                        1,
+		"EstimateGasAtContext":                 1,
 		"GetAccountAt":                         1,
 		"GetAccountByIdAt":                     1,
 		"GetAccountNetAt":                      1,
@@ -59,16 +59,14 @@ func TestArchiveStateAtCallersCloseSession(t *testing.T) {
 		"ListProposalsAt":                      1,
 		"listWitnessesAt":                      1,
 		"NextMaintenanceTimeAt":                1,
-		"TraceBlock":                           1,
-		"TraceTransaction":                     1,
+		"TraceBlockContext":                    1,
+		"TraceTransactionContext":              1,
 		"TriggerConstantContractAtContext":     1,
 		"accountAtOrNil":                       1,
 		"listAssetsAt":                         1,
 		"traceStateContextContext":             1,
 	}
-	directCloseAllowed := map[string]bool{
-		"EstimateGasAt": true,
-	}
+	directCloseAllowed := map[string]bool{}
 	releaseHandoffAllowed := map[string]bool{
 		"traceStateContextContext": true,
 	}
@@ -128,7 +126,8 @@ func TestPublicBlockBoundArchiveAPIsUseArchiveBoundary(t *testing.T) {
 		"CallAtContext":                        {"TriggerConstantContractAtContext"},
 		"CanDelegateResourceAt":                {"archiveStateAt"},
 		"EstimateEnergyAt":                     {"TriggerConstantContractAt"},
-		"EstimateGasAt":                        {"TriggerConstantContractAt", "archiveStateAt"},
+		"EstimateGasAt":                        {"EstimateGasAtContext"},
+		"EstimateGasAtContext":                 {"TriggerConstantContractAtContext", "archiveStateAt"},
 		"GetAccountAt":                         {"archiveStateAt"},
 		"GetAccountByIdAt":                     {"archiveStateAt"},
 		"GetAccountNetAt":                      {"archiveStateAt"},
@@ -478,6 +477,7 @@ func exprTypeName(expr ast.Expr) string {
 func archiveBoundaryCallNames(body *ast.BlockStmt) []string {
 	boundaries := map[string]struct{}{
 		"CallAtContext":                    {},
+		"EstimateGasAtContext":             {},
 		"GetBalanceAtContext":              {},
 		"GetCodeAtContext":                 {},
 		"GetStorageAtBlockContext":         {},
