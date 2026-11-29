@@ -474,7 +474,11 @@ func TestColdBuilderEventLogCompactionSoftLoadArmsPendingAndBusyCap(t *testing.T
 	})
 	t.Cleanup(runner.cancel)
 
-	if got := runner.effectiveEventLogCompactionConfig(true).MaxSourceMainBytes; got != busyEventLogCompactionMaxSourceMainBytes {
+	evCfg := runner.effectiveEventLogCompactionConfig(true)
+	if !evCfg.NewestFirst || !evCfg.PreferLegacy {
+		t.Fatalf("effectiveEventLogCompactionConfig = {NewestFirst:%v PreferLegacy:%v}, want both true", evCfg.NewestFirst, evCfg.PreferLegacy)
+	}
+	if got := evCfg.MaxSourceMainBytes; got != busyEventLogCompactionMaxSourceMainBytes {
 		t.Fatalf("busy MaxSourceMainBytes = %d, want %d", got, busyEventLogCompactionMaxSourceMainBytes)
 	}
 	runner.syncEventLogCompactionMode(true)
@@ -701,6 +705,115 @@ func TestEventLogCompactorNewestFirstPrioritizesHighBlocksAndDrainsAll(t *testin
 	}
 	if pass3.Compacted {
 		t.Fatalf("pass 3 unexpectedly compacted: %+v", pass3)
+	}
+
+	mgr, err := OpenManager(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []EventLog
+	if err := mgr.IterateEventLogs(1, 60, EventLogFilter{
+		Topics: [][]common.Hash{{topicShared}},
+	}, func(row EventLog) (bool, error) {
+		got = append(got, row)
+		return true, nil
+	}); err != nil {
+		t.Fatalf("IterateEventLogs: %v", err)
+	}
+	if len(got) != len(allRows) {
+		t.Fatalf("IterateEventLogs got %d rows, want %d", len(got), len(allRows))
+	}
+}
+
+func TestEventLogCompactorNewestFirstPreferLegacySkipsV5TailAndFallsBack(t *testing.T) {
+	dir := t.TempDir()
+	addr := common.BytesToAddress(eventLogTestAddress(0x89))
+	topicShared := common.Hash{0xcc}
+
+	var allRows []EventLog
+	var initialRefs []SegmentRef
+	for seg := uint64(0); seg < 6; seg++ {
+		from := seg*10 + 1
+		to := from + 9
+		var segRows []EventLog
+		for b := from; b <= to; b++ {
+			var txHash, blkHash, uniqTopic common.Hash
+			binary.BigEndian.PutUint64(txHash[24:], b*10)
+			binary.BigEndian.PutUint64(blkHash[24:], b)
+			binary.BigEndian.PutUint64(uniqTopic[24:], b)
+			row := EventLog{
+				BlockNum: b, TxIndex: 0, LogIndex: 0, TxHash: txHash, BlockHash: blkHash, Address: addr,
+				Log: &corepb.TransactionInfo_Log{
+					Address: eventLogV3PayloadAddress(addr),
+					Topics:  [][]byte{topicShared[:], uniqTopic[:]},
+					Data:    []byte("prefer-legacy-payload"),
+				},
+			}
+			segRows = append(segRows, row)
+			allRows = append(allRows, row)
+		}
+		if seg < 4 {
+			evRef, idxRef := buildV4TestPairForCompactor(t, dir, from, to, common.Hash{byte(seg + 1)}, segRows)
+			initialRefs = append(initialRefs, evRef, idxRef)
+		} else {
+			evRef, idxRef, err := buildEventLogV5PairFromReaderWorkers(eventLogRowsReader{rows: segRows}, dir, from, to, 1)
+			if err != nil {
+				t.Fatalf("buildEventLogV5PairFromReaderWorkers [%d,%d]: %v", from, to, err)
+			}
+			evRef.SourceBlockHash = common.Hash{byte(seg + 1)}.Hex()
+			initialRefs = append(initialRefs, evRef, idxRef)
+		}
+	}
+	if err := PublishManifest(dir, NewManifest(1, 1, initialRefs)); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := EventLogCompactionConfig{
+		TargetBlocks:       20,
+		MinV5MergeSegments: 2,
+		NewestFirst:        true,
+		PreferLegacy:       true,
+	}
+
+	// Pass 1: skips already-V5+V3 tail [41..60] and compacts highest legacy run [21..40].
+	pass1, err := CompactEventLogs(dir, cfg)
+	if err != nil {
+		t.Fatalf("pass 1: %v", err)
+	}
+	if !pass1.Compacted || pass1.FromBlock != 21 || pass1.ToBlock != 40 || pass1.SourceSegments != 2 {
+		t.Fatalf("pass 1 got [%d,%d] sources=%d compacted=%t, want [21,40]/2", pass1.FromBlock, pass1.ToBlock, pass1.SourceSegments, pass1.Compacted)
+	}
+
+	// Pass 2: MaxToBlockHint sweeps downward to remaining legacy run [1..20].
+	cfg2 := cfg
+	cfg2.MaxToBlockHint = pass1.FromBlock - 1
+	pass2, err := CompactEventLogs(dir, cfg2)
+	if err != nil {
+		t.Fatalf("pass 2: %v", err)
+	}
+	if !pass2.Compacted || pass2.FromBlock != 1 || pass2.ToBlock != 20 || pass2.SourceSegments != 2 {
+		t.Fatalf("pass 2 got [%d,%d] sources=%d compacted=%t, want [1,20]/2", pass2.FromBlock, pass2.ToBlock, pass2.SourceSegments, pass2.Compacted)
+	}
+
+	// Pass 3: no legacy runs remain, so PreferLegacy falls back to V5+V3 tail [41..60]
+	// (even starting from a stale MaxToBlockHint=1 wrap-around).
+	cfg3 := cfg
+	cfg3.MaxToBlockHint = 1
+	pass3, err := CompactEventLogs(dir, cfg3)
+	if err != nil {
+		t.Fatalf("pass 3: %v", err)
+	}
+	if !pass3.Compacted || pass3.FromBlock != 41 || pass3.ToBlock != 60 || pass3.SourceSegments != 2 {
+		t.Fatalf("pass 3 got [%d,%d] sources=%d compacted=%t, want [41,60]/2", pass3.FromBlock, pass3.ToBlock, pass3.SourceSegments, pass3.Compacted)
+	}
+
+	// Pass 4: everything is settled.
+	pass4, err := CompactEventLogs(dir, cfg)
+	if err != nil {
+		t.Fatalf("pass 4: %v", err)
+	}
+	if pass4.Compacted {
+		t.Fatalf("pass 4 unexpectedly compacted: %+v", pass4)
 	}
 
 	mgr, err := OpenManager(dir)

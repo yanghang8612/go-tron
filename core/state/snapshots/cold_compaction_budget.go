@@ -137,6 +137,7 @@ func (r *Runner) effectiveEventLogCompactionConfig(busy bool) EventLogCompaction
 		evCfg.VerificationCache = r.cfg.ColdChainVerificationCache
 	}
 	evCfg.NewestFirst = true
+	evCfg.PreferLegacy = true
 	if evCfg.MinFromBlockHint == 0 {
 		evCfg.MinFromBlockHint = r.compactionBudget.eventLogCompactHintBlk
 	}
