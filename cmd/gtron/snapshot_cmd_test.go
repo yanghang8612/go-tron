@@ -8,7 +8,6 @@ import (
 	"flag"
 	"fmt"
 	"github.com/ethereum/go-ethereum/ethdb"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -3481,8 +3480,7 @@ func snapshotCmdContractMetadata(t *testing.T, addr common.Address, name string,
 }
 
 func snapshotTestSunToWeiHex(sun int64) string {
-	wei := new(big.Int).Mul(big.NewInt(sun), big.NewInt(1_000_000_000_000))
-	return fmt.Sprintf("0x%x", wei)
+	return fmt.Sprintf("0x%x", uint64(sun))
 }
 
 func snapshotTestServerURL(t *testing.T, listenAddr string) string {
