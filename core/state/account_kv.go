@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -203,9 +204,24 @@ type accountKVLatestBatch struct {
 	pendingPrefixScans     uint8
 	pendingPrefixPruned    int
 	pendingFrozenBandwidth int // includes both puts and tombstones
-	pendingDomainCounts    [kvDomainStatCount]int
-	pendingOtherDomain     int
-	pendingPrefixes        map[tcommon.AccountID][]accountKVPendingPrefixKey
+	pendingDomainCounts      [kvDomainStatCount]int
+	pendingOtherDomain       int
+	pendingOwnerDomainFilter [pendingOwnerDomainFilterSize]uint16
+	pendingFilterCount       int
+	pendingFilterSaturated   bool
+	pendingPrefixes          map[tcommon.AccountID][]accountKVPendingPrefixKey
+}
+
+const pendingOwnerDomainFilterSize = 512
+
+func pendingOwnerDomainBucket(owner tcommon.AccountID, domain kvdomains.KVDomain) uint32 {
+	h := binary.LittleEndian.Uint64(owner[0:8]) ^
+		binary.LittleEndian.Uint64(owner[8:16]) ^
+		uint64(binary.LittleEndian.Uint32(owner[16:20])) ^
+		(uint64(domain) * 0x9e3779b97f4a7c15)
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	return uint32(h>>55) & (pendingOwnerDomainFilterSize - 1)
 }
 
 var (
@@ -813,6 +829,7 @@ func (w *accountKVLatestBatch) prunePendingWithBatchState(cutoff uint64, provenN
 				if !w.deepAsync || provablyDurable(e.opLayer, e.hasOpLayer) || w.kvPendingDurable(k, e) {
 					delete(w.pending, k)
 					w.adjustPendingDomainCount(k.domain, -1)
+					w.removePendingOwnerDomain(k.owner, k.domain)
 					prunedKVCount++
 					if hasPrefixIndex && isPendingPrefixIndexedDomain(k.domain) {
 						prunedPrefixKVCount++
@@ -899,6 +916,7 @@ func (w *accountKVLatestBatch) prunePendingWithBatchState(cutoff uint64, provenN
 		if !w.deepAsync || provablyDurable(e.opLayer, e.hasOpLayer) || w.kvPendingDurable(k, e) {
 			delete(w.pending, k)
 			w.adjustPendingDomainCount(k.domain, -1)
+			w.removePendingOwnerDomain(k.owner, k.domain)
 			prunedKVCount++
 			if hasPrefixIndex && isPendingPrefixIndexedDomain(k.domain) {
 				prunedPrefixKVCount++
@@ -1022,6 +1040,7 @@ func (w *accountKVLatestBatch) clearPending() {
 	w.pendingFrozenBandwidth = 0
 	w.pendingDomainCounts = [kvDomainStatCount]int{}
 	w.pendingOtherDomain = 0
+	w.resetPendingOwnerDomainFilter()
 	w.pendingPrefixMu.Lock()
 	w.pendingPrefixes = nil
 	w.pendingPrefixScans = 0
@@ -1043,6 +1062,52 @@ func (w *accountKVLatestBatch) adjustPendingDomainCount(domain kvdomains.KVDomai
 	if domain == kvdomains.AccountFrozenBandwidthAux {
 		w.pendingFrozenBandwidth += delta
 	}
+}
+
+func (w *accountKVLatestBatch) addPendingOwnerDomain(owner tcommon.AccountID, domain kvdomains.KVDomain) {
+	w.pendingFilterCount++
+	if w.pendingFilterSaturated {
+		return
+	}
+	idx := pendingOwnerDomainBucket(owner, domain)
+	if w.pendingOwnerDomainFilter[idx] == math.MaxUint16 {
+		w.pendingFilterSaturated = true
+		return
+	}
+	w.pendingOwnerDomainFilter[idx]++
+}
+
+func (w *accountKVLatestBatch) removePendingOwnerDomain(owner tcommon.AccountID, domain kvdomains.KVDomain) {
+	if w.pendingFilterCount > 0 {
+		w.pendingFilterCount--
+	}
+	if len(w.pending) == 0 {
+		w.resetPendingOwnerDomainFilter()
+		return
+	}
+	if w.pendingFilterSaturated {
+		return
+	}
+	idx := pendingOwnerDomainBucket(owner, domain)
+	if w.pendingOwnerDomainFilter[idx] > 0 {
+		w.pendingOwnerDomainFilter[idx]--
+	}
+}
+
+func (w *accountKVLatestBatch) resetPendingOwnerDomainFilter() {
+	clear(w.pendingOwnerDomainFilter[:])
+	w.pendingFilterCount = 0
+	w.pendingFilterSaturated = false
+}
+
+func (w *accountKVLatestBatch) mayHavePendingKV(owner tcommon.Address, domain kvdomains.KVDomain) bool {
+	if w == nil || len(w.pending) == 0 {
+		return false
+	}
+	if w.pendingFilterSaturated || w.pendingFilterCount != len(w.pending) {
+		return true
+	}
+	return w.pendingOwnerDomainFilter[pendingOwnerDomainBucket(owner.AccountID(), domain)] != 0
 }
 
 func (w *accountKVLatestBatch) pendingDomainCount(domain kvdomains.KVDomain) int {
@@ -1266,7 +1331,7 @@ func (w *accountKVLatestBatch) lookupPendingKVGeneration(owner tcommon.Address) 
 }
 
 func (w *accountKVLatestBatch) readLatest(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, logicalKey []byte) ([]byte, bool, error) {
-	if w != nil {
+	if w != nil && w.mayHavePendingKV(owner, domain) {
 		if pending, ok := w.pending[accountKVLatestPendingLookupKey(owner, generation, domain, logicalKey)]; ok {
 			if pending.deleted {
 				return nil, false, nil
@@ -1290,7 +1355,7 @@ func (w *accountKVLatestBatch) readLatestForDecoding(owner tcommon.Address, gene
 // readLatestBorrowed lends an immutable row until immediate decoding or owned
 // commitment capture. Only execution decoding counts pending SLOAD resolutions.
 func (w *accountKVLatestBatch) readLatestBorrowed(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, logicalKey []byte, countStoragePending bool) ([]byte, bool, error) {
-	if w != nil {
+	if w != nil && w.mayHavePendingKV(owner, domain) {
 		if pending, ok := w.pending[accountKVLatestPendingLookupKey(owner, generation, domain, logicalKey)]; ok {
 			if countStoragePending && domain == kvdomains.ContractStorage && w.storagePendingResolved != nil {
 				(*w.storagePendingResolved)++
@@ -1539,6 +1604,7 @@ func (w *accountKVLatestBatch) indexPendingKey(key accountKVLatestPendingMapKey,
 		return
 	}
 	w.adjustPendingDomainCount(key.domain, 1)
+	w.addPendingOwnerDomain(key.owner, key.domain)
 	if !isPendingPrefixIndexedDomain(key.domain) {
 		return
 	}

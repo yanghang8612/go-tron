@@ -49,3 +49,13 @@ func TestNoDuplicateIDsOrNames(t *testing.T) {
 		_ = d
 	}
 }
+
+func TestRegisteredTableParityAllUint16(t *testing.T) {
+	for i := 0; i <= 0xffff; i++ {
+		d := KVDomain(i)
+		_, want := registry[d]
+		if got := IsRegistered(d); got != want {
+			t.Fatalf("IsRegistered(%#04x) = %v, want %v", i, got, want)
+		}
+	}
+}

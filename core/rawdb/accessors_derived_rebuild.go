@@ -2,6 +2,7 @@ package rawdb
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -289,20 +290,22 @@ func CollectTransactionLookupFromBlocksInterruptible(chain TransactionLookupBloc
 	}()
 
 	result := &RebuildTransactionLookupResult{FromBlock: fromBlock, ToBlock: toBlock}
+	var txHashScratch []common.Hash
 	consume := func(blockNum uint64, encoded []byte, ancient bool) error {
 		if interrupted != nil && interrupted() {
 			return ErrTransactionLookupRebuildInterrupted
 		}
-		block, err := types.UnmarshalBlock(encoded)
+		gotNum, gotHash, txHashes, err := types.ExtractBlockWireIdentity(context.Background(), encoded, txHashScratch)
 		if err != nil {
 			return fmt.Errorf("rawdb: block %d decode: %w", blockNum, err)
 		}
-		if block.Number() != blockNum {
-			return fmt.Errorf("rawdb: block row %d contains block number %d", blockNum, block.Number())
+		txHashScratch = txHashes[:0]
+		if gotNum != blockNum {
+			return fmt.Errorf("rawdb: block row %d contains block number %d", blockNum, gotNum)
 		}
 		result.BlocksScanned++
 		if blockNum == toBlock {
-			result.ToBlockHash = block.Hash()
+			result.ToBlockHash = gotHash
 		}
 		if ancient {
 			result.AncientBlocksScanned++
@@ -312,11 +315,7 @@ func CollectTransactionLookupFromBlocksInterruptible(chain TransactionLookupBloc
 		if chain.HasAncientTransactionIndex(blockNum) {
 			return nil
 		}
-		for _, tx := range block.Transactions() {
-			if tx == nil {
-				continue
-			}
-			txHash := tx.Hash()
+		for _, txHash := range txHashes {
 			if err := collector.PutTransactionIndex(txHash[:], blockNum); err != nil {
 				return err
 			}
@@ -814,39 +813,76 @@ func RebuildSectionBloomsFromTransactionInfos(chain *ChainDB, sectionReader ethd
 	return result, nil
 }
 
-// ValidateTransactionInfosForBlock verifies that per-block TransactionInfo rows
-// describe the canonical transaction list before derived log indexes trust them.
-func ValidateTransactionInfosForBlock(blockNum uint64, txs []*types.Transaction, infos []*corepb.TransactionInfo, context string) error {
+func validateTransactionInfosHeader(blockNum uint64, txCount int, infos []*corepb.TransactionInfo, context string) (bool, error) {
 	// java-tron's genesis allocation transactions materialize the initial state,
 	// but they are not executed as ordinary block transactions and therefore do
 	// not have TransactionInfo receipts. Preserve those transactions in the
 	// canonical/cold body while accepting the intentionally empty receipt row.
 	if blockNum == 0 && len(infos) == 0 {
+		return true, nil
+	}
+	if len(infos) != txCount {
+		return false, fmt.Errorf("%w for block %d during %s: have %d entries for %d transactions", ErrIncompleteTransactionInfoCoverage, blockNum, context, len(infos), txCount)
+	}
+	return false, nil
+}
+
+func validateTransactionInfoEntryPrefix(blockNum uint64, txIndex int, info *corepb.TransactionInfo, context string) error {
+	if info == nil {
+		return fmt.Errorf("rawdb: nil transaction info at block %d index %d during %s", blockNum, txIndex, context)
+	}
+	if info.BlockNumber != 0 && info.BlockNumber != int64(blockNum) {
+		return fmt.Errorf("rawdb: transaction info block number %d at block %d index %d during %s", info.BlockNumber, blockNum, txIndex, context)
+	}
+	return nil
+}
+
+func validateTransactionInfoEntryHash(blockNum uint64, txIndex int, info *corepb.TransactionInfo, txHash common.Hash, context string) error {
+	if len(info.Id) == 0 {
 		return nil
 	}
-	if len(infos) != len(txs) {
-		return fmt.Errorf("%w for block %d during %s: have %d entries for %d transactions", ErrIncompleteTransactionInfoCoverage, blockNum, context, len(infos), len(txs))
+	if len(info.Id) != common.HashLength {
+		return fmt.Errorf("rawdb: transaction info id length %d at block %d index %d during %s", len(info.Id), blockNum, txIndex, context)
+	}
+	if !bytes.Equal(info.Id, txHash[:]) {
+		return fmt.Errorf("rawdb: transaction info id %x does not match canonical tx %x at block %d index %d during %s", info.Id, txHash[:], blockNum, txIndex, context)
+	}
+	return nil
+}
+
+// ValidateTransactionInfosForBlock verifies that per-block TransactionInfo rows
+// describe the canonical transaction list before derived log indexes trust them.
+func ValidateTransactionInfosForBlock(blockNum uint64, txs []*types.Transaction, infos []*corepb.TransactionInfo, context string) error {
+	if done, err := validateTransactionInfosHeader(blockNum, len(txs), infos, context); done || err != nil {
+		return err
 	}
 	for txIndex, info := range infos {
-		if info == nil {
-			return fmt.Errorf("rawdb: nil transaction info at block %d index %d during %s", blockNum, txIndex, context)
-		}
-		if info.BlockNumber != 0 && info.BlockNumber != int64(blockNum) {
-			return fmt.Errorf("rawdb: transaction info block number %d at block %d index %d during %s", info.BlockNumber, blockNum, txIndex, context)
+		if err := validateTransactionInfoEntryPrefix(blockNum, txIndex, info, context); err != nil {
+			return err
 		}
 		tx := txs[txIndex]
 		if tx == nil {
 			return fmt.Errorf("rawdb: nil canonical transaction at block %d index %d during %s", blockNum, txIndex, context)
 		}
-		if len(info.Id) == 0 {
-			continue
+		if err := validateTransactionInfoEntryHash(blockNum, txIndex, info, tx.Hash(), context); err != nil {
+			return err
 		}
-		if len(info.Id) != common.HashLength {
-			return fmt.Errorf("rawdb: transaction info id length %d at block %d index %d during %s", len(info.Id), blockNum, txIndex, context)
+	}
+	return nil
+}
+
+// ValidateTransactionInfosForHashes verifies that per-block TransactionInfo rows
+// describe the canonical transaction hashes before derived log indexes trust them.
+func ValidateTransactionInfosForHashes(blockNum uint64, txHashes []common.Hash, infos []*corepb.TransactionInfo, context string) error {
+	if done, err := validateTransactionInfosHeader(blockNum, len(txHashes), infos, context); done || err != nil {
+		return err
+	}
+	for txIndex, info := range infos {
+		if err := validateTransactionInfoEntryPrefix(blockNum, txIndex, info, context); err != nil {
+			return err
 		}
-		txHash := tx.Hash()
-		if !bytes.Equal(info.Id, txHash[:]) {
-			return fmt.Errorf("rawdb: transaction info id %x does not match canonical tx %x at block %d index %d during %s", info.Id, txHash[:], blockNum, txIndex, context)
+		if err := validateTransactionInfoEntryHash(blockNum, txIndex, info, txHashes[txIndex], context); err != nil {
+			return err
 		}
 	}
 	return nil

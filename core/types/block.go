@@ -108,7 +108,11 @@ func verifyBlockDecodeReserveLayout() bool {
 		return false
 	}
 	headerFields := (&corepb.BlockHeader{}).ProtoReflect().Descriptor().Fields()
-	return headerFields.Len() == 3 && protoFieldShape(headerFields, 1, protoreflect.MessageKind, false)
+	if headerFields.Len() != 3 || !protoFieldShape(headerFields, 1, protoreflect.MessageKind, false) {
+		return false
+	}
+	headerRawFields := (&corepb.BlockHeaderRaw{}).ProtoReflect().Descriptor().Fields()
+	return protoFieldShape(headerRawFields, 7, protoreflect.Int64Kind, false)
 }
 
 func protoFieldShape(fields protoreflect.FieldDescriptors, number protoreflect.FieldNumber, kind protoreflect.Kind, list bool) bool {

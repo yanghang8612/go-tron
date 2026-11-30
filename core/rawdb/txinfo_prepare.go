@@ -3,6 +3,7 @@ package rawdb
 import (
 	"fmt"
 
+	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/proto"
@@ -14,13 +15,28 @@ import (
 // data and body remain immutable. Typed transaction hashes validate coverage,
 // while the codec independently uses body wire hashes to decide ID stripping.
 func PrepareAncientV2TransactionInfos(number uint64, txs []*types.Transaction, data, body []byte, externalize bool) ([]byte, error) {
+	return prepareAncientV2TransactionInfosWithValidator(number, len(txs), data, body, externalize, func(infos []*corepb.TransactionInfo) error {
+		return ValidateTransactionInfosForBlock(number, txs, infos, "chain freezer append")
+	})
+}
+
+// PrepareAncientV2TransactionInfosForHashes performs the strict direct-freezer
+// coverage checks using precomputed canonical transaction hashes before applying
+// the ordinary Ancient V2 receipt codec.
+func PrepareAncientV2TransactionInfosForHashes(number uint64, txHashes []common.Hash, data, body []byte, externalize bool) ([]byte, error) {
+	return prepareAncientV2TransactionInfosWithValidator(number, len(txHashes), data, body, externalize, func(infos []*corepb.TransactionInfo) error {
+		return ValidateTransactionInfosForHashes(number, txHashes, infos, "chain freezer append")
+	})
+}
+
+func prepareAncientV2TransactionInfosWithValidator(number uint64, txCount int, data, body []byte, externalize bool, validate func([]*corepb.TransactionInfo) error) ([]byte, error) {
 	if len(data) == 0 {
 		if number == 0 {
-			if err := ValidateTransactionInfosForBlock(number, txs, nil, "chain freezer append"); err != nil {
+			if err := validate(nil); err != nil {
 				return nil, err
 			}
-		} else if len(txs) != 0 {
-			return nil, fmt.Errorf("freezer: missing transaction info coverage for block %d with %d transactions", number, len(txs))
+		} else if txCount != 0 {
+			return nil, fmt.Errorf("freezer: missing transaction info coverage for block %d with %d transactions", number, txCount)
 		}
 		// Preserve the codec's existing empty-row behavior, including the
 		// externalizer's error for an empty non-genesis row.
@@ -36,7 +52,7 @@ func PrepareAncientV2TransactionInfos(number uint64, txs []*types.Transaction, d
 	if ret.BlockNumber != 0 && ret.BlockNumber != int64(number) {
 		return nil, fmt.Errorf("freezer: tx infos row %d contains block number %d", number, ret.BlockNumber)
 	}
-	if err := ValidateTransactionInfosForBlock(number, txs, ret.Transactioninfo, "chain freezer append"); err != nil {
+	if err := validate(ret.Transactioninfo); err != nil {
 		return nil, err
 	}
 	if !externalize {

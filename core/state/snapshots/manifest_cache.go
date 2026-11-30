@@ -124,6 +124,13 @@ func loadProductionManifestReadOnly(dir string) (*Manifest, error) {
 	return loadManifestFileMode(dir, true, true, nil)
 }
 
+// LoadProductionManifestReadOnly returns the cached immutable Manifest for a
+// read-only inspection caller without cloning Segments. Callers MUST NOT mutate
+// the returned Manifest or any of its slices.
+func LoadProductionManifestReadOnly(dir string) (*Manifest, error) {
+	return loadProductionManifestReadOnly(dir)
+}
+
 func loadManifestFileMode(dir string, production, readOnly bool, evidence *manifestProgressEvidence) (*Manifest, error) {
 	budget, err := manifestCacheConfiguredBudget()
 	if err != nil {

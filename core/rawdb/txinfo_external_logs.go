@@ -2,6 +2,7 @@ package rawdb
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"hash/crc32"
 	"math"
 
+	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/proto"
@@ -133,25 +135,49 @@ func hydrateExternalTransactionInfoLogsWithBlock(db *ChainDB, blockNum uint64, i
 	if db == nil || db.eventLog == nil {
 		return fmt.Errorf("rawdb: transaction receipts for block %d require cold event-log coverage", blockNum)
 	}
-	ok := block != nil
-	var err error
 	if block == nil {
-		block, ok, err = ReadBlockStrict(db, blockNum)
-	}
-	if err != nil {
-		return fmt.Errorf("rawdb: read block %d for external transaction logs: %w", blockNum, err)
-	}
-	if !ok || block == nil {
-		return fmt.Errorf("rawdb: block %d missing for external transaction logs", blockNum)
+		return hydrateExternalTransactionInfoLogsForIdentity(db, blockNum, infos, expected, false, common.Hash{}, nil)
 	}
 	txs := block.Transactions()
 	if err := ValidateTransactionInfosForBlock(blockNum, txs, infos, "external transaction logs"); err != nil {
 		return err
 	}
+	txHashes := make([]common.Hash, len(txs))
+	for i, tx := range txs {
+		if tx != nil {
+			txHashes[i] = tx.Hash()
+		}
+	}
+	return hydrateExternalTransactionInfoLogsForIdentity(db, blockNum, infos, expected, true, block.Hash(), txHashes)
+}
+
+func hydrateExternalTransactionInfoLogsForIdentity(db *ChainDB, blockNum uint64, infos []*corepb.TransactionInfo, expected uint64, hasIdentity bool, blockHash common.Hash, txHashes []common.Hash) error {
+	if db == nil || db.eventLog == nil {
+		return fmt.Errorf("rawdb: transaction receipts for block %d require cold event-log coverage", blockNum)
+	}
+	if !hasIdentity {
+		data, ok, err := ReadBlockRawStrict(db, blockNum)
+		if err != nil {
+			return fmt.Errorf("rawdb: read block %d for external transaction logs: %w", blockNum, err)
+		}
+		if !ok {
+			return fmt.Errorf("rawdb: block %d missing for external transaction logs", blockNum)
+		}
+		var gotNum uint64
+		gotNum, blockHash, txHashes, err = types.ExtractBlockWireIdentity(context.Background(), data, nil)
+		if err != nil {
+			return fmt.Errorf("rawdb: read block %d for external transaction logs: %w", blockNum, err)
+		}
+		if gotNum != blockNum {
+			return fmt.Errorf("rawdb: block row %d contains block number %d", blockNum, gotNum)
+		}
+	}
+	if err := ValidateTransactionInfosForHashes(blockNum, txHashes, infos, "external transaction logs"); err != nil {
+		return err
+	}
 	for _, info := range infos {
 		info.Log = nil
 	}
-	blockHash := block.Hash()
 	var seen uint64
 	appendLog := func(row EventLog) (bool, error) {
 		if err := validateCoveredEventLogRow(blockNum, blockNum, row); err != nil {
@@ -163,10 +189,10 @@ func hydrateExternalTransactionInfoLogsWithBlock(db *ChainDB, blockNum uint64, i
 		if row.BlockHash != blockHash {
 			return false, fmt.Errorf("rawdb: external log block hash %x for block %d does not match %x", row.BlockHash, blockNum, blockHash)
 		}
-		if row.TxIndex >= uint64(len(txs)) || txs[row.TxIndex] == nil {
+		if row.TxIndex >= uint64(len(txHashes)) {
 			return false, fmt.Errorf("rawdb: external log transaction index %d outside block %d", row.TxIndex, blockNum)
 		}
-		wantTxHash := txs[row.TxIndex].Hash()
+		wantTxHash := txHashes[row.TxIndex]
 		if row.TxHash != wantTxHash {
 			return false, fmt.Errorf("rawdb: external log transaction hash %x does not match block %d index %d hash %x", row.TxHash, blockNum, row.TxIndex, wantTxHash)
 		}

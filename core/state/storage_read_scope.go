@@ -59,14 +59,16 @@ func (s *StateDB) readCanonicalAccountKVLatest(owner tcommon.Address, generation
 		return nil, false, fmt.Errorf("state: canonical storage reader changed within block")
 	}
 	w := reader.writer
-	if pending, ok := w.pending[accountKVLatestPendingLookupKey(owner, generation, domain, key)]; ok {
-		if countStoragePending && domain == kvdomains.ContractStorage && w.storagePendingResolved != nil {
-			(*w.storagePendingResolved)++
+	if w.mayHavePendingKV(owner, domain) {
+		if pending, ok := w.pending[accountKVLatestPendingLookupKey(owner, generation, domain, key)]; ok {
+			if countStoragePending && domain == kvdomains.ContractStorage && w.storagePendingResolved != nil {
+				(*w.storagePendingResolved)++
+			}
+			if pending.deleted {
+				return nil, false, nil
+			}
+			return pending.value, true, nil
 		}
-		if pending.deleted {
-			return nil, false, nil
-		}
-		return pending.value, true, nil
 	}
 	return rawdb.ReadStateKVLatestNoCopy(s.storageReadScope, owner, generation, domain, key)
 }
