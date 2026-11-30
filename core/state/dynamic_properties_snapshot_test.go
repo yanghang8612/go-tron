@@ -19,6 +19,8 @@ func TestDynamicPropertiesCopyFieldPolicy(t *testing.T) {
 		"stringDirty":           "deep-copy",
 		"latestBlockHeaderHash": "copy",
 		"hashDirty":             "copy",
+		"slotVals":              "copy",
+		"slotSynced":            "copy",
 		"transactionAccess":     "reset-recorder",
 		"journal":               "reset-history",
 		"snapshots":             "reset-history",

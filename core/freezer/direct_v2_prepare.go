@@ -4,11 +4,29 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"sync"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	coretypes "github.com/tronprotocol/go-tron/core/types"
 )
+
+const maxPooledDirectV2TxHashes = 4096
+
+var directV2TxHashScratchPool = sync.Pool{
+	New: func() any {
+		s := make([]tcommon.Hash, 0, 256)
+		return &s
+	},
+}
+
+func putDirectV2TxHashScratch(ptr *[]tcommon.Hash, s []tcommon.Hash) {
+	if cap(s) > maxPooledDirectV2TxHashes {
+		return
+	}
+	*ptr = s[:0]
+	directV2TxHashScratchPool.Put(ptr)
+}
 
 func directV2PreparationWorkers() int {
 	return max(1, min(4, runtime.GOMAXPROCS(0)/2))
@@ -35,17 +53,28 @@ func directV2Transform(ctx context.Context, start uint64, hashes []tcommon.Hash,
 		}
 		switch kind {
 		case rawdbAncientBlocks:
-			block, err := decodeDirectV2BlockBorrowed(number, data)
+			gotNum, blockHash, err := coretypes.ExtractBlockWireHeader(ctx, data)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("freezer: decode block %d: %w", number, err)
 			}
-			hashes[number-start] = block.Hash()
+			if gotNum != number {
+				return nil, fmt.Errorf("freezer: block row %d contains block number %d", number, gotNum)
+			}
+			hashes[number-start] = blockHash
 		case rawdbAncientTxInfos:
-			block, err := decodeDirectV2BlockBorrowed(number, body)
+			scratchPtr := directV2TxHashScratchPool.Get().(*[]tcommon.Hash)
+			gotNum, _, txHashes, err := coretypes.ExtractBlockWireIdentity(ctx, body, (*scratchPtr)[:0])
 			if err != nil {
-				return nil, err
+				putDirectV2TxHashScratch(scratchPtr, *scratchPtr)
+				return nil, fmt.Errorf("freezer: decode block %d: %w", number, err)
 			}
-			return rawdb.PrepareAncientV2TransactionInfos(number, block.Transactions(), data, body, externalize)
+			if gotNum != number {
+				putDirectV2TxHashScratch(scratchPtr, txHashes)
+				return nil, fmt.Errorf("freezer: block row %d contains block number %d", number, gotNum)
+			}
+			prepared, prepErr := rawdb.PrepareAncientV2TransactionInfosForHashes(number, txHashes, data, body, externalize)
+			putDirectV2TxHashScratch(scratchPtr, txHashes)
+			return prepared, prepErr
 		case rawdbAncientStateRoots:
 			if err := validateFreezerStateRootRaw(number, data); err != nil {
 				return nil, err

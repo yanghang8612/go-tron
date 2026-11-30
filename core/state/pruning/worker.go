@@ -907,7 +907,7 @@ func (w Worker) newSnapshotStateDomainChangeCoverageGateForPrune(ctx context.Con
 	if (w.Policy.Mode != ModeSnap && w.Policy.Mode != ModeArchive) || w.SnapshotDir == "" {
 		return gate, nil
 	}
-	manifest, err := snapshots.LoadProductionManifest(w.SnapshotDir)
+	manifest, err := snapshots.LoadProductionManifestReadOnly(w.SnapshotDir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return gate, nil
@@ -917,17 +917,19 @@ func (w Worker) newSnapshotStateDomainChangeCoverageGateForPrune(ctx context.Con
 	gate.manifest = manifest
 	companions := snapshots.NewHistoryCompanionView(manifest)
 	gate.companions = companions
-	refs := make([]snapshots.SegmentRef, 0, len(manifest.Segments))
+	var matching int
+	for _, ref := range manifest.Segments {
+		if ref.NormalizedDataset() == snapshots.SegmentDatasetStateDomainChange && ref.Kind == snapshots.SegmentHistory {
+			matching++
+		}
+	}
+	activeRecords := make(map[snapshotHistoryVerificationRecord]struct{}, matching)
+	var activeBytes uint64
+	gate.segments = make([]snapshotStateDomainCoverageSegment, 0, matching)
 	for _, ref := range manifest.Segments {
 		if ref.NormalizedDataset() != snapshots.SegmentDatasetStateDomainChange || ref.Kind != snapshots.SegmentHistory {
 			continue
 		}
-		refs = append(refs, ref)
-	}
-	activeRecords := make(map[snapshotHistoryVerificationRecord]struct{}, len(refs))
-	var activeBytes uint64
-	gate.segments = make([]snapshotStateDomainCoverageSegment, 0, len(refs))
-	for _, ref := range refs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}

@@ -242,6 +242,8 @@ type DynamicProperties struct {
 	stringDirty           map[string]struct{}
 	latestBlockHeaderHash common.Hash
 	hashDirty             bool
+	slotVals              [dpIntSlotCount]int64
+	slotSynced            bool
 
 	// transactionAccess is installed only while the canonical executor records
 	// one transaction's logical read/write set. Copies intentionally omit it.
@@ -320,6 +322,7 @@ func NewDynamicProperties() *DynamicProperties {
 	for k, v := range defaultStringProps {
 		dp.stringProps[k] = v
 	}
+	dp.rebuildIntSlots()
 	return dp
 }
 
@@ -336,6 +339,8 @@ func (dp *DynamicProperties) Copy() *DynamicProperties {
 		stringDirty:           cloneNonEmptyMap(dp.stringDirty),
 		latestBlockHeaderHash: dp.latestBlockHeaderHash,
 		hashDirty:             dp.hashDirty,
+		slotVals:              dp.slotVals,
+		slotSynced:            dp.slotSynced,
 	}
 	return out
 }
@@ -360,6 +365,8 @@ func (dp *DynamicProperties) CopyInto(dst *DynamicProperties) *DynamicProperties
 	dst.stringDirty = copyDynamicPropertyMapInto(dst.stringDirty, dp.stringDirty)
 	dst.latestBlockHeaderHash = dp.latestBlockHeaderHash
 	dst.hashDirty = dp.hashDirty
+	dst.slotVals = dp.slotVals
+	dst.slotSynced = dp.slotSynced
 	dst.transactionAccess = nil
 	dst.lazyLoader = nil
 	clear(dst.journal[:cap(dst.journal)])
@@ -591,7 +598,9 @@ func (dp *DynamicProperties) loadRootedKeysStrict(sysKV *StateDB, keyNames []str
 		if len(v) != 8 {
 			return fmt.Errorf("dynamic property %q has length %d, want 8", k, len(v))
 		}
-		dp.props[k] = int64(binary.BigEndian.Uint64(v))
+		val := int64(binary.BigEndian.Uint64(v))
+		dp.props[k] = val
+		dp.syncIntSlot(k, val)
 	}
 	return nil
 }
@@ -632,7 +641,9 @@ func (dp *DynamicProperties) ensureLazyInt(key string) {
 		if dp.props == nil {
 			dp.props = make(map[string]int64)
 		}
-		dp.props[key] = int64(binary.BigEndian.Uint64(val))
+		parsed := int64(binary.BigEndian.Uint64(val))
+		dp.props[key] = parsed
+		dp.syncIntSlot(key, parsed)
 	}
 }
 
@@ -722,7 +733,9 @@ func loadDynamicPropertiesFromDerivedStore(store derivedDynamicPropertyReader, s
 			continue
 		}
 		if v, ok := vals[k]; ok && len(v) == 8 {
-			dp.props[k] = int64(binary.BigEndian.Uint64(v))
+			val := int64(binary.BigEndian.Uint64(v))
+			dp.props[k] = val
+			dp.syncIntSlot(k, val)
 		}
 	}
 	for k := range defaultStringProps {
@@ -743,7 +756,9 @@ func loadDynamicPropertiesFromDerivedStore(store derivedDynamicPropertyReader, s
 func applyLoadedDPValue(dp *DynamicProperties, name string, value []byte) {
 	if _, ok := defaultProps[name]; ok {
 		if len(value) == 8 {
-			dp.props[name] = int64(binary.BigEndian.Uint64(value))
+			val := int64(binary.BigEndian.Uint64(value))
+			dp.props[name] = val
+			dp.syncIntSlot(name, val)
 		}
 		return
 	}
@@ -763,7 +778,9 @@ func applyLoadedDPValueStrict(dp *DynamicProperties, name string, value []byte) 
 		if len(value) != 8 {
 			return fmt.Errorf("dynamic property %q has length %d, want 8", name, len(value))
 		}
-		dp.props[name] = int64(binary.BigEndian.Uint64(value))
+		val := int64(binary.BigEndian.Uint64(value))
+		dp.props[name] = val
+		dp.syncIntSlot(name, val)
 		return nil
 	}
 	if _, ok := defaultStringProps[name]; ok {
@@ -871,6 +888,7 @@ func (dp *DynamicProperties) Set(key string, value int64) {
 		dp.dirty = make(map[string]struct{})
 	}
 	dp.props[key] = value
+	dp.syncIntSlot(key, value)
 	dp.dirty[key] = struct{}{}
 	dp.recordDynamicAccess(TransactionAccessDynamicInt, key, TransactionAccessWrite)
 }
@@ -901,18 +919,18 @@ func (dp *DynamicProperties) StringKeys() []string {
 // --- Typed getters ---
 
 func (dp *DynamicProperties) MaintenanceTimeInterval() int64 {
-	return dp.readInt("maintenance_time_interval")
+	return dp.readIntSlot(dpSlotMaintenanceTimeInterval, "maintenance_time_interval")
 }
 
 func (dp *DynamicProperties) NextMaintenanceTime() int64 {
-	return dp.readInt("next_maintenance_time")
+	return dp.readIntSlot(dpSlotNextMaintenanceTime, "next_maintenance_time")
 }
 
 // StateFlag is 1 iff the most recently applied block triggered a maintenance
 // pass; the next block reads it to know whether to add MAINTENANCE_SKIP_SLOTS
 // when computing slot offsets (mirrors java-tron `lastHeadBlockIsMaintenance`).
 func (dp *DynamicProperties) StateFlag() int64 {
-	return dp.readInt("state_flag")
+	return dp.readIntSlot(dpSlotStateFlag, "state_flag")
 }
 
 func (dp *DynamicProperties) SetStateFlag(v int64) {
@@ -920,39 +938,39 @@ func (dp *DynamicProperties) SetStateFlag(v int64) {
 }
 
 func (dp *DynamicProperties) LatestBlockHeaderNumber() int64 {
-	return dp.readInt("latest_block_header_number")
+	return dp.readIntSlot(dpSlotLatestBlockHeaderNumber, "latest_block_header_number")
 }
 
 func (dp *DynamicProperties) LatestBlockHeaderTimestamp() int64 {
-	return dp.readInt("latest_block_header_timestamp")
+	return dp.readIntSlot(dpSlotLatestBlockHeaderTimestamp, "latest_block_header_timestamp")
 }
 
 func (dp *DynamicProperties) LatestSolidifiedBlockNum() int64 {
-	return dp.readInt("latest_solidified_block_num")
+	return dp.readIntSlot(dpSlotLatestSolidifiedBlockNum, "latest_solidified_block_num")
 }
 
 func (dp *DynamicProperties) WitnessPayPerBlock() int64 {
-	return dp.readInt("witness_pay_per_block")
+	return dp.readIntSlot(dpSlotWitnessPayPerBlock, "witness_pay_per_block")
 }
 
 func (dp *DynamicProperties) WitnessStandbyAllowance() int64 {
-	return dp.readInt("witness_standby_allowance")
+	return dp.readIntSlot(dpSlotWitnessStandbyAllowance, "witness_standby_allowance")
 }
 
 func (dp *DynamicProperties) TransactionFee() int64 {
-	return dp.readInt("transaction_fee")
+	return dp.readIntSlot(dpSlotTransactionFee, "transaction_fee")
 }
 
 func (dp *DynamicProperties) EnergyFee() int64 {
-	return dp.readInt("energy_fee")
+	return dp.readIntSlot(dpSlotEnergyFee, "energy_fee")
 }
 
 func (dp *DynamicProperties) CreateAccountFee() int64 {
-	return dp.readInt("create_account_fee")
+	return dp.readIntSlot(dpSlotCreateAccountFee, "create_account_fee")
 }
 
 func (dp *DynamicProperties) CreateNewAccountFeeInSystemContract() int64 {
-	return dp.readInt("create_new_account_fee_in_system_contract")
+	return dp.readIntSlot(dpSlotCreateNewAccountFeeInSystemContract, "create_new_account_fee_in_system_contract")
 }
 
 // CreateNewAccountBandwidthRate is the bytes-per-bandwidth-credit ratio used
@@ -960,30 +978,32 @@ func (dp *DynamicProperties) CreateNewAccountFeeInSystemContract() int64 {
 // account (TransferContract / TransferAssetContract / AccountCreateContract).
 // Default 1; mirrors java-tron `getCreateNewAccountBandwidthRate`.
 func (dp *DynamicProperties) CreateNewAccountBandwidthRate() int64 {
-	return dp.readInt("create_new_account_bandwidth_rate")
+	return dp.readIntSlot(dpSlotCreateNewAccountBandwidthRate, "create_new_account_bandwidth_rate")
 }
 
 func (dp *DynamicProperties) TotalEnergyCurrentLimit() int64 {
-	return dp.readInt("total_energy_current_limit")
+	return dp.readIntSlot(dpSlotTotalEnergyCurrentLimit, "total_energy_current_limit")
 }
 func (dp *DynamicProperties) SetTotalEnergyCurrentLimit(v int64) {
 	dp.Set("total_energy_current_limit", v)
 }
 
-func (dp *DynamicProperties) BlockEnergyUsage() int64 { return dp.readInt("block_energy_usage") }
+func (dp *DynamicProperties) BlockEnergyUsage() int64 {
+	return dp.readIntSlot(dpSlotBlockEnergyUsage, "block_energy_usage")
+}
 func (dp *DynamicProperties) SetBlockEnergyUsage(v int64) {
 	dp.Set("block_energy_usage", v)
 }
 
 func (dp *DynamicProperties) TotalEnergyAverageTime() int64 {
-	return dp.readInt("total_energy_average_time")
+	return dp.readIntSlot(dpSlotTotalEnergyAverageTime, "total_energy_average_time")
 }
 func (dp *DynamicProperties) SetTotalEnergyAverageTime(v int64) {
 	dp.Set("total_energy_average_time", v)
 }
 
 func (dp *DynamicProperties) TotalNetLimit() int64 {
-	return dp.readInt("total_net_limit")
+	return dp.readIntSlot(dpSlotTotalNetLimit, "total_net_limit")
 }
 
 // --- Resource weight counters ---
@@ -991,18 +1011,22 @@ func (dp *DynamicProperties) TotalNetLimit() int64 {
 // DynamicPropertiesStore. Unit is TRX (not SUN); actuators convert
 // frozen SUN amounts via `amount / TRX_PRECISION` before calling Add*.
 
-func (dp *DynamicProperties) TotalNetWeight() int64 { return dp.readInt("total_net_weight") }
+func (dp *DynamicProperties) TotalNetWeight() int64 {
+	return dp.readIntSlot(dpSlotTotalNetWeight, "total_net_weight")
+}
 func (dp *DynamicProperties) SetTotalNetWeight(v int64) {
 	dp.Set("total_net_weight", v)
 }
 
-func (dp *DynamicProperties) TotalEnergyWeight() int64 { return dp.readInt("total_energy_weight") }
+func (dp *DynamicProperties) TotalEnergyWeight() int64 {
+	return dp.readIntSlot(dpSlotTotalEnergyWeight, "total_energy_weight")
+}
 func (dp *DynamicProperties) SetTotalEnergyWeight(v int64) {
 	dp.Set("total_energy_weight", v)
 }
 
 func (dp *DynamicProperties) TotalTronPowerWeight() int64 {
-	return dp.readInt("total_tron_power_weight")
+	return dp.readIntSlot(dpSlotTotalTronPowerWeight, "total_tron_power_weight")
 }
 func (dp *DynamicProperties) SetTotalTronPowerWeight(v int64) {
 	dp.Set("total_tron_power_weight", v)
@@ -1048,7 +1072,7 @@ func (dp *DynamicProperties) AddTotalTronPowerWeight(delta int64) {
 }
 
 func (dp *DynamicProperties) UnfreezeDelayDays() int64 {
-	return dp.readInt("unfreeze_delay_days")
+	return dp.readIntSlot(dpSlotUnfreezeDelayDays, "unfreeze_delay_days")
 }
 func (dp *DynamicProperties) SetUnfreezeDelayDays(days int64) {
 	dp.Set("unfreeze_delay_days", days)
@@ -1071,11 +1095,11 @@ func (dp *DynamicProperties) SupportCancelAllUnfreezeV2() bool {
 }
 
 func (dp *DynamicProperties) MaxCpuTimeOfOneTx() int64 {
-	return dp.readInt("max_cpu_time_of_one_tx")
+	return dp.readIntSlot(dpSlotMaxCpuTimeOfOneTx, "max_cpu_time_of_one_tx")
 }
 
 func (dp *DynamicProperties) AllowNewResourceModel() bool {
-	return dp.readInt("allow_new_resource_model") != 0
+	return dp.readBoolSlot(dpSlotAllowNewResourceModel, "allow_new_resource_model")
 }
 func (dp *DynamicProperties) SetAllowNewResourceModel(v bool) {
 	if v {
@@ -1086,7 +1110,7 @@ func (dp *DynamicProperties) SetAllowNewResourceModel(v bool) {
 }
 
 func (dp *DynamicProperties) AllowSameTokenName() bool {
-	return dp.readInt("allow_same_token_name") != 0
+	return dp.readBoolSlot(dpSlotAllowSameTokenName, "allow_same_token_name")
 }
 func (dp *DynamicProperties) SetAllowSameTokenName(v bool) {
 	if v {
@@ -1097,7 +1121,7 @@ func (dp *DynamicProperties) SetAllowSameTokenName(v bool) {
 }
 
 func (dp *DynamicProperties) AllowDelegateResource() bool {
-	return dp.readInt("allow_delegate_resource") != 0
+	return dp.readBoolSlot(dpSlotAllowDelegateResource, "allow_delegate_resource")
 }
 func (dp *DynamicProperties) SetAllowDelegateResource(v bool) {
 	if v {
@@ -1108,7 +1132,7 @@ func (dp *DynamicProperties) SetAllowDelegateResource(v bool) {
 }
 
 func (dp *DynamicProperties) AllowAdaptiveEnergy() bool {
-	return dp.readInt("allow_adaptive_energy") != 0
+	return dp.readBoolSlot(dpSlotAllowAdaptiveEnergy, "allow_adaptive_energy")
 }
 func (dp *DynamicProperties) SetAllowAdaptiveEnergy(v bool) {
 	if v {
@@ -1119,7 +1143,7 @@ func (dp *DynamicProperties) SetAllowAdaptiveEnergy(v bool) {
 }
 
 func (dp *DynamicProperties) AllowMultiSign() bool {
-	return dp.readInt("allow_multi_sign") != 0
+	return dp.readBoolSlot(dpSlotAllowMultiSign, "allow_multi_sign")
 }
 func (dp *DynamicProperties) SetAllowMultiSign(v bool) {
 	if v {
@@ -1130,7 +1154,7 @@ func (dp *DynamicProperties) SetAllowMultiSign(v bool) {
 }
 
 func (dp *DynamicProperties) ChangeDelegation() bool {
-	return dp.readInt("change_delegation") != 0
+	return dp.readBoolSlot(dpSlotChangeDelegation, "change_delegation")
 }
 func (dp *DynamicProperties) SetChangeDelegation(v bool) {
 	if v {
@@ -1141,7 +1165,7 @@ func (dp *DynamicProperties) SetChangeDelegation(v bool) {
 }
 
 func (dp *DynamicProperties) AllowTvmTransferTrc10() bool {
-	return dp.readInt("allow_tvm_transfer_trc10") != 0
+	return dp.readBoolSlot(dpSlotAllowTvmTransferTrc10, "allow_tvm_transfer_trc10")
 }
 func (dp *DynamicProperties) SetAllowTvmTransferTrc10(v bool) {
 	if v {
@@ -1152,7 +1176,7 @@ func (dp *DynamicProperties) SetAllowTvmTransferTrc10(v bool) {
 }
 
 func (dp *DynamicProperties) AllowTvmConstantinople() bool {
-	return dp.readInt("allow_tvm_constantinople") != 0
+	return dp.readBoolSlot(dpSlotAllowTvmConstantinople, "allow_tvm_constantinople")
 }
 func (dp *DynamicProperties) SetAllowTvmConstantinople(v bool) {
 	if v {
@@ -1163,7 +1187,7 @@ func (dp *DynamicProperties) SetAllowTvmConstantinople(v bool) {
 }
 
 func (dp *DynamicProperties) AllowTvmSolidity059() bool {
-	return dp.readInt("allow_tvm_solidity059") != 0
+	return dp.readBoolSlot(dpSlotAllowTvmSolidity059, "allow_tvm_solidity059")
 }
 func (dp *DynamicProperties) SetAllowTvmSolidity059(v bool) {
 	if v {
@@ -1174,7 +1198,7 @@ func (dp *DynamicProperties) SetAllowTvmSolidity059(v bool) {
 }
 
 func (dp *DynamicProperties) AllowTvmIstanbul() bool {
-	return dp.readInt("allow_tvm_istanbul") != 0
+	return dp.readBoolSlot(dpSlotAllowTvmIstanbul, "allow_tvm_istanbul")
 }
 func (dp *DynamicProperties) SetAllowTvmIstanbul(v bool) {
 	if v {
@@ -1185,7 +1209,7 @@ func (dp *DynamicProperties) SetAllowTvmIstanbul(v bool) {
 }
 
 func (dp *DynamicProperties) AllowMarketTransaction() bool {
-	return dp.readInt("allow_market_transaction") != 0
+	return dp.readBoolSlot(dpSlotAllowMarketTransaction, "allow_market_transaction")
 }
 func (dp *DynamicProperties) SetAllowMarketTransaction(v bool) {
 	if v {
@@ -1196,7 +1220,7 @@ func (dp *DynamicProperties) SetAllowMarketTransaction(v bool) {
 }
 
 func (dp *DynamicProperties) AllowTvmFreeze() bool {
-	return dp.readInt("allow_tvm_freeze") != 0
+	return dp.readBoolSlot(dpSlotAllowTvmFreeze, "allow_tvm_freeze")
 }
 func (dp *DynamicProperties) SetAllowTvmFreeze(v bool) {
 	if v {
@@ -1216,7 +1240,7 @@ func (dp *DynamicProperties) SetAllowTvmShieldedToken(v bool) {
 }
 
 func (dp *DynamicProperties) AllowTvmVote() bool {
-	return dp.readInt("allow_tvm_vote") != 0
+	return dp.readBoolSlot(dpSlotAllowTvmVote, "allow_tvm_vote")
 }
 func (dp *DynamicProperties) SetAllowTvmVote(v bool) {
 	if v {
@@ -1227,7 +1251,7 @@ func (dp *DynamicProperties) SetAllowTvmVote(v bool) {
 }
 
 func (dp *DynamicProperties) AllowPbft() bool {
-	return dp.readInt("allow_pbft") != 0
+	return dp.readBoolSlot(dpSlotAllowPbft, "allow_pbft")
 }
 func (dp *DynamicProperties) SetAllowPbft(v bool) {
 	if v {
@@ -1246,7 +1270,7 @@ func (dp *DynamicProperties) AllowStakingV2() bool     { return dp.AllowNewResou
 func (dp *DynamicProperties) SetAllowStakingV2(v bool) { dp.SetAllowNewResourceModel(v) }
 
 func (dp *DynamicProperties) AllowTvmLondon() bool {
-	return dp.readInt("allow_tvm_london") != 0
+	return dp.readBoolSlot(dpSlotAllowTvmLondon, "allow_tvm_london")
 }
 func (dp *DynamicProperties) SetAllowTvmLondon(v bool) {
 	if v {
@@ -1257,7 +1281,7 @@ func (dp *DynamicProperties) SetAllowTvmLondon(v bool) {
 }
 
 func (dp *DynamicProperties) AllowTvmCompatibleEvm() bool {
-	return dp.readInt("allow_tvm_compatible_evm") != 0
+	return dp.readBoolSlot(dpSlotAllowTvmCompatibleEvm, "allow_tvm_compatible_evm")
 }
 func (dp *DynamicProperties) SetAllowTvmCompatibleEvm(v bool) {
 	if v {
@@ -1268,7 +1292,7 @@ func (dp *DynamicProperties) SetAllowTvmCompatibleEvm(v bool) {
 }
 
 func (dp *DynamicProperties) AllowDynamicEnergy() bool {
-	return dp.readInt("allow_dynamic_energy") != 0
+	return dp.readBoolSlot(dpSlotAllowDynamicEnergy, "allow_dynamic_energy")
 }
 func (dp *DynamicProperties) SetAllowDynamicEnergy(v bool) {
 	if v {
@@ -1279,7 +1303,7 @@ func (dp *DynamicProperties) SetAllowDynamicEnergy(v bool) {
 }
 
 func (dp *DynamicProperties) AllowTvmBlob() bool {
-	return dp.readInt("allow_tvm_blob") != 0
+	return dp.readBoolSlot(dpSlotAllowTvmBlob, "allow_tvm_blob")
 }
 func (dp *DynamicProperties) SetAllowTvmBlob(v bool) {
 	if v {
@@ -1290,7 +1314,7 @@ func (dp *DynamicProperties) SetAllowTvmBlob(v bool) {
 }
 
 func (dp *DynamicProperties) AllowTvmCancun() bool {
-	return dp.readInt("allow_tvm_cancun") != 0
+	return dp.readBoolSlot(dpSlotAllowTvmCancun, "allow_tvm_cancun")
 }
 func (dp *DynamicProperties) SetAllowTvmCancun(v bool) {
 	if v {
@@ -1301,7 +1325,7 @@ func (dp *DynamicProperties) SetAllowTvmCancun(v bool) {
 }
 
 func (dp *DynamicProperties) AllowEnergyAdjustment() bool {
-	return dp.readInt("allow_energy_adjustment") != 0
+	return dp.readBoolSlot(dpSlotAllowEnergyAdjustment, "allow_energy_adjustment")
 }
 func (dp *DynamicProperties) SetAllowEnergyAdjustment(v bool) {
 	if v {
@@ -1312,7 +1336,7 @@ func (dp *DynamicProperties) SetAllowEnergyAdjustment(v bool) {
 }
 
 func (dp *DynamicProperties) FreeNetLimit() int64 {
-	return dp.readInt("free_net_limit")
+	return dp.readIntSlot(dpSlotFreeNetLimit, "free_net_limit")
 }
 
 func (dp *DynamicProperties) LatestBlockHeaderHash() common.Hash {
@@ -1362,7 +1386,7 @@ func (dp *DynamicProperties) SetLatestBlockHeaderHash(h common.Hash) {
 // the most recently assigned proposal id. Genesis = 0; `ProposalCreate`
 // pre-increments to assign each new id.
 func (dp *DynamicProperties) LatestProposalNum() int64 {
-	return dp.readInt("latest_proposal_num")
+	return dp.readIntSlot(dpSlotLatestProposalNum, "latest_proposal_num")
 }
 
 func (dp *DynamicProperties) SetLatestProposalNum(id int64) {
@@ -1372,23 +1396,31 @@ func (dp *DynamicProperties) SetLatestProposalNum(id int64) {
 // TokenIdNum mirrors java-tron `DynamicPropertiesStore.TOKEN_ID_NUM`:
 // the most recently assigned TRC10 token id. Genesis = 1_000_000;
 // `AssetIssueActuator` pre-increments to assign each new id.
-func (dp *DynamicProperties) TokenIdNum() int64 { return dp.readInt("token_id_num") }
+func (dp *DynamicProperties) TokenIdNum() int64 {
+	return dp.readIntSlot(dpSlotTokenIdNum, "token_id_num")
+}
 
 func (dp *DynamicProperties) SetTokenIdNum(id int64) { dp.Set("token_id_num", id) }
 
 // LatestExchangeNum mirrors java-tron `DynamicPropertiesStore.LATEST_EXCHANGE_NUM`:
 // the most recently assigned exchange id. Genesis = 0;
 // `ExchangeCreateActuator` pre-increments to assign each new id.
-func (dp *DynamicProperties) LatestExchangeNum() int64 { return dp.readInt("latest_exchange_num") }
+func (dp *DynamicProperties) LatestExchangeNum() int64 {
+	return dp.readIntSlot(dpSlotLatestExchangeNum, "latest_exchange_num")
+}
 
 func (dp *DynamicProperties) SetLatestExchangeNum(id int64) { dp.Set("latest_exchange_num", id) }
 
 // AssetIssueFee returns the fee (in SUN) required to issue a TRC10 token.
-func (dp *DynamicProperties) AssetIssueFee() int64 { return dp.readInt("asset_issue_fee") }
+func (dp *DynamicProperties) AssetIssueFee() int64 {
+	return dp.readIntSlot(dpSlotAssetIssueFee, "asset_issue_fee")
+}
 
 // ExchangeCreateFee returns the fee (in SUN) required to create a DEX exchange.
 // Matches java-tron DynamicPropertiesStore.getExchangeCreateFee (default 1024 TRX).
-func (dp *DynamicProperties) ExchangeCreateFee() int64 { return dp.readInt("exchange_create_fee") }
+func (dp *DynamicProperties) ExchangeCreateFee() int64 {
+	return dp.readIntSlot(dpSlotExchangeCreateFee, "exchange_create_fee")
+}
 
 // SetExchangeCreateFee updates the exchange creation fee.
 func (dp *DynamicProperties) SetExchangeCreateFee(fee int64) { dp.Set("exchange_create_fee", fee) }
@@ -1396,7 +1428,7 @@ func (dp *DynamicProperties) SetExchangeCreateFee(fee int64) { dp.Set("exchange_
 // ExchangeBalanceLimit returns the maximum per-token balance an exchange may hold.
 // Matches java-tron DynamicPropertiesStore.getExchangeBalanceLimit (default 1e15).
 func (dp *DynamicProperties) ExchangeBalanceLimit() int64 {
-	return dp.readInt("exchange_balance_limit")
+	return dp.readIntSlot(dpSlotExchangeBalanceLimit, "exchange_balance_limit")
 }
 
 // SetExchangeBalanceLimit updates the exchange balance limit.
@@ -1405,27 +1437,33 @@ func (dp *DynamicProperties) SetExchangeBalanceLimit(limit int64) {
 }
 
 // AccountUpgradeCost returns the fee (in SUN) to upgrade an account to witness.
-func (dp *DynamicProperties) AccountUpgradeCost() int64 { return dp.readInt("account_upgrade_cost") }
+func (dp *DynamicProperties) AccountUpgradeCost() int64 {
+	return dp.readIntSlot(dpSlotAccountUpgradeCost, "account_upgrade_cost")
+}
 
 // ForbidTransferToContract returns true if TRX/TRC10 transfers to smart contracts are forbidden.
 func (dp *DynamicProperties) ForbidTransferToContract() bool {
-	return dp.readInt("forbid_transfer_to_contract") != 0
+	return dp.readBoolSlot(dpSlotForbidTransferToContract, "forbid_transfer_to_contract")
 }
 
 // UpdateAccountPermissionFee returns the fee (in SUN) to update account permissions.
 func (dp *DynamicProperties) UpdateAccountPermissionFee() int64 {
-	return dp.readInt("update_account_permission_fee")
+	return dp.readIntSlot(dpSlotUpdateAccountPermissionFee, "update_account_permission_fee")
 }
 
 // TotalSignNum returns the maximum total number of keys across all permissions.
-func (dp *DynamicProperties) TotalSignNum() int64 { return dp.readInt("total_sign_num") }
+func (dp *DynamicProperties) TotalSignNum() int64 {
+	return dp.readIntSlot(dpSlotTotalSignNum, "total_sign_num")
+}
 
 // ProposalExpireTime returns the proposal expiration window in milliseconds (default 3 days).
-func (dp *DynamicProperties) ProposalExpireTime() int64 { return dp.readInt("proposal_expire_time") }
+func (dp *DynamicProperties) ProposalExpireTime() int64 {
+	return dp.readIntSlot(dpSlotProposalExpireTime, "proposal_expire_time")
+}
 
 // AllowShieldedTransaction returns true if shielded (Sapling) transactions are enabled.
 func (dp *DynamicProperties) AllowShieldedTransaction() bool {
-	return dp.readInt("allow_shielded_transaction") != 0
+	return dp.readBoolSlot(dpSlotAllowShieldedTransaction, "allow_shielded_transaction")
 }
 func (dp *DynamicProperties) SetAllowShieldedTransaction(v bool) {
 	if v {
@@ -1436,26 +1474,28 @@ func (dp *DynamicProperties) SetAllowShieldedTransaction(v bool) {
 }
 
 // ZenTokenID returns the TRC10 token ID of the ZEN token (default 1000016).
-func (dp *DynamicProperties) ZenTokenID() int64 { return dp.readInt("zen_token_id") }
+func (dp *DynamicProperties) ZenTokenID() int64 {
+	return dp.readIntSlot(dpSlotZenTokenID, "zen_token_id")
+}
 
 // TotalShieldedPoolValue returns the total ZEN value currently held in the shielded pool.
 func (dp *DynamicProperties) TotalShieldedPoolValue() int64 {
-	return dp.readInt("total_shielded_pool_value")
+	return dp.readIntSlot(dpSlotTotalShieldedPoolValue, "total_shielded_pool_value")
 }
 
 // AdjustTotalShieldedPoolValue adds delta to the total shielded pool value.
 func (dp *DynamicProperties) AdjustTotalShieldedPoolValue(delta int64) {
-	dp.Set("total_shielded_pool_value", dp.readInt("total_shielded_pool_value")+delta)
+	dp.Set("total_shielded_pool_value", dp.readIntSlot(dpSlotTotalShieldedPoolValue, "total_shielded_pool_value")+delta)
 }
 
 // ShieldedTransactionFee returns the fee (in ZEN smallest unit) for a shielded transaction.
 func (dp *DynamicProperties) ShieldedTransactionFee() int64 {
-	return dp.readInt("shielded_transaction_fee")
+	return dp.readIntSlot(dpSlotShieldedTransactionFee, "shielded_transaction_fee")
 }
 
 // ShieldedTransactionCreateAccountFee returns the fee when a shielded tx creates a new account.
 func (dp *DynamicProperties) ShieldedTransactionCreateAccountFee() int64 {
-	return dp.readInt("shielded_transaction_create_account_fee")
+	return dp.readIntSlot(dpSlotShieldedTransactionCreateAccountFee, "shielded_transaction_create_account_fee")
 }
 
 // All returns a read-only copy of all dynamic properties.
@@ -1500,8 +1540,10 @@ func (dp *DynamicProperties) RevertToSnapshot(id int) {
 		case dynamicIntChange:
 			if change.existed {
 				dp.props[change.key] = change.intValue
+				dp.syncIntSlot(change.key, change.intValue)
 			} else {
 				delete(dp.props, change.key)
+				dp.syncIntSlot(change.key, 0)
 			}
 			if change.dirty {
 				dp.dirty[change.key] = struct{}{}
@@ -1587,7 +1629,6 @@ func (dp *DynamicProperties) CommitSnapshot(id int) {
 // M1.4–M1.8 of PLAN.md.
 // ---------------------------------------------------------------------------
 
-func boolGet(dp *DynamicProperties, key string) bool { return dp.readInt(key) != 0 }
 func boolSet(dp *DynamicProperties, key string, v bool) {
 	if v {
 		dp.Set(key, 1)
@@ -1599,20 +1640,22 @@ func boolSet(dp *DynamicProperties, key string, v bool) {
 // Numeric params.
 
 func (dp *DynamicProperties) AdaptiveResourceLimitMultiplier() int64 {
-	return dp.readInt("adaptive_resource_limit_multiplier")
+	return dp.readIntSlot(dpSlotAdaptiveResourceLimitMultiplier, "adaptive_resource_limit_multiplier")
 }
 func (dp *DynamicProperties) SetAdaptiveResourceLimitMultiplier(v int64) {
 	dp.Set("adaptive_resource_limit_multiplier", v)
 }
 
 func (dp *DynamicProperties) AdaptiveResourceLimitTargetRatio() int64 {
-	return dp.readInt("adaptive_resource_limit_target_ratio")
+	return dp.readIntSlot(dpSlotAdaptiveResourceLimitTargetRatio, "adaptive_resource_limit_target_ratio")
 }
 func (dp *DynamicProperties) SetAdaptiveResourceLimitTargetRatio(v int64) {
 	dp.Set("adaptive_resource_limit_target_ratio", v)
 }
 
-func (dp *DynamicProperties) TotalEnergyLimit() int64 { return dp.readInt("total_energy_limit") }
+func (dp *DynamicProperties) TotalEnergyLimit() int64 {
+	return dp.readIntSlot(dpSlotTotalEnergyLimit, "total_energy_limit")
+}
 
 // SetTotalEnergyLimit mirrors java-tron's saveTotalEnergyLimit2 (proposal #19):
 // updates the base limit, recomputes targetLimit, and (only when adaptive
@@ -1642,66 +1685,70 @@ func (dp *DynamicProperties) SetTotalEnergyLimitV1(v int64) {
 }
 
 func (dp *DynamicProperties) TotalEnergyTargetLimit() int64 {
-	return dp.readInt("total_energy_target_limit")
+	return dp.readIntSlot(dpSlotTotalEnergyTargetLimit, "total_energy_target_limit")
 }
 func (dp *DynamicProperties) SetTotalEnergyTargetLimit(v int64) {
 	dp.Set("total_energy_target_limit", v)
 }
 
 func (dp *DynamicProperties) TotalEnergyAverageUsage() int64 {
-	return dp.readInt("total_energy_average_usage")
+	return dp.readIntSlot(dpSlotTotalEnergyAverageUsage, "total_energy_average_usage")
 }
 func (dp *DynamicProperties) SetTotalEnergyAverageUsage(v int64) {
 	dp.Set("total_energy_average_usage", v)
 }
 
 func (dp *DynamicProperties) DynamicEnergyIncreaseFactor() int64 {
-	return dp.readInt("dynamic_energy_increase_factor")
+	return dp.readIntSlot(dpSlotDynamicEnergyIncreaseFactor, "dynamic_energy_increase_factor")
 }
 func (dp *DynamicProperties) SetDynamicEnergyIncreaseFactor(v int64) {
 	dp.Set("dynamic_energy_increase_factor", v)
 }
 
 func (dp *DynamicProperties) DynamicEnergyMaxFactor() int64 {
-	return dp.readInt("dynamic_energy_max_factor")
+	return dp.readIntSlot(dpSlotDynamicEnergyMaxFactor, "dynamic_energy_max_factor")
 }
 func (dp *DynamicProperties) SetDynamicEnergyMaxFactor(v int64) {
 	dp.Set("dynamic_energy_max_factor", v)
 }
 
 func (dp *DynamicProperties) DynamicEnergyThreshold() int64 {
-	return dp.readInt("dynamic_energy_threshold")
+	return dp.readIntSlot(dpSlotDynamicEnergyThreshold, "dynamic_energy_threshold")
 }
 func (dp *DynamicProperties) SetDynamicEnergyThreshold(v int64) {
 	dp.Set("dynamic_energy_threshold", v)
 }
 
-func (dp *DynamicProperties) MarketCancelFee() int64 { return dp.readInt("market_cancel_fee") }
+func (dp *DynamicProperties) MarketCancelFee() int64 {
+	return dp.readIntSlot(dpSlotMarketCancelFee, "market_cancel_fee")
+}
 func (dp *DynamicProperties) SetMarketCancelFee(v int64) {
 	dp.Set("market_cancel_fee", v)
 }
 
-func (dp *DynamicProperties) MarketSellFee() int64 { return dp.readInt("market_sell_fee") }
+func (dp *DynamicProperties) MarketSellFee() int64 {
+	return dp.readIntSlot(dpSlotMarketSellFee, "market_sell_fee")
+}
 func (dp *DynamicProperties) SetMarketSellFee(v int64) {
 	dp.Set("market_sell_fee", v)
 }
 
 func (dp *DynamicProperties) MarketQuantityLimit() int64 {
-	return dp.readInt("market_quantity_limit")
+	return dp.readIntSlot(dpSlotMarketQuantityLimit, "market_quantity_limit")
 }
 func (dp *DynamicProperties) SetMarketQuantityLimit(v int64) {
 	dp.Set("market_quantity_limit", v)
 }
 
 func (dp *DynamicProperties) MaxCreateAccountTxSize() int64 {
-	return dp.readInt("max_create_account_tx_size")
+	return dp.readIntSlot(dpSlotMaxCreateAccountTxSize, "max_create_account_tx_size")
 }
 func (dp *DynamicProperties) SetMaxCreateAccountTxSize(v int64) {
 	dp.Set("max_create_account_tx_size", v)
 }
 
 func (dp *DynamicProperties) MaxDelegateLockPeriod() int64 {
-	return dp.readInt("max_delegate_lock_period")
+	return dp.readIntSlot(dpSlotMaxDelegateLockPeriod, "max_delegate_lock_period")
 }
 func (dp *DynamicProperties) SetMaxDelegateLockPeriod(v int64) {
 	dp.Set("max_delegate_lock_period", v)
@@ -1717,10 +1764,14 @@ func (dp *DynamicProperties) SupportMaxDelegateLockPeriod() bool {
 		dp.UnfreezeDelayDays() > 0
 }
 
-func (dp *DynamicProperties) MaxFeeLimit() int64     { return dp.readInt("max_fee_limit") }
+func (dp *DynamicProperties) MaxFeeLimit() int64 {
+	return dp.readIntSlot(dpSlotMaxFeeLimit, "max_fee_limit")
+}
 func (dp *DynamicProperties) SetMaxFeeLimit(v int64) { dp.Set("max_fee_limit", v) }
 
-func (dp *DynamicProperties) BurnTrxAmount() int64 { return dp.readInt("burn_trx_amount") }
+func (dp *DynamicProperties) BurnTrxAmount() int64 {
+	return dp.readIntSlot(dpSlotBurnTrxAmount, "burn_trx_amount")
+}
 
 // AddBurnTrx accumulates burned TRX (in SUN). Only called when AllowBlackholeOptimization
 // is active; mirrors java-tron DynamicPropertiesStore.burnTrx.
@@ -1731,14 +1782,18 @@ func (dp *DynamicProperties) AddBurnTrx(amount int64) {
 	dp.addCommutativeInt("burn_trx_amount", amount)
 }
 
-func (dp *DynamicProperties) MemoFee() int64     { return dp.readInt("memo_fee") }
+func (dp *DynamicProperties) MemoFee() int64 {
+	return dp.readIntSlot(dpSlotMemoFee, "memo_fee")
+}
 func (dp *DynamicProperties) SetMemoFee(v int64) { dp.Set("memo_fee", v) }
 
-func (dp *DynamicProperties) MultiSignFee() int64     { return dp.readInt("multi_sign_fee") }
+func (dp *DynamicProperties) MultiSignFee() int64 {
+	return dp.readIntSlot(dpSlotMultiSignFee, "multi_sign_fee")
+}
 func (dp *DynamicProperties) SetMultiSignFee(v int64) { dp.Set("multi_sign_fee", v) }
 
 func (dp *DynamicProperties) Witness127PayPerBlock() int64 {
-	return dp.readInt("witness_127_pay_per_block")
+	return dp.readIntSlot(dpSlotWitness127PayPerBlock, "witness_127_pay_per_block")
 }
 func (dp *DynamicProperties) SetWitness127PayPerBlock(v int64) {
 	dp.Set("witness_127_pay_per_block", v)
@@ -1747,70 +1802,70 @@ func (dp *DynamicProperties) SetWitness127PayPerBlock(v int64) {
 // Boolean / integer flag params.
 
 func (dp *DynamicProperties) AllowAccountAssetOptimization() bool {
-	return boolGet(dp, "allow_account_asset_optimization")
+	return dp.readBoolSlot(dpSlotAllowAccountAssetOptimization, "allow_account_asset_optimization")
 }
 func (dp *DynamicProperties) SetAllowAccountAssetOptimization(v bool) {
 	boolSet(dp, "allow_account_asset_optimization", v)
 }
 
 func (dp *DynamicProperties) AllowAccountStateRoot() bool {
-	return boolGet(dp, "allow_account_state_root")
+	return dp.readBoolSlot(dpSlotAllowAccountStateRoot, "allow_account_state_root")
 }
 func (dp *DynamicProperties) SetAllowAccountStateRoot(v bool) {
 	boolSet(dp, "allow_account_state_root", v)
 }
 
 func (dp *DynamicProperties) AllowAssetOptimization() bool {
-	return boolGet(dp, "allow_asset_optimization")
+	return dp.readBoolSlot(dpSlotAllowAssetOptimization, "allow_asset_optimization")
 }
 func (dp *DynamicProperties) SetAllowAssetOptimization(v bool) {
 	boolSet(dp, "allow_asset_optimization", v)
 }
 
 func (dp *DynamicProperties) AllowCancelAllUnfreezeV2() bool {
-	return boolGet(dp, "allow_cancel_all_unfreeze_v2")
+	return dp.readBoolSlot(dpSlotAllowCancelAllUnfreezeV2, "allow_cancel_all_unfreeze_v2")
 }
 func (dp *DynamicProperties) SetAllowCancelAllUnfreezeV2(v bool) {
 	boolSet(dp, "allow_cancel_all_unfreeze_v2", v)
 }
 
 func (dp *DynamicProperties) AllowCreationOfContracts() bool {
-	return boolGet(dp, "allow_creation_of_contracts")
+	return dp.readBoolSlot(dpSlotAllowCreationOfContracts, "allow_creation_of_contracts")
 }
 func (dp *DynamicProperties) SetAllowCreationOfContracts(v bool) {
 	boolSet(dp, "allow_creation_of_contracts", v)
 }
 
 func (dp *DynamicProperties) AllowDelegateOptimization() bool {
-	return boolGet(dp, "allow_delegate_optimization")
+	return dp.readBoolSlot(dpSlotAllowDelegateOptimization, "allow_delegate_optimization")
 }
 func (dp *DynamicProperties) SetAllowDelegateOptimization(v bool) {
 	boolSet(dp, "allow_delegate_optimization", v)
 }
 
 func (dp *DynamicProperties) AllowHigherLimitForMaxCpuTimeOfOneTx() bool {
-	return boolGet(dp, "allow_higher_limit_for_max_cpu_time_of_one_tx")
+	return dp.readBoolSlot(dpSlotAllowHigherLimitForMaxCpuTimeOfOneTx, "allow_higher_limit_for_max_cpu_time_of_one_tx")
 }
 func (dp *DynamicProperties) SetAllowHigherLimitForMaxCpuTimeOfOneTx(v bool) {
 	boolSet(dp, "allow_higher_limit_for_max_cpu_time_of_one_tx", v)
 }
 
 func (dp *DynamicProperties) AllowNewReward() bool {
-	return boolGet(dp, "allow_new_reward")
+	return dp.readBoolSlot(dpSlotAllowNewReward, "allow_new_reward")
 }
 func (dp *DynamicProperties) SetAllowNewReward(v bool) {
 	boolSet(dp, "allow_new_reward", v)
 }
 
 func (dp *DynamicProperties) AllowOldRewardOpt() bool {
-	return boolGet(dp, "allow_old_reward_opt")
+	return dp.readBoolSlot(dpSlotAllowOldRewardOpt, "allow_old_reward_opt")
 }
 func (dp *DynamicProperties) SetAllowOldRewardOpt(v bool) {
 	boolSet(dp, "allow_old_reward_opt", v)
 }
 
 func (dp *DynamicProperties) CurrentCycleNumber() int64 {
-	return dp.readInt("current_cycle_number")
+	return dp.readIntSlot(dpSlotCurrentCycleNumber, "current_cycle_number")
 }
 func (dp *DynamicProperties) SetCurrentCycleNumber(v int64) {
 	dp.Set("current_cycle_number", v)
@@ -1821,7 +1876,7 @@ func (dp *DynamicProperties) SetCurrentCycleNumber(v int64) {
 // the proposal activates; then set by proposal application to the current
 // cycle + 1.
 func (dp *DynamicProperties) NewRewardAlgorithmEffectiveCycle() int64 {
-	return dp.readInt("new_reward_algorithm_effective_cycle")
+	return dp.readIntSlot(dpSlotNewRewardAlgorithmEffectiveCycle, "new_reward_algorithm_effective_cycle")
 }
 
 // SetNewRewardAlgorithmEffectiveCycle writes v unconditionally.
@@ -1856,119 +1911,119 @@ func (dp *DynamicProperties) UseNewRewardAlgorithm() bool {
 // HTTP API still exposes this value under the legacy label
 // "getAllowOptimizeBlackHole" for SDK compatibility (see Wallet.java:1354).
 func (dp *DynamicProperties) AllowBlackHoleOptimization() bool {
-	return boolGet(dp, "allow_blackhole_optimization")
+	return dp.readBoolSlot(dpSlotAllowBlackHoleOptimization, "allow_blackhole_optimization")
 }
 func (dp *DynamicProperties) SetAllowBlackHoleOptimization(v bool) {
 	boolSet(dp, "allow_blackhole_optimization", v)
 }
 
 func (dp *DynamicProperties) AllowOptimizedReturnValueOfChainId() bool {
-	return boolGet(dp, "allow_optimized_return_value_of_chain_id")
+	return dp.readBoolSlot(dpSlotAllowOptimizedReturnValueOfChainId, "allow_optimized_return_value_of_chain_id")
 }
 func (dp *DynamicProperties) SetAllowOptimizedReturnValueOfChainId(v bool) {
 	boolSet(dp, "allow_optimized_return_value_of_chain_id", v)
 }
 
 func (dp *DynamicProperties) AllowProtoFilterNum() int64 {
-	return dp.readInt("allow_proto_filter_num")
+	return dp.readIntSlot(dpSlotAllowProtoFilterNum, "allow_proto_filter_num")
 }
 func (dp *DynamicProperties) SetAllowProtoFilterNum(v int64) {
 	dp.Set("allow_proto_filter_num", v)
 }
 
 func (dp *DynamicProperties) AllowShieldedTrc20Transaction() bool {
-	return boolGet(dp, "allow_shielded_trc20_transaction")
+	return dp.readBoolSlot(dpSlotAllowShieldedTrc20Transaction, "allow_shielded_trc20_transaction")
 }
 func (dp *DynamicProperties) SetAllowShieldedTrc20Transaction(v bool) {
 	boolSet(dp, "allow_shielded_trc20_transaction", v)
 }
 
 func (dp *DynamicProperties) AllowStrictMath() bool {
-	return boolGet(dp, "allow_strict_math")
+	return dp.readBoolSlot(dpSlotAllowStrictMath, "allow_strict_math")
 }
 func (dp *DynamicProperties) SetAllowStrictMath(v bool) {
 	boolSet(dp, "allow_strict_math", v)
 }
 
 func (dp *DynamicProperties) AllowTransactionFeePool() bool {
-	return boolGet(dp, "allow_transaction_fee_pool")
+	return dp.readBoolSlot(dpSlotAllowTransactionFeePool, "allow_transaction_fee_pool")
 }
 func (dp *DynamicProperties) SetAllowTransactionFeePool(v bool) {
 	boolSet(dp, "allow_transaction_fee_pool", v)
 }
 
 func (dp *DynamicProperties) AllowTvmOsaka() bool {
-	return boolGet(dp, "allow_tvm_osaka")
+	return dp.readBoolSlot(dpSlotAllowTvmOsaka, "allow_tvm_osaka")
 }
 func (dp *DynamicProperties) SetAllowTvmOsaka(v bool) {
 	boolSet(dp, "allow_tvm_osaka", v)
 }
 
 func (dp *DynamicProperties) AllowTvmPrague() bool {
-	return boolGet(dp, "allow_tvm_prague")
+	return dp.readBoolSlot(dpSlotAllowTvmPrague, "allow_tvm_prague")
 }
 func (dp *DynamicProperties) SetAllowTvmPrague(v bool) {
 	boolSet(dp, "allow_tvm_prague", v)
 }
 
 func (dp *DynamicProperties) BlockHashHistoryInstalled() bool {
-	return boolGet(dp, "block_hash_history_installed")
+	return dp.readBoolSlot(dpSlotBlockHashHistoryInstalled, "block_hash_history_installed")
 }
 func (dp *DynamicProperties) SetBlockHashHistoryInstalled(v bool) {
 	boolSet(dp, "block_hash_history_installed", v)
 }
 
 func (dp *DynamicProperties) AllowTvmSelfdestructRestriction() bool {
-	return boolGet(dp, "allow_tvm_selfdestruct_restriction")
+	return dp.readBoolSlot(dpSlotAllowTvmSelfdestructRestriction, "allow_tvm_selfdestruct_restriction")
 }
 func (dp *DynamicProperties) SetAllowTvmSelfdestructRestriction(v bool) {
 	boolSet(dp, "allow_tvm_selfdestruct_restriction", v)
 }
 
 func (dp *DynamicProperties) AllowTvmShanghai() bool {
-	return boolGet(dp, "allow_tvm_shanghai")
+	return dp.readBoolSlot(dpSlotAllowTvmShanghai, "allow_tvm_shanghai")
 }
 func (dp *DynamicProperties) SetAllowTvmShanghai(v bool) {
 	boolSet(dp, "allow_tvm_shanghai", v)
 }
 
 func (dp *DynamicProperties) AllowUpdateAccountName() bool {
-	return boolGet(dp, "allow_update_account_name")
+	return dp.readBoolSlot(dpSlotAllowUpdateAccountName, "allow_update_account_name")
 }
 func (dp *DynamicProperties) SetAllowUpdateAccountName(v bool) {
 	boolSet(dp, "allow_update_account_name", v)
 }
 
 func (dp *DynamicProperties) ConsensusLogicOptimization() bool {
-	return boolGet(dp, "consensus_logic_optimization")
+	return dp.readBoolSlot(dpSlotConsensusLogicOptimization, "consensus_logic_optimization")
 }
 func (dp *DynamicProperties) SetConsensusLogicOptimization(v bool) {
 	boolSet(dp, "consensus_logic_optimization", v)
 }
 
 func (dp *DynamicProperties) AllowHardenResourceCalculation() bool {
-	return boolGet(dp, "allow_harden_resource_calculation")
+	return dp.readBoolSlot(dpSlotAllowHardenResourceCalculation, "allow_harden_resource_calculation")
 }
 func (dp *DynamicProperties) SetAllowHardenResourceCalculation(v bool) {
 	boolSet(dp, "allow_harden_resource_calculation", v)
 }
 
 func (dp *DynamicProperties) AllowHardenExchangeCalculation() bool {
-	return boolGet(dp, "allow_harden_exchange_calculation")
+	return dp.readBoolSlot(dpSlotAllowHardenExchangeCalculation, "allow_harden_exchange_calculation")
 }
 func (dp *DynamicProperties) SetAllowHardenExchangeCalculation(v bool) {
 	boolSet(dp, "allow_harden_exchange_calculation", v)
 }
 
 func (dp *DynamicProperties) AllowFnDsa512() bool {
-	return boolGet(dp, "allow_fn_dsa_512")
+	return dp.readBoolSlot(dpSlotAllowFnDsa512, "allow_fn_dsa_512")
 }
 func (dp *DynamicProperties) SetAllowFnDsa512(v bool) {
 	boolSet(dp, "allow_fn_dsa_512", v)
 }
 
 func (dp *DynamicProperties) AllowMlDsa44() bool {
-	return boolGet(dp, "allow_ml_dsa_44")
+	return dp.readBoolSlot(dpSlotAllowMlDsa44, "allow_ml_dsa_44")
 }
 func (dp *DynamicProperties) SetAllowMlDsa44(v bool) {
 	boolSet(dp, "allow_ml_dsa_44", v)
@@ -1985,7 +2040,7 @@ func (dp *DynamicProperties) AllowPQSignatures() bool {
 // RemoveThePowerOfTheGr mirrors java-tron's getRemoveThePowerOfTheGr,
 // which stores 0 (initial) or -1 (executed) — it is not a classic bool.
 func (dp *DynamicProperties) RemoveThePowerOfTheGr() int64 {
-	return dp.readInt("remove_the_power_of_the_gr")
+	return dp.readIntSlot(dpSlotRemoveThePowerOfTheGr, "remove_the_power_of_the_gr")
 }
 func (dp *DynamicProperties) SetRemoveThePowerOfTheGr(v int64) {
 	dp.Set("remove_the_power_of_the_gr", v)
@@ -1994,25 +2049,29 @@ func (dp *DynamicProperties) SetRemoveThePowerOfTheGr(v int64) {
 // M1.6: storage market — dormant on mainnet (feature never activated).
 // Keys are initialized to java-tron defaults and never modified at runtime.
 
-func (dp *DynamicProperties) TotalStoragePool() int64 { return dp.readInt("total_storage_pool") }
+func (dp *DynamicProperties) TotalStoragePool() int64 {
+	return dp.readIntSlot(dpSlotTotalStoragePool, "total_storage_pool")
+}
 func (dp *DynamicProperties) SetTotalStoragePool(v int64) {
 	dp.Set("total_storage_pool", v)
 }
 
-func (dp *DynamicProperties) TotalStorageTax() int64 { return dp.readInt("total_storage_tax") }
+func (dp *DynamicProperties) TotalStorageTax() int64 {
+	return dp.readIntSlot(dpSlotTotalStorageTax, "total_storage_tax")
+}
 func (dp *DynamicProperties) SetTotalStorageTax(v int64) {
 	dp.Set("total_storage_tax", v)
 }
 
 func (dp *DynamicProperties) TotalStorageReserved() int64 {
-	return dp.readInt("total_storage_reserved")
+	return dp.readIntSlot(dpSlotTotalStorageReserved, "total_storage_reserved")
 }
 func (dp *DynamicProperties) SetTotalStorageReserved(v int64) {
 	dp.Set("total_storage_reserved", v)
 }
 
 func (dp *DynamicProperties) StorageExchangeTaxRate() int64 {
-	return dp.readInt("storage_exchange_tax_rate")
+	return dp.readIntSlot(dpSlotStorageExchangeTaxRate, "storage_exchange_tax_rate")
 }
 func (dp *DynamicProperties) SetStorageExchangeTaxRate(v int64) {
 	dp.Set("storage_exchange_tax_rate", v)
@@ -2020,65 +2079,79 @@ func (dp *DynamicProperties) SetStorageExchangeTaxRate(v int64) {
 
 // §1.6: freeze/supply/bandwidth/accounting accessors.
 
-func (dp *DynamicProperties) MaxFrozenTime() int64 { return dp.readInt("max_frozen_time") }
+func (dp *DynamicProperties) MaxFrozenTime() int64 {
+	return dp.readIntSlot(dpSlotMaxFrozenTime, "max_frozen_time")
+}
 func (dp *DynamicProperties) SetMaxFrozenTime(v int64) {
 	dp.Set("max_frozen_time", v)
 }
 
-func (dp *DynamicProperties) MinFrozenTime() int64 { return dp.readInt("min_frozen_time") }
+func (dp *DynamicProperties) MinFrozenTime() int64 {
+	return dp.readIntSlot(dpSlotMinFrozenTime, "min_frozen_time")
+}
 func (dp *DynamicProperties) SetMinFrozenTime(v int64) {
 	dp.Set("min_frozen_time", v)
 }
 
 func (dp *DynamicProperties) MaxFrozenSupplyNumber() int64 {
-	return dp.readInt("max_frozen_supply_number")
+	return dp.readIntSlot(dpSlotMaxFrozenSupplyNumber, "max_frozen_supply_number")
 }
 func (dp *DynamicProperties) SetMaxFrozenSupplyNumber(v int64) {
 	dp.Set("max_frozen_supply_number", v)
 }
 
 func (dp *DynamicProperties) MaxFrozenSupplyTime() int64 {
-	return dp.readInt("max_frozen_supply_time")
+	return dp.readIntSlot(dpSlotMaxFrozenSupplyTime, "max_frozen_supply_time")
 }
 func (dp *DynamicProperties) SetMaxFrozenSupplyTime(v int64) {
 	dp.Set("max_frozen_supply_time", v)
 }
 
 func (dp *DynamicProperties) MinFrozenSupplyTime() int64 {
-	return dp.readInt("min_frozen_supply_time")
+	return dp.readIntSlot(dpSlotMinFrozenSupplyTime, "min_frozen_supply_time")
 }
 func (dp *DynamicProperties) SetMinFrozenSupplyTime(v int64) {
 	dp.Set("min_frozen_supply_time", v)
 }
 
 func (dp *DynamicProperties) WitnessAllowanceFrozenTime() int64 {
-	return dp.readInt("witness_allowance_frozen_time")
+	return dp.readIntSlot(dpSlotWitnessAllowanceFrozenTime, "witness_allowance_frozen_time")
 }
 func (dp *DynamicProperties) SetWitnessAllowanceFrozenTime(v int64) {
 	dp.Set("witness_allowance_frozen_time", v)
 }
 
-func (dp *DynamicProperties) OneDayNetLimit() int64 { return dp.readInt("one_day_net_limit") }
+func (dp *DynamicProperties) OneDayNetLimit() int64 {
+	return dp.readIntSlot(dpSlotOneDayNetLimit, "one_day_net_limit")
+}
 func (dp *DynamicProperties) SetOneDayNetLimit(v int64) {
 	dp.Set("one_day_net_limit", v)
 }
 
-func (dp *DynamicProperties) PublicNetLimit() int64 { return dp.readInt("public_net_limit") }
+func (dp *DynamicProperties) PublicNetLimit() int64 {
+	return dp.readIntSlot(dpSlotPublicNetLimit, "public_net_limit")
+}
 func (dp *DynamicProperties) SetPublicNetLimit(v int64) {
 	dp.Set("public_net_limit", v)
 }
 
-func (dp *DynamicProperties) PublicNetUsage() int64 { return dp.readInt("public_net_usage") }
+func (dp *DynamicProperties) PublicNetUsage() int64 {
+	return dp.readIntSlot(dpSlotPublicNetUsage, "public_net_usage")
+}
 func (dp *DynamicProperties) SetPublicNetUsage(v int64) {
 	dp.Set("public_net_usage", v)
 }
 
-func (dp *DynamicProperties) PublicNetTime() int64 { return dp.readInt("public_net_time") }
+func (dp *DynamicProperties) PublicNetTime() int64 {
+	return dp.readIntSlot(dpSlotPublicNetTime, "public_net_time")
+}
 func (dp *DynamicProperties) SetPublicNetTime(v int64) {
 	dp.Set("public_net_time", v)
 }
 
-func (dp *DynamicProperties) TransactionFeePool() int64 { return dp.readInt("transaction_fee_pool") }
+func (dp *DynamicProperties) TransactionFeePool() int64 {
+	return dp.readIntSlot(dpSlotTransactionFeePool, "transaction_fee_pool")
+}
 func (dp *DynamicProperties) SetTransactionFeePool(v int64) {
 	dp.Set("transaction_fee_pool", v)
 }
@@ -2099,7 +2172,7 @@ func (dp *DynamicProperties) AddTransactionFeePool(amount int64) {
 }
 
 func (dp *DynamicProperties) TotalTransactionCost() int64 {
-	return dp.readInt("total_transaction_cost")
+	return dp.readIntSlot(dpSlotTotalTransactionCost, "total_transaction_cost")
 }
 func (dp *DynamicProperties) SetTotalTransactionCost(v int64) {
 	dp.Set("total_transaction_cost", v)
@@ -2112,7 +2185,7 @@ func (dp *DynamicProperties) AddTotalTransactionCost(amount int64) {
 }
 
 func (dp *DynamicProperties) TotalCreateAccountCost() int64 {
-	return dp.readInt("total_create_account_cost")
+	return dp.readIntSlot(dpSlotTotalCreateAccountCost, "total_create_account_cost")
 }
 func (dp *DynamicProperties) SetTotalCreateAccountCost(v int64) {
 	dp.Set("total_create_account_cost", v)
@@ -2129,7 +2202,7 @@ func (dp *DynamicProperties) AddTotalCreateAccountCost(amount int64) {
 // java DB key string is "TOTAL_CREATE_WITNESS_FEE" while the constant is
 // TOTAL_CREATE_WITNESS_COST).
 func (dp *DynamicProperties) TotalCreateWitnessCost() int64 {
-	return dp.readInt("total_create_witness_cost")
+	return dp.readIntSlot(dpSlotTotalCreateWitnessCost, "total_create_witness_cost")
 }
 func (dp *DynamicProperties) SetTotalCreateWitnessCost(v int64) {
 	dp.Set("total_create_witness_cost", v)
@@ -2142,7 +2215,7 @@ func (dp *DynamicProperties) AddTotalCreateWitnessCost(amount int64) {
 }
 
 func (dp *DynamicProperties) BlockFilledSlotsIndex() int64 {
-	return dp.readInt("block_filled_slots_index")
+	return dp.readIntSlot(dpSlotBlockFilledSlotsIndex, "block_filled_slots_index")
 }
 func (dp *DynamicProperties) SetBlockFilledSlotsIndex(v int64) {
 	dp.Set("block_filled_slots_index", v)
@@ -2275,7 +2348,9 @@ func (dp *DynamicProperties) AddSystemContractAndSetPermission(id int) {
 	dp.SetActiveDefaultOperations(active)
 }
 
-func (dp *DynamicProperties) VersionNumber() int64 { return dp.readInt("version_number") }
+func (dp *DynamicProperties) VersionNumber() int64 {
+	return dp.readIntSlot(dpSlotVersionNumber, "version_number")
+}
 func (dp *DynamicProperties) SetVersionNumber(v int64) {
 	dp.Set("version_number", v)
 }
@@ -2350,23 +2425,23 @@ func (dp *DynamicProperties) SetMemoFeeHistory(v string) {
 }
 
 func (dp *DynamicProperties) EnergyPriceHistoryDone() int64 {
-	return dp.readInt("energy_price_history_done")
+	return dp.readIntSlot(dpSlotEnergyPriceHistoryDone, "energy_price_history_done")
 }
 func (dp *DynamicProperties) SetEnergyPriceHistoryDone(v int64) {
 	dp.Set("energy_price_history_done", v)
 }
 
 func (dp *DynamicProperties) BandwidthPriceHistoryDone() int64 {
-	return dp.readInt("bandwidth_price_history_done")
+	return dp.readIntSlot(dpSlotBandwidthPriceHistoryDone, "bandwidth_price_history_done")
 }
 func (dp *DynamicProperties) SetBandwidthPriceHistoryDone(v int64) {
 	dp.Set("bandwidth_price_history_done", v)
 }
 
 func (dp *DynamicProperties) AllowOptimizeTvmStorage() bool {
-	return dp.readInt("allow_optimize_tvm_storage") == 1
+	return dp.readIntSlot(dpSlotAllowOptimizeTvmStorage, "allow_optimize_tvm_storage") == 1
 }
 
 func (dp *DynamicProperties) AllowOptimizeTvmStorageKey() bool {
-	return dp.readInt("allow_optimize_tvm_storage_key") == 1
+	return dp.readIntSlot(dpSlotAllowOptimizeTvmStorageKey, "allow_optimize_tvm_storage_key") == 1
 }

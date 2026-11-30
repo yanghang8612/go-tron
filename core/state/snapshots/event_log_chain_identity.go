@@ -90,26 +90,18 @@ func (r eventLogV3ChainReader) readBlock(number uint64) (eventLogChainIdentity, 
 			return cached, infos, nil
 		}
 	}
-	data, block, infos, ok, err := rawdb.ReadBlockAndTransactionInfosStrict(r.chain, number)
+	data, blockHash, txHashes, infos, ok, err := rawdb.ReadBlockIdentityAndTransactionInfosStrict(r.chain, number)
 	if err != nil {
 		return identity, nil, err
 	}
 	if !ok {
 		return identity, nil, fmt.Errorf("snapshots: missing block %d during V4 event-log build", number)
 	}
-	txs := block.Transactions()
-	if err := rawdb.ValidateTransactionInfosForBlock(number, txs, infos, "V4 event-log segment build"); err != nil {
+	if err := rawdb.ValidateTransactionInfosForHashes(number, txHashes, infos, "V4 event-log segment build"); err != nil {
 		return identity, nil, err
 	}
-	identity.blockHash = block.Hash()
-	identity.transactions = make([]common.Hash, len(txs))
-	for i, tx := range txs {
-		// Genesis may intentionally have no receipts; keep its prior special
-		// case without requiring a hash for an unused transaction position.
-		if tx != nil {
-			identity.transactions[i] = tx.Hash()
-		}
-	}
+	identity.blockHash = blockHash
+	identity.transactions = txHashes
 	if r.identities != nil {
 		identity.bodyDigest = sha256.Sum256(data)
 		r.identities.put(number, identity)

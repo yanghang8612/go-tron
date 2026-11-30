@@ -2,6 +2,7 @@ package rawdb
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -391,6 +392,44 @@ func ReadBlockAndTransactionInfosStrict(db *ChainDB, blockNum uint64) ([]byte, *
 	return data, block, infos, true, err
 }
 
+// ReadBlockIdentityAndTransactionInfosStrict mirrors
+// ReadBlockAndTransactionInfosStrict without decoding a full Block protobuf
+// tree when raw block bytes are canonical.
+func ReadBlockIdentityAndTransactionInfosStrict(db *ChainDB, blockNum uint64) ([]byte, common.Hash, []common.Hash, []*corepb.TransactionInfo, bool, error) {
+	data, ok, err := ReadBlockRawStrict(db, blockNum)
+	if err != nil || !ok {
+		return nil, common.Hash{}, nil, nil, ok, err
+	}
+	gotNum, blockHash, txHashes, err := types.ExtractBlockWireIdentity(context.Background(), data, nil)
+	if err != nil {
+		return nil, common.Hash{}, nil, nil, true, fmt.Errorf("rawdb: block %d decode: %w", blockNum, err)
+	}
+	if gotNum != blockNum {
+		return nil, common.Hash{}, nil, nil, true, fmt.Errorf("rawdb: block row %d contains block number %d", blockNum, gotNum)
+	}
+	if db == nil {
+		return nil, common.Hash{}, nil, nil, false, fmt.Errorf("rawdb: nil database during read transaction infos by block")
+	}
+	pinnedIdentity := false
+	if pinned, ok := db.KeyValueStore.(pointread.PinnedKeyValueView); ok && pinned.IsPinnedKeyValueView() {
+		pinnedIdentity = true
+	}
+	var rawInfos []byte
+	if ancData, ancOK, err := readAncientTransactionInfosStrict(db, blockNum); err != nil {
+		return nil, common.Hash{}, nil, nil, ancOK, err
+	} else if ancOK {
+		rawInfos = ancData
+	} else {
+		txData, txOK, err := readValueThenVerifyMiss(db, txInfoBlockKey(blockNum), fmt.Sprintf("transaction infos for block %d", blockNum), nil)
+		if err != nil || !txOK {
+			return nil, common.Hash{}, nil, nil, txOK, err
+		}
+		rawInfos = txData
+	}
+	infos, err := decodeTransactionRetForBlockWithIdentity(db, rawInfos, blockNum, pinnedIdentity, blockHash, txHashes)
+	return data, blockHash, txHashes, infos, true, err
+}
+
 func readTransactionInfosByBlockStrict(db *ChainDB, blockNum uint64, block *types.Block) ([]*corepb.TransactionInfo, bool, error) {
 	if db == nil {
 		return nil, false, fmt.Errorf("rawdb: nil database during read transaction infos by block")
@@ -424,17 +463,17 @@ func readAncientTransactionInfosStrict(db *ChainDB, blockNum uint64) ([]byte, bo
 	return data, true, nil
 }
 
-func decodeTransactionRetForBlockWithBlock(db *ChainDB, data []byte, blockNum uint64, block *types.Block) ([]*corepb.TransactionInfo, error) {
+func decodeTransactionRetEnvelope(data []byte, blockNum uint64) (decodedTransactionRetStorage, *corepb.TransactionRet, error) {
 	stored, err := decodeTransactionRetStorage(data)
 	if err != nil {
-		return nil, err
+		return decodedTransactionRetStorage{}, nil, err
 	}
 	ret := &corepb.TransactionRet{}
 	if err := proto.Unmarshal(stored.payload, ret); err != nil {
-		return nil, err
+		return decodedTransactionRetStorage{}, nil, err
 	}
 	if !transactionInfoBlockNumberMatches(ret.BlockNumber, blockNum) {
-		return nil, fmt.Errorf("rawdb: transaction ret block number %d does not match key block %d", ret.BlockNumber, blockNum)
+		return decodedTransactionRetStorage{}, nil, fmt.Errorf("rawdb: transaction ret block number %d does not match key block %d", ret.BlockNumber, blockNum)
 	}
 	for txIndex, info := range ret.Transactioninfo {
 		if info != nil && info.BlockNumber == 0 {
@@ -444,11 +483,32 @@ func decodeTransactionRetForBlockWithBlock(db *ChainDB, data []byte, blockNum ui
 			info.BlockTimeStamp = ret.BlockTimeStamp
 		}
 		if err := validateTransactionInfoForBlockKey(blockNum, txIndex, info, "read transaction infos by block"); err != nil {
-			return nil, err
+			return decodedTransactionRetStorage{}, nil, err
 		}
+	}
+	return stored, ret, nil
+}
+
+func decodeTransactionRetForBlockWithBlock(db *ChainDB, data []byte, blockNum uint64, block *types.Block) ([]*corepb.TransactionInfo, error) {
+	stored, ret, err := decodeTransactionRetEnvelope(data, blockNum)
+	if err != nil {
+		return nil, err
 	}
 	if stored.externalLogs {
 		if err := hydrateExternalTransactionInfoLogsWithBlock(db, blockNum, ret.Transactioninfo, stored.expectedLogCount, block); err != nil {
+			return nil, err
+		}
+	}
+	return ret.Transactioninfo, nil
+}
+
+func decodeTransactionRetForBlockWithIdentity(db *ChainDB, data []byte, blockNum uint64, hasIdentity bool, blockHash common.Hash, txHashes []common.Hash) ([]*corepb.TransactionInfo, error) {
+	stored, ret, err := decodeTransactionRetEnvelope(data, blockNum)
+	if err != nil {
+		return nil, err
+	}
+	if stored.externalLogs {
+		if err := hydrateExternalTransactionInfoLogsForIdentity(db, blockNum, ret.Transactioninfo, stored.expectedLogCount, hasIdentity, blockHash, txHashes); err != nil {
 			return nil, err
 		}
 	}

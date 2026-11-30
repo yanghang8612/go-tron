@@ -2919,3 +2919,90 @@ func BenchmarkPrunePendingPrefixHotContractStorage(b *testing.B) {
 		batch.prunePending(uint64(i + 1))
 	}
 }
+
+func TestAccountKVPendingOwnerDomainFilter(t *testing.T) {
+	batch := newAccountKVLatestBatch(rawdb.NewMemoryDatabase(), nil)
+	ownerA := testAddr(0xa1)
+	ownerB := testAddr(0xa2)
+	key1 := []byte("slot-1")
+	key2 := []byte("slot-2")
+
+	if batch.mayHavePendingKV(ownerA, kvdomains.ContractStorage) {
+		t.Fatal("empty batch must report false")
+	}
+
+	// Put, overwrite (count unchanged), delete, and miss short-circuit.
+	batch.commitBlock = 1
+	batch.rememberPut(ownerA, 0, kvdomains.ContractStorage, key1, []byte("v1"))
+	if !batch.mayHavePendingKV(ownerA, kvdomains.ContractStorage) {
+		t.Fatal("inserted owner/domain must pass filter")
+	}
+	if batch.pendingFilterCount != 1 {
+		t.Fatalf("pendingFilterCount=%d want 1", batch.pendingFilterCount)
+	}
+	batch.rememberPut(ownerA, 0, kvdomains.ContractStorage, key1, []byte("v2"))
+	if batch.pendingFilterCount != 1 {
+		t.Fatalf("overwrite changed pendingFilterCount=%d want 1", batch.pendingFilterCount)
+	}
+	batch.rememberDelete(ownerA, 0, kvdomains.ContractStorage, key1)
+	batch.commitBlock = 2
+	batch.rememberPut(ownerA, 0, kvdomains.ContractStorage, key2, []byte("v3"))
+	if batch.pendingFilterCount != 2 {
+		t.Fatalf("pendingFilterCount=%d want 2", batch.pendingFilterCount)
+	}
+
+	val, ok, err := batch.readLatest(ownerA, 0, kvdomains.ContractStorage, key1)
+	if err != nil || ok || val != nil {
+		t.Fatalf("deleted pending lookup got (%v, %v, %v)", val, ok, err)
+	}
+	val, ok, err = batch.readLatest(ownerA, 0, kvdomains.ContractStorage, key2)
+	if err != nil || !ok || string(val) != "v3" {
+		t.Fatalf("live pending lookup got (%q, %v, %v)", val, ok, err)
+	}
+	if pendingOwnerDomainBucket(ownerB.AccountID(), kvdomains.AccountAssetV2) != pendingOwnerDomainBucket(ownerA.AccountID(), kvdomains.ContractStorage) {
+		if batch.mayHavePendingKV(ownerB, kvdomains.AccountAssetV2) {
+			t.Fatal("unrelated (owner, domain) in distinct bucket should be filtered out")
+		}
+	}
+
+	// Prune block 1 leaves block 2 alive, then prune block 2 drains completely.
+	batch.prunePending(1)
+	if batch.pendingFilterCount != 1 {
+		t.Fatalf("after partial prune pendingFilterCount=%d want 1", batch.pendingFilterCount)
+	}
+	if !batch.mayHavePendingKV(ownerA, kvdomains.ContractStorage) {
+		t.Fatal("remaining block 2 entry must still pass filter")
+	}
+	batch.prunePending(2)
+	if batch.pendingFilterCount != 0 || batch.mayHavePendingKV(ownerA, kvdomains.ContractStorage) {
+		t.Fatalf("after full prune count=%d mayHave=%v", batch.pendingFilterCount, batch.mayHavePendingKV(ownerA, kvdomains.ContractStorage))
+	}
+
+	// Direct map mutation without indexPendingKey falls back cleanly via count mismatch.
+	batch.pending[accountKVLatestPendingLookupKey(ownerB, 0, kvdomains.SystemReward, key1)] = accountKVLatestPending{value: []byte("direct")}
+	if !batch.mayHavePendingKV(ownerB, kvdomains.SystemReward) {
+		t.Fatal("direct map mutation must bypass bucket filter via count mismatch")
+	}
+	if val, ok, err := batch.readLatest(ownerB, 0, kvdomains.SystemReward, key1); err != nil || !ok || string(val) != "direct" {
+		t.Fatalf("direct map lookup failed: (%q, %v, %v)", val, ok, err)
+	}
+	batch.clearPending()
+	if batch.pendingFilterCount != 0 || batch.pendingFilterSaturated {
+		t.Fatal("clearPending did not reset filter")
+	}
+
+	// Bucket saturation triggers sticky fallback until drained or cleared.
+	bucket := pendingOwnerDomainBucket(ownerA.AccountID(), kvdomains.ContractStorage)
+	batch.pendingOwnerDomainFilter[bucket] = 65535
+	batch.rememberPut(ownerA, 0, kvdomains.ContractStorage, key1, []byte("sat"))
+	if !batch.pendingFilterSaturated {
+		t.Fatal("expected bucket saturation flag on MaxUint16 overflow")
+	}
+	if !batch.mayHavePendingKV(ownerB, kvdomains.AccountAssetV2) {
+		t.Fatal("saturated filter must conservatively allow lookups")
+	}
+	batch.prunePending(batch.commitBlock)
+	if batch.pendingFilterSaturated || batch.pendingFilterCount != 0 {
+		t.Fatalf("draining batch must clear saturation: sat=%v count=%d", batch.pendingFilterSaturated, batch.pendingFilterCount)
+	}
+}

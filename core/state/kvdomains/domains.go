@@ -99,10 +99,19 @@ var registry = map[KVDomain]string{
 	WitnessVoteState:            "WitnessVoteState",
 }
 
+const maxRegisteredDomain = WitnessVoteState
+
+var registeredTable = func() [maxRegisteredDomain + 1]bool {
+	var tbl [maxRegisteredDomain + 1]bool
+	for d := range registry {
+		tbl[d] = true
+	}
+	return tbl
+}()
+
 // IsRegistered reports whether d is a known domain.
 func IsRegistered(d KVDomain) bool {
-	_, ok := registry[d]
-	return ok
+	return d <= maxRegisteredDomain && registeredTable[d]
 }
 
 // Name returns the registered name for d, or "" if unregistered.
