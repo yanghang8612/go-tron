@@ -92,7 +92,7 @@ func (v *stateHistoryQueryTailView) iteratePlannedOwnersLocked(ctx context.Conte
 		newBytes += c.next.bytes
 	}
 	stopped := false
-	err := iterateStateHistorySelectedOwnersTail(ctx, v.StateKVHistoryReader, from, to, func(candidate common.Address) bool {
+	err := iterateStateHistorySelectedOwnersTail(ctx, v, from, to, func(candidate common.Address) bool {
 		return collect[candidate] != nil
 	}, func(row *StateDomainChange) (bool, error) {
 		c := collect[row.Owner]

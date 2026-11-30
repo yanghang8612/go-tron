@@ -1670,7 +1670,7 @@ func ReadFirstStateDomainChangeByKeyBlockRangeContext(ctx context.Context, db St
 			kStr := string(latestKey)
 			wantedLatest := map[string]string{kStr: kStr}
 			out := make(map[string]*StateDomainChange, 1)
-			if err := readFirstStateHistoryTailKeys(ctx, view, directFrom, headBlock, targetTxNum, headTxNum, wantedLatest, out); err != nil {
+			if err := readFirstStateHistoryTailOwnerKeys(ctx, view, directFrom, headBlock, targetTxNum, headTxNum, owner, wantedLatest, out); err != nil {
 				return nil, err
 			}
 			return out[kStr], nil
@@ -1765,7 +1765,7 @@ func ReadFirstStateKVChangesByKeysBlockRangeContext(ctx context.Context, db Stat
 		for keyString, rawKey := range wanted {
 			wantedLatest[string(StateKVLatestCommitmentKey(owner, generation, domain, rawKey))] = keyString
 		}
-		if err := readFirstStateHistoryTailKeys(ctx, view, directFrom, headBlock, targetTxNum, headTxNum, wantedLatest, first); err != nil {
+		if err := readFirstStateHistoryTailOwnerKeys(ctx, view, directFrom, headBlock, targetTxNum, headTxNum, owner, wantedLatest, first); err != nil {
 			return nil, err
 		}
 		return first, nil

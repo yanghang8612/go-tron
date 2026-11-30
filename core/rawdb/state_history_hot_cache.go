@@ -7,35 +7,72 @@ import (
 	"encoding/binary"
 	"sort"
 	"sync"
+
+	"github.com/tronprotocol/go-tron/common"
 )
 
 const (
 	stateHistoryHotChunkCacheBytes       = uint64(16 << 20)
 	stateHistoryHotChunkCacheEntries     = 1024
-	stateHistoryHotBlockCacheBytes       = 24 << 20
-	stateHistoryHotBlockCacheEntries     = 96
-	stateHistoryHotBlockMaxEntryBytes    = 4 << 20
-	stateHistoryHotBlockTipWindow        = uint64(128)
+	stateHistoryHotOwnerBlockCacheBytes  = 16 << 20
+	stateHistoryHotOwnerBlockEntries     = 16384
+	stateHistoryHotOwnerBlockMaxBytes    = 128 << 10
+	stateHistoryHotOwnerBlockMaxKeys     = 512
+	stateHistoryHotKeyBlockCacheBytes    = 8 << 20
+	stateHistoryHotKeyBlockEntries       = 32768
+	stateHistoryHotKeyBlockMaxEntryBytes = 64 << 10
 	stateHistorySolidPostingCacheBytes   = 8 << 20
 	stateHistorySolidPostingCacheEntries = 8192
 	stateHistorySolidPostingMaxEntrySize = 256 << 10
 )
 
-type hotTailBlockKey struct {
+type hotTailOwnerBlockKey struct {
+	blockNum uint64
+	digest   [32]byte
+	owner    common.Address
+}
+
+type hotTailOwnerBlockEntry struct {
+	empty bool
+	minTx uint64
+	maxTx uint64
+	byKey map[string]*StateDomainChange
+	bytes int
+}
+
+type hotTailOwnerBlockSlot struct {
+	key   hotTailOwnerBlockKey
+	entry *hotTailOwnerBlockEntry
+	used  bool
+}
+
+type hotTailKeyBlockKey struct {
+	blockNum  uint64
+	digest    [32]byte
+	latestKey string
+}
+
+type hotTailKeyBlockEntry struct {
+	hit   *StateDomainChange
+	bytes int
+}
+
+type hotTailKeyBlockSlot struct {
+	key   hotTailKeyBlockKey
+	entry hotTailKeyBlockEntry
+	used  bool
+	valid bool
+}
+
+type hotTailBlockRef struct {
 	blockNum uint64
 	digest   [32]byte
 }
 
-type hotTailBlockEntry struct {
-	minTx, maxTx uint64
-	byKey        map[string]*StateDomainChange
-	bytes        int
-}
-
-type hotTailBlockSlot struct {
-	key   hotTailBlockKey
-	entry *hotTailBlockEntry
-	used  bool
+type hotTailRequestOwnerSummary struct {
+	from, to, targetTx, headTx uint64
+	byKey                      map[string]*StateDomainChange
+	blocks                     []hotTailBlockRef
 }
 
 type solidPostingProof struct {
@@ -52,15 +89,23 @@ type solidPostingSlot struct {
 }
 
 // StateHistoryHotTailCache bounds cross-request in-memory caching for hot-tail
-// shared chunk payloads, decoded near-tip block first-change maps, and
-// solidified hot-Pebble posting interval proofs.
+// shared chunk payloads, compact owner-block maps, large-owner per-key proofs,
+// and solidified hot-Pebble posting interval proofs.
 type StateHistoryHotTailCache struct {
-	blockMu        sync.Mutex
-	chunks         *StateHistoryChunkCache
-	blockSlots     []hotTailBlockSlot
-	blockIndex     map[hotTailBlockKey]int
-	blockHand      int
-	blockUsedBytes int
+	chunkMu sync.Mutex
+	chunks  *StateHistoryChunkCache
+
+	ownerMu        sync.Mutex
+	ownerSlots     []hotTailOwnerBlockSlot
+	ownerIndex     map[hotTailOwnerBlockKey]int
+	ownerHand      int
+	ownerUsedBytes int
+
+	keyMu        sync.Mutex
+	keySlots     []hotTailKeyBlockSlot
+	keyIndex     map[hotTailKeyBlockKey]int
+	keyHand      int
+	keyUsedBytes int
 
 	postingMu        sync.Mutex
 	postingGen       uint64
@@ -74,23 +119,34 @@ type StateHistoryHotTailCache struct {
 func NewStateHistoryHotTailCache() *StateHistoryHotTailCache {
 	return &StateHistoryHotTailCache{
 		chunks:       newStateHistoryChunkCache(stateHistoryHotChunkCacheBytes, stateHistoryHotChunkCacheEntries, nil),
-		blockIndex:   make(map[hotTailBlockKey]int),
+		ownerIndex:   make(map[hotTailOwnerBlockKey]int),
+		keyIndex:     make(map[hotTailKeyBlockKey]int),
 		postingIndex: make(map[string]int),
 	}
 }
 
-// Reset discards all cached blocks, chunk payloads, and solidified posting proofs.
+// Reset discards all cached chunk payloads, owner/key block entries, and solidified posting proofs.
 func (c *StateHistoryHotTailCache) Reset() {
 	if c == nil {
 		return
 	}
-	c.blockMu.Lock()
+	c.chunkMu.Lock()
 	c.chunks = newStateHistoryChunkCache(stateHistoryHotChunkCacheBytes, stateHistoryHotChunkCacheEntries, nil)
-	c.blockSlots = nil
-	clear(c.blockIndex)
-	c.blockHand = 0
-	c.blockUsedBytes = 0
-	c.blockMu.Unlock()
+	c.chunkMu.Unlock()
+
+	c.ownerMu.Lock()
+	c.ownerSlots = nil
+	clear(c.ownerIndex)
+	c.ownerHand = 0
+	c.ownerUsedBytes = 0
+	c.ownerMu.Unlock()
+
+	c.keyMu.Lock()
+	c.keySlots = nil
+	clear(c.keyIndex)
+	c.keyHand = 0
+	c.keyUsedBytes = 0
+	c.keyMu.Unlock()
 
 	c.postingMu.Lock()
 	c.postingGen++
@@ -105,68 +161,139 @@ func (c *StateHistoryHotTailCache) chunkCache() *StateHistoryChunkCache {
 	if c == nil {
 		return nil
 	}
-	c.blockMu.Lock()
+	c.chunkMu.Lock()
 	ch := c.chunks
-	c.blockMu.Unlock()
+	c.chunkMu.Unlock()
 	return ch
 }
 
-func (c *StateHistoryHotTailCache) getBlock(blockNum uint64, digest [32]byte) *hotTailBlockEntry {
+func (c *StateHistoryHotTailCache) getOwnerBlock(blockNum uint64, digest [32]byte, owner common.Address) *hotTailOwnerBlockEntry {
 	if c == nil {
 		return nil
 	}
-	key := hotTailBlockKey{blockNum: blockNum, digest: digest}
-	c.blockMu.Lock()
-	defer c.blockMu.Unlock()
-	idx, ok := c.blockIndex[key]
+	key := hotTailOwnerBlockKey{blockNum: blockNum, digest: digest, owner: owner}
+	c.ownerMu.Lock()
+	defer c.ownerMu.Unlock()
+	idx, ok := c.ownerIndex[key]
 	if !ok {
 		return nil
 	}
-	c.blockSlots[idx].used = true
-	return c.blockSlots[idx].entry
+	c.ownerSlots[idx].used = true
+	return c.ownerSlots[idx].entry
 }
 
-func (c *StateHistoryHotTailCache) putBlock(blockNum uint64, digest [32]byte, entry *hotTailBlockEntry) {
-	if c == nil || entry == nil || entry.bytes <= 0 || entry.bytes > stateHistoryHotBlockMaxEntryBytes {
+func (c *StateHistoryHotTailCache) putOwnerBlock(blockNum uint64, digest [32]byte, owner common.Address, entry *hotTailOwnerBlockEntry) {
+	if c == nil || entry == nil || entry.bytes <= 0 || entry.bytes > stateHistoryHotOwnerBlockMaxBytes {
 		return
 	}
-	key := hotTailBlockKey{blockNum: blockNum, digest: digest}
-	c.blockMu.Lock()
-	defer c.blockMu.Unlock()
-	if idx, ok := c.blockIndex[key]; ok {
-		c.blockSlots[idx].used = true
+	key := hotTailOwnerBlockKey{blockNum: blockNum, digest: digest, owner: owner}
+	c.ownerMu.Lock()
+	defer c.ownerMu.Unlock()
+	if idx, ok := c.ownerIndex[key]; ok {
+		c.ownerSlots[idx].used = true
 		return
 	}
-	for len(c.blockIndex) > 0 && (len(c.blockIndex) >= stateHistoryHotBlockCacheEntries || c.blockUsedBytes+entry.bytes > stateHistoryHotBlockCacheBytes) {
-		slot := &c.blockSlots[c.blockHand]
+	for len(c.ownerIndex) > 0 && (len(c.ownerIndex) >= stateHistoryHotOwnerBlockEntries || c.ownerUsedBytes+entry.bytes > stateHistoryHotOwnerBlockCacheBytes) {
+		slot := &c.ownerSlots[c.ownerHand]
 		if slot.entry != nil {
 			if !slot.used {
-				delete(c.blockIndex, slot.key)
-				c.blockUsedBytes -= slot.entry.bytes
+				delete(c.ownerIndex, slot.key)
+				c.ownerUsedBytes -= slot.entry.bytes
 				slot.entry = nil
 			} else {
 				slot.used = false
 			}
 		}
-		c.blockHand = (c.blockHand + 1) % len(c.blockSlots)
+		c.ownerHand = (c.ownerHand + 1) % len(c.ownerSlots)
 	}
-	if len(c.blockSlots) < stateHistoryHotBlockCacheEntries {
-		idx := len(c.blockSlots)
-		c.blockSlots = append(c.blockSlots, hotTailBlockSlot{key: key, entry: entry, used: true})
-		c.blockIndex[key] = idx
-		c.blockUsedBytes += entry.bytes
+	if len(c.ownerSlots) < stateHistoryHotOwnerBlockEntries {
+		idx := len(c.ownerSlots)
+		c.ownerSlots = append(c.ownerSlots, hotTailOwnerBlockSlot{key: key, entry: entry, used: true})
+		c.ownerIndex[key] = idx
+		c.ownerUsedBytes += entry.bytes
 		return
 	}
 	for {
-		slot := &c.blockSlots[c.blockHand]
+		slot := &c.ownerSlots[c.ownerHand]
 		if slot.entry == nil {
-			*slot = hotTailBlockSlot{key: key, entry: entry, used: true}
-			c.blockIndex[key] = c.blockHand
-			c.blockUsedBytes += entry.bytes
-			c.blockHand = (c.blockHand + 1) % len(c.blockSlots)
+			*slot = hotTailOwnerBlockSlot{key: key, entry: entry, used: true}
+			c.ownerIndex[key] = c.ownerHand
+			c.ownerUsedBytes += entry.bytes
+			c.ownerHand = (c.ownerHand + 1) % len(c.ownerSlots)
 			return
 		}
-		c.blockHand = (c.blockHand + 1) % len(c.blockSlots)
+		c.ownerHand = (c.ownerHand + 1) % len(c.ownerSlots)
+	}
+}
+
+func (c *StateHistoryHotTailCache) getKeyBlock(blockNum uint64, digest [32]byte, latestKey string) (*StateDomainChange, bool) {
+	if c == nil {
+		return nil, false
+	}
+	key := hotTailKeyBlockKey{blockNum: blockNum, digest: digest, latestKey: latestKey}
+	c.keyMu.Lock()
+	defer c.keyMu.Unlock()
+	idx, ok := c.keyIndex[key]
+	if !ok {
+		return nil, false
+	}
+	slot := &c.keySlots[idx]
+	slot.used = true
+	if slot.entry.hit == nil {
+		return nil, true
+	}
+	return cloneStateDomainChange(slot.entry.hit), true
+}
+
+func (c *StateHistoryHotTailCache) putKeyBlock(blockNum uint64, digest [32]byte, latestKey string, hit *StateDomainChange) {
+	if c == nil || latestKey == "" {
+		return
+	}
+	size := 160 + len(latestKey)
+	if hit != nil {
+		size += len(hit.Key) + len(hit.Prev) + len(hit.Next)
+	}
+	if size > stateHistoryHotKeyBlockMaxEntryBytes {
+		return
+	}
+	key := hotTailKeyBlockKey{blockNum: blockNum, digest: digest, latestKey: latestKey}
+	entry := hotTailKeyBlockEntry{hit: cloneStateDomainChange(hit), bytes: size}
+	c.keyMu.Lock()
+	defer c.keyMu.Unlock()
+	if idx, ok := c.keyIndex[key]; ok {
+		c.keySlots[idx].used = true
+		return
+	}
+	for len(c.keyIndex) > 0 && (len(c.keyIndex) >= stateHistoryHotKeyBlockEntries || c.keyUsedBytes+size > stateHistoryHotKeyBlockCacheBytes) {
+		slot := &c.keySlots[c.keyHand]
+		if slot.valid {
+			if !slot.used {
+				delete(c.keyIndex, slot.key)
+				c.keyUsedBytes -= slot.entry.bytes
+				*slot = hotTailKeyBlockSlot{}
+			} else {
+				slot.used = false
+			}
+		}
+		c.keyHand = (c.keyHand + 1) % len(c.keySlots)
+	}
+	if len(c.keySlots) < stateHistoryHotKeyBlockEntries {
+		idx := len(c.keySlots)
+		c.keySlots = append(c.keySlots, hotTailKeyBlockSlot{key: key, entry: entry, used: true, valid: true})
+		c.keyIndex[key] = idx
+		c.keyUsedBytes += size
+		return
+	}
+	for {
+		slot := &c.keySlots[c.keyHand]
+		if !slot.valid {
+			*slot = hotTailKeyBlockSlot{key: key, entry: entry, used: true, valid: true}
+			c.keyIndex[key] = c.keyHand
+			c.keyUsedBytes += size
+			c.keyHand = (c.keyHand + 1) % len(c.keySlots)
+			return
+		}
+		c.keyHand = (c.keyHand + 1) % len(c.keySlots)
 	}
 }
 
@@ -364,15 +491,31 @@ func stateHistoryPackDigest(value []byte, blockNum uint64) ([32]byte, bool) {
 	return sha256.Sum256(value), true
 }
 
-// readFirstStateHistoryTailKeys scans the unindexed hot changeset tail once for
-// the exact canonical latest keys in wantedLatest (canonicalLatestKey -> callerKey).
-// When hotCache is attached, recent tip packs are content-addressed and indexed
-// in memory across requests while bypassing cache on repaired (seq > 0) blocks
-// or partial sub-block TxNum windows.
-func readFirstStateHistoryTailKeys(
+func backfillKeyBlocksFromSummary(hotCache *StateHistoryHotTailCache, blocks []hotTailBlockRef, latestKey string, hit *StateDomainChange) {
+	if hotCache == nil || latestKey == "" {
+		return
+	}
+	for _, b := range blocks {
+		if hit == nil || b.blockNum < hit.BlockNum {
+			hotCache.putKeyBlock(b.blockNum, b.digest, latestKey, nil)
+		} else if b.blockNum == hit.BlockNum {
+			hotCache.putKeyBlock(b.blockNum, b.digest, latestKey, hit)
+			return
+		}
+	}
+}
+
+// readFirstStateHistoryTailOwnerKeys resolves earliest tail mutations for one
+// owner and exact canonical keys (`canonicalLatestKey -> callerKey`). Compact
+// owners (such as SystemAccountAddress and regular accounts) use owner-span
+// selective decoding + per-(block, digest, owner) caching, while high-churn
+// owners (e.g. USDT) use bounded per-request summaries and per-(block, digest, key)
+// point proofs so unrelated account mutations never pollute the cache.
+func readFirstStateHistoryTailOwnerKeys(
 	ctx context.Context,
 	view *stateHistoryQueryTailView,
 	directFrom, headBlock, targetTxNum, headTxNum uint64,
+	owner common.Address,
 	wantedLatest map[string]string,
 	first map[string]*StateDomainChange,
 ) error {
@@ -382,10 +525,31 @@ func readFirstStateHistoryTailKeys(
 	if directFrom > headBlock || targetTxNum >= headTxNum || len(wantedLatest) == 0 {
 		return nil
 	}
+
+	view.mu.Lock()
+	summary := view.ownerTailFirst[owner]
+	view.mu.Unlock()
+	if summary != nil && summary.from == directFrom && summary.to == headBlock && summary.targetTx == targetTxNum && summary.headTx == headTxNum {
+		for kStr, callerKey := range wantedLatest {
+			row := summary.byKey[kStr]
+			if row != nil {
+				first[callerKey] = cloneStateDomainChange(row)
+				delete(wantedLatest, kStr)
+			}
+			backfillKeyBlocksFromSummary(view.hotCache, summary.blocks, kStr, row)
+		}
+		return nil
+	}
+
 	var start [8]byte
 	binary.BigEndian.PutUint64(start[:], directFrom)
 	it := view.StateKVHistoryReader.NewIterator(stateChangeSetPrefix, start[:])
 	defer it.Release()
+
+	type compactSeed struct {
+		ref   hotTailBlockRef
+		entry *hotTailOwnerBlockEntry
+	}
 
 	var (
 		block     uint64
@@ -394,24 +558,113 @@ func readFirstStateHistoryTailKeys(
 		repairs   map[uint64]*StateDomainChange
 		scratch   StateDomainChange
 		keyBuf    []byte
+
+		precedingCompact []compactSeed
+		sawLargeOwner    bool
+		stoppedEarly     bool
+
+		reqSummary          *hotTailRequestOwnerSummary
+		reqSummaryBytes     int
+		reqSummaryAbandoned bool
 	)
 
-	recordRow := func(row *StateDomainChange) error {
-		if !stateDomainChangeInTxWindow(row, targetTxNum, headTxNum) {
-			return nil
+	abandonReqSummary := func() {
+		reqSummaryAbandoned = true
+		if reqSummary != nil {
+			reqSummary.byKey = nil
+			reqSummary.blocks = nil
+			reqSummary = nil
+		}
+		precedingCompact = nil
+	}
+
+	recordSummaryRow := func(kStr string, row *StateDomainChange) {
+		if reqSummaryAbandoned || reqSummary == nil {
+			return
+		}
+		if _, exists := reqSummary.byKey[kStr]; exists {
+			return
+		}
+		sz := 256 + len(kStr) + len(row.Key) + len(row.Prev) + len(row.Next)
+		if reqSummaryBytes+sz > stateHistoryQueryTailBytes || len(reqSummary.byKey)+1 > stateHistoryQueryTailRows {
+			abandonReqSummary()
+			return
+		}
+		reqSummary.byKey[kStr] = cloneStateDomainChange(row)
+		reqSummaryBytes += sz
+	}
+
+	ensureReqSummary := func() {
+		if reqSummaryAbandoned || reqSummary != nil {
+			return
+		}
+		reqSummary = &hotTailRequestOwnerSummary{
+			from:     directFrom,
+			to:       headBlock,
+			targetTx: targetTxNum,
+			headTx:   headTxNum,
+			byKey:    make(map[string]*StateDomainChange),
+		}
+		reqSummaryBytes = 128
+		for _, seed := range precedingCompact {
+			if seed.entry == nil {
+				abandonReqSummary()
+				return
+			}
+			if !seed.entry.empty {
+				for kStr, row := range seed.entry.byKey {
+					recordSummaryRow(kStr, row)
+					if reqSummaryAbandoned {
+						return
+					}
+				}
+			}
+			reqSummary.blocks = append(reqSummary.blocks, seed.ref)
+		}
+		precedingCompact = nil
+	}
+
+	recordCompactBlock := func(num uint64, digest [32]byte, digestOK bool, entry *hotTailOwnerBlockEntry) {
+		if reqSummaryAbandoned || !digestOK || entry == nil {
+			abandonReqSummary()
+			return
+		}
+		cleanForWindow := entry.empty || (targetTxNum < entry.minTx && entry.maxTx <= headTxNum)
+		if !cleanForWindow {
+			abandonReqSummary()
+			return
+		}
+		ref := hotTailBlockRef{blockNum: num, digest: digest}
+		if reqSummary != nil {
+			if !entry.empty {
+				for kStr, row := range entry.byKey {
+					recordSummaryRow(kStr, row)
+					if reqSummaryAbandoned {
+						return
+					}
+				}
+			}
+			reqSummary.blocks = append(reqSummary.blocks, ref)
+			return
+		}
+		precedingCompact = append(precedingCompact, compactSeed{ref: ref, entry: entry})
+	}
+
+	recordRow := func(row *StateDomainChange) {
+		if row.Owner != owner || !stateDomainChangeInTxWindow(row, targetTxNum, headTxNum) {
+			return
 		}
 		var err error
 		keyBuf, err = appendStateDomainChangeLatestKey(keyBuf[:0], row)
 		if err != nil {
-			return nil
+			return
 		}
-		callerKey, ok := wantedLatest[string(keyBuf)]
-		if !ok {
-			return nil
+		kStr := string(keyBuf)
+		recordSummaryRow(kStr, row)
+		if callerKey, ok := wantedLatest[kStr]; ok {
+			first[callerKey] = cloneStateDomainChange(row)
+			delete(wantedLatest, kStr)
 		}
-		first[callerKey] = cloneStateDomainChange(row)
-		delete(wantedLatest, string(keyBuf))
-		return nil
 	}
 
 	flushBlock := func(num uint64) (bool, error) {
@@ -423,104 +676,180 @@ func readFirstStateHistoryTailKeys(
 		}
 		if len(repairs) == 0 && len(seq0Value) > 0 {
 			digest, digestOK := stateHistoryPackDigest(seq0Value, num)
-			var entry *hotTailBlockEntry
+			var ownerEntry *hotTailOwnerBlockEntry
 			if digestOK && view.hotCache != nil {
-				entry = view.hotCache.getBlock(num, digest)
+				ownerEntry = view.hotCache.getOwnerBlock(num, digest, owner)
 			}
-			if entry == nil {
-				var (
-					buildEntry *hotTailBlockEntry
-					tooLarge   bool
-					minTx      = uint64(^uint64(0))
-					maxTx      uint64
-				)
-				canCache := digestOK && view.hotCache != nil && headBlock >= num && headBlock-num < stateHistoryHotBlockTipWindow
-				if canCache {
-					buildEntry = &hotTailBlockEntry{
-						byKey: make(map[string]*StateDomainChange),
-						bytes: 128,
-					}
+			if ownerEntry != nil {
+				if ownerEntry.empty {
+					recordCompactBlock(num, digest, digestOK, ownerEntry)
+					return len(wantedLatest) > 0, nil
 				}
-				_, err := iteratePersistedStateDomainChangeBlockBorrowedWithScratch(seq0Value, num, &scratch, func(row *StateDomainChange) (bool, error) {
-					if err := ctx.Err(); err != nil {
-						return false, err
-					}
-					if buildEntry != nil && !tooLarge {
-						if row.TxNum < minTx {
-							minTx = row.TxNum
-						}
-						if row.TxNum > maxTx {
-							maxTx = row.TxNum
-						}
-						var kerr error
-						keyBuf, kerr = appendStateDomainChangeLatestKey(keyBuf[:0], row)
-						if kerr != nil {
-							tooLarge = true
-						} else {
-							kStr := string(keyBuf)
-							prev, exists := buildEntry.byKey[kStr]
-							if !exists || row.TxNum < prev.TxNum || (row.TxNum == prev.TxNum && row.Seq < prev.Seq) {
-								sz := 0
-								if !exists {
-									sz = 192 + len(kStr) + len(row.Key) + len(row.Prev) + len(row.Next)
-								} else {
-									sz = (len(row.Key) + len(row.Prev) + len(row.Next)) - (len(prev.Key) + len(prev.Prev) + len(prev.Next))
-								}
-								if buildEntry.bytes+sz > stateHistoryHotBlockMaxEntryBytes {
-									tooLarge = true
-									buildEntry.byKey = nil
-								} else {
-									buildEntry.byKey[kStr] = cloneStateDomainChange(row)
-									buildEntry.bytes += sz
-								}
-							}
+				if targetTxNum < ownerEntry.minTx && ownerEntry.maxTx <= headTxNum {
+					for kStr, callerKey := range wantedLatest {
+						if row := ownerEntry.byKey[kStr]; row != nil {
+							first[callerKey] = cloneStateDomainChange(row)
+							delete(wantedLatest, kStr)
 						}
 					}
-					_ = recordRow(row)
-					if len(wantedLatest) == 0 && (buildEntry == nil || tooLarge) {
+					recordCompactBlock(num, digest, digestOK, ownerEntry)
+					if len(wantedLatest) == 0 {
+						stoppedEarly = true
 						return false, nil
 					}
 					return true, nil
-				}, view)
-				if err == nil {
-					if buildEntry != nil && !tooLarge && len(buildEntry.byKey) > 0 {
-						buildEntry.minTx, buildEntry.maxTx = minTx, maxTx
-						view.hotCache.putBlock(num, digest, buildEntry)
-					}
-					return len(wantedLatest) > 0, nil
 				}
-				if ctx.Err() != nil {
-					return false, ctx.Err()
-				}
-				if isStateHistorySharedPack(seq0Value) {
-					return false, err
-				}
-				row, legacyErr := decodePersistedStateDomainChange(seq0Value, num, 0)
-				if legacyErr != nil {
-					return false, err
-				}
-				_ = recordRow(row)
-				return len(wantedLatest) > 0, nil
+				// Sub-block TxNum boundary: fall through to exact single-owner decode without mutating ownerBlocks.
 			}
-			// Cached block entry hit.
-			if targetTxNum < entry.minTx && entry.maxTx <= headTxNum {
+
+			// Check per-key cache when ownerEntry was a miss (typically large high-churn owners).
+			unresolved := make(map[string]struct{}, len(wantedLatest))
+			if ownerEntry == nil && digestOK && view.hotCache != nil {
 				for kStr, callerKey := range wantedLatest {
-					if row := entry.byKey[kStr]; row != nil {
-						first[callerKey] = cloneStateDomainChange(row)
-						delete(wantedLatest, kStr)
+					hit, ok := view.hotCache.getKeyBlock(num, digest, kStr)
+					if ok {
+						if hit == nil {
+							continue
+						}
+						if hit.TxNum > targetTxNum && hit.TxNum <= headTxNum {
+							first[callerKey] = hit
+							delete(wantedLatest, kStr)
+							continue
+						}
 					}
+					unresolved[kStr] = struct{}{}
 				}
-				return len(wantedLatest) > 0, nil
+				if len(unresolved) == 0 {
+					// We skipped decoding this block's non-wanted rows; never publish an incomplete per-request summary.
+					abandonReqSummary()
+					if len(wantedLatest) == 0 {
+						stoppedEarly = true
+						return false, nil
+					}
+					return true, nil
+				}
+			} else {
+				for kStr := range wantedLatest {
+					unresolved[kStr] = struct{}{}
+				}
 			}
-			_, err := iteratePersistedStateDomainChangeBlockBorrowedWithScratch(seq0Value, num, &scratch, func(row *StateDomainChange) (bool, error) {
+
+			var (
+				ownerBuild        *hotTailOwnerBlockEntry
+				ownerTooLarge     bool
+				ownerEmpty        = true
+				ownerMinTx        = uint64(^uint64(0))
+				ownerMaxTx        uint64
+				blockFirstWanted  = make(map[string]*StateDomainChange, len(unresolved))
+			)
+			canCacheOwner := ownerEntry == nil && digestOK && view.hotCache != nil
+			if canCacheOwner {
+				ownerBuild = &hotTailOwnerBlockEntry{
+					byKey: make(map[string]*StateDomainChange),
+					bytes: 128,
+				}
+			}
+
+			visitOwnerRow := func(row *StateDomainChange) (bool, error) {
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
-				_ = recordRow(row)
-				return len(wantedLatest) > 0, nil
-			}, view)
+				if row.Owner != owner {
+					return true, nil
+				}
+				ownerEmpty = false
+				if row.TxNum < ownerMinTx {
+					ownerMinTx = row.TxNum
+				}
+				if row.TxNum > ownerMaxTx {
+					ownerMaxTx = row.TxNum
+				}
+				var kerr error
+				keyBuf, kerr = appendStateDomainChangeLatestKey(keyBuf[:0], row)
+				if kerr != nil {
+					if ownerBuild != nil {
+						ownerTooLarge = true
+						ownerBuild.byKey = nil
+					}
+				} else {
+					kStr := string(keyBuf)
+					if ownerBuild != nil && !ownerTooLarge {
+						prev, exists := ownerBuild.byKey[kStr]
+						if !exists || row.TxNum < prev.TxNum || (row.TxNum == prev.TxNum && row.Seq < prev.Seq) {
+							sz := 0
+							if !exists {
+								sz = 192 + len(kStr) + len(row.Key) + len(row.Prev) + len(row.Next)
+							} else {
+								sz = (len(row.Key) + len(row.Prev) + len(row.Next)) - (len(prev.Key) + len(prev.Prev) + len(prev.Next))
+							}
+							if (!exists && len(ownerBuild.byKey)+1 > stateHistoryHotOwnerBlockMaxKeys) || ownerBuild.bytes+sz > stateHistoryHotOwnerBlockMaxBytes {
+								ownerTooLarge = true
+								ownerBuild.byKey = nil
+								if !sawLargeOwner {
+									sawLargeOwner = true
+									ensureReqSummary()
+								}
+							} else {
+								ownerBuild.byKey[kStr] = cloneStateDomainChange(row)
+								ownerBuild.bytes += sz
+							}
+						}
+					}
+					if _, watch := unresolved[kStr]; watch {
+						prev, exists := blockFirstWanted[kStr]
+						if !exists || row.TxNum < prev.TxNum || (row.TxNum == prev.TxNum && row.Seq < prev.Seq) {
+							blockFirstWanted[kStr] = cloneStateDomainChange(row)
+						}
+					}
+					if stateDomainChangeInTxWindow(row, targetTxNum, headTxNum) {
+						recordSummaryRow(kStr, row)
+						if callerKey, ok := wantedLatest[kStr]; ok {
+							first[callerKey] = cloneStateDomainChange(row)
+							delete(wantedLatest, kStr)
+						}
+					}
+				}
+				if len(wantedLatest) == 0 && (ownerBuild == nil || ownerTooLarge) && (reqSummary == nil || reqSummaryAbandoned) {
+					return false, nil
+				}
+				return true, nil
+			}
+
+			selected := func(candidate common.Address) bool { return candidate == owner }
+			used, err := iterateHistoryOwnerSpans(ctx, view, seq0Value, num, selected, &scratch, visitOwnerRow)
+			if err != nil {
+				return false, err
+			}
+			if !used {
+				_, err = iteratePersistedStateDomainChangeBlockBorrowedWithScratch(seq0Value, num, &scratch, visitOwnerRow, view)
+			}
 			if err == nil {
-				return len(wantedLatest) > 0, nil
+				if digestOK && canCacheOwner {
+					if !ownerTooLarge {
+						ownerBuild.empty = ownerEmpty
+						ownerBuild.minTx, ownerBuild.maxTx = ownerMinTx, ownerMaxTx
+						view.hotCache.putOwnerBlock(num, digest, owner, ownerBuild)
+						recordCompactBlock(num, digest, digestOK, ownerBuild)
+					} else {
+						for kStr := range unresolved {
+							view.hotCache.putKeyBlock(num, digest, kStr, blockFirstWanted[kStr])
+						}
+						if !reqSummaryAbandoned && reqSummary != nil {
+							if ownerEmpty || (targetTxNum < ownerMinTx && ownerMaxTx <= headTxNum) {
+								reqSummary.blocks = append(reqSummary.blocks, hotTailBlockRef{blockNum: num, digest: digest})
+							} else {
+								abandonReqSummary()
+							}
+						}
+					}
+				} else if ownerTooLarge {
+					abandonReqSummary()
+				}
+				if len(wantedLatest) == 0 {
+					stoppedEarly = true
+					return false, nil
+				}
+				return true, nil
 			}
 			if ctx.Err() != nil {
 				return false, ctx.Err()
@@ -532,20 +861,36 @@ func readFirstStateHistoryTailKeys(
 			if legacyErr != nil {
 				return false, err
 			}
-			_ = recordRow(row)
-			return len(wantedLatest) > 0, nil
+			abandonReqSummary()
+			recordRow(row)
+			if len(wantedLatest) == 0 {
+				stoppedEarly = true
+				return false, nil
+			}
+			return true, nil
 		}
 
-		// Repaired block (seq > 0 present): merge seq0 + repairs in canonical seq order without caching.
+		// Repaired block (seq > 0 present): merge seq0 + repairs for owner without caching.
+		abandonReqSummary()
 		rowsBySeq := make(map[uint64]*StateDomainChange, len(repairs)+8)
 		if len(seq0Value) > 0 {
-			_, err := iteratePersistedStateDomainChangeBlockBorrowedWithScratch(seq0Value, num, &scratch, func(row *StateDomainChange) (bool, error) {
+			selected := func(candidate common.Address) bool { return candidate == owner }
+			collectRepairOwner := func(row *StateDomainChange) (bool, error) {
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
-				rowsBySeq[row.Seq] = cloneStateDomainChange(row)
+				if row.Owner == owner {
+					rowsBySeq[row.Seq] = cloneStateDomainChange(row)
+				}
 				return true, nil
-			}, view)
+			}
+			used, err := iterateHistoryOwnerSpans(ctx, view, seq0Value, num, selected, &scratch, collectRepairOwner)
+			if err != nil {
+				return false, err
+			}
+			if !used {
+				_, err = iteratePersistedStateDomainChangeBlockBorrowedWithScratch(seq0Value, num, &scratch, collectRepairOwner, view)
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					return false, ctx.Err()
@@ -558,11 +903,17 @@ func readFirstStateHistoryTailKeys(
 				if legacyErr != nil {
 					return false, err
 				}
-				rowsBySeq[0] = row
+				if row.Owner == owner {
+					rowsBySeq[0] = row
+				}
 			}
 		}
 		for seq, row := range repairs {
-			rowsBySeq[seq] = row
+			if row.Owner == owner {
+				rowsBySeq[seq] = row
+			} else {
+				delete(rowsBySeq, seq)
+			}
 		}
 		seqs := make([]uint64, 0, len(rowsBySeq))
 		for seq := range rowsBySeq {
@@ -570,8 +921,9 @@ func readFirstStateHistoryTailKeys(
 		}
 		sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
 		for _, seq := range seqs {
-			_ = recordRow(rowsBySeq[seq])
+			recordRow(rowsBySeq[seq])
 			if len(wantedLatest) == 0 {
+				stoppedEarly = true
 				return false, nil
 			}
 		}
@@ -626,6 +978,16 @@ func readFirstStateHistoryTailKeys(
 	if err := it.Error(); err != nil {
 		return err
 	}
-	_, err := flushBlock(block)
-	return err
+	if _, err := flushBlock(block); err != nil {
+		return err
+	}
+	if sawLargeOwner && !stoppedEarly && !reqSummaryAbandoned && reqSummary != nil && ctx.Err() == nil {
+		view.mu.Lock()
+		if view.ownerTailFirst == nil {
+			view.ownerTailFirst = make(map[common.Address]*hotTailRequestOwnerSummary)
+		}
+		view.ownerTailFirst[owner] = reqSummary
+		view.mu.Unlock()
+	}
+	return nil
 }
