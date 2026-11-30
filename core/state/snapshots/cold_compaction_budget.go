@@ -174,6 +174,7 @@ func (r *Runner) hasPotentialEventLogCompaction(manifest *Manifest, busy bool) b
 	}
 	var runStart, prevEnd, runBytes uint64
 	var runCount int
+	var runAnchored bool
 	for _, ref := range evRefs[startIdx:] {
 		if ref.AggregationSteps == 0 {
 			return true
@@ -186,9 +187,11 @@ func (r *Runner) hasPotentialEventLogCompaction(manifest *Manifest, busy bool) b
 			runCount = 0
 			continue
 		}
+		anchored := ref.SourceBlockHash != ""
 		if runCount == 0 || prevEnd == math.MaxUint64 || ref.FromTxNum != prevEnd+1 ||
+			anchored != runAnchored ||
 			ref.ToTxNum-runStart >= evCfg.TargetBlocks || ref.Size > evCfg.MaxSourceMainBytes-runBytes {
-			runStart, prevEnd, runBytes, runCount = ref.FromTxNum, ref.ToTxNum, ref.Size, 1
+			runStart, prevEnd, runBytes, runCount, runAnchored = ref.FromTxNum, ref.ToTxNum, ref.Size, 1, anchored
 			continue
 		}
 		prevEnd = ref.ToTxNum
