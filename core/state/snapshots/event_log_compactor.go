@@ -463,11 +463,17 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 				}
 				start := end
 				sumBytes := refs[end].Size
+				anchored := refs[end].SourceBlockHash != ""
 				for prev := end - 1; prev >= 0; prev-- {
 					if end-prev+1 > cfg.MaxSourceSegments {
 						break
 					}
 					if refs[prev].ToTxNum == math.MaxUint64 || refs[prev+1].FromTxNum != refs[prev].ToTxNum+1 {
+						break
+					}
+					// Never mix anchored (SourceBlockHash != "") and unanchored
+					// legacy segments; EventLogSourceBlockHash requires uniform anchors.
+					if (refs[prev].SourceBlockHash != "") != anchored {
 						break
 					}
 					prevSettled, err := isSettled(prev)
@@ -567,6 +573,7 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 			}
 			end := start
 			sumBytes := refs[start].Size
+			anchored := refs[start].SourceBlockHash != ""
 			if _, err := mainVersion(start); err != nil {
 				return eventLogCompactionSelection{}, false, err
 			}
@@ -576,6 +583,11 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 					break
 				}
 				if refs[next-1].ToTxNum == math.MaxUint64 || refs[next].FromTxNum != refs[next-1].ToTxNum+1 {
+					break
+				}
+				// Never mix anchored (SourceBlockHash != "") and unanchored
+				// legacy segments; EventLogSourceBlockHash requires uniform anchors.
+				if (refs[next].SourceBlockHash != "") != anchored {
 					break
 				}
 				nextSettled, err := isSettled(next)

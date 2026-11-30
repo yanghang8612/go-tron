@@ -901,3 +901,120 @@ func TestColdBuilderHistoryMergeDoesNotStarveBehindLightweightRouting(t *testing
 		t.Fatalf("turn 4 should resume lightweight routing after yielding one merge turn: %+v", t4)
 	}
 }
+
+func TestEventLogCompactorSplitsAcrossAnchoredUnanchoredBoundary(t *testing.T) {
+	for _, newestFirst := range []bool{true, false} {
+		name := "ascending"
+		if newestFirst {
+			name = "newestFirst"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			addr := common.BytesToAddress(eventLogTestAddress(0x8b))
+			topicShared := common.Hash{0xdd}
+
+			var allRows []EventLog
+			var initialRefs []SegmentRef
+			for seg := uint64(0); seg < 4; seg++ {
+				from := seg*10 + 1
+				to := from + 9
+				var segRows []EventLog
+				for b := from; b <= to; b++ {
+					var txHash, blkHash, uniqTopic common.Hash
+					binary.BigEndian.PutUint64(txHash[24:], b*10)
+					binary.BigEndian.PutUint64(blkHash[24:], b)
+					binary.BigEndian.PutUint64(uniqTopic[24:], b)
+					row := EventLog{
+						BlockNum: b, TxIndex: 0, LogIndex: 0, TxHash: txHash, BlockHash: blkHash, Address: addr,
+						Log: &corepb.TransactionInfo_Log{
+							Address: eventLogV3PayloadAddress(addr),
+							Topics:  [][]byte{topicShared[:], uniqTopic[:]},
+							Data:    []byte("anchor-boundary-payload"),
+						},
+					}
+					segRows = append(segRows, row)
+					allRows = append(allRows, row)
+				}
+				evRef, idxRef := buildV4TestPairForCompactor(t, dir, from, to, common.Hash{byte(0x20 + seg)}, segRows)
+				if seg < 2 {
+					evRef.SourceBlockHash = ""
+				}
+				initialRefs = append(initialRefs, evRef, idxRef)
+			}
+			if err := PublishManifest(dir, NewManifest(1, 1, initialRefs)); err != nil {
+				t.Fatal(err)
+			}
+
+			cfg := EventLogCompactionConfig{
+				TargetBlocks: 65_536,
+				NewestFirst:  newestFirst,
+				PreferLegacy: true,
+			}
+
+			pass1, err := CompactEventLogs(dir, cfg)
+			if err != nil {
+				t.Fatalf("pass 1: %v", err)
+			}
+			if newestFirst {
+				if !pass1.Compacted || pass1.FromBlock != 21 || pass1.ToBlock != 40 || pass1.SourceSegments != 2 {
+					t.Fatalf("newestFirst pass 1 got [%d,%d]/%d compacted=%t, want [21,40]/2", pass1.FromBlock, pass1.ToBlock, pass1.SourceSegments, pass1.Compacted)
+				}
+				if gotAnchor := pass1.Segments[0].SourceBlockHash; gotAnchor != (common.Hash{0x23}).Hex() {
+					t.Fatalf("anchored pass 1 SourceBlockHash = %q, want %q", gotAnchor, (common.Hash{0x23}).Hex())
+				}
+			} else {
+				if !pass1.Compacted || pass1.FromBlock != 1 || pass1.ToBlock != 20 || pass1.SourceSegments != 2 {
+					t.Fatalf("ascending pass 1 got [%d,%d]/%d compacted=%t, want [1,20]/2", pass1.FromBlock, pass1.ToBlock, pass1.SourceSegments, pass1.Compacted)
+				}
+				if gotAnchor := pass1.Segments[0].SourceBlockHash; gotAnchor != "" {
+					t.Fatalf("unanchored pass 1 SourceBlockHash = %q, want empty", gotAnchor)
+				}
+			}
+
+			pass2, err := CompactEventLogs(dir, cfg)
+			if err != nil {
+				t.Fatalf("pass 2: %v", err)
+			}
+			if newestFirst {
+				if !pass2.Compacted || pass2.FromBlock != 1 || pass2.ToBlock != 20 || pass2.SourceSegments != 2 {
+					t.Fatalf("newestFirst pass 2 got [%d,%d]/%d compacted=%t, want [1,20]/2", pass2.FromBlock, pass2.ToBlock, pass2.SourceSegments, pass2.Compacted)
+				}
+				if gotAnchor := pass2.Segments[0].SourceBlockHash; gotAnchor != "" {
+					t.Fatalf("unanchored pass 2 SourceBlockHash = %q, want empty", gotAnchor)
+				}
+			} else {
+				if !pass2.Compacted || pass2.FromBlock != 21 || pass2.ToBlock != 40 || pass2.SourceSegments != 2 {
+					t.Fatalf("ascending pass 2 got [%d,%d]/%d compacted=%t, want [21,40]/2", pass2.FromBlock, pass2.ToBlock, pass2.SourceSegments, pass2.Compacted)
+				}
+				if gotAnchor := pass2.Segments[0].SourceBlockHash; gotAnchor != (common.Hash{0x23}).Hex() {
+					t.Fatalf("anchored pass 2 SourceBlockHash = %q, want %q", gotAnchor, (common.Hash{0x23}).Hex())
+				}
+			}
+
+			pass3, err := CompactEventLogs(dir, cfg)
+			if err != nil {
+				t.Fatalf("pass 3: %v", err)
+			}
+			if pass3.Compacted {
+				t.Fatalf("pass 3 unexpectedly compacted: %+v", pass3)
+			}
+
+			mgr, err := OpenManager(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []EventLog
+			if err := mgr.IterateEventLogs(1, 40, EventLogFilter{
+				Topics: [][]common.Hash{{topicShared}},
+			}, func(row EventLog) (bool, error) {
+				got = append(got, row)
+				return true, nil
+			}); err != nil {
+				t.Fatalf("IterateEventLogs: %v", err)
+			}
+			if len(got) != len(allRows) {
+				t.Fatalf("IterateEventLogs got %d rows, want %d", len(got), len(allRows))
+			}
+		})
+	}
+}
