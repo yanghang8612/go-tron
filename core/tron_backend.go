@@ -61,6 +61,62 @@ type TronBackend struct {
 	blockSubs   []chan<- *types.Block
 	filterSubs  []filterEventSubscriber
 	filterReorg bool
+
+	archiveCacheMu   sync.Mutex
+	archiveHotCache  *rawdb.StateHistoryHotTailCache
+	archiveColdCache *snapshots.HistoryColdRangeCache
+}
+
+func (b *TronBackend) archiveCaches() (*rawdb.StateHistoryHotTailCache, *snapshots.HistoryColdRangeCache) {
+	if b == nil {
+		return nil, nil
+	}
+	b.archiveCacheMu.Lock()
+	defer b.archiveCacheMu.Unlock()
+	if b.archiveHotCache == nil {
+		b.archiveHotCache = rawdb.NewStateHistoryHotTailCache()
+	}
+	if b.archiveColdCache == nil {
+		b.archiveColdCache = snapshots.NewHistoryColdRangeCache()
+	}
+	return b.archiveHotCache, b.archiveColdCache
+}
+
+func (b *TronBackend) resetArchiveCaches() {
+	if b == nil {
+		return
+	}
+	b.archiveCacheMu.Lock()
+	hot := b.archiveHotCache
+	cold := b.archiveColdCache
+	b.archiveCacheMu.Unlock()
+	if hot != nil {
+		hot.Reset()
+	}
+	if cold != nil {
+		cold.Reset()
+	}
+}
+
+func (b *TronBackend) fastSolidifiedBlockNum(headNum uint64) uint64 {
+	if b == nil || b.chain == nil {
+		return 0
+	}
+	b.chain.dynPropsCacheMu.RLock()
+	dp := b.chain.dynPropsCache
+	var n int64
+	if dp != nil {
+		n = dp.LatestSolidifiedBlockNum()
+	}
+	b.chain.dynPropsCacheMu.RUnlock()
+	if n <= 0 {
+		return 0
+	}
+	u := uint64(n)
+	if u > headNum {
+		return headNum
+	}
+	return u
 }
 
 func NewTronBackend(chain *BlockChain, pool *txpool.TxPool) *TronBackend {
@@ -3907,6 +3963,10 @@ func (b *TronBackend) historyReaderAtContext(ctx context.Context, requiredBlocks
 			if err != nil {
 				return nil, err
 			}
+			if pinned != nil {
+				_, coldCache := b.archiveCaches()
+				pinned.SetColdRangeCache(coldCache)
+			}
 			readerColdHistory = pinned
 			return func() error { release(); return nil }, nil
 		})
@@ -3927,6 +3987,10 @@ func (b *TronBackend) historyReaderAtContext(ctx context.Context, requiredBlocks
 					}
 					b.chain.chainmu.Unlock()
 					return nil, 0, tcommon.Hash{}, nil, err
+				}
+				if pinned != nil {
+					_, coldCache := b.archiveCaches()
+					pinned.SetColdRangeCache(coldCache)
 				}
 				readerColdHistory, releaseDirectCold = pinned, release
 			}
@@ -3993,7 +4057,8 @@ func (b *TronBackend) historyReaderAtContext(ctx context.Context, requiredBlocks
 		b.chain.chainmu.Unlock()
 		return nil, 0, tcommon.Hash{}, nil, fmt.Errorf("snapshot archive state: %w", snapshotErr)
 	}
-	historyDB = rawdb.WithStateHistoryQueryTailCache(historyDB)
+	hotCache, _ := b.archiveCaches()
+	historyDB = rawdb.WithStateHistoryQueryTailCacheWithHotCache(ctx, historyDB, hotCache, b.fastSolidifiedBlockNum(headNum))
 	reader := state.NewPersistentHistoryReaderWithColdHistory(historyDB, live, headNum, readerColdHistory)
 	reader.SetContext(ctx)
 	return reader, headNum, root, release, nil

@@ -443,6 +443,15 @@ type StateHistoryQuery struct {
 	Key        []byte
 }
 
+type coldHistoryQueryEntry struct {
+	query             StateHistoryQuery
+	lookup            []byte
+	indices           []int
+	first             *rawdb.StateDomainChange
+	accountBound      uint64
+	accountBoundFound bool
+}
+
 func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum, toTxNum uint64, queries []StateHistoryQuery) ([]*rawdb.StateDomainChange, error) {
 	out := make([]*rawdb.StateDomainChange, len(queries))
 	if ctx == nil {
@@ -461,16 +470,8 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 	if err != nil || manifest == nil {
 		return out, err
 	}
-	type queryEntry struct {
-		query             StateHistoryQuery
-		lookup            []byte
-		indices           []int
-		first             *rawdb.StateDomainChange
-		accountBound      uint64
-		accountBoundFound bool
-	}
-	entries := make([]*queryEntry, 0, len(queries))
-	byLookup := make(map[string]*queryEntry, len(queries))
+	entries := make([]*coldHistoryQueryEntry, 0, len(queries))
+	byLookup := make(map[string]*coldHistoryQueryEntry, len(queries))
 	for i, query := range queries {
 		switch query.FlatDomain {
 		case rawdb.StateFlatDomainAccountLatest, rawdb.StateFlatDomainKVGeneration:
@@ -492,12 +493,102 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 		}
 		if entry == nil {
 			query.Key = append([]byte(nil), query.Key...)
-			entry = &queryEntry{query: query, lookup: lookup}
+			entry = &coldHistoryQueryEntry{query: query, lookup: lookup}
 			entries = append(entries, entry)
 			byLookup[string(lookup)] = entry
 		}
 		entry.indices = append(entry.indices, i)
 	}
+	if cache := m.getColdRangeCache(); cache != nil {
+		var (
+			coldMaxTx uint64
+			hasCold   bool
+		)
+		if t := manifestHistorySources(manifest); t != nil {
+			for _, s := range t.sources {
+				hasCold = true
+				if h := manifest.Segments[s.row]; h.ToTxNum > coldMaxTx {
+					coldMaxTx = h.ToTxNum
+				}
+			}
+		} else {
+			for _, h := range manifest.Segments {
+				if h.Kind == SegmentHistory && h.normalizedDataset() == SegmentDatasetStateDomainChange {
+					hasCold = true
+					if h.ToTxNum > coldMaxTx {
+						coldMaxTx = h.ToTxNum
+					}
+				}
+			}
+		}
+		cacheGen := cache.ensureEpoch(manifest.HistoryStagingResetEpoch, manifest.VisibleTxStart)
+		if !hasCold || fromTxNum > coldMaxTx {
+			return out, nil
+		}
+		effectiveTo := min(toTxNum, coldMaxTx)
+		groups := make(map[uint64][]*coldHistoryQueryEntry)
+		for _, entry := range entries {
+			ck := coldRangeCacheKey{
+				flat:       entry.query.FlatDomain,
+				owner:      entry.query.Owner,
+				generation: entry.query.Generation,
+				domain:     entry.query.Domain,
+				key:        string(entry.query.Key),
+			}
+			hit, resolved, resumeFrom := cache.lookup(cacheGen, ck, fromTxNum, effectiveTo)
+			if resolved {
+				entry.first = hit
+				continue
+			}
+			groups[resumeFrom] = append(groups[resumeFrom], entry)
+		}
+		if len(groups) > 0 {
+			starts := make([]uint64, 0, len(groups))
+			for s := range groups {
+				starts = append(starts, s)
+			}
+			sort.Slice(starts, func(i, j int) bool { return starts[i] < starts[j] })
+			for _, searchFrom := range starts {
+				group := groups[searchFrom]
+				groupByLookup := make(map[string]*coldHistoryQueryEntry, len(group))
+				for _, entry := range group {
+					groupByLookup[string(entry.lookup)] = entry
+				}
+				if err := m.firstStateDomainChangesUncached(ctx, manifest, searchFrom, effectiveTo, group, groupByLookup); err != nil {
+					return nil, err
+				}
+				if ctx.Err() == nil {
+					for _, entry := range group {
+						ck := coldRangeCacheKey{
+							flat:       entry.query.FlatDomain,
+							owner:      entry.query.Owner,
+							generation: entry.query.Generation,
+							domain:     entry.query.Domain,
+							key:        string(entry.query.Key),
+						}
+						cache.record(cacheGen, ck, fromTxNum, searchFrom, effectiveTo, entry.first)
+					}
+				}
+			}
+		}
+	} else {
+		if err := m.firstStateDomainChangesUncached(ctx, manifest, fromTxNum, toTxNum, entries, byLookup); err != nil {
+			return nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		for _, i := range entry.indices {
+			out[i] = cloneStateDomainChangeForSegment(entry.first)
+		}
+	}
+	return out, nil
+}
+
+func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest *Manifest, fromTxNum, toTxNum uint64, entries []*coldHistoryQueryEntry, byLookup map[string]*coldHistoryQueryEntry) error {
+	var err error
 	var routing *systemHistoryRouting
 	broadLoaded := false
 	loadBroad := func() error {
@@ -519,7 +610,7 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 	for _, entry := range entries {
 		if systemHistoryRoutingQuery(entry.query) && !smallSystemHistoryRoutingQuery(entry.query) && entry.query.Domain != kvdomains.ContractMetadata {
 			if err := loadBroad(); err != nil {
-				return nil, err
+				return err
 			}
 			break
 		}
@@ -529,7 +620,7 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 		if smallSystemHistoryRoutingQuery(entry.query) {
 			smallRouting, err = loadSmallSystemHistoryRouting(ctx, m.dir, manifest, TxRange{From: fromTxNum, To: toTxNum})
 			if err != nil {
-				return nil, err
+				return err
 			}
 			break
 		}
@@ -542,7 +633,7 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 		if ref, ok := accountRoutingRef(manifest, fromTxNum, toTxNum); ok {
 			accountRouting, err = openAccountHistoryRouting(ctx, m.dir, ref)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			defer accountRouting.Close()
 		}
@@ -555,7 +646,7 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 			}
 			entry.accountBound, entry.accountBoundFound, err = accountRouting.lookup(ctx, entry.lookup)
 			if err != nil {
-				return nil, err
+				return err
 			}
 		}
 	}
@@ -565,7 +656,7 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 	}
 	candidatePlan, err := newHistoryCandidatePlan(ctx, m.dir, manifest, fromTxNum, toTxNum, planning, routing, smallRouting, accountRouting, metadataRouting)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	consider := func(lookup []byte, change *rawdb.StateDomainChange) (bool, error) {
 		entry := byLookup[string(lookup)]
@@ -602,7 +693,7 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 	for source, more := candidatePlan.next(active); more; source, more = candidatePlan.next(active) {
 		ref := manifest.Segments[source.row]
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		if ref.Dataset != SegmentDatasetStateDomainChange || ref.Kind != SegmentHistory || ref.ToTxNum < fromTxNum || ref.FromTxNum > toTxNum {
 			continue
@@ -630,7 +721,7 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 					if entry.first == nil && entry.query.FlatDomain == rawdb.StateFlatDomainKVLatest && entry.query.Domain == kvdomains.ContractMetadata {
 						metadataFilter, metadataCovered, err = metadataRouting.source(ctx, m.dir, ref, id)
 						if err != nil {
-							return nil, err
+							return err
 						}
 						break
 					}
@@ -656,7 +747,7 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 				}
 				if !metadataCovered {
 					if err := loadBroad(); err != nil {
-						return nil, err
+						return err
 					}
 					if routing != nil && pairFound {
 						column, covered = routing.columns[pairID]
@@ -680,7 +771,7 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 				// deployment turns formerly indexed sources into raw scans.
 				if pairFound {
 					if err := loadBroad(); err != nil {
-						return nil, err
+						return err
 					}
 					if routing != nil {
 						column, covered = routing.columns[pairID]
@@ -705,12 +796,12 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 		}
 		cfg, ok := DefaultDomainRegistry().ConfigForRef(ref)
 		if !ok {
-			return nil, fmt.Errorf("snapshots: no history key reader registered for %s", ref.normalizedDataset())
+			return fmt.Errorf("snapshots: no history key reader registered for %s", ref.normalizedDataset())
 		}
 		if isStateDomainChangeBinarySegmentPath(ref.Path) {
 			accessorRef, ok := cfg.HistoryAccessorRef(manifest, ref)
 			if !ok {
-				return nil, fmt.Errorf("snapshots: binary state-domain-change history %q missing required accessor %q", ref.Path, cfg.HistoryAccessorPathFor(ref.Path))
+				return fmt.Errorf("snapshots: binary state-domain-change history %q missing required accessor %q", ref.Path, cfg.HistoryAccessorPathFor(ref.Path))
 			}
 			// Immutable pairs can issue independent point reads concurrently, but
 			// callbacks and query resolution retain the original manifest order.
@@ -719,14 +810,14 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 			}})
 			if len(reads.queue) >= historyReadAheadWindow {
 				if err := reads.consume(active, consider); err != nil {
-					return nil, err
+					return err
 				}
 			}
 			continue
 		}
 		// JSON/legacy readers retain their original sequential path.
 		if err := flush(); err != nil {
-			return nil, err
+			return err
 		}
 		if err := iterateStateDomainChangeHistoryRange(m.dir, manifest, ref, fromTxNum, toTxNum, func(change *rawdb.StateDomainChange) (bool, error) {
 			if err := ctx.Err(); err != nil {
@@ -741,21 +832,13 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 			}
 			return true, nil
 		}); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if err := flush(); err != nil {
-		return nil, err
+		return err
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	for _, entry := range entries {
-		for _, i := range entry.indices {
-			out[i] = cloneStateDomainChangeForSegment(entry.first)
-		}
-	}
-	return out, nil
+	return ctx.Err()
 }
 
 func (m *Manager) IterateStateDomainChangesByPrefix(fromTxNum, toTxNum uint64, owner common.Address, generation uint64, domain kvdomains.KVDomain, logicalPrefix []byte, fn func(*rawdb.StateDomainChange) (bool, error)) error {
