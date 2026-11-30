@@ -780,3 +780,251 @@ func BenchmarkEventLogV4TopicRead(b *testing.B) {
 		}
 	}
 }
+
+func TestEventLogV5LookupNarrowBlockRangeSkipsOutOfRangeMaterialization(t *testing.T) {
+	dir := t.TempDir()
+	addr := common.BytesToAddress(eventLogTestAddress(0x41))
+	otherAddr := common.BytesToAddress(eventLogTestAddress(0x42))
+	hotTopic := common.Hash{0xaa, 0x10}
+
+	var rows []EventLog
+	appendBlockRows := func(block uint64, startIdx uint64, count int, useAddr common.Address) {
+		var blockHash common.Hash
+		binary.BigEndian.PutUint64(blockHash[24:], block)
+		for i := 0; i < count; i++ {
+			ordinal := uint64(len(rows))
+			var txHash, uniqA, uniqB common.Hash
+			binary.BigEndian.PutUint64(txHash[24:], ordinal+1)
+			binary.BigEndian.PutUint64(uniqA[24:], ordinal*2+1)
+			binary.BigEndian.PutUint64(uniqB[24:], ordinal*2+2)
+			data := bytes.Repeat([]byte{byte(block + uint64(i))}, 256)
+			rows = append(rows, EventLog{
+				BlockNum: block, TxIndex: startIdx + uint64(i), LogIndex: startIdx + uint64(i),
+				TxHash: txHash, BlockHash: blockHash, Address: useAddr,
+				Log: &corepb.TransactionInfo_Log{
+					Address: eventLogV3PayloadAddress(useAddr),
+					Topics:  [][]byte{hotTopic[:], uniqA[:], uniqB[:]},
+					Data:    data,
+				},
+			})
+		}
+	}
+
+	appendBlockRows(10, 0, 260, addr)
+	appendBlockRows(20, 0, 5, addr)
+	appendBlockRows(20, 5, 3, otherAddr)
+	appendBlockRows(30, 0, 260, addr)
+
+	ref, err := BuildEventLogV5SegmentFromReader(eventLogRowsReader{rows: rows}, dir, "log/narrow-v5.seg", 10, 30)
+	if err != nil {
+		t.Fatalf("BuildEventLogV5SegmentFromReader: %v", err)
+	}
+	seg, err := OpenEventLogSegment(dir, ref)
+	if err != nil {
+		t.Fatalf("OpenEventLogSegment: %v", err)
+	}
+
+	filter := EventLogFilter{
+		Addresses: []common.Address{addr},
+		Topics:    [][]common.Hash{{hotTopic}},
+	}
+	candAll, ok, err := seg.lookupEventLogCandidateRows(filter)
+	if err != nil || !ok || len(candAll) != 260+5+260 {
+		t.Fatalf("lookupEventLogCandidateRows = (%d, %v, %v), want 525", len(candAll), ok, err)
+	}
+
+	// Verify narrow lookup matches full scan for middle block and empty gaps.
+	for _, r := range []struct {
+		from, to uint64
+		want     int
+	}{
+		{20, 20, 5},
+		{11, 19, 0},
+		{31, 40, 0},
+	} {
+		var got []EventLog
+		if err := seg.IterateLogs(r.from, r.to, filter, func(el EventLog) (bool, error) {
+			got = append(got, el)
+			return true, nil
+		}); err != nil {
+			t.Fatalf("IterateLogs(%d,%d): %v", r.from, r.to, err)
+		}
+		if len(got) != r.want {
+			t.Fatalf("IterateLogs(%d,%d) got %d rows, want %d", r.from, r.to, len(got), r.want)
+		}
+	}
+
+	// Identify strictly disjoint payload frames used by block 10 and block 30 vs block 20.
+	midFrames := make(map[uint64]bool)
+	for i := uint64(260); i < 268; i++ {
+		vr, err := seg.readEventLogV3Row(i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		midFrames[vr.payloadFrame] = true
+	}
+	rFirst, err := seg.readEventLogV3Row(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rLast, err := seg.readEventLogV3Row(uint64(len(rows) - 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if midFrames[rFirst.payloadFrame] || midFrames[rLast.payloadFrame] {
+		t.Fatalf("expected disjoint payload frames for block 10 (%d) and 30 (%d) vs mid %v", rFirst.payloadFrame, rLast.payloadFrame, midFrames)
+	}
+	payloadDirOffset := seg.v3.header.payloadDirOffset
+	payloadFrames := seg.v3.payloadFrames
+	if err := seg.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt payload frames exclusively owned by out-of-range blocks 10 and 30.
+	file, err := os.OpenFile(filepath.Join(dir, ref.Path), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, targetFrame := range []uint64{rFirst.payloadFrame, rLast.payloadFrame} {
+		frame, err := readEventLogV3FrameAt(file, payloadDirOffset, targetFrame, payloadFrames)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		if _, err := file.ReadAt(b[:], int64(frame.dataOff)); err != nil {
+			t.Fatal(err)
+		}
+		b[0] ^= 0xff
+		if _, err := file.WriteAt(b[:], int64(frame.dataOff)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ref.Checksum = ""
+	seg2, err := OpenEventLogSegment(dir, ref)
+	if err != nil {
+		t.Fatalf("reopen V5 segment: %v", err)
+	}
+	defer seg2.Close()
+
+	var got []EventLog
+	if err := seg2.IterateLogs(20, 20, filter, func(el EventLog) (bool, error) {
+		got = append(got, el)
+		return true, nil
+	}); err != nil {
+		t.Fatalf("narrow filtered query touched out-of-range corrupted payload frames: %v", err)
+	}
+	if len(got) != 5 {
+		t.Fatalf("narrow filtered query got %d rows, want 5", len(got))
+	}
+	if err := seg2.IterateLogs(10, 10, filter, func(EventLog) (bool, error) { return true, nil }); err == nil {
+		t.Fatal("expected corrupted block 10 payload frame to fail")
+	}
+	if err := seg2.IterateLogs(30, 30, filter, func(EventLog) (bool, error) { return true, nil }); err == nil {
+		t.Fatal("expected corrupted block 30 payload frame to fail")
+	}
+}
+
+func TestEventLogV5BatchTopicPrefetchParityAndEarlyStop(t *testing.T) {
+	dir := t.TempDir()
+	addr := common.BytesToAddress(eventLogTestAddress(0x55))
+	hotTopic := common.Hash{0xbb, 0x20}
+
+	const numRows = 1200 // > eventLogV4MaterializeBatchSize (1024), spans multiple payload frames & V4 topic lookup blocks
+	rows := make([]EventLog, 0, numRows)
+	for i := 0; i < numRows; i++ {
+		block := uint64(50 + i/60)
+		var txHash, blockHash, uniqA, uniqB common.Hash
+		binary.BigEndian.PutUint64(txHash[24:], uint64(i+1))
+		binary.BigEndian.PutUint64(blockHash[24:], block)
+		binary.BigEndian.PutUint64(uniqA[24:], uint64(i*2+1))
+		binary.BigEndian.PutUint64(uniqB[24:], uint64(i*2+2))
+		rows = append(rows, EventLog{
+			BlockNum: block, TxIndex: uint64(i % 60), LogIndex: uint64(i % 60),
+			TxHash: txHash, BlockHash: blockHash, Address: addr,
+			Log: &corepb.TransactionInfo_Log{
+				Address: eventLogV3PayloadAddress(addr),
+				Topics:  [][]byte{hotTopic[:], uniqA[:], uniqB[:]},
+				Data:    bytes.Repeat([]byte{byte(i)}, 256),
+			},
+		})
+	}
+
+	ref, err := BuildEventLogV5SegmentFromReader(eventLogRowsReader{rows: rows}, dir, "log/batch-prefetch-v5.seg", 50, 69)
+	if err != nil {
+		t.Fatalf("BuildEventLogV5SegmentFromReader: %v", err)
+	}
+	seg, err := OpenEventLogSegment(dir, ref)
+	if err != nil {
+		t.Fatalf("OpenEventLogSegment: %v", err)
+	}
+	filter := EventLogFilter{Addresses: []common.Address{addr}, Topics: [][]common.Hash{{hotTopic}}}
+
+	gotLookup := collectAllEventLogsFromSegment(t, dir, ref, 50, 69, filter)
+	gotFull := collectAllEventLogsFromSegment(t, dir, ref, 50, 69, EventLogFilter{})
+	if len(gotLookup) != numRows || len(gotFull) != numRows {
+		t.Fatalf("counts lookup=%d full=%d, want %d", len(gotLookup), len(gotFull), numRows)
+	}
+	for i := range rows {
+		if !proto.Equal(gotLookup[i].Log, rows[i].Log) || !proto.Equal(gotFull[i].Log, rows[i].Log) {
+			t.Fatalf("row %d protobuf mismatch", i)
+		}
+		if gotLookup[i].BlockNum != rows[i].BlockNum || gotLookup[i].TxHash != rows[i].TxHash || gotFull[i].BlockNum != rows[i].BlockNum {
+			t.Fatalf("row %d metadata mismatch", i)
+		}
+	}
+
+	// Corrupt the last payload frame and last topic lookup key block (only touched by late rows),
+	// then ensure early-stopping after 5 rows never surfaces late corruption errors.
+	rLate, err := seg.readEventLogV3Row(numRows - 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lastPayloadFrame := rLate.payloadFrame
+	payloadDirOffset := seg.v3.header.payloadDirOffset
+	payloadFrames := seg.v3.payloadFrames
+	if err := seg.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	file, err := os.OpenFile(filepath.Join(dir, ref.Path), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := readEventLogV3FrameAt(file, payloadDirOffset, lastPayloadFrame, payloadFrames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b [1]byte
+	if _, err := file.ReadAt(b[:], int64(frame.dataOff)); err != nil {
+		t.Fatal(err)
+	}
+	b[0] ^= 0xff
+	if _, err := file.WriteAt(b[:], int64(frame.dataOff)); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ref.Checksum = ""
+	seg2, err := OpenEventLogSegment(dir, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seg2.Close()
+
+	seen := 0
+	if err := seg2.IterateLogs(50, 69, filter, func(EventLog) (bool, error) {
+		seen++
+		return seen < 5, nil
+	}); err != nil {
+		t.Fatalf("early stop on lookup path failed: %v", err)
+	}
+	if seen != 5 {
+		t.Fatalf("early stop saw %d rows, want 5", seen)
+	}
+}
