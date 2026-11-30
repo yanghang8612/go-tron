@@ -109,9 +109,10 @@ func TestTransactionIndexV3BitPackEdgesAndFallback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("raw=%t open: %v", useRaw, err)
 		}
-		if run.Version() != transactionIndexVersionV3 || run.dir32 == nil || run.dir64 != nil {
+		wantEntries := (uint64(1) << run.prefixBits) + 1
+		if run.Version() != transactionIndexVersionV3 || run.dirEntries != wantEntries || run.dirOffset != uint64(transactionIndexHeaderSize) {
 			run.Close()
-			t.Fatalf("raw=%t unexpected version=%d dir32=%v dir64=%v", useRaw, run.Version(), run.dir32 != nil, run.dir64 != nil)
+			t.Fatalf("raw=%t unexpected version=%d dirEntries=%d dirOffset=%d", useRaw, run.Version(), run.dirEntries, run.dirOffset)
 		}
 		_, _, rows, blockBits, ordBits, err := run.readEncodedV3Bucket(0x2a)
 		if err != nil || rows != 3 {
@@ -200,14 +201,14 @@ func TestTransactionIndexV2CompatibilityAndMixedMerges(t *testing.T) {
 		}
 	}
 
-	// Verify V2 reader + dir32 before merges.
+	// Verify V2 reader + on-demand directory metadata before merges.
 	beforeStore, err := OpenTransactionIndexStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if beforeStore.runs[0].Version() != transactionIndexVersionV2 || beforeStore.runs[0].dir32 == nil {
+	if beforeStore.runs[0].Version() != transactionIndexVersionV2 || beforeStore.runs[0].dirEntries != (uint64(1)<<beforeStore.runs[0].prefixBits)+1 {
 		beforeStore.Close()
-		t.Fatalf("run0 version=%d dir32=%v", beforeStore.runs[0].Version(), beforeStore.runs[0].dir32 != nil)
+		t.Fatalf("run0 version=%d dirEntries=%d", beforeStore.runs[0].Version(), beforeStore.runs[0].dirEntries)
 	}
 	if beforeStore.runs[3].Version() != transactionIndexVersionV3 {
 		beforeStore.Close()
@@ -446,5 +447,67 @@ func TestFreezerBoundedTransactionIndexCompactionAndIncrementalSwap(t *testing.T
 		if err != nil || len(locs) == 0 {
 			t.Fatalf("post-merge candidate lookup failed: %v %v", locs, err)
 		}
+	}
+}
+
+func TestOpenTransactionIndexRunStreamingDirectoryValidationAndConcurrentCandidates(t *testing.T) {
+	dir := t.TempDir()
+	// PrefixBits=14 creates 16,385 directory entries (> 8192 chunk size) to cover multi-chunk validation.
+	entries := buildOrderedV3TestEntries(200, 0, 100, 16, 7)
+	runPath := filepath.Join(dir, "multi_chunk.gtxi")
+	if _, err := BuildTransactionIndexRun(runPath, TransactionIndexBuildOptions{
+		PrefixBits: 14,
+		StartBlock: 0,
+		EndBlock:   100,
+		Iterate:    transactionIndexTestIterator(entries),
+	}); err != nil {
+		t.Fatalf("build multi-chunk run: %v", err)
+	}
+
+	run, err := OpenTransactionIndexRun(runPath)
+	if err != nil {
+		t.Fatalf("open multi-chunk run: %v", err)
+	}
+	if err := run.Verify(); err != nil {
+		run.Close()
+		t.Fatalf("verify multi-chunk run: %v", err)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(offset int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				e := entries[(offset+i)%len(entries)]
+				got, err := run.Candidates(e.Hash)
+				if err != nil || len(got) == 0 || got[0] != e.Location {
+					errs <- os.ErrInvalid
+					return
+				}
+			}
+		}(g * 17)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		run.Close()
+		t.Fatalf("concurrent Candidates failed: %v", err)
+	}
+	run.Close()
+
+	// Flip a byte in the second directory chunk and verify streaming CRC rejects it.
+	raw, err := os.ReadFile(runPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badChunkPath := filepath.Join(dir, "bad_dir_crc.gtxi")
+	bad := append([]byte(nil), raw...)
+	bad[int(transactionIndexHeaderSize)+transactionIndexDirectoryChunkEntries*8+7] ^= 0x01
+	if err := os.WriteFile(badChunkPath, bad, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenTransactionIndexRun(badChunkPath); err == nil {
+		t.Fatal("corrupted second directory chunk accepted")
 	}
 }

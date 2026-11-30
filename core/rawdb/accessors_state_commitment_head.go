@@ -6,8 +6,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"slices"
-	"sort"
+	"sync"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
@@ -148,7 +149,7 @@ func StateCommitmentElementFamily(key []byte) (byte, error) {
 	if _, ok := DecodeStateKVGenerationKey(key); ok {
 		return 2, nil
 	}
-	if _, _, _, _, ok := DecodeStateKVLatestKey(key); ok {
+	if isValidStateKVLatestKey(key) {
 		return 3, nil
 	}
 	return 0, fmt.Errorf("invalid latest-domain commitment source key %x", key)
@@ -223,44 +224,184 @@ func StateCommitmentDeltaID(deltas []StateCommitmentDelta) common.Hash {
 	return out
 }
 
+var (
+	commitmentCoalesceHashSeed = maphash.MakeSeed()
+	commitmentEmptyBytes       = []byte{}
+	commitmentCoalescePool     = sync.Pool{
+		New: func() any {
+			return &commitmentCoalesceScratch{}
+		},
+	}
+)
+
+type commitmentCoalesceScratch struct {
+	slots   []StateCommitmentDelta
+	hashes  []uint64
+	buckets []int32
+}
+
+func acquireCommitmentCoalesceScratch(n int) *commitmentCoalesceScratch {
+	s := commitmentCoalescePool.Get().(*commitmentCoalesceScratch)
+	tableSize := 16
+	for tableSize < n*2 {
+		tableSize <<= 1
+	}
+	if cap(s.buckets) < tableSize {
+		s.buckets = make([]int32, tableSize)
+	} else {
+		s.buckets = s.buckets[:tableSize]
+		clear(s.buckets)
+	}
+	s.slots = s.slots[:0]
+	s.hashes = s.hashes[:0]
+	return s
+}
+
+func releaseCommitmentCoalesceScratch(s *commitmentCoalesceScratch) {
+	if s == nil {
+		return
+	}
+	if cap(s.slots) > 1<<17 || cap(s.buckets) > 1<<18 {
+		return
+	}
+	clear(s.slots[:cap(s.slots)])
+	s.slots = s.slots[:0]
+	s.hashes = s.hashes[:0]
+	commitmentCoalescePool.Put(s)
+}
+
+func appendCommitmentBlobSlice(blob []byte, exists bool, src []byte) ([]byte, []byte) {
+	if !exists || src == nil {
+		return blob, nil
+	}
+	if len(src) == 0 {
+		return blob, commitmentEmptyBytes
+	}
+	start := len(blob)
+	blob = append(blob, src...)
+	end := len(blob)
+	return blob, blob[start:end:end]
+}
+
 // CoalesceStateCommitmentDeltas retains first-before/last-after and validates
 // intermediate captures. Caller data is copied before retention.
 func CoalesceStateCommitmentDeltas(input []StateCommitmentDelta) ([]StateCommitmentDelta, error) {
-	byKey := make(map[string]*StateCommitmentDelta, len(input))
-	for _, d := range input {
+	return coalesceStateCommitmentItems(len(input), func(i int) StateCommitmentDelta {
+		return input[i]
+	})
+}
+
+func StateCommitmentDeltasFromUpdates(updates []StateCommitmentUpdate) ([]StateCommitmentDelta, error) {
+	for i := range updates {
+		if !updates[i].BeforeKnown {
+			return nil, fmt.Errorf("commitment update %x lacks pre-write before image", updates[i].Key)
+		}
+	}
+	return coalesceStateCommitmentItems(len(updates), func(i int) StateCommitmentDelta {
+		u := &updates[i]
+		return StateCommitmentDelta{
+			Key:          u.Key,
+			BeforeExists: u.BeforeExists,
+			Before:       u.Before,
+			AfterExists:  !u.Delete,
+			After:        u.Value,
+		}
+	})
+}
+
+func coalesceStateCommitmentItems(n int, get func(int) StateCommitmentDelta) ([]StateCommitmentDelta, error) {
+	if n == 0 {
+		return make([]StateCommitmentDelta, 0), nil
+	}
+	s := acquireCommitmentCoalesceScratch(n)
+	defer releaseCommitmentCoalesceScratch(s)
+	mask := uint64(len(s.buckets) - 1)
+	for i := 0; i < n; i++ {
+		d := get(i)
 		if _, err := StateCommitmentElementFamily(d.Key); err != nil {
 			return nil, err
 		}
-		d = CloneStateCommitmentDelta(d)
-		if old := byKey[string(d.Key)]; old != nil {
-			if old.AfterExists != d.BeforeExists || (d.BeforeExists && !bytes.Equal(old.After, d.Before)) {
-				return nil, errors.New("inconsistent commitment delta intermediate image")
-			}
-			old.AfterExists = d.AfterExists
-			old.After = d.After
-		} else {
-			byKey[string(d.Key)] = &d
+		if !d.BeforeExists {
+			d.Before = nil
 		}
+		if !d.AfterExists {
+			d.After = nil
+		}
+		h := maphash.Bytes(commitmentCoalesceHashSeed, d.Key)
+		pos := h & mask
+		matched := false
+		for {
+			entry := s.buckets[pos]
+			if entry == 0 {
+				slotIdx := len(s.slots)
+				s.slots = append(s.slots, d)
+				s.hashes = append(s.hashes, h)
+				s.buckets[pos] = int32(slotIdx + 1)
+				break
+			}
+			slotIdx := int(entry - 1)
+			if s.hashes[slotIdx] == h && bytes.Equal(s.slots[slotIdx].Key, d.Key) {
+				old := &s.slots[slotIdx]
+				if old.AfterExists != d.BeforeExists || (d.BeforeExists && !bytes.Equal(old.After, d.Before)) {
+					return nil, errors.New("inconsistent commitment delta intermediate image")
+				}
+				old.AfterExists = d.AfterExists
+				old.After = d.After
+				matched = true
+				break
+			}
+			pos = (pos + 1) & mask
+		}
+		_ = matched
 	}
-	out := make([]StateCommitmentDelta, 0, len(byKey))
-	for _, d := range byKey {
+	surviving := 0
+	totalBytes := 0
+	for i := range s.slots {
+		d := &s.slots[i]
 		if d.BeforeExists == d.AfterExists && (!d.BeforeExists || bytes.Equal(d.Before, d.After)) {
 			continue
 		}
-		out = append(out, *d)
-	}
-	sort.Slice(out, func(i, j int) bool { return bytes.Compare(out[i].Key, out[j].Key) < 0 })
-	return out, nil
-}
-func StateCommitmentDeltasFromUpdates(updates []StateCommitmentUpdate) ([]StateCommitmentDelta, error) {
-	deltas := make([]StateCommitmentDelta, 0, len(updates))
-	for _, u := range updates {
-		if !u.BeforeKnown {
-			return nil, fmt.Errorf("commitment update %x lacks pre-write before image", u.Key)
+		surviving++
+		totalBytes += len(d.Key)
+		if d.BeforeExists {
+			totalBytes += len(d.Before)
 		}
-		deltas = append(deltas, StateCommitmentDelta{Key: u.Key, BeforeExists: u.BeforeExists, Before: u.Before, AfterExists: !u.Delete, After: u.Value})
+		if d.AfterExists {
+			totalBytes += len(d.After)
+		}
 	}
-	return CoalesceStateCommitmentDeltas(deltas)
+	if surviving == 0 {
+		return make([]StateCommitmentDelta, 0), nil
+	}
+	out := make([]StateCommitmentDelta, 0, surviving)
+	var blob []byte
+	if totalBytes > 0 {
+		blob = make([]byte, 0, totalBytes)
+	}
+	for i := range s.slots {
+		d := &s.slots[i]
+		if d.BeforeExists == d.AfterExists && (!d.BeforeExists || bytes.Equal(d.Before, d.After)) {
+			continue
+		}
+		start := len(blob)
+		blob = append(blob, d.Key...)
+		end := len(blob)
+		ownedKey := blob[start:end:end]
+		var ownedBefore, ownedAfter []byte
+		blob, ownedBefore = appendCommitmentBlobSlice(blob, d.BeforeExists, d.Before)
+		blob, ownedAfter = appendCommitmentBlobSlice(blob, d.AfterExists, d.After)
+		out = append(out, StateCommitmentDelta{
+			Key:          ownedKey,
+			BeforeExists: d.BeforeExists,
+			Before:       ownedBefore,
+			AfterExists:  d.AfterExists,
+			After:        ownedAfter,
+		})
+	}
+	slices.SortFunc(out, func(a, b StateCommitmentDelta) int {
+		return bytes.Compare(a.Key, b.Key)
+	})
+	return out, nil
 }
 func ReadStateCommitmentSource(db ethdb.KeyValueReader, key []byte) ([]byte, bool, error) {
 	if _, err := StateCommitmentElementFamily(key); err != nil {

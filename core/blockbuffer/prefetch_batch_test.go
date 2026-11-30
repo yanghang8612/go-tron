@@ -406,3 +406,50 @@ func TestPrefetchBatchMultiShardCoalescedAndConcurrentReaders(t *testing.T) {
 		}
 	}
 }
+
+func TestPrefetchBatchZeroPerRowClosureAllocs(t *testing.T) {
+	disk, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := disk.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	const batchSize = 64
+	keys := make([][]byte, batchSize)
+	for i := 0; i < batchSize; i++ {
+		keys[i] = []byte(fmt.Sprintf("uncached-k-%04d", i))
+	}
+	b := New(disk)
+	b.SetBaseReadCacheSize(2 << 20)
+	// First run warms pools.
+	_ = b.PrefetchBatch(keys, func(int, []byte, bool, error) error { return nil })
+	// Populate distinct present keys in disk so cursor.View invokes viewFn on every row.
+	single := [][]byte{[]byte("single-present-key")}
+	if err := disk.Put(single[0], []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	multi := make([][]byte, batchSize)
+	for i := 0; i < batchSize; i++ {
+		multi[i] = []byte(fmt.Sprintf("multi-present-key-%04d", i))
+		if err := disk.Put(multi[i], []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a1 := testing.AllocsPerRun(1, func() {
+		if err := b.PrefetchBatch(single, func(int, []byte, bool, error) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	})
+	a64 := testing.AllocsPerRun(1, func() {
+		if err := b.PrefetchBatch(multi, func(int, []byte, bool, error) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	})
+	// Cache batch items + snapshot internals should remain far below 2 allocs/row (viewFn + visitErr).
+	if a64-a1 > float64(batchSize)/2 {
+		t.Fatalf("excessive per-row allocations in PrefetchBatch: 1-key=%.0f, 64-key=%.0f", a1, a64)
+	}
+}

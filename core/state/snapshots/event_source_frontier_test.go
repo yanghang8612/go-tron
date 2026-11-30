@@ -561,3 +561,55 @@ func TestReconcileEventLogBuildStageIncrementalVerifiesOnlyNewSuffixAndFallsBack
 		t.Fatalf("stage after fallback = %d/%v/%v, want 6", n, ok, err)
 	}
 }
+
+func TestEventLogBuildBlockFromManifestUpToMatchesFiltered(t *testing.T) {
+	manifest := &Manifest{
+		Segments: []SegmentRef{
+			{Kind: SegmentHistory, Dataset: SegmentDatasetStateDomainChange, FromTxNum: 1, ToTxNum: 500},
+			{Kind: SegmentInverted, Dataset: SegmentDatasetStateDomainChange, FromTxNum: 1, ToTxNum: 500},
+			{Kind: SegmentEventLog, Dataset: SegmentDatasetEventLog, FromTxNum: 1, ToTxNum: 10},
+			{Kind: SegmentEventLogIndex, Dataset: SegmentDatasetEventLog, FromTxNum: 1, ToTxNum: 10},
+			{Kind: SegmentEventLog, Dataset: SegmentDatasetEventLog, FromTxNum: 11, ToTxNum: 20},
+			{Kind: SegmentEventLogIndex, Dataset: SegmentDatasetEventLog, FromTxNum: 11, ToTxNum: 18},
+			{Kind: SegmentEventLog, Dataset: SegmentDatasetEventLog, FromTxNum: 25, ToTxNum: 30},
+			{Kind: SegmentEventLogIndex, Dataset: SegmentDatasetEventLog, FromTxNum: 25, ToTxNum: 30},
+		},
+	}
+	for _, capBlock := range []uint64{0, 5, 10, 18, 20, 25, 30, ^uint64(0)} {
+		filtered, _ := eventLogOnlyManifestAtBlock(manifest, capBlock)
+		want, wantOK := eventLogBuildBlockFromManifest(filtered)
+		got, gotOK := eventLogBuildBlockFromManifestUpTo(manifest, capBlock)
+		if got != want || gotOK != wantOK {
+			t.Fatalf("cap=%d got (%d,%v), want (%d,%v)", capBlock, got, gotOK, want, wantOK)
+		}
+	}
+}
+
+func BenchmarkEventLogBuildBlockFromManifestUpTo(b *testing.B) {
+	segments := make([]SegmentRef, 0, 12000)
+	for i := 0; i < 10000; i++ {
+		segments = append(segments, SegmentRef{
+			Kind:      SegmentHistory,
+			Dataset:   SegmentDatasetStateDomainChange,
+			FromTxNum: uint64(i*100 + 1),
+			ToTxNum:   uint64((i + 1) * 100),
+		})
+	}
+	for i := 0; i < 1000; i++ {
+		from := uint64(i*500 + 1)
+		to := uint64((i + 1) * 500)
+		segments = append(segments,
+			SegmentRef{Kind: SegmentEventLog, Dataset: SegmentDatasetEventLog, FromTxNum: from, ToTxNum: to},
+			SegmentRef{Kind: SegmentEventLogIndex, Dataset: SegmentDatasetEventLog, FromTxNum: from, ToTxNum: to},
+		)
+	}
+	manifest := &Manifest{Segments: segments}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		block, ok := eventLogBuildBlockFromManifestUpTo(manifest, 490000)
+		if !ok || block != 490000 {
+			b.Fatalf("unexpected frontier (%d,%v)", block, ok)
+		}
+	}
+}

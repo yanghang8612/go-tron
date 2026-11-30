@@ -79,8 +79,30 @@ func eventLogOnlyManifestAtBlock(manifest *Manifest, block uint64) (*Manifest, [
 	out := *manifest
 	out.Segments = nil
 	out.Retired = nil
+	var totalCount, eventCount int
+	for i := range manifest.Segments {
+		ref := &manifest.Segments[i]
+		if ref.ToTxNum > block {
+			continue
+		}
+		switch ref.Kind {
+		case SegmentEventLog:
+			totalCount++
+			eventCount++
+		case SegmentEventLogIndex:
+			totalCount++
+		}
+	}
+	if totalCount == 0 {
+		return &out, nil
+	}
+	out.Segments = make([]SegmentRef, 0, totalCount)
 	var eventRefs []SegmentRef
-	for _, ref := range manifest.Segments {
+	if eventCount > 0 {
+		eventRefs = make([]SegmentRef, 0, eventCount)
+	}
+	for i := range manifest.Segments {
+		ref := manifest.Segments[i]
 		if ref.ToTxNum > block {
 			continue
 		}
@@ -128,6 +150,25 @@ func verifyEventSourceRefs(refs []SegmentRef, from, to uint64, verify func(uint6
 func verifyEventSourceRefsWithPolicy(refs []SegmentRef, from, to uint64, policy eventCanonicalScopePolicy) (bool, error) {
 	for _, ref := range refs {
 		if ref.ToTxNum < from || ref.FromTxNum > to {
+			continue
+		}
+		ok, err := verifyEventSourceRefWithPolicy(ref, policy)
+		if err != nil || !ok {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// verifyManifestEventSourceRefsWithPolicy verifies active SegmentEventLog refs
+// directly on manifest.Segments without cloning or filtering slices.
+func verifyManifestEventSourceRefsWithPolicy(manifest *Manifest, from, to uint64, policy eventCanonicalScopePolicy) (bool, error) {
+	if manifest == nil || to < from {
+		return true, nil
+	}
+	for i := range manifest.Segments {
+		ref := manifest.Segments[i]
+		if ref.Kind != SegmentEventLog || ref.ToTxNum > to || ref.ToTxNum < from || ref.FromTxNum > to {
 			continue
 		}
 		ok, err := verifyEventSourceRefWithPolicy(ref, policy)

@@ -1076,6 +1076,10 @@ func accountTraceKey(owner []byte, blockNum int64) []byte {
 
 func stateKVLatestKey(owner common.Address, generation uint64, domain kvdomains.KVDomain, logicalKey []byte) []byte {
 	k := make([]byte, 0, len(stateKVLatestPrefix)+common.AccountIDLength+8+2+len(logicalKey))
+	return appendStateKVLatestKey(k, owner, generation, domain, logicalKey)
+}
+
+func appendStateKVLatestKey(k []byte, owner common.Address, generation uint64, domain kvdomains.KVDomain, logicalKey []byte) []byte {
 	k = appendStateKVLatestKeyHeader(k, owner, generation, domain)
 	return append(k, logicalKey...)
 }
@@ -1118,8 +1122,12 @@ func appendStateKVGenerationKey(k []byte, owner common.Address) []byte {
 }
 
 func stateAccountLatestKey(owner common.Address) []byte {
-	accountID := owner.AccountID()
 	k := make([]byte, 0, len(stateAccountLatestPrefix)+common.AccountIDLength)
+	return appendStateAccountLatestKey(k, owner)
+}
+
+func appendStateAccountLatestKey(k []byte, owner common.Address) []byte {
+	accountID := owner.AccountID()
 	k = append(k, stateAccountLatestPrefix...)
 	return append(k, accountID[:]...)
 }
@@ -1132,6 +1140,10 @@ func stateAccountLatestLogicalPrefix(ownerPrefix []byte) []byte {
 
 func stateCodeKey(hash common.Hash) []byte {
 	k := make([]byte, 0, len(stateCodePrefix)+common.HashLength)
+	return appendStateCodeKey(k, hash)
+}
+
+func appendStateCodeKey(k []byte, hash common.Hash) []byte {
 	k = append(k, stateCodePrefix...)
 	return append(k, hash.Bytes()...)
 }
