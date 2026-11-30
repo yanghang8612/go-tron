@@ -1577,33 +1577,86 @@ func ReadFirstStateDomainChangeByKeyBlockRangeContext(ctx context.Context, db St
 	if staged && preferDirectStateHistoryWindow(db, targetBlock, headBlock) {
 		indexedHead = targetBlock
 	}
-	for fromBlock <= indexedHead {
-		blockNum, ok, err := firstStateDomainChangeBlockByKeyRangeContext(ctx, db, fromBlock, indexedHead, flatDomain, owner, generation, domain, key)
+	origFrom := fromBlock
+	view, hasView := db.(*stateHistoryQueryTailView)
+	latestKey, hasLatestKey := stateDomainChangeLatestKeyByKey(flatDomain, owner, generation, domain, key)
+
+	scanPostingRange := func(startBlock, endBlock uint64) (*StateDomainChange, bool, error) {
+		var skippedTxWindow bool
+		cur := startBlock
+		for cur <= endBlock {
+			blockNum, ok, err := firstStateDomainChangeBlockByKeyRangeContext(ctx, db, cur, endBlock, flatDomain, owner, generation, domain, key)
+			if err != nil {
+				return nil, skippedTxWindow, err
+			}
+			if !ok {
+				break
+			}
+			var first *StateDomainChange
+			if err := IterateStateDomainChangesContext(ctx, db, blockNum, func(change *StateDomainChange) (bool, error) {
+				if !stateDomainChangeMatchesKey(change, flatDomain, owner, generation, domain, key) {
+					return true, nil
+				}
+				if !stateDomainChangeInTxWindow(change, targetTxNum, headTxNum) {
+					skippedTxWindow = true
+					return true, nil
+				}
+				first = cloneStateDomainChange(change)
+				return false, nil
+			}); err != nil {
+				return nil, skippedTxWindow, err
+			}
+			if first != nil {
+				return first, skippedTxWindow, nil
+			}
+			if blockNum == ^uint64(0) {
+				break
+			}
+			cur = blockNum + 1
+		}
+		return nil, skippedTxWindow, nil
+	}
+
+	if hasView && view.hotCache != nil && view.solidBlock > 0 && hasLatestKey && fromBlock <= indexedHead {
+		immutableEnd := min(indexedHead, view.solidBlock)
+		if fromBlock <= immutableEnd {
+			hit, resolved, resumeFrom, postingGen := view.hotCache.lookupSolidPosting(latestKey, fromBlock, immutableEnd, targetTxNum, headTxNum)
+			if resolved {
+				if hit != nil {
+					return hit, nil
+				}
+				if immutableEnd == ^uint64(0) {
+					fromBlock = indexedHead + 1
+				} else {
+					fromBlock = immutableEnd + 1
+				}
+			} else {
+				found, skippedTxWindow, err := scanPostingRange(resumeFrom, immutableEnd)
+				if err != nil {
+					return nil, err
+				}
+				if !skippedTxWindow && ctx.Err() == nil {
+					view.hotCache.recordSolidPosting(postingGen, latestKey, origFrom, resumeFrom, immutableEnd, found)
+				}
+				if found != nil {
+					return found, nil
+				}
+				if immutableEnd == ^uint64(0) {
+					fromBlock = indexedHead + 1
+				} else {
+					fromBlock = immutableEnd + 1
+				}
+			}
+		}
+	}
+	if fromBlock <= indexedHead {
+		found, _, err := scanPostingRange(fromBlock, indexedHead)
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
-			// A negative posting seek says nothing about the unindexed tail.
-			break
+		if found != nil {
+			return found, nil
 		}
-		var first *StateDomainChange
-		if err := IterateStateDomainChangesContext(ctx, db, blockNum, func(change *StateDomainChange) (bool, error) {
-			if !stateDomainChangeInTxWindow(change, targetTxNum, headTxNum) ||
-				!stateDomainChangeMatchesKey(change, flatDomain, owner, generation, domain, key) {
-				return true, nil
-			}
-			first = cloneStateDomainChange(change)
-			return false, nil
-		}); err != nil {
-			return nil, err
-		}
-		if first != nil {
-			return first, nil
-		}
-		if blockNum == ^uint64(0) {
-			break
-		}
-		fromBlock = blockNum + 1
 	}
 	if staged {
 		directFrom := targetBlock + 1
@@ -1612,6 +1665,15 @@ func ReadFirstStateDomainChangeByKeyBlockRangeContext(ctx context.Context, db St
 				return nil, nil
 			}
 			directFrom = indexedHead + 1
+		}
+		if hasView && view.hotCache != nil && hasLatestKey {
+			kStr := string(latestKey)
+			wantedLatest := map[string]string{kStr: kStr}
+			out := make(map[string]*StateDomainChange, 1)
+			if err := readFirstStateHistoryTailKeys(ctx, view, directFrom, headBlock, targetTxNum, headTxNum, wantedLatest, out); err != nil {
+				return nil, err
+			}
+			return out[kStr], nil
 		}
 		var first *StateDomainChange
 		if err := iterateFirstStateHistoryTail(ctx, db, directFrom, headBlock, targetTxNum, headTxNum, owner, func(change *StateDomainChange) (bool, error) {
@@ -1697,6 +1759,16 @@ func ReadFirstStateKVChangesByKeysBlockRangeContext(ctx context.Context, db Stat
 			return first, nil
 		}
 		directFrom = indexedHead + 1
+	}
+	if view, ok := db.(*stateHistoryQueryTailView); ok && view.hotCache != nil {
+		wantedLatest := make(map[string]string, len(wanted))
+		for keyString, rawKey := range wanted {
+			wantedLatest[string(StateKVLatestCommitmentKey(owner, generation, domain, rawKey))] = keyString
+		}
+		if err := readFirstStateHistoryTailKeys(ctx, view, directFrom, headBlock, targetTxNum, headTxNum, wantedLatest, first); err != nil {
+			return nil, err
+		}
+		return first, nil
 	}
 	if err := iterateFirstStateHistoryTail(ctx, db, directFrom, headBlock, targetTxNum, headTxNum, owner, func(change *StateDomainChange) (bool, error) {
 		if !stateDomainChangeInTxWindow(change, targetTxNum, headTxNum) ||

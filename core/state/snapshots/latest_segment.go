@@ -47,8 +47,30 @@ type Manager struct {
 	pinned                 bool
 	cache                  map[string]*LatestSegment
 	chainVerificationCache *ChainFreezerVerificationCache
+	coldRangeCache         *HistoryColdRangeCache
 	eventCanonicalVerifier func(uint64, common.Hash) (bool, error)
 	eventCanonicalScope    func() (eventCanonicalScopePolicy, error)
+}
+
+// SetColdRangeCache attaches a bounded cross-request cold-history range cache
+// to m and subsequent PinHistoryReadView leases derived from it.
+func (m *Manager) SetColdRangeCache(c *HistoryColdRangeCache) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.coldRangeCache = c
+	m.mu.Unlock()
+}
+
+func (m *Manager) getColdRangeCache() *HistoryColdRangeCache {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	c := m.coldRangeCache
+	m.mu.RUnlock()
+	return c
 }
 
 func AccountSnapshotKey(owner common.Address) []byte {

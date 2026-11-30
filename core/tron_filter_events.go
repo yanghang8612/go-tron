@@ -47,6 +47,7 @@ func (b *TronBackend) notifyFilterSubscribersLocked(batch []jsonrpc.FilterBlockE
 }
 
 func (b *TronBackend) prepareFilterReorg(orphaned []*types.Block) func([]*types.Block) {
+	b.resetArchiveCaches()
 	b.subsMu.Lock()
 	b.filterReorg = true
 	var removed []jsonrpc.FilterBlockEvent

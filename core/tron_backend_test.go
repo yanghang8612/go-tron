@@ -3828,3 +3828,55 @@ func TestTronBackend_GasPriceAtDefaultsAndWalletFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestTronBackend_ArchiveCachesReuseAndReorgReset(t *testing.T) {
+	b, witness, recipient := archiveBackend(t)
+	bc := b.chain
+
+	// Also ensure lazy init works cleanly on struct-literal construction.
+	litBackend := &TronBackend{chain: bc}
+
+	parent := bc.genesisBlock.Hash()
+	var running int64
+	want := make([]int64, 5)
+	for n := int64(1); n <= 4; n++ {
+		amt := n * 1000
+		blk := buildTransferBlock(t, n, n*3000, parent, witness, amt)
+		if err := bc.InsertBlock(blk); err != nil {
+			t.Fatalf("insert block %d: %v", n, err)
+		}
+		parent = blk.Hash()
+		running += amt
+		want[n] = running
+	}
+
+	for round := 0; round < 2; round++ {
+		for h := uint64(1); h <= 4; h++ {
+			got, err := b.GetBalanceAt(recipient, h)
+			if err != nil || got != want[h] {
+				t.Fatalf("round %d GetBalanceAt(recipient, %d) = %d, err=%v, want %d", round, h, got, err, want[h])
+			}
+			gotLit, err := litBackend.GetBalanceAt(recipient, h)
+			if err != nil || gotLit != want[h] {
+				t.Fatalf("round %d litBackend GetBalanceAt(recipient, %d) = %d, err=%v, want %d", round, h, gotLit, err, want[h])
+			}
+		}
+		res, err := litBackend.TriggerConstantContractAt(witness, recipient, nil, 1_000_000, 2)
+		if err != nil || res == nil {
+			t.Fatalf("round %d TriggerConstantContractAt: res=%+v err=%v", round, res, err)
+		}
+	}
+	if litBackend.archiveHotCache == nil || litBackend.archiveColdCache == nil {
+		t.Fatal("expected lazy-initialized archiveHotCache and archiveColdCache on TronBackend")
+	}
+
+	// Simulate reorg hook resetting both cross-request caches without breaking reads.
+	finish := litBackend.prepareFilterReorg(nil)
+	finish(nil)
+	for h := uint64(1); h <= 4; h++ {
+		got, err := litBackend.GetBalanceAt(recipient, h)
+		if err != nil || got != want[h] {
+			t.Fatalf("post-reorg GetBalanceAt(recipient, %d) = %d, err=%v, want %d", h, got, err, want[h])
+		}
+	}
+}

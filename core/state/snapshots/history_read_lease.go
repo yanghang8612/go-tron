@@ -40,6 +40,7 @@ func (m *Manager) PinHistoryReadView() (*Manager, func(), error) {
 	// OpenPinnedManager still detaches externally mutable input.
 	pinned := newPinnedManager(m.dir, manifest, m.chainVerificationCache)
 	m.mu.RLock()
+	pinned.coldRangeCache = m.coldRangeCache
 	pinned.eventCanonicalVerifier = m.eventCanonicalVerifier
 	pinned.eventCanonicalScope = m.eventCanonicalScope
 	m.mu.RUnlock()

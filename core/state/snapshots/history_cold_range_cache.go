@@ -1,0 +1,278 @@
+package snapshots
+
+import (
+	"sync"
+
+	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/state/kvdomains"
+)
+
+const (
+	historyColdRangeCacheBytes        = 16 << 20
+	historyColdRangeCacheEntries      = 16384
+	historyColdRangeCacheMaxEntrySize = 256 << 10
+)
+
+type coldRangeCacheKey struct {
+	flat       rawdb.StateFlatDomain
+	owner      common.Address
+	generation uint64
+	domain     kvdomains.KVDomain
+	key        string
+}
+
+type coldRangeProof struct {
+	fromTx    uint64
+	checkedTo uint64
+	hit       *rawdb.StateDomainChange
+	bytes     int
+}
+
+type coldRangeSlot struct {
+	key   coldRangeCacheKey
+	proof coldRangeProof
+	used  bool
+}
+
+// HistoryColdRangeCache caches verified first-change and absence-interval
+// proofs across immutable published cold segments, bound strictly to the
+// manifest's staging epoch, VisibleTxStart, and monotonic cold frontier.
+type HistoryColdRangeCache struct {
+	mu             sync.Mutex
+	initialized    bool
+	gen            uint64
+	resetEpoch     uint64
+	visibleTxStart uint64
+	slots          []coldRangeSlot
+	index          map[coldRangeCacheKey]int
+	hand           int
+	usedBytes      int
+}
+
+// NewHistoryColdRangeCache creates an empty bounded cold-history range cache.
+func NewHistoryColdRangeCache() *HistoryColdRangeCache {
+	return &HistoryColdRangeCache{
+		index: make(map[coldRangeCacheKey]int),
+	}
+}
+
+// Reset discards all cached cold-history interval proofs and resets epoch state.
+func (c *HistoryColdRangeCache) Reset() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resetLocked()
+}
+
+func (c *HistoryColdRangeCache) resetLocked() {
+	c.initialized = false
+	c.gen++
+	c.resetEpoch = 0
+	c.visibleTxStart = 0
+	c.slots = nil
+	clear(c.index)
+	c.hand = 0
+	c.usedBytes = 0
+}
+
+func (c *HistoryColdRangeCache) ensureEpoch(resetEpoch, visibleTxStart uint64) uint64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.initialized {
+		c.initialized = true
+		c.resetEpoch = resetEpoch
+		c.visibleTxStart = visibleTxStart
+		return c.gen
+	}
+	if resetEpoch != c.resetEpoch || visibleTxStart != c.visibleTxStart {
+		c.resetLocked()
+		c.initialized = true
+		c.resetEpoch = resetEpoch
+		c.visibleTxStart = visibleTxStart
+	}
+	return c.gen
+}
+
+func (c *HistoryColdRangeCache) lookup(gen uint64, k coldRangeCacheKey, fromTx, effectiveTo uint64) (hit *rawdb.StateDomainChange, resolved bool, resumeFrom uint64) {
+	if c == nil || fromTx > effectiveTo {
+		return nil, false, fromTx
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.gen != gen {
+		return nil, false, fromTx
+	}
+	idx, ok := c.index[k]
+	if !ok {
+		return nil, false, fromTx
+	}
+	slot := &c.slots[idx]
+	slot.used = true
+	p := slot.proof
+	if p.fromTx > fromTx {
+		return nil, false, fromTx
+	}
+	if p.hit != nil {
+		if fromTx <= p.hit.TxNum && p.hit.TxNum <= effectiveTo {
+			return cloneStateDomainChangeForSegment(p.hit), true, 0
+		}
+		if effectiveTo < p.hit.TxNum {
+			return nil, true, 0
+		}
+		return nil, false, fromTx
+	}
+	if effectiveTo <= p.checkedTo {
+		return nil, true, 0
+	}
+	if fromTx <= p.checkedTo {
+		return nil, false, p.checkedTo + 1
+	}
+	return nil, false, fromTx
+}
+
+func (c *HistoryColdRangeCache) record(gen uint64, k coldRangeCacheKey, origFrom, queriedFrom, effectiveTo uint64, hit *rawdb.StateDomainChange) {
+	if c == nil || queriedFrom > effectiveTo {
+		return
+	}
+	checkedTo := effectiveTo
+	if hit != nil {
+		if hit.TxNum < queriedFrom || hit.TxNum > effectiveTo {
+			return
+		}
+		checkedTo = hit.TxNum
+	}
+	size := 256 + len(k.key)
+	if hit != nil {
+		size += len(hit.Key) + len(hit.Prev) + len(hit.Next)
+	}
+	if size > historyColdRangeCacheMaxEntrySize {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.gen != gen {
+		return
+	}
+	effectiveFrom := origFrom
+	idx, ok := c.index[k]
+	if queriedFrom > origFrom {
+		if ok {
+			prev := c.slots[idx].proof
+			if prev.fromTx <= origFrom && ((prev.hit == nil && prev.checkedTo < ^uint64(0) && queriedFrom <= prev.checkedTo+1) || (prev.hit != nil && queriedFrom <= prev.hit.TxNum)) {
+				effectiveFrom = prev.fromTx
+			} else {
+				effectiveFrom = queriedFrom
+			}
+		} else {
+			effectiveFrom = queriedFrom
+		}
+	} else if ok {
+		prev := c.slots[idx].proof
+		if prev.hit == nil && prev.fromTx <= origFrom && prev.checkedTo < ^uint64(0) && origFrom <= prev.checkedTo+1 {
+			effectiveFrom = prev.fromTx
+		}
+	}
+	if ok {
+		prev := c.slots[idx].proof
+		if prev.hit != nil && hit == nil && prev.fromTx <= effectiveFrom && prev.hit.TxNum > checkedTo {
+			return
+		}
+		if hit == nil && prev.hit == nil && prev.fromTx <= effectiveFrom && prev.checkedTo < ^uint64(0) && effectiveFrom <= prev.checkedTo+1 && prev.checkedTo > checkedTo {
+			checkedTo = prev.checkedTo
+		}
+	}
+	if effectiveFrom > checkedTo {
+		return
+	}
+	if hit != nil && (hit.TxNum < effectiveFrom || hit.TxNum > checkedTo) {
+		return
+	}
+	if ok {
+		prev := c.slots[idx].proof
+		c.usedBytes -= prev.bytes
+		c.slots[idx] = coldRangeSlot{
+			key:   k,
+			proof: coldRangeProof{fromTx: effectiveFrom, checkedTo: checkedTo, hit: cloneStateDomainChangeForSegment(hit), bytes: size},
+			used:  true,
+		}
+		c.usedBytes += size
+		c.evictLocked(idx)
+		return
+	}
+	c.evictForSpaceLocked(size)
+	proof := coldRangeProof{fromTx: effectiveFrom, checkedTo: checkedTo, hit: cloneStateDomainChangeForSegment(hit), bytes: size}
+	if len(c.slots) < historyColdRangeCacheEntries {
+		idx := len(c.slots)
+		c.slots = append(c.slots, coldRangeSlot{key: k, proof: proof, used: true})
+		c.index[k] = idx
+		c.usedBytes += size
+		return
+	}
+	for {
+		slot := &c.slots[c.hand]
+		if slot.key.key == "" && slot.proof.bytes == 0 {
+			*slot = coldRangeSlot{key: k, proof: proof, used: true}
+			c.index[k] = c.hand
+			c.usedBytes += size
+			c.hand = (c.hand + 1) % len(c.slots)
+			return
+		}
+		if !slot.used {
+			delete(c.index, slot.key)
+			c.usedBytes -= slot.proof.bytes
+			*slot = coldRangeSlot{key: k, proof: proof, used: true}
+			c.index[k] = c.hand
+			c.usedBytes += size
+			c.hand = (c.hand + 1) % len(c.slots)
+			return
+		}
+		slot.used = false
+		c.hand = (c.hand + 1) % len(c.slots)
+	}
+}
+
+func (c *HistoryColdRangeCache) evictLocked(keepIdx int) {
+	if len(c.slots) == 0 {
+		return
+	}
+	for c.usedBytes > historyColdRangeCacheBytes && len(c.index) > 1 {
+		if c.hand != keepIdx {
+			slot := &c.slots[c.hand]
+			if slot.proof.bytes > 0 {
+				if !slot.used {
+					delete(c.index, slot.key)
+					c.usedBytes -= slot.proof.bytes
+					*slot = coldRangeSlot{}
+				} else {
+					slot.used = false
+				}
+			}
+		}
+		c.hand = (c.hand + 1) % len(c.slots)
+	}
+}
+
+func (c *HistoryColdRangeCache) evictForSpaceLocked(needed int) {
+	if len(c.slots) == 0 {
+		return
+	}
+	for len(c.index) > 0 && (len(c.index) >= historyColdRangeCacheEntries || c.usedBytes+needed > historyColdRangeCacheBytes) {
+		slot := &c.slots[c.hand]
+		if slot.proof.bytes > 0 {
+			if !slot.used {
+				delete(c.index, slot.key)
+				c.usedBytes -= slot.proof.bytes
+				*slot = coldRangeSlot{}
+			} else {
+				slot.used = false
+			}
+		}
+		c.hand = (c.hand + 1) % len(c.slots)
+	}
+}
