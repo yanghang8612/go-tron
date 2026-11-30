@@ -1022,7 +1022,7 @@ func (s *EventLogSegment) iterateLogsByLookupIndexes(fromBlock, toBlock uint64, 
 }
 
 func (s *EventLogSegment) lookupEventLogCandidateRows(filter EventLogFilter) ([]uint64, bool, error) {
-	if s.header.version == EventLogSegmentV4Version {
+	if isEventLogCompactSegmentVersion(s.header.version) {
 		return s.lookupEventLogV3CandidateRows(filter)
 	}
 	if s.header.addressIndexOffset == 0 && s.header.topicIndexOffset == 0 {

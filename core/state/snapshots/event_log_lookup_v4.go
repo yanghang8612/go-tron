@@ -468,7 +468,11 @@ func readEventLogLookupV4Records(file io.ReaderAt, offset, length uint64, h even
 }
 
 func readEventLogLookupV4KeySlab(file io.ReaderAt, offset, length uint64, h eventLogLookupV4Header, block eventLogLookupV4Block) ([]byte, uint32, uint64, error) {
-	_, keySlab, keyCount, storedLen, err := decodeEventLogLookupV4Block(file, offset, length, h, block, false)
+	return readEventLogLookupV4KeySlabWithScratch(file, offset, length, h, block, nil, nil, nil)
+}
+
+func readEventLogLookupV4KeySlabWithScratch(file io.ReaderAt, offset, length uint64, h eventLogLookupV4Header, block eventLogLookupV4Block, storedScratch, decodedScratch, slabScratch *[]byte) ([]byte, uint32, uint64, error) {
+	_, keySlab, keyCount, storedLen, err := decodeEventLogLookupV4BlockWithScratch(file, offset, length, h, block, false, storedScratch, decodedScratch, slabScratch)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -477,7 +481,18 @@ func readEventLogLookupV4KeySlab(file io.ReaderAt, offset, length uint64, h even
 
 func decodeEventLogLookupV4Block(file io.ReaderAt, offset, length uint64, h eventLogLookupV4Header, block eventLogLookupV4Block, wantRecords bool) ([]eventLogLookupV4Record, []byte, uint32, uint64, error) {
 	var storedScratch, decodedScratch []byte
-	decoded, storedLen, err := readEventLogLookupV4KeyBlockBytes(file, offset, length, h, block, &storedScratch, &decodedScratch)
+	return decodeEventLogLookupV4BlockWithScratch(file, offset, length, h, block, wantRecords, &storedScratch, &decodedScratch, nil)
+}
+
+func decodeEventLogLookupV4BlockWithScratch(file io.ReaderAt, offset, length uint64, h eventLogLookupV4Header, block eventLogLookupV4Block, wantRecords bool, storedScratch, decodedScratch, slabScratch *[]byte) ([]eventLogLookupV4Record, []byte, uint32, uint64, error) {
+	var localStored, localDecoded []byte
+	if storedScratch == nil {
+		storedScratch = &localStored
+	}
+	if decodedScratch == nil {
+		decodedScratch = &localDecoded
+	}
+	decoded, storedLen, err := readEventLogLookupV4KeyBlockBytes(file, offset, length, h, block, storedScratch, decodedScratch)
 	if err != nil {
 		return nil, nil, 0, 0, err
 	}
@@ -486,7 +501,16 @@ func decodeEventLogLookupV4Block(file io.ReaderAt, offset, length uint64, h even
 	cursor := 0
 	postingCursor := block.basePostingOff
 	keySize := int(h.keySize)
-	keySlab := make([]byte, int(block.keyCount)*keySize)
+	needSlab := int(block.keyCount) * keySize
+	var keySlab []byte
+	if slabScratch != nil {
+		if cap(*slabScratch) < needSlab {
+			*slabScratch = make([]byte, needSlab)
+		}
+		keySlab = (*slabScratch)[:needSlab]
+	} else {
+		keySlab = make([]byte, needSlab)
+	}
 	var records []eventLogLookupV4Record
 	if wantRecords {
 		records = make([]eventLogLookupV4Record, 0, block.keyCount)
@@ -561,9 +585,16 @@ func decodeEventLogLookupV4Block(file io.ReaderAt, offset, length uint64, h even
 }
 
 func readEventLogLookupV4RecordRows(file io.ReaderAt, offset, length uint64, h eventLogLookupV4Header, record eventLogLookupV4Record, maxRows uint64) ([]uint64, error) {
+	return readEventLogLookupV4RecordRowsInRange(file, offset, length, h, record, maxRows, 0, maxRows)
+}
+
+func readEventLogLookupV4RecordRowsInRange(file io.ReaderAt, offset, length uint64, h eventLogLookupV4Header, record eventLogLookupV4Record, maxRows, fromRow, toRow uint64) ([]uint64, error) {
 	if record.inlineSingle {
 		if record.inlineRow >= maxRows {
 			return nil, errors.New("snapshots: V5 compact lookup inline posting row outside segment")
+		}
+		if record.inlineRow < fromRow || record.inlineRow >= toRow {
+			return nil, nil
 		}
 		return []uint64{record.inlineRow}, nil
 	}
@@ -578,7 +609,11 @@ func readEventLogLookupV4RecordRows(file io.ReaderAt, offset, length uint64, h e
 	if crc32.ChecksumIEEE(raw) != record.checksum {
 		return nil, errors.New("snapshots: V5 compact lookup posting checksum mismatch")
 	}
-	rows := make([]uint64, 0, record.postingCount)
+	capRows := uint64(0)
+	if fromRow < toRow {
+		capRows = min(record.postingCount, toRow-fromRow)
+	}
+	rows := make([]uint64, 0, capRows)
 	br := bytes.NewReader(raw)
 	var previous uint64
 	for i := uint64(0); i < record.postingCount; i++ {
@@ -595,7 +630,9 @@ func readEventLogLookupV4RecordRows(file io.ReaderAt, offset, length uint64, h e
 		if value >= maxRows {
 			return nil, errors.New("snapshots: V5 compact lookup posting row outside segment")
 		}
-		rows = append(rows, value)
+		if value >= fromRow && value < toRow {
+			rows = append(rows, value)
+		}
 		previous = value
 	}
 	if br.Len() != 0 {
@@ -605,6 +642,10 @@ func readEventLogLookupV4RecordRows(file io.ReaderAt, offset, length uint64, h e
 }
 
 func readEventLogLookupV4Rows(file io.ReaderAt, offset, length, size uint64, keySize int, want []byte, maxRows uint64) ([]uint64, error) {
+	return readEventLogLookupV4RowsInRange(file, offset, length, size, keySize, want, maxRows, 0, maxRows)
+}
+
+func readEventLogLookupV4RowsInRange(file io.ReaderAt, offset, length, size uint64, keySize int, want []byte, maxRows, fromRow, toRow uint64) ([]uint64, error) {
 	h, err := readEventLogLookupV4Header(file, offset, length, size, keySize)
 	if err != nil {
 		return nil, err
@@ -637,7 +678,7 @@ func readEventLogLookupV4Rows(file io.ReaderAt, offset, length, size uint64, key
 	if idx == len(records) || !bytes.Equal(records[idx].key, want) {
 		return nil, nil
 	}
-	return readEventLogLookupV4RecordRows(file, offset, length, h, records[idx], maxRows)
+	return readEventLogLookupV4RecordRowsInRange(file, offset, length, h, records[idx], maxRows, fromRow, toRow)
 }
 
 func readAllEventLogLookupV4(file io.ReaderAt, offset, length, size uint64, keySize int, maxRows uint64) (map[string][]uint64, error) {
