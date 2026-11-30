@@ -3,6 +3,7 @@ package rawdb
 import (
 	"bytes"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -126,5 +127,39 @@ func TestStrictBlockReceiptCombinationErrors(t *testing.T) {
 	}
 	if _, _, _, ok, err := ReadBlockAndTransactionInfosStrict(chain, 7); err == nil || !ok {
 		t.Fatal("malformed receipts accepted")
+	}
+}
+
+func TestReadBlockIdentityAndTransactionInfosStrictMissingReceipts(t *testing.T) {
+	if _, _, _, _, ok, err := ReadBlockIdentityAndTransactionInfosStrict(nil, 0); err == nil || ok {
+		t.Fatal("nil source accepted")
+	}
+
+	store := NewMemoryDatabase()
+	defer store.Close()
+	chain := NewChainDB(store, NoopAncient{})
+
+	if _, _, _, _, ok, err := ReadBlockIdentityAndTransactionInfosStrict(chain, 0); err != nil || ok {
+		t.Fatalf("missing genesis block: ok=%v err=%v", ok, err)
+	}
+
+	genesis, genesisHashes := testChainDBEventLogBlockWithTransactions(0, 2)
+	if err := WriteBlock(store, genesis); err != nil {
+		t.Fatal(err)
+	}
+
+	wantRaw, wantBlock, wantInfos, wantOK, wantErr := ReadBlockAndTransactionInfosStrict(chain, 0)
+	gotRaw, gotHash, gotTxs, gotInfos, gotOK, gotErr := ReadBlockIdentityAndTransactionInfosStrict(chain, 0)
+	if gotErr != wantErr || gotOK != wantOK || !gotOK {
+		t.Fatalf("missing-receipt genesis mismatch: got=(ok=%v err=%v) want=(ok=%v err=%v)", gotOK, gotErr, wantOK, wantErr)
+	}
+	if !bytes.Equal(gotRaw, wantRaw) || gotHash != wantBlock.Hash() {
+		t.Fatalf("genesis raw/hash mismatch: gotHash=%x wantHash=%x", gotHash, wantBlock.Hash())
+	}
+	if !reflect.DeepEqual(gotTxs, genesisHashes) {
+		t.Fatalf("genesis tx hashes mismatch: got=%x want=%x", gotTxs, genesisHashes)
+	}
+	if len(gotInfos) != len(wantInfos) || len(gotInfos) != 0 {
+		t.Fatalf("expected empty genesis receipts, got=%d want=%d", len(gotInfos), len(wantInfos))
 	}
 }

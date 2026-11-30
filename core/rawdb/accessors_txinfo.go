@@ -407,27 +407,33 @@ func ReadBlockIdentityAndTransactionInfosStrict(db *ChainDB, blockNum uint64) ([
 	if gotNum != blockNum {
 		return nil, common.Hash{}, nil, nil, true, fmt.Errorf("rawdb: block row %d contains block number %d", blockNum, gotNum)
 	}
-	if db == nil {
-		return nil, common.Hash{}, nil, nil, false, fmt.Errorf("rawdb: nil database during read transaction infos by block")
-	}
 	pinnedIdentity := false
-	if pinned, ok := db.KeyValueStore.(pointread.PinnedKeyValueView); ok && pinned.IsPinnedKeyValueView() {
-		pinnedIdentity = true
-	}
-	var rawInfos []byte
-	if ancData, ancOK, err := readAncientTransactionInfosStrict(db, blockNum); err != nil {
-		return nil, common.Hash{}, nil, nil, ancOK, err
-	} else if ancOK {
-		rawInfos = ancData
-	} else {
-		txData, txOK, err := readValueThenVerifyMiss(db, txInfoBlockKey(blockNum), fmt.Sprintf("transaction infos for block %d", blockNum), nil)
-		if err != nil || !txOK {
-			return nil, common.Hash{}, nil, nil, txOK, err
+	if db != nil {
+		if pinned, ok := db.KeyValueStore.(pointread.PinnedKeyValueView); ok && pinned.IsPinnedKeyValueView() {
+			pinnedIdentity = true
 		}
-		rawInfos = txData
 	}
-	infos, err := decodeTransactionRetForBlockWithIdentity(db, rawInfos, blockNum, pinnedIdentity, blockHash, txHashes)
+	infos, _, err := readTransactionInfosByBlockWithIdentityStrict(db, blockNum, pinnedIdentity, blockHash, txHashes)
 	return data, blockHash, txHashes, infos, true, err
+}
+
+func readTransactionInfosByBlockWithIdentityStrict(db *ChainDB, blockNum uint64, hasIdentity bool, blockHash common.Hash, txHashes []common.Hash) ([]*corepb.TransactionInfo, bool, error) {
+	if db == nil {
+		return nil, false, fmt.Errorf("rawdb: nil database during read transaction infos by block")
+	}
+	if data, ok, err := readAncientTransactionInfosStrict(db, blockNum); err != nil || ok {
+		if err != nil {
+			return nil, ok, err
+		}
+		infos, err := decodeTransactionRetForBlockWithIdentity(db, data, blockNum, hasIdentity, blockHash, txHashes)
+		return infos, true, err
+	}
+	data, ok, err := readValueThenVerifyMiss(db, txInfoBlockKey(blockNum), fmt.Sprintf("transaction infos for block %d", blockNum), nil)
+	if err != nil || !ok {
+		return nil, ok, err
+	}
+	infos, err := decodeTransactionRetForBlockWithIdentity(db, data, blockNum, hasIdentity, blockHash, txHashes)
+	return infos, true, err
 }
 
 func readTransactionInfosByBlockStrict(db *ChainDB, blockNum uint64, block *types.Block) ([]*corepb.TransactionInfo, bool, error) {
