@@ -67,6 +67,7 @@ type stateHistoryQueryTailView struct {
 	entries                     map[common.Address]*stateHistoryQueryTailEntry
 	rejected                    map[common.Address]bool
 	first                       map[common.Address]*stateHistoryQueryTailFirst
+	ownerTailFirst              map[common.Address]*hotTailRequestOwnerSummary
 	planned                     map[common.Address]bool
 	used, rows, budget, maxRows int
 }
@@ -106,12 +107,12 @@ func (v *stateHistoryQueryTailView) iterateOwnerLocked(ctx context.Context, from
 		return nil
 	}
 	if v.rejected[owner] {
-		return iterateStateHistoryOwnerTail(ctx, v.StateKVHistoryReader, from, to, owner, fn)
+		return iterateStateHistoryOwnerTail(ctx, v, from, to, owner, fn)
 	}
 	entry := v.entries[owner]
 	if entry == nil || entry.from > from || entry.to < to {
 		if len(v.entries)+len(v.rejected) >= stateHistoryQueryTailOwners && entry == nil {
-			return iterateStateHistoryOwnerTail(ctx, v.StateKVHistoryReader, from, to, owner, fn)
+			return iterateStateHistoryOwnerTail(ctx, v, from, to, owner, fn)
 		}
 		if len(v.planned) > 1 && v.planned[owner] {
 			return v.iteratePlannedOwnersLocked(ctx, from, to, owner, fn)
@@ -136,7 +137,7 @@ func (v *stateHistoryQueryTailView) iterateOwnerLocked(ctx context.Context, from
 			reject()
 		}
 
-		err := iterateStateHistoryOwnerTail(ctx, v.StateKVHistoryReader, from, to, owner, func(row *StateDomainChange) (bool, error) {
+		err := iterateStateHistoryOwnerTail(ctx, v, from, to, owner, func(row *StateDomainChange) (bool, error) {
 			if !overflow {
 				size := 256 + len(row.Key) + len(row.Prev) + len(row.Next)
 				if v.used-oldBytes+next.bytes+size > v.budget || v.rows-oldRows+len(next.rows)+1 > v.maxRows {
