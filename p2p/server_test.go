@@ -517,6 +517,43 @@ func TestForgetApplicationPeerRemovesDurableEndpoint(t *testing.T) {
 	}
 }
 
+func TestQuarantineSyncPeerBlocksNonSeedAndSkipsSeedNode(t *testing.T) {
+	cachePath := filepath.Join(t.TempDir(), "p2p-peers")
+	seedAddr := "198.51.100.10:18888"
+	srv := NewServer(ServerConfig{
+		PeerCachePath: cachePath,
+		SeedNodes:     []string{seedAddr},
+	}, &testHandler{})
+
+	nonSeed := NewPeer(nil, "198.51.100.20:18888", false, nil)
+	srv.RememberApplicationPeer(nonSeed, nil)
+	if !srv.QuarantineSyncPeer(nonSeed, nil) {
+		t.Fatal("expected non-seed outbound peer to be quarantined")
+	}
+	if err := srv.AddPeer(nonSeed.ID()); !errors.Is(err, errApplicationPeerRejected) {
+		t.Fatalf("dial after sync quarantine = %v, want errApplicationPeerRejected", err)
+	}
+	if got := srv.cachedPeerSnapshot(); len(got) != 0 {
+		t.Fatalf("cached peers after quarantine = %v, want empty", got)
+	}
+
+	inbound := NewPeer(nil, "198.51.100.21:54321", true, nil)
+	if !srv.QuarantineSyncPeer(inbound, &corepb.Endpoint{Port: 18888}) {
+		t.Fatal("expected inbound peer with advertised port to be quarantined")
+	}
+	if err := srv.AddPeer("198.51.100.21:18888"); !errors.Is(err, errApplicationPeerRejected) {
+		t.Fatalf("dial quarantined inbound listen addr = %v, want errApplicationPeerRejected", err)
+	}
+
+	seedPeer := NewPeer(nil, seedAddr, false, nil)
+	if srv.QuarantineSyncPeer(seedPeer, nil) {
+		t.Fatal("explicit seed node must not be quarantined on silent disconnect")
+	}
+	if srv.applicationPeerRejected(seedAddr, time.Now()) {
+		t.Fatal("explicit seed node entered rejectedPeers")
+	}
+}
+
 // TestServer_BootstrapNodesFedToDiscovery covers the M3.5 follow-up: built-in
 // bootstrap addresses (params.MainnetBootstrapNodes / NileBootstrapNodes) must
 // reach the Discovery routing table, not just the explicit --seednode flags.

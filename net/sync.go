@@ -39,6 +39,7 @@ const (
 	alwaysFetchRunaheadBlocks   = tsync.AlwaysFetchRunaheadBlocks
 	peerJoinAttemptInterval     = 2 * time.Second
 	peerRangeSummaryInterval    = time.Minute
+	peerDisconnectSummaryInterval = time.Minute
 	syncProgressMinETACoverage  = 80.0
 	syncTargetFutureAllowance   = time.Hour
 )
@@ -60,12 +61,15 @@ type syncPeerState struct {
 	lastInventoryNum uint64
 	minFetchNum      uint64
 
-	fetchSeq        uint64
-	fetchTimer      *time.Timer
-	fetchDelayTimer *time.Timer
-	nextFetchAt     time.Time
-	chainRequested  bool
-	done            bool
+	fetchSeq             uint64
+	fetchTimer           *time.Timer
+	fetchDelayTimer      *time.Timer
+	nextFetchAt          time.Time
+	chainRequested       bool
+	initialSyncRequested bool
+	inventoryResponses   uint64
+	blocksReceived       uint64
+	done                 bool
 }
 
 type outboundSyncRequest struct {
@@ -180,8 +184,10 @@ type SyncService struct {
 
 	lastPeerJoinAttempt time.Time
 
-	peerRangeRejects     atomic.Uint64
-	lastPeerRangeSummary atomic.Int64
+	peerRangeRejects            atomic.Uint64
+	lastPeerRangeSummary        atomic.Int64
+	unresponsivePeerDisconnects atomic.Uint64
+	lastPeerDisconnectSummary   atomic.Int64
 
 	// completeHooks run after a successful sync session has been reset. Hooks
 	// must return promptly; they are intended for non-blocking stage wakeups.
@@ -751,6 +757,7 @@ func (ss *SyncService) StartSync(peer *p2p.Peer) {
 	}
 	if attach.MarkChainRequested {
 		ps.chainRequested = true
+		ps.initialSyncRequested = true
 	}
 	if attach.MirrorLegacy {
 		ss.mirrorLegacyLocked()
@@ -1589,6 +1596,9 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 		return
 	}
 	ps.chainRequested = false
+	if len(inv.Ids) > 0 {
+		ps.inventoryResponses++
+	}
 	ids := make([]types.BlockID, 0, len(inv.Ids))
 	stopHeight, stopConfigured := ss.configuredStopHeight()
 	maxTarget := ss.maxPlausibleSyncTarget(time.Now())
@@ -2016,6 +2026,7 @@ func (ss *SyncService) handleFetchedBlock(peer *p2p.Peer, id types.BlockID, bloc
 		ss.mu.Unlock()
 		return true
 	}
+	ps.blocksReceived++
 	ss.mu.Unlock()
 
 	if receiptRun.Buffer.StageFailed {
@@ -4239,6 +4250,10 @@ func (ss *SyncService) onFetchTimeout(seq uint64, peerID string) {
 // peer is the active sync peer, the sync is aborted and we immediately try
 // to find a replacement.
 func (ss *SyncService) PeerDisconnected(peer *p2p.Peer) {
+	ss.peerDisconnectedWithEndpoint(peer, nil)
+}
+
+func (ss *SyncService) peerDisconnectedWithEndpoint(peer *p2p.Peer, from *corepb.Endpoint) {
 	if peer == nil {
 		return
 	}
@@ -4250,10 +4265,14 @@ func (ss *SyncService) PeerDisconnected(peer *p2p.Peer) {
 	if ss.syncPeer != nil && ss.syncPeer.ID() == peer.ID() {
 		ss.ensurePeerStateLocked(peer)
 	}
-	if _, ok := ss.peers[peer.ID()]; !ok {
+	ps, ok := ss.peers[peer.ID()]
+	if !ok {
 		ss.mu.Unlock()
 		return
 	}
+	unresponsive := ps.initialSyncRequested && ps.inventoryResponses == 0 && ps.blocksReceived == 0
+	blocksReceived := ps.blocksReceived
+	inflight := ps.inflight
 	ss.removePeerStateLocked(peer.ID(), true)
 	var out []outboundSyncRequest
 	remainingPeers := len(ss.peers)
@@ -4268,9 +4287,61 @@ func (ss *SyncService) PeerDisconnected(peer *p2p.Peer) {
 	failoverApplier := syncPeerFailoverApplier{service: ss, exclude: peer, out: out}
 	syncdl.ApplyPeerFailoverLockedPlan(plan, failoverApplier)
 	ss.mu.Unlock()
-	syncLog.Info("Sync peer disconnected", "peer", peer.ID())
+
+	cause := peerDisconnectCause(peer)
+	if unresponsive {
+		quarantined := false
+		if !ss.stopping.Load() && ss.handler != nil {
+			quarantined = ss.handler.quarantineSyncPeer(peer, from)
+		}
+		ss.reportUnresponsiveSyncPeerDisconnect(peer, cause, remainingPeers, quarantined)
+	} else {
+		syncLog.Info("Sync peer disconnected",
+			"peer", peer.ID(),
+			"cause", cause,
+			"blocksReceived", blocksReceived,
+			"inflight", inflight,
+			"remainingPeers", remainingPeers)
+	}
 	syncdl.ApplyPeerFailoverDispatchPlan(plan, failoverApplier)
 	syncdl.ApplyPeerFailoverAfterDispatchPlan(plan, failoverApplier)
+}
+
+func peerDisconnectCause(peer *p2p.Peer) string {
+	if peer == nil {
+		return "unknown"
+	}
+	if cause := peer.DisconnectCause(); cause != "" {
+		return cause
+	}
+	return "unknown"
+}
+
+func (ss *SyncService) reportUnresponsiveSyncPeerDisconnect(peer *p2p.Peer, cause string, remainingPeers int, quarantined bool) {
+	if ss == nil || peer == nil {
+		return
+	}
+	syncLog.Debug("Sync peer disconnected before initial response",
+		"peer", peer.ID(),
+		"cause", cause,
+		"quarantined", quarantined,
+		"remainingPeers", remainingPeers)
+	ss.unresponsivePeerDisconnects.Add(1)
+	now := time.Now()
+	last := ss.lastPeerDisconnectSummary.Load()
+	if last != 0 && now.Sub(time.Unix(0, last)) < peerDisconnectSummaryInterval {
+		return
+	}
+	if !ss.lastPeerDisconnectSummary.CompareAndSwap(last, now.UnixNano()) {
+		return
+	}
+	count := ss.unresponsivePeerDisconnects.Swap(0)
+	syncLog.Info("Unresponsive sync peers disconnected",
+		"disconnectedSinceLastReport", count,
+		"samplePeer", peer.ID(),
+		"sampleCause", cause,
+		"quarantined", quarantined,
+		"remainingPeers", remainingPeers)
 }
 
 func (ss *SyncService) removePeerStateLocked(peerID string, retry bool) {

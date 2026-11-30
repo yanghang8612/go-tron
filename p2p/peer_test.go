@@ -114,6 +114,9 @@ func TestPeerGoodbyeAndCloseWritesDisconnectReason(t *testing.T) {
 	if msg.Reason != p2ppb.DisconnectReason_PEER_QUITING {
 		t.Fatalf("goodbye reason = %v, want PEER_QUITING", msg.Reason)
 	}
+	if got := p.DisconnectCause(); got != "local shutdown: PEER_QUITING" {
+		t.Fatalf("disconnect cause = %q, want %q", got, "local shutdown: PEER_QUITING")
+	}
 	select {
 	case <-done:
 	case <-time.After(time.Second):

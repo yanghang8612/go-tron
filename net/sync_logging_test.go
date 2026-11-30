@@ -17,6 +17,7 @@ import (
 	tsync "github.com/tronprotocol/go-tron/net/sync"
 	syncdl "github.com/tronprotocol/go-tron/net/sync/downloader"
 	"github.com/tronprotocol/go-tron/p2p"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
 )
 
 // TestSync_BatchSummaryReportedOnInterval drives a stream of blocks through
@@ -751,5 +752,129 @@ func TestSlowestStateCommitPhaseFallsBackToAccountTrieAggregate(t *testing.T) {
 	})
 	if phase != "accountTrieUpdate" || elapsed != 10*time.Second {
 		t.Fatalf("slowestStateCommitPhase = %s %v, want accountTrieUpdate 10s", phase, elapsed)
+	}
+}
+
+func TestUnresponsiveSyncPeerDisconnectQuarantinesAndRateLimits(t *testing.T) {
+	var buf bytes.Buffer
+	prev := gtronlog.Root()
+	defer gtronlog.SetDefault(prev)
+	gtronlog.SetDefault(gtronlog.NewLogger(gtronlog.LogfmtHandlerWithLevel(&buf, gtronlog.LevelInfo)))
+
+	bc := makeTestChain(t)
+	handler := NewTronHandler(bc, nil, nil)
+	srv := p2p.NewServer(p2p.ServerConfig{MaxPeers: 5}, handler)
+	handler.SetServer(srv)
+	ss := NewSyncService(bc, handler)
+	handler.SetSyncService(ss)
+
+	c1, c2 := gnet.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	d1, d2 := gnet.Pipe()
+	defer d1.Close()
+	defer d2.Close()
+
+	peer1 := p2p.NewPeer(c1, "198.51.100.31:18888", false, nil)
+	peer1.RecordDisconnectCause("read: EOF")
+	peer2 := p2p.NewPeer(d1, "198.51.100.32:18888", false, nil)
+	peer2.RecordDisconnectCause("read: EOF")
+
+	ss.mu.Lock()
+	ss.initSessionLocked(time.Now())
+	ps1, _ := ss.addPeerStateLocked(peer1)
+	ps1.initialSyncRequested = true
+	ps2, _ := ss.addPeerStateLocked(peer2)
+	ps2.initialSyncRequested = true
+	ss.mu.Unlock()
+
+	ss.peerDisconnectedWithEndpoint(peer1, &corepb.Endpoint{Port: 18888})
+	ss.peerDisconnectedWithEndpoint(peer2, &corepb.Endpoint{Port: 18888})
+
+	out := buf.String()
+	if got := strings.Count(out, `msg="Unresponsive sync peers disconnected"`); got != 1 {
+		t.Fatalf("unresponsive disconnect summary count = %d, want 1:\n%s", got, out)
+	}
+	if strings.Contains(out, `msg="Sync peer disconnected"`) {
+		t.Fatalf("unexpected active-peer disconnect log for unresponsive peers:\n%s", out)
+	}
+	for _, field := range []string{`sampleCause="read: EOF"`, "quarantined=true", "disconnectedSinceLastReport=1"} {
+		if !strings.Contains(out, field) {
+			t.Errorf("missing unresponsive summary field %q:\n%s", field, out)
+		}
+	}
+	if err := srv.AddPeer(peer1.ID()); err == nil || !strings.Contains(err.Error(), "quarantined") {
+		t.Fatalf("expected peer1 to be quarantined after unresponsive disconnect, got err=%v", err)
+	}
+	if err := srv.AddPeer(peer2.ID()); err == nil || !strings.Contains(err.Error(), "quarantined") {
+		t.Fatalf("expected peer2 to be quarantined after unresponsive disconnect, got err=%v", err)
+	}
+
+	// Stopping must not quarantine peers on local teardown.
+	e1, e2 := gnet.Pipe()
+	defer e1.Close()
+	defer e2.Close()
+	peer3 := p2p.NewPeer(e1, "198.51.100.33:18888", false, nil)
+	peer3.RecordDisconnectCause("local shutdown: PEER_QUITING")
+	ss.stopping.Store(true)
+	ss.lastPeerDisconnectSummary.Store(0)
+	ss.mu.Lock()
+	ss.initSessionLocked(time.Now())
+	ps3, _ := ss.addPeerStateLocked(peer3)
+	ps3.initialSyncRequested = true
+	ss.mu.Unlock()
+	ss.peerDisconnectedWithEndpoint(peer3, nil)
+	if !strings.Contains(buf.String(), "quarantined=false") {
+		t.Fatalf("expected quarantined=false while stopping:\n%s", buf.String())
+	}
+}
+
+func TestActiveSyncPeerDisconnectLogsCause(t *testing.T) {
+	var buf bytes.Buffer
+	prev := gtronlog.Root()
+	defer gtronlog.SetDefault(prev)
+	gtronlog.SetDefault(gtronlog.NewLogger(gtronlog.LogfmtHandlerWithLevel(&buf, gtronlog.LevelInfo)))
+
+	bc := makeTestChain(t)
+	handler := NewTronHandler(bc, nil, nil)
+	srv := p2p.NewServer(p2p.ServerConfig{MaxPeers: 5}, handler)
+	handler.SetServer(srv)
+	ss := NewSyncService(bc, handler)
+	handler.SetSyncService(ss)
+
+	ln, err := gnet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	c1, c2 := gnet.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	peer := p2p.NewPeer(c1, peerAddr, false, nil)
+	peer.RecordDisconnectCause("keepalive timeout")
+
+	ss.mu.Lock()
+	ss.initSessionLocked(time.Now())
+	ps, _ := ss.addPeerStateLocked(peer)
+	ps.initialSyncRequested = true
+	ps.inventoryResponses = 1
+	ps.blocksReceived = 5
+	ss.mu.Unlock()
+
+	ss.peerDisconnectedWithEndpoint(peer, nil)
+
+	out := buf.String()
+	if got := strings.Count(out, `msg="Sync peer disconnected"`); got != 1 {
+		t.Fatalf("active disconnect log count = %d, want 1:\n%s", got, out)
+	}
+	for _, field := range []string{`cause="keepalive timeout"`, "blocksReceived=5", "remainingPeers=0"} {
+		if !strings.Contains(out, field) {
+			t.Errorf("missing active disconnect field %q:\n%s", field, out)
+		}
+	}
+	if err := srv.AddPeer(peer.ID()); err != nil && strings.Contains(err.Error(), "quarantined") {
+		t.Fatalf("active sync peer should not be quarantined on disconnect: %v", err)
 	}
 }

@@ -250,14 +250,27 @@ func (h *TronHandler) OnPeerConnected(peer *p2p.Peer) {
 
 // OnPeerDisconnected is called when a peer connection is lost.
 func (h *TronHandler) OnPeerDisconnected(peer *p2p.Peer) {
+	var from *corepb.Endpoint
 	h.mu.Lock()
-	delete(h.peers, peer.ID())
+	if peer != nil {
+		if ps := h.peers[peer.ID()]; ps != nil {
+			from = ps.advertisedFrom
+		}
+		delete(h.peers, peer.ID())
+	}
 	h.mu.Unlock()
 	// h.mu released before notifying syncService to avoid lock-order inversion
 	// (syncService.tryFindSyncPeer re-acquires h.mu via BestSyncCandidate).
 	if h.syncService != nil {
-		h.syncService.PeerDisconnected(peer)
+		h.syncService.peerDisconnectedWithEndpoint(peer, from)
 	}
+}
+
+func (h *TronHandler) quarantineSyncPeer(peer *p2p.Peer, from *corepb.Endpoint) bool {
+	if h == nil || h.server == nil || peer == nil {
+		return false
+	}
+	return h.server.QuarantineSyncPeer(peer, from)
 }
 
 // OnMessage routes incoming messages by type.

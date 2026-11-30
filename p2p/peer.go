@@ -153,6 +153,7 @@ func (p *Peer) reportWriteDrop(code byte, now time.Time) {
 // closes the peer. The write is best-effort (sent directly on the conn to
 // bypass the write buffer which may be full or draining).
 func (p *Peer) GoodbyeAndClose(reason p2ppb.DisconnectReason) {
+	p.RecordDisconnectCause("local shutdown: " + reason.String())
 	// Shutdown must not wait indefinitely behind a wedged remote or an existing
 	// blocked writer. The disconnect frame is tiny; a live TCP peer accepts it
 	// immediately, while the deadline preserves Stop's bounded behaviour.
@@ -258,6 +259,7 @@ func (p *Peer) keepaliveLoop() {
 			if time.Since(lastSeen) > 2*KeepAliveTimeout {
 				peerLog.Info("Peer keepalive timeout, closing",
 					"peer", p.id, "since", time.Since(lastSeen))
+				p.RecordDisconnectCause("keepalive timeout")
 				p.Close()
 				return
 			}
