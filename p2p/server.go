@@ -541,15 +541,25 @@ func (s *Server) addPeerConn(conn net.Conn, id string, inbound bool) error {
 // valid explicit seed that is not connected yet. Non-seed discovery and cache
 // dials therefore cannot crowd operator-supplied archive peers out during the
 // concurrent startup dial burst. The caller must hold s.mu for reading.
+func (s *Server) isSeedNode(addr string) bool {
+	if s == nil || addr == "" {
+		return false
+	}
+	for _, seed := range s.config.SeedNodes {
+		if seed == addr {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) peerLimitForAddrLocked(addr string) int {
 	limit := s.config.MaxPeers
 	if limit <= 0 {
 		return 0
 	}
-	for _, seed := range s.config.SeedNodes {
-		if seed == addr {
-			return limit
-		}
+	if s.isSeedNode(addr) {
+		return limit
 	}
 
 	missing := 0
@@ -596,8 +606,35 @@ func (s *Server) ForgetApplicationPeer(peer *Peer, from *corepb.Endpoint) {
 	}
 }
 
+// QuarantineSyncPeer temporarily suppresses outbound reconnects to a non-seed
+// peer that dropped a sync request before returning any chain inventory or
+// block data (for example, a pruned peer advertising lowestBlockNum=0 that
+// closes TCP with bare EOF on historical heights). Explicit operator
+// SeedNodes are not quarantined by silent disconnects.
+// Returns true if the endpoint was placed in quarantine.
+func (s *Server) QuarantineSyncPeer(peer *Peer, from *corepb.Endpoint) bool {
+	if s == nil || peer == nil {
+		return false
+	}
+	addr := applicationPeerAddress(peer, from)
+	if addr == "" || s.isSeedNode(addr) {
+		return false
+	}
+	s.rejectApplicationPeer(addr, time.Now().Add(applicationPeerRejectCooldown))
+	s.forgetPeer(addr)
+	return true
+}
+
 func (s *Server) rejectApplicationPeer(addr string, until time.Time) {
+	now := time.Now()
 	s.peerCacheMu.Lock()
+	if len(s.rejectedPeers) >= 256 {
+		for k, exp := range s.rejectedPeers {
+			if !now.Before(exp) {
+				delete(s.rejectedPeers, k)
+			}
+		}
+	}
 	s.rejectedPeers[addr] = until
 	s.peerCacheMu.Unlock()
 }
