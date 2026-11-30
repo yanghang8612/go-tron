@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -605,11 +606,15 @@ func (a *Aggregator) BuildDerivedIndexes(db AggregatorDB, fromBlock, toBlock uin
 }
 
 func writeEventLogBuildStage(db any, manifest *Manifest) error {
+	return writeEventLogBuildStageUpTo(db, manifest, ^uint64(0))
+}
+
+func writeEventLogBuildStageUpTo(db any, manifest *Manifest, maxBlock uint64) error {
 	writer, ok := db.(ethdb.KeyValueWriter)
 	if !ok {
 		return nil
 	}
-	row, ok, err := eventLogBuildStageProgress(db, manifest)
+	row, ok, err := eventLogBuildStageProgressUpTo(db, manifest, maxBlock)
 	if err != nil || !ok {
 		return err
 	}
@@ -617,10 +622,14 @@ func writeEventLogBuildStage(db any, manifest *Manifest) error {
 }
 
 func eventLogBuildStageProgress(db any, manifest *Manifest) (rawdb.StageProgress, bool, error) {
+	return eventLogBuildStageProgressUpTo(db, manifest, ^uint64(0))
+}
+
+func eventLogBuildStageProgressUpTo(db any, manifest *Manifest, maxBlock uint64) (rawdb.StageProgress, bool, error) {
 	if _, ok := db.(ethdb.KeyValueWriter); !ok {
 		return rawdb.StageProgress{}, false, nil
 	}
-	block, ok := eventLogBuildBlockFromManifest(manifest)
+	block, ok := eventLogBuildBlockFromManifestUpTo(manifest, maxBlock)
 	if !ok {
 		return rawdb.StageProgress{}, false, nil
 	}
@@ -883,14 +892,33 @@ func writeManifestProgressStages(store stageProgressStore, progress *Progress) e
 	return nil
 }
 
+type eventLogBlockRange struct {
+	from uint64
+	to   uint64
+}
+
+var eventLogBlockRangePool = sync.Pool{
+	New: func() any {
+		s := make([]eventLogBlockRange, 0, 256)
+		return &s
+	},
+}
+
 func eventLogBuildBlockFromManifest(manifest *Manifest) (uint64, bool) {
+	return eventLogBuildBlockFromManifestUpTo(manifest, ^uint64(0))
+}
+
+// eventLogBuildBlockFromManifestUpTo computes the continuous jointly indexed
+// event-log frontier using only segments whose ToTxNum <= maxBlock, without
+// cloning or allocating a filtered manifest.
+func eventLogBuildBlockFromManifestUpTo(manifest *Manifest, maxBlock uint64) (uint64, bool) {
 	if manifest == nil {
 		return 0, false
 	}
 	var eventCount, indexCount int
 	for i := range manifest.Segments {
 		ref := &manifest.Segments[i]
-		if (ref.Kind != SegmentEventLog && ref.Kind != SegmentEventLogIndex) || ref.normalizedDataset() != SegmentDatasetEventLog {
+		if ref.ToTxNum > maxBlock || (ref.Kind != SegmentEventLog && ref.Kind != SegmentEventLogIndex) || ref.normalizedDataset() != SegmentDatasetEventLog {
 			continue
 		}
 		if ref.Kind == SegmentEventLog {
@@ -904,17 +932,28 @@ func eventLogBuildBlockFromManifest(manifest *Manifest) (uint64, bool) {
 	}
 	// Frontier computation uses only bounds. Keep these ranges private to this
 	// call; full references, including their path ordering, remain unchanged.
-	// The combined count cannot exceed len(manifest.Segments).
-	type blockRange struct{ from, to uint64 }
-	ranges := make([]blockRange, eventCount+indexCount)
+	total := eventCount + indexCount
+	bufPtr := eventLogBlockRangePool.Get().(*[]eventLogBlockRange)
+	if cap(*bufPtr) < total {
+		*bufPtr = make([]eventLogBlockRange, total)
+	} else {
+		*bufPtr = (*bufPtr)[:total]
+	}
+	defer func() {
+		if cap(*bufPtr) <= 1<<20 {
+			*bufPtr = (*bufPtr)[:0]
+			eventLogBlockRangePool.Put(bufPtr)
+		}
+	}()
+	ranges := *bufPtr
 	events, indexes := ranges[:eventCount:eventCount], ranges[eventCount:]
 	var eventPos, indexPos int
 	for i := range manifest.Segments {
 		ref := &manifest.Segments[i]
-		if (ref.Kind != SegmentEventLog && ref.Kind != SegmentEventLogIndex) || ref.normalizedDataset() != SegmentDatasetEventLog {
+		if ref.ToTxNum > maxBlock || (ref.Kind != SegmentEventLog && ref.Kind != SegmentEventLogIndex) || ref.normalizedDataset() != SegmentDatasetEventLog {
 			continue
 		}
-		bounds := blockRange{from: ref.FromTxNum, to: ref.ToTxNum}
+		bounds := eventLogBlockRange{from: ref.FromTxNum, to: ref.ToTxNum}
 		if ref.Kind == SegmentEventLog {
 			events[eventPos] = bounds
 			eventPos++
@@ -923,8 +962,8 @@ func eventLogBuildBlockFromManifest(manifest *Manifest) (uint64, bool) {
 			indexPos++
 		}
 	}
-	continuous := func(refs []blockRange, limit uint64) (uint64, bool) {
-		slices.SortFunc(refs, func(a, b blockRange) int {
+	continuous := func(refs []eventLogBlockRange, limit uint64) (uint64, bool) {
+		slices.SortFunc(refs, func(a, b eventLogBlockRange) int {
 			if a.from < b.from || (a.from == b.from && a.to < b.to) {
 				return -1
 			}

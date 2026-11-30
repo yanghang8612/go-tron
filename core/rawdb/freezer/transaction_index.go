@@ -119,9 +119,11 @@ type TransactionIndexBuildResult struct {
 	FileBytes     uint64
 }
 
-// TransactionIndexRun is a concurrency-safe reader for one immutable run. The
-// fixed directory is held in memory (32-bit offsets when fileBytes fits in uint32);
-// bucket payloads are checksummed and read on demand from the file.
+// TransactionIndexRun is a concurrency-safe reader for one immutable run.
+// Directory offsets are validated during OpenTransactionIndexRun and read on
+// demand from the OS page cache instead of retaining up to ~1 GiB of Go heap
+// slices across compacted runs. Bucket payloads are checksummed and read on
+// demand from the file.
 type TransactionIndexRun struct {
 	path            string
 	version         uint32
@@ -132,8 +134,9 @@ type TransactionIndexRun struct {
 	endBlock        uint64
 	rows            uint64
 	fileBytes       uint64
-	dir32           []uint32
-	dir64           []uint64
+	dirOffset       uint64
+	dirEntries      uint64
+	dataOffset      uint64
 }
 
 // BuildTransactionIndexRun writes a checksummed immutable transaction index
@@ -440,6 +443,8 @@ func buildTransactionIndexRunWithVersion(path string, opts TransactionIndexBuild
 	return result, nil
 }
 
+const transactionIndexDirectoryChunkEntries = 8192
+
 // OpenTransactionIndexRun validates the fixed header and directory. Bucket
 // checksums are verified lazily by Candidates and eagerly by Verify.
 func OpenTransactionIndexRun(path string) (*TransactionIndexRun, error) {
@@ -451,8 +456,8 @@ func OpenTransactionIndexRun(path string) (*TransactionIndexRun, error) {
 		_ = file.Close()
 		return nil, err
 	}
-	header := make([]byte, transactionIndexHeaderSize)
-	if _, err := io.ReadFull(file, header); err != nil {
+	var header [transactionIndexHeaderSize]byte
+	if _, err := io.ReadFull(file, header[:]); err != nil {
 		return fail(fmt.Errorf("transaction index header: %w", err))
 	}
 	version := binary.BigEndian.Uint32(header[8:12])
@@ -465,8 +470,12 @@ func OpenTransactionIndexRun(path string) (*TransactionIndexRun, error) {
 	if crc32.Checksum(header[:84], transactionIndexCRC) != binary.BigEndian.Uint32(header[84:88]) {
 		return fail(errors.New("transaction index: header checksum mismatch"))
 	}
-	if version >= transactionIndexVersionV2 && !bytes.Equal(header[88:], make([]byte, len(header)-88)) {
-		return fail(errors.New("transaction index: nonzero reserved header"))
+	if version >= transactionIndexVersionV2 {
+		for _, b := range header[88:] {
+			if b != 0 {
+				return fail(errors.New("transaction index: nonzero reserved header"))
+			}
+		}
 	}
 	prefixBits := binary.BigEndian.Uint32(header[16:20])
 	fpBits := binary.BigEndian.Uint32(header[20:24])
@@ -504,38 +513,34 @@ func OpenTransactionIndexRun(path string) (*TransactionIndexRun, error) {
 	if fileBytes != uint64(stat.Size()) || fileBytes < dataOffset {
 		return fail(errors.New("transaction index: file size mismatch"))
 	}
-	directoryData := make([]byte, int(directoryBytes))
-	if _, err := file.ReadAt(directoryData, int64(directoryOffset)); err != nil {
-		return fail(fmt.Errorf("transaction index directory: %w", err))
-	}
-	if crc32.Checksum(directoryData, transactionIndexCRC) != binary.BigEndian.Uint32(header[80:84]) {
-		return fail(errors.New("transaction index: directory checksum mismatch"))
-	}
-	var dir32 []uint32
-	var dir64 []uint64
-	if fileBytes <= math.MaxUint32 {
-		dir32 = make([]uint32, int(directoryEntries))
-	} else {
-		dir64 = make([]uint64, int(directoryEntries))
-	}
+	dirHasher := crc32.New(transactionIndexCRC)
+	var dirChunkBuf [transactionIndexDirectoryChunkEntries * int(transactionIndexDirectoryEntryBytes)]byte
 	var prevOffset uint64
-	for i := 0; i < int(directoryEntries); i++ {
-		offset := binary.BigEndian.Uint64(directoryData[i*8 : (i+1)*8])
-		if i == 0 && offset != dataOffset {
-			return fail(errors.New("transaction index: invalid first bucket offset"))
+	for entryIdx := uint64(0); entryIdx < directoryEntries; {
+		chunkEntries := min(uint64(transactionIndexDirectoryChunkEntries), directoryEntries-entryIdx)
+		chunk := dirChunkBuf[:int(chunkEntries*transactionIndexDirectoryEntryBytes)]
+		if _, err := file.ReadAt(chunk, int64(directoryOffset+entryIdx*transactionIndexDirectoryEntryBytes)); err != nil {
+			return fail(fmt.Errorf("transaction index directory: %w", err))
 		}
-		if i > 0 && offset < prevOffset {
-			return fail(errors.New("transaction index: decreasing bucket offsets"))
+		_, _ = dirHasher.Write(chunk)
+		for i := uint64(0); i < chunkEntries; i++ {
+			offset := binary.BigEndian.Uint64(chunk[i*8 : (i+1)*8])
+			globalIdx := entryIdx + i
+			if globalIdx == 0 && offset != dataOffset {
+				return fail(errors.New("transaction index: invalid first bucket offset"))
+			}
+			if globalIdx > 0 && offset < prevOffset {
+				return fail(errors.New("transaction index: decreasing bucket offsets"))
+			}
+			if offset > fileBytes {
+				return fail(errors.New("transaction index: bucket offset exceeds file size"))
+			}
+			prevOffset = offset
 		}
-		if offset > fileBytes {
-			return fail(errors.New("transaction index: bucket offset exceeds file size"))
-		}
-		if dir32 != nil {
-			dir32[i] = uint32(offset)
-		} else {
-			dir64[i] = offset
-		}
-		prevOffset = offset
+		entryIdx += chunkEntries
+	}
+	if dirHasher.Sum32() != binary.BigEndian.Uint32(header[80:84]) {
+		return fail(errors.New("transaction index: directory checksum mismatch"))
 	}
 	if prevOffset != fileBytes {
 		return fail(errors.New("transaction index: invalid final bucket offset"))
@@ -550,8 +555,9 @@ func OpenTransactionIndexRun(path string) (*TransactionIndexRun, error) {
 		endBlock:        endBlock,
 		rows:            binary.BigEndian.Uint64(header[40:48]),
 		fileBytes:       fileBytes,
-		dir32:           dir32,
-		dir64:           dir64,
+		dirOffset:       directoryOffset,
+		dirEntries:      directoryEntries,
+		dataOffset:      dataOffset,
 	}, nil
 }
 
@@ -571,24 +577,37 @@ func (r *TransactionIndexRun) PrefixBits() uint32 { return r.prefixBits }
 func (r *TransactionIndexRun) Size() uint64       { return r.fileBytes }
 
 func (r *TransactionIndexRun) dirLen() int {
-	if r.dir32 != nil {
-		return len(r.dir32)
-	}
-	return len(r.dir64)
+	return int(r.dirEntries)
 }
 
 func (r *TransactionIndexRun) bucketOffset(prefix uint32) uint64 {
-	if r.dir32 != nil {
-		return uint64(r.dir32[prefix])
+	if r == nil || r.file == nil || uint64(prefix) >= r.dirEntries {
+		return 0
 	}
-	return r.dir64[prefix]
+	var raw [8]byte
+	if _, err := r.file.ReadAt(raw[:], int64(r.dirOffset)+int64(prefix)*int64(transactionIndexDirectoryEntryBytes)); err != nil {
+		return 0
+	}
+	return binary.BigEndian.Uint64(raw[:])
 }
 
 func (r *TransactionIndexRun) bucketBounds(prefix uint32) (uint64, uint64, error) {
-	if uint64(prefix)+1 >= uint64(r.dirLen()) {
+	if r == nil || r.file == nil {
+		return 0, 0, errors.New("transaction index: closed reader")
+	}
+	if uint64(prefix)+1 >= r.dirEntries {
 		return 0, 0, errors.New("transaction index: bucket outside directory")
 	}
-	return r.bucketOffset(prefix), r.bucketOffset(prefix + 1), nil
+	var raw [16]byte
+	if _, err := r.file.ReadAt(raw[:], int64(r.dirOffset)+int64(prefix)*int64(transactionIndexDirectoryEntryBytes)); err != nil {
+		return 0, 0, err
+	}
+	start := binary.BigEndian.Uint64(raw[:8])
+	end := binary.BigEndian.Uint64(raw[8:16])
+	if start < r.dataOffset || start > end || end > r.fileBytes {
+		return 0, 0, errors.New("transaction index: corrupt directory bounds")
+	}
+	return start, end, nil
 }
 
 func (r *TransactionIndexRun) bucketHeaderSize() uint64 {
@@ -678,18 +697,49 @@ func (r *TransactionIndexRun) VerifyContext(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	var rows uint64
-	dirEntries := r.dirLen()
-	for prefix := 0; prefix < dirEntries-1; prefix++ {
-		if prefix&4095 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
+	if r.dirEntries < 2 {
+		if rows != r.rows {
+			return fmt.Errorf("transaction index: verified %d rows, header declares %d", rows, r.rows)
 		}
-		fingerprints, _, err := r.readBucket(uint32(prefix))
-		if err != nil {
+		return nil
+	}
+	var chunkBuf [transactionIndexDirectoryChunkEntries * int(transactionIndexDirectoryEntryBytes)]byte
+	var prevOffset uint64
+	prefix := uint64(0)
+	for entryIdx := uint64(0); entryIdx < r.dirEntries; {
+		chunkEntries := min(uint64(transactionIndexDirectoryChunkEntries), r.dirEntries-entryIdx)
+		chunk := chunkBuf[:int(chunkEntries*transactionIndexDirectoryEntryBytes)]
+		if _, err := r.file.ReadAt(chunk, int64(r.dirOffset+entryIdx*transactionIndexDirectoryEntryBytes)); err != nil {
 			return fmt.Errorf("transaction index bucket %d: %w", prefix, err)
 		}
-		rows += uint64(len(fingerprints) / 8)
+		for i := uint64(0); i < chunkEntries; i++ {
+			offset := binary.BigEndian.Uint64(chunk[i*8 : (i+1)*8])
+			if entryIdx == 0 && i == 0 {
+				if offset != r.dataOffset {
+					return fmt.Errorf("transaction index bucket 0: invalid first bucket offset")
+				}
+				prevOffset = offset
+				continue
+			}
+			if prefix&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			if offset < prevOffset || offset > r.fileBytes {
+				return fmt.Errorf("transaction index bucket %d: corrupt directory bounds", prefix)
+			}
+			if offset > prevOffset {
+				fingerprints, _, err := r.readBucketBounds(prevOffset, offset)
+				if err != nil {
+					return fmt.Errorf("transaction index bucket %d: %w", prefix, err)
+				}
+				rows += uint64(len(fingerprints) / 8)
+			}
+			prevOffset = offset
+			prefix++
+		}
+		entryIdx += chunkEntries
 	}
 	if rows != r.rows {
 		return fmt.Errorf("transaction index: verified %d rows, header declares %d", rows, r.rows)
@@ -702,6 +752,10 @@ func (r *TransactionIndexRun) readEncodedBucket(prefix uint32) ([]byte, []byte, 
 	if err != nil || start == end {
 		return nil, nil, 0, err
 	}
+	return r.readEncodedBucketBounds(start, end)
+}
+
+func (r *TransactionIndexRun) readEncodedBucketBounds(start, end uint64) ([]byte, []byte, int, error) {
 	span := end - start
 	if span < transactionIndexBucketHeaderSize {
 		return nil, nil, 0, errors.New("transaction index: invalid bucket span")
@@ -753,6 +807,10 @@ func (r *TransactionIndexRun) readEncodedV3Bucket(prefix uint32) ([]byte, []byte
 	if err != nil || start == end {
 		return nil, nil, 0, 0, 0, err
 	}
+	return r.readEncodedV3BucketBounds(start, end)
+}
+
+func (r *TransactionIndexRun) readEncodedV3BucketBounds(start, end uint64) ([]byte, []byte, int, uint32, uint32, error) {
 	span := end - start
 	if span < transactionIndexV3BucketHeaderSize {
 		return nil, nil, 0, 0, 0, errors.New("transaction index: invalid bucket span")
@@ -936,8 +994,16 @@ func checkedMul(a, b uint64) (uint64, bool) {
 
 // readBucket exposes canonical 64-bit locations to merge/verification callers.
 func (r *TransactionIndexRun) readBucket(prefix uint32) ([]byte, []byte, error) {
+	start, end, err := r.bucketBounds(prefix)
+	if err != nil || start == end {
+		return nil, nil, err
+	}
+	return r.readBucketBounds(start, end)
+}
+
+func (r *TransactionIndexRun) readBucketBounds(start, end uint64) ([]byte, []byte, error) {
 	if r.version == transactionIndexVersionV3 {
-		fpData, locData, rows, blockBits, ordBits, err := r.readEncodedV3Bucket(prefix)
+		fpData, locData, rows, blockBits, ordBits, err := r.readEncodedV3BucketBounds(start, end)
 		if err != nil || rows == 0 {
 			return nil, nil, err
 		}
@@ -955,7 +1021,7 @@ func (r *TransactionIndexRun) readBucket(prefix uint32) ([]byte, []byte, error) 
 		}
 		return fps, locations, nil
 	}
-	fps, encoded, width, err := r.readEncodedBucket(prefix)
+	fps, encoded, width, err := r.readEncodedBucketBounds(start, end)
 	if err != nil {
 		return nil, nil, err
 	}

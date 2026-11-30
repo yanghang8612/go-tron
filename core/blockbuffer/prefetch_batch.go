@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"slices"
+	"sync"
 
 	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/tronprotocol/go-tron/core/pointread"
@@ -22,6 +23,55 @@ var (
 type pendingPrefetch struct {
 	index int
 	epoch baseReadCacheEpoch
+}
+
+type prefetchBatchScratch struct {
+	pending   []pendingPrefetch
+	batch     []baseReadCachePrefetchItem
+	valueSlab []byte
+}
+
+var prefetchBatchScratchPool = sync.Pool{
+	New: func() any {
+		return &prefetchBatchScratch{
+			pending: make([]pendingPrefetch, 0, 128),
+			batch:   make([]baseReadCachePrefetchItem, 0, 128),
+		}
+	},
+}
+
+func acquirePrefetchBatchScratch(n int) *prefetchBatchScratch {
+	s := prefetchBatchScratchPool.Get().(*prefetchBatchScratch)
+	if cap(s.pending) < n {
+		s.pending = make([]pendingPrefetch, 0, n)
+	} else {
+		s.pending = s.pending[:0]
+	}
+	s.batch = s.batch[:0]
+	s.valueSlab = s.valueSlab[:0]
+	return s
+}
+
+func releasePrefetchBatchScratch(s *prefetchBatchScratch) {
+	if s == nil {
+		return
+	}
+	if cap(s.pending) > 16384 || cap(s.valueSlab) > 128<<10 || cap(s.batch) > 256 {
+		return
+	}
+	clear(s.batch[:cap(s.batch)])
+	s.pending = s.pending[:0]
+	s.batch = s.batch[:0]
+	s.valueSlab = s.valueSlab[:0]
+	prefetchBatchScratchPool.Put(s)
+}
+
+func flushPrefetchCacheBatch(cache *baseReadCache, s *prefetchBatchScratch) {
+	if len(s.batch) > 0 {
+		cache.prefetchBatch(s.batch)
+		s.batch = s.batch[:0]
+		s.valueSlab = s.valueSlab[:0]
+	}
 }
 
 // PrefetchBatch resolves overlays and cache first, then sorts only durable
@@ -47,7 +97,9 @@ func (b *Buffer) PrefetchBatch(keys [][]byte, visit func(int, []byte, bool, erro
 		}
 		return nil
 	}
-	pending := make([]pendingPrefetch, 0, len(keys))
+	scratch := acquirePrefetchBatchScratch(len(keys))
+	defer releasePrefetchBatchScratch(scratch)
+	pending := scratch.pending[:0]
 	for i, key := range keys {
 		hash := layerBloomHashBytes(key)
 		value, found, tomb := lookupLayersNewest(view.inflight, key, hash)
@@ -69,6 +121,7 @@ func (b *Buffer) PrefetchBatch(keys [][]byte, visit func(int, []byte, bool, erro
 		}
 		pending = append(pending, pendingPrefetch{index: i, epoch: epoch})
 	}
+	scratch.pending = pending
 	if len(pending) == 0 {
 		return nil
 	}
@@ -103,17 +156,32 @@ func (b *Buffer) PrefetchBatch(keys [][]byte, visit func(int, []byte, bool, erro
 		prefetchRecheckCachedPresent.Inc(cachedPresent)
 		prefetchRecheckCachedAbsent.Inc(cachedAbsent)
 	}()
-	var batchBuf [128]baseReadCachePrefetchItem
-	batch := batchBuf[:0]
-	var valueSlab []byte
-	flushCacheBatch := func() {
-		if len(batch) > 0 {
-			cache.prefetchBatch(batch)
-			batch = batch[:0]
-			valueSlab = valueSlab[:0]
+	defer flushPrefetchCacheBatch(cache, scratch)
+
+	// Hoist per-row state and the cursor callback outside the loop so durable
+	// reads do not allocate a closure + captured error box per requested key.
+	var (
+		reqIdx   int
+		reqKey   []byte
+		reqEpoch baseReadCacheEpoch
+		visitErr error
+	)
+	viewFn := func(value []byte) error {
+		start := len(scratch.valueSlab)
+		scratch.valueSlab = append(scratch.valueSlab, value...)
+		copiedValue := scratch.valueSlab[start:len(scratch.valueSlab):len(scratch.valueSlab)]
+		scratch.batch = append(scratch.batch, baseReadCachePrefetchItem{
+			key:   reqKey,
+			value: copiedValue,
+			epoch: reqEpoch,
+		})
+		visitErr = visit(reqIdx, value, true, nil)
+		if len(scratch.batch) == cap(scratch.batch) || len(scratch.valueSlab) >= 64<<10 {
+			flushPrefetchCacheBatch(cache, scratch)
 		}
+		return nil
 	}
-	defer flushCacheBatch()
+
 	for _, request := range pending {
 		key := keys[request.index]
 		attempts++
@@ -134,22 +202,11 @@ func (b *Buffer) PrefetchBatch(keys [][]byte, visit func(int, []byte, bool, erro
 		prefetchBatchDurableCounter.Inc(1)
 		// Run visit inside the cursor callback; neither a Pebble-backed value
 		// nor a newly recycled cache allocation may escape its ownership scope.
-		var visitErr error
-		present, readErr := cursor.View(key, func(value []byte) error {
-			start := len(valueSlab)
-			valueSlab = append(valueSlab, value...)
-			copiedValue := valueSlab[start:len(valueSlab):len(valueSlab)]
-			batch = append(batch, baseReadCachePrefetchItem{
-				key:   key,
-				value: copiedValue,
-				epoch: request.epoch,
-			})
-			visitErr = visit(request.index, value, true, nil)
-			if len(batch) == cap(batch) || len(valueSlab) >= 64<<10 {
-				flushCacheBatch()
-			}
-			return nil
-		})
+		reqIdx = request.index
+		reqKey = key
+		reqEpoch = request.epoch
+		visitErr = nil
+		present, readErr := cursor.View(key, viewFn)
 		if visitErr != nil {
 			return visitErr
 		}
@@ -159,13 +216,13 @@ func (b *Buffer) PrefetchBatch(keys [][]byte, visit func(int, []byte, bool, erro
 				// error. After a failed View, preserve the original retry path.
 				stableVersion = false
 			} else {
-				batch = append(batch, baseReadCachePrefetchItem{
+				scratch.batch = append(scratch.batch, baseReadCachePrefetchItem{
 					key:     key,
 					epoch:   request.epoch,
 					missing: true,
 				})
-				if len(batch) == cap(batch) {
-					flushCacheBatch()
+				if len(scratch.batch) == cap(scratch.batch) {
+					flushPrefetchCacheBatch(cache, scratch)
 				}
 			}
 			if err := visit(request.index, nil, false, readErr); err != nil {

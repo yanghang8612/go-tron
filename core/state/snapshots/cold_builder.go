@@ -2923,9 +2923,8 @@ func (r *Runner) reconcileEventLogBuildStageWithHint(manifest *Manifest, skipIfS
 		if err != nil {
 			return err
 		}
-		eventManifest, eventRefs := eventLogOnlyManifestAtBlock(manifest, cap)
 		if skipIfStageMatches {
-			row, ok, err := eventLogBuildStageProgress(chainDB, eventManifest)
+			row, ok, err := eventLogBuildStageProgressUpTo(chainDB, manifest, cap)
 			if err == nil && ok {
 				existing, exists, readErr := rawdb.ReadStageProgressRow(chainDB, rawdb.StageSnapshotEventLogBuild)
 				if readErr == nil && exists && existing.BlockNum == row.BlockNum && existing.HasBlockHash && existing.BlockHash == row.BlockHash {
@@ -2947,11 +2946,11 @@ func (r *Runner) reconcileEventLogBuildStageWithHint(manifest *Manifest, skipIfS
 			verify:              canonicalEventLogTerminalVerifier(r.chain, cap),
 			legacyStateBoundary: newLazyLegacyEventStateBoundary(r.chain, cap),
 		}
-		verified, err := verifyEventSourceRefsWithPolicy(eventRefs, verifyFrom, cap, policy)
+		verified, err := verifyManifestEventSourceRefsWithPolicy(manifest, verifyFrom, cap, policy)
 		if err != nil || !verified {
 			return err
 		}
-		manifest = eventManifest
+		return writeEventLogBuildStageUpTo(chainDB, manifest, cap)
 	}
 	return writeEventLogBuildStage(chainDB, manifest)
 }

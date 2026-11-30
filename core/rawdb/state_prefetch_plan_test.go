@@ -1,7 +1,9 @@
 package rawdb
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -91,5 +93,57 @@ func TestStatePrefetchPlanUnorderedCallbacksAndCancellation(t *testing.T) {
 	})
 	if !errors.Is(err, stop) || len(ids) != 2 || ids[0] != 3 || ids[1] != 2 {
 		t.Fatalf("visit order/cancel = %v/%v", ids, err)
+	}
+}
+
+func TestStatePrefetchPlanPoolIsolationAndLargeKeys(t *testing.T) {
+	largeLogical := bytes.Repeat([]byte{0x5a}, statePrefetchKeySlabSize+64)
+	owner := common.BytesToAddress([]byte{0x41, 0x09})
+
+	p1 := AcquireStatePrefetchPlan(4)
+	id0 := p1.AddAccount(owner)
+	id1 := p1.AddKV(owner, 3, kvdomains.ContractStorage, largeLogical)
+	id2 := p1.AddKV(owner, 3, kvdomains.ContractStorage, largeLogical)
+	if id0 != 0 || id1 != 1 || id2 != 1 {
+		t.Fatalf("unexpected ids: %d %d %d", id0, id1, id2)
+	}
+	p1.Release()
+
+	p2 := AcquireStatePrefetchPlan(4)
+	defer p2.Release()
+	if id := p2.AddKV(owner, 3, kvdomains.ContractStorage, largeLogical); id != 0 {
+		t.Fatalf("released plan leaked previous key, id=%d", id)
+	}
+	if len(p2.keys) != 1 || len(p2.keys[0]) <= statePrefetchKeySlabSize {
+		t.Fatalf("large key corrupted: len=%d", len(p2.keys[0]))
+	}
+}
+
+func BenchmarkStatePrefetchPlanAdd(b *testing.B) {
+	addrs := make([]common.Address, 64)
+	slots := make([][]byte, 64)
+	for i := range addrs {
+		addrs[i][0] = 0x41
+		addrs[i][19] = byte(i + 1)
+		slots[i] = []byte(fmt.Sprintf("slot-key-%04d", i))
+	}
+	// Warm pool once before measurement.
+	warm := AcquireStatePrefetchPlan(512)
+	for i := range addrs {
+		warm.AddAccount(addrs[i])
+		warm.AddKV(addrs[i], 1, kvdomains.ContractStorage, slots[i])
+	}
+	warm.Release()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		p := AcquireStatePrefetchPlan(512)
+		for j := range addrs {
+			p.AddAccount(addrs[j])
+			p.AddKV(addrs[j], 1, kvdomains.ContractStorage, slots[j])
+			p.AddKV(addrs[j], 1, kvdomains.ContractStorage, slots[j])
+		}
+		p.Release()
 	}
 }

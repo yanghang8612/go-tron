@@ -331,6 +331,15 @@ func IterateStateKVLatestDomainRowsContext(ctx context.Context, db ethdb.Iterate
 	})
 }
 
+func isValidStateKVLatestKey(key []byte) bool {
+	headerLen := len(stateKVLatestPrefix) + common.AccountIDLength + 8 + 2
+	if len(key) < headerLen || !bytes.HasPrefix(key, stateKVLatestPrefix) {
+		return false
+	}
+	off := len(stateKVLatestPrefix) + common.AccountIDLength + 8
+	return kvdomains.IsRegistered(kvdomains.KVDomain(binary.BigEndian.Uint16(key[off : off+2])))
+}
+
 func DecodeStateKVLatestKey(key []byte) (common.Address, uint64, kvdomains.KVDomain, []byte, bool) {
 	headerLen := len(stateKVLatestPrefix) + common.AccountIDLength + 8 + 2
 	if len(key) < headerLen || !bytes.HasPrefix(key, stateKVLatestPrefix) {

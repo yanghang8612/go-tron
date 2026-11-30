@@ -485,7 +485,8 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 	// Stage one resolves account generations. Stage two groups all predictable
 	// subrows into a deduplicated physical read plan. Hints may observe an old
 	// generation, but canonical access still reopens the current envelope.
-	accounts := rawdb.NewStatePrefetchPlan(maxStateReadAheadPlanRows)
+	accounts := rawdb.AcquireStatePrefetchPlan(maxStateReadAheadPlanRows)
+	defer accounts.Release()
 	byID := make(map[int]stateReadAheadTarget, len(targets))
 	for _, target := range targets {
 		if id := accounts.AddAccount(target.address); id >= 0 {
@@ -493,7 +494,8 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 		}
 	}
 	generations := make(map[tcommon.Address]uint64, len(targets))
-	rows := rawdb.NewStatePrefetchPlan(maxStateReadAheadPlanRows)
+	rows := rawdb.AcquireStatePrefetchPlan(maxStateReadAheadPlanRows)
+	defer rows.Release()
 	var metaIDs map[int]tcommon.Address
 	stale := errors.New("state read-ahead epoch changed")
 	err := accounts.Execute(p.db, func(id int, encoded []byte, ok bool, err error) error {
@@ -741,7 +743,8 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 	applying := p.applyingBlock.Load()
 	if len(storageTriggers) > 0 && p.slotLearner != nil && p.layoutCache != nil && (applying == 0 || job.block.Number() > applying+1) {
 		useOptimized := p.useOptimizedStorage != nil && p.useOptimizedStorage()
-		storageRows := rawdb.NewStatePrefetchPlan(maxStoragePrefetchRows)
+		storageRows := rawdb.AcquireStatePrefetchPlan(maxStoragePrefetchRows)
+		defer storageRows.Release()
 		var storagePlanned, storageCapped uint64
 		nextStorageID := 0
 		var predicted [16]tcommon.Hash
