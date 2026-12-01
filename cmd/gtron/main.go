@@ -195,6 +195,14 @@ var (
 		Usage: "Cooldown applied to disconnected non-trust inbound IPs (-1s = auto 60s outside --dev)",
 		Value: -1 * time.Second,
 	}
+	p2pRandomEvictFlag = &cli.BoolFlag{
+		Name:  "p2p.random-evict",
+		Usage: "Periodically evict a random non-trusted inbound peer when P2P connections reach maxpeers",
+	}
+	p2pNodeDetectFlag = &cli.BoolFlag{
+		Name:  "p2p.node-detect",
+		Usage: "Enable background libp2p STATUS (0xFC) probing of discovered candidate peers",
+	}
 	pbftAgreeNodeCountFlag = &cli.IntFlag{
 		Name:  "pbft.agree-node-count",
 		Usage: "PBFT quorum signature count override (0 = mainnet default 19)",
@@ -490,6 +498,8 @@ var app = &cli.App{
 		p2pTrustIPFlag,
 		p2pMinActiveFlag,
 		p2pInboundBanFlag,
+		p2pRandomEvictFlag,
+		p2pNodeDetectFlag,
 		pbftAgreeNodeCountFlag,
 		verbosityFlag,
 		logFormatFlag,
@@ -1169,6 +1179,8 @@ func gtron(ctx *cli.Context) error {
 		TrustIPs:             cfg.TrustIPs,
 		MinActiveConnections: cfg.MinActiveConnections,
 		InboundBanDuration:   cfg.InboundBanDuration,
+		DisconnectionPolicy:  cfg.DisconnectionPolicy,
+		NodeDetectEnable:     cfg.NodeDetectEnable,
 		BootstrapNodes:       bootstrapNodes,
 		Discovery:            discSvc,
 		PeerCachePath:        filepath.Join(cfg.DataDir, "p2p-peers"),
@@ -1733,6 +1745,7 @@ func gtron(ctx *cli.Context) error {
 		freezerRunner.BeginStop()
 	}
 	broadcaster.Stop()
+	handler.Stop()
 	syncService.Stop()
 	stack.Stop()
 	if err := chainFreezerVerificationCache.Flush(); err != nil {

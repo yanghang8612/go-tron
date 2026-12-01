@@ -248,3 +248,45 @@ validated against a live local `java-tron` `FullNode.jar` private chain
 - **Verification suite**: `go vet ./...`, `go test -tags=integration -c -o /dev/null ./p2p`,
   `go test -race ./p2p/... ./net/... -count=1`, `go test ./cmd/gtron/... -count=1`,
   and `make gtron-pure` all pass after final code changes.
+
+## ✅ Phase 3 Watchdog, Eviction, Rooted PBFT Fix & Bidirectional Live Interop (2026-12-01)
+
+- **Liveness watchdog, RTT tie-break, background detector & eviction**:
+  - `net/handler.go`: `StartStatusCheck()` / `checkPeerStatus()` disconnect stuck
+    non-handshaked peers (>15s) and unanswered advertised `MsgFetchInvData` requests
+    (>20s) with `ReasonCode_TIME_OUT`; outbound `SendHello` records handshake RTT
+    (`peer.UpdateLatency`) and `SyncCandidates` breaks equal-head ties by lowest
+    `AvgLatencyMs()`.
+  - `p2p/detect.go`, `p2p/server.go`, `node/config.go`, `cmd/gtron/`: added
+    background `NodeDetector` (`0xFC` `StatusMessage` probing via `--p2p.node-detect`)
+    and random peer eviction at capacity (`DisconnectReason_RANDOM_ELIMINATION = 5`
+    via `--p2p.random-evict`).
+- **Root-cause PBFT interop & witness-set fixes**:
+  - `core/blockchain.go`: added `PreviousActiveWitnesses()` updated on
+    `SetActiveWitnesses` rotation alongside `ActiveWitnesses()`.
+  - `net/pbft_handler.go`, `net/pbft_producer.go`, `net/pbft_data_sync.go`:
+    switched SR membership filtering (`isSRMember`, `localSRKeys`, `ProcessOnBlock`)
+    from obsolete empty `rawdb.ReadShuffledWitnesses` to `pbftCandidateWitnesses`
+    (`chain.ActiveWitnesses()` + `chain.PreviousActiveWitnesses()`, keeping `rawdb`
+    fallback only when chain active set is empty), and normalized Ethereum/Java
+    recovery IDs (`v=27/28 -> 0/1`) via `crypto.SigToAddressJavaCompat` in
+    `pbftSigToAddress` (shared by `PbftHandler` and `PbftDataSyncHandler.validPbftSign`).
+- **Bidirectional `allowPBFT = 1` (`agreeNodeCount = 1`, `discovery.enable = false`) live interop verified (2026-12-01)**:
+  - **Test 3A (`gtron` Witness A `:18988` -> `java-tron` Follower B `:18990`)**:
+    `gtron` Witness A persisted PBFT quorums (`PBFT quorum persisted type=BLOCK viewN=1..4+ sigs=1`),
+    and `java-tron` Follower B persisted synced `PBFT_COMMIT_MSG` batches
+    (`Save the block 1..5 pbft commit data`) plus live 3-phase messages
+    (`MsgType:PREPARE` / `MsgType:COMMIT` recovering SR `417e5f4552091a69125d5dfcb7b8c2659029395bdf`,
+    `commit msg block num is:6..11+`) with zero PBFT/P2P errors.
+  - **Test 3B (`java-tron` Witness A `:18988` -> `gtron` FullNode B `:18989` -> `java-tron` Follower C `:18990`, plus `gtron` FullNode D `:18991` catch-up)**:
+    `gtron` B synced from Java Witness A and persisted live 3-phase quorums over
+    Java `v=27/28` signatures (`PBFT quorum persisted type=BLOCK viewN=10..25 sigs=1`),
+    serving `PBFT_COMMIT_MSG` (`Save the block 10..21 pbft commit data`) and
+    forwarding live `PREPREPARE`/`PREPARE`/`COMMIT` (`commit msg block num is:22..25`)
+    to Follower C (whose only connected peer was `127.0.0.1:18989`). Catch-up
+    `gtron` D further verified `PBFT_COMMIT_MSG` sync verification and persistence
+    (`PBFT sync commit persisted type=BLOCK block=10..36 sigs=1`) followed by live
+    transition (`PBFT quorum persisted type=BLOCK viewN=37..41 sigs=1`).
+- **Verification suite**: `go vet ./...`, `go test -tags=integration -c -o /dev/null ./p2p`,
+  `go test -race ./p2p/... ./net/... -count=1`, `go test ./core -run "Test.*Witness" -count=1`,
+  `go test ./cmd/gtron/... -count=1`, and `make gtron-pure` all pass after final code changes.
