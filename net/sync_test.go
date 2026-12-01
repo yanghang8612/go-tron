@@ -3,6 +3,7 @@ package net
 import (
 	"fmt"
 	stdnet "net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1873,5 +1874,57 @@ func TestHandleSyncBlockChainJavaTronParity(t *testing.T) {
 	})
 	if err := ss.HandleSyncBlockChain(peer, reqBadFirst); err == nil {
 		t.Fatal("expected error for mismatched first block in summary")
+	}
+}
+
+func TestWriteImportedSyncProgressWithoutRowsAllowsCanonicalCleanupOnly(t *testing.T) {
+	bc := makeTestChain(t)
+	ss := NewSyncService(bc, nil)
+
+	canonicalBlock := stubBlock(1, bc.CurrentBlock().Hash())
+	if err := rawdb.WriteSyncStagedBlock(bc.DB(), canonicalBlock); err != nil {
+		t.Fatalf("write canonical staged block: %v", err)
+	}
+	if err := bc.InsertBlockWithoutVerify(canonicalBlock); err != nil {
+		t.Fatalf("insert canonical block 1: %v", err)
+	}
+
+	// 1) Already-canonical staged block with rows=nil cleans up cleanly instead of failing.
+	result := ss.writeImportedSyncProgress(
+		[]rawdb.SyncStagedBlockDelete{{Number: canonicalBlock.Number(), Hash: canonicalBlock.Hash()}},
+		nil,
+	)
+	if result.ProgressError != nil || len(result.DeleteErrors) != 0 || result.Deleted != 1 {
+		t.Fatalf("canonical cleanup without progress rows = %+v, want Deleted=1 and no errors", result)
+	}
+	if _, ok, err := rawdb.ReadSyncStagedBlock(bc.DB(), canonicalBlock.Number()); err != nil || ok {
+		t.Fatalf("staged canonical block after cleanup ok=%v err=%v, want deleted", ok, err)
+	}
+
+	// Verify WriteImportedSyncProgressAndReady also defers clean canonical rows=nil cleanup cleanly.
+	if err := rawdb.WriteSyncStagedBlock(bc.DB(), canonicalBlock); err != nil {
+		t.Fatalf("re-stage canonical block: %v", err)
+	}
+	if _, _, used := (syncImportedBatchProgressApplier{service: ss}).WriteImportedSyncProgressAndReady(
+		[]rawdb.SyncStagedBlockDelete{{Number: canonicalBlock.Number(), Hash: canonicalBlock.Hash()}},
+		nil,
+	); used {
+		t.Fatal("expected WriteImportedSyncProgressAndReady to fall back for rows=nil canonical cleanup")
+	}
+
+	// 2) Non-canonical staged block without progress rows must still fail closed.
+	nonCanonicalBlock := stubBlock(2, canonicalBlock.Hash())
+	if err := rawdb.WriteSyncStagedBlock(bc.DB(), nonCanonicalBlock); err != nil {
+		t.Fatalf("write non-canonical staged block: %v", err)
+	}
+	nonCanonicalRes := ss.writeImportedSyncProgress(
+		[]rawdb.SyncStagedBlockDelete{{Number: nonCanonicalBlock.Number(), Hash: nonCanonicalBlock.Hash()}},
+		nil,
+	)
+	if nonCanonicalRes.ProgressError == nil || !strings.Contains(nonCanonicalRes.ProgressError.Error(), "staged deletes have no import progress proof") {
+		t.Fatalf("non-canonical rows=nil result = %+v, want import progress proof error", nonCanonicalRes)
+	}
+	if _, ok, err := rawdb.ReadSyncStagedBlock(bc.DB(), nonCanonicalBlock.Number()); err != nil || !ok {
+		t.Fatalf("non-canonical staged block must remain after failure: ok=%v err=%v", ok, err)
 	}
 }

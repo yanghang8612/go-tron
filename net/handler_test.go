@@ -1110,3 +1110,57 @@ func TestHandlerRaceSafetyGraceWindowAndSyncTipGuard(t *testing.T) {
 	h.Stop()
 	h.Stop()
 }
+
+func TestHandleBlockUnlinkedTriggersSyncAndUpdatesPeerHead(t *testing.T) {
+	bc := makeTestChain(t)
+	h := NewTronHandler(bc, txpool.New(), nil)
+	ss := NewSyncService(bc, h)
+	h.SetSyncService(ss)
+	defer ss.Stop()
+	defer h.Stop()
+
+	c1, c2 := stdnet.Pipe()
+	defer c2.Close()
+	peer := p2p.NewPeer(c1, "unlinked-peer:1", false, h)
+	peer.Start()
+	defer peer.Stop()
+
+	h.mu.Lock()
+	h.peers[peer.ID()] = &peerState{
+		peer:      peer,
+		connState: peerStateHandshaked,
+		rl:        p2p.NewRateLimiter(),
+		headNum:   bc.CurrentBlock().Number(),
+	}
+	h.mu.Unlock()
+
+	// Send a requested advertised block whose parent is missing (number=5 > localHead=0).
+	blk := stubBlock(5, tcommon.Hash{0xaa, 0xbb})
+	h.mu.RLock()
+	ps := h.peers[peer.ID()]
+	h.mu.RUnlock()
+	ps.recordAdvRequest(blk.Hash(), time.Now())
+
+	rawBlk, err := proto.Marshal(blk.Proto())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.handleBlock(peer, rawBlk)
+
+	// Drain outbound SYNC_BLOCK_CHAIN frame so peer.Send doesn't block or fail pipe.
+	code, _, ok := readAppFrameFromPipe(t, c2)
+	if !ok || code != p2p.MsgSyncBlockChain {
+		t.Fatalf("expected outbound MsgSyncBlockChain after ErrUnlinkedBlock, ok=%v code=%#x", ok, code)
+	}
+
+	h.mu.RLock()
+	gotHead := ps.headNum
+	gotHash := ps.headBlockID
+	h.mu.RUnlock()
+	if gotHead != blk.Number() || gotHash != blk.Hash() {
+		t.Fatalf("peer head after handleBlock = (%d, %x), want (%d, %x)", gotHead, gotHash, blk.Number(), blk.Hash())
+	}
+	if !ss.IsSyncing() {
+		t.Fatal("expected SyncService.IsSyncing() == true after ErrUnlinkedBlock adv block")
+	}
+}

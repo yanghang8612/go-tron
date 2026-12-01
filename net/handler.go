@@ -3,6 +3,7 @@ package net
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"runtime"
 	"sort"
@@ -2004,10 +2005,23 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) {
 		if requested {
 			ps.recordBlockFetchLatency(time.Since(sentAt))
 		}
+		h.mu.Lock()
+		if block.Number() > ps.headNum {
+			ps.headNum = block.Number()
+			ps.headBlockID = block.Hash()
+		}
+		h.mu.Unlock()
 	}
 
 	// Otherwise it's a new block broadcast — try to insert
 	if err := h.chain.InsertBlock(block); err != nil {
+		if errors.Is(err, core.ErrUnlinkedBlock) {
+			log.Debug("Adv block parent missing; triggering sync", "number", block.Number(), "peer", peer.ID())
+			if h.syncService != nil {
+				h.syncService.StartSync(peer)
+			}
+			return
+		}
 		log.Warn("Block insert failed", "number", block.Number(), "peer", peer.ID(), "err", err)
 		return
 	}
