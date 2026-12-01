@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,6 +62,7 @@ func makeConfig(ctx *cli.Context) *node.Config {
 		FastForward:                    ctx.Bool("p2p.fast-forward"),
 		FastForwardNodes:               ctx.StringSlice("p2p.fast-forward-nodes"),
 		MaxFastForwardNum:              ctx.Int("p2p.max-fast-forward-num"),
+		WitnessAddress:                 strings.TrimSpace(ctx.String("witness.address")),
 		HTTPPort:                       ctx.Int("http.port"),
 		JSONRPCPort:                    ctx.Int("jsonrpc.port"),
 		GRPCMaxConcurrentStreams:       ctx.Int64(grpcMaxConcurrentStreamsFlag.Name),
@@ -172,6 +174,76 @@ func parseWitnessKey(ctx *cli.Context) (*ecdsa.PrivateKey, error) {
 		return nil, fmt.Errorf("invalid hex key: %w", err)
 	}
 	return crypto.BytesToPrivateKey(keyBytes)
+}
+
+// parseWitnessAddress parses a TRON Base58Check address, 41-prefixed 21-byte
+// hex address, or 0x-prefixed 20-byte EVM hex address into common.Address.
+func parseWitnessAddress(raw string) (tcommon.Address, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return tcommon.Address{}, fmt.Errorf("witness address must not be empty")
+	}
+	if strings.HasPrefix(s, "T") {
+		addr, err := crypto.Base58ToAddress(s)
+		if err != nil {
+			return tcommon.Address{}, fmt.Errorf("invalid base58 witness address %q: %w", s, err)
+		}
+		return addr, nil
+	}
+	trimmed := strings.TrimPrefix(strings.TrimPrefix(s, "0x"), "0X")
+	b, err := hex.DecodeString(trimmed)
+	if err != nil {
+		return tcommon.Address{}, fmt.Errorf("invalid hex witness address %q: %w", s, err)
+	}
+	switch len(b) {
+	case tcommon.AddressLength:
+		if b[0] != 0x41 {
+			return tcommon.Address{}, fmt.Errorf("invalid TRON witness address prefix %#x", b[0])
+		}
+		return tcommon.BytesToAddress(b), nil
+	case tcommon.AddressLength - 1:
+		var addr tcommon.Address
+		addr[0] = 0x41
+		copy(addr[1:], b)
+		return addr, nil
+	default:
+		return tcommon.Address{}, fmt.Errorf("invalid witness address byte length %d", len(b))
+	}
+}
+
+func validateExternalIPs(ipv4, ipv6 string) error {
+	if s := strings.TrimSpace(ipv4); s != "" {
+		ip := net.ParseIP(strings.TrimSuffix(strings.TrimPrefix(s, "["), "]"))
+		if ip == nil || ip.To4() == nil {
+			return fmt.Errorf("invalid --external.ip %q: must be an IPv4 address", s)
+		}
+	}
+	if s := strings.TrimSpace(ipv6); s != "" {
+		ip := net.ParseIP(strings.TrimSuffix(strings.TrimPrefix(s, "["), "]"))
+		if ip == nil || ip.To4() != nil {
+			return fmt.Errorf("invalid --external.ipv6 %q: must be an IPv6 address", s)
+		}
+	}
+	return nil
+}
+
+func mergeActiveNodes(active, fastForward []string) []string {
+	seen := make(map[string]struct{}, len(active)+len(fastForward))
+	out := make([]string, 0, len(active)+len(fastForward))
+	for _, list := range [][]string{active, fastForward} {
+		for _, entry := range list {
+			s := strings.TrimSpace(entry)
+			if s == "" {
+				continue
+			}
+			if _, ok := seen[s]; ok {
+				continue
+			}
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // parseWitnessKeysFile reads N hex-encoded private keys, one per line, from

@@ -377,6 +377,53 @@ func (b *Block) ResetHash() {
 	b.witnessMu.Unlock()
 }
 
+const blockWitnessSigLength = 65
+
+// SanitizeBlockPB strips unknown protobuf fields from Block and BlockHeader and
+// truncates an oversized WitnessSignature to 65 bytes, mirroring java-tron
+// BlockCapsule.sanitize(). Unknown fields inside contained transactions are
+// intentionally preserved (required for historical pre-PQ blocks).
+func SanitizeBlockPB(pb *corepb.Block) bool {
+	if pb == nil {
+		return false
+	}
+	changed := false
+	if len(pb.ProtoReflect().GetUnknown()) > 0 {
+		pb.ProtoReflect().SetUnknown(nil)
+		changed = true
+	}
+	if pb.BlockHeader != nil {
+		if len(pb.BlockHeader.ProtoReflect().GetUnknown()) > 0 {
+			pb.BlockHeader.ProtoReflect().SetUnknown(nil)
+			changed = true
+		}
+		if len(pb.BlockHeader.WitnessSignature) > blockWitnessSigLength {
+			sig := make([]byte, blockWitnessSigLength)
+			copy(sig, pb.BlockHeader.WitnessSignature[:blockWitnessSigLength])
+			pb.BlockHeader.WitnessSignature = sig
+			changed = true
+		}
+	}
+	return changed
+}
+
+// Sanitize applies SanitizeBlockPB to b and invalidates any cached recovered
+// witness address when an oversized WitnessSignature was truncated.
+func (b *Block) Sanitize() bool {
+	if b == nil || b.pb == nil {
+		return false
+	}
+	truncatedSig := b.pb.BlockHeader != nil && len(b.pb.BlockHeader.WitnessSignature) > blockWitnessSigLength
+	changed := SanitizeBlockPB(b.pb)
+	if truncatedSig {
+		b.witnessMu.Lock()
+		b.witnessDone = false
+		b.witnessRecovErr = nil
+		b.witnessMu.Unlock()
+	}
+	return changed
+}
+
 func (b *Block) Marshal() ([]byte, error) {
 	return proto.Marshal(b.pb)
 }
@@ -1125,6 +1172,16 @@ func BlockIDFromRaw(data []byte) (BlockID, error) {
 			return BlockID{}, errors.New("malformed block header bytes field")
 		}
 		if err := blockMergeUnmarshal.Unmarshal(value, &header); err != nil {
+			if rawHeader, okRaw, errRaw := protobufBytesField(value, 1); okRaw && errRaw == nil {
+				if version, errVer := protobufInt64Field(rawHeader, 10); errVer == nil && version < firstPQBlockVersion {
+					if cleanValue, _, changed, stripErr := stripMalformedPQFields(value, 3, &corepb.BlockHeader{}); stripErr == nil && changed {
+						if retryErr := blockMergeUnmarshal.Unmarshal(cleanValue, &header); retryErr == nil {
+							foundHeader = true
+							continue
+						}
+					}
+				}
+			}
 			return BlockID{}, fmt.Errorf("block header: %w", err)
 		}
 		foundHeader = true

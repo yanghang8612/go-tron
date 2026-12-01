@@ -4,6 +4,7 @@ import (
 	"flag"
 	"strings"
 	"testing"
+	"time"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	tsync "github.com/tronprotocol/go-tron/net/sync"
@@ -22,6 +23,7 @@ func makeNodeConfigFlagSet(t *testing.T, argv []string) *cli.Context {
 		p2pPortFlag,
 		discoverPortFlag,
 		externalIPFlag,
+		externalIPv6Flag,
 		httpPortFlag,
 		jsonrpcPortFlag,
 		grpcPortFlag,
@@ -31,8 +33,22 @@ func makeNodeConfigFlagSet(t *testing.T, argv []string) *cli.Context {
 		metricsEnabledFlag,
 		metricsAddrFlag,
 		metricsPortFlag,
+		witnessAddressFlag,
 		seednodeFlag,
 		maxpeersFlag,
+		p2pActiveFlag,
+		p2pPassiveFlag,
+		p2pTrustIPFlag,
+		p2pMinActiveFlag,
+		p2pInboundBanFlag,
+		p2pRandomEvictFlag,
+		p2pNodeDetectFlag,
+		p2pEnableIPv6Flag,
+		p2pDNSTreeFlag,
+		p2pFastForwardFlag,
+		p2pFastForwardNodesFlag,
+		p2pMaxFastForwardNumFlag,
+		pbftAgreeNodeCountFlag,
 		syncImportBatchFlag,
 		syncETLTempDirFlag,
 		syncETLBufferMiBFlag,
@@ -333,5 +349,80 @@ func TestMakeDevGenesisCustomInterval(t *testing.T) {
 	g := makeDevGenesis(testWitnessAddr, false, 30000)
 	if g.DynamicProperties["maintenance_time_interval"] != 30000 {
 		t.Errorf("expected maintenance_time_interval == 30000, got %d", g.DynamicProperties["maintenance_time_interval"])
+	}
+}
+
+func TestMakeConfigPhase2To5FlagsAndHelpers(t *testing.T) {
+	ctx := makeNodeConfigFlagSet(t, []string{
+		"--external.ip", "198.51.100.1",
+		"--external.ipv6", "2001:db8::1",
+		"--p2p.enable-ipv6",
+		"--p2p.dns-tree", "tree://AM5X3E7P@example.trondisco.net",
+		"--p2p.fast-forward",
+		"--p2p.fast-forward-nodes", "198.51.100.2:18888",
+		"--p2p.fast-forward-nodes", "198.51.100.3:18888",
+		"--p2p.max-fast-forward-num", "5",
+		"--witness.address", "410101010101010101010101010101010101010101",
+		"--p2p.active", "198.51.100.2:18888",
+		"--p2p.passive", "198.51.100.4",
+		"--p2p.trust-ip", "198.51.100.5",
+		"--p2p.min-active", "4",
+		"--p2p.inbound-ban", "15s",
+		"--p2p.random-evict",
+		"--p2p.node-detect",
+		"--pbft.agree-node-count", "7",
+	})
+	cfg := makeConfig(ctx)
+	if cfg.ExternalIP != "198.51.100.1" || cfg.ExternalIPv6 != "2001:db8::1" || !cfg.EnableIPv6 {
+		t.Fatalf("external/ipv6 config mismatch: %+v", cfg)
+	}
+	if len(cfg.DNSTreeURLs) != 1 || cfg.DNSTreeURLs[0] != "tree://AM5X3E7P@example.trondisco.net" {
+		t.Fatalf("DNSTreeURLs = %v", cfg.DNSTreeURLs)
+	}
+	if !cfg.FastForward || len(cfg.FastForwardNodes) != 2 || cfg.MaxFastForwardNum != 5 {
+		t.Fatalf("fast-forward config mismatch: %+v", cfg)
+	}
+	if cfg.WitnessAddress != "410101010101010101010101010101010101010101" {
+		t.Fatalf("WitnessAddress = %q", cfg.WitnessAddress)
+	}
+	if len(cfg.ActiveNodes) != 1 || len(cfg.PassiveNodes) != 1 || len(cfg.TrustIPs) != 1 {
+		t.Fatalf("peer list config mismatch: %+v", cfg)
+	}
+	if cfg.MinActiveConnections != 4 || cfg.InboundBanDuration != 15*time.Second || !cfg.DisconnectionPolicy || !cfg.NodeDetectEnable || cfg.PbftAgreeNodeCount != 7 {
+		t.Fatalf("p2p/pbft config mismatch: %+v", cfg)
+	}
+
+	merged := mergeActiveNodes(cfg.ActiveNodes, cfg.FastForwardNodes)
+	if len(merged) != 2 || merged[0] != "198.51.100.2:18888" || merged[1] != "198.51.100.3:18888" {
+		t.Fatalf("mergeActiveNodes = %v, want deduplicated 2 entries", merged)
+	}
+
+	// parseWitnessAddress accepts 41-prefixed hex, 0x-prefixed 20-byte hex, and Base58Check; rejects garbage.
+	wantAddr := tcommon.BytesToAddress([]byte{0x41, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1})
+	if got, err := parseWitnessAddress(cfg.WitnessAddress); err != nil || got != wantAddr {
+		t.Fatalf("parseWitnessAddress(41-hex) = (%x, %v), want %x", got, err, wantAddr)
+	}
+	if got, err := parseWitnessAddress("0x0101010101010101010101010101010101010101"); err != nil || got != wantAddr {
+		t.Fatalf("parseWitnessAddress(0x-20B) = (%x, %v), want %x", got, err, wantAddr)
+	}
+	if got, err := parseWitnessAddress("T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb"); err != nil || got[0] != 0x41 {
+		t.Fatalf("parseWitnessAddress(base58) = (%x, %v)", got, err)
+	}
+	if _, err := parseWitnessAddress("not-an-address"); err == nil {
+		t.Fatal("expected parseWitnessAddress to reject invalid input")
+	}
+
+	// validateExternalIPs rejects v6 passed as v4, v4 passed as v6, and non-IP strings.
+	if err := validateExternalIPs("198.51.100.1", "2001:db8::1"); err != nil {
+		t.Fatalf("validateExternalIPs valid: %v", err)
+	}
+	if err := validateExternalIPs("2001:db8::1", ""); err == nil {
+		t.Fatal("expected IPv6 in --external.ip to fail")
+	}
+	if err := validateExternalIPs("", "198.51.100.1"); err == nil {
+		t.Fatal("expected IPv4 in --external.ipv6 to fail")
+	}
+	if err := validateExternalIPs("not-an-ip", ""); err == nil {
+		t.Fatal("expected non-IP in --external.ip to fail")
 	}
 }
