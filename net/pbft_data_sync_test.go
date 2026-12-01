@@ -38,15 +38,15 @@ func makeDataSyncHandler(t *testing.T) (*PbftDataSyncHandler, *core.BlockChain) 
 	return h, bc
 }
 
-// buildCommitResult creates a PBFTCommitResult for blockNum signed by the given keys.
-func buildCommitResult(t *testing.T, keys []*ecdsa.PrivateKey, viewN int64, dt corepb.PBFTMessage_DataType) ([]byte, *corepb.PBFTCommitResult) {
+// buildCommitResultWithData creates a PBFTCommitResult signed by keys with explicit epoch and data.
+func buildCommitResultWithData(t *testing.T, keys []*ecdsa.PrivateKey, viewN, epoch int64, msgType corepb.PBFTMessage_MsgType, dt corepb.PBFTMessage_DataType, data []byte) ([]byte, *corepb.PBFTCommitResult) {
 	t.Helper()
 	raw := &corepb.PBFTMessage_Raw{
-		MsgType:  corepb.PBFTMessage_COMMIT,
+		MsgType:  msgType,
 		DataType: dt,
 		ViewN:    viewN,
-		Epoch:    0,
-		Data:     []byte("blockid"),
+		Epoch:    epoch,
+		Data:     data,
 	}
 	rawBytes, err := proto.Marshal(raw)
 	if err != nil {
@@ -67,6 +67,20 @@ func buildCommitResult(t *testing.T, keys []*ecdsa.PrivateKey, viewN int64, dt c
 		t.Fatal(err)
 	}
 	return payload, result
+}
+
+// buildCommitResult creates a PBFTCommitResult for blockNum/epoch signed by the given keys.
+func buildCommitResult(t *testing.T, keys []*ecdsa.PrivateKey, viewN int64, dt corepb.PBFTMessage_DataType) ([]byte, *corepb.PBFTCommitResult) {
+	t.Helper()
+	epoch := int64(0)
+	var data []byte
+	if dt == corepb.PBFTMessage_SRL {
+		epoch = viewN
+		data = []byte("srl_payload")
+	} else {
+		data = make([]byte, 32)
+	}
+	return buildCommitResultWithData(t, keys, viewN, epoch, corepb.PBFTMessage_COMMIT, dt, data)
 }
 
 func registerSRs(t *testing.T, db interface{ DB() interface{ Put([]byte, []byte) error } }, keys []*ecdsa.PrivateKey) []tcommon.Address {
@@ -94,12 +108,14 @@ func TestPbftDataSyncValid(t *testing.T) {
 	rawdb.WriteShuffledWitnesses(bc.DB(), addrs)
 
 	viewN := int64(0) // genesis block number
-	payload, _ := buildCommitResult(t, keys, viewN, corepb.PBFTMessage_BLOCK)
+	gen := genesisBlock(bc)
+	genID := gen.ID()
+	payload, _ := buildCommitResultWithData(t, keys, viewN, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, genID.Hash[:])
 
 	h.HandleCommitMsg(nil, payload)
 
 	// Trigger on genesis block insert
-	h.ProcessOnBlock(genesisBlock(bc))
+	h.ProcessOnBlock(gen)
 
 	result := rawdb.ReadBlockSignData(bc.DB(), viewN)
 	if result == nil {
@@ -172,6 +188,7 @@ func TestPbftDataSync_SRLEpochUsesDefaultInterval(t *testing.T) {
 	// the handler reads, not flat dp-.
 	dp := bc.DynProps()
 	dp.Set("allow_pbft", 1)
+	dp.Set("next_maintenance_time", 2*21_600_000)
 	bc.SetDynPropsCacheForTest(dp)
 
 	// Sanity check: ReadDynamicProperty must return absent for the
@@ -192,9 +209,9 @@ func TestPbftDataSync_SRLEpochUsesDefaultInterval(t *testing.T) {
 	rawdb.WriteShuffledWitnesses(bc.DB(), addrs)
 
 	// SRL messages are cached at viewN = epoch = nextMaint - interval. With
-	// next_maintenance_time absent (default 0) and the in-memory interval
-	// default 21_600_000, epoch should be -21_600_000.
-	const wantEpoch = int64(0) - 21_600_000
+	// next_maintenance_time = 2*21_600_000 and the in-memory interval
+	// default 21_600_000, epoch should be 21_600_000.
+	const wantEpoch = int64(21_600_000)
 	payload, _ := buildCommitResult(t, keys, wantEpoch, corepb.PBFTMessage_SRL)
 	h.HandleCommitMsg(nil, payload)
 
@@ -203,7 +220,7 @@ func TestPbftDataSync_SRLEpochUsesDefaultInterval(t *testing.T) {
 	// epoch must match wantEpoch and the SRL sign data must be persisted.
 	h.ProcessOnBlock(genesisBlock(bc))
 
-	if got := rawdb.ReadSrSignData(bc.DB(), 0); got == nil {
+	if got := rawdb.ReadSrSignData(bc.DB(), wantEpoch); got == nil {
 		t.Fatal("expected WriteSrSignData via SRL epoch lookup, got nil — readDPInt64 fallback to defaultProps regressed")
 	}
 }
@@ -332,12 +349,12 @@ func TestPbftDataSync_SRLEpochUsesBufferedDP(t *testing.T) {
 	// this same number; the broken disk-only path computes oldNextMaint -
 	// interval = -21_597_000 and misses the cache.
 	bufferedEpoch := newNextMaint - interval
-	payload, _ := buildCommitResult(t, keys, bufferedEpoch, corepb.PBFTMessage_SRL)
+	payload, _ := buildCommitResultWithData(t, keys, bufferedEpoch, bufferedEpoch, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_SRL, []byte("srl_buffered"))
 	h.HandleCommitMsg(nil, payload)
 
 	h.ProcessOnBlock(block1)
 
-	if got := rawdb.ReadSrSignData(bc.DB(), 0); got == nil {
+	if got := rawdb.ReadSrSignData(bc.DB(), bufferedEpoch); got == nil {
 		t.Fatal("expected WriteSrSignData via buffered next_maintenance_time, got nil — BlockHook still reading stale disk DP image")
 	}
 }
@@ -363,5 +380,96 @@ func TestPbftDataSyncInsufficientSigs(t *testing.T) {
 	r := rawdb.ReadBlockSignData(bc.DB(), viewN)
 	if r != nil {
 		t.Error("expected no rawdb write for insufficient sigs (18 < 19)")
+	}
+}
+
+func TestPbftDataSyncAdversarialValidation250BlocksAndCoArrival(t *testing.T) {
+	h, bc := makeDataSyncHandler(t)
+	h.SetAgreeNodeCount(1)
+
+	keys := make([]*ecdsa.PrivateKey, 28)
+	addrs := make([]tcommon.Address, 27)
+	for i := 0; i < 28; i++ {
+		k, _ := ethcrypto.GenerateKey()
+		keys[i] = k
+		if i < 27 {
+			addrs[i] = crypto.PubkeyToAddress(&k.PublicKey)
+		}
+	}
+	rawdb.WriteShuffledWitnesses(bc.DB(), addrs)
+
+	dp := bc.DynProps()
+	dp.Set("next_maintenance_time", 50_000_000)
+	dp.Set("maintenance_time_interval", 21_600_000)
+	bc.SetDynPropsCacheForTest(dp)
+
+	blk := insertCanonicalStubBlocks(t, bc, 1)
+	id := blk.ID()
+
+	// 1) Reject PREPARE msgType, wrong block hash, >27 sigs, and garbage-padded sig.
+	h.SetAgreeNodeCount(19)
+	prepCommit, _ := buildCommitResultWithData(t, keys[:19], 1, 0, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, id.Hash[:])
+	h.HandleCommitMsg(nil, prepCommit)
+	wrongHash, _ := buildCommitResultWithData(t, keys[:19], 1, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, make([]byte, 32))
+	h.HandleCommitMsg(nil, wrongHash)
+	h.ProcessOnBlock(blk)
+	if rawdb.ReadBlockSignData(bc.DB(), 1) != nil {
+		t.Fatal("expected PREPARE msgType and wrong block hash not to persist")
+	}
+
+	// Garbage padding: 19 valid + 1 non-SR sig must fail validPbftSign strictly.
+	if h.validPbftSign(func() []byte {
+		p, _ := buildCommitResultWithData(t, keys[:19], 1, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id.Hash[:])
+		var cr corepb.PBFTCommitResult
+		_ = proto.Unmarshal(p, &cr)
+		return cr.Data
+	}(), func() [][]byte {
+		p, _ := buildCommitResultWithData(t, append(keys[:19], keys[27]), 1, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id.Hash[:])
+		var cr corepb.PBFTCommitResult
+		_ = proto.Unmarshal(p, &cr)
+		return cr.Signature
+	}(), addrs) {
+		t.Fatal("expected ValidPbftSignTask parity to reject commit containing any non-SR signature")
+	}
+
+	// >27 sigs rejected.
+	tooMany, _ := buildCommitResultWithData(t, keys[:28], 1, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id.Hash[:])
+	h.HandleCommitMsg(nil, tooMany)
+	h.ProcessOnBlock(blk)
+	if rawdb.ReadBlockSignData(bc.DB(), 1) != nil {
+		t.Fatal("expected >27 signatures to be rejected")
+	}
+
+	// 2) 250 consecutive blocks (> pbftCommitCacheMaxSize=200) all persist without eviction blackout.
+	h.SetAgreeNodeCount(1)
+	for i := 2; i <= 251; i++ {
+		b := insertCanonicalStubBlocks(t, bc, uint64(i))
+		bid := b.ID()
+		p, _ := buildCommitResultWithData(t, keys[:1], int64(i), 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, bid.Hash[:])
+		h.HandleCommitMsg(nil, p)
+		h.ProcessOnBlock(b)
+		if rawdb.ReadBlockSignData(bc.DB(), int64(i)) == nil {
+			t.Fatalf("expected BlockSignData persisted at block %d (no 200-block blackout)", i)
+		}
+	}
+
+	// 3) SRL + BLOCK co-arrival at same block persists BOTH independently, and unverified overwrite cannot poison cached entry.
+	b252 := insertCanonicalStubBlocks(t, bc, 252)
+	b252ID := b252.ID()
+	const srlEpoch = int64(50_000_000)
+	blkPayload, _ := buildCommitResultWithData(t, keys[:1], 252, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, b252ID.Hash[:])
+	poisonBlk, _ := buildCommitResultWithData(t, keys[27:28], 252, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, make([]byte, 32))
+	srlPayload, _ := buildCommitResultWithData(t, keys[:1], srlEpoch, srlEpoch, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_SRL, []byte("srl_coarrival"))
+
+	h.HandleCommitMsg(nil, blkPayload)
+	h.HandleCommitMsg(nil, poisonBlk) // must NOT overwrite verified entry
+	h.HandleCommitMsg(nil, srlPayload)
+	h.ProcessOnBlock(b252)
+
+	if rawdb.ReadBlockSignData(bc.DB(), 252) == nil {
+		t.Fatal("expected BLOCK commit data at 252 to survive unverified overwrite and persist")
+	}
+	if rawdb.ReadSrSignData(bc.DB(), srlEpoch) == nil {
+		t.Fatal("expected SRL commit data to persist independently on BLOCK+SRL co-arrival")
 	}
 }
