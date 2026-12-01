@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"bytes"
+	"errors"
 	"net"
 	"strings"
 	"sync"
@@ -419,5 +420,133 @@ func TestPeerReadTimeoutClosesIdleConn(t *testing.T) {
 	}
 	if cause := p.DisconnectCause(); !strings.Contains(cause, "read:") {
 		t.Fatalf("DisconnectCause = %q, want read timeout prefix", cause)
+	}
+}
+
+func TestPeerOversizedKeepAliveDisconnects(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+
+	h := &testHandler{}
+	p := NewPeer(c1, "198.51.100.31:18888", true, h)
+	p.Start()
+	defer p.Stop()
+
+	// Send a compressed post-handshake KEEP_ALIVE_PING (>256 bytes); peer must drop immediately.
+	body, err := WrapPostHandshake(MsgLibp2pKeepAlivePing, make([]byte, 300))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFrameBody(c2, body); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && !p.closed.Load() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !p.closed.Load() {
+		t.Fatal("expected peer to close on oversized KEEP_ALIVE_PING")
+	}
+}
+
+type failWriteConn struct {
+	net.Conn
+}
+
+func (f *failWriteConn) Write([]byte) (int, error) {
+	return 0, errors.New("write failed")
+}
+
+func TestPeerWriteLoopErrorClosesPeer(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+
+	h := &testHandler{}
+	p := NewPeer(&failWriteConn{Conn: c1}, "198.51.100.32:18888", false, h)
+	p.Start()
+	defer p.Stop()
+
+	p.Send(0x01, []byte("hello"))
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && !p.closed.Load() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !p.closed.Load() {
+		t.Fatal("expected writeLoop failure to close Peer")
+	}
+	if cause := p.DisconnectCause(); !strings.Contains(cause, "write:") {
+		t.Fatalf("DisconnectCause = %q, want write prefix", cause)
+	}
+}
+
+func TestPeerUpdateLatencySlidingWindowAndClearReadTimeout(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+
+	h := &testHandler{}
+	p := NewPeer(c1, "198.51.100.33:18888", true, h)
+	for i := 0; i < 120; i++ {
+		p.UpdateLatency(10 * time.Millisecond)
+	}
+	if got := p.AvgLatencyMs(); got != 10 {
+		t.Fatalf("AvgLatencyMs after 120x10ms = %d, want 10", got)
+	}
+	// After 100+ samples, latency must remain responsive via updated totalLatencyMs.
+	for i := 0; i < 20; i++ {
+		p.UpdateLatency(100 * time.Millisecond)
+	}
+	if got := p.AvgLatencyMs(); got <= 15 {
+		t.Fatalf("AvgLatencyMs froze at %d after 100 samples; expected update >15ms", got)
+	}
+
+	// Arm a short read timeout, start, let readLoop arm the deadline, then clear via SetReadTimeout(0) + PING.
+	p.pingIdleTimeout = 10 * time.Second
+	p.pingResponseTimeout = 10 * time.Second
+	p.keepaliveTick = 5 * time.Second
+	p.SetReadTimeout(60 * time.Millisecond)
+	p.Start()
+	defer p.Stop()
+
+	time.Sleep(15 * time.Millisecond)
+	p.SetReadTimeout(0)
+
+	kaPayload, err := EncodeKeepAlive(BuildKeepAlive())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pingBody, err := WrapPostHandshake(MsgLibp2pKeepAlivePing, kaPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFrameBody(c2, pingBody); err != nil {
+		t.Fatal(err)
+	}
+	_ = c2.SetReadDeadline(time.Now().Add(time.Second))
+	respBody, err := ReadFrameBody(c2)
+	if err != nil {
+		t.Fatalf("expected PONG frame reply: %v", err)
+	}
+	code, _, err := UnwrapPostHandshake(respBody)
+	if err != nil || code != MsgLibp2pKeepAlivePong {
+		t.Fatalf("expected PONG reply (%#x), got code=%#x err=%v", MsgLibp2pKeepAlivePong, code, err)
+	}
+	// Send a second PING so readLoop definitely observes readTimeoutNanos == 0 and clears deadline.
+	if err := WriteFrameBody(c2, pingBody); err != nil {
+		t.Fatal(err)
+	}
+	respBody2, err := ReadFrameBody(c2)
+	if err != nil {
+		t.Fatalf("expected second PONG frame reply: %v", err)
+	}
+	code2, _, err := UnwrapPostHandshake(respBody2)
+	if err != nil || code2 != MsgLibp2pKeepAlivePong {
+		t.Fatalf("expected second PONG reply, got code=%#x err=%v", code2, err)
+	}
+
+	time.Sleep(150 * time.Millisecond)
+	if p.closed.Load() {
+		t.Fatalf("expected peer to stay open after SetReadTimeout(0), cause=%q", p.DisconnectCause())
 	}
 }

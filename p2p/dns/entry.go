@@ -23,7 +23,8 @@ const (
 	BranchPrefix = "tree-branch:"
 	NodesPrefix  = "nodes:"
 
-	hashTruncateLen = 26
+	hashTruncateLen   = 26
+	maxBranchChildren = 256
 )
 
 var b32NoPad = base32.StdEncoding.WithPadding(base32.NoPadding)
@@ -66,21 +67,44 @@ type DNSNode struct {
 }
 
 // Addr formats the node as host:port (preferring IPv6 when enableIPv6 is true).
+// When enableIPv6 is false, IPv4-only nodes are returned and IPv6-only nodes
+// yield "".
 func (n DNSNode) Addr(enableIPv6 bool) string {
 	if n.Port <= 0 || n.Port > 65535 {
 		return ""
 	}
-	host := n.IPv4
-	if enableIPv6 && n.IPv6 != "" {
-		host = n.IPv6
-	}
-	if host == "" {
-		host = n.IPv6
+	var host string
+	if enableIPv6 {
+		if n.IPv6 != "" {
+			host = n.IPv6
+		} else {
+			host = n.IPv4
+		}
+	} else {
+		host = n.IPv4
 	}
 	if host == "" {
 		return ""
 	}
 	return net.JoinHostPort(host, strconv.Itoa(n.Port))
+}
+
+func isPublicDNSIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		ip = ip4
+		if ip.Equal(net.IPv4bcast) {
+			return false
+		}
+	}
+	return !ip.IsUnspecified() &&
+		!ip.IsLoopback() &&
+		!ip.IsLinkLocalUnicast() &&
+		!ip.IsLinkLocalMulticast() &&
+		!ip.IsMulticast() &&
+		!ip.IsPrivate()
 }
 
 // NodesEntry represents a `nodes:<base64url-endpoints>` leaf record.
@@ -282,8 +306,15 @@ func ParseBranchEntry(txt string) (*BranchEntry, error) {
 	parts := strings.Split(content, ",")
 	children := make([]string, 0, len(parts))
 	for _, p := range parts {
-		if p != "" {
-			children = append(children, p)
+		if p == "" {
+			continue
+		}
+		if !IsValidHash(p) {
+			return nil, fmt.Errorf("dns: invalid branch child hash %q", p)
+		}
+		children = append(children, p)
+		if len(children) > maxBranchChildren {
+			return nil, fmt.Errorf("dns: branch children exceed max %d", maxBranchChildren)
 		}
 	}
 	return &BranchEntry{Children: children}, nil
@@ -316,13 +347,22 @@ func ParseNodesEntry(txt string) (*NodesEntry, error) {
 			if err := proto.Unmarshal(epBytes, &ep); err != nil {
 				return nil, fmt.Errorf("dns: unmarshal endpoint: %w", err)
 			}
+			var ipv4, ipv6 string
+			if ip4 := net.ParseIP(strings.TrimSpace(string(ep.GetAddress()))); ip4 != nil {
+				if v4 := ip4.To4(); v4 != nil && isPublicDNSIP(v4) {
+					ipv4 = v4.String()
+				}
+			}
+			if ip6 := net.ParseIP(strings.TrimSpace(string(ep.GetAddressIpv6()))); ip6 != nil && ip6.To4() == nil && isPublicDNSIP(ip6) {
+				ipv6 = ip6.String()
+			}
 			dn := DNSNode{
 				ID:   append([]byte(nil), ep.GetNodeId()...),
-				IPv4: strings.TrimSpace(string(ep.GetAddress())),
-				IPv6: strings.TrimSpace(string(ep.GetAddressIpv6())),
+				IPv4: ipv4,
+				IPv6: ipv6,
 				Port: int(ep.GetPort()),
 			}
-			if dn.Port > 0 && dn.Port <= 65535 && (net.ParseIP(dn.IPv4) != nil || net.ParseIP(dn.IPv6) != nil) {
+			if dn.Port > 0 && dn.Port <= 65535 && (dn.IPv4 != "" || dn.IPv6 != "") {
 				nodes = append(nodes, dn)
 			}
 		} else {

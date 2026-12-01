@@ -1156,6 +1156,7 @@ func gtron(ctx *cli.Context) error {
 
 	nodeID, err := node.LoadOrCreateNodeID(cfg.DataDir)
 	if err != nil {
+		closeStores()
 		return fmt.Errorf("load node ID: %w", err)
 	}
 
@@ -1203,6 +1204,7 @@ func gtron(ctx *cli.Context) error {
 		closeStores()
 		return fmt.Errorf("create discovery service: %w", err)
 	}
+	discSvc.SetEnableIPv6(cfg.EnableIPv6)
 	if externalIP != "" {
 		discSvc.SetExternalIP(externalIP)
 	}
@@ -1210,6 +1212,21 @@ func gtron(ctx *cli.Context) error {
 		discSvc.SetExternalIPv6(externalIPv6)
 	}
 	discSvc.SetTablePath(filepath.Join(cfg.DataDir, "p2p-discover-nodes.json"))
+
+	startupComplete := false
+	netServicesStarted := false
+	defer func() {
+		if startupComplete {
+			return
+		}
+		if netServicesStarted {
+			broadcaster.Stop()
+			handler.Stop()
+			syncService.Stop()
+		}
+		discSvc.Stop()
+		closeStores()
+	}()
 
 	// Built-in bootstrap nodes and DNS discovery trees are fed into discovery /
 	// P2P servers so the node can find peers even when no --seednode is set or
@@ -1266,7 +1283,6 @@ func gtron(ctx *cli.Context) error {
 		} else {
 			witnessKey, err = parseWitnessKey(ctx)
 			if err != nil {
-				closeStores()
 				return fmt.Errorf("witness key: %w", err)
 			}
 		}
@@ -1283,10 +1299,11 @@ func gtron(ctx *cli.Context) error {
 		})
 		handler.SetRelayService(relayService)
 	}
+	broadcaster.SetPeersFunc(handler.SyncedPeers)
 	handler.StartKeepAlive()
 	syncService.Start()
 	broadcaster.Start()
-	broadcaster.SetPeersFunc(handler.SyncedPeers)
+	netServicesStarted = true
 	backend.SetTxBroadcaster(broadcaster)
 	backend.SetPeerLister(func() []*tronapi.PeerInfo {
 		peers := handler.HandshakedPeers()
@@ -1808,9 +1825,9 @@ func gtron(ctx *cli.Context) error {
 
 	// Start
 	if err := stack.Start(); err != nil {
-		closeStores()
 		return err
 	}
+	startupComplete = true
 
 	log.Info("gtron started",
 		"chain", chainConfig.ChainID,
@@ -1828,6 +1845,9 @@ func gtron(ctx *cli.Context) error {
 	<-sigc
 
 	log.Info("Shutting down")
+	// Stop network ingress first so live peers cannot deliver frames to already-stopped
+	// handlers/broadcaster/sync or closed Pebble stores.
+	_ = p2pServer.Stop()
 	// Signal freezer cancellation before draining sync. The lifecycle Stop call
 	// below still joins the goroutine before any store is closed, while safe
 	// rollback/fsync work overlaps the active sync-import drain.

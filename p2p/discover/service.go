@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
@@ -16,34 +18,48 @@ import (
 var log = gtronlog.NewModule("p2p/discover")
 
 const (
-	discoverCycle   = 7200 * time.Millisecond // libp2p KademliaOptions.DISCOVER_CYCLE
-	pingInterval    = 60 * time.Second        // how often we re-ping table nodes to refresh liveness
-	pingTimeout     = 15 * time.Second        // libp2p KadService.pingTimeout
-	findNodeTTL     = 30 * time.Second        // window during which Neighbours replies are accepted
-	kademliaAlpha   = 3                       // libp2p KademliaOptions.ALPHA
-	kademliaMaxLoop = 5                       // libp2p KademliaOptions.MAX_LOOP_NUM
-	kademliaWait    = 100 * time.Millisecond  // libp2p KademliaOptions.WAIT_TIME
-	maxUDPPacket    = 2048                    // libp2p P2pPacketDecoder.MAXSIZE
+	discoverCycle        = 7200 * time.Millisecond // libp2p KademliaOptions.DISCOVER_CYCLE
+	pingInterval         = 60 * time.Second        // how often we re-ping table nodes to refresh liveness
+	pingTimeout          = 15 * time.Second        // libp2p KadService.pingTimeout
+	findNodeTTL          = 30 * time.Second        // window during which Neighbours replies are accepted
+	kademliaAlpha        = 3                       // libp2p KademliaOptions.ALPHA
+	kademliaMaxLoop      = 5                       // libp2p KademliaOptions.MAX_LOOP_NUM
+	kademliaWait         = 100 * time.Millisecond  // libp2p KademliaOptions.WAIT_TIME
+	maxUDPPacket         = 4096                    // fits dual-stack 16-entry Neighbours frames
+	maxBootstrapSeeds    = 128
+	maxPacketWorkers     = 64
+	maxPendingPings      = 1024
+	maxBondedNodes       = 4096
+	bondedTTL            = time.Hour
+	bootstrapConcurrency = 16
 )
 
 // Service is the discovery service that maintains the routing table and discovers
 // new peers via the TRON UDP discovery protocol.
 type Service struct {
-	conn      *Conn
-	table     *Table
-	localID   []byte
-	networkID int32
-	localEP   *discoverpb.Endpoint
-	onNewPeer func(addr string) // called when a new reachable peer is discovered
-	quit      chan struct{}
-	wg        sync.WaitGroup
-	seeds     []*net.UDPAddr // bootstrap addresses we keep re-pinging until their pong installs real nodeIDs
-	seedsMu   sync.Mutex
+	conn       *Conn
+	table      *Table
+	localID    []byte
+	networkID  int32
+	epMu       sync.RWMutex
+	localEP    *discoverpb.Endpoint
+	onNewPeer  func(addr string) // called when a new reachable peer is discovered
+	quit       chan struct{}
+	stopOnce   sync.Once
+	started    atomic.Bool
+	enableIPv6 atomic.Bool
+	wg         sync.WaitGroup
+	packetSem  chan struct{}
+	seeds      []*net.UDPAddr // bootstrap addresses we keep re-pinging until their pong installs real nodeIDs
+	seedSet    map[string]struct{}
+	seedsMu    sync.Mutex
 
 	lookupCycle         int
+	pingOffset          int
 	tablePath           string
 	pendingPings        map[string]*pendingPing
 	pendingReplacements map[string]*Node
+	bonded              map[string]time.Time
 	pendingPingsMu      sync.Mutex
 	pendingFindNodes    map[string]time.Time
 	pendingFindMu       sync.Mutex
@@ -88,17 +104,35 @@ func NewService(listenAddr string, nodeID []byte, networkID int32, onNewPeer fun
 	}
 
 	return &Service{
-		conn:             conn,
-		table:            NewTable(nodeID),
-		localID:          nodeID,
-		networkID:        networkID,
-		localEP:          localEP,
-		onNewPeer:        onNewPeer,
+		conn:                conn,
+		table:               NewTable(nodeID),
+		localID:             nodeID,
+		networkID:           networkID,
+		localEP:             localEP,
+		onNewPeer:           onNewPeer,
 		quit:                make(chan struct{}),
+		packetSem:           make(chan struct{}, maxPacketWorkers),
+		seedSet:             make(map[string]struct{}),
 		pendingPings:        make(map[string]*pendingPing),
 		pendingReplacements: make(map[string]*Node),
+		bonded:              make(map[string]time.Time),
 		pendingFindNodes:    make(map[string]time.Time),
 	}, nil
+}
+
+// SetEnableIPv6 toggles whether dual-stack neighbours and peers prefer IPv6 addresses.
+func (s *Service) SetEnableIPv6(enabled bool) {
+	if s == nil {
+		return
+	}
+	s.enableIPv6.Store(enabled)
+}
+
+func (s *Service) localEndpoint() *discoverpb.Endpoint {
+	s.epMu.RLock()
+	ep := proto.Clone(s.localEP).(*discoverpb.Endpoint)
+	s.epMu.RUnlock()
+	return ep
 }
 
 // SetTablePath configures an optional JSON file path used by Start/Stop to
@@ -118,10 +152,13 @@ func (s *Service) SetOnNewPeer(fn func(addr string)) {
 // choose to canonicalize it, but java-tron also propagates this endpoint in
 // neighbour replies.
 func (s *Service) SetExternalIP(ip string) {
+	ip = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(ip), "["), "]")
 	parsed := net.ParseIP(ip)
 	if parsed == nil {
 		return
 	}
+	s.epMu.Lock()
+	defer s.epMu.Unlock()
 	if ip4 := parsed.To4(); ip4 != nil {
 		s.localEP.Address = []byte(ip4.String())
 		return
@@ -133,47 +170,116 @@ func (s *Service) SetExternalIP(ip string) {
 // SetExternalIPv6 overrides the IPv6 address advertised alongside IPv4 in
 // outbound discovery endpoints.
 func (s *Service) SetExternalIPv6(ip string) {
+	ip = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(ip), "["), "]")
 	parsed := net.ParseIP(ip)
 	if parsed == nil || parsed.To4() != nil {
 		return
 	}
+	s.epMu.Lock()
 	s.localEP.AddressIpv6 = []byte(parsed.String())
+	s.epMu.Unlock()
 }
 
 // AddBootstrap records seed node addresses and sends them initial pings.
-// Seeds are kept separately from the routing table; they are re-pinged on each
-// maintenance cycle until a pong arrives and the real nodeID is installed by
-// the normal MsgPong handling path.
+// Seeds are deduplicated and capped at maxBootstrapSeeds; each seed is removed
+// once a solicited Pong installs it into the routing table.
 func (s *Service) AddBootstrap(addrs []string) {
+	if s == nil || len(addrs) == 0 {
+		return
+	}
+	select {
+	case <-s.quit:
+		return
+	default:
+	}
+
+	var toPing []*net.UDPAddr
 	for _, addr := range addrs {
 		udpAddr, err := net.ResolveUDPAddr("udp", addr)
-		if err != nil {
+		if err != nil || udpAddr.IP == nil || udpAddr.Port <= 0 || udpAddr.Port > 65535 {
+			continue
+		}
+		key := addrKey(udpAddr.IP, udpAddr.Port)
+		if key == "" {
 			continue
 		}
 		s.seedsMu.Lock()
+		if s.seedSet == nil {
+			s.seedSet = make(map[string]struct{})
+		}
+		if _, exists := s.seedSet[key]; exists || len(s.seeds) >= maxBootstrapSeeds {
+			s.seedsMu.Unlock()
+			continue
+		}
+		s.seedSet[key] = struct{}{}
 		s.seeds = append(s.seeds, udpAddr)
 		s.seedsMu.Unlock()
-
-		// Send initial ping. The remote endpoint node_id is unknown at this point;
-		// receivers ignore the remote endpoint's nodeId so a placeholder is fine.
-		remoteEP := &discoverpb.Endpoint{
-			Port: int32(udpAddr.Port),
-		}
-		if ip4 := udpAddr.IP.To4(); ip4 != nil {
-			remoteEP.Address = []byte(ip4.String())
-		} else {
-			remoteEP.AddressIpv6 = []byte(udpAddr.IP.String())
-		}
-		go func(ua *net.UDPAddr, ep *discoverpb.Endpoint) {
-			if err := s.sendPingAndTrack(ua, ep); err != nil {
-				log.Debug("Seed ping failed", "addr", ua.String(), "err", err)
-			}
-		}(udpAddr, remoteEP)
+		toPing = append(toPing, udpAddr)
 	}
+	if len(toPing) == 0 {
+		return
+	}
+
+	sem := make(chan struct{}, bootstrapConcurrency)
+	for _, ua := range toPing {
+		remoteEP := endpointFromUDPAddr(ua)
+		select {
+		case <-s.quit:
+			return
+		default:
+		}
+		s.wg.Add(1)
+		go func(target *net.UDPAddr, ep *discoverpb.Endpoint) {
+			defer s.wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-s.quit:
+				return
+			}
+			defer func() { <-sem }()
+			if err := s.sendPingAndTrack(target, ep); err != nil {
+				log.Debug("Seed ping failed", "addr", target.String(), "err", err)
+			}
+		}(ua, remoteEP)
+	}
+}
+
+func endpointFromUDPAddr(ua *net.UDPAddr) *discoverpb.Endpoint {
+	ep := &discoverpb.Endpoint{
+		Port: int32(ua.Port),
+	}
+	if ip4 := ua.IP.To4(); ip4 != nil {
+		ep.Address = []byte(ip4.String())
+	} else {
+		ep.AddressIpv6 = []byte(ua.IP.String())
+	}
+	return ep
+}
+
+func (s *Service) removeSeed(ip net.IP, port int) {
+	key := addrKey(ip, port)
+	if key == "" {
+		return
+	}
+	s.seedsMu.Lock()
+	defer s.seedsMu.Unlock()
+	if _, exists := s.seedSet[key]; !exists {
+		return
+	}
+	delete(s.seedSet, key)
+	filtered := s.seeds[:0]
+	for _, ua := range s.seeds {
+		if addrKey(ua.IP, ua.Port) == key {
+			continue
+		}
+		filtered = append(filtered, ua)
+	}
+	s.seeds = filtered
 }
 
 // Start begins the discovery service background goroutines.
 func (s *Service) Start() {
+	s.started.Store(true)
 	loaded := 0
 	if s.tablePath != "" {
 		var err error
@@ -188,16 +294,29 @@ func (s *Service) Start() {
 	go s.readLoop()
 	go s.maintainLoop()
 	if loaded > 0 {
-		go s.pingAll()
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.pingAll()
+		}()
 	}
 }
 
-// Stop shuts down the service and waits for goroutines to finish.
+// Stop shuts down the service and waits for goroutines to finish. Safe to call multiple times.
 func (s *Service) Stop() {
-	close(s.quit)
-	s.conn.Close()
+	if s == nil {
+		return
+	}
+	s.stopOnce.Do(func() {
+		if s.quit != nil {
+			close(s.quit)
+		}
+		if s.conn != nil {
+			s.conn.Close()
+		}
+	})
 	s.wg.Wait()
-	if s.tablePath != "" {
+	if s.tablePath != "" && s.started.Load() {
 		if err := s.table.Save(s.tablePath); err != nil {
 			log.Warn("Failed to persist discovery routing table", "path", s.tablePath, "err", err)
 		}
@@ -207,6 +326,9 @@ func (s *Service) Stop() {
 // readLoop reads incoming UDP datagrams and handles them.
 func (s *Service) readLoop() {
 	defer s.wg.Done()
+	if s.packetSem == nil {
+		s.packetSem = make(chan struct{}, maxPacketWorkers)
+	}
 	buf := make([]byte, maxUDPPacket)
 	for {
 		n, from, err := s.conn.ReadFrom(buf)
@@ -219,11 +341,85 @@ func (s *Service) readLoop() {
 				continue
 			}
 		}
-		// Copy slice before handing off to goroutine
+		select {
+		case s.packetSem <- struct{}{}:
+		case <-s.quit:
+			return
+		default:
+			continue
+		}
 		pkt := make([]byte, n)
 		copy(pkt, buf[:n])
-		go s.handlePacket(pkt, from)
+		s.wg.Add(1)
+		go func(payload []byte, addr *net.UDPAddr) {
+			defer s.wg.Done()
+			defer func() { <-s.packetSem }()
+			s.handlePacket(payload, addr)
+		}(pkt, from)
 	}
+}
+
+func applySenderAddr(sender *Node, from *net.UDPAddr) {
+	if ip4 := from.IP.To4(); ip4 != nil {
+		sender.IP = ip4
+	} else {
+		sender.IPv6 = from.IP
+		if sender.IP == nil {
+			sender.IP = from.IP
+		}
+	}
+	sender.Port = from.Port
+}
+
+func (s *Service) isBonded(ip net.IP, port int) bool {
+	key := addrKey(ip, port)
+	if key == "" {
+		return false
+	}
+	now := time.Now()
+	s.pendingPingsMu.Lock()
+	defer s.pendingPingsMu.Unlock()
+	if exp, ok := s.bonded[key]; ok {
+		if now.Before(exp) {
+			return true
+		}
+		delete(s.bonded, key)
+	}
+	return false
+}
+
+func (s *Service) markBonded(ip net.IP, port int) {
+	key := addrKey(ip, port)
+	if key == "" {
+		return
+	}
+	now := time.Now()
+	s.pendingPingsMu.Lock()
+	if s.bonded == nil {
+		s.bonded = make(map[string]time.Time)
+	}
+	if len(s.bonded) >= maxBondedNodes {
+		for k, exp := range s.bonded {
+			if !now.Before(exp) {
+				delete(s.bonded, k)
+			}
+		}
+		if len(s.bonded) >= maxBondedNodes {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, exp := range s.bonded {
+				if oldestKey == "" || exp.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = exp
+				}
+			}
+			if oldestKey != "" {
+				delete(s.bonded, oldestKey)
+			}
+		}
+	}
+	s.bonded[key] = now.Add(bondedTTL)
+	s.pendingPingsMu.Unlock()
 }
 
 // handlePacket processes a single incoming UDP datagram.
@@ -249,19 +445,24 @@ func (s *Service) handlePacket(data []byte, from *net.UDPAddr) {
 		if sender == nil {
 			return
 		}
-		sender.IP = from.IP
-		sender.Port = from.Port
+		applySenderAddr(sender, from)
 		if !ValidNode(sender) || bytes.Equal(sender.ID, s.localID) {
 			return
 		}
 
 		// Reply with pong echoing our own networkID (java-tron Pong.Echo = networkId).
 		if s.conn != nil {
-			if err := s.conn.SendPong(from, s.localEP, s.networkID); err != nil {
+			if err := s.conn.SendPong(from, s.localEndpoint(), s.networkID); err != nil {
 				log.Debug("Pong send failed", "addr", from.String(), "err", err)
 			}
 		}
-		s.addOrProbeBucket(sender)
+		if s.isBonded(from.IP, from.Port) {
+			s.addOrProbeBucket(sender)
+		} else {
+			// Verify source address reachability with a reverse Ping->Pong bond
+			// before inserting into the routing table or answering FindNode.
+			_ = s.sendPingAndTrack(from, endpointFromUDPAddr(from))
+		}
 
 	case MsgPong:
 		var pong discoverpb.PongMessage
@@ -275,8 +476,7 @@ func (s *Service) handlePacket(data []byte, from *net.UDPAddr) {
 		if sender == nil {
 			return
 		}
-		sender.IP = from.IP
-		sender.Port = from.Port
+		applySenderAddr(sender, from)
 		if !ValidNode(sender) || bytes.Equal(sender.ID, s.localID) {
 			return
 		}
@@ -297,6 +497,8 @@ func (s *Service) handlePacket(data []byte, from *net.UDPAddr) {
 			sender.RTT = rtt
 		}
 
+		s.markBonded(from.IP, from.Port)
+		s.removeSeed(from.IP, from.Port)
 		s.addOrProbeBucket(sender)
 		// Notify p2p server of new peer candidate
 		if s.onNewPeer != nil {
@@ -308,7 +510,13 @@ func (s *Service) handlePacket(data []byte, from *net.UDPAddr) {
 		if err := proto.Unmarshal(payload, &fn); err != nil {
 			return
 		}
-		if fn.From == nil || len(fn.TargetId) != NodeIDLen {
+		fromNode := EndpointToNode(fn.From)
+		if fromNode == nil || len(fn.TargetId) != NodeIDLen || !ValidNode(fromNode) {
+			return
+		}
+		// Require a prior bidirectional Ping/Pong bond before reflecting Neighbours
+		// replies so spoofed UDP packets cannot use us as a reflection amplifier.
+		if !s.isBonded(from.IP, from.Port) {
 			return
 		}
 		closest := s.table.Closest(fn.TargetId, BucketSize)
@@ -319,7 +527,7 @@ func (s *Service) handlePacket(data []byte, from *net.UDPAddr) {
 			}
 		}
 		if s.conn != nil {
-			s.conn.SendNeighboursWithTimestamp(from, s.localEP, eps, fn.Timestamp) //nolint:errcheck
+			s.conn.SendNeighboursWithTimestamp(from, s.localEndpoint(), eps, fn.Timestamp) //nolint:errcheck
 		}
 
 	case MsgNeighbours:
@@ -333,16 +541,19 @@ func (s *Service) handlePacket(data []byte, from *net.UDPAddr) {
 		if !s.consumePendingFindNode(from.IP, from.Port) {
 			return
 		}
+		enableIPv6 := s.enableIPv6.Load()
 		for _, ep := range nb.Neighbours {
 			n := EndpointToNode(ep)
 			if !ValidNode(n) || bytes.Equal(n.ID, s.localID) {
 				continue
 			}
+			targetIP := n.PreferIP(enableIPv6)
+			if targetIP == nil || targetIP.IsUnspecified() {
+				continue
+			}
 			// Ping each valid neighbour first; add to table only after a solicited Pong confirms liveness.
-			udpAddr := &net.UDPAddr{IP: n.IP, Port: n.Port}
-			go func(ua *net.UDPAddr, node *Node) {
-				s.sendPingAndTrack(ua, node.Endpoint()) //nolint:errcheck
-			}(udpAddr, n)
+			udpAddr := &net.UDPAddr{IP: targetIP, Port: n.Port}
+			_ = s.sendPingAndTrack(udpAddr, n.Endpoint())
 		}
 	}
 }
@@ -372,32 +583,35 @@ func (s *Service) maintainLoop() {
 	}
 }
 
-// pingAll sends pings to all known nodes to refresh liveness, and also re-pings
-// stored bootstrap seeds so the bootstrap path isn't lost if the first attempt
-// failed before the pong installed the real nodeID.
+// pingAll sends pings to a rotating window of known table nodes across all
+// buckets to refresh liveness, and re-pings unbonded bootstrap seeds.
 func (s *Service) pingAll() {
-	nodes := s.table.Closest(s.localID, 256)
-	for _, n := range nodes {
-		if n.IP == nil {
-			continue
+	const maxPingBatch = 256
+	enableIPv6 := s.enableIPv6.Load()
+	entries := s.table.Entries()
+	if len(entries) > 0 {
+		count := len(entries)
+		if count > maxPingBatch {
+			count = maxPingBatch
 		}
-		udpAddr := &net.UDPAddr{IP: n.IP, Port: n.Port}
-		go s.sendPingAndTrack(udpAddr, n.Endpoint()) //nolint:errcheck
+		start := s.pingOffset % len(entries)
+		s.pingOffset = (start + count) % len(entries)
+		for i := 0; i < count; i++ {
+			n := entries[(start+i)%len(entries)]
+			targetIP := n.PreferIP(enableIPv6)
+			if targetIP == nil || targetIP.IsUnspecified() {
+				continue
+			}
+			udpAddr := &net.UDPAddr{IP: targetIP, Port: n.Port}
+			_ = s.sendPingAndTrack(udpAddr, n.Endpoint())
+		}
 	}
 
 	s.seedsMu.Lock()
 	seeds := append([]*net.UDPAddr(nil), s.seeds...)
 	s.seedsMu.Unlock()
 	for _, ua := range seeds {
-		remoteEP := &discoverpb.Endpoint{
-			Port: int32(ua.Port),
-		}
-		if ip4 := ua.IP.To4(); ip4 != nil {
-			remoteEP.Address = []byte(ip4.String())
-		} else {
-			remoteEP.AddressIpv6 = []byte(ua.IP.String())
-		}
-		go s.sendPingAndTrack(ua, remoteEP) //nolint:errcheck
+		_ = s.sendPingAndTrack(ua, endpointFromUDPAddr(ua))
 	}
 }
 
@@ -414,14 +628,20 @@ func (s *Service) nextLookupTarget() []byte {
 
 // lookup asks the kademliaAlpha closest known nodes for neighbours of target.
 func (s *Service) lookup(target []byte) {
+	if s.conn == nil {
+		return
+	}
+	enableIPv6 := s.enableIPv6.Load()
+	localEP := s.localEndpoint()
 	nodes := s.table.Closest(target, kademliaAlpha)
 	for _, n := range nodes {
-		if n.IP == nil {
+		targetIP := n.PreferIP(enableIPv6)
+		if targetIP == nil || targetIP.IsUnspecified() {
 			continue
 		}
-		udpAddr := &net.UDPAddr{IP: n.IP, Port: n.Port}
-		s.recordPendingFindNode(n.IP, n.Port)
-		go s.conn.SendFindNode(udpAddr, s.localEP, target) //nolint:errcheck
+		udpAddr := &net.UDPAddr{IP: targetIP, Port: n.Port}
+		s.recordPendingFindNode(targetIP, n.Port)
+		_ = s.conn.SendFindNode(udpAddr, localEP, target)
 	}
 }
 
@@ -463,14 +683,25 @@ func (s *Service) consumePendingFindNode(ip net.IP, port int) bool {
 // sendPingAndTrack sends a Ping to target and records it in pendingPings for
 // liveness tracking. Stale entries are evicted by evictTimedOutPings.
 func (s *Service) sendPingAndTrack(target *net.UDPAddr, remoteEP *discoverpb.Endpoint) error {
-	if s.conn == nil || target == nil {
+	if s.conn == nil || target == nil || target.IP == nil {
 		return nil
 	}
 	key := addrKey(target.IP, target.Port)
+	if key == "" {
+		return nil
+	}
+	now := time.Now()
 	s.pendingPingsMu.Lock()
-	s.pendingPings[key] = &pendingPing{sentAt: time.Now(), ip: target.IP, port: target.Port}
+	if s.pendingPings == nil {
+		s.pendingPings = make(map[string]*pendingPing)
+	}
+	if _, exists := s.pendingPings[key]; !exists && len(s.pendingPings) >= maxPendingPings {
+		s.pendingPingsMu.Unlock()
+		return nil
+	}
+	s.pendingPings[key] = &pendingPing{sentAt: now, ip: target.IP, port: target.Port}
 	s.pendingPingsMu.Unlock()
-	return s.conn.SendPing(target, s.localEP, remoteEP, s.networkID)
+	return s.conn.SendPing(target, s.localEndpoint(), remoteEP, s.networkID)
 }
 
 // addOrProbeBucket inserts candidate if its bucket has space; if the bucket is
@@ -481,10 +712,14 @@ func (s *Service) addOrProbeBucket(candidate *Node) {
 		return
 	}
 	oldest, added := s.table.AddOrCheck(candidate)
-	if added || oldest == nil || oldest.IP == nil {
+	if added || oldest == nil {
 		return
 	}
-	key := addrKey(oldest.IP, oldest.Port)
+	targetIP := oldest.PreferIP(s.enableIPv6.Load())
+	if targetIP == nil || targetIP.IsUnspecified() {
+		return
+	}
+	key := addrKey(targetIP, oldest.Port)
 	if key == "" {
 		return
 	}
@@ -493,13 +728,15 @@ func (s *Service) addOrProbeBucket(candidate *Node) {
 		s.pendingReplacements = make(map[string]*Node)
 	}
 	_, alreadyPending := s.pendingReplacements[key]
+	queued := false
 	if !alreadyPending && len(s.pendingReplacements) < 256 {
 		s.pendingReplacements[key] = candidate
+		queued = true
 	}
 	s.pendingPingsMu.Unlock()
-	if !alreadyPending && s.conn != nil {
-		udpAddr := &net.UDPAddr{IP: oldest.IP, Port: oldest.Port}
-		go s.sendPingAndTrack(udpAddr, oldest.Endpoint()) //nolint:errcheck
+	if queued && s.conn != nil {
+		udpAddr := &net.UDPAddr{IP: targetIP, Port: oldest.Port}
+		_ = s.sendPingAndTrack(udpAddr, oldest.Endpoint())
 	}
 }
 
@@ -523,6 +760,11 @@ func (s *Service) evictTimedOutPings() {
 			delete(s.pendingPings, k)
 		}
 	}
+	for k, exp := range s.bonded {
+		if !now.Before(exp) {
+			delete(s.bonded, k)
+		}
+	}
 	s.pendingPingsMu.Unlock()
 
 	s.pendingFindMu.Lock()
@@ -538,9 +780,9 @@ func (s *Service) evictTimedOutPings() {
 		if n := s.table.RemoveByAddr(p.ip, p.port); n > 0 {
 			log.Debug("Evicted dead node",
 				"ip", p.ip.String(), "port", p.port, "timeout", pingTimeout)
-		}
-		if item.repl != nil {
-			s.table.Add(item.repl)
+			if item.repl != nil {
+				s.table.Add(item.repl)
+			}
 		}
 	}
 }

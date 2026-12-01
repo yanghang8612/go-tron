@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"bufio"
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -24,6 +25,15 @@ const (
 	// defaultMaxConnectionsWithSameIP mirrors java-tron libp2p ChannelManager
 	// (maxConnectionsWithSameIp = 2 from config.conf default).
 	defaultMaxConnectionsWithSameIP = 2
+	// maxInboundHandshakesPerIP prevents a single IP/prefix from exhausting all
+	// 64 inbound handshake goroutine slots.
+	maxInboundHandshakesPerIP = 4
+	// maxRejectedPeers bounds the application-level peer quarantine map.
+	maxRejectedPeers = 2000
+	// maxDynamicTrustedHosts bounds runtime dynamic trusted host additions.
+	maxDynamicTrustedHosts = 256
+	// maxDNSConnectSample caps how many DNS tree entries are retained/sampled.
+	maxDNSConnectSample = 128
 	// maintainInterval is how often we check whether seed nodes need reconnection.
 	maintainInterval = 10 * time.Second
 	// defaultDisconnectCheckInterval matches libp2p ConnPoolService random disconnect period (30s).
@@ -163,12 +173,15 @@ type Server struct {
 	peerCacheMu   sync.Mutex
 	cachedPeers   []string // most recently successful first; bounded by maxPersistedPeers
 	dnsPeers      []string
-	rejectedPeers map[string]time.Time
-	bannedNodes   map[string]time.Time
-	trustMu       sync.RWMutex
-	trustedHosts  map[string]struct{}
-	detector      *NodeDetector
-	dnsClient     *dns.Client
+	rejectedPeers       map[string]time.Time
+	bannedNodes         map[string]time.Time
+	inboundHandshakes   map[string]int
+	handshakeConns      map[net.Conn]struct{}
+	trustMu             sync.RWMutex
+	trustedHosts        map[string]struct{}
+	dynamicTrustedHosts map[string]struct{}
+	detector            *NodeDetector
+	dnsClient           *dns.Client
 }
 
 // NewServer creates a new P2P server.
@@ -213,27 +226,41 @@ func NewServer(config ServerConfig, handler Handler) *Server {
 		for _, entry := range list {
 			if host := normalizeHost(entry); host != "" {
 				trustedHosts[host] = struct{}{}
+				if net.ParseIP(host) == nil {
+					rctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+					if ips, err := net.DefaultResolver.LookupIPAddr(rctx, host); err == nil {
+						for _, ipAddr := range ips {
+							if s := normalizeHost(ipAddr.IP.String()); s != "" {
+								trustedHosts[s] = struct{}{}
+							}
+						}
+					}
+					cancel()
+				}
 			}
 		}
 	}
 
 	srv := &Server{
-		config:        config,
-		handler:       handler,
-		peers:         make(map[string]*Peer),
-		peerNodeIDs:   make(map[string]string),
-		quit:          make(chan struct{}),
-		inboundSem:    make(chan struct{}, maxConcurrentInboundHandshakes),
-		maintainCh:    make(chan struct{}, 1),
-		dialLimiter:   limiter,
-		cachedPeers:   cachedPeers,
-		rejectedPeers: make(map[string]time.Time),
-		bannedNodes:   make(map[string]time.Time),
-		trustedHosts:  trustedHosts,
+		config:              config,
+		handler:             handler,
+		peers:               make(map[string]*Peer),
+		peerNodeIDs:         make(map[string]string),
+		quit:                make(chan struct{}),
+		inboundSem:          make(chan struct{}, maxConcurrentInboundHandshakes),
+		maintainCh:          make(chan struct{}, 1),
+		dialLimiter:         limiter,
+		cachedPeers:         cachedPeers,
+		rejectedPeers:       make(map[string]time.Time),
+		bannedNodes:         make(map[string]time.Time),
+		inboundHandshakes:   make(map[string]int),
+		handshakeConns:      make(map[net.Conn]struct{}),
+		trustedHosts:        trustedHosts,
+		dynamicTrustedHosts: make(map[string]struct{}),
 	}
 	if config.NodeDetectEnable {
-		srv.detector = NewNodeDetector(func(addr string) (*StatusProbeResult, error) {
-			return srv.ProbePeerStatus(addr, defaultStatusProbeTimeout)
+		srv.detector = NewNodeDetectorContext(func(ctx context.Context, addr string) (*StatusProbeResult, error) {
+			return srv.ProbePeerStatusCtx(ctx, addr, defaultStatusProbeTimeout)
 		})
 	}
 	if len(config.DNSTreeURLs) > 0 {
@@ -246,14 +273,26 @@ func (s *Server) onDNSNodes(addrs []string) {
 	if s == nil || len(addrs) == 0 {
 		return
 	}
+	select {
+	case <-s.quit:
+		return
+	default:
+	}
+	// Shuffle & sample DNS candidates locally instead of flooding discover.Service.AddBootstrap
+	// (which would otherwise accumulate thousands of persistent UDP Ping seeds).
+	shuffled := append([]string(nil), addrs...)
+	randv2.Shuffle(len(shuffled), func(i, j int) {
+		shuffled[i], shuffled[j] = shuffled[j], shuffled[i]
+	})
 	s.peerCacheMu.Lock()
-	s.dnsPeers = append([]string(nil), addrs...)
+	s.dnsPeers = shuffled
 	s.peerCacheMu.Unlock()
 	if s.detector != nil {
-		s.detector.AddCandidates(addrs)
-	}
-	if s.config.Discovery != nil {
-		s.config.Discovery.AddBootstrap(addrs)
+		sample := shuffled
+		if len(sample) > detectorMaxNodes {
+			sample = sample[:detectorMaxNodes]
+		}
+		s.detector.AddCandidates(sample)
 	}
 	select {
 	case s.maintainCh <- struct{}{}:
@@ -268,6 +307,13 @@ func (s *Server) Start() error {
 		return err
 	}
 	s.listener = ln
+	s.mu.Lock()
+	if s.config.Port == 0 {
+		if ta, ok := ln.Addr().(*net.TCPAddr); ok {
+			s.config.Port = int32(ta.Port)
+		}
+	}
+	s.mu.Unlock()
 	log.Info("P2P listening", "addr", ln.Addr().String())
 
 	s.wg.Add(2)
@@ -331,27 +377,52 @@ func (s *Server) Start() error {
 
 // Stop shuts down the server and disconnects all peers. Safe to call multiple times.
 func (s *Server) Stop() error {
-	s.mu.Lock()
-	s.stopOnce.Do(func() { close(s.quit) })
-	s.mu.Unlock()
-	if s.listener != nil {
-		s.listener.Close()
-	}
-
-	// Stop discovery service if running
-	if s.config.Discovery != nil {
-		s.config.Discovery.Stop()
-	}
-	if s.detector != nil {
-		s.detector.Stop()
-	}
-	if s.dnsClient != nil {
-		s.dnsClient.Stop()
+	var waitConnsGrace bool
+	s.stopOnce.Do(func() {
+		waitConnsGrace = true
+		s.mu.Lock()
+		close(s.quit)
+		s.mu.Unlock()
+		if s.listener != nil {
+			s.listener.Close()
+		}
+		// Stop DNS before detector and Discovery so onDNSNodes cannot call a stopped service.
+		if s.dnsClient != nil {
+			s.dnsClient.Stop()
+		}
+		if s.detector != nil {
+			s.detector.Stop()
+		}
+		if s.config.Discovery != nil {
+			s.config.Discovery.Stop()
+		}
+	})
+	if waitConnsGrace {
+		// Give almost-done handshakes (and in-flight pipe tests) a brief window to
+		// observe s.quit cleanly, then close stalled pre-handshake sockets so Stop
+		// never hangs for the full handshake timeout.
+		done := make(chan struct{})
+		go func() {
+			s.connWG.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(150 * time.Millisecond):
+			s.mu.Lock()
+			conns := make([]net.Conn, 0, len(s.handshakeConns))
+			for c := range s.handshakeConns {
+				conns = append(conns, c)
+			}
+			s.mu.Unlock()
+			for _, c := range conns {
+				_ = c.Close()
+			}
+		}
 	}
 	// Outbound reconnect goroutines are not owned by accept/maintainLoop.
 	// Join admitted handshakes and application callbacks before taking the peer
 	// snapshot, so none can access chain storage after Server.Stop returns.
-	// Closing quit under mu prevents any later connWG.Add from racing Wait.
 	s.connWG.Wait()
 
 	// Snapshot peers and clear map before stopping to avoid deadlock:
@@ -411,7 +482,13 @@ func (s *Server) NetworkID() int32 {
 // LocalEndpoint returns the endpoint this node advertises in libp2p and TRON
 // hello messages. Callers receive a copy so they cannot mutate server config.
 func (s *Server) LocalEndpoint() *corepb.Endpoint {
-	return buildDualStackEndpoint(s.config.ExternalIP, s.config.ExternalIPv6, s.config.Port, s.config.NodeID)
+	s.mu.RLock()
+	port := s.config.Port
+	extIP := s.config.ExternalIP
+	extIPv6 := s.config.ExternalIPv6
+	nodeID := s.config.NodeID
+	s.mu.RUnlock()
+	return buildDualStackEndpoint(extIP, extIPv6, port, nodeID)
 }
 
 func buildEndpoint(externalIP string, port int32, nodeID []byte) *corepb.Endpoint {
@@ -530,12 +607,14 @@ func (s *Server) performLibp2pHandshake(conn net.Conn, id string, inbound bool) 
 		if err := WriteMsg(conn, MsgLibp2pHello, helloPayload); err != nil {
 			return nil, fmt.Errorf("send hello: %w", err)
 		}
+		TCPTraffic.AddOut(varint32Size(uint32(1+len(helloPayload))) + 1 + len(helloPayload))
 
 		// Read peer's response — must be either HANDSHAKE_HELLO or DISCONNECT.
-		code, payload, err := ReadMsg(conn)
+		code, payload, err := ReadMsgLimit(conn, MaxHandshakeMessageSize)
 		if err != nil {
 			return nil, fmt.Errorf("read hello: %w", err)
 		}
+		TCPTraffic.AddIn(varint32Size(uint32(1+len(payload))) + 1 + len(payload))
 		if code == MsgLibp2pDisconnect {
 			dm, _ := ParseDisconnect(payload)
 			reason := p2ppb.DisconnectReason_UNKNOWN
@@ -556,7 +635,9 @@ func (s *Server) performLibp2pHandshake(conn net.Conn, id string, inbound bool) 
 			if peerHello.Code == DisconnectCodeNormal {
 				dm := BuildDisconnect(reason)
 				body, _ := EncodeDisconnect(dm)
-				_ = WriteMsg(conn, MsgLibp2pDisconnect, body)
+				if werr := WriteMsg(conn, MsgLibp2pDisconnect, body); werr == nil {
+					TCPTraffic.AddOut(varint32Size(uint32(1+len(body))) + 1 + len(body))
+				}
 			}
 			return nil, fmt.Errorf("reject peer: %v", reason)
 		}
@@ -565,10 +646,11 @@ func (s *Server) performLibp2pHandshake(conn net.Conn, id string, inbound bool) 
 
 	// Passive/inbound side waits for the initiator's first libp2p control frame
 	// (HANDSHAKE_HELLO 0xFD or STATUS 0xFC), matching libp2p:2.2.9 HandshakeService.
-	code, payload, err := ReadMsg(conn)
+	code, payload, err := ReadMsgLimit(conn, MaxHandshakeMessageSize)
 	if err != nil {
 		return nil, fmt.Errorf("read inbound handshake: %w", err)
 	}
+	TCPTraffic.AddIn(varint32Size(uint32(1+len(payload))) + 1 + len(payload))
 	if code == MsgLibp2pStatus {
 		if _, err := ParseStatus(payload); err != nil {
 			return nil, fmt.Errorf("parse status: %w", err)
@@ -584,6 +666,7 @@ func (s *Server) performLibp2pHandshake(conn net.Conn, id string, inbound bool) 
 		if err := WriteMsg(conn, MsgLibp2pStatus, respPayload); err != nil {
 			return nil, fmt.Errorf("send status: %w", err)
 		}
+		TCPTraffic.AddOut(varint32Size(uint32(1+len(respPayload))) + 1 + len(respPayload))
 		return nil, errStatusProbeHandled
 	}
 	if code == MsgLibp2pDisconnect {
@@ -608,7 +691,9 @@ func (s *Server) performLibp2pHandshake(conn net.Conn, id string, inbound bool) 
 			reply.Timestamp = peerHello.Timestamp
 		}
 		if replyBytes, err := EncodeHello(reply); err == nil {
-			_ = WriteMsg(conn, MsgLibp2pHello, replyBytes)
+			if werr := WriteMsg(conn, MsgLibp2pHello, replyBytes); werr == nil {
+				TCPTraffic.AddOut(varint32Size(uint32(1+len(replyBytes))) + 1 + len(replyBytes))
+			}
 		}
 	}
 
@@ -649,7 +734,7 @@ func (s *Server) performLibp2pHandshake(conn net.Conn, id string, inbound bool) 
 		case s.peers[id] != nil:
 			admitErr = errDuplicatePeer
 			admitDiscCode = DisconnectCodeDuplicatePeer
-		case remoteNodeID != "" && s.peerNodeIDs[remoteNodeID] != "":
+		case remoteNodeID != "" && s.peerNodeIDs[remoteNodeID] != "" && !s.canEvictDuplicateNodeIDLocked(s.peerNodeIDs[remoteNodeID], trusted):
 			admitErr = errDuplicatePeer
 			admitDiscCode = DisconnectCodeDuplicatePeer
 		case !trusted && remoteHost != "" && s.countInboundFromIPLocked(remoteHost) >= s.config.MaxConnectionsWithSameIP:
@@ -676,11 +761,13 @@ func (s *Server) performLibp2pHandshake(conn net.Conn, id string, inbound bool) 
 	if err := WriteMsg(conn, MsgLibp2pHello, replyBytes); err != nil {
 		return nil, fmt.Errorf("send hello: %w", err)
 	}
+	TCPTraffic.AddOut(varint32Size(uint32(1+len(replyBytes))) + 1 + len(replyBytes))
 	return peerHello, nil
 }
 
 func (s *Server) acceptLoop() {
 	defer s.wg.Done()
+	backoff := 50 * time.Millisecond
 	for {
 		conn, err := s.listener.Accept()
 		if err != nil {
@@ -689,23 +776,68 @@ func (s *Server) acceptLoop() {
 				return
 			default:
 				log.Warn("P2P accept error", "err", err)
+				select {
+				case <-time.After(backoff):
+				case <-s.quit:
+					return
+				}
+				if backoff < time.Second {
+					backoff *= 2
+					if backoff > time.Second {
+						backoff = time.Second
+					}
+				}
 				continue
 			}
 		}
+		backoff = 50 * time.Millisecond
+
+		remoteHost := ""
+		if conn.RemoteAddr() != nil {
+			remoteHost, _, _ = net.SplitHostPort(conn.RemoteAddr().String())
+		}
+		ipKey := ipLimitKey(remoteHost)
+		trusted := s.isTrustedHost(remoteHost)
+		if !trusted && ipKey != "" {
+			now := time.Now()
+			limit := maxInboundHandshakesPerIP
+			s.mu.Lock()
+			if s.isIPBannedLocked(remoteHost, now) {
+				limit = 1
+			}
+			cur := s.inboundHandshakes[ipKey]
+			if cur >= limit {
+				s.mu.Unlock()
+				conn.Close()
+				continue
+			}
+			s.inboundHandshakes[ipKey] = cur + 1
+			s.mu.Unlock()
+		}
+
 		select {
 		case s.inboundSem <- struct{}{}:
 		case <-s.quit:
+			if !trusted && ipKey != "" {
+				s.releaseInboundHandshakeSlot(ipKey)
+			}
 			conn.Close()
 			return
 		default:
+			if !trusted && ipKey != "" {
+				s.releaseInboundHandshakeSlot(ipKey)
+			}
 			log.Debug("Too many concurrent inbound handshakes, dropping", "addr", conn.RemoteAddr().String())
 			conn.Close()
 			continue
 		}
 		s.wg.Add(1)
-		go func(c net.Conn) {
+		go func(c net.Conn, key string, skipSlot bool) {
 			defer s.wg.Done()
 			defer func() { <-s.inboundSem }()
+			if !skipSlot && key != "" {
+				defer s.releaseInboundHandshakeSlot(key)
+			}
 			addr := c.RemoteAddr().String()
 			if err := s.addPeerConn(c, addr, true); err != nil {
 				if !errors.Is(err, errStatusProbeHandled) {
@@ -713,8 +845,18 @@ func (s *Server) acceptLoop() {
 				}
 				c.Close()
 			}
-		}(conn)
+		}(conn, ipKey, trusted)
 	}
+}
+
+func (s *Server) releaseInboundHandshakeSlot(ipKey string) {
+	s.mu.Lock()
+	if cur := s.inboundHandshakes[ipKey]; cur <= 1 {
+		delete(s.inboundHandshakes, ipKey)
+	} else {
+		s.inboundHandshakes[ipKey] = cur - 1
+	}
+	s.mu.Unlock()
 }
 
 func (s *Server) addPeerConn(conn net.Conn, id string, inbound bool) error {
@@ -729,8 +871,6 @@ func (s *Server) addPeerConn(conn net.Conn, id string, inbound bool) error {
 		return net.ErrClosed
 	default:
 	}
-	s.connWG.Add(1)
-	defer s.connWG.Done()
 	if !inbound {
 		if len(s.peers) >= s.peerLimitForAddrLocked(id) {
 			s.mu.Unlock()
@@ -741,7 +881,19 @@ func (s *Server) addPeerConn(conn net.Conn, id string, inbound bool) error {
 			return errDuplicatePeer
 		}
 	}
+	s.connWG.Add(1)
+	if s.handshakeConns == nil {
+		s.handshakeConns = make(map[net.Conn]struct{})
+	}
+	s.handshakeConns[conn] = struct{}{}
 	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		delete(s.handshakeConns, conn)
+		s.mu.Unlock()
+		s.connWG.Done()
+	}()
 
 	// Libp2p handshake on the raw conn — before peer is registered.
 	var handshakeStart time.Time
@@ -770,6 +922,7 @@ func (s *Server) addPeerConn(conn net.Conn, id string, inbound bool) error {
 	}
 	inboundTrusted := inbound && s.isTrustedHost(remoteHost)
 	now := time.Now()
+	var evictedPeer *Peer
 	s.mu.Lock()
 	select {
 	case <-s.quit:
@@ -799,10 +952,16 @@ func (s *Server) addPeerConn(conn net.Conn, id string, inbound bool) error {
 		return errDuplicatePeer
 	}
 	if existing, exists := s.peerNodeIDs[remoteNodeID]; remoteNodeID != "" && exists {
-		s.mu.Unlock()
-		_ = writeDisconnectFrame(conn, compress, p2ppb.DisconnectReason_DUPLICATE_PEER)
-		log.Info("Peer rejected duplicate node ID", "addr", id, "existing", existing)
-		return errDuplicatePeer
+		if s.canEvictDuplicateNodeIDLocked(existing, !inbound || inboundTrusted) {
+			evictedPeer = s.peers[existing]
+			delete(s.peers, existing)
+			delete(s.peerNodeIDs, remoteNodeID)
+		} else {
+			s.mu.Unlock()
+			_ = writeDisconnectFrame(conn, compress, p2ppb.DisconnectReason_DUPLICATE_PEER)
+			log.Info("Peer rejected duplicate node ID", "addr", id, "existing", existing)
+			return errDuplicatePeer
+		}
 	}
 	if inbound && !inboundTrusted {
 		if s.countInboundFromIPLocked(remoteHost) >= s.config.MaxConnectionsWithSameIP {
@@ -822,11 +981,28 @@ func (s *Server) addPeerConn(conn net.Conn, id string, inbound bool) error {
 	if remoteNodeID != "" {
 		s.peerNodeIDs[remoteNodeID] = id
 	}
+	delete(s.handshakeConns, conn)
 	s.mu.Unlock()
 
-	p.Start()
+	if evictedPeer != nil {
+		evictedPeer.GoodbyeAndClose(p2ppb.DisconnectReason_DUPLICATE_PEER)
+	}
+	// Register peer with handler BEFORE starting read/write/keepalive goroutines so early
+	// MsgHello or immediate EOF cannot race ahead of OnPeerConnected.
 	s.handler.OnPeerConnected(p)
+	p.Start()
 	return nil
+}
+
+func (s *Server) canEvictDuplicateNodeIDLocked(existingID string, incomingPrefer bool) bool {
+	if !incomingPrefer || existingID == "" {
+		return false
+	}
+	ep := s.peers[existingID]
+	if ep == nil || !ep.Inbound() {
+		return false
+	}
+	return !s.IsTrustedPeer(ep)
 }
 
 func normalizeHost(entry string) string {
@@ -839,9 +1015,39 @@ func normalizeHost(entry string) string {
 	}
 	s = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
 	if ip := net.ParseIP(s); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			return ip4.String()
+		}
 		return ip.String()
 	}
-	return s
+	return strings.ToLower(s)
+}
+
+func ipLimitKey(host string) string {
+	norm := normalizeHost(host)
+	if norm == "" {
+		return ""
+	}
+	ip := net.ParseIP(norm)
+	if ip == nil {
+		return norm
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4.String()
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
+func canonicalPeerAddr(addr string) string {
+	host, portText, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return strings.TrimSpace(addr)
+	}
+	nh := normalizeHost(host)
+	if nh == "" {
+		return strings.TrimSpace(addr)
+	}
+	return net.JoinHostPort(nh, portText)
 }
 
 func (s *Server) isTrustedHost(host string) bool {
@@ -854,6 +1060,9 @@ func (s *Server) isTrustedHost(host string) bool {
 	}
 	s.trustMu.RLock()
 	_, ok := s.trustedHosts[norm]
+	if !ok && s.dynamicTrustedHosts != nil {
+		_, ok = s.dynamicTrustedHosts[norm]
+	}
 	s.trustMu.RUnlock()
 	return ok
 }
@@ -869,10 +1078,31 @@ func (s *Server) AddTrustedHost(host string) {
 		return
 	}
 	s.trustMu.Lock()
-	if s.trustedHosts == nil {
-		s.trustedHosts = make(map[string]struct{})
+	if s.dynamicTrustedHosts == nil {
+		s.dynamicTrustedHosts = make(map[string]struct{})
 	}
-	s.trustedHosts[norm] = struct{}{}
+	if _, exists := s.dynamicTrustedHosts[norm]; !exists && len(s.dynamicTrustedHosts) >= maxDynamicTrustedHosts {
+		for k := range s.dynamicTrustedHosts {
+			delete(s.dynamicTrustedHosts, k)
+			break
+		}
+	}
+	s.dynamicTrustedHosts[norm] = struct{}{}
+	s.trustMu.Unlock()
+}
+
+// RemoveTrustedHost revokes a dynamically added trusted host (without removing
+// operator-configured TrustIPs/PassiveNodes/ActiveNodes/SeedNodes).
+func (s *Server) RemoveTrustedHost(host string) {
+	if s == nil || host == "" {
+		return
+	}
+	norm := normalizeHost(host)
+	if norm == "" {
+		return
+	}
+	s.trustMu.Lock()
+	delete(s.dynamicTrustedHosts, norm)
 	s.trustMu.Unlock()
 }
 
@@ -892,7 +1122,8 @@ func (s *Server) BanIP(host string, dur time.Duration) {
 }
 
 func (s *Server) banIPLocked(normHost string, until time.Time) {
-	if normHost == "" {
+	key := ipLimitKey(normHost)
+	if key == "" {
 		return
 	}
 	if s.bannedNodes == nil {
@@ -919,17 +1150,17 @@ func (s *Server) banIPLocked(normHost string, until time.Time) {
 			}
 		}
 	}
-	if cur, ok := s.bannedNodes[normHost]; !ok || until.After(cur) {
-		s.bannedNodes[normHost] = until
+	if cur, ok := s.bannedNodes[key]; !ok || until.After(cur) {
+		s.bannedNodes[key] = until
 	}
 }
 
 func (s *Server) isIPBannedLocked(host string, now time.Time) bool {
-	norm := normalizeHost(host)
-	if norm == "" || len(s.bannedNodes) == 0 {
+	key := ipLimitKey(host)
+	if key == "" || len(s.bannedNodes) == 0 {
 		return false
 	}
-	exp, ok := s.bannedNodes[norm]
+	exp, ok := s.bannedNodes[key]
 	if !ok {
 		return false
 	}
@@ -944,8 +1175,9 @@ func (s *Server) isSeedNode(addr string) bool {
 	if s == nil || addr == "" {
 		return false
 	}
+	canon := canonicalPeerAddr(addr)
 	for _, seed := range s.config.SeedNodes {
-		if seed == addr {
+		if canonicalPeerAddr(seed) == canon {
 			return true
 		}
 	}
@@ -959,8 +1191,9 @@ func (s *Server) isActiveOrSeedNode(addr string) bool {
 	if s == nil || addr == "" {
 		return false
 	}
+	canon := canonicalPeerAddr(addr)
 	for _, active := range s.config.ActiveNodes {
-		if active == addr {
+		if canonicalPeerAddr(active) == canon {
 			return true
 		}
 	}
@@ -974,12 +1207,37 @@ func (s *Server) isAddrConnectedLocked(addr string) bool {
 	if s.peers[addr] != nil {
 		return true
 	}
-	for _, p := range s.peers {
-		if p != nil && p.remoteListenAddr == addr {
+	canon := canonicalPeerAddr(addr)
+	for id, p := range s.peers {
+		if canonicalPeerAddr(id) == canon {
+			return true
+		}
+		if p != nil && p.remoteListenAddr != "" && canonicalPeerAddr(p.remoteListenAddr) == canon {
 			return true
 		}
 	}
 	return false
+}
+
+func (s *Server) missingConfiguredSlotCountLocked() int {
+	missing := 0
+	seen := make(map[string]struct{}, len(s.config.SeedNodes)+len(s.config.ActiveNodes))
+	for _, group := range [][]string{s.config.SeedNodes, s.config.ActiveNodes} {
+		for _, candidate := range group {
+			if !validCachedPeerAddress(candidate) {
+				continue
+			}
+			canon := canonicalPeerAddr(candidate)
+			if _, duplicate := seen[canon]; duplicate {
+				continue
+			}
+			seen[canon] = struct{}{}
+			if !s.isAddrConnectedLocked(candidate) {
+				missing++
+			}
+		}
+	}
+	return missing
 }
 
 func (s *Server) peerLimitForAddrLocked(addr string) int {
@@ -991,21 +1249,9 @@ func (s *Server) peerLimitForAddrLocked(addr string) int {
 		return limit
 	}
 
-	missing := 0
-	seen := make(map[string]struct{}, len(s.config.SeedNodes)+len(s.config.ActiveNodes))
-	for _, group := range [][]string{s.config.SeedNodes, s.config.ActiveNodes} {
-		for _, candidate := range group {
-			if !validCachedPeerAddress(candidate) {
-				continue
-			}
-			if _, duplicate := seen[candidate]; duplicate {
-				continue
-			}
-			seen[candidate] = struct{}{}
-			if !s.isAddrConnectedLocked(candidate) {
-				missing++
-			}
-		}
+	missing := s.missingConfiguredSlotCountLocked()
+	if limit > 1 && missing > limit/2 {
+		missing = limit / 2
 	}
 	if missing >= limit {
 		return 0
@@ -1014,22 +1260,32 @@ func (s *Server) peerLimitForAddrLocked(addr string) int {
 }
 
 func (s *Server) inboundPeerLimitLocked(addr string, trusted bool) int {
-	limit := s.peerLimitForAddrLocked(addr)
-	if trusted {
-		limit = s.config.MaxPeers
+	limit := s.config.MaxPeers
+	if limit <= 0 {
+		return 0
 	}
-	if limit <= 0 || trusted || s.config.MinActiveConnections <= 0 {
+	if trusted || s.isActiveOrSeedNode(addr) {
 		return limit
 	}
-	outbound := 0
-	for _, p := range s.peers {
-		if p != nil && !p.Inbound() {
-			outbound++
+
+	missing := s.missingConfiguredSlotCountLocked()
+	if limit > 1 && missing > limit/2 {
+		missing = limit / 2
+	}
+	reserved := 0
+	if s.config.MinActiveConnections > 0 {
+		outbound := 0
+		for _, p := range s.peers {
+			if p != nil && !p.Inbound() {
+				outbound++
+			}
+		}
+		if s.config.MinActiveConnections > outbound {
+			reserved = s.config.MinActiveConnections - outbound
 		}
 	}
-	reserved := s.config.MinActiveConnections - outbound
-	if reserved <= 0 {
-		return limit
+	if missing > reserved {
+		reserved = missing
 	}
 	if reserved >= limit {
 		return 0
@@ -1055,24 +1311,28 @@ func (s *Server) RememberApplicationPeer(peer *Peer, from *corepb.Endpoint) {
 // ForgetApplicationPeer evicts an endpoint that failed mutual application
 // compatibility after it had previously reached the durable cache.
 func (s *Server) ForgetApplicationPeer(peer *Peer, from *corepb.Endpoint) {
+	if s == nil {
+		return
+	}
 	if addr := applicationPeerAddress(peer, from); addr != "" {
+		if s.isActiveOrSeedNode(addr) {
+			return
+		}
 		s.rejectApplicationPeer(addr, time.Now().Add(applicationPeerRejectCooldown))
 		s.forgetPeer(addr)
 	}
 }
 
-// QuarantineSyncPeer temporarily suppresses outbound reconnects to a non-seed
-// peer that dropped a sync request before returning any chain inventory or
-// block data (for example, a pruned peer advertising lowestBlockNum=0 that
-// closes TCP with bare EOF on historical heights). Explicit operator
-// SeedNodes are not quarantined by silent disconnects.
+// QuarantineSyncPeer temporarily suppresses outbound reconnects to a non-seed/
+// non-active peer that dropped a sync request before returning any chain
+// inventory or block data. Explicit operator SeedNodes and ActiveNodes are exempt.
 // Returns true if the endpoint was placed in quarantine.
 func (s *Server) QuarantineSyncPeer(peer *Peer, from *corepb.Endpoint) bool {
 	if s == nil || peer == nil {
 		return false
 	}
 	addr := applicationPeerAddress(peer, from)
-	if addr == "" || s.isSeedNode(addr) {
+	if addr == "" || s.isActiveOrSeedNode(addr) {
 		return false
 	}
 	s.rejectApplicationPeer(addr, time.Now().Add(applicationPeerRejectCooldown))
@@ -1088,6 +1348,19 @@ func (s *Server) rejectApplicationPeer(addr string, until time.Time) {
 			if !now.Before(exp) {
 				delete(s.rejectedPeers, k)
 			}
+		}
+	}
+	if len(s.rejectedPeers) >= maxRejectedPeers {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, exp := range s.rejectedPeers {
+			if oldestKey == "" || exp.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = exp
+			}
+		}
+		if oldestKey != "" {
+			delete(s.rejectedPeers, oldestKey)
 		}
 	}
 	s.rejectedPeers[addr] = until
@@ -1178,35 +1451,50 @@ func helloNodeIDKey(hello *p2ppb.HelloMessage) string {
 }
 
 func writeDisconnectFrame(conn net.Conn, compress bool, reason p2ppb.DisconnectReason) error {
+	if conn == nil {
+		return nil
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(250 * time.Millisecond))
 	dm := BuildDisconnect(reason)
 	payload, err := EncodeDisconnect(dm)
 	if err != nil {
 		return err
 	}
 	if !compress {
-		return WriteMsg(conn, MsgLibp2pDisconnect, payload)
+		if err := WriteMsg(conn, MsgLibp2pDisconnect, payload); err != nil {
+			return err
+		}
+		TCPTraffic.AddOut(varint32Size(uint32(1+len(payload))) + 1 + len(payload))
+		return nil
 	}
 	body, err := WrapPostHandshake(MsgLibp2pDisconnect, payload)
 	if err != nil {
 		return err
 	}
-	return WriteFrameBody(conn, body)
+	if err := WriteFrameBody(conn, body); err != nil {
+		return err
+	}
+	TCPTraffic.AddOut(varint32Size(uint32(len(body))) + len(body))
+	return nil
 }
 
 func writePostHandshakeDisconnect(conn net.Conn, reason p2ppb.DisconnectReason) error {
 	return writeDisconnectFrame(conn, true, reason)
 }
 
-// countInboundFromIPLocked counts active inbound peers whose remote host equals
+// countInboundFromIPLocked counts active inbound peers whose remote host/prefix matches
 // remoteHost. Must be called with s.mu held at least for reading.
 func (s *Server) countInboundFromIPLocked(remoteHost string) int {
+	targetKey := ipLimitKey(remoteHost)
+	if targetKey == "" {
+		return 0
+	}
 	count := 0
 	for id, p := range s.peers {
-		if !p.Inbound() {
+		if p == nil || !p.Inbound() {
 			continue
 		}
-		host, _, _ := net.SplitHostPort(id)
-		if host == remoteHost {
+		if ipLimitKey(id) == targetKey {
 			count++
 		}
 	}
@@ -1342,22 +1630,24 @@ func (s *Server) cachedPeerSnapshot() []string {
 }
 
 // peerCandidates returns a deterministic, deduplicated reconnect order:
-// operator-supplied seeds, recently successful endpoints, then static network
-// bootstraps. Keeping the durable set in the middle preserves explicit operator
-// priority while preferring known-good peers over a cold public seed sweep.
+// operator-supplied active/seed peers, recently successful endpoints, detected
+// peers, curated BootstrapNodes, and then a bounded sample of DNS tree peers.
 func (s *Server) peerCandidates() []string {
 	s.peerCacheMu.Lock()
 	cached := append([]string(nil), s.cachedPeers...)
 	dnsAddrs := append([]string(nil), s.dnsPeers...)
 	s.peerCacheMu.Unlock()
+	if len(dnsAddrs) > maxDNSConnectSample {
+		dnsAddrs = dnsAddrs[:maxDNSConnectSample]
+	}
 	var detected []string
 	if s.detector != nil {
 		detected = s.detector.ConnectablePeers(s.config.MaxPeers)
 	}
-	capacity := len(s.config.ActiveNodes) + len(s.config.SeedNodes) + len(cached) + len(detected) + len(dnsAddrs) + len(s.config.BootstrapNodes)
+	capacity := len(s.config.ActiveNodes) + len(s.config.SeedNodes) + len(cached) + len(detected) + len(s.config.BootstrapNodes) + len(dnsAddrs)
 	out := make([]string, 0, capacity)
 	seen := make(map[string]struct{}, capacity)
-	for _, group := range [][]string{s.config.ActiveNodes, s.config.SeedNodes, cached, detected, dnsAddrs, s.config.BootstrapNodes} {
+	for _, group := range [][]string{s.config.ActiveNodes, s.config.SeedNodes, cached, detected, s.config.BootstrapNodes, dnsAddrs} {
 		for _, addr := range group {
 			if _, ok := seen[addr]; ok {
 				continue

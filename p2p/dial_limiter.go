@@ -11,6 +11,8 @@ import (
 // parallel — without this gate, a flaky seed list can hammer remote nodes
 // faster than their per-source rate limits tolerate, cascading into a
 // session-wide ban (memory: TRON mainnet seeds + rate limiting).
+const maxDialLimiterEntries = 4096
+
 type dialLimiter struct {
 	interval time.Duration
 	mu       sync.Mutex
@@ -31,6 +33,26 @@ func (l *dialLimiter) Allow(addr string) bool {
 	now := time.Now()
 	if t, ok := l.last[addr]; ok && now.Sub(t) < l.interval {
 		return false
+	}
+	if _, exists := l.last[addr]; !exists && len(l.last) >= maxDialLimiterEntries {
+		for k, ts := range l.last {
+			if now.Sub(ts) >= l.interval {
+				delete(l.last, k)
+			}
+		}
+		if len(l.last) >= maxDialLimiterEntries {
+			var oldestKey string
+			var oldestAt time.Time
+			for k, ts := range l.last {
+				if oldestKey == "" || ts.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = ts
+				}
+			}
+			if oldestKey != "" {
+				delete(l.last, oldestKey)
+			}
+		}
 	}
 	l.last[addr] = now
 	return true

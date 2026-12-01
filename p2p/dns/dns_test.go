@@ -12,6 +12,8 @@ import (
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"sync/atomic"
+	"time"
 )
 
 type mockTXTResolver map[string][]string
@@ -185,4 +187,117 @@ func TestSyncTreeMultiLevelLinkedAndSecurityRejects(t *testing.T) {
 	if _, err := badClient.SyncTree(context.Background(), treeB); err == nil {
 		t.Fatal("expected SyncTree to reject hash-mismatched entry")
 	}
+}
+
+type slowCancelResolver struct {
+	started chan struct{}
+	once    atomic.Bool
+}
+
+func (s *slowCancelResolver) LookupTXT(ctx context.Context, _ string) ([]string, error) {
+	if s.once.CompareAndSwap(false, true) {
+		close(s.started)
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestDNSValidationAndSecurityHardening(t *testing.T) {
+	// 1) ParseNodesEntry independently validates IPv4 and IPv6 and rejects non-public IPs / hostnames.
+	rec := makeNodesRecord(t,
+		&corepb.Endpoint{Address: []byte("internal.corp.local"), AddressIpv6: []byte("::1"), Port: 18888, NodeId: make([]byte, 64)},
+		&corepb.Endpoint{Address: []byte("internal.corp.local"), AddressIpv6: []byte("2001:db8::5"), Port: 18888, NodeId: make([]byte, 64)},
+		&corepb.Endpoint{Address: []byte("127.0.0.1"), Port: 18888, NodeId: make([]byte, 64)},
+		&corepb.Endpoint{Address: []byte("10.0.0.1"), Port: 18888, NodeId: make([]byte, 64)},
+		&corepb.Endpoint{Address: []byte("169.254.169.254"), Port: 18888, NodeId: make([]byte, 64)},
+		&corepb.Endpoint{Address: []byte("198.51.100.10"), Port: 18888, NodeId: make([]byte, 64)},
+	)
+	parsed, err := ParseNodesEntry(rec)
+	if err != nil {
+		t.Fatalf("ParseNodesEntry: %v", err)
+	}
+	if len(parsed.Nodes) != 2 {
+		t.Fatalf("expected 2 valid public endpoints, got %d: %+v", len(parsed.Nodes), parsed.Nodes)
+	}
+	if parsed.Nodes[0].IPv4 != "" || parsed.Nodes[0].Addr(false) != "" || parsed.Nodes[0].Addr(true) != "[2001:db8::5]:18888" {
+		t.Fatalf("unexpected v6-only sanitized node: %+v", parsed.Nodes[0])
+	}
+	if parsed.Nodes[1].Addr(false) != "198.51.100.10:18888" {
+		t.Fatalf("unexpected v4 sanitized node: %+v", parsed.Nodes[1])
+	}
+
+	// 2) Stop() cancels an in-flight slow lookup promptly.
+	slow := &slowCancelResolver{started: make(chan struct{})}
+	priv, _ := ethcrypto.GenerateKey()
+	treeURL := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&priv.PublicKey)) + "@slow.test"
+	c := NewClient([]string{treeURL}, false, nil)
+	c.resolver = slow
+	c.syncDelay = time.Millisecond
+	c.Start()
+	select {
+	case <-slow.started:
+	case <-time.After(time.Second):
+		t.Fatal("slow resolver never started")
+	}
+	stopDone := make(chan struct{})
+	go func() {
+		c.Stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("dns.Client.Stop() hung on in-flight LookupTXT")
+	}
+
+	// 3) Multi-TXT tolerance, unnormalized cycle dedup, and seq rollback rejection.
+	ep := &corepb.Endpoint{Address: []byte("198.51.100.42"), Port: 18888, NodeId: make([]byte, 64)}
+	nodesRec := makeNodesRecord(t, ep)
+	nodesHash := EntryHash(nodesRec)
+	emptyBranch := BranchPrefix
+	emptyHash := EntryHash(emptyBranch)
+
+	pubB32 := b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&priv.PublicKey))
+	lowerURL := LinkPrefix + strings.ToLower(pubB32) + "@EXAMPLE.TEST."
+	lRootBranch := BranchPrefix + EntryHash(lowerURL)
+	lRootHash := EntryHash(lRootBranch)
+
+	rootSeq10 := makeSignedRootRecord(t, priv, nodesHash, lRootHash, 10)
+	rootSeq9 := makeSignedRootRecord(t, priv, nodesHash, emptyHash, 9)
+
+	var lookups atomic.Int32
+	resMap := mockTXTResolver{
+		"example.test":                      {"tree-root-v1:bogus", rootSeq10},
+		nodesHash + ".example.test":         {"nodes:invalid", nodesRec},
+		lRootHash + ".example.test":         {lRootBranch},
+		EntryHash(lowerURL) + ".example.test": {lowerURL},
+		"EXAMPLE.TEST.":                     {rootSeq10},
+	}
+	res := countingTXTResolver{inner: resMap, calls: &lookups}
+
+	c2 := NewClient([]string{LinkPrefix + pubB32 + "@example.test"}, false, nil)
+	c2.resolver = res
+	got, err := c2.SyncTree(context.Background(), LinkPrefix+pubB32+"@example.test")
+	if err != nil {
+		t.Fatalf("SyncTree with multi-TXT + unnormalized cycle failed: %v", err)
+	}
+	if len(got) != 1 || got[0].Addr(false) != "198.51.100.42:18888" {
+		t.Fatalf("unexpected nodes: %+v", got)
+	}
+
+	// Rollback (seq 9 < seq 10) must be rejected.
+	resMap["example.test"] = []string{rootSeq9}
+	if _, err := c2.SyncTree(context.Background(), LinkPrefix+pubB32+"@example.test"); err == nil {
+		t.Fatal("expected SyncTree to reject RootEntry seq rollback")
+	}
+}
+
+type countingTXTResolver struct {
+	inner TXTResolver
+	calls *atomic.Int32
+}
+
+func (c countingTXTResolver) LookupTXT(ctx context.Context, name string) ([]string, error) {
+	c.calls.Add(1)
+	return c.inner.LookupTXT(ctx, name)
 }

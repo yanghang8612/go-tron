@@ -6,6 +6,12 @@ import (
 	"io"
 )
 
+// varint32Size returns the encoded byte length of v as an unsigned varint.
+func varint32Size(v uint32) int {
+	var buf [5]byte
+	return binary.PutUvarint(buf[:], uint64(v))
+}
+
 // WriteVarint32 writes v as a protobuf-style varint (1-5 bytes, LSB first).
 func WriteVarint32(w io.Writer, v uint32) error {
 	var buf [5]byte
@@ -23,18 +29,23 @@ func ReadVarint32(r io.Reader) (uint32, error) {
 
 // readVarint32Into is ReadVarint32 with a caller-owned one-byte scratch.
 func readVarint32Into(r io.Reader, b []byte) (uint32, error) {
+	n, _, err := readVarint32WithLen(r, b)
+	return n, err
+}
+
+func readVarint32WithLen(r io.Reader, b []byte) (uint32, int, error) {
 	var result uint64
 	for i := 0; i < 5; i++ {
 		if _, err := io.ReadFull(r, b[:1]); err != nil {
-			return 0, err
+			return 0, i, err
 		}
 		result |= uint64(b[0]&0x7F) << (7 * i)
 		if b[0]&0x80 == 0 {
 			if result > 0xFFFFFFFF {
-				return 0, fmt.Errorf("varint32 overflow")
+				return 0, i + 1, fmt.Errorf("varint32 overflow")
 			}
-			return uint32(result), nil
+			return uint32(result), i + 1, nil
 		}
 	}
-	return 0, fmt.Errorf("varint32 too long (>5 bytes)")
+	return 0, 5, fmt.Errorf("varint32 too long (>5 bytes)")
 }

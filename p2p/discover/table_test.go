@@ -180,4 +180,35 @@ func TestTableSaveAndLoadRoundTrip(t *testing.T) {
 	if count != 2 || reloaded.Len() != 2 {
 		t.Fatalf("Load returned (%d, len=%d), want (2, 2)", count, reloaded.Len())
 	}
+
+	// Verify dual-stack IPv6 preservation on Save/Load and separate buckets for LogDist 511 vs 512.
+	ds := &Node{ID: randID(), IP: net.IPv4(198, 51, 100, 11), IPv6: net.ParseIP("2001:db8::77"), Port: 18890}
+	table.Add(ds)
+	if err := table.Save(path); err != nil {
+		t.Fatalf("Save dual-stack: %v", err)
+	}
+	reloaded2 := NewTable(localID)
+	if _, err := reloaded2.Load(path); err != nil {
+		t.Fatalf("Load dual-stack: %v", err)
+	}
+	var foundDS *Node
+	for _, e := range reloaded2.Entries() {
+		if bytes.Equal(e.ID, ds.ID) {
+			foundDS = e
+			break
+		}
+	}
+	if foundDS == nil || foundDS.IPv6 == nil || !foundDS.IPv6.Equal(ds.IPv6) {
+		t.Fatalf("dual-stack IPv6 not preserved across Save/Load: %+v", foundDS)
+	}
+
+	id511 := make([]byte, NodeIDLen)
+	id511[0] = 0x40 // LogDist == 511 -> bucket 510
+	id512 := make([]byte, NodeIDLen)
+	id512[0] = 0x80 // LogDist == 512 -> bucket 511
+	if bucketIndex(make([]byte, NodeIDLen), id511) != 510 || bucketIndex(make([]byte, NodeIDLen), id512) != 511 {
+		t.Fatalf("bucketIndex mismatch: d511=%d d512=%d",
+			bucketIndex(make([]byte, NodeIDLen), id511),
+			bucketIndex(make([]byte, NodeIDLen), id512))
+	}
 }

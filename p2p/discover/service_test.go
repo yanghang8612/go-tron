@@ -2,6 +2,7 @@ package discover
 
 import (
 	"bytes"
+	"fmt"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -388,5 +389,102 @@ func TestPongRecordsRTT(t *testing.T) {
 	}
 	if entries[0].RTT < 15*time.Millisecond {
 		t.Fatalf("recorded RTT = %v, want >= 15ms", entries[0].RTT)
+	}
+}
+
+func TestDiscoverHardeningSecurityAndLifecycle(t *testing.T) {
+	localID := bytes.Repeat([]byte{0x01}, NodeIDLen)
+	peerID := bytes.Repeat([]byte{0x02}, NodeIDLen)
+	svc, err := NewService("127.0.0.1:0", localID, 11111, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Start()
+	defer func() {
+		// Verify double Stop() is idempotent and does not panic.
+		svc.Stop()
+		svc.Stop()
+	}()
+
+	// 1) Unbonded MsgFindNode is dropped (no UDP reflection amplification).
+	attackerConn, err := NewConn("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer attackerConn.Close()
+	attackerUDP := attackerConn.conn.LocalAddr().(*net.UDPAddr)
+
+	svc.table.Add(&Node{ID: bytes.Repeat([]byte{0x33}, NodeIDLen), IP: net.IPv4(198, 51, 100, 1), Port: 18888})
+	findPkt, _ := EncodeMessage(MsgFindNode, &discoverpb.FindNeighbours{
+		From:     &discoverpb.Endpoint{NodeId: peerID, Address: []byte("127.0.0.1"), Port: int32(attackerUDP.Port)},
+		TargetId: localID,
+	})
+	svc.handlePacket(findPkt, attackerUDP)
+
+	buf := make([]byte, maxUDPPacket)
+	_ = attackerConn.conn.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+	if n, _, err := attackerConn.ReadFrom(buf); err == nil {
+		t.Fatalf("expected unbonded FindNode to be dropped, got %d bytes", n)
+	}
+
+	// 2) Ping only bonds via Pong (does not poison table on bare Ping).
+	pingPkt, _ := EncodeMessage(MsgPing, &discoverpb.PingMessage{
+		From:    &discoverpb.Endpoint{NodeId: peerID, Address: []byte("127.0.0.1"), Port: int32(attackerUDP.Port)},
+		Version: 11111,
+	})
+	svc.handlePacket(pingPkt, attackerUDP)
+	if svc.table.Len() != 1 {
+		t.Fatalf("unbonded MsgPing should not insert into table directly, got len=%d", svc.table.Len())
+	}
+
+	// Complete reverse Pong -> sender becomes bonded and is inserted, and FindNode now succeeds.
+	pongPkt, _ := EncodeMessage(MsgPong, &discoverpb.PongMessage{
+		From: &discoverpb.Endpoint{NodeId: peerID, Address: []byte("127.0.0.1"), Port: int32(attackerUDP.Port)},
+		Echo: 11111,
+	})
+	svc.handlePacket(pongPkt, attackerUDP)
+	if svc.table.Len() != 2 {
+		t.Fatalf("expected bonded peer added after Pong, got len=%d", svc.table.Len())
+	}
+	svc.handlePacket(findPkt, attackerUDP)
+	_ = attackerConn.conn.SetReadDeadline(time.Now().Add(time.Second))
+	foundNeighbours := false
+	for i := 0; i < 4; i++ {
+		n, _, err := attackerConn.ReadFrom(buf)
+		if err != nil {
+			break
+		}
+		if typ, _, err := DecodeMessage(buf[:n]); err == nil && typ == MsgNeighbours {
+			foundNeighbours = true
+			break
+		}
+	}
+	if !foundNeighbours {
+		t.Fatal("expected MsgNeighbours after Peer completed Ping/Pong bond")
+	}
+
+	// 3) AddBootstrap deduplicates and caps seeds at maxBootstrapSeeds.
+	var addrs []string
+	for i := 0; i < maxBootstrapSeeds+50; i++ {
+		addrs = append(addrs, fmt.Sprintf("127.0.0.1:%d", 30000+i))
+		addrs = append(addrs, fmt.Sprintf("127.0.0.1:%d", 30000+i)) // duplicate
+	}
+	svc.AddBootstrap(addrs)
+	svc.seedsMu.Lock()
+	seedCount := len(svc.seeds)
+	svc.seedsMu.Unlock()
+	if seedCount > maxBootstrapSeeds {
+		t.Fatalf("seedCount = %d, want <= %d", seedCount, maxBootstrapSeeds)
+	}
+
+	// 4) EndpointToNode with 0.0.0.0 + valid IPv6 prefers IPv6 instead of leaving n.IP=0.0.0.0.
+	n := EndpointToNode(&discoverpb.Endpoint{
+		NodeId:      peerID,
+		Address:     []byte("0.0.0.0"),
+		AddressIpv6: []byte("2001:db8::42"),
+		Port:        18888,
+	})
+	if n == nil || n.IP == nil || n.IP.IsUnspecified() || !n.IP.Equal(net.ParseIP("2001:db8::42")) {
+		t.Fatalf("0.0.0.0 + IPv6 EndpointToNode failed: %+v", n)
 	}
 }
