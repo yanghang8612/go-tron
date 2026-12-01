@@ -2,6 +2,7 @@ package net
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	stdnet "net"
 	"testing"
@@ -661,7 +662,12 @@ func TestPeerStatusCheckTimeouts(t *testing.T) {
 	defer c6.Close()
 
 	tx := types.NewTransactionFromPB(&corepb.Transaction{
-		RawData: &corepb.TransactionRaw{Timestamp: 55},
+		RawData: &corepb.TransactionRaw{
+			Timestamp: 55,
+			Contract: []*corepb.Transaction_Contract{
+				{Type: corepb.Transaction_Contract_TransferContract},
+			},
+		},
 	})
 	psAnswered := &peerState{peer: pAnswered, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
 	psTimedOut := &peerState{peer: pTimedOut, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
@@ -718,5 +724,342 @@ func TestSyncCandidatesPrefersLowerLatencyOnEqualHead(t *testing.T) {
 	}
 	if cands[0] != pFast || cands[1] != pSlow {
 		t.Fatalf("SyncCandidates order = [%s, %s], want [fast-peer, slow-peer]", cands[0].ID(), cands[1].ID())
+	}
+}
+
+func makeSignedTransferTx(timestamp int64) *types.Transaction {
+	return types.NewTransactionFromPB(&corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Timestamp: timestamp,
+			Contract: []*corepb.Transaction_Contract{
+				{Type: corepb.Transaction_Contract_TransferContract},
+			},
+		},
+		Signature: [][]byte{make([]byte, 65)},
+	})
+}
+
+func TestUnsolicitedAdvBlockAndTrxsRejected(t *testing.T) {
+	bc := makeTestChain(t)
+	knownBlock := stubBlock(1, bc.CurrentBlock().Hash())
+	if err := bc.InsertBlockWithoutVerify(knownBlock); err != nil {
+		t.Fatalf("insert known block: %v", err)
+	}
+
+	bs := NewBroadcastService(nil)
+	h := NewTronHandler(bc, txpool.New(), bs)
+
+	newTrackedPeer := func(id string) (*p2p.Peer, stdnet.Conn, *peerState) {
+		c1, c2 := stdnet.Pipe()
+		p := p2p.NewPeer(c1, id, false, h)
+		p.Start()
+		ps := &peerState{peer: p, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+		h.mu.Lock()
+		h.peers[p.ID()] = ps
+		h.mu.Unlock()
+		return p, c2, ps
+	}
+
+	// 1) Unsolicited unknown MsgBlock triggers ReasonCode_BAD_PROTOCOL disconnect.
+	pBlk, cBlk, _ := newTrackedPeer("unsolicited-block")
+	defer pBlk.Stop()
+	defer cBlk.Close()
+	unknownBlock := stubBlock(2, knownBlock.Hash())
+	unknownBytes, _ := proto.Marshal(unknownBlock.Proto())
+	h.handleBlock(pBlk, unknownBytes)
+
+	code, payload, ok := readAppFrameFromPipe(t, cBlk)
+	if !ok || code != p2p.MsgDisconnect {
+		t.Fatalf("unsolicited unknown block: expected MsgDisconnect, ok=%v code=%#x", ok, code)
+	}
+	var dm corepb.DisconnectMessage
+	if err := proto.Unmarshal(payload, &dm); err != nil || dm.Reason != corepb.ReasonCode_BAD_PROTOCOL {
+		t.Fatalf("unsolicited unknown block reason = %v err = %v, want BAD_PROTOCOL", dm.Reason, err)
+	}
+
+	// 2) Already-known block without request is silently dropped (no disconnect).
+	pKnown, cKnown, _ := newTrackedPeer("known-late-block")
+	defer pKnown.Stop()
+	defer cKnown.Close()
+	knownBytes, _ := proto.Marshal(knownBlock.Proto())
+	h.handleBlock(pKnown, knownBytes)
+	if _, _, ok := readAppFrameFromPipe(t, cKnown); ok {
+		t.Fatal("expected already-known unsolicited block to drop silently without disconnect")
+	}
+
+	// 3) Unsolicited MsgTrxs triggers BAD_PROTOCOL disconnect.
+	pTrx, cTrx, _ := newTrackedPeer("unsolicited-trxs")
+	defer pTrx.Stop()
+	defer cTrx.Close()
+	tx := makeSignedTransferTx(101)
+	trxsBytes, _ := proto.Marshal(&corepb.Transactions{Transactions: []*corepb.Transaction{tx.Proto()}})
+	h.handleTrxs(pTrx, trxsBytes)
+
+	code2, payload2, ok2 := readAppFrameFromPipe(t, cTrx)
+	if !ok2 || code2 != p2p.MsgDisconnect {
+		t.Fatalf("unsolicited trxs: expected MsgDisconnect, ok=%v code=%#x", ok2, code2)
+	}
+	var dm2 corepb.DisconnectMessage
+	if err := proto.Unmarshal(payload2, &dm2); err != nil || dm2.Reason != corepb.ReasonCode_BAD_PROTOCOL {
+		t.Fatalf("unsolicited trxs reason = %v err = %v, want BAD_PROTOCOL", dm2.Reason, err)
+	}
+
+	// 4) Contractless MsgTrxs (even if requested) triggers BAD_PROTOCOL disconnect.
+	pEmpty, cEmpty, psEmpty := newTrackedPeer("empty-contract-tx")
+	defer pEmpty.Stop()
+	defer cEmpty.Close()
+	badTx := types.NewTransactionFromPB(&corepb.Transaction{
+		RawData: &corepb.TransactionRaw{Timestamp: 202},
+	})
+	psEmpty.recordAdvRequest(badTx.Hash(), time.Now())
+	badBytes, _ := proto.Marshal(&corepb.Transactions{Transactions: []*corepb.Transaction{badTx.Proto()}})
+	h.handleTrxs(pEmpty, badBytes)
+
+	code3, payload3, ok3 := readAppFrameFromPipe(t, cEmpty)
+	if !ok3 || code3 != p2p.MsgDisconnect {
+		t.Fatalf("contractless trxs: expected MsgDisconnect, ok=%v code=%#x", ok3, code3)
+	}
+	var dm3 corepb.DisconnectMessage
+	if err := proto.Unmarshal(payload3, &dm3); err != nil || dm3.Reason != corepb.ReasonCode_BAD_PROTOCOL {
+		t.Fatalf("contractless trxs reason = %v err = %v, want BAD_PROTOCOL", dm3.Reason, err)
+	}
+
+	// 5) advInvReceive recorded in handleInventory suppresses BroadcastService echo.
+	cAdv1, cAdv2 := stdnet.Pipe()
+	pAdv := p2p.NewPeer(cAdv1, "adv-echo-check", false, h)
+	pAdv.Start()
+	defer pAdv.Stop()
+	defer cAdv2.Close()
+	go func() {
+		for {
+			if _, _, ok := readAppFrameFromPipe(t, cAdv2); !ok {
+				return
+			}
+		}
+	}()
+	psAdv := &peerState{peer: pAdv, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+	h.mu.Lock()
+	h.peers[pAdv.ID()] = psAdv
+	h.mu.Unlock()
+	b3 := stubBlock(3, unknownBlock.Hash())
+	b3Hash := b3.Hash()
+	invPayload, _ := proto.Marshal(&corepb.Inventory{
+		Type: corepb.Inventory_BLOCK,
+		Ids:  [][]byte{b3Hash[:]},
+	})
+	h.handleInventory(pAdv, psAdv, invPayload)
+	if !h.shouldSkipBroadcast(pAdv, corepb.Inventory_BLOCK, b3Hash) {
+		t.Fatal("expected advInvReceive to trigger BroadcastService echo suppression")
+	}
+}
+
+func TestAsyncTxWorkerPoolAndBackpressure(t *testing.T) {
+	bc := makeTestChain(t)
+	pool := txpool.New()
+	h := NewTronHandler(bc, pool, nil)
+	h.txQueueCapOverride = 4
+	h.txBusyThresholdOverride = 2
+	h.StartTxWorkers()
+	defer h.Stop()
+
+	c1, c2 := stdnet.Pipe()
+	peer := p2p.NewPeer(c1, "async-tx-peer", false, h)
+	peer.Start()
+	defer peer.Stop()
+	defer c2.Close()
+
+	ps := &peerState{peer: peer, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+	h.mu.Lock()
+	h.peers[peer.ID()] = ps
+	h.mu.Unlock()
+
+	tx := makeSignedTransferTx(303)
+	ps.recordAdvRequest(tx.Hash(), time.Now())
+	trxsBytes, _ := proto.Marshal(&corepb.Transactions{Transactions: []*corepb.Transaction{tx.Proto()}})
+	h.handleTrxs(peer, trxsBytes)
+
+	if !waitUntil(time.Second, func() bool { return pool.Get(tx.Hash()) != nil }) {
+		t.Fatal("expected async TX worker pool to validate and add requested tx to pool")
+	}
+
+	// Simulate busy txWorkCh by injecting buffered items past txBusyThresholdOverride,
+	// wait: test check on another tx INV is dropped when queue >= threshold while BLOCK INV proceeds.
+	blockedH := NewTronHandler(bc, txpool.New(), nil)
+	blockedH.txWorkCh = make(chan txWorkItem, 4)
+	blockedH.txBusyThresholdOverride = 2
+	blockedH.txWorkersActive.Store(true)
+	blockedH.txWorkCh <- txWorkItem{peer: peer, tx: tx}
+	blockedH.txWorkCh <- txWorkItem{peer: peer, tx: tx}
+	if !blockedH.isTxQueueBusy() {
+		t.Fatal("expected isTxQueueBusy() to return true at threshold")
+	}
+
+	c3, c4 := stdnet.Pipe()
+	pBusy := p2p.NewPeer(c3, "busy-inv-peer", false, blockedH)
+	pBusy.Start()
+	defer pBusy.Stop()
+	defer c4.Close()
+	psBusy := &peerState{peer: pBusy, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+
+	tx2 := makeSignedTransferTx(404)
+	tx2Hash := tx2.Hash()
+	txInv, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_TRX, Ids: [][]byte{tx2Hash[:]}})
+	blockedH.handleInventory(pBusy, psBusy, txInv)
+	if _, _, ok := readAppFrameFromPipe(t, c4); ok {
+		t.Fatal("expected Inventory_TRX fetch to be dropped under tx worker queue backpressure")
+	}
+	if !psBusy.hasAdvReceived(corepb.Inventory_TRX, tx2Hash) {
+		t.Fatal("expected dropped Inventory_TRX to still record advInvReceive")
+	}
+
+	bHash := tcommon.HexToHash("0x0000000000000001abcdef0123456789abcdef0123456789abcdef01234567")
+	blkInv, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{bHash[:]}})
+	blockedH.handleInventory(pBusy, psBusy, blkInv)
+	code, _, ok := readAppFrameFromPipe(t, c4)
+	if !ok || code != p2p.MsgFetchInvData {
+		t.Fatalf("expected Inventory_BLOCK fetch to remain unthrottled under TX backpressure, ok=%v code=%#x", ok, code)
+	}
+}
+
+func TestHedgedNextBlockFetchReissuesToFasterAlternatePeer(t *testing.T) {
+	bc := makeTestChain(t) // head = #0, so next block = #1
+	h := NewTronHandler(bc, txpool.New(), nil)
+	h.fetchBlockTimeout = 40 * time.Millisecond
+	h.fetchBlockCheckInterval = 15 * time.Millisecond
+	h.StartStatusCheck()
+	defer h.Stop()
+
+	c1, c2 := stdnet.Pipe()
+	pSlow := p2p.NewPeer(c1, "hedge-slow", false, h)
+	pSlow.Start()
+	defer pSlow.Stop()
+	defer c2.Close()
+
+	c3, c4 := stdnet.Pipe()
+	pFast := p2p.NewPeer(c3, "hedge-fast", false, h)
+	pFast.Start()
+	defer pFast.Stop()
+	defer c4.Close()
+
+	psSlow := &peerState{peer: pSlow, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+	psFast := &peerState{peer: pFast, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+	psSlow.recordBlockFetchLatency(250 * time.Millisecond)
+	psFast.recordBlockFetchLatency(15 * time.Millisecond)
+
+	h.mu.Lock()
+	h.peers[pSlow.ID()] = psSlow
+	h.peers[pFast.ID()] = psFast
+	h.mu.Unlock()
+
+	var nextID [32]byte
+	binary.BigEndian.PutUint64(nextID[:8], 1)
+	nextHash := tcommon.BytesToHash(nextID[:])
+	invPayload, _ := proto.Marshal(&corepb.Inventory{
+		Type: corepb.Inventory_BLOCK,
+		Ids:  [][]byte{nextID[:]},
+	})
+
+	// Both peers announce block #1: slow peer gets initial fetch, fast peer is recorded in advRecv.
+	h.handleInventory(pSlow, psSlow, invPayload)
+	code1, _, ok1 := readAppFrameFromPipe(t, c2)
+	if !ok1 || code1 != p2p.MsgFetchInvData {
+		t.Fatalf("expected initial MsgFetchInvData to pSlow, ok=%v code=%#x", ok1, code1)
+	}
+	h.handleInventory(pFast, psFast, invPayload)
+
+	// Wait for hedgeLoop to detect pSlow stall and hedge-fetch from pFast.
+	code2, payload2, ok2 := readAppFrameFromPipe(t, c4)
+	if !ok2 || code2 != p2p.MsgFetchInvData {
+		t.Fatalf("expected hedged MsgFetchInvData to pFast, ok=%v code=%#x", ok2, code2)
+	}
+	var fetch corepb.Inventory
+	if err := proto.Unmarshal(payload2, &fetch); err != nil || len(fetch.Ids) != 1 || tcommon.BytesToHash(fetch.Ids[0]) != nextHash {
+		t.Fatalf("hedged fetch payload mismatch: ids=%d err=%v", len(fetch.Ids), err)
+	}
+	if !psFast.hasAdvRequest(nextHash) {
+		t.Fatal("expected hedged fetch to record advRequested on pFast")
+	}
+}
+
+func TestBlockStallEvictsStaleNonTrustedPeers(t *testing.T) {
+	bc := makeTestChain(t)
+	h := NewTronHandler(bc, nil, nil)
+	srv := p2p.NewServer(p2p.ServerConfig{
+		ListenAddr:           "127.0.0.1:0",
+		MaxPeers:             5,
+		MinActiveConnections: 2,
+		ActiveNodes:          []string{"trusted-out:18888"},
+	}, nil)
+	h.SetServer(srv)
+	h.blockStallThreshold = 50 * time.Millisecond
+	h.stallEvictInterval = 10 * time.Millisecond
+
+	makePeer := func(id string, inbound bool) (*p2p.Peer, stdnet.Conn) {
+		c1, c2 := stdnet.Pipe()
+		p := p2p.NewPeer(c1, id, inbound, h)
+		p.Start()
+		return p, c2
+	}
+
+	// Create stale peers first, then pause briefly so their LastSeen is strictly older.
+	pStaleOut, cStaleOut := makePeer("stale-out:1", false)
+	defer pStaleOut.Stop()
+	defer cStaleOut.Close()
+	pStaleIn, cStaleIn := makePeer("stale-in:1", true)
+	defer pStaleIn.Stop()
+	defer cStaleIn.Close()
+
+	time.Sleep(15 * time.Millisecond)
+
+	pTrustOut, cTrustOut := makePeer("trusted-out:18888", false)
+	defer pTrustOut.Stop()
+	defer cTrustOut.Close()
+	pFreshOut, cFreshOut := makePeer("fresh-out:2", false)
+	defer pFreshOut.Stop()
+	defer cFreshOut.Close()
+	pFreshIn, cFreshIn := makePeer("fresh-in:2", true)
+	defer pFreshIn.Stop()
+	defer cFreshIn.Close()
+
+	h.mu.Lock()
+	for _, p := range []*p2p.Peer{pStaleOut, pStaleIn, pTrustOut, pFreshOut, pFreshIn} {
+		h.peers[p.ID()] = &peerState{peer: p, connState: peerStateHandshaked}
+	}
+	h.mu.Unlock()
+
+	t0 := time.Now()
+	h.checkBlockStall(t0) // captures initial head=0 timestamp
+	h.checkBlockStall(t0.Add(80 * time.Millisecond))
+
+	// With MaxPeers=5, retention=4, total=5 => evict 1 stale inbound + 1 stale outbound.
+	for _, item := range []struct {
+		name string
+		conn stdnet.Conn
+	}{
+		{"stale-out", cStaleOut},
+		{"stale-in", cStaleIn},
+	} {
+		code, payload, ok := readAppFrameFromPipe(t, item.conn)
+		if !ok || code != p2p.MsgDisconnect {
+			t.Fatalf("%s: expected MsgDisconnect on block stall, ok=%v code=%#x", item.name, ok, code)
+		}
+		var dm corepb.DisconnectMessage
+		if err := proto.Unmarshal(payload, &dm); err != nil || dm.Reason != corepb.ReasonCode_BAD_PROTOCOL {
+			t.Fatalf("%s: disconnect reason = %v err = %v, want BAD_PROTOCOL", item.name, dm.Reason, err)
+		}
+	}
+
+	// Trusted and fresh peers must stay connected.
+	for _, item := range []struct {
+		name string
+		conn stdnet.Conn
+	}{
+		{"trusted-out", cTrustOut},
+		{"fresh-out", cFreshOut},
+		{"fresh-in", cFreshIn},
+	} {
+		if _, _, ok := readAppFrameFromPipe(t, item.conn); ok {
+			t.Fatalf("%s: expected trusted/fresh peer not to be evicted", item.name)
+		}
 	}
 }

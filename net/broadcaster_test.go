@@ -1,6 +1,7 @@
 package net
 
 import (
+	"bytes"
 	"net"
 	"sync"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/p2p"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	"google.golang.org/protobuf/proto"
 )
 
 type testCollector struct {
@@ -325,5 +327,66 @@ func TestBroadcastServiceFlushInvokesOnSpread(t *testing.T) {
 	defer mu.Unlock()
 	if gotType != corepb.Inventory_BLOCK || len(gotHashes) != 1 || gotHashes[0] != block.Hash() {
 		t.Fatalf("onSpread got type=%v hashes=%v, want BLOCK [%s]", gotType, gotHashes, block.Hash().Hex())
+	}
+}
+
+func TestBroadcastServiceShouldSkipSuppressesEcho(t *testing.T) {
+	b1, b2 := net.Pipe()
+	c1, c2 := net.Pipe()
+	defer b2.Close()
+	defer c2.Close()
+
+	peerB := p2p.NewPeer(b1, "skip:b", false, &testCollector{})
+	peerC := p2p.NewPeer(c1, "send:c", false, &testCollector{})
+	peerB.Start()
+	peerC.Start()
+	defer peerB.Stop()
+	defer peerC.Stop()
+
+	bs := NewBroadcastService(func() []*p2p.Peer { return []*p2p.Peer{peerB, peerC} })
+	block := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 11, Timestamp: 11000},
+		},
+	})
+	targetHash := block.Hash()
+	bs.SetShouldSkipFunc(func(p *p2p.Peer, invType corepb.Inventory_InventoryType, hash tcommon.Hash) bool {
+		return p == peerB && invType == corepb.Inventory_BLOCK && hash == targetHash
+	})
+
+	chB := make(chan struct{}, 1)
+	go func() {
+		_ = b2.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+		if _, err := p2p.ReadFrameBody(b2); err == nil {
+			chB <- struct{}{}
+		}
+	}()
+	chC := make(chan []byte, 1)
+	go func() {
+		_ = c2.SetReadDeadline(time.Now().Add(time.Second))
+		if body, err := p2p.ReadFrameBody(c2); err == nil {
+			if _, payload, err := p2p.UnwrapPostHandshake(body); err == nil {
+				chC <- payload
+			}
+		}
+	}()
+
+	bs.BroadcastBlock(block)
+	bs.flush()
+
+	select {
+	case <-chB:
+		t.Fatal("expected shouldSkip to suppress MsgInventory echo to peerB")
+	case <-time.After(180 * time.Millisecond):
+	}
+
+	select {
+	case payload := <-chC:
+		var inv corepb.Inventory
+		if err := proto.Unmarshal(payload, &inv); err != nil || len(inv.Ids) != 1 || !bytes.Equal(inv.Ids[0], targetHash[:]) {
+			t.Fatalf("peerC received unexpected ids=%d err=%v", len(inv.Ids), err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected peerC to receive MsgInventory")
 	}
 }
