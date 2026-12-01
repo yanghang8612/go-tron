@@ -290,3 +290,18 @@ validated against a live local `java-tron` `FullNode.jar` private chain
 - **Verification suite**: `go vet ./...`, `go test -tags=integration -c -o /dev/null ./p2p`,
   `go test -race ./p2p/... ./net/... -count=1`, `go test ./core -run "Test.*Witness" -count=1`,
   `go test ./cmd/gtron/... -count=1`, and `make gtron-pure` all pass after final code changes.
+
+## ✅ Phase 4 Adv Anti-Flood, Async TX Workers, Hedged Fetch, Stall Recovery & Sapling Build Gate (2026-12-01)
+
+- **Transport read timeout & resilience accessors**:
+  - `p2p/peer.go`: enforced per-frame `defaultReadTimeout = 60s` socket read deadline in `readLoop()` (`SetReadTimeout` overrideable for tests, matching Netty `ReadTimeoutHandler(60s)`), and added `LastSeen() time.Time`.
+  - `p2p/server.go`: added `MaxPeers()`, `MinActiveConnections()`, and `IsTrustedPeer(*Peer)` accessors for app-layer resilience eviction checks.
+- **Adv anti-flood, echo suppression, async TX worker pool, hedged block fetch & stall isolation recovery**:
+  - `net/handler.go`, `net/broadcaster.go`:
+    - Per-peer two-generation bounded `advInvReceive` tracking + `BroadcastService.SetShouldSkipFunc` (`shouldSkipBroadcast`) so peers that already advertised/sent an item never receive duplicate `MsgInventory` echoes.
+    - Enforced `advInvRequest` membership on inbound `MsgBlock`, `MsgTx`, and `MsgTrxs` (disconnecting unsolicited/contractless floods with `ReasonCode_BAD_PROTOCOL` while silently dropping duplicate already-known blocks), plus non-blocking bounded async TX validation pool (`StartTxWorkers`, 50k cap, 40k `Inventory_TRX` backpressure threshold matching `TransactionsMsgHandler.isBusy`).
+    - Next-block hedged fetch (`hedgeLoop` / `checkHedgedBlockFetch` triggered cleanly only while `head+1` fetch is in flight, `200ms` timeout / `50ms` check interval) picking the lowest `blockFetchLatencyMs` alternate peer from `advInvReceive`, mirroring `FetchBlockService`.
+    - Block-stall isolation recovery (`checkBlockStall`: 60s stall threshold, 30s eviction interval, 80% `MaxPeers` retention threshold) evicting oldest non-trusted outbound/excess inbound peers with `ReasonCode_BAD_PROTOCOL`, mirroring `ResilienceService.disconnectIsolated2`.
+- **Verification suite & production build gate**:
+  - `go vet ./...`, `go test -tags=integration -c -o /dev/null ./p2p`, `go test -race ./p2p/... ./net/... -count=1` (including `TestPeerReadTimeoutClosesIdleConn`, `TestBroadcastServiceShouldSkipSuppressesEcho`, `TestUnsolicitedAdvBlockAndTrxsRejected`, `TestAsyncTxWorkerPoolAndBackpressure`, `TestHedgedNextBlockFetchReissuesToFasterAlternatePeer`, `TestBlockStallEvictsStaleNonTrustedPeers`, and `TestTwoNodeSync`), `go test ./cmd/gtron/... -count=1`, and `make gtron` (`CGO_ENABLED=1 go build -tags='sapling'`) all pass after final code changes.
+  - Note: `scripts/system_test.sh` was skipped directly due to hardcoded `SR_HTTP=18090` conflicting with an unrelated local `FullNode.jar` process; 2-node sync coverage ran via `go test -race ./net -run TestTwoNodeSync`.
