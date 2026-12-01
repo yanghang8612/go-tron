@@ -2262,6 +2262,16 @@ type syncSignatureLookahead struct {
 	prewarmStarted time.Time
 }
 
+func (ss *SyncService) syncBlockProtoValidator() syncdl.BufferedBlockValidator {
+	if ss == nil || !isProtoFilterEnabled(ss.chain) {
+		return nil
+	}
+	chain := ss.chain
+	return func(raw []byte, block *types.Block) error {
+		return checkProtoFilterBlock(chain, raw, block.Proto())
+	}
+}
+
 func (ss *SyncService) startSignatureLookahead(previous *core.SignaturePrewarmRun) *syncSignatureLookahead {
 	if ss == nil || ss.chain == nil || ss.stopping.Load() {
 		return nil
@@ -2284,7 +2294,7 @@ func (ss *SyncService) startSignatureLookahead(previous *core.SignaturePrewarmRu
 		ahead.selected = true
 		signatureLookaheadBatchesCounter.Inc(1)
 		started := time.Now()
-		ahead.decode = syncdl.DecodeBufferedBatch(&ahead.batch)
+		ahead.decode = syncdl.DecodeBufferedBatchWithValidator(&ahead.batch, ss.syncBlockProtoValidator())
 		signatureLookaheadDecodeNanosCounter.Inc(time.Since(started).Nanoseconds())
 		if len(ahead.batch.Blocks) == 0 {
 			return
@@ -2436,7 +2446,7 @@ drainLoop:
 			}
 		}
 		if !prewarmedAhead {
-			decode = syncdl.DecodeBufferedBatch(&batch)
+			decode = syncdl.DecodeBufferedBatchWithValidator(&batch, ss.syncBlockProtoValidator())
 			if len(batch.Blocks) > 0 {
 				prewarmStarted = time.Now()
 				prewarm = ss.chain.StartSignaturePrewarm(batch.Blocks)

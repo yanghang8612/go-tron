@@ -1212,13 +1212,23 @@ func PeekBufferedBatch(buffer map[uint64]BufferedBlock, next uint64, limit int) 
 // DecodeBlocks decodes raw buffered entries into Blocks. It uses a bounded
 // worker set because every raw body is independent until canonical insertion,
 // then rebuilds Blocks in order so it preserves the successfully decoded prefix
-// and reports the first undecodable entry. Callers can import that prefix and
-// refetch the dropped suffix.
+// BufferedBlockValidator optionally validates a raw sync block payload and its
+// decoded representation before batch acceptance and sanitization.
+type BufferedBlockValidator func(raw []byte, block *types.Block) error
+
+// DecodeBlocks decodes a local import chunk and reports the first undecodable
+// entry. Callers can import that prefix and refetch the dropped suffix.
 func (b *BufferedBatch) DecodeBlocks() (BufferedBlock, error) {
+	return b.DecodeBlocksWithValidator(nil)
+}
+
+// DecodeBlocksWithValidator behaves like DecodeBlocks and invokes validate (if
+// non-nil) on each decoded block before Sanitize().
+func (b *BufferedBatch) DecodeBlocksWithValidator(validate BufferedBlockValidator) (BufferedBlock, error) {
 	if b == nil {
 		return BufferedBlock{}, nil
 	}
-	return b.decodeBlocks(bufferedBatchDecodeWorkerCount(len(b.Buffered)))
+	return b.decodeBlocksWithValidator(bufferedBatchDecodeWorkerCount(len(b.Buffered)), validate)
 }
 
 func bufferedBatchDecodeWorkerCount(blocks int) int {
@@ -1239,6 +1249,10 @@ func bufferedBatchDecodeWorkerCount(blocks int) int {
 }
 
 func (b *BufferedBatch) decodeBlocks(workers int) (BufferedBlock, error) {
+	return b.decodeBlocksWithValidator(workers, nil)
+}
+
+func (b *BufferedBatch) decodeBlocksWithValidator(workers int, validate BufferedBlockValidator) (BufferedBlock, error) {
 	if b == nil {
 		return BufferedBlock{}, nil
 	}
@@ -1260,7 +1274,7 @@ func (b *BufferedBatch) decodeBlocks(workers int) (BufferedBlock, error) {
 	}
 	if workers <= 1 {
 		for _, buffered := range b.Buffered {
-			block, err := decodeBufferedBlock(buffered)
+			block, err := decodeBufferedBlockWithValidator(buffered, validate)
 			if err != nil {
 				return buffered, err
 			}
@@ -1280,7 +1294,7 @@ func (b *BufferedBatch) decodeBlocks(workers int) (BufferedBlock, error) {
 		go func() {
 			defer wg.Done()
 			for i := range jobs {
-				blocks[i], errs[i] = decodeBufferedBlock(b.Buffered[i])
+				blocks[i], errs[i] = decodeBufferedBlockWithValidator(b.Buffered[i], validate)
 			}
 		}()
 	}
@@ -1299,6 +1313,10 @@ func (b *BufferedBatch) decodeBlocks(workers int) (BufferedBlock, error) {
 }
 
 func decodeBufferedBlock(buffered BufferedBlock) (*types.Block, error) {
+	return decodeBufferedBlockWithValidator(buffered, nil)
+}
+
+func decodeBufferedBlockWithValidator(buffered BufferedBlock, validate BufferedBlockValidator) (*types.Block, error) {
 	// BufferedBlock owns immutable receive/staged bytes until the decoded block
 	// has finished importing. Let allocation-sensitive protobuf byte fields
 	// borrow that backing store instead of copying them into a second arena.
@@ -1311,6 +1329,12 @@ func decodeBufferedBlock(buffered BufferedBlock) (*types.Block, error) {
 	if err := ValidateBufferedBlockMetadata(buffered, block); err != nil {
 		return nil, err
 	}
+	if validate != nil {
+		if err := validate(buffered.Raw, block); err != nil {
+			return nil, err
+		}
+	}
+	block.Sanitize()
 	return block, nil
 }
 
@@ -1340,7 +1364,13 @@ func ValidateBufferedBlockMetadata(buffered BufferedBlock, block *types.Block) e
 // action. A decode error after a non-empty prefix still imports that prefix;
 // an error on the first entry asks the caller to continue the drain loop.
 func DecodeBufferedBatch(batch *BufferedBatch) BufferedBatchDecodeResult {
-	dropped, err := batch.DecodeBlocks()
+	return DecodeBufferedBatchWithValidator(batch, nil)
+}
+
+// DecodeBufferedBatchWithValidator behaves like DecodeBufferedBatch and runs
+// validate on each decoded block when non-nil.
+func DecodeBufferedBatchWithValidator(batch *BufferedBatch, validate BufferedBlockValidator) BufferedBatchDecodeResult {
+	dropped, err := batch.DecodeBlocksWithValidator(validate)
 	result := BufferedBatchDecodeResult{
 		Dropped: dropped,
 		Err:     err,

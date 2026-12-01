@@ -147,6 +147,10 @@ var (
 		Name:  "witness.key",
 		Usage: "Witness private key (hex-encoded)",
 	}
+	witnessAddressFlag = &cli.StringFlag{
+		Name:  "witness.address",
+		Usage: "Witness account address (Base58 or hex; overrides --witness.key derived address for multi-sign SRs)",
+	}
 	witnessKeysFileFlag = &cli.StringFlag{
 		Name:  "witness.keys-file",
 		Usage: "Path to a file with one hex-encoded SR private key per line (multi-SR PBFT testing)",
@@ -513,6 +517,7 @@ var app = &cli.App{
 		testnetFlag,
 		witnessFlag,
 		witnessKeyFlag,
+		witnessAddressFlag,
 		witnessKeysFileFlag,
 		devFlag,
 		devFullFeaturesFlag,
@@ -1162,8 +1167,12 @@ func gtron(ctx *cli.Context) error {
 
 	networkID := resolveNetworkID(genesis)
 
-	externalIP := cfg.ExternalIP
-	externalIPv6 := cfg.ExternalIPv6
+	externalIP := strings.TrimSpace(cfg.ExternalIP)
+	externalIPv6 := strings.TrimSpace(cfg.ExternalIPv6)
+	if err := validateExternalIPs(externalIP, externalIPv6); err != nil {
+		closeStores()
+		return err
+	}
 	isCustomOrDev := ctx.String("genesis") != "" || ctx.Bool("dev")
 	if externalIP == "" {
 		if !isCustomOrDev {
@@ -1234,8 +1243,8 @@ func gtron(ctx *cli.Context) error {
 	var bootstrapNodes []string
 	var dnsTreeURLs []string
 	switch {
-	case isCustomOrDev:
-		// private/dev chain — leave empty
+	case isCustomOrDev || cfg.FastForward:
+		// private/dev chain or isolated SR fast-forward relay — leave defaults empty
 	case ctx.Bool("testnet"):
 		bootstrapNodes = params.NileBootstrapNodes
 		dnsTreeURLs = params.NileDNSTreeURLs
@@ -1251,7 +1260,7 @@ func gtron(ctx *cli.Context) error {
 		ListenAddr:           fmt.Sprintf(":%d", cfg.P2PPort),
 		MaxPeers:             cfg.MaxPeers,
 		SeedNodes:            cfg.SeedNodes,
-		ActiveNodes:          cfg.ActiveNodes,
+		ActiveNodes:          mergeActiveNodes(cfg.ActiveNodes, cfg.FastForwardNodes),
 		PassiveNodes:         cfg.PassiveNodes,
 		TrustIPs:             cfg.TrustIPs,
 		MinActiveConnections: cfg.MinActiveConnections,
@@ -1288,6 +1297,12 @@ func gtron(ctx *cli.Context) error {
 		}
 		witnessAddr = crypto.PubkeyToAddress(&witnessKey.PublicKey)
 	}
+	if cfg.WitnessAddress != "" {
+		witnessAddr, err = parseWitnessAddress(cfg.WitnessAddress)
+		if err != nil {
+			return err
+		}
+	}
 	var relayService *tnet.RelayService
 	if cfg.FastForward || len(cfg.FastForwardNodes) > 0 {
 		relayService = tnet.NewRelayService(bc, handler, tnet.RelayConfig{
@@ -1298,6 +1313,7 @@ func gtron(ctx *cli.Context) error {
 			WitnessAddress:    witnessAddr,
 		})
 		handler.SetRelayService(relayService)
+		bc.AddMaintenanceHook(relayService.OnMaintenance)
 	}
 	broadcaster.SetPeersFunc(handler.SyncedPeers)
 	handler.StartKeepAlive()

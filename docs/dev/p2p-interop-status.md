@@ -321,3 +321,25 @@ validated against a live local `java-tron` `FullNode.jar` private chain
     - Auto-detected public IPv4 (`157.131.16.111`), synced `nile.trondisco.net` (**56 nodes**), completed **31** peer handshakes against public Nile `java-tron` nodes, and synced `#0 -> #1900` (`000000000000076cf02dbe825f3e06672be4e28a03abc17bffeb7232576c3100`) with **0** `BAD_PROTOCOL` / `BAD_MESSAGE` / `INCOMPATIBLE_CHAIN` / `PING_TIMEOUT` errors.
     - Verified Prometheus metrics (`p2p_traffic_tcp_in_bytes=502872`, `p2p_traffic_tcp_out_bytes=76019`, `p2p_traffic_udp_in_bytes=51404`, `p2p_traffic_udp_out_bytes=72625`) and clean graceful persistence (`p2p-discover-nodes.json` 7,853 bytes + `p2p-peers`).
 - **Verification suite**: `go vet ./...`, `go test -tags=integration -c -o /dev/null ./p2p ./p2p/dns`, `go test -race ./p2p/... ./net/... ./internal/metricsapi/... -count=1`, `go test ./cmd/gtron/... -count=1`, and `make gtron` (`CGO_ENABLED=1 go build -tags='sapling'`) all pass after final code changes.
+
+## ✅ Post-Audit 4-Batch Cross-Adversarial Remediation (2026-12-01)
+
+Following a 5-dimensional cross-adversarial audit of Phases 1–5 against `java-tron v4.8.2.4` and `io.github.tronprotocol:libp2p:2.2.9`, all P0/P1/P2 findings were resolved across 4 commits:
+
+- **Batch 1 (`9d9ae1990`) — P2P Transport, Discovery & DNS**:
+  - `p2p/dns/`: hardened EIP-1459 `TextFormat` root signature verification, bounded tree traversal/concurrency/retry limits, IPv6 host handling, and `Peer` cache/seed scoring.
+  - `p2p/`, `p2p/discover/`: dual-stack IPv6 dial/external IP probing, `NodeDetect` loop guards, inbound connection admission/ban/trusted-host invariants, and clean `Stop()` ordering.
+- **Batch 2 (`ce6be7ce4`) — PBFT Consensus, Epoch Scoping & Commit Sync**:
+  - `core/`, `core/rawdb/`, `internal/tronapi/`, `net/pbft_*`: hardened PBFT wire validation (`PREPREPARE`/`PREPARE`/`COMMIT`/SRL), witness epoch scoping, fork-switch reset cleanup, `PBFT_COMMIT_MSG` batch sync limits, and `allow_pbft` epoch checks.
+- **Batch 3 (`8582b040`) — Sync Resilience, Nile EOF Guards & Handler/Broadcaster Races**:
+  - `net/sync.go`, `net/sync/downloader/`: peer validation errors (`isPeerBlockValidationError`) disconnect & quarantine the sending peer without bricking `PauseGate`; background `drainWorkerLoop` + `sessionGen` fences stale commits; `BuildChainSummaryFrom` anchors at `latest_solidified_block_num`; `ShouldFinish()` / `ShouldRestartForStalledRetries()` handle inflated targets; solicited & ascending `ChainInventory` validation + `lastRemoteSyncTip` guard.
+  - `net/handler.go`, `net/broadcaster.go`: eliminated lock/race windows in `connState`/`closing` checks, `Start`/`Stop` lifecycle races, split block vs tx spread queues, O(1) bounded `advFetching`/`advRequested` structures, `recentSyncBlocks` grace window, and tx payload/queue byte budgets.
+- **Batch 4 — ProtoFilter Parity, SR↔Relay Bidirectional Closure & CLI/Ops Polish**:
+  - `core/types/block.go`, `net/proto_filter.go`, `net/handler.go`, `net/sync/downloader/buffer.go`, `net/sync.go`: pre-PQ field-3 fallback in `BlockIDFromRaw`, block/header-only `SanitizeBlockPB`/`(*Block).Sanitize()` preserving transaction unknown fields for historical blocks, `checkProtoFilterBlock`/`Tx`/`Trxs` with pre-PQ `PQAuthSig` rejection, outer canonical wire-length equality, and inner `Any` contract unpacking + unknown-field rejection across adv and sync paths.
+  - `net/relay.go`, `net/handler.go`, `node/config.go`, `cmd/gtron/`, `internal/metricsapi/node_collector.go`: closed bidirectional SR↔Relay fast-forward pushing (`FillHelloMessage`, deferred `OnRelayPeerAuthenticated`, fail-closed `WitnessPermissionAddress`, TOCTOU-free `replayCache` with expired-first eviction, `OnMaintenance` `NOT_WITNESS` revocation + `RemoveTrustedHost`, `Hello.From.NodeId` vs `RemoteNodeID()` check), added `--witness.address`, `FastForwardNodes` merge into `ActiveNodes`, external IP validation, and `NodeCollector.Stop()` before-start guard.
+- **Final Verification Suite**:
+  - `go vet ./...`
+  - `go test -tags=integration -c -o /dev/null ./p2p ./p2p/dns`
+  - `go test -race ./p2p/... ./net/... ./internal/metricsapi/... -count=1`
+  - `go test ./cmd/gtron/... ./core/types/... -count=1`
+  - `make gtron` (`CGO_ENABLED=1 go build -tags='sapling'`)

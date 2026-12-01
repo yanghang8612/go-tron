@@ -61,3 +61,32 @@ func TestClampUint64(t *testing.T) {
 		t.Fatalf("clampUint64(max) = %d", got)
 	}
 }
+
+func TestNodeCollectorStopBeforeStartAndDoubleStop(t *testing.T) {
+	collector := newNodeCollector(NodeSources{}, metrics.NewRegistry(), time.Hour)
+	done := make(chan error, 1)
+	go func() {
+		done <- collector.Stop()
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Stop before Start returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Stop before Start blocked")
+	}
+
+	if err := collector.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := collector.Start(); err != nil {
+		t.Fatalf("double Start: %v", err)
+	}
+	if err := collector.Stop(); err != nil {
+		t.Fatalf("Stop after Start: %v", err)
+	}
+	if err := collector.Stop(); err != nil {
+		t.Fatalf("double Stop: %v", err)
+	}
+}

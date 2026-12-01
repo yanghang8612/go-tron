@@ -857,6 +857,66 @@ func TestUnmarshalBlockPreservesPrePQHeaderFieldCollision(t *testing.T) {
 	if !bytes.Equal(roundTrip, raw) {
 		t.Fatal("header collision wire changed after round trip")
 	}
+
+	// BlockIDFromRaw must match UnmarshalBlock on the same pre-PQ header collision.
+	id, err := BlockIDFromRaw(raw)
+	if err != nil {
+		t.Fatalf("BlockIDFromRaw pre-PQ header collision: %v", err)
+	}
+	if id != block.ID() {
+		t.Fatalf("BlockIDFromRaw = %+v, want %+v", id, block.ID())
+	}
+}
+
+func TestBlockSanitizePreservesTxUnknownFieldsAndResetsWitnessCache(t *testing.T) {
+	blkPB := &corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:    7,
+				Timestamp: 1000,
+			},
+			WitnessSignature: make([]byte, 80),
+		},
+		Transactions: []*corepb.Transaction{
+			{
+				RawData: &corepb.TransactionRaw{Timestamp: 1000},
+			},
+		},
+	}
+	blkUnknown := protowire.AppendTag(nil, 98, protowire.VarintType)
+	blkUnknown = protowire.AppendVarint(blkUnknown, 7)
+	blkPB.ProtoReflect().SetUnknown(blkUnknown)
+	blkPB.BlockHeader.ProtoReflect().SetUnknown(blkUnknown)
+	txUnknown := protowire.AppendTag(nil, 99, protowire.VarintType)
+	txUnknown = protowire.AppendVarint(txUnknown, 11)
+	blkPB.Transactions[0].ProtoReflect().SetUnknown(txUnknown)
+
+	blk := NewBlockFromPB(blkPB)
+	// Seed cached witness recovery before Sanitize truncates oversized sig.
+	_, _ = blk.CachedRecoveredWitness(func(*Block) (common.Address, error) {
+		return common.Address{0x41}, nil
+	})
+	if !blk.Sanitize() {
+		t.Fatal("expected Sanitize to modify block")
+	}
+	if len(blk.Proto().ProtoReflect().GetUnknown()) != 0 {
+		t.Fatal("expected Block unknown fields cleared")
+	}
+	if len(blk.Proto().GetBlockHeader().ProtoReflect().GetUnknown()) != 0 {
+		t.Fatal("expected BlockHeader unknown fields cleared")
+	}
+	if got := len(blk.Proto().GetBlockHeader().GetWitnessSignature()); got != 65 {
+		t.Fatalf("WitnessSignature len = %d, want 65", got)
+	}
+	if got := blk.Proto().GetTransactions()[0].ProtoReflect().GetUnknown(); !bytes.Equal(got, txUnknown) {
+		t.Fatalf("Sanitize stripped transaction unknown fields: got %x, want %x", got, txUnknown)
+	}
+	blk.witnessMu.Lock()
+	done := blk.witnessDone
+	blk.witnessMu.Unlock()
+	if done {
+		t.Fatal("expected Sanitize to invalidate cached witness recovery after sig truncation")
+	}
 }
 
 func rawBlockWithTransaction(t *testing.T, txWire []byte, number int64, version int32) []byte {

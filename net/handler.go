@@ -2,6 +2,7 @@ package net
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"runtime"
 	"sort"
@@ -84,8 +85,9 @@ type peerState struct {
 	blockFetchAvgMs int64
 	blockFetchCount int64
 
-	witnessAddr tcommon.Address
-	isRelayPeer bool
+	witnessAddr        tcommon.Address
+	isRelayPeer        bool
+	isFastForwardRelay bool
 
 	rateLimitDrops            atomic.Uint64
 	lastRateLimitSummaryNanos atomic.Int64
@@ -1468,17 +1470,9 @@ func (h *TronHandler) handleHello(peer *p2p.Peer, payload []byte) {
 		h.disconnectPeer(peer, corepb.ReasonCode_BAD_PROTOCOL)
 		return
 	}
-
-	var relayWitness tcommon.Address
-	var isRelayPeer bool
-	if h.relay != nil && h.relay.IsFastForward() {
-		wAddr, ok := h.relay.CheckHelloMessage(&hello, peer)
-		if !ok {
-			h.disconnectPeer(peer, corepb.ReasonCode_UNEXPECTED_IDENTITY)
-			return
-		}
-		relayWitness = wAddr
-		isRelayPeer = true
+	if remoteID := peer.RemoteNodeID(); remoteID != "" && hello.From != nil && len(hello.From.NodeId) > 0 && hex.EncodeToString(hello.From.NodeId) != remoteID {
+		h.disconnectPeer(peer, corepb.ReasonCode_BAD_PROTOCOL)
+		return
 	}
 
 	expectedVersion := p2p.ProtocolVersion
@@ -1505,6 +1499,18 @@ func (h *TronHandler) handleHello(peer *p2p.Peer, payload []byte) {
 			h.disconnectPeer(peer, corepb.ReasonCode_FORKED)
 			return
 		}
+	}
+
+	var relayWitness tcommon.Address
+	var isRelayPeer bool
+	if h.relay != nil && h.relay.IsFastForward() {
+		wAddr, ok := h.relay.CheckHelloMessage(&hello, peer)
+		if !ok {
+			h.disconnectPeer(peer, corepb.ReasonCode_UNEXPECTED_IDENTITY)
+			return
+		}
+		relayWitness = wAddr
+		isRelayPeer = true
 	}
 
 	// Mark handshaked
@@ -1535,12 +1541,16 @@ func (h *TronHandler) handleHello(peer *p2p.Peer, payload []byte) {
 	}
 	ps.witnessAddr = relayWitness
 	ps.isRelayPeer = isRelayPeer
+	ps.isFastForwardRelay = h.relay != nil && h.relay.IsConfiguredRelayPeer(peer)
 	ps.needSyncFromUs = ps.headNum < localHead
 	peerHead := ps.headNum
 	peerSolid := ps.solidNum
 	peerLowest := ps.lowestBlockNum
 	connectedAt := ps.connectedAt
 	h.mu.Unlock()
+	if isRelayPeer && h.relay != nil {
+		h.relay.OnRelayPeerAuthenticated(peer)
+	}
 	if !connectedAt.IsZero() {
 		peer.UpdateLatency(time.Since(connectedAt))
 	}
@@ -1941,17 +1951,16 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) {
 		return
 	}
 
-	var pbBlock corepb.Block
-	if err := proto.Unmarshal(payload, &pbBlock); err != nil {
+	block, err := types.UnmarshalBlock(payload)
+	if err != nil {
 		h.rejectBadProtocol(peer, p2p.MsgBlock, err)
 		return
 	}
-	if isProtoFilterEnabled(h.chain) && messageHasUnknownFields(pbBlock.ProtoReflect()) {
-		h.rejectBadProtocol(peer, p2p.MsgBlock, fmt.Errorf("adv block contains unknown protobuf fields"))
+	if err := checkProtoFilterBlock(h.chain, payload, block.Proto()); err != nil {
+		h.rejectBadProtocol(peer, p2p.MsgBlock, err)
 		return
 	}
-	sanitizeBlockPB(&pbBlock)
-	block := types.NewBlockFromPB(&pbBlock)
+	block.Sanitize()
 
 	// During initial sync, drop adv-broadcast blocks. Inserting them moves
 	// KhaosDB's head far ahead of our actual canonical tip; the next eviction
@@ -1975,8 +1984,9 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) {
 	sentAt, requested := ps.consumeAdvRequest(block.Hash())
 	h.clearAdvFetching(block.Hash())
 	h.completeNextBlockFetch(block.Hash())
-	relayBypass := h.relay != nil && (h.relay.IsFastForward() || (ps != nil && ps.isRelayPeer))
-	if ps != nil && ps.isRelayPeer {
+	relayBypass := ps != nil && (ps.isRelayPeer || ps.isFastForwardRelay)
+	if relayBypass {
+		ps.recordAdvReceive(corepb.Inventory_BLOCK, block.Hash())
 		ps.recordAdvSpread(corepb.Inventory_BLOCK, []tcommon.Hash{block.Hash()})
 	}
 	if ps != nil && !requested && !relayBypass {
@@ -2014,11 +2024,10 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) {
 		h.cheatDetector.CheckBlock(block)
 	}
 
-	// Relay to fast-forward SR peers and normal peers.
+	// Relay to fast-forward SR peers when fastForward is enabled, or adv-gossip otherwise.
 	if h.relay != nil && h.relay.IsFastForward() {
 		h.relay.BroadcastBlock(block)
-	}
-	if h.broadcaster != nil {
+	} else if h.broadcaster != nil {
 		h.broadcaster.BroadcastBlockFrom(block, peer)
 	}
 }
@@ -2033,9 +2042,12 @@ func (h *TronHandler) handleTx(peer *p2p.Peer, payload []byte) {
 		h.rejectBadProtocol(peer, p2p.MsgTx, err)
 		return
 	}
-	if isProtoFilterEnabled(h.chain) && messageHasUnknownFields(pbTx.ProtoReflect()) {
-		h.rejectBadProtocol(peer, p2p.MsgTx, fmt.Errorf("transaction contains unknown protobuf fields"))
+	if err := checkProtoFilterTx(h.chain, payload, &pbTx); err != nil {
+		h.rejectBadProtocol(peer, p2p.MsgTx, err)
 		return
+	}
+	if len(pbTx.ProtoReflect().GetUnknown()) > 0 {
+		pbTx.ProtoReflect().SetUnknown(nil)
 	}
 	if pbTx.GetRawData() == nil || len(pbTx.GetRawData().GetContract()) < 1 {
 		h.rejectBadProtocol(peer, p2p.MsgTx, fmt.Errorf("transaction missing contract"))
@@ -2072,8 +2084,8 @@ func (h *TronHandler) handleTrxs(peer *p2p.Peer, payload []byte) {
 		h.rejectBadProtocol(peer, p2p.MsgTrxs, err)
 		return
 	}
-	if isProtoFilterEnabled(h.chain) && messageHasUnknownFields(batch.ProtoReflect()) {
-		h.rejectBadProtocol(peer, p2p.MsgTrxs, fmt.Errorf("transactions contain unknown protobuf fields"))
+	if err := checkProtoFilterTrxs(h.chain, payload, &batch); err != nil {
+		h.rejectBadProtocol(peer, p2p.MsgTrxs, err)
 		return
 	}
 	ps := h.lookupPeerState(peer)
@@ -2084,6 +2096,9 @@ func (h *TronHandler) handleTrxs(peer *p2p.Peer, payload []byte) {
 	transactions := make([]txWithSize, 0, len(batch.Transactions))
 	seen := make(map[tcommon.Hash]struct{}, len(batch.Transactions))
 	for _, pbTx := range batch.Transactions {
+		if pbTx != nil && len(pbTx.ProtoReflect().GetUnknown()) > 0 {
+			pbTx.ProtoReflect().SetUnknown(nil)
+		}
 		txSize := proto.Size(pbTx)
 		if txSize > maxTransactionSize {
 			h.rejectBadProtocol(peer, p2p.MsgTrxs, fmt.Errorf("transaction size %d exceeds max %d", txSize, maxTransactionSize))

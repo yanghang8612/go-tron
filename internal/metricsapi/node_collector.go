@@ -48,6 +48,8 @@ type NodeCollector struct {
 	udpInPackets    *metrics.Gauge
 	udpOutPackets   *metrics.Gauge
 
+	mu       sync.Mutex
+	started  bool
 	stop     chan struct{}
 	done     chan struct{}
 	stopOnce sync.Once
@@ -85,6 +87,14 @@ func newNodeCollector(sources NodeSources, registry metrics.Registry, interval t
 
 // Start publishes an initial snapshot and begins periodic collection.
 func (c *NodeCollector) Start() error {
+	c.mu.Lock()
+	if c.started {
+		c.mu.Unlock()
+		return nil
+	}
+	c.started = true
+	c.mu.Unlock()
+
 	c.collect()
 	go func() {
 		defer close(c.done)
@@ -102,8 +112,14 @@ func (c *NodeCollector) Start() error {
 	return nil
 }
 
-// Stop ends periodic collection.
+// Stop ends periodic collection. Calling Stop before Start is a safe no-op.
 func (c *NodeCollector) Stop() error {
+	c.mu.Lock()
+	started := c.started
+	c.mu.Unlock()
+	if !started {
+		return nil
+	}
 	c.stopOnce.Do(func() { close(c.stop) })
 	<-c.done
 	return nil
