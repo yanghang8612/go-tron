@@ -17,6 +17,7 @@ func TestNodeCollectorPublishesSnapshot(t *testing.T) {
 		PendingTransactions: func() int { return 12 },
 		Syncing:             func() bool { return true },
 		SyncRemainingBlocks: func() (int64, bool) { return 55, true },
+		P2PTraffic:          func() (int64, int64, int64, int64, int64, int64, int64, int64) { return 10, 20, 1, 2, 30, 40, 3, 4 },
 	}, registry, time.Hour)
 
 	if err := collector.Start(); err != nil {
@@ -27,14 +28,22 @@ func TestNodeCollectorPublishesSnapshot(t *testing.T) {
 	}
 
 	wants := map[string]int64{
-		"chain/head/block":       100,
-		"chain/solidified/block": 92,
-		"chain/solidified/lag":   8,
-		"p2p/peers/connected":    9,
-		"p2p/peers/handshaked":   7,
-		"txpool/pending":         12,
-		"sync/active":            1,
-		"sync/remaining/blocks":  55,
+		"chain/head/block":           100,
+		"chain/solidified/block":     92,
+		"chain/solidified/lag":       8,
+		"p2p/peers/connected":        9,
+		"p2p/peers/handshaked":       7,
+		"txpool/pending":             12,
+		"sync/active":                1,
+		"sync/remaining/blocks":      55,
+		"p2p/traffic/tcp/in/bytes":   10,
+		"p2p/traffic/tcp/out/bytes":  20,
+		"p2p/traffic/tcp/in/packets": 1,
+		"p2p/traffic/tcp/out/packets": 2,
+		"p2p/traffic/udp/in/bytes":   30,
+		"p2p/traffic/udp/out/bytes":  40,
+		"p2p/traffic/udp/in/packets": 3,
+		"p2p/traffic/udp/out/packets": 4,
 	}
 	for name, want := range wants {
 		gauge, ok := registry.Get(name).(*metrics.Gauge)

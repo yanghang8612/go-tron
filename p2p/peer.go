@@ -258,10 +258,14 @@ func (p *Peer) GoodbyeAndClose(reason p2ppb.DisconnectReason) {
 		if !p.closed.Load() && err == nil {
 			if compressed {
 				if wrapErr == nil {
-					_ = WriteFrameBody(p.conn, body)
+					if werr := WriteFrameBody(p.conn, body); werr == nil {
+						TCPTraffic.AddOut(len(body))
+					}
 				}
 			} else {
-				_ = WriteMsg(p.conn, MsgLibp2pDisconnect, payload)
+				if werr := WriteMsg(p.conn, MsgLibp2pDisconnect, payload); werr == nil {
+					TCPTraffic.AddOut(1 + len(payload))
+				}
 			}
 		}
 		p.writeMu.Unlock()
@@ -287,6 +291,7 @@ func (p *Peer) readLoop() {
 			p.RecordDisconnectCause("read: " + err.Error())
 			return
 		}
+		TCPTraffic.AddIn(len(body))
 		var code byte
 		var payload []byte
 		if p.compress.Load() {
@@ -355,6 +360,7 @@ func (p *Peer) writeLoop() {
 				if writeErr != nil {
 					return
 				}
+				TCPTraffic.AddOut(len(body))
 			} else {
 				p.writeMu.Lock()
 				writeErr := WriteMsg(p.conn, msg.code, msg.payload)
@@ -362,6 +368,7 @@ func (p *Peer) writeLoop() {
 				if writeErr != nil {
 					return
 				}
+				TCPTraffic.AddOut(1 + len(msg.payload))
 			}
 			p.lastSendNanos.Store(time.Now().UnixNano())
 		case <-p.quit:

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/tronprotocol/go-tron/p2p/discover"
+	"github.com/tronprotocol/go-tron/p2p/dns"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	p2ppb "github.com/tronprotocol/go-tron/proto/p2p"
 )
@@ -113,6 +114,7 @@ type ServerConfig struct {
 	DisconnectionPolicy     bool          // periodically evict 1 random non-trust inbound peer at capacity
 	DisconnectCheckInterval time.Duration // interval for DisconnectionPolicy (0 = 30s default)
 	NodeDetectEnable        bool          // enables background 0xFC STATUS detector over discovered candidates
+	DNSTreeURLs             []string      // EIP-1459 TRON DNS discovery trees (e.g. params.MainnetDNSTreeURLs)
 	// PeerCachePath stores recently successful outbound endpoints, one per line.
 	// Empty disables persistence. Cached peers are attempted immediately after a
 	// restart, before UDP discovery has to rebuild its in-memory routing table.
@@ -120,11 +122,13 @@ type ServerConfig struct {
 
 	// Libp2p handshake parameters. NodeID must be 64 bytes. If NetworkID or
 	// Version is 0, defaults are applied (NetworkID=1, Version=Libp2pProtocolVersion).
-	NodeID     []byte // 64-byte node identity
-	NetworkID  int32  // network discriminator; 1 = mainnet
-	Version    int32  // protocol version; defaults to Libp2pProtocolVersion
-	ExternalIP string // IPv4 ASCII string used in HelloMessage.from.address
-	Port       int32  // our TCP port, echoed in HelloMessage.from.port
+	NodeID       []byte // 64-byte node identity
+	NetworkID    int32  // network discriminator; 1 = mainnet
+	Version      int32  // protocol version; defaults to Libp2pProtocolVersion
+	ExternalIP   string // IPv4 ASCII string used in HelloMessage.from.address
+	ExternalIPv6 string // optional IPv6 ASCII string used in HelloMessage.from.addressIpv6
+	EnableIPv6   bool   // prefer IPv6 addresses when resolving dual-stack DNS entries
+	Port         int32  // our TCP port, echoed in HelloMessage.from.port
 
 	// MaxConnectionsWithSameIP caps inbound connections from a single remote IP.
 	// 0 → default (2), matching java-tron ChannelManager.processPeer().
@@ -158,10 +162,13 @@ type Server struct {
 	dialLimiter   *dialLimiter   // per-addr outbound dial throttle; nil ⇒ disabled
 	peerCacheMu   sync.Mutex
 	cachedPeers   []string // most recently successful first; bounded by maxPersistedPeers
+	dnsPeers      []string
 	rejectedPeers map[string]time.Time
 	bannedNodes   map[string]time.Time
+	trustMu       sync.RWMutex
 	trustedHosts  map[string]struct{}
 	detector      *NodeDetector
+	dnsClient     *dns.Client
 }
 
 // NewServer creates a new P2P server.
@@ -229,7 +236,29 @@ func NewServer(config ServerConfig, handler Handler) *Server {
 			return srv.ProbePeerStatus(addr, defaultStatusProbeTimeout)
 		})
 	}
+	if len(config.DNSTreeURLs) > 0 {
+		srv.dnsClient = dns.NewClient(config.DNSTreeURLs, config.EnableIPv6, srv.onDNSNodes)
+	}
 	return srv
+}
+
+func (s *Server) onDNSNodes(addrs []string) {
+	if s == nil || len(addrs) == 0 {
+		return
+	}
+	s.peerCacheMu.Lock()
+	s.dnsPeers = append([]string(nil), addrs...)
+	s.peerCacheMu.Unlock()
+	if s.detector != nil {
+		s.detector.AddCandidates(addrs)
+	}
+	if s.config.Discovery != nil {
+		s.config.Discovery.AddBootstrap(addrs)
+	}
+	select {
+	case s.maintainCh <- struct{}{}:
+	default:
+	}
 }
 
 // Start begins listening and dials seed nodes.
@@ -277,6 +306,9 @@ func (s *Server) Start() error {
 		s.detector.AddCandidates(s.config.BootstrapNodes)
 		s.detector.Start()
 	}
+	if s.dnsClient != nil {
+		s.dnsClient.Start()
+	}
 
 	// The discovery table is intentionally in-memory, but a deployment restart
 	// should not discard every endpoint that just completed TRON-Hello. Reconnect
@@ -312,6 +344,9 @@ func (s *Server) Stop() error {
 	}
 	if s.detector != nil {
 		s.detector.Stop()
+	}
+	if s.dnsClient != nil {
+		s.dnsClient.Stop()
 	}
 	// Outbound reconnect goroutines are not owned by accept/maintainLoop.
 	// Join admitted handshakes and application callbacks before taking the peer
@@ -376,10 +411,14 @@ func (s *Server) NetworkID() int32 {
 // LocalEndpoint returns the endpoint this node advertises in libp2p and TRON
 // hello messages. Callers receive a copy so they cannot mutate server config.
 func (s *Server) LocalEndpoint() *corepb.Endpoint {
-	return buildEndpoint(s.config.ExternalIP, s.config.Port, s.config.NodeID)
+	return buildDualStackEndpoint(s.config.ExternalIP, s.config.ExternalIPv6, s.config.Port, s.config.NodeID)
 }
 
 func buildEndpoint(externalIP string, port int32, nodeID []byte) *corepb.Endpoint {
+	return buildDualStackEndpoint(externalIP, "", port, nodeID)
+}
+
+func buildDualStackEndpoint(externalIP, externalIPv6 string, port int32, nodeID []byte) *corepb.Endpoint {
 	ep := &corepb.Endpoint{
 		Port:   port,
 		NodeId: append([]byte(nil), nodeID...),
@@ -394,6 +433,11 @@ func buildEndpoint(externalIP string, port int32, nodeID []byte) *corepb.Endpoin
 		}
 	} else if ipStr != "" {
 		ep.Address = []byte(ipStr)
+	}
+	v6Str := strings.TrimSpace(externalIPv6)
+	v6Str = strings.TrimSuffix(strings.TrimPrefix(v6Str, "["), "]")
+	if ip6 := net.ParseIP(v6Str); ip6 != nil && ip6.To4() == nil && len(ep.AddressIpv6) == 0 {
+		ep.AddressIpv6 = []byte(ip6.String())
 	}
 	return ep
 }
@@ -801,15 +845,35 @@ func normalizeHost(entry string) string {
 }
 
 func (s *Server) isTrustedHost(host string) bool {
-	if s == nil || host == "" || len(s.trustedHosts) == 0 {
+	if s == nil || host == "" {
 		return false
 	}
 	norm := normalizeHost(host)
 	if norm == "" {
 		return false
 	}
+	s.trustMu.RLock()
 	_, ok := s.trustedHosts[norm]
+	s.trustMu.RUnlock()
 	return ok
+}
+
+// AddTrustedHost dynamically adds an IP/host to the server's trusted host set
+// (used by authenticated SR Fast-Forward handshakes).
+func (s *Server) AddTrustedHost(host string) {
+	if s == nil || host == "" {
+		return
+	}
+	norm := normalizeHost(host)
+	if norm == "" {
+		return
+	}
+	s.trustMu.Lock()
+	if s.trustedHosts == nil {
+		s.trustedHosts = make(map[string]struct{})
+	}
+	s.trustedHosts[norm] = struct{}{}
+	s.trustMu.Unlock()
 }
 
 // BanIP records a temporary inbound handshake ban for host (no-op for trusted
@@ -1282,15 +1346,18 @@ func (s *Server) cachedPeerSnapshot() []string {
 // bootstraps. Keeping the durable set in the middle preserves explicit operator
 // priority while preferring known-good peers over a cold public seed sweep.
 func (s *Server) peerCandidates() []string {
-	cached := s.cachedPeerSnapshot()
+	s.peerCacheMu.Lock()
+	cached := append([]string(nil), s.cachedPeers...)
+	dnsAddrs := append([]string(nil), s.dnsPeers...)
+	s.peerCacheMu.Unlock()
 	var detected []string
 	if s.detector != nil {
 		detected = s.detector.ConnectablePeers(s.config.MaxPeers)
 	}
-	capacity := len(s.config.ActiveNodes) + len(s.config.SeedNodes) + len(cached) + len(detected) + len(s.config.BootstrapNodes)
+	capacity := len(s.config.ActiveNodes) + len(s.config.SeedNodes) + len(cached) + len(detected) + len(dnsAddrs) + len(s.config.BootstrapNodes)
 	out := make([]string, 0, capacity)
 	seen := make(map[string]struct{}, capacity)
-	for _, group := range [][]string{s.config.ActiveNodes, s.config.SeedNodes, cached, detected, s.config.BootstrapNodes} {
+	for _, group := range [][]string{s.config.ActiveNodes, s.config.SeedNodes, cached, detected, dnsAddrs, s.config.BootstrapNodes} {
 		for _, addr := range group {
 			if _, ok := seen[addr]; ok {
 				continue

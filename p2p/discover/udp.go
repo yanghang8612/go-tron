@@ -3,11 +3,25 @@ package discover
 import (
 	"errors"
 	"net"
+	"sync/atomic"
 	"time"
 
 	discoverpb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/proto"
 )
+
+var (
+	udpInBytes    atomic.Int64
+	udpOutBytes   atomic.Int64
+	udpInPackets  atomic.Int64
+	udpOutPackets atomic.Int64
+)
+
+// UDPTrafficSnapshot returns the cumulative UDP discovery traffic counters
+// (bytes and packets in both directions), matching libp2p TrafficStats.udp.
+func UDPTrafficSnapshot() (inBytes, outBytes, inPackets, outPackets int64) {
+	return udpInBytes.Load(), udpOutBytes.Load(), udpInPackets.Load(), udpOutPackets.Load()
+}
 
 // Message type codes — match libp2p MessageType.java.
 const (
@@ -112,15 +126,29 @@ func (c *Conn) send(target *net.UDPAddr, msgType byte, msg proto.Message) error 
 		return err
 	}
 	_, err = c.conn.WriteToUDP(data, target)
+	if err == nil {
+		udpOutPackets.Add(1)
+		udpOutBytes.Add(int64(len(data)))
+	}
 	return err
 }
 
 // ReadFrom reads the next UDP packet (blocks until data arrives or close).
 func (c *Conn) ReadFrom(buf []byte) (int, *net.UDPAddr, error) {
-	return c.conn.ReadFromUDP(buf)
+	n, addr, err := c.conn.ReadFromUDP(buf)
+	if err == nil && n > 0 {
+		udpInPackets.Add(1)
+		udpInBytes.Add(int64(n))
+	}
+	return n, addr, err
 }
 
 // Close shuts down the socket.
 func (c *Conn) Close() error {
 	return c.conn.Close()
+}
+
+// LocalAddr returns the bound UDP socket address.
+func (c *Conn) LocalAddr() net.Addr {
+	return c.conn.LocalAddr()
 }

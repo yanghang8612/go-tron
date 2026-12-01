@@ -1198,3 +1198,29 @@ func TestServerRandomEvictionAtCapacity(t *testing.T) {
 		t.Fatal("outbound peer should not have been evicted")
 	}
 }
+
+func TestServerDualStackEndpointAndDynamicTrust(t *testing.T) {
+	srv := NewServer(ServerConfig{
+		ListenAddr:   "127.0.0.1:0",
+		ExternalIP:   "203.0.113.10",
+		ExternalIPv6: "2001:db8::10",
+		Port:         18888,
+	}, &testHandler{})
+
+	ep := srv.LocalEndpoint()
+	if string(ep.Address) != "203.0.113.10" {
+		t.Fatalf("Endpoint.Address = %q, want 203.0.113.10", string(ep.Address))
+	}
+	if string(ep.AddressIpv6) != "2001:db8::10" {
+		t.Fatalf("Endpoint.AddressIpv6 = %q, want 2001:db8::10", string(ep.AddressIpv6))
+	}
+
+	p := NewPeer(nil, "[2001:db8::55]:18888", true, srv)
+	if srv.IsTrustedPeer(p) {
+		t.Fatal("expected peer not trusted before AddTrustedHost")
+	}
+	srv.AddTrustedHost("2001:db8::55")
+	if !srv.IsTrustedPeer(p) {
+		t.Fatal("expected IPv6 peer to become trusted after AddTrustedHost")
+	}
+}
