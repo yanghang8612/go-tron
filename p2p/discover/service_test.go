@@ -3,8 +3,12 @@ package discover
 import (
 	"bytes"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	discoverpb "github.com/tronprotocol/go-tron/proto/core"
+	"google.golang.org/protobuf/proto"
 )
 
 // TestPingTimeoutEjectsFromTable verifies that when evictTimedOutPings runs,
@@ -62,5 +66,327 @@ func TestNextLookupTargetRotation(t *testing.T) {
 	// Over 20 iterations, self should be hit every 5th time = 4 times.
 	if selfHits != 4 {
 		t.Fatalf("self-lookup count = %d, want 4", selfHits)
+	}
+}
+
+func TestValidNodeAndEndpointToNodeNil(t *testing.T) {
+	if EndpointToNode(nil) != nil {
+		t.Fatal("EndpointToNode(nil) should return nil")
+	}
+	if ValidNode(nil) {
+		t.Fatal("ValidNode(nil) must be false")
+	}
+	validID := bytes.Repeat([]byte{0x11}, NodeIDLen)
+	if !ValidNode(&Node{ID: validID, IP: net.IPv4(1, 2, 3, 4), Port: 18888}) {
+		t.Fatal("expected valid IPv4 node to pass")
+	}
+	if ValidNode(&Node{ID: []byte{1, 2}, IP: net.IPv4(1, 2, 3, 4), Port: 18888}) {
+		t.Fatal("short NodeID must fail ValidNode")
+	}
+	if ValidNode(&Node{ID: validID, IP: net.IPv4zero, Port: 18888}) {
+		t.Fatal("0.0.0.0 must fail ValidNode")
+	}
+	if ValidNode(&Node{ID: validID, IP: net.IPv4(1, 2, 3, 4), Port: 0}) {
+		t.Fatal("port 0 must fail ValidNode")
+	}
+	if ValidNode(&Node{ID: validID, IP: net.IPv4(1, 2, 3, 4), Port: 70000}) {
+		t.Fatal("port > 65535 must fail ValidNode")
+	}
+}
+
+func TestHandlePacketSafetyAndProtocolChecks(t *testing.T) {
+	localID := bytes.Repeat([]byte{0x01}, NodeIDLen)
+	peerID := bytes.Repeat([]byte{0x02}, NodeIDLen)
+	svc, err := NewService("127.0.0.1:0", localID, 11111, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.conn.Close()
+
+	// NewService replaces unspecified/localhost safely and never advertises 0.0.0.0.
+	if got := string(svc.localEP.Address); got != "127.0.0.1" {
+		t.Fatalf("localEP.Address = %q, want 127.0.0.1", got)
+	}
+
+	var discovered atomic.Int32
+	svc.SetOnNewPeer(func(string) { discovered.Add(1) })
+	from := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 19999}
+
+	// 1) Nil From on all packet types must not panic or pollute state.
+	for _, tc := range []struct {
+		code byte
+		msg  proto.Message
+	}{
+		{MsgPing, &discoverpb.PingMessage{Version: 11111}},
+		{MsgPong, &discoverpb.PongMessage{Echo: 11111}},
+		{MsgFindNode, &discoverpb.FindNeighbours{TargetId: peerID}},
+		{MsgNeighbours, &discoverpb.Neighbours{}},
+	} {
+		pkt, err := EncodeMessage(tc.code, tc.msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc.handlePacket(pkt, from)
+	}
+	if svc.table.Len() != 0 || discovered.Load() != 0 {
+		t.Fatalf("nil-From packets modified table=%d discovered=%d", svc.table.Len(), discovered.Load())
+	}
+
+	// 2) Wrong networkID Ping is ignored.
+	badPing, _ := EncodeMessage(MsgPing, &discoverpb.PingMessage{
+		From:    &discoverpb.Endpoint{NodeId: peerID, Address: []byte("127.0.0.1"), Port: 19999},
+		Version: 99999,
+	})
+	svc.handlePacket(badPing, from)
+	if svc.table.Len() != 0 {
+		t.Fatalf("wrong networkID Ping added node to table")
+	}
+
+	// 3) Unsolicited Pong is dropped (neither table nor onNewPeer).
+	unsolicitedPong, _ := EncodeMessage(MsgPong, &discoverpb.PongMessage{
+		From: &discoverpb.Endpoint{NodeId: peerID, Address: []byte("127.0.0.1"), Port: 19999},
+		Echo: 11111,
+	})
+	svc.handlePacket(unsolicitedPong, from)
+	if svc.table.Len() != 0 || discovered.Load() != 0 {
+		t.Fatalf("unsolicited Pong modified table=%d discovered=%d", svc.table.Len(), discovered.Load())
+	}
+
+	// 4) Wrong-echo Pong even when solicited is dropped.
+	key := addrKey(from.IP, from.Port)
+	svc.pendingPingsMu.Lock()
+	svc.pendingPings[key] = &pendingPing{sentAt: time.Now(), ip: from.IP, port: from.Port}
+	svc.pendingPingsMu.Unlock()
+	badEchoPong, _ := EncodeMessage(MsgPong, &discoverpb.PongMessage{
+		From: &discoverpb.Endpoint{NodeId: peerID, Address: []byte("127.0.0.1"), Port: 19999},
+		Echo: 22222,
+	})
+	svc.handlePacket(badEchoPong, from)
+	if svc.table.Len() != 0 || discovered.Load() != 0 {
+		t.Fatalf("wrong-Echo Pong modified table=%d discovered=%d", svc.table.Len(), discovered.Load())
+	}
+
+	// 5) Solicited Pong with matching Echo succeeds.
+	svc.handlePacket(unsolicitedPong, from)
+	if svc.table.Len() != 1 || discovered.Load() != 1 {
+		t.Fatalf("solicited Pong expected table=1 discovered=1, got table=%d discovered=%d", svc.table.Len(), discovered.Load())
+	}
+
+	// 6) Solicited Neighbours pings valid neighbour WITHOUT adding it directly to table.
+	peerConn, err := NewConn("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peerConn.Close()
+	peerUDP := peerConn.conn.LocalAddr().(*net.UDPAddr)
+	neighbourID := bytes.Repeat([]byte{0x03}, NodeIDLen)
+	svc.recordPendingFindNode(from.IP, from.Port)
+	nbPkt, _ := EncodeMessage(MsgNeighbours, &discoverpb.Neighbours{
+		From: &discoverpb.Endpoint{NodeId: peerID, Address: []byte("127.0.0.1"), Port: 19999},
+		Neighbours: []*discoverpb.Endpoint{
+			{NodeId: neighbourID, Address: []byte("127.0.0.1"), Port: int32(peerUDP.Port)},
+		},
+	})
+	svc.handlePacket(nbPkt, from)
+
+	buf := make([]byte, maxUDPPacket)
+	_ = peerConn.conn.SetReadDeadline(time.Now().Add(time.Second))
+	n, _, err := peerConn.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("expected Ping to neighbour returned in Neighbours: %v", err)
+	}
+	msgType, _, err := DecodeMessage(buf[:n])
+	if err != nil || msgType != MsgPing {
+		t.Fatalf("expected MsgPing, got %#x err=%v", msgType, err)
+	}
+	if svc.table.Len() != 1 {
+		t.Fatalf("Neighbours should not add unverified node before Pong; table len=%d", svc.table.Len())
+	}
+}
+
+func TestHandlePingRepliesWithServiceNetworkID(t *testing.T) {
+	localID := bytes.Repeat([]byte{0x01}, NodeIDLen)
+	peerID := bytes.Repeat([]byte{0x02}, NodeIDLen)
+	svc, err := NewService("127.0.0.1:0", localID, 11111, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.conn.Close()
+
+	peerConn, err := NewConn("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peerConn.Close()
+	peerUDP := peerConn.conn.LocalAddr().(*net.UDPAddr)
+
+	pingPkt, _ := EncodeMessage(MsgPing, &discoverpb.PingMessage{
+		From:    &discoverpb.Endpoint{NodeId: peerID, Address: []byte("127.0.0.1"), Port: int32(peerUDP.Port)},
+		Version: 11111,
+	})
+	svc.handlePacket(pingPkt, peerUDP)
+
+	buf := make([]byte, maxUDPPacket)
+	_ = peerConn.conn.SetReadDeadline(time.Now().Add(time.Second))
+	n, _, err := peerConn.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("read pong: %v", err)
+	}
+	msgType, payload, err := DecodeMessage(buf[:n])
+	if err != nil || msgType != MsgPong {
+		t.Fatalf("expected MsgPong, got %#x err=%v", msgType, err)
+	}
+	var pong discoverpb.PongMessage
+	if err := proto.Unmarshal(payload, &pong); err != nil {
+		t.Fatal(err)
+	}
+	if pong.Echo != 11111 {
+		t.Fatalf("pong.Echo = %d, want 11111", pong.Echo)
+	}
+}
+
+func TestBucketFullLivenessReplacement(t *testing.T) {
+	localID := make([]byte, NodeIDLen)
+	svc, err := NewService("127.0.0.1:0", localID, 11111, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.conn.Close()
+
+	// Fill bucket 511 (first bit differs from all-zero localID) with BucketSize nodes.
+	base := make([]byte, NodeIDLen)
+	base[0] = 0x80
+	var oldest *Node
+	for i := 0; i < BucketSize; i++ {
+		id := append([]byte(nil), base...)
+		id[63] = byte(i + 1)
+		n := &Node{
+			ID:   id,
+			IP:   net.IPv4(127, 0, 0, byte(i+10)),
+			Port: 20000 + i,
+		}
+		if i == 0 {
+			oldest = n
+		}
+		svc.addOrProbeBucket(n)
+	}
+	if svc.table.Len() != BucketSize {
+		t.Fatalf("expected full bucket of %d, got %d", BucketSize, svc.table.Len())
+	}
+
+	// Candidate 1 falls in the same bucket; oldest stays in table while a probe is queued.
+	candAliveID := append([]byte(nil), base...)
+	candAliveID[63] = 0xEE
+	candAlive := &Node{ID: candAliveID, IP: net.IPv4(127, 0, 0, 200), Port: 21000}
+	svc.addOrProbeBucket(candAlive)
+
+	// Allow async ping goroutine a moment if it fired; regardless, pendingReplacements holds candAlive.
+	oldestKey := addrKey(oldest.IP, oldest.Port)
+	svc.pendingPingsMu.Lock()
+	_, hasRepl := svc.pendingReplacements[oldestKey]
+	if _, hasPing := svc.pendingPings[oldestKey]; !hasPing {
+		svc.pendingPings[oldestKey] = &pendingPing{sentAt: time.Now(), ip: oldest.IP, port: oldest.Port}
+	}
+	svc.pendingPingsMu.Unlock()
+	if !hasRepl {
+		t.Fatal("expected pending replacement queued for full bucket")
+	}
+
+	// Case A: Oldest replies with solicited Pong -> oldest stays, candidate discarded.
+	pongPkt, _ := EncodeMessage(MsgPong, &discoverpb.PongMessage{
+		From: oldest.Endpoint(),
+		Echo: 11111,
+	})
+	svc.handlePacket(pongPkt, &net.UDPAddr{IP: oldest.IP, Port: oldest.Port})
+
+	hasOldest := false
+	hasCandAlive := false
+	for _, n := range svc.table.Entries() {
+		if bytes.Equal(n.ID, oldest.ID) {
+			hasOldest = true
+		}
+		if bytes.Equal(n.ID, candAlive.ID) {
+			hasCandAlive = true
+		}
+	}
+	if !hasOldest || hasCandAlive {
+		t.Fatalf("expected live oldest kept and candidate rejected (hasOldest=%v hasCand=%v)", hasOldest, hasCandAlive)
+	}
+
+	// Because Pong moved oldest to MRU (index 0), the current LRU (oldest) at tail is node i=1.
+	entries := svc.table.Closest(base, BucketSize)
+	_ = entries
+	// Find actual tail in bucket: probe with Candidate 2, then age its ping to expire.
+	candDeadID := append([]byte(nil), base...)
+	candDeadID[63] = 0xEF
+	candDead := &Node{ID: candDeadID, IP: net.IPv4(127, 0, 0, 201), Port: 21001}
+	svc.addOrProbeBucket(candDead)
+
+	svc.pendingPingsMu.Lock()
+	if len(svc.pendingReplacements) != 1 {
+		svc.pendingPingsMu.Unlock()
+		t.Fatalf("expected 1 pending replacement for second candidate, got %d", len(svc.pendingReplacements))
+	}
+	var lruKey string
+	for k := range svc.pendingReplacements {
+		lruKey = k
+	}
+	if pp := svc.pendingPings[lruKey]; pp != nil {
+		pp.sentAt = time.Now().Add(-2 * pingTimeout)
+	} else {
+		host, _, _ := net.SplitHostPort(lruKey)
+		svc.pendingPings[lruKey] = &pendingPing{
+			sentAt: time.Now().Add(-2 * pingTimeout),
+			ip:     net.ParseIP(host),
+			port:   20001,
+		}
+	}
+	svc.pendingPingsMu.Unlock()
+
+	svc.evictTimedOutPings()
+
+	promoted := false
+	for _, n := range svc.table.Entries() {
+		if bytes.Equal(n.ID, candDead.ID) {
+			promoted = true
+			break
+		}
+	}
+	if !promoted || svc.table.Len() != BucketSize {
+		t.Fatalf("expected timed-out LRU replacement promoted (promoted=%v len=%d)", promoted, svc.table.Len())
+	}
+}
+
+func TestPongRecordsRTT(t *testing.T) {
+	localID := bytes.Repeat([]byte{0x01}, NodeIDLen)
+	peerID := bytes.Repeat([]byte{0x02}, NodeIDLen)
+	svc, err := NewService("127.0.0.1:0", localID, 11111, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.conn.Close()
+
+	peerUDP := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 19999}
+	key := addrKey(peerUDP.IP, peerUDP.Port)
+	svc.pendingPingsMu.Lock()
+	svc.pendingPings[key] = &pendingPing{
+		sentAt: time.Now().Add(-25 * time.Millisecond),
+		ip:     peerUDP.IP,
+		port:   peerUDP.Port,
+	}
+	svc.pendingPingsMu.Unlock()
+
+	pongPkt, _ := EncodeMessage(MsgPong, &discoverpb.PongMessage{
+		From: &discoverpb.Endpoint{NodeId: peerID, Address: []byte("127.0.0.1"), Port: 19999},
+		Echo: 11111,
+	})
+	svc.handlePacket(pongPkt, peerUDP)
+
+	entries := svc.table.Entries()
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 node in table, got %d", len(entries))
+	}
+	if entries[0].RTT < 15*time.Millisecond {
+		t.Fatalf("recorded RTT = %v, want >= 15ms", entries[0].RTT)
 	}
 }

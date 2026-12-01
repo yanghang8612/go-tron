@@ -1,7 +1,12 @@
 package discover
 
 import (
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"net"
+	"os"
+	"path/filepath"
 	"sync"
 )
 
@@ -61,6 +66,123 @@ func (t *Table) Add(n *Node) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.buckets[d].add(n)
+}
+
+// AddOrCheck inserts n if its bucket has room or n is already present.
+// When the bucket is already full, it keeps the existing entries untouched and
+// returns (oldest, false) so the caller can probe the oldest node's liveness
+// before deciding whether to evict it.
+func (t *Table) AddOrCheck(n *Node) (evictCandidate *Node, added bool) {
+	if n == nil || string(n.ID) == string(t.localID) {
+		return nil, false
+	}
+	d := LogDist(t.localID, n.ID)
+	if d >= NumBuckets {
+		d = NumBuckets - 1
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	b := t.buckets[d]
+	for i, e := range b.entries {
+		if string(e.ID) == string(n.ID) {
+			b.entries = append(b.entries[:i], b.entries[i+1:]...)
+			b.entries = append([]*Node{n}, b.entries...)
+			return nil, true
+		}
+	}
+	if len(b.entries) < BucketSize {
+		b.entries = append([]*Node{n}, b.entries...)
+		return nil, true
+	}
+	return b.entries[len(b.entries)-1], false
+}
+
+// Entries returns a snapshot of all nodes currently in the routing table.
+func (t *Table) Entries() []*Node {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var out []*Node
+	for _, b := range t.buckets {
+		out = append(out, b.entries...)
+	}
+	return out
+}
+
+type persistedNode struct {
+	ID   string `json:"id"`
+	IP   string `json:"ip"`
+	Port int    `json:"port"`
+}
+
+// Save atomically persists the current routing table entries as JSON to path.
+func (t *Table) Save(path string) error {
+	if t == nil || path == "" {
+		return nil
+	}
+	entries := t.Entries()
+	records := make([]persistedNode, 0, len(entries))
+	for _, n := range entries {
+		if !ValidNode(n) {
+			continue
+		}
+		records = append(records, persistedNode{
+			ID:   hex.EncodeToString(n.ID),
+			IP:   n.IP.String(),
+			Port: n.Port,
+		})
+	}
+	data, err := json.MarshalIndent(records, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// Load populates the table from a JSON snapshot saved by Save. A missing file
+// is not an error and returns (0, nil).
+func (t *Table) Load(path string) (int, error) {
+	if t == nil || path == "" {
+		return 0, nil
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	var records []persistedNode
+	if err := json.Unmarshal(data, &records); err != nil {
+		return 0, err
+	}
+	loaded := 0
+	for _, rec := range records {
+		id, err := hex.DecodeString(rec.ID)
+		if err != nil {
+			continue
+		}
+		ip := net.ParseIP(rec.IP)
+		n := &Node{ID: id, IP: ip, Port: rec.Port}
+		if !ValidNode(n) || string(n.ID) == string(t.localID) {
+			continue
+		}
+		t.Add(n)
+		loaded++
+	}
+	return loaded, nil
 }
 
 // Closest returns the n nodes closest to target by XOR log-distance.

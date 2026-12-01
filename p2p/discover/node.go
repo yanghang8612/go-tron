@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"math/bits"
 	"net"
+	"time"
 
 	discoverpb "github.com/tronprotocol/go-tron/proto/core"
 )
@@ -16,6 +17,7 @@ type Node struct {
 	ID   []byte // 64 random bytes (not a cryptographic key)
 	IP   net.IP
 	Port int
+	RTT  time.Duration // last measured Pong RTT (local only, not on wire)
 }
 
 // GenerateNodeID returns 64 random bytes from crypto/rand, for use as a TRON
@@ -45,8 +47,11 @@ func (n *Node) Endpoint() *discoverpb.Endpoint {
 }
 
 // EndpointToNode converts a proto Endpoint back to a Node.
-// Parses the ASCII string address back into a net.IP.
+// Parses the ASCII string address back into a net.IP. Returns nil if ep is nil.
 func EndpointToNode(ep *discoverpb.Endpoint) *Node {
+	if ep == nil {
+		return nil
+	}
 	n := &Node{ID: ep.NodeId, Port: int(ep.Port)}
 	if len(ep.Address) > 0 {
 		n.IP = net.ParseIP(string(ep.Address))
@@ -54,6 +59,18 @@ func EndpointToNode(ep *discoverpb.Endpoint) *Node {
 		n.IP = net.ParseIP(string(ep.AddressIpv6))
 	}
 	return n
+}
+
+// ValidNode reports whether n has a 64-byte node ID, a non-unspecified IP,
+// and a valid UDP/TCP port (matching libp2p NetUtil.validNode).
+func ValidNode(n *Node) bool {
+	if n == nil || len(n.ID) != NodeIDLen {
+		return false
+	}
+	if n.IP == nil || n.IP.IsUnspecified() {
+		return false
+	}
+	return n.Port > 0 && n.Port <= 65535
 }
 
 // LogDist returns the XOR log-distance between two 64-byte node IDs.
