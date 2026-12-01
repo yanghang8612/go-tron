@@ -60,6 +60,10 @@ type peerState struct {
 	syncBlockCacheA map[tcommon.Hash]struct{}
 	syncBlockCacheB map[tcommon.Hash]struct{}
 
+	connectedAt  time.Time
+	advReqMu     sync.Mutex
+	advRequested map[tcommon.Hash]time.Time
+
 	rateLimitDrops            atomic.Uint64
 	lastRateLimitSummaryNanos atomic.Int64
 }
@@ -76,6 +80,10 @@ const (
 	advSpreadMaxSize             = 10_000
 	syncBlockCacheMaxSize        = 2 * maxChainInventorySize
 	syncBlockRangeWindow         = uint64(2 * maxChainInventorySize)
+	statusCheckIntervalDefault   = 2 * time.Second
+	appHandshakeTimeoutDefault   = 15 * time.Second
+	advRequestTimeoutDefault     = 20 * time.Second
+	advRequestedMaxSize          = 2000
 )
 
 // TronHandler implements p2p.Handler for the TRON protocol.
@@ -102,21 +110,30 @@ type TronHandler struct {
 	// only — no consensus or witness state is mutated.
 	cheatDetector *dpos.CheatDetector
 
-	quit chan struct{}
+	statusCheckInterval time.Duration
+	appHandshakeTimeout time.Duration
+	advRequestTimeout   time.Duration
+	statusCheckOnce     sync.Once
+	stopOnce            sync.Once
+	wg                  sync.WaitGroup
+	quit                chan struct{}
 }
 
 // NewTronHandler creates a new TronHandler.
 func NewTronHandler(chain *core.BlockChain, pool *txpool.TxPool, broadcaster *BroadcastService) *TronHandler {
 	h := &TronHandler{
-		chain:         chain,
-		pool:          pool,
-		broadcaster:   broadcaster,
-		peers:         make(map[string]*peerState),
-		advFetching:   make(map[tcommon.Hash]time.Time),
-		quit:          make(chan struct{}),
-		pbftHandler:   NewPbftHandler(chain, chain.DB(), nil, nil),
-		pbftDataSync:  NewPbftDataSyncHandler(chain, chain.DB()),
-		cheatDetector: dpos.NewCheatDetector(),
+		chain:               chain,
+		pool:                pool,
+		broadcaster:         broadcaster,
+		peers:               make(map[string]*peerState),
+		advFetching:         make(map[tcommon.Hash]time.Time),
+		quit:                make(chan struct{}),
+		pbftHandler:         NewPbftHandler(chain, chain.DB(), nil, nil),
+		pbftDataSync:        NewPbftDataSyncHandler(chain, chain.DB()),
+		cheatDetector:       dpos.NewCheatDetector(),
+		statusCheckInterval: statusCheckIntervalDefault,
+		appHandshakeTimeout: appHandshakeTimeoutDefault,
+		advRequestTimeout:   advRequestTimeoutDefault,
 	}
 	h.pbftHandler.SetPeersFunc(h.HandshakedPeers)
 	if broadcaster != nil {
@@ -387,7 +404,10 @@ func (h *TronHandler) SyncCandidates(exclude map[string]struct{}, limit int) []*
 		states = append(states, ps)
 	}
 	sort.Slice(states, func(i, j int) bool {
-		return states[i].headNum > states[j].headNum
+		if states[i].headNum != states[j].headNum {
+			return states[i].headNum > states[j].headNum
+		}
+		return states[i].peer.AvgLatencyMs() < states[j].peer.AvgLatencyMs()
 	})
 	if limit > 0 && len(states) > limit {
 		states = states[:limit]
@@ -422,7 +442,11 @@ func (h *TronHandler) syncPeerCanServe(peer *p2p.Peer, from uint64) (bool, uint6
 // OnPeerConnected is called when a new TCP connection is established.
 func (h *TronHandler) OnPeerConnected(peer *p2p.Peer) {
 	h.mu.Lock()
-	h.peers[peer.ID()] = &peerState{peer: peer, rl: p2p.NewRateLimiter()}
+	h.peers[peer.ID()] = &peerState{
+		peer:        peer,
+		rl:          p2p.NewRateLimiter(),
+		connectedAt: time.Now(),
+	}
 	h.mu.Unlock()
 
 	// Send hello
@@ -487,17 +511,167 @@ func (h *TronHandler) OnMessage(peer *p2p.Peer, code byte, payload []byte) {
 	}
 }
 
-// StartKeepAlive is retained for lifecycle compatibility; link liveness is
-// handled by libp2p keepalive (0xFF/0xFE) matching java-tron.
-func (h *TronHandler) StartKeepAlive() {}
+// StartKeepAlive starts the application peer status watchdog; TCP link liveness
+// is handled by libp2p keepalive (0xFF/0xFE) matching java-tron.
+func (h *TronHandler) StartKeepAlive() {
+	h.StartStatusCheck()
+}
 
-// Stop signals the handler to shut down.
-func (h *TronHandler) Stop() {
-	select {
-	case <-h.quit:
-	default:
-		close(h.quit)
+// StartStatusCheck launches the background peer health watchdog matching
+// java-tron PeerStatusCheck (checks stuck Hello handshakes and unanswered
+// outbound advertised FETCH_INV_DATA requests). Safe to call multiple times.
+func (h *TronHandler) StartStatusCheck() {
+	if h == nil {
+		return
 	}
+	h.statusCheckOnce.Do(func() {
+		select {
+		case <-h.quit:
+			return
+		default:
+		}
+		interval := h.statusCheckInterval
+		if interval <= 0 {
+			interval = statusCheckIntervalDefault
+		}
+		h.wg.Add(1)
+		go h.statusCheckLoop(interval)
+	})
+}
+
+func (h *TronHandler) statusCheckLoop(interval time.Duration) {
+	defer h.wg.Done()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			h.checkPeerStatus(time.Now())
+		case <-h.quit:
+			return
+		}
+	}
+}
+
+func (h *TronHandler) checkPeerStatus(now time.Time) {
+	handshakeTimeout := h.appHandshakeTimeout
+	if handshakeTimeout <= 0 {
+		handshakeTimeout = appHandshakeTimeoutDefault
+	}
+	advTimeout := h.advRequestTimeout
+	if advTimeout <= 0 {
+		advTimeout = advRequestTimeoutDefault
+	}
+
+	type snapshot struct {
+		peer        *p2p.Peer
+		ps          *peerState
+		connState   peerConnState
+		connectedAt time.Time
+	}
+	h.mu.RLock()
+	peers := make([]snapshot, 0, len(h.peers))
+	for _, ps := range h.peers {
+		if ps == nil || ps.peer == nil {
+			continue
+		}
+		peers = append(peers, snapshot{
+			peer:        ps.peer,
+			ps:          ps,
+			connState:   ps.connState,
+			connectedAt: ps.connectedAt,
+		})
+	}
+	h.mu.RUnlock()
+
+	for _, item := range peers {
+		if item.connState == peerStateInit {
+			if !item.connectedAt.IsZero() && now.Sub(item.connectedAt) > handshakeTimeout {
+				log.Debug("App hello timeout, disconnecting peer", "peer", item.peer.ID(), "since", now.Sub(item.connectedAt))
+				h.markPeerBad(item.peer.ID())
+				h.disconnectPeer(item.peer, corepb.ReasonCode_TIME_OUT)
+			}
+			continue
+		}
+		if item.connState == peerStateHandshaked && item.ps.hasExpiredAdvRequest(now, advTimeout) {
+			log.Debug("Adv fetch request timeout, disconnecting peer", "peer", item.peer.ID())
+			h.disconnectPeer(item.peer, corepb.ReasonCode_TIME_OUT)
+		}
+	}
+}
+
+func (ps *peerState) recordAdvRequest(hash tcommon.Hash, now time.Time) {
+	if ps == nil {
+		return
+	}
+	ps.advReqMu.Lock()
+	defer ps.advReqMu.Unlock()
+	if ps.advRequested == nil {
+		ps.advRequested = make(map[tcommon.Hash]time.Time)
+	}
+	if _, exists := ps.advRequested[hash]; exists {
+		return
+	}
+	if len(ps.advRequested) >= advRequestedMaxSize {
+		var oldestKey tcommon.Hash
+		var oldestAt time.Time
+		for k, ts := range ps.advRequested {
+			if oldestKey == (tcommon.Hash{}) || ts.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = ts
+			}
+		}
+		if oldestKey != (tcommon.Hash{}) {
+			delete(ps.advRequested, oldestKey)
+		}
+	}
+	ps.advRequested[hash] = now
+}
+
+func (ps *peerState) clearAdvRequest(hash tcommon.Hash) {
+	if ps == nil {
+		return
+	}
+	ps.advReqMu.Lock()
+	delete(ps.advRequested, hash)
+	ps.advReqMu.Unlock()
+}
+
+func (ps *peerState) hasExpiredAdvRequest(now time.Time, timeout time.Duration) bool {
+	if ps == nil {
+		return false
+	}
+	ps.advReqMu.Lock()
+	defer ps.advReqMu.Unlock()
+	for _, sentAt := range ps.advRequested {
+		if now.Sub(sentAt) > timeout {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *TronHandler) clearPeerAdvRequest(peer *p2p.Peer, hash tcommon.Hash) {
+	if h == nil || peer == nil {
+		return
+	}
+	h.mu.RLock()
+	ps := h.peers[peer.ID()]
+	h.mu.RUnlock()
+	if ps != nil {
+		ps.clearAdvRequest(hash)
+	}
+}
+
+// Stop signals the handler to shut down and waits for background watchdogs.
+func (h *TronHandler) Stop() {
+	if h == nil {
+		return
+	}
+	h.stopOnce.Do(func() {
+		close(h.quit)
+	})
+	h.wg.Wait()
 }
 
 func (h *TronHandler) buildHello() *corepb.HelloMessage {
@@ -643,7 +817,11 @@ func (h *TronHandler) handleHello(peer *p2p.Peer, payload []byte) {
 	peerHead := ps.headNum
 	peerSolid := ps.solidNum
 	peerLowest := ps.lowestBlockNum
+	connectedAt := ps.connectedAt
 	h.mu.Unlock()
+	if !connectedAt.IsZero() {
+		peer.UpdateLatency(time.Since(connectedAt))
+	}
 
 	log.Debug("Peer handshaked",
 		"peer", peer.ID(),
@@ -1017,6 +1195,7 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) {
 	}
 	block := types.NewBlockFromPB(&pbBlock)
 	h.clearAdvFetching(block.Hash())
+	h.clearPeerAdvRequest(peer, block.Hash())
 
 	// During initial sync, drop adv-broadcast blocks. Inserting them moves
 	// KhaosDB's head far ahead of our actual canonical tip; the next eviction
@@ -1060,6 +1239,8 @@ func (h *TronHandler) handleTx(peer *p2p.Peer, payload []byte) {
 		return
 	}
 	tx := types.NewTransactionFromPB(&pbTx)
+	h.clearAdvFetching(tx.Hash())
+	h.clearPeerAdvRequest(peer, tx.Hash())
 	// Drop peer-gossiped txs that fail signature/permission. Without this a
 	// malicious peer can flood the pool with malformed txs that the producer
 	// only finds out about when it tries to include them. Mirrors java-tron
@@ -1089,6 +1270,8 @@ func (h *TronHandler) handleTrxs(peer *p2p.Peer, payload []byte) {
 	for _, pbTx := range batch.Transactions {
 		tx := types.NewTransactionFromPB(pbTx)
 		id := tx.Hash()
+		h.clearAdvFetching(id)
+		h.clearPeerAdvRequest(peer, id)
 		if _, duplicate := seen[id]; duplicate {
 			h.rejectBadProtocol(peer, p2p.MsgTrxs, fmt.Errorf("duplicate transaction %s", id))
 			return
@@ -1161,6 +1344,11 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 	}
 
 	if len(needed) > 0 {
+		if ps != nil {
+			for _, id := range needed {
+				ps.recordAdvRequest(tcommon.BytesToHash(id), now)
+			}
+		}
 		fetch := &corepb.Inventory{Type: inv.Type, Ids: needed}
 		data, _ := proto.Marshal(fetch)
 		peer.Send(p2p.MsgFetchInvData, data)
