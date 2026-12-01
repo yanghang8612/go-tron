@@ -67,6 +67,7 @@ type syncPeerState struct {
 	fetchDelayTimer      *time.Timer
 	nextFetchAt          time.Time
 	chainRequested       bool
+	chainRequestHead     uint64
 	initialSyncRequested bool
 	inventoryResponses   uint64
 	blocksReceived       uint64
@@ -706,19 +707,28 @@ func (ss *SyncService) pauseIfStopHeightReached() bool {
 	return true
 }
 
+func (ss *SyncService) solidBlockNum() uint64 {
+	if ss == nil || ss.chain == nil {
+		return 0
+	}
+	solid := ss.chain.BufferedDPInt64("latest_solidified_block_num")
+	if solid <= 0 {
+		return 0
+	}
+	solidNum := uint64(solid)
+	if head := ss.chain.CurrentBlock(); head != nil && solidNum > head.Number() {
+		solidNum = head.Number()
+	}
+	return solidNum
+}
+
 // BuildChainSummary returns the exponentially-spaced summary of our
 // chain used in SYNC_BLOCK_CHAIN messages. Slice 1 of the SyncService
 // refactor moved the implementation to net/sync/downloader; the wrapper
 // stays on SyncService so external tests / call sites under net/ keep
 // using the method form until slice 4 migrates them.
 func (ss *SyncService) BuildChainSummary() []types.BlockID {
-	var low uint64
-	if ss != nil && ss.chain != nil {
-		if solid := ss.chain.BufferedDPInt64("latest_solidified_block_num"); solid > 0 {
-			low = uint64(solid)
-		}
-	}
-	return syncdl.BuildChainSummaryFrom(ss.chain, low)
+	return syncdl.BuildChainSummaryFrom(ss.chain, ss.solidBlockNum())
 }
 
 // FindCommonBlock finds the highest block in peerSummary that exists in our
@@ -793,6 +803,7 @@ func (ss *SyncService) StartSync(peer *p2p.Peer) {
 	}
 	if attach.MarkChainRequested {
 		ps.chainRequested = true
+		ps.chainRequestHead = localHead
 		ps.initialSyncRequested = true
 		ss.armPeerFetchTimerLocked(ps)
 	}
@@ -1696,6 +1707,11 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 	//      their gap parent later arrives, KhaosDB.promoteUnlinked cascades
 	//      them into miniStore and InsertBlock's switchFork applies the
 	//      stretch in topological order, so refetching is never needed.
+	//
+	// Phase 1: check under ss.mu that this response matches an active
+	// SYNC_BLOCK_CHAIN request without clearing chainRequested yet (so a
+	// concurrent refill cannot send a duplicate SYNC_BLOCK_CHAIN while we
+	// inspect the chain outside the lock).
 	ss.mu.Lock()
 	if !ss.syncing {
 		ss.mu.Unlock()
@@ -1709,19 +1725,12 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 		ss.mu.Unlock()
 		return
 	}
-	ps.chainRequested = false
-	if ps.fetchTimer != nil && ps.inflight == 0 {
-		ps.fetchTimer.Stop()
-		ps.fetchTimer = nil
-	}
-	if len(inv.Ids) > 0 {
-		ps.inventoryResponses++
-	}
-	if ss.handler != nil {
-		if hps := ss.handler.lookupPeerState(peer); hps != nil {
-			hps.recordBlockActivity(time.Now())
-		}
-	}
+	sessionGen := ss.sessionGen
+	reqHead := ps.chainRequestHead
+	ss.mu.Unlock()
+
+	// Phase 2: filter candidate IDs and resolve canonical checks outside
+	// ss.mu so ancient freezer lookups never stall inbound block handlers.
 	ids := make([]types.BlockID, 0, len(inv.Ids))
 	stopHeight, stopConfigured := ss.configuredStopHeight()
 	maxTarget := ss.maxPlausibleSyncTarget(time.Now())
@@ -1734,10 +1743,87 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 			Num:  uint64(bid.Number),
 		})
 	}
-	candidates := syncdl.BuildInventoryCandidates(ids, syncInventoryCandidateFactReader{
-		service:   ss,
-		peerState: ps,
-		headNum:   ss.chain.CurrentBlock().Number(),
+	var precheckHead types.BlockID
+	if ss.chain != nil {
+		if head := ss.chain.CurrentBlock(); head != nil {
+			precheckHead = head.ID()
+		}
+	}
+	solidNum := ss.solidBlockNum()
+	canonicalKnown := make([]bool, len(ids))
+	if ss.chain != nil && len(ids) > 0 {
+		for i, id := range ids {
+			if id.Num > precheckHead.Num {
+				continue
+			}
+			if solidNum > 0 && id.Num <= solidNum {
+				canonicalKnown[i] = true
+				continue
+			}
+			if existing, ok := ss.chain.BlockIDByNumber(id.Num); ok && existing.Hash == id.Hash {
+				canonicalKnown[i] = true
+			}
+		}
+	}
+
+	// Phase 3: re-acquire ss.mu, verify session/request continuity, and apply.
+	ss.mu.Lock()
+	if !ss.syncing || ss.sessionGen != sessionGen {
+		ss.mu.Unlock()
+		return
+	}
+	ps = ss.peers[peer.ID()]
+	if ps == nil && peer == ss.syncPeer {
+		ps = ss.ensurePeerStateLocked(peer)
+	}
+	if ps == nil || !ps.chainRequested {
+		ss.mu.Unlock()
+		return
+	}
+	ps.chainRequested = false
+	ps.chainRequestHead = 0
+	if ps.fetchTimer != nil && ps.inflight == 0 {
+		ps.fetchTimer.Stop()
+		ps.fetchTimer = nil
+	}
+	if len(inv.Ids) > 0 {
+		ps.inventoryResponses++
+	}
+	if ss.handler != nil {
+		if hps := ss.handler.lookupPeerState(peer); hps != nil {
+			hps.recordBlockActivity(time.Now())
+		}
+	}
+	var currentHead types.BlockID
+	if ss.chain != nil {
+		if head := ss.chain.CurrentBlock(); head != nil {
+			currentHead = head.ID()
+		}
+	}
+	if currentSolid := ss.solidBlockNum(); currentSolid > solidNum {
+		solidNum = currentSolid
+	}
+	precheckValid := false
+	if ss.chain != nil {
+		if currentHead == precheckHead {
+			precheckValid = true
+		} else if currentHead.Num > precheckHead.Num {
+			if solidNum > 0 && precheckHead.Num <= solidNum {
+				precheckValid = true
+			} else if existing, ok := ss.chain.BlockIDByNumber(precheckHead.Num); ok && existing.Hash == precheckHead.Hash {
+				precheckValid = true
+			}
+		}
+	}
+	candidates := syncdl.BuildInventoryCandidates(ids, &syncInventoryCandidateFactReader{
+		service:       ss,
+		peerState:     ps,
+		headNum:       currentHead.Num,
+		solidNum:      solidNum,
+		precheckHead:  precheckHead.Num,
+		precheckValid: precheckValid,
+		ids:           ids,
+		canonical:     canonicalKnown,
 	})
 
 	sessionApplier := &syncChainInventorySessionRunApplier{
@@ -1752,6 +1838,7 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 		Inventory: syncdl.ChainInventoryInput{
 			CurrentTarget:  ss.targetHeadNum.Load(),
 			MaxTarget:      maxTarget,
+			RequestHead:    reqHead,
 			ExistingQueued: len(ps.fetchList),
 			RemainNum:      inv.RemainNum,
 			InventoryLimit: maxChainInventorySize,
@@ -1760,19 +1847,43 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 	}, sessionApplier)
 	ss.mu.Unlock()
 
+	if inv.RemainNum > 0 && inventorySession.Inventory.Inventory.Done && len(ids) > 0 {
+		syncLog.Info("Ignoring non-advancing sync inventory from lagging peer",
+			"peer", peer.ID(),
+			"requestHead", reqHead,
+			"inventoryTip", ids[len(ids)-1].Num,
+			"reportedRemain", inv.RemainNum)
+	}
 	syncdl.ApplyChainInventoryPostLockPlan(inventorySession.Inventory.PostLock, syncChainInventoryPostLockApplier{service: ss})
 	syncdl.ApplyPostInventoryRunPostLockPlan(inventorySession.PostInventory.Plan, syncFetchRefillDispatchApplier{service: ss, out: sessionApplier.out}, sessionApplier)
 }
 
 type syncInventoryCandidateFactReader struct {
-	service   *SyncService
-	peerState *syncPeerState
-	headNum   uint64
+	service       *SyncService
+	peerState     *syncPeerState
+	headNum       uint64
+	solidNum      uint64
+	precheckHead  uint64
+	precheckValid bool
+	ids           []types.BlockID
+	canonical     []bool
+	nextIdx       int
 }
 
-func (r syncInventoryCandidateFactReader) HasCanonicalInventoryBlock(id types.BlockID) bool {
+func (r *syncInventoryCandidateFactReader) HasCanonicalInventoryBlock(id types.BlockID) bool {
+	idx := -1
+	if r.nextIdx < len(r.ids) && r.ids[r.nextIdx] == id {
+		idx = r.nextIdx
+		r.nextIdx++
+	}
 	if r.service == nil || r.service.chain == nil || id.Num > r.headNum {
 		return false
+	}
+	if r.solidNum > 0 && id.Num <= r.solidNum {
+		return true
+	}
+	if r.precheckValid && idx >= 0 && id.Num <= r.precheckHead {
+		return r.canonical[idx]
 	}
 	existing, ok := r.service.chain.BlockIDByNumber(id.Num)
 	return ok && existing.Hash == id.Hash
@@ -2023,6 +2134,9 @@ func (ss *SyncService) hasBlockOrRequestLocked(bid types.BlockID) bool {
 	}
 	headNum := ss.chain.CurrentBlock().Number()
 	if bid.Num <= headNum {
+		if solidNum := ss.solidBlockNum(); solidNum > 0 && bid.Num <= solidNum {
+			return true
+		}
 		if existing, ok := ss.chain.BlockIDByNumber(bid.Num); ok && existing.Hash == bid.Hash {
 			return true
 		}
@@ -3116,7 +3230,14 @@ func (a *syncFetchSlotApplier) RequestInventory(_ syncdl.FetchSlotPlan) {
 	// Always re-poll once a peer's local queue drains. java-tron may have
 	// produced new blocks while we were applying the previous batch; the
 	// one-id inventory response is what marks sync done.
+	head := a.currentHead
+	if head == 0 && a.service != nil && a.service.chain != nil {
+		if cur := a.service.chain.CurrentBlock(); cur != nil {
+			head = cur.Number()
+		}
+	}
 	a.peerState.chainRequested = true
+	a.peerState.chainRequestHead = head
 	a.service.armPeerFetchTimerLocked(a.peerState)
 }
 

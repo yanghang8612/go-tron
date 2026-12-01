@@ -1317,7 +1317,7 @@ func (s SessionProgress) EstimatedRemaining() int64 {
 	remain := int64(s.RetryListLen + s.BlockBufferLen)
 	for _, peer := range s.Peers {
 		remain += int64(peer.FetchListLen + peer.Inflight)
-		if peer.RemainNum > 0 {
+		if !peer.Done && peer.RemainNum > 0 {
 			remain += peer.RemainNum
 		}
 	}

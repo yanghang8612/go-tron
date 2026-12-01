@@ -29,6 +29,7 @@ type InventoryCandidateFactReader interface {
 type ChainInventoryInput struct {
 	CurrentTarget  uint64
 	MaxTarget      uint64
+	RequestHead    uint64
 	ExistingQueued int
 	RemainNum      int64
 	InventoryLimit int
@@ -247,9 +248,16 @@ func PlanChainInventory(in ChainInventoryInput) ChainInventoryPlan {
 		}
 	}
 	plan.QueuedAfter += len(plan.Accepted)
+	staleNonAdvancing := false
 	if len(in.Candidates) > 0 {
 		last := in.Candidates[len(in.Candidates)-1].ID
-		if last.Num > 0 {
+		// If we queued nothing and the peer's entire response stays at or below
+		// the local head advertised when SYNC_BLOCK_CHAIN was sent, re-polling
+		// the same lagging peer would receive an overlapping historical window.
+		if plan.QueuedAfter == 0 && in.RequestHead > 0 && last.Num <= in.RequestHead {
+			staleNonAdvancing = true
+		}
+		if last.Num > 0 && !staleNonAdvancing {
 			plan.Target = ObserveInventoryTarget(in.CurrentTarget, last.Num, in.RemainNum, in.InventoryLimit, in.MaxTarget)
 			plan.RemainNum = BoundInventoryRemain(in.RemainNum, plan.Target.Window.Max, plan.Target.Observed)
 			plan.HasTarget = true
@@ -259,7 +267,10 @@ func PlanChainInventory(in ChainInventoryInput) ChainInventoryPlan {
 			}
 		}
 	}
-	plan.Done = ShouldMarkInventoryDone(len(in.Candidates), plan.QueuedAfter, plan.RemainNum)
+	plan.Done = staleNonAdvancing || ShouldMarkInventoryDone(len(in.Candidates), plan.QueuedAfter, plan.RemainNum)
+	if plan.Done {
+		plan.RemainNum = 0
+	}
 	return plan.withSteps()
 }
 

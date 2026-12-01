@@ -41,6 +41,21 @@ func TestSessionProgressEstimatedRemainingFallsBackToQueues(t *testing.T) {
 	}
 }
 
+func TestSessionProgressEstimatedRemainingIgnoresDonePeerRemain(t *testing.T) {
+	progress := SessionProgress{
+		CurrentHead: 100,
+		TargetHead:  100,
+		Peers: []PeerProgress{
+			{Done: true, RemainNum: 119245},
+			{Done: false, FetchListLen: 2, Inflight: 1, RemainNum: 4},
+		},
+	}
+
+	if got := progress.EstimatedRemaining(); got != 7 {
+		t.Fatalf("EstimatedRemaining = %d, want 7 (ignoring Done peer's stale RemainNum)", got)
+	}
+}
+
 func TestPlanIdleDrainAfterRefill(t *testing.T) {
 	complete := SessionProgress{Syncing: true, CurrentHead: 9, TargetHead: 9, Peers: []PeerProgress{{Done: true}}}
 	finish := IdleDrainPlan{
