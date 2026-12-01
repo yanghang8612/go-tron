@@ -173,6 +173,33 @@ var (
 		Usage: "Maximum number of P2P peers",
 		Value: 30,
 	}
+	p2pActiveFlag = &cli.StringSliceFlag{
+		Name:  "p2p.active",
+		Usage: "Persistent outbound peer address (host:port), can be specified multiple times",
+	}
+	p2pPassiveFlag = &cli.StringSliceFlag{
+		Name:  "p2p.passive",
+		Usage: "Trusted inbound peer address or IP (host[:port]), can be specified multiple times",
+	}
+	p2pTrustIPFlag = &cli.StringSliceFlag{
+		Name:  "p2p.trust-ip",
+		Usage: "Trusted peer IP bypassing inbound bans, per-IP limits, and outbound slot reservation",
+	}
+	p2pMinActiveFlag = &cli.IntFlag{
+		Name:  "p2p.min-active",
+		Usage: "Minimum outbound peer slots reserved out of maxpeers (-1 = auto 3 when maxpeers>=8)",
+		Value: -1,
+	}
+	p2pInboundBanFlag = &cli.DurationFlag{
+		Name:  "p2p.inbound-ban",
+		Usage: "Cooldown applied to disconnected non-trust inbound IPs (-1s = auto 60s outside --dev)",
+		Value: -1 * time.Second,
+	}
+	pbftAgreeNodeCountFlag = &cli.IntFlag{
+		Name:  "pbft.agree-node-count",
+		Usage: "PBFT quorum signature count override (0 = mainnet default 19)",
+		Value: 0,
+	}
 	grpcPortFlag = &cli.IntFlag{
 		Name:  "grpc.port",
 		Usage: "gRPC Wallet service port (0 = disabled)",
@@ -458,6 +485,12 @@ var app = &cli.App{
 		genesisFileFlag,
 		seednodeFlag,
 		maxpeersFlag,
+		p2pActiveFlag,
+		p2pPassiveFlag,
+		p2pTrustIPFlag,
+		p2pMinActiveFlag,
+		p2pInboundBanFlag,
+		pbftAgreeNodeCountFlag,
 		verbosityFlag,
 		logFormatFlag,
 		logFileFlag,
@@ -1066,6 +1099,7 @@ func gtron(ctx *cli.Context) error {
 	// Create P2P layer
 	broadcaster := tnet.NewBroadcastService(nil)
 	handler := tnet.NewTronHandler(bc, pool, broadcaster)
+	handler.SetPbftAgreeNodeCount(cfg.PbftAgreeNodeCount)
 	syncService := tnet.NewSyncService(bc, handler)
 	if ctx.IsSet("sync.stop-at") {
 		stopHeight := ctx.Uint64("sync.stop-at")
@@ -1110,6 +1144,7 @@ func gtron(ctx *cli.Context) error {
 	if externalIP != "" {
 		discSvc.SetExternalIP(externalIP)
 	}
+	discSvc.SetTablePath(filepath.Join(cfg.DataDir, "p2p-discover-nodes.json"))
 
 	// Built-in bootstrap nodes are fed into the discovery routing table so the
 	// node can find peers even when no --seednode is set or all of them are
@@ -1126,16 +1161,21 @@ func gtron(ctx *cli.Context) error {
 	}
 
 	p2pServer := p2p.NewServer(p2p.ServerConfig{
-		ListenAddr:     fmt.Sprintf(":%d", cfg.P2PPort),
-		MaxPeers:       cfg.MaxPeers,
-		SeedNodes:      cfg.SeedNodes,
-		BootstrapNodes: bootstrapNodes,
-		Discovery:      discSvc,
-		PeerCachePath:  filepath.Join(cfg.DataDir, "p2p-peers"),
-		NodeID:         nodeID,
-		NetworkID:      networkID,
-		ExternalIP:     externalIP,
-		Port:           int32(cfg.P2PPort),
+		ListenAddr:           fmt.Sprintf(":%d", cfg.P2PPort),
+		MaxPeers:             cfg.MaxPeers,
+		SeedNodes:            cfg.SeedNodes,
+		ActiveNodes:          cfg.ActiveNodes,
+		PassiveNodes:         cfg.PassiveNodes,
+		TrustIPs:             cfg.TrustIPs,
+		MinActiveConnections: cfg.MinActiveConnections,
+		InboundBanDuration:   cfg.InboundBanDuration,
+		BootstrapNodes:       bootstrapNodes,
+		Discovery:            discSvc,
+		PeerCachePath:        filepath.Join(cfg.DataDir, "p2p-peers"),
+		NodeID:               nodeID,
+		NetworkID:            networkID,
+		ExternalIP:           externalIP,
+		Port:                 int32(cfg.P2PPort),
 	}, handler)
 	// onNewPeer fires on every pong, including from already-connected peers.
 	// The server suppresses dial-throttle noise while retaining real failures
@@ -1145,7 +1185,7 @@ func gtron(ctx *cli.Context) error {
 	handler.StartKeepAlive()
 	syncService.Start()
 	broadcaster.Start()
-	broadcaster.SetPeersFunc(handler.HandshakedPeers)
+	broadcaster.SetPeersFunc(handler.SyncedPeers)
 	backend.SetTxBroadcaster(broadcaster)
 	backend.SetPeerLister(func() []*tronapi.PeerInfo {
 		peers := handler.HandshakedPeers()
@@ -1196,10 +1236,12 @@ func gtron(ctx *cli.Context) error {
 		return info
 	})
 
-	// Wire PBFT block hook before node start so commit results are validated
-	// when blocks arrive via sync or broadcast.
+	// Wire PBFT hooks before node start so commit results are validated and
+	// local PREPREPARE transitions run when blocks/maintenance apply on any node.
 	pbftDataSync := handler.PbftDataSync()
 	bc.AddBlockHook(pbftDataSync.ProcessOnBlock)
+	bc.AddBlockHook(handler.PbftHandler().OnBlockApplied)
+	bc.AddMaintenanceHook(handler.PbftHandler().OnMaintenance)
 
 	// Create node and register services
 	stack, err := node.New(cfg)
@@ -1656,9 +1698,9 @@ func gtron(ctx *cli.Context) error {
 		}
 		pbftProducer := tnet.NewPbftProducer(bc, bc.DB(), p2pServer, syncService, srKeys...)
 		if pbftProducer != nil {
+			pbftProducer.SetHandler(handler.PbftHandler())
+			pbftProducer.SetPeersFunc(handler.HandshakedPeers)
 			handler.PbftHandler().SetProducer(pbftProducer)
-			bc.AddBlockHook(pbftProducer.OnBlockApplied)
-			bc.AddMaintenanceHook(pbftProducer.OnMaintenance)
 		}
 	}
 

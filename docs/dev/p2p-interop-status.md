@@ -169,3 +169,82 @@ config.conf.
   (M6b slice 2) but live byte-level cross-impl SR signing has not been
   validated. Needs mainnet SR private key + java-tron quorum on the other
   side.
+
+## ✅ P2P & Sync Parity Hardening + 3-Node Live Interop (2026-12-01)
+
+Aligned `p2p/`, `p2p/discover/`, `net/`, `net/sync/downloader/`, and PBFT wiring
+with `java-tron v4.8.2.4` and `io.github.tronprotocol:libp2p:2.2.9`, then
+validated against a live local `java-tron` `FullNode.jar` private chain
+(`networkId=0`, `chain_id=9999`, `p2p_version=0`):
+
+- **Protocol & security fixes verified in unit/race suites**:
+  - Strict `< MaxMessageSize` (5 MiB) frame checks + bounded `snappy.DecodedLen`
+    decompression + `CompressMessage.Type` validation.
+  - Libp2p passive/active handshake direction parity, `HelloMessage.code`
+    `DisconnectCode` mapping, inbound `StatusMessage (0xFC)` probes, dynamic
+    compression negotiation (`Version >= 1`), IPv6 `Endpoint` encoding,
+    idle-aware 2s keepalive (`PING_TIMEOUT`), non-blocking `acceptLoop`, and
+    inbound listen-address deduplication against seed/candidate redials.
+  - Kademlia discovery `ValidNode` / `networkID` / `Pong.Echo` checks and
+    unsolicited `Pong` / `Neighbours` rejection.
+  - Reverse sync `CHAIN_INVENTORY` anchor-inclusive responses (`unForkId` +
+    single-item `[head]` when caught up with `RemainNum=0`), app-layer `Hello`
+    validations (`CodeVersion`, `INCOMPATIBLE_VERSION`, `LIGHT_NODE_SYNC_FAIL`,
+    `FORKED`), sync-only rate limits & 100-block fetch cap, Adv/sync isolation,
+    `trxCache` + 1 MB `MsgTrxs` batching, sync `MsgPbftCommitMsg` emission, and
+    full-node local-only `PREPREPARE` hooks (`OnBlockApplied` / `OnMaintenance`).
+- **Live interop verified against `java-tron` `FullNode.jar` (2026-12-01)**:
+  - `TestJavaTronDiscoverPing` & `TestJavaTronHandshake`: PASS.
+  - `scripts/system_test_cross.sh`: **13 passed, 0 failed, 1 skipped** (`SR totalMissed` omitted when 0; `gtron` synced `#0 -> #82`, byte-identical `#1`/`#41`/`#82` blockIDs & SR counters).
+  - 3-node chain (`java-tron A -> gtron B -> java-tron C`):
+    - **Forward & reverse sync**: `gtron B` caught up to `A` (`#103`), and follower
+      `java-tron C` (connected solely to `gtron B`) reverse-synced `#0 -> #114`
+      with byte-identical blockIDs across A/B/C at `#1`, `#10`, `#50`, and `#114`.
+    - **Keepalive & live block gossip**: sustained 27s run (past the 20s libp2p
+      keepalive threshold), all three nodes advanced `#114 -> #123` with zero
+      protocol/sync errors (`BAD_PROTOCOL`, `BAD_MESSAGE`, `PING_TIMEOUT`,
+      `blockIds is empty`, or `unlinked block`).
+    - **Live TX relay**: 1 TRX transfer signed via `cmd/txsign` and submitted
+      only to `gtron B` was mined on `java-tron A` and synced back to
+      `java-tron C` in block `#131`.
+
+## ✅ Phase 2 Hardening, Pool Governance & Live `allowPBFT=1` Interop (2026-12-01)
+
+- **Transport, pool governance & anti-abuse hardened and `-race` tested**:
+  - `Peer` write serialization (`writeMu` between `writeLoop` and
+    `GoodbyeAndClose`) and cumulative moving average RTT tracking
+    (`AvgLatencyMs()` from outbound handshake + solicited `KEEP_ALIVE_PONG`).
+  - Active `StatusMessage (0xFC)` probing (`ProbeStatus` /
+    `Server.ProbePeerStatus` in `p2p/detect.go`) and connection pool governance:
+    `--p2p.active`, `--p2p.passive`, `--p2p.trust-ip`, `--p2p.min-active`
+    (reserving outbound slots), and `--p2p.inbound-ban` (`DisconnectCodeTimeBanned = 3`
+    for non-trusted inbound IPs).
+  - App-layer anti-abuse & sync guards matching `FetchInvDataMsgHandler` /
+    `SyncBlockChainMsgHandler`: per-peer `advInvSpread` populated via
+    `BroadcastService` flush callback (rejecting unadvertised `FETCH_INV_DATA(TRX)`
+    and isolating Adv vs Sync block fetches), `SyncBlockChain` `lastSyncBlockNum`
+    monotonicity check, and per-peer `syncBlockCache` range/duplicate rejection.
+  - Kademlia discovery (`p2p/discover`): full-bucket LRU liveness ping before
+    replacement (`AddOrCheck`), solicited `Pong` RTT measurement (`Node.RTT`),
+    and atomic JSON routing-table persistence (`<datadir>/p2p-discover-nodes.json`).
+  - Configurable `--pbft.agree-node-count` across `PbftHandler`,
+    `PbftDataSyncHandler`, and `TronHandler` (`0` defaults to mainnet `19`,
+    overridable for small/private SR sets).
+- **Live `allowPBFT = 1` & active `0xFC` probe verified against `java-tron` `FullNode.jar` (2026-12-01)**:
+  - `TestJavaTronStatusProbe` (`JAVA_TRON_ADDR=127.0.0.1:18988 JAVA_TRON_NETWORK=0`):
+    **PASS** (`networkId=0 version=0 maxConn=30 curConn=0 remain=30 rtt=52.25ms`).
+  - 3-node `allowPBFT = 1` chain (`agreeNodeCount=1`, `java-tron` Witness A
+    `#18988` -> `gtron` B `#18989` -> `java-tron` Follower C `#18990`, with C
+    connected solely to `gtron B`):
+    - **Full & PBFT state-machine parity**: `gtron B` synced from Witness A and
+      advanced through `#36` with byte-identical `/wallet/getnowblock` AND
+      `/walletpbft/getnowblock` (`#36 == #36 == #36`, hash `0000000000000024e7e1c997baf3527cb26901eebec2d139d479e81291a9d379`),
+      including synced PBFT `#5` (`0000000000000005abb372258d6dbec1e2683204044ab704e83fe155e82dd227`).
+    - **Reverse `PBFT_COMMIT_MSG (0x14)` sync & live `PBFT_MSG (0x34)` forwarding**:
+      `java-tron C` received `PBFT_COMMIT_MSG` batches from `gtron B` during `#0..#30`
+      catch-up and live `PREPARE`/`COMMIT` relays for `#31..#36`, advancing both
+      `/wallet/getnowblock` and `/walletpbft/getnowblock` cleanly to `#36` with zero
+      `BAD_PROTOCOL`, `BAD_MESSAGE`, or `PING_TIMEOUT` errors across A/B/C.
+- **Verification suite**: `go vet ./...`, `go test -tags=integration -c -o /dev/null ./p2p`,
+  `go test -race ./p2p/... ./net/... -count=1`, `go test ./cmd/gtron/... -count=1`,
+  and `make gtron-pure` all pass after final code changes.
