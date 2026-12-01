@@ -24,8 +24,10 @@ type Peer struct {
 	// remote TCP IP and Hello.From.Port, used to avoid dialing seeds/candidates
 	// already connected inbound.
 	remoteListenAddr string
-	handler          Handler
+	handler         Handler
 	writeCh         chan msgFrame
+	ctrlWriteCh     chan msgFrame
+	writeQueueBytes atomic.Int64
 	writeMu         sync.Mutex
 	quit            chan struct{}
 	closed          atomic.Bool
@@ -46,6 +48,7 @@ type Peer struct {
 	waitForPong   atomic.Bool
 	// latencyMu guards cumulative moving average RTT state (libp2p Channel.updateAvgLatency).
 	latencyMu    sync.Mutex
+	totalLatencyMs int64
 	avgLatencyMs int64
 	latencyCount int64
 	// compress toggles CompressMessage framing (UpgradeController.supportCompress).
@@ -69,11 +72,15 @@ const (
 	peerWriteDropSummaryInterval = time.Minute
 	defaultKeepaliveTick         = 2 * time.Second
 	defaultReadTimeout           = 60 * time.Second
+	defaultWriteTimeout          = 15 * time.Second
+	maxWriteQueueBytes           = 32 << 20
+	maxKeepAlivePayloadSize      = 256
 )
 
 type msgFrame struct {
-	code    byte
-	payload []byte
+	code        byte
+	payload     []byte
+	queuedBytes int64
 }
 
 // NewPeer creates a new Peer wrapping a TCP connection.
@@ -84,6 +91,7 @@ func NewPeer(conn net.Conn, id string, inbound bool, handler Handler) *Peer {
 		inbound:             inbound,
 		handler:             handler,
 		writeCh:             make(chan msgFrame, 256),
+		ctrlWriteCh:         make(chan msgFrame, 32),
 		quit:                make(chan struct{}),
 		pingIdleTimeout:     KeepAliveTimeout,
 		pingResponseTimeout: KeepAliveTimeout,
@@ -137,9 +145,9 @@ func (p *Peer) UpdateLatency(d time.Duration) {
 	}
 	ms := d.Milliseconds()
 	p.latencyMu.Lock()
-	total := p.avgLatencyMs * p.latencyCount
+	p.totalLatencyMs += ms
 	p.latencyCount++
-	p.avgLatencyMs = (total + ms) / p.latencyCount
+	p.avgLatencyMs = p.totalLatencyMs / p.latencyCount
 	p.latencyMu.Unlock()
 }
 
@@ -158,6 +166,14 @@ func (p *Peer) ID() string { return p.id }
 
 // Inbound returns true if the peer connected to us (vs us dialing them).
 func (p *Peer) Inbound() bool { return p.inbound }
+
+// RemoteNodeID returns the hex-encoded libp2p node ID learned during handshake.
+func (p *Peer) RemoteNodeID() string {
+	if p == nil {
+		return ""
+	}
+	return p.remoteNodeID
+}
 
 // RecordDisconnectCause stores the first concrete reason observed while the
 // connection is closing. A later EOF must not overwrite an application or
@@ -191,7 +207,9 @@ func (p *Peer) Start() {
 func (p *Peer) Stop() {
 	if p.closed.CompareAndSwap(false, true) {
 		close(p.quit)
-		p.conn.Close()
+		if p.conn != nil {
+			p.conn.Close()
+		}
 	}
 	p.wg.Wait()
 }
@@ -202,16 +220,71 @@ func (p *Peer) Stop() {
 func (p *Peer) Close() {
 	if p.closed.CompareAndSwap(false, true) {
 		close(p.quit)
-		p.conn.Close()
+		if p.conn != nil {
+			p.conn.Close()
+		}
+	}
+}
+
+func isPriorityControlCode(code byte) bool {
+	switch code {
+	case MsgLibp2pKeepAlivePing,
+		MsgLibp2pKeepAlivePong,
+		MsgLibp2pDisconnect,
+		MsgDisconnect,
+		MsgHello,
+		MsgPing,
+		MsgPong,
+		MsgPbftMsg:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *Peer) sendControl(code byte, payload []byte) bool {
+	if p == nil || p.closed.Load() {
+		return false
+	}
+	if p.ctrlWriteCh == nil {
+		p.ctrlWriteCh = p.writeCh
+	}
+	select {
+	case p.ctrlWriteCh <- msgFrame{code: code, payload: payload}:
+		return true
+	case <-p.quit:
+		return false
+	default:
+		p.reportWriteDrop(code, time.Now())
+		return false
 	}
 }
 
 // Send queues a message for sending. Non-blocking; drops if buffer full.
 func (p *Peer) Send(code byte, payload []byte) {
+	if p == nil || p.closed.Load() {
+		return
+	}
+	if isPriorityControlCode(code) {
+		p.sendControl(code, payload)
+		return
+	}
+	sz := int64(len(payload))
+	if sz > 0 && p.writeQueueBytes.Add(sz) > maxWriteQueueBytes {
+		p.writeQueueBytes.Add(-sz)
+		p.reportWriteDrop(code, time.Now())
+		return
+	}
 	select {
-	case p.writeCh <- msgFrame{code, payload}:
+	case p.writeCh <- msgFrame{code: code, payload: payload, queuedBytes: sz}:
 	case <-p.quit:
+		if sz > 0 {
+			p.writeQueueBytes.Add(-sz)
+		}
 	default:
+		if sz > 0 {
+			p.writeQueueBytes.Add(-sz)
+		}
 		p.reportWriteDrop(code, time.Now())
 	}
 }
@@ -259,12 +332,12 @@ func (p *Peer) GoodbyeAndClose(reason p2ppb.DisconnectReason) {
 			if compressed {
 				if wrapErr == nil {
 					if werr := WriteFrameBody(p.conn, body); werr == nil {
-						TCPTraffic.AddOut(len(body))
+						TCPTraffic.AddOut(varint32Size(uint32(len(body))) + len(body))
 					}
 				}
 			} else {
 				if werr := WriteMsg(p.conn, MsgLibp2pDisconnect, payload); werr == nil {
-					TCPTraffic.AddOut(1 + len(payload))
+					TCPTraffic.AddOut(varint32Size(uint32(1+len(payload))) + 1 + len(payload))
 				}
 			}
 		}
@@ -283,15 +356,22 @@ func (p *Peer) readLoop() {
 	const maxReusableFrameBodyCapacity = 256 << 10
 	var frameBuf []byte
 	for {
-		if rt := time.Duration(p.readTimeoutNanos.Load()); rt > 0 && p.conn != nil {
-			_ = p.conn.SetReadDeadline(time.Now().Add(rt))
+		if p.conn != nil {
+			if rt := time.Duration(p.readTimeoutNanos.Load()); rt > 0 {
+				_ = p.conn.SetReadDeadline(time.Now().Add(rt))
+			} else {
+				_ = p.conn.SetReadDeadline(time.Time{})
+			}
 		}
-		body, err := readFrameBodyInto(p.conn, frameBuf)
+		body, wireLen, err := readFrameBodyLimit(p.conn, frameBuf, MaxMessageSize)
 		if err != nil {
+			if wireLen > 0 {
+				TCPTraffic.AddIn(wireLen)
+			}
 			p.RecordDisconnectCause("read: " + err.Error())
 			return
 		}
-		TCPTraffic.AddIn(len(body))
+		TCPTraffic.AddIn(wireLen)
 		var code byte
 		var payload []byte
 		if p.compress.Load() {
@@ -305,19 +385,35 @@ func (p *Peer) readLoop() {
 			code = body[0]
 			payload = append([]byte(nil), body[1:]...)
 		}
-		p.lastSeenNanos.Store(time.Now().UnixNano())
 		switch code {
 		case MsgLibp2pKeepAlivePing:
+			if len(payload) > maxKeepAlivePayloadSize {
+				p.RecordDisconnectCause("oversized keepalive ping")
+				return
+			}
+			p.lastSeenNanos.Store(time.Now().UnixNano())
 			// Echo back as pong — include the caller's timestamp payload so the
 			// remote can measure RTT if desired.
-			p.Send(MsgLibp2pKeepAlivePong, payload)
+			p.sendControl(MsgLibp2pKeepAlivePong, payload)
 		case MsgLibp2pKeepAlivePong:
+			if len(payload) > maxKeepAlivePayloadSize {
+				p.RecordDisconnectCause("oversized keepalive pong")
+				return
+			}
+			if len(payload) > 0 {
+				if _, err := ParseKeepAlive(payload); err != nil {
+					p.RecordDisconnectCause("invalid keepalive pong")
+					return
+				}
+			}
+			p.lastSeenNanos.Store(time.Now().UnixNano())
 			if p.waitForPong.CompareAndSwap(true, false) {
 				if sent := p.pingSentNanos.Load(); sent > 0 {
 					p.UpdateLatency(time.Since(time.Unix(0, sent)))
 				}
 			}
 		case MsgLibp2pDisconnect:
+			p.lastSeenNanos.Store(time.Now().UnixNano())
 			// Peer told us to go away; close gracefully.
 			if msg, err := ParseDisconnect(payload); err == nil {
 				p.RecordDisconnectCause("libp2p disconnect: " + msg.Reason.String())
@@ -328,10 +424,11 @@ func (p *Peer) readLoop() {
 			}
 			return
 		case MsgLibp2pStatus:
-			// Accept but ignore — application layer doesn't consume this yet.
+			// Accept but ignore — do not refresh idle timer on unexpected post-handshake STATUS.
 		case MsgLibp2pHello:
-			// A second HELLO after the handshake is unexpected; drop silently.
+			// A second HELLO after the handshake is unexpected; drop without refreshing idle timer.
 		default:
+			p.lastSeenNanos.Store(time.Now().UnixNano())
 			p.handler.OnMessage(p, code, payload)
 		}
 		if cap(body) <= maxReusableFrameBodyCapacity {
@@ -344,36 +441,55 @@ func (p *Peer) readLoop() {
 
 func (p *Peer) writeLoop() {
 	defer p.wg.Done()
+	defer p.Close()
 	for {
+		var msg msgFrame
 		select {
-		case msg := <-p.writeCh:
-			if p.compress.Load() {
-				body, err := WrapPostHandshake(msg.code, msg.payload)
-				if err != nil {
-					peerLog.Warn("Peer frame wrap failed",
-						"peer", p.id, "msg", MsgName(msg.code), "err", err)
-					return
-				}
-				p.writeMu.Lock()
-				writeErr := WriteFrameBody(p.conn, body)
-				p.writeMu.Unlock()
-				if writeErr != nil {
-					return
-				}
-				TCPTraffic.AddOut(len(body))
-			} else {
-				p.writeMu.Lock()
-				writeErr := WriteMsg(p.conn, msg.code, msg.payload)
-				p.writeMu.Unlock()
-				if writeErr != nil {
-					return
-				}
-				TCPTraffic.AddOut(1 + len(msg.payload))
+		case msg = <-p.ctrlWriteCh:
+		default:
+			select {
+			case msg = <-p.ctrlWriteCh:
+			case msg = <-p.writeCh:
+			case <-p.quit:
+				return
 			}
-			p.lastSendNanos.Store(time.Now().UnixNano())
-		case <-p.quit:
-			return
 		}
+		if msg.queuedBytes > 0 {
+			p.writeQueueBytes.Add(-msg.queuedBytes)
+		}
+		if p.compress.Load() {
+			body, err := WrapPostHandshake(msg.code, msg.payload)
+			if err != nil {
+				p.RecordDisconnectCause("wrap: " + err.Error())
+				peerLog.Warn("Peer frame wrap failed",
+					"peer", p.id, "msg", MsgName(msg.code), "err", err)
+				return
+			}
+			p.writeMu.Lock()
+			if p.conn != nil {
+				_ = p.conn.SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
+			}
+			writeErr := WriteFrameBody(p.conn, body)
+			p.writeMu.Unlock()
+			if writeErr != nil {
+				p.RecordDisconnectCause("write: " + writeErr.Error())
+				return
+			}
+			TCPTraffic.AddOut(varint32Size(uint32(len(body))) + len(body))
+		} else {
+			p.writeMu.Lock()
+			if p.conn != nil {
+				_ = p.conn.SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
+			}
+			writeErr := WriteMsg(p.conn, msg.code, msg.payload)
+			p.writeMu.Unlock()
+			if writeErr != nil {
+				p.RecordDisconnectCause("write: " + writeErr.Error())
+				return
+			}
+			TCPTraffic.AddOut(varint32Size(uint32(1+len(msg.payload))) + 1 + len(msg.payload))
+		}
+		p.lastSendNanos.Store(time.Now().UnixNano())
 	}
 }
 
@@ -417,9 +533,10 @@ func (p *Peer) keepaliveLoop() {
 			if now.Sub(lastSend) > idleTimeout || now.Sub(lastSeen) > idleTimeout {
 				ka := BuildKeepAlive()
 				if payload, err := EncodeKeepAlive(ka); err == nil {
-					p.pingSentNanos.Store(now.UnixNano())
-					p.waitForPong.Store(true)
-					p.Send(MsgLibp2pKeepAlivePing, payload)
+					if p.sendControl(MsgLibp2pKeepAlivePing, payload) {
+						p.pingSentNanos.Store(now.UnixNano())
+						p.waitForPong.Store(true)
+					}
 				}
 			}
 		case <-p.quit:
@@ -431,7 +548,11 @@ func (p *Peer) keepaliveLoop() {
 func (p *Peer) disconnect() {
 	if p.closed.CompareAndSwap(false, true) {
 		close(p.quit)
-		p.conn.Close()
+		if p.conn != nil {
+			p.conn.Close()
+		}
 	}
-	p.handler.OnPeerDisconnected(p)
+	if p.handler != nil {
+		p.handler.OnPeerDisconnected(p)
+	}
 }

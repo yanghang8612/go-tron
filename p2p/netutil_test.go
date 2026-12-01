@@ -43,4 +43,25 @@ func TestDetectExternalIPRacesAndValidates(t *testing.T) {
 	if got := detectExternalIP(context.Background(), []string{badSrv.URL}, true, 150*time.Millisecond); got != "" {
 		t.Fatalf("expected empty string on failed probes, got %q", got)
 	}
+
+	// Reject loopback, RFC1918 private, unspecified, link-local metadata IPs, and HTTP redirects.
+	for _, bogus := range []string{"127.0.0.1", "10.0.0.1", "0.0.0.0", "169.254.169.254"} {
+		bogus := bogus
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(bogus + "\n"))
+		}))
+		got := detectExternalIP(context.Background(), []string{srv.URL}, true, 200*time.Millisecond)
+		srv.Close()
+		if got != "" {
+			t.Fatalf("expected non-public IP %q to be rejected, got %q", bogus, got)
+		}
+	}
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, goodV4Srv.URL, http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+	if got := detectExternalIP(context.Background(), []string{redirectSrv.URL}, true, 200*time.Millisecond); got != "" {
+		t.Fatalf("expected redirect response to be rejected, got %q", got)
+	}
 }

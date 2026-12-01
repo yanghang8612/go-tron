@@ -10,16 +10,16 @@ import (
 )
 
 var (
-	// defaultIPv4ProbeURLs mirrors org.tron.p2p.base.Constant.ipV4Urls.
+	// defaultIPv4ProbeURLs mirrors org.tron.p2p.base.Constant.ipV4Urls (HTTPS-only).
 	defaultIPv4ProbeURLs = []string{
-		"http://checkip.amazonaws.com",
+		"https://checkip.amazonaws.com",
 		"https://ifconfig.me/ip",
 		"https://4.ipw.cn/",
 	}
-	// defaultIPv6ProbeURLs mirrors org.tron.p2p.base.Constant.ipV6Urls.
+	// defaultIPv6ProbeURLs mirrors org.tron.p2p.base.Constant.ipV6Urls (HTTPS-only).
 	defaultIPv6ProbeURLs = []string{
 		"https://v6.ident.me",
-		"http://6.ipw.cn/",
+		"https://6.ipw.cn/",
 		"https://api6.ipify.org",
 		"https://ipv6.icanhazip.com",
 	}
@@ -27,13 +27,28 @@ var (
 
 const defaultIPProbeTimeout = 3 * time.Second
 
-// DetectExternalIPv4 races HTTP external-IP services matching libp2p
-// NetUtil.getExternalIpV4, falling back to LanIPv4 (or "127.0.0.1") if none respond.
-func DetectExternalIPv4(ctx context.Context) string {
-	if ip := detectExternalIP(ctx, defaultIPv4ProbeURLs, true, defaultIPProbeTimeout); ip != "" {
-		return ip
+func isPublicIP(ip net.IP) bool {
+	if ip == nil {
+		return false
 	}
-	return LanIPv4()
+	if ip4 := ip.To4(); ip4 != nil {
+		ip = ip4
+		if ip.Equal(net.IPv4bcast) {
+			return false
+		}
+	}
+	return !ip.IsUnspecified() &&
+		!ip.IsLoopback() &&
+		!ip.IsLinkLocalUnicast() &&
+		!ip.IsLinkLocalMulticast() &&
+		!ip.IsMulticast() &&
+		!ip.IsPrivate()
+}
+
+// DetectExternalIPv4 races HTTPS external-IP services, returning "" if all probes fail
+// (so callers can apply explicit loopback/NAT warnings rather than advertising a private LAN IP).
+func DetectExternalIPv4(ctx context.Context) string {
+	return detectExternalIP(ctx, defaultIPv4ProbeURLs, true, defaultIPProbeTimeout)
 }
 
 // DetectExternalIPv6 races HTTP external-IPv6 services matching libp2p
@@ -56,7 +71,16 @@ func detectExternalIP(ctx context.Context, urls []string, wantV4 bool, timeout t
 	defer cancel()
 
 	ch := make(chan string, len(urls))
-	client := &http.Client{Timeout: timeout}
+	// Bypass env HTTP_PROXY/HTTPS_PROXY and disallow redirects so proxies/MITM cannot spoof external IP.
+	transport := &http.Transport{Proxy: nil}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	for _, rawURL := range urls {
 		go func(u string) {
 			req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, u, nil)
@@ -81,7 +105,7 @@ func detectExternalIP(ctx context.Context, urls []string, wantV4 bool, timeout t
 			}
 			candidate := strings.TrimSpace(string(body))
 			ip := net.ParseIP(candidate)
-			if ip == nil {
+			if !isPublicIP(ip) {
 				ch <- ""
 				return
 			}

@@ -1,9 +1,12 @@
 package p2p
 
 import (
+	"context"
 	"fmt"
+	"math"
 	"net"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -38,10 +41,25 @@ func ProbeStatus(
 	networkID, version, maxConn, curConn int32,
 	timeout time.Duration,
 ) (*StatusProbeResult, error) {
+	return ProbeStatusCtx(context.Background(), addr, localEP, networkID, version, maxConn, curConn, timeout)
+}
+
+// ProbeStatusCtx is the context-aware variant of ProbeStatus.
+func ProbeStatusCtx(
+	ctx context.Context,
+	addr string,
+	localEP *corepb.Endpoint,
+	networkID, version, maxConn, curConn int32,
+	timeout time.Duration,
+) (*StatusProbeResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if timeout <= 0 {
 		timeout = defaultStatusProbeTimeout
 	}
-	conn, err := net.DialTimeout("tcp", addr, timeout)
+	dialer := &net.Dialer{Timeout: timeout}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
@@ -57,10 +75,12 @@ func ProbeStatus(
 	if err := WriteMsg(conn, MsgLibp2pStatus, payload); err != nil {
 		return nil, fmt.Errorf("send status: %w", err)
 	}
-	code, respPayload, err := ReadMsg(conn)
+	TCPTraffic.AddOut(varint32Size(uint32(1+len(payload))) + 1 + len(payload))
+	code, respPayload, err := ReadMsgLimit(conn, MaxHandshakeMessageSize)
 	if err != nil {
 		return nil, fmt.Errorf("read status: %w", err)
 	}
+	TCPTraffic.AddIn(varint32Size(uint32(1+len(respPayload))) + 1 + len(respPayload))
 	if code != MsgLibp2pStatus {
 		return nil, fmt.Errorf("expected STATUS (0x%02x), got 0x%02x", MsgLibp2pStatus, code)
 	}
@@ -68,24 +88,35 @@ func ProbeStatus(
 	if err != nil {
 		return nil, err
 	}
-	remain := resp.MaxConnections - resp.CurrentConnections
-	if remain < 0 {
-		remain = 0
+	if resp.NetworkId != networkID {
+		return nil, fmt.Errorf("status network mismatch: got %d want %d", resp.NetworkId, networkID)
+	}
+	remain64 := int64(resp.MaxConnections) - int64(resp.CurrentConnections)
+	if remain64 < 0 {
+		remain64 = 0
+	} else if remain64 > math.MaxInt32 {
+		remain64 = math.MaxInt32
 	}
 	return &StatusProbeResult{
 		Status:            resp,
 		RTT:               time.Since(start),
-		RemainConnections: remain,
+		RemainConnections: int32(remain64),
 	}, nil
 }
 
 // ProbePeerStatus queries a remote endpoint's libp2p STATUS (0xFC) using this
 // server's local identity, network ID, version, and current connection counts.
 func (s *Server) ProbePeerStatus(addr string, timeout time.Duration) (*StatusProbeResult, error) {
+	return s.ProbePeerStatusCtx(context.Background(), addr, timeout)
+}
+
+// ProbePeerStatusCtx is the context-aware variant of ProbePeerStatus.
+func (s *Server) ProbePeerStatusCtx(ctx context.Context, addr string, timeout time.Duration) (*StatusProbeResult, error) {
 	if s == nil {
 		return nil, fmt.Errorf("nil p2p server")
 	}
-	return ProbeStatus(
+	return ProbeStatusCtx(
+		ctx,
 		addr,
 		s.LocalEndpoint(),
 		s.config.NetworkID,
@@ -108,12 +139,14 @@ type nodeDetectStat struct {
 // and ranks connectable endpoints with remaining slots by lowest RTT.
 // Mirrors libp2p:2.2.9 NodeDetectService.
 type NodeDetector struct {
-	probe    func(addr string) (*StatusProbeResult, error)
+	probe    func(ctx context.Context, addr string) (*StatusProbeResult, error)
 	interval time.Duration
 
 	mu       sync.Mutex
 	stats    map[string]*nodeDetectStat
 	bad      map[string]time.Time
+	ctx      context.Context
+	cancel   context.CancelFunc
 	quit     chan struct{}
 	stopOnce sync.Once
 	wg       sync.WaitGroup
@@ -122,11 +155,26 @@ type NodeDetector struct {
 // NewNodeDetector constructs a background detector using probe to query remote
 // endpoints.
 func NewNodeDetector(probe func(addr string) (*StatusProbeResult, error)) *NodeDetector {
+	var wrap func(context.Context, string) (*StatusProbeResult, error)
+	if probe != nil {
+		wrap = func(_ context.Context, addr string) (*StatusProbeResult, error) {
+			return probe(addr)
+		}
+	}
+	return NewNodeDetectorContext(wrap)
+}
+
+// NewNodeDetectorContext constructs a background detector whose probe receives
+// a context cancelled on Stop().
+func NewNodeDetectorContext(probe func(ctx context.Context, addr string) (*StatusProbeResult, error)) *NodeDetector {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &NodeDetector{
 		probe:    probe,
 		interval: detectorCycleDefault,
 		stats:    make(map[string]*nodeDetectStat),
 		bad:      make(map[string]time.Time),
+		ctx:      ctx,
+		cancel:   cancel,
 		quit:     make(chan struct{}),
 	}
 }
@@ -162,8 +210,29 @@ func (d *NodeDetector) Stop() {
 	if d == nil {
 		return
 	}
-	d.stopOnce.Do(func() { close(d.quit) })
+	d.stopOnce.Do(func() {
+		close(d.quit)
+		if d.cancel != nil {
+			d.cancel()
+		}
+	})
 	d.wg.Wait()
+}
+
+func normalizeDetectAddr(addr string) string {
+	host, portText, err := net.SplitHostPort(addr)
+	if err != nil {
+		return ""
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port <= 0 || port > 65535 {
+		return ""
+	}
+	nh := normalizeHost(host)
+	if nh == "" {
+		return ""
+	}
+	return net.JoinHostPort(nh, strconv.Itoa(port))
 }
 
 // AddCandidates queues candidate host:port addresses for probing unless they are
@@ -176,25 +245,38 @@ func (d *NodeDetector) AddCandidates(addrs []string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, addr := range addrs {
-		if !validCachedPeerAddress(addr) {
+		normAddr := normalizeDetectAddr(addr)
+		if normAddr == "" {
 			continue
 		}
-		if _, exists := d.stats[addr]; exists {
+		if _, exists := d.stats[normAddr]; exists {
 			continue
+		}
+		if exp, isBad := d.bad[normAddr]; isBad {
+			if now.Before(exp) {
+				continue
+			}
+			delete(d.bad, normAddr)
 		}
 		if len(d.stats) >= detectorMaxNodes {
-			break
-		}
-		host := normalizeHost(addr)
-		if host != "" {
-			if exp, isBad := d.bad[host]; isBad {
-				if now.Before(exp) {
-					continue
+			// Evict one full-capacity (remain == 0) stale entry if present so
+			// full nodes cannot permanently starve new candidates.
+			var evictKey string
+			var oldestProbed time.Time
+			for k, st := range d.stats {
+				if st.ok && st.remain <= 0 {
+					if evictKey == "" || st.lastProbed.Before(oldestProbed) {
+						evictKey = k
+						oldestProbed = st.lastProbed
+					}
 				}
-				delete(d.bad, host)
 			}
+			if evictKey == "" {
+				break
+			}
+			delete(d.stats, evictKey)
 		}
-		d.stats[addr] = &nodeDetectStat{addr: addr}
+		d.stats[normAddr] = &nodeDetectStat{addr: normAddr}
 	}
 }
 
@@ -225,7 +307,11 @@ func (d *NodeDetector) ProbeOnce(now time.Time, maxBatch int) {
 		addrs[i] = st.addr
 		st.lastProbed = now
 	}
+	baseCtx := d.ctx
 	d.mu.Unlock()
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 
 	if len(addrs) == 0 {
 		return
@@ -242,7 +328,7 @@ func (d *NodeDetector) ProbeOnce(now time.Time, maxBatch int) {
 		wg.Add(1)
 		go func(target string) {
 			defer wg.Done()
-			res, err := d.probe(target)
+			res, err := d.probe(baseCtx, target)
 			results <- outcome{addr: target, res: res, err: err}
 		}(addr)
 	}
@@ -266,7 +352,7 @@ func (d *NodeDetector) ProbeOnce(now time.Time, maxBatch int) {
 			continue
 		}
 		delete(d.stats, out.addr)
-		if host := normalizeHost(out.addr); host != "" {
+		if normAddr := normalizeDetectAddr(out.addr); normAddr != "" {
 			if len(d.bad) >= detectorBadMax {
 				for k, exp := range d.bad {
 					if !doneAt.Before(exp) {
@@ -280,7 +366,7 @@ func (d *NodeDetector) ProbeOnce(now time.Time, maxBatch int) {
 					}
 				}
 			}
-			d.bad[host] = doneAt.Add(detectorBadTTL)
+			d.bad[normAddr] = doneAt.Add(detectorBadTTL)
 		}
 	}
 }

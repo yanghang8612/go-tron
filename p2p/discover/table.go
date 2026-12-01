@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 )
 
@@ -53,19 +54,27 @@ func NewTable(localID []byte) *Table {
 	return t
 }
 
+func bucketIndex(localID, id []byte) int {
+	d := LogDist(localID, id) - 1
+	if d < 0 {
+		return 0
+	}
+	if d >= NumBuckets {
+		return NumBuckets - 1
+	}
+	return d
+}
+
 // Add inserts a node into the appropriate bucket.
 // Nodes with the same ID as localID are ignored.
 func (t *Table) Add(n *Node) {
-	if string(n.ID) == string(t.localID) {
+	if n == nil || string(n.ID) == string(t.localID) {
 		return
 	}
-	d := LogDist(t.localID, n.ID)
-	if d >= NumBuckets {
-		d = NumBuckets - 1
-	}
+	idx := bucketIndex(t.localID, n.ID)
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.buckets[d].add(n)
+	t.buckets[idx].add(n)
 }
 
 // AddOrCheck inserts n if its bucket has room or n is already present.
@@ -76,13 +85,10 @@ func (t *Table) AddOrCheck(n *Node) (evictCandidate *Node, added bool) {
 	if n == nil || string(n.ID) == string(t.localID) {
 		return nil, false
 	}
-	d := LogDist(t.localID, n.ID)
-	if d >= NumBuckets {
-		d = NumBuckets - 1
-	}
+	idx := bucketIndex(t.localID, n.ID)
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	b := t.buckets[d]
+	b := t.buckets[idx]
 	for i, e := range b.entries {
 		if string(e.ID) == string(n.ID) {
 			b.entries = append(b.entries[:i], b.entries[i+1:]...)
@@ -110,7 +116,8 @@ func (t *Table) Entries() []*Node {
 
 type persistedNode struct {
 	ID   string `json:"id"`
-	IP   string `json:"ip"`
+	IP   string `json:"ip,omitempty"`
+	IPv6 string `json:"ipv6,omitempty"`
 	Port int    `json:"port"`
 }
 
@@ -125,9 +132,17 @@ func (t *Table) Save(path string) error {
 		if !ValidNode(n) {
 			continue
 		}
+		var ipStr, v6Str string
+		if n.IP != nil && !n.IP.IsUnspecified() {
+			ipStr = n.IP.String()
+		}
+		if n.IPv6 != nil && n.IPv6.To4() == nil && !n.IPv6.IsUnspecified() {
+			v6Str = n.IPv6.String()
+		}
 		records = append(records, persistedNode{
 			ID:   hex.EncodeToString(n.ID),
-			IP:   n.IP.String(),
+			IP:   ipStr,
+			IPv6: v6Str,
 			Port: n.Port,
 		})
 	}
@@ -175,7 +190,14 @@ func (t *Table) Load(path string) (int, error) {
 			continue
 		}
 		ip := net.ParseIP(rec.IP)
-		n := &Node{ID: id, IP: ip, Port: rec.Port}
+		v6 := net.ParseIP(rec.IPv6)
+		if v6 != nil && v6.To4() != nil {
+			v6 = nil
+		}
+		if ip == nil && v6 != nil {
+			ip = v6
+		}
+		n := &Node{ID: id, IP: ip, IPv6: v6, Port: rec.Port}
 		if !ValidNode(n) || string(n.ID) == string(t.localID) {
 			continue
 		}
@@ -187,14 +209,19 @@ func (t *Table) Load(path string) (int, error) {
 
 // Closest returns the n nodes closest to target by XOR log-distance.
 func (t *Table) Closest(target []byte, n int) []*Node {
+	if n <= 0 {
+		return nil
+	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
-
 	var result []*Node
 	for _, b := range t.buckets {
 		result = append(result, b.entries...)
 	}
-	sortByDist(result, target)
+	t.mu.Unlock()
+
+	sort.Slice(result, func(i, j int) bool {
+		return xorCmp(target, result[i].ID, result[j].ID) < 0
+	})
 	if len(result) > n {
 		result = result[:n]
 	}
@@ -210,7 +237,7 @@ func (t *Table) RemoveByAddr(ip net.IP, port int) int {
 	for _, b := range t.buckets {
 		j := 0
 		for _, n := range b.entries {
-			if n.IP.Equal(ip) && n.Port == port {
+			if n.Port == port && ((n.IP != nil && n.IP.Equal(ip)) || (n.IPv6 != nil && n.IPv6.Equal(ip))) {
 				removed++
 				continue
 			}
@@ -254,19 +281,4 @@ func xorCmp(target, a, b []byte) int {
 		}
 	}
 	return 0
-}
-
-// sortByDist sorts nodes by raw XOR distance to target (ascending) using insertion sort.
-// Raw XOR is strictly finer than LogDist: two nodes with the same log-distance can still
-// differ by up to 2^N in actual distance, so LogDist-based ordering yields suboptimal Closest() results.
-func sortByDist(nodes []*Node, target []byte) {
-	for i := 1; i < len(nodes); i++ {
-		for j := i; j > 0; j-- {
-			if xorCmp(target, nodes[j].ID, nodes[j-1].ID) < 0 {
-				nodes[j], nodes[j-1] = nodes[j-1], nodes[j]
-			} else {
-				break
-			}
-		}
-	}
 }

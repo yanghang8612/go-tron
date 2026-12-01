@@ -3,6 +3,7 @@ package p2p
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -1222,5 +1223,220 @@ func TestServerDualStackEndpointAndDynamicTrust(t *testing.T) {
 	srv.AddTrustedHost("2001:db8::55")
 	if !srv.IsTrustedPeer(p) {
 		t.Fatal("expected IPv6 peer to become trusted after AddTrustedHost")
+	}
+	srv.RemoveTrustedHost("2001:db8::55")
+	if srv.IsTrustedPeer(p) {
+		t.Fatal("expected IPv6 peer trust to be removed after RemoveTrustedHost")
+	}
+}
+
+type orderCheckHandler struct {
+	mu          sync.Mutex
+	connected   bool
+	msgBeforeOn bool
+	done        chan struct{}
+}
+
+func (h *orderCheckHandler) OnPeerConnected(*Peer) {
+	time.Sleep(25 * time.Millisecond)
+	h.mu.Lock()
+	h.connected = true
+	h.mu.Unlock()
+}
+
+func (h *orderCheckHandler) OnPeerDisconnected(*Peer) {}
+
+func (h *orderCheckHandler) OnMessage(_ *Peer, _ byte, _ []byte) {
+	h.mu.Lock()
+	if !h.connected {
+		h.msgBeforeOn = true
+	}
+	h.mu.Unlock()
+	select {
+	case <-h.done:
+	default:
+		close(h.done)
+	}
+}
+
+func TestServerOnPeerConnectedRunsBeforeReadLoop(t *testing.T) {
+	h := &orderCheckHandler{done: make(chan struct{})}
+	srv := NewServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		NetworkID:  11111,
+		Version:    11111,
+		MaxPeers:   10,
+		ExternalIP: "127.0.0.1",
+	}, h)
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	conn, err := net.DialTimeout("tcp", srv.ListenAddr(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// Complete outbound handshake as a remote peer (NodeId must be 64 bytes).
+	remoteID := bytes.Repeat([]byte{0x42}, 64)
+	ep := &corepb.Endpoint{Address: []byte("127.0.0.1"), Port: 19001, NodeId: remoteID}
+	payload, err := EncodeHello(BuildHelloMessageWithVersion(ep, 11111, Libp2pProtocolVersion, DisconnectCodeNormal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteMsg(conn, MsgLibp2pHello, payload); err != nil {
+		t.Fatal(err)
+	}
+	code, replyBytes, err := ReadMsgLimit(conn, MaxHandshakeMessageSize)
+	if err != nil || code != MsgLibp2pHello {
+		t.Fatalf("expected Hello reply, got code=%#x err=%v", code, err)
+	}
+	if reply, err := ParseHello(replyBytes); err != nil || reply.Code != DisconnectCodeNormal {
+		t.Fatalf("unexpected Hello reply: reply=%+v err=%v", reply, err)
+	}
+	// Immediately send a wrapped post-handshake app message; OnPeerConnected must finish before OnMessage runs.
+	appBody, err := WrapPostHandshake(0x05, []byte("ping-app"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFrameBody(conn, appBody); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-h.done:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for app message delivery")
+	}
+	h.mu.Lock()
+	race := h.msgBeforeOn
+	h.mu.Unlock()
+	if race {
+		t.Fatal("OnMessage ran before OnPeerConnected finished")
+	}
+}
+
+func TestServerStopIdempotentAndUnblocksStalledHandshake(t *testing.T) {
+	srv := NewServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		NetworkID:  11111,
+		Version:    11111,
+		MaxPeers:   10,
+	}, &testHandler{})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open a TCP connection and stall without sending HELLO.
+	stalled, err := net.DialTimeout("tcp", srv.ListenAddr(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stalled.Close()
+
+	start := time.Now()
+	if err := srv.Stop(); err != nil {
+		t.Fatalf("first Stop error: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Server.Stop blocked %v on stalled inbound handshake; want <1s", elapsed)
+	}
+	// Second Stop must be a safe no-op.
+	if err := srv.Stop(); err != nil {
+		t.Fatalf("second Stop error: %v", err)
+	}
+}
+
+func TestServerDNSNodesDoNotFeedDiscoveryAndCandidatesOrder(t *testing.T) {
+	disc := &fakeDiscovery{}
+	boot := []string{"198.51.100.1:18888", "198.51.100.2:18888"}
+	srv := NewServer(ServerConfig{
+		ListenAddr:     "127.0.0.1:0",
+		BootstrapNodes: boot,
+		Discovery:      disc,
+	}, &testHandler{})
+
+	dnsAddrs := make([]string, 0, maxDNSConnectSample+20)
+	for i := 0; i < maxDNSConnectSample+20; i++ {
+		dnsAddrs = append(dnsAddrs, fmt.Sprintf("203.0.113.%d:18888", (i%200)+1))
+	}
+	srv.onDNSNodes(dnsAddrs)
+
+	disc.mu.Lock()
+	addedToDisc := len(disc.added)
+	disc.mu.Unlock()
+	if addedToDisc != 0 {
+		t.Fatalf("onDNSNodes must not feed Discovery.AddBootstrap, got %d adds", addedToDisc)
+	}
+
+	cands := srv.peerCandidates()
+	if len(cands) < len(boot) || cands[0] != boot[0] || cands[1] != boot[1] {
+		t.Fatalf("expected BootstrapNodes before DNS sample, got %v", cands[:min(4, len(cands))])
+	}
+	if len(cands) > len(boot)+maxDNSConnectSample {
+		t.Fatalf("expected bounded DNS sample <= %d, total=%d", maxDNSConnectSample, len(cands))
+	}
+}
+
+func TestServerPerIPHandshakeCapIPv6Slash64AndQuarantineExemptsActive(t *testing.T) {
+	srv := NewServer(ServerConfig{
+		ListenAddr:               "127.0.0.1:0",
+		MaxPeers:                 20,
+		MaxConnectionsWithSameIP: 10,
+		ActiveNodes:              []string{"198.51.100.99:18888"},
+	}, &testHandler{})
+
+	if k1, k2 := ipLimitKey("2001:db8:abcd:1::10"), ipLimitKey("2001:db8:abcd:1::20"); k1 != k2 || k1 != "2001:db8:abcd:1::/64" {
+		t.Fatalf("expected shared IPv6 /64 key, got %q vs %q", k1, k2)
+	}
+
+	// Non-trusted IP is capped at maxInboundHandshakesPerIP concurrent handshakes in acceptLoop.
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	stalled := make([]net.Conn, 0, maxInboundHandshakesPerIP)
+	defer func() {
+		for _, c := range stalled {
+			_ = c.Close()
+		}
+	}()
+	for i := 0; i < maxInboundHandshakesPerIP; i++ {
+		c, err := net.DialTimeout("tcp", srv.ListenAddr(), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stalled = append(stalled, c)
+	}
+
+	loopbackKey := ipLimitKey("127.0.0.1")
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		srv.mu.Lock()
+		n := srv.inboundHandshakes[loopbackKey]
+		srv.mu.Unlock()
+		if n == maxInboundHandshakesPerIP {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	extra, err := net.DialTimeout("tcp", srv.ListenAddr(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer extra.Close()
+	_ = extra.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	buf := make([]byte, 1)
+	if _, err := extra.Read(buf); err == nil {
+		t.Fatal("expected excess concurrent inbound handshake from same IP to be closed immediately")
+	}
+
+	// QuarantineSyncPeer must exempt ActiveNodes.
+	activePeer := NewPeer(nil, "198.51.100.99:18888", false, srv)
+	if srv.QuarantineSyncPeer(activePeer, &corepb.Endpoint{Address: []byte("198.51.100.99"), Port: 18888, NodeId: []byte("act")}) {
+		t.Fatal("QuarantineSyncPeer must not quarantine an ActiveNode")
 	}
 }

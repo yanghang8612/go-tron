@@ -57,10 +57,12 @@ func EndpointToNode(ep *discoverpb.Endpoint) *Node {
 	}
 	n := &Node{ID: ep.NodeId, Port: int(ep.Port)}
 	if len(ep.Address) > 0 {
-		n.IP = net.ParseIP(string(ep.Address))
+		if ip := net.ParseIP(string(ep.Address)); ip != nil && !ip.IsUnspecified() {
+			n.IP = ip
+		}
 	}
 	if len(ep.AddressIpv6) > 0 {
-		if v6 := net.ParseIP(string(ep.AddressIpv6)); v6 != nil && v6.To4() == nil {
+		if v6 := net.ParseIP(string(ep.AddressIpv6)); v6 != nil && v6.To4() == nil && !v6.IsUnspecified() {
 			n.IPv6 = v6
 			if n.IP == nil {
 				n.IP = v6
@@ -85,14 +87,14 @@ func (n *Node) PreferIP(enableIPv6 bool) net.IP {
 	return n.IPv6
 }
 
-// ValidNode reports whether n has a 64-byte node ID, a non-unspecified IPv4 or
-// IPv6 address, and a valid UDP/TCP port (matching libp2p NetUtil.validNode).
+// ValidNode reports whether n has a 64-byte node ID, a non-unspecified/non-multicast
+// IPv4 or IPv6 address, and a valid UDP/TCP port (matching libp2p NetUtil.validNode).
 func ValidNode(n *Node) bool {
 	if n == nil || len(n.ID) != NodeIDLen {
 		return false
 	}
-	hasV4 := n.IP != nil && !n.IP.IsUnspecified()
-	hasV6 := n.IPv6 != nil && !n.IPv6.IsUnspecified()
+	hasV4 := n.IP != nil && !n.IP.IsUnspecified() && !n.IP.IsMulticast()
+	hasV6 := n.IPv6 != nil && !n.IPv6.IsUnspecified() && !n.IPv6.IsMulticast()
 	if !hasV4 && !hasV6 {
 		return false
 	}

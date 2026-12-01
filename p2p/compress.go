@@ -36,7 +36,14 @@ func WrapPostHandshake(code byte, payload []byte) ([]byte, error) {
 		Type: compressType,
 		Data: outerData,
 	}
-	return proto.Marshal(wrap)
+	out, err := proto.Marshal(wrap)
+	if err != nil {
+		return nil, err
+	}
+	if uint64(len(out)) >= MaxMessageSize {
+		return nil, fmt.Errorf("wrapped message too large: %d bytes (max <%d)", len(out), MaxMessageSize)
+	}
+	return out, nil
 }
 
 func decodeBoundedSnappy(compressed []byte) ([]byte, error) {
