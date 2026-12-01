@@ -3944,6 +3944,9 @@ func (a syncImportedBatchProgressApplier) WriteImportedSyncProgressAndReady(dele
 	if a.service == nil || a.service.chain == nil || len(deletes) == 0 {
 		return rawdb.SyncImportProgressWriteResult{}, syncdl.StagedBodyReadyProgressRefresh{}, false
 	}
+	if len(rows) == 0 && a.service.canonicalSyncDeletesCovered(deletes) {
+		return rawdb.SyncImportProgressWriteResult{}, syncdl.StagedBodyReadyProgressRefresh{}, false
+	}
 	db := a.service.chain.ChainDB()
 	if db == nil {
 		return rawdb.SyncImportProgressWriteResult{}, syncdl.StagedBodyReadyProgressRefresh{}, false
@@ -4026,6 +4029,19 @@ func (ss *SyncService) writeStageProgress(stage rawdb.StageID, blockNum uint64, 
 	}
 }
 
+func (ss *SyncService) canonicalSyncDeletesCovered(deletes []rawdb.SyncStagedBlockDelete) bool {
+	if ss == nil || ss.chain == nil || len(deletes) == 0 {
+		return false
+	}
+	for _, del := range deletes {
+		id, ok := ss.chain.BlockIDByNumber(del.Number)
+		if !ok || id.Hash != del.Hash {
+			return false
+		}
+	}
+	return true
+}
+
 func (ss *SyncService) writeImportedSyncProgress(deletes []rawdb.SyncStagedBlockDelete, rows []rawdb.StageProgress) rawdb.SyncImportProgressWriteResult {
 	if (len(deletes) == 0 && len(rows) == 0) || ss == nil || ss.chain == nil {
 		return rawdb.SyncImportProgressWriteResult{}
@@ -4033,6 +4049,13 @@ func (ss *SyncService) writeImportedSyncProgress(deletes []rawdb.SyncStagedBlock
 	db := ss.chain.ChainDB()
 	if db == nil {
 		return rawdb.SyncImportProgressWriteResult{}
+	}
+	if len(rows) == 0 && len(deletes) > 0 && ss.canonicalSyncDeletesCovered(deletes) {
+		delRes := rawdb.DeleteSyncStagedBlockBatch(db, deletes)
+		return rawdb.SyncImportProgressWriteResult{
+			Deleted:      delRes.Deleted,
+			DeleteErrors: delRes.Errors,
+		}
 	}
 	return rawdb.WriteSyncImportProgressBatch(db, deletes, rows)
 }
