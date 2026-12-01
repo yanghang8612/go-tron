@@ -113,3 +113,17 @@ func TestPingPongEmptyPayload(t *testing.T) {
 		t.Fatalf("expected empty payload, got %d bytes", len(payload))
 	}
 }
+
+func TestExactMaxMessageSizeRejected(t *testing.T) {
+	var buf bytes.Buffer
+	WriteVarint32(&buf, MaxMessageSize)
+	if _, _, err := ReadMsg(&buf); err == nil {
+		t.Fatal("expected error for exact MaxMessageSize frame")
+	}
+	if err := WriteMsg(&buf, MsgBlock, make([]byte, MaxMessageSize-1)); err == nil {
+		t.Fatal("expected WriteMsg error for total == MaxMessageSize")
+	}
+	if err := WriteFrameBody(&buf, make([]byte, MaxMessageSize)); err == nil {
+		t.Fatal("expected WriteFrameBody error for len == MaxMessageSize")
+	}
+}

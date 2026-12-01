@@ -17,6 +17,9 @@ import (
 // (which prepends the varint length). The CompressMessage byte stream itself
 // is what the peer expects to read as the post-handshake frame body.
 func WrapPostHandshake(code byte, payload []byte) ([]byte, error) {
+	if uint64(1+len(payload)) >= MaxMessageSize {
+		return nil, fmt.Errorf("message too large: %d bytes (max <%d)", 1+len(payload), MaxMessageSize)
+	}
 	inner := make([]byte, 1+len(payload))
 	inner[0] = code
 	copy(inner[1:], payload)
@@ -36,6 +39,24 @@ func WrapPostHandshake(code byte, payload []byte) ([]byte, error) {
 	return proto.Marshal(wrap)
 }
 
+func decodeBoundedSnappy(compressed []byte) ([]byte, error) {
+	decodedLen, err := snappy.DecodedLen(compressed)
+	if err != nil {
+		return nil, fmt.Errorf("snappy decoded len: %w", err)
+	}
+	if decodedLen <= 0 || uint32(decodedLen) >= MaxMessageSize {
+		return nil, fmt.Errorf("snappy decoded length %d out of bounds (max <%d)", decodedLen, MaxMessageSize)
+	}
+	inner, err := snappy.Decode(make([]byte, decodedLen), compressed)
+	if err != nil {
+		return nil, fmt.Errorf("snappy decode: %w", err)
+	}
+	if len(inner) == 0 || uint32(len(inner)) >= MaxMessageSize {
+		return nil, fmt.Errorf("snappy decoded length %d out of bounds (max <%d)", len(inner), MaxMessageSize)
+	}
+	return inner, nil
+}
+
 // UnwrapPostHandshake is the inverse of WrapPostHandshake. It parses a
 // CompressMessage, decompresses if necessary, and returns (code, payload).
 // The CompressMessage.data contains [type_byte][payload_bytes].
@@ -50,12 +71,9 @@ func UnwrapPostHandshake(frame []byte) (byte, []byte, error) {
 	// copy first. Any non-canonical or extended wire form keeps the generated
 	// protobuf decoder below, preserving its compatibility and error behavior.
 	if compressed, ok := canonicalSnappyFrameData(frame); ok {
-		inner, err := snappy.Decode(nil, compressed)
+		inner, err := decodeBoundedSnappy(compressed)
 		if err != nil {
-			return 0, nil, fmt.Errorf("snappy decode: %w", err)
-		}
-		if len(inner) == 0 {
-			return 0, nil, fmt.Errorf("unwrap: empty inner payload")
+			return 0, nil, err
 		}
 		return inner[0], inner[1:], nil
 	}
@@ -64,16 +82,24 @@ func UnwrapPostHandshake(frame []byte) (byte, []byte, error) {
 	if err := proto.Unmarshal(frame, &msg); err != nil {
 		return 0, nil, fmt.Errorf("unwrap: %w", err)
 	}
-	inner := msg.Data
-	if msg.Type == p2ppb.CompressMessage_snappy {
-		decoded, err := snappy.Decode(nil, inner)
+	var inner []byte
+	switch msg.Type {
+	case p2ppb.CompressMessage_uncompress:
+		inner = msg.Data
+	case p2ppb.CompressMessage_snappy:
+		var err error
+		inner, err = decodeBoundedSnappy(msg.Data)
 		if err != nil {
-			return 0, nil, fmt.Errorf("snappy decode: %w", err)
+			return 0, nil, err
 		}
-		inner = decoded
+	default:
+		return 0, nil, fmt.Errorf("unwrap: unsupported compress type %d", msg.Type)
 	}
 	if len(inner) == 0 {
 		return 0, nil, fmt.Errorf("unwrap: empty inner payload")
+	}
+	if uint32(len(inner)) >= MaxMessageSize {
+		return 0, nil, fmt.Errorf("unwrap: message too large: %d bytes (max <%d)", len(inner), MaxMessageSize)
 	}
 	return inner[0], inner[1:], nil
 }

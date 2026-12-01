@@ -143,3 +143,40 @@ func TestCanonicalSnappyFrameFastPathAndFallback(t *testing.T) {
 		t.Fatalf("reordered wrapper decode = code %#x payload %d err %v", code, len(got), err)
 	}
 }
+
+func TestUnwrapRejectsSnappyBombAndUnsupportedType(t *testing.T) {
+	// Snappy stream whose header claims MaxMessageSize uncompressed bytes.
+	bomb := protowire.AppendVarint(nil, uint64(MaxMessageSize))
+	bomb = append(bomb, 0x00, 0x00) // invalid literal body after declared length
+
+	canonical := protowire.AppendTag(nil, 1, protowire.VarintType)
+	canonical = protowire.AppendVarint(canonical, 1) // CompressMessage_snappy
+	canonical = protowire.AppendTag(canonical, 2, protowire.BytesType)
+	canonical = protowire.AppendBytes(canonical, bomb)
+	if _, _, err := UnwrapPostHandshake(canonical); err == nil {
+		t.Fatal("expected canonical path to reject snappy bomb >= MaxMessageSize")
+	}
+
+	// Fallback path (reordered fields) must also reject snappy bomb.
+	reordered := protowire.AppendTag(nil, 2, protowire.BytesType)
+	reordered = protowire.AppendBytes(reordered, bomb)
+	reordered = protowire.AppendTag(reordered, 1, protowire.VarintType)
+	reordered = protowire.AppendVarint(reordered, 1)
+	if _, _, err := UnwrapPostHandshake(reordered); err == nil {
+		t.Fatal("expected fallback path to reject snappy bomb >= MaxMessageSize")
+	}
+
+	// Unsupported CompressType must be rejected.
+	badType := protowire.AppendTag(nil, 1, protowire.VarintType)
+	badType = protowire.AppendVarint(badType, 99)
+	badType = protowire.AppendTag(badType, 2, protowire.BytesType)
+	badType = protowire.AppendBytes(badType, []byte{0x20, 0x01})
+	if _, _, err := UnwrapPostHandshake(badType); err == nil {
+		t.Fatal("expected unsupported compress type error")
+	}
+
+	// WrapPostHandshake rejects payload of MaxMessageSize-1 (total 1+payload == MaxMessageSize).
+	if _, err := WrapPostHandshake(MsgBlock, make([]byte, MaxMessageSize-1)); err == nil {
+		t.Fatal("expected WrapPostHandshake to reject total >= MaxMessageSize")
+	}
+}

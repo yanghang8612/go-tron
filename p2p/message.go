@@ -9,8 +9,8 @@ import (
 // `length` covers the type byte and the payload. Max total frame = MaxMessageSize (5 MB).
 func WriteMsg(w io.Writer, code byte, payload []byte) error {
 	total := uint32(1 + len(payload))
-	if total > MaxMessageSize {
-		return fmt.Errorf("message too large: %d bytes (max %d)", total, MaxMessageSize)
+	if total >= MaxMessageSize {
+		return fmt.Errorf("message too large: %d bytes (max <%d)", total, MaxMessageSize)
 	}
 	if err := WriteVarint32(w, total); err != nil {
 		return err
@@ -61,7 +61,7 @@ func readFrameBodyInto(r io.Reader, buf []byte) ([]byte, error) {
 	if length == 0 {
 		return nil, fmt.Errorf("empty frame")
 	}
-	if length > MaxMessageSize {
+	if length >= MaxMessageSize {
 		return nil, fmt.Errorf("frame too large: %d bytes", length)
 	}
 	if uint32(cap(buf)) < length {
@@ -78,8 +78,8 @@ func readFrameBodyInto(r io.Reader, buf []byte) ([]byte, error) {
 // WriteFrameBody writes a varint32-framed message with the given body bytes.
 // Used post-handshake, where the body is a serialized CompressMessage.
 func WriteFrameBody(w io.Writer, body []byte) error {
-	if uint32(len(body)) > MaxMessageSize {
-		return fmt.Errorf("message too large: %d bytes (max %d)", len(body), MaxMessageSize)
+	if uint32(len(body)) >= MaxMessageSize {
+		return fmt.Errorf("message too large: %d bytes (max <%d)", len(body), MaxMessageSize)
 	}
 	if err := WriteVarint32(w, uint32(len(body))); err != nil {
 		return err
