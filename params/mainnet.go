@@ -14,6 +14,12 @@ import (
 // Mapped to libp2p's networkId in TronNetService.java (setNetworkId).
 const MainnetNetworkID int32 = 11111
 
+// MainnetDNSTreeURLs is the EIP-1459 DNS discovery tree URL for TRON mainnet
+// (java-tron framework/src/main/resources/config.conf::node.dns.treeUrls).
+var MainnetDNSTreeURLs = []string{
+	"tree://AKMQMNAJJBL73LXWPXDI4I5ZWWIZ4AWO34DWQ636QOBBXNFXH3LQS@main.trondisco.net",
+}
+
 // MainnetBootstrapNodes is the list of TRON mainnet discovery seed nodes.
 // The first 30 entries track java-tron's framework/src/main/resources/config.conf
 // seed.node list. They are followed by additional stable Fullnodes from the
