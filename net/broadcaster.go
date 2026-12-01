@@ -37,8 +37,9 @@ type BroadcastService struct {
 	seenB    map[tcommon.Hash]struct{} // previous seen-generation (two-gen LRU)
 	txCacheA map[tcommon.Hash]*types.Transaction
 	txCacheB map[tcommon.Hash]*types.Transaction
-	toSpread []spreadItem
-	onSpread func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash)
+	toSpread   []spreadItem
+	onSpread   func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash)
+	shouldSkip func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hash tcommon.Hash) bool
 
 	quit     chan struct{}
 	stopOnce sync.Once
@@ -69,6 +70,18 @@ func (bs *BroadcastService) SetOnSpreadFunc(fn func(peer *p2p.Peer, invType core
 	}
 	bs.mu.Lock()
 	bs.onSpread = fn
+	bs.mu.Unlock()
+}
+
+// SetShouldSkipFunc registers a per-peer, per-item predicate checked during
+// flush to suppress redundant INV echoes to peers that already advertised or
+// received the item.
+func (bs *BroadcastService) SetShouldSkipFunc(fn func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hash tcommon.Hash) bool) {
+	if bs == nil {
+		return
+	}
+	bs.mu.Lock()
+	bs.shouldSkip = fn
 	bs.mu.Unlock()
 }
 
@@ -193,6 +206,7 @@ func (bs *BroadcastService) flush() {
 	items := bs.toSpread
 	bs.toSpread = nil
 	onSpread := bs.onSpread
+	shouldSkip := bs.shouldSkip
 	bs.mu.Unlock()
 
 	if bs.getPeers == nil {
@@ -219,8 +233,8 @@ func (bs *BroadcastService) flush() {
 		}
 		h := item.hash
 		for _, peer := range peers {
-			if peer == item.origin {
-				continue // don't echo back to sender
+			if peer == item.origin || (shouldSkip != nil && shouldSkip(peer, item.invType, h)) {
+				continue // don't echo back to sender or already-informed peer
 			}
 			k := batchKey{peer: peer, invType: item.invType}
 			batches[k] = append(batches[k], h[:])
