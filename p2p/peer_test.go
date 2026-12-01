@@ -389,3 +389,35 @@ func TestPeerAvgLatencyTracking(t *testing.T) {
 		t.Fatalf("second AvgLatencyMs = %d ms, want >= 40 ms", got)
 	}
 }
+
+func TestPeerReadTimeoutClosesIdleConn(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+
+	h := &testHandler{}
+	p := NewPeer(c1, "pipe:readtimeout", false, h)
+	p.pingIdleTimeout = 10 * time.Second
+	p.pingResponseTimeout = 10 * time.Second
+	p.keepaliveTick = 5 * time.Second
+	p.SetReadTimeout(80 * time.Millisecond)
+	p.Start()
+	defer p.Stop()
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	var disconnected bool
+	for time.Now().Before(deadline) {
+		h.mu.Lock()
+		disconnected = len(h.disconnected) > 0
+		h.mu.Unlock()
+		if disconnected {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !disconnected {
+		t.Fatal("expected idle peer to disconnect on read timeout within 500ms")
+	}
+	if cause := p.DisconnectCause(); !strings.Contains(cause, "read:") {
+		t.Fatalf("DisconnectCause = %q, want read timeout prefix", cause)
+	}
+}

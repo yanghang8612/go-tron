@@ -56,6 +56,7 @@ type Peer struct {
 	pingIdleTimeout     time.Duration
 	pingResponseTimeout time.Duration
 	keepaliveTick       time.Duration
+	readTimeoutNanos    atomic.Int64
 
 	// writeDrops and lastWriteDropSummary aggregate queue saturation warnings.
 	// Send can be called concurrently by broadcast, sync, and keepalive paths,
@@ -67,6 +68,7 @@ type Peer struct {
 const (
 	peerWriteDropSummaryInterval = time.Minute
 	defaultKeepaliveTick         = 2 * time.Second
+	defaultReadTimeout           = 60 * time.Second
 )
 
 type msgFrame struct {
@@ -88,12 +90,33 @@ func NewPeer(conn net.Conn, id string, inbound bool, handler Handler) *Peer {
 		keepaliveTick:       defaultKeepaliveTick,
 	}
 	p.compress.Store(true)
+	p.readTimeoutNanos.Store(int64(defaultReadTimeout))
 	// Treat handshake completion as the "last live" event so the keepalive
 	// timer doesn't immediately expire on a freshly connected peer.
 	now := time.Now().UnixNano()
 	p.lastSeenNanos.Store(now)
 	p.lastSendNanos.Store(now)
 	return p
+}
+
+// SetReadTimeout overrides the per-frame socket read timeout (0 disables it).
+func (p *Peer) SetReadTimeout(d time.Duration) {
+	if p == nil {
+		return
+	}
+	if d < 0 {
+		d = 0
+	}
+	p.readTimeoutNanos.Store(int64(d))
+}
+
+// LastSeen returns the timestamp of the most recent valid inbound frame (or
+// peer construction time if none has arrived yet).
+func (p *Peer) LastSeen() time.Time {
+	if p == nil {
+		return time.Time{}
+	}
+	return time.Unix(0, p.lastSeenNanos.Load())
 }
 
 // SetCompress enables or disables post-handshake CompressMessage framing.
@@ -256,6 +279,9 @@ func (p *Peer) readLoop() {
 	const maxReusableFrameBodyCapacity = 256 << 10
 	var frameBuf []byte
 	for {
+		if rt := time.Duration(p.readTimeoutNanos.Load()); rt > 0 && p.conn != nil {
+			_ = p.conn.SetReadDeadline(time.Now().Add(rt))
+		}
 		body, err := readFrameBodyInto(p.conn, frameBuf)
 		if err != nil {
 			p.RecordDisconnectCause("read: " + err.Error())
