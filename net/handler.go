@@ -73,6 +73,9 @@ type peerState struct {
 	blockFetchAvgMs int64
 	blockFetchCount int64
 
+	witnessAddr tcommon.Address
+	isRelayPeer bool
+
 	rateLimitDrops            atomic.Uint64
 	lastRateLimitSummaryNanos atomic.Int64
 }
@@ -127,6 +130,7 @@ type TronHandler struct {
 
 	syncService  *SyncService
 	broadcaster  *BroadcastService
+	relay        *RelayService
 	pbftHandler  *PbftHandler
 	pbftDataSync *PbftDataSyncHandler
 
@@ -367,6 +371,11 @@ func (h *TronHandler) SetSyncService(ss *SyncService) {
 	h.pbftHandler.sync = ss
 }
 
+// SetRelayService attaches the optional SR Fast-Forward relay service.
+func (h *TronHandler) SetRelayService(r *RelayService) {
+	h.relay = r
+}
+
 // PbftHandler returns the PBFT message handler (for Lifecycle registration and hook wiring).
 func (h *TronHandler) PbftHandler() *PbftHandler {
 	return h.pbftHandler
@@ -564,6 +573,9 @@ func (h *TronHandler) OnPeerConnected(peer *p2p.Peer) {
 
 	// Send hello
 	hello := h.buildHello()
+	if h.relay != nil {
+		h.relay.FillHelloMessage(hello, peer)
+	}
 	data, err := proto.Marshal(hello)
 	if err != nil {
 		log.Error("Failed to marshal hello", "peer", peer.ID(), "err", err)
@@ -1211,6 +1223,18 @@ func (h *TronHandler) handleHello(peer *p2p.Peer, payload []byte) {
 		return
 	}
 
+	var relayWitness tcommon.Address
+	var isRelayPeer bool
+	if h.relay != nil && h.relay.IsFastForward() {
+		wAddr, ok := h.relay.CheckHelloMessage(&hello, peer)
+		if !ok {
+			h.disconnectPeer(peer, corepb.ReasonCode_UNEXPECTED_IDENTITY)
+			return
+		}
+		relayWitness = wAddr
+		isRelayPeer = true
+	}
+
 	expectedVersion := p2p.ProtocolVersion
 	if h.server != nil {
 		expectedVersion = h.server.NetworkID()
@@ -1263,6 +1287,8 @@ func (h *TronHandler) handleHello(peer *p2p.Peer, payload []byte) {
 	if hello.From != nil {
 		ps.advertisedFrom = proto.Clone(hello.From).(*corepb.Endpoint)
 	}
+	ps.witnessAddr = relayWitness
+	ps.isRelayPeer = isRelayPeer
 	ps.needSyncFromUs = ps.headNum < localHead
 	peerHead := ps.headNum
 	peerSolid := ps.solidNum
@@ -1634,8 +1660,8 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) {
 		return
 	}
 
-	if len(payload) > maxAdvBlockSize {
-		h.rejectBadProtocol(peer, p2p.MsgBlock, fmt.Errorf("adv block size %d exceeds max %d", len(payload), maxAdvBlockSize))
+	if err := precheckBlockRaw(payload); err != nil {
+		h.rejectBadProtocol(peer, p2p.MsgBlock, err)
 		return
 	}
 
@@ -1643,6 +1669,11 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) {
 	if err := proto.Unmarshal(payload, &pbBlock); err != nil {
 		return
 	}
+	if isProtoFilterEnabled(h.chain) && messageHasUnknownFields(pbBlock.ProtoReflect()) {
+		h.rejectBadProtocol(peer, p2p.MsgBlock, fmt.Errorf("adv block contains unknown protobuf fields"))
+		return
+	}
+	sanitizeBlockPB(&pbBlock)
 	block := types.NewBlockFromPB(&pbBlock)
 
 	// During initial sync, drop adv-broadcast blocks. Inserting them moves
@@ -1667,7 +1698,11 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) {
 	sentAt, requested := ps.consumeAdvRequest(block.Hash())
 	h.clearAdvFetching(block.Hash())
 	h.completeNextBlockFetch(block.Hash())
-	if ps != nil && !requested {
+	relayBypass := h.relay != nil && (h.relay.IsFastForward() || (ps != nil && ps.isRelayPeer))
+	if ps != nil && ps.isRelayPeer {
+		ps.recordAdvSpread(corepb.Inventory_BLOCK, []tcommon.Hash{block.Hash()})
+	}
+	if ps != nil && !requested && !relayBypass {
 		if h.chain.GetBlockByHash(block.Hash()) != nil {
 			return
 		}
@@ -1696,7 +1731,10 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) {
 		h.cheatDetector.CheckBlock(block)
 	}
 
-	// Relay to other peers
+	// Relay to fast-forward SR peers and normal peers.
+	if h.relay != nil && h.relay.IsFastForward() {
+		h.relay.BroadcastBlock(block)
+	}
 	if h.broadcaster != nil {
 		h.broadcaster.BroadcastBlockFrom(block, peer)
 	}
@@ -1705,6 +1743,10 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) {
 func (h *TronHandler) handleTx(peer *p2p.Peer, payload []byte) {
 	var pbTx corepb.Transaction
 	if err := proto.Unmarshal(payload, &pbTx); err != nil {
+		return
+	}
+	if isProtoFilterEnabled(h.chain) && messageHasUnknownFields(pbTx.ProtoReflect()) {
+		h.rejectBadProtocol(peer, p2p.MsgTx, fmt.Errorf("transaction contains unknown protobuf fields"))
 		return
 	}
 	if pbTx.GetRawData() == nil || len(pbTx.GetRawData().GetContract()) < 1 {
@@ -1733,8 +1775,16 @@ func (h *TronHandler) handleTx(peer *p2p.Peer, payload []byte) {
 // java-tron sends every tx — solo or batch — as TRXS, so this is the
 // primary inbound tx ingestion path on a cross-impl link.
 func (h *TronHandler) handleTrxs(peer *p2p.Peer, payload []byte) {
+	if err := precheckTrxsRaw(payload); err != nil {
+		h.rejectBadProtocol(peer, p2p.MsgTrxs, err)
+		return
+	}
 	var batch corepb.Transactions
 	if err := proto.Unmarshal(payload, &batch); err != nil {
+		return
+	}
+	if isProtoFilterEnabled(h.chain) && messageHasUnknownFields(batch.ProtoReflect()) {
+		h.rejectBadProtocol(peer, p2p.MsgTrxs, fmt.Errorf("transactions contain unknown protobuf fields"))
 		return
 	}
 	ps := h.lookupPeerState(peer)
