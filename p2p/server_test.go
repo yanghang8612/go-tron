@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tronprotocol/go-tron/p2p/discover"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 )
 
@@ -764,5 +765,359 @@ func TestServer_BootstrapNodesNilSeedSafe(t *testing.T) {
 	got := fake.snapshot()
 	if len(got) != 1 || got[0] != "4.4.4.4:44444" {
 		t.Fatalf("AddBootstrap got %v, want [4.4.4.4:44444]", got)
+	}
+}
+
+func TestServerLocalEndpointIPv6AndDefaultExternalIP(t *testing.T) {
+	defSrv := NewServer(ServerConfig{ListenAddr: "127.0.0.1:0", Port: 18888}, &testHandler{})
+	defEP := defSrv.LocalEndpoint()
+	if string(defEP.Address) != "127.0.0.1" || len(defEP.AddressIpv6) != 0 {
+		t.Fatalf("default ExternalIP endpoint mismatch: v4=%q v6=%q", defEP.Address, defEP.AddressIpv6)
+	}
+
+	v6Srv := NewServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		ExternalIP: "[2001:db8::1]",
+		Port:       18888,
+	}, &testHandler{})
+	v6EP := v6Srv.LocalEndpoint()
+	if len(v6EP.Address) != 0 || string(v6EP.AddressIpv6) != "2001:db8::1" {
+		t.Fatalf("IPv6 endpoint mismatch: v4=%q v6=%q", v6EP.Address, v6EP.AddressIpv6)
+	}
+}
+
+func TestServerAcceptLoopNonBlockingOnSlowHandshake(t *testing.T) {
+	srv := NewServer(ServerConfig{
+		ListenAddr:               "127.0.0.1:0",
+		MaxPeers:                 4,
+		MaxConnectionsWithSameIP: 4,
+		NetworkID:                1,
+		ExternalIP:               "127.0.0.1",
+	}, &testHandler{})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open a stalled inbound connection that never sends HELLO.
+	stalled, err := net.Dial("tcp", srv.ListenAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stalled.Close()
+
+	// While the first inbound connection stalls in PerformLibp2pHandshake,
+	// a second outbound dial from another peer must still complete quickly!
+	client := NewServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		MaxPeers:   4,
+		NetworkID:  1,
+		ExternalIP: "127.0.0.1",
+	}, &testHandler{})
+	if err := client.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer client.Stop()
+
+	done := make(chan error, 1)
+	go func() { done <- client.AddPeer(srv.ListenAddr()) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("second connection failed while first stalled: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("acceptLoop blocked by stalled inbound handshake")
+	}
+	// Close stalled conn before srv.Stop() so Stop() doesn't wait for the 10s deadline.
+	stalled.Close()
+	srv.Stop()
+}
+
+func TestServerInboundPeerDeduplicatesSeedRedial(t *testing.T) {
+	srvA := NewServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		MaxPeers:   2,
+		NetworkID:  1,
+		ExternalIP: "127.0.0.1",
+	}, &testHandler{})
+	if err := srvA.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srvA.Stop()
+	addrA := srvA.ListenAddr()
+	_, portStr, err := net.SplitHostPort(addrA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var portA int
+	for _, ch := range portStr {
+		portA = portA*10 + int(ch-'0')
+	}
+	srvA.config.Port = int32(portA)
+
+	srvB := NewServer(ServerConfig{
+		ListenAddr:           "127.0.0.1:0",
+		MaxPeers:             2,
+		SeedNodes:            []string{addrA},
+		NetworkID:            1,
+		ExternalIP:           "127.0.0.1",
+		DialThrottleInterval: -1,
+	}, &testHandler{})
+	lnB, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvB.listener = lnB
+	srvB.wg.Add(1)
+	go srvB.acceptLoop()
+	defer srvB.Stop()
+
+	if err := srvA.AddPeer(lnB.Addr().String()); err != nil {
+		t.Fatalf("srvA.AddPeer(srvB) failed: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && srvB.PeerCount() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if srvB.PeerCount() != 1 {
+		t.Fatalf("expected srvB peer count 1, got %d", srvB.PeerCount())
+	}
+
+	if err := srvB.AddPeer(addrA); !errors.Is(err, errAlreadyConnected) {
+		t.Fatalf("srvB.AddPeer(seed) = %v, want %v", err, errAlreadyConnected)
+	}
+	srvB.maintainPeers()
+	time.Sleep(50 * time.Millisecond)
+
+	srvB.mu.RLock()
+	limit := srvB.peerLimitForAddrLocked("198.51.100.55:18888")
+	srvB.mu.RUnlock()
+	if limit != srvB.config.MaxPeers {
+		t.Fatalf("non-seed peer limit = %d, want %d (inbound seed should satisfy reservation)", limit, srvB.config.MaxPeers)
+	}
+	if srvA.PeerCount() != 1 || srvB.PeerCount() != 1 {
+		t.Fatalf("unexpected peer counts after maintainPeers: A=%d B=%d", srvA.PeerCount(), srvB.PeerCount())
+	}
+}
+
+func TestProbeStatusReturnsCapacityAndRTT(t *testing.T) {
+	srv := NewServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		MaxPeers:   5,
+		NetworkID:  11111,
+		ExternalIP: "127.0.0.1",
+		Port:       18888,
+	}, &testHandler{})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	prober := NewServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		MaxPeers:   10,
+		NetworkID:  11111,
+		ExternalIP: "127.0.0.1",
+		Port:       18889,
+	}, &testHandler{})
+	res, err := prober.ProbePeerStatus(srv.ListenAddr(), time.Second)
+	if err != nil {
+		t.Fatalf("ProbePeerStatus failed: %v", err)
+	}
+	if res.Status == nil {
+		t.Fatal("nil Status response")
+	}
+	if res.Status.MaxConnections != 5 || res.Status.CurrentConnections != 0 || res.RemainConnections != 5 {
+		t.Fatalf("unexpected probe capacity: max=%d cur=%d remain=%d",
+			res.Status.MaxConnections, res.Status.CurrentConnections, res.RemainConnections)
+	}
+	if res.Status.NetworkId != 11111 {
+		t.Fatalf("NetworkId = %d, want 11111", res.Status.NetworkId)
+	}
+	if res.RTT < 0 {
+		t.Fatalf("negative RTT: %v", res.RTT)
+	}
+}
+
+func sendInboundHelloExpectCode(t *testing.T, addr string, networkID int32, nodeID []byte) int32 {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	ep := &corepb.Endpoint{Address: []byte("127.0.0.1"), Port: 19001, NodeId: nodeID}
+	hello := BuildHelloMessageWithVersion(ep, networkID, Libp2pProtocolVersion, DisconnectCodeNormal)
+	payload, err := EncodeHello(hello)
+	if err != nil {
+		t.Fatalf("encode hello: %v", err)
+	}
+	if err := WriteMsg(conn, MsgLibp2pHello, payload); err != nil {
+		t.Fatalf("write hello: %v", err)
+	}
+	code, respBytes, err := ReadMsg(conn)
+	if err != nil {
+		t.Fatalf("read hello reply: %v", err)
+	}
+	if code != MsgLibp2pHello {
+		t.Fatalf("expected Hello reply (0xFD), got %#x", code)
+	}
+	resp, err := ParseHello(respBytes)
+	if err != nil {
+		t.Fatalf("parse hello reply: %v", err)
+	}
+	return resp.Code
+}
+
+func TestServerInboundBanAndTrustBypass(t *testing.T) {
+	// 1) Non-trusted loopback server enforces short InboundBanDuration on disconnect.
+	srv := NewServer(ServerConfig{
+		ListenAddr:         "127.0.0.1:0",
+		MaxPeers:           4,
+		NetworkID:          1,
+		ExternalIP:         "127.0.0.1",
+		InboundBanDuration: 250 * time.Millisecond,
+	}, &testHandler{})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	client := NewServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		MaxPeers:   2,
+		NetworkID:  1,
+		ExternalIP: "127.0.0.1",
+	}, &testHandler{})
+	if err := client.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.AddPeer(srv.ListenAddr()); err != nil {
+		t.Fatalf("initial connect failed: %v", err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && srv.PeerCount() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if srv.PeerCount() != 1 {
+		t.Fatalf("expected srv peer count 1, got %d", srv.PeerCount())
+	}
+
+	// Disconnect client -> server records loopback ban.
+	_ = client.Stop()
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && srv.PeerCount() != 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if srv.PeerCount() != 0 {
+		t.Fatalf("expected srv peer count 0 after client disconnect, got %d", srv.PeerCount())
+	}
+
+	if got := sendInboundHelloExpectCode(t, srv.ListenAddr(), 1, discover.GenerateNodeID()); got != DisconnectCodeTimeBanned {
+		t.Fatalf("immediate reconnect hello code = %d, want DisconnectCodeTimeBanned (%d)", got, DisconnectCodeTimeBanned)
+	}
+
+	// Wait for ban expiry and confirm reconnect succeeds.
+	time.Sleep(300 * time.Millisecond)
+	if got := sendInboundHelloExpectCode(t, srv.ListenAddr(), 1, discover.GenerateNodeID()); got != DisconnectCodeNormal {
+		t.Fatalf("post-expiry hello code = %d, want DisconnectCodeNormal (%d)", got, DisconnectCodeNormal)
+	}
+
+	// 2) Trusted/Passive IPs bypass both ban and MaxConnectionsWithSameIP.
+	srvTrust := NewServer(ServerConfig{
+		ListenAddr:               "127.0.0.1:0",
+		MaxPeers:                 4,
+		MaxConnectionsWithSameIP: 1,
+		PassiveNodes:             []string{"127.0.0.1"},
+		InboundBanDuration:       time.Minute,
+		NetworkID:                1,
+		ExternalIP:               "127.0.0.1",
+	}, &testHandler{})
+	if err := srvTrust.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srvTrust.Stop()
+
+	srvTrust.BanIP("127.0.0.1", time.Minute)
+	c1 := NewServer(ServerConfig{ListenAddr: "127.0.0.1:0", NetworkID: 1, ExternalIP: "127.0.0.1"}, &testHandler{})
+	c2 := NewServer(ServerConfig{ListenAddr: "127.0.0.1:0", NetworkID: 1, ExternalIP: "127.0.0.1"}, &testHandler{})
+	if err := c1.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Stop()
+	if err := c2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Stop()
+
+	if err := c1.AddPeer(srvTrust.ListenAddr()); err != nil {
+		t.Fatalf("trusted c1 connect failed: %v", err)
+	}
+	if err := c2.AddPeer(srvTrust.ListenAddr()); err != nil {
+		t.Fatalf("trusted c2 bypasses MaxConnectionsWithSameIP=1, failed: %v", err)
+	}
+}
+
+func TestServerMinActiveConnectionsReservesOutboundSlots(t *testing.T) {
+	srv := NewServer(ServerConfig{
+		ListenAddr:               "127.0.0.1:0",
+		MaxPeers:                 4,
+		MinActiveConnections:     2,
+		MaxConnectionsWithSameIP: 10,
+		NetworkID:                1,
+		ExternalIP:               "127.0.0.1",
+	}, &testHandler{})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	// Fill the 2 non-reserved inbound slots.
+	in1 := NewServer(ServerConfig{ListenAddr: "127.0.0.1:0", NetworkID: 1, ExternalIP: "127.0.0.1"}, &testHandler{})
+	in2 := NewServer(ServerConfig{ListenAddr: "127.0.0.1:0", NetworkID: 1, ExternalIP: "127.0.0.1"}, &testHandler{})
+	if err := in1.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer in1.Stop()
+	if err := in2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer in2.Stop()
+	if err := in1.AddPeer(srv.ListenAddr()); err != nil {
+		t.Fatalf("in1 connect: %v", err)
+	}
+	if err := in2.AddPeer(srv.ListenAddr()); err != nil {
+		t.Fatalf("in2 connect: %v", err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && srv.PeerCount() < 2 {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 3rd non-trusted inbound peer must be rejected to preserve 2 outbound slots.
+	if got := sendInboundHelloExpectCode(t, srv.ListenAddr(), 1, discover.GenerateNodeID()); got != DisconnectCodeTooManyPeers {
+		t.Fatalf("3rd inbound hello code = %d, want DisconnectCodeTooManyPeers (%d)", got, DisconnectCodeTooManyPeers)
+	}
+
+	// Outbound dials still succeed using the 2 reserved slots.
+	out1 := NewServer(ServerConfig{ListenAddr: "127.0.0.1:0", NetworkID: 1, ExternalIP: "127.0.0.1"}, &testHandler{})
+	out2 := NewServer(ServerConfig{ListenAddr: "127.0.0.1:0", NetworkID: 1, ExternalIP: "127.0.0.1"}, &testHandler{})
+	if err := out1.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer out1.Stop()
+	if err := out2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer out2.Stop()
+	if err := srv.AddPeer(out1.ListenAddr()); err != nil {
+		t.Fatalf("outbound out1 failed despite reserved slot: %v", err)
+	}
+	if err := srv.AddPeer(out2.ListenAddr()); err != nil {
+		t.Fatalf("outbound out2 failed despite reserved slot: %v", err)
+	}
+	if srv.PeerCount() != 4 {
+		t.Fatalf("srv PeerCount = %d, want 4", srv.PeerCount())
 	}
 }

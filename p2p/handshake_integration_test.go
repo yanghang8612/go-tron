@@ -14,13 +14,20 @@ import (
 func newTestServer(nodeIDByte byte, networkID int32, port int32) *Server {
 	id := make([]byte, 64)
 	id[0] = nodeIDByte
-	return &Server{config: ServerConfig{
-		NodeID:     id,
-		NetworkID:  networkID,
-		Version:    Libp2pProtocolVersion,
-		ExternalIP: "127.0.0.1",
-		Port:       port,
-	}}
+	return &Server{
+		config: ServerConfig{
+			MaxPeers:                 30,
+			MaxConnectionsWithSameIP: defaultMaxConnectionsWithSameIP,
+			NodeID:                   id,
+			NetworkID:                networkID,
+			Version:                  Libp2pProtocolVersion,
+			ExternalIP:               "127.0.0.1",
+			Port:                     port,
+		},
+		peers:       make(map[string]*Peer),
+		peerNodeIDs: make(map[string]string),
+		quit:        make(chan struct{}),
+	}
 }
 
 // dialPair returns two connected TCP net.Conn using a loopback listener.
@@ -72,11 +79,11 @@ func TestPerformLibp2pHandshakeSuccess(t *testing.T) {
 	errA := make(chan error, 1)
 	errB := make(chan error, 1)
 	go func() {
-		_, err := srvA.performLibp2pHandshake(a)
+		_, err := srvA.performLibp2pHandshake(a, "peer-b", false)
 		errA <- err
 	}()
 	go func() {
-		_, err := srvB.performLibp2pHandshake(b)
+		_, err := srvB.performLibp2pHandshake(b, "peer-a", true)
 		errB <- err
 	}()
 
@@ -109,11 +116,11 @@ func TestPerformLibp2pHandshakeNetworkMismatch(t *testing.T) {
 	errA := make(chan error, 1)
 	errB := make(chan error, 1)
 	go func() {
-		_, err := srvA.performLibp2pHandshake(a)
+		_, err := srvA.performLibp2pHandshake(a, "peer-b", false)
 		errA <- err
 	}()
 	go func() {
-		_, err := srvB.performLibp2pHandshake(b)
+		_, err := srvB.performLibp2pHandshake(b, "peer-a", true)
 		errB <- err
 	}()
 
@@ -133,39 +140,131 @@ func TestPerformLibp2pHandshakeNetworkMismatch(t *testing.T) {
 	}
 }
 
-// TestPerformLibp2pHandshakeVersionMismatch ensures that a Version mismatch
-// causes at least one side to reject the handshake.
-func TestPerformLibp2pHandshakeVersionMismatch(t *testing.T) {
+// TestPerformLibp2pHandshakeVersionNegotiation ensures Version=0 falls back to
+// uncompressed post-handshake framing while negative Version is rejected.
+func TestPerformLibp2pHandshakeVersionNegotiation(t *testing.T) {
 	a, b := dialPair(t)
 
 	srvA := newTestServer(0xAA, 1, 18888)
 	srvB := newTestServer(0xBB, 1, 18889)
-	srvB.config.Version = 99 // incompatible version
+	srvB.config.Version = 0 // legacy uncompressed libp2p v0
 
 	errA := make(chan error, 1)
 	errB := make(chan error, 1)
+	var gotHello *p2ppb.HelloMessage
 	go func() {
-		_, err := srvA.performLibp2pHandshake(a)
+		var err error
+		gotHello, err = srvA.performLibp2pHandshake(a, "peer-b", false)
 		errA <- err
 	}()
 	go func() {
-		_, err := srvB.performLibp2pHandshake(b)
+		_, err := srvB.performLibp2pHandshake(b, "peer-a", true)
 		errB <- err
 	}()
 
-	var aErr, bErr error
-	select {
-	case aErr = <-errA:
-	case <-time.After(5 * time.Second):
-		t.Fatal("A timed out")
+	if err := <-errA; err != nil {
+		t.Fatalf("A handshake failed against version=0: %v", err)
 	}
-	select {
-	case bErr = <-errB:
-	case <-time.After(5 * time.Second):
-		t.Fatal("B timed out")
+	if err := <-errB; err != nil {
+		t.Fatalf("B handshake failed against version=1: %v", err)
 	}
+	if SupportCompress(srvA.config.Version, gotHello.Version) {
+		t.Fatal("expected uncompressed negotiation when peer advertises Version=0")
+	}
+
+	// Negative version must be rejected.
+	c, d := dialPair(t)
+	srvB.config.Version = -1
+	go func() {
+		_, err := srvA.performLibp2pHandshake(c, "peer-b", false)
+		errA <- err
+	}()
+	go func() {
+		_, err := srvB.performLibp2pHandshake(d, "peer-a", true)
+		errB <- err
+	}()
+	aErr, bErr := <-errA, <-errB
 	if aErr == nil && bErr == nil {
-		t.Fatal("expected at least one side to reject; both accepted")
+		t.Fatal("expected rejection for negative Version")
+	}
+}
+
+func TestInboundStatusProbeAndCapacityHelloCode(t *testing.T) {
+	srv := NewServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		MaxPeers:   1,
+		NetworkID:  1,
+		ExternalIP: "127.0.0.1",
+	}, &testHandler{})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	// Fill the single peer slot so we also verify STATUS works at capacity.
+	cDummy, _ := net.Pipe()
+	dummyPeer := NewPeer(cDummy, "198.51.100.1:18888", false, &testHandler{})
+	srv.mu.Lock()
+	srv.peers["198.51.100.1:18888"] = dummyPeer
+	srv.mu.Unlock()
+	defer func() {
+		srv.mu.Lock()
+		delete(srv.peers, "198.51.100.1:18888")
+		srv.mu.Unlock()
+		cDummy.Close()
+	}()
+
+	// 1) STATUS probe gets StatusMessage reply.
+	c1, err := net.Dial("tcp", srv.ListenAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	_ = c1.SetDeadline(time.Now().Add(2 * time.Second))
+	st := BuildStatusMessage(makeEndpoint(nodeID64()), 1, 10, 0)
+	stBytes, _ := EncodeStatus(st)
+	if err := WriteMsg(c1, MsgLibp2pStatus, stBytes); err != nil {
+		t.Fatal(err)
+	}
+	code, payload, err := ReadMsg(c1)
+	if err != nil {
+		t.Fatalf("read status response: %v", err)
+	}
+	if code != MsgLibp2pStatus {
+		t.Fatalf("expected MsgLibp2pStatus (0xFC), got %#x", code)
+	}
+	resp, err := ParseStatus(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.MaxConnections != 1 || resp.CurrentConnections != 1 {
+		t.Fatalf("unexpected status counts: max=%d cur=%d", resp.MaxConnections, resp.CurrentConnections)
+	}
+
+	// 2) Full Hello when at capacity receives HelloMessage(TOO_MANY_PEERS=1).
+	c2, err := net.Dial("tcp", srv.ListenAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	_ = c2.SetDeadline(time.Now().Add(2 * time.Second))
+	helloBytes, _ := EncodeHello(BuildHelloMessage(makeEndpoint(nodeID64()), 1, DisconnectCodeNormal))
+	if err := WriteMsg(c2, MsgLibp2pHello, helloBytes); err != nil {
+		t.Fatal(err)
+	}
+	code, payload, err = ReadMsg(c2)
+	if err != nil {
+		t.Fatalf("read hello rejection: %v", err)
+	}
+	if code != MsgLibp2pHello {
+		t.Fatalf("expected Hello rejection frame, got %#x", code)
+	}
+	rejHello, err := ParseHello(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rejHello.Code != DisconnectCodeTooManyPeers {
+		t.Fatalf("expected Hello.Code=%d, got %d", DisconnectCodeTooManyPeers, rejHello.Code)
 	}
 }
 

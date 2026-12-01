@@ -52,13 +52,35 @@ func TestValidateHelloNetworkMismatch(t *testing.T) {
 	}
 }
 
-func TestValidateHelloVersionMismatch(t *testing.T) {
+func TestValidateHelloVersionNegotiationAndCodeRejection(t *testing.T) {
 	ep := makeEndpoint(nodeID64())
-	msg := BuildHelloMessage(ep, 1, 0)
-	msg.Version = 99
-	reason := ValidateHello(msg, 1, 1, time.Now())
-	if reason != p2ppb.DisconnectReason_DIFFERENT_VERSION {
-		t.Fatalf("expected DIFFERENT_VERSION, got %v", reason)
+	// Non-negative version is valid in libp2p:2.2.9 and negotiates compression.
+	msg := BuildHelloMessage(ep, 1, DisconnectCodeNormal)
+	msg.Version = 0
+	if reason := ValidateHello(msg, 1, 1, time.Now()); reason != p2ppb.DisconnectReason_PEER_QUITING {
+		t.Fatalf("expected version=0 to be accepted, got %v", reason)
+	}
+	msg.Version = 2
+	if reason := ValidateHello(msg, 1, 1, time.Now()); reason != p2ppb.DisconnectReason_PEER_QUITING {
+		t.Fatalf("expected version=2 to be accepted, got %v", reason)
+	}
+	// Negative version is rejected.
+	msg.Version = -1
+	if reason := ValidateHello(msg, 1, 1, time.Now()); reason != p2ppb.DisconnectReason_DIFFERENT_VERSION {
+		t.Fatalf("expected negative version to return DIFFERENT_VERSION, got %v", reason)
+	}
+	// Non-zero Hello.Code maps to DisconnectReason.
+	msg.Version = 1
+	msg.Code = DisconnectCodeTooManyPeers
+	if reason := ValidateHello(msg, 1, 1, time.Now()); reason != p2ppb.DisconnectReason_TOO_MANY_PEERS {
+		t.Fatalf("expected TOO_MANY_PEERS for code=%d, got %v", msg.Code, reason)
+	}
+	msg.Code = DisconnectCodeMaxConnectionsSameIP
+	if reason := ValidateHello(msg, 1, 1, time.Now()); reason != p2ppb.DisconnectReason_TOO_MANY_PEERS_WITH_SAME_IP {
+		t.Fatalf("expected TOO_MANY_PEERS_WITH_SAME_IP for code=%d, got %v", msg.Code, reason)
+	}
+	if !SupportCompress(1, 1) || !SupportCompress(2, 1) || SupportCompress(1, 0) || SupportCompress(0, 1) {
+		t.Fatal("SupportCompress mismatch")
 	}
 }
 

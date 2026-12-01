@@ -19,9 +19,14 @@ type Peer struct {
 	// It is used by Server to reject duplicate connections to the same node,
 	// including cases where the same endpoint is discovered under different
 	// address strings.
-	remoteNodeID    string
-	handler         Handler
+	remoteNodeID string
+	// remoteListenAddr is the peer's advertised host:port derived from the
+	// remote TCP IP and Hello.From.Port, used to avoid dialing seeds/candidates
+	// already connected inbound.
+	remoteListenAddr string
+	handler          Handler
 	writeCh         chan msgFrame
+	writeMu         sync.Mutex
 	quit            chan struct{}
 	closed          atomic.Bool
 	disconnectCause atomic.Pointer[string]
@@ -34,6 +39,23 @@ type Peer struct {
 	// Note: UnixNano does not overflow for any plausible clock value in the
 	// range [1678, 2262] CE, which covers all expected production use.
 	lastSeenNanos atomic.Int64
+	// lastSendNanos holds the UnixNano timestamp of the most recent outbound frame.
+	lastSendNanos atomic.Int64
+	// waitForPong and pingSentNanos track an outstanding KEEP_ALIVE_PING probe.
+	pingSentNanos atomic.Int64
+	waitForPong   atomic.Bool
+	// latencyMu guards cumulative moving average RTT state (libp2p Channel.updateAvgLatency).
+	latencyMu    sync.Mutex
+	avgLatencyMs int64
+	latencyCount int64
+	// compress toggles CompressMessage framing (UpgradeController.supportCompress).
+	// Defaults to true for backwards compatibility; SetCompress updates it from
+	// negotiated libp2p handshake versions.
+	compress atomic.Bool
+
+	pingIdleTimeout     time.Duration
+	pingResponseTimeout time.Duration
+	keepaliveTick       time.Duration
 
 	// writeDrops and lastWriteDropSummary aggregate queue saturation warnings.
 	// Send can be called concurrently by broadcast, sync, and keepalive paths,
@@ -42,7 +64,10 @@ type Peer struct {
 	lastWriteDropSummaryNanos atomic.Int64
 }
 
-const peerWriteDropSummaryInterval = time.Minute
+const (
+	peerWriteDropSummaryInterval = time.Minute
+	defaultKeepaliveTick         = 2 * time.Second
+)
 
 type msgFrame struct {
 	code    byte
@@ -52,17 +77,57 @@ type msgFrame struct {
 // NewPeer creates a new Peer wrapping a TCP connection.
 func NewPeer(conn net.Conn, id string, inbound bool, handler Handler) *Peer {
 	p := &Peer{
-		conn:    conn,
-		id:      id,
-		inbound: inbound,
-		handler: handler,
-		writeCh: make(chan msgFrame, 256),
-		quit:    make(chan struct{}),
+		conn:                conn,
+		id:                  id,
+		inbound:             inbound,
+		handler:             handler,
+		writeCh:             make(chan msgFrame, 256),
+		quit:                make(chan struct{}),
+		pingIdleTimeout:     KeepAliveTimeout,
+		pingResponseTimeout: KeepAliveTimeout,
+		keepaliveTick:       defaultKeepaliveTick,
 	}
+	p.compress.Store(true)
 	// Treat handshake completion as the "last live" event so the keepalive
 	// timer doesn't immediately expire on a freshly connected peer.
-	p.lastSeenNanos.Store(time.Now().UnixNano())
+	now := time.Now().UnixNano()
+	p.lastSeenNanos.Store(now)
+	p.lastSendNanos.Store(now)
 	return p
+}
+
+// SetCompress enables or disables post-handshake CompressMessage framing.
+func (p *Peer) SetCompress(enabled bool) {
+	p.compress.Store(enabled)
+}
+
+// Compress reports whether post-handshake CompressMessage framing is enabled.
+func (p *Peer) Compress() bool {
+	return p.compress.Load()
+}
+
+// UpdateLatency incorporates a measured RTT sample into the cumulative moving
+// average latency (in milliseconds), matching libp2p Channel.updateAvgLatency.
+func (p *Peer) UpdateLatency(d time.Duration) {
+	if p == nil || d < 0 {
+		return
+	}
+	ms := d.Milliseconds()
+	p.latencyMu.Lock()
+	total := p.avgLatencyMs * p.latencyCount
+	p.latencyCount++
+	p.avgLatencyMs = (total + ms) / p.latencyCount
+	p.latencyMu.Unlock()
+}
+
+// AvgLatencyMs returns the peer's cumulative moving average RTT in milliseconds.
+func (p *Peer) AvgLatencyMs() int64 {
+	if p == nil {
+		return 0
+	}
+	p.latencyMu.Lock()
+	defer p.latencyMu.Unlock()
+	return p.avgLatencyMs
 }
 
 // ID returns the peer's identifier (typically "host:port").
@@ -150,19 +215,33 @@ func (p *Peer) reportWriteDrop(code byte, now time.Time) {
 }
 
 // GoodbyeAndClose sends a DISCONNECT message with the given reason and then
-// closes the peer. The write is best-effort (sent directly on the conn to
-// bypass the write buffer which may be full or draining).
+// closes the peer. The write is best-effort (sent directly on the conn under
+// writeMu so concurrent writeLoop frames cannot interleave on the wire).
 func (p *Peer) GoodbyeAndClose(reason p2ppb.DisconnectReason) {
 	p.RecordDisconnectCause("local shutdown: " + reason.String())
-	// Shutdown must not wait indefinitely behind a wedged remote or an existing
-	// blocked writer. The disconnect frame is tiny; a live TCP peer accepts it
-	// immediately, while the deadline preserves Stop's bounded behaviour.
-	_ = p.conn.SetWriteDeadline(time.Now().Add(250 * time.Millisecond))
 	dm := BuildDisconnect(reason)
-	if payload, err := EncodeDisconnect(dm); err == nil {
-		if body, err := WrapPostHandshake(MsgLibp2pDisconnect, payload); err == nil {
-			_ = WriteFrameBody(p.conn, body)
+	payload, err := EncodeDisconnect(dm)
+	var body []byte
+	var wrapErr error
+	compressed := p.compress.Load()
+	if err == nil && compressed {
+		body, wrapErr = WrapPostHandshake(MsgLibp2pDisconnect, payload)
+	}
+	if p.conn != nil {
+		// Set deadline before acquiring writeMu so a blocked writeLoop unblocks
+		// within 250ms instead of deadlocking shutdown.
+		_ = p.conn.SetWriteDeadline(time.Now().Add(250 * time.Millisecond))
+		p.writeMu.Lock()
+		if !p.closed.Load() && err == nil {
+			if compressed {
+				if wrapErr == nil {
+					_ = WriteFrameBody(p.conn, body)
+				}
+			} else {
+				_ = WriteMsg(p.conn, MsgLibp2pDisconnect, payload)
+			}
 		}
+		p.writeMu.Unlock()
 	}
 	p.Close()
 }
@@ -171,23 +250,29 @@ func (p *Peer) readLoop() {
 	defer p.wg.Done()
 	defer p.disconnect()
 	// The outer CompressMessage frame is consumed synchronously by
-	// UnwrapPostHandshake, which gives handlers independently owned protobuf or
-	// snappy bytes. Reuse ordinary frame storage across this peer's serial reads,
-	// but do not pin an adversarial near-MaxMessageSize frame for its lifetime.
+	// UnwrapPostHandshake (or copied on the uncompressed path), which gives
+	// handlers independently owned bytes. Reuse ordinary frame storage across
+	// this peer's serial reads, without pinning near-MaxMessageSize buffers.
 	const maxReusableFrameBodyCapacity = 256 << 10
 	var frameBuf []byte
 	for {
-		// Post-handshake: every frame is a CompressMessage wrapping [code][payload].
 		body, err := readFrameBodyInto(p.conn, frameBuf)
 		if err != nil {
 			p.RecordDisconnectCause("read: " + err.Error())
 			return
 		}
-		code, payload, err := UnwrapPostHandshake(body)
-		if err != nil {
-			p.RecordDisconnectCause("unwrap: " + err.Error())
-			peerLog.Debug("Peer frame unwrap failed", "peer", p.id, "err", err)
-			return
+		var code byte
+		var payload []byte
+		if p.compress.Load() {
+			code, payload, err = UnwrapPostHandshake(body)
+			if err != nil {
+				p.RecordDisconnectCause("unwrap: " + err.Error())
+				peerLog.Debug("Peer frame unwrap failed", "peer", p.id, "err", err)
+				return
+			}
+		} else {
+			code = body[0]
+			payload = append([]byte(nil), body[1:]...)
 		}
 		p.lastSeenNanos.Store(time.Now().UnixNano())
 		switch code {
@@ -196,8 +281,11 @@ func (p *Peer) readLoop() {
 			// remote can measure RTT if desired.
 			p.Send(MsgLibp2pKeepAlivePong, payload)
 		case MsgLibp2pKeepAlivePong:
-			// lastSeenNanos was refreshed above; no separate pong timestamp is
-			// needed for liveness.
+			if p.waitForPong.CompareAndSwap(true, false) {
+				if sent := p.pingSentNanos.Load(); sent > 0 {
+					p.UpdateLatency(time.Since(time.Unix(0, sent)))
+				}
+			}
 		case MsgLibp2pDisconnect:
 			// Peer told us to go away; close gracefully.
 			if msg, err := ParseDisconnect(payload); err == nil {
@@ -228,45 +316,78 @@ func (p *Peer) writeLoop() {
 	for {
 		select {
 		case msg := <-p.writeCh:
-			// Post-handshake: wrap every frame in a CompressMessage.
-			body, err := WrapPostHandshake(msg.code, msg.payload)
-			if err != nil {
-				peerLog.Warn("Peer frame wrap failed",
-					"peer", p.id, "msg", MsgName(msg.code), "err", err)
-				return
+			if p.compress.Load() {
+				body, err := WrapPostHandshake(msg.code, msg.payload)
+				if err != nil {
+					peerLog.Warn("Peer frame wrap failed",
+						"peer", p.id, "msg", MsgName(msg.code), "err", err)
+					return
+				}
+				p.writeMu.Lock()
+				writeErr := WriteFrameBody(p.conn, body)
+				p.writeMu.Unlock()
+				if writeErr != nil {
+					return
+				}
+			} else {
+				p.writeMu.Lock()
+				writeErr := WriteMsg(p.conn, msg.code, msg.payload)
+				p.writeMu.Unlock()
+				if writeErr != nil {
+					return
+				}
 			}
-			if err := WriteFrameBody(p.conn, body); err != nil {
-				return
-			}
+			p.lastSendNanos.Store(time.Now().UnixNano())
 		case <-p.quit:
 			return
 		}
 	}
 }
 
-// keepaliveLoop sends KEEP_ALIVE_PING every KeepAliveTimeout/2 and closes the
-// peer if no valid inbound frame has been received within 2*KeepAliveTimeout.
+// keepaliveLoop checks idle state every 2s, sends KEEP_ALIVE_PING after
+// pingIdleTimeout of silence, and closes with PING_TIMEOUT if no PONG arrives
+// within pingResponseTimeout (matching libp2p KeepAliveService).
 func (p *Peer) keepaliveLoop() {
 	defer p.wg.Done()
-	// Fire pings at roughly half the timeout so we get a pong before the peer
-	// would consider us dead.
-	tick := time.NewTicker(KeepAliveTimeout / 2)
+	tickDur := p.keepaliveTick
+	if tickDur <= 0 {
+		tickDur = defaultKeepaliveTick
+	}
+	idleTimeout := p.pingIdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = KeepAliveTimeout
+	}
+	responseTimeout := p.pingResponseTimeout
+	if responseTimeout <= 0 {
+		responseTimeout = KeepAliveTimeout
+	}
+
+	tick := time.NewTicker(tickDur)
 	defer tick.Stop()
 	for {
 		select {
 		case <-tick.C:
-			lastSeen := time.Unix(0, p.lastSeenNanos.Load())
-			if time.Since(lastSeen) > 2*KeepAliveTimeout {
-				peerLog.Info("Peer keepalive timeout, closing",
-					"peer", p.id, "since", time.Since(lastSeen))
-				p.RecordDisconnectCause("keepalive timeout")
-				p.Close()
-				return
+			now := time.Now()
+			if p.waitForPong.Load() {
+				pingSent := time.Unix(0, p.pingSentNanos.Load())
+				if now.Sub(pingSent) > responseTimeout {
+					peerLog.Info("Peer keepalive ping timeout, closing",
+						"peer", p.id, "since", now.Sub(pingSent))
+					p.GoodbyeAndClose(p2ppb.DisconnectReason_PING_TIMEOUT)
+					return
+				}
+				continue
 			}
-			ka := BuildKeepAlive()
-			payload, err := EncodeKeepAlive(ka)
-			if err == nil {
-				p.Send(MsgLibp2pKeepAlivePing, payload)
+
+			lastSend := time.Unix(0, p.lastSendNanos.Load())
+			lastSeen := time.Unix(0, p.lastSeenNanos.Load())
+			if now.Sub(lastSend) > idleTimeout || now.Sub(lastSeen) > idleTimeout {
+				ka := BuildKeepAlive()
+				if payload, err := EncodeKeepAlive(ka); err == nil {
+					p.pingSentNanos.Store(now.UnixNano())
+					p.waitForPong.Store(true)
+					p.Send(MsgLibp2pKeepAlivePing, payload)
+				}
 			}
 		case <-p.quit:
 			return

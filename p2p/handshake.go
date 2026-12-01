@@ -9,15 +9,78 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// ── DisconnectCode (HelloMessage.code, libp2p:2.2.9) ─────────────────────────
+
+const (
+	DisconnectCodeNormal               int32 = 0
+	DisconnectCodeTooManyPeers         int32 = 1
+	DisconnectCodeDifferentVersion     int32 = 2
+	DisconnectCodeTimeBanned             int32 = 3
+	DisconnectCodeDuplicatePeer        int32 = 4
+	DisconnectCodeMaxConnectionsSameIP int32 = 5
+	DisconnectCodeUnknown              int32 = 256
+)
+
+// DisconnectCodeToReason maps a libp2p DisconnectCode to DisconnectReason.
+func DisconnectCodeToReason(code int32) p2ppb.DisconnectReason {
+	switch code {
+	case DisconnectCodeNormal:
+		return p2ppb.DisconnectReason_PEER_QUITING // 0 = no error / normal
+	case DisconnectCodeTooManyPeers:
+		return p2ppb.DisconnectReason_TOO_MANY_PEERS
+	case DisconnectCodeDifferentVersion:
+		return p2ppb.DisconnectReason_DIFFERENT_VERSION
+	case DisconnectCodeTimeBanned:
+		return p2ppb.DisconnectReason_RECENT_DISCONNECT
+	case DisconnectCodeDuplicatePeer:
+		return p2ppb.DisconnectReason_DUPLICATE_PEER
+	case DisconnectCodeMaxConnectionsSameIP:
+		return p2ppb.DisconnectReason_TOO_MANY_PEERS_WITH_SAME_IP
+	default:
+		return p2ppb.DisconnectReason_UNKNOWN
+	}
+}
+
+// ReasonToDisconnectCode maps a DisconnectReason to a HelloMessage DisconnectCode.
+func ReasonToDisconnectCode(reason p2ppb.DisconnectReason) int32 {
+	switch reason {
+	case p2ppb.DisconnectReason_PEER_QUITING:
+		return DisconnectCodeNormal
+	case p2ppb.DisconnectReason_TOO_MANY_PEERS:
+		return DisconnectCodeTooManyPeers
+	case p2ppb.DisconnectReason_DIFFERENT_VERSION:
+		return DisconnectCodeDifferentVersion
+	case p2ppb.DisconnectReason_RECENT_DISCONNECT:
+		return DisconnectCodeTimeBanned
+	case p2ppb.DisconnectReason_DUPLICATE_PEER:
+		return DisconnectCodeDuplicatePeer
+	case p2ppb.DisconnectReason_TOO_MANY_PEERS_WITH_SAME_IP:
+		return DisconnectCodeMaxConnectionsSameIP
+	default:
+		return DisconnectCodeUnknown
+	}
+}
+
+// SupportCompress matches libp2p UpgradeController.supportCompress:
+// post-handshake frames use CompressMessage framing iff both peers advertise version >= 1.
+func SupportCompress(ourVersion, peerVersion int32) bool {
+	return ourVersion >= 1 && peerVersion >= 1
+}
+
 // ── HelloMessage (HANDSHAKE_HELLO, 0xFD) ──────────────────────────────────────
 
 // BuildHelloMessage constructs a libp2p HANDSHAKE_HELLO payload.
-// `code` is the DisconnectReason on rejection; use 0 (PEER_QUITING) on accept.
+// `code` is the DisconnectCode on rejection; use 0 (DisconnectCodeNormal) on accept.
 func BuildHelloMessage(localEP *corepb.Endpoint, networkID int32, code int32) *p2ppb.HelloMessage {
+	return BuildHelloMessageWithVersion(localEP, networkID, Libp2pProtocolVersion, code)
+}
+
+// BuildHelloMessageWithVersion constructs a libp2p HANDSHAKE_HELLO payload with an explicit protocol version.
+func BuildHelloMessageWithVersion(localEP *corepb.Endpoint, networkID, version, code int32) *p2ppb.HelloMessage {
 	return &p2ppb.HelloMessage{
 		From:      localEP,
 		NetworkId: networkID,
-		Version:   Libp2pProtocolVersion,
+		Version:   version,
 		Code:      code,
 		Timestamp: time.Now().UnixMilli(),
 	}
@@ -43,23 +106,20 @@ func ParseHello(payload []byte) (*p2ppb.HelloMessage, error) {
 // value of the enum and means "no problem". Any other value indicates rejection.
 //
 // NOTE on timestamp: java-tron libp2p `HelloMessage.valid()` only validates
-// the From endpoint, NOT the timestamp (libp2p:HelloMessage.java:58-61). The
-// `NetworkTimeDiff` skew check belongs to keepalive Ping/Pong validation
-// (libp2p:PingMessage.java:31). Earlier versions of this function rejected
-// peers whose Hello timestamp was >1s behind ours, which was wrong on two
-// counts: (1) java-tron sets Hello.timestamp to channel.getStartTime() —
-// the TCP-accept time — so a busy seed's Hello can legitimately carry a
-// "stale" timestamp by several seconds; (2) java-tron itself never gates
-// on this field. Mainnet sync against the public seed list would 100%
-// fail on the first hello round-trip until we removed the check.
+// the From endpoint, NOT the timestamp (libp2p:HelloMessage.java:58-61).
+// HandshakeService rejects non-zero Hello.code and networkId mismatches, while
+// version >= 0 negotiates CompressMessage framing via SupportCompress.
 func ValidateHello(peer *p2ppb.HelloMessage, ourNetworkID, ourVersion int32, now time.Time) p2ppb.DisconnectReason {
 	if peer == nil || peer.From == nil || len(peer.From.NodeId) != 64 {
 		return p2ppb.DisconnectReason_BAD_MESSAGE
 	}
-	if peer.NetworkId != ourNetworkID {
+	if peer.Code != DisconnectCodeNormal {
+		return DisconnectCodeToReason(peer.Code)
+	}
+	if peer.Version < 0 {
 		return p2ppb.DisconnectReason_DIFFERENT_VERSION
 	}
-	if peer.Version != ourVersion {
+	if peer.NetworkId != ourNetworkID {
 		return p2ppb.DisconnectReason_DIFFERENT_VERSION
 	}
 	return p2ppb.DisconnectReason_PEER_QUITING // "0" = accept
@@ -68,9 +128,13 @@ func ValidateHello(peer *p2ppb.HelloMessage, ourNetworkID, ourVersion int32, now
 // ── StatusMessage (STATUS, 0xFC) ──────────────────────────────────────────────
 
 func BuildStatusMessage(localEP *corepb.Endpoint, networkID, maxConn, curConn int32) *p2ppb.StatusMessage {
+	return BuildStatusMessageWithVersion(localEP, networkID, Libp2pProtocolVersion, maxConn, curConn)
+}
+
+func BuildStatusMessageWithVersion(localEP *corepb.Endpoint, networkID, version, maxConn, curConn int32) *p2ppb.StatusMessage {
 	return &p2ppb.StatusMessage{
 		From:               localEP,
-		Version:            Libp2pProtocolVersion,
+		Version:            version,
 		NetworkId:          networkID,
 		MaxConnections:     maxConn,
 		CurrentConnections: curConn,

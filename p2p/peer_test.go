@@ -201,3 +201,191 @@ func TestPeerWriteDropConcurrentAccounting(t *testing.T) {
 		t.Fatalf("pending write drops = %d, want 64", got)
 	}
 }
+
+func TestPeerUncompressedModeRoundtrip(t *testing.T) {
+	c1, c2 := net.Pipe()
+	h1 := &testHandler{}
+	h2 := &testHandler{}
+
+	p1 := NewPeer(c1, "raw:1", false, h1)
+	p2 := NewPeer(c2, "raw:2", true, h2)
+	p1.SetCompress(false)
+	p2.SetCompress(false)
+	p1.Start()
+	p2.Start()
+	defer p1.Stop()
+	defer p2.Stop()
+
+	want := []byte("uncompressed-legacy-payload")
+	p1.Send(MsgPing, want)
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		h2.mu.Lock()
+		n := len(h2.messages)
+		h2.mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	h2.mu.Lock()
+	defer h2.mu.Unlock()
+	if len(h2.messages) != 1 || h2.messages[0].code != MsgPing || !bytes.Equal(h2.messages[0].payload, want) {
+		t.Fatalf("unexpected raw message: %+v", h2.messages)
+	}
+}
+
+func TestPeerIdleAwareKeepaliveAndPingTimeout(t *testing.T) {
+	c1, c2 := net.Pipe()
+	h := &testHandler{}
+	p := NewPeer(c1, "pipe:ka", false, h)
+	p.keepaliveTick = 15 * time.Millisecond
+	p.pingIdleTimeout = 60 * time.Millisecond
+	p.pingResponseTimeout = 60 * time.Millisecond
+	p.Start()
+	defer p.Stop()
+	defer c2.Close()
+
+	// Drain any ping sent once idle, without responding with PONG -> should trigger PING_TIMEOUT.
+	_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	code, _, err := readWrappedFrameForPeerTest(c2)
+	if err != nil {
+		t.Fatalf("expected KEEP_ALIVE_PING when idle: %v", err)
+	}
+	if code != MsgLibp2pKeepAlivePing {
+		t.Fatalf("expected KEEP_ALIVE_PING (0xFF), got %#x", code)
+	}
+
+	// Next frame from peer should be DISCONNECT(PING_TIMEOUT) because we never sent PONG.
+	code, payload, err := readWrappedFrameForPeerTest(c2)
+	if err != nil {
+		t.Fatalf("expected DISCONNECT after missing PONG: %v", err)
+	}
+	if code != MsgLibp2pDisconnect {
+		t.Fatalf("expected DISCONNECT (0xFB), got %#x", code)
+	}
+	dm, err := ParseDisconnect(payload)
+	if err != nil || dm.Reason != p2ppb.DisconnectReason_PING_TIMEOUT {
+		t.Fatalf("expected PING_TIMEOUT disconnect, got dm=%+v err=%v", dm, err)
+	}
+}
+
+func readWrappedFrameForPeerTest(r net.Conn) (byte, []byte, error) {
+	body, err := ReadFrameBody(r)
+	if err != nil {
+		return 0, nil, err
+	}
+	return UnwrapPostHandshake(body)
+}
+
+func TestPeerGoodbyeAndCloseSerializedWithWrites(t *testing.T) {
+	c1, c2 := net.Pipe()
+	p := NewPeer(c1, "pipe:serialize", false, &testHandler{})
+	p.Start()
+	defer p.Stop()
+	defer c2.Close()
+
+	// Drain from c2 while concurrently sending frames and calling GoodbyeAndClose.
+	var sawDisconnect bool
+	var readErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+		for {
+			code, payload, err := readWrappedFrameForPeerTest(c2)
+			if err != nil {
+				readErr = err
+				return
+			}
+			if code == MsgLibp2pDisconnect {
+				dm, err := ParseDisconnect(payload)
+				if err != nil || dm.Reason != p2ppb.DisconnectReason_TOO_MANY_PEERS {
+					t.Errorf("bad disconnect frame: dm=%+v err=%v", dm, err)
+				}
+				sawDisconnect = true
+				return
+			}
+			if code != MsgPing {
+				t.Errorf("unexpected frame code %#x", code)
+				return
+			}
+		}
+	}()
+
+	var sendWG sync.WaitGroup
+	for range 4 {
+		sendWG.Add(1)
+		go func() {
+			defer sendWG.Done()
+			for range 20 {
+				p.Send(MsgPing, []byte{0x01, 0x02, 0x03})
+				time.Sleep(time.Millisecond)
+			}
+		}()
+	}
+	time.Sleep(10 * time.Millisecond)
+	p.GoodbyeAndClose(p2ppb.DisconnectReason_TOO_MANY_PEERS)
+	sendWG.Wait()
+
+	<-done
+	if !sawDisconnect {
+		t.Fatalf("expected clean MsgLibp2pDisconnect without frame corruption, readErr=%v", readErr)
+	}
+}
+
+func TestPeerAvgLatencyTracking(t *testing.T) {
+	c1, c2 := net.Pipe()
+	p := NewPeer(c1, "pipe:rtt", false, &testHandler{})
+	p.Start()
+	defer p.Stop()
+	defer c2.Close()
+
+	// 1) Unsolicited PONG must not alter avgLatencyMs or latencyCount.
+	unsolicited, err := WrapPostHandshake(MsgLibp2pKeepAlivePong, []byte{})
+	if err != nil {
+		t.Fatalf("wrap pong: %v", err)
+	}
+	if err := WriteFrameBody(c2, unsolicited); err != nil {
+		t.Fatalf("write unsolicited pong: %v", err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	p.latencyMu.Lock()
+	unsolicitedCount := p.latencyCount
+	p.latencyMu.Unlock()
+	if unsolicitedCount != 0 {
+		t.Fatalf("unsolicited PONG modified latencyCount=%d, want 0", unsolicitedCount)
+	}
+
+	// 2) Solicited PONG updates cumulative moving average.
+	p.pingSentNanos.Store(time.Now().Add(-30 * time.Millisecond).UnixNano())
+	p.waitForPong.Store(true)
+	solicited, err := WrapPostHandshake(MsgLibp2pKeepAlivePong, []byte{})
+	if err != nil {
+		t.Fatalf("wrap solicited pong: %v", err)
+	}
+	if err := WriteFrameBody(c2, solicited); err != nil {
+		t.Fatalf("write solicited pong: %v", err)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		p.latencyMu.Lock()
+		cnt := p.latencyCount
+		p.latencyMu.Unlock()
+		if cnt == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := p.AvgLatencyMs(); got < 20 {
+		t.Fatalf("AvgLatencyMs = %d ms, want >= 20 ms", got)
+	}
+
+	p.UpdateLatency(60 * time.Millisecond)
+	// Cumulative moving average of (~30..50ms + 60ms) / 2 should be >= 40ms.
+	if got := p.AvgLatencyMs(); got < 40 {
+		t.Fatalf("second AvgLatencyMs = %d ms, want >= 40 ms", got)
+	}
+}

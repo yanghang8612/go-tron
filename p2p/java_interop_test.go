@@ -362,6 +362,33 @@ func TestJavaTronDiscoverPing(t *testing.T) {
 	}
 }
 
+// TestJavaTronStatusProbe verifies active STATUS (0xFC) probing against a
+// running java-tron node.
+//
+// Requires: JAVA_TRON_ADDR, JAVA_TRON_NETWORK.
+func TestJavaTronStatusProbe(t *testing.T) {
+	addr := os.Getenv("JAVA_TRON_ADDR")
+	if addr == "" {
+		t.Skip("JAVA_TRON_ADDR not set")
+	}
+	networkIDStr := os.Getenv("JAVA_TRON_NETWORK")
+	if networkIDStr == "" {
+		t.Fatal("JAVA_TRON_NETWORK must be set")
+	}
+	networkID64, err := strconv.ParseInt(networkIDStr, 10, 32)
+	if err != nil {
+		t.Fatalf("parse JAVA_TRON_NETWORK: %v", err)
+	}
+	localEP := buildEndpoint("127.0.0.1", 18899, discover.GenerateNodeID())
+	res, err := ProbeStatus(addr, localEP, int32(networkID64), Libp2pProtocolVersion, 30, 0, 5*time.Second)
+	if err != nil {
+		t.Fatalf("ProbeStatus(%s): %v", addr, err)
+	}
+	t.Logf("java-tron STATUS probe: networkId=%d version=%d maxConn=%d curConn=%d remain=%d rtt=%v",
+		res.Status.NetworkId, res.Status.Version, res.Status.MaxConnections,
+		res.Status.CurrentConnections, res.RemainConnections, res.RTT)
+}
+
 // TestDiscoveryWireIn verifies the M3.5 production wire-in: when a Server is
 // constructed with Discovery set and SeedNodes empty, AddBootstrap'ing a
 // single seed must produce > 1 connected peer within 60s — proving discovery
