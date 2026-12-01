@@ -126,6 +126,85 @@ func TestPlanChainInventoryBoundsPeerRemainToPlausibleTarget(t *testing.T) {
 	}
 }
 
+func TestPlanChainInventoryMarksNonAdvancingStaleResponseDone(t *testing.T) {
+	// 1) Lagging peer returns multiple known historical blocks <= RequestHead
+	// with positive RemainNum: must mark done, drop RemainNum, and avoid
+	// inflating TargetHead or StageSyncInventory.
+	got := PlanChainInventory(ChainInventoryInput{
+		CurrentTarget:  100,
+		RequestHead:    100,
+		RemainNum:      119245,
+		InventoryLimit: 2000,
+		Candidates: []InventoryCandidate{
+			{ID: queueID(10), Facts: InventoryCandidateFacts{KnownOrRequested: true}},
+			{ID: queueID(50), Facts: InventoryCandidateFacts{KnownOrRequested: true}},
+		},
+	})
+	if !got.Done || got.RemainNum != 0 || got.HasTarget || got.HasStageTarget {
+		t.Fatalf("lagging non-advancing inventory = %+v, want Done=true RemainNum=0 HasTarget=false HasStageTarget=false", got)
+	}
+	if len(got.Steps) != 3 || got.Steps[2].Action != ChainInventoryMarkDone {
+		t.Fatalf("lagging non-advancing steps = %+v, want mark-done step", got.Steps)
+	}
+
+	// 2) Slightly-behind peer returns multiple known blocks <= RequestHead with RemainNum=0.
+	got = PlanChainInventory(ChainInventoryInput{
+		CurrentTarget:  100,
+		RequestHead:    100,
+		RemainNum:      0,
+		InventoryLimit: 2000,
+		Candidates: []InventoryCandidate{
+			{ID: queueID(97), Facts: InventoryCandidateFacts{KnownOrRequested: true}},
+			{ID: queueID(98), Facts: InventoryCandidateFacts{KnownOrRequested: true}},
+			{ID: queueID(99), Facts: InventoryCandidateFacts{KnownOrRequested: true}},
+		},
+	})
+	if !got.Done || got.RemainNum != 0 || got.HasTarget || got.HasStageTarget {
+		t.Fatalf("slightly-behind inventory = %+v, want Done=true RemainNum=0 without target advance", got)
+	}
+
+	// 3) Fork peer returning accepted blocks <= RequestHead is NOT marked done.
+	id99 := queueID(99)
+	got = PlanChainInventory(ChainInventoryInput{
+		CurrentTarget:  100,
+		RequestHead:    100,
+		RemainNum:      1,
+		InventoryLimit: 2000,
+		Candidates: []InventoryCandidate{
+			{ID: queueID(98), Facts: InventoryCandidateFacts{KnownOrRequested: true}},
+			{ID: id99, Facts: InventoryCandidateFacts{ReservedPath: true}},
+		},
+	})
+	if got.Done || !reflect.DeepEqual(got.Accepted, []types.BlockID{id99}) {
+		t.Fatalf("fork inventory = %+v, want Done=false and accepted block 99", got)
+	}
+
+	// 4) Fast-sync / dedup peer returning blocks beyond RequestHead with zero accepted stays active.
+	got = PlanChainInventory(ChainInventoryInput{
+		CurrentTarget:  100,
+		RequestHead:    100,
+		RemainNum:      50,
+		InventoryLimit: 2000,
+		Candidates: []InventoryCandidate{
+			{ID: queueID(101), Facts: InventoryCandidateFacts{KnownOrRequested: true}},
+			{ID: queueID(102), Facts: InventoryCandidateFacts{KnownOrRequested: true}},
+		},
+	})
+	if got.Done || !got.HasTarget || got.Target.Target != 152 || got.RemainNum != 50 {
+		t.Fatalf("beyond-head deduplicated inventory = %+v, want Done=false target=152 remain=50", got)
+	}
+
+	// 5) Empty candidates (e.g. filtered above stopHeight) with positive RemainNum -> Done and RemainNum=0.
+	got = PlanChainInventory(ChainInventoryInput{
+		CurrentTarget: 100,
+		RequestHead:   100,
+		RemainNum:     77,
+	})
+	if !got.Done || got.RemainNum != 0 {
+		t.Fatalf("empty candidates with remain = %+v, want Done=true RemainNum=0", got)
+	}
+}
+
 func TestBuildInventoryCandidatesGathersFactsInDownloaderOrder(t *testing.T) {
 	ids := []types.BlockID{
 		queueID(1),

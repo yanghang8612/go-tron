@@ -10,6 +10,7 @@ import (
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/p2p"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
@@ -556,5 +557,161 @@ func TestStagedBodyProgressFailurePausesBeforeDrain(t *testing.T) {
 	}
 	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageSyncBodiesReady); err != nil || ok {
 		t.Fatalf("SyncBodiesReady after pause reset = %+v ok=%v err=%v, want absent", row, ok, err)
+	}
+}
+
+func testStartChainAndRecordOutboundCodes(t *testing.T, bc *core.BlockChain) (*SyncService, *p2p.Peer, <-chan byte) {
+	t.Helper()
+	ss := NewSyncService(bc, nil)
+	t.Cleanup(func() { ss.Stop() })
+
+	c1, c2 := gnet.Pipe()
+	t.Cleanup(func() {
+		_ = c1.Close()
+		_ = c2.Close()
+	})
+	peer := p2p.NewPeer(c1, "lagging-sync-peer", false, nopHandler{})
+	peer.Start()
+	t.Cleanup(func() { peer.Stop() })
+
+	outbound := make(chan byte, 16)
+	go func() {
+		for {
+			body, err := p2p.ReadFrameBody(c2)
+			if err != nil {
+				return
+			}
+			code, _, err := p2p.UnwrapPostHandshake(body)
+			if err == nil {
+				outbound <- code
+			}
+		}
+	}()
+
+	ss.StartSync(peer)
+	select {
+	case code := <-outbound:
+		if code != p2p.MsgSyncBlockChain {
+			t.Fatalf("initial outbound code = %#x, want MsgSyncBlockChain (%#x)", code, p2p.MsgSyncBlockChain)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial MsgSyncBlockChain")
+	}
+	return ss, peer, outbound
+}
+
+func TestChainInventoryLaggingPeerMarksDoneWithoutRepoll(t *testing.T) {
+	bc := makeTestChain(t)
+	for i := int64(1); i <= 8; i++ {
+		if err := bc.InsertBlockWithoutVerify(stubBlock(i, bc.CurrentBlock().Hash())); err != nil {
+			t.Fatalf("insert block %d: %v", i, err)
+		}
+	}
+	ss, peer, outbound := testStartChainAndRecordOutboundCodes(t, bc)
+
+	var ids []*corepb.ChainInventory_BlockId
+	for n := uint64(1); n <= 6; n++ {
+		bid, ok := bc.BlockIDByNumber(n)
+		if !ok {
+			t.Fatalf("missing canonical block %d", n)
+		}
+		ids = append(ids, &corepb.ChainInventory_BlockId{Hash: bid.Hash[:], Number: int64(n)})
+	}
+	payload, err := proto.Marshal(&corepb.ChainInventory{
+		Ids:       ids,
+		RemainNum: 119245,
+	})
+	if err != nil {
+		t.Fatalf("marshal ChainInventory: %v", err)
+	}
+	ss.HandleChainInventory(peer, payload)
+
+	select {
+	case code := <-outbound:
+		t.Fatalf("unexpected follow-up outbound frame %#x after lagging non-advancing inventory", code)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if ss.IsSyncing() {
+		t.Fatal("sync session should finish instead of re-polling lagging peer in a livelock")
+	}
+	if st := ss.Status(); st.Remaining != 0 || st.TargetHead > 8 {
+		t.Fatalf("unexpected sync status after lagging inventory: %+v", st)
+	}
+}
+
+func TestChainInventorySlightlyBehindPeerMarksDoneWithoutRepoll(t *testing.T) {
+	bc := makeTestChain(t)
+	for i := int64(1); i <= 6; i++ {
+		if err := bc.InsertBlockWithoutVerify(stubBlock(i, bc.CurrentBlock().Hash())); err != nil {
+			t.Fatalf("insert block %d: %v", i, err)
+		}
+	}
+	ss, peer, outbound := testStartChainAndRecordOutboundCodes(t, bc)
+
+	var ids []*corepb.ChainInventory_BlockId
+	for n := uint64(3); n <= 5; n++ {
+		bid, ok := bc.BlockIDByNumber(n)
+		if !ok {
+			t.Fatalf("missing canonical block %d", n)
+		}
+		ids = append(ids, &corepb.ChainInventory_BlockId{Hash: bid.Hash[:], Number: int64(n)})
+	}
+	payload, err := proto.Marshal(&corepb.ChainInventory{
+		Ids:       ids,
+		RemainNum: 0,
+	})
+	if err != nil {
+		t.Fatalf("marshal ChainInventory: %v", err)
+	}
+	ss.HandleChainInventory(peer, payload)
+
+	select {
+	case code := <-outbound:
+		t.Fatalf("unexpected follow-up outbound frame %#x after slightly-behind inventory", code)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if ss.IsSyncing() {
+		t.Fatal("sync session should finish cleanly after slightly-behind multi-ID inventory")
+	}
+}
+
+func TestChainInventoryBelowSolidShortCircuitsCanonicalLookup(t *testing.T) {
+	bc := makeTestChain(t)
+	for i := int64(1); i <= 6; i++ {
+		if err := bc.InsertBlockWithoutVerify(stubBlock(i, bc.CurrentBlock().Hash())); err != nil {
+			t.Fatalf("insert block %d: %v", i, err)
+		}
+	}
+	dp := state.NewDynamicProperties()
+	dp.SetLatestSolidifiedBlockNum(4)
+	bc.SetDynPropsCacheForTest(dp)
+
+	ss, peer, outbound := testStartChainAndRecordOutboundCodes(t, bc)
+
+	// Send inventory entries <= solid (4) with mismatched hashes and RemainNum > 0.
+	// Solid blocks are finalized and short-circuited without fetching or re-polling.
+	payload, err := proto.Marshal(&corepb.ChainInventory{
+		Ids: []*corepb.ChainInventory_BlockId{
+			{Hash: tcommon.Hash{0xaa, 0x02}.Bytes(), Number: 2},
+			{Hash: tcommon.Hash{0xaa, 0x03}.Bytes(), Number: 3},
+			{Hash: tcommon.Hash{0xaa, 0x04}.Bytes(), Number: 4},
+		},
+		RemainNum: 500,
+	})
+	if err != nil {
+		t.Fatalf("marshal ChainInventory: %v", err)
+	}
+	ss.HandleChainInventory(peer, payload)
+
+	select {
+	case code := <-outbound:
+		t.Fatalf("unexpected outbound frame %#x for finalized blocks <= solid", code)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if ss.IsSyncing() {
+		t.Fatal("sync session should finish after non-advancing below-solid inventory")
+	}
+	if st := ss.Status(); st.RequestedBlocks != 0 || st.Inflight != 0 || st.Remaining != 0 {
+		t.Fatalf("unexpected fetch/remaining state for finalized blocks: %+v", st)
 	}
 }
