@@ -37,7 +37,6 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core"
-	"github.com/tronprotocol/go-tron/core/forks"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
 	"github.com/tronprotocol/go-tron/p2p"
@@ -69,15 +68,21 @@ type PbftProducer struct {
 // NewPbftProducer builds a producer bound to the given SR keys. Returns nil
 // if keys is empty so callers can detect a misconfigured witness mode.
 func NewPbftProducer(chain *core.BlockChain, db ethdb.KeyValueStore, server *p2p.Server, sync *SyncService, keys ...*ecdsa.PrivateKey) *PbftProducer {
-	// Filter out nil keys defensively.
+	// Filter out nil and duplicate keys defensively.
 	filtered := make([]*ecdsa.PrivateKey, 0, len(keys))
 	addrs := make([]tcommon.Address, 0, len(keys))
+	seen := make(map[tcommon.Address]struct{}, len(keys))
 	for _, k := range keys {
 		if k == nil {
 			continue
 		}
+		addr := crypto.PubkeyToAddress(&k.PublicKey)
+		if _, dup := seen[addr]; dup {
+			continue
+		}
+		seen[addr] = struct{}{}
 		filtered = append(filtered, k)
-		addrs = append(addrs, crypto.PubkeyToAddress(&k.PublicKey))
+		addrs = append(addrs, addr)
 	}
 	if len(filtered) == 0 {
 		return nil
@@ -296,18 +301,12 @@ func (p *PbftProducer) allowPBFT() bool {
 	if p == nil || p.chain == nil || p.db == nil {
 		return false
 	}
-	headNum := p.chain.CurrentBlock().Number()
-	dp := p.chain.DynProps()
-	return forks.IsActive(forks.AllowPbft, headNum, dp)
+	return p.chain.BufferedDPInt64("allow_pbft") >= 1
 }
 
-// localSRKeys returns the subset of (key, addr) pairs whose address is in
-// the current OR previous shuffled witness list — equivalent to java-tron's
-// `getSrMinerList(epoch)`. Java picks current vs previous based on
-// `epoch > beforeMaintenanceTime`; we accept both since the receive-side
-// already accepts both (PbftMessageHandle.java:96-99 and pbft_handler.go's
-// isSRMember).
-func (p *PbftProducer) localSRKeys() ([]*ecdsa.PrivateKey, []tcommon.Address) {
+// localSRKeys returns the subset of (key, addr) pairs whose address is an
+// authorized PBFT signer for epoch.
+func (p *PbftProducer) localSRKeys(epoch int64) ([]*ecdsa.PrivateKey, []tcommon.Address) {
 	if p == nil {
 		return nil, nil
 	}
@@ -321,7 +320,7 @@ func (p *PbftProducer) localSRKeys() ([]*ecdsa.PrivateKey, []tcommon.Address) {
 		copy(as, p.srAddrs)
 		return ks, as
 	}
-	witnesses := pbftCandidateWitnesses(p.chain, p.db)
+	witnesses := pbftWitnessSignersForEpoch(p.chain, p.db, epoch)
 	inSet := make(map[tcommon.Address]struct{}, len(witnesses))
 	for _, w := range witnesses {
 		inSet[w] = struct{}{}
@@ -340,10 +339,10 @@ func (p *PbftProducer) localSRKeys() ([]*ecdsa.PrivateKey, []tcommon.Address) {
 	return keys, addrs
 }
 
-// IsLocalSR reports whether ANY of the producer's configured keys is a
-// current-or-previous-epoch SR.
+// IsLocalSR reports whether ANY of the producer's configured keys is an active
+// epoch SR signer.
 func (p *PbftProducer) IsLocalSR() bool {
-	keys, _ := p.localSRKeys()
+	keys, _ := p.localSRKeys(0)
 	return len(keys) > 0
 }
 
@@ -400,7 +399,7 @@ func (p *PbftProducer) EmitPrepare(parent *corepb.PBFTMessage_Raw) {
 	if !p.canSend() {
 		return
 	}
-	keys, _ := p.localSRKeys()
+	keys, _ := p.localSRKeys(parent.GetEpoch())
 	for _, k := range keys {
 		payload, err := p.BuildPrepareMsgWith(parent, k)
 		if err != nil {
@@ -423,7 +422,7 @@ func (p *PbftProducer) EmitCommit(parent *corepb.PBFTMessage_Raw) {
 	if !p.canSend() {
 		return
 	}
-	keys, _ := p.localSRKeys()
+	keys, _ := p.localSRKeys(parent.GetEpoch())
 	for _, k := range keys {
 		payload, err := p.BuildCommitMsgWith(parent, k)
 		if err != nil {
@@ -435,8 +434,7 @@ func (p *PbftProducer) EmitCommit(parent *corepb.PBFTMessage_Raw) {
 }
 
 // dispatch broadcasts a self-built payload to peers and re-enters the
-// receive-side SM for self-counting. The SM dispatch happens in a goroutine
-// to avoid acquiring smMu while the caller may already hold it.
+// receive-side SM for self-counting via a wg-tracked handler task.
 func (p *PbftProducer) dispatch(payload []byte) {
 	p.mu.RLock()
 	bc := p.broadcast
@@ -446,8 +444,6 @@ func (p *PbftProducer) dispatch(payload []byte) {
 		bc(payload)
 	}
 	if h != nil {
-		// Use a goroutine so a self-emit issued from inside an SM transition
-		// doesn't recurse and deadlock on smMu.
-		go h.HandleSelfPbftMsg(payload)
+		h.enqueueSelf(payload)
 	}
 }

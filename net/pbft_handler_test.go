@@ -1,8 +1,10 @@
 package net
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/sha256"
+	"math"
 	stdnet "net"
 	"testing"
 	"time"
@@ -51,12 +53,22 @@ func makePbftHandlerForTest(t *testing.T) (*PbftHandler, *core.BlockChain) {
 // Returns the serialized payload and the SR address derived from the key.
 func makePbftPayloadAndAddr(t *testing.T, key *ecdsa.PrivateKey, viewN int64, msgType corepb.PBFTMessage_MsgType, dt corepb.PBFTMessage_DataType) ([]byte, tcommon.Address) {
 	t.Helper()
+	var data []byte
+	if dt == corepb.PBFTMessage_BLOCK {
+		data = bytes.Repeat([]byte{0x11}, 32)
+	} else {
+		data = []byte("srl_data")
+	}
+	epoch := int64(0)
+	if dt == corepb.PBFTMessage_SRL {
+		epoch = viewN
+	}
 	raw := &corepb.PBFTMessage_Raw{
 		MsgType:  msgType,
 		DataType: dt,
 		ViewN:    viewN,
-		Epoch:    0,
-		Data:     []byte("blockid"),
+		Epoch:    epoch,
+		Data:     data,
 	}
 	rawBytes, err := proto.Marshal(raw)
 	if err != nil {
@@ -74,6 +86,27 @@ func makePbftPayloadAndAddr(t *testing.T, key *ecdsa.PrivateKey, viewN int64, ms
 	}
 	addr := crypto.PubkeyToAddress(&key.PublicKey)
 	return payload, addr
+}
+
+func insertCanonicalStubBlocks(t *testing.T, bc *core.BlockChain, upTo uint64) *types.Block {
+	t.Helper()
+	cur := bc.CurrentBlock()
+	for n := cur.Number() + 1; n <= upTo; n++ {
+		blk := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:     int64(n),
+					Timestamp:  int64(n) * 3000,
+					ParentHash: cur.Hash().Bytes(),
+				},
+			},
+		})
+		if err := bc.InsertBlockWithoutVerify(blk); err != nil {
+			t.Fatalf("InsertBlockWithoutVerify(%d): %v", n, err)
+		}
+		cur = blk
+	}
+	return cur
 }
 
 func makePbftPayloadWithData(t *testing.T, key *ecdsa.PrivateKey, viewN int64, msgType corepb.PBFTMessage_MsgType, dt corepb.PBFTMessage_DataType, data []byte) []byte {
@@ -144,7 +177,7 @@ func TestPbftDedupDropsDuplicate(t *testing.T) {
 	payload, _ := makePbftPayloadAndAddr(t, key, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK)
 
 	// Manually inject into dedup to simulate first delivery
-	dk := pbftDedupKey(0, corepb.PBFTMessage_BLOCK, addr, corepb.PBFTMessage_COMMIT)
+	dk := pbftDedupKey(0, corepb.PBFTMessage_BLOCK, addr, corepb.PBFTMessage_COMMIT, bytes.Repeat([]byte{0x11}, 32))
 	h.mu.Lock()
 	h.dedup[dk] = time.Now().Add(pbftDedupTTL)
 	h.mu.Unlock()
@@ -208,23 +241,35 @@ func TestPbftPrevEpochSRAccepted(t *testing.T) {
 	key, _ := ethcrypto.GenerateKey()
 	addr := crypto.PubkeyToAddress(&key.PublicKey)
 
+	dp := bc.DynProps()
+	dp.Set("next_maintenance_time", 10000)
+	bc.SetDynPropsCacheForTest(dp)
+
 	// addr is NOT in current shuffled witnesses...
 	rawdb.WriteShuffledWitnesses(bc.DB(), nil)
 	// ...but IS in previous epoch's witnesses
 	rawdb.WritePreviousShuffledWitnesses(bc.DB(), []tcommon.Address{addr})
 
-	payload, _ := makePbftPayloadAndAddr(t, key, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK)
-
-	// Message should NOT be dropped (previous epoch SR is accepted)
-	// Verify by checking dedup cache is populated after the call
-	h.HandlePbftMsg(nil, payload)
-
-	dk := pbftDedupKey(0, corepb.PBFTMessage_BLOCK, addr, corepb.PBFTMessage_COMMIT)
+	// Current epoch (epoch=0) MUST NOT accept previous-epoch SR.
+	currPayload, _ := makePbftPayloadAndAddr(t, key, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK)
+	h.HandlePbftMsg(nil, currPayload)
+	currDK := pbftDedupKey(0, corepb.PBFTMessage_BLOCK, addr, corepb.PBFTMessage_COMMIT, bytes.Repeat([]byte{0x11}, 32))
 	h.mu.Lock()
-	_, inDedup := h.dedup[dk]
+	_, inDedupCurr := h.dedup[currDK]
 	h.mu.Unlock()
-	if !inDedup {
-		t.Error("expected message from previous-epoch SR to be accepted and deduped, but not found in cache")
+	if inDedupCurr {
+		t.Fatal("expected epoch=0 message from retired previous-epoch SR to be rejected")
+	}
+
+	// Historical epoch (0 < epoch < next_maintenance_time) accepts previous-epoch SR.
+	prevPayload, _ := makePbftPayloadAndAddr(t, key, 5000, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_SRL)
+	h.HandlePbftMsg(nil, prevPayload)
+	prevDK := pbftDedupKey(5000, corepb.PBFTMessage_SRL, addr, corepb.PBFTMessage_COMMIT, []byte("srl_data"))
+	h.mu.Lock()
+	_, inDedupPrev := h.dedup[prevDK]
+	h.mu.Unlock()
+	if !inDedupPrev {
+		t.Error("expected message from previous-epoch SR at prior epoch to be accepted and deduped")
 	}
 }
 
@@ -250,24 +295,30 @@ func TestPbftStateMachineQuorum(t *testing.T) {
 	keys := generateSRKeys(t, h, bc, 27)
 
 	viewN := int64(1)
-	data := []byte("blockid_001")
+	blk := insertCanonicalStubBlocks(t, bc, uint64(viewN))
+	id := blk.ID()
+	data := id.Hash[:]
 
-	// First send PREPREPARE from SR[0]
+	// Wire PREPREPARE must be ignored; local PREPREPARE enters via OnBlockApplied.
 	ppPayload := makePbftPayloadWithData(t, keys[0], viewN, corepb.PBFTMessage_PREPREPARE, corepb.PBFTMessage_BLOCK, data)
 	h.HandlePbftMsg(nil, ppPayload)
+	h.smMu.Lock()
+	_, wirePP := h.preVotes[pbftNo(viewN, corepb.PBFTMessage_BLOCK)]
+	h.smMu.Unlock()
+	if wirePP {
+		t.Fatal("expected wire PREPREPARE to be ignored")
+	}
 
-	// Send 19 COMMIT messages from different SRs
+	h.OnBlockApplied(blk)
+
+	// Send 19 PREPARE + COMMIT messages from different SRs.
 	for i := 0; i < 19; i++ {
-		// First send PREPARE from SR[i]
 		pPayload := makePbftPayloadWithData(t, keys[i], viewN, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, data)
 		h.HandlePbftMsg(nil, pPayload)
 
 		cPayload := makePbftPayloadWithData(t, keys[i], viewN, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, data)
 		h.HandlePbftMsg(nil, cPayload)
 	}
-
-	// Give goroutines time to complete (from cache replay)
-	time.Sleep(50 * time.Millisecond)
 
 	// Verify rawdb was written
 	result := rawdb.ReadBlockSignData(bc.DB(), viewN)
@@ -290,7 +341,9 @@ func TestPbftPrepareBeforePrePrepare(t *testing.T) {
 	keys := generateSRKeys(t, h, bc, 27)
 
 	viewN := int64(2)
-	data := []byte("blockid_002")
+	blk := insertCanonicalStubBlocks(t, bc, uint64(viewN))
+	id := blk.ID()
+	data := id.Hash[:]
 
 	// Send 19 PREPAREs before PREPREPARE — they should be cached
 	for i := 0; i < 19; i++ {
@@ -305,17 +358,14 @@ func TestPbftPrepareBeforePrePrepare(t *testing.T) {
 		t.Errorf("expected >=19 cached PREPAREs before PREPREPARE, got %d", cacheLen)
 	}
 
-	// Now send PREPREPARE — should trigger cache replay
-	pp := makePbftPayloadWithData(t, keys[0], viewN, corepb.PBFTMessage_PREPREPARE, corepb.PBFTMessage_BLOCK, data)
-	h.HandlePbftMsg(nil, pp)
-	time.Sleep(50 * time.Millisecond)
+	// Trigger local PREPREPARE — synchronously replays cached PREPAREs after unlock
+	h.OnBlockApplied(blk)
 
 	// Send 19 COMMITs (after PREPARE phase has been replayed)
 	for i := 0; i < 19; i++ {
 		c := makePbftPayloadWithData(t, keys[i], viewN, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, data)
 		h.HandlePbftMsg(nil, c)
 	}
-	time.Sleep(50 * time.Millisecond)
 
 	result := rawdb.ReadBlockSignData(bc.DB(), viewN)
 	if result == nil {
@@ -328,15 +378,15 @@ func TestPbftStateCleanup(t *testing.T) {
 	keys := generateSRKeys(t, h, bc, 27)
 
 	viewN := int64(3)
-	data := []byte("blockid_003")
+	blk := insertCanonicalStubBlocks(t, bc, uint64(viewN))
+	id := blk.ID()
+	data := id.Hash[:]
 
-	// Full PREPREPARE → PREPARE × 19 → COMMIT × 19 flow
-	h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[0], viewN, corepb.PBFTMessage_PREPREPARE, corepb.PBFTMessage_BLOCK, data))
+	h.OnBlockApplied(blk)
 	for i := 0; i < 19; i++ {
 		h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[i], viewN, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, data))
 		h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[i], viewN, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, data))
 	}
-	time.Sleep(50 * time.Millisecond)
 
 	no := pbftNo(viewN, corepb.PBFTMessage_BLOCK)
 	h.smMu.Lock()
@@ -352,24 +402,22 @@ func TestPbftStateCleanup(t *testing.T) {
 
 func TestPbftIsSwitch(t *testing.T) {
 	h, bc := makePbftHandlerForTest(t)
-	keys := generateSRKeys(t, h, bc, 27)
+	_ = generateSRKeys(t, h, bc, 27)
 
 	viewN := int64(4)
-	data := []byte("blockid_004")
+	blk := insertCanonicalStubBlocks(t, bc, uint64(viewN))
 
-	// PREPREPARE for slot
-	h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[0], viewN, corepb.PBFTMessage_PREPREPARE, corepb.PBFTMessage_BLOCK, data))
+	// Local PREPREPARE for slot
+	h.OnBlockApplied(blk)
 
 	no := pbftNo(viewN, corepb.PBFTMessage_BLOCK)
 	h.smMu.Lock()
 	_, inPrev := h.preVotes[no]
 	h.smMu.Unlock()
 	if !inPrev {
-		t.Fatal("expected preVotes to have entry after PREPREPARE")
+		t.Fatal("expected preVotes to have entry after OnBlockApplied")
 	}
 
-	// isSwitch is not in proto (always false from network), but we can simulate
-	// removal directly: call removeNoLock.
 	h.smMu.Lock()
 	h.removeNoLock(no)
 	h.smMu.Unlock()
@@ -511,11 +559,7 @@ func TestPbftFullNodeLocalPrePrepareQuorumAndForwardFilter(t *testing.T) {
 
 	// 2) Full node (producer == nil) generates local PREPREPARE on OnBlockApplied and reaches commit quorum
 	// without ever receiving a wire PREPREPARE; HandlePbftMsg forwards only to peersFunc peers.
-	block := types.NewBlockFromPB(&corepb.Block{
-		BlockHeader: &corepb.BlockHeader{
-			RawData: &corepb.BlockHeaderRaw{Number: 12, Timestamp: 36000, ParentHash: bc.CurrentBlock().Hash().Bytes()},
-		},
-	})
+	block := insertCanonicalStubBlocks(t, bc, 12)
 	h.OnBlockApplied(block)
 	id := block.ID()
 
@@ -565,11 +609,7 @@ func TestPbftConfigurableAgreeNodeCount(t *testing.T) {
 	}
 
 	keys := generateSRKeys(t, h, bc, 1)
-	block := types.NewBlockFromPB(&corepb.Block{
-		BlockHeader: &corepb.BlockHeader{
-			RawData: &corepb.BlockHeaderRaw{Number: 5, Timestamp: 15000, ParentHash: bc.CurrentBlock().Hash().Bytes()},
-		},
-	})
+	block := insertCanonicalStubBlocks(t, bc, 5)
 	h.OnBlockApplied(block)
 	id := block.ID()
 
@@ -633,23 +673,26 @@ func TestPbftUsesRootedActiveWitnessesAndJavaV27Signatures(t *testing.T) {
 		t.Fatalf("expected rawdb shuffled witnesses to be empty, got %d", len(got))
 	}
 
+	dp := bc.DynProps()
+	dp.Set("next_maintenance_time", 10000)
+	bc.SetDynPropsCacheForTest(dp)
+
 	producer := NewPbftProducer(bc, bc.DB(), nil, nil, srKey)
-	keys, addrs := producer.localSRKeys()
+	keys, addrs := producer.localSRKeys(0)
 	if len(keys) != 1 || len(addrs) != 1 || addrs[0] != srAddr {
-		t.Fatalf("localSRKeys() = (%d keys, %v), want [%x]", len(keys), addrs, srAddr)
+		t.Fatalf("localSRKeys(0) = (%d keys, %v), want [%x]", len(keys), addrs, srAddr)
 	}
-	if !h.isSRMember(srAddr) {
-		t.Fatalf("expected active witness %x to pass isSRMember", srAddr)
+	if !h.isSRMemberForEpoch(srAddr, 0) {
+		t.Fatalf("expected active witness %x to pass isSRMemberForEpoch(0)", srAddr)
 	}
-	if !h.isSRMember(prevAddr) {
-		t.Fatalf("expected previous active witness %x to pass isSRMember", prevAddr)
+	if h.isSRMemberForEpoch(prevAddr, 0) {
+		t.Fatalf("expected retired previous witness %x NOT to pass current-epoch isSRMemberForEpoch(0)", prevAddr)
+	}
+	if !h.isSRMemberForEpoch(prevAddr, 5000) {
+		t.Fatalf("expected previous active witness %x to pass prior-epoch isSRMemberForEpoch(5000)", prevAddr)
 	}
 
-	block := types.NewBlockFromPB(&corepb.Block{
-		BlockHeader: &corepb.BlockHeader{
-			RawData: &corepb.BlockHeaderRaw{Number: 12, Timestamp: 36000, ParentHash: bc.CurrentBlock().Hash().Bytes()},
-		},
-	})
+	block := insertCanonicalStubBlocks(t, bc, 12)
 	h.OnBlockApplied(block)
 	id := block.ID()
 
@@ -728,4 +771,85 @@ func TestPbftUsesRootedActiveWitnessesAndJavaV27Signatures(t *testing.T) {
 	}
 	_ = commRaw
 	_ = commSig
+}
+
+func TestPbftAdversarialWireGuardsDedupForkSwitchAndDelegatedWitness(t *testing.T) {
+	h, bc := makePbftHandlerForTest(t)
+	h.SetAgreeNodeCount(1)
+	keys := generateSRKeys(t, h, bc, 1)
+	srAddr := crypto.PubkeyToAddress(&keys[0].PublicKey)
+
+	blk := insertCanonicalStubBlocks(t, bc, 2)
+	blkID := blk.ID()
+
+	// 1) Wire PREPREPARE, VIEW_CHANGE, REQUEST, oversized msg, viewN=MaxInt64, oversized data all rejected without dedup/forwarding.
+	c1, c2 := stdnet.Pipe()
+	peer := p2p.NewPeer(c1, "peer-adv", false, &testCollector{})
+	peer.Start()
+	defer peer.Stop()
+	defer c2.Close()
+	h.SetPeersFunc(func() []*p2p.Peer { return []*p2p.Peer{peer} })
+
+	h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[0], 2, corepb.PBFTMessage_PREPREPARE, corepb.PBFTMessage_BLOCK, blkID.Hash[:]))
+	h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[0], 2, corepb.PBFTMessage_VIEW_CHANGE, corepb.PBFTMessage_BLOCK, blkID.Hash[:]))
+	h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[0], 2, corepb.PBFTMessage_REQUEST, corepb.PBFTMessage_BLOCK, blkID.Hash[:]))
+	h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[0], math.MaxInt64, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, blkID.Hash[:]))
+	h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[0], 2, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, bytes.Repeat([]byte{0xAA}, maxPbftDataSize+1)))
+	h.HandlePbftMsg(nil, make([]byte, maxPbftMsgSize+1))
+
+	_ = c2.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+	if _, err := p2p.ReadFrameBody(c2); err == nil {
+		t.Fatal("expected adversarial PBFT wire frames not to be forwarded")
+	}
+
+	// 2) Full dedup map evicts oldest and STILL records incoming valid messages.
+	h.mu.Lock()
+	for i := 0; i < pbftDedupMaxSize; i++ {
+		h.dedup[string(rune(i))] = time.Now().Add(time.Minute)
+	}
+	h.mu.Unlock()
+	validCommit := makePbftPayloadWithData(t, keys[0], 2, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, blkID.Hash[:])
+	h.HandlePbftMsg(nil, validCommit)
+	dk := pbftDedupKey(2, corepb.PBFTMessage_BLOCK, srAddr, corepb.PBFTMessage_COMMIT, blkID.Hash[:])
+	h.mu.Lock()
+	_, recorded := h.dedup[dk]
+	dedupSize := len(h.dedup)
+	h.mu.Unlock()
+	if !recorded || dedupSize > pbftDedupMaxSize {
+		t.Fatalf("expected full dedup map to evict and record incoming msg (recorded=%v size=%d)", recorded, dedupSize)
+	}
+
+	// 3) Fork switch on the same viewN resets preVotes cleanly and achieves quorum on the replacement block.
+	oldFork := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 2, Timestamp: 7777, ParentHash: bc.GetBlockByNumber(1).Hash().Bytes()},
+		},
+	})
+	h.OnBlockApplied(oldFork)
+	h.OnBlockApplied(blk) // switch to canonical blk at height 2
+	h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[0], 2, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, blkID.Hash[:]))
+	h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[0], 2, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, blkID.Hash[:]))
+	if rawdb.ReadBlockSignData(bc.DB(), 2) == nil {
+		t.Fatal("expected replacement fork quorum to persist BlockSignData after fork switch reset")
+	}
+
+	// 4) pbftDataKey must isolate distinct epochs.
+	if pbftDataKey(10, 100, corepb.PBFTMessage_SRL, []byte("x")) == pbftDataKey(10, 200, corepb.PBFTMessage_SRL, []byte("x")) {
+		t.Fatal("pbftDataKey must include epoch to prevent cross-epoch quorum merging")
+	}
+
+	// 5) WitnessPermissionAddress fails closed when allow_multi_sign == 1 and account is absent.
+	dp := bc.DynProps()
+	dp.Set("allow_multi_sign", 1)
+	bc.SetDynPropsCacheForTest(dp)
+	missingKey, _ := ethcrypto.GenerateKey()
+	missingAddr := crypto.PubkeyToAddress(&missingKey.PublicKey)
+	bc.SetActiveWitnessesForTest([]tcommon.Address{missingAddr})
+	if got := pbftWitnessSignersForEpoch(bc, bc.DB(), 0); len(got) != 0 {
+		t.Fatalf("expected fail-closed empty witness list for non-existent account under allow_multi_sign=1, got %d", len(got))
+	}
+
+	// 6) Stop() is idempotent.
+	_ = h.Stop()
+	_ = h.Stop()
 }

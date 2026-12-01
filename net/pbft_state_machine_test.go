@@ -134,24 +134,24 @@ func newPbftRig(t *testing.T, numSRs, localKeyCount int) *pbftRig {
 func TestPbft_PreparePhaseQuorum(t *testing.T) {
 	rig := newPbftRig(t, 27, 1)
 	viewN := int64(11)
-	data := []byte("blockid_prepare_quorum")
+	blk := insertCanonicalStubBlocks(t, rig.bc, uint64(viewN))
+	id := blk.ID()
+	data := id.Hash[:]
 
-	// Send the local SR's PREPREPARE first so preVotes is set. This also
-	// triggers the producer to emit a PREPARE for the local SR.
-	pp := makePbftPayloadWithData(t, rig.srKeys[0], viewN, corepb.PBFTMessage_PREPREPARE, corepb.PBFTMessage_BLOCK, data)
-	rig.h.HandlePbftMsg(nil, pp)
+	// Local PREPREPARE enters via OnBlockApplied and triggers local SR[0] PREPARE.
+	rig.p.OnBlockApplied(blk)
 
 	// Producer should have emitted exactly one PREPARE (one local key).
-	time.Sleep(20 * time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
 	if got := len(rig.outboundFiltered(corepb.PBFTMessage_PREPARE)); got != 1 {
-		t.Fatalf("after PREPREPARE: outbound PREPARE count = %d, want 1", got)
+		t.Fatalf("after OnBlockApplied: outbound PREPARE count = %d, want 1", got)
 	}
 	if got := len(rig.outboundFiltered(corepb.PBFTMessage_COMMIT)); got != 0 {
-		t.Fatalf("after PREPREPARE: outbound COMMIT count = %d, want 0", got)
+		t.Fatalf("after OnBlockApplied: outbound COMMIT count = %d, want 0", got)
 	}
 
 	// Self-emitted PREPARE re-enters via HandleSelfPbftMsg → onPrepare,
-	// counting as 1 toward quorum. Feed 17 more PREPAREs from other SRs (2..18)
+	// counting as 1 toward quorum. Feed 17 more PREPAREs from other SRs (1..17)
 	// to reach 18 total.
 	for i := 1; i < 18; i++ {
 		p := makePbftPayloadWithData(t, rig.srKeys[i], viewN, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, data)
@@ -179,10 +179,12 @@ func TestPbft_PreparePhaseQuorum(t *testing.T) {
 func TestPbft_CommitPhaseQuorum(t *testing.T) {
 	rig := newPbftRig(t, 27, 1)
 	viewN := int64(22)
-	data := []byte("blockid_commit_quorum")
+	blk := insertCanonicalStubBlocks(t, rig.bc, uint64(viewN))
+	id := blk.ID()
+	data := id.Hash[:]
 
-	// Send PREPREPARE
-	rig.h.HandlePbftMsg(nil, makePbftPayloadWithData(t, rig.srKeys[0], viewN, corepb.PBFTMessage_PREPREPARE, corepb.PBFTMessage_BLOCK, data))
+	// Local PREPREPARE via OnBlockApplied.
+	rig.p.OnBlockApplied(blk)
 
 	// Send 19 PREPAREs from SRs 0..18 (the producer also emits 1 for SR[0]
 	// which is dropped by the SM map dedup).
@@ -194,8 +196,6 @@ func TestPbft_CommitPhaseQuorum(t *testing.T) {
 	// At this point the SM has hit quorum on PREPARE and the producer should
 	// have emitted COMMIT for SR[0]. Feed 17 more inbound COMMITs from
 	// SR[1..17] for a total of 18 distinct COMMITs (self SR[0] + 17 peers).
-	// (Note: an inbound COMMIT from SR[0] would be deduped against the
-	// self-emitted one, so we skip i==0 here.)
 	for i := 1; i < 18; i++ {
 		rig.h.HandlePbftMsg(nil, makePbftPayloadWithData(t, rig.srKeys[i], viewN, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, data))
 	}
@@ -225,10 +225,12 @@ func TestPbft_CommitPhaseQuorum(t *testing.T) {
 // silently dropped (no double-count).
 func TestPbft_DropDuplicateSigner(t *testing.T) {
 	rig := newPbftRig(t, 27, 0) // no local SR — we only test counting
-	viewN := int64(33)
-	data := []byte("blockid_dup")
+	viewN := int64(5)
+	blk := insertCanonicalStubBlocks(t, rig.bc, uint64(viewN))
+	id := blk.ID()
+	data := id.Hash[:]
 
-	rig.h.HandlePbftMsg(nil, makePbftPayloadWithData(t, rig.srKeys[0], viewN, corepb.PBFTMessage_PREPREPARE, corepb.PBFTMessage_BLOCK, data))
+	rig.h.OnBlockApplied(blk)
 
 	// First PREPARE from SR[1].
 	p1 := makePbftPayloadWithData(t, rig.srKeys[1], viewN, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, data)
@@ -246,28 +248,29 @@ func TestPbft_DropDuplicateSigner(t *testing.T) {
 	}
 }
 
-// TestPbft_DropNonSrSigner — non-SR signs; dedup map filter drops it before
+// TestPbft_DropNonSrSigner — non-SR signs; membership filter drops it before
 // the SM transitions.
 func TestPbft_DropNonSrSigner(t *testing.T) {
 	rig := newPbftRig(t, 27, 0)
-	viewN := int64(44)
-	data := []byte("blockid_nonsr")
+	viewN := int64(6)
+	blk := insertCanonicalStubBlocks(t, rig.bc, uint64(viewN))
+	id := blk.ID()
+	data := id.Hash[:]
 
 	// Generate a key NOT in the SR list.
 	intruder, err := ethcrypto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	pp := makePbftPayloadWithData(t, intruder, viewN, corepb.PBFTMessage_PREPREPARE, corepb.PBFTMessage_BLOCK, data)
+	pp := makePbftPayloadWithData(t, intruder, viewN, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, data)
 	rig.h.HandlePbftMsg(nil, pp)
 
-	// Non-SR PREPREPARE was rejected — preVotes must be empty.
-	no := pbftNo(viewN, corepb.PBFTMessage_BLOCK)
+	// Non-SR PREPARE was rejected — cache must be empty.
 	rig.h.smMu.Lock()
-	_, in := rig.h.preVotes[no]
+	cacheCount := len(rig.h.pareMsgCache)
 	rig.h.smMu.Unlock()
-	if in {
-		t.Error("non-SR PREPREPARE was accepted (should be dropped)")
+	if cacheCount != 0 {
+		t.Errorf("non-SR PREPARE was cached (count=%d, should be dropped)", cacheCount)
 	}
 }
 
@@ -371,7 +374,7 @@ func TestPbft_MultiSrKeys(t *testing.T) {
 func TestPbft_LocalSRKeysFiltering(t *testing.T) {
 	rig := newPbftRig(t, 5, 5) // all 5 local keys are SRs
 
-	keys, addrs := rig.p.localSRKeys()
+	keys, addrs := rig.p.localSRKeys(0)
 	if len(keys) != 5 {
 		t.Errorf("with all 5 keys in SR list: got %d, want 5", len(keys))
 	}
@@ -383,7 +386,7 @@ func TestPbft_LocalSRKeysFiltering(t *testing.T) {
 	rawdb.WriteShuffledWitnesses(rig.bc.DB(), rig.srAddrs[:2])
 	rawdb.WritePreviousShuffledWitnesses(rig.bc.DB(), nil)
 
-	keys2, _ := rig.p.localSRKeys()
+	keys2, _ := rig.p.localSRKeys(0)
 	if len(keys2) != 2 {
 		t.Errorf("after shrink: got %d local SRs, want 2", len(keys2))
 	}

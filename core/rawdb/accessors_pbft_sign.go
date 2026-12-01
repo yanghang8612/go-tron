@@ -3,6 +3,7 @@ package rawdb
 import (
 	"encoding/binary"
 	"fmt"
+	"sync"
 
 	"google.golang.org/protobuf/proto"
 
@@ -10,7 +11,10 @@ import (
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 )
 
-var latestPbftBlockNumKey = []byte("LATEST_PBFT_BLOCK_NUM")
+var (
+	latestPbftBlockNumKey = []byte("LATEST_PBFT_BLOCK_NUM")
+	latestPbftNumMu       sync.Mutex
+)
 
 // DeleteLatestPbftBlockNum removes the LATEST_PBFT_BLOCK_NUM singleton key.
 // Called by incremental unwind (and by ResetMutableState's singleton list) to
@@ -23,6 +27,8 @@ func DeleteLatestPbftBlockNum(db ethdb.KeyValueWriter) error {
 // Only-increases: if num <= current stored value the write is skipped, matching
 // java-tron commonDataBase semantics.
 func WriteLatestPbftBlockNum(db ethdb.KeyValueStore, num int64) {
+	latestPbftNumMu.Lock()
+	defer latestPbftNumMu.Unlock()
 	if cur := ReadLatestPbftBlockNum(db); num <= cur {
 		return
 	}

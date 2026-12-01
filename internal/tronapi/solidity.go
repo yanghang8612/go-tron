@@ -161,7 +161,11 @@ func (api *API) pbftBoundNum() (uint64, error) {
 	if n < 0 {
 		return api.solidBoundNum()
 	}
-	return uint64(n), nil
+	bound := uint64(n)
+	if head := api.backend.CurrentBlock(); head != nil && bound > head.Number() {
+		bound = head.Number()
+	}
+	return bound, nil
 }
 
 // --- State-bounded variants ---

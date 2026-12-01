@@ -1071,6 +1071,7 @@ func (bc *BlockChain) resetRuntimeStateLocked(head *types.Block, root tcommon.Ha
 	bc.khaosDB = NewKhaosDB()
 	bc.khaosDB.Start(head)
 	bc.activeWitnesses.Store([]tcommon.Address(nil))
+	bc.previousActiveWitnesses.Store([]tcommon.Address(nil))
 	bc.reloadActiveWitnesses(root)
 	bc.storeDynPropsCache(state.LoadDynamicProperties(bc.buffer, bc.sysKVAt(root)))
 	if err := bc.reloadCycleRewardsFromBuffer(); err != nil {

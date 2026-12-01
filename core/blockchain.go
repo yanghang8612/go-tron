@@ -754,6 +754,9 @@ func NewBlockChainWithAncient(db ethdb.KeyValueStore, stateDB *state.Database, c
 			bc.activeWitnesses.Store(witnesses)
 		}
 	}
+	if prev := rawdb.ReadPreviousShuffledWitnesses(buffer); len(prev) > 0 {
+		bc.previousActiveWitnesses.Store(prev)
+	}
 
 	// Only start the async flush worker once construction can no longer
 	// fail: an early error-return above would otherwise leak the worker
@@ -1984,10 +1987,23 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 				if bc.witnessSetObserver != nil {
 					maintOldWitnesses = maintNewWitnesses
 				}
+				prevForDB := append([]tcommon.Address(nil), maintNewWitnesses...)
 				if err := bc.SetActiveWitnesses(statedb, newActive); err != nil {
 					return err
 				}
+				if len(prevForDB) > 0 && bc.buffer != nil {
+					_ = rawdb.WritePreviousShuffledWitnesses(bc.buffer, prevForDB)
+				}
 				maintNewWitnesses = newActive
+			} else if len(maintNewWitnesses) > 0 {
+				// No votes changed at this maintenance boundary, yet a new epoch
+				// begins: rotate active -> previous so retired SRs from prior
+				// cycles cannot remain valid indefinitely.
+				prevCopy := append([]tcommon.Address(nil), maintNewWitnesses...)
+				bc.previousActiveWitnesses.Store(prevCopy)
+				if bc.buffer != nil {
+					_ = rawdb.WritePreviousShuffledWitnesses(bc.buffer, prevCopy)
+				}
 			}
 
 			applyRewardCycleSnapshot(bc.buffer, statedb, dynProps)
@@ -3285,6 +3301,30 @@ func (bc *BlockChain) SetActiveWitnesses(statedb *state.StateDB, witnesses []tco
 	return statedb.WriteActiveWitnesses(witnesses)
 }
 
+// WitnessPermissionAddress resolves the delegated witness-signing key for addr
+// at the current chain head when allow_multi_sign == 1. Fails closed on state
+// open or lookup errors.
+func (bc *BlockChain) WitnessPermissionAddress(addr tcommon.Address) (tcommon.Address, bool) {
+	if bc == nil {
+		return tcommon.Address{}, false
+	}
+	if bc.BufferedDPInt64("allow_multi_sign") != 1 {
+		return addr, true
+	}
+	statedb, err := bc.openState(bc.HeadStateRoot())
+	if err != nil || statedb == nil || !statedb.AccountExists(addr) {
+		return tcommon.Address{}, false
+	}
+	perm, err := statedb.AccountPermissionByID(addr, 1)
+	if err != nil {
+		return tcommon.Address{}, false
+	}
+	if perm != nil && len(perm.GetKeys()) != 0 {
+		return tcommon.BytesToAddress(perm.GetKeys()[0].GetAddress()), true
+	}
+	return statedb.WitnessPermissionAddress(addr), true
+}
+
 // SetActiveWitnessesForTest overwrites the in-memory active-witness atomic only
 // (no rooted write). TEST-ONLY: lets tests stage an active set without applying
 // a real block, mirroring SetDynPropsCacheForTest.
@@ -3304,6 +3344,13 @@ func (bc *BlockChain) reloadActiveWitnesses(rootAt tcommon.Hash) {
 	}
 	if reloaded := sysKV.ReadActiveWitnesses(); reloaded != nil {
 		bc.activeWitnesses.Store(reloaded)
+	}
+	if bc.buffer != nil {
+		bc.previousActiveWitnesses.Store(rawdb.ReadPreviousShuffledWitnesses(bc.buffer))
+	} else if bc.db != nil {
+		bc.previousActiveWitnesses.Store(rawdb.ReadPreviousShuffledWitnesses(bc.db))
+	} else {
+		bc.previousActiveWitnesses.Store([]tcommon.Address(nil))
 	}
 }
 
