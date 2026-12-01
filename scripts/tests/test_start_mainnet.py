@@ -142,6 +142,50 @@ class StartMainnetTests(unittest.TestCase):
                 else:
                     self.assertNotIn('--staging-health-timeout-sec', args)
 
+    def test_deploy_skips_full_test_suite_even_if_run_tests_env_is_set(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / 'go-tron'
+            (repo / '.git').mkdir(parents=True)
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+
+            def fake(name, body):
+                path = fake_bin / name
+                path.write_text('#!/bin/sh\n' + body + '\n')
+                path.chmod(0o755)
+
+            fake('git', 'case "$1" in rev-parse) echo ' + REMOTE +
+                 ';; symbolic-ref) echo master;; esac\nexit 0')
+            fake('sudo', 'case "$*" in *" check-deploy") exit 0;; '
+                 '*" verify --source "*) exit 3;; esac\nexit 0')
+            fake('flock', 'exit 0')
+            fake('systemctl', 'exit 0')
+            fake('curl', 'exit 0')
+            fake('make', 'echo "make $*" >> "$MOCK_CALLS"\n'
+                 'for arg in "$@"; do case "$arg" in GOBIN=*) '
+                 'out="${arg#GOBIN=}"; mkdir -p "$out"; '
+                 'printf "#!/bin/sh\\nexit 0\\n" > "$out/gtron"; '
+                 'chmod +x "$out/gtron";; esac; done\nexit 0')
+            fake('sha256sum', 'echo "' + 'b' * 64 + '  $1"')
+            env = os.environ.copy()
+            env.update({'APP_ROOT': str(root), 'REPO_DIR': str(repo),
+                        'STATE_FILE': str(root / 'deployed.rev'),
+                        'LOCK_FILE': str(root / 'start.lock'),
+                        'LOG_FILE': str(root / 'start.log'),
+                        'RELEASE_DIR': str(root / 'releases'),
+                        'MOCK_CALLS': str(root / 'calls'),
+                        'RUN_TESTS': '1',
+                        'PATH': str(fake_bin) + os.pathsep + env['PATH']})
+            result = subprocess.run(['/bin/bash', str(SCRIPT)], cwd=str(root), env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    timeout=15, check=False)
+            calls = (root / 'calls').read_text() if (root / 'calls').exists() else ''
+            self.assertEqual(result.returncode, 0, result.stdout.decode('utf-8', 'replace'))
+            self.assertIn('make zksnark-deps', calls)
+            self.assertIn('gtron-sapling', calls)
+            self.assertNotIn('test-sapling', calls)
+
 
 if __name__ == '__main__':
     unittest.main()

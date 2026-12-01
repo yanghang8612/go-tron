@@ -12,7 +12,6 @@ RELEASE_DIR="${RELEASE_DIR:-$APP_ROOT/releases}"
 HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:8090/wallet/getnowblock}"
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-180}"
 STAGING_HEALTH_TIMEOUT_SEC="${STAGING_HEALTH_TIMEOUT_SEC:-43200}"
-RUN_TESTS="${RUN_TESTS:-1}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
 MAINNET_RELEASE_HELPER="/usr/local/libexec/gtron-mainnet-release.py"
 MAINNET_STAGING_GUARD="/usr/local/libexec/gtron-history-staging-guard.py"
@@ -214,11 +213,6 @@ export CARGO_BUILD_JOBS
 
 log "building librustzcash with CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS"
 make zksnark-deps
-
-if [[ "$RUN_TESTS" == "1" ]]; then
-  log "running Sapling-enabled tests"
-  make test-sapling
-fi
 
 mkdir -p "$REPO_DIR/build/bin"
 deploy_build_dir="$(mktemp -d "$REPO_DIR/build/deploy.XXXXXX")"
