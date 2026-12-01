@@ -1,5 +1,7 @@
 package node
 
+import "time"
+
 type Config struct {
 	DataDir string
 	P2PPort int
@@ -21,8 +23,14 @@ type Config struct {
 	MetricsEnabled bool
 	MetricsAddr    string
 	MetricsPort    int
-	SeedNodes      []string // "host:port" entries for initial peer discovery
-	MaxPeers       int      // max simultaneous peers, default 30
+	SeedNodes            []string      // "host:port" entries for initial peer discovery
+	ActiveNodes          []string      // persistent outbound peers (like java-tron node.active)
+	PassiveNodes         []string      // trusted inbound peers/IPs (like java-tron node.passive)
+	TrustIPs             []string      // trusted IPs bypassing ban, per-IP limits, and outbound reserve
+	MaxPeers             int           // max simultaneous peers, default 30
+	MinActiveConnections int           // reserved outbound slots (0 = no reservation)
+	InboundBanDuration   time.Duration // cooldown for disconnected non-trust inbound IPs
+	PbftAgreeNodeCount   int           // 0 = default 19 (27*2/3+1), override for custom SR sets
 
 	// SyncImportBatch bounds local staged block import chunks. It does not
 	// affect wire-level fetch batch size.

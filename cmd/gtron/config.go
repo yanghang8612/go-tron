@@ -32,6 +32,24 @@ func resolveNetworkID(g *params.Genesis) int32 {
 }
 
 func makeConfig(ctx *cli.Context) *node.Config {
+	maxPeers := ctx.Int("maxpeers")
+	minActive := ctx.Int("p2p.min-active")
+	if minActive < 0 {
+		if maxPeers >= 8 {
+			minActive = 3
+		} else {
+			minActive = 0
+		}
+	}
+	inboundBan := ctx.Duration("p2p.inbound-ban")
+	if inboundBan < 0 {
+		if ctx.Bool("dev") {
+			inboundBan = 0
+		} else {
+			inboundBan = 60 * time.Second
+		}
+	}
+
 	return &node.Config{
 		DataDir:                        ctx.String("datadir"),
 		P2PPort:                        ctx.Int("p2p.port"),
@@ -47,7 +65,13 @@ func makeConfig(ctx *cli.Context) *node.Config {
 		MetricsAddr:                    strings.TrimSpace(ctx.String("metrics.addr")),
 		MetricsPort:                    ctx.Int("metrics.port"),
 		SeedNodes:                      ctx.StringSlice("seednode"),
-		MaxPeers:                       ctx.Int("maxpeers"),
+		ActiveNodes:                    ctx.StringSlice("p2p.active"),
+		PassiveNodes:                   ctx.StringSlice("p2p.passive"),
+		TrustIPs:                       ctx.StringSlice("p2p.trust-ip"),
+		MaxPeers:                       maxPeers,
+		MinActiveConnections:           minActive,
+		InboundBanDuration:             inboundBan,
+		PbftAgreeNodeCount:             ctx.Int("pbft.agree-node-count"),
 		SyncImportBatch:                ctx.Int("sync.import-batch"),
 		SyncETLTempDir:                 strings.TrimSpace(ctx.String("sync.etl.tempdir")),
 		SyncETLBufferMiB:               ctx.Uint64("sync.etl.buffer"),
