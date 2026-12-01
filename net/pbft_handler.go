@@ -12,6 +12,7 @@ import (
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
 	"github.com/tronprotocol/go-tron/p2p"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
@@ -24,9 +25,10 @@ const (
 	pbftBlockExpiry  = 20 // drop if headNum - viewN > this
 	pbftGCInterval   = 1 * time.Second
 	pbftSMTimeout    = 60 * time.Second
-	pbftCacheTTL     = 2 * time.Minute
-	pbftCacheMaxSize = 10000
-	pbftAgreeCount   = 19 // 27 * 2/3 + 1
+	pbftCacheTTL      = 2 * time.Minute
+	pbftCacheMaxSize  = 10000
+	pbftAgreeCount    = 19 // 27 * 2/3 + 1
+	pbftMaxAgreeCount = 27
 )
 
 // pbftCachedMsg holds a PBFT message that arrived out of order.
@@ -44,11 +46,12 @@ type PbftHandler struct {
 	mu   sync.Mutex // protects dedup map
 	smMu sync.Mutex // protects all state machine maps
 
-	chain    *core.BlockChain
-	db       ethdb.KeyValueStore
-	server   *p2p.Server
-	sync     *SyncService
-	producer *PbftProducer // optional: when set, SR-side PREPARE/COMMIT emit fires in onPrePrepare/onPrepare
+	chain     *core.BlockChain
+	db        ethdb.KeyValueStore
+	server    *p2p.Server
+	sync      *SyncService
+	producer  *PbftProducer // optional: when set, SR-side PREPARE/COMMIT emit fires in onPrePrepare/onPrepare
+	peersFunc func() []*p2p.Peer
 
 	// dedup: global per-message dedup (key = dedupKey including msgType)
 	dedup map[string]time.Time
@@ -76,6 +79,31 @@ type PbftHandler struct {
 	// rather than the previous state.LoadDynamicProperties full scan, which
 	// burned ~3.6% of CPU at h≈1.9M (per the inbound-PBFT-message profile).
 	pbftActive atomic.Bool
+	agreeCount atomic.Int32
+}
+
+// SetAgreeNodeCount configures the PBFT signature quorum count (0 → default 19,
+// clamped at pbftMaxAgreeCount). Mirrors java-tron node.agreeNodeCount.
+func (h *PbftHandler) SetAgreeNodeCount(n int) {
+	if h == nil {
+		return
+	}
+	if n <= 0 {
+		n = pbftAgreeCount
+	} else if n > pbftMaxAgreeCount {
+		n = pbftMaxAgreeCount
+	}
+	h.agreeCount.Store(int32(n))
+}
+
+func (h *PbftHandler) agreeNodeCount() int {
+	if h == nil {
+		return pbftAgreeCount
+	}
+	if n := int(h.agreeCount.Load()); n > 0 {
+		return n
+	}
+	return pbftAgreeCount
 }
 
 // SetProducer wires the SR-side producer; once set, this handler will trigger
@@ -84,9 +112,102 @@ func (h *PbftHandler) SetProducer(p *PbftProducer) {
 	h.producer = p
 }
 
+// SetPeersFunc configures the peer selector used when forwarding PBFT messages
+// (e.g. TronHandler.HandshakedPeers). Falls back to server.Peers() when unset.
+func (h *PbftHandler) SetPeersFunc(fn func() []*p2p.Peer) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.peersFunc = fn
+	h.mu.Unlock()
+}
+
+func (h *PbftHandler) getPeers() []*p2p.Peer {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	fn := h.peersFunc
+	h.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	if h.server != nil {
+		return h.server.Peers()
+	}
+	return nil
+}
+
+// OnBlockApplied generates a local-only BLOCK PREPREPARE when a block applies
+// cleanly on this node (matching java-tron PbftManager.blockPrePrepare).
+// PREPREPARE is never sent on the wire; if a local SR producer is wired, it
+// responds via onPrePrepare by emitting signed PREPARE messages.
+func (h *PbftHandler) OnBlockApplied(block *types.Block) {
+	if h == nil || block == nil || h.chain == nil {
+		return
+	}
+	if !h.allowPBFT() {
+		return
+	}
+	if h.sync != nil && (h.sync.IsSyncing() || h.sync.IsPaused()) {
+		return
+	}
+	id := block.ID()
+	raw := &corepb.PBFTMessage_Raw{
+		MsgType:  corepb.PBFTMessage_PREPREPARE,
+		DataType: corepb.PBFTMessage_BLOCK,
+		ViewN:    int64(block.Number()),
+		Epoch:    h.chain.NextMaintenanceTime(),
+		Data:     id.Hash[:],
+	}
+	rawBytes, err := proto.Marshal(raw)
+	if err != nil {
+		return
+	}
+	h.onPrePrepare(raw, rawBytes, nil, tcommon.Address{})
+}
+
+// OnMaintenance generates a local-only SRL PREPREPARE at a maintenance boundary
+// (matching java-tron PbftManager.srPrePrepare). PREPREPARE stays local; SRs
+// respond via onPrePrepare with signed SRL PREPARE messages.
+func (h *PbftHandler) OnMaintenance(block *types.Block, newWitnesses []tcommon.Address) {
+	if h == nil || block == nil || h.chain == nil {
+		return
+	}
+	if !h.allowPBFT() {
+		return
+	}
+	if h.sync != nil && (h.sync.IsSyncing() || h.sync.IsPaused()) {
+		return
+	}
+	srl := &corepb.SRL{}
+	for _, w := range newWitnesses {
+		addr := w
+		srl.SrAddress = append(srl.SrAddress, addr[:])
+	}
+	srlBytes, err := proto.Marshal(srl)
+	if err != nil {
+		return
+	}
+	epoch := h.chain.NextMaintenanceTime()
+	raw := &corepb.PBFTMessage_Raw{
+		MsgType:  corepb.PBFTMessage_PREPREPARE,
+		DataType: corepb.PBFTMessage_SRL,
+		ViewN:    epoch,
+		Epoch:    epoch,
+		Data:     srlBytes,
+	}
+	rawBytes, err := proto.Marshal(raw)
+	if err != nil {
+		return
+	}
+	h.onPrePrepare(raw, rawBytes, nil, tcommon.Address{})
+}
+
 // NewPbftHandler creates a PbftHandler. Call Start() to activate the GC loop.
 func NewPbftHandler(chain *core.BlockChain, db ethdb.KeyValueStore, server *p2p.Server, sync *SyncService) *PbftHandler {
-	return &PbftHandler{
+	h := &PbftHandler{
 		chain:         chain,
 		db:            db,
 		server:        server,
@@ -102,6 +223,8 @@ func NewPbftHandler(chain *core.BlockChain, db ethdb.KeyValueStore, server *p2p.
 		doneMsg:       make(map[string]struct{}),
 		quit:          make(chan struct{}),
 	}
+	h.agreeCount.Store(pbftAgreeCount)
+	return h
 }
 
 // Start launches the background GC goroutine. Satisfies node.Lifecycle.
@@ -311,6 +434,9 @@ func (h *PbftHandler) HandlePbftMsg(peer *p2p.Peer, payload []byte) {
 	msgType := raw.GetMsgType()
 
 	// Expiry check.
+	if viewN < 0 {
+		return
+	}
 	if dt == corepb.PBFTMessage_BLOCK {
 		headNum := h.chain.CurrentBlock().Number()
 		if headNum > uint64(viewN) && headNum-uint64(viewN) > pbftBlockExpiry {
@@ -344,12 +470,10 @@ func (h *PbftHandler) HandlePbftMsg(peer *p2p.Peer, payload []byte) {
 	}
 	h.mu.Unlock()
 
-	// Forward original bytes to all other peers.
-	if h.server != nil {
-		for _, p := range h.server.Peers() {
-			if p != peer {
-				p.Send(p2p.MsgPbftMsg, payload)
-			}
+	// Forward original bytes to all other handshaked peers.
+	for _, p := range h.getPeers() {
+		if p != peer {
+			p.Send(p2p.MsgPbftMsg, payload)
 		}
 	}
 
@@ -417,9 +541,10 @@ func (h *PbftHandler) onPrepare(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byt
 	// Track whether this PREPARE pushed us over the agreement threshold,
 	// so we can emit COMMIT after releasing smMu.
 	emitCommit := false
+	agreeThreshold := h.agreeNodeCount()
 	if _, done := h.doneMsg[no]; !done {
 		h.agreePare[dk]++
-		if h.agreePare[dk] >= pbftAgreeCount {
+		if h.agreePare[dk] >= agreeThreshold {
 			delete(h.agreePare, dk)
 			h.doneMsg[no] = struct{}{}
 			emitCommit = true
@@ -459,7 +584,7 @@ func (h *PbftHandler) onCommit(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byte
 	h.agreeCommit[dk]++
 	h.dataSignCache[dk] = append(h.dataSignCache[dk], sig)
 
-	if h.agreeCommit[dk] >= pbftAgreeCount {
+	if h.agreeCommit[dk] >= h.agreeNodeCount() {
 		sigs := make([][]byte, len(h.dataSignCache[dk]))
 		copy(sigs, h.dataSignCache[dk])
 		h.removeNoLock(no)
@@ -468,9 +593,10 @@ func (h *PbftHandler) onCommit(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byte
 }
 
 func (h *PbftHandler) checkPrepareMsgCacheNoLock(no string) {
+	pre := no + "_"
 	remaining := h.pareMsgCache[:0]
 	for _, m := range h.pareMsgCache {
-		if strings.HasPrefix(smKey(m.raw.GetViewN(), m.raw.GetDataType(), m.srAddr), no) {
+		if strings.HasPrefix(smKey(m.raw.GetViewN(), m.raw.GetDataType(), m.srAddr), pre) {
 			go h.onPrepare(m.raw, m.rawBytes, m.sig, m.srAddr) // unlock before re-entry
 		} else {
 			remaining = append(remaining, m)
@@ -480,9 +606,10 @@ func (h *PbftHandler) checkPrepareMsgCacheNoLock(no string) {
 }
 
 func (h *PbftHandler) checkCommitMsgCacheNoLock(no string) {
+	pre := no + "_"
 	remaining := h.commitMsgCache[:0]
 	for _, m := range h.commitMsgCache {
-		if strings.HasPrefix(smKey(m.raw.GetViewN(), m.raw.GetDataType(), m.srAddr), no) {
+		if strings.HasPrefix(smKey(m.raw.GetViewN(), m.raw.GetDataType(), m.srAddr), pre) {
 			go h.onCommit(m.raw, m.rawBytes, m.sig, m.srAddr)
 		} else {
 			remaining = append(remaining, m)

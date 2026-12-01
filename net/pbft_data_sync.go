@@ -47,16 +47,43 @@ type PbftDataSyncHandler struct {
 	// dominant cost of the BlockHook fan-out — Nile soak at h≈890k showed
 	// hooks=1s/8s of wall time, almost all of it here).
 	pbftActive atomic.Bool
+	agreeCount atomic.Int32
 }
 
 // NewPbftDataSyncHandler creates a handler. It must be wired into BlockChain's
 // AddBlockHook so ProcessOnBlock is called after each InsertBlock.
 func NewPbftDataSyncHandler(chain *core.BlockChain, db ethdb.KeyValueStore) *PbftDataSyncHandler {
-	return &PbftDataSyncHandler{
+	h := &PbftDataSyncHandler{
 		cache: make(map[int64]*commitCacheEntry),
 		chain: chain,
 		db:    db,
 	}
+	h.agreeCount.Store(pbftAgreeCount)
+	return h
+}
+
+// SetAgreeNodeCount configures the PBFT signature quorum count (0 → default 19,
+// clamped at pbftMaxAgreeCount). Mirrors java-tron node.agreeNodeCount.
+func (h *PbftDataSyncHandler) SetAgreeNodeCount(n int) {
+	if h == nil {
+		return
+	}
+	if n <= 0 {
+		n = pbftAgreeCount
+	} else if n > pbftMaxAgreeCount {
+		n = pbftMaxAgreeCount
+	}
+	h.agreeCount.Store(int32(n))
+}
+
+func (h *PbftDataSyncHandler) agreeNodeCount() int {
+	if h == nil {
+		return pbftAgreeCount
+	}
+	if n := int(h.agreeCount.Load()); n > 0 {
+		return n
+	}
+	return pbftAgreeCount
 }
 
 // Start satisfies node.Lifecycle (no background goroutines needed).
@@ -143,7 +170,7 @@ func (h *PbftDataSyncHandler) ProcessOnBlock(block *types.Block) {
 	}
 }
 
-// validPbftSign checks that sigs contains at least pbftAgreeCount valid
+// validPbftSign checks that sigs contains at least agreeNodeCount valid
 // signatures over SHA-256(rawBytes) from known SR witnesses.
 func (h *PbftDataSyncHandler) validPbftSign(rawBytes []byte, sigs [][]byte, witnesses []tcommon.Address) bool {
 	hash := sha256.Sum256(rawBytes)
@@ -169,7 +196,7 @@ func (h *PbftDataSyncHandler) validPbftSign(rawBytes []byte, sigs [][]byte, witn
 			}
 		}
 	}
-	return valid >= pbftAgreeCount
+	return valid >= h.agreeNodeCount()
 }
 
 func (h *PbftDataSyncHandler) allowPBFT() bool {

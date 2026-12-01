@@ -2,6 +2,7 @@ package net
 
 import (
 	"fmt"
+	stdnet "net"
 	"sync"
 	"testing"
 	"time"
@@ -12,7 +13,9 @@ import (
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/types"
 	syncdl "github.com/tronprotocol/go-tron/net/sync/downloader"
+	"github.com/tronprotocol/go-tron/p2p"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestBuildChainSummary(t *testing.T) {
@@ -1757,4 +1760,118 @@ func syncPipelineProgressDebug(t *testing.T, db ethdb.KeyValueReader) string {
 		}
 	}
 	return out
+}
+
+func TestHandleSyncBlockChainJavaTronParity(t *testing.T) {
+	bc := makeTestChain(t)
+	for i := uint64(1); i <= 4; i++ {
+		parent := bc.CurrentBlock()
+		block := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:     int64(i),
+					Timestamp:  int64(i) * 3000,
+					ParentHash: parent.Hash().Bytes(),
+				},
+			},
+		})
+		if err := bc.InsertBlockWithoutVerify(block); err != nil {
+			t.Fatalf("insert block %d: %v", i, err)
+		}
+	}
+
+	handler := NewTronHandler(bc, nil, nil)
+	ss := NewSyncService(bc, handler)
+	c1, c2 := stdnet.Pipe()
+	peer := p2p.NewPeer(c1, "peer-sync-parity", false, handler)
+	peer.Start()
+	defer peer.Stop()
+	defer c2.Close()
+
+	handler.mu.Lock()
+	handler.peers[peer.ID()] = &peerState{peer: peer, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+	handler.mu.Unlock()
+
+	// Helper to read one post-handshake frame sent by HandleSyncBlockChain.
+	readInv := func() *corepb.ChainInventory {
+		t.Helper()
+		_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+		body, err := p2p.ReadFrameBody(c2)
+		if err != nil {
+			t.Fatalf("read frame: %v", err)
+		}
+		code, payload, err := p2p.UnwrapPostHandshake(body)
+		if err != nil || code != p2p.MsgChainInventory {
+			t.Fatalf("expected MsgChainInventory, got code=%#x err=%v", code, err)
+		}
+		var out corepb.ChainInventory
+		if err := proto.Unmarshal(payload, &out); err != nil {
+			t.Fatalf("unmarshal ChainInventory: %v", err)
+		}
+		return &out
+	}
+
+	b0, _ := bc.BlockIDByNumber(0)
+	b2, _ := bc.BlockIDByNumber(2)
+	b3, _ := bc.BlockIDByNumber(3)
+	b4, _ := bc.BlockIDByNumber(4)
+
+	// 1) Behind: summary ends at #2 -> response starts at anchor #2 followed by #3, #4 (RemainNum=0).
+	reqBehind, _ := proto.Marshal(&corepb.BlockInventory{
+		Type: corepb.BlockInventory_SYNC,
+		Ids: []*corepb.BlockInventory_BlockId{
+			{Hash: b0.Hash[:], Number: 0},
+			{Hash: b2.Hash[:], Number: 2},
+		},
+	})
+	if err := ss.HandleSyncBlockChain(peer, reqBehind); err != nil {
+		t.Fatalf("HandleSyncBlockChain behind failed: %v", err)
+	}
+	resp := readInv()
+	if len(resp.Ids) != 3 || resp.Ids[0].Number != 2 || resp.Ids[1].Number != 3 || resp.Ids[2].Number != 4 || resp.RemainNum != 0 {
+		t.Fatalf("behind ChainInventory = %+v, want [2,3,4] remain=0", resp)
+	}
+	if tcommon.BytesToHash(resp.Ids[0].Hash) != b2.Hash || tcommon.BytesToHash(resp.Ids[1].Hash) != b3.Hash || tcommon.BytesToHash(resp.Ids[2].Hash) != b4.Hash {
+		t.Fatalf("behind hashes mismatch: %+v", resp.Ids)
+	}
+
+	// 2) Caught up: summary ends at #4 -> returns 1-item [head] (#4) with RemainNum=0.
+	reqCaughtUp, _ := proto.Marshal(&corepb.BlockInventory{
+		Type: corepb.BlockInventory_SYNC,
+		Ids: []*corepb.BlockInventory_BlockId{
+			{Hash: b0.Hash[:], Number: 0},
+			{Hash: b4.Hash[:], Number: 4},
+		},
+	})
+	if err := ss.HandleSyncBlockChain(peer, reqCaughtUp); err != nil {
+		t.Fatalf("HandleSyncBlockChain caughtUp failed: %v", err)
+	}
+	resp2 := readInv()
+	if len(resp2.Ids) != 1 || resp2.Ids[0].Number != 4 || tcommon.BytesToHash(resp2.Ids[0].Hash) != b4.Hash || resp2.RemainNum != 0 {
+		t.Fatalf("caughtUp ChainInventory = %+v, want single anchor [4] remain=0", resp2)
+	}
+
+	// 3) Regression in summary lastNum below peer's previous lastSyncBlockNum is rejected.
+	reqRegression, _ := proto.Marshal(&corepb.BlockInventory{
+		Type: corepb.BlockInventory_SYNC,
+		Ids: []*corepb.BlockInventory_BlockId{
+			{Hash: b0.Hash[:], Number: 0},
+			{Hash: b3.Hash[:], Number: 3},
+		},
+	})
+	if err := ss.HandleSyncBlockChain(peer, reqRegression); err == nil {
+		t.Fatal("expected error when sync summary regresses below lastSyncBlockNum=4")
+	}
+
+	// 4) Mismatched firstId/genesis -> returns error, no response written.
+	badHash := tcommon.Hash{0xDE, 0xAD}
+	reqBadFirst, _ := proto.Marshal(&corepb.BlockInventory{
+		Type: corepb.BlockInventory_SYNC,
+		Ids: []*corepb.BlockInventory_BlockId{
+			{Hash: badHash[:], Number: 0},
+		},
+	})
+	if err := ss.HandleSyncBlockChain(peer, reqBadFirst); err == nil {
+		t.Fatal("expected error for mismatched first block in summary")
+	}
 }

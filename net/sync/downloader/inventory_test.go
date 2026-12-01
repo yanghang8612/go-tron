@@ -175,6 +175,7 @@ func TestPlanChainInventoryResponseBuildsBoundedWindow(t *testing.T) {
 		HeadBlock:      7,
 		InventoryLimit: 3,
 		ReadBlockID: chainInventoryResponseReader(map[uint64]types.BlockID{
+			3: queueID(3),
 			4: queueID(4),
 			5: queueID(5),
 			6: queueID(6),
@@ -182,11 +183,11 @@ func TestPlanChainInventoryResponseBuildsBoundedWindow(t *testing.T) {
 		}),
 	})
 
-	if !reflect.DeepEqual(got.IDs, []types.BlockID{queueID(4), queueID(5), queueID(6)}) {
-		t.Fatalf("ids = %+v, want 4,5,6", got.IDs)
+	if !reflect.DeepEqual(got.IDs, []types.BlockID{queueID(3), queueID(4), queueID(5), queueID(6)}) {
+		t.Fatalf("ids = %+v, want 3,4,5,6", got.IDs)
 	}
-	if got.RemainNum != 1 || got.FromBlock != 4 || got.NextBlock != 7 || got.MissingBlock || got.MissingAt != 0 {
-		t.Fatalf("plan = %+v, want remain 1, from 4, next 7, no missing", got)
+	if got.RemainNum != 1 || got.FromBlock != 3 || got.NextBlock != 7 || got.MissingBlock || got.MissingAt != 0 {
+		t.Fatalf("plan = %+v, want remain 1, from 3, next 7, no missing", got)
 	}
 }
 
@@ -196,15 +197,16 @@ func TestPlanChainInventoryResponseStopsAtHead(t *testing.T) {
 		HeadBlock:      5,
 		InventoryLimit: 10,
 		ReadBlockID: chainInventoryResponseReader(map[uint64]types.BlockID{
+			3: queueID(3),
 			4: queueID(4),
 			5: queueID(5),
 		}),
 	})
 
-	if !reflect.DeepEqual(got.IDs, []types.BlockID{queueID(4), queueID(5)}) {
-		t.Fatalf("ids = %+v, want 4,5", got.IDs)
+	if !reflect.DeepEqual(got.IDs, []types.BlockID{queueID(3), queueID(4), queueID(5)}) {
+		t.Fatalf("ids = %+v, want 3,4,5", got.IDs)
 	}
-	if got.RemainNum != 0 || got.FromBlock != 4 || got.NextBlock != 6 || got.MissingBlock {
+	if got.RemainNum != 0 || got.FromBlock != 3 || got.NextBlock != 6 || got.MissingBlock {
 		t.Fatalf("plan = %+v, want exhausted head with no remain", got)
 	}
 }
@@ -215,28 +217,31 @@ func TestPlanChainInventoryResponseStopsAtMissingBlock(t *testing.T) {
 		HeadBlock:      7,
 		InventoryLimit: 10,
 		ReadBlockID: chainInventoryResponseReader(map[uint64]types.BlockID{
+			3: queueID(3),
 			4: queueID(4),
 			6: queueID(6),
 		}),
 	})
 
-	if !reflect.DeepEqual(got.IDs, []types.BlockID{queueID(4)}) {
-		t.Fatalf("ids = %+v, want only block 4", got.IDs)
+	if !reflect.DeepEqual(got.IDs, []types.BlockID{queueID(3), queueID(4)}) {
+		t.Fatalf("ids = %+v, want blocks 3,4", got.IDs)
 	}
 	if got.RemainNum != 3 || !got.MissingBlock || got.MissingAt != 5 || got.NextBlock != 5 {
 		t.Fatalf("plan = %+v, want missing block 5 with remain 3", got)
 	}
 }
 
-func TestPlanChainInventoryResponseNoProgress(t *testing.T) {
+func TestPlanChainInventoryResponseCaughtUpAndLimits(t *testing.T) {
 	atHead := PlanChainInventoryResponse(ChainInventoryResponseInput{
 		CommonBlock:    7,
 		HeadBlock:      7,
 		InventoryLimit: 10,
-		ReadBlockID:    chainInventoryResponseReader(nil),
+		ReadBlockID: chainInventoryResponseReader(map[uint64]types.BlockID{
+			7: queueID(7),
+		}),
 	})
-	if len(atHead.IDs) != 0 || atHead.RemainNum != 0 || atHead.FromBlock != 0 || atHead.NextBlock != 0 || atHead.MissingBlock {
-		t.Fatalf("at-head plan = %+v, want empty plan", atHead)
+	if !reflect.DeepEqual(atHead.IDs, []types.BlockID{queueID(7)}) || atHead.RemainNum != 0 || atHead.FromBlock != 7 || atHead.NextBlock != 8 || atHead.MissingBlock {
+		t.Fatalf("at-head plan = %+v, want single anchor id 7 with remain 0", atHead)
 	}
 
 	limited := PlanChainInventoryResponse(ChainInventoryResponseInput{
@@ -244,11 +249,12 @@ func TestPlanChainInventoryResponseNoProgress(t *testing.T) {
 		HeadBlock:      7,
 		InventoryLimit: 0,
 		ReadBlockID: chainInventoryResponseReader(map[uint64]types.BlockID{
+			3: queueID(3),
 			4: queueID(4),
 		}),
 	})
-	if len(limited.IDs) != 0 || limited.RemainNum != 4 || limited.FromBlock != 4 || limited.NextBlock != 4 || limited.MissingBlock {
-		t.Fatalf("limit-zero plan = %+v, want no ids and all blocks remaining", limited)
+	if !reflect.DeepEqual(limited.IDs, []types.BlockID{queueID(3)}) || limited.RemainNum != 4 || limited.FromBlock != 3 || limited.NextBlock != 4 || limited.MissingBlock {
+		t.Fatalf("limit-zero plan = %+v, want single anchor 3 and 4 remaining", limited)
 	}
 
 	missingReader := PlanChainInventoryResponse(ChainInventoryResponseInput{
@@ -256,8 +262,8 @@ func TestPlanChainInventoryResponseNoProgress(t *testing.T) {
 		HeadBlock:      7,
 		InventoryLimit: 10,
 	})
-	if len(missingReader.IDs) != 0 || missingReader.RemainNum != 4 || !missingReader.MissingBlock || missingReader.MissingAt != 4 || missingReader.NextBlock != 4 {
-		t.Fatalf("missing-reader plan = %+v, want missing block 4 with all blocks remaining", missingReader)
+	if len(missingReader.IDs) != 0 || missingReader.RemainNum != 4 || !missingReader.MissingBlock || missingReader.MissingAt != 3 || missingReader.NextBlock != 3 {
+		t.Fatalf("missing-reader plan = %+v, want missing block 3 with all blocks remaining", missingReader)
 	}
 }
 

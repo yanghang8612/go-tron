@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/p2p"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
@@ -268,5 +269,61 @@ func TestBroadcastBlockFromExcludesOrigin(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("other peer should have received INV")
+	}
+}
+
+func TestBroadcastServiceTxCacheFallback(t *testing.T) {
+	bs := NewBroadcastService(nil)
+	tx := types.NewTransactionFromPB(&corepb.Transaction{
+		RawData: &corepb.TransactionRaw{Timestamp: 42},
+	})
+	bs.BroadcastTx(tx)
+	got := bs.GetCachedTx(tx.Hash())
+	if got == nil || got.Hash() != tx.Hash() {
+		t.Fatalf("GetCachedTx = %v, want %s", got, tx.Hash().Hex())
+	}
+}
+
+func TestBroadcastServiceFlushInvokesOnSpread(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	peer := p2p.NewPeer(c1, "spread:1", false, &testCollector{})
+	peer.Start()
+	defer peer.Stop()
+
+	go func() {
+		for {
+			if _, err := p2p.ReadFrameBody(c2); err != nil {
+				return
+			}
+		}
+	}()
+
+	bs := NewBroadcastService(func() []*p2p.Peer { return []*p2p.Peer{peer} })
+	var mu sync.Mutex
+	var gotType corepb.Inventory_InventoryType
+	var gotHashes []tcommon.Hash
+	bs.SetOnSpreadFunc(func(p *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash) {
+		if p != peer {
+			return
+		}
+		mu.Lock()
+		gotType = invType
+		gotHashes = append(gotHashes, hashes...)
+		mu.Unlock()
+	})
+
+	block := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 7, Timestamp: 10000},
+		},
+	})
+	bs.BroadcastBlock(block)
+	time.Sleep(50 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotType != corepb.Inventory_BLOCK || len(gotHashes) != 1 || gotHashes[0] != block.Hash() {
+		t.Fatalf("onSpread got type=%v hashes=%v, want BLOCK [%s]", gotType, gotHashes, block.Hash().Hex())
 	}
 }

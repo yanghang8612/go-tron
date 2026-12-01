@@ -56,13 +56,14 @@ type PbftProducer struct {
 	sync    *SyncService
 	handler *PbftHandler // optional: when set, self-emitted msgs re-enter the SM here
 
-	mu      sync.RWMutex
-	srKeys  []*ecdsa.PrivateKey
-	srAddrs []tcommon.Address
+	mu        sync.RWMutex
+	srKeys    []*ecdsa.PrivateKey
+	srAddrs   []tcommon.Address
+	peersFunc func() []*p2p.Peer
 
 	// broadcast is the per-payload fan-out callback. In production it sends
-	// to every peer of p.server; tests override it to capture outbound
-	// traffic. Set via SetBroadcastFunc.
+	// to every handshaked peer via peersFunc (or p.server.Peers() fallback);
+	// tests override it to capture outbound traffic. Set via SetBroadcastFunc.
 	broadcast func(payload []byte)
 }
 
@@ -122,6 +123,17 @@ func (p *PbftProducer) SetHandler(h *PbftHandler) {
 	p.handler = h
 }
 
+// SetPeersFunc overrides the peer list used by defaultBroadcast (e.g.
+// TronHandler.HandshakedPeers). Falls back to p.server.Peers() when unset.
+func (p *PbftProducer) SetPeersFunc(fn func() []*p2p.Peer) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.peersFunc = fn
+}
+
 // SrAddresses returns the addresses derived from the configured SR keys.
 func (p *PbftProducer) SrAddresses() []tcommon.Address {
 	if p == nil {
@@ -135,10 +147,16 @@ func (p *PbftProducer) SrAddresses() []tcommon.Address {
 }
 
 func (p *PbftProducer) defaultBroadcast(payload []byte) {
-	if p.server == nil {
-		return
+	p.mu.RLock()
+	fn := p.peersFunc
+	p.mu.RUnlock()
+	var peers []*p2p.Peer
+	if fn != nil {
+		peers = fn()
+	} else if p.server != nil {
+		peers = p.server.Peers()
 	}
-	for _, peer := range p.server.Peers() {
+	for _, peer := range peers {
 		peer.Send(p2p.MsgPbftMsg, payload)
 	}
 }
@@ -347,55 +365,31 @@ func (p *PbftProducer) canSend() bool {
 	return p.IsLocalSR()
 }
 
-// OnBlockApplied is the BlockChain.AddBlockHook callback. For each local
-// SR this builds a BLOCK PREPREPARE, broadcasts it, and re-enters the
-// receive-side state machine for self-counting.
-//
-// Java parallel: PbftManager.blockPrePrepare iterating
-// `pbftMessageHandle.getSrMinerList(epoch)` (PbftManager.java:48).
+// OnBlockApplied triggers local PREPREPARE state-machine entry via p.handler
+// without broadcasting PREPREPARE over TCP P2P (matching java-tron PbftManager).
 func (p *PbftProducer) OnBlockApplied(block *types.Block) {
 	if p == nil || block == nil {
 		return
 	}
-	if !p.canSend() {
-		return
-	}
-	keys, _ := p.localSRKeys()
-	// Java uses the post-maintenance NextMaintenanceTime as the epoch for
-	// block PREPREPARE (MaintenanceManager.java:81: `pbftManager.blockPrePrepare(blockCapsule, nextMaintenanceTime)`).
-	epoch := p.epoch()
-	for _, k := range keys {
-		payload, err := p.BuildBlockPrePrepareMsgWith(block, epoch, k)
-		if err != nil {
-			pbftLog.Warn("PBFT block PREPREPARE build failed", "err", err)
-			continue
-		}
-		p.dispatch(payload)
+	p.mu.RLock()
+	h := p.handler
+	p.mu.RUnlock()
+	if h != nil {
+		h.OnBlockApplied(block)
 	}
 }
 
-// OnMaintenance is the BlockChain.AddMaintenanceHook callback. For each
-// local SR this builds an SRL PREPREPARE for the new witness set,
-// broadcasts it, and re-enters the receive-side state machine.
-//
-// Java parallel: PbftManager.srPrePrepare invoked from
-// MaintenanceManager.applyBlock (MaintenanceManager.java:72).
+// OnMaintenance triggers local SRL PREPREPARE state-machine entry via p.handler
+// without broadcasting PREPREPARE over TCP P2P (matching java-tron PbftManager).
 func (p *PbftProducer) OnMaintenance(block *types.Block, newWitnesses []tcommon.Address) {
 	if p == nil || block == nil {
 		return
 	}
-	if !p.canSend() {
-		return
-	}
-	keys, _ := p.localSRKeys()
-	epoch := p.epoch()
-	for _, k := range keys {
-		payload, err := p.BuildSrlPrePrepareMsg(newWitnesses, epoch, k)
-		if err != nil {
-			pbftLog.Warn("PBFT SRL PREPREPARE build failed", "err", err)
-			continue
-		}
-		p.dispatch(payload)
+	p.mu.RLock()
+	h := p.handler
+	p.mu.RUnlock()
+	if h != nil {
+		h.OnMaintenance(block, newWitnesses)
 	}
 }
 
@@ -461,13 +455,4 @@ func (p *PbftProducer) dispatch(payload []byte) {
 		// doesn't recurse and deadlock on smMu.
 		go h.HandleSelfPbftMsg(payload)
 	}
-}
-
-// epoch returns the epoch value used for outbound PREPREPARE messages —
-// nextMaintenanceTime, matching java-tron MaintenanceManager.applyBlock.
-func (p *PbftProducer) epoch() int64 {
-	if p.chain == nil {
-		return 0
-	}
-	return p.chain.NextMaintenanceTime()
 }
