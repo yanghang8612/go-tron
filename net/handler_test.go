@@ -3,16 +3,20 @@ package net
 import (
 	"bytes"
 	"fmt"
+	stdnet "net"
 	"testing"
 	"time"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core"
+	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/txpool"
+	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/p2p"
 	"github.com/tronprotocol/go-tron/params"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -211,4 +215,400 @@ func TestHandshakeRejectsWrongGenesis(t *testing.T) {
 	if h1.HandshakedPeerCount() != 0 {
 		t.Fatalf("expected 0 handshaked peers after genesis mismatch, got %d", h1.HandshakedPeerCount())
 	}
+}
+
+func readAppFrameFromPipe(t *testing.T, c stdnet.Conn) (byte, []byte, bool) {
+	t.Helper()
+	_ = c.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	body, err := p2p.ReadFrameBody(c)
+	if err != nil {
+		return 0, nil, false
+	}
+	code, payload, err := p2p.UnwrapPostHandshake(body)
+	if err != nil {
+		t.Fatalf("unwrap frame: %v", err)
+	}
+	return code, payload, true
+}
+
+func TestBuildHelloIncludesCodeVersion(t *testing.T) {
+	bc := makeTestChain(t)
+	h := NewTronHandler(bc, txpool.New(), nil)
+	hello := h.buildHello()
+	if string(hello.CodeVersion) != tronCodeVersion {
+		t.Fatalf("CodeVersion = %q, want %q", hello.CodeVersion, tronCodeVersion)
+	}
+}
+
+func TestHandleHelloValidationsAndSyncedPeers(t *testing.T) {
+	bc := makeTestChain(t)
+	for i := int64(1); i <= 3; i++ {
+		if err := bc.InsertBlockWithoutVerify(stubBlock(i, bc.CurrentBlock().Hash())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	genesisID := bc.GetBlockByNumber(0).ID()
+	headID := bc.CurrentBlock().ID()
+	h := NewTronHandler(bc, txpool.New(), nil)
+
+	newPipePeer := func(id string) (*p2p.Peer, stdnet.Conn) {
+		c1, c2 := stdnet.Pipe()
+		p := p2p.NewPeer(c1, id, false, h)
+		p.Start()
+		t.Cleanup(func() {
+			p.Stop()
+			c2.Close()
+		})
+		h.mu.Lock()
+		h.peers[id] = &peerState{peer: p, rl: p2p.NewRateLimiter()}
+		h.mu.Unlock()
+		return p, c2
+	}
+	expectDisconnectReason := func(c stdnet.Conn, want corepb.ReasonCode) {
+		t.Helper()
+		for {
+			code, payload, ok := readAppFrameFromPipe(t, c)
+			if !ok {
+				t.Fatalf("did not receive disconnect reason %v before deadline", want)
+			}
+			if code != p2p.MsgDisconnect {
+				continue
+			}
+			var dm corepb.DisconnectMessage
+			if err := proto.Unmarshal(payload, &dm); err != nil {
+				t.Fatal(err)
+			}
+			if dm.Reason != want {
+				t.Fatalf("disconnect reason = %v, want %v", dm.Reason, want)
+			}
+			return
+		}
+	}
+
+	// 1) Version mismatch -> INCOMPATIBLE_VERSION
+	pVer, cVer := newPipePeer("peer-ver")
+	badVer, _ := proto.Marshal(&corepb.HelloMessage{
+		Version:        p2p.ProtocolVersion + 1,
+		GenesisBlockId: &corepb.HelloMessage_BlockId{Hash: genesisID.Hash[:], Number: 0},
+	})
+	h.handleHello(pVer, badVer)
+	expectDisconnectReason(cVer, corepb.ReasonCode_INCOMPATIBLE_VERSION)
+
+	// 2) LowestBlockNum > localHead -> LIGHT_NODE_SYNC_FAIL
+	pLow, cLow := newPipePeer("peer-low")
+	badLow, _ := proto.Marshal(&corepb.HelloMessage{
+		Version:        p2p.ProtocolVersion,
+		LowestBlockNum: int64(headID.Num) + 10,
+		GenesisBlockId: &corepb.HelloMessage_BlockId{Hash: genesisID.Hash[:], Number: 0},
+	})
+	h.handleHello(pLow, badLow)
+	expectDisconnectReason(cLow, corepb.ReasonCode_LIGHT_NODE_SYNC_FAIL)
+
+	// 3) SolidBlockId fork -> FORKED
+	pFork, cFork := newPipePeer("peer-fork")
+	forkHash := tcommon.Hash{0xFA, 0xCE}
+	badFork, _ := proto.Marshal(&corepb.HelloMessage{
+		Version:        p2p.ProtocolVersion,
+		GenesisBlockId: &corepb.HelloMessage_BlockId{Hash: genesisID.Hash[:], Number: 0},
+		SolidBlockId:   &corepb.HelloMessage_BlockId{Hash: forkHash[:], Number: 1},
+	})
+	h.handleHello(pFork, badFork)
+	expectDisconnectReason(cFork, corepb.ReasonCode_FORKED)
+
+	// 4) Peer behind us: accepted, marked needSyncFromUs=true (excluded from SyncedPeers), and duplicate Hello rejected.
+	pBehind, cBehind := newPipePeer("peer-behind")
+	b1, _ := bc.BlockIDByNumber(1)
+	behindHello, _ := proto.Marshal(&corepb.HelloMessage{
+		Version:        p2p.ProtocolVersion,
+		GenesisBlockId: &corepb.HelloMessage_BlockId{Hash: genesisID.Hash[:], Number: 0},
+		SolidBlockId:   &corepb.HelloMessage_BlockId{Hash: b1.Hash[:], Number: 1},
+		HeadBlockId:    &corepb.HelloMessage_BlockId{Hash: b1.Hash[:], Number: 1},
+	})
+	h.handleHello(pBehind, behindHello)
+	if len(h.HandshakedPeers()) != 1 || len(h.SyncedPeers()) != 0 {
+		t.Fatalf("expected 1 handshaked / 0 synced peer; got %d / %d", len(h.HandshakedPeers()), len(h.SyncedPeers()))
+	}
+	h.handleHello(pBehind, behindHello)
+	expectDisconnectReason(cBehind, corepb.ReasonCode_BAD_PROTOCOL)
+
+	// 5) Caught-up peer appears in SyncedPeers.
+	pSynced, _ := newPipePeer("peer-synced")
+	syncedHello, _ := proto.Marshal(&corepb.HelloMessage{
+		Version:        p2p.ProtocolVersion,
+		GenesisBlockId: &corepb.HelloMessage_BlockId{Hash: genesisID.Hash[:], Number: 0},
+		SolidBlockId:   &corepb.HelloMessage_BlockId{Hash: b1.Hash[:], Number: 1},
+		HeadBlockId:    &corepb.HelloMessage_BlockId{Hash: headID.Hash[:], Number: int64(headID.Num)},
+	})
+	h.handleHello(pSynced, syncedHello)
+	if sp := h.SyncedPeers(); len(sp) != 1 || sp[0].ID() != "peer-synced" {
+		t.Fatalf("SyncedPeers = %+v, want [peer-synced]", sp)
+	}
+}
+
+func TestFetchInvDataBatchingTrxCacheSyncLimitAndPbftCommit(t *testing.T) {
+	bc := makeTestChain(t)
+	dp := bc.DynProps()
+	dp.Set("allow_pbft", 1)
+	bc.SetDynPropsCacheForTest(dp)
+
+	b1 := stubBlock(1, bc.CurrentBlock().Hash())
+	if err := bc.InsertBlockWithoutVerify(b1); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteBlockSignData(bc.DB(), 1, &corepb.PBFTCommitResult{
+		Data:      []byte{0x01},
+		Signature: [][]byte{{0x02}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	bs := NewBroadcastService(nil)
+	pool := txpool.New()
+	h := NewTronHandler(bc, pool, bs)
+
+	c1, c2 := stdnet.Pipe()
+	peer := p2p.NewPeer(c1, "peer-fetch", false, h)
+	peer.Start()
+	defer peer.Stop()
+	defer c2.Close()
+
+	ps := &peerState{peer: peer, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+	h.mu.Lock()
+	h.peers[peer.ID()] = ps
+	h.mu.Unlock()
+
+	// 1) Adv TRX fetch uses trxCache fallback and batches 2 txs into 1 MsgTrxs (no rate limit).
+	tx1 := types.NewTransactionFromPB(&corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Timestamp: 100,
+			Contract: []*corepb.Transaction_Contract{
+				{Type: corepb.Transaction_Contract_TransferContract},
+			},
+		},
+	})
+	tx2 := types.NewTransactionFromPB(&corepb.Transaction{RawData: &corepb.TransactionRaw{Timestamp: 200}})
+	if err := pool.Add(tx1); err != nil {
+		t.Fatalf("pool.Add(tx1): %v", err)
+	}
+	bs.BroadcastTx(tx2) // only in broadcaster cache, not in pool
+	h.RecordAdvSpread(peer, corepb.Inventory_TRX, []tcommon.Hash{tx1.Hash(), tx2.Hash()})
+
+	invBytes, _ := proto.Marshal(&corepb.Inventory{
+		Type: corepb.Inventory_TRX,
+		Ids:  [][]byte{tx1.Hash().Bytes(), tx2.Hash().Bytes()},
+	})
+	h.handleFetchInvData(peer, ps, invBytes)
+
+	code, payload, ok := readAppFrameFromPipe(t, c2)
+	if !ok || code != p2p.MsgTrxs {
+		t.Fatalf("expected batched MsgTrxs, ok=%v code=%#x", ok, code)
+	}
+	var trxs corepb.Transactions
+	if err := proto.Unmarshal(payload, &trxs); err != nil || len(trxs.Transactions) != 2 {
+		t.Fatalf("expected 2 txs in single MsgTrxs batch, got %d err=%v", len(trxs.Transactions), err)
+	}
+
+	// 2) Sync BLOCK fetch emits MsgPbftCommitMsg before MsgBlock when allow_pbft=1.
+	b1ID := b1.ID()
+	h.UpdatePeerSyncServeState(peer.ID(), true, 0, b1ID.Num)
+	blkInvBytes, _ := proto.Marshal(&corepb.Inventory{
+		Type: corepb.Inventory_BLOCK,
+		Ids:  [][]byte{b1ID.Hash[:]},
+	})
+	h.handleFetchInvData(peer, ps, blkInvBytes)
+	c1Code, _, ok1 := readAppFrameFromPipe(t, c2)
+	c2Code, _, ok2 := readAppFrameFromPipe(t, c2)
+	if !ok1 || !ok2 || c1Code != p2p.MsgPbftCommitMsg || c2Code != p2p.MsgBlock {
+		t.Fatalf("expected MsgPbftCommitMsg then MsgBlock, got %#x (%v), %#x (%v)", c1Code, ok1, c2Code, ok2)
+	}
+
+	// 3) Sync BLOCK fetch > 100 blocks triggers BAD_PROTOCOL disconnect.
+	tooMany := make([][]byte, maxSyncBlockFetchPerPeer+1)
+	for i := range tooMany {
+		id := make([]byte, tcommon.HashLength)
+		id[31] = byte(i)
+		tooMany[i] = id
+	}
+	overCapBytes, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: tooMany})
+	h.handleFetchInvData(peer, ps, overCapBytes)
+	discCode, _, okDisc := readAppFrameFromPipe(t, c2)
+	if !okDisc || discCode != p2p.MsgDisconnect {
+		t.Fatalf("expected MsgDisconnect on >100 sync blocks, ok=%v code=%#x", okDisc, discCode)
+	}
+}
+
+func TestHandleInventoryIsolationDedupAndAdvBlockGuards(t *testing.T) {
+	bc := makeTestChain(t)
+	h := NewTronHandler(bc, txpool.New(), nil)
+
+	c1, c2 := stdnet.Pipe()
+	p1 := p2p.NewPeer(c1, "p1", false, h)
+	p1.Start()
+	defer p1.Stop()
+	defer c2.Close()
+
+	c3, c4 := stdnet.Pipe()
+	p2 := p2p.NewPeer(c3, "p2", false, h)
+	p2.Start()
+	defer p2.Stop()
+	defer c4.Close()
+
+	ps1 := &peerState{peer: p1, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), needSyncFromUs: true}
+	ps2 := &peerState{peer: p2, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+
+	hash := tcommon.HexToHash("0x1111111111111111111111111111111111111111111111111111111111111111")
+	invPayload, _ := proto.Marshal(&corepb.Inventory{
+		Type: corepb.Inventory_BLOCK,
+		Ids:  [][]byte{hash[:]},
+	})
+
+	// 1) Peer needing sync from us: INV is ignored.
+	h.handleInventory(p1, ps1, invPayload)
+	if _, _, ok := readAppFrameFromPipe(t, c2); ok {
+		t.Fatal("expected handleInventory to ignore peer with needSyncFromUs=true")
+	}
+
+	// 2) Two synced peers announce same block: first fetches, second is deduped by advFetching.
+	ps1.needSyncFromUs = false
+	h.handleInventory(p1, ps1, invPayload)
+	code, _, ok := readAppFrameFromPipe(t, c2)
+	if !ok || code != p2p.MsgFetchInvData {
+		t.Fatalf("expected MsgFetchInvData from first peer, ok=%v code=%#x", ok, code)
+	}
+	h.handleInventory(p2, ps2, invPayload)
+	if _, _, ok := readAppFrameFromPipe(t, c4); ok {
+		t.Fatal("expected duplicate INV across peers to be deduped by advFetching")
+	}
+
+	// 3) Future adv block (> +3000ms) is dropped without InsertBlock.
+	futureBlock := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:     1,
+				Timestamp:  time.Now().Add(30 * time.Second).UnixMilli(),
+				ParentHash: bc.CurrentBlock().Hash().Bytes(),
+			},
+		},
+	})
+	futureBytes, _ := proto.Marshal(futureBlock.Proto())
+	h.handleBlock(p2, futureBytes)
+	if bc.CurrentBlock().Number() != 0 {
+		t.Fatalf("expected future adv block to be dropped, head=%d", bc.CurrentBlock().Number())
+	}
+
+	// 4) Legacy MsgPing responds with RLP 0xC0 Pong payload.
+	h.OnMessage(p2, p2p.MsgPing, nil)
+	pongCode, pongPayload, okPong := readAppFrameFromPipe(t, c4)
+	if !okPong || pongCode != p2p.MsgPong || !bytes.Equal(pongPayload, []byte{0xC0}) {
+		t.Fatalf("expected MsgPong with 0xC0, got ok=%v code=%#x payload=%x", okPong, pongCode, pongPayload)
+	}
+}
+
+func TestHandleFetchInvDataAntiAbuseGuards(t *testing.T) {
+	bc := makeTestChain(t)
+	dp := bc.DynProps()
+	dp.Set("allow_pbft", 1)
+	bc.SetDynPropsCacheForTest(dp)
+	b1 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:     1,
+				Timestamp:  3000,
+				ParentHash: bc.CurrentBlock().Hash().Bytes(),
+			},
+		},
+	})
+	if err := bc.InsertBlockWithoutVerify(b1); err != nil {
+		t.Fatalf("insert b1: %v", err)
+	}
+	b2 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:     2,
+				Timestamp:  6000,
+				ParentHash: b1.Hash().Bytes(),
+			},
+		},
+	})
+	if err := bc.InsertBlockWithoutVerify(b2); err != nil {
+		t.Fatalf("insert b2: %v", err)
+	}
+	_ = rawdb.WriteBlockSignData(bc.DB(), 1, &corepb.PBFTCommitResult{Data: []byte("sig-b1")})
+
+	h := NewTronHandler(bc, txpool.New(), NewBroadcastService(nil))
+
+	newPipePeer := func(id string) (*p2p.Peer, *peerState, stdnet.Conn, func()) {
+		c1, c2 := stdnet.Pipe()
+		p := p2p.NewPeer(c1, id, false, h)
+		p.Start()
+		ps := &peerState{peer: p, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+		h.mu.Lock()
+		h.peers[p.ID()] = ps
+		h.mu.Unlock()
+		return p, ps, c2, func() {
+			p.Stop()
+			c2.Close()
+		}
+	}
+
+	assertDisconnectBadProtocol := func(p *p2p.Peer, ps *peerState, c2 stdnet.Conn, inv *corepb.Inventory, label string) {
+		t.Helper()
+		payload, _ := proto.Marshal(inv)
+		h.handleFetchInvData(p, ps, payload)
+		code, discBytes, ok := readAppFrameFromPipe(t, c2)
+		if !ok || code != p2p.MsgDisconnect {
+			t.Fatalf("%s: expected MsgDisconnect, ok=%v code=%#x", label, ok, code)
+		}
+		var dm corepb.DisconnectMessage
+		if err := proto.Unmarshal(discBytes, &dm); err != nil || dm.Reason != corepb.ReasonCode_BAD_PROTOCOL {
+			t.Fatalf("%s: disconnect reason=%v err=%v, want BAD_PROTOCOL", label, dm.Reason, err)
+		}
+	}
+
+	// 1) Unadvertised TRX fetch -> BAD_PROTOCOL disconnect.
+	p1, ps1, c1, close1 := newPipePeer("unadv-trx")
+	unseenTxHash := tcommon.HexToHash("0x2222222222222222222222222222222222222222222222222222222222222222")
+	assertDisconnectBadProtocol(p1, ps1, c1, &corepb.Inventory{
+		Type: corepb.Inventory_TRX,
+		Ids:  [][]byte{unseenTxHash[:]},
+	}, "unadvertised TRX")
+	close1()
+
+	// 2) Adv BLOCK fetch works without needSyncFromUs and does not emit MsgPbftCommitMsg,
+	// and consumes the spread entry so replay is rejected.
+	p2, ps2, c2, close2 := newPipePeer("adv-blk")
+	b1ID := b1.ID()
+	h.RecordAdvSpread(p2, corepb.Inventory_BLOCK, []tcommon.Hash{b1ID.Hash})
+	blkInv := &corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{b1ID.Hash[:]}}
+	blkPayload, _ := proto.Marshal(blkInv)
+	h.handleFetchInvData(p2, ps2, blkPayload)
+	code, _, ok := readAppFrameFromPipe(t, c2)
+	if !ok || code != p2p.MsgBlock {
+		t.Fatalf("adv block fetch: expected direct MsgBlock (no PBFT commit), ok=%v code=%#x", ok, code)
+	}
+	assertDisconnectBadProtocol(p2, ps2, c2, blkInv, "replayed adv BLOCK")
+	close2()
+
+	// 3) Sync BLOCK fetch rejects out-of-range height (> lastSyncBlockNum).
+	p3, ps3, c3, close3 := newPipePeer("sync-range")
+	h.UpdatePeerSyncServeState(p3.ID(), true, 1, 1)
+	b2ID := b2.ID()
+	assertDisconnectBadProtocol(p3, ps3, c3, &corepb.Inventory{
+		Type: corepb.Inventory_BLOCK,
+		Ids:  [][]byte{b2ID.Hash[:]},
+	}, "block > lastSyncBlockNum")
+	close3()
+
+	// 4) Sync BLOCK fetch rejects duplicate block hash across requests.
+	p4, ps4, c4, close4 := newPipePeer("sync-dup")
+	h.UpdatePeerSyncServeState(p4.ID(), true, 0, 1)
+	b1SyncPayload, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{b1ID.Hash[:]}})
+	h.handleFetchInvData(p4, ps4, b1SyncPayload)
+	_, _, _ = readAppFrameFromPipe(t, c4) // MsgPbftCommitMsg
+	_, _, _ = readAppFrameFromPipe(t, c4) // MsgBlock
+	assertDisconnectBadProtocol(p4, ps4, c4, &corepb.Inventory{
+		Type: corepb.Inventory_BLOCK,
+		Ids:  [][]byte{b1ID.Hash[:]},
+	}, "duplicate sync BLOCK fetch")
+	close4()
 }

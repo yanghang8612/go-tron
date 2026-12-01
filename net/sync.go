@@ -1506,7 +1506,9 @@ func (ss *SyncService) sendSyncBlockChain(peer *p2p.Peer) {
 }
 
 // HandleSyncBlockChain processes SYNC_BLOCK_CHAIN from a peer.
-// Responds with CHAIN_INVENTORY containing missing block IDs.
+// Responds with CHAIN_INVENTORY starting at the common anchor block ID and
+// containing subsequent block IDs (or just [headID] with RemainNum=0 when caught up),
+// matching java-tron SyncBlockChainMsgHandler.
 func (ss *SyncService) HandleSyncBlockChain(peer *p2p.Peer, payload []byte) error {
 	var inv corepb.BlockInventory
 	if err := proto.Unmarshal(payload, &inv); err != nil {
@@ -1518,8 +1520,8 @@ func (ss *SyncService) HandleSyncBlockChain(peer *p2p.Peer, payload []byte) erro
 
 	peerSummary := make([]types.BlockID, 0, len(inv.Ids))
 	for _, bid := range inv.Ids {
-		if len(bid.GetHash()) != tcommon.HashLength {
-			return fmt.Errorf("sync chain block ID length %d, expected %d", len(bid.GetHash()), tcommon.HashLength)
+		if len(bid.GetHash()) != tcommon.HashLength || bid.Number < 0 {
+			return fmt.Errorf("sync chain block ID invalid (num=%d, hashLen=%d)", bid.Number, len(bid.GetHash()))
 		}
 		peerSummary = append(peerSummary, types.BlockID{
 			Hash: tcommon.BytesToHash(bid.Hash),
@@ -1527,22 +1529,53 @@ func (ss *SyncService) HandleSyncBlockChain(peer *p2p.Peer, payload []byte) erro
 		})
 	}
 
-	// Find common block
-	commonNum := ss.FindCommonBlock(peerSummary)
 	headNum := ss.chain.CurrentBlock().Number()
+	firstID := peerSummary[0]
+	if firstID.Num > headNum {
+		return fmt.Errorf("sync chain first block #%d > local head #%d", firstID.Num, headNum)
+	}
+	localFirst, ok := ss.chain.BlockIDByNumber(firstID.Num)
+	if !ok || localFirst.Hash != firstID.Hash {
+		return fmt.Errorf("sync chain first block #%d (%s) not on main chain", firstID.Num, firstID.Hash.Hex())
+	}
+	if ss.handler != nil && peer != nil {
+		lastNum := peerSummary[len(peerSummary)-1].Num
+		if prevLast, ok := ss.handler.PeerLastSyncBlockNum(peer.ID()); ok && prevLast > lastNum {
+			return fmt.Errorf("sync chain last block #%d < previous lastSyncBlock #%d", lastNum, prevLast)
+		}
+	}
+
+	var commonNum uint64
+	foundCommon := false
+	for i := len(peerSummary) - 1; i >= 0; i-- {
+		bid := peerSummary[i]
+		if bid.Num > headNum {
+			continue
+		}
+		if local, ok := ss.chain.BlockIDByNumber(bid.Num); ok && local.Hash == bid.Hash {
+			if !foundCommon || bid.Num > commonNum {
+				commonNum = bid.Num
+				foundCommon = true
+			}
+		}
+	}
+	if !foundCommon {
+		return fmt.Errorf("sync chain has no common block on main chain")
+	}
 
 	responsePlan := syncdl.PlanChainInventoryResponse(syncdl.ChainInventoryResponseInput{
 		CommonBlock:    commonNum,
 		HeadBlock:      headNum,
 		InventoryLimit: maxChainInventorySize,
-		ReadBlockID: func(num uint64) (types.BlockID, bool) {
-			block := ss.chain.GetBlockByNumber(num)
-			if block == nil {
-				return types.BlockID{}, false
-			}
-			return block.ID(), true
-		},
+		ReadBlockID:    ss.chain.BlockIDByNumber,
 	})
+	if len(responsePlan.IDs) == 0 {
+		return fmt.Errorf("empty chain inventory response for common #%d (head #%d)", commonNum, headNum)
+	}
+	if ss.handler != nil && peer != nil {
+		lastID := responsePlan.IDs[len(responsePlan.IDs)-1]
+		ss.handler.UpdatePeerSyncServeState(peer.ID(), len(responsePlan.IDs) > 1, responsePlan.RemainNum, lastID.Num)
+	}
 	responseIDs := make([]*corepb.ChainInventory_BlockId, 0, len(responsePlan.IDs))
 	for _, bid := range responsePlan.IDs {
 		responseIDs = append(responseIDs, &corepb.ChainInventory_BlockId{
@@ -1556,7 +1589,9 @@ func (ss *SyncService) HandleSyncBlockChain(peer *p2p.Peer, payload []byte) erro
 		RemainNum: responsePlan.RemainNum,
 	}
 	data, _ := proto.Marshal(resp)
-	peer.Send(p2p.MsgChainInventory, data)
+	if peer != nil {
+		peer.Send(p2p.MsgChainInventory, data)
+	}
 	return nil
 }
 

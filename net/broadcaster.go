@@ -35,7 +35,10 @@ type BroadcastService struct {
 	mu       sync.Mutex
 	seenA    map[tcommon.Hash]struct{} // current seen-generation
 	seenB    map[tcommon.Hash]struct{} // previous seen-generation (two-gen LRU)
+	txCacheA map[tcommon.Hash]*types.Transaction
+	txCacheB map[tcommon.Hash]*types.Transaction
 	toSpread []spreadItem
+	onSpread func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash)
 
 	quit     chan struct{}
 	stopOnce sync.Once
@@ -47,6 +50,8 @@ func NewBroadcastService(getPeers func() []*p2p.Peer) *BroadcastService {
 		getPeers: getPeers,
 		seenA:    make(map[tcommon.Hash]struct{}),
 		seenB:    make(map[tcommon.Hash]struct{}),
+		txCacheA: make(map[tcommon.Hash]*types.Transaction),
+		txCacheB: make(map[tcommon.Hash]*types.Transaction),
 		quit:     make(chan struct{}),
 	}
 }
@@ -54,6 +59,17 @@ func NewBroadcastService(getPeers func() []*p2p.Peer) *BroadcastService {
 // SetPeersFunc sets the function used to get handshaked peers.
 func (bs *BroadcastService) SetPeersFunc(fn func() []*p2p.Peer) {
 	bs.getPeers = fn
+}
+
+// SetOnSpreadFunc registers a callback invoked immediately before an inventory
+// batch is queued for a peer, allowing handlers to record advertised hashes.
+func (bs *BroadcastService) SetOnSpreadFunc(fn func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash)) {
+	if bs == nil {
+		return
+	}
+	bs.mu.Lock()
+	bs.onSpread = fn
+	bs.mu.Unlock()
 }
 
 // Start launches the spread goroutine.
@@ -86,12 +102,55 @@ func (bs *BroadcastService) BroadcastBlockFrom(block *types.Block, origin *p2p.P
 // the rawData hash (not the full-tx hash that the base Message class
 // produces). Mismatch triggers NO_SUCH_MESSAGE and disconnect.
 func (bs *BroadcastService) BroadcastTx(tx *types.Transaction) {
+	if tx == nil {
+		return
+	}
+	bs.cacheTx(tx)
 	bs.enqueue(corepb.Inventory_TRX, tx.Hash(), nil)
 }
 
 // BroadcastTxFrom queues a relayed transaction, excluding the originating peer.
 func (bs *BroadcastService) BroadcastTxFrom(tx *types.Transaction, origin *p2p.Peer) {
+	if tx == nil {
+		return
+	}
+	bs.cacheTx(tx)
 	bs.enqueue(corepb.Inventory_TRX, tx.Hash(), origin)
+}
+
+func (bs *BroadcastService) cacheTx(tx *types.Transaction) {
+	hash := tx.Hash()
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+	if bs.txCacheA == nil {
+		bs.txCacheA = make(map[tcommon.Hash]*types.Transaction)
+		bs.txCacheB = make(map[tcommon.Hash]*types.Transaction)
+	}
+	if _, ok := bs.txCacheA[hash]; ok {
+		return
+	}
+	if len(bs.txCacheA) >= seenCacheSize {
+		bs.txCacheB = bs.txCacheA
+		bs.txCacheA = make(map[tcommon.Hash]*types.Transaction)
+	}
+	bs.txCacheA[hash] = tx
+}
+
+// GetCachedTx returns a recently broadcast transaction by hash when it has
+// already been evicted or mined out of the live txpool.
+func (bs *BroadcastService) GetCachedTx(hash tcommon.Hash) *types.Transaction {
+	if bs == nil {
+		return nil
+	}
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+	if tx, ok := bs.txCacheA[hash]; ok {
+		return tx
+	}
+	if tx, ok := bs.txCacheB[hash]; ok {
+		return tx
+	}
+	return nil
 }
 
 func (bs *BroadcastService) enqueue(invType corepb.Inventory_InventoryType, hash tcommon.Hash, origin *p2p.Peer) bool {
@@ -133,6 +192,7 @@ func (bs *BroadcastService) flush() {
 	}
 	items := bs.toSpread
 	bs.toSpread = nil
+	onSpread := bs.onSpread
 	bs.mu.Unlock()
 
 	if bs.getPeers == nil {
@@ -151,6 +211,7 @@ func (bs *BroadcastService) flush() {
 		invType corepb.Inventory_InventoryType
 	}
 	batches := make(map[batchKey][][]byte)
+	batchHashes := make(map[batchKey][]tcommon.Hash)
 
 	for _, item := range items {
 		if item.invType == corepb.Inventory_BLOCK && now.Sub(item.addedAt) > blockProducedInterval {
@@ -163,12 +224,16 @@ func (bs *BroadcastService) flush() {
 			}
 			k := batchKey{peer: peer, invType: item.invType}
 			batches[k] = append(batches[k], h[:])
+			batchHashes[k] = append(batchHashes[k], h)
 		}
 	}
 
 	for k, ids := range batches {
 		inv := &corepb.Inventory{Type: k.invType, Ids: ids}
 		if data, err := proto.Marshal(inv); err == nil {
+			if onSpread != nil {
+				onSpread(k.peer, k.invType, batchHashes[k])
+			}
 			k.peer.Send(p2p.MsgInventory, data)
 		}
 	}

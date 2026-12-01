@@ -271,14 +271,13 @@ func TestPbft_DropNonSrSigner(t *testing.T) {
 	}
 }
 
-// TestPbft_SrlTriggerAtMaintenance — calling OnMaintenance broadcasts an SRL
-// PREPREPARE carrying the new witness set.
+// TestPbft_SrlTriggerAtMaintenance — calling OnMaintenance creates local SRL
+// PREPREPARE state and emits signed SRL PREPARE (no wire PREPREPARE).
 func TestPbft_SrlTriggerAtMaintenance(t *testing.T) {
 	rig := newPbftRig(t, 27, 1)
 
 	// Build a synthetic block (the real chain isn't advanced; OnMaintenance
-	// only uses the block number for logging context, the witness set
-	// is what goes into the SRL data field).
+	// only uses the block context; the witness set is what goes into SRL).
 	block := types.NewBlockFromPB(&corepb.Block{
 		BlockHeader: &corepb.BlockHeader{
 			RawData: &corepb.BlockHeaderRaw{Number: 100, Timestamp: 99999},
@@ -287,11 +286,14 @@ func TestPbft_SrlTriggerAtMaintenance(t *testing.T) {
 	// New witnesses post-rotation — pretend SR[20..26] are dropped.
 	newSet := rig.srAddrs[:20]
 	rig.p.OnMaintenance(block, newSet)
-	time.Sleep(20 * time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
 
-	srl := rig.outboundFiltered(corepb.PBFTMessage_PREPREPARE)
+	if pp := rig.outboundFiltered(corepb.PBFTMessage_PREPREPARE); len(pp) != 0 {
+		t.Fatalf("expected 0 wire PREPREPARE, got %d", len(pp))
+	}
+	srl := rig.outboundFiltered(corepb.PBFTMessage_PREPARE)
 	if len(srl) != 1 {
-		t.Fatalf("expected 1 SRL PREPREPARE, got %d", len(srl))
+		t.Fatalf("expected 1 SRL PREPARE, got %d", len(srl))
 	}
 	var msg corepb.PBFTMessage
 	if err := proto.Unmarshal(srl[0], &msg); err != nil {
@@ -308,10 +310,17 @@ func TestPbft_SrlTriggerAtMaintenance(t *testing.T) {
 	if got := len(inner.GetSrAddress()); got != 20 {
 		t.Errorf("SRL.SrAddress length = %d, want 20", got)
 	}
+	no := pbftNo(rig.bc.NextMaintenanceTime(), corepb.PBFTMessage_SRL)
+	rig.h.smMu.Lock()
+	_, hasPreVote := rig.h.preVotes[no]
+	rig.h.smMu.Unlock()
+	if !hasPreVote {
+		t.Fatalf("expected local preVotes entry for %s", no)
+	}
 }
 
-// TestPbft_MultiSrKeys — three local keys; OnBlockApplied must produce three
-// PREPREPARE payloads (one per local SR).
+// TestPbft_MultiSrKeys — three local keys; OnBlockApplied populates local
+// PREPREPARE and broadcasts three signed PREPARE payloads (zero wire PREPREPARE).
 func TestPbft_MultiSrKeys(t *testing.T) {
 	rig := newPbftRig(t, 27, 3)
 	block := types.NewBlockFromPB(&corepb.Block{
@@ -322,14 +331,17 @@ func TestPbft_MultiSrKeys(t *testing.T) {
 	rig.p.OnBlockApplied(block)
 	time.Sleep(40 * time.Millisecond)
 
-	pp := rig.outboundFiltered(corepb.PBFTMessage_PREPREPARE)
-	if len(pp) != 3 {
-		t.Fatalf("expected 3 PREPREPARE outbound, got %d", len(pp))
+	if pp := rig.outboundFiltered(corepb.PBFTMessage_PREPREPARE); len(pp) != 0 {
+		t.Fatalf("expected 0 wire PREPREPARE, got %d", len(pp))
+	}
+	prepares := rig.outboundFiltered(corepb.PBFTMessage_PREPARE)
+	if len(prepares) != 3 {
+		t.Fatalf("expected 3 PREPARE outbound, got %d", len(prepares))
 	}
 
 	// Each payload must be signed by a distinct local SR address.
 	seen := make(map[tcommon.Address]int)
-	for _, payload := range pp {
+	for _, payload := range prepares {
 		var msg corepb.PBFTMessage
 		if err := proto.Unmarshal(payload, &msg); err != nil {
 			t.Fatalf("unmarshal: %v", err)
@@ -343,6 +355,13 @@ func TestPbft_MultiSrKeys(t *testing.T) {
 	}
 	if len(seen) != 3 {
 		t.Errorf("distinct signer count = %d, want 3 (got %v)", len(seen), seen)
+	}
+	no := pbftNo(50, corepb.PBFTMessage_BLOCK)
+	rig.h.smMu.Lock()
+	_, hasPreVote := rig.h.preVotes[no]
+	rig.h.smMu.Unlock()
+	if !hasPreVote {
+		t.Fatalf("expected local preVotes entry for %s", no)
 	}
 }
 

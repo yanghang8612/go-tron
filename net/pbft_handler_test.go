@@ -3,6 +3,7 @@ package net
 import (
 	"crypto/ecdsa"
 	"crypto/sha256"
+	stdnet "net"
 	"testing"
 	"time"
 
@@ -13,7 +14,9 @@ import (
 	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
+	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
+	"github.com/tronprotocol/go-tron/p2p"
 	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/proto"
@@ -465,5 +468,136 @@ func TestAllowPBFT_StickyAtomic_FastPathSkipsDB(t *testing.T) {
 	h.db = nil
 	if !h.allowPBFT() {
 		t.Fatal("allowPBFT() returned false after h.db nil-out — fast path is reading h.db")
+	}
+}
+
+func TestPbftFullNodeLocalPrePrepareQuorumAndForwardFilter(t *testing.T) {
+	h, bc := makePbftHandlerForTest(t)
+
+	keys := make([]*ecdsa.PrivateKey, 27)
+	addrs := make([]tcommon.Address, 27)
+	for i := range keys {
+		k, err := ethcrypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys[i] = k
+		addrs[i] = crypto.PubkeyToAddress(&k.PublicKey)
+	}
+	rawdb.WriteShuffledWitnesses(bc.DB(), addrs)
+
+	// Wire two peers: only peerHandshaked is returned by peersFunc; peerUnverified is excluded.
+	c1, c2 := stdnet.Pipe()
+	peerHandshaked := p2p.NewPeer(c1, "handshaked", false, &testCollector{})
+	peerHandshaked.Start()
+	defer peerHandshaked.Stop()
+	defer c2.Close()
+
+	c3, c4 := stdnet.Pipe()
+	peerUnverified := p2p.NewPeer(c3, "unverified", false, &testCollector{})
+	peerUnverified.Start()
+	defer peerUnverified.Stop()
+	defer c4.Close()
+
+	h.SetPeersFunc(func() []*p2p.Peer { return []*p2p.Peer{peerHandshaked} })
+
+	// 1) Negative viewN is dropped cleanly without panic or forwarding.
+	negPayload := makePbftPayloadWithData(t, keys[0], -5, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, []byte("neg"))
+	h.HandlePbftMsg(nil, negPayload)
+	_ = c2.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+	if _, err := p2p.ReadFrameBody(c2); err == nil {
+		t.Fatal("expected negative viewN to be dropped without forwarding")
+	}
+
+	// 2) Full node (producer == nil) generates local PREPREPARE on OnBlockApplied and reaches commit quorum
+	// without ever receiving a wire PREPREPARE; HandlePbftMsg forwards only to peersFunc peers.
+	block := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 12, Timestamp: 36000, ParentHash: bc.CurrentBlock().Hash().Bytes()},
+		},
+	})
+	h.OnBlockApplied(block)
+	id := block.ID()
+
+	// Drain one forwarded PREPARE from c2 and assert c4 (unverified peer) gets nothing.
+	doneDrain := make(chan struct{})
+	go func() {
+		defer close(doneDrain)
+		_ = c2.SetReadDeadline(time.Now().Add(time.Second))
+		for i := 0; i < 38; i++ {
+			if _, err := p2p.ReadFrameBody(c2); err != nil {
+				return
+			}
+		}
+	}()
+
+	for i := 0; i < 19; i++ {
+		prep := makePbftPayloadWithData(t, keys[i], int64(block.Number()), corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, id.Hash[:])
+		h.HandlePbftMsg(nil, prep)
+	}
+	for i := 0; i < 19; i++ {
+		comm := makePbftPayloadWithData(t, keys[i], int64(block.Number()), corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id.Hash[:])
+		h.HandlePbftMsg(nil, comm)
+	}
+	<-doneDrain
+
+	_ = c4.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+	if _, err := p2p.ReadFrameBody(c4); err == nil {
+		t.Fatal("expected non-handshaked peer not to receive forwarded PBFT messages")
+	}
+
+	if got := rawdb.ReadBlockSignData(bc.DB(), int64(block.Number())); got == nil {
+		t.Fatal("expected full node to persist BlockSignData after local PREPREPARE + 19 PREPARE + 19 COMMIT")
+	}
+	if got := rawdb.ReadLatestPbftBlockNum(bc.DB()); got != int64(block.Number()) {
+		t.Fatalf("LatestPbftBlockNum = %d, want %d", got, block.Number())
+	}
+}
+
+func TestPbftConfigurableAgreeNodeCount(t *testing.T) {
+	h, bc := makePbftHandlerForTest(t)
+	if got := h.agreeNodeCount(); got != pbftAgreeCount {
+		t.Fatalf("default agreeNodeCount = %d, want %d", got, pbftAgreeCount)
+	}
+	h.SetAgreeNodeCount(1)
+	if got := h.agreeNodeCount(); got != 1 {
+		t.Fatalf("configured agreeNodeCount = %d, want 1", got)
+	}
+
+	keys := generateSRKeys(t, h, bc, 1)
+	block := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 5, Timestamp: 15000, ParentHash: bc.CurrentBlock().Hash().Bytes()},
+		},
+	})
+	h.OnBlockApplied(block)
+	id := block.ID()
+
+	prep := makePbftPayloadWithData(t, keys[0], int64(block.Number()), corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, id.Hash[:])
+	comm := makePbftPayloadWithData(t, keys[0], int64(block.Number()), corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id.Hash[:])
+	h.HandlePbftMsg(nil, prep)
+	h.HandlePbftMsg(nil, comm)
+
+	if got := rawdb.ReadLatestPbftBlockNum(bc.DB()); got != int64(block.Number()) {
+		t.Fatalf("1-SR LatestPbftBlockNum = %d, want %d", got, block.Number())
+	}
+	result := rawdb.ReadBlockSignData(bc.DB(), int64(block.Number()))
+	if result == nil || len(result.Signature) != 1 {
+		t.Fatalf("1-SR BlockSignData = %+v, want 1 signature", result)
+	}
+
+	// Verify PbftDataSyncHandler respects SetAgreeNodeCount(1) and defaults back to 19 on 0.
+	ds := NewPbftDataSyncHandler(bc, bc.DB())
+	if ds.agreeNodeCount() != pbftAgreeCount {
+		t.Fatalf("default data-sync agreeNodeCount = %d, want %d", ds.agreeNodeCount(), pbftAgreeCount)
+	}
+	ds.SetAgreeNodeCount(1)
+	witnesses := rawdb.ReadShuffledWitnesses(bc.DB())
+	if !ds.validPbftSign(result.GetData(), result.GetSignature(), witnesses) {
+		t.Fatal("expected 1-sig PBFTCommitResult to validate when agreeNodeCount=1")
+	}
+	ds.SetAgreeNodeCount(0)
+	if ds.validPbftSign(result.GetData(), result.GetSignature(), witnesses) {
+		t.Fatal("expected 1-sig PBFTCommitResult to fail once reset to default 19")
 	}
 }

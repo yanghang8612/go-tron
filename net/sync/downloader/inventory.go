@@ -264,23 +264,38 @@ func PlanChainInventory(in ChainInventoryInput) ChainInventoryPlan {
 }
 
 // PlanChainInventoryResponse builds the bounded sequential block-id window to
-// return for a peer SYNC_BLOCK_CHAIN request.
+// return for a peer SYNC_BLOCK_CHAIN request, matching java-tron
+// SyncBlockChainMsgHandler.getBlockIds: starts at CommonBlock (the anchor/unFork
+// block) and includes at most InventoryLimit subsequent blocks (returning 1 ID
+// with RemainNum=0 when already caught up).
 func PlanChainInventoryResponse(in ChainInventoryResponseInput) ChainInventoryResponsePlan {
-	plan := ChainInventoryResponsePlan{}
-	if in.CommonBlock >= in.HeadBlock {
-		return plan
+	anchor := in.CommonBlock
+	if anchor > in.HeadBlock {
+		anchor = in.HeadBlock
 	}
-	from := in.CommonBlock + 1
-	plan.FromBlock = from
-	plan.NextBlock = from
-	limit := in.InventoryLimit
+	plan := ChainInventoryResponsePlan{
+		FromBlock: anchor,
+		NextBlock: anchor,
+	}
 	if in.ReadBlockID == nil {
 		plan.MissingBlock = true
-		plan.MissingAt = from
-		plan.RemainNum = int64(in.HeadBlock - in.CommonBlock)
+		plan.MissingAt = anchor
+		if in.HeadBlock > anchor {
+			plan.RemainNum = int64(in.HeadBlock - anchor)
+		}
 		return plan
 	}
-	for num := from; limit > 0 && num <= in.HeadBlock; num++ {
+	if in.InventoryLimit < 0 {
+		if in.HeadBlock > anchor {
+			plan.RemainNum = int64(in.HeadBlock - anchor)
+		}
+		return plan
+	}
+	end := in.HeadBlock
+	if in.HeadBlock-anchor > uint64(in.InventoryLimit) {
+		end = anchor + uint64(in.InventoryLimit)
+	}
+	for num := anchor; num <= end; num++ {
 		bid, ok := in.ReadBlockID(num)
 		if !ok {
 			plan.MissingBlock = true
@@ -290,13 +305,19 @@ func PlanChainInventoryResponse(in ChainInventoryResponseInput) ChainInventoryRe
 		}
 		plan.IDs = append(plan.IDs, bid)
 		plan.NextBlock = num + 1
-		limit--
 		if num == ^uint64(0) {
 			break
 		}
 	}
-	if missing := in.HeadBlock - in.CommonBlock; uint64(len(plan.IDs)) < missing {
-		plan.RemainNum = int64(missing - uint64(len(plan.IDs)))
+	if len(plan.IDs) == 0 {
+		if in.HeadBlock > anchor {
+			plan.RemainNum = int64(in.HeadBlock - anchor)
+		}
+	} else {
+		lastNum := plan.IDs[len(plan.IDs)-1].Num
+		if in.HeadBlock > lastNum {
+			plan.RemainNum = int64(in.HeadBlock - lastNum)
+		}
 	}
 	return plan
 }
