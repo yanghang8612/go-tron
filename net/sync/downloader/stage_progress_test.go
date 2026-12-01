@@ -2770,11 +2770,17 @@ func TestPlanImportResumePhasePublish(t *testing.T) {
 		t.Fatalf("body publish plan = %+v, want SyncBodiesReady-backed publish", bodyPlan)
 	}
 	delete(bodyRows, rawdb.StageSyncBodiesReady)
+	bodyWithoutReady := PlanImportResumePhasePublish(bodyPhase, bodyRead)
+	if !bodyWithoutReady.OK || len(bodyWithoutReady.Progress) != 1 ||
+		bodyWithoutReady.Decisions[0].Status != ImportResumePhasePublishReady {
+		t.Fatalf("body publish without transient ready row = %+v, want ready backed by canonical Bodies", bodyWithoutReady)
+	}
+	delete(bodyRows, rawdb.StageBodies)
 	bodyBlocked := PlanImportResumePhasePublish(bodyPhase, bodyRead)
 	if bodyBlocked.OK || len(bodyBlocked.Decisions) != 1 ||
-		bodyBlocked.Decisions[0].Status != ImportResumePhasePublishUpstreamMissing ||
-		bodyBlocked.Decisions[0].UpstreamStage != rawdb.StageSyncBodiesReady {
-		t.Fatalf("body publish without ready row = %+v, want upstream-missing", bodyBlocked)
+		bodyBlocked.Decisions[0].Status != ImportResumePhasePublishCanonicalMissing ||
+		bodyBlocked.Decisions[0].CanonicalStage != rawdb.StageBodies {
+		t.Fatalf("body publish without canonical Bodies = %+v, want canonical-missing", bodyBlocked)
 	}
 }
 
@@ -2896,6 +2902,62 @@ func TestApplyImportResumePhasePublishRunRecoversCanonicalAheadTarget(t *testing
 	for i, row := range applier.rows {
 		if row.BlockNum != 7 || row.BlockHash != targetHash || !row.HasBlockHash {
 			t.Fatalf("published row %d = %+v, want target block 7", i, row)
+		}
+	}
+}
+
+func TestApplyImportResumePhasePublishRunResumesBodiesWithoutTransientReady(t *testing.T) {
+	targetHash := tcommon.Hash{0x07}
+	headHash := tcommon.Hash{0x08}
+	phases := []ImportStagePhasePlan{
+		{
+			Phase:          ImportStagePhaseBodies,
+			CanonicalStage: rawdb.StageBodies,
+			SyncStage:      rawdb.StageSyncImport,
+			Tasks:          []ImportStageTask{ImportBodyStageTask(7, targetHash)},
+		},
+		{
+			Phase:          ImportStagePhaseExecution,
+			CanonicalStage: rawdb.StageExecution,
+			SyncStage:      rawdb.StageSyncExecution,
+			Tasks:          []ImportStageTask{ImportExecutionStageTask(7, targetHash)},
+		},
+		{
+			Phase:          ImportStagePhaseCommitment,
+			CanonicalStage: rawdb.StageCommitment,
+			SyncStage:      rawdb.StageSyncCommitment,
+			Tasks:          []ImportStageTask{ImportCommitmentStageTask(7, targetHash)},
+		},
+		{
+			Phase:          ImportStagePhaseFinish,
+			CanonicalStage: rawdb.StageFinish,
+			SyncStage:      rawdb.StageSyncFinish,
+			Tasks:          []ImportStageTask{ImportFinishStageTask(7, targetHash)},
+		},
+	}
+	applier := &recordingImportResumePhasePublishApplier{
+		stageRows: map[rawdb.StageID]rawdb.StageProgress{
+			rawdb.StageBodies:     {Stage: rawdb.StageBodies, BlockNum: 8, BlockHash: headHash, HasBlockHash: true},
+			rawdb.StageExecution:  {Stage: rawdb.StageExecution, BlockNum: 8, BlockHash: headHash, HasBlockHash: true},
+			rawdb.StageCommitment: {Stage: rawdb.StageCommitment, BlockNum: 8, BlockHash: headHash, HasBlockHash: true},
+			rawdb.StageFinish:     {Stage: rawdb.StageFinish, BlockNum: 8, BlockHash: headHash, HasBlockHash: true},
+			rawdb.StageSyncImport: {Stage: rawdb.StageSyncImport, BlockNum: 6, BlockHash: tcommon.Hash{0x06}, HasBlockHash: true},
+		},
+		canonicalHashes: map[uint64]tcommon.Hash{
+			7: targetHash,
+			8: headHash,
+		},
+	}
+
+	got := ApplyImportResumePhasePublishRun(phases, applier)
+	if !got.Publish.Applied || !got.PublishPlan.OK || len(got.PublishPlan.RecoveryPhases) != 0 || got.Publish.Rows != 4 {
+		t.Fatalf("direct bodies resume without SyncBodiesReady = %+v, want direct 4-stage publish without recovery", got)
+	}
+	wantStages := []rawdb.StageID{rawdb.StageSyncImport, rawdb.StageSyncExecution, rawdb.StageSyncCommitment, rawdb.StageSyncFinish}
+	for i, wantStage := range wantStages {
+		row := applier.rows[i]
+		if row.Stage != wantStage || row.BlockNum != 7 || row.BlockHash != targetHash || !row.HasBlockHash {
+			t.Fatalf("published row %d = %+v, want %s at block 7", i, row, wantStage)
 		}
 	}
 }
