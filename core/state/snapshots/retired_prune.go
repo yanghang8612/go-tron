@@ -225,11 +225,12 @@ func inspectRetiredSegmentFiles(ctx context.Context, dir, operation string, veri
 	// sync into an O(number of active history records) maintenance loop. Keep
 	// the strict preflight immediately before returning deletion candidates.
 	if len(result.PresentFiles) > 0 {
+		verifyManifest := manifestLookupView(manifest)
 		var err error
 		if verifyActive != nil {
-			err = verifyActive(ctx, dir, manifest)
+			err = verifyActive(ctx, dir, verifyManifest)
 		} else {
-			_, err = VerifyLoadedManifestFiles(dir, manifest, VerifyManifestOptions{Context: ctx})
+			_, err = VerifyLoadedManifestFiles(dir, verifyManifest, VerifyManifestOptions{Context: ctx})
 		}
 		if err != nil {
 			return nil, fmt.Errorf("snapshots: active segment preflight failed before %s: %w", operation, err)

@@ -456,7 +456,7 @@ func (c *snapshotCoverageVerificationCache) verifyHistoryWithView(ctx context.Co
 				if err := snapshots.VerifyHistorySegmentCompanionChecksumsContext(ctx, dir, manifest, ref); err != nil {
 					return err
 				}
-				return verifySnapshotHistoryIdentityUnchanged(dir, manifest, ref, key, operation)
+				return verifySnapshotHistoryIdentityUnchanged(dir, manifest, ref, companions, key, operation)
 			})
 			if err != nil {
 				return snapshotHistoryVerificationKey{}, 0, fmt.Errorf("%s: recheck in-memory state-domain history %q: %w", operation, ref.Path, err)
@@ -471,7 +471,7 @@ func (c *snapshotCoverageVerificationCache) verifyHistoryWithView(ctx context.Co
 			if err := snapshots.VerifyHistorySegmentCompanionChecksumsContext(ctx, dir, manifest, ref); err != nil {
 				return err
 			}
-			return verifySnapshotHistoryIdentityUnchanged(dir, manifest, ref, key, operation)
+			return verifySnapshotHistoryIdentityUnchanged(dir, manifest, ref, companions, key, operation)
 		})
 		if err != nil {
 			return snapshotHistoryVerificationKey{}, 0, fmt.Errorf("%s: recheck cached state-domain history %q: %w", operation, ref.Path, err)
@@ -481,7 +481,7 @@ func (c *snapshotCoverageVerificationCache) verifyHistoryWithView(ctx context.Co
 			if err := snapshots.VerifyHistorySegmentWithCompanionsContext(ctx, dir, manifest, ref); err != nil {
 				return err
 			}
-			return verifySnapshotHistoryIdentityUnchanged(dir, manifest, ref, key, operation)
+			return verifySnapshotHistoryIdentityUnchanged(dir, manifest, ref, companions, key, operation)
 		})
 		if err != nil {
 			return snapshotHistoryVerificationKey{}, 0, fmt.Errorf("%s: verify state-domain history %q: %w", operation, ref.Path, err)
@@ -559,8 +559,8 @@ func snapshotHistoryVerificationKeyBytes(key snapshotHistoryVerificationKey) uin
 	return total
 }
 
-func verifySnapshotHistoryIdentityUnchanged(dir string, manifest *snapshots.Manifest, ref snapshots.SegmentRef, want snapshotHistoryVerificationKey, operation string) error {
-	got, err := snapshotHistoryVerificationKeyFor(dir, manifest, ref)
+func verifySnapshotHistoryIdentityUnchanged(dir string, manifest *snapshots.Manifest, ref snapshots.SegmentRef, companions *snapshots.HistoryCompanionView, want snapshotHistoryVerificationKey, operation string) error {
+	got, err := snapshotHistoryVerificationKeyForView(dir, manifest, ref, companions)
 	if err != nil {
 		return fmt.Errorf("%s: re-identify state-domain history %q: %w", operation, ref.Path, err)
 	}
