@@ -9,6 +9,11 @@ const NileNetworkID int32 = 201910292
 // ShastaNetworkID is the HelloMessage.networkId value for Shasta testnet.
 const ShastaNetworkID int32 = 1
 
+// NileDNSTreeURLs is the EIP-1459 DNS discovery tree URL for TRON Nile testnet.
+var NileDNSTreeURLs = []string{
+	"tree://AKMQMNAJJBL73LXWPXDI4I5ZWWIZ4AWO34DWQ636QOBBXNFXH3LQS@nile.trondisco.net",
+}
+
 // NileBootstrapNodes is the list of TRON Nile testnet discovery seed nodes.
 // Source: java-tron `nile/Nile` branch `config-nile.conf::seed.node.ip.list`.
 var NileBootstrapNodes = []string{
