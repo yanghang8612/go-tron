@@ -256,9 +256,10 @@ type BlockChain struct {
 	lastInsertNano    atomic.Int64
 	closed            atomic.Bool
 
-	genesisBlock     *types.Block
-	genesisWitnesses []consensus.GenesisWitnessInfo
-	activeWitnesses  atomic.Value // []tcommon.Address
+	genesisBlock            *types.Block
+	genesisWitnesses        []consensus.GenesisWitnessInfo
+	activeWitnesses         atomic.Value // []tcommon.Address
+	previousActiveWitnesses atomic.Value // []tcommon.Address
 	// dynPropsCacheMu keeps readers on the published immutable snapshot until
 	// they finish copying/reading it. Async snapshots can then be recycled only
 	// after replacement, eliminating their per-block map allocations without
@@ -3254,6 +3255,16 @@ func (bc *BlockChain) ActiveWitnesses() []tcommon.Address {
 	return v.([]tcommon.Address)
 }
 
+// PreviousActiveWitnesses returns the previous active witness list captured
+// prior to the most recent maintenance rotation (nil if none recorded yet).
+func (bc *BlockChain) PreviousActiveWitnesses() []tcommon.Address {
+	v := bc.previousActiveWitnesses.Load()
+	if v == nil {
+		return nil
+	}
+	return v.([]tcommon.Address)
+}
+
 // SetActiveWitnesses updates the active witness list in memory and stages it
 // into the rooted system-KV on statedb (Phase 3c). java-tron keeps the active
 // set in a revoking store (WitnessScheduleStore extends TronStoreWithRevoking),
@@ -3267,6 +3278,9 @@ func (bc *BlockChain) ActiveWitnesses() []tcommon.Address {
 // open at the block being applied (the write is committed by applyBlock's
 // statedb.Commit, alongside the rooted dynprops).
 func (bc *BlockChain) SetActiveWitnesses(statedb *state.StateDB, witnesses []tcommon.Address) error {
+	if prev := bc.ActiveWitnesses(); len(prev) > 0 {
+		bc.previousActiveWitnesses.Store(append([]tcommon.Address(nil), prev...))
+	}
 	bc.activeWitnesses.Store(witnesses)
 	return statedb.WriteActiveWitnesses(witnesses)
 }

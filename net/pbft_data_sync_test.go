@@ -326,7 +326,7 @@ func TestPbftDataSync_SRLEpochUsesBufferedDP(t *testing.T) {
 		keys[i] = k
 		addrs[i] = crypto.PubkeyToAddress(&k.PublicKey)
 	}
-	rawdb.WriteShuffledWitnesses(bc.DB(), addrs)
+	bc.SetActiveWitnessesForTest(addrs)
 
 	// Cache the SRL result under the BUFFERED epoch. The fix must compute
 	// this same number; the broken disk-only path computes oldNextMaint -

@@ -601,3 +601,131 @@ func TestPbftConfigurableAgreeNodeCount(t *testing.T) {
 		t.Fatal("expected 1-sig PBFTCommitResult to fail once reset to default 19")
 	}
 }
+
+func TestPbftUsesRootedActiveWitnessesAndJavaV27Signatures(t *testing.T) {
+	h, bc := makePbftHandlerForTest(t)
+	h.SetAgreeNodeCount(1)
+
+	srKey, err := ethcrypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srAddr := crypto.PubkeyToAddress(&srKey.PublicKey)
+
+	prevKey, err := ethcrypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevAddr := crypto.PubkeyToAddress(&prevKey.PublicKey)
+
+	// Stage witnesses ONLY on bc's rooted active-witness cache (and record
+	// prevAddr via SetActiveWitnesses rotation), leaving rawdb shuffled witness
+	// lists empty as on real mainnet/Nile/private chains.
+	bc.SetActiveWitnessesForTest([]tcommon.Address{prevAddr})
+	statedb, err := state.New(bc.HeadStateRoot(), bc.StateDB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bc.SetActiveWitnesses(statedb, []tcommon.Address{srAddr}); err != nil {
+		t.Fatal(err)
+	}
+	if got := rawdb.ReadShuffledWitnesses(bc.DB()); len(got) != 0 {
+		t.Fatalf("expected rawdb shuffled witnesses to be empty, got %d", len(got))
+	}
+
+	producer := NewPbftProducer(bc, bc.DB(), nil, nil, srKey)
+	keys, addrs := producer.localSRKeys()
+	if len(keys) != 1 || len(addrs) != 1 || addrs[0] != srAddr {
+		t.Fatalf("localSRKeys() = (%d keys, %v), want [%x]", len(keys), addrs, srAddr)
+	}
+	if !h.isSRMember(srAddr) {
+		t.Fatalf("expected active witness %x to pass isSRMember", srAddr)
+	}
+	if !h.isSRMember(prevAddr) {
+		t.Fatalf("expected previous active witness %x to pass isSRMember", prevAddr)
+	}
+
+	block := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 12, Timestamp: 36000, ParentHash: bc.CurrentBlock().Hash().Bytes()},
+		},
+	})
+	h.OnBlockApplied(block)
+	id := block.ID()
+
+	signJavaV27 := func(k *ecdsa.PrivateKey, msgType corepb.PBFTMessage_MsgType) ([]byte, []byte, []byte) {
+		raw := &corepb.PBFTMessage_Raw{
+			MsgType:  msgType,
+			DataType: corepb.PBFTMessage_BLOCK,
+			ViewN:    int64(block.Number()),
+			Epoch:    0,
+			Data:     id.Hash[:],
+		}
+		rawBytes, err := proto.Marshal(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h256 := sha256.Sum256(rawBytes)
+		sig, err := crypto.Sign(h256[:], k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig[64] += 27 // java-tron Ethereum-style v = 27/28
+		payload, err := proto.Marshal(&corepb.PBFTMessage{RawData: raw, Signature: sig})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return payload, rawBytes, sig
+	}
+
+	prepPayload, _, _ := signJavaV27(srKey, corepb.PBFTMessage_PREPARE)
+	commPayload, commRaw, commSig := signJavaV27(srKey, corepb.PBFTMessage_COMMIT)
+	h.HandlePbftMsg(nil, prepPayload)
+	h.HandlePbftMsg(nil, commPayload)
+
+	if got := rawdb.ReadLatestPbftBlockNum(bc.DB()); got != int64(block.Number()) {
+		t.Fatalf("LatestPbftBlockNum after Java v=27/28 sigs = %d, want %d", got, block.Number())
+	}
+
+	// Verify PbftDataSyncHandler also accepts v=27/28 commit results via
+	// pbftCandidateWitnesses without rawdb shuffled witness entries.
+	ds := NewPbftDataSyncHandler(bc, bc.DB())
+	ds.SetAgreeNodeCount(1)
+	block2 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 13, Timestamp: 39000, ParentHash: bc.CurrentBlock().Hash().Bytes()},
+		},
+	})
+	id2 := block2.ID()
+	raw13 := &corepb.PBFTMessage_Raw{
+		MsgType:  corepb.PBFTMessage_COMMIT,
+		DataType: corepb.PBFTMessage_BLOCK,
+		ViewN:    int64(block2.Number()),
+		Epoch:    0,
+		Data:     id2.Hash[:],
+	}
+	raw13Bytes, err := proto.Marshal(raw13)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h13 := sha256.Sum256(raw13Bytes)
+	sig13, err := crypto.Sign(h13[:], srKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig13[64] += 27
+	commitResult, err := proto.Marshal(&corepb.PBFTCommitResult{
+		Data:      raw13Bytes,
+		Signature: [][]byte{sig13},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ds.HandleCommitMsg(nil, commitResult)
+	ds.ProcessOnBlock(block2)
+	if got := rawdb.ReadBlockSignData(bc.DB(), int64(block2.Number())); got == nil {
+		t.Fatal("expected PbftDataSyncHandler to persist PBFTCommitResult with Java v=27/28 sig and rooted active witnesses")
+	}
+	_ = commRaw
+	_ = commSig
+}
