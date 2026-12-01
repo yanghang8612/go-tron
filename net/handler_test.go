@@ -612,3 +612,111 @@ func TestHandleFetchInvDataAntiAbuseGuards(t *testing.T) {
 	}, "duplicate sync BLOCK fetch")
 	close4()
 }
+
+func TestPeerStatusCheckTimeouts(t *testing.T) {
+	bc := makeTestChain(t)
+	h := NewTronHandler(bc, txpool.New(), nil)
+	h.statusCheckInterval = 15 * time.Millisecond
+	h.appHandshakeTimeout = 50 * time.Millisecond
+	h.advRequestTimeout = 60 * time.Millisecond
+	h.StartStatusCheck()
+	defer h.Stop()
+
+	// 1) Peer stuck in peerStateInit past appHandshakeTimeout receives TIME_OUT disconnect.
+	c1, c2 := stdnet.Pipe()
+	pStuck := p2p.NewPeer(c1, "stuck-hello", false, h)
+	pStuck.Start()
+	defer pStuck.Stop()
+	defer c2.Close()
+
+	h.mu.Lock()
+	h.peers[pStuck.ID()] = &peerState{
+		peer:        pStuck,
+		connState:   peerStateInit,
+		rl:          p2p.NewRateLimiter(),
+		connectedAt: time.Now().Add(-100 * time.Millisecond),
+	}
+	h.mu.Unlock()
+
+	code, payload, ok := readAppFrameFromPipe(t, c2)
+	if !ok || code != p2p.MsgDisconnect {
+		t.Fatalf("stuck init peer: expected MsgDisconnect, ok=%v code=%#x", ok, code)
+	}
+	var dm corepb.DisconnectMessage
+	if err := proto.Unmarshal(payload, &dm); err != nil || dm.Reason != corepb.ReasonCode_TIME_OUT {
+		t.Fatalf("stuck init peer: reason=%v err=%v, want TIME_OUT", dm.Reason, err)
+	}
+
+	// 2) Handshaked peer with answered Adv request stays connected; unanswered times out.
+	c3, c4 := stdnet.Pipe()
+	pAnswered := p2p.NewPeer(c3, "answered-adv", false, h)
+	pAnswered.Start()
+	defer pAnswered.Stop()
+	defer c4.Close()
+
+	c5, c6 := stdnet.Pipe()
+	pTimedOut := p2p.NewPeer(c5, "timeout-adv", false, h)
+	pTimedOut.Start()
+	defer pTimedOut.Stop()
+	defer c6.Close()
+
+	tx := types.NewTransactionFromPB(&corepb.Transaction{
+		RawData: &corepb.TransactionRaw{Timestamp: 55},
+	})
+	psAnswered := &peerState{peer: pAnswered, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+	psTimedOut := &peerState{peer: pTimedOut, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+	h.mu.Lock()
+	h.peers[pAnswered.ID()] = psAnswered
+	h.peers[pTimedOut.ID()] = psTimedOut
+	h.mu.Unlock()
+
+	txHash := tx.Hash()
+	psAnswered.recordAdvRequest(txHash, time.Now().Add(-time.Second))
+	trxsBytes, _ := proto.Marshal(&corepb.Transactions{Transactions: []*corepb.Transaction{tx.Proto()}})
+	h.handleTrxs(pAnswered, trxsBytes) // clears advRequested before watchdog triggers
+
+	unansweredHash := tcommon.HexToHash("0x3333333333333333333333333333333333333333333333333333333333333333")
+	psTimedOut.recordAdvRequest(unansweredHash, time.Now().Add(-150*time.Millisecond))
+
+	code2, payload2, ok2 := readAppFrameFromPipe(t, c6)
+	if !ok2 || code2 != p2p.MsgDisconnect {
+		t.Fatalf("unanswered adv peer: expected MsgDisconnect, ok=%v code=%#x", ok2, code2)
+	}
+	var dm2 corepb.DisconnectMessage
+	if err := proto.Unmarshal(payload2, &dm2); err != nil || dm2.Reason != corepb.ReasonCode_TIME_OUT {
+		t.Fatalf("unanswered adv peer: reason=%v err=%v, want TIME_OUT", dm2.Reason, err)
+	}
+	if psAnswered.hasExpiredAdvRequest(time.Now(), h.advRequestTimeout) {
+		t.Fatal("answered peer still has expired adv request")
+	}
+}
+
+func TestSyncCandidatesPrefersLowerLatencyOnEqualHead(t *testing.T) {
+	bc := makeTestChain(t)
+	h := NewTronHandler(bc, nil, nil)
+
+	cSlow1, cSlow2 := stdnet.Pipe()
+	defer cSlow1.Close()
+	defer cSlow2.Close()
+	pSlow := p2p.NewPeer(cSlow1, "slow-peer", false, h)
+	pSlow.UpdateLatency(120 * time.Millisecond)
+
+	cFast1, cFast2 := stdnet.Pipe()
+	defer cFast1.Close()
+	defer cFast2.Close()
+	pFast := p2p.NewPeer(cFast1, "fast-peer", false, h)
+	pFast.UpdateLatency(10 * time.Millisecond)
+
+	h.mu.Lock()
+	h.peers[pSlow.ID()] = &peerState{peer: pSlow, connState: peerStateHandshaked, headNum: 100}
+	h.peers[pFast.ID()] = &peerState{peer: pFast, connState: peerStateHandshaked, headNum: 100}
+	h.mu.Unlock()
+
+	cands := h.SyncCandidates(nil, 2)
+	if len(cands) != 2 {
+		t.Fatalf("SyncCandidates len = %d, want 2", len(cands))
+	}
+	if cands[0] != pFast || cands[1] != pSlow {
+		t.Fatalf("SyncCandidates order = [%s, %s], want [fast-peer, slow-peer]", cands[0].ID(), cands[1].ID())
+	}
+}
