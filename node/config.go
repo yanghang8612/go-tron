@@ -30,6 +30,8 @@ type Config struct {
 	MaxPeers             int           // max simultaneous peers, default 30
 	MinActiveConnections int           // reserved outbound slots (0 = no reservation)
 	InboundBanDuration   time.Duration // cooldown for disconnected non-trust inbound IPs
+	DisconnectionPolicy  bool          // periodically evict random non-trust inbound peer at capacity
+	NodeDetectEnable     bool          // enables background 0xFC STATUS detector
 	PbftAgreeNodeCount   int           // 0 = default 19 (27*2/3+1), override for custom SR sets
 
 	// SyncImportBatch bounds local staged block import chunks. It does not

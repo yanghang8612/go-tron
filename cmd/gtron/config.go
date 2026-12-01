@@ -71,6 +71,8 @@ func makeConfig(ctx *cli.Context) *node.Config {
 		MaxPeers:                       maxPeers,
 		MinActiveConnections:           minActive,
 		InboundBanDuration:             inboundBan,
+		DisconnectionPolicy:            ctx.Bool("p2p.random-evict"),
+		NodeDetectEnable:               ctx.Bool("p2p.node-detect"),
 		PbftAgreeNodeCount:             ctx.Int("pbft.agree-node-count"),
 		SyncImportBatch:                ctx.Int("sync.import-batch"),
 		SyncETLTempDir:                 strings.TrimSpace(ctx.String("sync.etl.tempdir")),
