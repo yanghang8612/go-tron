@@ -312,22 +312,54 @@ func (h *PbftHandler) allowPBFT() bool {
 
 // pbftSigToAddress recovers the SR address from a PBFT signature.
 // hash = SHA-256(rawDataBytes); signature is 65-byte secp256k1 (r|s|v).
+// java-tron encodes v as 27/28 (Ethereum-style recovery ID);
+// crypto.SigToAddressJavaCompat expects v in {0, 1}.
 func pbftSigToAddress(rawDataBytes, sig []byte) (tcommon.Address, error) {
-	hash := sha256.Sum256(rawDataBytes)
-	pub, err := crypto.SigToPub(hash[:], sig)
-	if err != nil {
-		return tcommon.Address{}, err
+	if len(sig) != 65 {
+		return tcommon.Address{}, fmt.Errorf("invalid pbft signature length %d, want 65", len(sig))
 	}
-	return crypto.PubkeyToAddress(pub), nil
+	var norm [65]byte
+	copy(norm[:], sig)
+	if norm[64] >= 27 {
+		norm[64] -= 27
+	}
+	hash := sha256.Sum256(rawDataBytes)
+	return crypto.SigToAddressJavaCompat(hash[:], norm[:])
+}
+
+// pbftCandidateWitnesses returns the current and previous active witnesses
+// eligible for PBFT signing and quorum validation. Live chains track witnesses
+// on BlockChain's rooted active-witness cache; unit tests that stage shuffled
+// witness lists directly in rawdb without a witness-seeded genesis fall back to
+// rawdb readers.
+func pbftCandidateWitnesses(chain *core.BlockChain, db ethdb.KeyValueReader) []tcommon.Address {
+	var current, previous []tcommon.Address
+	if chain != nil {
+		current = chain.ActiveWitnesses()
+		previous = chain.PreviousActiveWitnesses()
+	}
+	if len(current) == 0 && db != nil {
+		current = rawdb.ReadShuffledWitnesses(db)
+	}
+	if len(previous) == 0 && db != nil {
+		previous = rawdb.ReadPreviousShuffledWitnesses(db)
+	}
+	seen := make(map[tcommon.Address]struct{}, len(current)+len(previous))
+	out := make([]tcommon.Address, 0, len(current)+len(previous))
+	for _, list := range [][]tcommon.Address{current, previous} {
+		for _, w := range list {
+			if _, ok := seen[w]; ok {
+				continue
+			}
+			seen[w] = struct{}{}
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 func (h *PbftHandler) isSRMember(addr tcommon.Address) bool {
-	for _, w := range rawdb.ReadShuffledWitnesses(h.db) {
-		if w == addr {
-			return true
-		}
-	}
-	for _, w := range rawdb.ReadPreviousShuffledWitnesses(h.db) {
+	for _, w := range pbftCandidateWitnesses(h.chain, h.db) {
 		if w == addr {
 			return true
 		}
@@ -662,7 +694,9 @@ func (h *PbftHandler) writeQuorumResult(raw *corepb.PBFTMessage_Raw, rawBytes []
 	case corepb.PBFTMessage_BLOCK:
 		rawdb.WriteBlockSignData(h.db, viewN, result)
 		rawdb.WriteLatestPbftBlockNum(h.db, viewN)
+		pbftLog.Debug("PBFT quorum persisted", "type", "BLOCK", "viewN", viewN, "sigs", len(sigs))
 	case corepb.PBFTMessage_SRL:
 		rawdb.WriteSrSignData(h.db, raw.GetEpoch(), result)
+		pbftLog.Debug("PBFT quorum persisted", "type", "SRL", "epoch", raw.GetEpoch(), "sigs", len(sigs))
 	}
 }

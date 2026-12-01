@@ -1,7 +1,6 @@
 package net
 
 import (
-	"crypto/sha256"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,7 +10,6 @@ import (
 	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/types"
-	"github.com/tronprotocol/go-tron/crypto"
 	"github.com/tronprotocol/go-tron/p2p"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/proto"
@@ -150,10 +148,7 @@ func (h *PbftDataSyncHandler) ProcessOnBlock(block *types.Block) {
 		return
 	}
 
-	witnesses := rawdb.ReadShuffledWitnesses(h.db)
-	if len(witnesses) == 0 {
-		witnesses = rawdb.ReadPreviousShuffledWitnesses(h.db)
-	}
+	witnesses := pbftCandidateWitnesses(h.chain, h.db)
 
 	sigs := entry.result.GetSignature()
 	rawBytes := entry.result.GetData()
@@ -165,26 +160,23 @@ func (h *PbftDataSyncHandler) ProcessOnBlock(block *types.Block) {
 	case corepb.PBFTMessage_BLOCK:
 		rawdb.WriteBlockSignData(h.db, int64(block.Number()), entry.result)
 		rawdb.WriteLatestPbftBlockNum(h.db, int64(block.Number()))
+		pbftLog.Debug("PBFT sync commit persisted", "type", "BLOCK", "block", block.Number(), "sigs", len(sigs))
 	case corepb.PBFTMessage_SRL:
 		rawdb.WriteSrSignData(h.db, entry.raw.GetEpoch(), entry.result)
+		pbftLog.Debug("PBFT sync commit persisted", "type", "SRL", "epoch", entry.raw.GetEpoch(), "sigs", len(sigs))
 	}
 }
 
 // validPbftSign checks that sigs contains at least agreeNodeCount valid
 // signatures over SHA-256(rawBytes) from known SR witnesses.
 func (h *PbftDataSyncHandler) validPbftSign(rawBytes []byte, sigs [][]byte, witnesses []tcommon.Address) bool {
-	hash := sha256.Sum256(rawBytes)
 	seen := make(map[tcommon.Address]struct{})
 	valid := 0
 	for _, sig := range sigs {
-		if len(sig) != 65 {
-			continue
-		}
-		pub, err := crypto.SigToPub(hash[:], sig)
+		addr, err := pbftSigToAddress(rawBytes, sig)
 		if err != nil {
 			continue
 		}
-		addr := crypto.PubkeyToAddress(pub)
 		if _, dup := seen[addr]; dup {
 			continue
 		}

@@ -38,7 +38,6 @@ import (
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/forks"
-	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
 	"github.com/tronprotocol/go-tron/p2p"
@@ -322,13 +321,9 @@ func (p *PbftProducer) localSRKeys() ([]*ecdsa.PrivateKey, []tcommon.Address) {
 		copy(as, p.srAddrs)
 		return ks, as
 	}
-	current := rawdb.ReadShuffledWitnesses(p.db)
-	previous := rawdb.ReadPreviousShuffledWitnesses(p.db)
-	inSet := make(map[tcommon.Address]struct{}, len(current)+len(previous))
-	for _, w := range current {
-		inSet[w] = struct{}{}
-	}
-	for _, w := range previous {
+	witnesses := pbftCandidateWitnesses(p.chain, p.db)
+	inSet := make(map[tcommon.Address]struct{}, len(witnesses))
+	for _, w := range witnesses {
 		inSet[w] = struct{}{}
 	}
 
