@@ -1418,6 +1418,36 @@ func (s *Server) forgetPeer(addr string) {
 	}
 }
 
+// MaxPeers returns the configured peer pool capacity.
+func (s *Server) MaxPeers() int {
+	if s == nil {
+		return 0
+	}
+	return s.config.MaxPeers
+}
+
+// MinActiveConnections returns the configured minimum reserved outbound peer slots.
+func (s *Server) MinActiveConnections() int {
+	if s == nil {
+		return 0
+	}
+	return s.config.MinActiveConnections
+}
+
+// IsTrustedPeer reports whether p belongs to configured trusted IPs, active nodes,
+// or seed nodes and must therefore be exempt from eviction.
+func (s *Server) IsTrustedPeer(p *Peer) bool {
+	if s == nil || p == nil {
+		return false
+	}
+	id := p.ID()
+	host := normalizeHost(id)
+	if host == "" && p.conn != nil && p.conn.RemoteAddr() != nil {
+		host = normalizeHost(p.conn.RemoteAddr().String())
+	}
+	return s.isTrustedHost(host) || s.isActiveOrSeedNode(id) || (p.remoteListenAddr != "" && s.isActiveOrSeedNode(p.remoteListenAddr))
+}
+
 // --- Server implements Handler to intercept disconnect events ---
 
 func (s *Server) OnPeerConnected(p *Peer) {
