@@ -1,11 +1,14 @@
 package net
 
 import (
+	"errors"
 	gnet "net"
+	"strings"
 	"testing"
 	"time"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/p2p"
@@ -191,6 +194,8 @@ func TestChainInventorySkipsKhaosDBOrphans(t *testing.T) {
 	ss.mu.Lock()
 	ss.syncing = true
 	ss.syncPeer = peer
+	psFuture, _ := ss.addPeerStateLocked(peer)
+	psFuture.chainRequested = true
 	ss.mu.Unlock()
 
 	// Build an inventory with exactly maxFetchBatch (100) gap entries
@@ -262,6 +267,8 @@ func TestChainInventoryFetchesStaleFutureDiskBlocks(t *testing.T) {
 	ss.mu.Lock()
 	ss.syncing = true
 	ss.syncPeer = peer
+	psFuture, _ := ss.addPeerStateLocked(peer)
+	psFuture.chainRequested = true
 	ss.mu.Unlock()
 
 	payload, err := proto.Marshal(&corepb.ChainInventory{
@@ -293,7 +300,9 @@ func TestChainInventoryFetchesStaleFutureDiskBlocks(t *testing.T) {
 // no recovery. Pausing keeps the peer connection so an operator can diagnose.
 // Clears only on process restart.
 func TestInsertFailurePausesSync(t *testing.T) {
+	t.Setenv("GTRON_ASYNC_COMMIT_DEPTH", "2")
 	bc := makeTestChain(t)
+	bc.SetAsyncCommit(true)
 	ss := NewSyncService(bc, nil)
 
 	c1, c2 := gnet.Pipe()
@@ -322,19 +331,26 @@ func TestInsertFailurePausesSync(t *testing.T) {
 		}
 	}()
 
-	// Bogus next block — wrong parent hash so InsertBlock fails when the
-	// ordered sync buffer attempts to apply it.
-	badBlock := stubBlock(1, tcommon.Hash{1, 2, 3})
+	// Local storage commit failure (not a peer block-validation error) must latch PauseGate.
+	core.SetCommitFoldHookForTest(func(number uint64) error {
+		if number == 1 {
+			return errors.New("injected local commit error")
+		}
+		return nil
+	})
+	t.Cleanup(func() { core.SetCommitFoldHookForTest(nil) })
+
+	block1 := stubBlock(1, bc.CurrentBlock().Hash())
 
 	ss.mu.Lock()
 	ss.syncing = true
 	ss.syncPeer = peer
 	ss.inflight = 1
 	ss.fetchList = nil
-	ss.pending = map[tcommon.Hash]uint64{badBlock.Hash(): badBlock.Number()}
+	ss.pending = map[tcommon.Hash]uint64{block1.Hash(): block1.Number()}
 	ss.mu.Unlock()
 
-	consumed := ss.HandleBlock(peer, badBlock, nil)
+	consumed := ss.HandleBlock(peer, block1, nil)
 	if !consumed {
 		t.Fatal("HandleBlock should have consumed the block while syncing")
 	}
@@ -342,10 +358,10 @@ func TestInsertFailurePausesSync(t *testing.T) {
 	// Sync must be paused, not syncing, and not have sent any outbound
 	// frame (no SYNC_BLOCK_CHAIN retry, no FETCH_INV_DATA).
 	if !ss.IsPaused() {
-		t.Fatal("InsertBlock failure should have paused sync")
+		t.Fatal("local InsertBlock commit failure should have paused sync")
 	}
 	if ss.IsSyncing() {
-		t.Fatal("InsertBlock failure should have cleared syncing")
+		t.Fatal("local InsertBlock commit failure should have cleared syncing")
 	}
 	select {
 	case <-gotFrame:
@@ -363,6 +379,101 @@ func TestInsertFailurePausesSync(t *testing.T) {
 	ss.StartSync(peer)
 	if ss.IsSyncing() {
 		t.Fatal("StartSync should short-circuit while paused")
+	}
+}
+
+func TestPeerBadBlockDisconnectsInsteadOfBricking(t *testing.T) {
+	bc := makeTestChain(t)
+	h := NewTronHandler(bc, nil, nil)
+	ss := NewSyncService(bc, h)
+	h.SetSyncService(ss)
+
+	c1, c2 := gnet.Pipe()
+	defer c2.Close()
+	badPeer := p2p.NewPeer(c1, "bad-block-peer", false, h)
+	badPeer.Start()
+	defer badPeer.Stop()
+
+	badBlock := stubBlock(1, tcommon.Hash{1, 2, 3})
+	ss.mu.Lock()
+	ss.initSessionLocked(time.Now())
+	ps, _ := ss.addPeerStateLocked(badPeer)
+	ps.inflight = 1
+	ps.pending[badBlock.Hash()] = badBlock.Number()
+	ps.pendingIDs[badBlock.Hash()] = badBlock.ID()
+	ss.requested[badBlock.Hash()] = badPeer.ID()
+	ss.mirrorLegacyLocked()
+	ss.mu.Unlock()
+
+	if !ss.HandleBlock(badPeer, badBlock, nil) {
+		t.Fatal("expected HandleBlock to consume bad sync block")
+	}
+	if ss.IsPaused() {
+		t.Fatal("peer block validation error must disconnect peer without latching PauseGate")
+	}
+	if cause := badPeer.DisconnectCause(); cause == "" {
+		t.Fatal("expected bad sync peer DisconnectCause to be recorded")
+	}
+	// Staged body and blockPath at height 1 must be cleared so a good peer can take over.
+	ss.mu.Lock()
+	_, stillPath := ss.blockPath[1]
+	_, stillBuf := ss.blockBuffer[1]
+	ss.mu.Unlock()
+	if stillPath || stillBuf {
+		t.Fatalf("expected height 1 cleared after peer rejection (path=%v buf=%v)", stillPath, stillBuf)
+	}
+}
+
+func TestUnsolicitedAndMalformedChainInventoryRejectedAndTipRecorded(t *testing.T) {
+	bc := makeTestChain(t)
+	h := NewTronHandler(bc, nil, nil)
+	ss := NewSyncService(bc, h)
+	h.SetSyncService(ss)
+
+	c1, c2 := gnet.Pipe()
+	defer c2.Close()
+	peer := p2p.NewPeer(c1, "inv-guard-peer", false, h)
+	h.OnPeerConnected(peer)
+	peer.Start()
+	defer peer.Stop()
+
+	ss.mu.Lock()
+	ss.initSessionLocked(time.Now())
+	ps, _ := ss.addPeerStateLocked(peer)
+	ps.chainRequested = false
+	ss.mu.Unlock()
+
+	// 1) Unsolicited valid inventory is ignored without queueing fetches or disconnecting.
+	validInv, _ := proto.Marshal(&corepb.ChainInventory{
+		Ids: []*corepb.ChainInventory_BlockId{{Hash: tcommon.Hash{1}.Bytes(), Number: 1}},
+	})
+	ss.HandleChainInventory(peer, validInv)
+	ss.mu.Lock()
+	inflight := ps.inflight
+	ss.mu.Unlock()
+	if inflight != 0 || peer.DisconnectCause() != "" {
+		t.Fatalf("expected unsolicited ChainInventory ignored cleanly, inflight=%d cause=%q", inflight, peer.DisconnectCause())
+	}
+
+	// 2) Solicited valid inventory records remote sync tip.
+	ss.mu.Lock()
+	ps.chainRequested = true
+	ss.mu.Unlock()
+	ss.HandleChainInventory(peer, validInv)
+	if h.canSendFreshSyncChain(peer, 0) {
+		t.Fatal("expected lastRemoteSyncTip=1 to block premature fresh SYNC_BLOCK_CHAIN at head=0")
+	}
+
+	// 3) Malformed (non-ascending) ChainInventory disconnects peer with BAD_PROTOCOL.
+	badOrderInv, _ := proto.Marshal(&corepb.ChainInventory{
+		Ids: []*corepb.ChainInventory_BlockId{
+			{Hash: tcommon.Hash{2}.Bytes(), Number: 2},
+			{Hash: tcommon.Hash{1}.Bytes(), Number: 1},
+		},
+	})
+	ss.HandleChainInventory(peer, badOrderInv)
+	if !strings.Contains(peer.DisconnectCause(), "BAD_PROTOCOL") {
+		t.Fatalf("expected BAD_PROTOCOL disconnect on non-ascending ChainInventory, got %q", peer.DisconnectCause())
 	}
 }
 
