@@ -22,6 +22,7 @@ type NodeSources struct {
 	PendingTransactions       func() int
 	Syncing                   func() bool
 	SyncRemainingBlocks       func() (int64, bool)
+	P2PTraffic                func() (tcpInBytes, tcpOutBytes, tcpInPkts, tcpOutPkts, udpInBytes, udpOutBytes, udpInPkts, udpOutPkts int64)
 }
 
 // NodeCollector periodically publishes the most useful operator-level node
@@ -38,6 +39,14 @@ type NodeCollector struct {
 	pendingTxs      *metrics.Gauge
 	syncing         *metrics.Gauge
 	syncRemaining   *metrics.Gauge
+	tcpInBytes      *metrics.Gauge
+	tcpOutBytes     *metrics.Gauge
+	tcpInPackets    *metrics.Gauge
+	tcpOutPackets   *metrics.Gauge
+	udpInBytes      *metrics.Gauge
+	udpOutBytes     *metrics.Gauge
+	udpInPackets    *metrics.Gauge
+	udpOutPackets   *metrics.Gauge
 
 	stop     chan struct{}
 	done     chan struct{}
@@ -61,6 +70,14 @@ func newNodeCollector(sources NodeSources, registry metrics.Registry, interval t
 		pendingTxs:      metrics.NewRegisteredGauge("txpool/pending", registry),
 		syncing:         metrics.NewRegisteredGauge("sync/active", registry),
 		syncRemaining:   metrics.NewRegisteredGauge("sync/remaining/blocks", registry),
+		tcpInBytes:      metrics.NewRegisteredGauge("p2p/traffic/tcp/in/bytes", registry),
+		tcpOutBytes:     metrics.NewRegisteredGauge("p2p/traffic/tcp/out/bytes", registry),
+		tcpInPackets:    metrics.NewRegisteredGauge("p2p/traffic/tcp/in/packets", registry),
+		tcpOutPackets:   metrics.NewRegisteredGauge("p2p/traffic/tcp/out/packets", registry),
+		udpInBytes:      metrics.NewRegisteredGauge("p2p/traffic/udp/in/bytes", registry),
+		udpOutBytes:     metrics.NewRegisteredGauge("p2p/traffic/udp/out/bytes", registry),
+		udpInPackets:    metrics.NewRegisteredGauge("p2p/traffic/udp/in/packets", registry),
+		udpOutPackets:   metrics.NewRegisteredGauge("p2p/traffic/udp/out/packets", registry),
 		stop:            make(chan struct{}),
 		done:            make(chan struct{}),
 	}
@@ -134,6 +151,17 @@ func (c *NodeCollector) collect() {
 		}
 	}
 	c.syncRemaining.Update(remaining)
+	if c.sources.P2PTraffic != nil {
+		tiB, toB, tiP, toP, uiB, uoB, uiP, uoP := c.sources.P2PTraffic()
+		c.tcpInBytes.Update(tiB)
+		c.tcpOutBytes.Update(toB)
+		c.tcpInPackets.Update(tiP)
+		c.tcpOutPackets.Update(toP)
+		c.udpInBytes.Update(uiB)
+		c.udpOutBytes.Update(uoB)
+		c.udpInPackets.Update(uiP)
+		c.udpOutPackets.Update(uoP)
+	}
 }
 
 func clampUint64(value uint64) int64 {

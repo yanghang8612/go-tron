@@ -124,10 +124,19 @@ func (s *Service) SetExternalIP(ip string) {
 	}
 	if ip4 := parsed.To4(); ip4 != nil {
 		s.localEP.Address = []byte(ip4.String())
-		s.localEP.AddressIpv6 = nil
 		return
 	}
 	s.localEP.Address = nil
+	s.localEP.AddressIpv6 = []byte(parsed.String())
+}
+
+// SetExternalIPv6 overrides the IPv6 address advertised alongside IPv4 in
+// outbound discovery endpoints.
+func (s *Service) SetExternalIPv6(ip string) {
+	parsed := net.ParseIP(ip)
+	if parsed == nil || parsed.To4() != nil {
+		return
+	}
 	s.localEP.AddressIpv6 = []byte(parsed.String())
 }
 
