@@ -1690,13 +1690,12 @@ func planImportResumePhasePublishDecision(phase ImportStagePhasePlan, read Stage
 			return decision, rawdb.StageProgress{}, false
 		}
 	}
-	// SyncBodiesReady is a transient download frontier and is intentionally
-	// cleared after an async importer drains its staged body. When recovering a
-	// missing durable SyncImport prefix after the commit barrier, exact
-	// hash-bound canonical Bodies progress is the stronger proof; synthesizing a
-	// ready row would incorrectly claim that an already-consumed staged body is
-	// still pending.
-	skipTransientReady := recovering && phase.SyncStage == rawdb.StageSyncImport
+	// SyncBodiesReady is a transient pre-import download frontier intentionally
+	// cleared after an async importer drains its staged body. Once the commit
+	// barrier has finished and hash-bound canonical Bodies progress (exact or
+	// canonical-ahead with hash proofs) is verified above, StageBodies is the
+	// stronger proof for SyncImport whether resumed directly or recovered.
+	skipTransientReady := phase.SyncStage == rawdb.StageSyncImport
 	if upstreamStage, hasUpstream := importResumePhasePublishUpstreamStage(phase.SyncStage); hasUpstream && !skipTransientReady {
 		decision.UpstreamStage = upstreamStage
 		upstream, upstreamOK, err := readImportResumePhasePublishUpstream(upstreamStage, read, planned)
