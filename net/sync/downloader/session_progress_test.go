@@ -1657,11 +1657,20 @@ func TestSessionProgressShouldFinish(t *testing.T) {
 		"peer-inflight":  {Syncing: true, CurrentHead: 9, TargetHead: 9, Peers: []PeerProgress{{Done: true, Inflight: 1}}},
 		"peer-requested": {Syncing: true, CurrentHead: 9, TargetHead: 9, Peers: []PeerProgress{{Done: true, ChainRequested: true}}},
 		"peer-not-done":  {Syncing: true, CurrentHead: 9, TargetHead: 9, Peers: []PeerProgress{{Done: false}}},
-		"below-target":   {Syncing: true, CurrentHead: 8, TargetHead: 9, Peers: []PeerProgress{{Done: true}}},
+		"below-target":   {Syncing: true, CurrentHead: 8, TargetHead: 9, Peers: nil},
 	} {
 		if progress.ShouldFinish() {
 			t.Fatalf("%s progress unexpectedly finished", name)
 		}
+	}
+	inflatedAllDone := SessionProgress{
+		Syncing:     true,
+		CurrentHead: 8,
+		TargetHead:  1000,
+		Peers:       []PeerProgress{{Done: true}},
+	}
+	if !inflatedAllDone.ShouldFinish() {
+		t.Fatal("all-done session with inflated TargetHead should finish")
 	}
 }
 
@@ -1674,12 +1683,20 @@ func TestSessionProgressShouldRestartForStalledRetries(t *testing.T) {
 	if !progress.ShouldRestartForStalledRetries() {
 		t.Fatal("idle peers with retries should restart")
 	}
+	bufferedFrontierRetry := SessionProgress{
+		Syncing:        true,
+		RetryListLen:   1,
+		BlockBufferLen: 1,
+		Peers:          []PeerProgress{{Done: false}},
+	}
+	if !bufferedFrontierRetry.ShouldRestartForStalledRetries() {
+		t.Fatal("stalled frontier retries with higher buffered blocks should restart")
+	}
 
 	for name, progress := range map[string]SessionProgress{
 		"paused":         {Syncing: true, Paused: true, RetryListLen: 1},
 		"not-syncing":    {Syncing: false, RetryListLen: 1},
 		"no-retry":       {Syncing: true},
-		"buffer":         {Syncing: true, RetryListLen: 1, BlockBufferLen: 1},
 		"peer-fetch":     {Syncing: true, RetryListLen: 1, Peers: []PeerProgress{{FetchListLen: 1}}},
 		"peer-inflight":  {Syncing: true, RetryListLen: 1, Peers: []PeerProgress{{Inflight: 1}}},
 		"peer-requested": {Syncing: true, RetryListLen: 1, Peers: []PeerProgress{{ChainRequested: true}}},

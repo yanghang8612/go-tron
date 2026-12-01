@@ -2,6 +2,7 @@ package net
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -32,17 +33,21 @@ type spreadItem struct {
 type BroadcastService struct {
 	getPeers func() []*p2p.Peer
 
-	mu       sync.Mutex
-	seenA    map[tcommon.Hash]struct{} // current seen-generation
-	seenB    map[tcommon.Hash]struct{} // previous seen-generation (two-gen LRU)
-	txCacheA map[tcommon.Hash]*types.Transaction
-	txCacheB map[tcommon.Hash]*types.Transaction
-	toSpread   []spreadItem
-	onSpread   func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash)
-	shouldSkip func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hash tcommon.Hash) bool
+	mu             sync.Mutex
+	seenA          map[tcommon.Hash]struct{} // current seen-generation
+	seenB          map[tcommon.Hash]struct{} // previous seen-generation (two-gen LRU)
+	txCacheA       map[tcommon.Hash]*types.Transaction
+	txCacheB       map[tcommon.Hash]*types.Transaction
+	toSpreadBlocks []spreadItem
+	toSpreadTxs    []spreadItem
+	onSpread       func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash)
+	shouldSkip     func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hash tcommon.Hash) bool
 
-	quit     chan struct{}
-	stopOnce sync.Once
+	dispatchMu sync.RWMutex
+	stopped    atomic.Bool
+	wg         sync.WaitGroup
+	quit       chan struct{}
+	stopOnce   sync.Once
 }
 
 // NewBroadcastService creates a new broadcast service.
@@ -59,7 +64,12 @@ func NewBroadcastService(getPeers func() []*p2p.Peer) *BroadcastService {
 
 // SetPeersFunc sets the function used to get handshaked peers.
 func (bs *BroadcastService) SetPeersFunc(fn func() []*p2p.Peer) {
+	if bs == nil {
+		return
+	}
+	bs.mu.Lock()
 	bs.getPeers = fn
+	bs.mu.Unlock()
 }
 
 // SetOnSpreadFunc registers a callback invoked immediately before an inventory
@@ -87,25 +97,56 @@ func (bs *BroadcastService) SetShouldSkipFunc(fn func(peer *p2p.Peer, invType co
 
 // Start launches the spread goroutine.
 func (bs *BroadcastService) Start() {
+	if bs == nil {
+		return
+	}
+	bs.dispatchMu.RLock()
+	if bs.stopped.Load() {
+		bs.dispatchMu.RUnlock()
+		return
+	}
+	bs.wg.Add(1)
+	bs.dispatchMu.RUnlock()
 	go bs.spreadLoop()
 }
 
-// Stop shuts down the broadcast service.
+// Stop shuts down the broadcast service and waits for background flush loops.
 func (bs *BroadcastService) Stop() {
+	if bs == nil {
+		return
+	}
+	bs.dispatchMu.Lock()
+	bs.stopped.Store(true)
 	bs.stopOnce.Do(func() { close(bs.quit) })
+	bs.dispatchMu.Unlock()
+	bs.wg.Wait()
+}
+
+func (bs *BroadcastService) triggerFlush() {
+	bs.dispatchMu.RLock()
+	if bs.stopped.Load() {
+		bs.dispatchMu.RUnlock()
+		return
+	}
+	bs.wg.Add(1)
+	bs.dispatchMu.RUnlock()
+	go func() {
+		defer bs.wg.Done()
+		bs.flush()
+	}()
 }
 
 // BroadcastBlock queues a block produced locally for immediate spread to all peers.
 func (bs *BroadcastService) BroadcastBlock(block *types.Block) {
 	if bs.enqueue(corepb.Inventory_BLOCK, block.Hash(), nil) {
-		go bs.flush()
+		bs.triggerFlush()
 	}
 }
 
 // BroadcastBlockFrom queues a relayed block, excluding the originating peer.
 func (bs *BroadcastService) BroadcastBlockFrom(block *types.Block, origin *p2p.Peer) {
 	if bs.enqueue(corepb.Inventory_BLOCK, block.Hash(), origin) {
-		go bs.flush()
+		bs.triggerFlush()
 	}
 }
 
@@ -169,13 +210,19 @@ func (bs *BroadcastService) GetCachedTx(hash tcommon.Hash) *types.Transaction {
 func (bs *BroadcastService) enqueue(invType corepb.Inventory_InventoryType, hash tcommon.Hash, origin *p2p.Peer) bool {
 	bs.mu.Lock()
 	defer bs.mu.Unlock()
+	target := &bs.toSpreadTxs
+	if invType == corepb.Inventory_BLOCK {
+		target = &bs.toSpreadBlocks
+	}
+	// Check capacity BEFORE marking seen so saturated TX bursts never suppress
+	// future retries or starve urgent block announcements.
+	if len(*target) >= maxSpreadSize {
+		return false
+	}
 	if bs.markSeenLocked(hash) {
 		return false
 	}
-	if len(bs.toSpread) >= maxSpreadSize {
-		return false
-	}
-	bs.toSpread = append(bs.toSpread, spreadItem{
+	*target = append(*target, spreadItem{
 		invType: invType,
 		hash:    hash,
 		origin:  origin,
@@ -185,6 +232,7 @@ func (bs *BroadcastService) enqueue(invType corepb.Inventory_InventoryType, hash
 }
 
 func (bs *BroadcastService) spreadLoop() {
+	defer bs.wg.Done()
 	ticker := time.NewTicker(spreadInterval)
 	defer ticker.Stop()
 	for {
@@ -199,20 +247,24 @@ func (bs *BroadcastService) spreadLoop() {
 
 func (bs *BroadcastService) flush() {
 	bs.mu.Lock()
-	if len(bs.toSpread) == 0 {
+	if len(bs.toSpreadBlocks) == 0 && len(bs.toSpreadTxs) == 0 {
 		bs.mu.Unlock()
 		return
 	}
-	items := bs.toSpread
-	bs.toSpread = nil
+	items := make([]spreadItem, 0, len(bs.toSpreadBlocks)+len(bs.toSpreadTxs))
+	items = append(items, bs.toSpreadBlocks...)
+	items = append(items, bs.toSpreadTxs...)
+	bs.toSpreadBlocks = nil
+	bs.toSpreadTxs = nil
+	getPeers := bs.getPeers
 	onSpread := bs.onSpread
 	shouldSkip := bs.shouldSkip
 	bs.mu.Unlock()
 
-	if bs.getPeers == nil {
+	if getPeers == nil {
 		return
 	}
-	peers := bs.getPeers()
+	peers := getPeers()
 	if len(peers) == 0 {
 		return
 	}

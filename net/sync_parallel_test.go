@@ -25,8 +25,10 @@ func TestMultiPeerChainInventorySplitsFetchBatches(t *testing.T) {
 
 	ss.mu.Lock()
 	ss.initSessionLocked(time.Now())
-	ss.addPeerStateLocked(peerA)
-	ss.addPeerStateLocked(peerB)
+	psA, _ := ss.addPeerStateLocked(peerA)
+	psB, _ := ss.addPeerStateLocked(peerB)
+	psA.chainRequested = true
+	psB.chainRequested = true
 	ss.mu.Unlock()
 
 	payload := testChainInventoryPayload(t, 1, 250, 1000)
@@ -35,8 +37,8 @@ func TestMultiPeerChainInventorySplitsFetchBatches(t *testing.T) {
 
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
-	psA := ss.peers[peerA.ID()]
-	psB := ss.peers[peerB.ID()]
+	psA = ss.peers[peerA.ID()]
+	psB = ss.peers[peerB.ID()]
 	if psA == nil || psB == nil {
 		t.Fatalf("missing peer state: a=%v b=%v", psA, psB)
 	}
@@ -150,7 +152,8 @@ func TestMultiPeerSyncPausesAtFailedBlockInBufferedRange(t *testing.T) {
 	ss.mu.Lock()
 	ss.initSessionLocked(time.Now())
 	ss.blockBuffer[1] = syncdl.BufferedBlock{Raw: raw1, Num: 1, Hash: block1.Hash(), Peer: peer}
-	ss.blockBuffer[2] = syncdl.BufferedBlock{Raw: raw2, Num: 2, Hash: block2.Hash(), Peer: peer}
+	// Locally restored / ownerless staged block (Peer: nil) cannot blame a remote peer, so PauseGate latches.
+	ss.blockBuffer[2] = syncdl.BufferedBlock{Raw: raw2, Num: 2, Hash: block2.Hash(), Peer: nil}
 	ss.bufferedHash[block1.Hash()] = struct{}{}
 	ss.bufferedHash[block2.Hash()] = struct{}{}
 	ss.mu.Unlock()
@@ -539,8 +542,10 @@ func TestMultiPeerSyncRejectsConflictingSameHeightInventories(t *testing.T) {
 
 	ss.mu.Lock()
 	ss.initSessionLocked(time.Now())
-	ss.addPeerStateLocked(peerA)
-	ss.addPeerStateLocked(peerB)
+	psA, _ := ss.addPeerStateLocked(peerA)
+	psB, _ := ss.addPeerStateLocked(peerB)
+	psA.chainRequested = true
+	psB.chainRequested = true
 	ss.mu.Unlock()
 
 	ss.HandleChainInventory(peerA, testChainInventoryFromBlocks(t, blockA1, blockA2))
@@ -548,8 +553,8 @@ func TestMultiPeerSyncRejectsConflictingSameHeightInventories(t *testing.T) {
 
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
-	psA := ss.peers[peerA.ID()]
-	psB := ss.peers[peerB.ID()]
+	psA = ss.peers[peerA.ID()]
+	psB = ss.peers[peerB.ID()]
 	if psA == nil || psB == nil {
 		t.Fatalf("missing peer state: a=%v b=%v", psA, psB)
 	}
@@ -620,8 +625,11 @@ func TestJoinAvailablePeersFallsBackToHandshakedPeers(t *testing.T) {
 	defer closeA()
 	peerB, closeB := testPeer(t, "fallback-b")
 	defer closeB()
-	handler.peers[peerA.ID()] = &peerState{peer: peerA, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
-	handler.peers[peerB.ID()] = &peerState{peer: peerB, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+	lagPeer, closeLag := testPeer(t, "fallback-lag")
+	defer closeLag()
+	handler.peers[peerA.ID()] = &peerState{peer: peerA, connState: peerStateHandshaked, headNum: 10, rl: p2p.NewRateLimiter()}
+	handler.peers[peerB.ID()] = &peerState{peer: peerB, connState: peerStateHandshaked, headNum: 10, rl: p2p.NewRateLimiter()}
+	handler.peers[lagPeer.ID()] = &peerState{peer: lagPeer, connState: peerStateHandshaked, headNum: 0, rl: p2p.NewRateLimiter()}
 
 	ss.joinAvailablePeers()
 
@@ -629,6 +637,9 @@ func TestJoinAvailablePeersFallsBackToHandshakedPeers(t *testing.T) {
 	defer ss.mu.Unlock()
 	if ss.peers[peerA.ID()] == nil || ss.peers[peerB.ID()] == nil {
 		t.Fatalf("handshaked fallback peers were not joined: %v", ss.peers)
+	}
+	if ss.peers[lagPeer.ID()] != nil {
+		t.Fatal("lagging peer (headNum <= localHead) should not be joined by fallback")
 	}
 }
 

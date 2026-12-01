@@ -163,3 +163,22 @@ func TestFindCommonBlockSkipsBlocksAboveHead(t *testing.T) {
 		t.Fatalf("expected #2 (skipping future), got #%d", got)
 	}
 }
+
+func TestBuildChainSummaryFromSolidAnchor(t *testing.T) {
+	bc := newTestChain(t, 8)
+	summary := BuildChainSummaryFrom(bc, 5)
+	if len(summary) == 0 {
+		t.Fatal("expected non-empty summary")
+	}
+	if summary[0].Number() != 5 {
+		t.Fatalf("oldest entry = #%d, want solid anchor #5", summary[0].Number())
+	}
+	if summary[len(summary)-1].Number() != 8 {
+		t.Fatalf("newest entry = #%d, want head #8", summary[len(summary)-1].Number())
+	}
+	// Clamped low > head returns [head].
+	clamped := BuildChainSummaryFrom(bc, 99)
+	if len(clamped) != 1 || clamped[0].Number() != 8 {
+		t.Fatalf("clamped summary = %+v, want [head #8]", clamped)
+	}
+}

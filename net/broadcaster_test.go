@@ -390,3 +390,85 @@ func TestBroadcastServiceShouldSkipSuppressesEcho(t *testing.T) {
 		t.Fatal("expected peerC to receive MsgInventory")
 	}
 }
+
+func TestBroadcastServiceBlockQueueUnstarvableAndStopJoinsFlush(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	peer := p2p.NewPeer(c1, "unstarvable:1", false, &testCollector{})
+	peer.Start()
+	defer peer.Stop()
+
+	ch := make(chan corepb.Inventory_InventoryType, 4)
+	go func() {
+		for {
+			body, err := p2p.ReadFrameBody(c2)
+			if err != nil {
+				return
+			}
+			code, payload, err := p2p.UnwrapPostHandshake(body)
+			if err != nil || code != p2p.MsgInventory {
+				continue
+			}
+			var inv corepb.Inventory
+			if proto.Unmarshal(payload, &inv) == nil {
+				ch <- inv.Type
+			}
+		}
+	}()
+
+	bs := NewBroadcastService(func() []*p2p.Peer { return []*p2p.Peer{peer} })
+	bs.Start()
+	defer bs.Stop()
+
+	// Saturate toSpreadTxs completely.
+	for i := 0; i < maxSpreadSize; i++ {
+		tx := types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: &corepb.TransactionRaw{Timestamp: int64(i + 1)},
+		})
+		bs.BroadcastTx(tx)
+	}
+	// Overflow TX must NOT be marked seen so retrying after flush succeeds.
+	overflowTx := types.NewTransactionFromPB(&corepb.Transaction{
+		RawData: &corepb.TransactionRaw{Timestamp: 999999},
+	})
+	bs.BroadcastTx(overflowTx)
+	bs.mu.Lock()
+	_, overflowSeen := bs.seenA[overflowTx.Hash()]
+	bs.mu.Unlock()
+	if overflowSeen {
+		t.Fatal("overflow TX must not be marked seen before queue capacity check")
+	}
+
+	// Block broadcast must NOT be starved by full TX queue.
+	block := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 12, Timestamp: 12000},
+		},
+	})
+	bs.BroadcastBlock(block)
+
+	seenBlock := false
+	deadline := time.After(time.Second)
+	for !seenBlock {
+		select {
+		case typ := <-ch:
+			if typ == corepb.Inventory_BLOCK {
+				seenBlock = true
+			}
+		case <-deadline:
+			t.Fatal("expected BLOCK inventory even with saturated TX queue")
+		}
+	}
+
+	// Now overflowTx can be enqueued cleanly after flush drained toSpreadTxs.
+	bs.BroadcastTx(overflowTx)
+	bs.mu.Lock()
+	_, nowSeen := bs.seenA[overflowTx.Hash()]
+	bs.mu.Unlock()
+	if !nowSeen {
+		t.Fatal("expected overflow TX to be accepted once TX queue drained")
+	}
+	// Double Stop() is safe and joins all background workers.
+	bs.Stop()
+	bs.Stop()
+}

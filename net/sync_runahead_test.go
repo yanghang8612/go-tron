@@ -360,6 +360,7 @@ func TestRequestedHashesPrunedBelowMinFetchNumOnInventory(t *testing.T) {
 	ss.mu.Lock()
 	ss.initSessionLocked(time.Now())
 	ps, _ := ss.addPeerStateLocked(peer)
+	ps.chainRequested = true
 	for _, bid := range []types.BlockID{bidOld, bidEdgeOut, bidEdgeIn, bidIn} {
 		markPendingLocked(ss, ps, bid)
 	}
@@ -406,6 +407,7 @@ func TestRequestedHashesKeptWhileWindowUnestablished(t *testing.T) {
 	ss.mu.Lock()
 	ss.initSessionLocked(time.Now())
 	ps, _ := ss.addPeerStateLocked(peer)
+	ps.chainRequested = true
 	markPendingLocked(ss, ps, bid)
 	ss.mu.Unlock()
 
@@ -444,6 +446,7 @@ func TestGrantedFetchRecordsPrunableHashNums(t *testing.T) {
 	ps.lastInventoryNum = edge.Num
 	ps.fetchList = []types.BlockID{edge}
 	out := ss.fillFetchSlotsLocked(time.Now())
+	ps.chainRequested = true
 	ss.mu.Unlock()
 	if len(out) != 1 || len(out[0].blocks) != 1 {
 		t.Fatalf("setup: expected the edge bid granted, got %+v", out)

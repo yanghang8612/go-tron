@@ -1063,3 +1063,50 @@ func TestBlockStallEvictsStaleNonTrustedPeers(t *testing.T) {
 		}
 	}
 }
+
+func TestHandlerRaceSafetyGraceWindowAndSyncTipGuard(t *testing.T) {
+	bc := makeTestChain(t)
+	h := NewTronHandler(bc, nil, nil)
+	h.StartStatusCheck()
+	defer h.Stop()
+
+	c1, c2 := stdnet.Pipe()
+	defer c2.Close()
+	peer := p2p.NewPeer(c1, "grace:1", false, h)
+	h.OnPeerConnected(peer)
+	peer.Start()
+	defer peer.Stop()
+
+	// Transition peer to handshaked.
+	h.mu.Lock()
+	ps := h.peers[peer.ID()]
+	ps.connState = peerStateHandshaked
+	h.mu.Unlock()
+
+	// Late in-flight sync block recorded in recentSyncBlocks must be ignored without BAD_PROTOCOL.
+	blk := stubBlock(5, tcommon.Hash{0xaa})
+	h.recordRecentSyncBlocks(peer, []tcommon.Hash{blk.Hash()})
+	rawBlk, err := proto.Marshal(blk.Proto())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.handleBlock(peer, rawBlk)
+	if cause := peer.DisconnectCause(); cause != "" {
+		t.Fatalf("unexpected disconnect on late sync block in grace window: %q", cause)
+	}
+
+	// recordRemoteSyncTip prevents premature SYNC_BLOCK_CHAIN when localHead < lastRemoteSyncTip.
+	h.recordRemoteSyncTip(peer, 100)
+	if h.canSendFreshSyncChain(peer, 50) {
+		t.Fatal("expected canSendFreshSyncChain=false when localHead < lastRemoteSyncTip")
+	}
+	if !h.canSendFreshSyncChain(peer, 100) {
+		t.Fatal("expected canSendFreshSyncChain=true when localHead >= lastRemoteSyncTip")
+	}
+
+	// Concurrent Stop/disconnectPeer must not panic or race.
+	h.disconnectPeer(peer, corepb.ReasonCode_TIME_OUT)
+	h.disconnectPeer(peer, corepb.ReasonCode_BAD_PROTOCOL)
+	h.Stop()
+	h.Stop()
+}

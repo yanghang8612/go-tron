@@ -12,17 +12,21 @@ import (
 // MaxSyncChainIDs is the maximum locator length accepted by java-tron.
 const MaxSyncChainIDs = 30
 
-// BuildChainSummary creates an exponentially-spaced list of block IDs
-// from `chain`, used in SYNC_BLOCK_CHAIN messages. The result is in
-// ascending order (oldest first, newest last) — matching java-tron's
-// `SyncService.getBlockChainSummary` convention. java-tron's
-// `SyncBlockChainMsgHandler.check` enforces
-// `summary[last].num >= peer.lastSyncBlockId.num`, so the summary must
-// end at our current head; sending it head-first triggers BAD_MESSAGE
-// after the first inventory exchange.
+// BuildChainSummary creates an exponentially-spaced list of block IDs from
+// `chain` anchored down to genesis (0), used in SYNC_BLOCK_CHAIN messages.
 func BuildChainSummary(chain *core.BlockChain) []types.BlockID {
+	return BuildChainSummaryFrom(chain, 0)
+}
+
+// BuildChainSummaryFrom creates an exponentially-spaced list of block IDs from
+// `chain` down to `low` (clamped to [0, headNum]), matching java-tron's
+// `SyncService.getBlockChainSummary` anchored at `solidBlockNum`.
+func BuildChainSummaryFrom(chain *core.BlockChain, low uint64) []types.BlockID {
 	head := chain.CurrentBlock()
 	headNum := head.Number()
+	if low > headNum {
+		low = headNum
+	}
 
 	summary := make([]types.BlockID, 0, MaxSyncChainIDs)
 	step := uint64(1)
@@ -32,13 +36,11 @@ func BuildChainSummary(chain *core.BlockChain) []types.BlockID {
 		if bid, ok := chain.BlockIDByNumber(num); ok {
 			summary = append(summary, bid)
 		}
-		if num == 0 {
+		if num <= low {
 			break
 		}
-		if num < step || len(summary) == MaxSyncChainIDs-1 {
-			// Keep the genesis entry within the protocol limit even after
-			// the chain has grown beyond the normal logarithmic window.
-			num = 0
+		if num-low <= step || len(summary) == MaxSyncChainIDs-1 {
+			num = low
 		} else {
 			num -= step
 		}

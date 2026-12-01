@@ -1324,8 +1324,8 @@ func (s SessionProgress) EstimatedRemaining() int64 {
 	return remain
 }
 
-// ShouldFinish reports whether every peer queue is drained and the target head
-// has been reached.
+// ShouldFinish reports whether every peer queue is drained and either all joined
+// peers finished cleanly or the target head has been reached.
 func (s SessionProgress) ShouldFinish() bool {
 	if !s.Syncing || s.Paused {
 		return false
@@ -1341,13 +1341,16 @@ func (s SessionProgress) ShouldFinish() bool {
 			return false
 		}
 	}
+	if len(s.Peers) > 0 {
+		return true
+	}
 	return s.TargetHead == 0 || s.CurrentHead >= s.TargetHead
 }
 
 // ShouldRestartForStalledRetries reports whether no peer has useful in-flight
 // work but retry candidates remain, so the service should restart the session.
 func (s SessionProgress) ShouldRestartForStalledRetries() bool {
-	if !s.Syncing || s.Paused || s.RetryListLen == 0 || s.BlockBufferLen != 0 {
+	if !s.Syncing || s.Paused || s.RetryListLen == 0 {
 		return false
 	}
 	for _, peer := range s.Peers {
