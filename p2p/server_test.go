@@ -1121,3 +1121,80 @@ func TestServerMinActiveConnectionsReservesOutboundSlots(t *testing.T) {
 		t.Fatalf("srv PeerCount = %d, want 4", srv.PeerCount())
 	}
 }
+
+func TestServerRandomEvictionAtCapacity(t *testing.T) {
+	srv := NewServer(ServerConfig{
+		ListenAddr:               "127.0.0.1:0",
+		MaxPeers:                 2,
+		MaxConnectionsWithSameIP: 10,
+		DisconnectionPolicy:      true,
+		NetworkID:                1,
+		ExternalIP:               "127.0.0.1",
+	}, &testHandler{})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	// 1 outbound peer (never evicted) and 1 non-trusted inbound peer (eviction target).
+	cOut1, cOut2 := net.Pipe()
+	defer cOut2.Close()
+	pOut := NewPeer(cOut1, "198.51.100.10:18888", false, srv)
+	pOut.Start()
+	defer pOut.Stop()
+
+	cIn1, cIn2 := net.Pipe()
+	defer cIn2.Close()
+	pIn := NewPeer(cIn1, "198.51.100.20:30001", true, srv)
+	pIn.Start()
+	defer pIn.Stop()
+
+	srv.mu.Lock()
+	srv.peers[pOut.ID()] = pOut
+	srv.peers[pIn.ID()] = pIn
+	srv.mu.Unlock()
+
+	evictRes := make(chan bool, 1)
+	go func() {
+		evictRes <- srv.evictRandomPeer()
+	}()
+
+	_ = cIn2.SetReadDeadline(time.Now().Add(time.Second))
+	for {
+		body, err := ReadFrameBody(cIn2)
+		if err != nil {
+			t.Fatalf("expected RANDOM_ELIMINATION disconnect on inbound peer: %v", err)
+		}
+		code, payload, err := UnwrapPostHandshake(body)
+		if err != nil {
+			t.Fatalf("unwrap frame: %v", err)
+		}
+		if code == MsgLibp2pDisconnect {
+			dm, err := ParseDisconnect(payload)
+			if err != nil {
+				t.Fatalf("parse disconnect: %v", err)
+			}
+			if dm.Reason.String() != "RANDOM_ELIMINATION" {
+				t.Fatalf("disconnect reason = %v, want RANDOM_ELIMINATION", dm.Reason)
+			}
+			break
+		}
+	}
+	if !<-evictRes {
+		t.Fatal("expected evictRandomPeer to return true at capacity")
+	}
+
+	// Outbound peer must remain unaffected.
+	if srv.PeerCount() > 1 {
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) && srv.PeerCount() > 1 {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	srv.mu.RLock()
+	_, outStillPresent := srv.peers[pOut.ID()]
+	srv.mu.RUnlock()
+	if !outStillPresent {
+		t.Fatal("outbound peer should not have been evicted")
+	}
+}

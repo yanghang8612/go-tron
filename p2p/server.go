@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	randv2 "math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
@@ -24,6 +25,8 @@ const (
 	defaultMaxConnectionsWithSameIP = 2
 	// maintainInterval is how often we check whether seed nodes need reconnection.
 	maintainInterval = 10 * time.Second
+	// defaultDisconnectCheckInterval matches libp2p ConnPoolService random disconnect period (30s).
+	defaultDisconnectCheckInterval = 30 * time.Second
 	// defaultDialTimeout bounds the TCP-connect half of an outbound attempt.
 	// The libp2p handshake has its own 10-second deadline after connect.
 	defaultDialTimeout = 10 * time.Second
@@ -104,9 +107,12 @@ type ServerConfig struct {
 	PassiveNodes         []string  // trusted inbound peers/IPs (like java-tron node.passive)
 	TrustIPs             []string  // trusted IPs bypassing ban, per-IP limits, and outbound reserve
 	BootstrapNodes       []string  // built-in fallback peers fed into Discovery.AddBootstrap (e.g. params.MainnetBootstrapNodes)
-	Discovery            Discovery // optional; nil = no discovery
-	MinActiveConnections int       // reserved outbound slots out of MaxPeers (0 = no reservation)
-	InboundBanDuration   time.Duration // cooldown for disconnected non-trust inbound IPs (0 = disabled)
+	Discovery               Discovery     // optional; nil = no discovery
+	MinActiveConnections    int           // reserved outbound slots out of MaxPeers (0 = no reservation)
+	InboundBanDuration      time.Duration // cooldown for disconnected non-trust inbound IPs (0 = disabled)
+	DisconnectionPolicy     bool          // periodically evict 1 random non-trust inbound peer at capacity
+	DisconnectCheckInterval time.Duration // interval for DisconnectionPolicy (0 = 30s default)
+	NodeDetectEnable        bool          // enables background 0xFC STATUS detector over discovered candidates
 	// PeerCachePath stores recently successful outbound endpoints, one per line.
 	// Empty disables persistence. Cached peers are attempted immediately after a
 	// restart, before UDP discovery has to rebuild its in-memory routing table.
@@ -155,6 +161,7 @@ type Server struct {
 	rejectedPeers map[string]time.Time
 	bannedNodes   map[string]time.Time
 	trustedHosts  map[string]struct{}
+	detector      *NodeDetector
 }
 
 // NewServer creates a new P2P server.
@@ -203,7 +210,7 @@ func NewServer(config ServerConfig, handler Handler) *Server {
 		}
 	}
 
-	return &Server{
+	srv := &Server{
 		config:        config,
 		handler:       handler,
 		peers:         make(map[string]*Peer),
@@ -217,6 +224,12 @@ func NewServer(config ServerConfig, handler Handler) *Server {
 		bannedNodes:   make(map[string]time.Time),
 		trustedHosts:  trustedHosts,
 	}
+	if config.NodeDetectEnable {
+		srv.detector = NewNodeDetector(func(addr string) (*StatusProbeResult, error) {
+			return srv.ProbePeerStatus(addr, defaultStatusProbeTimeout)
+		})
+	}
+	return srv
 }
 
 // Start begins listening and dials seed nodes.
@@ -259,6 +272,11 @@ func (s *Server) Start() error {
 		s.config.Discovery.Start()
 		s.config.Discovery.AddBootstrap(s.peerCandidates())
 	}
+	if s.detector != nil {
+		s.detector.AddCandidates(s.cachedPeerSnapshot())
+		s.detector.AddCandidates(s.config.BootstrapNodes)
+		s.detector.Start()
+	}
 
 	// The discovery table is intentionally in-memory, but a deployment restart
 	// should not discard every endpoint that just completed TRON-Hello. Reconnect
@@ -291,6 +309,9 @@ func (s *Server) Stop() error {
 	// Stop discovery service if running
 	if s.config.Discovery != nil {
 		s.config.Discovery.Stop()
+	}
+	if s.detector != nil {
+		s.detector.Stop()
 	}
 	// Outbound reconnect goroutines are not owned by accept/maintainLoop.
 	// Join admitted handshakes and application callbacks before taking the peer
@@ -433,6 +454,9 @@ func (s *Server) AddPeer(addr string) error {
 // errors stay silent; other failures remain visible at debug level for peer
 // population diagnostics.
 func (s *Server) AddDiscoveredPeer(addr string) {
+	if s.detector != nil {
+		s.detector.AddCandidates([]string{addr})
+	}
 	if err := s.AddPeer(addr); err != nil &&
 		!errors.Is(err, errDialThrottled) &&
 		!errors.Is(err, errAlreadyConnected) &&
@@ -1132,6 +1156,16 @@ func (s *Server) maintainLoop() {
 	defer s.wg.Done()
 	ticker := time.NewTicker(maintainInterval)
 	defer ticker.Stop()
+	var evictCh <-chan time.Time
+	if s.config.DisconnectionPolicy {
+		interval := s.config.DisconnectCheckInterval
+		if interval <= 0 {
+			interval = defaultDisconnectCheckInterval
+		}
+		evictTicker := time.NewTicker(interval)
+		defer evictTicker.Stop()
+		evictCh = evictTicker.C
+	}
 	for {
 		select {
 		case <-s.quit:
@@ -1140,8 +1174,46 @@ func (s *Server) maintainLoop() {
 			s.maintainPeers()
 		case <-s.maintainCh:
 			s.maintainPeers()
+		case <-evictCh:
+			s.evictRandomPeer()
 		}
 	}
+}
+
+// evictRandomPeer disconnects one random non-trusted, non-seed/active inbound
+// peer when the connection pool is at or above MaxPeers. Mirrors libp2p
+// ConnPoolService.check() + DisconnectReason.RANDOM_ELIMINATION.
+func (s *Server) evictRandomPeer() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	if len(s.peers) < s.config.MaxPeers {
+		s.mu.RUnlock()
+		return false
+	}
+	var victims []*Peer
+	for id, p := range s.peers {
+		if p == nil || !p.Inbound() {
+			continue
+		}
+		host := normalizeHost(id)
+		if host == "" && p.conn != nil && p.conn.RemoteAddr() != nil {
+			host = normalizeHost(p.conn.RemoteAddr().String())
+		}
+		if s.isTrustedHost(host) || s.isActiveOrSeedNode(id) || (p.remoteListenAddr != "" && s.isActiveOrSeedNode(p.remoteListenAddr)) {
+			continue
+		}
+		victims = append(victims, p)
+	}
+	s.mu.RUnlock()
+	if len(victims) == 0 {
+		return false
+	}
+	victim := victims[randv2.IntN(len(victims))]
+	log.Info("Disconnect with peer randomly", "peer", victim.ID())
+	victim.GoodbyeAndClose(p2ppb.DisconnectReason_RANDOM_ELIMINATION)
+	return true
 }
 
 // maintainPeers dials configured peers that are not yet connected, up to the
@@ -1211,10 +1283,14 @@ func (s *Server) cachedPeerSnapshot() []string {
 // priority while preferring known-good peers over a cold public seed sweep.
 func (s *Server) peerCandidates() []string {
 	cached := s.cachedPeerSnapshot()
-	capacity := len(s.config.ActiveNodes) + len(s.config.SeedNodes) + len(cached) + len(s.config.BootstrapNodes)
+	var detected []string
+	if s.detector != nil {
+		detected = s.detector.ConnectablePeers(s.config.MaxPeers)
+	}
+	capacity := len(s.config.ActiveNodes) + len(s.config.SeedNodes) + len(cached) + len(detected) + len(s.config.BootstrapNodes)
 	out := make([]string, 0, capacity)
 	seen := make(map[string]struct{}, capacity)
-	for _, group := range [][]string{s.config.ActiveNodes, s.config.SeedNodes, cached, s.config.BootstrapNodes} {
+	for _, group := range [][]string{s.config.ActiveNodes, s.config.SeedNodes, cached, detected, s.config.BootstrapNodes} {
 		for _, addr := range group {
 			if _, ok := seen[addr]; ok {
 				continue
