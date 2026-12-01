@@ -1,6 +1,7 @@
 package snapshots
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -190,6 +191,35 @@ func TestRetiredPruneLifecycleNoManifestNoop(t *testing.T) {
 	}
 	if result != nil {
 		t.Fatalf("OnePass result = %+v, want nil without manifest", result)
+	}
+}
+
+func TestInspectRetiredSegmentFilesPassesIndexedManifestToVerifyActive(t *testing.T) {
+	dir := t.TempDir()
+	activeRefs := writeCompactionStateDomainChangeSegment(t, dir, 10, 10, binaryStateDomainChange(10, 10, 1, "active"))
+	retiredRefs := writeCompactionStateDomainChangeSegment(t, dir, 1, 1, binaryStateDomainChange(1, 1, 1, "retired"))
+	manifest := NewManifest(10, 10, activeRefs)
+	manifest.Retired = retiredRefs
+	if err := PublishManifest(dir, manifest); err != nil {
+		t.Fatalf("PublishManifest: %v", err)
+	}
+
+	called := false
+	inspection, err := inspectRetiredSegmentFiles(context.Background(), dir, "indexed test", func(_ context.Context, _ string, m *Manifest) error {
+		called = true
+		if m == nil || m.lookup == nil {
+			t.Fatal("verifyActive received unindexed manifest")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("inspectRetiredSegmentFiles: %v", err)
+	}
+	if !called {
+		t.Fatal("verifyActive was not called")
+	}
+	if inspection.FilesPresent != len(retiredRefs) {
+		t.Fatalf("FilesPresent = %d, want %d", inspection.FilesPresent, len(retiredRefs))
 	}
 }
 

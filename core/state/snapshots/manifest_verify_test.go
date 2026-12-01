@@ -5,10 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
@@ -1114,5 +1117,168 @@ func TestVerifyRemoteProductionManifestEventAnchorRules(t *testing.T) {
 	}
 	if _, _, err := VerifyRemoteProductionManifest(dir, identity); err != nil {
 		t.Fatalf("anchored event-only remote manifest rejected: %v", err)
+	}
+}
+
+func TestVerifyManifestHelpersRespectContextCancellation(t *testing.T) {
+	cfg, ok := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
+	if !ok {
+		t.Fatal("missing state-domain-change domain config")
+	}
+	segPath := "history/state-domain-change-1-2.seg"
+	manifest := NewManifest(1, 2, []SegmentRef{
+		{
+			Dataset:   SegmentDatasetStateDomainChange,
+			Kind:      SegmentHistory,
+			FromTxNum: 1,
+			ToTxNum:   2,
+			Path:      segPath,
+		},
+		{
+			Dataset:   SegmentDatasetStateDomainChange,
+			Kind:      SegmentInverted,
+			FromTxNum: 1,
+			ToTxNum:   2,
+			Path:      cfg.HistoryIndexPathFor(segPath),
+		},
+		{
+			Dataset:   SegmentDatasetStateDomainChange,
+			Kind:      SegmentAccessor,
+			FromTxNum: 1,
+			ToTxNum:   2,
+			Path:      cfg.HistoryAccessorPathFor(segPath),
+		},
+		{
+			Dataset:   SegmentDatasetChainFreezer,
+			Kind:      SegmentChainFreezer,
+			FromTxNum: 1,
+			ToTxNum:   2,
+			Path:      "chain/freezer-1-2.seg",
+		},
+		{
+			Dataset:   SegmentDatasetEventLog,
+			Kind:      SegmentEventLogIndex,
+			FromTxNum: 1,
+			ToTxNum:   2,
+			Path:      "events/index-1-2.idx",
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := delegatedStateDomainHistoryPathsContext(ctx, manifest); !errors.Is(err, context.Canceled) {
+		t.Fatalf("delegatedStateDomainHistoryPathsContext err = %v, want context.Canceled", err)
+	}
+	if err := verifyManifestChainFreezerSidecarsContext(ctx, t.TempDir(), manifest); !errors.Is(err, context.Canceled) {
+		t.Fatalf("verifyManifestChainFreezerSidecarsContext err = %v, want context.Canceled", err)
+	}
+	if err := verifyManifestEventLogSidecarsContext(ctx, t.TempDir(), manifest); !errors.Is(err, context.Canceled) {
+		t.Fatalf("verifyManifestEventLogSidecarsContext err = %v, want context.Canceled", err)
+	}
+	if _, err := VerifyLoadedManifestFiles(t.TempDir(), manifest, VerifyManifestOptions{Context: ctx}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("VerifyLoadedManifestFiles err = %v, want context.Canceled", err)
+	}
+}
+
+func TestIndexedManifestCompanionLookupsMatchUnindexedAtScale(t *testing.T) {
+	cfg, ok := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
+	if !ok {
+		t.Fatal("missing state-domain-change domain config")
+	}
+	const triples = 2000
+	refs := make([]SegmentRef, 0, triples*3+3)
+	for i := 0; i < triples; i++ {
+		from := uint64(i*10 + 1)
+		to := from + 9
+		segPath := fmt.Sprintf("history/state-domain-change-%d-%d.seg", from, to)
+		refs = append(refs,
+			SegmentRef{
+				Dataset:   SegmentDatasetStateDomainChange,
+				Kind:      SegmentHistory,
+				FromTxNum: from,
+				ToTxNum:   to,
+				Path:      segPath,
+			},
+			SegmentRef{
+				Dataset:   SegmentDatasetStateDomainChange,
+				Kind:      SegmentInverted,
+				FromTxNum: from,
+				ToTxNum:   to,
+				Path:      cfg.HistoryIndexPathFor(segPath),
+			},
+			SegmentRef{
+				Dataset:   SegmentDatasetStateDomainChange,
+				Kind:      SegmentAccessor,
+				FromTxNum: from,
+				ToTxNum:   to,
+				Path:      cfg.HistoryAccessorPathFor(segPath),
+			},
+		)
+	}
+	latestPath := "latest/system-dp.seg"
+	latestRef := SegmentRef{
+		Dataset:   SegmentDatasetKVLatest,
+		Domain:    kvdomains.SystemDynamicProperty,
+		Kind:      SegmentLatest,
+		FromTxNum: 1,
+		ToTxNum:   20000,
+		Path:      latestPath,
+	}
+	latestAcc := SegmentRef{
+		Dataset:   SegmentDatasetKVLatest,
+		Domain:    kvdomains.SystemDynamicProperty,
+		Kind:      SegmentAccessor,
+		FromTxNum: 1,
+		ToTxNum:   20000,
+		Path:      latestBinaryAccessorPath(latestPath),
+	}
+	latestBTree := SegmentRef{
+		Dataset:   SegmentDatasetKVLatest,
+		Domain:    kvdomains.SystemDynamicProperty,
+		Kind:      SegmentBTree,
+		FromTxNum: 1,
+		ToTxNum:   20000,
+		Path:      latestBinaryBTreePath(latestPath),
+	}
+	refs = append(refs, latestRef, latestAcc, latestBTree)
+
+	unindexed := NewManifest(1, 20000, refs)
+	indexed := manifestLookupView(unindexed)
+	if indexed.lookup == nil {
+		t.Fatal("manifestLookupView returned unindexed manifest")
+	}
+	if unindexed.lookup != nil {
+		t.Fatal("manifestLookupView mutated caller manifest")
+	}
+
+	start := time.Now()
+	delegated, err := delegatedStateDomainHistoryPathsContext(context.Background(), indexed)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("delegatedStateDomainHistoryPathsContext: %v", err)
+	}
+	if len(delegated) != triples*3 {
+		t.Fatalf("delegated path count = %d, want %d", len(delegated), triples*3)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("indexed delegatedStateDomainHistoryPathsContext took %s, expected fast lookup", elapsed)
+	}
+
+	gotAccUnindexed, ok := latestBinaryAccessorRef(unindexed, latestRef)
+	if !ok || gotAccUnindexed != latestAcc {
+		t.Fatalf("unindexed latestBinaryAccessorRef = (%+v, %v), want %+v", gotAccUnindexed, ok, latestAcc)
+	}
+	gotAccIndexed, ok := latestBinaryAccessorRef(indexed, latestRef)
+	if !ok || gotAccIndexed != latestAcc {
+		t.Fatalf("indexed latestBinaryAccessorRef = (%+v, %v), want %+v", gotAccIndexed, ok, latestAcc)
+	}
+	gotBTreeUnindexed, ok := latestBinaryBTreeRef(unindexed, latestRef)
+	if !ok || gotBTreeUnindexed != latestBTree {
+		t.Fatalf("unindexed latestBinaryBTreeRef = (%+v, %v), want %+v", gotBTreeUnindexed, ok, latestBTree)
+	}
+	gotBTreeIndexed, ok := latestBinaryBTreeRef(indexed, latestRef)
+	if !ok || gotBTreeIndexed != latestBTree {
+		t.Fatalf("indexed latestBinaryBTreeRef = (%+v, %v), want %+v", gotBTreeIndexed, ok, latestBTree)
 	}
 }

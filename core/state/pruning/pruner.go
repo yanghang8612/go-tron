@@ -549,6 +549,7 @@ func (p *Pruner) RecordTrustedSnapshotSegments(refs []snapshots.SegmentRef) erro
 	if err != nil {
 		return err
 	}
+	companions := snapshots.NewHistoryCompanionView(manifest)
 	active := activeTrustedSnapshotRefs(manifest.Segments, refs)
 	for _, ref := range refs {
 		if ref.NormalizedDataset() != snapshots.SegmentDatasetStateDomainChange || ref.Kind != snapshots.SegmentHistory {
@@ -557,7 +558,7 @@ func (p *Pruner) RecordTrustedSnapshotSegments(refs []snapshots.SegmentRef) erro
 		if !active.contains(ref) {
 			continue
 		}
-		key, err := snapshotHistoryVerificationKeyFor(p.cfg.SnapshotDir, manifest, ref)
+		key, err := snapshotHistoryVerificationKeyForView(p.cfg.SnapshotDir, manifest, ref, companions)
 		if err != nil {
 			return fmt.Errorf("pruning: record trusted state-domain history %q: %w", ref.Path, err)
 		}
@@ -579,10 +580,11 @@ func (p *Pruner) verifyActiveSnapshotManifest(ctx context.Context, dir string, m
 		_, err := snapshots.VerifyLoadedManifestFiles(dir, manifest, snapshots.VerifyManifestOptions{Context: ctx})
 		return err
 	}
+	companions := snapshots.NewHistoryCompanionView(manifest)
 	active := make(map[snapshotHistoryVerificationKey]struct{})
 	var activeMu sync.Mutex
 	verifyHistory := func(ctx context.Context, dir string, manifest *snapshots.Manifest, ref snapshots.SegmentRef) error {
-		key, route, err := p.coverageVerificationCache.verifyHistory(ctx, dir, manifest, ref, true, "retired active-view gate")
+		key, route, err := p.coverageVerificationCache.verifyHistoryWithView(ctx, dir, manifest, ref, companions, true, "retired active-view gate")
 		if err != nil {
 			return err
 		}

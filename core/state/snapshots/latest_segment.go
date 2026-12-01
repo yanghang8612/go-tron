@@ -1527,17 +1527,13 @@ func latestBinaryAccessorRef(manifest *Manifest, latestRef SegmentRef) (SegmentR
 		return SegmentRef{}, false
 	}
 	wantPath := latestBinaryAccessorPath(latestRef.Path)
-	for _, ref := range manifest.Segments {
-		if ref.Kind == SegmentAccessor &&
+	return findManifestRef(manifest, wantPath, func(ref SegmentRef) bool {
+		return ref.Kind == SegmentAccessor &&
 			ref.normalizedDataset() == latestRef.normalizedDataset() &&
 			ref.Domain == latestRef.Domain &&
 			ref.FromTxNum == latestRef.FromTxNum &&
-			ref.ToTxNum == latestRef.ToTxNum &&
-			ref.Path == wantPath {
-			return ref, true
-		}
-	}
-	return SegmentRef{}, false
+			ref.ToTxNum == latestRef.ToTxNum
+	})
 }
 
 func latestBinaryBTreeRef(manifest *Manifest, latestRef SegmentRef) (SegmentRef, bool) {
@@ -1545,17 +1541,13 @@ func latestBinaryBTreeRef(manifest *Manifest, latestRef SegmentRef) (SegmentRef,
 		return SegmentRef{}, false
 	}
 	wantPath := latestBinaryBTreePath(latestRef.Path)
-	for _, ref := range manifest.Segments {
-		if ref.Kind == SegmentBTree &&
+	return findManifestRef(manifest, wantPath, func(ref SegmentRef) bool {
+		return ref.Kind == SegmentBTree &&
 			ref.normalizedDataset() == latestRef.normalizedDataset() &&
 			ref.Domain == latestRef.Domain &&
 			ref.FromTxNum == latestRef.FromTxNum &&
-			ref.ToTxNum == latestRef.ToTxNum &&
-			ref.Path == wantPath {
-			return ref, true
-		}
-	}
-	return SegmentRef{}, false
+			ref.ToTxNum == latestRef.ToTxNum
+	})
 }
 
 func (m *Manager) currentManifest() (*Manifest, error) {

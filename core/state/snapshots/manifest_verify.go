@@ -401,10 +401,14 @@ func VerifyLoadedManifestFiles(dir string, manifest *Manifest, opts VerifyManife
 		}
 	}
 	report := &ManifestVerificationReport{}
+	manifest = manifestLookupView(manifest)
 	// Binary state history is checked as one authenticated triple below. Running
 	// its three registered checkers first would decode the history twice and the
 	// second pass is the only one that can prove companion coverage.
-	delegatedStateDomainPaths := delegatedStateDomainHistoryPaths(manifest)
+	delegatedStateDomainPaths, err := delegatedStateDomainHistoryPathsContext(ctx, manifest)
+	if err != nil {
+		return nil, err
+	}
 	for _, ref := range manifest.Segments {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -435,7 +439,7 @@ func VerifyLoadedManifestFiles(dir string, manifest *Manifest, opts VerifyManife
 		}
 		report.ActiveSegments++
 	}
-	if err := verifyManifestChainFreezerSidecars(dir, manifest); err != nil {
+	if err := verifyManifestChainFreezerSidecarsContext(ctx, dir, manifest); err != nil {
 		return nil, err
 	}
 	if err := verifyManifestStateDomainHistorySidecarsContext(ctx, dir, manifest, opts.StateDomainHistoryVerifier); err != nil {
@@ -444,7 +448,7 @@ func VerifyLoadedManifestFiles(dir string, manifest *Manifest, opts VerifyManife
 	if err := verifyManifestLatestBinarySidecarsContext(ctx, dir, manifest); err != nil {
 		return nil, err
 	}
-	if err := verifyManifestEventLogSidecars(dir, manifest); err != nil {
+	if err := verifyManifestEventLogSidecarsContext(ctx, dir, manifest); err != nil {
 		return nil, err
 	}
 	if opts.CheckRetired {
@@ -461,18 +465,27 @@ func VerifyLoadedManifestFiles(dir string, manifest *Manifest, opts VerifyManife
 	return report, nil
 }
 
-func verifyManifestChainFreezerSidecars(dir string, manifest *Manifest) error {
+func verifyManifestChainFreezerSidecarsContext(ctx context.Context, dir string, manifest *Manifest) error {
 	if manifest == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	freezerByRange := make(map[chainBlockSegmentRange]SegmentRef)
 	for _, ref := range manifest.Segments {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if ref.Kind != SegmentChainFreezer || ref.normalizedDataset() != SegmentDatasetChainFreezer {
 			continue
 		}
 		freezerByRange[chainBlockSegmentRange{from: ref.FromTxNum, to: ref.ToTxNum}] = ref
 	}
 	for _, ref := range manifest.Segments {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if ref.normalizedDataset() != SegmentDatasetChainFreezer {
 			continue
 		}
@@ -535,13 +548,19 @@ func verifyManifestStateDomainHistorySidecarsContext(ctx context.Context, dir st
 	return nil
 }
 
-func delegatedStateDomainHistoryPaths(manifest *Manifest) map[string]struct{} {
+func delegatedStateDomainHistoryPathsContext(ctx context.Context, manifest *Manifest) (map[string]struct{}, error) {
 	if manifest == nil {
-		return nil
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	paths := make(map[string]struct{})
 	registry := DefaultDomainRegistry()
 	for _, ref := range manifest.Segments {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		cfg, ok := registry.ConfigForRef(ref)
 		if !ok || ref.Kind != SegmentHistory || !cfg.IsHistoryBinarySegmentPath(ref.Path) {
 			continue
@@ -554,7 +573,7 @@ func delegatedStateDomainHistoryPaths(manifest *Manifest) map[string]struct{} {
 			paths[companion.Path] = struct{}{}
 		}
 	}
-	return paths
+	return paths, nil
 }
 
 func verifyManifestLatestBinarySidecars(dir string, manifest *Manifest) error {
@@ -637,12 +656,21 @@ func verifyManifestLatestBinarySidecarSet(ctx context.Context, dir string, manif
 	return nil
 }
 
-func verifyManifestEventLogSidecars(dir string, manifest *Manifest) error {
+func verifyManifestEventLogSidecarsContext(ctx context.Context, dir string, manifest *Manifest) error {
 	if manifest == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	refs := eventLogRefs(manifest)
 	for _, indexRef := range eventLogIndexRefs(manifest) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := verifyEventLogIndexSegmentAgainstEventLogs(dir, indexRef, refs); err != nil {
 			return err
 		}
