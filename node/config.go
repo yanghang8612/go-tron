@@ -32,6 +32,11 @@ type Config struct {
 	InboundBanDuration   time.Duration // cooldown for disconnected non-trust inbound IPs
 	DisconnectionPolicy  bool          // periodically evict random non-trust inbound peer at capacity
 	NodeDetectEnable     bool          // enables background 0xFC STATUS detector
+	DNSTreeURLs          []string      // EIP-1459 TRON DNS discovery trees
+	EnableIPv6           bool          // prefer IPv6 endpoints when dialing dual-stack peers
+	FastForward          bool          // enables SR Fast-Forward relay Hello checks and direct block push
+	FastForwardNodes     []string      // relay hosts for outbound SR Fast-Forward authentication
+	MaxFastForwardNum    int           // number of next scheduled SRs pushed in Fast-Forward mode (0 = 3)
 	PbftAgreeNodeCount   int           // 0 = default 19 (27*2/3+1), override for custom SR sets
 
 	// SyncImportBatch bounds local staged block import chunks. It does not
@@ -61,7 +66,7 @@ type Config struct {
 	PersistentNodeID []byte
 
 	// ExternalIP is the IPv4 address this node advertises in HelloMessage.from.
-	// If empty, "127.0.0.1" is used (acceptable for dev; production should set
-	// the actual external IP).
-	ExternalIP string
+	// If empty on public networks, auto-detection is attempted with LAN/loopback fallback.
+	ExternalIP   string
+	ExternalIPv6 string
 }

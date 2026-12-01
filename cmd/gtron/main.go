@@ -19,6 +19,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	gethmetrics "github.com/ethereum/go-ethereum/metrics"
+	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core"
@@ -118,7 +119,11 @@ var (
 	}
 	externalIPFlag = &cli.StringFlag{
 		Name:  "external.ip",
-		Usage: "IPv4 address advertised in P2P discovery and hello messages",
+		Usage: "IPv4 address advertised in P2P discovery and hello messages (auto-detected on public chains if unset)",
+	}
+	externalIPv6Flag = &cli.StringFlag{
+		Name:  "external.ipv6",
+		Usage: "IPv6 address advertised in P2P discovery and hello messages",
 	}
 	httpPortFlag = &cli.IntFlag{
 		Name:  "http.port",
@@ -202,6 +207,27 @@ var (
 	p2pNodeDetectFlag = &cli.BoolFlag{
 		Name:  "p2p.node-detect",
 		Usage: "Enable background libp2p STATUS (0xFC) probing of discovered candidate peers",
+	}
+	p2pEnableIPv6Flag = &cli.BoolFlag{
+		Name:  "p2p.enable-ipv6",
+		Usage: "Enable IPv6 external IP probing and dual-stack peer address preference",
+	}
+	p2pDNSTreeFlag = &cli.StringSliceFlag{
+		Name:  "p2p.dns-tree",
+		Usage: "EIP-1459 TRON DNS tree URL (tree://<base32-pubkey>@<domain>), overrides built-in network trees",
+	}
+	p2pFastForwardFlag = &cli.BoolFlag{
+		Name:  "p2p.fast-forward",
+		Usage: "Enable SR Fast-Forward relay Hello authentication and direct block push",
+	}
+	p2pFastForwardNodesFlag = &cli.StringSliceFlag{
+		Name:  "p2p.fast-forward-nodes",
+		Usage: "Fast-Forward relay host:port entries for outbound witness Hello authentication",
+	}
+	p2pMaxFastForwardNumFlag = &cli.IntFlag{
+		Name:  "p2p.max-fast-forward-num",
+		Usage: "Number of next scheduled witnesses to push directly in Fast-Forward mode",
+		Value: 3,
 	}
 	pbftAgreeNodeCountFlag = &cli.IntFlag{
 		Name:  "pbft.agree-node-count",
@@ -474,6 +500,7 @@ var app = &cli.App{
 		p2pPortFlag,
 		discoverPortFlag,
 		externalIPFlag,
+		externalIPv6Flag,
 		httpPortFlag,
 		jsonrpcPortFlag,
 		grpcPortFlag,
@@ -500,6 +527,11 @@ var app = &cli.App{
 		p2pInboundBanFlag,
 		p2pRandomEvictFlag,
 		p2pNodeDetectFlag,
+		p2pEnableIPv6Flag,
+		p2pDNSTreeFlag,
+		p2pFastForwardFlag,
+		p2pFastForwardNodesFlag,
+		p2pMaxFastForwardNumFlag,
 		pbftAgreeNodeCountFlag,
 		verbosityFlag,
 		logFormatFlag,
@@ -1130,11 +1162,31 @@ func gtron(ctx *cli.Context) error {
 	networkID := resolveNetworkID(genesis)
 
 	externalIP := cfg.ExternalIP
+	externalIPv6 := cfg.ExternalIPv6
+	isCustomOrDev := ctx.String("genesis") != "" || ctx.Bool("dev")
 	if externalIP == "" {
-		externalIP = "127.0.0.1"
-		log.Warn("P2P external IP not configured; advertising loopback",
-			"advertised", externalIP,
-			"hint", "set --external.ip to a publicly reachable address for inbound peers")
+		if !isCustomOrDev {
+			probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if detected := p2p.DetectExternalIPv4(probeCtx); detected != "" {
+				externalIP = detected
+				log.Info("Auto-detected P2P external IPv4", "ip", externalIP)
+			}
+			cancel()
+		}
+		if externalIP == "" {
+			externalIP = "127.0.0.1"
+			log.Warn("P2P external IP not configured; advertising loopback",
+				"advertised", externalIP,
+				"hint", "set --external.ip to a publicly reachable address for inbound peers")
+		}
+	}
+	if cfg.EnableIPv6 && externalIPv6 == "" && !isCustomOrDev {
+		probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if detected := p2p.DetectExternalIPv6(probeCtx); detected != "" {
+			externalIPv6 = detected
+			log.Info("Auto-detected P2P external IPv6", "ip", externalIPv6)
+		}
+		cancel()
 	}
 
 	// Construct Kademlia discovery service. The UDP port mirrors the TCP P2P
@@ -1154,20 +1206,28 @@ func gtron(ctx *cli.Context) error {
 	if externalIP != "" {
 		discSvc.SetExternalIP(externalIP)
 	}
+	if externalIPv6 != "" {
+		discSvc.SetExternalIPv6(externalIPv6)
+	}
 	discSvc.SetTablePath(filepath.Join(cfg.DataDir, "p2p-discover-nodes.json"))
 
-	// Built-in bootstrap nodes are fed into the discovery routing table so the
-	// node can find peers even when no --seednode is set or all of them are
-	// rate-limited. Skipped for private chains (--genesis / --dev) where the
-	// public bootstrap lists don't apply.
+	// Built-in bootstrap nodes and DNS discovery trees are fed into discovery /
+	// P2P servers so the node can find peers even when no --seednode is set or
+	// all of them are rate-limited. Skipped for private chains (--genesis / --dev).
 	var bootstrapNodes []string
+	var dnsTreeURLs []string
 	switch {
-	case ctx.String("genesis") != "" || ctx.Bool("dev"):
+	case isCustomOrDev:
 		// private/dev chain — leave empty
 	case ctx.Bool("testnet"):
 		bootstrapNodes = params.NileBootstrapNodes
+		dnsTreeURLs = params.NileDNSTreeURLs
 	default:
 		bootstrapNodes = params.MainnetBootstrapNodes
+		dnsTreeURLs = params.MainnetDNSTreeURLs
+	}
+	if len(cfg.DNSTreeURLs) > 0 {
+		dnsTreeURLs = cfg.DNSTreeURLs
 	}
 
 	p2pServer := p2p.NewServer(p2p.ServerConfig{
@@ -1181,12 +1241,15 @@ func gtron(ctx *cli.Context) error {
 		InboundBanDuration:   cfg.InboundBanDuration,
 		DisconnectionPolicy:  cfg.DisconnectionPolicy,
 		NodeDetectEnable:     cfg.NodeDetectEnable,
+		DNSTreeURLs:          dnsTreeURLs,
+		EnableIPv6:           cfg.EnableIPv6,
 		BootstrapNodes:       bootstrapNodes,
 		Discovery:            discSvc,
 		PeerCachePath:        filepath.Join(cfg.DataDir, "p2p-peers"),
 		NodeID:               nodeID,
 		NetworkID:            networkID,
 		ExternalIP:           externalIP,
+		ExternalIPv6:         externalIPv6,
 		Port:                 int32(cfg.P2PPort),
 	}, handler)
 	// onNewPeer fires on every pong, including from already-connected peers.
@@ -1194,6 +1257,32 @@ func gtron(ctx *cli.Context) error {
 	// at debug level so low-peer incidents are diagnosable.
 	discSvc.SetOnNewPeer(p2pServer.AddDiscoveredPeer)
 	handler.SetServer(p2pServer)
+
+	var witnessKey *ecdsa.PrivateKey
+	var witnessAddr tcommon.Address
+	if ctx.Bool("witness") {
+		if devWitnessKey != nil {
+			witnessKey = devWitnessKey
+		} else {
+			witnessKey, err = parseWitnessKey(ctx)
+			if err != nil {
+				closeStores()
+				return fmt.Errorf("witness key: %w", err)
+			}
+		}
+		witnessAddr = crypto.PubkeyToAddress(&witnessKey.PublicKey)
+	}
+	var relayService *tnet.RelayService
+	if cfg.FastForward || len(cfg.FastForwardNodes) > 0 {
+		relayService = tnet.NewRelayService(bc, handler, tnet.RelayConfig{
+			FastForward:       cfg.FastForward,
+			FastForwardNodes:  cfg.FastForwardNodes,
+			MaxFastForwardNum: cfg.MaxFastForwardNum,
+			WitnessKey:        witnessKey,
+			WitnessAddress:    witnessAddr,
+		})
+		handler.SetRelayService(relayService)
+	}
 	handler.StartKeepAlive()
 	syncService.Start()
 	broadcaster.Start()
@@ -1298,6 +1387,11 @@ func gtron(ctx *cli.Context) error {
 			PendingTransactions: pool.Count,
 			Syncing:             syncService.IsSyncing,
 			SyncRemainingBlocks: syncService.SyncRemainingBlocks,
+			P2PTraffic: func() (int64, int64, int64, int64, int64, int64, int64, int64) {
+				tcp, udp := p2p.TrafficStatsSnapshot()
+				return tcp.InBytes, tcp.OutBytes, tcp.InPackets, tcp.OutPackets,
+					udp.InBytes, udp.OutBytes, udp.InPackets, udp.OutPackets
+			},
 		}))
 		chainMetrics := metricsapi.NewChainMetrics()
 		bc.AddBlockHook(chainMetrics.ObserveBlock)
@@ -1657,18 +1751,11 @@ func gtron(ctx *cli.Context) error {
 	// A node can join a dev chain with --dev --witness.key (for genesis) without
 	// producing blocks by omitting --witness.
 	if ctx.Bool("witness") {
-		var key *ecdsa.PrivateKey
-		if devWitnessKey != nil {
-			key = devWitnessKey
-		} else {
-			var err error
-			key, err = parseWitnessKey(ctx)
-			if err != nil {
-				closeStores()
-				return fmt.Errorf("witness key: %w", err)
-			}
+		key := witnessKey
+		if key == nil {
+			closeStores()
+			return fmt.Errorf("witness key: not configured")
 		}
-		witnessAddr := crypto.PubkeyToAddress(&key.PublicKey)
 		// Verify witness is in active list
 		activeWitnesses := bc.ActiveWitnesses()
 		found := false
@@ -1688,6 +1775,9 @@ func gtron(ctx *cli.Context) error {
 		}
 		prod := producer.New(bc, pool, engine, key)
 		prod.BlockCallback = func(block *types.Block) {
+			if relayService != nil {
+				relayService.BroadcastBlock(block)
+			}
 			broadcaster.BroadcastBlock(block)
 		}
 		stack.RegisterLifecycle(prod)
