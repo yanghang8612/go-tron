@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/rand"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -145,5 +147,37 @@ func TestTableRemoveByAddrUnknown(t *testing.T) {
 	}
 	if table.Len() != 1 {
 		t.Fatalf("expected 1 node still present, got %d", table.Len())
+	}
+}
+
+func TestTableSaveAndLoadRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "nodes.json")
+
+	localID := randID()
+	table := NewTable(localID)
+	if count, err := table.Load(path); err != nil || count != 0 {
+		t.Fatalf("Load(missing) = (%d, %v), want (0, nil)", count, err)
+	}
+
+	n4 := &Node{ID: randID(), IP: net.IPv4(198, 51, 100, 10), Port: 18888}
+	n6 := &Node{ID: randID(), IP: net.ParseIP("2001:db8::1"), Port: 18889}
+	table.Add(n4)
+	table.Add(n6)
+
+	if err := table.Save(path); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("saved file missing: %v", err)
+	}
+
+	reloaded := NewTable(localID)
+	count, err := reloaded.Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if count != 2 || reloaded.Len() != 2 {
+		t.Fatalf("Load returned (%d, len=%d), want (2, 2)", count, reloaded.Len())
 	}
 }

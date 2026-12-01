@@ -89,10 +89,19 @@ func (c *Conn) SendFindNode(target *net.UDPAddr, localEP *discoverpb.Endpoint, t
 
 // SendNeighbours replies with a list of neighbour endpoints.
 func (c *Conn) SendNeighbours(target *net.UDPAddr, localEP *discoverpb.Endpoint, neighbours []*discoverpb.Endpoint) error {
+	return c.SendNeighboursWithTimestamp(target, localEP, neighbours, 0)
+}
+
+// SendNeighboursWithTimestamp replies with a list of neighbour endpoints,
+// echoing the caller's FindNeighbours timestamp when > 0.
+func (c *Conn) SendNeighboursWithTimestamp(target *net.UDPAddr, localEP *discoverpb.Endpoint, neighbours []*discoverpb.Endpoint, timestamp int64) error {
+	if timestamp <= 0 {
+		timestamp = time.Now().UnixMilli()
+	}
 	msg := &discoverpb.Neighbours{
 		From:       localEP,
 		Neighbours: neighbours,
-		Timestamp:  time.Now().UnixMilli(),
+		Timestamp:  timestamp,
 	}
 	return c.send(target, MsgNeighbours, msg)
 }
