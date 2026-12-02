@@ -362,8 +362,17 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 	// its own lease instead of overlapping a freezer job that won that window.
 	var release func()
 	var admitted bool
+	idleThroughputCooldown := time.Duration(0)
 	if busy {
 		release, admitted = r.cfg.HeavyWorkGate.TryAcquireWithCooldown(3 * time.Second)
+	} else if r.throughputCatchup() && r.cfg.CatchupHeavyWorkCooldown > 0 && r.historyLoadPermitsMerge() {
+		idleThroughputCooldown = r.cfg.CatchupHeavyWorkCooldown
+		release, admitted = r.cfg.HeavyWorkGate.TryAcquireWithReleaseCooldown(func(_ time.Duration, defaultCooldown time.Duration) time.Duration {
+			if defaultCooldown == 0 {
+				return 0
+			}
+			return min(defaultCooldown, idleThroughputCooldown)
+		})
 	} else {
 		release, admitted = r.cfg.HeavyWorkGate.TryAcquire()
 	}
@@ -388,9 +397,11 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 		}
 		return HistoryCompactionResult{Deferred: true, DeferReason: "heavy-work-gate", RetryAfter: retry, RetryDeadline: deadline}, nil
 	}
-	defer release()
 	started := time.Now()
 	defer func() {
+		// Release the heavy-work lease before recording recovery/retry
+		// deadlines so CooldownRemaining reflects the newly installed pause.
+		release()
 		if busy && (total.Merged || total.RoutingBuilt || total.EventLogsCompacted || err != nil || total.Deferred) {
 			total.Recovery = historyCompactionRecovery(time.Since(started), err != nil)
 			if err == nil && !total.Merged && !total.RoutingBuilt && !total.EventLogsCompacted && total.DeferReason != "import-load" {
@@ -402,6 +413,22 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 			r.compactionBudget.notBefore = historyRecoveryDeadline(time.Now(), total.Recovery)
 			total.RetryAfter = total.Recovery
 			total.RetryDeadline = r.compactionBudget.notBefore
+		} else if !busy && err == nil && (total.Merged || total.RoutingBuilt || total.EventLogsCompacted) &&
+			r.throughputCatchup() && r.cfg.CatchupHeavyWorkCooldown > 0 {
+			// In idle drain with MaxCompactionPasses=1 (or after one bounded
+			// event-log/routing turn), schedule the next bounded compaction
+			// pass after the gate cooldown instead of sleeping for the full
+			// one-minute maintenance interval.
+			retry := r.cfg.HeavyWorkGate.CooldownRemaining()
+			if retry <= 0 {
+				retry = idleThroughputCooldown
+			}
+			if retry <= 0 {
+				retry = r.cfg.CatchupHeavyWorkCooldown
+			}
+			deadline := historyRecoveryDeadline(time.Now(), retry)
+			total.RetryAfter = retry
+			total.RetryDeadline = deadline
 		}
 	}()
 	// Fair-share turn: give cold event-log compaction a periodic slot even while

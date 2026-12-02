@@ -1620,7 +1620,9 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	if (result.HistoryAccelerated || result.HistoryForcedBusy) && r.cfg.CatchupHeavyWorkCooldown > 0 {
+	catchupBacklog := result.HistoryAccelerated || result.HistoryForcedBusy ||
+		pressured || (r.cfg.CatchupUnthrottledLagBlocks > 0 && readyBlocks > r.cfg.CatchupUnthrottledLagBlocks)
+	if catchupBacklog && r.cfg.CatchupHeavyWorkCooldown > 0 {
 		cooldown := r.historyLeaseCooldown()
 		if result.HistoryModerateL0 {
 			cooldown = r.cfg.CatchupHeavyWorkCooldown

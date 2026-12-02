@@ -190,3 +190,60 @@ func TestCheckMetadataHistoryRoutingIndexedFastPath(t *testing.T) {
 		t.Fatal("indexed checkMetadataHistoryRoutingContext accepted tampered page")
 	}
 }
+
+func TestVerifyActiveHistoryRoutingMetadataPartialCoverageScopesToOverlapping(t *testing.T) {
+	dir, base, _ := routingFixture(t)
+	// Build a real metadata routing page covering the fixture's history segments.
+	activePage, built, err := BuildMetadataHistoryRoutingContext(context.Background(), dir, base, 64)
+	if err != nil || !built {
+		t.Fatalf("BuildMetadataHistoryRoutingContext: built=%v err=%v", built, err)
+	}
+	// Simulate a retired metadata page that spanned beyond activePage (so
+	// uncovered neighbors fell back to canonical history and TxRangesCoverAll
+	// is false), plus an unrelated active metadata page whose file does NOT
+	// exist on disk. Scoped verification must authenticate activePage without
+	// scanning unrelated pages.
+	retiredPage := SegmentRef{
+		Dataset:   SegmentDatasetStateDomainChange,
+		Kind:      SegmentMetadataHistoryRouting,
+		FromTxNum: activePage.FromTxNum,
+		ToTxNum:   activePage.ToTxNum + 100,
+		Rows:      activePage.Rows + 1,
+		Size:      activePage.Size,
+		Checksum:  activePage.Checksum,
+		Path:      "history/metadata-routing-retired-wider.route",
+	}
+	unrelatedMissing := SegmentRef{
+		Dataset:   SegmentDatasetStateDomainChange,
+		Kind:      SegmentMetadataHistoryRouting,
+		FromTxNum: activePage.ToTxNum + 1000,
+		ToTxNum:   activePage.ToTxNum + 2000,
+		Rows:      1,
+		Size:      64,
+		Checksum:  activePage.Checksum,
+		Path:      "history/metadata-routing-unrelated-missing.route",
+	}
+	manifest := NewManifest(base.VisibleTxStart, activePage.ToTxNum+2000, append(append([]SegmentRef(nil), base.Segments...), activePage, unrelatedMissing))
+	manifest.Retired = []SegmentRef{retiredPage}
+	if TxRangesCoverAll([]SegmentRef{retiredPage}, []SegmentRef{activePage, unrelatedMissing}) {
+		t.Fatal("fixture expected partial metadata coverage (TxRangesCoverAll == false)")
+	}
+
+	if err := VerifyActiveHistoryRoutingForRetiredContext(context.Background(), dir, manifest, []SegmentRef{retiredPage}); err != nil {
+		t.Fatalf("VerifyActiveHistoryRoutingForRetiredContext partial coverage: %v", err)
+	}
+
+	// Tampering with the overlapping active replacement must still be caught.
+	activePath := filepath.Join(dir, activePage.Path)
+	raw, err := os.ReadFile(activePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[len(raw)-1] ^= 0xff
+	if err := os.WriteFile(activePath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyActiveHistoryRoutingForRetiredContext(context.Background(), dir, manifest, []SegmentRef{retiredPage}); err == nil {
+		t.Fatal("VerifyActiveHistoryRoutingForRetiredContext accepted tampered overlapping metadata page")
+	}
+}
