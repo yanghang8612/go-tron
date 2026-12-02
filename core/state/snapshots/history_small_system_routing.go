@@ -106,20 +106,22 @@ func collectSmallSystemHistorySourceKeys(ctx context.Context, dir string, h, a S
 }
 
 func loadSmallSystemHistoryRouting(ctx context.Context, dir string, manifest *Manifest, window ...TxRange) (*systemHistoryRouting, error) {
-	var found *SegmentRef
-	for i := range manifest.Segments {
-		if manifest.Segments[i].Kind == SegmentSmallSystemHistoryRouting {
-			if found != nil {
-				return nil, errors.New("snapshots: multiple system history routing segments")
-			}
-			found = &manifest.Segments[i]
-		}
+	return loadSmallSystemHistoryRoutingWithCache(ctx, dir, manifest, nil, window...)
+}
+
+func loadSmallSystemHistoryRoutingWithCache(ctx context.Context, dir string, manifest *Manifest, cache *ImmutableReadCache, window ...TxRange) (*systemHistoryRouting, error) {
+	found, multiple := manifestSmallSystemRoutingRef(manifest)
+	if multiple {
+		return nil, errors.New("snapshots: multiple system history routing segments")
 	}
 	if found == nil {
 		return nil, nil
 	}
 	if len(window) != 0 && (found.ToTxNum < window[0].From || found.FromTxNum > window[0].To) {
 		return nil, nil // The index cannot skip a pair in this request's range.
+	}
+	if cache != nil {
+		return cache.loadSmallSystemRouting(ctx, dir, *found)
 	}
 	return readSmallSystemHistoryRouting(ctx, dir, *found)
 }

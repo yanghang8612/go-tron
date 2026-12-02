@@ -2914,6 +2914,10 @@ func iterateStateDomainChangeBinarySegmentByAccessorFile(dir string, ref Segment
 // hundred keys, so reopening and reparsing the same compressed block directory
 // once per key dominates the actual lookup work.
 func iterateStateDomainChangeBinarySegmentByAccessorKeysFile(ctx context.Context, dir string, ref SegmentRef, accessorRef SegmentRef, lookupKeys [][]byte, fromTxNum, toTxNum uint64, fn func([]byte, *rawdb.StateDomainChange) (bool, error)) error {
+	return iterateStateDomainChangeBinarySegmentByAccessorKeysFileWithCache(ctx, dir, nil, ref, accessorRef, lookupKeys, fromTxNum, toTxNum, fn)
+}
+
+func iterateStateDomainChangeBinarySegmentByAccessorKeysFileWithCache(ctx context.Context, dir string, cache *ImmutableReadCache, ref SegmentRef, accessorRef SegmentRef, lookupKeys [][]byte, fromTxNum, toTxNum uint64, fn func([]byte, *rawdb.StateDomainChange) (bool, error)) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2937,7 +2941,17 @@ func iterateStateDomainChangeBinarySegmentByAccessorKeysFile(ctx context.Context
 	if err := validateSegment(ref, ref.FromTxNum, ref.ToTxNum); err != nil {
 		return err
 	}
-	accessorFile, accessorHeader, accessorSize, err := openStateDomainChangeBinaryAccessorReaderContext(ctx, dir, accessorRef)
+	var (
+		accessorFile   historySegmentReader
+		accessorHeader stateDomainChangeBinaryHeader
+		accessorSize   uint64
+		err            error
+	)
+	if cache != nil {
+		accessorFile, accessorHeader, accessorSize, err = cache.acquireAccessorReader(ctx, dir, accessorRef)
+	} else {
+		accessorFile, accessorHeader, accessorSize, err = openStateDomainChangeBinaryAccessorReaderContext(ctx, dir, accessorRef)
+	}
 	if err != nil {
 		return err
 	}

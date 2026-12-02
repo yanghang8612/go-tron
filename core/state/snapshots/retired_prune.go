@@ -178,6 +178,7 @@ func PruneRetiredSegmentFilesContextWithVerifier(ctx context.Context, dir string
 				}
 				var missing bool
 				removed, err := binding.manager.WithColdGCLease(id, func() error {
+					evictImmutableReadCachesForPath(dir, file.Path)
 					if err := os.Remove(filepath.Join(dir, file.Path)); err != nil {
 						if os.IsNotExist(err) {
 							missing = true
@@ -204,6 +205,7 @@ func PruneRetiredSegmentFilesContextWithVerifier(ctx context.Context, dir string
 				continue
 			}
 		}
+		evictImmutableReadCachesForPath(dir, file.Path)
 		if err := os.Remove(filepath.Join(dir, file.Path)); err != nil {
 			if os.IsNotExist(err) {
 				result.FilesMissing++

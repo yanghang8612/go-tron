@@ -163,14 +163,13 @@ func loadSystemHistoryRouting(ctx context.Context, dir string, manifest *Manifes
 // physical object and validate every encoded row, but do not allocate the
 // million-key map for a request that only needs a handful of memberships.
 func loadSystemHistoryRoutingForKeys(ctx context.Context, dir string, manifest *Manifest, lookups [][]byte, window ...TxRange) (*systemHistoryRouting, error) {
-	var found *SegmentRef
-	for i := range manifest.Segments {
-		if manifest.Segments[i].Kind == SegmentSystemHistoryRouting {
-			if found != nil {
-				return nil, errors.New("snapshots: multiple system history routing segments")
-			}
-			found = &manifest.Segments[i]
-		}
+	return loadSystemHistoryRoutingForKeysWithCache(ctx, dir, manifest, nil, lookups, window...)
+}
+
+func loadSystemHistoryRoutingForKeysWithCache(ctx context.Context, dir string, manifest *Manifest, cache *ImmutableReadCache, lookups [][]byte, window ...TxRange) (*systemHistoryRouting, error) {
+	found, multiple := manifestSystemRoutingRef(manifest)
+	if multiple {
+		return nil, errors.New("snapshots: multiple system history routing segments")
 	}
 	if found == nil {
 		return nil, nil
@@ -184,6 +183,9 @@ func loadSystemHistoryRoutingForKeys(ctx context.Context, dir string, manifest *
 		for _, key := range lookups {
 			wanted[string(normalizedHistoryRoutingKey(key))] = true
 		}
+	}
+	if cache != nil {
+		return cache.loadSystemRoutingForKeys(ctx, dir, *found, wanted)
 	}
 	return readSystemHistoryRoutingSelected(ctx, dir, *found, wanted)
 }

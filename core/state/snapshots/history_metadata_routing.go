@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -24,6 +25,7 @@ const metadataRoutingHeaderBytes = 32
 const metadataRoutingMaxPageBytes = metadataRoutingHeaderBytes + metadataRoutingPageSources*(40+metadataRoutingBloomBytes)
 const metadataRoutingSharedCachePages = 64
 const metadataRoutingRequestCachePages = 128
+const metadataRoutingPrefetchWorkers = 16
 
 var metadataRoutingMagic = [8]byte{'G', 'T', 'M', 'E', 'T', 'R', '0', '1'}
 
@@ -202,15 +204,34 @@ func readMetadataHistoryRouting(ctx context.Context, dir string, ref SegmentRef)
 
 // A request keeps a bounded cache of authenticated pages in FIFO order so multi-key
 // batches across newHistoryCandidatePlan and FirstStateDomainChangesContext never
-// repeatedly reopen or re-parse the same routing pages.
+// repeatedly reopen or re-parse the same routing pages. When an opt-in
+// ImmutableReadCache is attached to the Manager, verified pages are served directly
+// from that bounded in-process cache without per-query openat/read/sha256.
 type metadataHistoryRoutingReader struct {
-	refs  []SegmentRef
-	pages map[string]map[[32]byte]metadataSourceFilter
-	order []string
+	manifest       *Manifest
+	rows           []uint32
+	refs           []SegmentRef
+	immutableCache *ImmutableReadCache
+	pages          map[string]map[[32]byte]metadataSourceFilter
+	order          []string
 }
 
 func newMetadataHistoryRoutingReader(manifest *Manifest) *metadataHistoryRoutingReader {
-	r := &metadataHistoryRoutingReader{}
+	return newMetadataHistoryRoutingReaderWithCache(manifest, nil)
+}
+
+func newMetadataHistoryRoutingReaderWithCache(manifest *Manifest, cache *ImmutableReadCache) *metadataHistoryRoutingReader {
+	r := &metadataHistoryRoutingReader{
+		manifest:       manifest,
+		immutableCache: cache,
+	}
+	if manifest == nil {
+		return r
+	}
+	if rows, ok := manifestMetadataRoutingRows(manifest); ok {
+		r.rows = rows
+		return r
+	}
 	for _, ref := range manifest.Segments {
 		if ref.Kind == SegmentMetadataHistoryRouting {
 			r.refs = append(r.refs, ref)
@@ -220,29 +241,177 @@ func newMetadataHistoryRoutingReader(manifest *Manifest) *metadataHistoryRouting
 	return r
 }
 
+func (r *metadataHistoryRoutingReader) count() int {
+	if r == nil {
+		return 0
+	}
+	if r.rows != nil {
+		return len(r.rows)
+	}
+	return len(r.refs)
+}
+
+func (r *metadataHistoryRoutingReader) refAt(i int) SegmentRef {
+	if r.rows != nil {
+		return r.manifest.Segments[r.rows[i]]
+	}
+	return r.refs[i]
+}
+
+func (r *metadataHistoryRoutingReader) rememberLocalPage(path string, rows map[[32]byte]metadataSourceFilter) {
+	if r.pages == nil {
+		r.pages = make(map[string]map[[32]byte]metadataSourceFilter)
+	}
+	if _, exists := r.pages[path]; exists {
+		return
+	}
+	if len(r.order) >= metadataRoutingRequestCachePages {
+		evict := r.order[0]
+		r.order = r.order[1:]
+		delete(r.pages, evict)
+	}
+	r.pages[path] = rows
+	r.order = append(r.order, path)
+}
+
+// prefetchRange warms uncached metadata-history-routing pages overlapping
+// [from, to] in parallel using a bounded worker pool so a cold-restart query
+// does not stall on thousands of serial QD=1 openat syscalls. Page read errors
+// are intentionally suppressed here so demand-order lookups decide whether an
+// unreadable page belongs to a needed source.
+func (r *metadataHistoryRoutingReader) prefetchRange(ctx context.Context, dir string, from, to uint64) {
+	if r == nil || dir == "" || to < from {
+		return
+	}
+	n := r.count()
+	if n == 0 {
+		return
+	}
+	first := sort.Search(n, func(i int) bool { return r.refAt(i).ToTxNum >= from })
+	if first >= n {
+		return
+	}
+	scope := routingReadScope(ctx)
+	var missing []SegmentRef
+	for i := first; i < n; i++ {
+		ref := r.refAt(i)
+		if ref.FromTxNum > to {
+			break
+		}
+		if r.immutableCache != nil && r.immutableCache.hasMetadataRouting(ref) {
+			continue
+		}
+		if _, ok := r.pages[ref.Path]; ok {
+			continue
+		}
+		if scope != nil {
+			if _, ok := scope.getMetadataPage(historyRoutingReadKey{dir: dir, ref: ref}); ok {
+				continue
+			}
+		}
+		missing = append(missing, ref)
+	}
+	if len(missing) < 2 {
+		return
+	}
+	workers := min(len(missing), metadataRoutingPrefetchWorkers)
+	var localLoaded []map[[32]byte]metadataSourceFilter
+	if r.immutableCache == nil && scope == nil {
+		localLoaded = make([]map[[32]byte]metadataSourceFilter, len(missing))
+	}
+	var next atomic.Uint64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				if err := contextError(ctx); err != nil {
+					return
+				}
+				idx := int(next.Add(1) - 1)
+				if idx >= len(missing) {
+					return
+				}
+				ref := missing[idx]
+				rows, err := readMetadataHistoryRouting(ctx, dir, ref)
+				if err != nil {
+					// Defer unreadable pages to demand order.
+					continue
+				}
+				if r.immutableCache != nil {
+					r.immutableCache.putMetadataRouting(ref, rows)
+				}
+				if scope != nil {
+					scope.putMetadataPage(historyRoutingReadKey{dir: dir, ref: ref}, rows)
+				}
+				if localLoaded != nil {
+					localLoaded[idx] = rows
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if localLoaded != nil {
+		for i, rows := range localLoaded {
+			if rows == nil {
+				continue
+			}
+			if len(r.order) >= metadataRoutingRequestCachePages {
+				break
+			}
+			r.rememberLocalPage(missing[i].Path, rows)
+		}
+	}
+}
+
 func (r *metadataHistoryRoutingReader) source(ctx context.Context, dir string, h SegmentRef, id [32]byte) (metadataSourceFilter, bool, error) {
-	i := sort.Search(len(r.refs), func(i int) bool { return r.refs[i].ToTxNum >= h.FromTxNum })
-	if i == len(r.refs) || r.refs[i].FromTxNum > h.FromTxNum || r.refs[i].ToTxNum < h.ToTxNum {
+	if r == nil {
 		return metadataSourceFilter{}, false, nil
 	}
-	ref := r.refs[i]
-	rows, ok := r.pages[ref.Path]
-	if !ok {
-		var err error
-		rows, err = readMetadataHistoryRouting(ctx, dir, ref)
+	n := r.count()
+	i := sort.Search(n, func(i int) bool { return r.refAt(i).ToTxNum >= h.FromTxNum })
+	if i == n {
+		return metadataSourceFilter{}, false, nil
+	}
+	ref := r.refAt(i)
+	if ref.FromTxNum > h.FromTxNum || ref.ToTxNum < h.ToTxNum {
+		return metadataSourceFilter{}, false, nil
+	}
+	if r.immutableCache != nil {
+		if err := contextError(ctx); err != nil {
+			return metadataSourceFilter{}, false, err
+		}
+		if rows, ok := r.immutableCache.getMetadataRouting(ref); ok {
+			f, found := rows[id]
+			return f, found, nil
+		}
+		rows, err := readMetadataHistoryRouting(ctx, dir, ref)
 		if err != nil {
 			return metadataSourceFilter{}, false, err
 		}
-		if r.pages == nil {
-			r.pages = make(map[string]map[[32]byte]metadataSourceFilter)
+		r.immutableCache.putMetadataRouting(ref, rows)
+		f, found := rows[id]
+		return f, found, nil
+	}
+	rows, ok := r.pages[ref.Path]
+	if !ok {
+		scope := routingReadScope(ctx)
+		scopeKey := historyRoutingReadKey{dir: dir, ref: ref}
+		if scopedRows, hit := scope.getMetadataPage(scopeKey); hit {
+			if err := contextError(ctx); err != nil {
+				return metadataSourceFilter{}, false, err
+			}
+			rows = scopedRows
+		} else {
+			var err error
+			rows, err = readMetadataHistoryRouting(ctx, dir, ref)
+			if err != nil {
+				return metadataSourceFilter{}, false, err
+			}
+			scope.putMetadataPage(scopeKey, rows)
 		}
-		if len(r.order) >= metadataRoutingRequestCachePages {
-			evict := r.order[0]
-			r.order = r.order[1:]
-			delete(r.pages, evict)
-		}
-		r.pages[ref.Path] = rows
-		r.order = append(r.order, ref.Path)
+		r.rememberLocalPage(ref.Path, rows)
 	}
 	f, found := rows[id]
 	return f, found, nil
@@ -272,7 +441,8 @@ func buildMetadataHistoryRoutingWithOptions(ctx context.Context, dir string, man
 	var maxCoveredToTx uint64
 	tailUncovered := 0
 	if minTailRows > 0 {
-		for _, ref := range reader.refs {
+		for i := 0; i < reader.count(); i++ {
+			ref := reader.refAt(i)
 			if ref.ToTxNum > maxCoveredToTx {
 				maxCoveredToTx = ref.ToTxNum
 			}

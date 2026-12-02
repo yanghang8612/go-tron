@@ -48,8 +48,60 @@ type Manager struct {
 	cache                  map[string]*LatestSegment
 	chainVerificationCache *ChainFreezerVerificationCache
 	coldRangeCache         *HistoryColdRangeCache
+	immutableReadCache     *ImmutableReadCache
 	eventCanonicalVerifier func(uint64, common.Hash) (bool, error)
 	eventCanonicalScope    func() (eventCanonicalScopePolicy, error)
+}
+
+// EnableImmutableReadCache attaches an opt-in, bounded, manifest-identity-bound
+// read-only cache for immutable cold-history routing objects and hot .kv
+// accessor descriptors. It is inherited by PinHistoryReadView leases derived
+// from m, pruned automatically when m observes a newer manifest generation, and
+// closed by m.Close().
+func (m *Manager) EnableImmutableReadCache(cfg ImmutableReadCacheConfig) *ImmutableReadCache {
+	if m == nil {
+		return nil
+	}
+	next := newImmutableReadCache(m.dir, cfg)
+	m.mu.Lock()
+	prev := m.immutableReadCache
+	m.immutableReadCache = next
+	m.mu.Unlock()
+	if prev != nil {
+		_ = prev.Close()
+	}
+	return next
+}
+
+// ImmutableReadCache returns the attached immutable read cache, or nil if disabled.
+func (m *Manager) ImmutableReadCache() *ImmutableReadCache {
+	return m.getImmutableReadCache()
+}
+
+func (m *Manager) getImmutableReadCache() *ImmutableReadCache {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	c := m.immutableReadCache
+	m.mu.RUnlock()
+	return c
+}
+
+// Close releases manager-owned cached file descriptors. Pinned views borrow the
+// parent manager's immutable read cache and leave it open for sibling leases.
+func (m *Manager) Close() error {
+	if m == nil || m.pinned {
+		return nil
+	}
+	m.mu.Lock()
+	c := m.immutableReadCache
+	m.immutableReadCache = nil
+	m.mu.Unlock()
+	if c != nil {
+		return c.Close()
+	}
+	return nil
 }
 
 // SetColdRangeCache attaches a bounded cross-request cold-history range cache
@@ -1602,7 +1654,9 @@ func (m *Manager) currentManifest() (*Manifest, error) {
 		if os.IsNotExist(err) {
 			m.mu.Lock()
 			m.setManifestLocked(nil, nil)
+			immCache := m.immutableReadCache
 			m.mu.Unlock()
+			immCache.PruneToManifest(nil)
 			return nil, nil
 		}
 		return nil, err
@@ -1619,14 +1673,21 @@ func (m *Manager) currentManifest() (*Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
+	var immCache *ImmutableReadCache
+	var prunedManifest *Manifest
 	m.mu.Lock()
 	if sameManifestFile(m.manifestInfo, manifestInfo) {
 		manifest = m.manifest
 	} else {
 		m.setManifestLocked(manifest, manifestInfo)
 		manifest = m.manifest
+		immCache = m.immutableReadCache
+		prunedManifest = manifest
 	}
 	m.mu.Unlock()
+	if immCache != nil {
+		immCache.PruneToManifest(prunedManifest)
+	}
 	return manifest, nil
 }
 

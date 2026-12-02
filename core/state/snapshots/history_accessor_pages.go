@@ -32,6 +32,20 @@ func newHistoryPhysicalPages(ctx context.Context, file *os.File, size uint64, pr
 
 func (r *historyAccessorPages) Name() string { return r.file.Name() }
 
+// detachContext removes any request-scoped cancellation context from a
+// validated descriptor before placing it in a shared cross-request cache.
+// Callers enforce per-request cancellation via contextReaderAt / borrowed wraps.
+func (r *historyAccessorPages) detachContext() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.pages != nil {
+		r.pages.ctx = nil
+	}
+	r.mu.Unlock()
+}
+
 func (r *historyAccessorPages) ReadAt(dst []byte, off int64) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -125,6 +139,14 @@ func cachedHistoryFramedHeader(r io.ReaderAt, size uint64) (stateDomainChangeBin
 				return stateDomainChangeBinaryAccessorV6Header{}, false, err
 			}
 			r = v.r
+		case *borrowedHistorySegmentReader:
+			if err := contextError(v.ctx); err != nil {
+				return stateDomainChangeBinaryAccessorV6Header{}, false, err
+			}
+			if v == nil || v.entry == nil || v.closed.Load() {
+				return stateDomainChangeBinaryAccessorV6Header{}, false, os.ErrClosed
+			}
+			r = v.entry.reader
 		case *historyAccessorPages:
 			v.mu.Lock()
 			defer v.mu.Unlock()
@@ -149,6 +171,11 @@ func rememberHistoryFramedHeader(r io.ReaderAt, size uint64, h stateDomainChange
 		switch v := r.(type) {
 		case contextReaderAt:
 			r = v.r
+		case *borrowedHistorySegmentReader:
+			if v == nil || v.entry == nil || v.closed.Load() {
+				return
+			}
+			r = v.entry.reader
 		case *historyAccessorPages:
 			v.mu.Lock()
 			defer v.mu.Unlock()
