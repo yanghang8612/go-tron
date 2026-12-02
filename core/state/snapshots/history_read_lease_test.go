@@ -108,3 +108,89 @@ func TestHistoryReadLeaseRejectsConcurrentRetirement(t *testing.T) {
 		t.Fatalf("pin during retirement = err %v, has lease %t; want busy and no lease", err, release != nil)
 	}
 }
+
+func TestPruneRetiredSegmentFilesAllowsReadersDuringActiveVerification(t *testing.T) {
+	dir := t.TempDir()
+	refs := append([]SegmentRef{}, writeCompactionStateDomainChangeSegment(t, dir, 1, 1, binaryStateDomainChange(1, 1, 1, "a"))...)
+	refs = append(refs, writeCompactionStateDomainChangeSegment(t, dir, 2, 2, binaryStateDomainChange(2, 2, 1, "b"))...)
+	if err := PublishManifest(dir, NewManifest(1, 2, refs)); err != nil {
+		t.Fatal(err)
+	}
+	// Compact without DeleteObsolete so retired files remain on disk for PruneRetiredSegmentFiles.
+	merged, err := CompactHistoryDomain(dir, SegmentDatasetStateDomainChange, CompactionConfig{DeleteObsolete: false})
+	if err != nil || !merged.Merged {
+		t.Fatalf("compact: result=%+v err=%v", merged, err)
+	}
+	manager, err := OpenManager(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inVerify := make(chan struct{})
+	resumeVerify := make(chan struct{})
+	done := make(chan struct{})
+	var (
+		pruneRes *PruneRetiredSegmentFilesResult
+		pruneErr error
+	)
+	go func() {
+		defer close(done)
+		pruneRes, pruneErr = PruneRetiredSegmentFilesContextWithVerifier(context.Background(), dir, func(ctx context.Context, d string, m *Manifest) error {
+			close(inVerify)
+			<-resumeVerify
+			return nil
+		})
+	}()
+
+	<-inVerify
+	// While active-view verification is running, RPC readers MUST be able to pin a history read view without ErrHistoryReadLeaseBusy.
+	pinned, release, err := manager.PinHistoryReadView()
+	if err != nil || pinned == nil {
+		close(resumeVerify)
+		<-done
+		t.Fatalf("PinHistoryReadView blocked during active verification: pinned=%t err=%v", pinned != nil, err)
+	}
+	release()
+	close(resumeVerify)
+	<-done
+
+	if pruneErr != nil || pruneRes == nil || pruneRes.FilesDeleted == 0 || pruneRes.DeferredForReaders {
+		t.Fatalf("expected retired prune to delete files after verification: res=%+v err=%v", pruneRes, pruneErr)
+	}
+	for _, ref := range refs {
+		if _, err := os.Stat(filepath.Join(dir, ref.Path)); !os.IsNotExist(err) {
+			t.Fatalf("retired file %q was not deleted: %v", ref.Path, err)
+		}
+	}
+}
+
+func TestPruneRetiredSegmentFilesDefersIfManifestChangesDuringVerification(t *testing.T) {
+	dir := t.TempDir()
+	refs := append([]SegmentRef{}, writeCompactionStateDomainChangeSegment(t, dir, 1, 1, binaryStateDomainChange(1, 1, 1, "a"))...)
+	refs = append(refs, writeCompactionStateDomainChangeSegment(t, dir, 2, 2, binaryStateDomainChange(2, 2, 1, "b"))...)
+	if err := PublishManifest(dir, NewManifest(1, 2, refs)); err != nil {
+		t.Fatal(err)
+	}
+	merged, err := CompactHistoryDomain(dir, SegmentDatasetStateDomainChange, CompactionConfig{DeleteObsolete: false})
+	if err != nil || !merged.Merged {
+		t.Fatalf("compact: result=%+v err=%v", merged, err)
+	}
+
+	res, err := PruneRetiredSegmentFilesContextWithVerifier(context.Background(), dir, func(ctx context.Context, d string, m *Manifest) error {
+		// Simulate a concurrent manifest publication while lock-free verification was running.
+		updated := cloneManifest(m)
+		updated.PublishedUnix++
+		return PublishManifest(d, updated)
+	})
+	if err != nil {
+		t.Fatalf("unexpected error on concurrent manifest change: %v", err)
+	}
+	if !res.DeferredForReaders || res.FilesDeleted != 0 {
+		t.Fatalf("expected safe deferral without deletions when manifest changed, got %+v", res)
+	}
+	for _, ref := range refs {
+		if _, err := os.Stat(filepath.Join(dir, ref.Path)); err != nil {
+			t.Fatalf("retired file %q deleted despite manifest mutation: %v", ref.Path, err)
+		}
+	}
+}

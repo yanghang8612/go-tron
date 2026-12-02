@@ -2,9 +2,11 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -3878,5 +3880,58 @@ func TestTronBackend_ArchiveCachesReuseAndReorgReset(t *testing.T) {
 		if err != nil || got != want[h] {
 			t.Fatalf("post-reorg GetBalanceAt(recipient, %d) = %d, err=%v, want %d", h, got, err, want[h])
 		}
+	}
+}
+
+func TestRetryHistoryReadLeaseBusy(t *testing.T) {
+	// 1) Succeeds after transient ErrHistoryReadLeaseBusy (including wrapped errors).
+	attempts := 0
+	err := retryHistoryReadLeaseBusy(context.Background(), 500*time.Millisecond, func() error {
+		attempts++
+		if attempts < 3 {
+			return fmt.Errorf("snapshot staged archive history: %w", statesnapshots.ErrHistoryReadLeaseBusy)
+		}
+		return nil
+	})
+	if err != nil || attempts != 3 {
+		t.Fatalf("transient busy retry = (err=%v, attempts=%d), want (nil, 3)", err, attempts)
+	}
+
+	// 2) Non-busy errors return immediately without retrying.
+	otherErr := errors.New("boom")
+	attempts = 0
+	err = retryHistoryReadLeaseBusy(context.Background(), 500*time.Millisecond, func() error {
+		attempts++
+		return otherErr
+	})
+	if !errors.Is(err, otherErr) || attempts != 1 {
+		t.Fatalf("non-busy error retry = (err=%v, attempts=%d), want (boom, 1)", err, attempts)
+	}
+
+	// 3) Context cancellation stops retrying promptly.
+	ctx, cancel := context.WithCancel(context.Background())
+	attempts = 0
+	err = retryHistoryReadLeaseBusy(ctx, 2*time.Second, func() error {
+		attempts++
+		if attempts == 1 {
+			go func() {
+				time.Sleep(5 * time.Millisecond)
+				cancel()
+			}()
+		}
+		return statesnapshots.ErrHistoryReadLeaseBusy
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled retry = %v, want context.Canceled", err)
+	}
+
+	// 4) Exhausting budget returns ErrHistoryReadLeaseBusy.
+	attempts = 0
+	err = retryHistoryReadLeaseBusy(context.Background(), 40*time.Millisecond, func() error {
+		attempts++
+		return statesnapshots.ErrHistoryReadLeaseBusy
+	})
+	if !errors.Is(err, statesnapshots.ErrHistoryReadLeaseBusy) || attempts < 2 {
+		t.Fatalf("budget-exhausted retry = (err=%v, attempts=%d), want (ErrHistoryReadLeaseBusy, >=2)", err, attempts)
 	}
 }
