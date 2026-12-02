@@ -386,8 +386,13 @@ func newBatch(db *DB) *Batch {
 
 func newBatchWithSize(db *DB, size int) *Batch {
 	b := newBatch(db)
-	if cap(b.data) < size {
-		b.data = rawalloc.New(0, size)
+	if size > 0 {
+		if size < batchHeaderLen {
+			size = batchHeaderLen
+		}
+		if cap(b.data) < size {
+			b.data = rawalloc.New(0, size)
+		}
 	}
 	return b
 }
@@ -405,8 +410,13 @@ func newIndexedBatch(db *DB, comparer *Comparer) *Batch {
 
 func newIndexedBatchWithSize(db *DB, comparer *Comparer, size int) *Batch {
 	b := newIndexedBatch(db, comparer)
-	if cap(b.data) < size {
-		b.data = rawalloc.New(0, size)
+	if size > 0 {
+		if size < batchHeaderLen {
+			size = batchHeaderLen
+		}
+		if cap(b.data) < size {
+			b.data = rawalloc.New(0, size)
+		}
 	}
 	return b
 }
@@ -1376,11 +1386,10 @@ func (b *Batch) Reset() {
 	}
 	b.applied.Store(false)
 	if b.data != nil {
-		if cap(b.data) > batchMaxRetainedSize {
+		if cap(b.data) > batchMaxRetainedSize || cap(b.data) < batchHeaderLen {
 			// If the capacity of the buffer is larger than our maximum
-			// retention size, don't re-use it. Let it be GC-ed instead.
-			// This prevents the memory from an unusually large batch from
-			// being held on to indefinitely.
+			// retention size, or smaller than the fixed batch header, don't
+			// re-use it. Let it be GC-ed instead.
 			b.data = nil
 		} else {
 			// Otherwise, reset the buffer for re-use.

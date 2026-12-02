@@ -1219,6 +1219,12 @@ func (d *Database) NewBatchWithSize(size int) ethdb.Batch {
 			pebbleData:      pebbleData,
 		}
 	}
+	if size <= 0 {
+		return d.NewBatch()
+	}
+	if size < pebbleBatchHeaderSize {
+		size = pebbleBatchHeaderSize
+	}
 	return &batch{
 		b:  d.db.NewBatchWithSize(size),
 		db: d,
