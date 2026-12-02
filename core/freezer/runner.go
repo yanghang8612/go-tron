@@ -85,6 +85,8 @@ const (
 	defaultV2CatchupTimeBudget          = 45 * time.Second
 	defaultV2CatchupMaxSegments         = uint64(16)
 	defaultTxIndexPrefixBits            = uint32(20)
+	defaultTxIndexIdleCompactTimeBudget = 12 * time.Second
+	defaultTxIndexIdleCompactMaxMerges  = 16
 	defaultCatchupMaintenanceInterval   = 5 * time.Minute
 	defaultHeavyMaintenanceStartupDelay = time.Minute
 	defaultHeavyMaintenanceErrorBackoff = 30 * time.Minute
@@ -174,6 +176,11 @@ type Config struct {
 	// are removed, so readers always retain at least one valid lookup path.
 	TransactionIndexEnabled    bool
 	TransactionIndexPrefixBits uint32
+	// TransactionIndexIdleCompactTimeBudget and TransactionIndexIdleCompactMaxMerges
+	// bound how many geometric tail merges one scheduled idle pass may perform
+	// under a single admitted heavy-work lease before yielding.
+	TransactionIndexIdleCompactTimeBudget time.Duration
+	TransactionIndexIdleCompactMaxMerges  int
 	// TransactionIndexLoadProbe enables adaptive, independently scheduled online
 	// index quanta. Missing/stale measurements retain conservative pacing.
 	TransactionIndexLoadProbe func() maintenance.StoragePressure
@@ -194,22 +201,24 @@ type Config struct {
 // operator overrides have been supplied.
 func Default() Config {
 	return Config{
-		Enabled:                      true,
-		Interval:                     defaultInterval,
-		MarginBlocks:                 defaultMarginBlocks,
-		BatchBlocks:                  defaultBatchBlocks,
-		V2Enabled:                    true,
-		DirectV2:                     true,
-		V2FrameBlocks:                defaultV2FrameBlocks,
-		V2SegmentBlocks:              defaultV2SegmentBlocks,
-		V2CatchupTimeBudget:          defaultV2CatchupTimeBudget,
-		V2CatchupMaxSegments:         defaultV2CatchupMaxSegments,
-		TransactionIndexEnabled:      true,
-		TransactionIndexPrefixBits:   defaultTxIndexPrefixBits,
-		CatchupMaintenanceInterval:   defaultCatchupMaintenanceInterval,
-		HeavyMaintenanceStartupDelay: defaultHeavyMaintenanceStartupDelay,
-		HeavyMaintenanceErrorBackoff: defaultHeavyMaintenanceErrorBackoff,
-		MetricsNamespace:             defaultMetricsNamespace,
+		Enabled:                               true,
+		Interval:                              defaultInterval,
+		MarginBlocks:                          defaultMarginBlocks,
+		BatchBlocks:                           defaultBatchBlocks,
+		V2Enabled:                             true,
+		DirectV2:                              true,
+		V2FrameBlocks:                         defaultV2FrameBlocks,
+		V2SegmentBlocks:                       defaultV2SegmentBlocks,
+		V2CatchupTimeBudget:                   defaultV2CatchupTimeBudget,
+		V2CatchupMaxSegments:                  defaultV2CatchupMaxSegments,
+		TransactionIndexEnabled:               true,
+		TransactionIndexPrefixBits:            defaultTxIndexPrefixBits,
+		TransactionIndexIdleCompactTimeBudget: defaultTxIndexIdleCompactTimeBudget,
+		TransactionIndexIdleCompactMaxMerges:  defaultTxIndexIdleCompactMaxMerges,
+		CatchupMaintenanceInterval:            defaultCatchupMaintenanceInterval,
+		HeavyMaintenanceStartupDelay:          defaultHeavyMaintenanceStartupDelay,
+		HeavyMaintenanceErrorBackoff:          defaultHeavyMaintenanceErrorBackoff,
+		MetricsNamespace:                      defaultMetricsNamespace,
 	}
 }
 
@@ -251,6 +260,12 @@ func (c Config) applyDefaults() Config {
 	}
 	if c.TransactionIndexPrefixBits == 0 {
 		c.TransactionIndexPrefixBits = defaultTxIndexPrefixBits
+	}
+	if c.TransactionIndexIdleCompactTimeBudget <= 0 {
+		c.TransactionIndexIdleCompactTimeBudget = defaultTxIndexIdleCompactTimeBudget
+	}
+	if c.TransactionIndexIdleCompactMaxMerges <= 0 {
+		c.TransactionIndexIdleCompactMaxMerges = defaultTxIndexIdleCompactMaxMerges
 	}
 	if c.MetricsNamespace == "" {
 		c.MetricsNamespace = defaultMetricsNamespace
@@ -1250,6 +1265,20 @@ func (r *Runner) compactV2Scheduled() (uint64, error) {
 // prune one newly V2-covered quantum. Publication always precedes hot-row
 // deletion, whose durable stage advances only after the deletes complete.
 func (r *Runner) MaintainTransactionIndexOnce() (bool, error) {
+	return r.maintainTransactionIndex(1, 0)
+}
+
+// maintainTransactionIndexScheduled runs scheduled background transaction-index
+// maintenance. During active sync it keeps the same single-quantum contract as
+// MaintainTransactionIndexOnce; while idle it may merge multiple balanced tail
+// run pairs under one admitted lease up to the configured count/time budget,
+// yielding immediately if sync resumes, shutdown starts, or cold-history work
+// contends for the shared heavy-work gate.
+func (r *Runner) maintainTransactionIndexScheduled() (bool, error) {
+	return r.maintainTransactionIndex(r.cfg.TransactionIndexIdleCompactMaxMerges, r.cfg.TransactionIndexIdleCompactTimeBudget)
+}
+
+func (r *Runner) maintainTransactionIndex(maxIdleTailMerges int, idleTailBudget time.Duration) (bool, error) {
 	if !r.workMu.TryLock() {
 		return false, nil
 	}
@@ -1280,7 +1309,7 @@ func (r *Runner) MaintainTransactionIndexOnce() (bool, error) {
 		return false, nil
 	}
 	defer lease.Close()
-	changed, err := r.maintainTransactionIndexOnceContext(lease.ctx)
+	changed, err := r.maintainTransactionIndexContext(lease.ctx, maxIdleTailMerges, idleTailBudget)
 	if errors.Is(err, context.Canceled) && errors.Is(context.Cause(lease.ctx), errHeavyMaintenanceDeferred) {
 		// Admission already succeeded; a later sync transition is an interrupted
 		// admitted attempt, not a second pre-admission deferral. Keep the two
@@ -1304,6 +1333,10 @@ func (r *Runner) MaintainTransactionIndexOnce() (bool, error) {
 }
 
 func (r *Runner) maintainTransactionIndexOnceContext(ctx context.Context) (bool, error) {
+	return r.maintainTransactionIndexContext(ctx, 1, 0)
+}
+
+func (r *Runner) maintainTransactionIndexContext(ctx context.Context, maxIdleTailMerges int, idleTailBudget time.Duration) (bool, error) {
 	v2, ok := r.freezer.(V2Compactor)
 	if !ok {
 		return false, nil
@@ -1344,53 +1377,9 @@ func (r *Runner) maintainTransactionIndexOnceContext(ctx context.Context) (bool,
 		}
 		syncActive = r.cfg.SyncActive != nil && r.cfg.SyncActive()
 		if !syncActive {
-			started := time.Now()
-			if statsCompactor, ok := r.freezer.(transactionIndexStatsCompactor); ok {
-				stats, err := statsCompactor.CompactTransactionIndexTailWithStatsContext(ctx)
-				if err != nil {
-					return false, err
-				}
-				elapsed := time.Since(started).Round(time.Millisecond)
-				if stats.Merged {
-					fields := []any{
-						"fromBlock", stats.StartBlock,
-						"toBlock", stats.EndBlock,
-						"blocks", stats.EndBlock - stats.StartBlock,
-						"rows", stats.Rows,
-						"bytes", stats.FileBytes,
-						"remainingRuns", stats.RemainingRuns,
-						"elapsed", elapsed,
-					}
-					if stats.CleanedFiles > 0 {
-						fields = append(fields, "cleanedFiles", stats.CleanedFiles)
-					}
-					log.Info("Freezer: geometrically merged transaction index tail", fields...)
-					return true, nil
-				}
-				if stats.CleanedFiles > 0 {
-					log.Info("Freezer: cleaned unreferenced transaction index runs",
-						"files", stats.CleanedFiles,
-						"elapsed", elapsed)
-					return true, nil
-				}
-			} else {
-				var merged bool
-				var err error
-				if compactor, ok := r.freezer.(transactionIndexContextCompactor); ok {
-					merged, err = compactor.CompactTransactionIndexTailContext(ctx)
-				} else if r.cfg.SyncActive == nil {
-					merged, err = index.CompactTransactionIndexTail()
-				}
-				if err != nil {
-					return false, err
-				}
-				if merged {
-					log.Info("Freezer: geometrically merged transaction index tail",
-						"coverage", coverage,
-						"v2Coverage", v2Coverage,
-						"elapsed", time.Since(started).Round(time.Millisecond))
-					return true, nil
-				}
+			changed, err := r.compactTransactionIndexTailIdleBatchContext(ctx, index, coverage, v2Coverage, maxIdleTailMerges, idleTailBudget)
+			if err != nil || changed {
+				return changed, err
 			}
 		}
 	}
@@ -1408,7 +1397,7 @@ func (r *Runner) maintainTransactionIndexOnceContext(ctx context.Context) (bool,
 						logTransactionIndexDetail(ctx, "Freezer: bounded-merged transaction index pair",
 							"fromBlock", stats.StartBlock,
 							"toBlock", stats.EndBlock,
-							"blocks", stats.EndBlock - stats.StartBlock,
+							"blocks", stats.EndBlock-stats.StartBlock,
 							"rows", stats.Rows,
 							"bytes", stats.FileBytes,
 							"remainingRuns", stats.RemainingRuns,
@@ -1444,6 +1433,188 @@ func (r *Runner) maintainTransactionIndexOnceContext(ctx context.Context) (bool,
 	// remains readable from the immutable run and the unchanged prune cursor
 	// makes the next pass retry the idempotent deletes.
 	return r.buildAndPruneTransactionIndexContext(ctx, target)
+}
+
+func (r *Runner) compactTransactionIndexTailIdleBatchContext(
+	ctx context.Context,
+	index TransactionIndexCompactor,
+	coverage, v2Coverage uint64,
+	maxMerges int,
+	timeBudget time.Duration,
+) (bool, error) {
+	if maxMerges < 1 {
+		maxMerges = 1
+	}
+	batchStarted := time.Now()
+	statsCompactor, hasStatsCompactor := r.freezer.(transactionIndexStatsCompactor)
+	ctxCompactor, hasCtxCompactor := r.freezer.(transactionIndexContextCompactor)
+
+	var (
+		merges             int
+		totalCleaned       int
+		totalBlocks        uint64
+		totalRows          uint64
+		totalBytes         uint64
+		lastStats          rawdbfreezer.TransactionIndexCompactStats
+		singleMergeElapsed time.Duration
+		hasStats           bool
+		stopReason         = "exhausted"
+	)
+
+	logCompleted := func(reason string) {
+		if merges == 1 {
+			if hasStats {
+				fields := []any{
+					"fromBlock", lastStats.StartBlock,
+					"toBlock", lastStats.EndBlock,
+					"blocks", lastStats.EndBlock - lastStats.StartBlock,
+					"rows", lastStats.Rows,
+					"bytes", lastStats.FileBytes,
+					"remainingRuns", lastStats.RemainingRuns,
+					"elapsed", singleMergeElapsed,
+				}
+				if totalCleaned > 0 {
+					fields = append(fields, "cleanedFiles", totalCleaned)
+				}
+				log.Info("Freezer: geometrically merged transaction index tail", fields...)
+			} else {
+				log.Info("Freezer: geometrically merged transaction index tail",
+					"coverage", coverage,
+					"v2Coverage", v2Coverage,
+					"elapsed", singleMergeElapsed)
+			}
+			return
+		}
+		if merges > 1 {
+			batchElapsed := time.Since(batchStarted).Round(time.Millisecond)
+			if hasStats {
+				fields := []any{
+					"merges", merges,
+					"blocks", totalBlocks,
+					"rows", totalRows,
+					"bytes", totalBytes,
+					"remainingRuns", lastStats.RemainingRuns,
+					"lastFromBlock", lastStats.StartBlock,
+					"lastToBlock", lastStats.EndBlock,
+					"stopReason", reason,
+					"elapsed", batchElapsed,
+				}
+				if totalCleaned > 0 {
+					fields = append(fields, "cleanedFiles", totalCleaned)
+				}
+				log.Info("Freezer: geometrically merged transaction index tail batch", fields...)
+			} else {
+				log.Info("Freezer: geometrically merged transaction index tail batch",
+					"merges", merges,
+					"coverage", coverage,
+					"v2Coverage", v2Coverage,
+					"stopReason", reason,
+					"elapsed", batchElapsed)
+			}
+			return
+		}
+		if totalCleaned > 0 {
+			log.Info("Freezer: cleaned unreferenced transaction index runs",
+				"files", totalCleaned,
+				"elapsed", time.Since(batchStarted).Round(time.Millisecond))
+		}
+	}
+
+	for merges < maxMerges {
+		if merges > 0 {
+			if r.checkStopping() != nil || ctx.Err() != nil {
+				stopReason = "canceled"
+				break
+			}
+			if r.cfg.SyncActive != nil && r.cfg.SyncActive() {
+				stopReason = "sync_active"
+				break
+			}
+			if r.cfg.HeavyWorkGate != nil && r.cfg.HeavyWorkGate.HistoryContended(directV2HistoryFresh) {
+				stopReason = "history_contended"
+				break
+			}
+			if timeBudget > 0 && time.Since(batchStarted) >= timeBudget {
+				stopReason = "budget"
+				break
+			}
+		}
+
+		stepStarted := time.Now()
+		if hasStatsCompactor {
+			stats, err := statsCompactor.CompactTransactionIndexTailWithStatsContext(ctx)
+			if err != nil {
+				if merges > 0 || totalCleaned > 0 {
+					reason := "error"
+					if errors.Is(err, context.Canceled) {
+						reason = "canceled"
+					}
+					logCompleted(reason)
+					return true, err
+				}
+				return false, err
+			}
+			stepElapsed := time.Since(stepStarted).Round(time.Millisecond)
+			totalCleaned += stats.CleanedFiles
+			if !stats.Merged {
+				stopReason = "exhausted"
+				break
+			}
+			merges++
+			hasStats = true
+			lastStats = stats
+			singleMergeElapsed = stepElapsed
+			totalBlocks += stats.EndBlock - stats.StartBlock
+			totalRows += stats.Rows
+			totalBytes += stats.FileBytes
+			if maxMerges > 1 {
+				log.Debug("Freezer: geometrically merged transaction index tail step",
+					"step", merges,
+					"fromBlock", stats.StartBlock,
+					"toBlock", stats.EndBlock,
+					"blocks", stats.EndBlock-stats.StartBlock,
+					"rows", stats.Rows,
+					"bytes", stats.FileBytes,
+					"remainingRuns", stats.RemainingRuns,
+					"elapsed", stepElapsed)
+			}
+			continue
+		}
+
+		var merged bool
+		var err error
+		if hasCtxCompactor {
+			merged, err = ctxCompactor.CompactTransactionIndexTailContext(ctx)
+		} else if r.cfg.SyncActive == nil {
+			merged, err = index.CompactTransactionIndexTail()
+		}
+		if err != nil {
+			if merges > 0 {
+				reason := "error"
+				if errors.Is(err, context.Canceled) {
+					reason = "canceled"
+				}
+				logCompleted(reason)
+				return true, err
+			}
+			return false, err
+		}
+		if !merged {
+			stopReason = "exhausted"
+			break
+		}
+		merges++
+		singleMergeElapsed = time.Since(stepStarted).Round(time.Millisecond)
+	}
+
+	if merges == maxMerges && stopReason == "exhausted" && maxMerges > 1 {
+		stopReason = "max_merges"
+	}
+	if merges == 0 && totalCleaned == 0 {
+		return false, nil
+	}
+	logCompleted(stopReason)
+	return true, nil
 }
 
 func (r *Runner) transactionIndexMaintenanceEnd(start, limit uint64) uint64 {
@@ -2649,7 +2820,7 @@ func (r *Runner) loop() {
 	} else if compacted > 0 {
 		log.Info("Freezer: initial V2 compaction complete", "blocks", compacted)
 	}
-	if _, err := r.MaintainTransactionIndexOnce(); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errRunnerStopping) {
+	if _, err := r.maintainTransactionIndexScheduled(); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errRunnerStopping) {
 		log.Warn("Freezer: initial transaction-index maintenance failed", "err", err)
 	}
 
@@ -2716,7 +2887,7 @@ func (r *Runner) loop() {
 			} else if compacted > 0 {
 				log.Info("Freezer: V2 compaction complete", "blocks", compacted)
 			}
-			if _, err := r.MaintainTransactionIndexOnce(); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errRunnerStopping) {
+			if _, err := r.maintainTransactionIndexScheduled(); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errRunnerStopping) {
 				log.Warn("Freezer: transaction-index maintenance failed", "err", err)
 			}
 			resetIndexRetry()
@@ -2780,7 +2951,7 @@ func (r *Runner) loop() {
 			} else if compacted > 0 {
 				log.Info("Freezer: requested V2 compaction complete", "blocks", compacted)
 			}
-			if _, err := r.MaintainTransactionIndexOnce(); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errRunnerStopping) {
+			if _, err := r.maintainTransactionIndexScheduled(); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errRunnerStopping) {
 				log.Warn("Freezer: requested transaction-index maintenance failed", "err", err)
 			}
 			resetIndexRetry()
