@@ -98,7 +98,7 @@ func PruneRetiredSegmentFilesContextWithVerifier(ctx context.Context, dir string
 	var retiredIDs map[string][32]byte
 	var stateHistoryPaths map[string]struct{}
 	if staging {
-		manifest, err := LoadProductionManifest(dir)
+		manifest, err := loadProductionManifestReadOnly(dir)
 		if err != nil {
 			return result, err
 		}
@@ -160,7 +160,7 @@ func inspectRetiredSegmentFiles(ctx context.Context, dir, operation string, veri
 	if dir == "" {
 		return nil, errors.New("snapshots: retired segment prune directory is empty")
 	}
-	manifest, err := LoadProductionManifest(dir)
+	manifest, err := loadProductionManifestReadOnly(dir)
 	if err != nil {
 		return nil, err
 	}

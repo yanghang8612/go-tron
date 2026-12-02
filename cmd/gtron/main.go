@@ -1493,7 +1493,7 @@ func gtron(ctx *cli.Context) error {
 		var balanceTracePrune statepruning.BalanceTracePruneFunc
 		if shouldEnableChainLookupPruner(chainConfig) {
 			chainLookupPrune = func() (*statesnapshots.PruneHotChainLookupResult, error) {
-				manifest, err := statesnapshots.LoadProductionManifest(stateSnapshotDir)
+				manifest, err := statesnapshots.LoadProductionManifestReadOnly(stateSnapshotDir)
 				if err != nil {
 					if os.IsNotExist(err) {
 						return nil, nil
@@ -1503,7 +1503,7 @@ func gtron(ctx *cli.Context) error {
 				return statesnapshots.PruneHotChainLookupsWithProgress(rawdb.NewChainDB(db, ancientReader), stateSnapshotDir, manifest)
 			}
 			sectionBloomPrune = func() (*statesnapshots.PruneHotSectionBloomResult, error) {
-				manifest, err := statesnapshots.LoadProductionManifest(stateSnapshotDir)
+				manifest, err := statesnapshots.LoadProductionManifestReadOnly(stateSnapshotDir)
 				if err != nil {
 					if os.IsNotExist(err) {
 						return nil, nil
@@ -1513,7 +1513,7 @@ func gtron(ctx *cli.Context) error {
 				return statesnapshots.PruneHotSectionBloomsWithProgress(rawdb.NewChainDB(db, ancientReader), stateSnapshotDir, manifest)
 			}
 			balanceTracePrune = func() (*statesnapshots.PruneHotBalanceTraceResult, error) {
-				manifest, err := statesnapshots.LoadProductionManifest(stateSnapshotDir)
+				manifest, err := statesnapshots.LoadProductionManifestReadOnly(stateSnapshotDir)
 				if err != nil {
 					if os.IsNotExist(err) {
 						return nil, nil
@@ -1602,7 +1602,7 @@ func gtron(ctx *cli.Context) error {
 			DeferRetiredPruneWhileSyncing:   true,
 			DeferPruneOnSyncHistoryDeferral: true,
 			RetiredPrune: func(ctx context.Context, verifyActive statesnapshots.ActiveManifestVerifier) (*statesnapshots.PruneRetiredSegmentFilesResult, error) {
-				if _, err := statesnapshots.LoadProductionManifest(stateSnapshotDir); err != nil {
+				if _, err := statesnapshots.LoadProductionManifestReadOnly(stateSnapshotDir); err != nil {
 					if os.IsNotExist(err) {
 						return nil, nil
 					}
