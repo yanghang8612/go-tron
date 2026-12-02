@@ -240,6 +240,18 @@ func (index *manifestLookup) ensureRouting(m *Manifest) {
 				return int(a) - int(b)
 			})
 		}
+		if len(index.accountRouting) > 1 {
+			slices.SortFunc(index.accountRouting, func(a, b uint32) int {
+				left, right := m.Segments[a].FromTxNum, m.Segments[b].FromTxNum
+				if left < right {
+					return -1
+				}
+				if left > right {
+					return 1
+				}
+				return int(a) - int(b)
+			})
+		}
 	})
 }
 
@@ -249,6 +261,14 @@ func manifestMetadataRoutingRows(m *Manifest) ([]uint32, bool) {
 	}
 	m.lookup.ensureRouting(m)
 	return m.lookup.metadataRouting, true
+}
+
+func manifestAccountRoutingRows(m *Manifest) ([]uint32, bool) {
+	if m == nil || m.lookup == nil {
+		return nil, false
+	}
+	m.lookup.ensureRouting(m)
+	return m.lookup.accountRouting, true
 }
 
 func manifestSystemRoutingRef(m *Manifest) (*SegmentRef, bool) {

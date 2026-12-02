@@ -98,8 +98,7 @@ type Manifest struct {
 	Segments                 []SegmentRef   `json:"segments"`
 	Retired                  []SegmentRef   `json:"retired,omitempty"`
 
-	lookup             *manifestLookup // private immutable read views only; excluded from JSON
-	immutableValidated bool            // private immutable cache marker; cleared on clone
+	lookup *manifestLookup // private immutable read views only; excluded from JSON
 }
 
 type ChainIdentity struct {
@@ -308,7 +307,7 @@ func writeManifestBytesWithSync(dir string, data []byte, syncDir func(string) er
 }
 
 func (m *Manifest) Validate() error {
-	if m != nil && m.immutableValidated {
+	if isCachedImmutableValidatedManifest(m) {
 		return nil
 	}
 	return m.validate(false)
@@ -341,7 +340,6 @@ func (m *Manifest) validate(ordered bool) error {
 	seenPath := make(map[string]*SegmentRef, len(m.Segments))
 	var systemRoutingCount int
 	var smallSystemRoutingCount int
-	var accountRoutingCount int
 	// Overlap validation needs only bounds, not owned copies of every path,
 	// checksum and other identity field. Full refs are still checked below and
 	// retained in seenPath for companion validation.
@@ -362,12 +360,6 @@ func (m *Manifest) validate(ordered bool) error {
 			systemRoutingCount++
 			if systemRoutingCount > 1 {
 				return errors.New("snapshots: multiple system history routing segments")
-			}
-		}
-		if seg.Kind == SegmentAccountHistoryRouting {
-			accountRoutingCount++
-			if accountRoutingCount > 1 {
-				return errors.New("snapshots: multiple account history routing segments")
 			}
 		}
 		visibleStart, visibleEnd := m.VisibleTxStart, m.VisibleTxEnd
@@ -502,7 +494,6 @@ func cloneManifest(in *Manifest) *Manifest {
 	}
 	out := *in
 	out.lookup = nil // a detached public copy may be mutated independently
-	out.immutableValidated = false
 	if in.Chain != nil {
 		chain := *in.Chain
 		out.Chain = &chain

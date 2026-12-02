@@ -11,15 +11,19 @@ import (
 )
 
 const (
-	busyHistoryCompactionInputBytes          = uint64(128 << 20)
-	busyHistoryCompactionLogicalBytes        = uint64(512 << 20)
-	busyHistoryCompactionInputRecords        = uint64(2_000_000)
+	busyHistoryCompactionInputBytes          = uint64(256 << 20)
+	busyHistoryCompactionLogicalBytes        = uint64(1024 << 20)
+	busyHistoryCompactionInputRecords        = uint64(8_000_000)
 	busyHistoryCompactionSources             = uint64(16)
 	busyHistoryCompactionNoCandidateRetry    = 30 * time.Second
+	idleHistoryCompactionMaxInputBytes       = uint64(2 << 30)
+	idleHistoryCompactionMaxInputRecords     = uint64(128_000_000)
+	idleHistoryCompactionMaxSources          = uint64(64)
 	busyEventLogCompactionMaxSourceMainBytes = uint64(128 << 20)
 	eventLogCompactionFairShareInterval      = 1
 	routingCompactionFairShareInterval       = 1
 	heavyRoutingCompactionFairShareInterval  = 1
+	heavyRoutingLightFairShareInterval       = 2
 )
 
 // Protected by Runner.passMu. A merge recovery belongs to optional compaction,
@@ -33,6 +37,8 @@ type historyCompactionBudgetState struct {
 	routingRetiredCursor        retiredMetadataSweepCursor
 	systemRouting               systemRoutingRefreshState
 	preferMetadata              bool
+	preferAccountRouting        bool
+	lightRoutingSinceHeavy      int
 	nonEventCompactionTurns     int
 	routingCompactionTurns      int
 	heavyRoutingCompactionTurns int
@@ -304,24 +310,47 @@ func (r *Runner) accountRoutingExpansion(busy bool) func() bool {
 
 func (r *Runner) refreshHeavyHistoryRouting(ctx context.Context, busy bool, routingLimits accountRoutingRefreshLimits) (built bool, expansionDenied bool, err error) {
 	r.compactionBudget.systemRouting.initMetrics(r.cfg.MetricsNamespace)
-	built, err = refreshSystemHistoryRoutingWithStateContext(ctx, r.cfg.Dir, busy, &r.compactionBudget.systemRouting, time.Now())
-	if err != nil || built {
-		return built, false, err
+	runSystem := func() (bool, bool, error) {
+		b, e := refreshSystemHistoryRoutingWithStateContext(ctx, r.cfg.Dir, busy, &r.compactionBudget.systemRouting, time.Now())
+		return b, false, e
 	}
-	permitExtra := r.accountRoutingExpansion(busy)
-	if permitExtra != nil {
-		check := permitExtra
-		permitExtra = func() bool {
-			expansionDenied = !check()
-			return !expansionDenied
+	runAccount := func() (bool, bool, error) {
+		denied := false
+		permitExtra := r.accountRoutingExpansion(busy)
+		if permitExtra != nil {
+			check := permitExtra
+			permitExtra = func() bool {
+				denied = !check()
+				return !denied
+			}
 		}
+		b, e := refreshAccountHistoryRoutingWithExpansionContext(ctx, r.cfg.Dir, busy, permitExtra, routingLimits)
+		if e != nil {
+			return false, denied, e
+		}
+		if b {
+			return true, false, nil
+		}
+		return false, denied, nil
 	}
-	built, err = refreshAccountHistoryRoutingWithExpansionContext(ctx, r.cfg.Dir, busy, permitExtra, routingLimits)
-	if err != nil {
-		return false, expansionDenied, err
+	// Alternate system and sharded account routing so neither family starves
+	// the other while deep-cold history backlog is draining.
+	families := []func() (bool, bool, error){runSystem, runAccount}
+	if r.compactionBudget.preferAccountRouting {
+		families[0], families[1] = families[1], families[0]
 	}
-	if built {
-		return true, false, nil
+	for _, refresh := range families {
+		b, denied, e := refresh()
+		if e != nil {
+			return false, denied, e
+		}
+		if b {
+			r.compactionBudget.preferAccountRouting = !r.compactionBudget.preferAccountRouting
+			return true, false, nil
+		}
+		if denied {
+			expansionDenied = true
+		}
 	}
 	return false, expansionDenied, nil
 }
@@ -468,12 +497,27 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 			}
 			if built {
 				r.compactionBudget.preferMetadata = !r.compactionBudget.preferMetadata
+				r.compactionBudget.lightRoutingSinceHeavy++
 				r.compactionBudget.routingCompactionTurns++
 				r.compactionBudget.nonEventCompactionTurns++
 				return true, nil
 			}
 		}
 		return false, nil
+	}
+	runHeavyRouting := func() (bool, bool, error) {
+		built, expansionDenied, routeErr := r.refreshHeavyHistoryRouting(ctx, busy, routingLimits)
+		if routeErr != nil {
+			return false, expansionDenied, routeErr
+		}
+		if built {
+			r.compactionBudget.lightRoutingSinceHeavy = 0
+			r.compactionBudget.heavyRoutingCompactionTurns++
+			r.compactionBudget.routingCompactionTurns++
+			r.compactionBudget.nonEventCompactionTurns++
+			return true, false, nil
+		}
+		return false, expansionDenied, nil
 	}
 	if r.cfg.HistoryDataset == SegmentDatasetStateDomainChange {
 		if !r.cfg.RetainObsoleteSegments {
@@ -482,6 +526,23 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 				return total, pruneErr
 			}
 			r.compactionBudget.routingRetiredCursor = pruned.Next
+		}
+		// Give heavy/sharded account routing a guaranteed fair-share slot after
+		// heavyRoutingLightFairShareInterval light-routing turns so an ongoing
+		// light-routing backlog cannot permanently starve account-routing catch-up.
+		preferHeavyNow := !deferHeavyRouting && r.compactionBudget.lightRoutingSinceHeavy >= heavyRoutingLightFairShareInterval
+		if preferHeavyNow {
+			built, expansionDenied, routeErr := runHeavyRouting()
+			if routeErr != nil {
+				return total, routeErr
+			}
+			if built {
+				return HistoryCompactionResult{Dataset: SegmentDatasetStateDomainChange, RoutingBuilt: true}, nil
+			}
+			if expansionDenied {
+				return HistoryCompactionResult{Deferred: true, DeferReason: "import-load"}, nil
+			}
+			r.compactionBudget.lightRoutingSinceHeavy = 0
 		}
 		if !deferLightRouting {
 			built, routeErr := runLightRouting()
@@ -492,15 +553,12 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 				return HistoryCompactionResult{Dataset: SegmentDatasetStateDomainChange, RoutingBuilt: true}, nil
 			}
 		}
-		if !deferHeavyRouting {
-			built, expansionDenied, routeErr := r.refreshHeavyHistoryRouting(ctx, busy, routingLimits)
+		if !deferHeavyRouting && !preferHeavyNow {
+			built, expansionDenied, routeErr := runHeavyRouting()
 			if routeErr != nil {
 				return total, routeErr
 			}
 			if built {
-				r.compactionBudget.heavyRoutingCompactionTurns++
-				r.compactionBudget.routingCompactionTurns++
-				r.compactionBudget.nonEventCompactionTurns++
 				return HistoryCompactionResult{Dataset: SegmentDatasetStateDomainChange, RoutingBuilt: true}, nil
 			}
 			if expansionDenied {
@@ -528,8 +586,15 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 			cfg.inputCostCache = r.compactionBudget.inputCosts
 		}
 		drain = false
-	} else if catchingUp {
-		cfg.MinSteps = r.cfg.CompactMaxSteps
+	} else {
+		if catchingUp {
+			cfg.MinSteps = r.cfg.CompactMaxSteps
+		}
+		if !cfg.ReferenceContainer && r.cfg.HistoryDataset == SegmentDatasetStateDomainChange {
+			cfg.MaxInputBytes = idleHistoryCompactionMaxInputBytes
+			cfg.MaxInputRecords = idleHistoryCompactionMaxInputRecords
+			cfg.MaxSources = idleHistoryCompactionMaxSources
+		}
 	}
 	for {
 		if err := contextError(ctx); err != nil {

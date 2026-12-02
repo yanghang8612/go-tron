@@ -39,7 +39,7 @@ const (
 	// cached uncompressed and compressed .kv accessor readers.
 	DefaultImmutableAccessorCacheBytes = 64 << 20
 
-	immutableAccountRoutingMaxOpenFiles      = 4
+	immutableAccountRoutingMaxOpenFiles      = 64
 	immutableAccountRoutingDirPageMin        = 64
 	immutableAccountRoutingDirPageMax        = 512
 	immutableAccountRoutingLeafPageMin       = 64
@@ -202,9 +202,12 @@ type ImmutableReadCache struct {
 	sysBytes   int
 	sysByPath  map[string]map[immutableSystemRoutingKey]struct{}
 
-	accEntries map[immutableAccountRoutingKey]*list.Element
-	accLRU     *list.List
-	accByPath  map[string]map[immutableAccountRoutingKey]struct{}
+	accEntries   map[immutableAccountRoutingKey]*list.Element
+	accLRU       *list.List
+	accByPath    map[string]map[immutableAccountRoutingKey]struct{}
+	accPageMu    sync.Mutex
+	accDirPages  *accountRoutingPageLRU
+	accLeafPages *accountRoutingPageLRU
 
 	kvEntries map[immutableAccessorKey]*list.Element
 	kvLRU     *list.List
@@ -286,21 +289,30 @@ func evictImmutableReadCachesForPath(dir, relPath string) {
 }
 
 func newImmutableReadCache(dir string, cfg ImmutableReadCacheConfig) *ImmutableReadCache {
+	norm := normalizeImmutableReadCacheConfig(cfg)
+	leafCap := 1
+	dirCap := 1
+	if norm.AccountRoutingPageBytes > 0 {
+		leafCap = max(immutableAccountRoutingLeafPageMin, norm.AccountRoutingPageBytes/accountRoutingPageBytes)
+		dirCap = min(immutableAccountRoutingDirPageMax, max(immutableAccountRoutingDirPageMin, leafCap/8))
+	}
 	c := &ImmutableReadCache{
-		dir:         filepath.Clean(dir),
-		cfg:         normalizeImmutableReadCacheConfig(cfg),
-		metaEntries: make(map[immutableMetadataRoutingKey]*list.Element),
-		metaLRU:     list.New(),
-		metaByPath:  make(map[string]map[immutableMetadataRoutingKey]struct{}),
-		sysEntries:  make(map[immutableSystemRoutingKey]*list.Element),
-		sysLRU:      list.New(),
-		sysByPath:   make(map[string]map[immutableSystemRoutingKey]struct{}),
-		accEntries:  make(map[immutableAccountRoutingKey]*list.Element),
-		accLRU:      list.New(),
-		accByPath:   make(map[string]map[immutableAccountRoutingKey]struct{}),
-		kvEntries:   make(map[immutableAccessorKey]*list.Element),
-		kvLRU:       list.New(),
-		kvByPath:    make(map[string]map[immutableAccessorKey]struct{}),
+		dir:          filepath.Clean(dir),
+		cfg:          norm,
+		metaEntries:  make(map[immutableMetadataRoutingKey]*list.Element),
+		metaLRU:      list.New(),
+		metaByPath:   make(map[string]map[immutableMetadataRoutingKey]struct{}),
+		sysEntries:   make(map[immutableSystemRoutingKey]*list.Element),
+		sysLRU:       list.New(),
+		sysByPath:    make(map[string]map[immutableSystemRoutingKey]struct{}),
+		accEntries:   make(map[immutableAccountRoutingKey]*list.Element),
+		accLRU:       list.New(),
+		accByPath:    make(map[string]map[immutableAccountRoutingKey]struct{}),
+		accDirPages:  newAccountRoutingPageLRU(dirCap),
+		accLeafPages: newAccountRoutingPageLRU(leafCap),
+		kvEntries:    make(map[immutableAccessorKey]*list.Element),
+		kvLRU:        list.New(),
+		kvByPath:     make(map[string]map[immutableAccessorKey]struct{}),
 	}
 	registerImmutableReadCache(dir, c)
 	return c
@@ -370,6 +382,10 @@ func (c *ImmutableReadCache) Close() error {
 	}
 	c.accLRU.Init()
 	clear(c.accByPath)
+	c.accPageMu.Lock()
+	c.accDirPages.reset()
+	c.accLeafPages.reset()
+	c.accPageMu.Unlock()
 
 	for k, elem := range c.kvEntries {
 		entry := elem.Value.(*cachedAccessorReader)
@@ -867,15 +883,20 @@ func (c *ImmutableReadCache) removeSysElemLocked(elem *list.Element) {
 
 // --- Account history routing shared reader + bounded verified 4KiB page cache ---
 
-type accountRoutingPageLRUEntry struct {
+type immutableAccountPageKey struct {
+	shard immutableAccountRoutingKey
 	index uint64
-	raw   []byte
+}
+
+type accountRoutingPageLRUEntry struct {
+	key immutableAccountPageKey
+	raw []byte
 }
 
 type accountRoutingPageLRU struct {
 	cap   int
 	order *list.List
-	items map[uint64]*list.Element
+	items map[immutableAccountPageKey]*list.Element
 }
 
 func newAccountRoutingPageLRU(cap int) *accountRoutingPageLRU {
@@ -885,12 +906,12 @@ func newAccountRoutingPageLRU(cap int) *accountRoutingPageLRU {
 	return &accountRoutingPageLRU{
 		cap:   cap,
 		order: list.New(),
-		items: make(map[uint64]*list.Element, min(cap, 256)),
+		items: make(map[immutableAccountPageKey]*list.Element, min(cap, 256)),
 	}
 }
 
-func (l *accountRoutingPageLRU) get(index uint64) ([]byte, bool) {
-	elem, ok := l.items[index]
+func (l *accountRoutingPageLRU) get(key immutableAccountPageKey) ([]byte, bool) {
+	elem, ok := l.items[key]
 	if !ok {
 		return nil, false
 	}
@@ -898,18 +919,23 @@ func (l *accountRoutingPageLRU) get(index uint64) ([]byte, bool) {
 	return elem.Value.(*accountRoutingPageLRUEntry).raw, true
 }
 
-func (l *accountRoutingPageLRU) put(index uint64, raw []byte) {
-	if elem, ok := l.items[index]; ok {
+func (l *accountRoutingPageLRU) put(key immutableAccountPageKey, raw []byte) {
+	if elem, ok := l.items[key]; ok {
 		l.order.MoveToFront(elem)
 		return
 	}
 	if l.order.Len() >= l.cap {
 		back := l.order.Back()
 		l.order.Remove(back)
-		delete(l.items, back.Value.(*accountRoutingPageLRUEntry).index)
+		delete(l.items, back.Value.(*accountRoutingPageLRUEntry).key)
 	}
-	elem := l.order.PushFront(&accountRoutingPageLRUEntry{index: index, raw: raw})
-	l.items[index] = elem
+	elem := l.order.PushFront(&accountRoutingPageLRUEntry{key: key, raw: raw})
+	l.items[key] = elem
+}
+
+func (l *accountRoutingPageLRU) reset() {
+	l.order.Init()
+	clear(l.items)
 }
 
 type cachedAccountRouting struct {
@@ -917,10 +943,6 @@ type cachedAccountRouting struct {
 	file     *os.File
 	metadata *accountRoutingMetadata
 	parent   *ImmutableReadCache
-
-	pageMu    sync.Mutex
-	dirPages  *accountRoutingPageLRU
-	leafPages *accountRoutingPageLRU
 
 	// Guarded by parent.mu:
 	refs    int
@@ -936,18 +958,15 @@ func (r *cachedAccountRouting) directory(ctx context.Context, index uint64) ([]b
 	if index >= h.directories {
 		return nil, errAccountRoutingCorrupt
 	}
-	r.pageMu.Lock()
-	if page, ok := r.dirPages.get(index); ok {
-		r.pageMu.Unlock()
-		if r.parent != nil {
-			r.parent.statsAccPageHits.Add(1)
-		}
+	pageKey := immutableAccountPageKey{shard: r.key, index: index}
+	r.parent.accPageMu.Lock()
+	if page, ok := r.parent.accDirPages.get(pageKey); ok {
+		r.parent.accPageMu.Unlock()
+		r.parent.statsAccPageHits.Add(1)
 		return page, nil
 	}
-	r.pageMu.Unlock()
-	if r.parent != nil {
-		r.parent.statsAccPageMisses.Add(1)
-	}
+	r.parent.accPageMu.Unlock()
+	r.parent.statsAccPageMisses.Add(1)
 	page := make([]byte, accountRoutingPageBytes)
 	off := h.metadataBytes() + index*accountRoutingPageBytes
 	if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
@@ -970,9 +989,9 @@ func (r *cachedAccountRouting) directory(ctx context.Context, index uint64) ([]b
 	if !allZeroRoutingBytes(page[n*accountRoutingDirectoryEntryBytes:]) || index+1 < h.directories && bytes.Compare(previous, r.metadata.rootEntry(index + 1)[:21]) >= 0 {
 		return nil, errAccountRoutingCorrupt
 	}
-	r.pageMu.Lock()
-	r.dirPages.put(index, page)
-	r.pageMu.Unlock()
+	r.parent.accPageMu.Lock()
+	r.parent.accDirPages.put(pageKey, page)
+	r.parent.accPageMu.Unlock()
 	return page, nil
 }
 
@@ -984,18 +1003,15 @@ func (r *cachedAccountRouting) page(ctx context.Context, index uint64) ([]byte, 
 	if index >= h.pages {
 		return nil, errAccountRoutingCorrupt
 	}
-	r.pageMu.Lock()
-	if page, ok := r.leafPages.get(index); ok {
-		r.pageMu.Unlock()
-		if r.parent != nil {
-			r.parent.statsAccPageHits.Add(1)
-		}
+	pageKey := immutableAccountPageKey{shard: r.key, index: index}
+	r.parent.accPageMu.Lock()
+	if page, ok := r.parent.accLeafPages.get(pageKey); ok {
+		r.parent.accPageMu.Unlock()
+		r.parent.statsAccPageHits.Add(1)
 		return page, nil
 	}
-	r.pageMu.Unlock()
-	if r.parent != nil {
-		r.parent.statsAccPageMisses.Add(1)
-	}
+	r.parent.accPageMu.Unlock()
+	r.parent.statsAccPageMisses.Add(1)
 	dir, err := r.directory(ctx, index/accountRoutingDirectoryEntries)
 	if err != nil {
 		return nil, err
@@ -1034,9 +1050,9 @@ func (r *cachedAccountRouting) page(ctx context.Context, index uint64) ([]byte, 
 			return nil, errAccountRoutingCorrupt
 		}
 	}
-	r.pageMu.Lock()
-	r.leafPages.put(index, page)
-	r.pageMu.Unlock()
+	r.parent.accPageMu.Lock()
+	r.parent.accLeafPages.put(pageKey, page)
+	r.parent.accPageMu.Unlock()
 	return page, nil
 }
 
@@ -1158,9 +1174,6 @@ func (c *ImmutableReadCache) acquireAccountRouting(ctx context.Context, dir stri
 		return nil, err
 	}
 
-	leafCap := max(immutableAccountRoutingLeafPageMin, c.cfg.AccountRoutingPageBytes/accountRoutingPageBytes)
-	dirCap := min(immutableAccountRoutingDirPageMax, max(immutableAccountRoutingDirPageMin, leafCap/8))
-
 	var closers []func() error
 	c.mu.Lock()
 	if c.closed {
@@ -1184,13 +1197,11 @@ func (c *ImmutableReadCache) acquireAccountRouting(ctx context.Context, dir stri
 		c.recordEvictionLocked()
 	}
 	entry := &cachedAccountRouting{
-		key:       key,
-		file:      opened.file,
-		metadata:  opened.metadata,
-		parent:    c,
-		dirPages:  newAccountRoutingPageLRU(dirCap),
-		leafPages: newAccountRoutingPageLRU(leafCap),
-		refs:      1,
+		key:      key,
+		file:     opened.file,
+		metadata: opened.metadata,
+		parent:   c,
+		refs:     1,
 	}
 	// Ownership of opened.file moved into entry.
 	opened.file = nil

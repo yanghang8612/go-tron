@@ -19,19 +19,25 @@ import (
 )
 
 const (
-	accountRoutingHeaderBytes            = 64
-	accountRoutingPageBytes              = 4096
-	accountRoutingKeyBytes               = 21
-	accountRoutingRecordBytes            = accountRoutingKeyBytes + 8
-	accountRoutingDirectoryEntryBytes    = accountRoutingKeyBytes + sha256.Size
-	accountRoutingPageRecords            = accountRoutingPageBytes / accountRoutingRecordBytes
-	accountRoutingDirectoryEntries       = accountRoutingPageBytes / accountRoutingDirectoryEntryBytes
-	accountRoutingMaxRows                = uint64(1 << 30)
-	accountRoutingMaxMetadataBytes       = 16 << 20
-	accountRoutingMaxFileBytes           = uint64(64 << 30)
-	accountRoutingNewDictionaryKeys      = uint64(8_000_000)
-	accountRoutingExpandedDictionaryKeys = uint64(16_000_000)
-	accountRoutingExpansionMinRows       = uint64(128_000_000)
+	accountRoutingHeaderBytes             = 64
+	accountRoutingPageBytes               = 4096
+	accountRoutingKeyBytes                = 21
+	accountRoutingRecordBytes             = accountRoutingKeyBytes + 8
+	accountRoutingDirectoryEntryBytes     = accountRoutingKeyBytes + sha256.Size
+	accountRoutingPageRecords             = accountRoutingPageBytes / accountRoutingRecordBytes
+	accountRoutingDirectoryEntries        = accountRoutingPageBytes / accountRoutingDirectoryEntryBytes
+	accountRoutingMaxRows                 = uint64(1 << 30)
+	accountRoutingMaxMetadataBytes        = 16 << 20
+	accountRoutingMaxFileBytes            = uint64(64 << 30)
+	accountRoutingNewDictionaryKeys       = uint64(8_000_000)
+	accountRoutingExpandedDictionaryKeys  = uint64(16_000_000)
+	accountRoutingExpansionMinRows        = uint64(128_000_000)
+	accountRoutingShardMaxSources         = 2048
+	accountRoutingShardTargetRows         = uint64(25_000_000)
+	accountRoutingShardTargetBytes        = uint64(512 << 20)
+	accountRoutingTailShardMaxNewSources  = 256
+	accountRoutingTailShardDictionaryKeys = uint64(32_000_000)
+	accountRoutingSharedMetadataEntries   = 16
 )
 
 var accountRoutingMagic = [8]byte{'G', 'T', 'A', 'C', 'R', 'T', '0', '1'}
@@ -55,10 +61,51 @@ type accountRoutingMetadata struct {
 	covered map[[32]byte]struct{}
 }
 
-var sharedAccountRoutingMetadata struct {
-	sync.Mutex
+type accountRoutingMetadataCacheEntry struct {
 	digest [32]byte
 	value  *accountRoutingMetadata
+	charge int
+}
+
+var sharedAccountRoutingMetadata struct {
+	sync.Mutex
+	entries map[[32]byte]accountRoutingMetadataCacheEntry
+	order   [][32]byte
+	bytes   int
+}
+
+func getSharedAccountRoutingMetadata(digest [32]byte) *accountRoutingMetadata {
+	sharedAccountRoutingMetadata.Lock()
+	defer sharedAccountRoutingMetadata.Unlock()
+	if entry, ok := sharedAccountRoutingMetadata.entries[digest]; ok {
+		return entry.value
+	}
+	return nil
+}
+
+func putSharedAccountRoutingMetadata(digest [32]byte, meta *accountRoutingMetadata, charge int) {
+	if meta == nil || charge > systemHistoryRoutingMaxBytes {
+		return
+	}
+	sharedAccountRoutingMetadata.Lock()
+	defer sharedAccountRoutingMetadata.Unlock()
+	if sharedAccountRoutingMetadata.entries == nil {
+		sharedAccountRoutingMetadata.entries = make(map[[32]byte]accountRoutingMetadataCacheEntry)
+	}
+	if _, exists := sharedAccountRoutingMetadata.entries[digest]; exists {
+		return
+	}
+	for (len(sharedAccountRoutingMetadata.order) >= accountRoutingSharedMetadataEntries || sharedAccountRoutingMetadata.bytes+charge > systemHistoryRoutingMaxBytes) && len(sharedAccountRoutingMetadata.order) > 0 {
+		oldest := sharedAccountRoutingMetadata.order[0]
+		sharedAccountRoutingMetadata.order = sharedAccountRoutingMetadata.order[1:]
+		if old, ok := sharedAccountRoutingMetadata.entries[oldest]; ok {
+			sharedAccountRoutingMetadata.bytes -= old.charge
+			delete(sharedAccountRoutingMetadata.entries, oldest)
+		}
+	}
+	sharedAccountRoutingMetadata.entries[digest] = accountRoutingMetadataCacheEntry{digest: digest, value: meta, charge: charge}
+	sharedAccountRoutingMetadata.order = append(sharedAccountRoutingMetadata.order, digest)
+	sharedAccountRoutingMetadata.bytes += charge
 }
 
 type accountRoutingCachedPage struct {
@@ -80,6 +127,168 @@ func accountRoutingQuery(q StateHistoryQuery) bool {
 
 func accountRoutingRef(manifest *Manifest, from, to uint64) (SegmentRef, bool) {
 	return manifestAccountRoutingRef(manifest, from, to)
+}
+
+func accountRoutingShards(manifest *Manifest) []SegmentRef {
+	if manifest == nil {
+		return nil
+	}
+	if rows, ok := manifestAccountRoutingRows(manifest); ok {
+		if len(rows) == 0 {
+			return nil
+		}
+		out := make([]SegmentRef, len(rows))
+		for i, row := range rows {
+			out[i] = manifest.Segments[row]
+		}
+		return out
+	}
+	var out []SegmentRef
+	for _, ref := range manifest.Segments {
+		if ref.Kind == SegmentAccountHistoryRouting {
+			out = append(out, ref)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].FromTxNum < out[j].FromTxNum })
+	return out
+}
+
+func accountRoutingOverlappingShards(manifest *Manifest, from, to uint64) []SegmentRef {
+	if manifest == nil || to < from {
+		return nil
+	}
+	if rows, ok := manifestAccountRoutingRows(manifest); ok {
+		if len(rows) == 0 {
+			return nil
+		}
+		first := sort.Search(len(rows), func(i int) bool { return manifest.Segments[rows[i]].ToTxNum >= from })
+		var out []SegmentRef
+		for _, row := range rows[first:] {
+			ref := manifest.Segments[row]
+			if ref.FromTxNum > to {
+				break
+			}
+			out = append(out, ref)
+		}
+		return out
+	}
+	shards := accountRoutingShards(manifest)
+	var out []SegmentRef
+	for _, ref := range shards {
+		if ref.ToTxNum < from {
+			continue
+		}
+		if ref.FromTxNum > to {
+			break
+		}
+		out = append(out, ref)
+	}
+	return out
+}
+
+type accountRoutingBound struct {
+	bound uint64
+	found bool
+}
+
+type accountRoutingShardReader struct {
+	ref    SegmentRef
+	reader accountHistoryRoutingLookup
+	bounds map[string]accountRoutingBound
+}
+
+// accountHistoryRoutingSet manages all non-overlapping SegmentAccountHistoryRouting
+// shards intersecting a query's [fromTxNum, toTxNum] window. Each shard's key
+// lookup is performed lazily on first covered source in that shard and memoized
+// for the remainder of the query.
+type accountHistoryRoutingSet struct {
+	shards []accountRoutingShardReader
+}
+
+func openAccountHistoryRoutingSet(ctx context.Context, dir string, manifest *Manifest, fromTxNum, toTxNum uint64, immCache *ImmutableReadCache) (*accountHistoryRoutingSet, error) {
+	refs := accountRoutingOverlappingShards(manifest, fromTxNum, toTxNum)
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	set := &accountHistoryRoutingSet{
+		shards: make([]accountRoutingShardReader, 0, len(refs)),
+	}
+	for _, ref := range refs {
+		var (
+			r   accountHistoryRoutingLookup
+			err error
+		)
+		if immCache != nil {
+			r, err = immCache.acquireAccountRouting(ctx, dir, ref)
+		} else {
+			var direct *accountHistoryRoutingReader
+			direct, err = openAccountHistoryRouting(ctx, dir, ref)
+			if err == nil {
+				r = direct
+			}
+		}
+		if err != nil {
+			_ = set.Close()
+			return nil, err
+		}
+		set.shards = append(set.shards, accountRoutingShardReader{ref: ref, reader: r})
+	}
+	return set, nil
+}
+
+func (s *accountHistoryRoutingSet) Close() error {
+	if s == nil {
+		return nil
+	}
+	var firstErr error
+	for i := range s.shards {
+		if s.shards[i].reader != nil {
+			if err := s.shards[i].reader.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+			s.shards[i].reader = nil
+		}
+	}
+	s.shards = nil
+	return firstErr
+}
+
+func (s *accountHistoryRoutingSet) shardForHistory(h SegmentRef) *accountRoutingShardReader {
+	if s == nil || len(s.shards) == 0 {
+		return nil
+	}
+	i := sort.Search(len(s.shards), func(i int) bool { return s.shards[i].ref.ToTxNum >= h.FromTxNum })
+	if i == len(s.shards) {
+		return nil
+	}
+	shard := &s.shards[i]
+	if shard.ref.FromTxNum > h.FromTxNum || shard.ref.ToTxNum < h.ToTxNum {
+		return nil
+	}
+	return shard
+}
+
+func (s *accountHistoryRoutingSet) canSkip(ctx context.Context, h SegmentRef, pairID [32]byte, fromTxNum uint64, key []byte) (bool, error) {
+	shard := s.shardForHistory(h)
+	if shard == nil || shard.reader == nil || !shard.reader.coveredSource(pairID) {
+		return false, nil
+	}
+	if shard.bounds == nil {
+		shard.bounds = make(map[string]accountRoutingBound)
+	}
+	cached, ok := shard.bounds[string(key)]
+	if !ok {
+		bound, found, err := shard.reader.lookup(ctx, key)
+		if err != nil {
+			return false, err
+		}
+		cached = accountRoutingBound{bound: bound, found: found}
+		shard.bounds[string(key)] = cached
+	}
+	if !cached.found || fromTxNum > cached.bound || h.FromTxNum > cached.bound {
+		return true, nil
+	}
+	return false, nil
 }
 
 func (r *accountHistoryRoutingReader) coveredSource(id [32]byte) bool {
@@ -136,12 +345,7 @@ func openAccountHistoryRouting(ctx context.Context, dir string, ref SegmentRef) 
 	if err = contextError(ctx); err != nil {
 		return nil, err
 	}
-	sharedAccountRoutingMetadata.Lock()
-	meta := sharedAccountRoutingMetadata.value
-	if sharedAccountRoutingMetadata.digest != digest {
-		meta = nil
-	}
-	sharedAccountRoutingMetadata.Unlock()
+	meta := getSharedAccountRoutingMetadata(digest)
 	if meta == nil {
 		meta, err = decodeAccountRoutingMetadata(raw, h)
 		if err != nil {
@@ -149,12 +353,7 @@ func openAccountHistoryRouting(ctx context.Context, dir string, ref SegmentRef) 
 		}
 		// Only immutable metadata is retained. Current metadata bytes are read
 		// and hashed again on every open; data/inner-directory pages are local.
-		if len(raw)+len(meta.covered)*128 <= systemHistoryRoutingMaxBytes {
-			sharedAccountRoutingMetadata.Lock()
-			sharedAccountRoutingMetadata.digest = digest
-			sharedAccountRoutingMetadata.value = meta
-			sharedAccountRoutingMetadata.Unlock()
-		}
+		putSharedAccountRoutingMetadata(digest, meta, len(raw)+len(meta.covered)*128)
 	}
 	return &accountHistoryRoutingReader{file: f, metadata: meta}, nil
 }
@@ -600,8 +799,72 @@ func (b *accountRoutingDictionaryBudget) fits(cost uint64) bool {
 	return cost <= b.remaining
 }
 
-// BuildAccountHistoryRoutingContext writes a self-contained auxiliary object.
-// It never changes canonical state/history, advances frontiers, or publishes.
+type accountRoutingShardPolicy struct {
+	maxSources  int
+	targetRows  uint64
+	targetBytes uint64
+}
+
+func defaultAccountRoutingShardPolicy() accountRoutingShardPolicy {
+	return accountRoutingShardPolicy{
+		maxSources:  accountRoutingShardMaxSources,
+		targetRows:  accountRoutingShardTargetRows,
+		targetBytes: accountRoutingShardTargetBytes,
+	}
+}
+
+func accountRoutingShardSealed(ref SegmentRef, coveredCount int, policy accountRoutingShardPolicy) bool {
+	if policy.maxSources > 0 && coveredCount >= policy.maxSources {
+		return true
+	}
+	if policy.targetRows > 0 && ref.Rows >= policy.targetRows {
+		return true
+	}
+	if policy.targetBytes > 0 && ref.Size >= policy.targetBytes {
+		return true
+	}
+	return false
+}
+
+type accountRoutingHistorySource struct {
+	history  SegmentRef
+	accessor SegmentRef
+	pairID   [32]byte
+}
+
+func collectAccountRoutingSources(ctx context.Context, manifest *Manifest) ([]accountRoutingHistorySource, error) {
+	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
+	var sources []accountRoutingHistorySource
+	for _, history := range manifest.Segments {
+		if err := contextError(ctx); err != nil {
+			return nil, err
+		}
+		if history.Kind != SegmentHistory || history.normalizedDataset() != SegmentDatasetStateDomainChange || !isStateDomainChangeBinarySegmentPath(history.Path) {
+			continue
+		}
+		accessor, ok := cfg.HistoryAccessorRef(manifest, history)
+		if !ok {
+			return nil, errAccountRoutingCorrupt
+		}
+		sources = append(sources, accountRoutingHistorySource{
+			history:  history,
+			accessor: accessor,
+			pairID:   systemHistoryRoutingPairID(history, accessor),
+		})
+	}
+	sort.Slice(sources, func(i, j int) bool {
+		if sources[i].history.FromTxNum == sources[j].history.FromTxNum {
+			return sources[i].history.ToTxNum < sources[j].history.ToTxNum
+		}
+		return sources[i].history.FromTxNum < sources[j].history.FromTxNum
+	})
+	return sources, nil
+}
+
+// BuildAccountHistoryRoutingContext writes a self-contained auxiliary object
+// covering either an extended open tail shard, a new range-partitioned tail/gap
+// shard, or a rebuilt interior shard. It never changes canonical state/history,
+// advances frontiers, or publishes.
 func BuildAccountHistoryRoutingContext(ctx context.Context, dir string, manifest *Manifest, maxNew int) (ref SegmentRef, built bool, err error) {
 	if err = contextError(ctx); err != nil {
 		return ref, false, err
@@ -609,49 +872,220 @@ func BuildAccountHistoryRoutingContext(ctx context.Context, dir string, manifest
 	if manifest == nil || maxNew < 1 {
 		return ref, false, nil
 	}
-	var old *accountHistoryRoutingReader
-	if oldRef, ok := accountRoutingRef(manifest, 0, ^uint64(0)); ok {
-		old, err = openAccountHistoryRouting(ctx, dir, oldRef)
+	return buildAccountHistoryRoutingWithPolicy(
+		ctx,
+		dir,
+		manifest,
+		min(maxNew, systemHistoryRoutingMaxNewSources),
+		accountRoutingDictionaryBudget{remaining: accountRoutingNewDictionaryKeys},
+		defaultAccountRoutingShardPolicy(),
+		true,
+	)
+}
+
+func buildAccountHistoryRoutingWithPolicy(
+	ctx context.Context,
+	dir string,
+	manifest *Manifest,
+	maxNew int,
+	budget accountRoutingDictionaryBudget,
+	policy accountRoutingShardPolicy,
+	allowSealedRewrite bool,
+) (ref SegmentRef, built bool, err error) {
+	if err = contextError(ctx); err != nil {
+		return ref, false, err
+	}
+	if manifest == nil || maxNew < 1 {
+		return ref, false, nil
+	}
+	manifest = manifestLookupView(manifest)
+	sources, err := collectAccountRoutingSources(ctx, manifest)
+	if err != nil || len(sources) == 0 {
+		return ref, false, err
+	}
+	shards := accountRoutingShards(manifest)
+
+	// Priority 1: extend the open frontier tail shard, or start a new disjoint
+	// tail shard when the last shard is sealed (e.g. legacy multi-GB monolith).
+	if len(shards) == 0 {
+		maxAdd := maxNew
+		if policy.maxSources > 0 {
+			maxAdd = min(maxAdd, policy.maxSources)
+		}
+		return buildAccountHistoryRoutingShard(ctx, dir, sources, 0, ^uint64(0), maxAdd, nil, budget)
+	}
+
+	lastShard := shards[len(shards)-1]
+	hasTail := false
+	for _, s := range sources {
+		if s.history.FromTxNum > lastShard.ToTxNum {
+			hasTail = true
+			break
+		}
+	}
+	if hasTail {
+		lastOld, err := openAccountHistoryRouting(ctx, dir, lastShard)
 		if err != nil {
 			return ref, false, err
 		}
-		defer old.Close()
+		sealed := accountRoutingShardSealed(lastShard, len(lastOld.metadata.covered), policy)
+		if !sealed {
+			maxAdd := maxNew
+			if policy.maxSources > 0 {
+				room := policy.maxSources - len(lastOld.metadata.covered)
+				if room <= 0 {
+					sealed = true
+				} else if room < maxAdd {
+					maxAdd = room
+				}
+			}
+			if !sealed {
+				ref, built, err := buildAccountHistoryRoutingShard(ctx, dir, sources, lastShard.FromTxNum, ^uint64(0), maxAdd, lastOld, budget)
+				_ = lastOld.Close()
+				if err != nil || built {
+					return ref, built, err
+				}
+			} else {
+				_ = lastOld.Close()
+			}
+		} else {
+			_ = lastOld.Close()
+		}
+		if sealed && lastShard.ToTxNum < ^uint64(0) {
+			maxAdd := maxNew
+			if policy.maxSources > 0 {
+				maxAdd = min(maxAdd, policy.maxSources)
+			}
+			ref, built, err := buildAccountHistoryRoutingShard(ctx, dir, sources, lastShard.ToTxNum+1, ^uint64(0), maxAdd, nil, budget)
+			if err != nil || built {
+				return ref, built, err
+			}
+		}
 	}
-	return buildAccountHistoryRoutingContext(ctx, dir, manifest, min(maxNew, systemHistoryRoutingMaxNewSources), old, accountRoutingDictionaryBudget{remaining: accountRoutingNewDictionaryKeys})
+
+	// Priority 2: fill any uncovered gap strictly between existing shards (or
+	// before shards[0]) with a disjoint shard that never overlaps neighbors.
+	var prevEnd uint64
+	for idx, shard := range shards {
+		if shard.FromTxNum > 0 {
+			gapMin := prevEnd
+			if idx > 0 {
+				gapMin = prevEnd + 1
+			}
+			gapMax := shard.FromTxNum - 1
+			if gapMin <= gapMax {
+				hasGap := false
+				for _, s := range sources {
+					if s.history.FromTxNum >= gapMin && s.history.ToTxNum <= gapMax {
+						hasGap = true
+						break
+					}
+				}
+				if hasGap {
+					maxAdd := maxNew
+					if policy.maxSources > 0 {
+						maxAdd = min(maxAdd, policy.maxSources)
+					}
+					ref, built, err := buildAccountHistoryRoutingShard(ctx, dir, sources, gapMin, gapMax, maxAdd, nil, budget)
+					if err != nil || built {
+						return ref, built, err
+					}
+				}
+			}
+		}
+		prevEnd = shard.ToTxNum
+	}
+
+	// Priority 3: refresh uncovered (e.g. newly compacted) sources inside an
+	// existing shard, scoped strictly to that shard's [FromTxNum, ToTxNum].
+	// Try smaller non-sealed shards before rewriting any large sealed shard.
+	for _, rewriteSealed := range []bool{false, true} {
+		if rewriteSealed && !allowSealedRewrite {
+			break
+		}
+		for _, shard := range shards {
+			old, err := openAccountHistoryRouting(ctx, dir, shard)
+			if err != nil {
+				return ref, false, err
+			}
+			sealed := accountRoutingShardSealed(shard, len(old.metadata.covered), policy)
+			if sealed != rewriteSealed {
+				_ = old.Close()
+				continue
+			}
+			hasUncovered := false
+			for _, s := range sources {
+				if s.history.FromTxNum < shard.FromTxNum || s.history.ToTxNum > shard.ToTxNum {
+					continue
+				}
+				if _, ok := old.metadata.covered[s.pairID]; !ok {
+					hasUncovered = true
+					break
+				}
+			}
+			if !hasUncovered {
+				_ = old.Close()
+				continue
+			}
+			ref, built, err := buildAccountHistoryRoutingShard(ctx, dir, sources, shard.FromTxNum, shard.ToTxNum, maxNew, old, budget)
+			_ = old.Close()
+			if err != nil || built {
+				return ref, built, err
+			}
+		}
+	}
+	return ref, false, nil
 }
 
 func buildAccountHistoryRoutingContext(ctx context.Context, dir string, manifest *Manifest, maxNew int, old *accountHistoryRoutingReader, budget accountRoutingDictionaryBudget) (ref SegmentRef, built bool, err error) {
+	manifest = manifestLookupView(manifest)
+	sources, err := collectAccountRoutingSources(ctx, manifest)
+	if err != nil {
+		return ref, false, err
+	}
+	return buildAccountHistoryRoutingShard(ctx, dir, sources, 0, ^uint64(0), maxNew, old, budget)
+}
+
+func buildAccountHistoryRoutingShard(
+	ctx context.Context,
+	dir string,
+	sources []accountRoutingHistorySource,
+	windowMin, windowMax uint64,
+	maxNew int,
+	old *accountHistoryRoutingReader,
+	budget accountRoutingDictionaryBudget,
+) (ref SegmentRef, built bool, err error) {
 	collector, err := etl.NewCollector(etl.Options{TempDir: filepath.Join(dir, "etl"), BufferLimit: 32 << 20})
 	if err != nil {
 		return ref, false, err
 	}
 	defer collector.Close()
-	manifest = manifestLookupView(manifest)
-	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
 	var ids [][32]byte
 	from, to := ^uint64(0), uint64(0)
-	attempted, added := 0, 0
-	for _, history := range manifest.Segments {
+	added := 0
+	survivingOld := 0
+	stopAdding := false
+	for _, s := range sources {
 		if err := contextError(ctx); err != nil {
 			return ref, false, err
 		}
-		if history.Kind != SegmentHistory || history.normalizedDataset() != SegmentDatasetStateDomainChange || !isStateDomainChangeBinarySegmentPath(history.Path) {
+		history, accessor, id := s.history, s.accessor, s.pairID
+		if history.FromTxNum < windowMin || history.ToTxNum > windowMax {
 			continue
 		}
-		accessor, ok := cfg.HistoryAccessorRef(manifest, history)
-		if !ok {
-			return ref, false, errAccountRoutingCorrupt
-		}
-		id := systemHistoryRoutingPairID(history, accessor)
 		covered := false
 		if old != nil {
 			_, covered = old.metadata.covered[id]
 		}
-		if !covered {
-			if attempted >= maxNew {
+		if covered {
+			survivingOld++
+		} else {
+			if stopAdding || added >= maxNew {
+				if old == nil {
+					break
+				}
 				continue
 			}
-			attempted++
 			cost, e := accountRoutingDictionaryCost(dir, accessor)
 			if errors.Is(e, errSystemHistoryRoutingBudget) {
 				continue
@@ -660,6 +1094,12 @@ func buildAccountHistoryRoutingContext(ctx context.Context, dir string, manifest
 				return ref, false, e
 			}
 			if !budget.fits(cost) {
+				if added > 0 {
+					stopAdding = true
+					if old == nil {
+						break
+					}
+				}
 				continue
 			}
 			e = iterateHistoryRoutingSourceKeys(ctx, dir, history, accessor, func(key []byte) error {
@@ -687,6 +1127,17 @@ func buildAccountHistoryRoutingContext(ctx context.Context, dir string, manifest
 	if added == 0 {
 		return ref, false, nil
 	}
+	// If we retain rows from old, ensure header [from, to] covers old's max
+	// bound while staying strictly within [windowMin, windowMax]. If every old
+	// source was replaced (e.g. compacted), drop stale rows cleanly.
+	mergeOld := old
+	if mergeOld != nil && survivingOld == 0 {
+		mergeOld = nil
+	}
+	if mergeOld != nil {
+		from = min(from, mergeOld.metadata.header.from)
+		to = max(to, mergeOld.metadata.header.to)
+	}
 	if err = os.MkdirAll(filepath.Join(dir, "history"), 0755); err != nil {
 		return ref, false, err
 	}
@@ -702,8 +1153,8 @@ func buildAccountHistoryRoutingContext(ctx context.Context, dir string, manifest
 	defer func() { directory.Close(); os.Remove(directory.Name()) }()
 	w := &accountRoutingPageWriter{data: bufio.NewWriterSize(data, 1<<20), directories: bufio.NewWriterSize(directory, 64<<10), maxTx: to}
 	merge := &accountRoutingMerge{ctx: ctx, emit: w.put}
-	if old != nil {
-		merge.old = &accountRoutingIterator{reader: old}
+	if mergeOld != nil {
+		merge.old = &accountRoutingIterator{reader: mergeOld}
 	}
 	if _, err = loadHistoryETLContext(ctx, collector, merge); err != nil {
 		return ref, false, err
@@ -802,24 +1253,38 @@ func checkAccountHistoryRoutingContext(ctx context.Context, dir string, manifest
 	defer collector.Close()
 	manifest = manifestLookupView(manifest)
 	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
-	for _, history := range manifest.Segments {
-		if history.Kind != SegmentHistory || history.normalizedDataset() != SegmentDatasetStateDomainChange {
-			continue
-		}
+	checkHistory := func(history SegmentRef) error {
 		accessor, ok := cfg.HistoryAccessorRef(manifest, history)
 		if !ok {
-			continue
+			return nil
 		}
 		if _, covered := r.metadata.covered[systemHistoryRoutingPairID(history, accessor)]; !covered {
-			continue
+			return nil
 		}
-		if err := iterateHistoryRoutingSourceKeys(ctx, dir, history, accessor, func(key []byte) error {
+		if history.FromTxNum < ref.FromTxNum || history.ToTxNum > ref.ToTxNum {
+			return errAccountRoutingCorrupt
+		}
+		return iterateHistoryRoutingSourceKeys(ctx, dir, history, accessor, func(key []byte) error {
 			if !accountRoutingKey(key) {
 				return nil
 			}
 			return collector.PutEncoded(29, 0, func(out, _ []byte) { copy(out, key); binary.BigEndian.PutUint64(out[21:], history.ToTxNum) })
-		}); err != nil {
-			return err
+		})
+	}
+	if t := manifestHistorySources(manifest); t != nil {
+		for _, s := range t.sources {
+			if err := checkHistory(manifest.Segments[s.row]); err != nil {
+				return err
+			}
+		}
+	} else {
+		for _, history := range manifest.Segments {
+			if history.Kind != SegmentHistory || history.normalizedDataset() != SegmentDatasetStateDomainChange {
+				continue
+			}
+			if err := checkHistory(history); err != nil {
+				return err
+			}
 		}
 	}
 	it := &accountRoutingIterator{reader: r}
@@ -876,6 +1341,10 @@ func defaultAccountRoutingRefreshLimits() accountRoutingRefreshLimits {
 }
 
 func refreshAccountHistoryRoutingWithExpansionContext(ctx context.Context, dir string, busy bool, permitExtra func() bool, limits accountRoutingRefreshLimits) (bool, error) {
+	return refreshAccountHistoryRoutingWithPolicyContext(ctx, dir, busy, permitExtra, limits, defaultAccountRoutingShardPolicy())
+}
+
+func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir string, busy bool, permitExtra func() bool, limits accountRoutingRefreshLimits, policy accountRoutingShardPolicy) (bool, error) {
 	if !historyReadLeaseGate.TryRLock() {
 		return false, nil
 	}
@@ -888,15 +1357,33 @@ func refreshAccountHistoryRoutingWithExpansionContext(ctx context.Context, dir s
 		return false, err
 	}
 	manifest = manifestLookupView(manifest)
-	var old *accountHistoryRoutingReader
-	if ref, ok := accountRoutingRef(manifest, 0, ^uint64(0)); ok {
-		old, err = openAccountHistoryRouting(ctx, dir, ref)
+	shards := accountRoutingShards(manifest)
+	var lastOld *accountHistoryRoutingReader
+	coveredSets := make([]map[[32]byte]struct{}, len(shards))
+	for i, shard := range shards {
+		r, err := openAccountHistoryRouting(ctx, dir, shard)
 		if err != nil {
+			if lastOld != nil {
+				_ = lastOld.Close()
+			}
 			return false, err
 		}
-		defer old.Close()
+		coveredSets[i] = r.metadata.covered
+		if i == len(shards)-1 {
+			lastOld = r
+		} else {
+			_ = r.Close()
+		}
 	}
-	count, uncovered := 0, 0
+	if lastOld != nil {
+		defer lastOld.Close()
+	}
+
+	count, uncovered, tailUncovered := 0, 0, 0
+	var lastTo uint64
+	if len(shards) > 0 {
+		lastTo = shards[len(shards)-1].ToTxNum
+	}
 	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
 	for _, history := range manifest.Segments {
 		if history.Kind != SegmentHistory || history.normalizedDataset() != SegmentDatasetStateDomainChange {
@@ -907,23 +1394,48 @@ func refreshAccountHistoryRoutingWithExpansionContext(ctx context.Context, dir s
 		if !ok {
 			continue
 		}
-		if old == nil {
+		if len(shards) == 0 {
 			uncovered++
-		} else if _, ok := old.metadata.covered[systemHistoryRoutingPairID(history, accessor)]; !ok {
+			tailUncovered++
+			continue
+		}
+		if history.FromTxNum > lastTo {
+			uncovered++
+			tailUncovered++
+			continue
+		}
+		id := systemHistoryRoutingPairID(history, accessor)
+		idx := sort.Search(len(shards), func(i int) bool { return shards[i].ToTxNum >= history.FromTxNum })
+		if idx == len(shards) || shards[idx].FromTxNum > history.FromTxNum || shards[idx].ToTxNum < history.ToTxNum {
+			uncovered++
+			continue
+		}
+		if _, ok := coveredSets[idx][id]; !ok {
 			uncovered++
 		}
 	}
-	if count < systemHistoryRoutingMaxNewSources && old == nil || uncovered == 0 || busy && uncovered < systemHistoryRoutingMaxNewSources {
+	if count < systemHistoryRoutingMaxNewSources && len(shards) == 0 || uncovered == 0 || busy && uncovered < systemHistoryRoutingMaxNewSources {
 		return false, nil
 	}
+
+	// For a new or small unsealed tail shard (no multi-GB monolith rewrite),
+	// use a wider per-pass budget when running with production default limits
+	// so deep-cold frontier catch-up converges rapidly.
+	maxNew := systemHistoryRoutingMaxNewSources
 	budget := accountRoutingDictionaryBudget{remaining: limits.baseKeys}
-	if busy && old != nil && old.metadata.header.rows >= limits.expansionMinRows &&
-		old.metadata.header.rows <= accountRoutingMaxRows-accountRoutingExpandedDictionaryKeys &&
-		len(old.metadata.covered) <= systemHistoryRoutingMaxSources-systemHistoryRoutingMaxNewSources {
+	if tailUncovered > 0 && limits.baseKeys >= accountRoutingNewDictionaryKeys {
+		maxNew = accountRoutingTailShardMaxNewSources
+		if budget.remaining < accountRoutingTailShardDictionaryKeys {
+			budget.remaining = accountRoutingTailShardDictionaryKeys
+		}
+	}
+	if busy && lastOld != nil && lastOld.metadata.header.rows >= limits.expansionMinRows &&
+		lastOld.metadata.header.rows <= accountRoutingMaxRows-accountRoutingExpandedDictionaryKeys &&
+		len(lastOld.metadata.covered) <= systemHistoryRoutingMaxSources-systemHistoryRoutingMaxNewSources {
 		budget.extra = limits.extraKeys
 		budget.permitExtra = permitExtra
 	}
-	ref, built, err := buildAccountHistoryRoutingContext(ctx, dir, manifest, systemHistoryRoutingMaxNewSources, old, budget)
+	ref, built, err := buildAccountHistoryRoutingWithPolicy(ctx, dir, manifest, maxNew, budget, policy, !busy)
 	if err != nil || !built {
 		return false, err
 	}

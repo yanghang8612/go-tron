@@ -369,8 +369,8 @@ func TestLoadProductionManifestReadOnlyMarksImmutableValidatedAndClonesClearIt(t
 	if err != nil {
 		t.Fatalf("LoadProductionManifestReadOnly: %v", err)
 	}
-	if !ro.immutableValidated {
-		t.Fatal("expected cached read-only manifest to be marked immutableValidated")
+	if !isCachedImmutableValidatedManifest(ro) {
+		t.Fatal("expected cached read-only manifest to be resident as immutable-validated")
 	}
 	if err := ro.Validate(); err != nil {
 		t.Fatalf("read-only Validate: %v", err)
@@ -379,14 +379,14 @@ func TestLoadProductionManifestReadOnlyMarksImmutableValidatedAndClonesClearIt(t
 		t.Fatal("expected empty manifest HasCodeSnapshotAtOrBefore(10) == false")
 	}
 
-	// Mutable clones must clear immutableValidated so post-clone mutations are
-	// still validated thoroughly.
+	// Mutable clones must not match the resident immutable-validated pointer so
+	// post-clone mutations are still validated thoroughly.
 	mut, err := LoadProductionManifest(dir)
 	if err != nil {
 		t.Fatalf("LoadProductionManifest: %v", err)
 	}
-	if mut.immutableValidated {
-		t.Fatal("expected mutable LoadProductionManifest clone to clear immutableValidated")
+	if isCachedImmutableValidatedManifest(mut) {
+		t.Fatal("expected mutable LoadProductionManifest clone not to be immutable-validated")
 	}
 	mut.Version = CurrentManifestVersion + 99
 	if err := mut.Validate(); err == nil {
@@ -394,8 +394,8 @@ func TestLoadProductionManifestReadOnlyMarksImmutableValidatedAndClonesClearIt(t
 	}
 
 	cloned := cloneManifest(ro)
-	if cloned.immutableValidated {
-		t.Fatal("expected cloneManifest(ro) to clear immutableValidated")
+	if isCachedImmutableValidatedManifest(cloned) {
+		t.Fatal("expected cloneManifest(ro) not to be immutable-validated")
 	}
 
 	// Verify Manifest.HasCodeSnapshotAtOrBefore matches CodeDomain latest refs.

@@ -286,10 +286,10 @@ func VerifyActiveHistoryRoutingForRetiredContext(
 	}
 	started := time.Now()
 	var (
-		wantSmall   bool
-		wantSystem  bool
-		wantAccount bool
-		retiredMeta []SegmentRef
+		wantSmall      bool
+		wantSystem     bool
+		retiredAccount []SegmentRef
+		retiredMeta    []SegmentRef
 	)
 	for _, ref := range retiredRoutingRefs {
 		switch ref.Kind {
@@ -298,7 +298,7 @@ func VerifyActiveHistoryRoutingForRetiredContext(
 		case SegmentSystemHistoryRouting:
 			wantSystem = true
 		case SegmentAccountHistoryRouting:
-			wantAccount = true
+			retiredAccount = append(retiredAccount, ref)
 		case SegmentMetadataHistoryRouting:
 			retiredMeta = append(retiredMeta, ref)
 		default:
@@ -306,6 +306,7 @@ func VerifyActiveHistoryRoutingForRetiredContext(
 		}
 	}
 
+	var activeAccount []SegmentRef
 	var activeMeta []SegmentRef
 	verified := 0
 	for _, ref := range manifest.Segments {
@@ -333,8 +334,24 @@ func VerifyActiveHistoryRoutingForRetiredContext(
 			}
 			verified++
 		case SegmentAccountHistoryRouting:
-			if !wantAccount {
-				continue
+			if len(retiredAccount) > 0 {
+				activeAccount = append(activeAccount, ref)
+			}
+		case SegmentMetadataHistoryRouting:
+			if len(retiredMeta) > 0 {
+				activeMeta = append(activeMeta, ref)
+			}
+		}
+	}
+
+	if len(retiredAccount) > 0 {
+		// Account routing shards are independent range-partitioned derived
+		// filters. Authenticate only overlapping active replacements rather than
+		// re-hashing multi-gigabyte unrelated shards on every tail refresh.
+		targetAccount := FilterOverlappingRefs(activeAccount, retiredAccount)
+		for _, ref := range targetAccount {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 			if err := checkSegmentFileMetadataContext(ctx, dir, ref, true); err != nil {
 				return err
@@ -345,10 +362,6 @@ func VerifyActiveHistoryRoutingForRetiredContext(
 			}
 			_ = reader.Close()
 			verified++
-		case SegmentMetadataHistoryRouting:
-			if len(retiredMeta) > 0 {
-				activeMeta = append(activeMeta, ref)
-			}
 		}
 	}
 
