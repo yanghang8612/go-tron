@@ -445,6 +445,33 @@ func checkMetadataHistoryRoutingContext(ctx context.Context, dir string, manifes
 	}
 	manifest = manifestLookupView(manifest)
 	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
+	if table := manifestHistorySources(manifest); table != nil {
+		for id, want := range rows {
+			if err := contextError(ctx); err != nil {
+				return err
+			}
+			idx, ok := table.byID[id]
+			if !ok {
+				continue
+			}
+			h := manifest.Segments[table.sources[idx].row]
+			a, ok := cfg.HistoryAccessorRef(manifest, h)
+			if !ok {
+				continue
+			}
+			if h.FromTxNum < ref.FromTxNum || h.ToTxNum > ref.ToTxNum {
+				return errors.New("snapshots: metadata source outside page")
+			}
+			actual, err := metadataHistorySourceFilter(ctx, dir, h, a)
+			if err != nil {
+				return err
+			}
+			if actual.count != want.count || !bytes.Equal(actual.bits, want.bits) {
+				return errors.New("snapshots: metadata routing source proof mismatch")
+			}
+		}
+		return contextError(ctx)
+	}
 	for _, h := range manifest.Segments {
 		if h.Kind != SegmentHistory || h.normalizedDataset() != SegmentDatasetStateDomainChange {
 			continue

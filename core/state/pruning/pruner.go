@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -84,6 +86,11 @@ type PrunerConfig struct {
 	// SnapshotDir points at the snapshot manifest directory used by snap mode
 	// to decide when hot StateDomainChanges are safely covered by snapshots.
 	SnapshotDir string
+	// ChainFreezerVerificationCache optionally shares the process-wide
+	// chain-freezer and event-log verification cache with retired-file
+	// preflight verification so event-log compaction retirements reuse
+	// persisted proofs instead of re-decoding the full archive.
+	ChainFreezerVerificationCache *snapshots.ChainFreezerVerificationCache
 
 	// MaxSyncLag defers pruning while the node is still catching up and the
 	// sync service can report more than this many blocks remaining. A zero
@@ -155,6 +162,8 @@ type Pruner struct {
 	cfg                       PrunerConfig
 	metrics                   prunerMetrics
 	coverageVerificationCache *snapshotCoverageVerificationCache
+	chainFreezerCacheOnce     sync.Once
+	chainFreezerCache         *snapshots.ChainFreezerVerificationCache
 	historyChunkGC            historyChunkGCState
 
 	quit chan struct{}
@@ -569,12 +578,13 @@ func (p *Pruner) RecordTrustedSnapshotSegments(refs []snapshots.SegmentRef) erro
 	return nil
 }
 
-// verifyActiveSnapshotManifest is the retired-file deletion gate. When every
-// retired candidate belongs to state history, only the active state-history
-// triples can be affected by their removal; avoid re-reading unrelated event,
-// bloom, latest and chain-freezer families. Mixed retirements retain the full
-// manifest gate. A destructive gate always re-hashes a same-process memory hit
-// immediately before allowing old fallback files to be removed.
+// verifyActiveSnapshotManifest is the retired-file deletion gate. It scopes
+// active-view authentication to the families actually present for deletion on
+// disk (state-domain history, event-logs, and derived history routing) and,
+// when retired ranges are completely covered by active compaction
+// replacements, re-authenticates those overlapping replacements from disk
+// instead of scanning unrelated multi-hundred-GiB archives. Unknown or other
+// retired families retain the exhaustive VerifyLoadedManifestFiles gate.
 func (p *Pruner) verifyActiveSnapshotManifest(ctx context.Context, dir string, manifest *snapshots.Manifest) error {
 	if p == nil || p.coverageVerificationCache == nil {
 		_, err := snapshots.VerifyLoadedManifestFiles(dir, manifest, snapshots.VerifyManifestOptions{Context: ctx})
@@ -601,33 +611,134 @@ func (p *Pruner) verifyActiveSnapshotManifest(ctx context.Context, dir string, m
 		}
 		return nil
 	}
+
+	candidates := presentRetiredSegmentRefs(dir, manifest)
+	retiredStateHistory, retiredEventLogs, retiredRouting, hasOther := partitionRetiredSegmentRefs(candidates)
 	var err error
-	if manifestRetiresOnlyStateHistory(manifest) {
-		refs := make([]snapshots.SegmentRef, 0, len(manifest.Segments)/3)
-		for _, ref := range manifest.Segments {
-			if ref.Dataset != snapshots.SegmentDatasetStateDomainChange || ref.Kind != snapshots.SegmentHistory {
-				continue
-			}
-			refs = append(refs, ref)
-		}
-		workers := min(runtime.GOMAXPROCS(0), maxRetiredHistoryVerifyWorkers, len(refs))
-		if workers > 1 {
-			log.Info("Verifying active domain snapshot histories in parallel", "operation", "retired active-view gate", "segments", len(refs), "workers", workers)
-		}
-		err = verifySnapshotHistoryRefsConcurrently(ctx, refs, workers, func(ctx context.Context, ref snapshots.SegmentRef) error {
-			return verifyHistory(ctx, dir, manifest, ref)
-		})
-	} else {
+	retainFullHistory := false
+	if len(candidates) == 0 || hasOther {
 		_, err = snapshots.VerifyLoadedManifestFiles(dir, manifest, snapshots.VerifyManifestOptions{
 			Context:                    ctx,
 			StateDomainHistoryVerifier: verifyHistory,
 		})
+		retainFullHistory = true
+	} else {
+		if len(retiredStateHistory) > 0 {
+			activeHistories := make([]snapshots.SegmentRef, 0, len(manifest.Segments)/3)
+			for _, ref := range manifest.Segments {
+				if ref.NormalizedDataset() != snapshots.SegmentDatasetStateDomainChange || ref.Kind != snapshots.SegmentHistory {
+					continue
+				}
+				activeHistories = append(activeHistories, ref)
+			}
+			scoped := snapshots.TxRangesCoverAll(retiredStateHistory, activeHistories)
+			targetRefs := activeHistories
+			if scoped {
+				targetRefs = snapshots.FilterOverlappingRefs(activeHistories, retiredStateHistory)
+			} else {
+				retainFullHistory = true
+			}
+			workers := min(runtime.GOMAXPROCS(0), maxRetiredHistoryVerifyWorkers, len(targetRefs))
+			if len(targetRefs) > 1 {
+				log.Info("Verifying active snapshot histories",
+					"operation", "retired active-view gate",
+					"segments", len(targetRefs),
+					"totalSegments", len(activeHistories),
+					"scoped", scoped,
+					"workers", workers)
+			}
+			err = verifySnapshotHistoryRefsConcurrently(ctx, targetRefs, workers, func(ctx context.Context, ref snapshots.SegmentRef) error {
+				return verifyHistory(ctx, dir, manifest, ref)
+			})
+		}
+		if err == nil && len(retiredEventLogs) > 0 {
+			err = snapshots.VerifyActiveEventLogsForRetiredContext(ctx, dir, manifest, retiredEventLogs, p.eventLogVerificationCache())
+		}
+		if err == nil && len(retiredRouting) > 0 {
+			err = snapshots.VerifyActiveHistoryRoutingForRetiredContext(ctx, dir, manifest, retiredRouting)
+		}
 	}
-	if err == nil {
+	if err == nil && retainFullHistory {
 		err = p.coverageVerificationCache.retain(active)
 	}
 	p.updateMetrics()
 	return err
+}
+
+func (p *Pruner) eventLogVerificationCache() *snapshots.ChainFreezerVerificationCache {
+	if p == nil {
+		return nil
+	}
+	if p.cfg.ChainFreezerVerificationCache != nil {
+		return p.cfg.ChainFreezerVerificationCache
+	}
+	p.chainFreezerCacheOnce.Do(func() {
+		if p.cfg.SnapshotDir != "" {
+			p.chainFreezerCache = snapshots.NewChainFreezerVerificationCache(p.cfg.SnapshotDir)
+		}
+	})
+	return p.chainFreezerCache
+}
+
+func presentRetiredSegmentRefs(dir string, manifest *snapshots.Manifest) []snapshots.SegmentRef {
+	if manifest == nil || len(manifest.Retired) == 0 {
+		return nil
+	}
+	activePaths := make(map[string]struct{}, len(manifest.Segments))
+	for _, ref := range manifest.Segments {
+		activePaths[ref.Path] = struct{}{}
+	}
+	seen := make(map[string]struct{}, len(manifest.Retired))
+	var (
+		present   []snapshots.SegmentRef
+		nonActive []snapshots.SegmentRef
+	)
+	for _, ref := range manifest.Retired {
+		if _, ok := activePaths[ref.Path]; ok {
+			continue
+		}
+		if _, ok := seen[ref.Path]; ok {
+			continue
+		}
+		seen[ref.Path] = struct{}{}
+		nonActive = append(nonActive, ref)
+		if dir != "" {
+			if st, err := os.Lstat(filepath.Join(dir, ref.Path)); err == nil && !st.IsDir() {
+				present = append(present, ref)
+			}
+		}
+	}
+	if len(present) > 0 {
+		return present
+	}
+	return nonActive
+}
+
+func partitionRetiredSegmentRefs(refs []snapshots.SegmentRef) (stateHistory, eventLogs, routing []snapshots.SegmentRef, hasOther bool) {
+	for _, ref := range refs {
+		switch ref.NormalizedDataset() {
+		case snapshots.SegmentDatasetStateDomainChange:
+			switch ref.Kind {
+			case snapshots.SegmentHistory, snapshots.SegmentAccessor, snapshots.SegmentInverted:
+				stateHistory = append(stateHistory, ref)
+			case snapshots.SegmentSmallSystemHistoryRouting, snapshots.SegmentSystemHistoryRouting,
+				snapshots.SegmentAccountHistoryRouting, snapshots.SegmentMetadataHistoryRouting:
+				routing = append(routing, ref)
+			default:
+				hasOther = true
+			}
+		case snapshots.SegmentDatasetEventLog:
+			switch ref.Kind {
+			case snapshots.SegmentEventLog, snapshots.SegmentEventLogIndex:
+				eventLogs = append(eventLogs, ref)
+			default:
+				hasOther = true
+			}
+		default:
+			hasOther = true
+		}
+	}
+	return stateHistory, eventLogs, routing, hasOther
 }
 
 func verifySnapshotHistoryRefsConcurrently(ctx context.Context, refs []snapshots.SegmentRef, workers int, verify func(context.Context, snapshots.SegmentRef) error) error {
@@ -688,23 +799,6 @@ send:
 		return firstErr
 	}
 	return ctx.Err()
-}
-
-func manifestRetiresOnlyStateHistory(manifest *snapshots.Manifest) bool {
-	if manifest == nil || len(manifest.Retired) == 0 {
-		return false
-	}
-	for _, ref := range manifest.Retired {
-		if ref.Dataset != snapshots.SegmentDatasetStateDomainChange {
-			return false
-		}
-		switch ref.Kind {
-		case snapshots.SegmentHistory, snapshots.SegmentAccessor, snapshots.SegmentInverted:
-		default:
-			return false
-		}
-	}
-	return true
 }
 
 func (p *Pruner) recordRetiredVerificationCanceled() {
