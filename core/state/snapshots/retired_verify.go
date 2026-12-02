@@ -353,10 +353,12 @@ func VerifyActiveHistoryRoutingForRetiredContext(
 	}
 
 	if len(retiredMeta) > 0 {
-		targetMeta := activeMeta
-		if TxRangesCoverAll(retiredMeta, activeMeta) {
-			targetMeta = FilterOverlappingRefs(activeMeta, retiredMeta)
-		}
+		// Metadata routing pages are independent per-range derived filters;
+		// rebuilding a compacted sub-range retires the old page while
+		// intentionally letting uncovered neighbors fall back to canonical
+		// history accessors. Authenticate every overlapping active replacement
+		// without re-reading tens of thousands of unrelated pages.
+		targetMeta := FilterOverlappingRefs(activeMeta, retiredMeta)
 		for _, ref := range targetMeta {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -370,6 +372,7 @@ func VerifyActiveHistoryRoutingForRetiredContext(
 
 	coldSnapshotLog.Info("Verified active history-routing files",
 		"verified", verified,
+		"totalMeta", len(activeMeta),
 		"retired", len(retiredRoutingRefs),
 		"elapsed", time.Since(started).Round(time.Millisecond))
 	return nil

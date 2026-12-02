@@ -1,6 +1,7 @@
 package snapshots
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -95,5 +96,153 @@ func TestHistoryCPUBudgetRealPublicationKeepsDeadlineAndGate(t *testing.T) {
 	next, err := r.OnePass()
 	if err != nil || next.HistoryBuildAttempted || !next.HistoryRateLimited || r.historyNotBefore.Load() != deadline {
 		t.Fatalf("short deadline was bypassed or extended by retry: %+v %v", next, err)
+	}
+}
+
+func TestIdleBacklogDrainUsesCatchupCooldownInsteadOfDefaultGateCooldown(t *testing.T) {
+	t.Run("idle-lag-backlog-uses-catchup-cooldown", func(t *testing.T) {
+		r := throughputFixture(t)
+		r.chain.(*coldBuilderChain).syncRemainingOK = false
+		r.cfg.HeavyWorkGate = maintenance.NewHeavyWorkGateWithCooldown(15 * time.Second)
+		r.cfg.HistoryLoadProbe = func() maintenance.StoragePressure { return healthyHistoryLoad(time.Now()) }
+		r.historyLoad.level, r.historyLoad.good = 3, 3
+		r.historyLoad.sample = healthyHistoryLoad(time.Now())
+		r.historyLoad.lastAccepted = time.Now()
+		r.historyLoad.syncSeenAt = time.Time{}
+
+		result, err := r.OnePass()
+		if err != nil || !result.Built {
+			t.Fatalf("idle backlog pass: %+v err=%v", result, err)
+		}
+		if result.HistoryAccelerated {
+			t.Fatalf("expected idle HistoryAccelerated=false, got %+v", result)
+		}
+		if rem := r.cfg.HeavyWorkGate.CooldownRemaining(); rem <= 0 || rem > historyCPUBurstRecovery {
+			t.Fatalf("idle backlog gate cooldown = %s, want <= %s (not 15s default)", rem, historyCPUBurstRecovery)
+		}
+	})
+
+	t.Run("idle-pressure-uses-catchup-cooldown", func(t *testing.T) {
+		r := throughputFixture(t)
+		r.chain.(*coldBuilderChain).syncRemainingOK = false
+		r.cfg.CatchupUnthrottledLagBlocks = 1_000_000
+		r.cfg.HeavyWorkGate = maintenance.NewHeavyWorkGateWithCooldown(15 * time.Second)
+		r.cfg.HistoryPressureProbe = func(context.Context) (HistoryPressure, error) {
+			return HistoryPressure{HotHistoryBytes: 200, HotHistoryBytesAvailable: true, FreeBytes: 200, FreeBytesAvailable: true}, nil
+		}
+		r.historyLoad.syncSeenAt = time.Time{}
+
+		result, err := r.OnePass()
+		if err != nil || !result.Built || !result.HistoryPressureActive {
+			t.Fatalf("idle pressured pass: %+v err=%v", result, err)
+		}
+		if rem := r.cfg.HeavyWorkGate.CooldownRemaining(); rem <= 0 || rem > 3*time.Second {
+			t.Fatalf("idle pressured gate cooldown = %s, want <= 3s (not 15s default)", rem)
+		}
+	})
+
+	t.Run("steady-state-idle-keeps-default-cooldown", func(t *testing.T) {
+		r := throughputFixture(t)
+		r.chain.(*coldBuilderChain).syncRemainingOK = false
+		r.cfg.CatchupUnthrottledLagBlocks = 1_000_000
+		r.cfg.HeavyWorkGate = maintenance.NewHeavyWorkGateWithCooldown(15 * time.Second)
+		r.historyLoad.syncSeenAt = time.Time{}
+
+		result, err := r.OnePass()
+		if err != nil || !result.Built || result.HistoryPressureActive {
+			t.Fatalf("steady idle pass: %+v err=%v", result, err)
+		}
+		if rem := r.cfg.HeavyWorkGate.CooldownRemaining(); rem <= 3*time.Second {
+			t.Fatalf("steady idle gate cooldown = %s, want default ~15s", rem)
+		}
+	})
+}
+
+func TestIdleThroughputCompactionSchedulesCooldownRetryInsteadOfIntervalSleep(t *testing.T) {
+	newRunner := func(dir string, probe func() maintenance.StoragePressure) *Runner {
+		r := NewRunner(nil, Config{
+			Dir:                      dir,
+			Enabled:                  true,
+			HistoryDataset:           SegmentDatasetStateDomainChange,
+			HistoryCatchupMode:       HistoryCatchupThroughput,
+			CatchupHeavyWorkCooldown: 3 * time.Second,
+			MaxCompactionPasses:      1,
+			CompactMaxSteps:          2,
+			HeavyWorkGate:            maintenance.NewHeavyWorkGateWithCooldown(15 * time.Second),
+			HistoryLoadProbe:         probe,
+		})
+		t.Cleanup(r.cancel)
+		r.historyLoad.syncSeenAt = time.Time{}
+		return r
+	}
+
+	// Healthy storage: productive idle compaction uses CatchupHeavyWorkCooldown
+	// (<= 3s) instead of the 15s default gate cooldown and schedules retry
+	// instead of sleeping for the 60s maintenance interval.
+	dirHealthy, _, _ := routingFixture(t)
+	healthy := newRunner(dirHealthy, func() maintenance.StoragePressure { return healthyHistoryLoad(time.Now()) })
+	healthy.historyLoad.level, healthy.historyLoad.good = 3, 3
+	healthy.historyLoad.sample = healthyHistoryLoad(time.Now())
+	healthy.historyLoad.lastAccepted = time.Now()
+
+	res1, err := healthy.compactHistory(context.Background(), false)
+	if err != nil || (!res1.Merged && !res1.RoutingBuilt && !res1.EventLogsCompacted) {
+		t.Fatalf("healthy idle compaction: %+v err=%v", res1, err)
+	}
+	if rem := healthy.cfg.HeavyWorkGate.CooldownRemaining(); rem <= 0 || rem > 3*time.Second {
+		t.Fatalf("healthy idle compaction gate cooldown = %s, want <= 3s", rem)
+	}
+	if res1.RetryAfter <= 0 || res1.RetryAfter > 3*time.Second || res1.RetryDeadline.IsZero() {
+		t.Fatalf("healthy idle compaction retry = %s / %v, want (0, 3s]", res1.RetryAfter, res1.RetryDeadline)
+	}
+
+	// Pressured storage (level=1, not hard): keeps 15s default gate backoff
+	// while still scheduling a bounded retry instead of a 60s interval sleep.
+	dirPressured, _, _ := routingFixture(t)
+	pressuredSample := healthyHistoryLoad(time.Now())
+	pressuredSample.L0Sublevels = pressuredSample.L0CompactionThreshold
+	pressured := newRunner(dirPressured, func() maintenance.StoragePressure { return pressuredSample })
+	pressured.historyLoad.level = 1
+	pressured.historyLoad.sample = pressuredSample
+	pressured.historyLoad.lastAccepted = time.Now()
+
+	res2, err := pressured.compactHistory(context.Background(), false)
+	if err != nil || (!res2.Merged && !res2.RoutingBuilt && !res2.EventLogsCompacted) {
+		t.Fatalf("pressured idle compaction: %+v err=%v", res2, err)
+	}
+	if rem := pressured.cfg.HeavyWorkGate.CooldownRemaining(); rem <= 3*time.Second {
+		t.Fatalf("pressured idle compaction gate cooldown = %s, want default ~15s", rem)
+	}
+	if res2.RetryAfter <= 3*time.Second || res2.RetryDeadline.IsZero() {
+		t.Fatalf("pressured idle compaction retry = %s / %v, want > 3s bounded retry", res2.RetryAfter, res2.RetryDeadline)
+	}
+
+	// Once no compaction or routing work remains, no retry is armed so the
+	// lifecycle returns to its quiet maintenance ticker.
+	drain := NewRunner(nil, Config{
+		Dir:                      dirHealthy,
+		Enabled:                  true,
+		HistoryDataset:           SegmentDatasetStateDomainChange,
+		HistoryCatchupMode:       HistoryCatchupThroughput,
+		CatchupHeavyWorkCooldown: 3 * time.Second,
+		MaxCompactionPasses:      1,
+		CompactMaxSteps:          2,
+		HeavyWorkGate:            maintenance.NewHeavyWorkGate(),
+	})
+	t.Cleanup(drain.cancel)
+	drain.historyLoad.syncSeenAt = time.Time{}
+	var settled HistoryCompactionResult
+	for range 32 {
+		r, err := drain.compactHistory(context.Background(), false)
+		if err != nil {
+			t.Fatalf("drain compactHistory: %v", err)
+		}
+		if !r.Merged && !r.RoutingBuilt && !r.EventLogsCompacted {
+			settled = r
+			break
+		}
+	}
+	if settled.RetryAfter != 0 || !settled.RetryDeadline.IsZero() {
+		t.Fatalf("settled idle compaction armed retry = %+v, want zero", settled)
 	}
 }
