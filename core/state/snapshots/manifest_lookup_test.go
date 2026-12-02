@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+
+	"github.com/tronprotocol/go-tron/common"
 )
 
 func TestManifestLookupPreservesCompanionIdentity(t *testing.T) {
@@ -174,6 +176,86 @@ func TestManifestLookupFreezerOrderingAndConcurrentCopies(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestManifestLookupLatestIndexAndCodePrecheck(t *testing.T) {
+	base := manifestValidationFixture(2048)
+	emptyMgr := newPinnedManager(t.TempDir(), manifestLookupView(cloneManifest(base)), nil)
+	if has, err := emptyMgr.HasCodeSnapshotAtOrBefore(100_000); err != nil || has {
+		t.Fatalf("empty latest HasCodeSnapshotAtOrBefore = (%v, %v), want (false, nil)", has, err)
+	}
+	if _, ok, err := emptyMgr.LatestStateTxNum(); err != nil || ok {
+		t.Fatalf("empty latest LatestStateTxNum = (%v, %v), want (false, nil)", ok, err)
+	}
+	if code, ok, err := emptyMgr.GetCodeAtOrBefore(common.Hash{0xaa}, 100_000); err != nil || ok || code != nil {
+		t.Fatalf("empty latest GetCodeAtOrBefore = (%x, %v, %v), want (nil, false, nil)", code, ok, err)
+	}
+
+	withLatest := cloneManifest(base)
+	accountLatest := SegmentRef{
+		Dataset:   SegmentDatasetAccountLatest,
+		Kind:      SegmentLatest,
+		FromTxNum: 0,
+		ToTxNum:   100,
+		Path:      "latest/account-0-100.seg",
+	}
+	codeLatest := SegmentRef{
+		Dataset:   SegmentDatasetCode,
+		Kind:      SegmentLatest,
+		FromTxNum: 50,
+		ToTxNum:   200,
+		Path:      "latest/code-50-200.seg",
+	}
+	withLatest.Segments = append(withLatest.Segments, accountLatest, codeLatest)
+	indexed := manifestLookupView(withLatest)
+
+	collect := func(m *Manifest) []SegmentRef {
+		var out []SegmentRef
+		visitLatestRefs(m, func(ref SegmentRef) bool {
+			out = append(out, ref)
+			return true
+		})
+		return out
+	}
+	want := collect(withLatest)
+	if len(want) != 2 || want[0] != accountLatest || want[1] != codeLatest {
+		t.Fatalf("unindexed visitLatestRefs = %+v, want [%+v, %+v]", want, accountLatest, codeLatest)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 100 {
+				if got := collect(indexed); !reflect.DeepEqual(got, want) {
+					t.Errorf("indexed visitLatestRefs = %+v, want %+v", got, want)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	mgr := newPinnedManager(t.TempDir(), indexed, nil)
+	if _, ok, err := mgr.LatestStateTxNum(); err != nil || !ok {
+		t.Fatalf("LatestStateTxNum with latest refs = (%v, %v), want (true, nil)", ok, err)
+	}
+	for _, tc := range []struct {
+		txNum uint64
+		want  bool
+	}{
+		{txNum: 0, want: false},
+		{txNum: 49, want: false},
+		{txNum: 50, want: true},
+		{txNum: 150, want: true},
+		{txNum: 200, want: true},
+		{txNum: 500, want: true},
+	} {
+		got, err := mgr.HasCodeSnapshotAtOrBefore(tc.txNum)
+		if err != nil || got != tc.want {
+			t.Fatalf("HasCodeSnapshotAtOrBefore(%d) = (%v, %v), want (%v, nil)", tc.txNum, got, err, tc.want)
+		}
+	}
 }
 
 func BenchmarkManifestDerivedLookups(b *testing.B) {
