@@ -79,12 +79,15 @@ func accountRoutingQuery(q StateHistoryQuery) bool {
 }
 
 func accountRoutingRef(manifest *Manifest, from, to uint64) (SegmentRef, bool) {
-	for _, ref := range manifest.Segments {
-		if ref.Kind == SegmentAccountHistoryRouting && ref.ToTxNum >= from && ref.FromTxNum <= to {
-			return ref, true
-		}
+	return manifestAccountRoutingRef(manifest, from, to)
+}
+
+func (r *accountHistoryRoutingReader) coveredSource(id [32]byte) bool {
+	if r == nil || r.metadata == nil {
+		return false
 	}
-	return SegmentRef{}, false
+	_, ok := r.metadata.covered[id]
+	return ok
 }
 
 func openAccountHistoryRouting(ctx context.Context, dir string, ref SegmentRef) (reader *accountHistoryRoutingReader, err error) {

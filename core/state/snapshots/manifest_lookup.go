@@ -15,14 +15,19 @@ import (
 const manifestLookupMaxReferences = 1 << 20
 
 type manifestLookup struct {
-	paths       []uint32
-	freezer     []uint32 // same descending range order as chainFreezerRefs
-	historyOnce sync.Once
-	history     *historySourceTable
-	eventOnce   sync.Once
-	events      []uint32 // ascending, non-overlapping event source ranges
-	latestOnce  sync.Once
-	latest      []uint32 // manifest row order of SegmentLatest refs
+	paths                 []uint32
+	freezer               []uint32 // same descending range order as chainFreezerRefs
+	historyOnce           sync.Once
+	history               *historySourceTable
+	eventOnce             sync.Once
+	events                []uint32 // ascending, non-overlapping event source ranges
+	latestOnce            sync.Once
+	latest                []uint32 // manifest row order of SegmentLatest refs
+	routingOnce           sync.Once
+	metadataRouting       []uint32 // ascending FromTxNum order of SegmentMetadataHistoryRouting refs
+	accountRouting        []uint32 // manifest order of SegmentAccountHistoryRouting refs
+	systemRoutingRow      int32    // -1 none, -2 multiple, >=0 row
+	smallSystemRoutingRow int32    // -1 none, -2 multiple, >=0 row
 }
 
 // manifestLookupView borrows m.Segments. The caller must keep that slice
@@ -188,4 +193,134 @@ func visitLatestRefs(m *Manifest, visit func(SegmentRef) bool) {
 			return
 		}
 	}
+}
+
+func (index *manifestLookup) ensureRouting(m *Manifest) {
+	index.routingOnce.Do(func() {
+		index.systemRoutingRow = -1
+		index.smallSystemRoutingRow = -1
+		metaCount := 0
+		for _, ref := range m.Segments {
+			if ref.Kind == SegmentMetadataHistoryRouting {
+				metaCount++
+			}
+		}
+		if metaCount > 0 {
+			index.metadataRouting = make([]uint32, 0, metaCount)
+		}
+		for i, ref := range m.Segments {
+			switch ref.Kind {
+			case SegmentMetadataHistoryRouting:
+				index.metadataRouting = append(index.metadataRouting, uint32(i))
+			case SegmentAccountHistoryRouting:
+				index.accountRouting = append(index.accountRouting, uint32(i))
+			case SegmentSystemHistoryRouting:
+				if index.systemRoutingRow == -1 {
+					index.systemRoutingRow = int32(i)
+				} else {
+					index.systemRoutingRow = -2
+				}
+			case SegmentSmallSystemHistoryRouting:
+				if index.smallSystemRoutingRow == -1 {
+					index.smallSystemRoutingRow = int32(i)
+				} else {
+					index.smallSystemRoutingRow = -2
+				}
+			}
+		}
+		if len(index.metadataRouting) > 1 {
+			slices.SortFunc(index.metadataRouting, func(a, b uint32) int {
+				left, right := m.Segments[a].FromTxNum, m.Segments[b].FromTxNum
+				if left < right {
+					return -1
+				}
+				if left > right {
+					return 1
+				}
+				return int(a) - int(b)
+			})
+		}
+	})
+}
+
+func manifestMetadataRoutingRows(m *Manifest) ([]uint32, bool) {
+	if m == nil || m.lookup == nil {
+		return nil, false
+	}
+	m.lookup.ensureRouting(m)
+	return m.lookup.metadataRouting, true
+}
+
+func manifestSystemRoutingRef(m *Manifest) (*SegmentRef, bool) {
+	if m == nil {
+		return nil, false
+	}
+	if m.lookup != nil {
+		m.lookup.ensureRouting(m)
+		if m.lookup.systemRoutingRow == -2 {
+			return nil, true
+		}
+		if m.lookup.systemRoutingRow < 0 {
+			return nil, false
+		}
+		return &m.Segments[m.lookup.systemRoutingRow], false
+	}
+	var found *SegmentRef
+	for i := range m.Segments {
+		if m.Segments[i].Kind == SegmentSystemHistoryRouting {
+			if found != nil {
+				return nil, true
+			}
+			found = &m.Segments[i]
+		}
+	}
+	return found, false
+}
+
+func manifestSmallSystemRoutingRef(m *Manifest) (*SegmentRef, bool) {
+	if m == nil {
+		return nil, false
+	}
+	if m.lookup != nil {
+		m.lookup.ensureRouting(m)
+		if m.lookup.smallSystemRoutingRow == -2 {
+			return nil, true
+		}
+		if m.lookup.smallSystemRoutingRow < 0 {
+			return nil, false
+		}
+		return &m.Segments[m.lookup.smallSystemRoutingRow], false
+	}
+	var found *SegmentRef
+	for i := range m.Segments {
+		if m.Segments[i].Kind == SegmentSmallSystemHistoryRouting {
+			if found != nil {
+				return nil, true
+			}
+			found = &m.Segments[i]
+		}
+	}
+	return found, false
+}
+
+func manifestAccountRoutingRef(m *Manifest, from, to uint64) (SegmentRef, bool) {
+	if m == nil {
+		return SegmentRef{}, false
+	}
+	if m.lookup != nil {
+		m.lookup.ensureRouting(m)
+		for _, row := range m.lookup.accountRouting {
+			ref := m.Segments[row]
+			if ref.ToTxNum >= from && ref.FromTxNum <= to {
+				return ref, true
+			}
+		}
+		return SegmentRef{}, false
+	}
+	for _, ref := range m.Segments {
+		if ref.Kind == SegmentAccountHistoryRouting && ref.ToTxNum >= from && ref.FromTxNum <= to {
+			return ref, true
+		}
+	}
+	return SegmentRef{}, false
 }

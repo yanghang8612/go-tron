@@ -859,10 +859,18 @@ func gtron(ctx *cli.Context) error {
 	}
 	log.Info("History writes use independent database", "dir", historyPath)
 	var ancientStore *rawdbfreezer.Freezer
+	var stateSnapshotManager *statesnapshots.Manager
 	var storesCloseOnce sync.Once
 	var storesCloseErr error
 	closeStores := func() {
 		storesCloseOnce.Do(func() {
+			if stateSnapshotManager != nil {
+				if err := closeRuntimeStore("state snapshots", stateSnapshotManager.Close); err != nil {
+					storesCloseErr = errors.Join(storesCloseErr, err)
+					log.Error("State snapshots close failed", "err", err)
+				}
+				stateSnapshotManager = nil
+			}
 			if ancientStore != nil {
 				if err := closeRuntimeStore("ancient database", ancientStore.Close); err != nil {
 					storesCloseErr = errors.Join(storesCloseErr, err)
@@ -924,11 +932,12 @@ func gtron(ctx *cli.Context) error {
 	if err := chainFreezerVerificationCache.LoadError(); err != nil {
 		log.Warn("Chain-freezer verification cache ignored; full verification will rebuild it", "err", err)
 	}
-	stateSnapshotManager, err := statesnapshots.OpenManagerWithChainVerificationCache(stateSnapshotDir, chainFreezerVerificationCache)
+	stateSnapshotManager, err = statesnapshots.OpenManagerWithChainVerificationCache(stateSnapshotDir, chainFreezerVerificationCache)
 	if err != nil {
 		closeStores()
 		return fmt.Errorf("open state snapshots: %w", err)
 	}
+	stateSnapshotManager.EnableImmutableReadCache(statesnapshots.DefaultImmutableReadCacheConfig())
 	ancientReader = rawdb.NewFallbackAncientReader(ancientReader, stateSnapshotManager)
 
 	// Setup genesis (idempotent)

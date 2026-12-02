@@ -589,6 +589,7 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 
 func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest *Manifest, fromTxNum, toTxNum uint64, entries []*coldHistoryQueryEntry, byLookup map[string]*coldHistoryQueryEntry) error {
 	var err error
+	immCache := m.getImmutableReadCache()
 	var routing *systemHistoryRouting
 	broadLoaded := false
 	loadBroad := func() error {
@@ -602,11 +603,11 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 					lookups = append(lookups, candidate.lookup)
 				}
 			}
-			routing, err = loadSystemHistoryRoutingForKeys(ctx, m.dir, manifest, lookups, TxRange{From: fromTxNum, To: toTxNum})
+			routing, err = loadSystemHistoryRoutingForKeysWithCache(ctx, m.dir, manifest, immCache, lookups, TxRange{From: fromTxNum, To: toTxNum})
 		}
 		return err
 	}
-	metadataRouting := newMetadataHistoryRoutingReader(manifest)
+	metadataRouting := newMetadataHistoryRoutingReaderWithCache(manifest, immCache)
 	for _, entry := range entries {
 		if systemHistoryRoutingQuery(entry.query) && !smallSystemHistoryRoutingQuery(entry.query) && entry.query.Domain != kvdomains.ContractMetadata {
 			if err := loadBroad(); err != nil {
@@ -618,20 +619,28 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 	var smallRouting *systemHistoryRouting
 	for _, entry := range entries {
 		if smallSystemHistoryRoutingQuery(entry.query) {
-			smallRouting, err = loadSmallSystemHistoryRouting(ctx, m.dir, manifest, TxRange{From: fromTxNum, To: toTxNum})
+			smallRouting, err = loadSmallSystemHistoryRoutingWithCache(ctx, m.dir, manifest, immCache, TxRange{From: fromTxNum, To: toTxNum})
 			if err != nil {
 				return err
 			}
 			break
 		}
 	}
-	var accountRouting *accountHistoryRoutingReader
+	var accountRouting accountHistoryRoutingLookup
 	for _, entry := range entries {
 		if !accountRoutingQuery(entry.query) {
 			continue
 		}
 		if ref, ok := accountRoutingRef(manifest, fromTxNum, toTxNum); ok {
-			accountRouting, err = openAccountHistoryRouting(ctx, m.dir, ref)
+			if immCache != nil {
+				accountRouting, err = immCache.acquireAccountRouting(ctx, m.dir, ref)
+			} else {
+				var direct *accountHistoryRoutingReader
+				direct, err = openAccountHistoryRouting(ctx, m.dir, ref)
+				if err == nil {
+					accountRouting = direct
+				}
+			}
 			if err != nil {
 				return err
 			}
@@ -709,7 +718,7 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 		metadataCovered := false
 		var pairID [32]byte
 		pairFound := false
-		if routing != nil || smallRouting != nil || accountRouting != nil || len(metadataRouting.refs) > 0 || !broadLoaded {
+		if routing != nil || smallRouting != nil || accountRouting != nil || metadataRouting.count() > 0 || !broadLoaded {
 			if accessor, ok := DefaultDomainRegistry().byDataset[SegmentDatasetStateDomainChange].HistoryAccessorRef(manifest, ref); ok {
 				id := source.id
 				if !source.paired {
@@ -721,6 +730,22 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 					if entry.first == nil && entry.query.FlatDomain == rawdb.StateFlatDomainKVLatest && entry.query.Domain == kvdomains.ContractMetadata {
 						metadataFilter, metadataCovered, err = metadataRouting.source(ctx, m.dir, ref, id)
 						if err != nil {
+							if len(reads.queue) > 0 {
+								if flushErr := flush(); flushErr != nil {
+									return flushErr
+								}
+								needMeta := false
+								for _, candidate := range entries {
+									if candidate.first == nil && candidate.query.FlatDomain == rawdb.StateFlatDomainKVLatest && candidate.query.Domain == kvdomains.ContractMetadata {
+										needMeta = true
+										break
+									}
+								}
+								if !needMeta {
+									err = nil
+									break
+								}
+							}
 							return err
 						}
 						break
@@ -733,7 +758,7 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 					column, covered = routing.columns[id]
 				}
 				if accountRouting != nil {
-					_, accountCovered = accountRouting.metadata.covered[id]
+					accountCovered = accountRouting.coveredSource(id)
 				}
 			}
 		}
@@ -806,7 +831,7 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 			// Immutable pairs can issue independent point reads concurrently, but
 			// callbacks and query resolution retain the original manifest order.
 			reads.submit(&historyReadAheadTask{keys: lookupKeys, read: func(readCtx context.Context, keys [][]byte, emit func([]byte, *rawdb.StateDomainChange) (bool, error)) error {
-				return iterateStateDomainChangeBinarySegmentByAccessorKeysFile(readCtx, m.dir, ref, accessorRef, keys, fromTxNum, toTxNum, emit)
+				return iterateStateDomainChangeBinarySegmentByAccessorKeysFileWithCache(readCtx, m.dir, immCache, ref, accessorRef, keys, fromTxNum, toTxNum, emit)
 			}})
 			if len(reads.queue) >= historyReadAheadWindow {
 				if err := reads.consume(active, consider); err != nil {

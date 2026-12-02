@@ -90,7 +90,7 @@ type historyCandidateRoute struct {
 
 type historyCandidateRoutes map[*systemHistoryRouting]*historyCandidateRoute
 
-func newHistoryCandidatePlan(ctx context.Context, dir string, m *Manifest, from, to uint64, queries []historyCandidateQuery, broad, small *systemHistoryRouting, account *accountHistoryRoutingReader, metadata *metadataHistoryRoutingReader) (*historyCandidatePlan, error) {
+func newHistoryCandidatePlan(ctx context.Context, dir string, m *Manifest, from, to uint64, queries []historyCandidateQuery, broad, small *systemHistoryRouting, account accountHistoryRoutingLookup, metadata *metadataHistoryRoutingReader) (*historyCandidatePlan, error) {
 	p := &historyCandidatePlan{table: manifestHistorySources(m)}
 	routes := make(historyCandidateRoutes, 2)
 	used := 0
@@ -159,11 +159,11 @@ func (p *historyCandidatePlan) next(active func([]byte) bool) (historySource, bo
 // replaced, unsupported and unreadable auxiliary proofs always remain possible.
 // The authoritative loop below still authenticates files and resolves rows in
 // manifest order; a candidate is never an answer.
-func historyCandidates(ctx context.Context, dir string, m *Manifest, from, to uint64, queries []historyCandidateQuery, broad, small *systemHistoryRouting, account *accountHistoryRoutingReader, metadata *metadataHistoryRoutingReader) ([]historySource, error) {
+func historyCandidates(ctx context.Context, dir string, m *Manifest, from, to uint64, queries []historyCandidateQuery, broad, small *systemHistoryRouting, account accountHistoryRoutingLookup, metadata *metadataHistoryRoutingReader) ([]historySource, error) {
 	return historyCandidatesWithRoutes(ctx, dir, m, from, to, queries, broad, small, account, metadata, make(historyCandidateRoutes, 2))
 }
 
-func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, from, to uint64, queries []historyCandidateQuery, broad, small *systemHistoryRouting, account *accountHistoryRoutingReader, metadata *metadataHistoryRoutingReader, routes historyCandidateRoutes) ([]historySource, error) {
+func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, from, to uint64, queries []historyCandidateQuery, broad, small *systemHistoryRouting, account accountHistoryRoutingLookup, metadata *metadataHistoryRoutingReader, routes historyCandidateRoutes) ([]historySource, error) {
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
@@ -218,6 +218,14 @@ func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, f
 		}
 		return true
 	}
+	if metadata != nil && metadata.count() > 0 {
+		for _, q := range queries {
+			if q.query.Domain == kvdomains.ContractMetadata && metadataRoutingKey(q.lookup) {
+				metadata.prefetchRange(ctx, dir, from, to)
+				break
+			}
+		}
+	}
 	for _, q := range queries {
 		if err := contextError(ctx); err != nil {
 			return nil, err
@@ -239,7 +247,7 @@ func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, f
 			}
 			h := m.Segments[s.row]
 			if account != nil && accountRoutingQuery(q.query) && s.paired {
-				if _, covered := account.metadata.covered[s.id]; covered && (!q.accountFound || from > q.accountBound || h.FromTxNum > q.accountBound) {
+				if account.coveredSource(s.id) && (!q.accountFound || from > q.accountBound || h.FromTxNum > q.accountBound) {
 					continue
 				}
 			}

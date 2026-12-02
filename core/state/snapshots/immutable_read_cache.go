@@ -1,0 +1,1462 @@
+package snapshots
+
+import (
+	"bytes"
+	"container/list"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"sync/atomic"
+
+	"github.com/ethereum/go-ethereum/metrics"
+)
+
+const (
+	// DefaultImmutableMetadataRoutingCacheBytes holds ~33k+ mainnet 1.5 KiB
+	// metadata-history-routing pages in RAM so deep-cold contract lookups avoid
+	// repeated openat/read/sha256 across thousands of tiny immutable files.
+	DefaultImmutableMetadataRoutingCacheBytes = 128 << 20
+
+	// DefaultImmutableSystemRoutingCacheBytes bounds decoded small-system routing
+	// and authenticated broad system-history-routing objects in RAM.
+	DefaultImmutableSystemRoutingCacheBytes = 96 << 20
+
+	// DefaultImmutableAccountRoutingPageBytes bounds verified 4 KiB leaf pages
+	// cached per open account-history-routing reader (directory pages get an
+	// additional small fixed cap).
+	DefaultImmutableAccountRoutingPageBytes = 16 << 20
+
+	// DefaultImmutableAccessorCacheReaders bounds simultaneously open read-only
+	// .kv accessor descriptors retained across cold-history queries.
+	DefaultImmutableAccessorCacheReaders = 512
+
+	// DefaultImmutableAccessorCacheBytes bounds estimated RAM retained across
+	// cached uncompressed and compressed .kv accessor readers.
+	DefaultImmutableAccessorCacheBytes = 64 << 20
+
+	immutableAccountRoutingMaxOpenFiles      = 4
+	immutableAccountRoutingDirPageMin        = 64
+	immutableAccountRoutingDirPageMax        = 512
+	immutableAccountRoutingLeafPageMin       = 64
+	immutableSystemRoutingFullDecodeMaxBytes = 4 << 20
+	immutableAccessorUncompressedChargeBytes = 64 << 10
+	immutableAccessorCompressedChargeBytes   = 1 << 20
+)
+
+var (
+	immutableCacheMetaHits        = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/metadata_routing/hits", nil)
+	immutableCacheMetaMisses      = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/metadata_routing/misses", nil)
+	immutableCacheMetaBytes       = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/metadata_routing/bytes", nil)
+	immutableCacheSystemHits      = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/system_routing/hits", nil)
+	immutableCacheSystemMisses    = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/system_routing/misses", nil)
+	immutableCacheSystemBytes     = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/system_routing/bytes", nil)
+	immutableCacheAccountHits     = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/account_routing/hits", nil)
+	immutableCacheAccountMisses   = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/account_routing/misses", nil)
+	immutableCacheAccountOpenFDs  = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/account_routing/open_fds", nil)
+	immutableCacheAccessorHits    = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/accessor/hits", nil)
+	immutableCacheAccessorMisses  = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/accessor/misses", nil)
+	immutableCacheAccessorOpenFDs = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/accessor/open_fds", nil)
+	immutableCacheAccessorBytes   = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/accessor/bytes", nil)
+	immutableCacheEvictions       = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/evictions", nil)
+)
+
+// ImmutableReadCacheConfig configures bounded in-process caching of
+// content-addressed immutable cold-history routing and .kv accessor artifacts.
+// Zero fields use production defaults; negative fields disable that sub-cache.
+type ImmutableReadCacheConfig struct {
+	MetadataRoutingMaxBytes int
+	SystemRoutingMaxBytes   int
+	AccountRoutingPageBytes int
+	AccessorMaxReaders      int
+	AccessorMaxBytes        int
+}
+
+// DefaultImmutableReadCacheConfig returns bounded production defaults suitable
+// for archive RPC serving with zero disk overhead.
+func DefaultImmutableReadCacheConfig() ImmutableReadCacheConfig {
+	return ImmutableReadCacheConfig{
+		MetadataRoutingMaxBytes: DefaultImmutableMetadataRoutingCacheBytes,
+		SystemRoutingMaxBytes:   DefaultImmutableSystemRoutingCacheBytes,
+		AccountRoutingPageBytes: DefaultImmutableAccountRoutingPageBytes,
+		AccessorMaxReaders:      DefaultImmutableAccessorCacheReaders,
+		AccessorMaxBytes:        DefaultImmutableAccessorCacheBytes,
+	}
+}
+
+func normalizeImmutableReadCacheConfig(cfg ImmutableReadCacheConfig) ImmutableReadCacheConfig {
+	if cfg.MetadataRoutingMaxBytes == 0 {
+		cfg.MetadataRoutingMaxBytes = DefaultImmutableMetadataRoutingCacheBytes
+	}
+	if cfg.SystemRoutingMaxBytes == 0 {
+		cfg.SystemRoutingMaxBytes = DefaultImmutableSystemRoutingCacheBytes
+	}
+	if cfg.AccountRoutingPageBytes == 0 {
+		cfg.AccountRoutingPageBytes = DefaultImmutableAccountRoutingPageBytes
+	}
+	if cfg.AccessorMaxReaders == 0 {
+		cfg.AccessorMaxReaders = DefaultImmutableAccessorCacheReaders
+	}
+	if cfg.AccessorMaxBytes == 0 {
+		cfg.AccessorMaxBytes = DefaultImmutableAccessorCacheBytes
+	}
+	return cfg
+}
+
+// ImmutableReadCacheStats summarizes current occupancy and lifetime hit/miss
+// counters for one ImmutableReadCache instance.
+type ImmutableReadCacheStats struct {
+	MetadataHits      uint64
+	MetadataMisses    uint64
+	MetadataEntries   int
+	MetadataBytes     int
+	SystemHits        uint64
+	SystemMisses      uint64
+	SystemEntries     int
+	SystemBytes       int
+	AccountHits       uint64
+	AccountMisses     uint64
+	AccountOpenFDs    int
+	AccountPageHits   uint64
+	AccountPageMisses uint64
+	AccessorHits      uint64
+	AccessorMisses    uint64
+	AccessorOpenFDs   int
+	AccessorBytes     int
+	Evictions         uint64
+}
+
+type immutableMetadataRoutingKey struct {
+	path      string
+	size      uint64
+	checksum  string
+	rows      uint64
+	fromTxNum uint64
+	toTxNum   uint64
+}
+
+type immutableMetadataRoutingEntry struct {
+	key    immutableMetadataRoutingKey
+	rows   map[[32]byte]metadataSourceFilter
+	charge int
+}
+
+type immutableSystemRoutingKey struct {
+	kind      SegmentKind
+	path      string
+	size      uint64
+	checksum  string
+	rows      uint64
+	fromTxNum uint64
+	toTxNum   uint64
+}
+
+type immutableSystemRoutingEntry struct {
+	key     immutableSystemRoutingKey
+	decoded *systemHistoryRouting
+	raw     []byte
+	charge  int
+}
+
+type immutableAccountRoutingKey struct {
+	path       string
+	size       uint64
+	lookupRoot string
+	rows       uint64
+	fromTxNum  uint64
+	toTxNum    uint64
+}
+
+type immutableAccessorKey struct {
+	path      string
+	size      uint64
+	checksum  string
+	rows      uint64
+	fromTxNum uint64
+	toTxNum   uint64
+}
+
+// ImmutableReadCache caches authenticated, immutable cold-history routing
+// objects and open read-only file descriptors bound to exact manifest
+// identities. Every entry is invalidated on manifest advancement or retired
+// file removal, and FD-backed entries are ref-counted so concurrent requests
+// never race with eviction or Close.
+type ImmutableReadCache struct {
+	dir string
+	cfg ImmutableReadCacheConfig
+
+	mu     sync.Mutex
+	closed bool
+
+	metaEntries map[immutableMetadataRoutingKey]*list.Element
+	metaLRU     *list.List
+	metaBytes   int
+	metaByPath  map[string]map[immutableMetadataRoutingKey]struct{}
+
+	sysEntries map[immutableSystemRoutingKey]*list.Element
+	sysLRU     *list.List
+	sysBytes   int
+	sysByPath  map[string]map[immutableSystemRoutingKey]struct{}
+
+	accEntries map[immutableAccountRoutingKey]*list.Element
+	accLRU     *list.List
+	accByPath  map[string]map[immutableAccountRoutingKey]struct{}
+
+	kvEntries map[immutableAccessorKey]*list.Element
+	kvLRU     *list.List
+	kvBytes   int
+	kvByPath  map[string]map[immutableAccessorKey]struct{}
+
+	statsMetaHits      atomic.Uint64
+	statsMetaMisses    atomic.Uint64
+	statsSysHits       atomic.Uint64
+	statsSysMisses     atomic.Uint64
+	statsAccHits       atomic.Uint64
+	statsAccMisses     atomic.Uint64
+	statsAccPageHits   atomic.Uint64
+	statsAccPageMisses atomic.Uint64
+	statsKVHits        atomic.Uint64
+	statsKVMisses      atomic.Uint64
+	statsEvictions     atomic.Uint64
+}
+
+var immutableReadCacheRegistry struct {
+	mu    sync.Mutex
+	byDir map[string]map[*ImmutableReadCache]struct{}
+}
+
+func registerImmutableReadCache(dir string, c *ImmutableReadCache) {
+	if dir == "" || c == nil {
+		return
+	}
+	clean := filepath.Clean(dir)
+	immutableReadCacheRegistry.mu.Lock()
+	defer immutableReadCacheRegistry.mu.Unlock()
+	if immutableReadCacheRegistry.byDir == nil {
+		immutableReadCacheRegistry.byDir = make(map[string]map[*ImmutableReadCache]struct{})
+	}
+	set := immutableReadCacheRegistry.byDir[clean]
+	if set == nil {
+		set = make(map[*ImmutableReadCache]struct{})
+		immutableReadCacheRegistry.byDir[clean] = set
+	}
+	set[c] = struct{}{}
+}
+
+func unregisterImmutableReadCache(dir string, c *ImmutableReadCache) {
+	if dir == "" || c == nil {
+		return
+	}
+	clean := filepath.Clean(dir)
+	immutableReadCacheRegistry.mu.Lock()
+	defer immutableReadCacheRegistry.mu.Unlock()
+	set := immutableReadCacheRegistry.byDir[clean]
+	if set == nil {
+		return
+	}
+	delete(set, c)
+	if len(set) == 0 {
+		delete(immutableReadCacheRegistry.byDir, clean)
+	}
+}
+
+func evictImmutableReadCachesForPath(dir, relPath string) {
+	if dir == "" || relPath == "" {
+		return
+	}
+	clean := filepath.Clean(dir)
+	immutableReadCacheRegistry.mu.Lock()
+	set := immutableReadCacheRegistry.byDir[clean]
+	if len(set) == 0 {
+		immutableReadCacheRegistry.mu.Unlock()
+		return
+	}
+	caches := make([]*ImmutableReadCache, 0, len(set))
+	for c := range set {
+		caches = append(caches, c)
+	}
+	immutableReadCacheRegistry.mu.Unlock()
+	for _, c := range caches {
+		c.EvictPath(relPath)
+	}
+}
+
+func newImmutableReadCache(dir string, cfg ImmutableReadCacheConfig) *ImmutableReadCache {
+	c := &ImmutableReadCache{
+		dir:         filepath.Clean(dir),
+		cfg:         normalizeImmutableReadCacheConfig(cfg),
+		metaEntries: make(map[immutableMetadataRoutingKey]*list.Element),
+		metaLRU:     list.New(),
+		metaByPath:  make(map[string]map[immutableMetadataRoutingKey]struct{}),
+		sysEntries:  make(map[immutableSystemRoutingKey]*list.Element),
+		sysLRU:      list.New(),
+		sysByPath:   make(map[string]map[immutableSystemRoutingKey]struct{}),
+		accEntries:  make(map[immutableAccountRoutingKey]*list.Element),
+		accLRU:      list.New(),
+		accByPath:   make(map[string]map[immutableAccountRoutingKey]struct{}),
+		kvEntries:   make(map[immutableAccessorKey]*list.Element),
+		kvLRU:       list.New(),
+		kvByPath:    make(map[string]map[immutableAccessorKey]struct{}),
+	}
+	registerImmutableReadCache(dir, c)
+	return c
+}
+
+// Stats returns a point-in-time snapshot of cache occupancy and counters.
+func (c *ImmutableReadCache) Stats() ImmutableReadCacheStats {
+	if c == nil {
+		return ImmutableReadCacheStats{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return ImmutableReadCacheStats{
+		MetadataHits:      c.statsMetaHits.Load(),
+		MetadataMisses:    c.statsMetaMisses.Load(),
+		MetadataEntries:   len(c.metaEntries),
+		MetadataBytes:     c.metaBytes,
+		SystemHits:        c.statsSysHits.Load(),
+		SystemMisses:      c.statsSysMisses.Load(),
+		SystemEntries:     len(c.sysEntries),
+		SystemBytes:       c.sysBytes,
+		AccountHits:       c.statsAccHits.Load(),
+		AccountMisses:     c.statsAccMisses.Load(),
+		AccountOpenFDs:    len(c.accEntries),
+		AccountPageHits:   c.statsAccPageHits.Load(),
+		AccountPageMisses: c.statsAccPageMisses.Load(),
+		AccessorHits:      c.statsKVHits.Load(),
+		AccessorMisses:    c.statsKVMisses.Load(),
+		AccessorOpenFDs:   len(c.kvEntries),
+		AccessorBytes:     c.kvBytes,
+		Evictions:         c.statsEvictions.Load(),
+	}
+}
+
+// Close clears all cached entries and closes every unreferenced open file
+// descriptor. Any FD currently borrowed by an in-flight request is closed when
+// that request releases its borrow.
+func (c *ImmutableReadCache) Close() error {
+	if c == nil {
+		return nil
+	}
+	unregisterImmutableReadCache(c.dir, c)
+	var closers []func() error
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	clear(c.metaEntries)
+	c.metaLRU.Init()
+	c.metaBytes = 0
+	clear(c.metaByPath)
+
+	clear(c.sysEntries)
+	c.sysLRU.Init()
+	c.sysBytes = 0
+	clear(c.sysByPath)
+
+	for k, elem := range c.accEntries {
+		entry := elem.Value.(*cachedAccountRouting)
+		delete(c.accEntries, k)
+		if fn := c.retireAccountLocked(entry); fn != nil {
+			closers = append(closers, fn)
+		}
+	}
+	c.accLRU.Init()
+	clear(c.accByPath)
+
+	for k, elem := range c.kvEntries {
+		entry := elem.Value.(*cachedAccessorReader)
+		delete(c.kvEntries, k)
+		if fn := c.retireAccessorLocked(entry); fn != nil {
+			closers = append(closers, fn)
+		}
+	}
+	c.kvLRU.Init()
+	c.kvBytes = 0
+	clear(c.kvByPath)
+
+	c.updateGaugesLocked()
+	c.mu.Unlock()
+
+	var firstErr error
+	for _, fn := range closers {
+		if err := fn(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// EvictPath removes every cached object or open reader referencing relPath and
+// closes any unreferenced FD immediately.
+func (c *ImmutableReadCache) EvictPath(relPath string) {
+	if c == nil || relPath == "" {
+		return
+	}
+	var closers []func() error
+	c.mu.Lock()
+	if keys := c.metaByPath[relPath]; len(keys) > 0 {
+		for k := range keys {
+			if elem, ok := c.metaEntries[k]; ok {
+				c.removeMetaElemLocked(elem)
+			}
+		}
+		delete(c.metaByPath, relPath)
+	}
+	if keys := c.sysByPath[relPath]; len(keys) > 0 {
+		for k := range keys {
+			if elem, ok := c.sysEntries[k]; ok {
+				c.removeSysElemLocked(elem)
+			}
+		}
+		delete(c.sysByPath, relPath)
+	}
+	if keys := c.accByPath[relPath]; len(keys) > 0 {
+		for k := range keys {
+			if elem, ok := c.accEntries[k]; ok {
+				if fn := c.removeAccElemLocked(elem); fn != nil {
+					closers = append(closers, fn)
+				}
+			}
+		}
+		delete(c.accByPath, relPath)
+	}
+	if keys := c.kvByPath[relPath]; len(keys) > 0 {
+		for k := range keys {
+			if elem, ok := c.kvEntries[k]; ok {
+				if fn := c.removeKVElemLocked(elem); fn != nil {
+					closers = append(closers, fn)
+				}
+			}
+		}
+		delete(c.kvByPath, relPath)
+	}
+	c.updateGaugesLocked()
+	c.mu.Unlock()
+	for _, fn := range closers {
+		_ = fn()
+	}
+}
+
+// PruneToManifest evicts every cached entry whose exact manifest identity is no
+// longer active in manifest and closes unreferenced FDs immediately.
+func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
+	if c == nil {
+		return
+	}
+	var (
+		activeMeta map[immutableMetadataRoutingKey]struct{}
+		activeSys  map[immutableSystemRoutingKey]struct{}
+		activeAcc  map[immutableAccountRoutingKey]struct{}
+		activeKV   map[immutableAccessorKey]struct{}
+	)
+	if manifest != nil {
+		c.mu.Lock()
+		hasMeta := len(c.metaEntries) > 0
+		hasSys := len(c.sysEntries) > 0
+		hasAcc := len(c.accEntries) > 0
+		hasKV := len(c.kvEntries) > 0
+		c.mu.Unlock()
+		if !hasMeta && !hasSys && !hasAcc && !hasKV {
+			return
+		}
+		if hasMeta {
+			activeMeta = make(map[immutableMetadataRoutingKey]struct{})
+		}
+		if hasSys {
+			activeSys = make(map[immutableSystemRoutingKey]struct{})
+		}
+		if hasAcc {
+			activeAcc = make(map[immutableAccountRoutingKey]struct{})
+		}
+		if hasKV {
+			activeKV = make(map[immutableAccessorKey]struct{})
+		}
+		for _, ref := range manifest.Segments {
+			switch ref.Kind {
+			case SegmentMetadataHistoryRouting:
+				if hasMeta {
+					activeMeta[makeImmutableMetadataRoutingKey(ref)] = struct{}{}
+				}
+			case SegmentSmallSystemHistoryRouting, SegmentSystemHistoryRouting:
+				if hasSys {
+					activeSys[makeImmutableSystemRoutingKey(ref)] = struct{}{}
+				}
+			case SegmentAccountHistoryRouting:
+				if hasAcc {
+					activeAcc[makeImmutableAccountRoutingKey(ref)] = struct{}{}
+				}
+			case SegmentAccessor:
+				if hasKV && ref.normalizedDataset() == SegmentDatasetStateDomainChange {
+					activeKV[makeImmutableAccessorKey(ref)] = struct{}{}
+				}
+			}
+		}
+	}
+
+	var closers []func() error
+	c.mu.Lock()
+	for k, elem := range c.metaEntries {
+		if _, ok := activeMeta[k]; !ok {
+			c.removeMetaElemLocked(elem)
+		}
+	}
+	for k, elem := range c.sysEntries {
+		if _, ok := activeSys[k]; !ok {
+			c.removeSysElemLocked(elem)
+		}
+	}
+	for k, elem := range c.accEntries {
+		if _, ok := activeAcc[k]; !ok {
+			if fn := c.removeAccElemLocked(elem); fn != nil {
+				closers = append(closers, fn)
+			}
+		}
+	}
+	for k, elem := range c.kvEntries {
+		if _, ok := activeKV[k]; !ok {
+			if fn := c.removeKVElemLocked(elem); fn != nil {
+				closers = append(closers, fn)
+			}
+		}
+	}
+	c.updateGaugesLocked()
+	c.mu.Unlock()
+
+	for _, fn := range closers {
+		_ = fn()
+	}
+}
+
+func (c *ImmutableReadCache) updateGaugesLocked() {
+	immutableCacheMetaBytes.Update(int64(c.metaBytes))
+	immutableCacheSystemBytes.Update(int64(c.sysBytes))
+	immutableCacheAccountOpenFDs.Update(int64(len(c.accEntries)))
+	immutableCacheAccessorOpenFDs.Update(int64(len(c.kvEntries)))
+	immutableCacheAccessorBytes.Update(int64(c.kvBytes))
+}
+
+func (c *ImmutableReadCache) recordEvictionLocked() {
+	c.statsEvictions.Add(1)
+	immutableCacheEvictions.Inc(1)
+}
+
+// --- Metadata history routing page cache ---
+
+func makeImmutableMetadataRoutingKey(ref SegmentRef) immutableMetadataRoutingKey {
+	return immutableMetadataRoutingKey{
+		path:      ref.Path,
+		size:      ref.Size,
+		checksum:  ref.Checksum,
+		rows:      ref.Rows,
+		fromTxNum: ref.FromTxNum,
+		toTxNum:   ref.ToTxNum,
+	}
+}
+
+func metadataRoutingEntryCharge(ref SegmentRef) int {
+	charge := int(ref.Size) + 256 + int(ref.Rows)*96
+	if charge < 256 {
+		charge = 256
+	}
+	return charge
+}
+
+func (c *ImmutableReadCache) hasMetadataRouting(ref SegmentRef) bool {
+	if c == nil || c.cfg.MetadataRoutingMaxBytes <= 0 {
+		return false
+	}
+	key := makeImmutableMetadataRoutingKey(ref)
+	c.mu.Lock()
+	_, ok := c.metaEntries[key]
+	c.mu.Unlock()
+	return ok
+}
+
+func (c *ImmutableReadCache) getMetadataRouting(ref SegmentRef) (map[[32]byte]metadataSourceFilter, bool) {
+	if c == nil || c.cfg.MetadataRoutingMaxBytes <= 0 {
+		return nil, false
+	}
+	key := makeImmutableMetadataRoutingKey(ref)
+	c.mu.Lock()
+	elem, ok := c.metaEntries[key]
+	if ok {
+		c.metaLRU.MoveToFront(elem)
+		rows := elem.Value.(*immutableMetadataRoutingEntry).rows
+		c.mu.Unlock()
+		c.statsMetaHits.Add(1)
+		immutableCacheMetaHits.Inc(1)
+		return rows, true
+	}
+	c.mu.Unlock()
+	c.statsMetaMisses.Add(1)
+	immutableCacheMetaMisses.Inc(1)
+	return nil, false
+}
+
+func (c *ImmutableReadCache) putMetadataRouting(ref SegmentRef, rows map[[32]byte]metadataSourceFilter) {
+	if c == nil || c.cfg.MetadataRoutingMaxBytes <= 0 || rows == nil {
+		return
+	}
+	charge := metadataRoutingEntryCharge(ref)
+	if charge > c.cfg.MetadataRoutingMaxBytes {
+		return
+	}
+	key := makeImmutableMetadataRoutingKey(ref)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	if elem, exists := c.metaEntries[key]; exists {
+		c.metaLRU.MoveToFront(elem)
+		return
+	}
+	for c.metaBytes+charge > c.cfg.MetadataRoutingMaxBytes && c.metaLRU.Len() > 0 {
+		c.removeMetaElemLocked(c.metaLRU.Back())
+		c.recordEvictionLocked()
+	}
+	entry := &immutableMetadataRoutingEntry{key: key, rows: rows, charge: charge}
+	elem := c.metaLRU.PushFront(entry)
+	c.metaEntries[key] = elem
+	c.metaBytes += charge
+	set := c.metaByPath[key.path]
+	if set == nil {
+		set = make(map[immutableMetadataRoutingKey]struct{})
+		c.metaByPath[key.path] = set
+	}
+	set[key] = struct{}{}
+	immutableCacheMetaBytes.Update(int64(c.metaBytes))
+}
+
+func (c *ImmutableReadCache) removeMetaElemLocked(elem *list.Element) {
+	entry := elem.Value.(*immutableMetadataRoutingEntry)
+	c.metaLRU.Remove(elem)
+	delete(c.metaEntries, entry.key)
+	c.metaBytes -= entry.charge
+	if set := c.metaByPath[entry.key.path]; set != nil {
+		delete(set, entry.key)
+		if len(set) == 0 {
+			delete(c.metaByPath, entry.key.path)
+		}
+	}
+}
+
+// --- Small-system & broad system history routing cache ---
+
+func makeImmutableSystemRoutingKey(ref SegmentRef) immutableSystemRoutingKey {
+	return immutableSystemRoutingKey{
+		kind:      ref.Kind,
+		path:      ref.Path,
+		size:      ref.Size,
+		checksum:  ref.Checksum,
+		rows:      ref.Rows,
+		fromTxNum: ref.FromTxNum,
+		toTxNum:   ref.ToTxNum,
+	}
+}
+
+func systemHistoryRoutingCharge(decoded *systemHistoryRouting) int {
+	if decoded == nil {
+		return 0
+	}
+	charge := len(decoded.sources)*128 + len(decoded.keys)*256
+	for key, members := range decoded.keys {
+		charge += len(key) + len(members)
+	}
+	if charge < 256 {
+		charge = 256
+	}
+	return charge
+}
+
+func (c *ImmutableReadCache) loadSmallSystemRouting(ctx context.Context, dir string, ref SegmentRef) (*systemHistoryRouting, error) {
+	if err := contextError(ctx); err != nil {
+		return nil, err
+	}
+	if c == nil || c.cfg.SystemRoutingMaxBytes <= 0 {
+		return readSmallSystemHistoryRouting(ctx, dir, ref)
+	}
+	key := makeImmutableSystemRoutingKey(ref)
+	c.mu.Lock()
+	if elem, ok := c.sysEntries[key]; ok {
+		entry := elem.Value.(*immutableSystemRoutingEntry)
+		if entry.decoded != nil {
+			c.sysLRU.MoveToFront(elem)
+			decoded := entry.decoded
+			c.mu.Unlock()
+			c.statsSysHits.Add(1)
+			immutableCacheSystemHits.Inc(1)
+			return decoded, nil
+		}
+	}
+	c.mu.Unlock()
+	c.statsSysMisses.Add(1)
+	immutableCacheSystemMisses.Inc(1)
+
+	decoded, err := readSmallSystemHistoryRouting(ctx, dir, ref)
+	if err != nil || decoded == nil {
+		return decoded, err
+	}
+	c.putSystemRoutingDecoded(key, decoded)
+	return decoded, nil
+}
+
+func (c *ImmutableReadCache) loadSystemRoutingForKeys(ctx context.Context, dir string, ref SegmentRef, wanted map[string]bool) (*systemHistoryRouting, error) {
+	if err := contextError(ctx); err != nil {
+		return nil, err
+	}
+	if c == nil || c.cfg.SystemRoutingMaxBytes <= 0 {
+		return readSystemHistoryRoutingSelected(ctx, dir, ref, wanted)
+	}
+	key := makeImmutableSystemRoutingKey(ref)
+	c.mu.Lock()
+	var cachedRaw []byte
+	if elem, ok := c.sysEntries[key]; ok {
+		entry := elem.Value.(*immutableSystemRoutingEntry)
+		c.sysLRU.MoveToFront(elem)
+		if entry.decoded != nil {
+			decoded := entry.decoded
+			c.mu.Unlock()
+			c.statsSysHits.Add(1)
+			immutableCacheSystemHits.Inc(1)
+			return decoded, nil
+		}
+		cachedRaw = entry.raw
+	}
+	c.mu.Unlock()
+
+	if cachedRaw != nil {
+		c.statsSysHits.Add(1)
+		immutableCacheSystemHits.Inc(1)
+		decoded, err := decodeHistoryRoutingFamilySelected(ctx, cachedRaw, ref, false, wanted)
+		if err != nil {
+			return nil, err
+		}
+		if wanted == nil {
+			c.putSystemRoutingDecoded(key, decoded)
+		}
+		return decoded, nil
+	}
+
+	c.statsSysMisses.Add(1)
+	immutableCacheSystemMisses.Inc(1)
+	if ref.Kind != SegmentSystemHistoryRouting || ref.normalizedDataset() != SegmentDatasetStateDomainChange || ref.Size < systemHistoryRoutingHeaderSize || ref.Size > systemHistoryRoutingMaxBytes {
+		return nil, errors.New("snapshots: invalid system history routing reference")
+	}
+	if err := validateSegmentRef(ref); err != nil {
+		return nil, err
+	}
+	data, _, err := readSystemHistoryRoutingBytes(ctx, dir, ref)
+	if err != nil {
+		return nil, err
+	}
+	// For compact broad routing files (<= 4 MiB), decode once in full so every
+	// subsequent query gets an O(1) map hit; for larger files, retain the
+	// authenticated raw bytes to avoid stalling a point query or inflating heap.
+	if wanted == nil || len(data) <= immutableSystemRoutingFullDecodeMaxBytes {
+		decoded, err := decodeHistoryRoutingFamilySelected(ctx, data, ref, false, nil)
+		if err != nil {
+			return nil, err
+		}
+		if !c.putSystemRoutingDecoded(key, decoded) {
+			c.putSystemRoutingRaw(key, data)
+		}
+		return decoded, nil
+	}
+	decoded, err := decodeHistoryRoutingFamilySelected(ctx, data, ref, false, wanted)
+	if err != nil {
+		return nil, err
+	}
+	c.putSystemRoutingRaw(key, data)
+	return decoded, nil
+}
+
+func (c *ImmutableReadCache) putSystemRoutingDecoded(key immutableSystemRoutingKey, decoded *systemHistoryRouting) bool {
+	if c == nil || c.cfg.SystemRoutingMaxBytes <= 0 || decoded == nil {
+		return false
+	}
+	charge := systemHistoryRoutingCharge(decoded)
+	if charge > c.cfg.SystemRoutingMaxBytes {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	if elem, exists := c.sysEntries[key]; exists {
+		c.removeSysElemLocked(elem)
+	}
+	for c.sysBytes+charge > c.cfg.SystemRoutingMaxBytes && c.sysLRU.Len() > 0 {
+		c.removeSysElemLocked(c.sysLRU.Back())
+		c.recordEvictionLocked()
+	}
+	entry := &immutableSystemRoutingEntry{key: key, decoded: decoded, charge: charge}
+	elem := c.sysLRU.PushFront(entry)
+	c.sysEntries[key] = elem
+	c.sysBytes += charge
+	set := c.sysByPath[key.path]
+	if set == nil {
+		set = make(map[immutableSystemRoutingKey]struct{})
+		c.sysByPath[key.path] = set
+	}
+	set[key] = struct{}{}
+	immutableCacheSystemBytes.Update(int64(c.sysBytes))
+	return true
+}
+
+func (c *ImmutableReadCache) putSystemRoutingRaw(key immutableSystemRoutingKey, raw []byte) bool {
+	if c == nil || c.cfg.SystemRoutingMaxBytes <= 0 || len(raw) == 0 {
+		return false
+	}
+	charge := len(raw) + 256
+	if charge > c.cfg.SystemRoutingMaxBytes {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	if elem, exists := c.sysEntries[key]; exists {
+		existing := elem.Value.(*immutableSystemRoutingEntry)
+		if existing.decoded != nil {
+			c.sysLRU.MoveToFront(elem)
+			return true
+		}
+		c.removeSysElemLocked(elem)
+	}
+	for c.sysBytes+charge > c.cfg.SystemRoutingMaxBytes && c.sysLRU.Len() > 0 {
+		c.removeSysElemLocked(c.sysLRU.Back())
+		c.recordEvictionLocked()
+	}
+	entry := &immutableSystemRoutingEntry{key: key, raw: raw, charge: charge}
+	elem := c.sysLRU.PushFront(entry)
+	c.sysEntries[key] = elem
+	c.sysBytes += charge
+	set := c.sysByPath[key.path]
+	if set == nil {
+		set = make(map[immutableSystemRoutingKey]struct{})
+		c.sysByPath[key.path] = set
+	}
+	set[key] = struct{}{}
+	immutableCacheSystemBytes.Update(int64(c.sysBytes))
+	return true
+}
+
+func (c *ImmutableReadCache) removeSysElemLocked(elem *list.Element) {
+	entry := elem.Value.(*immutableSystemRoutingEntry)
+	c.sysLRU.Remove(elem)
+	delete(c.sysEntries, entry.key)
+	c.sysBytes -= entry.charge
+	if set := c.sysByPath[entry.key.path]; set != nil {
+		delete(set, entry.key)
+		if len(set) == 0 {
+			delete(c.sysByPath, entry.key.path)
+		}
+	}
+}
+
+// --- Account history routing shared reader + bounded verified 4KiB page cache ---
+
+type accountRoutingPageLRUEntry struct {
+	index uint64
+	raw   []byte
+}
+
+type accountRoutingPageLRU struct {
+	cap   int
+	order *list.List
+	items map[uint64]*list.Element
+}
+
+func newAccountRoutingPageLRU(cap int) *accountRoutingPageLRU {
+	if cap < 1 {
+		cap = 1
+	}
+	return &accountRoutingPageLRU{
+		cap:   cap,
+		order: list.New(),
+		items: make(map[uint64]*list.Element, min(cap, 256)),
+	}
+}
+
+func (l *accountRoutingPageLRU) get(index uint64) ([]byte, bool) {
+	elem, ok := l.items[index]
+	if !ok {
+		return nil, false
+	}
+	l.order.MoveToFront(elem)
+	return elem.Value.(*accountRoutingPageLRUEntry).raw, true
+}
+
+func (l *accountRoutingPageLRU) put(index uint64, raw []byte) {
+	if elem, ok := l.items[index]; ok {
+		l.order.MoveToFront(elem)
+		return
+	}
+	if l.order.Len() >= l.cap {
+		back := l.order.Back()
+		l.order.Remove(back)
+		delete(l.items, back.Value.(*accountRoutingPageLRUEntry).index)
+	}
+	elem := l.order.PushFront(&accountRoutingPageLRUEntry{index: index, raw: raw})
+	l.items[index] = elem
+}
+
+type cachedAccountRouting struct {
+	key      immutableAccountRoutingKey
+	file     *os.File
+	metadata *accountRoutingMetadata
+	parent   *ImmutableReadCache
+
+	pageMu    sync.Mutex
+	dirPages  *accountRoutingPageLRU
+	leafPages *accountRoutingPageLRU
+
+	// Guarded by parent.mu:
+	refs    int
+	retired bool
+	closed  bool
+}
+
+func (r *cachedAccountRouting) directory(ctx context.Context, index uint64) ([]byte, error) {
+	if err := contextError(ctx); err != nil {
+		return nil, err
+	}
+	h := r.metadata.header
+	if index >= h.directories {
+		return nil, errAccountRoutingCorrupt
+	}
+	r.pageMu.Lock()
+	if page, ok := r.dirPages.get(index); ok {
+		r.pageMu.Unlock()
+		if r.parent != nil {
+			r.parent.statsAccPageHits.Add(1)
+		}
+		return page, nil
+	}
+	r.pageMu.Unlock()
+	if r.parent != nil {
+		r.parent.statsAccPageMisses.Add(1)
+	}
+	page := make([]byte, accountRoutingPageBytes)
+	off := h.metadataBytes() + index*accountRoutingPageBytes
+	if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
+		return nil, err
+	}
+	expected := r.metadata.rootEntry(index)
+	sum := sha256.Sum256(page)
+	if !bytes.Equal(sum[:], expected[21:]) || !bytes.Equal(page[:21], expected[:21]) {
+		return nil, errAccountRoutingCorrupt
+	}
+	n := min(uint64(accountRoutingDirectoryEntries), h.pages-index*accountRoutingDirectoryEntries)
+	var previous []byte
+	for i := uint64(0); i < n; i++ {
+		key := page[i*accountRoutingDirectoryEntryBytes : i*accountRoutingDirectoryEntryBytes+21]
+		if !accountRoutingKey(key) || previous != nil && bytes.Compare(previous, key) >= 0 {
+			return nil, errAccountRoutingCorrupt
+		}
+		previous = key
+	}
+	if !allZeroRoutingBytes(page[n*accountRoutingDirectoryEntryBytes:]) || index+1 < h.directories && bytes.Compare(previous, r.metadata.rootEntry(index + 1)[:21]) >= 0 {
+		return nil, errAccountRoutingCorrupt
+	}
+	r.pageMu.Lock()
+	r.dirPages.put(index, page)
+	r.pageMu.Unlock()
+	return page, nil
+}
+
+func (r *cachedAccountRouting) page(ctx context.Context, index uint64) ([]byte, error) {
+	if err := contextError(ctx); err != nil {
+		return nil, err
+	}
+	h := r.metadata.header
+	if index >= h.pages {
+		return nil, errAccountRoutingCorrupt
+	}
+	r.pageMu.Lock()
+	if page, ok := r.leafPages.get(index); ok {
+		r.pageMu.Unlock()
+		if r.parent != nil {
+			r.parent.statsAccPageHits.Add(1)
+		}
+		return page, nil
+	}
+	r.pageMu.Unlock()
+	if r.parent != nil {
+		r.parent.statsAccPageMisses.Add(1)
+	}
+	dir, err := r.directory(ctx, index/accountRoutingDirectoryEntries)
+	if err != nil {
+		return nil, err
+	}
+	pos := (index % accountRoutingDirectoryEntries) * accountRoutingDirectoryEntryBytes
+	entry := dir[pos : pos+accountRoutingDirectoryEntryBytes]
+	page := make([]byte, accountRoutingPageBytes)
+	off := h.metadataBytes() + h.directories*accountRoutingPageBytes + index*accountRoutingPageBytes
+	if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(page)
+	if !bytes.Equal(sum[:], entry[21:]) || !bytes.Equal(page[:21], entry[:21]) {
+		return nil, errAccountRoutingCorrupt
+	}
+	n := min(uint64(accountRoutingPageRecords), h.rows-index*accountRoutingPageRecords)
+	var previous []byte
+	for i := uint64(0); i < n; i++ {
+		record := page[i*accountRoutingRecordBytes : (i+1)*accountRoutingRecordBytes]
+		if !accountRoutingKey(record[:21]) || previous != nil && bytes.Compare(previous, record[:21]) >= 0 || binary.BigEndian.Uint64(record[21:]) > h.to {
+			return nil, errAccountRoutingCorrupt
+		}
+		previous = record[:21]
+	}
+	if !allZeroRoutingBytes(page[n*accountRoutingRecordBytes:]) {
+		return nil, errAccountRoutingCorrupt
+	}
+	if index+1 < h.pages {
+		var next []byte
+		if (index+1)%accountRoutingDirectoryEntries == 0 {
+			next = r.metadata.rootEntry((index + 1) / accountRoutingDirectoryEntries)[:21]
+		} else {
+			next = dir[pos+accountRoutingDirectoryEntryBytes : pos+accountRoutingDirectoryEntryBytes+21]
+		}
+		if bytes.Compare(previous, next) >= 0 {
+			return nil, errAccountRoutingCorrupt
+		}
+	}
+	r.pageMu.Lock()
+	r.leafPages.put(index, page)
+	r.pageMu.Unlock()
+	return page, nil
+}
+
+func (r *cachedAccountRouting) lookup(ctx context.Context, key []byte) (uint64, bool, error) {
+	if !accountRoutingKey(key) {
+		return 0, false, errAccountRoutingCorrupt
+	}
+	if err := contextError(ctx); err != nil {
+		return 0, false, err
+	}
+	h := r.metadata.header
+	if h.rows == 0 {
+		return 0, false, nil
+	}
+	pos := sort.Search(int(h.directories), func(i int) bool { return bytes.Compare(r.metadata.rootEntry(uint64(i))[:21], key) > 0 })
+	if pos == 0 {
+		return 0, false, nil
+	}
+	dirIndex := uint64(pos - 1)
+	dir, err := r.directory(ctx, dirIndex)
+	if err != nil {
+		return 0, false, err
+	}
+	n := int(min(uint64(accountRoutingDirectoryEntries), h.pages-dirIndex*accountRoutingDirectoryEntries))
+	pos = sort.Search(n, func(i int) bool {
+		return bytes.Compare(dir[i*accountRoutingDirectoryEntryBytes:i*accountRoutingDirectoryEntryBytes+21], key) > 0
+	})
+	if pos == 0 {
+		return 0, false, errAccountRoutingCorrupt
+	}
+	pageIndex := dirIndex*accountRoutingDirectoryEntries + uint64(pos-1)
+	page, err := r.page(ctx, pageIndex)
+	if err != nil {
+		return 0, false, err
+	}
+	n = int(min(uint64(accountRoutingPageRecords), h.rows-pageIndex*accountRoutingPageRecords))
+	pos = sort.Search(n, func(i int) bool {
+		return bytes.Compare(page[i*accountRoutingRecordBytes:i*accountRoutingRecordBytes+21], key) >= 0
+	})
+	if pos == n || !bytes.Equal(page[pos*accountRoutingRecordBytes:pos*accountRoutingRecordBytes+21], key) {
+		return 0, false, nil
+	}
+	return binary.BigEndian.Uint64(page[pos*accountRoutingRecordBytes+21 : (pos+1)*accountRoutingRecordBytes]), true, nil
+}
+
+type accountHistoryRoutingLookup interface {
+	coveredSource(id [32]byte) bool
+	lookup(ctx context.Context, key []byte) (uint64, bool, error)
+	Close() error
+}
+
+type borrowedAccountRouting struct {
+	cache  *ImmutableReadCache
+	entry  *cachedAccountRouting
+	closed atomic.Bool
+}
+
+func (b *borrowedAccountRouting) coveredSource(id [32]byte) bool {
+	if b == nil || b.entry == nil || b.entry.metadata == nil {
+		return false
+	}
+	_, ok := b.entry.metadata.covered[id]
+	return ok
+}
+
+func (b *borrowedAccountRouting) lookup(ctx context.Context, key []byte) (uint64, bool, error) {
+	if b == nil || b.entry == nil || b.closed.Load() {
+		return 0, false, os.ErrClosed
+	}
+	return b.entry.lookup(ctx, key)
+}
+
+func (b *borrowedAccountRouting) Close() error {
+	if b == nil || b.entry == nil || !b.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	return b.cache.releaseAccountRouting(b.entry)
+}
+
+func makeImmutableAccountRoutingKey(ref SegmentRef) immutableAccountRoutingKey {
+	return immutableAccountRoutingKey{
+		path:       ref.Path,
+		size:       ref.Size,
+		lookupRoot: ref.LookupRoot,
+		rows:       ref.Rows,
+		fromTxNum:  ref.FromTxNum,
+		toTxNum:    ref.ToTxNum,
+	}
+}
+
+func (c *ImmutableReadCache) acquireAccountRouting(ctx context.Context, dir string, ref SegmentRef) (accountHistoryRoutingLookup, error) {
+	if err := contextError(ctx); err != nil {
+		return nil, err
+	}
+	if c == nil || c.cfg.AccountRoutingPageBytes <= 0 {
+		return openAccountHistoryRouting(ctx, dir, ref)
+	}
+	key := makeImmutableAccountRoutingKey(ref)
+	c.mu.Lock()
+	if !c.closed {
+		if elem, ok := c.accEntries[key]; ok {
+			entry := elem.Value.(*cachedAccountRouting)
+			if !entry.retired {
+				entry.refs++
+				c.accLRU.MoveToFront(elem)
+				c.mu.Unlock()
+				c.statsAccHits.Add(1)
+				immutableCacheAccountHits.Inc(1)
+				return &borrowedAccountRouting{cache: c, entry: entry}, nil
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	c.statsAccMisses.Add(1)
+	immutableCacheAccountMisses.Inc(1)
+	opened, err := openAccountHistoryRouting(ctx, dir, ref)
+	if err != nil {
+		return nil, err
+	}
+
+	leafCap := max(immutableAccountRoutingLeafPageMin, c.cfg.AccountRoutingPageBytes/accountRoutingPageBytes)
+	dirCap := min(immutableAccountRoutingDirPageMax, max(immutableAccountRoutingDirPageMin, leafCap/8))
+
+	var closers []func() error
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return opened, nil
+	}
+	if elem, ok := c.accEntries[key]; ok {
+		existing := elem.Value.(*cachedAccountRouting)
+		if !existing.retired {
+			existing.refs++
+			c.accLRU.MoveToFront(elem)
+			c.mu.Unlock()
+			_ = opened.Close()
+			return &borrowedAccountRouting{cache: c, entry: existing}, nil
+		}
+	}
+	for c.accLRU.Len() >= immutableAccountRoutingMaxOpenFiles {
+		if fn := c.removeAccElemLocked(c.accLRU.Back()); fn != nil {
+			closers = append(closers, fn)
+		}
+		c.recordEvictionLocked()
+	}
+	entry := &cachedAccountRouting{
+		key:       key,
+		file:      opened.file,
+		metadata:  opened.metadata,
+		parent:    c,
+		dirPages:  newAccountRoutingPageLRU(dirCap),
+		leafPages: newAccountRoutingPageLRU(leafCap),
+		refs:      1,
+	}
+	// Ownership of opened.file moved into entry.
+	opened.file = nil
+	elem := c.accLRU.PushFront(entry)
+	c.accEntries[key] = elem
+	set := c.accByPath[key.path]
+	if set == nil {
+		set = make(map[immutableAccountRoutingKey]struct{})
+		c.accByPath[key.path] = set
+	}
+	set[key] = struct{}{}
+	immutableCacheAccountOpenFDs.Update(int64(len(c.accEntries)))
+	c.mu.Unlock()
+
+	for _, fn := range closers {
+		_ = fn()
+	}
+	return &borrowedAccountRouting{cache: c, entry: entry}, nil
+}
+
+func (c *ImmutableReadCache) releaseAccountRouting(entry *cachedAccountRouting) error {
+	var closeFn func() error
+	c.mu.Lock()
+	entry.refs--
+	if entry.refs <= 0 && entry.retired && !entry.closed {
+		entry.closed = true
+		if entry.file != nil {
+			closeFn = entry.file.Close
+		}
+	}
+	c.mu.Unlock()
+	if closeFn != nil {
+		return closeFn()
+	}
+	return nil
+}
+
+func (c *ImmutableReadCache) retireAccountLocked(entry *cachedAccountRouting) func() error {
+	entry.retired = true
+	if entry.refs == 0 && !entry.closed {
+		entry.closed = true
+		if entry.file != nil {
+			return entry.file.Close
+		}
+	}
+	return nil
+}
+
+func (c *ImmutableReadCache) removeAccElemLocked(elem *list.Element) func() error {
+	entry := elem.Value.(*cachedAccountRouting)
+	c.accLRU.Remove(elem)
+	delete(c.accEntries, entry.key)
+	if set := c.accByPath[entry.key.path]; set != nil {
+		delete(set, entry.key)
+		if len(set) == 0 {
+			delete(c.accByPath, entry.key.path)
+		}
+	}
+	return c.retireAccountLocked(entry)
+}
+
+// --- Hot .kv binary accessor reader cache (FD-bounded, ref-counted) ---
+
+type cachedAccessorReader struct {
+	key         immutableAccessorKey
+	reader      historySegmentReader
+	header      stateDomainChangeBinaryHeader
+	logicalSize uint64
+	charge      int
+
+	// Guarded by parent.mu:
+	refs    int
+	retired bool
+	closed  bool
+}
+
+type borrowedHistorySegmentReader struct {
+	ctx    context.Context
+	cache  *ImmutableReadCache
+	entry  *cachedAccessorReader
+	closed atomic.Bool
+}
+
+func (b *borrowedHistorySegmentReader) Name() string {
+	if b == nil || b.entry == nil || b.entry.reader == nil {
+		return ""
+	}
+	if named, ok := b.entry.reader.(interface{ Name() string }); ok {
+		return named.Name()
+	}
+	return b.entry.key.path
+}
+
+func (b *borrowedHistorySegmentReader) ReadAt(p []byte, off int64) (int, error) {
+	if err := contextError(b.ctx); err != nil {
+		return 0, err
+	}
+	if b == nil || b.entry == nil || b.closed.Load() {
+		return 0, os.ErrClosed
+	}
+	return b.entry.reader.ReadAt(p, off)
+}
+
+func (b *borrowedHistorySegmentReader) Close() error {
+	if b == nil || b.entry == nil || !b.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	return b.cache.releaseAccessorReader(b.entry)
+}
+
+func makeImmutableAccessorKey(ref SegmentRef) immutableAccessorKey {
+	return immutableAccessorKey{
+		path:      ref.Path,
+		size:      ref.Size,
+		checksum:  ref.Checksum,
+		rows:      ref.Rows,
+		fromTxNum: ref.FromTxNum,
+		toTxNum:   ref.ToTxNum,
+	}
+}
+
+func accessorReaderCharge(r historySegmentReader) int {
+	if _, ok := r.(*compressedBlockReader); ok {
+		return immutableAccessorCompressedChargeBytes
+	}
+	return immutableAccessorUncompressedChargeBytes
+}
+
+func detachHistorySegmentReaderContext(r historySegmentReader) {
+	switch v := r.(type) {
+	case *historyAccessorPages:
+		v.detachContext()
+	case *compressedBlockReader:
+		if pages, ok := v.f.(*historyAccessorPages); ok {
+			pages.detachContext()
+		}
+	}
+}
+
+func (c *ImmutableReadCache) acquireAccessorReader(ctx context.Context, dir string, ref SegmentRef) (historySegmentReader, stateDomainChangeBinaryHeader, uint64, error) {
+	if err := contextError(ctx); err != nil {
+		return nil, stateDomainChangeBinaryHeader{}, 0, err
+	}
+	if c == nil || c.cfg.AccessorMaxReaders <= 0 || c.cfg.AccessorMaxBytes <= 0 {
+		return openStateDomainChangeBinaryAccessorReaderContext(ctx, dir, ref)
+	}
+	key := makeImmutableAccessorKey(ref)
+	c.mu.Lock()
+	if !c.closed {
+		if elem, ok := c.kvEntries[key]; ok {
+			entry := elem.Value.(*cachedAccessorReader)
+			if !entry.retired {
+				entry.refs++
+				c.kvLRU.MoveToFront(elem)
+				header, logicalSize := entry.header, entry.logicalSize
+				c.mu.Unlock()
+				c.statsKVHits.Add(1)
+				immutableCacheAccessorHits.Inc(1)
+				return &borrowedHistorySegmentReader{ctx: ctx, cache: c, entry: entry}, header, logicalSize, nil
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	c.statsKVMisses.Add(1)
+	immutableCacheAccessorMisses.Inc(1)
+	reader, header, logicalSize, err := openStateDomainChangeBinaryAccessorReaderContext(ctx, dir, ref)
+	if err != nil {
+		return nil, stateDomainChangeBinaryHeader{}, 0, err
+	}
+	charge := accessorReaderCharge(reader)
+	if charge > c.cfg.AccessorMaxBytes {
+		return reader, header, logicalSize, nil
+	}
+	// Detach the opening request's context so cancellation of request A cannot
+	// poison subsequent callers; each borrower enforces its own ctx in ReadAt.
+	detachHistorySegmentReaderContext(reader)
+
+	var closers []func() error
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return reader, header, logicalSize, nil
+	}
+	if elem, ok := c.kvEntries[key]; ok {
+		existing := elem.Value.(*cachedAccessorReader)
+		if !existing.retired {
+			existing.refs++
+			c.kvLRU.MoveToFront(elem)
+			h, sz := existing.header, existing.logicalSize
+			c.mu.Unlock()
+			_ = reader.Close()
+			return &borrowedHistorySegmentReader{ctx: ctx, cache: c, entry: existing}, h, sz, nil
+		}
+	}
+	for (c.kvLRU.Len() >= c.cfg.AccessorMaxReaders || c.kvBytes+charge > c.cfg.AccessorMaxBytes) && c.kvLRU.Len() > 0 {
+		if fn := c.removeKVElemLocked(c.kvLRU.Back()); fn != nil {
+			closers = append(closers, fn)
+		}
+		c.recordEvictionLocked()
+	}
+	entry := &cachedAccessorReader{
+		key:         key,
+		reader:      reader,
+		header:      header,
+		logicalSize: logicalSize,
+		charge:      charge,
+		refs:        1,
+	}
+	elem := c.kvLRU.PushFront(entry)
+	c.kvEntries[key] = elem
+	c.kvBytes += charge
+	set := c.kvByPath[key.path]
+	if set == nil {
+		set = make(map[immutableAccessorKey]struct{})
+		c.kvByPath[key.path] = set
+	}
+	set[key] = struct{}{}
+	immutableCacheAccessorOpenFDs.Update(int64(len(c.kvEntries)))
+	immutableCacheAccessorBytes.Update(int64(c.kvBytes))
+	c.mu.Unlock()
+
+	for _, fn := range closers {
+		_ = fn()
+	}
+	return &borrowedHistorySegmentReader{ctx: ctx, cache: c, entry: entry}, header, logicalSize, nil
+}
+
+func (c *ImmutableReadCache) releaseAccessorReader(entry *cachedAccessorReader) error {
+	var closeFn func() error
+	c.mu.Lock()
+	entry.refs--
+	if entry.refs <= 0 && entry.retired && !entry.closed {
+		entry.closed = true
+		if entry.reader != nil {
+			closeFn = entry.reader.Close
+		}
+	}
+	c.mu.Unlock()
+	if closeFn != nil {
+		return closeFn()
+	}
+	return nil
+}
+
+func (c *ImmutableReadCache) retireAccessorLocked(entry *cachedAccessorReader) func() error {
+	entry.retired = true
+	if entry.refs == 0 && !entry.closed {
+		entry.closed = true
+		if entry.reader != nil {
+			return entry.reader.Close
+		}
+	}
+	return nil
+}
+
+func (c *ImmutableReadCache) removeKVElemLocked(elem *list.Element) func() error {
+	entry := elem.Value.(*cachedAccessorReader)
+	c.kvLRU.Remove(elem)
+	delete(c.kvEntries, entry.key)
+	c.kvBytes -= entry.charge
+	if set := c.kvByPath[entry.key.path]; set != nil {
+		delete(set, entry.key)
+		if len(set) == 0 {
+			delete(c.kvByPath, entry.key.path)
+		}
+	}
+	return c.retireAccessorLocked(entry)
+}

@@ -7,6 +7,8 @@ import (
 
 const historyRoutingRequestBytes = 64 << 20
 const historyRoutingRequestEntries = 8
+const historyMetadataRoutingRequestBytes = 16 << 20
+const historyMetadataRoutingRequestEntries = 4096
 
 type historyRoutingReadScopeKey struct{}
 type historyRoutingReadKey struct {
@@ -18,9 +20,11 @@ type historyRoutingReadImage struct {
 	digest [32]byte
 }
 type historyRoutingReadScope struct {
-	mu     sync.Mutex
-	images map[historyRoutingReadKey]historyRoutingReadImage
-	bytes  int
+	mu            sync.Mutex
+	images        map[historyRoutingReadKey]historyRoutingReadImage
+	bytes         int
+	metadataPages map[historyRoutingReadKey]map[[32]byte]metadataSourceFilter
+	metadataBytes int
 }
 
 // WithHistoryRoutingReadScope starts a fresh auxiliary read image for one
@@ -75,4 +79,37 @@ func (s *historyRoutingReadScope) put(key historyRoutingReadKey, image historyRo
 	}
 	s.images[key] = image
 	s.bytes += len(image.data)
+}
+
+func (s *historyRoutingReadScope) getMetadataPage(key historyRoutingReadKey) (map[[32]byte]metadataSourceFilter, bool) {
+	if s == nil {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.metadataPages == nil {
+		return nil, false
+	}
+	rows, ok := s.metadataPages[key]
+	return rows, ok
+}
+
+func (s *historyRoutingReadScope) putMetadataPage(key historyRoutingReadKey, rows map[[32]byte]metadataSourceFilter) {
+	if s == nil || rows == nil {
+		return
+	}
+	charge := metadataRoutingEntryCharge(key.ref)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.metadataPages == nil {
+		s.metadataPages = make(map[historyRoutingReadKey]map[[32]byte]metadataSourceFilter)
+	}
+	if _, exists := s.metadataPages[key]; exists {
+		return
+	}
+	if len(s.metadataPages) >= historyMetadataRoutingRequestEntries || charge > historyMetadataRoutingRequestBytes-s.metadataBytes {
+		return
+	}
+	s.metadataPages[key] = rows
+	s.metadataBytes += charge
 }
