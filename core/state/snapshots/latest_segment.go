@@ -1258,18 +1258,14 @@ func (m *Manager) LatestStateTxNum() (uint64, bool, error) {
 		return manifest.LatestStateTxNum, true, nil
 	}
 	hasLatest := false
-	for _, ref := range manifest.Segments {
-		if ref.Kind != SegmentLatest {
-			continue
-		}
+	visitLatestRefs(manifest, func(ref SegmentRef) bool {
 		switch ref.NormalizedDataset() {
 		case SegmentDatasetAccountLatest, SegmentDatasetKVLatest, SegmentDatasetKVGeneration, SegmentDatasetCode:
 			hasLatest = true
+			return false
 		}
-		if hasLatest {
-			break
-		}
-	}
+		return true
+	})
 	if !hasLatest {
 		return 0, false, nil
 	}
@@ -1346,6 +1342,29 @@ func (m *Manager) GetCode(hash common.Hash, txNum uint64) ([]byte, bool, error) 
 	return m.getLatestValue(SegmentDatasetCode, 0, CodeSnapshotKey(hash), txNum)
 }
 
+// HasCodeSnapshotAtOrBefore reports whether the current manifest publishes any
+// CodeDomain latest segment visible at or before txNum. Callers such as hot
+// CodeDomain pruning can use this O(latest-segments) precheck to skip scanning
+// hot bytecode hashes when no code snapshot covers the target range.
+func (m *Manager) HasCodeSnapshotAtOrBefore(txNum uint64) (bool, error) {
+	manifest, err := m.currentManifest()
+	if err != nil || manifest == nil {
+		return false, err
+	}
+	found := false
+	visitLatestRefs(manifest, func(ref SegmentRef) bool {
+		if ref.normalizedDataset() != SegmentDatasetCode || ref.Domain != 0 {
+			return true
+		}
+		if (txNum >= ref.FromTxNum && txNum <= ref.ToTxNum) || ref.ToTxNum <= txNum {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found, nil
+}
+
 func (m *Manager) GetCodeAtOrBefore(hash common.Hash, txNum uint64) ([]byte, bool, error) {
 	if hash == (common.Hash{}) {
 		return nil, false, nil
@@ -1359,12 +1378,13 @@ func (m *Manager) GetCodeAtOrBefore(hash common.Hash, txNum uint64) ([]byte, boo
 		return nil, false, err
 	}
 	var refs []SegmentRef
-	for _, ref := range manifest.Segments {
-		if ref.Kind != SegmentLatest || ref.normalizedDataset() != SegmentDatasetCode || ref.Domain != 0 || ref.ToTxNum > txNum {
-			continue
+	visitLatestRefs(manifest, func(ref SegmentRef) bool {
+		if ref.normalizedDataset() != SegmentDatasetCode || ref.Domain != 0 || ref.ToTxNum > txNum {
+			return true
 		}
 		refs = append(refs, ref)
-	}
+		return true
+	})
 	sort.Slice(refs, func(i, j int) bool {
 		if refs[i].ToTxNum != refs[j].ToTxNum {
 			return refs[i].ToTxNum > refs[j].ToTxNum
@@ -1409,13 +1429,18 @@ func (m *Manager) RestoreLatestWithOptions(db ethdb.KeyValueWriter, txNum uint64
 	}
 	defer collector.Close()
 
-	var matched bool
-	restoreWriter := ethdb.KeyValueWriter(collector)
-	for _, ref := range manifest.Segments {
-		if ref.Kind != SegmentLatest || txNum < ref.FromTxNum || txNum > ref.ToTxNum {
-			continue
+	var refs []SegmentRef
+	visitLatestRefs(manifest, func(ref SegmentRef) bool {
+		if txNum >= ref.FromTxNum && txNum <= ref.ToTxNum {
+			refs = append(refs, ref)
 		}
-		matched = true
+		return true
+	})
+	if len(refs) == 0 {
+		return nil
+	}
+	restoreWriter := ethdb.KeyValueWriter(collector)
+	for _, ref := range refs {
 		if isLatestBinarySegmentPath(ref.Path) {
 			if err := restoreLatestBinarySegmentToStore(m.dir, ref, newRawDBLatestHotRestoreStore(restoreWriter)); err != nil {
 				return fmt.Errorf("restore %s segment %q: %w", ref.normalizedDataset(), ref.Path, err)
@@ -1429,9 +1454,6 @@ func (m *Manager) RestoreLatestWithOptions(db ethdb.KeyValueWriter, txNum uint64
 		if err := seg.Restore(restoreWriter); err != nil {
 			return fmt.Errorf("restore %s segment %q: %w", ref.normalizedDataset(), ref.Path, err)
 		}
-	}
-	if !matched {
-		return nil
 	}
 	if _, err := collector.Load(db); err != nil {
 		return fmt.Errorf("snapshots: load latest restore ETL collector: %w", err)
@@ -1513,13 +1535,17 @@ func (m *Manager) latestSegmentRef(dataset SegmentDataset, domain kvdomains.KVDo
 	if manifest == nil {
 		return SegmentRef{}, false, nil
 	}
-	for _, ref := range manifest.Segments {
-		if ref.Kind != SegmentLatest || ref.normalizedDataset() != dataset || ref.Domain != domain || txNum < ref.FromTxNum || txNum > ref.ToTxNum {
-			continue
+	var found SegmentRef
+	var ok bool
+	visitLatestRefs(manifest, func(ref SegmentRef) bool {
+		if ref.normalizedDataset() != dataset || ref.Domain != domain || txNum < ref.FromTxNum || txNum > ref.ToTxNum {
+			return true
 		}
-		return ref, true, nil
-	}
-	return SegmentRef{}, false, nil
+		found = ref
+		ok = true
+		return false
+	})
+	return found, ok, nil
 }
 
 func latestBinaryAccessorRef(manifest *Manifest, latestRef SegmentRef) (SegmentRef, bool) {

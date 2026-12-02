@@ -607,6 +607,16 @@ func (w Worker) pruneStateCodeRowsContext(ctx context.Context, db Store, headNum
 	if codeCfg.IterateHotCodeHashes == nil || codeCfg.DeleteHotCode == nil {
 		return 0, errors.New("pruning: missing CodeDomain lifecycle hooks")
 	}
+	// If the manifest has no CodeDomain latest snapshot visible at or before
+	// headTxNum, no hot code row can be pruned; skip iterating hot CodeDomain
+	// hashes altogether.
+	hasCodeSnapshot, err := mgr.HasCodeSnapshotAtOrBefore(headTxNum)
+	if err != nil {
+		return 0, err
+	}
+	if !hasCodeSnapshot {
+		return 0, nil
+	}
 	// Code references only matter for hashes that still have a hot CodeDomain
 	// row. Once all eligible rows have been moved behind snapshot coverage,
 	// avoid rescanning the entire account history on every lifecycle pass.

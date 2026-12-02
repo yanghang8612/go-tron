@@ -9,7 +9,7 @@ import (
 // Only Manager-owned immutable manifests and function-local read views carry
 // this index. Public loaders and clones return mutable, unindexed manifests.
 // Indexes contain row numbers, not duplicate SegmentRefs or owned path strings.
-// The two eager uint32 arrays plus a lazy event-row array retain at most
+// The two eager uint32 arrays plus lazy event/latest row arrays retain at most
 // 12 MiB at the reference limit. Larger catalogs retain the scan path instead
 // of growing an unbounded metadata cache.
 const manifestLookupMaxReferences = 1 << 20
@@ -21,6 +21,8 @@ type manifestLookup struct {
 	history     *historySourceTable
 	eventOnce   sync.Once
 	events      []uint32 // ascending, non-overlapping event source ranges
+	latestOnce  sync.Once
+	latest      []uint32 // manifest row order of SegmentLatest refs
 }
 
 // manifestLookupView borrows m.Segments. The caller must keep that slice
@@ -145,4 +147,45 @@ func visitEventSourceRefs(m *Manifest, from, to uint64, visit func(SegmentRef) (
 		}
 	}
 	return true, nil
+}
+
+// visitLatestRefs visits every SegmentLatest entry in manifest order. On
+// indexed Manager views the lazy row-number index avoids scanning hundreds of
+// thousands of history, event-log, and routing refs on every latest-state or
+// CodeDomain lookup.
+func visitLatestRefs(m *Manifest, visit func(SegmentRef) bool) {
+	if m == nil {
+		return
+	}
+	if m.lookup == nil {
+		for _, ref := range m.Segments {
+			if ref.Kind != SegmentLatest {
+				continue
+			}
+			if !visit(ref) {
+				return
+			}
+		}
+		return
+	}
+	index := m.lookup
+	index.latestOnce.Do(func() {
+		count := 0
+		for _, ref := range m.Segments {
+			if ref.Kind == SegmentLatest {
+				count++
+			}
+		}
+		index.latest = make([]uint32, 0, count)
+		for i, ref := range m.Segments {
+			if ref.Kind == SegmentLatest {
+				index.latest = append(index.latest, uint32(i))
+			}
+		}
+	})
+	for _, row := range index.latest {
+		if !visit(m.Segments[row]) {
+			return
+		}
+	}
 }

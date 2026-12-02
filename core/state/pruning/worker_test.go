@@ -2186,6 +2186,44 @@ func TestWorkerSnapSkipsHistoryScanWithoutHeadCodeCoverage(t *testing.T) {
 	}
 }
 
+type countingIteratorStore struct {
+	ethdb.KeyValueStore
+	iterCalls atomic.Int64
+}
+
+func (s *countingIteratorStore) NewIterator(prefix []byte, start []byte) ethdb.Iterator {
+	s.iterCalls.Add(1)
+	return s.KeyValueStore.NewIterator(prefix, start)
+}
+
+func TestWorkerSnapSkipsHotCodeIterationWithoutCodeSnapshot(t *testing.T) {
+	base := rawdb.NewMemoryDatabase()
+	dir := t.TempDir()
+	code := []byte{0x60, 0x88}
+	hash := common.Keccak256(code)
+	if err := rawdb.WriteStateCode(base, hash, code); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStateTxRange(base, 1, common.Hash{0x01}, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshots.PublishManifest(dir, snapshots.NewManifest(1, 1, nil)); err != nil {
+		t.Fatalf("publish manifest: %v", err)
+	}
+
+	wrapped := &countingIteratorStore{KeyValueStore: base}
+	deleted, err := (Worker{DB: wrapped, Policy: SnapPolicy(2, 1), SnapshotDir: dir}).pruneStateCodeRows(wrapped, 1)
+	if err != nil {
+		t.Fatalf("pruneStateCodeRows without code snapshot: %v", err)
+	}
+	if deleted != 0 {
+		t.Fatalf("deleted code rows = %d, want 0", deleted)
+	}
+	if calls := wrapped.iterCalls.Load(); calls != 0 {
+		t.Fatalf("NewIterator calls = %d, want 0 when no CodeDomain snapshot exists", calls)
+	}
+}
+
 func TestCheckerHistoryCodeHashCollectionHonorsContext(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	owner := common.BytesToAddress(append([]byte{common.AddressPrefixMainnet}, bytes.Repeat([]byte{0x5a}, common.AccountIDLength)...))
