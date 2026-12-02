@@ -25,7 +25,7 @@ const (
 	systemHistoryRoutingMaxSources       = 1 << 18
 	systemHistoryRoutingMaxKeys          = 1 << 20
 	systemHistoryRoutingMaxNewSources    = 64
-	systemHistoryRoutingMaxAccessorBytes = 128 << 20
+	systemHistoryRoutingMaxAccessorBytes = 512 << 20
 	systemHistoryRoutingHeaderSize       = 40
 	systemHistoryRoutingSourceKeyBytes   = 16 << 20
 	systemHistoryRoutingBuildKeyBytes    = 32 << 20

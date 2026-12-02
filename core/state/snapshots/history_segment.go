@@ -626,38 +626,19 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 			break
 		}
 	}
-	var accountRouting accountHistoryRoutingLookup
+	var accountRouting *accountHistoryRoutingSet
 	for _, entry := range entries {
 		if !accountRoutingQuery(entry.query) {
 			continue
 		}
-		if ref, ok := accountRoutingRef(manifest, fromTxNum, toTxNum); ok {
-			if immCache != nil {
-				accountRouting, err = immCache.acquireAccountRouting(ctx, m.dir, ref)
-			} else {
-				var direct *accountHistoryRoutingReader
-				direct, err = openAccountHistoryRouting(ctx, m.dir, ref)
-				if err == nil {
-					accountRouting = direct
-				}
-			}
-			if err != nil {
-				return err
-			}
+		accountRouting, err = openAccountHistoryRoutingSet(ctx, m.dir, manifest, fromTxNum, toTxNum, immCache)
+		if err != nil {
+			return err
+		}
+		if accountRouting != nil {
 			defer accountRouting.Close()
 		}
 		break
-	}
-	if accountRouting != nil {
-		for _, entry := range entries {
-			if !accountRoutingQuery(entry.query) {
-				continue
-			}
-			entry.accountBound, entry.accountBoundFound, err = accountRouting.lookup(ctx, entry.lookup)
-			if err != nil {
-				return err
-			}
-		}
 	}
 	planning := make([]historyCandidateQuery, len(entries))
 	for i, entry := range entries {
@@ -713,7 +694,6 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 		}
 		column, covered := 0, false
 		smallColumn, smallCovered := 0, false
-		accountCovered := false
 		var metadataFilter metadataSourceFilter
 		metadataCovered := false
 		var pairID [32]byte
@@ -757,9 +737,6 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 				if routing != nil {
 					column, covered = routing.columns[id]
 				}
-				if accountRouting != nil {
-					accountCovered = accountRouting.coveredSource(id)
-				}
 			}
 		}
 		for _, entry := range entries {
@@ -779,8 +756,14 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 					}
 				}
 			}
-			if accountCovered && accountRoutingQuery(entry.query) && (!entry.accountBoundFound || fromTxNum > entry.accountBound || ref.FromTxNum > entry.accountBound) {
-				continue
+			if accountRouting != nil && pairFound && accountRoutingQuery(entry.query) {
+				skip, skipErr := accountRouting.canSkip(ctx, ref, pairID, fromTxNum, entry.lookup)
+				if skipErr != nil {
+					return skipErr
+				}
+				if skip {
+					continue
+				}
 			}
 			if smallSystemHistoryRoutingQuery(entry.query) {
 				if smallCovered {

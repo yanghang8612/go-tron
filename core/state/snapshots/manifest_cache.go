@@ -416,7 +416,6 @@ func (c *manifestDecodeCache) retainDecodedLocked(data []byte, m *Manifest, prod
 			manifestCacheRejectedCharge.Update(manifestCacheMetricBytes(charge))
 			return false
 		}
-		owned.immutableValidated = true
 		c.data, c.manifest, c.productionErr, c.charge = data, owned, productionErr, charge
 		c.publication = publication
 		c.stringSlack = stringSlack
@@ -442,7 +441,6 @@ func (c *manifestDecodeCache) retainReadOnlyDecodedLocked(data []byte, m *Manife
 		manifestCacheRejectedCharge.Update(manifestCacheMetricBytes(charge))
 		return
 	}
-	m.immutableValidated = true
 	c.data, c.manifest, c.productionErr, c.charge = data, m, productionErr, charge
 	c.publication = false
 	c.stringSlack = 0
@@ -581,10 +579,19 @@ func (c *manifestDecodeCache) clearLocked() {
 	manifestCacheHeadroom.Update(manifestCacheMetricBytes(c.budget))
 }
 
+func isCachedImmutableValidatedManifest(m *Manifest) bool {
+	if m == nil {
+		return false
+	}
+	loadedManifestCache.mu.Lock()
+	resident := loadedManifestCache.manifest == m
+	loadedManifestCache.mu.Unlock()
+	return resident
+}
+
 func cloneDecodedManifest(m *Manifest) *Manifest {
 	out := *m
 	out.lookup = nil
-	out.immutableValidated = false
 	if m.Chain != nil {
 		chain := *m.Chain
 		out.Chain = &chain
