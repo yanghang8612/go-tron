@@ -11,8 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	tcommon "github.com/tronprotocol/go-tron/common"
 	ethcommon "github.com/ethereum/go-ethereum/common"
+	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -1143,14 +1143,14 @@ func (h *TronHandler) checkBlockStall(now time.Time) {
 				oldestSeen = ls
 			}
 		}
-		log.Info("Block progress stalled, disconnecting oldest non-trusted outbound peer",
+		log.Info("Stalled, disconnecting outbound peer",
 			"peer", victim.ps.peer.ID(),
 			"head", headNum,
-			"stalledFor", ethcommon.PrettyDuration(stalledFor),
 			"peerHead", victim.peerHead,
-			"lastBlockAgo", ethcommon.PrettyDuration(now.Sub(oldestSeen)),
 			"outboundPeers", outboundCount,
-			"totalPeers", totalHandshaked)
+			"totalPeers", totalHandshaked,
+			"lastBlockAgo", ethcommon.PrettyDuration(now.Sub(oldestSeen)),
+			"stalledFor", ethcommon.PrettyDuration(stalledFor))
 		h.disconnectPeer(victim.ps.peer, corepb.ReasonCode_BAD_PROTOCOL)
 	}
 
@@ -1166,13 +1166,13 @@ func (h *TronHandler) checkBlockStall(now time.Time) {
 				evictCount = len(nonTrustIn)
 			}
 			for _, cand := range nonTrustIn[:evictCount] {
-				log.Info("Block progress stalled, disconnecting stale inbound peer",
+				log.Info("Stalled, disconnecting inbound peer",
 					"peer", cand.ps.peer.ID(),
 					"head", headNum,
-					"stalledFor", ethcommon.PrettyDuration(stalledFor),
 					"peerHead", cand.peerHead,
+					"totalPeers", totalHandshaked,
 					"lastBlockAgo", ethcommon.PrettyDuration(now.Sub(cand.ps.effectiveBlockActivityAt())),
-					"totalPeers", totalHandshaked)
+					"stalledFor", ethcommon.PrettyDuration(stalledFor))
 				h.disconnectPeer(cand.ps.peer, corepb.ReasonCode_BAD_PROTOCOL)
 			}
 		}
@@ -1645,25 +1645,24 @@ func (h *TronHandler) handleDisconnect(peer *p2p.Peer, payload []byte) {
 	}
 	h.mu.RUnlock()
 
-	logFields := []any{
-		"peer", peer.ID(),
-		"inbound", peer.Inbound(),
-		"peers", peersCount,
-	}
-	if peerHead > 0 {
-		logFields = append(logFields, "peerHead", peerHead)
-	}
-	if !connectedAt.IsZero() {
-		logFields = append(logFields, "age", ethcommon.PrettyDuration(time.Since(connectedAt)))
-	}
-
 	var msg corepb.DisconnectMessage
 	if err := proto.Unmarshal(payload, &msg); err == nil {
 		peer.RecordDisconnectCause("application disconnect: " + msg.Reason.String())
 		if h.server != nil && isCacheRejectReason(msg.Reason) {
 			h.server.ForgetApplicationPeer(peer, from)
 		}
-		logFields = append(logFields, "reason", msg.Reason.String())
+		logFields := []any{
+			"peer", peer.ID(),
+			"reason", msg.Reason.String(),
+			"inbound", peer.Inbound(),
+			"peers", peersCount,
+		}
+		if peerHead > 0 {
+			logFields = append(logFields, "peerHead", peerHead)
+		}
+		if !connectedAt.IsZero() {
+			logFields = append(logFields, "age", ethcommon.PrettyDuration(time.Since(connectedAt)))
+		}
 		if msg.Reason == corepb.ReasonCode_LIGHT_NODE_SYNC_FAIL {
 			log.Debug("Peer disconnected", logFields...)
 		} else {
@@ -1671,6 +1670,17 @@ func (h *TronHandler) handleDisconnect(peer *p2p.Peer, payload []byte) {
 		}
 	} else {
 		peer.RecordDisconnectCause("invalid application disconnect: " + err.Error())
+		logFields := []any{
+			"peer", peer.ID(),
+			"inbound", peer.Inbound(),
+			"peers", peersCount,
+		}
+		if peerHead > 0 {
+			logFields = append(logFields, "peerHead", peerHead)
+		}
+		if !connectedAt.IsZero() {
+			logFields = append(logFields, "age", ethcommon.PrettyDuration(time.Since(connectedAt)))
+		}
 		logFields = append(logFields, "err", err)
 		log.Info("Peer disconnected", logFields...)
 	}

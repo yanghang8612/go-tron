@@ -363,11 +363,11 @@ func watchdogLogWithPeerHead(peer *p2p.Peer, head, peerHead uint64, stalledFor t
 	fields := []any{
 		"peer", peer.ID(),
 		"head", head,
-		"stalledFor", ethcommon.PrettyDuration(stalledFor),
 	}
 	if peerHead > 0 {
 		fields = append(fields, "peerHead", peerHead)
 	}
+	fields = append(fields, "stalledFor", ethcommon.PrettyDuration(stalledFor))
 	syncLog.Info("Polling peer (chain stalled)", fields...)
 }
 
@@ -5043,16 +5043,16 @@ func (ss *SyncService) finishSyncInternal(waitDrain bool) {
 
 	totalElapsed := time.Since(totalStart)
 	ctx := []any{
+		"session", sessionGen,
 		"fromHead", fromHead,
 		"head", ss.chain.CurrentBlock().Number(),
 		"totalBlocks", totalBlocks,
 		"totalTxs", totalTxs,
-		"totalElapsed", ethcommon.PrettyDuration(totalElapsed),
-		"session", sessionGen,
 	}
 	if totalElapsed > 0 && totalBlocks > 0 {
 		rate := float64(totalBlocks) * float64(time.Second) / float64(totalElapsed)
 		ctx = append(ctx, "avgBlocksPerSec", round2(rate))
 	}
+	ctx = append(ctx, "totalElapsed", ethcommon.PrettyDuration(totalElapsed))
 	syncLog.Info("Sync complete", ctx...)
 }

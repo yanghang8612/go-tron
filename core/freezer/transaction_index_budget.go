@@ -352,7 +352,7 @@ func (r *Runner) logTransactionIndexProgress(ctx context.Context) {
 		if quiet || suppressed > 0 {
 			fields = append(fields, "suppressedPasses", suppressed)
 		}
-		log.Info("Freezer: transaction-index maintenance complete", fields...)
+		log.Info("Freezer: tx-index maintenance complete", fields...)
 	}
 }
 

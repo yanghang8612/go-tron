@@ -1394,7 +1394,7 @@ func (r *Runner) maintainTransactionIndexContext(ctx context.Context, maxIdleTai
 					}
 					elapsed := time.Since(started).Round(time.Millisecond)
 					if stats.Merged {
-						logTransactionIndexDetail(ctx, "Freezer: bounded-merged transaction index pair",
+						logTransactionIndexDetail(ctx, "Freezer: bounded-merged tx-index pair",
 							"fromBlock", stats.StartBlock,
 							"toBlock", stats.EndBlock,
 							"blocks", stats.EndBlock-stats.StartBlock,
@@ -1405,7 +1405,7 @@ func (r *Runner) maintainTransactionIndexContext(ctx context.Context, maxIdleTai
 						return true, nil
 					}
 					if stats.CleanedFiles > 0 {
-						logTransactionIndexDetail(ctx, "Freezer: cleaned unreferenced transaction index runs",
+						logTransactionIndexDetail(ctx, "Freezer: cleaned orphan tx-index runs",
 							"files", stats.CleanedFiles,
 							"elapsed", elapsed)
 						return true, nil
@@ -1417,7 +1417,7 @@ func (r *Runner) maintainTransactionIndexContext(ctx context.Context, maxIdleTai
 					return false, err
 				}
 				if merged {
-					logTransactionIndexDetail(ctx, "Freezer: bounded-merged transaction index pair",
+					logTransactionIndexDetail(ctx, "Freezer: bounded-merged tx-index pair",
 						"coverage", coverage,
 						"v2Coverage", v2Coverage,
 						"elapsed", time.Since(started).Round(time.Millisecond))
@@ -1471,14 +1471,14 @@ func (r *Runner) compactTransactionIndexTailIdleBatchContext(
 					"rows", lastStats.Rows,
 					"bytes", lastStats.FileBytes,
 					"remainingRuns", lastStats.RemainingRuns,
-					"elapsed", singleMergeElapsed,
 				}
 				if totalCleaned > 0 {
 					fields = append(fields, "cleanedFiles", totalCleaned)
 				}
-				log.Info("Freezer: geometrically merged transaction index tail", fields...)
+				fields = append(fields, "elapsed", singleMergeElapsed)
+				log.Info("Freezer: merged tx-index tail", fields...)
 			} else {
-				log.Info("Freezer: geometrically merged transaction index tail",
+				log.Info("Freezer: merged tx-index tail",
 					"coverage", coverage,
 					"v2Coverage", v2Coverage,
 					"elapsed", singleMergeElapsed)
@@ -1497,14 +1497,14 @@ func (r *Runner) compactTransactionIndexTailIdleBatchContext(
 					"lastFromBlock", lastStats.StartBlock,
 					"lastToBlock", lastStats.EndBlock,
 					"stopReason", reason,
-					"elapsed", batchElapsed,
 				}
 				if totalCleaned > 0 {
 					fields = append(fields, "cleanedFiles", totalCleaned)
 				}
-				log.Info("Freezer: geometrically merged transaction index tail batch", fields...)
+				fields = append(fields, "elapsed", batchElapsed)
+				log.Info("Freezer: merged tx-index tail batch", fields...)
 			} else {
-				log.Info("Freezer: geometrically merged transaction index tail batch",
+				log.Info("Freezer: merged tx-index tail batch",
 					"merges", merges,
 					"coverage", coverage,
 					"v2Coverage", v2Coverage,
@@ -1514,7 +1514,7 @@ func (r *Runner) compactTransactionIndexTailIdleBatchContext(
 			return
 		}
 		if totalCleaned > 0 {
-			log.Info("Freezer: cleaned unreferenced transaction index runs",
+			log.Info("Freezer: cleaned orphan tx-index runs",
 				"files", totalCleaned,
 				"elapsed", time.Since(batchStarted).Round(time.Millisecond))
 		}
@@ -1527,11 +1527,11 @@ func (r *Runner) compactTransactionIndexTailIdleBatchContext(
 				break
 			}
 			if r.cfg.SyncActive != nil && r.cfg.SyncActive() {
-				stopReason = "sync_active"
+				stopReason = "sync-active"
 				break
 			}
 			if r.cfg.HeavyWorkGate != nil && r.cfg.HeavyWorkGate.HistoryContended(directV2HistoryFresh) {
-				stopReason = "history_contended"
+				stopReason = "history-contended"
 				break
 			}
 			if timeBudget > 0 && time.Since(batchStarted) >= timeBudget {
@@ -1568,7 +1568,7 @@ func (r *Runner) compactTransactionIndexTailIdleBatchContext(
 			totalRows += stats.Rows
 			totalBytes += stats.FileBytes
 			if maxMerges > 1 {
-				log.Debug("Freezer: geometrically merged transaction index tail step",
+				log.Debug("Freezer: merged tx-index tail step",
 					"step", merges,
 					"fromBlock", stats.StartBlock,
 					"toBlock", stats.EndBlock,
@@ -1608,7 +1608,7 @@ func (r *Runner) compactTransactionIndexTailIdleBatchContext(
 	}
 
 	if merges == maxMerges && stopReason == "exhausted" && maxMerges > 1 {
-		stopReason = "max_merges"
+		stopReason = "max-merges"
 	}
 	if merges == 0 && totalCleaned == 0 {
 		return false, nil

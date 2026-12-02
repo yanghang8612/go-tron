@@ -572,14 +572,14 @@ func TestTransactionIndexIdleTailMergeEmitsStructuredDetails(t *testing.T) {
 
 	out := buf.String()
 	for _, want := range []string{
-		`msg="Freezer: geometrically merged transaction index tail"`,
+		`msg="Freezer: merged tx-index tail"`,
 		"fromBlock=0",
 		"toBlock=8",
 		"blocks=8",
 		"rows=8",
 		"remainingRuns=1",
 		"elapsed=",
-		`msg="Freezer: transaction-index maintenance complete"`,
+		`msg="Freezer: tx-index maintenance complete"`,
 		"coverage=8",
 		"debtBlocks=0",
 		"archivedRows=0",
