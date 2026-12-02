@@ -3630,3 +3630,40 @@ func unregisterColdRunnerMetricNamespace(namespace string) {
 		metrics.DefaultRegistry.Unregister(namespace + suffix)
 	}
 }
+
+func TestColdBuilderBalanceTracePassSkipsBlockReadsWhenNoHotTracesExist(t *testing.T) {
+	db := rawdb.NewMemoryChainDB()
+	r := NewRunner(&coldBuilderChain{db: db, solidified: 10}, Config{
+		Dir:                t.TempDir(),
+		Enabled:            true,
+		HistoryWindow:      1,
+		BuildBalanceTraces: true,
+	})
+	t.Cleanup(r.cancel)
+
+	// No blocks and no hot BlockBalanceTrace rows exist for [1..5]. If
+	// balanceTracePass invoked AuditBlockBalanceTraceCoverage without the O(1)
+	// hot-row precheck, ReadBlockStrict(chain, 1) would fail with missing block.
+	refs, err := r.balanceTracePass(db, db, 1, 5)
+	if err != nil {
+		t.Fatalf("balanceTracePass without hot traces: %v", err)
+	}
+	if len(refs) != 0 {
+		t.Fatalf("balanceTracePass without hot traces refs = %+v, want empty", refs)
+	}
+
+	// Once at least one hot BlockBalanceTrace row exists in the range, the full
+	// coverage audit must still run and surface mismatches.
+	block, _ := coldBuilderEventLogBlock(t, 1, nil)
+	if err := rawdb.WriteBlock(db, block); err != nil {
+		t.Fatalf("WriteBlock: %v", err)
+	}
+	badTrace := coldBuilderBlockBalanceTrace(block, 10_005)
+	badTrace.BlockIdentifier.Hash = bytes.Repeat([]byte{0xee}, common.HashLength)
+	if err := rawdb.WriteBlockBalanceTrace(db, 1, badTrace); err != nil {
+		t.Fatalf("WriteBlockBalanceTrace: %v", err)
+	}
+	if _, err := r.balanceTracePass(db, db, 1, 1); err == nil || !strings.Contains(err.Error(), "balance trace coverage mismatch") {
+		t.Fatalf("balanceTracePass with mismatched hot trace err = %v, want mismatch", err)
+	}
+}

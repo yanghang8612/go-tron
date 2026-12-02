@@ -358,3 +358,71 @@ func BenchmarkManifestCacheProduction(b *testing.B) {
 	}
 	benchmarkManifestCacheModes(b, dir, []string{"warm", "cold", "parallel"})
 }
+
+func TestLoadProductionManifestReadOnlyMarksImmutableValidatedAndClonesClearIt(t *testing.T) {
+	dir := t.TempDir()
+	if err := PublishManifest(dir, NewManifest(1, 10, nil)); err != nil {
+		t.Fatalf("PublishManifest: %v", err)
+	}
+
+	ro, err := LoadProductionManifestReadOnly(dir)
+	if err != nil {
+		t.Fatalf("LoadProductionManifestReadOnly: %v", err)
+	}
+	if !ro.immutableValidated {
+		t.Fatal("expected cached read-only manifest to be marked immutableValidated")
+	}
+	if err := ro.Validate(); err != nil {
+		t.Fatalf("read-only Validate: %v", err)
+	}
+	if ro.HasCodeSnapshotAtOrBefore(10) {
+		t.Fatal("expected empty manifest HasCodeSnapshotAtOrBefore(10) == false")
+	}
+
+	// Mutable clones must clear immutableValidated so post-clone mutations are
+	// still validated thoroughly.
+	mut, err := LoadProductionManifest(dir)
+	if err != nil {
+		t.Fatalf("LoadProductionManifest: %v", err)
+	}
+	if mut.immutableValidated {
+		t.Fatal("expected mutable LoadProductionManifest clone to clear immutableValidated")
+	}
+	mut.Version = CurrentManifestVersion + 99
+	if err := mut.Validate(); err == nil {
+		t.Fatal("expected mutated clone Validate() to fail")
+	}
+
+	cloned := cloneManifest(ro)
+	if cloned.immutableValidated {
+		t.Fatal("expected cloneManifest(ro) to clear immutableValidated")
+	}
+
+	// Verify Manifest.HasCodeSnapshotAtOrBefore matches CodeDomain latest refs.
+	withCode := NewManifest(1, 10, []SegmentRef{{
+		Dataset:   SegmentDatasetCode,
+		Kind:      SegmentLatest,
+		FromTxNum: 0,
+		ToTxNum:   5,
+		Path:      "latest/code-0-5.seg",
+	}})
+	if withCode.HasCodeSnapshotAtOrBefore(4) != true {
+		t.Fatal("expected txNum=4 inside [0,5] to return true")
+	}
+	if withCode.HasCodeSnapshotAtOrBefore(10) != true {
+		t.Fatal("expected txNum=10 after [0,5] to return true")
+	}
+	laterCode := NewManifest(1, 20, []SegmentRef{{
+		Dataset:   SegmentDatasetCode,
+		Kind:      SegmentLatest,
+		FromTxNum: 10,
+		ToTxNum:   20,
+		Path:      "latest/code-10-20.seg",
+	}})
+	if laterCode.HasCodeSnapshotAtOrBefore(9) {
+		t.Fatal("expected txNum=9 before [10,20] to return false")
+	}
+	if !laterCode.HasCodeSnapshotAtOrBefore(10) {
+		t.Fatal("expected txNum=10 at start of [10,20] to return true")
+	}
+}

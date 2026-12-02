@@ -98,7 +98,8 @@ type Manifest struct {
 	Segments                 []SegmentRef   `json:"segments"`
 	Retired                  []SegmentRef   `json:"retired,omitempty"`
 
-	lookup *manifestLookup // private immutable read views only; excluded from JSON
+	lookup             *manifestLookup // private immutable read views only; excluded from JSON
+	immutableValidated bool            // private immutable cache marker; cleared on clone
 }
 
 type ChainIdentity struct {
@@ -307,6 +308,9 @@ func writeManifestBytesWithSync(dir string, data []byte, syncDir func(string) er
 }
 
 func (m *Manifest) Validate() error {
+	if m != nil && m.immutableValidated {
+		return nil
+	}
 	return m.validate(false)
 }
 
@@ -498,6 +502,7 @@ func cloneManifest(in *Manifest) *Manifest {
 	}
 	out := *in
 	out.lookup = nil // a detached public copy may be mutated independently
+	out.immutableValidated = false
 	if in.Chain != nil {
 		chain := *in.Chain
 		out.Chain = &chain

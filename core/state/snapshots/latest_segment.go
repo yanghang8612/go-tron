@@ -1342,17 +1342,15 @@ func (m *Manager) GetCode(hash common.Hash, txNum uint64) ([]byte, bool, error) 
 	return m.getLatestValue(SegmentDatasetCode, 0, CodeSnapshotKey(hash), txNum)
 }
 
-// HasCodeSnapshotAtOrBefore reports whether the current manifest publishes any
-// CodeDomain latest segment visible at or before txNum. Callers such as hot
-// CodeDomain pruning can use this O(latest-segments) precheck to skip scanning
-// hot bytecode hashes when no code snapshot covers the target range.
-func (m *Manager) HasCodeSnapshotAtOrBefore(txNum uint64) (bool, error) {
-	manifest, err := m.currentManifest()
-	if err != nil || manifest == nil {
-		return false, err
+// HasCodeSnapshotAtOrBefore reports whether m publishes any CodeDomain latest
+// segment visible at or before txNum without opening a Manager or loading
+// verification caches.
+func (m *Manifest) HasCodeSnapshotAtOrBefore(txNum uint64) bool {
+	if m == nil {
+		return false
 	}
 	found := false
-	visitLatestRefs(manifest, func(ref SegmentRef) bool {
+	visitLatestRefs(m, func(ref SegmentRef) bool {
 		if ref.normalizedDataset() != SegmentDatasetCode || ref.Domain != 0 {
 			return true
 		}
@@ -1362,7 +1360,19 @@ func (m *Manager) HasCodeSnapshotAtOrBefore(txNum uint64) (bool, error) {
 		}
 		return true
 	})
-	return found, nil
+	return found
+}
+
+// HasCodeSnapshotAtOrBefore reports whether the current manifest publishes any
+// CodeDomain latest segment visible at or before txNum. Callers such as hot
+// CodeDomain pruning can use this O(latest-segments) precheck to skip scanning
+// hot bytecode hashes when no code snapshot covers the target range.
+func (m *Manager) HasCodeSnapshotAtOrBefore(txNum uint64) (bool, error) {
+	manifest, err := m.currentManifest()
+	if err != nil || manifest == nil {
+		return false, err
+	}
+	return manifest.HasCodeSnapshotAtOrBefore(txNum), nil
 }
 
 func (m *Manager) GetCodeAtOrBefore(hash common.Hash, txNum uint64) ([]byte, bool, error) {

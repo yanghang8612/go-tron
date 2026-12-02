@@ -532,7 +532,7 @@ func (w Worker) hotHistoryPruneStartBlock() (uint64, error) {
 	if (w.Policy.Mode != ModeSnap && w.Policy.Mode != ModeArchive) || w.SnapshotDir == "" {
 		return 0, nil
 	}
-	manifest, err := snapshots.LoadProductionManifest(w.SnapshotDir)
+	manifest, err := snapshots.LoadProductionManifestReadOnly(w.SnapshotDir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return 0, nil
@@ -578,6 +578,26 @@ func (w Worker) pruneStateCodeRowsContext(ctx context.Context, db Store, headNum
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	// Fast read-only precheck before snapshots.OpenManager so passes without
+	// any CodeDomain latest snapshot skip opening a temporary Manager, loading
+	// the persistent verification cache, and cloning the manifest.
+	roManifest, err := snapshots.LoadProductionManifestReadOnly(w.SnapshotDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if roManifest == nil {
+		return 0, nil
+	}
+	headTxNum, err := snapshots.StateDomainHistoryTxNumAtBlockEnd(db, headNum)
+	if err != nil {
+		return 0, err
+	}
+	if !roManifest.HasCodeSnapshotAtOrBefore(headTxNum) {
+		return 0, nil
+	}
 	mgr, err := snapshots.OpenManager(w.SnapshotDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -588,10 +608,6 @@ func (w Worker) pruneStateCodeRowsContext(ctx context.Context, db Store, headNum
 	manifest := mgr.Manifest()
 	if manifest == nil {
 		return 0, nil
-	}
-	headTxNum, err := snapshots.StateDomainHistoryTxNumAtBlockEnd(db, headNum)
-	if err != nil {
-		return 0, err
 	}
 	accountCfg, err := latestDomainConfig(snapshots.SegmentDatasetAccountLatest)
 	if err != nil {

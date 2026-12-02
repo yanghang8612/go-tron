@@ -2412,6 +2412,20 @@ func (r *Runner) balanceTracePass(chain *rawdb.ChainDB, db AggregatorDB, fromBlo
 	if db == nil {
 		return nil, errors.New("snapshots: nil balance trace build database")
 	}
+	// Fast precheck: BuildBalanceTraceSegmentFromDBWithOptions only freezes hot
+	// BlockBalanceTrace rows from db. When no hot BlockBalanceTrace row exists
+	// anywhere in [fromBlock, toBlock], coverage is necessarily missing (and
+	// cannot have a hot-row mismatch), avoiding reading and decoding hundreds
+	// of full canonical blocks from the ancient freezer on every history batch.
+	if fromBlock <= toBlock && toBlock <= math.MaxInt64 {
+		hasHotTrace := false
+		if err := rawdb.IterateBlockBalanceTraceRows(db, int64(fromBlock), int64(toBlock), func(_ int64, _ []byte) (bool, error) {
+			hasHotTrace = true
+			return false, nil
+		}); err == nil && !hasHotTrace {
+			return nil, nil
+		}
+	}
 	coverage, err := rawdb.AuditBlockBalanceTraceCoverage(chain, db, fromBlock, toBlock, 1)
 	if err != nil {
 		return nil, err

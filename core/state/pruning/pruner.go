@@ -554,7 +554,7 @@ func (p *Pruner) RecordTrustedSnapshotSegments(refs []snapshots.SegmentRef) erro
 	if p == nil || p.coverageVerificationCache == nil || p.cfg.SnapshotDir == "" || len(refs) == 0 {
 		return nil
 	}
-	manifest, err := snapshots.LoadProductionManifest(p.cfg.SnapshotDir)
+	manifest, err := snapshots.LoadProductionManifestReadOnly(p.cfg.SnapshotDir)
 	if err != nil {
 		return err
 	}

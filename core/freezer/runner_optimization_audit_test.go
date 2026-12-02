@@ -1048,3 +1048,87 @@ func TestTransactionIndexScheduledIdleBatchStopsOnBudgetAndSync(t *testing.T) {
 		}
 	})
 }
+
+func TestIdleTxIndexHeavyMaintenanceUsesShortCooldownWhenHealthyAndDefaultWhenPressured(t *testing.T) {
+	healthyPressure := func(now time.Time) maintenance.StoragePressure {
+		return maintenance.StoragePressure{
+			Available:                   true,
+			SampledAt:                   now,
+			DeviceAvailable:             true,
+			DeviceSampledAt:             now,
+			DeviceAwait:                 time.Millisecond,
+			L0Sublevels:                 2,
+			L0CompactionThreshold:       8,
+			L0StopWritesThreshold:       64,
+			MemTableStopWritesThreshold: 8,
+		}
+	}
+
+	t.Run("healthy-idle-caps-cooldown-at-recovery", func(t *testing.T) {
+		gate := maintenance.NewHeavyWorkGateWithCooldown(15 * time.Second)
+		r := New(newFakeChain(), wrapFreezer(newFreezer(t)), Config{
+			Enabled:                   true,
+			V2Enabled:                 true,
+			TransactionIndexEnabled:   true,
+			HeavyWorkGate:             gate,
+			SyncActive:                func() bool { return false },
+			TransactionIndexLoadProbe: func() maintenance.StoragePressure { return healthyPressure(time.Now()) },
+		})
+		lease, ok := r.beginHeavyMaintenance(heavyMaintenanceTxIndex, &r.lastTxIndexCatchupMaintenance, &r.lastTxIndexMaintenanceError)
+		if !ok || lease == nil {
+			t.Fatal("expected healthy idle tx-index lease")
+		}
+		time.Sleep(15 * time.Millisecond)
+		lease.Close()
+		if rem := gate.CooldownRemaining(); rem <= 0 || rem > transactionIndexRecovery {
+			t.Fatalf("healthy idle tx-index gate cooldown = %s, want (0, %s]", rem, transactionIndexRecovery)
+		}
+	})
+
+	t.Run("pressured-idle-keeps-default-cooldown", func(t *testing.T) {
+		gate := maintenance.NewHeavyWorkGateWithCooldown(15 * time.Second)
+		r := New(newFakeChain(), wrapFreezer(newFreezer(t)), Config{
+			Enabled:                 true,
+			V2Enabled:               true,
+			TransactionIndexEnabled: true,
+			HeavyWorkGate:           gate,
+			SyncActive:              func() bool { return false },
+			TransactionIndexLoadProbe: func() maintenance.StoragePressure {
+				p := healthyPressure(time.Now())
+				p.DeviceAwait = 5 * time.Millisecond
+				return p
+			},
+		})
+		lease, ok := r.beginHeavyMaintenance(heavyMaintenanceTxIndex, &r.lastTxIndexCatchupMaintenance, &r.lastTxIndexMaintenanceError)
+		if !ok || lease == nil {
+			t.Fatal("expected pressured idle tx-index lease")
+		}
+		time.Sleep(15 * time.Millisecond)
+		lease.Close()
+		if rem := gate.CooldownRemaining(); rem <= transactionIndexRecovery {
+			t.Fatalf("pressured idle tx-index gate cooldown = %s, want default ~15s", rem)
+		}
+	})
+
+	t.Run("error-keeps-default-cooldown", func(t *testing.T) {
+		gate := maintenance.NewHeavyWorkGateWithCooldown(15 * time.Second)
+		r := New(newFakeChain(), wrapFreezer(newFreezer(t)), Config{
+			Enabled:                   true,
+			V2Enabled:                 true,
+			TransactionIndexEnabled:   true,
+			HeavyWorkGate:             gate,
+			SyncActive:                func() bool { return false },
+			TransactionIndexLoadProbe: func() maintenance.StoragePressure { return healthyPressure(time.Now()) },
+		})
+		lease, ok := r.beginHeavyMaintenance(heavyMaintenanceTxIndex, &r.lastTxIndexCatchupMaintenance, &r.lastTxIndexMaintenanceError)
+		if !ok || lease == nil {
+			t.Fatal("expected error-path idle tx-index lease")
+		}
+		r.lastTxIndexMaintenanceError.Store(time.Now().UnixNano())
+		time.Sleep(15 * time.Millisecond)
+		lease.Close()
+		if rem := gate.CooldownRemaining(); rem <= transactionIndexRecovery {
+			t.Fatalf("error-path idle tx-index gate cooldown = %s, want default ~15s", rem)
+		}
+	})
+}

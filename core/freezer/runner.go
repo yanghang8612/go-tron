@@ -967,7 +967,24 @@ func (r *Runner) beginHeavyMaintenance(kind heavyMaintenanceKind, lastCatchup, l
 	if kind == heavyMaintenanceV2 {
 		owner = maintenance.HeavyWorkDirectV2
 	}
-	releaseGate, ok := r.cfg.HeavyWorkGate.TryAcquireNamed(owner)
+	var releaseGate func()
+	var ok bool
+	healthyAtRelease := false
+	useAdaptiveIdleTxIndexCooldown := kind == heavyMaintenanceTxIndex && !active && r.cfg.TransactionIndexLoadProbe != nil
+	if useAdaptiveIdleTxIndexCooldown {
+		policy := func(held, defaultCooldown time.Duration) time.Duration {
+			if healthyAtRelease {
+				if defaultCooldown == 0 {
+					return 0
+				}
+				return min(defaultCooldown, min(transactionIndexRecovery, held))
+			}
+			return defaultCooldown
+		}
+		releaseGate, ok = r.cfg.HeavyWorkGate.TryAcquireWithReleaseCooldown(policy, owner)
+	} else {
+		releaseGate, ok = r.cfg.HeavyWorkGate.TryAcquireNamed(owner)
+	}
 	if !ok {
 		r.recordHeavyMaintenanceDeferred(kind, heavyMaintenanceDeferredResource)
 		return nil, false
@@ -997,11 +1014,21 @@ func (r *Runner) beginHeavyMaintenance(kind heavyMaintenanceKind, lastCatchup, l
 		r.txIndexMaintenanceAdmitted.Add(1)
 		r.updateMetrics()
 	}
+	var releaseOnce sync.Once
 	return &heavyMaintenanceLease{
 		ctx: ctx,
 		release: func() {
-			stopWatch()
-			releaseGate()
+			releaseOnce.Do(func() {
+				stopWatch()
+				if useAdaptiveIdleTxIndexCooldown && (lastError == nil || lastError.Load() == 0) {
+					completed := r.txIndexBudget.now()
+					p := r.cfg.TransactionIndexLoadProbe()
+					r.txIndexBudget.mu.Lock()
+					healthyAtRelease = r.txIndexBudget.healthy(p, completed)
+					r.txIndexBudget.mu.Unlock()
+				}
+				releaseGate()
+			})
 		},
 	}, true
 }
