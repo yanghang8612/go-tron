@@ -878,3 +878,101 @@ func TestActiveSyncPeerDisconnectLogsCause(t *testing.T) {
 		t.Fatalf("active sync peer should not be quarantined on disconnect: %v", err)
 	}
 }
+
+func TestSyncStartupRepairSummaryLevelBySessionAndAction(t *testing.T) {
+	var buf bytes.Buffer
+	prev := gtronlog.Root()
+	defer gtronlog.SetDefault(prev)
+	gtronlog.SetDefault(gtronlog.NewLogger(gtronlog.LogfmtHandlerWithLevel(&buf, gtronlog.LevelInfo)))
+
+	noopResult := syncdl.SessionStartupApplyResult{
+		HasSyncPipelineRepair:    true,
+		SyncPipelineRepairResult: syncdl.SyncPipelineProgressRepairResult{Complete: true, Kept: 4},
+		HasSyncPipelineCursor:    true,
+		SyncPipelineCursor:       syncdl.SyncPipelineProgressCursor{Complete: true, StageRows: 4},
+		HasBodiesReadyRefresh:    true,
+	}
+
+	// First session emits at Info even for clean no-op startup.
+	ss := &SyncService{sessionGen: 1}
+	ss.logSyncStartupRepairSummary(noopResult)
+	if !strings.Contains(buf.String(), `msg="Sync startup repair summary"`) {
+		t.Fatalf("expected sessionGen=1 startup summary at Info, got:\n%s", buf.String())
+	}
+
+	// Subsequent clean no-op sessions suppress Info and emit only at Debug.
+	buf.Reset()
+	ss.sessionGen = 2
+	ss.logSyncStartupRepairSummary(noopResult)
+	if buf.Len() != 0 {
+		t.Fatalf("expected sessionGen>1 clean startup summary to be suppressed at Info, got:\n%s", buf.String())
+	}
+
+	// Actual repair action on sessionGen > 1 still emits at Info.
+	actionResult := noopResult
+	actionResult.SyncPipelineRepairResult.Deleted = 1
+	ss.logSyncStartupRepairSummary(actionResult)
+	if !strings.Contains(buf.String(), `msg="Sync startup repair summary"`) {
+		t.Fatalf("expected startup repair summary with Deleted=1 at Info, got:\n%s", buf.String())
+	}
+}
+
+func TestStartSyncWithReasonAndFinishSyncLogsContext(t *testing.T) {
+	var buf bytes.Buffer
+	prev := gtronlog.Root()
+	defer gtronlog.SetDefault(prev)
+	gtronlog.SetDefault(gtronlog.NewLogger(gtronlog.LogfmtHandlerWithLevel(&buf, gtronlog.LevelInfo)))
+
+	bc := makeTestChain(t)
+	h := NewTronHandler(bc, nil, nil)
+	ss := NewSyncService(bc, h)
+	h.SetSyncService(ss)
+	defer h.Stop()
+
+	c1, c2 := gnet.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	go func() {
+		drain := make([]byte, 4096)
+		for {
+			if _, err := c2.Read(drain); err != nil {
+				return
+			}
+		}
+	}()
+
+	peer := p2p.NewPeer(c1, "198.51.100.40:18888", false, h)
+	peer.Start()
+	defer peer.Stop()
+	h.mu.Lock()
+	h.peers[peer.ID()] = &peerState{
+		peer:      peer,
+		connState: peerStateHandshaked,
+		rl:        p2p.NewRateLimiter(),
+		headNum:   42,
+	}
+	h.mu.Unlock()
+
+	ss.StartSyncWithReason(peer, "hello")
+	ss.finishSyncInternal(false)
+
+	out := buf.String()
+	for _, want := range []string{
+		`msg="Sync started"`,
+		"localHead=0",
+		"peerHead=42",
+		"gap=42",
+		"reason=hello",
+		"session=1",
+		"peers=1",
+		`msg="Sync complete"`,
+		"fromHead=0",
+		"head=0",
+		"totalBlocks=0",
+		"totalTxs=0",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in sync start/complete logs:\n%s", want, out)
+		}
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
+	ethcommon "github.com/ethereum/go-ethereum/common"
 	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -686,6 +687,18 @@ func (ps *peerState) canServeSyncFrom(num uint64) bool {
 	return ps.lowestBlockNum == 0 || num >= ps.lowestBlockNum
 }
 
+func (h *TronHandler) PeerHead(peer *p2p.Peer) uint64 {
+	if peer == nil || h == nil {
+		return 0
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if ps := h.peers[peer.ID()]; ps != nil {
+		return ps.headNum
+	}
+	return 0
+}
+
 func (h *TronHandler) syncPeerCanServe(peer *p2p.Peer, from uint64) (bool, uint64, uint64) {
 	if peer == nil {
 		return false, 0, 0
@@ -1065,7 +1078,8 @@ func (h *TronHandler) checkBlockStall(now time.Time) {
 		h.stallMu.Unlock()
 		return
 	}
-	if now.Sub(h.lastHeadChangeAt) < stallThreshold {
+	stalledFor := now.Sub(h.lastHeadChangeAt)
+	if stalledFor < stallThreshold {
 		h.stallMu.Unlock()
 		return
 	}
@@ -1075,13 +1089,17 @@ func (h *TronHandler) checkBlockStall(now time.Time) {
 	}
 	h.stallMu.Unlock()
 
+	type peerStallCandidate struct {
+		ps       *peerState
+		peerHead uint64
+	}
 	h.mu.RLock()
 	var (
 		totalHandshaked int
 		advCount        int
 		outboundCount   int
-		nonTrustOut     []*peerState
-		nonTrustIn      []*peerState
+		nonTrustOut     []peerStallCandidate
+		nonTrustIn      []peerStallCandidate
 	)
 	for _, ps := range h.peers {
 		if ps == nil || ps.peer == nil || ps.connState != peerStateHandshaked {
@@ -1092,13 +1110,14 @@ func (h *TronHandler) checkBlockStall(now time.Time) {
 			advCount++
 		}
 		trusted := h.server.IsTrustedPeer(ps.peer)
+		cand := peerStallCandidate{ps: ps, peerHead: ps.headNum}
 		if !ps.peer.Inbound() {
 			outboundCount++
 			if !trusted {
-				nonTrustOut = append(nonTrustOut, ps)
+				nonTrustOut = append(nonTrustOut, cand)
 			}
 		} else if !trusted {
-			nonTrustIn = append(nonTrustIn, ps)
+			nonTrustIn = append(nonTrustIn, cand)
 		}
 	}
 	h.mu.RUnlock()
@@ -1117,16 +1136,22 @@ func (h *TronHandler) checkBlockStall(now time.Time) {
 	}
 	if outboundCount > minActive && len(nonTrustOut) > 0 {
 		victim := nonTrustOut[0]
-		oldestSeen := victim.effectiveBlockActivityAt()
+		oldestSeen := victim.ps.effectiveBlockActivityAt()
 		for _, cand := range nonTrustOut[1:] {
-			if ls := cand.effectiveBlockActivityAt(); ls.Before(oldestSeen) {
+			if ls := cand.ps.effectiveBlockActivityAt(); ls.Before(oldestSeen) {
 				victim = cand
 				oldestSeen = ls
 			}
 		}
 		log.Info("Block progress stalled, disconnecting oldest non-trusted outbound peer",
-			"peer", victim.peer.ID(), "head", headNum)
-		h.disconnectPeer(victim.peer, corepb.ReasonCode_BAD_PROTOCOL)
+			"peer", victim.ps.peer.ID(),
+			"head", headNum,
+			"stalledFor", ethcommon.PrettyDuration(stalledFor),
+			"peerHead", victim.peerHead,
+			"lastBlockAgo", ethcommon.PrettyDuration(now.Sub(oldestSeen)),
+			"outboundPeers", outboundCount,
+			"totalPeers", totalHandshaked)
+		h.disconnectPeer(victim.ps.peer, corepb.ReasonCode_BAD_PROTOCOL)
 	}
 
 	maxPeers := h.server.MaxPeers()
@@ -1134,16 +1159,21 @@ func (h *TronHandler) checkBlockStall(now time.Time) {
 		threshold := int(float64(maxPeers) * stallRetentionRatio)
 		if totalHandshaked > threshold && len(nonTrustIn) > 0 {
 			sort.Slice(nonTrustIn, func(i, j int) bool {
-				return nonTrustIn[i].effectiveBlockActivityAt().Before(nonTrustIn[j].effectiveBlockActivityAt())
+				return nonTrustIn[i].ps.effectiveBlockActivityAt().Before(nonTrustIn[j].ps.effectiveBlockActivityAt())
 			})
 			evictCount := totalHandshaked - threshold
 			if evictCount > len(nonTrustIn) {
 				evictCount = len(nonTrustIn)
 			}
-			for _, ps := range nonTrustIn[:evictCount] {
+			for _, cand := range nonTrustIn[:evictCount] {
 				log.Info("Block progress stalled, disconnecting stale inbound peer",
-					"peer", ps.peer.ID(), "head", headNum)
-				h.disconnectPeer(ps.peer, corepb.ReasonCode_BAD_PROTOCOL)
+					"peer", cand.ps.peer.ID(),
+					"head", headNum,
+					"stalledFor", ethcommon.PrettyDuration(stalledFor),
+					"peerHead", cand.peerHead,
+					"lastBlockAgo", ethcommon.PrettyDuration(now.Sub(cand.ps.effectiveBlockActivityAt())),
+					"totalPeers", totalHandshaked)
+				h.disconnectPeer(cand.ps.peer, corepb.ReasonCode_BAD_PROTOCOL)
 			}
 		}
 	}
@@ -1566,7 +1596,7 @@ func (h *TronHandler) handleHello(peer *p2p.Peer, payload []byte) {
 
 	// Trigger sync if peer has more blocks
 	if h.syncService != nil && peerHead > localHead {
-		h.syncService.StartSync(peer)
+		h.syncService.StartSyncWithReason(peer, "hello")
 	}
 }
 
@@ -1600,27 +1630,49 @@ func (h *TronHandler) confirmApplicationPeer(peer *p2p.Peer) {
 }
 
 func (h *TronHandler) handleDisconnect(peer *p2p.Peer, payload []byte) {
+	h.mu.RLock()
+	ps := h.peers[peer.ID()]
+	peersCount := len(h.peers)
+	var (
+		from        *corepb.Endpoint
+		connectedAt time.Time
+		peerHead    uint64
+	)
+	if ps != nil {
+		from = ps.advertisedFrom
+		connectedAt = ps.connectedAt
+		peerHead = ps.headNum
+	}
+	h.mu.RUnlock()
+
+	logFields := []any{
+		"peer", peer.ID(),
+		"inbound", peer.Inbound(),
+		"peers", peersCount,
+	}
+	if peerHead > 0 {
+		logFields = append(logFields, "peerHead", peerHead)
+	}
+	if !connectedAt.IsZero() {
+		logFields = append(logFields, "age", ethcommon.PrettyDuration(time.Since(connectedAt)))
+	}
+
 	var msg corepb.DisconnectMessage
 	if err := proto.Unmarshal(payload, &msg); err == nil {
 		peer.RecordDisconnectCause("application disconnect: " + msg.Reason.String())
 		if h.server != nil && isCacheRejectReason(msg.Reason) {
-			h.mu.RLock()
-			ps := h.peers[peer.ID()]
-			var from *corepb.Endpoint
-			if ps != nil {
-				from = ps.advertisedFrom
-			}
-			h.mu.RUnlock()
 			h.server.ForgetApplicationPeer(peer, from)
 		}
+		logFields = append(logFields, "reason", msg.Reason.String())
 		if msg.Reason == corepb.ReasonCode_LIGHT_NODE_SYNC_FAIL {
-			log.Debug("Peer disconnected", "peer", peer.ID(), "reason", msg.Reason.String())
+			log.Debug("Peer disconnected", logFields...)
 		} else {
-			log.Info("Peer disconnected", "peer", peer.ID(), "reason", msg.Reason.String())
+			log.Info("Peer disconnected", logFields...)
 		}
 	} else {
 		peer.RecordDisconnectCause("invalid application disconnect: " + err.Error())
-		log.Info("Peer disconnected", "peer", peer.ID(), "err", err)
+		logFields = append(logFields, "err", err)
+		log.Info("Peer disconnected", logFields...)
 	}
 	// Close the connection — readLoop will exit and call disconnect().
 	// Don't call peer.Stop() here: we're inside readLoop, Stop() would deadlock.
@@ -2018,7 +2070,7 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) {
 		if errors.Is(err, core.ErrUnlinkedBlock) {
 			log.Debug("Adv block parent missing; triggering sync", "number", block.Number(), "peer", peer.ID())
 			if h.syncService != nil {
-				h.syncService.StartSync(peer)
+				h.syncService.StartSyncWithReason(peer, "unlinked-block")
 			}
 			return
 		}
