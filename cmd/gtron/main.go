@@ -1587,6 +1587,7 @@ func gtron(ctx *cli.Context) error {
 				HistorySharedChunkGC:            chainConfig.HistoryEnabled && prunePolicy.Mode == statepruning.ModeSnap,
 				Policy:                          prunePolicy,
 				SnapshotDir:                     stateSnapshotDir,
+				ChainFreezerVerificationCache:   chainFreezerVerificationCache,
 				MaxSyncLag:                      domainStatePrunerMaxSyncLag(chainConfig, prunePolicy),
 				DeferStateCodePruneWhileSyncing: prunePolicy.Mode == statepruning.ModeSnap,
 			},

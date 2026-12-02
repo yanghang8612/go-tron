@@ -1485,6 +1485,110 @@ func TestRetiredPruneReauthenticatesTrustedMemoryHitBeforeDelete(t *testing.T) {
 	}
 }
 
+func TestRetiredPruneMixedCompactionScopesToOverlappingReplacements(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	dir := t.TempDir()
+	_, _, _ = writeSnapPruningChange(t, db, 1, 1, 2)
+	_, _, _ = writeSnapPruningChange(t, db, 10, 10, 11)
+	_, _, _ = writeSnapPruningChange(t, db, 12, 12, 12)
+
+	untouchedActive, err := snapshots.BuildStateDomainChangeHistorySegmentsFromDB(db, dir, 1, 2, "history/state-domain-change-1-2.seg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	retiredPart1, err := snapshots.BuildStateDomainChangeHistorySegmentsFromDB(db, dir, 10, 11, "history/state-domain-change-ret-10-11.seg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	retiredPart2, err := snapshots.BuildStateDomainChangeHistorySegmentsFromDB(db, dir, 12, 12, "history/state-domain-change-ret-12-12.seg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacementActive, err := snapshots.BuildStateDomainChangeHistorySegmentsFromDB(db, dir, 10, 12, "history/state-domain-change-active-10-12.seg")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build two small-system-history-routing generations so the older one is
+	// retired alongside state-domain-change history.
+	routingManifest := snapshots.NewManifest(1, 12, append(append([]snapshots.SegmentRef(nil), untouchedActive...), replacementActive...))
+	oldRouting, built, err := snapshots.BuildSmallSystemHistoryRoutingContext(context.Background(), dir, routingManifest, 1)
+	if err != nil || !built {
+		t.Fatalf("build old routing: built=%v err=%v", built, err)
+	}
+	routingManifest.Segments = append(routingManifest.Segments, oldRouting)
+	activeRouting, built, err := snapshots.BuildSmallSystemHistoryRoutingContext(context.Background(), dir, routingManifest, 2)
+	if err != nil || !built {
+		t.Fatalf("build active routing: built=%v err=%v", built, err)
+	}
+
+	// Record trusted proofs for BOTH untouched [1..2] and replacement [10..12],
+	// then remove untouched [1..2] from disk to prove scoped mixed retirement
+	// verifies ONLY the overlapping replacement [10..12] and active routing, and
+	// does not evict [1..2] from the persistent verification cache.
+	allActive := append(append([]snapshots.SegmentRef(nil), untouchedActive...), replacementActive...)
+	allActive = append(allActive, activeRouting)
+	allRetired := append(append([]snapshots.SegmentRef(nil), retiredPart1...), retiredPart2...)
+	allRetired = append(allRetired, oldRouting)
+	manifest := snapshots.NewManifest(1, 12, allActive)
+	manifest.Retired = allRetired
+	if err := snapshots.PublishManifest(dir, manifest); err != nil {
+		t.Fatal(err)
+	}
+
+	pruner := NewPruner(&fakePruneChain{db: db, solidified: 12}, PrunerConfig{
+		Policy:      SnapPolicy(3, 2),
+		SnapshotDir: dir,
+	})
+	if err := pruner.RecordTrustedSnapshotSegments(append(append([]snapshots.SegmentRef(nil), untouchedActive...), replacementActive...)); err != nil {
+		t.Fatalf("record trusted active segments: %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, untouchedActive[0].Path)); err != nil {
+		t.Fatalf("remove untouched active file: %v", err)
+	}
+
+	// Tampering the active replacement must fail the gate and keep all retired files.
+	replPath := filepath.Join(dir, replacementActive[0].Path)
+	origRepl, err := os.ReadFile(replPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := append([]byte(nil), origRepl...)
+	tampered[len(tampered)-1] ^= 0xff
+	if err := os.WriteFile(replPath, tampered, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := snapshots.PruneRetiredSegmentFilesContextWithVerifier(context.Background(), dir, pruner.verifyActiveSnapshotManifest); err == nil {
+		t.Fatal("expected mixed retired prune to reject tampered replacement")
+	}
+	for _, ref := range allRetired {
+		if _, err := os.Stat(filepath.Join(dir, ref.Path)); err != nil {
+			t.Fatalf("retired file %q deleted despite failed replacement gate: %v", ref.Path, err)
+		}
+	}
+
+	// Restoring the valid replacement allows scoped mixed retirement to delete
+	// all retired files while keeping both persistent verification cache entries.
+	if err := os.WriteFile(replPath, origRepl, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := snapshots.PruneRetiredSegmentFilesContextWithVerifier(context.Background(), dir, pruner.verifyActiveSnapshotManifest)
+	if err != nil {
+		t.Fatalf("scoped mixed retired prune: %v", err)
+	}
+	if res.FilesDeleted != len(allRetired) {
+		t.Fatalf("FilesDeleted = %d, want %d", res.FilesDeleted, len(allRetired))
+	}
+	if got := pruner.coverageVerificationCache.Stats().Entries; got != 2 {
+		t.Fatalf("verification cache entries = %d, want 2 (untouched entry preserved)", got)
+	}
+	for _, ref := range allRetired {
+		if _, err := os.Stat(filepath.Join(dir, ref.Path)); !os.IsNotExist(err) {
+			t.Fatalf("retired file %q still present: %v", ref.Path, err)
+		}
+	}
+}
+
 func TestCheckerValidatesSnapshotSegmentsAndCodeHashes(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	dir := t.TempDir()

@@ -2,6 +2,7 @@ package snapshots
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1032,13 +1033,107 @@ func eventLogVerificationKeyFor(dir string, record eventLogVerificationRecord) (
 }
 
 func verifyEventLogCompanionChecksums(dir string, record eventLogVerificationRecord) error {
-	if err := checkSegmentFileMetadata(dir, record.Index, true); err != nil {
+	return verifyEventLogCompanionChecksumsContext(context.Background(), dir, record)
+}
+
+func verifyEventLogCompanionChecksumsContext(ctx context.Context, dir string, record eventLogVerificationRecord) error {
+	if err := checkSegmentFileMetadataContext(ctx, dir, record.Index, true); err != nil {
 		return err
 	}
 	for _, ref := range record.Events {
-		if err := checkSegmentFileMetadata(dir, ref, true); err != nil {
+		if err := checkSegmentFileMetadataContext(ctx, dir, ref, true); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// verifyEventLogIndexReauthenticatedContext verifies one event-log-index and
+// its covering event-log source segments for a destructive retired-file gate.
+// Cached memory or persistent proofs avoid redundant zstd/protobuf decoding,
+// while still re-hashing every companion file from disk immediately before
+// allowing retired fallback files to be removed.
+func (c *ChainFreezerVerificationCache) verifyEventLogIndexReauthenticatedContext(ctx context.Context, dir string, indexRef SegmentRef, eventRefs []SegmentRef) (chainFreezerVerificationRoute, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if c == nil {
+		if err := verifyEventLogIndexSegmentAgainstEventLogs(dir, indexRef, eventRefs); err != nil {
+			return 0, err
+		}
+		return chainFreezerVerificationFull, nil
+	}
+	record, err := eventLogVerificationRecordFor(indexRef, eventRefs)
+	if err != nil {
+		return 0, err
+	}
+	if err := validateEventLogVerificationRecord(record); err != nil {
+		if err := verifyEventLogIndexSegmentAgainstEventLogs(dir, indexRef, eventRefs); err != nil {
+			return 0, err
+		}
+		c.mu.Lock()
+		c.stats.EventFullVerified++
+		c.updateMetricsLocked()
+		c.mu.Unlock()
+		return chainFreezerVerificationFull, nil
+	}
+	key, err := eventLogVerificationKeyFor(dir, record)
+	if err != nil {
+		return 0, err
+	}
+
+	c.mu.Lock()
+	_, memoryHit := c.eventVerified[key]
+	persistentRecord, persistentHit := c.eventPersistent[key.recordKey]
+	c.mu.Unlock()
+
+	if memoryHit || persistentHit {
+		if err := verifyEventLogCompanionChecksumsContext(ctx, dir, record); err != nil {
+			return 0, err
+		}
+	} else {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if err := verifyEventLogIndexSegmentAgainstEventLogs(dir, indexRef, eventRefs); err != nil {
+			return 0, err
+		}
+	}
+	got, err := eventLogVerificationKeyFor(dir, record)
+	if err != nil {
+		return 0, err
+	}
+	if got != key {
+		return 0, fmt.Errorf("snapshots: event-log companion set %q changed while being verified", indexRef.Path)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.eventVerified[key] = struct{}{}
+	record.IdentityKey = key.identityKey
+	if memoryHit {
+		c.stats.EventMemoryHits++
+		c.updateMetricsLocked()
+		return chainFreezerVerificationMemory, nil
+	}
+	if persistentHit {
+		if persistentRecord.IdentityKey != record.IdentityKey {
+			c.eventPersistent[key.recordKey] = record
+			c.dirty = true
+		}
+		c.stats.EventPersistentHits++
+		c.updateMetricsLocked()
+		return chainFreezerVerificationPersistent, nil
+	}
+	if len(c.eventPersistent) >= maxChainFreezerVerificationCacheEntries {
+		return 0, fmt.Errorf("snapshots: event-log verification cache entries exceed limit %d", maxChainFreezerVerificationCacheEntries)
+	}
+	c.eventPersistent[key.recordKey] = record
+	c.dirty = true
+	c.stats.EventFullVerified++
+	c.updateMetricsLocked()
+	return chainFreezerVerificationFull, nil
 }

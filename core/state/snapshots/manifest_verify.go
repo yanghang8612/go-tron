@@ -696,6 +696,16 @@ func verifyManifestSegmentRef(dir string, ref SegmentRef, opts VerifyManifestOpt
 }
 
 func checkSegmentFileMetadata(dir string, ref SegmentRef, requireChecksum bool) error {
+	return checkSegmentFileMetadataContext(context.Background(), dir, ref, requireChecksum)
+}
+
+func checkSegmentFileMetadataContext(ctx context.Context, dir string, ref SegmentRef, requireChecksum bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	path := filepath.Join(dir, ref.Path)
 	file, err := os.Open(path)
 	if err != nil {
@@ -719,7 +729,7 @@ func checkSegmentFileMetadata(dir string, ref SegmentRef, requireChecksum bool) 
 		return nil
 	}
 	hash := sha256.New()
-	if _, err := io.Copy(hash, file); err != nil {
+	if _, err := io.Copy(hash, contextReader{ctx: ctx, r: file}); err != nil {
 		return err
 	}
 	got := "sha256:" + hex.EncodeToString(hash.Sum(nil))
