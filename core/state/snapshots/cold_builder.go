@@ -221,9 +221,9 @@ type Config struct {
 	// falls back to BatchBlocks.
 	SyncEventLogCatchupBlocks uint64
 	// SyncEventLogMinUncappedBlocks is the minimum forward block gap required
-	// before sync-time EventLogIndependentFrontier catch-up builds an event-log
-	// segment while the chain head has not yet reached SyncEventLogTargetBlock
-	// (i.e. before the next V2 freezer segment can be frozen). Zero scales
+	// before EventLogIndependentFrontier catch-up builds an event-log segment
+	// while the chain head has not yet reached SyncEventLogTargetBlock (i.e.
+	// before the next V2 freezer segment can be frozen). Zero scales
 	// automatically to min(4096, SyncEventLogCatchupBlocks/16) when
 	// SyncEventLogCatchupBlocks >= 1024 (and 0 for smaller test configs).
 	SyncEventLogMinUncappedBlocks uint64
@@ -1135,7 +1135,7 @@ func (r *Runner) onePassWithMaintenanceContext(ctx context.Context, beforeMerge 
 	// dependent sidecar can ever run while continuous sync keeps history ready.
 	syncCriticalAttempted := false
 	if err == nil && !spaceDeferred && !prioritizeMerge && !r.historyLoad.hard && (r.historySyncBudgetActive() || r.cfg.EventLogIndependentFrontier) && r.syncEventLogCatchupEnabled() {
-		syncCriticalAttempted, err = r.derivedSidecarCatchupPass(&result)
+		syncCriticalAttempted, err = r.derivedSidecarCatchupPass(&result, true)
 		// Preserve an already admitted sidecar pass even if sync status changed
 		// while planning it. A later history result must not overwrite its work.
 		syncCriticalAttempted = syncCriticalAttempted || result.HistoryEventAttempted || result.DerivedSidecarCatchup
@@ -1199,7 +1199,7 @@ func (r *Runner) onePassWithMaintenanceContext(ctx context.Context, beforeMerge 
 	// remaining rebuildable sidecar gaps. Sync-critical event-log work already
 	// ran above and must not execute twice in one lifecycle pass.
 	if err == nil && !spaceDeferred && historyPassRan && !result.Built && !result.HistoryDeferred {
-		_, err = r.derivedSidecarCatchupPass(&result)
+		_, err = r.derivedSidecarCatchupPass(&result, false)
 		if err == nil {
 			err = ctx.Err()
 		}
@@ -1903,7 +1903,7 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		}
 	}
 	if r.derivedSidecarsConfigured() {
-		plan, planErr := r.derivedSidecarCatchupPlan(manifest, cutoffBlock)
+		plan, planErr := r.derivedSidecarCatchupPlan(manifest, cutoffBlock, false)
 		if planErr != nil {
 			return result, planErr
 		}
@@ -2565,7 +2565,7 @@ func (r *Runner) syncEventLogCatchupEnabled() bool {
 }
 
 func (r *Runner) syncEventLogMinUncappedBlocks() uint64 {
-	if r == nil || !r.cfg.EventLogIndependentFrontier || !r.throughputCatchup() || !r.historySyncBudgetActive() {
+	if r == nil || !r.cfg.EventLogIndependentFrontier {
 		return 0
 	}
 	if r.cfg.SyncEventLogMinUncappedBlocks > 0 {
@@ -2581,10 +2581,13 @@ func (r *Runner) syncEventLogMinUncappedBlocks() uint64 {
 // configured sidecar family. State-derived sidecars use hash-bound
 // StageSnapshotBuild; opted-in freezer event work instead uses solid/Finish and
 // the next ancient segment. Each family's active manifest is its restart cursor.
-// The boolean reports
-// that a sync-critical event-log gap claimed this lifecycle pass, including a
-// gate deferral, so the caller does not let history take the same admission.
-func (r *Runner) derivedSidecarCatchupPass(result *PassResult) (claimed bool, passErr error) {
+// When eventOnly is true (the pre-history admission slot), only sync-critical
+// event-log work is planned and executed so optional balance-trace and
+// section-bloom backlogs cannot preempt cold history cutting or compaction.
+// The boolean reports that a sync-critical event-log gap claimed this lifecycle
+// pass, including a gate deferral, so the caller does not let history take the
+// same admission.
+func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (claimed bool, passErr error) {
 	if r == nil || result == nil || !r.cfg.Enabled || !r.derivedSidecarsConfigured() {
 		return false, nil
 	}
@@ -2608,7 +2611,7 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult) (claimed bool, pa
 		manifest = &Manifest{}
 	}
 
-	plan, err := r.derivedSidecarCatchupPlan(manifest, publishedBlock)
+	plan, err := r.derivedSidecarCatchupPlan(manifest, publishedBlock, eventOnly)
 	if err != nil {
 		return false, err
 	}
@@ -2628,7 +2631,14 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult) (claimed bool, pa
 	}
 	syncActive := r.historySyncBudgetActive()
 	syncCriticalEventLog := (syncActive || r.cfg.EventLogIndependentFrontier) && r.syncEventLogCatchupEnabled() && plan.event != nil
-	if syncActive {
+	if eventOnly {
+		if !syncCriticalEventLog {
+			result.DerivedSidecarsPending = false
+			return false, nil
+		}
+		plan.balance = nil
+		plan.section = nil
+	} else if syncActive {
 		// Balance traces and section blooms are optional for direct V2 receipt
 		// publication and remain deferred during import. Event logs are different:
 		// externalized V2 receipts cannot be published without their authenticated
@@ -2776,7 +2786,7 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult) (claimed bool, pa
 	result.DerivedSidecarDuration = coldSnapshotPhaseDuration(started)
 	result.Segments = append(result.Segments, refs...)
 	result.Manifest = updated
-	nextPlan, err := r.derivedSidecarCatchupPlan(updated, publishedBlock)
+	nextPlan, err := r.derivedSidecarCatchupPlan(updated, publishedBlock, eventOnly)
 	if err != nil {
 		return syncCriticalEventLog, err
 	}
@@ -2810,12 +2820,12 @@ func (p coldSidecarCatchupPlan) pending() bool {
 	return p.targetDeferred || p.balance != nil || p.event != nil || p.section != nil
 }
 
-func (r *Runner) derivedSidecarCatchupPlan(manifest *Manifest, publishedBlock uint64) (coldSidecarCatchupPlan, error) {
+func (r *Runner) derivedSidecarCatchupPlan(manifest *Manifest, publishedBlock uint64, eventOnly bool) (coldSidecarCatchupPlan, error) {
 	var plan coldSidecarCatchupPlan
 	if r == nil || manifest == nil {
 		return plan, nil
 	}
-	if r.cfg.BuildBalanceTraces {
+	if !eventOnly && r.cfg.BuildBalanceTraces {
 		if next, ok := nextColdSidecarManifestGap(balanceTraceRefs(manifest), 1, publishedBlock, r.cfg.BatchBlocks); ok {
 			plan.balance = &next
 		}
@@ -2894,7 +2904,7 @@ func (r *Runner) derivedSidecarCatchupPlan(manifest *Manifest, publishedBlock ui
 			}
 		}
 	}
-	if r.cfg.BuildSectionBlooms {
+	if !eventOnly && r.cfg.BuildSectionBlooms {
 		next, ok, err := nextSectionBloomCatchupRange(manifest, publishedBlock)
 		if err != nil {
 			return coldSidecarCatchupPlan{}, err
