@@ -9,6 +9,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	rawdbfreezer "github.com/tronprotocol/go-tron/core/rawdb/freezer"
 	coretypes "github.com/tronprotocol/go-tron/core/types"
@@ -822,4 +823,228 @@ func TestTransactionIndexIdleTailMergeCancelsWhenSyncStarts(t *testing.T) {
 	if stats.TransactionIndexSyncDeferred != 1 || stats.TransactionIndexMaintenanceDeferred != 0 || stats.TransactionIndexErrors != 0 {
 		t.Fatalf("sync-canceled merge stats=%+v", stats)
 	}
+}
+
+type idleBatchTxIndexStore struct {
+	*auditTransactionIndexMaintenanceStore
+	remainingMerges atomic.Int64
+	onMerge         func(step int64) (rawdbfreezer.TransactionIndexCompactStats, error)
+}
+
+func (s *idleBatchTxIndexStore) CompactTransactionIndexTailWithStatsContext(ctx context.Context) (rawdbfreezer.TransactionIndexCompactStats, error) {
+	if err := ctx.Err(); err != nil {
+		return rawdbfreezer.TransactionIndexCompactStats{}, err
+	}
+	step := s.mergeCalls.Add(1)
+	if s.onMerge != nil {
+		return s.onMerge(int64(step))
+	}
+	rem := s.remainingMerges.Add(-1)
+	if rem < 0 {
+		return rawdbfreezer.TransactionIndexCompactStats{}, nil
+	}
+	return rawdbfreezer.TransactionIndexCompactStats{
+		Merged:        true,
+		StartBlock:    uint64(step-1) * 16384,
+		EndBlock:      uint64(step) * 16384,
+		Rows:          1000,
+		FileBytes:     4096,
+		RemainingRuns: int(rem) + 1,
+	}, nil
+}
+
+func (s *idleBatchTxIndexStore) CompactTransactionIndexBoundedWithStatsContext(ctx context.Context, _ uint64) (rawdbfreezer.TransactionIndexCompactStats, error) {
+	return rawdbfreezer.TransactionIndexCompactStats{}, ctx.Err()
+}
+
+func TestTransactionIndexScheduledIdleBatchMergesWithinBounds(t *testing.T) {
+	chain := newFakeChain()
+	if err := rawdb.WriteStageProgress(chain.db, rawdb.StageFreezerTxIndexPrune, transactionIndexMaintenanceBlocks); err != nil {
+		t.Fatal(err)
+	}
+	gate := maintenance.NewHeavyWorkGateWithCooldown(15 * time.Second)
+	store := &idleBatchTxIndexStore{
+		auditTransactionIndexMaintenanceStore: &auditTransactionIndexMaintenanceStore{
+			FreezerStore: wrapFreezer(newFreezer(t)),
+			coverage:     transactionIndexMaintenanceBlocks,
+			v2Coverage:   transactionIndexMaintenanceBlocks,
+			dir:          t.TempDir(),
+		},
+	}
+	store.remainingMerges.Store(6)
+	namespace := "test/tx-index-idle-batch-bounds/"
+	unregisterRunnerMetricNamespace(namespace)
+	t.Cleanup(func() { unregisterRunnerMetricNamespace(namespace) })
+	r := New(chain, store, Config{
+		Enabled:                               true,
+		V2Enabled:                             true,
+		TransactionIndexEnabled:               true,
+		TransactionIndexIdleCompactMaxMerges:  4,
+		TransactionIndexIdleCompactTimeBudget: 5 * time.Second,
+		HeavyWorkGate:                         gate,
+		MetricsNamespace:                      namespace,
+	})
+
+	// MaintainTransactionIndexOnce must retain its single-step contract.
+	if changed, err := r.MaintainTransactionIndexOnce(); err != nil || !changed {
+		t.Fatalf("MaintainTransactionIndexOnce changed=%v err=%v, want (true, nil)", changed, err)
+	}
+	if calls := store.mergeCalls.Load(); calls != 1 {
+		t.Fatalf("MaintainTransactionIndexOnce merge calls=%d, want 1", calls)
+	}
+
+	// Scheduled idle pass merges up to MaxMerges under one heavy-work acquisition.
+	r.cfg.HeavyWorkGate = maintenance.NewHeavyWorkGateWithCooldown(15 * time.Second)
+	if changed, err := r.maintainTransactionIndexScheduled(); err != nil || !changed {
+		t.Fatalf("maintainTransactionIndexScheduled changed=%v err=%v, want (true, nil)", changed, err)
+	}
+	if calls := store.mergeCalls.Load(); calls != 5 {
+		t.Fatalf("total merge calls after scheduled batch=%d, want 5 (1 once + 4 batch)", calls)
+	}
+	if acq := r.cfg.HeavyWorkGate.Observation().Acquisitions; acq != 1 {
+		t.Fatalf("scheduled batch heavy-work acquisitions=%d, want 1", acq)
+	}
+}
+
+func TestTransactionIndexScheduledIdleBatchYieldsOnHistoryContention(t *testing.T) {
+	chain := newFakeChain()
+	if err := rawdb.WriteStageProgress(chain.db, rawdb.StageFreezerTxIndexPrune, transactionIndexMaintenanceBlocks); err != nil {
+		t.Fatal(err)
+	}
+	gate := maintenance.NewHeavyWorkGate()
+	store := &idleBatchTxIndexStore{
+		auditTransactionIndexMaintenanceStore: &auditTransactionIndexMaintenanceStore{
+			FreezerStore: wrapFreezer(newFreezer(t)),
+			coverage:     transactionIndexMaintenanceBlocks,
+			v2Coverage:   transactionIndexMaintenanceBlocks,
+			dir:          t.TempDir(),
+		},
+	}
+	store.onMerge = func(step int64) (rawdbfreezer.TransactionIndexCompactStats, error) {
+		if step == 2 {
+			gate.NotifyHistoryContention()
+		}
+		return rawdbfreezer.TransactionIndexCompactStats{
+			Merged:        true,
+			StartBlock:    uint64(step-1) * 16384,
+			EndBlock:      uint64(step) * 16384,
+			Rows:          1000,
+			FileBytes:     4096,
+			RemainingRuns: 10 - int(step),
+		}, nil
+	}
+	namespace := "test/tx-index-idle-batch-contention/"
+	unregisterRunnerMetricNamespace(namespace)
+	t.Cleanup(func() { unregisterRunnerMetricNamespace(namespace) })
+	r := New(chain, store, Config{
+		Enabled:                               true,
+		V2Enabled:                             true,
+		TransactionIndexEnabled:               true,
+		TransactionIndexIdleCompactMaxMerges:  8,
+		TransactionIndexIdleCompactTimeBudget: 5 * time.Second,
+		HeavyWorkGate:                         gate,
+		MetricsNamespace:                      namespace,
+	})
+
+	if changed, err := r.maintainTransactionIndexScheduled(); err != nil || !changed {
+		t.Fatalf("scheduled batch under history contention changed=%v err=%v", changed, err)
+	}
+	if calls := store.mergeCalls.Load(); calls != 2 {
+		t.Fatalf("merge calls under history contention=%d, want 2", calls)
+	}
+}
+
+func TestTransactionIndexScheduledIdleBatchStopsOnBudgetAndSync(t *testing.T) {
+	t.Run("time_budget", func(t *testing.T) {
+		chain := newFakeChain()
+		if err := rawdb.WriteStageProgress(chain.db, rawdb.StageFreezerTxIndexPrune, transactionIndexMaintenanceBlocks); err != nil {
+			t.Fatal(err)
+		}
+		store := &idleBatchTxIndexStore{
+			auditTransactionIndexMaintenanceStore: &auditTransactionIndexMaintenanceStore{
+				FreezerStore: wrapFreezer(newFreezer(t)),
+				coverage:     transactionIndexMaintenanceBlocks,
+				v2Coverage:   transactionIndexMaintenanceBlocks,
+				dir:          t.TempDir(),
+			},
+			onMerge: func(step int64) (rawdbfreezer.TransactionIndexCompactStats, error) {
+				time.Sleep(15 * time.Millisecond)
+				return rawdbfreezer.TransactionIndexCompactStats{
+					Merged:        true,
+					StartBlock:    uint64(step-1) * 16384,
+					EndBlock:      uint64(step) * 16384,
+					Rows:          1000,
+					FileBytes:     4096,
+					RemainingRuns: 10 - int(step),
+				}, nil
+			},
+		}
+		namespace := "test/tx-index-idle-batch-budget/"
+		unregisterRunnerMetricNamespace(namespace)
+		t.Cleanup(func() { unregisterRunnerMetricNamespace(namespace) })
+		r := New(chain, store, Config{
+			Enabled:                               true,
+			V2Enabled:                             true,
+			TransactionIndexEnabled:               true,
+			TransactionIndexIdleCompactMaxMerges:  10,
+			TransactionIndexIdleCompactTimeBudget: 25 * time.Millisecond,
+			MetricsNamespace:                      namespace,
+		})
+		if changed, err := r.maintainTransactionIndexScheduled(); err != nil || !changed {
+			t.Fatalf("budgeted batch changed=%v err=%v", changed, err)
+		}
+		if calls := store.mergeCalls.Load(); calls < 1 || calls >= 10 {
+			t.Fatalf("budgeted batch merge calls=%d, want bounded stop before max=10", calls)
+		}
+	})
+
+	t.Run("sync_active", func(t *testing.T) {
+		chain := newFakeChain()
+		if err := rawdb.WriteStageProgress(chain.db, rawdb.StageFreezerTxIndexPrune, transactionIndexMaintenanceBlocks); err != nil {
+			t.Fatal(err)
+		}
+		var syncing atomic.Bool
+		store := &idleBatchTxIndexStore{
+			auditTransactionIndexMaintenanceStore: &auditTransactionIndexMaintenanceStore{
+				FreezerStore: wrapFreezer(newFreezer(t)),
+				coverage:     transactionIndexMaintenanceBlocks,
+				v2Coverage:   transactionIndexMaintenanceBlocks,
+				dir:          t.TempDir(),
+			},
+			onMerge: func(step int64) (rawdbfreezer.TransactionIndexCompactStats, error) {
+				if step == 2 {
+					syncing.Store(true)
+				}
+				return rawdbfreezer.TransactionIndexCompactStats{
+					Merged:        true,
+					StartBlock:    uint64(step-1) * 16384,
+					EndBlock:      uint64(step) * 16384,
+					Rows:          1000,
+					FileBytes:     4096,
+					RemainingRuns: 10 - int(step),
+				}, nil
+			},
+		}
+		namespace := "test/tx-index-idle-batch-sync/"
+		unregisterRunnerMetricNamespace(namespace)
+		t.Cleanup(func() { unregisterRunnerMetricNamespace(namespace) })
+		r := New(chain, store, Config{
+			Enabled:                               true,
+			V2Enabled:                             true,
+			TransactionIndexEnabled:               true,
+			TransactionIndexIdleCompactMaxMerges:  10,
+			TransactionIndexIdleCompactTimeBudget: 5 * time.Second,
+			SyncActive:                            syncing.Load,
+			MetricsNamespace:                      namespace,
+		})
+		if changed, err := r.maintainTransactionIndexScheduled(); err != nil || !changed {
+			t.Fatalf("sync-interrupted batch changed=%v err=%v", changed, err)
+		}
+		if calls := store.mergeCalls.Load(); calls != 2 {
+			t.Fatalf("sync-interrupted batch merge calls=%d, want 2", calls)
+		}
+		if stats := r.Snapshot(); stats.TransactionIndexErrors != 0 {
+			t.Fatalf("unexpected errors after sync yield: %+v", stats)
+		}
+	})
 }
