@@ -570,6 +570,14 @@ func (w *freezerWriter) CompactTransactionIndexTailContext(ctx context.Context) 
 	return w.f.CompactTransactionIndexTailContext(ctx)
 }
 
+func (w *freezerWriter) CompactTransactionIndexTailWithStatsContext(ctx context.Context) (rawdbfreezer.TransactionIndexCompactStats, error) {
+	return w.f.CompactTransactionIndexTailWithStatsContext(ctx)
+}
+
+func (w *freezerWriter) CompactTransactionIndexBoundedWithStatsContext(ctx context.Context, maxRows uint64) (rawdbfreezer.TransactionIndexCompactStats, error) {
+	return w.f.CompactTransactionIndexBoundedWithStatsContext(ctx, maxRows)
+}
+
 func TestCompactV2OncePromotesCompleteAllTableSegment(t *testing.T) {
 	f := newFreezer(t)
 	for number := uint64(0); number < 72; number++ {

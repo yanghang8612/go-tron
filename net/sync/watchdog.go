@@ -211,5 +211,11 @@ func (w *Watchdog) checkIsolation() {
 	if w.logf != nil {
 		w.logf(candidate, w.chain.CurrentBlockNum(), stalledFor)
 	}
+	if reasoned, ok := w.starter.(interface {
+		StartSyncWithReason(peer *p2p.Peer, reason string)
+	}); ok {
+		reasoned.StartSyncWithReason(candidate, "watchdog-stall")
+		return
+	}
 	w.starter.StartSync(candidate)
 }

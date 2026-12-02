@@ -1,14 +1,17 @@
 package freezer
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	rawdbfreezer "github.com/tronprotocol/go-tron/core/rawdb/freezer"
@@ -480,5 +483,110 @@ func TestTransactionIndexBudgetBoundedCompactionDuringCatchup(t *testing.T) {
 	r.txIndexBudget.mu.Unlock()
 	if changed, err := r.MaintainTransactionIndexOnce(); err != nil || changed || !r.transactionIndexRetryDeadline().IsZero() {
 		t.Fatalf("idle after bounded merge = %t/%v retry=%s", changed, err, r.transactionIndexRetryDeadline())
+	}
+}
+
+func TestTransactionIndexIdleTailMergeEmitsStructuredDetails(t *testing.T) {
+	var buf bytes.Buffer
+	prev := gtronlog.Root()
+	defer gtronlog.SetDefault(prev)
+	gtronlog.SetDefault(gtronlog.NewLogger(gtronlog.LogfmtHandlerWithLevel(&buf, gtronlog.LevelInfo)))
+
+	chain := newFakeChain()
+	chain.setSolidified(-1)
+	defer func() { _ = chain.db.Close() }()
+
+	fz := newFreezer(t)
+	for number := uint64(0); number < 8; number++ {
+		if _, err := fz.ModifyAncients(func(op rawdb.AncientWriteOp) error {
+			if err := op.AppendRaw(rawdbAncientBlocks, number, blockBytes(number)); err != nil {
+				return err
+			}
+			if err := op.AppendRaw(rawdbAncientTxInfos, number, txInfosBytes(number)); err != nil {
+				return err
+			}
+			return op.AppendRaw(rawdbAncientStateRoots, number, stateRootBytes(number))
+		}); err != nil {
+			t.Fatalf("append block %d: %v", number, err)
+		}
+	}
+	store := wrapFreezer(fz)
+	if _, err := fz.MigrateV2(rawdbfreezer.V2MigrationOptions{
+		Tables:        []string{rawdbAncientBlocks, rawdbAncientTxInfos, rawdbAncientStateRoots},
+		FrameBlocks:   2,
+		SegmentBlocks: 4,
+		MaxSegments:   2,
+	}); err != nil || fz.V2Coverage() != 8 {
+		t.Fatalf("MigrateV2 coverage=%d err=%v", fz.V2Coverage(), err)
+	}
+	ancientDir, err := fz.AncientDatadir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for seg := uint64(0); seg < 2; seg++ {
+		start, end := seg*4, seg*4+4
+		entries := make([]rawdbfreezer.TransactionIndexEntry, 4)
+		for i := range entries {
+			entries[i].Hash[0] = byte(seg*10 + uint64(i) + 1)
+			binary.BigEndian.PutUint64(entries[i].Hash[8:], uint64(i+1))
+			loc, err := rawdb.EncodeTransactionLocation(start+uint64(i), i)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries[i].Location = loc
+		}
+		res, err := rawdbfreezer.BuildTransactionIndexRun(rawdbfreezer.TransactionIndexRunPath(ancientDir, start, end), rawdbfreezer.TransactionIndexBuildOptions{
+			PrefixBits: 8,
+			StartBlock: start,
+			EndBlock:   end,
+			Iterate: func(yield func(rawdbfreezer.TransactionIndexEntry) error) error {
+				for _, entry := range entries {
+					if err := yield(entry); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fz.PublishTransactionIndexRun(res); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rawdb.WriteStageProgress(chain.db, rawdb.StageFreezerTxIndexPrune, 8); err != nil {
+		t.Fatal(err)
+	}
+
+	r := New(chain, store, Config{
+		Enabled:                 true,
+		V2Enabled:               true,
+		TransactionIndexEnabled: true,
+		SyncActive:              func() bool { return false },
+		Interval:                time.Hour,
+	})
+	if changed, err := r.MaintainTransactionIndexOnce(); err != nil || !changed {
+		t.Fatalf("MaintainTransactionIndexOnce changed=%t err=%v, want merged", changed, err)
+	}
+
+	out := buf.String()
+	for _, want := range []string{
+		`msg="Freezer: geometrically merged transaction index tail"`,
+		"fromBlock=0",
+		"toBlock=8",
+		"blocks=8",
+		"rows=8",
+		"remainingRuns=1",
+		"elapsed=",
+		`msg="Freezer: transaction-index maintenance complete"`,
+		"coverage=8",
+		"debtBlocks=0",
+		"archivedRows=0",
+		"prunedRows=0",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in freezer maintenance log:\n%s", want, out)
+		}
 	}
 }

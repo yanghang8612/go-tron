@@ -338,13 +338,21 @@ func (r *Runner) transactionIndexProgressLogDecision(quiet, caughtUp bool, now t
 func (r *Runner) logTransactionIndexProgress(ctx context.Context) {
 	quiet := quietTransactionIndexContext(ctx)
 	debt, valid := r.transactionIndexCandidate()
+	var coverage uint64
+	if index, ok := r.freezer.(TransactionIndexCompactor); ok {
+		coverage = index.TransactionIndexCoverage()
+	}
 	if emit, suppressed := r.transactionIndexProgressLogDecision(quiet, valid && debt == 0, time.Now()); emit {
-		if quiet {
-			log.Info("Freezer: transaction-index maintenance complete", "debtBlocks", debt,
-				"archivedRows", r.txIndexRowsArchived.Load(), "prunedRows", r.txIndexRowsPruned.Load(), "suppressedPasses", suppressed)
-		} else {
-			log.Info("Freezer: transaction-index maintenance complete")
+		fields := []any{
+			"coverage", coverage,
+			"debtBlocks", debt,
+			"archivedRows", r.txIndexRowsArchived.Load(),
+			"prunedRows", r.txIndexRowsPruned.Load(),
 		}
+		if quiet || suppressed > 0 {
+			fields = append(fields, "suppressedPasses", suppressed)
+		}
+		log.Info("Freezer: transaction-index maintenance complete", fields...)
 	}
 }
 

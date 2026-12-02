@@ -512,29 +512,52 @@ func (f *Freezer) HasBoundedTransactionIndexCompaction(maxRows uint64) bool {
 	return ok
 }
 
+// TransactionIndexCompactStats summarizes one transaction-index compaction or
+// orphan-run cleanup pass.
+type TransactionIndexCompactStats struct {
+	Merged        bool
+	StartBlock    uint64
+	EndBlock      uint64
+	Rows          uint64
+	FileBytes     uint64
+	RemainingRuns int
+	CleanedFiles  int
+}
+
 func (f *Freezer) CompactTransactionIndexTail() (bool, error) {
 	return f.CompactTransactionIndexTailContext(context.Background())
 }
 
 func (f *Freezer) CompactTransactionIndexTailContext(ctx context.Context) (bool, error) {
-	return f.compactTransactionIndexContext(ctx, 0)
+	stats, err := f.CompactTransactionIndexTailWithStatsContext(ctx)
+	return stats.Merged || stats.CleanedFiles > 0, err
+}
+
+func (f *Freezer) CompactTransactionIndexTailWithStatsContext(ctx context.Context) (TransactionIndexCompactStats, error) {
+	return f.compactTransactionIndexWithStatsContext(ctx, 0)
 }
 
 func (f *Freezer) CompactTransactionIndexBoundedContext(ctx context.Context, maxRows uint64) (bool, error) {
-	return f.compactTransactionIndexContext(ctx, maxRows)
+	stats, err := f.CompactTransactionIndexBoundedWithStatsContext(ctx, maxRows)
+	return stats.Merged || stats.CleanedFiles > 0, err
 }
 
-func (f *Freezer) compactTransactionIndexContext(ctx context.Context, maxRows uint64) (bool, error) {
+func (f *Freezer) CompactTransactionIndexBoundedWithStatsContext(ctx context.Context, maxRows uint64) (TransactionIndexCompactStats, error) {
+	return f.compactTransactionIndexWithStatsContext(ctx, maxRows)
+}
+
+func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, maxRows uint64) (TransactionIndexCompactStats, error) {
+	var stats TransactionIndexCompactStats
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return stats, err
 	}
 	f.v2Migrate.Lock()
 	defer f.v2Migrate.Unlock()
 	if f.readonly {
-		return false, errReadOnly
+		return stats, errReadOnly
 	}
 	// Reconcile the in-memory view only when necessary. A previous pass may
 	// have published a new manifest and then failed before reloading it; using
@@ -545,27 +568,29 @@ func (f *Freezer) compactTransactionIndexContext(ctx context.Context, maxRows ui
 	if err := validateSelectedTransactionIndexStoreContext(ctx, f.datadir, current); err != nil {
 		current, err = OpenTransactionIndexStore(f.datadir)
 		if err != nil {
-			return false, err
+			return stats, err
 		}
 		if current.Coverage() > f.V2Coverage() {
 			_ = current.Close()
-			return false, fmt.Errorf("transaction index coverage %d exceeds ancient V2 coverage %d", current.Coverage(), f.V2Coverage())
+			return stats, fmt.Errorf("transaction index coverage %d exceeds ancient V2 coverage %d", current.Coverage(), f.V2Coverage())
 		}
 		f.replaceTransactionIndexStore(current)
 	}
 	cleanup, err := cleanupUnreferencedTransactionIndexRunsContext(ctx, f.datadir, current)
+	stats.CleanedFiles = cleanup.Files
 	if err != nil {
-		return false, err
+		return stats, err
 	}
 	if err := ctx.Err(); err != nil {
-		return cleanup.Files > 0, err
+		return stats, err
 	}
 	outcome, merged, err := compactTransactionIndexContext(ctx, f.datadir, maxRows)
 	if err != nil || !merged {
-		return cleanup.Files > 0, err
+		return stats, err
 	}
 	if err := ctx.Err(); err != nil {
-		return true, err
+		stats.Merged = true
+		return stats, err
 	}
 	swapped := false
 	if mergedRun, err := OpenTransactionIndexRun(outcome.result.Path); err == nil {
@@ -599,15 +624,27 @@ func (f *Freezer) compactTransactionIndexContext(ctx context.Context, maxRows ui
 	if !swapped {
 		store, err := OpenTransactionIndexStore(f.datadir)
 		if err != nil {
-			return false, err
+			return stats, err
 		}
 		f.replaceTransactionIndexStore(store)
 		current = store
 	}
-	if _, err := cleanupUnreferencedTransactionIndexRunsContext(ctx, f.datadir, current); err != nil {
-		return true, err
+	f.v2Mu.RLock()
+	if current != nil {
+		stats.RemainingRuns = len(current.runs)
 	}
-	return true, nil
+	f.v2Mu.RUnlock()
+	stats.Merged = true
+	stats.StartBlock = outcome.result.StartBlock
+	stats.EndBlock = outcome.result.EndBlock
+	stats.Rows = outcome.result.Rows
+	stats.FileBytes = outcome.result.FileBytes
+	postCleanup, err := cleanupUnreferencedTransactionIndexRunsContext(ctx, f.datadir, current)
+	stats.CleanedFiles += postCleanup.Files
+	if err != nil {
+		return stats, err
+	}
+	return stats, nil
 }
 
 func (f *Freezer) replaceTransactionIndexStore(store *TransactionIndexStore) {

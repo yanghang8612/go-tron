@@ -99,10 +99,11 @@ type SyncService struct {
 	drainLoopWG  sync.WaitGroup
 	stopping     atomic.Bool
 
-	mu         sync.Mutex
-	syncing    bool
-	sessionGen uint64
-	syncPeer   *p2p.Peer
+	mu               sync.Mutex
+	syncing          bool
+	sessionGen       uint64
+	sessionStartHead uint64
+	syncPeer         *p2p.Peer
 	fetchList  []types.BlockID // blocks to fetch from peer
 	remainNum  int64
 	inflight   int // blocks requested but not yet received in the current batch
@@ -278,7 +279,7 @@ func NewSyncService(chain *core.BlockChain, handler *TronHandler) *SyncService {
 		watchdogPeerSource{handler: handler},
 		ss.pause,
 		ss,
-		watchdogLog,
+		ss.logWatchdogPoll,
 	)
 	// Subscribe to per-block phase breakdowns so the throttled "Imported chain
 	// segment" line can show validate/execute/maintenance/stateCommit/dpUpdate/
@@ -346,14 +347,28 @@ func (w watchdogPeerSource) HandshakedPeers() []*p2p.Peer {
 	return w.handler.HandshakedPeers()
 }
 
-// watchdogLog mirrors the pre-refactor "Polling peer (chain stalled)" Info
-// line emitted from checkIsolation. Routed through the net package logger so
-// the module=net tag stays consistent across all sync log lines.
+func (ss *SyncService) logWatchdogPoll(peer *p2p.Peer, head uint64, stalledFor time.Duration) {
+	var peerHead uint64
+	if ss != nil && ss.handler != nil {
+		peerHead = ss.handler.PeerHead(peer)
+	}
+	watchdogLogWithPeerHead(peer, head, peerHead, stalledFor)
+}
+
 func watchdogLog(peer *p2p.Peer, head uint64, stalledFor time.Duration) {
-	syncLog.Info("Polling peer (chain stalled)",
+	watchdogLogWithPeerHead(peer, head, 0, stalledFor)
+}
+
+func watchdogLogWithPeerHead(peer *p2p.Peer, head, peerHead uint64, stalledFor time.Duration) {
+	fields := []any{
 		"peer", peer.ID(),
 		"head", head,
-		"stalledFor", ethcommon.PrettyDuration(stalledFor))
+		"stalledFor", ethcommon.PrettyDuration(stalledFor),
+	}
+	if peerHead > 0 {
+		fields = append(fields, "peerHead", peerHead)
+	}
+	syncLog.Info("Polling peer (chain stalled)", fields...)
 }
 
 // onApplyStats folds one block's execution telemetry into the rolling window.
@@ -739,6 +754,12 @@ func (ss *SyncService) FindCommonBlock(peerSummary []types.BlockID) uint64 {
 
 // StartSync initiates sync with a peer that has a higher head block.
 func (ss *SyncService) StartSync(peer *p2p.Peer) {
+	ss.StartSyncWithReason(peer, "")
+}
+
+// StartSyncWithReason initiates sync with peer and records the trigger reason
+// when a new sync session starts.
+func (ss *SyncService) StartSyncWithReason(peer *p2p.Peer, reason string) {
 	if ss.pauseIfStopHeightReached() {
 		return
 	}
@@ -796,6 +817,7 @@ func (ss *SyncService) StartSync(peer *p2p.Peer) {
 	if attach.InitSession {
 		ss.initSessionLocked(now)
 	}
+	sessionGen := ss.sessionGen
 	ps, added := ss.addPeerStateLocked(peer)
 	if !added {
 		ss.mu.Unlock()
@@ -813,11 +835,27 @@ func (ss *SyncService) StartSync(peer *p2p.Peer) {
 	ss.mu.Unlock()
 
 	if attach.LogStarted {
-		syncLog.Info("Sync started",
+		startHead := ss.chain.CurrentBlock().Number()
+		fields := []any{
 			"peer", peer.ID(),
-			"localHead", ss.chain.CurrentBlock().Number())
+			"localHead", startHead,
+		}
+		if peerHead > 0 {
+			fields = append(fields, "peerHead", peerHead)
+			if peerHead > startHead {
+				fields = append(fields, "gap", peerHead-startHead)
+			}
+		}
+		if reason != "" {
+			fields = append(fields, "reason", reason)
+		}
+		fields = append(fields, "session", sessionGen)
+		if ss.handler != nil {
+			fields = append(fields, "peers", len(ss.handler.HandshakedPeers()))
+		}
+		syncLog.Info("Sync started", fields...)
 	} else {
-		syncLog.Debug("Sync peer joined", "peer", peer.ID())
+		syncLog.Debug("Sync peer joined", "peer", peer.ID(), "session", sessionGen, "reason", reason)
 	}
 	if attach.SendChainSummary {
 		ss.sendSyncBlockChain(peer)
@@ -887,6 +925,7 @@ func (ss *SyncService) initSessionLocked(now time.Time) {
 		RestoreLimit: maxFetchBatch,
 	})
 	ss.applySessionStartupPlan(headBlock, startup)
+	ss.sessionStartHead = head
 	ss.syncedTipNum = head
 	ss.stats.InitSession(now)
 	ss.bufferWait.Reset()
@@ -1175,7 +1214,11 @@ func (ss *SyncService) logSyncStartupRepairSummary(result syncdl.SessionStartupA
 	if orderReadErrorCount > 0 {
 		firstOrderReadErrorStage = result.SyncPipelineOrderErrors[0].Stage
 	}
-	syncLog.Info("Sync startup repair summary", syncStartupRepairSummaryContext(result)...)
+	if ss.sessionGen <= 1 || syncStartupResultHadAction(result) {
+		syncLog.Info("Sync startup repair summary", syncStartupRepairSummaryContext(result)...)
+	} else {
+		syncLog.Debug("Sync startup repair summary", syncStartupRepairSummaryContext(result)...)
+	}
 	if !syncLog.DebugEnabled() {
 		return
 	}
@@ -1241,6 +1284,44 @@ func (ss *SyncService) logSyncStartupRepairSummary(result syncdl.SessionStartupA
 		"syncStartupInterrupted", result.Interrupted,
 		"syncStartupErrorStep", result.ErrorStep,
 	)
+}
+
+func syncStartupResultHadAction(result syncdl.SessionStartupApplyResult) bool {
+	repair := result.SyncPipelineRepairResult
+	headCompletion := result.SyncPipelineHeadCompletion
+	cleanup := result.ImportedBodyCleanup
+	orderRepair := result.SyncPipelineOrderRepair
+	restore := result.StagedBodyRestore
+	readyRefresh := result.BodiesReadyRefresh
+	cursor := result.SyncPipelineCursor
+	if result.Interrupted || result.ErrorStep != 0 {
+		return true
+	}
+	if result.HasSyncPipelineRepair && (!repair.Complete || repair.Missing > 0 || repair.Deleted > 0 || repair.HasBlocked || repair.Interrupted || repair.ErrorStage != "") {
+		return true
+	}
+	if result.HasSyncPipelineHead && (headCompletion.Written > 0 || headCompletion.ErrorStage != "" || !headCompletion.Complete) {
+		return true
+	}
+	if result.HasImportedBodyCleanup && (cleanup.Deleted > 0 || cleanup.Failed()) {
+		return true
+	}
+	if len(result.SyncPipelineOrderIssues) > 0 || len(result.SyncPipelineOrderErrors) > 0 {
+		return true
+	}
+	if result.HasSyncPipelineOrderRepair && (orderRepair.Deleted > 0 || orderRepair.Updated > 0 || orderRepair.Interrupted || orderRepair.ErrorStage != "" || !orderRepair.Complete) {
+		return true
+	}
+	if result.HasStagedBodyRestore && (restore.Restored > 0 || restore.NeedPruneTail) {
+		return true
+	}
+	if result.HasBodiesReadyRefresh && (readyRefresh.Updated || readyRefresh.Deleted || readyRefresh.Failed()) {
+		return true
+	}
+	if result.HasSyncPipelineCursor && (!cursor.Complete || cursor.HasBlocked || cursor.Interrupted || cursor.ErrorStage != "") {
+		return true
+	}
+	return false
 }
 
 func syncStartupRepairSummaryContext(result syncdl.SessionStartupApplyResult) []any {
@@ -1516,7 +1597,7 @@ func (ss *SyncService) joinAvailablePeers() {
 	})
 	for _, id := range selection.Selected {
 		if peer := candidateByID[id]; peer != nil {
-			ss.StartSync(peer)
+			ss.StartSyncWithReason(peer, "peer-join")
 		}
 	}
 }
@@ -4907,7 +4988,7 @@ func (ss *SyncService) tryFindSyncPeer(exclude *p2p.Peer) {
 		return
 	}
 	if p := ss.handler.BestSyncCandidate(exclude); p != nil {
-		ss.StartSync(p)
+		ss.StartSyncWithReason(p, "peer-failover")
 	}
 }
 
@@ -4929,6 +5010,7 @@ func (ss *SyncService) finishSyncInternal(waitDrain bool) {
 	ss.advanceStateHistoryIndexStageWithMinimum(1, false)
 	ss.advanceTransactionLookupStage()
 	totalBlocks := ss.stats.TotalBlocks()
+	totalTxs := ss.stats.TotalTransactions()
 	totalStart := ss.stats.TotalStart()
 	if totalStart.IsZero() {
 		totalStart = time.Now()
@@ -4939,6 +5021,8 @@ func (ss *SyncService) finishSyncInternal(waitDrain bool) {
 	}
 	var toRecord []peerRecent
 	ss.mu.Lock()
+	sessionGen := ss.sessionGen
+	fromHead := ss.sessionStartHead
 	for _, ps := range ss.peers {
 		if ps.peer != nil && len(ps.pendingIDs) > 0 {
 			hashes := make([]tcommon.Hash, 0, len(ps.pendingIDs))
@@ -4959,9 +5043,12 @@ func (ss *SyncService) finishSyncInternal(waitDrain bool) {
 
 	totalElapsed := time.Since(totalStart)
 	ctx := []any{
+		"fromHead", fromHead,
 		"head", ss.chain.CurrentBlock().Number(),
 		"totalBlocks", totalBlocks,
+		"totalTxs", totalTxs,
 		"totalElapsed", ethcommon.PrettyDuration(totalElapsed),
+		"session", sessionGen,
 	}
 	if totalElapsed > 0 && totalBlocks > 0 {
 		rate := float64(totalBlocks) * float64(time.Second) / float64(totalElapsed)

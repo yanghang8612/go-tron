@@ -367,6 +367,11 @@ type transactionIndexContextCompactor interface {
 	CompactTransactionIndexTailContext(context.Context) (bool, error)
 }
 
+type transactionIndexStatsCompactor interface {
+	CompactTransactionIndexTailWithStatsContext(context.Context) (rawdbfreezer.TransactionIndexCompactStats, error)
+	CompactTransactionIndexBoundedWithStatsContext(ctx context.Context, maxRows uint64) (rawdbfreezer.TransactionIndexCompactStats, error)
+}
+
 // Stats is a thread-safe snapshot of runner progress. Operators consume it via
 // Runner.Snapshot, and the runner mirrors the same values into metrics gauges.
 type Stats struct {
@@ -1339,31 +1344,94 @@ func (r *Runner) maintainTransactionIndexOnceContext(ctx context.Context) (bool,
 		}
 		syncActive = r.cfg.SyncActive != nil && r.cfg.SyncActive()
 		if !syncActive {
-			var merged bool
-			var err error
-			if compactor, ok := r.freezer.(transactionIndexContextCompactor); ok {
-				merged, err = compactor.CompactTransactionIndexTailContext(ctx)
-			} else if r.cfg.SyncActive == nil {
-				merged, err = index.CompactTransactionIndexTail()
-			}
-			if err != nil {
-				return false, err
-			}
-			if merged {
-				log.Info("Freezer: geometrically merged transaction index tail")
-				return true, nil
+			started := time.Now()
+			if statsCompactor, ok := r.freezer.(transactionIndexStatsCompactor); ok {
+				stats, err := statsCompactor.CompactTransactionIndexTailWithStatsContext(ctx)
+				if err != nil {
+					return false, err
+				}
+				elapsed := time.Since(started).Round(time.Millisecond)
+				if stats.Merged {
+					fields := []any{
+						"fromBlock", stats.StartBlock,
+						"toBlock", stats.EndBlock,
+						"blocks", stats.EndBlock - stats.StartBlock,
+						"rows", stats.Rows,
+						"bytes", stats.FileBytes,
+						"remainingRuns", stats.RemainingRuns,
+						"elapsed", elapsed,
+					}
+					if stats.CleanedFiles > 0 {
+						fields = append(fields, "cleanedFiles", stats.CleanedFiles)
+					}
+					log.Info("Freezer: geometrically merged transaction index tail", fields...)
+					return true, nil
+				}
+				if stats.CleanedFiles > 0 {
+					log.Info("Freezer: cleaned unreferenced transaction index runs",
+						"files", stats.CleanedFiles,
+						"elapsed", elapsed)
+					return true, nil
+				}
+			} else {
+				var merged bool
+				var err error
+				if compactor, ok := r.freezer.(transactionIndexContextCompactor); ok {
+					merged, err = compactor.CompactTransactionIndexTailContext(ctx)
+				} else if r.cfg.SyncActive == nil {
+					merged, err = index.CompactTransactionIndexTail()
+				}
+				if err != nil {
+					return false, err
+				}
+				if merged {
+					log.Info("Freezer: geometrically merged transaction index tail",
+						"coverage", coverage,
+						"v2Coverage", v2Coverage,
+						"elapsed", time.Since(started).Round(time.Millisecond))
+					return true, nil
+				}
 			}
 		}
 	}
 	if coverage >= v2Coverage {
 		if syncActive {
-			if bc, ok := r.freezer.(transactionIndexBoundedCompactor); ok {
+			started := time.Now()
+			if statsCompactor, ok := r.freezer.(transactionIndexStatsCompactor); ok {
+				if bc, ok := r.freezer.(transactionIndexBoundedCompactor); ok && bc.HasBoundedTransactionIndexCompaction(busyTransactionIndexCompactMaxRows) {
+					stats, err := statsCompactor.CompactTransactionIndexBoundedWithStatsContext(ctx, busyTransactionIndexCompactMaxRows)
+					if err != nil {
+						return false, err
+					}
+					elapsed := time.Since(started).Round(time.Millisecond)
+					if stats.Merged {
+						logTransactionIndexDetail(ctx, "Freezer: bounded-merged transaction index pair",
+							"fromBlock", stats.StartBlock,
+							"toBlock", stats.EndBlock,
+							"blocks", stats.EndBlock - stats.StartBlock,
+							"rows", stats.Rows,
+							"bytes", stats.FileBytes,
+							"remainingRuns", stats.RemainingRuns,
+							"elapsed", elapsed)
+						return true, nil
+					}
+					if stats.CleanedFiles > 0 {
+						logTransactionIndexDetail(ctx, "Freezer: cleaned unreferenced transaction index runs",
+							"files", stats.CleanedFiles,
+							"elapsed", elapsed)
+						return true, nil
+					}
+				}
+			} else if bc, ok := r.freezer.(transactionIndexBoundedCompactor); ok {
 				merged, err := bc.CompactTransactionIndexBoundedContext(ctx, busyTransactionIndexCompactMaxRows)
 				if err != nil {
 					return false, err
 				}
 				if merged {
-					logTransactionIndexDetail(ctx, "Freezer: bounded-merged transaction index pair")
+					logTransactionIndexDetail(ctx, "Freezer: bounded-merged transaction index pair",
+						"coverage", coverage,
+						"v2Coverage", v2Coverage,
+						"elapsed", time.Since(started).Round(time.Millisecond))
 					return true, nil
 				}
 			}
