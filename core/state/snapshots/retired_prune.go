@@ -2,6 +2,7 @@ package snapshots
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -80,11 +81,26 @@ func PruneRetiredSegmentFilesContextWithVerifier(ctx context.Context, dir string
 			return &PruneRetiredSegmentFilesResult{DeferredForStaging: true}, nil
 		}
 	}
-	release, ok := tryHistoryRetirement()
+	// Fast non-blocking probe: avoid running active-view verification when a
+	// reader already holds a lease, then release immediately so RPC readers are
+	// not blocked while inspectRetiredSegmentFiles / verifyActive runs.
+	probeRelease, ok := tryHistoryRetirement()
 	if !ok {
 		return &PruneRetiredSegmentFilesResult{DeferredForReaders: true}, nil
 	}
-	defer release()
+	probeRelease()
+
+	var (
+		manifestDigest [32]byte
+		hasDigest      bool
+	)
+	if dir != "" {
+		if rawManifest, readErr := os.ReadFile(filepath.Join(dir, ManifestFile)); readErr == nil {
+			manifestDigest = sha256.Sum256(rawManifest)
+			hasDigest = true
+		}
+	}
+
 	inspection, err := inspectRetiredSegmentFiles(ctx, dir, "retired prune", verifyActive)
 	if err != nil {
 		return nil, err
@@ -94,6 +110,9 @@ func PruneRetiredSegmentFilesContextWithVerifier(ctx context.Context, dir string
 		FilesMissing:          inspection.FilesMissing,
 		FilesSkippedActive:    inspection.FilesSkippedActive,
 		FilesSkippedPublished: inspection.FilesSkippedPublished,
+	}
+	if len(inspection.PresentFiles) == 0 {
+		return result, nil
 	}
 	var retiredIDs map[string][32]byte
 	var stateHistoryPaths map[string]struct{}
@@ -113,9 +132,42 @@ func PruneRetiredSegmentFilesContextWithVerifier(ctx context.Context, dir string
 			}
 		}
 	}
+
+	// Acquire the exclusive retirement gate only for the brief manifest-identity
+	// recheck and physical unlinks, never across active-view verification.
+	release, ok := tryHistoryRetirement()
+	if !ok {
+		result.DeferredForReaders = true
+		return result, nil
+	}
+	defer release()
+	if !hasDigest {
+		result.DeferredForReaders = true
+		return result, nil
+	}
+	currentRawManifest, err := os.ReadFile(filepath.Join(dir, ManifestFile))
+	if err != nil || sha256.Sum256(currentRawManifest) != manifestDigest {
+		result.DeferredForReaders = true
+		return result, nil
+	}
+	publishedActive := make(map[string]struct{})
+	published, err := LoadPublishedSnapshotManifests(dir)
+	if err != nil {
+		return result, fmt.Errorf("snapshots: recheck published manifest leases before retired prune: %w", err)
+	}
+	for _, generation := range published {
+		for _, ref := range generation.Manifest.Segments {
+			publishedActive[ref.Path] = struct{}{}
+		}
+	}
+
 	for _, file := range inspection.PresentFiles {
 		if err := ctx.Err(); err != nil {
 			return result, err
+		}
+		if _, protected := publishedActive[file.Path]; protected {
+			result.FilesSkippedPublished++
+			continue
 		}
 		if staging {
 			if _, isHistory := stateHistoryPaths[file.Path]; isHistory {
@@ -124,11 +176,23 @@ func PruneRetiredSegmentFilesContextWithVerifier(ctx context.Context, dir string
 					result.DeferredForStaging = true
 					continue
 				}
+				var missing bool
 				removed, err := binding.manager.WithColdGCLease(id, func() error {
-					return os.Remove(filepath.Join(dir, file.Path))
+					if err := os.Remove(filepath.Join(dir, file.Path)); err != nil {
+						if os.IsNotExist(err) {
+							missing = true
+							return nil
+						}
+						return err
+					}
+					return nil
 				})
 				if err != nil {
 					return result, fmt.Errorf("snapshots: remove retired segment %q: %w", file.Path, err)
+				}
+				if missing {
+					result.FilesMissing++
+					continue
 				}
 				if !removed {
 					result.DeferredForStaging = true
@@ -141,6 +205,10 @@ func PruneRetiredSegmentFilesContextWithVerifier(ctx context.Context, dir string
 			}
 		}
 		if err := os.Remove(filepath.Join(dir, file.Path)); err != nil {
+			if os.IsNotExist(err) {
+				result.FilesMissing++
+				continue
+			}
 			return result, fmt.Errorf("snapshots: remove retired segment %q: %w", file.Path, err)
 		}
 		result.FilesDeleted++

@@ -3898,7 +3898,69 @@ func (b *TronBackend) historyReaderAt() (*state.PersistentHistoryReader, uint64,
 	return b.historyReaderAtContext(context.Background())
 }
 
+const (
+	historyReadLeaseRetryInitial = 15 * time.Millisecond
+	historyReadLeaseRetryMaxStep = 100 * time.Millisecond
+	historyReadLeaseRetryBudget  = 2 * time.Second
+)
+
+func retryHistoryReadLeaseBusy(ctx context.Context, budget time.Duration, fn func() error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	deadline := time.Now().Add(budget)
+	delay := historyReadLeaseRetryInitial
+	for {
+		err := fn()
+		if err == nil || !errors.Is(err, snapshots.ErrHistoryReadLeaseBusy) {
+			return err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return err
+		}
+		wait := delay
+		if wait > remaining {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if delay < historyReadLeaseRetryMaxStep {
+			delay *= 2
+			if delay > historyReadLeaseRetryMaxStep {
+				delay = historyReadLeaseRetryMaxStep
+			}
+		}
+	}
+}
+
 func (b *TronBackend) historyReaderAtContext(ctx context.Context, requiredBlocks ...uint64) (*state.PersistentHistoryReader, uint64, tcommon.Hash, func(), error) {
+	var (
+		reader  *state.PersistentHistoryReader
+		headNum uint64
+		root    tcommon.Hash
+		release func()
+	)
+	err := retryHistoryReadLeaseBusy(ctx, historyReadLeaseRetryBudget, func() error {
+		var attemptErr error
+		reader, headNum, root, release, attemptErr = b.historyReaderAtContextOnce(ctx, requiredBlocks...)
+		return attemptErr
+	})
+	if err != nil {
+		return nil, 0, tcommon.Hash{}, nil, err
+	}
+	return reader, headNum, root, release, nil
+}
+
+func (b *TronBackend) historyReaderAtContextOnce(ctx context.Context, requiredBlocks ...uint64) (*state.PersistentHistoryReader, uint64, tcommon.Hash, func(), error) {
 	var releasePublication func()
 	if b.chain.historyStaging.Load() != nil {
 		coldManager, ok := b.stateColdHistory.(*snapshots.Manager)
