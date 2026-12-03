@@ -1737,17 +1737,25 @@ def imported_segment_fields_from_line(line):
         obj = json.loads(text)
         if isinstance(obj, dict):
             msg = obj.get("msg") or obj.get("message") or ""
-            if msg == "Imported chain segment":
+            if msg in ("Imported chain segment", "Sync import progress"):
                 return obj
+            if msg == "Imported blocks":
+                # Live-tip handler also emits msg="Imported blocks" under module="core/chain";
+                # only bulk SyncService records belong in sync-segment telemetry.
+                if obj.get("module") == "net/sync":
+                    return obj
             return None
     except Exception:
         pass
-    if "Imported chain segment details" in text:
+    if "Imported chain segment details" in text or "Sync import diagnostics" in text:
         return None
-    if "Imported chain segment" not in text:
-        return None
-    fields = parse_logfmt_fields(text)
-    return fields if fields else {}
+    if "Imported chain segment" in text or "Sync import progress" in text:
+        fields = parse_logfmt_fields(text)
+        return fields if fields else {}
+    if "Imported blocks" in text and ("module=net/sync" in text or "[sync]" in text):
+        fields = parse_logfmt_fields(text)
+        return fields if fields else {}
+    return None
 
 def imported_segment_detail_fields_from_line(line):
     text = line.strip()
@@ -1757,12 +1765,12 @@ def imported_segment_detail_fields_from_line(line):
         obj = json.loads(text)
         if isinstance(obj, dict):
             msg = obj.get("msg") or obj.get("message") or ""
-            if msg == "Imported chain segment details":
+            if msg in ("Imported chain segment details", "Sync import diagnostics"):
                 return obj
             return None
     except Exception:
         pass
-    if "Imported chain segment details" not in text:
+    if "Imported chain segment details" not in text and "Sync import diagnostics" not in text:
         return None
     fields = parse_logfmt_fields(text)
     return fields if fields else {}
@@ -1775,14 +1783,20 @@ def sync_progress_fields_from_line(line):
         obj = json.loads(text)
         if isinstance(obj, dict):
             msg = obj.get("msg") or obj.get("message") or ""
-            if msg == "Sync progress":
-                return obj
+            if msg in ("Sync progress", "Sync window summary"):
+                out = dict(obj)
+                if msg == "Sync window summary" and "blocks" in out and "windowBlocks" not in out:
+                    out["windowBlocks"] = out.pop("blocks")
+                return out
             return None
     except Exception:
         pass
-    if "Sync progress" not in text:
+    is_summary = "Sync window summary" in text
+    if "Sync progress" not in text and not is_summary:
         return None
     fields = parse_logfmt_fields(text)
+    if fields and is_summary and "blocks" in fields and "windowBlocks" not in fields:
+        fields["windowBlocks"] = fields.pop("blocks")
     return fields if fields else {}
 
 def startup_repair_fields_from_line(line):
@@ -2075,6 +2089,11 @@ def parse_sync_log(path):
     # can be five minutes old. Preserve the real-time applied height.
     if "head" in latest:
         combined["head"] = latest["head"]
+    # Refactored "Imported blocks" logs active peers in "peers" and total in "peersTotal".
+    if "peersTotal" in combined:
+        if "peers" in combined and "activePeers" not in combined:
+            combined["activePeers"] = combined["peers"]
+        combined["peers"] = combined["peersTotal"]
     mappings = {
         "blocks": "syncLogSegmentBlocks",
         "txs": "syncLogSegmentTxs",
@@ -2086,7 +2105,9 @@ def parse_sync_log(path):
         "execElapsed": "syncLogSegmentExecElapsed",
         "applyElapsed": "syncLogSegmentApplyElapsed",
         "blocks/s": "syncLogBlocksPerSecond",
+        "blk/s": "syncLogBlocksPerSecond",
         "txs/s": "syncLogTxsPerSecond",
+        "tx/s": "syncLogTxsPerSecond",
         "speedWindow": "syncLogSpeedWindow",
         "window": "syncLogSpeedWindow",
         "from": "syncLogProgressFrom",
@@ -2094,12 +2115,17 @@ def parse_sync_log(path):
         "coverage": "syncLogProgressCoverage",
         "windowBlocks": "syncLogProgressBlocks",
         "avgBlocks/s": "syncLogAverageBlocksPerSecond",
+        "avg": "syncLogAverageBlocksPerSecond",
         "minBlocks/s": "syncLogMinimumBlocksPerSecond",
+        "min": "syncLogMinimumBlocksPerSecond",
         "maxBlocks/s": "syncLogMaximumBlocksPerSecond",
+        "max": "syncLogMaximumBlocksPerSecond",
         "peers": "syncLogPeers",
         "activePeers": "syncLogActivePeers",
         "inflight": "syncLogInflight",
         "buffered": "syncLogBuffered",
+        "buf": "syncLogBuffered",
+        "blockBuffer": "syncLogBuffered",
         "requested": "syncLogRequested",
         "retries": "syncLogRetries",
         "slowPhase": "syncLogSlowPhase",

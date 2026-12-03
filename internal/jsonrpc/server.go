@@ -2,14 +2,18 @@ package jsonrpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"time"
 
 	"github.com/gorilla/websocket"
+	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/internal/rpc"
 )
+
+var log = gtronlog.NewModule("api/jsonrpc")
 
 // Server runs the Ethereum-compatible JSON-RPC server. HTTP JSON-RPC requests
 // are dispatched by the reflection-based internal/rpc framework over the
@@ -83,7 +87,13 @@ func (s *Server) Start() error {
 		return fmt.Errorf("jsonrpc listen: %w", err)
 	}
 	s.listener = ln
-	go s.httpServer.Serve(ln)
+	addr := ln.Addr().String()
+	log.Info("JSON-RPC listening", "addr", addr)
+	go func() {
+		if err := s.httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("JSON-RPC serve failed", "addr", addr, "err", err)
+		}
+	}()
 	return nil
 }
 

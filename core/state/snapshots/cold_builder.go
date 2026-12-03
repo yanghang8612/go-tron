@@ -22,7 +22,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/rawdb"
 )
 
-var coldSnapshotLog = gtronlog.NewModule("core/state/snapshots")
+var coldSnapshotLog = gtronlog.NewModule("state/snapshots")
 
 const (
 	defaultColdSnapshotInterval    = time.Minute
@@ -1969,52 +1969,60 @@ func logColdSnapshotPublished(r *Runner, result PassResult, started time.Time, h
 		backlogBlocks = result.EligibleCutoffBlock - result.PublishedBlock
 	}
 	totalBytes := segmentRefsSize(result.Segments)
-	coldSnapshotLog.Debug("History cold snapshot publication details",
-		"dataset", r.cfg.HistoryDataset,
-		"fromTx", result.FromTxNum,
-		"toTx", result.ToTxNum,
-		"historyRefs", historyRefs,
-		"totalRefs", len(result.Segments),
-		"historyBytes", historyBytes,
-		"totalBytes", totalBytes,
-		"balanceTraceElapsed", result.BalanceTraceDuration.Round(time.Millisecond),
-		"sectionBloomElapsed", result.SectionBloomDuration.Round(time.Millisecond))
+	if coldSnapshotLog.DebugEnabled() {
+		debugFields := []any{
+			"dataset", r.cfg.HistoryDataset,
+			"fromTx", result.FromTxNum,
+			"toTx", result.ToTxNum,
+			"historyRefs", historyRefs,
+			"totalRefs", len(result.Segments),
+			"historyBytes", gtronlog.Bytes(historyBytes),
+			"totalBytes", gtronlog.Bytes(totalBytes),
+			"historyElapsed", gtronlog.Duration(result.HistoryDuration),
+			"eventLogElapsed", gtronlog.Duration(result.EventLogDuration),
+			"publishElapsed", gtronlog.Duration(result.PublishDuration),
+			"balanceTraceElapsed", gtronlog.Duration(result.BalanceTraceDuration),
+			"sectionBloomElapsed", gtronlog.Duration(result.SectionBloomDuration),
+			"historyEventParallel", result.HistoryEventParallel,
+			"sharedReadWorkers", result.HistorySharedReadWorkers,
+			"sharedChunkCache", result.HistorySharedChunkCache,
+			"referenceContainer", result.HistoryReferenceContainer,
+			"historyCodecWorkers", (HistoryReadOptions{Workers: result.HistorySharedReadWorkers, ChunkCache: result.HistorySharedChunkCache, ReferenceContainer: result.HistoryReferenceContainer}).compressionWorkers(),
+			"retiredMetadataScanned", result.RetiredMetadataScanned,
+			"retiredMetadataRemoved", result.RetiredMetadataRemoved,
+			"eligibleCutoffBlock", result.EligibleCutoffBlock,
+			"accelerated", result.HistoryAccelerated,
+			"forcedBusy", result.HistoryForcedBusy,
+			"busyResourceReady", result.HistoryBusyResourceReady,
+			"moderateL0", result.HistoryModerateL0,
+			"minRecovery", gtronlog.Duration(result.HistoryMinRecovery),
+		}
+		if result.HistoryReadFallbackReason != 0 {
+			debugFields = append(debugFields, "sharedReadFallback", result.HistoryReadFallbackReason)
+		}
+		if result.RetiredMetadataDeferred != "" {
+			debugFields = append(debugFields, "retiredMetadataDeferred", result.RetiredMetadataDeferred)
+		}
+		if result.HistoryForcedBusy {
+			debugFields = append(debugFields, "dutyCyclePPM", coldSnapshotDutyPPM(elapsed, result.HistoryMinRecovery))
+			if r.throughputCatchup() {
+				debugFields = append(debugFields, "recoveryProvisional", true)
+			}
+		}
+		coldSnapshotLog.Debug("Published cold history details", debugFields...)
+	}
+
 	ctx := []any{
-		"dataset", r.cfg.HistoryDataset,
-		"fromBlock", result.FromBlock,
-		"toBlock", result.ToBlock,
+		"from", result.FromBlock,
+		"to", result.ToBlock,
 		"blocks", blocks,
 		"txs", txs,
-		"totalBytes", totalBytes,
-		"historyElapsed", result.HistoryDuration.Round(time.Millisecond),
-		"historyEventParallel", result.HistoryEventParallel,
-		"sharedReadWorkers", result.HistorySharedReadWorkers,
-		"sharedChunkCache", result.HistorySharedChunkCache,
-		"referenceContainer", result.HistoryReferenceContainer,
-		"historyCodecWorkers", (HistoryReadOptions{Workers: result.HistorySharedReadWorkers, ChunkCache: result.HistorySharedChunkCache, ReferenceContainer: result.HistoryReferenceContainer}).compressionWorkers(),
-		"sharedReadFallback", result.HistoryReadFallbackReason,
-		"eventLogElapsed", result.EventLogDuration.Round(time.Millisecond),
-		"publishElapsed", result.PublishDuration.Round(time.Millisecond),
-		"retiredMetadataScanned", result.RetiredMetadataScanned,
-		"retiredMetadataRemoved", result.RetiredMetadataRemoved,
-		"retiredMetadataDeferred", result.RetiredMetadataDeferred,
-		"elapsed", elapsed.Round(time.Millisecond),
-		"blocksPerSec", coldSnapshotRate(blocks, elapsed),
-		"txsPerSec", coldSnapshotRate(txs, elapsed),
-		"publishedBlock", result.PublishedBlock,
-		"eligibleCutoffBlock", result.EligibleCutoffBlock,
-		"backlogBlocks", backlogBlocks,
-		"accelerated", result.HistoryAccelerated,
-		"forcedBusy", result.HistoryForcedBusy,
-		"busyResourceReady", result.HistoryBusyResourceReady,
-		"moderateL0", result.HistoryModerateL0,
-		"minRecovery", result.HistoryMinRecovery,
+		"size", gtronlog.Bytes(totalBytes),
+		"blk/s", gtronlog.Rate(coldSnapshotRawRate(blocks, elapsed)),
+		"backlog", backlogBlocks,
 	}
-	if result.HistoryForcedBusy {
-		ctx = append(ctx, "dutyCyclePPM", coldSnapshotDutyPPM(elapsed, result.HistoryMinRecovery))
-		if r.throughputCatchup() {
-			ctx = append(ctx, "recoveryProvisional", true)
-		}
+	if r.cfg.HistoryDataset != "" && r.cfg.HistoryDataset != SegmentDatasetStateDomainChange {
+		ctx = append(ctx, "dataset", r.cfg.HistoryDataset)
 	}
 	previousLag := r.lastLagBlocks.Load()
 	previousAt := r.lastHistoryBuildAt.Load()
@@ -2029,20 +2037,22 @@ func logColdSnapshotPublished(r *Runner, result PassResult, started time.Time, h
 			instantRate := coldSnapshotRawRate(previousLag-backlogBlocks, window)
 			if instantRate > 0 {
 				r.catchupRate = smoothColdSnapshotCatchupRate(r.catchupRate, instantRate, window)
-				ctx = append(ctx, "netCatchupBlocksPerSec", coldSnapshotDisplayRate(r.catchupRate))
+				ctx = append(ctx, "catchup", gtronlog.Rate(r.catchupRate))
 				if eta, ok := coldSnapshotETA(backlogBlocks, r.catchupRate); ok {
-					ctx = append(ctx, "eta", eta)
+					ctx = append(ctx, "eta", gtronlog.ETA(eta))
 				}
 			}
 		}
 	}
-	if info, suppressed := coldSnapshotPublishLogDecision(r, result, time.Now()); info {
-		if suppressed > 0 {
-			ctx = append(ctx, "suppressedPasses", suppressed)
-		}
-		coldSnapshotLog.Info("History cold snapshot published", ctx...)
+	info, suppressed := coldSnapshotPublishLogDecision(r, result, time.Now())
+	if info && suppressed > 0 {
+		ctx = append(ctx, "suppressed", suppressed)
+	}
+	ctx = append(ctx, "elapsed", gtronlog.Duration(elapsed))
+	if info {
+		coldSnapshotLog.Info("Published cold history", ctx...)
 	} else {
-		coldSnapshotLog.Debug("History cold snapshot published", ctx...)
+		coldSnapshotLog.Debug("Published cold history", ctx...)
 	}
 }
 

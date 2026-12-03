@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	ethcommon "github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/actuator"
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -31,7 +30,11 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-var log = gtronlog.NewModule("core/chain")
+var (
+	log      = gtronlog.NewModule("core/chain")
+	dposLog  = gtronlog.NewModule("core/dpos")
+	forksLog = gtronlog.NewModule("core/forks")
+)
 
 var (
 	ErrKnownBlock       = errors.New("block already known")
@@ -166,37 +169,26 @@ func traceBlockApplied(block *types.Block, stats *applyStats, total time.Duratio
 		"number", block.Number(),
 		"hash", block.Hash(),
 		"txs", len(block.Transactions()),
-		"validate", ethcommon.PrettyDuration(stats.Validate),
-		"execute", ethcommon.PrettyDuration(stats.Execute),
-		"maintenance", ethcommon.PrettyDuration(stats.Maintenance),
-		"stateCommit", ethcommon.PrettyDuration(stats.StateCommit),
-		"stateCommitKVCompute", ethcommon.PrettyDuration(stats.StateCommitDetail.KVCompute),
-		"stateCommitKVNodes", ethcommon.PrettyDuration(stats.StateCommitDetail.KVNodeWrite),
+		"validate", gtronlog.Duration(stats.Validate),
+		"execute", gtronlog.Duration(stats.Execute),
+		"maintenance", gtronlog.Duration(stats.Maintenance),
+		"stateCommit", gtronlog.Duration(stats.StateCommit),
+		"stateCommitKVCompute", gtronlog.Duration(stats.StateCommitDetail.KVCompute),
+		"stateCommitKVNodes", gtronlog.Duration(stats.StateCommitDetail.KVNodeWrite),
 		"stateCommitDeferredKVItems", stats.StateCommitDetail.DeferredKVItems,
 		"stateCommitRebuiltKVItems", stats.StateCommitDetail.RebuiltKVItems,
-		"stateCommitAccountMarshal", ethcommon.PrettyDuration(stats.StateCommitDetail.AccountTrieMarshal),
-		"stateCommitAccountTrieWrite", ethcommon.PrettyDuration(stats.StateCommitDetail.AccountTrieWrite),
-		"stateCommitTrieCommit", ethcommon.PrettyDuration(stats.StateCommitDetail.AccountTrieCommit),
-		"stateCommitTrieNodes", ethcommon.PrettyDuration(stats.StateCommitDetail.TrieNodeWrite+stats.StateCommitDetail.TrieNodeFlush),
+		"stateCommitAccountMarshal", gtronlog.Duration(stats.StateCommitDetail.AccountTrieMarshal),
+		"stateCommitAccountTrieWrite", gtronlog.Duration(stats.StateCommitDetail.AccountTrieWrite),
+		"stateCommitTrieCommit", gtronlog.Duration(stats.StateCommitDetail.AccountTrieCommit),
+		"stateCommitTrieNodes", gtronlog.Duration(stats.StateCommitDetail.TrieNodeWrite+stats.StateCommitDetail.TrieNodeFlush),
 		"vmTransactions", stats.VMTransactions,
 		"nativeTransactions", stats.NativeTransactions,
-		"vmExecution", ethcommon.PrettyDuration(stats.VMExecution),
+		"vmExecution", gtronlog.Duration(stats.VMExecution),
 		"vmRawEnergy", stats.VMRawEnergyUsage,
-		"dpUpdate", ethcommon.PrettyDuration(stats.DPUpdate),
-		"persist", ethcommon.PrettyDuration(stats.Persist),
-		"hooks", ethcommon.PrettyDuration(stats.Hooks),
-		"total", ethcommon.PrettyDuration(total),
-	)
-}
-
-func debugBlockApplied(block *types.Block, total time.Duration) {
-	if !log.DebugEnabled() {
-		return
-	}
-	log.Debug("Block applied",
-		"number", block.Number(),
-		"txs", len(block.Transactions()),
-		"elapsed", ethcommon.PrettyDuration(total),
+		"dpUpdate", gtronlog.Duration(stats.DPUpdate),
+		"persist", gtronlog.Duration(stats.Persist),
+		"hooks", gtronlog.Duration(stats.Hooks),
+		"total", gtronlog.Duration(total),
 	)
 }
 
@@ -1577,13 +1569,36 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	stats := applyStats{last: time.Now()}
 	applyStatsDeferred := false
 	applyStart := stats.last
+	var (
+		maintLogPending   bool
+		maintLogCycle     int64
+		maintLogWitnesses int
+		maintLogChanged   int
+		maintLogElapsed   time.Duration
+		forkLogPending    bool
+		forkLogVersion    int32
+		forkLogPrev       int32
+	)
 	defer func() {
 		if retErr != nil {
 			return
 		}
+		if maintLogPending {
+			dposLog.Info("Maintenance cycle completed",
+				"number", block.Number(),
+				"cycle", maintLogCycle,
+				"witnesses", maintLogWitnesses,
+				"changed", maintLogChanged,
+				"elapsed", gtronlog.Duration(maintLogElapsed))
+		}
+		if forkLogPending {
+			forksLog.Info("Fork version activated",
+				"version", forkLogVersion,
+				"prevVersion", forkLogPrev,
+				"number", block.Number())
+		}
 		total := time.Since(applyStart)
 		traceBlockApplied(block, &stats, total)
-		debugBlockApplied(block, total)
 		// Publish the per-phase breakdown to subscribers (sync summary line,
 		// metrics surface). Snapshot the hook slice under the mutex; invoke
 		// without holding it so a slow subscriber can't wedge applyBlock.
@@ -1926,6 +1941,9 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 			dynProps.SetNextMaintenanceTime(nextMaint)
 			wasMaintenanceBlock = true
 		} else {
+			maintStart := time.Now()
+			maintCycleBefore := dynProps.CurrentCycleNumber()
+			prevWitnesses := bc.ActiveWitnesses()
 			bc.loadWitnessesIntoState(statedb)
 			// Process expired proposals first — applies their parameter changes
 			// to DP (or marks them CANCELED). Mirrors java-tron MaintenanceManager
@@ -2011,6 +2029,14 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 			dynProps.SetNextMaintenanceTime(nextMaint)
 			bc.invalidateStandbyPayCache()
 			wasMaintenanceBlock = true
+			// Defer maintenance logging until applyBlock returns nil (after state
+			// root validation; synchronous on single-block gossip/producer paths,
+			// or after async commit handoff during bulk sync).
+			maintLogPending = true
+			maintLogCycle = maintCycleBefore
+			maintLogWitnesses = len(maintNewWitnesses)
+			maintLogChanged = countWitnessSetDelta(prevWitnesses, maintNewWitnesses)
+			maintLogElapsed = time.Since(maintStart)
 		}
 	}
 	// Record whether this block triggered maintenance; the next block will
@@ -2051,7 +2077,11 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	dynProps.SetLatestBlockHeaderTimestamp(block.Timestamp())
 	dynProps.SetLatestBlockHeaderHash(block.Hash())
 	bc.updateSolidifiedBlock(statedb, block.WitnessAddress(), int64(block.Number()), dynProps)
-	bc.updateFork(statedb, block, dynProps)
+	if updatedVer, prevVer, activated := bc.updateFork(statedb, block, dynProps); activated {
+		forkLogPending = true
+		forkLogVersion = updatedVer
+		forkLogPrev = prevVer
+	}
 	if err := rawdb.WriteTaposRef(bc.buffer, block.Number(), block.Hash()); err != nil {
 		return fmt.Errorf("stage tapos ref: %w", err)
 	}
@@ -2761,6 +2791,7 @@ func (bc *BlockChain) stopFlushWorkerLocked() {
 // tip, then re-applies the new branch on top of LCA state.
 // Callers must hold bc.chainmu.
 func (bc *BlockChain) switchFork(newHead *types.Block) error {
+	reorgStart := time.Now()
 	// Drain the async commit worker before anything else: an in-flight commit
 	// still owns an uncommitted buffer layer (it folds + publishes block N),
 	// and currentBlock/HeadStateRoot may still be lagging the executed tip.
@@ -2976,7 +3007,50 @@ func (bc *BlockChain) switchFork(newHead *types.Block) error {
 		return err
 	}
 	filterReplacement = reversed
+	reorgFields := []any{
+		"lca", lcaBlock.Number(),
+		"oldHead", current.Number(),
+		"oldHash", currentHash,
+		"newHead", newHead.Number(),
+		"newHash", newHead.Hash(),
+		"dropped", len(oldBranch),
+		"added", len(newBranch),
+		"elapsed", gtronlog.Duration(time.Since(reorgStart)),
+	}
+	if len(oldBranch) >= 3 {
+		log.Warn("Chain reorg", reorgFields...)
+	} else {
+		log.Info("Chain reorg", reorgFields...)
+	}
 	return nil
+}
+
+func countWitnessSetDelta(prev, next []tcommon.Address) int {
+	if len(prev) == 0 {
+		return len(next)
+	}
+	if len(next) == 0 {
+		return len(prev)
+	}
+	prevSet := make(map[tcommon.Address]struct{}, len(prev))
+	for _, addr := range prev {
+		prevSet[addr] = struct{}{}
+	}
+	nextSet := make(map[tcommon.Address]struct{}, len(next))
+	added := 0
+	for _, addr := range next {
+		nextSet[addr] = struct{}{}
+		if _, ok := prevSet[addr]; !ok {
+			added++
+		}
+	}
+	removed := 0
+	for _, addr := range prev {
+		if _, ok := nextSet[addr]; !ok {
+			removed++
+		}
+	}
+	return max(added, removed)
 }
 
 type orphanedBlockMetadata struct {
@@ -3623,7 +3697,7 @@ func (bc *BlockChain) loadWitnessesIntoState(statedb *state.StateDB) {
 	}
 }
 
-func (bc *BlockChain) updateFork(statedb *state.StateDB, block *types.Block, dynProps *state.DynamicProperties) {
+func (bc *BlockChain) updateFork(statedb *state.StateDB, block *types.Block, dynProps *state.DynamicProperties) (updatedVersion, prevVersion int32, activated bool) {
 	active := bc.ActiveWitnesses()
 	slot := -1
 	for i, witness := range active {
@@ -3633,7 +3707,7 @@ func (bc *BlockChain) updateFork(statedb *state.StateDB, block *types.Block, dyn
 		}
 	}
 	if slot < 0 {
-		return
+		return 0, 0, false
 	}
 	latestVersion := int32(dynProps.VersionNumber())
 	updatedVersion, advanced := bc.forkControllerForState(statedb).UpdateJava(
@@ -3642,7 +3716,9 @@ func (bc *BlockChain) updateFork(statedb *state.StateDB, block *types.Block, dyn
 	)
 	if advanced {
 		dynProps.SetVersionNumber(int64(updatedVersion))
+		return updatedVersion, latestVersion, true
 	}
+	return 0, 0, false
 }
 
 // NextMaintenanceTime returns the next scheduled maintenance time from dynamic

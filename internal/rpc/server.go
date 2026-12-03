@@ -23,8 +23,6 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
-
-	"github.com/ethereum/go-ethereum/log"
 )
 
 const MetadataApi = "rpc"

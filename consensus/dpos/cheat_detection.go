@@ -14,7 +14,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/types"
 )
 
-var log = gtronlog.NewModule("consensus/dpos")
+var log = gtronlog.NewModule("core/dpos")
 
 // witnessHexKey formats a witness address as lowercase hex without "0x"
 // prefix. Mirrors java-tron `ByteArray.toHexString(witnessAddress)` used as

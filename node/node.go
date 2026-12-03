@@ -1,6 +1,16 @@
 package node
 
-import "sync"
+import (
+	"fmt"
+	"sync"
+	"time"
+
+	gtronlog "github.com/tronprotocol/go-tron/common/log"
+)
+
+var log = gtronlog.NewModule("node")
+
+const slowComponentStopThreshold = 500 * time.Millisecond
 
 type Node struct {
 	config     *Config
@@ -35,7 +45,9 @@ func (n *Node) Start() error {
 	for _, lc := range n.lifecycles {
 		if err := lc.Start(); err != nil {
 			for i := len(started) - 1; i >= 0; i-- {
-				started[i].Stop()
+				if stopErr := started[i].Stop(); stopErr != nil {
+					log.Warn("Component rollback stop failed", "component", fmt.Sprintf("%T", started[i]), "err", stopErr)
+				}
 			}
 			return err
 		}
@@ -53,7 +65,15 @@ func (n *Node) Stop() {
 		return
 	}
 	for i := len(n.lifecycles) - 1; i >= 0; i-- {
-		n.lifecycles[i].Stop()
+		lc := n.lifecycles[i]
+		started := time.Now()
+		err := lc.Stop()
+		elapsed := time.Since(started)
+		if err != nil {
+			log.Warn("Component stop failed", "component", fmt.Sprintf("%T", lc), "err", err, "elapsed", gtronlog.Duration(elapsed))
+		} else if elapsed >= slowComponentStopThreshold {
+			log.Info("Component stopped", "component", fmt.Sprintf("%T", lc), "elapsed", gtronlog.Duration(elapsed))
+		}
 	}
 	n.running = false
 	close(n.stop)

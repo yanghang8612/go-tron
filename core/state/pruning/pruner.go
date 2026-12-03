@@ -19,7 +19,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/state/snapshots"
 )
 
-var log = gtronlog.NewModule("core/state/pruning")
+var log = gtronlog.NewModule("state/pruning")
 
 const (
 	defaultInterval = time.Minute
@@ -966,13 +966,17 @@ func (p *Pruner) PrunePassContext(ctx context.Context) (stats Stats, err error) 
 	if stats.DeletedTxRanges != 0 || stats.DeletedDomainChangeBlocks != 0 || stats.DeletedCommitmentCheckpoints != 0 || stats.DeletedStateCodeRows != 0 {
 		elapsed := time.Since(start)
 		ctx := prunePassLogContext(pruneHead, solidified, p.cfg.Policy, stats, elapsed)
+		msg := "Pruned hot history"
+		if stats.DeletedDomainChangeBlocks == 0 {
+			msg = "Pruned domain state"
+		}
 		if info, suppressed := p.prunePassLogDecision(pruneHead, stats, time.Now()); info {
 			if suppressed > 0 {
-				ctx = append(ctx, "suppressedPasses", suppressed)
+				ctx = append(ctx, "suppressed", suppressed)
 			}
-			log.Info("Domain state prune pass completed", ctx...)
+			log.Info(msg, ctx...)
 		} else {
-			log.Debug("Domain state prune pass completed", ctx...)
+			log.Debug(msg, ctx...)
 		}
 	}
 	return stats, nil
@@ -1010,27 +1014,37 @@ func (p *Pruner) prunePassLogDecision(pruneHead uint64, stats Stats, now time.Ti
 }
 
 func prunePassLogContext(pruneHead uint64, solidified int64, policy Policy, stats Stats, elapsed time.Duration) []any {
-	ctx := []any{
-		"headBlock", pruneHead,
-		"solidifiedBlock", solidified,
-		"historyChanged", stats.DeletedDomainChangeBlocks > 0,
-		"txRanges", stats.DeletedTxRanges,
-		"changeBlocks", stats.DeletedDomainChangeBlocks,
-		"commitments", stats.DeletedCommitmentCheckpoints,
-		"codeRows", stats.DeletedStateCodeRows,
-		"stateCodePruneDeferred", stats.StateCodePruneDeferred,
-		"elapsed", elapsed.Round(time.Millisecond),
-	}
-	if pruneHead >= policy.HistoryWindow {
-		ctx = append(ctx, "targetPruneThrough", pruneHead-policy.HistoryWindow)
-	}
+	ctx := make([]any, 0, 20)
 	if stats.DeletedDomainChangeBlocks > 0 {
 		ctx = append(ctx,
-			"startBlock", stats.DomainChangeStartBlock,
-			"prunedThroughBlock", stats.DomainChangePrunedThrough,
-			"prunedThroughTx", stats.DomainChangePrunedThroughTx,
-			"historyBlocksPerSec", pruneRate(stats.DeletedDomainChangeBlocks, elapsed))
+			"from", stats.DomainChangeStartBlock,
+			"to", stats.DomainChangePrunedThrough,
+			"blocks", stats.DeletedDomainChangeBlocks,
+			"throughTx", stats.DomainChangePrunedThroughTx,
+		)
 	}
+	if pruneHead >= policy.HistoryWindow {
+		ctx = append(ctx, "target", pruneHead-policy.HistoryWindow)
+	}
+	if stats.DeletedDomainChangeBlocks > 0 {
+		ctx = append(ctx, "blk/s", gtronlog.Rate(pruneRate(stats.DeletedDomainChangeBlocks, elapsed)))
+	}
+	if stats.DeletedTxRanges > 0 {
+		ctx = append(ctx, "txRanges", stats.DeletedTxRanges)
+	}
+	if stats.DeletedCommitmentCheckpoints > 0 {
+		ctx = append(ctx, "commitments", stats.DeletedCommitmentCheckpoints)
+	}
+	if stats.DeletedStateCodeRows > 0 {
+		ctx = append(ctx, "codeRows", stats.DeletedStateCodeRows)
+	}
+	if stats.StateCodePruneDeferred {
+		ctx = append(ctx, "stateCodePruneDeferred", true)
+	}
+	if solidified >= 0 && uint64(solidified) != pruneHead {
+		ctx = append(ctx, "solidified", solidified)
+	}
+	ctx = append(ctx, "head", pruneHead, "elapsed", gtronlog.Duration(elapsed))
 	return ctx
 }
 

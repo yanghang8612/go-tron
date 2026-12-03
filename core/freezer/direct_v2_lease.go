@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/metrics"
+	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/core/maintenance"
 	rawdbfreezer "github.com/tronprotocol/go-tron/core/rawdb/freezer"
 )
@@ -217,7 +218,17 @@ func (l *directV2Lease) yield(ctx context.Context) error {
 	l.metric("gate_reject_held", int64(o.RejectedHeld))
 	l.metric("gate_reject_cooldown", int64(o.RejectedCooldown))
 	l.metric("gate_reject_admission", int64(o.RejectedAdmission))
-	log.Info("Freezer: direct V2 shared lease resumed", "held", held, "waited", waited, "historyAcquired", o.HistoryAcquisitions > before)
+	if waited >= 30*time.Second {
+		log.Info("Direct V2 shared lease resumed",
+			"held", gtronlog.Duration(held),
+			"waited", gtronlog.Duration(waited),
+			"historyAcquired", o.HistoryAcquisitions > before)
+	} else {
+		log.Debug("Direct V2 shared lease resumed",
+			"held", gtronlog.Duration(held),
+			"waited", gtronlog.Duration(waited),
+			"historyAcquired", o.HistoryAcquisitions > before)
+	}
 	return nil
 }
 
@@ -264,6 +275,11 @@ func (l *directV2Lease) finish(err error) {
 	l.Close()
 	l.metric("job_active", 0)
 	l.metric("job_finish_unix_ns", time.Now().UnixNano())
-	l.metric("last_job_duration_ns", int64(time.Since(l.jobStart)))
-	log.Info("Freezer: direct V2 shared job finished", "duration", time.Since(l.jobStart), "phase", l.phaseName, "err", err)
+	elapsed := time.Since(l.jobStart)
+	l.metric("last_job_duration_ns", int64(elapsed))
+	if err != nil {
+		log.Warn("Direct V2 shared job failed", "phase", l.phaseName, "err", err, "elapsed", gtronlog.Duration(elapsed))
+		return
+	}
+	log.Debug("Direct V2 shared job finished", "phase", l.phaseName, "elapsed", gtronlog.Duration(elapsed))
 }

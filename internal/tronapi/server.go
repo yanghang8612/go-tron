@@ -2,11 +2,16 @@ package tronapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"time"
+
+	gtronlog "github.com/tronprotocol/go-tron/common/log"
 )
+
+var log = gtronlog.NewModule("api/http")
 
 type Server struct {
 	httpServer *http.Server
@@ -43,7 +48,13 @@ func (s *Server) Start() error {
 		return fmt.Errorf("http listen: %w", err)
 	}
 	s.listener = ln
-	go s.httpServer.Serve(ln)
+	addr := ln.Addr().String()
+	log.Info("HTTP API listening", "addr", addr)
+	go func() {
+		if err := s.httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("HTTP API serve failed", "addr", addr, "err", err)
+		}
+	}()
 	return nil
 }
 

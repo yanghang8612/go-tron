@@ -1,9 +1,12 @@
 package txpool
 
 import (
+	"bytes"
+	"strings"
 	"testing"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
+	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
@@ -146,11 +149,33 @@ func TestTxPool_Pending(t *testing.T) {
 }
 
 func TestTxPool_PoolFull(t *testing.T) {
+	var buf bytes.Buffer
+	prev := gtronlog.Root()
+	defer gtronlog.SetDefault(prev)
+	gtronlog.SetDefault(gtronlog.NewLogger(gtronlog.LogfmtHandlerWithLevel(&buf, gtronlog.LevelInfo)))
+
 	pool := New()
 	pool.maxSize = 2
-	pool.Add(makeTx(1, 100))
-	pool.Add(makeTx(2, 200))
+	tx1 := makeTx(1, 100)
+	_ = pool.Add(tx1)
+	_ = pool.Add(makeTx(2, 200))
 	if err := pool.Add(makeTx(3, 300)); err != ErrPoolFull {
 		t.Fatalf("expected ErrPoolFull, got %v", err)
+	}
+	if err := pool.Add(makeTx(4, 400)); err != ErrPoolFull {
+		t.Fatalf("expected second ErrPoolFull, got %v", err)
+	}
+	pool.Remove(tx1.Hash())
+
+	out := buf.String()
+	if got := strings.Count(out, `msg="TxPool full, rejecting txs"`); got != 1 {
+		t.Fatalf("full warn count = %d, want 1:\n%s", got, out)
+	}
+	if got := strings.Count(out, `msg="TxPool recovered"`); got != 1 {
+		t.Fatalf("recovery info count = %d, want 1:\n%s", got, out)
+	}
+	pending, capacity, rej := pool.Stats()
+	if pending != 1 || capacity != 2 || rej != 2 {
+		t.Fatalf("Stats = (%d, %d, %d), want (1, 2, 2)", pending, capacity, rej)
 	}
 }

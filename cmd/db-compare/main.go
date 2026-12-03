@@ -5,10 +5,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
 	"os"
-	"time"
 
+	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/internal/dbcompare"
 )
@@ -41,10 +40,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "unsupported --only-store %q (currently only storage-row is supported)\n", *onlyStore)
 		os.Exit(2)
 	}
-	logger := log.New(os.Stderr, "db-compare ", log.LstdFlags)
+	gtronlog.SetupCLI()
+	cliLog := gtronlog.NewModule("db-compare")
 	logf := func(format string, args ...any) {
 		if !*quiet {
-			logger.Printf(format, args...)
+			cliLog.Info(fmt.Sprintf(format, args...))
 		}
 	}
 	liveJSON, err := newLiveJSONOutput(os.Stdout, *jsonOut)
@@ -97,22 +97,30 @@ func main() {
 			if *quiet {
 				return
 			}
-			elapsed := event.Elapsed.Round(time.Millisecond)
+			elapsed := gtronlog.Duration(event.Elapsed)
 			switch event.Phase {
 			case "start":
-				logger.Printf("[%s] start", event.Store)
+				cliLog.Info("Store comparison started", "store", event.Store)
 			case "skip":
-				logger.Printf("[%s] skip detail=%s", event.Store, event.Detail)
+				cliLog.Info("Store comparison skipped", "store", event.Store, "detail", event.Detail)
 			case "progress":
 				r := event.Result
-				logger.Printf("[%s] progress rows=%d elapsed=%s stage=%s compared=%d equal=%d different=%d missing_gtron=%d missing_java=%d invalid=%d skipped=%d mismatches=%d",
-					event.Store, event.Rows, elapsed, event.Detail, r.Compared, r.Equal, r.Different, r.MissingGtron, r.MissingJava, r.Invalid, r.Skipped, r.Mismatches())
+				cliLog.Info("Store comparison progress",
+					"store", event.Store, "rows", event.Rows, "stage", event.Detail,
+					"compared", r.Compared, "equal", r.Equal, "different", r.Different,
+					"missingGtron", r.MissingGtron, "missingJava", r.MissingJava,
+					"invalid", r.Invalid, "skipped", r.Skipped, "mismatches", r.Mismatches(),
+					"elapsed", elapsed)
 			case "done":
 				r := event.Result
-				logger.Printf("[%s] done elapsed=%s compared=%d equal=%d different=%d missing_gtron=%d missing_java=%d invalid=%d skipped=%d mismatches=%d",
-					event.Store, elapsed, r.Compared, r.Equal, r.Different, r.MissingGtron, r.MissingJava, r.Invalid, r.Skipped, r.Mismatches())
+				cliLog.Info("Store comparison done",
+					"store", event.Store, "compared", r.Compared, "equal", r.Equal,
+					"different", r.Different, "missingGtron", r.MissingGtron,
+					"missingJava", r.MissingJava, "invalid", r.Invalid,
+					"skipped", r.Skipped, "mismatches", r.Mismatches(),
+					"elapsed", elapsed)
 			case "info":
-				logger.Printf("%s", event.Detail)
+				cliLog.Info(event.Detail)
 			}
 		},
 	})

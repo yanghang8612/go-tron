@@ -1,14 +1,21 @@
 package node
 
 import (
+	"bytes"
 	"errors"
+	"strings"
 	"testing"
+	"time"
+
+	gtronlog "github.com/tronprotocol/go-tron/common/log"
 )
 
 type mockService struct {
 	started   bool
 	stopped   bool
 	failStart bool
+	failStop  bool
+	stopDelay time.Duration
 }
 
 func (s *mockService) Start() error {
@@ -20,7 +27,13 @@ func (s *mockService) Start() error {
 }
 
 func (s *mockService) Stop() error {
+	if s.stopDelay > 0 {
+		time.Sleep(s.stopDelay)
+	}
 	s.stopped = true
+	if s.failStop {
+		return errors.New("stop boom")
+	}
 	return nil
 }
 
@@ -64,5 +77,31 @@ func TestNodeStartFailure(t *testing.T) {
 	}
 	if !good.stopped {
 		t.Fatal("previously started service should be stopped on failure")
+	}
+}
+
+func TestNodeStopLogsErrorsAndSlowComponent(t *testing.T) {
+	var buf bytes.Buffer
+	prev := gtronlog.Root()
+	defer gtronlog.SetDefault(prev)
+	gtronlog.SetDefault(gtronlog.NewLogger(gtronlog.LogfmtHandlerWithLevel(&buf, gtronlog.LevelInfo)))
+
+	cfg := &Config{DataDir: t.TempDir()}
+	n, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.RegisterLifecycle(&mockService{failStop: true})
+	n.RegisterLifecycle(&mockService{stopDelay: 520 * time.Millisecond})
+	if err := n.Start(); err != nil {
+		t.Fatal(err)
+	}
+	n.Stop()
+
+	out := buf.String()
+	for _, want := range []string{`msg="Component stop failed"`, `err="stop boom"`, `msg="Component stopped"`, "component=*node.mockService"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in node stop logs:\n%s", want, out)
+		}
 	}
 }

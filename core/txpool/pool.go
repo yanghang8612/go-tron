@@ -3,13 +3,21 @@ package txpool
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
+	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 )
 
-const defaultMaxPoolSize = 10000
+const (
+	defaultMaxPoolSize         = 10000
+	poolFullLogSummaryInterval = 30 * time.Minute
+)
+
+var log = gtronlog.NewModule("core/txpool")
 
 var (
 	ErrPoolFull     = errors.New("transaction pool is full")
@@ -26,6 +34,8 @@ type TxPool struct {
 	pending       map[tcommon.Hash]*types.Transaction
 	maxSize       int
 	allowExchange func() bool
+	fullTracker   *gtronlog.DegradationTracker
+	rejectedFull  atomic.Uint64
 }
 
 // New creates a new transaction pool.
@@ -39,6 +49,7 @@ func NewWithExchangePolicy(allowExchange func() bool) *TxPool {
 		pending:       make(map[tcommon.Hash]*types.Transaction),
 		maxSize:       defaultMaxPoolSize,
 		allowExchange: allowExchange,
+		fullTracker:   gtronlog.NewDegradationTracker(poolFullLogSummaryInterval),
 	}
 }
 
@@ -58,16 +69,40 @@ func (pool *TxPool) Add(tx *types.Transaction) error {
 	hash := tx.Hash()
 
 	pool.mu.Lock()
-	defer pool.mu.Unlock()
-
 	if _, exists := pool.pending[hash]; exists {
+		pool.mu.Unlock()
 		return ErrAlreadyKnown
 	}
 	if len(pool.pending) >= pool.maxSize {
+		pendingCount := len(pool.pending)
+		capacity := pool.maxSize
+		var dec gtronlog.DegradationDecision
+		if pool.fullTracker != nil {
+			// Observe state transition while holding pool.mu (strict lock order:
+			// pool.mu -> fullTracker.mu) so concurrent Remove cannot reorder
+			// recovery ahead of this rejection; emit log I/O after unlocking.
+			dec = pool.fullTracker.ObserveDegraded(time.Now())
+		}
+		pool.mu.Unlock()
+		pool.rejectedFull.Add(1)
+		switch dec.Event {
+		case gtronlog.DegradationEntered:
+			log.Warn("TxPool full, rejecting txs",
+				"pending", pendingCount,
+				"capacity", capacity)
+		case gtronlog.DegradationSummary:
+			log.Warn("TxPool still full",
+				"pending", pendingCount,
+				"capacity", capacity,
+				"rejected", dec.Count,
+				"suppressed", dec.Suppressed,
+				"stalledFor", gtronlog.Duration(dec.Duration))
+		}
 		return ErrPoolFull
 	}
 
 	pool.pending[hash] = tx
+	pool.mu.Unlock()
 	return nil
 }
 
@@ -92,16 +127,40 @@ func (pool *TxPool) Pending() []*types.Transaction {
 // Remove deletes a transaction from the pool.
 func (pool *TxPool) Remove(hash tcommon.Hash) {
 	pool.mu.Lock()
-	defer pool.mu.Unlock()
 	delete(pool.pending, hash)
+	pendingCount := len(pool.pending)
+	capacity := pool.maxSize
+	var dec gtronlog.DegradationDecision
+	if pool.fullTracker != nil && pendingCount < capacity {
+		dec = pool.fullTracker.ObserveHealthy(time.Now())
+	}
+	pool.mu.Unlock()
+	logPoolRecovered(dec, pendingCount, capacity)
 }
 
 // RemoveBatch removes multiple transactions from the pool.
 func (pool *TxPool) RemoveBatch(hashes []tcommon.Hash) {
 	pool.mu.Lock()
-	defer pool.mu.Unlock()
 	for _, h := range hashes {
 		delete(pool.pending, h)
+	}
+	pendingCount := len(pool.pending)
+	capacity := pool.maxSize
+	var dec gtronlog.DegradationDecision
+	if pool.fullTracker != nil && pendingCount < capacity {
+		dec = pool.fullTracker.ObserveHealthy(time.Now())
+	}
+	pool.mu.Unlock()
+	logPoolRecovered(dec, pendingCount, capacity)
+}
+
+func logPoolRecovered(dec gtronlog.DegradationDecision, pendingCount, capacity int) {
+	if dec.Event == gtronlog.DegradationRecovered {
+		log.Info("TxPool recovered",
+			"pending", pendingCount,
+			"capacity", capacity,
+			"rejected", dec.Count,
+			"stalledFor", gtronlog.Duration(dec.Duration))
 	}
 }
 
@@ -110,4 +169,13 @@ func (pool *TxPool) Count() int {
 	pool.mu.RLock()
 	defer pool.mu.RUnlock()
 	return len(pool.pending)
+}
+
+// Stats returns current pool occupancy and cumulative full-pool rejections.
+func (pool *TxPool) Stats() (pending, capacity int, rejectedFull uint64) {
+	pool.mu.RLock()
+	pending = len(pool.pending)
+	capacity = pool.maxSize
+	pool.mu.RUnlock()
+	return pending, capacity, pool.rejectedFull.Load()
 }

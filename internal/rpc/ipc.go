@@ -20,7 +20,6 @@ import (
 	"context"
 	"net"
 
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/p2p/netutil"
 )
 

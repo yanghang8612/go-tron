@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/tronprotocol/go-tron/common"
-	"github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -102,12 +101,12 @@ func loadPostingPruneCursorHint(path string) []byte {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if !os.IsNotExist(err) {
-			log.Debug("Ignoring unreadable posting prune cursor hint", "path", path, "err", err)
+			nodeLog.Debug("Ignoring unreadable posting prune cursor hint", "path", path, "err", err)
 		}
 		return nil
 	}
 	if !rawdb.IsValidStateChangePostingCursor(data) {
-		log.Debug("Ignoring malformed posting prune cursor hint", "path", path, "len", len(data))
+		nodeLog.Debug("Ignoring malformed posting prune cursor hint", "path", path, "len", len(data))
 		return nil
 	}
 	return data
@@ -119,7 +118,7 @@ func savePostingPruneCursorHint(path string, cursor []byte) {
 	}
 	if len(cursor) == 0 {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			log.Debug("Failed to remove posting prune cursor hint", "path", path, "err", err)
+			nodeLog.Debug("Failed to remove posting prune cursor hint", "path", path, "err", err)
 		}
 		return
 	}
@@ -129,7 +128,7 @@ func savePostingPruneCursorHint(path string, cursor []byte) {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
 	if err != nil {
-		log.Debug("Failed to stage posting prune cursor hint", "path", path, "err", err)
+		nodeLog.Debug("Failed to stage posting prune cursor hint", "path", path, "err", err)
 		return
 	}
 	tmpName := tmp.Name()
@@ -141,15 +140,15 @@ func savePostingPruneCursorHint(path string, cursor []byte) {
 	}()
 	if _, err := tmp.Write(cursor); err != nil {
 		_ = tmp.Close()
-		log.Debug("Failed to write posting prune cursor hint", "path", path, "err", err)
+		nodeLog.Debug("Failed to write posting prune cursor hint", "path", path, "err", err)
 		return
 	}
 	if err := tmp.Close(); err != nil {
-		log.Debug("Failed to close posting prune cursor hint", "path", path, "err", err)
+		nodeLog.Debug("Failed to close posting prune cursor hint", "path", path, "err", err)
 		return
 	}
 	if err := os.Rename(tmpName, path); err != nil {
-		log.Debug("Failed to replace posting prune cursor hint", "path", path, "err", err)
+		nodeLog.Debug("Failed to replace posting prune cursor hint", "path", path, "err", err)
 		return
 	}
 	cleanup = false

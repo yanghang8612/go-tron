@@ -3743,6 +3743,119 @@ class NileSyncSampleTest(unittest.TestCase):
             self.assertIn("offline-db-check:error", row["soakHealthIssues"])
             self.assertIn("SyncBodiesReady staged-body status=hash-mismatch", row["offlineDbCheckTail"])
 
+    def test_sample_parses_refactored_imported_blocks_and_window_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            datadir = tmp_path / "datadir"
+            (datadir / "chaindata").mkdir(parents=True)
+            log_path = tmp_path / "gtron.log"
+            out_path = tmp_path / "samples.jsonl"
+            log_path.write_text(
+                json.dumps(
+                    {
+                        "t": "2026-12-03T12:00:00.000+08:00",
+                        "lvl": "info",
+                        "msg": "Imported blocks",
+                        "module": "net/sync",
+                        "head": 112,
+                        "blocks": 12,
+                        "txs": 18,
+                        "blk/s": 6.5,
+                        "tx/s": 9.75,
+                        "energy/s": 120000,
+                        "remain": 3,
+                        "peers": 2,
+                        "peersTotal": 5,
+                        "buf": 14,
+                        "retries": 1,
+                        "elapsed": "2s",
+                    }
+                )
+                + "\n"
+                + json.dumps(
+                    {
+                        "t": "2026-12-03T12:00:00.001+08:00",
+                        "lvl": "debug",
+                        "msg": "Sync import diagnostics",
+                        "module": "net/sync",
+                        "head": 112,
+                        "inflight": 16,
+                        "requested": 16,
+                        "slowPhase": "stateCommit",
+                        "slowElapsed": "900ms",
+                    }
+                )
+                + "\n"
+                + json.dumps(
+                    {
+                        "t": "2026-12-03T12:00:01.000+08:00",
+                        "lvl": "info",
+                        "msg": "Sync window summary",
+                        "module": "net/sync",
+                        "window": "5m",
+                        "head": 112,
+                        "remain": 3,
+                        "progress": 97.39,
+                        "blocks": 1725,
+                        "avg": 5.75,
+                        "min": 3.25,
+                        "max": 8.5,
+                    }
+                )
+                + "\n"
+                + json.dumps(
+                    {
+                        "t": "2026-12-03T12:00:15.000+08:00",
+                        "lvl": "info",
+                        "msg": "Imported blocks",
+                        "module": "core/chain",
+                        "head": 115,
+                        "blocks": 3,
+                        "txs": 4,
+                        "peers": 5,
+                        "peersTotal": 5,
+                        "elapsed": "15s",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(server.shutdown)
+            self.addCleanup(server.server_close)
+            proc = subprocess.run(
+                [
+                    str(SCRIPT),
+                    "--datadir",
+                    str(datadir),
+                    "--http",
+                    f"http://127.0.0.1:{server.server_address[1]}",
+                    "--sync-log-file",
+                    str(log_path),
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            row = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assertEqual(row["syncLogStatus"], "ok")
+            self.assertEqual(row["syncLogSegmentHead"], 112)
+            self.assertEqual(row["syncLogSegmentBlocks"], 12)
+            self.assertEqual(row["syncLogBlocksPerSecond"], 6.5)
+            self.assertEqual(row["syncLogTxsPerSecond"], 9.75)
+            self.assertEqual(row["syncLogActivePeers"], 2)
+            self.assertEqual(row["syncLogPeers"], 5)
+            self.assertEqual(row["syncLogBuffered"], 14)
+            self.assertEqual(row["syncLogInflight"], 16)
+            self.assertEqual(row["syncLogProgressBlocks"], 1725)
+            self.assertEqual(row["syncLogAverageBlocksPerSecond"], 5.75)
+            self.assertEqual(row["syncLogMinimumBlocksPerSecond"], 3.25)
+            self.assertEqual(row["syncLogMaximumBlocksPerSecond"], 8.5)
+
 
 if __name__ == "__main__":
     unittest.main()

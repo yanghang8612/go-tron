@@ -21,13 +21,10 @@ package rpc
 
 import (
 	"context"
-	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"syscall"
-
-	"github.com/ethereum/go-ethereum/log"
 )
 
 const (
@@ -41,7 +38,8 @@ const (
 func ipcListen(endpoint string) (net.Listener, error) {
 	// account for null-terminator too
 	if len(endpoint)+1 > maxPathSize {
-		log.Warn(fmt.Sprintf("The ipc endpoint is longer than %d characters. ", maxPathSize-1),
+		log.Warn("IPC endpoint path exceeds limit",
+			"maxChars", maxPathSize-1,
 			"endpoint", endpoint)
 	}
 

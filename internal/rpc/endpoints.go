@@ -19,8 +19,6 @@ package rpc
 import (
 	"net"
 	"strings"
-
-	"github.com/ethereum/go-ethereum/log"
 )
 
 // StartIPCEndpoint starts an IPC endpoint.
@@ -33,7 +31,7 @@ func StartIPCEndpoint(ipcEndpoint string, apis []API) (net.Listener, *Server, er
 	)
 	for _, api := range apis {
 		if err := handler.RegisterName(api.Namespace, api.Service); err != nil {
-			log.Info("IPC registration failed", "namespace", api.Namespace, "error", err)
+			log.Info("IPC registration failed", "namespace", api.Namespace, "err", err)
 			return nil, nil, err
 		}
 		if _, ok := regMap[api.Namespace]; !ok {

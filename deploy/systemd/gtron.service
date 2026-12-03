@@ -51,9 +51,13 @@ ExecStart=/data/gtron/go-tron/build/bin/gtron \
     --db.handles 8192 \
     --state.trie.cache 128 \
     --log.file /data/gtron/main/gtron.log \
-    --log.file.format terminal
+    --log.file.format json \
+    --log.file.verbosity 3 \
+    --log.file.max-size 200 \
+    --log.file.max-backups 10
 
-# 控制台日志交给 journald；命令行格式文件由 gtron 自身轮转。
+# 控制台输出精简 terminal INFO 交给 journald；轮转文件落盘结构化 JSON INFO（200MiB x 10，
+# 避免常态 DEBUG 放大共享盘写负载；临时排障通过本机 POST 127.0.0.1:6062/debug/log 带 TTL 开启）。
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=gtron

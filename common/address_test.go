@@ -30,6 +30,12 @@ func TestAddressHex(t *testing.T) {
 	if addr.Hex() != "41a614f803b6fd780986a42c78ec9c7f77e6ded13c" {
 		t.Fatalf("expected 41a614f803b6fd780986a42c78ec9c7f77e6ded13c, got %s", addr.Hex())
 	}
+	if got := addr.TerminalString(); got != "41a614..ded13c" {
+		t.Fatalf("Address.TerminalString = %q, want %q", got, "41a614..ded13c")
+	}
+	if got := addr.AccountID().TerminalString(); got != "a614f8..ded13c" {
+		t.Fatalf("AccountID.TerminalString = %q, want %q", got, "a614f8..ded13c")
+	}
 }
 
 func TestEmptyAddress(t *testing.T) {

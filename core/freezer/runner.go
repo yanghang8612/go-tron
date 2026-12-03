@@ -643,6 +643,8 @@ type Runner struct {
 	// stats fields are atomics so Snapshot is lock-free against the running
 	// goroutine.
 	blocksFrozen                  atomic.Uint64
+	lastPassFrom                  atomic.Uint64
+	lastPassTo                    atomic.Uint64
 	passesCompleted               atomic.Uint64
 	lastPassUnixNano              atomic.Int64
 	lastPassDuration              atomic.Int64 // nanoseconds
@@ -728,23 +730,24 @@ func New(chain ChainSource, fz FreezerStore, cfg Config) *Runner {
 // gtron's wiring graph.
 func (r *Runner) Start() error {
 	if !r.cfg.Enabled {
-		log.Info("Freezer runner registered but disabled (Config.Enabled=false)")
+		log.Info("Freezer runner disabled")
 		close(r.done)
 		r.pauseCancel()
 		return nil
 	}
 	go r.loop()
 	log.Info("Freezer runner started",
-		"interval", r.cfg.Interval,
+		"interval", gtronlog.Duration(r.cfg.Interval),
 		"margin", r.cfg.MarginBlocks,
 		"batch", r.cfg.BatchBlocks,
 		"directV2", r.cfg.DirectV2,
-		"catchupMaintenanceInterval", r.cfg.CatchupMaintenanceInterval,
-		"v2CatchupTimeBudget", r.cfg.V2CatchupTimeBudget,
+		"externalLogs", r.cfg.ExternalizeV2ReceiptLogs)
+	log.Debug("Freezer runner details",
+		"catchupMaintenanceInterval", gtronlog.Duration(r.cfg.CatchupMaintenanceInterval),
+		"v2CatchupTimeBudget", gtronlog.Duration(r.cfg.V2CatchupTimeBudget),
 		"v2CatchupMaxSegments", r.cfg.V2CatchupMaxSegments,
-		"receiptLogsExternal", r.cfg.ExternalizeV2ReceiptLogs,
-		"heavyMaintenanceStartupDelay", r.cfg.HeavyMaintenanceStartupDelay,
-		"heavyMaintenanceErrorBackoff", r.cfg.HeavyMaintenanceErrorBackoff,
+		"heavyMaintenanceStartupDelay", gtronlog.Duration(r.cfg.HeavyMaintenanceStartupDelay),
+		"heavyMaintenanceErrorBackoff", gtronlog.Duration(r.cfg.HeavyMaintenanceErrorBackoff),
 		"sharedHeavyWorkGate", r.cfg.HeavyWorkGate != nil)
 	return nil
 }
@@ -1182,10 +1185,10 @@ func (r *Runner) recordV2SourcePruned(coverage, tail uint64) {
 	}
 	r.v2SourcePrunedDeferred.Add(1)
 	if !r.v2SourcePrunedWarned.Swap(true) {
-		log.Info("Freezer: online V2 promotion disabled because its V1 source was pruned",
+		log.Info("Online V2 promotion disabled (V1 pruned)",
 			"v2Coverage", coverage,
 			"v1Tail", tail,
-			"hint", "cold snapshots remain authoritative for the pruned gap; use an offline rebuild to extend V2")
+			"hint", "cold snapshots remain authoritative for the pruned gap; use offline rebuild to extend V2")
 	}
 	r.updateMetrics()
 }
@@ -1249,20 +1252,21 @@ func (r *Runner) compactV2OnceContext(ctx context.Context) (uint64, error) {
 		if result.TransactionIndexRows > 0 {
 			r.txIndexRowsArchived.Add(result.TransactionIndexRows)
 		}
-		log.Info("Freezer: promoted V1 segments to V2",
+		log.Info("Promoted V1 segments to V2",
 			"from", result.Start, "to", result.End,
 			"segments", result.Segments,
+			"backlog", (target-result.End)/segmentBlocks,
+			"before", gtronlog.Bytes(result.PhysicalBytesBefore),
+			"after", gtronlog.Bytes(result.PhysicalBytesAfter),
+			"txIndexRows", result.TransactionIndexRows,
+			"elapsed", gtronlog.Duration(batchElapsed))
+		log.Debug("Promoted V1 segments details",
 			"backlogBefore", backlogSegments,
-			"backlogAfter", (target-result.End)/segmentBlocks,
-			"budget", r.cfg.V2CatchupTimeBudget,
+			"budget", gtronlog.Duration(r.cfg.V2CatchupTimeBudget),
 			"budgetExhausted", result.BudgetExhausted,
 			"frameBlocks", result.FrameBlocks,
-			"transactionIndexRuns", result.TransactionIndexRuns,
-			"transactionIndexRows", result.TransactionIndexRows,
-			"transactionIndexSpilledRuns", result.TransactionIndexSpilledRuns,
-			"elapsed", batchElapsed,
-			"physicalBefore", result.PhysicalBytesBefore,
-			"physicalAfter", result.PhysicalBytesAfter)
+			"txIndexRuns", result.TransactionIndexRuns,
+			"txIndexSpilledRuns", result.TransactionIndexSpilledRuns)
 	}
 	return compacted, err
 }
@@ -1421,20 +1425,20 @@ func (r *Runner) maintainTransactionIndexContext(ctx context.Context, maxIdleTai
 					}
 					elapsed := time.Since(started).Round(time.Millisecond)
 					if stats.Merged {
-						logTransactionIndexDetail(ctx, "Freezer: bounded-merged tx-index pair",
-							"fromBlock", stats.StartBlock,
-							"toBlock", stats.EndBlock,
+						logTransactionIndexDetail(ctx, "Bounded-merged tx-index pair",
+							"from", stats.StartBlock,
+							"to", stats.EndBlock,
 							"blocks", stats.EndBlock-stats.StartBlock,
 							"rows", stats.Rows,
-							"bytes", stats.FileBytes,
+							"size", gtronlog.Bytes(stats.FileBytes),
 							"remainingRuns", stats.RemainingRuns,
-							"elapsed", elapsed)
+							"elapsed", gtronlog.Duration(elapsed))
 						return true, nil
 					}
 					if stats.CleanedFiles > 0 {
-						logTransactionIndexDetail(ctx, "Freezer: cleaned orphan tx-index runs",
+						logTransactionIndexDetail(ctx, "Cleaned orphan tx-index runs",
 							"files", stats.CleanedFiles,
-							"elapsed", elapsed)
+							"elapsed", gtronlog.Duration(elapsed))
 						return true, nil
 					}
 				}
@@ -1444,10 +1448,10 @@ func (r *Runner) maintainTransactionIndexContext(ctx context.Context, maxIdleTai
 					return false, err
 				}
 				if merged {
-					logTransactionIndexDetail(ctx, "Freezer: bounded-merged tx-index pair",
+					logTransactionIndexDetail(ctx, "Bounded-merged tx-index pair",
 						"coverage", coverage,
 						"v2Coverage", v2Coverage,
-						"elapsed", time.Since(started).Round(time.Millisecond))
+						"elapsed", gtronlog.Duration(time.Since(started)))
 					return true, nil
 				}
 			}
@@ -1492,58 +1496,58 @@ func (r *Runner) compactTransactionIndexTailIdleBatchContext(
 		if merges == 1 {
 			if hasStats {
 				fields := []any{
-					"fromBlock", lastStats.StartBlock,
-					"toBlock", lastStats.EndBlock,
+					"from", lastStats.StartBlock,
+					"to", lastStats.EndBlock,
 					"blocks", lastStats.EndBlock - lastStats.StartBlock,
 					"rows", lastStats.Rows,
-					"bytes", lastStats.FileBytes,
+					"size", gtronlog.Bytes(lastStats.FileBytes),
 					"remainingRuns", lastStats.RemainingRuns,
 				}
 				if totalCleaned > 0 {
 					fields = append(fields, "cleanedFiles", totalCleaned)
 				}
-				fields = append(fields, "elapsed", singleMergeElapsed)
-				log.Info("Freezer: merged tx-index tail", fields...)
+				fields = append(fields, "elapsed", gtronlog.Duration(singleMergeElapsed))
+				log.Info("Merged tx-index tail", fields...)
 			} else {
-				log.Info("Freezer: merged tx-index tail",
+				log.Info("Merged tx-index tail",
 					"coverage", coverage,
 					"v2Coverage", v2Coverage,
-					"elapsed", singleMergeElapsed)
+					"elapsed", gtronlog.Duration(singleMergeElapsed))
 			}
 			return
 		}
 		if merges > 1 {
-			batchElapsed := time.Since(batchStarted).Round(time.Millisecond)
+			batchElapsed := time.Since(batchStarted)
 			if hasStats {
 				fields := []any{
 					"merges", merges,
 					"blocks", totalBlocks,
 					"rows", totalRows,
-					"bytes", totalBytes,
+					"size", gtronlog.Bytes(totalBytes),
 					"remainingRuns", lastStats.RemainingRuns,
-					"lastFromBlock", lastStats.StartBlock,
-					"lastToBlock", lastStats.EndBlock,
+					"lastFrom", lastStats.StartBlock,
+					"lastTo", lastStats.EndBlock,
 					"stopReason", reason,
 				}
 				if totalCleaned > 0 {
 					fields = append(fields, "cleanedFiles", totalCleaned)
 				}
-				fields = append(fields, "elapsed", batchElapsed)
-				log.Info("Freezer: merged tx-index tail batch", fields...)
+				fields = append(fields, "elapsed", gtronlog.Duration(batchElapsed))
+				log.Info("Merged tx-index tail batch", fields...)
 			} else {
-				log.Info("Freezer: merged tx-index tail batch",
+				log.Info("Merged tx-index tail batch",
 					"merges", merges,
 					"coverage", coverage,
 					"v2Coverage", v2Coverage,
 					"stopReason", reason,
-					"elapsed", batchElapsed)
+					"elapsed", gtronlog.Duration(batchElapsed))
 			}
 			return
 		}
 		if totalCleaned > 0 {
-			log.Info("Freezer: cleaned orphan tx-index runs",
+			log.Info("Cleaned orphan tx-index runs",
 				"files", totalCleaned,
-				"elapsed", time.Since(batchStarted).Round(time.Millisecond))
+				"elapsed", gtronlog.Duration(time.Since(batchStarted)))
 		}
 	}
 
@@ -1595,15 +1599,15 @@ func (r *Runner) compactTransactionIndexTailIdleBatchContext(
 			totalRows += stats.Rows
 			totalBytes += stats.FileBytes
 			if maxMerges > 1 {
-				log.Debug("Freezer: merged tx-index tail step",
+				log.Debug("Merged tx-index tail step",
 					"step", merges,
-					"fromBlock", stats.StartBlock,
-					"toBlock", stats.EndBlock,
+					"from", stats.StartBlock,
+					"to", stats.EndBlock,
 					"blocks", stats.EndBlock-stats.StartBlock,
 					"rows", stats.Rows,
-					"bytes", stats.FileBytes,
+					"size", gtronlog.Bytes(stats.FileBytes),
 					"remainingRuns", stats.RemainingRuns,
-					"elapsed", stepElapsed)
+					"elapsed", gtronlog.Duration(stepElapsed))
 			}
 			continue
 		}
@@ -1725,7 +1729,7 @@ func (r *Runner) iterateTransactionIndexEntriesContext(ctx context.Context, star
 			return 0, fmt.Errorf("iterate ancient body %d for transaction index: %w", number, err)
 		}
 		if time.Since(lastProgress) >= 30*time.Second {
-			log.Info("Freezer: streaming transaction index", "from", start, "to", end, "block", number, "rows", rows, "elapsed", time.Since(started))
+			log.Info("Streaming transaction index", "from", start, "to", end, "block", number, "rows", rows, "elapsed", gtronlog.Duration(time.Since(started)))
 			lastProgress = time.Now()
 		}
 	}
@@ -1845,9 +1849,9 @@ func (r *Runner) ensureTransactionIndexCoverageReplay(ctx context.Context, targe
 	}
 	r.txIndexRowsArchived.Add(result.Rows)
 	r.updateMetrics()
-	logTransactionIndexDetail(ctx, "Freezer: published online transaction index",
+	logTransactionIndexDetail(ctx, "Published online tx-index",
 		"from", coverage, "to", end, "rows", result.Rows,
-		"bytes", result.FileBytes, "recovered", recovered)
+		"size", gtronlog.Bytes(result.FileBytes), "recovered", recovered)
 	return true, nil
 }
 
@@ -1959,7 +1963,7 @@ func (r *Runner) pruneTransactionIndexDebtReplay(ctx context.Context, maxEnd uin
 	if err := r.commitTransactionIndexPrune(end, end-pruned, rows, started); err != nil {
 		return false, err
 	}
-	logTransactionIndexDetail(ctx, "Freezer: pruned direct-V2 hot transaction indexes", "from", pruned, "to", end, "rows", rows)
+	logTransactionIndexDetail(ctx, "Pruned hot tx-index rows", "from", pruned, "to", end, "rows", rows)
 	return true, nil
 }
 
@@ -2142,7 +2146,7 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 				return 0, err
 			}
 			r.compactFrozenHotRanges(0, leftoverHi, "crash-leftover")
-			log.Info("Freezer: swept crash-leftover hot rows", "upTo", leftoverHi)
+			log.Info("Swept crash-leftover hot rows", "upTo", leftoverHi)
 		}
 	}
 	if freezeFromN > 0 {
@@ -2239,7 +2243,7 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 		directLease.addMetric("job_start_count", 1)
 		directLease.metric("job_start_unix_ns", directLease.jobStart.UnixNano())
 		directLease.metric("held", 1)
-		log.Info("Freezer: direct V2 shared job started", "from", freezeFromN, "to", capExclusive)
+		log.Debug("Direct V2 shared job started", "from", freezeFromN, "to", capExclusive, "blocks", capExclusive-freezeFromN)
 		defer func() { directLease.finish(err) }()
 	} else if r.cfg.BatchBlocks > 0 && capExclusive-freezeFromN > r.cfg.BatchBlocks {
 		capExclusive = freezeFromN + r.cfg.BatchBlocks
@@ -2469,8 +2473,21 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 	// Sampling is bounded even when the still-hot backlog is large; a failed
 	// or cancelled scan must not erase blocks already frozen by this pass.
 	frozen = capExclusive - freezeFromN
+	r.lastPassFrom.Store(freezeFromN)
+	r.lastPassTo.Store(capExclusive)
 	r.blocksFrozen.Add(frozen)
 	return frozen, r.sampleHotBlockNamespaceSize()
+}
+
+func (r *Runner) logFrozenBlocks(trigger string, frozen uint64, elapsed time.Duration) {
+	from := r.lastPassFrom.Load()
+	to := r.lastPassTo.Load()
+	fields := []any{"trigger", trigger}
+	if to > from {
+		fields = append(fields, "from", from, "to", to)
+	}
+	fields = append(fields, "blocks", frozen, "elapsed", gtronlog.Duration(elapsed))
+	log.Info("Frozen blocks", fields...)
 }
 
 func (r *Runner) appendDirectV2Segment(ctx context.Context, appender V2DirectAppender, start, end uint64, externalizeReceiptLogs, buildTransactionIndex bool, cooperative ...*rawdbfreezer.V2CooperativeYield) ([]tcommon.Hash, error) {
@@ -2666,7 +2683,7 @@ func (r *Runner) compactFrozenHotRanges(lo, hi uint64, reason string) {
 		if err := r.chain.DB().Compact(keyRange.start, keyRange.limit); err != nil {
 			// Compaction only reclaims physical space. Logical deletion already
 			// committed atomically, so a failure is safe to retry in the background.
-			log.Warn("Freezer: compact failed (rows still deleted)",
+			log.Warn("Hot range compact failed",
 				"reason", reason, "table", keyRange.name,
 				"from", lo, "to", hi, "err", err)
 		}
@@ -2834,21 +2851,22 @@ func (r *Runner) loop() {
 	defer r.resetTransactionIndexBudget()
 	defer r.clearDirectV2Retry()
 
+	passStart := time.Now()
 	if frozen, err := r.OnePass(); err != nil {
 		if errors.Is(err, errRunnerStopping) {
 			return
 		}
-		log.Warn("Freezer: initial pass failed", "err", err)
+		log.Warn("Initial freeze pass failed", "err", err)
 	} else if frozen > 0 {
-		log.Info("Freezer: initial pass frozen", "blocks", frozen)
+		r.logFrozenBlocks("initial", frozen, time.Since(passStart))
 	}
 	if compacted, err := r.compactV2Scheduled(); err != nil && !errors.Is(err, context.Canceled) {
-		log.Warn("Freezer: initial V2 compaction failed", "err", err)
+		log.Warn("Initial V2 compaction failed", "err", err)
 	} else if compacted > 0 {
-		log.Info("Freezer: initial V2 compaction complete", "blocks", compacted)
+		log.Debug("Initial V2 compaction complete", "blocks", compacted)
 	}
 	if _, err := r.maintainTransactionIndexScheduled(); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errRunnerStopping) {
-		log.Warn("Freezer: initial transaction-index maintenance failed", "err", err)
+		log.Warn("Initial tx-index maintenance failed", "err", err)
 	}
 
 	ticker := time.NewTicker(r.cfg.Interval)
@@ -2901,21 +2919,22 @@ func (r *Runner) loop() {
 		case <-r.quit:
 			return
 		case <-ticker.C:
+			passStart := time.Now()
 			if frozen, err := r.OnePass(); err != nil {
 				if errors.Is(err, errRunnerStopping) {
 					return
 				}
-				log.Warn("Freezer: pass failed", "err", err)
+				log.Warn("Freeze pass failed", "err", err)
 			} else if frozen > 0 {
-				log.Info("Freezer: pass frozen", "blocks", frozen)
+				r.logFrozenBlocks("scheduled", frozen, time.Since(passStart))
 			}
 			if compacted, err := r.compactV2Scheduled(); err != nil && !errors.Is(err, context.Canceled) {
-				log.Warn("Freezer: V2 compaction failed", "err", err)
+				log.Warn("V2 compaction failed", "err", err)
 			} else if compacted > 0 {
-				log.Info("Freezer: V2 compaction complete", "blocks", compacted)
+				log.Debug("V2 compaction complete", "blocks", compacted)
 			}
 			if _, err := r.maintainTransactionIndexScheduled(); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errRunnerStopping) {
-				log.Warn("Freezer: transaction-index maintenance failed", "err", err)
+				log.Warn("Tx-index maintenance failed", "err", err)
 			}
 			resetIndexRetry()
 			resetDirectRetry()
@@ -2924,7 +2943,7 @@ func (r *Runner) loop() {
 			// first would always give it the lease and renew its recovery window.
 			if r.cfg.SyncActive != nil && r.cfg.SyncActive() {
 				if _, err := r.MaintainTransactionIndexOnce(); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errRunnerStopping) {
-					log.Warn("Freezer: scheduled transaction-index maintenance failed", "err", err)
+					log.Warn("Scheduled tx-index maintenance failed", "err", err)
 				}
 			} else {
 				r.resetTransactionIndexBudget()
@@ -2943,7 +2962,7 @@ func (r *Runner) loop() {
 				if deadline := r.transactionIndexRetryDeadline(); !deadline.IsZero() && !time.Now().Before(deadline) {
 					if r.cfg.SyncActive != nil && r.cfg.SyncActive() {
 						if _, err := r.MaintainTransactionIndexOnce(); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errRunnerStopping) {
-							log.Warn("Freezer: due transaction-index maintenance failed", "err", err)
+							log.Warn("Due tx-index maintenance failed", "err", err)
 						}
 					} else {
 						r.resetTransactionIndexBudget()
@@ -2953,33 +2972,35 @@ func (r *Runner) loop() {
 				if r.checkStopping() != nil {
 					return
 				}
+				passStart := time.Now()
 				if frozen, err := r.OnePass(); err != nil {
 					if errors.Is(err, errRunnerStopping) {
 						return
 					}
-					log.Warn("Freezer: direct admission retry failed", "err", err)
+					log.Warn("Direct admission retry failed", "err", err)
 				} else if frozen > 0 {
-					log.Info("Freezer: direct admission retry frozen", "blocks", frozen)
+					r.logFrozenBlocks("retry", frozen, time.Since(passStart))
 				}
 				resetIndexRetry()
 			}
 			resetDirectRetry()
 		case <-r.wake:
+			passStart := time.Now()
 			if frozen, err := r.OnePass(); err != nil {
 				if errors.Is(err, errRunnerStopping) {
 					return
 				}
-				log.Warn("Freezer: requested pass failed", "err", err)
+				log.Warn("Requested freeze pass failed", "err", err)
 			} else if frozen > 0 {
-				log.Info("Freezer: requested pass frozen", "blocks", frozen)
+				r.logFrozenBlocks("requested", frozen, time.Since(passStart))
 			}
 			if compacted, err := r.compactV2Scheduled(); err != nil && !errors.Is(err, context.Canceled) {
-				log.Warn("Freezer: requested V2 compaction failed", "err", err)
+				log.Warn("Requested V2 compaction failed", "err", err)
 			} else if compacted > 0 {
-				log.Info("Freezer: requested V2 compaction complete", "blocks", compacted)
+				log.Debug("Requested V2 compaction complete", "blocks", compacted)
 			}
 			if _, err := r.maintainTransactionIndexScheduled(); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errRunnerStopping) {
-				log.Warn("Freezer: requested transaction-index maintenance failed", "err", err)
+				log.Warn("Requested tx-index maintenance failed", "err", err)
 			}
 			resetIndexRetry()
 			resetDirectRetry()
