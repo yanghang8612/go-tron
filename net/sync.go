@@ -68,6 +68,7 @@ type syncPeerState struct {
 	nextFetchAt          time.Time
 	chainRequested       bool
 	chainRequestHead     uint64
+	chainRequestAt       time.Time
 	initialSyncRequested bool
 	inventoryResponses   uint64
 	blocksReceived       uint64
@@ -103,6 +104,8 @@ type SyncService struct {
 	syncing          bool
 	sessionGen       uint64
 	sessionStartHead uint64
+	sessionReason    string
+	startupPruned    int
 	syncPeer         *p2p.Peer
 	fetchList  []types.BlockID // blocks to fetch from peer
 	remainNum  int64
@@ -816,6 +819,7 @@ func (ss *SyncService) StartSyncWithReason(peer *p2p.Peer, reason string) {
 	}
 	if attach.InitSession {
 		ss.initSessionLocked(now)
+		ss.sessionReason = reason
 	}
 	sessionGen := ss.sessionGen
 	ps, added := ss.addPeerStateLocked(peer)
@@ -826,6 +830,7 @@ func (ss *SyncService) StartSyncWithReason(peer *p2p.Peer, reason string) {
 	if attach.MarkChainRequested {
 		ps.chainRequested = true
 		ps.chainRequestHead = localHead
+		ps.chainRequestAt = now
 		ps.initialSyncRequested = true
 		ss.armPeerFetchTimerLocked(ps)
 	}
@@ -935,6 +940,7 @@ func (ss *SyncService) initSessionLocked(now time.Time) {
 }
 
 func (ss *SyncService) applySessionStartupPlan(headBlock *types.Block, startup syncdl.SessionStartupPlan) {
+	ss.startupPruned = 0
 	result := syncdl.ApplySessionStartupPlan(startup, syncSessionStartupApplier{service: ss, headBlock: headBlock})
 	ss.logSyncStartupRepairSummary(result)
 }
@@ -1214,7 +1220,7 @@ func (ss *SyncService) logSyncStartupRepairSummary(result syncdl.SessionStartupA
 	if orderReadErrorCount > 0 {
 		firstOrderReadErrorStage = result.SyncPipelineOrderErrors[0].Stage
 	}
-	if ss.sessionGen <= 1 || syncStartupResultHadAction(result) {
+	if ss.sessionGen <= 1 || syncStartupResultHadAction(result, ss.startupPruned) {
 		syncLog.Info("Sync startup repair summary", syncStartupRepairSummaryContext(result)...)
 	} else {
 		syncLog.Debug("Sync startup repair summary", syncStartupRepairSummaryContext(result)...)
@@ -1286,7 +1292,7 @@ func (ss *SyncService) logSyncStartupRepairSummary(result syncdl.SessionStartupA
 	)
 }
 
-func syncStartupResultHadAction(result syncdl.SessionStartupApplyResult) bool {
+func syncStartupResultHadAction(result syncdl.SessionStartupApplyResult, prunedStaged int) bool {
 	repair := result.SyncPipelineRepairResult
 	headCompletion := result.SyncPipelineHeadCompletion
 	cleanup := result.ImportedBodyCleanup
@@ -1300,7 +1306,7 @@ func syncStartupResultHadAction(result syncdl.SessionStartupApplyResult) bool {
 	if result.HasSyncPipelineRepair && (!repair.Complete || repair.Missing > 0 || repair.Deleted > 0 || repair.HasBlocked || repair.Interrupted || repair.ErrorStage != "") {
 		return true
 	}
-	if result.HasSyncPipelineHead && (headCompletion.Written > 0 || headCompletion.ErrorStage != "" || !headCompletion.Complete) {
+	if result.HasSyncPipelineHead && (headCompletion.Written > 0 || headCompletion.WriteError != nil || headCompletion.ErrorStage != "" || ((headCompletion.Plan.HasHeadPrefix || headCompletion.Plan.RecoveredFromHeadEvidence) && !headCompletion.Complete)) {
 		return true
 	}
 	if result.HasImportedBodyCleanup && (cleanup.Deleted > 0 || cleanup.Failed()) {
@@ -1312,7 +1318,7 @@ func syncStartupResultHadAction(result syncdl.SessionStartupApplyResult) bool {
 	if result.HasSyncPipelineOrderRepair && (orderRepair.Deleted > 0 || orderRepair.Updated > 0 || orderRepair.Interrupted || orderRepair.ErrorStage != "" || !orderRepair.Complete) {
 		return true
 	}
-	if result.HasStagedBodyRestore && (restore.Restored > 0 || restore.NeedPruneTail) {
+	if result.HasStagedBodyRestore && (restore.Restored > 0 || prunedStaged > 0 || restore.ReadError != nil || restore.InvalidError != nil) {
 		return true
 	}
 	if result.HasBodiesReadyRefresh && (readyRefresh.Updated || readyRefresh.Deleted || readyRefresh.Failed()) {
@@ -1632,6 +1638,9 @@ func (ss *SyncService) sendSyncBlockChain(peer *p2p.Peer) {
 		Type: corepb.BlockInventory_SYNC,
 	}
 	data, _ := proto.Marshal(msg)
+	if ss.handler != nil && peer != nil {
+		ss.handler.recordSyncChainSent(peer, time.Now())
+	}
 	peer.Send(p2p.MsgSyncBlockChain, data)
 }
 
@@ -1808,6 +1817,7 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 	}
 	sessionGen := ss.sessionGen
 	reqHead := ps.chainRequestHead
+	reqAt := ps.chainRequestAt
 	ss.mu.Unlock()
 
 	// Phase 2: filter candidate IDs and resolve canonical checks outside
@@ -1844,6 +1854,33 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 			if existing, ok := ss.chain.BlockIDByNumber(id.Num); ok && existing.Hash == id.Hash {
 				canonicalKnown[i] = true
 			}
+		}
+	}
+
+	// Match java-tron ChainInventoryMsgHandler (remainNum == 0 consistency checks):
+	// reject peers that claim remainNum=0 at a height strictly below their Hello
+	// head or >1 block below a recent advertised block while returning a block we
+	// already hold. Dishonest/stub peers on mainnet otherwise return a 1-ID
+	// [requestHead] response and trap tip sync in zero-block sessions.
+	if inv.RemainNum == 0 && len(ids) > 0 && ss.handler != nil && peer != nil {
+		lastID := ids[len(ids)-1]
+		helloHead := ss.handler.peerHelloHead(peer)
+		maxAdvNum := ss.handler.peerMaxRecentAdvBlockNum(peer, reqAt)
+		if deliveredHead := ss.handler.peerDeliveredHead(peer); deliveredHead > maxAdvNum {
+			maxAdvNum = deliveredHead
+		}
+		var dishonestReason string
+		if helloHead > 0 && lastID.Num < helloHead {
+			dishonestReason = fmt.Sprintf("inventory tip #%d (remain=0) below hello head #%d", lastID.Num, helloHead)
+		} else if maxAdvNum > 0 && lastID.Num+1 < maxAdvNum {
+			hasLast := canonicalKnown[len(ids)-1] || (ss.chain != nil && ss.chain.HasBlockInKhaosDB(lastID.Hash))
+			if hasLast {
+				dishonestReason = fmt.Sprintf("inventory tip #%d (remain=0) below recent adv block #%d", lastID.Num, maxAdvNum)
+			}
+		}
+		if dishonestReason != "" {
+			ss.rejectDishonestSyncPeer(peer, sessionGen, dishonestReason, lastID.Num, helloHead, maxAdvNum)
+			return
 		}
 	}
 
@@ -2001,8 +2038,13 @@ func (r syncInventoryCandidateFactReader) PeerRequestedInventoryBlock(id types.B
 	if r.peerState == nil {
 		return false
 	}
-	_, ok := r.peerState.requestedHashes[id.Hash]
-	return ok
+	if _, ok := r.peerState.requestedHashes[id.Hash]; ok {
+		return true
+	}
+	if r.service != nil && r.service.handler != nil && r.peerState.peer != nil {
+		return r.service.handler.hasRemoteSyncFetched(r.peerState.peer, id.Hash)
+	}
+	return false
 }
 
 func (r syncInventoryCandidateFactReader) ReserveInventoryBlockPath(id types.BlockID) bool {
@@ -2165,7 +2207,7 @@ func (ss *SyncService) assignRetryLocked(ps *syncPeerState, effectiveTipNum uint
 		}
 		facts.InWindow = window.Contains(bid)
 		if facts.InWindow {
-			_, facts.PeerRequested = ps.requestedHashes[bid.Hash]
+			facts.PeerRequested = ss.hasPeerRequestedBlockLocked(ps, bid.Hash)
 		}
 		if facts.InWindow && !facts.PeerRequested {
 			facts.ReservedPath = ss.reserveBlockPathLocked(bid)
@@ -2173,6 +2215,19 @@ func (ss *SyncService) assignRetryLocked(ps *syncPeerState, effectiveTipNum uint
 		return facts
 	})
 	syncdl.ApplyRetryAssignmentPlan(plan, syncRetryAssignmentApplier{service: ss, peerState: ps})
+}
+
+func (ss *SyncService) hasPeerRequestedBlockLocked(ps *syncPeerState, hash tcommon.Hash) bool {
+	if ps == nil {
+		return false
+	}
+	if _, ok := ps.requestedHashes[hash]; ok {
+		return true
+	}
+	if ss != nil && ss.handler != nil && ps.peer != nil {
+		return ss.handler.hasRemoteSyncFetched(ps.peer, hash)
+	}
+	return false
 }
 
 func (ss *SyncService) nextFetchBatchLocked(ps *syncPeerState, effectiveTipNum uint64) []types.BlockID {
@@ -2191,7 +2246,7 @@ func (ss *SyncService) nextFetchBatchLocked(ps *syncPeerState, effectiveTipNum u
 			facts.ReservedPath = ss.reserveBlockPathLocked(bid)
 		}
 		if facts.ReservedPath {
-			_, facts.PeerRequested = ps.requestedHashes[bid.Hash]
+			facts.PeerRequested = ss.hasPeerRequestedBlockLocked(ps, bid.Hash)
 		}
 		return facts
 	})
@@ -2258,6 +2313,9 @@ func (ss *SyncService) sendFetchBlocks(peer *p2p.Peer, batch []types.BlockID) {
 		Ids:  ids,
 	}
 	data, _ := proto.Marshal(fetch)
+	if ss.handler != nil && peer != nil {
+		ss.handler.recordRemoteSyncFetched(peer, batch)
+	}
 	peer.Send(p2p.MsgFetchInvData, data)
 	syncLog.Trace("Fetch sent", "blocks", len(batch), "peer", peer.ID())
 }
@@ -3319,6 +3377,7 @@ func (a *syncFetchSlotApplier) RequestInventory(_ syncdl.FetchSlotPlan) {
 	}
 	a.peerState.chainRequested = true
 	a.peerState.chainRequestHead = head
+	a.peerState.chainRequestAt = time.Now()
 	a.service.armPeerFetchTimerLocked(a.peerState)
 }
 
@@ -4224,6 +4283,13 @@ func (ss *SyncService) writeSyncBodiesReadyProgress() syncdl.StagedBodyReadyProg
 	if head == nil {
 		return syncdl.StagedBodyReadyProgressRefresh{}
 	}
+	plan := syncdl.PlanStagedBodyReadyProgress(db, head.Number()+1, ss.targetHeadNum.Load())
+	if plan.Deleted && !plan.Failed() {
+		if _, hadRow, err := rawdb.ReadStageProgressRow(db, rawdb.StageSyncBodiesReady); err == nil && !hadRow {
+			plan.Deleted = false
+			return plan
+		}
+	}
 	refresh := syncdl.RefreshStagedBodyReadyProgress(db, head.Number()+1, ss.targetHeadNum.Load())
 	ss.logSyncBodiesReadyRefresh(refresh)
 	return refresh
@@ -4281,6 +4347,7 @@ func (ss *SyncService) deleteStaleSyncBodiesFrom(blockNum uint64, lastRestoredNu
 	}
 	ss.logSyncBodiesReadyRefresh(result.Ready)
 	if result.Prune.Deleted > 0 {
+		ss.startupPruned += result.Prune.Deleted
 		if result.Prune.RewoundProgress {
 			syncLog.Debug("Deleted stale sync staged block tail", "from", blockNum, "count", result.Prune.Deleted, "rewoundTo", result.Prune.RewindBlock)
 			return
@@ -4992,6 +5059,79 @@ func (ss *SyncService) tryFindSyncPeer(exclude *p2p.Peer) {
 	}
 }
 
+func (ss *SyncService) rejectDishonestSyncPeer(peer *p2p.Peer, sessionGen uint64, reason string, invTip, helloHead, maxAdvNum uint64) {
+	if ss == nil || peer == nil {
+		return
+	}
+	var (
+		out            []outboundSyncRequest
+		plan           syncdl.PeerFailoverPlan
+		shouldFinish   bool
+		remainingPeers int
+		recentHashes   []tcommon.Hash
+		removed        bool
+	)
+	ss.mu.Lock()
+	if ss.syncing && ss.sessionGen == sessionGen {
+		if ps := ss.peers[peer.ID()]; ps != nil {
+			removed = true
+			for h := range ps.pendingIDs {
+				recentHashes = append(recentHashes, h)
+			}
+			ss.removePeerStateLocked(peer.ID(), true)
+			remainingPeers = len(ss.peers)
+			if remainingPeers > 0 {
+				out = ss.fillFetchSlotsLocked(time.Now())
+			}
+			progress := ss.sessionProgressLocked()
+			plan = syncdl.PlanPeerFailover(syncdl.PeerFailoverInput{
+				OutboundRequests: len(out),
+				Progress:         progress,
+			})
+			failoverApplier := syncPeerFailoverApplier{service: ss, exclude: peer, out: out}
+			syncdl.ApplyPeerFailoverLockedPlan(plan, failoverApplier)
+			if !plan.Reset && len(out) == 0 && progress.ShouldFinish() {
+				shouldFinish = true
+			}
+		}
+	}
+	ss.mu.Unlock()
+
+	peer.RecordDisconnectCause("dishonest sync inventory: " + reason)
+	quarantined := false
+	if ss.handler != nil {
+		if len(recentHashes) > 0 {
+			ss.handler.recordRecentSyncBlocks(peer, recentHashes)
+		}
+		from := ss.handler.peerAdvertisedEndpoint(peer)
+		if !ss.stopping.Load() {
+			quarantined = ss.handler.quarantineSyncPeer(peer, from)
+		}
+		ss.handler.disconnectPeer(peer, corepb.ReasonCode_SYNC_FAIL)
+	} else {
+		go peer.Close()
+	}
+
+	syncLog.Warn("Disconnecting dishonest sync peer",
+		"peer", peer.ID(),
+		"reason", reason,
+		"inventoryTip", invTip,
+		"helloHead", helloHead,
+		"recentAdvHead", maxAdvNum,
+		"quarantined", quarantined,
+		"remainingPeers", remainingPeers)
+
+	if !removed {
+		return
+	}
+	failoverApplier := syncPeerFailoverApplier{service: ss, exclude: peer, out: out}
+	syncdl.ApplyPeerFailoverDispatchPlan(plan, failoverApplier)
+	syncdl.ApplyPeerFailoverAfterDispatchPlan(plan, failoverApplier)
+	if shouldFinish {
+		ss.finishSync()
+	}
+}
+
 func (ss *SyncService) finishSync() {
 	ss.finishSyncInternal(true)
 }
@@ -5004,16 +5144,18 @@ func (ss *SyncService) finishSyncInternal(waitDrain bool) {
 	if waitDrain {
 		ss.waitForDrain()
 	}
-	// Drain a final sub-batch suffix before changing over to ordinary gossip
-	// import. Inline stage progress refuses to jump a deferred gap.
-	ss.derivedWG.Wait()
-	ss.advanceStateHistoryIndexStageWithMinimum(1, false)
-	ss.advanceTransactionLookupStage()
 	totalBlocks := ss.stats.TotalBlocks()
 	totalTxs := ss.stats.TotalTransactions()
 	totalStart := ss.stats.TotalStart()
 	if totalStart.IsZero() {
 		totalStart = time.Now()
+	}
+	// Drain any prior async derived-stage worker before returning to gossip.
+	// When this session imported zero blocks, skip redundant derived-stage passes.
+	ss.derivedWG.Wait()
+	if totalBlocks > 0 {
+		ss.advanceStateHistoryIndexStageWithMinimum(1, false)
+		ss.advanceTransactionLookupStage()
 	}
 	type peerRecent struct {
 		peer   *p2p.Peer
@@ -5023,6 +5165,8 @@ func (ss *SyncService) finishSyncInternal(waitDrain bool) {
 	ss.mu.Lock()
 	sessionGen := ss.sessionGen
 	fromHead := ss.sessionStartHead
+	sessionReason := ss.sessionReason
+	sessionPeers := len(ss.peers)
 	for _, ps := range ss.peers {
 		if ps.peer != nil && len(ps.pendingIDs) > 0 {
 			hashes := make([]tcommon.Hash, 0, len(ps.pendingIDs))
@@ -5032,6 +5176,7 @@ func (ss *SyncService) finishSyncInternal(waitDrain bool) {
 			toRecord = append(toRecord, peerRecent{peer: ps.peer, hashes: hashes})
 		}
 	}
+	ss.sessionReason = ""
 	ss.doReset()
 	ss.mu.Unlock()
 	if ss.handler != nil {
@@ -5048,6 +5193,12 @@ func (ss *SyncService) finishSyncInternal(waitDrain bool) {
 		"head", ss.chain.CurrentBlock().Number(),
 		"totalBlocks", totalBlocks,
 		"totalTxs", totalTxs,
+	}
+	if sessionReason != "" {
+		ctx = append(ctx, "reason", sessionReason)
+	}
+	if sessionPeers > 0 {
+		ctx = append(ctx, "peers", sessionPeers)
 	}
 	if totalElapsed > 0 && totalBlocks > 0 {
 		rate := float64(totalBlocks) * float64(time.Second) / float64(totalElapsed)

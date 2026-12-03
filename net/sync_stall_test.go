@@ -715,3 +715,235 @@ func TestChainInventoryBelowSolidShortCircuitsCanonicalLookup(t *testing.T) {
 		t.Fatalf("unexpected fetch/remaining state for finalized blocks: %+v", st)
 	}
 }
+
+func TestDishonestChainInventoryBelowHelloHeadDisconnectsQuarantinesAndFailsOver(t *testing.T) {
+	bc := makeTestChain(t)
+	for i := int64(1); i <= 6; i++ {
+		if err := bc.InsertBlockWithoutVerify(stubBlock(i, bc.CurrentBlock().Hash())); err != nil {
+			t.Fatalf("insert block %d: %v", i, err)
+		}
+	}
+	h := NewTronHandler(bc, nil, nil)
+	srv := p2p.NewServer(p2p.ServerConfig{MaxPeers: 5}, h)
+	h.SetServer(srv)
+	ss := NewSyncService(bc, h)
+	h.SetSyncService(ss)
+	defer ss.Stop()
+	defer h.Stop()
+
+	c1, c2 := gnet.Pipe()
+	defer c2.Close()
+	badPeer := p2p.NewPeer(c1, "198.51.100.71:18888", false, h)
+	badPeer.Start()
+	defer badPeer.Stop()
+
+	c3, c4 := gnet.Pipe()
+	defer c4.Close()
+	goodPeer := p2p.NewPeer(c3, "198.51.100.72:18888", false, h)
+	goodPeer.Start()
+	defer goodPeer.Stop()
+
+	h.mu.Lock()
+	h.peers[badPeer.ID()] = &peerState{
+		peer:         badPeer,
+		connState:    peerStateHandshaked,
+		rl:           p2p.NewRateLimiter(),
+		headNum:      20,
+		helloHeadNum: 20,
+	}
+	h.peers[goodPeer.ID()] = &peerState{
+		peer:         goodPeer,
+		connState:    peerStateHandshaked,
+		rl:           p2p.NewRateLimiter(),
+		headNum:      20,
+		helloHeadNum: 20,
+	}
+	h.mu.Unlock()
+
+	ss.StartSyncWithReason(badPeer, "hello")
+
+	// Drain initial SYNC_BLOCK_CHAIN sent to badPeer (and joined goodPeer).
+	code, _, ok := readAppFrameFromPipe(t, c2)
+	if !ok || code != p2p.MsgSyncBlockChain {
+		t.Fatalf("badPeer initial code=%#x ok=%v, want MsgSyncBlockChain", code, ok)
+	}
+	codeGood, _, okGood := readAppFrameFromPipe(t, c4)
+	if !okGood || codeGood != p2p.MsgSyncBlockChain {
+		t.Fatalf("goodPeer joined code=%#x ok=%v, want MsgSyncBlockChain", codeGood, okGood)
+	}
+
+	// badPeer lies: replies with 1-ID [6], remain=0 despite helloHead=20.
+	headID, _ := bc.BlockIDByNumber(6)
+	lyingInv, err := proto.Marshal(&corepb.ChainInventory{
+		Ids:       []*corepb.ChainInventory_BlockId{{Hash: headID.Hash[:], Number: 6}},
+		RemainNum: 0,
+	})
+	if err != nil {
+		t.Fatalf("marshal lying ChainInventory: %v", err)
+	}
+	ss.HandleChainInventory(badPeer, lyingInv)
+
+	// badPeer must be disconnected with SYNC_FAIL and quarantined.
+	discCode, discPayload, okDisc := readAppFrameFromPipe(t, c2)
+	if !okDisc || discCode != p2p.MsgDisconnect {
+		t.Fatalf("expected MsgDisconnect to dishonest peer, ok=%v code=%#x", okDisc, discCode)
+	}
+	var dm corepb.DisconnectMessage
+	if err := proto.Unmarshal(discPayload, &dm); err != nil || dm.Reason != corepb.ReasonCode_SYNC_FAIL {
+		t.Fatalf("disconnect reason = %v err=%v, want SYNC_FAIL", dm.Reason, err)
+	}
+	if err := srv.AddPeer(badPeer.ID()); err == nil || !strings.Contains(err.Error(), "quarantined") {
+		t.Fatalf("expected dishonest peer to be quarantined, got err=%v", err)
+	}
+	// Session remains active on goodPeer instead of completing with 0 blocks.
+	if !ss.IsSyncing() {
+		t.Fatal("expected sync session to stay active on surviving honest peer")
+	}
+}
+
+func TestDishonestChainInventoryBelowAdvBlockDisconnectsAndFinishesWhenRemainingDone(t *testing.T) {
+	bc := makeTestChain(t)
+	for i := int64(1); i <= 6; i++ {
+		if err := bc.InsertBlockWithoutVerify(stubBlock(i, bc.CurrentBlock().Hash())); err != nil {
+			t.Fatalf("insert block %d: %v", i, err)
+		}
+	}
+	h := NewTronHandler(bc, nil, nil)
+	srv := p2p.NewServer(p2p.ServerConfig{MaxPeers: 5}, h)
+	h.SetServer(srv)
+	ss := NewSyncService(bc, h)
+	h.SetSyncService(ss)
+	defer ss.Stop()
+	defer h.Stop()
+
+	c1, c2 := gnet.Pipe()
+	defer c2.Close()
+	badPeer := p2p.NewPeer(c1, "198.51.100.73:18888", false, h)
+	badPeer.Start()
+	defer badPeer.Stop()
+
+	c3, c4 := gnet.Pipe()
+	defer c4.Close()
+	donePeer := p2p.NewPeer(c3, "198.51.100.74:18888", false, h)
+	donePeer.Start()
+	defer donePeer.Stop()
+
+	badPS := &peerState{
+		peer:             badPeer,
+		connState:        peerStateHandshaked,
+		rl:               p2p.NewRateLimiter(),
+		headNum:          10,
+		helloHeadNum:     6, // matched head at connect time, later delivered #10 via adv
+		deliveredHeadNum: 10,
+	}
+	badPS.recordAdvBlockHeight(10, time.Now())
+	donePS := &peerState{
+		peer:         donePeer,
+		connState:    peerStateHandshaked,
+		rl:           p2p.NewRateLimiter(),
+		headNum:      6,
+		helloHeadNum: 6,
+	}
+	h.mu.Lock()
+	h.peers[badPeer.ID()] = badPS
+	h.peers[donePeer.ID()] = donePS
+	h.mu.Unlock()
+
+	ss.StartSyncWithReason(badPeer, "unlinked-block")
+	code, _, ok := readAppFrameFromPipe(t, c2)
+	if !ok || code != p2p.MsgSyncBlockChain {
+		t.Fatalf("expected initial MsgSyncBlockChain, ok=%v code=%#x", ok, code)
+	}
+	// Manually attach a second peer that already completed (done=true) to verify
+	// rejecting badPeer cleanly finishes the session instead of wedging syncing=true.
+	ss.mu.Lock()
+	psDone, _ := ss.addPeerStateLocked(donePeer)
+	psDone.done = true
+	ss.mu.Unlock()
+
+	headID, _ := bc.BlockIDByNumber(6)
+	lyingInv, _ := proto.Marshal(&corepb.ChainInventory{
+		Ids:       []*corepb.ChainInventory_BlockId{{Hash: headID.Hash[:], Number: 6}},
+		RemainNum: 0,
+	})
+	ss.HandleChainInventory(badPeer, lyingInv)
+
+	discCode, discPayload, okDisc := readAppFrameFromPipe(t, c2)
+	if !okDisc || discCode != p2p.MsgDisconnect {
+		t.Fatalf("expected MsgDisconnect to dishonest adv peer, ok=%v code=%#x", okDisc, discCode)
+	}
+	var dm corepb.DisconnectMessage
+	if err := proto.Unmarshal(discPayload, &dm); err != nil || dm.Reason != corepb.ReasonCode_SYNC_FAIL {
+		t.Fatalf("disconnect reason = %v err=%v, want SYNC_FAIL", dm.Reason, err)
+	}
+	if err := srv.AddPeer(badPeer.ID()); err == nil || !strings.Contains(err.Error(), "quarantined") {
+		t.Fatalf("expected dishonest adv peer to be quarantined, got err=%v", err)
+	}
+	if ss.IsSyncing() {
+		t.Fatal("expected sync session to finish cleanly when only remaining peer is already done")
+	}
+}
+
+func TestConnectionScopedRemoteSyncFetchedPreventsDuplicateAcrossSessions(t *testing.T) {
+	bc := makeTestChain(t)
+	for i := int64(1); i <= 6; i++ {
+		if err := bc.InsertBlockWithoutVerify(stubBlock(i, bc.CurrentBlock().Hash())); err != nil {
+			t.Fatalf("insert block %d: %v", i, err)
+		}
+	}
+	h := NewTronHandler(bc, nil, nil)
+	ss := NewSyncService(bc, h)
+	h.SetSyncService(ss)
+	defer ss.Stop()
+	defer h.Stop()
+
+	c1, c2 := gnet.Pipe()
+	defer c2.Close()
+	peer := p2p.NewPeer(c1, "198.51.100.75:18888", false, h)
+	peer.Start()
+	defer peer.Stop()
+
+	h.mu.Lock()
+	h.peers[peer.ID()] = &peerState{
+		peer:      peer,
+		connState: peerStateHandshaked,
+		rl:        p2p.NewRateLimiter(),
+		headNum:   8,
+	}
+	h.mu.Unlock()
+
+	headID, _ := bc.BlockIDByNumber(6)
+	blk7 := stubBlock(7, headID.Hash)
+	blk8 := stubBlock(8, blk7.Hash())
+	invPayload, _ := proto.Marshal(&corepb.ChainInventory{
+		Ids: []*corepb.ChainInventory_BlockId{
+			{Hash: headID.Hash[:], Number: 6},
+			{Hash: blk7.Hash().Bytes(), Number: 7},
+			{Hash: blk8.Hash().Bytes(), Number: 8},
+		},
+		RemainNum: 0,
+	})
+
+	// Simulate prior session already having sync-fetched block #7 from this peer.
+	h.recordRemoteSyncFetched(peer, []types.BlockID{{Hash: blk7.Hash(), Num: 7}})
+
+	ss.StartSyncWithReason(peer, "unlinked-block")
+	code1, _, ok1 := readAppFrameFromPipe(t, c2)
+	if !ok1 || code1 != p2p.MsgSyncBlockChain {
+		t.Fatalf("expected MsgSyncBlockChain, ok=%v code=%#x", ok1, code1)
+	}
+
+	ss.HandleChainInventory(peer, invPayload)
+
+	code2, fetchPayload, ok2 := readAppFrameFromPipe(t, c2)
+	if !ok2 || code2 != p2p.MsgFetchInvData {
+		t.Fatalf("expected MsgFetchInvData for unrequested #8, ok=%v code=%#x", ok2, code2)
+	}
+	var fetch corepb.Inventory
+	if err := proto.Unmarshal(fetchPayload, &fetch); err != nil {
+		t.Fatalf("unmarshal fetch: %v", err)
+	}
+	if len(fetch.Ids) != 1 || tcommon.BytesToHash(fetch.Ids[0]) != blk8.Hash() {
+		t.Fatalf("expected only block #8 in fetch batch (skipping already-fetched #7), got %d ids", len(fetch.Ids))
+	}
+}

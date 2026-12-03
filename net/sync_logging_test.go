@@ -976,3 +976,53 @@ func TestStartSyncWithReasonAndFinishSyncLogsContext(t *testing.T) {
 		}
 	}
 }
+
+func TestInitSessionLockedCleanStartupSuppressesInfoSummary(t *testing.T) {
+	var buf bytes.Buffer
+	prev := gtronlog.Root()
+	defer gtronlog.SetDefault(prev)
+	gtronlog.SetDefault(gtronlog.NewLogger(gtronlog.LogfmtHandlerWithLevel(&buf, gtronlog.LevelInfo)))
+
+	bc := makeTestChain(t)
+	for i := int64(1); i <= 3; i++ {
+		blk := stubBlock(i, bc.CurrentBlock().Hash())
+		if err := bc.InsertBlockWithoutVerify(blk); err != nil {
+			t.Fatalf("insert block %d: %v", i, err)
+		}
+	}
+	b1 := bc.GetBlockByNumber(1)
+	if b1 == nil {
+		t.Fatal("missing block 1")
+	}
+	// Seed canonical pipeline stage progress at block 1 while canonical head has
+	// advanced to block 3 via gossip (matching mainnet live-tip state where no
+	// staged bodies and no StageSyncBodiesReady row exist).
+	for _, stage := range syncdl.SyncPipelineProgressStages() {
+		if err := rawdb.WriteStageProgressWithHash(bc.DB(), stage, b1.Number(), b1.Hash()); err != nil {
+			t.Fatalf("write stage %s: %v", stage, err)
+		}
+	}
+
+	h := NewTronHandler(bc, nil, nil)
+	ss := NewSyncService(bc, h)
+	h.SetSyncService(ss)
+	defer h.Stop()
+
+	// Session 1 still emits the startup summary at Info for initial observability.
+	ss.mu.Lock()
+	ss.initSessionLocked(time.Now())
+	ss.mu.Unlock()
+	if !strings.Contains(buf.String(), `msg="Sync startup repair summary"`) {
+		t.Fatalf("expected session 1 startup summary at Info, got:\n%s", buf.String())
+	}
+
+	// Subsequent clean sessions with no staged bodies and no StageSyncBodiesReady
+	// row must suppress "Sync startup repair summary" at Info level.
+	buf.Reset()
+	ss.mu.Lock()
+	ss.initSessionLocked(time.Now())
+	ss.mu.Unlock()
+	if strings.Contains(buf.String(), `msg="Sync startup repair summary"`) {
+		t.Fatalf("expected clean subsequent initSessionLocked to suppress startup repair summary at Info, got:\n%s", buf.String())
+	}
+}
