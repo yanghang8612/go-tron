@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+	"time"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
@@ -177,5 +178,124 @@ func TestTxPool_PoolFull(t *testing.T) {
 	pending, capacity, rej := pool.Stats()
 	if pending != 1 || capacity != 2 || rej != 2 {
 		t.Fatalf("Stats = (%d, %d, %d), want (1, 2, 2)", pending, capacity, rej)
+	}
+}
+
+func makeTxWithExpiration(from byte, amount, expirationMs int64) *types.Transaction {
+	tx := makeTx(from, amount)
+	tx.Proto().RawData.Expiration = expirationMs
+	return types.NewTransactionFromPB(tx.Proto())
+}
+
+func TestTxPool_OnBlockRemovesMinedRecordsRecentAndEvictsExpired(t *testing.T) {
+	now := time.Unix(1_796_300_000, 0)
+	pool := New()
+	pool.nowFunc = func() time.Time { return now }
+
+	blockTimeMs := now.UnixMilli()
+	txTimedOut := makeTxWithExpiration(1, 100, blockTimeMs+600_000)
+	if err := pool.Add(txTimedOut); err != nil {
+		t.Fatalf("add txTimedOut: %v", err)
+	}
+
+	// Advance clock past pendingTimeout (60s) before adding newer txs.
+	now = now.Add(65 * time.Second)
+	blockTimeMs = now.UnixMilli()
+
+	txMined := makeTxWithExpiration(2, 200, blockTimeMs+60_000)
+	txExpired := makeTxWithExpiration(3, 300, blockTimeMs-1_000)
+	txFresh := makeTxWithExpiration(4, 400, blockTimeMs+60_000)
+	for _, tx := range []*types.Transaction{txMined, txExpired, txFresh} {
+		if err := pool.Add(tx); err != nil {
+			t.Fatalf("add tx: %v", err)
+		}
+	}
+
+	block := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:    100,
+				Timestamp: blockTimeMs,
+			},
+		},
+		Transactions: []*corepb.Transaction{txMined.Proto()},
+	})
+	pool.OnBlock(block)
+
+	if pool.Count() != 1 {
+		t.Fatalf("pool.Count() after OnBlock = %d, want 1", pool.Count())
+	}
+	if pool.Get(txFresh.Hash()) == nil {
+		t.Fatal("expected txFresh to remain pending")
+	}
+	if pool.Get(txMined.Hash()) != nil {
+		t.Fatal("expected txMined to be removed from pending")
+	}
+	if !pool.IsKnown(txMined.Hash()) {
+		t.Fatal("expected txMined to stay known via recent-mined cache")
+	}
+	if err := pool.Add(txMined); err != ErrAlreadyKnown {
+		t.Fatalf("late re-add of mined tx: got %v, want ErrAlreadyKnown", err)
+	}
+	if pool.Get(txExpired.Hash()) != nil || pool.Get(txTimedOut.Hash()) != nil {
+		t.Fatal("expected expired and timed-out txs to be evicted")
+	}
+}
+
+func TestTxPool_OnDemandEvictionRecoversFromFull(t *testing.T) {
+	var buf bytes.Buffer
+	prev := gtronlog.Root()
+	defer gtronlog.SetDefault(prev)
+	gtronlog.SetDefault(gtronlog.NewLogger(gtronlog.LogfmtHandlerWithLevel(&buf, gtronlog.LevelInfo)))
+
+	now := time.Unix(1_796_300_000, 0)
+	pool := New()
+	pool.maxSize = 2
+	pool.nowFunc = func() time.Time { return now }
+
+	if err := pool.Add(makeTx(1, 100)); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Add(makeTx(2, 200)); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Add(makeTx(3, 300)); err != ErrPoolFull {
+		t.Fatalf("expected ErrPoolFull, got %v", err)
+	}
+
+	// Advance past pendingTimeout without any blocks arriving: on-demand sweep
+	// in Add must evict stale entries, admit the new tx, and log recovery.
+	now = now.Add(defaultPendingTimeout + 2*time.Second)
+	txNew := makeTx(4, 400)
+	if err := pool.Add(txNew); err != nil {
+		t.Fatalf("expected Add after timeout to recover, got %v", err)
+	}
+	if pool.Count() != 1 || pool.Get(txNew.Hash()) == nil {
+		t.Fatalf("unexpected pool state after recovery: count=%d", pool.Count())
+	}
+	if !strings.Contains(buf.String(), `msg="TxPool recovered"`) {
+		t.Fatalf("expected TxPool recovered log, got:\n%s", buf.String())
+	}
+}
+
+func TestTxPool_OnBlockHistoricalFastPathSkipsRecentMined(t *testing.T) {
+	now := time.Unix(1_796_300_000, 0)
+	pool := New()
+	pool.nowFunc = func() time.Time { return now }
+
+	tx := makeTx(1, 100)
+	oldBlock := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:    1000,
+				Timestamp: now.Add(-24 * time.Hour).UnixMilli(),
+			},
+		},
+		Transactions: []*corepb.Transaction{tx.Proto()},
+	})
+	pool.OnBlock(oldBlock)
+
+	if pool.IsKnown(tx.Hash()) {
+		t.Fatal("historical block with empty pool should fast-path without recording recentMined")
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -296,5 +297,60 @@ func TestBlockChain_MaintenanceAndForkActivationLogging(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in fork activation log:\n%s", want, out)
 		}
+	}
+}
+
+func TestInsertBlockTimedExcludesChainLockWait(t *testing.T) {
+	diskdb := ethrawdb.NewMemoryDatabase()
+	sdb := state.NewDatabase(diskdb)
+	witnessAddr := testCoreAddr(10)
+	genesis := &params.Genesis{
+		Config:    params.MainnetChainConfig,
+		Timestamp: 0,
+		Accounts: []params.GenesisAccount{
+			{Address: witnessAddr, Balance: 1_000_000},
+		},
+		Witnesses: []params.GenesisWitness{
+			{Address: witnessAddr, VoteCount: 1000, URL: "http://w1"},
+		},
+		DynamicProperties: map[string]int64{
+			"next_maintenance_time": 9_000_000_000,
+		},
+	}
+	if _, _, err := SetupGenesisBlock(diskdb, genesis); err != nil {
+		t.Fatal(err)
+	}
+	bc, err := NewBlockChain(diskdb, sdb, params.MainnetChainConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := buildTestBlock(bc, witnessAddr, 3000)
+
+	// Hold chainmu to simulate another goroutine executing a slow block while
+	// InsertBlockTimed waits on the lock.
+	const holdDur = 80 * time.Millisecond
+	bc.chainmu.Lock()
+	done := make(chan struct{})
+	var execElapsed time.Duration
+	var totalElapsed time.Duration
+	var insertErr error
+	go func() {
+		defer close(done)
+		start := time.Now()
+		execElapsed, insertErr = bc.InsertBlockTimed(block)
+		totalElapsed = time.Since(start)
+	}()
+	time.Sleep(holdDur)
+	bc.chainmu.Unlock()
+	<-done
+
+	if insertErr != nil {
+		t.Fatalf("InsertBlockTimed: %v", insertErr)
+	}
+	if totalElapsed < holdDur/2 {
+		t.Fatalf("totalElapsed = %v, expected wait on chainmu (~%v)", totalElapsed, holdDur)
+	}
+	if execElapsed >= holdDur/2 {
+		t.Fatalf("execElapsed = %v included chainmu wait (totalElapsed=%v, holdDur=%v)", execElapsed, totalElapsed, holdDur)
 	}
 }

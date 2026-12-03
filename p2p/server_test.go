@@ -1440,3 +1440,81 @@ func TestServerPerIPHandshakeCapIPv6Slash64AndQuarantineExemptsActive(t *testing
 		t.Fatal("QuarantineSyncPeer must not quarantine an ActiveNode")
 	}
 }
+
+func TestServerMaxOutboundPeersReservesInboundSlots(t *testing.T) {
+	// Two discovery peers + one explicit seed + one inbound peer.
+	p1 := NewServer(ServerConfig{ListenAddr: "127.0.0.1:0", NetworkID: 1, ExternalIP: "127.0.0.1"}, &testHandler{})
+	p2 := NewServer(ServerConfig{ListenAddr: "127.0.0.1:0", NetworkID: 1, ExternalIP: "127.0.0.1"}, &testHandler{})
+	p3 := NewServer(ServerConfig{ListenAddr: "127.0.0.1:0", NetworkID: 1, ExternalIP: "127.0.0.1"}, &testHandler{})
+	inPeer := NewServer(ServerConfig{ListenAddr: "127.0.0.1:0", NetworkID: 1, ExternalIP: "127.0.0.1"}, &testHandler{})
+	for _, s := range []*Server{p1, p2, p3, inPeer} {
+		if err := s.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer s.Stop()
+	}
+
+	// MaxPeers=4, MaxOutboundPeers=2: automatic dials stop at 2 outbound peers,
+	// leaving 2 slots open for inbound peers. Explicit SeedNodes are exempt.
+	srv := NewServer(ServerConfig{
+		ListenAddr:               "127.0.0.1:0",
+		MaxPeers:                 4,
+		MaxOutboundPeers:         2,
+		MaxConnectionsWithSameIP: 10,
+		NetworkID:                1,
+		ExternalIP:               "127.0.0.1",
+		BootstrapNodes:           []string{p1.ListenAddr(), p2.ListenAddr(), p3.ListenAddr()},
+	}, &testHandler{})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	srv.maintainPeers()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && srv.PeerCount() < 2 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if got := srv.PeerCount(); got != 2 {
+		t.Fatalf("PeerCount after maintainPeers = %d, want 2 (MaxOutboundPeers cap)", got)
+	}
+
+	// Further discovery dial must be rejected by MaxOutboundPeers cap.
+	srv.AddDiscoveredPeer(p3.ListenAddr())
+	time.Sleep(50 * time.Millisecond)
+	if got := srv.PeerCount(); got != 2 {
+		t.Fatalf("PeerCount after AddDiscoveredPeer = %d, want 2 (reserved for inbound)", got)
+	}
+
+	// Inbound peer connects into the reserved inbound slot cleanly.
+	if err := inPeer.AddPeer(srv.ListenAddr()); err != nil {
+		t.Fatalf("inbound peer rejected despite reserved inbound slots: %v", err)
+	}
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && srv.PeerCount() < 3 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := srv.PeerCount(); got != 3 {
+		t.Fatalf("PeerCount after inbound connect = %d, want 3", got)
+	}
+	var inbound, outbound int
+	for _, p := range srv.Peers() {
+		if p.Inbound() {
+			inbound++
+		} else {
+			outbound++
+		}
+	}
+	if inbound != 1 || outbound != 2 {
+		t.Fatalf("peers = inbound:%d outbound:%d, want inbound:1 outbound:2", inbound, outbound)
+	}
+
+	// Explicit manual AddPeer remains allowed up to MaxPeers.
+	if err := srv.AddPeer(p3.ListenAddr()); err != nil {
+		t.Fatalf("explicit AddPeer failed despite open MaxPeers slot: %v", err)
+	}
+	if got := srv.PeerCount(); got != 4 {
+		t.Fatalf("PeerCount after explicit AddPeer = %d, want 4", got)
+	}
+}

@@ -1024,3 +1024,60 @@ func TestInitSessionLockedCleanStartupSuppressesInfoSummary(t *testing.T) {
 		t.Fatalf("expected clean subsequent initSessionLocked to suppress startup repair summary at Info, got:\n%s", buf.String())
 	}
 }
+
+func TestDishonestSyncPeerDisconnectSummaryThrottlesInfoAndEscalatesWarn(t *testing.T) {
+	var buf bytes.Buffer
+	prev := gtronlog.Root()
+	defer gtronlog.SetDefault(prev)
+	gtronlog.SetDefault(gtronlog.NewLogger(gtronlog.LogfmtHandlerWithLevel(&buf, gtronlog.LevelInfo)))
+
+	bc := makeTestChain(t)
+	ss := NewSyncService(bc, nil)
+	defer ss.Stop()
+
+	c1, c2 := gnet.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	p1 := p2p.NewPeer(c1, "198.51.100.81:18888", false, nil)
+
+	d1, d2 := gnet.Pipe()
+	defer d1.Close()
+	defer d2.Close()
+	p2 := p2p.NewPeer(d1, "198.51.100.82:18888", false, nil)
+
+	e1, e2 := gnet.Pipe()
+	defer e1.Close()
+	defer e2.Close()
+	p3 := p2p.NewPeer(e1, "198.51.100.83:18888", false, nil)
+
+	// Burst with remainingPeers > 0: only 1 INFO summary emitted, no WARN storm.
+	ss.reportDishonestSyncPeerDisconnect(p1, "inventory tip #10 (remain=0) below hello head #20", 10, 20, 0, true, 5)
+	ss.reportDishonestSyncPeerDisconnect(p2, "inventory tip #10 (remain=0) below hello head #20", 10, 20, 0, true, 4)
+
+	out := buf.String()
+	if got := strings.Count(out, `msg="Dishonest sync peers disconnected"`); got != 1 {
+		t.Fatalf("dishonest disconnect summary count = %d, want 1:\n%s", got, out)
+	}
+	if strings.Contains(out, "lvl=warn") {
+		t.Fatalf("unexpected WARN when remainingPeers > 0:\n%s", out)
+	}
+	for _, want := range []string{"lvl=info", "disconnectedSinceLastReport=1", "samplePeer=198.51.100.81:18888", "quarantined=true", "remainingPeers=5"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in throttled INFO summary:\n%s", want, out)
+		}
+	}
+
+	// Exhausting remainingPeers == 0 immediately escalates to WARN even inside the throttle window
+	// and flushes the suppressed count (p2 + p3 = 2).
+	buf.Reset()
+	ss.reportDishonestSyncPeerDisconnect(p3, "inventory tip #10 (remain=0) below hello head #20", 10, 20, 0, true, 0)
+	out = buf.String()
+	if got := strings.Count(out, `msg="Dishonest sync peers disconnected"`); got != 1 {
+		t.Fatalf("exhausted dishonest disconnect WARN count = %d, want 1:\n%s", got, out)
+	}
+	for _, want := range []string{"lvl=warn", "disconnectedSinceLastReport=2", "samplePeer=198.51.100.83:18888", "remainingPeers=0"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in escalated WARN summary:\n%s", want, out)
+		}
+	}
+}

@@ -201,6 +201,11 @@ var (
 		Usage: "Minimum outbound peer slots reserved out of maxpeers (-1 = auto 3 when maxpeers>=8)",
 		Value: -1,
 	}
+	p2pMaxOutboundFlag = &cli.IntFlag{
+		Name:  "p2p.max-outbound",
+		Usage: "Maximum automatic outbound peers out of maxpeers (-1 = auto 2/3 when maxpeers>=6, 0 = unlimited)",
+		Value: -1,
+	}
 	p2pInboundBanFlag = &cli.DurationFlag{
 		Name:  "p2p.inbound-ban",
 		Usage: "Cooldown applied to disconnected non-trust inbound IPs (-1s = auto 60s outside --dev)",
@@ -551,6 +556,7 @@ var app = &cli.App{
 		p2pPassiveFlag,
 		p2pTrustIPFlag,
 		p2pMinActiveFlag,
+		p2pMaxOutboundFlag,
 		p2pInboundBanFlag,
 		p2pRandomEvictFlag,
 		p2pNodeDetectFlag,
@@ -1295,6 +1301,7 @@ func gtron(ctx *cli.Context) error {
 		PassiveNodes:         cfg.PassiveNodes,
 		TrustIPs:             cfg.TrustIPs,
 		MinActiveConnections: cfg.MinActiveConnections,
+		MaxOutboundPeers:     cfg.MaxOutboundPeers,
 		InboundBanDuration:   cfg.InboundBanDuration,
 		DisconnectionPolicy:  cfg.DisconnectionPolicy,
 		NodeDetectEnable:     cfg.NodeDetectEnable,

@@ -29,6 +29,7 @@ type Config struct {
 	TrustIPs             []string      // trusted IPs bypassing ban, per-IP limits, and outbound reserve
 	MaxPeers             int           // max simultaneous peers, default 30
 	MinActiveConnections int           // reserved outbound slots (0 = no reservation)
+	MaxOutboundPeers     int           // max automatic outbound peers out of MaxPeers (0 = unlimited up to MaxPeers)
 	InboundBanDuration   time.Duration // cooldown for disconnected non-trust inbound IPs
 	DisconnectionPolicy  bool          // periodically evict random non-trust inbound peer at capacity
 	NodeDetectEnable     bool          // enables background 0xFC STATUS detector

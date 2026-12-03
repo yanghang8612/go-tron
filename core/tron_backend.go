@@ -122,6 +122,9 @@ func (b *TronBackend) fastSolidifiedBlockNum(headNum uint64) uint64 {
 func NewTronBackend(chain *BlockChain, pool *txpool.TxPool) *TronBackend {
 	b := &TronBackend{chain: chain, pool: pool}
 	chain.AddBlockHook(b.notifyBlockSubs)
+	if pool != nil {
+		chain.AddBlockHook(pool.OnBlock)
+	}
 	chain.prepareFilterReorg = b.prepareFilterReorg
 	return b
 }
