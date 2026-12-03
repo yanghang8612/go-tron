@@ -231,14 +231,17 @@ func TestColdSnapshotPublishedLogReportsOperationalProgress(t *testing.T) {
 
 	out := buf.String()
 	for _, field := range []string{
-		`msg="History cold snapshot published"`,
-		"txs=100", "blocks=10", "totalBytes=3000", "historyElapsed=2s",
-		"eventLogElapsed=1s", "publishElapsed=100ms", "publishedBlock=19",
-		"eligibleCutoffBlock=419", "backlogBlocks=400", "accelerated=true",
-		"blocksPerSec=", "txsPerSec=", "netCatchupBlocksPerSec=", "eta=",
+		`msg="Published cold history"`,
+		"from=10", "to=19", "blocks=10", "txs=100", "size=3000",
+		"backlog=400", "blk/s=", "catchup=", "eta=", "elapsed=",
 	} {
 		if !strings.Contains(out, field) {
 			t.Errorf("missing published log field %q:\n%s", field, out)
+		}
+	}
+	for _, leaked := range []string{"historyEventParallel=", "sharedReadWorkers=", "retiredMetadataDeferred="} {
+		if strings.Contains(out, leaked) {
+			t.Errorf("debug field %q leaked into Info publish line:\n%s", leaked, out)
 		}
 	}
 }

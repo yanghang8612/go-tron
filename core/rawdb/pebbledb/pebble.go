@@ -63,6 +63,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -72,12 +73,13 @@ import (
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/bloom"
 	"github.com/cockroachdb/pebble/vfs"
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethdb"
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/metrics"
+	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/core/pointread"
 )
+
+var pebbleLog = gtronlog.NewModule("db/pebble")
 
 const (
 	// minCache is the minimum amount of memory in megabytes to allocate to pebble
@@ -325,7 +327,7 @@ type Database struct {
 	quitChan chan chan error // Quit channel to stop the metrics collection before closing the database
 	closed   bool            // keep track of whether we're Closed
 
-	log log.Logger // Contextual logger tracking the database path
+	log gtronlog.Module // Contextual module logger tracking the database name
 
 	activeComp    int           // Current number of active compactions
 	compStartTime time.Time     // The start time of the earliest currently-active compaction
@@ -333,11 +335,16 @@ type Database struct {
 	level0Comp    atomic.Uint32 // Total number of level-zero compactions
 	nonLevel0Comp atomic.Uint32 // Total number of non level-zero compactions
 
-	writeStalled        atomic.Bool  // Flag whether the write is stalled
-	writeDelayStartTime time.Time    // The start time of the latest write stall
-	writeDelayReason    string       // The reason of the latest write stall
-	writeDelayCount     atomic.Int64 // Total number of write stall counts
-	writeDelayTime      atomic.Int64 // Total time spent in write stalls
+	writeStalled               atomic.Bool  // Flag whether the write is stalled
+	writeDelayMu               sync.Mutex   // Protects writeDelay*, writeStallWarned, and pending recovery log fields
+	writeDelayStartTime        time.Time    // The start time of the latest write stall
+	writeDelayReason           string       // The reason of the latest write stall
+	writeStallWarned           bool         // Whether a stall warning was emitted for the current stall
+	writeStallRecoveredPending bool         // Deferred recovery log emitted by meter() outside Pebble DB.mu
+	writeStallRecoveredReason  string       // Reason captured at WriteStallEnd for deferred recovery log
+	writeStallRecoveredElapsed time.Duration
+	writeDelayCount            atomic.Int64 // Total number of write stall counts
+	writeDelayTime             atomic.Int64 // Total time spent in write stalls
 
 	writeOptions       *pebble.WriteOptions
 	boundedPointGet    bool
@@ -725,10 +732,7 @@ func (d *Database) onCompactionEnd(info pebble.CompactionInfo) {
 }
 
 func (d *Database) onWriteStallBegin(b pebble.WriteStallBeginInfo) {
-	d.writeDelayStartTime = time.Now()
-	d.writeDelayCount.Add(1)
-	d.writeStalled.Store(true)
-
+	now := time.Now()
 	// Take just the first word of the reason. These are two potential
 	// reasons for the write stall:
 	// - memtable count limit reached
@@ -737,21 +741,101 @@ func (d *Database) onWriteStallBegin(b pebble.WriteStallBeginInfo) {
 	if i := strings.IndexByte(reason, ' '); i != -1 {
 		reason = reason[:i]
 	}
+
+	d.writeDelayMu.Lock()
+	d.writeDelayStartTime = now
 	if reason == "L0" || reason == "memtable" {
 		d.writeDelayReason = reason
+	} else if reason != "" {
+		d.writeDelayReason = reason
+	} else {
+		d.writeDelayReason = "unknown"
+	}
+	d.writeDelayMu.Unlock()
+
+	d.writeDelayCount.Add(1)
+	d.writeStalled.Store(true)
+	if reason == "L0" || reason == "memtable" {
 		metrics.GetOrRegisterGauge(d.namespace+"stall/count/"+reason, nil).Inc(1)
 	}
 }
 
 func (d *Database) onWriteStallEnd() {
-	d.writeDelayTime.Add(int64(time.Since(d.writeDelayStartTime)))
-	d.writeStalled.Store(false)
-
-	if d.writeDelayReason != "" {
-		metrics.GetOrRegisterResettingTimer(d.namespace+"stall/time/"+d.writeDelayReason, nil).UpdateSince(d.writeDelayStartTime)
-		d.writeDelayReason = ""
-	}
+	d.writeDelayMu.Lock()
+	start := d.writeDelayStartTime
+	reason := d.writeDelayReason
 	d.writeDelayStartTime = time.Time{}
+	d.writeDelayReason = ""
+	var elapsed time.Duration
+	if !start.IsZero() {
+		elapsed = time.Since(start)
+	}
+	// Never log synchronously inside WriteStallEnd: Pebble invokes this callback
+	// while holding DB.mu and commitPipeline.mu, so sink I/O under disk saturation
+	// would extend the write stall for every writer. Queue the recovery record
+	// for the 3s meter goroutine instead.
+	if d.writeStallWarned {
+		d.writeStallWarned = false
+		if reason == "" {
+			reason = "unknown"
+		}
+		d.writeStallRecoveredPending = true
+		d.writeStallRecoveredReason = reason
+		d.writeStallRecoveredElapsed = elapsed
+	}
+	d.writeDelayMu.Unlock()
+
+	if !start.IsZero() {
+		d.writeDelayTime.Add(int64(elapsed))
+		if reason == "L0" || reason == "memtable" {
+			metrics.GetOrRegisterResettingTimer(d.namespace+"stall/time/"+reason, nil).Update(elapsed)
+		}
+	}
+	d.writeStalled.Store(false)
+}
+
+func (d *Database) emitWriteStallLogs(now time.Time, l0Sublevels int32, estimatedDebt uint64, lastReport *time.Time, sameDelayCount bool) {
+	// 1. Drain any pending recovery log captured when WriteStallEnd ran under DB.mu.
+	d.writeDelayMu.Lock()
+	recovered := d.writeStallRecoveredPending
+	recoveredReason := d.writeStallRecoveredReason
+	recoveredElapsed := d.writeStallRecoveredElapsed
+	d.writeStallRecoveredPending = false
+	d.writeStallRecoveredReason = ""
+	d.writeStallRecoveredElapsed = 0
+	d.writeDelayMu.Unlock()
+
+	if recovered {
+		d.log.Info("Write stall recovered",
+			"reason", recoveredReason,
+			"stalledFor", gtronlog.Duration(recoveredElapsed))
+	}
+
+	// 2. Emit active stall warning if writing is still stalled and start time is
+	// still live under writeDelayMu (preventing false "unknown" warnings when
+	// WriteStallEnd raced between writeStalled.Load and acquiring writeDelayMu).
+	if !d.writeStalled.Load() || !sameDelayCount || !now.After(lastReport.Add(degradationWarnInterval)) {
+		return
+	}
+	d.writeDelayMu.Lock()
+	stallStart := d.writeDelayStartTime
+	stallReason := d.writeDelayReason
+	if stallStart.IsZero() {
+		d.writeDelayMu.Unlock()
+		return
+	}
+	d.writeStallWarned = true
+	d.writeDelayMu.Unlock()
+
+	if stallReason == "" {
+		stallReason = "unknown"
+	}
+	d.log.Warn("Write stall active",
+		"reason", stallReason,
+		"l0", l0Sublevels,
+		"debt", gtronlog.Bytes(estimatedDebt),
+		"stalledFor", gtronlog.Duration(now.Sub(stallStart)))
+	*lastReport = now
 }
 
 // panicLogger is just a noop logger to disable Pebble's internal logger.
@@ -819,19 +903,24 @@ func New(file string, cache int, handles int, namespace string, readonly bool, t
 	if tune.L0StopWritesThreshold == 0 {
 		tune.L0StopWritesThreshold = defaults.L0StopWritesThreshold
 	}
-	logger := log.New("database", file)
-	if pointMode == "get" {
-		logger.Info("Using snapshot Get for bounded point reads")
+	dbName := filepath.Base(file)
+	if dbName == "" || dbName == "." || dbName == string(filepath.Separator) {
+		dbName = file
 	}
-	logger.Info("Allocated cache and file handles",
-		"cache", common.StorageSize(cache*1024*1024),
+	logger := pebbleLog.With("db", dbName)
+	openFields := []any{
+		"cache", gtronlog.Bytes(uint64(cache) * 1024 * 1024),
 		"handles", handles,
-		"memtable", common.StorageSize(tune.MemTableSizeBytes),
-		"target_file", common.StorageSize(tune.TargetFileSizeBytes),
-		"lbase_max", common.StorageSize(tune.LBaseMaxBytes),
-		"l0_compact", tune.L0CompactionThreshold,
-		"l0_stop", tune.L0StopWritesThreshold,
-	)
+		"memtable", gtronlog.Bytes(uint64(tune.MemTableSizeBytes)),
+		"targetFile", gtronlog.Bytes(uint64(tune.TargetFileSizeBytes)),
+		"lbaseMax", gtronlog.Bytes(uint64(tune.LBaseMaxBytes)),
+		"l0Compact", tune.L0CompactionThreshold,
+		"l0Stop", tune.L0StopWritesThreshold,
+	}
+	if pointMode == "get" {
+		openFields = append(openFields, "pointRead", "snapshot-get")
+	}
+	logger.Info("Database opened", openFields...)
 
 	// The max memtable size is limited by the uint32 offsets stored in
 	// internal/arenaskl.node, DeferredBatchOp, and flushableBatchEntry.
@@ -1347,13 +1436,14 @@ func (d *Database) meter(refresh time.Duration, namespace string) {
 
 		d.writeDelayNMeter.Mark(writeDelayCounts[i%2] - writeDelayCounts[(i-1)%2])
 		d.writeDelayMeter.Mark(writeDelayTimes[i%2] - writeDelayTimes[(i-1)%2])
-		// Print a warning log if writing has been stalled for a while. The log will
-		// be printed per minute to avoid overwhelming users.
-		if d.writeStalled.Load() && writeDelayCounts[i%2] == writeDelayCounts[(i-1)%2] &&
-			time.Now().After(lastWriteStallReport.Add(degradationWarnInterval)) {
-			d.log.Warn("Database compacting, degraded performance")
-			lastWriteStallReport = time.Now()
-		}
+		// Print structured stall warning / deferred recovery logs outside Pebble DB.mu.
+		d.emitWriteStallLogs(
+			time.Now(),
+			stats.Levels[0].Sublevels,
+			stats.Compact.EstimatedDebt,
+			&lastWriteStallReport,
+			writeDelayCounts[i%2] == writeDelayCounts[(i-1)%2],
+		)
 		d.compTimeMeter.Mark(compTimes[i%2] - compTimes[(i-1)%2])
 		d.compReadMeter.Mark(compReads[i%2] - compReads[(i-1)%2])
 		d.compWriteMeter.Mark(compWrites[i%2] - compWrites[(i-1)%2])

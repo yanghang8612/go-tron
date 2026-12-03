@@ -1,150 +1,44 @@
-// Package log is gtron's structured-logging facade over go-ethereum's log
-// package. Every gtron package imports this one (never go-ethereum/log
-// directly) so that the backend can be swapped in one place.
+// Package log is gtron's structured-logging engine built directly on Go's
+// log/slog while preserving interface compatibility with go-ethereum/log.
+// Every gtron package imports this package (never go-ethereum/log or stdlib
+// log directly) so terminal formatting, JSON fidelity, module tags, dynamic
+// runtime filtering, and rotating file sinks work uniformly everywhere.
 //
-// Typical use — package-level Module so each line carries module=<pkg>:
+// Typical use — package-level Module so each line carries a left "[tag]" on
+// terminals and "module=<name>" in structured sinks:
 //
 //	import gtronlog "github.com/tronprotocol/go-tron/common/log"
 //	var log = gtronlog.NewModule("net/sync")
 //	log.Info("Sync started", "peer", id, "head", n)
 //
-// One-shot CLI utilities can use the top-level functions directly:
+// Contextual child loggers stay lazy (safe to construct at any time):
 //
-//	import "github.com/tronprotocol/go-tron/common/log"
-//	log.Info("Starting", "version", v)
+//	dbLog := log.With("db", "chaindata")
+//	dbLog.Info("Database opened", "cache", gtronlog.Bytes(cacheBytes))
 package log
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	gethlog "github.com/ethereum/go-ethereum/log"
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
-// Logger is the gtron logger interface, identical to geth's. Useful for
-// callers that want to hold a Logger value (typically tests).
+// Logger is the gtron logger interface, compatible with go-ethereum/log.Logger.
 type Logger = gethlog.Logger
 
-// Module is the package-scoped logger handle. Its level methods (Info, Debug,
-// etc.) resolve the current global root each call and append a "module=<name>"
-// attribute, so calling log.Setup at process start propagates to every
-// package-level Module without needing to recreate them.
-//
-// Usage:
-//
-//	var log = gtronlog.New("module", "net/sync") // INCORRECT: captures root at init
-//	var log = gtronlog.NewModule("net/sync")     // CORRECT: resolves lazily
-type Module struct{ name string }
-
-// NewModule returns a Module logger tagged with module=<name>.
-func NewModule(name string) Module { return Module{name: name} }
-
-func (m Module) with(ctx []any) []any {
-	out := make([]any, 0, len(ctx)+2)
-	out = append(out, "module", m.name)
-	out = append(out, ctx...)
-	return out
-}
-
-// enabled is a fast pre-check that lets each level method short-circuit
-// before allocating the module-prepended slice. Geth's *logger.Write also
-// runs an Enabled gate, but only AFTER the args slice has been built;
-// inlining the check here keeps per-block Trace cost at one func call +
-// one comparison on production verbosity.
-func (m Module) enabled(level slog.Level) bool {
-	if lvl, ok := moduleLevel(m.name); ok {
-		return level >= lvl
-	}
-	return gethlog.Root().Enabled(context.Background(), level)
-}
-
-// TraceEnabled reports whether Trace records for this module are currently
-// enabled. Callers with expensive or allocation-producing context values can
-// use it to avoid evaluating those values on the disabled hot path.
-func (m Module) TraceEnabled() bool { return m.enabled(gethlog.LevelTrace) }
-
-// DebugEnabled reports whether Debug records for this module are currently
-// enabled. Callers with expensive or allocation-producing context values can
-// use it to avoid evaluating those values on the disabled hot path.
-func (m Module) DebugEnabled() bool { return m.enabled(gethlog.LevelDebug) }
-
-// Trace logs at Trace level. The module tag is automatically prepended.
-func (m Module) Trace(msg string, ctx ...interface{}) {
-	if !m.enabled(gethlog.LevelTrace) {
-		return
-	}
-	gethlog.Trace(msg, m.with(ctx)...)
-}
-
-// Debug logs at Debug level.
-func (m Module) Debug(msg string, ctx ...interface{}) {
-	if !m.enabled(gethlog.LevelDebug) {
-		return
-	}
-	gethlog.Debug(msg, m.with(ctx)...)
-}
-
-// Info logs at Info level.
-func (m Module) Info(msg string, ctx ...interface{}) {
-	if !m.enabled(gethlog.LevelInfo) {
-		return
-	}
-	gethlog.Info(msg, m.with(ctx)...)
-}
-
-// Warn logs at Warn level.
-func (m Module) Warn(msg string, ctx ...interface{}) {
-	if !m.enabled(gethlog.LevelWarn) {
-		return
-	}
-	gethlog.Warn(msg, m.with(ctx)...)
-}
-
-// Error logs at Error level.
-func (m Module) Error(msg string, ctx ...interface{}) {
-	if !m.enabled(gethlog.LevelError) {
-		return
-	}
-	gethlog.Error(msg, m.with(ctx)...)
-}
-
-// Crit logs at Crit level. gethlog.Crit also calls os.Exit(1).
-func (m Module) Crit(msg string, ctx ...interface{}) {
-	gethlog.Crit(msg, m.with(ctx)...)
-}
-
-// Re-exports.
-var (
-	New        = gethlog.New
-	Root       = gethlog.Root
-	SetDefault = gethlog.SetDefault
-	NewLogger  = gethlog.NewLogger
-
-	Trace = gethlog.Trace
-	Debug = gethlog.Debug
-	Info  = gethlog.Info
-	Warn  = gethlog.Warn
-	Error = gethlog.Error
-	Crit  = gethlog.Crit
-
-	// Handler factories — re-exported primarily for tests that want to
-	// capture log records into a buffer.
-	NewTerminalHandlerWithLevel = gethlog.NewTerminalHandlerWithLevel
-	JSONHandlerWithLevel        = gethlog.JSONHandlerWithLevel
-	LogfmtHandlerWithLevel      = gethlog.LogfmtHandlerWithLevel
-	DiscardHandler              = gethlog.DiscardHandler
-)
-
-// Level constants — re-exported under shorter names. Tests can also use the
-// slog.Level constants directly.
+// Level constants — re-exported under shorter names.
 const (
 	LevelTrace = gethlog.LevelTrace
 	LevelDebug = gethlog.LevelDebug
@@ -154,28 +48,123 @@ const (
 	LevelCrit  = gethlog.LevelCrit
 )
 
-// SetupCLI installs a sensible default logger for standalone CLI utilities
-// that don't expose a --verbosity flag: terminal output on stderr at Info
-// level. Must be called from main() before any log emission, otherwise the
-// geth default (DiscardHandler) drops every record — including Crit, whose
-// os.Exit(1) would then leave the user with no diagnostic.
-//
-// Tests should NOT call this. They install their own handler via SetDefault
-// when they need to capture records.
+// Re-exports for handler construction and compatibility with tests.
+var (
+	NewLogger      = gethlog.NewLogger
+	DiscardHandler = gethlog.DiscardHandler
+)
+
+var defaultLogger atomic.Pointer[Logger]
+
+func init() {
+	l := gethlog.Root()
+	defaultLogger.Store(&l)
+}
+
+// Root returns the current process-wide default Logger.
+func Root() Logger {
+	if ptr := defaultLogger.Load(); ptr != nil && *ptr != nil {
+		return *ptr
+	}
+	return gethlog.Root()
+}
+
+func rootHandler() slog.Handler {
+	return Root().Handler()
+}
+
+// SetDefault replaces the process-wide default Logger and bridges both
+// go-ethereum/log and Go's stdlib log/slog default logger to the same handler.
+// When installing a custom (non-managed) handler, any prior global dynamic
+// filter state and pending TTL timer are cleared so stale module/vmodule rules
+// cannot silently filter records emitted through the new logger.
+func SetDefault(l Logger) {
+	if l == nil {
+		l = NewLogger(DiscardHandler())
+	}
+	if !usesManagedFilter(l.Handler()) {
+		setBaselineFilter(nil)
+	}
+	defaultLogger.Store(&l)
+	gethlog.SetDefault(l)
+	slog.SetDefault(slog.New(l.Handler()))
+}
+
+// EmitAudit emits a WARN-level audit record directly to the active console/file
+// sinks, bypassing dynamic verbosity/module/vmodule suppression so security-
+// relevant runtime changes (such as /debug/log raising verbosity to crit)
+// cannot hide their own audit trail.
+func EmitAudit(module, msg string, ctx ...any) {
+	h := bypassFilterHandler(rootHandler())
+	var pcs [1]uintptr
+	runtime.Callers(2, pcs[:])
+	r := slog.NewRecord(time.Now(), LevelWarn, msg, pcs[0])
+	if canonical := CanonicalModule(module); canonical != "" {
+		r.AddAttrs(slog.String("module", canonical))
+	}
+	if len(ctx) > 0 {
+		if len(ctx)%2 != 0 {
+			padded := make([]any, 0, len(ctx)+3)
+			padded = append(padded, ctx...)
+			padded = append(padded, nil, "LOG_ERROR", "Normalized odd number of arguments by adding nil")
+			r.Add(padded...)
+		} else {
+			r.Add(ctx...)
+		}
+	}
+	_ = h.Handle(context.Background(), r)
+}
+
+// New returns a Logger derived from the current Root with ctx attributes attached.
+// For package-level loggers, prefer NewModule (and Module.With) so Setup updates
+// propagate automatically.
+func New(ctx ...any) Logger {
+	return Root().With(ctx...)
+}
+
+// Top-level convenience logging functions (mainly for one-shot CLI tools).
+func Trace(msg string, ctx ...any) { emitTopLevel(LevelTrace, msg, ctx) }
+func Debug(msg string, ctx ...any) { emitTopLevel(LevelDebug, msg, ctx) }
+func Info(msg string, ctx ...any)  { emitTopLevel(LevelInfo, msg, ctx) }
+func Warn(msg string, ctx ...any)  { emitTopLevel(LevelWarn, msg, ctx) }
+func Error(msg string, ctx ...any) { emitTopLevel(LevelError, msg, ctx) }
+func Crit(msg string, ctx ...any) {
+	emitTopLevel(LevelCrit, msg, ctx)
+	os.Exit(1)
+}
+
+func emitTopLevel(level slog.Level, msg string, ctx []any) {
+	h := rootHandler()
+	if !h.Enabled(context.Background(), level) {
+		return
+	}
+	var pcs [1]uintptr
+	runtime.Callers(3, pcs[:])
+	r := slog.NewRecord(time.Now(), level, msg, pcs[0])
+	if len(ctx) > 0 {
+		if len(ctx)%2 != 0 {
+			padded := make([]any, 0, len(ctx)+3)
+			padded = append(padded, ctx...)
+			padded = append(padded, nil, "LOG_ERROR", "Normalized odd number of arguments by adding nil")
+			r.Add(padded...)
+		} else {
+			r.Add(ctx...)
+		}
+	}
+	_ = h.Handle(context.Background(), r)
+}
+
+// SetupCLI installs a sensible default logger for standalone CLI utilities:
+// terminal output on stderr at Info level.
 func SetupCLI() {
-	// Cannot fail with these arguments — Setup only errors on bad verbosity,
-	// unknown format, or unopenable file.
 	_ = Setup(3, "terminal", "")
 }
 
-// Setup configures the global root logger. Safe to call multiple times (each
-// call replaces the previous handler).
+// Setup configures the global root logger. Safe to call multiple times.
 //
-//   - verbosity uses geth's legacy 0-5 scale: 0=Crit 1=Error 2=Warn 3=Info
-//     4=Debug 5=Trace.
+//   - verbosity uses the 0-5 scale: 0=Crit 1=Error 2=Warn 3=Info 4=Debug 5=Trace.
 //   - format must be one of "terminal" (default), "json", "logfmt".
-//   - file is optional; if non-empty, records are tee'd to that path in JSON
-//     regardless of stderr format.
+//   - file is optional; if non-empty, records are tee'd to that path in JSON.
 func Setup(verbosity int, format, file string) error {
 	return SetupWithModules(verbosity, format, file, nil)
 }
@@ -187,13 +176,16 @@ const (
 )
 
 // SetupOptions configures console and rotating-file logging. FileVerbosity -1
-// inherits Verbosity; otherwise it accepts the same legacy 0-5 scale.
+// inherits Verbosity; otherwise it accepts the same 0-5 scale.
 type SetupOptions struct {
 	Verbosity      int
 	Format         string
+	Color          string // auto (default) | always | never
 	File           string
+	Dir            string // optional Erigon-style log directory (defaults filename to gtron.log when File is empty)
 	FileFormat     string
 	Modules        []string
+	Vmodule        string // optional Geth-style glob=level ruleset
 	FileVerbosity  int
 	FileMaxSizeMB  int
 	FileMaxBackups int
@@ -201,13 +193,7 @@ type SetupOptions struct {
 	FileCompress   bool
 }
 
-// SetupWithModules configures the global logger with optional per-module
-// levels. Each module entry is "module=level", where level is trace, debug,
-// info, warn, error, crit, or the legacy 0-5 verbosity number.
-//
-// Example:
-//
-//	SetupWithModules(3, "terminal", "", []string{"net/sync=debug", "p2p=warn"})
+// SetupWithModules configures the global logger with optional per-module levels.
 func SetupWithModules(verbosity int, format, file string, modules []string) error {
 	return SetupWithOptions(SetupOptions{
 		Verbosity:      verbosity,
@@ -223,7 +209,7 @@ func SetupWithModules(verbosity int, format, file string, modules []string) erro
 	})
 }
 
-// SetupWithOptions configures the root logger and optional rotating file.
+// SetupWithOptions configures the root logger and optional rotating file sink.
 func SetupWithOptions(opts SetupOptions) error {
 	if opts.Verbosity < 0 || opts.Verbosity > 5 {
 		return fmt.Errorf("verbosity %d out of range 0-5", opts.Verbosity)
@@ -231,7 +217,17 @@ func SetupWithOptions(opts SetupOptions) error {
 	if opts.FileVerbosity < -1 || opts.FileVerbosity > 5 {
 		return fmt.Errorf("file verbosity %d out of range -1 or 0-5", opts.FileVerbosity)
 	}
-	if opts.File != "" {
+	colorMode, err := parseColorMode(opts.Color)
+	if err != nil {
+		return err
+	}
+
+	logFile := strings.TrimSpace(opts.File)
+	if logFile == "" && strings.TrimSpace(opts.Dir) != "" {
+		logFile = filepath.Join(strings.TrimSpace(opts.Dir), "gtron.log")
+	}
+
+	if logFile != "" {
 		fileFormat := strings.ToLower(strings.TrimSpace(opts.FileFormat))
 		if fileFormat != "" && fileFormat != "terminal" && fileFormat != "json" && fileFormat != "logfmt" {
 			return fmt.Errorf("unknown file log format %q (want terminal|json|logfmt)", opts.FileFormat)
@@ -256,56 +252,68 @@ func SetupWithOptions(opts SetupOptions) error {
 	if err != nil {
 		return err
 	}
-	consoleHandlerLevel := lowestLevel(consoleLevel, moduleLevels)
+	vmoduleRules, err := ParseVmodule(opts.Vmodule)
+	if err != nil {
+		return err
+	}
 
+	// Inner formatters accept down to LevelTrace; dynamicFilterHandler applies
+	// active console/file levels, module overrides, and vmodule rules so
+	// runtime /debug/log adjustments work without recreating sinks.
 	var primary slog.Handler
 	switch strings.ToLower(strings.TrimSpace(opts.Format)) {
 	case "", "terminal":
-		primary = gethlog.NewTerminalHandlerWithLevel(os.Stderr, consoleHandlerLevel, useColor(os.Stderr))
+		primary = NewTerminalHandlerWithLevel(os.Stderr, LevelTrace, shouldUseColor(os.Stderr, colorMode))
 	case "json":
-		primary = gethlog.JSONHandlerWithLevel(os.Stderr, consoleHandlerLevel)
+		primary = JSONHandlerWithLevel(os.Stderr, LevelTrace)
 	case "logfmt":
-		primary = gethlog.LogfmtHandlerWithLevel(os.Stderr, consoleHandlerLevel)
+		primary = LogfmtHandlerWithLevel(os.Stderr, LevelTrace)
 	default:
 		return fmt.Errorf("unknown log format %q (want terminal|json|logfmt)", opts.Format)
 	}
-	primary = moduleLevelHandler{next: primary, global: consoleLevel, modules: moduleLevels}
+	primary = dynamicFilterHandler{next: primary, isFile: false}
 
 	handler := primary
 	var closer io.Closer
-	if opts.File != "" {
-		if err := prepareLogFile(opts.File); err != nil {
+	hasFile := logFile != ""
+	if hasFile {
+		if err := prepareLogFile(logFile); err != nil {
 			return err
 		}
 		writer := &lumberjack.Logger{
-			Filename:   opts.File,
+			Filename:   logFile,
 			MaxSize:    opts.FileMaxSizeMB,
 			MaxBackups: opts.FileMaxBackups,
 			MaxAge:     opts.FileMaxAgeDays,
 			LocalTime:  true,
 			Compress:   opts.FileCompress,
 		}
-		fileHandlerLevel := lowestLevel(fileLevel, moduleLevels)
 		var secondary slog.Handler
 		switch strings.ToLower(strings.TrimSpace(opts.FileFormat)) {
 		case "terminal":
-			secondary = gethlog.NewTerminalHandlerWithLevel(writer, fileHandlerLevel, false)
+			secondary = NewTerminalHandlerWithLevel(writer, LevelTrace, false)
 		case "logfmt":
-			secondary = gethlog.LogfmtHandlerWithLevel(writer, fileHandlerLevel)
+			secondary = LogfmtHandlerWithLevel(writer, LevelTrace)
 		case "", "json":
-			secondary = gethlog.JSONHandlerWithLevel(writer, fileHandlerLevel)
+			secondary = JSONHandlerWithLevel(writer, LevelTrace)
 		}
-		secondary = moduleLevelHandler{next: secondary, global: fileLevel, modules: moduleLevels}
+		secondary = dynamicFilterHandler{next: secondary, isFile: true}
 		handler = teeHandler{primary: primary, secondary: secondary}
 		closer = writer
 	}
 
-	setLevels(consoleLevel, moduleLevels)
-	installLogger(gethlog.NewLogger(handler), closer)
+	state := newFilterState(consoleLevel, fileLevel, hasFile, moduleLevels, vmoduleRules, strings.TrimSpace(opts.Vmodule))
+	setBaselineFilter(state)
+	installLogger(NewLogger(handler), closer)
 	return nil
 }
 
 func prepareLogFile(path string) error {
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return fmt.Errorf("create log directory: %w", err)
+		}
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return fmt.Errorf("open log file: %w", err)
@@ -328,7 +336,7 @@ var fileSinkState struct {
 func installLogger(logger Logger, closer io.Closer) {
 	fileSinkState.Lock()
 	previous := fileSinkState.closer
-	gethlog.SetDefault(logger)
+	SetDefault(logger)
 	fileSinkState.closer = closer
 	fileSinkState.Unlock()
 	if previous != nil {
@@ -349,25 +357,37 @@ func Close() error {
 }
 
 // RedactArgs returns a copy of argv with values for the named flags replaced.
-// It handles both --flag=value and --flag value forms.
+// Both double-dash (--flag=val / --flag val) and single-dash (-flag=val / -flag val)
+// forms accepted by Go's flag/urfave/cli parsers are redacted; scanning stops at "--".
 func RedactArgs(argv []string, sensitiveFlags ...string) []string {
 	sensitive := make(map[string]struct{}, len(sensitiveFlags))
 	for _, flag := range sensitiveFlags {
-		sensitive[strings.TrimLeft(flag, "-")] = struct{}{}
+		trimmed := strings.TrimLeft(flag, "-")
+		if trimmed != "" {
+			sensitive[trimmed] = struct{}{}
+		}
 	}
 	out := append([]string(nil), argv...)
 	for i := 0; i < len(out); i++ {
 		arg := out[i]
-		if !strings.HasPrefix(arg, "--") {
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
 			continue
 		}
-		nameValue := strings.TrimPrefix(arg, "--")
+		prefix := "-"
+		nameValue := arg[1:]
+		if strings.HasPrefix(arg, "--") {
+			prefix = "--"
+			nameValue = arg[2:]
+		}
 		name, _, hasValue := strings.Cut(nameValue, "=")
 		if _, ok := sensitive[name]; !ok {
 			continue
 		}
 		if hasValue {
-			out[i] = "--" + name + "=<redacted>"
+			out[i] = prefix + name + "=<redacted>"
 			continue
 		}
 		if i+1 < len(out) {
@@ -378,8 +398,8 @@ func RedactArgs(argv []string, sensitiveFlags ...string) []string {
 	return out
 }
 
-// ParseModuleLevels parses module-specific level overrides. Entries may be
-// supplied either as repeated values or as comma-separated lists.
+// ParseModuleLevels parses module-specific level overrides. Legacy module names
+// are normalized automatically to canonical module names.
 func ParseModuleLevels(specs []string) (map[string]slog.Level, error) {
 	levels := make(map[string]slog.Level)
 	for _, spec := range specs {
@@ -392,7 +412,7 @@ func ParseModuleLevels(specs []string) (map[string]slog.Level, error) {
 			if !ok {
 				return nil, fmt.Errorf("invalid log module override %q (want module=level)", part)
 			}
-			module := strings.TrimSpace(key)
+			module := CanonicalModule(key)
 			if module == "" {
 				return nil, fmt.Errorf("invalid log module override %q (empty module)", part)
 			}
@@ -406,21 +426,21 @@ func ParseModuleLevels(specs []string) (map[string]slog.Level, error) {
 	return levels, nil
 }
 
-// ParseLevel parses either a named slog level or geth's legacy 0-5 verbosity.
+// ParseLevel parses either a named slog level or the legacy 0-5 verbosity scale.
 func ParseLevel(s string) (slog.Level, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "trace":
-		return gethlog.LevelTrace, nil
+		return LevelTrace, nil
 	case "debug":
-		return gethlog.LevelDebug, nil
+		return LevelDebug, nil
 	case "info":
-		return gethlog.LevelInfo, nil
+		return LevelInfo, nil
 	case "warn", "warning":
-		return gethlog.LevelWarn, nil
+		return LevelWarn, nil
 	case "error":
-		return gethlog.LevelError, nil
+		return LevelError, nil
 	case "crit", "critical":
-		return gethlog.LevelCrit, nil
+		return LevelCrit, nil
 	}
 	v, err := strconv.Atoi(strings.TrimSpace(s))
 	if err != nil {
@@ -432,64 +452,35 @@ func ParseLevel(s string) (slog.Level, error) {
 	return gethlog.FromLegacyLevel(v), nil
 }
 
-func lowestLevel(global slog.Level, modules map[string]slog.Level) slog.Level {
-	lowest := global
-	for _, level := range modules {
-		if level < lowest {
-			lowest = level
-		}
+func parseColorMode(mode string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", "auto":
+		return "auto", nil
+	case "always":
+		return "always", nil
+	case "never":
+		return "never", nil
+	default:
+		return "", fmt.Errorf("unknown log color mode %q (want auto|always|never)", mode)
 	}
-	return lowest
 }
 
-var moduleLevelsState = struct {
-	sync.RWMutex
-	levels map[string]slog.Level
-}{}
-
-func setLevels(_ slog.Level, levels map[string]slog.Level) {
-	moduleLevelsState.Lock()
-	defer moduleLevelsState.Unlock()
-	if len(levels) == 0 {
-		moduleLevelsState.levels = nil
-		return
+func shouldUseColor(f *os.File, mode string) bool {
+	switch mode {
+	case "always":
+		return true
+	case "never":
+		return false
+	default:
+		return useColor(f)
 	}
-	cp := make(map[string]slog.Level, len(levels))
-	for module, level := range levels {
-		cp[module] = level
-	}
-	moduleLevelsState.levels = cp
-}
-
-func moduleLevel(module string) (slog.Level, bool) {
-	moduleLevelsState.RLock()
-	defer moduleLevelsState.RUnlock()
-	if len(moduleLevelsState.levels) == 0 {
-		return 0, false
-	}
-	return matchModuleLevel(moduleLevelsState.levels, module)
-}
-
-func matchModuleLevel(levels map[string]slog.Level, module string) (slog.Level, bool) {
-	level, ok := levels[module]
-	bestLen := 0
-	if ok {
-		bestLen = len(module)
-	}
-	for prefix, candidate := range levels {
-		if len(prefix) <= bestLen {
-			continue
-		}
-		if strings.HasPrefix(module, prefix+"/") {
-			level = candidate
-			ok = true
-			bestLen = len(prefix)
-		}
-	}
-	return level, ok
 }
 
 func useColor(f *os.File) bool {
+	// Per https://no-color.org/, NO_COLOR disables color only when non-empty.
+	if os.Getenv("NO_COLOR") != "" {
+		return false
+	}
 	if os.Getenv("TERM") == "dumb" {
 		return false
 	}
@@ -498,105 +489,4 @@ func useColor(f *os.File) bool {
 		return false
 	}
 	return (fi.Mode() & os.ModeCharDevice) != 0
-}
-
-// teeHandler fans each record out to two slog handlers. Both handlers see a
-// cloned Record so neither can mutate state seen by the other.
-type teeHandler struct {
-	primary, secondary slog.Handler
-}
-
-func (t teeHandler) Enabled(ctx context.Context, lvl slog.Level) bool {
-	return t.primary.Enabled(ctx, lvl) || t.secondary.Enabled(ctx, lvl)
-}
-
-func (t teeHandler) Handle(ctx context.Context, r slog.Record) error {
-	var errs []error
-	if t.primary.Enabled(ctx, r.Level) {
-		if err := t.primary.Handle(ctx, r.Clone()); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if t.secondary.Enabled(ctx, r.Level) {
-		if err := t.secondary.Handle(ctx, r.Clone()); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
-
-func (t teeHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return teeHandler{
-		primary:   t.primary.WithAttrs(attrs),
-		secondary: t.secondary.WithAttrs(attrs),
-	}
-}
-
-func (t teeHandler) WithGroup(name string) slog.Handler {
-	return teeHandler{
-		primary:   t.primary.WithGroup(name),
-		secondary: t.secondary.WithGroup(name),
-	}
-}
-
-type moduleLevelHandler struct {
-	next    slog.Handler
-	global  slog.Level
-	modules map[string]slog.Level
-	attrs   []slog.Attr
-}
-
-func (h moduleLevelHandler) Enabled(ctx context.Context, lvl slog.Level) bool {
-	return lvl >= lowestLevel(h.global, h.modules) && h.next.Enabled(ctx, lvl)
-}
-
-func (h moduleLevelHandler) Handle(ctx context.Context, r slog.Record) error {
-	module := h.moduleFromAttrs()
-	r.Attrs(func(a slog.Attr) bool {
-		if a.Key == "module" {
-			module = a.Value.String()
-			return false
-		}
-		return true
-	})
-	level := h.global
-	if module != "" {
-		if override, ok := matchModuleLevel(h.modules, module); ok {
-			level = override
-		}
-	}
-	if r.Level < level {
-		return nil
-	}
-	return h.next.Handle(ctx, r)
-}
-
-func (h moduleLevelHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	nextAttrs := make([]slog.Attr, 0, len(h.attrs)+len(attrs))
-	nextAttrs = append(nextAttrs, h.attrs...)
-	nextAttrs = append(nextAttrs, attrs...)
-	return moduleLevelHandler{
-		next:    h.next.WithAttrs(attrs),
-		global:  h.global,
-		modules: h.modules,
-		attrs:   nextAttrs,
-	}
-}
-
-func (h moduleLevelHandler) WithGroup(name string) slog.Handler {
-	return moduleLevelHandler{
-		next:    h.next.WithGroup(name),
-		global:  h.global,
-		modules: h.modules,
-		attrs:   h.attrs,
-	}
-}
-
-func (h moduleLevelHandler) moduleFromAttrs() string {
-	for i := len(h.attrs) - 1; i >= 0; i-- {
-		if h.attrs[i].Key == "module" {
-			return h.attrs[i].Value.String()
-		}
-	}
-	return ""
 }

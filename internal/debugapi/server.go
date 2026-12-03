@@ -23,6 +23,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -39,7 +40,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
 
-var log = gtronlog.NewModule("debugapi")
+var log = gtronlog.NewModule("api/debug")
 
 // processStartUnixNano is a stable identity for one gtron process. Exposing it
 // with the diagnostic metrics lets interval samplers discard every
@@ -116,11 +117,13 @@ func NewServer(addr string) *Server {
 	// Returns JSON: { enabled: bool, count: int, top: [ { domain, keyHex,
 	// puts, deletes, putBytes } ] }
 	mux.HandleFunc("/debug/state-hotspots", stateHotspotsHandler)
+	mux.HandleFunc("/debug/log", logConfigHandler)
 
 	return &Server{
 		httpServer: &http.Server{
-			Addr:    addr,
-			Handler: mux,
+			Addr:              addr,
+			Handler:           mux,
+			ReadHeaderTimeout: 10 * time.Second,
 		},
 		addr: addr,
 	}
@@ -133,8 +136,13 @@ func (s *Server) Start() error {
 		return fmt.Errorf("debug listen: %w", err)
 	}
 	s.listener = ln
-	log.Info("Debug API listening", "addr", ln.Addr().String())
-	go s.httpServer.Serve(ln)
+	addr := ln.Addr().String()
+	log.Info("Debug API listening", "addr", addr)
+	go func() {
+		if err := s.httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("Debug API serve failed", "addr", addr, "err", err)
+		}
+	}()
 	return nil
 }
 

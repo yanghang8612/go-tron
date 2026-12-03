@@ -27,7 +27,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/golang/snappy"
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
@@ -133,7 +132,7 @@ type freezerTable struct {
 	writeMeter *metrics.Meter // Meter for measuring the effective amount of data written
 	sizeGauge  *metrics.Gauge // Gauge for tracking the combined size of all freezer tables
 
-	logger gtronlog.Logger // Logger with database path and table name embedded
+	logger gtronlog.Module // Contextual module logger with table name embedded
 	lock   sync.RWMutex    // Mutex protecting the data file descriptors
 }
 
@@ -197,7 +196,7 @@ func newTable(path string, name string, readMeter, writeMeter *metrics.Meter, si
 		sizeGauge:   sizeGauge,
 		name:        name,
 		path:        path,
-		logger:      gtronlog.New("database", path, "table", name),
+		logger:      freezerLog.With("db", path, "table", name),
 		config:      config,
 		readonly:    readonly,
 		maxFileSize: maxFilesize,
@@ -393,9 +392,9 @@ func (t *freezerTable) repair() error {
 		return err
 	}
 	if verbose {
-		t.logger.Info("Chain freezer table opened", "items", t.items.Load(), "deleted", t.itemOffset.Load(), "hidden", t.itemHidden.Load(), "tailId", t.tailId, "headId", t.headId, "size", t.headBytes)
+		t.logger.Info("Freezer table opened", "items", t.items.Load(), "deleted", t.itemOffset.Load(), "hidden", t.itemHidden.Load(), "tailId", t.tailId, "headId", t.headId, "size", gtronlog.Bytes(uint64(t.headBytes)))
 	} else {
-		t.logger.Debug("Chain freezer table opened", "items", t.items.Load(), "size", common.StorageSize(t.headBytes))
+		t.logger.Debug("Freezer table opened", "items", t.items.Load(), "size", gtronlog.Bytes(uint64(t.headBytes)))
 	}
 	return nil
 }
@@ -518,7 +517,7 @@ func (t *freezerTable) checkIndex(size int64) (int64, error) {
 			if err := truncateFreezerFile(t.index, offset); err != nil {
 				return 0, err
 			}
-			gtronlog.Warn("Truncated index file", "offset", offset, "truncated", size-offset)
+			t.logger.Warn("Truncated index file", "offset", offset, "truncated", gtronlog.Bytes(uint64(size-offset)))
 			return offset, nil
 		}
 	)
@@ -536,7 +535,7 @@ func (t *freezerTable) checkIndex(size int64) (int64, error) {
 		// first item.
 		if offset == indexEntrySize {
 			if entry.filenum != head.filenum && entry.filenum != head.filenum+1 {
-				gtronlog.Error("Corrupted index item detected", "earliest", head.filenum, "filenumber", entry.filenum)
+				t.logger.Error("Corrupted index item detected", "earliest", head.filenum, "filenumber", entry.filenum)
 				return truncate(offset)
 			}
 			prev = entry
@@ -544,7 +543,7 @@ func (t *freezerTable) checkIndex(size int64) (int64, error) {
 		}
 		// ensure two consecutive index items are in order
 		if err := t.checkIndexItems(prev, entry); err != nil {
-			gtronlog.Error("Corrupted index item detected", "err", err)
+			t.logger.Error("Corrupted index item detected", "err", err)
 			return truncate(offset)
 		}
 		prev = entry
@@ -556,7 +555,7 @@ func (t *freezerTable) checkIndex(size int64) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	gtronlog.Debug("Verified index file", "items", size/indexEntrySize, "elapsed", common.PrettyDuration(time.Since(start)))
+	t.logger.Debug("Verified index file", "items", size/indexEntrySize, "elapsed", gtronlog.Duration(time.Since(start)))
 	return size, nil
 }
 

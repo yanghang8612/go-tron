@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"sort"
 	"time"
@@ -243,7 +242,7 @@ func reconcileHistoryStagingColdDependencies(ctx context.Context, dir string, ma
 		if !errors.Is(err, ErrHistoryStagingReceiptSidecarWrite) {
 			return err
 		}
-		slog.Warn("history staging rebind physical certificate was not saved", "err", err)
+		coldSnapshotLog.Warn("History staging rebind certificate not saved", "err", err)
 	}
 	return nil
 }

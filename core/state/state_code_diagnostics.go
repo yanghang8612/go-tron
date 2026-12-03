@@ -20,7 +20,7 @@ const (
 )
 
 var (
-	stateCodeDiagnosticLog        = gtronlog.NewModule("core/state/code")
+	stateCodeDiagnosticLog        = gtronlog.NewModule("state/code")
 	stateCodeDiagnosticLogged     = metrics.NewRegisteredCounter("state/code_hash/diagnostic/logged", nil)
 	stateCodeDiagnosticSuppressed = metrics.NewRegisteredCounter("state/code_hash/diagnostic/suppressed", nil)
 	stateCodeRejectionDiagnostics = new(stateCodeDiagnosticLimiter)

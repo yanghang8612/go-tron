@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/metrics"
+	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/core/maintenance"
 )
 
@@ -106,6 +107,7 @@ type historyLoadState struct {
 	reasonEntries        [len(historyLoadReasonMetrics)]*metrics.Counter
 	middleHistoryTargets *metrics.Counter
 	middleEventTargets   *metrics.Counter
+	budgetFlapLimiter    *gtronlog.IntervalLimiter
 }
 
 func (r *Runner) initHistoryLoadMetrics() {
@@ -398,18 +400,77 @@ func (r *Runner) refreshHistoryLoadFromProbe(now time.Time, probe func() mainten
 	}
 	s.metric("accepted_sample_unix_nano", acceptedAt)
 	if previousLevel != s.level || previousHard != s.hard {
-		// Healthy/recovering oscillation is ordinary batch tuning. Pressure,
-		// unknown observations and hard-limit edges remain visible at Info.
+		// Healthy/recovering oscillation is ordinary batch tuning (Debug).
+		// Hard-limit edges, unknown observations, and entering pressure (level 1)
+		// ALWAYS log immediately at Info so INFO never stays stuck claiming
+		// "recovering" while the node is actually pressured. Rapid non-hard
+		// recovery flips (1 -> 2) are throttled to 1m at Info with suppressed count.
 		logBudget := coldSnapshotLog.Debug
-		if previousLevel < 2 || s.level < 2 || previousHard != s.hard {
+		var suppressed uint64
+		if previousHard != s.hard || s.level == 0 || previousLevel == 0 || s.level == 1 {
 			logBudget = coldSnapshotLog.Info
+		} else if previousLevel == 1 && s.level >= 2 {
+			if s.budgetFlapLimiter == nil {
+				s.budgetFlapLimiter = gtronlog.NewIntervalLimiter(time.Minute)
+			}
+			if emit, sup := s.budgetFlapLimiter.Allow(now); emit {
+				logBudget = coldSnapshotLog.Info
+				suppressed = sup
+			}
 		}
-		logBudget("History storage budget changed", "level", s.level, "hard", s.hard,
-			"dutyPPM", s.dutyPPM(), "l0Sublevels", p.L0Sublevels, "compactionDebt", p.CompactionDebt,
-			"deviceKnown", p.DeviceAvailable, "deviceQueueMilli", p.DeviceQueueMilli, "deviceAwait", p.DeviceAwait,
-			"reasonBits", uint16(reasons), "debtRises", s.debtRises, "good", s.good,
-			"acceptedSequence", s.acceptedSequence, "acceptedSample", s.lastAccepted)
+		fields := []any{
+			"tier", historyLoadTierName(s.level),
+			"duty", gtronlog.Pct(float64(s.dutyPPM()) / 10_000),
+			"l0", p.L0Sublevels,
+			"debt", gtronlog.Bytes(p.CompactionDebt),
+		}
+		if s.hard {
+			fields = append(fields, "hard", true)
+		}
+		if p.DeviceAvailable {
+			fields = append(fields, "await", gtronlog.Duration(p.DeviceAwait))
+		}
+		if reasonText := formatHistoryLoadReasons(reasons); reasonText != "" {
+			fields = append(fields, "reason", reasonText)
+		}
+		if suppressed > 0 {
+			fields = append(fields, "suppressed", suppressed)
+		}
+		logBudget("Storage budget changed", fields...)
+		if coldSnapshotLog.DebugEnabled() {
+			coldSnapshotLog.Debug("Storage budget details",
+				"level", s.level, "hard", s.hard, "dutyPPM", s.dutyPPM(),
+				"reasonBits", uint16(reasons), "debtRises", s.debtRises, "good", s.good,
+				"deviceKnown", p.DeviceAvailable, "deviceQueueMilli", p.DeviceQueueMilli,
+				"acceptedSequence", s.acceptedSequence, "acceptedSample", s.lastAccepted)
+		}
 	}
+}
+
+func historyLoadTierName(level int) string {
+	switch level {
+	case 1:
+		return "pressured"
+	case 2:
+		return "recovering"
+	case 3:
+		return "healthy"
+	default:
+		return "unknown"
+	}
+}
+
+func formatHistoryLoadReasons(reasons historyLoadReason) string {
+	if reasons == 0 {
+		return ""
+	}
+	var names []string
+	for _, entry := range historyLoadReasonMetrics {
+		if reasons&entry.bit != 0 {
+			names = append(names, strings.ReplaceAll(entry.name, "_", "-"))
+		}
+	}
+	return strings.Join(names, ",")
 }
 
 func boolGauge(value bool) int64 {

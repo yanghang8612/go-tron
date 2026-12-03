@@ -37,6 +37,8 @@ import (
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
 )
 
+var freezerLog = gtronlog.NewModule("db/freezer")
+
 // FreezerTableSize defines the maximum size of a freezer data file (one
 // shard). Above this threshold a new file is opened.
 //
@@ -244,11 +246,11 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 	// Ensure the datadir is not a symbolic link if it exists.
 	if info, err := os.Lstat(datadir); !os.IsNotExist(err) {
 		if info == nil {
-			gtronlog.Warn("Could not Lstat the database", "path", datadir)
+			freezerLog.Warn("Could not Lstat ancient database", "path", datadir)
 			return nil, errors.New("lstat failed")
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			gtronlog.Warn("Symbolic link ancient database is not supported", "path", datadir)
+			freezerLog.Warn("Symlink ancient database unsupported", "path", datadir)
 			return nil, errSymlinkDatadir
 		}
 	}
@@ -364,16 +366,16 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 			// Orphan cleanup is a space-reclamation repair. A transient unlink or
 			// directory-sync error must not make an otherwise valid index unusable;
 			// regular index maintenance retries the same cleanup.
-			gtronlog.Warn("Could not clean unreferenced transaction index runs", "database", datadir, "err", cleanupErr)
+			freezerLog.Warn("Orphan tx-index cleanup failed", "db", datadir, "err", cleanupErr)
 		} else if cleanup.Files > 0 {
-			gtronlog.Info("Cleaned unreferenced transaction index runs", "database", datadir, "files", cleanup.Files, "bytes", cleanup.Bytes)
+			freezerLog.Info("Cleaned orphan tx-index runs", "db", datadir, "files", cleanup.Files, "size", gtronlog.Bytes(cleanup.Bytes))
 		}
 	}
 
 	// Create the write batch.
 	freezer.writeBatch = newFreezerBatch(freezer)
 
-	gtronlog.Info("Opened ancient database", "database", datadir, "readonly", readonly)
+	freezerLog.Info("Ancient database opened", "db", datadir, "readonly", readonly)
 	return freezer, nil
 }
 
@@ -979,12 +981,12 @@ func (f *Freezer) loadPersistedRepairStats() {
 		return
 	}
 	if err != nil {
-		gtronlog.Warn("Could not read ancient database repair diagnostics", "database", f.datadir, "err", err)
+		freezerLog.Warn("Failed to read repair diagnostics", "db", f.datadir, "err", err)
 		return
 	}
 	var repair RepairStats
 	if err := json.Unmarshal(data, &repair); err != nil {
-		gtronlog.Warn("Could not decode ancient database repair diagnostics", "database", f.datadir, "err", err)
+		freezerLog.Warn("Failed to decode repair diagnostics", "db", f.datadir, "err", err)
 		return
 	}
 	if repair.Applied {
@@ -1044,7 +1046,7 @@ func (f *Freezer) ModifyAncients(fn func(AncientWriteOp) error) (writeSize int64
 			for name, table := range f.tables {
 				err := table.truncateHead(prevItem)
 				if err != nil {
-					gtronlog.Error("Freezer table roll-back failed", "table", name, "index", prevItem, "err", err)
+					freezerLog.Error("Freezer table rollback failed", "table", name, "index", prevItem, "err", err)
 				}
 			}
 		}
@@ -1282,13 +1284,12 @@ func (f *Freezer) repair() error {
 		f.repairStats = repair
 		f.repairMetrics.update(repair, true)
 		if err := f.persistRepairStats(repair); err != nil {
-			gtronlog.Warn("Could not persist ancient database repair diagnostics", "database", f.datadir, "err", err)
+			freezerLog.Warn("Failed to persist repair diagnostics", "db", f.datadir, "err", err)
 		}
-		gtronlog.Warn("Repaired ancient database table bounds",
-			"database", f.datadir,
+		freezerLog.Warn("Repaired ancient table bounds",
+			"db", f.datadir,
 			"targetHead", repair.TargetHead,
 			"targetTail", repair.TargetTail,
-			"recordedAt", repair.RecordedAt,
 			"tables", len(repair.Tables),
 		)
 	}

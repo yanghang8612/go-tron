@@ -7,6 +7,7 @@ import (
 	"sort"
 	"time"
 
+	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/core/maintenance"
 )
 
@@ -255,16 +256,20 @@ func (r *Runner) tryCompactEventLogs(ctx context.Context, busy bool) (EventLogCo
 		} else {
 			r.compactionBudget.eventLogCompactHintBlk = evRes.FromBlock
 		}
-		coldSnapshotLog.Info("Compacted cold event-log segments",
-			"fromBlock", evRes.FromBlock,
-			"toBlock", evRes.ToBlock,
+		fields := []any{
+			"from", evRes.FromBlock,
+			"to", evRes.ToBlock,
 			"sources", evRes.SourceSegments,
-			"beforeBytes", evRes.SourceMainBytes+evRes.SourceIndexBytes,
-			"afterBytes", evRes.NewMainBytes+evRes.NewIndexBytes,
-			"savedBytes", evRes.BytesSaved,
+			"before", gtronlog.Bytes(evRes.SourceMainBytes + evRes.SourceIndexBytes),
+			"after", gtronlog.Bytes(evRes.NewMainBytes + evRes.NewIndexBytes),
+			"saved", gtronlog.Bytes(evRes.BytesSaved),
 			"deletedFiles", evRes.DeletedFiles,
-			"retiredTrimmed", evRes.RetiredTrimmed,
-			"busy", busy)
+			"busy", busy,
+		}
+		if evRes.RetiredTrimmed > 0 {
+			fields = append(fields, "retiredTrimmed", evRes.RetiredTrimmed)
+		}
+		coldSnapshotLog.Info("Compacted event-log segments", fields...)
 		return evRes, true, nil
 	}
 	if evRes.Generation > 0 {

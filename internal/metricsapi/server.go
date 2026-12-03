@@ -22,7 +22,7 @@ import (
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
 )
 
-var log = gtronlog.NewModule("metricsapi")
+var log = gtronlog.NewModule("api/metrics")
 
 // Server hosts Prometheus metrics. It implements node.Lifecycle.
 type Server struct {

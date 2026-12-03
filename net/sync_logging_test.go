@@ -83,22 +83,60 @@ func TestSync_BatchSummaryReportedOnInterval(t *testing.T) {
 	for _, line := range strings.Split(out, "\n") {
 		if strings.Contains(line, "Sync import diagnostics") {
 			detail = line
-		} else if strings.Contains(line, "Sync import progress") {
+		} else if strings.Contains(line, `msg="Imported blocks"`) {
 			summary = line
 		}
 	}
 	if summary == "" {
-		t.Fatalf("expected 'Sync import progress' summary line, got:\n%s", out)
+		t.Fatalf("expected 'Imported blocks' summary line, got:\n%s", out)
 	}
 	for _, k := range []string{
-		"window=",
 		"head=",
 		"blocks=",
 		"txs=",
-		"blocksPerSec=",
-		"txsPerSec=",
+		"blk/s=",
+		"tx/s=",
+		"energy/s=",
+		"peers=",
+		"peersTotal=",
+		"buf=",
+		"alloc=",
+		"sys=",
+		"elapsed=",
+	} {
+		if !strings.Contains(summary, k) {
+			t.Errorf("missing key %q in summary line:\n%s", k, summary)
+		}
+	}
+	for _, k := range []string{
+		"target=",
+		"progress=",
+		"speedWindow=",
+		"avgBlocks/s=",
+		"minBlocks/s=",
+		"maxBlocks/s=",
+		"eta=",
+		"execElapsed=",
+		"applyElapsed=",
+		"vmMsPerVMTx=",
+		"vmNsPerRawEnergy=",
+		"outsideTxMsPerBlock=",
+		"stateCommitNsPerUpdate=",
+		"persistMetadataBytesPerTx=",
+		"statePrefetchEnqueued=",
+		"slowPhase=",
+		"syncStageComplete=",
+		"peer=",
+	} {
+		if strings.Contains(summary, k) {
+			t.Errorf("diagnostic key %q leaked into compact summary:\n%s", k, summary)
+		}
+	}
+	if detail == "" {
+		t.Fatalf("expected debug detail line, got:\n%s", out)
+	}
+	for _, k := range []string{
 		"txsPerBlock=",
-		"energyPerSec=",
 		"energyPerBlock=",
 		"energyPerTx=",
 		"vmTxsPerBlock=",
@@ -121,48 +159,13 @@ func TestSync_BatchSummaryReportedOnInterval(t *testing.T) {
 		"transactionMsPerTx=",
 		"rewardsMsPerBlock=",
 		"blockStatsMsPerBlock=",
+		"inflight=",
 		"stateCommitMsPerBlock=",
 		"commitmentUpdatesPerBlock=",
 		"stateCommitNsPerUpdate=",
 		"persistMsPerBlock=",
 		"persistMetadataBytesPerBlock=",
 		"persistMetadataBytesPerTx=",
-		"remaining=",
-		"peers=",
-		"activePeers=",
-		"inflight=",
-		"buffered=",
-		"requested=",
-		"retries=",
-	} {
-		if !strings.Contains(summary, k) {
-			t.Errorf("missing key %q in summary line:\n%s", k, summary)
-		}
-	}
-	for _, k := range []string{
-		"target=",
-		"progress=",
-		"remain=",
-		"speedWindow=",
-		"avgBlocks/s=",
-		"minBlocks/s=",
-		"maxBlocks/s=",
-		"eta=",
-		"execElapsed=",
-		"applyElapsed=",
-		"statePrefetchEnqueued=",
-		"slowPhase=",
-		"syncStageComplete=",
-		"peer=",
-	} {
-		if strings.Contains(summary, k) {
-			t.Errorf("diagnostic key %q leaked into compact summary:\n%s", k, summary)
-		}
-	}
-	if detail == "" {
-		t.Fatalf("expected debug detail line, got:\n%s", out)
-	}
-	for _, k := range []string{
 		"execElapsed=",
 		"applyElapsed=",
 		"bufferWaitElapsed=",
@@ -269,21 +272,13 @@ func TestReportSegmentInfoIsCompactOperationalStatus(t *testing.T) {
 	out := buf.String()
 	var segmentLine string
 	for _, line := range strings.Split(out, "\n") {
-		if strings.Contains(line, "Sync import progress") {
+		if strings.Contains(line, `msg="Imported blocks"`) {
 			segmentLine = line
 		}
 	}
 	for _, field := range []string{
-		"window=", "head=90", "blocks=20", "txs=40", "blocksPerSec=10", "txsPerSec=20", "remaining=10",
-		"txsPerBlock=2", "energyPerSec=", "energyPerBlock=300.00M", "energyPerTx=150.00M",
-		"vmTxsPerBlock=", "nativeTxsPerBlock=", "vmTxSharePct=", "rawEnergyPerSec=", "rawEnergyPerVMTx=",
-		"billedToRawEnergyRatio=", "vmMsPerVMTx=", "vmNsPerRawEnergy=",
-		"execBusyPct=", "bufferWaitPct=", "applySamples=20", "applyCoveragePct=100", "importMsPerBlock=", "applyMsPerBlock=",
-		"importOverheadMsPerBlock=", "outsideTxMsPerBlock=", "executeFixedMsPerBlock=", "transactionMsPerTx=",
-		"rewardsMsPerBlock=", "blockStatsMsPerBlock=",
-		"stateCommitMsPerBlock=", "commitmentUpdatesPerBlock=", "stateCommitNsPerUpdate=", "persistMsPerBlock=",
-		"persistMetadataBytesPerBlock=", "persistMetadataBytesPerTx=", "peers=2", "activePeers=1", "inflight=2",
-		"buffered=3", "requested=4", "retries=1",
+		"head=90", "blocks=20", "txs=40", "blk/s=10", "tx/s=20", "energy/s=",
+		"remain=10", "peers=1", "peersTotal=2", "buf=3", "retries=1", "alloc=", "sys=", "elapsed=",
 	} {
 		if !strings.Contains(segmentLine, field) {
 			t.Errorf("missing real-time field %q:\n%s", field, segmentLine)
@@ -292,6 +287,7 @@ func TestReportSegmentInfoIsCompactOperationalStatus(t *testing.T) {
 	for _, field := range []string{
 		"Sync import diagnostics", "execElapsed=", "stateCommit=", "peerState=",
 		"energy=", "txTop=", "stateMutTop=", "stateMutKVTop=",
+		"vmMsPerVMTx=", "outsideTxMsPerBlock=", "persistMetadataBytesPerTx=",
 	} {
 		if strings.Contains(out, field) {
 			t.Errorf("diagnostic field %q emitted at info level:\n%s", field, out)
@@ -523,17 +519,19 @@ func TestReportCalendarProgressEmitsDueWindows(t *testing.T) {
 	ss.reportCalendarProgress(boundary)
 
 	out := buf.String()
-	if got := strings.Count(out, `msg="Sync progress"`); got != 3 {
+	if got := strings.Count(out, `msg="Sync window summary"`); got != 3 {
 		t.Fatalf("progress line count = %d, want 3:\n%s", got, out)
 	}
 	for _, field := range []string{
 		"window=5m", "window=30m", "window=1h",
-		"from=", "to=", "coveragePct=100", "warming=false", "head=90", "target=100",
-		"chainProgressPct=90", "remaining=10", "windowBlocks=", "avgBlocksPerSec=", "minBlocksPerSec=", "maxBlocksPerSec=", "eta=",
+		"head=90", "progress=90", "remain=10", "blocks=", "avg=", "min=", "max=", "eta=",
 	} {
 		if !strings.Contains(out, field) {
 			t.Errorf("missing progress field %q:\n%s", field, out)
 		}
+	}
+	if strings.Contains(out, "warming=") || strings.Contains(out, "from=") {
+		t.Errorf("unexpected warmup/timestamp fields on full window:\n%s", out)
 	}
 }
 

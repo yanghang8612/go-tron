@@ -22,7 +22,6 @@ import (
 	"os"
 
 	"github.com/ethereum/go-ethereum/rlp"
-	gtronlog "github.com/tronprotocol/go-tron/common/log"
 )
 
 const (
@@ -111,7 +110,7 @@ func decodeV2(file *os.File) *freezerTableMeta {
 		return nil
 	}
 	if o.Offset > math.MaxInt64 {
-		gtronlog.Error("Invalid flushOffset in freezer metadata", "offset", o.Offset, "file", file.Name())
+		freezerLog.Error("Invalid flushOffset in metadata", "offset", o.Offset, "file", file.Name())
 		return nil
 	}
 	return &freezerTableMeta{

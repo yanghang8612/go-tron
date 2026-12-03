@@ -7,10 +7,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	ethcommon "github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/metrics"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -370,7 +370,7 @@ func watchdogLogWithPeerHead(peer *p2p.Peer, head, peerHead uint64, stalledFor t
 	if peerHead > 0 {
 		fields = append(fields, "peerHead", peerHead)
 	}
-	fields = append(fields, "stalledFor", ethcommon.PrettyDuration(stalledFor))
+	fields = append(fields, "stalledFor", gtronlog.Duration(stalledFor))
 	syncLog.Info("Polling peer (chain stalled)", fields...)
 }
 
@@ -545,24 +545,21 @@ func (ss *SyncService) reportCalendarProgress(boundary time.Time) {
 		warming := coverage < syncProgressMinETACoverage
 		ctx := []any{
 			"window", window.label,
-			"from", window.from.Format(time.RFC3339),
-			"to", boundary.Format(time.RFC3339),
-			"coveragePct", round2(coverage),
-			"warming", warming,
 			"head", status.AppliedTip,
-			"target", target,
-			"chainProgressPct", round2(progress),
-			"remaining", status.Remaining,
-			"windowBlocks", round2(speed.Blocks),
-			"avgBlocksPerSec", round2(speed.Average),
-			"minBlocksPerSec", round2(speed.Minimum),
-			"maxBlocksPerSec", round2(speed.Maximum),
+			"progress", gtronlog.Pct(progress),
+			"remain", status.Remaining,
+			"blocks", int64(speed.Blocks + 0.5),
+			"avg", gtronlog.Rate(speed.Average),
+			"min", gtronlog.Rate(speed.Minimum),
+			"max", gtronlog.Rate(speed.Maximum),
 		}
-		if !warming && speed.Average > 0 && status.Remaining > 0 {
+		if warming {
+			ctx = append(ctx, "warming", true, "coverage", gtronlog.Pct(coverage))
+		} else if speed.Average > 0 && status.Remaining > 0 {
 			etaSec := float64(status.Remaining) / speed.Average
-			ctx = append(ctx, "eta", ethcommon.PrettyDuration(time.Duration(etaSec*float64(time.Second))))
+			ctx = append(ctx, "eta", gtronlog.ETA(time.Duration(etaSec*float64(time.Second))))
 		}
-		syncLog.Info("Sync progress", ctx...)
+		syncLog.Info("Sync window summary", ctx...)
 	}
 }
 
@@ -4458,8 +4455,9 @@ func (ss *SyncService) snapshotDiagnosticsLocked() syncdl.Diagnostics {
 	return syncdl.NewDiagnostics(len(ss.blockBuffer), len(ss.requested), len(ss.retryList), peers)
 }
 
-// reportSegment emits the throttled "Sync import progress" summary. Called
-// without ss.mu held.
+// reportSegment emits the throttled compact "Imported blocks" summary at INFO
+// and moves micro-profiling breakdowns to "Sync import diagnostics" at DEBUG.
+// Called without ss.mu held.
 func (ss *SyncService) reportSegment(s tsync.Snapshot, diag syncdl.Diagnostics, head uint64, remain int64, peer *p2p.Peer) {
 	now := time.Now()
 	elapsed := now.Sub(s.StartTime)
@@ -4470,15 +4468,68 @@ func (ss *SyncService) reportSegment(s tsync.Snapshot, diag syncdl.Diagnostics, 
 	energyPerSec := formatCompactEnergy(obs.EnergyPerSec)
 	updateSyncImportWindowMetrics(now, elapsed, s, obs, diag)
 	ss.stats.RecordSpeed(now, s.Blocks, elapsed)
+
 	ctx := []any{
-		"window", ethcommon.PrettyDuration(elapsed),
 		"head", head,
 		"blocks", s.Blocks,
 		"txs", s.Txs,
-		"blocksPerSec", round2(obs.BlocksPerSec),
-		"txsPerSec", round2(obs.TxsPerSec),
+		"blk/s", gtronlog.Rate(obs.BlocksPerSec),
+		"tx/s", gtronlog.Rate(obs.TxsPerSec),
+		"energy/s", gtronlog.Compact(obs.EnergyPerSec),
+	}
+	if ss.chain != nil {
+		if cur := ss.chain.CurrentBlock(); cur != nil && cur.Timestamp() > 0 {
+			blockTime := time.UnixMilli(cur.Timestamp())
+			if now.Sub(blockTime) > time.Minute {
+				ctx = append(ctx, "age", gtronlog.Age(blockTime))
+			}
+		}
+	}
+	if remain > 0 {
+		ctx = append(ctx, "remain", remain)
+		if diag.Inflight == 0 {
+			ctx = append(ctx, "inflight", 0)
+		}
+	}
+	ctx = append(ctx,
+		"peers", diag.ActivePeerCount,
+		"peersTotal", diag.PeerCount,
+		"buf", diag.BlockBufferLen,
+	)
+	if diag.RetryListLen > 0 {
+		ctx = append(ctx, "retries", diag.RetryListLen)
+	}
+	if obs.BufferWaitRatio > 0.10 {
+		ctx = append(ctx, "bufWait", gtronlog.PctRatio(obs.BufferWaitRatio))
+	}
+	ctx = gtronlog.AppendMemStats(ctx)
+	ctx = append(ctx, "elapsed", gtronlog.Duration(elapsed))
+	syncLog.Info("Imported blocks", ctx...)
+
+	// Detailed execution diagnostics are intentionally opt-in. Besides keeping
+	// the normal operator log compact, this guard avoids building a large field
+	// slice on every reporting interval when net/sync debug logging is disabled.
+	if !syncLog.DebugEnabled() {
+		return
+	}
+	txTop := tsync.TopTxKindsString(s.TxKinds, 5)
+	if txTop == "" {
+		txTop = "none"
+	}
+	stateMutTop := s.ApplyStats.StateCommitDetail.Mutations.TopKindsString(3)
+	if stateMutTop == "" {
+		stateMutTop = "none"
+	}
+	stateMutKVTop := s.ApplyStats.StateCommitDetail.Mutations.TopKVDomainsString(3)
+	if stateMutKVTop == "" {
+		stateMutKVTop = "none"
+	}
+	detail := []any{
+		"blocks", s.Blocks,
+		"txs", s.Txs,
+		"head", head,
+		"elapsed", gtronlog.Duration(elapsed),
 		"txsPerBlock", round2(obs.TxsPerBlock),
-		"energyPerSec", energyPerSec,
 		"energyPerBlock", formatCompactEnergy(obs.EnergyPerBlock),
 		"energyPerTx", formatCompactEnergy(obs.EnergyPerTx),
 		"vmTxsPerBlock", round2(obs.VMTransactionsPerBlock),
@@ -4509,74 +4560,41 @@ func (ss *SyncService) reportSegment(s tsync.Snapshot, diag syncdl.Diagnostics, 
 		"persistMsPerBlock", round2(obs.PersistMillisPerBlock),
 		"persistMetadataBytesPerBlock", round2(obs.PersistMetadataBytesPerBlock),
 		"persistMetadataBytesPerTx", round2(obs.PersistMetadataBytesPerTx),
-		"remaining", remain,
-		"peers", diag.PeerCount,
-		"activePeers", diag.ActivePeerCount,
-		"inflight", diag.Inflight,
-		"buffered", diag.BlockBufferLen,
-		"requested", diag.RequestedLen,
-		"retries", diag.RetryListLen,
-	}
-	syncLog.Info("Sync import progress", ctx...)
-
-	// Detailed execution diagnostics are intentionally opt-in. Besides keeping
-	// the normal operator log compact, this guard avoids building a large field
-	// slice on every reporting interval when net/sync debug logging is disabled.
-	if !syncLog.DebugEnabled() {
-		return
-	}
-	txTop := tsync.TopTxKindsString(s.TxKinds, 5)
-	if txTop == "" {
-		txTop = "none"
-	}
-	stateMutTop := s.ApplyStats.StateCommitDetail.Mutations.TopKindsString(3)
-	if stateMutTop == "" {
-		stateMutTop = "none"
-	}
-	stateMutKVTop := s.ApplyStats.StateCommitDetail.Mutations.TopKVDomainsString(3)
-	if stateMutKVTop == "" {
-		stateMutKVTop = "none"
-	}
-	detail := []any{
-		"blocks", s.Blocks,
-		"txs", s.Txs,
-		"head", head,
-		"elapsed", ethcommon.PrettyDuration(elapsed),
-		"execElapsed", ethcommon.PrettyDuration(s.ExecElapsed),
-		"applyElapsed", ethcommon.PrettyDuration(s.ApplyStats.Total()),
-		"bufferWaitElapsed", ethcommon.PrettyDuration(s.BufferWaitElapsed),
-		"validate", ethcommon.PrettyDuration(s.ApplyStats.Validate),
-		"execute", ethcommon.PrettyDuration(s.ApplyStats.Execute),
-		"transactionExecute", ethcommon.PrettyDuration(s.ApplyStats.TransactionExecute),
-		"accountStateRoot", ethcommon.PrettyDuration(s.ApplyStats.AccountStateRoot),
-		"adaptiveEnergy", ethcommon.PrettyDuration(s.ApplyStats.AdaptiveEnergy),
-		"rewards", ethcommon.PrettyDuration(s.ApplyStats.Rewards),
-		"shieldedFinalize", ethcommon.PrettyDuration(s.ApplyStats.ShieldedFinalize),
-		"witnessFlush", ethcommon.PrettyDuration(s.ApplyStats.WitnessFlush),
-		"blockStatistics", ethcommon.PrettyDuration(s.ApplyStats.BlockStatistics),
+		"execElapsed", gtronlog.Duration(s.ExecElapsed),
+		"applyElapsed", gtronlog.Duration(s.ApplyStats.Total()),
+		"bufferWaitElapsed", gtronlog.Duration(s.BufferWaitElapsed),
+		"validate", gtronlog.Duration(s.ApplyStats.Validate),
+		"execute", gtronlog.Duration(s.ApplyStats.Execute),
+		"transactionExecute", gtronlog.Duration(s.ApplyStats.TransactionExecute),
+		"accountStateRoot", gtronlog.Duration(s.ApplyStats.AccountStateRoot),
+		"adaptiveEnergy", gtronlog.Duration(s.ApplyStats.AdaptiveEnergy),
+		"rewards", gtronlog.Duration(s.ApplyStats.Rewards),
+		"shieldedFinalize", gtronlog.Duration(s.ApplyStats.ShieldedFinalize),
+		"witnessFlush", gtronlog.Duration(s.ApplyStats.WitnessFlush),
+		"blockStatistics", gtronlog.Duration(s.ApplyStats.BlockStatistics),
 		"energy", formatCompactEnergy(float64(s.ApplyStats.EnergyUsageTotal)),
 		"energyPerSec", energyPerSec,
 		"vmTransactions", s.ApplyStats.VMTransactions,
 		"nativeTransactions", s.ApplyStats.NativeTransactions,
-		"vmExecution", ethcommon.PrettyDuration(s.ApplyStats.VMExecution),
+		"vmExecution", gtronlog.Duration(s.ApplyStats.VMExecution),
 		"vmRawEnergy", formatCompactEnergy(float64(s.ApplyStats.VMRawEnergyUsage)),
-		"maintenance", ethcommon.PrettyDuration(s.ApplyStats.Maintenance),
-		"stateCommit", ethcommon.PrettyDuration(s.ApplyStats.StateCommit),
-		"stateCommitMeasured", ethcommon.PrettyDuration(s.ApplyStats.StateCommitDetail.Total()),
-		"stateCommitPrepare", ethcommon.PrettyDuration(s.ApplyStats.StateCommitDetail.Prepare),
-		"stateCommitFlatWrite", ethcommon.PrettyDuration(s.ApplyStats.StateCommitDetail.FlatWrite),
-		"stateCommitFlatFlush", ethcommon.PrettyDuration(s.ApplyStats.StateCommitDetail.FlatFlush),
-		"stateCommitKVCompute", ethcommon.PrettyDuration(s.ApplyStats.StateCommitDetail.KVCompute),
-		"stateCommitKVNodes", ethcommon.PrettyDuration(s.ApplyStats.StateCommitDetail.KVNodeWrite),
-		"stateCommitAccountTrieUpdate", ethcommon.PrettyDuration(s.ApplyStats.StateCommitDetail.AccountTrieUpdate),
-		"stateCommitAccountTrieMarshal", ethcommon.PrettyDuration(s.ApplyStats.StateCommitDetail.AccountTrieMarshal),
-		"stateCommitAccountTrieGeneration", ethcommon.PrettyDuration(s.ApplyStats.StateCommitDetail.AccountTrieGeneration),
-		"stateCommitAccountTrieWrite", ethcommon.PrettyDuration(s.ApplyStats.StateCommitDetail.AccountTrieWrite),
-		"stateCommitFinalize", ethcommon.PrettyDuration(s.ApplyStats.StateCommitDetail.Finalize),
-		"stateCommitAccountTrieCommit", ethcommon.PrettyDuration(s.ApplyStats.StateCommitDetail.AccountTrieCommit),
-		"stateCommitTrieNodes", ethcommon.PrettyDuration(s.ApplyStats.StateCommitDetail.TrieNodeWrite),
-		"stateCommitTrieFlush", ethcommon.PrettyDuration(s.ApplyStats.StateCommitDetail.TrieNodeFlush),
-		"stateCommitReopen", ethcommon.PrettyDuration(s.ApplyStats.StateCommitDetail.Reopen),
+		"maintenance", gtronlog.Duration(s.ApplyStats.Maintenance),
+		"stateCommit", gtronlog.Duration(s.ApplyStats.StateCommit),
+		"stateCommitMeasured", gtronlog.Duration(s.ApplyStats.StateCommitDetail.Total()),
+		"stateCommitPrepare", gtronlog.Duration(s.ApplyStats.StateCommitDetail.Prepare),
+		"stateCommitFlatWrite", gtronlog.Duration(s.ApplyStats.StateCommitDetail.FlatWrite),
+		"stateCommitFlatFlush", gtronlog.Duration(s.ApplyStats.StateCommitDetail.FlatFlush),
+		"stateCommitKVCompute", gtronlog.Duration(s.ApplyStats.StateCommitDetail.KVCompute),
+		"stateCommitKVNodes", gtronlog.Duration(s.ApplyStats.StateCommitDetail.KVNodeWrite),
+		"stateCommitAccountTrieUpdate", gtronlog.Duration(s.ApplyStats.StateCommitDetail.AccountTrieUpdate),
+		"stateCommitAccountTrieMarshal", gtronlog.Duration(s.ApplyStats.StateCommitDetail.AccountTrieMarshal),
+		"stateCommitAccountTrieGeneration", gtronlog.Duration(s.ApplyStats.StateCommitDetail.AccountTrieGeneration),
+		"stateCommitAccountTrieWrite", gtronlog.Duration(s.ApplyStats.StateCommitDetail.AccountTrieWrite),
+		"stateCommitFinalize", gtronlog.Duration(s.ApplyStats.StateCommitDetail.Finalize),
+		"stateCommitAccountTrieCommit", gtronlog.Duration(s.ApplyStats.StateCommitDetail.AccountTrieCommit),
+		"stateCommitTrieNodes", gtronlog.Duration(s.ApplyStats.StateCommitDetail.TrieNodeWrite),
+		"stateCommitTrieFlush", gtronlog.Duration(s.ApplyStats.StateCommitDetail.TrieNodeFlush),
+		"stateCommitReopen", gtronlog.Duration(s.ApplyStats.StateCommitDetail.Reopen),
 		"stateCommitAccounts", s.ApplyStats.StateCommitDetail.Accounts,
 		"stateCommitKVAccounts", s.ApplyStats.StateCommitDetail.KVAccounts,
 		"stateCommitKVItems", s.ApplyStats.StateCommitDetail.KVItems,
@@ -4598,22 +4616,23 @@ func (ss *SyncService) reportSegment(s tsync.Snapshot, diag syncdl.Diagnostics, 
 		"stateMutKVPuts", s.ApplyStats.StateCommitDetail.Mutations.KVPutItems,
 		"stateMutKVDeletes", s.ApplyStats.StateCommitDetail.Mutations.KVDeleteItems,
 		"stateMutKVNoops", s.ApplyStats.StateCommitDetail.Mutations.KVNoopItems,
-		"dpUpdate", ethcommon.PrettyDuration(s.ApplyStats.DPUpdate),
-		"persist", ethcommon.PrettyDuration(s.ApplyStats.Persist),
+		"dpUpdate", gtronlog.Duration(s.ApplyStats.DPUpdate),
+		"persist", gtronlog.Duration(s.ApplyStats.Persist),
 		"persistMetadataRecords", s.ApplyStats.PersistDetail.MetadataRecords,
-		"persistMetadataBytes", s.ApplyStats.PersistDetail.MetadataBytes,
+		"persistMetadataBytes", gtronlog.Bytes(s.ApplyStats.PersistDetail.MetadataBytes),
 		"persistTransactionLookupRows", s.ApplyStats.PersistDetail.TransactionLookupRows,
 		"persistTraceAccounts", s.ApplyStats.PersistDetail.TraceAccounts,
-		"hooks", ethcommon.PrettyDuration(s.ApplyStats.Hooks),
+		"hooks", gtronlog.Duration(s.ApplyStats.Hooks),
 		"blockBuffer", diag.BlockBufferLen,
+		"inflight", diag.Inflight,
 		"requested", diag.RequestedLen,
 		"retryList", diag.RetryListLen,
 	}
 	if phase, phaseElapsed := slowestApplyPhase(s.ApplyStats); phase != "" {
-		detail = append(detail, "slowPhase", phase, "slowElapsed", ethcommon.PrettyDuration(phaseElapsed))
+		detail = append(detail, "slowPhase", phase, "slowElapsed", gtronlog.Duration(phaseElapsed))
 	}
 	if phase, phaseElapsed := slowestStateCommitPhase(s.ApplyStats); phase != "" {
-		detail = append(detail, "slowStateCommitPhase", phase, "slowStateCommitElapsed", ethcommon.PrettyDuration(phaseElapsed))
+		detail = append(detail, "slowStateCommitPhase", phase, "slowStateCommitElapsed", gtronlog.Duration(phaseElapsed))
 	}
 	topMutations := s.ApplyStats.StateCommitDetail.Mutations.TopKindsString(10)
 	if topMutations == "" {
@@ -4859,7 +4878,7 @@ func (ss *SyncService) onFetchTimeout(seq uint64, peerID string) {
 	ss.mu.Unlock()
 	syncLog.Warn("Fetch timeout, failing over",
 		"peer", stalePeer.ID(),
-		"timeout", ethcommon.PrettyDuration(ss.fetchTimeout),
+		"timeout", gtronlog.Duration(ss.fetchTimeout),
 		"inflight", inflight)
 	syncdl.ApplyPeerFailoverDispatchPlan(plan, failoverApplier)
 	syncdl.ApplyPeerFailoverAfterDispatchPlan(plan, failoverApplier)
@@ -5202,8 +5221,8 @@ func (ss *SyncService) finishSyncInternal(waitDrain bool) {
 	}
 	if totalElapsed > 0 && totalBlocks > 0 {
 		rate := float64(totalBlocks) * float64(time.Second) / float64(totalElapsed)
-		ctx = append(ctx, "avgBlocksPerSec", round2(rate))
+		ctx = append(ctx, "blk/s", gtronlog.Rate(rate))
 	}
-	ctx = append(ctx, "totalElapsed", ethcommon.PrettyDuration(totalElapsed))
+	ctx = append(ctx, "elapsed", gtronlog.Duration(totalElapsed))
 	syncLog.Info("Sync complete", ctx...)
 }

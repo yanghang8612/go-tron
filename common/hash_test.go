@@ -36,4 +36,7 @@ func TestHexToHash(t *testing.T) {
 	if hex.EncodeToString(h[:]) != hexStr {
 		t.Fatal("round trip failed")
 	}
+	if got := h.TerminalString(); got != "e58f33..80351f" {
+		t.Fatalf("TerminalString = %q, want %q", got, "e58f33..80351f")
+	}
 }

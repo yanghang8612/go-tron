@@ -6,7 +6,6 @@ import (
 	"sync"
 	"time"
 
-	ethcommon "github.com/ethereum/go-ethereum/common"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/consensus/dpos"
@@ -224,7 +223,7 @@ func (p *Producer) reportProduceFailure(slot, slotTimestampMs int64, elapsed tim
 		log.Warn("Block production failing",
 			"slot", slot,
 			"slotTimestampMs", slotTimestampMs,
-			"elapsed", ethcommon.PrettyDuration(elapsed),
+			"elapsed", gtronlog.Duration(elapsed),
 			"err", err)
 		return
 	}
@@ -308,10 +307,10 @@ func (p *Producer) produceBlock(witnessAddr tcommon.Address, timestamp int64) er
 		"number", block.Number(),
 		"hash", block.Hash(),
 		"txs", len(block.Transactions()),
-		"witness", fmt.Sprintf("%x", witnessAddr[:6]),
+		"witness", witnessAddr,
 		"slot", dpos.AbsoluteSlot(timestamp, p.chain.GenesisTimestamp()),
 		"slotTimestampMs", timestamp,
-		"elapsed", ethcommon.PrettyDuration(time.Since(produceStart)))
+		"elapsed", gtronlog.Duration(time.Since(produceStart)))
 
 	if p.BlockCallback != nil {
 		p.BlockCallback(block)

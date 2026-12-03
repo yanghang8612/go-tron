@@ -23,7 +23,7 @@ import (
 
 const DefaultMaxConcurrentStreams = 100
 
-var log = gtronlog.NewModule("grpcapi")
+var log = gtronlog.NewModule("api/grpc")
 
 // Server implements the gRPC Wallet service as a thin adapter over tronapi.Backend.
 // Unimplemented methods return codes.Unimplemented via the embedded stub.

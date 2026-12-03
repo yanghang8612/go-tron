@@ -13,7 +13,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/state/snapshots"
 )
 
-var lifecycleLog = gtronlog.NewModule("core/state/lifecycle")
+var lifecycleLog = gtronlog.NewModule("state/lifecycle")
 
 var errRetiredPruneDeferredForCatchup = errors.New("pruning: retired-file verification deferred for sync catch-up")
 var errStateChangeIndexPruneDeferredForCatchup = errors.New("pruning: state-change index sweep deferred for sync catch-up")
@@ -167,8 +167,12 @@ func (l *SnapshotLifecycle) Start() error {
 		}
 	}
 	go l.loop()
-	lifecycleLog.Info("Domain state snapshot/prune lifecycle started",
-		"snapshotEnabled", l.builder != nil,
+	lifecycleLog.Info("State lifecycle started",
+		"mode", l.pruner.cfg.Policy.Mode,
+		"interval", gtronlog.Duration(l.interval),
+		"snapshots", l.builder != nil,
+		"dir", l.pruner.cfg.SnapshotDir)
+	lifecycleLog.Debug("State lifecycle details",
 		"chainFreezerBuild", l.chainFreezerBuild != nil,
 		"chainLookupPrune", l.chainLookupPrune != nil,
 		"sectionBloomPrune", l.sectionBloomPrune != nil,
@@ -177,10 +181,7 @@ func (l *SnapshotLifecycle) Start() error {
 		"retiredPrune", l.retiredPrune != nil,
 		"deferRetiredPruneWhileSyncing", l.deferRetiredPrune,
 		"deferPruneOnSyncHistoryDeferral", l.deferPruneOnHistory,
-		"deferStateCodePruneWhileSyncing", l.pruner.cfg.DeferStateCodePruneWhileSyncing,
-		"mode", l.pruner.cfg.Policy.Mode,
-		"interval", l.interval,
-		"snapshotDir", l.pruner.cfg.SnapshotDir)
+		"deferStateCodePruneWhileSyncing", l.pruner.cfg.DeferStateCodePruneWhileSyncing)
 	return nil
 }
 

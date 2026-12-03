@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/tronprotocol/go-tron/common"
-	"github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/types"
@@ -175,7 +174,7 @@ func runStoredReplay(ctx *cli.Context, bc *core.BlockChain, historyEnabled bool,
 	}
 	started := time.Now()
 	replayErr := bc.ReplayStoredBlocksToHeight(target, func(progress core.RestartSyncProgress) {
-		log.Info("Offline stored replay", "phase", progress.Phase, "block", progress.Block, "target", progress.Target)
+		nodeLog.Info("Offline stored replay", "phase", progress.Phase, "block", progress.Block, "target", progress.Target)
 	})
 	// The method already drains each staged range and syncs its final buffer.
 	// Explicitly join both queues on failure too before the caller closes stores.

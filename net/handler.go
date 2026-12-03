@@ -11,8 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	ethcommon "github.com/ethereum/go-ethereum/common"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -149,6 +149,8 @@ const (
 	blockStallThresholdDefault     = 60 * time.Second
 	stallEvictIntervalDefault      = 30 * time.Second
 	stallRetentionRatio            = 0.8
+	liveImportReportInterval       = 15 * time.Second
+	periodicStatusHeartbeat        = 5 * time.Minute
 )
 
 type txWorkItem struct {
@@ -224,6 +226,18 @@ type TronHandler struct {
 	wasSyncing          bool
 	blockStallThreshold time.Duration
 	stallEvictInterval  time.Duration
+
+	liveImportMu       sync.Mutex
+	liveImportInterval time.Duration
+	liveImportStart    time.Time
+	liveImportBlocks   int
+	liveImportTxs      int
+	liveImportElapsed  time.Duration
+	liveImportLastHash tcommon.Hash
+
+	statusHeartbeat          *gtronlog.Periodic
+	lastReportedRejectedFull atomic.Uint64
+	txQueueDropLimiter       *gtronlog.IntervalLimiter
 }
 
 // NewTronHandler creates a new TronHandler.
@@ -248,6 +262,9 @@ func NewTronHandler(chain *core.BlockChain, pool *txpool.TxPool, broadcaster *Br
 		fetchBlockCheckInterval: fetchBlockCheckIntervalDefault,
 		blockStallThreshold:     blockStallThresholdDefault,
 		stallEvictInterval:      stallEvictIntervalDefault,
+		liveImportInterval:      liveImportReportInterval,
+		statusHeartbeat:         gtronlog.Every(periodicStatusHeartbeat),
+		txQueueDropLimiter:      gtronlog.NewIntervalLimiter(10 * time.Second),
 	}
 	h.pbftHandler.SetPeersFunc(h.HandshakedPeers)
 	if broadcaster != nil {
@@ -1222,7 +1239,7 @@ func (h *TronHandler) enqueueIncomingTx(peer *p2p.Peer, tx *types.Transaction, b
 		byteSize = 256
 	}
 	if h.txQueueBytes.Load()+int64(byteSize) > maxTxQueueBytes {
-		log.Debug("Drop incoming tx: validation queue byte budget full", "hash", tx.Hash())
+		h.logTxQueueDrop("byte budget full", tx.Hash())
 		return
 	}
 	h.txQueueBytes.Add(int64(byteSize))
@@ -1230,8 +1247,25 @@ func (h *TronHandler) enqueueIncomingTx(peer *p2p.Peer, tx *types.Transaction, b
 	case h.txWorkCh <- txWorkItem{peer: peer, tx: tx, byteSize: byteSize}:
 	default:
 		h.txQueueBytes.Add(-int64(byteSize))
-		log.Debug("Drop incoming tx: validation queue full", "hash", tx.Hash())
+		h.logTxQueueDrop("queue full", tx.Hash())
 	}
+}
+
+func (h *TronHandler) logTxQueueDrop(reason string, hash tcommon.Hash) {
+	if !log.DebugEnabled() {
+		return
+	}
+	if h.txQueueDropLimiter != nil {
+		emit, sup := h.txQueueDropLimiter.Allow(time.Now())
+		if !emit {
+			return
+		}
+		if sup > 0 {
+			log.Debug("Drop incoming tx: validation queue saturated", "reason", reason, "sampleHash", hash, "suppressed", sup)
+			return
+		}
+	}
+	log.Debug("Drop incoming tx: validation queue saturated", "reason", reason, "hash", hash)
 }
 
 func (h *TronHandler) processIncomingTx(peer *p2p.Peer, tx *types.Transaction) {
@@ -1320,7 +1354,7 @@ func (h *TronHandler) checkPeerStatus(now time.Time) {
 	for _, item := range peers {
 		if item.connState == peerStateInit {
 			if !item.connectedAt.IsZero() && now.Sub(item.connectedAt) > handshakeTimeout {
-				log.Debug("App hello timeout, disconnecting peer", "peer", item.peer.ID(), "since", now.Sub(item.connectedAt))
+				log.Debug("App hello timeout, disconnecting peer", "peer", item.peer.ID(), "since", gtronlog.Duration(now.Sub(item.connectedAt)))
 				h.markPeerBad(item.peer.ID())
 				h.disconnectPeer(item.peer, corepb.ReasonCode_TIME_OUT)
 			}
@@ -1332,6 +1366,118 @@ func (h *TronHandler) checkPeerStatus(now time.Time) {
 		}
 	}
 	h.checkBlockStall(now)
+	h.maybeLogPeriodicStatus(now)
+}
+
+func (h *TronHandler) maybeLogPeriodicStatus(now time.Time) {
+	if h == nil || h.statusHeartbeat == nil || !h.statusHeartbeat.Due(now) {
+		return
+	}
+	var total, inbound, outbound int
+	var bestHead uint64
+	h.mu.RLock()
+	for _, ps := range h.peers {
+		if ps == nil || ps.peer == nil || ps.connState != peerStateHandshaked {
+			continue
+		}
+		total++
+		if ps.peer.Inbound() {
+			inbound++
+		} else {
+			outbound++
+		}
+		if ps.headNum > bestHead {
+			bestHead = ps.headNum
+		}
+	}
+	h.mu.RUnlock()
+	if total > 0 {
+		fields := []any{"total", total, "inbound", inbound, "outbound", outbound}
+		if bestHead > 0 {
+			fields = append(fields, "bestHead", bestHead)
+		}
+		p2pStatusLog.Info("Peers status", fields...)
+	}
+	if h.pool != nil {
+		pending, capacity, rejectedFull := h.pool.Stats()
+		prevRejected := h.lastReportedRejectedFull.Swap(rejectedFull)
+		var rejectedDelta uint64
+		if rejectedFull >= prevRejected {
+			rejectedDelta = rejectedFull - prevRejected
+		}
+		if pending > 0 || rejectedDelta > 0 {
+			fields := []any{"pending", pending, "capacity", capacity}
+			if rejectedDelta > 0 {
+				fields = append(fields, "rejectedFull", rejectedDelta)
+			}
+			txpoolStatusLog.Info("Pool status", fields...)
+		}
+	}
+}
+
+func (h *TronHandler) resetLiveBlockImportWindow() {
+	if h == nil {
+		return
+	}
+	h.liveImportMu.Lock()
+	h.liveImportBlocks = 0
+	h.liveImportTxs = 0
+	h.liveImportElapsed = 0
+	h.liveImportStart = time.Time{}
+	h.liveImportLastHash = tcommon.Hash{}
+	h.liveImportMu.Unlock()
+}
+
+func (h *TronHandler) recordLiveBlockImported(block *types.Block, insertElapsed time.Duration, now time.Time) {
+	if h == nil || block == nil {
+		return
+	}
+	interval := h.liveImportInterval
+	if interval <= 0 {
+		interval = liveImportReportInterval
+	}
+	blockHash := block.Hash()
+	h.liveImportMu.Lock()
+	if blockHash != (tcommon.Hash{}) && blockHash == h.liveImportLastHash {
+		h.liveImportMu.Unlock()
+		return
+	}
+	h.liveImportLastHash = blockHash
+	if h.liveImportBlocks == 0 {
+		h.liveImportStart = now
+	}
+	h.liveImportBlocks++
+	h.liveImportTxs += len(block.Transactions())
+	h.liveImportElapsed += insertElapsed
+	wallElapsed := now.Sub(h.liveImportStart)
+	if wallElapsed < interval {
+		h.liveImportMu.Unlock()
+		return
+	}
+	blocks := h.liveImportBlocks
+	txs := h.liveImportTxs
+	execElapsed := h.liveImportElapsed
+	h.liveImportBlocks = 0
+	h.liveImportTxs = 0
+	h.liveImportElapsed = 0
+	h.liveImportStart = time.Time{}
+	h.liveImportMu.Unlock()
+
+	fields := []any{
+		"head", block.Number(),
+		"hash", blockHash,
+		"blocks", blocks,
+		"txs", txs,
+	}
+	if ts := block.Timestamp(); ts > 0 {
+		fields = append(fields, "age", gtronlog.Age(time.UnixMilli(ts)))
+	}
+	if peers := len(h.HandshakedPeers()); peers > 0 {
+		fields = append(fields, "peers", peers, "peersTotal", peers)
+	}
+	fields = gtronlog.AppendMemStats(fields)
+	fields = append(fields, "exec", gtronlog.Duration(execElapsed), "elapsed", gtronlog.Duration(wallElapsed))
+	chainLog.Info("Imported blocks", fields...)
 }
 
 func (h *TronHandler) checkBlockStall(now time.Time) {
@@ -1442,8 +1588,8 @@ func (h *TronHandler) checkBlockStall(now time.Time) {
 			"peerHead", victim.peerHead,
 			"outboundPeers", outboundCount,
 			"totalPeers", totalHandshaked,
-			"lastBlockAgo", ethcommon.PrettyDuration(now.Sub(oldestSeen)),
-			"stalledFor", ethcommon.PrettyDuration(stalledFor))
+			"lastBlockAgo", gtronlog.Duration(now.Sub(oldestSeen)),
+			"stalledFor", gtronlog.Duration(stalledFor))
 		h.server.ForgetApplicationPeer(victim.ps.peer, victim.from)
 		h.disconnectPeer(victim.ps.peer, corepb.ReasonCode_BAD_PROTOCOL)
 	}
@@ -1465,8 +1611,8 @@ func (h *TronHandler) checkBlockStall(now time.Time) {
 					"head", headNum,
 					"peerHead", cand.peerHead,
 					"totalPeers", totalHandshaked,
-					"lastBlockAgo", ethcommon.PrettyDuration(now.Sub(cand.ps.effectiveBlockActivityAt())),
-					"stalledFor", ethcommon.PrettyDuration(stalledFor))
+					"lastBlockAgo", gtronlog.Duration(now.Sub(cand.ps.effectiveBlockActivityAt())),
+					"stalledFor", gtronlog.Duration(stalledFor))
 				h.disconnectPeer(cand.ps.peer, corepb.ReasonCode_BAD_PROTOCOL)
 			}
 		}
@@ -2078,7 +2224,7 @@ func (h *TronHandler) handleDisconnect(peer *p2p.Peer, payload []byte) {
 			logFields = append(logFields, "peerHead", peerHead)
 		}
 		if !connectedAt.IsZero() {
-			logFields = append(logFields, "age", ethcommon.PrettyDuration(age))
+			logFields = append(logFields, "age", gtronlog.Duration(age))
 		}
 		if msg.Reason == corepb.ReasonCode_LIGHT_NODE_SYNC_FAIL {
 			log.Debug("Peer disconnected", logFields...)
@@ -2096,7 +2242,7 @@ func (h *TronHandler) handleDisconnect(peer *p2p.Peer, payload []byte) {
 			logFields = append(logFields, "peerHead", peerHead)
 		}
 		if !connectedAt.IsZero() {
-			logFields = append(logFields, "age", ethcommon.PrettyDuration(time.Since(connectedAt)))
+			logFields = append(logFields, "age", gtronlog.Duration(time.Since(connectedAt)))
 		}
 		logFields = append(logFields, "err", err)
 		log.Info("Peer disconnected", logFields...)
@@ -2199,7 +2345,10 @@ func (h *TronHandler) reportPeerRateLimited(ps *peerState, code byte, now time.T
 	if ps == nil || ps.peer == nil {
 		return
 	}
-	log.Debug("Peer message rate limited",
+	// Keep per-packet drop logs at Trace so enabling DEBUG cannot amplify a
+	// peer flood into per-packet synchronous log writes; the 1m Warn summary
+	// below reports aggregate drops.
+	log.Trace("Peer message rate limited",
 		"peer", ps.peer.ID(),
 		"msg", p2p.MsgName(code),
 		"code", fmt.Sprintf("0x%02x", code))
@@ -2464,6 +2613,7 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) {
 	// pass (effectiveHead - 1024) then erases the parents of the in-progress
 	// sync range, and every subsequent sync block fails with ErrUnlinkedBlock.
 	if h.syncService != nil && (h.syncService.IsSyncing() || h.syncService.IsPaused()) {
+		h.resetLiveBlockImportWindow()
 		h.clearAdvFetching(block.Hash())
 		h.clearPeerAdvRequest(peer, block.Hash())
 		h.completeNextBlockFetch(block.Hash())
@@ -2518,6 +2668,13 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) {
 	}
 
 	// Otherwise it's a new block broadcast — try to insert
+	var prevHeadNum uint64
+	var prevHeadHash tcommon.Hash
+	if prev := h.chain.CurrentBlock(); prev != nil {
+		prevHeadNum = prev.Number()
+		prevHeadHash = prev.Hash()
+	}
+	insertStart := time.Now()
 	if err := h.chain.InsertBlock(block); err != nil {
 		if errors.Is(err, core.ErrUnlinkedBlock) {
 			if cur := h.chain.CurrentBlock(); cur != nil && block.Number() == cur.Number()+2 && h.hasActiveInFlightNextBlock(cur.Number()+1, time.Now()) {
@@ -2538,7 +2695,11 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) {
 		log.Warn("Block insert failed", "number", block.Number(), "peer", peer.ID(), "err", err)
 		return
 	}
-	log.Debug("Block received", "number", block.Number(), "peer", peer.ID())
+	insertElapsed := time.Since(insertStart)
+	log.Debug("Block received", "number", block.Number(), "peer", peer.ID(), "elapsed", gtronlog.Duration(insertElapsed))
+	if cur := h.chain.CurrentBlock(); cur != nil && cur.Hash() == block.Hash() && (cur.Number() > prevHeadNum || cur.Hash() != prevHeadHash) {
+		h.recordLiveBlockImported(cur, insertElapsed, time.Now())
+	}
 
 	// Witness cheat detection runs only on the advertised-block path,
 	// matching java-tron `BlockMsgHandler.processAdvBlock` line 153 where

@@ -2633,12 +2633,12 @@ func TestPrunePassLogContextOmitsHistoryCursorWhenOnlyCodeChanges(t *testing.T) 
 		}
 		fields[key] = ctx[i+1]
 	}
-	if fields["historyChanged"] != false || fields["targetPruneThrough"] != uint64(80) {
+	if fields["target"] != uint64(80) || fields["codeRows"] != 3 || fields["head"] != uint64(100) {
 		t.Fatalf("base fields = %+v", fields)
 	}
-	for _, key := range []string{"startBlock", "prunedThroughBlock", "prunedThroughTx", "historyBlocksPerSec"} {
+	for _, key := range []string{"from", "to", "blocks", "throughTx", "blk/s", "txRanges", "commitments"} {
 		if _, exists := fields[key]; exists {
-			t.Errorf("history cursor field %q present without history changes: %+v", key, fields)
+			t.Errorf("unexpected zero/history field %q present without history changes: %+v", key, fields)
 		}
 	}
 }
@@ -2660,21 +2660,24 @@ func TestPrunePassLogContextReportsCommittedHistoryCursor(t *testing.T) {
 		fields[key] = ctx[i+1]
 	}
 	want := map[string]any{
-		"headBlock":           uint64(100),
-		"solidifiedBlock":     int64(120),
-		"targetPruneThrough":  uint64(80),
-		"historyChanged":      true,
-		"startBlock":          uint64(41),
-		"prunedThroughBlock":  uint64(43),
-		"prunedThroughTx":     uint64(430),
-		"historyBlocksPerSec": float64(1.5),
-		"txRanges":            2,
-		"changeBlocks":        3,
+		"head":      uint64(100),
+		"target":    uint64(80),
+		"from":      uint64(41),
+		"to":        uint64(43),
+		"blocks":    3,
+		"throughTx": uint64(430),
+		"txRanges":  2,
 	}
 	for key, expected := range want {
 		if fields[key] != expected {
 			t.Errorf("field %q = %#v, want %#v (all fields: %+v)", key, fields[key], expected, fields)
 		}
+	}
+	if _, ok := fields["blk/s"]; !ok {
+		t.Errorf("missing blk/s in fields: %+v", fields)
+	}
+	if _, ok := fields["elapsed"]; !ok {
+		t.Errorf("missing elapsed in fields: %+v", fields)
 	}
 }
 

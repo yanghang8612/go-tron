@@ -29,7 +29,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/ethereum/go-ethereum/log"
+	gtronlog "github.com/tronprotocol/go-tron/common/log"
 )
 
 // handler handles JSON-RPC messages. There is one handler per connection. Note that
@@ -62,7 +62,7 @@ type handler struct {
 	rootCtx              context.Context                // canceled by close()
 	cancelRoot           func()                         // cancel function for rootCtx
 	conn                 jsonWriter                     // where responses will be sent
-	log                  log.Logger
+	log                  gtronlog.Module
 	allowSubscribe       bool
 	batchRequestLimit    int
 	batchResponseMaxSize int
@@ -89,12 +89,12 @@ func newHandler(connCtx context.Context, conn jsonWriter, idgen func() ID, reg *
 		cancelRoot:           cancelRoot,
 		allowSubscribe:       true,
 		serverSubs:           make(map[ID]*Subscription),
-		log:                  log.Root(),
+		log:                  log,
 		batchRequestLimit:    batchRequestLimit,
 		batchResponseMaxSize: batchResponseMaxSize,
 	}
 	if conn.remoteAddr() != "" {
-		h.log = h.log.New("conn", conn.remoteAddr())
+		h.log = h.log.With("conn", conn.remoteAddr())
 	}
 	h.unsubscribeCb = newCallback(reflect.Value{}, reflect.ValueOf(h.unsubscribe))
 	return h
@@ -432,7 +432,7 @@ func (h *handler) handleResponses(batch []*jsonrpcMessage, handleCall func(*json
 		switch {
 		case msg.isResponse():
 			handleResp(msg)
-			h.log.Trace("Handled RPC response", "reqid", idForLog{msg.ID}, "duration", time.Since(start))
+			h.log.Trace("Handled RPC response", "reqid", idForLog{msg.ID}, "elapsed", gtronlog.Duration(time.Since(start)))
 
 		case msg.isNotification():
 			if strings.HasSuffix(msg.Method, notificationMethodSuffix) {
@@ -471,9 +471,7 @@ func (h *handler) handleCallMsg(ctx *callProc, msg *jsonrpcMessage) *jsonrpcMess
 		h.handleCall(ctx, msg)
 		h.log.Debug("RPC notification served",
 			"method", boundedRPCMethodLog(msg.Method),
-			"methodBytes", len(msg.Method),
-			"methodTruncated", len(msg.Method) > maxRPCMethodLogBytes,
-			"duration", time.Since(start))
+			"elapsed", gtronlog.Duration(time.Since(start)))
 		return nil
 
 	case msg.isCall():
@@ -481,16 +479,17 @@ func (h *handler) handleCallMsg(ctx *callProc, msg *jsonrpcMessage) *jsonrpcMess
 		requestID := idForLog{msg.ID}
 		logctx := []any{
 			"method", boundedRPCMethodLog(msg.Method),
-			"methodBytes", len(msg.Method),
-			"methodTruncated", len(msg.Method) > maxRPCMethodLogBytes,
 			"reqid", requestID,
-			"reqidBytes", requestID.Len(),
-			"reqidTruncated", requestID.Truncated(),
-			"duration", time.Since(start),
+		}
+		if len(msg.Method) > maxRPCMethodLogBytes {
+			logctx = append(logctx, "methodBytes", len(msg.Method))
+		}
+		if requestID.Truncated() {
+			logctx = append(logctx, "reqidBytes", requestID.Len())
 		}
 		if resp.Error != nil {
 			logctx = append(logctx,
-				"rpcErrorCode", resp.Error.Code,
+				"code", gtronlog.RawInt(int64(resp.Error.Code)),
 				"err", boundedRPCLogText(resp.Error.Message),
 			)
 			if resp.Error.Data != nil {
@@ -501,17 +500,20 @@ func (h *handler) handleCallMsg(ctx *callProc, msg *jsonrpcMessage) *jsonrpcMess
 				logctx = append(logctx, "hasErrorData", true)
 			}
 			if isRPCClientErrorCode(resp.Error.Code) {
+				logctx = append(logctx, "elapsed", gtronlog.Duration(time.Since(start)))
 				h.log.Debug("RPC request served", logctx...)
 			} else if report, suppressed := rpcServerErrorWarnLimiter.Allow(time.Now()); report {
 				if suppressed > 0 {
-					logctx = append(logctx, "suppressedSinceLastReport", suppressed)
+					logctx = append(logctx, "suppressed", suppressed)
 				}
-				h.log.Warn("RPC request served", logctx...)
+				logctx = append(logctx, "elapsed", gtronlog.Duration(time.Since(start)))
+				h.log.Warn("RPC request failed", logctx...)
 			} else {
-				logctx = append(logctx, "warnSuppressed", true)
-				h.log.Debug("RPC request served", logctx...)
+				logctx = append(logctx, "warnSuppressed", true, "elapsed", gtronlog.Duration(time.Since(start)))
+				h.log.Debug("RPC request failed", logctx...)
 			}
 		} else {
+			logctx = append(logctx, "elapsed", gtronlog.Duration(time.Since(start)))
 			h.log.Debug("RPC request served", logctx...)
 		}
 		return resp
