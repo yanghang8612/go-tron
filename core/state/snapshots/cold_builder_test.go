@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -243,6 +244,47 @@ func TestColdSnapshotPublishedLogReportsOperationalProgress(t *testing.T) {
 		if strings.Contains(out, leaked) {
 			t.Errorf("debug field %q leaked into Info publish line:\n%s", leaked, out)
 		}
+	}
+}
+
+func TestColdSnapshotBuildStartedLoggedOnlyAtDebug(t *testing.T) {
+	runAt := func(lvl slog.Level) string {
+		var buf bytes.Buffer
+		previous := gtronlog.Root()
+		defer gtronlog.SetDefault(previous)
+		gtronlog.SetDefault(gtronlog.NewLogger(gtronlog.LogfmtHandlerWithLevel(&buf, lvl)))
+
+		dir := t.TempDir()
+		db := rawdb.NewMemoryDatabase()
+		owner := coldBuilderOwner(0x6b)
+		for blockNum := uint64(1); blockNum <= 4; blockNum++ {
+			writeColdBuilderChange(t, db, owner, blockNum, blockNum, "previous")
+			writeColdBuilderCanonicalBlock(t, db, blockNum)
+		}
+		runner := NewRunner(&coldBuilderChain{db: db, solidified: 4}, Config{
+			Dir:           dir,
+			Enabled:       true,
+			HistoryWindow: 1,
+			BatchBlocks:   2,
+		})
+		res, err := runner.OnePass()
+		if err != nil || !res.Built {
+			t.Fatalf("OnePass(lvl=%s) = (%+v, %v), want built", lvl, res, err)
+		}
+		return buf.String()
+	}
+
+	infoOut := runAt(gtronlog.LevelInfo)
+	if strings.Contains(infoOut, `msg="History cold snapshot build started"`) {
+		t.Fatalf("unexpected build-started line at Info level:\n%s", infoOut)
+	}
+	if !strings.Contains(infoOut, `msg="Published cold history"`) {
+		t.Fatalf("expected Published cold history at Info level:\n%s", infoOut)
+	}
+
+	debugOut := runAt(gtronlog.LevelDebug)
+	if !strings.Contains(debugOut, `msg="History cold snapshot build started"`) {
+		t.Fatalf("expected build-started line at Debug level:\n%s", debugOut)
 	}
 }
 

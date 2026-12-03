@@ -1043,17 +1043,27 @@ func (bc *BlockChain) InsertBlockWithoutVerify(block *types.Block) error {
 // bc.WaitForFlushSettled() before reading. Production code reading
 // through the buffer overlay is unaffected.
 func (bc *BlockChain) InsertBlock(block *types.Block) error {
+	_, err := bc.InsertBlockTimed(block)
+	return err
+}
+
+// InsertBlockTimed inserts a single block and returns the execution duration
+// measured while holding bc.chainmu (excluding any lock-wait time before
+// acquiring chainmu).
+func (bc *BlockChain) InsertBlockTimed(block *types.Block) (time.Duration, error) {
 	if block == nil {
-		return errors.New("block is nil")
+		return 0, errors.New("block is nil")
 	}
 
 	bc.chainmu.Lock()
 	defer bc.chainmu.Unlock()
 	if bc.closed.Load() {
-		return ErrBlockChainClosed
+		return 0, ErrBlockChainClosed
 	}
 
-	return bc.insertBlockLocked(block)
+	start := time.Now()
+	err := bc.insertBlockLocked(block)
+	return time.Since(start), err
 }
 
 // InsertBlocks applies a fetched canonical range through the same staged block

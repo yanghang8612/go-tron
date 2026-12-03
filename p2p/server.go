@@ -120,6 +120,7 @@ type ServerConfig struct {
 	BootstrapNodes       []string  // built-in fallback peers fed into Discovery.AddBootstrap (e.g. params.MainnetBootstrapNodes)
 	Discovery               Discovery     // optional; nil = no discovery
 	MinActiveConnections    int           // reserved outbound slots out of MaxPeers (0 = no reservation)
+	MaxOutboundPeers        int           // max automatic outbound peers out of MaxPeers (0 = unlimited up to MaxPeers)
 	InboundBanDuration      time.Duration // cooldown for disconnected non-trust inbound IPs (0 = disabled)
 	DisconnectionPolicy     bool          // periodically evict 1 random non-trust inbound peer at capacity
 	DisconnectCheckInterval time.Duration // interval for DisconnectionPolicy (0 = 30s default)
@@ -188,6 +189,20 @@ type Server struct {
 func NewServer(config ServerConfig, handler Handler) *Server {
 	if config.MaxPeers <= 0 {
 		config.MaxPeers = 30
+	}
+	if config.MaxOutboundPeers < 0 {
+		config.MaxOutboundPeers = 0
+	}
+	if config.MaxOutboundPeers > 0 {
+		if config.MaxOutboundPeers > config.MaxPeers {
+			config.MaxOutboundPeers = config.MaxPeers
+		}
+		if config.MinActiveConnections > config.MaxOutboundPeers {
+			config.MaxOutboundPeers = config.MinActiveConnections
+			if config.MaxOutboundPeers > config.MaxPeers {
+				config.MaxOutboundPeers = config.MaxPeers
+			}
+		}
 	}
 	// Apply libp2p handshake defaults.
 	// NetworkID is NOT defaulted: 0 is a valid value (java-tron's libp2p
@@ -362,7 +377,7 @@ func (s *Server) Start() error {
 	// adds explicit seeds and static bootstraps without a startup dial storm.
 	for _, addr := range s.cachedPeerSnapshot() {
 		go func(addr string) {
-			if err := s.AddPeer(addr); err != nil &&
+			if err := s.addPeer(addr, true); err != nil &&
 				!errors.Is(err, errDialThrottled) &&
 				!errors.Is(err, errAlreadyConnected) &&
 				!errors.Is(err, errApplicationPeerRejected) &&
@@ -534,6 +549,10 @@ func (s *Server) Peers() []*Peer {
 // dial throttle: returns errDialThrottled (a sentinel callers may swallow) if
 // a dial to addr was started in the past DialThrottleInterval.
 func (s *Server) AddPeer(addr string) error {
+	return s.addPeer(addr, false)
+}
+
+func (s *Server) addPeer(addr string, autoDial bool) error {
 	select {
 	case <-s.quit:
 		return net.ErrClosed
@@ -544,7 +563,7 @@ func (s *Server) AddPeer(addr string) error {
 	// peer set is full; addPeerConn repeats both checks to close the race with a
 	// concurrent inbound/outbound handshake.
 	s.mu.RLock()
-	full := len(s.peers) >= s.peerLimitForAddrLocked(addr)
+	full := len(s.peers) >= s.peerLimitForAddrLocked(addr) || (autoDial && s.autoOutboundAtLimitLocked(addr))
 	connected := s.isAddrConnectedLocked(addr)
 	s.mu.RUnlock()
 	if full {
@@ -563,7 +582,7 @@ func (s *Server) AddPeer(addr string) error {
 	if err != nil {
 		return err
 	}
-	if err := s.addPeerConn(conn, addr, false); err != nil {
+	if err := s.addPeerConnWithAuto(conn, addr, false, autoDial); err != nil {
 		conn.Close()
 		return err
 	}
@@ -578,7 +597,7 @@ func (s *Server) AddDiscoveredPeer(addr string) {
 	if s.detector != nil {
 		s.detector.AddCandidates([]string{addr})
 	}
-	if err := s.AddPeer(addr); err != nil &&
+	if err := s.addPeer(addr, true); err != nil &&
 		!errors.Is(err, errDialThrottled) &&
 		!errors.Is(err, errAlreadyConnected) &&
 		!errors.Is(err, errApplicationPeerRejected) &&
@@ -860,6 +879,10 @@ func (s *Server) releaseInboundHandshakeSlot(ipKey string) {
 }
 
 func (s *Server) addPeerConn(conn net.Conn, id string, inbound bool) error {
+	return s.addPeerConnWithAuto(conn, id, inbound, false)
+}
+
+func (s *Server) addPeerConnWithAuto(conn net.Conn, id string, inbound bool, autoDial bool) error {
 	// Capacity + dedup + per-IP cap check BEFORE expensive handshake.
 	// Inbound connections defer capacity/same-IP checks to performLibp2pHandshake
 	// so STATUS probes still receive a response and rejected Hellos receive a
@@ -872,7 +895,7 @@ func (s *Server) addPeerConn(conn net.Conn, id string, inbound bool) error {
 	default:
 	}
 	if !inbound {
-		if len(s.peers) >= s.peerLimitForAddrLocked(id) {
+		if len(s.peers) >= s.peerLimitForAddrLocked(id) || (autoDial && s.autoOutboundAtLimitLocked(id)) {
 			s.mu.Unlock()
 			return errPeerCapacity
 		}
@@ -941,7 +964,7 @@ func (s *Server) addPeerConn(conn net.Conn, id string, inbound bool) error {
 			_ = writeDisconnectFrame(conn, compress, p2ppb.DisconnectReason_TOO_MANY_PEERS)
 			return errPeerCapacity
 		}
-	} else if len(s.peers) >= s.peerLimitForAddrLocked(id) {
+	} else if len(s.peers) >= s.peerLimitForAddrLocked(id) || (autoDial && s.autoOutboundAtLimitLocked(id)) {
 		s.mu.Unlock()
 		_ = writeDisconnectFrame(conn, compress, p2ppb.DisconnectReason_TOO_MANY_PEERS)
 		return errPeerCapacity
@@ -1259,6 +1282,27 @@ func (s *Server) peerLimitForAddrLocked(addr string) int {
 	return limit - missing
 }
 
+func (s *Server) outboundPeerCountLocked() int {
+	outbound := 0
+	for _, p := range s.peers {
+		if p != nil && !p.Inbound() {
+			outbound++
+		}
+	}
+	return outbound
+}
+
+// autoOutboundAtLimitLocked reports whether automatic outbound dials for addr
+// should stop so inbound peer slots remain open. Explicit ActiveNodes and
+// SeedNodes are exempt so operator-configured peers always connect up to MaxPeers.
+// The caller must hold s.mu for reading.
+func (s *Server) autoOutboundAtLimitLocked(addr string) bool {
+	if s.config.MaxOutboundPeers <= 0 || s.isActiveOrSeedNode(addr) {
+		return false
+	}
+	return s.outboundPeerCountLocked() >= s.config.MaxOutboundPeers
+}
+
 func (s *Server) inboundPeerLimitLocked(addr string, trusted bool) int {
 	limit := s.config.MaxPeers
 	if limit <= 0 {
@@ -1274,12 +1318,7 @@ func (s *Server) inboundPeerLimitLocked(addr string, trusted bool) int {
 	}
 	reserved := 0
 	if s.config.MinActiveConnections > 0 {
-		outbound := 0
-		for _, p := range s.peers {
-			if p != nil && !p.Inbound() {
-				outbound++
-			}
-		}
+		outbound := s.outboundPeerCountLocked()
 		if s.config.MinActiveConnections > outbound {
 			reserved = s.config.MinActiveConnections - outbound
 		}
@@ -1583,6 +1622,8 @@ func (s *Server) maintainPeers() {
 	}
 	s.mu.RLock()
 	current := len(s.peers)
+	outbound := s.outboundPeerCountLocked()
+	missingConfigured := s.missingConfiguredSlotCountLocked()
 	connected := make(map[string]bool, len(s.peers)*2)
 	for id, p := range s.peers {
 		connected[id] = true
@@ -1597,8 +1638,21 @@ func (s *Server) maintainPeers() {
 	}
 
 	remaining := s.config.MaxPeers - current
+	autoOutboundRemaining := remaining
+	if s.config.MaxOutboundPeers > 0 {
+		if outbound >= s.config.MaxOutboundPeers {
+			autoOutboundRemaining = 0
+		} else if avail := s.config.MaxOutboundPeers - outbound; avail < autoOutboundRemaining {
+			autoOutboundRemaining = avail
+		}
+	}
+	if autoOutboundRemaining == 0 && missingConfigured == 0 {
+		return
+	}
+
 	start := s.maintainPos % len(candidates)
 	considered := 0
+	walkedAuto := autoOutboundRemaining > 0
 	for considered < len(candidates) && remaining > 0 {
 		idx := (start + considered) % len(candidates)
 		addr := candidates[idx]
@@ -1606,21 +1660,36 @@ func (s *Server) maintainPeers() {
 		if connected[addr] {
 			continue
 		}
+		isExplicit := s.isActiveOrSeedNode(addr)
+		if !isExplicit && autoOutboundRemaining == 0 {
+			if missingConfigured == 0 {
+				break
+			}
+			continue
+		}
 		remaining--
-		go func(a string) {
-			if err := s.AddPeer(a); err != nil &&
+		if autoOutboundRemaining > 0 {
+			autoOutboundRemaining--
+		}
+		if isExplicit && missingConfigured > 0 {
+			missingConfigured--
+		}
+		go func(a string, autoDial bool) {
+			if err := s.addPeer(a, autoDial); err != nil &&
 				!errors.Is(err, errDialThrottled) &&
 				!errors.Is(err, errAlreadyConnected) &&
 				!errors.Is(err, errApplicationPeerRejected) &&
 				!errors.Is(err, errPeerCapacity) {
 				log.Debug("Configured peer reconnect failed", "addr", a, "err", err)
 			}
-		}(addr)
+		}(addr, !isExplicit)
 	}
 	// A failed asynchronous dial still consumed this round's tentative slot.
 	// Move the starting point past every candidate considered so a permanently
 	// incompatible prefix cannot starve later bootstrap or cache fallbacks.
-	s.maintainPos = (start + considered) % len(candidates)
+	if walkedAuto {
+		s.maintainPos = (start + considered) % len(candidates)
+	}
 }
 
 func (s *Server) cachedPeerSnapshot() []string {
@@ -1789,6 +1858,14 @@ func (s *Server) MinActiveConnections() int {
 		return 0
 	}
 	return s.config.MinActiveConnections
+}
+
+// MaxOutboundPeers returns the configured automatic outbound peer cap (0 = uncapped up to MaxPeers).
+func (s *Server) MaxOutboundPeers() int {
+	if s == nil {
+		return 0
+	}
+	return s.config.MaxOutboundPeers
 }
 
 // IsTrustedPeer reports whether p belongs to configured trusted IPs, active nodes,

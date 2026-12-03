@@ -196,10 +196,12 @@ type SyncService struct {
 
 	lastPeerJoinAttempt time.Time
 
-	peerRangeRejects            atomic.Uint64
-	lastPeerRangeSummary        atomic.Int64
-	unresponsivePeerDisconnects atomic.Uint64
-	lastPeerDisconnectSummary   atomic.Int64
+	peerRangeRejects               atomic.Uint64
+	lastPeerRangeSummary           atomic.Int64
+	unresponsivePeerDisconnects    atomic.Uint64
+	lastPeerDisconnectSummary      atomic.Int64
+	dishonestPeerDisconnects       atomic.Uint64
+	lastDishonestDisconnectSummary atomic.Int64
 
 	// completeHooks run after a successful sync session has been reset. Hooks
 	// must return promptly; they are intended for non-blocking stage wakeups.
@@ -5086,10 +5088,12 @@ func (ss *SyncService) rejectDishonestSyncPeer(peer *p2p.Peer, sessionGen uint64
 		out            []outboundSyncRequest
 		plan           syncdl.PeerFailoverPlan
 		shouldFinish   bool
+		shouldJoin     bool
 		remainingPeers int
 		recentHashes   []tcommon.Hash
 		removed        bool
 	)
+	now := time.Now()
 	ss.mu.Lock()
 	if ss.syncing && ss.sessionGen == sessionGen {
 		if ps := ss.peers[peer.ID()]; ps != nil {
@@ -5100,7 +5104,7 @@ func (ss *SyncService) rejectDishonestSyncPeer(peer *p2p.Peer, sessionGen uint64
 			ss.removePeerStateLocked(peer.ID(), true)
 			remainingPeers = len(ss.peers)
 			if remainingPeers > 0 {
-				out = ss.fillFetchSlotsLocked(time.Now())
+				out = ss.fillFetchSlotsLocked(now)
 			}
 			progress := ss.sessionProgressLocked()
 			plan = syncdl.PlanPeerFailover(syncdl.PeerFailoverInput{
@@ -5111,6 +5115,10 @@ func (ss *SyncService) rejectDishonestSyncPeer(peer *p2p.Peer, sessionGen uint64
 			syncdl.ApplyPeerFailoverLockedPlan(plan, failoverApplier)
 			if !plan.Reset && len(out) == 0 && progress.ShouldFinish() {
 				shouldFinish = true
+			}
+			if !plan.Reset && !shouldFinish && remainingPeers > 0 && ss.handler != nil &&
+				syncdl.PeerJoinCapacity(remainingPeers, maxParallelSyncPeers) > 0 {
+				shouldJoin = true
 			}
 		}
 	}
@@ -5131,14 +5139,7 @@ func (ss *SyncService) rejectDishonestSyncPeer(peer *p2p.Peer, sessionGen uint64
 		go peer.Close()
 	}
 
-	syncLog.Warn("Disconnecting dishonest sync peer",
-		"peer", peer.ID(),
-		"reason", reason,
-		"inventoryTip", invTip,
-		"helloHead", helloHead,
-		"recentAdvHead", maxAdvNum,
-		"quarantined", quarantined,
-		"remainingPeers", remainingPeers)
+	ss.reportDishonestSyncPeerDisconnect(peer, reason, invTip, helloHead, maxAdvNum, quarantined, remainingPeers)
 
 	if !removed {
 		return
@@ -5148,7 +5149,64 @@ func (ss *SyncService) rejectDishonestSyncPeer(peer *p2p.Peer, sessionGen uint64
 	syncdl.ApplyPeerFailoverAfterDispatchPlan(plan, failoverApplier)
 	if shouldFinish {
 		ss.finishSync()
+		return
 	}
+	if shouldJoin && !ss.stopping.Load() {
+		ss.joinAvailablePeers()
+	}
+}
+
+func (ss *SyncService) reportDishonestSyncPeerDisconnect(peer *p2p.Peer, reason string, invTip, helloHead, maxAdvNum uint64, quarantined bool, remainingPeers int) {
+	if ss == nil || peer == nil {
+		return
+	}
+	syncLog.Debug("Disconnecting dishonest sync peer",
+		"peer", peer.ID(),
+		"reason", reason,
+		"inventoryTip", invTip,
+		"helloHead", helloHead,
+		"recentAdvHead", maxAdvNum,
+		"quarantined", quarantined,
+		"remainingPeers", remainingPeers)
+	ss.dishonestPeerDisconnects.Add(1)
+	now := time.Now()
+	if remainingPeers == 0 {
+		ss.lastDishonestDisconnectSummary.Store(now.UnixNano())
+		count := ss.dishonestPeerDisconnects.Swap(0)
+		if count == 0 {
+			count = 1
+		}
+		syncLog.Warn("Dishonest sync peers disconnected",
+			"disconnectedSinceLastReport", count,
+			"samplePeer", peer.ID(),
+			"sampleReason", reason,
+			"inventoryTip", invTip,
+			"helloHead", helloHead,
+			"recentAdvHead", maxAdvNum,
+			"quarantined", quarantined,
+			"remainingPeers", remainingPeers)
+		return
+	}
+	last := ss.lastDishonestDisconnectSummary.Load()
+	if last != 0 && now.Sub(time.Unix(0, last)) < peerDisconnectSummaryInterval {
+		return
+	}
+	if !ss.lastDishonestDisconnectSummary.CompareAndSwap(last, now.UnixNano()) {
+		return
+	}
+	count := ss.dishonestPeerDisconnects.Swap(0)
+	if count == 0 {
+		return
+	}
+	syncLog.Info("Dishonest sync peers disconnected",
+		"disconnectedSinceLastReport", count,
+		"samplePeer", peer.ID(),
+		"sampleReason", reason,
+		"inventoryTip", invTip,
+		"helloHead", helloHead,
+		"recentAdvHead", maxAdvNum,
+		"quarantined", quarantined,
+		"remainingPeers", remainingPeers)
 }
 
 func (ss *SyncService) finishSync() {

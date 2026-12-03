@@ -230,6 +230,7 @@ type TronHandler struct {
 	liveImportMu       sync.Mutex
 	liveImportInterval time.Duration
 	liveImportStart    time.Time
+	liveImportEnd      time.Time
 	liveImportBlocks   int
 	liveImportTxs      int
 	liveImportElapsed  time.Duration
@@ -1272,6 +1273,11 @@ func (h *TronHandler) processIncomingTx(peer *p2p.Peer, tx *types.Transaction) {
 	if h.chain == nil || h.pool == nil || tx == nil {
 		return
 	}
+	// Skip already-pending or recently-mined transactions before paying for
+	// signature recovery and head state lookup.
+	if h.pool.IsKnown(tx.Hash()) {
+		return
+	}
 	// Drop peer-gossiped txs that fail signature/permission. Mirrors java-tron
 	// Manager.pushTransaction's validateSignature gate.
 	if err := h.chain.ValidateTransaction(tx); err != nil {
@@ -1345,10 +1351,20 @@ func (h *TronHandler) checkPeerStatus(now time.Time) {
 		if h.chain != nil && h.chain.GetBlockByHash(hash) != nil {
 			return true
 		}
-		if h.pool != nil && h.pool.Get(hash) != nil {
+		if h.pool != nil && h.pool.IsKnown(hash) {
 			return true
 		}
 		return false
+	}
+
+	if h.pool != nil {
+		var headTimeMs int64
+		if h.chain != nil {
+			if cur := h.chain.CurrentBlock(); cur != nil {
+				headTimeMs = cur.Timestamp()
+			}
+		}
+		h.pool.PruneExpired(headTimeMs)
 	}
 
 	for _, item := range peers {
@@ -1424,6 +1440,7 @@ func (h *TronHandler) resetLiveBlockImportWindow() {
 	h.liveImportTxs = 0
 	h.liveImportElapsed = 0
 	h.liveImportStart = time.Time{}
+	h.liveImportEnd = time.Time{}
 	h.liveImportLastHash = tcommon.Hash{}
 	h.liveImportMu.Unlock()
 }
@@ -1432,11 +1449,15 @@ func (h *TronHandler) recordLiveBlockImported(block *types.Block, insertElapsed 
 	if h == nil || block == nil {
 		return
 	}
+	if insertElapsed < 0 {
+		insertElapsed = 0
+	}
 	interval := h.liveImportInterval
 	if interval <= 0 {
 		interval = liveImportReportInterval
 	}
 	blockHash := block.Hash()
+	blockStart := now.Add(-insertElapsed)
 	h.liveImportMu.Lock()
 	if blockHash != (tcommon.Hash{}) && blockHash == h.liveImportLastHash {
 		h.liveImportMu.Unlock()
@@ -1444,12 +1465,23 @@ func (h *TronHandler) recordLiveBlockImported(block *types.Block, insertElapsed 
 	}
 	h.liveImportLastHash = blockHash
 	if h.liveImportBlocks == 0 {
-		h.liveImportStart = now
+		h.liveImportStart = blockStart
+		h.liveImportEnd = now
+	} else {
+		if blockStart.Before(h.liveImportStart) {
+			h.liveImportStart = blockStart
+		}
+		if now.After(h.liveImportEnd) {
+			h.liveImportEnd = now
+		}
 	}
 	h.liveImportBlocks++
 	h.liveImportTxs += len(block.Transactions())
 	h.liveImportElapsed += insertElapsed
-	wallElapsed := now.Sub(h.liveImportStart)
+	wallElapsed := h.liveImportEnd.Sub(h.liveImportStart)
+	if wallElapsed < 0 {
+		wallElapsed = 0
+	}
 	if wallElapsed < interval {
 		h.liveImportMu.Unlock()
 		return
@@ -1461,6 +1493,7 @@ func (h *TronHandler) recordLiveBlockImported(block *types.Block, insertElapsed 
 	h.liveImportTxs = 0
 	h.liveImportElapsed = 0
 	h.liveImportStart = time.Time{}
+	h.liveImportEnd = time.Time{}
 	h.liveImportMu.Unlock()
 
 	fields := []any{
@@ -2675,7 +2708,8 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) {
 		prevHeadHash = prev.Hash()
 	}
 	insertStart := time.Now()
-	if err := h.chain.InsertBlock(block); err != nil {
+	insertElapsed, err := h.chain.InsertBlockTimed(block)
+	if err != nil {
 		if errors.Is(err, core.ErrUnlinkedBlock) {
 			if cur := h.chain.CurrentBlock(); cur != nil && block.Number() == cur.Number()+2 && h.hasActiveInFlightNextBlock(cur.Number()+1, time.Now()) {
 				log.Debug("Adv block arrived ahead of in-flight next block; deferring sync",
@@ -2695,10 +2729,15 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) {
 		log.Warn("Block insert failed", "number", block.Number(), "peer", peer.ID(), "err", err)
 		return
 	}
-	insertElapsed := time.Since(insertStart)
-	log.Debug("Block received", "number", block.Number(), "peer", peer.ID(), "elapsed", gtronlog.Duration(insertElapsed))
+	insertDone := time.Now()
+	lockWait := insertDone.Sub(insertStart) - insertElapsed
+	if lockWait >= 10*time.Millisecond {
+		log.Debug("Block received", "number", block.Number(), "peer", peer.ID(), "elapsed", gtronlog.Duration(insertElapsed), "lockWait", gtronlog.Duration(lockWait))
+	} else {
+		log.Debug("Block received", "number", block.Number(), "peer", peer.ID(), "elapsed", gtronlog.Duration(insertElapsed))
+	}
 	if cur := h.chain.CurrentBlock(); cur != nil && cur.Hash() == block.Hash() && (cur.Number() > prevHeadNum || cur.Hash() != prevHeadHash) {
-		h.recordLiveBlockImported(cur, insertElapsed, time.Now())
+		h.recordLiveBlockImported(cur, insertElapsed, insertDone)
 	}
 
 	// Witness cheat detection runs only on the advertised-block path,
@@ -2933,7 +2972,9 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 				break
 			}
 			hash := tcommon.BytesToHash(id)
-			if h.pool != nil && h.pool.Get(hash) == nil && h.reserveAdvFetch(hash, now) {
+			if h.pool != nil && !h.pool.IsKnown(hash) &&
+				(h.broadcaster == nil || h.broadcaster.GetCachedTx(hash) == nil) &&
+				h.reserveAdvFetch(hash, now) {
 				needed = append(needed, id)
 			}
 		}

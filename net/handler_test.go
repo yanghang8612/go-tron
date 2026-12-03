@@ -1394,3 +1394,59 @@ func TestHandleHelloSkipsOneBlockGapAtLiveTipAndQuarantinesLaggingTimeout(t *tes
 		t.Fatal("expected far-lagging peer TIME_OUT to be quarantined")
 	}
 }
+
+func TestHandleInventorySkipsRecentlyMinedTxAndStatusCheckDoesNotTimeoutPeer(t *testing.T) {
+	bc := makeTestChain(t)
+	pool := txpool.New()
+	h := NewTronHandler(bc, pool, nil)
+	defer h.Stop()
+
+	tx := types.NewTransactionFromPB(&corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Timestamp:  time.Now().UnixMilli(),
+			Expiration: time.Now().Add(time.Minute).UnixMilli(),
+			Contract: []*corepb.Transaction_Contract{{
+				Type: corepb.Transaction_Contract_TransferContract,
+			}},
+		},
+	})
+	minedBlock := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:    1,
+				Timestamp: time.Now().UnixMilli(),
+			},
+		},
+		Transactions: []*corepb.Transaction{tx.Proto()},
+	})
+	pool.OnBlock(minedBlock)
+
+	c1, c2 := stdnet.Pipe()
+	p := p2p.NewPeer(c1, "198.51.100.90:18888", false, h)
+	p.Start()
+	defer p.Stop()
+	defer c2.Close()
+
+	ps := &peerState{peer: p, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+	h.mu.Lock()
+	h.peers[p.ID()] = ps
+	h.mu.Unlock()
+
+	txHash := tx.Hash()
+	invPayload, _ := proto.Marshal(&corepb.Inventory{
+		Type: corepb.Inventory_TRX,
+		Ids:  [][]byte{txHash[:]},
+	})
+	h.handleInventory(p, ps, invPayload)
+	if code, _, ok := readAppFrameFromPipe(t, c2); ok {
+		t.Fatalf("expected handleInventory to skip recently-mined tx, got outbound code=%#x", code)
+	}
+
+	// An expired advRequest for a tx that was already mined must be pruned
+	// without disconnecting the peer for TIME_OUT.
+	ps.recordAdvRequest(txHash, time.Now().Add(-30*time.Second))
+	h.checkPeerStatus(time.Now())
+	if code, _, ok := readAppFrameFromPipe(t, c2); ok {
+		t.Fatalf("expected checkPeerStatus not to disconnect peer for recently-mined tx, got code=%#x", code)
+	}
+}

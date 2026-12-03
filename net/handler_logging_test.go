@@ -98,6 +98,55 @@ func TestLiveBlockImportSummaryAggregatesAndLogs(t *testing.T) {
 	}
 }
 
+func TestLiveBlockImportWindowAnchorsStartAndNeverExceedsElapsed(t *testing.T) {
+	var buf bytes.Buffer
+	prev := gtronlog.Root()
+	defer gtronlog.SetDefault(prev)
+	gtronlog.SetDefault(gtronlog.NewLogger(gtronlog.LogfmtHandlerWithLevel(&buf, gtronlog.LevelInfo)))
+
+	h := &TronHandler{
+		peers:              map[string]*peerState{"p1": {peer: p2p.NewPeer(nil, "p1", false, nil), connState: peerStateHandshaked}},
+		liveImportInterval: 10 * time.Second,
+	}
+	base := time.Now()
+	b1 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 200, Timestamp: base.UnixMilli()}},
+		Transactions: []*corepb.Transaction{{}},
+	})
+	b2 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 201, Timestamp: base.Add(5 * time.Second).UnixMilli()}},
+		Transactions: []*corepb.Transaction{{}, {}},
+	})
+
+	// Block 1 took 6s ending at base (started at base-6s); block 2 took 5s ending at base+5s.
+	// Window spans [base-6s, base+5s] = 11s, so exec=11s == elapsed=11s (never exec > elapsed).
+	h.recordLiveBlockImported(b1, 6*time.Second, base)
+	if buf.Len() != 0 {
+		t.Fatalf("unexpected flush before interval: %s", buf.String())
+	}
+	h.recordLiveBlockImported(b2, 5*time.Second, base.Add(5*time.Second))
+	out := buf.String()
+	for _, want := range []string{`msg="Imported blocks"`, "blocks=2", "txs=3", "exec=11s", "elapsed=11s"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in slow-window log:\n%s", want, out)
+		}
+	}
+
+	// A single slow block exceeding the interval flushes immediately with exec == elapsed.
+	buf.Reset()
+	b3 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 202, Timestamp: base.Add(20 * time.Second).UnixMilli()}},
+		Transactions: []*corepb.Transaction{{}},
+	})
+	h.recordLiveBlockImported(b3, 12*time.Second, base.Add(20*time.Second))
+	out = buf.String()
+	for _, want := range []string{`msg="Imported blocks"`, "blocks=1", "exec=12s", "elapsed=12s"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in single-slow-block log:\n%s", want, out)
+		}
+	}
+}
+
 func TestPeriodicStatusHeartbeatLogsPeersAndPool(t *testing.T) {
 	var buf bytes.Buffer
 	prev := gtronlog.Root()

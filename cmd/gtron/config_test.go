@@ -40,6 +40,7 @@ func makeNodeConfigFlagSet(t *testing.T, argv []string) *cli.Context {
 		p2pPassiveFlag,
 		p2pTrustIPFlag,
 		p2pMinActiveFlag,
+		p2pMaxOutboundFlag,
 		p2pInboundBanFlag,
 		p2pRandomEvictFlag,
 		p2pNodeDetectFlag,
@@ -424,5 +425,32 @@ func TestMakeConfigPhase2To5FlagsAndHelpers(t *testing.T) {
 	}
 	if err := validateExternalIPs("not-an-ip", ""); err == nil {
 		t.Fatal("expected non-IP in --external.ip to fail")
+	}
+}
+
+func TestMakeConfigMaxOutboundPeersDefaultsAndClamping(t *testing.T) {
+	// Default mainnet maxpeers=30 -> auto 2/3 = 20 outbound, 10 reserved inbound.
+	cfgDefault := makeConfig(makeNodeConfigFlagSet(t, nil))
+	if cfgDefault.MaxPeers != 30 || cfgDefault.MinActiveConnections != 3 || cfgDefault.MaxOutboundPeers != 20 {
+		t.Fatalf("default config = max:%d minActive:%d maxOut:%d, want 30/3/20",
+			cfgDefault.MaxPeers, cfgDefault.MinActiveConnections, cfgDefault.MaxOutboundPeers)
+	}
+
+	// Small maxpeers<6 -> no separate outbound cap.
+	cfgSmall := makeConfig(makeNodeConfigFlagSet(t, []string{"--maxpeers", "5"}))
+	if cfgSmall.MaxOutboundPeers != 0 {
+		t.Fatalf("small maxpeers MaxOutboundPeers = %d, want 0", cfgSmall.MaxOutboundPeers)
+	}
+
+	// Explicit 0 disables outbound cap.
+	cfgUnlimited := makeConfig(makeNodeConfigFlagSet(t, []string{"--p2p.max-outbound", "0"}))
+	if cfgUnlimited.MaxOutboundPeers != 0 {
+		t.Fatalf("explicit 0 MaxOutboundPeers = %d, want 0", cfgUnlimited.MaxOutboundPeers)
+	}
+
+	// Explicit value below min-active is clamped up to min-active.
+	cfgClamped := makeConfig(makeNodeConfigFlagSet(t, []string{"--p2p.min-active", "6", "--p2p.max-outbound", "2"}))
+	if cfgClamped.MaxOutboundPeers != 6 {
+		t.Fatalf("clamped MaxOutboundPeers = %d, want 6", cfgClamped.MaxOutboundPeers)
 	}
 }

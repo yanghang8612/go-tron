@@ -42,6 +42,25 @@ func makeConfig(ctx *cli.Context) *node.Config {
 			minActive = 0
 		}
 	}
+	maxOutbound := ctx.Int("p2p.max-outbound")
+	if maxOutbound < 0 {
+		if maxPeers >= 6 {
+			maxOutbound = maxPeers - maxPeers/3
+		} else {
+			maxOutbound = 0
+		}
+	}
+	if maxOutbound > 0 {
+		if maxPeers > 0 && maxOutbound > maxPeers {
+			maxOutbound = maxPeers
+		}
+		if minActive > 0 && maxOutbound < minActive {
+			maxOutbound = minActive
+			if maxPeers > 0 && maxOutbound > maxPeers {
+				maxOutbound = maxPeers
+			}
+		}
+	}
 	inboundBan := ctx.Duration("p2p.inbound-ban")
 	if inboundBan < 0 {
 		if ctx.Bool("dev") {
@@ -78,6 +97,7 @@ func makeConfig(ctx *cli.Context) *node.Config {
 		TrustIPs:                       ctx.StringSlice("p2p.trust-ip"),
 		MaxPeers:                       maxPeers,
 		MinActiveConnections:           minActive,
+		MaxOutboundPeers:               maxOutbound,
 		InboundBanDuration:             inboundBan,
 		DisconnectionPolicy:            ctx.Bool("p2p.random-evict"),
 		NodeDetectEnable:               ctx.Bool("p2p.node-detect"),

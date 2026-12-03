@@ -1725,42 +1725,39 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		return buildEventLogPairFromChain(chainDB, r.cfg.Dir, startBlock, cutoffBlock, EventLogBuildOptions{Version: r.cfg.EventLogVersion, ETL: r.cfg.ETL})
 	}
 	historyBuildStarted := time.Now()
-	buildBlocks := cutoffBlock - startBlock + 1
-	buildTxs := toTxNum - fromTxNum + 1
-	backlogBlocks := uint64(0)
-	if result.EligibleCutoffBlock > cutoffBlock {
-		backlogBlocks = result.EligibleCutoffBlock - cutoffBlock
-	}
-	buildLogContext := []any{
-		"dataset", r.cfg.HistoryDataset,
-		"fromTx", fromTxNum,
-		"toTx", toTxNum,
-		"txs", buildTxs,
-		"fromBlock", startBlock,
-		"toBlock", cutoffBlock,
-		"blocks", buildBlocks,
-		"eligibleCutoffBlock", result.EligibleCutoffBlock,
-		"backlogBlocks", backlogBlocks,
-		"accelerated", result.HistoryAccelerated,
-		"forcedBusy", result.HistoryForcedBusy,
-		"busyResourceReady", result.HistoryBusyResourceReady,
-		"moderateL0", result.HistoryModerateL0,
-		"historyPressure", pressured,
-		"sharedReadWorkers", readOptions.Workers,
-		"sharedChunkCache", readOptions.ChunkCache,
-		"referenceContainer", readOptions.ReferenceContainer,
-		"historyCodecWorkers", readOptions.compressionWorkers(),
-		"sharedReadFallback", readFallback,
-		"hotHistoryBytes", pressure.HotHistoryBytes,
-		"hotHistoryBytesAvailable", pressure.HotHistoryBytesAvailable,
-		"freeBytes", pressure.FreeBytes,
-		"freeBytesAvailable", pressure.FreeBytesAvailable,
-		"minRecovery", result.HistoryMinRecovery,
-	}
-	if result.HistoryAccelerated || result.HistoryForcedBusy {
-		coldSnapshotLog.Debug("History cold snapshot build started", buildLogContext...)
-	} else {
-		coldSnapshotLog.Info("History cold snapshot build started", buildLogContext...)
+	if coldSnapshotLog.DebugEnabled() {
+		buildBlocks := cutoffBlock - startBlock + 1
+		buildTxs := toTxNum - fromTxNum + 1
+		backlogBlocks := uint64(0)
+		if result.EligibleCutoffBlock > cutoffBlock {
+			backlogBlocks = result.EligibleCutoffBlock - cutoffBlock
+		}
+		coldSnapshotLog.Debug("History cold snapshot build started",
+			"dataset", r.cfg.HistoryDataset,
+			"fromTx", fromTxNum,
+			"toTx", toTxNum,
+			"txs", buildTxs,
+			"fromBlock", startBlock,
+			"toBlock", cutoffBlock,
+			"blocks", buildBlocks,
+			"eligibleCutoffBlock", result.EligibleCutoffBlock,
+			"backlogBlocks", backlogBlocks,
+			"accelerated", result.HistoryAccelerated,
+			"forcedBusy", result.HistoryForcedBusy,
+			"busyResourceReady", result.HistoryBusyResourceReady,
+			"moderateL0", result.HistoryModerateL0,
+			"historyPressure", pressured,
+			"sharedReadWorkers", readOptions.Workers,
+			"sharedChunkCache", readOptions.ChunkCache,
+			"referenceContainer", readOptions.ReferenceContainer,
+			"historyCodecWorkers", readOptions.compressionWorkers(),
+			"sharedReadFallback", readFallback,
+			"hotHistoryBytes", pressure.HotHistoryBytes,
+			"hotHistoryBytesAvailable", pressure.HotHistoryBytesAvailable,
+			"freeBytes", pressure.FreeBytes,
+			"freeBytesAvailable", pressure.FreeBytesAvailable,
+			"minRecovery", result.HistoryMinRecovery,
+		)
 	}
 	buildProgress := startColdSnapshotBuildProgress(r.cfg.HistoryDataset, fromTxNum, toTxNum, startBlock, cutoffBlock, result.EligibleCutoffBlock, 0)
 	defer buildProgress.Stop()

@@ -947,3 +947,72 @@ func TestConnectionScopedRemoteSyncFetchedPreventsDuplicateAcrossSessions(t *tes
 		t.Fatalf("expected only block #8 in fetch batch (skipping already-fetched #7), got %d ids", len(fetch.Ids))
 	}
 }
+
+func TestDishonestSyncPeerRejectionBackfillsReplacementPeer(t *testing.T) {
+	bc := makeTestChain(t)
+	for i := int64(1); i <= 6; i++ {
+		if err := bc.InsertBlockWithoutVerify(stubBlock(i, bc.CurrentBlock().Hash())); err != nil {
+			t.Fatalf("insert block %d: %v", i, err)
+		}
+	}
+	h := NewTronHandler(bc, nil, nil)
+	srv := p2p.NewServer(p2p.ServerConfig{MaxPeers: 10}, h)
+	h.SetServer(srv)
+	ss := NewSyncService(bc, h)
+	h.SetSyncService(ss)
+	defer ss.Stop()
+	defer h.Stop()
+
+	c1, c2 := gnet.Pipe()
+	defer c2.Close()
+	badPeer := p2p.NewPeer(c1, "198.51.100.91:18888", false, h)
+	badPeer.Start()
+	defer badPeer.Stop()
+
+	c3, c4 := gnet.Pipe()
+	defer c4.Close()
+	goodPeer := p2p.NewPeer(c3, "198.51.100.92:18888", false, h)
+	goodPeer.Start()
+	defer goodPeer.Stop()
+
+	c5, c6 := gnet.Pipe()
+	defer c6.Close()
+	sparePeer := p2p.NewPeer(c5, "198.51.100.93:18888", false, h)
+	sparePeer.Start()
+	defer sparePeer.Stop()
+
+	// Start with only badPeer and goodPeer handshaked so sparePeer joins later.
+	h.mu.Lock()
+	h.peers[badPeer.ID()] = &peerState{peer: badPeer, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 20, helloHeadNum: 20}
+	h.peers[goodPeer.ID()] = &peerState{peer: goodPeer, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 20, helloHeadNum: 20}
+	h.mu.Unlock()
+
+	ss.StartSyncWithReason(badPeer, "hello")
+	if code, _, ok := readAppFrameFromPipe(t, c2); !ok || code != p2p.MsgSyncBlockChain {
+		t.Fatalf("badPeer initial code=%#x ok=%v, want MsgSyncBlockChain", code, ok)
+	}
+	if code, _, ok := readAppFrameFromPipe(t, c4); !ok || code != p2p.MsgSyncBlockChain {
+		t.Fatalf("goodPeer initial code=%#x ok=%v, want MsgSyncBlockChain", code, ok)
+	}
+
+	// Register sparePeer as handshaked after initial session join, then reject badPeer.
+	h.mu.Lock()
+	h.peers[sparePeer.ID()] = &peerState{peer: sparePeer, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 20, helloHeadNum: 20}
+	h.mu.Unlock()
+
+	headID, _ := bc.BlockIDByNumber(6)
+	lyingInv, _ := proto.Marshal(&corepb.ChainInventory{
+		Ids:       []*corepb.ChainInventory_BlockId{{Hash: headID.Hash[:], Number: 6}},
+		RemainNum: 0,
+	})
+	ss.HandleChainInventory(badPeer, lyingInv)
+
+	// Drain disconnect frame sent to badPeer.
+	if code, _, ok := readAppFrameFromPipe(t, c2); !ok || code != p2p.MsgDisconnect {
+		t.Fatalf("expected MsgDisconnect to badPeer, ok=%v code=%#x", ok, code)
+	}
+	// Replacement sparePeer must be immediately joined and sent MsgSyncBlockChain.
+	if code, _, ok := readAppFrameFromPipe(t, c6); !ok || code != p2p.MsgSyncBlockChain {
+		t.Fatalf("expected replacement sparePeer to receive MsgSyncBlockChain, ok=%v code=%#x", ok, code)
+	}
+}
