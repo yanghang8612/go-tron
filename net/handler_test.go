@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	stdnet "net"
+	"strings"
 	"testing"
 	"time"
 
@@ -1162,5 +1163,234 @@ func TestHandleBlockUnlinkedTriggersSyncAndUpdatesPeerHead(t *testing.T) {
 	}
 	if !ss.IsSyncing() {
 		t.Fatal("expected SyncService.IsSyncing() == true after ErrUnlinkedBlock adv block")
+	}
+}
+
+func TestHedgedBlockFetchConsumesOfferAndSupportsMultiPeerRetry(t *testing.T) {
+	bc := makeTestChain(t) // head = #0, next = #1
+	h := NewTronHandler(bc, txpool.New(), nil)
+	h.fetchBlockTimeout = 30 * time.Millisecond
+	h.fetchBlockCheckInterval = 10 * time.Millisecond
+	h.StartStatusCheck()
+	defer h.Stop()
+
+	makePeer := func(id string, lat time.Duration) (*p2p.Peer, *peerState, stdnet.Conn) {
+		c1, c2 := stdnet.Pipe()
+		p := p2p.NewPeer(c1, id, false, h)
+		p.Start()
+		ps := &peerState{peer: p, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+		ps.recordBlockFetchLatency(lat)
+		h.mu.Lock()
+		h.peers[p.ID()] = ps
+		h.mu.Unlock()
+		return p, ps, c2
+	}
+
+	p1, ps1, c1 := makePeer("hedge-p1:18888", 10*time.Millisecond)
+	defer p1.Stop()
+	defer c1.Close()
+	p2, ps2, c2 := makePeer("hedge-p2:18888", 20*time.Millisecond)
+	defer p2.Stop()
+	defer c2.Close()
+	p3, ps3, c3 := makePeer("hedge-p3:18888", 30*time.Millisecond)
+	defer p3.Stop()
+	defer c3.Close()
+
+	var nextID [32]byte
+	binary.BigEndian.PutUint64(nextID[:8], 1)
+	nextHash := tcommon.BytesToHash(nextID[:])
+	invPayload, _ := proto.Marshal(&corepb.Inventory{
+		Type: corepb.Inventory_BLOCK,
+		Ids:  [][]byte{nextID[:]},
+	})
+
+	// p1 wins initial fetch (consumes p1's advBlockOffer); p2 and p3 record offers.
+	h.handleInventory(p1, ps1, invPayload)
+	code1, _, ok1 := readAppFrameFromPipe(t, c1)
+	if !ok1 || code1 != p2p.MsgFetchInvData {
+		t.Fatalf("expected initial fetch to p1, ok=%v code=%#x", ok1, code1)
+	}
+	if ps1.hasFreshAdvBlockOffer(nextHash, time.Now(), advReceiveTimeout) {
+		t.Fatal("expected initial fetch to consume p1's advBlockOffer")
+	}
+	h.handleInventory(p2, ps2, invPayload)
+	h.handleInventory(p3, ps3, invPayload)
+
+	// 1st hedge targets faster backup p2 (attempt 2).
+	code2, _, ok2 := readAppFrameFromPipe(t, c2)
+	if !ok2 || code2 != p2p.MsgFetchInvData {
+		t.Fatalf("expected 1st hedged fetch to p2, ok=%v code=%#x", ok2, code2)
+	}
+	// 2nd hedge targets remaining backup p3 (attempt 3).
+	code3, _, ok3 := readAppFrameFromPipe(t, c3)
+	if !ok3 || code3 != p2p.MsgFetchInvData {
+		t.Fatalf("expected 2nd hedged fetch to p3, ok=%v code=%#x", ok3, code3)
+	}
+	// p1 must NEVER receive a second adv FETCH_INV_DATA (would trigger java-tron BAD_PROTOCOL).
+	if codeDup, _, okDup := readAppFrameFromPipe(t, c1); okDup {
+		t.Fatalf("unexpected duplicate fetch to p1: code=%#x", codeDup)
+	}
+
+	// Clearing next block fetch clears advRequested on all attempted peers.
+	h.completeNextBlockFetch(nextHash)
+	for _, ps := range []*peerState{ps1, ps2, ps3} {
+		if ps.hasAdvRequest(nextHash) {
+			t.Fatalf("expected advRequested cleared on %s after completeNextBlockFetch", ps.peer.ID())
+		}
+	}
+}
+
+func TestHandleInventoryUpdatesPeerHeadActivityAndSkipsKhaosOrphans(t *testing.T) {
+	bc := makeTestChain(t)
+	h := NewTronHandler(bc, txpool.New(), nil)
+
+	c1, c2 := stdnet.Pipe()
+	p1 := p2p.NewPeer(c1, "inv-p1:18888", false, h)
+	p1.Start()
+	defer p1.Stop()
+	defer c2.Close()
+
+	c3, c4 := stdnet.Pipe()
+	p2 := p2p.NewPeer(c3, "inv-p2:18888", false, h)
+	p2.Start()
+	defer p2.Stop()
+	defer c4.Close()
+
+	oldActivity := time.Now().Add(-time.Hour)
+	ps1 := &peerState{peer: p1, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 0}
+	ps2 := &peerState{peer: p2, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 0}
+	ps2.recordBlockActivity(oldActivity)
+	h.mu.Lock()
+	h.peers[p1.ID()] = ps1
+	h.peers[p2.ID()] = ps2
+	h.mu.Unlock()
+
+	var id5 [32]byte
+	binary.BigEndian.PutUint64(id5[:8], 5)
+	inv5, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{id5[:]}})
+
+	// p1 wins fetch; p2 only sends INV but must still have headNum and block activity updated.
+	h.handleInventory(p1, ps1, inv5)
+	if code, _, ok := readAppFrameFromPipe(t, c2); !ok || code != p2p.MsgFetchInvData {
+		t.Fatalf("expected fetch to p1, ok=%v code=%#x", ok, code)
+	}
+	h.handleInventory(p2, ps2, inv5)
+
+	if h.PeerHead(p2) != 5 {
+		t.Fatalf("p2 head after INV = %d, want 5", h.PeerHead(p2))
+	}
+	if !ps2.effectiveBlockActivityAt().After(oldActivity) {
+		t.Fatal("expected p2 block activity timestamp to refresh on INV(BLOCK) ahead of head")
+	}
+
+	// Implausible far-future INV height must NOT spoof peer headNum.
+	var idSpoof [32]byte
+	binary.BigEndian.PutUint64(idSpoof[:8], 999_999_999)
+	invSpoof, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{idSpoof[:]}})
+	h.handleInventory(p2, ps2, invSpoof)
+	if h.PeerHead(p2) != 5 {
+		t.Fatalf("spoofed INV mutated p2 head to %d, want 5", h.PeerHead(p2))
+	}
+	// Drain any outbound FETCH_INV_DATA triggered for invSpoof before testing orphan skip.
+	_, _, _ = readAppFrameFromPipe(t, c4)
+
+	// Unlinked block parked in KhaosDB must be skipped by handleInventory.
+	orphan := stubBlock(7, tcommon.Hash{0xcc})
+	_ = bc.InsertBlock(orphan) // ErrUnlinkedBlock -> parked in KhaosDB.miniUnlinkedStore
+	if !bc.HasBlockInKhaosDB(orphan.Hash()) {
+		t.Fatal("expected orphan block parked in KhaosDB")
+	}
+	orphanHash := orphan.Hash()
+	invOrphan, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{orphanHash[:]}})
+	h.handleInventory(p2, ps2, invOrphan)
+	if code, _, ok := readAppFrameFromPipe(t, c4); ok {
+		t.Fatalf("expected handleInventory to skip KhaosDB orphan block, got outbound code=%#x", code)
+	}
+}
+
+func TestHandleHelloSkipsOneBlockGapAtLiveTipAndQuarantinesLaggingTimeout(t *testing.T) {
+	bc := makeTestChain(t)
+	for i := int64(1); i <= 5; i++ {
+		if err := bc.InsertBlockWithoutVerify(stubBlock(i, bc.CurrentBlock().Hash())); err != nil {
+			t.Fatalf("insert block %d: %v", i, err)
+		}
+	}
+	h := NewTronHandler(bc, nil, nil)
+	srv := p2p.NewServer(p2p.ServerConfig{MaxPeers: 10}, h)
+	h.SetServer(srv)
+	ss := NewSyncService(bc, h)
+	h.SetSyncService(ss)
+	defer ss.Stop()
+	defer h.Stop()
+
+	// Seed two existing synced adv peers so live-tip gap=1 check applies.
+	for _, id := range []string{"adv-1:18888", "adv-2:18888"} {
+		h.mu.Lock()
+		h.peers[id] = &peerState{connState: peerStateHandshaked, headNum: 5}
+		h.mu.Unlock()
+	}
+
+	// Peer with gap=1 (head=6 vs localHead=5) at live tip should NOT trigger full sync.
+	c1, c2 := stdnet.Pipe()
+	defer c2.Close()
+	pGap1 := p2p.NewPeer(c1, "198.51.100.81:18888", false, h)
+	pGap1.Start()
+	defer pGap1.Stop()
+	h.mu.Lock()
+	h.peers[pGap1.ID()] = &peerState{peer: pGap1, rl: p2p.NewRateLimiter(), connectedAt: time.Now()}
+	h.mu.Unlock()
+
+	genesisID := bc.GetBlockByNumber(0).ID()
+	helloGap1, _ := proto.Marshal(&corepb.HelloMessage{
+		Version:        p2p.ProtocolVersion,
+		GenesisBlockId: &corepb.HelloMessage_BlockId{Hash: genesisID.Hash[:], Number: 0},
+		HeadBlockId:    &corepb.HelloMessage_BlockId{Hash: tcommon.Hash{0x06}.Bytes(), Number: 6},
+	})
+	h.handleHello(pGap1, helloGap1)
+	if ss.IsSyncing() {
+		t.Fatal("expected gap=1 Hello at live tip not to start full sync session")
+	}
+
+	// BestSyncCandidate must skip peers whose lastRemoteSyncTip > localHead.
+	h.recordRemoteSyncTip(pGap1, 6)
+	h.mu.Lock()
+	h.peers["adv-2:18888"].headNum = 6
+	c3, c4 := stdnet.Pipe()
+	defer c4.Close()
+	pFresh := p2p.NewPeer(c3, "198.51.100.82:18888", false, h)
+	pFresh.Start()
+	defer pFresh.Stop()
+	h.peers[pFresh.ID()] = &peerState{peer: pFresh, connState: peerStateHandshaked, headNum: 6}
+	h.mu.Unlock()
+	if got := h.BestSyncCandidate(nil); got == nil || got.ID() == pGap1.ID() {
+		t.Fatalf("BestSyncCandidate picked peer blocked by lastRemoteSyncTip: %v", got)
+	}
+
+	// Outbound lagging peer disconnecting with TIME_OUT must be quarantined.
+	c5, c6 := stdnet.Pipe()
+	defer c6.Close()
+	pLag := p2p.NewPeer(c5, "198.51.100.83:18888", false, h)
+	pLag.Start()
+	defer pLag.Stop()
+	h.mu.Lock()
+	h.peers[pLag.ID()] = &peerState{
+		peer:        pLag,
+		connState:   peerStateHandshaked,
+		headNum:     1,
+		connectedAt: time.Now().Add(-30 * time.Second),
+	}
+	h.mu.Unlock()
+	discPayload, _ := proto.Marshal(&corepb.DisconnectMessage{Reason: corepb.ReasonCode_TIME_OUT})
+	h.handleDisconnect(pLag, discPayload)
+	if err := srv.AddPeer(pLag.ID()); err == nil || !strings.Contains(err.Error(), "quarantined") {
+		t.Fatalf("expected short-lived TIME_OUT outbound peer to be quarantined, got err=%v", err)
+	}
+
+	// Healthy long-lived peer at tip disconnecting with TIME_OUT should NOT be quarantined.
+	if shouldForgetPeerOnDisconnect(corepb.ReasonCode_TIME_OUT, false, 10*time.Minute, 88_500_000, 88_500_000) {
+		t.Fatal("expected long-lived synced peer TIME_OUT not to be quarantined")
+	}
+	if !shouldForgetPeerOnDisconnect(corepb.ReasonCode_TIME_OUT, false, 10*time.Minute, 85_600_000, 88_500_000) {
+		t.Fatal("expected far-lagging peer TIME_OUT to be quarantined")
 	}
 }
