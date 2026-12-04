@@ -7,15 +7,39 @@
 
 package sstable
 
-import "github.com/klauspost/compress/zstd"
+import (
+	"sync"
+
+	"github.com/klauspost/compress/zstd"
+)
+
+var (
+	zstdCodecOnce sync.Once
+	zstdEnc       *zstd.Encoder
+	zstdDec       *zstd.Decoder
+)
+
+func sharedZstdCodec() (*zstd.Encoder, *zstd.Decoder) {
+	zstdCodecOnce.Do(func() {
+		var err error
+		zstdEnc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+		if err != nil {
+			panic(err)
+		}
+		zstdDec, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(0))
+		if err != nil {
+			panic(err)
+		}
+	})
+	return zstdEnc, zstdDec
+}
 
 // decodeZstd decompresses b with the Zstandard algorithm.
 // It reuses the preallocated capacity of decodedBuf if it is sufficient.
 // On success, it returns the decoded byte slice.
 func decodeZstd(decodedBuf, b []byte) ([]byte, error) {
-	decoder, _ := zstd.NewReader(nil)
-	defer decoder.Close()
-	return decoder.DecodeAll(b, decodedBuf[:0])
+	_, dec := sharedZstdCodec()
+	return dec.DecodeAll(b, decodedBuf[:0])
 }
 
 // encodeZstd compresses b with the Zstandard algorithm at default compression
@@ -24,7 +48,6 @@ func decodeZstd(decodedBuf, b []byte) ([]byte, error) {
 // the length of `b` before calling encodeZstd. It returns the encoded byte
 // slice, including the `compressedBuf[:varIntLen]` prefix.
 func encodeZstd(compressedBuf []byte, varIntLen int, b []byte) []byte {
-	encoder, _ := zstd.NewWriter(nil)
-	defer encoder.Close()
-	return encoder.EncodeAll(b, compressedBuf[:varIntLen])
+	enc, _ := sharedZstdCodec()
+	return enc.EncodeAll(b, compressedBuf[:varIntLen])
 }

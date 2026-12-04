@@ -255,8 +255,16 @@ func levelOptions(baseTarget int64) []pebble.LevelOptions {
 	levels := make([]pebble.LevelOptions, 7)
 	for i := range levels {
 		levels[i].TargetFileSize = baseTarget << i
-		if i < len(levels)-1 {
+		// Keep hot top levels (L0..L3) uncompressed for fast flushes and
+		// short-lived compactions; compress deep levels (L4..L6) with Zstd
+		// to reclaim ~35-50% of on-disk state space while hot point reads
+		// remain served from the uncompressed block cache.
+		if i < 4 {
 			levels[i].Compression = pebble.NoCompression
+		} else {
+			levels[i].Compression = pebble.ZstdCompression
+		}
+		if i < len(levels)-1 {
 			levels[i].FilterPolicy = bloom.FilterPolicy(10)
 		}
 	}
@@ -335,13 +343,13 @@ type Database struct {
 	level0Comp    atomic.Uint32 // Total number of level-zero compactions
 	nonLevel0Comp atomic.Uint32 // Total number of non level-zero compactions
 
-	writeStalled               atomic.Bool  // Flag whether the write is stalled
-	writeDelayMu               sync.Mutex   // Protects writeDelay*, writeStallWarned, and pending recovery log fields
-	writeDelayStartTime        time.Time    // The start time of the latest write stall
-	writeDelayReason           string       // The reason of the latest write stall
-	writeStallWarned           bool         // Whether a stall warning was emitted for the current stall
-	writeStallRecoveredPending bool         // Deferred recovery log emitted by meter() outside Pebble DB.mu
-	writeStallRecoveredReason  string       // Reason captured at WriteStallEnd for deferred recovery log
+	writeStalled               atomic.Bool // Flag whether the write is stalled
+	writeDelayMu               sync.Mutex  // Protects writeDelay*, writeStallWarned, and pending recovery log fields
+	writeDelayStartTime        time.Time   // The start time of the latest write stall
+	writeDelayReason           string      // The reason of the latest write stall
+	writeStallWarned           bool        // Whether a stall warning was emitted for the current stall
+	writeStallRecoveredPending bool        // Deferred recovery log emitted by meter() outside Pebble DB.mu
+	writeStallRecoveredReason  string      // Reason captured at WriteStallEnd for deferred recovery log
 	writeStallRecoveredElapsed time.Duration
 	writeDelayCount            atomic.Int64 // Total number of write stall counts
 	writeDelayTime             atomic.Int64 // Total time spent in write stalls
