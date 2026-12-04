@@ -83,12 +83,20 @@ func TestLegacyFrozenBlockHashDebtPrunesIncrementallyWithoutAncientBodyReads(t *
 		}
 	}
 
+	// Wrap fc.db to prove pruneFrozenBlockHashes never triggers synchronous
+	// db.Compact (which is non-cancelable and can stall Runner.Stop on L6 SSTs).
+	trackedDB := &failNextBatchDB{KeyValueStore: fc.db}
+	fc.db = trackedDB
+
 	// Pass 1 prunes [0..2], Pass 2 prunes [3..5], Pass 3 prunes [6..7].
 	wantEnd := []uint64{2, 5, 7}
 	hotOnly := rawdb.NewChainDB(fc.db, rawdb.NoopAncient{})
 	for step, end := range wantEnd {
 		if err := r.pruneFrozenBlockHashes(7); err != nil {
 			t.Fatalf("pruneFrozenBlockHashes step %d: %v", step, err)
+		}
+		if len(trackedDB.compactStarts) != 0 {
+			t.Fatalf("step %d: unexpected synchronous db.Compact calls: %d", step, len(trackedDB.compactStarts))
 		}
 		row, ok, err := rawdb.ReadStageProgressRow(fc.db, rawdb.StageChainFreezerBlockHashPrune)
 		if err != nil || !ok || row.BlockNum != end || !row.HasBlockHash {
