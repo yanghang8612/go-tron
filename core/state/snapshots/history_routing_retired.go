@@ -44,6 +44,8 @@ func historyRoutingRetiredObject(ref SegmentRef) bool {
 		prefix = "system-routing"
 	case SegmentAccountHistoryRouting:
 		prefix = "account-routing"
+	case SegmentStorageHistoryRouting:
+		prefix = "storage-routing"
 	default:
 		return false
 	}
@@ -154,6 +156,9 @@ func pruneRetiredHistoryRoutingContext(ctx context.Context, dir string, cursor r
 		}
 		if ref.Kind == SegmentAccountHistoryRouting {
 			want = accountRoutingMagic
+		}
+		if ref.Kind == SegmentStorageHistoryRouting {
+			want = storageRoutingMagic
 		}
 		if readErr != nil || statErr != nil || closeErr != nil || !os.SameFile(before, inspected) || !bytes.Equal(magic[:], want[:]) {
 			continue

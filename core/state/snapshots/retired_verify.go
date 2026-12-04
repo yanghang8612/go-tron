@@ -289,6 +289,7 @@ func VerifyActiveHistoryRoutingForRetiredContext(
 		wantSmall      bool
 		wantSystem     bool
 		retiredAccount []SegmentRef
+		retiredStorage []SegmentRef
 		retiredMeta    []SegmentRef
 	)
 	for _, ref := range retiredRoutingRefs {
@@ -299,6 +300,8 @@ func VerifyActiveHistoryRoutingForRetiredContext(
 			wantSystem = true
 		case SegmentAccountHistoryRouting:
 			retiredAccount = append(retiredAccount, ref)
+		case SegmentStorageHistoryRouting:
+			retiredStorage = append(retiredStorage, ref)
 		case SegmentMetadataHistoryRouting:
 			retiredMeta = append(retiredMeta, ref)
 		default:
@@ -307,6 +310,7 @@ func VerifyActiveHistoryRoutingForRetiredContext(
 	}
 
 	var activeAccount []SegmentRef
+	var activeStorage []SegmentRef
 	var activeMeta []SegmentRef
 	verified := 0
 	for _, ref := range manifest.Segments {
@@ -337,6 +341,10 @@ func VerifyActiveHistoryRoutingForRetiredContext(
 			if len(retiredAccount) > 0 {
 				activeAccount = append(activeAccount, ref)
 			}
+		case SegmentStorageHistoryRouting:
+			if len(retiredStorage) > 0 {
+				activeStorage = append(activeStorage, ref)
+			}
 		case SegmentMetadataHistoryRouting:
 			if len(retiredMeta) > 0 {
 				activeMeta = append(activeMeta, ref)
@@ -357,6 +365,24 @@ func VerifyActiveHistoryRoutingForRetiredContext(
 				return err
 			}
 			reader, err := openAccountHistoryRouting(ctx, dir, ref)
+			if err != nil {
+				return err
+			}
+			_ = reader.Close()
+			verified++
+		}
+	}
+
+	if len(retiredStorage) > 0 {
+		targetStorage := FilterOverlappingRefs(activeStorage, retiredStorage)
+		for _, ref := range targetStorage {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := checkSegmentFileMetadataContext(ctx, dir, ref, true); err != nil {
+				return err
+			}
+			reader, err := openStorageHistoryRouting(ctx, dir, ref)
 			if err != nil {
 				return err
 			}

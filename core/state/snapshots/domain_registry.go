@@ -559,7 +559,7 @@ func (cfg DomainCfg) AllowsKind(kind SegmentKind) bool {
 		return cfg.HasHistory
 	case SegmentInverted:
 		return cfg.HasHistoryInvertedIndex
-	case SegmentSmallSystemHistoryRouting, SegmentMetadataHistoryRouting, SegmentSystemHistoryRouting, SegmentAccountHistoryRouting:
+	case SegmentSmallSystemHistoryRouting, SegmentMetadataHistoryRouting, SegmentSystemHistoryRouting, SegmentAccountHistoryRouting, SegmentStorageHistoryRouting:
 		return cfg.Dataset == SegmentDatasetStateDomainChange
 	default:
 		return false
@@ -704,6 +704,9 @@ func CheckRegisteredSegment(dir string, ref SegmentRef) (bool, error) {
 	}
 	if ref.Kind == SegmentAccountHistoryRouting {
 		return true, CheckAccountHistoryRouting(dir, ref)
+	}
+	if ref.Kind == SegmentStorageHistoryRouting {
+		return true, CheckStorageHistoryRouting(dir, ref)
 	}
 	if ref.Kind == SegmentSmallSystemHistoryRouting {
 		return true, CheckSmallSystemHistoryRouting(dir, ref)
