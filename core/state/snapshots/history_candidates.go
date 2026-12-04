@@ -19,8 +19,9 @@ type historySource struct {
 }
 
 type historySourceTable struct {
-	sources []historySource // original manifest order, including legacy sources
-	byID    map[[32]byte]uint32
+	sources    []historySource // original manifest order, including legacy sources
+	byID       map[[32]byte]uint32
+	sortedByTx bool
 }
 
 func manifestHistorySources(m *Manifest) *historySourceTable {
@@ -37,12 +38,17 @@ func manifestHistorySources(m *Manifest) *historySourceTable {
 		if n > historyCandidateMaxSources {
 			return
 		}
-		t := &historySourceTable{sources: make([]historySource, 0, n), byID: make(map[[32]byte]uint32, n)}
+		t := &historySourceTable{sources: make([]historySource, 0, n), byID: make(map[[32]byte]uint32, n), sortedByTx: true}
 		cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
+		var prevTo uint64
 		for row, h := range m.Segments {
 			if h.Kind != SegmentHistory || h.normalizedDataset() != SegmentDatasetStateDomainChange {
 				continue
 			}
+			if h.ToTxNum < h.FromTxNum || (len(t.sources) > 0 && h.FromTxNum <= prevTo) {
+				t.sortedByTx = false
+			}
+			prevTo = h.ToTxNum
 			s := historySource{row: uint32(row)}
 			if a, ok := cfg.HistoryAccessorRef(m, h); ok {
 				s.id, s.paired = systemHistoryRoutingPairID(h, a), true
@@ -56,6 +62,25 @@ func manifestHistorySources(m *Manifest) *historySourceTable {
 		m.lookup.history = t
 	})
 	return m.lookup.history
+}
+
+func (t *historySourceTable) txWindow(m *Manifest, from, to uint64) (lo, hi int) {
+	if t == nil || len(t.sources) == 0 {
+		return 0, 0
+	}
+	if !t.sortedByTx {
+		return 0, len(t.sources)
+	}
+	lo = sort.Search(len(t.sources), func(i int) bool {
+		return m.Segments[t.sources[i].row].ToTxNum >= from
+	})
+	if lo >= len(t.sources) {
+		return len(t.sources), len(t.sources)
+	}
+	hi = lo + sort.Search(len(t.sources)-lo, func(i int) bool {
+		return m.Segments[t.sources[lo+i].row].FromTxNum > to
+	})
+	return lo, hi
 }
 
 type historyCandidateQuery struct {
@@ -177,8 +202,19 @@ func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, f
 		}
 		return out, nil
 	}
-	possible := make([]bool, len(t.sources))
-	inside := func(i int) bool { h := m.Segments[t.sources[i].row]; return h.ToTxNum >= from && h.FromTxNum <= to }
+	lo, hi := t.txWindow(m, from, to)
+	if lo >= hi {
+		return nil, contextError(ctx)
+	}
+	window := t.sources[lo:hi]
+	possible := make([]bool, len(window))
+	inside := func(rel int) bool {
+		if t.sortedByTx {
+			return true
+		}
+		h := m.Segments[window[rel].row]
+		return h.ToTxNum >= from && h.FromTxNum <= to
+	}
 	// Build unknown columns once per authenticated route, rather than doing a
 	// source membership lookup for every key at every manifest row.
 	addRoute := func(r *systemHistoryRouting, key []byte) bool {
@@ -192,27 +228,27 @@ func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, f
 		compiled, ok := routes[r]
 		if !ok {
 			compiled = &historyCandidateRoute{rows: make([]uint32, len(r.sources))}
-			for i, s := range t.sources {
-				if !inside(i) {
+			for rel, s := range window {
+				if !inside(rel) {
 					continue
 				}
 				column, covered := r.columns[s.id]
 				if !s.paired || !covered || column < 0 || column >= len(r.sources) || r.sources[column] != s.id {
-					compiled.unknown = append(compiled.unknown, uint32(i))
+					compiled.unknown = append(compiled.unknown, uint32(rel))
 				} else {
-					compiled.rows[column] = uint32(i + 1)
+					compiled.rows[column] = uint32(rel + 1)
 				}
 			}
 			routes[r] = compiled
 		}
-		for _, i := range compiled.unknown {
-			possible[i] = true
+		for _, rel := range compiled.unknown {
+			possible[rel] = true
 		}
 		members := r.keys[string(key)]
 		if len(members) > 0 {
 			systemHistoryMembersIterate(members, func(column int) {
-				if i := compiled.rows[column]; i != 0 {
-					possible[i-1] = true
+				if rel := compiled.rows[column]; rel != 0 {
+					possible[rel-1] = true
 				}
 			})
 		}
@@ -236,18 +272,24 @@ func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, f
 		if systemHistoryRoutingQuery(q.query) && q.query.Domain != kvdomains.ContractMetadata && addRoute(broad, q.lookup) {
 			continue
 		}
-		for i, s := range t.sources {
-			if possible[i] || !inside(i) {
+		useAccount := account != nil && accountRoutingQuery(q.query)
+		var acctScan accountShardScanCursor
+		if useAccount {
+			acctScan = account.newScanCursor(q.lookup, t.sortedByTx)
+		}
+		useMetadata := q.query.Domain == kvdomains.ContractMetadata && metadataRoutingKey(q.lookup)
+		for rel, s := range window {
+			if possible[rel] || !inside(rel) {
 				continue
 			}
-			if i%256 == 0 {
+			if rel%256 == 0 {
 				if err := contextError(ctx); err != nil {
 					return nil, err
 				}
 			}
 			h := m.Segments[s.row]
-			if account != nil && accountRoutingQuery(q.query) && s.paired {
-				skip, err := account.canSkip(ctx, h, s.id, from, q.lookup)
+			if useAccount && s.paired {
+				skip, err := acctScan.canSkip(ctx, h, s.id, from)
 				if err != nil {
 					return nil, err
 				}
@@ -255,7 +297,7 @@ func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, f
 					continue
 				}
 			}
-			if q.query.Domain == kvdomains.ContractMetadata && metadataRoutingKey(q.lookup) && s.paired {
+			if useMetadata && s.paired {
 				f, covered, err := metadata.source(ctx, dir, h, s.id)
 				if err == nil && covered && !f.mayContain(q.lookup) {
 					continue
@@ -268,12 +310,12 @@ func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, f
 					}
 				}
 			}
-			possible[i] = true
+			possible[rel] = true
 		}
 	}
 	out := make([]historySource, 0)
-	for i, s := range t.sources {
-		if possible[i] {
+	for rel, s := range window {
+		if possible[rel] {
 			out = append(out, s)
 		}
 	}

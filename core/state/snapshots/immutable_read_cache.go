@@ -158,6 +158,7 @@ type immutableSystemRoutingKey struct {
 type immutableSystemRoutingEntry struct {
 	key     immutableSystemRoutingKey
 	decoded *systemHistoryRouting
+	indexed *systemHistoryRoutingIndex
 	raw     []byte
 	charge  int
 }
@@ -734,6 +735,7 @@ func (c *ImmutableReadCache) loadSystemRoutingForKeys(ctx context.Context, dir s
 	}
 	key := makeImmutableSystemRoutingKey(ref)
 	c.mu.Lock()
+	var cachedIndexed *systemHistoryRoutingIndex
 	var cachedRaw []byte
 	if elem, ok := c.sysEntries[key]; ok {
 		entry := elem.Value.(*immutableSystemRoutingEntry)
@@ -745,20 +747,33 @@ func (c *ImmutableReadCache) loadSystemRoutingForKeys(ctx context.Context, dir s
 			immutableCacheSystemHits.Inc(1)
 			return decoded, nil
 		}
+		cachedIndexed = entry.indexed
 		cachedRaw = entry.raw
 	}
 	c.mu.Unlock()
 
+	if cachedIndexed != nil && wanted != nil {
+		c.statsSysHits.Add(1)
+		immutableCacheSystemHits.Inc(1)
+		return cachedIndexed.selectKeys(ctx, wanted)
+	}
+
 	if cachedRaw != nil {
 		c.statsSysHits.Add(1)
 		immutableCacheSystemHits.Inc(1)
-		decoded, err := decodeHistoryRoutingFamilySelected(ctx, cachedRaw, ref, false, wanted)
+		if wanted == nil {
+			decoded, err := decodeHistoryRoutingFamilySelected(ctx, cachedRaw, ref, false, nil)
+			if err != nil {
+				return nil, err
+			}
+			c.putSystemRoutingDecoded(key, decoded)
+			return decoded, nil
+		}
+		decoded, idx, err := decodeHistoryRoutingFamilyIndexed(ctx, cachedRaw, ref, false, wanted)
 		if err != nil {
 			return nil, err
 		}
-		if wanted == nil {
-			c.putSystemRoutingDecoded(key, decoded)
-		}
+		c.putSystemRoutingIndexed(key, idx)
 		return decoded, nil
 	}
 
@@ -776,22 +791,28 @@ func (c *ImmutableReadCache) loadSystemRoutingForKeys(ctx context.Context, dir s
 	}
 	// For compact broad routing files (<= 4 MiB), decode once in full so every
 	// subsequent query gets an O(1) map hit; for larger files, retain the
-	// authenticated raw bytes to avoid stalling a point query or inflating heap.
+	// authenticated raw bytes plus a compact stride-16 offset index so selected
+	// queries resolve in O(log K) without rescanning up to 64 MiB.
 	if wanted == nil || len(data) <= immutableSystemRoutingFullDecodeMaxBytes {
 		decoded, err := decodeHistoryRoutingFamilySelected(ctx, data, ref, false, nil)
 		if err != nil {
 			return nil, err
 		}
 		if !c.putSystemRoutingDecoded(key, decoded) {
+			if _, idx, idxErr := decodeHistoryRoutingFamilyIndexed(ctx, data, ref, false, map[string]bool{}); idxErr == nil && c.putSystemRoutingIndexed(key, idx) {
+				return decoded, nil
+			}
 			c.putSystemRoutingRaw(key, data)
 		}
 		return decoded, nil
 	}
-	decoded, err := decodeHistoryRoutingFamilySelected(ctx, data, ref, false, wanted)
+	decoded, idx, err := decodeHistoryRoutingFamilyIndexed(ctx, data, ref, false, wanted)
 	if err != nil {
 		return nil, err
 	}
-	c.putSystemRoutingRaw(key, data)
+	if !c.putSystemRoutingIndexed(key, idx) {
+		c.putSystemRoutingRaw(key, data)
+	}
 	return decoded, nil
 }
 
@@ -816,6 +837,56 @@ func (c *ImmutableReadCache) putSystemRoutingDecoded(key immutableSystemRoutingK
 		c.recordEvictionLocked()
 	}
 	entry := &immutableSystemRoutingEntry{key: key, decoded: decoded, charge: charge}
+	elem := c.sysLRU.PushFront(entry)
+	c.sysEntries[key] = elem
+	c.sysBytes += charge
+	set := c.sysByPath[key.path]
+	if set == nil {
+		set = make(map[immutableSystemRoutingKey]struct{})
+		c.sysByPath[key.path] = set
+	}
+	set[key] = struct{}{}
+	immutableCacheSystemBytes.Update(int64(c.sysBytes))
+	return true
+}
+
+func systemHistoryRoutingIndexCharge(idx *systemHistoryRoutingIndex) int {
+	if idx == nil {
+		return 0
+	}
+	charge := len(idx.raw) + len(idx.sources)*32 + len(idx.columns)*64 + len(idx.blockOffsets)*4 + 256
+	if charge < 256 {
+		charge = 256
+	}
+	return charge
+}
+
+func (c *ImmutableReadCache) putSystemRoutingIndexed(key immutableSystemRoutingKey, idx *systemHistoryRoutingIndex) bool {
+	if c == nil || c.cfg.SystemRoutingMaxBytes <= 0 || idx == nil || len(idx.raw) == 0 {
+		return false
+	}
+	charge := systemHistoryRoutingIndexCharge(idx)
+	if charge > c.cfg.SystemRoutingMaxBytes {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	if elem, exists := c.sysEntries[key]; exists {
+		existing := elem.Value.(*immutableSystemRoutingEntry)
+		if existing.decoded != nil {
+			c.sysLRU.MoveToFront(elem)
+			return true
+		}
+		c.removeSysElemLocked(elem)
+	}
+	for c.sysBytes+charge > c.cfg.SystemRoutingMaxBytes && c.sysLRU.Len() > 0 {
+		c.removeSysElemLocked(c.sysLRU.Back())
+		c.recordEvictionLocked()
+	}
+	entry := &immutableSystemRoutingEntry{key: key, indexed: idx, raw: idx.raw, charge: charge}
 	elem := c.sysLRU.PushFront(entry)
 	c.sysEntries[key] = elem
 	c.sysBytes += charge
