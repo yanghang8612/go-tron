@@ -780,3 +780,15 @@ func TestEnsureHistoryPruneModeLockedAllowsTailPruneInMinimal(t *testing.T) {
 		t.Fatalf("minimal tail prune should be allowed: %v", err)
 	}
 }
+
+func TestSteadyColdHistoryMinBatch(t *testing.T) {
+	if blocks, txs := steadyColdHistoryMinBatch(65536); blocks != snapshotSteadyMinBatchBlocks || txs != snapshotSteadyMinBatchTxNums {
+		t.Fatalf("steadyColdHistoryMinBatch(65536) = (%d, %d), want (%d, %d)", blocks, txs, snapshotSteadyMinBatchBlocks, snapshotSteadyMinBatchTxNums)
+	}
+	if blocks, txs := steadyColdHistoryMinBatch(1024); blocks != snapshotSteadyMinBatchBlocks || txs != snapshotSteadyMinBatchTxNums {
+		t.Fatalf("steadyColdHistoryMinBatch(1024) = (%d, %d), want (%d, %d)", blocks, txs, snapshotSteadyMinBatchBlocks, snapshotSteadyMinBatchTxNums)
+	}
+	if blocks, txs := steadyColdHistoryMinBatch(128); blocks != 0 || txs != 0 {
+		t.Fatalf("steadyColdHistoryMinBatch(128) = (%d, %d), want (0, 0)", blocks, txs)
+	}
+}

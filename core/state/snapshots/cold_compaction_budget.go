@@ -126,6 +126,160 @@ func (r *Runner) hasPotentialBusyCompaction() (bool, error) {
 	return r.hasPotentialEventLogCompaction(manifest, true), nil
 }
 
+func candidateManifestBytes(c historyCompactionCandidate) uint64 {
+	size := c.history.Size
+	for _, companion := range c.companions {
+		if companion.Size > math.MaxUint64-size {
+			return math.MaxUint64
+		}
+		size += companion.Size
+	}
+	return size
+}
+
+func hasPotentialIdleHistoryMerge(candidates []historyCompactionCandidate, maxSteps uint64, applyIdleCaps bool) bool {
+	if len(candidates) < 2 {
+		return false
+	}
+	if maxSteps == 0 {
+		maxSteps = defaultCompactionMaxSteps
+	}
+	if !applyIdleCaps {
+		_, ok := selectHistoryCompactionCandidatesRunAtLeast(candidates, 2, maxSteps)
+		return ok
+	}
+	for offset := 0; offset < len(candidates)-1; {
+		sel, ok := selectHistoryCompactionCandidatesRunAtLeast(candidates[offset:], 2, maxSteps)
+		if !ok {
+			break
+		}
+		var totalBytes uint64
+		overflow := false
+		for _, c := range sel.candidates {
+			b := candidateManifestBytes(c)
+			if b > math.MaxUint64-totalBytes {
+				overflow = true
+				break
+			}
+			totalBytes += b
+		}
+		if !overflow && uint64(len(sel.candidates)) <= idleHistoryCompactionMaxSources && totalBytes <= idleHistoryCompactionMaxInputBytes {
+			return true
+		}
+		lastPath := sel.candidates[len(sel.candidates)-1].history.Path
+		endIdx := -1
+		for i := offset; i < len(candidates); i++ {
+			if candidates[i].history.Path == lastPath {
+				endIdx = i + 1
+				break
+			}
+		}
+		if endIdx <= offset {
+			offset++
+		} else {
+			offset = endIdx
+		}
+	}
+	halfBytes := idleHistoryCompactionMaxInputBytes / 2
+	for i := 0; i < len(candidates)-1; i++ {
+		if !historySegmentsAreContiguous(candidates[i].history, candidates[i+1].history) {
+			continue
+		}
+		s0 := candidates[i].history.effectiveAggregationSteps()
+		s1 := candidates[i+1].history.effectiveAggregationSteps()
+		if s0 > maxSteps || s1 > maxSteps-s0 {
+			continue
+		}
+		b0 := candidateManifestBytes(candidates[i])
+		b1 := candidateManifestBytes(candidates[i+1])
+		if b0 < halfBytes && b1 < halfBytes && b0 <= idleHistoryCompactionMaxInputBytes-b1 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPotentialIdleHistoryRouting(manifest *Manifest, now, systemNotBefore time.Time) bool {
+	if manifest == nil {
+		return false
+	}
+	var historyCount int
+	var maxHistoryTo uint64
+	var smallSeen, metaSeen, sysSeen, accSeen bool
+	var smallMaxTo, metaMaxTo, sysMaxTo, accMaxTo uint64
+	for _, ref := range manifest.Segments {
+		if ref.normalizedDataset() != SegmentDatasetStateDomainChange {
+			continue
+		}
+		switch ref.Kind {
+		case SegmentHistory:
+			historyCount++
+			if ref.ToTxNum > maxHistoryTo {
+				maxHistoryTo = ref.ToTxNum
+			}
+		case SegmentSmallSystemHistoryRouting:
+			smallSeen = true
+			if ref.ToTxNum > smallMaxTo {
+				smallMaxTo = ref.ToTxNum
+			}
+		case SegmentMetadataHistoryRouting:
+			metaSeen = true
+			if ref.ToTxNum > metaMaxTo {
+				metaMaxTo = ref.ToTxNum
+			}
+		case SegmentSystemHistoryRouting:
+			sysSeen = true
+			if ref.ToTxNum > sysMaxTo {
+				sysMaxTo = ref.ToTxNum
+			}
+		case SegmentAccountHistoryRouting:
+			accSeen = true
+			if ref.ToTxNum > accMaxTo {
+				accMaxTo = ref.ToTxNum
+			}
+		}
+	}
+	if historyCount == 0 {
+		return false
+	}
+	familyPending := func(seen bool, maxTo uint64) bool {
+		return (!seen && historyCount >= systemHistoryRoutingMaxNewSources) || (seen && maxTo < maxHistoryTo)
+	}
+	if familyPending(smallSeen, smallMaxTo) || familyPending(metaSeen, metaMaxTo) || familyPending(accSeen, accMaxTo) {
+		return true
+	}
+	return !now.Before(systemNotBefore) && familyPending(sysSeen, sysMaxTo)
+}
+
+// hasPotentialIdleCompaction performs a manifest-only readiness check for idle
+// Stage-2 history merges, routing catch-up, or event-log compaction without
+// opening any segment, accessor, or routing files before acquiring the gate.
+func (r *Runner) hasPotentialIdleCompaction(now time.Time) (bool, error) {
+	manifest, err := loadProductionManifestReadOnly(r.cfg.Dir)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	cfg, ok := DefaultDomainRegistry().Dataset(r.cfg.HistoryDataset)
+	maxSteps := r.cfg.CompactMaxSteps
+	if maxSteps == 0 {
+		maxSteps = defaultCompactionMaxSteps
+	}
+	if ok && maxSteps >= 2 {
+		candidates := filterHistoryProofProtectedCandidates(r.cfg.Dir, historyCompactionCandidates(manifest, cfg))
+		applyIdleCaps := !r.cfg.HistoryReferenceContainer && r.cfg.HistoryDataset == SegmentDatasetStateDomainChange
+		if hasPotentialIdleHistoryMerge(candidates, maxSteps, applyIdleCaps) {
+			return true, nil
+		}
+	}
+	if r.cfg.HistoryDataset == SegmentDatasetStateDomainChange && hasPotentialIdleHistoryRouting(manifest, now, r.compactionBudget.systemRouting.notBefore) {
+		return true, nil
+	}
+	return r.hasPotentialEventLogCompaction(manifest, false), nil
+}
+
 func (r *Runner) syncEventLogCompactionMode(busy bool) {
 	if r.compactionBudget.eventLogCompactLastBusy != busy {
 		r.compactionBudget.eventLogCompactIdleGen = 0
@@ -424,8 +578,19 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 		if retry <= 0 {
 			retry = 3 * time.Second
 		}
-		deadline := time.Now().Add(retry)
+		now := time.Now()
+		deadline := now.Add(retry)
 		if busy {
+			r.compactionBudget.pending = true
+			r.compactionBudget.pendingAt = deadline
+		} else if r.throughputCatchup() {
+			potential, err := r.hasPotentialIdleCompaction(now)
+			if err != nil {
+				return total, err
+			}
+			if !potential {
+				return HistoryCompactionResult{Deferred: true, DeferReason: "heavy-work-gate"}, nil
+			}
 			r.compactionBudget.pending = true
 			r.compactionBudget.pendingAt = deadline
 		}
