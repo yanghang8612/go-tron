@@ -28,7 +28,7 @@ func recordColumnReserve(p []byte, capacity int) []byte {
 }
 
 func (e *recordColumnPageEncoder) prepare(raw []byte, starts []uint32) error {
-	if len(raw) == 0 || len(raw) > historyRecordColumnPageMax || len(starts) == 0 || len(starts) > len(raw)/21 {
+	if len(raw) == 0 || len(raw) > historyRecordColumnReaderPageMax || len(starts) == 0 || len(starts) > len(raw)/21 {
 		return errHistoryRecordColumns
 	}
 	n := len(starts)
@@ -148,7 +148,7 @@ func selectRecordColumnKeyMode(n, key0Len, key1Len int, key2 []byte) int {
 }
 
 func (e *recordColumnPageEncoder) encode(raw []byte, starts []uint32, enc *zstd.Encoder) ([]byte, error) {
-	if len(raw) == 0 || len(raw) > historyRecordColumnPageMax {
+	if len(raw) == 0 || len(raw) > historyRecordColumnReaderPageMax {
 		return nil, errHistoryRecordColumns
 	}
 	if len(starts) == 0 {

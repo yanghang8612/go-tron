@@ -91,7 +91,7 @@ func TestHistoryRecordColumnsRejectLayout(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	for _, n := range []uint64{0, 1, uint64(len(raw) - 1), historyRecordColumnPageMax + 1, math.MaxUint64} {
+	for _, n := range []uint64{0, 1, uint64(len(raw) - 1), historyRecordColumnPageMax + 1, historyRecordColumnReaderPageMax + 1, math.MaxUint64} {
 		if _, e := decodeHistoryRecordColumns(p, n, nil); e == nil {
 			t.Fatal("output bound", n)
 		}

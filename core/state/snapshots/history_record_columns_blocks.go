@@ -10,11 +10,27 @@ import (
 
 const compressedBlockRecordColumnsVersion = uint32(5)
 const compressedBlockRecordColumnsEndMagic = "gtcend05"
-const historyRecordColumnStoredMax = 2*historyRecordColumnPageMax + 1024
+const historyRecordColumnStoredMax = 2*historyRecordColumnReaderPageMax + 1024
 
-var recordColumnDecoderOnce sync.Once
-var recordColumnDecoder *zstd.Decoder
-var recordColumnDecoderErr error
+var (
+	recordColumnDecoderOnce     sync.Once
+	recordColumnDecoder         *zstd.Decoder
+	recordColumnDecoderErr      error
+	recordColumnColdEncoderOnce sync.Once
+	recordColumnColdEnc         *zstd.Encoder
+	recordColumnColdEncErr      error
+)
+
+func recordColumnColdEncoder() (*zstd.Encoder, error) {
+	recordColumnColdEncoderOnce.Do(func() {
+		recordColumnColdEnc, recordColumnColdEncErr = zstd.NewWriter(
+			nil,
+			zstd.WithEncoderLevel(zstd.SpeedBetterCompression),
+			zstd.WithWindowSize(historyRecordColumnColdPageBytes),
+		)
+	})
+	return recordColumnColdEnc, recordColumnColdEncErr
+}
 
 func recordColumnCodecDecoder() (*zstd.Decoder, error) {
 	recordColumnDecoderOnce.Do(func() {
@@ -28,7 +44,7 @@ func recordColumnFooterVersion(header []byte) bool {
 }
 
 func encodeRecordColumnStoredPage(raw []byte, starts []uint32, enc *zstd.Encoder) ([]byte, error) {
-	if len(raw) == 0 || len(raw) > historyRecordColumnPageMax {
+	if len(raw) == 0 || len(raw) > historyRecordColumnReaderPageMax {
 		return nil, errHistoryRecordColumns
 	}
 	if len(starts) == 0 {
@@ -60,7 +76,7 @@ func encodeRecordColumnStoredPage(raw []byte, starts []uint32, enc *zstd.Encoder
 // serialized by its existing mutex; retaining scratch avoids a fresh 128 KiB
 // allocation on every cold-page miss. Returned canonical bytes never alias it.
 func decodeRecordColumnStoredPage(comp []byte, expected uint64, dst, scratch []byte) (out, retained []byte, err error) {
-	if expected == 0 || expected > historyRecordColumnPageMax || len(comp) < 2 || len(comp) > historyRecordColumnStoredMax || comp[0] > 1 {
+	if expected == 0 || expected > historyRecordColumnReaderPageMax || len(comp) < 2 || len(comp) > historyRecordColumnStoredMax || comp[0] > 1 {
 		return nil, scratch, errHistoryRecordColumns
 	}
 	dec, e := recordColumnCodecDecoder()
@@ -102,7 +118,7 @@ func validateRecordColumnBlocks(table []cbBlock, logical uint64) error {
 		if e != nil {
 			return e
 		}
-		if n == 0 || n > historyRecordColumnPageMax || b.compressedLen < 2 || b.compressedLen > historyRecordColumnStoredMax {
+		if n == 0 || n > historyRecordColumnReaderPageMax || b.compressedLen < 2 || b.compressedLen > historyRecordColumnStoredMax {
 			return fmt.Errorf("%w: physical page bounds", errHistoryRecordColumns)
 		}
 	}
@@ -148,15 +164,44 @@ func newRecordColumnStreamWriter(dir string, prefixSize int) (*compressedBlockSt
 }
 
 func newRecordColumnStreamWriterWorkers(dir string, prefixSize, workers int) (*compressedBlockStreamWriter, error) {
-	if prefixSize <= 0 || prefixSize > historyRecordColumnPageMax {
+	return newRecordColumnStreamWriterWithOptions(dir, historyRecordColumnPageMax, prefixSize, workers, nil)
+}
+
+func newRecordColumnColdStreamWriterWorkers(dir string, prefixSize, workers int) (*compressedBlockStreamWriter, error) {
+	enc, err := recordColumnColdEncoder()
+	if err != nil {
+		return nil, err
+	}
+	return newRecordColumnStreamWriterWithOptions(dir, historyRecordColumnColdPageBytes, prefixSize, workers, enc)
+}
+
+func newRecordColumnStreamWriterWithOptions(dir string, chunkSize, prefixSize, workers int, enc *zstd.Encoder) (*compressedBlockStreamWriter, error) {
+	if chunkSize <= 0 || chunkSize > historyRecordColumnReaderPageMax || prefixSize <= 0 || prefixSize > chunkSize {
 		return nil, errHistoryRecordColumns
 	}
 	body, e := newCompressedBlockStreamBodyVersion(dir, true, compressedBlockRecordColumnsVersion)
 	if e != nil {
 		return nil, e
 	}
-	body.encoded = acquireStateDomainChangeHistoryEncodedChunk(body.enc, historyRecordColumnPageMax)
-	return &compressedBlockStreamWriter{dir: dir, chunkSize: historyRecordColumnPageMax, prefixSize: prefixSize, workers: historyCompressionConcurrency(workers), body: body, footer: true, first: acquireStateDomainChangeHistoryCompressionChunk(historyRecordColumnPageMax), recordHeaders: &recordColumnStreamNotes{}}, nil
+	if enc != nil {
+		body.enc = enc
+	}
+	body.encoded = acquireStateDomainChangeHistoryEncodedChunk(body.enc, chunkSize)
+	firstCap := chunkSize
+	if chunkSize != historyCompressChunkSize {
+		firstCap = prefixSize
+	}
+	return &compressedBlockStreamWriter{
+		dir:           dir,
+		chunkSize:     chunkSize,
+		prefixSize:    prefixSize,
+		workers:       historyCompressionConcurrency(workers),
+		enc:           enc,
+		body:          body,
+		footer:        true,
+		first:         acquireStateDomainChangeHistoryCompressionChunk(firstCap),
+		recordHeaders: &recordColumnStreamNotes{},
+	}, nil
 }
 
 func (w *compressedBlockStreamWriter) NoteRecordHeader(offset uint64) error {
@@ -167,8 +212,8 @@ func (w *compressedBlockStreamWriter) NoteRecordHeader(offset uint64) error {
 		return nil
 	}
 	s := w.recordHeaders
-	const ahead = stateDomainChangeHistoryWriteBufferSize + historyRecordColumnPageMax
-	if offset < w.logical || offset-w.logical > ahead || offset > ^uint64(0)-21 || s.haveLast && (offset < s.last || offset-s.last < 21) || len(s.offsets) >= ahead/21+1 {
+	ahead := uint64(stateDomainChangeHistoryWriteBufferSize + w.chunkSize)
+	if offset < w.logical || offset-w.logical > ahead || offset > ^uint64(0)-21 || s.haveLast && (offset < s.last || offset-s.last < 21) || len(s.offsets) >= int(ahead/21)+1 {
 		return fmt.Errorf("%w: record annotation bounds", errHistoryRecordColumns)
 	}
 	s.offsets = append(s.offsets, offset)

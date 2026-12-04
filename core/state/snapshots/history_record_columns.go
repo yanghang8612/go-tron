@@ -7,10 +7,15 @@ import (
 	"math"
 )
 
-// Experimental page transform emitted only by explicit physical container 5.
-// Every canonical byte is reconstructed within one existing 128 KiB read unit.
+// Page transform emitted by physical container 5 (HRC2). Default Stage-1/recent
+// builds use 128 KiB pages; Stage-2 deep-cold coarse merges (step >= 16) use
+// 1 MiB pages with SpeedBetterCompression. Readers accept up to 2 MiB pages
+// while byte-budgeting the per-reader decoded frame cache to 2 MiB.
 const historyRecordColumnHeader = 36
 const historyRecordColumnPageMax = 128 << 10
+const historyRecordColumnColdPageBytes = 1 << 20
+const historyRecordColumnReaderPageMax = 2 << 20
+const historyRecordColumnColdMinSteps = uint64(16)
 
 var historyRecordColumnCRC = crc32.MakeTable(crc32.Castagnoli)
 
@@ -19,7 +24,7 @@ var errHistoryRecordColumns = errors.New("snapshots: invalid history record colu
 // starts lists every complete V6 record header in this page. A payload or a
 // header crossing a page boundary stays opaque; no value parsing is required.
 func encodeHistoryRecordColumns(raw []byte, starts []uint32, mode uint32) ([]byte, error) {
-	if len(raw) == 0 || len(raw) > historyRecordColumnPageMax || len(starts) == 0 || len(starts) > len(raw)/21 || mode > 2 {
+	if len(raw) == 0 || len(raw) > historyRecordColumnReaderPageMax || len(starts) == 0 || len(starts) > len(raw)/21 || mode > 2 {
 		return nil, errHistoryRecordColumns
 	}
 	var keys, txs, lengths, literals []byte
@@ -99,7 +104,7 @@ func historyRecordColumnNumber(p *[]byte) (uint64, error) {
 }
 
 func decodeHistoryRecordColumns(p []byte, expected uint64, dst []byte) ([]byte, error) {
-	if len(p) < historyRecordColumnHeader || len(p) > 2*historyRecordColumnPageMax+historyRecordColumnHeader || string(p[:4]) != "HRC2" || expected == 0 || expected > historyRecordColumnPageMax {
+	if len(p) < historyRecordColumnHeader || len(p) > 2*historyRecordColumnReaderPageMax+historyRecordColumnHeader || string(p[:4]) != "HRC2" || expected == 0 || expected > historyRecordColumnReaderPageMax {
 		return nil, errHistoryRecordColumns
 	}
 	get := func(i int) uint64 { return uint64(binary.BigEndian.Uint32(p[4+i*4 : 8+i*4])) }

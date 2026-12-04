@@ -128,7 +128,7 @@ func TestRecordColumnReusableEncoderRejectAndRecover(t *testing.T) {
 	if _, err := e.encode(bad, starts, enc); err == nil {
 		t.Fatal("decreasing tx accepted")
 	}
-	for _, bad := range [][]byte{nil, make([]byte, historyRecordColumnPageMax+1)} {
+	for _, bad := range [][]byte{nil, make([]byte, historyRecordColumnReaderPageMax+1)} {
 		if _, err := e.encode(bad, nil, enc); err == nil {
 			t.Fatal("invalid page bound accepted")
 		}
