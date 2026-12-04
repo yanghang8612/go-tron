@@ -27,6 +27,7 @@ const (
 	EventLogSegmentV3Version = 3
 	EventLogSegmentV4Version = 4
 	EventLogSegmentV5Version = 5
+	EventLogSegmentV6Version = 6
 	EventLogIndexVersion     = 2
 
 	eventLogHeaderV1Size    = 8 + 8 + 8 + 8 + 8 + 8
@@ -50,11 +51,12 @@ var (
 	eventLogMagicV3    = [8]byte{'g', 't', 'e', 'v', 'l', 'g', '3', '\n'}
 	eventLogMagicV4    = [8]byte{'g', 't', 'e', 'v', 'l', 'g', '4', '\n'}
 	eventLogMagicV5    = [8]byte{'g', 't', 'e', 'v', 'l', 'g', '5', '\n'}
+	eventLogMagicV6    = [8]byte{'g', 't', 'e', 'v', 'l', 'g', '6', '\n'}
 	eventLogIndexMagic = [8]byte{'g', 't', 'e', 'v', 'l', 'x', '2', '\n'}
 )
 
 func isEventLogCompactSegmentVersion(version uint32) bool {
-	return version == EventLogSegmentV4Version || version == EventLogSegmentV5Version
+	return version == EventLogSegmentV4Version || version == EventLogSegmentV5Version || version == EventLogSegmentV6Version
 }
 
 type EventLogSegment struct {
@@ -314,7 +316,7 @@ func BuildEventLogIndexSegmentFromEventLogSegmentsWithOptions(dir string, eventR
 		if err != nil {
 			return SegmentRef{}, err
 		}
-		if seg.header.version == EventLogSegmentV5Version {
+		if seg.header.version >= EventLogSegmentV5Version {
 			addressKeysRaw, addrErr := readEventLogV3LookupKeys(seg.file, seg.v3.header.addressIndexOffset, seg.v3.header.addressIndexLength, seg.size, eventLogAddressLookupKeySize)
 			var topicKeysRaw [][]byte
 			var topicErr error
@@ -2116,7 +2118,7 @@ func collectEventLogIndexPostings(seg *EventLogSegment, addressPostings, topicPo
 		return errors.New("snapshots: nil event log segment for index build")
 	}
 	segmentStart := seg.ref.FromTxNum
-	if seg.header.version == EventLogSegmentV4Version {
+	if isEventLogCompactSegmentVersion(seg.header.version) {
 		return seg.iterateLogsFullScan(seg.ref.FromTxNum, seg.ref.ToTxNum, EventLogFilter{}, func(row EventLog) (bool, error) {
 			addressKey := string(eventLogAddressLookupKey(row.Address))
 			addressPostings[addressKey] = appendEventLogSegmentPosting(addressPostings[addressKey], segmentStart)
@@ -3546,14 +3548,17 @@ func readEventLogHeader(r io.Reader) (eventLogHeader, error) {
 		}, nil
 	case eventLogMagicV3:
 		return eventLogHeader{}, errors.New("snapshots: event log V3 is unsupported by the fresh-genesis V4 reader")
-	case eventLogMagicV4, eventLogMagicV5:
+	case eventLogMagicV4, eventLogMagicV5, eventLogMagicV6:
 		v3, err := readEventLogV3HeaderRest(r)
 		if err != nil {
 			return eventLogHeader{}, err
 		}
 		version := uint32(EventLogSegmentV4Version)
-		if magic == eventLogMagicV5 {
+		switch magic {
+		case eventLogMagicV5:
 			version = EventLogSegmentV5Version
+		case eventLogMagicV6:
+			version = EventLogSegmentV6Version
 		}
 		return eventLogHeader{
 			version:    version,

@@ -419,8 +419,8 @@ func normalizedEventLogBuildVersion(version uint32) (uint32, error) {
 	if version == 0 {
 		version = EventLogSegmentVersion
 	}
-	if version != EventLogSegmentVersion && version != EventLogSegmentV4Version && version != EventLogSegmentV5Version {
-		return 0, fmt.Errorf("snapshots: event-log build version %d is unsupported; use 2, 4, or 5", version)
+	if version != EventLogSegmentVersion && version != EventLogSegmentV4Version && version != EventLogSegmentV5Version && version != EventLogSegmentV6Version {
+		return 0, fmt.Errorf("snapshots: event-log build version %d is unsupported; use 2, 4, 5, or 6", version)
 	}
 	return version, nil
 }
@@ -453,6 +453,13 @@ func buildEventLogPairFromChain(chain *rawdb.ChainDB, dir string, fromBlock, toB
 	version, err := normalizedEventLogBuildVersion(opts.Version)
 	if err != nil {
 		return nil, err
+	}
+	if version == EventLogSegmentV6Version {
+		ref, indexRef, err := buildEventLogV6PairChainReplay(chain, dir, fromBlock, toBlock)
+		if err != nil {
+			return nil, err
+		}
+		return []SegmentRef{ref, indexRef}, nil
 	}
 	if version == EventLogSegmentV5Version {
 		ref, indexRef, err := buildEventLogV5PairChainReplay(chain, dir, fromBlock, toBlock)
@@ -511,6 +518,13 @@ func buildEventLogPairFromReader(reader rawdb.EventLogReader, dir string, fromBl
 			}
 		}
 	}()
+	if version == EventLogSegmentV6Version {
+		ref, indexRef, err := buildEventLogV6PairFromReaderWorkers(reader, dir, fromBlock, toBlock, eventLogPayloadWorkers())
+		if err != nil {
+			return nil, err
+		}
+		return []SegmentRef{ref, indexRef}, nil
+	}
 	if version == EventLogSegmentV5Version {
 		ref, indexRef, err := buildEventLogV5PairFromReaderWorkers(reader, dir, fromBlock, toBlock, eventLogPayloadWorkers())
 		if err != nil {

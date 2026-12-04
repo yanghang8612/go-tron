@@ -1459,8 +1459,8 @@ func TestSnapshotBuildEventLogsCmdWritesColdSegment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read event-log segment: %v", err)
 	}
-	if len(rawSegment) < 8 || string(rawSegment[:8]) != "gtevlg5\n" {
-		t.Fatalf("event-log does not use V5 magic")
+	if len(rawSegment) < 8 || string(rawSegment[:8]) != "gtevlg6\n" {
+		t.Fatalf("event-log does not use V6 magic")
 	}
 	mgr, err := statesnapshots.OpenManager(snapshotDir)
 	if err != nil {
@@ -3078,8 +3078,12 @@ func makeSnapshotRestoreTestContext(t *testing.T, argv []string) *cli.Context {
 
 func TestSnapshotEventLogBuildVersionDefaultsToV5AndAllowsRollback(t *testing.T) {
 	version, err := snapshotEventLogBuildVersion(makeSnapshotRestoreTestContext(t, nil))
+	if err != nil || version != statesnapshots.EventLogSegmentV6Version {
+		t.Fatalf("default event-log version = %d/%v, want V6", version, err)
+	}
+	version, err = snapshotEventLogBuildVersion(makeSnapshotRestoreTestContext(t, []string{"--snapshot.event-log.version", "5"}))
 	if err != nil || version != statesnapshots.EventLogSegmentV5Version {
-		t.Fatalf("default event-log version = %d/%v, want V5", version, err)
+		t.Fatalf("rollback event-log version = %d/%v, want V5", version, err)
 	}
 	version, err = snapshotEventLogBuildVersion(makeSnapshotRestoreTestContext(t, []string{"--snapshot.event-log.version", "4"}))
 	if err != nil || version != statesnapshots.EventLogSegmentV4Version {
