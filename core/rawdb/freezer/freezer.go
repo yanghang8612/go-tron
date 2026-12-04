@@ -428,6 +428,20 @@ func (f *Freezer) TransactionIndexCandidates(hash [32]byte) ([]uint64, error) {
 	return f.txIndex.Candidates(hash)
 }
 
+// TransactionIndexCandidatesSince returns truncated-fingerprint matches from
+// runs covering blocks >= minBlock, skipping older historical runs on disk.
+func (f *Freezer) TransactionIndexCandidatesSince(hash [32]byte, minBlock uint64) ([]uint64, error) {
+	if f == nil {
+		return nil, nil
+	}
+	f.v2Mu.RLock()
+	defer f.v2Mu.RUnlock()
+	if f.txIndex == nil {
+		return nil, nil
+	}
+	return f.txIndex.CandidatesSince(hash, minBlock)
+}
+
 func (f *Freezer) TransactionIndexCoverage() uint64 {
 	if f == nil {
 		return 0

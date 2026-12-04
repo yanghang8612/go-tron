@@ -422,6 +422,43 @@ func (m *Manager) TransactionBlockNumberByHash(hash common.Hash) (uint64, bool, 
 	return lookup.BlockNum, true, nil
 }
 
+// TransactionBlockNumberByHashSince searches only chain-index segments whose
+// inclusive upper block bound (ToTxNum) is at least minBlock. chainIndexRefs
+// returns segments sorted descending by ToTxNum, so older segments are skipped
+// without opening their files on disk.
+func (m *Manager) TransactionBlockNumberByHashSince(hash common.Hash, minBlock uint64) (uint64, bool, error) {
+	manifest, err := m.currentManifest()
+	if err != nil || manifest == nil {
+		return 0, false, err
+	}
+	for _, ref := range chainIndexRefs(manifest) {
+		if ref.ToTxNum < minBlock {
+			break
+		}
+		seg, err := OpenChainIndexSegment(m.dir, ref)
+		if err != nil {
+			return 0, false, err
+		}
+		lookup, ok, lookupErr := seg.TransactionIndexByHash(hash)
+		closeErr := seg.Close()
+		if lookupErr != nil {
+			return 0, false, lookupErr
+		}
+		if closeErr != nil {
+			return 0, false, closeErr
+		}
+		if ok {
+			if err := m.verifyChainIndexTxLookup(manifest, ref, hash, lookup); err != nil {
+				return 0, false, err
+			}
+			if lookup.BlockNum >= minBlock {
+				return lookup.BlockNum, true, nil
+			}
+		}
+	}
+	return 0, false, nil
+}
+
 func (m *Manager) verifyChainIndexBlockLookup(manifest *Manifest, indexRef SegmentRef, hash common.Hash, blockNum uint64) error {
 	verified, err := m.readVerifiedChainIndexLookupBlock(manifest, indexRef, blockNum, "chain-index block lookup")
 	if err != nil {

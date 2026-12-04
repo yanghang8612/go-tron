@@ -428,11 +428,22 @@ func (s *TransactionIndexStore) CoversBlock(number uint64) bool {
 }
 
 func (s *TransactionIndexStore) Candidates(hash [32]byte) ([]uint64, error) {
+	return s.CandidatesSince(hash, 0)
+}
+
+// CandidatesSince returns truncated-fingerprint matches from runs overlapping
+// [minBlock, coverage). Runs are validated on open to be contiguous and sorted
+// ascending by block range, so iteration stops at the first run whose EndBlock
+// is <= minBlock without touching older historical runs on disk.
+func (s *TransactionIndexStore) CandidatesSince(hash [32]byte, minBlock uint64) ([]uint64, error) {
 	if s == nil {
 		return nil, nil
 	}
 	var candidates []uint64
 	for i := len(s.runs) - 1; i >= 0; i-- {
+		if s.runs[i].EndBlock() <= minBlock {
+			break
+		}
 		found, err := s.runs[i].Candidates(hash)
 		if err != nil {
 			return nil, err
@@ -442,7 +453,9 @@ func (s *TransactionIndexStore) Candidates(hash [32]byte) ([]uint64, error) {
 			if !s.runs[i].CoversBlock(block) {
 				return nil, fmt.Errorf("transaction index run %q returned block %d outside [%d,%d)", s.runs[i].Path(), block, s.runs[i].StartBlock(), s.runs[i].EndBlock())
 			}
-			candidates = append(candidates, location)
+			if block >= minBlock {
+				candidates = append(candidates, location)
+			}
 		}
 	}
 	return candidates, nil

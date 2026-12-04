@@ -4056,20 +4056,14 @@ func (bc *BlockChain) hasTransactionBefore(txHash tcommon.Hash, blockNum uint64)
 		return false
 	}
 	// A non-expired transaction cannot originate from blocks older than the
-	// 24h expiration / 65,536-block TAPOS window. When ancient tx-index
-	// coverage is more than recentTxWindowBlocks behind blockNum, probing the
-	// hot KV index alone is exact and avoids cold segment probes on the block
-	// execution hot path.
-	if bc.chaindb.AncientReader != nil {
-		if indexed, ok := bc.chaindb.AncientReader.(rawdb.AncientTransactionIndexReader); ok {
-			coverage := indexed.TransactionIndexCoverage()
-			if coverage > 0 && blockNum > coverage+recentTxWindowBlocks {
-				num, found, err := rawdb.ReadHotTransactionIndexStrict(bc.db, txHash[:])
-				return err == nil && found && num < blockNum
-			}
-		}
+	// 24h expiration / 65,536-block TAPOS window. Bound ancient tx-index and
+	// cold chain-index lookups to [blockNum-recentTxWindowBlocks, coverage) so
+	// block execution never scans historical runs back to genesis on misses.
+	var minBlock uint64
+	if blockNum > recentTxWindowBlocks {
+		minBlock = blockNum - recentTxWindowBlocks
 	}
-	num, found, err := rawdb.ReadTransactionIndexStrict(bc.chaindb, txHash[:])
+	num, found, err := rawdb.ReadTransactionIndexSinceStrict(bc.chaindb, txHash[:], minBlock)
 	return err == nil && found && num < blockNum
 }
 

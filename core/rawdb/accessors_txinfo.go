@@ -728,6 +728,55 @@ func ReadTransactionIndexStrict(db *ChainDB, txHash []byte) (uint64, bool, error
 	return readColdChainIndexBlockNumberByHash(db, txHash)
 }
 
+type chainIndexSinceReader interface {
+	TransactionBlockNumberByHashSince(hash common.Hash, minBlock uint64) (uint64, bool, error)
+}
+
+// ReadTransactionIndexSinceStrict retrieves the block number for txHash if it
+// appears at or after minBlock, skipping ancient tx-index runs and cold
+// chain-index segments strictly below minBlock.
+func ReadTransactionIndexSinceStrict(db *ChainDB, txHash []byte, minBlock uint64) (uint64, bool, error) {
+	if err := validateTransactionHashKey(txHash, "read transaction index"); err != nil {
+		return 0, false, err
+	}
+	if num, ok, err := readHotTransactionIndexStrict(db, txHash); err != nil || ok {
+		return num, ok, err
+	}
+	var ancientCoverage uint64
+	if db != nil && db.AncientReader != nil {
+		if index, ok := db.AncientReader.(AncientTransactionIndexReader); ok {
+			ancientCoverage = index.TransactionIndexCoverage()
+		}
+	}
+	if ancientCoverage > minBlock {
+		if hit, ok, err := readAncientTransactionHitSinceStrict(db, txHash, minBlock); err != nil || ok {
+			if err != nil || !ok {
+				return 0, false, err
+			}
+			return hit.blockNum, true, nil
+		}
+	}
+	if db != nil && db.chainIndex != nil && len(txHash) == common.HashLength {
+		minChainIndex := minBlock
+		if ancientCoverage > minChainIndex {
+			minChainIndex = ancientCoverage
+		}
+		var hash common.Hash
+		copy(hash[:], txHash)
+		if bounded, ok := db.chainIndex.(chainIndexSinceReader); ok {
+			num, ok, err := bounded.TransactionBlockNumberByHashSince(hash, minChainIndex)
+			if err != nil || !ok {
+				return 0, ok, err
+			}
+			return num, true, nil
+		}
+		if ancientCoverage <= minBlock {
+			return readColdChainIndexBlockNumberByHash(db, txHash)
+		}
+	}
+	return 0, false, nil
+}
+
 // ReadTransactionByHashStrict resolves txHash to its canonical transaction,
 // containing block, and block-local index in a single block read. When hot
 // tx-* or ancient tx-index carries a packed transaction ordinal, that slot is
@@ -784,22 +833,41 @@ type ancientTxHit struct {
 }
 
 func readAncientTransactionHitStrict(db *ChainDB, txHash []byte) (ancientTxHit, bool, error) {
+	return readAncientTransactionHitSinceStrict(db, txHash, 0)
+}
+
+func readAncientTransactionHitSinceStrict(db *ChainDB, txHash []byte, minBlock uint64) (ancientTxHit, bool, error) {
 	var zero ancientTxHit
 	if db == nil || db.AncientReader == nil || len(txHash) != common.HashLength {
 		return zero, false, nil
 	}
 	index, ok := db.AncientReader.(AncientTransactionIndexReader)
-	if !ok || index.TransactionIndexCoverage() == 0 {
+	if !ok || index.TransactionIndexCoverage() <= minBlock {
 		return zero, false, nil
 	}
 	var hash [32]byte
 	copy(hash[:], txHash)
-	candidates, err := index.TransactionIndexCandidates(hash)
+	var (
+		candidates []uint64
+		err        error
+	)
+	if minBlock > 0 {
+		if bounded, ok := db.AncientReader.(AncientTransactionIndexSinceReader); ok {
+			candidates, err = bounded.TransactionIndexCandidatesSince(hash, minBlock)
+		} else {
+			candidates, err = index.TransactionIndexCandidates(hash)
+		}
+	} else {
+		candidates, err = index.TransactionIndexCandidates(hash)
+	}
 	if err != nil {
 		return zero, false, err
 	}
 	for _, location := range candidates {
 		blockNum := transactionIndexLocationBlock(location)
+		if blockNum < minBlock {
+			continue
+		}
 		if blockNum >= index.TransactionIndexCoverage() {
 			return zero, false, fmt.Errorf("rawdb: ancient transaction index candidate block %d exceeds coverage %d", blockNum, index.TransactionIndexCoverage())
 		}
