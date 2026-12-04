@@ -42,8 +42,8 @@ const (
 	// importer-only recovery. Production's one-minute catch-up interval clamps
 	// that recovery to 30s..60s; shorter test configurations scale the same
 	// bounds proportionally instead of inheriting wall-clock constants.
-	forcedBusyRecoveryWorkMultiplier = int64(4)
-	coldSnapshotDutyCyclePPM         = uint64(1_000_000)
+	forcedBusyRecoveryWorkMultiplier     = int64(4)
+	coldSnapshotDutyCyclePPM             = uint64(1_000_000)
 	defaultSyncEventLogMinUncappedBlocks = uint64(4096)
 )
 
@@ -94,7 +94,14 @@ type Config struct {
 	// The selected range always includes a complete final block, so a single
 	// dense block may exceed the target. BatchBlocks independently caps sparse
 	// ranges whose txNum frontier advances slowly.
-	BatchTxNums            uint64
+	BatchTxNums uint64
+	// MinSteadyBatchBlocks and MinSteadyBatchTxNums coalesce tiny steady-state
+	// tip publications when historical sync is idle and storage is not under
+	// pressure. A steady-state batch is published once either configured floor
+	// is reached (or immediately under storage pressure / active sync). Zero
+	// disables coalescing, preserving immediate publication for small tests.
+	MinSteadyBatchBlocks   uint64
+	MinSteadyBatchTxNums   uint64
 	CompactMaxSteps        uint64
 	RetainObsoleteSegments bool
 	// CatchupBuildMinInterval rate-limits history collation while sync is
@@ -292,6 +299,7 @@ type PassResult struct {
 	// bucket sweep; complete maintenance/recovery still charges its full cost.
 	BeforeMergeHistoryGCDuration time.Duration
 	Built                        bool
+	HistorySteadyCoalesced       bool
 	HistoryDeferred              bool
 	HistoryRateLimited           bool
 	HistoryAccelerated           bool
@@ -1184,13 +1192,35 @@ func (r *Runner) onePassWithMaintenanceContext(ctx context.Context, beforeMerge 
 		// A pending merge's priority pass intentionally does not build history.
 		// Its verified published/eligible boundaries still describe archive debt;
 		// using HistoryNeedsCatchup (which requires Built) loses that budget.
-		compactionCatchingUp := result.PublishedBlock < result.EligibleCutoffBlock
+		// Sub-threshold steady-state tip blocks are not catch-up backlog and must
+		// stay in idle Stage-2 compaction/routing mode.
+		compactionCatchingUp := result.PublishedBlock < result.EligibleCutoffBlock && !result.HistorySteadyCoalesced
+		if prioritizeMerge && compactionCatchingUp && !r.historySyncBudgetActive() &&
+			r.cfg.MinSteadyBatchBlocks > 0 && result.EligibleCutoffBlock-result.PublishedBlock < r.cfg.MinSteadyBatchBlocks {
+			compactionCatchingUp = false
+		}
 		if !historyPassRan && !compactionCatchingUp {
-			compactionCatchingUp = r.lastPublishedBlock.Load() < r.lastEligibleCutoff.Load()
+			published := r.lastPublishedBlock.Load()
+			eligible := r.lastEligibleCutoff.Load()
+			if published < eligible && (r.cfg.MinSteadyBatchBlocks == 0 || r.historySyncBudgetActive() || eligible-published >= r.cfg.MinSteadyBatchBlocks) {
+				compactionCatchingUp = true
+			}
 		}
 		result.Compaction, err = r.compactHistory(ctx, compactionCatchingUp)
 		result.CompactionDuration = coldSnapshotPhaseDuration(phaseStart)
 		r.recordCompactionBudget(result.Compaction)
+		if prioritizeMerge && err == nil {
+			// Refresh the non-persisted wake hint after compaction completes so a
+			// long merge does not leave the pre-merge +3s hint in the past and
+			// trigger an immediate 1ns wakeup while the heavy-work gate cools down.
+			postNow := time.Now()
+			wakeHint := max(3*time.Second, r.cfg.HeavyWorkGate.CooldownRemaining())
+			postDeadline := postNow.Add(wakeHint)
+			if stored := r.historyNotBefore.Load(); stored <= postDeadline.UnixNano() {
+				result.HistoryRetryDeadline = postDeadline
+				result.refreshHistoryRetry(postNow)
+			}
+		}
 		if err == nil {
 			err = ctx.Err()
 		}
@@ -1467,6 +1497,7 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		return result, nil
 	}
 	readyBlocks := cutoffBlock - startBlock + 1
+	readyTxNums := toTxNum - fromTxNum + 1
 	if r.historySpaceDeferred(pressure) {
 		result.HistoryDeferred = true
 		result.HistorySpaceDeferred = true
@@ -1481,6 +1512,10 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	result.HistoryPressureActive = pressured
 	if pressured && r.syncActive() {
 		result.HistoryAccelerated = true
+	}
+	if r.shouldCoalesceSteadyHistoryBatch(readyBlocks, readyTxNums, pressured) {
+		result.HistorySteadyCoalesced = true
+		return result, nil
 	}
 	batchBlocks := r.cfg.BatchBlocks
 	batchTxNums := r.cfg.BatchTxNums
@@ -2135,6 +2170,24 @@ func segmentRefsSize(refs []SegmentRef) uint64 {
 		total += ref.Size
 	}
 	return total
+}
+
+func (r *Runner) shouldCoalesceSteadyHistoryBatch(readyBlocks, readyTxNums uint64, pressured bool) bool {
+	if r == nil || pressured || r.historySyncBudgetActive() {
+		return false
+	}
+	minBlocks := r.cfg.MinSteadyBatchBlocks
+	minTxNums := r.cfg.MinSteadyBatchTxNums
+	if minBlocks == 0 && minTxNums == 0 {
+		return false
+	}
+	if minBlocks > 0 && readyBlocks >= minBlocks {
+		return false
+	}
+	if minTxNums > 0 && readyTxNums >= minTxNums {
+		return false
+	}
+	return true
 }
 
 func (r *Runner) historyBuildAccelerated(readyBlocks uint64) bool {

@@ -57,9 +57,18 @@ const (
 	runtimeSnapshotETLBuffer                = 256 << 20
 	snapshotCatchupBuildInterval            = time.Minute
 	snapshotCatchupHeavyWorkCooldown        = 3 * time.Second
+	snapshotSteadyMinBatchBlocks     uint64 = 500
+	snapshotSteadyMinBatchTxNums     uint64 = 195_312
 	heavyWorkRecoveryCooldown               = 15 * time.Second
 	heavyWorkCooldownMinDuration            = 250 * time.Millisecond
 )
+
+func steadyColdHistoryMinBatch(historyWindow uint64) (blocks, txNums uint64) {
+	if historyWindow < 1024 {
+		return 0, 0
+	}
+	return snapshotSteadyMinBatchBlocks, snapshotSteadyMinBatchTxNums
+}
 
 var metricsOnce sync.Once
 
@@ -1565,6 +1574,7 @@ func gtron(ctx *cli.Context) error {
 		// Keep it offline; the separately fenced bounded posting worker remains
 		// controlled by postingPrune below.
 		var fullIndexPrune statepruning.StateChangeIndexPruneFunc
+		steadyMinBlocks, steadyMinTxNums := steadyColdHistoryMinBatch(prunePolicy.HistoryWindow)
 		domainLifecycle = statepruning.NewSnapshotLifecycle(newDomainPrunerChainSource(bc, syncService), statepruning.SnapshotLifecycleConfig{
 			ReadersOnly: historyReadersOnly,
 			Snapshot: statesnapshots.Config{
@@ -1572,6 +1582,8 @@ func gtron(ctx *cli.Context) error {
 				Enabled:                     coldStateSnapshotsEnabled,
 				HistoryDataset:              historyDataset,
 				HistoryWindow:               prunePolicy.HistoryWindow,
+				MinSteadyBatchBlocks:        steadyMinBlocks,
+				MinSteadyBatchTxNums:        steadyMinTxNums,
 				ETL:                         snapshotETL,
 				CatchupBuildMinInterval:     snapshotCatchupBuildInterval,
 				HistoryCatchupMode:          historyCatchupMode,
@@ -1710,6 +1722,8 @@ func gtron(ctx *cli.Context) error {
 			"catchupBuildMinInterval", log.Duration(snapshotCatchupBuildInterval),
 			"catchupUnthrottledLagBlocks", prunePolicy.HistoryWindow,
 			"catchupHeavyWorkCooldown", log.Duration(snapshotCatchupHeavyWorkCooldown),
+			"steadyMinBatchBlocks", steadyMinBlocks,
+			"steadyMinBatchTxNums", steadyMinTxNums,
 			"deferHistoryBuildWhileSyncing", shouldDeferColdSnapshotHistoryWhileSyncing(chainConfig),
 			"maxDeferredHistoryBlocks", maxDeferredHistoryBlocks,
 			"maxBusyDeferredHistoryBlocks", maxBusyDeferredColdHistoryBlocks(maxDeferredHistoryBlocks),
