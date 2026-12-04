@@ -16,7 +16,9 @@ func NewDirectHistoryPebbleDB(path string, cache, handles int, readOnly bool) (e
 	}
 	tune := pebbledb.DefaultOptions()
 	tune.EnableL6Filter = false
-	tune.MemTableSizeBytes = 128 << 20
+	// Keep 4 × 32 MiB = 128 MiB of memtables so the 512 MiB history cache
+	// retains ~384 MiB of real block cache instead of starving SST reads.
+	tune.MemTableSizeBytes = 32 << 20
 	tune.MaxConcurrentCompactions = 2
 	if !readOnly {
 		var err error

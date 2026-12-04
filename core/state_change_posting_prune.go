@@ -261,6 +261,9 @@ func (bc *BlockChain) pruneStateChangePostingChunkMode(ctx context.Context, prun
 		if bc.buffer == nil {
 			return result, anchor, timing, ErrStateChangeDirectoryPruneUnsupported
 		}
+		// Drain pending async commits under chainmu so every committed block's
+		// posting writes have landed in bc.buffer before capturing the view.
+		bc.WaitForCommitSettled()
 		view, snapErr := bc.buffer.TryNewReadSnapshot()
 		if errors.Is(snapErr, blockbuffer.ErrReadSnapshotUnsupported) {
 			return result, anchor, timing, ErrStateChangeDirectoryPruneUnsupported
@@ -272,15 +275,67 @@ func (bc *BlockChain) pruneStateChangePostingChunkMode(ctx context.Context, prun
 			return result, anchor, timing, snapErr
 		}
 		defer view.Close()
+		if limits.LiveFilter != nil {
+			postingPrefix, _, _, _ := rawdb.StateHistoryPostingKeyspaceBounds()
+			view.VisitOverlayKeysWithPrefix(postingPrefix, limits.LiveFilter.AddPostingKey)
+		}
 		result, err = rawdb.PruneStagingStateChangeDirectoryChunk(ctx, bc.db, view, cursor, limits)
 		if err != nil {
 			return result, anchor, timing, err
 		}
 		return result, canonicalAnchor, timing, nil
 	}
+	// Seed any live postings already buffered in memory (before the sweep's
+	// write observer was installed) into LiveFilter before scanning durable
+	// storage. Even if FlushUpTo later moves those layers to bc.db behind the
+	// posting cursor, their hashes are already protected in LiveFilter.
+	if limits.LiveFilter != nil && len(cursor) == 0 {
+		bc.WaitForCommitSettled()
+		if bc.buffer != nil {
+			postingPrefix, _, _, _ := rawdb.StateHistoryPostingKeyspaceBounds()
+			bc.buffer.VisitOverlayKeysWithPrefix(postingPrefix, limits.LiveFilter.AddPostingKey)
+		}
+	}
 	result, err = rawdb.PruneStaleStateChangePostingChunkContext(ctx, bc.db, prunedThrough, cursor, limits)
 	if err != nil {
 		return result, anchor, timing, err
 	}
 	return result, canonicalAnchor, timing, nil
+}
+
+// CompactStateHistoryPostingSlice compacts one bounded half-open slice of the
+// state-change posting or key-directory keyspace without holding chainmu or
+// stateHistoryIndexMu. Pebble Compact is thread-safe, so live block import
+// continues uninterrupted. Returns compacted=false when the underlying engine
+// reports zero SST bytes overlapping [start, limit).
+func (bc *BlockChain) CompactStateHistoryPostingSlice(ctx context.Context, start, limit []byte) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if bc == nil || bc.db == nil || bc.closed.Load() {
+		return false, ErrBlockChainClosed
+	}
+	if !rawdb.IsValidStateHistoryPostingCompactRange(start, limit) {
+		return false, errors.New("state-change posting compact: range outside posting/directory keyspace")
+	}
+	if estimator, ok := bc.db.(interface {
+		EstimateDiskUsage([]byte, []byte) (uint64, error)
+	}); ok {
+		if est, err := estimator.EstimateDiskUsage(start, limit); err == nil && est == 0 {
+			return false, nil
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if bc.closed.Load() {
+		return false, ErrBlockChainClosed
+	}
+	if err := bc.db.Compact(start, limit); err != nil {
+		return false, err
+	}
+	return true, nil
 }

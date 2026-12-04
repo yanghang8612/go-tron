@@ -309,15 +309,15 @@ func TestPostingPruneWorkerEndToEnd(t *testing.T) {
 		}
 	}
 	w := pruning.NewPostingPruneWorker(pruning.PostingPruneWorkerConfig{
-		Boundary:       func() pruning.PostingPruneBoundary { return boundary },
-		Chunk:          runtimePostingPruneChunk(bc, gate, loadProbe),
-		DirectoryChunk: runtimeDirectoryPruneChunk(bc, gate, loadProbe),
-		LoadCursorHint: func() []byte { return loadPostingPruneCursorHint(hintPath) },
-		SaveCursorHint: func(cursor []byte) { savePostingPruneCursorHint(hintPath, cursor) },
-		Limits:         rawdb.StateChangePostingPruneLimits{MaxScannedRows: 2, MaxScannedBytes: 1 << 20, MaxDeleteBytes: 256 << 10, MaxDuration: time.Second},
-		LoadProbe:      loadProbe,
-		HeavyWorkGate:  gate,
-		Interval:       5 * time.Millisecond,
+		Boundary:         func() pruning.PostingPruneBoundary { return boundary },
+		Chunk:            runtimePostingPruneChunk(bc, gate, loadProbe),
+		DirectoryChunk:   runtimeDirectoryPruneChunk(bc, gate, loadProbe),
+		LoadCursorHint:   func() []byte { return loadPostingPruneCursorHint(hintPath) },
+		SaveCursorHint:   func(cursor []byte) { savePostingPruneCursorHint(hintPath, cursor) },
+		Limits:           rawdb.StateChangePostingPruneLimits{MaxScannedRows: 2, MaxScannedBytes: 1 << 20, MaxDeleteBytes: 256 << 10, MaxDuration: time.Second},
+		LoadProbe:        loadProbe,
+		HeavyWorkGate:    gate,
+		Interval:         5 * time.Millisecond,
 		MetricsNamespace: "test/posting_e2e/",
 	})
 	if err := w.Start(); err != nil {
@@ -371,4 +371,32 @@ func TestPostingPruneWorkerEndToEnd(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatal("timed out waiting for end-to-end posting + directory wrap-around sweep")
+}
+
+type stubPostingCompactChain struct {
+	compacted bool
+	err       error
+	calls     int
+}
+
+func (s *stubPostingCompactChain) CompactStateHistoryPostingSlice(_ context.Context, _, _ []byte) (bool, error) {
+	s.calls++
+	return s.compacted, s.err
+}
+
+func TestRuntimePostingCompactSliceAdapter(t *testing.T) {
+	if fn := runtimePostingCompactSlice(nil); fn != nil {
+		t.Fatal("expected nil adapter for nil chain")
+	}
+	emptyChain := &stubPostingCompactChain{compacted: false}
+	if err := runtimePostingCompactSlice(emptyChain)(context.Background(), []byte("a"), []byte("b")); err != pruning.ErrPostingCompactSliceEmpty {
+		t.Fatalf("empty slice err = %v, want ErrPostingCompactSliceEmpty", err)
+	}
+	nonEmptyChain := &stubPostingCompactChain{compacted: true}
+	if err := runtimePostingCompactSlice(nonEmptyChain)(context.Background(), []byte("a"), []byte("b")); err != nil {
+		t.Fatalf("non-empty slice err = %v, want nil", err)
+	}
+	if emptyChain.calls != 1 || nonEmptyChain.calls != 1 {
+		t.Fatalf("unexpected call counts empty=%d nonEmpty=%d", emptyChain.calls, nonEmptyChain.calls)
+	}
 }
