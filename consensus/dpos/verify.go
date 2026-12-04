@@ -90,12 +90,21 @@ func VerifyHeaderWithDynProps(chain consensus.ChainReader, block *types.Block, d
 	// validation (e.g. drop the witness-schedule check that
 	// TestInsertBlock_RejectsUnscheduledWitness pins) for zero real-world
 	// parity benefit. Tracked as V-1 in docs/dev/cross-impl-audit-2026-05-19.md.
+	isMaintenance := dp.StateFlag() == 1
+	skipSlots := dp.MaintenanceSkipSlots()
+	var slot int64
+	if parent.Number() == 0 {
+		// Mirror java-tron DposSlot.getTime(1) when latestBlockHeaderNumber == 0:
+		// firstSlotTime = genesisTime + interval, ignoring isMaintenance.
+		slot = SlotForTime(block.Timestamp(), genesisTime, genesisTime, false, skipSlots)
+	} else {
+		slot = SlotForTime(block.Timestamp(), parent.Timestamp(), genesisTime, isMaintenance, skipSlots)
+	}
 	if dp.ConsensusLogicOptimization() {
 		if block.Timestamp()%int64(params.BlockProducedInterval) != 0 {
 			return ErrInvalidTimestamp
 		}
-		isMaintenance := dp.StateFlag() == 1
-		if SlotForTime(block.Timestamp(), parent.Timestamp(), genesisTime, isMaintenance, int64(params.MaintenanceSkipSlots)) == 0 {
+		if slot == 0 {
 			return ErrInvalidTimestamp
 		}
 	}
@@ -126,6 +135,55 @@ func VerifyHeaderWithDynProps(chain consensus.ChainReader, block *types.Block, d
 		}
 	}
 
+	if err := VerifyBlockSignature(block, expectedSigner, dp); err != nil {
+		return err
+	}
+
+	// Schedule slot for this block. Matches java-tron DposService.validBlock:
+	//   slot = dposSlot.getSlot(timestamp)
+	//   scheduled = dposSlot.getScheduledWitness(slot)
+	//             = activeWitnesses[(getAbSlot(parent.timestamp) + slot) % N]
+	// Computing through SlotForTime + GetScheduledWitness preserves exact parity
+	// with java-tron both normally (where slot >= 1) and pre-#88 when a block
+	// falls inside the maintenance skip window (slot == 0, where java indexes
+	// parentAbsSlot + 0 rather than blockAbsSlot - skipSlots).
+	witnesses := chain.ActiveWitnesses()
+	if len(witnesses) == 0 {
+		log.Warn("DPoS scheduled witness check failed: no active witnesses",
+			"number", block.Number(), "slot", slot, "stateFlag", dp.StateFlag(),
+			"parent", parent.Number(), "parentTs", parent.Timestamp(), "blockTs", block.Timestamp())
+		return ErrInvalidWitness
+	}
+	scheduled := GetScheduledWitness(slot, parent.Timestamp(), genesisTime, witnesses, isMaintenance, skipSlots)
+	if scheduled == (common.Address{}) {
+		log.Warn("DPoS scheduled witness index out of range",
+			"number", block.Number(), "slot", slot, "activeWitnesses", len(witnesses),
+			"stateFlag", dp.StateFlag(), "parent", parent.Number(), "parentTs", parent.Timestamp(), "blockTs", block.Timestamp())
+		return ErrInvalidWitness
+	}
+	// Match java-tron DposService.validBlock: compare the schedule against
+	// block.witness_address. The schedule is keyed on SR addresses, so this
+	// uses block.witness_address directly (not the recovered signer, which may
+	// be a delegated witness-permission key under AllowMultiSign). It yields the
+	// more intuitive ErrInvalidWitness when an SR mints in a slot that doesn't
+	// belong to it.
+	if scheduled != block.WitnessAddress() {
+		log.Warn("DPoS scheduled witness mismatch",
+			"number", block.Number(), "slot", slot, "activeWitnesses", len(witnesses),
+			"scheduled", scheduled, "actual", block.WitnessAddress(),
+			"stateFlag", dp.StateFlag(), "parent", parent.Number(), "parentTs", parent.Timestamp(), "blockTs", block.Timestamp())
+		return ErrInvalidWitness
+	}
+	return nil
+}
+
+// VerifyBlockSignature verifies a block header's cryptographic signature
+// (legacy ECDSA or PQ when enabled) against expectedSigner. Matches java-tron
+// BlockCapsule.validateSignature.
+func VerifyBlockSignature(block *types.Block, expectedSigner common.Address, dp *state.DynamicProperties) error {
+	if block == nil || block.Proto() == nil || block.Proto().GetBlockHeader() == nil || block.Proto().GetBlockHeader().GetRawData() == nil {
+		return ErrInvalidSignature
+	}
 	// PQ1 makes the legacy witness_signature and pq_auth_sig mutually
 	// exclusive. A PQ signature is accepted only after its scheme's proposal
 	// has become effective; the public key is also bound to the witness
@@ -136,7 +194,7 @@ func VerifyHeaderWithDynProps(chain consensus.ChainReader, block *types.Block, d
 	// Before either PQ proposal activates, the new protobuf field number is
 	// still an unknown field under legacy java-tron semantics. Ignore it so an
 	// empty historical tag cannot turn a valid ECDSA header into a hybrid one.
-	hasPQ := dp.AllowPQSignatures() && header.GetPqAuthSig() != nil
+	hasPQ := dp != nil && dp.AllowPQSignatures() && header.GetPqAuthSig() != nil
 	if hasLegacy == hasPQ {
 		return ErrInvalidSignature
 	}
@@ -153,61 +211,14 @@ func VerifyHeaderWithDynProps(chain consensus.ChainReader, block *types.Block, d
 		if err := pq.Validate(auth, expectedSigner, digest[:]); err != nil {
 			return ErrInvalidSignature
 		}
-	} else {
-		// Recover through the block's memo so a parallel pre-verification pass
-		// can move ECDSA recovery off the serial critical path. On a cache miss
-		// this computes inline via recoverWitness — identical result either way.
-		witness, err := block.CachedRecoveredWitness(recoverWitness)
-		if err != nil || witness != expectedSigner {
-			return ErrInvalidSignature
-		}
+		return nil
 	}
-
-	// Schedule slot for this block. java-tron's DposService.validBlock calls
-	// `dposSlot.getScheduledWitness(dposSlot.getSlot(timestamp))` where:
-	//   getSlot(ts)    = (ts - getTime(1)) / interval + 1
-	//   getTime(1)     = parent_aligned_time + interval * (1 + skip if parent_was_maintenance)
-	//   getScheduledWitness(slot) = activeWitnesses[(getAbSlot(parent.timestamp) + slot) % N]
-	// After substitution and cancelling intervals, the schedule index is
-	//   (parent_absSlot + (ts - parent_aligned)/interval - skip*isMaintenance) % N
-	// which equals AbsoluteSlot(ts) - skip*isMaintenance for aligned timestamps.
-	// The maintenance branch matters because after a maintenance block, java
-	// advances the wall clock by (1 + skip) slots before producing the next
-	// block, but the schedule index only advances by 1 — the skipped slots are
-	// NOT consumed by the rotation. Without the correction here, gtron rejects
-	// every block that follows a maintenance with ErrInvalidWitness once there
-	// are multiple SRs registered (the 1-SR fixture hid this because every idx
-	// resolves to the same witness).
-	slot := AbsoluteSlot(block.Timestamp(), genesisTime)
-	if dp.StateFlag() == 1 {
-		slot -= int64(params.MaintenanceSkipSlots)
-	}
-	witnesses := chain.ActiveWitnesses()
-	if len(witnesses) == 0 {
-		log.Warn("DPoS scheduled witness check failed: no active witnesses",
-			"number", block.Number(), "slot", slot, "stateFlag", dp.StateFlag(),
-			"parent", parent.Number(), "parentTs", parent.Timestamp(), "blockTs", block.Timestamp())
-		return ErrInvalidWitness
-	}
-	idx := WitnessIndex(slot, len(witnesses))
-	if idx < 0 || idx >= len(witnesses) {
-		log.Warn("DPoS scheduled witness index out of range",
-			"number", block.Number(), "slot", slot, "idx", idx, "activeWitnesses", len(witnesses),
-			"stateFlag", dp.StateFlag(), "parent", parent.Number(), "parentTs", parent.Timestamp(), "blockTs", block.Timestamp())
-		return ErrInvalidWitness
-	}
-	// Match java-tron DposService.validBlock: compare the schedule against
-	// block.witness_address. The schedule is keyed on SR addresses, so this
-	// uses block.witness_address directly (not the recovered signer, which may
-	// be a delegated witness-permission key under AllowMultiSign). It yields the
-	// more intuitive ErrInvalidWitness when an SR mints in a slot that doesn't
-	// belong to it.
-	if witnesses[idx] != block.WitnessAddress() {
-		log.Warn("DPoS scheduled witness mismatch",
-			"number", block.Number(), "slot", slot, "idx", idx, "activeWitnesses", len(witnesses),
-			"scheduled", witnesses[idx], "actual", block.WitnessAddress(),
-			"stateFlag", dp.StateFlag(), "parent", parent.Number(), "parentTs", parent.Timestamp(), "blockTs", block.Timestamp())
-		return ErrInvalidWitness
+	// Recover through the block's memo so a parallel pre-verification pass
+	// can move ECDSA recovery off the serial critical path. On a cache miss
+	// this computes inline via recoverWitness — identical result either way.
+	witness, err := block.CachedRecoveredWitness(recoverWitness)
+	if err != nil || witness != expectedSigner {
+		return ErrInvalidSignature
 	}
 	return nil
 }
@@ -224,8 +235,14 @@ func pqSchemeAllowed(scheme corepb.PQScheme, dp *state.DynamicProperties) bool {
 }
 
 func recoverWitness(block *types.Block) (common.Address, error) {
-	sig := block.WitnessSignature()
-	if len(sig) != 65 {
+	if block == nil || block.Proto() == nil || block.Proto().GetBlockHeader() == nil || block.Proto().GetBlockHeader().GetRawData() == nil {
+		return common.Address{}, ErrInvalidSignature
+	}
+	// Normalize java-tron signatures (v=0/1, v=27/28, v=31..34, trailing bytes
+	// past 65) and recover with java-tron point-at-infinity compatibility,
+	// matching BlockCapsule.validateSignature → getBase64FromByteString.
+	recoverySig, err := types.SignatureForRecovery(block.WitnessSignature())
+	if err != nil {
 		return common.Address{}, ErrInvalidSignature
 	}
 	headerRaw := block.Proto().BlockHeader.RawData
@@ -235,9 +252,9 @@ func recoverWitness(block *types.Block) (common.Address, error) {
 	}
 	hash := sha256.Sum256(data)
 
-	pub, err := crypto.SigToPub(hash[:], sig)
+	addr, err := crypto.SigToAddressJavaCompat(hash[:], recoverySig)
 	if err != nil {
 		return common.Address{}, err
 	}
-	return crypto.PubkeyToAddress(pub), nil
+	return addr, nil
 }

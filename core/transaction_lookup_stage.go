@@ -249,6 +249,7 @@ func (bc *BlockChain) publishTransactionLookupStageLocked(lookupRow rawdb.StageP
 	if err := rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageTxLookup, toBlock, hash); err != nil {
 		return TransactionLookupStageResult{}, fmt.Errorf("tx lookup stage: write progress: %w", err)
 	}
+	bc.pendingTxIndex.PruneUpTo(toBlock)
 	return TransactionLookupStageResult{Advanced: true, Rebuilt: rebuilt}, nil
 }
 

@@ -94,6 +94,10 @@ type commitJob struct {
 	wasMaintenance    bool
 	maintOldWitnesses []tcommon.Address
 	maintNewWitnesses []tcommon.Address
+	pbftBlockEpoch    int64
+	pbftMaintEpoch    int64
+	isForkSwitch      bool
+	suppressHooks     bool
 
 	// Async telemetry is joined without making either half wait: foreground
 	// commit capture/flush and worker fold/publish mark completion under this
@@ -200,6 +204,8 @@ func (bc *BlockChain) commitAsync(
 	wasMaintenanceBlock bool,
 	maintOldWitnesses []tcommon.Address,
 	maintNewWitnesses []tcommon.Address,
+	pbftBlockEpoch int64,
+	pbftMaintEpoch int64,
 	rewardAcctAddrs []tcommon.Address,
 	txInfos []*corepb.TransactionInfo,
 	balanceTrace *blockBalanceTraceData,
@@ -269,6 +275,10 @@ func (bc *BlockChain) commitAsync(
 		wasMaintenance:    wasMaintenanceBlock,
 		maintOldWitnesses: maintOldWitnesses,
 		maintNewWitnesses: maintNewWitnesses,
+		pbftBlockEpoch:    pbftBlockEpoch,
+		pbftMaintEpoch:    pbftMaintEpoch,
+		isForkSwitch:      plan.isForkSwitch,
+		suppressHooks:     bc.suppressReplayHooks,
 		telemetry:         stats,
 	}
 	defer func() {
@@ -520,6 +530,9 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 		bc.failCommit(job, fmt.Errorf("async commit metadata block %d: %w", job.block.Number(), err))
 		return
 	}
+	if !job.plan.deferTransactionLookup {
+		bc.pendingTxIndex.PruneUpTo(job.block.Number())
+	}
 	job.deferredPersistDetail.Add(persistDetail)
 	// Keep the body/TAPOS rows in this layer for foreground reads and potential
 	// rewind, while skipping their duplicate write when the committed layer is
@@ -587,22 +600,36 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 	// dynPropsCache was just set to block N's DP, so ProcessOnBlock(N) reads the
 	// correct epoch (decision-(b)).
 	phaseStarted = time.Now()
-	if job.wasMaintenance && job.block.Number() != 1 {
-		if bc.witnessSetObserver != nil && job.maintOldWitnesses != nil {
-			bc.witnessSetObserver(job.maintOldWitnesses, job.maintNewWitnesses)
+	if !job.suppressHooks {
+		if job.wasMaintenance && job.block.Number() != 1 {
+			if bc.witnessSetObserver != nil && job.maintOldWitnesses != nil {
+				bc.witnessSetObserver(job.maintOldWitnesses, job.maintNewWitnesses)
+			}
+			bc.maintHookMu.Lock()
+			mhooks := bc.maintHooks
+			bc.maintHookMu.Unlock()
+			for _, h := range mhooks {
+				h(job.block, job.maintNewWitnesses)
+			}
+			bc.pbftMaintHookMu.Lock()
+			pmhooks := bc.pbftMaintHooks
+			bc.pbftMaintHookMu.Unlock()
+			for _, h := range pmhooks {
+				h(job.block, job.maintNewWitnesses, job.pbftMaintEpoch, job.isForkSwitch)
+			}
 		}
-		bc.maintHookMu.Lock()
-		mhooks := bc.maintHooks
-		bc.maintHookMu.Unlock()
-		for _, h := range mhooks {
-			h(job.block, job.maintNewWitnesses)
+		bc.blockHookMu.Lock()
+		hooks := bc.blockHooks
+		bc.blockHookMu.Unlock()
+		for _, h := range hooks {
+			h(job.block)
 		}
-	}
-	bc.blockHookMu.Lock()
-	hooks := bc.blockHooks
-	bc.blockHookMu.Unlock()
-	for _, h := range hooks {
-		h(job.block)
+		bc.pbftBlockHookMu.Lock()
+		pbhooks := bc.pbftBlockHooks
+		bc.pbftBlockHookMu.Unlock()
+		for _, h := range pbhooks {
+			h(job.block, job.pbftBlockEpoch, job.isForkSwitch)
+		}
 	}
 	job.deferredHooks += time.Since(phaseStarted)
 

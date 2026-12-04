@@ -212,8 +212,11 @@ func (h *PbftDataSyncHandler) ProcessOnBlock(block *types.Block) {
 			sigs := blockEntry.result.GetSignature()
 			if h.validPbftSign(blockEntry.result.GetData(), sigs, witnesses) {
 				if rawdb.ReadBlockSignData(h.db, blockNum) == nil {
+					// Match java-tron PbftDataSyncHandler.processPBFTCommitMessage
+					// (lines 108-116): persist historical block sign data only,
+					// without advancing LatestPbftBlockNum (only live PBFT
+					// quorum commits advance LatestPbftBlockNum).
 					rawdb.WriteBlockSignData(h.db, blockNum, blockEntry.result)
-					rawdb.WriteLatestPbftBlockNum(h.db, blockNum)
 					pbftLog.Debug("PBFT sync commit persisted", "type", "BLOCK", "block", blockNum, "sigs", len(sigs))
 				}
 			}

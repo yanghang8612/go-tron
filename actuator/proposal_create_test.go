@@ -509,3 +509,33 @@ func TestOptimizeStorageProposalsRequireReleaseQuorum(t *testing.T) {
 		})
 	}
 }
+
+// P2-3: proposal #17 (TOTAL_ENERGY_LIMIT) must gate on EnergyLimitForkBlockNum
+// (java-tron ForkController.checkForEnergyLimit) instead of a version-5 vote bitmap.
+func TestProposalCreateParam17UsesEnergyLimitBlockNum(t *testing.T) {
+	ctx, act := newProposalCreateValidationContext(t, map[int64]int64{17: 50_000_000_000})
+	ctx.HasEnergyLimitForkBlockNum = true
+	ctx.EnergyLimitForkBlockNum = 100
+
+	// Below EnergyLimitForkBlockNum: rejected even if version-5 bitmap is set.
+	ctx.DynProps.SetLatestBlockHeaderNumber(99)
+	markProposalForkVersionPassed(t, ctx, 5)
+	if err := act.Validate(ctx); err == nil {
+		t.Fatal("expected proposal 17 to be rejected below EnergyLimitForkBlockNum")
+	}
+
+	// At/above EnergyLimitForkBlockNum without any version-5 bitmap: accepted.
+	ctx2, act2 := newProposalCreateValidationContext(t, map[int64]int64{17: 50_000_000_000})
+	ctx2.HasEnergyLimitForkBlockNum = true
+	ctx2.EnergyLimitForkBlockNum = 100
+	ctx2.DynProps.SetLatestBlockHeaderNumber(100)
+	if err := act2.Validate(ctx2); err != nil {
+		t.Fatalf("expected proposal 17 to be accepted at EnergyLimitForkBlockNum without v5 bitmap, got %v", err)
+	}
+
+	// Once VERSION_3_2_2 (version 6) passes: deprecated proposal 17 is rejected.
+	markProposalForkVersionPassed(t, ctx2, 6)
+	if err := act2.Validate(ctx2); err == nil {
+		t.Fatal("expected proposal 17 to be rejected after VERSION_3_2_2 (version 6)")
+	}
+}

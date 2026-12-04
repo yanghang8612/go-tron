@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -18,13 +19,36 @@ import (
 
 var log = gtronlog.NewModule("core/producer")
 
-// Producer drives block production on a DPoS schedule.
+// Miner holds the signing credentials for a single Super Representative account
+// produced by a Producer instance (mirroring java-tron Param.Miner).
+type Miner struct {
+	WitnessAddr tcommon.Address
+	SignerAddr  tcommon.Address
+	Key         *ecdsa.PrivateKey
+}
+
+// Producer drives block production on a DPoS schedule for one or more SR miners.
 type Producer struct {
-	chain       *core.BlockChain
-	pool        *txpool.TxPool
-	engine      *dpos.DPoS
-	witnessKey  *ecdsa.PrivateKey
-	witnessAddr tcommon.Address
+	chain  *core.BlockChain
+	pool   *txpool.TxPool
+	engine *dpos.DPoS
+
+	minersMu           sync.RWMutex
+	miners             map[tcommon.Address]Miner
+	primaryWitnessAddr tcommon.Address
+
+	// Consensus production safety gates matching java-tron DposTask +
+	// StateManager: sync-caught-up gate, active-sync callback, backup
+	// Master/Slave coordination, and duplicate witness self-pause state.
+	needSyncCheck atomic.Bool
+	isSyncingFn   func() bool
+	backup        *BackupManager
+	nowMsFn       func() int64
+
+	stateMu         sync.Mutex
+	lastSelfBlockID types.BlockID
+	dupBlockCount   int64
+	dupBlockTimeMs  int64
 
 	lastProducedSlot int64
 	loggedWitnessErr bool
@@ -55,21 +79,206 @@ type Producer struct {
 const producerWarningSummaryInterval = 10 * time.Minute
 
 func New(chain *core.BlockChain, pool *txpool.TxPool, engine *dpos.DPoS, witnessKey *ecdsa.PrivateKey) *Producer {
-	return &Producer{
-		chain:       chain,
-		pool:        pool,
-		engine:      engine,
-		witnessKey:  witnessKey,
-		witnessAddr: crypto.PubkeyToAddress(&witnessKey.PublicKey),
-		quit:        make(chan struct{}),
+	signerAddr := crypto.PubkeyToAddress(&witnessKey.PublicKey)
+	miners := map[tcommon.Address]Miner{
+		signerAddr: {
+			WitnessAddr: signerAddr,
+			SignerAddr:  signerAddr,
+			Key:         witnessKey,
+		},
 	}
+	return &Producer{
+		chain:              chain,
+		pool:               pool,
+		engine:             engine,
+		miners:             miners,
+		primaryWitnessAddr: signerAddr,
+		quit:               make(chan struct{}),
+	}
+}
+
+// SetWitnessAddress overrides the primary SR account address stamped into
+// produced block headers, allowing a delegated witness_permission key to sign
+// blocks on behalf of addr (matching java-tron Param.Miner).
+// Must be called before Start.
+func (p *Producer) SetWitnessAddress(addr tcommon.Address) {
+	if p == nil || addr == (tcommon.Address{}) {
+		return
+	}
+	p.minersMu.Lock()
+	defer p.minersMu.Unlock()
+	if m, ok := p.miners[p.primaryWitnessAddr]; ok {
+		delete(p.miners, p.primaryWitnessAddr)
+		m.WitnessAddr = addr
+		p.miners[addr] = m
+	}
+	p.primaryWitnessAddr = addr
+}
+
+// AddMiner registers an additional SR miner (witnessAddr + signing key) on this
+// Producer so a single process can produce blocks for multiple SRs (matching
+// java-tron Param.miners). If witnessAddr is zero, it defaults to the address
+// derived from key.
+func (p *Producer) AddMiner(witnessAddr tcommon.Address, key *ecdsa.PrivateKey) {
+	if p == nil || key == nil {
+		return
+	}
+	signerAddr := crypto.PubkeyToAddress(&key.PublicKey)
+	if witnessAddr == (tcommon.Address{}) {
+		witnessAddr = signerAddr
+	}
+	p.minersMu.Lock()
+	defer p.minersMu.Unlock()
+	if p.miners == nil {
+		p.miners = make(map[tcommon.Address]Miner)
+	}
+	p.miners[witnessAddr] = Miner{
+		WitnessAddr: witnessAddr,
+		SignerAddr:  signerAddr,
+		Key:         key,
+	}
+}
+
+// Miners returns a snapshot of all SR miners configured on this Producer.
+func (p *Producer) Miners() []Miner {
+	if p == nil {
+		return nil
+	}
+	p.minersMu.RLock()
+	defer p.minersMu.RUnlock()
+	out := make([]Miner, 0, len(p.miners))
+	for _, m := range p.miners {
+		out = append(out, m)
+	}
+	return out
+}
+
+func (p *Producer) lookupMiner(witnessAddr tcommon.Address) (Miner, bool) {
+	if p == nil {
+		return Miner{}, false
+	}
+	p.minersMu.RLock()
+	defer p.minersMu.RUnlock()
+	m, ok := p.miners[witnessAddr]
+	return m, ok
+}
+
+// SetBackupManager installs an optional Master/Slave backup coordinator
+// (matching java-tron BackupManager + BlockHandleImpl.getState). Must be called
+// before Start.
+func (p *Producer) SetBackupManager(bm *BackupManager) {
+	if p == nil {
+		return
+	}
+	p.backup = bm
+}
+
+// SetNeedSyncCheck enables or disables the java-tron DposTask sync-caught-up
+// gate (do not produce until SlotTime(1) >= now).
+func (p *Producer) SetNeedSyncCheck(enabled bool) {
+	if p == nil {
+		return
+	}
+	p.needSyncCheck.Store(enabled)
+}
+
+// SetSyncingFunc installs an optional predicate reporting whether the P2P sync
+// service is currently catching up. Must be called before Start.
+func (p *Producer) SetSyncingFunc(fn func() bool) {
+	if p == nil {
+		return
+	}
+	p.isSyncingFn = fn
+}
+
+func (p *Producer) nowMs() int64 {
+	if p != nil && p.nowMsFn != nil {
+		return p.nowMsFn()
+	}
+	return time.Now().UnixMilli()
+}
+
+// ObserveBlock feeds every accepted block into the duplicate-witness detector,
+// mirroring java-tron StateManager.receiveBlock. If another node produces a
+// recent block claiming any of p's configured SR addresses, this producer
+// pauses for one full SR cycle (27 * 3s = 81s) to prevent double-signing.
+func (p *Producer) ObserveBlock(block *types.Block) {
+	if p == nil || block == nil {
+		return
+	}
+	id := block.ID()
+	p.stateMu.Lock()
+	if id == p.lastSelfBlockID {
+		p.stateMu.Unlock()
+		return
+	}
+	p.stateMu.Unlock()
+
+	if p.needSyncCheck.Load() {
+		return
+	}
+	now := p.nowMs()
+	if now-block.Timestamp() > int64(params.BlockProducedInterval) {
+		return
+	}
+	witnessAddr := block.WitnessAddress()
+	if _, ok := p.lookupMiner(witnessAddr); !ok {
+		return
+	}
+	// Mirror java-tron StateManager.receiveBlock (lines 87-90): when this node
+	// is not backup MASTER, mark dupBlockCount = 1 and return.
+	if p.backup != nil && !p.backup.IsMaster() {
+		p.stateMu.Lock()
+		p.dupBlockCount = 1
+		p.stateMu.Unlock()
+		return
+	}
+
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	if id == p.lastSelfBlockID {
+		return
+	}
+	// Deterministic tie-breaker matching java-tron StateManager.receiveBlock
+	// (lines 92-95): when two instances race, the higher BlockID stays active
+	// while the lower pauses so at least one node keeps producing.
+	if p.lastSelfBlockID != (types.BlockID{}) && p.lastSelfBlockID.Hash.Hex() > id.Hash.Hex() {
+		return
+	}
+	p.dupBlockCount = 1
+	p.dupBlockTimeMs = now
+	log.Warn("Duplicate witness block observed; pausing production",
+		"witness", witnessAddr,
+		"number", block.Number(),
+		"hash", block.Hash())
+}
+
+// isDupWitness reports whether production is currently paused due to a
+// recently observed duplicate witness block (java-tron StateManager.isDupWitness).
+func (p *Producer) isDupWitness(now int64) bool {
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	if p.dupBlockCount == 0 {
+		return false
+	}
+	blockCycle := int64(params.BlockProducedInterval) * int64(params.MaxActiveWitnessNum)
+	if now-p.dupBlockTimeMs > p.dupBlockCount*blockCycle {
+		p.dupBlockCount = 0
+		return false
+	}
+	return true
 }
 
 func (p *Producer) Start() error {
 	p.wg.Add(1)
 	go p.loop()
+	p.minersMu.RLock()
+	primary := p.primaryWitnessAddr
+	minerCount := len(p.miners)
+	p.minersMu.RUnlock()
 	log.Info("Block producer started",
-		"witness", fmt.Sprintf("%x", p.witnessAddr[:6]))
+		"witness", fmt.Sprintf("%x", primary[:6]),
+		"miners", minerCount)
 	return nil
 }
 
@@ -96,9 +305,44 @@ func (p *Producer) loop() {
 }
 
 func (p *Producer) tryProduceBlock() {
-	now := time.Now().UnixMilli()
+	now := p.nowMs()
 	genesisTime := p.chain.GenesisTimestamp()
 	interval := int64(params.BlockProducedInterval)
+
+	// Sync-caught-up gate (java-tron DposTask.java:54-56): stay idle while
+	// syncing or until the chain head catches up to the current wall clock.
+	if p.isSyncingFn != nil && p.isSyncingFn() {
+		return
+	}
+	head := p.chain.CurrentBlock()
+	if head == nil {
+		return
+	}
+	if p.needSyncCheck.Load() {
+		dp := p.chain.DynProps()
+		wasMaintenance := dp != nil && dp.StateFlag() == 1
+		skipSlots := dp.MaintenanceSkipSlots()
+		firstSlotTime := dpos.SlotTime(1, head.Timestamp(), genesisTime, wasMaintenance, skipSlots)
+		if firstSlotTime < now {
+			return
+		}
+		p.needSyncCheck.Store(false)
+	}
+
+	// CLOCK_ERROR gate (java-tron StateManager.java:40-42).
+	if now < head.Timestamp() {
+		return
+	}
+
+	// BACKUP_IS_NOT_MASTER gate (java-tron StateManager.java:44-47).
+	if p.backup != nil && !p.backup.IsMaster() {
+		return
+	}
+
+	// DUP_WITNESS gate (java-tron StateManager.java:49-51).
+	if p.isDupWitness(now) {
+		return
+	}
 
 	// Align to slot boundary relative to genesis
 	slotTimestamp := ((now-genesisTime)/interval)*interval + genesisTime
@@ -127,7 +371,8 @@ func (p *Producer) tryProduceBlock() {
 		log.Info("Scheduled witness lookup recovered", "slot", currentSlot, "headSlot", headSlot)
 		p.loggedWitnessErr = false
 	}
-	if scheduled != p.witnessAddr {
+	miner, ok := p.lookupMiner(scheduled)
+	if !ok {
 		return
 	}
 
@@ -142,8 +387,11 @@ func (p *Producer) tryProduceBlock() {
 		p.reportLowParticipationRecovery(currentSlot, rate, time.Now())
 	}
 
+	// Match java-tron DposTask.produceBlock (lines 115-116): cap transaction
+	// packing at 50% of the half-slot window (slotTimestamp + 750ms default).
+	deadlineMs := slotTimestamp + (interval/2)*int64(params.BlockProduceTimeoutPercent)/100
 	produceStart := time.Now()
-	if err := p.produceBlock(p.witnessAddr, slotTimestamp); err != nil {
+	if err := p.produceBlockForMiner(miner, slotTimestamp, deadlineMs); err != nil {
 		p.reportProduceFailure(currentSlot, slotTimestamp, time.Since(produceStart), err, time.Now())
 		return
 	}
@@ -258,9 +506,10 @@ func (p *Producer) reportProduceRecovery(slot int64, now time.Time) {
 
 func productionSlotForTimestamp(chain *core.BlockChain, timestamp int64) int64 {
 	head := chain.CurrentBlock()
-	wasMaintenance := chain.DynProps().StateFlag() == 1
+	dp := chain.DynProps()
+	wasMaintenance := dp != nil && dp.StateFlag() == 1
 	return dpos.SlotForTime(timestamp, head.Timestamp(), chain.GenesisTimestamp(),
-		wasMaintenance, params.MaintenanceSkipSlots)
+		wasMaintenance, dp.MaintenanceSkipSlots())
 }
 
 // shouldSkipLowParticipation reports whether the network's recent block-fill
@@ -273,8 +522,27 @@ func shouldSkipLowParticipation(chain *core.BlockChain) (bool, int64) {
 }
 
 func (p *Producer) produceBlock(witnessAddr tcommon.Address, timestamp int64) error {
+	return p.produceBlockWithDeadline(witnessAddr, timestamp, 0)
+}
+
+func (p *Producer) produceBlockWithDeadline(witnessAddr tcommon.Address, timestamp int64, deadlineMs int64) error {
+	miner, ok := p.lookupMiner(witnessAddr)
+	if !ok {
+		p.minersMu.RLock()
+		miner = p.miners[p.primaryWitnessAddr]
+		p.minersMu.RUnlock()
+		miner.WitnessAddr = witnessAddr
+	}
+	return p.produceBlockForMiner(miner, timestamp, deadlineMs)
+}
+
+func (p *Producer) produceBlockForMiner(miner Miner, timestamp int64, deadlineMs int64) error {
 	produceStart := time.Now()
-	result, err := core.BuildBlock(p.chain, p.pool, witnessAddr, timestamp)
+	result, err := core.BuildBlockWithOptions(p.chain, p.pool, miner.WitnessAddr, timestamp, core.BuildBlockOptions{
+		DeadlineMs: deadlineMs,
+		SignerAddr: miner.SignerAddr,
+		NowFunc:    p.nowMsFn,
+	})
 	if err != nil {
 		return err
 	}
@@ -287,11 +555,21 @@ func (p *Producer) produceBlock(witnessAddr tcommon.Address, timestamp int64) er
 			"count", len(result.FailedTxIDs))
 	}
 
-	if err := core.SignBlock(block, p.witnessKey); err != nil {
+	if err := core.SignBlock(block, miner.Key); err != nil {
 		return err
 	}
 
+	// Record self-produced block ID before InsertBlock so ObserveBlock wired
+	// via AddBlockHook recognizes this block as self-generated.
+	p.stateMu.Lock()
+	prevSelfID := p.lastSelfBlockID
+	p.lastSelfBlockID = block.ID()
+	p.stateMu.Unlock()
+
 	if err := p.chain.InsertBlock(block); err != nil {
+		p.stateMu.Lock()
+		p.lastSelfBlockID = prevSelfID
+		p.stateMu.Unlock()
 		return err
 	}
 
@@ -302,12 +580,16 @@ func (p *Producer) produceBlock(witnessAddr tcommon.Address, timestamp int64) er
 	if len(hashes) > 0 {
 		p.pool.RemoveBatch(hashes)
 	}
+	// Prune cross-block permission-updated owner entries once no pending txs
+	// for those owners remain in the pool (java-tron Manager.ownerAddressSet
+	// parity).
+	p.chain.PrunePermissionUpdatedOwners(p.pool)
 
 	log.Info("Block produced",
 		"number", block.Number(),
 		"hash", block.Hash(),
 		"txs", len(block.Transactions()),
-		"witness", witnessAddr,
+		"witness", miner.WitnessAddr,
 		"slot", dpos.AbsoluteSlot(timestamp, p.chain.GenesisTimestamp()),
 		"slotTimestampMs", timestamp,
 		"elapsed", gtronlog.Duration(time.Since(produceStart)))

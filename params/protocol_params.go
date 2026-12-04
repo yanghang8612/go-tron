@@ -10,6 +10,7 @@ const (
 	MaxVoteNumber              = 30
 	TRXPrecision               = 1_000_000
 	BlockSize                  = 2_000_000
+	ShieldedTransInBlockCounts = 1
 	ClockMaxDelay              = 3_600_000
 	BlockProduceTimeoutPercent = 50
 	FrozenPeriod               = 86_400_000

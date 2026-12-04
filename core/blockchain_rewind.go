@@ -1066,6 +1066,8 @@ func (bc *BlockChain) resetRuntimeStateLocked(head *types.Block, root tcommon.Ha
 		})
 	}
 	bc.currentBlock.Store(head)
+	bc.pendingTxIndex.Reset()
+	bc.permUpdatedOwners.Reset()
 	bc.archiveHead.Store(head)
 	bc.lastInsertNano.Store(time.Now().UnixNano())
 	bc.khaosDB = NewKhaosDB()

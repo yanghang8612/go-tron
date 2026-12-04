@@ -153,6 +153,9 @@ func (k *KhaosDB) Start(block *types.Block) {
 
 // SetMaxSize sets the sliding-window capacity on both stores.
 func (k *KhaosDB) SetMaxSize(n int) {
+	if n < 1 {
+		n = 1
+	}
 	k.miniStore.setMaxCapacity(n)
 	k.miniUnlinkedStore.setMaxCapacity(n)
 }
@@ -179,7 +182,11 @@ func (k *KhaosDB) Push(block *types.Block) (*types.Block, error) {
 		}
 	}
 
-	k.miniStore.insert(kb, k.head.num)
+	var headNum uint64
+	if k.head != nil {
+		headNum = k.head.num
+	}
+	k.miniStore.insert(kb, headNum)
 	if k.head == nil || kb.num > k.head.num {
 		k.head = kb
 	}
@@ -289,12 +296,16 @@ func (k *KhaosDB) GetBranch(hash1, hash2 tcommon.Hash) (branch1, branch2 []*Khao
 }
 
 // RemoveBlk removes a block from miniStore or miniUnlinkedStore, then
-// updates head to the highest remaining block in miniStore.
+// recomputes head only if the removed block was the current head in miniStore.
 func (k *KhaosDB) RemoveBlk(hash tcommon.Hash) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if !k.miniStore.remove(hash) {
 		k.miniUnlinkedStore.remove(hash)
+		return
+	}
+	if k.head != nil && k.head.id != hash {
+		return
 	}
 	// Recompute head.
 	maxN := k.miniStore.maxNum()
@@ -305,9 +316,7 @@ func (k *KhaosDB) RemoveBlk(hash tcommon.Hash) {
 		break
 	}
 	k.miniStore.mu.Unlock()
-	if newHead != nil {
-		k.head = newHead
-	}
+	k.head = newHead
 }
 
 // Pop rewinds the in-memory head pointer by one (does not touch committed state).

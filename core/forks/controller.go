@@ -25,9 +25,11 @@ import (
 // serial. Reads (Pass) are protected by a mutex because audit-loop callers
 // (actuators, rpc) may race with producer updates.
 type ForkController struct {
-	store ForkStatsStore
-	nile  bool
-	mu    sync.RWMutex
+	store                      ForkStatsStore
+	nile                       bool
+	energyLimitForkBlockNum    int64
+	hasEnergyLimitForkBlockNum bool
+	mu                         sync.RWMutex
 }
 
 type keyValueReadWriter interface {
@@ -74,6 +76,16 @@ func NewForkControllerFromStore(store ForkStatsStore, nile ...bool) *ForkControl
 // SystemForkVote domain.
 func NewForkControllerFromState(statedb *state.StateDB, nile ...bool) *ForkController {
 	return NewForkControllerFromStore(statedb, nile...)
+}
+
+// SetEnergyLimitForkBlockNum configures the block-height threshold used by
+// java-tron ForkController.checkForEnergyLimit() when evaluating
+// VersionEnergyLimit (5) via PassAtBlock / UpdateJavaAtBlock / ResetAtBlock.
+func (fc *ForkController) SetEnergyLimitForkBlockNum(forkBlock int64) {
+	fc.mu.Lock()
+	fc.energyLimitForkBlockNum = forkBlock
+	fc.hasEnergyLimitForkBlockNum = true
+	fc.mu.Unlock()
 }
 
 var knownVersionValues = func() []int32 {
@@ -146,6 +158,17 @@ func (fc *ForkController) Update(blockVersion int32, slot, witnessCount int) {
 // latestBlockTime is the current block timestamp (java calls update after
 // updateDynamicProperties). latestVersion is DynamicProperties.VERSION_NUMBER.
 func (fc *ForkController) UpdateJava(blockVersion int32, slot, witnessCount int, latestVersion int32, latestBlockTime, maintenanceIntervalMs int64) (int32, bool) {
+	return fc.updateJavaLocked(blockVersion, slot, witnessCount, latestVersion, 0, false, latestBlockTime, maintenanceIntervalMs)
+}
+
+// UpdateJavaAtBlock is the block-height-aware variant of UpdateJava, enabling
+// java-tron's block-number pass(ENERGY_LIMIT=5) check inside downgrade,
+// pass(version), and upgrade.
+func (fc *ForkController) UpdateJavaAtBlock(blockVersion int32, slot, witnessCount int, latestVersion int32, blockNum int64, latestBlockTime, maintenanceIntervalMs int64) (int32, bool) {
+	return fc.updateJavaLocked(blockVersion, slot, witnessCount, latestVersion, blockNum, true, latestBlockTime, maintenanceIntervalMs)
+}
+
+func (fc *ForkController) updateJavaLocked(blockVersion int32, slot, witnessCount int, latestVersion int32, blockNum int64, hasBlockNum bool, latestBlockTime, maintenanceIntervalMs int64) (int32, bool) {
 	if blockVersion < KnownVersions[0].Value || latestVersion >= blockVersion {
 		return latestVersion, false
 	}
@@ -157,7 +180,7 @@ func (fc *ForkController) UpdateJava(blockVersion int32, slot, witnessCount int,
 
 	// downgrade(version, slot): do not materialize a missing future bitmap.
 	for _, vp := range fc.versions() {
-		if vp.Value <= blockVersion || fc.passLocked(vp.Value, latestBlockTime, maintenanceIntervalMs) {
+		if vp.Value <= blockVersion || fc.passLocked(vp.Value, blockNum, hasBlockNum, latestBlockTime, maintenanceIntervalMs) {
 			continue
 		}
 		stats := fc.store.ReadForkStats(vp.Value)
@@ -177,9 +200,9 @@ func (fc *ForkController) UpdateJava(blockVersion int32, slot, witnessCount int,
 	}
 	// Java evaluates pass(version) before recording this block's vote. The
 	// block after quorum is therefore the one that advances VERSION_NUMBER.
-	if fc.passLocked(blockVersion, latestBlockTime, maintenanceIntervalMs) {
+	if fc.passLocked(blockVersion, blockNum, hasBlockNum, latestBlockTime, maintenanceIntervalMs) {
 		for _, vp := range fc.versions() {
-			if vp.Value >= blockVersion || fc.passLocked(vp.Value, latestBlockTime, maintenanceIntervalMs) {
+			if vp.Value >= blockVersion || fc.passLocked(vp.Value, blockNum, hasBlockNum, latestBlockTime, maintenanceIntervalMs) {
 				continue
 			}
 			lower := fc.store.ReadForkStats(vp.Value)
@@ -219,14 +242,20 @@ func (fc *ForkController) UpdateJava(blockVersion int32, slot, witnessCount int,
 // 21_600_000). It's passed in rather than read off DP to keep this package
 // import-free of core/state and safe to call from anywhere.
 func (fc *ForkController) Pass(version int32, latestBlockTime, maintenanceIntervalMs int64) bool {
-	vp, ok := lookupNetworkVersion(version, fc.nile)
-	if !ok {
-		return false
-	}
 	fc.mu.RLock()
-	stats := fc.store.ReadForkStats(version)
-	fc.mu.RUnlock()
-	return passFromStats(stats, vp, latestBlockTime, maintenanceIntervalMs)
+	defer fc.mu.RUnlock()
+	return fc.passLocked(version, 0, false, latestBlockTime, maintenanceIntervalMs)
+}
+
+// PassAtBlock reports whether `version` is activated at blockNum and
+// latestBlockTime. When SetEnergyLimitForkBlockNum has been configured on fc,
+// VersionEnergyLimit (5) checks blockNum >= energyLimitForkBlockNum directly
+// instead of consulting a version-5 bitmap (matching java-tron
+// ForkController.checkForEnergyLimit).
+func (fc *ForkController) PassAtBlock(version int32, blockNum int64, latestBlockTime, maintenanceIntervalMs int64) bool {
+	fc.mu.RLock()
+	defer fc.mu.RUnlock()
+	return fc.passLocked(version, blockNum, true, latestBlockTime, maintenanceIntervalMs)
 }
 
 // IsActive answers the "feature is on" question for a governance AllowFlag.
@@ -271,25 +300,38 @@ func (fc *ForkController) Stats(version int32) []byte {
 // votes across witness-set churn — the next round of Updates will
 // refill from fresh. witnessCount is the size of the new active set.
 func (fc *ForkController) Reset(latestBlockTime, maintenanceIntervalMs int64, witnessCount int) {
+	fc.resetLocked(0, false, latestBlockTime, maintenanceIntervalMs, witnessCount)
+}
+
+// ResetAtBlock is the block-height-aware variant of Reset, preserving java-tron's
+// block-number pass(ENERGY_LIMIT=5) check during maintenance resets.
+func (fc *ForkController) ResetAtBlock(blockNum int64, latestBlockTime, maintenanceIntervalMs int64, witnessCount int) {
+	fc.resetLocked(blockNum, true, latestBlockTime, maintenanceIntervalMs, witnessCount)
+}
+
+func (fc *ForkController) resetLocked(blockNum int64, hasBlockNum bool, latestBlockTime, maintenanceIntervalMs int64, witnessCount int) {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	for _, vp := range fc.versions() {
 		if fc.store.ReadForkStats(vp.Value) == nil {
 			continue
 		}
-		if fc.passLocked(vp.Value, latestBlockTime, maintenanceIntervalMs) {
+		if fc.passLocked(vp.Value, blockNum, hasBlockNum, latestBlockTime, maintenanceIntervalMs) {
 			continue
 		}
 		fc.store.WriteForkStats(vp.Value, make([]byte, witnessCount))
 	}
 }
 
-// passLocked is the mutex-free core of Pass for use from already-locked
-// contexts (Reset).
-func (fc *ForkController) passLocked(version int32, latestBlockTime, maintenanceIntervalMs int64) bool {
+// passLocked is the mutex-free core of Pass/PassAtBlock for use from
+// already-locked contexts (UpdateJava / Reset).
+func (fc *ForkController) passLocked(version int32, blockNum int64, hasBlockNum bool, latestBlockTime, maintenanceIntervalMs int64) bool {
 	vp, ok := lookupNetworkVersion(version, fc.nile)
 	if !ok {
 		return false
+	}
+	if version == VersionEnergyLimit && hasBlockNum && fc.hasEnergyLimitForkBlockNum {
+		return blockNum >= fc.energyLimitForkBlockNum
 	}
 	stats := fc.store.ReadForkStats(version)
 	return passFromStats(stats, vp, latestBlockTime, maintenanceIntervalMs)

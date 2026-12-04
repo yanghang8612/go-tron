@@ -838,18 +838,174 @@ func TestPbftAdversarialWireGuardsDedupForkSwitchAndDelegatedWitness(t *testing.
 		t.Fatal("pbftDataKey must include epoch to prevent cross-epoch quorum merging")
 	}
 
-	// 5) WitnessPermissionAddress fails closed when allow_multi_sign == 1 and account is absent.
+	// 5) PBFT verifies directly against raw active/previous SR witness addresses
+	// even when allow_multi_sign == 1 (matching java-tron PbftManager.verifyMsg
+	// and PbftDataSyncHandler.validPbftSign).
 	dp := bc.DynProps()
 	dp.Set("allow_multi_sign", 1)
 	bc.SetDynPropsCacheForTest(dp)
-	missingKey, _ := ethcrypto.GenerateKey()
-	missingAddr := crypto.PubkeyToAddress(&missingKey.PublicKey)
-	bc.SetActiveWitnessesForTest([]tcommon.Address{missingAddr})
-	if got := pbftWitnessSignersForEpoch(bc, bc.DB(), 0); len(got) != 0 {
-		t.Fatalf("expected fail-closed empty witness list for non-existent account under allow_multi_sign=1, got %d", len(got))
+	srKey2, _ := ethcrypto.GenerateKey()
+	srAddr2 := crypto.PubkeyToAddress(&srKey2.PublicKey)
+	bc.SetActiveWitnessesForTest([]tcommon.Address{srAddr2})
+	gotSigners := pbftWitnessSignersForEpoch(bc, bc.DB(), 0)
+	if len(gotSigners) != 1 || gotSigners[0] != srAddr2 {
+		t.Fatalf("expected raw SR address %x under allow_multi_sign=1 (java-tron PBFT parity), got %v", srAddr2, gotSigners)
 	}
 
 	// 6) Stop() is idempotent.
 	_ = h.Stop()
 	_ = h.Stop()
+}
+
+// P1-1 & P1-2: Verify maintenance-boundary PBFT epoch semantics
+// (block #1 uses post-update epoch; maintenance block >= #2 fires SRL with new
+// epoch and BLOCK with pre-maintenance epoch so outgoing SRs sign it), isSwitch
+// clears slot state without emitting PREPARE, and PbftDataSyncHandler does not
+// overwrite LatestPbftBlockNum.
+func TestPbftConsensusCompat_MaintenanceEpochSwitchAndDataSync(t *testing.T) {
+	diskdb := ethrawdb.NewMemoryDatabase()
+	sdb := state.NewDatabase(diskdb)
+
+	kOld, _ := ethcrypto.GenerateKey()
+	kNew, _ := ethcrypto.GenerateKey()
+	wOld := crypto.PubkeyToAddress(&kOld.PublicKey)
+	wNew := crypto.PubkeyToAddress(&kNew.PublicKey)
+
+	const interval = int64(6000)
+	const firstMaint = int64(3000)
+	genesis := &params.Genesis{
+		Config:    params.MainnetChainConfig,
+		Timestamp: 0,
+		Accounts: []params.GenesisAccount{
+			{Address: wOld, Balance: 100_000_000},
+			{Address: wNew, Balance: 100_000_000},
+		},
+		Witnesses: []params.GenesisWitness{
+			{Address: wOld, VoteCount: 100, URL: "http://old"},
+		},
+		DynamicProperties: map[string]int64{
+			"allow_pbft":                1,
+			"maintenance_time_interval": interval,
+			"next_maintenance_time":     firstMaint,
+		},
+	}
+	_, genHash, err := core.SetupGenesisBlock(diskdb, genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bc, err := core.NewBlockChain(diskdb, sdb, params.MainnetChainConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Close()
+
+	type blockEvt struct {
+		num      uint64
+		epoch    int64
+		isSwitch bool
+	}
+	type maintEvt struct {
+		num      uint64
+		epoch    int64
+		isSwitch bool
+	}
+	var blockEvts []blockEvt
+	var maintEvts []maintEvt
+	bc.AddPBFTBlockHook(func(b *types.Block, epoch int64, isSwitch bool) {
+		blockEvts = append(blockEvts, blockEvt{num: b.Number(), epoch: epoch, isSwitch: isSwitch})
+	})
+	bc.AddPBFTMaintenanceHook(func(b *types.Block, _ []tcommon.Address, epoch int64, isSwitch bool) {
+		maintEvts = append(maintEvts, maintEvt{num: b.Number(), epoch: epoch, isSwitch: isSwitch})
+	})
+
+	// Block #1 crosses firstMaint=3000 -> advances next_maintenance_time to 9000,
+	// skips SRL maintenance hook, and fires BLOCK hook with POST-update epoch 9000.
+	b1 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         1,
+				Timestamp:      firstMaint,
+				ParentHash:     genHash.Bytes(),
+				WitnessAddress: wOld.Bytes(),
+			},
+		},
+	})
+	if err := bc.InsertBlock(b1); err != nil {
+		t.Fatalf("insert b1: %v", err)
+	}
+	if len(maintEvts) != 0 {
+		t.Fatalf("block #1 must not fire SRL maintenance hook, got %+v", maintEvts)
+	}
+	if len(blockEvts) != 1 || blockEvts[0].epoch != firstMaint+interval {
+		t.Fatalf("block #1 PBFT epoch = %+v, want post-update epoch %d", blockEvts, firstMaint+interval)
+	}
+
+	// Block #2 crosses next_maintenance_time=9000 -> advances to 15000.
+	// SRL hook MUST receive NEW epoch 15000; BLOCK hook MUST receive OLD epoch 9000!
+	b2 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         2,
+				Timestamp:      firstMaint + interval,
+				ParentHash:     b1.Hash().Bytes(),
+				WitnessAddress: wOld.Bytes(),
+			},
+		},
+	})
+	if err := bc.InsertBlock(b2); err != nil {
+		t.Fatalf("insert b2: %v", err)
+	}
+	if len(maintEvts) != 1 || maintEvts[0].epoch != firstMaint+2*interval {
+		t.Fatalf("block #2 SRL epoch = %+v, want new epoch %d", maintEvts, firstMaint+2*interval)
+	}
+	if len(blockEvts) != 2 || blockEvts[1].epoch != firstMaint+interval {
+		t.Fatalf("block #2 BLOCK epoch = %+v, want pre-maintenance epoch %d", blockEvts, firstMaint+interval)
+	}
+
+	// Outgoing SR (only in previous active set, rotated out of current active set)
+	// MUST still emit PREPARE for block #2's pre-maintenance epoch!
+	h := NewPbftHandler(bc, bc.DB(), nil, nil)
+	h.SetAgreeNodeCount(1)
+	p := NewPbftProducer(bc, bc.DB(), nil, nil, kOld)
+	var emitted [][]byte
+	p.SetBroadcastFunc(func(payload []byte) { emitted = append(emitted, payload) })
+	h.SetProducer(p)
+	// Simulate rotation: current = [wNew], previous = [wOld] (written by maintenance).
+	bc.SetActiveWitnessesForTest([]tcommon.Address{wNew})
+	rawdb.WritePreviousShuffledWitnesses(bc.DB(), []tcommon.Address{wOld})
+
+	h.OnBlockAppliedWithEpoch(b2, firstMaint+interval, false)
+	if len(emitted) != 1 {
+		t.Fatalf("expected outgoing SR to emit 1 PREPARE for maintenance block pre-maint epoch, got %d", len(emitted))
+	}
+
+	// isSwitch == true MUST clear slot state and NOT emit PREPARE (PbftMessageHandle.java:108-113).
+	emitted = nil
+	h.OnBlockAppliedWithEpoch(b2, firstMaint+interval, true)
+	if len(emitted) != 0 {
+		t.Fatalf("expected isSwitch=true NOT to emit PREPARE, got %d", len(emitted))
+	}
+	no := pbftNo(int64(b2.Number()), corepb.PBFTMessage_BLOCK)
+	h.smMu.Lock()
+	_, stillPresent := h.preVotes[no]
+	h.smMu.Unlock()
+	if stillPresent {
+		t.Fatal("expected isSwitch=true to clear preVotes for slot")
+	}
+
+	// PbftDataSyncHandler.ProcessOnBlock persists BlockSignData WITHOUT
+	// advancing LatestPbftBlockNum (PbftDataSyncHandler.java:108-116).
+	beforeLatest := rawdb.ReadLatestPbftBlockNum(bc.DB())
+	ds := NewPbftDataSyncHandler(bc, bc.DB())
+	ds.SetAgreeNodeCount(1)
+	b2ID := b2.ID()
+	syncPayload, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{kOld}, 2, firstMaint+interval, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, b2ID.Hash[:])
+	ds.HandleCommitMsg(nil, syncPayload)
+	ds.ProcessOnBlock(b2)
+	if rawdb.ReadBlockSignData(bc.DB(), 2) == nil {
+		t.Fatal("expected PbftDataSyncHandler to persist BlockSignData for block 2")
+	}
+	if got := rawdb.ReadLatestPbftBlockNum(bc.DB()); got != beforeLatest {
+		t.Fatalf("PbftDataSyncHandler must not advance LatestPbftBlockNum: got %d, want unchanged %d", got, beforeLatest)
+	}
 }

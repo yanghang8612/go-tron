@@ -655,6 +655,18 @@ func HasAncientTransactionIndex(db *ChainDB, blockNum uint64) bool {
 	return db != nil && db.HasAncientTransactionIndex(blockNum)
 }
 
+// ReadHotTransactionIndexStrict retrieves the block number for a tx hash from
+// the hot KV store only, without consulting ancient or cold chain-index
+// sidecars. Callers that know a non-expired tx cannot originate from frozen
+// ancient history (past the TAPOS/expiration window) use this to avoid cold
+// index probes on the block-execution hot path.
+func ReadHotTransactionIndexStrict(db ethdb.KeyValueReader, txHash []byte) (uint64, bool, error) {
+	if err := validateTransactionHashKey(txHash, "read transaction index"); err != nil {
+		return 0, false, err
+	}
+	return readHotTransactionIndexStrict(db, txHash)
+}
+
 func readHotTransactionIndexStrict(db ethdb.KeyValueReader, txHash []byte) (uint64, bool, error) {
 	if db == nil {
 		return 0, false, fmt.Errorf("rawdb: nil database during read transaction index")

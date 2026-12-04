@@ -15,8 +15,12 @@ import (
 	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/txpool"
+	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
 	"github.com/tronprotocol/go-tron/params"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 func testAddr(b byte) tcommon.Address {
@@ -351,4 +355,403 @@ func requireProducerLogRecord(t *testing.T, records []producerLogRecord, msg str
 	}
 	t.Fatalf("missing producer log event %q: %+v", msg, records)
 	return producerLogRecord{}
+}
+
+// P1-4: Producer supports delegated witness_permission signing (witnessAddr != signerAddr)
+// and enforces CLOCK_ERROR, needSyncCheck, and DUP_WITNESS self-pause gates.
+func TestProducer_DelegatedWitnessAndSafetyGates(t *testing.T) {
+	srKey, _ := crypto.GenerateKey()
+	srAddr := crypto.PubkeyToAddress(&srKey.PublicKey)
+	delegKey, _ := crypto.GenerateKey()
+	delegAddr := crypto.PubkeyToAddress(&delegKey.PublicKey)
+
+	bc, pool, engine := setupTestChainWithDynamicProperties(t, srAddr, map[string]int64{
+		"next_maintenance_time": 9_000_000_000,
+		"allow_multi_sign":      1,
+	})
+	bc.SetEngine(engine)
+
+	// 0) Before delegating witness permission, a mismatched delegated key MUST
+	// be rejected under AllowMultiSign.
+	pDeleg := New(bc, pool, engine, delegKey)
+	pDeleg.SetWitnessAddress(srAddr)
+	if err := pDeleg.produceBlock(srAddr, int64(params.BlockProducedInterval)); err == nil {
+		t.Fatal("expected delegated key without witness_permission to fail BuildBlockWithOptions")
+	}
+
+	// Normal producer with safety gates:
+	p := New(bc, pool, engine, srKey)
+	nowMs := int64(params.BlockProducedInterval)
+	p.nowMsFn = func() int64 { return nowMs }
+
+	// 1) needSyncCheck blocks production while head is behind now (SlotTime(1)=3000 < now=9000).
+	nowMs = 9000
+	p.SetNeedSyncCheck(true)
+	p.tryProduceBlock()
+	if bc.CurrentBlock().Number() != 0 {
+		t.Fatalf("needSyncCheck must block production while behind wall clock; head=%d", bc.CurrentBlock().Number())
+	}
+	// Catch up: now=3000 -> SlotTime(1)=3000 >= now -> clears needSyncCheck and produces block 1!
+	// Include an AccountPermissionUpdateContract delegating srAddr's witness
+	// permission to delegAddr so block 2 can be produced by pDeleg!
+	permAny, err := anypb.New(&contractpb.AccountPermissionUpdateContract{
+		OwnerAddress: srAddr[:],
+		Owner: &corepb.Permission{
+			Type:           corepb.Permission_Owner,
+			PermissionName: "owner",
+			Threshold:      1,
+			Keys:           []*corepb.Key{{Address: srAddr[:], Weight: 1}},
+		},
+		Witness: &corepb.Permission{
+			Type:           corepb.Permission_Witness,
+			Id:             1,
+			PermissionName: "witness",
+			Threshold:      1,
+			Keys:           []*corepb.Key{{Address: delegAddr[:], Weight: 1}},
+		},
+		Actives: []*corepb.Permission{{
+			Type:           corepb.Permission_Active,
+			Id:             2,
+			PermissionName: "active",
+			Threshold:      1,
+			Operations:     make([]byte, 32),
+			Keys:           []*corepb.Key{{Address: srAddr[:], Weight: 1}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen := bc.CurrentBlock()
+	genNum := gen.Number()
+	genHash := gen.Hash()
+	permTx := types.NewTransactionFromPB(&corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			RefBlockBytes: []byte{byte(genNum >> 8), byte(genNum)},
+			RefBlockHash:  genHash[8:16],
+			Expiration:    120_000,
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_AccountPermissionUpdateContract,
+				Parameter: permAny,
+			}},
+		},
+	})
+	permHash := permTx.Hash()
+	permSig, _ := crypto.Sign(permHash[:], srKey)
+	permTx.Proto().Signature = [][]byte{permSig}
+	pool.Add(types.NewTransactionFromPB(permTx.Proto()))
+
+	nowMs = 3000
+	p.tryProduceBlock()
+	if bc.CurrentBlock().Number() != 1 {
+		t.Fatalf("expected block 1 once synced, got head=%d", bc.CurrentBlock().Number())
+	}
+
+	// 2) CLOCK_ERROR: now < head.Timestamp() (2000 < 3000) -> skips production.
+	pDeleg.nowMsFn = func() int64 { return nowMs }
+	nowMs = 2000
+	pDeleg.tryProduceBlock()
+	if bc.CurrentBlock().Number() != 1 {
+		t.Fatalf("CLOCK_ERROR must skip production; head=%d", bc.CurrentBlock().Number())
+	}
+
+	// 3) DUP_WITNESS: observing a competing recent block with our witnessAddr
+	// pauses production for one full SR cycle (27 * 3000ms = 81_000ms).
+	nowMs = 6000
+	competingRes, err := core.BuildBlock(bc, pool, srAddr, 6000)
+	if err != nil {
+		t.Fatalf("build competing block: %v", err)
+	}
+	pDeleg.ObserveBlock(competingRes.Block)
+	if !pDeleg.isDupWitness(nowMs) {
+		t.Fatal("expected DUP_WITNESS to activate after observing competing block")
+	}
+	pDeleg.tryProduceBlock()
+	if bc.CurrentBlock().Number() != 1 {
+		t.Fatalf("DUP_WITNESS must pause production; head=%d", bc.CurrentBlock().Number())
+	}
+
+	// 4) After 1 SR cycle (81_000ms), DUP_WITNESS expires and pDeleg (using
+	// delegKey != srKey!) produces, signs, and inserts block 2 under full DPoS verification!
+	nowMs = 6000 + int64(params.BlockProducedInterval)*int64(params.MaxActiveWitnessNum) + 3000
+	if pDeleg.isDupWitness(nowMs) {
+		t.Fatal("expected DUP_WITNESS to expire after 1 full SR cycle")
+	}
+	pDeleg.tryProduceBlock()
+	if bc.CurrentBlock().Number() != 2 {
+		t.Fatalf("expected delegated producer to produce block 2 after DUP_WITNESS expiry; head=%d", bc.CurrentBlock().Number())
+	}
+	if bc.CurrentBlock().WitnessAddress() != srAddr {
+		t.Fatalf("block 2 witness_address = %s, want SR %s", bc.CurrentBlock().WitnessAddress(), srAddr)
+	}
+}
+
+func TestProducer_MultiSRRotation(t *testing.T) {
+	sr1Key, _ := crypto.GenerateKey()
+	sr1Addr := crypto.PubkeyToAddress(&sr1Key.PublicKey)
+	sr2Key, _ := crypto.GenerateKey()
+	sr2Addr := crypto.PubkeyToAddress(&sr2Key.PublicKey)
+
+	diskdb := ethrawdb.NewMemoryDatabase()
+	sdb := state.NewDatabase(diskdb)
+	genesis := &params.Genesis{
+		Config:    params.MainnetChainConfig,
+		Timestamp: 0,
+		Accounts: []params.GenesisAccount{
+			{Address: sr1Addr, Balance: 100_000_000},
+			{Address: sr2Addr, Balance: 100_000_000},
+		},
+		Witnesses: []params.GenesisWitness{
+			{Address: sr1Addr, VoteCount: 2000, URL: "http://sr1"},
+			{Address: sr2Addr, VoteCount: 1000, URL: "http://sr2"},
+		},
+		DynamicProperties: map[string]int64{
+			"next_maintenance_time": 9_000_000_000,
+		},
+	}
+	if _, _, err := core.SetupGenesisBlock(diskdb, genesis); err != nil {
+		t.Fatal(err)
+	}
+	bc, err := core.NewBlockChain(diskdb, sdb, params.MainnetChainConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Close()
+	pool := txpool.New()
+	engine := dpos.New(bc)
+	bc.SetEngine(engine)
+
+	// One Producer manages BOTH SR1 and SR2.
+	p := New(bc, pool, engine, sr1Key)
+	p.AddMiner(tcommon.Address{}, sr2Key)
+	bc.AddBlockHook(p.ObserveBlock)
+
+	var nowMs int64
+	p.nowMsFn = func() int64 { return nowMs }
+
+	producedBy := make(map[tcommon.Address]int)
+	for slot := int64(1); slot <= 4; slot++ {
+		nowMs = slot * int64(params.BlockProducedInterval)
+		p.tryProduceBlock()
+		if bc.CurrentBlock().Number() != uint64(slot) {
+			t.Fatalf("slot %d: expected head %d, got %d", slot, slot, bc.CurrentBlock().Number())
+		}
+		producedBy[bc.CurrentBlock().WitnessAddress()]++
+	}
+	if producedBy[sr1Addr] == 0 || producedBy[sr2Addr] == 0 {
+		t.Fatalf("expected multi-SR producer to produce blocks for both SRs; counts=%v", producedBy)
+	}
+
+	// Competing recent block for secondary miner sr2Addr must also trigger DUP_WITNESS.
+	nowMs = 5 * int64(params.BlockProducedInterval)
+	competingRes, err := core.BuildBlock(bc, pool, sr2Addr, nowMs)
+	if err != nil {
+		t.Fatalf("build competing sr2 block: %v", err)
+	}
+	p.ObserveBlock(competingRes.Block)
+	if !p.isDupWitness(nowMs) {
+		t.Fatal("expected ObserveBlock to trigger DUP_WITNESS for secondary SR miner")
+	}
+}
+
+func TestProducer_BackupManagerWireFormatAndStateMachine(t *testing.T) {
+	// 1) Wire format parity: [0x05] || proto(BackupMessage{Flag, Priority}).
+	pkt, err := EncodeKeepAlive(true, 10)
+	if err != nil {
+		t.Fatalf("EncodeKeepAlive: %v", err)
+	}
+	if len(pkt) <= 1 || pkt[0] != BackupKeepAliveMsgType {
+		t.Fatalf("unexpected wire header: %x", pkt)
+	}
+	flag, prio, err := DecodeKeepAlive(pkt)
+	if err != nil || !flag || prio != 10 {
+		t.Fatalf("DecodeKeepAlive got flag=%v prio=%d err=%v, want true/10/nil", flag, prio, err)
+	}
+	if _, _, err := DecodeKeepAlive([]byte{BackupKeepAliveMsgType}); err == nil {
+		t.Fatal("expected len<=1 packet to be rejected (java-tron PacketDecoder parity)")
+	}
+	if _, _, err := DecodeKeepAlive([]byte{0x04, 0x08, 0x01}); err == nil {
+		t.Fatal("expected wrong message type byte to be rejected")
+	}
+	if _, _, err := DecodeKeepAlive(make([]byte, backupMaxPacketSize)); err == nil {
+		t.Fatal("expected len>=2048 packet to be rejected")
+	}
+
+	// 2) Unconfigured BackupManager stays MASTER.
+	unconf, err := NewBackupManager(BackupConfig{Priority: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unconf.IsConfigured() || !unconf.IsMaster() {
+		t.Fatalf("unconfigured BackupManager must stay MASTER; configured=%v status=%s", unconf.IsConfigured(), unconf.Status())
+	}
+
+	// 3) Deterministic state machine with controllable clock.
+	var nowMs int64 = 10_000
+	bm, err := NewBackupManager(BackupConfig{
+		Port:              10001,
+		Priority:          8,
+		KeepAliveInterval: 1000 * time.Millisecond, // timeout = 6000ms
+		Members:           []string{"10.0.0.2"},
+		LocalIP:           "10.0.0.1",
+		NowFunc:           func() int64 { return nowMs },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bm.Status() != BackupStatusInit {
+		t.Fatalf("initial configured status = %s, want INIT", bm.Status())
+	}
+	// Unknown sender is ignored.
+	if bm.HandleKeepAlive("10.0.0.99", 10001, true, 100) {
+		t.Fatal("non-member keep-alive must be ignored")
+	}
+	if bm.Status() != BackupStatusInit {
+		t.Fatalf("status after non-member = %s, want INIT", bm.Status())
+	}
+	// Lower/equal priority INIT peer does NOT demote us.
+	if !bm.HandleKeepAlive("10.0.0.2", 10001, false, 8) {
+		t.Fatal("known member keep-alive should be accepted")
+	}
+	if bm.Status() != BackupStatusInit {
+		t.Fatalf("status after equal-priority INIT = %s, want INIT", bm.Status())
+	}
+	// Timeout in INIT promotes to MASTER.
+	nowMs += 6_001
+	bm.Tick()
+	if bm.Status() != BackupStatusMaster {
+		t.Fatalf("status after INIT timeout = %s, want MASTER", bm.Status())
+	}
+	// Split-brain tie-breaker: MASTER vs MASTER with equal priority:
+	// localIP ("10.0.0.1") < peerIP ("10.0.0.2") -> demote to SLAVER.
+	bm.HandleKeepAlive("10.0.0.2", 10001, true, 8)
+	if bm.Status() != BackupStatusSlave {
+		t.Fatalf("expected equal-priority IP tie-breaker to demote 10.0.0.1 < 10.0.0.2 to SLAVER, got %s", bm.Status())
+	}
+	// Master silence timeout #1: SLAVER -> INIT; timeout #2: INIT -> MASTER.
+	nowMs += 6_001
+	bm.Tick()
+	if bm.Status() != BackupStatusInit {
+		t.Fatalf("status after SLAVER timeout = %s, want INIT", bm.Status())
+	}
+	nowMs += 6_001
+	bm.Tick()
+	if bm.Status() != BackupStatusMaster {
+		t.Fatalf("status after re-election INIT timeout = %s, want MASTER", bm.Status())
+	}
+	// Opposite IP tie-breaker: localIP ("10.0.0.5") > peerIP ("10.0.0.2") stays MASTER.
+	bmHighIP, err := NewBackupManager(BackupConfig{
+		Port:              10001,
+		Priority:          8,
+		KeepAliveInterval: 1000 * time.Millisecond,
+		Members:           []string{"10.0.0.2"},
+		LocalIP:           "10.0.0.5",
+		NowFunc:           func() int64 { return nowMs },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nowMs += 6_001
+	bmHighIP.Tick()
+	if bmHighIP.Status() != BackupStatusMaster {
+		t.Fatalf("expected bmHighIP MASTER, got %s", bmHighIP.Status())
+	}
+	bmHighIP.HandleKeepAlive("10.0.0.2", 10001, true, 8)
+	if bmHighIP.Status() != BackupStatusMaster {
+		t.Fatalf("expected higher localIP (10.0.0.5 > 10.0.0.2) to remain MASTER, got %s", bmHighIP.Status())
+	}
+	// Higher peer priority ALWAYS demotes MASTER -> SLAVER.
+	bmHighIP.HandleKeepAlive("10.0.0.2", 10001, true, 9)
+	if bmHighIP.Status() != BackupStatusSlave {
+		t.Fatalf("expected higher peer priority to demote MASTER -> SLAVER, got %s", bmHighIP.Status())
+	}
+}
+
+func TestProducer_BackupManagerUDPAndProductionGate(t *testing.T) {
+	srKey, _ := crypto.GenerateKey()
+	srAddr := crypto.PubkeyToAddress(&srKey.PublicKey)
+	bc, pool, engine := setupTestChain(t, srAddr)
+	defer bc.Close()
+	bc.SetEngine(engine)
+
+	// Start two real BackupManagers over loopback UDP (Node A prio 10, Node B prio 5).
+	bmA, err := NewBackupManager(BackupConfig{
+		ListenAddr:        "127.0.0.1:0",
+		Priority:          10,
+		KeepAliveInterval: 40 * time.Millisecond, // timeout = 240ms
+		InitialDelay:      10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bmA.Bind(); err != nil {
+		t.Fatal(err)
+	}
+	bmB, err := NewBackupManager(BackupConfig{
+		ListenAddr:        "127.0.0.1:0",
+		Priority:          5,
+		KeepAliveInterval: 40 * time.Millisecond,
+		InitialDelay:      10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bmB.Bind(); err != nil {
+		_ = bmA.Stop()
+		t.Fatal(err)
+	}
+	if err := bmA.AddMember(bmB.LocalAddr().String()); err != nil {
+		t.Fatal(err)
+	}
+	if err := bmB.AddMember(bmA.LocalAddr().String()); err != nil {
+		t.Fatal(err)
+	}
+	if err := bmA.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer bmA.Stop()
+	if err := bmB.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer bmB.Stop()
+
+	waitUntil := func(cond func() bool, desc string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if cond() {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s (A=%s, B=%s)", desc, bmA.Status(), bmB.Status())
+	}
+
+	// Node A (prio 10) elects MASTER while Node B (prio 5) settles into SLAVER.
+	waitUntil(func() bool {
+		return bmA.Status() == BackupStatusMaster && bmB.Status() == BackupStatusSlave
+	}, "A=MASTER and B=SLAVER")
+
+	// Wire Node B's BackupManager onto a Producer: while SLAVER, production MUST be skipped.
+	pB := New(bc, pool, engine, srKey)
+	pB.SetBackupManager(bmB)
+	nowMs := int64(params.BlockProducedInterval)
+	pB.nowMsFn = func() int64 { return nowMs }
+	pB.tryProduceBlock()
+	if bc.CurrentBlock().Number() != 0 {
+		t.Fatalf("SLAVER backup node must not produce blocks; head=%d", bc.CurrentBlock().Number())
+	}
+
+	// Stop Node A (simulate Master outage) -> Node B fails over SLAVER -> INIT -> MASTER.
+	if err := bmA.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(func() bool {
+		return bmB.Status() == BackupStatusMaster
+	}, "B failover to MASTER")
+
+	// Now Node B is MASTER and produces block 1 cleanly!
+	pB.tryProduceBlock()
+	if bc.CurrentBlock().Number() != 1 {
+		t.Fatalf("expected promoted MASTER node B to produce block 1; head=%d", bc.CurrentBlock().Number())
+	}
 }

@@ -26,7 +26,6 @@ func pendingVoteDeltasStrict(statedb *state.StateDB) (map[tcommon.Address]int64,
 
 func pendingVoteDeltasForVoters(statedb *state.StateDB, voters []tcommon.Address) (map[tcommon.Address]int64, bool, error) {
 	deltas := make(map[tcommon.Address]int64)
-	hasRecords := false
 	for _, voter := range voters {
 		votes, _, err := statedb.ReadVotesStrict(voter)
 		if err != nil {
@@ -49,9 +48,11 @@ func pendingVoteDeltasForVoters(statedb *state.StateDB, voters []tcommon.Address
 			addr := tcommon.BytesToAddress(vote.VoteAddress)
 			deltas[addr] += vote.VoteCount
 		}
-		hasRecords = true
 	}
-	return deltas, hasRecords, nil
+	// Match java-tron MaintenanceManager.doMaintenance (`!countWitness.isEmpty()`):
+	// a Votes record with both empty OldVotes and empty NewVotes adds no entries
+	// to countWitness and must not trigger standby distribution or witness rotation.
+	return deltas, len(deltas) > 0, nil
 }
 
 // applyPendingVotes drains java-tron-style VotesStore records into the

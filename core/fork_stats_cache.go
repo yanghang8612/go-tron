@@ -67,6 +67,7 @@ func (bc *BlockChain) forkControllerForState(statedb *state.StateDB) *forks.Fork
 	bc.stateForkStatsStore.cache = bc.forkStatsCache
 	if bc.stateForkController == nil {
 		bc.stateForkController = forks.NewForkControllerFromStore(&bc.stateForkStatsStore, bc.effectiveGenesisHash() == params.NileGenesisHash)
+		bc.stateForkController.SetEnergyLimitForkBlockNum(bc.config.EnergyLimitForkBlockNum())
 	}
 	return bc.stateForkController
 }

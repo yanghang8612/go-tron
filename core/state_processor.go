@@ -433,7 +433,7 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 	if dynProps.ConsensusLogicOptimization() {
 		slotCount := int64(1)
 		if dynProps.StateFlag() == 1 {
-			slotCount += int64(params.MaintenanceSkipSlots)
+			slotCount += dynProps.MaintenanceSkipSlots()
 		}
 		if tx.Expiration() < prevBlockTime+slotCount*params.BlockProducedInterval {
 			return nil, ErrTransactionExpiration
@@ -1007,6 +1007,10 @@ type processBlockOptions struct {
 	saveFeaturedInternalTx         bool
 	saveCancelAllUnfreezeV2Details bool
 	storageLearner                 *state.StateReadAhead
+	// txExists reports whether txHash was already committed in an earlier
+	// canonical block (java-tron Manager.validateDup). Consulted only when
+	// validateEnvelope is true.
+	txExists func(tcommon.Hash) bool
 }
 
 // errSpeculativePublicationAudit marks a publication attempt that cannot
@@ -1293,8 +1297,27 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		return nil
 	}
 
+	var seenTxIDs map[tcommon.Hash]struct{}
+	if validateEnvelope && len(transactions) > 1 {
+		seenTxIDs = make(map[tcommon.Hash]struct{}, len(transactions))
+	}
+
 	for i, tx := range transactions {
 		options.timing.observeTransactionType(tx.ContractType())
+		if validateEnvelope {
+			dupHash := tx.Hash()
+			if seenTxIDs != nil {
+				if _, dup := seenTxIDs[dupHash]; dup {
+					return nil, tcommon.Hash{}, fmt.Errorf("tx %d: %w", i, ErrDuplicateTransaction)
+				}
+			}
+			if options.txExists != nil && options.txExists(dupHash) {
+				return nil, tcommon.Hash{}, fmt.Errorf("tx %d: %w", i, ErrDuplicateTransaction)
+			}
+			if seenTxIDs != nil {
+				seenTxIDs[dupHash] = struct{}{}
+			}
+		}
 		if transferPreexecution != nil {
 			transferPreexecution.validateReadVersion(i, tx, versionedShadow)
 		}

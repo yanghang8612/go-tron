@@ -47,6 +47,13 @@ var (
 	// always-on getResultSerializedSize() > MAX_RESULT_SIZE_IN_TX*contractCount
 	// guard (TooBigTransactionResultException).
 	ErrTransactionResultTooLarge = errors.New("transaction result size exceeds maximum")
+	// ErrDuplicateTransaction mirrors java Manager.validateDup: a transaction
+	// whose ID already appeared earlier in the same block or in a prior
+	// canonical block is rejected (DupTransactionException).
+	ErrDuplicateTransaction = errors.New("duplicate transaction")
+	// ErrTooManyShieldedTxs mirrors java Manager.pushBlock's
+	// SHIELDED_TRANS_IN_BLOCK_COUNTS (1) cap per block.
+	ErrTooManyShieldedTxs = errors.New("shielded transaction count exceeds block limit")
 )
 
 // ValidateTxEnvelope verifies the signature(s) on a transaction match the

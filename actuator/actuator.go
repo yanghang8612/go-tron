@@ -118,6 +118,9 @@ func (ctx *Context) PassVersion(version int32) bool {
 	if ctx == nil || ctx.State == nil || ctx.DynProps == nil {
 		return false
 	}
+	if version == forks.VersionEnergyLimit {
+		return energyLimitHardForkActive(ctx)
+	}
 	// Callers use mainnet numbering for the 4.8.0.1 and 4.8.1 releases.
 	// Nile assigned them the opposite wire values and quorum rates.
 	if ctx.isNile() {
