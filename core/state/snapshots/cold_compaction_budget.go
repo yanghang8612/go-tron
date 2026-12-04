@@ -39,7 +39,7 @@ type historyCompactionBudgetState struct {
 	routingRetiredCursor        retiredMetadataSweepCursor
 	systemRouting               systemRoutingRefreshState
 	preferMetadata              bool
-	preferAccountRouting        bool
+	heavyRoutingTurn            int
 	lightRoutingSinceHeavy      int
 	nonEventCompactionTurns     int
 	routingCompactionTurns      int
@@ -205,9 +205,12 @@ func hasPotentialIdleHistoryRouting(manifest *Manifest, now, systemNotBefore tim
 		return false
 	}
 	var historyCount int
+	var minHistoryFrom uint64 = ^uint64(0)
 	var maxHistoryTo uint64
-	var smallSeen, metaSeen, sysSeen, accSeen bool
-	var smallMaxTo, metaMaxTo, sysMaxTo, accMaxTo uint64
+	var smallSeen, metaSeen, sysSeen, accSeen, storSeen bool
+	var smallMaxTo, metaMaxTo, sysMaxTo, accMaxTo, storMaxTo uint64
+	var storMinFrom uint64 = ^uint64(0)
+	var storShards [][2]uint64
 	for _, ref := range manifest.Segments {
 		if ref.normalizedDataset() != SegmentDatasetStateDomainChange {
 			continue
@@ -215,6 +218,9 @@ func hasPotentialIdleHistoryRouting(manifest *Manifest, now, systemNotBefore tim
 		switch ref.Kind {
 		case SegmentHistory:
 			historyCount++
+			if ref.FromTxNum < minHistoryFrom {
+				minHistoryFrom = ref.FromTxNum
+			}
 			if ref.ToTxNum > maxHistoryTo {
 				maxHistoryTo = ref.ToTxNum
 			}
@@ -238,6 +244,15 @@ func hasPotentialIdleHistoryRouting(manifest *Manifest, now, systemNotBefore tim
 			if ref.ToTxNum > accMaxTo {
 				accMaxTo = ref.ToTxNum
 			}
+		case SegmentStorageHistoryRouting:
+			storSeen = true
+			if ref.FromTxNum < storMinFrom {
+				storMinFrom = ref.FromTxNum
+			}
+			if ref.ToTxNum > storMaxTo {
+				storMaxTo = ref.ToTxNum
+			}
+			storShards = append(storShards, [2]uint64{ref.FromTxNum, ref.ToTxNum})
 		}
 	}
 	if historyCount == 0 {
@@ -246,7 +261,31 @@ func hasPotentialIdleHistoryRouting(manifest *Manifest, now, systemNotBefore tim
 	familyPending := func(seen bool, maxTo uint64) bool {
 		return (!seen && historyCount >= systemHistoryRoutingMaxNewSources) || (seen && maxTo < maxHistoryTo)
 	}
-	if familyPending(smallSeen, smallMaxTo) || familyPending(metaSeen, metaMaxTo) || familyPending(accSeen, accMaxTo) {
+	storagePending := (!storSeen && historyCount >= systemHistoryRoutingMaxNewSources) ||
+		(storSeen && (storMaxTo < maxHistoryTo || storMinFrom > minHistoryFrom))
+	if !storagePending && len(storShards) > 1 {
+		sort.Slice(storShards, func(i, j int) bool { return storShards[i][0] < storShards[j][0] })
+		hasGap := false
+		for i := 1; i < len(storShards); i++ {
+			if storShards[i-1][1]+1 < storShards[i][0] {
+				hasGap = true
+				break
+			}
+		}
+		if hasGap {
+			for _, ref := range manifest.Segments {
+				if ref.Kind != SegmentHistory || ref.normalizedDataset() != SegmentDatasetStateDomainChange {
+					continue
+				}
+				idx := sort.Search(len(storShards), func(i int) bool { return storShards[i][1] >= ref.FromTxNum })
+				if idx == len(storShards) || storShards[idx][0] > ref.FromTxNum || storShards[idx][1] < ref.ToTxNum {
+					storagePending = true
+					break
+				}
+			}
+		}
+	}
+	if familyPending(smallSeen, smallMaxTo) || familyPending(metaSeen, metaMaxTo) || familyPending(accSeen, accMaxTo) || storagePending {
 		return true
 	}
 	return !now.Before(systemNotBefore) && familyPending(sysSeen, sysMaxTo)
@@ -493,26 +532,31 @@ func (r *Runner) refreshHeavyHistoryRouting(ctx context.Context, busy bool, rout
 		}
 		return false, denied, nil
 	}
-	// Alternate system and sharded account routing so neither family starves
-	// the other while deep-cold history backlog is draining.
-	families := []func() (bool, bool, error){runSystem, runAccount}
-	if r.compactionBudget.preferAccountRouting {
-		families[0], families[1] = families[1], families[0]
+	runStorage := func() (bool, bool, error) {
+		b, e := refreshStorageHistoryRoutingContext(ctx, r.cfg.Dir, busy)
+		return b, false, e
 	}
-	for _, refresh := range families {
-		b, denied, e := refresh()
+	// Round-robin system, sharded account, and sharded slot-level storage
+	// routing so none starves another while deep-cold history backlog drains.
+	// Respect a fresh expansion denial immediately rather than starting another
+	// heavy routing job in the same pass.
+	families := []func() (bool, bool, error){runSystem, runAccount, runStorage}
+	start := r.compactionBudget.heavyRoutingTurn % len(families)
+	for i := 0; i < len(families); i++ {
+		idx := (start + i) % len(families)
+		b, denied, e := families[idx]()
 		if e != nil {
 			return false, denied, e
 		}
 		if b {
-			r.compactionBudget.preferAccountRouting = !r.compactionBudget.preferAccountRouting
+			r.compactionBudget.heavyRoutingTurn = (idx + 1) % len(families)
 			return true, false, nil
 		}
 		if denied {
-			expansionDenied = true
+			return false, true, nil
 		}
 	}
-	return false, expansionDenied, nil
+	return false, false, nil
 }
 
 func (r *Runner) compactHistory(ctx context.Context, catchingUp bool) (HistoryCompactionResult, error) {

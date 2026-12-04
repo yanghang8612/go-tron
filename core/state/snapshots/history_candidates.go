@@ -116,12 +116,16 @@ type historyCandidateRoute struct {
 type historyCandidateRoutes map[*systemHistoryRouting]*historyCandidateRoute
 
 func newHistoryCandidatePlan(ctx context.Context, dir string, m *Manifest, from, to uint64, queries []historyCandidateQuery, broad, small *systemHistoryRouting, account *accountHistoryRoutingSet, metadata *metadataHistoryRoutingReader) (*historyCandidatePlan, error) {
+	return newHistoryCandidatePlanWithStorage(ctx, dir, m, from, to, queries, broad, small, account, nil, metadata)
+}
+
+func newHistoryCandidatePlanWithStorage(ctx context.Context, dir string, m *Manifest, from, to uint64, queries []historyCandidateQuery, broad, small *systemHistoryRouting, account *accountHistoryRoutingSet, storage *storageHistoryRoutingSet, metadata *metadataHistoryRoutingReader) (*historyCandidatePlan, error) {
 	p := &historyCandidatePlan{table: manifestHistorySources(m)}
 	routes := make(historyCandidateRoutes, 2)
 	used := 0
 	if p.table != nil && len(queries) <= 256 {
 		for _, q := range queries {
-			candidates, err := historyCandidatesWithRoutes(ctx, dir, m, from, to, []historyCandidateQuery{q}, broad, small, account, metadata, routes)
+			candidates, err := historyCandidatesWithRoutes(ctx, dir, m, from, to, []historyCandidateQuery{q}, broad, small, account, storage, metadata, routes)
 			if err != nil {
 				return nil, err
 			}
@@ -141,7 +145,7 @@ func newHistoryCandidatePlan(ctx context.Context, dir string, m *Manifest, from,
 		}
 	}
 	var err error
-	p.fallback, err = historyCandidatesWithRoutes(ctx, dir, m, from, to, queries, broad, small, account, metadata, routes)
+	p.fallback, err = historyCandidatesWithRoutes(ctx, dir, m, from, to, queries, broad, small, account, storage, metadata, routes)
 	return p, err
 }
 
@@ -185,10 +189,10 @@ func (p *historyCandidatePlan) next(active func([]byte) bool) (historySource, bo
 // The authoritative loop below still authenticates files and resolves rows in
 // manifest order; a candidate is never an answer.
 func historyCandidates(ctx context.Context, dir string, m *Manifest, from, to uint64, queries []historyCandidateQuery, broad, small *systemHistoryRouting, account *accountHistoryRoutingSet, metadata *metadataHistoryRoutingReader) ([]historySource, error) {
-	return historyCandidatesWithRoutes(ctx, dir, m, from, to, queries, broad, small, account, metadata, make(historyCandidateRoutes, 2))
+	return historyCandidatesWithRoutes(ctx, dir, m, from, to, queries, broad, small, account, nil, metadata, make(historyCandidateRoutes, 2))
 }
 
-func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, from, to uint64, queries []historyCandidateQuery, broad, small *systemHistoryRouting, account *accountHistoryRoutingSet, metadata *metadataHistoryRoutingReader, routes historyCandidateRoutes) ([]historySource, error) {
+func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, from, to uint64, queries []historyCandidateQuery, broad, small *systemHistoryRouting, account *accountHistoryRoutingSet, storage *storageHistoryRoutingSet, metadata *metadataHistoryRoutingReader, routes historyCandidateRoutes) ([]historySource, error) {
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
@@ -269,13 +273,18 @@ func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, f
 		if smallSystemHistoryRoutingQuery(q.query) && addRoute(small, q.lookup) {
 			continue
 		}
-		if systemHistoryRoutingQuery(q.query) && q.query.Domain != kvdomains.ContractMetadata && addRoute(broad, q.lookup) {
+		useStorage := storage != nil && storageRoutingQuery(q.query)
+		if !useStorage && systemHistoryRoutingQuery(q.query) && q.query.Domain != kvdomains.ContractMetadata && addRoute(broad, q.lookup) {
 			continue
 		}
 		useAccount := account != nil && accountRoutingQuery(q.query)
 		var acctScan accountShardScanCursor
 		if useAccount {
 			acctScan = account.newScanCursor(q.lookup, t.sortedByTx)
+		}
+		var storScan storageShardScanCursor
+		if useStorage {
+			storScan = storage.newScanCursor(q.lookup, t.sortedByTx)
 		}
 		useMetadata := q.query.Domain == kvdomains.ContractMetadata && metadataRoutingKey(q.lookup)
 		for rel, s := range window {
@@ -295,6 +304,21 @@ func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, f
 				}
 				if skip {
 					continue
+				}
+			}
+			if useStorage && s.paired {
+				skip, covered, err := storScan.canSkip(ctx, h, s.id, from)
+				if err != nil {
+					return nil, err
+				}
+				if covered {
+					if skip {
+						continue
+					}
+				} else if broad != nil {
+					if col, ok := broad.columns[s.id]; ok && !broad.mayContain(col, q.lookup) {
+						continue
+					}
 				}
 			}
 			if useMetadata && s.paired {

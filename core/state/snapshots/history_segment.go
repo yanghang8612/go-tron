@@ -640,11 +640,25 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 		}
 		break
 	}
+	var storageRouting *storageHistoryRoutingSet
+	for _, entry := range entries {
+		if !storageRoutingQuery(entry.query) {
+			continue
+		}
+		storageRouting, err = openStorageHistoryRoutingSet(ctx, m.dir, manifest, fromTxNum, toTxNum, immCache)
+		if err != nil {
+			return err
+		}
+		if storageRouting != nil {
+			defer storageRouting.Close()
+		}
+		break
+	}
 	planning := make([]historyCandidateQuery, len(entries))
 	for i, entry := range entries {
 		planning[i] = historyCandidateQuery{entry.query, entry.lookup, entry.accountBound, entry.accountBoundFound}
 	}
-	candidatePlan, err := newHistoryCandidatePlan(ctx, m.dir, manifest, fromTxNum, toTxNum, planning, routing, smallRouting, accountRouting, metadataRouting)
+	candidatePlan, err := newHistoryCandidatePlanWithStorage(ctx, m.dir, manifest, fromTxNum, toTxNum, planning, routing, smallRouting, accountRouting, storageRouting, metadataRouting)
 	if err != nil {
 		return err
 	}
@@ -689,7 +703,7 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 			continue
 		}
 		var lookupKeys [][]byte
-		if routing == nil && smallRouting == nil && accountRouting == nil {
+		if routing == nil && smallRouting == nil && accountRouting == nil && storageRouting == nil {
 			lookupKeys = make([][]byte, 0, len(entries))
 		}
 		column, covered := 0, false
@@ -698,7 +712,7 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 		metadataCovered := false
 		var pairID [32]byte
 		pairFound := false
-		if routing != nil || smallRouting != nil || accountRouting != nil || metadataRouting.count() > 0 || !broadLoaded {
+		if routing != nil || smallRouting != nil || accountRouting != nil || storageRouting != nil || metadataRouting.count() > 0 || !broadLoaded {
 			if accessor, ok := DefaultDomainRegistry().byDataset[SegmentDatasetStateDomainChange].HistoryAccessorRef(manifest, ref); ok {
 				id := source.id
 				if !source.paired {
@@ -762,6 +776,19 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 					return skipErr
 				}
 				if skip {
+					continue
+				}
+			}
+			if storageRouting != nil && pairFound && storageRoutingQuery(entry.query) {
+				skip, storageCovered, skipErr := storageRouting.canSkip(ctx, ref, pairID, fromTxNum, entry.lookup)
+				if skipErr != nil {
+					return skipErr
+				}
+				if storageCovered {
+					if skip {
+						continue
+					}
+					lookupKeys = append(lookupKeys, entry.lookup)
 					continue
 				}
 			}
