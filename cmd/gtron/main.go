@@ -164,7 +164,26 @@ var (
 	}
 	witnessKeysFileFlag = &cli.StringFlag{
 		Name:  "witness.keys-file",
-		Usage: "Path to a file with one hex-encoded SR private key per line (multi-SR PBFT testing)",
+		Usage: "Path to a file with one hex-encoded SR private key per line (multi-SR block production and PBFT)",
+	}
+	backupMembersFlag = &cli.StringSliceFlag{
+		Name:  "backup.members",
+		Usage: "SR backup failover peer IPs/hosts (host or host:port), can be specified multiple times",
+	}
+	backupPriorityFlag = &cli.IntFlag{
+		Name:  "backup.priority",
+		Usage: "SR backup failover priority (higher wins Master; matches java-tron node.backup.priority)",
+		Value: int(producer.DefaultBackupPriority),
+	}
+	backupPortFlag = &cli.IntFlag{
+		Name:  "backup.port",
+		Usage: "UDP port for SR backup keep-alive messages (matches java-tron node.backup.port)",
+		Value: producer.DefaultBackupPort,
+	}
+	backupKeepAliveFlag = &cli.IntFlag{
+		Name:  "backup.keepalive",
+		Usage: "SR backup keep-alive interval in ms (matches java-tron node.backup.keepAliveInterval)",
+		Value: int(producer.DefaultBackupKeepAliveInterval / time.Millisecond),
 	}
 	devFlag = &cli.BoolFlag{
 		Name:  "dev",
@@ -555,6 +574,10 @@ var app = &cli.App{
 		witnessKeyFlag,
 		witnessAddressFlag,
 		witnessKeysFileFlag,
+		backupMembersFlag,
+		backupPriorityFlag,
+		backupPortFlag,
+		backupKeepAliveFlag,
 		devFlag,
 		devFullFeaturesFlag,
 		devMaintenanceIntervalFlag,
@@ -1430,8 +1453,8 @@ func gtron(ctx *cli.Context) error {
 	// local PREPREPARE transitions run when blocks/maintenance apply on any node.
 	pbftDataSync := handler.PbftDataSync()
 	bc.AddBlockHook(pbftDataSync.ProcessOnBlock)
-	bc.AddBlockHook(handler.PbftHandler().OnBlockApplied)
-	bc.AddMaintenanceHook(handler.PbftHandler().OnMaintenance)
+	bc.AddPBFTBlockHook(handler.PbftHandler().OnBlockAppliedWithEpoch)
+	bc.AddPBFTMaintenanceHook(handler.PbftHandler().OnMaintenanceWithEpoch)
 
 	// Create node and register services
 	stack, err := node.New(cfg)
@@ -1854,24 +1877,76 @@ func gtron(ctx *cli.Context) error {
 			closeStores()
 			return fmt.Errorf("witness key: not configured")
 		}
-		// Verify witness is in active list
+		// Load optional multi-SR keys from --witness.keys-file so both the
+		// DPoS block producer and the PBFT producer can act for multiple SRs
+		// in a single process (matching java-tron Param.miners).
+		srKeys := []*ecdsa.PrivateKey{key}
+		primarySignerAddr := crypto.PubkeyToAddress(&key.PublicKey)
+		var extraKeys []*ecdsa.PrivateKey
+		if path := ctx.String("witness.keys-file"); path != "" {
+			extra, err := parseWitnessKeysFile(path)
+			if err != nil {
+				closeStores()
+				return fmt.Errorf("witness keys file: %w", err)
+			}
+			extraKeys = extra
+			srKeys = append(srKeys, extra...)
+		}
+
+		prod := producer.New(bc, pool, engine, key)
+		prod.SetWitnessAddress(witnessAddr)
+		for _, ek := range extraKeys {
+			if crypto.PubkeyToAddress(&ek.PublicKey) == primarySignerAddr {
+				continue
+			}
+			prod.AddMiner(tcommon.Address{}, ek)
+		}
+
+		// Verify at least one configured miner is in active list
 		activeWitnesses := bc.ActiveWitnesses()
-		found := false
+		activeSet := make(map[tcommon.Address]struct{}, len(activeWitnesses))
 		for _, aw := range activeWitnesses {
-			if aw == witnessAddr {
-				found = true
-				break
+			activeSet[aw] = struct{}{}
+		}
+		matchedActive := 0
+		for _, m := range prod.Miners() {
+			if _, ok := activeSet[m.WitnessAddr]; ok {
+				matchedActive++
 			}
 		}
-		if !found {
+		if matchedActive == 0 {
 			nodeLog.Warn("Witness key not in active set",
 				"witness", witnessAddr,
+				"miners", len(prod.Miners()),
 				"activeWitnesses", len(activeWitnesses),
 				"hint", "use --dev for a single-witness dev chain")
 		} else {
-			nodeLog.Info("Witness mode enabled", "witness", witnessAddr)
+			nodeLog.Info("Witness mode enabled",
+				"witness", witnessAddr,
+				"miners", len(prod.Miners()),
+				"activeMiners", matchedActive)
 		}
-		prod := producer.New(bc, pool, engine, key)
+
+		if backupMembers := ctx.StringSlice("backup.members"); len(backupMembers) > 0 {
+			bm, err := producer.NewBackupManager(producer.BackupConfig{
+				Port:              ctx.Int("backup.port"),
+				Priority:          int32(ctx.Int("backup.priority")),
+				KeepAliveInterval: time.Duration(ctx.Int("backup.keepalive")) * time.Millisecond,
+				Members:           backupMembers,
+			})
+			if err != nil {
+				closeStores()
+				return fmt.Errorf("backup manager: %w", err)
+			}
+			prod.SetBackupManager(bm)
+			stack.RegisterLifecycle(bm)
+		}
+
+		prod.SetNeedSyncCheck(!ctx.Bool("dev"))
+		prod.SetSyncingFunc(func() bool {
+			return syncService != nil && (syncService.IsSyncing() || syncService.IsPaused())
+		})
+		bc.AddBlockHook(prod.ObserveBlock)
 		prod.BlockCallback = func(block *types.Block) {
 			if relayService != nil {
 				relayService.BroadcastBlock(block)
@@ -1885,17 +1960,6 @@ func gtron(ctx *cli.Context) error {
 		//   - emits an SRL PREPREPARE on every maintenance boundary
 		//   - emits PREPARE / COMMIT in response to inbound state-machine
 		//     transitions (via PbftHandler.SetProducer)
-		// Multi-SR keys are loaded from --witness.keys-file when set; the
-		// primary --witness.key is also included.
-		srKeys := []*ecdsa.PrivateKey{key}
-		if path := ctx.String("witness.keys-file"); path != "" {
-			extra, err := parseWitnessKeysFile(path)
-			if err != nil {
-				closeStores()
-				return fmt.Errorf("witness keys file: %w", err)
-			}
-			srKeys = append(srKeys, extra...)
-		}
 		pbftProducer := tnet.NewPbftProducer(bc, bc.DB(), p2pServer, syncService, srKeys...)
 		if pbftProducer != nil {
 			pbftProducer.SetHandler(handler.PbftHandler())

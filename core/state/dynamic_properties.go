@@ -937,6 +937,18 @@ func (dp *DynamicProperties) SetStateFlag(v int64) {
 	dp.Set("state_flag", v)
 }
 
+// MaintenanceSkipSlots returns the number of slots skipped after a maintenance
+// block, matching java-tron DynamicPropertiesStore.getMaintenanceSkipSlots().
+// Defaults to params.MaintenanceSkipSlots unless explicitly overridden in props.
+func (dp *DynamicProperties) MaintenanceSkipSlots() int64 {
+	if dp != nil {
+		if v, ok := dp.props["maintenance_skip_slots"]; ok && v >= 0 {
+			return v
+		}
+	}
+	return params.MaintenanceSkipSlots
+}
+
 func (dp *DynamicProperties) LatestBlockHeaderNumber() int64 {
 	return dp.readIntSlot(dpSlotLatestBlockHeaderNumber, "latest_block_header_number")
 }

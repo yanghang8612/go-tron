@@ -50,6 +50,10 @@ type canonicalBlockExecution struct {
 	txInfoBatchPool      *transactionInfoBatchPool
 	txInfoBatchHandedOff bool
 	readAhead            *state.StateReadAhead
+	// isForkSwitch marks blocks re-applied inside switchFork so PBFT hooks
+	// propagate java-tron's BlockCapsule.isSwitch flag (clearing slot state
+	// without emitting PREPARE).
+	isForkSwitch bool
 }
 
 type canonicalCommitResult struct {
@@ -254,6 +258,7 @@ type canonicalRangeExecutor struct {
 	lastDynProps  *state.DynamicProperties
 	txInfoBatches *transactionInfoBatchPool
 	readAhead     *state.StateReadAhead
+	isForkSwitch  bool
 }
 
 func (e *canonicalRangeExecutor) enableStateReadAhead() {
@@ -369,6 +374,7 @@ func (e *canonicalRangeExecutor) Apply(block *types.Block) error {
 		txInfoBatch:            e.txInfoBatches.acquire(),
 		txInfoBatchPool:        e.txInfoBatches,
 		readAhead:              e.readAhead,
+		isForkSwitch:           e.isForkSwitch,
 	}
 	defer func() {
 		if !plan.txInfoBatchHandedOff {

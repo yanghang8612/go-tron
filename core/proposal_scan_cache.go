@@ -24,38 +24,70 @@ import "sync"
 // proposals get re-read, never the outcome of any proposal. It is therefore
 // safe to leave nil (every method is nil-receiver safe), which the block
 // producer path does — the cache only pays off when replaying many boundaries.
+type proposalTerminalKind uint8
+
+const (
+	proposalTerminalNone proposalTerminalKind = iota
+	// proposalTerminalProcessed marks APPROVED/DISAPPROVED proposals, which
+	// terminate java-tron ProposalController.processProposals's descending scan
+	// with a `break` (matching ProposalCapsule.hasProcessed()).
+	proposalTerminalProcessed
+	// proposalTerminalCanceled marks CANCELED proposals, which the descending
+	// scan skips with `continue` (matching ProposalCapsule.hasCanceled()).
+	proposalTerminalCanceled
+)
+
 type proposalScanCache struct {
 	mu       sync.Mutex
-	terminal map[int64]struct{}
+	terminal map[int64]proposalTerminalKind
 }
 
 func newProposalScanCache() *proposalScanCache {
-	return &proposalScanCache{terminal: make(map[int64]struct{})}
+	return &proposalScanCache{terminal: make(map[int64]proposalTerminalKind)}
 }
 
-// isTerminal reports whether id was recorded as terminal. A nil cache always
-// reports false, so callers degrade to the full (uncached) scan.
-func (c *proposalScanCache) isTerminal(id int64) bool {
+// terminalKind returns the recorded terminal kind for id, or
+// proposalTerminalNone if uncached or on a nil receiver.
+func (c *proposalScanCache) terminalKind(id int64) proposalTerminalKind {
 	if c == nil {
-		return false
+		return proposalTerminalNone
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_, ok := c.terminal[id]
-	return ok
+	return c.terminal[id]
 }
 
-// markTerminal records that id has reached a terminal state. No-op on nil.
+// isTerminal reports whether id was recorded as terminal (either processed or
+// canceled). A nil cache always reports false.
+func (c *proposalScanCache) isTerminal(id int64) bool {
+	return c.terminalKind(id) != proposalTerminalNone
+}
+
+// markProcessed records that id reached APPROVED/DISAPPROVED. No-op on nil.
+func (c *proposalScanCache) markProcessed(id int64) {
+	c.markKind(id, proposalTerminalProcessed)
+}
+
+// markCanceled records that id reached CANCELED. No-op on nil.
+func (c *proposalScanCache) markCanceled(id int64) {
+	c.markKind(id, proposalTerminalCanceled)
+}
+
+// markTerminal records that id reached a processed terminal state. No-op on nil.
 func (c *proposalScanCache) markTerminal(id int64) {
+	c.markKind(id, proposalTerminalProcessed)
+}
+
+func (c *proposalScanCache) markKind(id int64, kind proposalTerminalKind) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.terminal == nil {
-		c.terminal = make(map[int64]struct{})
+		c.terminal = make(map[int64]proposalTerminalKind)
 	}
-	c.terminal[id] = struct{}{}
+	c.terminal[id] = kind
 }
 
 // reset drops every recorded id. Called whenever cached marks may no longer

@@ -346,17 +346,26 @@ func (p *PbftProducer) IsLocalSR() bool {
 	return len(keys) > 0
 }
 
-// canSend gates outbound PBFT messages on (allow_pbft fork active) AND
-// (not currently syncing) AND (at least one local SR). Mirrors java-tron
-// `PbftMessageHandle.checkIsCanSendMsg(epoch)` (PbftMessageHandle.java:250).
-func (p *PbftProducer) canSend() bool {
+// canSendForEpoch gates outbound PBFT messages on (allow_pbft fork active) AND
+// (not currently syncing) AND (at least one local SR for epoch). Mirrors
+// java-tron `PbftMessageHandle.checkIsCanSendMsg(epoch)` (lines 250-260), so
+// outgoing SRs can still sign a maintenance-boundary block's pre-maintenance
+// epoch even after rotating out of the new epoch's active set.
+func (p *PbftProducer) canSendForEpoch(epoch int64) ([]*ecdsa.PrivateKey, bool) {
 	if !p.allowPBFT() {
-		return false
+		return nil, false
 	}
 	if p.sync != nil && (p.sync.IsSyncing() || p.sync.IsPaused()) {
-		return false
+		return nil, false
 	}
-	return p.IsLocalSR()
+	keys, _ := p.localSRKeys(epoch)
+	return keys, len(keys) > 0
+}
+
+// canSend gates outbound PBFT messages for the current epoch.
+func (p *PbftProducer) canSend() bool {
+	_, ok := p.canSendForEpoch(0)
+	return ok
 }
 
 // OnBlockApplied triggers local PREPREPARE state-machine entry via p.handler
@@ -396,10 +405,10 @@ func (p *PbftProducer) EmitPrepare(parent *corepb.PBFTMessage_Raw) {
 	if p == nil || parent == nil {
 		return
 	}
-	if !p.canSend() {
+	keys, ok := p.canSendForEpoch(parent.GetEpoch())
+	if !ok {
 		return
 	}
-	keys, _ := p.localSRKeys(parent.GetEpoch())
 	for _, k := range keys {
 		payload, err := p.BuildPrepareMsgWith(parent, k)
 		if err != nil {
@@ -419,10 +428,10 @@ func (p *PbftProducer) EmitCommit(parent *corepb.PBFTMessage_Raw) {
 	if p == nil || parent == nil {
 		return
 	}
-	if !p.canSend() {
+	keys, ok := p.canSendForEpoch(parent.GetEpoch())
+	if !ok {
 		return
 	}
-	keys, _ := p.localSRKeys(parent.GetEpoch())
 	for _, k := range keys {
 		payload, err := p.BuildCommitMsgWith(parent, k)
 		if err != nil {

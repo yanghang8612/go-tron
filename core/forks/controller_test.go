@@ -381,3 +381,85 @@ func TestRelease4822NetworkQuorums(t *testing.T) {
 		t.Fatal("Nile 4.8.2.2 and 4.8.2.4 have 70% quorums; wire version 40 is Nile-only")
 	}
 }
+
+func TestForkController_EnergyLimitVersion5BlockHeightGate(t *testing.T) {
+	const forkBlock int64 = 4_727_890
+	db := rawdb.NewMemoryDatabase()
+	fc := NewForkController(db)
+	fc.SetEnergyLimitForkBlockNum(forkBlock)
+
+	// 1) Even with 27/27 SR bitmap votes and post-fork timestamp, PassAtBlock
+	// for ENERGY_LIMIT (v5) MUST return false below forkBlock and true at/above
+	// forkBlock (even with zero votes and timestamp=0), matching java-tron
+	// ForkController.pass(ForkBlockVersionEnum.ENERGY_LIMIT).
+	fullBitmap := make([]byte, 27)
+	for i := range fullBitmap {
+		fullBitmap[i] = VoteUpgrade
+	}
+	fc.store.WriteForkStats(VersionEnergyLimit, fullBitmap)
+
+	if fc.PassAtBlock(VersionEnergyLimit, forkBlock-1, blockTimeAfterFork(VersionEnergyLimit), maintenanceInterval) {
+		t.Fatal("PassAtBlock(v5) must be false below EnergyLimitForkBlockNum even with 27/27 bitmap")
+	}
+	if !fc.PassAtBlock(VersionEnergyLimit, forkBlock, 0, maintenanceInterval) {
+		t.Fatal("PassAtBlock(v5) must be true at EnergyLimitForkBlockNum")
+	}
+
+	// Zero bitmap still passes at >= forkBlock.
+	fc.store.WriteForkStats(VersionEnergyLimit, make([]byte, 27))
+	if !fc.PassAtBlock(VersionEnergyLimit, forkBlock, 0, maintenanceInterval) {
+		t.Fatal("PassAtBlock(v5) at >= forkBlock must not depend on bitmap votes")
+	}
+
+	// 2) UpdateJavaAtBlock: v5 cannot activate below forkBlock, and activates
+	// immediately at >= forkBlock without needing SR votes.
+	store := newCountingForkStore()
+	fcStore := NewForkControllerFromStore(store)
+	fcStore.SetEnergyLimitForkBlockNum(forkBlock)
+
+	latest, advanced := fcStore.UpdateJavaAtBlock(VersionEnergyLimit, 0, 27, 0, forkBlock-1, blockTimeAfterFork(VersionEnergyLimit), maintenanceInterval)
+	if advanced || latest != 0 {
+		t.Fatalf("UpdateJavaAtBlock(v5) below forkBlock: got latest=%d advanced=%v, want 0/false", latest, advanced)
+	}
+	latest, advanced = fcStore.UpdateJavaAtBlock(VersionEnergyLimit, 0, 27, 0, forkBlock, 0, maintenanceInterval)
+	if !advanced || latest != VersionEnergyLimit {
+		t.Fatalf("UpdateJavaAtBlock(v5) at forkBlock: got latest=%d advanced=%v, want 5/true", latest, advanced)
+	}
+
+	// Upgrading to v6 at >= forkBlock skips synthesizing a v5 bitmap because
+	// PassAtBlock(v5, forkBlock, ...) is already true via the height gate.
+	storeV6 := newCountingForkStore()
+	fcV6 := NewForkControllerFromStore(storeV6)
+	fcV6.SetEnergyLimitForkBlockNum(forkBlock)
+	storeV6.WriteForkStats(6, fullBitmap)
+	latest, advanced = fcV6.UpdateJavaAtBlock(6, 0, 27, 0, forkBlock, blockTimeAfterFork(6), maintenanceInterval)
+	if !advanced || latest != 6 {
+		t.Fatalf("UpdateJavaAtBlock(v6) at forkBlock: got latest=%d advanced=%v, want 6/true", latest, advanced)
+	}
+	if got := storeV6.ReadForkStats(VersionEnergyLimit); got != nil {
+		t.Fatalf("upgrade(6) at >= forkBlock should not synthesize v5 bitmap, got %v", got)
+	}
+
+	// 3) ResetAtBlock clears v5 bitmap below forkBlock and keeps it at >= forkBlock.
+	dbBefore := rawdb.NewMemoryDatabase()
+	fcBefore := NewForkController(dbBefore)
+	fcBefore.SetEnergyLimitForkBlockNum(forkBlock)
+	fcBefore.store.WriteForkStats(VersionEnergyLimit, fullBitmap)
+	fcBefore.ResetAtBlock(forkBlock-1, blockTimeAfterFork(VersionEnergyLimit), maintenanceInterval, 27)
+	for i, v := range fcBefore.Stats(VersionEnergyLimit) {
+		if v != VoteDowngrade {
+			t.Fatalf("ResetAtBlock(< forkBlock) did not clear v5 bitmap slot %d: got %d", i, v)
+		}
+	}
+
+	dbAt := rawdb.NewMemoryDatabase()
+	fcAt := NewForkController(dbAt)
+	fcAt.SetEnergyLimitForkBlockNum(forkBlock)
+	fcAt.store.WriteForkStats(VersionEnergyLimit, fullBitmap)
+	fcAt.ResetAtBlock(forkBlock, 0, maintenanceInterval, 27)
+	for i, v := range fcAt.Stats(VersionEnergyLimit) {
+		if v != VoteUpgrade {
+			t.Fatalf("ResetAtBlock(>= forkBlock) unexpectedly cleared v5 bitmap slot %d: got %d", i, v)
+		}
+	}
+}

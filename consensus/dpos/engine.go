@@ -52,8 +52,12 @@ func (d *DPoS) GetScheduledWitness(slot int64) (common.Address, error) {
 		return common.Address{}, ErrNoActiveWitnesses
 	}
 	head := d.chain.CurrentBlock()
+	skipSlots := int64(params.MaintenanceSkipSlots)
+	if dp := d.chain.DynProps(); dp != nil {
+		skipSlots = dp.MaintenanceSkipSlots()
+	}
 	addr := GetScheduledWitness(slot, head.Timestamp(), d.chain.GenesisTimestamp(), witnesses,
-		d.IsInMaintenance(head.Timestamp()), params.MaintenanceSkipSlots)
+		d.IsInMaintenance(head.Timestamp()), skipSlots)
 	return addr, nil
 }
 

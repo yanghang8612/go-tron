@@ -28,12 +28,21 @@ func ProcessProposals(db kvReadWriter, statedb *state.StateDB, dynProps *state.D
 		genesisHash = genesisHashOpt[0]
 	}
 	isNile := genesisHash == params.NileGenesisHash
+	// java-tron ProposalService evaluates fork gates against
+	// dynamicPropertiesStore.getLatestBlockHeaderTimestamp() (the previous
+	// block's timestamp, since updateDynamicProperties runs after maintenance).
+	// Fall back to maintenanceTime only in standalone unit tests where
+	// LatestBlockHeaderTimestamp was left at 0.
+	forkCheckTime := dynProps.LatestBlockHeaderTimestamp()
+	if forkCheckTime == 0 {
+		forkCheckTime = maintenanceTime
+	}
 	// Nile reused wire version 33 for VERSION_4_8_1. Once that fork passed,
 	// its ProposalService changed proposal 44 from the historical guarded
 	// 0->1 activation into an unguarded market-disable operation that always
 	// writes 0. Keeping this conditional on both network and fork preserves
 	// replay of Nile's 2020 proposal #5023 while matching proposal #20188.
-	nileMarketDisable := isNile && forks.PassVersionFromStore(statedb, 33, maintenanceTime, dynProps.MaintenanceTimeInterval(), true)
+	nileMarketDisable := isNile && forks.PassVersionFromStore(statedb, 33, forkCheckTime, dynProps.MaintenanceTimeInterval(), true)
 	ids := statedb.ReadProposalIndex()
 	// java ProposalController.processProposals iterates DESCENDING from
 	// latestProposalNum. ReadProposalIndex returns ascending (AppendProposalIndex
@@ -42,21 +51,35 @@ func ProcessProposals(db kvReadWriter, statedb *state.StateDB, dynProps *state.D
 	// application order must match java (low id wins last-write); the *_price_history
 	// params (#3/#11/#68) also append in this order, so the committed bytes diverge
 	// otherwise.
+	//
+	// Match ProposalController.java:47-59 exactly:
+	//   - APPROVED / DISAPPROVED (hasProcessed) => break immediately;
+	//   - CANCELED (hasCanceled) => continue scanning older proposals;
+	//   - PENDING & expired => process, mark processed in cache, and continue
+	//     scanning older proposals expiring in this same maintenance cycle.
 	for i := len(ids) - 1; i >= 0; i-- {
 		id := ids[i]
 		// Already-resolved proposals are immutable on a linear chain (see
 		// proposalScanCache): skip the SystemKVGet + JSON decode entirely.
-		if cache.isTerminal(id) {
+		switch cache.terminalKind(id) {
+		case proposalTerminalProcessed:
+			return nil
+		case proposalTerminalCanceled:
 			continue
 		}
 		p := statedb.ReadProposal(id)
 		if p == nil {
 			continue
 		}
+		switch p.State {
+		case rawdb.ProposalStateApproved, rawdb.ProposalStateDisapproved:
+			cache.markProcessed(id)
+			return nil
+		case rawdb.ProposalStateCanceled:
+			cache.markCanceled(id)
+			continue
+		}
 		if p.State != rawdb.ProposalStatePending {
-			// Reached terminal outside this scan (e.g. a ProposalDelete tx, or
-			// the cold-cache first pass): record it so later boundaries skip it.
-			cache.markTerminal(id)
 			continue
 		}
 		if p.ExpirationTime > maintenanceTime {
@@ -78,30 +101,7 @@ func ProcessProposals(db kvReadWriter, statedb *state.StateDB, dynProps *state.D
 		}
 		// 70% threshold: matches java-tron's `count >= activeWitnesses.size() * 7 / 10`
 		if activeApprovals >= activeCount*7/10 {
-			// Snapshot current values for params that java guards with
-			// `if (getX() == 0)` — re-approving such a proposal in java is
-			// a no-op, including its side-effects. The snapshot lets us
-			// reproduce that semantics without re-querying inside the loop.
-			oldValues := snapshotGuardedParams(dynProps, p.Parameters)
-
-			// Apply parameters. Guarded params are skipped here when they
-			// are already set; applyProposalSideEffects also reads
-			// `oldValues` and skips matching side-effect blocks.
-			for _, k := range sortedKeys(p.Parameters) {
-				name := paramIDToName(k)
-				if name == "" {
-					continue
-				}
-				if k == 44 && nileMarketDisable {
-					dynProps.Set(name, 0)
-					continue
-				}
-				if isGuardedParam(k) && oldValues[k] != 0 {
-					continue
-				}
-				dynProps.Set(name, p.Parameters[k])
-			}
-			applyProposalSideEffects(db, p, dynProps, fc, maintenanceTime, statedb, oldValues, nileMarketDisable)
+			applyProposalParameters(db, p, dynProps, fc, forkCheckTime, statedb, nileMarketDisable)
 			p.State = rawdb.ProposalStateApproved
 		} else {
 			p.State = rawdb.ProposalStateDisapproved
@@ -109,8 +109,8 @@ func ProcessProposals(db kvReadWriter, statedb *state.StateDB, dynProps *state.D
 		if err := statedb.WriteProposal(id, p); err != nil {
 			return err
 		}
-		// p is now terminal; cache so subsequent boundaries skip it.
-		cache.markTerminal(id)
+		// p is now terminal (processed); cache so subsequent boundaries break here.
+		cache.markProcessed(id)
 	}
 	return nil
 }
@@ -150,44 +150,27 @@ func isGuardedParam(id int64) bool {
 	return ok
 }
 
-// snapshotGuardedParams reads the current DP values for every guarded
-// param in `params`. Missing names are skipped. Returns a nil map when
-// `params` has no guarded entries (caller treats nil-lookup as 0).
-func snapshotGuardedParams(dp *state.DynamicProperties, params map[int64]int64) map[int64]int64 {
-	var out map[int64]int64
-	for k := range params {
-		if !isGuardedParam(k) {
-			continue
-		}
-		name := paramIDToName(k)
-		if name == "" {
-			continue
-		}
-		if out == nil {
-			out = make(map[int64]int64, len(guardedParams))
-		}
-		v, _ := dp.Get(name)
-		out[k] = v
-	}
-	return out
-}
-
-// applyProposalSideEffects handles java-tron ProposalService-style
-// activation hooks that go beyond setting a single DP key.
-//
-// `oldValues` carries the pre-proposal DP values for guarded paramIDs (see
-// `guardedParams`). When oldValues[id] is non-zero, java skips the entire
-// case body — both the DP save and the side-effect — so we do the same.
-func applyProposalSideEffects(db kvReadWriter, p *rawdb.Proposal, dynProps *state.DynamicProperties, fc *forks.ForkController, maintenanceTime int64, statedb *state.StateDB, oldValues map[int64]int64, nileMarketDisable bool) {
-	wasZero := func(id int64) bool {
-		return oldValues[id] == 0
-	}
-	for paramID, value := range p.Parameters {
+// applyProposalParameters applies an approved proposal's parameter changes and
+// java-tron ProposalService activation hooks in a single deterministic
+// sorted-key pass. Iterating in ascending paramID order prevents Go map
+// iteration non-determinism across nodes when a single proposal updates
+// interdependent parameters (e.g. #19 + #21, #21 + #33, #19 + #33), and avoids
+// staging intermediate unscaled values before derived setters run.
+func applyProposalParameters(db kvReadWriter, p *rawdb.Proposal, dynProps *state.DynamicProperties, fc *forks.ForkController, forkCheckTime int64, statedb *state.StateDB, nileMarketDisable bool) {
+	for _, paramID := range sortedKeys(p.Parameters) {
+		value := p.Parameters[paramID]
+		name := paramIDToName(paramID)
 		switch paramID {
 		case 3: // TRANSACTION_FEE — append entry to bandwidth price history
+			if name != "" {
+				dynProps.Set(name, value)
+			}
 			dynProps.SetBandwidthPriceHistory(
 				dynProps.BandwidthPriceHistory() + fmt.Sprintf(",%d:%d", p.ExpirationTime, value))
 		case 11: // ENERGY_FEE — append entry to energy price history
+			if name != "" {
+				dynProps.Set(name, value)
+			}
 			dynProps.SetEnergyPriceHistory(
 				dynProps.EnergyPriceHistory() + fmt.Sprintf(",%d:%d", p.ExpirationTime, value))
 		case 17: // TOTAL_ENERGY_LIMIT — v1 setter (deprecated; fork-locked
@@ -201,10 +184,13 @@ func applyProposalSideEffects(db kvReadWriter, p *rawdb.Proposal, dynProps *stat
 			// java guards the entire block on getAllowAdaptiveEnergy()==0;
 			// re-approving the same proposal must not re-overwrite the
 			// adaptive ratio/multiplier (which may have moved via #33).
-			if !wasZero(21) {
+			if dynProps.AllowAdaptiveEnergy() {
 				break
 			}
-			if fc != nil && fc.Pass(version3_6_5, maintenanceTime, dynProps.MaintenanceTimeInterval()) {
+			if name != "" {
+				dynProps.Set(name, value)
+			}
+			if fc != nil && fc.Pass(version3_6_5, forkCheckTime, dynProps.MaintenanceTimeInterval()) {
 				dynProps.SetAdaptiveResourceLimitTargetRatio(2880)
 				dynProps.SetAdaptiveResourceLimitMultiplier(50)
 				totalEnergyLimit := dynProps.TotalEnergyLimit()
@@ -215,10 +201,7 @@ func applyProposalSideEffects(db kvReadWriter, p *rawdb.Proposal, dynProps *stat
 			//   ratio = 24 * 60 * value
 			//   saveAdaptiveResourceLimitTargetRatio(ratio)
 			//   saveTotalEnergyTargetLimit(totalEnergyLimit / ratio)
-			// The generic Set above already wrote `value` to the same key —
-			// this overwrites with `1440 * value` so the final flushed state
-			// matches java. value is validated to [1, 1000] so ratio is in
-			// [1440, 1_440_000] and never zero.
+			// value is validated to [1, 1000] so ratio is in [1440, 1_440_000].
 			ratio := 24 * 60 * value
 			dynProps.SetAdaptiveResourceLimitTargetRatio(ratio)
 			if ratio > 0 {
@@ -227,10 +210,11 @@ func applyProposalSideEffects(db kvReadWriter, p *rawdb.Proposal, dynProps *stat
 		case 59: // ALLOW_TVM_VOTE — also locks the new-reward effective cycle
 			// Mirrors java-tron ProposalService.ALLOW_TVM_VOTE: calls
 			// saveNewRewardAlgorithmEffectiveCycle() before saving the flag.
-			// On mainnet #59 activated before #67, so the lock fires here
-			// and #67 below is a no-op via the SaveX guard.
 			if value != 0 {
 				dynProps.SaveNewRewardAlgorithmEffectiveCycle()
+			}
+			if name != "" {
+				dynProps.Set(name, value)
 			}
 		case 67: // ALLOW_NEW_REWARD — set effective cycle so VI path starts
 			if value != 0 {
@@ -239,16 +223,28 @@ func applyProposalSideEffects(db kvReadWriter, p *rawdb.Proposal, dynProps *stat
 				// #59 already locked the cycle, this call is a no-op.
 				dynProps.SaveNewRewardAlgorithmEffectiveCycle()
 			}
+			if name != "" {
+				dynProps.Set(name, value)
+			}
 		case 68: // MEMO_FEE — append entry to memo fee history
+			if name != "" {
+				dynProps.Set(name, value)
+			}
 			dynProps.SetMemoFeeHistory(
 				dynProps.MemoFeeHistory() + fmt.Sprintf(",%d:%d", p.ExpirationTime, value))
 		case 26: // ALLOW_TVM_CONSTANTINOPLE → enables ClearABIContract (48)
+			if name != "" {
+				dynProps.Set(name, value)
+			}
 			if value != 0 {
 				dynProps.AddSystemContractAndSetPermission(48)
 			}
 		case 27: // ALLOW_SHIELDED_TRANSACTION → enables ShieldedTransferContract (51)
-			if !wasZero(27) {
-				break
+			if name != "" {
+				if v, _ := dynProps.Get(name); v != 0 {
+					break
+				}
+				dynProps.Set(name, value)
 			}
 			if value != 0 {
 				dynProps.AddSystemContractAndSetPermission(51)
@@ -257,11 +253,17 @@ func applyProposalSideEffects(db kvReadWriter, p *rawdb.Proposal, dynProps *stat
 			// java's ProposalService.ALLOW_CHANGE_DELEGATION saves the flag
 			// AND adds permission 49 unconditionally — even when the proposal
 			// value is 0 (the validator accepts 0|1). Mirror that.
+			if name != "" {
+				dynProps.Set(name, value)
+			}
 			dynProps.AddSystemContractAndSetPermission(49)
 		case 44: // ALLOW_MARKET_TRANSACTION → enables MarketSellAsset (52), MarketCancelOrder (53)
 			if nileMarketDisable {
 				// Nile's post-VERSION_4_8_1 handler is intentionally unguarded and
-				// always saves 0; the generic parameter loop performed that save.
+				// always saves 0.
+				if name != "" {
+					dynProps.Set(name, 0)
+				}
 				dynProps.AddSystemContractAndSetPermission(52)
 				dynProps.AddSystemContractAndSetPermission(53)
 				break
@@ -269,13 +271,19 @@ func applyProposalSideEffects(db kvReadWriter, p *rawdb.Proposal, dynProps *stat
 			// java guards on getAllowMarketTransaction()==0 and adds the
 			// permission bits regardless of `value` (validator forces 1
 			// anyway). Mirror that: only run on the first activation.
-			if !wasZero(44) {
-				break
+			if name != "" {
+				if v, _ := dynProps.Get(name); v != 0 {
+					break
+				}
+				dynProps.Set(name, value)
 			}
 			dynProps.AddSystemContractAndSetPermission(52)
 			dynProps.AddSystemContractAndSetPermission(53)
 		case 70: // UNFREEZE_DELAY_DAYS → enables FreezeBalanceV2 (54), UnfreezeBalanceV2 (55),
 			// WithdrawExpireUnfreeze (56), DelegateResource (57), UnDelegateResource (58)
+			if name != "" {
+				dynProps.Set(name, value)
+			}
 			if value != 0 {
 				dynProps.AddSystemContractAndSetPermission(54)
 				dynProps.AddSystemContractAndSetPermission(55)
@@ -286,14 +294,30 @@ func applyProposalSideEffects(db kvReadWriter, p *rawdb.Proposal, dynProps *stat
 		case 77: // ALLOW_CANCEL_ALL_UNFREEZE_V2 → enables CancelAllUnfreezeV2 (59)
 			// java guards on getAllowCancelAllUnfreezeV2()==0; validator
 			// forces value=1 so no separate value check is needed.
-			if !wasZero(77) {
-				break
+			if name != "" {
+				if v, _ := dynProps.Get(name); v != 0 {
+					break
+				}
+				dynProps.Set(name, value)
 			}
 			dynProps.AddSystemContractAndSetPermission(59)
 		case 95: // ALLOW_TVM_PRAGUE → deploy TIP-2935 BlockHashHistory contract
+			if name != "" {
+				dynProps.Set(name, value)
+			}
 			if value != 0 {
 				deployHistoryBlockHash(statedb, dynProps)
 			}
+		default:
+			if name == "" {
+				continue
+			}
+			if isGuardedParam(paramID) {
+				if v, _ := dynProps.Get(name); v != 0 {
+					continue
+				}
+			}
+			dynProps.Set(name, value)
 		}
 	}
 }

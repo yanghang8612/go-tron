@@ -20,7 +20,13 @@ func GetScheduledWitness(slot int64, headTimestamp, genesisTime int64, activeWit
 	// the current absolute slot. Maintenance skip slots delay getTime/getSlot,
 	// but they do not advance the witness rotation a second time here.
 	currentAbsSlot := AbsoluteSlot(headTimestamp, genesisTime) + slot
+	if currentAbsSlot < 0 {
+		return common.Address{}
+	}
 	idx := WitnessIndex(currentAbsSlot, len(activeWitnesses))
+	if idx < 0 || idx >= len(activeWitnesses) {
+		return common.Address{}
+	}
 	return activeWitnesses[idx]
 }
 

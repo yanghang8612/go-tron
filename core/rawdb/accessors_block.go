@@ -83,6 +83,12 @@ func DeleteBlockNumber(db ethdb.KeyValueWriter, hash common.Hash) error {
 	return db.Delete(blockHashKey(hash.Bytes()))
 }
 
+// DeleteBlockBody removes the canonical block body row for number. Used when
+// unwinding a failed fork prefix whose height exceeded the restored branch.
+func DeleteBlockBody(db ethdb.KeyValueWriter, number uint64) error {
+	return db.Delete(blockKey(number))
+}
+
 // ReadBlock returns the block at the given number, consulting the freezer
 // first for any block below the ancient cutoff and falling back to the
 // hot KV store otherwise. Returns nil if the block is unknown in both

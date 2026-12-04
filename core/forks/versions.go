@@ -53,6 +53,11 @@ func Version4822(nile bool) int32 {
 	return 37
 }
 
+// VersionEnergyLimit is java-tron's ForkBlockVersionConsts.ENERGY_LIMIT (5),
+// whose pass() check compares LatestBlockHeaderNumber >= blockNumForEnergyLimit
+// instead of reading a version-5 SR vote bitmap.
+const VersionEnergyLimit int32 = 5
+
 // Version4_0 is the boundary java-tron uses to switch between passOld
 // (strict all-upgrade byte check) and passNew (rate + hardForkTime).
 // Exported for test clarity.

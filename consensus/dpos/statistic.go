@@ -4,7 +4,6 @@ import (
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/types"
-	"github.com/tronprotocol/go-tron/params"
 )
 
 // WitnessStore is the native rooted witness capsule surface needed by
@@ -42,15 +41,16 @@ func ApplyBlockStatistics(
 	wc.SetLatestSlotNum(AbsoluteSlot(blockTime, genesisTimestamp))
 	_ = witnesses.SetWitnessCapsule(wc)
 
+	skipSlots := dp.MaintenanceSkipSlots()
 	var slot int64 = 1
 	if blockNum != 1 {
 		slot = SlotForTime(blockTime, previousHeadTimestamp, genesisTimestamp,
-			isMaintenance, params.MaintenanceSkipSlots)
+			isMaintenance, skipSlots)
 	}
 
 	for i := int64(1); i < slot; i++ {
 		missed := GetScheduledWitness(i, previousHeadTimestamp, genesisTimestamp,
-			activeWitnesses, isMaintenance, params.MaintenanceSkipSlots)
+			activeWitnesses, isMaintenance, skipSlots)
 		if missed == (common.Address{}) {
 			continue
 		}

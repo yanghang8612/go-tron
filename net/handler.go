@@ -2683,7 +2683,7 @@ func (h *TronHandler) handleBlock(peer *p2p.Peer, payload []byte) {
 		h.completeNextBlockFetch(block.Hash())
 		return
 	}
-	if block.Timestamp() > time.Now().UnixMilli()+maxAdvBlockFutureMs {
+	if block.Timestamp()-time.Now().UnixMilli() >= maxAdvBlockFutureMs {
 		h.clearAdvFetching(block.Hash())
 		h.clearPeerAdvRequest(peer, block.Hash())
 		h.completeNextBlockFetch(block.Hash())

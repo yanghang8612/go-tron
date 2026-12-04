@@ -578,6 +578,14 @@ func javaSignatureHeader(sig []byte) (byte, error) {
 	return byte(v), nil
 }
 
+// SignatureForRecovery normalizes a java-tron ECDSA signature (>=65 bytes,
+// v in {0..7, 27..34}) into a 65-byte geth-compatible r||s||v slice with v in
+// {0, 1}. Matches java-tron's TransactionCapsule.getBase64FromByteString +
+// Rsv.fromSignature used by both transaction and block-header validation.
+func SignatureForRecovery(sig []byte) ([]byte, error) {
+	return signatureForRecovery(sig)
+}
+
 func signatureForRecovery(sig []byte) ([]byte, error) {
 	header, err := javaSignatureHeader(sig)
 	if err != nil {

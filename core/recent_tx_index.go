@@ -1,0 +1,285 @@
+package core
+
+import (
+	"sync"
+	"sync/atomic"
+
+	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/txpool"
+	"github.com/tronprotocol/go-tron/core/types"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
+)
+
+// recentTxWindowBlocks bounds how many unindexed blocks pendingTxIndex retains
+// in memory if StageTxLookup has not yet caught up during bulk sync. A TRON
+// transaction cannot pass ValidateTxCommon (24h max expiration, <=28,800
+// blocks) + ValidateTAPOS (65,536-block recent-block ring) beyond this window.
+const recentTxWindowBlocks uint64 = 65536
+
+// pendingTxIndex tracks canonical transaction hashes for recently executed
+// blocks whose durable tx-hash index rows may still be in flight (under async
+// commit) or deferred (under staged bulk sync). Together with the durable hot
+// and cold transaction indexes, it gives BlockChain an exact validateDup view
+// matching java-tron Manager.validateDup.
+type pendingTxIndex struct {
+	mu      sync.RWMutex
+	txBlock map[tcommon.Hash]uint64
+	byBlock map[uint64][]tcommon.Hash
+}
+
+func (idx *pendingTxIndex) AddBlock(blockNum uint64, txs []*types.Transaction) {
+	if idx == nil || len(txs) == 0 {
+		return
+	}
+	hashes := make([]tcommon.Hash, 0, len(txs))
+	for _, tx := range txs {
+		if tx != nil {
+			hashes = append(hashes, tx.Hash())
+		}
+	}
+	if len(hashes) == 0 {
+		return
+	}
+
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if idx.txBlock == nil {
+		idx.txBlock = make(map[tcommon.Hash]uint64, len(hashes))
+		idx.byBlock = make(map[uint64][]tcommon.Hash)
+	}
+	// Replace any stale entries at blockNum before recording.
+	if old, ok := idx.byBlock[blockNum]; ok {
+		for _, h := range old {
+			if prev, exists := idx.txBlock[h]; exists && prev == blockNum {
+				delete(idx.txBlock, h)
+			}
+		}
+	}
+	idx.byBlock[blockNum] = hashes
+	for _, h := range hashes {
+		if prev, exists := idx.txBlock[h]; !exists || blockNum < prev {
+			idx.txBlock[h] = blockNum
+		}
+	}
+	if blockNum > recentTxWindowBlocks {
+		idx.pruneUpToLocked(blockNum - recentTxWindowBlocks)
+	}
+}
+
+func (idx *pendingTxIndex) HasBefore(txHash tcommon.Hash, blockNum uint64) bool {
+	if idx == nil {
+		return false
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	prev, ok := idx.txBlock[txHash]
+	return ok && prev < blockNum
+}
+
+func (idx *pendingTxIndex) HasAtOrBefore(txHash tcommon.Hash, blockNum uint64) bool {
+	if idx == nil {
+		return false
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	prev, ok := idx.txBlock[txHash]
+	return ok && prev <= blockNum
+}
+
+func (idx *pendingTxIndex) PruneUpTo(blockNum uint64) {
+	if idx == nil {
+		return
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.pruneUpToLocked(blockNum)
+}
+
+func (idx *pendingTxIndex) pruneUpToLocked(blockNum uint64) {
+	if len(idx.byBlock) == 0 {
+		return
+	}
+	for num, hashes := range idx.byBlock {
+		if num > blockNum {
+			continue
+		}
+		for _, h := range hashes {
+			if prev, exists := idx.txBlock[h]; exists && prev == num {
+				delete(idx.txBlock, h)
+			}
+		}
+		delete(idx.byBlock, num)
+	}
+}
+
+func (idx *pendingTxIndex) RewindAfter(lca uint64) {
+	if idx == nil {
+		return
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if len(idx.byBlock) == 0 {
+		return
+	}
+	for num, hashes := range idx.byBlock {
+		if num <= lca {
+			continue
+		}
+		for _, h := range hashes {
+			if prev, exists := idx.txBlock[h]; exists && prev == num {
+				delete(idx.txBlock, h)
+			}
+		}
+		delete(idx.byBlock, num)
+	}
+}
+
+func (idx *pendingTxIndex) Reset() {
+	if idx == nil {
+		return
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.txBlock = nil
+	idx.byBlock = nil
+}
+
+// recentPermUpdateWindowBlocks bounds how long an account's permission update
+// stays tracked for TxPool signature re-verification (2048 blocks ≈ 102 min,
+// comfortably longer than TxPool's 1h pending timeout while staying tiny during
+// multi-million-block historical sync).
+const recentPermUpdateWindowBlocks uint64 = 2048
+
+// permUpdatedOwnerSet tracks owners whose permissions changed via an
+// AccountPermissionUpdateContract in a recent block or reorg. Mirrors
+// java-tron Manager.ownerAddressSet (Manager.java:1600-1602, 1736-1738,
+// 1404-1414) so BuildBlockWithOptions forces envelope re-verification on any
+// stale TxPool transactions from those owners instead of packing invalid txs.
+type permUpdatedOwnerSet struct {
+	hasAny  atomic.Bool
+	mu      sync.RWMutex
+	byOwner map[tcommon.Address]uint64
+}
+
+func (s *permUpdatedOwnerSet) RecordBlock(blockNum uint64, txs []*types.Transaction) {
+	if s == nil {
+		return
+	}
+	var owners []tcommon.Address
+	for _, tx := range txs {
+		if tx == nil || tx.ContractType() != corepb.Transaction_Contract_AccountPermissionUpdateContract {
+			continue
+		}
+		if ownerBytes, _, err := tx.ContractOwnerAddress(); err == nil && len(ownerBytes) > 0 {
+			owners = append(owners, tcommon.BytesToAddress(ownerBytes))
+		}
+	}
+	needSweep := (blockNum&0x3FF) == 0 && s.hasAny.Load()
+	if len(owners) == 0 && !needSweep {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(owners) > 0 {
+		if s.byOwner == nil {
+			s.byOwner = make(map[tcommon.Address]uint64, len(owners))
+		}
+		for _, owner := range owners {
+			s.byOwner[owner] = blockNum
+		}
+	}
+	if needSweep && blockNum > recentPermUpdateWindowBlocks {
+		cutoff := blockNum - recentPermUpdateWindowBlocks
+		for owner, num := range s.byOwner {
+			if num < cutoff {
+				delete(s.byOwner, owner)
+			}
+		}
+	}
+	s.hasAny.Store(len(s.byOwner) > 0)
+}
+
+func (s *permUpdatedOwnerSet) RecordDroppedBlocks(lcaNum uint64, blocks []*types.Block) {
+	if s == nil || len(blocks) == 0 {
+		return
+	}
+	for _, b := range blocks {
+		if b != nil {
+			s.RecordBlock(lcaNum, b.Transactions())
+		}
+	}
+}
+
+func (s *permUpdatedOwnerSet) Has(owner tcommon.Address) bool {
+	if s == nil || !s.hasAny.Load() {
+		return false
+	}
+	s.mu.RLock()
+	_, ok := s.byOwner[owner]
+	s.mu.RUnlock()
+	return ok
+}
+
+func (s *permUpdatedOwnerSet) HasAny() bool {
+	return s != nil && s.hasAny.Load()
+}
+
+// PruneToPool removes any tracked owner that no longer has pending transactions
+// in pool, matching java-tron Manager.java:1404-1414.
+func (s *permUpdatedOwnerSet) PruneToPool(pool *txpool.TxPool) {
+	if s == nil || !s.hasAny.Load() || pool == nil {
+		return
+	}
+	pending := pool.Pending()
+	if len(pending) == 0 {
+		s.Reset()
+		return
+	}
+	keep := make(map[tcommon.Address]struct{}, len(pending))
+	for _, tx := range pending {
+		if tx == nil {
+			continue
+		}
+		if ownerBytes, _, err := tx.ContractOwnerAddress(); err == nil && len(ownerBytes) > 0 {
+			keep[tcommon.BytesToAddress(ownerBytes)] = struct{}{}
+		}
+	}
+	s.mu.Lock()
+	for owner := range s.byOwner {
+		if _, ok := keep[owner]; !ok {
+			delete(s.byOwner, owner)
+		}
+	}
+	s.hasAny.Store(len(s.byOwner) > 0)
+	s.mu.Unlock()
+}
+
+func (s *permUpdatedOwnerSet) Reset() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.byOwner = nil
+	s.hasAny.Store(false)
+	s.mu.Unlock()
+}
+
+// HasPermissionUpdatedOwner reports whether owner had an
+// AccountPermissionUpdateContract committed or rewound recently (requiring
+// TxPool envelope re-verification during block production).
+func (bc *BlockChain) HasPermissionUpdatedOwner(owner tcommon.Address) bool {
+	if bc == nil {
+		return false
+	}
+	return bc.permUpdatedOwners.Has(owner)
+}
+
+// PrunePermissionUpdatedOwners drops tracked permission-updated owners that no
+// longer have any pending transactions in pool (mirrors Manager.java:1404-1414).
+func (bc *BlockChain) PrunePermissionUpdatedOwners(pool *txpool.TxPool) {
+	if bc == nil {
+		return
+	}
+	bc.permUpdatedOwners.PruneToPool(pool)
+}

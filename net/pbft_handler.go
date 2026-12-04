@@ -152,6 +152,16 @@ func (h *PbftHandler) getPeers() []*p2p.Peer {
 // PREPREPARE is never sent on the wire; if a local SR producer is wired, it
 // responds via onPrePrepare by emitting signed PREPARE messages.
 func (h *PbftHandler) OnBlockApplied(block *types.Block) {
+	h.OnBlockAppliedWithEpoch(block, 0, false)
+}
+
+// OnBlockAppliedWithEpoch is the epoch- and switch-aware PBFT block hook wired
+// from BlockChain.AddPBFTBlockHook. On a maintenance boundary block (!= #1),
+// epoch carries the pre-maintenance next_maintenance_time (matching java-tron
+// MaintenanceManager.applyBlock lines 61-82); when isSwitch is true (re-applied
+// during switchFork), prior state for the slot is cleared without emitting a
+// PREPARE (matching PbftMessageHandle.onPrePrepare lines 108-113).
+func (h *PbftHandler) OnBlockAppliedWithEpoch(block *types.Block, epoch int64, isSwitch bool) {
 	if h == nil || block == nil || h.chain == nil {
 		return
 	}
@@ -161,25 +171,34 @@ func (h *PbftHandler) OnBlockApplied(block *types.Block) {
 	if h.sync != nil && (h.sync.IsSyncing() || h.sync.IsPaused()) {
 		return
 	}
+	if epoch <= 0 {
+		epoch = h.chain.NextMaintenanceTime()
+	}
 	id := block.ID()
 	raw := &corepb.PBFTMessage_Raw{
 		MsgType:  corepb.PBFTMessage_PREPREPARE,
 		DataType: corepb.PBFTMessage_BLOCK,
 		ViewN:    int64(block.Number()),
-		Epoch:    h.chain.NextMaintenanceTime(),
+		Epoch:    epoch,
 		Data:     id.Hash[:],
 	}
 	rawBytes, err := proto.Marshal(raw)
 	if err != nil {
 		return
 	}
-	h.onPrePrepare(raw, rawBytes, nil, tcommon.Address{})
+	h.onPrePrepare(raw, rawBytes, nil, tcommon.Address{}, isSwitch)
 }
 
 // OnMaintenance generates a local-only SRL PREPREPARE at a maintenance boundary
 // (matching java-tron PbftManager.srPrePrepare). PREPREPARE stays local; SRs
 // respond via onPrePrepare with signed SRL PREPARE messages.
 func (h *PbftHandler) OnMaintenance(block *types.Block, newWitnesses []tcommon.Address) {
+	h.OnMaintenanceWithEpoch(block, newWitnesses, 0, false)
+}
+
+// OnMaintenanceWithEpoch is the epoch- and switch-aware SRL PBFT hook wired
+// from BlockChain.AddPBFTMaintenanceHook.
+func (h *PbftHandler) OnMaintenanceWithEpoch(block *types.Block, newWitnesses []tcommon.Address, epoch int64, isSwitch bool) {
 	if h == nil || block == nil || h.chain == nil {
 		return
 	}
@@ -198,7 +217,9 @@ func (h *PbftHandler) OnMaintenance(block *types.Block, newWitnesses []tcommon.A
 	if err != nil {
 		return
 	}
-	epoch := h.chain.NextMaintenanceTime()
+	if epoch <= 0 {
+		epoch = h.chain.NextMaintenanceTime()
+	}
 	raw := &corepb.PBFTMessage_Raw{
 		MsgType:  corepb.PBFTMessage_PREPREPARE,
 		DataType: corepb.PBFTMessage_SRL,
@@ -210,7 +231,7 @@ func (h *PbftHandler) OnMaintenance(block *types.Block, newWitnesses []tcommon.A
 	if err != nil {
 		return
 	}
-	h.onPrePrepare(raw, rawBytes, nil, tcommon.Address{})
+	h.onPrePrepare(raw, rawBytes, nil, tcommon.Address{}, isSwitch)
 }
 
 // NewPbftHandler creates a PbftHandler. Call Start() to activate the GC loop.
@@ -401,17 +422,18 @@ func pbftSigToAddress(rawDataBytes, sig []byte) (tcommon.Address, error) {
 
 // pbftWitnessSignersForEpoch returns the eligible PBFT signing addresses for
 // the given consensus epoch (epoch == 0 or >= next_maintenance_time selects the
-// current epoch; 0 < epoch < next_maintenance_time selects the previous epoch),
-// resolving delegated witness permissions when allow_multi_sign == 1 (fail-closed).
+// current epoch; 0 < epoch < next_maintenance_time selects the previous epoch).
+// Matches java-tron PbftManager.verifyMsg (PbftManager.java:104-113) and
+// PbftDataSyncHandler.validPbftSign (PbftDataSyncHandler.java:104-105, 178),
+// which compare recovered PBFT signer addresses directly against the raw active
+// / previous witness list (NOT WitnessPermissionAddress).
 func pbftWitnessSignersForEpoch(chain *core.BlockChain, db ethdb.KeyValueReader, epoch int64) []tcommon.Address {
 	var current, previous []tcommon.Address
 	var currentEpoch int64
-	var multiSign bool
 	if chain != nil {
 		current = chain.ActiveWitnesses()
 		previous = chain.PreviousActiveWitnesses()
 		currentEpoch = chain.BufferedDPInt64("next_maintenance_time")
-		multiSign = chain.BufferedDPInt64("allow_multi_sign") == 1
 	}
 	if len(current) == 0 && db != nil {
 		current = rawdb.ReadShuffledWitnesses(db)
@@ -427,15 +449,7 @@ func pbftWitnessSignersForEpoch(chain *core.BlockChain, db ethdb.KeyValueReader,
 
 	seen := make(map[tcommon.Address]struct{}, len(selected))
 	out := make([]tcommon.Address, 0, len(selected))
-	for _, w := range selected {
-		signer := w
-		if multiSign && chain != nil {
-			resolved, ok := chain.WitnessPermissionAddress(w)
-			if !ok {
-				continue
-			}
-			signer = resolved
-		}
+	for _, signer := range selected {
 		if _, ok := seen[signer]; ok {
 			continue
 		}
@@ -519,7 +533,7 @@ func (h *PbftHandler) HandleSelfPbftMsg(payload []byte) {
 	h.mu.Unlock()
 	switch raw.GetMsgType() {
 	case corepb.PBFTMessage_PREPREPARE:
-		h.onPrePrepare(raw, rawBytes, sig, srAddr)
+		h.onPrePrepare(raw, rawBytes, sig, srAddr, false)
 	case corepb.PBFTMessage_PREPARE:
 		h.onPrepare(raw, rawBytes, sig, srAddr)
 	case corepb.PBFTMessage_COMMIT:
@@ -644,12 +658,21 @@ func (h *PbftHandler) HandlePbftMsg(peer *p2p.Peer, payload []byte) {
 	}
 }
 
-func (h *PbftHandler) onPrePrepare(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byte, srAddr tcommon.Address) {
+func (h *PbftHandler) onPrePrepare(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byte, srAddr tcommon.Address, isSwitch bool) {
 	viewN := raw.GetViewN()
 	dt := raw.GetDataType()
 	no := pbftNo(viewN, dt)
 
 	h.smMu.Lock()
+
+	if isSwitch {
+		// Match java-tron PbftMessageHandle.onPrePrepare (lines 108-113):
+		// when a block is applied during a fork switch, clear prior PBFT state
+		// for this slot and return without recording preVotes or emitting PREPARE.
+		h.removeNoLock(no)
+		h.smMu.Unlock()
+		return
+	}
 
 	if prevData, ok := h.preVotes[no]; ok {
 		if bytes.Equal(prevData, raw.GetData()) {

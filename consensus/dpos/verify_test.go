@@ -355,3 +355,103 @@ func TestVerifyHeader_MultiSignWitnessPermission(t *testing.T) {
 		t.Fatalf("unauthorized signer must be rejected under AllowMultiSign, got %v", err)
 	}
 }
+
+// P1-5a: block header signature recovery must match java-tron
+// BlockCapsule.validateSignature (v=27/28 normalization and trailing bytes >65B).
+func TestVerifyHeader_AcceptsJavaV27V28AndTrailingBytes(t *testing.T) {
+	witnessKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	witness := crypto.PubkeyToAddress(&witnessKey.PublicKey)
+	parent := genesisAt(0)
+	dp := state.NewDynamicProperties()
+	chain := &mockChainReader{
+		currentBlock: parent,
+		genesisTime:  0,
+		witnesses:    []common.Address{witness},
+		dp:           dp,
+	}
+
+	// Java v=27/28 signature.
+	blockV27 := signedHeaderBlock(t, 1, 3000, parent.Hash(), witness, witnessKey)
+	sigV27 := append([]byte(nil), blockV27.WitnessSignature()...)
+	sigV27[64] += 27
+	blockV27.Proto().BlockHeader.WitnessSignature = sigV27
+	if err := VerifyHeaderWithDynProps(chain, blockV27, dp); err != nil {
+		t.Fatalf("valid Java v=27/28 block header signature rejected: %v", err)
+	}
+
+	// Trailing extra byte past 65 bytes (pre-strict ECDSA compatibility).
+	blockTrailing := signedHeaderBlock(t, 1, 3000, parent.Hash(), witness, witnessKey)
+	sigTrail := append(append([]byte(nil), blockTrailing.WitnessSignature()...), 0x42)
+	blockTrailing.Proto().BlockHeader.WitnessSignature = sigTrail
+	if err := VerifyHeaderWithDynProps(chain, blockTrailing, dp); err != nil {
+		t.Fatalf("valid >65B trailing-byte block header signature rejected: %v", err)
+	}
+}
+
+// P2-1: pre-#88 block inside maintenance skip window (slot == 0) must select
+// scheduled witness via GetScheduledWitness(0, parentTs) = parentAbsSlot + 0,
+// matching java-tron DposService.validBlock rather than AbsoluteSlot(blockTs) - skip.
+func TestVerifyHeader_PreForkMaintenanceSlotZeroScheduledWitness(t *testing.T) {
+	k0, _ := crypto.GenerateKey()
+	k1, _ := crypto.GenerateKey()
+	k2, _ := crypto.GenerateKey()
+	w0 := crypto.PubkeyToAddress(&k0.PublicKey)
+	w1 := crypto.PubkeyToAddress(&k1.PublicKey)
+	w2 := crypto.PubkeyToAddress(&k2.PublicKey)
+	witnesses := []common.Address{w0, w1, w2}
+
+	// Parent at abs-slot 10 (ts=30_000), StateFlag=1 (maintenance), skip=2.
+	// firstSlotTime = 30_000 + 3*3_000 = 39_000.
+	// Block at ts=33_000 (abs-slot 11): passes bSlot > hSlot, and SlotForTime == 0.
+	// Java scheduled witness = witnesses[(10 + 0) % 3] = w1 (NOT witnesses[(11 - 2) % 3] = w0).
+	parent := buildBlock(10, 30_000, [32]byte{})
+	dp := state.NewDynamicProperties()
+	dp.SetStateFlag(1) // maintenance block; ConsensusLogicOptimization stays false
+	chain := &mockChainReader{
+		currentBlock: parent,
+		genesisTime:  0,
+		witnesses:    witnesses,
+		dp:           dp,
+	}
+
+	blkJava := signedHeaderBlock(t, 11, 33_000, parent.Hash(), w1, k1)
+	if err := VerifyHeaderWithDynProps(chain, blkJava, dp); err != nil {
+		t.Fatalf("pre-#88 maintenance slot==0 block for java-scheduled witness w1 rejected: %v", err)
+	}
+	blkOldWrong := signedHeaderBlock(t, 11, 33_000, parent.Hash(), w0, k0)
+	if err := VerifyHeaderWithDynProps(chain, blkOldWrong, dp); !errors.Is(err, ErrInvalidWitness) {
+		t.Fatalf("pre-#88 maintenance slot==0 block for non-scheduled w0: got %v, want ErrInvalidWitness", err)
+	}
+}
+
+// P2-2: VerifyHeaderWithDynProps reads dp.MaintenanceSkipSlots() rather than
+// hardcoding params.MaintenanceSkipSlots.
+func TestVerifyHeader_RespectsDynamicMaintenanceSkipSlots(t *testing.T) {
+	k0, _ := crypto.GenerateKey()
+	w0 := crypto.PubkeyToAddress(&k0.PublicKey)
+	parent := buildBlock(1, 3000, [32]byte{})
+	dp := state.NewDynamicProperties()
+	dp.SetConsensusLogicOptimization(true)
+	dp.SetStateFlag(1)
+	dp.Set("maintenance_skip_slots", 3) // firstSlotTime = 3000 + 4*3000 = 15000
+	chain := &mockChainReader{
+		currentBlock: parent,
+		genesisTime:  0,
+		witnesses:    []common.Address{w0},
+		dp:           dp,
+	}
+
+	// ts=12000 would pass with skip=2, but must fail slot==0 with skip=3.
+	early := signedHeaderBlock(t, 2, 12_000, parent.Hash(), w0, k0)
+	if err := VerifyHeaderWithDynProps(chain, early, dp); !errors.Is(err, ErrInvalidTimestamp) {
+		t.Fatalf("expected ErrInvalidTimestamp at ts=12000 with skip=3, got %v", err)
+	}
+	// ts=15000 is slot 1 with skip=3 and must pass.
+	onTime := signedHeaderBlock(t, 2, 15_000, parent.Hash(), w0, k0)
+	if err := VerifyHeaderWithDynProps(chain, onTime, dp); err != nil {
+		t.Fatalf("expected ts=15000 with skip=3 to pass, got %v", err)
+	}
+}

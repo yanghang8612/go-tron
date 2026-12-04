@@ -322,7 +322,11 @@ var proposalRequiredVersion = map[int64]int32{
 func validateProposalForkGate(ctx *Context, id, value int64) error {
 	switch id {
 	case 17:
-		if !proposalPassVersion(ctx, 5) || proposalPassVersion(ctx, 6) {
+		// java-tron ProposalUtil.TOTAL_ENERGY_LIMIT checks
+		// forkController.pass(ENERGY_LIMIT) — which checks blockNum >=
+		// blockNumForEnergyLimit rather than a version-5 vote bitmap —
+		// and rejects once VERSION_3_2_2 (6) passes.
+		if !energyLimitHardForkActive(ctx) || proposalPassVersion(ctx, 6) {
 			return fmt.Errorf("bad chain parameter id %d", id)
 		}
 		return nil
