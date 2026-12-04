@@ -26,13 +26,13 @@ const (
 )
 
 var (
-	eventLogCompactionMergesCounter        = metrics.NewRegisteredCounter(eventLogCompactionMetricsPrefix+"merges", nil)
-	eventLogCompactionSourceSegsCounter    = metrics.NewRegisteredCounter(eventLogCompactionMetricsPrefix+"source_segments", nil)
-	eventLogCompactionBytesBeforeCounter   = metrics.NewRegisteredCounter(eventLogCompactionMetricsPrefix+"bytes_before", nil)
-	eventLogCompactionBytesAfterCounter    = metrics.NewRegisteredCounter(eventLogCompactionMetricsPrefix+"bytes_after", nil)
-	eventLogCompactionBytesSavedCounter    = metrics.NewRegisteredCounter(eventLogCompactionMetricsPrefix+"bytes_saved", nil)
-	eventLogCompactionDeletedFilesCounter  = metrics.NewRegisteredCounter(eventLogCompactionMetricsPrefix+"deleted_files", nil)
-	eventLogCompactionLastDurationGauge    = metrics.NewRegisteredGauge(eventLogCompactionMetricsPrefix+"last_duration_ns", nil)
+	eventLogCompactionMergesCounter       = metrics.NewRegisteredCounter(eventLogCompactionMetricsPrefix+"merges", nil)
+	eventLogCompactionSourceSegsCounter   = metrics.NewRegisteredCounter(eventLogCompactionMetricsPrefix+"source_segments", nil)
+	eventLogCompactionBytesBeforeCounter  = metrics.NewRegisteredCounter(eventLogCompactionMetricsPrefix+"bytes_before", nil)
+	eventLogCompactionBytesAfterCounter   = metrics.NewRegisteredCounter(eventLogCompactionMetricsPrefix+"bytes_after", nil)
+	eventLogCompactionBytesSavedCounter   = metrics.NewRegisteredCounter(eventLogCompactionMetricsPrefix+"bytes_saved", nil)
+	eventLogCompactionDeletedFilesCounter = metrics.NewRegisteredCounter(eventLogCompactionMetricsPrefix+"deleted_files", nil)
+	eventLogCompactionLastDurationGauge   = metrics.NewRegisteredGauge(eventLogCompactionMetricsPrefix+"last_duration_ns", nil)
 )
 
 // EventLogCompactionConfig controls bounded compaction of cold event-log pairs
@@ -57,6 +57,14 @@ type EventLogCompactionConfig struct {
 	PreferLegacy bool
 	// MaxToBlockHint bounds NewestFirst probes below already-settled high blocks.
 	MaxToBlockHint uint64
+	// DeferRetiredTrim skips the second manifest publish after unlinking
+	// replaced event-log files and returns the unlinked paths in
+	// EventLogCompactionResult.UnlinkedPaths so the caller can piggyback their
+	// retired-list removal onto the next compaction publish.
+	DeferRetiredTrim bool
+	// PendingRetiredTrim carries previously unlinked event-log paths to prune
+	// from manifest.Retired inside this compaction's atomic manifest publish.
+	PendingRetiredTrim []string
 }
 
 func (c EventLogCompactionConfig) withDefaults() EventLogCompactionConfig {
@@ -93,6 +101,7 @@ type EventLogCompactionResult struct {
 	BytesSaved          int64        `json:"bytesSaved"`
 	DeletedFiles        int          `json:"deletedFiles"`
 	RetiredTrimmed      int          `json:"retiredTrimmed"`
+	UnlinkedPaths       []string     `json:"-"`
 	Generation          uint64       `json:"generation"`
 	Segments            []SegmentRef `json:"segments,omitempty"`
 }
@@ -207,7 +216,7 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 	}
 
 	publishRefs := []SegmentRef{v5Ref, idxRef}
-	published, err := publishEventLogCompactionManifest(dir, sel, publishRefs)
+	published, pendingTrimmed, err := publishEventLogCompactionManifestWithPendingTrim(dir, sel, publishRefs, cfg.PendingRetiredTrim)
 	if err != nil {
 		return EventLogCompactionResult{}, err
 	}
@@ -218,7 +227,9 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 		cfg.VerificationCache.pruneEventLogIndexRecords(sel.replacedIndexes)
 	}
 
-	var deletedFiles, retiredTrimmed int
+	var deletedFiles int
+	retiredTrimmed := pendingTrimmed
+	var unlinkedPaths []string
 	if !cfg.RetainObsoleteSegments {
 		deletedPaths, derr := deleteObsoleteEventLogCompactionFiles(dir, sel.sources, sel.replacedIndexes, publishRefs)
 		if derr != nil {
@@ -226,9 +237,17 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 		}
 		deletedFiles = len(deletedPaths)
 		if deletedFiles > 0 {
-			retiredTrimmed, err = trimUnlinkedEventLogRetiredManifest(dir, deletedPaths)
-			if err != nil {
-				return EventLogCompactionResult{}, err
+			if cfg.DeferRetiredTrim {
+				unlinkedPaths = make([]string, 0, len(deletedPaths))
+				for p := range deletedPaths {
+					unlinkedPaths = append(unlinkedPaths, p)
+				}
+			} else {
+				trimmedNow, err := trimUnlinkedEventLogRetiredManifest(dir, deletedPaths)
+				if err != nil {
+					return EventLogCompactionResult{}, err
+				}
+				retiredTrimmed += trimmedNow
 			}
 		}
 	}
@@ -249,6 +268,7 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 		BytesSaved:          saved,
 		DeletedFiles:        deletedFiles,
 		RetiredTrimmed:      retiredTrimmed,
+		UnlinkedPaths:       unlinkedPaths,
 		Generation:          published.Generation,
 		Segments:            publishRefs,
 	}
@@ -710,17 +730,22 @@ func eventLogIndexVersionFast(dir string, ref SegmentRef) (uint32, error) {
 }
 
 func publishEventLogCompactionManifest(dir string, sel eventLogCompactionSelection, publishRefs []SegmentRef) (*Manifest, error) {
+	m, _, err := publishEventLogCompactionManifestWithPendingTrim(dir, sel, publishRefs, nil)
+	return m, err
+}
+
+func publishEventLogCompactionManifestWithPendingTrim(dir string, sel eventLogCompactionSelection, publishRefs []SegmentRef, pendingRetiredTrim []string) (*Manifest, int, error) {
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
 
 	current, err := loadProductionManifestReadOnly(dir)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	currentEvents := eventLogRefsInRange(current, sel.fromBlock, sel.toBlock)
 	currentIndexes := eventLogIndexRefsInRange(current, sel.fromBlock, sel.toBlock)
 	if !reflect.DeepEqual(currentEvents, sel.sources) || !reflect.DeepEqual(currentIndexes, sel.replacedIndexes) {
-		return nil, fmt.Errorf("snapshots: event-log refs in [%d,%d] changed concurrently at manifest generation %d", sel.fromBlock, sel.toBlock, current.Generation)
+		return nil, 0, fmt.Errorf("snapshots: event-log refs in [%d,%d] changed concurrently at manifest generation %d", sel.fromBlock, sel.toBlock, current.Generation)
 	}
 
 	replacedSet := make(map[string]struct{}, len(sel.sources)+len(sel.replacedIndexes))
@@ -730,17 +755,46 @@ func publishEventLogCompactionManifest(dir string, sel eventLogCompactionSelecti
 	for _, ref := range sel.replacedIndexes {
 		replacedSet[ref.Path] = struct{}{}
 	}
+	var pendingTrimSet map[string]struct{}
+	if len(pendingRetiredTrim) > 0 {
+		pendingTrimSet = make(map[string]struct{}, len(pendingRetiredTrim))
+		for _, p := range pendingRetiredTrim {
+			if p != "" {
+				pendingTrimSet[p] = struct{}{}
+			}
+		}
+	}
 
 	segments := make([]SegmentRef, 0, len(current.Segments)+len(publishRefs))
-	retired := append([]SegmentRef(nil), current.Retired...)
+	activeSet := make(map[string]struct{}, len(current.Segments)+len(publishRefs))
+	var newlyRetired []SegmentRef
 	for _, ref := range current.Segments {
 		if _, remove := replacedSet[ref.Path]; remove {
-			retired = append(retired, ref)
+			newlyRetired = append(newlyRetired, ref)
 			continue
 		}
 		segments = append(segments, ref)
+		activeSet[ref.Path] = struct{}{}
 	}
-	segments = append(segments, publishRefs...)
+	for _, ref := range publishRefs {
+		segments = append(segments, ref)
+		activeSet[ref.Path] = struct{}{}
+	}
+
+	retired := make([]SegmentRef, 0, len(current.Retired)+len(newlyRetired))
+	pendingTrimmed := 0
+	for _, ref := range current.Retired {
+		if pendingTrimSet != nil {
+			if _, drop := pendingTrimSet[ref.Path]; drop {
+				if _, isActive := activeSet[ref.Path]; !isActive {
+					pendingTrimmed++
+					continue
+				}
+			}
+		}
+		retired = append(retired, ref)
+	}
+	retired = append(retired, newlyRetired...)
 
 	next := &Manifest{
 		Version:                  CurrentManifestVersion,
@@ -759,9 +813,9 @@ func publishEventLogCompactionManifest(dir string, sel eventLogCompactionSelecti
 		Retired:                  dedupeSegmentRefsInPlace(retired),
 	}
 	if err := publishManifestLocked(dir, next); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return next, nil
+	return next, pendingTrimmed, nil
 }
 
 func eventLogRefsInRange(manifest *Manifest, fromBlock, toBlock uint64) []SegmentRef {

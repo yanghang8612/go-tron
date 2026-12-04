@@ -287,6 +287,10 @@ func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, f
 			storScan = storage.newScanCursor(q.lookup, t.sortedByTx)
 		}
 		useMetadata := q.query.Domain == kvdomains.ContractMetadata && metadataRoutingKey(q.lookup)
+		var metaScan metadataShardScanCursor
+		if useMetadata && metadata != nil {
+			metaScan = metadata.newScanCursor(dir, t.sortedByTx)
+		}
 		for rel, s := range window {
 			if possible[rel] || !inside(rel) {
 				continue
@@ -322,7 +326,7 @@ func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, f
 				}
 			}
 			if useMetadata && s.paired {
-				f, covered, err := metadata.source(ctx, dir, h, s.id)
+				f, covered, err := metaScan.source(ctx, h, s.id)
 				if err == nil && covered && !f.mayContain(q.lookup) {
 					continue
 				}

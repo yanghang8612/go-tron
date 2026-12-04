@@ -168,7 +168,7 @@ func CompactHistoryDomainContext(ctx context.Context, dir string, dataset Segmen
 	outer.setPhase(historyCompactionOuterCandidates)
 	costCache := make(map[SegmentRef]historyCompactionInputCost)
 	var sharedCosts *historyCompactionCostCache
-	if cfg.BusyLeafOnly && !cfg.ReferenceContainer && dataset == SegmentDatasetStateDomainChange && cfg.inputCostCache != nil {
+	if !cfg.ReferenceContainer && dataset == SegmentDatasetStateDomainChange && cfg.inputCostCache != nil {
 		sharedCosts = cfg.inputCostCache
 		outer.observeCosts(sharedCosts)
 		if err := sharedCosts.bind(ctx, dir, manifest.HistoryStagingResetEpoch); err != nil {
@@ -400,6 +400,10 @@ func selectHistoryCompactionRunAtLeast(manifest *Manifest, cfg DomainCfg, minSte
 }
 
 func selectHistoryCompactionCandidatesRunAtLeast(candidates []historyCompactionCandidate, minSteps, maxSteps uint64) (historyCompactionSelection, bool) {
+	return selectHistoryCompactionCandidatesRunBounded(candidates, minSteps, maxSteps, 0)
+}
+
+func selectHistoryCompactionCandidatesRunBounded(candidates []historyCompactionCandidate, minSteps, maxSteps, maxSources uint64) (historyCompactionSelection, bool) {
 	if len(candidates) < 2 {
 		return historyCompactionSelection{}, false
 	}
@@ -423,11 +427,13 @@ func selectHistoryCompactionCandidatesRunAtLeast(candidates []historyCompactionC
 			runEnd++
 		}
 		run := candidates[runStart:runEnd]
-		if selection, ok := selectAlignedHistoryCompactionRunAtLeast(run, minSteps, maxSteps); ok {
+		if selection, ok := selectAlignedHistoryCompactionRunBounded(run, minSteps, maxSteps, maxSources); ok {
 			return selection, true
 		}
 		if selection, ok := selectIrregularHistoryCompactionRunAtLeast(run, minSteps, maxSteps); ok {
-			return selection, true
+			if maxSources == 0 || uint64(len(selection.candidates)) <= maxSources {
+				return selection, true
+			}
 		}
 		runStart = runEnd
 	}
@@ -508,6 +514,19 @@ func selectBudgetedCoarseHistoryCompactionRun(
 		minSteps = maxSteps
 	}
 	measure := func(sel historyCompactionSelection) (historyCompactionSelection, bool, error) {
+		if cfg.MaxSources > 0 && uint64(len(sel.candidates)) > cfg.MaxSources {
+			return historyCompactionSelection{}, false, nil
+		}
+		if cfg.MaxInputBytes > 0 {
+			var manifestBytes uint64
+			for _, c := range sel.candidates {
+				b := candidateManifestBytes(c)
+				if b > cfg.MaxInputBytes-manifestBytes {
+					return historyCompactionSelection{}, false, nil
+				}
+				manifestBytes += b
+			}
+		}
 		var totalBytes, totalLogical, totalRecords uint64
 		for _, c := range sel.candidates {
 			if err := contextError(ctx); err != nil {
@@ -523,9 +542,9 @@ func selectBudgetedCoarseHistoryCompactionRun(
 			totalBytes += cost.bytes
 			totalLogical += cost.logicalBytes
 			totalRecords += cost.records
-		}
-		if !historyCompactionWithinBudget(cfg, totalBytes, totalLogical, totalRecords, uint64(len(sel.candidates))) {
-			return historyCompactionSelection{}, false, nil
+			if !historyCompactionWithinBudget(cfg, totalBytes, totalLogical, totalRecords, uint64(len(sel.candidates))) {
+				return historyCompactionSelection{}, false, nil
+			}
 		}
 		sel.inputBytes = totalBytes
 		sel.inputLogicalBytes = totalLogical
@@ -533,12 +552,13 @@ func selectBudgetedCoarseHistoryCompactionRun(
 		return sel, true, nil
 	}
 
-	// Try aligned/irregular selection first; if the earliest selected run exceeds
-	// the Stage-2 safety budget (e.g. two already-large segments), treat those
-	// oversized boundaries as frozen and advance past them instead of rewriting a
-	// multi-GB segment just to absorb tiny trailing leaves.
+	// Try aligned/irregular selection first (bounded by cfg.MaxSources so
+	// step=1 catalogs pick a clean power-of-two run immediately instead of
+	// probing oversized spans across the entire manifest). If the selected run
+	// exceeds byte/record caps, bisect its power-of-two step cap before treating
+	// an oversized boundary as frozen and advancing past it.
 	for offset := 0; offset < len(candidates)-1; {
-		primary, ok := selectHistoryCompactionCandidatesRunAtLeast(candidates[offset:], minSteps, maxSteps)
+		primary, ok := selectHistoryCompactionCandidatesRunBounded(candidates[offset:], minSteps, maxSteps, cfg.MaxSources)
 		if !ok {
 			break
 		}
@@ -546,6 +566,22 @@ func selectBudgetedCoarseHistoryCompactionRun(
 			return historyCompactionSelection{}, false, err
 		} else if fits {
 			return measured, true, nil
+		}
+		if len(primary.candidates) > 2 && primary.aggregationSteps > minSteps {
+			for subMax := primary.aggregationSteps / 2; subMax >= minSteps; subMax /= 2 {
+				sub, subOK := selectHistoryCompactionCandidatesRunBounded(primary.candidates, minSteps, subMax, cfg.MaxSources)
+				if !subOK {
+					break
+				}
+				if measured, fits, err := measure(sub); err != nil {
+					return historyCompactionSelection{}, false, err
+				} else if fits {
+					return measured, true, nil
+				}
+				if subMax == minSteps {
+					break
+				}
+			}
 		}
 		// Locate primary's span in candidates[offset:] and advance past it so
 		// later smaller runs can still compact cleanly under Erigon alignment.
@@ -641,6 +677,10 @@ func selectAlignedHistoryCompactionRun(candidates []historyCompactionCandidate, 
 }
 
 func selectAlignedHistoryCompactionRunAtLeast(candidates []historyCompactionCandidate, minSteps, maxSteps uint64) (historyCompactionSelection, bool) {
+	return selectAlignedHistoryCompactionRunBounded(candidates, minSteps, maxSteps, 0)
+}
+
+func selectAlignedHistoryCompactionRunBounded(candidates []historyCompactionCandidate, minSteps, maxSteps, maxSources uint64) (historyCompactionSelection, bool) {
 	if len(candidates) < 2 || maxSteps == 0 {
 		return historyCompactionSelection{}, false
 	}
@@ -658,21 +698,28 @@ func selectAlignedHistoryCompactionRunAtLeast(candidates []historyCompactionCand
 		if span > maxSteps {
 			span = maxSteps
 		}
-		if span < minSteps {
-			boundary[logicalEnd] = i + 1
-			continue
-		}
-		logicalStart := logicalEnd - span
-		start, aligned := boundary[logicalStart]
-		if aligned && i+1-start >= 2 {
-			// Match Erigon's earliest-first rule while allowing a later endpoint
-			// with the same start to widen and absorb an inner candidate.
-			if bestStart < 0 || logicalStart <= bestLogicalStart {
-				bestStart, bestEnd = start, i+1
-				bestLogicalStart, bestSteps = logicalStart, span
+		for span >= minSteps {
+			logicalStart := logicalEnd - span
+			if start, aligned := boundary[logicalStart]; aligned && i+1-start >= 2 {
+				if maxSources == 0 || uint64(i+1-start) <= maxSources {
+					// Match Erigon's earliest-first rule while allowing a later endpoint
+					// with the same start to widen and absorb an inner candidate.
+					if bestStart < 0 || logicalStart <= bestLogicalStart {
+						bestStart, bestEnd = start, i+1
+						bestLogicalStart, bestSteps = logicalStart, span
+					}
+					break
+				}
 			}
+			if maxSources == 0 {
+				break
+			}
+			span >>= 1
 		}
 		boundary[logicalEnd] = i + 1
+		if bestStart == 0 && (logicalEnd >= maxSteps || (maxSources > 0 && uint64(i+1) >= maxSources)) {
+			break
+		}
 	}
 	if bestStart < 0 {
 		return historyCompactionSelection{}, false
