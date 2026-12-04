@@ -220,12 +220,13 @@ func accountDeltaFooterVersion(header []byte) bool {
 	return len(header) >= 12 && binary.BigEndian.Uint32(header[8:12]) == compressedBlockAccountDeltaVersion
 }
 
-// Preserve the existing decoded-byte allowance when an experimental page is
-// larger than 128 KiB. One complete independent page is always permitted;
-// increasing page size must not silently multiply every open reader's cache.
-func accountDeltaDecodedCacheLimit(header []byte, layout compressedBlockFooterLayout, requested int) int {
-	if !accountDeltaFooterVersion(header) {
-		return requested
+// compressedBlockFooterDecodedCacheLimit preserves the existing decoded-byte
+// allowance (requested * 128 KiB) across all footer container formats (V2, V4,
+// V5) whenever physical pages exceed 128 KiB. One complete independent page is
+// always permitted; larger cold-era pages never silently multiply reader RAM.
+func compressedBlockFooterDecodedCacheLimit(layout compressedBlockFooterLayout, requested int) int {
+	if requested <= 1 {
+		return max(1, requested)
 	}
 	var largest uint64
 	for i := range layout.table {
@@ -235,9 +236,16 @@ func accountDeltaDecodedCacheLimit(header []byte, layout compressedBlockFooterLa
 		}
 		largest = max(largest, n)
 	}
-	if largest == 0 {
+	if largest <= historyCompressChunkSize {
 		return requested
 	}
 	budget := uint64(requested) * historyCompressChunkSize
 	return min(requested, max(1, int(budget/largest)))
+}
+
+func accountDeltaDecodedCacheLimit(header []byte, layout compressedBlockFooterLayout, requested int) int {
+	if !accountDeltaFooterVersion(header) {
+		return requested
+	}
+	return compressedBlockFooterDecodedCacheLimit(layout, requested)
 }

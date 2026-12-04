@@ -54,11 +54,15 @@ func newHistoryCompressedStream(ctx context.Context, dir string, prefixSize, wor
 
 // Selection is per artifact. Never mutate the process environment while a
 // concurrent builder/merge may be choosing its own format.
+const historyCompressionRecordColumnsCold = "5-cold"
+
 func newHistoryCompressedStreamFormat(ctx context.Context, dir string, chunkSize, workers int, format string) (historyCompressedStream, error) {
 	prefixSize := min(historyHeaderPrefixBytes, chunkSize)
 	switch format {
 	case "5":
 		return newRecordColumnStreamWriterWorkers(dir, prefixSize, workers)
+	case historyCompressionRecordColumnsCold:
+		return newRecordColumnColdStreamWriterWorkers(dir, prefixSize, workers)
 	case "4":
 		return newAccountDeltaStreamWriter(dir, accountDeltaPageMax, prefixSize, 4)
 	case "3":
@@ -634,6 +638,14 @@ func (w *cdcStreamWriter) Reset() error {
 // Other inputs keep the automatic policy's ordinary codec: dictionary-only
 // collection is not evidence of value repetition and adds no value scan.
 func historyMergeCompressionFormat(dir string, sources []stateDomainChangeBinaryCompactionSource) (string, error) {
+	return historyMergeCompressionFormatForSteps(dir, sources, 0)
+}
+
+// historyMergeCompressionFormatForSteps preserves CDC when any verified input
+// uses CDC, keeps explicit operator format overrides unchanged, and tiers
+// automatic Format 5 coarse Stage-2 merges (steps >= 16) onto 1 MiB HRC2 +
+// SpeedBetterCompression while keeping recent/small merges at 128 KiB.
+func historyMergeCompressionFormatForSteps(dir string, sources []stateDomainChangeBinaryCompactionSource, steps uint64) (string, error) {
 	format := os.Getenv("GTRON_HISTORY_COMPRESSION_FORMAT")
 	ordinary, automatic := historyAutomaticOrdinaryFormat(format)
 	if !automatic {
@@ -656,6 +668,9 @@ func historyMergeCompressionFormat(dir string, sources []stateDomainChangeBinary
 		if string(header[:8]) == compressedBlockMagic && binary.BigEndian.Uint32(header[8:12]) == compressedBlockCDCVersion {
 			return "3", nil
 		}
+	}
+	if ordinary == "5" && steps >= historyRecordColumnColdMinSteps {
+		return historyCompressionRecordColumnsCold, nil
 	}
 	return ordinary, nil
 }

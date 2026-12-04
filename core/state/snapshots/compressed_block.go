@@ -594,7 +594,7 @@ func openCompressedBlockFileWithCacheLimitContext(ctx context.Context, f compres
 		}
 		return &compressedBlockReader{accountDelta: accountDeltaFooterVersion(hdr), recordColumns: recordColumnFooterVersion(hdr), f: f, dec: dec, blockSize: layout.blockSize,
 			recCount: layout.recCount, uncSize: layout.uncSize, dataOff: compressedBlockHeaderSize,
-			fileSize: fileSize, table: layout.table, cacheLimit: accountDeltaDecodedCacheLimit(hdr, layout, cacheLimit)}, nil
+			fileSize: fileSize, table: layout.table, cacheLimit: compressedBlockFooterDecodedCacheLimit(layout, cacheLimit)}, nil
 	}
 	if ver := binary.BigEndian.Uint32(hdr[8:12]); ver != compressedBlockVersion {
 		_ = f.Close()
@@ -1232,6 +1232,10 @@ func newOrderedRecordColumnPipeline(out *compressedBlockWriter, workers int) *or
 	return newOrderedCompressionPipelineMode(out, historyRecordColumnPageMax, workers, true)
 }
 
+func newOrderedRecordColumnPipelineChunk(out *compressedBlockWriter, chunkSize, workers int) *orderedCompressionPipeline {
+	return newOrderedCompressionPipelineMode(out, chunkSize, workers, true)
+}
+
 func newOrderedCompressionPipelineMode(out *compressedBlockWriter, chunkSize, workers int, columns bool) *orderedCompressionPipeline {
 	inFlight := workers * 2
 	p := &orderedCompressionPipeline{
@@ -1376,7 +1380,7 @@ func (p *orderedCompressionPipeline) Submit(data []byte) error {
 }
 
 func (p *orderedCompressionPipeline) SubmitRecords(data []byte, starts []uint32) error {
-	if p.annotations == nil || len(data) == 0 || len(data) > historyRecordColumnPageMax || len(starts) > len(data)/21 {
+	if p.annotations == nil || len(data) == 0 || len(data) > p.chunkSize || len(data) > historyRecordColumnReaderPageMax || len(starts) > len(data)/21 {
 		return errHistoryRecordColumns
 	}
 	if err := p.Err(); err != nil {
@@ -1458,6 +1462,7 @@ type compressedBlockStreamWriter struct {
 	chunkSize     int
 	prefixSize    int
 	workers       int
+	enc           *zstd.Encoder
 	body          *compressedBlockWriter
 	first         []byte
 	chunk         []byte
@@ -1577,7 +1582,7 @@ func (w *compressedBlockStreamWriter) flushChunk(final bool) error {
 		// solely by this writer and already includes the current page.
 		starts := w.recordHeadersForPage(w.logical-uint64(len(w.chunk)), len(w.chunk))
 		if w.parallel == nil && w.workers > 1 && w.logical >= minParallelHistoryCompressionBytes {
-			w.parallel = newOrderedRecordColumnPipeline(w.body, w.workers)
+			w.parallel = newOrderedRecordColumnPipelineChunk(w.body, w.chunkSize, w.workers)
 			w.recordHeaders.encoder = recordColumnPageEncoder{}
 		}
 		if w.parallel == nil {
@@ -1709,6 +1714,9 @@ func (w *compressedBlockStreamWriter) Reset() error {
 	if err != nil {
 		w.closed = true
 		return err
+	}
+	if w.enc != nil {
+		body.enc = w.enc
 	}
 	body.encoded = acquireStateDomainChangeHistoryEncodedChunk(body.enc, w.chunkSize)
 	w.body = body

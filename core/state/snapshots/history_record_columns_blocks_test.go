@@ -223,7 +223,7 @@ func TestRecordColumnDecoderPhysicalGuards(t *testing.T) {
 			t.Fatal("mode")
 		}
 	}
-	if e = validateRecordColumnBlocks([]cbBlock{{uncompressedStart: 0, compressedLen: 2}}, historyRecordColumnPageMax+1); e == nil {
+	if e = validateRecordColumnBlocks([]cbBlock{{uncompressedStart: 0, compressedLen: 2}}, historyRecordColumnReaderPageMax+1); e == nil {
 		t.Fatal("large physical page")
 	}
 }
@@ -489,10 +489,10 @@ func FuzzRecordColumnStoredPage(f *testing.F) {
 			return
 		}
 		out, scratch, e := decodeRecordColumnStoredPage(p, uint64(n), nil, nil)
-		if cap(scratch) > historyRecordColumnPageMax+historyRecordColumnHeader {
+		if cap(scratch) > historyRecordColumnReaderPageMax+historyRecordColumnHeader {
 			t.Fatal("scratch exceeded bound")
 		}
-		if e == nil && (len(out) != int(n) || len(out) > historyRecordColumnPageMax) {
+		if e == nil && (len(out) != int(n) || len(out) > historyRecordColumnReaderPageMax) {
 			t.Fatal("invalid success")
 		}
 	})

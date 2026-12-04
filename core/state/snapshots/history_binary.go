@@ -983,7 +983,7 @@ func writeCompactedStateDomainChangeBinaryFiles(ctx context.Context, dir string,
 	if err := v6Build.FinishDictionaryContext(ctx); err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
-	format, err := historyMergeCompressionFormat(dir, sources)
+	format, err := historyMergeCompressionFormatForSteps(dir, sources, selection.aggregationSteps)
 	if err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
