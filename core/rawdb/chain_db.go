@@ -205,6 +205,17 @@ type CoveredEventLogReader interface {
 	IterateCoveredEventLogs(fromBlock, toBlock uint64, filter EventLogFilter, fn func(EventLog) (bool, error)) (bool, error)
 }
 
+// CanonicalEventLogReader is an optional extension for cold event-log readers
+// that authenticate every intersecting immutable segment against the local
+// canonical solidified/Finish chain before streaming rows. When the reader
+// reports segmentAuthenticated=true, IterateAuthenticatedEventLogs can skip
+// per-block ancient body decompression while preserving row invariant, filter,
+// and monotonic position checks.
+type CanonicalEventLogReader interface {
+	CoveredEventLogReader
+	IterateAuthenticatedCoveredEventLogs(fromBlock, toBlock uint64, filter EventLogFilter, fn func(row EventLog, segmentAuthenticated bool) (bool, error)) (bool, error)
+}
+
 var _ EventLogReader = (*ChainDB)(nil)
 var _ FilteredEventLogCoverageReader = (*ChainDB)(nil)
 var _ CoveredEventLogReader = (*ChainDB)(nil)
@@ -435,35 +446,44 @@ func (db *ChainDB) IterateCoveredEventLogs(fromBlock, toBlock uint64, filter Eve
 
 // IterateAuthenticatedEventLogs streams event logs from a cold CoveredEventLogReader
 // while verifying structural row invariants, monotonic position, filter match,
-// and canonical block hash (via ReadBlockHashByNumberStrict cached per BlockNum)
-// without re-reading full blocks or TransactionInfo slices for every matched row.
-// When the attached reader is not a CoveredEventLogReader it falls back to
-// IterateCoveredEventLogs.
+// and canonical chain identity without re-reading full blocks or TransactionInfo
+// slices for every matched row. When the attached reader implements
+// CanonicalEventLogReader and confirms active segment-level canonical
+// authentication for the query's manifest snapshot, per-block ancient body reads
+// are skipped; otherwise each distinct block hash is checked against
+// ReadBlockHashByNumberStrict.
 func (db *ChainDB) IterateAuthenticatedEventLogs(fromBlock, toBlock uint64, filter EventLogFilter, fn func(EventLog) (bool, error)) (bool, error) {
 	if db == nil || db.eventLog == nil {
 		return false, nil
 	}
+	if reader, ok := db.eventLog.(CanonicalEventLogReader); ok {
+		validate := db.authenticatedEventLogRowValidator(fromBlock, toBlock, filter, fn)
+		return reader.IterateAuthenticatedCoveredEventLogs(fromBlock, toBlock, filter, validate)
+	}
 	if reader, ok := db.eventLog.(CoveredEventLogReader); ok {
-		return reader.IterateCoveredEventLogs(fromBlock, toBlock, filter, db.authenticatedEventLogValidator(fromBlock, toBlock, filter, fn))
+		validate := db.authenticatedEventLogRowValidator(fromBlock, toBlock, filter, fn)
+		return reader.IterateCoveredEventLogs(fromBlock, toBlock, filter, func(row EventLog) (bool, error) {
+			return validate(row, false)
+		})
 	}
 	return db.IterateCoveredEventLogs(fromBlock, toBlock, filter, fn)
 }
 
-func (db *ChainDB) authenticatedEventLogValidator(fromBlock, toBlock uint64, filter EventLogFilter, fn func(EventLog) (bool, error)) func(EventLog) (bool, error) {
+func (db *ChainDB) authenticatedEventLogRowValidator(fromBlock, toBlock uint64, filter EventLogFilter, fn func(EventLog) (bool, error)) func(EventLog, bool) (bool, error) {
 	var (
 		last            EventLog
 		hasLast         bool
 		canonicalHashes = make(map[uint64]common.Hash)
 		canonicalExists = make(map[uint64]bool)
 	)
-	return func(row EventLog) (bool, error) {
+	return func(row EventLog, segmentAuthenticated bool) (bool, error) {
 		if err := validateCoveredEventLogRow(fromBlock, toBlock, row); err != nil {
 			return false, err
 		}
 		if !coveredEventLogRowMatchesFilter(row, filter) {
 			return true, nil
 		}
-		if db != nil {
+		if db != nil && !segmentAuthenticated {
 			canonicalHash, cached := canonicalHashes[row.BlockNum]
 			exists := canonicalExists[row.BlockNum]
 			if !cached {

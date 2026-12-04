@@ -167,7 +167,10 @@ func ReadBlockNumber(db *ChainDB, hash common.Hash) *uint64 {
 }
 
 // ReadBlockNumberStrict retrieves the block number for a block hash and
-// surfaces malformed hot rows or cold sidecar lookup errors.
+// surfaces malformed hot rows, cold sidecar lookup errors, or corrupt ancient
+// block payloads. For frozen canonical TRON blocks whose `bh-<hash>` row has
+// been pruned, TRON's BlockID encodes the canonical height in hash[0:8], which
+// is verified against the frozen block body in ancient storage.
 func ReadBlockNumberStrict(db *ChainDB, hash common.Hash) (uint64, bool, error) {
 	if db == nil {
 		return 0, false, fmt.Errorf("rawdb: nil database during read block number")
@@ -194,7 +197,43 @@ func ReadBlockNumberStrict(db *ChainDB, hash common.Hash) (uint64, bool, error) 
 		}
 		return num, true, nil
 	}
+	if db.AncientReader != nil {
+		candidate := binary.BigEndian.Uint64(hash[:8])
+		has, err := db.HasAncient(ancientBlocks, candidate)
+		if err != nil {
+			if !errors.Is(err, ErrNotInAncient) {
+				return 0, false, err
+			}
+		} else if has {
+			canonicalHash, ok, err := readAncientBlockHashStrict(db, candidate)
+			if err != nil {
+				return 0, false, err
+			}
+			if ok && canonicalHash == hash {
+				return candidate, true, nil
+			}
+		}
+	}
 	return 0, false, nil
+}
+
+func readAncientBlockHashStrict(db *ChainDB, number uint64) (common.Hash, bool, error) {
+	data, ok, err := readAncientStrict(db, ancientBlocks, number)
+	if err != nil || !ok {
+		return common.Hash{}, ok, err
+	}
+	hash, scanErr := types.BlockHashFromRaw(data)
+	if scanErr == nil && binary.BigEndian.Uint64(hash[:8]) == number {
+		return hash, true, nil
+	}
+	id, err := types.BlockIDFromRaw(data)
+	if err != nil {
+		return common.Hash{}, true, fmt.Errorf("rawdb: ancient block %d decode during read block number: %w", number, err)
+	}
+	if id.Num != number {
+		return common.Hash{}, true, fmt.Errorf("rawdb: ancient block row %d contains block number %d", number, id.Num)
+	}
+	return id.Hash, true, nil
 }
 
 // ReadBlockHash returns the canonical BlockID at number without fully decoding

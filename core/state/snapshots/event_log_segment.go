@@ -1124,7 +1124,15 @@ func (m *Manager) IterateEventLogs(fromBlock, toBlock uint64, filter EventLogFil
 	return m.iterateEventLogRefs(refs, fromBlock, toBlock, filter, true, fn)
 }
 
+var _ rawdb.CanonicalEventLogReader = (*Manager)(nil)
+
 func (m *Manager) IterateCoveredEventLogs(fromBlock, toBlock uint64, filter EventLogFilter, fn func(EventLog) (bool, error)) (bool, error) {
+	return m.IterateAuthenticatedCoveredEventLogs(fromBlock, toBlock, filter, func(row EventLog, _ bool) (bool, error) {
+		return fn(row)
+	})
+}
+
+func (m *Manager) IterateAuthenticatedCoveredEventLogs(fromBlock, toBlock uint64, filter EventLogFilter, fn func(EventLog, bool) (bool, error)) (bool, error) {
 	if m == nil {
 		return false, nil
 	}
@@ -1135,9 +1143,11 @@ func (m *Manager) IterateCoveredEventLogs(fromBlock, toBlock uint64, filter Even
 	if err != nil || manifest == nil {
 		return false, err
 	}
-	if canonical, err := m.eventSourcesCanonical(manifest, fromBlock, toBlock); err != nil {
+	canonical, verifiedByPolicy, err := m.eventSourcesCanonicalWithStatus(manifest, fromBlock, toBlock)
+	if err != nil {
 		return false, err
-	} else if !canonical {
+	}
+	if !canonical {
 		return false, nil
 	}
 	refs, covered, forceFullScan, err := m.coveredEventLogRefsForQuery(manifest, fromBlock, toBlock, filter)
@@ -1147,7 +1157,9 @@ func (m *Manager) IterateCoveredEventLogs(fromBlock, toBlock uint64, filter Even
 	if len(refs) == 0 {
 		return true, nil
 	}
-	if err := m.iterateEventLogRefs(refs, fromBlock, toBlock, filter, !forceFullScan, fn); err != nil {
+	if err := m.iterateEventLogRefs(refs, fromBlock, toBlock, filter, !forceFullScan, func(row EventLog) (bool, error) {
+		return fn(row, verifiedByPolicy)
+	}); err != nil {
 		return true, err
 	}
 	return true, nil

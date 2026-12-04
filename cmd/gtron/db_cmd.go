@@ -1815,6 +1815,7 @@ func dbStageStatusRequiresCanonicalVerification(stage rawdb.StageID) bool {
 		rawdb.StageSyncFinish,
 		rawdb.StageChainFreezer,
 		rawdb.StageChainFreezerStateRootPrune,
+		rawdb.StageChainFreezerBlockHashPrune,
 		rawdb.StageSnapshotBuild,
 		rawdb.StageSnapshotLatestBuild,
 		rawdb.StageSnapshotEventLogBuild,
@@ -1990,7 +1991,7 @@ func dbStageStatusGroup(stage rawdb.StageID) string {
 		return "snapshot"
 	case rawdb.StageSnapshotHotPrune, rawdb.StageSnapshotPrune, rawdb.StageSnapshotChainLookupPrune, rawdb.StageSnapshotSectionBloomPrune, rawdb.StageSnapshotBalanceTracePrune, rawdb.StageSnapshotChainFreezerTailPrune:
 		return "prune"
-	case rawdb.StageChainFreezer, rawdb.StageChainFreezerStateRootPrune, rawdb.StageFreezerTxIndexPrune:
+	case rawdb.StageChainFreezer, rawdb.StageChainFreezerStateRootPrune, rawdb.StageChainFreezerBlockHashPrune, rawdb.StageFreezerTxIndexPrune:
 		return "freezer"
 	default:
 		return "unknown"

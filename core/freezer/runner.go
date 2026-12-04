@@ -80,6 +80,7 @@ const (
 	defaultInterval                     = 30 * time.Second
 	defaultMarginBlocks                 = uint64(128)
 	defaultBatchBlocks                  = uint64(30_000)
+	frozenBlockHashPruneChunkBlocks     = uint64(1_000_000)
 	defaultV2FrameBlocks                = uint32(64)
 	defaultV2SegmentBlocks              = uint64(65_536)
 	defaultV2CatchupTimeBudget          = 45 * time.Second
@@ -2168,6 +2169,9 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 		if err := r.pruneFrozenStateRoots(freezeFromN - 1); err != nil {
 			return 0, err
 		}
+		if err := r.pruneFrozenBlockHashes(freezeFromN - 1); err != nil {
+			return 0, err
+		}
 	}
 	directAppender, directLayout := r.freezer.(V2DirectAppender)
 	directLayout = directLayout && directAppender.CanAppendV2Direct(freezeFromN)
@@ -2421,6 +2425,9 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 		if err := r.fastForwardDirectStateRootPruneStage(freezeFromN, frozenHi); err != nil {
 			return 0, err
 		}
+		if err := r.fastForwardDirectBlockHashPruneStage(freezeFromN, frozenHi, blockHashes); err != nil {
+			return 0, err
+		}
 	}
 	deferDirectTransactionIndexIfSyncActive()
 	if directV2 && buildDirectTransactionIndex {
@@ -2463,6 +2470,9 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 	directLease.phase("compact")
 	r.compactFrozenHotRanges(freezeFromN, frozenHi, "freeze")
 	if err := r.pruneFrozenStateRoots(frozenHi); err != nil {
+		return 0, err
+	}
+	if err := r.pruneFrozenBlockHashes(frozenHi); err != nil {
 		return 0, err
 	}
 	if err := r.checkStopping(); err != nil {
@@ -2711,6 +2721,125 @@ func (r *Runner) fastForwardDirectStateRootPruneStage(start, end uint64) error {
 	}
 	_, err = r.writeChainFreezerStateRootPruneStage(end)
 	return err
+}
+
+func (r *Runner) fastForwardDirectBlockHashPruneStage(start, end uint64, blockHashes []tcommon.Hash) error {
+	if r == nil || r.chain == nil || r.chain.DB() == nil || end < start {
+		return nil
+	}
+	if len(blockHashes) == 0 || uint64(len(blockHashes)-1) != end-start {
+		return nil
+	}
+	for i, hash := range blockHashes {
+		if binary.BigEndian.Uint64(hash[:8]) != start+uint64(i) {
+			return nil
+		}
+	}
+	current, ok, err := rawdb.ReadStageProgressRow(r.chain.DB(), rawdb.StageChainFreezerBlockHashPrune)
+	if err != nil {
+		return err
+	}
+	contiguous := !ok && start == 0
+	if ok && current.HasBlockHash && current.BlockNum < ^uint64(0) && current.BlockNum+1 == start {
+		contiguous = true
+	}
+	if !contiguous {
+		return nil
+	}
+	_, err = r.writeChainFreezerBlockHashPruneStage(end)
+	return err
+}
+
+func (r *Runner) writeChainFreezerBlockHashPruneStage(blockNum uint64) (bool, error) {
+	return r.writeHashBoundStage(rawdb.StageChainFreezerBlockHashPrune, blockNum)
+}
+
+// pruneFrozenBlockHashes incrementally removes legacy hot bh-<hash> lookup
+// rows covered by the local ancient bodies table. Because TRON BlockIDs carry
+// their big-endian height in hash[0:8], deleting a contiguous frozen block
+// range needs no ancient body reads and issues a single Pebble range tombstone.
+func (r *Runner) pruneFrozenBlockHashes(upTo uint64) error {
+	if r == nil || r.chain == nil || r.chain.DB() == nil || r.freezer == nil {
+		return nil
+	}
+	current, hasCurrent, err := rawdb.ReadStageProgressRow(r.chain.DB(), rawdb.StageChainFreezerBlockHashPrune)
+	if err != nil {
+		return err
+	}
+	start := uint64(0)
+	if hasCurrent {
+		if current.BlockNum > upTo {
+			return fmt.Errorf("freezer: %s stage %d is ahead of local ancient head %d", rawdb.StageChainFreezerBlockHashPrune, current.BlockNum, upTo)
+		}
+		if current.HasBlockHash {
+			canonicalHash, ok, err := r.chain.ReadBlockHashByNumberStrict(current.BlockNum)
+			if err != nil {
+				return fmt.Errorf("freezer: read canonical hash for %s stage %d: %w", rawdb.StageChainFreezerBlockHashPrune, current.BlockNum, err)
+			}
+			if !ok || canonicalHash == (tcommon.Hash{}) {
+				return fmt.Errorf("freezer: cannot resolve block hash for %s stage %d", rawdb.StageChainFreezerBlockHashPrune, current.BlockNum)
+			}
+			if current.BlockHash != canonicalHash {
+				return fmt.Errorf("freezer: %s stage %d hash %x does not match canonical hash %x", rawdb.StageChainFreezerBlockHashPrune, current.BlockNum, current.BlockHash, canonicalHash)
+			}
+			if current.BlockNum == upTo {
+				return nil
+			}
+			start = current.BlockNum + 1
+		} else {
+			start = current.BlockNum
+		}
+	}
+	if start > upTo {
+		return nil
+	}
+	limit := frozenBlockHashPruneChunkBlocks
+	if r.cfg.BatchBlocks > 0 && r.cfg.BatchBlocks < defaultBatchBlocks {
+		limit = r.cfg.BatchBlocks
+	}
+	end := upTo
+	if end-start+1 > limit {
+		end = start + limit - 1
+	}
+	if err := r.checkStopping(); err != nil {
+		return err
+	}
+	hasStart, err := r.freezer.HasAncient(rawdb.AncientBlocksTable, start)
+	if err != nil {
+		return fmt.Errorf("freezer: check ancient block %d for bh- prune: %w", start, err)
+	}
+	if !hasStart {
+		// Local ancient tail has been pruned past start; do not remove hot
+		// bh-* rows that local ancient cannot serve.
+		return nil
+	}
+	hasEnd, err := r.freezer.HasAncient(rawdb.AncientBlocksTable, end)
+	if err != nil {
+		return fmt.Errorf("freezer: check ancient block %d for bh- prune: %w", end, err)
+	}
+	if !hasEnd {
+		return fmt.Errorf("freezer: ancient block %d is missing below ChainFreezer stage", end)
+	}
+	deleted, usedRange, err := rawdb.DeleteFrozenBlockHashesInRange(r.chain.DB(), start, end)
+	if err != nil {
+		return fmt.Errorf("freezer: delete frozen block hashes [%d,%d]: %w", start, end, err)
+	}
+	if _, err := r.writeChainFreezerBlockHashPruneStage(end); err != nil {
+		return err
+	}
+	if deleted > 0 {
+		log.Info("Pruned frozen hot block hash index",
+			"from", start, "to", end, "deleted", deleted, "rangeDelete", usedRange)
+		syncActive := r.cfg.SyncActive != nil && r.cfg.SyncActive()
+		if !syncActive && r.checkStopping() == nil {
+			startKey, limitKey := rawdb.BlockHashRangeBounds(start, end)
+			if err := r.chain.DB().Compact(startKey, limitKey); err != nil {
+				log.Warn("Hot bh-* range compact failed",
+					"from", start, "to", end, "err", err)
+			}
+		}
+	}
+	return nil
 }
 
 func (r *Runner) verifiedFinishStageBlock() (uint64, bool, error) {

@@ -16,9 +16,11 @@
 package rawdb
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
@@ -372,12 +374,12 @@ func deleteFrozenBlockRanges(db ethdb.KeyValueRangeDeleter, lo, hi uint64) error
 }
 
 // DeleteFrozenBlockRangeWithStateRoots removes frozen number-keyed block rows
-// plus their hash-keyed state-root rows. The caller must provide exactly the
-// canonical block hashes for [lo, hi], after the same roots are durable in the
-// ancient state_roots table. Keeping every delete in one batch prevents a
-// crash from leaving the b-/tib- cleanup ahead of the root cleanup or vice
-// versa; both outcomes are readable, but one atomic transition avoids a
-// permanent hot-root leak after normal freezer operation.
+// plus their hash-keyed state-root rows and self-identifying `bh-<hash>` rows.
+// The caller must provide exactly the canonical block hashes for [lo, hi],
+// after the same blocks and roots are durable in ancient storage. A `bh-<hash>`
+// row is deleted only when hash[0:8] encodes its block number (true for every
+// canonical TRON BlockID), preserving ReadBlockNumberStrict's ancient fallback
+// while keeping any non-standard synthetic test hashes intact.
 func DeleteFrozenBlockRangeWithStateRoots(db ethdb.KeyValueStore, lo, hi uint64, blockHashes []common.Hash) error {
 	if db == nil {
 		return errors.New("rawdb: nil database while deleting frozen block range")
@@ -394,9 +396,14 @@ func DeleteFrozenBlockRangeWithStateRoots(db ethdb.KeyValueStore, lo, hi uint64,
 		if err := deleteFrozenBlockRows(batch, lo, hi); err != nil {
 			return err
 		}
-		for _, hash := range blockHashes {
+		for i, hash := range blockHashes {
 			if err := batch.Delete(blockStateRootKey(hash.Bytes())); err != nil {
 				return err
+			}
+			if binary.BigEndian.Uint64(hash[:8]) == lo+uint64(i) {
+				if err := batch.Delete(blockHashKey(hash.Bytes())); err != nil {
+					return err
+				}
 			}
 		}
 		return batch.Write()
@@ -404,12 +411,146 @@ func DeleteFrozenBlockRangeWithStateRoots(db ethdb.KeyValueStore, lo, hi uint64,
 	if err := DeleteFrozenBlockRange(db, lo, hi); err != nil {
 		return err
 	}
-	for _, hash := range blockHashes {
+	for i, hash := range blockHashes {
 		if err := db.Delete(blockStateRootKey(hash.Bytes())); err != nil {
 			return err
 		}
+		if binary.BigEndian.Uint64(hash[:8]) == lo+uint64(i) {
+			if err := db.Delete(blockHashKey(hash.Bytes())); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
+}
+
+// BlockHashRangeBounds returns the half-open `bh-` key range covering all TRON
+// BlockIDs whose big-endian height prefix lies in [lo, hi].
+func BlockHashRangeBounds(lo, hi uint64) (start, limit []byte) {
+	var loBuf [8]byte
+	binary.BigEndian.PutUint64(loBuf[:], lo)
+	start = append(append([]byte(nil), blockHashPrefix...), loBuf[:]...)
+	if hi == math.MaxUint64 {
+		limit = append([]byte(nil), blockHashPrefix...)
+		limit[len(limit)-1]++
+		return start, limit
+	}
+	var hiBuf [8]byte
+	binary.BigEndian.PutUint64(hiBuf[:], hi+1)
+	limit = append(append([]byte(nil), blockHashPrefix...), hiBuf[:]...)
+	return start, limit
+}
+
+// DeleteFrozenBlockHashesInRange removes legacy hot `bh-<hash>` rows for
+// frozen heights in [lo, hi] whose key height prefix matches their stored
+// 8-byte block number. When every key in [start, limit) satisfies that
+// invariant and db supports DeleteRange, a single range tombstone deletes the
+// entire slice without reading ancient block bodies. Any non-standard synthetic
+// row with mismatched prefix/value is left untouched via the batch fallback.
+func DeleteFrozenBlockHashesInRange(db ethdb.KeyValueStore, lo, hi uint64) (deleted uint64, usedRangeDelete bool, err error) {
+	if db == nil {
+		return 0, false, errors.New("rawdb: nil database while deleting frozen block hashes")
+	}
+	if lo > hi {
+		return 0, false, nil
+	}
+	start, limit := BlockHashRangeBounds(lo, hi)
+	var loBuf [8]byte
+	binary.BigEndian.PutUint64(loBuf[:], lo)
+
+	matchesBlockHash := func(k, v []byte) bool {
+		if len(k) != len(blockHashPrefix)+common.HashLength || len(v) != 8 {
+			return false
+		}
+		prefixNum := binary.BigEndian.Uint64(k[len(blockHashPrefix) : len(blockHashPrefix)+8])
+		valNum := binary.BigEndian.Uint64(v)
+		return prefixNum == valNum && valNum >= lo && valNum <= hi
+	}
+
+	var count uint64
+	allSafe := true
+	it := db.NewIterator(blockHashPrefix, loBuf[:])
+	for it.Next() {
+		k := it.Key()
+		if hi < math.MaxUint64 && bytes.Compare(k, limit) >= 0 {
+			break
+		}
+		if !matchesBlockHash(k, it.Value()) {
+			allSafe = false
+			break
+		}
+		count++
+	}
+	iterErr := it.Error()
+	it.Release()
+	if iterErr != nil {
+		return 0, false, iterErr
+	}
+	if allSafe && count == 0 {
+		return 0, false, nil
+	}
+	if allSafe {
+		if rangeDeleter, ok := db.(ethdb.KeyValueRangeDeleter); ok {
+			if err := rangeDeleter.DeleteRange(start, limit); err != nil {
+				return 0, false, err
+			}
+			return count, true, nil
+		}
+	}
+
+	// Fallback when db has no range deleter or a non-standard row exists in
+	// [start, limit): batch-delete only verified self-identifying rows.
+	const flushThreshold = 16384
+	var batch ethdb.Batch
+	var pending int
+	if batcher, ok := db.(ethdb.Batcher); ok {
+		batch = batcher.NewBatch()
+		defer batch.Reset()
+	}
+	flush := func() error {
+		if batch == nil || pending == 0 {
+			return nil
+		}
+		if err := batch.Write(); err != nil {
+			return err
+		}
+		batch.Reset()
+		pending = 0
+		return nil
+	}
+	it2 := db.NewIterator(blockHashPrefix, loBuf[:])
+	defer it2.Release()
+	for it2.Next() {
+		k := it2.Key()
+		if hi < math.MaxUint64 && bytes.Compare(k, limit) >= 0 {
+			break
+		}
+		if !matchesBlockHash(k, it2.Value()) {
+			continue
+		}
+		keyCopy := append([]byte(nil), k...)
+		if batch != nil {
+			if err := batch.Delete(keyCopy); err != nil {
+				return deleted, false, err
+			}
+			pending++
+			if pending >= flushThreshold {
+				if err := flush(); err != nil {
+					return deleted, false, err
+				}
+			}
+		} else if err := db.Delete(keyCopy); err != nil {
+			return deleted, false, err
+		}
+		deleted++
+	}
+	if err := it2.Error(); err != nil {
+		return deleted, false, err
+	}
+	if err := flush(); err != nil {
+		return deleted, false, err
+	}
+	return deleted, false, nil
 }
 
 // DeleteFrozenBlockStateRoots removes only hash-keyed state-root rows whose

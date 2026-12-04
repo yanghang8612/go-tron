@@ -215,25 +215,33 @@ func (m *Manager) SetEventLogCanonicalSource(chain ChainSource) {
 }
 
 func (m *Manager) eventSourcesCanonical(manifest *Manifest, from, to uint64) (bool, error) {
+	canonical, _, err := m.eventSourcesCanonicalWithStatus(manifest, from, to)
+	return canonical, err
+}
+
+func (m *Manager) eventSourcesCanonicalWithStatus(manifest *Manifest, from, to uint64) (canonical bool, verifiedByPolicy bool, err error) {
 	m.mu.RLock()
 	verify, begin := m.eventCanonicalVerifier, m.eventCanonicalScope
 	m.mu.RUnlock()
 	var policy eventCanonicalScopePolicy
 	if begin != nil {
-		var err error
 		policy, err = begin()
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 	} else {
 		policy = eventCanonicalScopePolicy{verify: verify}
 	}
 	if policy.verify == nil {
-		return true, nil
+		return true, false, nil
 	}
-	return visitEventSourceRefs(manifest, from, to, func(ref SegmentRef) (bool, error) {
+	ok, err := visitEventSourceRefs(manifest, from, to, func(ref SegmentRef) (bool, error) {
 		return verifyEventSourceRefWithPolicy(ref, policy)
 	})
+	if err != nil || !ok {
+		return false, false, err
+	}
+	return true, true, nil
 }
 
 func newLazyLegacyEventStateBoundary(chain ChainSource, cap uint64) func() (uint64, error) {

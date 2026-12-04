@@ -40,9 +40,14 @@ const (
 	StageChainFreezer StageID = "ChainFreezer"
 	// StageChainFreezerStateRootPrune records the highest freezer-covered block
 	// whose hash-keyed bsr- row was removed from hot KV. The local ancient
-	// state_roots table plus the still-hot/cold block hash index retain the
-	// read path, so this stage can advance before chain lookup pruning.
+	// state_roots table plus the still-hot/cold/ancient block hash lookup retain
+	// the read path, so this stage can advance before chain lookup pruning.
 	StageChainFreezerStateRootPrune StageID = "ChainFreezerStateRootPrune"
+	// StageChainFreezerBlockHashPrune records the highest freezer-covered block
+	// whose hot bh-<hash> lookup row was removed from Pebble. ReadBlockNumberStrict
+	// resolves pruned canonical hashes via TRON's BlockID[0:8] height prefix
+	// verified against the local ancient bodies table.
+	StageChainFreezerBlockHashPrune StageID = "ChainFreezerBlockHashPrune"
 	// StageFreezerTxIndexPrune stores the exclusive block boundary whose
 	// immutable transaction index is published and whose hot tx-* rows have
 	// subsequently been removed.
@@ -382,6 +387,7 @@ func StageProgressOrderPairs() []StageProgressOrderPair {
 		{Downstream: StageSnapshotPrune, Upstream: StageFinish, RequireUpstream: true},
 		{Downstream: StageChainFreezer, Upstream: StageFinish, RequireUpstream: true},
 		{Downstream: StageChainFreezerStateRootPrune, Upstream: StageChainFreezer, RequireUpstream: true},
+		{Downstream: StageChainFreezerBlockHashPrune, Upstream: StageChainFreezer, RequireUpstream: true},
 		{Downstream: StageSnapshotSectionBloomPrune, Upstream: StageFinish, RequireUpstream: true},
 		{Downstream: StageSnapshotBalanceTracePrune, Upstream: StageFinish, RequireUpstream: true},
 		{Downstream: StageSnapshotChainLookupPrune, Upstream: StageChainFreezer, RequireUpstream: true},
@@ -480,6 +486,7 @@ func KnownStageProgressStages() []StageID {
 		StageSnapshotPrune,
 		StageChainFreezer,
 		StageChainFreezerStateRootPrune,
+		StageChainFreezerBlockHashPrune,
 		StageFreezerTxIndexPrune,
 		StageSnapshotChainLookupPrune,
 		StageSnapshotSectionBloomPrune,

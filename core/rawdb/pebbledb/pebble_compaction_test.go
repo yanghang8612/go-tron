@@ -58,12 +58,92 @@ func TestLevelOptionsScaleTargetAndPreserveFilters(t *testing.T) {
 	if levels[len(levels)-1].FilterPolicy != nil {
 		t.Fatal("last level unexpectedly has a Bloom filter")
 	}
-	for i := 0; i < len(levels)-1; i++ {
+	for i := 0; i < 4; i++ {
 		if levels[i].Compression != pebble.NoCompression {
 			t.Fatalf("level %d compression = %v, want none", i, levels[i].Compression)
 		}
 	}
-	if levels[len(levels)-1].Compression != pebble.DefaultCompression {
-		t.Fatalf("bottom-level compression = %v, want Pebble default", levels[len(levels)-1].Compression)
+	for i := 4; i < len(levels); i++ {
+		if levels[i].Compression != pebble.ZstdCompression {
+			t.Fatalf("level %d compression = %v, want zstd", i, levels[i].Compression)
+		}
+	}
+}
+
+func TestL4ToL6ZstdCompressionRoundTrip(t *testing.T) {
+	opts := DefaultOptions()
+	opts.DisableAutomaticCompactions = true
+	db, err := New(t.TempDir(), 16, 32, "zstd-l6/", false, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Write realistic state-like keys/values across two waves so L6 writes new SSTs.
+	const count = 2000
+	val := make([]byte, 256)
+	for i := range val {
+		val[i] = byte(i % 19)
+	}
+	for wave := 0; wave < 2; wave++ {
+		batch := db.NewBatch()
+		for i := 0; i < count; i++ {
+			k := []byte{
+				's', '-',
+				byte(i >> 8), byte(i),
+				0, 0, 0, 0, 0, 0, 0, 1,
+				byte(i >> 4), byte(i),
+			}
+			v := append([]byte(nil), val...)
+			v[0] = byte(wave)
+			v[1] = byte(i)
+			if err := batch.Put(k, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := batch.Write(); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.db.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.db.Compact([]byte("s-"), []byte("s.\xff"), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tables, err := db.db.SSTables(pebble.WithProperties())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tables[6]) == 0 {
+		t.Fatal("expected compacted L6 SSTables")
+	}
+	var totalBytes uint64
+	for _, tbl := range tables[6] {
+		if tbl.Properties.CompressionName != "ZSTD" {
+			t.Fatalf("L6 SSTable compression = %q, want ZSTD", tbl.Properties.CompressionName)
+		}
+		totalBytes += tbl.Size
+	}
+	if totalBytes >= count*256/2 {
+		t.Fatalf("L6 ZSTD size = %d B, expected strong compression below %d B", totalBytes, count*256/2)
+	}
+
+	// Verify exact roundtrip after compaction.
+	for i := 0; i < count; i += 17 {
+		k := []byte{
+			's', '-',
+			byte(i >> 8), byte(i),
+			0, 0, 0, 0, 0, 0, 0, 1,
+			byte(i >> 4), byte(i),
+		}
+		got, err := db.Get(k)
+		if err != nil {
+			t.Fatalf("Get(%d): %v", i, err)
+		}
+		if len(got) != len(val) || got[0] != 1 || got[1] != byte(i) {
+			t.Fatalf("Get(%d) value mismatch: len=%d head=%x", i, len(got), got[:2])
+		}
 	}
 }
