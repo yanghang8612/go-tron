@@ -110,21 +110,25 @@ func stagingIndexGCChunk(ctx context.Context, db ethdb.KeyValueStore, view Stagi
 					return errors.New("rawdb: malformed staging directory value")
 				}
 				hash := stateChangePostingHash(key[len(prefix):])
-				postingPrefix := stateChangePostingHashPrefix(hash)
-				postingKey, postingValue, present, seekErr := view.SeekPrefix(postingPrefix, nil)
-				if seekErr != nil {
-					return seekErr
-				}
-				if present {
-					result.BytesScanned += uint64(len(postingKey)) + uint64(len(postingValue))
-					if len(postingKey) != len(postingPrefix)+8 || !bytes.HasPrefix(postingKey, postingPrefix) || len(postingValue) > maxStateChangePostingEncodedBytes {
-						return errors.New("rawdb: malformed protected staging posting")
+				if limits.LiveFilter != nil {
+					remove = !limits.LiveFilter.MayContainHash(hash)
+				} else {
+					postingPrefix := stateChangePostingHashPrefix(hash)
+					postingKey, postingValue, present, seekErr := view.SeekPrefix(postingPrefix, nil)
+					if seekErr != nil {
+						return seekErr
 					}
-					if _, _, err := stateChangePostingLastBlock(binary.BigEndian.Uint64(postingKey[len(postingPrefix):]), postingValue); err != nil {
-						return err
+					if present {
+						result.BytesScanned += uint64(len(postingKey)) + uint64(len(postingValue))
+						if len(postingKey) != len(postingPrefix)+8 || !bytes.HasPrefix(postingKey, postingPrefix) || len(postingValue) > maxStateChangePostingEncodedBytes {
+							return errors.New("rawdb: malformed protected staging posting")
+						}
+						if _, _, err := stateChangePostingLastBlock(binary.BigEndian.Uint64(postingKey[len(postingPrefix):]), postingValue); err != nil {
+							return err
+						}
 					}
+					remove = !present
 				}
-				remove = !present
 			} else {
 				if len(value) > maxStateChangePostingEncodedBytes {
 					return errors.New("rawdb: oversized staging posting")
@@ -135,6 +139,9 @@ func stagingIndexGCChunk(ctx context.Context, db ethdb.KeyValueStore, view Stagi
 					return err
 				}
 				remove = first >= StateHistoryChunkBucketBlocks && last <= through
+				if !remove && limits.LiveFilter != nil {
+					limits.LiveFilter.AddPostingKey(key)
+				}
 			}
 			if remove {
 				if err := batch.Delete(key); err != nil {

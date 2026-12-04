@@ -490,6 +490,293 @@ func TestStateChangePostingPruneGuardAdmissionAfterQueuedLock(t *testing.T) {
 	}
 }
 
+func TestStateChangePostingLiveFilterRaceSafetyPreSweepAndMidSweep(t *testing.T) {
+	bc, _, history := newDirectHistoryIntegrationChain(t, false, false)
+	blocks := directIntegrationBlocks(t, bc.CurrentBlock(), 4, 0, 100)
+	if err := bc.InsertBlocks(blocks); err != nil {
+		t.Fatal(err)
+	}
+	if err := bc.EnsureStateHistoryIndexStage(); err != nil {
+		t.Fatal(err)
+	}
+	proofBlock := blocks[len(blocks)-1]
+	if err := rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageFinish, proofBlock.Number(), proofBlock.Hash()); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageStateHistoryIndex, proofBlock.Number(), proofBlock.Hash()); err != nil {
+		t.Fatal(err)
+	}
+	dp := bc.cachedDynProps()
+	dp.SetLatestSolidifiedBlockNum(int64(proofBlock.Number()))
+	bc.storeDynPropsCache(dp)
+
+	// Helper to find a ContractStorage key whose posting key falls in a desired
+	// hash byte range so mid-sweep writes are guaranteed strictly behind cursor.
+	makeChange := func(label string, blockNum uint64, ownerByte byte, suffix []byte) *rawdb.StateDomainChange {
+		return &rawdb.StateDomainChange{
+			BlockNum:   blockNum,
+			FlatDomain: rawdb.StateFlatDomainKVLatest,
+			Owner:      common.Address{0x41, ownerByte},
+			Domain:     kvdomains.ContractStorage,
+			Key:        append([]byte(label+"-"), suffix...),
+		}
+	}
+	findKeyInHashRange := func(label string, blockNum uint64, ownerByte byte, minFirst, maxFirst byte) (*rawdb.StateDomainChange, []byte) {
+		tmp := ethrawdb.NewMemoryDatabase()
+		defer tmp.Close()
+		for i := 0; i < 4096; i++ {
+			ch := makeChange(label, blockNum, ownerByte, []byte{byte(i >> 8), byte(i)})
+			if err := rawdb.WriteStateDomainChangePostingIndex(tmp, ch); err != nil {
+				t.Fatal(err)
+			}
+			var postingKey []byte
+			if err := rawdb.ScanStateChangePostingFrames(context.Background(), tmp, func(row rawdb.StateChangePostingFrameCursor) error {
+				postingKey = bytes.Clone(row.Key)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			firstHashByte := postingKey[len("state-change-posting-v3-")]
+			if err := tmp.Delete(postingKey); err != nil {
+				t.Fatal(err)
+			}
+			if firstHashByte >= minFirst && firstHashByte <= maxFirst {
+				return ch, postingKey
+			}
+		}
+		t.Fatalf("failed to find key %q in hash range [%#x, %#x]", label, minFirst, maxFirst)
+		return nil, nil
+	}
+
+	orphanCh, _ := findKeyInHashRange("orphan", 1, 0x81, 0x00, 0x3f)
+	midDurableStale, midDurableStaleKey := findKeyInHashRange("mid-durable", 1, 0x82, 0x00, 0x3f)
+	midOverlayStale, midOverlayStaleKey := findKeyInHashRange("mid-overlay", 1, 0x83, 0x00, 0x3f)
+	preOverlayFlushedCh, preOverlayFlushedKey := findKeyInHashRange("pre-overlay-flushed", 5, 0x84, 0x00, 0x3f)
+	preOverlayKeptCh, preOverlayKeptKey := findKeyInHashRange("pre-overlay-kept", 5, 0x85, 0x00, 0x3f)
+	liveDurableCh, _ := findKeyInHashRange("live-durable", 5, 0x86, 0xc0, 0xff)
+	midDirCh, _ := findKeyInHashRange("mid-dir-live", 6, 0x87, 0x00, 0xff)
+
+	// 1. Seed durable rows BEFORE the sweep/filter exists.
+	for _, ch := range []*rawdb.StateDomainChange{orphanCh, midDurableStale, midOverlayStale, liveDurableCh} {
+		if err := rawdb.WriteStateDomainChangePostingIndex(bc.db, ch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Seed pre-sweep overlay keys BEFORE registering LiveFilter:
+	// put their directory rows durably in history, delete their durable postings
+	// so ZERO durable postings exist for them, and put their ONLY live postings
+	// inside committed bc.buffer layers!
+	preOverlayHashes := map[[32]byte]struct{}{}
+	for _, k := range [][]byte{preOverlayFlushedKey, preOverlayKeptKey} {
+		var h [32]byte
+		copy(h[:], k[len("state-change-posting-v3-"):len("state-change-posting-v3-")+32])
+		preOverlayHashes[h] = struct{}{}
+	}
+	for _, ch := range []*rawdb.StateDomainChange{preOverlayFlushedCh, preOverlayKeptCh} {
+		staleCopy := *ch
+		staleCopy.BlockNum = 1
+		if err := rawdb.WriteStateDomainChangePostingIndex(bc.db, &staleCopy); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rawdb.ScanStateChangePostingFrames(context.Background(), history, func(row rawdb.StateChangePostingFrameCursor) error {
+		if _, match := preOverlayHashes[row.Hash]; match {
+			return history.Delete(row.Key)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Write preOverlayFlushedCh into committed layer N+1 and preOverlayKeptCh into layer N+2 BEFORE filter activation.
+	flushHeight := proofBlock.Number() + 1
+	bc.buffer.BeginBlock(common.Hash{0xb1}, flushHeight)
+	if err := rawdb.WriteStateDomainChangePostingIndex(bc.buffer, preOverlayFlushedCh); err != nil {
+		t.Fatal(err)
+	}
+	bc.buffer.CommitBlock()
+
+	keepHeight := proofBlock.Number() + 2
+	bc.buffer.BeginBlock(common.Hash{0xb2}, keepHeight)
+	if err := rawdb.WriteStateDomainChangePostingIndex(bc.buffer, preOverlayKeptCh); err != nil {
+		t.Fatal(err)
+	}
+	bc.buffer.CommitBlock()
+
+	// 2. Start sweep: allocate and register LiveFilter (like PostingPruneWorker).
+	liveFilter := rawdb.NewStateChangeLivePostingFilter(64 << 10)
+	unreg := rawdb.RegisterLivePostingFilter(liveFilter)
+	defer unreg()
+
+	gate := maintenance.NewHeavyWorkGate()
+	admit := StateChangePostingPruneAdmission(gate.TryAcquire)
+	limits := postingPruneGuardLimits()
+	limits.MaxScannedRows = 1
+	limits.LiveFilter = liveFilter
+
+	// 3. Sweep postings 1 row at a time. Once cursor passes midDurableStale,
+	//    midOverlayStale, AND preOverlayFlushedKey (still strictly mid-sweep
+	//    before liveDurableCh in [0xc0,0xff]):
+	//    - Flush layer flushHeight from bc.buffer -> bc.db (dropping it from bc.buffer behind cursor!).
+	//    - Write NEW live postings for midDurableStale (to durable bc.db) and midOverlayStale (to bc.buffer).
+	var anchor common.Hash
+	var cursor []byte
+	injectedMidSweep := false
+	for step := 0; step < 128; step++ {
+		res, nextAnchor, _, err := bc.PruneStateChangePostingChunkWithAdmission(
+			context.Background(), 2, proofBlock.Number(), proofBlock.Hash(), anchor, cursor, limits, admit,
+		)
+		if err != nil {
+			t.Fatalf("posting step %d err=%v", step, err)
+		}
+		anchor = nextAnchor
+		cursor = bytes.Clone(res.NextCursor)
+		if !injectedMidSweep && !res.Complete &&
+			bytes.Compare(cursor, midDurableStaleKey) > 0 &&
+			bytes.Compare(cursor, midOverlayStaleKey) > 0 &&
+			bytes.Compare(cursor, preOverlayFlushedKey) > 0 {
+			// Move pre-sweep overlay layer to durable DB and drop from bc.buffer behind cursor!
+			if err := bc.buffer.FlushUpTo(flushHeight, bc.db); err != nil {
+				t.Fatalf("FlushUpTo(%d): %v", flushHeight, err)
+			}
+			// Write new durable posting strictly behind the posting cursor.
+			midDurableLive := *midDurableStale
+			midDurableLive.BlockNum = 6
+			if err := rawdb.WriteStateDomainChangePostingIndex(bc.db, &midDurableLive); err != nil {
+				t.Fatalf("mid-sweep durable write: %v", err)
+			}
+			// Write new overlay posting strictly behind the posting cursor.
+			midOverlayLive := *midOverlayStale
+			midOverlayLive.BlockNum = 6
+			bc.buffer.BeginBlock(common.Hash{0xb3}, keepHeight+1)
+			if err := rawdb.WriteStateDomainChangePostingIndex(bc.buffer, &midOverlayLive); err != nil {
+				t.Fatalf("mid-sweep overlay write: %v", err)
+			}
+			bc.buffer.CommitBlock()
+			injectedMidSweep = true
+		}
+		if res.Complete {
+			break
+		}
+	}
+	if !injectedMidSweep {
+		t.Fatal("test setup did not trigger mid-sweep injection behind posting cursor")
+	}
+
+	// 4. Directory sweep using LiveFilter (zero SeekPrefix). Also inject a new
+	//    posting mid-directory-phase to verify live filter stays active through directoryPhase.
+	cursor = nil
+	injectedMidDir := false
+	for step := 0; step < 128; step++ {
+		res, nextAnchor, _, err := bc.PruneStateChangeDirectoryChunkWithAdmission(
+			context.Background(), 2, proofBlock.Number(), proofBlock.Hash(), anchor, cursor, limits, admit,
+		)
+		if err != nil {
+			t.Fatalf("directory step %d err=%v", step, err)
+		}
+		anchor = nextAnchor
+		cursor = bytes.Clone(res.NextCursor)
+		if !injectedMidDir && !res.Complete {
+			if err := rawdb.WriteStateDomainChangePostingIndex(bc.db, midDirCh); err != nil {
+				t.Fatalf("mid-directory write: %v", err)
+			}
+			injectedMidDir = true
+		}
+		if res.Complete {
+			break
+		}
+	}
+
+	// 5. Verify exact directory survival: orphan deleted, ALL 6 protected keys retained!
+	presentLabels := make(map[string]bool)
+	if err := rawdb.ScanStateChangeKeyDirectory(context.Background(), history, func(row rawdb.StateChangeDirectoryCursor) error {
+		for _, label := range []string{
+			"orphan-", "mid-durable-", "mid-overlay-",
+			"pre-overlay-flushed-", "pre-overlay-kept-",
+			"live-durable-", "mid-dir-live-",
+		} {
+			if bytes.Contains(row.Key, []byte(label)) {
+				presentLabels[label] = true
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if presentLabels["orphan-"] {
+		t.Fatal("orphan directory row was not deleted")
+	}
+	for _, want := range []string{
+		"mid-durable-", "mid-overlay-",
+		"pre-overlay-flushed-", "pre-overlay-kept-",
+		"live-durable-", "mid-dir-live-",
+	} {
+		if !presentLabels[want] {
+			t.Fatalf("protected directory row %q was falsely deleted", want)
+		}
+	}
+}
+
+func TestCompactStateHistoryPostingSliceKeyspaceGuardAndNoChainMu(t *testing.T) {
+	bc, _, history := newDirectHistoryIntegrationChain(t, false, false)
+
+	// Reject out-of-keyspace ranges.
+	changeStart, changeLimit := rawdb.StateHistoryKeyspaceBounds()
+	if _, err := bc.CompactStateHistoryPostingSlice(context.Background(), changeStart, changeLimit); err == nil {
+		t.Fatal("accepted changeset range for posting slice compaction")
+	}
+	if _, err := bc.CompactStateHistoryPostingSlice(context.Background(), nil, nil); err == nil {
+		t.Fatal("accepted nil range for posting slice compaction")
+	}
+
+	// Canceled context fails promptly.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	slices := rawdb.StateHistoryPostingCompactSlices()
+	if _, err := bc.CompactStateHistoryPostingSlice(canceledCtx, slices[0].Start, slices[0].End); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled compact err=%v, want context.Canceled", err)
+	}
+
+	// Seed a posting + directory key and flush history SSTs so at least one slice is non-empty.
+	ch := &rawdb.StateDomainChange{
+		BlockNum:   10,
+		FlatDomain: rawdb.StateFlatDomainKVLatest,
+		Owner:      common.Address{0x41, 0x42},
+		Domain:     kvdomains.ContractStorage,
+		Key:        []byte("compact-slice-key"),
+	}
+	if err := rawdb.WriteStateDomainChangePostingIndex(bc.db, ch); err != nil {
+		t.Fatal(err)
+	}
+	postingStart, postingLimit, dirStart, dirLimit := rawdb.StateHistoryPostingKeyspaceBounds()
+	if err := history.Compact(postingStart, postingLimit); err != nil {
+		t.Fatal(err)
+	}
+	if err := history.Compact(dirStart, dirLimit); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold bc.chainmu while running CompactStateHistoryPostingSlice to prove it
+	// never acquires chainmu and cannot block live block import.
+	bc.chainmu.Lock()
+	defer bc.chainmu.Unlock()
+
+	var compactedCount, emptyCount int
+	for _, s := range slices {
+		compacted, err := bc.CompactStateHistoryPostingSlice(context.Background(), s.Start, s.End)
+		if err != nil {
+			t.Fatalf("CompactStateHistoryPostingSlice(%s): %v", s.Name, err)
+		}
+		if compacted {
+			compactedCount++
+		} else {
+			emptyCount++
+		}
+	}
+	if compactedCount == 0 || emptyCount == 0 {
+		t.Fatalf("expected both compacted and empty slices, got compacted=%d empty=%d", compactedCount, emptyCount)
+	}
+}
+
 func TestStateChangeDirectoryPruneDirectHistoryPebbleSafety(t *testing.T) {
 	// MemoryDB lacks pinned blockbuffer snapshots -> must return ErrStateChangeDirectoryPruneUnsupported without mutation.
 	f := newPostingPruneGuardFixture(t)

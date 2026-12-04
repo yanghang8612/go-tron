@@ -25,11 +25,15 @@ type StateChangePostingPruneLimits struct {
 	MaxDeleteBytes   uint64
 	MaxDuration      time.Duration
 	StopKeyInclusive []byte
+	// LiveFilter is an optional lock-free Bloom filter populated with every
+	// retained posting key hash during a full posting sweep and consulted by
+	// PruneStagingStateChangeDirectoryChunk to skip per-row SeekPrefix reads.
+	LiveFilter *StateChangeLivePostingFilter
 }
 
 // IsZero reports whether all limit fields are zero.
 func (l StateChangePostingPruneLimits) IsZero() bool {
-	return l.MaxScannedRows == 0 && l.MaxScannedBytes == 0 && l.MaxDeleteBytes == 0 && l.MaxDuration == 0 && len(l.StopKeyInclusive) == 0
+	return l.MaxScannedRows == 0 && l.MaxScannedBytes == 0 && l.MaxDeleteBytes == 0 && l.MaxDuration == 0 && len(l.StopKeyInclusive) == 0 && l.LiveFilter == nil
 }
 
 // IsValidStateChangePostingCursor reports whether cursor has the exact fixed
@@ -168,6 +172,8 @@ func PruneStaleStateChangePostingChunkContext(ctx context.Context, db ethdb.KeyV
 					}
 					deletedRows++
 					deletedBytes += rowBytes
+				} else if limits.LiveFilter != nil {
+					limits.LiveFilter.AddPostingKey(key)
 				}
 				nextCursor = append(nextCursor[:0], key...)
 			}

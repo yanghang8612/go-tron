@@ -312,10 +312,10 @@ type layerShard struct {
 	// durableWrites keeps overlay values that an ordered direct metadata batch
 	// already persisted. Reads still see them, while a later layer flush skips
 	// byte-identical rows.
-	durableWrites      map[string][]byte
-	prefixBucketIndex  *layerPrefixBucketIndex
-	pendingOwnedPuts uint32
-	flags            atomic.Uint32
+	durableWrites     map[string][]byte
+	prefixBucketIndex *layerPrefixBucketIndex
+	pendingOwnedPuts  uint32
+	flags             atomic.Uint32
 }
 
 const (
@@ -1006,6 +1006,52 @@ func (s *ReadSnapshot) SeekDurablePrefix(prefix, start []byte) (key, value []byt
 		return seeker.SeekPrefix(prefix, start)
 	}
 	return seekPrefixWithBase(s.base, newOverlayState(), prefix, start)
+}
+
+// VisitOverlayKeysWithPrefix calls fn for every live (non-tombstoned) key with
+// the given prefix present in the snapshot's in-memory inflight and committed
+// overlay layers, without touching the durable base store. The slice passed to
+// fn is borrowed and must not be retained past the callback.
+func (s *ReadSnapshot) VisitOverlayKeysWithPrefix(prefix []byte, fn func(key []byte)) {
+	if s == nil || s.closed.Load() || s.view == nil || fn == nil {
+		return
+	}
+	if s.historyOnly && !rawdb.IsDirectHistoryPrefix(prefix) {
+		return
+	}
+	visitViewOverlayKeysWithPrefix(s.view, prefix, fn)
+}
+
+// VisitOverlayKeysWithPrefix calls fn for every live (non-tombstoned) key with
+// the given prefix currently present in any in-memory inflight or committed
+// overlay layer, without touching the durable base store. The slice passed to
+// fn is borrowed and must not be retained past the callback.
+func (b *Buffer) VisitOverlayKeysWithPrefix(prefix []byte, fn func(key []byte)) {
+	if b == nil || fn == nil {
+		return
+	}
+	visitViewOverlayKeysWithPrefix(b.loadReadView(), prefix, fn)
+}
+
+func visitViewOverlayKeysWithPrefix(view *bufferReadView, prefix []byte, fn func(key []byte)) {
+	if view == nil || (len(view.inflight) == 0 && len(view.layers) == 0) {
+		return
+	}
+	overlay := newOverlayState()
+	for i := len(view.inflight) - 1; i >= 0; i-- {
+		overlay.walk(view.inflight[i], prefix, nil)
+	}
+	for i := len(view.layers) - 1; i >= 0; i-- {
+		overlay.walk(view.layers[i], prefix, nil)
+	}
+	var scratch []byte
+	for key, op := range overlay.m {
+		if op.deleted {
+			continue
+		}
+		scratch = append(scratch[:0], key...)
+		fn(scratch)
+	}
 }
 
 func (s *ReadSnapshot) NewStateKVLatestIterator(schemaPrefix []byte, accountID common.AccountID, physicalPrefix []byte) ethdb.Iterator {

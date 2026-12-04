@@ -152,6 +152,11 @@ func decodeStateChangePostingInto(firstBlock uint64, value []byte, dst []uint64)
 // writeStateChangePostingIndex publishes the live-block form. Bulk sync uses
 // stateChangePostingCollector below to combine up to 256 blocks per frame.
 func writeStateChangePostingIndex(db ethdb.KeyValueWriter, latestKey []byte, blockNum uint64) error {
+	hash := stateChangePostingHash(latestKey)
+	// Observe before writing either key and again after publishing the posting
+	// so any live-posting sweep activated concurrently cannot observe a new
+	// directory row or miss a newly written posting.
+	ObserveStateChangePostingWrite(hash)
 	if err := db.Put(stateChangeKeyDirectoryKey(latestKey), nil); err != nil {
 		return err
 	}
@@ -159,7 +164,11 @@ func writeStateChangePostingIndex(db ethdb.KeyValueWriter, latestKey []byte, blo
 	if err != nil {
 		return err
 	}
-	return db.Put(stateChangePostingKey(stateChangePostingHash(latestKey), blockNum), value)
+	if err := db.Put(stateChangePostingKey(hash, blockNum), value); err != nil {
+		return err
+	}
+	ObserveStateChangePostingWrite(hash)
+	return nil
 }
 
 // deleteLiveStateChangePosting deletes only a single-block live frame. Packed
@@ -485,9 +494,11 @@ func (w *stateChangePostingETLWriter) flushFrame() error {
 	if w.batch != nil {
 		target = w.batch
 	}
+	ObserveStateChangePostingWrite(w.hash)
 	if err := target.Put(stateChangePostingKey(w.hash, w.blocks[0]), value); err != nil {
 		return err
 	}
+	ObserveStateChangePostingWrite(w.hash)
 	w.rows++
 	w.blocks = w.blocks[:0]
 	if w.batch != nil && w.batch.ValueSize() >= ethdb.IdealBatchSize {

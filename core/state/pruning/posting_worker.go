@@ -48,6 +48,12 @@ type PostingPruneChunkFunc func(context.Context, PostingPruneBoundary, common.Ha
 
 const defaultCursorHintSaveEvery uint64 = 32
 
+// ErrPostingCompactSliceEmpty may be returned by PostingPruneWorkerConfig.CompactSlice
+// to report that a slice had zero SST bytes on disk and required no compaction,
+// allowing the worker to advance within the same idle tick until at most one
+// non-empty slice is compacted.
+var ErrPostingCompactSliceEmpty = errors.New("posting prune: compact slice empty")
+
 type postingPruneIdleContextKey struct{}
 
 // PostingPruneIdleContext reports whether the current posting prune chunk is
@@ -64,6 +70,7 @@ type PostingPruneWorkerConfig struct {
 	Boundary            func() PostingPruneBoundary
 	Chunk               PostingPruneChunkFunc
 	DirectoryChunk      PostingPruneChunkFunc
+	CompactSlice        func(ctx context.Context, start, limit []byte) error
 	LoadCursorHint      func() []byte
 	SaveCursorHint      func([]byte)
 	CursorHintSaveEvery uint64
@@ -74,33 +81,41 @@ type PostingPruneWorkerConfig struct {
 	Interval            time.Duration
 	Limits              rawdb.StateChangePostingPruneLimits
 	MinAdvanceBlocks    uint64
+	LiveFilterBytes     int
 	MetricsNamespace    string
 }
 
 // PostingPruneWorker owns a single in-memory sweep. It never writes a manifest
 // or persistent cursor authority and must stop before the blockchain/database lifecycle.
 type PostingPruneWorker struct {
-	cfg             PostingPruneWorkerConfig
-	ctx             context.Context
-	cancel          context.CancelFunc
-	done            chan struct{}
-	mu              sync.Mutex
-	started         bool
-	stopped         bool
-	target          PostingPruneBoundary
-	rejected        PostingPruneBoundary
-	anchor          common.Hash
-	cursor          []byte
-	startCursor     []byte
-	pendingHintJump bool
-	wrapped         bool
-	directoryPhase  bool
-	chunksSinceHint uint64
-	completed       uint64
-	gauges          map[string]*metrics.Gauge
-	counts          map[string]uint64
-	lastErrorLog    time.Time
-	nextDelay       time.Duration
+	cfg                  PostingPruneWorkerConfig
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	done                 chan struct{}
+	mu                   sync.Mutex
+	started              bool
+	stopped              bool
+	target               PostingPruneBoundary
+	rejected             PostingPruneBoundary
+	anchor               common.Hash
+	cursor               []byte
+	startCursor          []byte
+	pendingHintJump      bool
+	wrapped              bool
+	directoryPhase       bool
+	liveFilter           *rawdb.StateChangeLivePostingFilter
+	unregisterLiveFilter func()
+	liveFilterReady      bool
+	sweepDeletedBytes    uint64
+	compactPending       bool
+	compactSliceIdx      int
+	compactSlices        []rawdb.PhysicalSpaceRange
+	chunksSinceHint      uint64
+	completed            uint64
+	gauges               map[string]*metrics.Gauge
+	counts               map[string]uint64
+	lastErrorLog         time.Time
+	nextDelay            time.Duration
 }
 
 func NewPostingPruneWorker(cfg PostingPruneWorkerConfig) *PostingPruneWorker {
@@ -121,7 +136,7 @@ func NewPostingPruneWorker(cfg PostingPruneWorkerConfig) *PostingPruneWorker {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &PostingPruneWorker{cfg: cfg, ctx: ctx, cancel: cancel, done: make(chan struct{}), gauges: make(map[string]*metrics.Gauge), counts: make(map[string]uint64), nextDelay: cfg.Interval}
-	for _, name := range []string{"enabled", "chunks", "sweeps", "errors", "deferred/boundary", "deferred/pressure", "deferred/gate", "deferred/chain", "resets", "scanned/rows", "scanned/bytes", "deleted/rows", "deleted/bytes", "directory/chunks", "directory/sweeps", "directory/scanned_rows", "directory/scanned_bytes", "directory/deleted_rows", "directory/deleted_bytes", "directory/unsupported", "target/block", "completed/block", "last/duration_ns", "max/duration_ns", "last/scanned_rows", "last/deleted_bytes", "callbacks", "debt_relief/callbacks", "debt_relief/chunks", "debt_relief/deleted_bytes", "idle/chunks"} {
+	for _, name := range []string{"enabled", "chunks", "sweeps", "errors", "deferred/boundary", "deferred/pressure", "deferred/gate", "deferred/chain", "resets", "scanned/rows", "scanned/bytes", "deleted/rows", "deleted/bytes", "directory/chunks", "directory/sweeps", "directory/scanned_rows", "directory/scanned_bytes", "directory/deleted_rows", "directory/deleted_bytes", "directory/unsupported", "directory/live_filter_entries", "compact/slices", "compact/skipped_slices", "compact/passes", "compact/last_ns", "compact/pending", "target/block", "completed/block", "last/duration_ns", "max/duration_ns", "last/scanned_rows", "last/deleted_bytes", "callbacks", "debt_relief/callbacks", "debt_relief/chunks", "debt_relief/deleted_bytes", "idle/chunks"} {
 		w.gauges[name] = metrics.GetOrRegisterGauge(normalizePrunerMetricNamespace(cfg.MetricsNamespace)+name, nil)
 		w.gauges[name].Update(0)
 	}
@@ -164,6 +179,9 @@ func (w *PostingPruneWorker) Stop() error {
 	w.stopped = true
 	w.cancel()
 	started := w.started
+	if !started {
+		w.releaseLiveFilter()
+	}
 	w.mu.Unlock()
 	if started {
 		<-w.done
@@ -177,6 +195,7 @@ func (w *PostingPruneWorker) loop() {
 		if w.cfg.SaveCursorHint != nil && !w.directoryPhase && !w.pendingHintJump && len(w.cursor) > 0 {
 			w.cfg.SaveCursorHint(bytes.Clone(w.cursor))
 		}
+		w.releaseLiveFilter()
 		close(w.done)
 	}()
 	for {
@@ -274,6 +293,34 @@ func PostingPrunePressureAdmission(p maintenance.StoragePressure, now time.Time)
 	return p.DeviceAwait <= 5*time.Millisecond && p.DeviceQueueMilli <= 32_000, false
 }
 
+func (w *PostingPruneWorker) initLiveFilter() {
+	w.releaseLiveFilter()
+	f := rawdb.NewStateChangeLivePostingFilter(w.cfg.LiveFilterBytes)
+	w.liveFilter = f
+	w.unregisterLiveFilter = rawdb.RegisterLivePostingFilter(f)
+	w.liveFilterReady = false
+}
+
+func (w *PostingPruneWorker) releaseLiveFilter() {
+	if w.unregisterLiveFilter != nil {
+		w.unregisterLiveFilter()
+		w.unregisterLiveFilter = nil
+	}
+	w.liveFilter = nil
+	w.liveFilterReady = false
+	if g := w.gauges["directory/live_filter_entries"]; g != nil {
+		g.Update(0)
+	}
+}
+
+func (w *PostingPruneWorker) clearCompaction() {
+	w.compactPending = false
+	w.compactSliceIdx = 0
+	if g := w.gauges["compact/pending"]; g != nil {
+		g.Update(0)
+	}
+}
+
 func (w *PostingPruneWorker) clearSweep() {
 	w.target = PostingPruneBoundary{}
 	w.anchor = common.Hash{}
@@ -282,16 +329,82 @@ func (w *PostingPruneWorker) clearSweep() {
 	w.pendingHintJump = false
 	w.wrapped = false
 	w.directoryPhase = false
+	w.sweepDeletedBytes = 0
 	w.chunksSinceHint = 0
+	w.releaseLiveFilter()
 	w.gauges["target/block"].Update(0)
 }
 
+func (w *PostingPruneWorker) enterDirectoryPhase() {
+	w.directoryPhase = true
+	w.cursor = nil
+	if w.liveFilter != nil {
+		w.liveFilterReady = true
+		w.gauges["directory/live_filter_entries"].Update(prunerUintGauge(w.liveFilter.Entries()))
+	}
+}
+
 func (w *PostingPruneWorker) finishSweep() {
+	deletedInSweep := w.sweepDeletedBytes
 	w.completed = w.target.PrunedThrough
 	w.gauges["completed/block"].Update(prunerUintGauge(w.completed))
 	w.add("sweeps", 1)
 	log.Info("Bounded posting-only sweep completed", "prunedThrough", w.completed, "deletedLogicalBytes", w.counts["deleted/bytes"], "chunks", w.counts["chunks"], "directoryDeletedBytes", w.counts["directory/deleted_bytes"], "directoryChunks", w.counts["directory/chunks"])
 	w.clearSweep()
+	if w.cfg.CompactSlice != nil && deletedInSweep > 0 {
+		w.compactPending = true
+		w.compactSliceIdx = 0
+		if len(w.compactSlices) == 0 {
+			w.compactSlices = rawdb.StateHistoryPostingCompactSlices()
+		}
+		w.gauges["compact/pending"].Update(1)
+	}
+}
+
+func (w *PostingPruneWorker) runCompactSlice(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !PostingPrunePressureReady(w.cfg.LoadProbe(), time.Now()) {
+		w.add("deferred/pressure", 1)
+		return nil
+	}
+	if len(w.compactSlices) == 0 {
+		w.compactSlices = rawdb.StateHistoryPostingCompactSlices()
+	}
+	for w.compactSliceIdx < len(w.compactSlices) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		slice := w.compactSlices[w.compactSliceIdx]
+		started := time.Now()
+		err := w.cfg.CompactSlice(ctx, slice.Start, slice.End)
+		if errors.Is(err, ErrPostingCompactSliceEmpty) {
+			w.compactSliceIdx++
+			w.add("compact/skipped_slices", 1)
+			continue
+		}
+		if err != nil {
+			if ctx.Err() == nil {
+				w.add("errors", 1)
+			}
+			return err
+		}
+		elapsed := time.Since(started)
+		w.compactSliceIdx++
+		w.add("compact/slices", 1)
+		w.gauges["compact/last_ns"].Update(int64(elapsed))
+		w.nextDelay = max(w.cfg.Interval, min(elapsed, 10*time.Second))
+		break
+	}
+	if w.compactSliceIdx >= len(w.compactSlices) {
+		w.compactPending = false
+		w.compactSliceIdx = 0
+		w.gauges["compact/pending"].Update(0)
+		w.add("compact/passes", 1)
+		log.Info("Idle posting/directory slice compaction completed", "slices", w.counts["compact/slices"], "skipped", w.counts["compact/skipped_slices"], "passes", w.counts["compact/passes"])
+	}
+	return nil
 }
 
 // runChunk is owned by loop; tests call it only without a running lifecycle.
@@ -304,6 +417,7 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 	boundary := w.cfg.Boundary()
 	if boundary.PrunedThrough < w.target.PrunedThrough || boundary.PrunedThrough < w.completed {
 		w.clearSweep()
+		w.clearCompaction()
 		w.completed = 0
 		w.gauges["completed/block"].Update(0)
 		w.add("resets", 1)
@@ -314,6 +428,7 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 	if boundary.PrunedThrough == 0 || boundary.ProofHead < boundary.PrunedThrough || boundary.ProofHash == (common.Hash{}) || boundary == w.rejected {
 		if w.target.PrunedThrough != 0 || w.completed != 0 {
 			w.clearSweep()
+			w.clearCompaction()
 			w.completed = 0
 			w.gauges["completed/block"].Update(0)
 			w.add("resets", 1)
@@ -323,6 +438,11 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 		return nil
 	}
 	if w.target.PrunedThrough == 0 {
+		if w.compactPending && w.cfg.CompactSlice != nil {
+			if w.cfg.SyncActive != nil && !w.cfg.SyncActive() {
+				return w.runCompactSlice(ctx)
+			}
+		}
 		if boundary.PrunedThrough <= w.completed || (w.completed > 0 && boundary.PrunedThrough-w.completed < w.cfg.MinAdvanceBlocks) {
 			return nil
 		}
@@ -332,12 +452,16 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 		w.startCursor = nil
 		w.pendingHintJump = false
 		w.cursor = nil
+		w.sweepDeletedBytes = 0
 		w.chunksSinceHint = 0
 		if w.cfg.LoadCursorHint != nil {
 			if hint := w.cfg.LoadCursorHint(); rawdb.IsValidStateChangePostingCursor(hint) {
 				w.startCursor = bytes.Clone(hint)
 				w.pendingHintJump = true
 			}
+		}
+		if w.cfg.DirectoryChunk != nil {
+			w.initLiveFilter()
 		}
 		w.gauges["target/block"].Update(prunerUintGauge(boundary.PrunedThrough))
 	}
@@ -359,11 +483,17 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 	if w.directoryPhase {
 		chunkFn = w.cfg.DirectoryChunk
 		chunkLimits.StopKeyInclusive = nil
-	} else if w.pendingHintJump {
-		chunkLimits.MaxScannedRows = 1
-		chunkLimits.StopKeyInclusive = nil
-	} else if w.wrapped && len(w.startCursor) > 0 {
-		chunkLimits.StopKeyInclusive = w.startCursor
+		if w.liveFilter != nil && w.liveFilterReady {
+			chunkLimits.LiveFilter = w.liveFilter
+		}
+	} else {
+		chunkLimits.LiveFilter = w.liveFilter
+		if w.pendingHintJump {
+			chunkLimits.MaxScannedRows = 1
+			chunkLimits.StopKeyInclusive = nil
+		} else if w.wrapped && len(w.startCursor) > 0 {
+			chunkLimits.StopKeyInclusive = w.startCursor
+		}
 	}
 	chunkCtx := ctx
 	if idle {
@@ -424,6 +554,7 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 		}
 		w.anchor = out.Anchor
 		w.cursor = append(w.cursor[:0], out.Result.NextCursor...)
+		w.sweepDeletedBytes += out.Result.BytesDeleted
 		w.add("directory/chunks", 1)
 		w.add("directory/scanned_rows", out.Result.RowsScanned)
 		w.add("directory/scanned_bytes", out.Result.BytesScanned)
@@ -443,6 +574,7 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 	if w.pendingHintJump {
 		w.pendingHintJump = false
 		w.anchor = out.Anchor
+		w.sweepDeletedBytes += out.Result.BytesDeleted
 		w.add("chunks", 1)
 		w.add("deleted/rows", out.Result.RowsDeleted)
 		w.add("deleted/bytes", out.Result.BytesDeleted)
@@ -459,8 +591,7 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 				w.cfg.SaveCursorHint(nil)
 			}
 			if w.cfg.DirectoryChunk != nil {
-				w.directoryPhase = true
-				w.cursor = nil
+				w.enterDirectoryPhase()
 				return nil
 			}
 			w.finishSweep()
@@ -476,6 +607,7 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 	}
 	w.anchor = out.Anchor
 	w.cursor = append(w.cursor[:0], out.Result.NextCursor...)
+	w.sweepDeletedBytes += out.Result.BytesDeleted
 	w.add("chunks", 1)
 	w.add("deleted/rows", out.Result.RowsDeleted)
 	w.add("deleted/bytes", out.Result.BytesDeleted)
@@ -498,8 +630,7 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 			w.cfg.SaveCursorHint(nil)
 		}
 		if w.cfg.DirectoryChunk != nil {
-			w.directoryPhase = true
-			w.cursor = nil
+			w.enterDirectoryPhase()
 			return nil
 		}
 		w.finishSweep()

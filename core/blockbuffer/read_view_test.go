@@ -130,3 +130,39 @@ func BenchmarkBufferReadViewPublication(b *testing.B) {
 		buffer.mu.Unlock()
 	}
 }
+
+func TestBufferVisitOverlayKeysWithPrefix(t *testing.T) {
+	base := rawdb.NewMemoryDatabase()
+	// Durable base key must NOT be visited by overlay-only walker.
+	if err := base.Put([]byte("pfx-durable"), []byte("base")); err != nil {
+		t.Fatal(err)
+	}
+	b := New(base)
+	b.SetMaxInflight(2)
+
+	// Committed layer 1: writes pfx-committed, pfx-tombstoned, other-key.
+	b.BeginBlock([32]byte{1}, 1)
+	for _, k := range []string{"pfx-committed", "pfx-tombstoned", "other-key"} {
+		if err := b.Put([]byte(k), []byte("v1")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.CommitBlock()
+
+	// Inflight layer 2: deletes pfx-tombstoned, writes pfx-inflight.
+	b.BeginBlock([32]byte{2}, 2)
+	if err := b.Delete([]byte("pfx-tombstoned")); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Put([]byte("pfx-inflight"), []byte("v2")); err != nil {
+		t.Fatal(err)
+	}
+
+	seen := make(map[string]int)
+	b.VisitOverlayKeysWithPrefix([]byte("pfx-"), func(key []byte) {
+		seen[string(key)]++
+	})
+	if len(seen) != 2 || seen["pfx-committed"] != 1 || seen["pfx-inflight"] != 1 {
+		t.Fatalf("unexpected overlay keys visited: %+v", seen)
+	}
+}

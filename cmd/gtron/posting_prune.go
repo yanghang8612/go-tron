@@ -52,12 +52,32 @@ type directoryPruneChain interface {
 	PruneStateChangeDirectoryChunkWithAdmission(context.Context, uint64, uint64, common.Hash, common.Hash, []byte, rawdb.StateChangePostingPruneLimits, core.StateChangePostingPruneAdmission) (rawdb.StateChangePostingPruneChunkResult, common.Hash, core.StateChangePostingPruneTimings, error)
 }
 
+type postingCompactChain interface {
+	CompactStateHistoryPostingSlice(context.Context, []byte, []byte) (bool, error)
+}
+
 func runtimePostingPruneChunk(bc postingPruneChain, gate *maintenance.HeavyWorkGate, lockedLoad func() maintenance.StoragePressure) pruning.PostingPruneChunkFunc {
 	return runtimePostingPruneModeChunk(bc.PruneStateChangePostingChunkWithAdmission, gate, lockedLoad)
 }
 
 func runtimeDirectoryPruneChunk(bc directoryPruneChain, gate *maintenance.HeavyWorkGate, lockedLoad func() maintenance.StoragePressure) pruning.PostingPruneChunkFunc {
 	return runtimePostingPruneModeChunk(bc.PruneStateChangeDirectoryChunkWithAdmission, gate, lockedLoad)
+}
+
+func runtimePostingCompactSlice(bc postingCompactChain) func(context.Context, []byte, []byte) error {
+	if bc == nil {
+		return nil
+	}
+	return func(ctx context.Context, start, limit []byte) error {
+		compacted, err := bc.CompactStateHistoryPostingSlice(ctx, start, limit)
+		if err != nil {
+			return err
+		}
+		if !compacted {
+			return pruning.ErrPostingCompactSliceEmpty
+		}
+		return nil
+	}
 }
 
 type postingModePruneCall func(context.Context, uint64, uint64, common.Hash, common.Hash, []byte, rawdb.StateChangePostingPruneLimits, core.StateChangePostingPruneAdmission) (rawdb.StateChangePostingPruneChunkResult, common.Hash, core.StateChangePostingPruneTimings, error)

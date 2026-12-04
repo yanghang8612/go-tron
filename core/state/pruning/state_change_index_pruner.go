@@ -12,9 +12,10 @@ import (
 	"github.com/tronprotocol/go-tron/core/state/snapshots"
 )
 
-// DefaultStateChangeIndexPruneIntervalBlocks keeps the full ordered posting
-// sweep infrequent at the live tip while bounding stale derived-index growth.
-const DefaultStateChangeIndexPruneIntervalBlocks uint64 = 262_144
+// DefaultStateChangeIndexPruneIntervalBlocks aligns derived-index sweeps with
+// HistoryColdDefaultPruneWindow (65,536 blocks, ~2.3 days) so hot posting and
+// directory debt drains regularly without excessive live-tip churn.
+const DefaultStateChangeIndexPruneIntervalBlocks uint64 = 65_536
 
 // StateChangeIndexPruner reclaims immutable packed posting frames after their
 // authoritative hot changesets have moved into cold history.
