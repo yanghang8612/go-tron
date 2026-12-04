@@ -1437,17 +1437,6 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	} else if staged {
 		return result, errors.New("snapshots: staged history source lacks a routed view")
 	}
-	cutoffRange, ok, err := historyCfg.HotHistoryTxRangeForBlock(historyDB, cutoffBlock)
-	if err != nil {
-		return PassResult{}, err
-	}
-	if !ok {
-		return result, nil
-	}
-	if cutoffRange.EndTxNum < cutoffRange.BeginTxNum {
-		return PassResult{}, fmt.Errorf("snapshots: state tx range for block %d is inverted", cutoffBlock)
-	}
-
 	metadataStarted := time.Now()
 	var productionManifest *Manifest
 	if pinned, ok := historyDB.(interface{ PinnedColdManifestView() PinnedManifestView }); ok {
@@ -1460,6 +1449,22 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 			return PassResult{}, err
 		}
 	}
+	cutoffRange, ok, err := historyCfg.HotHistoryTxRangeForBlock(historyDB, cutoffBlock)
+	if err != nil {
+		return PassResult{}, err
+	}
+	if !ok && productionManifest != nil {
+		cutoffRange, ok, err = stateTxRangeForBlockInManifest(ctx, r.cfg.Dir, productionManifest, cutoffBlock)
+		if err != nil {
+			return PassResult{}, err
+		}
+	}
+	if !ok {
+		return result, nil
+	}
+	if cutoffRange.EndTxNum < cutoffRange.BeginTxNum {
+		return PassResult{}, fmt.Errorf("snapshots: state tx range for block %d is inverted", cutoffBlock)
+	}
 	visibleEnd, err := coldSnapshotVisibleTxEndFromManifest(productionManifest, r.cfg.HistoryDataset)
 	result.HistoryMetadataDuration = coldSnapshotPhaseDuration(metadataStarted)
 	if err != nil {
@@ -1471,7 +1476,7 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	}
 	searchFromBlock := uint64(0)
 	if visibleEnd > 0 {
-		previousBuildBlock, hasPreviousBuild, err := r.reconcileSnapshotBuildStageBlock(historyCfg, historyDB, db, visibleEnd, cutoffBlock)
+		previousBuildBlock, hasPreviousBuild, err := r.reconcileSnapshotBuildStageBlock(historyCfg, historyDB, db, productionManifest, visibleEnd, cutoffBlock)
 		if err != nil {
 			return PassResult{}, err
 		}
@@ -2397,10 +2402,11 @@ func (r *Runner) verifiedSnapshotBuildStageBlock(db AggregatorDB) (uint64, bool,
 }
 
 // reconcileSnapshotBuildStageBlock repairs the filesystem-manifest/DB-stage
-// crash boundary. Snap history always publishes complete blocks and retains
-// StateTxRange rows, so the manifest's contiguous visible tx end maps back to
-// exactly one block even if the hash-bound stage write was lost or stale.
-func (r *Runner) reconcileSnapshotBuildStageBlock(cfg DomainCfg, historyDB, stageDB AggregatorDB, visibleEnd, cutoffBlock uint64) (uint64, bool, error) {
+// crash boundary. Snap history always publishes complete blocks, so the
+// manifest's contiguous visible tx end maps back to exactly one block via hot
+// or cold StateTxRange metadata even if the hash-bound stage write was lost or
+// stale or the hot StateTxRange row was already pruned.
+func (r *Runner) reconcileSnapshotBuildStageBlock(cfg DomainCfg, historyDB, stageDB AggregatorDB, manifest *Manifest, visibleEnd, cutoffBlock uint64) (uint64, bool, error) {
 	stageBlock, hasStage, err := r.verifiedSnapshotBuildStageBlock(stageDB)
 	if err != nil {
 		return 0, false, err
@@ -2410,6 +2416,12 @@ func (r *Runner) reconcileSnapshotBuildStageBlock(cfg DomainCfg, historyDB, stag
 		row, ok, readErr := cfg.ReadHotHistoryTxRange(historyDB, stageBlock)
 		if readErr != nil {
 			return 0, false, readErr
+		}
+		if !ok && manifest != nil {
+			row, ok, readErr = stateTxRangeForBlockInManifest(context.Background(), r.cfg.Dir, manifest, stageBlock)
+			if readErr != nil {
+				return 0, false, readErr
+			}
 		}
 		if ok && row != nil && row.EndTxNum == visibleEnd {
 			return stageBlock, true, nil
@@ -2425,14 +2437,30 @@ func (r *Runner) reconcileSnapshotBuildStageBlock(cfg DomainCfg, historyDB, stag
 	if err != nil {
 		return 0, false, err
 	}
-	if !ok {
-		return stageBlock, hasStage, nil
+	var resolved bool
+	if ok {
+		row, hotOK, err := cfg.ReadHotHistoryTxRange(historyDB, recovered)
+		if err != nil {
+			return 0, false, err
+		}
+		if hotOK && row != nil && row.BeginTxNum <= visibleEnd && row.EndTxNum == visibleEnd {
+			resolved = true
+		}
 	}
-	row, ok, err := cfg.ReadHotHistoryTxRange(historyDB, recovered)
-	if err != nil {
-		return 0, false, err
+	if !resolved && manifest != nil {
+		coldRow, coldOK, coldErr := stateTxRangeForTxNumInManifest(context.Background(), r.cfg.Dir, manifest, visibleEnd)
+		if coldErr != nil {
+			return 0, false, coldErr
+		}
+		if coldOK && coldRow != nil && coldRow.BeginTxNum <= visibleEnd && coldRow.EndTxNum == visibleEnd {
+			recovered = coldRow.BlockNum
+			resolved = true
+		}
 	}
-	if !ok || row == nil || row.BeginTxNum > visibleEnd || row.EndTxNum != visibleEnd {
+	if !resolved {
+		if !ok {
+			return stageBlock, hasStage, nil
+		}
 		return 0, false, fmt.Errorf("snapshots: visible history tx %d does not end recovered block %d", visibleEnd, recovered)
 	}
 	hash, err := r.snapshotBuildStageBoundaryHash(stageDB, rawdb.StageSnapshotBuild, recovered)

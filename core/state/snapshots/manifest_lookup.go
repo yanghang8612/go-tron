@@ -15,20 +15,23 @@ import (
 const manifestLookupMaxReferences = 1 << 20
 
 type manifestLookup struct {
-	paths                 []uint32
-	freezer               []uint32 // same descending range order as chainFreezerRefs
-	historyOnce           sync.Once
-	history               *historySourceTable
-	eventOnce             sync.Once
-	events                []uint32 // ascending, non-overlapping event source ranges
-	latestOnce            sync.Once
-	latest                []uint32 // manifest row order of SegmentLatest refs
-	routingOnce           sync.Once
-	metadataRouting       []uint32 // ascending FromTxNum order of SegmentMetadataHistoryRouting refs
-	accountRouting        []uint32 // ascending FromTxNum order of SegmentAccountHistoryRouting refs
-	storageRouting        []uint32 // ascending FromTxNum order of SegmentStorageHistoryRouting refs
-	systemRoutingRow      int32    // -1 none, -2 multiple, >=0 row
-	smallSystemRoutingRow int32    // -1 none, -2 multiple, >=0 row
+	paths                  []uint32
+	freezer                []uint32 // same descending range order as chainFreezerRefs
+	historyOnce            sync.Once
+	history                *historySourceTable
+	eventOnce              sync.Once
+	events                 []uint32 // ascending, non-overlapping event source ranges
+	latestOnce             sync.Once
+	latest                 []uint32 // manifest row order of SegmentLatest refs
+	routingOnce            sync.Once
+	metadataRouting        []uint32 // ascending FromTxNum order of SegmentMetadataHistoryRouting refs
+	accountRouting         []uint32 // ascending FromTxNum order of SegmentAccountHistoryRouting refs
+	storageRouting         []uint32 // ascending FromTxNum order of SegmentStorageHistoryRouting refs
+	systemRoutingRow       int32    // -1 none, -2 multiple, >=0 row
+	smallSystemRoutingRow  int32    // -1 none, -2 multiple, >=0 row
+	txRangeHistoryOnce     sync.Once
+	txRangeHistory         []uint32 // SegmentHistory refs for SegmentDatasetStateDomainChange within [VisibleTxStart, VisibleTxEnd], sorted by FromTxNum asc
+	txRangeHistoryDisjoint bool     // true iff every segment has FromTxNum <= ToTxNum and consecutive pairs satisfy prev.ToTxNum < next.FromTxNum
 }
 
 // manifestLookupView borrows m.Segments. The caller must keep that slice
@@ -366,4 +369,65 @@ func manifestAccountRoutingRef(m *Manifest, from, to uint64) (SegmentRef, bool) 
 		}
 	}
 	return SegmentRef{}, false
+}
+
+// manifestTxRangeHistoryRows returns the manifest row indices of visible
+// state-domain-change history segments sorted by ascending FromTxNum, plus
+// whether their [FromTxNum, ToTxNum] intervals are strictly disjoint.
+func manifestTxRangeHistoryRows(m *Manifest) ([]uint32, bool, bool) {
+	if m == nil || m.lookup == nil {
+		return nil, false, false
+	}
+	index := m.lookup
+	index.txRangeHistoryOnce.Do(func() {
+		count := 0
+		for _, ref := range m.Segments {
+			if ref.Dataset == SegmentDatasetStateDomainChange && ref.Kind == SegmentHistory &&
+				ref.ToTxNum >= m.VisibleTxStart && ref.FromTxNum <= m.VisibleTxEnd {
+				count++
+			}
+		}
+		if count == 0 {
+			index.txRangeHistoryDisjoint = true
+			return
+		}
+		rows := make([]uint32, 0, count)
+		for i, ref := range m.Segments {
+			if ref.Dataset == SegmentDatasetStateDomainChange && ref.Kind == SegmentHistory &&
+				ref.ToTxNum >= m.VisibleTxStart && ref.FromTxNum <= m.VisibleTxEnd {
+				rows = append(rows, uint32(i))
+			}
+		}
+		slices.SortFunc(rows, func(a, b uint32) int {
+			left, right := m.Segments[a], m.Segments[b]
+			if left.FromTxNum < right.FromTxNum {
+				return -1
+			}
+			if left.FromTxNum > right.FromTxNum {
+				return 1
+			}
+			if left.ToTxNum < right.ToTxNum {
+				return -1
+			}
+			if left.ToTxNum > right.ToTxNum {
+				return 1
+			}
+			return int(a) - int(b)
+		})
+		disjoint := true
+		for i, row := range rows {
+			ref := m.Segments[row]
+			if ref.ToTxNum < ref.FromTxNum {
+				disjoint = false
+				break
+			}
+			if i > 0 && ref.FromTxNum <= m.Segments[rows[i-1]].ToTxNum {
+				disjoint = false
+				break
+			}
+		}
+		index.txRangeHistory = rows
+		index.txRangeHistoryDisjoint = disjoint
+	})
+	return index.txRangeHistory, index.txRangeHistoryDisjoint, true
 }

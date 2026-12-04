@@ -1170,6 +1170,14 @@ func stateTxRangeKey(blockNum uint64) []byte {
 	return k
 }
 
+// stateTxRangeDeleteBounds returns the half-open key interval [start, end)
+// covering all state-tx-range-v1- rows in the inclusive block range
+// [firstBlock, lastBlock]. Appending 0x00 to lastBlock's key forms its exact
+// lexicographic successor without overflowing at math.MaxUint64.
+func stateTxRangeDeleteBounds(firstBlock, lastBlock uint64) (start, end []byte) {
+	return stateTxRangeKey(firstBlock), append(stateTxRangeKey(lastBlock), 0)
+}
+
 func stateChangeSetKey(blockNum, seq uint64) []byte {
 	k := make([]byte, len(stateChangeSetPrefix)+16)
 	copy(k, stateChangeSetPrefix)

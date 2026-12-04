@@ -2808,44 +2808,142 @@ func readStateDomainChangeBinaryTxRangeForBlockByIndexFile(dir string, ref Segme
 }
 
 func readStateDomainChangeBinaryTxRangeForBlockByIndexFileContext(ctx context.Context, dir string, ref SegmentRef, indexRef SegmentRef, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+	_, row, found, err := probeStateDomainChangeBinaryTxRangeForBlockContext(ctx, dir, ref, indexRef, blockNum)
+	return row, found, err
+}
+
+// probeStateDomainChangeBinaryTxRangeForBlockContext opens one binary history
+// segment once, extracts its inclusive [firstBlock, lastBlock] bounds from the
+// fixed-width tx-range table (or legacy V1 index endpoints), and if blockNum
+// lies inside those bounds resolves blockNum on the already-open reader without
+// reopening the file.
+func probeStateDomainChangeBinaryTxRangeForBlockContext(ctx context.Context, dir string, ref SegmentRef, indexRef SegmentRef, blockNum uint64) (stateTxRangeSegmentBounds, *rawdb.StateTxRange, bool, error) {
 	if err := contextError(ctx); err != nil {
-		return nil, false, err
+		return stateTxRangeSegmentBounds{}, nil, false, err
 	}
 	if ref.Dataset != SegmentDatasetStateDomainChange || ref.Kind != SegmentHistory {
-		return nil, false, fmt.Errorf("snapshots: state-domain-change binary segment %q is %s/%s, want state-domain-change/history", ref.Path, ref.Dataset, ref.Kind)
+		return stateTxRangeSegmentBounds{}, nil, false, fmt.Errorf("snapshots: state-domain-change binary segment %q is %s/%s, want state-domain-change/history", ref.Path, ref.Dataset, ref.Kind)
 	}
 	if err := validateSegment(ref, ref.FromTxNum, ref.ToTxNum); err != nil {
-		return nil, false, err
+		return stateTxRangeSegmentBounds{}, nil, false, err
 	}
 	segmentFile, segmentSize, segmentHeader, err := openHistorySegmentForReadWithCacheLimitContext(ctx, dir, ref, cbCacheBlocks)
 	if err != nil {
-		return nil, false, err
+		return stateTxRangeSegmentBounds{}, nil, false, err
 	}
 	defer segmentFile.Close()
-	row, hasTableRows, found, err := findStateDomainChangeBinaryTxRangeForBlock(segmentFile, segmentSize, ref, segmentHeader, blockNum)
+
+	count, payloadOffset, err := stateDomainChangeBinaryTxRangeTableBoundsAt(segmentFile, segmentSize, ref, segmentHeader)
 	if err != nil {
-		return nil, false, err
+		return stateTxRangeSegmentBounds{}, nil, false, err
 	}
-	if hasTableRows {
-		return row, found, nil
+	if count > 0 {
+		if payloadOffset > math.MaxInt64 {
+			return stateTxRangeSegmentBounds{}, nil, false, fmt.Errorf("snapshots: state-domain-change binary segment %q tx range table exceeds int64", ref.Path)
+		}
+		firstRow, err := readStateDomainChangeBinaryTxRangeAt(segmentFile, ref, segmentHeader.version, 0)
+		if err != nil {
+			return stateTxRangeSegmentBounds{}, nil, false, err
+		}
+		lastRow := firstRow
+		if count > 1 {
+			lastRow, err = readStateDomainChangeBinaryTxRangeAt(segmentFile, ref, segmentHeader.version, count-1)
+			if err != nil {
+				return stateTxRangeSegmentBounds{}, nil, false, err
+			}
+		}
+		if lastRow.BlockNum < firstRow.BlockNum {
+			return stateTxRangeSegmentBounds{}, nil, false, fmt.Errorf("snapshots: state-domain-change binary segment %q tx ranges are not sorted", ref.Path)
+		}
+		bounds := stateTxRangeSegmentBounds{
+			firstBlock: firstRow.BlockNum,
+			lastBlock:  lastRow.BlockNum,
+			hasBlocks:  true,
+		}
+		if blockNum < bounds.firstBlock || blockNum > bounds.lastBlock {
+			return bounds, nil, false, nil
+		}
+		if blockNum == firstRow.BlockNum {
+			return bounds, firstRow, true, nil
+		}
+		if blockNum == lastRow.BlockNum {
+			return bounds, lastRow, true, nil
+		}
+		row, _, found, err := findStateDomainChangeBinaryTxRangeForBlock(segmentFile, segmentSize, ref, segmentHeader, blockNum)
+		return bounds, row, found, err
 	}
 
 	indexFile, indexHeader, err := openStateDomainChangeBinaryIndexReaderContext(ctx, dir, indexRef)
 	if err != nil {
-		return nil, false, err
+		return stateTxRangeSegmentBounds{}, nil, false, err
 	}
 	defer indexFile.Close()
 	if indexHeader.fromTxNum != ref.FromTxNum || indexHeader.toTxNum != ref.ToTxNum {
-		return nil, false, fmt.Errorf("snapshots: state-domain-change binary index %q range [%d,%d], want [%d,%d]", indexRef.Path, indexHeader.fromTxNum, indexHeader.toTxNum, ref.FromTxNum, ref.ToTxNum)
+		return stateTxRangeSegmentBounds{}, nil, false, fmt.Errorf("snapshots: state-domain-change binary index %q range [%d,%d], want [%d,%d]", indexRef.Path, indexHeader.fromTxNum, indexHeader.toTxNum, ref.FromTxNum, ref.ToTxNum)
 	}
+	if indexHeader.count == 0 {
+		return stateTxRangeSegmentBounds{}, nil, false, nil
+	}
+	indexReader := contextReaderAt{ctx: ctx, r: indexFile}
+	bounds, err := readStateDomainChangeBinaryIndexBlockBounds(segmentFile, segmentSize, indexReader, indexHeader.count)
+	if err != nil {
+		return stateTxRangeSegmentBounds{}, nil, false, err
+	}
+	if !bounds.hasBlocks || blockNum < bounds.firstBlock || blockNum > bounds.lastBlock {
+		return bounds, nil, false, nil
+	}
+	row, found, err := readStateDomainChangeBinaryTxRangeForBlockFromOpenIndex(segmentFile, segmentSize, indexReader, ref, indexHeader.count, blockNum)
+	return bounds, row, found, err
+}
 
-	start, ok, err := stateDomainChangeBinaryIndexBlockLowerBound(segmentFile, segmentSize, contextReaderAt{ctx: ctx, r: indexFile}, indexHeader.count, blockNum)
+func readStateDomainChangeBinaryIndexBlockBounds(segment io.ReaderAt, segmentSize uint64, index io.ReaderAt, count uint64) (stateTxRangeSegmentBounds, error) {
+	if count == 0 {
+		return stateTxRangeSegmentBounds{}, nil
+	}
+	firstEntry, err := readStateDomainChangeBinaryIndexEntryAt(index, 0)
+	if err != nil {
+		return stateTxRangeSegmentBounds{}, err
+	}
+	firstChange, _, err := readStateDomainChangeBinaryRecordAtBoundedIndex(segment, firstEntry.offset, segmentSize, firstEntry.recordIndex)
+	if err != nil {
+		return stateTxRangeSegmentBounds{}, err
+	}
+	if firstChange.TxNum != firstEntry.txNum {
+		return stateTxRangeSegmentBounds{}, fmt.Errorf("snapshots: state-domain-change binary index entry for tx %d read record tx %d", firstEntry.txNum, firstChange.TxNum)
+	}
+	lastBlock := firstChange.BlockNum
+	if count > 1 {
+		lastEntry, err := readStateDomainChangeBinaryIndexEntryAt(index, count-1)
+		if err != nil {
+			return stateTxRangeSegmentBounds{}, err
+		}
+		lastChange, _, err := readStateDomainChangeBinaryRecordAtBoundedIndex(segment, lastEntry.offset, segmentSize, lastEntry.recordIndex)
+		if err != nil {
+			return stateTxRangeSegmentBounds{}, err
+		}
+		if lastChange.TxNum != lastEntry.txNum {
+			return stateTxRangeSegmentBounds{}, fmt.Errorf("snapshots: state-domain-change binary index entry for tx %d read record tx %d", lastEntry.txNum, lastChange.TxNum)
+		}
+		lastBlock = lastChange.BlockNum
+	}
+	if lastBlock < firstChange.BlockNum {
+		return stateTxRangeSegmentBounds{}, fmt.Errorf("snapshots: state-domain-change binary index block bounds inverted [%d,%d]", firstChange.BlockNum, lastBlock)
+	}
+	return stateTxRangeSegmentBounds{
+		firstBlock: firstChange.BlockNum,
+		lastBlock:  lastBlock,
+		hasBlocks:  true,
+	}, nil
+}
+
+func readStateDomainChangeBinaryTxRangeForBlockFromOpenIndex(segmentFile io.ReaderAt, segmentSize uint64, indexReader io.ReaderAt, ref SegmentRef, indexCount, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+	start, ok, err := stateDomainChangeBinaryIndexBlockLowerBound(segmentFile, segmentSize, indexReader, indexCount, blockNum)
 	if err != nil || !ok {
 		return nil, ok, err
 	}
 	var derived *rawdb.StateTxRange
-	for i := start; i < indexHeader.count; i++ {
-		entry, err := readStateDomainChangeBinaryIndexEntryAt(contextReaderAt{ctx: ctx, r: indexFile}, i)
+	for i := start; i < indexCount; i++ {
+		entry, err := readStateDomainChangeBinaryIndexEntryAt(indexReader, i)
 		if err != nil {
 			return nil, false, err
 		}
@@ -2891,6 +2989,250 @@ func readStateDomainChangeBinaryTxRangeForBlockByIndexFileContext(ctx context.Co
 		return derived, true, nil
 	}
 	return nil, false, nil
+}
+
+// iterateStateDomainChangeBinaryTxRangesByBlockRangeContext opens one binary
+// history segment once, returns its block bounds, and streams all tx-range rows
+// with blockNum in [fromBlock, toBlock] in ascending block order.
+func iterateStateDomainChangeBinaryTxRangesByBlockRangeContext(ctx context.Context, dir string, ref SegmentRef, indexRef SegmentRef, fromBlock, toBlock uint64, fn func(*rawdb.StateTxRange) (bool, error)) (stateTxRangeSegmentBounds, bool, error) {
+	if err := contextError(ctx); err != nil {
+		return stateTxRangeSegmentBounds{}, false, err
+	}
+	if ref.Dataset != SegmentDatasetStateDomainChange || ref.Kind != SegmentHistory {
+		return stateTxRangeSegmentBounds{}, false, fmt.Errorf("snapshots: state-domain-change binary segment %q is %s/%s, want state-domain-change/history", ref.Path, ref.Dataset, ref.Kind)
+	}
+	if err := validateSegment(ref, ref.FromTxNum, ref.ToTxNum); err != nil {
+		return stateTxRangeSegmentBounds{}, false, err
+	}
+	segmentFile, segmentSize, segmentHeader, err := openHistorySegmentForReadWithCacheLimitContext(ctx, dir, ref, cbCacheBlocks)
+	if err != nil {
+		return stateTxRangeSegmentBounds{}, false, err
+	}
+	defer segmentFile.Close()
+
+	count, payloadOffset, err := stateDomainChangeBinaryTxRangeTableBoundsAt(segmentFile, segmentSize, ref, segmentHeader)
+	if err != nil {
+		return stateTxRangeSegmentBounds{}, false, err
+	}
+	if count > 0 {
+		if payloadOffset > math.MaxInt64 {
+			return stateTxRangeSegmentBounds{}, false, fmt.Errorf("snapshots: state-domain-change binary segment %q tx range table exceeds int64", ref.Path)
+		}
+		firstRow, err := readStateDomainChangeBinaryTxRangeAt(segmentFile, ref, segmentHeader.version, 0)
+		if err != nil {
+			return stateTxRangeSegmentBounds{}, false, err
+		}
+		lastRow := firstRow
+		if count > 1 {
+			lastRow, err = readStateDomainChangeBinaryTxRangeAt(segmentFile, ref, segmentHeader.version, count-1)
+			if err != nil {
+				return stateTxRangeSegmentBounds{}, false, err
+			}
+		}
+		if lastRow.BlockNum < firstRow.BlockNum {
+			return stateTxRangeSegmentBounds{}, false, fmt.Errorf("snapshots: state-domain-change binary segment %q tx ranges are not sorted", ref.Path)
+		}
+		bounds := stateTxRangeSegmentBounds{
+			firstBlock: firstRow.BlockNum,
+			lastBlock:  lastRow.BlockNum,
+			hasBlocks:  true,
+		}
+		if toBlock < bounds.firstBlock || fromBlock > bounds.lastBlock {
+			return bounds, true, nil
+		}
+		// Binary search for the first table row with BlockNum >= fromBlock.
+		low, high := uint64(0), count
+		if fromBlock <= firstRow.BlockNum {
+			low = 0
+		} else {
+			for low < high {
+				mid := low + (high-low)/2
+				row, err := readStateDomainChangeBinaryTxRangeAt(segmentFile, ref, segmentHeader.version, mid)
+				if err != nil {
+					return bounds, false, err
+				}
+				if row.BlockNum < fromBlock {
+					low = mid + 1
+				} else {
+					high = mid
+				}
+			}
+		}
+		for i := low; i < count; i++ {
+			if err := contextError(ctx); err != nil {
+				return bounds, false, err
+			}
+			var row *rawdb.StateTxRange
+			switch i {
+			case 0:
+				row = firstRow
+			case count - 1:
+				row = lastRow
+			default:
+				row, err = readStateDomainChangeBinaryTxRangeAt(segmentFile, ref, segmentHeader.version, i)
+				if err != nil {
+					return bounds, false, err
+				}
+			}
+			if row.BlockNum > toBlock {
+				break
+			}
+			if row.BlockNum < fromBlock {
+				continue
+			}
+			cont, err := fn(cloneStateTxRangeForSegment(row))
+			if err != nil || !cont {
+				return bounds, cont, err
+			}
+		}
+		return bounds, true, nil
+	}
+
+	indexFile, indexHeader, err := openStateDomainChangeBinaryIndexReaderContext(ctx, dir, indexRef)
+	if err != nil {
+		return stateTxRangeSegmentBounds{}, false, err
+	}
+	defer indexFile.Close()
+	if indexHeader.fromTxNum != ref.FromTxNum || indexHeader.toTxNum != ref.ToTxNum {
+		return stateTxRangeSegmentBounds{}, false, fmt.Errorf("snapshots: state-domain-change binary index %q range [%d,%d], want [%d,%d]", indexRef.Path, indexHeader.fromTxNum, indexHeader.toTxNum, ref.FromTxNum, ref.ToTxNum)
+	}
+	if indexHeader.count == 0 {
+		return stateTxRangeSegmentBounds{}, true, nil
+	}
+	indexReader := contextReaderAt{ctx: ctx, r: indexFile}
+	bounds, err := readStateDomainChangeBinaryIndexBlockBounds(segmentFile, segmentSize, indexReader, indexHeader.count)
+	if err != nil {
+		return stateTxRangeSegmentBounds{}, false, err
+	}
+	if !bounds.hasBlocks || toBlock < bounds.firstBlock || fromBlock > bounds.lastBlock {
+		return bounds, true, nil
+	}
+	cont, err := iterateStateDomainChangeBinaryTxRangesFromOpenIndex(ctx, segmentFile, segmentSize, indexReader, ref, indexHeader.count, fromBlock, toBlock, fn)
+	return bounds, cont, err
+}
+
+func iterateStateDomainChangeBinaryTxRangesFromOpenIndex(ctx context.Context, segmentFile io.ReaderAt, segmentSize uint64, indexReader io.ReaderAt, ref SegmentRef, indexCount, fromBlock, toBlock uint64, fn func(*rawdb.StateTxRange) (bool, error)) (bool, error) {
+	start, ok, err := stateDomainChangeBinaryIndexBlockLowerBound(segmentFile, segmentSize, indexReader, indexCount, fromBlock)
+	if err != nil || !ok {
+		return true, err
+	}
+	var current *rawdb.StateTxRange
+	for i := start; i < indexCount; i++ {
+		if err := contextError(ctx); err != nil {
+			return false, err
+		}
+		entry, err := readStateDomainChangeBinaryIndexEntryAt(indexReader, i)
+		if err != nil {
+			return false, err
+		}
+		offset := entry.offset
+		for j := uint64(0); j < entry.count; j++ {
+			change, nextOffset, err := readStateDomainChangeBinaryRecordAtBoundedIndex(segmentFile, offset, segmentSize, entry.recordIndex+j)
+			if err != nil {
+				return false, err
+			}
+			if change.TxNum != entry.txNum {
+				return false, fmt.Errorf("snapshots: state-domain-change binary index entry for tx %d read record tx %d", entry.txNum, change.TxNum)
+			}
+			if change.BlockNum > toBlock {
+				if current != nil {
+					cont, err := fn(current)
+					return cont, err
+				}
+				return true, nil
+			}
+			if change.BlockNum >= fromBlock {
+				if current != nil && current.BlockNum != change.BlockNum {
+					cont, err := fn(current)
+					if err != nil || !cont {
+						return cont, err
+					}
+					current = nil
+				}
+				if current == nil {
+					current = &rawdb.StateTxRange{
+						BlockNum:   change.BlockNum,
+						BlockHash:  change.BlockHash,
+						BeginTxNum: change.TxNum,
+						EndTxNum:   change.TxNum,
+					}
+				} else {
+					if change.BlockHash != current.BlockHash {
+						return false, fmt.Errorf("snapshots: state-domain-change binary segment %q has multiple hashes for block %d", ref.Path, change.BlockNum)
+					}
+					if change.TxNum < current.BeginTxNum {
+						current.BeginTxNum = change.TxNum
+					}
+					if change.TxNum > current.EndTxNum {
+						current.EndTxNum = change.TxNum
+					}
+				}
+			}
+			offset = nextOffset
+		}
+	}
+	if current != nil {
+		return fn(current)
+	}
+	return true, nil
+}
+
+// readStateDomainChangeBinaryTxRangeForTxNumByIndexFileContext resolves the
+// StateTxRange covering txNum inside one binary history segment using O(log B)
+// lookup in its tx-range table (or V1 index fallback).
+func readStateDomainChangeBinaryTxRangeForTxNumByIndexFileContext(ctx context.Context, dir string, ref SegmentRef, indexRef SegmentRef, txNum uint64) (*rawdb.StateTxRange, bool, error) {
+	if err := contextError(ctx); err != nil {
+		return nil, false, err
+	}
+	if ref.Dataset != SegmentDatasetStateDomainChange || ref.Kind != SegmentHistory {
+		return nil, false, fmt.Errorf("snapshots: state-domain-change binary segment %q is %s/%s, want state-domain-change/history", ref.Path, ref.Dataset, ref.Kind)
+	}
+	if err := validateSegment(ref, ref.FromTxNum, ref.ToTxNum); err != nil {
+		return nil, false, err
+	}
+	segmentFile, segmentSize, segmentHeader, err := openHistorySegmentForReadWithCacheLimitContext(ctx, dir, ref, cbCacheBlocks)
+	if err != nil {
+		return nil, false, err
+	}
+	defer segmentFile.Close()
+	count, _, err := stateDomainChangeBinaryTxRangeTableBoundsAt(segmentFile, segmentSize, ref, segmentHeader)
+	if err != nil {
+		return nil, false, err
+	}
+	if count > 0 {
+		return findStateDomainChangeBinaryTxRangeForTxNumOptional(segmentFile, segmentSize, ref, segmentHeader, txNum)
+	}
+	indexFile, indexHeader, err := openStateDomainChangeBinaryIndexReaderContext(ctx, dir, indexRef)
+	if err != nil {
+		return nil, false, err
+	}
+	defer indexFile.Close()
+	if indexHeader.fromTxNum != ref.FromTxNum || indexHeader.toTxNum != ref.ToTxNum {
+		return nil, false, fmt.Errorf("snapshots: state-domain-change binary index %q range [%d,%d], want [%d,%d]", indexRef.Path, indexHeader.fromTxNum, indexHeader.toTxNum, ref.FromTxNum, ref.ToTxNum)
+	}
+	if indexHeader.count == 0 {
+		return nil, false, nil
+	}
+	indexReader := contextReaderAt{ctx: ctx, r: indexFile}
+	pos, ok, err := stateDomainChangeBinaryIndexLowerBound(indexReader, indexHeader.count, txNum)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	entry, err := readStateDomainChangeBinaryIndexEntryAt(indexReader, pos)
+	if err != nil {
+		return nil, false, err
+	}
+	if entry.txNum != txNum {
+		return nil, false, nil
+	}
+	change, _, err := readStateDomainChangeBinaryRecordAtBoundedIndex(segmentFile, entry.offset, segmentSize, entry.recordIndex)
+	if err != nil {
+		return nil, false, err
+	}
+	if change.TxNum != entry.txNum {
+		return nil, false, fmt.Errorf("snapshots: state-domain-change binary index entry for tx %d read record tx %d", entry.txNum, change.TxNum)
+	}
+	return readStateDomainChangeBinaryTxRangeForBlockFromOpenIndex(segmentFile, segmentSize, indexReader, ref, indexHeader.count, change.BlockNum)
 }
 
 func readStateDomainChangeBinarySegmentByAccessorFile(dir string, ref SegmentRef, accessorRef SegmentRef, lookupKey []byte, fromTxNum, toTxNum uint64) ([]*rawdb.StateDomainChange, error) {
@@ -3443,16 +3785,27 @@ func findStateDomainChangeBinaryTxRangeForBlock(r io.ReaderAt, fileSize uint64, 
 // omitted by v5 records. StateTxRange is monotonic in both block and global
 // txNum order, so a point read needs O(log blocks-per-segment) fixed-width reads.
 func findStateDomainChangeBinaryTxRangeForTxNum(r io.ReaderAt, fileSize uint64, ref SegmentRef, header stateDomainChangeBinaryHeader, txNum uint64) (*rawdb.StateTxRange, error) {
-	count, _, err := stateDomainChangeBinaryTxRangeTableBoundsAt(r, fileSize, ref, header)
+	row, found, err := findStateDomainChangeBinaryTxRangeForTxNumOptional(r, fileSize, ref, header, txNum)
 	if err != nil {
 		return nil, err
+	}
+	if !found {
+		return nil, fmt.Errorf("snapshots: state-domain-change tx %d is not covered by StateTxRange", txNum)
+	}
+	return row, nil
+}
+
+func findStateDomainChangeBinaryTxRangeForTxNumOptional(r io.ReaderAt, fileSize uint64, ref SegmentRef, header stateDomainChangeBinaryHeader, txNum uint64) (*rawdb.StateTxRange, bool, error) {
+	count, _, err := stateDomainChangeBinaryTxRangeTableBoundsAt(r, fileSize, ref, header)
+	if err != nil {
+		return nil, false, err
 	}
 	low, high := uint64(0), count
 	for low < high {
 		mid := low + (high-low)/2
 		row, err := readStateDomainChangeBinaryTxRangeAt(r, ref, header.version, mid)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if row.EndTxNum < txNum {
 			low = mid + 1
@@ -3461,16 +3814,16 @@ func findStateDomainChangeBinaryTxRangeForTxNum(r io.ReaderAt, fileSize uint64, 
 		}
 	}
 	if low >= count {
-		return nil, fmt.Errorf("snapshots: state-domain-change tx %d is not covered by StateTxRange", txNum)
+		return nil, false, nil
 	}
 	row, err := readStateDomainChangeBinaryTxRangeAt(r, ref, header.version, low)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if txNum < row.BeginTxNum || txNum > row.EndTxNum {
-		return nil, fmt.Errorf("snapshots: state-domain-change tx %d is not covered by StateTxRange", txNum)
+		return nil, false, nil
 	}
-	return row, nil
+	return row, true, nil
 }
 
 func readStateDomainChangeBinaryTxRangeAt(r io.ReaderAt, ref SegmentRef, version uint32, index uint64) (*rawdb.StateTxRange, error) {

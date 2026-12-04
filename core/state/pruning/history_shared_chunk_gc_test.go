@@ -121,9 +121,9 @@ func TestWorkerSharedGCIncompleteFirstBucketRetainsQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.HistorySharedChunkGC = true
-	if err := rawdb.DeleteStateTxRange(db, 1536); err != nil {
-		t.Fatal(err)
-	}
+	// Republish cold coverage covering only bucket 2 ([2048..3071]) so bucket 1
+	// genuinely lacks complete coverage in both hot and cold storage.
+	republishSharedGCMissingFirstBucketCoverage(t, w.SnapshotDir, db, 2)
 	queued, probed := 0, 0
 	w.HistoryRangeGuard = func(_ context.Context, _ uint64, work func() error) (bool, error) { return true, work() }
 	w.HistoryRangeQueuedGuard = func(ctx context.Context, through uint64, work func() error) (bool, error) {
@@ -257,9 +257,11 @@ func TestWorkerSharedChunkGCAfterFlushAndBusyRetry(t *testing.T) {
 	if err != nil || first.HistoryChunkGC.Busy != 1 || first.HistoryChunkGC.Retired != 0 {
 		t.Fatalf("first = %+v %v", first, err)
 	}
-	if _, ok, err := rawdb.ReadStateTxRange(db, 1024); err != nil || !ok {
-		t.Fatalf("Snap removed coverage metadata %v %v", ok, err)
+	if _, ok, err := rawdb.ReadStateTxRange(db, 1024); err != nil || ok {
+		t.Fatalf("hot tx range 1024 survived snap prune %v %v", ok, err)
 	}
+	// Even with hot StateTxRange rows pruned, retry resolves cold coverage via
+	// Manager.IterateStateTxRangesByBlockRangeContext and retires the bucket.
 	second, err := w.PruneTo(2050)
 	if err != nil || second.HistoryChunkGC.Retired != 1 || second.DeletedDomainChangeBlocks != 0 {
 		t.Fatalf("retry = %+v %v", second, err)
@@ -281,20 +283,46 @@ func TestWorkerSharedChunkGCRetainsMissingProofAndRepairs(t *testing.T) {
 	if err != nil || !covered {
 		t.Fatalf("complete bucket proof = %v %v", covered, err)
 	}
-	if err := rawdb.DeleteStateTxRange(db, 1536); err != nil {
+	// Write a zero-hash hot tx range row at 1536 (corrupt proof) and verify fail-closed retention.
+	if err := rawdb.WriteStateTxRange(db, 1536, common.Hash{}, 15360, 15362); err != nil {
 		t.Fatal(err)
 	}
 	got := w.pruneHistorySharedChunks(context.Background(), coverage, 2050)
 	if got.NotCovered != 1 || got.Retired != 0 || got.Errors != 0 {
-		t.Fatalf("missing proof = %+v", got)
+		t.Fatalf("corrupt hot proof = %+v", got)
 	}
-	if err := rawdb.WriteStateTxRange(db, 1536, common.Hash{1}, 15360, 15362); err != nil {
+	if err := rawdb.WriteStateTxRange(db, 1536, common.Hash{1, byte(1536 & 0xff)}, 15360, 15362); err != nil {
 		t.Fatal(err)
 	}
 	// Complete proof is still insufficient while any pack/repair remains.
 	got = w.pruneHistorySharedChunks(context.Background(), coverage, 2050)
 	if got.NonEmpty != 1 || got.Retired != 0 {
 		t.Fatalf("live pack = %+v", got)
+	}
+	// Missing cold coverage at 1536 (with hot row deleted) must also retain bucket.
+	if err := rawdb.DeleteStateTxRange(db, 1536); err != nil {
+		t.Fatal(err)
+	}
+	partialDir := t.TempDir()
+	refs1, err := snapshots.BuildStateDomainChangeHistorySegmentsFromDB(db, partialDir, 1024*10, 1535*10+2, "history/state-domain-change-partial-a.seg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs2, err := snapshots.BuildStateDomainChangeHistorySegmentsFromDB(db, partialDir, 1537*10, 2047*10+2, "history/state-domain-change-partial-b.seg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshots.PublishManifest(partialDir, snapshots.NewManifest(1024*10, 2047*10+2, append(refs1, refs2...))); err != nil {
+		t.Fatal(err)
+	}
+	w.SnapshotDir = partialDir
+	partialCoverage, err := w.newSnapshotStateDomainChangeCoverageGate(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = w.pruneHistorySharedChunks(context.Background(), partialCoverage, 2050)
+	if got.NotCovered != 1 || got.Retired != 0 || got.Errors != 0 {
+		t.Fatalf("missing cold+hot proof = %+v", got)
 	}
 }
 
@@ -393,11 +421,11 @@ func TestWorkerSharedChunkGCQueuedBudgetAndMetrics(t *testing.T) {
 
 func TestWorkerSharedChunkGCQueueRequiresEntireCoverage(t *testing.T) {
 	w, db := newSharedGCWorkerBuckets(t, 2)
+	// Omit block 1536 from cold coverage and delete its hot row so bucket 1
+	// genuinely lacks complete coverage while bucket 2 remains fully covered.
+	republishSharedGCMissingFirstBucketCoverage(t, w.SnapshotDir, db, 2)
 	coverage, err := w.newSnapshotStateDomainChangeCoverageGate(context.Background())
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := rawdb.DeleteStateTxRange(db, 1536); err != nil {
 		t.Fatal(err)
 	}
 	var queued []uint64
@@ -412,6 +440,54 @@ func TestWorkerSharedChunkGCQueueRequiresEntireCoverage(t *testing.T) {
 	got := w.pruneHistorySharedChunks(context.Background(), coverage, 3074)
 	if !slices.Equal(queued, []uint64{3071}) || got.NotCovered != 1 || got.NonEmpty != 1 || got.QueuedAttempts != 1 || got.Retired != 0 || got.Errors != 0 {
 		t.Fatalf("covered admission=%v stats=%+v", queued, got)
+	}
+}
+
+func republishSharedGCMissingFirstBucketCoverage(t *testing.T, dir string, db ethdb.KeyValueStore, buckets uint64) {
+	t.Helper()
+	if err := rawdb.DeleteStateTxRange(db, 1536); err != nil {
+		t.Fatal(err)
+	}
+	last := (buckets+1)*rawdb.StateHistoryChunkBucketBlocks - 1
+	// Publish cold coverage only for [2048, last] (bucket 2+), omitting bucket 1.
+	fromTx := uint64(2048) * 10
+	toTx := last*10 + 2
+	// Ensure hot rows for bucket 2 exist if already pruned by earlier pass by
+	// reading from the existing cold manifest if needed.
+	oldMgr, err := snapshots.OpenManager(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wasPruned := false
+	if _, ok, err := rawdb.ReadStateTxRange(db, 2048); err != nil {
+		t.Fatal(err)
+	} else if !ok {
+		wasPruned = true
+		if _, err := oldMgr.RestoreStateDomainHistory(db, fromTx, toTx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refs, err := snapshots.BuildStateDomainChangeHistorySegmentsFromDB(db, dir, fromTx, toTx, "history/state-domain-change-shared-gc-bucket2.seg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := snapshots.NewManifest(fromTx, toTx, refs)
+	if oldManifest := oldMgr.Manifest(); oldManifest != nil && oldManifest.Progress != nil {
+		manifest.Progress = oldManifest.Progress
+	}
+	if err := snapshots.PublishManifest(dir, manifest); err != nil {
+		t.Fatal(err)
+	}
+	// Remove restored bucket 2 hot rows if the caller had already pruned them.
+	if wasPruned {
+		for block := uint64(2048); block <= last; block++ {
+			if err := rawdb.DeleteStateDomainChanges(db, block); err != nil {
+				t.Fatal(err)
+			}
+			if err := rawdb.DeleteStateTxRange(db, block); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }
 

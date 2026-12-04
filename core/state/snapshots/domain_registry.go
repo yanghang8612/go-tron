@@ -67,6 +67,7 @@ type DomainCfg struct {
 	IterateHotHistoryTxRangeBlocks    HotHistoryTxRangeBlockIterator
 	IterateHotHistoryTxRangeBorrowed  HotHistoryTxRangeBlockIterator
 	DeleteHotHistoryTxRange           HotHistoryTxRangeDeleter
+	DeleteHotHistoryTxRangeBlocks     HotHistoryTxRangeBlockRangeDeleter
 	DeleteHotHistoryBlock             HotHistoryBlockDeleter
 	DeleteHotHistoryBlocks            HotHistoryBlocksDeleter
 	IterateHotHistoryTxRangeChanges   HotHistoryTxRangeChangeIterator
@@ -188,6 +189,8 @@ type HotHistoryTxRangeBlockIterator func(db ethdb.Iteratee, fromBlock, toBlock u
 type HotHistoryBlockTxRangeChangeIterator func(db ethdb.Iteratee, fromBlock, toBlock, fromTxNum, toTxNum uint64, fn func(*rawdb.StateDomainChange) (bool, error)) error
 
 type HotHistoryTxRangeDeleter func(db ethdb.KeyValueWriter, blockNum uint64) error
+
+type HotHistoryTxRangeBlockRangeDeleter func(db ethdb.KeyValueWriter, firstBlock, lastBlock uint64) error
 
 type HotHistoryBlockDeleter func(db rawdb.StateKVLatestStore, blockNum uint64) error
 
@@ -456,6 +459,7 @@ func buildDefaultDomainRegistry() DomainRegistry {
 			IterateHotHistoryTxRangeBlocks:    rawdb.IterateStateTxRangesByBlockRange,
 			IterateHotHistoryTxRangeBorrowed:  rawdb.IterateStateTxRangesByBlockRangeBorrowed,
 			DeleteHotHistoryTxRange:           rawdb.DeleteStateTxRange,
+			DeleteHotHistoryTxRangeBlocks:     rawdb.DeleteStateTxRangeBlockRange,
 			DeleteHotHistoryBlock:             rawdb.DeleteStateDomainChanges,
 			DeleteHotHistoryBlocks:            rawdb.DeleteStateDomainChangeBlocks,
 			IterateHotHistoryTxRangeChanges:   rawdb.IterateStateDomainChangesByTxRange,

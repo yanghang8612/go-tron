@@ -3471,10 +3471,19 @@ func (b *TronBackend) stageStatusCanonicalHash(stage rawdb.StageID, progress raw
 	if err != nil {
 		return tcommon.Hash{}, []string{fmt.Sprintf("stateTxRangeError=%q", err.Error())}
 	}
-	if !ok {
-		return tcommon.Hash{}, nil
+	if ok {
+		return row.BlockHash, nil
 	}
-	return row.BlockHash, nil
+	if cold, ok := b.stateColdHistory.(state.StateDomainChangeColdTxRange); ok {
+		coldRow, coldOK, coldErr := cold.StateTxRangeForBlock(progress.BlockNum)
+		if coldErr != nil {
+			return tcommon.Hash{}, []string{fmt.Sprintf("coldStateTxRangeError=%q", coldErr.Error())}
+		}
+		if coldOK {
+			return coldRow.BlockHash, nil
+		}
+	}
+	return tcommon.Hash{}, nil
 }
 
 func (b *TronBackend) stageStatusIssueDetails(rows []jsonrpc.StageStatusRow, orderIssues []rawdb.StageProgressOrderIssue) []jsonrpc.StageStatusIssue {

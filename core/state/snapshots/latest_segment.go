@@ -49,6 +49,8 @@ type Manager struct {
 	chainVerificationCache *ChainFreezerVerificationCache
 	coldRangeCache         *HistoryColdRangeCache
 	immutableReadCache     *ImmutableReadCache
+	txRangeBoundsCache     *stateTxRangeBoundsCache
+	onTxRangeSegmentProbe  func(SegmentRef)
 	eventCanonicalVerifier func(uint64, common.Hash) (bool, error)
 	eventCanonicalScope    func() (eventCanonicalScopePolicy, error)
 }
@@ -1230,6 +1232,7 @@ func OpenManagerWithChainVerificationCache(dir string, verificationCache *ChainF
 		manifestInfo:           info,
 		cache:                  make(map[string]*LatestSegment),
 		chainVerificationCache: verificationCache,
+		txRangeBoundsCache:     newStateTxRangeBoundsCache(stateTxRangeBoundsCacheMaxEntries),
 	}, nil
 }
 
@@ -1257,6 +1260,7 @@ func newPinnedManager(dir string, manifest *Manifest, parentCache *ChainFreezerV
 		pinned:                 true,
 		cache:                  make(map[string]*LatestSegment),
 		chainVerificationCache: parentCache.snapshotPersistent(dir),
+		txRangeBoundsCache:     newStateTxRangeBoundsCache(stateTxRangeBoundsCacheMaxEntries),
 	}
 }
 
@@ -1655,8 +1659,10 @@ func (m *Manager) currentManifest() (*Manifest, error) {
 			m.mu.Lock()
 			m.setManifestLocked(nil, nil)
 			immCache := m.immutableReadCache
+			txBoundsCache := m.txRangeBoundsCache
 			m.mu.Unlock()
 			immCache.PruneToManifest(nil)
+			txBoundsCache.pruneToManifest(nil)
 			return nil, nil
 		}
 		return nil, err
@@ -1674,6 +1680,7 @@ func (m *Manager) currentManifest() (*Manifest, error) {
 		return nil, err
 	}
 	var immCache *ImmutableReadCache
+	var txBoundsCache *stateTxRangeBoundsCache
 	var prunedManifest *Manifest
 	m.mu.Lock()
 	if sameManifestFile(m.manifestInfo, manifestInfo) {
@@ -1682,11 +1689,15 @@ func (m *Manager) currentManifest() (*Manifest, error) {
 		m.setManifestLocked(manifest, manifestInfo)
 		manifest = m.manifest
 		immCache = m.immutableReadCache
+		txBoundsCache = m.txRangeBoundsCache
 		prunedManifest = manifest
 	}
 	m.mu.Unlock()
 	if immCache != nil {
 		immCache.PruneToManifest(prunedManifest)
+	}
+	if txBoundsCache != nil {
+		txBoundsCache.pruneToManifest(prunedManifest)
 	}
 	return manifest, nil
 }

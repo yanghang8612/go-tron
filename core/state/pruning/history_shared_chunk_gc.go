@@ -9,6 +9,7 @@ import (
 	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/state/snapshots"
 )
 
 const (
@@ -224,31 +225,46 @@ func (w Worker) historyChunkBucketCovered(ctx context.Context, coverage *snapsho
 	if w.Policy.RetainHotHistory(last, head) {
 		return false, nil
 	}
-	// ModeSnap deliberately retains StateTxRange rows after hot pack deletion.
-	// Requiring every block provides a bounded, repeatable proof independent of
-	// MaxDeletedHistoryBlock. Missing/legacy metadata conservatively retains the
-	// bucket; neither current head nor an empty history iterator proves coverage.
-	count := uint64(0)
-	complete := true
-	var previousEnd uint64
+	if last < first || last-first+1 != rawdb.StateHistoryChunkBucketBlocks {
+		return false, errors.New("pruning: invalid shared history bucket span")
+	}
+	// Fast path: verify directly from hot StateTxRange rows when all 1,024
+	// blocks are still hot. Requiring every block provides a bounded,
+	// repeatable proof independent of MaxDeletedHistoryBlock. When hot
+	// StateTxRange rows have already been pruned in snap/archive-cold mode,
+	// fall back to cold StateTxRange metadata (O(log S)) while still validating
+	// every block in [first, last] and authenticating cold coverage via
+	// coverage.covers.
+	var (
+		hotCount    uint64
+		hotComplete = true
+		hotCorrupt  bool
+		previousEnd uint64
+	)
 	err := rawdb.IterateStateTxRangesByBlockRangeBorrowed(w.DB, first, last, func(row *rawdb.StateTxRange) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		if count >= rawdb.StateHistoryChunkBucketBlocks || row.BlockNum != first+count || row.BlockHash == (common.Hash{}) || row.EndTxNum < row.BeginTxNum || (count > 0 && row.BeginTxNum <= previousEnd) {
-			complete = false
+		if row.BlockNum < first || row.BlockNum > last || row.BlockHash == (common.Hash{}) || row.EndTxNum < row.BeginTxNum {
+			hotCorrupt = true
 			return false, nil
 		}
-		covered, err := coverage.covers(row.BeginTxNum, row.EndTxNum)
-		if err != nil {
-			return false, err
+		if hotComplete {
+			if hotCount >= rawdb.StateHistoryChunkBucketBlocks || row.BlockNum != first+hotCount || (hotCount > 0 && row.BeginTxNum <= previousEnd) {
+				hotComplete = false
+			} else {
+				covered, err := coverage.covers(row.BeginTxNum, row.EndTxNum)
+				if err != nil {
+					return false, err
+				}
+				if !covered {
+					hotCorrupt = true
+					return false, nil
+				}
+				previousEnd = row.EndTxNum
+			}
 		}
-		if !covered {
-			complete = false
-			return false, nil
-		}
-		previousEnd = row.EndTxNum
-		count++
+		hotCount++
 		return true, nil
 	})
 	if err != nil {
@@ -257,8 +273,63 @@ func (w Worker) historyChunkBucketCovered(ctx context.Context, coverage *snapsho
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
-	if last-first+1 != rawdb.StateHistoryChunkBucketBlocks {
-		return false, errors.New("pruning: invalid shared history bucket span")
+	if hotCorrupt {
+		return false, nil
 	}
-	return complete && count == rawdb.StateHistoryChunkBucketBlocks, nil
+	if hotComplete && hotCount == rawdb.StateHistoryChunkBucketBlocks {
+		return true, nil
+	}
+
+	coldMgr, release, err := w.pinColdManager(coverage)
+	if err != nil {
+		if errors.Is(err, snapshots.ErrHistoryReadLeaseBusy) {
+			return false, nil
+		}
+		return false, err
+	}
+	if coldMgr == nil {
+		return false, nil
+	}
+	defer release()
+
+	coldCount := uint64(0)
+	coldComplete := true
+	var coldPrevEnd uint64
+	err = coldMgr.IterateStateTxRangesByBlockRangeContext(ctx, first, last, func(row *rawdb.StateTxRange) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if coldCount >= rawdb.StateHistoryChunkBucketBlocks || row.BlockNum != first+coldCount || row.BlockHash == (common.Hash{}) || row.EndTxNum < row.BeginTxNum || (coldCount > 0 && row.BeginTxNum <= coldPrevEnd) {
+			coldComplete = false
+			return false, nil
+		}
+		if hotCount > 0 {
+			hotRow, hotPresent, err := rawdb.ReadStateTxRange(w.DB, row.BlockNum)
+			if err != nil {
+				return false, err
+			}
+			if hotPresent && (hotRow == nil || *hotRow != *row) {
+				coldComplete = false
+				return false, nil
+			}
+		}
+		covered, err := coverage.covers(row.BeginTxNum, row.EndTxNum)
+		if err != nil {
+			return false, err
+		}
+		if !covered {
+			coldComplete = false
+			return false, nil
+		}
+		coldPrevEnd = row.EndTxNum
+		coldCount++
+		return true, nil
+	})
+	if err != nil {
+		return false, err
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	return coldComplete && coldCount == rawdb.StateHistoryChunkBucketBlocks, nil
 }

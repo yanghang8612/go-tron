@@ -199,6 +199,9 @@ type Pruner struct {
 	lastPassDuration                  atomic.Int64
 	lastColdPruneProgressLogAt        atomic.Int64
 	coldPruneProgressSuppressed       atomic.Uint64
+
+	coldManagerMu sync.Mutex
+	coldManager   *snapshots.Manager
 }
 
 type prunerMetrics struct {
@@ -454,6 +457,13 @@ func (p *Pruner) Stop() error {
 	}
 	p.once.Do(func() { close(p.quit) })
 	<-p.done
+	p.coldManagerMu.Lock()
+	mgr := p.coldManager
+	p.coldManager = nil
+	p.coldManagerMu.Unlock()
+	if mgr != nil {
+		_ = mgr.Close()
+	}
 	log.Info("Domain state pruner stopped",
 		"passes", p.passes.Load(),
 		"skippedCatchup", p.skippedCatchup.Load(),
@@ -913,6 +923,7 @@ func (p *Pruner) PrunePassContext(ctx context.Context) (stats Stats, err error) 
 		coverageVerificationCache:   p.coverageVerificationCache,
 		coverageVerificationContext: workCtx,
 		coverageVerificationDone:    stopCatchupWatch,
+		coldManager:                 p.coldHistoryManager(),
 	}.PruneToContext(ctx, pruneHead)
 	stopCatchupWatch()
 	if err != nil && errors.Is(err, context.Canceled) && errors.Is(context.Cause(workCtx), errPruneDeferredForCatchup) {
@@ -988,7 +999,10 @@ func (p *Pruner) prunePassLogDecision(pruneHead uint64, stats Stats, now time.Ti
 	}
 	policy := p.cfg.Policy
 	coldHistoryMode := policy.Mode == ModeSnap || (policy.Mode == ModeArchive && policy.HistoryWindow > 0)
-	hasUncommonChanges := stats.DeletedTxRanges > 0 || stats.DeletedCommitmentCheckpoints > 0 || stats.DeletedStateCodeRows > 0
+	hasUncommonChanges := stats.DeletedCommitmentCheckpoints > 0 || stats.DeletedStateCodeRows > 0
+	if !coldHistoryMode {
+		hasUncommonChanges = hasUncommonChanges || stats.DeletedTxRanges > 0
+	}
 	caughtUp := pruneHead >= policy.HistoryWindow && stats.DomainChangePrunedThrough >= pruneHead-policy.HistoryWindow
 	if !coldHistoryMode || hasUncommonChanges || caughtUp {
 		p.lastColdPruneProgressLogAt.Store(now.UnixNano())
@@ -1239,4 +1253,21 @@ func contextWithPruneCancellation(parent context.Context, shouldCancel func() bo
 		<-watch.done
 		cancel(nil)
 	}
+}
+
+func (p *Pruner) coldHistoryManager() *snapshots.Manager {
+	if p == nil || p.cfg.SnapshotDir == "" {
+		return nil
+	}
+	p.coldManagerMu.Lock()
+	defer p.coldManagerMu.Unlock()
+	if p.coldManager != nil {
+		return p.coldManager
+	}
+	mgr, err := snapshots.OpenManager(p.cfg.SnapshotDir)
+	if err != nil {
+		return nil
+	}
+	p.coldManager = mgr
+	return mgr
 }
