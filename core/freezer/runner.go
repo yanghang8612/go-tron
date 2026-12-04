@@ -2830,14 +2830,11 @@ func (r *Runner) pruneFrozenBlockHashes(upTo uint64) error {
 	if deleted > 0 {
 		log.Info("Pruned frozen hot block hash index",
 			"from", start, "to", end, "deleted", deleted, "rangeDelete", usedRange)
-		syncActive := r.cfg.SyncActive != nil && r.cfg.SyncActive()
-		if !syncActive && r.checkStopping() == nil {
-			startKey, limitKey := rawdb.BlockHashRangeBounds(start, end)
-			if err := r.chain.DB().Compact(startKey, limitKey); err != nil {
-				log.Warn("Hot bh-* range compact failed",
-					"from", start, "to", end, "err", err)
-			}
-		}
+		// Do NOT call synchronous db.Compact(startKey, limitKey) here:
+		// manual L0..L6 compactions over ancient bh-* SSTs cannot be canceled
+		// on SIGTERM and can stall Runner.Stop() for 10+ minutes. Pebble's
+		// background compaction picker automatically reclaims DeleteRange
+		// tombstones via RangeDeletionsBytesEstimate (fileCompensation).
 	}
 	return nil
 }
