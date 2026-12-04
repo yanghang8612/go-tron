@@ -65,15 +65,15 @@ type stubBackend struct {
 	// (used to exercise the history-disabled gate at the handler layer).
 	// Otherwise they return the at* values, letting a test assert the
 	// handler routed to the archive path rather than the live one.
-	atErr                error
-	balanceAt            int64
-	balanceAtContext     func(context.Context, common.Address, uint64) (int64, error)
-	estimateAtContext    func(context.Context, *common.Address, *common.Address, []byte, int64, uint64) (uint64, error)
-	traceTxContext       func(context.Context, common.Hash, *tracers.TraceConfig) (interface{}, error)
-	traceBlockContext    func(context.Context, *types.Block, *tracers.TraceConfig) ([]jsonrpc.BlockTraceResult, error)
-	codeAt               []byte
-	storageAt        common.Hash
-	liveErr          error
+	atErr             error
+	balanceAt         int64
+	balanceAtContext  func(context.Context, common.Address, uint64) (int64, error)
+	estimateAtContext func(context.Context, *common.Address, *common.Address, []byte, int64, uint64) (uint64, error)
+	traceTxContext    func(context.Context, common.Hash, *tracers.TraceConfig) (interface{}, error)
+	traceBlockContext func(context.Context, *types.Block, *tracers.TraceConfig) ([]jsonrpc.BlockTraceResult, error)
+	codeAt            []byte
+	storageAt         common.Hash
+	liveErr           error
 
 	// Trace recording (debug namespace): the *At methods capture the parsed
 	// arguments so tests can assert the DebugAPI routed/parsed correctly, and
@@ -1867,5 +1867,123 @@ func TestReceiptContractAddresses(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type fastReceiptStubBackend struct {
+	*stubBackend
+	fastInfo       *corepb.TransactionInfo
+	fastTx         *corepb.Transaction
+	fastBlock      *types.Block
+	fastIndex      int
+	fastBlockInfos []*corepb.TransactionInfo
+	fastCalls      int
+	infoCalls      int
+	txCalls        int
+	blockInfoCalls int
+}
+
+func (b *fastReceiptStubBackend) GetTransactionReceiptData(_ common.Hash) (*corepb.TransactionInfo, *corepb.Transaction, *types.Block, int, []*corepb.TransactionInfo, error) {
+	b.fastCalls++
+	return b.fastInfo, b.fastTx, b.fastBlock, b.fastIndex, b.fastBlockInfos, nil
+}
+
+func (b *fastReceiptStubBackend) GetTransactionInfo(hash common.Hash) (*corepb.TransactionInfo, error) {
+	b.infoCalls++
+	return b.stubBackend.GetTransactionInfo(hash)
+}
+
+func (b *fastReceiptStubBackend) GetTransactionByHash(hash common.Hash) (*corepb.Transaction, *types.Block, int, error) {
+	b.txCalls++
+	return b.stubBackend.GetTransactionByHash(hash)
+}
+
+func (b *fastReceiptStubBackend) GetTransactionInfoByBlockNum(blockNum uint64) ([]*corepb.TransactionInfo, error) {
+	b.blockInfoCalls++
+	return b.stubBackend.GetTransactionInfoByBlockNum(blockNum)
+}
+
+func TestGetTransactionReceiptFastPathParity(t *testing.T) {
+	block, infos := buildReceiptLogIndexBlock()
+	// Strip per-tx IDs on blockInfos to verify compact receipt cumulative progress skips redundant hashing.
+	compactInfos := make([]*corepb.TransactionInfo, len(infos))
+	for i, info := range infos {
+		cloned := proto.Clone(info).(*corepb.TransactionInfo)
+		cloned.Id = nil
+		compactInfos[i] = cloned
+	}
+	targetIdx := 1
+	targetTx := block.Transactions()[targetIdx].Proto()
+	targetHash := block.Transactions()[targetIdx].Hash()
+	targetInfo := proto.Clone(infos[targetIdx]).(*corepb.TransactionInfo)
+	targetInfo.Id = targetHash.Bytes()
+
+	base := &stubBackend{
+		blockNumber: 100,
+		block:       block,
+		tx:          targetTx,
+		txBlock:     block,
+		txIndex:     targetIdx,
+		txInfo:      targetInfo,
+		txInfos:     compactInfos,
+	}
+	fast := &fastReceiptStubBackend{
+		stubBackend:    base,
+		fastInfo:       targetInfo,
+		fastTx:         targetTx,
+		fastBlock:      block,
+		fastIndex:      targetIdx,
+		fastBlockInfos: compactInfos,
+	}
+
+	stdSrv := newTestServer(t, base)
+	defer stdSrv.Close()
+	fastSrv := newTestServer(t, fast)
+	defer fastSrv.Close()
+
+	hashHex := "0x" + targetHash.Hex()
+	wantResp := rpcCall(t, stdSrv, "eth_getTransactionReceipt", []any{hashHex})
+	gotResp := rpcCall(t, fastSrv, "eth_getTransactionReceipt", []any{hashHex})
+
+	wantJSON, _ := json.Marshal(wantResp["result"])
+	gotJSON, _ := json.Marshal(gotResp["result"])
+	if string(gotJSON) != string(wantJSON) {
+		t.Fatalf("fast receipt mismatch:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
+	}
+	if fast.fastCalls != 1 || fast.infoCalls != 0 || fast.txCalls != 0 || fast.blockInfoCalls != 0 {
+		t.Fatalf("unexpected backend call counts: fast=%d info=%d tx=%d blockInfo=%d, want 1/0/0/0",
+			fast.fastCalls, fast.infoCalls, fast.txCalls, fast.blockInfoCalls)
+	}
+
+	// Verify EthAPI reflection path also uses the fast path with identical output.
+	ethAPI := jsonrpc.NewEthAPI(fast, nil)
+	ethResult, err := ethAPI.GetTransactionReceipt(hashHex)
+	if err != nil {
+		t.Fatalf("EthAPI.GetTransactionReceipt: %v", err)
+	}
+	ethJSON, _ := json.Marshal(ethResult)
+	if string(ethJSON) != string(wantJSON) {
+		t.Fatalf("EthAPI fast receipt mismatch:\ngot:  %s\nwant: %s", ethJSON, wantJSON)
+	}
+	if fast.fastCalls != 2 || fast.infoCalls != 0 || fast.txCalls != 0 || fast.blockInfoCalls != 0 {
+		t.Fatalf("unexpected EthAPI call counts: fast=%d info=%d tx=%d blockInfo=%d, want 2/0/0/0",
+			fast.fastCalls, fast.infoCalls, fast.txCalls, fast.blockInfoCalls)
+	}
+
+	// Verify partial fast-path response (legacy/cold fallback with tx==nil) falls back cleanly.
+	fallback := &fastReceiptStubBackend{
+		stubBackend: base,
+		fastInfo:    targetInfo,
+	}
+	fallbackSrv := newTestServer(t, fallback)
+	defer fallbackSrv.Close()
+	fbResp := rpcCall(t, fallbackSrv, "eth_getTransactionReceipt", []any{hashHex})
+	fbJSON, _ := json.Marshal(fbResp["result"])
+	if string(fbJSON) != string(wantJSON) {
+		t.Fatalf("fallback receipt mismatch:\ngot:  %s\nwant: %s", fbJSON, wantJSON)
+	}
+	if fallback.fastCalls != 1 || fallback.txCalls != 1 || fallback.blockInfoCalls != 1 {
+		t.Fatalf("unexpected fallback call counts: fast=%d tx=%d blockInfo=%d, want 1/1/1",
+			fallback.fastCalls, fallback.txCalls, fallback.blockInfoCalls)
 	}
 }

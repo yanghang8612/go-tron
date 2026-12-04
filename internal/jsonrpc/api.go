@@ -887,6 +887,11 @@ func (api *API) ethGetTransactionByBlockHashAndIndex(params json.RawMessage) (in
 	}
 	return transactionByBlockIndex(block, index), nil
 }
+
+type transactionReceiptLookupBackend interface {
+	GetTransactionReceiptData(hash common.Hash) (*corepb.TransactionInfo, *corepb.Transaction, *types.Block, int, []*corepb.TransactionInfo, error)
+}
+
 func (api *API) ethGetTransactionReceipt(params json.RawMessage) (interface{}, error) {
 	var p []string
 	if err := json.Unmarshal(params, &p); err != nil || len(p) < 1 {
@@ -894,17 +899,44 @@ func (api *API) ethGetTransactionReceipt(params json.RawMessage) (interface{}, e
 	}
 	var hash common.Hash
 	copy(hash[:], common.FromHex(p[0]))
+	return getTransactionReceiptRPC(api.backend, hash)
+}
 
-	info, err := api.backend.GetTransactionInfo(hash)
-	if err != nil {
-		return nil, err
-	}
-	if info == nil {
-		return nil, nil // not found → null
-	}
-	tx, block, index, err := api.backend.GetTransactionByHash(hash)
-	if err != nil {
-		return nil, err
+func getTransactionReceiptRPC(backend Backend, hash common.Hash) (interface{}, error) {
+	var (
+		info       *corepb.TransactionInfo
+		tx         *corepb.Transaction
+		block      *types.Block
+		index      int
+		blockInfos []*corepb.TransactionInfo
+		err        error
+	)
+	if fastBackend, ok := backend.(transactionReceiptLookupBackend); ok {
+		info, tx, block, index, blockInfos, err = fastBackend.GetTransactionReceiptData(hash)
+		if err != nil {
+			return nil, err
+		}
+		if info == nil {
+			return nil, nil // not found → null
+		}
+		if tx == nil {
+			tx, block, index, err = backend.GetTransactionByHash(hash)
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		info, err = backend.GetTransactionInfo(hash)
+		if err != nil {
+			return nil, err
+		}
+		if info == nil {
+			return nil, nil // not found → null
+		}
+		tx, block, index, err = backend.GetTransactionByHash(hash)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if tx == nil {
 		return nil, transactionReceiptLookupError(hash)
@@ -926,16 +958,19 @@ func (api *API) ethGetTransactionReceipt(params json.RawMessage) (interface{}, e
 	}
 	var progress receiptProgress
 	if index > 0 {
-		infos, err := api.backend.GetTransactionInfoByBlockNum(block.Number())
-		if err != nil {
-			return nil, err
+		infos := blockInfos
+		if infos == nil {
+			infos, err = backend.GetTransactionInfoByBlockNum(block.Number())
+			if err != nil {
+				return nil, err
+			}
 		}
 		progress, err = receiptProgressFromInfos(block, index, infos)
 		if err != nil {
 			return nil, err
 		}
 	}
-	price, err := api.backend.GasPriceAt(block.Timestamp())
+	price, err := backend.GasPriceAt(block.Timestamp())
 	if err != nil {
 		return nil, err
 	}
@@ -1131,12 +1166,13 @@ func receiptProgressFromInfos(block *types.Block, txIndex int, infos []*corepb.T
 		if infos[i] == nil {
 			return receiptProgress{}, fmt.Errorf("block %d transaction info %d is nil", block.Number(), i)
 		}
-		hash := txs[i].Hash()
 		if err := validateTransactionInfoBlockNumber(block.Number(), infos[i], fmt.Sprintf("block %d transaction %d", block.Number(), i)); err != nil {
 			return receiptProgress{}, err
 		}
-		if err := validateTransactionInfoID(hash, infos[i], fmt.Sprintf("block %d transaction %d", block.Number(), i)); err != nil {
-			return receiptProgress{}, err
+		if len(infos[i].Id) != 0 {
+			if err := validateTransactionInfoID(txs[i].Hash(), infos[i], fmt.Sprintf("block %d transaction %d", block.Number(), i)); err != nil {
+				return receiptProgress{}, err
+			}
 		}
 		progress.add(infos[i])
 	}
@@ -1167,8 +1203,10 @@ func validateTransactionLookupMetadata(hash common.Hash, tx *corepb.Transaction,
 	if tx == nil {
 		return transactionLookupMetadataError(hash, "transaction")
 	}
-	if txHash := types.NewTransactionFromPB(tx).Hash(); txHash != hash {
-		return fmt.Errorf("transaction lookup for %s returned transaction hash %s", rpcHashHex(hash), rpcHashHex(txHash))
+	if tx != txs[index].Proto() {
+		if txHash := types.NewTransactionFromPB(tx).Hash(); txHash != hash {
+			return fmt.Errorf("transaction lookup for %s returned transaction hash %s", rpcHashHex(hash), rpcHashHex(txHash))
+		}
 	}
 	return nil
 }

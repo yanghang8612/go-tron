@@ -510,8 +510,18 @@ func (f *Freezer) HasBoundedTransactionIndexCompaction(maxRows uint64) bool {
 	if f.readonly || f.txIndex == nil || len(f.txIndex.manifestRuns) < 2 {
 		return false
 	}
-	_, ok := selectTransactionIndexMergePair(transactionIndexManifest{Runs: f.txIndex.manifestRuns}, maxRows)
-	return ok
+	var versionAt func(int) (uint32, error)
+	if len(f.txIndex.runs) == len(f.txIndex.manifestRuns) {
+		runs := f.txIndex.runs
+		versionAt = func(i int) (uint32, error) {
+			if runs[i] == nil {
+				return 0, nil
+			}
+			return runs[i].Version(), nil
+		}
+	}
+	_, ok, err := selectTransactionIndexMergePairWithVersions(transactionIndexManifest{Runs: f.txIndex.manifestRuns}, versionAt, maxRows)
+	return err == nil && ok
 }
 
 // TransactionIndexCompactStats summarizes one transaction-index compaction or
@@ -586,7 +596,18 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 	if err := ctx.Err(); err != nil {
 		return stats, err
 	}
-	outcome, merged, err := compactTransactionIndexContext(ctx, f.datadir, maxRows)
+	var knownVersions []uint32
+	f.v2Mu.RLock()
+	if current != nil && len(current.runs) == len(current.manifestRuns) && len(current.runs) >= 2 {
+		knownVersions = make([]uint32, len(current.runs))
+		for i, run := range current.runs {
+			if run != nil {
+				knownVersions[i] = run.Version()
+			}
+		}
+	}
+	f.v2Mu.RUnlock()
+	outcome, merged, err := compactTransactionIndexWithVersionsContext(ctx, f.datadir, maxRows, knownVersions)
 	if err != nil || !merged {
 		return stats, err
 	}

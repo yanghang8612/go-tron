@@ -5,8 +5,23 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
+)
+
+const (
+	// transactionIndexFragmentRunThreshold caps the run count above which idle
+	// compaction first fast-drains small fragments (and consolidates even
+	// strictly-decreasing pathological manifests) before merging multi-GiB runs.
+	// Healthy geometric pyramids on a 100M-block chain stay below ~16 runs.
+	transactionIndexFragmentRunThreshold = 64
+
+	// transactionIndexFragmentFastDrainMaxRows bounds pairs prioritized during
+	// high-fragmentation idle drains so thousands of tiny legacy leaves collapse
+	// rapidly instead of waiting behind multi-hundred-million-row V3 merges.
+	transactionIndexFragmentFastDrainMaxRows = uint64(16_000_000)
 )
 
 // CompactTransactionIndexTail geometrically merges the rightmost adjacent pair
@@ -56,6 +71,10 @@ func CompactTransactionIndexBoundedContext(ctx context.Context, ancientDir strin
 }
 
 func compactTransactionIndexContext(ctx context.Context, ancientDir string, maxRows uint64) (transactionIndexMergeOutcome, bool, error) {
+	return compactTransactionIndexWithVersionsContext(ctx, ancientDir, maxRows, nil)
+}
+
+func compactTransactionIndexWithVersionsContext(ctx context.Context, ancientDir string, maxRows uint64, knownVersions []uint32) (transactionIndexMergeOutcome, bool, error) {
 	var zero transactionIndexMergeOutcome
 	if ctx == nil {
 		ctx = context.Background()
@@ -74,13 +93,37 @@ func compactTransactionIndexContext(ctx context.Context, ancientDir string, maxR
 	if err := validateTransactionIndexManifestContext(ctx, manifest); err != nil {
 		return zero, false, err
 	}
-	mergeAt, ok := selectTransactionIndexMergePair(manifest, maxRows)
+	runsDir := filepath.Join(base, transactionIndexRunsDirectory)
+	var cachedVersions []uint32
+	if len(knownVersions) == len(manifest.Runs) {
+		cachedVersions = knownVersions
+	}
+	versionAt := func(i int) (uint32, error) {
+		if cachedVersions != nil && cachedVersions[i] != 0 {
+			return cachedVersions[i], nil
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		ver, err := readTransactionIndexRunVersion(filepath.Join(runsDir, manifest.Runs[i].File))
+		if err != nil {
+			return 0, err
+		}
+		if cachedVersions == nil {
+			cachedVersions = make([]uint32, len(manifest.Runs))
+		}
+		cachedVersions[i] = ver
+		return ver, nil
+	}
+	mergeAt, ok, err := selectTransactionIndexMergePairWithVersions(manifest, versionAt, maxRows)
+	if err != nil {
+		return zero, false, err
+	}
 	if !ok {
 		return zero, false, nil
 	}
 	leftDecl := manifest.Runs[mergeAt]
 	rightDecl := manifest.Runs[mergeAt+1]
-	runsDir := filepath.Join(base, transactionIndexRunsDirectory)
 	leftPath := filepath.Join(runsDir, leftDecl.File)
 	rightPath := filepath.Join(runsDir, rightDecl.File)
 	left, err := OpenTransactionIndexRun(leftPath)
@@ -117,17 +160,217 @@ func compactTransactionIndexContext(ctx context.Context, ancientDir string, maxR
 }
 
 func selectTransactionIndexMergePair(manifest transactionIndexManifest, maxRows uint64) (int, bool) {
-	for i := len(manifest.Runs) - 2; i >= 0; i-- {
-		left, right := manifest.Runs[i], manifest.Runs[i+1]
+	mergeAt, ok, _ := selectTransactionIndexMergePairWithVersions(manifest, nil, maxRows)
+	return mergeAt, ok
+}
+
+func selectTransactionIndexMergePairWithVersions(
+	manifest transactionIndexManifest,
+	versionAt func(int) (uint32, error),
+	maxRows uint64,
+) (int, bool, error) {
+	if len(manifest.Runs) < 2 {
+		return -1, false, nil
+	}
+	// When unbounded (idle) compaction faces severe fragmentation, drain small
+	// pairs first so thousands of tiny legacy/fragment runs collapse rapidly
+	// before spending budget on multi-GiB merges.
+	if maxRows == 0 && len(manifest.Runs) > transactionIndexFragmentRunThreshold {
+		mergeAt, ok, err := selectTransactionIndexMergePairForLimit(manifest, versionAt, transactionIndexFragmentFastDrainMaxRows)
+		if err != nil || ok {
+			return mergeAt, ok, err
+		}
+	}
+	return selectTransactionIndexMergePairForLimit(manifest, versionAt, maxRows)
+}
+
+func selectTransactionIndexMergePairForLimit(
+	manifest transactionIndexManifest,
+	versionAt func(int) (uint32, error),
+	maxRows uint64,
+) (int, bool, error) {
+	runs := manifest.Runs
+	if len(runs) < 2 {
+		return -1, false, nil
+	}
+
+	// Priority 1: existing rightmost adjacent pair in the same persisted
+	// compaction generation (or legacy size class), keeping steady-state
+	// write amplification strictly O(log N).
+	for i := len(runs) - 2; i >= 0; i-- {
+		left, right := runs[i], runs[i+1]
 		if !transactionIndexRunsCanMerge(left, right) {
 			continue
 		}
-		if maxRows > 0 && (left.Rows > maxRows || right.Rows > maxRows-left.Rows) {
+		if !transactionIndexPairFitsMaxRows(left, right, maxRows) {
 			continue
 		}
-		return i, true
+		return i, true, nil
 	}
-	return -1, false
+
+	// Priority 2a: equal effective compaction level missed by Priority 1
+	// (e.g., CompactionLevelSet=false adjacent to true, or sub-leaf legacy
+	// runs with differing power-of-two block classes).
+	for i := len(runs) - 2; i >= 0; i-- {
+		left, right := runs[i], runs[i+1]
+		if !transactionIndexPairFitsMaxRows(left, right, maxRows) {
+			continue
+		}
+		if effectiveTransactionIndexCompactionLevel(left) == effectiveTransactionIndexCompactionLevel(right) {
+			return i, true, nil
+		}
+	}
+
+	// Priority 2b: geometric level inversion (smaller effective level to the
+	// left of a larger one, e.g. [L3, L0, L1, L2, L3] or [L0, L3]). New runs
+	// append only on the right, so inverted runs are permanently stranded
+	// without cross-level consolidation. Pick the smallest inversion first so
+	// small runs coalesce before touching large neighbors.
+	bestInv := -1
+	for i := 0; i < len(runs)-1; i++ {
+		left, right := runs[i], runs[i+1]
+		if !transactionIndexPairFitsMaxRows(left, right, maxRows) {
+			continue
+		}
+		if effectiveTransactionIndexCompactionLevel(left) >= effectiveTransactionIndexCompactionLevel(right) {
+			continue
+		}
+		if bestInv < 0 || transactionIndexPairSmaller(runs, i, bestInv) {
+			bestInv = i
+		}
+	}
+	if bestInv >= 0 {
+		return bestInv, true, nil
+	}
+
+	// Priority 2c: upgrade stranded legacy V1/V2 runs to V3 even when levels
+	// happen to be strictly decreasing. Prefer pairs where both runs are legacy
+	// (upgrading two files in one merge) before single-legacy pairs, choosing
+	// the smallest combined row count in each tier.
+	if versionAt != nil {
+		bestBothLegacy := -1
+		bestAnyLegacy := -1
+		for i := 0; i < len(runs)-1; i++ {
+			left, right := runs[i], runs[i+1]
+			if !transactionIndexPairFitsMaxRows(left, right, maxRows) {
+				continue
+			}
+			leftVer, err := versionAt(i)
+			if err != nil {
+				return -1, false, err
+			}
+			rightVer, err := versionAt(i + 1)
+			if err != nil {
+				return -1, false, err
+			}
+			leftLegacy := leftVer > 0 && leftVer < transactionIndexVersionV3
+			rightLegacy := rightVer > 0 && rightVer < transactionIndexVersionV3
+			if leftLegacy && rightLegacy {
+				if bestBothLegacy < 0 || transactionIndexPairSmaller(runs, i, bestBothLegacy) {
+					bestBothLegacy = i
+				}
+			} else if leftLegacy || rightLegacy {
+				if bestAnyLegacy < 0 || transactionIndexPairSmaller(runs, i, bestAnyLegacy) {
+					bestAnyLegacy = i
+				}
+			}
+		}
+		if bestBothLegacy >= 0 {
+			return bestBothLegacy, true, nil
+		}
+		if bestAnyLegacy >= 0 {
+			return bestAnyLegacy, true, nil
+		}
+	}
+
+	// Priority 2d: pathological run-count guardrail. Healthy geometric pyramids
+	// never exceed transactionIndexFragmentRunThreshold; if a manifest still
+	// exceeds it, consolidate the smallest adjacent pair.
+	if len(runs) > transactionIndexFragmentRunThreshold {
+		best := -1
+		for i := 0; i < len(runs)-1; i++ {
+			if !transactionIndexPairFitsMaxRows(runs[i], runs[i+1], maxRows) {
+				continue
+			}
+			if best < 0 || transactionIndexPairSmaller(runs, i, best) {
+				best = i
+			}
+		}
+		if best >= 0 {
+			return best, true, nil
+		}
+	}
+
+	return -1, false, nil
+}
+
+func transactionIndexPairFitsMaxRows(left, right transactionIndexManifestRun, maxRows uint64) bool {
+	return maxRows == 0 || (left.Rows <= maxRows && right.Rows <= maxRows-left.Rows)
+}
+
+func transactionIndexPairSmaller(runs []transactionIndexManifestRun, a, b int) bool {
+	rowsA := saturatingAddUint64(runs[a].Rows, runs[a+1].Rows)
+	rowsB := saturatingAddUint64(runs[b].Rows, runs[b+1].Rows)
+	if rowsA != rowsB {
+		return rowsA < rowsB
+	}
+	blocksA := saturatingAddUint64(runs[a].EndBlock-runs[a].StartBlock, runs[a+1].EndBlock-runs[a+1].StartBlock)
+	blocksB := saturatingAddUint64(runs[b].EndBlock-runs[b].StartBlock, runs[b+1].EndBlock-runs[b+1].StartBlock)
+	if blocksA != blocksB {
+		return blocksA < blocksB
+	}
+	return a > b
+}
+
+func saturatingAddUint64(a, b uint64) uint64 {
+	sum, ok := checkedAdd(a, b)
+	if !ok {
+		return math.MaxUint64
+	}
+	return sum
+}
+
+func effectiveTransactionIndexCompactionLevel(run transactionIndexManifestRun) uint32 {
+	if run.CompactionLevelSet {
+		return run.CompactionLevel
+	}
+	return transactionIndexBaseCompactionLevel(run.EndBlock - run.StartBlock)
+}
+
+func mergedTransactionIndexCompactionLevel(left, right transactionIndexManifestRun, mergedBlocks uint64) uint32 {
+	if left.CompactionLevelSet && right.CompactionLevelSet && left.CompactionLevel == right.CompactionLevel {
+		return left.CompactionLevel + 1
+	}
+	leftLevel := effectiveTransactionIndexCompactionLevel(left)
+	rightLevel := effectiveTransactionIndexCompactionLevel(right)
+	level := max(leftLevel, rightLevel)
+	if leftLevel == rightLevel {
+		level = leftLevel + 1
+	}
+	if base := transactionIndexBaseCompactionLevel(mergedBlocks); base > level {
+		level = base
+	}
+	return level
+}
+
+func readTransactionIndexRunVersion(path string) (uint32, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer file.Close()
+	var header [12]byte
+	if _, err := io.ReadFull(file, header[:]); err != nil {
+		return 0, fmt.Errorf("transaction index header: %w", err)
+	}
+	if string(header[:8]) != transactionIndexMagic {
+		return 0, errors.New("transaction index: unsupported magic or version")
+	}
+	version := binary.BigEndian.Uint32(header[8:12])
+	if version != 1 && version != transactionIndexVersionV2 && version != transactionIndexVersionV3 {
+		return 0, errors.New("transaction index: unsupported magic or version")
+	}
+	return version, nil
 }
 
 func transactionIndexRunsCanMerge(left, right transactionIndexManifestRun) bool {
@@ -332,14 +575,12 @@ func publishTransactionIndexMergeContext(ctx context.Context, ancientDir string,
 		return zero, errors.New("transaction index merge: build result does not cover manifest tail")
 	}
 	merged := transactionIndexManifestRun{
-		File:       filepath.Base(result.Path),
-		StartBlock: result.StartBlock,
-		EndBlock:   result.EndBlock,
-		Rows:       result.Rows,
-	}
-	if left.CompactionLevelSet && right.CompactionLevelSet {
-		merged.CompactionLevel = left.CompactionLevel + 1
-		merged.CompactionLevelSet = true
+		File:               filepath.Base(result.Path),
+		StartBlock:         result.StartBlock,
+		EndBlock:           result.EndBlock,
+		Rows:               result.Rows,
+		CompactionLevel:    mergedTransactionIndexCompactionLevel(left, right, result.EndBlock-result.StartBlock),
+		CompactionLevelSet: true,
 	}
 	runs := make([]transactionIndexManifestRun, 0, len(manifest.Runs)-1)
 	runs = append(runs, manifest.Runs[:mergeAt]...)

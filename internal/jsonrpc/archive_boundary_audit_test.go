@@ -351,7 +351,7 @@ func isJSONRPCAllowedBackendHelperArgument(parent ast.Node, expr ast.Expr) bool 
 		return false
 	}
 	switch ident.Name {
-	case "blockByNumberOrHash", "blockReceiptsToRPC":
+	case "blockByNumberOrHash", "blockReceiptsToRPC", "getTransactionReceiptRPC":
 		return true
 	default:
 		return false

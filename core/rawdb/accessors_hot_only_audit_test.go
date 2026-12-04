@@ -388,12 +388,14 @@ func TestProductionColdArchiveReadersUseChainDBBoundary(t *testing.T) {
 		"ReadSectionBloomBitSet":            {},
 		"ReadSectionBloomBitSetStrict":      {},
 		"ReadSectionBloomStrict":            {},
+		"ReadTransactionByHashStrict":       {},
 		"ReadTransactionIndex":              {},
 		"ReadTransactionIndexStrict":        {},
 		"ReadTransactionInfo":               {},
 		"ReadTransactionInfoStrict":         {},
 		"ReadTransactionInfosByBlock":       {},
 		"ReadTransactionInfosByBlockStrict": {},
+		"ReadTransactionReceiptDataStrict":  {},
 	}, map[string]map[string]struct{}{
 		"actuator/actuator.go": {
 			"ReadBlockHashByNumber": {},

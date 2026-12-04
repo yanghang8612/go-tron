@@ -557,51 +557,7 @@ func (e *EthAPI) GetTransactionByBlockHashAndIndex(hashHex, indexHex string) (in
 func (e *EthAPI) GetTransactionReceipt(hashHex string) (interface{}, error) {
 	var hash common.Hash
 	copy(hash[:], common.FromHex(hashHex))
-	info, err := e.backend.GetTransactionInfo(hash)
-	if err != nil {
-		return nil, err
-	}
-	if info == nil {
-		return nil, nil
-	}
-	tx, block, index, err := e.backend.GetTransactionByHash(hash)
-	if err != nil {
-		return nil, err
-	}
-	if tx == nil {
-		return nil, transactionReceiptLookupError(hash)
-	}
-	if block == nil {
-		return nil, fmt.Errorf("transaction receipt exists for %s but transaction block lookup is missing", rpcHashHex(hash))
-	}
-	if index < 0 {
-		return nil, fmt.Errorf("transaction receipt exists for %s but transaction index is missing", rpcHashHex(hash))
-	}
-	if err := validateTransactionLookupMetadata(hash, tx, block, index); err != nil {
-		return nil, err
-	}
-	if err := validateTransactionInfoBlockNumber(block.Number(), info, fmt.Sprintf("transaction receipt %s", rpcHashHex(hash))); err != nil {
-		return nil, err
-	}
-	if err := validateTransactionInfoID(hash, info, fmt.Sprintf("transaction receipt %s", rpcHashHex(hash))); err != nil {
-		return nil, err
-	}
-	var progress receiptProgress
-	if index > 0 {
-		infos, err := e.backend.GetTransactionInfoByBlockNum(block.Number())
-		if err != nil {
-			return nil, err
-		}
-		progress, err = receiptProgressFromInfos(block, index, infos)
-		if err != nil {
-			return nil, err
-		}
-	}
-	price, err := e.backend.GasPriceAt(block.Timestamp())
-	if err != nil {
-		return nil, err
-	}
-	return receiptToRPC(hash, block.Transactions()[index], info, block, index, progress, price), nil
+	return getTransactionReceiptRPC(e.backend, hash)
 }
 
 // GetBlockReceipts serves eth_getBlockReceipts for an Ethereum-compatible block

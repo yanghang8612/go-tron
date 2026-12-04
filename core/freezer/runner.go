@@ -87,7 +87,7 @@ const (
 	defaultV2CatchupMaxSegments         = uint64(16)
 	defaultTxIndexPrefixBits            = uint32(20)
 	defaultTxIndexIdleCompactTimeBudget = 12 * time.Second
-	defaultTxIndexIdleCompactMaxMerges  = 16
+	defaultTxIndexIdleCompactMaxMerges  = 32
 	defaultCatchupMaintenanceInterval   = 5 * time.Minute
 	defaultHeavyMaintenanceStartupDelay = time.Minute
 	defaultHeavyMaintenanceErrorBackoff = 30 * time.Minute

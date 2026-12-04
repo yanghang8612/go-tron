@@ -864,6 +864,9 @@ func ValidateTransactionInfosForBlock(blockNum uint64, txs []*types.Transaction,
 		if tx == nil {
 			return fmt.Errorf("rawdb: nil canonical transaction at block %d index %d during %s", blockNum, txIndex, context)
 		}
+		if len(info.Id) == 0 {
+			continue
+		}
 		if err := validateTransactionInfoEntryHash(blockNum, txIndex, info, tx.Hash(), context); err != nil {
 			return err
 		}

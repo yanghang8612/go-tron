@@ -688,32 +688,16 @@ func (b *TronBackend) TraceTransactionContext(ctx context.Context, hash tcommon.
 			return nil, err
 		}
 	}
-	blockNum, ok, err := rawdb.ReadTransactionIndexStrict(b.chain.chaindb, hash[:])
+	_, block, txIndex, ok, err := rawdb.ReadTransactionByHashStrict(b.chain.chaindb, hash[:])
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
 		return nil, fmt.Errorf("transaction %x not found", hash)
 	}
+	blockNum := block.Number()
 	if blockNum == 0 {
 		return nil, fmt.Errorf("cannot trace a genesis-block transaction")
-	}
-	block, hasBlock, err := rawdb.ReadBlockStrict(b.chain.chaindb, blockNum)
-	if err != nil {
-		return nil, err
-	}
-	if !hasBlock {
-		return nil, fmt.Errorf("block %d not found", blockNum)
-	}
-	txIndex := -1
-	for i, tx := range block.Transactions() {
-		if tx.Hash() == hash {
-			txIndex = i
-			break
-		}
-	}
-	if txIndex < 0 {
-		return nil, fmt.Errorf("transaction %x not found in block %d", hash, blockNum)
 	}
 
 	// Reproduce the tx's pre-state: open the parent block's post-state and replay
@@ -877,23 +861,11 @@ func (b *TronBackend) GetTransactionBlockNumByID(txHash tcommon.Hash) (uint64, b
 }
 
 func (b *TronBackend) indexedTransactionByID(txHash tcommon.Hash) (*corepb.Transaction, uint64, bool, error) {
-	blockNum, ok, err := rawdb.ReadTransactionIndexStrict(b.chain.chaindb, txHash[:])
+	tx, block, _, ok, err := rawdb.ReadTransactionByHashStrict(b.chain.chaindb, txHash[:])
 	if err != nil || !ok {
 		return nil, 0, ok, err
 	}
-	block, hasBlock, err := rawdb.ReadBlockStrict(b.chain.chaindb, blockNum)
-	if err != nil {
-		return nil, 0, false, err
-	}
-	if !hasBlock {
-		return nil, 0, false, fmt.Errorf("block body missing for indexed transaction %x at block %d", txHash, blockNum)
-	}
-	for _, tx := range block.Transactions() {
-		if tx.Hash() == txHash {
-			return tx.Proto(), blockNum, true, nil
-		}
-	}
-	return nil, 0, false, fmt.Errorf("transaction not found in block %d", blockNum)
+	return tx, block.Number(), true, nil
 }
 
 func (b *TronBackend) GetTransactionInfoByID(txHash tcommon.Hash) (*corepb.TransactionInfo, error) {
@@ -4347,26 +4319,14 @@ func (b *TronBackend) GetStorageAtBlockContext(ctx context.Context, addr tcommon
 }
 
 func (b *TronBackend) GetTransactionByHash(hash tcommon.Hash) (*corepb.Transaction, *types.Block, int, error) {
-	blockNum, ok, err := rawdb.ReadTransactionIndexStrict(b.chain.chaindb, hash[:])
+	tx, block, idx, ok, err := rawdb.ReadTransactionByHashStrict(b.chain.chaindb, hash[:])
 	if err != nil {
 		return nil, nil, 0, err
 	}
 	if !ok {
 		return nil, nil, 0, nil // not found
 	}
-	block, hasBlock, err := rawdb.ReadBlockStrict(b.chain.chaindb, blockNum)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	if !hasBlock {
-		return nil, nil, 0, fmt.Errorf("block body missing for indexed transaction %x at block %d", hash, blockNum)
-	}
-	for i, tx := range block.Transactions() {
-		if tx.Hash() == hash {
-			return tx.Proto(), block, i, nil
-		}
-	}
-	return nil, nil, 0, fmt.Errorf("transaction not found in block %d", blockNum)
+	return tx, block, idx, nil
 }
 
 func (b *TronBackend) GetTransactionInfo(hash tcommon.Hash) (*corepb.TransactionInfo, error) {
@@ -4378,6 +4338,20 @@ func (b *TronBackend) GetTransactionInfo(hash tcommon.Hash) (*corepb.Transaction
 		return nil, nil
 	}
 	return info, nil // nil info = not found (not an error)
+}
+
+// GetTransactionReceiptData resolves receipt, transaction, containing block,
+// block-local index, and per-block receipt slice in a single block +
+// TransactionRet read when canonical coverage is available.
+func (b *TronBackend) GetTransactionReceiptData(hash tcommon.Hash) (*corepb.TransactionInfo, *corepb.Transaction, *types.Block, int, []*corepb.TransactionInfo, error) {
+	info, tx, block, idx, blockInfos, ok, err := rawdb.ReadTransactionReceiptDataStrict(b.chain.chaindb, hash[:])
+	if err != nil || !ok {
+		return nil, nil, nil, 0, nil, err
+	}
+	if head := b.chain.CurrentBlock(); head != nil && uint64(info.BlockNumber) > head.Number() {
+		return nil, nil, nil, 0, nil, nil
+	}
+	return info, tx, block, idx, blockInfos, nil
 }
 
 func (b *TronBackend) EstimateGas(from, to *tcommon.Address, data []byte, value int64) (uint64, error) {
