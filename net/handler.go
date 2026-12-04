@@ -61,6 +61,7 @@ type peerState struct {
 	pbftEpochsSent      map[int64]struct{}
 
 	inventoryLimits peerInventoryLimits
+	trxFetchWindow  trxFetchWindow
 
 	spreadMu        sync.Mutex
 	advSpreadBlockA map[tcommon.Hash]struct{}
@@ -104,6 +105,7 @@ type peerState struct {
 
 	rateLimitDrops            atomic.Uint64
 	lastRateLimitSummaryNanos atomic.Int64
+	lastTrxFetchWarnNanos     atomic.Int64
 }
 
 type advBlockHeightSample struct {
@@ -2400,6 +2402,26 @@ func (h *TronHandler) reportPeerRateLimited(ps *peerState, code byte, now time.T
 		"sampleCode", fmt.Sprintf("0x%02x", code))
 }
 
+// reportExcessiveTrxFetch logs a rate-limited warning when a peer fetches more
+// transactions in 10s than we broadcast in the last 60s (mirrors java-tron
+// FetchInvDataMsgHandler's warn-only anomaly check without dropping the batch).
+func (h *TronHandler) reportExcessiveTrxFetch(ps *peerState, fetchCount, maxCount int, now time.Time) {
+	if ps == nil || ps.peer == nil {
+		return
+	}
+	last := ps.lastTrxFetchWarnNanos.Load()
+	if last != 0 && now.Sub(time.Unix(0, last)) < peerRateLimitSummaryInterval {
+		return
+	}
+	if !ps.lastTrxFetchWarnNanos.CompareAndSwap(last, now.UnixNano()) {
+		return
+	}
+	log.Warn("Peer fetching excessive transactions in 10s",
+		"peer", ps.peer.ID(),
+		"fetchCount", fetchCount,
+		"maxCount", maxCount)
+}
+
 func (h *TronHandler) rejectBadProtocol(peer *p2p.Peer, code byte, err error) {
 	log.Debug("Invalid peer message", "peer", peer.ID(), "msg", p2p.MsgName(code), "err", err)
 	h.disconnectPeer(peer, corepb.ReasonCode_BAD_PROTOCOL)
@@ -2499,10 +2521,12 @@ func (h *TronHandler) handleFetchInvData(peer *p2p.Peer, ps *peerState, payload 
 			}
 		}
 	case corepb.Inventory_TRX:
-		if ps != nil && ps.rl != nil && !ps.rl.Allow(p2p.MsgFetchInvData) {
-			h.reportPeerRateLimited(ps, p2p.MsgFetchInvData, time.Now())
-			return
-		}
+		// Align with java-tron FetchInvDataMsgHandler: Inventory_TRX is always
+		// isAdv=true and is NOT gated by the 3/s P2pRateLimiter (which applies
+		// only to !isAdv sync block fetches). Broadcaster flushes INV(TRX) every
+		// 30ms, so healthy peers legitimately reply with >3 FETCH_INV_DATA(TRX)/s.
+		// Requests remain bounded by maxTrxFetchPerPeer and the single-use
+		// advInvSpread whitelist, plus the 10s-vs-60s excessive-fetch warning.
 		if len(inv.Ids) > maxTrxFetchPerPeer {
 			h.rejectBadProtocol(peer, p2p.MsgFetchInvData, fmt.Errorf("trx fetch %d exceeds max %d", len(inv.Ids), maxTrxFetchPerPeer))
 			return
@@ -2517,6 +2541,13 @@ func (h *TronHandler) handleFetchInvData(peer *p2p.Peer, ps *peerState, payload 
 			}
 			for _, id := range inv.Ids {
 				ps.consumeAdvSpread(corepb.Inventory_TRX, tcommon.BytesToHash(id))
+			}
+			now := time.Now()
+			fetchCount := ps.trxFetchWindow.addAndSum(len(inv.Ids), now.Unix())
+			if h.broadcaster != nil {
+				if maxCount := h.broadcaster.RecentTxBroadcastCount(now.Unix()); fetchCount > maxCount {
+					h.reportExcessiveTrxFetch(ps, fetchCount, maxCount, now)
+				}
 			}
 		}
 		batch := make([]*corepb.Transaction, 0, len(inv.Ids))

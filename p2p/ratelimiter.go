@@ -9,7 +9,7 @@ import (
 // Unregistered message types are always permitted.
 // Mirrors java-tron's P2pRateLimiter with the same default rates:
 //   - MsgSyncBlockChain: 3/s
-//   - MsgFetchInvData:   3/s
+//   - MsgFetchInvData:   3/s (sync block fetches only; adv block/tx fetches are gated by advInvSpread)
 //   - MsgDisconnect:     1/s
 type RateLimiter struct {
 	mu      sync.Mutex

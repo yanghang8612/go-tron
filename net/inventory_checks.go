@@ -10,14 +10,69 @@ import (
 )
 
 const (
-	inventoryWindowSeconds = 10
-	transactionInvLimit    = 1000 * inventoryWindowSeconds
-	blockInvLimit          = 10 * inventoryWindowSeconds
+	inventoryWindowSeconds    = 10
+	transactionInvLimit       = 1000 * inventoryWindowSeconds
+	blockInvLimit             = 10 * inventoryWindowSeconds
+	trxFetchWindowSeconds     = 10
+	trxBroadcastWindowSeconds = 60
 )
 
 type inventoryBucket struct {
 	second int64
 	count  int
+}
+
+func addToWindowBuckets(buckets []inventoryBucket, count int, second int64) int {
+	window := int64(len(buckets))
+	slot := &buckets[(second%window+window)%window]
+	if slot.second != second {
+		*slot = inventoryBucket{second: second}
+	}
+	slot.count += count
+	return sumWindowBuckets(buckets, second)
+}
+
+func sumWindowBuckets(buckets []inventoryBucket, second int64) int {
+	window := int64(len(buckets))
+	total := 0
+	for _, bucket := range buckets {
+		if age := second - bucket.second; age >= 0 && age < window {
+			total += bucket.count
+		}
+	}
+	return total
+}
+
+// trxFetchWindow tracks per-peer FETCH_INV_DATA(TRX) element counts over a
+// sliding 10-second window (mirrors java-tron tronInTrxFetchInvDataElement).
+type trxFetchWindow struct {
+	mu      sync.Mutex
+	buckets [trxFetchWindowSeconds]inventoryBucket
+}
+
+func (w *trxFetchWindow) addAndSum(count int, second int64) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return addToWindowBuckets(w.buckets[:], count, second)
+}
+
+// trxBroadcastWindow tracks node-wide broadcast transaction counts over a
+// sliding 60-second window (mirrors java-tron AdvService.trxCount).
+type trxBroadcastWindow struct {
+	mu      sync.Mutex
+	buckets [trxBroadcastWindowSeconds]inventoryBucket
+}
+
+func (w *trxBroadcastWindow) add(count int, second int64) {
+	w.mu.Lock()
+	addToWindowBuckets(w.buckets[:], count, second)
+	w.mu.Unlock()
+}
+
+func (w *trxBroadcastWindow) sum(second int64) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return sumWindowBuckets(w.buckets[:], second)
 }
 
 // peerInventoryLimits counts admitted elements in independent per-type windows.

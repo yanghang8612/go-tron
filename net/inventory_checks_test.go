@@ -65,3 +65,29 @@ func TestInventoryElementLimitsUseIndependentRollingWindows(t *testing.T) {
 		t.Fatal("expired counts or rejected elements still consumed capacity")
 	}
 }
+
+func TestTrxFetchAndBroadcastSlidingWindows(t *testing.T) {
+	const start = int64(2000)
+
+	var fetch trxFetchWindow
+	if got := fetch.addAndSum(5, start); got != 5 {
+		t.Fatalf("fetch sum at start = %d, want 5", got)
+	}
+	if got := fetch.addAndSum(7, start+9); got != 12 {
+		t.Fatalf("fetch sum at start+9 = %d, want 12", got)
+	}
+	// At start+10, the start bucket expires leaving only start+9 (7) + new (2).
+	if got := fetch.addAndSum(2, start+10); got != 9 {
+		t.Fatalf("fetch sum at start+10 = %d, want 9", got)
+	}
+
+	var bcast trxBroadcastWindow
+	bcast.add(10, start)
+	bcast.add(4, start+59)
+	if got := bcast.sum(start + 59); got != 14 {
+		t.Fatalf("broadcast sum at start+59 = %d, want 14", got)
+	}
+	if got := bcast.sum(start + 60); got != 4 {
+		t.Fatalf("broadcast sum at start+60 = %d, want 4", got)
+	}
+}
