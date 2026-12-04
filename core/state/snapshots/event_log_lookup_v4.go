@@ -103,6 +103,8 @@ func detectEventLogCompactLookupFormat(file io.ReaderAt, offset, length, size ui
 		return eventLogLookupV3Format, nil
 	case eventLogLookupV4Magic:
 		return eventLogLookupV4Format, nil
+	case eventLogLookupV5Magic:
+		return eventLogLookupV5Format, nil
 	default:
 		return 0, errors.New("snapshots: unsupported V3 lookup format; compact lookup magic required")
 	}

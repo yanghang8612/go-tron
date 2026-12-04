@@ -191,7 +191,7 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 	}
 	defer releaseReader()
 
-	v5Ref, idxRef, err := buildAnchoredEventLogV5Pair(reader, dir, sel.fromBlock, sel.toBlock, sel.sources)
+	v5Ref, idxRef, err := buildAnchoredEventLogV6Pair(reader, dir, sel.fromBlock, sel.toBlock, sel.sources)
 	releaseReader()
 	if err != nil {
 		return EventLogCompactionResult{}, err
@@ -287,6 +287,14 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 }
 
 func buildAnchoredEventLogV5Pair(reader rawdbEventLogReaderWithAnchor, dir string, fromBlock, toBlock uint64, sources []SegmentRef) (SegmentRef, SegmentRef, error) {
+	return buildAnchoredEventLogCompactPair(reader, dir, fromBlock, toBlock, sources, EventLogSegmentV5Version)
+}
+
+func buildAnchoredEventLogV6Pair(reader rawdbEventLogReaderWithAnchor, dir string, fromBlock, toBlock uint64, sources []SegmentRef) (SegmentRef, SegmentRef, error) {
+	return buildAnchoredEventLogCompactPair(reader, dir, fromBlock, toBlock, sources, EventLogSegmentV6Version)
+}
+
+func buildAnchoredEventLogCompactPair(reader rawdbEventLogReaderWithAnchor, dir string, fromBlock, toBlock uint64, sources []SegmentRef, version uint32) (SegmentRef, SegmentRef, error) {
 	requireAnchor := false
 	for _, ref := range sources {
 		if ref.SourceBlockHash != "" {
@@ -302,7 +310,7 @@ func buildAnchoredEventLogV5Pair(reader rawdbEventLogReaderWithAnchor, dir strin
 			return SegmentRef{}, SegmentRef{}, err
 		}
 	}
-	v5Ref, idxRef, err := buildEventLogV5PairFromReaderWorkers(reader, dir, fromBlock, toBlock, eventLogPayloadWorkers())
+	evRef, idxRef, err := buildEventLogCompactPairFromReaderWorkers(reader, dir, fromBlock, toBlock, version, eventLogPayloadWorkers())
 	if err != nil {
 		return SegmentRef{}, SegmentRef{}, err
 	}
@@ -314,9 +322,9 @@ func buildAnchoredEventLogV5Pair(reader rawdbEventLogReaderWithAnchor, dir strin
 		if current != anchor {
 			return SegmentRef{}, SegmentRef{}, fmt.Errorf("snapshots: event-log compaction terminal source changed at block %d", toBlock)
 		}
-		v5Ref.SourceBlockHash = anchor.Hex()
+		evRef.SourceBlockHash = anchor.Hex()
 	}
-	return v5Ref, idxRef, nil
+	return evRef, idxRef, nil
 }
 
 type rawdbEventLogReaderWithAnchor interface {
@@ -361,7 +369,7 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 
 	isSettled := func(i int) (bool, error) {
 		ver, err := mainVersion(i)
-		if err != nil || ver != EventLogSegmentV5Version {
+		if err != nil || ver < EventLogSegmentV5Version {
 			return false, err
 		}
 		overlapping := eventLogRefsForIndex(idxRefs, refs[i])
@@ -384,7 +392,7 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 		if err != nil {
 			return false, err
 		}
-		if ver != EventLogSegmentV5Version {
+		if ver < EventLogSegmentV5Version {
 			return true, nil
 		}
 		overlapping := eventLogRefsForIndex(idxRefs, refs[i])
@@ -412,7 +420,7 @@ func selectEventLogCompactionRun(dir string, manifest *Manifest, cfg EventLogCom
 			if err != nil {
 				return eventLogCompactionSelection{}, false, err
 			}
-			if ver != EventLogSegmentV5Version {
+			if ver < EventLogSegmentV5Version {
 				hasLegacy = true
 			}
 		}
@@ -704,6 +712,8 @@ func eventLogSegmentVersionFast(dir string, ref SegmentRef) (uint32, error) {
 		return EventLogSegmentV4Version, nil
 	case eventLogMagicV5:
 		return EventLogSegmentV5Version, nil
+	case eventLogMagicV6:
+		return EventLogSegmentV6Version, nil
 	default:
 		return 0, fmt.Errorf("snapshots: event log %q has invalid magic", ref.Path)
 	}

@@ -75,6 +75,10 @@ func buildEventLogV5ChainReplay(chain *rawdb.ChainDB, dir, relPath string, from,
 	return buildEventLogChainReplayVersion(chain, dir, relPath, from, to, EventLogSegmentV5Version)
 }
 
+func buildEventLogV6ChainReplay(chain *rawdb.ChainDB, dir, relPath string, from, to uint64) (ref SegmentRef, err error) {
+	return buildEventLogChainReplayVersion(chain, dir, relPath, from, to, EventLogSegmentV6Version)
+}
+
 func buildEventLogChainReplayVersion(chain *rawdb.ChainDB, dir, relPath string, from, to uint64, version uint32) (ref SegmentRef, err error) {
 	snapshot, err := chain.NewKeyValueSnapshot()
 	if errors.Is(err, pointread.ErrKeyValueSnapshotUnsupported) {
@@ -99,10 +103,18 @@ func buildEventLogChainReplayVersion(chain *rawdb.ChainDB, dir, relPath string, 
 }
 
 func buildEventLogV5PairChainReplay(chain *rawdb.ChainDB, dir string, from, to uint64) (eventRef, indexRef SegmentRef, err error) {
+	return buildEventLogCompactPairChainReplay(chain, dir, from, to, EventLogSegmentV5Version)
+}
+
+func buildEventLogV6PairChainReplay(chain *rawdb.ChainDB, dir string, from, to uint64) (eventRef, indexRef SegmentRef, err error) {
+	return buildEventLogCompactPairChainReplay(chain, dir, from, to, EventLogSegmentV6Version)
+}
+
+func buildEventLogCompactPairChainReplay(chain *rawdb.ChainDB, dir string, from, to uint64, version uint32) (eventRef, indexRef SegmentRef, err error) {
 	snapshot, err := chain.NewKeyValueSnapshot()
 	if errors.Is(err, pointread.ErrKeyValueSnapshotUnsupported) {
 		eventReplayMetrics.unavailable.Inc(1)
-		return buildEventLogV5PairFromReaderWorkers(eventLogV3ChainReader{chain: chain, identities: newEventLogChainIdentityCache()}, dir, from, to, eventLogPayloadWorkers())
+		return buildEventLogCompactPairFromReaderWorkers(eventLogV3ChainReader{chain: chain, identities: newEventLogChainIdentityCache()}, dir, from, to, version, eventLogPayloadWorkers())
 	}
 	if err != nil {
 		return eventRef, indexRef, err
@@ -117,7 +129,7 @@ func buildEventLogV5PairChainReplay(chain *rawdb.ChainDB, dir string, from, to u
 	view.KeyValueStore = eventLogSnapshotStore{KeyValueStore: chain.KeyValueStore, snapshot: snapshot}
 	replay := &eventLogBuildReplay{EventLogReader: eventLogV3ChainReader{chain: &view, identities: newEventLogChainIdentityCache()}, limit: eventLogReplayMemory}
 	defer eventReplayMetrics.record(replay)
-	return buildEventLogV5PairFromReaderWorkers(replay, dir, from, to, eventLogPayloadWorkers())
+	return buildEventLogCompactPairFromReaderWorkers(replay, dir, from, to, version, eventLogPayloadWorkers())
 }
 
 // A build-local cache of owned verified rows. Exceeding the charged budget

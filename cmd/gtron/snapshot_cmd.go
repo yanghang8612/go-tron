@@ -174,8 +174,8 @@ var (
 	}
 	snapshotEventLogVersionFlag = &cli.UintFlag{
 		Name:    "snapshot.event-log.version",
-		Usage:   "Main event-log snapshot writer version: 2 (legacy), 4 (topic-deduplicated dictionary + framed Zstd), or 5 (compressed row/lookup + bloom sidecar)",
-		Value:   statesnapshots.EventLogSegmentV5Version,
+		Usage:   "Main event-log snapshot writer version: 2 (legacy), 4 (topic-deduplicated dictionary + framed Zstd), 5 (compressed row/lookup + bloom sidecar), or 6 (unified 32B topic dictionary + Zstd-framed/chunked postings + bloom sidecar)",
+		Value:   statesnapshots.EventLogSegmentV6Version,
 		EnvVars: []string{"GTRON_SNAPSHOT_EVENT_LOG_VERSION"},
 	}
 	snapshotCompactEventLogsFlag = &cli.BoolFlag{
@@ -1892,8 +1892,8 @@ func snapshotCompactEventLogsCmd(ctx *cli.Context) error {
 
 func snapshotEventLogBuildVersion(ctx *cli.Context) (uint32, error) {
 	version := uint32(ctx.Uint("snapshot.event-log.version"))
-	if version != statesnapshots.EventLogSegmentVersion && version != statesnapshots.EventLogSegmentV4Version && version != statesnapshots.EventLogSegmentV5Version {
-		return 0, fmt.Errorf("--snapshot.event-log.version must be 2, 4, or 5, got %d", version)
+	if version != statesnapshots.EventLogSegmentVersion && version != statesnapshots.EventLogSegmentV4Version && version != statesnapshots.EventLogSegmentV5Version && version != statesnapshots.EventLogSegmentV6Version {
+		return 0, fmt.Errorf("--snapshot.event-log.version must be 2, 4, 5, or 6, got %d", version)
 	}
 	return version, nil
 }

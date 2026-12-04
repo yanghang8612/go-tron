@@ -569,9 +569,13 @@ func TestRestoreChainFreezerManifestPrefersColdLookupIndexes(t *testing.T) {
 		t.Fatalf("StageChainFreezer row after cold-index restore = %+v ok=%v err=%v, want block1 hash", row, ok, err)
 	}
 
+	hotOnly := rawdb.NewChainDB(indexDB, rawdb.NoopAncient{})
+	if num := rawdb.ReadBlockNumber(hotOnly, block1.Hash()); num != nil {
+		t.Fatalf("ReadBlockNumber hot-only without sidecar = %v, want nil hot lookup", num)
+	}
 	chainDB := rawdb.NewChainDB(indexDB, rawdb.NewFreezerReader(dst))
-	if num := rawdb.ReadBlockNumber(chainDB, block1.Hash()); num != nil {
-		t.Fatalf("ReadBlockNumber without sidecar = %v, want nil hot lookup", num)
+	if num := rawdb.ReadBlockNumber(chainDB, block1.Hash()); num == nil || *num != 1 {
+		t.Fatalf("ReadBlockNumber with ancient fallback = %v, want 1", num)
 	}
 	if idx := rawdb.ReadTransactionIndex(chainDB, txHash[:]); idx != nil {
 		t.Fatalf("ReadTransactionIndex without sidecar = %v, want nil hot lookup", idx)

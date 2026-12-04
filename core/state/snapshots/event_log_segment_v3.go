@@ -120,9 +120,11 @@ type eventLogV3Reader struct {
 	addressLookupVersion int
 	addressLookupV3      eventLogV3LookupV2Header
 	addressLookupV4      eventLogLookupV4Header
+	addressLookupV5      eventLogLookupV5Header
 	topicLookupVersion   int
 	topicLookup          eventLogV3LookupV2Header
 	topicLookupV4        eventLogLookupV4Header
+	topicLookupV5        eventLogLookupV5Header
 	topicBlockKeys       uint32
 	cacheTopicIndex      map[uint64]int
 	cacheTopicSlots      []eventLogV4TopicCacheSlot
@@ -283,6 +285,15 @@ func BuildEventLogV5SegmentFromChain(chain *rawdb.ChainDB, dir, relPath string, 
 	})
 }
 
+func BuildEventLogV6SegmentFromChain(chain *rawdb.ChainDB, dir, relPath string, fromBlock, toBlock uint64) (SegmentRef, error) {
+	if chain == nil {
+		return SegmentRef{}, errors.New("snapshots: nil chain database")
+	}
+	return buildAnchoredEventLogFromChain(chain, toBlock, func() (SegmentRef, error) {
+		return buildEventLogV6ChainReplay(chain, dir, relPath, fromBlock, toBlock)
+	})
+}
+
 type EventLogV4PhysicalStats struct {
 	HeaderBytes             uint64 `json:"headerBytes"`
 	BlockDictionaryBytes    uint64 `json:"blockDictionaryBytes"`
@@ -324,7 +335,7 @@ func InspectEventLogV4Physical(dir string, ref SegmentRef) (EventLogV4PhysicalSt
 			return EventLogV4PhysicalStats{}, err
 		}
 		storedLen := frame.dataLen
-		if seg.header.version == EventLogSegmentV5Version {
+		if seg.header.version >= EventLogSegmentV5Version {
 			storedLen &^= eventLogV5FrameStoredRaw
 		}
 		out.MaxRowFrameReadBytes = max(out.MaxRowFrameReadBytes, uint64(storedLen))
@@ -362,6 +373,10 @@ func maxEventLogV3LookupKeyAtRead(file io.ReaderAt, offset, length, size uint64,
 	if err != nil {
 		return 0, err
 	}
+	if format == eventLogLookupV5Format {
+		physKeySize, unified := eventLogLookupV5Spec(keySize)
+		return maxEventLogLookupV5KeyAtRead(file, offset, length, size, physKeySize, unified)
+	}
 	if format == eventLogLookupV4Format {
 		return maxEventLogLookupV4KeyAtRead(file, offset, length, size, keySize)
 	}
@@ -385,6 +400,10 @@ func maxEventLogV3LookupRead(file io.ReaderAt, offset, length, size uint64, keyS
 	format, err := detectEventLogCompactLookupFormat(file, offset, length, size)
 	if err != nil {
 		return 0, err
+	}
+	if format == eventLogLookupV5Format {
+		physKeySize, unified := eventLogLookupV5Spec(keySize)
+		return maxEventLogLookupV5Read(file, offset, length, size, physKeySize, unified)
 	}
 	if format == eventLogLookupV4Format {
 		return maxEventLogLookupV4Read(file, offset, length, size, keySize)
@@ -450,7 +469,15 @@ type eventLogLookupAny interface {
 }
 
 func buildEventLogV5PairFromReaderWorkers(reader rawdb.EventLogReader, dir string, fromBlock, toBlock uint64, workers int) (SegmentRef, SegmentRef, error) {
-	eventRef, addressKeys, topicKeys, err := buildEventLogCompactSegmentWithKeys(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, EventLogSegmentV5Version, workers)
+	return buildEventLogCompactPairFromReaderWorkers(reader, dir, fromBlock, toBlock, EventLogSegmentV5Version, workers)
+}
+
+func buildEventLogV6PairFromReaderWorkers(reader rawdb.EventLogReader, dir string, fromBlock, toBlock uint64, workers int) (SegmentRef, SegmentRef, error) {
+	return buildEventLogCompactPairFromReaderWorkers(reader, dir, fromBlock, toBlock, EventLogSegmentV6Version, workers)
+}
+
+func buildEventLogCompactPairFromReaderWorkers(reader rawdb.EventLogReader, dir string, fromBlock, toBlock uint64, version uint32, workers int) (SegmentRef, SegmentRef, error) {
+	eventRef, addressKeys, topicKeys, err := buildEventLogCompactSegmentWithKeys(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, version, workers)
 	if err != nil {
 		return SegmentRef{}, SegmentRef{}, err
 	}
@@ -481,11 +508,22 @@ func BuildEventLogV5SegmentFromReader(reader rawdb.EventLogReader, dir, relPath 
 	return ref, err
 }
 
+// BuildEventLogV6SegmentFromReader writes a V6 event-log segment with Lookup V5
+// (unified 32-byte topic dictionary + Zstd-framed/chunked postings).
+func BuildEventLogV6SegmentFromReader(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64) (SegmentRef, error) {
+	ref, _, _, err := buildEventLogCompactSegmentWithKeys(reader, dir, relPath, fromBlock, toBlock, EventLogSegmentV6Version, eventLogPayloadWorkers())
+	return ref, err
+}
+
 func buildEventLogVersionFromReader(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64, version uint32) (SegmentRef, error) {
-	if version == EventLogSegmentV5Version {
+	switch version {
+	case EventLogSegmentV6Version:
+		return BuildEventLogV6SegmentFromReader(reader, dir, relPath, fromBlock, toBlock)
+	case EventLogSegmentV5Version:
 		return BuildEventLogV5SegmentFromReader(reader, dir, relPath, fromBlock, toBlock)
+	default:
+		return BuildEventLogV4SegmentFromReader(reader, dir, relPath, fromBlock, toBlock)
 	}
-	return BuildEventLogV4SegmentFromReader(reader, dir, relPath, fromBlock, toBlock)
 }
 
 func buildEventLogV4SegmentFromReaderWorkers(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64, workers int) (SegmentRef, error) {
@@ -543,9 +581,28 @@ func buildEventLogCompactSegmentWithKeys(reader rawdb.EventLogReader, dir, relPa
 		topicKeys = append(topicKeys, key)
 	}
 	sort.Strings(topicKeys)
-	topicIDs := make(map[string]uint64, len(topicKeys))
-	for i, key := range topicKeys {
-		topicIDs[key] = uint64(i)
+	var topicIDs map[string]uint64
+	var topicValueKeys []string
+	if version == EventLogSegmentV6Version {
+		seenHashes := make(map[string]struct{}, len(topicKeys))
+		topicValueKeys = make([]string, 0, len(topicKeys))
+		for _, key := range topicKeys {
+			hashKey := key[8:]
+			if _, ok := seenHashes[hashKey]; !ok {
+				seenHashes[hashKey] = struct{}{}
+				topicValueKeys = append(topicValueKeys, hashKey)
+			}
+		}
+		sort.Strings(topicValueKeys)
+		topicIDs = make(map[string]uint64, len(topicValueKeys))
+		for i, hashKey := range topicValueKeys {
+			topicIDs[hashKey] = uint64(i)
+		}
+	} else {
+		topicIDs = make(map[string]uint64, len(topicKeys))
+		for i, key := range topicKeys {
+			topicIDs[key] = uint64(i)
+		}
 	}
 
 	leafDir := filepath.Join(dir, filepath.Dir(ref.Path))
@@ -564,7 +621,7 @@ func buildEventLogCompactSegmentWithKeys(reader rawdb.EventLogReader, dir, relPa
 	defer func() { _ = payloadData.Close(); _ = os.Remove(payloadName) }()
 
 	rowFrameRows := uint64(eventLogV3RowFrameRows)
-	if version == EventLogSegmentV5Version {
+	if version >= EventLogSegmentV5Version {
 		rowFrameRows = eventLogV5RowFrameRows
 	}
 	rowFrames, payloadFrames, addressPostings, topicPostings, err := writeEventLogV3FramesWithVersion(reader, fromBlock, toBlock, rowCount, version, rowFrameRows, blockIDs, txHashes, addressIDs, topicIDs, addresses, topics, rowData, payloadData, workers)
@@ -572,7 +629,19 @@ func buildEventLogCompactSegmentWithKeys(reader rawdb.EventLogReader, dir, relPa
 		return SegmentRef{}, nil, nil, err
 	}
 	var addressLookup, topicLookup eventLogLookupAny
-	if version == EventLogSegmentV5Version {
+	switch version {
+	case EventLogSegmentV6Version:
+		addressLookup, err = buildEventLogLookupV5(leafDir, "event-log-v6-address", eventLogAddressLookupKeySize, addressPostings)
+		if err != nil {
+			return SegmentRef{}, nil, nil, err
+		}
+		defer addressLookup.close()
+		topicLookup, err = buildEventLogLookupV5UnifiedTopics(leafDir, "event-log-v6-topic", topicValueKeys, topicPostings)
+		if err != nil {
+			return SegmentRef{}, nil, nil, err
+		}
+		defer topicLookup.close()
+	case EventLogSegmentV5Version:
 		addressLookup, err = buildEventLogLookupV4(leafDir, "event-log-v5-address", eventLogAddressLookupKeySize, addressPostings)
 		if err != nil {
 			return SegmentRef{}, nil, nil, err
@@ -583,7 +652,7 @@ func buildEventLogCompactSegmentWithKeys(reader rawdb.EventLogReader, dir, relPa
 			return SegmentRef{}, nil, nil, err
 		}
 		defer topicLookup.close()
-	} else {
+	default:
 		addressLookup, err = buildEventLogV3Lookup(leafDir, "event-log-v3-address", eventLogAddressLookupKeySize, addressPostings)
 		if err != nil {
 			return SegmentRef{}, nil, nil, err
@@ -791,7 +860,7 @@ func writeEventLogV3FramesWithVersion(reader rawdb.EventLogReader, fromBlock, to
 			return nil
 		}
 		raw := encodeEventLogV3Rows(rowBuf)
-		if version == EventLogSegmentV5Version {
+		if version >= EventLogSegmentV5Version {
 			if len(raw) >= int(eventLogV5FrameStoredRaw) {
 				return errors.New("snapshots: V5 row frame exceeds uint32 length limit")
 			}
@@ -883,9 +952,13 @@ func writeEventLogV3FramesWithVersion(reader rawdb.EventLogReader, fromBlock, to
 			var topic common.Hash
 			copy(topic[:], rawTopic)
 			key := string(eventLogTopicLookupKey(uint64(position), topic))
-			topicID, ok := topicIDs[key]
+			dictKey := key
+			if version == EventLogSegmentV6Version {
+				dictKey = string(topic[:])
+			}
+			topicID, ok := topicIDs[dictKey]
 			if !ok {
-				return false, fmt.Errorf("snapshots: missing V4 topic dictionary entry position=%d topic=%x", position, topic)
+				return false, fmt.Errorf("snapshots: missing V%d topic dictionary entry position=%d topic=%x", version, position, topic)
 			}
 			topicArena = append(topicArena, topicID)
 			topicRows, seenTopic := topicPostings[key]
@@ -1164,6 +1237,8 @@ func writeEventLogAnyLookup(w *os.File, sectionOffset uint64, lookup eventLogLoo
 		return writeEventLogV3Lookup(w, sectionOffset, b)
 	case *eventLogLookupV4Build:
 		return writeEventLogLookupV4(w, sectionOffset, b)
+	case *eventLogLookupV5Build:
+		return writeEventLogLookupV5(w, sectionOffset, b)
 	default:
 		return fmt.Errorf("snapshots: unsupported lookup builder %T", lookup)
 	}
@@ -1275,9 +1350,12 @@ func writeEventLogV3LookupV2(w *os.File, sectionOffset uint64, b *eventLogV3Look
 
 func writeEventLogV3HeaderWithVersion(w io.Writer, version uint32, h eventLogV3Header) error {
 	var raw [eventLogV3HeaderSize]byte
-	if version == EventLogSegmentV5Version {
+	switch version {
+	case EventLogSegmentV6Version:
+		copy(raw[:8], eventLogMagicV6[:])
+	case EventLogSegmentV5Version:
 		copy(raw[:8], eventLogMagicV5[:])
-	} else {
+	default:
 		copy(raw[:8], eventLogMagicV4[:])
 	}
 	values := []uint64{h.fromBlock, h.toBlock, h.rowCount, h.rowFrameRows, h.payloadTarget, h.blockDictOffset, h.blockDictLength, h.txDictOffset, h.txDictLength, h.rowDirOffset, h.rowDirLength, h.rowDataOffset, h.rowDataLength, h.payloadDirOffset, h.payloadDirLength, h.payloadDataOffset, h.payloadDataLength, h.addressIndexOffset, h.addressIndexLength, h.topicIndexOffset, h.topicIndexLength}
@@ -1305,7 +1383,7 @@ func validateEventLogV3Header(ref SegmentRef, version uint32, h eventLogV3Header
 		return fmt.Errorf("snapshots: V%d event log %q range [%d,%d], want [%d,%d]", version, ref.Path, h.fromBlock, h.toBlock, ref.FromTxNum, ref.ToTxNum)
 	}
 	wantFrameRows := uint64(eventLogV3RowFrameRows)
-	if version == EventLogSegmentV5Version {
+	if version >= EventLogSegmentV5Version {
 		wantFrameRows = eventLogV5RowFrameRows
 	}
 	if h.toBlock < h.fromBlock || h.rowFrameRows != wantFrameRows || h.payloadTarget != eventLogV3PayloadTarget {
@@ -1373,7 +1451,10 @@ func openEventLogV3Reader(file io.ReaderAt, version uint32, h eventLogV3Header, 
 		return nil, errors.New("snapshots: invalid V3 payload frame count")
 	}
 	wantLookupFormat := eventLogLookupV3Format
-	if version == EventLogSegmentV5Version {
+	switch version {
+	case EventLogSegmentV6Version:
+		wantLookupFormat = eventLogLookupV5Format
+	case EventLogSegmentV5Version:
 		wantLookupFormat = eventLogLookupV4Format
 	}
 	addrFormat, err := detectEventLogCompactLookupFormat(file, h.addressIndexOffset, h.addressIndexLength, size)
@@ -1401,7 +1482,22 @@ func openEventLogV3Reader(file io.ReaderAt, version uint32, h eventLogV3Header, 
 		topicLookupVersion:   topFormat,
 		cacheTopicIndex:      make(map[uint64]int),
 	}
-	if addrFormat == eventLogLookupV4Format {
+	switch addrFormat {
+	case eventLogLookupV5Format:
+		addrHdr, err := readEventLogLookupV5Header(file, h.addressIndexOffset, h.addressIndexLength, size, eventLogAddressLookupKeySize, false)
+		if err != nil {
+			return nil, err
+		}
+		topHdr, err := readEventLogLookupV5Header(file, h.topicIndexOffset, h.topicIndexLength, size, 32, true)
+		if err != nil {
+			return nil, err
+		}
+		out.addressCount = addrHdr.keyCount
+		out.addressLookupV5 = addrHdr
+		out.topicCount = topHdr.keyCount
+		out.topicLookupV5 = topHdr
+		out.topicBlockKeys = topHdr.blockKeys
+	case eventLogLookupV4Format:
 		addrHdr, err := readEventLogLookupV4Header(file, h.addressIndexOffset, h.addressIndexLength, size, eventLogAddressLookupKeySize)
 		if err != nil {
 			return nil, err
@@ -1415,7 +1511,7 @@ func openEventLogV3Reader(file io.ReaderAt, version uint32, h eventLogV3Header, 
 		out.topicCount = topHdr.keyCount
 		out.topicLookupV4 = topHdr
 		out.topicBlockKeys = topHdr.blockKeys
-	} else {
+	default:
 		addrHdr, err := readEventLogV3LookupV2Header(file, h.addressIndexOffset, h.addressIndexLength, size, eventLogAddressLookupKeySize)
 		if err != nil {
 			return nil, err
@@ -1465,7 +1561,7 @@ func (s *EventLogSegment) readEventLogV3Row(rowIndex uint64) (eventLogV3Row, err
 			return eventLogV3Row{}, fmt.Errorf("snapshots: V%d row frame %d metadata mismatch", s.v3.version, frameIndex)
 		}
 		var raw []byte
-		if s.v3.version == EventLogSegmentV5Version {
+		if s.v3.version >= EventLogSegmentV5Version {
 			storedLen := frame.dataLen &^ eventLogV5FrameStoredRaw
 			isRaw := frame.dataLen&eventLogV5FrameStoredRaw != 0
 			if isRaw && storedLen != frame.rawLen {
@@ -1743,10 +1839,14 @@ func (s *EventLogSegment) materializeEventLogV3WithTopics(row eventLogV3Row, res
 				return EventLog{}, err
 			}
 		}
-		if binary.BigEndian.Uint64(key[:8]) != uint64(position) {
-			return EventLog{}, errors.New("snapshots: V4 row topic dictionary position mismatch")
+		if s.v3.topicLookupVersion == eventLogLookupV5Format {
+			log.Topics[position] = append([]byte(nil), key...)
+		} else {
+			if binary.BigEndian.Uint64(key[:8]) != uint64(position) {
+				return EventLog{}, errors.New("snapshots: V4 row topic dictionary position mismatch")
+			}
+			log.Topics[position] = append([]byte(nil), key[8:]...)
 		}
-		log.Topics[position] = append([]byte(nil), key[8:]...)
 	}
 	entry := eventLogIndexEntry{blockNum: blockNum, txIndex: row.txIndex, logIndex: row.logIndex, txHash: txHash, blockHash: blockHash, address: address}
 	if err := validateEventLogPayload(entry, &log, "V3 event log read"); err != nil {
@@ -1767,27 +1867,40 @@ type eventLogV4TopicReq struct {
 }
 
 func (s *EventLogSegment) eventLogV4TopicKeySize() uint32 {
-	if s.v3.topicLookupVersion == eventLogLookupV4Format {
+	switch s.v3.topicLookupVersion {
+	case eventLogLookupV5Format:
+		return s.v3.topicLookupV5.keySize
+	case eventLogLookupV4Format:
 		return s.v3.topicLookupV4.keySize
+	default:
+		return s.v3.topicLookup.keySize
 	}
-	return s.v3.topicLookup.keySize
 }
 
 func (s *EventLogSegment) readEventLogV4TopicBlockRaw(blockIndex uint64, storedScratch, decodedScratch, slabScratch *[]byte) ([]byte, uint32, uint32, error) {
-	if s.v3.topicLookupVersion == eventLogLookupV4Format {
+	switch s.v3.topicLookupVersion {
+	case eventLogLookupV5Format:
+		block, err := readEventLogLookupV5Block(s.file, s.v3.header.topicIndexOffset, s.v3.topicLookupV5, blockIndex)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		slab, count, _, err := readEventLogLookupV5KeySlabWithScratch(s.file, s.v3.header.topicIndexOffset, s.v3.header.topicIndexLength, s.v3.topicLookupV5, block, storedScratch, decodedScratch, slabScratch)
+		return slab, count, s.v3.topicLookupV5.keySize, err
+	case eventLogLookupV4Format:
 		block, err := readEventLogLookupV4Block(s.file, s.v3.header.topicIndexOffset, s.v3.topicLookupV4, blockIndex)
 		if err != nil {
 			return nil, 0, 0, err
 		}
 		slab, count, _, err := readEventLogLookupV4KeySlabWithScratch(s.file, s.v3.header.topicIndexOffset, s.v3.header.topicIndexLength, s.v3.topicLookupV4, block, storedScratch, decodedScratch, slabScratch)
 		return slab, count, s.v3.topicLookupV4.keySize, err
+	default:
+		block, err := readEventLogV3LookupV2Block(s.file, s.v3.header.topicIndexOffset, s.v3.topicLookup, blockIndex)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		slab, count, _, err := readEventLogV3LookupV2KeySlabWithScratch(s.file, s.v3.header.topicIndexOffset, s.v3.header.topicIndexLength, s.v3.topicLookup, block, storedScratch, decodedScratch, slabScratch)
+		return slab, count, s.v3.topicLookup.keySize, err
 	}
-	block, err := readEventLogV3LookupV2Block(s.file, s.v3.header.topicIndexOffset, s.v3.topicLookup, blockIndex)
-	if err != nil {
-		return nil, 0, 0, err
-	}
-	slab, count, _, err := readEventLogV3LookupV2KeySlabWithScratch(s.file, s.v3.header.topicIndexOffset, s.v3.header.topicIndexLength, s.v3.topicLookup, block, storedScratch, decodedScratch, slabScratch)
-	return slab, count, s.v3.topicLookup.keySize, err
 }
 
 func (s *EventLogSegment) insertEventLogV4TopicSlotLocked(blockIndex uint64, slab []byte, count, keySize uint32) int {
@@ -1977,6 +2090,34 @@ func (s *EventLogSegment) readEventLogV3Address(index uint64) ([]byte, error) {
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
 	offset, length := s.v3.header.addressIndexOffset, s.v3.header.addressIndexLength
+	if s.v3.addressLookupVersion == eventLogLookupV5Format {
+		h := s.v3.addressLookupV5
+		if index >= h.keyCount {
+			return nil, errors.New("snapshots: V6 compact lookup key index outside directory")
+		}
+		blockIndex := index / uint64(h.blockKeys)
+		if !s.v3.cacheAddressValid || s.v3.cacheAddressBlock != blockIndex {
+			block, err := readEventLogLookupV5Block(s.file, offset, h, blockIndex)
+			if err != nil {
+				return nil, err
+			}
+			slab, count, _, err := readEventLogLookupV5KeySlabWithScratch(s.file, offset, length, h, block, nil, nil, nil)
+			if err != nil {
+				return nil, err
+			}
+			s.v3.cacheAddressBlock = blockIndex
+			s.v3.cacheAddressSlab = slab
+			s.v3.cacheAddressCount = count
+			s.v3.cacheAddressKeySize = h.keySize
+			s.v3.cacheAddressValid = true
+		}
+		within := index % uint64(h.blockKeys)
+		if within >= uint64(s.v3.cacheAddressCount) {
+			return nil, errors.New("snapshots: V6 compact lookup address index outside block")
+		}
+		off := int(within) * int(s.v3.cacheAddressKeySize)
+		return s.v3.cacheAddressSlab[off : off+int(s.v3.cacheAddressKeySize)], nil
+	}
 	if s.v3.addressLookupVersion == eventLogLookupV4Format {
 		h := s.v3.addressLookupV4
 		if index >= h.keyCount {
@@ -2037,6 +2178,31 @@ func readEventLogV3LookupKeyAt(file io.ReaderAt, offset, length, size uint64, ke
 	format, err := detectEventLogCompactLookupFormat(file, offset, length, size)
 	if err != nil {
 		return nil, err
+	}
+	if format == eventLogLookupV5Format {
+		physKeySize, unified := eventLogLookupV5Spec(keySize)
+		h, err := readEventLogLookupV5Header(file, offset, length, size, physKeySize, unified)
+		if err != nil {
+			return nil, err
+		}
+		if index >= h.keyCount {
+			return nil, errors.New("snapshots: V6 compact lookup key index outside directory")
+		}
+		blockIndex := index / uint64(h.blockKeys)
+		block, err := readEventLogLookupV5Block(file, offset, h, blockIndex)
+		if err != nil {
+			return nil, err
+		}
+		slab, count, _, err := readEventLogLookupV5KeySlabWithScratch(file, offset, length, h, block, nil, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		within := index % uint64(h.blockKeys)
+		if within >= uint64(count) {
+			return nil, errors.New("snapshots: V6 compact lookup key index outside block")
+		}
+		off := int(within) * physKeySize
+		return append([]byte(nil), slab[off:off+physKeySize]...), nil
 	}
 	if format == eventLogLookupV4Format {
 		h, err := readEventLogLookupV4Header(file, offset, length, size, keySize)
@@ -2568,6 +2734,11 @@ func readEventLogV3LookupCounts(file io.ReaderAt, offset, length, size uint64, k
 	if err != nil {
 		return 0, 0, err
 	}
+	if format == eventLogLookupV5Format {
+		physKeySize, unified := eventLogLookupV5Spec(keySize)
+		h, err := readEventLogLookupV5Header(file, offset, length, size, physKeySize, unified)
+		return h.keyCount, h.blockCount, err
+	}
 	if format == eventLogLookupV4Format {
 		h, err := readEventLogLookupV4Header(file, offset, length, size, keySize)
 		return h.keyCount, h.blockCount, err
@@ -2584,6 +2755,10 @@ func readEventLogV3LookupRowsInRange(file io.ReaderAt, offset, length, size uint
 	format, err := detectEventLogCompactLookupFormat(file, offset, length, size)
 	if err != nil {
 		return nil, err
+	}
+	if format == eventLogLookupV5Format {
+		physKeySize, unified := eventLogLookupV5Spec(keySize)
+		return readEventLogLookupV5RowsInRange(file, offset, length, size, physKeySize, unified, want, maxRows, fromRow, toRow)
 	}
 	if format == eventLogLookupV4Format {
 		return readEventLogLookupV4RowsInRange(file, offset, length, size, keySize, want, maxRows, fromRow, toRow)
@@ -2608,7 +2783,7 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 		if remaining := header.rowCount - nextRow; remaining < uint64(expectedRows) {
 			expectedRows = uint32(remaining)
 		}
-		if reader.version == EventLogSegmentV5Version {
+		if reader.version >= EventLogSegmentV5Version {
 			storedLen := frame.dataLen &^ eventLogV5FrameStoredRaw
 			isRaw := frame.dataLen&eventLogV5FrameStoredRaw != 0
 			if frame.firstRow != nextRow || frame.rowCount != expectedRows || frame.dataOff != nextRowOffset || (isRaw && storedLen != frame.rawLen) {
@@ -2650,10 +2825,18 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 		return errors.New("snapshots: V4 lookup dictionary exceeds platform limits")
 	}
 	addressCounts := make([]uint64, int(reader.addressCount))
-	topicCounts := make([]uint64, int(reader.topicCount))
-	topicPositions := make([]uint64, int(reader.topicCount))
-	for i := range topicPositions {
-		topicPositions[i] = math.MaxUint64
+	var topicCounts []uint64
+	var topicPositions []uint64
+	var topicCounts4 [][4]uint64
+	var topicExtraCounts map[eventLogV6UnifiedTopicPosKey]uint64
+	if reader.version == EventLogSegmentV6Version {
+		topicCounts4 = make([][4]uint64, int(reader.topicCount))
+	} else {
+		topicCounts = make([]uint64, int(reader.topicCount))
+		topicPositions = make([]uint64, int(reader.topicCount))
+		for i := range topicPositions {
+			topicPositions[i] = math.MaxUint64
+		}
 	}
 	payloads := eventLogV4PayloadVerifier{file: file, reader: reader}
 	var previous eventLogIndexEntry
@@ -2690,15 +2873,33 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 			if topicID >= reader.topicCount {
 				return fmt.Errorf("snapshots: V4 event log %q row %d topic dictionary id outside bounds", ref.Path, i)
 			}
-			if topicPositions[topicID] == math.MaxUint64 {
-				topicPositions[topicID] = uint64(position)
-			} else if topicPositions[topicID] != uint64(position) {
-				return fmt.Errorf("snapshots: V4 event log %q row %d topic dictionary position mismatch", ref.Path, i)
+			if reader.version == EventLogSegmentV6Version {
+				if position < 4 {
+					if topicCounts4[topicID][position] == math.MaxUint64 {
+						return errors.New("snapshots: V6 topic posting count overflow")
+					}
+					topicCounts4[topicID][position]++
+				} else {
+					if topicExtraCounts == nil {
+						topicExtraCounts = make(map[eventLogV6UnifiedTopicPosKey]uint64)
+					}
+					k := eventLogV6UnifiedTopicPosKey{topicID: topicID, pos: uint64(position)}
+					if topicExtraCounts[k] == math.MaxUint64 {
+						return errors.New("snapshots: V6 topic posting count overflow")
+					}
+					topicExtraCounts[k]++
+				}
+			} else {
+				if topicPositions[topicID] == math.MaxUint64 {
+					topicPositions[topicID] = uint64(position)
+				} else if topicPositions[topicID] != uint64(position) {
+					return fmt.Errorf("snapshots: V4 event log %q row %d topic dictionary position mismatch", ref.Path, i)
+				}
+				if topicCounts[topicID] == math.MaxUint64 {
+					return errors.New("snapshots: V4 topic posting count overflow")
+				}
+				topicCounts[topicID]++
 			}
-			if topicCounts[topicID] == math.MaxUint64 {
-				return errors.New("snapshots: V4 topic posting count overflow")
-			}
-			topicCounts[topicID]++
 		}
 		if err := payloads.verify(i, row); err != nil {
 			return fmt.Errorf("snapshots: V4 event log %q row %d: %w", ref.Path, i, err)
@@ -2720,9 +2921,28 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 	if err != nil {
 		return err
 	}
-	expectedTopic, err := allocateEventLogV4Postings(topicCounts)
-	if err != nil {
-		return err
+	var expectedTopic eventLogV4ExpectedPostings
+	var expectedUnifiedTopics *eventLogV6ExpectedUnifiedTopics
+	var unifiedTopicCursors4 [][4]uint64
+	var unifiedTopicExtraCursors map[eventLogV6UnifiedTopicPosKey]uint64
+	if reader.version == EventLogSegmentV6Version {
+		expectedUnifiedTopics, err = allocateEventLogV6UnifiedTopics(topicCounts4, topicExtraCounts)
+		if err != nil {
+			return err
+		}
+		unifiedTopicCursors4 = make([][4]uint64, len(expectedUnifiedTopics.offsets4))
+		copy(unifiedTopicCursors4, expectedUnifiedTopics.offsets4)
+		if len(expectedUnifiedTopics.extraRanges) > 0 {
+			unifiedTopicExtraCursors = make(map[eventLogV6UnifiedTopicPosKey]uint64, len(expectedUnifiedTopics.extraRanges))
+			for k, rng := range expectedUnifiedTopics.extraRanges {
+				unifiedTopicExtraCursors[k] = rng[0]
+			}
+		}
+	} else {
+		expectedTopic, err = allocateEventLogV4Postings(topicCounts)
+		if err != nil {
+			return err
+		}
 	}
 	// A second row-frame pass fills exact posting lists into one flat allocation
 	// per lookup. The expensive payload and dictionary checks above are not
@@ -2742,31 +2962,78 @@ func checkEventLogV3Segment(file *os.File, ref SegmentRef, header eventLogHeader
 		}
 		expectedAddress.rows[addressCursor] = i
 		addressCounts[row.addressID]++
-		for _, topicID := range row.topicIDs {
-			if topicID >= expectedTopic.keyCount() {
-				return errors.New("snapshots: V4 topic dictionary changed between validation passes")
+		if reader.version == EventLogSegmentV6Version {
+			for position, topicID := range row.topicIDs {
+				if topicID >= expectedUnifiedTopics.keyCount {
+					return errors.New("snapshots: V6 topic dictionary changed between validation passes")
+				}
+				if position < 4 {
+					c := unifiedTopicCursors4[topicID][position]
+					if c >= expectedUnifiedTopics.ends4[topicID][position] {
+						return errors.New("snapshots: V6 topic posting count changed between validation passes")
+					}
+					expectedUnifiedTopics.rows[c] = i
+					unifiedTopicCursors4[topicID][position]++
+				} else {
+					k := eventLogV6UnifiedTopicPosKey{topicID: topicID, pos: uint64(position)}
+					rng, ok := expectedUnifiedTopics.extraRanges[k]
+					c := unifiedTopicExtraCursors[k]
+					if !ok || c >= rng[1] {
+						return errors.New("snapshots: V6 topic extra posting count changed between validation passes")
+					}
+					expectedUnifiedTopics.rows[c] = i
+					unifiedTopicExtraCursors[k] = c + 1
+				}
 			}
-			topicCursor := topicCounts[topicID]
-			if topicCursor >= expectedTopic.offsets[topicID+1] {
-				return errors.New("snapshots: V4 topic posting count changed between validation passes")
+		} else {
+			for _, topicID := range row.topicIDs {
+				if topicID >= expectedTopic.keyCount() {
+					return errors.New("snapshots: V4 topic dictionary changed between validation passes")
+				}
+				topicCursor := topicCounts[topicID]
+				if topicCursor >= expectedTopic.offsets[topicID+1] {
+					return errors.New("snapshots: V4 topic posting count changed between validation passes")
+				}
+				expectedTopic.rows[topicCursor] = i
+				topicCounts[topicID]++
 			}
-			expectedTopic.rows[topicCursor] = i
-			topicCounts[topicID]++
 		}
 	}
-	if !expectedAddress.filled(addressCounts) || !expectedTopic.filled(topicCounts) {
+	if !expectedAddress.filled(addressCounts) {
+		return errors.New("snapshots: V4 posting counts changed between validation passes")
+	}
+	if reader.version == EventLogSegmentV6Version {
+		for id := range unifiedTopicCursors4 {
+			if unifiedTopicCursors4[id] != expectedUnifiedTopics.ends4[id] {
+				return errors.New("snapshots: V6 topic posting counts changed between validation passes")
+			}
+		}
+		for k, rng := range expectedUnifiedTopics.extraRanges {
+			if unifiedTopicExtraCursors[k] != rng[1] {
+				return errors.New("snapshots: V6 topic extra posting counts changed between validation passes")
+			}
+		}
+	} else if !expectedTopic.filled(topicCounts) {
 		return errors.New("snapshots: V4 posting counts changed between validation passes")
 	}
 	postingFillDuration := time.Since(postingFillStarted)
 	lookupStarted := time.Now()
-	if reader.version == EventLogSegmentV5Version {
+	switch reader.version {
+	case EventLogSegmentV6Version:
+		if err := checkEventLogLookupV5AddressPostings(file, header.v3.addressIndexOffset, header.v3.addressIndexLength, size, header.rowCount, expectedAddress); err != nil {
+			return fmt.Errorf("snapshots: V6 event log %q: %w", ref.Path, err)
+		}
+		if err := checkEventLogLookupV5UnifiedTopicPostings(file, header.v3.topicIndexOffset, header.v3.topicIndexLength, size, header.rowCount, expectedUnifiedTopics); err != nil {
+			return fmt.Errorf("snapshots: V6 event log %q: %w", ref.Path, err)
+		}
+	case EventLogSegmentV5Version:
 		if err := checkEventLogLookupV4Postings(file, header.v3.addressIndexOffset, header.v3.addressIndexLength, size, eventLogAddressLookupKeySize, header.rowCount, "address", expectedAddress, nil); err != nil {
 			return fmt.Errorf("snapshots: V5 event log %q: %w", ref.Path, err)
 		}
 		if err := checkEventLogLookupV4Postings(file, header.v3.topicIndexOffset, header.v3.topicIndexLength, size, eventLogTopicLookupKeySize, header.rowCount, "topic", expectedTopic, topicPositions); err != nil {
 			return err
 		}
-	} else {
+	default:
 		if err := checkEventLogV4LookupPostings(file, header.v3.addressIndexOffset, header.v3.addressIndexLength, size, eventLogAddressLookupKeySize, header.rowCount, "address", expectedAddress, nil); err != nil {
 			return fmt.Errorf("snapshots: V4 event log %q: %w", ref.Path, err)
 		}
@@ -3192,6 +3459,10 @@ func readAllEventLogV3Lookup(file io.ReaderAt, offset, length, size uint64, keyS
 	if err != nil {
 		return nil, err
 	}
+	if format == eventLogLookupV5Format {
+		physKeySize, unified := eventLogLookupV5Spec(keySize)
+		return readAllEventLogLookupV5(file, offset, length, size, physKeySize, unified, maxRows)
+	}
 	if format == eventLogLookupV4Format {
 		return readAllEventLogLookupV4(file, offset, length, size, keySize, maxRows)
 	}
@@ -3246,6 +3517,10 @@ func readEventLogV3LookupKeys(file io.ReaderAt, offset, length, size uint64, key
 	format, err := detectEventLogCompactLookupFormat(file, offset, length, size)
 	if err != nil {
 		return nil, err
+	}
+	if format == eventLogLookupV5Format {
+		physKeySize, unified := eventLogLookupV5Spec(keySize)
+		return readEventLogLookupV5Keys(file, offset, length, size, physKeySize, unified)
 	}
 	if format == eventLogLookupV4Format {
 		return readEventLogLookupV4Keys(file, offset, length, size, keySize)
@@ -3304,7 +3579,7 @@ func writeFreshEventLogV4Index(dir string, eventRef SegmentRef, relPath string) 
 		relPath = EventLogIndexSegmentPath(eventRef.FromTxNum, eventRef.ToTxNum)
 	}
 	ref := SegmentRef{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLogIndex, FromTxNum: eventRef.FromTxNum, ToTxNum: eventRef.ToTxNum, Path: filepath.ToSlash(relPath)}
-	if seg.header.version == EventLogSegmentV5Version {
+	if seg.header.version >= EventLogSegmentV5Version {
 		addressStrings := make([]string, len(addressKeys))
 		for i, k := range addressKeys {
 			addressStrings[i] = string(k)
