@@ -20,16 +20,52 @@ type StaleTempCleanupResult struct {
 	Bytes uint64
 }
 
-// CleanupStaleTempFiles removes old hidden *.tmp files below dir. Snapshot
+// legacyRoutingScratchPrefixes matches pre-dot-prefix auxiliary routing
+// CreateTemp names directly inside <snapshotDir>/history/. Matching only these
+// exact prefixes preserves unrelated visible *.tmp files (such as operator
+// exports).
+var legacyRoutingScratchPrefixes = []string{
+	"account-routing-data-",
+	"account-routing-directory-",
+	"account-routing-output-",
+	"storage-routing-data-",
+	"storage-routing-directory-",
+	"storage-routing-output-",
+	"system-routing-",
+	"metadata-routing-",
+	"small-system-routing-",
+}
+
+func isSnapshotScratchTempFile(historyDir, path, name string) bool {
+	if !strings.HasSuffix(name, ".tmp") {
+		return false
+	}
+	if strings.HasPrefix(name, ".") {
+		return true
+	}
+	if filepath.Dir(path) != historyDir {
+		return false
+	}
+	for _, prefix := range legacyRoutingScratchPrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// CleanupStaleTempFiles removes old hidden *.tmp files below dir, plus legacy
+// non-dot auxiliary routing scratch files directly under dir/history. Snapshot
 // writers create these files beside their final output and atomically rename
-// them only after validation; no manifest may reference the hidden scratch
-// name. Symlinks and resumable/non-temporary files (including *.partial) are
+// them only after validation; no manifest may reference the scratch name.
+// Symlinks and unrelated visible/resumable files (including *.partial) are
 // deliberately ignored.
 func CleanupStaleTempFiles(dir string, olderThan time.Duration) (StaleTempCleanupResult, error) {
 	var result StaleTempCleanupResult
 	if dir == "" {
 		return result, nil
 	}
+	historyDir := filepath.Clean(filepath.Join(dir, "history"))
 	cutoff := time.Now().Add(-olderThan)
 	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -42,7 +78,7 @@ func CleanupStaleTempFiles(dir string, olderThan time.Duration) (StaleTempCleanu
 			return nil
 		}
 		name := entry.Name()
-		if !strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".tmp") {
+		if !isSnapshotScratchTempFile(historyDir, filepath.Clean(path), name) {
 			return nil
 		}
 		info, err := entry.Info()

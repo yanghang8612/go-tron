@@ -48,6 +48,18 @@ type PostingPruneChunkFunc func(context.Context, PostingPruneBoundary, common.Ha
 
 const defaultCursorHintSaveEvery uint64 = 32
 
+type postingPruneIdleContextKey struct{}
+
+// PostingPruneIdleContext reports whether the current posting prune chunk is
+// executing in caught-up idle mode (SyncService.IsSyncing() == false).
+func PostingPruneIdleContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(postingPruneIdleContextKey{}).(bool)
+	return v
+}
+
 type PostingPruneWorkerConfig struct {
 	Boundary            func() PostingPruneBoundary
 	Chunk               PostingPruneChunkFunc
@@ -57,6 +69,8 @@ type PostingPruneWorkerConfig struct {
 	CursorHintSaveEvery uint64
 	LoadProbe           func() maintenance.StoragePressure
 	HeavyWorkGate       *maintenance.HeavyWorkGate
+	SyncActive          func() bool
+	IdleLimits          rawdb.StateChangePostingPruneLimits
 	Interval            time.Duration
 	Limits              rawdb.StateChangePostingPruneLimits
 	MinAdvanceBlocks    uint64
@@ -107,7 +121,7 @@ func NewPostingPruneWorker(cfg PostingPruneWorkerConfig) *PostingPruneWorker {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &PostingPruneWorker{cfg: cfg, ctx: ctx, cancel: cancel, done: make(chan struct{}), gauges: make(map[string]*metrics.Gauge), counts: make(map[string]uint64), nextDelay: cfg.Interval}
-	for _, name := range []string{"enabled", "chunks", "sweeps", "errors", "deferred/boundary", "deferred/pressure", "deferred/gate", "deferred/chain", "resets", "scanned/rows", "scanned/bytes", "deleted/rows", "deleted/bytes", "directory/chunks", "directory/sweeps", "directory/scanned_rows", "directory/scanned_bytes", "directory/deleted_rows", "directory/deleted_bytes", "directory/unsupported", "target/block", "completed/block", "last/duration_ns", "max/duration_ns", "last/scanned_rows", "last/deleted_bytes", "callbacks", "debt_relief/callbacks", "debt_relief/chunks", "debt_relief/deleted_bytes"} {
+	for _, name := range []string{"enabled", "chunks", "sweeps", "errors", "deferred/boundary", "deferred/pressure", "deferred/gate", "deferred/chain", "resets", "scanned/rows", "scanned/bytes", "deleted/rows", "deleted/bytes", "directory/chunks", "directory/sweeps", "directory/scanned_rows", "directory/scanned_bytes", "directory/deleted_rows", "directory/deleted_bytes", "directory/unsupported", "target/block", "completed/block", "last/duration_ns", "max/duration_ns", "last/scanned_rows", "last/deleted_bytes", "callbacks", "debt_relief/callbacks", "debt_relief/chunks", "debt_relief/deleted_bytes", "idle/chunks"} {
 		w.gauges[name] = metrics.GetOrRegisterGauge(normalizePrunerMetricNamespace(cfg.MetricsNamespace)+name, nil)
 		w.gauges[name].Update(0)
 	}
@@ -198,6 +212,33 @@ func postingPruneRecovery(interval, held time.Duration, productive bool) time.Du
 		return time.Duration(math.MaxInt64)
 	}
 	return max(minimum, held*49)
+}
+
+// postingPruneRecoveryForMode relaxes the 2% catch-up duty cap while caught up
+// (SyncActive() == false), targeting at most 20% chain-lock duty normally and
+// 10% under compaction debt relief so posting backlog drains without hurting
+// 3-second live block import.
+func postingPruneRecoveryForMode(interval, held time.Duration, productive, idle, debtRelief bool) time.Duration {
+	if !idle {
+		return postingPruneRecovery(interval, held, productive)
+	}
+	if held <= 0 {
+		return interval
+	}
+	mult := time.Duration(4)
+	floor := 50 * time.Millisecond
+	if debtRelief {
+		mult = 9
+		floor = 100 * time.Millisecond
+	}
+	minimum := interval
+	if productive {
+		minimum = min(minimum, floor)
+	}
+	if held > time.Duration(math.MaxInt64)/mult {
+		return time.Duration(math.MaxInt64)
+	}
+	return max(minimum, held*mult)
 }
 
 func (w *PostingPruneWorker) add(name string, n uint64) {
@@ -304,13 +345,17 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 		w.add("deferred/pressure", 1)
 		return nil
 	}
-	if !w.cfg.HeavyWorkGate.CanTryAcquire() {
+	idle := w.cfg.SyncActive != nil && !w.cfg.SyncActive()
+	if !idle && !w.cfg.HeavyWorkGate.CanTryAcquire() {
 		w.add("deferred/gate", 1)
 		return nil
 	}
 	started := time.Now()
 	chunkFn := w.cfg.Chunk
 	chunkLimits := w.cfg.Limits
+	if idle && !w.cfg.IdleLimits.IsZero() {
+		chunkLimits = w.cfg.IdleLimits
+	}
 	if w.directoryPhase {
 		chunkFn = w.cfg.DirectoryChunk
 		chunkLimits.StopKeyInclusive = nil
@@ -320,11 +365,18 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 	} else if w.wrapped && len(w.startCursor) > 0 {
 		chunkLimits.StopKeyInclusive = w.startCursor
 	}
-	out, err := chunkFn(ctx, w.target, w.anchor, w.cursor, chunkLimits)
+	chunkCtx := ctx
+	if idle {
+		chunkCtx = context.WithValue(ctx, postingPruneIdleContextKey{}, true)
+	}
+	out, err := chunkFn(chunkCtx, w.target, w.anchor, w.cursor, chunkLimits)
 	elapsed := time.Since(started)
 	productive := err == nil && !out.Deferred && !out.PressureDeferred && !out.GateDeferred && !out.BoundaryChanged && !out.DirectoryUnsupported && out.Result.RowsScanned > 0
-	w.nextDelay = postingPruneRecovery(w.cfg.Interval, out.Timings.ChainHeld, productive)
+	w.nextDelay = postingPruneRecoveryForMode(w.cfg.Interval, out.Timings.ChainHeld, productive, idle, out.DebtRelief)
 	w.add("callbacks", 1)
+	if idle && productive {
+		w.add("idle/chunks", 1)
+	}
 	if out.DebtRelief {
 		w.add("debt_relief/callbacks", 1)
 	}

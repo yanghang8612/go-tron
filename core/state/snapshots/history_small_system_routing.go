@@ -412,7 +412,7 @@ func buildSmallSystemHistoryRoutingWithBudget(ctx context.Context, dir string, m
 	if err := os.MkdirAll(filepath.Join(dir, "history"), 0755); err != nil {
 		return SegmentRef{}, false, err
 	}
-	f, err := os.CreateTemp(filepath.Join(dir, "history"), "small-system-routing-*.tmp")
+	f, err := os.CreateTemp(filepath.Join(dir, "history"), ".small-system-routing-*.tmp")
 	if err != nil {
 		return SegmentRef{}, false, err
 	}
@@ -566,8 +566,12 @@ func refreshSmallSystemHistoryRoutingContext(ctx context.Context, dir string, bu
 		return false, err
 	}
 	if err := contextError(ctx); err != nil {
+		removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
 		return false, err
 	}
-	_, err = NewAggregator(dir).Integrate(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref})
-	return err == nil, err
+	if _, err = NewAggregator(dir).Integrate(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
+		removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+		return false, err
+	}
+	return true, nil
 }

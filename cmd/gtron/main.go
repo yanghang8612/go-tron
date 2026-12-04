@@ -973,6 +973,15 @@ func gtron(ctx *cli.Context) error {
 			"size", log.Bytes(uint64(stats.Bytes)),
 			"minAge", log.Duration(statesnapshots.DefaultStaleTempFileAge))
 	}
+	if stats, cleanupErr := statesnapshots.CleanupOrphanRoutingFiles(context.Background(), stateSnapshotDir, statesnapshots.DefaultStaleTempFileAge); cleanupErr != nil {
+		nodeLog.Warn("Orphan routing cleanup failed", "dir", stateSnapshotDir, "err", cleanupErr)
+	} else if stats.Files != 0 {
+		nodeLog.Info("Cleaned orphan routing files",
+			"dir", stateSnapshotDir,
+			"files", stats.Files,
+			"size", log.Bytes(uint64(stats.Bytes)),
+			"minAge", log.Duration(statesnapshots.DefaultStaleTempFileAge))
+	}
 	// One process-wide verification cache connects the trusted handoff from
 	// cold-history/freezer builders to the live snapshot reader. Keeping the
 	// manager on a private cache would force it to replay freshly built event-log
@@ -1674,6 +1683,7 @@ func gtron(ctx *cli.Context) error {
 		}
 		if postingPrune {
 			postingLimits := runtimePostingPruneLimits()
+			idlePostingLimits := runtimeIdlePostingPruneLimits()
 			cursorHintPath := filepath.Join(cfg.DataDir, "posting-prune.cursor")
 			stack.RegisterLifecycle(statepruning.NewPostingPruneWorker(statepruning.PostingPruneWorkerConfig{
 				Boundary:       domainLifecycle.PostingPruneBoundary,
@@ -1682,6 +1692,8 @@ func gtron(ctx *cli.Context) error {
 				LoadCursorHint: func() []byte { return loadPostingPruneCursorHint(cursorHintPath) },
 				SaveCursorHint: func(cursor []byte) { savePostingPruneCursorHint(cursorHintPath, cursor) },
 				Limits:         postingLimits,
+				IdleLimits:     idlePostingLimits,
+				SyncActive:     syncService.IsSyncing,
 				LoadProbe:      historyLoadProbe,
 				HeavyWorkGate:  heavyWorkGate,
 			}))
