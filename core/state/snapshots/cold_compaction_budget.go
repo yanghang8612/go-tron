@@ -21,7 +21,10 @@ const (
 	idleHistoryCompactionMaxInputRecords     = uint64(128_000_000)
 	idleHistoryCompactionMaxSources          = uint64(64)
 	busyEventLogCompactionMaxSourceMainBytes = uint64(128 << 20)
+	idleEventLogCompactionMaxSourceSegments  = 256
+	idleEventLogCompactionMaxSourceMainBytes = uint64(512 << 20)
 	eventLogCompactionFairShareInterval      = 1
+	idleEventLogCompactionFairShareInterval  = 2
 	routingCompactionFairShareInterval       = 1
 	idleRoutingCompactionFairShareInterval   = 2
 	heavyRoutingCompactionFairShareInterval  = 1
@@ -48,6 +51,7 @@ type historyCompactionBudgetState struct {
 	eventLogCompactMaxToHint    uint64
 	eventLogCompactIdleGen      uint64
 	eventLogCompactLastBusy     bool
+	pendingEventLogRetiredTrim  []string
 }
 
 // Consume one priority opportunity, never a history admission deadline. Without
@@ -150,7 +154,7 @@ func hasPotentialIdleHistoryMerge(candidates []historyCompactionCandidate, maxSt
 		return ok
 	}
 	for offset := 0; offset < len(candidates)-1; {
-		sel, ok := selectHistoryCompactionCandidatesRunAtLeast(candidates[offset:], 2, maxSteps)
+		sel, ok := selectHistoryCompactionCandidatesRunBounded(candidates[offset:], 2, maxSteps, idleHistoryCompactionMaxSources)
 		if !ok {
 			break
 		}
@@ -209,6 +213,7 @@ func hasPotentialIdleHistoryRouting(manifest *Manifest, now, systemNotBefore tim
 	var maxHistoryTo uint64
 	var smallSeen, metaSeen, sysSeen, accSeen, storSeen bool
 	var smallMaxTo, metaMaxTo, sysMaxTo, accMaxTo, storMaxTo uint64
+	var smallMetaPages int
 	var storMinFrom uint64 = ^uint64(0)
 	var storShards [][2]uint64
 	for _, ref := range manifest.Segments {
@@ -233,6 +238,9 @@ func hasPotentialIdleHistoryRouting(manifest *Manifest, now, systemNotBefore tim
 			metaSeen = true
 			if ref.ToTxNum > metaMaxTo {
 				metaMaxTo = ref.ToTxNum
+			}
+			if ref.Rows < metadataRoutingMaxShardSources {
+				smallMetaPages++
 			}
 		case SegmentSystemHistoryRouting:
 			sysSeen = true
@@ -285,7 +293,7 @@ func hasPotentialIdleHistoryRouting(manifest *Manifest, now, systemNotBefore tim
 			}
 		}
 	}
-	if familyPending(smallSeen, smallMaxTo) || familyPending(metaSeen, metaMaxTo) || familyPending(accSeen, accMaxTo) || storagePending {
+	if familyPending(smallSeen, smallMaxTo) || familyPending(metaSeen, metaMaxTo) || smallMetaPages >= metadataRoutingCoalesceMinExcess || familyPending(accSeen, accMaxTo) || storagePending {
 		return true
 	}
 	return !now.Before(systemNotBefore) && familyPending(sysSeen, sysMaxTo)
@@ -349,6 +357,14 @@ func (r *Runner) effectiveEventLogCompactionConfig(busy bool) EventLogCompaction
 	}
 	if busy && evCfg.MaxSourceMainBytes > busyEventLogCompactionMaxSourceMainBytes {
 		evCfg.MaxSourceMainBytes = busyEventLogCompactionMaxSourceMainBytes
+	}
+	if !busy {
+		if r.cfg.EventLogCompaction.MaxSourceSegments == 0 && evCfg.MaxSourceSegments < idleEventLogCompactionMaxSourceSegments {
+			evCfg.MaxSourceSegments = idleEventLogCompactionMaxSourceSegments
+		}
+		if r.cfg.EventLogCompaction.MaxSourceMainBytes == 0 && evCfg.MaxSourceMainBytes < idleEventLogCompactionMaxSourceMainBytes {
+			evCfg.MaxSourceMainBytes = idleEventLogCompactionMaxSourceMainBytes
+		}
 	}
 	return evCfg
 }
@@ -418,11 +434,14 @@ func (r *Runner) tryCompactEventLogs(ctx context.Context, busy bool) (EventLogCo
 		}
 	}
 	evCfg := r.effectiveEventLogCompactionConfig(busy)
+	evCfg.DeferRetiredTrim = !busy
+	evCfg.PendingRetiredTrim = r.compactionBudget.pendingEventLogRetiredTrim
 	evRes, evErr := CompactEventLogsContext(ctx, r.cfg.Dir, evCfg)
 	if evErr != nil {
 		return EventLogCompactionResult{}, false, evErr
 	}
 	if evRes.Compacted {
+		r.compactionBudget.pendingEventLogRetiredTrim = evRes.UnlinkedPaths
 		r.compactionBudget.eventLogCompactIdleGen = 0
 		r.compactionBudget.nonEventCompactionTurns = 0
 		resolved := evCfg.withDefaults()
@@ -465,6 +484,21 @@ func (r *Runner) tryCompactEventLogs(ctx context.Context, busy bool) (EventLogCo
 		}
 		coldSnapshotLog.Info("Compacted event-log segments", fields...)
 		return evRes, true, nil
+	}
+	if len(r.compactionBudget.pendingEventLogRetiredTrim) > 0 {
+		pending := make(map[string]struct{}, len(r.compactionBudget.pendingEventLogRetiredTrim))
+		for _, p := range r.compactionBudget.pendingEventLogRetiredTrim {
+			if p != "" {
+				pending[p] = struct{}{}
+			}
+		}
+		if _, err := trimUnlinkedEventLogRetiredManifest(r.cfg.Dir, pending); err != nil {
+			return EventLogCompactionResult{}, false, err
+		}
+		r.compactionBudget.pendingEventLogRetiredTrim = nil
+		if m, err := loadProductionManifestReadOnly(r.cfg.Dir); err == nil {
+			evRes.Generation = m.Generation
+		}
 	}
 	if evRes.Generation > 0 {
 		r.compactionBudget.eventLogCompactIdleGen = evRes.Generation
@@ -677,7 +711,11 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 	}()
 	// Fair-share turn: give cold event-log compaction a periodic slot even while
 	// state-history routing refreshes and leaf merges have pending backlog.
-	if r.cfg.CompactEventLogs && r.cfg.BuildEventLogs && r.compactionBudget.nonEventCompactionTurns >= eventLogCompactionFairShareInterval {
+	eventLogInterval := eventLogCompactionFairShareInterval
+	if !busy {
+		eventLogInterval = idleEventLogCompactionFairShareInterval
+	}
+	if r.cfg.CompactEventLogs && r.cfg.BuildEventLogs && r.compactionBudget.nonEventCompactionTurns >= eventLogInterval {
 		evRes, compacted, evErr := r.tryCompactEventLogs(ctx, busy)
 		if evErr != nil {
 			return total, evErr
@@ -817,6 +855,10 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 			cfg.MaxInputBytes = idleHistoryCompactionMaxInputBytes
 			cfg.MaxInputRecords = idleHistoryCompactionMaxInputRecords
 			cfg.MaxSources = idleHistoryCompactionMaxSources
+			if r.compactionBudget.inputCosts == nil {
+				r.compactionBudget.inputCosts = newHistoryCompactionCostCache()
+			}
+			cfg.inputCostCache = r.compactionBudget.inputCosts
 		}
 	}
 	for {
