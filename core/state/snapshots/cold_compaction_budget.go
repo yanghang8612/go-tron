@@ -23,6 +23,7 @@ const (
 	busyEventLogCompactionMaxSourceMainBytes = uint64(128 << 20)
 	eventLogCompactionFairShareInterval      = 1
 	routingCompactionFairShareInterval       = 1
+	idleRoutingCompactionFairShareInterval   = 2
 	heavyRoutingCompactionFairShareInterval  = 1
 	heavyRoutingLightFairShareInterval       = 2
 )
@@ -648,7 +649,15 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 	// without rewriting canonical rows or enlarging streaming merge budgets.
 	// During busy catch-up, also yield after each lightweight routing turn so
 	// continuous leaf publication cannot permanently starve history merges.
-	deferLightRouting := busy && r.compactionBudget.routingCompactionTurns >= routingCompactionFairShareInterval
+	// Yield after bounded routing turns in both busy and idle modes so
+	// continuous light-routing catch-up cannot starve Stage-2 history merges.
+	// Idle mode allows two light turns (e.g. small-system + metadata) before
+	// yielding a guaranteed history compaction slot.
+	lightRoutingLimit := routingCompactionFairShareInterval
+	if !busy {
+		lightRoutingLimit = idleRoutingCompactionFairShareInterval
+	}
+	deferLightRouting := r.compactionBudget.routingCompactionTurns >= lightRoutingLimit
 	deferHeavyRouting := deferLightRouting || r.compactionBudget.heavyRoutingCompactionTurns >= heavyRoutingCompactionFairShareInterval
 	runLightRouting := func() (bool, error) {
 		// Alternate the two lightweight families. Returning after every

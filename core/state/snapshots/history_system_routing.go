@@ -289,9 +289,118 @@ func decodeHistoryRoutingFamilySelected(ctx context.Context, data []byte, ref Se
 	return walkHistoryRoutingFamily(ctx, data, ref, small, wanted, nil)
 }
 
+const systemRoutingIndexStride = 16
+
+// systemHistoryRoutingIndex retains an already-authenticated, structurally
+// validated raw system-routing image plus a compact stride-16 offset index so
+// selected-key point queries resolve in O(log K) without rescanning up to 64 MiB.
+type systemHistoryRoutingIndex struct {
+	raw             []byte
+	sources         [][sha256.Size]byte
+	columns         map[[sha256.Size]byte]int
+	from, to        uint64
+	storagePrefixes bool
+	keyCount        uint64
+	keyDataEnd      int
+	blockOffsets    []uint32
+}
+
+func (idx *systemHistoryRoutingIndex) selectKeys(ctx context.Context, wanted map[string]bool) (*systemHistoryRouting, error) {
+	if err := contextError(ctx); err != nil {
+		return nil, err
+	}
+	r := &systemHistoryRouting{
+		sources:         idx.sources,
+		columns:         idx.columns,
+		keys:            make(map[string][]byte, len(wanted)),
+		selection:       make(map[string]bool, len(wanted)),
+		from:            idx.from,
+		to:              idx.to,
+		storagePrefixes: idx.storagePrefixes,
+	}
+	for k, selected := range wanted {
+		r.selection[k] = selected
+	}
+	if len(idx.blockOffsets) == 0 || len(wanted) == 0 {
+		return r, nil
+	}
+	raw := idx.raw
+	keyAt := func(off uint32) []byte {
+		pos := int(off)
+		size := int(binary.BigEndian.Uint16(raw[pos : pos+2]))
+		return raw[pos+2 : pos+2+size]
+	}
+	for k, selected := range wanted {
+		if !selected {
+			continue
+		}
+		if err := contextError(ctx); err != nil {
+			return nil, err
+		}
+		target := []byte(k)
+		hi := sort.Search(len(idx.blockOffsets), func(i int) bool {
+			return bytes.Compare(keyAt(idx.blockOffsets[i]), target) > 0
+		})
+		if hi == 0 {
+			continue
+		}
+		blk := hi - 1
+		off := int(idx.blockOffsets[blk])
+		endOff := idx.keyDataEnd
+		if blk+1 < len(idx.blockOffsets) {
+			endOff = int(idx.blockOffsets[blk+1])
+		}
+		for off < endOff {
+			size := int(binary.BigEndian.Uint16(raw[off : off+2]))
+			keyBytes := raw[off+2 : off+2+size]
+			mode := raw[off+2+size]
+			length := int(binary.BigEndian.Uint32(raw[off+2+size+1 : off+2+size+5]))
+			payloadStart := off + 2 + size + 5
+			nextOff := payloadStart + length
+			cmp := bytes.Compare(keyBytes, target)
+			if cmp == 0 {
+				members := make([]byte, 1+length)
+				members[0] = mode
+				copy(members[1:], raw[payloadStart:nextOff])
+				r.keys[k] = members
+				break
+			}
+			if cmp > 0 {
+				break
+			}
+			off = nextOff
+		}
+	}
+	return r, nil
+}
+
+func decodeHistoryRoutingFamilyIndexed(ctx context.Context, data []byte, ref SegmentRef, small bool, wanted map[string]bool) (*systemHistoryRouting, *systemHistoryRoutingIndex, error) {
+	var offsets []uint32
+	r, err := walkHistoryRoutingFamilyWithIndex(ctx, data, ref, small, wanted, nil, &offsets)
+	if err != nil {
+		return nil, nil, err
+	}
+	idx := &systemHistoryRoutingIndex{
+		raw:             data,
+		sources:         r.sources,
+		columns:         r.columns,
+		from:            r.from,
+		to:              r.to,
+		storagePrefixes: r.storagePrefixes,
+		keyCount:        ref.Rows,
+		keyDataEnd:      len(data),
+		blockOffsets:    offsets,
+	}
+	return r, idx, nil
+}
+
 // A visitor receives only structurally validated memberships. Empty wanted
 // retains no rows; the bounded bootstrap visitor consumes only its two families.
 func walkHistoryRoutingFamily(ctx context.Context, data []byte, ref SegmentRef, small bool, wanted map[string]bool, visit func([]byte, byte, []byte) error) (*systemHistoryRouting, error) {
+	return walkHistoryRoutingFamilyWithIndex(ctx, data, ref, small, wanted, visit, nil)
+}
+
+func walkHistoryRoutingFamilyWithIndex(ctx context.Context, data []byte, ref SegmentRef, small bool, wanted map[string]bool, visit func([]byte, byte, []byte) error, blockOffsets *[]uint32) (*systemHistoryRouting, error) {
 	bad := errors.New("snapshots: invalid system history routing encoding")
 	magic, maxKeys := systemHistoryRoutingMagic, systemHistoryRoutingMaxKeys
 	if small {
@@ -338,10 +447,16 @@ func walkHistoryRoutingFamily(ctx context.Context, data []byte, ref SegmentRef, 
 		}
 		r.columns[r.sources[i]] = i
 	}
+	if blockOffsets != nil && keys > 0 {
+		*blockOffsets = make([]uint32, 0, (keys+systemRoutingIndexStride-1)/systemRoutingIndexStride)
+	}
 	var previous []byte
 	for i := uint64(0); i < keys; i++ {
 		if err := contextError(ctx); err != nil {
 			return nil, err
+		}
+		if blockOffsets != nil && i%systemRoutingIndexStride == 0 {
+			*blockOffsets = append(*blockOffsets, uint32(off))
 		}
 		if off+2 > len(data) {
 			return nil, bad

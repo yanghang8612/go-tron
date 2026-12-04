@@ -273,19 +273,94 @@ func (s *accountHistoryRoutingSet) canSkip(ctx context.Context, h SegmentRef, pa
 	if shard == nil || shard.reader == nil || !shard.reader.coveredSource(pairID) {
 		return false, nil
 	}
+	bound, found, err := shard.lookupKey(ctx, string(key), key)
+	if err != nil {
+		return false, err
+	}
+	if !found || fromTxNum > bound || h.FromTxNum > bound {
+		return true, nil
+	}
+	return false, nil
+}
+
+func (shard *accountRoutingShardReader) lookupKey(ctx context.Context, keyStr string, key []byte) (uint64, bool, error) {
 	if shard.bounds == nil {
 		shard.bounds = make(map[string]accountRoutingBound)
 	}
-	cached, ok := shard.bounds[string(key)]
+	cached, ok := shard.bounds[keyStr]
 	if !ok {
 		bound, found, err := shard.reader.lookup(ctx, key)
 		if err != nil {
-			return false, err
+			return 0, false, err
 		}
 		cached = accountRoutingBound{bound: bound, found: found}
-		shard.bounds[string(key)] = cached
+		shard.bounds[keyStr] = cached
 	}
-	if !cached.found || fromTxNum > cached.bound || h.FromTxNum > cached.bound {
+	return cached.bound, cached.found, nil
+}
+
+// accountShardScanCursor avoids repeated binary searches, string conversions,
+// and map lookups when scanning tx-sorted history segments for a single key.
+type accountShardScanCursor struct {
+	set      *accountHistoryRoutingSet
+	keyStr   string
+	key      []byte
+	sorted   bool
+	shardIdx int
+	boundIdx int // shardIdx + 1 for which bound/found are populated; 0 = unset
+	bound    uint64
+	found    bool
+}
+
+func (s *accountHistoryRoutingSet) newScanCursor(key []byte, sortedByTx bool) accountShardScanCursor {
+	return accountShardScanCursor{
+		set:    s,
+		keyStr: string(key),
+		key:    key,
+		sorted: sortedByTx,
+	}
+}
+
+func (c *accountShardScanCursor) canSkip(ctx context.Context, h SegmentRef, pairID [32]byte, fromTxNum uint64) (bool, error) {
+	if c.set == nil || len(c.set.shards) == 0 {
+		return false, nil
+	}
+	var shard *accountRoutingShardReader
+	var idx int
+	if c.sorted {
+		for c.shardIdx < len(c.set.shards) && c.set.shards[c.shardIdx].ref.ToTxNum < h.FromTxNum {
+			c.shardIdx++
+		}
+		if c.shardIdx >= len(c.set.shards) {
+			return false, nil
+		}
+		cand := &c.set.shards[c.shardIdx]
+		if cand.ref.FromTxNum > h.FromTxNum || cand.ref.ToTxNum < h.ToTxNum {
+			return false, nil
+		}
+		shard, idx = cand, c.shardIdx
+	} else {
+		i := sort.Search(len(c.set.shards), func(i int) bool { return c.set.shards[i].ref.ToTxNum >= h.FromTxNum })
+		if i == len(c.set.shards) {
+			return false, nil
+		}
+		cand := &c.set.shards[i]
+		if cand.ref.FromTxNum > h.FromTxNum || cand.ref.ToTxNum < h.ToTxNum {
+			return false, nil
+		}
+		shard, idx = cand, i
+	}
+	if shard.reader == nil || !shard.reader.coveredSource(pairID) {
+		return false, nil
+	}
+	if c.boundIdx != idx+1 {
+		bound, found, err := shard.lookupKey(ctx, c.keyStr, c.key)
+		if err != nil {
+			return false, err
+		}
+		c.bound, c.found, c.boundIdx = bound, found, idx+1
+	}
+	if !c.found || fromTxNum > c.bound || h.FromTxNum > c.bound {
 		return true, nil
 	}
 	return false, nil
