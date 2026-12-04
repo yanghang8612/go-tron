@@ -70,13 +70,32 @@ func ReadTransactionInfoStrict(db *ChainDB, txID []byte) (*corepb.TransactionInf
 }
 
 func readTransactionInfoFromCanonicalBlock(db *ChainDB, txID []byte) (*corepb.TransactionInfo, bool, error) {
-	blockNum, hasIndex, err := readHotTransactionIndexStrict(db, txID)
+	blockNum, ordinal, hasOrdinal, hasIndex, err := readHotTransactionLocationStrict(db, txID)
 	if err != nil {
 		return nil, hasIndex, err
 	}
 	hasHotIndex := hasIndex
 	if !hasIndex {
-		blockNum, hasIndex, err = ReadTransactionIndexStrict(db, txID)
+		if hit, ok, err := readAncientTransactionHitStrict(db, txID); err != nil {
+			return nil, false, err
+		} else if ok {
+			infos, hasInfos, err := ReadTransactionInfosByBlockStrict(db, hit.blockNum)
+			if err != nil || !hasInfos {
+				return nil, hasInfos, err
+			}
+			if err := ValidateTransactionInfosForBlock(hit.blockNum, hit.block.Transactions(), infos, "read transaction info"); err != nil {
+				return nil, true, err
+			}
+			if hit.txIndex >= len(infos) {
+				return nil, false, nil
+			}
+			info := infos[hit.txIndex]
+			if len(info.Id) == 0 {
+				info.Id = append([]byte(nil), txID...)
+			}
+			return info, true, nil
+		}
+		blockNum, hasIndex, err = readColdChainIndexBlockNumberByHash(db, txID)
 		if err != nil || !hasIndex {
 			return nil, hasIndex, err
 		}
@@ -86,7 +105,7 @@ func readTransactionInfoFromCanonicalBlock(db *ChainDB, txID []byte) (*corepb.Tr
 		return nil, hasInfos, err
 	}
 	if hasHotIndex {
-		if info, ok, err := transactionInfoByReadableBlockPosition(db, txID, blockNum, infos, "read transaction info"); err != nil || ok {
+		if info, ok, err := transactionInfoByReadableBlockPositionWithHint(db, txID, blockNum, ordinal, hasOrdinal, infos, "read transaction info"); err != nil || ok {
 			return info, ok, err
 		}
 		if info, ok, err := transactionInfoByExplicitIDPosition(txID, blockNum, infos, "read transaction info by explicit id"); err != nil || ok {
@@ -125,6 +144,71 @@ func readTransactionInfoFromCanonicalBlock(db *ChainDB, txID []byte) (*corepb.Tr
 		return info, ok, err
 	}
 	return transactionInfoByExplicitIDPosition(txID, blockNum, infos, "read transaction info by explicit id")
+}
+
+// ReadTransactionReceiptDataStrict resolves a transaction's canonical receipt
+// along with its transaction proto, containing block, block-local index, and
+// per-block receipt slice in a single block and TransactionRet read when
+// canonical block coverage is available. For cold-sidecar or legacy-only
+// fallbacks without a loaded block, tx/block/blockInfos may be nil while info
+// is returned so callers can fall back to standard lookups after visibility
+// gating.
+func ReadTransactionReceiptDataStrict(db *ChainDB, txID []byte) (*corepb.TransactionInfo, *corepb.Transaction, *types.Block, int, []*corepb.TransactionInfo, bool, error) {
+	if err := validateTransactionHashKey(txID, "read transaction info"); err != nil {
+		return nil, nil, nil, 0, nil, false, err
+	}
+	if blockNum, ordinal, hasOrdinal, ok, err := readHotTransactionLocationStrict(db, txID); err != nil {
+		return nil, nil, nil, 0, nil, ok, err
+	} else if ok {
+		infos, hasInfos, err := ReadTransactionInfosByBlockStrict(db, blockNum)
+		if err != nil {
+			return nil, nil, nil, 0, nil, hasInfos, err
+		}
+		if hasInfos {
+			block, hasBlock, err := ReadBlockStrict(db, blockNum)
+			if err != nil {
+				return nil, nil, nil, 0, nil, true, err
+			}
+			if hasBlock {
+				info, tx, txIndex, err := transactionInfoFromLoadedBlock(block, txID, blockNum, infos, ordinal, hasOrdinal, "read transaction info")
+				if err != nil {
+					return nil, nil, nil, 0, nil, true, err
+				}
+				if info != nil {
+					return info, tx.Proto(), block, txIndex, infos, true, nil
+				}
+			}
+		}
+		info, found, err := ReadTransactionInfoStrict(db, txID)
+		return info, nil, nil, 0, nil, found, err
+	}
+	if hit, ok, err := readAncientTransactionHitStrict(db, txID); err != nil {
+		return nil, nil, nil, 0, nil, false, err
+	} else if ok {
+		infos, hasInfos, err := ReadTransactionInfosByBlockStrict(db, hit.blockNum)
+		if err != nil {
+			return nil, nil, nil, 0, nil, hasInfos, err
+		}
+		if hasInfos {
+			if err := ValidateTransactionInfosForBlock(hit.blockNum, hit.block.Transactions(), infos, "read transaction info"); err != nil {
+				return nil, nil, nil, 0, nil, true, err
+			}
+			if hit.txIndex < len(infos) {
+				info := infos[hit.txIndex]
+				if len(info.Id) == 0 {
+					info.Id = append([]byte(nil), txID...)
+				}
+				return info, hit.tx.Proto(), hit.block, hit.txIndex, infos, true, nil
+			}
+		}
+		info, found, err := readLegacyTransactionInfo(db, txID)
+		if err != nil || !found {
+			return nil, nil, nil, 0, nil, found, err
+		}
+		return info, hit.tx.Proto(), hit.block, hit.txIndex, nil, true, nil
+	}
+	info, ok, err := ReadTransactionInfoStrict(db, txID)
+	return info, nil, nil, 0, nil, ok, err
 }
 
 func readLegacyTransactionInfo(db *ChainDB, txID []byte) (*corepb.TransactionInfo, bool, error) {
@@ -222,7 +306,36 @@ func coldTransactionPositionMatchesReadableBlock(db *ChainDB, txID []byte, looku
 	return bytes.Equal(txHash[:], txID), nil
 }
 
+func findTransactionInBlock(block *types.Block, txID []byte, ordinal int, hasOrdinal bool) (*types.Transaction, int, bool) {
+	txs := block.Transactions()
+	if hasOrdinal && ordinal >= 0 && ordinal < len(txs) {
+		if tx := txs[ordinal]; tx != nil {
+			txHash := tx.Hash()
+			if bytes.Equal(txHash[:], txID) {
+				return tx, ordinal, true
+			}
+		}
+	}
+	for txIndex, tx := range txs {
+		if hasOrdinal && txIndex == ordinal {
+			continue
+		}
+		if tx == nil {
+			continue
+		}
+		txHash := tx.Hash()
+		if bytes.Equal(txHash[:], txID) {
+			return tx, txIndex, true
+		}
+	}
+	return nil, -1, false
+}
+
 func transactionIndexInReadableBlock(db *ChainDB, txID []byte, blockNum uint64) (uint32, bool, error) {
+	return transactionIndexInReadableBlockWithHint(db, txID, blockNum, 0, false)
+}
+
+func transactionIndexInReadableBlockWithHint(db *ChainDB, txID []byte, blockNum uint64, ordinal int, hasOrdinal bool) (uint32, bool, error) {
 	block, ok, err := ReadBlockStrict(db, blockNum)
 	if err != nil {
 		return 0, true, err
@@ -230,23 +343,39 @@ func transactionIndexInReadableBlock(db *ChainDB, txID []byte, blockNum uint64) 
 	if !ok {
 		return 0, false, nil
 	}
-	for txIndex, tx := range block.Transactions() {
-		if tx == nil {
-			continue
-		}
-		txHash := tx.Hash()
-		if !bytes.Equal(txHash[:], txID) {
-			continue
-		}
-		if uint64(txIndex) > uint64(^uint32(0)) {
-			return 0, true, fmt.Errorf("rawdb: transaction index %d exceeds uint32 for block %d", txIndex, blockNum)
-		}
-		return uint32(txIndex), true, nil
+	_, txIndex, found := findTransactionInBlock(block, txID, ordinal, hasOrdinal)
+	if !found {
+		return 0, true, fmt.Errorf("rawdb: transaction index points to block %d but transaction %x is not in the readable block body", blockNum, txID)
 	}
-	return 0, true, fmt.Errorf("rawdb: transaction index points to block %d but transaction %x is not in the readable block body", blockNum, txID)
+	if uint64(txIndex) > uint64(^uint32(0)) {
+		return 0, true, fmt.Errorf("rawdb: transaction index %d exceeds uint32 for block %d", txIndex, blockNum)
+	}
+	return uint32(txIndex), true, nil
+}
+
+func transactionInfoFromLoadedBlock(block *types.Block, txID []byte, blockNum uint64, infos []*corepb.TransactionInfo, ordinal int, hasOrdinal bool, context string) (*corepb.TransactionInfo, *types.Transaction, int, error) {
+	txs := block.Transactions()
+	if err := ValidateTransactionInfosForBlock(blockNum, txs, infos, context); err != nil {
+		return nil, nil, 0, err
+	}
+	tx, txIndex, found := findTransactionInBlock(block, txID, ordinal, hasOrdinal)
+	if !found {
+		return nil, nil, 0, fmt.Errorf("rawdb: transaction index points to block %d but transaction %x is not in the readable block body", blockNum, txID)
+	}
+	if txIndex >= len(infos) {
+		return nil, tx, txIndex, nil
+	}
+	if len(infos[txIndex].Id) == 0 {
+		infos[txIndex].Id = append([]byte(nil), txID...)
+	}
+	return infos[txIndex], tx, txIndex, nil
 }
 
 func transactionInfoByReadableBlockPosition(db *ChainDB, txID []byte, blockNum uint64, infos []*corepb.TransactionInfo, context string) (*corepb.TransactionInfo, bool, error) {
+	return transactionInfoByReadableBlockPositionWithHint(db, txID, blockNum, 0, false, infos, context)
+}
+
+func transactionInfoByReadableBlockPositionWithHint(db *ChainDB, txID []byte, blockNum uint64, ordinal int, hasOrdinal bool, infos []*corepb.TransactionInfo, context string) (*corepb.TransactionInfo, bool, error) {
 	block, ok, err := ReadBlockStrict(db, blockNum)
 	if err != nil {
 		return nil, true, err
@@ -254,24 +383,14 @@ func transactionInfoByReadableBlockPosition(db *ChainDB, txID []byte, blockNum u
 	if !ok {
 		return nil, false, nil
 	}
-	txs := block.Transactions()
-	if err := ValidateTransactionInfosForBlock(blockNum, txs, infos, context); err != nil {
+	info, _, _, err := transactionInfoFromLoadedBlock(block, txID, blockNum, infos, ordinal, hasOrdinal, context)
+	if err != nil {
 		return nil, true, err
 	}
-	for txIndex, tx := range txs {
-		if tx == nil {
-			continue
-		}
-		hash := tx.Hash()
-		if !bytes.Equal(hash[:], txID) {
-			continue
-		}
-		if len(infos[txIndex].Id) == 0 {
-			infos[txIndex].Id = append([]byte(nil), txID...)
-		}
-		return infos[txIndex], true, nil
+	if info == nil {
+		return nil, false, nil
 	}
-	return nil, true, fmt.Errorf("rawdb: transaction index points to block %d but transaction %x is not in the readable block body", blockNum, txID)
+	return info, true, nil
 }
 
 // WriteTransactionInfosByBlock stores all TransactionInfos for a block without
@@ -606,46 +725,124 @@ func ReadTransactionIndexStrict(db *ChainDB, txHash []byte) (uint64, bool, error
 	if num, ok, err := readAncientTransactionIndexStrict(db, txHash); err != nil || ok {
 		return num, ok, err
 	}
-	if db != nil && db.chainIndex != nil && len(txHash) == common.HashLength {
-		var hash common.Hash
-		copy(hash[:], txHash)
-		num, ok, err := db.chainIndex.TransactionBlockNumberByHash(hash)
-		if err != nil || !ok {
-			return 0, ok, err
-		}
-		return num, true, nil
-	}
-	return 0, false, nil
+	return readColdChainIndexBlockNumberByHash(db, txHash)
 }
 
-func readAncientTransactionIndexStrict(db *ChainDB, txHash []byte) (uint64, bool, error) {
+// ReadTransactionByHashStrict resolves txHash to its canonical transaction,
+// containing block, and block-local index in a single block read. When hot
+// tx-* or ancient tx-index carries a packed transaction ordinal, that slot is
+// verified in O(1) before falling back to a linear scan of the block body.
+func ReadTransactionByHashStrict(db *ChainDB, txHash []byte) (*corepb.Transaction, *types.Block, int, bool, error) {
+	if err := validateTransactionHashKey(txHash, "read transaction by hash"); err != nil {
+		return nil, nil, 0, false, err
+	}
+	if blockNum, ordinal, hasOrdinal, ok, err := readHotTransactionLocationStrict(db, txHash); err != nil {
+		return nil, nil, 0, false, err
+	} else if ok {
+		return readTransactionFromBlockByHintStrict(db, txHash, blockNum, ordinal, hasOrdinal)
+	}
+	if hit, ok, err := readAncientTransactionHitStrict(db, txHash); err != nil {
+		return nil, nil, 0, false, err
+	} else if ok {
+		return hit.tx.Proto(), hit.block, hit.txIndex, true, nil
+	}
+	if db != nil && db.chainIndex != nil && len(txHash) == common.HashLength {
+		if lookup, ok, err := readColdTransactionIndexByHash(db, txHash); err != nil {
+			return nil, nil, 0, false, err
+		} else if ok {
+			return readTransactionFromBlockByHintStrict(db, txHash, lookup.BlockNum, int(lookup.TxIndex), true)
+		}
+		blockNum, ok, err := readColdChainIndexBlockNumberByHash(db, txHash)
+		if err != nil || !ok {
+			return nil, nil, 0, false, err
+		}
+		return readTransactionFromBlockByHintStrict(db, txHash, blockNum, 0, false)
+	}
+	return nil, nil, 0, false, nil
+}
+
+func readTransactionFromBlockByHintStrict(db *ChainDB, txHash []byte, blockNum uint64, ordinal int, hasOrdinal bool) (*corepb.Transaction, *types.Block, int, bool, error) {
+	block, hasBlock, err := ReadBlockStrict(db, blockNum)
+	if err != nil {
+		return nil, nil, 0, false, err
+	}
+	if !hasBlock {
+		return nil, nil, 0, false, fmt.Errorf("block body missing for indexed transaction %x at block %d", txHash, blockNum)
+	}
+	tx, txIndex, found := findTransactionInBlock(block, txHash, ordinal, hasOrdinal)
+	if !found {
+		return nil, nil, 0, false, fmt.Errorf("transaction not found in block %d", blockNum)
+	}
+	return tx.Proto(), block, txIndex, true, nil
+}
+
+type ancientTxHit struct {
+	blockNum uint64
+	block    *types.Block
+	tx       *types.Transaction
+	txIndex  int
+}
+
+func readAncientTransactionHitStrict(db *ChainDB, txHash []byte) (ancientTxHit, bool, error) {
+	var zero ancientTxHit
 	if db == nil || db.AncientReader == nil || len(txHash) != common.HashLength {
-		return 0, false, nil
+		return zero, false, nil
 	}
 	index, ok := db.AncientReader.(AncientTransactionIndexReader)
 	if !ok || index.TransactionIndexCoverage() == 0 {
-		return 0, false, nil
+		return zero, false, nil
 	}
 	var hash [32]byte
 	copy(hash[:], txHash)
 	candidates, err := index.TransactionIndexCandidates(hash)
 	if err != nil {
-		return 0, false, err
+		return zero, false, err
 	}
 	for _, location := range candidates {
 		blockNum := transactionIndexLocationBlock(location)
 		if blockNum >= index.TransactionIndexCoverage() {
-			return 0, false, fmt.Errorf("rawdb: ancient transaction index candidate block %d exceeds coverage %d", blockNum, index.TransactionIndexCoverage())
+			return zero, false, fmt.Errorf("rawdb: ancient transaction index candidate block %d exceeds coverage %d", blockNum, index.TransactionIndexCoverage())
 		}
-		_, matches, err := transactionIndexInReadableBlock(db, txHash, blockNum)
+		ordinal, hasOrdinal := transactionIndexLocationOrdinal(location)
+		block, hasBlock, err := ReadBlockStrict(db, blockNum)
 		if err != nil {
-			return 0, false, err
+			return zero, false, err
 		}
-		if matches {
-			return blockNum, true, nil
+		if !hasBlock {
+			continue
+		}
+		tx, txIndex, found := findTransactionInBlock(block, txHash, ordinal, hasOrdinal)
+		if found {
+			return ancientTxHit{
+				blockNum: blockNum,
+				block:    block,
+				tx:       tx,
+				txIndex:  txIndex,
+			}, true, nil
 		}
 	}
-	return 0, false, nil
+	return zero, false, nil
+}
+
+func readAncientTransactionIndexStrict(db *ChainDB, txHash []byte) (uint64, bool, error) {
+	hit, ok, err := readAncientTransactionHitStrict(db, txHash)
+	if err != nil || !ok {
+		return 0, false, err
+	}
+	return hit.blockNum, true, nil
+}
+
+func readColdChainIndexBlockNumberByHash(db *ChainDB, txHash []byte) (uint64, bool, error) {
+	if db == nil || db.chainIndex == nil || len(txHash) != common.HashLength {
+		return 0, false, nil
+	}
+	var hash common.Hash
+	copy(hash[:], txHash)
+	num, ok, err := db.chainIndex.TransactionBlockNumberByHash(hash)
+	if err != nil || !ok {
+		return 0, ok, err
+	}
+	return num, true, nil
 }
 
 // HasAncientTransactionIndex reports whether an immutable transaction-index
@@ -668,25 +865,32 @@ func ReadHotTransactionIndexStrict(db ethdb.KeyValueReader, txHash []byte) (uint
 }
 
 func readHotTransactionIndexStrict(db ethdb.KeyValueReader, txHash []byte) (uint64, bool, error) {
+	blockNum, _, _, ok, err := readHotTransactionLocationStrict(db, txHash)
+	return blockNum, ok, err
+}
+
+func readHotTransactionLocationStrict(db ethdb.KeyValueReader, txHash []byte) (uint64, int, bool, bool, error) {
 	if db == nil {
-		return 0, false, fmt.Errorf("rawdb: nil database during read transaction index")
+		return 0, 0, false, false, fmt.Errorf("rawdb: nil database during read transaction index")
 	}
 	key := txKey(txHash)
 	exists, err := db.Has(key)
 	if err != nil {
-		return 0, false, err
+		return 0, 0, false, false, err
 	}
 	if !exists {
-		return 0, false, nil
+		return 0, 0, false, false, nil
 	}
 	data, err := db.Get(key)
 	if err != nil {
-		return 0, false, err
+		return 0, 0, false, false, err
 	}
 	if len(data) != 8 {
-		return 0, true, fmt.Errorf("rawdb: transaction index %x has length %d, want 8", txHash, len(data))
+		return 0, 0, false, true, fmt.Errorf("rawdb: transaction index %x has length %d, want 8", txHash, len(data))
 	}
-	return transactionIndexLocationBlock(binary.BigEndian.Uint64(data)), true, nil
+	location := binary.BigEndian.Uint64(data)
+	ordinal, hasOrdinal := transactionIndexLocationOrdinal(location)
+	return transactionIndexLocationBlock(location), ordinal, hasOrdinal, true, nil
 }
 
 // DeleteTransactionInfo removes the per-tx TransactionInfo row for txID.

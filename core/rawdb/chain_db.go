@@ -277,12 +277,12 @@ func (db *ChainDB) TransactionIndexByHash(hash common.Hash) (ChainIndexTxLookup,
 		return zero, false, fmt.Errorf("rawdb: nil database during read transaction index")
 	}
 	txHash := hash[:]
-	blockNum, ok, err := readHotTransactionIndexStrict(db, txHash)
+	blockNum, ordinal, hasOrdinal, ok, err := readHotTransactionLocationStrict(db, txHash)
 	if err != nil {
 		return zero, ok, err
 	}
 	if ok {
-		txIndex, hasReadablePosition, err := transactionIndexInReadableBlock(db, txHash, blockNum)
+		txIndex, hasReadablePosition, err := transactionIndexInReadableBlockWithHint(db, txHash, blockNum, ordinal, hasOrdinal)
 		if err != nil {
 			return zero, true, err
 		}
@@ -290,7 +290,15 @@ func (db *ChainDB) TransactionIndexByHash(hash common.Hash) (ChainIndexTxLookup,
 			return ChainIndexTxLookup{BlockNum: blockNum, TxIndex: txIndex}, true, nil
 		}
 	} else {
-		blockNum, ok, err = ReadTransactionIndexStrict(db, txHash)
+		if hit, hitOK, err := readAncientTransactionHitStrict(db, txHash); err != nil {
+			return zero, false, err
+		} else if hitOK {
+			if uint64(hit.txIndex) > uint64(^uint32(0)) {
+				return zero, true, fmt.Errorf("rawdb: transaction index %d exceeds uint32 for block %d", hit.txIndex, hit.blockNum)
+			}
+			return ChainIndexTxLookup{BlockNum: hit.blockNum, TxIndex: uint32(hit.txIndex)}, true, nil
+		}
+		blockNum, ok, err = readColdChainIndexBlockNumberByHash(db, txHash)
 		if err != nil || !ok {
 			return zero, ok, err
 		}

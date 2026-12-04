@@ -1076,3 +1076,251 @@ func (f failingAncientReader) HasAncient(kind string, number uint64) (bool, erro
 	}
 	return false, nil
 }
+
+type countingTxIndexAncientReader struct {
+	*fakeAncient
+	coverage   uint64
+	candidates map[[32]byte][]uint64
+	blockReads int
+	infoReads  int
+}
+
+func (a *countingTxIndexAncientReader) Ancient(kind string, number uint64) ([]byte, error) {
+	switch kind {
+	case ancientBlocks:
+		a.blockReads++
+	case ancientTxInfos:
+		a.infoReads++
+	}
+	return a.fakeAncient.Ancient(kind, number)
+}
+
+func (a *countingTxIndexAncientReader) TransactionIndexCandidates(hash [32]byte) ([]uint64, error) {
+	return append([]uint64(nil), a.candidates[hash]...), nil
+}
+
+func (a *countingTxIndexAncientReader) TransactionIndexCoverage() uint64 {
+	return a.coverage
+}
+
+func TestTransactionOrdinalFastPathAndFallback(t *testing.T) {
+	const (
+		blockNum  = uint64(42)
+		txCount   = 50
+		targetIdx = 37
+	)
+	blockPB := newBlockProto(blockNum, 42_000)
+	blockPB.Transactions = make([]*corepb.Transaction, txCount)
+	txHashes := make([]common.Hash, txCount)
+	infos := make([]*corepb.TransactionInfo, txCount)
+	for i := 0; i < txCount; i++ {
+		txPB := &corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Timestamp:  int64(42_000 + i),
+				Expiration: int64(50_000 + i),
+				Data:       []byte{byte(i), byte(i >> 8), 0xaa},
+			},
+		}
+		blockPB.Transactions[i] = txPB
+		txHashes[i] = types.NewTransactionFromPB(txPB).Hash()
+		infos[i] = &corepb.TransactionInfo{
+			Id:             txHashes[i][:],
+			Fee:            int64(1000 + i),
+			BlockNumber:    int64(blockNum),
+			BlockTimeStamp: 42_000,
+		}
+	}
+	block := types.NewBlockFromPB(blockPB)
+	blockRaw, err := block.Marshal()
+	if err != nil {
+		t.Fatalf("marshal block: %v", err)
+	}
+	compactInfos, blockTS, err := compactTransactionInfosByBlock(blockNum, infos, "test")
+	if err != nil {
+		t.Fatalf("compact infos: %v", err)
+	}
+	infosRaw, err := marshalTransactionInfosByBlock(blockNum, compactInfos, blockTS)
+	if err != nil {
+		t.Fatalf("marshal infos: %v", err)
+	}
+
+	// Neighbor block 41 for fingerprint collision testing (does NOT contain target tx).
+	otherBlockPB := newBlockProto(blockNum-1, 41_000)
+	otherBlockPB.Transactions = []*corepb.Transaction{{
+		RawData: &corepb.TransactionRaw{Timestamp: 41_001, Expiration: 49_001, Data: []byte{0xde, 0xad}},
+	}}
+	otherBlockRaw, err := types.NewBlockFromPB(otherBlockPB).Marshal()
+	if err != nil {
+		t.Fatalf("marshal neighbor block: %v", err)
+	}
+
+	targetHash := txHashes[targetIdx]
+	exactLoc, err := EncodeTransactionLocation(blockNum, targetIdx)
+	if err != nil {
+		t.Fatalf("EncodeTransactionLocation exact: %v", err)
+	}
+	if gotBlock := TransactionIndexLocationBlock(exactLoc); gotBlock != blockNum {
+		t.Fatalf("TransactionIndexLocationBlock = %d, want %d", gotBlock, blockNum)
+	}
+	if gotOrd, ok := TransactionIndexLocationOrdinal(exactLoc); !ok || gotOrd != targetIdx {
+		t.Fatalf("TransactionIndexLocationOrdinal = %d/%t, want %d/true", gotOrd, ok, targetIdx)
+	}
+	if gotOrd, ok := TransactionIndexLocationOrdinal(blockNum); ok || gotOrd != 0 {
+		t.Fatalf("legacy TransactionIndexLocationOrdinal = %d/%t, want 0/false", gotOrd, ok)
+	}
+
+	newTestDB := func(candidates []uint64) (*ChainDB, *countingTxIndexAncientReader) {
+		anc := &countingTxIndexAncientReader{
+			fakeAncient: newFakeAncient(),
+			coverage:    blockNum + 1,
+			candidates:  map[[32]byte][]uint64{targetHash: candidates},
+		}
+		anc.put(ancientBlocks, blockNum, blockRaw)
+		anc.put(ancientTxInfos, blockNum, infosRaw)
+		anc.put(ancientBlocks, blockNum-1, otherBlockRaw)
+		return NewChainDB(NewMemoryDatabase(), anc), anc
+	}
+
+	t.Run("exact_packed_ordinal_single_block_read", func(t *testing.T) {
+		db, anc := newTestDB([]uint64{exactLoc})
+
+		tx, gotBlock, idx, ok, err := ReadTransactionByHashStrict(db, targetHash[:])
+		if err != nil || !ok || tx == nil || gotBlock == nil || gotBlock.Number() != blockNum || idx != targetIdx {
+			t.Fatalf("ReadTransactionByHashStrict = ok:%t idx:%d err:%v", ok, idx, err)
+		}
+		if anc.blockReads != 1 {
+			t.Fatalf("ReadTransactionByHashStrict blockReads = %d, want 1", anc.blockReads)
+		}
+
+		anc.blockReads, anc.infoReads = 0, 0
+		info, ok, err := ReadTransactionInfoStrict(db, targetHash[:])
+		if err != nil || !ok || info == nil || info.Fee != int64(1000+targetIdx) || !bytes.Equal(info.Id, targetHash[:]) {
+			t.Fatalf("ReadTransactionInfoStrict = %+v ok:%t err:%v", info, ok, err)
+		}
+		if anc.blockReads != 1 || anc.infoReads != 1 {
+			t.Fatalf("ReadTransactionInfoStrict reads blocks=%d infos=%d, want 1/1", anc.blockReads, anc.infoReads)
+		}
+
+		anc.blockReads, anc.infoReads = 0, 0
+		info, tx, gotBlock, idx, allInfos, ok, err := ReadTransactionReceiptDataStrict(db, targetHash[:])
+		if err != nil || !ok || info == nil || tx == nil || gotBlock == nil || idx != targetIdx || len(allInfos) != txCount || info.Fee != int64(1000+targetIdx) {
+			t.Fatalf("ReadTransactionReceiptDataStrict = ok:%t idx:%d len(infos):%d err:%v", ok, idx, len(allInfos), err)
+		}
+		if anc.blockReads != 1 || anc.infoReads != 1 {
+			t.Fatalf("ReadTransactionReceiptDataStrict reads blocks=%d infos=%d, want 1/1", anc.blockReads, anc.infoReads)
+		}
+
+		anc.blockReads = 0
+		lookup, ok, err := db.TransactionIndexByHash(targetHash)
+		if err != nil || !ok || lookup.BlockNum != blockNum || lookup.TxIndex != targetIdx {
+			t.Fatalf("TransactionIndexByHash = %+v ok:%t err:%v", lookup, ok, err)
+		}
+		if anc.blockReads != 1 {
+			t.Fatalf("TransactionIndexByHash blockReads = %d, want 1", anc.blockReads)
+		}
+	})
+
+	t.Run("out_of_range_and_mismatched_ordinal_fallbacks", func(t *testing.T) {
+		outOfRangeLoc, err := EncodeTransactionLocation(blockNum, 999)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mismatchedLoc, err := EncodeTransactionLocation(blockNum, 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name string
+			loc  uint64
+		}{
+			{name: "out_of_range_ordinal", loc: outOfRangeLoc},
+			{name: "mismatched_ordinal", loc: mismatchedLoc},
+			{name: "legacy_block_only", loc: blockNum},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				db, anc := newTestDB([]uint64{tc.loc})
+				tx, gotBlock, idx, ok, err := ReadTransactionByHashStrict(db, targetHash[:])
+				if err != nil || !ok || tx == nil || gotBlock == nil || idx != targetIdx {
+					t.Fatalf("ReadTransactionByHashStrict(%s) = ok:%t idx:%d err:%v", tc.name, ok, idx, err)
+				}
+				if anc.blockReads != 1 {
+					t.Fatalf("ReadTransactionByHashStrict(%s) blockReads = %d, want 1", tc.name, anc.blockReads)
+				}
+				anc.blockReads, anc.infoReads = 0, 0
+				info, ok, err := ReadTransactionInfoStrict(db, targetHash[:])
+				if err != nil || !ok || info == nil || info.Fee != int64(1000+targetIdx) {
+					t.Fatalf("ReadTransactionInfoStrict(%s) = %+v ok:%t err:%v", tc.name, info, ok, err)
+				}
+				if anc.blockReads != 1 || anc.infoReads != 1 {
+					t.Fatalf("ReadTransactionInfoStrict(%s) reads blocks=%d infos=%d, want 1/1", tc.name, anc.blockReads, anc.infoReads)
+				}
+			})
+		}
+	})
+
+	t.Run("fingerprint_collision_skips_false_candidate_and_never_false_positives", func(t *testing.T) {
+		falseLoc, err := EncodeTransactionLocation(blockNum-1, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db, _ := newTestDB([]uint64{falseLoc, exactLoc})
+		tx, gotBlock, idx, ok, err := ReadTransactionByHashStrict(db, targetHash[:])
+		if err != nil || !ok || tx == nil || gotBlock == nil || gotBlock.Number() != blockNum || idx != targetIdx {
+			t.Fatalf("collision ReadTransactionByHashStrict = ok:%t block:%v idx:%d err:%v", ok, gotBlock, idx, err)
+		}
+
+		// Unknown hash whose truncated fingerprint collides with block 42 slot 37 must NOT match.
+		missingHash := bytes.Repeat([]byte{0x99}, common.HashLength)
+		anc := &countingTxIndexAncientReader{
+			fakeAncient: newFakeAncient(),
+			coverage:    blockNum + 1,
+			candidates:  map[[32]byte][]uint64{},
+		}
+		var missingKey [32]byte
+		copy(missingKey[:], missingHash)
+		anc.candidates[missingKey] = []uint64{exactLoc}
+		anc.put(ancientBlocks, blockNum, blockRaw)
+		anc.put(ancientTxInfos, blockNum, infosRaw)
+		missingDB := NewChainDB(NewMemoryDatabase(), anc)
+		if tx, _, _, ok, err := ReadTransactionByHashStrict(missingDB, missingHash); err != nil || ok || tx != nil {
+			t.Fatalf("colliding unknown hash = tx:%v ok:%t err:%v, want nil/false/nil", tx, ok, err)
+		}
+	})
+
+	t.Run("hot_packed_location_and_fail_closed_mismatched_receipt_id", func(t *testing.T) {
+		hotDB := NewMemoryChainDB()
+		if err := WriteBlock(hotDB, block); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteCompactTransactionInfosByBlock(hotDB, blockNum, infos); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteTransactionLocation(hotDB, targetHash[:], blockNum, targetIdx); err != nil {
+			t.Fatal(err)
+		}
+		tx, gotBlock, idx, ok, err := ReadTransactionByHashStrict(hotDB, targetHash[:])
+		if err != nil || !ok || tx == nil || gotBlock == nil || idx != targetIdx {
+			t.Fatalf("hot packed ReadTransactionByHashStrict = ok:%t idx:%d err:%v", ok, idx, err)
+		}
+		info, tx2, _, idx2, allInfos, ok, err := ReadTransactionReceiptDataStrict(hotDB, targetHash[:])
+		if err != nil || !ok || info == nil || tx2 == nil || idx2 != targetIdx || len(allInfos) != txCount || info.Fee != int64(1000+targetIdx) {
+			t.Fatalf("hot packed ReadTransactionReceiptDataStrict = ok:%t idx:%d err:%v", ok, idx2, err)
+		}
+
+		// Corrupt an explicit receipt ID in the block and ensure ValidateTransactionInfosForBlock still fails closed.
+		corruptInfos := make([]*corepb.TransactionInfo, len(infos))
+		for i, item := range infos {
+			corruptInfos[i] = proto.Clone(item).(*corepb.TransactionInfo)
+		}
+		corruptInfos[10].Id = bytes.Repeat([]byte{0xee}, common.HashLength)
+		if err := WriteTransactionInfosByBlock(hotDB, blockNum, corruptInfos); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := ReadTransactionInfoStrict(hotDB, targetHash[:]); err == nil || !strings.Contains(err.Error(), "does not match canonical tx") {
+			t.Fatalf("ReadTransactionInfoStrict corrupt explicit id err=%v, want canonical tx mismatch", err)
+		}
+		if _, _, _, _, _, _, err := ReadTransactionReceiptDataStrict(hotDB, targetHash[:]); err == nil || !strings.Contains(err.Error(), "does not match canonical tx") {
+			t.Fatalf("ReadTransactionReceiptDataStrict corrupt explicit id err=%v, want canonical tx mismatch", err)
+		}
+	})
+}

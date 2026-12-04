@@ -3935,3 +3935,246 @@ func TestRetryHistoryReadLeaseBusy(t *testing.T) {
 		t.Fatalf("budget-exhausted retry = (err=%v, attempts=%d), want (ErrHistoryReadLeaseBusy, >=2)", err, attempts)
 	}
 }
+
+type countingAncientTxIndexReader struct {
+	mu         sync.Mutex
+	blocks     map[uint64][]byte
+	txInfos    map[uint64][]byte
+	coverage   uint64
+	candidates map[[32]byte][]uint64
+	blockReads int
+	infoReads  int
+}
+
+func (a *countingAncientTxIndexReader) Ancient(kind string, number uint64) ([]byte, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch kind {
+	case rawdb.AncientBlocksTable:
+		a.blockReads++
+		if raw, ok := a.blocks[number]; ok {
+			return append([]byte(nil), raw...), nil
+		}
+	case rawdb.AncientTxInfosTable:
+		a.infoReads++
+		if raw, ok := a.txInfos[number]; ok {
+			return append([]byte(nil), raw...), nil
+		}
+	}
+	return nil, rawdb.ErrNotInAncient
+}
+
+func (a *countingAncientTxIndexReader) AncientRange(kind string, start, count, maxBytes uint64) ([][]byte, error) {
+	return nil, rawdb.ErrNotInAncient
+}
+
+func (a *countingAncientTxIndexReader) AncientCount(kind string) (uint64, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.coverage, nil
+}
+
+func (a *countingAncientTxIndexReader) HasAncient(kind string, number uint64) (bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch kind {
+	case rawdb.AncientBlocksTable:
+		_, ok := a.blocks[number]
+		return ok, nil
+	case rawdb.AncientTxInfosTable:
+		_, ok := a.txInfos[number]
+		return ok, nil
+	default:
+		return false, nil
+	}
+}
+
+func (a *countingAncientTxIndexReader) TransactionIndexCandidates(hash [32]byte) ([]uint64, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]uint64(nil), a.candidates[hash]...), nil
+}
+
+func (a *countingAncientTxIndexReader) TransactionIndexCoverage() uint64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.coverage
+}
+
+func (a *countingAncientTxIndexReader) resetCounts() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.blockReads = 0
+	a.infoReads = 0
+}
+
+func (a *countingAncientTxIndexReader) counts() (int, int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.blockReads, a.infoReads
+}
+
+func TestTronBackend_AncientTransactionOrdinalSingleBlockRead(t *testing.T) {
+	const (
+		blockNum  = uint64(1)
+		txCount   = 50
+		targetIdx = 37
+	)
+	diskdb := ethrawdb.NewMemoryDatabase()
+	genesis := &params.Genesis{
+		Config:            params.MainnetChainConfig,
+		DynamicProperties: map[string]int64{},
+	}
+	_, genesisHash, err := SetupGenesisBlock(diskdb, genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	owner := testInsertAddr(1)
+	recipient := testInsertAddr(2)
+	txs := make([]*corepb.Transaction, txCount)
+	txHashes := make([]tcommon.Hash, txCount)
+	infos := make([]*corepb.TransactionInfo, txCount)
+	for i := 0; i < txCount; i++ {
+		transfer, err := anypb.New(&contractpb.TransferContract{
+			OwnerAddress: owner.Bytes(),
+			ToAddress:    recipient.Bytes(),
+			Amount:       int64(100 + i),
+		})
+		if err != nil {
+			t.Fatalf("wrap transfer %d: %v", i, err)
+		}
+		txs[i] = &corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Timestamp:  int64(3000 + i),
+				Expiration: int64(60_000 + i),
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_TransferContract,
+					Parameter: transfer,
+				}},
+			},
+		}
+		txHashes[i] = types.NewTransactionFromPB(txs[i]).Hash()
+		infos[i] = &corepb.TransactionInfo{
+			Fee:            int64(500 + i),
+			BlockNumber:    int64(blockNum),
+			BlockTimeStamp: 3000,
+			Receipt: &corepb.ResourceReceipt{
+				EnergyUsage:      int64(10 + i),
+				EnergyUsageTotal: int64(10 + i),
+			},
+		}
+	}
+	block := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{
+			Number:     int64(blockNum),
+			Timestamp:  3000,
+			ParentHash: genesisHash[:],
+		}},
+		Transactions: txs,
+	})
+	blockRaw, err := block.Marshal()
+	if err != nil {
+		t.Fatalf("marshal block: %v", err)
+	}
+	retRaw, err := proto.Marshal(&corepb.TransactionRet{
+		BlockNumber:     int64(blockNum),
+		BlockTimeStamp:  3000,
+		Transactioninfo: infos, // compact receipts: omitted per-tx Id
+	})
+	if err != nil {
+		t.Fatalf("marshal tx ret: %v", err)
+	}
+
+	targetHash := txHashes[targetIdx]
+	exactLoc, err := rawdb.EncodeTransactionLocation(blockNum, targetIdx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ancient := &countingAncientTxIndexReader{
+		blocks:     map[uint64][]byte{blockNum: blockRaw},
+		txInfos:    map[uint64][]byte{blockNum: retRaw},
+		coverage:   blockNum + 1,
+		candidates: map[[32]byte][]uint64{targetHash: {exactLoc}},
+	}
+	bc, err := NewBlockChainWithAncient(diskdb, state.NewDatabase(diskdb), params.MainnetChainConfig, ancient)
+	if err != nil {
+		t.Fatalf("NewBlockChainWithAncient: %v", err)
+	}
+	defer bc.Close()
+	if err := rawdb.WriteBlockStateRoot(diskdb, block.Hash(), rawdb.ReadBlockStateRoot(bc.ChainDB(), genesisHash)); err != nil {
+		t.Fatalf("WriteBlockStateRoot: %v", err)
+	}
+	bc.currentBlock.Store(block)
+	backend := &TronBackend{chain: bc}
+
+	// 1. GetTransactionByHash resolves exact tx at ordinal in 1 block read.
+	ancient.resetCounts()
+	gotTx, gotBlock, gotIdx, err := backend.GetTransactionByHash(targetHash)
+	if err != nil || gotTx == nil || gotBlock == nil || gotBlock.Hash() != block.Hash() || gotIdx != targetIdx {
+		t.Fatalf("GetTransactionByHash = tx:%v block:%v idx:%d err:%v", gotTx != nil, gotBlock != nil, gotIdx, err)
+	}
+	if br, _ := ancient.counts(); br != 1 {
+		t.Fatalf("GetTransactionByHash ancient blockReads = %d, want 1", br)
+	}
+
+	// 2. GetTransactionByID resolves exact tx in 1 block read.
+	ancient.resetCounts()
+	gotTxByID, err := backend.GetTransactionByID(targetHash)
+	if err != nil || gotTxByID == nil || types.NewTransactionFromPB(gotTxByID).Hash() != targetHash {
+		t.Fatalf("GetTransactionByID = %v err:%v", gotTxByID != nil, err)
+	}
+	if br, _ := ancient.counts(); br != 1 {
+		t.Fatalf("GetTransactionByID ancient blockReads = %d, want 1", br)
+	}
+
+	// 3. GetTransactionInfo resolves exact compact receipt in 1 block read + 1 tx_infos read.
+	ancient.resetCounts()
+	gotInfo, err := backend.GetTransactionInfo(targetHash)
+	if err != nil || gotInfo == nil || gotInfo.Fee != int64(500+targetIdx) || !bytes.Equal(gotInfo.Id, targetHash[:]) {
+		t.Fatalf("GetTransactionInfo = %+v err:%v", gotInfo, err)
+	}
+	if br, ir := ancient.counts(); br != 1 || ir != 1 {
+		t.Fatalf("GetTransactionInfo ancient reads blocks=%d infos=%d, want 1/1", br, ir)
+	}
+
+	// 4. eth_getTransactionReceipt via JSON-RPC resolves cumulative receipt in 1 block read + 1 tx_infos read.
+	rpcServer := jsonrpc.NewServer(backend, 0)
+	defer rpcServer.Stop()
+	httpServer := httptest.NewServer(rpcServer.Handler())
+	defer httpServer.Close()
+
+	txHashHex := "0x" + targetHash.Hex()
+	ancient.resetCounts()
+	resp := postCoreJSONRPC(t, httpServer.URL, "eth_getTransactionReceipt", []any{txHashHex})
+	receipt, ok := resp["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("eth_getTransactionReceipt result = %T %v, want object", resp["result"], resp["result"])
+	}
+	wantIdxHex := fmt.Sprintf("0x%x", targetIdx)
+	if receipt["transactionHash"] != txHashHex || receipt["transactionIndex"] != wantIdxHex || receipt["blockNumber"] != "0x1" {
+		t.Fatalf("eth_getTransactionReceipt = %+v, want tx %s idx %s", receipt, txHashHex, wantIdxHex)
+	}
+	if br, ir := ancient.counts(); br != 1 || ir != 1 {
+		t.Fatalf("eth_getTransactionReceipt ancient reads blocks=%d infos=%d, want 1/1", br, ir)
+	}
+
+	// 5. Synthetic out-of-range and mismatched ordinals fall back cleanly without panic or false positive.
+	for _, badOrd := range []int{999, 5} {
+		badLoc, err := rawdb.EncodeTransactionLocation(blockNum, badOrd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ancient.mu.Lock()
+		ancient.candidates[targetHash] = []uint64{badLoc}
+		ancient.mu.Unlock()
+		ancient.resetCounts()
+		gotTx, _, gotIdx, err := backend.GetTransactionByHash(targetHash)
+		if err != nil || gotTx == nil || gotIdx != targetIdx || types.NewTransactionFromPB(gotTx).Hash() != targetHash {
+			t.Fatalf("fallback ordinal=%d GetTransactionByHash idx=%d err=%v", badOrd, gotIdx, err)
+		}
+		if br, _ := ancient.counts(); br != 1 {
+			t.Fatalf("fallback ordinal=%d blockReads=%d, want 1", badOrd, br)
+		}
+	}
+}
