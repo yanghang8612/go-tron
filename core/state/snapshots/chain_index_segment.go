@@ -956,6 +956,16 @@ func chainIndexRefs(manifest *Manifest) []SegmentRef {
 	if manifest == nil {
 		return nil
 	}
+	if rows, ok := manifestChainIndexRows(manifest); ok {
+		if len(rows) == 0 {
+			return nil
+		}
+		refs := make([]SegmentRef, len(rows))
+		for i, row := range rows {
+			refs[i] = manifest.Segments[row]
+		}
+		return refs
+	}
 	refs := make([]SegmentRef, 0)
 	for _, ref := range manifest.Segments {
 		if ref.Kind != SegmentChainIndex || ref.normalizedDataset() != SegmentDatasetChainFreezer {

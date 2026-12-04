@@ -32,6 +32,8 @@ type manifestLookup struct {
 	txRangeHistoryOnce     sync.Once
 	txRangeHistory         []uint32 // SegmentHistory refs for SegmentDatasetStateDomainChange within [VisibleTxStart, VisibleTxEnd], sorted by FromTxNum asc
 	txRangeHistoryDisjoint bool     // true iff every segment has FromTxNum <= ToTxNum and consecutive pairs satisfy prev.ToTxNum < next.FromTxNum
+	chainIndexOnce         sync.Once
+	chainIndex             []uint32 // SegmentChainIndex refs for SegmentDatasetChainFreezer sorted by ToTxNum desc, FromTxNum desc, Path asc
 }
 
 // manifestLookupView borrows m.Segments. The caller must keep that slice
@@ -430,4 +432,45 @@ func manifestTxRangeHistoryRows(m *Manifest) ([]uint32, bool, bool) {
 		index.txRangeHistoryDisjoint = disjoint
 	})
 	return index.txRangeHistory, index.txRangeHistoryDisjoint, true
+}
+
+func manifestChainIndexRows(m *Manifest) ([]uint32, bool) {
+	if m == nil || m.lookup == nil {
+		return nil, false
+	}
+	index := m.lookup
+	index.chainIndexOnce.Do(func() {
+		var rows []uint32
+		for i, ref := range m.Segments {
+			if ref.Kind == SegmentChainIndex && ref.normalizedDataset() == SegmentDatasetChainFreezer {
+				rows = append(rows, uint32(i))
+			}
+		}
+		if len(rows) > 1 {
+			slices.SortFunc(rows, func(a, b uint32) int {
+				left, right := m.Segments[a], m.Segments[b]
+				if left.ToTxNum != right.ToTxNum {
+					if left.ToTxNum > right.ToTxNum {
+						return -1
+					}
+					return 1
+				}
+				if left.FromTxNum != right.FromTxNum {
+					if left.FromTxNum > right.FromTxNum {
+						return -1
+					}
+					return 1
+				}
+				if left.Path < right.Path {
+					return -1
+				}
+				if left.Path > right.Path {
+					return 1
+				}
+				return 0
+			})
+		}
+		index.chainIndex = rows
+	})
+	return index.chainIndex, true
 }
