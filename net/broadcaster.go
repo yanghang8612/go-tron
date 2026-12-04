@@ -40,6 +40,7 @@ type BroadcastService struct {
 	txCacheB       map[tcommon.Hash]*types.Transaction
 	toSpreadBlocks []spreadItem
 	toSpreadTxs    []spreadItem
+	trxCount       trxBroadcastWindow
 	onSpread       func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash)
 	shouldSkip     func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hash tcommon.Hash) bool
 
@@ -160,7 +161,9 @@ func (bs *BroadcastService) BroadcastTx(tx *types.Transaction) {
 		return
 	}
 	bs.cacheTx(tx)
-	bs.enqueue(corepb.Inventory_TRX, tx.Hash(), nil)
+	if bs.enqueue(corepb.Inventory_TRX, tx.Hash(), nil) {
+		bs.trxCount.add(1, time.Now().Unix())
+	}
 }
 
 // BroadcastTxFrom queues a relayed transaction, excluding the originating peer.
@@ -169,7 +172,18 @@ func (bs *BroadcastService) BroadcastTxFrom(tx *types.Transaction, origin *p2p.P
 		return
 	}
 	bs.cacheTx(tx)
-	bs.enqueue(corepb.Inventory_TRX, tx.Hash(), origin)
+	if bs.enqueue(corepb.Inventory_TRX, tx.Hash(), origin) {
+		bs.trxCount.add(1, time.Now().Unix())
+	}
+}
+
+// RecentTxBroadcastCount returns the number of distinct transactions queued for
+// broadcast over the last 60 seconds, mirroring java-tron AdvService.trxCount.
+func (bs *BroadcastService) RecentTxBroadcastCount(second int64) int {
+	if bs == nil {
+		return 0
+	}
+	return bs.trxCount.sum(second)
 }
 
 func (bs *BroadcastService) cacheTx(tx *types.Transaction) {

@@ -11,6 +11,7 @@ import (
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
@@ -1448,5 +1449,142 @@ func TestHandleInventorySkipsRecentlyMinedTxAndStatusCheckDoesNotTimeoutPeer(t *
 	h.checkPeerStatus(time.Now())
 	if code, _, ok := readAppFrameFromPipe(t, c2); ok {
 		t.Fatalf("expected checkPeerStatus not to disconnect peer for recently-mined tx, got code=%#x", code)
+	}
+}
+
+func TestHandleFetchInvDataTrxBypassesRateLimiterAndSyncBlockEnforcesIt(t *testing.T) {
+	var buf bytes.Buffer
+	prevLog := gtronlog.Root()
+	defer gtronlog.SetDefault(prevLog)
+	gtronlog.SetDefault(gtronlog.NewLogger(gtronlog.LogfmtHandlerWithLevel(&buf, gtronlog.LevelWarn)))
+
+	bc := makeTestChain(t)
+	var blockIDs [][]byte
+	for i := int64(1); i <= 4; i++ {
+		blk := stubBlock(i, bc.CurrentBlock().Hash())
+		if err := bc.InsertBlockWithoutVerify(blk); err != nil {
+			t.Fatalf("insert block %d: %v", i, err)
+		}
+		h := blk.Hash()
+		blockIDs = append(blockIDs, h[:])
+	}
+
+	pool := txpool.New()
+	bs := NewBroadcastService(nil)
+	h := NewTronHandler(bc, pool, bs)
+	defer h.Stop()
+
+	c1, c2 := stdnet.Pipe()
+	p := p2p.NewPeer(c1, "38.92.50.218:18888", false, h)
+	p.Start()
+	defer p.Stop()
+	defer c2.Close()
+
+	ps := &peerState{
+		peer:             p,
+		connState:        peerStateHandshaked,
+		rl:               p2p.NewRateLimiter(),
+		needSyncFromUs:   true,
+		hasLastSync:      true,
+		lastSyncBlockNum: 4,
+	}
+	h.mu.Lock()
+	h.peers[p.ID()] = ps
+	h.mu.Unlock()
+
+	// Prepare 6 broadcast transactions (2x the 3/s sync FETCH_INV_DATA bucket)
+	// and fetch them in 6 back-to-back FETCH_INV_DATA(TRX) messages.
+	var txHashes []tcommon.Hash
+	for i := 0; i < 6; i++ {
+		tx := types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Timestamp:  int64(1000 + i),
+				Expiration: int64(60_000 + i),
+				Contract: []*corepb.Transaction_Contract{{
+					Type: corepb.Transaction_Contract_TransferContract,
+				}},
+			},
+		})
+		if err := pool.Add(tx); err != nil {
+			t.Fatalf("pool.Add(%d): %v", i, err)
+		}
+		bs.BroadcastTx(tx)
+		txHashes = append(txHashes, tx.Hash())
+	}
+	h.RecordAdvSpread(p, corepb.Inventory_TRX, txHashes)
+
+	for i, hash := range txHashes {
+		payload, _ := proto.Marshal(&corepb.Inventory{
+			Type: corepb.Inventory_TRX,
+			Ids:  [][]byte{hash[:]},
+		})
+		h.handleFetchInvData(p, ps, payload)
+		code, _, ok := readAppFrameFromPipe(t, c2)
+		if !ok || code != p2p.MsgTrxs {
+			t.Fatalf("trx fetch %d: expected MsgTrxs without 3/s rate-limit drop, ok=%v code=%#x", i, ok, code)
+		}
+	}
+	if strings.Contains(buf.String(), `msg="Peer message rate-limit drops"`) {
+		t.Fatalf("unexpected rate-limit warning for adv TRX fetches:\n%s", buf.String())
+	}
+	if strings.Contains(buf.String(), `msg="Peer fetching excessive transactions in 10s"`) {
+		t.Fatalf("unexpected excessive-fetch warning when fetchCount <= maxCount:\n%s", buf.String())
+	}
+
+	// A 7th TRX spread outside the 60s broadcaster window pushes fetchCount (7)
+	// above maxCount (6): warn once (rate-limited) without dropping the response.
+	for i := 0; i < 2; i++ {
+		staleTx := types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Timestamp:  int64(2000 + i),
+				Expiration: int64(60_000 + i),
+				Contract: []*corepb.Transaction_Contract{{
+					Type: corepb.Transaction_Contract_TransferContract,
+				}},
+			},
+		})
+		if err := pool.Add(staleTx); err != nil {
+			t.Fatalf("pool.Add(stale %d): %v", i, err)
+		}
+		staleHash := staleTx.Hash()
+		h.RecordAdvSpread(p, corepb.Inventory_TRX, []tcommon.Hash{staleHash})
+		payload, _ := proto.Marshal(&corepb.Inventory{
+			Type: corepb.Inventory_TRX,
+			Ids:  [][]byte{staleHash[:]},
+		})
+		h.handleFetchInvData(p, ps, payload)
+		code, _, ok := readAppFrameFromPipe(t, c2)
+		if !ok || code != p2p.MsgTrxs {
+			t.Fatalf("excessive trx fetch %d must warn-only and still reply MsgTrxs, ok=%v code=%#x", i, ok, code)
+		}
+	}
+	if got := strings.Count(buf.String(), `msg="Peer fetching excessive transactions in 10s"`); got != 1 {
+		t.Fatalf("excessive-fetch warn count = %d, want 1 (rate-limited):\n%s", got, buf.String())
+	}
+
+	// Sync (!isAdv) block fetches on the same peer must still have the full 3/s
+	// bucket intact: first 3 succeed, 4th is rate-limited and logged.
+	buf.Reset()
+	for i := 0; i < 3; i++ {
+		payload, _ := proto.Marshal(&corepb.Inventory{
+			Type: corepb.Inventory_BLOCK,
+			Ids:  [][]byte{blockIDs[i]},
+		})
+		h.handleFetchInvData(p, ps, payload)
+		code, _, ok := readAppFrameFromPipe(t, c2)
+		if !ok || code != p2p.MsgBlock {
+			t.Fatalf("sync block fetch %d: expected MsgBlock, ok=%v code=%#x", i, ok, code)
+		}
+	}
+	fourthPayload, _ := proto.Marshal(&corepb.Inventory{
+		Type: corepb.Inventory_BLOCK,
+		Ids:  [][]byte{blockIDs[3]},
+	})
+	h.handleFetchInvData(p, ps, fourthPayload)
+	if code, _, ok := readAppFrameFromPipe(t, c2); ok {
+		t.Fatalf("4th rapid sync block fetch should be rate-limited, got outbound code=%#x", code)
+	}
+	if !strings.Contains(buf.String(), `msg="Peer message rate-limit drops"`) {
+		t.Fatalf("expected rate-limit warning for 4th rapid sync block fetch, got:\n%s", buf.String())
 	}
 }
