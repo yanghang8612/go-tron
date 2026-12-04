@@ -1272,12 +1272,12 @@ func buildStorageHistoryRoutingShard(
 	if err = os.MkdirAll(filepath.Join(dir, "history"), 0755); err != nil {
 		return ref, false, err
 	}
-	data, err := os.CreateTemp(filepath.Join(dir, "history"), "storage-routing-data-*.tmp")
+	data, err := os.CreateTemp(filepath.Join(dir, "history"), ".storage-routing-data-*.tmp")
 	if err != nil {
 		return ref, false, err
 	}
 	defer func() { data.Close(); os.Remove(data.Name()) }()
-	directory, err := os.CreateTemp(filepath.Join(dir, "history"), "storage-routing-directory-*.tmp")
+	directory, err := os.CreateTemp(filepath.Join(dir, "history"), ".storage-routing-directory-*.tmp")
 	if err != nil {
 		return ref, false, err
 	}
@@ -1342,7 +1342,7 @@ func buildStorageHistoryRoutingShard(
 		return SegmentRef{}, false, err
 	}
 
-	output, err := os.CreateTemp(filepath.Join(dir, "history"), "storage-routing-output-*.tmp")
+	output, err := os.CreateTemp(filepath.Join(dir, "history"), ".storage-routing-output-*.tmp")
 	if err != nil {
 		return ref, false, err
 	}
@@ -1559,11 +1559,11 @@ func refreshStorageHistoryRoutingContext(ctx context.Context, dir string, busy b
 		return false, err
 	}
 	if err := contextError(ctx); err != nil {
-		_ = os.Remove(filepath.Join(dir, ref.Path))
+		removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
 		return false, err
 	}
 	if _, err := NewAggregator(dir).Integrate(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
-		_ = os.Remove(filepath.Join(dir, ref.Path))
+		removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
 		return false, err
 	}
 	return true, nil

@@ -1216,12 +1216,12 @@ func buildAccountHistoryRoutingShard(
 	if err = os.MkdirAll(filepath.Join(dir, "history"), 0755); err != nil {
 		return ref, false, err
 	}
-	data, err := os.CreateTemp(filepath.Join(dir, "history"), "account-routing-data-*.tmp")
+	data, err := os.CreateTemp(filepath.Join(dir, "history"), ".account-routing-data-*.tmp")
 	if err != nil {
 		return ref, false, err
 	}
 	defer func() { data.Close(); os.Remove(data.Name()) }()
-	directory, err := os.CreateTemp(filepath.Join(dir, "history"), "account-routing-directory-*.tmp")
+	directory, err := os.CreateTemp(filepath.Join(dir, "history"), ".account-routing-directory-*.tmp")
 	if err != nil {
 		return ref, false, err
 	}
@@ -1265,7 +1265,7 @@ func buildAccountHistoryRoutingShard(
 	if _, err = decodeAccountRoutingMetadata(metadata, h); err != nil {
 		return SegmentRef{}, false, err
 	}
-	output, err := os.CreateTemp(filepath.Join(dir, "history"), "account-routing-output-*.tmp")
+	output, err := os.CreateTemp(filepath.Join(dir, "history"), ".account-routing-output-*.tmp")
 	if err != nil {
 		return ref, false, err
 	}
@@ -1515,8 +1515,12 @@ func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir stri
 		return false, err
 	}
 	if err := contextError(ctx); err != nil {
+		removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
 		return false, err
 	}
-	_, err = NewAggregator(dir).Integrate(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref})
-	return err == nil, err
+	if _, err = NewAggregator(dir).Integrate(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
+		removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+		return false, err
+	}
+	return true, nil
 }

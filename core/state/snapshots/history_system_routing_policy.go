@@ -314,10 +314,14 @@ func refreshSystemHistoryRoutingWithLimitsContext(ctx context.Context, dir strin
 		return false, err
 	}
 	if err := contextError(ctx); err != nil {
+		if built {
+			removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+		}
 		return false, err
 	}
 	if built {
 		if _, err := NewAggregator(dir).Integrate(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
+			removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
 			return false, err
 		}
 		if state != nil {

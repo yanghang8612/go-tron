@@ -872,7 +872,7 @@ func buildSystemHistoryRoutingCandidate(ctx context.Context, dir string, manifes
 	if err := os.MkdirAll(filepath.Join(dir, "history"), 0755); err != nil {
 		return SegmentRef{}, false, err
 	}
-	f, err := os.CreateTemp(filepath.Join(dir, "history"), "system-routing-*.tmp")
+	f, err := os.CreateTemp(filepath.Join(dir, "history"), ".system-routing-*.tmp")
 	if err != nil {
 		return SegmentRef{}, false, err
 	}

@@ -583,7 +583,7 @@ func writeMetadataHistoryRoutingPage(ctx context.Context, dir string, from, to u
 	if err := os.MkdirAll(filepath.Join(dir, "history"), 0755); err != nil {
 		return SegmentRef{}, false, err
 	}
-	f, err := os.CreateTemp(filepath.Join(dir, "history"), "metadata-routing-*.tmp")
+	f, err := os.CreateTemp(filepath.Join(dir, "history"), ".metadata-routing-*.tmp")
 	if err != nil {
 		return SegmentRef{}, false, err
 	}
@@ -721,6 +721,13 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 	if err != nil || !built {
 		return false, err
 	}
-	_, err = NewAggregator(dir).Integrate(m.VisibleTxStart, m.VisibleTxEnd, []SegmentRef{ref})
-	return err == nil, err
+	if err := contextError(ctx); err != nil {
+		removeUnreferencedBuiltRoutingFile(dir, m, ref)
+		return false, err
+	}
+	if _, err = NewAggregator(dir).Integrate(m.VisibleTxStart, m.VisibleTxEnd, []SegmentRef{ref}); err != nil {
+		removeUnreferencedBuiltRoutingFile(dir, m, ref)
+		return false, err
+	}
+	return true, nil
 }

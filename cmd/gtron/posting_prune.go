@@ -35,6 +35,15 @@ func runtimePostingPruneLimits() rawdb.StateChangePostingPruneLimits {
 	}
 }
 
+func runtimeIdlePostingPruneLimits() rawdb.StateChangePostingPruneLimits {
+	return rawdb.StateChangePostingPruneLimits{
+		MaxScannedRows:  65536,
+		MaxScannedBytes: 16 << 20,
+		MaxDeleteBytes:  4 << 20,
+		MaxDuration:     25 * time.Millisecond,
+	}
+}
+
 type postingPruneChain interface {
 	PruneStateChangePostingChunkWithAdmission(context.Context, uint64, uint64, common.Hash, common.Hash, []byte, rawdb.StateChangePostingPruneLimits, core.StateChangePostingPruneAdmission) (rawdb.StateChangePostingPruneChunkResult, common.Hash, core.StateChangePostingPruneTimings, error)
 }
@@ -66,7 +75,11 @@ func runtimePostingPruneModeChunk(call postingModePruneCall, gate *maintenance.H
 				out.PressureDeferred = true
 				return nil, false
 			}
-			release, ok := gate.TryAcquire()
+			if pruning.PostingPruneIdleContext(ctx) {
+				out.DebtRelief = relief
+				return func() {}, true
+			}
+			release, ok := gate.TryAcquireWithCooldown(0)
 			if !ok {
 				out.GateDeferred = true
 			} else {
