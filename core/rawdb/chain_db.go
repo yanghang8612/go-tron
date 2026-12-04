@@ -771,6 +771,10 @@ func (r freezerReader) TransactionIndexCandidates(hash [32]byte) ([]uint64, erro
 	return r.f.TransactionIndexCandidates(hash)
 }
 
+func (r freezerReader) TransactionIndexCandidatesSince(hash [32]byte, minBlock uint64) ([]uint64, error) {
+	return r.f.TransactionIndexCandidatesSince(hash, minBlock)
+}
+
 func (r freezerReader) TransactionIndexCoverage() uint64 {
 	return r.f.TransactionIndexCoverage()
 }

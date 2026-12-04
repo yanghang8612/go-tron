@@ -67,6 +67,14 @@ type AncientTransactionIndexReader interface {
 	TransactionIndexCoverage() uint64
 }
 
+// AncientTransactionIndexSinceReader extends AncientTransactionIndexReader
+// with a lower-bounded candidate lookup that skips historical runs older than
+// minBlock.
+type AncientTransactionIndexSinceReader interface {
+	AncientTransactionIndexReader
+	TransactionIndexCandidatesSince(hash [32]byte, minBlock uint64) ([]uint64, error)
+}
+
 // AncientWriter exposes the subset of operations needed to migrate hot data
 // into the freezer. Held only by the freezing goroutine (slice 3); the
 // hot-path read code uses `AncientReader` exclusively.
@@ -149,6 +157,33 @@ func (r fallbackAncientReader) TransactionIndexCandidates(hash [32]byte) ([]uint
 	for _, reader := range r.readers {
 		indexed, ok := reader.(AncientTransactionIndexReader)
 		if !ok || indexed.TransactionIndexCoverage() == 0 {
+			continue
+		}
+		candidates, err := indexed.TransactionIndexCandidates(hash)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, candidates...)
+	}
+	return out, nil
+}
+
+func (r fallbackAncientReader) TransactionIndexCandidatesSince(hash [32]byte, minBlock uint64) ([]uint64, error) {
+	var out []uint64
+	for _, reader := range r.readers {
+		if bounded, ok := reader.(AncientTransactionIndexSinceReader); ok {
+			if bounded.TransactionIndexCoverage() <= minBlock {
+				continue
+			}
+			candidates, err := bounded.TransactionIndexCandidatesSince(hash, minBlock)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, candidates...)
+			continue
+		}
+		indexed, ok := reader.(AncientTransactionIndexReader)
+		if !ok || indexed.TransactionIndexCoverage() <= minBlock {
 			continue
 		}
 		candidates, err := indexed.TransactionIndexCandidates(hash)
