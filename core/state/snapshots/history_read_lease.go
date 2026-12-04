@@ -39,9 +39,12 @@ func (m *Manager) PinHistoryReadView() (*Manager, func(), error) {
 	// existing path/companion index while the lease pins its files; the public
 	// OpenPinnedManager still detaches externally mutable input.
 	pinned := newPinnedManager(m.dir, manifest, m.chainVerificationCache)
+	txBoundsCache := m.getTxRangeBoundsCache()
 	m.mu.RLock()
 	pinned.coldRangeCache = m.coldRangeCache
 	pinned.immutableReadCache = m.immutableReadCache
+	pinned.txRangeBoundsCache = txBoundsCache
+	pinned.onTxRangeSegmentProbe = m.onTxRangeSegmentProbe
 	pinned.eventCanonicalVerifier = m.eventCanonicalVerifier
 	pinned.eventCanonicalScope = m.eventCanonicalScope
 	m.mu.RUnlock()

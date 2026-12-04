@@ -577,9 +577,19 @@ func (bc *BlockChain) canIncrementalUnwind(height, currentHead uint64) bool {
 	}
 	// Use height+1's StateTxRange as a coverage proxy. Pruning deletes both the
 	// tx-range and its corresponding changeset rows together, so if the tx-range
-	// for height+1 is present the changeset window is intact.
+	// for height+1 is present the changeset window is intact. For non-genesis
+	// rewind targets, also require height's own StateTxRange so unwinding sets
+	// the exact target HEAD.TxNum and leaves HEAD's cut intact for startup.
 	_, ok, err := rawdb.ReadStateTxRange(bc.db, height+1)
-	return err == nil && ok && bc.canIncrementalUnwindCycleRewards(height, currentHead)
+	if err != nil || !ok {
+		return false
+	}
+	if height > 0 {
+		if _, ok, err := rawdb.ReadStateTxRange(bc.db, height); err != nil || !ok {
+			return false
+		}
+	}
+	return bc.canIncrementalUnwindCycleRewards(height, currentHead)
 }
 
 // canIncrementalUnwindCycleRewards reports whether the non-rooted pending

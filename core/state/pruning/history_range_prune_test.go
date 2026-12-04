@@ -155,7 +155,7 @@ func TestWorkerHistoryRangePruneCoverageAndCommit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if stats.DeletedDomainChangeBlocks != int(tc.covered) || stats.DeletedTxRanges != 0 {
+			if stats.DeletedDomainChangeBlocks != int(tc.covered) || stats.DeletedTxRanges != int(tc.covered) {
 				t.Fatalf("stats = %+v", stats)
 			}
 			if tc.enabled {
@@ -169,12 +169,21 @@ func TestWorkerHistoryRangePruneCoverageAndCommit(t *testing.T) {
 			} else if stats.HistoryDeletes != (rawdb.StateDomainChangeDeleteStats{}) {
 				t.Fatalf("default stats changed: %+v", stats.HistoryDeletes)
 			}
+			coldMgr, err := snapshots.OpenManager(dir)
+			if err != nil {
+				t.Fatalf("open cold manager: %v", err)
+			}
 			for block := uint64(1); block <= 66; block++ {
 				if _, exists, err := rawdb.ReadStateDomainChange(base, block, 1); err != nil || exists != (block > tc.covered) {
 					t.Fatalf("block %d exists=%v err=%v", block, exists, err)
 				}
-				if _, exists, err := rawdb.ReadStateTxRange(base, block); err != nil || !exists {
-					t.Fatalf("tx range %d lost: %v, %v", block, exists, err)
+				if _, exists, err := rawdb.ReadStateTxRange(base, block); err != nil || exists != (block > tc.covered) {
+					t.Fatalf("hot tx range %d exists=%v want=%v err=%v", block, exists, block > tc.covered, err)
+				}
+				if block <= tc.covered {
+					if coldRow, exists, err := coldMgr.StateTxRangeForBlock(block); err != nil || !exists || coldRow.BlockNum != block {
+						t.Fatalf("cold tx range %d = %+v exists=%v err=%v", block, coldRow, exists, err)
+					}
 				}
 			}
 			if db.directDeletes != 0 {

@@ -1073,70 +1073,7 @@ func (m *Manager) StateTxRangeForBlock(blockNum uint64) (*rawdb.StateTxRange, bo
 }
 
 func (m *Manager) StateTxRangeForBlockContext(ctx context.Context, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, false, err
-	}
-	manifest, err := m.currentManifest()
-	if err != nil || manifest == nil {
-		return nil, false, err
-	}
-	var derived *rawdb.StateTxRange
-	registry := DefaultDomainRegistry()
-	for _, ref := range manifest.Segments {
-		if err := ctx.Err(); err != nil {
-			return nil, false, err
-		}
-		if ref.Dataset != SegmentDatasetStateDomainChange || ref.Kind != SegmentHistory {
-			continue
-		}
-		cfg, ok := registry.ConfigForRef(ref)
-		if ok && cfg.IsHistoryBinarySegmentPath(ref.Path) {
-			idxRef, ok := cfg.HistoryIndexRef(manifest, ref)
-			if !ok {
-				return nil, false, fmt.Errorf("snapshots: binary state-domain-change history %q missing required index %q", ref.Path, cfg.HistoryIndexPathFor(ref.Path))
-			}
-			row, ok, err := readStateDomainChangeBinaryTxRangeForBlockByIndexFileContext(ctx, m.dir, ref, idxRef, blockNum)
-			if err != nil {
-				return nil, false, err
-			}
-			if !ok {
-				continue
-			}
-			if row.BeginTxNum < manifest.VisibleTxStart || row.EndTxNum > manifest.VisibleTxEnd {
-				continue
-			}
-			if row.BeginTxNum < ref.FromTxNum || row.EndTxNum > ref.ToTxNum {
-				continue
-			}
-			return row, true, nil
-		}
-		seg, err := OpenStateDomainChangeSegment(m.dir, ref)
-		if err != nil {
-			return nil, false, err
-		}
-		for _, row := range seg.TxRanges {
-			if row == nil || row.BlockNum != blockNum {
-				continue
-			}
-			if row.BeginTxNum < manifest.VisibleTxStart || row.EndTxNum > manifest.VisibleTxEnd {
-				continue
-			}
-			if row.BeginTxNum < ref.FromTxNum || row.EndTxNum > ref.ToTxNum {
-				continue
-			}
-			return cloneStateTxRangeForSegment(row), true, nil
-		}
-		if derived == nil {
-			derived = stateTxRangeForBlockFromChanges(blockNum, ref, seg.Changes)
-		}
-	}
-	if derived != nil && derived.BeginTxNum >= manifest.VisibleTxStart && derived.EndTxNum <= manifest.VisibleTxEnd {
-		return derived, true, nil
-	}
-	return nil, false, nil
+	return m.stateTxRangeForBlockContext(ctx, blockNum)
 }
 
 func readStateDomainChangeHistoryRange(dir string, manifest *Manifest, ref SegmentRef, fromTxNum, toTxNum uint64) ([]*rawdb.StateDomainChange, error) {

@@ -117,6 +117,37 @@ func (cfg DomainCfg) PruneHotHistory(db rawdb.StateKVLatestStore, opts HotHistor
 		}
 		stats.DeletedHistoryBlocks = len(deleteBlocks)
 	}
+	_, supportsRangeDelete := db.(interface{ DeleteRange(start, end []byte) error })
+	const minTxRangeDeleteRun = 64
+	var (
+		txRunActive bool
+		txRunFirst  uint64
+		txRunLast   uint64
+	)
+	flushTxRangeRun := func() error {
+		if !txRunActive {
+			return nil
+		}
+		runLen := txRunLast - txRunFirst + 1
+		if supportsRangeDelete && cfg.DeleteHotHistoryTxRangeBlocks != nil && runLen >= minTxRangeDeleteRun {
+			if err := cfg.DeleteHotHistoryTxRangeBlocks(db, txRunFirst, txRunLast); err != nil {
+				return err
+			}
+			stats.DeletedTxRanges += int(runLen)
+		} else {
+			for blockNum := txRunFirst; ; blockNum++ {
+				if err := cfg.DeleteHotHistoryTxRange(db, blockNum); err != nil {
+					return err
+				}
+				stats.DeletedTxRanges++
+				if blockNum == txRunLast {
+					break
+				}
+			}
+		}
+		txRunActive = false
+		return nil
+	}
 	for _, block := range blocks {
 		if block.deleteHistoryBlock && cfg.DeleteHotHistoryBlocks == nil {
 			if err := cfg.DeleteHotHistoryBlock(db, block.blockNum); err != nil {
@@ -129,11 +160,20 @@ func (cfg DomainCfg) PruneHotHistory(db rawdb.StateKVLatestStore, opts HotHistor
 			stats.MaxDeletedHistoryBlockTx = max(stats.MaxDeletedHistoryBlockTx, block.endTxNum)
 		}
 		if block.deleteTxRange {
-			if err := cfg.DeleteHotHistoryTxRange(db, block.blockNum); err != nil {
-				return HotHistoryPruneStats{}, err
+			if txRunActive && txRunLast != ^uint64(0) && block.blockNum == txRunLast+1 {
+				txRunLast = block.blockNum
+			} else {
+				if err := flushTxRangeRun(); err != nil {
+					return HotHistoryPruneStats{}, err
+				}
+				txRunActive = true
+				txRunFirst = block.blockNum
+				txRunLast = block.blockNum
 			}
-			stats.DeletedTxRanges++
 		}
+	}
+	if err := flushTxRangeRun(); err != nil {
+		return HotHistoryPruneStats{}, err
 	}
 	return stats, nil
 }

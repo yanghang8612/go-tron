@@ -356,14 +356,21 @@ func TestWorkerSnapPrunesHotChangesWithSnapshotCoverageAndKeepsTxRange(t *testin
 	if err != nil {
 		t.Fatalf("snap prune: %v", err)
 	}
-	if stats.DeletedDomainChangeBlocks != 1 || stats.DeletedTxRanges != 0 {
-		t.Fatalf("stats = %+v, want one hot change block and no tx range deletes", stats)
+	if stats.DeletedDomainChangeBlocks != 1 || stats.DeletedTxRanges != 1 {
+		t.Fatalf("stats = %+v, want one hot change block and one tx range delete", stats)
 	}
 	if got, ok, err := rawdb.ReadStageProgress(db, rawdb.StageSnapshotHotPrune); err != nil || !ok || got != 12 {
 		t.Fatalf("snapshot hot-prune stage progress = %d ok=%v err=%v, want 12", got, ok, err)
 	}
-	if _, ok, err := rawdb.ReadStateTxRange(db, 1); err != nil || !ok {
-		t.Fatalf("state tx range not retained ok:%v err:%v", ok, err)
+	if _, ok, err := rawdb.ReadStateTxRange(db, 1); err != nil || ok {
+		t.Fatalf("hot state tx range survived snap prune ok:%v err:%v", ok, err)
+	}
+	mgr, err := snapshots.OpenManager(dir)
+	if err != nil {
+		t.Fatalf("open cold manager: %v", err)
+	}
+	if coldRow, ok, err := mgr.StateTxRangeForBlock(1); err != nil || !ok || coldRow.BeginTxNum != 10 || coldRow.EndTxNum != 12 {
+		t.Fatalf("cold state tx range = %+v ok:%v err:%v, want [10,12]", coldRow, ok, err)
 	}
 	if _, ok, err := rawdb.ReadStateDomainChange(db, 1, 1); err != nil || ok {
 		t.Fatalf("domain change survived ok:%v err:%v", ok, err)
@@ -372,7 +379,7 @@ func TestWorkerSnapPrunesHotChangesWithSnapshotCoverageAndKeepsTxRange(t *testin
 	if err != nil {
 		t.Fatalf("check: %v", err)
 	}
-	if len(report.Warnings) != 0 || report.RetainedTxRanges != 1 || report.RetainedDomainChanges != 0 {
+	if len(report.Warnings) != 0 || report.RetainedTxRanges != 0 || report.RetainedDomainChanges != 0 {
 		t.Fatalf("report = %+v", report)
 	}
 }
@@ -434,9 +441,16 @@ func TestWorkerSnapResumesHotHistoryPruneAfterPersistedBlockCursor(t *testing.T)
 	if manifest.Progress == nil || manifest.Progress.HotPruneBlockNum != 2 || manifest.Progress.HotPruneTxNum != 22 {
 		t.Fatalf("second progress = %+v, want block 2 tx 22", manifest.Progress)
 	}
+	mgr, err := snapshots.OpenManager(dir)
+	if err != nil {
+		t.Fatalf("open cold manager: %v", err)
+	}
 	for _, blockNum := range []uint64{1, 2} {
-		if _, ok, err := rawdb.ReadStateTxRange(db, blockNum); err != nil || !ok {
-			t.Fatalf("snap tx range %d should remain ok=%v err=%v", blockNum, ok, err)
+		if _, ok, err := rawdb.ReadStateTxRange(db, blockNum); err != nil || ok {
+			t.Fatalf("hot snap tx range %d survived ok=%v err=%v", blockNum, ok, err)
+		}
+		if coldRow, ok, err := mgr.StateTxRangeForBlock(blockNum); err != nil || !ok || coldRow.BlockNum != blockNum {
+			t.Fatalf("cold snap tx range %d = %+v ok=%v err=%v", blockNum, coldRow, ok, err)
 		}
 	}
 }
@@ -807,14 +821,21 @@ func TestWorkerArchivePrunesOnlyVerifiedColdDuplicateChanges(t *testing.T) {
 	if err != nil {
 		t.Fatalf("archive cold prune: %v", err)
 	}
-	if stats.DeletedDomainChangeBlocks != 1 || stats.DeletedTxRanges != 0 {
-		t.Fatalf("stats = %+v, want one duplicate change block and no tx range deletes", stats)
+	if stats.DeletedDomainChangeBlocks != 1 || stats.DeletedTxRanges != 1 {
+		t.Fatalf("stats = %+v, want one duplicate change block and one tx range delete", stats)
 	}
 	if _, ok, err := rawdb.ReadStateDomainChange(db, oldChange.BlockNum, oldChange.Seq); err != nil || ok {
 		t.Fatalf("covered old domain change survived ok=%v err=%v", ok, err)
 	}
-	if _, ok, err := rawdb.ReadStateTxRange(db, oldChange.BlockNum); err != nil || !ok {
-		t.Fatalf("archive block/tx mapping was pruned ok=%v err=%v", ok, err)
+	if _, ok, err := rawdb.ReadStateTxRange(db, oldChange.BlockNum); err != nil || ok {
+		t.Fatalf("covered old hot tx range survived archive-cold prune ok=%v err=%v", ok, err)
+	}
+	mgr, err := snapshots.OpenManager(dir)
+	if err != nil {
+		t.Fatalf("open cold manager: %v", err)
+	}
+	if coldRow, ok, err := mgr.StateTxRangeForBlock(oldChange.BlockNum); err != nil || !ok || coldRow.BeginTxNum != 10 || coldRow.EndTxNum != 12 {
+		t.Fatalf("archive cold block/tx mapping = %+v ok=%v err=%v", coldRow, ok, err)
 	}
 	if _, ok, err := rawdb.ReadStateDomainChange(db, recentChange.BlockNum, recentChange.Seq); err != nil || !ok {
 		t.Fatalf("recent hot domain change missing ok=%v err=%v", ok, err)
@@ -826,7 +847,7 @@ func TestWorkerArchivePrunesOnlyVerifiedColdDuplicateChanges(t *testing.T) {
 	if err != nil {
 		t.Fatalf("archive check after prune: %v", err)
 	}
-	if len(report.Warnings) != 0 || report.RetainedTxRanges != 2 || report.RetainedDomainChanges != 1 {
+	if len(report.Warnings) != 0 || report.RetainedTxRanges != 1 || report.RetainedDomainChanges != 1 {
 		t.Fatalf("archive post-prune report = %+v", report)
 	}
 }
@@ -3182,12 +3203,14 @@ func TestPrunerPropagatesPruneHeadHashLookupError(t *testing.T) {
 }
 
 type fakePruneChain struct {
-	db              ethdb.KeyValueStore
-	solidified      int64
-	syncRemaining   uint64
-	syncRemainingOK bool
-	canonicalHashes map[uint64]common.Hash
-	canonicalErrs   map[uint64]error
+	db               ethdb.KeyValueStore
+	solidified       int64
+	syncRemaining    uint64
+	syncRemainingOK  bool
+	canonicalHashes  map[uint64]common.Hash
+	canonicalErrs    map[uint64]error
+	rememberedMu     sync.Mutex
+	rememberedHashes map[uint64]common.Hash
 }
 
 type atomicSyncPruneChain struct {
@@ -3226,10 +3249,25 @@ func (f *fakePruneChain) CanonicalBlockHashStrict(blockNum uint64) (common.Hash,
 	}
 	if f.db != nil {
 		row, ok, err := rawdb.ReadStateTxRange(f.db, blockNum)
-		if err != nil || !ok || row.BlockHash == (common.Hash{}) {
-			return common.Hash{}, ok, err
+		if err != nil {
+			return common.Hash{}, false, err
 		}
-		return row.BlockHash, true, nil
+		if ok && row.BlockHash != (common.Hash{}) {
+			f.rememberedMu.Lock()
+			if f.rememberedHashes == nil {
+				f.rememberedHashes = make(map[uint64]common.Hash)
+			}
+			f.rememberedHashes[blockNum] = row.BlockHash
+			f.rememberedMu.Unlock()
+			return row.BlockHash, true, nil
+		}
+		f.rememberedMu.Lock()
+		remembered, haveRemembered := f.rememberedHashes[blockNum]
+		f.rememberedMu.Unlock()
+		if haveRemembered {
+			return remembered, true, nil
+		}
+		return common.Hash{}, false, nil
 	}
 	return common.Hash{}, false, nil
 }

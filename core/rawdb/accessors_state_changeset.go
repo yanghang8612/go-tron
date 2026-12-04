@@ -233,6 +233,62 @@ func DeleteStateTxRange(db ethdb.KeyValueWriter, blockNum uint64) error {
 	return db.Delete(stateTxRangeKey(blockNum))
 }
 
+// DeleteStateTxRangeBlockRange removes all state-tx-range-v1- rows in the
+// inclusive block range [firstBlock, lastBlock]. When db supports DeleteRange
+// (such as PebbleDB or a range-capable batch), it emits a single range
+// tombstone; otherwise (or on ethdb.ErrTooManyKeys) it falls back to point
+// deletes over existing keys in the range.
+func DeleteStateTxRangeBlockRange(db ethdb.KeyValueWriter, firstBlock, lastBlock uint64) error {
+	if lastBlock < firstBlock {
+		return fmt.Errorf("rawdb: inverted state tx range delete block range [%d,%d]", firstBlock, lastBlock)
+	}
+	if ranges, ok := db.(interface{ DeleteRange(start, end []byte) error }); ok {
+		start, end := stateTxRangeDeleteBounds(firstBlock, lastBlock)
+		if err := ranges.DeleteRange(start, end); err == nil {
+			return nil
+		} else if !errors.Is(err, ethdb.ErrTooManyKeys) {
+			return err
+		}
+	}
+	if iter, ok := db.(ethdb.Iteratee); ok {
+		var start [8]byte
+		binary.BigEndian.PutUint64(start[:], firstBlock)
+		it := iter.NewIterator(stateTxRangePrefix, start[:])
+		var keys [][]byte
+		for it.Next() {
+			key := it.Key()
+			if !bytes.HasPrefix(key, stateTxRangePrefix) || len(key) != len(stateTxRangePrefix)+8 {
+				continue
+			}
+			blockNum := binary.BigEndian.Uint64(key[len(stateTxRangePrefix):])
+			if blockNum > lastBlock {
+				break
+			}
+			keys = append(keys, bytes.Clone(key))
+		}
+		err := it.Error()
+		it.Release()
+		if err != nil {
+			return err
+		}
+		for _, key := range keys {
+			if err := db.Delete(key); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for blockNum := firstBlock; ; blockNum++ {
+		if err := db.Delete(stateTxRangeKey(blockNum)); err != nil {
+			return err
+		}
+		if blockNum == lastBlock {
+			break
+		}
+	}
+	return nil
+}
+
 func IterateStateTxRanges(db ethdb.Iteratee, fn func(*StateTxRange) (bool, error)) error {
 	return iterateStateTxRanges(db, nil, 0, false, fn)
 }

@@ -72,6 +72,8 @@ type Worker struct {
 	coverageVerificationCache   *snapshotCoverageVerificationCache
 	coverageVerificationContext context.Context
 	coverageVerificationDone    func()
+	coldManager                 *snapshots.Manager
+	legacyTxRangePruneChunk     uint64
 }
 
 type Stats struct {
@@ -110,8 +112,9 @@ const maxPruneBatchValueSize = 32 << 20
 const maxHistoryRangeGuardBlocks = 256
 
 const (
-	historyRangeQueuedGuardBlocks      = 64
-	maxHistoryRangeQueuedBlocksPerPass = 256
+	historyRangeQueuedGuardBlocks       = 64
+	maxHistoryRangeQueuedBlocksPerPass  = 256
+	defaultLegacyTxRangePruneChunkBlock = uint64(250_000)
 )
 
 // pruneBatchStore keeps scans on the committed store while directing writes to
@@ -348,7 +351,7 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 					if !covered {
 						return snapshots.HotHistoryPruneDecision{Stop: true}, nil
 					}
-					return snapshots.HotHistoryPruneDecision{DeleteHistoryBlock: true}, nil
+					return snapshots.HotHistoryPruneDecision{DeleteTxRange: true, DeleteHistoryBlock: true}, nil
 				}
 				return snapshots.HotHistoryPruneDecision{}, nil
 			},
@@ -366,6 +369,10 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 			if err := ctx.Err(); err != nil {
 				return Stats{}, err
 			}
+		}
+		legacyDeletedTxRanges, err := w.pruneLegacyColdCoveredTxRanges(ctx, coverage, headNum, hotPruneStartBlock)
+		if err != nil {
+			return Stats{}, err
 		}
 		if hotStats.DeletedHistoryBlocks == 0 && w.Policy.Mode == ModeSnap && w.SnapshotDir != "" && coverage.manifest != nil && coverage.manifest.Progress != nil {
 			prunedBlock := coverage.manifest.Progress.HotPruneBlockNum
@@ -393,7 +400,7 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 			coverageDone = nil
 		}
 		stats.HistoryDeletes = historyDeletes
-		stats.DeletedTxRanges = hotStats.DeletedTxRanges
+		stats.DeletedTxRanges = hotStats.DeletedTxRanges + legacyDeletedTxRanges
 		stats.DeletedDomainChangeBlocks = hotStats.DeletedHistoryBlocks
 		stats.DomainChangePrunedThrough = hotStats.MaxDeletedHistoryBlock
 		stats.DomainChangePrunedThroughTx = hotStats.MaxDeletedHistoryBlockTx
@@ -786,9 +793,204 @@ type snapshotStateDomainCoverageGate struct {
 	manifest    *snapshots.Manifest
 	companions  *snapshots.HistoryCompanionView
 	cache       *snapshotCoverageVerificationCache
+	coldMgr     *snapshots.Manager
 	segments    []snapshotStateDomainCoverageSegment
 	prefixMaxTo []uint64
 	lazyStat    bool
+}
+
+func (g *snapshotStateDomainCoverageGate) coldManager() (*snapshots.Manager, error) {
+	if g == nil || g.manifest == nil || g.dir == "" {
+		return nil, nil
+	}
+	if g.coldMgr != nil {
+		return g.coldMgr, nil
+	}
+	mgr, err := snapshots.OpenPinnedManager(g.dir, g.manifest)
+	if err != nil {
+		return nil, err
+	}
+	g.coldMgr = mgr
+	return mgr, nil
+}
+
+func (w Worker) pinColdManager(coverage *snapshotStateDomainCoverageGate) (*snapshots.Manager, func(), error) {
+	if w.coldManager != nil {
+		pinned, release, err := w.coldManager.PinHistoryReadView()
+		if err != nil {
+			return nil, nil, err
+		}
+		if pinned != nil {
+			return pinned, release, nil
+		}
+		if release != nil {
+			release()
+		}
+	}
+	mgr, err := coverage.coldManager()
+	if err != nil {
+		return nil, nil, err
+	}
+	return mgr, func() {}, nil
+}
+
+// pruneLegacyColdCoveredTxRanges incrementally drains historical
+// state-tx-range-v1- rows left behind below hotPruneStartBlock by nodes that
+// previously ran snap/archive-cold pruning before tx-range deletion was
+// enabled. Each pass seeks O(1) to the lowest remaining hot block in
+// [1, safeThrough], authenticates both chunk endpoints against cold
+// StateTxRangeForBlockContext (O(log S)) plus contiguous manifest metadata
+// coverage, and emits one bounded DeleteRange batch. Once drained, subsequent
+// passes stop after a single Pebble seek.
+func (w Worker) pruneLegacyColdCoveredTxRanges(ctx context.Context, coverage *snapshotStateDomainCoverageGate, headNum, hotPruneStartBlock uint64) (int, error) {
+	if (w.Policy.Mode != ModeSnap && w.Policy.Mode != ModeArchive) || w.SnapshotDir == "" {
+		return 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if coverage == nil || coverage.manifest == nil || coverage.manifest.Progress == nil {
+		return 0, nil
+	}
+	prunedBlock := coverage.manifest.Progress.HotPruneBlockNum
+	prunedTx := coverage.manifest.Progress.HotPruneTxNum
+	if prunedBlock == 0 || prunedTx == 0 || prunedBlock >= hotPruneStartBlock {
+		return 0, nil
+	}
+	if w.Policy.RetainHotHistory(prunedBlock, headNum) || headNum < w.Policy.HistoryWindow {
+		return 0, nil
+	}
+	if coverage.manifest.VisibleTxStart == 0 || coverage.manifest.VisibleTxStart > prunedTx {
+		return 0, nil
+	}
+	stage, stagePresent, err := newRawDBStageProgressStore(w.DB).Read(rawdb.StageSnapshotHotPrune)
+	if err != nil {
+		return 0, fmt.Errorf("pruning: read snapshot/hot-prune stage progress: %w", err)
+	}
+	if !stagePresent || stage.BlockNum < prunedTx {
+		return 0, nil
+	}
+	safeThrough := min(prunedBlock, headNum-w.Policy.HistoryWindow)
+	if safeThrough == 0 {
+		return 0, nil
+	}
+
+	// Preserve genesis block 0 if ever present; post-genesis tx ranges start at 1.
+	var (
+		firstRow  rawdb.StateTxRange
+		haveFirst bool
+	)
+	if err := rawdb.IterateStateTxRangesByBlockRangeBorrowed(w.DB, 1, safeThrough, func(row *rawdb.StateTxRange) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		firstRow = *row
+		haveFirst = true
+		return false, nil
+	}); err != nil {
+		return 0, err
+	}
+	if !haveFirst {
+		return 0, nil
+	}
+	if firstRow.EndTxNum < firstRow.BeginTxNum {
+		return 0, fmt.Errorf("pruning: legacy hot state tx range for block %d is inverted", firstRow.BlockNum)
+	}
+	if firstRow.BeginTxNum < coverage.manifest.VisibleTxStart || firstRow.EndTxNum > prunedTx {
+		return 0, nil
+	}
+	if !coverage.coversMetadata(coverage.manifest.VisibleTxStart, prunedTx) {
+		return 0, nil
+	}
+
+	chunkBlocks := w.legacyTxRangePruneChunk
+	if chunkBlocks == 0 {
+		chunkBlocks = defaultLegacyTxRangePruneChunkBlock
+	}
+	chunkEnd := safeThrough
+	if chunkEnd-firstRow.BlockNum >= chunkBlocks {
+		chunkEnd = firstRow.BlockNum + chunkBlocks - 1
+	}
+
+	var (
+		lastRow  rawdb.StateTxRange
+		haveLast bool
+		rowCount int
+	)
+	if chunkEnd == firstRow.BlockNum {
+		lastRow = firstRow
+		haveLast = true
+		rowCount = 1
+	} else {
+		row, ok, err := rawdb.ReadStateTxRange(w.DB, chunkEnd)
+		if err != nil {
+			return 0, err
+		}
+		if ok && row != nil {
+			lastRow = *row
+			haveLast = true
+			rowCount = int(chunkEnd - firstRow.BlockNum + 1)
+		} else {
+			if err := rawdb.IterateStateTxRangesByBlockRangeBorrowed(w.DB, firstRow.BlockNum, chunkEnd, func(r *rawdb.StateTxRange) (bool, error) {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				lastRow = *r
+				haveLast = true
+				rowCount++
+				return true, nil
+			}); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if !haveLast {
+		return 0, nil
+	}
+	if lastRow.EndTxNum < lastRow.BeginTxNum || lastRow.EndTxNum < firstRow.BeginTxNum || lastRow.EndTxNum > prunedTx {
+		return 0, nil
+	}
+	if !coverage.coversMetadata(firstRow.BeginTxNum, lastRow.EndTxNum) {
+		return 0, nil
+	}
+
+	coldMgr, release, err := w.pinColdManager(coverage)
+	if err != nil {
+		if errors.Is(err, snapshots.ErrHistoryReadLeaseBusy) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if coldMgr == nil {
+		return 0, nil
+	}
+	defer release()
+
+	coldFirst, ok, err := coldMgr.StateTxRangeForBlockContext(ctx, firstRow.BlockNum)
+	if err != nil {
+		return 0, err
+	}
+	if !ok || coldFirst == nil || *coldFirst != firstRow {
+		return 0, nil
+	}
+	if lastRow.BlockNum != firstRow.BlockNum {
+		coldLast, ok, err := coldMgr.StateTxRangeForBlockContext(ctx, lastRow.BlockNum)
+		if err != nil {
+			return 0, err
+		}
+		if !ok || coldLast == nil || *coldLast != lastRow {
+			return 0, nil
+		}
+	}
+
+	txRangeStore, flushTxRanges := newPruneBatchStoreWithRanges(w.DB, maxPruneBatchValueSize, true)
+	if err := rawdb.DeleteStateTxRangeBlockRange(txRangeStore, firstRow.BlockNum, lastRow.BlockNum); err != nil {
+		return 0, fmt.Errorf("pruning: delete legacy state tx ranges [%d,%d]: %w", firstRow.BlockNum, lastRow.BlockNum, err)
+	}
+	if err := flushTxRanges(); err != nil {
+		return 0, fmt.Errorf("pruning: flush legacy state tx range delete batch [%d,%d]: %w", firstRow.BlockNum, lastRow.BlockNum, err)
+	}
+	return rowCount, nil
 }
 
 func (w Worker) snapshotStateDomainChangeCoverage() (snapshotTxCoverage, error) {

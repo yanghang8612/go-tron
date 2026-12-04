@@ -175,7 +175,7 @@ func planOfflineHistory(ctx context.Context, db ethdb.KeyValueStore, opts Offlin
 		return plan, nil, errors.New("pruning: offline history cursor has a transaction without a block")
 	}
 	if plan.PreviousPruneBlock != 0 {
-		row, ok, err := rawdb.ReadStateTxRange(db, plan.PreviousPruneBlock)
+		row, ok, err := offlineHistoryStateTxRange(ctx, db, opts.SnapshotDir, manifest, plan.PreviousPruneBlock)
 		if err != nil || !ok || row.EndTxNum != plan.PreviousPruneTxNum {
 			return plan, nil, fmt.Errorf("pruning: offline history hot-prune cursor has no matching retained tx range: %w", offlineHistoryCause(err))
 		}
@@ -218,7 +218,7 @@ func planOfflineHistory(ctx context.Context, db ethdb.KeyValueStore, opts Offlin
 		if err := offlineHistoryCheckHash(opts, row.BlockNum, row.BlockHash); err != nil {
 			return plan, nil, err
 		}
-		source, exists, err := rawdb.ReadStateTxRange(db, row.BlockNum)
+		source, exists, err := offlineHistoryStateTxRange(ctx, db, opts.SnapshotDir, manifest, row.BlockNum)
 		if err != nil || !exists || source.EndTxNum > plan.HistoryFrontierTxNum {
 			return plan, nil, fmt.Errorf("pruning: SnapshotBuild exceeds authenticated cold frontier: %w", offlineHistoryCause(err))
 		}
@@ -588,6 +588,21 @@ func offlineHistoryCause(err error) error {
 		return err
 	}
 	return errors.New("required boundary is absent or inconsistent")
+}
+
+func offlineHistoryStateTxRange(ctx context.Context, db ethdb.KeyValueReader, dir string, manifest *snapshots.Manifest, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+	row, ok, err := rawdb.ReadStateTxRange(db, blockNum)
+	if err != nil || ok {
+		return row, ok, err
+	}
+	if dir == "" || manifest == nil {
+		return nil, false, nil
+	}
+	mgr, err := snapshots.OpenPinnedManager(dir, manifest)
+	if err != nil {
+		return nil, false, err
+	}
+	return mgr.StateTxRangeForBlockContext(ctx, blockNum)
 }
 
 func offlineHistoryManifestDigest(dir string) (string, error) {

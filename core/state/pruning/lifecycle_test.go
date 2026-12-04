@@ -84,14 +84,21 @@ func TestSnapshotLifecycleBuildsVisibleHistoryBeforePruningHotRows(t *testing.T)
 	if !result.Snapshot.Built || result.Snapshot.FromTxNum != 1 || result.Snapshot.ToTxNum != 12 {
 		t.Fatalf("snapshot result = %+v, want visible history [1,12]", result.Snapshot)
 	}
-	if result.Prune.DeletedDomainChangeBlocks != 1 || result.Prune.DeletedTxRanges != 0 {
-		t.Fatalf("prune result = %+v, want one covered hot change block pruned and tx range retained", result.Prune)
+	if result.Prune.DeletedDomainChangeBlocks != 1 || result.Prune.DeletedTxRanges != 1 {
+		t.Fatalf("prune result = %+v, want one covered hot change block and one tx range pruned", result.Prune)
 	}
 	if _, ok, err := rawdb.ReadStateDomainChange(db, 1, 1); err != nil || ok {
 		t.Fatalf("hot domain change survived ok=%v err=%v", ok, err)
 	}
-	if _, ok, err := rawdb.ReadStateTxRange(db, 1); err != nil || !ok {
-		t.Fatalf("state tx range should remain hot in snap mode ok=%v err=%v", ok, err)
+	if _, ok, err := rawdb.ReadStateTxRange(db, 1); err != nil || ok {
+		t.Fatalf("hot state tx range survived snap prune ok=%v err=%v", ok, err)
+	}
+	mgr, err := snapshots.OpenManager(dir)
+	if err != nil {
+		t.Fatalf("open snap cold manager: %v", err)
+	}
+	if coldRow, ok, err := mgr.StateTxRangeForBlock(1); err != nil || !ok || coldRow.BeginTxNum != 10 || coldRow.EndTxNum != 12 {
+		t.Fatalf("cold state tx range = %+v ok=%v err=%v, want [10,12]", coldRow, ok, err)
 	}
 	manifest, err := snapshots.LoadManifest(dir)
 	if err != nil {
@@ -167,18 +174,21 @@ func TestArchiveLifecycleBuildsColdHistoryBeforePruningDuplicateHotRows(t *testi
 	if err != nil {
 		t.Fatalf("archive lifecycle pass: %v", err)
 	}
-	if !result.Snapshot.Built || result.Prune.DeletedDomainChangeBlocks != 1 || result.Prune.DeletedTxRanges != 0 {
+	if !result.Snapshot.Built || result.Prune.DeletedDomainChangeBlocks != 1 || result.Prune.DeletedTxRanges != 1 {
 		t.Fatalf("archive lifecycle result = %+v", result)
 	}
 	if _, ok, err := rawdb.ReadStateDomainChange(db, 1, 1); err != nil || ok {
 		t.Fatalf("archive duplicate hot change survived ok=%v err=%v", ok, err)
 	}
-	if _, ok, err := rawdb.ReadStateTxRange(db, 1); err != nil || !ok {
-		t.Fatalf("archive tx range missing after prune ok=%v err=%v", ok, err)
+	if _, ok, err := rawdb.ReadStateTxRange(db, 1); err != nil || ok {
+		t.Fatalf("archive hot tx range survived after cold prune ok=%v err=%v", ok, err)
 	}
 	mgr, err := snapshots.OpenManager(dir)
 	if err != nil {
 		t.Fatalf("open archive cold manager: %v", err)
+	}
+	if coldRow, ok, err := mgr.StateTxRangeForBlock(1); err != nil || !ok || coldRow.BeginTxNum != 10 || coldRow.EndTxNum != 12 {
+		t.Fatalf("archive cold tx range = %+v ok=%v err=%v, want [10,12]", coldRow, ok, err)
 	}
 	var coldChanges int
 	if err := mgr.IterateStateDomainChanges(10, 12, func(change *rawdb.StateDomainChange) (bool, error) {
