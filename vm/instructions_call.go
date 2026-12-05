@@ -82,8 +82,15 @@ func opCreate(pc *uint64, interpreter *Interpreter, contract *Contract, memory *
 			return nil, ErrOutOfEnergy
 		}
 	}
-	resizeMemory(memory, off, sz)
 
+	// Match java-tron Program.createContract (Program.java:805-813):
+	// MAX_DEPTH check precedes memoryChunk expansion and endowment conversion.
+	if interpreter.tvm.Depth > maxCallDepth {
+		interpreter.returnData = nil
+		stack.push(uint256.NewInt(0))
+		return nil, nil
+	}
+	resizeMemory(memory, off, sz)
 	code := callFrameInput(interpreter, memory, int64(off), int64(sz))
 	val, valueOK := uint256ToInt64Exact(&value)
 	if !valueOK {
@@ -155,7 +162,6 @@ func opCreate2(pc *uint64, interpreter *Interpreter, contract *Contract, memory 
 			return nil, ErrOutOfEnergy
 		}
 	}
-	resizeMemory(memory, off, sz)
 
 	words := toWordSize(sz)
 	hashCost := EnergySHA3Word * words
@@ -163,6 +169,19 @@ func opCreate2(pc *uint64, interpreter *Interpreter, contract *Contract, memory 
 		return nil, ErrOutOfEnergy
 	}
 
+	// Match java-tron Program.createContract2 (Program.java:1639-1653):
+	// depth checks precede memoryChunk expansion and endowment conversion.
+	if (interpreter.tvmConfig.Compatibility || interpreter.tvmConfig.Osaka) && interpreter.tvm.Depth > maxCallDepth {
+		if interpreter.tvm.cfg.Osaka {
+			interpreter.returnData = nil
+		}
+		stack.push(uint256.NewInt(0))
+		return nil, nil
+	}
+	if interpreter.tvmConfig.CpuTimeGuard && !interpreter.tvmConfig.Compatibility && !interpreter.tvmConfig.Osaka && interpreter.tvm.Depth > maxCallDepth {
+		return nil, ErrAlreadyTimeOut
+	}
+	resizeMemory(memory, off, sz)
 	code := callFrameInput(interpreter, memory, int64(off), int64(sz))
 	val, valueOK := uint256ToInt64Exact(&value)
 	if !valueOK {
@@ -176,18 +195,6 @@ func opCreate2(pc *uint64, interpreter *Interpreter, contract *Contract, memory 
 	addressSeed := contract.Address
 	if !interpreter.tvm.cfg.Istanbul {
 		addressSeed = contract.Caller
-	}
-	// java-tron Program.createContract2: the compatibleEvm-gated stackPushZero (the
-	// Compatibility branch inside create2WithVersion) is the dead mainnet path; the
-	// live guard is an UNCONDITIONAL checkCPUTimeForCreate2() at MAX_DEPTH that throws
-	// OutOfTimeException once VERSION_4_8_1_1 passed. Without it CREATE2 is the only
-	// recursion vector with no effective depth cap on mainnet — unbounded recursion
-	// (state fork vs java's OUT_OF_TIME, and potential node stack overflow). Abort the
-	// tx with OUT_OF_TIME (ErrAlreadyTimeOut → spend-all) at depth, except on the
-	// compatibleEvm/Osaka paths (create2WithVersion's graceful
-	// ErrDepthExceeded → push 0).
-	if interpreter.tvmConfig.CpuTimeGuard && !interpreter.tvmConfig.Compatibility && !interpreter.tvmConfig.Osaka && interpreter.tvm.Depth > maxCallDepth {
-		return nil, ErrAlreadyTimeOut
 	}
 	// Before VERSION_4_8_1_1, java-tron's CREATE2 depth check only called the
 	// (then inert) CPU-time guard. This allowed CREATE2 to enter a constructor
@@ -295,7 +302,10 @@ func opCall(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Me
 			return nil, ErrOutOfEnergy
 		}
 	}
-	resizeMemory(memory, inOff, inSz)
+	// Match java-tron OperationActions.java:1040 + Program.java:1013-1019,1678-1713:
+	// expand ONLY the output region up front; input memory is expanded only
+	// after MAX_DEPTH (and for precompiles, after senderBalance >= endowment)
+	// so MSIZE and subsequent memory-expansion energy match java-tron.
 	resizeMemory(memory, retOff, retSz)
 
 	gas = interpreter.tvm.adjustedCallEnergy(contract, gas)
@@ -304,6 +314,14 @@ func opCall(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Me
 	if valueNonZero {
 		gas += EnergyCallStipend
 	}
+	// Match java-tron Program.callToAddress / callToPrecompiledAddress:
+	// MAX_DEPTH check precedes endowment longValueExact validation.
+	if interpreter.tvm.Depth > maxCallDepth {
+		contract.Energy += gas
+		interpreter.returnData = nil
+		stack.push(uint256.NewInt(0))
+		return nil, nil
+	}
 	if !valueOK {
 		rangeErr := callEndowmentOutOfRangeError(interpreter.tvm.cfg.Constantinople, toPrecompile)
 		if rangeErr == ErrEndowmentOutOfRange {
@@ -311,7 +329,14 @@ func opCall(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Me
 		}
 		return nil, rangeErr
 	}
+	if toPrecompile && val > 0 && interpreter.tvm.StateDB.GetBalance(contract.Address) < val {
+		contract.Energy += gas
+		interpreter.returnData = nil
+		stack.push(uint256.NewInt(0))
+		return nil, nil
+	}
 
+	resizeMemory(memory, inOff, inSz)
 	input := callFrameInput(interpreter, memory, int64(inOff), int64(inSz))
 	ret, remainingEnergy, err := interpreter.tvm.Call(contract.Address, addr, input, gas, val)
 	contract.Energy += remainingEnergy
@@ -366,13 +391,20 @@ func opCallCode(pc *uint64, interpreter *Interpreter, contract *Contract, memory
 			return nil, ErrOutOfEnergy
 		}
 	}
-	resizeMemory(memory, inOff, inSz)
 	resizeMemory(memory, retOff, retSz)
 
 	gas = interpreter.tvm.adjustedCallEnergy(contract, gas)
 	contract.UseEnergy(gas)
 	if valueNonZero {
 		gas += EnergyCallStipend
+	}
+	// Match java-tron Program.callToAddress / callToPrecompiledAddress:
+	// MAX_DEPTH check precedes endowment longValueExact validation.
+	if interpreter.tvm.Depth > maxCallDepth {
+		contract.Energy += gas
+		interpreter.returnData = nil
+		stack.push(uint256.NewInt(0))
+		return nil, nil
 	}
 	if !valueOK {
 		rangeErr := callEndowmentOutOfRangeError(interpreter.tvm.cfg.Constantinople, toPrecompile)
@@ -381,7 +413,14 @@ func opCallCode(pc *uint64, interpreter *Interpreter, contract *Contract, memory
 		}
 		return nil, rangeErr
 	}
+	if toPrecompile && val > 0 && interpreter.tvm.StateDB.GetBalance(contract.Address) < val {
+		contract.Energy += gas
+		interpreter.returnData = nil
+		stack.push(uint256.NewInt(0))
+		return nil, nil
+	}
 
+	resizeMemory(memory, inOff, inSz)
 	input := callFrameInput(interpreter, memory, int64(inOff), int64(inSz))
 	ret, remainingEnergy, err := interpreter.tvm.DelegateCall(contract.Address, contract.Address, addr, input, gas, val, val)
 	contract.Energy += remainingEnergy
@@ -428,13 +467,20 @@ func opDelegateCall(pc *uint64, interpreter *Interpreter, contract *Contract, me
 			return nil, ErrOutOfEnergy
 		}
 	}
-	resizeMemory(memory, inOff, inSz)
 	resizeMemory(memory, retOff, retSz)
 
 	gas = interpreter.tvm.adjustedCallEnergy(contract, gas)
 	contract.UseEnergy(gas)
 
+	if interpreter.tvm.Depth > maxCallDepth {
+		contract.Energy += gas
+		interpreter.returnData = nil
+		stack.push(uint256.NewInt(0))
+		return nil, nil
+	}
+
 	toPrecompile := getPrecompile(addr, interpreter.tvm.cfg, interpreter.tvm.GenesisHash) != nil
+	resizeMemory(memory, inOff, inSz)
 	input := callFrameInput(interpreter, memory, int64(inOff), int64(inSz))
 	ret, remainingEnergy, err := interpreter.tvm.DelegateCall(contract.Caller, contract.Address, addr, input, gas, contract.Value, 0)
 	contract.Energy += remainingEnergy
@@ -481,13 +527,20 @@ func opStaticCall(pc *uint64, interpreter *Interpreter, contract *Contract, memo
 			return nil, ErrOutOfEnergy
 		}
 	}
-	resizeMemory(memory, inOff, inSz)
 	resizeMemory(memory, retOff, retSz)
 
 	gas = interpreter.tvm.adjustedCallEnergy(contract, gas)
 	contract.UseEnergy(gas)
 
+	if interpreter.tvm.Depth > maxCallDepth {
+		contract.Energy += gas
+		interpreter.returnData = nil
+		stack.push(uint256.NewInt(0))
+		return nil, nil
+	}
+
 	toPrecompile := getPrecompile(addr, interpreter.tvm.cfg, interpreter.tvm.GenesisHash) != nil
+	resizeMemory(memory, inOff, inSz)
 	input := callFrameInput(interpreter, memory, int64(inOff), int64(inSz))
 	ret, remainingEnergy, err := interpreter.tvm.StaticCall(contract.Address, addr, input, gas)
 	contract.Energy += remainingEnergy

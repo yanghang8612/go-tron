@@ -42,7 +42,7 @@ func (a *WitnessUpdateActuator) Execute(ctx *Context) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	url := string(c.UpdateUrl)
+	url := decodeJavaUTF8(c.UpdateUrl)
 	ctx.State.SetWitnessURL(ownerAddr, url)
 	return &Result{Fee: 0, ContractRet: 1}, nil
 }

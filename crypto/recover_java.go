@@ -1,12 +1,11 @@
 package crypto
 
 import (
-	"errors"
+	"fmt"
 	"hash"
-	"strings"
+	"math/big"
 	"sync"
 
-	decdsa "github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
 	ethcrypto "github.com/ethereum/go-ethereum/crypto"
 	gethkeccak "github.com/ethereum/go-ethereum/crypto/keccak"
 
@@ -20,9 +19,14 @@ import (
 // slice. The constant is computed once at init from Keccak256(nil).
 var emptyKeccakAddr20 = ethcrypto.Keccak256(nil)[12:]
 
-// ErrPointAtInfinity is returned (decred's sentinel text) when recovery lands
-// on the point at infinity; we match on it to mirror java's behavior.
-var errInfinity = errors.New("recovered pubkey is the point at infinity")
+// secp256k1SqrtExp is (P + 1) / 4 for secp256k1 field prime P ≡ 3 (mod 4),
+// used by the BouncyCastle-compatible point decompression fallback.
+var (
+	secp256k1P       = new(big.Int).Set(ethcrypto.S256().Params().P)
+	secp256k1N       = new(big.Int).Set(ethcrypto.S256().Params().N)
+	secp256k1Seven   = big.NewInt(7)
+	secp256k1SqrtExp = new(big.Int).Rsh(new(big.Int).Add(secp256k1P, big.NewInt(1)), 2)
+)
 
 // signerKeccakPool reuses the legacy Keccak state used after public-key
 // recovery. Signature prewarming runs concurrently across transactions, so a
@@ -74,6 +78,9 @@ func signerAddressHash(pubkey []byte) common.Hash {
 // than reject the block. Any OTHER recovery failure (malformed R, r/s out of
 // range) is a genuine bad signature that java also rejects, so it propagates.
 func SigToAddressJavaCompat(hash, recoverySig []byte) (common.Address, error) {
+	if len(hash) != 32 {
+		return common.Address{}, fmt.Errorf("invalid message hash length %d, want 32", len(hash))
+	}
 	// Ecrecover returns the uncompressed SEC public key directly. Compared with
 	// SigToPub + PubkeyToAddress this avoids converting the native secp256k1 key
 	// to ecdsa.PublicKey/big.Int only to serialize it back to the same 65 bytes.
@@ -87,32 +94,120 @@ func SigToAddressJavaCompat(hash, recoverySig []byte) (common.Address, error) {
 		copy(addr[1:], digest[12:])
 		return addr, nil
 	}
-	if recoveryYieldsInfinity(hash, recoverySig) {
-		var addr common.Address
-		addr[0] = common.AddressPrefixMainnet
-		copy(addr[1:], emptyKeccakAddr20)
+	// Fallback matching java-tron v4.8.2.4 ECKey.recoverPubBytesFromSignature
+	// (BouncyCastle math): handles point-at-infinity (keccak256("")[12:]),
+	// s == 0, s >= N (reduced mod N), and N < r < P with recId < 2.
+	if addr, ok := recoverJavaBouncyCastleFallback(hash, recoverySig); ok {
 		return addr, nil
 	}
 	return common.Address{}, err
 }
 
-// recoveryYieldsInfinity reports whether ECDSA recovery for this signature
-// lands on the point at infinity (java's silent-success case). It uses the
-// pure-go decred implementation, whose recovery algorithm matches java's
-// BouncyCastle SEC1 §4.1.6 steps and surfaces the infinity case as a distinct
-// error rather than a generic failure.
-func recoveryYieldsInfinity(hash, recoverySig []byte) bool {
-	if len(recoverySig) != ethcrypto.SignatureLength {
-		return false
+// recoverJavaBouncyCastleFallback reproduces java-tron v4.8.2.4
+// ECKey.recoverPubBytesFromSignature(recId, sig, messageHash) exactly for inputs
+// that strict libsecp256k1/decred Ecrecover rejects (point at infinity, s == 0,
+// s >= N, or N < r < P with recId < 2). It runs ONLY when ethcrypto.Ecrecover
+// fails, so the fast path pays zero overhead.
+func recoverJavaBouncyCastleFallback(hash, recoverySig []byte) (common.Address, bool) {
+	if len(recoverySig) != ethcrypto.SignatureLength || hash == nil {
+		return common.Address{}, false
 	}
-	recid := recoverySig[ethcrypto.RecoveryIDOffset]
-	if recid > 3 {
-		return false
+	recID := recoverySig[ethcrypto.RecoveryIDOffset]
+	if recID > 3 {
+		return common.Address{}, false
 	}
-	// decred RecoverCompact wants a header byte of 27+recid (uncompressed).
-	var compact [ethcrypto.SignatureLength]byte
-	compact[0] = 27 + recid
-	copy(compact[1:], recoverySig[:ethcrypto.RecoveryIDOffset])
-	_, _, err := decdsa.RecoverCompact(compact[:], hash)
-	return errors.Is(err, decdsa.ErrPointNotOnCurve) && strings.Contains(err.Error(), errInfinity.Error())
+	r := new(big.Int).SetBytes(recoverySig[0:32])
+	s := new(big.Int).SetBytes(recoverySig[32:64])
+
+	// 1.1 x = r + (recId / 2) * N
+	x := new(big.Int).Set(r)
+	if recID >= 2 {
+		x.Add(x, secp256k1N)
+	}
+	if x.Cmp(secp256k1P) >= 0 {
+		return common.Address{}, false
+	}
+
+	// 1.3 Decompress R = (x, y) on y^2 = x^3 + 7 (mod P) with y parity = recID & 1.
+	x3 := new(big.Int).Mul(x, x)
+	x3.Mod(x3, secp256k1P)
+	x3.Mul(x3, x)
+	x3.Mod(x3, secp256k1P)
+	y2 := new(big.Int).Add(x3, secp256k1Seven)
+	y2.Mod(y2, secp256k1P)
+
+	y := new(big.Int).Exp(y2, secp256k1SqrtExp, secp256k1P)
+	check := new(big.Int).Mul(y, y)
+	check.Mod(check, secp256k1P)
+	if check.Cmp(y2) != 0 {
+		return common.Address{}, false
+	}
+	wantOdd := (recID & 1) == 1
+	if (y.Bit(0) == 1) != wantOdd {
+		y.Sub(secp256k1P, y)
+	}
+
+	// 1.6.1 Q = (r^-1 * (-e) mod N) * G + (r^-1 * s mod N) * R
+	// Java calls sig.r.modInverse(n) which throws ArithmeticException iff r ≡ 0 (mod N).
+	rInv := new(big.Int).ModInverse(r, secp256k1N)
+	if rInv == nil {
+		return common.Address{}, false
+	}
+	e := new(big.Int).SetBytes(hash)
+	eInv := new(big.Int).Neg(e)
+	eInv.Mod(eInv, secp256k1N)
+
+	srInv := new(big.Int).Mul(rInv, s)
+	srInv.Mod(srInv, secp256k1N)
+	eInvrInv := new(big.Int).Mul(rInv, eInv)
+	eInvrInv.Mod(eInvrInv, secp256k1N)
+
+	curve := ethcrypto.S256()
+	var (
+		x1, y1 *big.Int
+		x2, y2p *big.Int
+		qx, qy *big.Int
+	)
+	p1Inf := eInvrInv.Sign() == 0
+	if !p1Inf {
+		x1, y1 = curve.ScalarBaseMult(eInvrInv.Bytes())
+	}
+	p2Inf := srInv.Sign() == 0
+	if !p2Inf {
+		x2, y2p = curve.ScalarMult(x, y, srInv.Bytes())
+	}
+
+	isInf := false
+	switch {
+	case p1Inf && p2Inf:
+		isInf = true
+	case p1Inf:
+		qx, qy = x2, y2p
+	case p2Inf:
+		qx, qy = x1, y1
+	case x1.Cmp(x2) == 0:
+		if y1.Cmp(y2p) == 0 {
+			qx, qy = curve.Double(x1, y1)
+		} else {
+			isInf = true
+		}
+	default:
+		qx, qy = curve.Add(x1, y1, x2, y2p)
+	}
+	if !isInf && (qx == nil || qy == nil || (qx.Sign() == 0 && qy.Sign() == 0)) {
+		isInf = true
+	}
+
+	var addr common.Address
+	addr[0] = common.AddressPrefixMainnet
+	if isInf {
+		copy(addr[1:], emptyKeccakAddr20)
+		return addr, true
+	}
+	var pub64 [64]byte
+	qx.FillBytes(pub64[0:32])
+	qy.FillBytes(pub64[32:64])
+	digest := signerAddressHash(pub64[:])
+	copy(addr[1:], digest[12:])
+	return addr, true
 }

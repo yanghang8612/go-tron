@@ -103,9 +103,12 @@ func (a *MarketCancelOrderActuator) Execute(ctx *Context) (*Result, error) {
 		return nil, err
 	}
 
-	// Step 4: Update order state
+	// Step 4: Update order state and unlink pointers matching java-tron
+	// MarketCancelOrderActuator / MarketUtils.removeOrderFromList.
 	order.SellTokenQuantityRemain = 0
 	order.State = corepb.MarketOrder_CANCELED
+	order.Prev = nil
+	order.Next = nil
 
 	// Step 5: Write order back
 	if err := ctx.State.WriteMarketOrder(c.OrderId, order); err != nil {

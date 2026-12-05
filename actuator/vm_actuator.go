@@ -3,6 +3,7 @@ package actuator
 import (
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/tronprotocol/go-tron/common"
@@ -96,15 +97,31 @@ func (a *VMActuator) Validate(ctx *Context) error {
 		if err := validateVMTokenValueAndID(ctx, csc.CallTokenValue, csc.TokenId); err != nil {
 			return err
 		}
-		if csc.NewContract.CallValue > ctx.State.GetBalance(owner) {
-			return errors.New("balance is not sufficient")
-		}
-		if ctx.DynProps.AllowTvmTransferTrc10() && csc.CallTokenValue > 0 && ctx.State.GetTRC10Balance(owner, csc.TokenId) < csc.CallTokenValue {
-			return errors.New("assetBalance is not sufficient")
-		}
 		contractAddr := generateContractAddress(ctx.Tx, owner)
 		if ctx.State.AccountExists(contractAddr) {
 			return fmt.Errorf("trying to create a contract with existing contract address: %s", contractAddr.Hex())
+		}
+		// Match java-tron VMActuator.create -> MUtil.transfer / transferToken
+		// -> VMUtils.validateForSmartContract: enforce self-transfer, post-fee
+		// balance, asset existence, and balance guards before TVM execution.
+		if csc.NewContract.CallValue > 0 {
+			if owner == contractAddr {
+				return errors.New("Cannot transfer TRX to yourself.")
+			}
+			if csc.NewContract.CallValue > ctx.State.GetBalance(owner) {
+				return errors.New("balance is not sufficient")
+			}
+		}
+		if ctx.DynProps.AllowTvmTransferTrc10() && csc.CallTokenValue > 0 {
+			if owner == contractAddr {
+				return errors.New("Cannot transfer asset to yourself.")
+			}
+			if ctx.DynProps.AllowSameTokenName() && !ctx.State.HasAssetIssue(csc.TokenId) {
+				return errors.New("No asset !")
+			}
+			if ctx.State.GetTRC10Balance(owner, csc.TokenId) < csc.CallTokenValue {
+				return errors.New("assetBalance is not sufficient")
+			}
 		}
 		return nil
 
@@ -127,12 +144,6 @@ func (a *VMActuator) Validate(ctx *Context) error {
 		if _, ok := ctx.State.ContractRuntime(contractAddr); !ok {
 			return errors.New("no contract or not a smart contract")
 		}
-		if err := requireTriggerRuntimeCode(ctx.State, contractAddr); err != nil {
-			return err
-		}
-		if err := validateVMFeeLimit(ctx); err != nil {
-			return err
-		}
 		if energyLimitHardForkActive(ctx) {
 			if tsc.CallValue < 0 {
 				return errors.New("callValue must be >= 0")
@@ -144,11 +155,41 @@ func (a *VMActuator) Validate(ctx *Context) error {
 		if err := validateVMTokenValueAndID(ctx, tsc.CallTokenValue, tsc.TokenId); err != nil {
 			return err
 		}
-		if tsc.CallValue > ctx.State.GetBalance(owner) {
-			return errors.New("balance is not sufficient")
+		if err := requireTriggerRuntimeCode(ctx.State, contractAddr); err != nil {
+			return err
 		}
-		if ctx.DynProps.AllowTvmTransferTrc10() && tsc.CallTokenValue > 0 && ctx.State.GetTRC10Balance(owner, tsc.TokenId) < tsc.CallTokenValue {
-			return errors.New("assetBalance is not sufficient")
+		if err := validateVMFeeLimit(ctx); err != nil {
+			return err
+		}
+		// Match java-tron VMActuator.call -> MUtil.transfer / transferToken ->
+		// VMUtils.validateForSmartContract: enforce self-transfer, post-fee
+		// balance, recipient overflow, and asset existence guards before TVM
+		// execution so validation failures reject the tx/block rather than
+		// turning into a VM ContractRet.
+		if tsc.CallValue > 0 {
+			if owner == contractAddr {
+				return errors.New("Cannot transfer TRX to yourself.")
+			}
+			if tsc.CallValue > ctx.State.GetBalance(owner) {
+				return errors.New("balance is not sufficient")
+			}
+			if toBal := ctx.State.GetBalance(contractAddr); tsc.CallValue > math.MaxInt64-toBal {
+				return errors.New("long overflow")
+			}
+		}
+		if ctx.DynProps.AllowTvmTransferTrc10() && tsc.CallTokenValue > 0 {
+			if owner == contractAddr {
+				return errors.New("Cannot transfer asset to yourself.")
+			}
+			if ctx.DynProps.AllowSameTokenName() && !ctx.State.HasAssetIssue(tsc.TokenId) {
+				return errors.New("No asset !")
+			}
+			if ctx.State.GetTRC10Balance(owner, tsc.TokenId) < tsc.CallTokenValue {
+				return errors.New("assetBalance is not sufficient")
+			}
+			if toAssetBal := ctx.State.GetTRC10Balance(contractAddr, tsc.TokenId); tsc.CallTokenValue > math.MaxInt64-toAssetBal {
+				return errors.New("long overflow")
+			}
 		}
 		return nil
 
@@ -276,16 +317,16 @@ func (a *VMActuator) executeCreate(ctx *Context) (*Result, error) {
 	// accountEnergyLimit pre-charged the creator's energy_usage into the
 	// VM-visible state; undo it after the VM on every return path (see executeTrigger).
 	defer restoreEnergyPreCharges(ctx, result)
-	if isReplayOutOfTime(ctx) {
-		setReplayOutOfTimeResult(result, energyLimit)
-		return result, nil
-	}
-
 	cfg := vm.NewTVMConfig(ctx.BlockNumber, ctx.DynProps)
 	cfg.MultiSigCheckV2 = multiSigCheckV2Pass(ctx)
 	cfg.CpuTimeGuard = cpuTimeGuardPass(ctx)
 	cfg.StakeV2TimeGuard = ctx.PassVersion4822()
-	if !ctx.TrustTransactionRet && ctx.Tracer == nil {
+	if isReplayOutOfTime(ctx) {
+		// Mirror java-tron VMActuator peer-block verification (minTimeRatio=0.0):
+		// run opcode 0 validation/energy checks before triggering CPU timeout so a
+		// peer cannot stamp OUT_OF_TIME onto an invalid/zero-energy transaction.
+		cfg.Deadline = time.Unix(0, 1)
+	} else if !ctx.TrustTransactionRet && ctx.Tracer == nil {
 		cfg.Deadline = time.Now().Add(time.Duration(ctx.DynProps.MaxCpuTimeOfOneTx()) * time.Millisecond)
 	}
 	cfg.ValidateDeploymentHashes = cfg.StakeV2TimeGuard
@@ -332,6 +373,9 @@ func (a *VMActuator) executeCreate(ctx *Context) (*Result, error) {
 	result.InternalTransactions = evm.InternalTransactions
 
 	if vmErr != nil {
+		if vm.IsShieldedBackendUnavailableError(vmErr) {
+			return nil, vmErr
+		}
 		result.ContractRet = contractRetFromError(vmErr)
 		result.ResMessage = runtimeMessageFromError(vmErr)
 		return result, nil
@@ -391,16 +435,16 @@ func (a *VMActuator) executeTrigger(ctx *Context) (*Result, error) {
 	// VM-visible state; undo it after the VM (java resetAccountUsage on success,
 	// discard on revert) on every return path, before PayEnergyBill settles.
 	defer restoreEnergyPreCharges(ctx, result)
-	if isReplayOutOfTime(ctx) {
-		setReplayOutOfTimeResult(result, energyLimit)
-		return result, nil
-	}
-
 	cfg := vm.NewTVMConfig(ctx.BlockNumber, ctx.DynProps)
 	cfg.MultiSigCheckV2 = multiSigCheckV2Pass(ctx)
 	cfg.CpuTimeGuard = cpuTimeGuardPass(ctx)
 	cfg.StakeV2TimeGuard = ctx.PassVersion4822()
-	if !ctx.TrustTransactionRet && ctx.Tracer == nil {
+	if isReplayOutOfTime(ctx) {
+		// Mirror java-tron VMActuator peer-block verification (minTimeRatio=0.0):
+		// run opcode 0 validation/energy checks before triggering CPU timeout so a
+		// peer cannot stamp OUT_OF_TIME onto an invalid/zero-energy transaction.
+		cfg.Deadline = time.Unix(0, 1)
+	} else if !ctx.TrustTransactionRet && ctx.Tracer == nil {
 		cfg.Deadline = time.Now().Add(time.Duration(ctx.DynProps.MaxCpuTimeOfOneTx()) * time.Millisecond)
 	}
 	cfg.StorageAliasCheck = ctx.PassVersion(forks.Version4822(ctx.isNile()) + 1)
@@ -443,6 +487,9 @@ func (a *VMActuator) executeTrigger(ctx *Context) (*Result, error) {
 	result.InternalTransactions = evm.InternalTransactions
 
 	if vmErr != nil {
+		if vm.IsShieldedBackendUnavailableError(vmErr) {
+			return nil, vmErr
+		}
 		result.ContractRet = contractRetFromError(vmErr)
 		result.ResMessage = runtimeMessageFromError(vmErr)
 		return result, nil
@@ -458,7 +505,10 @@ func requireTriggerRuntimeCode(st *state.StateDB, contractAddr common.Address) e
 	}
 	codeHash := st.GetCodeHash(contractAddr)
 	if codeHash == (common.Hash{}) || codeHash == common.Keccak256(nil) {
-		return nil
+		// Match java-tron VMActuator.java:530-574: when runtime code is empty,
+		// program is never constructed and program.getResult() throws NPE,
+		// rejecting the transaction/block rather than succeeding as a no-op.
+		return fmt.Errorf("contract runtime code is empty for %s", contractAddr.Hex())
 	}
 	code, err := st.GetCodeStrict(contractAddr)
 	if err != nil {

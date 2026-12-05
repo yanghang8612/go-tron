@@ -122,7 +122,8 @@ func opCallToken(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, st
 			return nil, ErrOutOfEnergy
 		}
 	}
-	resizeMemory(mem, inOff, inSz)
+	// Expand only the output region up front; input region expands only after
+	// depth, endowment/tokenId, and precompile balance checks (Program.java:1678-1713).
 	resizeMemory(mem, retOff, retSz)
 
 	callEnergy := javaCallEnergyRequest(&gas)
@@ -131,12 +132,15 @@ func opCallToken(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, st
 	if tokenValueNonZero {
 		callEnergy += EnergyCallStipend
 	}
-	if in.tvm.cfg.MultiSign && (tokenID <= tvmMinTokenID) {
-		if in.tvm.cfg.Constantinople {
-			contract.Energy += callEnergy
-			return nil, ErrInvalidTokenIDTransfer
-		}
-		return nil, ErrInvalidTokenID
+	// Match java-tron Program.callToAddress / callToPrecompiledAddress order:
+	// 1. MAX_DEPTH check (pushes 0, refunds callEnergy, resets returnData)
+	// 2. endowment longValueExact check
+	// 3. checkTokenId
+	if in.tvm.Depth > maxCallDepth {
+		contract.Energy += callEnergy
+		in.returnData = nil
+		stack.push(uint256.NewInt(0))
+		return nil, nil
 	}
 	if !tokenValueOK {
 		rangeErr := callEndowmentOutOfRangeError(in.tvm.cfg.Constantinople, toPrecompile)
@@ -145,7 +149,29 @@ func opCallToken(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, st
 		}
 		return nil, rangeErr
 	}
+	if in.tvm.cfg.MultiSign && (tokenID <= tvmMinTokenID) {
+		if in.tvm.cfg.Constantinople {
+			contract.Energy += callEnergy
+			return nil, ErrInvalidTokenIDTransfer
+		}
+		return nil, ErrInvalidTokenID
+	}
+	if toPrecompile && tokenValue > 0 {
+		var senderBalance int64
+		if isTokenTransfer {
+			senderBalance = in.tvm.StateDB.GetTRC10Balance(contract.Address, tokenID)
+		} else {
+			senderBalance = in.tvm.StateDB.GetBalance(contract.Address)
+		}
+		if senderBalance < tokenValue {
+			contract.Energy += callEnergy
+			in.returnData = nil
+			stack.push(uint256.NewInt(0))
+			return nil, nil
+		}
+	}
 
+	resizeMemory(mem, inOff, inSz)
 	inputData := callFrameInput(in, mem, int64(inOff), int64(inSz))
 	var ret []byte
 	var remaining uint64
@@ -1056,15 +1082,19 @@ func updateTVMVotesAfterUnfreezeV2(tvm *TVM, owner tcommon.Address, resource cor
 	}
 	if tvm.DynProps != nil && tvm.DynProps.AllowNewResourceModel() {
 		account := tvm.StateDB.GetAccount(owner)
-		if account != nil && account.OldTronPowerIsInvalid() &&
-			(resource == corepb.ResourceCode_BANDWIDTH || resource == corepb.ResourceCode_ENERGY) {
+		if account != nil && account.OldTronPowerIsInvalid() {
+			if resource == corepb.ResourceCode_BANDWIDTH || resource == corepb.ResourceCode_ENERGY {
+				return nil
+			}
+			// TRON_POWER falls through to proportional vote scaling below,
+			// matching java-tron UnfreezeBalanceV2Processor.java:223-244.
+		} else {
+			if err := recordTVMPendingVotes(tvm, owner, votes, nil); err != nil {
+				return err
+			}
+			tvm.StateDB.ClearVotes(owner)
 			return nil
 		}
-		if err := recordTVMPendingVotes(tvm, owner, votes, nil); err != nil {
-			return err
-		}
-		tvm.StateDB.ClearVotes(owner)
-		return nil
 	}
 
 	var totalVotes int64

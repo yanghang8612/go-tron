@@ -218,6 +218,11 @@ func (a *ShieldedTransferActuator) Validate(ctx *Context) error {
 
 	txHash := ctx.Tx.Hash()
 	txID := txHash.Bytes()
+
+	// Match java-tron ShieldedTransferActuator.java:275-285: consult the
+	// ZKProofResult cache before pool arithmetic so a cached positive result
+	// does not overwrite the cache with false on a transient pool-underflow
+	// rejection (Execute still enforces TotalShieldedPoolValue >= 0).
 	skipProofVerification := proofCompatReplay
 	if cached, ok := ctx.State.ReadZKProofResult(txID); ok {
 		if cached {
@@ -227,12 +232,6 @@ func (a *ShieldedTransferActuator) Validate(ctx *Context) error {
 			skipProofVerification = true
 		} else {
 			return errors.New("record is fail, skip proof")
-		}
-	}
-	if !skipProofVerification {
-		if err := validateShieldedProofShape(c); err != nil {
-			_ = ctx.State.WriteZKProofResult(txID, false)
-			return err
 		}
 	}
 
@@ -250,6 +249,12 @@ func (a *ShieldedTransferActuator) Validate(ctx *Context) error {
 	if !ok || newPool < 0 {
 		_ = ctx.State.WriteZKProofResult(txID, false)
 		return errors.New("total shielded pool value can not below 0")
+	}
+	if !skipProofVerification {
+		if err := validateShieldedProofShape(c); err != nil {
+			_ = ctx.State.WriteZKProofResult(txID, false)
+			return err
+		}
 	}
 
 	if skipProofVerification {
@@ -273,7 +278,9 @@ func (a *ShieldedTransferActuator) Validate(ctx *Context) error {
 }
 
 func isHistoricalNileShieldedProofCompatReplay(ctx *Context) bool {
-	if ctx == nil || ctx.BlockNumber < historicalNileShieldedProofCompatStartBlock {
+	if ctx == nil ||
+		ctx.BlockNumber < historicalNileShieldedProofCompatStartBlock ||
+		ctx.BlockNumber > historicalNileShieldedSingleFeeEndBlock {
 		return false
 	}
 	ret, ok := expectedContractRet(ctx)
@@ -401,29 +408,28 @@ func (a *ShieldedTransferActuator) Execute(ctx *Context) (*Result, error) {
 	}
 	ctx.State.AddTRC10Balance(ctx.State.BlackholeAddress(), zenID, fee)
 
-	// Record spend nullifiers to prevent double-spend. Historical proof
-	// compatibility changes validation only; java-tron still committed this
-	// anonymous state for every successful transaction.
+	// Record spend nullifiers to prevent double-spend. Enforce HasNullifier
+	// unconditionally in Execute (matching java-tron ShieldedTransferActuator.executeShielded).
 	for _, spend := range c.SpendDescription {
 		if len(spend.Nullifier) == 0 {
 			continue
+		}
+		if ctx.State.HasNullifier(spend.Nullifier) {
+			return nil, errors.New("double spend")
 		}
 		if err := ctx.State.WriteNullifier(spend.Nullifier); err != nil {
 			return nil, err
 		}
 	}
 
-	// Record note commitments. Two stores are updated:
-	//   1. AppendNoteCommitment writes the sequential cm index store
-	//      (java-tron's NoteCommitmentStore — used by wallet APIs).
-	//   2. MerkleContainer.AppendCommitment appends to the Sapling
-	//      incremental commitment tree (CURRENT_TREE) so the next block's
-	//      spend anchors can be validated.
-	//
-	// The tree state was reset from LAST_TREE before tx execution (see
-	// BlockChain.applyBlock) and is promoted back into LAST_TREE after
-	// the tx loop succeeds.
 	merkle := zksnark.NewMerkleContainer(ctx.State)
+	if len(c.ReceiveDescription) > 0 {
+		if cur := merkle.GetCurrent(); cur != nil {
+			if err := cur.WfCheck(); err != nil {
+				return nil, fmt.Errorf("merkle tree wfcheck: %w", err)
+			}
+		}
+	}
 	for _, recv := range c.ReceiveDescription {
 		if len(recv.NoteCommitment) == 0 {
 			continue
@@ -453,11 +459,21 @@ func (a *ShieldedTransferActuator) Execute(ctx *Context) (*Result, error) {
 		ctx.State.AddTRC10Balance(to, zenID, c.ToAmount)
 	}
 
-	// Adjust shielded pool total:
-	// pool += fromAmount (enters pool from transparent sender)
-	// pool -= toAmount  (leaves pool to transparent receiver)
-	// pool -= fee       (burned from pool)
-	ctx.DynProps.AdjustTotalShieldedPoolValue(c.FromAmount - c.ToAmount - fee)
+	// Adjust and verify shielded pool total matching java-tron
+	// Commons.adjustTotalShieldedPoolValue(addExact(subtractExact(toAmount, fromAmount), fee)).
+	valueBalance, ok := checkedAddInt64(c.ToAmount, -c.FromAmount)
+	if !ok {
+		return nil, errors.New("shielded pool value overflow")
+	}
+	valueBalance, ok = checkedAddInt64(valueBalance, fee)
+	if !ok {
+		return nil, errors.New("shielded pool value overflow")
+	}
+	newPool, ok := checkedAddInt64(ctx.DynProps.TotalShieldedPoolValue(), -valueBalance)
+	if !ok || newPool < 0 {
+		return nil, errors.New("total shielded pool value can not below 0")
+	}
+	ctx.DynProps.AdjustTotalShieldedPoolValue(-valueBalance)
 
 	return &Result{ShieldedTransactionFee: fee, ContractRet: 1}, nil
 }

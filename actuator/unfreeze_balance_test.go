@@ -333,6 +333,7 @@ func TestUnfreezeBalanceValidate_DelegatedEnergyExpiryGatedByMultiSign(t *testin
 			statedb := setupStateDB(t)
 			seedAccount(statedb, owner, 10_000_000)
 			seedAccount(statedb, receiver, 0)
+			statedb.FreezeV1DelegatedEnergy(owner, receiver, 1_000_000)
 
 			tx := makeUnfreezeBalanceTx(ownerByte, corepb.ResourceCode_ENERGY, &receiverByte)
 			ctx := setupContext(t, statedb, tx)

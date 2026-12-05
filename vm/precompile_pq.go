@@ -300,8 +300,8 @@ func (c *validateMultiPQSig) RunWithStatus(tvm *TVM, _ tcommon.Address, input []
 	var totalWeight int64
 	seen := make(map[tcommon.Address]struct{}, len(ecdsaSigs)+len(pqSigs))
 	for _, sig := range ecdsaSigs {
-		addr := recoverTronAddr(sig, hash[:])
-		if addr == (tcommon.Address{}) {
+		addr, ok := recoverTronAddr(sig, hash[:])
+		if !ok {
 			return pqBoolWord(false), cost, true, nil
 		}
 		if _, duplicate := seen[addr]; duplicate {

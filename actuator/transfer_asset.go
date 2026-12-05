@@ -95,6 +95,9 @@ func resolveAssetNameOrID(ctx *Context, assetName []byte) (int64, error) {
 		}
 		return 0, errors.New("invalid asset_name: no name index hit")
 	}
+	if !isNumericBytes(assetName) {
+		return 0, errors.New("invalid asset_name: not a numeric ID")
+	}
 	if id, err := strconv.ParseInt(string(assetName), 10, 64); err == nil {
 		return id, nil
 	}

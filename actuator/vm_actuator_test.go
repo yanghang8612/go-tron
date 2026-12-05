@@ -277,7 +277,7 @@ func TestVMActuatorTriggerRejectsMissingRuntimeCode(t *testing.T) {
 	}
 }
 
-func TestVMActuatorTriggerAllowsRecordedEmptyRuntime(t *testing.T) {
+func TestVMActuatorTriggerRejectsRecordedEmptyRuntime(t *testing.T) {
 	owner := tcommon.Address{0x41, 0x01}
 	contractAddr := tcommon.Address{0x41, 0x02}
 	tsc := &contractpb.TriggerSmartContract{
@@ -292,8 +292,8 @@ func TestVMActuatorTriggerAllowsRecordedEmptyRuntime(t *testing.T) {
 		ContractAddress: contractAddr[:],
 	})
 	ctx.State.SetCode(contractAddr, nil)
-	if err := (&VMActuator{}).Validate(ctx); err != nil {
-		t.Fatalf("Validate empty runtime: %v", err)
+	if err := (&VMActuator{}).Validate(ctx); err == nil {
+		t.Fatal("expected Validate to reject TriggerSmartContract with empty runtime code (java-tron VMActuator.java:530-574 parity)")
 	}
 }
 
@@ -707,14 +707,11 @@ func TestVMActuatorTriggerReplayOutOfTime(t *testing.T) {
 	if !result.ContractResultPresent || len(result.ContractResult) != 0 {
 		t.Fatalf("contract result: present=%v len=%d, want present empty", result.ContractResultPresent, len(result.ContractResult))
 	}
-	if got := string(result.ResMessage); got != "Already Time Out" {
-		t.Fatalf("resMessage: got %q", got)
+	if !strings.Contains(string(result.ResMessage), "CPU timeout") {
+		t.Fatalf("resMessage: got %q, want CPU timeout", result.ResMessage)
 	}
 	if len(result.Logs) != 0 {
-		t.Fatalf("replay OUT_OF_TIME must not execute contract code, got %d logs", len(result.Logs))
-	}
-	if result.VMExecutionDuration != 0 || result.VMRawEnergyUsage != 0 {
-		t.Fatalf("replay OUT_OF_TIME execution telemetry = %s/%d, want zero", result.VMExecutionDuration, result.VMRawEnergyUsage)
+		t.Fatalf("replay OUT_OF_TIME must halt before opcode 0 executes, got %d logs", len(result.Logs))
 	}
 }
 

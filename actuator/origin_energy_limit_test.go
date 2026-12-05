@@ -59,6 +59,7 @@ func newNegativeOriginLimitCtx(t *testing.T, percent, originLimit int64) *Contex
 		ConsumeUserResourcePercent: percent,
 		OriginEnergyLimit:          originLimit,
 	})
+	ctx.State.SetCode(contractAddr, []byte{0x00}) // STOP
 	return ctx
 }
 

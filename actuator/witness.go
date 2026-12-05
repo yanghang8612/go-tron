@@ -51,7 +51,7 @@ func (a *WitnessCreateActuator) Execute(ctx *Context) (*Result, error) {
 		return nil, err
 	}
 	ctx.DynProps.AddTotalCreateWitnessCost(fee)
-	ctx.State.PutWitness(ownerAddr, string(wc.Url))
+	ctx.State.PutWitness(ownerAddr, decodeJavaUTF8(wc.Url))
 	ctx.State.SetIsWitness(ownerAddr, true)
 
 	// The witness index is rooted: append it through ctx.State — the same
