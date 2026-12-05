@@ -564,7 +564,7 @@ func withAuthenticatedHistoryRoutingDictionary(ctx context.Context, dir string, 
 		return errSystemHistoryRoutingBudget
 	}
 	hash := sha256.New()
-	if _, err = io.Copy(hash, contextReader{ctx: ctx, r: f}); err != nil {
+	if _, err = copyHistoryRoutingPooled(hash, contextReader{ctx: ctx, r: f}); err != nil {
 		return err
 	}
 	if fmt.Sprintf("sha256:%x", hash.Sum(nil)) != accessor.Checksum {

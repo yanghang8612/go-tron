@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/rawdb/etl"
@@ -37,11 +38,18 @@ const (
 	accountRoutingShardTargetBytes        = uint64(512 << 20)
 	accountRoutingTailShardMaxNewSources  = 256
 	accountRoutingTailShardDictionaryKeys = uint64(32_000_000)
+	accountRoutingIdleMaxNewSources       = accountRoutingShardMaxSources
+	accountRoutingIdleDictionaryKeys      = uint64(256_000_000)
+	accountRoutingETLBufferLimit          = 128 << 20
+	accountRoutingDedupFlushEntries       = 1_000_000
+	accountRoutingIdleWorkers             = 4
+	accountRoutingWorkerBatchKeys         = 4096
 	accountRoutingSharedMetadataEntries   = 16
 )
 
 var accountRoutingMagic = [8]byte{'G', 'T', 'A', 'C', 'R', 'T', '0', '1'}
 var errAccountRoutingCorrupt = errors.New("snapshots: corrupt account history routing index")
+var accountRoutingDedupFlushLimit = accountRoutingDedupFlushEntries
 
 type accountRoutingHeader struct {
 	sources                            uint32
@@ -908,11 +916,51 @@ type accountRoutingHistorySource struct {
 }
 
 func collectAccountRoutingSources(ctx context.Context, manifest *Manifest) ([]accountRoutingHistorySource, error) {
+	if err := contextError(ctx); err != nil {
+		return nil, err
+	}
 	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
+	if t := manifestHistorySources(manifest); t != nil {
+		sources := make([]accountRoutingHistorySource, 0, len(t.sources))
+		for i, s := range t.sources {
+			if i%256 == 0 {
+				if err := contextError(ctx); err != nil {
+					return nil, err
+				}
+			}
+			history := manifest.Segments[s.row]
+			if !isStateDomainChangeBinarySegmentPath(history.Path) {
+				continue
+			}
+			if !s.paired {
+				return nil, errAccountRoutingCorrupt
+			}
+			accessor, ok := cfg.HistoryAccessorRef(manifest, history)
+			if !ok {
+				return nil, errAccountRoutingCorrupt
+			}
+			sources = append(sources, accountRoutingHistorySource{
+				history:  history,
+				accessor: accessor,
+				pairID:   s.id,
+			})
+		}
+		if !t.sortedByTx {
+			sort.Slice(sources, func(i, j int) bool {
+				if sources[i].history.FromTxNum == sources[j].history.FromTxNum {
+					return sources[i].history.ToTxNum < sources[j].history.ToTxNum
+				}
+				return sources[i].history.FromTxNum < sources[j].history.FromTxNum
+			})
+		}
+		return sources, nil
+	}
 	var sources []accountRoutingHistorySource
-	for _, history := range manifest.Segments {
-		if err := contextError(ctx); err != nil {
-			return nil, err
+	for i, history := range manifest.Segments {
+		if i%256 == 0 {
+			if err := contextError(ctx); err != nil {
+				return nil, err
+			}
 		}
 		if history.Kind != SegmentHistory || history.normalizedDataset() != SegmentDatasetStateDomainChange || !isStateDomainChangeBinarySegmentPath(history.Path) {
 			continue
@@ -951,8 +999,8 @@ func BuildAccountHistoryRoutingContext(ctx context.Context, dir string, manifest
 		ctx,
 		dir,
 		manifest,
-		min(maxNew, systemHistoryRoutingMaxNewSources),
-		accountRoutingDictionaryBudget{remaining: accountRoutingNewDictionaryKeys},
+		min(maxNew, accountRoutingIdleMaxNewSources),
+		accountRoutingDictionaryBudget{remaining: accountRoutingIdleDictionaryKeys},
 		defaultAccountRoutingShardPolicy(),
 		true,
 	)
@@ -979,6 +1027,10 @@ func buildAccountHistoryRoutingWithPolicy(
 		return ref, false, err
 	}
 	shards := accountRoutingShards(manifest)
+	workers := 1
+	if allowSealedRewrite && budget.permitExtra == nil {
+		workers = accountRoutingIdleWorkers
+	}
 
 	// Priority 1: extend the open frontier tail shard, or start a new disjoint
 	// tail shard when the last shard is sealed (e.g. legacy multi-GB monolith).
@@ -987,7 +1039,7 @@ func buildAccountHistoryRoutingWithPolicy(
 		if policy.maxSources > 0 {
 			maxAdd = min(maxAdd, policy.maxSources)
 		}
-		return buildAccountHistoryRoutingShard(ctx, dir, sources, 0, ^uint64(0), maxAdd, nil, budget)
+		return buildAccountHistoryRoutingShard(ctx, dir, sources, 0, ^uint64(0), maxAdd, nil, budget, workers)
 	}
 
 	lastShard := shards[len(shards)-1]
@@ -1015,7 +1067,7 @@ func buildAccountHistoryRoutingWithPolicy(
 				}
 			}
 			if !sealed {
-				ref, built, err := buildAccountHistoryRoutingShard(ctx, dir, sources, lastShard.FromTxNum, ^uint64(0), maxAdd, lastOld, budget)
+				ref, built, err := buildAccountHistoryRoutingShard(ctx, dir, sources, lastShard.FromTxNum, ^uint64(0), maxAdd, lastOld, budget, workers)
 				_ = lastOld.Close()
 				if err != nil || built {
 					return ref, built, err
@@ -1031,7 +1083,7 @@ func buildAccountHistoryRoutingWithPolicy(
 			if policy.maxSources > 0 {
 				maxAdd = min(maxAdd, policy.maxSources)
 			}
-			ref, built, err := buildAccountHistoryRoutingShard(ctx, dir, sources, lastShard.ToTxNum+1, ^uint64(0), maxAdd, nil, budget)
+			ref, built, err := buildAccountHistoryRoutingShard(ctx, dir, sources, lastShard.ToTxNum+1, ^uint64(0), maxAdd, nil, budget, workers)
 			if err != nil || built {
 				return ref, built, err
 			}
@@ -1061,7 +1113,7 @@ func buildAccountHistoryRoutingWithPolicy(
 					if policy.maxSources > 0 {
 						maxAdd = min(maxAdd, policy.maxSources)
 					}
-					ref, built, err := buildAccountHistoryRoutingShard(ctx, dir, sources, gapMin, gapMax, maxAdd, nil, budget)
+					ref, built, err := buildAccountHistoryRoutingShard(ctx, dir, sources, gapMin, gapMax, maxAdd, nil, budget, workers)
 					if err != nil || built {
 						return ref, built, err
 					}
@@ -1102,7 +1154,7 @@ func buildAccountHistoryRoutingWithPolicy(
 				_ = old.Close()
 				continue
 			}
-			ref, built, err := buildAccountHistoryRoutingShard(ctx, dir, sources, shard.FromTxNum, shard.ToTxNum, maxNew, old, budget)
+			ref, built, err := buildAccountHistoryRoutingShard(ctx, dir, sources, shard.FromTxNum, shard.ToTxNum, maxNew, old, budget, workers)
 			_ = old.Close()
 			if err != nil || built {
 				return ref, built, err
@@ -1118,7 +1170,7 @@ func buildAccountHistoryRoutingContext(ctx context.Context, dir string, manifest
 	if err != nil {
 		return ref, false, err
 	}
-	return buildAccountHistoryRoutingShard(ctx, dir, sources, 0, ^uint64(0), maxNew, old, budget)
+	return buildAccountHistoryRoutingShard(ctx, dir, sources, 0, ^uint64(0), maxNew, old, budget, 1)
 }
 
 func buildAccountHistoryRoutingShard(
@@ -1129,33 +1181,165 @@ func buildAccountHistoryRoutingShard(
 	maxNew int,
 	old *accountHistoryRoutingReader,
 	budget accountRoutingDictionaryBudget,
+	workers int,
 ) (ref SegmentRef, built bool, err error) {
-	collector, err := etl.NewCollector(etl.Options{TempDir: filepath.Join(dir, "etl"), BufferLimit: 32 << 20})
+	if err := contextError(ctx); err != nil {
+		return ref, false, err
+	}
+	collector, err := etl.NewCollector(etl.Options{TempDir: filepath.Join(dir, "etl"), BufferLimit: accountRoutingETLBufferLimit})
 	if err != nil {
 		return ref, false, err
 	}
 	defer collector.Close()
+
+	// Bounded per-batch in-memory dedup map collapses hot accounts repeating
+	// across hundreds/thousands of step=1 segments into a single ETL row per
+	// flush epoch while strictly bounding RAM.
+	var dedupMu sync.Mutex
+	dedupFlushLimit := accountRoutingDedupFlushLimit
+	if dedupFlushLimit < 1 {
+		dedupFlushLimit = accountRoutingDedupFlushEntries
+	}
+	dedup := make(map[[accountRoutingKeyBytes]byte]uint64)
+	flushDedupLocked := func() error {
+		for k, bound := range dedup {
+			if err := collector.PutEncoded(accountRoutingRecordBytes, 0, func(out, _ []byte) {
+				copy(out[:accountRoutingKeyBytes], k[:])
+				binary.BigEndian.PutUint64(out[accountRoutingKeyBytes:], bound)
+			}); err != nil {
+				return err
+			}
+		}
+		clear(dedup)
+		return nil
+	}
+	mergeBatch := func(batch [][accountRoutingKeyBytes]byte, toTx uint64) error {
+		if len(batch) == 0 {
+			return nil
+		}
+		dedupMu.Lock()
+		defer dedupMu.Unlock()
+		for _, k := range batch {
+			if prev, ok := dedup[k]; !ok || toTx > prev {
+				dedup[k] = toTx
+			}
+		}
+		if len(dedup) >= dedupFlushLimit {
+			return flushDedupLocked()
+		}
+		return nil
+	}
+	scanOneSource := func(scanCtx context.Context, s accountRoutingHistorySource) error {
+		batch := make([][accountRoutingKeyBytes]byte, 0, accountRoutingWorkerBatchKeys)
+		err := iterateHistoryRoutingSourceKeysForRanges(scanCtx, dir, s, accountHistoryRoutingKeyRanges, func(key []byte) error {
+			if !accountRoutingKey(key) {
+				return nil
+			}
+			var k [accountRoutingKeyBytes]byte
+			copy(k[:], key)
+			batch = append(batch, k)
+			if len(batch) >= accountRoutingWorkerBatchKeys {
+				if err := mergeBatch(batch, s.history.ToTxNum); err != nil {
+					return err
+				}
+				batch = batch[:0]
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		return mergeBatch(batch, s.history.ToTxNum)
+	}
+
 	var ids [][32]byte
 	from, to := ^uint64(0), uint64(0)
 	added := 0
 	survivingOld := 0
-	stopAdding := false
-	for _, s := range sources {
-		if err := contextError(ctx); err != nil {
-			return ref, false, err
+
+	if workers <= 1 || budget.permitExtra != nil {
+		stopAdding := false
+		for _, s := range sources {
+			if err := contextError(ctx); err != nil {
+				return ref, false, err
+			}
+			history, accessor, id := s.history, s.accessor, s.pairID
+			if history.FromTxNum < windowMin || history.ToTxNum > windowMax {
+				continue
+			}
+			covered := false
+			if old != nil {
+				_, covered = old.metadata.covered[id]
+			}
+			if covered {
+				survivingOld++
+			} else {
+				if stopAdding || added >= maxNew {
+					if old == nil {
+						break
+					}
+					continue
+				}
+				cost, e := accountRoutingDictionaryCost(dir, accessor)
+				if errors.Is(e, errSystemHistoryRoutingBudget) {
+					continue
+				}
+				if e != nil {
+					return ref, false, e
+				}
+				if !budget.fits(cost) {
+					if added > 0 {
+						stopAdding = true
+						if old == nil {
+							break
+						}
+					}
+					continue
+				}
+				e = scanOneSource(ctx, s)
+				if errors.Is(e, errSystemHistoryRoutingBudget) {
+					continue
+				}
+				if e != nil {
+					return ref, false, e
+				}
+				budget.remaining -= cost
+				added++
+			}
+			ids = append(ids, id)
+			if len(ids) > systemHistoryRoutingMaxSources {
+				return ref, false, nil
+			}
+			from = min(from, history.FromTxNum)
+			to = max(to, history.ToTxNum)
 		}
-		history, accessor, id := s.history, s.accessor, s.pairID
-		if history.FromTxNum < windowMin || history.ToTxNum > windowMax {
-			continue
+	} else {
+		type accountCandidate struct {
+			source  accountRoutingHistorySource
+			covered bool
+			scanIdx int
 		}
-		covered := false
-		if old != nil {
-			_, covered = old.metadata.covered[id]
-		}
-		if covered {
-			survivingOld++
-		} else {
-			if stopAdding || added >= maxNew {
+		var candidates []accountCandidate
+		var toScan []accountRoutingHistorySource
+		stopAdding := false
+		for _, s := range sources {
+			if err := contextError(ctx); err != nil {
+				return ref, false, err
+			}
+			history, accessor, id := s.history, s.accessor, s.pairID
+			if history.FromTxNum < windowMin || history.ToTxNum > windowMax {
+				continue
+			}
+			covered := false
+			if old != nil {
+				_, covered = old.metadata.covered[id]
+			}
+			if covered {
+				survivingOld++
+				candidates = append(candidates, accountCandidate{source: s, covered: true, scanIdx: -1})
+				continue
+			}
+			if stopAdding || len(toScan) >= maxNew {
 				if old == nil {
 					break
 				}
@@ -1169,7 +1353,7 @@ func buildAccountHistoryRoutingShard(
 				return ref, false, e
 			}
 			if !budget.fits(cost) {
-				if added > 0 {
+				if len(toScan) > 0 {
 					stopAdding = true
 					if old == nil {
 						break
@@ -1177,31 +1361,94 @@ func buildAccountHistoryRoutingShard(
 				}
 				continue
 			}
-			e = iterateHistoryRoutingSourceKeys(ctx, dir, history, accessor, func(key []byte) error {
-				if !accountRoutingKey(key) {
-					return nil
-				}
-				return collector.PutEncoded(29, 0, func(out, _ []byte) { copy(out, key); binary.BigEndian.PutUint64(out[21:], history.ToTxNum) })
-			})
-			if errors.Is(e, errSystemHistoryRoutingBudget) {
-				continue
-			}
-			if e != nil {
-				return ref, false, e
-			}
 			budget.remaining -= cost
-			added++
+			scanIdx := len(toScan)
+			toScan = append(toScan, s)
+			candidates = append(candidates, accountCandidate{source: s, covered: false, scanIdx: scanIdx})
 		}
-		ids = append(ids, id)
-		if len(ids) > systemHistoryRoutingMaxSources {
+		if len(toScan) == 0 {
 			return ref, false, nil
 		}
-		from = min(from, history.FromTxNum)
-		to = max(to, history.ToTxNum)
+		accepted := make([]bool, len(toScan))
+		if len(toScan) == 1 {
+			e := scanOneSource(ctx, toScan[0])
+			if errors.Is(e, errSystemHistoryRoutingBudget) {
+				accepted[0] = false
+			} else if e != nil {
+				return ref, false, e
+			} else {
+				accepted[0] = true
+			}
+		} else {
+			scanCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			nWorkers := min(workers, len(toScan))
+			var nextIdx atomic.Int64
+			var errMu sync.Mutex
+			var firstErr error
+			recordErr := func(e error) {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = e
+				}
+				errMu.Unlock()
+				cancel()
+			}
+			var wg sync.WaitGroup
+			wg.Add(nWorkers)
+			for w := 0; w < nWorkers; w++ {
+				go func() {
+					defer wg.Done()
+					for {
+						if err := contextError(scanCtx); err != nil {
+							return
+						}
+						idx := int(nextIdx.Add(1) - 1)
+						if idx >= len(toScan) {
+							return
+						}
+						e := scanOneSource(scanCtx, toScan[idx])
+						if errors.Is(e, errSystemHistoryRoutingBudget) {
+							continue
+						}
+						if e != nil {
+							recordErr(e)
+							return
+						}
+						accepted[idx] = true
+					}
+				}()
+			}
+			wg.Wait()
+			if firstErr != nil {
+				return ref, false, firstErr
+			}
+			if err := contextError(ctx); err != nil {
+				return ref, false, err
+			}
+		}
+		for _, c := range candidates {
+			if !c.covered && !accepted[c.scanIdx] {
+				continue
+			}
+			if !c.covered {
+				added++
+			}
+			ids = append(ids, c.source.pairID)
+			if len(ids) > systemHistoryRoutingMaxSources {
+				return ref, false, nil
+			}
+			from = min(from, c.source.history.FromTxNum)
+			to = max(to, c.source.history.ToTxNum)
+		}
 	}
 	if added == 0 {
 		return ref, false, nil
 	}
+	if err = flushDedupLocked(); err != nil {
+		return ref, false, err
+	}
+	dedup = nil
 	// If we retain rows from old, ensure header [from, to] covers old's max
 	// bound while staying strictly within [windowMin, windowMax]. If every old
 	// source was replaced (e.g. compacted), drop stale rows cleanly.
@@ -1280,7 +1527,7 @@ func buildAccountHistoryRoutingShard(
 		if _, err = input.Seek(0, io.SeekStart); err != nil {
 			return ref, false, err
 		}
-		if _, err = io.Copy(dst, contextReader{ctx: ctx, r: input}); err != nil {
+		if _, err = copyHistoryRoutingPooled(dst, contextReader{ctx: ctx, r: input}); err != nil {
 			return ref, false, err
 		}
 	}
@@ -1315,7 +1562,7 @@ func checkAccountHistoryRoutingContext(ctx context.Context, dir string, manifest
 		return err
 	}
 	hash := sha256.New()
-	if _, err := io.Copy(hash, contextReader{ctx: ctx, r: r.file}); err != nil {
+	if _, err := copyHistoryRoutingPooled(hash, contextReader{ctx: ctx, r: r.file}); err != nil {
 		return err
 	}
 	if fmt.Sprintf("sha256:%x", hash.Sum(nil)) != ref.Checksum {
@@ -1459,49 +1706,85 @@ func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir stri
 	if len(shards) > 0 {
 		lastTo = shards[len(shards)-1].ToTxNum
 	}
-	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
-	for _, history := range manifest.Segments {
-		if history.Kind != SegmentHistory || history.normalizedDataset() != SegmentDatasetStateDomainChange {
-			continue
+	if t := manifestHistorySources(manifest); t != nil {
+		for _, s := range t.sources {
+			count++
+			if !s.paired {
+				continue
+			}
+			if len(shards) == 0 {
+				uncovered++
+				tailUncovered++
+				continue
+			}
+			history := manifest.Segments[s.row]
+			if history.FromTxNum > lastTo {
+				uncovered++
+				tailUncovered++
+				continue
+			}
+			idx := sort.Search(len(shards), func(i int) bool { return shards[i].ToTxNum >= history.FromTxNum })
+			if idx == len(shards) || shards[idx].FromTxNum > history.FromTxNum || shards[idx].ToTxNum < history.ToTxNum {
+				uncovered++
+				continue
+			}
+			if _, ok := coveredSets[idx][s.id]; !ok {
+				uncovered++
+			}
 		}
-		count++
-		accessor, ok := cfg.HistoryAccessorRef(manifest, history)
-		if !ok {
-			continue
-		}
-		if len(shards) == 0 {
-			uncovered++
-			tailUncovered++
-			continue
-		}
-		if history.FromTxNum > lastTo {
-			uncovered++
-			tailUncovered++
-			continue
-		}
-		id := systemHistoryRoutingPairID(history, accessor)
-		idx := sort.Search(len(shards), func(i int) bool { return shards[i].ToTxNum >= history.FromTxNum })
-		if idx == len(shards) || shards[idx].FromTxNum > history.FromTxNum || shards[idx].ToTxNum < history.ToTxNum {
-			uncovered++
-			continue
-		}
-		if _, ok := coveredSets[idx][id]; !ok {
-			uncovered++
+	} else {
+		cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
+		for _, history := range manifest.Segments {
+			if history.Kind != SegmentHistory || history.normalizedDataset() != SegmentDatasetStateDomainChange {
+				continue
+			}
+			count++
+			accessor, ok := cfg.HistoryAccessorRef(manifest, history)
+			if !ok {
+				continue
+			}
+			if len(shards) == 0 {
+				uncovered++
+				tailUncovered++
+				continue
+			}
+			if history.FromTxNum > lastTo {
+				uncovered++
+				tailUncovered++
+				continue
+			}
+			id := systemHistoryRoutingPairID(history, accessor)
+			idx := sort.Search(len(shards), func(i int) bool { return shards[i].ToTxNum >= history.FromTxNum })
+			if idx == len(shards) || shards[idx].FromTxNum > history.FromTxNum || shards[idx].ToTxNum < history.ToTxNum {
+				uncovered++
+				continue
+			}
+			if _, ok := coveredSets[idx][id]; !ok {
+				uncovered++
+			}
 		}
 	}
 	if count < systemHistoryRoutingMaxNewSources && len(shards) == 0 || uncovered == 0 || busy && uncovered < systemHistoryRoutingMaxNewSources {
 		return false, nil
 	}
 
-	// For a new or small unsealed tail shard (no multi-GB monolith rewrite),
-	// use a wider per-pass budget when running with production default limits
-	// so deep-cold frontier catch-up converges rapidly.
+	// Keep busy sync conservative. When idle with production default limits,
+	// widen batch & dictionary budgets (0x02 storage blocks are skipped during
+	// .kv scanning) so a 512 MiB shard builds and seals in 1-2 passes instead
+	// of 10-16 quadratic rewrites.
 	maxNew := systemHistoryRoutingMaxNewSources
 	budget := accountRoutingDictionaryBudget{remaining: limits.baseKeys}
-	if tailUncovered > 0 && limits.baseKeys >= accountRoutingNewDictionaryKeys {
-		maxNew = accountRoutingTailShardMaxNewSources
-		if budget.remaining < accountRoutingTailShardDictionaryKeys {
-			budget.remaining = accountRoutingTailShardDictionaryKeys
+	if busy {
+		if tailUncovered > 0 && limits.baseKeys >= accountRoutingNewDictionaryKeys {
+			maxNew = accountRoutingTailShardMaxNewSources
+			if budget.remaining < accountRoutingTailShardDictionaryKeys {
+				budget.remaining = accountRoutingTailShardDictionaryKeys
+			}
+		}
+	} else if limits.baseKeys >= accountRoutingNewDictionaryKeys {
+		maxNew = accountRoutingIdleMaxNewSources
+		if budget.remaining < accountRoutingIdleDictionaryKeys {
+			budget.remaining = accountRoutingIdleDictionaryKeys
 		}
 	}
 	if busy && lastOld != nil && lastOld.metadata.header.rows >= limits.expansionMinRows &&

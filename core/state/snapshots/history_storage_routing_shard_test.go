@@ -93,19 +93,14 @@ func TestStorageHistoryRoutingShardedNewestFirstAndBucketMaskPrecision(t *testin
 		targetBytes: 64 << 20,
 	}
 
-	// Build 6 passes of maxNew=20: newest-first chunking must build:
-	//   Pass 1: [81..100]  (newest chunk start = 120-40+1 = 81)
-	//   Pass 2: [81..120]  (append-only extend rightward, seals at 40 sources)
-	//   Pass 3: [41..60]   (newest gap chunk start = 80-40+1 = 41)
-	//   Pass 4: [41..80]   (append-only extend rightward, seals at 40 sources)
-	//   Pass 5: [1..20]    (final gap chunk start = 1)
-	//   Pass 6: [1..40]    (append-only extend rightward, seals at 40 sources)
+	// Build 3 passes of maxNew=40: newest-first suffix chunking must build
+	// contiguous sealed 40-source shards without ever creating a hole on the right:
+	//   Pass 1: [81..120]  (newest tip suffix, seals at 40 sources)
+	//   Pass 2: [41..80]   (newest gap suffix touching 80, seals at 40 sources)
+	//   Pass 3: [1..40]    (final gap suffix touching 40, seals at 40 sources)
 	wantRanges := [][2]uint64{
-		{81, 100},
 		{81, 120},
-		{41, 60},
 		{41, 80},
-		{1, 20},
 		{1, 40},
 	}
 	for pass, want := range wantRanges {
@@ -113,7 +108,7 @@ func TestStorageHistoryRoutingShardedNewestFirstAndBucketMaskPrecision(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
-		ref, built, err := buildStorageHistoryRoutingWithPolicy(ctx, dir, m, 20, storageRoutingIdleDictionaryKeys, policy, true)
+		ref, built, err := buildStorageHistoryRoutingWithPolicy(ctx, dir, m, 40, storageRoutingIdleDictionaryKeys, policy, true)
 		if err != nil || !built {
 			t.Fatalf("pass %d: built=%v err=%v", pass+1, built, err)
 		}
@@ -125,13 +120,13 @@ func TestStorageHistoryRoutingShardedNewestFirstAndBucketMaskPrecision(t *testin
 		}
 	}
 
-	// Pass 7: fully covered, must return built=false.
+	// Pass 4: fully covered, must return built=false.
 	m, err := LoadProductionManifest(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, built, err := buildStorageHistoryRoutingWithPolicy(ctx, dir, m, 20, storageRoutingIdleDictionaryKeys, policy, true); err != nil || built {
-		t.Fatalf("pass 7 expected no-op, got built=%v err=%v", built, err)
+	if _, built, err := buildStorageHistoryRoutingWithPolicy(ctx, dir, m, 40, storageRoutingIdleDictionaryKeys, policy, true); err != nil || built {
+		t.Fatalf("pass 4 expected no-op, got built=%v err=%v", built, err)
 	}
 
 	shards := storageRoutingShards(manifestLookupView(m))
