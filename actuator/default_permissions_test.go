@@ -119,8 +119,8 @@ func TestShieldedTransferExecute_PostFork_LoadsDefaultPermissions(t *testing.T) 
 	}
 	ctx := setupShieldedCtx(t, c)
 	ctx.DynProps.SetAllowMultiSign(true)
-	// Pool seeded so the deduction is well-formed.
-	ctx.DynProps.AdjustTotalShieldedPoolValue(1_000_000)
+	// Pool seeded above toAmount + createAccountFee so the deduction is well-formed.
+	ctx.DynProps.AdjustTotalShieldedPoolValue(2_000_000)
 
 	if _, err := (&ShieldedTransferActuator{}).Execute(ctx); err != nil {
 		t.Fatalf("execute failed: %v", err)

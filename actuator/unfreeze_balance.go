@@ -70,10 +70,19 @@ func (a *UnfreezeBalanceActuator) Validate(ctx *Context) error {
 		if dr == nil {
 			return errors.New("delegated Resource does not exist")
 		}
+		receiver := ctx.State.AccountReference(receiverAddr)
 		switch uc.Resource {
 		case corepb.ResourceCode_BANDWIDTH:
 			if dr.FrozenBalanceForBandwidth <= 0 {
 				return errors.New("no delegated frozen bandwidth")
+			}
+			if !ctx.DynProps.AllowTvmConstantinople() {
+				if receiver != nil && ctx.State.AcquiredDelegatedFrozenV1Amount(receiverAddr, corepb.ResourceCode_BANDWIDTH) < dr.FrozenBalanceForBandwidth {
+					return errors.New("acquired delegated frozen balance for bandwidth is less than delegated bandwidth")
+				}
+			} else if !ctx.DynProps.AllowTvmSolidity059() && receiver != nil && receiver.Type() != corepb.AccountType_Contract &&
+				ctx.State.AcquiredDelegatedFrozenV1Amount(receiverAddr, corepb.ResourceCode_BANDWIDTH) < dr.FrozenBalanceForBandwidth {
+				return errors.New("acquired delegated frozen balance for bandwidth is less than delegated bandwidth")
 			}
 			if dr.ExpireTimeForBandwidth > ctx.PrevBlockTime {
 				return errors.New("It's not time to unfreeze.")
@@ -81,6 +90,14 @@ func (a *UnfreezeBalanceActuator) Validate(ctx *Context) error {
 		case corepb.ResourceCode_ENERGY:
 			if dr.FrozenBalanceForEnergy <= 0 {
 				return errors.New("no delegated frozen energy")
+			}
+			if !ctx.DynProps.AllowTvmConstantinople() {
+				if receiver != nil && ctx.State.AcquiredDelegatedFrozenV1Amount(receiverAddr, corepb.ResourceCode_ENERGY) < dr.FrozenBalanceForEnergy {
+					return errors.New("acquired delegated frozen balance for energy is less than delegated energy")
+				}
+			} else if !ctx.DynProps.AllowTvmSolidity059() && receiver != nil && receiver.Type() != corepb.AccountType_Contract &&
+				ctx.State.AcquiredDelegatedFrozenV1Amount(receiverAddr, corepb.ResourceCode_ENERGY) < dr.FrozenBalanceForEnergy {
+				return errors.New("acquired delegated frozen balance for energy is less than delegated energy")
 			}
 			// java-tron's DelegatedResourceCapsule historically returned the
 			// bandwidth expiry for delegated energy until ALLOW_MULTI_SIGN was
@@ -108,6 +125,14 @@ func (a *UnfreezeBalanceActuator) Execute(ctx *Context) (*Result, error) {
 	delegated := len(uc.ReceiverAddress) > 0 && ctx.DynProps.AllowDelegateResource()
 
 	withdrawReward(ctx.DB, ctx.State, ctx.DynProps, ownerAddr)
+
+	// Match java-tron UnfreezeBalanceActuator.java:78-81: snapshot legacy
+	// tron power into old_tron_power before mutating frozen balances so
+	// accounts with 0 legacy tron power correctly set old_tron_power = -1
+	// (invalid) and skip clearing votes when unfreezing V1 BANDWIDTH/ENERGY.
+	if ctx.DynProps.AllowNewResourceModel() {
+		ctx.State.InitializeOldTronPowerIfNeeded(ownerAddr)
+	}
 
 	var removed int64
 	oldWeight := v1FrozenResourceWeight(ctx.State, ownerAddr, uc.Resource)

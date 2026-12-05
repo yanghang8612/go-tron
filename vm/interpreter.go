@@ -143,6 +143,26 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 	if tracer == nil && !dynamicEnergy && !checkDeadline {
 		return in.runBaseEnergy(contract, mem, stack, code, codeLen, table)
 	}
+	// Mirror java-tron VMActuator.java:198-202 + VM.java:110-122: VM.play
+	// catches ordinary runtime failures and returns normally, then VMActuator
+	// runs checkCPUTimeLimit(lastOp + "(TX_LAST_OP)") unconditionally when
+	// EnergyAdjustment is enabled. Convert ordinary top-frame failures into
+	// OUT_OF_TIME when the CPU deadline has already expired.
+	txLastOpTimeout := func(op OpCode, err error) error {
+		if checkDeadline && in.tvmConfig.EnergyAdjustment && in.tvm.Depth == 1 && !isFatalVMError(err) && time.Now().After(deadline) {
+			return cpuTimeoutError("CPU timeout for '" + opNameForError(op) + "(TX_LAST_OP)' operation executing")
+		}
+		return err
+	}
+	// Mirror java-tron Program.getCurrentOp() returning 0 (STOP) for empty
+	// bytecode (e.g. empty constructor initcode): VM.play runs STOP's
+	// checkCPUTimeLimit even when EnergyAdjustment is disabled.
+	if codeLen == 0 {
+		if checkDeadline && time.Now().After(deadline) {
+			return nil, cpuTimeoutError("CPU timeout for 'STOP' operation executing")
+		}
+		return nil, nil
+	}
 	for {
 		if *pc >= codeLen {
 			break
@@ -166,13 +186,13 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 				if tracer != nil {
 					in.traceState(tracer, pcStart, op, energyBefore, 0, mem, stack, contract, opErr)
 				}
-				return nil, opErr
+				return nil, txLastOpTimeout(op, opErr)
 			}
 			opErr := newInvalidOpCodeError(op)
 			if tracer != nil {
 				in.traceState(tracer, *pc, op, contract.Energy, 0, mem, stack, contract, opErr)
 			}
-			return nil, opErr
+			return nil, txLastOpTimeout(op, opErr)
 		}
 		in.currentOp = op
 		in.energyErr = nil
@@ -194,14 +214,14 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 			if tracer != nil {
 				in.traceState(tracer, pcStart, op, energyBefore, 0, mem, stack, contract, opErr)
 			}
-			return nil, opErr
+			return nil, txLastOpTimeout(op, opErr)
 		}
 		if stackLen > operation.maxInputStack {
 			opErr := newStackOverflowError()
 			if tracer != nil {
 				in.traceState(tracer, pcStart, op, energyBefore, 0, mem, stack, contract, opErr)
 			}
-			return nil, opErr
+			return nil, txLastOpTimeout(op, opErr)
 		}
 
 		// Static mode check
@@ -209,7 +229,7 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 			if tracer != nil {
 				in.traceState(tracer, pcStart, op, energyBefore, 0, mem, stack, contract, ErrWriteProtection)
 			}
-			return nil, ErrWriteProtection
+			return nil, txLastOpTimeout(op, ErrWriteProtection)
 		}
 
 		// Charge static energy cost via useEnergy so that the factor and
@@ -222,14 +242,14 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 					if tracer != nil {
 						in.traceState(tracer, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, stack, contract, opErr)
 					}
-					return nil, opErr
+					return nil, txLastOpTimeout(op, opErr)
 				}
 			} else if !in.useEnergy(contract, operation.energyCost) {
 				opErr := in.outOfEnergyError()
 				if tracer != nil {
 					in.traceState(tracer, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, stack, contract, opErr)
 				}
-				return nil, opErr
+				return nil, txLastOpTimeout(op, opErr)
 			}
 		}
 
@@ -267,9 +287,9 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 				recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
 			}
 			if errors.Is(err, ErrOutOfEnergy) {
-				return nil, in.outOfEnergyError()
+				err = in.outOfEnergyError()
 			}
-			return nil, err
+			return nil, txLastOpTimeout(op, err)
 		}
 
 		// Terminal opcodes
@@ -289,6 +309,9 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 		(*pc)++
 	}
 
+	if checkDeadline && in.tvmConfig.EnergyAdjustment && in.tvm.Depth == 1 && time.Now().After(deadline) {
+		return nil, cpuTimeoutError("CPU timeout for '" + opNameForError(in.currentOp) + "(TX_LAST_OP)' operation executing")
+	}
 	if dynamicEnergy {
 		recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
 	}

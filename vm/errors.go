@@ -3,6 +3,8 @@ package vm
 import (
 	"errors"
 	"fmt"
+
+	"github.com/tronprotocol/go-tron/core/zksnark"
 )
 
 type cpuTimeoutError string
@@ -105,7 +107,7 @@ var (
 var ErrValidateForSmartContract = errors.New("validateForSmartContract failure")
 
 type invalidJumpError struct {
-	pc uint64
+	pc int64
 }
 
 type invalidOpCodeError struct {
@@ -249,7 +251,7 @@ func newOutOfMemoryError(op OpCode) error {
 	return outOfMemoryError{op: op}
 }
 
-func newInvalidJumpError(pc uint64) error {
+func newInvalidJumpError(pc int64) error {
 	return invalidJumpError{pc: pc}
 }
 
@@ -265,8 +267,20 @@ func newStackOverflowError() error {
 	return stackOverflowError{}
 }
 
+// IsShieldedBackendUnavailableError reports whether err indicates that this
+// node lacks the Sapling librustzcash backend or its parameter files, so a
+// shielded precompile invocation must fail closed rather than returning a false
+// "invalid proof" payload.
+func IsShieldedBackendUnavailableError(err error) bool {
+	return errors.Is(err, zksnark.ErrProofVerificationUnavailable) ||
+		errors.Is(err, zksnark.ErrProofParamsUnavailable) ||
+		errors.Is(err, zksnark.ErrPedersenUnimplemented)
+}
+
 func isFatalVMError(err error) bool {
-	return errors.Is(err, ErrAlreadyTimeOut) || errors.Is(err, ErrJVMStackOverflow)
+	return errors.Is(err, ErrAlreadyTimeOut) ||
+		errors.Is(err, ErrJVMStackOverflow) ||
+		IsShieldedBackendUnavailableError(err)
 }
 
 // shouldPropagateCreateError identifies exceptions raised by java's CREATE

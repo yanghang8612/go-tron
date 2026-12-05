@@ -764,6 +764,11 @@ func (tvm *TVM) Create(caller tcommon.Address, code []byte, energy uint64, value
 	if tvm.Depth > maxCallDepth {
 		return nil, tcommon.Address{}, energy, ErrDepthExceeded
 	}
+	// Match java-tron Program.createContractImpl: check senderBalance < endowment
+	// BEFORE increaseNonce() so an unfunded CREATE does not shift subsequent addresses.
+	if value > 0 && tvm.StateDB.GetBalance(caller) < value {
+		return nil, tcommon.Address{}, energy, ErrInsufficientBalance
+	}
 
 	contractAddr := tvm.createAddress(tvm.Nonce)
 	tvm.Nonce++
@@ -774,6 +779,9 @@ func (tvm *TVM) Create(caller tcommon.Address, code []byte, energy uint64, value
 func (tvm *TVM) createWithVersion(caller tcommon.Address, code []byte, energy uint64, value int64, version int32) ([]byte, tcommon.Address, uint64, error) {
 	if tvm.Depth > maxCallDepth {
 		return nil, tcommon.Address{}, energy, ErrDepthExceeded
+	}
+	if value > 0 && tvm.StateDB.GetBalance(caller) < value {
+		return nil, tcommon.Address{}, energy, ErrInsufficientBalance
 	}
 
 	contractAddr := tvm.createAddress(tvm.Nonce)
@@ -819,6 +827,9 @@ func (tvm *TVM) Create2(caller tcommon.Address, code []byte, energy uint64, valu
 	if (tvm.cfg.Compatibility || tvm.cfg.Osaka) && tvm.Depth > maxCallDepth {
 		return nil, tcommon.Address{}, energy, ErrDepthExceeded
 	}
+	if value > 0 && tvm.StateDB.GetBalance(caller) < value {
+		return nil, tcommon.Address{}, energy, ErrInsufficientBalance
+	}
 
 	contractAddr := create2Address(caller, code, salt)
 
@@ -829,6 +840,9 @@ func (tvm *TVM) Create2(caller tcommon.Address, code []byte, energy uint64, valu
 func (tvm *TVM) create2WithVersion(caller, addressSeed tcommon.Address, code []byte, energy uint64, value int64, salt [32]byte, version int32) ([]byte, tcommon.Address, uint64, error) {
 	if (tvm.cfg.Compatibility || tvm.cfg.Osaka) && tvm.Depth > maxCallDepth {
 		return nil, tcommon.Address{}, energy, ErrDepthExceeded
+	}
+	if value > 0 && tvm.StateDB.GetBalance(caller) < value {
+		return nil, tcommon.Address{}, energy, ErrInsufficientBalance
 	}
 
 	contractAddr := create2Address(addressSeed, code, salt)

@@ -13,7 +13,27 @@ import (
 	"github.com/ethereum/go-ethereum/crypto/bn256"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/crypto"
 )
+
+var precompileSecp256k1N = ethcrypto.S256().Params().N
+
+// validJavaECDSAComponents mirrors java-tron ECKey.ECDSASignature.validateComponents
+// for r and s: both must satisfy 1 <= x < secp256k1.N.
+func validJavaECDSAComponents(rBytes, sBytes []byte) bool {
+	if len(rBytes) != 32 || len(sBytes) != 32 {
+		return false
+	}
+	r := new(big.Int).SetBytes(rBytes)
+	if r.Sign() <= 0 || r.Cmp(precompileSecp256k1N) >= 0 {
+		return false
+	}
+	s := new(big.Int).SetBytes(sBytes)
+	if s.Sign() <= 0 || s.Cmp(precompileSecp256k1N) >= 0 {
+		return false
+	}
+	return true
+}
 
 // ── 0x01 ECRecover ────────────────────────────────────────────────────────────
 
@@ -38,35 +58,30 @@ func (c *ecRecover) Run(_ *TVM, _ tcommon.Address, input []byte, energy uint64) 
 			return nil, cost, nil
 		}
 	}
-	// java ECKey.validateComponents: v must be exactly 27 or 28 (gtron previously
-	// also accepted the raw recovery ids 0/1). r,s ∈ [1,N) is enforced identically
-	// by ethcrypto.Ecrecover (libsecp256k1 rejects r/s == 0 or >= N), so no
-	// explicit range check is needed to match validateComponents.
+	// java ECKey.validateComponents: v must be exactly 27 or 28 and r,s in [1,N).
 	v := in[63]
-	if v != 27 && v != 28 {
+	if (v != 27 && v != 28) || !validJavaECDSAComponents(r, s) {
 		return nil, cost, nil
 	}
 
-	// Build 65-byte [r | s | v] signature (go-ethereum convention, v in {0,1})
+	// Build 65-byte [r | s | v] signature (v normalized to {0,1}) and recover
+	// through SigToAddressJavaCompat so point-at-infinity Q produces
+	// 0x41 || keccak("")[12:] identically to java-tron PrecompiledContracts.java:620.
 	sig := make([]byte, 65)
 	copy(sig[0:32], r)
 	copy(sig[32:64], s)
 	sig[64] = v - 27
 
-	pubBytes, err := ethcrypto.Ecrecover(hash, sig)
-	if err != nil || len(pubBytes) != 65 {
-		// java returns EMPTY_BYTE_ARRAY on any failure; gtron previously returned
-		// 32 zero bytes (diverging from both java and go-ethereum) — RETURNDATASIZE
-		// and the CALL output buffer differed. Return empty to match java.
+	addr, err := crypto.SigToAddressJavaCompat(hash, sig)
+	if err != nil {
 		return nil, cost, nil
 	}
 
-	// Keccak256 of the uncompressed public key (skip the 0x04 prefix byte)
-	pubHash := ethcrypto.Keccak256(pubBytes[1:])
-
-	// Ethereum address = last 20 bytes, left-padded to 32
+	// java-tron returns new DataWord(SignUtils.signatureToAddress(...)), which
+	// right-aligns the full 21-byte TRON address (0x41 || 20 bytes) into 32 bytes
+	// so byte 11 is 0x41.
 	result := make([]byte, 32)
-	copy(result[12:], pubHash[12:])
+	copy(result[11:], addr[:])
 	return result, cost, nil
 }
 

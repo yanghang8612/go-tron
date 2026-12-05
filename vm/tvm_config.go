@@ -73,6 +73,10 @@ type TVMConfig struct {
 	// Deadline is shared by all frames of one node-local execution. The zero
 	// time disables wall-clock checks for signed replay and debug tracing.
 	Deadline time.Time
+	// IsConstantCall mirrors java-tron ProgramInvoke.isStaticCall / constant
+	// execution (used by 0x09 BatchValidateSign to run inline without the
+	// worker-pool timeout branch).
+	IsConstantCall bool
 
 	// Tracer, when non-nil, receives the EIP-3155 hook stream during execution
 	// (per-opcode CaptureState plus frame CaptureStart/Enter/Exit/End). It is

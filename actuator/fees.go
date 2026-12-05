@@ -115,6 +115,9 @@ func ConsumeMemoFee(ctx *Context) (int64, error) {
 	if fee <= 0 {
 		return 0, nil
 	}
+	// Match java-tron Manager.consumeMemoFee (line 1020): trace.getReceipt().setMemoFee(fee)
+	// runs unconditionally when memo data is non-empty and fee > 0, even for
+	// fully-shielded transactions that have no transparent owner account to debit.
 	var charged int64
 	for _, c := range rawData.Contract {
 		var decoded proto.Message
@@ -129,6 +132,9 @@ func ConsumeMemoFee(ctx *Context) (int64, error) {
 			return charged, fmt.Errorf("memo fee for %s: %w", owner.Hex(), err)
 		}
 		charged += fee
+	}
+	if charged == 0 {
+		return fee, nil
 	}
 	return charged, nil
 }

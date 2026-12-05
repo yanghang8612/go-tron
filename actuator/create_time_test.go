@@ -110,7 +110,7 @@ func TestShieldedTransferExecute_StampsCreateTimeFromDynProps(t *testing.T) {
 	}
 	ctx := setupShieldedCtx(t, c)
 	ctx.DynProps.SetLatestBlockHeaderTimestamp(m115b_blockTS)
-	ctx.DynProps.AdjustTotalShieldedPoolValue(1_000_000)
+	ctx.DynProps.AdjustTotalShieldedPoolValue(2_000_000)
 
 	if _, err := (&ShieldedTransferActuator{}).Execute(ctx); err != nil {
 		t.Fatalf("execute failed: %v", err)

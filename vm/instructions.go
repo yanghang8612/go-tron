@@ -421,6 +421,15 @@ func opReturnDataCopy(pc *uint64, interpreter *Interpreter, contract *Contract, 
 	if err != nil {
 		return nil, err
 	}
+	// java-tron VM.play charges EnergyCost.getReturnDataCopyCost (memDelta +
+	// copy energy) BEFORE OperationActions.RETURNDATACOPY checks returnData
+	// bounds. Charging first ensures insufficient energy with an out-of-bounds
+	// slice reports OUT_OF_ENERGY rather than UNKNOWN.
+	words := toWordSize(size)
+	cost := EnergyCopy*words + memCost
+	if !interpreter.useEnergy(contract, cost) {
+		return nil, ErrOutOfEnergy
+	}
 	if !dataOffset.IsUint64() {
 		return nil, ErrReturnDataOutOfBounds
 	}
@@ -430,13 +439,6 @@ func opReturnDataCopy(pc *uint64, interpreter *Interpreter, contract *Contract, 
 		return nil, ErrReturnDataOutOfBounds
 	}
 	end := dataStart + size
-	words := toWordSize(size)
-	// java-tron `EnergyCost.getReturnDataCopyCost` charges only memDelta +
-	// copy energy — no per-op base tier. Mirror that exactly.
-	cost := EnergyCopy*words + memCost
-	if !interpreter.useEnergy(contract, cost) {
-		return nil, ErrOutOfEnergy
-	}
 	resizeMemory(memory, off, size)
 	memory.set(off, size, interpreter.returnData[dataStart:end])
 	return nil, nil
@@ -776,11 +778,26 @@ func opSstore(pc *uint64, interpreter *Interpreter, contract *Contract, memory *
 	return nil, interpreter.tvm.writeStorage(contract.Address, k, v)
 }
 
+func invalidJumpPCForError(pos *uint256.Int) int64 {
+	// Mirror java-tron Program.verifyJumpDest (Program.java:1663-1669):
+	// targets wider than 4 bytes report -1; 32-bit targets report signed int32.
+	if pos.BitLen() > 32 {
+		return -1
+	}
+	return int64(int32(pos.Uint64()))
+}
+
 func opJump(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Memory, stack *Stack) ([]byte, error) {
 	pos := stack.pop()
+	// Match java-tron Program.verifyJumpDest: nextPC.bytesOccupied() > 4 or
+	// negative 32-bit int always throws BAD_JUMP_DESTINATION instead of
+	// truncating 256-bit targets to uint64.
+	if !pos.IsUint64() || pos.Uint64() > math.MaxInt32 {
+		return nil, newInvalidJumpError(invalidJumpPCForError(&pos))
+	}
 	dest := pos.Uint64()
 	if !contract.IsValidJumpdest(dest) {
-		return nil, newInvalidJumpError(dest)
+		return nil, newInvalidJumpError(int64(int32(dest)))
 	}
 	*pc = dest - 1
 	return nil, nil
@@ -789,9 +806,12 @@ func opJump(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Me
 func opJumpi(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Memory, stack *Stack) ([]byte, error) {
 	pos, cond := stack.pop(), stack.pop()
 	if !cond.IsZero() {
+		if !pos.IsUint64() || pos.Uint64() > math.MaxInt32 {
+			return nil, newInvalidJumpError(invalidJumpPCForError(&pos))
+		}
 		dest := pos.Uint64()
 		if !contract.IsValidJumpdest(dest) {
-			return nil, newInvalidJumpError(dest)
+			return nil, newInvalidJumpError(int64(int32(dest)))
 		}
 		*pc = dest - 1
 	}

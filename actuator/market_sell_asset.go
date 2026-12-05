@@ -104,6 +104,19 @@ func (a *MarketSellAssetActuator) Execute(ctx *Context) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Capture pre-tx taker balances before fee/escrow deduction so self-trades
+	// (maker == taker) can enforce java-tron's addExact overflow check on the
+	// maker's accountStore.get(maker) snapshot while reproducing java's final
+	// accountStore.put(taker, accountCapsule) overwrite semantics.
+	preSellBal, err := tokenBalanceOf(ctx, ownerAddr, c.SellTokenId)
+	if err != nil {
+		return nil, err
+	}
+	preBuyBal, err := tokenBalanceOf(ctx, ownerAddr, c.BuyTokenId)
+	if err != nil {
+		return nil, err
+	}
+
 	fee := ctx.DynProps.MarketSellFee()
 	if err := burnFee(ctx, ownerAddr, fee); err != nil {
 		return nil, err
@@ -114,9 +127,10 @@ func (a *MarketSellAssetActuator) Execute(ctx *Context) (*Result, error) {
 		return nil, err
 	}
 
-	// Step 2: Generate order ID
-	mao := ctx.State.ReadMarketAccountOrder(c.OwnerAddress)
-	orderID := generateOrderID(c.OwnerAddress, c.SellTokenId, c.BuyTokenId, mao.TotalCount)
+	// Step 2: Generate order ID from current TotalCount (do not hold a stale
+	// mao across matchOrder because self-trade maker removals mutate mao).
+	initMAO := ctx.State.ReadMarketAccountOrder(c.OwnerAddress)
+	orderID := generateOrderID(c.OwnerAddress, c.SellTokenId, c.BuyTokenId, initMAO.TotalCount)
 
 	// Step 3: Create MarketOrder proto
 	order := &corepb.MarketOrder{
@@ -133,7 +147,7 @@ func (a *MarketSellAssetActuator) Execute(ctx *Context) (*Result, error) {
 	}
 
 	// Step 4: Run matching engine
-	totalBuyReceived, orderDetails, err := matchOrder(ctx, order)
+	totalBuyReceived, orderDetails, err := matchOrder(ctx, order, ownerAddr, preSellBal, preBuyBal)
 	if err != nil {
 		return nil, err
 	}
@@ -160,7 +174,9 @@ func (a *MarketSellAssetActuator) Execute(ctx *Context) (*Result, error) {
 		return nil, err
 	}
 
-	// Step 8: Update MarketAccountOrder
+	// Step 8: Reload MarketAccountOrder after matchOrder so any self-trade
+	// maker deactivations are preserved rather than overwritten by a stale copy.
+	mao := ctx.State.ReadMarketAccountOrder(c.OwnerAddress)
 	mao.TotalCount++
 	if order.State == corepb.MarketOrder_ACTIVE {
 		mao.Orders = append(mao.Orders, orderID)
@@ -192,15 +208,18 @@ func validMarketTokenID(tokenID []byte) bool {
 	if bytes.Equal(tokenID, []byte("_")) {
 		return true
 	}
-	if len(tokenID) == 0 {
-		return false
+	return len(tokenID) <= 19 && isNumericBytes(tokenID)
+}
+
+func tokenBalanceOf(ctx *Context, ownerAddr tcommon.Address, tokenID []byte) (int64, error) {
+	if bytes.Equal(tokenID, []byte("_")) {
+		return ctx.State.GetBalance(ownerAddr), nil
 	}
-	for _, c := range tokenID {
-		if c < '0' || c > '9' {
-			return false
-		}
+	tid, err := resolveAssetNameOrID(ctx, tokenID)
+	if err != nil {
+		return 0, errors.New("invalid TRC10 token ID")
 	}
-	return true
+	return ctx.State.GetTRC10BalanceFinal(ownerAddr, tokenID, tid, ctx.DynProps.AllowSameTokenName()), nil
 }
 
 // checkTokenBalance verifies the owner has at least `amount` of the given tokenID.
@@ -263,7 +282,7 @@ func deductToken(ctx *Context, addr tcommon.Address, tokenID []byte, amount int6
 // matchOrder runs the matching engine for the incoming order.
 // It returns the total amount of buy tokens received by the incoming order owner
 // and the java-tron-compatible MarketOrderDetail receipt entries.
-func matchOrder(ctx *Context, incoming *corepb.MarketOrder) (int64, []*corepb.MarketOrderDetail, error) {
+func matchOrder(ctx *Context, incoming *corepb.MarketOrder, takerAddr tcommon.Address, preTakerSellBal, preTakerBuyBal int64) (int64, []*corepb.MarketOrderDetail, error) {
 	// Get opposite price list: what's selling what we want to buy, for what we're selling
 	// Opposite: sellTokenId = incoming.BuyTokenId, buyTokenId = incoming.SellTokenId
 	oppPL := ctx.State.ReadMarketPriceList(incoming.BuyTokenId, incoming.SellTokenId)
@@ -321,6 +340,15 @@ func matchOrder(ctx *Context, incoming *corepb.MarketOrder) (int64, []*corepb.Ma
 	})
 
 	var totalBuyReceived int64
+	// Track java-tron's in-memory taker buy-balance (for per-match addExact) and
+	// the DB-side self-trade maker balance (which java reads before final taker
+	// accountStore.put overwrites it).
+	takerCurBuyBal, err := tokenBalanceOf(ctx, takerAddr, incoming.BuyTokenId)
+	if err != nil {
+		return 0, nil, err
+	}
+	selfMakerSellBal := preTakerSellBal
+	selfMakerBuyBal := preTakerBuyBal
 	var details []*corepb.MarketOrderDetail
 	// Track which prices were exhausted so we can remove them from the price list
 	exhaustedPrices := make(map[[16]byte]bool)
@@ -394,7 +422,19 @@ func matchOrder(ctx *Context, incoming *corepb.MarketOrder) (int64, []*corepb.Ma
 				fillSell = new(big.Int).Mul(big.NewInt(fillBuy), pBuy).Div(
 					new(big.Int).Mul(big.NewInt(fillBuy), pBuy), pSell).Int64()
 				if fillSell == 0 {
-					if err := returnOrderSellRemain(ctx, existing); err != nil {
+					existingOwner := tcommon.BytesToAddress(existing.OwnerAddress)
+					if existingOwner == takerAddr {
+						remain := existing.SellTokenQuantityRemain
+						if remain > 0 {
+							nextBal, ok := checkedAddInt64(selfMakerBuyBal, remain)
+							if !ok {
+								return 0, nil, errors.New("market maker return overflows int64")
+							}
+							selfMakerBuyBal = nextBal
+							existing.SellTokenQuantityReturn = remain
+						}
+						existing.SellTokenQuantityRemain = 0
+					} else if err := returnOrderSellRemain(ctx, existing); err != nil {
 						return 0, nil, err
 					}
 					existing.State = corepb.MarketOrder_INACTIVE
@@ -409,16 +449,38 @@ func matchOrder(ctx *Context, incoming *corepb.MarketOrder) (int64, []*corepb.Ma
 				}
 			}
 
-			// Transfer fillSell (our sell token) to the existing order's owner
+			// Match java-tron MarketSellAssetActuator.java:502-503 & 147:
+			// 1) Taker buy credit is checked via addExact on each match.
+			// 2) Maker sell credit is checked via addExact; when maker == taker,
+			//    java writes the maker credit to accountStore against pre-tx state,
+			//    then overwrites accountStore at the end of execute() with the
+			//    in-memory taker accountCapsule — discarding the self-trade maker credit.
+			nextTakerBuyBal, ok := checkedAddInt64(takerCurBuyBal, fillBuy)
+			if !ok {
+				return 0, nil, errors.New("market taker buy balance overflows int64")
+			}
+			takerCurBuyBal = nextTakerBuyBal
+
+			nextTotalBuy, ok := checkedAddInt64(totalBuyReceived, fillBuy)
+			if !ok {
+				return 0, nil, errors.New("market total buy received overflows int64")
+			}
+
 			existingOwner := tcommon.BytesToAddress(existing.OwnerAddress)
-			if err := transferToken(ctx, existingOwner, incoming.SellTokenId, fillSell); err != nil {
+			if existingOwner == takerAddr {
+				nextMakerSellBal, ok := checkedAddInt64(selfMakerSellBal, fillSell)
+				if !ok {
+					return 0, nil, errors.New("market maker sell balance overflows int64")
+				}
+				selfMakerSellBal = nextMakerSellBal
+			} else if err := transferToken(ctx, existingOwner, incoming.SellTokenId, fillSell); err != nil {
 				return 0, nil, err
 			}
 
 			// Update existing order's remaining
 			existing.SellTokenQuantityRemain -= fillBuy
 			incoming.SellTokenQuantityRemain -= fillSell
-			totalBuyReceived += fillBuy
+			totalBuyReceived = nextTotalBuy
 			details = append(details, &corepb.MarketOrderDetail{
 				MakerOrderId:     existing.OrderId,
 				TakerOrderId:     incoming.OrderId,

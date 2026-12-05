@@ -2,14 +2,16 @@ package vm
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"math"
 	"math/big"
+	"time"
 
-	ethcrypto "github.com/ethereum/go-ethereum/crypto"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/core/zksnark"
+	"github.com/tronprotocol/go-tron/crypto"
 	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 )
@@ -23,33 +25,35 @@ const (
 
 // ── Signature helpers ─────────────────────────────────────────────────────────
 
-// recoverTronAddr recovers the TRON address from a 65-byte secp256k1 signature.
-// sig must be [r(32) | s(32) | v(1)] where v is 0/1 (or 27/28).
-// Returns the zero address on failure.
-func recoverTronAddr(sig, hash []byte) tcommon.Address {
-	if len(sig) < 65 {
-		return tcommon.Address{}
+// recoverTronAddr recovers the TRON address from a 65-byte secp256k1 signature,
+// matching java-tron PrecompiledContracts.recoverAddrBySign:
+//   - Rsv.fromSignature normalizes v < 27 by adding 27;
+//   - ECKey.validateComponents requires v in {27, 28} and r,s in [1, N);
+//   - SignUtils.signatureToAddress recovers via SigToAddressJavaCompat (so a
+//     point-at-infinity Q recovers 0x41 || keccak("")[12:]).
+//
+// Returns (addr, false) on any failure so callers never match a zero address
+// word against a failed recovery.
+func recoverTronAddr(sig, hash []byte) (tcommon.Address, bool) {
+	if len(sig) < 65 || len(hash) != 32 {
+		return tcommon.Address{}, false
 	}
-	s := make([]byte, 65)
-	copy(s, sig[:65])
-	v := s[64]
-	if v >= 27 {
-		v -= 27
+	v := sig[64]
+	if v < 27 {
+		v += 27
 	}
-	if v > 1 {
-		return tcommon.Address{}
+	if (v != 27 && v != 28) || !validJavaECDSAComponents(sig[0:32], sig[32:64]) {
+		return tcommon.Address{}, false
 	}
-	s[64] = v
+	var s [65]byte
+	copy(s[:64], sig[:64])
+	s[64] = v - 27
 
-	pubBytes, err := ethcrypto.Ecrecover(hash, s)
-	if err != nil || len(pubBytes) != 65 {
-		return tcommon.Address{}
+	addr, err := crypto.SigToAddressJavaCompat(hash, s[:])
+	if err != nil {
+		return tcommon.Address{}, false
 	}
-	pubHash := ethcrypto.Keccak256(pubBytes[1:])
-	var addr tcommon.Address
-	addr[0] = 0x41
-	copy(addr[1:], pubHash[12:]) // last 20 bytes of keccak
-	return addr
+	return addr, true
 }
 
 // ── ABI decoding helpers ──────────────────────────────────────────────────────
@@ -259,21 +263,28 @@ func (c *batchValidateSign) RunWithStatus(tvm *TVM, _ tcommon.Address, input []b
 	if energy < cost {
 		return nil, energy, false, ErrOutOfEnergy
 	}
-	ret, success := c.executeWithStatus(tvm, input)
+	ret, success, err := c.executeWithStatus(tvm, input)
+	if err != nil {
+		return nil, cost, false, err
+	}
 	return ret, cost, success, nil
 }
 
 func (c *batchValidateSign) execute(tvm *TVM, input []byte) []byte {
-	ret, _ := c.executeWithStatus(tvm, input)
+	ret, _, _ := c.executeWithStatus(tvm, input)
 	return ret
 }
 
-func (c *batchValidateSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, bool) {
-	if len(input) < 96 {
-		return make([]byte, 32), true
-	}
+func (c *batchValidateSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, bool, error) {
+	// Match java-tron PrecompiledContracts.BatchValidateSign.doExecute: under
+	// Osaka, ABI encoding validation runs BEFORE word-length checks so short
+	// malformed inputs fail the sub-call (burning forwarded energy) rather than
+	// returning (32 zero bytes, true).
 	if tvm != nil && tvm.cfg.Osaka && !validAbiEncoding(input, 5, 6) {
-		return nil, false
+		return nil, false, nil
+	}
+	if len(input) < 96 {
+		return make([]byte, 32), true, nil
 	}
 
 	// word[0]: hash
@@ -300,19 +311,19 @@ func (c *batchValidateSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 		sigArraySize, ok1 := wordIntValueSafe(input, sigSizeIdx)
 		addrArraySize, ok2 := wordIntValueSafe(input, addrSizeIdx)
 		if !ok1 || !ok2 {
-			return make([]byte, 32), true // java outer catch(Throwable)
+			return make([]byte, 32), true, nil // java outer catch(Throwable)
 		}
 		if sigArraySize > maxBatchSignSize || addrArraySize > maxBatchSignSize {
-			return make([]byte, 32), true // DATA_FALSE
+			return make([]byte, 32), true, nil // DATA_FALSE
 		}
 		var oob bool
 		sigs, oob = extractSigArrayWordIndex(input, sigSizeIdx)
 		if oob {
-			return make([]byte, 32), true
+			return make([]byte, 32), true, nil
 		}
 		addrs, oob = extractBytes32ArrayWordIndex(input, addrSizeIdx)
 		if oob {
-			return make([]byte, 32), true
+			return make([]byte, 32), true, nil
 		}
 	} else {
 		sigs = parseBytesArray(input, sigsOffset)
@@ -320,12 +331,22 @@ func (c *batchValidateSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 	}
 
 	if len(sigs) == 0 || len(sigs) > maxBatchSignSize || len(sigs) != len(addrs) {
-		return make([]byte, 32), true
+		return make([]byte, 32), true, nil
 	}
 
 	result := make([]byte, 32)
+	// Match java-tron PrecompiledContracts.BatchValidateSign: constant calls
+	// run inline with no latch timeout, and on non-constant calls the outer
+	// `catch (Throwable)` converts a worker timeout into Pair.of(true, new byte[32]).
+	checkDeadline := tvm != nil && !tvm.cfg.IsConstantCall && !tvm.cfg.Deadline.IsZero()
 	for i, sig := range sigs {
-		recovered := recoverTronAddr(sig, hash)
+		if checkDeadline && time.Now().After(tvm.cfg.Deadline) {
+			return make([]byte, 32), true, nil
+		}
+		recovered, ok := recoverTronAddr(sig, hash)
+		if !ok {
+			continue
+		}
 		// java DataWord.equalAddressByteArray compares the last 20 bytes of the
 		// 32-byte address word against the recovered address. addrs[i] is a raw
 		// 32-byte word; recovered is a 21-byte TRON address (0x41 || 20).
@@ -333,7 +354,10 @@ func (c *batchValidateSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 			result[i] = 1
 		}
 	}
-	return result, true
+	if checkDeadline && time.Now().After(tvm.cfg.Deadline) {
+		return make([]byte, 32), true, nil
+	}
+	return result, true, nil
 }
 
 // addrWordsToBytes maps decoded TRON addresses back to the raw 32-byte ABI words
@@ -411,11 +435,14 @@ func (c *validateMultiSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 	// DATA_FALSE+success here — a latent fork. Surface the uncaught-exception
 	// sentinel instead. The restriction-ON sigsOffset word index and the in-loop
 	// element-offset word accesses are now ported faithfully below (D-2).
-	if len(input) < 128 {
-		return nil, false, ErrPrecompileUnknown
-	}
+	// Match java-tron PrecompiledContracts.ValidateMultiSign.execute: under
+	// Osaka, ABI encoding check runs BEFORE reading words[0..3] so short inputs
+	// return Pair.of(false, EMPTY) instead of throwing ArrayIndexOutOfBounds.
 	if tvm != nil && tvm.cfg.Osaka && !validAbiEncoding(input, 5, 5) {
 		return nil, false, nil
+	}
+	if len(input) < 128 {
+		return nil, false, ErrPrecompileUnknown
 	}
 
 	// word[0]: owner address
@@ -502,8 +529,8 @@ func (c *validateMultiSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 	seenAddr := make(map[tcommon.Address]bool)
 	seenSig := make(map[string]bool)
 	for _, sig := range sigs {
-		recovered := recoverTronAddr(sig, hash[:])
-		if recovered == (tcommon.Address{}) {
+		recovered, ok := recoverTronAddr(sig, hash[:])
+		if !ok {
 			return falseResult, true, nil
 		}
 		merged := append(recovered.Bytes(), sig...)
@@ -570,8 +597,9 @@ func permissionWeight(perm *corepb.Permission, addr tcommon.Address) int64 {
 // ── 0x01000001–0x01000004 Shielded token precompiles ─────────────────────────
 
 const (
-	shieldedTreeWidth                = uint64(1) << 32
-	shieldedTRC20NileActivationBlock = 6_360_101
+	shieldedTreeWidth                        = uint64(1) << 32
+	shieldedTRC20NileActivationBlock         = 6_360_101
+	shieldedTRC20NileValueBalanceCutoverBlock = 7_000_000
 )
 
 type verifyMintProof struct{}
@@ -600,11 +628,18 @@ func (c *verifyMintProof) Run(tvm *TVM, _ tcommon.Address, input []byte, energy 
 		return shieldedFailurePayload(), cost, nil
 	}
 	if err := zksnark.VerifyShieldedTRC20Mint(cm, cv, epk, proof, bindingSig, signHash, value); err != nil && !trustedShieldedTRC20Replay(tvm) {
+		if IsShieldedBackendUnavailableError(err) {
+			return nil, cost, err
+		}
 		return shieldedFailurePayload(), cost, nil
 	}
 	var leaf zksnark.PedersenHash
 	copy(leaf[:], cm)
-	return shieldedInsertLeaves(frontier, leafCount, []zksnark.PedersenHash{leaf}), cost, nil
+	out, err := shieldedInsertLeaves(frontier, leafCount, []zksnark.PedersenHash{leaf})
+	if err != nil {
+		return nil, cost, err
+	}
+	return out, cost, nil
 }
 
 type verifyTransferProof struct{}
@@ -614,7 +649,7 @@ func (c *verifyTransferProof) Run(tvm *TVM, _ tcommon.Address, input []byte, ene
 	if energy < cost {
 		return nil, energy, ErrOutOfEnergy
 	}
-	frontierOffset, leafCountOffset, hasValueBalance, validLen := shieldedTransferLayout(len(input))
+	frontierOffset, leafCountOffset, hasValueBalance, validLen := shieldedTransferLayoutForTVM(tvm, len(input))
 	if !validLen {
 		return shieldedFailurePayload(), cost, nil
 	}
@@ -720,9 +755,16 @@ func (c *verifyTransferProof) Run(tvm *TVM, _ tcommon.Address, input []byte, ene
 	}
 
 	if err := zksnark.VerifyShieldedTRC20Transfer(spends, receives, bindingSig, signHash, value); err != nil && !trustedShieldedTRC20Replay(tvm) {
+		if IsShieldedBackendUnavailableError(err) {
+			return nil, cost, err
+		}
 		return shieldedFailurePayload(), cost, nil
 	}
-	return shieldedInsertLeaves(frontier, leafCount, leaves), cost, nil
+	out, err := shieldedInsertLeaves(frontier, leafCount, leaves)
+	if err != nil {
+		return nil, cost, err
+	}
+	return out, cost, nil
 }
 
 type verifyBurnProof struct{}
@@ -747,6 +789,9 @@ func (c *verifyBurnProof) Run(tvm *TVM, _ tcommon.Address, input []byte, energy 
 	bindingSig := input[416:480]
 	signHash := input[480:512]
 	if err := zksnark.VerifyShieldedTRC20Burn(spend, bindingSig, signHash, value); err != nil && !trustedShieldedTRC20Replay(tvm) {
+		if IsShieldedBackendUnavailableError(err) {
+			return nil, cost, err
+		}
 		return shieldedFailurePayload(), cost, nil
 	}
 	return shieldedSuccessPayload(), cost, nil
@@ -776,6 +821,9 @@ func (c *shieldedMerkleHash) RunWithStatus(_ *TVM, _ tcommon.Address, input []by
 	copy(right[:], input[64:96])
 	hash, err := zksnark.Combine(level, left, right)
 	if err != nil {
+		if IsShieldedBackendUnavailableError(err) {
+			return nil, cost, false, err
+		}
 		return nil, cost, false, nil
 	}
 	out := make([]byte, 32)
@@ -818,11 +866,29 @@ func shieldedSuccessPayload() []byte {
 // 224, leafCount at 1280). The two size sets are disjoint, so the length
 // selects the layout — replaying Nile/mainnet history requires accepting both
 // (e.g. Nile block 6,498,505 predates the change and emits the legacy layout).
+// shieldedTransferLayoutForTVM gates the pre-d2ab1c7304 legacy layout
+// ({2048, 2336, 2432, 2720}, no valueBalance word) strictly to historical Nile
+// blocks prior to the June 2020 cutover. Mainnet and current Nile accept ONLY
+// the canonical {2080, 2368, 2464, 2752} sizes matching java-tron v4.8.2.4.
+func shieldedTransferLayoutForTVM(tvm *TVM, inputLen int) (frontierOffset, leafCountOffset int, hasValueBalance, ok bool) {
+	allowLegacy := tvm != nil &&
+		tvm.GenesisHash == params.NileGenesisHash &&
+		tvm.BlockNumber < shieldedTRC20NileValueBalanceCutoverBlock
+	return shieldedTransferLayoutWithLegacy(inputLen, allowLegacy)
+}
+
 func shieldedTransferLayout(inputLen int) (frontierOffset, leafCountOffset int, hasValueBalance, ok bool) {
+	return shieldedTransferLayoutWithLegacy(inputLen, true)
+}
+
+func shieldedTransferLayoutWithLegacy(inputLen int, allowLegacy bool) (frontierOffset, leafCountOffset int, hasValueBalance, ok bool) {
 	switch inputLen {
 	case 2080, 2368, 2464, 2752:
 		return 224, 1280, true, true
 	case 2048, 2336, 2432, 2720:
+		if !allowLegacy {
+			return 0, 0, false, false
+		}
 		return 192, 1248, false, true
 	default:
 		return 0, 0, false, false
@@ -834,7 +900,8 @@ func trustedShieldedTRC20Replay(tvm *TVM) bool {
 		tvm.TrustTransactionRet &&
 		tvm.ExpectedContractRet == corepb.Transaction_Result_SUCCESS &&
 		tvm.GenesisHash == params.NileGenesisHash &&
-		tvm.BlockNumber >= shieldedTRC20NileActivationBlock
+		tvm.BlockNumber >= shieldedTRC20NileActivationBlock &&
+		tvm.BlockNumber < shieldedTRC20NileValueBalanceCutoverBlock
 }
 
 func shieldedParseOffset(input []byte, offset int) (int, bool) {
@@ -853,15 +920,24 @@ func shieldedParseCount(input []byte, offset int) (int, bool) {
 	return value, true
 }
 
+// shieldedParseIntWord mirrors java-tron DataWord.intValueSafe(): any non-zero
+// high 28 bytes or bit 31 set saturates to math.MaxInt32 instead of truncating
+// to the low 64 bits.
 func shieldedParseIntWord(input []byte, offset int) (int, bool) {
-	if _, ok := shieldedSlice(input, offset, 32); !ok {
+	word, ok := shieldedSlice(input, offset, 32)
+	if !ok {
 		return 0, false
 	}
-	value := parseUint64FromWord(input, offset)
-	if value > uint64(int(^uint(0)>>1)) {
-		return 0, false
+	for i := 0; i < 28; i++ {
+		if word[i] != 0 {
+			return math.MaxInt32, true
+		}
 	}
-	return int(value), true
+	v := binary.BigEndian.Uint32(word[28:32])
+	if v > math.MaxInt32 {
+		return math.MaxInt32, true
+	}
+	return int(v), true
 }
 
 func shieldedSlice(input []byte, offset, size int) ([]byte, bool) {
@@ -900,13 +976,16 @@ func shieldedFrontierSlot(leafIndex uint64) int {
 	}
 }
 
-func shieldedInsertLeaves(frontier [33]zksnark.PedersenHash, leafCount uint64, leaves []zksnark.PedersenHash) []byte {
+func shieldedInsertLeaves(frontier [33]zksnark.PedersenHash, leafCount uint64, leaves []zksnark.PedersenHash) ([]byte, error) {
 	if len(leaves) == 0 {
-		return shieldedFailurePayload()
+		return shieldedFailurePayload(), nil
 	}
 	empties, err := zksnark.EmptyRoots()
 	if err != nil {
-		return shieldedFailurePayload()
+		if IsShieldedBackendUnavailableError(err) {
+			return nil, err
+		}
+		return shieldedFailurePayload(), nil
 	}
 
 	slots := make([]int, len(leaves))
@@ -942,7 +1021,10 @@ func shieldedInsertLeaves(frontier [33]zksnark.PedersenHash, leafCount uint64, l
 			}
 			hash, err := zksnark.Combine(level-1, left, right)
 			if err != nil {
-				return shieldedFailurePayload()
+				if IsShieldedBackendUnavailableError(err) {
+					return nil, err
+				}
+				return shieldedFailurePayload(), nil
 			}
 			nodeValue = hash
 			copy(result[offset:offset+32], hash[:])
@@ -964,7 +1046,10 @@ func shieldedInsertLeaves(frontier [33]zksnark.PedersenHash, leafCount uint64, l
 		}
 		hash, err := zksnark.Combine(level-1, left, right)
 		if err != nil {
-			return shieldedFailurePayload()
+			if IsShieldedBackendUnavailableError(err) {
+				return nil, err
+			}
+			return shieldedFailurePayload(), nil
 		}
 		nodeValue = hash
 	}
@@ -973,7 +1058,7 @@ func shieldedInsertLeaves(frontier [33]zksnark.PedersenHash, leafCount uint64, l
 	out := make([]byte, 32+len(result))
 	out[31] = 1
 	copy(out[32:], result)
-	return out
+	return out, nil
 }
 
 // ── 0x01000005 RewardBalance ──────────────────────────────────────────────────

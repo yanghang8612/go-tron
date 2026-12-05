@@ -24,7 +24,10 @@ func TestShieldedTRC20NileRootBeforeTransfer6498505(t *testing.T) {
 	for i, cmHex := range commitments {
 		var leaf zksnark.PedersenHash
 		copy(leaf[:], mustHexNile(t, cmHex))
-		out := shieldedInsertLeaves(frontier, uint64(i), []zksnark.PedersenHash{leaf})
+		out, err := shieldedInsertLeaves(frontier, uint64(i), []zksnark.PedersenHash{leaf})
+		if err != nil {
+			t.Fatalf("insert leaf %d err: %v", i, err)
+		}
 		if len(out) < 96 || out[31] != 1 {
 			t.Fatalf("insert leaf %d failed: %x", i, out)
 		}

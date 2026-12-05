@@ -8,6 +8,7 @@ import (
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/zksnark"
 	"github.com/tronprotocol/go-tron/crypto"
 	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
@@ -471,12 +472,18 @@ func TestShieldedTRC20TrustedNileReplayFallback(t *testing.T) {
 
 	untrusted := nullEVM()
 	out, _, err = (&verifyBurnProof{}).Run(untrusted, zeroCaller, input, 150000)
-	if err != nil {
-		t.Fatalf("untrusted burn returned error: %v", err)
-	}
-	for _, b := range out {
-		if b != 0 {
-			t.Fatalf("untrusted fallback must stay disabled, got %x", out)
+	if !zksnark.Available() || zksnark.CheckProofParams() != nil {
+		if !IsShieldedBackendUnavailableError(err) {
+			t.Fatalf("untrusted burn without sapling backend/params: got err=%v, want unavailable error", err)
+		}
+	} else {
+		if err != nil {
+			t.Fatalf("untrusted burn returned error: %v", err)
+		}
+		for _, b := range out {
+			if b != 0 {
+				t.Fatalf("untrusted fallback must stay disabled, got %x", out)
+			}
 		}
 	}
 }

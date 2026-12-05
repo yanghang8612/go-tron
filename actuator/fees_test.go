@@ -386,8 +386,13 @@ func TestConsumeFee_shielded_empty_transparent_from(t *testing.T) {
 	if err != nil {
 		t.Fatalf("memo fee: unexpected error: %v", err)
 	}
-	if charged != 0 {
-		t.Errorf("empty transparent_from must not be charged memo fee: got %d", charged)
+	// java-tron Manager.consumeMemoFee still sets receipt.memoFee = fee even when
+	// owner is absent (fully-shielded tx), while burning 0 TRX from accounts.
+	if charged != 500_000 {
+		t.Errorf("fully-shielded memo fee receipt = %d, want 500000", charged)
+	}
+	if ctx.DynProps.BurnTrxAmount() != 0 {
+		t.Errorf("fully-shielded memo must not burn TRX, got %d", ctx.DynProps.BurnTrxAmount())
 	}
 }
 
