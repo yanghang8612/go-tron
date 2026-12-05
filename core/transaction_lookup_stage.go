@@ -85,6 +85,42 @@ func (bc *BlockChain) ensureTransactionLookupStageLocked() error {
 	return nil
 }
 
+// hydratePendingTxIndexLocked repopulates the bounded in-memory duplicate-tx
+// window on startup when StageTxLookup lags the canonical head (for example,
+// after a crash during deferred-TxLookup bulk sync). Without this hydration,
+// validateDup would miss transactions in (StageTxLookup, head] until the
+// background TxLookup stage catches up.
+func (bc *BlockChain) hydratePendingTxIndexLocked() error {
+	if bc == nil || bc.db == nil || bc.chaindb == nil {
+		return nil
+	}
+	head := bc.CurrentBlock()
+	if head == nil {
+		return nil
+	}
+	row, ok, err := rawdb.ReadStageProgressRow(bc.db, rawdb.StageTxLookup)
+	if err != nil {
+		return fmt.Errorf("tx lookup stage: read progress for hydration: %w", err)
+	}
+	if !ok || row.BlockNum >= head.Number() {
+		return nil
+	}
+	start := row.BlockNum + 1
+	if head.Number() > recentTxWindowBlocks {
+		if minStart := head.Number() - recentTxWindowBlocks + 1; start < minStart {
+			start = minStart
+		}
+	}
+	for n := start; n <= head.Number(); n++ {
+		blk := rawdb.ReadBlock(bc.chaindb, n)
+		if blk == nil {
+			return fmt.Errorf("tx lookup stage: missing canonical block %d while hydrating pending tx index", n)
+		}
+		bc.pendingTxIndex.AddBlock(n, blk.Transactions())
+	}
+	return nil
+}
+
 // AdvanceTransactionLookupStage rebuilds a bounded prefix of the recoverable
 // tx-hash lookup index from canonical block bodies. The authoritative per-block
 // TransactionRet rows make individual `ti-` materialization unnecessary:

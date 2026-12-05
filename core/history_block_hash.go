@@ -49,9 +49,7 @@ func deployHistoryBlockHash(statedb *state.StateDB, dynProps *state.DynamicPrope
 		ConsumeUserResourcePercent: 100,
 	})
 	statedb.CreateAccount(historyStorageAddress, corepb.AccountType_Contract)
-	if !accountExisting {
-		statedb.SetAccountName(historyStorageAddress, historyStorageName)
-	} else {
+	if accountExisting {
 		statedb.ClearAcquiredDelegatedResource(historyStorageAddress)
 	}
 	dynProps.SetBlockHashHistoryInstalled(true)

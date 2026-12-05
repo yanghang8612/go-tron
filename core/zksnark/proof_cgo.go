@@ -252,6 +252,10 @@ func verifyShieldedTRC20Burn(spend ShieldedTRC20Spend, bindingSig, sighash []byt
 	return nil
 }
 
+func checkProofParams() error {
+	return ensureProofParams()
+}
+
 func ensureProofParams() error {
 	initProofParamsOnce.Do(func() {
 		spend, output, ok := findProofParams()

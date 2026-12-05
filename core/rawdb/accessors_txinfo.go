@@ -974,6 +974,33 @@ func DeleteTransactionInfosByBlock(db ethdb.KeyValueWriter, blockNum uint64) err
 	return db.Delete(txInfoBlockKey(blockNum))
 }
 
+// HotTransactionInfoBlockNumbersAbove returns all block numbers strictly above
+// headNum that currently have a hot `tib-` per-block receipt row in db.
+func HotTransactionInfoBlockNumbersAbove(db ethdb.Iteratee, headNum uint64) ([]uint64, error) {
+	if db == nil || headNum == ^uint64(0) {
+		return nil, nil
+	}
+	var start [8]byte
+	binary.BigEndian.PutUint64(start[:], headNum+1)
+	it := db.NewIterator(txInfoBlockPrefix, start[:])
+	defer it.Release()
+	var nums []uint64
+	for it.Next() {
+		key := it.Key()
+		if len(key) != len(txInfoBlockPrefix)+8 {
+			continue
+		}
+		num := binary.BigEndian.Uint64(key[len(txInfoBlockPrefix):])
+		if num > headNum {
+			nums = append(nums, num)
+		}
+	}
+	if err := it.Error(); err != nil {
+		return nil, err
+	}
+	return nums, nil
+}
+
 // DeleteTransactionIndex removes the tx-hash→block-number reverse index row.
 func DeleteTransactionIndex(db ethdb.KeyValueWriter, txHash []byte) error {
 	if err := validateTransactionHashKey(txHash, "delete transaction index"); err != nil {

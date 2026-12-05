@@ -54,8 +54,8 @@ func TestProposalAllowTvmPragueDeploysHistoryBlockHash(t *testing.T) {
 	if acct.Type() != corepb.AccountType_Contract {
 		t.Fatalf("history account type: got %v", acct.Type())
 	}
-	if acct.AccountName() != historyStorageName {
-		t.Fatalf("history account name: got %q", acct.AccountName())
+	if acct.AccountName() != "" {
+		t.Fatalf("history account name: got %q, want empty string (java-tron HistoryBlockHashUtil parity)", acct.AccountName())
 	}
 	meta := statedb.GetContract(historyStorageAddress)
 	if meta == nil {

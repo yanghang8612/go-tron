@@ -57,6 +57,13 @@ func VerifyHeaderWithDynProps(chain consensus.ChainReader, block *types.Block, d
 	if block.Number() != parent.Number()+1 {
 		return ErrInvalidBlockNumber
 	}
+	if block.Proto() == nil || block.Proto().BlockHeader == nil || block.Proto().BlockHeader.RawData == nil {
+		return ErrInvalidParentHash
+	}
+	rawHeader := block.Proto().BlockHeader.RawData
+	if len(rawHeader.ParentHash) != common.HashLength {
+		return ErrInvalidParentHash
+	}
 	if block.ParentHash() != parent.Hash() {
 		return ErrInvalidParentHash
 	}
@@ -167,7 +174,7 @@ func VerifyHeaderWithDynProps(chain consensus.ChainReader, block *types.Block, d
 	// be a delegated witness-permission key under AllowMultiSign). It yields the
 	// more intuitive ErrInvalidWitness when an SR mints in a slot that doesn't
 	// belong to it.
-	if scheduled != block.WitnessAddress() {
+	if len(rawHeader.WitnessAddress) != common.AddressLength || scheduled != block.WitnessAddress() {
 		log.Warn("DPoS scheduled witness mismatch",
 			"number", block.Number(), "slot", slot, "activeWitnesses", len(witnesses),
 			"scheduled", scheduled, "actual", block.WitnessAddress(),

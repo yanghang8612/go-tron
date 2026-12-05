@@ -95,6 +95,26 @@ func (idx *pendingTxIndex) PruneUpTo(blockNum uint64) {
 	idx.pruneUpToLocked(blockNum)
 }
 
+// RemoveBlock removes only the transactions recorded for blockNum, leaving
+// earlier unindexed canonical blocks intact when StageTxLookup still lags.
+func (idx *pendingTxIndex) RemoveBlock(blockNum uint64) {
+	if idx == nil {
+		return
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	hashes, ok := idx.byBlock[blockNum]
+	if !ok {
+		return
+	}
+	for _, h := range hashes {
+		if prev, exists := idx.txBlock[h]; exists && prev == blockNum {
+			delete(idx.txBlock, h)
+		}
+	}
+	delete(idx.byBlock, blockNum)
+}
+
 func (idx *pendingTxIndex) pruneUpToLocked(blockNum uint64) {
 	if len(idx.byBlock) == 0 {
 		return

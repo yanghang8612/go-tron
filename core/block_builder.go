@@ -42,6 +42,12 @@ type BuildBlockOptions struct {
 	// NowFunc optionally overrides wall-clock time (in Unix milliseconds) for
 	// deterministic deadline testing.
 	NowFunc func() int64
+	// PreBuildCheck, when non-nil, is executed inside ProduceBlock after
+	// acquiring insertSessionGate and chainmu (and settling async commits) so
+	// the producer can re-verify MASTER status, duplicate-witness pause,
+	// participation rate, and scheduled slot under the serialized chain lock
+	// (matching java-tron DposTask.java:89-118).
+	PreBuildCheck func() error
 }
 
 // BuildBlock assembles a new block from pending transactions.
@@ -55,9 +61,88 @@ func BuildBlock(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.Address
 // enforcing java-tron's block packing constraints: 2MB BlockSize cap, single
 // ShieldedTransferContract cap, per-owner serialization after
 // AccountPermissionUpdateContract, duplicate transaction skipping/eviction,
-// optional production timeout deadline, and AllowMultiSign witness permission
-// authorization.
-func BuildBlockWithOptions(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.Address, timestamp int64, opts BuildBlockOptions) (buildResult *BuildResult, err error) {
+// TAPOS validation, optional production timeout deadline, and AllowMultiSign
+// witness permission authorization.
+//
+// Acquires bc.insertSessionGate and bc.chainmu (and waits for any in-flight
+// async commit to settle) so the trial build observes a completely consistent,
+// quiesced canonical parent state without racing peer InsertBlock or reorgs.
+func BuildBlockWithOptions(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.Address, timestamp int64, opts BuildBlockOptions) (*BuildResult, error) {
+	bc.insertSessionGate.Lock()
+	defer bc.insertSessionGate.Unlock()
+	bc.chainmu.Lock()
+	defer bc.chainmu.Unlock()
+	if bc.closed.Load() {
+		return nil, ErrBlockChainClosed
+	}
+	if bc.asyncCommit {
+		bc.WaitForCommitSettled()
+		if errPtr := bc.commitErr.Load(); errPtr != nil {
+			return nil, fmt.Errorf("async commit failed before block build: %w", *errPtr)
+		}
+	}
+	return buildBlockLocked(bc, pool, witnessAddr, timestamp, opts)
+}
+
+// ProduceBlock atomically builds, signs, and inserts a block while holding
+// bc.insertSessionGate and bc.chainmu (matching java-tron DposTask.java:94-134
+// synchronized on Manager), preventing peer blocks, sync sessions, or reorgs
+// from interleaving between block construction and canonical insertion.
+//
+// If signFn or insertBlockLocked fails, FailedTxIDs are NOT returned so the
+// caller does not prematurely evict valid transactions from TxPool.
+func (bc *BlockChain) ProduceBlock(pool *txpool.TxPool, witnessAddr tcommon.Address, timestamp int64, opts BuildBlockOptions, signFn func(*types.Block) error) (*BuildResult, error) {
+	bc.insertSessionGate.Lock()
+	defer bc.insertSessionGate.Unlock()
+	bc.chainmu.Lock()
+	defer bc.chainmu.Unlock()
+	if bc.closed.Load() {
+		return nil, ErrBlockChainClosed
+	}
+	if bc.asyncCommit {
+		bc.WaitForCommitSettled()
+		if errPtr := bc.commitErr.Load(); errPtr != nil {
+			return nil, fmt.Errorf("async commit failed before block production: %w", *errPtr)
+		}
+	}
+	if opts.PreBuildCheck != nil {
+		if err := opts.PreBuildCheck(); err != nil {
+			return nil, err
+		}
+	}
+	res, err := buildBlockLocked(bc, pool, witnessAddr, timestamp, opts)
+	if err != nil {
+		return nil, err
+	}
+	if signFn != nil {
+		if err := signFn(res.Block); err != nil {
+			return nil, err
+		}
+	}
+	if err := bc.insertBlockLocked(res.Block); err != nil {
+		return nil, err
+	}
+	// Evict included and failed transactions while still holding chainmu so a
+	// concurrent reorg cannot restore included transactions and then have our
+	// post-lock cleanup delete the newly re-pushed copies.
+	if pool != nil {
+		if len(res.FailedTxIDs) > 0 {
+			pool.RemoveBatch(res.FailedTxIDs)
+		}
+		if txs := res.Block.Transactions(); len(txs) > 0 {
+			included := make([]tcommon.Hash, 0, len(txs))
+			for _, tx := range txs {
+				included = append(included, tx.Hash())
+			}
+			pool.RemoveBatch(included)
+		}
+	}
+	return res, nil
+}
+
+// buildBlockLocked runs block assembly with bc.insertSessionGate and bc.chainmu
+// already held and async commits settled.
+func buildBlockLocked(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.Address, timestamp int64, opts BuildBlockOptions) (buildResult *BuildResult, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			if overflow, ok := tcommon.ArithmeticOverflowFromPanic(recovered); ok {
@@ -253,19 +338,42 @@ func BuildBlockWithOptions(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcom
 				continue
 			}
 		}
+		if bc.engine != nil {
+			// Match java-tron Manager.generateBlock -> processTransaction ->
+			// validateTapos: re-verify TAPOS against the current canonical head
+			// so transactions referencing dropped-fork blocks are evicted
+			// instead of producing a block that InsertBlock/peers reject.
+			if err := ValidateTAPOS(tx, buildBuf); err != nil {
+				log.Debug("Evicting tx with stale TAPOS in build", "tx", fmt.Sprintf("%x", txHash[:8]), "err", err)
+				failedTxIDs = append(failedTxIDs, txHash)
+				continue
+			}
+		}
 		// Producer pulls from txpool whose Add gate already validates the
 		// envelope; re-validating here would re-recover signatures for every
 		// pending tx on every slot. Trust the pool, run only actuator.Validate.
 		result, err := applyTransaction(statedb, dynProps, tx, prevBlockTime, true, prevBlockHeadSlot, timestamp, blockNum,
 			bc.vmKV(buildBuf), bc.ActiveWitnesses(), bc.config.EnergyLimitForkBlockNum(), bc.effectiveGenesisHash(),
-			tcommon.Address{}, true, false, false, nil, nil)
+			witnessAddr, true, false, false, nil, nil)
 		if err != nil {
 			log.Debug("Skipping tx in build", "tx", fmt.Sprintf("%x", txHash[:8]), "err", err)
 			failedTxIDs = append(failedTxIDs, txHash)
 			continue // skip failing transactions
 		}
 		txPB := proto.Clone(tx.Proto()).(*corepb.Transaction)
-		txPB.Ret = []*corepb.Transaction_Result{buildTransactionResult(result)}
+		// Match java-tron Manager.processTransaction (line 1579) ->
+		// TransactionCapsule.setResultCode: Block.Transactions[i].Ret[0] carries
+		// ONLY ContractRet (when supportVM / AllowCreationOfContracts is active).
+		// Extended actuator output fields (OrderId, OrderDetails,
+		// CancelUnfreezeV2Amount, etc.) belong solely in TransactionInfo and
+		// would exceed MAX_RESULT_SIZE_IN_TX (64 B) if serialized onto the wire.
+		if dynProps.AllowCreationOfContracts() {
+			txPB.Ret = []*corepb.Transaction_Result{{
+				ContractRet: corepb.Transaction_ResultContractResult(result.ContractRet),
+			}}
+		} else {
+			txPB.Ret = nil
+		}
 		appliedTxProtos = append(appliedTxProtos, txPB)
 		seenTxIDs[txHash] = struct{}{}
 		currentSize += int64(protowire.SizeTag(1) + protowire.SizeBytes(proto.Size(txPB)))

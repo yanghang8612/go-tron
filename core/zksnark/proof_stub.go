@@ -4,6 +4,10 @@ package zksnark
 
 import contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 
+func checkProofParams() error {
+	return ErrProofVerificationUnavailable
+}
+
 func verifyShieldedTransfer(_ *contractpb.ShieldedTransferContract, _ int64, _ []byte) error {
 	return ErrProofVerificationUnavailable
 }

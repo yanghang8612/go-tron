@@ -247,9 +247,11 @@ func TestChain_RejectsBlockWithUnsignedTx(t *testing.T) {
 	}
 	witnessAddr := bc.ActiveWitnesses()[0]
 
-	// Build a malformed transfer tx (no signature) bound for the chain.
+	// Build a malformed transfer tx (valid TAPOS ref so BuildBlock packs it,
+	// but no signature) bound for the chain.
 	_, recipient := keyAndAddr(t)
-	tx := buildTransferTx(t, witnessAddr, recipient, 100, 0 /* no signers */)
+	refBytes, refHash := genesisTaposRef(t, bc)
+	tx := buildTransferTxWithRef(t, witnessAddr, recipient, 100, 0, refBytes, refHash /* no signers */)
 
 	pool := txpool.New()
 	pool.Add(tx) // bypass envelope gate — pool.Add itself doesn't check
@@ -258,6 +260,9 @@ func TestChain_RejectsBlockWithUnsignedTx(t *testing.T) {
 		t.Fatalf("BuildBlock: %v", err)
 	}
 	block := result.Block
+	if len(block.Transactions()) != 1 {
+		t.Fatalf("expected BuildBlock to pack the unsigned tx for InsertBlock rejection test, got %d txs", len(block.Transactions()))
+	}
 	if err := SignBlock(block, key); err != nil {
 		t.Fatal(err)
 	}

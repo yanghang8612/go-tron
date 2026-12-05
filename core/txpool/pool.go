@@ -226,6 +226,84 @@ func (pool *TxPool) OnBlock(block *types.Block) {
 	logPoolRecovered(dec, pendingCount, capacity)
 }
 
+// ReorgRePush un-blacklists transactions that appeared only on dropped fork
+// blocks (not in applied) from recentMinedA/B and re-admits those that still
+// pass validateFn into pending. Mirrors java-tron Manager.eraseBlock +
+// PendingManager.close rePush so reorg-orphaned user transactions are not lost
+// or rejected as ErrAlreadyKnown.
+func (pool *TxPool) ReorgRePush(dropped, applied []*types.Block, validateFn func(*types.Transaction) error) int {
+	if pool == nil || len(dropped) == 0 {
+		return 0
+	}
+	kept := make(map[tcommon.Hash]struct{})
+	for _, b := range applied {
+		if b == nil {
+			continue
+		}
+		for _, tx := range b.Transactions() {
+			if tx != nil {
+				kept[tx.Hash()] = struct{}{}
+			}
+		}
+	}
+	var candidates []*types.Transaction
+	seen := make(map[tcommon.Hash]struct{})
+	// dropped is ordered tip-down; walk oldest-first so earlier-block txs are
+	// re-queued first.
+	for i := len(dropped) - 1; i >= 0; i-- {
+		b := dropped[i]
+		if b == nil {
+			continue
+		}
+		for _, tx := range b.Transactions() {
+			if tx == nil {
+				continue
+			}
+			h := tx.Hash()
+			if _, inNew := kept[h]; inNew {
+				continue
+			}
+			if _, dup := seen[h]; dup {
+				continue
+			}
+			seen[h] = struct{}{}
+			candidates = append(candidates, tx)
+		}
+	}
+	if len(candidates) == 0 {
+		return 0
+	}
+
+	// Remove dropped-only hashes from recentMinedA/B so both immediate rePush
+	// and future P2P/RPC re-broadcasts are accepted.
+	pool.mu.Lock()
+	for _, tx := range candidates {
+		h := tx.Hash()
+		delete(pool.recentMinedA, h)
+		delete(pool.recentMinedB, h)
+	}
+	pool.mu.Unlock()
+
+	reAdded := 0
+	for _, tx := range candidates {
+		clean := tx
+		if tx.Proto() != nil && len(tx.Proto().Ret) > 0 {
+			cp := *tx.Proto()
+			cp.Ret = nil
+			clean = types.NewTransactionFromPB(&cp)
+		}
+		if validateFn != nil {
+			if err := validateFn(clean); err != nil {
+				continue
+			}
+		}
+		if err := pool.Add(clean); err == nil {
+			reAdded++
+		}
+	}
+	return reAdded
+}
+
 // PruneExpired evicts pending transactions whose on-chain expiration has passed
 // headBlockTimeMs or whose pool residence time exceeds pendingTimeout.
 func (pool *TxPool) PruneExpired(headBlockTimeMs int64) int {

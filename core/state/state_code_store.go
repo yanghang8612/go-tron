@@ -58,11 +58,24 @@ func (s rawDBStateCodeStore) ReadStateCodeStrict(hash tcommon.Hash) ([]byte, boo
 	return rawdb.ReadStateCodeStrict(s.reader, hash)
 }
 
+type baseReadCacheKeyInvalidator interface {
+	InvalidateBaseReadCacheKey(key []byte)
+}
+
 func (s rawDBStateCodeStore) WriteStateCode(hash tcommon.Hash, code []byte) error {
 	if s.writer == nil {
 		return errors.New("state code store: nil writer")
 	}
-	return rawdb.WriteStateCode(s.writer, hash, code)
+	if err := rawdb.WriteStateCode(s.writer, hash, code); err != nil {
+		return err
+	}
+	// Direct durable code writes bypass blockbuffer layers while reads may route
+	// through blockbuffer's bounded baseReadCache. Invalidate any cached miss
+	// entry for this content hash so subsequent reads see the new bytecode.
+	if inv, ok := s.reader.(baseReadCacheKeyInvalidator); ok && hash != (tcommon.Hash{}) && len(code) > 0 {
+		inv.InvalidateBaseReadCacheKey(rawdb.StateCodeKey(hash))
+	}
+	return nil
 }
 
 func (s *StateDB) getStateCodeStore() stateCodeStore {

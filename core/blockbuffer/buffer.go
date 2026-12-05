@@ -2129,6 +2129,42 @@ func (b *Buffer) CommitInflight(h InflightHandle) error {
 	return nil
 }
 
+// InvalidateBaseReadCacheKey removes key (including any cached miss sentinel)
+// from the bounded durable-base read cache and advances its invalidation slot.
+// Used by direct durable writers (such as content-addressed state code) that
+// bypass buffer layers while reads still consult the buffer's base cache.
+func (b *Buffer) InvalidateBaseReadCacheKey(key []byte) {
+	if b == nil || b.baseReadCache == nil || len(key) == 0 {
+		return
+	}
+	b.baseReadCache.del(key)
+}
+
+func (b *Buffer) invalidateLayerDurableWrites(l *layer) {
+	if b == nil || b.baseReadCache == nil || l == nil {
+		return
+	}
+	for shardIdx := range l.shards {
+		s := &l.shards[shardIdx]
+		if s.flags.Load()&layerShardFlagNonEmpty == 0 {
+			continue
+		}
+		s.mu.RLock()
+		if len(s.durableWrites) == 0 {
+			s.mu.RUnlock()
+			continue
+		}
+		keys := make([]string, 0, len(s.durableWrites))
+		for k := range s.durableWrites {
+			keys = append(keys, k)
+		}
+		s.mu.RUnlock()
+		for _, k := range keys {
+			b.baseReadCache.delStringAt(k, uint32(shardIdx))
+		}
+	}
+}
+
 // DiscardInflight drops the in-flight layer referenced by h without promoting
 // it (the worker's error path, or a reorg discarding an orphan-branch layer
 // before it commits). No-op if h is no longer in flight.
@@ -2138,6 +2174,7 @@ func (b *Buffer) DiscardInflight(h InflightHandle) {
 	for i, l := range b.inflight {
 		if l == h.l {
 			l.state = layerDetached
+			b.invalidateLayerDurableWrites(l)
 			remaining := make([]*layer, 0, len(b.inflight)-1)
 			remaining = append(remaining, b.inflight[:i]...)
 			remaining = append(remaining, b.inflight[i+1:]...)
@@ -2168,6 +2205,7 @@ func (b *Buffer) DiscardBlock(hash common.Hash) {
 	for _, l := range b.layers {
 		if l.blockHash == hash {
 			l.state = layerDetached
+			b.invalidateLayerDurableWrites(l)
 			continue
 		}
 		out = append(out, l)
