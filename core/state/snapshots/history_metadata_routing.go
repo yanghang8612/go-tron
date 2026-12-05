@@ -7,7 +7,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -31,6 +33,20 @@ const metadataRoutingCoalesceMinExcess = 8
 const metadataRoutingCoalesceMaxShardsPerPass = 8
 const metadataRoutingCoalesceMaxInputPagesPerPass = 2048
 const metadataRoutingCoalesceMaxDuration = 2 * time.Second
+const metadataRoutingBusyMaxBytes = 128 << 20
+const metadataRoutingBusyMaxDuration = 2 * time.Second
+const metadataRoutingIdleMaxBytes = 1 << 30
+const metadataRoutingIdleMaxDuration = 15 * time.Second
+const metadataRoutingBuildWorkers = 4
+const metadataRoutingBuildWaveSize = 16
+const metadataRoutingHashBufSize = 1 << 20
+
+var metadataRoutingHashBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, metadataRoutingHashBufSize)
+		return &buf
+	},
+}
 
 var metadataRoutingMagic = [8]byte{'G', 'T', 'M', 'E', 'T', 'R', '0', '1'}
 
@@ -98,6 +114,42 @@ func metadataRoutingKey(key []byte) bool {
 	return len(key) >= 31 && key[0] == byte(rawdb.StateFlatDomainKVLatest) && kvdomains.KVDomain(binary.BigEndian.Uint16(key[29:31])) == kvdomains.ContractMetadata
 }
 
+// compactOwnerMetadataRoutingKey checks a V10+ owner-compressed dictionary key
+// (flat[1] || ownerID[4] || generation[8] || kvDomain[2] || logicalKey...)
+// before resolving its 20-byte owner address from the V10 owner dictionary.
+// Expanding replaces bytes [1:5] with the 20-byte owner (+16 bytes), mapping
+// encoded[13:15] bijectively to expanded[29:31] (kvdomains.KVDomain).
+func compactOwnerMetadataRoutingKey(encoded []byte) bool {
+	return len(encoded) >= 15 && encoded[0] == byte(rawdb.StateFlatDomainKVLatest) && kvdomains.KVDomain(binary.BigEndian.Uint16(encoded[13:15])) == kvdomains.ContractMetadata
+}
+
+// canSkipMetadataBlockByFence proves from strictly sorted adjacent block
+// directory fences [first, next) that no key inside the block can match
+// metadataRoutingKey:
+//   - If next[0] < 0x02, every key k < next has k[0] < 0x02.
+//   - If first and next share the same (0x02, owner, generation) 29-byte prefix,
+//     every key k with first <= k < next has the same 29-byte prefix and
+//     firstDomain <= kDomain <= nextDomain; when nextDomain < ContractMetadata
+//     (e.g. pure System* or ContractStorage blocks) or firstDomain > ContractMetadata
+//     (e.g. pure Account*/Witness* blocks), ContractMetadata cannot appear.
+func canSkipMetadataBlockByFence(first, next []byte) bool {
+	if len(next) > 0 && next[0] < byte(rawdb.StateFlatDomainKVLatest) {
+		return true
+	}
+	if len(first) < 31 || len(next) < 31 {
+		return false
+	}
+	if first[0] != byte(rawdb.StateFlatDomainKVLatest) || next[0] != byte(rawdb.StateFlatDomainKVLatest) {
+		return false
+	}
+	if !bytes.Equal(first[:29], next[:29]) {
+		return false
+	}
+	firstDomain := kvdomains.KVDomain(binary.BigEndian.Uint16(first[29:31]))
+	nextDomain := kvdomains.KVDomain(binary.BigEndian.Uint16(next[29:31]))
+	return nextDomain < kvdomains.ContractMetadata || firstDomain > kvdomains.ContractMetadata
+}
+
 func (f metadataSourceFilter) mayContain(key []byte) bool {
 	if f.count == 0 {
 		return false
@@ -137,6 +189,367 @@ func metadataHistorySourceFilter(ctx context.Context, dir string, h, a SegmentRe
 		return nil
 	})
 	return f, err
+}
+
+// metadataHistorySourceFilterFast builds the exact same source Bloom filter as
+// metadataHistorySourceFilter while skipping unrelated flat domains (0x01/0x03),
+// non-overlapping same-(owner,generation) domain ranges (e.g. hot ContractStorage
+// and System* blocks), and V10+ owner-page resolutions for non-metadata keys.
+// Full .kv SHA-256 and .seg dictionary-commitment authentication remain intact;
+// CheckMetadataHistoryRouting independently runs the full dictionary walk.
+func metadataHistorySourceFilterFast(ctx context.Context, dir string, h, a SegmentRef) (metadataSourceFilter, error) {
+	var f metadataSourceFilter
+	err := withAuthenticatedMetadataRoutingDictionary(ctx, dir, h, a, func(r io.ReaderAt, size uint64, header stateDomainChangeBinaryAccessorV6Header) error {
+		return iterateMetadataRoutingDictionaryKeys(ctx, r, size, header, func(key []byte) error {
+			if err := contextError(ctx); err != nil {
+				return err
+			}
+			f.add(key)
+			return nil
+		})
+	})
+	return f, err
+}
+
+// withAuthenticatedMetadataRoutingDictionary authenticates every physical byte
+// of the open .kv accessor against its manifest SHA-256 checksum (using a 1 MiB
+// pooled buffer) and binds it to the companion .seg dictionary commitment
+// before invoking fn on the authenticated dictionary.
+func withAuthenticatedMetadataRoutingDictionary(ctx context.Context, dir string, history, accessor SegmentRef, fn func(io.ReaderAt, uint64, stateDomainChangeBinaryAccessorV6Header) error) error {
+	f, err := os.Open(filepath.Join(dir, accessor.Path))
+	if err != nil {
+		return err
+	}
+	var reader historySegmentReader = f
+	defer func() { _ = reader.Close() }()
+	stat, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if stat.Size() < 0 || uint64(stat.Size()) != accessor.Size {
+		return errors.New("snapshots: routing source accessor size mismatch")
+	}
+	if stat.Size() > systemHistoryRoutingMaxAccessorBytes {
+		return errSystemHistoryRoutingBudget
+	}
+	var version [12]byte
+	if _, err := f.ReadAt(version[:], 0); err != nil {
+		return err
+	}
+	if v := binary.BigEndian.Uint32(version[8:]); !isStateDomainChangeKeyAccessor(v) {
+		return errSystemHistoryRoutingBudget
+	}
+	hash := sha256.New()
+	bufPtr := metadataRoutingHashBufPool.Get().(*[]byte)
+	_, err = io.CopyBuffer(hash, contextReader{ctx: ctx, r: f}, *bufPtr)
+	metadataRoutingHashBufPool.Put(bufPtr)
+	if err != nil {
+		return err
+	}
+	if fmt.Sprintf("sha256:%x", hash.Sum(nil)) != accessor.Checksum {
+		return errors.New("snapshots: routing source accessor checksum mismatch")
+	}
+	size := uint64(stat.Size())
+	reader = newHistoryAccessorPages(ctx, f, size)
+	r := contextReaderAt{ctx: ctx, r: reader}
+	h, err := decodeStateDomainChangeBinaryAccessorKeyHeader(r, size)
+	if err != nil {
+		return err
+	}
+	if h.fromTxNum != history.FromTxNum || h.toTxNum != history.ToTxNum {
+		return errors.New("snapshots: routing source accessor range mismatch")
+	}
+	segment, header, _, err := openStateDomainChangeBinarySegmentSequentialReader(dir, history)
+	if err != nil {
+		return err
+	}
+	if header.version != stateDomainChangeBinaryVersionV6 {
+		segment.Close()
+		return errSystemHistoryRoutingBudget
+	}
+	if header.count != h.recordCount {
+		segment.Close()
+		return errors.New("snapshots: routing source record count mismatch")
+	}
+	err = verifyStateDomainChangeBinaryV6DictionaryPair(segment, r, size)
+	closeErr := segment.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err = fn(r, size, h); err != nil {
+		return err
+	}
+	return contextError(ctx)
+}
+
+// iterateMetadataRoutingDictionaryKeys visits every ContractMetadata key in an
+// already-authenticated V6..V12 dictionary in strictly ascending key order.
+func iterateMetadataRoutingDictionaryKeys(ctx context.Context, r io.ReaderAt, size uint64, h stateDomainChangeBinaryAccessorV6Header, visit func([]byte) error) error {
+	if err := contextError(ctx); err != nil {
+		return err
+	}
+	if h.blockCount == 0 || h.keyCount == 0 {
+		return nil
+	}
+	keyStart := h.headerSize + h.blockDirLen
+	postingStart := keyStart + h.keyDataLen
+	fileEnd := postingStart + h.postingLen
+	if isHistoryOffsetAccessor(h.version) {
+		fileEnd = h.offsetDirectory + ceilDiv(h.recordCount, historyOffsetPageRows)*historyOffsetEntrySize + historyOffsetFooterSize
+		if h.owners != nil {
+			fileEnd = h.owners.fileSize
+		}
+	}
+	if h.txRuns != nil {
+		fileEnd = h.txRuns.prefix + h.txRuns.dataLen + uint64(len(h.txRuns.pages))*historyTxEntrySize + historyTxFooterSize
+	}
+	if fileEnd != size {
+		return errors.New("snapshots: V6 accessor key block outside key data")
+	}
+
+	kvStart := []byte{byte(rawdb.StateFlatDomainKVLatest)}
+	kvEnd := []byte{byte(rawdb.StateFlatDomainKVLatest) + 1}
+	search := historyAccessorKeySearch{r: r, h: h}
+	_, startBlock, _, err := search.find(kvStart)
+	if err != nil {
+		return err
+	}
+	dirEntryAt := func(index uint64) (stateDomainChangeBinaryAccessorV6Block, error) {
+		if index >= h.blockCount {
+			return stateDomainChangeBinaryAccessorV6Block{}, io.EOF
+		}
+		if search.smallLoaded {
+			return search.small[index], nil
+		}
+		if search.sparseLoaded && len(search.groups) > 0 {
+			gi := index / historyAccessorSparseStride
+			if gi < uint64(len(search.groups)) {
+				g := search.groups[gi]
+				if g.length <= historyAccessorDirectoryReadLimit {
+					if !search.groupLoaded || search.groupIndex != g.index {
+						blocks, e := readHistoryAccessorDirectoryGroup(r, h, g)
+						if e != nil {
+							return stateDomainChangeBinaryAccessorV6Block{}, e
+						}
+						search.group, search.groupIndex, search.groupLoaded = blocks, g.index, true
+					}
+					offset := index - g.index
+					if offset < uint64(len(search.group)) {
+						return search.group[offset], nil
+					}
+				}
+			}
+		}
+		return stateDomainChangeBinaryAccessorV6ReadBlockDirectoryEntry(r, h, index)
+	}
+
+	curBlock, err := dirEntryAt(startBlock)
+	if err != nil {
+		return err
+	}
+	var storedBuf, decodedBuf, prevKey, curKey []byte
+	var matchedCompact []stateDomainChangeBinaryAccessorV6Record
+	for blockIndex := startBlock; blockIndex < h.blockCount; blockIndex++ {
+		if err := contextError(ctx); err != nil {
+			return err
+		}
+		if bytes.Compare(curBlock.firstKey, kvEnd) >= 0 {
+			break
+		}
+		var nextBlock stateDomainChangeBinaryAccessorV6Block
+		hasNext := blockIndex+1 < h.blockCount
+		if hasNext {
+			nextBlock, err = dirEntryAt(blockIndex + 1)
+			if err != nil {
+				return err
+			}
+			if bytes.Compare(curBlock.firstKey, nextBlock.firstKey) >= 0 {
+				return errors.New("snapshots: V6 accessor block keys not sorted")
+			}
+		}
+		if hasNext && canSkipMetadataBlockByFence(curBlock.firstKey, nextBlock.firstKey) {
+			curBlock = nextBlock
+			continue
+		}
+		if err := scanMetadataRoutingKeyBlock(ctx, r, h, keyStart, postingStart, curBlock, &storedBuf, &decodedBuf, &prevKey, &curKey, &matchedCompact, visit); err != nil {
+			return err
+		}
+		if hasNext {
+			curBlock = nextBlock
+		}
+	}
+	return contextError(ctx)
+}
+
+func scanMetadataRoutingKeyBlock(
+	ctx context.Context,
+	r io.ReaderAt,
+	h stateDomainChangeBinaryAccessorV6Header,
+	keyStart, postingStart uint64,
+	block stateDomainChangeBinaryAccessorV6Block,
+	storedBuf, decodedBuf, prevKey, curKey *[]byte,
+	matchedCompact *[]stateDomainChangeBinaryAccessorV6Record,
+	visit func([]byte) error,
+) error {
+	if block.keyCount == 0 || block.keyCount > stateDomainChangeBinaryAccessorV6BlockKeys {
+		return errors.New("snapshots: invalid accessor key block count")
+	}
+	storedLen := uint64(block.dataLen &^ stateDomainChangeBinaryAccessorV6StoredRaw)
+	if block.dataOff < keyStart || block.dataOff > postingStart || storedLen > postingStart-block.dataOff {
+		return errors.New("snapshots: V6 accessor key block outside key data")
+	}
+	maxRaw := uint64(block.keyCount)*(math.MaxUint16+5*binary.MaxVarintLen64+binary.MaxVarintLen32) + 1
+	if uint64(block.rawLen) > h.keyDataLen || uint64(block.rawLen) > maxRaw {
+		return errors.New("snapshots: V6 accessor key block decoded length is excessive")
+	}
+	if cap(*storedBuf) < int(storedLen) {
+		*storedBuf = make([]byte, storedLen)
+	} else {
+		*storedBuf = (*storedBuf)[:storedLen]
+	}
+	stored := *storedBuf
+	if _, err := r.ReadAt(stored, int64(block.dataOff)); err != nil {
+		return err
+	}
+	decoded := stored
+	if block.dataLen&stateDomainChangeBinaryAccessorV6StoredRaw == 0 {
+		_, dec, err := cbCodec()
+		if err != nil {
+			return err
+		}
+		if cap(*decodedBuf) < int(block.rawLen) {
+			*decodedBuf = make([]byte, 0, block.rawLen)
+		}
+		decoded, err = dec.DecodeAll(stored, (*decodedBuf)[:0:block.rawLen])
+		if err != nil {
+			return err
+		}
+	}
+	if len(decoded) != int(block.rawLen) || crc32.ChecksumIEEE(decoded) != block.checksum {
+		return errors.New("snapshots: V6 accessor key block checksum mismatch")
+	}
+	compactOwners := false
+	if h.owners != nil {
+		if len(decoded) == 0 || decoded[0] > 1 {
+			return errors.New("snapshots: invalid V10 key page tag")
+		}
+		compactOwners = decoded[0] == 1
+		decoded = decoded[1:]
+	}
+
+	br := bytes.NewReader(decoded)
+	*prevKey = (*prevKey)[:0]
+	*matchedCompact = (*matchedCompact)[:0]
+	firstMatchedIsZero := false
+	for i := uint32(0); i < block.keyCount; i++ {
+		prefix, err := binary.ReadUvarint(br)
+		if err != nil || prefix > uint64(len(*prevKey)) {
+			return errors.New("snapshots: invalid V6 accessor key prefix")
+		}
+		suffix, err := binary.ReadUvarint(br)
+		if err != nil || suffix > uint64(br.Len()) || prefix+suffix > math.MaxUint16 {
+			return errors.New("snapshots: invalid V6 accessor key suffix")
+		}
+		at := len(decoded) - br.Len()
+		suffixBytes := decoded[at : at+int(suffix)]
+		if _, err := br.Seek(int64(suffix), io.SeekCurrent); err != nil {
+			return err
+		}
+		*curKey = append((*curKey)[:0], (*prevKey)[:prefix]...)
+		*curKey = append(*curKey, suffixBytes...)
+		key := *curKey
+
+		if i == 0 {
+			if !compactOwners {
+				if !bytes.Equal(key, block.firstKey) {
+					return errors.New("snapshots: V6 accessor first key mismatch")
+				}
+			} else if len(key) < 5 || len(block.firstKey) != len(key)+16 || key[0] != block.firstKey[0] || !bytes.Equal(key[5:], block.firstKey[21:]) {
+				return errors.New("snapshots: V10 reconstructed key mismatch/order")
+			}
+		} else if bytes.Compare(*prevKey, key) >= 0 {
+			return errors.New("snapshots: V6 accessor keys not sorted")
+		}
+
+		if isHistoryInlineAccessor(h.version) {
+			if _, err := readStateDomainChangeAccessorV8Meta(br, h); err != nil {
+				return err
+			}
+		} else {
+			postingOff, err := binary.ReadUvarint(br)
+			if err != nil {
+				return err
+			}
+			postingCount, err := binary.ReadUvarint(br)
+			if err != nil || postingCount > math.MaxUint32 {
+				return errors.New("snapshots: invalid V6 accessor posting count")
+			}
+			if postingOff > h.postingLen {
+				return errors.New("snapshots: key-oriented accessor posting offset outside section")
+			}
+			if h.version == stateDomainChangeBinaryVersionV6 {
+				postingBytes := postingCount * stateDomainChangeBinaryAccessorV6PostingSize
+				if postingBytes > h.postingLen-postingOff {
+					return errors.New("snapshots: V6 accessor postings outside section")
+				}
+			} else if postingCount != 0 && postingOff == h.postingLen {
+				return errors.New("snapshots: V7 accessor posting offset at section end")
+			}
+		}
+
+		if compactOwners {
+			if len(key) < 5 {
+				return errors.New("snapshots: truncated V10 owner reference")
+			}
+			id := uint64(binary.BigEndian.Uint32(key[1:5]))
+			if id >= h.owners.count || len(key)+16 > math.MaxUint16 {
+				return errors.New("snapshots: V10 owner reference outside dictionary")
+			}
+			if compactOwnerMetadataRoutingKey(key) {
+				if i == 0 {
+					firstMatchedIsZero = true
+				}
+				*matchedCompact = append(*matchedCompact, stateDomainChangeBinaryAccessorV6Record{
+					key: append([]byte(nil), key...),
+				})
+			}
+		} else if metadataRoutingKey(key) {
+			if err := contextError(ctx); err != nil {
+				return err
+			}
+			if err := visit(append([]byte(nil), key...)); err != nil {
+				return err
+			}
+		}
+
+		*prevKey, *curKey = *curKey, *prevKey
+	}
+	if br.Len() != 0 {
+		return errors.New("snapshots: V6 accessor key block trailing bytes")
+	}
+	if compactOwners && len(*matchedCompact) > 0 {
+		if err := resolveHistoryOwnerKeys(r, h, *matchedCompact); err != nil {
+			return err
+		}
+		for i, rec := range *matchedCompact {
+			if err := contextError(ctx); err != nil {
+				return err
+			}
+			if i == 0 && firstMatchedIsZero && !bytes.Equal(rec.key, block.firstKey) {
+				return errors.New("snapshots: V10 reconstructed key mismatch/order")
+			}
+			if i > 0 && bytes.Compare((*matchedCompact)[i-1].key, rec.key) >= 0 {
+				return errors.New("snapshots: V10 reconstructed key mismatch/order")
+			}
+			if err := visit(rec.key); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func readMetadataHistoryRouting(ctx context.Context, dir string, ref SegmentRef) (map[[32]byte]metadataSourceFilter, error) {
@@ -497,29 +910,65 @@ func buildMetadataHistoryRoutingWithBudget(ctx context.Context, dir string, mani
 }
 
 func buildMetadataHistoryRoutingWithOptions(ctx context.Context, dir string, manifest *Manifest, maxNew int, startTx uint64, nextTx *uint64, work smallSystemRoutingWorkLimit, minTailRows int) (SegmentRef, bool, error) {
+	ref, built, _, err := buildMetadataHistoryRoutingInternal(ctx, dir, manifest, maxNew, startTx, nextTx, work, minTailRows, false)
+	return ref, built, err
+}
+
+type metadataRoutingBuildCandidate struct {
+	h      SegmentRef
+	a      SegmentRef
+	id     [32]byte
+	seeded bool
+}
+
+type metadataRoutingBuildResult struct {
+	row metadataSourceFilter
+	err error
+}
+
+func buildMetadataHistoryRoutingInternal(ctx context.Context, dir string, manifest *Manifest, maxNew int, startTx uint64, nextTx *uint64, work smallSystemRoutingWorkLimit, minTailRows int, parallel bool) (SegmentRef, bool, bool, error) {
 	if manifest == nil || maxNew < 1 {
-		return SegmentRef{}, false, nil
+		return SegmentRef{}, false, false, nil
 	}
 	manifest = manifestLookupView(manifest)
 	reader := newMetadataHistoryRoutingReader(manifest)
+	indexed := reader.count() > 0
 	var maxCoveredToTx uint64
-	tailUncovered := 0
-	if minTailRows > 0 {
+	if indexed {
 		for i := 0; i < reader.count(); i++ {
 			ref := reader.refAt(i)
 			if ref.ToTxNum > maxCoveredToTx {
 				maxCoveredToTx = ref.ToTxNum
 			}
 		}
+	}
+	tailUncovered := 0
+	straddleTailUncovered := 0
+	if indexed || minTailRows > 0 {
 		for _, h := range manifest.Segments {
 			if h.Kind != SegmentHistory || h.normalizedDataset() != SegmentDatasetStateDomainChange || !isStateDomainChangeBinarySegmentPath(h.Path) {
 				continue
 			}
 			if h.FromTxNum > maxCoveredToTx {
 				tailUncovered++
+			} else if indexed && h.ToTxNum > maxCoveredToTx {
+				straddleTailUncovered++
 			}
 		}
 	}
+	// Prioritize uncovered tail segments (h.FromTxNum > maxCoveredToTx) before
+	// scanning or repairing interior segments below maxCoveredToTx so recent
+	// ContractMetadata lookups are never starved by interior compaction churn.
+	tailPriority := indexed && tailUncovered > 0 && (minTailRows == 0 || tailUncovered >= minTailRows)
+	straddlePriority := !tailPriority && indexed && straddleTailUncovered > 0 && minTailRows == 0
+	tailMode := tailPriority || straddlePriority
+
+	maxSources := min(maxNew, metadataRoutingMaxShardSources)
+	waveSize := 1
+	if parallel {
+		waveSize = metadataRoutingBuildWaveSize
+	}
+
 	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
 	rows := make(map[[32]byte]metadataSourceFilter)
 	var from, to uint64
@@ -532,17 +981,111 @@ func buildMetadataHistoryRoutingWithOptions(ctx context.Context, dir string, man
 	if nextTx != nil {
 		*nextTx = 0
 	}
+
+	pending := make([]metadataRoutingBuildCandidate, 0, waveSize)
+	flushPending := func() error {
+		if len(pending) == 0 {
+			return nil
+		}
+		results := make([]metadataRoutingBuildResult, len(pending))
+		unseeded := make([]int, 0, len(pending))
+		for i, c := range pending {
+			if !c.seeded {
+				unseeded = append(unseeded, i)
+			}
+		}
+		if parallel && len(unseeded) > 1 {
+			waveCtx, waveCancel := context.WithCancel(ctx)
+			defer waveCancel()
+			workers := min(metadataRoutingBuildWorkers, len(unseeded))
+			var nextIdx atomic.Uint64
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for range workers {
+				go func() {
+					defer wg.Done()
+					for {
+						if err := contextError(waveCtx); err != nil {
+							return
+						}
+						pos := int(nextIdx.Add(1) - 1)
+						if pos >= len(unseeded) {
+							return
+						}
+						idx := unseeded[pos]
+						c := pending[idx]
+						row, err := metadataHistorySourceFilterFast(waveCtx, dir, c.h, c.a)
+						results[idx] = metadataRoutingBuildResult{row: row, err: err}
+						if err != nil && !errors.Is(err, errSystemHistoryRoutingBudget) {
+							waveCancel()
+							return
+						}
+					}
+				}()
+			}
+			wg.Wait()
+			if err := contextError(ctx); err != nil {
+				pending = pending[:0]
+				return err
+			}
+			for _, idx := range unseeded {
+				if e := results[idx].err; e != nil && !errors.Is(e, errSystemHistoryRoutingBudget) && !errors.Is(e, context.Canceled) {
+					pending = pending[:0]
+					return e
+				}
+			}
+		} else {
+			for _, idx := range unseeded {
+				c := pending[idx]
+				row, err := metadataHistorySourceFilterFast(ctx, dir, c.h, c.a)
+				results[idx] = metadataRoutingBuildResult{row: row, err: err}
+				if err != nil && !errors.Is(err, errSystemHistoryRoutingBudget) {
+					break
+				}
+			}
+		}
+		for i, c := range pending {
+			res := results[i]
+			attempts++
+			if nextTx != nil && c.h.ToTxNum != ^uint64(0) {
+				*nextTx = c.h.ToTxNum + 1
+			}
+			if errors.Is(res.err, errSystemHistoryRoutingBudget) {
+				// Unsupported/oversized sources remain unknown. Never repeatedly
+				// block other routing families and canonical compaction on them.
+				continue
+			}
+			if res.err != nil {
+				pending = pending[:0]
+				return res.err
+			}
+			if len(rows) == 0 {
+				from = c.h.FromTxNum
+			}
+			to = c.h.ToTxNum
+			rows[c.id] = res.row
+		}
+		pending = pending[:0]
+		return contextError(ctx)
+	}
+
 	for _, h := range manifest.Segments {
 		if err := contextError(ctx); err != nil {
-			return SegmentRef{}, false, err
+			return SegmentRef{}, false, tailMode, err
 		}
 		if h.Kind != SegmentHistory || h.normalizedDataset() != SegmentDatasetStateDomainChange || !isStateDomainChangeBinarySegmentPath(h.Path) {
+			continue
+		}
+		if tailPriority && h.FromTxNum <= maxCoveredToTx {
+			continue
+		}
+		if straddlePriority && h.ToTxNum <= maxCoveredToTx {
 			continue
 		}
 		if h.ToTxNum < startTx {
 			continue
 		}
-		if minTailRows > 0 && len(rows) == 0 && h.FromTxNum > maxCoveredToTx && tailUncovered < minTailRows {
+		if minTailRows > 0 && len(rows) == 0 && len(pending) == 0 && h.FromTxNum > maxCoveredToTx && tailUncovered < minTailRows {
 			if nextTx != nil {
 				*nextTx = h.FromTxNum
 			}
@@ -550,14 +1093,17 @@ func buildMetadataHistoryRoutingWithOptions(ctx context.Context, dir string, man
 		}
 		a, ok := cfg.HistoryAccessorRef(manifest, h)
 		if !ok {
-			return SegmentRef{}, false, errors.New("snapshots: metadata source missing accessor")
+			return SegmentRef{}, false, tailMode, errors.New("snapshots: metadata source missing accessor")
 		}
 		id := systemHistoryRoutingPairID(h, a)
 		_, covered, err := reader.source(ctx, dir, h, id)
 		if err != nil {
-			return SegmentRef{}, false, err
+			return SegmentRef{}, false, tailMode, err
 		}
 		if covered {
+			if err := flushPending(); err != nil {
+				return SegmentRef{}, false, tailMode, err
+			}
 			if len(rows) > 0 {
 				break // Never span a retained page, even after a source replacement.
 			}
@@ -566,11 +1112,10 @@ func buildMetadataHistoryRoutingWithOptions(ctx context.Context, dir string, man
 		if !bootstrapLoaded {
 			bootstrap, err = loadHistoryRoutingBootstrap(ctx, dir, manifest)
 			if err != nil {
-				return SegmentRef{}, false, err
+				return SegmentRef{}, false, tailMode, err
 			}
 			bootstrapLoaded = true
 		}
-		var row metadataSourceFilter
 		seeded := false
 		if bootstrap != nil {
 			if column, ok := bootstrap.columns[id]; ok && !bootstrap.metadataNonempty[column] {
@@ -585,36 +1130,25 @@ func buildMetadataHistoryRoutingWithOptions(ctx context.Context, dir string, man
 			}
 			readSources++
 			readBytes += a.Size
-			row, err = metadataHistorySourceFilter(ctx, dir, h, a)
 		}
-		attempts++
-		if nextTx != nil && h.ToTxNum != ^uint64(0) {
-			*nextTx = h.ToTxNum + 1
-		}
-		if errors.Is(err, errSystemHistoryRoutingBudget) {
-			// Unsupported/oversized sources remain unknown. Never repeatedly
-			// block other routing families and canonical compaction on them.
-			if attempts >= min(maxNew, metadataRoutingPageSources) {
+		pending = append(pending, metadataRoutingBuildCandidate{h: h, a: a, id: id, seeded: seeded})
+		if len(pending) >= waveSize || attempts+len(pending) >= maxSources {
+			if err := flushPending(); err != nil {
+				return SegmentRef{}, false, tailMode, err
+			}
+			if attempts >= maxSources {
 				break
 			}
-			continue
 		}
-		if err != nil {
-			return SegmentRef{}, false, err
-		}
-		if len(rows) == 0 {
-			from = h.FromTxNum
-		}
-		to = h.ToTxNum
-		rows[id] = row
-		if attempts >= min(maxNew, metadataRoutingPageSources) {
-			break
-		}
+	}
+	if err := flushPending(); err != nil {
+		return SegmentRef{}, false, tailMode, err
 	}
 	if len(rows) == 0 {
-		return SegmentRef{}, false, nil
+		return SegmentRef{}, false, tailMode, nil
 	}
-	return writeMetadataHistoryRoutingPage(ctx, dir, from, to, rows)
+	ref, built, err := writeMetadataHistoryRoutingPage(ctx, dir, from, to, rows)
+	return ref, built, tailMode, err
 }
 
 func writeMetadataHistoryRoutingPage(ctx context.Context, dir string, from, to uint64, rows map[[32]byte]metadataSourceFilter) (SegmentRef, bool, error) {
@@ -880,19 +1414,30 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 	if err != nil {
 		return false, err
 	}
-	count, indexed := 0, false
+	var (
+		count          int
+		indexed        bool
+		maxCoveredToTx uint64
+		maxHistoryTo   uint64
+	)
 	for _, ref := range m.Segments {
 		if ref.Kind == SegmentMetadataHistoryRouting {
 			indexed = true
+			if ref.ToTxNum > maxCoveredToTx {
+				maxCoveredToTx = ref.ToTxNum
+			}
 		}
 		if ref.Kind == SegmentHistory && ref.normalizedDataset() == SegmentDatasetStateDomainChange {
 			count++
+			if isStateDomainChangeBinarySegmentPath(ref.Path) && ref.ToTxNum > maxHistoryTo {
+				maxHistoryTo = ref.ToTxNum
+			}
 		}
 	}
 	if count < systemHistoryRoutingMaxNewSources && !indexed {
 		return false, nil
 	}
-	if !busy && indexed {
+	runCoalesce := func() (bool, error) {
 		coalesced, ok, err := coalesceMetadataHistoryRoutingContext(
 			ctx,
 			dir,
@@ -901,25 +1446,35 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 			metadataRoutingCoalesceMaxInputPagesPerPass,
 			metadataRoutingCoalesceMaxDuration,
 		)
-		if err != nil {
+		if err != nil || !ok {
 			return false, err
 		}
-		if ok {
-			if err := contextError(ctx); err != nil {
-				for _, ref := range coalesced {
-					removeUnreferencedBuiltRoutingFile(dir, m, ref)
-				}
-				return false, err
+		if err := contextError(ctx); err != nil {
+			for _, ref := range coalesced {
+				removeUnreferencedBuiltRoutingFile(dir, m, ref)
 			}
-			if _, err := NewAggregator(dir).Integrate(m.VisibleTxStart, m.VisibleTxEnd, coalesced); err != nil {
-				for _, ref := range coalesced {
-					removeUnreferencedBuiltRoutingFile(dir, m, ref)
-				}
-				return false, err
+			return false, err
+		}
+		if _, err := NewAggregator(dir).Integrate(m.VisibleTxStart, m.VisibleTxEnd, coalesced); err != nil {
+			for _, ref := range coalesced {
+				removeUnreferencedBuiltRoutingFile(dir, m, ref)
 			}
-			return true, nil
+			return false, err
+		}
+		return true, nil
+	}
+
+	tailUncovered := indexed && maxHistoryTo > maxCoveredToTx
+	// Once the tail is caught up (maxCoveredToTx >= maxHistoryTo), preserve the
+	// existing order: coalesce fragmented small pages before interior repair.
+	// While uncovered tail history exists, build the tail first so old small
+	// pages never starve recent ContractMetadata routing.
+	if !busy && indexed && !tailUncovered {
+		if built, err := runCoalesce(); err != nil || built {
+			return built, err
 		}
 	}
+
 	metadataRoutingRefreshCursor.Lock()
 	start := uint64(0)
 	if metadataRoutingRefreshCursor.dir == dir {
@@ -927,18 +1482,34 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 	}
 	metadataRoutingRefreshCursor.Unlock()
 	next := start
-	minTailRows := 0
-	if busy {
-		minTailRows = systemHistoryRoutingMaxNewSources
+	maxNew := metadataRoutingPageSources
+	work := smallSystemRoutingWorkLimit{bytes: metadataRoutingBusyMaxBytes, duration: metadataRoutingBusyMaxDuration}
+	minTailRows := systemHistoryRoutingMaxNewSources
+	if !busy {
+		maxNew = metadataRoutingMaxShardSources
+		work = smallSystemRoutingWorkLimit{bytes: metadataRoutingIdleMaxBytes, duration: metadataRoutingIdleMaxDuration}
+		minTailRows = 0
 	}
-	ref, built, err := buildMetadataHistoryRoutingWithOptions(ctx, dir, m, metadataRoutingPageSources, start, &next, smallSystemRoutingWorkLimit{bytes: 128 << 20, duration: 2 * time.Second}, minTailRows)
+	ref, built, tailMode, err := buildMetadataHistoryRoutingInternal(ctx, dir, m, maxNew, start, &next, work, minTailRows, !busy)
 	if err == nil {
 		metadataRoutingRefreshCursor.Lock()
-		metadataRoutingRefreshCursor.dir, metadataRoutingRefreshCursor.nextTx = dir, next
+		if tailMode && built {
+			if metadataRoutingRefreshCursor.dir == dir && metadataRoutingRefreshCursor.nextTx > maxCoveredToTx {
+				metadataRoutingRefreshCursor.nextTx = 0
+			}
+		} else {
+			metadataRoutingRefreshCursor.dir, metadataRoutingRefreshCursor.nextTx = dir, next
+		}
 		metadataRoutingRefreshCursor.Unlock()
 	}
-	if err != nil || !built {
+	if err != nil {
 		return false, err
+	}
+	if !built {
+		if !busy && indexed && tailUncovered {
+			return runCoalesce()
+		}
+		return false, nil
 	}
 	if err := contextError(ctx); err != nil {
 		removeUnreferencedBuiltRoutingFile(dir, m, ref)
