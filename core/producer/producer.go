@@ -40,10 +40,13 @@ type Producer struct {
 	// Consensus production safety gates matching java-tron DposTask +
 	// StateManager: sync-caught-up gate, active-sync callback, backup
 	// Master/Slave coordination, and duplicate witness self-pause state.
-	needSyncCheck atomic.Bool
-	isSyncingFn   func() bool
-	backup        *BackupManager
-	nowMsFn       func() int64
+	needSyncCheck           atomic.Bool
+	isSyncingFn             func() bool
+	backup                  *BackupManager
+	nowMsFn                 func() int64
+	minParticipationRate    int
+	minParticipationRateSet bool
+	produceTimeoutPercent   int
 
 	stateMu         sync.Mutex
 	lastSelfBlockID types.BlockID
@@ -68,8 +71,9 @@ type Producer struct {
 	productionFailureSuppressed     uint64
 	productionFailureLastSummary    time.Time
 
-	quit chan struct{}
-	wg   sync.WaitGroup
+	quit     chan struct{}
+	stopOnce sync.Once
+	wg       sync.WaitGroup
 
 	// BlockCallback is called after a new block is produced and inserted.
 	// Used by the P2P layer to broadcast the block to peers.
@@ -88,12 +92,15 @@ func New(chain *core.BlockChain, pool *txpool.TxPool, engine *dpos.DPoS, witness
 		},
 	}
 	return &Producer{
-		chain:              chain,
-		pool:               pool,
-		engine:             engine,
-		miners:             miners,
-		primaryWitnessAddr: signerAddr,
-		quit:               make(chan struct{}),
+		chain:                   chain,
+		pool:                    pool,
+		engine:                  engine,
+		miners:                  miners,
+		primaryWitnessAddr:      signerAddr,
+		minParticipationRate:    params.MinParticipationRate,
+		minParticipationRateSet: true,
+		produceTimeoutPercent:   params.BlockProduceTimeoutPercent,
+		quit:                    make(chan struct{}),
 	}
 }
 
@@ -180,6 +187,52 @@ func (p *Producer) SetNeedSyncCheck(enabled bool) {
 		return
 	}
 	p.needSyncCheck.Store(enabled)
+}
+
+// SetMinParticipationRate configures the minimum rolling 128-slot fill rate
+// percentage (0..100) required to produce blocks (java-tron
+// node.minParticipationRate). Must be called before Start.
+func (p *Producer) SetMinParticipationRate(pct int) {
+	if p == nil {
+		return
+	}
+	if pct < 0 {
+		pct = 0
+	} else if pct > 100 {
+		pct = 100
+	}
+	p.minParticipationRate = pct
+	p.minParticipationRateSet = true
+}
+
+func (p *Producer) minParticipationRatePct() int {
+	if p != nil && p.minParticipationRateSet {
+		return p.minParticipationRate
+	}
+	return params.MinParticipationRate
+}
+
+// SetProduceTimeoutPercent configures the percentage (30..100) of the 1500ms
+// half-slot window allowed for transaction packing (java-tron
+// NodeConfig.java:422-428 clamps node.blockProducedTimeOut to [30, 100],
+// default 50 = 750ms). Must be called before Start.
+func (p *Producer) SetProduceTimeoutPercent(pct int) {
+	if p == nil {
+		return
+	}
+	if pct < 30 {
+		pct = 30
+	} else if pct > 100 {
+		pct = 100
+	}
+	p.produceTimeoutPercent = pct
+}
+
+func (p *Producer) produceTimeoutPct() int {
+	if p != nil && p.produceTimeoutPercent > 0 {
+		return p.produceTimeoutPercent
+	}
+	return params.BlockProduceTimeoutPercent
 }
 
 // SetSyncingFunc installs an optional predicate reporting whether the P2P sync
@@ -283,21 +336,47 @@ func (p *Producer) Start() error {
 }
 
 func (p *Producer) Stop() error {
-	close(p.quit)
-	p.wg.Wait()
-	log.Info("Block producer stopped")
+	p.stopOnce.Do(func() {
+		close(p.quit)
+		p.wg.Wait()
+		log.Info("Block producer stopped")
+	})
 	return nil
+}
+
+// nextSlotWakeDelay computes the exact duration until the next wake.
+// While needSyncCheck is active, polls every 1s (matching java-tron
+// DposTask.java:53-63) so a caught-up SR clears the gate between slot
+// boundaries instead of missing a full 3s turn. Once caught up, wakes at the
+// exact 3-second DPoS slot boundary relative to genesis.
+func (p *Producer) nextSlotWakeDelay() time.Duration {
+	if p.needSyncCheck.Load() {
+		return time.Second
+	}
+	now := p.nowMs()
+	genesisTime := p.chain.GenesisTimestamp()
+	interval := int64(params.BlockProducedInterval)
+	offset := (now - genesisTime) % interval
+	if offset < 0 {
+		offset += interval
+	}
+	remain := interval - offset
+	if remain <= 0 {
+		remain = interval
+	}
+	return time.Duration(remain) * time.Millisecond
 }
 
 func (p *Producer) loop() {
 	defer p.wg.Done()
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
+	timer := time.NewTimer(p.nextSlotWakeDelay())
+	defer timer.Stop()
 
 	for {
 		select {
-		case <-ticker.C:
+		case <-timer.C:
 			p.tryProduceBlock()
+			timer.Reset(p.nextSlotWakeDelay())
 		case <-p.quit:
 			return
 		}
@@ -344,8 +423,9 @@ func (p *Producer) tryProduceBlock() {
 		return
 	}
 
-	// Align to slot boundary relative to genesis
-	slotTimestamp := ((now-genesisTime)/interval)*interval + genesisTime
+	// Align to slot boundary relative to genesis with +50ms early-wake
+	// tolerance matching java-tron DposTask.java:103 (dposSlot.getSlot(now + 50)).
+	slotTimestamp := ((now+50-genesisTime)/interval)*interval + genesisTime
 
 	// Check duplicate production
 	currentSlot := dpos.AbsoluteSlot(slotTimestamp, genesisTime)
@@ -380,7 +460,7 @@ func (p *Producer) tryProduceBlock() {
 	// BLOCK_FILLED_SLOTS rate has dropped below the threshold. Mirrors
 	// java-tron consensus/dpos/StateManager.java:54-59 invoked from
 	// DposTask.produceBlock (DposTask.java:89-92).
-	if skip, rate := shouldSkipLowParticipation(p.chain); skip {
+	if skip, rate := shouldSkipLowParticipationWithThreshold(p.chain, p.minParticipationRatePct()); skip {
 		p.reportLowParticipation(currentSlot, rate, time.Now())
 		return
 	} else {
@@ -388,8 +468,8 @@ func (p *Producer) tryProduceBlock() {
 	}
 
 	// Match java-tron DposTask.produceBlock (lines 115-116): cap transaction
-	// packing at 50% of the half-slot window (slotTimestamp + 750ms default).
-	deadlineMs := slotTimestamp + (interval/2)*int64(params.BlockProduceTimeoutPercent)/100
+	// packing at produceTimeoutPct% of the half-slot window (750ms default).
+	deadlineMs := slotTimestamp + (interval/2)*int64(p.produceTimeoutPct())/100
 	produceStart := time.Now()
 	if err := p.produceBlockForMiner(miner, slotTimestamp, deadlineMs); err != nil {
 		p.reportProduceFailure(currentSlot, slotTimestamp, time.Since(produceStart), err, time.Now())
@@ -418,7 +498,7 @@ func (p *Producer) reportLowParticipation(slot, rate int64, now time.Time) {
 		log.Warn("Block production paused by low participation",
 			"slot", slot,
 			"ratePct", rate,
-			"thresholdPct", params.MinParticipationRate)
+			"thresholdPct", p.minParticipationRatePct())
 		return
 	}
 	if now.Sub(p.lowParticipationLastSummary) < producerWarningSummaryInterval {
@@ -427,7 +507,7 @@ func (p *Producer) reportLowParticipation(slot, rate int64, now time.Time) {
 	log.Warn("Low participation continues",
 		"slot", slot,
 		"ratePct", rate,
-		"thresholdPct", params.MinParticipationRate,
+		"thresholdPct", p.minParticipationRatePct(),
 		"skippedSlotsSinceLastReport", p.lowParticipationSkippedSlots,
 		"retryAttemptsSuppressed", p.lowParticipationRetrySuppressed,
 		"stateDuration", now.Sub(p.lowParticipationSince).Round(time.Second))
@@ -443,7 +523,7 @@ func (p *Producer) reportLowParticipationRecovery(slot, rate int64, now time.Tim
 	log.Info("Block production resumed after low participation",
 		"slot", slot,
 		"ratePct", rate,
-		"thresholdPct", params.MinParticipationRate,
+		"thresholdPct", p.minParticipationRatePct(),
 		"stateDuration", now.Sub(p.lowParticipationSince).Round(time.Second),
 		"skippedSlotsSinceLastReport", p.lowParticipationSkippedSlots,
 		"retryAttemptsSuppressed", p.lowParticipationRetrySuppressed)
@@ -517,8 +597,12 @@ func productionSlotForTimestamp(chain *core.BlockChain, timestamp int64) int64 {
 // caller can log it. Comparison is strict less-than to match java-tron
 // StateManager.java:56 (`participation < minParticipationRate`).
 func shouldSkipLowParticipation(chain *core.BlockChain) (bool, int64) {
+	return shouldSkipLowParticipationWithThreshold(chain, params.MinParticipationRate)
+}
+
+func shouldSkipLowParticipationWithThreshold(chain *core.BlockChain, thresholdPct int) (bool, int64) {
 	rate := chain.DynProps().CalculateFilledSlotsCount()
-	return rate < int64(params.MinParticipationRate), rate
+	return rate < int64(thresholdPct), rate
 }
 
 func (p *Producer) produceBlock(witnessAddr tcommon.Address, timestamp int64) error {
@@ -538,47 +622,74 @@ func (p *Producer) produceBlockWithDeadline(witnessAddr tcommon.Address, timesta
 
 func (p *Producer) produceBlockForMiner(miner Miner, timestamp int64, deadlineMs int64) error {
 	produceStart := time.Now()
-	result, err := core.BuildBlockWithOptions(p.chain, p.pool, miner.WitnessAddr, timestamp, core.BuildBlockOptions{
+	var prevSelfID types.BlockID
+	var recordedSelf bool
+
+	result, err := p.chain.ProduceBlock(p.pool, miner.WitnessAddr, timestamp, core.BuildBlockOptions{
 		DeadlineMs: deadlineMs,
 		SignerAddr: miner.SignerAddr,
 		NowFunc:    p.nowMsFn,
+		PreBuildCheck: func() error {
+			// Re-verify production authority, duplicate-witness pause, and
+			// slot/schedule under chainmu so a concurrent MASTER->SLAVER
+			// failover or competing block arrival cannot slip a stale-authority
+			// block onto the chain (java-tron DposTask.java:89-118).
+			if p.backup != nil && !p.backup.IsMaster() {
+				return fmt.Errorf("backup demoted from MASTER")
+			}
+			now := p.nowMs()
+			if p.isDupWitness(now) {
+				return fmt.Errorf("paused by duplicate witness detection")
+			}
+			if head := p.chain.CurrentBlock(); head != nil && now < head.Timestamp() {
+				return fmt.Errorf("clock behind chain head")
+			}
+			if skip, rate := shouldSkipLowParticipationWithThreshold(p.chain, p.minParticipationRatePct()); skip {
+				return fmt.Errorf("low participation (%d%% < %d%%)", rate, p.minParticipationRatePct())
+			}
+			if p.engine != nil {
+				headSlot := productionSlotForTimestamp(p.chain, timestamp)
+				if headSlot <= 0 {
+					return fmt.Errorf("slot %d superseded by newer head", headSlot)
+				}
+				scheduled, err := p.engine.GetScheduledWitness(headSlot)
+				if err != nil {
+					return err
+				}
+				if scheduled != miner.WitnessAddr {
+					return fmt.Errorf("scheduled witness changed to %s", scheduled.Hex())
+				}
+			}
+			return nil
+		},
+	}, func(block *types.Block) error {
+		if err := core.SignBlock(block, miner.Key); err != nil {
+			return err
+		}
+		// Record self-produced block ID before InsertBlock so ObserveBlock
+		// wired via AddBlockReceivedHook recognizes this block as self-generated.
+		p.stateMu.Lock()
+		prevSelfID = p.lastSelfBlockID
+		p.lastSelfBlockID = block.ID()
+		recordedSelf = true
+		p.stateMu.Unlock()
+		return nil
 	})
 	if err != nil {
+		if recordedSelf {
+			p.stateMu.Lock()
+			p.lastSelfBlockID = prevSelfID
+			p.stateMu.Unlock()
+		}
 		return err
 	}
 	block := result.Block
 
-	// Evict transactions that failed validation
+	// Included and failed transactions were already evicted inside ProduceBlock
+	// while chainmu was held (preventing a concurrent reorg race).
 	if len(result.FailedTxIDs) > 0 {
-		p.pool.RemoveBatch(result.FailedTxIDs)
 		log.Debug("Evicted invalid transactions from pool",
 			"count", len(result.FailedTxIDs))
-	}
-
-	if err := core.SignBlock(block, miner.Key); err != nil {
-		return err
-	}
-
-	// Record self-produced block ID before InsertBlock so ObserveBlock wired
-	// via AddBlockHook recognizes this block as self-generated.
-	p.stateMu.Lock()
-	prevSelfID := p.lastSelfBlockID
-	p.lastSelfBlockID = block.ID()
-	p.stateMu.Unlock()
-
-	if err := p.chain.InsertBlock(block); err != nil {
-		p.stateMu.Lock()
-		p.lastSelfBlockID = prevSelfID
-		p.stateMu.Unlock()
-		return err
-	}
-
-	var hashes []tcommon.Hash
-	for _, tx := range block.Transactions() {
-		hashes = append(hashes, tx.Hash())
-	}
-	if len(hashes) > 0 {
-		p.pool.RemoveBatch(hashes)
 	}
 	// Prune cross-block permission-updated owner entries once no pending txs
 	// for those owners remain in the pool (java-tron Manager.ownerAddressSet

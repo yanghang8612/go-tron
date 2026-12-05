@@ -1330,6 +1330,7 @@ func (s *Server) DeployContract(_ context.Context, in *contractpb.CreateSmartCon
 		newContract.CallValue,
 		newContract.Name,
 		newContract.ConsumeUserResourcePercent,
+		newContract.OriginEnergyLimit,
 	)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())

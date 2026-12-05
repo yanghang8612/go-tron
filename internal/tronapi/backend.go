@@ -218,7 +218,7 @@ type Backend interface {
 	// Transaction building
 	BuildTransferTransaction(owner, to common.Address, amount int64) (*corepb.Transaction, error)
 	BuildDeployContractTransaction(owner common.Address, abi string, bytecode []byte,
-		feeLimit int64, callValue int64, name string, consumePercent int64) (*corepb.Transaction, error)
+		feeLimit int64, callValue int64, name string, consumePercent int64, originEnergyLimit int64) (*corepb.Transaction, error)
 	BuildTriggerContractTransaction(owner, contract common.Address, data []byte,
 		feeLimit int64, callValue int64) (*corepb.Transaction, *TriggerResult, error)
 	EstimateEnergy(owner, contract common.Address, data []byte) (int64, error)

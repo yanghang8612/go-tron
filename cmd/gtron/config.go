@@ -185,15 +185,55 @@ func stateSnapshotsDir(dataDir string) string {
 }
 
 func parseWitnessKey(ctx *cli.Context) (*ecdsa.PrivateKey, error) {
-	hexKey := ctx.String("witness.key")
+	hexKey := strings.TrimSpace(ctx.String("witness.key"))
 	if hexKey == "" {
-		return nil, fmt.Errorf("--witness.key is required when --witness is set")
+		if path := strings.TrimSpace(ctx.String("witness.keys-file")); path != "" {
+			keys, err := parseWitnessKeysFile(path)
+			if err != nil {
+				return nil, fmt.Errorf("witness.keys-file: %w", err)
+			}
+			return keys[0], nil
+		}
+		return nil, fmt.Errorf("--witness.key (or GTRON_WITNESS_KEY / --witness.keys-file) is required when --witness is set")
 	}
+	hexKey = strings.TrimPrefix(strings.TrimPrefix(hexKey, "0x"), "0X")
 	keyBytes, err := hex.DecodeString(hexKey)
 	if err != nil {
 		return nil, fmt.Errorf("invalid hex key: %w", err)
 	}
 	return crypto.BytesToPrivateKey(keyBytes)
+}
+
+type producerTuning struct {
+	NeedSyncCheck         bool
+	MinParticipationRate  int
+	ProduceTimeoutPercent int
+}
+
+func resolveProducerTuning(ctx *cli.Context) (producerTuning, error) {
+	needSyncCheck := ctx.Bool("block.need-sync-check")
+	if ctx.Bool("dev") && !ctx.IsSet("block.need-sync-check") {
+		needSyncCheck = false
+	}
+	minPart := ctx.Int("witness.min-participation-rate")
+	if ctx.Bool("dev") && !ctx.IsSet("witness.min-participation-rate") {
+		minPart = 0
+	}
+	if minPart < 0 || minPart > 100 {
+		return producerTuning{}, fmt.Errorf("--witness.min-participation-rate must be between 0 and 100, got %d", minPart)
+	}
+	timeoutPct := ctx.Int("witness.produce-timeout-percent")
+	// Match java-tron NodeConfig.java:422-428: clamp blockProducedTimeOut to [30, 100].
+	if timeoutPct < 30 {
+		timeoutPct = 30
+	} else if timeoutPct > 100 {
+		timeoutPct = 100
+	}
+	return producerTuning{
+		NeedSyncCheck:         needSyncCheck,
+		MinParticipationRate:  minPart,
+		ProduceTimeoutPercent: timeoutPct,
+	}, nil
 }
 
 // parseWitnessAddress parses a TRON Base58Check address, 41-prefixed 21-byte

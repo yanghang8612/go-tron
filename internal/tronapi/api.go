@@ -630,6 +630,7 @@ func (api *API) deployContract(w http.ResponseWriter, r *http.Request) {
 		CallValue                  int64  `json:"call_value"`
 		Name                       string `json:"name"`
 		ConsumeUserResourcePercent int64  `json:"consume_user_resource_percent"`
+		OriginEnergyLimit          int64  `json:"origin_energy_limit"`
 		Visible                    bool   `json:"visible"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -649,7 +650,7 @@ func (api *API) deployContract(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tx, err := api.backend.BuildDeployContractTransaction(owner, body.ABI, bytecode,
-		body.FeeLimit, body.CallValue, body.Name, body.ConsumeUserResourcePercent)
+		body.FeeLimit, body.CallValue, body.Name, body.ConsumeUserResourcePercent, body.OriginEnergyLimit)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
