@@ -41,11 +41,20 @@ func (bc *BlockChain) materializeForkLCA(target *types.Block) error {
 	return bc.replayForkLCALocked(target, root)
 }
 
+// maxLiveForkGenesisReplayHeight caps live switchFork fallback to full
+// from-genesis replay so a production node holding chainmu can never wipe and
+// replay tens of millions of blocks on-line. Deep durable rewinds must run via
+// the offline restart-from command instead.
+const maxLiveForkGenesisReplayHeight = 4096
+
 // replayForkLCALocked is the rare missing-history or cross-maintenance path. It reuses the normal in-place
 // reset/stored replay pipeline, guarded by a synced unpublished marker. It does
 // not clone a full database, persist historical accumulators, or emit hooks for
 // the already canonical prefix. Any uncertain storage result poisons the node.
 func (bc *BlockChain) replayForkLCALocked(target *types.Block, expectedRoot [32]byte) (retErr error) {
+	if target != nil && target.Number() > maxLiveForkGenesisReplayHeight {
+		return fmt.Errorf("live fork switch refuses full genesis replay to height %d (> %d); run offline restart-from instead", target.Number(), maxLiveForkGenesisReplayHeight)
+	}
 	// Fresh production uses direct history. Legacy staging ownership cannot be
 	// reset live; reject before a marker or any destructive mutation.
 	if bc.historyStaging.Load() != nil {

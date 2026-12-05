@@ -405,18 +405,26 @@ func useAssetAccountNet(statedb *state.StateDB, dynProps *state.DynamicPropertie
 	if !chargeStakedNet(statedb, dynProps, issuer, txSize, resourceTime) {
 		return false, nil
 	}
-	statedb.SetLatestOperationTime(sender, prevBlockTime)
+	// Match java-tron BandwidthProcessor.useAssetAccountNet (lines 424-425):
+	// Java compares sender and issuer via separate AccountCapsule loads and puts
+	// issuerAccountCapsule AFTER accountCapsule. When sender == issuer, that
+	// second put overwrites accountCapsule's latestOperationTime and
+	// freeAssetNetUsage[V2]/latestAssetOperationTime[V2] updates, preserving
+	// only the issuer's staked netUsage/latestConsumeTime update.
+	if sender != issuer {
+		statedb.SetLatestOperationTime(sender, prevBlockTime)
 
-	newFreeAssetUsage := recoveredFreeAssetUsage + txSize
-	if dynProps.AllowSameTokenName() {
-		statedb.SetFreeAssetNetUsageV2(sender, tokenIDStr, newFreeAssetUsage)
-		statedb.SetLatestAssetOperationTimeV2(sender, tokenIDStr, resourceTime)
-	} else {
-		tokenName := string(c.AssetName)
-		statedb.SetFreeAssetNetUsage(sender, tokenName, newFreeAssetUsage)
-		statedb.SetLatestAssetOperationTime(sender, tokenName, resourceTime)
-		statedb.SetFreeAssetNetUsageV2(sender, tokenIDStr, newFreeAssetUsage)
-		statedb.SetLatestAssetOperationTimeV2(sender, tokenIDStr, resourceTime)
+		newFreeAssetUsage := recoveredFreeAssetUsage + txSize
+		if dynProps.AllowSameTokenName() {
+			statedb.SetFreeAssetNetUsageV2(sender, tokenIDStr, newFreeAssetUsage)
+			statedb.SetLatestAssetOperationTimeV2(sender, tokenIDStr, resourceTime)
+		} else {
+			tokenName := string(c.AssetName)
+			statedb.SetFreeAssetNetUsage(sender, tokenName, newFreeAssetUsage)
+			statedb.SetLatestAssetOperationTime(sender, tokenName, resourceTime)
+			statedb.SetFreeAssetNetUsageV2(sender, tokenIDStr, newFreeAssetUsage)
+			statedb.SetLatestAssetOperationTimeV2(sender, tokenIDStr, resourceTime)
+		}
 	}
 
 	newPublicUsage := recoveredPublicUsage + txSize
@@ -446,6 +454,9 @@ func useAssetAccountNet(statedb *state.StateDB, dynProps *state.DynamicPropertie
 
 func resolveBandwidthAsset(statedb *state.StateDB, dynProps *state.DynamicProperties, assetName []byte) (state.AssetBandwidthView, error) {
 	if dynProps.AllowSameTokenName() {
+		if !isCanonicalNumericAssetID(assetName) {
+			return state.AssetBandwidthView{}, fmt.Errorf("invalid asset_name: not a numeric ID")
+		}
 		tokenID, err := strconv.ParseInt(string(assetName), 10, 64)
 		if err != nil {
 			return state.AssetBandwidthView{}, fmt.Errorf("invalid asset_name: not a numeric ID")
@@ -474,6 +485,21 @@ func resolveBandwidthAsset(statedb *state.StateDB, dynProps *state.DynamicProper
 		}
 	}
 	return state.AssetBandwidthView{}, fmt.Errorf("asset [%s] does not exist", assetName)
+}
+
+// isCanonicalNumericAssetID mirrors java-tron TransactionUtil.isNumber:
+// non-empty ASCII digits with no leading zero on multi-digit strings (rejects
+// "+1000001", "01000001", "-1", etc.).
+func isCanonicalNumericAssetID(b []byte) bool {
+	if len(b) == 0 || (len(b) > 1 && b[0] == '0') {
+		return false
+	}
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // consumeBandwidthForCreateNewAccount charges bandwidth for txs that

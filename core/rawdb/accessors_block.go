@@ -89,6 +89,13 @@ func DeleteBlockBody(db ethdb.KeyValueWriter, number uint64) error {
 	return db.Delete(blockKey(number))
 }
 
+// DeleteBlockNumberHash removes the recent block-number-to-hash ring entry for
+// number so an orphaned or crashed block cannot serve a stale hash before
+// replacement.
+func DeleteBlockNumberHash(db ethdb.KeyValueWriter, number uint64) error {
+	return db.Delete(blockNumberHashKey(number))
+}
+
 // ReadBlock returns the block at the given number, consulting the freezer
 // first for any block below the ancient cutoff and falling back to the
 // hot KV store otherwise. Returns nil if the block is unknown in both

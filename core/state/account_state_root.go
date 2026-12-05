@@ -9,6 +9,7 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/trie/trienode"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/proto"
 )
@@ -46,6 +47,16 @@ func (s *StateDB) JavaAccountStateRoot(parentRoot tcommon.Hash, mark int) (tcomm
 			}
 		case *accountScalarChange:
 			touched[change.address] = struct{}{}
+		case kvChange:
+			if domain, _, ok := splitKVCompositeKeyString(change.mapKey); ok && isJavaAccountStoreKVDomain(domain) {
+				touched[change.address] = struct{}{}
+			}
+		case *kvChange:
+			if change != nil {
+				if domain, _, ok := splitKVCompositeKeyString(change.mapKey); ok && isJavaAccountStoreKVDomain(domain) {
+					touched[change.address] = struct{}{}
+				}
+			}
 		}
 	}
 	if len(touched) == 0 {
@@ -99,6 +110,10 @@ func (s *StateDB) JavaAccountStateRoot(parentRoot tcommon.Hash, mark int) (tcomm
 		}
 	}
 	return tcommon.Hash(root), nil
+}
+
+func isJavaAccountStoreKVDomain(domain kvdomains.KVDomain) bool {
+	return domain >= kvdomains.AccountPermissionAux && domain <= kvdomains.AccountTronPowerAux
 }
 
 func normalizeJavaAccountRoot(root tcommon.Hash) ethcommon.Hash {

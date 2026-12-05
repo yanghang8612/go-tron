@@ -187,7 +187,7 @@ func (p *canonicalBlockExecution) FlushLatestUpTo(cutoff int64) error {
 // Finish. Bulk sync intentionally skips this: its tx- rows are rebuilt by the
 // independent TxLookup stage after the canonical range has settled, while
 // receipt-by-ID reads fall back to the durable per-block TransactionRet row.
-func (p *canonicalBlockExecution) AdvanceTransactionLookupStage(writer ethdb.KeyValueWriter, block *types.Block) error {
+func (p *canonicalBlockExecution) AdvanceTransactionLookupStage(reader ethdb.KeyValueReader, writer ethdb.KeyValueWriter, block *types.Block) error {
 	if p == nil {
 		return fmt.Errorf("canonical block execution: nil plan")
 	}
@@ -196,6 +196,18 @@ func (p *canonicalBlockExecution) AdvanceTransactionLookupStage(writer ethdb.Key
 	}
 	if p.deferTransactionLookup {
 		return nil
+	}
+	if reader != nil {
+		row, ok, err := rawdb.ReadStageProgressRow(reader, rawdb.StageTxLookup)
+		if err != nil {
+			return fmt.Errorf("read tx lookup stage progress: %w", err)
+		}
+		// Never jump over a deferred/unindexed suffix merely because import
+		// transitioned from bulk sync to ordinary gossip or block production.
+		// The TxLookup stage must rebuild the gap first.
+		if !ok || row.BlockNum == ^uint64(0) || row.BlockNum+1 != block.Number() || (row.HasBlockHash && row.BlockHash != block.ParentHash()) {
+			return nil
+		}
 	}
 	if err := rawdb.WriteStageProgressWithHash(writer, rawdb.StageTxLookup, block.Number(), block.Hash()); err != nil {
 		return fmt.Errorf("write tx lookup stage progress: %w", err)

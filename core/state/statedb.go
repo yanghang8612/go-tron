@@ -754,10 +754,11 @@ func (scope *CommitScope) prepare(generation statedomains.GenerationResolver, co
 }
 
 type commitScopeLatestReader struct {
-	atomicScope *CommitScope
-	writer      *accountKVLatestBatch
-	state       *StateDB
-	generation  statedomains.GenerationResolver
+	atomicScope                 *CommitScope
+	writer                      *accountKVLatestBatch
+	state                       *StateDB
+	generation                  statedomains.GenerationResolver
+	disableStoragePendingMetric bool
 }
 
 func (r *commitScopeLatestReader) GetLatest(owner tcommon.Address, domain kvdomains.KVDomain, key []byte) ([]byte, bool, error) {
@@ -829,7 +830,7 @@ func (r *commitScopeLatestReader) kvLatestForDecoding(owner tcommon.Address, gen
 	if r == nil || r.writer == nil {
 		return nil, false, nil
 	}
-	return r.writer.readLatestForDecoding(owner, generation, domain, key)
+	return r.writer.readLatestBorrowed(owner, generation, domain, key, !r.disableStoragePendingMetric)
 }
 
 func (r *commitScopeLatestReader) KVLatestPrefix(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte, fn func(key, value []byte) (bool, error)) error {
@@ -1388,7 +1389,18 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 	// missing account or a pending-delete object from an earlier tx in the
 	// same block.
 	s.journalAccount(addr, obj)
+	prevObj := obj
 	nextGeneration := s.nextAccountKVGeneration(addr, obj)
+	// If a contract was self-destructed and recreated in the same block, carry
+	// forward any uncommitted in-memory ContractRuntimeState (TIP-1327 dynamic
+	// energy state) without doing disk reads; prior-block ContractRuntimeState
+	// is resolved by ReadContractState walking prior generations.
+	var preservedInMemoryRuntimeState []byte
+	if nextGeneration > 0 && prevObj != nil {
+		if e, ok := lookupKVEntry(prevObj.kvDirty, kvdomains.ContractRuntimeState, contractStateKVKey); ok && !e.deleted && len(e.val) > 0 {
+			preservedInMemoryRuntimeState = append([]byte(nil), e.val...)
+		}
+	}
 	// Any exact storage sample belongs to the old object/incarnation. Settle it
 	// before replacing the stateObjects entry so the recreated account cannot
 	// produce false sampled-key reuse.
@@ -1440,6 +1452,11 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 	s.stateObjects[addr] = obj
 	s.lastStateObject = obj
 	s.touchStateObject(obj)
+	if len(preservedInMemoryRuntimeState) > 0 {
+		if err := s.SetAccountKV(addr, kvdomains.ContractRuntimeState, contractStateKVKey, preservedInMemoryRuntimeState); err != nil {
+			s.recordStateError(fmt.Sprintf("preserve contract runtime state %s", addr.Hex()), err)
+		}
+	}
 	return obj
 }
 
@@ -2139,7 +2156,9 @@ func (s *StateDB) FlushWitnesses() {
 			// in-memory record so its VoteCount/URL land — counters
 			// default to 0, which ApplyBlockStatistics will populate
 			// when the witness produces or misses.
-			_ = s.SetWitnessCapsule(w.Copy())
+			if err := s.SetWitnessCapsule(w.Copy()); err != nil {
+				s.recordStateError(fmt.Sprintf("flush new witness capsule %s", addr.Hex()), err)
+			}
 			continue
 		}
 		// Merge: only override fields the in-memory record owns.
@@ -2148,7 +2167,9 @@ func (s *StateDB) FlushWitnesses() {
 		// must not be clobbered.
 		stored.SetVoteCount(w.VoteCount())
 		stored.Proto().Url = w.URL()
-		_ = s.SetWitnessCapsule(stored)
+		if err := s.SetWitnessCapsule(stored); err != nil {
+			s.recordStateError(fmt.Sprintf("flush witness capsule %s", addr.Hex()), err)
+		}
 	}
 	clear(s.dirtyWitnesses)
 }
@@ -3595,6 +3616,10 @@ func (s *StateDB) stageFinalContractABIHistory() error {
 }
 
 // ReadContractState loads the per-contract dynamic-energy runtime state.
+// java-tron's ContractStateStore is not deleted by SELFDESTRUCT, so when a
+// contract is recreated via CREATE2 (bumping accountKVGeneration) without yet
+// having a ContractRuntimeState row in the new generation, fall back to the
+// most recent prior generation.
 func (s *StateDB) ReadContractState(addr tcommon.Address) *types.ContractState {
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
 	if obj == nil || obj.deleted {
@@ -3604,6 +3629,20 @@ func (s *StateDB) ReadContractState(addr tcommon.Address) *types.ContractState {
 	if err != nil {
 		s.recordStateError(fmt.Sprintf("read contract runtime state %s", addr.Hex()), err)
 		return nil
+	}
+	if !ok && obj.accountKVGeneration > 0 {
+		for gen := obj.accountKVGeneration; gen > 0; gen-- {
+			prevData, prevOK, prevErr := s.readAccountKVLatest(addr, gen-1, kvdomains.ContractRuntimeState, contractStateKVKey)
+			if prevErr != nil {
+				s.recordStateError(fmt.Sprintf("read prior contract runtime state %s gen %d", addr.Hex(), gen-1), prevErr)
+				return nil
+			}
+			if prevOK {
+				data = prevData
+				ok = true
+				break
+			}
+		}
 	}
 	if !ok {
 		return nil
@@ -3866,7 +3905,7 @@ func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 	for addr := range s.txFinalizeDirty {
 		txFinalizeDirty[addr] = struct{}{}
 	}
-	return &StateDB{
+	cp := &StateDB{
 		db:                                 s.db,
 		dbErr:                              s.dbErr,
 		stateObjects:                       make(map[tcommon.Address]*stateObject, accountHint),
@@ -3900,6 +3939,22 @@ func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 		codeColdHistory:         s.codeColdHistory,
 		codeColdTxNum:           s.codeColdTxNum,
 	}
+	// Clone commitScopeLatestReader per copy so concurrent shadow/speculative
+	// workers never race on the parent StateDB's stateObjects map (via r.state
+	// or r.generation) or on the non-atomic storagePendingResolved counter.
+	if csr, ok := s.accountKVLatestReader.(*commitScopeLatestReader); ok && csr != nil {
+		csrCopy := &commitScopeLatestReader{
+			atomicScope:                 csr.atomicScope,
+			writer:                      csr.writer,
+			state:                       cp,
+			disableStoragePendingMetric: true,
+		}
+		cp.accountKVLatestReader = csrCopy
+		if s.accountKVLatestIterator == csr {
+			cp.accountKVLatestIterator = csrCopy
+		}
+	}
+	return cp
 }
 
 func (s *StateDB) copyStateObjectInto(cp *StateDB, addr tcommon.Address, obj *stateObject, copyCleanStorage bool) {
@@ -4204,6 +4259,30 @@ func (s *StateDB) prepareAccountCommitPlanWithArena(addr tcommon.Address, obj *s
 		accountLatestDirty: obj.accountDirty || obj.created || obj.codeDirty || obj.accountKVGenerationDirty,
 	}
 	if plan.deleteAccount {
+		// Mirror java-tron RepositoryImpl.deleteContract: ContractStateStore
+		// (TIP-1327 dynamic energy usage/factor) survives SELFDESTRUCT. Persist
+		// any dirty ContractRuntimeState row from the destruction block so a
+		// later CREATE2 recreation observes the final block's energy usage.
+		if len(obj.kvDirty) > 0 {
+			composite := kvCompositeKeyString(kvdomains.ContractRuntimeState, contractStateKVKey)
+			if e, ok := obj.kvDirty[composite]; ok && !e.deleted {
+				if noop, known := e.latestNoop(); !(known && noop) {
+					items, pooledItems := borrowAccountKVCommitItems(1)
+					kvPlan := accountKVCommitPlanPool.Get().(*accountKVCommitPlan)
+					*kvPlan = accountKVCommitPlan{
+						items: append(items, kvCommitItem{
+							logicalKey: contractStateKVKey,
+							entry:      e,
+							domain:     kvdomains.ContractRuntimeState,
+						}),
+						pooledItems: pooledItems,
+						pooledPlan:  true,
+					}
+					plan.hadKVDirty = true
+					plan.kvPlan = kvPlan
+				}
+			}
+		}
 		return nil
 	}
 	if obj.contractMetaDirty {
@@ -4300,6 +4379,11 @@ func (s *StateDB) prepareAccountCommitPlanWithArena(addr tcommon.Address, obj *s
 func (s *StateDB) applyAccountPlanFlat(plan *accountCommitPlan, accountKVIndex accountKVIndexStore, accountKVLatestWriter statedomains.Writer) error {
 	obj := plan.obj
 	if plan.deleteAccount {
+		if plan.hadKVDirty && plan.kvPlan != nil {
+			if _, err := s.commitAccountKVLatest(obj, plan.kvPlan, accountKVLatestWriter); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 

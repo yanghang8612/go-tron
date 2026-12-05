@@ -1,0 +1,154 @@
+package core
+
+import (
+	"crypto/ecdsa"
+	"sync/atomic"
+	"testing"
+
+	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
+	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/consensus/dpos"
+	"github.com/tronprotocol/go-tron/core/state"
+	"github.com/tronprotocol/go-tron/core/txpool"
+	"github.com/tronprotocol/go-tron/core/types"
+	"github.com/tronprotocol/go-tron/crypto"
+	"github.com/tronprotocol/go-tron/params"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
+)
+
+// TestCrossReview_DoubleShutdownSolidOnlyPreservesDurableHead verifies
+// opus-storage P0-1 / codex Core #1: on a multi-SR node with
+// flushSolidifiedOnClose=true, if the node restarts from a durable commitment
+// head S whose stored DP reports an earlier solid height S' < S, a second
+// orderly Close() must NOT delete metadata for S (so a third startup succeeds).
+func TestCrossReview_DoubleShutdownSolidOnlyPreservesDurableHead(t *testing.T) {
+	keys := make([]*ecdsa.PrivateKey, 3)
+	addrs := make([]tcommon.Address, 3)
+	witnesses := make([]params.GenesisWitness, 3)
+	accounts := make([]params.GenesisAccount, 3)
+	for i := 0; i < 3; i++ {
+		k, err := crypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys[i] = k
+		addrs[i] = crypto.PubkeyToAddress(&k.PublicKey)
+		witnesses[i] = params.GenesisWitness{Address: addrs[i], VoteCount: int64(100 - i), URL: "http://sr"}
+		accounts[i] = params.GenesisAccount{Address: addrs[i], Balance: 100_000_000}
+	}
+
+	diskdb := ethrawdb.NewMemoryDatabase()
+	genesis := &params.Genesis{
+		Config:    params.MainnetChainConfig,
+		Timestamp: 0,
+		Accounts:  accounts,
+		Witnesses: witnesses,
+		DynamicProperties: map[string]int64{
+			"maintenance_time_interval": 21_600_000,
+			"next_maintenance_time":     21_600_000,
+		},
+	}
+	if _, _, err := SetupGenesisBlock(diskdb, genesis); err != nil {
+		t.Fatal(err)
+	}
+	bc1, err := NewBlockChain(diskdb, state.NewDatabase(diskdb), genesis.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine1 := dpos.New(bc1)
+	bc1.SetEngine(engine1)
+
+	// Produce 6 blocks across the 3 SRs so solid advances (to ~4) while head=6.
+	pool := txpool.New()
+	keyByAddr := map[tcommon.Address]*ecdsa.PrivateKey{
+		addrs[0]: keys[0], addrs[1]: keys[1], addrs[2]: keys[2],
+	}
+	for i := 1; i <= 6; i++ {
+		ts := int64(i) * int64(params.BlockProducedInterval)
+		head := bc1.CurrentBlock()
+		slot := dpos.SlotForTime(ts, head.Timestamp(), 0, false, 2)
+		w, err := engine1.GetScheduledWitness(slot)
+		if err != nil {
+			t.Fatalf("slot %d: %v", i, err)
+		}
+		res, err := BuildBlock(bc1, pool, w, ts)
+		if err != nil {
+			t.Fatalf("build %d: %v", i, err)
+		}
+		if err := SignBlock(res.Block, keyByAddr[w]); err != nil {
+			t.Fatal(err)
+		}
+		if err := bc1.InsertBlock(res.Block); err != nil {
+			t.Fatalf("insert %d: %v", i, err)
+		}
+	}
+	// First Close() with solid-only enabled flushes up to solid S (e.g. 4).
+	bc1.SetFlushSolidifiedOnClose(true)
+	if err := bc1.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+
+	// Reopen: stored DP at S has solid S' < S! Immediately Close() again.
+	bc2, err := NewBlockChain(diskdb, state.NewDatabase(diskdb), genesis.Config)
+	if err != nil {
+		t.Fatalf("second startup: %v", err)
+	}
+	headAfterFirstClose := bc2.CurrentBlock().Number()
+	bc2.SetFlushSolidifiedOnClose(true)
+	if err := bc2.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+
+	// Third startup MUST succeed at the exact same durable head!
+	bc3, err := NewBlockChain(diskdb, state.NewDatabase(diskdb), genesis.Config)
+	if err != nil {
+		t.Fatalf("third startup failed after double solid-only Close: %v", err)
+	}
+	defer bc3.Close()
+	if got := bc3.CurrentBlock().Number(); got != headAfterFirstClose {
+		t.Fatalf("third startup head = %d, want %d", got, headAfterFirstClose)
+	}
+}
+
+// TestCrossReview_UnauthenticatedHeaderDoesNotTriggerObserveBlock verifies
+// opus-storage P0-3 / codex Core #5: a forged block claiming a victim SR's
+// witness_address with an invalid signature must NOT invoke blockReceivedHooks
+// (preventing remote 81s DUP_WITNESS production DoS).
+func TestCrossReview_UnauthenticatedHeaderDoesNotTriggerObserveBlock(t *testing.T) {
+	bc, _, err := setupVerifyChain(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Close()
+	victimSR := bc.ActiveWitnesses()[0]
+	attackerKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var hookCalls atomic.Int32
+	bc.AddBlockReceivedHook(func(*types.Block) {
+		hookCalls.Add(1)
+	})
+
+	forged := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         1,
+				ParentHash:     bc.CurrentBlock().Hash().Bytes(),
+				Timestamp:      int64(params.BlockProducedInterval),
+				WitnessAddress: victimSR.Bytes(),
+				Version:        params.BlockVersion,
+			},
+		},
+	})
+	if err := SignBlock(forged, attackerKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := bc.InsertBlock(forged); err == nil {
+		t.Fatal("expected forged block to be rejected")
+	}
+	if got := hookCalls.Load(); got != 0 {
+		t.Fatalf("blockReceivedHook fired %d times on unauthenticated block, want 0", got)
+	}
+}

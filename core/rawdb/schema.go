@@ -1138,6 +1138,11 @@ func stateAccountLatestLogicalPrefix(ownerPrefix []byte) []byte {
 	return append(k, ownerPrefix...)
 }
 
+// StateCodeKey returns the physical key for a content-addressed contract bytecode row.
+func StateCodeKey(hash common.Hash) []byte {
+	return stateCodeKey(hash)
+}
+
 func stateCodeKey(hash common.Hash) []byte {
 	k := make([]byte, 0, len(stateCodePrefix)+common.HashLength)
 	return appendStateCodeKey(k, hash)

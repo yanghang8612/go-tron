@@ -27,6 +27,12 @@ type ShieldedTRC20Receive struct {
 	Proof           []byte
 }
 
+// CheckProofParams verifies that both the Sapling proof backend and its
+// sapling-{spend,output}.params files are loaded and ready.
+func CheckProofParams() error {
+	return checkProofParams()
+}
+
 func VerifyShieldedTransfer(c *contractpb.ShieldedTransferContract, valueBalance int64, sighash []byte) error {
 	return verifyShieldedTransfer(c, valueBalance, sighash)
 }

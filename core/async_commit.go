@@ -291,10 +291,13 @@ func (bc *BlockChain) commitAsync(
 	// must land in THIS block's layer rather than whatever layer is newest then.
 	plan.pipeline.SetWriter(&job.index)
 
-	// 5. Hand the fold + publish tail to the ordered commit scheduler. The
-	//    unbuffered handoff has no hidden capacity; the scheduler owns at most
-	//    depth-1 jobs. After this returns the foreground may begin the next
-	//    block's layer.
+	// 5. Hand the fold + publish tail to the ordered commit scheduler. Record
+	//    pendingTxIndex, permUpdatedOwners, and KhaosDB window only after
+	//    CommitStateCapture and NewestInflight have succeeded so a foreground
+	//    commit error never leaks partial mutations into those caches.
+	bc.pendingTxIndex.AddBlock(block.Number(), block.Transactions())
+	bc.permUpdatedOwners.RecordBlock(block.Number(), block.Transactions())
+	bc.updateKhaosWindow(block.Number(), dynProps.LatestSolidifiedBlockNum())
 	plan.txInfoBatchHandedOff = true
 	capturedHandedOff = true
 	historyHandedOff = true
@@ -302,54 +305,35 @@ func (bc *BlockChain) commitAsync(
 
 	// 6. Flush the scope's latest-domain rows + drop solidified buffer layers,
 	//    both in the foreground (the foreground owns the scope; the worker never
-	//    touches it). The cutoff is capped at block.Number()-1: this block's
-	//    layer (N) is still in flight (the worker has not committed it yet), so
-	//    its latest-domain rows are not yet flushable into it, and dropping it
-	//    would orphan them. Block N-1, by contrast, is already committed (the
-	//    rendezvous enqueue above only returns once the worker has received this
-	//    job, i.e. after it finished and committed N-1), so its rows flush here
-	//    and then its layer is dropped — FlushLatestUpTo(cutoff) ALWAYS precedes
-	//    postFlush(cutoff) for the same cutoff, so FlushUpTo never drops a layer
-	//    whose scope rows are still pending. The final block's rows are flushed
-	//    by the range executor's scope Close (FlushLatest) at range end.
-	//    (Synchronous commit flushes at the true solidified because the layer is
-	//    committed in-line before this point; async must lag by one.)
-	cutoff := dynProps.LatestSolidifiedBlockNum()
-	// Cap the flush at the highest block whose buffer layer is already COMMITTED.
-	// At depth 2 that is block.Number()-1: the rendezvous enqueue only returned
-	// after the worker fully committed N-1 (CommitInflight done). At depth > 2 the
-	// worker publishes bc.CurrentBlock() BEFORE CommitInflight, so the published
-	// head's layer can still be in-flight; FlushLatestUpTo KEEPS ops targeting an
-	// in-flight layer (writeFiltered only applies committed targets), so a cutoff
-	// of currentBlock would leave the head block's latest-domain op queued while a
-	// later postFlush drops its (by-then committed) layer → "batch target layer is
-	// no longer pending". Track the newest COMMITTED layer instead — any op ≤ it
-	// targets a promoted layer and is flushed (not kept) before its layer is
-	// dropped. No committed layer yet ⇒ nothing is flushable this round.
-	maxFlushable := int64(block.Number()) - 1
-	if bc.pipelinedCommit() {
-		if n, ok := bc.buffer.NewestCommittedNumber(); ok {
-			maxFlushable = int64(n)
-		} else {
-			maxFlushable = 0
+	//    touches it). During switchFork, defer postFlush until the entire new
+	//    branch succeeds so a mid-reorg failure can unwind cleanly in memory.
+	if !plan.isForkSwitch {
+		cutoff := dynProps.LatestSolidifiedBlockNum()
+		maxFlushable := int64(block.Number()) - 1
+		if bc.pipelinedCommit() {
+			if n, ok := bc.buffer.NewestCommittedNumber(); ok {
+				maxFlushable = int64(n)
+			} else {
+				maxFlushable = 0
+			}
+			// CommitInflight and archiveHead publication are separate atomic steps.
+			// Never let the durable base advance through the tiny interval between
+			// them, otherwise a reader pinned to the previous archive head could see
+			// future flat-latest rows from Pebble.
+			if head := bc.archiveReadableHead(); head != nil && int64(head.Number()) < maxFlushable {
+				maxFlushable = int64(head.Number())
+			}
 		}
-		// CommitInflight and archiveHead publication are separate atomic steps.
-		// Never let the durable base advance through the tiny interval between
-		// them, otherwise a reader pinned to the previous archive head could see
-		// future flat-latest rows from Pebble.
-		if head := bc.archiveReadableHead(); head != nil && int64(head.Number()) < maxFlushable {
-			maxFlushable = int64(head.Number())
+		if cutoff > maxFlushable {
+			cutoff = maxFlushable
 		}
-	}
-	if cutoff > maxFlushable {
-		cutoff = maxFlushable
-	}
-	if cutoff > 0 {
-		if err := plan.FlushLatestUpTo(cutoff); err != nil {
-			return err
-		}
-		if err := bc.postFlush(cutoff); err != nil {
-			return err
+		if cutoff > 0 {
+			if err := plan.FlushLatestUpTo(cutoff); err != nil {
+				return err
+			}
+			if err := bc.postFlush(cutoff); err != nil {
+				return err
+			}
 		}
 	}
 	stats.mark(&stats.Persist)
@@ -531,7 +515,16 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 		return
 	}
 	if !job.plan.deferTransactionLookup {
-		bc.pendingTxIndex.PruneUpTo(job.block.Number())
+		// Only prune all earlier pendingTxIndex heights when durable
+		// StageTxLookup is confirmed contiguous up through job.block.Number();
+		// during an async fork switch after deferred-TxLookup sync, removing
+		// only this block preserves duplicate-tx protection for surviving
+		// unindexed canonical ancestors.
+		if row, ok, stageErr := rawdb.ReadStageProgressRow(bc.db, rawdb.StageTxLookup); stageErr == nil && ok && row.BlockNum >= job.block.Number() {
+			bc.pendingTxIndex.PruneUpTo(row.BlockNum)
+		} else {
+			bc.pendingTxIndex.RemoveBlock(job.block.Number())
+		}
 	}
 	job.deferredPersistDetail.Add(persistDetail)
 	// Keep the body/TAPOS rows in this layer for foreground reads and potential
@@ -560,7 +553,7 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 			return
 		}
 	}
-	if err := job.plan.AdvanceTransactionLookupStage(index, job.block); err != nil {
+	if err := job.plan.AdvanceTransactionLookupStage(bc.buffer, index, job.block); err != nil {
 		bc.failCommit(job, fmt.Errorf("async commit tx lookup stage block %d: %w", job.block.Number(), err))
 		return
 	}
@@ -601,35 +594,15 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 	// correct epoch (decision-(b)).
 	phaseStarted = time.Now()
 	if !job.suppressHooks {
-		if job.wasMaintenance && job.block.Number() != 1 {
-			if bc.witnessSetObserver != nil && job.maintOldWitnesses != nil {
-				bc.witnessSetObserver(job.maintOldWitnesses, job.maintNewWitnesses)
-			}
-			bc.maintHookMu.Lock()
-			mhooks := bc.maintHooks
-			bc.maintHookMu.Unlock()
-			for _, h := range mhooks {
-				h(job.block, job.maintNewWitnesses)
-			}
-			bc.pbftMaintHookMu.Lock()
-			pmhooks := bc.pbftMaintHooks
-			bc.pbftMaintHookMu.Unlock()
-			for _, h := range pmhooks {
-				h(job.block, job.maintNewWitnesses, job.pbftMaintEpoch, job.isForkSwitch)
-			}
-		}
-		bc.blockHookMu.Lock()
-		hooks := bc.blockHooks
-		bc.blockHookMu.Unlock()
-		for _, h := range hooks {
-			h(job.block)
-		}
-		bc.pbftBlockHookMu.Lock()
-		pbhooks := bc.pbftBlockHooks
-		bc.pbftBlockHookMu.Unlock()
-		for _, h := range pbhooks {
-			h(job.block, job.pbftBlockEpoch, job.isForkSwitch)
-		}
+		bc.dispatchBlockHooks(deferredBlockHookEvent{
+			block:             job.block,
+			wasMaintenance:    job.wasMaintenance,
+			maintOldWitnesses: job.maintOldWitnesses,
+			maintNewWitnesses: job.maintNewWitnesses,
+			pbftBlockEpoch:    job.pbftBlockEpoch,
+			pbftMaintEpoch:    job.pbftMaintEpoch,
+			isForkSwitch:      job.isForkSwitch,
+		})
 	}
 	job.deferredHooks += time.Since(phaseStarted)
 

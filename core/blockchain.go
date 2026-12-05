@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -325,11 +326,12 @@ type BlockChain struct {
 	// next applyBlock surfaces it before doing any work. Mirrors today's
 	// sync error severity — a write failure at this layer corrupts the
 	// chain regardless of timing.
-	flushQueue    chan uint64
-	flushPending  *flushBarrier
-	flushWorkerWg sync.WaitGroup
-	flushClosed   bool
-	flushErr      atomic.Pointer[error]
+	flushQueue             chan uint64
+	flushPending           *flushBarrier
+	flushWorkerWg          sync.WaitGroup
+	flushClosed            bool
+	flushErr               atomic.Pointer[error]
+	flushSolidifiedOnClose atomic.Bool
 
 	// Async-commit plumbing (default OFF — see SetAsyncCommit). When enabled,
 	// applyBlockWithPlan runs only the foreground half (exec + maintenance +
@@ -399,9 +401,13 @@ type BlockChain struct {
 	// every batch boundary. Its channel remains bounded by commitDepth.
 	txInfoBatches *transactionInfoBatchPool
 
-	blockHookMu        sync.Mutex
-	blockHooks         []func(*types.Block) // called after each successful InsertBlock
-	prepareFilterReorg func([]*types.Block) func([]*types.Block)
+	blockHookMu         sync.Mutex
+	blockHooks          []func(*types.Block) // called after each successful InsertBlock
+	blockReceivedHookMu sync.Mutex
+	blockReceivedHooks  []func(*types.Block) // called after pre-admission, before KhaosDB.Push (mirrors Manager.pushBlock -> consensus.receiveBlock)
+	reorgHookMu         sync.Mutex
+	reorgHooks          []func(dropped, applied []*types.Block) // called after switchFork commits cleanly
+	prepareFilterReorg  func([]*types.Block) func([]*types.Block)
 
 	pbftBlockHookMu sync.Mutex
 	pbftBlockHooks  []func(*types.Block, int64, bool) // fired with exact java-tron PBFT epoch and isSwitch flag
@@ -411,6 +417,9 @@ type BlockChain struct {
 
 	pbftMaintHookMu sync.Mutex
 	pbftMaintHooks  []func(*types.Block, []tcommon.Address, int64, bool) // fired with post-maint epoch and isSwitch flag
+
+	deferredForkHookMu sync.Mutex
+	deferredForkHooks  []deferredBlockHookEvent
 
 	witnessSetObserver func(previous, current []tcommon.Address)
 
@@ -494,6 +503,24 @@ func (bc *BlockChain) AddBlockHook(fn func(*types.Block)) {
 	bc.blockHookMu.Lock()
 	bc.blockHooks = append(bc.blockHooks, fn)
 	bc.blockHookMu.Unlock()
+}
+
+// AddBlockReceivedHook registers a callback invoked for every authenticated
+// block admitted into InsertBlock (including equal-height side-chain blocks),
+// mirroring java-tron Manager.pushBlock -> consensus.receiveBlock.
+func (bc *BlockChain) AddBlockReceivedHook(fn func(*types.Block)) {
+	bc.blockReceivedHookMu.Lock()
+	bc.blockReceivedHooks = append(bc.blockReceivedHooks, fn)
+	bc.blockReceivedHookMu.Unlock()
+}
+
+// AddReorgHook registers a callback invoked after switchFork successfully
+// commits a new canonical branch, receiving the dropped old-branch blocks
+// (tip-down) and newly applied canonical blocks (oldest-first).
+func (bc *BlockChain) AddReorgHook(fn func(dropped, applied []*types.Block)) {
+	bc.reorgHookMu.Lock()
+	bc.reorgHooks = append(bc.reorgHooks, fn)
+	bc.reorgHookMu.Unlock()
 }
 
 // AddPBFTBlockHook registers a PBFT callback invoked with the exact java-tron
@@ -718,6 +745,9 @@ func NewBlockChainWithAncient(db ethdb.KeyValueStore, stateDB *state.Database, c
 	}
 	bc.currentBlock.Store(head)
 	bc.archiveHead.Store(head)
+	if err := bc.cleanupOrphanedMetadataAboveHead(head.Number()); err != nil {
+		return nil, fmt.Errorf("cleanup orphaned metadata above head %d: %w", head.Number(), err)
+	}
 	qualified, err := rawdb.ReadExecutionSafetyQualification(db)
 	if err != nil {
 		return nil, fmt.Errorf("load execution safety qualification: %w", err)
@@ -749,6 +779,9 @@ func NewBlockChainWithAncient(db ethdb.KeyValueStore, stateDB *state.Database, c
 		return nil, err
 	}
 	if err := bc.ensureTransactionLookupStageLocked(); err != nil {
+		return nil, err
+	}
+	if err := bc.hydratePendingTxIndexLocked(); err != nil {
 		return nil, err
 	}
 
@@ -978,6 +1011,16 @@ func (bc *BlockChain) HasBlockInKhaosDB(hash tcommon.Hash) bool {
 	return bc.khaosDB.ContainsBlock(hash)
 }
 
+// GetBlockFromKhaosDB retrieves a recent unsolidified or side-chain block from
+// KhaosDB by hash, returning nil if absent. Used by FetchInvData(BLOCK) so
+// advertised blocks remain servable across brief SR forks.
+func (bc *BlockChain) GetBlockFromKhaosDB(hash tcommon.Hash) *types.Block {
+	if bc == nil || bc.khaosDB == nil {
+		return nil
+	}
+	return bc.khaosDB.GetBlock(hash)
+}
+
 // GenesisTimestamp returns the genesis block timestamp.
 func (bc *BlockChain) GenesisTimestamp() int64 {
 	return bc.genesisBlock.Timestamp()
@@ -1083,10 +1126,22 @@ func (bc *BlockChain) InsertBlockTimed(block *types.Block) (time.Duration, error
 		return 0, errors.New("block is nil")
 	}
 
+	// Enforce lock order insertSessionGate -> chainmu so gossip/producer single-
+	// block inserts serialize cleanly against any active cross-batch InsertSession
+	// (preventing interleaved execution or CommitBlock popping an async-commit
+	// worker's inflight layer).
+	bc.insertSessionGate.Lock()
+	defer bc.insertSessionGate.Unlock()
 	bc.chainmu.Lock()
 	defer bc.chainmu.Unlock()
 	if bc.closed.Load() {
 		return 0, ErrBlockChainClosed
+	}
+	if bc.asyncCommit {
+		bc.WaitForCommitSettled()
+		if errPtr := bc.commitErr.Load(); errPtr != nil {
+			return 0, fmt.Errorf("async commit failed before block insert: %w", *errPtr)
+		}
 	}
 
 	start := time.Now()
@@ -1140,10 +1195,18 @@ func (bc *BlockChain) insertBlocksWithStageHookPrewarmed(blocks []*types.Block, 
 	// ownership (notably a concurrently closed chain). The inner successful
 	// path joins the same WaitGroup; a second Wait is safe and immediate.
 	defer prewarm.Wait()
+	bc.insertSessionGate.Lock()
+	defer bc.insertSessionGate.Unlock()
 	bc.chainmu.Lock()
 	defer bc.chainmu.Unlock()
 	if bc.closed.Load() {
 		return ErrBlockChainClosed
+	}
+	if bc.asyncCommit {
+		bc.WaitForCommitSettled()
+		if errPtr := bc.commitErr.Load(); errPtr != nil {
+			return fmt.Errorf("async commit failed before batch insert: %w", *errPtr)
+		}
 	}
 
 	return bc.insertBlocksLockedWithOptionsPrewarmed(blocks, hook, deferTransactionLookup, prewarm)
@@ -1304,11 +1367,27 @@ func (bc *BlockChain) insertBlockLockedWithExecutor(block *types.Block, executor
 		return nil
 	}
 
+	bc.blockReceivedHookMu.Lock()
+	recvHooks := bc.blockReceivedHooks
+	bc.blockReceivedHookMu.Unlock()
+
 	// Pre-admission checks matching java-tron Manager.pushBlock +
 	// TronNetDelegate.validBlock: reject malformed or unauthenticated blocks
-	// before admitting them into KhaosDB.
-	if err := bc.validateBlockPreAdmission(block, current); err != nil {
+	// before admitting them into KhaosDB or firing DUP_WITNESS hooks.
+	sigVerified, err := bc.validateBlockPreAdmission(block, current, len(recvHooks) > 0)
+	if err != nil {
 		return err
+	}
+
+	// Notify received-block observers (notably Producer.ObserveBlock for
+	// DUP_WITNESS double-signing detection) ONLY after the block signature has
+	// been authenticated, preventing unauthenticated peer headers from pausing
+	// SR production for 81s. Mirrors java-tron TronNetDelegate.validBlock ->
+	// Manager.pushBlock (lines 1315-1318).
+	if sigVerified {
+		for _, h := range recvHooks {
+			h(block)
+		}
 	}
 
 	// Push to KhaosDB — validates parent linkage and block number.
@@ -2023,6 +2102,12 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 			dynProps.SetNextMaintenanceTime(nextMaint)
 			wasMaintenanceBlock = true
 		} else {
+			if bc.asyncCommit {
+				bc.WaitForCommitSettled()
+				if errPtr := bc.commitErr.Load(); errPtr != nil {
+					return fmt.Errorf("async commit failed before maintenance at block %d: %w", block.Number(), *errPtr)
+				}
+			}
 			maintStart := time.Now()
 			maintCycleBefore := dynProps.CurrentCycleNumber()
 			prevWitnesses := bc.ActiveWitnesses()
@@ -2292,13 +2377,6 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	pbftMaintEpoch := dynProps.NextMaintenanceTime()
 
 	if asyncCommitPath {
-		// Record block transactions in pendingTxIndex before handing off to
-		// the async commit worker so subsequent blocks in the same range
-		// observe them for validateDup even before writeBlockMetadataBatch
-		// lands in Pebble.
-		bc.pendingTxIndex.AddBlock(block.Number(), block.Transactions())
-		bc.permUpdatedOwners.RecordBlock(block.Number(), block.Transactions())
-		bc.updateKhaosWindow(block.Number(), dynProps.LatestSolidifiedBlockNum())
 		// The worker owns the commitment fold and publish tail. It combines
 		// those durations with the foreground snapshot and publishes exactly
 		// once after both halves complete; the foreground defer must not expose
@@ -2360,7 +2438,7 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	if err := stagePipeline.Advance(rawdb.StageFinish); err != nil {
 		return err
 	}
-	if err := plan.AdvanceTransactionLookupStage(bc.buffer, block); err != nil {
+	if err := plan.AdvanceTransactionLookupStage(bc.buffer, bc.buffer, block); err != nil {
 		return err
 	}
 	if historyEnabled {
@@ -2387,74 +2465,39 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	bc.updateKhaosWindow(block.Number(), dynProps.LatestSolidifiedBlockNum())
 	stats.mark(&stats.Persist)
 
-	// Fire maintenance hooks first so the SRL PBFT message goes out before
-	// the block PREPREPARE — matches java-tron MaintenanceManager.applyBlock
-	// ordering (srPrePrepare at line 72, blockPrePrepare at line 81). Block
-	// #1 advances the grid but doesn't run doMaintenance, so java skips
-	// srPrePrepare too (line 70 guard `if (blockNum != 1)`).
-	if wasMaintenanceBlock && block.Number() != 1 && !bc.suppressReplayHooks {
-		if bc.witnessSetObserver != nil && maintOldWitnesses != nil {
-			bc.witnessSetObserver(maintOldWitnesses, maintNewWitnesses)
-		}
-		bc.maintHookMu.Lock()
-		mhooks := bc.maintHooks
-		bc.maintHookMu.Unlock()
-		for _, h := range mhooks {
-			h(block, maintNewWitnesses)
-		}
-		bc.pbftMaintHookMu.Lock()
-		pmhooks := bc.pbftMaintHooks
-		bc.pbftMaintHookMu.Unlock()
-		for _, h := range pmhooks {
-			h(block, maintNewWitnesses, pbftMaintEpoch, plan.isForkSwitch)
-		}
-	}
-
 	if !bc.suppressReplayHooks {
-		bc.blockHookMu.Lock()
-		hooks := bc.blockHooks
-		bc.blockHookMu.Unlock()
-		for _, h := range hooks {
-			h(block)
-		}
-		bc.pbftBlockHookMu.Lock()
-		pbhooks := bc.pbftBlockHooks
-		bc.pbftBlockHookMu.Unlock()
-		for _, h := range pbhooks {
-			h(block, pbftBlockEpoch, plan.isForkSwitch)
-		}
+		bc.dispatchBlockHooks(deferredBlockHookEvent{
+			block:             block,
+			wasMaintenance:    wasMaintenanceBlock,
+			maintOldWitnesses: maintOldWitnesses,
+			maintNewWitnesses: maintNewWitnesses,
+			pbftBlockEpoch:    pbftBlockEpoch,
+			pbftMaintEpoch:    pbftMaintEpoch,
+			isForkSwitch:      plan.isForkSwitch,
+		})
 	}
 	stats.mark(&stats.Hooks)
 	bc.archiveHead.Store(block)
 
 	// Hand every layer at or below the new solidified-block number to the
-	// async flusher. Layers above solidified stay in memory and remain
-	// rewindable via switchFork's DiscardBlock. Mirrors java-tron's
-	// invariant that Manager.eraseBlock can never pop past solidified.
-	// Cap the flush cutoff at the newest COMMITTED layer. In normal forward
-	// application solidified <= the just-committed block, so this is a no-op.
-	// But switchFork re-applies a branch while dynProps can still report the
-	// pre-reorg solidified (a high-water mark that may exceed the freshly
-	// re-applied block); an uncapped cutoff lets the async flush worker — running
-	// block N-1's postFlush(solidified) — drop block N's just-committed layer
-	// before block N's own FlushLatestUpTo flushes its scope op into it, orphaning
-	// that op → "batch target layer is no longer pending". Capping at the newest
-	// committed layer keeps each postFlush from dropping the current block's
-	// layer. (Same flush-cutoff invariant the depth>2 path enforces via
-	// NewestCommittedNumber.)
-	cutoff := dynProps.LatestSolidifiedBlockNum()
-	if nc, ok := bc.buffer.NewestCommittedNumber(); ok && int64(nc) < cutoff {
-		cutoff = int64(nc)
-	}
-	if err := plan.FlushLatestUpTo(cutoff); err != nil {
-		failure := fmt.Errorf("committed block %d storage flush failed: %w", block.Number(), err)
-		bc.flushErr.CompareAndSwap(nil, &failure)
-		return failure
-	}
-	if err := bc.postFlush(cutoff); err != nil {
-		failure := fmt.Errorf("committed block %d flush scheduling failed: %w", block.Number(), err)
-		bc.flushErr.CompareAndSwap(nil, &failure)
-		return failure
+	// async flusher. During switchFork, defer postFlush until the entire new
+	// branch succeeds so a mid-reorg failure never flushes partial new-branch
+	// layers before restoreOldBranch can discard them in memory.
+	if !plan.isForkSwitch {
+		cutoff := dynProps.LatestSolidifiedBlockNum()
+		if nc, ok := bc.buffer.NewestCommittedNumber(); ok && int64(nc) < cutoff {
+			cutoff = int64(nc)
+		}
+		if err := plan.FlushLatestUpTo(cutoff); err != nil {
+			failure := fmt.Errorf("committed block %d storage flush failed: %w", block.Number(), err)
+			bc.flushErr.CompareAndSwap(nil, &failure)
+			return failure
+		}
+		if err := bc.postFlush(cutoff); err != nil {
+			failure := fmt.Errorf("committed block %d flush scheduling failed: %w", block.Number(), err)
+			bc.flushErr.CompareAndSwap(nil, &failure)
+			return failure
+		}
 	}
 	stats.mark(&stats.Persist)
 	return nil
@@ -2858,20 +2901,56 @@ func (bc *BlockChain) Close() error {
 	if errPtr := bc.flushErr.Load(); errPtr != nil {
 		return fmt.Errorf("close: async buffer flush failed: %w", *errPtr)
 	}
-	if err := bc.buffer.Flush(bc.db); err != nil {
-		return fmt.Errorf("close: flush pending buffer: %w", err)
+	head := bc.CurrentBlock()
+	persistedHead := head
+	// On live multi-SR nodes, flush only up to max(latest_solidified_block_num,
+	// durable StateCommitmentHead) so graceful restart never cements
+	// unsolidified blocks into durable storage while ALSO never deleting
+	// metadata at or below an already-durable commitment head (e.g. a second
+	// shutdown right after restart before solid advances past the stored head).
+	if bc.flushSolidifiedOnClose.Load() && head != nil && len(bc.ActiveWitnesses()) > 1 {
+		if dp := bc.cachedDynProps(); dp != nil {
+			if solid := dp.LatestSolidifiedBlockNum(); solid > 0 {
+				cut := uint64(solid)
+				durableHead, hasDurable, durableErr := rawdb.ReadStateCommitmentHead(bc.db)
+				if durableErr == nil {
+					if hasDurable && durableHead.BlockNum > cut {
+						cut = durableHead.BlockNum
+					}
+					if cut < head.Number() {
+						if cutBlock := rawdb.ReadBlock(bc.chaindb, cut); cutBlock != nil {
+							if err := bc.buffer.FlushUpTo(cut, bc.db); err != nil {
+								return fmt.Errorf("close: flush solidified buffer up to %d: %w", cut, err)
+							}
+							bc.buffer.Discard()
+							if err := bc.cleanupOrphanedMetadataAboveHead(cut); err != nil {
+								return fmt.Errorf("close: cleanup unsolidified metadata above %d: %w", cut, err)
+							}
+							bc.currentBlock.Store(cutBlock)
+							bc.archiveHead.Store(cutBlock)
+							persistedHead = cutBlock
+						}
+					}
+				}
+			}
+		}
 	}
-	bc.buffer.Discard()
+	if persistedHead == head {
+		if err := bc.buffer.Flush(bc.db); err != nil {
+			return fmt.Errorf("close: flush pending buffer: %w", err)
+		}
+		bc.buffer.Discard()
+	}
 	if err := bc.stateDB.Close(); err != nil {
 		return fmt.Errorf("close: state trie database: %w", err)
 	}
-	if head := bc.CurrentBlock(); head != nil {
-		rawdb.WriteHeadBlockHash(bc.db, head.Hash())
+	if persistedHead != nil {
+		rawdb.WriteHeadBlockHash(bc.db, persistedHead.Hash())
 		if err := syncKeyValueStore(bc.db); err != nil {
 			return fmt.Errorf("close: sync head: %w", err)
 		}
 		log.Info("Clean shutdown",
-			"head", head.Number(), "root", rawdb.ReadBlockStateRoot(bc.chaindb, head.Hash()))
+			"head", persistedHead.Number(), "root", rawdb.ReadBlockStateRoot(bc.chaindb, persistedHead.Hash()))
 	}
 	return nil
 }
@@ -3005,6 +3084,7 @@ func (bc *BlockChain) switchFork(newHead *types.Block) error {
 	// canonical state, DB metadata, and KhaosDB intact (matching java-tron
 	// Manager.switchFork's recovery path).
 	restoreOldBranch := func(forkExecutor *canonicalRangeExecutor, appliedNew []*types.Block, cause error) error {
+		bc.clearDeferredForkHooks()
 		removeNewBranch()
 		if bc.asyncCommit {
 			bc.WaitForCommitSettled()
@@ -3065,6 +3145,7 @@ func (bc *BlockChain) switchFork(newHead *types.Block) error {
 		return cause
 	}
 
+	bc.clearDeferredForkHooks()
 	forkExecutor := newCanonicalRangeExecutor(bc, true)
 	forkExecutor.isForkSwitch = true
 	appliedNew := make([]*types.Block, 0, len(reversed))
@@ -3116,7 +3197,27 @@ func (bc *BlockChain) switchFork(newHead *types.Block) error {
 	if err := forkExecutor.Close(); err != nil {
 		return restoreOldBranch(forkExecutor, appliedNew, err)
 	}
+	bc.flushDeferredForkHooks()
 	filterReplacement = reversed
+	bc.reorgHookMu.Lock()
+	reorgHooks := bc.reorgHooks
+	bc.reorgHookMu.Unlock()
+	for _, h := range reorgHooks {
+		h(orphanBlocks, reversed)
+	}
+	if dp := bc.cachedDynProps(); dp != nil {
+		cutoff := dp.LatestSolidifiedBlockNum()
+		if nc, ok := bc.buffer.NewestCommittedNumber(); ok && int64(nc) < cutoff {
+			cutoff = int64(nc)
+		}
+		if cutoff > 0 {
+			if err := bc.postFlush(cutoff); err != nil {
+				failure := fmt.Errorf("fork switch flush scheduling failed: %w", err)
+				bc.flushErr.CompareAndSwap(nil, &failure)
+				return failure
+			}
+		}
+	}
 	reorgFields := []any{
 		"lca", lcaBlock.Number(),
 		"oldHead", current.Number(),
@@ -3183,34 +3284,51 @@ func countShieldedTransfers(block *types.Block) int {
 // blocks) block-signature admission checks before a block is admitted into
 // KhaosDB. Mirrors java-tron Manager.pushBlock + TronNetDelegate.validBlock so
 // malformed or unauthenticated side-chain blocks cannot occupy KhaosDB.
-func (bc *BlockChain) validateBlockPreAdmission(block, current *types.Block) error {
+func (bc *BlockChain) validateBlockPreAdmission(block, current *types.Block, verifyLinearSig bool) (bool, error) {
 	if shieldedCount := countShieldedTransfers(block); shieldedCount > params.ShieldedTransInBlockCounts {
-		return fmt.Errorf("block %d: %w (max %d)", block.Number(), ErrTooManyShieldedTxs, params.ShieldedTransInBlockCounts)
+		return false, fmt.Errorf("block %d: %w (max %d)", block.Number(), ErrTooManyShieldedTxs, params.ShieldedTransInBlockCounts)
 	}
 	if bc.engine == nil {
-		return nil
+		return false, nil
+	}
+	if block.Proto() == nil || block.Proto().BlockHeader == nil || block.Proto().BlockHeader.RawData == nil {
+		return false, dpos.ErrInvalidParentHash
+	}
+	rawHeader := block.Proto().BlockHeader.RawData
+	if len(rawHeader.ParentHash) != tcommon.HashLength {
+		return false, fmt.Errorf("%w: parent_hash length %d, want %d", dpos.ErrInvalidParentHash, len(rawHeader.ParentHash), tcommon.HashLength)
+	}
+	if len(rawHeader.WitnessAddress) != tcommon.AddressLength {
+		return false, fmt.Errorf("%w: witness_address length %d, want %d", dpos.ErrInvalidWitness, len(rawHeader.WitnessAddress), tcommon.AddressLength)
 	}
 	if err := block.ValidateTransactionMerkleRoot(); err != nil {
-		return err
+		return false, err
 	}
-	// Linear extensions immediately run VerifyHeaderWithDynProps against the
-	// exact range-local parent state (including witness_permission updates in
-	// block N-1 under async commit) and remove on error. Non-linear blocks
-	// (forks / side-chains / unlinked blocks) may sit in KhaosDB without
-	// executing immediately, so verify their block signature here before Push.
-	if current == nil || block.ParentHash() != current.Hash() {
+	isLinear := current != nil && block.ParentHash() == current.Hash()
+	if !isLinear || verifyLinearSig {
 		dp := bc.cachedDynProps()
-		expectedSigner := block.WitnessAddress()
+		witnessAddr := block.WitnessAddress()
+		expectedSigner := witnessAddr
 		if dp != nil && dp.AllowMultiSign() {
 			if statedb, err := bc.openCurrentState(); err == nil {
-				expectedSigner = statedb.WitnessPermissionAddress(block.WitnessAddress())
+				expectedSigner = statedb.WitnessPermissionAddress(witnessAddr)
 			}
 		}
 		if err := dpos.VerifyBlockSignature(block, expectedSigner, dp); err != nil {
-			return err
+			// Under AllowMultiSign, if the already-executed canonical branch
+			// recorded an AccountPermissionUpdate for witnessAddr (so its
+			// permission may differ at the fork ancestor or async range tip),
+			// defer signature verification to applyBlockWithPlan without firing
+			// unauthenticated received-block hooks. Never trust unverified
+			// KhaosDB side-chain transactions for this bypass.
+			if dp != nil && dp.AllowMultiSign() && bc.HasPermissionUpdatedOwner(witnessAddr) {
+				return false, nil
+			}
+			return false, err
 		}
+		return true, nil
 	}
-	return nil
+	return false, nil
 }
 
 // rewindToLCALocked rewinds canonical DB metadata, buffer layers, consensus
@@ -3387,6 +3505,9 @@ func (bc *BlockChain) deleteOrphanedBlockMetadataWithExcess(orphaned []orphanedB
 		}
 		if err := rawdb.DeleteBlockNumber(batch, blockHash); err != nil {
 			return fmt.Errorf("delete block number %d (%x): %w", blockNum, blockHash, err)
+		}
+		if err := rawdb.DeleteBlockNumberHash(batch, blockNum); err != nil {
+			return fmt.Errorf("delete block number hash %d (%x): %w", blockNum, blockHash, err)
 		}
 		rawdb.DeleteBlockStateRoot(batch, blockHash)
 		if err := rawdb.DeleteTransactionInfosByBlock(batch, blockNum); err != nil {
@@ -3747,13 +3868,188 @@ func (bc *BlockChain) configureStateCodeColdHistory(statedb *state.StateDB) erro
 	if head == nil {
 		return nil
 	}
-	txNum, err := snapshots.StateDomainHistoryTxNumAtBlockEnd(bc.db, head.Number())
+	// Canonical-head contract bytecode is strictly content-addressed by keccak256.
+	// Passing math.MaxUint64 ensures cold CodeDomain fallback never misses cold
+	// segments published during a long StateDB reuse range and never degrades to
+	// head.Number() when head's state-tx-range row is still buffered or pruned.
+	// Historical archive readers override this cutoff explicitly per query block.
+	statedb.SetCodeColdHistory(bc.stateCodeColdHistory, math.MaxUint64)
+	return nil
+}
+
+// SetFlushSolidifiedOnClose configures Close() to flush only up to
+// latest_solidified_block_num on multi-SR chains so graceful restarts never
+// cement unsolidified blocks into durable storage.
+func (bc *BlockChain) SetFlushSolidifiedOnClose(enabled bool) {
+	if bc == nil {
+		return
+	}
+	bc.flushSolidifiedOnClose.Store(enabled)
+}
+
+type deferredBlockHookEvent struct {
+	block             *types.Block
+	wasMaintenance    bool
+	maintOldWitnesses []tcommon.Address
+	maintNewWitnesses []tcommon.Address
+	pbftBlockEpoch    int64
+	pbftMaintEpoch    int64
+	isForkSwitch      bool
+}
+
+func (bc *BlockChain) dispatchBlockHooks(ev deferredBlockHookEvent) {
+	if ev.isForkSwitch {
+		bc.deferredForkHookMu.Lock()
+		bc.deferredForkHooks = append(bc.deferredForkHooks, ev)
+		bc.deferredForkHookMu.Unlock()
+		return
+	}
+	bc.fireBlockHooks(ev)
+}
+
+func (bc *BlockChain) clearDeferredForkHooks() {
+	bc.deferredForkHookMu.Lock()
+	bc.deferredForkHooks = nil
+	bc.deferredForkHookMu.Unlock()
+}
+
+func (bc *BlockChain) flushDeferredForkHooks() {
+	bc.deferredForkHookMu.Lock()
+	pending := bc.deferredForkHooks
+	bc.deferredForkHooks = nil
+	bc.deferredForkHookMu.Unlock()
+	for _, ev := range pending {
+		bc.fireBlockHooks(ev)
+	}
+}
+
+func (bc *BlockChain) fireBlockHooks(ev deferredBlockHookEvent) {
+	// Fire maintenance hooks first so the SRL PBFT message goes out before
+	// the block PREPREPARE — matches java-tron MaintenanceManager.applyBlock
+	// ordering (srPrePrepare at line 72, blockPrePrepare at line 81). Block
+	// #1 advances the grid but doesn't run doMaintenance, so java skips
+	// srPrePrepare too (line 70 guard `if (blockNum != 1)`).
+	if ev.wasMaintenance && ev.block.Number() != 1 {
+		if bc.witnessSetObserver != nil && ev.maintOldWitnesses != nil {
+			bc.witnessSetObserver(ev.maintOldWitnesses, ev.maintNewWitnesses)
+		}
+		bc.maintHookMu.Lock()
+		mhooks := bc.maintHooks
+		bc.maintHookMu.Unlock()
+		for _, h := range mhooks {
+			h(ev.block, ev.maintNewWitnesses)
+		}
+		bc.pbftMaintHookMu.Lock()
+		pmhooks := bc.pbftMaintHooks
+		bc.pbftMaintHookMu.Unlock()
+		for _, h := range pmhooks {
+			h(ev.block, ev.maintNewWitnesses, ev.pbftMaintEpoch, ev.isForkSwitch)
+		}
+	}
+
+	bc.blockHookMu.Lock()
+	hooks := bc.blockHooks
+	bc.blockHookMu.Unlock()
+	for _, h := range hooks {
+		h(ev.block)
+	}
+	bc.pbftBlockHookMu.Lock()
+	pbhooks := bc.pbftBlockHooks
+	bc.pbftBlockHookMu.Unlock()
+	for _, h := range pbhooks {
+		h(ev.block, ev.pbftBlockEpoch, ev.isForkSwitch)
+	}
+}
+
+// cleanupOrphanedMetadataAboveHead removes canonical-only metadata rows written
+// directly to bc.db ahead of the durable HEAD (e.g. from writeBlockMetadataBatch
+// before a SIGKILL crash or solidified-only graceful close). Stored block bodies
+// (b-) are preserved for offline stored-replay workflows, while stale tx-/ti-/
+// bsr-/bh-/bnh-/tib-/btrace- rows above headNum are deleted so a subsequent fork
+// never hits a false ErrDuplicateTransaction or stale hash lookup.
+func (bc *BlockChain) cleanupOrphanedMetadataAboveHead(headNum uint64) error {
+	if bc == nil || bc.db == nil {
+		return nil
+	}
+	orphanNums, err := rawdb.HotTransactionInfoBlockNumbersAbove(bc.db, headNum)
 	if err != nil {
 		return err
 	}
-	if bc.stateCodeColdHistory != nil {
-		statedb.SetCodeColdHistory(bc.stateCodeColdHistory, txNum)
+	if len(orphanNums) == 0 {
+		return nil
 	}
+	batch := bc.db.NewBatch()
+	defer batch.Close()
+	deletedTxIndexes := 0
+	for _, num := range orphanNums {
+		// Delete orphaned per-account balance-trace rows BEFORE removing bnh-
+		// and btrace- so GetAccountBalanceTrace never observes stale orphan
+		// balances if the replacement branch does not touch those accounts.
+		if btrace, foundTrace, err := rawdb.ReadBlockBalanceTraceStrict(bc.db, int64(num)); err != nil {
+			return fmt.Errorf("read orphaned balance trace for block %d: %w", num, err)
+		} else if foundTrace && btrace != nil {
+			seenTraceOwners := make(map[tcommon.Address]struct{})
+			for _, txTrace := range btrace.GetTransactionBalanceTrace() {
+				for _, op := range txTrace.GetOperation() {
+					addrBytes := op.GetAddress()
+					if len(addrBytes) != tcommon.AddressLength {
+						continue
+					}
+					addr := tcommon.BytesToAddress(addrBytes)
+					if _, dup := seenTraceOwners[addr]; dup {
+						continue
+					}
+					seenTraceOwners[addr] = struct{}{}
+					if err := rawdb.DeleteAccountTrace(batch, addr.Bytes(), int64(num)); err != nil {
+						return fmt.Errorf("delete orphaned account trace for block %d owner %x: %w", num, addr, err)
+					}
+				}
+			}
+		}
+		block, foundBlock, err := rawdb.ReadBlockStrict(bc.chaindb, num)
+		if err != nil {
+			return fmt.Errorf("read orphaned block %d: %w", num, err)
+		}
+		if foundBlock && block != nil && block.Number() == num {
+			blockHash := block.Hash()
+			if err := rawdb.DeleteBlockNumber(batch, blockHash); err != nil {
+				return fmt.Errorf("delete orphaned block number %d (%x): %w", num, blockHash, err)
+			}
+			rawdb.DeleteBlockStateRoot(batch, blockHash)
+			if err := rawdb.DeleteBlockNumberHash(batch, num); err != nil {
+				return fmt.Errorf("delete orphaned block number hash %d: %w", num, err)
+			}
+			for _, tx := range block.Transactions() {
+				txHash := tx.Hash()
+				txNum, found, err := rawdb.ReadHotTransactionIndexStrict(bc.db, txHash[:])
+				if err != nil {
+					return fmt.Errorf("read orphaned tx index %x: %w", txHash, err)
+				}
+				if found && txNum > headNum {
+					if err := rawdb.DeleteTransactionIndex(batch, txHash[:]); err != nil {
+						return fmt.Errorf("delete orphaned tx index %x: %w", txHash, err)
+					}
+					if err := rawdb.DeleteTransactionInfo(batch, txHash[:]); err != nil {
+						return fmt.Errorf("delete orphaned tx info %x: %w", txHash, err)
+					}
+					deletedTxIndexes++
+				}
+			}
+		}
+		if err := rawdb.DeleteBlockBalanceTrace(batch, int64(num)); err != nil {
+			return fmt.Errorf("delete orphaned balance trace for block %d: %w", num, err)
+		}
+		// Delete the discovery key (tib-) last so a failed cleanup never drops
+		// the marker needed to retry on the next startup.
+		if err := rawdb.DeleteTransactionInfosByBlock(batch, num); err != nil {
+			return fmt.Errorf("delete orphaned tx infos for block %d: %w", num, err)
+		}
+	}
+	if err := batch.Write(); err != nil {
+		return fmt.Errorf("write orphaned post-head metadata cleanup batch: %w", err)
+	}
+	log.Info("Cleaned orphaned post-head block metadata",
+		"head", headNum, "orphanBlocks", len(orphanNums), "deletedTxIndexes", deletedTxIndexes)
 	return nil
 }
 

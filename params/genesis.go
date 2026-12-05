@@ -22,6 +22,7 @@ type Genesis struct {
 	Config            *ChainConfig
 	Timestamp         int64
 	ParentHash        common.Hash
+	ParentHashBytes   []byte // optional raw header parent_hash bytes when non-32B (e.g. java-tron "0x00")
 	Accounts          []GenesisAccount
 	Witnesses         []GenesisWitness
 	DynamicProperties map[string]int64

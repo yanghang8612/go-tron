@@ -508,16 +508,6 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 		}
 	}
 
-	if validate {
-		validateErr := act.Validate(ctx)
-		if err := stateFailure("validate"); err != nil {
-			return nil, err
-		}
-		if validateErr != nil {
-			return nil, fmt.Errorf("validate: %w", validateErr)
-		}
-	}
-
 	txSnap := statedb.Snapshot()
 	dpSnap := dynProps.Snapshot()
 	revertTx := func() {
@@ -553,6 +543,24 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 	if err != nil {
 		revertTx()
 		return nil, fmt.Errorf("memo fee: %w", err)
+	}
+
+	// Match java-tron Manager.processTransaction (lines 1555-1561): run
+	// act.Validate inside the transaction snapshot AFTER bandwidth, multi-sign,
+	// and memo fees have been deducted so balance/net-usage checks observe
+	// post-fee state (e.g. DelegateResource BANDWIDTH and VM callValue) and any
+	// validation writes (e.g. ShieldedTransfer ZKProofResult) revert cleanly on
+	// failure.
+	if validate {
+		validateErr := act.Validate(ctx)
+		if err := stateFailure("validate"); err != nil {
+			revertTx()
+			return nil, err
+		}
+		if validateErr != nil {
+			revertTx()
+			return nil, fmt.Errorf("validate: %w", validateErr)
+		}
 	}
 
 	result, err = act.Execute(ctx)
