@@ -193,3 +193,34 @@ func TestPopBufferedSyncBatchTracksCommittedHeadWhenNotAhead(t *testing.T) {
 		t.Fatalf("async-off: expected to pop #%d, got %d blocks", head+1, len(batch.Buffered))
 	}
 }
+
+// TestDrainResetsWedgedIdleForkSession covers the multi-peer 3-way fork race
+// observed in live 4-SR mixed clusters: a peer parks in DrainedPeerWaitLocalHead
+// (lastInventoryNum > currentHead) after blockPath blocked its competing-branch
+// ancestors, leaving zero buffered/in-flight/queued work anywhere. EmptyDrain
+// must reset the wedged session so a fresh sync starts with a clean blockPath.
+func TestDrainResetsWedgedIdleForkSession(t *testing.T) {
+	bc := makeTestChain(t)
+	ss := NewSyncService(bc, nil)
+
+	c1, c2 := gnet.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	peer := p2p.NewPeer(c1, "wedged-fork-peer", false, nil)
+
+	ss.mu.Lock()
+	ss.initSessionLocked(time.Now())
+	ss.targetHeadNum.Store(bc.CurrentBlock().Number() + 4)
+	ps, _ := ss.addPeerStateLocked(peer)
+	ps.lastInventoryNum = bc.CurrentBlock().Number() + 4
+	ss.mu.Unlock()
+
+	ss.drainBufferedBlocks()
+
+	if ss.IsSyncing() {
+		t.Fatal("wedged idle fork session stayed syncing=true with zero in-flight or buffered work")
+	}
+	if ss.IsPaused() {
+		t.Fatal("wedged idle fork session should reset cleanly rather than entering sticky pause")
+	}
+}

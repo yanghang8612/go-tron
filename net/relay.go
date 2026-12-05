@@ -32,6 +32,9 @@ type RelayConfig struct {
 	MaxFastForwardNum int
 	WitnessKey        *ecdsa.PrivateKey
 	WitnessAddress    tcommon.Address
+	// IsMaster optionally reports whether this SR is currently the BackupManager
+	// MASTER (matching java-tron RelayService.java:90,192). Nil means Master.
+	IsMaster func() bool
 }
 
 // RelayService implements java-tron's Fast-Forward SR relay protocol:
@@ -45,9 +48,14 @@ type RelayService struct {
 
 	fastForwardEndpoints map[string]struct{}
 	fastForwardHosts     map[string]struct{}
+	fastForwardDomains   []string
 
-	mu          sync.Mutex
-	replayCache map[tcommon.Address]int64
+	mu            sync.Mutex
+	isMasterFn    func() bool
+	extraKeys     map[tcommon.Address]*ecdsa.PrivateKey
+	resolvedHosts map[string]struct{}
+	lastDNSLookup time.Time
+	replayCache   map[tcommon.Address]int64
 }
 
 // NewRelayService constructs a RelayService bound to chain and handler.
@@ -60,12 +68,30 @@ func NewRelayService(chain *core.BlockChain, handler *TronHandler, cfg RelayConf
 	}
 	endpoints := make(map[string]struct{}, len(cfg.FastForwardNodes))
 	hosts := make(map[string]struct{})
+	var domains []string
+	resolved := make(map[string]struct{})
 	for _, entry := range cfg.FastForwardNodes {
 		ep, hostOnly := normalizeRelayEndpoint(entry)
 		if ep != "" {
 			endpoints[ep] = struct{}{}
+			if h, p, err := net.SplitHostPort(ep); err == nil && net.ParseIP(h) == nil {
+				domains = append(domains, ep)
+				if ips, lerr := net.LookupIP(h); lerr == nil {
+					for _, ip := range ips {
+						resolved[net.JoinHostPort(ip.String(), p)] = struct{}{}
+					}
+				}
+			}
 		} else if hostOnly != "" {
 			hosts[hostOnly] = struct{}{}
+			if net.ParseIP(hostOnly) == nil {
+				domains = append(domains, hostOnly)
+				if ips, lerr := net.LookupIP(hostOnly); lerr == nil {
+					for _, ip := range ips {
+						resolved[ip.String()] = struct{}{}
+					}
+				}
+			}
 		}
 	}
 	return &RelayService{
@@ -74,7 +100,123 @@ func NewRelayService(chain *core.BlockChain, handler *TronHandler, cfg RelayConf
 		cfg:                  cfg,
 		fastForwardEndpoints: endpoints,
 		fastForwardHosts:     hosts,
+		fastForwardDomains:   domains,
+		isMasterFn:           cfg.IsMaster,
+		resolvedHosts:        resolved,
+		lastDNSLookup:        time.Now(),
 		replayCache:          make(map[tcommon.Address]int64),
+	}
+}
+
+// SetMasterFunc wires a BackupManager.IsMaster predicate into RelayService so
+// standby Slave SRs do not authenticate to or dial Fast-Forward relays.
+func (r *RelayService) SetMasterFunc(fn func() bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.isMasterFn = fn
+	r.mu.Unlock()
+	r.ReconcileActiveNodes()
+}
+
+// AddWitness registers an additional local SR signing key (from
+// --witness.keys-file) so multi-SR nodes can fast-forward blocks produced by
+// any local SR.
+func (r *RelayService) AddWitness(witnessAddr tcommon.Address, key *ecdsa.PrivateKey) {
+	if r == nil || key == nil {
+		return
+	}
+	if witnessAddr == (tcommon.Address{}) {
+		witnessAddr = crypto.PubkeyToAddress(&key.PublicKey)
+	}
+	r.mu.Lock()
+	if r.extraKeys == nil {
+		r.extraKeys = make(map[tcommon.Address]*ecdsa.PrivateKey)
+	}
+	r.extraKeys[witnessAddr] = key
+	r.mu.Unlock()
+}
+
+func (r *RelayService) isMaster() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	fn := r.isMasterFn
+	r.mu.Unlock()
+	return fn == nil || fn()
+}
+
+func (r *RelayService) activeLocalWitnessKeyFrom(activeSet map[tcommon.Address]struct{}) (tcommon.Address, *ecdsa.PrivateKey, bool) {
+	if r.cfg.WitnessKey != nil {
+		if activeSet != nil {
+			if _, ok := activeSet[r.cfg.WitnessAddress]; ok {
+				return r.cfg.WitnessAddress, r.cfg.WitnessKey, true
+			}
+		} else if r.isActiveWitness(r.cfg.WitnessAddress) {
+			return r.cfg.WitnessAddress, r.cfg.WitnessKey, true
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for addr, k := range r.extraKeys {
+		if activeSet != nil {
+			if _, ok := activeSet[addr]; ok {
+				return addr, k, true
+			}
+		} else if r.isActiveWitness(addr) {
+			return addr, k, true
+		}
+	}
+	return tcommon.Address{}, nil, false
+}
+
+func (r *RelayService) activeLocalWitnessKey() (tcommon.Address, *ecdsa.PrivateKey, bool) {
+	return r.activeLocalWitnessKeyFrom(nil)
+}
+
+func (r *RelayService) ownsWitness(addr tcommon.Address) bool {
+	if r.cfg.WitnessKey != nil && addr == r.cfg.WitnessAddress {
+		return true
+	}
+	r.mu.Lock()
+	_, ok := r.extraKeys[addr]
+	r.mu.Unlock()
+	return ok
+}
+
+// ReconcileActiveNodes dynamically adds or removes FastForwardNodes from
+// p2p.Server's active dial list based on active-witness membership and
+// BackupManager Master status (matching java-tron RelayService.java:89-100).
+func (r *RelayService) ReconcileActiveNodes() {
+	r.reconcileActiveNodesWithSet(nil)
+}
+
+func (r *RelayService) reconcileActiveNodesWithSet(activeSet map[tcommon.Address]struct{}) {
+	if r == nil || len(r.cfg.FastForwardNodes) == 0 || r.handler == nil {
+		return
+	}
+	_, _, hasActive := r.activeLocalWitnessKeyFrom(activeSet)
+	if r.isMaster() && hasActive {
+		if r.handler.server != nil {
+			r.handler.server.SetDynamicActiveNodes(r.cfg.FastForwardNodes)
+		}
+		return
+	}
+	if r.handler.server != nil {
+		r.handler.server.SetDynamicActiveNodes(nil)
+	}
+	var toDisconnect []*p2p.Peer
+	r.handler.mu.RLock()
+	for _, ps := range r.handler.peers {
+		if ps != nil && ps.peer != nil && ps.isFastForwardRelay {
+			toDisconnect = append(toDisconnect, ps.peer)
+		}
+	}
+	r.handler.mu.RUnlock()
+	for _, peer := range toDisconnect {
+		r.handler.disconnectPeer(peer, corepb.ReasonCode_NOT_WITNESS)
 	}
 }
 
@@ -84,10 +226,13 @@ func (r *RelayService) IsFastForward() bool {
 	return r != nil && r.cfg.FastForward
 }
 
-// IsConfiguredRelayPeer reports whether peer is a configured outbound SR
-// Fast-Forward relay node matching FastForwardNodes.
+// IsConfiguredRelayPeer reports whether peer matches a configured SR
+// Fast-Forward relay node (by exact host:port endpoint when configured with a
+// port, or by IP/DNS-resolved host when configured bare). Inbound connections
+// match by host IP (for direct block push) while FillHelloMessage still
+// requires an outbound connection before signing a witness Hello.
 func (r *RelayService) IsConfiguredRelayPeer(peer *p2p.Peer) bool {
-	if r == nil || peer == nil || peer.Inbound() {
+	if r == nil || peer == nil {
 		return false
 	}
 	if len(r.fastForwardEndpoints) == 0 && len(r.fastForwardHosts) == 0 {
@@ -99,35 +244,110 @@ func (r *RelayService) IsConfiguredRelayPeer(peer *p2p.Peer) bool {
 			return true
 		}
 	}
-	if len(r.fastForwardHosts) > 0 {
-		if host := normalizeRelayHost(peer.ID()); host != "" {
-			if _, ok := r.fastForwardHosts[host]; ok {
+	host := normalizeRelayHost(peer.ID())
+	if len(r.fastForwardHosts) > 0 && host != "" {
+		if _, ok := r.fastForwardHosts[host]; ok {
+			return true
+		}
+	}
+	if peer.Inbound() && host != "" {
+		// An inbound relay connection originates from an ephemeral TCP source
+		// port, so match its remote IP against the host part of configured
+		// FastForwardNodes endpoints.
+		for configuredEP := range r.fastForwardEndpoints {
+			if normalizeRelayHost(configuredEP) == host {
 				return true
 			}
+		}
+	}
+	if len(r.fastForwardDomains) > 0 {
+		matchResolved := func() bool {
+			if ep != "" {
+				if _, ok := r.resolvedHosts[ep]; ok {
+					return true
+				}
+			}
+			if host != "" {
+				if _, ok := r.resolvedHosts[host]; ok {
+					return true
+				}
+				if peer.Inbound() {
+					for resolvedKey := range r.resolvedHosts {
+						if normalizeRelayHost(resolvedKey) == host {
+							return true
+						}
+					}
+				}
+			}
+			return false
+		}
+		r.mu.Lock()
+		expired := time.Since(r.lastDNSLookup) >= time.Minute
+		if !expired && matchResolved() {
+			r.mu.Unlock()
+			return true
+		}
+		shouldRefresh := expired
+		if shouldRefresh {
+			r.lastDNSLookup = time.Now()
+		}
+		r.mu.Unlock()
+		if shouldRefresh {
+			fresh := make(map[string]struct{})
+			anySuccess := false
+			for _, domainEntry := range r.fastForwardDomains {
+				if h, p, err := net.SplitHostPort(domainEntry); err == nil && p != "" {
+					if ips, lerr := net.LookupIP(h); lerr == nil {
+						anySuccess = true
+						for _, ip := range ips {
+							fresh[net.JoinHostPort(ip.String(), p)] = struct{}{}
+						}
+					}
+				} else if ips, lerr := net.LookupIP(domainEntry); lerr == nil {
+					anySuccess = true
+					for _, ip := range ips {
+						fresh[ip.String()] = struct{}{}
+					}
+				}
+			}
+			r.mu.Lock()
+			if anySuccess {
+				// Replace superseded DNS answers so retired IPs do not keep
+				// relay classification indefinitely.
+				r.resolvedHosts = fresh
+			}
+			ok := matchResolved()
+			r.mu.Unlock()
+			return ok
 		}
 	}
 	return false
 }
 
 // FillHelloMessage populates HelloMessage.Address and HelloMessage.Signature
-// when this node is an active witness connecting to a configured fastForward
-// relay node (mirrors RelayService.fillHelloMessage).
+// when this node is an active MASTER witness handshaking with a configured
+// fastForward relay node (inbound or outbound, mirroring
+// java-tron RelayService.fillHelloMessage).
 func (r *RelayService) FillHelloMessage(hello *corepb.HelloMessage, peer *p2p.Peer) {
-	if r == nil || hello == nil || peer == nil || r.cfg.WitnessKey == nil {
+	if r == nil || hello == nil || peer == nil || !r.isMaster() {
 		return
 	}
-	if !r.IsConfiguredRelayPeer(peer) || !r.isActiveWitness(r.cfg.WitnessAddress) {
+	if !r.IsConfiguredRelayPeer(peer) {
+		return
+	}
+	witnessAddr, witnessKey, ok := r.activeLocalWitnessKey()
+	if !ok {
 		return
 	}
 	var tsBuf [8]byte
 	binary.BigEndian.PutUint64(tsBuf[:], uint64(hello.Timestamp))
 	digest := sha256.Sum256(tsBuf[:])
-	sig, err := crypto.Sign(digest[:], r.cfg.WitnessKey)
+	sig, err := crypto.Sign(digest[:], witnessKey)
 	if err != nil || len(sig) != 65 {
 		return
 	}
 	sig[64] += 27 // java-tron Ethereum recovery byte convention
-	hello.Address = append([]byte(nil), r.cfg.WitnessAddress[:]...)
+	hello.Address = append([]byte(nil), witnessAddr[:]...)
 	hello.Signature = sig
 }
 
@@ -247,7 +467,7 @@ func (r *RelayService) BroadcastBlock(block *types.Block) {
 			return
 		}
 	case srMode:
-		if !r.isActiveWitness(r.cfg.WitnessAddress) || block.WitnessAddress() != r.cfg.WitnessAddress {
+		if !r.isMaster() || !r.ownsWitness(block.WitnessAddress()) || !r.isActiveWitness(block.WitnessAddress()) {
 			return
 		}
 	default:
@@ -348,20 +568,7 @@ func (r *RelayService) OnMaintenance(_ *types.Block, activeWitnesses []tcommon.A
 	}
 
 	if len(r.fastForwardEndpoints) > 0 || len(r.fastForwardHosts) > 0 {
-		if _, ok := activeSet[r.cfg.WitnessAddress]; ok {
-			return
-		}
-		var toDisconnect []*p2p.Peer
-		r.handler.mu.RLock()
-		for _, ps := range r.handler.peers {
-			if ps != nil && ps.peer != nil && ps.isFastForwardRelay {
-				toDisconnect = append(toDisconnect, ps.peer)
-			}
-		}
-		r.handler.mu.RUnlock()
-		for _, peer := range toDisconnect {
-			r.handler.disconnectPeer(peer, corepb.ReasonCode_NOT_WITNESS)
-		}
+		r.reconcileActiveNodesWithSet(activeSet)
 	}
 }
 

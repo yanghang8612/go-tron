@@ -68,6 +68,8 @@ type PbftHandler struct {
 	agreePare      map[string]int        // key = dataKey
 	agreeCommit    map[string]int        // key = dataKey
 	dataSignCache  map[string][][]byte   // key = dataKey → collected sigs
+	slotSMKeys     map[string][]string   // key = no → smKeys recorded in pareVoteMap/commitVoteMap (O(1) cleanup)
+	slotDataKeys   map[string][]string   // key = no → dataKeys recorded in agreePare/agreeCommit/dataSignCache
 	pareMsgCache   []pbftCachedMsg       // PREPARE msgs before PREPREPARE (cap + TTL)
 	commitMsgCache []pbftCachedMsg       // COMMIT msgs before PREPARE (cap + TTL)
 	timeOuts       map[string]time.Time  // key = no → first PREPREPARE time
@@ -381,16 +383,18 @@ func (h *PbftHandler) allowPBFT() bool {
 	if h.pbftActive.Load() {
 		return true
 	}
-	// One buffered point read on the AllowPbft key — versus the previous
-	// LoadDynamicProperties full scan that this hot path used to do on every
-	// inbound PBFT message. The buffer overlay surfaces the activation write
-	// before solidified-flush lands it on disk (mainnet 27-SR DPoS keeps a
-	// ~19-block window between head and solidified). Once active, the atomic
-	// short-circuits every future call. Note that forks.IsActive(AllowPbft,
-	// ...) reduces to `dp.Get("allow_pbft") != 0` — blockNum is unused —
-	// so the direct int compare is semantically identical.
 	if h.chain.BufferedDPInt64("allow_pbft") >= 1 {
-		h.pbftActive.Store(true)
+		// Cache permanently only once allow_pbft is solidified (solid >= head,
+		// including genesis where solid==head==0); while head > solid, re-read
+		// dynamically so a fork removing the activating proposal cannot leave
+		// PBFT traffic permanently enabled.
+		solid := h.chain.BufferedDPInt64("latest_solidified_block_num")
+		if solid < 0 {
+			solid = 0
+		}
+		if head := h.chain.CurrentBlock(); head == nil || uint64(solid) >= head.Number() {
+			h.pbftActive.Store(true)
+		}
 		return true
 	}
 	return false
@@ -480,8 +484,11 @@ func pbftDedupKey(viewN int64, dt corepb.PBFTMessage_DataType, srAddr tcommon.Ad
 }
 
 // pbftDataKey identifies a specific epoch + data value for quorum counting.
+// The prefix MUST be pbftNo(viewN, dt) + "_" (matching java-tron
+// PbftBaseMessage.getDataKey = getNo() + "_" + hex(data)) so slot cleanup
+// reliably evicts all entries for a slot.
 func pbftDataKey(viewN, epoch int64, dt corepb.PBFTMessage_DataType, data []byte) string {
-	return fmt.Sprintf("%d_%d_%v_%x", viewN, epoch, dt, data)
+	return fmt.Sprintf("%d_%v_%d_%x", viewN, dt, epoch, data)
 }
 
 // smKey identifies an (SR, slot) pair across phase maps (no msgType).
@@ -557,8 +564,20 @@ func (h *PbftHandler) HandlePbftMsg(peer *p2p.Peer, payload []byte) {
 	if err := proto.Unmarshal(payload, &msg); err != nil {
 		return
 	}
+	// Reject outer unknown fields or non-canonical wire encodings when
+	// allow_proto_filter_num is active (matching java-tron PbftBaseMessage.java:32-35
+	// & Message.java:50-65). When proto filtering is off, Java preserves unknown
+	// outer fields and still counts valid signatures.
+	if isProtoFilterEnabled(h.chain) {
+		if messageHasUnknownFields(msg.ProtoReflect()) || proto.Size(&msg) != len(payload) {
+			return
+		}
+	}
 	raw := msg.GetRawData()
-	if raw == nil || len(raw.GetData()) > maxPbftDataSize || messageHasUnknownFields(raw.ProtoReflect()) {
+	if raw == nil || len(raw.GetData()) > maxPbftDataSize {
+		return
+	}
+	if isProtoFilterEnabled(h.chain) && messageHasUnknownFields(raw.ProtoReflect()) {
 		return
 	}
 
@@ -722,6 +741,7 @@ func (h *PbftHandler) onPrepare(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byt
 		return // already counted this SR's PREPARE
 	}
 	h.pareVoteMap[sk] = struct{}{}
+	h.recordSlotSMKeyLocked(no, sk)
 	replayedCommits := h.checkCommitMsgCacheNoLock(sk)
 
 	// Track whether this PREPARE pushed us over the agreement threshold,
@@ -729,6 +749,9 @@ func (h *PbftHandler) onPrepare(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byt
 	emitCommit := false
 	agreeThreshold := h.agreeNodeCount()
 	if _, done := h.doneMsg[no]; !done {
+		if h.agreePare[dk] == 0 {
+			h.recordSlotDataKeyLocked(no, dk)
+		}
 		h.agreePare[dk]++
 		if h.agreePare[dk] >= agreeThreshold {
 			delete(h.agreePare, dk)
@@ -771,7 +794,11 @@ func (h *PbftHandler) onCommit(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byte
 		return // already counted this SR's COMMIT
 	}
 	h.commitVoteMap[sk] = struct{}{}
+	h.recordSlotSMKeyLocked(no, sk)
 
+	if h.agreeCommit[dk] == 0 {
+		h.recordSlotDataKeyLocked(no, dk)
+	}
 	h.agreeCommit[dk]++
 	h.dataSignCache[dk] = append(h.dataSignCache[dk], sig)
 
@@ -814,36 +841,73 @@ func (h *PbftHandler) checkCommitMsgCacheNoLock(sk string) []pbftCachedMsg {
 	return matched
 }
 
-// removeNoLock cleans all state for the given slot (caller holds smMu).
+func (h *PbftHandler) recordSlotSMKeyLocked(no, sk string) {
+	if h.slotSMKeys == nil {
+		h.slotSMKeys = make(map[string][]string)
+	}
+	h.slotSMKeys[no] = append(h.slotSMKeys[no], sk)
+}
+
+func (h *PbftHandler) recordSlotDataKeyLocked(no, dk string) {
+	if h.slotDataKeys == nil {
+		h.slotDataKeys = make(map[string][]string)
+	}
+	h.slotDataKeys[no] = append(h.slotDataKeys[no], dk)
+}
+
+// removeNoLock cleans all state for the given slot in O(k) time (caller holds smMu).
 func (h *PbftHandler) removeNoLock(no string) {
-	pre := no + "_"
 	delete(h.preVotes, no)
 	delete(h.timeOuts, no)
 	delete(h.doneMsg, no)
 
-	for k := range h.pareVoteMap {
-		if strings.HasPrefix(k, pre) {
+	var hadTracked bool
+	if smKeys, ok := h.slotSMKeys[no]; ok {
+		hadTracked = true
+		for _, k := range smKeys {
 			delete(h.pareVoteMap, k)
-		}
-	}
-	for k := range h.commitVoteMap {
-		if strings.HasPrefix(k, pre) {
 			delete(h.commitVoteMap, k)
 		}
+		delete(h.slotSMKeys, no)
 	}
-	for k := range h.agreePare {
-		if strings.HasPrefix(k, pre) {
+	if dataKeys, ok := h.slotDataKeys[no]; ok {
+		hadTracked = true
+		for _, k := range dataKeys {
 			delete(h.agreePare, k)
-		}
-	}
-	for k := range h.agreeCommit {
-		if strings.HasPrefix(k, pre) {
 			delete(h.agreeCommit, k)
-		}
-	}
-	for k := range h.dataSignCache {
-		if strings.HasPrefix(k, pre) {
 			delete(h.dataSignCache, k)
+		}
+		delete(h.slotDataKeys, no)
+	}
+	// Defensive fallback only when entries were injected directly without
+	// recordSlot*KeyLocked (e.g. white-box unit tests); production slots clean
+	// in O(k) without scanning maps under smMu.
+	if !hadTracked {
+		pre := no + "_"
+		for k := range h.pareVoteMap {
+			if strings.HasPrefix(k, pre) {
+				delete(h.pareVoteMap, k)
+			}
+		}
+		for k := range h.commitVoteMap {
+			if strings.HasPrefix(k, pre) {
+				delete(h.commitVoteMap, k)
+			}
+		}
+		for k := range h.agreePare {
+			if strings.HasPrefix(k, pre) {
+				delete(h.agreePare, k)
+			}
+		}
+		for k := range h.agreeCommit {
+			if strings.HasPrefix(k, pre) {
+				delete(h.agreeCommit, k)
+			}
+		}
+		for k := range h.dataSignCache {
+			if strings.HasPrefix(k, pre) {
+				delete(h.dataSignCache, k)
+			}
 		}
 	}
 }

@@ -13,11 +13,18 @@ import (
 )
 
 const (
-	seenCacheSize         = 10_000
+	seenCacheSize         = 50_000 // matches java-tron AdvService trxCache size (50,000)
+	blockCacheMaxSize     = 32     // matches/exceeds java-tron AdvService blockCache (10)
+	blockCacheTTL         = time.Minute
 	maxSpreadSize         = 1_000
 	spreadInterval        = 30 * time.Millisecond
 	blockProducedInterval = 3 * time.Second // items older than this are dropped at flush
 )
+
+type cachedBlockEntry struct {
+	block   *types.Block
+	addedAt time.Time
+}
 
 type spreadItem struct {
 	invType corepb.Inventory_InventoryType
@@ -38,6 +45,8 @@ type BroadcastService struct {
 	seenB          map[tcommon.Hash]struct{} // previous seen-generation (two-gen LRU)
 	txCacheA       map[tcommon.Hash]*types.Transaction
 	txCacheB       map[tcommon.Hash]*types.Transaction
+	blockCache     map[tcommon.Hash]cachedBlockEntry
+	blockCacheOrd  []tcommon.Hash
 	toSpreadBlocks []spreadItem
 	toSpreadTxs    []spreadItem
 	trxCount       trxBroadcastWindow
@@ -54,12 +63,13 @@ type BroadcastService struct {
 // NewBroadcastService creates a new broadcast service.
 func NewBroadcastService(getPeers func() []*p2p.Peer) *BroadcastService {
 	return &BroadcastService{
-		getPeers: getPeers,
-		seenA:    make(map[tcommon.Hash]struct{}),
-		seenB:    make(map[tcommon.Hash]struct{}),
-		txCacheA: make(map[tcommon.Hash]*types.Transaction),
-		txCacheB: make(map[tcommon.Hash]*types.Transaction),
-		quit:     make(chan struct{}),
+		getPeers:   getPeers,
+		seenA:      make(map[tcommon.Hash]struct{}),
+		seenB:      make(map[tcommon.Hash]struct{}),
+		txCacheA:   make(map[tcommon.Hash]*types.Transaction),
+		txCacheB:   make(map[tcommon.Hash]*types.Transaction),
+		blockCache: make(map[tcommon.Hash]cachedBlockEntry, blockCacheMaxSize),
+		quit:       make(chan struct{}),
 	}
 }
 
@@ -139,6 +149,10 @@ func (bs *BroadcastService) triggerFlush() {
 
 // BroadcastBlock queues a block produced locally for immediate spread to all peers.
 func (bs *BroadcastService) BroadcastBlock(block *types.Block) {
+	if bs == nil || block == nil {
+		return
+	}
+	bs.cacheBlock(block)
 	if bs.enqueue(corepb.Inventory_BLOCK, block.Hash(), nil) {
 		bs.triggerFlush()
 	}
@@ -146,9 +160,76 @@ func (bs *BroadcastService) BroadcastBlock(block *types.Block) {
 
 // BroadcastBlockFrom queues a relayed block, excluding the originating peer.
 func (bs *BroadcastService) BroadcastBlockFrom(block *types.Block, origin *p2p.Peer) {
+	if bs == nil || block == nil {
+		return
+	}
+	bs.cacheBlock(block)
 	if bs.enqueue(corepb.Inventory_BLOCK, block.Hash(), origin) {
 		bs.triggerFlush()
 	}
+}
+
+func (bs *BroadcastService) cacheBlock(block *types.Block) {
+	if bs == nil || block == nil {
+		return
+	}
+	hash := block.Hash()
+	now := time.Now()
+	bs.mu.Lock()
+	if bs.blockCache == nil {
+		bs.blockCache = make(map[tcommon.Hash]cachedBlockEntry, blockCacheMaxSize)
+	}
+	if _, exists := bs.blockCache[hash]; !exists {
+		bs.blockCacheOrd = append(bs.blockCacheOrd, hash)
+		for len(bs.blockCacheOrd) > blockCacheMaxSize {
+			oldest := bs.blockCacheOrd[0]
+			bs.blockCacheOrd = bs.blockCacheOrd[1:]
+			delete(bs.blockCache, oldest)
+		}
+	}
+	bs.blockCache[hash] = cachedBlockEntry{block: block, addedAt: now}
+	// Mirror java-tron AdvService.broadcast: also cache the block's transactions
+	// so late FETCH_INV_DATA(TRX) requests succeed after the block mines them.
+	if bs.txCacheA == nil {
+		bs.txCacheA = make(map[tcommon.Hash]*types.Transaction)
+		bs.txCacheB = make(map[tcommon.Hash]*types.Transaction)
+	}
+	for _, tx := range block.Transactions() {
+		if tx == nil {
+			continue
+		}
+		th := tx.Hash()
+		if _, ok := bs.txCacheA[th]; ok {
+			continue
+		}
+		if len(bs.txCacheA) >= seenCacheSize {
+			bs.txCacheB = bs.txCacheA
+			bs.txCacheA = make(map[tcommon.Hash]*types.Transaction)
+		}
+		bs.txCacheA[th] = tx
+	}
+	bs.mu.Unlock()
+}
+
+// GetCachedBlock returns a recently broadcast block by hash so peers fetching a
+// block we advertised before a short fork switch still receive it instead of
+// stalling until java-tron's 20s ADV_TIME_OUT.
+func (bs *BroadcastService) GetCachedBlock(hash tcommon.Hash) *types.Block {
+	if bs == nil {
+		return nil
+	}
+	now := time.Now()
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+	entry, ok := bs.blockCache[hash]
+	if !ok {
+		return nil
+	}
+	if now.Sub(entry.addedAt) > blockCacheTTL {
+		delete(bs.blockCache, hash)
+		return nil
+	}
+	return entry.block
 }
 
 // BroadcastTx queues a transaction for the next spread flush (satisfies TxBroadcaster).

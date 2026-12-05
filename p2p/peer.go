@@ -26,6 +26,7 @@ type Peer struct {
 	remoteListenAddr string
 	handler         Handler
 	writeCh         chan msgFrame
+	pbftWriteCh     chan msgFrame
 	ctrlWriteCh     chan msgFrame
 	writeQueueBytes atomic.Int64
 	writeMu         sync.Mutex
@@ -91,6 +92,7 @@ func NewPeer(conn net.Conn, id string, inbound bool, handler Handler) *Peer {
 		inbound:             inbound,
 		handler:             handler,
 		writeCh:             make(chan msgFrame, 256),
+		pbftWriteCh:         make(chan msgFrame, 512),
 		ctrlWriteCh:         make(chan msgFrame, 32),
 		quit:                make(chan struct{}),
 		pingIdleTimeout:     KeepAliveTimeout,
@@ -234,10 +236,28 @@ func isPriorityControlCode(code byte) bool {
 		MsgDisconnect,
 		MsgHello,
 		MsgPing,
-		MsgPong,
-		MsgPbftMsg:
+		MsgPong:
 		return true
 	default:
+		return false
+	}
+}
+
+func (p *Peer) sendPbft(code byte, payload []byte) bool {
+	if p == nil || p.closed.Load() {
+		return false
+	}
+	ch := p.pbftWriteCh
+	if ch == nil {
+		ch = p.writeCh
+	}
+	select {
+	case ch <- msgFrame{code: code, payload: payload}:
+		return true
+	case <-p.quit:
+		return false
+	default:
+		p.reportWriteDrop(code, time.Now())
 		return false
 	}
 }
@@ -267,6 +287,10 @@ func (p *Peer) Send(code byte, payload []byte) {
 	}
 	if isPriorityControlCode(code) {
 		p.sendControl(code, payload)
+		return
+	}
+	if code == MsgPbftMsg {
+		p.sendPbft(code, payload)
 		return
 	}
 	sz := int64(len(payload))
@@ -449,9 +473,15 @@ func (p *Peer) writeLoop() {
 		default:
 			select {
 			case msg = <-p.ctrlWriteCh:
-			case msg = <-p.writeCh:
-			case <-p.quit:
-				return
+			case msg = <-p.pbftWriteCh:
+			default:
+				select {
+				case msg = <-p.ctrlWriteCh:
+				case msg = <-p.pbftWriteCh:
+				case msg = <-p.writeCh:
+				case <-p.quit:
+					return
+				}
 			}
 		}
 		if msg.queuedBytes > 0 {
