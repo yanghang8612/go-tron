@@ -181,6 +181,7 @@ type Server struct {
 	trustMu             sync.RWMutex
 	trustedHosts        map[string]struct{}
 	dynamicTrustedHosts map[string]struct{}
+	dynamicActiveNodes  []string
 	detector            *NodeDetector
 	dnsClient           *dns.Client
 }
@@ -1129,6 +1130,54 @@ func (s *Server) RemoveTrustedHost(host string) {
 	s.trustMu.Unlock()
 }
 
+// SetDynamicActiveNodes replaces the dynamic outbound active-node list (used by
+// RelayService to add/remove FastForwardNodes based on active-witness and
+// BackupManager Master/Slave status without mutating operator config).
+func (s *Server) SetDynamicActiveNodes(nodes []string) {
+	if s == nil {
+		return
+	}
+	cleaned := make([]string, 0, len(nodes))
+	seen := make(map[string]struct{}, len(nodes))
+	for _, n := range nodes {
+		n = strings.TrimSpace(n)
+		if n == "" {
+			continue
+		}
+		if _, dup := seen[n]; dup {
+			continue
+		}
+		seen[n] = struct{}{}
+		cleaned = append(cleaned, n)
+	}
+	s.trustMu.Lock()
+	s.dynamicActiveNodes = cleaned
+	s.trustMu.Unlock()
+	if len(cleaned) > 0 && s.maintainCh != nil {
+		select {
+		case s.maintainCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (s *Server) activeNodesSnapshot() []string {
+	if s == nil {
+		return nil
+	}
+	s.trustMu.RLock()
+	dyn := s.dynamicActiveNodes
+	if len(dyn) == 0 {
+		s.trustMu.RUnlock()
+		return s.config.ActiveNodes
+	}
+	out := make([]string, 0, len(s.config.ActiveNodes)+len(dyn))
+	out = append(out, s.config.ActiveNodes...)
+	out = append(out, dyn...)
+	s.trustMu.RUnlock()
+	return out
+}
+
 // BanIP records a temporary inbound handshake ban for host (no-op for trusted
 // hosts or non-positive durations).
 func (s *Server) BanIP(host string, dur time.Duration) {
@@ -1215,7 +1264,7 @@ func (s *Server) isActiveOrSeedNode(addr string) bool {
 		return false
 	}
 	canon := canonicalPeerAddr(addr)
-	for _, active := range s.config.ActiveNodes {
+	for _, active := range s.activeNodesSnapshot() {
 		if canonicalPeerAddr(active) == canon {
 			return true
 		}
@@ -1244,8 +1293,9 @@ func (s *Server) isAddrConnectedLocked(addr string) bool {
 
 func (s *Server) missingConfiguredSlotCountLocked() int {
 	missing := 0
-	seen := make(map[string]struct{}, len(s.config.SeedNodes)+len(s.config.ActiveNodes))
-	for _, group := range [][]string{s.config.SeedNodes, s.config.ActiveNodes} {
+	activeNodes := s.activeNodesSnapshot()
+	seen := make(map[string]struct{}, len(s.config.SeedNodes)+len(activeNodes))
+	for _, group := range [][]string{s.config.SeedNodes, activeNodes} {
 		for _, candidate := range group {
 			if !validCachedPeerAddress(candidate) {
 				continue
@@ -1713,10 +1763,11 @@ func (s *Server) peerCandidates() []string {
 	if s.detector != nil {
 		detected = s.detector.ConnectablePeers(s.config.MaxPeers)
 	}
-	capacity := len(s.config.ActiveNodes) + len(s.config.SeedNodes) + len(cached) + len(detected) + len(s.config.BootstrapNodes) + len(dnsAddrs)
+	activeNodes := s.activeNodesSnapshot()
+	capacity := len(activeNodes) + len(s.config.SeedNodes) + len(cached) + len(detected) + len(s.config.BootstrapNodes) + len(dnsAddrs)
 	out := make([]string, 0, capacity)
 	seen := make(map[string]struct{}, capacity)
-	for _, group := range [][]string{s.config.ActiveNodes, s.config.SeedNodes, cached, detected, s.config.BootstrapNodes, dnsAddrs} {
+	for _, group := range [][]string{activeNodes, s.config.SeedNodes, cached, detected, s.config.BootstrapNodes, dnsAddrs} {
 		for _, addr := range group {
 			if _, ok := seen[addr]; ok {
 				continue

@@ -62,15 +62,27 @@ func TestRelayServiceHelloFillVerifyReplayAndDirectBroadcast(t *testing.T) {
 	defer peer.Stop()
 	defer c2.Close()
 
-	// Inbound peers and wrong-port outbound peers must never be signed by FillHelloMessage.
+	// Configured inbound relay IPs MUST be signed (matching java-tron
+	// RelayService.fillHelloMessage), while unconfigured inbound IPs and
+	// wrong-port outbound peers must never be signed.
 	inC1, inC2 := stdnet.Pipe()
-	inboundPeer := p2p.NewPeer(inC1, "198.51.100.77:18888", true, h)
+	inboundPeer := p2p.NewPeer(inC1, "198.51.100.77:54321", true, h)
 	defer inC1.Close()
 	defer inC2.Close()
 	helloInbound := h.buildHello()
 	relay.FillHelloMessage(helloInbound, inboundPeer)
-	if len(helloInbound.Address) != 0 || len(helloInbound.Signature) != 0 {
-		t.Fatal("FillHelloMessage must not sign inbound peer Hello")
+	if len(helloInbound.Address) != tcommon.AddressLength || len(helloInbound.Signature) != 65 {
+		t.Fatalf("FillHelloMessage must sign configured inbound relay Hello: addrLen=%d sigLen=%d", len(helloInbound.Address), len(helloInbound.Signature))
+	}
+
+	unconfC1, unconfC2 := stdnet.Pipe()
+	unconfInbound := p2p.NewPeer(unconfC1, "198.51.100.99:54321", true, h)
+	defer unconfC1.Close()
+	defer unconfC2.Close()
+	helloUnconf := h.buildHello()
+	relay.FillHelloMessage(helloUnconf, unconfInbound)
+	if len(helloUnconf.Address) != 0 || len(helloUnconf.Signature) != 0 {
+		t.Fatal("FillHelloMessage must not sign unconfigured inbound peer Hello")
 	}
 
 	wrongPortC1, wrongPortC2 := stdnet.Pipe()

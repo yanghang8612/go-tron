@@ -307,7 +307,11 @@ func TestHandleHelloValidationsAndSyncedPeers(t *testing.T) {
 	h.handleHello(pLow, badLow)
 	expectDisconnectReason(cLow, corepb.ReasonCode_LIGHT_NODE_SYNC_FAIL)
 
-	// 3) SolidBlockId fork -> FORKED
+	// 3) SolidBlockId fork <= localSolid -> FORKED (while an unsolidified height
+	// mismatch above localSolid must NOT falsely reject a peer as FORKED).
+	dp := bc.DynProps()
+	dp.SetLatestSolidifiedBlockNum(1)
+	bc.SetDynPropsCacheForTest(dp)
 	pFork, cFork := newPipePeer("peer-fork")
 	forkHash := tcommon.Hash{0xFA, 0xCE}
 	badFork, _ := proto.Marshal(&corepb.HelloMessage{
@@ -1581,8 +1585,13 @@ func TestHandleFetchInvDataTrxBypassesRateLimiterAndSyncBlockEnforcesIt(t *testi
 		Ids:  [][]byte{blockIDs[3]},
 	})
 	h.handleFetchInvData(p, ps, fourthPayload)
-	if code, _, ok := readAppFrameFromPipe(t, c2); ok {
-		t.Fatalf("4th rapid sync block fetch should be rate-limited, got outbound code=%#x", code)
+	if code, payload, ok := readAppFrameFromPipe(t, c2); !ok || code != p2p.MsgDisconnect {
+		t.Fatalf("4th rapid sync block fetch should disconnect BAD_PROTOCOL (java-tron parity), ok=%v code=%#x", ok, code)
+	} else {
+		var dm corepb.DisconnectMessage
+		if err := proto.Unmarshal(payload, &dm); err != nil || dm.Reason != corepb.ReasonCode_BAD_PROTOCOL {
+			t.Fatalf("4th rapid sync block fetch disconnect reason = %v (err=%v), want BAD_PROTOCOL", dm.Reason, err)
+		}
 	}
 	if !strings.Contains(buf.String(), `msg="Peer message rate-limit drops"`) {
 		t.Fatalf("expected rate-limit warning for 4th rapid sync block fetch, got:\n%s", buf.String())

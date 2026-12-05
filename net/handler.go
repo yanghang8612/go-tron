@@ -53,6 +53,8 @@ type peerState struct {
 	lowestBlockNum      uint64
 	remainNum           int64
 	needSyncFromUs      bool
+	peerSawUsBehind     bool
+	lastSyncAckAt       time.Time
 	lastSyncBlockNum    uint64
 	hasLastSync         bool
 	lastRemoteSyncTip   uint64
@@ -202,6 +204,7 @@ type TronHandler struct {
 	advRequestTimeout       time.Duration
 	lifecycleMu             sync.Mutex
 	stopped                 atomic.Bool
+	syncAckInFlight         atomic.Bool
 	statusCheckStarted      bool
 	txWorkersStarted        bool
 	stopOnce                sync.Once
@@ -241,6 +244,7 @@ type TronHandler struct {
 	statusHeartbeat          *gtronlog.Periodic
 	lastReportedRejectedFull atomic.Uint64
 	txQueueDropLimiter       *gtronlog.IntervalLimiter
+	pendingSyncAckCount      atomic.Int32
 }
 
 // NewTronHandler creates a new TronHandler.
@@ -691,7 +695,15 @@ func (h *TronHandler) lookupPeerState(peer *p2p.Peer) *peerState {
 
 func (h *TronHandler) shouldSkipBroadcast(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hash tcommon.Hash) bool {
 	ps := h.lookupPeerState(peer)
-	return ps != nil && (ps.hasAdvReceived(invType, hash) || ps.hasAdvSpread(invType, hash))
+	if ps == nil {
+		return false
+	}
+	// Mirror java-tron AdvService.java:374: never flood Fast-Forward relay
+	// links with INV(TRX) gossip; they are dedicated low-latency block paths.
+	if invType == corepb.Inventory_TRX && (ps.isFastForwardRelay || ps.isRelayPeer) {
+		return true
+	}
+	return ps.hasAdvReceived(invType, hash) || ps.hasAdvSpread(invType, hash)
 }
 
 // CheatDetector returns the witness double-sign detector. Exposed for the
@@ -957,6 +969,10 @@ func (h *TronHandler) OnPeerDisconnected(peer *p2p.Peer) {
 	if peer != nil {
 		if ps := h.peers[peer.ID()]; ps != nil {
 			from = ps.advertisedFrom
+			if ps.peerSawUsBehind {
+				ps.peerSawUsBehind = false
+				h.pendingSyncAckCount.Add(-1)
+			}
 		}
 		delete(h.peers, peer.ID())
 	}
@@ -2068,12 +2084,19 @@ func (h *TronHandler) handleHello(peer *p2p.Peer, payload []byte) {
 	}
 
 	localHead := h.chain.CurrentBlock().Number()
+	var localSolid uint64
+	if dp := h.chain.DynProps(); dp != nil && dp.LatestSolidifiedBlockNum() > 0 {
+		localSolid = uint64(dp.LatestSolidifiedBlockNum())
+	}
 	if hello.LowestBlockNum > 0 && uint64(hello.LowestBlockNum) > localHead {
 		h.markPeerBad(peer.ID())
 		h.disconnectPeer(peer, corepb.ReasonCode_LIGHT_NODE_SYNC_FAIL)
 		return
 	}
-	if hello.SolidBlockId != nil && hello.SolidBlockId.Number > 0 && uint64(hello.SolidBlockId.Number) <= localHead {
+	// Match java-tron HandshakeService.java:99-112: compare peer's SolidBlockId
+	// against our LOCAL SOLIDIFIED height (not unsolidified localHead) so a
+	// transient minority fork does not falsely reject honest majority SRs as FORKED.
+	if hello.SolidBlockId != nil && hello.SolidBlockId.Number > 0 && uint64(hello.SolidBlockId.Number) <= localSolid {
 		if solid, ok := h.chain.BlockIDByNumber(uint64(hello.SolidBlockId.Number)); ok &&
 			solid.Hash != tcommon.BytesToHash(hello.SolidBlockId.Hash) {
 			h.markPeerBad(peer.ID())
@@ -2093,6 +2116,10 @@ func (h *TronHandler) handleHello(peer *p2p.Peer, payload []byte) {
 		relayWitness = wAddr
 		isRelayPeer = true
 	}
+
+	// Resolve configured relay membership outside h.mu.Lock() so DNS-based
+	// FastForwardNodes refreshes never stall the handler-wide write lock.
+	isFastForwardRelay := h.relay != nil && h.relay.IsConfiguredRelayPeer(peer)
 
 	// Mark handshaked
 	h.mu.Lock()
@@ -2123,8 +2150,12 @@ func (h *TronHandler) handleHello(peer *p2p.Peer, payload []byte) {
 	}
 	ps.witnessAddr = relayWitness
 	ps.isRelayPeer = isRelayPeer
-	ps.isFastForwardRelay = h.relay != nil && h.relay.IsConfiguredRelayPeer(peer)
+	ps.isFastForwardRelay = isFastForwardRelay
 	ps.needSyncFromUs = ps.headNum < localHead
+	if ps.headNum > localHead && !ps.peerSawUsBehind {
+		ps.peerSawUsBehind = true
+		h.pendingSyncAckCount.Add(1)
+	}
 	peerHead := ps.headNum
 	peerSolid := ps.solidNum
 	peerLowest := ps.lowestBlockNum
@@ -2156,6 +2187,118 @@ func (h *TronHandler) handleHello(peer *p2p.Peer, payload []byte) {
 				"localHead", localHead,
 				"peerHead", peerHead)
 		}
+	}
+}
+
+func (h *TronHandler) clearPeerSawUsBehind(peer *p2p.Peer) {
+	if h == nil || peer == nil {
+		return
+	}
+	h.mu.Lock()
+	if ps := h.peers[peer.ID()]; ps != nil && ps.peerSawUsBehind {
+		ps.peerSawUsBehind = false
+		h.pendingSyncAckCount.Add(-1)
+	}
+	h.mu.Unlock()
+}
+
+// TriggerPendingSyncAcks schedules SendPendingSyncAcks asynchronously under a
+// single-flight guard so block hooks never invoke network/sync locks while
+// holding chainmu or running on the async-commit worker.
+func (h *TronHandler) TriggerPendingSyncAcks() {
+	if h == nil || h.stopped.Load() || h.pendingSyncAckCount.Load() <= 0 {
+		return
+	}
+	if !h.syncAckInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer h.syncAckInFlight.Store(false)
+		h.SendPendingSyncAcks()
+	}()
+}
+
+// SendPendingSyncAcks sends a single SYNC_BLOCK_CHAIN summary to handshaked
+// peers that saw localHead < peerHead during Hello (so java-tron still holds
+// needSyncFromUs=true) once our chain has caught up and the peer is not already
+// in an active sync session. When java-tron observes a 1-ID CHAIN_INVENTORY
+// reply, it clears needSyncFromUs=false and resumes gossip/FastForward/INV.
+//
+// Lock ordering: never acquire ss.mu (via IsSyncPeer) while holding h.mu —
+// handleFetchedBlock acquires ss.mu before h.mu.RLock().
+func (h *TronHandler) SendPendingSyncAcks() {
+	if h == nil || h.syncService == nil || h.chain == nil || h.stopped.Load() || h.pendingSyncAckCount.Load() <= 0 {
+		return
+	}
+	head := h.chain.CurrentBlock()
+	if head == nil {
+		return
+	}
+	localHead := head.Number()
+	now := time.Now()
+
+	type ackCandidate struct {
+		peer       *p2p.Peer
+		peerID     string
+		peerHeadID types.BlockID
+	}
+	var candidates []ackCandidate
+	h.mu.RLock()
+	for id, ps := range h.peers {
+		if ps == nil || ps.peer == nil || ps.connState != peerStateHandshaked || !ps.peerSawUsBehind {
+			continue
+		}
+		if localHead < ps.headNum {
+			continue
+		}
+		if !ps.canSendFreshSyncChainLocked(localHead, now) {
+			continue
+		}
+		if !ps.lastSyncAckAt.IsZero() && now.Sub(ps.lastSyncAckAt) < 3*time.Second {
+			continue
+		}
+		candidates = append(candidates, ackCandidate{
+			peer:       ps.peer,
+			peerID:     id,
+			peerHeadID: types.BlockID{Num: ps.headNum, Hash: ps.headBlockID},
+		})
+	}
+	h.mu.RUnlock()
+
+	if len(candidates) == 0 {
+		return
+	}
+
+	var nonSync []ackCandidate
+	for _, c := range candidates {
+		if !h.syncService.IsSyncPeer(c.peerID) {
+			nonSync = append(nonSync, c)
+		}
+	}
+	if len(nonSync) == 0 {
+		return
+	}
+
+	var targets []ackCandidate
+	h.mu.Lock()
+	for _, c := range nonSync {
+		ps := h.peers[c.peerID]
+		if ps == nil || ps.peer != c.peer || ps.connState != peerStateHandshaked || !ps.peerSawUsBehind {
+			continue
+		}
+		if localHead < ps.headNum || !ps.canSendFreshSyncChainLocked(localHead, now) {
+			continue
+		}
+		if !ps.lastSyncAckAt.IsZero() && now.Sub(ps.lastSyncAckAt) < 3*time.Second {
+			continue
+		}
+		ps.lastSyncAckAt = now
+		targets = append(targets, c)
+	}
+	h.mu.Unlock()
+
+	for _, t := range targets {
+		h.syncService.SendSyncChainProbe(t.peer, t.peerHeadID)
 	}
 }
 
@@ -2346,8 +2489,13 @@ func (h *TronHandler) handleProtocolMessage(peer *p2p.Peer, code byte, payload [
 
 	switch code {
 	case p2p.MsgSyncBlockChain:
-		if ps != nil && ps.rl != nil && !ps.rl.Allow(code) {
+		// Mirror java-tron SyncBlockChainMsgHandler.java:61-67: only apply
+		// rate-limiting when remainNum > 0, and disconnect with BAD_PROTOCOL on
+		// breach instead of silently dropping (which stalls java-tron sync &
+		// freezes java-tron PBFT via PbftBaseImpl.isSyncing()).
+		if ps != nil && ps.remainNum > 0 && ps.rl != nil && !ps.rl.Allow(code) {
 			h.reportPeerRateLimited(ps, code, time.Now())
+			h.rejectBadProtocol(peer, code, fmt.Errorf("sync_block_chain rate limit exceeded"))
 			return
 		}
 		if h.syncService != nil {
@@ -2473,6 +2621,7 @@ func (h *TronHandler) handleFetchInvData(peer *p2p.Peer, ps *peerState, payload 
 			}
 			if ps.rl != nil && !ps.rl.Allow(p2p.MsgFetchInvData) {
 				h.reportPeerRateLimited(ps, p2p.MsgFetchInvData, time.Now())
+				h.rejectBadProtocol(peer, p2p.MsgFetchInvData, fmt.Errorf("sync fetch_inv_data rate limit exceeded"))
 				return
 			}
 			if len(inv.Ids) > maxSyncBlockFetchPerPeer {
@@ -2503,12 +2652,23 @@ func (h *TronHandler) handleFetchInvData(peer *p2p.Peer, ps *peerState, payload 
 
 		pbftAllowed := !isAdv && needSync && h.pbftHandler != nil && h.pbftHandler.allowPBFT()
 		for _, id := range inv.Ids {
-			// Block IDs encode the height in the first 8 bytes. Check the
-			// full ID before returning the canonical block at that height.
+			// Block IDs encode the height in the first 8 bytes. Check adv
+			// blockCache first, then canonical block by number/hash, then
+			// KhaosDB so advertised blocks remain servable across short forks
+			// (preventing java-tron's 20s ADV_TIME_OUT disconnects).
 			hash := tcommon.Hash(id)
-			block := h.chain.GetBlockByNumber(binary.BigEndian.Uint64(id[:8]))
-			if block == nil || block.Hash() != hash {
-				block = h.chain.GetBlockByHash(hash)
+			var block *types.Block
+			if h.broadcaster != nil {
+				block = h.broadcaster.GetCachedBlock(hash)
+			}
+			if block == nil {
+				block = h.chain.GetBlockByNumber(binary.BigEndian.Uint64(id[:8]))
+				if block == nil || block.Hash() != hash {
+					block = h.chain.GetBlockByHash(hash)
+				}
+			}
+			if block == nil {
+				block = h.chain.GetBlockFromKhaosDB(hash)
 			}
 			if block != nil {
 				if pbftAllowed {
@@ -2984,8 +3144,15 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 			}
 		}
 	}
-	if inv.Type == corepb.Inventory_TRX && h.isTxQueueBusy() {
-		return
+	if inv.Type == corepb.Inventory_TRX {
+		if h.relay != nil && h.relay.IsFastForward() {
+			// Mirror java-tron AdvService.java:117-119: Fast-Forward relays
+			// ignore INV(TRX) to dedicate bandwidth/CPU to SR block relay.
+			return
+		}
+		if h.isTxQueueBusy() {
+			return
+		}
 	}
 	// Filter out items we already have or already reserved for fetch, request the rest.
 	var needed [][]byte
