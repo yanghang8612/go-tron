@@ -34,6 +34,7 @@ import (
 	statesnapshots "github.com/tronprotocol/go-tron/core/state/snapshots"
 	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
+	"github.com/tronprotocol/go-tron/core/zksnark"
 	"github.com/tronprotocol/go-tron/crypto"
 	"github.com/tronprotocol/go-tron/internal/debugapi"
 	"github.com/tronprotocol/go-tron/internal/grpcapi"
@@ -155,8 +156,9 @@ var (
 		Usage: "Enable block production",
 	}
 	witnessKeyFlag = &cli.StringFlag{
-		Name:  "witness.key",
-		Usage: "Witness private key (hex-encoded)",
+		Name:    "witness.key",
+		Usage:   "Witness private key (hex-encoded; also configurable via GTRON_WITNESS_KEY)",
+		EnvVars: []string{"GTRON_WITNESS_KEY"},
 	}
 	witnessAddressFlag = &cli.StringFlag{
 		Name:  "witness.address",
@@ -164,7 +166,22 @@ var (
 	}
 	witnessKeysFileFlag = &cli.StringFlag{
 		Name:  "witness.keys-file",
-		Usage: "Path to a file with one hex-encoded SR private key per line (multi-SR block production and PBFT)",
+		Usage: "Path to a file with one hex-encoded SR private key per line (multi-SR block production and PBFT; can be used standalone without --witness.key)",
+	}
+	blockNeedSyncCheckFlag = &cli.BoolFlag{
+		Name:  "block.need-sync-check",
+		Usage: "Require chain head to catch up to wall clock before producing blocks (default true; false in --dev; matches java-tron block.needSyncCheck)",
+		Value: true,
+	}
+	witnessMinParticipationRateFlag = &cli.IntFlag{
+		Name:  "witness.min-participation-rate",
+		Usage: "Minimum rolling 128-slot fill rate (%) required to produce blocks (0-100; default 15, 0 in --dev; matches java-tron node.minParticipationRate)",
+		Value: params.MinParticipationRate,
+	}
+	witnessProduceTimeoutPercentFlag = &cli.IntFlag{
+		Name:  "witness.produce-timeout-percent",
+		Usage: "Percentage (clamped to 30-100) of the 1500ms half-slot window allowed for transaction packing (default 50 = 750ms; matches java-tron node.blockProducedTimeOut)",
+		Value: params.BlockProduceTimeoutPercent,
 	}
 	backupMembersFlag = &cli.StringSliceFlag{
 		Name:  "backup.members",
@@ -172,7 +189,7 @@ var (
 	}
 	backupPriorityFlag = &cli.IntFlag{
 		Name:  "backup.priority",
-		Usage: "SR backup failover priority (higher wins Master; matches java-tron node.backup.priority)",
+		Usage: "SR backup failover priority (higher wins Master; use >= 1 with java-tron; matches java-tron node.backup.priority)",
 		Value: int(producer.DefaultBackupPriority),
 	}
 	backupPortFlag = &cli.IntFlag{
@@ -184,6 +201,10 @@ var (
 		Name:  "backup.keepalive",
 		Usage: "SR backup keep-alive interval in ms (matches java-tron node.backup.keepAliveInterval)",
 		Value: int(producer.DefaultBackupKeepAliveInterval / time.Millisecond),
+	}
+	backupLocalIPFlag = &cli.StringFlag{
+		Name:  "backup.local-ip",
+		Usage: "Override local IP used in SR backup equal-priority tie-breaking (recommended when peering with java-tron across NAT or Debian 127.0.1.1)",
 	}
 	devFlag = &cli.BoolFlag{
 		Name:  "dev",
@@ -574,10 +595,14 @@ var app = &cli.App{
 		witnessKeyFlag,
 		witnessAddressFlag,
 		witnessKeysFileFlag,
+		blockNeedSyncCheckFlag,
+		witnessMinParticipationRateFlag,
+		witnessProduceTimeoutPercentFlag,
 		backupMembersFlag,
 		backupPriorityFlag,
 		backupPortFlag,
 		backupKeepAliveFlag,
+		backupLocalIPFlag,
 		devFlag,
 		devFullFeaturesFlag,
 		devMaintenanceIntervalFlag,
@@ -1217,6 +1242,7 @@ func gtron(ctx *cli.Context) error {
 			return storesCloseErr
 		})
 	}
+	bc.SetFlushSolidifiedOnClose(true)
 	apiServer := tronapi.NewServer(backend, cfg.HTTPPort)
 	jrpcServer := jsonrpc.NewServer(backend, cfg.JSONRPCPort)
 	grpcServer := grpcapi.NewServerWithMaxConcurrentStreams(backend, fmt.Sprintf(":%d", cfg.GRPCPort), uint32(cfg.GRPCMaxConcurrentStreams))
@@ -1334,13 +1360,17 @@ func gtron(ctx *cli.Context) error {
 		dnsTreeURLs = cfg.DNSTreeURLs
 	}
 
+	activeNodes := cfg.ActiveNodes
+	if !ctx.Bool("witness") {
+		activeNodes = mergeActiveNodes(cfg.ActiveNodes, cfg.FastForwardNodes)
+	}
 	p2pServer := p2p.NewServer(p2p.ServerConfig{
 		ListenAddr:           fmt.Sprintf(":%d", cfg.P2PPort),
 		MaxPeers:             cfg.MaxPeers,
 		SeedNodes:            cfg.SeedNodes,
-		ActiveNodes:          mergeActiveNodes(cfg.ActiveNodes, cfg.FastForwardNodes),
+		ActiveNodes:          activeNodes,
 		PassiveNodes:         cfg.PassiveNodes,
-		TrustIPs:             cfg.TrustIPs,
+		TrustIPs:             mergeActiveNodes(cfg.TrustIPs, cfg.FastForwardNodes),
 		MinActiveConnections: cfg.MinActiveConnections,
 		MaxOutboundPeers:     cfg.MaxOutboundPeers,
 		InboundBanDuration:   cfg.InboundBanDuration,
@@ -1872,6 +1902,21 @@ func gtron(ctx *cli.Context) error {
 	// Start block producer only when --witness is explicitly set.
 	// A node can join a dev chain with --dev --witness.key (for genesis) without
 	// producing blocks by omitting --witness.
+	bc.AddReorgHook(func(dropped, applied []*types.Block) {
+		// Re-push dropped-fork transactions off chainmu so ECDSA validation
+		// on large reorgs never delays the next 750ms SR packing window
+		// (matching java-tron Manager.rePush async cycle thread).
+		droppedCopy := append([]*types.Block(nil), dropped...)
+		appliedCopy := append([]*types.Block(nil), applied...)
+		go pool.ReorgRePush(droppedCopy, appliedCopy, bc.ValidateTransaction)
+	})
+	bc.AddBlockHook(func(*types.Block) {
+		// Non-blocking single-flight trigger so SendPendingSyncAcks never runs
+		// under chainmu or on the async-commit worker.
+		handler.TriggerPendingSyncAcks()
+	})
+	var prod *producer.Producer
+	var backupMgr *producer.BackupManager
 	if ctx.Bool("witness") {
 		key := witnessKey
 		if key == nil {
@@ -1880,9 +1925,12 @@ func gtron(ctx *cli.Context) error {
 		}
 		// Load optional multi-SR keys from --witness.keys-file so both the
 		// DPoS block producer and the PBFT producer can act for multiple SRs
-		// in a single process (matching java-tron Param.miners).
+		// in a single process (matching java-tron Param.miners). Deduplicate
+		// by signer address so standalone --witness.keys-file (where keys[0]
+		// is also the primary key) never registers duplicate miners/PBFT keys.
 		srKeys := []*ecdsa.PrivateKey{key}
 		primarySignerAddr := crypto.PubkeyToAddress(&key.PublicKey)
+		seenSigners := map[tcommon.Address]struct{}{primarySignerAddr: {}}
 		var extraKeys []*ecdsa.PrivateKey
 		if path := ctx.String("witness.keys-file"); path != "" {
 			extra, err := parseWitnessKeysFile(path)
@@ -1890,17 +1938,51 @@ func gtron(ctx *cli.Context) error {
 				closeStores()
 				return fmt.Errorf("witness keys file: %w", err)
 			}
-			extraKeys = extra
-			srKeys = append(srKeys, extra...)
+			for _, ek := range extra {
+				signer := crypto.PubkeyToAddress(&ek.PublicKey)
+				if _, dup := seenSigners[signer]; dup {
+					continue
+				}
+				seenSigners[signer] = struct{}{}
+				extraKeys = append(extraKeys, ek)
+				srKeys = append(srKeys, ek)
+			}
 		}
 
-		prod := producer.New(bc, pool, engine, key)
+		prod = producer.New(bc, pool, engine, key)
+		// On Mainnet, Nile, or any non-dev chain with shielded transactions or
+		// shielded TRC-20 enabled, a witness node MUST be built with CGO + sapling
+		// and have sapling-{spend,output}.params available; otherwise encountering
+		// a shielded proof would fail closed mid-slot or diverge from java-tron.
+		if !ctx.Bool("dev") {
+			var genHash tcommon.Hash
+			if gb := bc.GetBlockByNumber(0); gb != nil {
+				genHash = gb.Hash()
+			}
+			dp := bc.DynProps()
+			needSapling := genHash == params.MainnetGenesisHash ||
+				genHash == params.NileGenesisHash ||
+				(dp != nil && (dp.AllowShieldedTransaction() || dp.AllowShieldedTrc20Transaction()))
+			if needSapling {
+				if !zksnark.Available() {
+					closeStores()
+					return fmt.Errorf("witness mode on shielded-enabled network requires a sapling-enabled build (rebuild with `make gtron`, CGO_ENABLED=1 -tags=sapling): %w", zksnark.ErrPedersenUnimplemented)
+				}
+				if err := zksnark.CheckProofParams(); err != nil {
+					closeStores()
+					return fmt.Errorf("witness mode on shielded-enabled network requires sapling-{spend,output}.params: %w", err)
+				}
+			}
+		}
 		prod.SetWitnessAddress(witnessAddr)
 		for _, ek := range extraKeys {
 			if crypto.PubkeyToAddress(&ek.PublicKey) == primarySignerAddr {
 				continue
 			}
 			prod.AddMiner(tcommon.Address{}, ek)
+			if relayService != nil {
+				relayService.AddWitness(tcommon.Address{}, ek)
+			}
 		}
 
 		// Verify at least one configured miner is in active list
@@ -1928,26 +2010,49 @@ func gtron(ctx *cli.Context) error {
 				"activeMiners", matchedActive)
 		}
 
+		tuning, err := resolveProducerTuning(ctx)
+		if err != nil {
+			closeStores()
+			return err
+		}
+
 		if backupMembers := ctx.StringSlice("backup.members"); len(backupMembers) > 0 {
+			if prio := ctx.Int("backup.priority"); prio <= 0 {
+				nodeLog.Warn("SR backup priority <= 0 is incompatible with java-tron PacketDecoder (1-byte priority=0 BackupMessage frames are dropped); configure --backup.priority >= 1",
+					"priority", prio)
+			}
 			bm, err := producer.NewBackupManager(producer.BackupConfig{
 				Port:              ctx.Int("backup.port"),
 				Priority:          int32(ctx.Int("backup.priority")),
 				KeepAliveInterval: time.Duration(ctx.Int("backup.keepalive")) * time.Millisecond,
 				Members:           backupMembers,
+				LocalIP:           strings.TrimSpace(ctx.String("backup.local-ip")),
 			})
 			if err != nil {
 				closeStores()
 				return fmt.Errorf("backup manager: %w", err)
 			}
 			prod.SetBackupManager(bm)
+			backupMgr = bm
+			if relayService != nil {
+				relayService.SetMasterFunc(bm.IsMaster)
+				bm.SetStatusChangeHook(func(producer.BackupStatus) {
+					relayService.ReconcileActiveNodes()
+				})
+			}
 			stack.RegisterLifecycle(bm)
 		}
+		if relayService != nil {
+			relayService.ReconcileActiveNodes()
+		}
 
-		prod.SetNeedSyncCheck(!ctx.Bool("dev"))
+		prod.SetNeedSyncCheck(tuning.NeedSyncCheck)
+		prod.SetMinParticipationRate(tuning.MinParticipationRate)
+		prod.SetProduceTimeoutPercent(tuning.ProduceTimeoutPercent)
 		prod.SetSyncingFunc(func() bool {
 			return syncService != nil && (syncService.IsSyncing() || syncService.IsPaused())
 		})
-		bc.AddBlockHook(prod.ObserveBlock)
+		bc.AddBlockReceivedHook(prod.ObserveBlock)
 		prod.BlockCallback = func(block *types.Block) {
 			if relayService != nil {
 				relayService.BroadcastBlock(block)
@@ -1991,7 +2096,15 @@ func gtron(ctx *cli.Context) error {
 
 	shutdownStart := time.Now()
 	nodeLog.Info("Shutting down")
-	// Stop network ingress first so live peers cannot deliver frames to already-stopped
+	// Stop block production and Master/Slave failover FIRST so the SR never
+	// signs an unbroadcast local block after P2P/broadcaster shutdown begins.
+	if prod != nil {
+		_ = prod.Stop()
+	}
+	if backupMgr != nil {
+		_ = backupMgr.Stop()
+	}
+	// Stop network ingress next so live peers cannot deliver frames to already-stopped
 	// handlers/broadcaster/sync or closed Pebble stores.
 	_ = p2pServer.Stop()
 	// Signal freezer cancellation before draining sync. The lifecycle Stop call
@@ -2051,7 +2164,15 @@ func shouldEnableAsyncCommit(ctx *cli.Context) bool {
 }
 
 func versionCmd(ctx *cli.Context) error {
-	fmt.Printf("gtron version %s\n", ctx.App.Version)
+	saplingStatus := "disabled (pure-Go)"
+	if zksnark.Available() {
+		if err := zksnark.CheckProofParams(); err == nil {
+			saplingStatus = "enabled (params ready)"
+		} else {
+			saplingStatus = fmt.Sprintf("enabled (params unavailable: %v)", err)
+		}
+	}
+	fmt.Printf("gtron version %s (sapling: %s)\n", ctx.App.Version, saplingStatus)
 	return nil
 }
 

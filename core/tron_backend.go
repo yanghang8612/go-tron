@@ -480,6 +480,7 @@ func (b *TronBackend) triggerConstantContractAtRoot(ctx context.Context, owner, 
 		}
 	}
 	cfg.Deadline = deadline
+	cfg.IsConstantCall = true
 	// Opt-in opcode trace for sync-stall diagnosis (GTRON_TVM_TRACE=<file>):
 	// install a FileLogger tracer when the env var is set; nil/zero overhead
 	// otherwise. Superseded by debug_traceCall for richer JSON traces.
@@ -975,7 +976,7 @@ func (b *TronBackend) BuildTransferTransaction(owner, to tcommon.Address, amount
 }
 
 func (b *TronBackend) BuildDeployContractTransaction(owner tcommon.Address, abi string, bytecode []byte,
-	feeLimit int64, callValue int64, name string, consumePercent int64) (*corepb.Transaction, error) {
+	feeLimit int64, callValue int64, name string, consumePercent int64, originEnergyLimit int64) (*corepb.Transaction, error) {
 	current := b.chain.CurrentBlock()
 	csc := &contractpb.CreateSmartContract{
 		OwnerAddress: owner[:],
@@ -986,6 +987,7 @@ func (b *TronBackend) BuildDeployContractTransaction(owner tcommon.Address, abi 
 			CallValue:                  callValue,
 			Name:                       name,
 			ConsumeUserResourcePercent: consumePercent,
+			OriginEnergyLimit:          originEnergyLimit,
 		},
 	}
 	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),

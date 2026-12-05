@@ -70,8 +70,9 @@ type stubBackend struct {
 	lastRangeStart          uint64
 	lastRangeEnd            uint64
 	// For inspecting what contract was passed to BuildContractTransaction
-	lastContractType corepb.Transaction_Contract_ContractType
-	lastContract     proto.Message
+	lastContractType            corepb.Transaction_Contract_ContractType
+	lastContract                proto.Message
+	lastDeployOriginEnergyLimit int64
 	// M9.7: controlled by test to simulate validate failure
 	validateErr error
 	// Proposal output divergence test (D-4): canned proposals returned
@@ -177,8 +178,9 @@ func (s *stubBackend) GetBlocksByRange(start, end uint64) ([]*types.Block, error
 func (s *stubBackend) BuildTransferTransaction(owner, to common.Address, amount int64) (*corepb.Transaction, error) {
 	return nil, nil
 }
-func (s *stubBackend) BuildDeployContractTransaction(owner common.Address, abi string, bytecode []byte, feeLimit int64, callValue int64, name string, consumePercent int64) (*corepb.Transaction, error) {
-	return nil, nil
+func (s *stubBackend) BuildDeployContractTransaction(owner common.Address, abi string, bytecode []byte, feeLimit int64, callValue int64, name string, consumePercent int64, originEnergyLimit int64) (*corepb.Transaction, error) {
+	s.lastDeployOriginEnergyLimit = originEnergyLimit
+	return &corepb.Transaction{RawData: &corepb.TransactionRaw{}}, nil
 }
 func (s *stubBackend) BuildTriggerContractTransaction(owner, contract common.Address, data []byte, feeLimit int64, callValue int64) (*corepb.Transaction, *tronapi.TriggerResult, error) {
 	return nil, nil, nil
@@ -2397,4 +2399,23 @@ func (b *stubBackend) GetPaginatedNowWitnessList(offset, limit int64) ([]*tronap
 func (b *stubBackend) GetPaginatedNowWitnessListAt(blockNum uint64, offset, limit int64) ([]*tronapi.WitnessInfo, error) {
 	witnesses, err := b.ListWitnessesAt(blockNum)
 	return tronapi.WitnessPage(witnesses, offset, limit), err
+}
+
+func TestDeployContractForwardsOriginEnergyLimit(t *testing.T) {
+	sb := &stubBackend{}
+	srv := newTestServer(t, sb)
+	defer srv.Close()
+
+	body := `{"owner_address":"410000000000000000000000000000000000000001","bytecode":"60006000f3","fee_limit":100000000,"origin_energy_limit":10000000}`
+	resp, err := http.Post(srv.URL+"/wallet/deploycontract", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if sb.lastDeployOriginEnergyLimit != 10000000 {
+		t.Fatalf("origin_energy_limit = %d, want 10000000", sb.lastDeployOriginEnergyLimit)
+	}
 }

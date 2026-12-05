@@ -52,7 +52,7 @@ func loadGenesisFile(path string) (*params.Genesis, error) {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
 
-	parentHash, err := decodeHashHex(f.ParentHash)
+	parentHash, parentHashBytes, err := decodeGenesisParentHash(f.ParentHash)
 	if err != nil {
 		return nil, fmt.Errorf("parent_hash: %w", err)
 	}
@@ -95,13 +95,17 @@ func loadGenesisFile(path string) (*params.Genesis, error) {
 	if _, ok := dp["maintenance_time_interval"]; !ok {
 		dp["maintenance_time_interval"] = 21600000
 	}
-	// java-tron's `Manager.initGenesis` schedules the first maintenance at
-	// `genesis_timestamp + maintenance_time_interval` (see java-tron
-	// `DynamicPropertiesStore.saveNextMaintenanceTime`). Without this,
-	// applyBlock's `NextMaintenanceTime() > 0` gate stays false forever and
-	// maintenance / reward-cycle rollover never runs.
+	// Mirror java-tron's DynamicPropertiesStore constructor for private
+	// networks with timestamp_ms > 0: seed next_maintenance_time = timestamp_ms
+	// so Block #1 enters maintenance and sets state_flag=1 identically to
+	// java-tron. When timestamp_ms == 0, keep maintenance_time_interval so
+	// applyBlock's `NextMaintenanceTime() > 0` gate remains active.
 	if _, ok := dp["next_maintenance_time"]; !ok {
-		dp["next_maintenance_time"] = f.TimestampMs + dp["maintenance_time_interval"]
+		if f.TimestampMs > 0 {
+			dp["next_maintenance_time"] = f.TimestampMs
+		} else {
+			dp["next_maintenance_time"] = dp["maintenance_time_interval"]
+		}
 	}
 	blockNumForEnergyLimit := params.DefaultBlockNumForEnergyLimit
 	if f.BlockNumForEnergyLimit != nil {
@@ -116,6 +120,7 @@ func loadGenesisFile(path string) (*params.Genesis, error) {
 		},
 		Timestamp:         f.TimestampMs,
 		ParentHash:        parentHash,
+		ParentHashBytes:   parentHashBytes,
 		Accounts:          accounts,
 		Witnesses:         witnesses,
 		DynamicProperties: dp,
@@ -138,14 +143,28 @@ func decodeAddress(s string) (tcommon.Address, error) {
 	return tcommon.BytesToAddress(b), nil
 }
 
-func decodeHashHex(s string) (tcommon.Hash, error) {
-	s = strings.TrimPrefix(strings.TrimSpace(s), "0x")
+// decodeGenesisParentHash decodes a genesis parent_hash hex string. In
+// addition to standard 32-byte hashes, it accepts variable-length hex values
+// such as java-tron's `parentHash = "0x00"` (preserving the exact raw bytes on
+// Genesis.ParentHashBytes so BlockUtil.newGenesisBlockCapsule hashes match).
+func decodeGenesisParentHash(s string) (tcommon.Hash, []byte, error) {
+	s = strings.TrimSpace(s)
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "0x"), "0X")
+	if s == "" {
+		return tcommon.Hash{}, nil, fmt.Errorf("empty hex string")
+	}
+	if len(s)%2 != 0 {
+		s = "0" + s
+	}
 	b, err := hex.DecodeString(s)
 	if err != nil {
-		return tcommon.Hash{}, fmt.Errorf("hex: %w", err)
+		return tcommon.Hash{}, nil, fmt.Errorf("hex: %w", err)
 	}
-	if len(b) != 32 {
-		return tcommon.Hash{}, fmt.Errorf("expected 32 bytes, got %d", len(b))
+	if len(b) == 0 || len(b) > 32 {
+		return tcommon.Hash{}, nil, fmt.Errorf("expected 1..32 bytes, got %d", len(b))
 	}
-	return tcommon.BytesToHash(b), nil
+	if len(b) == 32 {
+		return tcommon.BytesToHash(b), nil, nil
+	}
+	return tcommon.BytesToHash(b), b, nil
 }

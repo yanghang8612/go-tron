@@ -174,7 +174,7 @@ func (b *testBackend) GetBlocksByRange(start, end uint64) ([]*types.Block, error
 func (b *testBackend) BuildTransferTransaction(owner, to common.Address, amount int64) (*corepb.Transaction, error) {
 	return nil, nil
 }
-func (b *testBackend) BuildDeployContractTransaction(owner common.Address, abi string, bytecode []byte, feeLimit, callValue int64, name string, consumePercent int64) (*corepb.Transaction, error) {
+func (b *testBackend) BuildDeployContractTransaction(owner common.Address, abi string, bytecode []byte, feeLimit, callValue int64, name string, consumePercent, originEnergyLimit int64) (*corepb.Transaction, error) {
 	return nil, nil
 }
 func (b *testBackend) BuildTriggerContractTransaction(owner, contract common.Address, data []byte, feeLimit, callValue int64) (*corepb.Transaction, *tronapi.TriggerResult, error) {

@@ -124,6 +124,7 @@ type BackupManager struct {
 	mu              sync.Mutex
 	members         []backupMember
 	status          BackupStatus
+	onStatusChange  func(BackupStatus)
 	lastKeepAliveMs int64
 	conn            *net.UDPConn
 	localPort       int
@@ -365,13 +366,28 @@ func (bm *BackupManager) Stop() error {
 	return nil
 }
 
+// SetStatusChangeHook registers an optional callback invoked asynchronously
+// whenever the BackupManager transitions between INIT, SLAVER, and MASTER.
+func (bm *BackupManager) SetStatusChangeHook(fn func(BackupStatus)) {
+	if bm == nil {
+		return
+	}
+	bm.mu.Lock()
+	bm.onStatusChange = fn
+	bm.mu.Unlock()
+}
+
 func (bm *BackupManager) setStatusLocked(next BackupStatus) {
 	if bm.status == next {
 		return
 	}
 	prev := bm.status
 	bm.status = next
+	cb := bm.onStatusChange
 	log.Info("Backup status changed", "from", prev.String(), "to", next.String(), "priority", bm.priority)
+	if cb != nil {
+		go cb(next)
+	}
 }
 
 // HandleKeepAlive processes a single decoded keep-alive message from a peer,
