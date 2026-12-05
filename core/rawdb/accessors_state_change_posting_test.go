@@ -414,3 +414,51 @@ func collectPostingTestBlocks(t *testing.T, db ethdb.KeyValueStore, owner common
 	}
 	return blocks
 }
+
+func TestIterateStateChangePostingCandidatesDeduplicatesOverlappingFrames(t *testing.T) {
+	db := ethrawdb.NewMemoryDatabase()
+	owner := common.Address{common.AddressPrefixMainnet, 0x79}
+	// Simulate live gossip singleton posting rows at blocks 2, 3, 5, 7.
+	c2 := writePostingTestChange(t, db, owner, 2, "slot", true)
+	c3 := writePostingTestChange(t, db, owner, 3, "slot", true)
+	c5 := writePostingTestChange(t, db, owner, 5, "slot", true)
+	_ = writePostingTestChange(t, db, owner, 7, "slot", true)
+
+	// Simulate steady-state ETL repacking solidified blocks [2..5] into one
+	// packed frame at key(hash, 2) while earlier singletons at 3 and 5 remain.
+	collector, err := newStateChangePostingCollector(2, 5, etl.Options{TempDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer collector.Close()
+	for _, change := range []*StateDomainChange{c2, c3, c5} {
+		if err := collector.Collect(change); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := collector.Load(db, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	latestKey := mustStateDomainChangeLatestKey(t, c2)
+	collectRange := func(from, to uint64) []uint64 {
+		var got []uint64
+		if err := iterateStateChangePostingCandidatesContext(context.Background(), db, latestKey, from, to, func(blockNum uint64) (bool, error) {
+			got = append(got, blockNum)
+			return true, nil
+		}); err != nil {
+			t.Fatalf("iterate [%d,%d]: %v", from, to, err)
+		}
+		return got
+	}
+
+	if got := collectRange(1, 10); !reflect.DeepEqual(got, []uint64{2, 3, 5, 7}) {
+		t.Fatalf("full range candidates = %v, want [2 3 5 7]", got)
+	}
+	if got := collectRange(3, 10); !reflect.DeepEqual(got, []uint64{3, 5, 7}) {
+		t.Fatalf("mid-frame start candidates = %v, want [3 5 7]", got)
+	}
+	if got := collectRange(4, 6); !reflect.DeepEqual(got, []uint64{5}) {
+		t.Fatalf("interior window candidates = %v, want [5]", got)
+	}
+}
