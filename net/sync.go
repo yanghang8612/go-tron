@@ -180,14 +180,16 @@ type SyncService struct {
 	// and ticker; Start/Stop fan-out launches and joins it.
 	watchdog *tsync.Watchdog
 
-	progressMu       sync.Mutex
-	progressStop     chan struct{}
-	progressWG       sync.WaitGroup
-	derivedMu        sync.Mutex
-	derivedRunning   bool
-	derivedPending   bool
-	derivedWG        sync.WaitGroup
-	inventoryStageMu sync.Mutex
+	progressMu           sync.Mutex
+	progressStop         chan struct{}
+	progressWG           sync.WaitGroup
+	derivedMu            sync.Mutex
+	derivedRunning       bool
+	derivedPending       bool
+	derivedSteady        bool
+	derivedStageInterval time.Duration
+	derivedWG            sync.WaitGroup
+	inventoryStageMu     sync.Mutex
 
 	stalledFetchLogMu sync.Mutex
 	stalledFetchLog   stalledFetchRecoveryLogState
@@ -224,6 +226,11 @@ const (
 	transactionLookupStageBatchBlocks = 4096
 	stateHistoryIndexStageMinBlocks   = 256
 	stateHistoryIndexStageBatchBlocks = 4096
+	// Steady-state derived-stage catch-up closes the post-sync solidified gap
+	// during live gossip so StageStateHistoryIndex never freezes behind head
+	// and forces unbounded unindexed hot-tail scans on archive RPCs.
+	steadyDerivedStageInterval         = 30 * time.Second
+	steadyDerivedStageMaxPassesPerTick = 16
 	// A deep async InsertSession normally spans every locally available chunk.
 	// Bound it so derived stages cannot lag indefinitely while peers keep the
 	// downloader continuously supplied. This still reuses one executor across
@@ -2714,6 +2721,14 @@ func (ss *SyncService) triggerDrain() {
 
 func (ss *SyncService) drainWorkerLoop(stopCh <-chan struct{}) {
 	defer ss.drainLoopWG.Done()
+	ss.derivedMu.Lock()
+	interval := ss.derivedStageInterval
+	ss.derivedMu.Unlock()
+	if interval <= 0 {
+		interval = steadyDerivedStageInterval
+	}
+	derivedTicker := time.NewTicker(interval)
+	defer derivedTicker.Stop()
 	for {
 		select {
 		case <-stopCh:
@@ -2723,6 +2738,13 @@ func (ss *SyncService) drainWorkerLoop(stopCh <-chan struct{}) {
 				return
 			}
 			ss.drainBufferedBlocks()
+		case <-derivedTicker.C:
+			if ss.stopping.Load() {
+				return
+			}
+			if !ss.IsSyncing() && !ss.IsPaused() {
+				ss.scheduleSteadyDerivedSyncStages()
+			}
 		}
 	}
 }
@@ -4066,6 +4088,9 @@ func (ss *SyncService) advanceTransactionLookupStage() bool {
 	result, err := ss.chain.AdvanceTransactionLookupStageInterruptible(transactionLookupStageBatchBlocks, ss.stopping.Load)
 	transactionLookupStageNanosCounter.Inc(time.Since(started).Nanoseconds())
 	if err != nil {
+		if errors.Is(err, core.ErrBlockChainClosed) {
+			return false
+		}
 		if errors.Is(err, rawdb.ErrTransactionLookupRebuildInterrupted) && ss.stopping.Load() {
 			transactionLookupStageInterruptedCounter.Inc(1)
 			return false
@@ -4089,8 +4114,8 @@ func (ss *SyncService) advanceTransactionLookupStage() bool {
 	return false
 }
 
-func (ss *SyncService) advanceStateHistoryIndexStage() {
-	ss.advanceStateHistoryIndexStageWithMinimum(stateHistoryIndexStageMinBlocks, false)
+func (ss *SyncService) advanceStateHistoryIndexStage() bool {
+	return ss.advanceStateHistoryIndexStageWithMinimum(stateHistoryIndexStageMinBlocks, false)
 }
 
 // scheduleDerivedSyncStages coalesces import-barrier wakes onto one background
@@ -4098,15 +4123,34 @@ func (ss *SyncService) advanceStateHistoryIndexStage() {
 // watermark publication, so canonical import no longer pays their ETL wall
 // time or chain-write-lock hold time.
 func (ss *SyncService) scheduleDerivedSyncStages() {
+	ss.scheduleDerivedSyncStagesMode(false)
+}
+
+// scheduleSteadyDerivedSyncStages drains any solidified StateHistoryIndex or
+// TxLookup lag while the node is in steady-state live gossip (not syncing or
+// paused). Bulk sync always leaves ~19-27 unsolidified blocks behind head at
+// finishSyncInternal, which prevents inline StageStateHistoryIndex progression
+// on subsequent gossip blocks unless this background pass keeps catching up to
+// solidified.
+func (ss *SyncService) scheduleSteadyDerivedSyncStages() {
+	ss.scheduleDerivedSyncStagesMode(true)
+}
+
+func (ss *SyncService) scheduleDerivedSyncStagesMode(steady bool) {
 	if ss == nil || ss.chain == nil || ss.stopping.Load() {
 		return
 	}
 	ss.derivedMu.Lock()
+	if steady {
+		ss.derivedSteady = true
+	}
 	if ss.derivedRunning {
 		ss.derivedPending = true
 		ss.derivedMu.Unlock()
 		return
 	}
+	runSteady := ss.derivedSteady
+	ss.derivedSteady = false
 	ss.derivedRunning = true
 	ss.derivedWG.Add(1)
 	ss.derivedMu.Unlock()
@@ -4114,16 +4158,32 @@ func (ss *SyncService) scheduleDerivedSyncStages() {
 	go func() {
 		defer ss.derivedWG.Done()
 		for {
-			ss.advanceStateHistoryIndexStage()
-			ss.advanceTransactionLookupStage()
+			if runSteady && !ss.IsSyncing() && !ss.IsPaused() {
+				for passes := 0; passes < steadyDerivedStageMaxPassesPerTick && !ss.stopping.Load() && !ss.IsSyncing() && !ss.IsPaused(); passes++ {
+					if !ss.advanceStateHistoryIndexStageWithMinimum(1, false) {
+						break
+					}
+				}
+				for passes := 0; passes < steadyDerivedStageMaxPassesPerTick && !ss.stopping.Load() && !ss.IsSyncing() && !ss.IsPaused(); passes++ {
+					if !ss.advanceTransactionLookupStage() {
+						break
+					}
+				}
+			} else {
+				ss.advanceStateHistoryIndexStage()
+				ss.advanceTransactionLookupStage()
+			}
 
 			ss.derivedMu.Lock()
 			if ss.derivedPending && !ss.stopping.Load() {
 				ss.derivedPending = false
+				runSteady = ss.derivedSteady
+				ss.derivedSteady = false
 				ss.derivedMu.Unlock()
 				continue
 			}
 			ss.derivedPending = false
+			ss.derivedSteady = false
 			ss.derivedRunning = false
 			ss.derivedMu.Unlock()
 			return
@@ -4131,23 +4191,26 @@ func (ss *SyncService) scheduleDerivedSyncStages() {
 	}()
 }
 
-func (ss *SyncService) advanceStateHistoryIndexStageWithMinimum(minBlocks uint64, requestAgain bool) {
+func (ss *SyncService) advanceStateHistoryIndexStageWithMinimum(minBlocks uint64, requestAgain bool) bool {
 	if ss == nil || ss.chain == nil || ss.stopping.Load() {
-		return
+		return false
 	}
 	started := time.Now()
 	result, err := ss.chain.AdvanceStateHistoryIndexStageBatchedInterruptible(minBlocks, stateHistoryIndexStageBatchBlocks, ss.stopping.Load)
 	stateHistoryIndexStageNanosCounter.Inc(time.Since(started).Nanoseconds())
 	if err != nil {
+		if errors.Is(err, core.ErrBlockChainClosed) {
+			return false
+		}
 		if errors.Is(err, rawdb.ErrStateHistoryIndexRebuildInterrupted) && ss.stopping.Load() {
 			stateHistoryIndexStageInterruptedCounter.Inc(1)
-			return
+			return false
 		}
 		// The inverse index is derived from authoritative changesets. Preserve
 		// canonical import on transient ETL failure; bounded archive reads scan
 		// the unindexed tail until a later drain retries this watermark.
 		syncLog.Warn("Advance state history index stage failed", "err", err)
-		return
+		return false
 	}
 	if result.Advanced {
 		stateHistoryIndexStagePassesCounter.Inc(1)
@@ -4165,7 +4228,9 @@ func (ss *SyncService) advanceStateHistoryIndexStageWithMinimum(minBlocks uint64
 		if requestAgain {
 			ss.requestDrainAgain()
 		}
+		return true
 	}
+	return false
 }
 
 func (a syncImportBatchRunApplier) ApplyImportedBatchRecord(plan syncdl.ImportedBatchRecordPlan) syncdl.ImportedBatchRecordApplyResult {
@@ -5543,7 +5608,10 @@ func (ss *SyncService) finishSyncInternal(waitDrain bool) {
 	// When this session imported zero blocks, skip redundant derived-stage passes.
 	ss.derivedWG.Wait()
 	if totalBlocks > 0 {
-		ss.advanceStateHistoryIndexStageWithMinimum(1, false)
+		// Drain all solidified StateHistoryIndex batches before returning to
+		// live gossip, matching the TxLookup drain loop below.
+		for !ss.stopping.Load() && ss.advanceStateHistoryIndexStageWithMinimum(1, false) {
+		}
 		// Loop TxLookup stage until caught up to HEAD (or stopping) so
 		// transitioning back to live gossip/SR production never leaves a
 		// deferred tx- lookup hole (which would allow duplicate tx replay).

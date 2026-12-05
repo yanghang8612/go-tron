@@ -272,6 +272,8 @@ func iterateStateChangePostingCandidatesContext(ctx context.Context, db ethdb.It
 	it := db.NewIterator(prefix, nil)
 	defer it.Release()
 	var scratch [StateChangePostingFrameRows]uint64
+	var lastBlock uint64
+	hasLast := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -301,9 +303,17 @@ func iterateStateChangePostingCandidatesContext(ctx context.Context, db ethdb.It
 			if blockNum > toBlock {
 				break
 			}
+			// A steady-state ETL pass can pack canonical blocks that already
+			// carry earlier inline singleton posting rows. Skip duplicates and
+			// enforce strictly increasing candidate order across overlapping frames.
+			if hasLast && blockNum <= lastBlock {
+				continue
+			}
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			hasLast = true
+			lastBlock = blockNum
 			cont, err := fn(blockNum)
 			if err != nil || !cont {
 				return err
