@@ -24,11 +24,11 @@ const (
 	idleEventLogCompactionMaxSourceSegments  = 256
 	idleEventLogCompactionMaxSourceMainBytes = uint64(512 << 20)
 	eventLogCompactionFairShareInterval      = 1
-	idleEventLogCompactionFairShareInterval  = 2
+	idleEventLogCompactionFairShareInterval  = 6
 	routingCompactionFairShareInterval       = 1
 	idleRoutingCompactionFairShareInterval   = 2
 	heavyRoutingCompactionFairShareInterval  = 1
-	heavyRoutingLightFairShareInterval       = 2
+	heavyRoutingLightFairShareInterval       = 1
 )
 
 // Protected by Runner.passMu. A merge recovery belongs to optional compaction,
@@ -297,6 +297,100 @@ func hasPotentialIdleHistoryRouting(manifest *Manifest, now, systemNotBefore tim
 		return true
 	}
 	return !now.Before(systemNotBefore) && familyPending(sysSeen, sysMaxTo)
+}
+
+func manifestHasHeavyRoutingOrStep1Backlog(manifest *Manifest, canCompact bool) bool {
+	if manifest == nil {
+		return false
+	}
+	type histSpan struct {
+		from, to uint64
+		step1    bool
+	}
+	var history []histSpan
+	var accShards, storShards [][2]uint64
+	sorted := true
+	for _, ref := range manifest.Segments {
+		if ref.normalizedDataset() != SegmentDatasetStateDomainChange {
+			continue
+		}
+		switch ref.Kind {
+		case SegmentHistory:
+			if len(history) > 0 && ref.FromTxNum < history[len(history)-1].from {
+				sorted = false
+			}
+			history = append(history, histSpan{
+				from:  ref.FromTxNum,
+				to:    ref.ToTxNum,
+				step1: ref.effectiveAggregationSteps() == 1,
+			})
+		case SegmentAccountHistoryRouting:
+			accShards = append(accShards, [2]uint64{ref.FromTxNum, ref.ToTxNum})
+		case SegmentStorageHistoryRouting:
+			storShards = append(storShards, [2]uint64{ref.FromTxNum, ref.ToTxNum})
+		}
+	}
+	if len(history) == 0 {
+		return false
+	}
+	if !sorted {
+		sort.Slice(history, func(i, j int) bool { return history[i].from < history[j].from })
+	}
+	if canCompact {
+		mergeableStep1 := 0
+		for i := range history {
+			if !history[i].step1 {
+				continue
+			}
+			left := i > 0 && history[i-1].step1 && history[i-1].to != math.MaxUint64 && history[i].from == history[i-1].to+1
+			right := i+1 < len(history) && history[i+1].step1 && history[i].to != math.MaxUint64 && history[i+1].from == history[i].to+1
+			if left || right {
+				mergeableStep1++
+				if mergeableStep1 >= systemHistoryRoutingMaxNewSources {
+					return true
+				}
+			}
+		}
+	}
+	shardsHaveBacklog := func(shards [][2]uint64) bool {
+		if len(shards) == 0 {
+			return len(history) >= systemHistoryRoutingMaxNewSources
+		}
+		sort.Slice(shards, func(i, j int) bool { return shards[i][0] < shards[j][0] })
+		uncovered := 0
+		sIdx := 0
+		for _, h := range history {
+			for sIdx < len(shards) && shards[sIdx][1] < h.from {
+				sIdx++
+			}
+			if sIdx == len(shards) || shards[sIdx][0] > h.from || shards[sIdx][1] < h.to {
+				uncovered++
+				if uncovered >= smallSystemHistoryRoutingIdleTipHysteresis {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return shardsHaveBacklog(accShards) || shardsHaveBacklog(storShards)
+}
+
+func (r *Runner) smallSystemRoutingMinTipSources(busy bool) (int, error) {
+	if busy {
+		return 0, nil
+	}
+	manifest, err := loadProductionManifestReadOnly(r.cfg.Dir)
+	if os.IsNotExist(err) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	canCompact := r.cfg.CompactMaxSteps == 0 || r.cfg.CompactMaxSteps >= 2
+	if manifestHasHeavyRoutingOrStep1Backlog(manifest, canCompact) {
+		return smallSystemHistoryRoutingIdleTipHysteresis, nil
+	}
+	return 0, nil
 }
 
 // hasPotentialIdleCompaction performs a manifest-only readiness check for idle
@@ -570,27 +664,29 @@ func (r *Runner) refreshHeavyHistoryRouting(ctx context.Context, busy bool, rout
 		b, e := refreshStorageHistoryRoutingContext(ctx, r.cfg.Dir, busy)
 		return b, false, e
 	}
-	// Round-robin system, sharded account, and sharded slot-level storage
-	// routing so none starves another while deep-cold history backlog drains.
-	// Respect a fresh expansion denial immediately rather than starting another
-	// heavy routing job in the same pass.
-	families := []func() (bool, bool, error){runSystem, runAccount, runStorage}
-	start := r.compactionBudget.heavyRoutingTurn % len(families)
-	for i := 0; i < len(families); i++ {
-		idx := (start + i) % len(families)
-		b, denied, e := families[idx]()
+	// Round-robin sharded account and sharded slot-level storage routing FIRST
+	// so neither starves while deep-cold history backlog drains. Only fall back
+	// to legacy system-routing (capped at 64 MiB / 1M keys and superseded by
+	// small-system + metadata + account + storage) when both account and
+	// storage have no immediate work. Respect a fresh expansion denial
+	// immediately rather than starting another heavy routing job in the same pass.
+	primary := []func() (bool, bool, error){runAccount, runStorage}
+	start := r.compactionBudget.heavyRoutingTurn % len(primary)
+	for i := 0; i < len(primary); i++ {
+		idx := (start + i) % len(primary)
+		b, denied, e := primary[idx]()
 		if e != nil {
 			return false, denied, e
 		}
 		if b {
-			r.compactionBudget.heavyRoutingTurn = (idx + 1) % len(families)
+			r.compactionBudget.heavyRoutingTurn = (idx + 1) % len(primary)
 			return true, false, nil
 		}
 		if denied {
 			return false, true, nil
 		}
 	}
-	return false, false, nil
+	return runSystem()
 }
 
 func (r *Runner) compactHistory(ctx context.Context, catchingUp bool) (HistoryCompactionResult, error) {
@@ -732,8 +828,8 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 	// During busy catch-up, also yield after each lightweight routing turn so
 	// continuous leaf publication cannot permanently starve history merges.
 	// Yield after bounded routing turns in both busy and idle modes so
-	// continuous light-routing catch-up cannot starve Stage-2 history merges.
-	// Idle mode allows two light turns (e.g. small-system + metadata) before
+	// continuous routing catch-up cannot starve Stage-2 history merges.
+	// Idle mode allows two routing turns (e.g. one light + one heavy) before
 	// yielding a guaranteed history compaction slot.
 	lightRoutingLimit := routingCompactionFairShareInterval
 	if !busy {
@@ -745,7 +841,13 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 		// Alternate the two lightweight families. Returning after every
 		// successful small batch used to starve metadata until all sources
 		// were covered, leaving expensive query fallback for hours.
-		small := func() (bool, error) { return refreshSmallSystemHistoryRoutingContext(ctx, r.cfg.Dir, busy) }
+		small := func() (bool, error) {
+			minTip, minTipErr := r.smallSystemRoutingMinTipSources(busy)
+			if minTipErr != nil {
+				return false, minTipErr
+			}
+			return refreshSmallSystemHistoryRoutingWithMinTipContext(ctx, r.cfg.Dir, busy, minTip)
+		}
 		metadata := func() (bool, error) { return refreshMetadataHistoryRoutingContext(ctx, r.cfg.Dir, busy) }
 		families := []func() (bool, error){small, metadata}
 		if r.compactionBudget.preferMetadata {

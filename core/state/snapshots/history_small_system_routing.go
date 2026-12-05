@@ -21,6 +21,11 @@ import (
 
 const smallSystemHistoryRoutingMaxKeys = 4096
 
+// Steady-state idle tip hysteresis threshold used by the compaction scheduler
+// when heavy routing or step=1 compaction backlog exists, avoiding repeated
+// full manifest rewrites on every single 1-segment tip publication.
+const smallSystemHistoryRoutingIdleTipHysteresis = 8
+
 // Working-set charge for accumulated memberships, not a peak RSS limit.
 const smallSystemHistoryRoutingBuildBytes = 64 << 20
 
@@ -500,6 +505,10 @@ func checkSmallSystemHistoryRoutingContext(ctx context.Context, dir string, mani
 }
 
 func refreshSmallSystemHistoryRoutingContext(ctx context.Context, dir string, busy bool) (bool, error) {
+	return refreshSmallSystemHistoryRoutingWithMinTipContext(ctx, dir, busy, 0)
+}
+
+func refreshSmallSystemHistoryRoutingWithMinTipContext(ctx context.Context, dir string, busy bool, minTipSources int) (bool, error) {
 	if !historyReadLeaseGate.TryRLock() {
 		return false, nil
 	}
@@ -531,7 +540,7 @@ func refreshSmallSystemHistoryRoutingContext(ctx context.Context, dir string, bu
 	}
 	manifest = manifestLookupView(manifest)
 	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
-	uncovered := 0
+	uncovered, uncoveredInterior, uncoveredTail := 0, 0, 0
 	for _, history := range manifest.Segments {
 		if history.Kind != SegmentHistory || history.normalizedDataset() != SegmentDatasetStateDomainChange {
 			continue
@@ -542,11 +551,26 @@ func refreshSmallSystemHistoryRoutingContext(ctx context.Context, dir string, bu
 		}
 		if old == nil {
 			uncovered++
-		} else if _, ok := old.columns[systemHistoryRoutingPairID(history, accessor)]; !ok {
-			uncovered++
+			continue
+		}
+		if _, ok := old.columns[systemHistoryRoutingPairID(history, accessor)]; ok {
+			continue
+		}
+		uncovered++
+		if old.to > 0 && history.FromTxNum > old.to {
+			uncoveredTail++
+		} else {
+			uncoveredInterior++
 		}
 	}
 	if uncovered == 0 || busy && uncovered < systemHistoryRoutingMaxNewSources {
+		return false, nil
+	}
+	// Steady-state tip hysteresis: when an existing small-system route already
+	// covers through old.to > 0 and only < minTipSources new tip segments have
+	// been published with no interior repairs needed, defer rebuilding while
+	// heavy routing or step=1 compaction backlog drains.
+	if !busy && old != nil && old.to > 0 && minTipSources > 1 && uncoveredInterior == 0 && uncoveredTail < minTipSources {
 		return false, nil
 	}
 	smallSystemRoutingRefreshCursor.Lock()
