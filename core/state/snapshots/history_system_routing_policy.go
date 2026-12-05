@@ -110,19 +110,25 @@ const (
 	systemRoutingUnsupportedRetry = 15 * time.Second
 )
 
+type systemRoutingInputSpan struct {
+	id       [32]byte
+	from, to uint64
+}
+
 // Runner.passMu owns this state. It retains source IDs, not decoded keys or
 // memberships. All fields are scheduling hints, never coverage authority.
 type systemRoutingRefreshState struct {
-	dir       string
-	route     [32]byte
-	covered   map[[32]byte]struct{}
-	input     [32]byte
-	boundTo   uint64
-	nextTx    uint64
-	batch     int
-	failures  uint
-	notBefore time.Time
-	metric    *systemRoutingPolicyMetrics
+	dir        string
+	route      [32]byte
+	covered    map[[32]byte]struct{}
+	input      [32]byte
+	inputSpans []systemRoutingInputSpan
+	boundTo    uint64
+	nextTx     uint64
+	batch      int
+	failures   uint
+	notBefore  time.Time
+	metric     *systemRoutingPolicyMetrics
 }
 
 type systemRoutingPolicyMetrics struct {
@@ -159,12 +165,18 @@ func systemRoutingRefIdentity(ref *SegmentRef) [32]byte {
 // prefix. A replacement/retirement can free budget and must cancel deferral.
 // New tail pairs beyond bound are excluded so appends cannot defeat backoff.
 func systemRoutingInputIdentity(ctx context.Context, manifest *Manifest, route [32]byte, covered map[[32]byte]struct{}, bound uint64) ([32]byte, error) {
+	id, _, err := systemRoutingInputIdentityAndSpans(ctx, manifest, route, covered, bound, false)
+	return id, err
+}
+
+func systemRoutingInputIdentityAndSpans(ctx context.Context, manifest *Manifest, route [32]byte, covered map[[32]byte]struct{}, bound uint64, collectSpans bool) ([32]byte, []systemRoutingInputSpan, error) {
 	var ids [][32]byte
+	var spans []systemRoutingInputSpan
 	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
 	for i, h := range manifest.Segments {
 		if i%256 == 0 {
 			if err := contextError(ctx); err != nil {
-				return [32]byte{}, err
+				return [32]byte{}, nil, err
 			}
 		}
 		if h.Kind != SegmentHistory || h.normalizedDataset() != SegmentDatasetStateDomainChange {
@@ -172,12 +184,15 @@ func systemRoutingInputIdentity(ctx context.Context, manifest *Manifest, route [
 		}
 		a, ok := cfg.HistoryAccessorRef(manifest, h)
 		if !ok {
-			return [32]byte{}, errors.New("snapshots: routing source missing accessor")
+			return [32]byte{}, nil, errors.New("snapshots: routing source missing accessor")
 		}
 		id := systemHistoryRoutingPairID(h, a)
 		_, reused := covered[id]
 		if reused || h.FromTxNum <= bound {
 			ids = append(ids, id)
+			if collectSpans {
+				spans = append(spans, systemRoutingInputSpan{id: id, from: h.FromTxNum, to: h.ToTxNum})
+			}
 		}
 	}
 	sort.Slice(ids, func(i, j int) bool { return bytes.Compare(ids[i][:], ids[j][:]) < 0 })
@@ -192,7 +207,104 @@ func systemRoutingInputIdentity(ctx context.Context, manifest *Manifest, route [
 	}
 	var result [32]byte
 	copy(result[:], h.Sum(nil))
-	return result, contextError(ctx)
+	if err := contextError(ctx); err != nil {
+		return [32]byte{}, nil, err
+	}
+	return result, spans, nil
+}
+
+// systemRoutingInputChangePreservesBackoff returns true when every change
+// between prevSpans and the manifest's active history pairs is strictly a
+// Stage-2 compaction merge of existing segments into strictly wider segments.
+// Retirements, splits, gap insertions, or same-range in-place replacements
+// return false so backoff resets immediately.
+func systemRoutingInputChangePreservesBackoff(
+	ctx context.Context,
+	manifest *Manifest,
+	covered map[[32]byte]struct{},
+	bound uint64,
+	prevSpans []systemRoutingInputSpan,
+) (bool, []systemRoutingInputSpan, error) {
+	if len(prevSpans) == 0 {
+		return false, nil, nil
+	}
+	type activeRange struct {
+		from, to uint64
+	}
+	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
+	activeIDs := make(map[[32]byte]struct{}, len(prevSpans))
+	var activeRanges []activeRange
+	var nextSpans []systemRoutingInputSpan
+	sorted := true
+	for i, h := range manifest.Segments {
+		if i%256 == 0 {
+			if err := contextError(ctx); err != nil {
+				return false, nil, err
+			}
+		}
+		if h.Kind != SegmentHistory || h.normalizedDataset() != SegmentDatasetStateDomainChange {
+			continue
+		}
+		a, ok := cfg.HistoryAccessorRef(manifest, h)
+		if !ok {
+			return false, nil, errors.New("snapshots: routing source missing accessor")
+		}
+		id := systemHistoryRoutingPairID(h, a)
+		activeIDs[id] = struct{}{}
+		if len(activeRanges) > 0 && h.FromTxNum < activeRanges[len(activeRanges)-1].from {
+			sorted = false
+		}
+		activeRanges = append(activeRanges, activeRange{from: h.FromTxNum, to: h.ToTxNum})
+		_, reused := covered[id]
+		if reused || h.FromTxNum <= bound {
+			nextSpans = append(nextSpans, systemRoutingInputSpan{id: id, from: h.FromTxNum, to: h.ToTxNum})
+		}
+	}
+	if len(activeRanges) == 0 {
+		return false, nil, nil
+	}
+	if !sorted {
+		sort.Slice(activeRanges, func(i, j int) bool {
+			if activeRanges[i].from != activeRanges[j].from {
+				return activeRanges[i].from < activeRanges[j].from
+			}
+			return activeRanges[i].to < activeRanges[j].to
+		})
+	}
+	prevIDs := make(map[[32]byte]struct{}, len(prevSpans))
+	absorbed := make(map[activeRange]struct{})
+	for i, ps := range prevSpans {
+		if i%256 == 0 {
+			if err := contextError(ctx); err != nil {
+				return false, nil, err
+			}
+		}
+		prevIDs[ps.id] = struct{}{}
+		if _, ok := activeIDs[ps.id]; ok {
+			continue
+		}
+		idx := sort.Search(len(activeRanges), func(j int) bool { return activeRanges[j].from > ps.from }) - 1
+		if idx < 0 {
+			return false, nil, nil
+		}
+		ar := activeRanges[idx]
+		if ar.to < ps.to {
+			return false, nil, nil
+		}
+		if ar.from == ps.from && ar.to == ps.to {
+			return false, nil, nil
+		}
+		absorbed[ar] = struct{}{}
+	}
+	for _, ns := range nextSpans {
+		if _, ok := prevIDs[ns.id]; ok {
+			continue
+		}
+		if _, ok := absorbed[activeRange{from: ns.from, to: ns.to}]; !ok {
+			return false, nil, nil
+		}
+	}
+	return true, nextSpans, contextError(ctx)
 }
 
 func systemRoutingCovered(sources [][32]byte) map[[32]byte]struct{} {
@@ -226,6 +338,7 @@ func refreshSystemHistoryRoutingWithLimitsContext(ctx context.Context, dir strin
 	manifest = manifestLookupView(manifest)
 	var routeRef *SegmentRef
 	count := 0
+	var maxHistoryTo uint64
 	for i := range manifest.Segments {
 		r := &manifest.Segments[i]
 		if r.Kind == SegmentSystemHistoryRouting {
@@ -236,6 +349,9 @@ func refreshSystemHistoryRoutingWithLimitsContext(ctx context.Context, dir strin
 		}
 		if r.Kind == SegmentHistory && r.normalizedDataset() == SegmentDatasetStateDomainChange {
 			count++
+			if r.ToTxNum > maxHistoryTo {
+				maxHistoryTo = r.ToTxNum
+			}
 		}
 	}
 	if count < systemHistoryRoutingMaxNewSources && routeRef == nil {
@@ -247,12 +363,29 @@ func refreshSystemHistoryRoutingWithLimitsContext(ctx context.Context, dir strin
 			state.reset(dir, routeID)
 		}
 		if state.covered != nil {
-			input, err := systemRoutingInputIdentity(ctx, manifest, routeID, state.covered, state.boundTo)
-			if err != nil {
-				return false, err
-			}
-			if input != state.input {
+			if state.failures > 0 && (count == 0 || maxHistoryTo < state.boundTo) {
 				state.reset(dir, routeID)
+			} else {
+				input, err := systemRoutingInputIdentity(ctx, manifest, routeID, state.covered, state.boundTo)
+				if err != nil {
+					return false, err
+				}
+				if input != state.input {
+					if state.failures > 0 {
+						preserved, nextSpans, err := systemRoutingInputChangePreservesBackoff(ctx, manifest, state.covered, state.boundTo, state.inputSpans)
+						if err != nil {
+							return false, err
+						}
+						if preserved {
+							state.input = input
+							state.inputSpans = nextSpans
+						} else {
+							state.reset(dir, routeID)
+						}
+					} else {
+						state.reset(dir, routeID)
+					}
+				}
 			}
 		}
 		if now.Before(state.notBefore) {
@@ -327,7 +460,7 @@ func refreshSystemHistoryRoutingWithLimitsContext(ctx context.Context, dir strin
 		if state != nil {
 			state.route = systemRoutingRefIdentity(&ref)
 			state.covered = systemRoutingCovered(stats.sources)
-			state.boundTo, state.nextTx, state.batch, state.failures, state.notBefore = 0, 0, stats.limit, 0, time.Time{}
+			state.boundTo, state.nextTx, state.batch, state.failures, state.notBefore, state.inputSpans = 0, 0, stats.limit, 0, time.Time{}, nil
 			state.input, err = systemRoutingInputIdentity(ctx, manifest, state.route, state.covered, 0)
 			if state.metric != nil {
 				state.metric.selected.Inc(int64(stats.selected))
@@ -360,7 +493,7 @@ func refreshSystemHistoryRoutingWithLimitsContext(ctx context.Context, dir strin
 				}
 			}
 		}
-		state.input, err = systemRoutingInputIdentity(ctx, manifest, routeID, state.covered, state.boundTo)
+		state.input, state.inputSpans, err = systemRoutingInputIdentityAndSpans(ctx, manifest, routeID, state.covered, state.boundTo, state.failures > 0)
 		if err != nil {
 			return false, fmt.Errorf("snapshots: routing scheduling identity: %w", err)
 		}
