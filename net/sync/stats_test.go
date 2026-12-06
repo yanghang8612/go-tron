@@ -599,3 +599,65 @@ func TestApplyP95WindowSamples(t *testing.T) {
 		t.Fatalf("fresh session: p95 samples=%d", got.ApplyP95Samples)
 	}
 }
+
+func TestStatsCalendarSpeedSummaryDoesNotSmearStalledWindow(t *testing.T) {
+	loc := time.FixedZone("UTC+8", 8*60*60)
+	t0 := time.Date(2026, 12, 6, 4, 54, 50, 0, loc)
+
+	s := NewStats()
+	s.InitSession(t0)
+	// Import 150 blocks in [04:54:50, 04:54:55], leaving the partial window open
+	// (below the 8s StatsReportInterval).
+	if _, emit := s.RecordBlocks(150, 300, 2*time.Second, t0.Add(5*time.Second), StatsReportInterval); emit {
+		t.Fatal("unexpected emit within report interval")
+	}
+
+	// Within the grace period at 04:55:00 (5s after last block <= 8s), the window
+	// still reports normal throughput without falsely clamping Minimum to zero.
+	active := s.CalendarSpeedSummary(t0, t0.Add(10*time.Second))
+	if active.Blocks != 150 || active.Average != 15 || active.Minimum != 15 || active.Maximum != 15 {
+		t.Fatalf("active boundary summary = %+v, want blocks=150 avg=15 min=15 max=15", active)
+	}
+
+	// After a 3-hour stall with zero new blocks, 5m/30m/1h summaries must report
+	// zero blocks and zero rate instead of smearing the pre-stall 150 blocks.
+	stallEnd := time.Date(2026, 12, 6, 7, 55, 0, 0, loc)
+	for _, dur := range []time.Duration{5 * time.Minute, 30 * time.Minute, time.Hour} {
+		stalled := s.CalendarSpeedSummary(stallEnd.Add(-dur), stallEnd)
+		if stalled.Blocks != 0 || stalled.Average != 0 || stalled.Minimum != 0 || stalled.Maximum != 0 {
+			t.Fatalf("stalled %s summary = %+v, want all zeroes", dur, stalled)
+		}
+	}
+
+	// Resuming after the 3-hour stall seals the pre-stall window at its last block
+	// timestamp and starts a clean post-stall window instead of emitting a 3h span.
+	resumeAt := time.Date(2026, 12, 6, 8, 2, 32, 0, loc)
+	if _, emit := s.RecordBlocks(10, 20, 100*time.Millisecond, resumeAt, StatsReportInterval); emit {
+		t.Fatal("first post-stall batch should start a fresh window rather than emitting a 3h span")
+	}
+	// Pre-stall window remains intact in its original 04:50..04:55 bucket, and
+	// 07:00..08:00 still has zero blocks.
+	origBucket := s.CalendarSpeedSummary(time.Date(2026, 12, 6, 4, 50, 0, 0, loc), time.Date(2026, 12, 6, 4, 55, 0, 0, loc))
+	if origBucket.Blocks != 150 {
+		t.Fatalf("original pre-stall bucket blocks = %.2f, want 150", origBucket.Blocks)
+	}
+	emptyHour := s.CalendarSpeedSummary(time.Date(2026, 12, 6, 7, 0, 0, 0, loc), time.Date(2026, 12, 6, 8, 0, 0, 0, loc))
+	if emptyHour.Blocks != 0 || emptyHour.Average != 0 {
+		t.Fatalf("post-recovery empty stall hour = %+v, want zero", emptyHour)
+	}
+}
+
+func TestStatsEndSessionAfterStallDoesNotSmearAcrossGap(t *testing.T) {
+	loc := time.FixedZone("UTC+8", 8*60*60)
+	t0 := time.Date(2026, 12, 6, 4, 54, 50, 0, loc)
+
+	s := NewStats()
+	s.InitSession(t0)
+	s.RecordBlocks(100, 100, time.Second, t0.Add(5*time.Second), StatsReportInterval)
+	s.EndSession(time.Date(2026, 12, 6, 8, 0, 0, 0, loc))
+
+	stalledHour := s.CalendarSpeedSummary(time.Date(2026, 12, 6, 7, 0, 0, 0, loc), time.Date(2026, 12, 6, 8, 0, 0, 0, loc))
+	if stalledHour.Blocks != 0 || stalledHour.Average != 0 {
+		t.Fatalf("EndSession smeared pre-stall blocks into 07:00..08:00: %+v", stalledHour)
+	}
+}

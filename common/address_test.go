@@ -3,6 +3,8 @@ package common
 import (
 	"bytes"
 	"encoding/hex"
+	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -91,5 +93,35 @@ func TestValidPrefixRejectsNonMainnet(t *testing.T) {
 		if addr.ValidPrefix() {
 			t.Fatalf("prefix %#x must be rejected (only 0x41 is valid)", p)
 		}
+	}
+}
+
+func TestAddressFormat(t *testing.T) {
+	hexStr := "41a614f803b6fd780986a42c78ec9c7f77e6ded13c"
+	b, _ := hex.DecodeString(hexStr)
+	addr := BytesToAddress(b)
+	upper := strings.ToUpper(hexStr)
+
+	cases := []struct {
+		verb string
+		want string
+	}{
+		{"%x", hexStr},
+		{"%X", upper},
+		{"%#x", "0x" + hexStr},
+		{"%#X", "0X" + upper},
+		{"%.4x", hexStr[:8]},
+		{"%s", hexStr},
+		{"%v", hexStr},
+		{"%+v", hexStr},
+		{"%q", `"` + hexStr + `"`},
+	}
+	for _, tc := range cases {
+		if got := fmt.Sprintf(tc.verb, addr); got != tc.want {
+			t.Errorf("fmt.Sprintf(%q, addr) = %q, want %q", tc.verb, got, tc.want)
+		}
+	}
+	if got := fmt.Sprintf("%#v", addr); !strings.HasPrefix(got, "common.Address{") {
+		t.Errorf("fmt.Sprintf(\"%%#v\", addr) = %q, want common.Address{...}", got)
 	}
 }

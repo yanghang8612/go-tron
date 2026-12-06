@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
@@ -261,5 +262,131 @@ func TestNewBlockChainClampsTransactionLookupStageAheadOfStoredHead(t *testing.T
 	defer bc.Close()
 	if row, ok, err := rawdb.ReadStageProgressRow(diskdb, rawdb.StageTxLookup); err != nil || !ok || row.BlockNum != 0 || !row.HasBlockHash || row.BlockHash != genesisHash {
 		t.Fatalf("clamped TxLookup stage = %+v ok=%v err=%v, want genesis hash-bound", row, ok, err)
+	}
+}
+
+func TestTransactionLookupStageSkipsRedundantRebuildWhenBufferedProgressCaughtUp(t *testing.T) {
+	diskdb, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := cloneMainnetChainConfig()
+	genesis := &params.Genesis{
+		Config: cfg,
+		Accounts: []params.GenesisAccount{{
+			Address: testInsertAddr(1),
+			Balance: 99_000_000_000_000_000,
+		}},
+		DynamicProperties: map[string]int64{"next_maintenance_time": 1<<62 - 1},
+	}
+	_, genesisHash, err := SetupGenesisBlock(diskdb, genesis)
+	if err != nil {
+		diskdb.Close()
+		t.Fatal(err)
+	}
+	bc, err := NewBlockChain(diskdb, state.NewDatabase(rawdb.WrapKeyValueStore(diskdb)), cfg)
+	if err != nil {
+		diskdb.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = bc.Close()
+		_ = diskdb.Close()
+	})
+
+	block := buildTransferBlock(t, 1, 3000, genesisHash, testInsertAddr(1), 5_000_000)
+	if err := bc.InsertBlock(block); err != nil {
+		t.Fatalf("InsertBlock: %v", err)
+	}
+	// Block 1 is unsolidified: bc.buffer holds StageTxLookup=1 while bc.db still
+	// holds genesis (0). AdvanceTransactionLookupStage must recognize that inline
+	// gossip already indexed block 1 and return a no-op without touching bc.db.
+	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageTxLookup); err != nil || !ok || row.BlockNum != 0 {
+		t.Fatalf("precondition bc.db StageTxLookup = %+v ok=%v err=%v, want 0", row, ok, err)
+	}
+	result, err := bc.AdvanceTransactionLookupStage(10)
+	if err != nil {
+		t.Fatalf("AdvanceTransactionLookupStage: %v", err)
+	}
+	if result.Advanced || result.Rebuilt != nil {
+		t.Fatalf("unexpected rebuild for live-indexed unsolidified block: %+v", result)
+	}
+	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageTxLookup); err != nil || !ok || row.BlockNum != 0 {
+		t.Fatalf("bc.db StageTxLookup mutated to %+v ok=%v err=%v, want untouched 0", row, ok, err)
+	}
+}
+
+func TestTransactionLookupStageConcurrentForwardAdvanceWrapsSentinelAndFormatsHex(t *testing.T) {
+	diskdb, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := cloneMainnetChainConfig()
+	genesis := &params.Genesis{
+		Config: cfg,
+		Accounts: []params.GenesisAccount{{
+			Address: testInsertAddr(1),
+			Balance: 99_000_000_000_000_000,
+		}},
+		DynamicProperties: map[string]int64{"next_maintenance_time": 1<<62 - 1},
+	}
+	_, genesisHash, err := SetupGenesisBlock(diskdb, genesis)
+	if err != nil {
+		diskdb.Close()
+		t.Fatal(err)
+	}
+	bc, err := NewBlockChain(diskdb, state.NewDatabase(rawdb.WrapKeyValueStore(diskdb)), cfg)
+	if err != nil {
+		diskdb.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = bc.Close()
+		_ = diskdb.Close()
+	})
+
+	b1 := buildTransferBlock(t, 1, 3000, genesisHash, testInsertAddr(1), 5_000_000)
+	b2 := buildTransferBlock(t, 2, 6000, b1.Hash(), testInsertAddr(1), 6_000_000)
+	if err := bc.InsertSyncBlocksWithStageHook([]*types.Block{b1, b2}, nil); err != nil {
+		t.Fatalf("InsertSyncBlocksWithStageHook: %v", err)
+	}
+
+	// Simulate bc.db's StageTxLookup canonically advancing from 0 -> 1 while the
+	// unlocked ETL collector scans [1,2].
+	advanced := false
+	_, err = bc.AdvanceTransactionLookupStageInterruptible(2, func() bool {
+		if !advanced {
+			advanced = true
+			if werr := rawdb.WriteStageProgressWithHash(bc.DB(), rawdb.StageTxLookup, b1.Number(), b1.Hash()); werr != nil {
+				t.Errorf("concurrent write StageTxLookup(1): %v", werr)
+			}
+		}
+		return false
+	})
+	if !errors.Is(err, ErrStageProgressChanged) {
+		t.Fatalf("concurrent forward advance err = %v, want errors.Is(_, ErrStageProgressChanged)", err)
+	}
+	if !strings.Contains(err.Error(), b1.Hash().Hex()) {
+		t.Fatalf("error %q did not contain 64-char hex hash %s", err.Error(), b1.Hash().Hex())
+	}
+
+	// Simulate bc.db's StageTxLookup canonically advancing all the way to toBlock (2)
+	// while the unlocked ETL collector scans [2,2]: validate must succeed cleanly
+	// without erroring or re-loading.
+	advanced = false
+	result, err := bc.AdvanceTransactionLookupStageInterruptible(1, func() bool {
+		if !advanced {
+			advanced = true
+			if werr := rawdb.WriteStageProgressWithHash(bc.DB(), rawdb.StageTxLookup, b2.Number(), b2.Hash()); werr != nil {
+				t.Errorf("concurrent write StageTxLookup(2): %v", werr)
+			}
+		}
+		return false
+	})
+	if err != nil {
+		t.Fatalf("concurrent advance to >= toBlock returned err = %v, want nil", err)
+	}
+	if result.Advanced {
+		t.Fatalf("concurrent advance to >= toBlock reported Advanced=true, want false")
 	}
 }

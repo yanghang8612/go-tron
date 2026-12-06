@@ -1,6 +1,9 @@
 package common
 
-import "encoding/hex"
+import (
+	"encoding/hex"
+	"fmt"
+)
 
 const (
 	AddressLength        = 21
@@ -21,6 +24,79 @@ func BytesToAddress(b []byte) Address {
 func (a Address) Bytes() []byte  { return a[:] }
 func (a Address) Hex() string    { return hex.EncodeToString(a[:]) }
 func (a Address) String() string { return a.Hex() }
+
+// Format implements fmt.Formatter so %x and %X encode the raw 21 address bytes
+// instead of hex-encoding the ASCII string returned by String().
+func (a Address) Format(s fmt.State, c rune) {
+	switch c {
+	case 'x', 'X':
+		_, hasW := s.Width()
+		_, hasP := s.Precision()
+		if !hasW && !hasP && !s.Flag(' ') && !s.Flag('-') && !s.Flag('+') && !s.Flag('0') {
+			var buf [2 + AddressLength*2]byte
+			prefixLen := 0
+			if s.Flag('#') {
+				buf[0] = '0'
+				buf[1] = byte(c)
+				prefixLen = 2
+			}
+			hex.Encode(buf[prefixLen:], a[:])
+			out := buf[:prefixLen+AddressLength*2]
+			if c == 'X' {
+				for i := prefixLen; i < len(out); i++ {
+					if out[i] >= 'a' && out[i] <= 'f' {
+						out[i] -= 'a' - 'A'
+					}
+				}
+			}
+			_, _ = s.Write(out)
+			return
+		}
+		_, _ = fmt.Fprintf(s, fmt.FormatString(s, c), a[:])
+	case 'v':
+		if s.Flag('#') {
+			_, _ = fmt.Fprint(s, "common.Address{")
+			for i, b := range a {
+				if i > 0 {
+					_, _ = fmt.Fprint(s, ", ")
+				}
+				_, _ = fmt.Fprintf(s, "%#x", b)
+			}
+			_, _ = fmt.Fprint(s, "}")
+			return
+		}
+		_, hasW := s.Width()
+		_, hasP := s.Precision()
+		if !hasW && !hasP && !s.Flag(' ') && !s.Flag('-') && !s.Flag('0') {
+			var buf [AddressLength * 2]byte
+			hex.Encode(buf[:], a[:])
+			_, _ = s.Write(buf[:])
+			return
+		}
+		_, _ = fmt.Fprintf(s, fmt.FormatString(s, 's'), a.Hex())
+	case 's', 'q':
+		_, hasW := s.Width()
+		_, hasP := s.Precision()
+		if !hasW && !hasP && !s.Flag('#') && !s.Flag(' ') && !s.Flag('-') && !s.Flag('+') && !s.Flag('0') {
+			var buf [2 + AddressLength*2]byte
+			if c == 'q' {
+				buf[0] = '"'
+				hex.Encode(buf[1:1+AddressLength*2], a[:])
+				buf[1+AddressLength*2] = '"'
+				_, _ = s.Write(buf[:])
+				return
+			}
+			hex.Encode(buf[:AddressLength*2], a[:])
+			_, _ = s.Write(buf[:AddressLength*2])
+			return
+		}
+		_, _ = fmt.Fprintf(s, fmt.FormatString(s, c), a.Hex())
+	case 'd':
+		_, _ = fmt.Fprintf(s, fmt.FormatString(s, c), [AddressLength]byte(a))
+	default:
+		_, _ = fmt.Fprintf(s, "%%!%c(common.Address=%s)", c, a.Hex())
+	}
+}
 
 // TerminalString implements log.TerminalStringer, returning a shortened
 // 14-character hex representation ("41aabb..ddeeff") for terminal logs while

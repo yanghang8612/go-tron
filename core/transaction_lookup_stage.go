@@ -15,6 +15,13 @@ import (
 // runs bound both stop latency and stable-cache pressure before the k-way load.
 const transactionLookupETLDefaultBufferLimit = 8 << 20
 
+// ErrStageProgressChanged is wrapped when an unlocked derived-stage rebuild
+// observes that the stage watermark canonically advanced forward (for example,
+// when live block solidification flushed an inline stage row to bc.db while
+// the background collector ran). Callers can treat it as a benign race and let
+// the next wake re-evaluate from the newer watermark.
+var ErrStageProgressChanged = errors.New("stage progress changed concurrently")
+
 // TransactionLookupStageResult reports one bounded TxLookup stage pass.
 // Advanced is false when the derived index already covers the verified Finish
 // boundary. Rebuilt is nil in that case.
@@ -163,6 +170,22 @@ func (bc *BlockChain) AdvanceTransactionLookupStageInterruptible(maxBlocks uint6
 		bc.chainmu.Unlock()
 		return TransactionLookupStageResult{}, fmt.Errorf("tx lookup stage: missing finish progress")
 	}
+	// Steady-state live gossip writes tx- rows durably to bc.db and records
+	// StageTxLookup in bc.buffer's unsolidified layers. When bc.buffer is
+	// already canonically caught up to finishBlock, there is no deferred gap
+	// to rebuild; flushing solidified layers advances bc.db monotonically.
+	bufLookupRow, bufLookupOK, err := rawdb.ReadStageProgressRow(bc.buffer, rawdb.StageTxLookup)
+	if err == nil && bufLookupOK && bufLookupRow.BlockNum == finishBlock {
+		_, _, err = rawdb.ReadVerifiedStageProgressBlockWithHashLookup(bc.buffer, rawdb.StageTxLookup, bc.readCanonicalHashStrict)
+		if err == nil {
+			bc.chainmu.Unlock()
+			return TransactionLookupStageResult{}, nil
+		}
+	}
+	if err != nil {
+		bc.chainmu.Unlock()
+		return TransactionLookupStageResult{}, fmt.Errorf("tx lookup stage: verify buffered lookup progress: %w", err)
+	}
 	lookupRow, lookupOK, err := rawdb.ReadStageProgressRow(bc.db, rawdb.StageTxLookup)
 	if err == nil && lookupOK {
 		_, _, err = rawdb.ReadVerifiedStageProgressBlockWithHashLookup(bc.db, rawdb.StageTxLookup, bc.readCanonicalHashStrict)
@@ -229,8 +252,12 @@ func (bc *BlockChain) AdvanceTransactionLookupStageInterruptible(maxBlocks uint6
 	if bc.closed.Load() {
 		return TransactionLookupStageResult{}, ErrBlockChainClosed
 	}
-	if err := bc.validateTransactionLookupStagePublishLocked(lookupRow, toBlock, collected.Result.ToBlockHash); err != nil {
+	alreadyCovered, err := bc.validateTransactionLookupStagePublishLocked(lookupRow, toBlock, collected.Result.ToBlockHash)
+	if err != nil {
 		return TransactionLookupStageResult{}, err
+	}
+	if alreadyCovered {
+		return TransactionLookupStageResult{Rebuilt: collected.Result}, nil
 	}
 	if err := collected.LoadInterruptible(bc.db, interrupted); err != nil {
 		return TransactionLookupStageResult{}, fmt.Errorf("tx lookup stage: load [%d,%d]: %w", fromBlock, toBlock, err)
@@ -238,25 +265,35 @@ func (bc *BlockChain) AdvanceTransactionLookupStageInterruptible(maxBlocks uint6
 	return bc.publishTransactionLookupStageLocked(lookupRow, toBlock, collected.Result)
 }
 
-func (bc *BlockChain) validateTransactionLookupStagePublishLocked(lookupRow rawdb.StageProgress, toBlock uint64, expectedHash tcommon.Hash) error {
+func (bc *BlockChain) validateTransactionLookupStagePublishLocked(lookupRow rawdb.StageProgress, toBlock uint64, expectedHash tcommon.Hash) (bool, error) {
 	currentRow, ok, err := rawdb.ReadStageProgressRow(bc.db, rawdb.StageTxLookup)
 	if err != nil {
-		return fmt.Errorf("tx lookup stage: re-read progress before load: %w", err)
+		return false, fmt.Errorf("tx lookup stage: re-read progress before load: %w", err)
 	}
 	if !ok {
-		return fmt.Errorf("tx lookup stage: progress disappeared before load")
+		return false, fmt.Errorf("tx lookup stage: progress disappeared before load")
 	}
 	if currentRow.BlockNum != lookupRow.BlockNum || currentRow.HasBlockHash != lookupRow.HasBlockHash || currentRow.BlockHash != lookupRow.BlockHash {
-		return fmt.Errorf("tx lookup stage: progress changed before load from %d/%x to %d/%x", lookupRow.BlockNum, lookupRow.BlockHash, currentRow.BlockNum, currentRow.BlockHash)
+		if currentRow.HasBlockHash && currentRow.BlockNum >= toBlock {
+			if _, _, verifyErr := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(bc.db, rawdb.StageTxLookup, bc.readCanonicalHashStrict); verifyErr == nil {
+				return true, nil
+			}
+		}
+		if currentRow.HasBlockHash && currentRow.BlockNum > lookupRow.BlockNum {
+			if _, _, verifyErr := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(bc.db, rawdb.StageTxLookup, bc.readCanonicalHashStrict); verifyErr == nil {
+				return false, fmt.Errorf("tx lookup stage: %w before load from %d/%x to %d/%x", ErrStageProgressChanged, lookupRow.BlockNum, lookupRow.BlockHash, currentRow.BlockNum, currentRow.BlockHash)
+			}
+		}
+		return false, fmt.Errorf("tx lookup stage: progress changed before load from %d/%x to %d/%x", lookupRow.BlockNum, lookupRow.BlockHash, currentRow.BlockNum, currentRow.BlockHash)
 	}
 	if canonicalHash, ok, err := bc.readCanonicalHashStrict(toBlock); err != nil {
-		return fmt.Errorf("tx lookup stage: read canonical hash at %d before load: %w", toBlock, err)
+		return false, fmt.Errorf("tx lookup stage: read canonical hash at %d before load: %w", toBlock, err)
 	} else if !ok {
-		return fmt.Errorf("tx lookup stage: canonical block %d disappeared before load", toBlock)
+		return false, fmt.Errorf("tx lookup stage: canonical block %d disappeared before load", toBlock)
 	} else if canonicalHash != expectedHash {
-		return fmt.Errorf("tx lookup stage: canonical block %d changed before load from %x to %x", toBlock, expectedHash, canonicalHash)
+		return false, fmt.Errorf("tx lookup stage: canonical block %d changed before load from %x to %x", toBlock, expectedHash, canonicalHash)
 	}
-	return nil
+	return false, nil
 }
 
 func (bc *BlockChain) publishTransactionLookupStageLocked(lookupRow rawdb.StageProgress, toBlock uint64, rebuilt *rawdb.RebuildTransactionLookupResult) (TransactionLookupStageResult, error) {
@@ -271,6 +308,11 @@ func (bc *BlockChain) publishTransactionLookupStageLocked(lookupRow rawdb.StageP
 		if currentRow.HasBlockHash && currentRow.BlockNum >= toBlock {
 			if _, _, verifyErr := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(bc.db, rawdb.StageTxLookup, bc.readCanonicalHashStrict); verifyErr == nil {
 				return TransactionLookupStageResult{Rebuilt: rebuilt}, nil
+			}
+		}
+		if currentRow.HasBlockHash && currentRow.BlockNum > lookupRow.BlockNum {
+			if _, _, verifyErr := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(bc.db, rawdb.StageTxLookup, bc.readCanonicalHashStrict); verifyErr == nil {
+				return TransactionLookupStageResult{}, fmt.Errorf("tx lookup stage: %w during rebuild from %d/%x to %d/%x", ErrStageProgressChanged, lookupRow.BlockNum, lookupRow.BlockHash, currentRow.BlockNum, currentRow.BlockHash)
 			}
 		}
 		return TransactionLookupStageResult{}, fmt.Errorf("tx lookup stage: progress changed during rebuild from %d/%x to %d/%x", lookupRow.BlockNum, lookupRow.BlockHash, currentRow.BlockNum, currentRow.BlockHash)

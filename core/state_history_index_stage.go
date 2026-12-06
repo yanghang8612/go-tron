@@ -310,6 +310,11 @@ func (bc *BlockChain) publishStateHistoryIndexStageLocked(indexedRow rawdb.Stage
 				return StateHistoryIndexStageResult{Rebuilt: rebuilt}, nil
 			}
 		}
+		if currentRow.HasBlockHash && currentRow.BlockNum > indexedRow.BlockNum {
+			if _, _, verifyErr := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(bc.db, rawdb.StageStateHistoryIndex, bc.readCanonicalHashStrict); verifyErr == nil {
+				return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: %w during rebuild from %d/%x to %d/%x", ErrStageProgressChanged, indexedRow.BlockNum, indexedRow.BlockHash, currentRow.BlockNum, currentRow.BlockHash)
+			}
+		}
 		return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: progress changed during rebuild from %d/%x to %d/%x", indexedRow.BlockNum, indexedRow.BlockHash, currentRow.BlockNum, currentRow.BlockHash)
 	}
 	hash, ok, err := bc.readCanonicalHashStrict(toBlock)

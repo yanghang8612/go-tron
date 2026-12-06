@@ -3,6 +3,7 @@ package common
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 
 	"golang.org/x/crypto/sha3"
 )
@@ -32,6 +33,79 @@ func Sha256(data []byte) Hash {
 func (h Hash) Bytes() []byte  { return h[:] }
 func (h Hash) Hex() string    { return hex.EncodeToString(h[:]) }
 func (h Hash) String() string { return h.Hex() }
+
+// Format implements fmt.Formatter so %x and %X encode the raw 32 hash bytes
+// instead of hex-encoding the ASCII string returned by String().
+func (h Hash) Format(s fmt.State, c rune) {
+	switch c {
+	case 'x', 'X':
+		_, hasW := s.Width()
+		_, hasP := s.Precision()
+		if !hasW && !hasP && !s.Flag(' ') && !s.Flag('-') && !s.Flag('+') && !s.Flag('0') {
+			var buf [2 + HashLength*2]byte
+			prefixLen := 0
+			if s.Flag('#') {
+				buf[0] = '0'
+				buf[1] = byte(c)
+				prefixLen = 2
+			}
+			hex.Encode(buf[prefixLen:], h[:])
+			out := buf[:prefixLen+HashLength*2]
+			if c == 'X' {
+				for i := prefixLen; i < len(out); i++ {
+					if out[i] >= 'a' && out[i] <= 'f' {
+						out[i] -= 'a' - 'A'
+					}
+				}
+			}
+			_, _ = s.Write(out)
+			return
+		}
+		_, _ = fmt.Fprintf(s, fmt.FormatString(s, c), h[:])
+	case 'v':
+		if s.Flag('#') {
+			_, _ = fmt.Fprint(s, "common.Hash{")
+			for i, b := range h {
+				if i > 0 {
+					_, _ = fmt.Fprint(s, ", ")
+				}
+				_, _ = fmt.Fprintf(s, "%#x", b)
+			}
+			_, _ = fmt.Fprint(s, "}")
+			return
+		}
+		_, hasW := s.Width()
+		_, hasP := s.Precision()
+		if !hasW && !hasP && !s.Flag(' ') && !s.Flag('-') && !s.Flag('0') {
+			var buf [HashLength * 2]byte
+			hex.Encode(buf[:], h[:])
+			_, _ = s.Write(buf[:])
+			return
+		}
+		_, _ = fmt.Fprintf(s, fmt.FormatString(s, 's'), h.Hex())
+	case 's', 'q':
+		_, hasW := s.Width()
+		_, hasP := s.Precision()
+		if !hasW && !hasP && !s.Flag('#') && !s.Flag(' ') && !s.Flag('-') && !s.Flag('+') && !s.Flag('0') {
+			var buf [2 + HashLength*2]byte
+			if c == 'q' {
+				buf[0] = '"'
+				hex.Encode(buf[1:1+HashLength*2], h[:])
+				buf[1+HashLength*2] = '"'
+				_, _ = s.Write(buf[:])
+				return
+			}
+			hex.Encode(buf[:HashLength*2], h[:])
+			_, _ = s.Write(buf[:HashLength*2])
+			return
+		}
+		_, _ = fmt.Fprintf(s, fmt.FormatString(s, c), h.Hex())
+	case 'd':
+		_, _ = fmt.Fprintf(s, fmt.FormatString(s, c), [HashLength]byte(h))
+	default:
+		_, _ = fmt.Fprintf(s, "%%!%c(common.Hash=%s)", c, h.Hex())
+	}
+}
 
 // TerminalString implements log.TerminalStringer, returning a shortened
 // 14-character hex representation ("aabbcc..ddeeff") for terminal logs while

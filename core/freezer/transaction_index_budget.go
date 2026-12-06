@@ -10,22 +10,27 @@ import (
 	"github.com/tronprotocol/go-tron/core/maintenance"
 )
 
-const transactionIndexRecovery = 3 * time.Second
+const (
+	transactionIndexRecovery                    = 3 * time.Second
+	transactionIndexProgressLogInterval         = 30 * time.Second
+	transactionIndexCaughtUpProgressLogInterval = 5 * time.Minute
+)
 
 type transactionIndexBoundedContextKey struct{}
 type transactionIndexQuietContextKey struct{}
 
 type transactionIndexBudget struct {
-	mu                sync.Mutex
-	retry, notBefore  time.Time // retry may inspect pressure before work is allowed
-	conservativeUntil time.Time // unknown/hard completion does not become a soft retry
-	pressureRecheck   time.Time
-	pressure          transactionIndexPressureState
-	clock             func() time.Time
-	reservation       *maintenance.HeavyWorkReservation
-	totalWork         time.Duration
-	lastProgressLog   time.Time
-	suppressedLogs    uint64
+	mu                   sync.Mutex
+	retry, notBefore     time.Time // retry may inspect pressure before work is allowed
+	conservativeUntil    time.Time // unknown/hard completion does not become a soft retry
+	pressureRecheck      time.Time
+	pressure             transactionIndexPressureState
+	clock                func() time.Time
+	reservation          *maintenance.HeavyWorkReservation
+	totalWork            time.Duration
+	lastProgressLog      time.Time
+	lastProgressCaughtUp bool
+	suppressedLogs       uint64
 }
 
 func (b *transactionIndexBudget) now() time.Time {
@@ -319,16 +324,30 @@ func (r *Runner) transactionIndexProgressLogDecision(quiet, caughtUp bool, now t
 	b := &r.txIndexBudget
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if quiet && !caughtUp && !b.lastProgressLog.IsZero() && now.Sub(b.lastProgressLog) >= 0 && now.Sub(b.lastProgressLog) < 30*time.Second {
-		b.suppressedLogs++
-		return false, 0
+	if quiet && !b.lastProgressLog.IsZero() {
+		// Emit immediately on the transition from debt repayment to caught-up
+		// so the final debt repayment is never delayed. Once already caught up
+		// (e.g. repeated bounded run merges while debtBlocks=0), throttle on a
+		// calmer cadence instead of emitting identical lines every few seconds.
+		if !caughtUp || b.lastProgressCaughtUp {
+			interval := transactionIndexProgressLogInterval
+			if caughtUp {
+				interval = transactionIndexCaughtUpProgressLogInterval
+			}
+			if elapsed := now.Sub(b.lastProgressLog); elapsed >= 0 && elapsed < interval {
+				b.suppressedLogs++
+				return false, 0
+			}
+		}
 	}
 	suppressed := b.suppressedLogs
 	b.suppressedLogs = 0
 	if quiet {
 		b.lastProgressLog = now
+		b.lastProgressCaughtUp = caughtUp
 	} else {
 		b.lastProgressLog = time.Time{}
+		b.lastProgressCaughtUp = false
 	}
 	return true, suppressed
 }

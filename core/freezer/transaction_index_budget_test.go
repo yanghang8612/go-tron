@@ -247,6 +247,24 @@ func TestTransactionIndexProgressLogSamplesHealthyQuantaAndPreservesIdle(t *test
 	if emit, _ := r.transactionIndexProgressLogDecision(true, true, now.Add(33*time.Second)); !emit {
 		t.Fatal("final debt repayment was suppressed")
 	}
+	// Repeated caught-up passes (e.g. bounded run merges while debtBlocks=0)
+	// must be throttled on the calmer 5m cadence instead of logging every few seconds.
+	for i := 1; i <= 5; i++ {
+		if emit, _ := r.transactionIndexProgressLogDecision(true, true, now.Add(33*time.Second+time.Duration(i)*30*time.Second)); emit {
+			t.Fatalf("caught-up bounded merge %d was not throttled", i)
+		}
+	}
+	if emit, suppressed := r.transactionIndexProgressLogDecision(true, true, now.Add(33*time.Second+5*time.Minute)); !emit || suppressed != 5 {
+		t.Fatalf("caught-up periodic summary = %t/%d, want true/5", emit, suppressed)
+	}
+	// First quiet call already caught up emits once, then throttles.
+	r2 := &Runner{}
+	if emit, suppressed := r2.transactionIndexProgressLogDecision(true, true, now); !emit || suppressed != 0 {
+		t.Fatalf("initial caught-up call = %t/%d, want true/0", emit, suppressed)
+	}
+	if emit, _ := r2.transactionIndexProgressLogDecision(true, true, now.Add(10*time.Second)); emit {
+		t.Fatal("second caught-up call within 5m was not throttled")
+	}
 	if quietTransactionIndexContext(nil) || quietTransactionIndexContext(context.Background()) {
 		t.Fatal("ordinary maintenance unexpectedly lost Info details")
 	}

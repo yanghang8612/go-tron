@@ -4095,6 +4095,10 @@ func (ss *SyncService) advanceTransactionLookupStage() bool {
 			transactionLookupStageInterruptedCounter.Inc(1)
 			return false
 		}
+		if errors.Is(err, core.ErrStageProgressChanged) {
+			syncLog.Debug("Transaction lookup stage progress advanced concurrently, deferring to next wake", "err", err)
+			return false
+		}
 		// TxLookup is derived from durable canonical bodies. Keep consensus import
 		// live on a transient ETL failure; the watermark remains unchanged and a
 		// later drain wake retries the same range.
@@ -4204,6 +4208,10 @@ func (ss *SyncService) advanceStateHistoryIndexStageWithMinimum(minBlocks uint64
 		}
 		if errors.Is(err, rawdb.ErrStateHistoryIndexRebuildInterrupted) && ss.stopping.Load() {
 			stateHistoryIndexStageInterruptedCounter.Inc(1)
+			return false
+		}
+		if errors.Is(err, core.ErrStageProgressChanged) {
+			syncLog.Debug("State history index stage progress advanced concurrently, deferring to next wake", "err", err)
 			return false
 		}
 		// The inverse index is derived from authoritative changesets. Preserve

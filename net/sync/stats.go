@@ -89,6 +89,8 @@ const maxApplyP95Samples = 8192
 type Stats struct {
 	mu             sync.Mutex
 	cur            Snapshot
+	lastBlockAt    time.Time
+	reportInterval time.Duration
 	applyDurations []time.Duration
 	speedSamples   []speedSample
 	trackingStart  time.Time
@@ -107,6 +109,8 @@ func (s *Stats) InitSession(now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cur = Snapshot{StartTime: now, TotalStart: now}
+	s.lastBlockAt = time.Time{}
+	s.reportInterval = 0
 	s.applyDurations = s.applyDurations[:0]
 	if s.trackingStart.IsZero() {
 		s.trackingStart = now
@@ -181,13 +185,18 @@ func (s *Stats) EndSession(now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.cur.StartTime.IsZero() && now.After(s.cur.StartTime) && s.cur.Blocks > 0 {
-		s.speedSamples = append(s.speedSamples, speedSample{
-			at:      now,
-			blocks:  s.cur.Blocks,
-			elapsed: now.Sub(s.cur.StartTime),
-		})
-		s.pruneSpeedSamplesLocked(now)
+		end := s.partialWindowEndLocked(now)
+		if end.After(s.cur.StartTime) {
+			s.speedSamples = append(s.speedSamples, speedSample{
+				at:      end,
+				blocks:  s.cur.Blocks,
+				elapsed: end.Sub(s.cur.StartTime),
+			})
+			s.pruneSpeedSamplesLocked(now)
+		}
 	}
+	s.lastBlockAt = time.Time{}
+	s.reportInterval = 0
 	s.applyDurations = s.applyDurations[:0]
 	s.cur.StartTime = time.Time{}
 	s.cur.Blocks = 0
@@ -215,7 +224,7 @@ func (s *Stats) CalendarSpeedSummary(from, to time.Time) SpeedSummary {
 	}
 	samples := append([]speedSample(nil), s.speedSamples...)
 	if !s.cur.StartTime.IsZero() && to.After(s.cur.StartTime) {
-		end := to
+		end := s.partialWindowEndLocked(to)
 		if end.After(s.cur.StartTime) {
 			samples = append(samples, speedSample{at: end, blocks: s.cur.Blocks, elapsed: end.Sub(s.cur.StartTime)})
 		}
@@ -225,6 +234,35 @@ func (s *Stats) CalendarSpeedSummary(from, to time.Time) SpeedSummary {
 		coverageStart = s.trackingStart
 	}
 	return summarizeSpeedSamples(samples, from, to, coverageStart)
+}
+
+// partialWindowEndLocked bounds an open partial import window so blocks
+// imported before a sync stall are not smeared across subsequent calendar
+// buckets as phantom throughput. Within one reporting interval of the last
+// recorded block, the window still spans through `to` so normal sub-window
+// gaps before a clock boundary do not force Minimum to zero.
+func (s *Stats) partialWindowEndLocked(to time.Time) time.Time {
+	if s.lastBlockAt.IsZero() || !s.lastBlockAt.Before(to) {
+		return to
+	}
+	grace := s.reportInterval
+	if grace <= 0 {
+		grace = StatsReportInterval
+	}
+	if to.Sub(s.lastBlockAt) <= grace {
+		return to
+	}
+	if s.lastBlockAt.After(s.cur.StartTime) {
+		return s.lastBlockAt
+	}
+	if s.cur.Blocks > 0 {
+		end := s.lastBlockAt.Add(time.Millisecond)
+		if end.After(to) {
+			return to
+		}
+		return end
+	}
+	return s.cur.StartTime
 }
 
 func summarizeSpeedSamples(samples []speedSample, from, to, coverageStart time.Time) SpeedSummary {
@@ -453,6 +491,7 @@ func (s *Stats) snapshotAndResetLocked(now time.Time) Snapshot {
 		snap.ApplyP95Samples = count
 	}
 	s.applyDurations = s.applyDurations[:0]
+	s.lastBlockAt = time.Time{}
 	s.cur.StartTime = now
 	s.cur.Blocks = 0
 	s.cur.Txs = 0
@@ -486,11 +525,32 @@ func (s *Stats) RecordBlocks(blocks, txs int, exec time.Duration, now time.Time,
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.cur.StartTime.IsZero() {
+		staleGap := max(2*interval, time.Minute)
+		if s.cur.Blocks > 0 && !s.lastBlockAt.IsZero() && now.Sub(s.lastBlockAt) > staleGap {
+			end := s.partialWindowEndLocked(now)
+			if end.After(s.cur.StartTime) {
+				s.speedSamples = append(s.speedSamples, speedSample{
+					at:      end,
+					blocks:  s.cur.Blocks,
+					elapsed: end.Sub(s.cur.StartTime),
+				})
+				s.pruneSpeedSamplesLocked(now)
+			}
+			s.snapshotAndResetLocked(now)
+		} else if s.cur.Blocks == 0 && now.Sub(s.cur.StartTime) > staleGap {
+			s.cur.StartTime = now
+		}
+	}
 	s.cur.Blocks += blocks
 	s.cur.TotalBlocks += blocks
 	s.cur.Txs += txs
 	s.cur.TotalTxs += txs
 	s.cur.ExecElapsed += exec
+	s.lastBlockAt = now
+	if interval > 0 {
+		s.reportInterval = interval
+	}
 	if s.cur.StartTime.IsZero() || now.Sub(s.cur.StartTime) < interval {
 		return Snapshot{}, false
 	}
