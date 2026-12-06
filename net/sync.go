@@ -364,7 +364,7 @@ func (w watchdogPeerSource) HandshakedPeers() []*p2p.Peer {
 	if w.handler == nil {
 		return nil
 	}
-	return w.handler.HandshakedPeers()
+	return w.handler.FallbackSyncCandidates()
 }
 
 func (ss *SyncService) logWatchdogPoll(peer *p2p.Peer, head uint64, stalledFor time.Duration) {
@@ -2000,10 +2000,15 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 		canonical:     canonicalKnown,
 	})
 
+	now := time.Now()
+	var prunedStaleNums []uint64
+	if inv.RemainNum == 0 && currentHead.Num > 0 && len(ss.blockBuffer) > 0 {
+		_, prunedStaleNums = ss.pruneStaleBlockBufferLocked(currentHead.Num, now, false)
+	}
 	sessionApplier := &syncChainInventorySessionRunApplier{
 		service:         ss,
 		peerState:       ps,
-		now:             time.Now(),
+		now:             now,
 		inventoryBlocks: len(inv.Ids),
 		remainNum:       inv.RemainNum,
 		peerID:          peer.ID(),
@@ -2020,6 +2025,9 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 		},
 	}, sessionApplier)
 	ss.mu.Unlock()
+	if len(prunedStaleNums) > 0 {
+		ss.deletePrunedStagedBodies(prunedStaleNums, currentHead.Num)
+	}
 
 	if inv.RemainNum > 0 && inventorySession.Inventory.Inventory.Done && len(ids) > 0 {
 		syncLog.Info("Ignoring non-advancing sync inventory from lagging peer",
@@ -2622,23 +2630,85 @@ func (ss *SyncService) rewindSyncedTipToHead() {
 	ss.mu.Unlock()
 }
 
-// isWedgedIdleSessionLocked reports whether an active sync session has no
-// buffered, queued, retrying, or in-flight work anywhere, zero async-commit
-// lag (syncedTipNum <= currentHead), and at least one unfinished peer parked
-// waiting for currentHead to reach its lastInventoryNum. This happens in
-// multi-peer fork races where blockPath reserved heights on a minority branch
-// while another peer delivered a higher block on a competing branch whose
-// ancestors were never fetched. Must be called with ss.mu held.
-func (ss *SyncService) isWedgedIdleSessionLocked(finishing bool, outboundRequests int) bool {
-	if !ss.syncing || ss.pause.Paused() || finishing || outboundRequests > 0 {
-		return false
+// pruneStaleBlockBufferLocked removes any buffered sync blocks at or below
+// currentHead. Concurrent live-gossip inserts, fork switches, or async-commit
+// races can advance CurrentBlock past an already-buffered height; because
+// contiguous drain only inspects heights >= nextDrainBlockLocked() (> currentHead),
+// leaving such entries behind permanently keeps len(blockBuffer) > 0, blocking
+// ShouldFinish and wedging the session in syncing=true. Must be called with
+// ss.mu held.
+func (ss *SyncService) pruneStaleBlockBufferLocked(currentHead uint64, now time.Time, includeImporting bool) (int, []uint64) {
+	if len(ss.blockBuffer) == 0 || currentHead == 0 {
+		return 0, nil
 	}
-	if len(ss.blockBuffer) > 0 || len(ss.retryList) > 0 || len(ss.peers) == 0 {
+	var staleNums []uint64
+	for num, entry := range ss.blockBuffer {
+		if num > currentHead {
+			continue
+		}
+		if !includeImporting {
+			if _, importing := ss.importingHash[entry.Hash]; importing {
+				continue
+			}
+		}
+		delete(ss.blockBuffer, num)
+		delete(ss.bufferedHash, entry.Hash)
+		if ss.blockPath[num] == entry.Hash {
+			ss.blockPath.Release(num)
+		}
+		ss.bufferedBytes -= int64(len(entry.Raw))
+		ss.bufferWait.End(num, now)
+		staleNums = append(staleNums, num)
+	}
+	if ss.bufferedBytes < 0 {
+		ss.bufferedBytes = 0
+	}
+	return len(staleNums), staleNums
+}
+
+func (ss *SyncService) deletePrunedStagedBodies(nums []uint64, head uint64) {
+	if len(nums) == 0 {
+		return
+	}
+	syncLog.Debug("Pruned stale buffered sync blocks at or below head",
+		"count", len(nums), "head", head, "sampleBlock", nums[0])
+	if ss == nil || ss.chain == nil {
+		return
+	}
+	db := ss.chain.DB()
+	if db == nil {
+		return
+	}
+	for _, num := range nums {
+		_ = rawdb.DeleteSyncStagedBlock(db, num)
+	}
+	ss.writeSyncBodiesReadyProgress()
+}
+
+// isWedgedIdleSessionLocked reports whether an active sync session with
+// attached peers has no queued, in-flight, or pending inventory requests
+// anywhere, zero async-commit lag (syncedTipNum <= currentHead), and is not
+// finishing, yet still cannot make progress because either:
+//   - at least one unfinished peer is parked waiting for currentHead to reach
+//     its lastInventoryNum (e.g. multi-peer fork race blocking ancestors),
+//   - gap-orphaned entries remain in blockBuffer (> currentHead+1) with no
+//     peer able to fetch the missing predecessor, or
+//   - stranded retry entries cannot be assigned to any peer.
+//
+// Sessions with zero attached peers (e.g. startup staged-body restoration prior
+// to peer attachment) are not treated as wedged here; peer-removal paths
+// already reset zero-peer sessions via PlanPeerFailover. Must be called with
+// ss.mu held.
+func (ss *SyncService) isWedgedIdleSessionLocked(finishing bool, outboundRequests int) bool {
+	if !ss.syncing || ss.pause.Paused() || finishing || outboundRequests > 0 || len(ss.peers) == 0 {
 		return false
 	}
 	var currentHead uint64
 	if ss.chain != nil && ss.chain.CurrentBlock() != nil {
 		currentHead = ss.chain.CurrentBlock().Number()
+	}
+	if stopHeight, configured := ss.configuredStopHeight(); configured && currentHead >= stopHeight {
+		return false
 	}
 	if ss.syncedTipNum > currentHead {
 		return false
@@ -2655,7 +2725,7 @@ func (ss *SyncService) isWedgedIdleSessionLocked(finishing bool, outboundRequest
 			waitingOnLocalHead = true
 		}
 	}
-	return waitingOnLocalHead
+	return waitingOnLocalHead || len(ss.blockBuffer) > 0 || len(ss.retryList) > 0
 }
 
 func (ss *SyncService) resetIfWedgedIdleSession() {
@@ -2670,10 +2740,18 @@ func (ss *SyncService) resetIfWedgedIdleSession() {
 	}
 	target := ss.targetHeadNum.Load()
 	peerCount := len(ss.peers)
+	buffered := len(ss.blockBuffer)
+	retries := len(ss.retryList)
 	ss.doReset()
+	// resetIfWedgedIdleSession runs from the drain goroutine after sess.Finish()
+	// has settled (isDraining()==true), so doReset's DeleteStagedBodies step
+	// skipped DB cleanup. Clear orphaned staged bodies explicitly so a fresh
+	// session cannot re-restore the same wedged tail.
+	ss.deleteAllSyncBodies()
 	ss.mu.Unlock()
 	syncLog.Info("Resetting wedged sync session with no active fetches",
-		"head", headNum, "target", target, "peers", peerCount)
+		"head", headNum, "target", target, "peers", peerCount,
+		"buffered", buffered, "retries", retries)
 	ss.tryFindSyncPeer(nil)
 }
 
@@ -2939,6 +3017,11 @@ drainLoop:
 				}
 				ss.mu.Lock()
 			}
+			var emptyDrainHead uint64
+			if ss.chain != nil && ss.chain.CurrentBlock() != nil {
+				emptyDrainHead = ss.chain.CurrentBlock().Number()
+			}
+			_, prunedStaleNums := ss.pruneStaleBlockBufferLocked(emptyDrainHead, now, true)
 			prepareApplier := &syncEmptyDrainPreparationApplier{service: ss, now: now}
 			prepareResult := syncdl.ApplyEmptyDrainPreparationLockedRunPlan(syncdl.EmptyDrainPreparationInput{
 				Progress: ss.sessionProgressLocked(),
@@ -2947,6 +3030,9 @@ drainLoop:
 			emptyDrain := prepareResult.Run
 			wedgedIdle := ss.isWedgedIdleSessionLocked(emptyDrain.Refill.Idle.Finish, len(out))
 			ss.mu.Unlock()
+			if len(prunedStaleNums) > 0 {
+				ss.deletePrunedStagedBodies(prunedStaleNums, emptyDrainHead)
+			}
 			if wedgedIdle {
 				if admitted := ss.drainSyncForkBlocks(); admitted > 0 {
 					ss.requestDrainAgain()
@@ -4319,7 +4405,7 @@ func (ss *SyncService) rejectBadSyncBlock(peer *p2p.Peer, blockNum uint64, err e
 			from = ps.advertisedFrom
 		}
 		ss.handler.mu.RUnlock()
-		ss.handler.quarantineSyncPeer(peer, from)
+		ss.handler.quarantineDishonestSyncPeer(peer, from)
 	} else {
 		go peer.Close()
 	}
@@ -5517,7 +5603,7 @@ func (ss *SyncService) rejectDishonestSyncPeer(peer *p2p.Peer, sessionGen uint64
 		}
 		from := ss.handler.peerAdvertisedEndpoint(peer)
 		if !ss.stopping.Load() {
-			quarantined = ss.handler.quarantineSyncPeer(peer, from)
+			quarantined = ss.handler.quarantineDishonestSyncPeer(peer, from)
 		}
 		ss.handler.disconnectPeer(peer, corepb.ReasonCode_SYNC_FAIL)
 	} else {
@@ -5603,9 +5689,22 @@ func (ss *SyncService) finishSyncFromDrain() {
 }
 
 func (ss *SyncService) finishSyncInternal(waitDrain bool) {
+	ss.mu.Lock()
+	if !ss.syncing {
+		ss.mu.Unlock()
+		return
+	}
+	expectedGen := ss.sessionGen
+	ss.mu.Unlock()
 	if waitDrain {
 		ss.waitForDrain()
 	}
+	ss.mu.Lock()
+	if !ss.syncing || ss.sessionGen != expectedGen {
+		ss.mu.Unlock()
+		return
+	}
+	ss.mu.Unlock()
 	totalBlocks := ss.stats.TotalBlocks()
 	totalTxs := ss.stats.TotalTransactions()
 	totalStart := ss.stats.TotalStart()
@@ -5632,6 +5731,10 @@ func (ss *SyncService) finishSyncInternal(waitDrain bool) {
 	}
 	var toRecord []peerRecent
 	ss.mu.Lock()
+	if !ss.syncing || ss.sessionGen != expectedGen {
+		ss.mu.Unlock()
+		return
+	}
 	sessionGen := ss.sessionGen
 	fromHead := ss.sessionStartHead
 	sessionReason := ss.sessionReason

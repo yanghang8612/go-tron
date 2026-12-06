@@ -2,12 +2,16 @@ package net
 
 import (
 	gnet "net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/rawdb"
 	syncdl "github.com/tronprotocol/go-tron/net/sync/downloader"
 	"github.com/tronprotocol/go-tron/p2p"
+	"google.golang.org/protobuf/proto"
 )
 
 // TestRecoverStalledFetchReRequestsInventory is the regression for the
@@ -222,5 +226,167 @@ func TestDrainResetsWedgedIdleForkSession(t *testing.T) {
 	}
 	if ss.IsPaused() {
 		t.Fatal("wedged idle fork session should reset cleanly rather than entering sticky pause")
+	}
+}
+
+// TestDrainPrunesStaleBufferedBlockAtOrBelowHeadAndFinishes reproduces the
+// 2026-12-06 live mainnet deadlock: a concurrent gossip/fork insert advances
+// CurrentBlock past an already-buffered sync block height, stranding 1 entry at
+// <= head in ss.blockBuffer. Previously that single stale block held
+// BlockBufferLen==1 forever, preventing ShouldFinish and isWedgedIdleSessionLocked
+// while pinning remain=1 and syncing=true for hours.
+func TestDrainPrunesStaleBufferedBlockAtOrBelowHeadAndFinishes(t *testing.T) {
+	bc := makeTestChain(t)
+	for i := int64(1); i <= 5; i++ {
+		if err := bc.InsertBlockWithoutVerify(stubBlock(i, bc.CurrentBlock().Hash())); err != nil {
+			t.Fatalf("insert block %d: %v", i, err)
+		}
+	}
+	ss := NewSyncService(bc, nil)
+	var completed atomic.Int32
+	ss.AddSyncCompleteHook(func() { completed.Add(1) })
+
+	c1, c2 := gnet.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	peer := p2p.NewPeer(c1, "done-peer", false, nil)
+
+	staleBlock := bc.GetBlockByNumber(4)
+	if staleBlock == nil {
+		t.Fatal("missing canonical block #4")
+	}
+	rawStale, err := proto.Marshal(staleBlock.Proto())
+	if err != nil {
+		t.Fatalf("marshal block #4: %v", err)
+	}
+	if err := rawdb.WriteSyncStagedBlock(bc.DB(), staleBlock); err != nil {
+		t.Fatalf("stage block #4: %v", err)
+	}
+
+	ss.mu.Lock()
+	ss.initSessionLocked(time.Now())
+	ss.targetHeadNum.Store(5)
+	ps, _ := ss.addPeerStateLocked(peer)
+	ps.done = true
+	ss.blockBuffer[4] = syncdl.BufferedBlock{Raw: rawStale, Hash: staleBlock.Hash(), Num: 4, Peer: peer}
+	ss.bufferedHash[staleBlock.Hash()] = struct{}{}
+	ss.bufferedBytes = int64(len(rawStale))
+	ss.blockPath, _ = ss.blockPath.Reserve(staleBlock.ID())
+	ss.mu.Unlock()
+
+	if st := ss.Status(); !st.Active || st.Remaining != 1 || st.BufferedBlocks != 1 {
+		t.Fatalf("precondition status = %+v, want active=true remain=1 buffered=1", st)
+	}
+
+	ss.RecoverStalledFetch()
+
+	if ss.IsSyncing() {
+		t.Fatal("sync session remained wedged with stale <=head block in blockBuffer")
+	}
+	if ss.IsPaused() {
+		t.Fatal("stale <=head block recovery should finish cleanly, not pause")
+	}
+	if completed.Load() != 1 {
+		t.Fatalf("sync complete hook calls = %d, want 1", completed.Load())
+	}
+	if st := ss.Status(); st.BufferedBlocks != 0 || st.BufferedBytes != 0 || st.Remaining != 0 {
+		t.Fatalf("post-recovery status = %+v, want buffered=0 bytes=0 remain=0", st)
+	}
+	if _, ok, err := rawdb.ReadSyncStagedBlock(bc.DB(), 4); err != nil || ok {
+		t.Fatalf("stale staged block #4 after recovery ok=%v err=%v, want deleted", ok, err)
+	}
+}
+
+// TestDrainResetsWedgedGapOrphanedBlockBuffer verifies that an active sync
+// session whose peers are all idle/done while a gap-orphaned block (> head+1)
+// sits in ss.blockBuffer cleanly resets and clears staged bodies rather than
+// wedging forever at remain=1.
+func TestDrainResetsWedgedGapOrphanedBlockBuffer(t *testing.T) {
+	bc := makeTestChain(t)
+	for i := int64(1); i <= 3; i++ {
+		if err := bc.InsertBlockWithoutVerify(stubBlock(i, bc.CurrentBlock().Hash())); err != nil {
+			t.Fatalf("insert block %d: %v", i, err)
+		}
+	}
+	h := NewTronHandler(bc, nil, nil)
+	ss := NewSyncService(bc, h)
+	h.SetSyncService(ss)
+	defer ss.Stop()
+	defer h.Stop()
+
+	c1, c2 := gnet.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	peer := p2p.NewPeer(c1, "198.51.100.88:18888", false, h)
+	h.mu.Lock()
+	h.peers[peer.ID()] = &peerState{
+		peer:      peer,
+		connState: peerStateHandshaked,
+		rl:        p2p.NewRateLimiter(),
+		headNum:   3, // lagging/at local head -> no BestSyncCandidate
+	}
+	h.mu.Unlock()
+
+	orphan := stubBlock(5, tcommon.Hash{0xde, 0xad}) // #4 missing -> gap orphan
+	rawOrphan, err := proto.Marshal(orphan.Proto())
+	if err != nil {
+		t.Fatalf("marshal orphan: %v", err)
+	}
+	if err := rawdb.WriteSyncStagedBlock(bc.DB(), orphan); err != nil {
+		t.Fatalf("stage orphan #5: %v", err)
+	}
+
+	ss.mu.Lock()
+	ss.initSessionLocked(time.Now())
+	ss.targetHeadNum.Store(5)
+	ps, _ := ss.addPeerStateLocked(peer)
+	ps.done = true
+	ss.blockBuffer[5] = syncdl.BufferedBlock{Raw: rawOrphan, Hash: orphan.Hash(), Num: 5, Peer: peer}
+	ss.bufferedHash[orphan.Hash()] = struct{}{}
+	ss.bufferedBytes = int64(len(rawOrphan))
+	ss.blockPath, _ = ss.blockPath.Reserve(orphan.ID())
+	ss.mu.Unlock()
+
+	ss.RecoverStalledFetch()
+
+	if ss.IsSyncing() {
+		t.Fatal("gap-orphaned blockBuffer session stayed syncing=true with no peer ahead of head")
+	}
+	if ss.IsPaused() {
+		t.Fatal("gap-orphaned reset must not enter sticky pause")
+	}
+	if _, ok, err := rawdb.ReadSyncStagedBlock(bc.DB(), 5); err != nil || ok {
+		t.Fatalf("orphaned staged block #5 after wedged reset ok=%v err=%v, want deleted", ok, err)
+	}
+}
+
+// TestConcurrentFinishSyncEmitsSingleCompletion ensures concurrent callers
+// finishing the same sync session do not double-reset or emit duplicate
+// completion hooks/logs.
+func TestConcurrentFinishSyncEmitsSingleCompletion(t *testing.T) {
+	bc := makeTestChain(t)
+	ss := NewSyncService(bc, nil)
+	var completions atomic.Int32
+	ss.AddSyncCompleteHook(func() { completions.Add(1) })
+
+	ss.mu.Lock()
+	ss.initSessionLocked(time.Now())
+	ss.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ss.finishSync()
+		}()
+	}
+	wg.Wait()
+
+	if got := completions.Load(); got != 1 {
+		t.Fatalf("sync complete hook calls = %d, want 1", got)
+	}
+	if ss.IsSyncing() {
+		t.Fatal("expected syncing=false after concurrent finishSync")
 	}
 }

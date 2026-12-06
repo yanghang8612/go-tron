@@ -556,6 +556,36 @@ func TestQuarantineSyncPeerBlocksNonSeedAndSkipsSeedNode(t *testing.T) {
 	}
 }
 
+func TestQuarantineDishonestSyncPeerUsesLongerCooldownAndExemptsSeed(t *testing.T) {
+	cachePath := filepath.Join(t.TempDir(), "p2p-peers")
+	seedAddr := "198.51.100.11:18888"
+	srv := NewServer(ServerConfig{
+		PeerCachePath: cachePath,
+		SeedNodes:     []string{seedAddr},
+	}, &testHandler{})
+
+	stub := NewPeer(nil, "198.51.100.30:18888", false, nil)
+	srv.RememberApplicationPeer(stub, nil)
+	if !srv.QuarantineDishonestSyncPeer(stub, nil) {
+		t.Fatal("expected dishonest sync peer to be quarantined")
+	}
+	if got := srv.cachedPeerSnapshot(); len(got) != 0 {
+		t.Fatalf("cached peers after dishonest quarantine = %v, want empty", got)
+	}
+	// Still rejected well past the standard 30m applicationPeerRejectCooldown.
+	if !srv.applicationPeerRejected(stub.ID(), time.Now().Add(applicationPeerRejectCooldown+time.Minute)) {
+		t.Fatal("expected dishonest sync peer cooldown to exceed standard 30m cooldown")
+	}
+	if srv.applicationPeerRejected(stub.ID(), time.Now().Add(dishonestPeerRejectCooldown+time.Minute)) {
+		t.Fatal("expected dishonest sync peer cooldown to expire after dishonestPeerRejectCooldown")
+	}
+
+	seedPeer := NewPeer(nil, seedAddr, false, nil)
+	if srv.QuarantineDishonestSyncPeer(seedPeer, nil) {
+		t.Fatal("explicit seed node must not be quarantined by QuarantineDishonestSyncPeer")
+	}
+}
+
 // TestServer_BootstrapNodesFedToDiscovery covers the M3.5 follow-up: built-in
 // bootstrap addresses (params.MainnetBootstrapNodes / NileBootstrapNodes) must
 // reach the Discovery routing table, not just the explicit --seednode flags.

@@ -228,7 +228,7 @@ type TronHandler struct {
 	lastHeadNum         uint64
 	lastHeadChangeAt    time.Time
 	lastStallEvictAt    time.Time
-	wasSyncing          bool
+	wasPausedOrBlocked  bool
 	blockStallThreshold time.Duration
 	stallEvictInterval  time.Duration
 
@@ -903,6 +903,67 @@ func (h *TronHandler) SyncCandidates(exclude map[string]struct{}, limit int) []*
 	return peers
 }
 
+// FallbackSyncCandidates returns handshaked peers ordered for watchdog fallback
+// polling when no peer advertises a strictly higher head than ours. Peers that
+// can serve our next height and accept a fresh SYNC_BLOCK_CHAIN are ranked
+// first, sorted by advertised head descending, recent block activity
+// descending, and latency ascending so stale ancient peers are not polled ahead
+// of near-tip peers.
+func (h *TronHandler) FallbackSyncCandidates() []*p2p.Peer {
+	if h == nil {
+		return nil
+	}
+	var ourHead uint64
+	if h.chain != nil {
+		if cur := h.chain.CurrentBlock(); cur != nil {
+			ourHead = cur.Number()
+		}
+	}
+	needFrom := ourHead + 1
+	now := time.Now()
+
+	type candidate struct {
+		peer     *p2p.Peer
+		eligible bool
+		headNum  uint64
+		lastAct  time.Time
+		latency  int64
+	}
+	h.mu.RLock()
+	cands := make([]candidate, 0, len(h.peers))
+	for _, ps := range h.peers {
+		if ps == nil || ps.peer == nil || ps.connState != peerStateHandshaked {
+			continue
+		}
+		cands = append(cands, candidate{
+			peer:     ps.peer,
+			eligible: ps.canServeSyncFrom(needFrom) && ps.canSendFreshSyncChainLocked(ourHead, now),
+			headNum:  ps.headNum,
+			lastAct:  ps.effectiveBlockActivityAt(),
+			latency:  ps.peer.AvgLatencyMs(),
+		})
+	}
+	h.mu.RUnlock()
+
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].eligible != cands[j].eligible {
+			return cands[i].eligible
+		}
+		if cands[i].headNum != cands[j].headNum {
+			return cands[i].headNum > cands[j].headNum
+		}
+		if !cands[i].lastAct.Equal(cands[j].lastAct) {
+			return cands[i].lastAct.After(cands[j].lastAct)
+		}
+		return cands[i].latency < cands[j].latency
+	})
+	peers := make([]*p2p.Peer, len(cands))
+	for i, c := range cands {
+		peers[i] = c.peer
+	}
+	return peers
+}
+
 func (ps *peerState) canServeSyncFrom(num uint64) bool {
 	if ps == nil || ps.peer == nil || ps.connState != peerStateHandshaked {
 		return false
@@ -989,6 +1050,13 @@ func (h *TronHandler) quarantineSyncPeer(peer *p2p.Peer, from *corepb.Endpoint) 
 		return false
 	}
 	return h.server.QuarantineSyncPeer(peer, from)
+}
+
+func (h *TronHandler) quarantineDishonestSyncPeer(peer *p2p.Peer, from *corepb.Endpoint) bool {
+	if h == nil || h.server == nil || peer == nil {
+		return false
+	}
+	return h.server.QuarantineDishonestSyncPeer(peer, from)
 }
 
 // OnMessage routes incoming messages by type.
@@ -1548,16 +1616,21 @@ func (h *TronHandler) checkBlockStall(now time.Time) {
 	if evictInterval <= 0 {
 		evictInterval = stallEvictIntervalDefault
 	}
-	inSyncOrPaused := h.syncService != nil && (h.syncService.IsSyncing() || h.syncService.IsPaused())
+	pausedOrBlocked := h.syncService != nil && (h.syncService.IsPaused() || h.syncService.StallRecoveryBlocked())
+	syncing := h.syncService != nil && h.syncService.IsSyncing()
 
 	h.stallMu.Lock()
-	if inSyncOrPaused {
-		h.wasSyncing = true
+	if pausedOrBlocked {
+		h.wasPausedOrBlocked = true
 		h.stallMu.Unlock()
 		return
 	}
-	if h.wasSyncing || h.lastHeadChangeAt.IsZero() || headNum != h.lastHeadNum {
-		h.wasSyncing = false
+	// Reset the stall timer only when leaving pause/backpressure or when the
+	// canonical head actually advances. Zero-block sync probes (e.g. watchdog
+	// fallback polls when all peers lag) must NOT reset lastHeadChangeAt,
+	// otherwise 30s watchdog polls starve the 60s stall eviction threshold.
+	if h.wasPausedOrBlocked || h.lastHeadChangeAt.IsZero() || headNum != h.lastHeadNum {
+		h.wasPausedOrBlocked = false
 		h.lastHeadNum = headNum
 		h.lastHeadChangeAt = now
 		h.stallMu.Unlock()
@@ -1588,6 +1661,7 @@ func (h *TronHandler) checkBlockStall(now time.Time) {
 		totalHandshaked int
 		advCount        int
 		outboundCount   int
+		bestPeerHead    uint64
 		nonTrustOut     []peerStallCandidate
 		nonTrustIn      []peerStallCandidate
 	)
@@ -1598,6 +1672,9 @@ func (h *TronHandler) checkBlockStall(now time.Time) {
 		totalHandshaked++
 		if !ps.needSyncFromUs {
 			advCount++
+		}
+		if ps.headNum > bestPeerHead {
+			bestPeerHead = ps.headNum
 		}
 		trusted := h.server.IsTrustedPeer(ps.peer)
 		cand := peerStallCandidate{ps: ps, peerHead: ps.headNum, from: ps.advertisedFrom}
@@ -1612,7 +1689,26 @@ func (h *TronHandler) checkBlockStall(now time.Time) {
 	}
 	h.mu.RUnlock()
 
-	if advCount == 0 {
+	if totalHandshaked == 0 {
+		return
+	}
+	// While an active sync session has at least one connected peer ahead of our
+	// head, give it 2x the normal stall threshold before rotating peers so heavy
+	// blocks or routine fetch-timeout failovers never evict healthy sync peers.
+	// If no connected peer is even ahead of local head (bestPeerHead <= headNum),
+	// rotate lagging outbound peers immediately at stallThreshold.
+	if syncing && bestPeerHead > headNum && stalledFor < 2*stallThreshold {
+		return
+	}
+
+	minActive := h.server.MinActiveConnections()
+	if minActive < 1 {
+		minActive = 1
+	}
+	canEvictOut := outboundCount > minActive && len(nonTrustOut) > 0
+	maxPeers := h.server.MaxPeers()
+	canEvictIn := advCount > 0 && maxPeers > 0 && totalHandshaked > int(float64(maxPeers)*stallRetentionRatio) && len(nonTrustIn) > 0
+	if !canEvictOut && !canEvictIn {
 		return
 	}
 
@@ -1620,52 +1716,65 @@ func (h *TronHandler) checkBlockStall(now time.Time) {
 	h.lastStallEvictAt = now
 	h.stallMu.Unlock()
 
-	minActive := h.server.MinActiveConnections()
-	if minActive < 1 {
-		minActive = 1
-	}
-	if outboundCount > minActive && len(nonTrustOut) > 0 {
+	if canEvictOut {
+		// Prioritize evicting outbound peers at or behind our head over peers
+		// advertising higher heights; within the same tier evict the peer with
+		// the oldest block activity (tie-breaking by lower peerHead).
 		victim := nonTrustOut[0]
+		victimLagging := victim.peerHead <= headNum
 		oldestSeen := victim.ps.effectiveBlockActivityAt()
 		for _, cand := range nonTrustOut[1:] {
-			if ls := cand.ps.effectiveBlockActivityAt(); ls.Before(oldestSeen) {
+			candLagging := cand.peerHead <= headNum
+			ls := cand.ps.effectiveBlockActivityAt()
+			better := false
+			if candLagging != victimLagging {
+				better = candLagging
+			} else if ls.Before(oldestSeen) {
+				better = true
+			} else if ls.Equal(oldestSeen) && cand.peerHead < victim.peerHead {
+				better = true
+			}
+			if better {
 				victim = cand
+				victimLagging = candLagging
 				oldestSeen = ls
 			}
 		}
-		log.Info("Stalled, disconnecting outbound peer",
+		logFields := []any{
 			"peer", victim.ps.peer.ID(),
 			"head", headNum,
 			"peerHead", victim.peerHead,
 			"outboundPeers", outboundCount,
 			"totalPeers", totalHandshaked,
 			"lastBlockAgo", gtronlog.Duration(now.Sub(oldestSeen)),
-			"stalledFor", gtronlog.Duration(stalledFor))
+			"stalledFor", gtronlog.Duration(stalledFor),
+		}
+		if syncing {
+			logFields = append(logFields, "syncing", true, "bestPeerHead", bestPeerHead)
+		}
+		log.Info("Stalled, disconnecting outbound peer", logFields...)
 		h.server.ForgetApplicationPeer(victim.ps.peer, victim.from)
 		h.disconnectPeer(victim.ps.peer, corepb.ReasonCode_BAD_PROTOCOL)
 	}
 
-	maxPeers := h.server.MaxPeers()
-	if maxPeers > 0 {
+	if canEvictIn {
 		threshold := int(float64(maxPeers) * stallRetentionRatio)
-		if totalHandshaked > threshold && len(nonTrustIn) > 0 {
-			sort.Slice(nonTrustIn, func(i, j int) bool {
-				return nonTrustIn[i].ps.effectiveBlockActivityAt().Before(nonTrustIn[j].ps.effectiveBlockActivityAt())
-			})
-			evictCount := totalHandshaked - threshold
-			if evictCount > len(nonTrustIn) {
-				evictCount = len(nonTrustIn)
-			}
-			for _, cand := range nonTrustIn[:evictCount] {
-				log.Info("Stalled, disconnecting inbound peer",
-					"peer", cand.ps.peer.ID(),
-					"head", headNum,
-					"peerHead", cand.peerHead,
-					"totalPeers", totalHandshaked,
-					"lastBlockAgo", gtronlog.Duration(now.Sub(cand.ps.effectiveBlockActivityAt())),
-					"stalledFor", gtronlog.Duration(stalledFor))
-				h.disconnectPeer(cand.ps.peer, corepb.ReasonCode_BAD_PROTOCOL)
-			}
+		sort.Slice(nonTrustIn, func(i, j int) bool {
+			return nonTrustIn[i].ps.effectiveBlockActivityAt().Before(nonTrustIn[j].ps.effectiveBlockActivityAt())
+		})
+		evictCount := totalHandshaked - threshold
+		if evictCount > len(nonTrustIn) {
+			evictCount = len(nonTrustIn)
+		}
+		for _, cand := range nonTrustIn[:evictCount] {
+			log.Info("Stalled, disconnecting inbound peer",
+				"peer", cand.ps.peer.ID(),
+				"head", headNum,
+				"peerHead", cand.peerHead,
+				"totalPeers", totalHandshaked,
+				"lastBlockAgo", gtronlog.Duration(now.Sub(cand.ps.effectiveBlockActivityAt())),
+				"stalledFor", gtronlog.Duration(stalledFor))
+			h.disconnectPeer(cand.ps.peer, corepb.ReasonCode_BAD_PROTOCOL)
 		}
 	}
 }
@@ -3074,7 +3183,10 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 	}
 
 	// Isolate adv gossip from active sync and from peers currently syncing from us.
-	if h.syncService != nil && (h.syncService.IsSyncing() || h.syncService.IsPaused()) {
+	// While syncing (not paused), still observe plausible higher INV(BLOCK) heights
+	// so peer head tracking, SyncCandidates, and stall eviction stay fresh without
+	// fetching advertised blocks or mutating adv caches.
+	if h.syncService != nil && h.syncService.IsPaused() {
 		return
 	}
 	if ps != nil {
@@ -3084,6 +3196,37 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 		if needSync {
 			return
 		}
+	}
+	if h.syncService != nil && h.syncService.IsSyncing() {
+		if inv.Type == corepb.Inventory_BLOCK && ps != nil && h.chain != nil {
+			now := time.Now()
+			if cur := h.chain.CurrentBlock(); cur != nil {
+				curHeadNum := cur.Number()
+				maxPlausible := curHeadNum + maxInvHeadAdvance
+				if projected := h.syncService.maxPlausibleSyncTarget(now); projected > 0 && projected < maxPlausible {
+					maxPlausible = projected
+				}
+				var bestInvNum uint64
+				var bestInvHash tcommon.Hash
+				for _, id := range inv.Ids {
+					blockNum := binary.BigEndian.Uint64(id[:8])
+					if blockNum > curHeadNum && (maxPlausible == 0 || blockNum <= maxPlausible) && blockNum > bestInvNum {
+						bestInvNum = blockNum
+						bestInvHash = tcommon.BytesToHash(id)
+					}
+				}
+				if bestInvNum > 0 {
+					ps.recordBlockActivity(now)
+					h.mu.Lock()
+					if bestInvNum > ps.headNum {
+						ps.headNum = bestInvNum
+						ps.headBlockID = bestInvHash
+					}
+					h.mu.Unlock()
+				}
+			}
+		}
+		return
 	}
 
 	now := time.Now()

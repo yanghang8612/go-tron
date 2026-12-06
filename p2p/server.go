@@ -96,6 +96,12 @@ const defaultDialThrottleInterval = 30 * time.Second
 // current historical range. Ordinary EOF/timeouts do not enter this cooldown.
 const applicationPeerRejectCooldown = 30 * time.Minute
 
+// dishonestPeerRejectCooldown keeps explicitly dishonest/invalid-block sync
+// peers (e.g. stub nodes advertising live tip in Hello/INV while refusing sync
+// with remain=0 below their advertised head) out of outbound slots much longer
+// than transient unresponsive peers.
+const dishonestPeerRejectCooldown = 4 * time.Hour
+
 // maxPersistedPeers keeps enough recently successful endpoints to repopulate a
 // restarted node without letting stale history crowd the built-in bootstrap
 // candidates out of a MaxPeers-sized reconnect round.
@@ -1417,6 +1423,18 @@ func (s *Server) ForgetApplicationPeer(peer *Peer, from *corepb.Endpoint) {
 // inventory or block data. Explicit operator SeedNodes and ActiveNodes are exempt.
 // Returns true if the endpoint was placed in quarantine.
 func (s *Server) QuarantineSyncPeer(peer *Peer, from *corepb.Endpoint) bool {
+	return s.quarantinePeerFor(peer, from, applicationPeerRejectCooldown)
+}
+
+// QuarantineDishonestSyncPeer suppresses outbound reconnects to a non-seed/
+// non-active peer that sent dishonest sync inventory or invalid sync blocks
+// for a longer cooldown so stub/bad peers do not repeatedly reclaim outbound
+// slots every 30 minutes.
+func (s *Server) QuarantineDishonestSyncPeer(peer *Peer, from *corepb.Endpoint) bool {
+	return s.quarantinePeerFor(peer, from, dishonestPeerRejectCooldown)
+}
+
+func (s *Server) quarantinePeerFor(peer *Peer, from *corepb.Endpoint, cooldown time.Duration) bool {
 	if s == nil || peer == nil {
 		return false
 	}
@@ -1424,7 +1442,7 @@ func (s *Server) QuarantineSyncPeer(peer *Peer, from *corepb.Endpoint) bool {
 	if addr == "" || s.isActiveOrSeedNode(addr) {
 		return false
 	}
-	s.rejectApplicationPeer(addr, time.Now().Add(applicationPeerRejectCooldown))
+	s.rejectApplicationPeer(addr, time.Now().Add(cooldown))
 	s.forgetPeer(addr)
 	return true
 }

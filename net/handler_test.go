@@ -2,10 +2,12 @@ package net
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	stdnet "net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1595,5 +1597,311 @@ func TestHandleFetchInvDataTrxBypassesRateLimiterAndSyncBlockEnforcesIt(t *testi
 	}
 	if !strings.Contains(buf.String(), `msg="Peer message rate-limit drops"`) {
 		t.Fatalf("expected rate-limit warning for 4th rapid sync block fetch, got:\n%s", buf.String())
+	}
+}
+
+// TestCheckBlockStallBreaksSyncingLaggingFullOutboundDeadlock reproduces the
+// 2026-12-06 pure-outbound (inbound=0, outbound=20==MaxOutboundPeers) deadlock:
+// when SyncService.IsSyncing()==true and every outbound peer lags at or below
+// localHead, checkBlockStall must still evict a lagging outbound peer and
+// quarantine it so the dialer can open fresh outbound connections — while
+// never evicting during legitimate catch-up (advancing head), history
+// backpressure (StallRecoveryBlocked), or sticky pause.
+func TestCheckBlockStallBreaksSyncingLaggingFullOutboundDeadlock(t *testing.T) {
+	bc := makeTestChain(t)
+	for i := int64(1); i <= 10; i++ {
+		if err := bc.InsertBlockWithoutVerify(stubBlock(i, bc.CurrentBlock().Hash())); err != nil {
+			t.Fatalf("insert block %d: %v", i, err)
+		}
+	}
+	h := NewTronHandler(bc, nil, nil)
+	srv := p2p.NewServer(p2p.ServerConfig{
+		MaxPeers:             30,
+		MaxOutboundPeers:     20,
+		MinActiveConnections: 3,
+	}, h)
+	h.SetServer(srv)
+	ss := NewSyncService(bc, h)
+	h.SetSyncService(ss)
+	defer ss.Stop()
+	defer h.Stop()
+
+	h.blockStallThreshold = 60 * time.Millisecond
+	h.stallEvictInterval = 15 * time.Millisecond
+
+	const totalOut = 20
+	peers := make([]*p2p.Peer, totalOut)
+	conns := make([]stdnet.Conn, totalOut)
+	baseAct := time.Now().Add(-time.Minute)
+	h.mu.Lock()
+	for i := 0; i < totalOut; i++ {
+		c1, c2 := stdnet.Pipe()
+		p := p2p.NewPeer(c1, fmt.Sprintf("198.51.100.%d:18888", i+1), false, h)
+		p.Start()
+		peers[i] = p
+		conns[i] = c2
+		ps := &peerState{
+			peer:      p,
+			connState: peerStateHandshaked,
+			rl:        p2p.NewRateLimiter(),
+			headNum:   uint64(5 + (i % 5)), // all <= localHead (10)
+		}
+		ps.recordBlockActivity(baseAct.Add(time.Duration(i) * time.Second))
+		h.peers[p.ID()] = ps
+	}
+	h.mu.Unlock()
+	t.Cleanup(func() {
+		for i := 0; i < totalOut; i++ {
+			peers[i].Stop()
+			conns[i].Close()
+		}
+	})
+
+	// Put sync into active syncing=true state.
+	ss.mu.Lock()
+	ss.syncing = true
+	ss.mu.Unlock()
+
+	t0 := time.Now()
+	h.checkBlockStall(t0) // capture head=10
+	// All 20 outbound peers are <= localHead: stallThreshold (60ms) must evict oldest lagging peer (peers[0]).
+	h.checkBlockStall(t0.Add(70 * time.Millisecond))
+
+	code, payload, ok := readAppFrameFromPipe(t, conns[0])
+	if !ok || code != p2p.MsgDisconnect {
+		t.Fatalf("expected oldest lagging outbound peer to be evicted during stalled syncing, ok=%v code=%#x", ok, code)
+	}
+	var dm corepb.DisconnectMessage
+	if err := proto.Unmarshal(payload, &dm); err != nil || dm.Reason != corepb.ReasonCode_BAD_PROTOCOL {
+		t.Fatalf("eviction disconnect reason = %v err=%v, want BAD_PROTOCOL", dm.Reason, err)
+	}
+	if err := srv.AddPeer(peers[0].ID()); err == nil || !strings.Contains(err.Error(), "quarantined") {
+		t.Fatalf("expected evicted lagging outbound peer to be quarantined, got err=%v", err)
+	}
+
+	// Remove peers[0] from h.peers and promote peers[1] ahead of localHead (headNum=50).
+	h.mu.Lock()
+	delete(h.peers, peers[0].ID())
+	h.peers[peers[1].ID()].headNum = 50
+	h.peers[peers[1].ID()].recordBlockActivity(baseAct) // oldest activity, yet ahead of head!
+	h.mu.Unlock()
+
+	// When a peer IS ahead of head (bestPeerHead=50 > 10), 1.5x threshold (90ms) must NOT evict.
+	h.checkBlockStall(t0.Add(95 * time.Millisecond))
+	for i := 1; i < totalOut; i++ {
+		if ps := h.lookupPeerState(peers[i]); ps != nil && ps.closing.Load() {
+			t.Fatalf("peer %d evicted prematurely at 1.5x threshold while bestPeerHead > head", i)
+		}
+	}
+
+	// Past 2x threshold (120ms), eviction runs and MUST prefer lagging peer peers[2]
+	// (headNum<=10) over peers[1] (headNum=50) even though peers[1] had older activity!
+	h.checkBlockStall(t0.Add(140 * time.Millisecond))
+	if code2, _, ok2 := readAppFrameFromPipe(t, conns[2]); !ok2 || code2 != p2p.MsgDisconnect {
+		t.Fatalf("expected lagging peer[2] evicted ahead of higher-head peer[1], ok=%v code=%#x", ok2, code2)
+	}
+	if ps1 := h.lookupPeerState(peers[1]); ps1 != nil && ps1.closing.Load() {
+		t.Fatal("higher-head peer[1] should not be evicted while lagging peers exist")
+	}
+
+	// Verify history backpressure (StallRecoveryBlocked) suppresses eviction and resets grace clock.
+	h.mu.Lock()
+	delete(h.peers, peers[2].ID())
+	h.mu.Unlock()
+	var lag atomic.Uint64
+	lag.Store(20)
+	if err := ss.ConfigureHistoryBacklogAdmission(HistoryBacklogAdmissionConfig{
+		Enabled:    true,
+		HighBlocks: 20,
+		LowBlocks:  10,
+		Probe: func(ctx context.Context) (HistoryBacklogSample, error) {
+			return backlogTestSample(lag.Load()), nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if adm := ss.historyBacklog.Load(); adm != nil {
+		adm.ctx, adm.cancel = context.WithCancel(context.Background())
+		t.Cleanup(adm.cancel)
+		_ = adm.check()
+	}
+	if !ss.StallRecoveryBlocked() {
+		t.Fatal("expected StallRecoveryBlocked() == true under history backpressure")
+	}
+	tBlocked := t0.Add(300 * time.Millisecond)
+	h.checkBlockStall(tBlocked)
+	for i := 3; i < totalOut; i++ {
+		if ps := h.lookupPeerState(peers[i]); ps != nil && ps.closing.Load() {
+			t.Fatalf("peer %d evicted while StallRecoveryBlocked() == true", i)
+		}
+	}
+	// Clear backpressure: first tick after resume resets the grace clock (no immediate eviction).
+	ss.historyBacklog.Store(nil)
+	h.checkBlockStall(tBlocked.Add(200 * time.Millisecond))
+	for i := 3; i < totalOut; i++ {
+		if ps := h.lookupPeerState(peers[i]); ps != nil && ps.closing.Load() {
+			t.Fatalf("peer %d evicted immediately after leaving StallRecoveryBlocked", i)
+		}
+	}
+}
+
+// TestCheckBlockStallNotStarvedByZeroBlockWatchdogSync verifies that periodic
+// zero-block sync sessions (e.g. 30s watchdog-stall probes when all peers lag)
+// do NOT reset lastHeadChangeAt and starve the 60s stall eviction threshold.
+func TestCheckBlockStallNotStarvedByZeroBlockWatchdogSync(t *testing.T) {
+	bc := makeTestChain(t)
+	for i := int64(1); i <= 5; i++ {
+		if err := bc.InsertBlockWithoutVerify(stubBlock(i, bc.CurrentBlock().Hash())); err != nil {
+			t.Fatalf("insert block %d: %v", i, err)
+		}
+	}
+	h := NewTronHandler(bc, nil, nil)
+	srv := p2p.NewServer(p2p.ServerConfig{
+		MaxPeers:             10,
+		MaxOutboundPeers:     10,
+		MinActiveConnections: 1,
+	}, h)
+	h.SetServer(srv)
+	ss := NewSyncService(bc, h)
+	h.SetSyncService(ss)
+	defer ss.Stop()
+	defer h.Stop()
+
+	h.blockStallThreshold = 60 * time.Millisecond
+	h.stallEvictInterval = 15 * time.Millisecond
+
+	c1, c2 := stdnet.Pipe()
+	defer c2.Close()
+	p1 := p2p.NewPeer(c1, "198.51.100.101:18888", false, h)
+	p1.Start()
+	defer p1.Stop()
+
+	c3, c4 := stdnet.Pipe()
+	defer c4.Close()
+	p2 := p2p.NewPeer(c3, "198.51.100.102:18888", false, h)
+	p2.Start()
+	defer p2.Stop()
+
+	base := time.Now().Add(-time.Minute)
+	ps1 := &peerState{peer: p1, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 4}
+	ps1.recordBlockActivity(base)
+	ps2 := &peerState{peer: p2, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 5}
+	ps2.recordBlockActivity(base.Add(time.Second))
+	h.mu.Lock()
+	h.peers[p1.ID()] = ps1
+	h.peers[p2.ID()] = ps2
+	h.mu.Unlock()
+
+	t0 := time.Now()
+	h.checkBlockStall(t0) // head=5
+
+	// Simulate a 0-block watchdog sync probe at t0+30ms that finishes at t0+40ms without advancing head.
+	ss.mu.Lock()
+	ss.syncing = true
+	ss.mu.Unlock()
+	h.checkBlockStall(t0.Add(35 * time.Millisecond))
+	ss.mu.Lock()
+	ss.syncing = false
+	ss.mu.Unlock()
+	h.checkBlockStall(t0.Add(45 * time.Millisecond))
+
+	// At t0+65ms (65ms since t0, only 20ms after the 0-block probe), eviction MUST fire.
+	h.checkBlockStall(t0.Add(65 * time.Millisecond))
+	if code, _, ok := readAppFrameFromPipe(t, c2); !ok || code != p2p.MsgDisconnect {
+		t.Fatalf("0-block sync probe starved stall eviction: ok=%v code=%#x", ok, code)
+	}
+}
+
+// TestHandleInventoryUpdatesPeerHeadWhileSyncingWithoutFetching ensures
+// plausible higher INV(BLOCK) announcements still refresh peer head tracking
+// during active sync without issuing adv fetches.
+func TestHandleInventoryUpdatesPeerHeadWhileSyncingWithoutFetching(t *testing.T) {
+	bc := makeTestChain(t)
+	for i := int64(1); i <= 5; i++ {
+		if err := bc.InsertBlockWithoutVerify(stubBlock(i, bc.CurrentBlock().Hash())); err != nil {
+			t.Fatalf("insert block %d: %v", i, err)
+		}
+	}
+	h := NewTronHandler(bc, nil, nil)
+	ss := NewSyncService(bc, h)
+	h.SetSyncService(ss)
+	defer ss.Stop()
+	defer h.Stop()
+
+	c1, c2 := stdnet.Pipe()
+	defer c2.Close()
+	peer := p2p.NewPeer(c1, "198.51.100.120:18888", false, h)
+	peer.Start()
+	defer peer.Stop()
+
+	ps := &peerState{peer: peer, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 5}
+	h.mu.Lock()
+	h.peers[peer.ID()] = ps
+	h.mu.Unlock()
+
+	ss.mu.Lock()
+	ss.syncing = true
+	ss.mu.Unlock()
+
+	var blkID tcommon.Hash
+	binary.BigEndian.PutUint64(blkID[:8], 12)
+	blkID[31] = 0x77
+	invPayload, _ := proto.Marshal(&corepb.Inventory{
+		Type: corepb.Inventory_BLOCK,
+		Ids:  [][]byte{blkID[:]},
+	})
+	h.handleInventory(peer, ps, invPayload)
+
+	if got := h.PeerHead(peer); got != 12 {
+		t.Fatalf("PeerHead after INV(BLOCK) during sync = %d, want 12", got)
+	}
+	if code, _, ok := readAppFrameFromPipe(t, c2); ok {
+		t.Fatalf("expected no adv fetch while syncing, got outbound code=%#x", code)
+	}
+}
+
+// TestFallbackSyncCandidatesRanksHighestEligiblePeerFirst verifies watchdog
+// fallback selection prefers eligible near-tip peers over ancient or blocked peers.
+func TestFallbackSyncCandidatesRanksHighestEligiblePeerFirst(t *testing.T) {
+	bc := makeTestChain(t)
+	for i := int64(1); i <= 10; i++ {
+		if err := bc.InsertBlockWithoutVerify(stubBlock(i, bc.CurrentBlock().Hash())); err != nil {
+			t.Fatalf("insert block %d: %v", i, err)
+		}
+	}
+	h := NewTronHandler(bc, nil, nil)
+	defer h.Stop()
+
+	makePeer := func(id string) *p2p.Peer {
+		c1, c2 := stdnet.Pipe()
+		t.Cleanup(func() { c1.Close(); c2.Close() })
+		return p2p.NewPeer(c1, id, false, h)
+	}
+	pAncient := makePeer("ancient:1")
+	pBlocked := makePeer("blocked:2")
+	pMid := makePeer("mid:3")
+	pBest := makePeer("best:4")
+
+	now := time.Now()
+	h.mu.Lock()
+	h.peers[pAncient.ID()] = &peerState{peer: pAncient, connState: peerStateHandshaked, headNum: 2}
+	h.peers[pBlocked.ID()] = &peerState{peer: pBlocked, connState: peerStateHandshaked, headNum: 10, lastRemoteSyncTip: 20}
+	psMid := &peerState{peer: pMid, connState: peerStateHandshaked, headNum: 9}
+	psMid.recordBlockActivity(now.Add(-5 * time.Second))
+	h.peers[pMid.ID()] = psMid
+	psBest := &peerState{peer: pBest, connState: peerStateHandshaked, headNum: 10}
+	psBest.recordBlockActivity(now)
+	h.peers[pBest.ID()] = psBest
+	h.mu.Unlock()
+
+	got := h.FallbackSyncCandidates()
+	if len(got) != 4 {
+		t.Fatalf("FallbackSyncCandidates len = %d, want 4", len(got))
+	}
+	if got[0].ID() != pBest.ID() {
+		t.Fatalf("FallbackSyncCandidates[0] = %s, want %s", got[0].ID(), pBest.ID())
+	}
+	if got[3].ID() != pBlocked.ID() {
+		t.Fatalf("ineligible peer should rank last, got %s", got[3].ID())
 	}
 }
