@@ -45,8 +45,22 @@ const (
 	storageRoutingDedupFlushEntries        = 1_000_000
 	storageRoutingIdleWorkers              = 4
 	storageRoutingWorkerBatchKeys          = 4096
-	storageRoutingSharedMetadataEntries    = 32
+	storageRoutingSharedMetadataEntries    = 512
+	storageRoutingSharedMetadataMaxBytes   = 128 << 20
+	historyRoutingWaveWorkers              = 16
 )
+
+// Expanding chronological wave shard counts: fast early-exit for hot keys
+// hitting early shards (wave 0 = 4 shards), then escalating parallelism for
+// deep cold misses (wave 1 = 16, wave 2+ = 32).
+var historyRoutingWaveSizes = [...]int{4, 16, 32}
+
+func historyRoutingWaveSize(waveIdx int) int {
+	if waveIdx < len(historyRoutingWaveSizes) {
+		return historyRoutingWaveSizes[waveIdx]
+	}
+	return historyRoutingWaveSizes[len(historyRoutingWaveSizes)-1]
+}
 
 var storageRoutingMagic = [8]byte{'G', 'T', 'S', 'T', 'R', 'T', '0', '1'}
 var errStorageRoutingCorrupt = errors.New("snapshots: corrupt storage history routing index")
@@ -126,7 +140,7 @@ func getSharedStorageRoutingMetadata(digest [32]byte) *storageRoutingMetadata {
 }
 
 func putSharedStorageRoutingMetadata(digest [32]byte, meta *storageRoutingMetadata, charge int) {
-	if meta == nil || charge > systemHistoryRoutingMaxBytes {
+	if meta == nil || charge > storageRoutingSharedMetadataMaxBytes {
 		return
 	}
 	sharedStorageRoutingMetadata.Lock()
@@ -137,7 +151,7 @@ func putSharedStorageRoutingMetadata(digest [32]byte, meta *storageRoutingMetada
 	if _, exists := sharedStorageRoutingMetadata.entries[digest]; exists {
 		return
 	}
-	for (len(sharedStorageRoutingMetadata.order) >= storageRoutingSharedMetadataEntries || sharedStorageRoutingMetadata.bytes+charge > systemHistoryRoutingMaxBytes) && len(sharedStorageRoutingMetadata.order) > 0 {
+	for (len(sharedStorageRoutingMetadata.order) >= storageRoutingSharedMetadataEntries || sharedStorageRoutingMetadata.bytes+charge > storageRoutingSharedMetadataMaxBytes) && len(sharedStorageRoutingMetadata.order) > 0 {
 		oldest := sharedStorageRoutingMetadata.order[0]
 		sharedStorageRoutingMetadata.order = sharedStorageRoutingMetadata.order[1:]
 		if old, ok := sharedStorageRoutingMetadata.entries[oldest]; ok {
@@ -220,12 +234,22 @@ type storageRoutingEntry struct {
 }
 
 type storageRoutingShardReader struct {
-	ref     SegmentRef
-	reader  storageHistoryRoutingLookup
-	entries map[[storageRoutingKeyHashBytes]byte]storageRoutingEntry
+	ref        SegmentRef
+	reader     storageHistoryRoutingLookup
+	openErr    error
+	entries    map[[storageRoutingKeyHashBytes]byte]storageRoutingEntry
+	lookupErrs map[[storageRoutingKeyHashBytes]byte]error
 }
 
 func (shard *storageRoutingShardReader) lookupHash(ctx context.Context, keyHash [storageRoutingKeyHashBytes]byte) (uint64, uint64, bool, error) {
+	if shard.openErr != nil {
+		return 0, 0, false, shard.openErr
+	}
+	if shard.lookupErrs != nil {
+		if err, failed := shard.lookupErrs[keyHash]; failed {
+			return 0, 0, false, err
+		}
+	}
 	if shard.entries == nil {
 		shard.entries = make(map[[storageRoutingKeyHashBytes]byte]storageRoutingEntry)
 	}
@@ -233,12 +257,148 @@ func (shard *storageRoutingShardReader) lookupHash(ctx context.Context, keyHash 
 	if !ok {
 		bound, mask, found, err := shard.reader.lookup(ctx, keyHash)
 		if err != nil {
+			if contextError(ctx) == nil {
+				if shard.lookupErrs == nil {
+					shard.lookupErrs = make(map[[storageRoutingKeyHashBytes]byte]error)
+				}
+				shard.lookupErrs[keyHash] = err
+			}
 			return 0, 0, false, err
 		}
 		cached = storageRoutingEntry{bound: bound, mask: mask, found: found}
 		shard.entries[keyHash] = cached
 	}
 	return cached.bound, cached.mask, cached.found, nil
+}
+
+// waveStorageRouting lazily opens and probes SegmentStorageHistoryRouting shards
+// on demand in chronological waves, caching open borrows and per-key probe results
+// for the lifetime of one request.
+type waveStorageRouting struct {
+	dir      string
+	immCache *ImmutableReadCache
+	shards   []storageRoutingShardReader
+	opened   []bool
+}
+
+func newWaveStorageRouting(dir string, immCache *ImmutableReadCache, refs []SegmentRef) *waveStorageRouting {
+	if len(refs) == 0 {
+		return nil
+	}
+	w := &waveStorageRouting{
+		dir:      dir,
+		immCache: immCache,
+		shards:   make([]storageRoutingShardReader, len(refs)),
+		opened:   make([]bool, len(refs)),
+	}
+	for i, ref := range refs {
+		w.shards[i].ref = ref
+	}
+	return w
+}
+
+func (w *waveStorageRouting) Close() error {
+	if w == nil {
+		return nil
+	}
+	var firstErr error
+	for i := range w.shards {
+		if w.shards[i].reader != nil {
+			if err := w.shards[i].reader.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+			w.shards[i].reader = nil
+		}
+	}
+	w.shards = nil
+	w.opened = nil
+	return firstErr
+}
+
+func (w *waveStorageRouting) overlappingRange(minTx, maxTx uint64) (int, int) {
+	if w == nil || len(w.shards) == 0 || maxTx < minTx {
+		return 0, 0
+	}
+	lo := sort.Search(len(w.shards), func(i int) bool { return w.shards[i].ref.ToTxNum >= minTx })
+	hi := lo
+	for hi < len(w.shards) && w.shards[hi].ref.FromTxNum <= maxTx {
+		hi++
+	}
+	return lo, hi
+}
+
+func (w *waveStorageRouting) subSet(lo, hi int) *storageHistoryRoutingSet {
+	if w == nil || lo >= hi {
+		return nil
+	}
+	return &storageHistoryRoutingSet{shards: w.shards[lo:hi]}
+}
+
+func (w *waveStorageRouting) needsWork(idx int, keyHashes [][storageRoutingKeyHashBytes]byte) bool {
+	if !w.opened[idx] {
+		return true
+	}
+	shard := &w.shards[idx]
+	if shard.openErr != nil || shard.reader == nil {
+		return false
+	}
+	for _, kh := range keyHashes {
+		if _, ok := shard.entries[kh]; ok {
+			continue
+		}
+		if _, failed := shard.lookupErrs[kh]; failed {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func (w *waveStorageRouting) openAndProbeShard(ctx context.Context, idx int, keyHashes [][storageRoutingKeyHashBytes]byte) {
+	if err := contextError(ctx); err != nil {
+		return
+	}
+	shard := &w.shards[idx]
+	if !w.opened[idx] {
+		w.opened[idx] = true
+		var (
+			r   storageHistoryRoutingLookup
+			err error
+		)
+		if w.immCache != nil {
+			r, err = w.immCache.acquireStorageRouting(ctx, w.dir, shard.ref)
+		} else {
+			var direct *storageHistoryRoutingReader
+			direct, err = openStorageHistoryRouting(ctx, w.dir, shard.ref)
+			if err == nil {
+				r = direct
+			}
+		}
+		if err != nil {
+			if contextError(ctx) == nil {
+				shard.openErr = err
+			} else {
+				w.opened[idx] = false
+			}
+			return
+		}
+		shard.reader = r
+	}
+	if shard.openErr != nil || shard.reader == nil {
+		return
+	}
+	for _, kh := range keyHashes {
+		if err := contextError(ctx); err != nil {
+			return
+		}
+		if _, ok := shard.entries[kh]; ok {
+			continue
+		}
+		if _, failed := shard.lookupErrs[kh]; failed {
+			continue
+		}
+		_, _, _, _ = shard.lookupHash(ctx, kh)
+	}
 }
 
 // storageHistoryRoutingSet manages all non-overlapping SegmentStorageHistoryRouting
@@ -253,27 +413,75 @@ func openStorageHistoryRoutingSet(ctx context.Context, dir string, manifest *Man
 		return nil, nil
 	}
 	set := &storageHistoryRoutingSet{
-		shards: make([]storageRoutingShardReader, 0, len(refs)),
+		shards: make([]storageRoutingShardReader, len(refs)),
 	}
-	for _, ref := range refs {
+	for i, ref := range refs {
+		set.shards[i].ref = ref
+	}
+	openOne := func(openCtx context.Context, i int) error {
+		ref := refs[i]
 		var (
 			r   storageHistoryRoutingLookup
 			err error
 		)
 		if immCache != nil {
-			r, err = immCache.acquireStorageRouting(ctx, dir, ref)
+			r, err = immCache.acquireStorageRouting(openCtx, dir, ref)
 		} else {
 			var direct *storageHistoryRoutingReader
-			direct, err = openStorageHistoryRouting(ctx, dir, ref)
+			direct, err = openStorageHistoryRouting(openCtx, dir, ref)
 			if err == nil {
 				r = direct
 			}
 		}
 		if err != nil {
+			return err
+		}
+		set.shards[i].reader = r
+		return nil
+	}
+	if len(refs) == 1 {
+		if err := openOne(ctx, 0); err != nil {
 			_ = set.Close()
 			return nil, err
 		}
-		set.shards = append(set.shards, storageRoutingShardReader{ref: ref, reader: r})
+		return set, nil
+	}
+	openCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	workers := min(len(refs), historyRoutingWaveWorkers)
+	errs := make([]error, len(refs))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				if err := contextError(openCtx); err != nil {
+					return
+				}
+				idx := int(next.Add(1) - 1)
+				if idx >= len(refs) {
+					return
+				}
+				if err := openOne(openCtx, idx); err != nil {
+					errs[idx] = err
+					cancel()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if err := contextError(ctx); err != nil {
+		_ = set.Close()
+		return nil, err
+	}
+	for _, err := range errs {
+		if err != nil {
+			_ = set.Close()
+			return nil, err
+		}
 	}
 	return set, nil
 }
@@ -312,7 +520,13 @@ func (s *storageHistoryRoutingSet) shardForHistory(h SegmentRef) *storageRouting
 
 func (s *storageHistoryRoutingSet) canSkip(ctx context.Context, h SegmentRef, pairID [32]byte, fromTxNum uint64, key []byte) (skip bool, covered bool, err error) {
 	shard := s.shardForHistory(h)
-	if shard == nil || shard.reader == nil {
+	if shard == nil {
+		return false, false, nil
+	}
+	if shard.openErr != nil {
+		return false, true, shard.openErr
+	}
+	if shard.reader == nil {
 		return false, false, nil
 	}
 	srcIdx, ok := shard.reader.coveredSourceIndex(pairID)
@@ -334,14 +548,16 @@ func (s *storageHistoryRoutingSet) canSkip(ctx context.Context, h SegmentRef, pa
 // storageShardScanCursor avoids repeated hashing, binary searches, and map
 // lookups when scanning tx-sorted history segments for a single storage slot.
 type storageShardScanCursor struct {
-	set      *storageHistoryRoutingSet
-	keyHash  [storageRoutingKeyHashBytes]byte
-	sorted   bool
-	shardIdx int
-	boundIdx int // shardIdx + 1 for which bound/mask/found are cached; 0 = unset
-	bound    uint64
-	mask     uint64
-	found    bool
+	set         *storageHistoryRoutingSet
+	keyHash     [storageRoutingKeyHashBytes]byte
+	sorted      bool
+	deferErrors bool
+	shardIdx    int
+	boundIdx    int // shardIdx + 1 for which bound/mask/found are cached; 0 = unset
+	boundErrIdx int // shardIdx + 1 for which a deferred lookup error was observed; 0 = unset
+	bound       uint64
+	mask        uint64
+	found       bool
 }
 
 func (s *storageHistoryRoutingSet) newScanCursor(key []byte, sortedByTx bool) storageShardScanCursor {
@@ -381,6 +597,12 @@ func (c *storageShardScanCursor) canSkip(ctx context.Context, h SegmentRef, pair
 		}
 		shard, idx = cand, i
 	}
+	if shard.openErr != nil {
+		if c.deferErrors {
+			return false, true, nil
+		}
+		return false, true, shard.openErr
+	}
 	if shard.reader == nil {
 		return false, false, nil
 	}
@@ -388,9 +610,16 @@ func (c *storageShardScanCursor) canSkip(ctx context.Context, h SegmentRef, pair
 	if !ok {
 		return false, false, nil
 	}
+	if c.deferErrors && c.boundErrIdx == idx+1 {
+		return false, true, nil
+	}
 	if c.boundIdx != idx+1 {
 		bound, mask, found, err := shard.lookupHash(ctx, c.keyHash)
 		if err != nil {
+			if c.deferErrors && contextError(ctx) == nil {
+				c.boundErrIdx = idx + 1
+				return false, true, nil
+			}
 			return false, true, err
 		}
 		c.bound, c.mask, c.found, c.boundIdx = bound, mask, found, idx+1
@@ -646,6 +875,10 @@ func (r *storageHistoryRoutingReader) directory(ctx context.Context, index uint6
 }
 
 func (r *storageHistoryRoutingReader) page(ctx context.Context, index uint64) ([]byte, error) {
+	return r.pageWithDir(ctx, index, nil)
+}
+
+func (r *storageHistoryRoutingReader) pageWithDir(ctx context.Context, index uint64, dir []byte) ([]byte, error) {
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
@@ -656,9 +889,12 @@ func (r *storageHistoryRoutingReader) page(ctx context.Context, index uint64) ([
 	if page := findAccountRoutingPage(r.pages, index); page != nil {
 		return page, nil
 	}
-	dir, err := r.directory(ctx, index/storageRoutingDirectoryEntries)
-	if err != nil {
-		return nil, err
+	if len(dir) != storageRoutingPageBytes {
+		var err error
+		dir, err = r.directory(ctx, index/storageRoutingDirectoryEntries)
+		if err != nil {
+			return nil, err
+		}
 	}
 	page := make([]byte, storageRoutingPageBytes)
 	off := h.metadataBytes() + h.directories*storageRoutingPageBytes + index*storageRoutingPageBytes
@@ -677,6 +913,24 @@ func lookupStorageRoutingInMetaAndPages(
 	meta *storageRoutingMetadata,
 	getDir func(context.Context, uint64) ([]byte, error),
 	getPage func(context.Context, uint64) ([]byte, error),
+	keyHash [storageRoutingKeyHashBytes]byte,
+) (uint64, uint64, bool, error) {
+	return lookupStorageRoutingInMetaAndPagesWithDir(
+		ctx,
+		meta,
+		getDir,
+		func(ctx context.Context, index uint64, _ []byte) ([]byte, error) {
+			return getPage(ctx, index)
+		},
+		keyHash,
+	)
+}
+
+func lookupStorageRoutingInMetaAndPagesWithDir(
+	ctx context.Context,
+	meta *storageRoutingMetadata,
+	getDir func(context.Context, uint64) ([]byte, error),
+	getPageWithDir func(context.Context, uint64, []byte) ([]byte, error),
 	keyHash [storageRoutingKeyHashBytes]byte,
 ) (uint64, uint64, bool, error) {
 	if err := contextError(ctx); err != nil {
@@ -706,7 +960,7 @@ func lookupStorageRoutingInMetaAndPages(
 		return 0, 0, false, errStorageRoutingCorrupt
 	}
 	pageIndex := dirIndex*storageRoutingDirectoryEntries + uint64(pos-1)
-	page, err := getPage(ctx, pageIndex)
+	page, err := getPageWithDir(ctx, pageIndex, dir)
 	if err != nil {
 		return 0, 0, false, err
 	}
@@ -724,7 +978,7 @@ func lookupStorageRoutingInMetaAndPages(
 }
 
 func (r *storageHistoryRoutingReader) lookup(ctx context.Context, keyHash [storageRoutingKeyHashBytes]byte) (uint64, uint64, bool, error) {
-	return lookupStorageRoutingInMetaAndPages(ctx, r.metadata, r.directory, r.page, keyHash)
+	return lookupStorageRoutingInMetaAndPagesWithDir(ctx, r.metadata, r.directory, r.pageWithDir, keyHash)
 }
 
 type storageRoutingIterator struct {

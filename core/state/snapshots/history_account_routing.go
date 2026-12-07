@@ -44,7 +44,7 @@ const (
 	accountRoutingDedupFlushEntries       = 1_000_000
 	accountRoutingIdleWorkers             = 4
 	accountRoutingWorkerBatchKeys         = 4096
-	accountRoutingSharedMetadataEntries   = 16
+	accountRoutingSharedMetadataEntries   = 128
 )
 
 var accountRoutingMagic = [8]byte{'G', 'T', 'A', 'C', 'R', 'T', '0', '1'}
@@ -200,9 +200,146 @@ type accountRoutingBound struct {
 }
 
 type accountRoutingShardReader struct {
-	ref    SegmentRef
-	reader accountHistoryRoutingLookup
-	bounds map[string]accountRoutingBound
+	ref        SegmentRef
+	reader     accountHistoryRoutingLookup
+	openErr    error
+	bounds     map[string]accountRoutingBound
+	lookupErrs map[string]error
+}
+
+type accountRoutingProbeKey struct {
+	keyStr string
+	key    []byte
+}
+
+// waveAccountRouting lazily opens and probes SegmentAccountHistoryRouting shards
+// on demand in chronological waves, caching open borrows and per-key probe results
+// for the lifetime of one request.
+type waveAccountRouting struct {
+	dir      string
+	immCache *ImmutableReadCache
+	shards   []accountRoutingShardReader
+	opened   []bool
+}
+
+func newWaveAccountRouting(dir string, immCache *ImmutableReadCache, refs []SegmentRef) *waveAccountRouting {
+	if len(refs) == 0 {
+		return nil
+	}
+	w := &waveAccountRouting{
+		dir:      dir,
+		immCache: immCache,
+		shards:   make([]accountRoutingShardReader, len(refs)),
+		opened:   make([]bool, len(refs)),
+	}
+	for i, ref := range refs {
+		w.shards[i].ref = ref
+	}
+	return w
+}
+
+func (w *waveAccountRouting) Close() error {
+	if w == nil {
+		return nil
+	}
+	var firstErr error
+	for i := range w.shards {
+		if w.shards[i].reader != nil {
+			if err := w.shards[i].reader.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+			w.shards[i].reader = nil
+		}
+	}
+	w.shards = nil
+	w.opened = nil
+	return firstErr
+}
+
+func (w *waveAccountRouting) overlappingRange(minTx, maxTx uint64) (int, int) {
+	if w == nil || len(w.shards) == 0 || maxTx < minTx {
+		return 0, 0
+	}
+	lo := sort.Search(len(w.shards), func(i int) bool { return w.shards[i].ref.ToTxNum >= minTx })
+	hi := lo
+	for hi < len(w.shards) && w.shards[hi].ref.FromTxNum <= maxTx {
+		hi++
+	}
+	return lo, hi
+}
+
+func (w *waveAccountRouting) subSet(lo, hi int) *accountHistoryRoutingSet {
+	if w == nil || lo >= hi {
+		return nil
+	}
+	return &accountHistoryRoutingSet{shards: w.shards[lo:hi]}
+}
+
+func (w *waveAccountRouting) needsWork(idx int, keys []accountRoutingProbeKey) bool {
+	if !w.opened[idx] {
+		return true
+	}
+	shard := &w.shards[idx]
+	if shard.openErr != nil || shard.reader == nil {
+		return false
+	}
+	for _, k := range keys {
+		if _, ok := shard.bounds[k.keyStr]; ok {
+			continue
+		}
+		if _, failed := shard.lookupErrs[k.keyStr]; failed {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func (w *waveAccountRouting) openAndProbeShard(ctx context.Context, idx int, keys []accountRoutingProbeKey) {
+	if err := contextError(ctx); err != nil {
+		return
+	}
+	shard := &w.shards[idx]
+	if !w.opened[idx] {
+		w.opened[idx] = true
+		var (
+			r   accountHistoryRoutingLookup
+			err error
+		)
+		if w.immCache != nil {
+			r, err = w.immCache.acquireAccountRouting(ctx, w.dir, shard.ref)
+		} else {
+			var direct *accountHistoryRoutingReader
+			direct, err = openAccountHistoryRouting(ctx, w.dir, shard.ref)
+			if err == nil {
+				r = direct
+			}
+		}
+		if err != nil {
+			if contextError(ctx) == nil {
+				shard.openErr = err
+			} else {
+				w.opened[idx] = false
+			}
+			return
+		}
+		shard.reader = r
+	}
+	if shard.openErr != nil || shard.reader == nil {
+		return
+	}
+	for _, k := range keys {
+		if err := contextError(ctx); err != nil {
+			return
+		}
+		if _, ok := shard.bounds[k.keyStr]; ok {
+			continue
+		}
+		if _, failed := shard.lookupErrs[k.keyStr]; failed {
+			continue
+		}
+		_, _, _ = shard.lookupKey(ctx, k.keyStr, k.key)
+	}
 }
 
 // accountHistoryRoutingSet manages all non-overlapping SegmentAccountHistoryRouting
@@ -219,27 +356,75 @@ func openAccountHistoryRoutingSet(ctx context.Context, dir string, manifest *Man
 		return nil, nil
 	}
 	set := &accountHistoryRoutingSet{
-		shards: make([]accountRoutingShardReader, 0, len(refs)),
+		shards: make([]accountRoutingShardReader, len(refs)),
 	}
-	for _, ref := range refs {
+	for i, ref := range refs {
+		set.shards[i].ref = ref
+	}
+	openOne := func(openCtx context.Context, i int) error {
+		ref := refs[i]
 		var (
 			r   accountHistoryRoutingLookup
 			err error
 		)
 		if immCache != nil {
-			r, err = immCache.acquireAccountRouting(ctx, dir, ref)
+			r, err = immCache.acquireAccountRouting(openCtx, dir, ref)
 		} else {
 			var direct *accountHistoryRoutingReader
-			direct, err = openAccountHistoryRouting(ctx, dir, ref)
+			direct, err = openAccountHistoryRouting(openCtx, dir, ref)
 			if err == nil {
 				r = direct
 			}
 		}
 		if err != nil {
+			return err
+		}
+		set.shards[i].reader = r
+		return nil
+	}
+	if len(refs) == 1 {
+		if err := openOne(ctx, 0); err != nil {
 			_ = set.Close()
 			return nil, err
 		}
-		set.shards = append(set.shards, accountRoutingShardReader{ref: ref, reader: r})
+		return set, nil
+	}
+	openCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	workers := min(len(refs), historyRoutingWaveWorkers)
+	errs := make([]error, len(refs))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				if err := contextError(openCtx); err != nil {
+					return
+				}
+				idx := int(next.Add(1) - 1)
+				if idx >= len(refs) {
+					return
+				}
+				if err := openOne(openCtx, idx); err != nil {
+					errs[idx] = err
+					cancel()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if err := contextError(ctx); err != nil {
+		_ = set.Close()
+		return nil, err
+	}
+	for _, err := range errs {
+		if err != nil {
+			_ = set.Close()
+			return nil, err
+		}
 	}
 	return set, nil
 }
@@ -278,7 +463,13 @@ func (s *accountHistoryRoutingSet) shardForHistory(h SegmentRef) *accountRouting
 
 func (s *accountHistoryRoutingSet) canSkip(ctx context.Context, h SegmentRef, pairID [32]byte, fromTxNum uint64, key []byte) (bool, error) {
 	shard := s.shardForHistory(h)
-	if shard == nil || shard.reader == nil || !shard.reader.coveredSource(pairID) {
+	if shard == nil {
+		return false, nil
+	}
+	if shard.openErr != nil {
+		return false, shard.openErr
+	}
+	if shard.reader == nil || !shard.reader.coveredSource(pairID) {
 		return false, nil
 	}
 	bound, found, err := shard.lookupKey(ctx, string(key), key)
@@ -292,6 +483,14 @@ func (s *accountHistoryRoutingSet) canSkip(ctx context.Context, h SegmentRef, pa
 }
 
 func (shard *accountRoutingShardReader) lookupKey(ctx context.Context, keyStr string, key []byte) (uint64, bool, error) {
+	if shard.openErr != nil {
+		return 0, false, shard.openErr
+	}
+	if shard.lookupErrs != nil {
+		if err, failed := shard.lookupErrs[keyStr]; failed {
+			return 0, false, err
+		}
+	}
 	if shard.bounds == nil {
 		shard.bounds = make(map[string]accountRoutingBound)
 	}
@@ -299,6 +498,12 @@ func (shard *accountRoutingShardReader) lookupKey(ctx context.Context, keyStr st
 	if !ok {
 		bound, found, err := shard.reader.lookup(ctx, key)
 		if err != nil {
+			if contextError(ctx) == nil {
+				if shard.lookupErrs == nil {
+					shard.lookupErrs = make(map[string]error)
+				}
+				shard.lookupErrs[keyStr] = err
+			}
 			return 0, false, err
 		}
 		cached = accountRoutingBound{bound: bound, found: found}
@@ -310,14 +515,16 @@ func (shard *accountRoutingShardReader) lookupKey(ctx context.Context, keyStr st
 // accountShardScanCursor avoids repeated binary searches, string conversions,
 // and map lookups when scanning tx-sorted history segments for a single key.
 type accountShardScanCursor struct {
-	set      *accountHistoryRoutingSet
-	keyStr   string
-	key      []byte
-	sorted   bool
-	shardIdx int
-	boundIdx int // shardIdx + 1 for which bound/found are populated; 0 = unset
-	bound    uint64
-	found    bool
+	set         *accountHistoryRoutingSet
+	keyStr      string
+	key         []byte
+	sorted      bool
+	deferErrors bool
+	shardIdx    int
+	boundIdx    int // shardIdx + 1 for which bound/found are populated; 0 = unset
+	boundErrIdx int // shardIdx + 1 for which a deferred lookup error was observed; 0 = unset
+	bound       uint64
+	found       bool
 }
 
 func (s *accountHistoryRoutingSet) newScanCursor(key []byte, sortedByTx bool) accountShardScanCursor {
@@ -358,12 +565,25 @@ func (c *accountShardScanCursor) canSkip(ctx context.Context, h SegmentRef, pair
 		}
 		shard, idx = cand, i
 	}
+	if shard.openErr != nil {
+		if c.deferErrors {
+			return false, nil
+		}
+		return false, shard.openErr
+	}
 	if shard.reader == nil || !shard.reader.coveredSource(pairID) {
+		return false, nil
+	}
+	if c.deferErrors && c.boundErrIdx == idx+1 {
 		return false, nil
 	}
 	if c.boundIdx != idx+1 {
 		bound, found, err := shard.lookupKey(ctx, c.keyStr, c.key)
 		if err != nil {
+			if c.deferErrors && contextError(ctx) == nil {
+				c.boundErrIdx = idx + 1
+				return false, nil
+			}
 			return false, err
 		}
 		c.bound, c.found, c.boundIdx = bound, found, idx+1
@@ -552,6 +772,10 @@ func allZeroRoutingBytes(raw []byte) bool {
 }
 
 func (r *accountHistoryRoutingReader) page(ctx context.Context, index uint64) ([]byte, error) {
+	return r.pageWithDir(ctx, index, nil)
+}
+
+func (r *accountHistoryRoutingReader) pageWithDir(ctx context.Context, index uint64, dir []byte) ([]byte, error) {
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
@@ -562,9 +786,12 @@ func (r *accountHistoryRoutingReader) page(ctx context.Context, index uint64) ([
 	if page := findAccountRoutingPage(r.pages, index); page != nil {
 		return page, nil
 	}
-	dir, err := r.directory(ctx, index/accountRoutingDirectoryEntries)
-	if err != nil {
-		return nil, err
+	if len(dir) != accountRoutingPageBytes {
+		var err error
+		dir, err = r.directory(ctx, index/accountRoutingDirectoryEntries)
+		if err != nil {
+			return nil, err
+		}
 	}
 	pos := (index % accountRoutingDirectoryEntries) * accountRoutingDirectoryEntryBytes
 	entry := dir[pos : pos+accountRoutingDirectoryEntryBytes]
@@ -632,7 +859,7 @@ func (r *accountHistoryRoutingReader) lookup(ctx context.Context, key []byte) (u
 		return 0, false, errAccountRoutingCorrupt
 	}
 	pageIndex := dirIndex*accountRoutingDirectoryEntries + uint64(pos-1)
-	page, err := r.page(ctx, pageIndex)
+	page, err := r.pageWithDir(ctx, pageIndex, dir)
 	if err != nil {
 		return 0, false, err
 	}

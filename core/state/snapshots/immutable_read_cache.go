@@ -37,15 +37,17 @@ const (
 
 	// DefaultImmutableAccessorCacheReaders bounds simultaneously open read-only
 	// .kv accessor descriptors retained across cold-history queries.
-	DefaultImmutableAccessorCacheReaders = 512
+	DefaultImmutableAccessorCacheReaders = 2048
 
 	// DefaultImmutableAccessorCacheBytes bounds estimated RAM retained across
 	// cached uncompressed and compressed .kv accessor readers.
-	DefaultImmutableAccessorCacheBytes = 64 << 20
+	DefaultImmutableAccessorCacheBytes = 128 << 20
 
 	immutableAccountRoutingMaxOpenFiles      = 64
+	immutableStorageRoutingMaxOpenFiles      = 512
 	immutableAccountRoutingDirPageMin        = 64
 	immutableAccountRoutingDirPageMax        = 512
+	immutableStorageRoutingDirPageMax        = 4096
 	immutableAccountRoutingLeafPageMin       = 64
 	immutableSystemRoutingFullDecodeMaxBytes = 4 << 20
 	immutableAccessorUncompressedChargeBytes = 64 << 10
@@ -329,7 +331,7 @@ func newImmutableReadCache(dir string, cfg ImmutableReadCacheConfig) *ImmutableR
 	storDirCap := 1
 	if norm.StorageRoutingPageBytes > 0 {
 		storLeafCap = max(immutableAccountRoutingLeafPageMin, norm.StorageRoutingPageBytes/storageRoutingPageBytes)
-		storDirCap = min(immutableAccountRoutingDirPageMax, max(immutableAccountRoutingDirPageMin, storLeafCap/8))
+		storDirCap = min(immutableStorageRoutingDirPageMax, max(immutableAccountRoutingDirPageMin, storLeafCap/2))
 	}
 	c := &ImmutableReadCache{
 		dir:           filepath.Clean(dir),
@@ -1152,6 +1154,10 @@ func (r *cachedAccountRouting) directory(ctx context.Context, index uint64) ([]b
 }
 
 func (r *cachedAccountRouting) page(ctx context.Context, index uint64) ([]byte, error) {
+	return r.pageWithDir(ctx, index, nil)
+}
+
+func (r *cachedAccountRouting) pageWithDir(ctx context.Context, index uint64, dir []byte) ([]byte, error) {
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
@@ -1168,9 +1174,12 @@ func (r *cachedAccountRouting) page(ctx context.Context, index uint64) ([]byte, 
 	}
 	r.parent.accPageMu.Unlock()
 	r.parent.statsAccPageMisses.Add(1)
-	dir, err := r.directory(ctx, index/accountRoutingDirectoryEntries)
-	if err != nil {
-		return nil, err
+	if len(dir) != accountRoutingPageBytes {
+		var err error
+		dir, err = r.directory(ctx, index/accountRoutingDirectoryEntries)
+		if err != nil {
+			return nil, err
+		}
 	}
 	pos := (index % accountRoutingDirectoryEntries) * accountRoutingDirectoryEntryBytes
 	entry := dir[pos : pos+accountRoutingDirectoryEntryBytes]
@@ -1240,7 +1249,7 @@ func (r *cachedAccountRouting) lookup(ctx context.Context, key []byte) (uint64, 
 		return 0, false, errAccountRoutingCorrupt
 	}
 	pageIndex := dirIndex*accountRoutingDirectoryEntries + uint64(pos-1)
-	page, err := r.page(ctx, pageIndex)
+	page, err := r.pageWithDir(ctx, pageIndex, dir)
 	if err != nil {
 		return 0, false, err
 	}
@@ -1465,6 +1474,10 @@ func (r *cachedStorageRouting) directory(ctx context.Context, index uint64) ([]b
 }
 
 func (r *cachedStorageRouting) page(ctx context.Context, index uint64) ([]byte, error) {
+	return r.pageWithDir(ctx, index, nil)
+}
+
+func (r *cachedStorageRouting) pageWithDir(ctx context.Context, index uint64, dir []byte) ([]byte, error) {
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
@@ -1481,9 +1494,12 @@ func (r *cachedStorageRouting) page(ctx context.Context, index uint64) ([]byte, 
 	}
 	r.parent.storPageMu.Unlock()
 	r.parent.statsStorPageMisses.Add(1)
-	dir, err := r.directory(ctx, index/storageRoutingDirectoryEntries)
-	if err != nil {
-		return nil, err
+	if len(dir) != storageRoutingPageBytes {
+		var err error
+		dir, err = r.directory(ctx, index/storageRoutingDirectoryEntries)
+		if err != nil {
+			return nil, err
+		}
 	}
 	page := make([]byte, storageRoutingPageBytes)
 	off := h.metadataBytes() + h.directories*storageRoutingPageBytes + index*storageRoutingPageBytes
@@ -1500,7 +1516,7 @@ func (r *cachedStorageRouting) page(ctx context.Context, index uint64) ([]byte, 
 }
 
 func (r *cachedStorageRouting) lookup(ctx context.Context, keyHash [storageRoutingKeyHashBytes]byte) (uint64, uint64, bool, error) {
-	return lookupStorageRoutingInMetaAndPages(ctx, r.metadata, r.directory, r.page, keyHash)
+	return lookupStorageRoutingInMetaAndPagesWithDir(ctx, r.metadata, r.directory, r.pageWithDir, keyHash)
 }
 
 type borrowedStorageRouting struct {
@@ -1578,7 +1594,7 @@ func (c *ImmutableReadCache) acquireStorageRouting(ctx context.Context, dir stri
 			return &borrowedStorageRouting{cache: c, entry: existing}, nil
 		}
 	}
-	for c.storLRU.Len() >= immutableAccountRoutingMaxOpenFiles {
+	for c.storLRU.Len() >= immutableStorageRoutingMaxOpenFiles {
 		if fn := c.removeStorElemLocked(c.storLRU.Back()); fn != nil {
 			closers = append(closers, fn)
 		}
