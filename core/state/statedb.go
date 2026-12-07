@@ -3462,15 +3462,43 @@ func (s *StateDB) storageRowKeyForObject(obj *stateObject, key tcommon.Hash) tco
 		return javaStorageRowKey(obj.address, key, nil)
 	}
 	if !obj.storageKeyLayoutCached {
-		if meta, ok := s.contractRuntime(obj); ok {
-			obj.storageKeyPrefix = meta.storageKeyPrefix
-			obj.storageKeyHashSlot = meta.storageKeyHashSlot
-		} else {
-			obj.storageKeyPrefix, obj.storageKeyHashSlot = javaStorageKeyLayoutFields(obj.address, nil, 0)
+		resolved := false
+		if obj.contractMeta == nil && !obj.contractMetaDirty && !obj.contractRuntimeLoaded {
+			if view, isHist := s.accountKVLatestReader.(historicalLatestView); isHist && view.reader != nil {
+				if info, exists, handled := s.contractStorageLayoutHistorical(obj, view); handled {
+					if exists {
+						obj.storageKeyPrefix = info.prefix
+						obj.storageKeyHashSlot = info.hashSlot
+					} else {
+						obj.storageKeyPrefix, obj.storageKeyHashSlot = javaStorageKeyLayoutFields(obj.address, nil, 0)
+					}
+					resolved = true
+				}
+			}
+		}
+		if !resolved {
+			if meta, ok := s.contractRuntime(obj); ok {
+				obj.storageKeyPrefix = meta.storageKeyPrefix
+				obj.storageKeyHashSlot = meta.storageKeyHashSlot
+			} else {
+				obj.storageKeyPrefix, obj.storageKeyHashSlot = javaStorageKeyLayoutFields(obj.address, nil, 0)
+			}
 		}
 		obj.storageKeyLayoutCached = true
 	}
 	return storageRowKeyWithLayout(key, obj.storageKeyPrefix, obj.storageKeyHashSlot)
+}
+
+func (s *StateDB) storageAddressHash(addr tcommon.Address) tcommon.Hash {
+	s.recordContractMetadataRead(addr)
+	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	if obj == nil || obj.deleted {
+		return javaStorageAddressHash(addr, nil)
+	}
+	if info, ok := s.contractStorageLayout(obj); ok {
+		return info.addrHash
+	}
+	return javaStorageAddressHash(addr, nil)
 }
 
 // GetContract returns the contract metadata at addr.

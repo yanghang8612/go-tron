@@ -89,8 +89,9 @@ func (v *TVMStorage) Read(s *StateDB, addr tcommon.Address, slot tcommon.Hash) (
 		return value, exists, false, nil
 	}
 
-	meta := s.GetContract(addr)
-	newKey := OptimizedStorageRowKey(addr, slot, meta)
+	addrHash := s.storageAddressHash(addr)
+	var newKeyBuf [OptimizedStorageRowKeyLength]byte
+	newKey := appendOptimizedStorageRowKeyWithAddrHash(newKeyBuf[:0], addrHash, slot)
 	cacheKey := string(newKey)
 	if cached, ok := v.slots[cacheKey]; ok {
 		return cached.value, cached.exists, false, nil
@@ -118,7 +119,8 @@ func (v *TVMStorage) Read(s *StateDB, addr tcommon.Address, slot tcommon.Hash) (
 		// Java leaves the underlying legacy row intact until root repository
 		// commit. Preserve that evidence after a journaled migration staged
 		// earlier in this execution removed the row from our dirty overlay.
-		ownerRow := OptimizedStorageRowKey(addr, owner, meta)
+		var ownerRowBuf [OptimizedStorageRowKeyLength]byte
+		ownerRow := appendOptimizedStorageRowKeyWithAddrHash(ownerRowBuf[:0], addrHash, owner)
 		if v.slots[string(ownerRow)].legacyFound {
 			return tcommon.Hash{}, false, true, nil
 		}
@@ -156,7 +158,9 @@ func (v *TVMStorage) Write(s *StateDB, addr tcommon.Address, slot, value tcommon
 		return nil
 	}
 	legacy := s.storageRowKey(addr, slot)
-	newKey := OptimizedStorageRowKey(addr, slot, s.GetContract(addr))
+	addrHash := s.storageAddressHash(addr)
+	var newKeyBuf [OptimizedStorageRowKeyLength]byte
+	newKey := appendOptimizedStorageRowKeyWithAddrHash(newKeyBuf[:0], addrHash, slot)
 	cached := v.slots[string(newKey)]
 	v.own(s, storageOwnerKey{address: addr, row: legacy}, slot)
 	v.cache(s, string(newKey), tvmStorageSlot{value: value, exists: true, preserveLegacy: cached.preserveLegacy, legacyFound: cached.legacyFound})

@@ -99,7 +99,7 @@ func (r *PersistentHistoryReader) materializeHistoricalAccountAux(pb *corepb.Acc
 		}
 		if r.coldHistory != nil {
 			for key := range candidates[domain] {
-				value, exists, err := r.readStateAccountKVAsOf(owner, domain, []byte(key), blockNum, r.headNum)
+				value, exists, err := r.readStateKVAsOf(owner, generation, domain, []byte(key), blockNum, r.headNum)
 				if err != nil {
 					return err
 				}
