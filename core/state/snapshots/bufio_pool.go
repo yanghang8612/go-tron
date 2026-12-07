@@ -56,16 +56,21 @@ func releaseEventLogV4ValidationReader(reader **bufio.Reader) {
 	eventLogV4ValidationReaderPool.Put(buffered)
 }
 
-// Accessor integrity checks walk the exact table and group payload in logical
-// order, but the format exposes both through ReaderAt. Raw accessor files would
-// otherwise turn every small fixed-width entry into its own pread(2). Keep two
-// independent windows so the group directory and group payload can advance in
-// parallel without evicting each other on every entry.
-const stateDomainChangeAccessorValidationWindowSize = 256 << 10
+// Accessor integrity checks and key-dictionary walks scan multiple independent
+// file regions (block directory, key blocks, owner directory/data, postings) in
+// logical order, but the format exposes them through ReaderAt. Raw accessor
+// files would otherwise turn every small fixed-width entry into its own
+// pread(2). Keep four LRU windows (1 MiB total) so all sequential regions can
+// advance in parallel without evicting each other on every block.
+const (
+	stateDomainChangeAccessorValidationWindowSize  = 256 << 10
+	stateDomainChangeAccessorValidationWindowCount = 4
+)
 
 type stateDomainChangeAccessorValidationWindow struct {
 	start int64
 	end   int64
+	used  uint64
 	valid bool
 	data  [stateDomainChangeAccessorValidationWindowSize]byte
 }
@@ -73,8 +78,8 @@ type stateDomainChangeAccessorValidationWindow struct {
 type stateDomainChangeAccessorValidationReader struct {
 	source  io.ReaderAt
 	size    int64
-	next    int
-	windows [2]stateDomainChangeAccessorValidationWindow
+	clock   uint64
+	windows [stateDomainChangeAccessorValidationWindowCount]stateDomainChangeAccessorValidationWindow
 }
 
 var stateDomainChangeAccessorValidationReaderPool = sync.Pool{
@@ -90,9 +95,10 @@ func acquireStateDomainChangeAccessorValidationReader(source io.ReaderAt, size u
 	reader := stateDomainChangeAccessorValidationReaderPool.Get().(*stateDomainChangeAccessorValidationReader)
 	reader.source = source
 	reader.size = int64(size)
-	reader.next = 0
+	reader.clock = 0
 	for i := range reader.windows {
 		reader.windows[i].valid = false
+		reader.windows[i].used = 0
 	}
 	return reader
 }
@@ -105,8 +111,10 @@ func releaseStateDomainChangeAccessorValidationReader(reader **stateDomainChange
 	*reader = nil
 	buffered.source = nil
 	buffered.size = 0
+	buffered.clock = 0
 	for i := range buffered.windows {
 		buffered.windows[i].valid = false
+		buffered.windows[i].used = 0
 	}
 	stateDomainChangeAccessorValidationReaderPool.Put(buffered)
 }
@@ -152,6 +160,8 @@ func (r *stateDomainChangeAccessorValidationReader) windowContaining(off int64) 
 	for i := range r.windows {
 		window := &r.windows[i]
 		if window.valid && off >= window.start && off < window.end {
+			r.clock++
+			window.used = r.clock
 			return window
 		}
 	}
@@ -159,8 +169,17 @@ func (r *stateDomainChangeAccessorValidationReader) windowContaining(off int64) 
 }
 
 func (r *stateDomainChangeAccessorValidationReader) fillWindow(off int64) (*stateDomainChangeAccessorValidationWindow, error) {
-	window := &r.windows[r.next]
-	r.next = (r.next + 1) % len(r.windows)
+	victim := 0
+	for i := range r.windows {
+		if !r.windows[i].valid {
+			victim = i
+			break
+		}
+		if r.windows[i].used < r.windows[victim].used {
+			victim = i
+		}
+	}
+	window := &r.windows[victim]
 	start := off / stateDomainChangeAccessorValidationWindowSize * stateDomainChangeAccessorValidationWindowSize
 	length := r.size - start
 	if length > stateDomainChangeAccessorValidationWindowSize {
@@ -177,8 +196,10 @@ func (r *stateDomainChangeAccessorValidationReader) fillWindow(off int64) (*stat
 		}
 		return nil, err
 	}
+	r.clock++
 	window.start = start
 	window.end = start + length
+	window.used = r.clock
 	window.valid = true
 	return window, nil
 }

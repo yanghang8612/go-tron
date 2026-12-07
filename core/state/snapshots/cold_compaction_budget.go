@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"os"
+	"runtime"
 	"sort"
 	"time"
 
@@ -16,10 +17,16 @@ const (
 	busyHistoryCompactionLogicalBytes        = uint64(1024 << 20)
 	busyHistoryCompactionInputRecords        = uint64(8_000_000)
 	busyHistoryCompactionSources             = uint64(16)
+	busyHistoryCompactionSourceWorkers       = 2
 	busyHistoryCompactionNoCandidateRetry    = 30 * time.Second
-	idleHistoryCompactionMaxInputBytes       = uint64(2 << 30)
+	idleHistoryCompactionMaxInputBytes       = uint64(4 << 30)
 	idleHistoryCompactionMaxInputRecords     = uint64(128_000_000)
 	idleHistoryCompactionMaxSources          = uint64(64)
+	idleHistoryCompactionSourceWorkers       = 6
+	idleHistoryCompactionCompressionWorkers  = 6
+	idleHeavyStep1BacklogThreshold           = 1024
+	idleHeavyStep1BacklogMaxPasses           = uint64(2)
+	idleHistoryCompactionBurstCooldown       = time.Second
 	busyEventLogCompactionMaxSourceMainBytes = uint64(128 << 20)
 	idleEventLogCompactionMaxSourceSegments  = 256
 	idleEventLogCompactionMaxSourceMainBytes = uint64(512 << 20)
@@ -730,6 +737,9 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 		release, admitted = r.cfg.HeavyWorkGate.TryAcquireWithCooldown(3 * time.Second)
 	} else if r.throughputCatchup() && r.cfg.CatchupHeavyWorkCooldown > 0 && r.historyLoadPermitsMerge() {
 		idleThroughputCooldown = r.cfg.CatchupHeavyWorkCooldown
+		if r.historyLoad.cpuBurstReady(time.Now()) {
+			idleThroughputCooldown = min(idleThroughputCooldown, idleHistoryCompactionBurstCooldown)
+		}
 		release, admitted = r.cfg.HeavyWorkGate.TryAcquireWithReleaseCooldown(func(_ time.Duration, defaultCooldown time.Duration) time.Duration {
 			if defaultCooldown == 0 {
 				return 0
@@ -934,14 +944,22 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 	if r.compactionBudget.outerMetrics == nil {
 		r.compactionBudget.outerMetrics = newHistoryCompactionOuterMetrics(r.cfg.MetricsNamespace)
 	}
-	cfg := CompactionConfig{outerMetrics: r.compactionBudget.outerMetrics, ReferenceContainer: r.cfg.HistoryReferenceContainer, MaxSteps: r.cfg.CompactMaxSteps, DeleteObsolete: !r.cfg.RetainObsoleteSegments}
+	cfg := CompactionConfig{
+		outerMetrics:       r.compactionBudget.outerMetrics,
+		ReferenceContainer: r.cfg.HistoryReferenceContainer,
+		MaxSteps:           r.cfg.CompactMaxSteps,
+		DeleteObsolete:     !r.cfg.RetainObsoleteSegments,
+		ETLBufferLimit:     r.cfg.ETL.BufferLimit,
+	}
 	drain := !catchingUp
+	idleHealthy := false
 	if busy {
 		cfg.BusyLeafOnly = true
 		cfg.MaxInputBytes = busyHistoryCompactionInputBytes
 		cfg.MaxInputLogicalBytes = busyHistoryCompactionLogicalBytes
 		cfg.MaxInputRecords = busyHistoryCompactionInputRecords
 		cfg.MaxSources = busyHistoryCompactionSources
+		cfg.SourceWorkers = busyHistoryCompactionSourceWorkers
 		if !cfg.ReferenceContainer {
 			if r.compactionBudget.inputCosts == nil {
 				r.compactionBudget.inputCosts = newHistoryCompactionCostCache()
@@ -953,14 +971,32 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 		if catchingUp {
 			cfg.MinSteps = r.cfg.CompactMaxSteps
 		}
+		idleHealthy = r.historyLoadPermitsMerge()
 		if !cfg.ReferenceContainer && r.cfg.HistoryDataset == SegmentDatasetStateDomainChange {
 			cfg.MaxInputBytes = idleHistoryCompactionMaxInputBytes
 			cfg.MaxInputRecords = idleHistoryCompactionMaxInputRecords
 			cfg.MaxSources = idleHistoryCompactionMaxSources
+			if idleHealthy {
+				cfg.SourceWorkers = idleHistoryCompactionSourceWorkers
+				cfg.CompressionWorkers = min(idleHistoryCompactionCompressionWorkers, max(1, runtime.GOMAXPROCS(0)))
+			} else {
+				cfg.SourceWorkers = busyHistoryCompactionSourceWorkers
+			}
 			if r.compactionBudget.inputCosts == nil {
 				r.compactionBudget.inputCosts = newHistoryCompactionCostCache()
 			}
 			cfg.inputCostCache = r.compactionBudget.inputCosts
+		}
+	}
+	effectiveMaxPasses := r.cfg.MaxCompactionPasses
+	if !busy && drain && idleHealthy && r.cfg.HistoryDataset == SegmentDatasetStateDomainChange &&
+		effectiveMaxPasses > 0 && effectiveMaxPasses < idleHeavyStep1BacklogMaxPasses {
+		step1Count, err := r.manifestStep1HistoryCount()
+		if err != nil {
+			return total, err
+		}
+		if step1Count >= idleHeavyStep1BacklogThreshold {
+			effectiveMaxPasses = idleHeavyStep1BacklogMaxPasses
 		}
 	}
 	for {
@@ -1019,8 +1055,42 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 		r.compactionBudget.heavyRoutingCompactionTurns = 0
 		r.compactionBudget.nonEventCompactionTurns++
 		mergeHistoryCompactionResult(&total, result)
-		if !drain || r.cfg.MaxCompactionPasses > 0 && uint64(total.MergePasses) >= r.cfg.MaxCompactionPasses {
+		if !drain || effectiveMaxPasses > 0 && uint64(total.MergePasses) >= effectiveMaxPasses {
 			return total, nil
 		}
+		// Any bonus merge pass under heavy step=1 backlog must re-verify
+		// cancellation, live sync status, and storage headroom before starting.
+		if r.cfg.MaxCompactionPasses > 0 && uint64(total.MergePasses) >= r.cfg.MaxCompactionPasses {
+			if err := contextError(ctx); err != nil {
+				return total, err
+			}
+			if r.syncActive() || r.historySyncBudgetActive() || !r.historyLoadPermitsMerge() {
+				return total, nil
+			}
+		}
 	}
+}
+
+func (r *Runner) manifestStep1HistoryCount() (int, error) {
+	manifest, err := loadProductionManifestReadOnly(r.cfg.Dir)
+	if os.IsNotExist(err) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	historyCfg, ok := DefaultDomainRegistry().Dataset(r.cfg.HistoryDataset)
+	if !ok {
+		return 0, nil
+	}
+	count := 0
+	for _, ref := range manifest.Segments {
+		if ref.normalizedDataset() == historyCfg.Dataset &&
+			ref.Kind == SegmentHistory &&
+			historyCfg.IsHistoryBinarySegmentPath(ref.Path) &&
+			ref.effectiveAggregationSteps() == 1 {
+			count++
+		}
+	}
+	return count, nil
 }

@@ -112,12 +112,29 @@ func TestHistorySourceWorkersCancelAndJoin(t *testing.T) {
 }
 
 func TestHistorySourceWorkerConfig(t *testing.T) {
-	for _, value := range []string{"", "1", "2", "0", "3", "garbage"} {
-		t.Setenv("GTRON_HISTORY_COMPACTION_SOURCE_WORKERS", value)
+	for _, tc := range []struct {
+		value string
+		want  int
+		valid bool
+	}{
+		{value: "", want: 1, valid: true},
+		{value: "1", want: 1, valid: true},
+		{value: "2", want: 2, valid: true},
+		{value: "3", want: 3, valid: true},
+		{value: "4", want: 4, valid: true},
+		{value: "5", want: 5, valid: true},
+		{value: "6", want: 6, valid: true},
+		{value: "7", want: 7, valid: true},
+		{value: "8", want: 8, valid: true},
+		{value: "0", valid: false},
+		{value: "9", valid: false},
+		{value: "-1", valid: false},
+		{value: "garbage", valid: false},
+	} {
+		t.Setenv("GTRON_HISTORY_COMPACTION_SOURCE_WORKERS", tc.value)
 		n, err := historyCompactionSourceWorkers()
-		valid := value == "" || value == "1" || value == "2"
-		if (err == nil) != valid || valid && n != 1 && n != 2 {
-			t.Fatalf("%q: workers=%d err=%v", value, n, err)
+		if (err == nil) != tc.valid || tc.valid && n != tc.want {
+			t.Fatalf("%q: workers=%d err=%v (want %d valid=%t)", tc.value, n, err, tc.want, tc.valid)
 		}
 	}
 }

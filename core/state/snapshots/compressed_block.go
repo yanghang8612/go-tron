@@ -44,6 +44,7 @@ const (
 	compressedBlockMaxDecodedBlockSize = 256 << 20
 	minParallelHistoryCompressionBytes = 1 << 20
 	maxHistoryCompressionWorkers       = 4
+	maxIdleHistoryCompressionWorkers   = 8
 )
 
 type stateDomainChangeHistoryCompressionChunk [historyCompressChunkSize]byte
@@ -1512,6 +1513,19 @@ func newCompressedBlockStreamWriterWithPrefix(dir string, chunkSize, prefixSize,
 		footer:     footer,
 		first:      acquireStateDomainChangeHistoryCompressionChunk(chunkSize),
 	}, nil
+}
+
+// setIdleCompressionWorkers overrides the worker count for an explicitly
+// configured idle compaction stream before any bytes have been written.
+// Default builders and existing factory callers retain historyCompressionConcurrency.
+func (w *compressedBlockStreamWriter) setIdleCompressionWorkers(workers int) {
+	if w == nil || w.closed || w.parallel != nil || w.logical != 0 || workers < 1 {
+		return
+	}
+	if workers > maxIdleHistoryCompressionWorkers {
+		workers = maxIdleHistoryCompressionWorkers
+	}
+	w.workers = workers
 }
 
 func (w *compressedBlockStreamWriter) Write(p []byte) (int, error) {

@@ -116,9 +116,57 @@ func decodeHistoryOwnerPage(h *historyOwnerHeader, page uint64, entry, stored []
 	return owners, nil
 }
 
+// historyOwnerPageCache retains a bounded set of decoded V10 owner pages across
+// sequential key-block walks (validation, dictionary collection, key remap).
+// Each decoded page holds at most 128 × 20B = 2.5 KiB, so 64 pages stays under
+// ~160 KiB while eliminating repeated zstd decompression of hot owners.
+const historyOwnerPageCacheCapacity = 64
+
+type historyOwnerPageCache struct {
+	pages map[uint64][][20]byte
+	order []uint64
+}
+
+func newHistoryOwnerPageCache() *historyOwnerPageCache {
+	return &historyOwnerPageCache{
+		pages: make(map[uint64][][20]byte, 8),
+		order: make([]uint64, 0, historyOwnerPageCacheCapacity),
+	}
+}
+
+func (c *historyOwnerPageCache) get(page uint64) ([][20]byte, bool) {
+	if c == nil {
+		return nil, false
+	}
+	owners, ok := c.pages[page]
+	return owners, ok
+}
+
+func (c *historyOwnerPageCache) put(page uint64, owners [][20]byte) {
+	if c == nil {
+		return
+	}
+	if _, exists := c.pages[page]; exists {
+		c.pages[page] = owners
+		return
+	}
+	if len(c.order) >= historyOwnerPageCacheCapacity {
+		evict := c.order[0]
+		copy(c.order, c.order[1:])
+		c.order = c.order[:len(c.order)-1]
+		delete(c.pages, evict)
+	}
+	c.pages[page] = owners
+	c.order = append(c.order, page)
+}
+
 // At most four dictionary pages per referenced key page. Directory and adjacent
 // payload reads are combined, with a hard bound independent of file size.
 func resolveHistoryOwnerKeys(r io.ReaderAt, h stateDomainChangeBinaryAccessorV6Header, records []stateDomainChangeBinaryAccessorV6Record) error {
+	return resolveHistoryOwnerKeysWithCache(r, h, records, nil)
+}
+
+func resolveHistoryOwnerKeysWithCache(r io.ReaderAt, h stateDomainChangeBinaryAccessorV6Header, records []stateDomainChangeBinaryAccessorV6Record, cache *historyOwnerPageCache) error {
 	if h.owners == nil {
 		return errors.New("snapshots: missing V10 owner dictionary")
 	}
@@ -142,59 +190,75 @@ func resolveHistoryOwnerKeys(r io.ReaderAt, h stateDomainChangeBinaryAccessorV6H
 		return errors.New("snapshots: V10 key page exceeds owner read budget")
 	}
 	sort.Slice(pages, func(i, j int) bool { return pages[i] < pages[j] })
-	entries := make(map[uint64][]byte, len(pages))
-	for start := 0; start < len(pages); {
-		end := start + 1
-		// Merge only nearby entries: sparse owners must not turn two 18-byte
-		// reads into a 64 KiB scan of unrelated directory entries.
-		for end < len(pages) && pages[end]-pages[end-1] <= 4 && (pages[end]-pages[start]+1)*historyOwnerEntrySize <= historyOwnerReadBudget {
-			end++
+	var resolved [historyOwnerKeyPageLimit][][20]byte
+	var missing []uint64
+	for i, page := range pages {
+		if owners, ok := cache.get(page); ok {
+			resolved[i] = owners
+		} else {
+			missing = append(missing, page)
 		}
-		raw := make([]byte, (pages[end-1]-pages[start]+1)*historyOwnerEntrySize)
-		if _, err := r.ReadAt(raw, int64(h.owners.prefixSize+h.owners.dataLen+pages[start]*historyOwnerEntrySize)); err != nil {
-			return err
-		}
-		for _, page := range pages[start:end] {
-			off := (page - pages[start]) * historyOwnerEntrySize
-			entries[page] = raw[off : off+historyOwnerEntrySize]
-		}
-		start = end
 	}
-	decoded := make(map[uint64][][20]byte, len(pages))
-	for start := 0; start < len(pages); {
-		first := pages[start]
-		off, n, _, err := historyOwnerPageBounds(h.owners, first, entries[first])
-		if err != nil {
-			return err
+	if len(missing) > 0 {
+		entries := make(map[uint64][]byte, len(missing))
+		for start := 0; start < len(missing); {
+			end := start + 1
+			// Merge only nearby entries: sparse owners must not turn two 18-byte
+			// reads into a 64 KiB scan of unrelated directory entries.
+			for end < len(missing) && missing[end]-missing[end-1] <= 4 && (missing[end]-missing[start]+1)*historyOwnerEntrySize <= historyOwnerReadBudget {
+				end++
+			}
+			raw := make([]byte, (missing[end-1]-missing[start]+1)*historyOwnerEntrySize)
+			if _, err := r.ReadAt(raw, int64(h.owners.prefixSize+h.owners.dataLen+missing[start]*historyOwnerEntrySize)); err != nil {
+				return err
+			}
+			for _, page := range missing[start:end] {
+				off := (page - missing[start]) * historyOwnerEntrySize
+				entries[page] = raw[off : off+historyOwnerEntrySize]
+			}
+			start = end
 		}
-		end, length := start+1, n
-		for end < len(pages) && pages[end] == pages[end-1]+1 {
-			nextOff, nextLen, _, err := historyOwnerPageBounds(h.owners, pages[end], entries[pages[end]])
+		for start := 0; start < len(missing); {
+			first := missing[start]
+			off, n, _, err := historyOwnerPageBounds(h.owners, first, entries[first])
 			if err != nil {
 				return err
 			}
-			if nextOff != off+length || length+nextLen > historyOwnerReadBudget {
-				break
+			end, length := start+1, n
+			for end < len(missing) && missing[end] == missing[end-1]+1 {
+				nextOff, nextLen, _, err := historyOwnerPageBounds(h.owners, missing[end], entries[missing[end]])
+				if err != nil {
+					return err
+				}
+				if nextOff != off+length || length+nextLen > historyOwnerReadBudget {
+					break
+				}
+				length += nextLen
+				end++
 			}
-			length += nextLen
-			end++
-		}
-		stored := make([]byte, length)
-		if _, err := r.ReadAt(stored, int64(h.owners.prefixSize+off)); err != nil {
-			return err
-		}
-		for _, page := range pages[start:end] {
-			at, size, _, err := historyOwnerPageBounds(h.owners, page, entries[page])
-			if err != nil {
+			stored := make([]byte, length)
+			if _, err := r.ReadAt(stored, int64(h.owners.prefixSize+off)); err != nil {
 				return err
 			}
-			owners, err := decodeHistoryOwnerPage(h.owners, page, entries[page], stored[at-off:at-off+size])
-			if err != nil {
-				return err
+			for _, page := range missing[start:end] {
+				at, size, _, err := historyOwnerPageBounds(h.owners, page, entries[page])
+				if err != nil {
+					return err
+				}
+				owners, err := decodeHistoryOwnerPage(h.owners, page, entries[page], stored[at-off:at-off+size])
+				if err != nil {
+					return err
+				}
+				cache.put(page, owners)
+				for idx, p := range pages {
+					if p == page {
+						resolved[idx] = owners
+						break
+					}
+				}
 			}
-			decoded[page] = owners
+			start = end
 		}
-		start = end
 	}
 	// All expanded keys have known lengths after validating the references.
 	// Share one bounded backing allocation, retaining independent key slices.
@@ -203,7 +267,15 @@ func resolveHistoryOwnerKeys(r io.ReaderAt, h stateDomainChangeBinaryAccessorV6H
 	for i := range records {
 		encoded := records[i].key
 		id := uint64(binary.BigEndian.Uint32(encoded[1:5]))
-		owner := decoded[id/historyOwnerPageRows][id%historyOwnerPageRows]
+		page := id / historyOwnerPageRows
+		var owners [][20]byte
+		for idx, p := range pages {
+			if p == page {
+				owners = resolved[idx]
+				break
+			}
+		}
+		owner := owners[id%historyOwnerPageRows]
 		end := keyAt + len(encoded) + 16
 		key := keys[keyAt:end:end]
 		keyAt = end
