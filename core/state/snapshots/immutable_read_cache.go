@@ -5,11 +5,9 @@ import (
 	"container/list"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
-	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -1181,39 +1179,13 @@ func (r *cachedAccountRouting) pageWithDir(ctx context.Context, index uint64, di
 			return nil, err
 		}
 	}
-	pos := (index % accountRoutingDirectoryEntries) * accountRoutingDirectoryEntryBytes
-	entry := dir[pos : pos+accountRoutingDirectoryEntryBytes]
 	page := make([]byte, accountRoutingPageBytes)
 	off := h.metadataBytes() + h.directories*accountRoutingPageBytes + index*accountRoutingPageBytes
 	if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256(page)
-	if !bytes.Equal(sum[:], entry[21:]) || !bytes.Equal(page[:21], entry[:21]) {
-		return nil, errAccountRoutingCorrupt
-	}
-	n := min(uint64(accountRoutingPageRecords), h.rows-index*accountRoutingPageRecords)
-	var previous []byte
-	for i := uint64(0); i < n; i++ {
-		record := page[i*accountRoutingRecordBytes : (i+1)*accountRoutingRecordBytes]
-		if !accountRoutingKey(record[:21]) || previous != nil && bytes.Compare(previous, record[:21]) >= 0 || binary.BigEndian.Uint64(record[21:]) > h.to {
-			return nil, errAccountRoutingCorrupt
-		}
-		previous = record[:21]
-	}
-	if !allZeroRoutingBytes(page[n*accountRoutingRecordBytes:]) {
-		return nil, errAccountRoutingCorrupt
-	}
-	if index+1 < h.pages {
-		var next []byte
-		if (index+1)%accountRoutingDirectoryEntries == 0 {
-			next = r.metadata.rootEntry((index + 1) / accountRoutingDirectoryEntries)[:21]
-		} else {
-			next = dir[pos+accountRoutingDirectoryEntryBytes : pos+accountRoutingDirectoryEntryBytes+21]
-		}
-		if bytes.Compare(previous, next) >= 0 {
-			return nil, errAccountRoutingCorrupt
-		}
+	if err := validateAccountRoutingDataPage(r.metadata, dir, index, page); err != nil {
+		return nil, err
 	}
 	r.parent.accPageMu.Lock()
 	r.parent.accLeafPages.put(pageKey, page)
@@ -1221,51 +1193,14 @@ func (r *cachedAccountRouting) pageWithDir(ctx context.Context, index uint64, di
 	return page, nil
 }
 
-func (r *cachedAccountRouting) lookup(ctx context.Context, key []byte) (uint64, bool, error) {
-	if !accountRoutingKey(key) {
-		return 0, false, errAccountRoutingCorrupt
-	}
-	if err := contextError(ctx); err != nil {
-		return 0, false, err
-	}
-	h := r.metadata.header
-	if h.rows == 0 {
-		return 0, false, nil
-	}
-	pos := sort.Search(int(h.directories), func(i int) bool { return bytes.Compare(r.metadata.rootEntry(uint64(i))[:21], key) > 0 })
-	if pos == 0 {
-		return 0, false, nil
-	}
-	dirIndex := uint64(pos - 1)
-	dir, err := r.directory(ctx, dirIndex)
-	if err != nil {
-		return 0, false, err
-	}
-	n := int(min(uint64(accountRoutingDirectoryEntries), h.pages-dirIndex*accountRoutingDirectoryEntries))
-	pos = sort.Search(n, func(i int) bool {
-		return bytes.Compare(dir[i*accountRoutingDirectoryEntryBytes:i*accountRoutingDirectoryEntryBytes+21], key) > 0
-	})
-	if pos == 0 {
-		return 0, false, errAccountRoutingCorrupt
-	}
-	pageIndex := dirIndex*accountRoutingDirectoryEntries + uint64(pos-1)
-	page, err := r.pageWithDir(ctx, pageIndex, dir)
-	if err != nil {
-		return 0, false, err
-	}
-	n = int(min(uint64(accountRoutingPageRecords), h.rows-pageIndex*accountRoutingPageRecords))
-	pos = sort.Search(n, func(i int) bool {
-		return bytes.Compare(page[i*accountRoutingRecordBytes:i*accountRoutingRecordBytes+21], key) >= 0
-	})
-	if pos == n || !bytes.Equal(page[pos*accountRoutingRecordBytes:pos*accountRoutingRecordBytes+21], key) {
-		return 0, false, nil
-	}
-	return binary.BigEndian.Uint64(page[pos*accountRoutingRecordBytes+21 : (pos+1)*accountRoutingRecordBytes]), true, nil
+func (r *cachedAccountRouting) lookup(ctx context.Context, key []byte) (uint64, uint64, bool, error) {
+	return lookupAccountRoutingInMetaAndPagesWithDir(ctx, r.metadata, r.directory, r.pageWithDir, key)
 }
 
 type accountHistoryRoutingLookup interface {
 	coveredSource(id [32]byte) bool
-	lookup(ctx context.Context, key []byte) (uint64, bool, error)
+	coveredSourceIndex(id [32]byte) (uint16, bool)
+	lookup(ctx context.Context, key []byte) (bound uint64, mask uint64, found bool, err error)
 	Close() error
 }
 
@@ -1276,16 +1211,21 @@ type borrowedAccountRouting struct {
 }
 
 func (b *borrowedAccountRouting) coveredSource(id [32]byte) bool {
-	if b == nil || b.entry == nil || b.entry.metadata == nil {
-		return false
-	}
-	_, ok := b.entry.metadata.covered[id]
+	_, ok := b.coveredSourceIndex(id)
 	return ok
 }
 
-func (b *borrowedAccountRouting) lookup(ctx context.Context, key []byte) (uint64, bool, error) {
+func (b *borrowedAccountRouting) coveredSourceIndex(id [32]byte) (uint16, bool) {
+	if b == nil || b.entry == nil || b.entry.metadata == nil {
+		return 0, false
+	}
+	idx, ok := b.entry.metadata.covered[id]
+	return idx, ok
+}
+
+func (b *borrowedAccountRouting) lookup(ctx context.Context, key []byte) (uint64, uint64, bool, error) {
 	if b == nil || b.entry == nil || b.closed.Load() {
-		return 0, false, os.ErrClosed
+		return 0, 0, false, os.ErrClosed
 	}
 	return b.entry.lookup(ctx, key)
 }

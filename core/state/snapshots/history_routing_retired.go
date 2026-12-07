@@ -149,20 +149,7 @@ func pruneRetiredHistoryRoutingContext(ctx context.Context, dir string, cursor r
 		_, readErr := io.ReadFull(f, magic[:])
 		inspected, statErr := f.Stat()
 		closeErr := f.Close()
-		want := systemHistoryRoutingMagic
-		if ref.Kind == SegmentMetadataHistoryRouting {
-			want = metadataRoutingMagic
-		}
-		if ref.Kind == SegmentSmallSystemHistoryRouting {
-			want = smallSystemHistoryRoutingMagic
-		}
-		if ref.Kind == SegmentAccountHistoryRouting {
-			want = accountRoutingMagic
-		}
-		if ref.Kind == SegmentStorageHistoryRouting {
-			want = storageRoutingMagic
-		}
-		if readErr != nil || statErr != nil || closeErr != nil || !os.SameFile(before, inspected) || !bytes.Equal(magic[:], want[:]) {
+		if readErr != nil || statErr != nil || closeErr != nil || !os.SameFile(before, inspected) || !historyRoutingMagicMatches(ref.Kind, magic[:]) {
 			continue
 		}
 		after, e := os.Lstat(full)
@@ -333,21 +320,40 @@ func removeUnreferencedBuiltRoutingFile(dir string, manifest *Manifest, ref Segm
 	_ = os.Remove(filepath.Join(dir, ref.Path))
 }
 
-func parseHistoryRoutingFilename(name string) (SegmentKind, [8]byte, bool) {
+func historyRoutingMagicMatches(kind SegmentKind, magic []byte) bool {
+	if len(magic) != 8 {
+		return false
+	}
+	switch kind {
+	case SegmentMetadataHistoryRouting:
+		return bytes.Equal(magic, metadataRoutingMagic[:])
+	case SegmentSmallSystemHistoryRouting:
+		return bytes.Equal(magic, smallSystemHistoryRoutingMagic[:])
+	case SegmentAccountHistoryRouting:
+		return bytes.Equal(magic, accountRoutingMagic[:]) || bytes.Equal(magic, accountRoutingMagicV2[:])
+	case SegmentStorageHistoryRouting:
+		return bytes.Equal(magic, storageRoutingMagic[:])
+	case SegmentSystemHistoryRouting:
+		return bytes.Equal(magic, systemHistoryRoutingMagic[:])
+	default:
+		return false
+	}
+}
+
+func parseHistoryRoutingFilename(name string) (SegmentKind, bool) {
 	if !strings.HasSuffix(name, ".route") {
-		return "", [8]byte{}, false
+		return "", false
 	}
 	stem := strings.TrimSuffix(name, ".route")
 	specs := []struct {
 		prefix string
 		kind   SegmentKind
-		magic  [8]byte
 	}{
-		{"account-routing-", SegmentAccountHistoryRouting, accountRoutingMagic},
-		{"storage-routing-", SegmentStorageHistoryRouting, storageRoutingMagic},
-		{"system-routing-", SegmentSystemHistoryRouting, systemHistoryRoutingMagic},
-		{"metadata-routing-", SegmentMetadataHistoryRouting, metadataRoutingMagic},
-		{"small-system-routing-", SegmentSmallSystemHistoryRouting, smallSystemHistoryRoutingMagic},
+		{"account-routing-", SegmentAccountHistoryRouting},
+		{"storage-routing-", SegmentStorageHistoryRouting},
+		{"system-routing-", SegmentSystemHistoryRouting},
+		{"metadata-routing-", SegmentMetadataHistoryRouting},
+		{"small-system-routing-", SegmentSmallSystemHistoryRouting},
 	}
 	for _, spec := range specs {
 		if !strings.HasPrefix(stem, spec.prefix) {
@@ -356,22 +362,22 @@ func parseHistoryRoutingFilename(name string) (SegmentKind, [8]byte, bool) {
 		rest := strings.TrimPrefix(stem, spec.prefix)
 		parts := strings.Split(rest, "-")
 		if len(parts) != 3 || len(parts[2]) != 64 {
-			return "", [8]byte{}, false
+			return "", false
 		}
 		from, err1 := strconv.ParseUint(parts[0], 10, 64)
 		to, err2 := strconv.ParseUint(parts[1], 10, 64)
 		if err1 != nil || err2 != nil || from == 0 || to < from {
-			return "", [8]byte{}, false
+			return "", false
 		}
 		for i := 0; i < len(parts[2]); i++ {
 			c := parts[2][i]
 			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-				return "", [8]byte{}, false
+				return "", false
 			}
 		}
-		return spec.kind, spec.magic, true
+		return spec.kind, true
 	}
-	return "", [8]byte{}, false
+	return "", false
 }
 
 // CleanupOrphanRoutingFiles removes stale auxiliary *.route files in
@@ -443,13 +449,12 @@ func CleanupOrphanRoutingFiles(ctx context.Context, dir string, olderThan time.D
 	}
 	cutoff := time.Now().Add(-olderThan)
 	candidates := make(map[string]SegmentRef)
-	magics := make(map[string][8]byte)
 	for _, entry := range entries {
 		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		name := entry.Name()
-		kind, magic, ok := parseHistoryRoutingFilename(name)
+		kind, ok := parseHistoryRoutingFilename(name)
 		if !ok {
 			continue
 		}
@@ -473,7 +478,6 @@ func CleanupOrphanRoutingFiles(ctx context.Context, dir string, olderThan time.D
 			Path:    rel,
 			Size:    uint64(info.Size()),
 		}
-		magics[rel] = magic
 	}
 	if len(candidates) == 0 {
 		return result, nil
@@ -507,8 +511,7 @@ func CleanupOrphanRoutingFiles(ctx context.Context, dir string, olderThan time.D
 		_, readErr := io.ReadFull(f, header[:])
 		inspected, statErr := f.Stat()
 		closeErr := f.Close()
-		want := magics[rel]
-		if readErr != nil || statErr != nil || closeErr != nil || !os.SameFile(before, inspected) || !bytes.Equal(header[:], want[:]) {
+		if readErr != nil || statErr != nil || closeErr != nil || !os.SameFile(before, inspected) || !historyRoutingMagicMatches(ref.Kind, header[:]) {
 			continue
 		}
 		after, e := os.Lstat(full)

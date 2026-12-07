@@ -143,7 +143,7 @@ func TestAccountHistoryRoutingTwoLevelPagesAndCurrentCorruption(t *testing.T) {
 	}
 	for i, q := range queries {
 		key := stateDomainChangeBinaryAccessorLookupKey(q.FlatDomain, q.Owner, 0, 0, nil)
-		bound, ok, err := r.lookup(context.Background(), key)
+		bound, mask, ok, err := r.lookup(context.Background(), key)
 		want := uint64(1)
 		if i%3 == 1 {
 			want = 2
@@ -151,8 +151,8 @@ func TestAccountHistoryRoutingTwoLevelPagesAndCurrentCorruption(t *testing.T) {
 		if i%3 == 2 {
 			want = 3
 		}
-		if err != nil || !ok || bound != want {
-			t.Fatalf("key %d bound=%d want=%d found=%v err=%v", i, bound, want, ok, err)
+		if err != nil || !ok || bound != want || mask != 1 {
+			t.Fatalf("key %d bound=%d want=%d mask=%#x found=%v err=%v", i, bound, want, mask, ok, err)
 		}
 	}
 	if len(r.pages) > 8 || len(r.directories) > 8 {
@@ -182,7 +182,7 @@ func TestAccountHistoryRoutingTwoLevelPagesAndCurrentCorruption(t *testing.T) {
 		}
 		current, e := openAccountHistoryRouting(context.Background(), dir, ref)
 		if e == nil {
-			_, _, e = current.lookup(context.Background(), key)
+			_, _, _, e = current.lookup(context.Background(), key)
 			current.Close()
 		}
 		if e == nil {
@@ -260,9 +260,9 @@ func TestAccountHistoryRoutingReplacementKeepsConservativeMaximum(t *testing.T) 
 	}
 	defer index.Close()
 	key := stateDomainChangeBinaryAccessorLookupKey(q.FlatDomain, q.Owner, 0, 0, nil)
-	bound, found, err := index.lookup(context.Background(), key)
-	if err != nil || !found || bound != 3 {
-		t.Fatalf("maximum lowered: %d %v %v", bound, found, err)
+	bound, mask, found, err := index.lookup(context.Background(), key)
+	if err != nil || !found || bound != 3 || mask != 1 {
+		t.Fatalf("maximum lowered: %d %#x %v %v", bound, mask, found, err)
 	}
 	r, _ := OpenPinnedManager(dir, m)
 	got, err := r.FirstStateDomainChangesContext(context.Background(), 3, 3, []StateHistoryQuery{q})
@@ -288,7 +288,7 @@ func TestAccountHistoryRoutingFDRangeBoundsAndCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := stateDomainChangeBinaryAccessorLookupKey(queries[0].FlatDomain, queries[0].Owner, 0, 0, nil)
-	if _, _, err := r.lookup(ctx, key); !errors.Is(err, context.Canceled) {
+	if _, _, _, err := r.lookup(ctx, key); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, ref.Path)
@@ -299,7 +299,7 @@ func TestAccountHistoryRoutingFDRangeBoundsAndCancel(t *testing.T) {
 	if err := os.WriteFile(path, make([]byte, ref.Size), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := r.lookup(context.Background(), key); err != nil || !ok {
+	if _, _, ok, err := r.lookup(context.Background(), key); err != nil || !ok {
 		t.Fatalf("reader reopened replacement path: %v %v", ok, err)
 	}
 	if err := r.Close(); err != nil {
@@ -348,7 +348,7 @@ func TestAccountHistoryRoutingStrictCheckRejectsUnderestimatedBound(t *testing.T
 	dataOffset := h.metadataBytes() + h.directories*accountRoutingPageBytes
 	// Lower the last account's bound from 3 to 1, then recompute every physical
 	// authentication layer. Only the authoritative dictionary check can reject it.
-	binary.BigEndian.PutUint64(data[dataOffset+2*accountRoutingRecordBytes+21:], 1)
+	binary.BigEndian.PutUint64(data[dataOffset+2*h.recordBytes()+21:], 1)
 	sum := sha256.Sum256(data[dataOffset : dataOffset+accountRoutingPageBytes])
 	copy(data[h.metadataBytes()+21:h.metadataBytes()+53], sum[:])
 	dirSum := sha256.Sum256(data[h.metadataBytes() : h.metadataBytes()+accountRoutingPageBytes])
@@ -433,11 +433,12 @@ func TestAccountHistoryRoutingMergeOrder(t *testing.T) {
 	var key [21]byte
 	key[0] = byte(rawdb.StateFlatDomainAccountLatest)
 	var out []byte
-	var bound uint64
-	w := &accountRoutingMerge{ctx: context.Background(), emit: func(k []byte, v uint64) error { out = append([]byte(nil), k...); bound = v; return nil }}
-	for _, v := range []uint64{2, 4, 7} {
+	var bound, mask uint64
+	w := &accountRoutingMerge{ctx: context.Background(), emit: func(k []byte, v, m uint64) error { out = append([]byte(nil), k...); bound = v; mask = m; return nil }}
+	for i, v := range []uint64{2, 4, 7} {
 		raw := append([]byte(nil), key[:]...)
 		raw = binary.BigEndian.AppendUint64(raw, v)
+		raw = binary.BigEndian.AppendUint64(raw, uint64(1)<<uint(i))
 		if err := w.Put(raw, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -445,8 +446,8 @@ func TestAccountHistoryRoutingMergeOrder(t *testing.T) {
 	if err := w.finish(); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(out, key[:]) || bound != 7 {
-		t.Fatalf("group max %x/%d", out, bound)
+	if !bytes.Equal(out, key[:]) || bound != 7 || mask != 0b111 {
+		t.Fatalf("group max/mask %x/%d/%#x", out, bound, mask)
 	}
 }
 
