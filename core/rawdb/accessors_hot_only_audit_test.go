@@ -235,8 +235,10 @@ func TestProductionHotOnlyChainDBConstructorsStayOnAuditedBoundaries(t *testing.
 			"SetupGenesisBlockWithAncient": {},
 		},
 		"internal/dbcompare/compare.go": {
-			"gtronHead":    {},
-			"compareBlock": {},
+			"Compare":       {},
+			"ReadGtronHead": {},
+			"gtronHead":     {},
+			"compareBlock":  {},
 		},
 	})
 	if len(offenders) > 0 {
@@ -425,6 +427,11 @@ func TestProductionColdArchiveReadersUseChainDBBoundary(t *testing.T) {
 		"core/blockbuffer/buffer.go": {
 			"ReadBlockHashByNumber": {},
 		},
+		// Orphan hot-block cleanup strictly above canonical head must inspect
+		// hot btrace- rows directly to remove stale per-account trace rows.
+		"core/blockchain.go": {
+			"ReadBlockBalanceTraceStrict": {},
+		},
 		"core/state/pruning/pruner.go": {
 			"ReadBlockHashByNumber":       {},
 			"ReadBlockHashByNumberStrict": {},
@@ -459,6 +466,9 @@ func TestProductionDerivedHotRowIteratorsStayOnSnapshotBoundaries(t *testing.T) 
 			"countBalanceTraceBlockRows":          {},
 			"collectBalanceTraceAccountRowsToETL": {},
 			"writeBalanceTraceSegmentFromDB":      {},
+		},
+		"core/state/snapshots/cold_builder.go": {
+			"balanceTracePass": {},
 		},
 		"core/state/snapshots/section_bloom_prune.go": {
 			"verifyHotSectionBloomRowsCovered": {},
