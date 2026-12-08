@@ -359,6 +359,39 @@ func DecodeStateKVLatestKey(key []byte) (common.Address, uint64, kvdomains.KVDom
 	return id.Address(common.AddressPrefixMainnet), generation, domain, append([]byte(nil), key[off:]...), true
 }
 
+// NewStateKVLatestOwnerPrefixIterator opens a lexicographic iterator over
+// physical kv3- rows whose 20-byte AccountID starts with accountIDPrefix.
+func NewStateKVLatestOwnerPrefixIterator(db ethdb.Iteratee, accountIDPrefix []byte) ethdb.Iterator {
+	prefix := make([]byte, 0, len(stateKVLatestPrefix)+len(accountIDPrefix))
+	prefix = append(prefix, stateKVLatestPrefix...)
+	prefix = append(prefix, accountIDPrefix...)
+	return db.NewIterator(prefix, nil)
+}
+
+// ParseStateKVLatestKeyNoCopy parses a physical kv3- key without allocating,
+// borrowing logicalKey from key. Legacy 32-byte trie hash keys are rejected.
+func ParseStateKVLatestKeyNoCopy(key []byte) (common.AccountID, uint64, kvdomains.KVDomain, []byte, bool) {
+	if isStateKVLatestForeignKey(key) {
+		return common.AccountID{}, 0, 0, nil, false
+	}
+	headerLen := len(stateKVLatestPrefix) + common.AccountIDLength + 8 + 2
+	if len(key) < headerLen || !bytes.HasPrefix(key, stateKVLatestPrefix) {
+		return common.AccountID{}, 0, 0, nil, false
+	}
+	off := len(stateKVLatestPrefix)
+	var id common.AccountID
+	copy(id[:], key[off:off+common.AccountIDLength])
+	off += common.AccountIDLength
+	generation := binary.BigEndian.Uint64(key[off : off+8])
+	off += 8
+	domain := kvdomains.KVDomain(binary.BigEndian.Uint16(key[off : off+2]))
+	if !kvdomains.IsRegistered(domain) {
+		return common.AccountID{}, 0, 0, nil, false
+	}
+	off += 2
+	return id, generation, domain, key[off:], true
+}
+
 func DecodeStateKVLatestValue(raw []byte) ([]byte, error) {
 	value, err := decodeStateKVLatestValueNoCopy(raw)
 	if err != nil {

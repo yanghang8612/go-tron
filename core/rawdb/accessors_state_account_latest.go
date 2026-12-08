@@ -135,3 +135,22 @@ func IterateStateAccountLatest(db ethdb.Iteratee, ownerPrefix []byte, fn func(St
 	}
 	return nil
 }
+
+// NewStateAccountLatestIterator opens a lexicographic iterator over physical
+// state-account-latest-v1 rows whose 20-byte AccountID starts with
+// accountIDPrefix. Keys are ordered identically to 20-byte AccountID bytes.
+func NewStateAccountLatestIterator(db ethdb.Iteratee, accountIDPrefix []byte) ethdb.Iterator {
+	return db.NewIterator(stateAccountLatestLogicalPrefix(accountIDPrefix), nil)
+}
+
+// ParseStateAccountLatestKey parses a physical state-account-latest-v1 key
+// without allocating.
+func ParseStateAccountLatestKey(key []byte) (common.AccountID, bool) {
+	headerLen := len(stateAccountLatestPrefix)
+	if len(key) != headerLen+common.AccountIDLength || !bytes.HasPrefix(key, stateAccountLatestPrefix) {
+		return common.AccountID{}, false
+	}
+	var id common.AccountID
+	copy(id[:], key[headerLen:])
+	return id, true
+}

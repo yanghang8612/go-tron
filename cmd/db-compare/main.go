@@ -1,30 +1,48 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
+	"github.com/ethereum/go-ethereum/ethdb"
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
+	chainfreezer "github.com/tronprotocol/go-tron/core/freezer"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	rawdbfreezer "github.com/tronprotocol/go-tron/core/rawdb/freezer"
+	"github.com/tronprotocol/go-tron/core/state"
+	statesnapshots "github.com/tronprotocol/go-tron/core/state/snapshots"
 	"github.com/tronprotocol/go-tron/internal/dbcompare"
 )
 
 func main() {
 	var (
-		gtronPath  = flag.String("gtron", "", "gtron --datadir or gtron/chaindata path (node must be stopped)")
-		javaPath   = flag.String("java", "", "java-tron output-directory or database path (node must be stopped)")
-		height     = flag.Uint64("height", 0, "exact height expected at both database heads")
-		maxDiffs   = flag.Int("max-diffs", 10000, "maximum detailed differences retained in output")
-		storeDiffs = flag.Int("max-diffs-per-store", 100, "maximum detailed differences retained for each store (0 disables per-store cap)")
-		liveDiffs  = flag.Int("live-max-diffs", 1000, "maximum detailed differences written to each in-progress JSON snapshot")
-		jsonOut    = flag.Bool("json", false, "write the full report as JSON")
-		oneWay     = flag.Bool("java-only-accounts", false, "skip reverse detection of accounts present only in gtron")
-		workers    = flag.Int("workers", 0, "parallel comparison workers for large stores (0=auto, maximum 64)")
-		onlyStore  = flag.String("only-store", "", "compare only one diagnostic store (currently: storage-row)")
-		quiet      = flag.Bool("quiet", false, "suppress progress logs written to stderr")
+		gtronPath        = flag.String("gtron", "", "gtron --datadir, <datadir>/gtron, or chaindata path (stopped or read-only clone)")
+		javaPath         = flag.String("java", "", "java-tron output-directory or database path (node must be stopped)")
+		height           = flag.Uint64("height", 0, "exact height expected at both database heads (0 with --auto-height uses java head)")
+		autoHeight       = flag.Bool("auto-height", false, "derive target height from java properties/latest_block_header_number when --height is 0")
+		network          = flag.String("network", "auto", "network fork rules: auto, mainnet, or nile")
+		dbCache          = flag.Int("db.cache", 2048, "Pebble read-only cache size in MiB")
+		dbHandles        = flag.Int("db.handles", 2048, "Pebble open file handles limit")
+		maxDiffs         = flag.Int("max-diffs", 10000, "maximum detailed differences retained in output")
+		storeDiffs       = flag.Int("max-diffs-per-store", 100, "maximum detailed differences retained for each store (0 disables per-store cap)")
+		liveDiffs        = flag.Int("live-max-diffs", 1000, "maximum detailed differences written to each in-progress JSON snapshot")
+		jsonOut          = flag.Bool("json", false, "write the full report as JSON")
+		oneWay           = flag.Bool("java-only-accounts", false, "skip reverse detection of accounts present only in gtron")
+		reverseStores    = flag.Bool("reverse-stores", true, "enable reverse detection of gtron-only rows across supported stores")
+		workers          = flag.Int("workers", 0, "parallel comparison workers for large stores (0=auto, maximum 64)")
+		onlyStore        = flag.String("only-store", "", "compare only one store (e.g. storage-row, properties, account)")
+		storesFlag       = flag.String("stores", "", "comma-separated allowlist of stores to compare")
+		excludeStores    = flag.String("exclude-stores", "", "comma-separated denylist of stores to skip")
+		checkpointDir    = flag.String("checkpoint-dir", "", "directory for per-store atomic checkpoints to resume long runs")
+		asOfOverlayDir   = flag.String("as-of-overlay-dir", "", "Pebble directory to build/reuse a reverse-changeset overlay when gtron head > target height")
+		storageMode      = flag.String("storage-mode", "bucket", "storage-row comparison mode: bucket (zero-temp-disk 4096-way set hash) or full-index")
+		tmpDir           = flag.String("tmp-dir", "", "temporary directory for full-index mode (default OS temp dir)")
+		quiet            = flag.Bool("quiet", false, "suppress progress logs written to stderr")
 	)
 	flag.Parse()
 	if *maxDiffs < 0 || *storeDiffs < 0 || *liveDiffs < 0 {
@@ -36,8 +54,8 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if *onlyStore != "" && *onlyStore != "storage-row" {
-		fmt.Fprintf(os.Stderr, "unsupported --only-store %q (currently only storage-row is supported)\n", *onlyStore)
+	if *storageMode != "bucket" && *storageMode != "full-index" {
+		fmt.Fprintf(os.Stderr, "unsupported --storage-mode %q (want bucket or full-index)\n", *storageMode)
 		os.Exit(2)
 	}
 	gtronlog.SetupCLI()
@@ -64,15 +82,49 @@ func main() {
 		}
 	}
 
-	gtronDir := dbcompare.ResolveGtronChainDataDir(*gtronPath)
-	writeInitialJSON("opening gtron database")
-	logf("opening gtron database path=%s", gtronDir)
-	gtron, err := rawdb.NewPebbleDB(gtronDir, 64, 64)
+	gtronDir, historyDir, ancientDir, snapDir := dbcompare.ResolveGtronDataSubdirs(*gtronPath)
+	writeInitialJSON("opening gtron database (read-only)")
+	logf("opening gtron database read-only path=%s cache=%dMiB handles=%d", gtronDir, *dbCache, *dbHandles)
+	gtronBase, err := rawdb.NewPebbleDBReadOnly(gtronDir, *dbCache, *dbHandles)
 	if err != nil {
-		fatal("open gtron database (stop gtron first)", err)
+		fatal("open gtron database read-only (stop gtron or use a consistent clone)", err)
 	}
-	defer gtron.Close()
-	logf("opened gtron database")
+	defer gtronBase.Close()
+	logf("opened gtron database read-only")
+
+	var ancientReader rawdb.AncientReader = rawdb.NoopAncient{}
+	var fz *rawdbfreezer.Freezer
+	if ancientDir != "" {
+		fz, err = rawdbfreezer.NewFreezer(ancientDir, "", true, rawdbfreezer.FreezerTableSize, chainfreezer.FreezerTableSet())
+		if err != nil {
+			fatal("open gtron ancient freezer read-only", err)
+		}
+		defer fz.Close()
+		ancientReader = rawdb.NewFreezerReader(fz)
+		logf("opened gtron ancient freezer read-only path=%s", ancientDir)
+	}
+
+	var snapMgr *statesnapshots.Manager
+	var codeCold state.StateCodeColdHistoryAtOrBefore
+	if snapDir != "" {
+		snapMgr, err = statesnapshots.OpenManager(snapDir)
+		if err != nil {
+			fatal("open gtron state-snapshots read-only", err)
+		}
+		codeCold = snapMgr
+		if fz != nil {
+			ancientReader = rawdb.NewFallbackAncientReader(rawdb.NewFreezerReader(fz), snapMgr)
+		} else {
+			ancientReader = snapMgr
+		}
+		logf("opened gtron state-snapshots path=%s", snapDir)
+	}
+
+	baseChainDB := rawdb.NewChainDB(gtronBase, ancientReader)
+	if snapMgr != nil {
+		baseChainDB.SetChainIndexReader(snapMgr)
+	}
+
 	javaDir := dbcompare.ResolveJavaDatabaseDir(*javaPath)
 	writeInitialJSON("opening java-tron stores")
 	logf("opening java-tron stores path=%s", javaDir)
@@ -81,14 +133,85 @@ func main() {
 		fatal("open java-tron database (stop java-tron first)", err)
 	}
 	defer java.Close()
-	logf("opened java-tron stores discovered=%d", len(java.Discovered()))
+	logf("opened java-tron stores discovered=%d engine=%s split_block_num=%d wal_recovered=%v", len(java.Discovered()), java.Engine, java.SplitBlockNum, java.WALRecoveredStores)
+
+	targetHeight := *height
+	if targetHeight == 0 && *autoHeight {
+		targetHeight, err = dbcompare.ReadJavaHead(java.Properties)
+		if err != nil {
+			fatal("auto-detect java head height", err)
+		}
+		logf("auto-detected target height from java snapshot height=%d", targetHeight)
+	}
+
+	var gtron ethdb.KeyValueStore = gtronBase
+	var asOfMeta *dbcompare.AsOfOverlayMeta
+	var codeColdTxNum uint64
+	if *asOfOverlayDir != "" {
+		gtronHeadNum, headErr := dbcompare.ReadGtronHead(gtronBase, baseChainDB)
+		if headErr != nil {
+			fatal("read gtron base head height", headErr)
+		}
+		if gtronHeadNum > targetHeight {
+			writeInitialJSON("building as-of reverse-changeset overlay")
+			var historyDB ethdb.KeyValueStore
+			if historyDir != "" {
+				historyDB, err = rawdb.NewDirectHistoryPebbleDB(historyDir, 256, 256, true)
+				if err != nil {
+					fatal("open gtron direct history read-only", err)
+				}
+				defer historyDB.Close()
+				logf("opened gtron history read-only path=%s", historyDir)
+			}
+			overlayDB, ovErr := rawdb.NewPebbleDB(*asOfOverlayDir, 512, 512)
+			if ovErr != nil {
+				fatal("open as-of overlay database", ovErr)
+			}
+			defer overlayDB.Close()
+			asOfMeta, err = dbcompare.BuildAsOfOverlay(context.Background(), dbcompare.AsOfOverlayConfig{
+				BaseChainData:   gtronBase,
+				HistoryDB:       historyDB,
+				SnapshotManager: snapMgr,
+				ChainDB:         baseChainDB,
+				OverlayDB:       overlayDB,
+				TargetHeight:    targetHeight,
+				Logf:            logf,
+			})
+			if err != nil {
+				fatal("build as-of overlay", err)
+			}
+			gtron = dbcompare.NewOverlayKV(overlayDB, gtronBase)
+			codeColdTxNum = asOfMeta.TargetTxNum
+		} else {
+			logf("gtron base head=%d already matches target=%d; skipping as-of overlay", gtronHeadNum, targetHeight)
+		}
+	}
+
+	chainDB := rawdb.NewChainDB(gtron, ancientReader)
+	if snapMgr != nil {
+		chainDB.SetChainIndexReader(snapMgr)
+	}
+
+	var storesList, excludeList []string
+	if strings.TrimSpace(*storesFlag) != "" {
+		storesList = strings.Split(*storesFlag, ",")
+	}
+	if strings.TrimSpace(*excludeStores) != "" {
+		excludeList = strings.Split(*excludeStores, ",")
+	}
+
 	writeInitialJSON("starting comparison")
 	progressJSON := newLiveProgressWriter(liveJSON)
 	progressDifferenceLimit := *liveDiffs
 
 	report, err := dbcompare.Compare(gtron, java, dbcompare.Options{
-		Height: *height, OnlyStore: *onlyStore, MaxDifferences: *maxDiffs, MaxDifferencesPerStore: *storeDiffs,
-		ReverseAccounts: !*oneWay, Workers: *workers,
+		Height: targetHeight, OnlyStore: *onlyStore, Stores: storesList, ExcludeStores: excludeList,
+		CheckpointDir: *checkpointDir, Network: *network, ChainDB: chainDB,
+		CodeColdHistory: codeCold, CodeColdTxNum: codeColdTxNum,
+		StorageMode: *storageMode, TmpDir: *tmpDir,
+		MaxDifferences: *maxDiffs, MaxDifferencesPerStore: *storeDiffs,
+		ReverseAccounts: !*oneWay, ReverseStores: *reverseStores, AsOfMeta: asOfMeta,
+		Workers: *workers,
 		ProgressMaxDifferences: &progressDifferenceLimit,
 		Progress: func(event dbcompare.ProgressEvent) {
 			if event.Snapshot != nil {
@@ -165,7 +288,7 @@ func main() {
 			fmt.Printf("\n[%s] %s %s\n%s\n", d.Store, d.Kind, d.Key, d.Detail)
 		}
 	}
-	if !report.StateCoverageComplete && *onlyStore == "" {
+	if !report.StateCoverageComplete && *onlyStore == "" && strings.TrimSpace(*storesFlag) == "" && strings.TrimSpace(*excludeStores) == "" {
 		fmt.Fprintln(os.Stderr, "state-store coverage is incomplete; see unsupported_state_stores/unclassified_stores")
 		os.Exit(2)
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -289,44 +290,57 @@ func (c *comparer) compareProtoStore(name, scope string, java ethdb.KeyValueStor
 	return it.Error()
 }
 
-func (c *comparer) compareAdditionalStateStores(gtron ethdb.KeyValueStore, sdb *state.StateDB, java *JavaStores) error {
-	steps := []func() error{
-		func() error { return c.compareAccountIndex(sdb, java.Store("account-index"), false) },
-		func() error { return c.compareAccountIndex(sdb, java.Store("accountid-index"), true) },
-		func() error { return c.compareAccountAssets(sdb, java.Store("account-asset")) },
-		func() error {
+func (c *comparer) compareAdditionalStateStores(gtron ethdb.KeyValueStore, sdb *state.StateDB, dp *state.DynamicProperties, java *JavaStores) error {
+	steps := []struct {
+		name string
+		fn   func() error
+	}{
+		{"account-index", func() error { return c.compareAccountIndex(sdb, java.Store("account-index"), false) }},
+		{"accountid-index", func() error { return c.compareAccountIndex(sdb, java.Store("accountid-index"), true) }},
+		{"account-asset", func() error { return c.compareAccountAssets(gtron, java.Store("account-asset")) }},
+		{"account-asset-issue", func() error {
 			return c.compareJavaOnlyCompatibilityStore("account-asset-issue", "state-index", java.Store("account-asset-issue"))
-		},
-		func() error {
+		}},
+		{"accountTrie", func() error {
 			return c.compareJavaOnlyCompatibilityStore("accountTrie", "state-derived", java.Store("accountTrie"))
-		},
-		func() error { return c.compareAssetIssues(sdb, java.Store("asset-issue"), false) },
-		func() error { return c.compareAssetIssues(sdb, java.Store("asset-issue-v2"), true) },
-		func() error { return c.compareContractStates(sdb, java.Store("contract-state")) },
-		func() error { return c.compareDelegatedResources(sdb, java.Store("DelegatedResource")) },
-		func() error {
-			return c.compareDelegatedResourceIndexes(sdb, java.Store("DelegatedResourceAccountIndex"))
-		},
-		func() error { return c.compareDelegation(gtron, sdb, java.Store("delegation")) },
-		func() error { return c.compareExchanges(sdb, java.Store("exchange"), false) },
-		func() error { return c.compareExchanges(sdb, java.Store("exchange-v2"), true) },
-		func() error { return c.compareMarket(sdb, java) },
-		func() error { return c.compareNullifiers(sdb, java.Store("nullifier")) },
-		func() error { return c.compareMerkleTrees(sdb, java.Store("IncrementalMerkleTree")) },
-		func() error {
+		}},
+		{"asset-issue", func() error { return c.compareAssetIssues(sdb, java.Store("asset-issue"), false) }},
+		{"asset-issue-v2", func() error { return c.compareAssetIssues(sdb, java.Store("asset-issue-v2"), true) }},
+		{"contract-state", func() error {
+			return c.compareContractStates(gtron, java.Store("contract-state"), java.Store("contract"))
+		}},
+		{"DelegatedResource", func() error { return c.compareDelegatedResources(gtron, java.Store("DelegatedResource")) }},
+		{"DelegatedResourceAccountIndex", func() error {
+			return c.compareDelegatedResourceIndexes(gtron, java.Store("DelegatedResourceAccountIndex"))
+		}},
+		{"delegation", func() error { return c.compareDelegation(gtron, sdb, java.Store("delegation")) }},
+		{"exchange", func() error { return c.compareExchanges(sdb, java.Store("exchange"), false) }},
+		{"exchange-v2", func() error { return c.compareExchanges(sdb, java.Store("exchange-v2"), true) }},
+		{"market_order", func() error { return c.compareMarketOrder(sdb, java.Store("market_order")) }},
+		{"market_account", func() error { return c.compareMarketAccount(sdb, java.Store("market_account")) }},
+		{"market_pair_to_price", func() error { return c.compareMarketPairToPrice(sdb, java.Store("market_pair_to_price")) }},
+		{"market_pair_price_to_order", func() error {
+			return c.compareMarketPairPriceToOrder(sdb, java.Store("market_pair_price_to_order"))
+		}},
+		{"nullifier", func() error { return c.compareNullifiers(sdb, java.Store("nullifier")) }},
+		{"IncrementalMerkleTree", func() error { return c.compareMerkleTrees(sdb, java.Store("IncrementalMerkleTree")) }},
+		{"IncrementalMerkleVoucher", func() error {
 			return c.compareJavaOnlyCompatibilityStore("IncrementalMerkleVoucher", "state-cache", java.Store("IncrementalMerkleVoucher"))
-		},
-		func() error { return c.compareProposals(sdb, java.Store("proposal")) },
-		func() error { return c.compareRecentBlocks(gtron, java.Store("recent-block")) },
-		func() error { return c.compareRewardVI(gtron, java.Store("reward-vi")) },
-		func() error { return c.compareStorageRows(gtron, java.Store("storage-row"), java.Store("contract")) },
-		func() error { return c.compareTreeBlockIndex(sdb, java.Store("tree-block-index")) },
-		func() error { return c.compareVotes(sdb, java.Store("votes")) },
-		func() error { return c.compareWitnessSchedule(gtron, sdb, java.Store("witness_schedule")) },
-		func() error { return c.compareZKProofs(sdb, java.Store("zkProof")) },
+		}},
+		{"proposal", func() error { return c.compareProposals(sdb, java.Store("proposal")) }},
+		{"recent-block", func() error { return c.compareRecentBlocks(gtron, java.Store("recent-block")) }},
+		{"reward-vi", func() error { return c.compareRewardVI(gtron, dp, java.Store("reward-vi")) }},
+		{"storage-row", func() error { return c.compareStorageRows(gtron, java.Store("storage-row"), java.Store("contract")) }},
+		{"tree-block-index", func() error { return c.compareTreeBlockIndex(sdb, dp, java.Store("tree-block-index")) }},
+		{"utxo", func() error {
+			return c.compareJavaOnlyCompatibilityStore("utxo", "state-legacy", java.Store("utxo"))
+		}},
+		{"votes", func() error { return c.compareVotes(sdb, java.Store("votes")) }},
+		{"witness_schedule", func() error { return c.compareWitnessSchedule(gtron, sdb, java.Store("witness_schedule")) }},
+		{"zkProof", func() error { return c.compareZKProofs(sdb, java.Store("zkProof")) }},
 	}
 	for _, step := range steps {
-		if err := step(); err != nil {
+		if err := c.runStore(step.name, step.fn); err != nil {
 			return err
 		}
 	}
@@ -360,24 +374,35 @@ func (c *comparer) compareAccountIndex(sdb *state.StateDB, java ethdb.KeyValueSt
 	})
 }
 
-func (c *comparer) compareAccountAssets(sdb *state.StateDB, java ethdb.KeyValueStore) error {
-	return c.compareByteStore("account-asset", "state", java, func(key []byte) ([]byte, bool, error) {
+func (c *comparer) compareAccountAssets(gtron ethdb.KeyValueStore, java ethdb.KeyValueStore) error {
+	// Stateless direct KV lookup avoids hydrating full Account protobufs and all
+	// 14 split auxiliary domains for hundreds of millions of TRC10 rows on mainnet.
+	return c.compareByteStoreParallel("account-asset", "state", java, func(key []byte) ([]byte, bool, error) {
 		if len(key) <= tcommon.AddressLength {
 			return nil, false, fmt.Errorf("key is %d bytes; want address(21)+token-id", len(key))
 		}
 		owner := tcommon.BytesToAddress(key[:tcommon.AddressLength])
-		account := sdb.GetAccount(owner)
-		if account == nil {
-			return nil, false, nil
+		token := key[tcommon.AddressLength:]
+		// Verify the account exists (deleted accounts may retain old-generation KV rows).
+		_, accountExists, err := rawdb.ReadStateAccountLatest(gtron, owner)
+		if err != nil || !accountExists {
+			return nil, false, err
 		}
-		token := string(key[tcommon.AddressLength:])
-		balance, ok := account.Proto().AssetV2[token]
-		if !ok {
-			return nil, false, nil
+		gen, genOK, err := rawdb.ReadStateKVGeneration(gtron, owner)
+		if err != nil {
+			return nil, false, err
 		}
-		var out [8]byte
-		binary.BigEndian.PutUint64(out[:], uint64(balance))
-		return out[:], true, nil
+		if !genOK {
+			gen = 0
+		}
+		raw, ok, err := rawdb.ReadStateKVLatest(gtron, owner, gen, kvdomains.AccountAssetV2, token)
+		if err != nil || !ok {
+			return nil, ok, err
+		}
+		if len(raw) != 8 {
+			return nil, false, fmt.Errorf("gtron AccountAssetV2 value len=%d, want 8", len(raw))
+		}
+		return raw, true, nil
 	})
 }
 
@@ -402,25 +427,153 @@ func (c *comparer) compareAssetIssues(sdb *state.StateDB, java ethdb.KeyValueSto
 		})
 }
 
-func (c *comparer) compareContractStates(sdb *state.StateDB, java ethdb.KeyValueStore) error {
-	return c.compareProtoStore("contract-state", "state", java,
-		func() proto.Message { return new(contractpb.ContractState) },
-		func(key []byte, _ proto.Message) (proto.Message, bool, error) {
-			if len(key) != tcommon.AddressLength {
-				return nil, false, fmt.Errorf("contract address is %d bytes, want 21", len(key))
+func (c *comparer) compareContractStates(gtron ethdb.KeyValueStore, java, javaContracts ethdb.KeyValueStore) error {
+	r := StoreResult{Name: "contract-state", Scope: "state", Present: java != nil}
+	defer c.trackStore(&r)()
+	if java == nil {
+		return nil
+	}
+	type csJob struct {
+		slot  int
+		key   []byte
+		value []byte
+	}
+	type csResult struct {
+		slot   int
+		key    string
+		kind   accountComparisonKind
+		detail string
+		want   *contractpb.ContractState
+		got    *contractpb.ContractState
+	}
+	workers := c.workerCount()
+	batchSize := workers * 128
+	progress := c.newProgressCounter(&r, fmt.Sprintf("comparing java contract states (workers=%d)", workers))
+	jobs := make(chan csJob, batchSize)
+	results := make(chan csResult, batchSize)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			const resetEvery = 4096
+			sdb, err := c.newStateDB(gtron)
+			processed := 0
+			for job := range jobs {
+				if err != nil {
+					results <- csResult{slot: job.slot, kind: accountInvalidGtron, key: printableKey(job.key), detail: err.Error()}
+					continue
+				}
+				if len(job.key) != tcommon.AddressLength {
+					results <- csResult{slot: job.slot, kind: accountInvalidJava, key: printableKey(job.key), detail: fmt.Sprintf("contract address is %d bytes, want 21", len(job.key))}
+					continue
+				}
+				var want contractpb.ContractState
+				if uErr := proto.Unmarshal(job.value, &want); uErr != nil {
+					results <- csResult{slot: job.slot, kind: accountInvalidJava, key: printableKey(job.key), detail: uErr.Error()}
+					continue
+				}
+				if processed >= resetEvery {
+					sdb, err = c.newStateDB(gtron)
+					processed = 0
+					if err != nil {
+						results <- csResult{slot: job.slot, kind: accountInvalidGtron, key: printableKey(job.key), detail: err.Error()}
+						continue
+					}
+				}
+				processed++
+				keyStr := printableKey(job.key)
+				got := sdb.ReadContractState(tcommon.BytesToAddress(job.key))
+				if got == nil {
+					// Java-tron does not delete contract-state rows on SELFDESTRUCT;
+					// skip orphaned rows whose contract no longer exists in Java either.
+					if javaContracts != nil {
+						if hasContract, hErr := javaContracts.Has(job.key); hErr == nil && !hasContract {
+							results <- csResult{slot: job.slot, kind: accountSkipped, key: keyStr}
+							continue
+						}
+					}
+					results <- csResult{slot: job.slot, kind: accountMissingGtron, key: keyStr, detail: "corresponding gtron state row not found"}
+					continue
+				}
+				gotPB := got.Proto()
+				if proto.Equal(&want, gotPB) {
+					results <- csResult{slot: job.slot, kind: accountEqual, key: keyStr}
+				} else {
+					results <- csResult{slot: job.slot, kind: accountDifferent, key: keyStr, want: &want, got: gotPB}
+				}
 			}
-			got := sdb.ReadContractState(tcommon.BytesToAddress(key))
-			if got == nil {
-				return nil, false, nil
+		}()
+	}
+
+	processBatch := func(batch []csJob) {
+		for _, job := range batch {
+			jobs <- job
+		}
+		ordered := make([]csResult, len(batch))
+		for range batch {
+			res := <-results
+			ordered[res.slot] = res
+		}
+		for _, res := range ordered {
+			progress.Add(1)
+			switch res.kind {
+			case accountEqual:
+				r.Compared++
+				r.Equal++
+			case accountDifferent:
+				r.Compared++
+				r.Different++
+				c.addProtoDiff("contract-state", res.key, res.want, res.got)
+			case accountMissingGtron:
+				r.MissingGtron++
+				c.addDiff("contract-state", res.key, "missing_gtron", res.detail)
+			case accountInvalidJava:
+				r.Invalid++
+				c.addDiff("contract-state", res.key, "invalid_java", res.detail)
+			case accountInvalidGtron:
+				r.Invalid++
+				c.addDiff("contract-state", res.key, "invalid_gtron", res.detail)
+			case accountSkipped:
+				r.Skipped++
 			}
-			return got.Proto(), true, nil
-		})
+		}
+	}
+
+	it := java.NewIterator(nil, nil)
+	batch := make([]csJob, 0, batchSize)
+	for it.Next() {
+		batch = append(batch, csJob{slot: len(batch), key: append([]byte(nil), it.Key()...), value: append([]byte(nil), it.Value()...)})
+		if len(batch) == batchSize {
+			processBatch(batch)
+			batch = batch[:0]
+		}
+	}
+	processBatch(batch)
+	iterErr := it.Error()
+	it.Release()
+	close(jobs)
+	wg.Wait()
+	return iterErr
 }
 
-func (c *comparer) compareDelegatedResources(sdb *state.StateDB, java ethdb.KeyValueStore) error {
+func (c *comparer) compareDelegatedResources(gtron ethdb.KeyValueStore, java ethdb.KeyValueStore) error {
+	sdb, err := c.newStateDB(gtron)
+	if err != nil {
+		return err
+	}
+	processed := 0
 	return c.compareProtoStore("DelegatedResource", "state", java,
 		func() proto.Message { return new(corepb.DelegatedResource) },
 		func(key []byte, _ proto.Message) (proto.Message, bool, error) {
+			processed++
+			if processed >= 8192 {
+				sdb, err = c.newStateDB(gtron)
+				if err != nil {
+					return nil, false, err
+				}
+				processed = 0
+			}
 			var fromBytes, toBytes []byte
 			var locked, v2 bool
 			switch len(key) {
@@ -456,20 +609,127 @@ func (c *comparer) compareDelegatedResources(sdb *state.StateDB, java ethdb.KeyV
 		})
 }
 
-func (c *comparer) compareDelegatedResourceIndexes(sdb *state.StateDB, java ethdb.KeyValueStore) error {
-	return c.compareProtoStore("DelegatedResourceAccountIndex", "state", java,
-		func() proto.Message { return new(corepb.DelegatedResourceAccountIndex) },
-		func(key []byte, _ proto.Message) (proto.Message, bool, error) {
-			if len(key) == tcommon.AddressLength {
-				got := sdb.ReadDrAccountIndexLegacy(key)
-				return got, got != nil, nil
+func (c *comparer) compareDelegatedResourceIndexes(gtron ethdb.KeyValueStore, java ethdb.KeyValueStore) error {
+	r := StoreResult{Name: "DelegatedResourceAccountIndex", Scope: "state", Present: java != nil}
+	defer c.trackStore(&r)()
+	if java == nil {
+		return nil
+	}
+	type driJob struct {
+		slot  int
+		key   []byte
+		value []byte
+	}
+	type driResult struct {
+		slot   int
+		key    string
+		kind   accountComparisonKind
+		detail string
+		want   *corepb.DelegatedResourceAccountIndex
+		got    *corepb.DelegatedResourceAccountIndex
+	}
+	workers := c.workerCount()
+	batchSize := workers * 128
+	progress := c.newProgressCounter(&r, fmt.Sprintf("comparing java delegated resource indexes (workers=%d)", workers))
+	jobs := make(chan driJob, batchSize)
+	results := make(chan driResult, batchSize)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			const resetEvery = 8192
+			sdb, err := c.newStateDB(gtron)
+			processed := 0
+			for job := range jobs {
+				keyStr := printableKey(job.key)
+				if err != nil {
+					results <- driResult{slot: job.slot, kind: accountInvalidGtron, key: keyStr, detail: err.Error()}
+					continue
+				}
+				var want corepb.DelegatedResourceAccountIndex
+				if uErr := proto.Unmarshal(job.value, &want); uErr != nil {
+					results <- driResult{slot: job.slot, kind: accountInvalidJava, key: keyStr, detail: uErr.Error()}
+					continue
+				}
+				if processed >= resetEvery {
+					sdb, err = c.newStateDB(gtron)
+					processed = 0
+					if err != nil {
+						results <- driResult{slot: job.slot, kind: accountInvalidGtron, key: keyStr, detail: err.Error()}
+						continue
+					}
+				}
+				processed++
+				var got *corepb.DelegatedResourceAccountIndex
+				if len(job.key) == tcommon.AddressLength {
+					got = sdb.ReadDrAccountIndexLegacy(job.key)
+				} else if len(job.key) == 1+2*tcommon.AddressLength && job.key[0] >= 1 && job.key[0] <= 4 {
+					got = sdb.ReadDrAccountIndexEntry(rawdb.DrAccIdxDirection(job.key[0]), job.key[1:1+tcommon.AddressLength], job.key[1+tcommon.AddressLength:])
+				} else {
+					results <- driResult{slot: job.slot, kind: accountInvalidJava, key: keyStr, detail: "key is not legacy address or direction+anchor+counterparty"}
+					continue
+				}
+				if got == nil {
+					results <- driResult{slot: job.slot, kind: accountMissingGtron, key: keyStr, detail: "corresponding gtron state row not found"}
+					continue
+				}
+				if proto.Equal(&want, got) {
+					results <- driResult{slot: job.slot, kind: accountEqual, key: keyStr}
+				} else {
+					results <- driResult{slot: job.slot, kind: accountDifferent, key: keyStr, want: &want, got: got}
+				}
 			}
-			if len(key) != 1+2*tcommon.AddressLength || key[0] < 1 || key[0] > 4 {
-				return nil, false, fmt.Errorf("key is not legacy address or direction+anchor+counterparty")
+		}()
+	}
+
+	processBatch := func(batch []driJob) {
+		for _, job := range batch {
+			jobs <- job
+		}
+		ordered := make([]driResult, len(batch))
+		for range batch {
+			res := <-results
+			ordered[res.slot] = res
+		}
+		for _, res := range ordered {
+			progress.Add(1)
+			switch res.kind {
+			case accountEqual:
+				r.Compared++
+				r.Equal++
+			case accountDifferent:
+				r.Compared++
+				r.Different++
+				c.addProtoDiff("DelegatedResourceAccountIndex", res.key, res.want, res.got)
+			case accountMissingGtron:
+				r.MissingGtron++
+				c.addDiff("DelegatedResourceAccountIndex", res.key, "missing_gtron", res.detail)
+			case accountInvalidJava:
+				r.Invalid++
+				c.addDiff("DelegatedResourceAccountIndex", res.key, "invalid_java", res.detail)
+			case accountInvalidGtron:
+				r.Invalid++
+				c.addDiff("DelegatedResourceAccountIndex", res.key, "invalid_gtron", res.detail)
 			}
-			got := sdb.ReadDrAccountIndexEntry(rawdb.DrAccIdxDirection(key[0]), key[1:1+tcommon.AddressLength], key[1+tcommon.AddressLength:])
-			return got, got != nil, nil
-		})
+		}
+	}
+
+	it := java.NewIterator(nil, nil)
+	batch := make([]driJob, 0, batchSize)
+	for it.Next() {
+		batch = append(batch, driJob{slot: len(batch), key: append([]byte(nil), it.Key()...), value: append([]byte(nil), it.Value()...)})
+		if len(batch) == batchSize {
+			processBatch(batch)
+			batch = batch[:0]
+		}
+	}
+	processBatch(batch)
+	iterErr := it.Error()
+	it.Release()
+	close(jobs)
+	wg.Wait()
+	return iterErr
 }
 
 func (c *comparer) compareDelegation(gtron ethdb.KeyValueStore, sdb *state.StateDB, java ethdb.KeyValueStore) error {
@@ -592,21 +852,35 @@ func decodeBigEndianInt64(value []byte, present bool) int64 {
 }
 
 func compareDelegationValue(key, java, gtron []byte) (bool, string, error) {
-	if delegationRowCategory(key) != "account-vote" {
+	switch delegationRowCategory(key) {
+	case "vi":
+		// Java BigInteger.toByteArray() prepends a 0x00 sign byte whenever MSB
+		// bit 7 is set (so signed two's-complement decoding stays positive),
+		// whereas Go big.Int.Bytes() emits unsigned big-endian without leading 0x00.
+		if len(java) > 1 && java[0] == 0x00 && java[1]&0x80 != 0 && bytes.Equal(java[1:], gtron) {
+			return true, "", nil
+		}
+		if len(gtron) > 1 && gtron[0] == 0x00 && gtron[1]&0x80 != 0 && bytes.Equal(gtron[1:], java) {
+			return true, "", nil
+		}
+		return false, "", nil
+	case "account-vote":
+		var want corepb.Account
+		if err := proto.Unmarshal(java, &want); err != nil {
+			return false, "", fmt.Errorf("decode java account-vote: %w", err)
+		}
+		var got corepb.Account
+		if err := proto.Unmarshal(gtron, &got); err != nil {
+			return false, "", fmt.Errorf("decode gtron account-vote: %w", err)
+		}
+		javaAcc, gtronAcc := normalizeAccountPairForStoreComparison(&want, &got)
+		if proto.Equal(javaAcc, gtronAcc) {
+			return true, "", nil
+		}
+		return false, cmp.Diff(javaAcc, gtronAcc, protocmp.Transform()), nil
+	default:
 		return false, "", nil
 	}
-	var want corepb.Account
-	if err := proto.Unmarshal(java, &want); err != nil {
-		return false, "", fmt.Errorf("decode java account-vote: %w", err)
-	}
-	var got corepb.Account
-	if err := proto.Unmarshal(gtron, &got); err != nil {
-		return false, "", fmt.Errorf("decode gtron account-vote: %w", err)
-	}
-	if proto.Equal(&want, &got) {
-		return true, "", nil
-	}
-	return false, cmp.Diff(&want, &got, protocmp.Transform()), nil
 }
 
 func delegationRowCategory(key []byte) string {
@@ -709,24 +983,26 @@ func (c *comparer) compareExchanges(sdb *state.StateDB, java ethdb.KeyValueStore
 		})
 }
 
-func (c *comparer) compareMarket(sdb *state.StateDB, java *JavaStores) error {
-	if err := c.compareProtoStore("market_order", "state", java.Store("market_order"),
+func (c *comparer) compareMarketOrder(sdb *state.StateDB, java ethdb.KeyValueStore) error {
+	return c.compareProtoStore("market_order", "state", java,
 		func() proto.Message { return new(corepb.MarketOrder) },
 		func(key []byte, _ proto.Message) (proto.Message, bool, error) {
 			got := sdb.ReadMarketOrder(key)
 			return got, got != nil, nil
-		}); err != nil {
-		return err
-	}
-	if err := c.compareProtoStore("market_account", "state", java.Store("market_account"),
+		})
+}
+
+func (c *comparer) compareMarketAccount(sdb *state.StateDB, java ethdb.KeyValueStore) error {
+	return c.compareProtoStore("market_account", "state", java,
 		func() proto.Message { return new(corepb.MarketAccountOrder) },
 		func(key []byte, _ proto.Message) (proto.Message, bool, error) {
 			got := sdb.ReadMarketAccountOrder(key)
 			return got, got != nil, nil
-		}); err != nil {
-		return err
-	}
-	if err := c.compareByteStore("market_pair_to_price", "state", java.Store("market_pair_to_price"), func(key []byte) ([]byte, bool, error) {
+		})
+}
+
+func (c *comparer) compareMarketPairToPrice(sdb *state.StateDB, java ethdb.KeyValueStore) error {
+	return c.compareByteStore("market_pair_to_price", "state", java, func(key []byte) ([]byte, bool, error) {
 		sell, buy, _, err := decodeJavaMarketKey(key, false)
 		if err != nil {
 			return nil, false, err
@@ -735,10 +1011,11 @@ func (c *comparer) compareMarket(sdb *state.StateDB, java *JavaStores) error {
 		var out [8]byte
 		binary.BigEndian.PutUint64(out[:], uint64(count))
 		return out[:], true, nil
-	}); err != nil {
-		return err
-	}
-	return c.compareProtoStore("market_pair_price_to_order", "state", java.Store("market_pair_price_to_order"),
+	})
+}
+
+func (c *comparer) compareMarketPairPriceToOrder(sdb *state.StateDB, java ethdb.KeyValueStore) error {
+	return c.compareProtoStore("market_pair_price_to_order", "state", java,
 		func() proto.Message { return new(corepb.MarketOrderIdList) },
 		func(key []byte, javaValue proto.Message) (proto.Message, bool, error) {
 			sell, buy, price, err := decodeJavaMarketKey(key, true)
@@ -857,14 +1134,37 @@ func (c *comparer) compareProposals(sdb *state.StateDB, java ethdb.KeyValueStore
 }
 
 func (c *comparer) compareRecentBlocks(gtron ethdb.KeyValueStore, java ethdb.KeyValueStore) error {
-	return c.compareByteStore("recent-block", "state-index", java, func(key []byte) ([]byte, bool, error) {
+	if err := c.compareByteStore("recent-block", "state-index", java, func(key []byte) ([]byte, bool, error) {
 		got := rawdb.ReadTaposRef(gtron, key)
 		return got, len(got) != 0, nil
-	})
+	}); err != nil {
+		return err
+	}
+	if !c.opts.ReverseStores || java == nil || len(c.report.Stores) == 0 {
+		return nil
+	}
+	r := &c.report.Stores[len(c.report.Stores)-1]
+	if r.Name != "recent-block" {
+		return nil
+	}
+	it := gtron.NewIterator([]byte("tps-"), nil)
+	defer it.Release()
+	for it.Next() {
+		refKey := it.Key()[len("tps-"):]
+		has, err := java.Has(refKey)
+		if err != nil {
+			return err
+		}
+		if !has {
+			r.MissingJava++
+			c.addDiff("recent-block", printableKey(refKey), "missing_java", "gtron TAPOS slot has no java recent-block row")
+		}
+	}
+	return it.Error()
 }
 
-func (c *comparer) compareRewardVI(gtron ethdb.KeyValueStore, java ethdb.KeyValueStore) error {
-	return c.compareByteStore("reward-vi", "state-cache", java, func(key []byte) ([]byte, bool, error) {
+func (c *comparer) compareRewardVI(gtron ethdb.KeyValueStore, _ *state.DynamicProperties, java ethdb.KeyValueStore) error {
+	return c.compareByteStoreParallel("reward-vi", "state-cache", java, func(key []byte) ([]byte, bool, error) {
 		if len(key) == 1 && key[0] == 0 {
 			if !rawdb.IsRewardViDone(gtron) {
 				return nil, false, nil
@@ -897,24 +1197,26 @@ func (c *comparer) compareRewardVI(gtron ethdb.KeyValueStore, java ethdb.KeyValu
 	})
 }
 
-const storageRowOwnerPrefixBytes = 16
-
-func storageRowBytesZero(value []byte) bool {
-	for _, b := range value {
-		if b != 0 {
-			return false
-		}
-	}
-	return true
-}
+const (
+	storageRowOwnerPrefixBytes = 16
+	storageRowIndexPrefixOwner = byte(0x00)
+	storageRowIndexPrefixRow   = byte(0x01)
+)
 
 func storageRowOwnerIndexKey(rowKey []byte) []byte {
 	if len(rowKey) < storageRowOwnerPrefixBytes {
 		return nil
 	}
 	key := make([]byte, 1+storageRowOwnerPrefixBytes)
-	key[0] = 0xff
+	key[0] = storageRowIndexPrefixOwner
 	copy(key[1:], rowKey[:storageRowOwnerPrefixBytes])
+	return key
+}
+
+func storageRowDataIndexKey(rowKey []byte) []byte {
+	key := make([]byte, 1+len(rowKey))
+	key[0] = storageRowIndexPrefixRow
+	copy(key[1:], rowKey)
 	return key
 }
 
@@ -944,13 +1246,54 @@ func storageRowOwnerDetail(index ethdb.KeyValueReader, rowKey []byte) string {
 }
 
 func storageRowDetailPrefix(index ethdb.KeyValueReader, rowKey []byte, fallback tcommon.Address) string {
+	prefix := fmt.Sprintf("key_len=%d ", len(rowKey))
 	if detail := storageRowOwnerDetail(index, rowKey); detail != "" {
-		return detail + " "
+		return detail + " " + prefix
 	}
 	if !fallback.IsEmpty() {
-		return fmt.Sprintf("owner=%s ", fallback.Hex())
+		return fmt.Sprintf("owner=%s %s", fallback.Hex(), prefix)
 	}
-	return ""
+	return prefix
+}
+
+func buildJavaStorageRowOwnerMap(contracts ethdb.KeyValueStore, progress *progressCounter) (map[[storageRowOwnerPrefixBytes]byte]string, error) {
+	owners := make(map[[storageRowOwnerPrefixBytes]byte]string)
+	if contracts == nil {
+		return owners, nil
+	}
+	it := contracts.NewIterator(nil, nil)
+	defer it.Release()
+	for it.Next() {
+		if progress != nil {
+			progress.Add(1)
+		}
+		var meta contractpb.SmartContract
+		if err := proto.Unmarshal(it.Value(), &meta); err != nil {
+			continue
+		}
+		addressBytes := it.Key()
+		if len(addressBytes) != tcommon.AddressLength {
+			addressBytes = meta.GetContractAddress()
+		}
+		if len(addressBytes) != tcommon.AddressLength {
+			continue
+		}
+		// Match core/state/storage_key.go: Java treats ANY non-empty trx_hash as salt.
+		seed := append([]byte(nil), addressBytes...)
+		trxHash := meta.GetTrxHash()
+		if len(trxHash) != 0 {
+			seed = append(seed, trxHash...)
+		}
+		addressHash := tcommon.Keccak256(seed)
+		var pfx [storageRowOwnerPrefixBytes]byte
+		copy(pfx[:], addressHash[:storageRowOwnerPrefixBytes])
+		detail := fmt.Sprintf("owner=%x version=%d", addressBytes, meta.GetVersion())
+		if len(trxHash) != 0 {
+			detail += fmt.Sprintf(" trx_hash=%x", trxHash)
+		}
+		owners[pfx] = detail
+	}
+	return owners, it.Error()
 }
 
 func indexJavaStorageRowOwners(index ethdb.KeyValueStore, contracts ethdb.KeyValueStore, progress *progressCounter) error {
@@ -975,13 +1318,14 @@ func indexJavaStorageRowOwners(index ethdb.KeyValueStore, contracts ethdb.KeyVal
 			continue
 		}
 		seed := append([]byte(nil), addressBytes...)
-		if trxHash := meta.GetTrxHash(); !storageRowBytesZero(trxHash) {
+		trxHash := meta.GetTrxHash()
+		if len(trxHash) != 0 {
 			seed = append(seed, trxHash...)
 		}
 		addressHash := tcommon.Keccak256(seed)
 		ownerKey := storageRowOwnerIndexKey(addressHash[:])
 		detail := fmt.Sprintf("owner=%x version=%d", addressBytes, meta.GetVersion())
-		if trxHash := meta.GetTrxHash(); !storageRowBytesZero(trxHash) {
+		if len(trxHash) != 0 {
 			detail += fmt.Sprintf(" trx_hash=%x", trxHash)
 		}
 		if err := batch.Put(ownerKey, []byte(detail)); err != nil {
@@ -1004,17 +1348,278 @@ func indexJavaStorageRowOwners(index ethdb.KeyValueStore, contracts ethdb.KeyVal
 }
 
 func (c *comparer) compareStorageRows(gtron ethdb.KeyValueStore, java ethdb.KeyValueStore, contracts ethdb.KeyValueStore) error {
+	if strings.EqualFold(c.opts.StorageMode, "full-index") {
+		return c.compareStorageRowsFullIndex(gtron, java, contracts)
+	}
+	return c.compareStorageRowsBucketed(gtron, java, contracts)
+}
+
+// compareStorageRowsBucketed performs zero-temp-disk bidirectional verification
+// of both 32-byte legacy and 48-byte optimized (proposal 99/102 & TIP-2935)
+// contract storage rows via a 4,096-bucket order-independent 256-bit set hash.
+// Only buckets whose digest or row count differ are drilled down to emit exact
+// key/owner/value diffs.
+func (c *comparer) compareStorageRowsBucketed(gtron ethdb.KeyValueStore, java ethdb.KeyValueStore, contracts ethdb.KeyValueStore) error {
 	r := StoreResult{Name: "storage-row", Scope: "state", Present: java != nil}
 	defer c.trackStore(&r)()
 	if java == nil {
 		return nil
 	}
-	tmpRoot, err := os.MkdirTemp("", "gtron-db-compare-storage-")
+
+	// Build live contract owner prefix map up front so dead SELFDESTRUCT /
+	// prior-deployment orphan storage rows left behind by java-tron (which never
+	// deletes storage-row on SELFDESTRUCT) are symmetrically excluded and counted
+	// in r.Skipped instead of triggering false-positive bucket mismatches.
+	owners, err := buildJavaStorageRowOwnerMap(contracts, c.newProgressCounter(&r, "indexing java contract owners"))
+	if err != nil {
+		return fmt.Errorf("build contract owner map: %w", err)
+	}
+	filterOrphans := len(owners) > 0
+	isLiveJavaStorageKey := func(key []byte) bool {
+		if !filterOrphans || len(key) < storageRowOwnerPrefixBytes {
+			return true
+		}
+		var pfx [storageRowOwnerPrefixBytes]byte
+		copy(pfx[:], key[:storageRowOwnerPrefixBytes])
+		_, ok := owners[pfx]
+		return ok
+	}
+
+	gtronHash := newBucketSetHash("storage-row-v1")
+	javaHash := newBucketSetHash("storage-row-v1")
+
+	var (
+		gtronErr, javaErr  error
+		javaOrphanSkipped  uint64
+		gtronOrphanSkipped uint64
+		wg                 sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		var lastOwner tcommon.Address
+		var lastGeneration uint64
+		var lastAccountOK bool
+		haveOwner := false
+		gtronErr = state.IterateKVLatestDomainRows(gtron, kvdomains.ContractStorage, func(row rawdb.StateKVLatestRow) (bool, error) {
+			if !haveOwner || row.Owner != lastOwner {
+				lastOwner, haveOwner = row.Owner, true
+				generation, ok, err := state.ReadKVGenerationLatest(gtron, row.Owner)
+				if err != nil {
+					return false, err
+				}
+				if ok {
+					lastGeneration = generation
+				} else {
+					lastGeneration = 0
+				}
+				_, accOK, err := rawdb.ReadStateAccountLatest(gtron, row.Owner)
+				if err != nil {
+					return false, err
+				}
+				lastAccountOK = accOK
+			}
+			if row.Generation != lastGeneration {
+				return true, nil
+			}
+			if !lastAccountOK && !isLiveJavaStorageKey(row.Key) {
+				gtronOrphanSkipped++
+				return true, nil
+			}
+			gtronHash.addKV(row.Key, row.Value)
+			return true, nil
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		progress := c.newProgressCounter(&r, "hashing storage-row buckets (4096-way, zero-disk)")
+		it := java.NewIterator(nil, nil)
+		defer it.Release()
+		for it.Next() {
+			progress.Add(1)
+			k := it.Key()
+			if !isLiveJavaStorageKey(k) {
+				javaOrphanSkipped++
+				continue
+			}
+			javaHash.addKV(k, it.Value())
+		}
+		javaErr = it.Error()
+	}()
+	wg.Wait()
+	if gtronErr != nil {
+		return fmt.Errorf("hash gtron storage-row buckets: %w", gtronErr)
+	}
+	if javaErr != nil {
+		return fmt.Errorf("hash java storage-row buckets: %w", javaErr)
+	}
+	r.Skipped = javaOrphanSkipped
+
+	mismatchedBuckets := javaHash.diffBuckets(gtronHash)
+	c.emitProgress(ProgressEvent{
+		Phase: "info", Store: "storage-row",
+		Detail: fmt.Sprintf("storage-row bucket hash complete java_rows=%d gtron_rows=%d java_orphans_skipped=%d gtron_orphans_skipped=%d mismatched_buckets=%d/%d",
+			javaHash.totalCount(), gtronHash.totalCount(), javaOrphanSkipped, gtronOrphanSkipped, len(mismatchedBuckets), numHashBuckets),
+	})
+
+	if len(mismatchedBuckets) == 0 {
+		total := javaHash.totalCount()
+		r.Compared = total
+		r.Equal = total
+		return nil
+	}
+
+	// Account for all buckets that already matched identically.
+	mismatchedSet := make([]bool, numHashBuckets)
+	for _, b := range mismatchedBuckets {
+		mismatchedSet[b] = true
+	}
+	for b := range numHashBuckets {
+		if !mismatchedSet[b] {
+			cnt := javaHash.buckets[b].count
+			r.Compared += cnt
+			r.Equal += cnt
+		}
+	}
+
+	ownerDetailForKey := func(key []byte, fallback tcommon.Address) string {
+		prefix := fmt.Sprintf("key_len=%d ", len(key))
+		if len(key) >= storageRowOwnerPrefixBytes {
+			var pfx [storageRowOwnerPrefixBytes]byte
+			copy(pfx[:], key[:storageRowOwnerPrefixBytes])
+			if d, ok := owners[pfx]; ok {
+				return d + " " + prefix
+			}
+		}
+		if !fallback.IsEmpty() {
+			return fmt.Sprintf("owner=%s %s", fallback.Hex(), prefix)
+		}
+		return prefix
+	}
+
+	// Drill down ONLY into mismatched buckets in bounded chunks so memory stays
+	// small even if many buckets differ.
+	const bucketsPerChunk = 128
+	for start := 0; start < len(mismatchedBuckets); start += bucketsPerChunk {
+		end := start + bucketsPerChunk
+		if end > len(mismatchedBuckets) {
+			end = len(mismatchedBuckets)
+		}
+		chunkSet := make([]bool, numHashBuckets)
+		for _, b := range mismatchedBuckets[start:end] {
+			chunkSet[b] = true
+		}
+
+		type gtronRow struct {
+			owner tcommon.Address
+			value []byte
+		}
+		gtronRows := make(map[string]gtronRow)
+		var lastOwner tcommon.Address
+		var lastGeneration uint64
+		var lastAccountOK bool
+		haveOwner := false
+		drillStage := fmt.Sprintf("drilling down mismatched storage-row buckets %d..%d/%d", start+1, end, len(mismatchedBuckets))
+		gtronDrillProgress := c.newProgressCounter(&r, drillStage+" (gtron)")
+		if err := state.IterateKVLatestDomainRows(gtron, kvdomains.ContractStorage, func(row rawdb.StateKVLatestRow) (bool, error) {
+			if !haveOwner || row.Owner != lastOwner {
+				lastOwner, haveOwner = row.Owner, true
+				generation, ok, err := state.ReadKVGenerationLatest(gtron, row.Owner)
+				if err != nil {
+					return false, err
+				}
+				if ok {
+					lastGeneration = generation
+				} else {
+					lastGeneration = 0
+				}
+				_, accOK, err := rawdb.ReadStateAccountLatest(gtron, row.Owner)
+				if err != nil {
+					return false, err
+				}
+				lastAccountOK = accOK
+			}
+			if row.Generation != lastGeneration {
+				return true, nil
+			}
+			if !lastAccountOK && !isLiveJavaStorageKey(row.Key) {
+				return true, nil
+			}
+			if !chunkSet[bucketIndexForKey(row.Key)] {
+				return true, nil
+			}
+			gtronDrillProgress.Add(1)
+			gtronRows[string(row.Key)] = gtronRow{owner: row.Owner, value: append([]byte(nil), row.Value...)}
+			return true, nil
+		}); err != nil {
+			return fmt.Errorf("drill down gtron storage-row: %w", err)
+		}
+
+		javaDrillProgress := c.newProgressCounter(&r, drillStage+" (java)")
+		it := java.NewIterator(nil, nil)
+		for it.Next() {
+			k := it.Key()
+			if !isLiveJavaStorageKey(k) {
+				continue
+			}
+			if !chunkSet[bucketIndexForKey(k)] {
+				continue
+			}
+			javaDrillProgress.Add(1)
+			kStr := string(k)
+			gRow, ok := gtronRows[kStr]
+			if !ok {
+				r.MissingGtron++
+				if !c.differenceLimitReached("storage-row", "missing_gtron") {
+					detail := ownerDetailForKey(k, tcommon.Address{}) +
+						fmt.Sprintf("java(%s) gtron(missing); row key not found in current ContractStorage generation", byteSideDetail(it.Value()))
+					c.addDiff("storage-row", printableKey(k), "missing_gtron", detail)
+				}
+				continue
+			}
+			delete(gtronRows, kStr)
+			r.Compared++
+			if bytes.Equal(it.Value(), gRow.value) {
+				r.Equal++
+			} else {
+				r.Different++
+				if !c.differenceLimitReached("storage-row", "different") {
+					detail := ownerDetailForKey(k, gRow.owner) + byteDiffDetail(it.Value(), gRow.value)
+					c.addDiff("storage-row", printableKey(k), "different", detail)
+				}
+			}
+		}
+		iterErr := it.Error()
+		it.Release()
+		if iterErr != nil {
+			return fmt.Errorf("drill down java storage-row: %w", iterErr)
+		}
+
+		for kStr, gRow := range gtronRows {
+			k := []byte(kStr)
+			r.MissingJava++
+			if !c.differenceLimitReached("storage-row", "missing_java") {
+				detail := ownerDetailForKey(k, gRow.owner) +
+					fmt.Sprintf("java(missing) gtron(%s); current ContractStorage row has no java storage-row entry", byteSideDetail(gRow.value))
+				c.addDiff("storage-row", printableKey(k), "missing_java", detail)
+			}
+		}
+	}
+	return nil
+}
+
+func (c *comparer) compareStorageRowsFullIndex(gtron ethdb.KeyValueStore, java ethdb.KeyValueStore, contracts ethdb.KeyValueStore) error {
+	r := StoreResult{Name: "storage-row", Scope: "state", Present: java != nil}
+	defer c.trackStore(&r)()
+	if java == nil {
+		return nil
+	}
+	tmpRoot, err := os.MkdirTemp(c.opts.TmpDir, "gtron-db-compare-storage-")
 	if err != nil {
 		return fmt.Errorf("create storage-row comparison index: %w", err)
 	}
 	defer os.RemoveAll(tmpRoot)
-	index, err := rawdb.NewPebbleDB(filepath.Join(tmpRoot, "rows"), 64, 64)
+	index, err := rawdb.NewPebbleDB(filepath.Join(tmpRoot, "rows"), 128, 128)
 	if err != nil {
 		return fmt.Errorf("open storage-row comparison index: %w", err)
 	}
@@ -1046,7 +1651,7 @@ func (c *comparer) compareStorageRows(gtron ethdb.KeyValueStore, java ethdb.KeyV
 		if row.Generation != lastGeneration {
 			return true, nil
 		}
-		if err := batch.Put(row.Key, storageRowIndexedValue(row.Owner, row.Value)); err != nil {
+		if err := batch.Put(storageRowDataIndexKey(row.Key), storageRowIndexedValue(row.Owner, row.Value)); err != nil {
 			return false, err
 		}
 		if batch.ValueSize() >= 16<<20 {
@@ -1071,7 +1676,8 @@ func (c *comparer) compareStorageRows(gtron ethdb.KeyValueStore, java ethdb.KeyV
 	for it.Next() {
 		javaProgress.Add(1)
 		key := append([]byte(nil), it.Key()...)
-		indexed, getErr := index.Get(key)
+		dataKey := storageRowDataIndexKey(key)
+		indexed, getErr := index.Get(dataKey)
 		if getErr != nil {
 			r.MissingGtron++
 			detail := storageRowDetailPrefix(index, key, tcommon.Address{}) +
@@ -1094,7 +1700,7 @@ func (c *comparer) compareStorageRows(gtron ethdb.KeyValueStore, java ethdb.KeyV
 				c.addDiff("storage-row", printableKey(key), "different", detail)
 			}
 		}
-		if err := deletes.Delete(key); err != nil {
+		if err := deletes.Delete(dataKey); err != nil {
 			it.Release()
 			return err
 		}
@@ -1118,37 +1724,67 @@ func (c *comparer) compareStorageRows(gtron ethdb.KeyValueStore, java ethdb.KeyV
 	}
 	deletes.Close()
 	reverseProgress := c.newProgressCounter(&r, "checking gtron-only storage rows")
-	remaining := index.NewIterator(nil, nil)
+	remaining := index.NewIterator([]byte{storageRowIndexPrefixRow}, nil)
 	defer remaining.Release()
 	for remaining.Next() {
-		if len(remaining.Key()) != len(tcommon.Hash{}) {
-			continue
-		}
+		rowKey := remaining.Key()[1:]
 		reverseProgress.Add(1)
 		owner, value, err := splitStorageRowIndexedValue(remaining.Value())
 		if err != nil {
 			return err
 		}
 		r.MissingJava++
-		detail := storageRowDetailPrefix(index, remaining.Key(), owner) +
+		detail := storageRowDetailPrefix(index, rowKey, owner) +
 			fmt.Sprintf("java(missing) gtron(%s); current ContractStorage row has no java storage-row entry", byteSideDetail(value))
-		c.addDiff("storage-row", printableKey(remaining.Key()), "missing_java", detail)
+		c.addDiff("storage-row", printableKey(rowKey), "missing_java", detail)
 	}
 	return remaining.Error()
 }
 
-func (c *comparer) compareTreeBlockIndex(sdb *state.StateDB, java ethdb.KeyValueStore) error {
+func (c *comparer) compareTreeBlockIndex(sdb *state.StateDB, dp *state.DynamicProperties, java ethdb.KeyValueStore) error {
+	type shieldedRootRun struct {
+		height uint64
+		root   []byte
+	}
+	var runs []shieldedRootRun
+	if java != nil {
+		if err := sdb.IterateAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemShielded, rawdb.ShieldedRootChangePrefix(),
+			func(key, value []byte) (bool, error) {
+				height, err := rawdb.DecodeShieldedRootChangeStateKey(key)
+				if err != nil {
+					return false, err
+				}
+				runs = append(runs, shieldedRootRun{height: height, root: append([]byte(nil), value...)})
+				return true, nil
+			}); err != nil {
+			return fmt.Errorf("preload shielded root runs: %w", err)
+		}
+		sort.Slice(runs, func(i, j int) bool { return runs[i].height < runs[j].height })
+	}
+	cutHeight := c.opts.Height
+	if cutHeight == 0 && dp != nil && dp.LatestBlockHeaderNumber() > 0 {
+		cutHeight = uint64(dp.LatestBlockHeaderNumber())
+	}
 	return c.compareByteStore("tree-block-index", "state-index", java, func(key []byte) ([]byte, bool, error) {
 		if len(key) != 8 {
 			return nil, false, fmt.Errorf("block number key is %d bytes, want 8", len(key))
 		}
-		got := sdb.ReadMerkleTreeRootByBlock(int64(binary.BigEndian.Uint64(key)))
+		blockNum := binary.BigEndian.Uint64(key)
+		if blockNum == 0 || (cutHeight > 0 && blockNum > cutHeight) || len(runs) == 0 {
+			return nil, false, nil
+		}
+		// Find the last run with runs[idx].height <= blockNum.
+		idx := sort.Search(len(runs), func(i int) bool { return runs[i].height > blockNum }) - 1
+		if idx < 0 {
+			return nil, false, nil
+		}
+		got := runs[idx].root
 		return got, len(got) != 0, nil
 	})
 }
 
 func (c *comparer) compareVotes(sdb *state.StateDB, java ethdb.KeyValueStore) error {
-	return c.compareProtoStore("votes", "state", java,
+	if err := c.compareProtoStore("votes", "state", java,
 		func() proto.Message { return new(corepb.Votes) },
 		func(key []byte, _ proto.Message) (proto.Message, bool, error) {
 			if len(key) != tcommon.AddressLength {
@@ -1156,7 +1792,30 @@ func (c *comparer) compareVotes(sdb *state.StateDB, java ethdb.KeyValueStore) er
 			}
 			got := sdb.ReadVotes(tcommon.BytesToAddress(key))
 			return got, got != nil, nil
-		})
+		}); err != nil {
+		return err
+	}
+	if !c.opts.ReverseStores || java == nil || len(c.report.Stores) == 0 {
+		return nil
+	}
+	r := &c.report.Stores[len(c.report.Stores)-1]
+	if r.Name != "votes" {
+		return nil
+	}
+	for _, voter := range sdb.ReadVotesIndex() {
+		if sdb.ReadVotes(voter) == nil {
+			continue
+		}
+		has, err := java.Has(voter.Bytes())
+		if err != nil {
+			return err
+		}
+		if !has {
+			r.MissingJava++
+			c.addDiff("votes", hex.EncodeToString(voter.Bytes()), "missing_java", "gtron pending votes row has no java votes row")
+		}
+	}
+	return nil
 }
 
 func (c *comparer) compareWitnessSchedule(gtron ethdb.KeyValueStore, sdb *state.StateDB, java ethdb.KeyValueStore) error {
@@ -1167,6 +1826,8 @@ func (c *comparer) compareWitnessSchedule(gtron ethdb.KeyValueStore, sdb *state.
 			addresses = sdb.ReadActiveWitnesses()
 		case "current_shuffled_witnesses":
 			addresses = rawdb.ReadShuffledWitnesses(gtron)
+		case "previous_shuffled_witnesses":
+			addresses = rawdb.ReadPreviousShuffledWitnesses(gtron)
 		default:
 			return nil, false, fmt.Errorf("unknown witness schedule key %q", key)
 		}

@@ -45,6 +45,7 @@ var javaStoreSpecs = []javaStoreSpec{
 	{Name: "reward-vi", Scope: "state-cache", State: true, Compare: true},
 	{Name: "storage-row", Scope: "state", State: true, Compare: true},
 	{Name: "tree-block-index", Scope: "state-index", State: true, Compare: true},
+	{Name: "utxo", Scope: "state-legacy", State: true, Compare: true},
 	{Name: "votes", Scope: "state", State: true, Compare: true},
 	{Name: "witness", Scope: "state", Required: true, State: true, Compare: true},
 	{Name: "witness_schedule", Scope: "state", State: true, Compare: true},

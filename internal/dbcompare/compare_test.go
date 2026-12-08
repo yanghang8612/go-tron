@@ -404,13 +404,8 @@ func TestCompareAccountsDetectsValueAndReverseSetDifferences(t *testing.T) {
 	writeJavaProto(t, java, matching.Address, matching)
 	writeJavaProto(t, java, differentJava.Address, differentJava)
 
-	disk := state.NewDatabase(rawdb.WrapKeyValueStore(gtron))
-	sdb, err := state.New([32]byte{}, disk)
-	if err != nil {
-		t.Fatal(err)
-	}
 	c := &comparer{opts: Options{MaxDifferences: 10, ReverseAccounts: true}, report: new(Report)}
-	if err := c.compareAccounts(gtron, sdb, java); err != nil {
+	if err := c.compareAccounts(gtron, java); err != nil {
 		t.Fatal(err)
 	}
 	got := c.report.Stores[0]
@@ -566,9 +561,9 @@ func TestJavaHeadAcceptsJavaMixedCasePropertyKey(t *testing.T) {
 	if err := db.Put([]byte("latest_block_header_number"), value[:]); err != nil {
 		t.Fatal(err)
 	}
-	got, err := javaHead(db)
+	got, err := ReadJavaHead(db)
 	if err != nil || got != 123 {
-		t.Fatalf("javaHead = %d, %v", got, err)
+		t.Fatalf("ReadJavaHead = %d, %v", got, err)
 	}
 }
 
@@ -581,7 +576,7 @@ func TestEverySupportedStateStoreHasAnAdapter(t *testing.T) {
 	}
 	c := &comparer{opts: Options{MaxDifferences: 10}, report: new(Report)}
 	java := &JavaStores{stores: make(map[string]ethdb.KeyValueStore)}
-	if err := c.compareAdditionalStateStores(gtron, sdb, java); err != nil {
+	if err := c.compareAdditionalStateStores(gtron, sdb, state.NewDynamicProperties(), java); err != nil {
 		t.Fatal(err)
 	}
 	// The original core adapters run directly from Compare.
