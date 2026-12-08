@@ -333,6 +333,7 @@ func (a *VMActuator) executeCreate(ctx *Context) (*Result, error) {
 	cfg.StorageAliasCheck = ctx.PassVersion(forks.Version4822(ctx.isNile()) + 1)
 	cfg.ShareLegacyStorage = !energyLimitHardForkActive(ctx)
 	cfg.Tracer = ctx.Tracer
+	cfg.PrecompileHook = ctx.PrecompileHook
 	tokenID := int64(0)
 	tokenValue := int64(0)
 	if cfg.TransferTrc10 {
@@ -450,6 +451,7 @@ func (a *VMActuator) executeTrigger(ctx *Context) (*Result, error) {
 	cfg.StorageAliasCheck = ctx.PassVersion(forks.Version4822(ctx.isNile()) + 1)
 	cfg.ShareLegacyStorage = !energyLimitHardForkActive(ctx)
 	cfg.Tracer = ctx.Tracer
+	cfg.PrecompileHook = ctx.PrecompileHook
 	tokenID := int64(0)
 	tokenValue := int64(0)
 	if cfg.TransferTrc10 {

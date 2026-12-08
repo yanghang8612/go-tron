@@ -84,6 +84,12 @@ type TVMConfig struct {
 	// GTRON_TVM_TRACE diagnostic path install one — so production execution
 	// pays a single nil check per opcode.
 	Tracer Tracer
+
+	// PrecompileHook, when non-nil, is invoked after each precompiled contract
+	// execution (including inside reverted subframes/transactions). Unlike
+	// Tracer, it leaves the interpreter on its untraced fast loop with zero
+	// per-opcode overhead.
+	PrecompileHook func(PrecompileCallEvent)
 }
 
 // NewTVMConfig builds a TVMConfig from the current DynamicProperties and block number.

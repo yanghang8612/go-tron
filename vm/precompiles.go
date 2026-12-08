@@ -22,15 +22,48 @@ type precompiledContractWithStatus interface {
 	RunWithStatus(tvm *TVM, caller tcommon.Address, input []byte, energy uint64) ([]byte, uint64, bool, error)
 }
 
-func runPrecompile(tvm *TVM, p PrecompiledContract, caller tcommon.Address, input []byte, energy uint64) ([]byte, uint64, bool, error) {
+// PrecompileCallEvent describes a single invocation of a precompiled contract.
+// It is delivered to TVMConfig.PrecompileHook when installed by offline
+// scanners or diagnostics; leaving PrecompileHook nil adds zero per-opcode
+// overhead in the interpreter loop.
+type PrecompileCallEvent struct {
+	Op          OpCode
+	Caller      tcommon.Address
+	Target      tcommon.Address
+	InputLen    int
+	EnergyLimit uint64
+	EnergyUsed  uint64
+	Success     bool
+	Err         error
+}
+
+func runPrecompile(tvm *TVM, op OpCode, p PrecompiledContract, caller, target tcommon.Address, input []byte, energy uint64) ([]byte, uint64, bool, error) {
+	var (
+		ret     []byte
+		used    uint64
+		success bool
+		err     error
+	)
 	if ps, ok := p.(precompiledContractWithStatus); ok {
-		ret, used, success, err := ps.RunWithStatus(tvm, caller, input, energy)
-		tvm.addRawEnergyUsage(used)
-		return ret, used, success, err
+		ret, used, success, err = ps.RunWithStatus(tvm, caller, input, energy)
+	} else {
+		ret, used, err = p.Run(tvm, caller, input, energy)
+		success = err == nil
 	}
-	ret, used, err := p.Run(tvm, caller, input, energy)
 	tvm.addRawEnergyUsage(used)
-	return ret, used, err == nil, err
+	if hook := tvm.cfg.PrecompileHook; hook != nil {
+		hook(PrecompileCallEvent{
+			Op:          op,
+			Caller:      caller,
+			Target:      target,
+			InputLen:    len(input),
+			EnergyLimit: energy,
+			EnergyUsed:  used,
+			Success:     success,
+			Err:         err,
+		})
+	}
+	return ret, used, success, err
 }
 
 // addrFromUint constructs a TRON precompile address from a uint64 discriminant.
@@ -54,6 +87,17 @@ func addrFromUint(n uint64) tcommon.Address {
 // java-tron's precompile registry. Most CALL targets are ordinary contracts;
 // rejecting those with two fixed-width loads avoids hashing a 21-byte address
 // for every entry in the address switch below.
+// PrecompileAddress constructs a canonical TRON precompile address (0x41 00..n).
+func PrecompileAddress(n uint64) tcommon.Address {
+	return addrFromUint(n)
+}
+
+// PrecompileDiscriminant extracts the canonical address(n) discriminant when
+// addr has the 0x41 00..00 <uint64> precompile layout.
+func PrecompileDiscriminant(addr tcommon.Address) (uint64, bool) {
+	return precompileDiscriminant(addr)
+}
+
 func precompileDiscriminant(addr tcommon.Address) (uint64, bool) {
 	if addr[0] != 0x41 || binary.BigEndian.Uint64(addr[1:9]) != 0 || binary.BigEndian.Uint32(addr[9:13]) != 0 {
 		return 0, false

@@ -1160,7 +1160,7 @@ func (tvm *TVM) Call(caller, addr tcommon.Address, input []byte, energy uint64, 
 
 	// Check for precompiled contract
 	if p := getPrecompile(addr, tvm.cfg, tvm.GenesisHash); p != nil {
-		ret, energyUsed, success, err := runPrecompile(tvm, p, caller, input, energy)
+		ret, energyUsed, success, err := runPrecompile(tvm, CALL, p, caller, addr, input, energy)
 		if err != nil {
 			tvm.RevertLogs(logSnap)
 			tvm.StateDB.RevertToSnapshot(snap)
@@ -1355,7 +1355,7 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 
 	// Check for precompiled contract
 	if p := getPrecompile(addr, tvm.cfg, tvm.GenesisHash); p != nil {
-		ret, energyUsed, success, err := runPrecompile(tvm, p, caller, input, energy)
+		ret, energyUsed, success, err := runPrecompile(tvm, CALLTOKEN, p, caller, addr, input, energy)
 		if err != nil {
 			tvm.RevertLogs(logSnap)
 			tvm.StateDB.RevertToSnapshot(snap)
@@ -1466,7 +1466,7 @@ func (tvm *TVM) StaticCall(caller, addr tcommon.Address, input []byte, energy ui
 	}()
 
 	if p := getPrecompile(addr, tvm.cfg, tvm.GenesisHash); p != nil {
-		ret, energyUsed, success, err := runPrecompile(tvm, p, caller, input, energy)
+		ret, energyUsed, success, err := runPrecompile(tvm, STATICCALL, p, caller, addr, input, energy)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -1535,6 +1535,16 @@ func (tvm *TVM) StaticCall(caller, addr tcommon.Address, input []byte, energy ui
 // DELEGATECALL uses the parent caller plus the current contract context,
 // while CALLCODE uses the current contract for both.
 func (tvm *TVM) DelegateCall(caller, context, addr tcommon.Address, input []byte, energy uint64, value int64, internalValue int64) (data []byte, leftover uint64, outErr error) {
+	return tvm.delegateCall(DELEGATECALL, caller, context, addr, input, energy, value, internalValue)
+}
+
+// CallCode executes code at addr in caller's storage/address context (CALLCODE
+// opcode semantics), forwarding CALLCODE as the observed precompile opcode.
+func (tvm *TVM) CallCode(caller, context, addr tcommon.Address, input []byte, energy uint64, value int64, internalValue int64) (data []byte, leftover uint64, outErr error) {
+	return tvm.delegateCall(CALLCODE, caller, context, addr, input, energy, value, internalValue)
+}
+
+func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, input []byte, energy uint64, value int64, internalValue int64) (data []byte, leftover uint64, outErr error) {
 	if tracer := tvm.cfg.Tracer; tracer != nil {
 		tvm.captureFrameStart(tracer, DELEGATECALL, caller, addr, false, input, energy, value)
 		defer func() { tvm.captureFrameEnd(tracer, data, energy-leftover, outErr) }()
@@ -1562,7 +1572,7 @@ func (tvm *TVM) DelegateCall(caller, context, addr tcommon.Address, input []byte
 	logSnap := tvm.LogSnapshot()
 
 	if p := getPrecompile(addr, tvm.cfg, tvm.GenesisHash); p != nil {
-		ret, energyUsed, success, err := runPrecompile(tvm, p, caller, input, energy)
+		ret, energyUsed, success, err := runPrecompile(tvm, op, p, caller, addr, input, energy)
 		if err != nil {
 			tvm.RevertLogs(logSnap)
 			tvm.StateDB.RevertToSnapshot(snap)

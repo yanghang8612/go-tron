@@ -103,6 +103,9 @@ type Context struct {
 	// debug_traceTransaction replay captures the opcode/call stream. Nil on every
 	// production path (block-apply, producer, pool) — zero overhead.
 	Tracer vm.Tracer
+	// PrecompileHook, when non-nil, is forwarded to TVMConfig.PrecompileHook for
+	// offline precompile scanning without enabling per-opcode tracing.
+	PrecompileHook func(vm.PrecompileCallEvent)
 }
 
 // PassVersion reports whether SR software-fork `version` has activated as of

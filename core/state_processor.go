@@ -350,6 +350,7 @@ type applyTransactionScratch struct {
 	context                  actuator.Context
 	result                   actuator.Result
 	dynamicPropertiesChanged bool
+	precompileHook           func(vm.PrecompileCallEvent)
 }
 
 func applyTransaction(statedb *state.StateDB, dynProps *state.DynamicProperties, tx *types.Transaction, prevBlockTime int64, hasHeadSlot bool, headSlot, blockTime int64, blockNum uint64, db actuator.BufferedKVStore, activeWitnesses []tcommon.Address, energyLimitForkBlockNum int64, genesisHash tcommon.Hash, coinbase tcommon.Address, validate, validateEnvelope bool, trustTransactionRet bool, forkPassCache *forks.VersionPassCache, tracer vm.Tracer) (result *actuator.Result, err error) {
@@ -488,6 +489,9 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 		InternalTransactionArena:   internalTxArena,
 		ExecutionLogArena:          executionLogArena,
 		Tracer:                     tracer,
+	}
+	if scratch != nil {
+		ctx.PrecompileHook = scratch.precompileHook
 	}
 
 	if validateEnvelope {
@@ -989,6 +993,20 @@ func processBlockTracedEach(statedb *state.StateDB, dynProps *state.DynamicPrope
 	return txInfos, err
 }
 
+// ProcessBlockWithPrecompileHook re-executes block against the supplied parent
+// post-state without committing or verifying transaction envelopes, invoking
+// hook for every precompiled contract call (including inside reverted subframes
+// or reverted transactions). It skips TransactionInfo collection and post-block
+// reward/adaptive-energy settlement while keeping the TVM interpreter on its
+// fast untraced loop.
+func ProcessBlockWithPrecompileHook(statedb *state.StateDB, dynProps *state.DynamicProperties, block *types.Block, db actuator.BufferedKVStore, activeWitnesses []tcommon.Address, genesisTimestamp int64, energyLimitForkBlockNum int64, forkPassCache *forks.VersionPassCache, hook func(txIndex int, tx *types.Transaction, ev vm.PrecompileCallEvent), genesisHashOpt ...tcommon.Hash) error {
+	_, _, err := processBlockWithOptions(statedb, dynProps, block, db, activeWitnesses, genesisTimestamp, energyLimitForkBlockNum, false, optionalGenesisHash(genesisHashOpt), nil, nil, nil, forkPassCache, nil, false, -1, nil, processBlockOptions{
+		precompileHook:       hook,
+		skipPostTransactions: true,
+	})
+	return err
+}
+
 func optionalGenesisHash(values []tcommon.Hash) tcommon.Hash {
 	if len(values) == 0 {
 		return tcommon.Hash{}
@@ -1018,7 +1036,9 @@ type processBlockOptions struct {
 	// txExists reports whether txHash was already committed in an earlier
 	// canonical block (java-tron Manager.validateDup). Consulted only when
 	// validateEnvelope is true.
-	txExists func(tcommon.Hash) bool
+	txExists             func(tcommon.Hash) bool
+	precompileHook       func(txIndex int, tx *types.Transaction, ev vm.PrecompileCallEvent)
+	skipPostTransactions bool
 }
 
 // errSpeculativePublicationAudit marks a publication attempt that cannot
@@ -1921,6 +1941,15 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 				}
 			}
 		}
+		if options.precompileHook != nil {
+			txIdx := i
+			txRef := tx
+			txScratch.precompileHook = func(ev vm.PrecompileCallEvent) {
+				options.precompileHook(txIdx, txRef, ev)
+			}
+		} else {
+			txScratch.precompileHook = nil
+		}
 		result, err := applyTransactionWithScratch(statedb, dynProps, tx, prevBlockTime, true, prevBlockHeadSlot, block.Timestamp(), block.Number(), transactionDB, activeWitnesses, energyLimitForkBlockNum, genesisHash, block.WitnessAddress(), true, validateEnvelope, true, forkPassCache, txTracer, &txScratch, internalTxArena, executionLogArena)
 		if observeStorage {
 			observedSlots := statedb.FinishStorageReadObservation()
@@ -2012,6 +2041,10 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		if options.timing != nil {
 			options.timing.AccountStateRoot = time.Since(phaseStart)
 		}
+	}
+
+	if options.skipPostTransactions {
+		return txInfos, javaAccountStateRoot, nil
 	}
 
 	// Per-block adaptive energy limit adjustment. Under harden, an overflow in the

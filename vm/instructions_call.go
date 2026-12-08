@@ -422,7 +422,7 @@ func opCallCode(pc *uint64, interpreter *Interpreter, contract *Contract, memory
 
 	resizeMemory(memory, inOff, inSz)
 	input := callFrameInput(interpreter, memory, int64(inOff), int64(inSz))
-	ret, remainingEnergy, err := interpreter.tvm.DelegateCall(contract.Address, contract.Address, addr, input, gas, val, val)
+	ret, remainingEnergy, err := interpreter.tvm.CallCode(contract.Address, contract.Address, addr, input, gas, val, val)
 	contract.Energy += remainingEnergy
 	if shouldPropagateCallError(err) {
 		return nil, err

@@ -1,4 +1,4 @@
-.PHONY: gtron gtron-pure gtron-replay db-compare all test test-sapling lint proto clean fixtures fixtures-list \
+.PHONY: gtron gtron-pure gtron-replay db-compare precompile-scan all test test-sapling lint proto clean fixtures fixtures-list \
         conformance-replay conformance-replay-exit-gate txsign system-test-flows \
         system-test-cross system-test-cross-flows zksnark-deps gtron-sapling
 
@@ -31,6 +31,10 @@ gtron-replay:
 db-compare:
 	CGO_ENABLED=$(CGO_ENABLED) $(GO) build $(GOFLAGS) -o $(GOBIN)/db-compare ./cmd/db-compare
 	@echo "Done building db-compare."
+
+precompile-scan:
+	CGO_ENABLED=$(CGO_ENABLED) $(GO) build $(GOFLAGS) -o $(GOBIN)/precompile-scan ./cmd/precompile-scan
+	@echo "Done building precompile-scan."
 
 all: gtron
 
