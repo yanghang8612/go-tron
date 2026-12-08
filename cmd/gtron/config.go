@@ -4,7 +4,7 @@ import (
 	"crypto/ecdsa"
 	"encoding/hex"
 	"fmt"
-	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +15,7 @@ import (
 	"github.com/tronprotocol/go-tron/crypto"
 	tsync "github.com/tronprotocol/go-tron/net/sync"
 	"github.com/tronprotocol/go-tron/node"
+	"github.com/tronprotocol/go-tron/p2p/dns"
 	"github.com/tronprotocol/go-tron/params"
 	"github.com/urfave/cli/v2"
 )
@@ -273,15 +274,33 @@ func parseWitnessAddress(raw string) (tcommon.Address, error) {
 
 func validateExternalIPs(ipv4, ipv6 string) error {
 	if s := strings.TrimSpace(ipv4); s != "" {
-		ip := net.ParseIP(strings.TrimSuffix(strings.TrimPrefix(s, "["), "]"))
-		if ip == nil || ip.To4() == nil {
-			return fmt.Errorf("invalid --external.ip %q: must be an IPv4 address", s)
+		raw := strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+		addr, err := netip.ParseAddr(raw)
+		if err != nil || !addr.Is4() || addr.IsUnspecified() || addr.IsMulticast() || addr.As4()[0] == 0 || addr.As4() == [4]byte{255, 255, 255, 255} {
+			return fmt.Errorf("invalid --external.ip %q: must be a valid IPv4 literal", s)
 		}
 	}
 	if s := strings.TrimSpace(ipv6); s != "" {
-		ip := net.ParseIP(strings.TrimSuffix(strings.TrimPrefix(s, "["), "]"))
-		if ip == nil || ip.To4() != nil {
-			return fmt.Errorf("invalid --external.ipv6 %q: must be an IPv6 address", s)
+		raw := strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+		if strings.ContainsRune(raw, '%') {
+			return fmt.Errorf("invalid --external.ipv6 %q: zone identifier not allowed", s)
+		}
+		addr, err := netip.ParseAddr(raw)
+		if err != nil || !addr.Is6() || addr.Is4In6() || addr.IsUnspecified() || addr.IsMulticast() {
+			return fmt.Errorf("invalid --external.ipv6 %q: must be a valid IPv6 literal", s)
+		}
+	}
+	return nil
+}
+
+func validateDNSTreeURLs(urls []string) error {
+	for _, raw := range urls {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return fmt.Errorf("invalid --p2p.dns-tree %q: empty URL", raw)
+		}
+		if _, err := dns.ParseLinkEntry(trimmed); err != nil {
+			return fmt.Errorf("invalid --p2p.dns-tree %q: %w", raw, err)
 		}
 	}
 	return nil

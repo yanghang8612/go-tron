@@ -3,12 +3,18 @@ package discover
 import (
 	"errors"
 	"net"
+	"net/netip"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	discoverpb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/proto"
 )
+
+// MaxDiscoveryPacketSize is the exclusive upper bound on UDP discovery packets
+// including the 1-byte message type (matching libp2p 2.3.0 Constant.MAX_DISCOVERY_PACKET_SIZE).
+const MaxDiscoveryPacketSize = 2048
 
 var (
 	udpInBytes    atomic.Int64
@@ -59,15 +65,38 @@ type Conn struct {
 
 // NewConn opens a UDP discovery socket bound to listenAddr.
 func NewConn(listenAddr string) (*Conn, error) {
-	addr, err := net.ResolveUDPAddr("udp", listenAddr)
+	return NewConnWithIPv6(listenAddr, true)
+}
+
+// NewConnWithIPv6 opens a UDP discovery socket bound to listenAddr. When
+// enableIPv6 is false and listenAddr is not an explicit IPv6 literal, it binds
+// "udp4" so dual-stack hosts do not accept IPv6 discovery packets (Zellic 3.16).
+func NewConnWithIPv6(listenAddr string, enableIPv6 bool) (*Conn, error) {
+	network := "udp"
+	if !enableIPv6 && !isIPv6HostPort(listenAddr) {
+		network = "udp4"
+	}
+	addr, err := net.ResolveUDPAddr(network, listenAddr)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := net.ListenUDP("udp", addr)
+	conn, err := net.ListenUDP(network, addr)
 	if err != nil {
 		return nil, err
 	}
 	return &Conn{conn: conn}, nil
+}
+
+func isIPv6HostPort(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil || host == "" {
+		return false
+	}
+	parsed, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"))
+	if err != nil {
+		return false
+	}
+	return parsed.Is6() && !parsed.Is4In6()
 }
 
 // SendPing sends a PingMessage to target.
@@ -107,17 +136,24 @@ func (c *Conn) SendNeighbours(target *net.UDPAddr, localEP *discoverpb.Endpoint,
 }
 
 // SendNeighboursWithTimestamp replies with a list of neighbour endpoints,
-// echoing the caller's FindNeighbours timestamp when > 0.
+// echoing the caller's FindNeighbours timestamp when > 0. Trims trailing
+// neighbours so the encoded UDP frame stays strictly below MaxDiscoveryPacketSize
+// (matching libp2p 2.3.0 NodeHandler.sendNeighbours).
 func (c *Conn) SendNeighboursWithTimestamp(target *net.UDPAddr, localEP *discoverpb.Endpoint, neighbours []*discoverpb.Endpoint, timestamp int64) error {
 	if timestamp <= 0 {
 		timestamp = time.Now().UnixMilli()
 	}
-	msg := &discoverpb.Neighbours{
-		From:       localEP,
-		Neighbours: neighbours,
-		Timestamp:  timestamp,
+	for size := len(neighbours); size >= 0; size-- {
+		msg := &discoverpb.Neighbours{
+			From:       localEP,
+			Neighbours: neighbours[:size],
+			Timestamp:  timestamp,
+		}
+		if 1+proto.Size(msg) < MaxDiscoveryPacketSize {
+			return c.send(target, MsgNeighbours, msg)
+		}
 	}
-	return c.send(target, MsgNeighbours, msg)
+	return nil
 }
 
 func (c *Conn) send(target *net.UDPAddr, msgType byte, msg proto.Message) error {

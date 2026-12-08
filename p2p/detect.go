@@ -52,19 +52,36 @@ func ProbeStatusCtx(
 	networkID, version, maxConn, curConn int32,
 	timeout time.Duration,
 ) (*StatusProbeResult, error) {
+	return probeStatusCtx(ctx, "tcp", addr, localEP, networkID, version, maxConn, curConn, timeout)
+}
+
+func probeStatusCtx(
+	ctx context.Context,
+	network string,
+	addr string,
+	localEP *corepb.Endpoint,
+	networkID, version, maxConn, curConn int32,
+	timeout time.Duration,
+) (*StatusProbeResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if timeout <= 0 {
 		timeout = defaultStatusProbeTimeout
 	}
-	dialer := &net.Dialer{Timeout: timeout}
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if network == "" {
+		network = "tcp"
+	}
+	// Share a single absolute deadline across TCP connect and STATUS I/O
+	// (matching libp2p 2.3.0 OutboundStatusTimeoutHandler).
+	deadline := time.Now().Add(timeout)
+	dialer := &net.Dialer{Deadline: deadline}
+	conn, err := dialer.DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(timeout))
+	_ = conn.SetDeadline(deadline)
 
 	req := BuildStatusMessageWithVersion(localEP, networkID, version, maxConn, curConn)
 	payload, err := EncodeStatus(req)
@@ -87,6 +104,9 @@ func ProbeStatusCtx(
 	resp, err := ParseStatus(respPayload)
 	if err != nil {
 		return nil, err
+	}
+	if !ValidateStatus(resp) {
+		return nil, fmt.Errorf("invalid status sender endpoint")
 	}
 	if resp.NetworkId != networkID {
 		return nil, fmt.Errorf("status network mismatch: got %d want %d", resp.NetworkId, networkID)
@@ -115,8 +135,12 @@ func (s *Server) ProbePeerStatusCtx(ctx context.Context, addr string, timeout ti
 	if s == nil {
 		return nil, fmt.Errorf("nil p2p server")
 	}
-	return ProbeStatusCtx(
+	if !s.config.EnableIPv6 && isIPv6HostPort(addr) {
+		return nil, fmt.Errorf("ipv6 disabled")
+	}
+	return probeStatusCtx(
 		ctx,
+		s.tcpNetwork(),
 		addr,
 		s.LocalEndpoint(),
 		s.config.NetworkID,

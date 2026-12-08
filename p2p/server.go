@@ -8,6 +8,7 @@ import (
 	"fmt"
 	randv2 "math/rand/v2"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -44,6 +45,13 @@ const (
 	// maxConcurrentInboundHandshakes bounds async inbound handshake goroutines so
 	// slow or hung peers cannot block acceptLoop or exhaust goroutine memory.
 	maxConcurrentInboundHandshakes = 64
+	// maxTrustedInboundHandshakes reserves dedicated pending handshake slots for
+	// trusted/active/passive/FastForward peers (matching libp2p 2.3.0 reserve of 8).
+	maxTrustedInboundHandshakes = 8
+	// maxPendingRejectWrites bounds concurrent write-only pre-handshake rejection
+	// responses sent to banned or over-limit sockets without reading any input.
+	maxPendingRejectWrites = 32
+	rejectWriteTimeout     = 2 * time.Second
 )
 
 // errStatusProbeHandled is returned after answering an inbound STATUS (0xFC)
@@ -172,8 +180,11 @@ type Server struct {
 	stopOnce      sync.Once
 	wg            sync.WaitGroup
 	connWG        sync.WaitGroup // connection setup and OnPeerConnected; admission guarded by mu
-	inboundSem    chan struct{}  // bounds concurrent inbound handshakes
-	maintainCh    chan struct{}  // signals the maintain loop to reconnect now
+	inboundSem        chan struct{} // bounds concurrent ordinary inbound handshakes
+	trustedInboundSem chan struct{} // dedicated pending handshake reserve for trusted IPs
+	rejectWriteSem    chan struct{} // bounds write-only pre-handshake rejection goroutines
+	writeBudget       *writeBudget  // shared per-peer and global pending outbound write budget
+	maintainCh        chan struct{} // signals the maintain loop to reconnect now
 	maintainMu    sync.Mutex     // serializes reconnect rounds and candidate rotation
 	maintainPos   int            // next peerCandidates index considered by maintainPeers
 	dialLimiter   *dialLimiter   // per-addr outbound dial throttle; nil ⇒ disabled
@@ -270,6 +281,9 @@ func NewServer(config ServerConfig, handler Handler) *Server {
 		peerNodeIDs:         make(map[string]string),
 		quit:                make(chan struct{}),
 		inboundSem:          make(chan struct{}, maxConcurrentInboundHandshakes),
+		trustedInboundSem:   make(chan struct{}, maxTrustedInboundHandshakes),
+		rejectWriteSem:      make(chan struct{}, maxPendingRejectWrites),
+		writeBudget:         newWriteBudget(defaultMaxPeerWriteBytes, defaultMaxGlobalWriteBytes),
 		maintainCh:          make(chan struct{}, 1),
 		dialLimiter:         limiter,
 		cachedPeers:         cachedPeers,
@@ -322,9 +336,42 @@ func (s *Server) onDNSNodes(addrs []string) {
 	}
 }
 
+// tcpNetwork returns "tcp4" when IPv6 is disabled so dual-stack hosts do not
+// silently accept or dial IPv6 connections (Zellic 3.16).
+func (s *Server) tcpNetwork() string {
+	if s != nil && s.config.EnableIPv6 {
+		return "tcp"
+	}
+	return "tcp4"
+}
+
+func (s *Server) tcpListenNetwork() string {
+	if s != nil && s.config.EnableIPv6 {
+		return "tcp"
+	}
+	// If an explicit IPv6 literal was passed (e.g., tests binding [::1]:0),
+	// honor the explicit host while still forcing IPv4-only on wildcards like ":18888".
+	if s != nil && isIPv6HostPort(s.config.ListenAddr) {
+		return "tcp"
+	}
+	return "tcp4"
+}
+
+func isIPv6HostPort(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil || host == "" {
+		return false
+	}
+	parsed, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"))
+	if err != nil {
+		return false
+	}
+	return parsed.Is6() && !parsed.Is4In6()
+}
+
 // Start begins listening and dials seed nodes.
 func (s *Server) Start() error {
-	ln, err := net.Listen("tcp", s.config.ListenAddr)
+	ln, err := net.Listen(s.tcpListenNetwork(), s.config.ListenAddr)
 	if err != nil {
 		return err
 	}
@@ -509,7 +556,16 @@ func (s *Server) LocalEndpoint() *corepb.Endpoint {
 	extIP := s.config.ExternalIP
 	extIPv6 := s.config.ExternalIPv6
 	nodeID := s.config.NodeID
+	ln := s.listener
 	s.mu.RUnlock()
+	if port <= 0 && ln != nil {
+		if ta, ok := ln.Addr().(*net.TCPAddr); ok && ta.Port > 0 {
+			port = int32(ta.Port)
+		}
+	}
+	if port <= 0 {
+		port = 18888
+	}
 	return buildDualStackEndpoint(extIP, extIPv6, port, nodeID)
 }
 
@@ -582,10 +638,13 @@ func (s *Server) addPeer(addr string, autoDial bool) error {
 	if s.applicationPeerRejected(addr, time.Now()) {
 		return errApplicationPeerRejected
 	}
+	if !s.config.EnableIPv6 && isIPv6HostPort(addr) {
+		return fmt.Errorf("ipv6 disabled for peer %s", addr)
+	}
 	if s.dialLimiter != nil && !s.dialLimiter.Allow(addr) {
 		return errDialThrottled
 	}
-	conn, err := net.DialTimeout("tcp", addr, s.config.DialTimeout)
+	conn, err := net.DialTimeout(s.tcpNetwork(), addr, s.config.DialTimeout)
 	if err != nil {
 		return err
 	}
@@ -650,6 +709,7 @@ func (s *Server) performLibp2pHandshake(conn net.Conn, id string, inbound bool) 
 			return nil, fmt.Errorf("peer sent disconnect: %v", reason)
 		}
 		if code != MsgLibp2pHello {
+			_ = writeDisconnectFrame(conn, false, p2ppb.DisconnectReason_BAD_PROTOCOL)
 			return nil, fmt.Errorf("expected HELLO, got code %#x", code)
 		}
 		peerHello, err := ParseHello(payload)
@@ -678,8 +738,12 @@ func (s *Server) performLibp2pHandshake(conn net.Conn, id string, inbound bool) 
 	}
 	TCPTraffic.AddIn(varint32Size(uint32(1+len(payload))) + 1 + len(payload))
 	if code == MsgLibp2pStatus {
-		if _, err := ParseStatus(payload); err != nil {
+		st, err := ParseStatus(payload)
+		if err != nil {
 			return nil, fmt.Errorf("parse status: %w", err)
+		}
+		if !ValidateStatus(st) {
+			return nil, fmt.Errorf("invalid status sender endpoint")
 		}
 		s.mu.RLock()
 		curConn := int32(len(s.peers))
@@ -704,6 +768,7 @@ func (s *Server) performLibp2pHandshake(conn net.Conn, id string, inbound bool) 
 		return nil, fmt.Errorf("peer sent disconnect: %v", reason)
 	}
 	if code != MsgLibp2pHello {
+		_ = writeDisconnectFrame(conn, false, p2ppb.DisconnectReason_BAD_PROTOCOL)
 		return nil, fmt.Errorf("expected HELLO or STATUS, got code %#x", code)
 	}
 	peerHello, err := ParseHello(payload)
@@ -826,23 +891,29 @@ func (s *Server) acceptLoop() {
 		trusted := s.isTrustedHost(remoteHost)
 		if !trusted && ipKey != "" {
 			now := time.Now()
-			limit := maxInboundHandshakesPerIP
 			s.mu.Lock()
 			if s.isIPBannedLocked(remoteHost, now) {
-				limit = 1
+				s.mu.Unlock()
+				// Reject banned IPs immediately before reading any bytes or
+				// occupying a pending handshake slot (Zellic 3.5 / libp2p 2.3.0).
+				s.sendPreHandshakeRejection(conn, DisconnectCodeTimeBanned)
+				continue
 			}
 			cur := s.inboundHandshakes[ipKey]
-			if cur >= limit {
+			if cur >= maxInboundHandshakesPerIP {
 				s.mu.Unlock()
-				conn.Close()
+				s.sendPreHandshakeRejection(conn, DisconnectCodeMaxConnectionsSameIP)
 				continue
 			}
 			s.inboundHandshakes[ipKey] = cur + 1
 			s.mu.Unlock()
 		}
 
+		sem := s.inboundSem
+		admitted := false
 		select {
 		case s.inboundSem <- struct{}{}:
+			admitted = true
 		case <-s.quit:
 			if !trusted && ipKey != "" {
 				s.releaseInboundHandshakeSlot(ipKey)
@@ -850,17 +921,30 @@ func (s *Server) acceptLoop() {
 			conn.Close()
 			return
 		default:
+			if trusted && s.trustedInboundSem != nil {
+				select {
+				case s.trustedInboundSem <- struct{}{}:
+					sem = s.trustedInboundSem
+					admitted = true
+				case <-s.quit:
+					conn.Close()
+					return
+				default:
+				}
+			}
+		}
+		if !admitted {
 			if !trusted && ipKey != "" {
 				s.releaseInboundHandshakeSlot(ipKey)
 			}
 			log.Debug("Too many concurrent inbound handshakes, dropping", "addr", conn.RemoteAddr().String())
-			conn.Close()
+			s.sendPreHandshakeRejection(conn, DisconnectCodeTooManyPeers)
 			continue
 		}
 		s.wg.Add(1)
-		go func(c net.Conn, key string, skipSlot bool) {
+		go func(c net.Conn, key string, skipSlot bool, usedSem chan struct{}) {
 			defer s.wg.Done()
-			defer func() { <-s.inboundSem }()
+			defer func() { <-usedSem }()
 			if !skipSlot && key != "" {
 				defer s.releaseInboundHandshakeSlot(key)
 			}
@@ -871,8 +955,40 @@ func (s *Server) acceptLoop() {
 				}
 				c.Close()
 			}
-		}(conn, ipKey, trusted)
+		}(conn, ipKey, trusted, sem)
 	}
+}
+
+// sendPreHandshakeRejection writes a bounded HelloMessage(DisconnectCode) to an
+// unauthenticated rejected socket without reading any bytes from it, then closes
+// the socket (matching libp2p 2.3.0 P2pChannelInitializer.sendRejection).
+func (s *Server) sendPreHandshakeRejection(conn net.Conn, code int32) {
+	if conn == nil {
+		return
+	}
+	if s == nil || s.rejectWriteSem == nil {
+		_ = conn.Close()
+		return
+	}
+	select {
+	case s.rejectWriteSem <- struct{}{}:
+	default:
+		_ = conn.Close()
+		return
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer func() { <-s.rejectWriteSem }()
+		defer conn.Close()
+		_ = conn.SetWriteDeadline(time.Now().Add(rejectWriteTimeout))
+		reply := BuildHelloMessageWithVersion(s.LocalEndpoint(), s.config.NetworkID, s.config.Version, code)
+		if payload, err := EncodeHello(reply); err == nil {
+			if err := WriteMsg(conn, MsgLibp2pHello, payload); err == nil {
+				TCPTraffic.AddOut(varint32Size(uint32(1+len(payload))) + 1 + len(payload))
+			}
+		}
+	}()
 }
 
 func (s *Server) releaseInboundHandshakeSlot(ipKey string) {
@@ -1001,6 +1117,9 @@ func (s *Server) addPeerConnWithAuto(conn net.Conn, id string, inbound bool, aut
 		}
 	}
 	p := NewPeer(conn, id, inbound, s)
+	if s.writeBudget != nil {
+		p.budget = s.writeBudget
+	}
 	p.SetCompress(compress)
 	if !inbound && handshakeRTT >= 0 {
 		p.UpdateLatency(handshakeRTT)
@@ -1044,11 +1163,10 @@ func normalizeHost(entry string) string {
 		s = host
 	}
 	s = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
-	if ip := net.ParseIP(s); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
-			return ip4.String()
-		}
-		return ip.String()
+	if addr, err := netip.ParseAddr(s); err == nil {
+		// Strip IPv6 scope/zone identifiers and normalize IPv4-mapped IPv6
+		// (::ffff:a.b.c.d -> a.b.c.d) so scoped/mapped forms cannot bypass limits.
+		return addr.WithZone("").Unmap().String()
 	}
 	return strings.ToLower(s)
 }
@@ -1058,14 +1176,35 @@ func ipLimitKey(host string) string {
 	if norm == "" {
 		return ""
 	}
-	ip := net.ParseIP(norm)
-	if ip == nil {
+	addr, err := netip.ParseAddr(norm)
+	if err != nil {
 		return norm
 	}
-	if ip4 := ip.To4(); ip4 != nil {
-		return ip4.String()
+	addr = addr.WithZone("").Unmap()
+	if addr.Is4() {
+		return addr.String()
 	}
-	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
+	prefix, err := addr.Prefix(64)
+	if err != nil {
+		return addr.String()
+	}
+	return prefix.String()
+}
+
+func quarantineKey(addr string) string {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" {
+		return ""
+	}
+	host, portText, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return ipLimitKey(trimmed)
+	}
+	key := ipLimitKey(host)
+	if key == "" {
+		return trimmed
+	}
+	return key + ":" + portText
 }
 
 func canonicalPeerAddr(addr string) string {
@@ -1448,6 +1587,10 @@ func (s *Server) quarantinePeerFor(peer *Peer, from *corepb.Endpoint, cooldown t
 }
 
 func (s *Server) rejectApplicationPeer(addr string, until time.Time) {
+	key := quarantineKey(addr)
+	if key == "" {
+		return
+	}
 	now := time.Now()
 	s.peerCacheMu.Lock()
 	if len(s.rejectedPeers) >= 256 {
@@ -1470,19 +1613,25 @@ func (s *Server) rejectApplicationPeer(addr string, until time.Time) {
 			delete(s.rejectedPeers, oldestKey)
 		}
 	}
-	s.rejectedPeers[addr] = until
+	if cur, ok := s.rejectedPeers[key]; !ok || !now.Before(until) || until.After(cur) {
+		s.rejectedPeers[key] = until
+	}
 	s.peerCacheMu.Unlock()
 }
 
 func (s *Server) applicationPeerRejected(addr string, now time.Time) bool {
+	key := quarantineKey(addr)
+	if key == "" {
+		return false
+	}
 	s.peerCacheMu.Lock()
 	defer s.peerCacheMu.Unlock()
-	until, ok := s.rejectedPeers[addr]
+	until, ok := s.rejectedPeers[key]
 	if !ok {
 		return false
 	}
 	if !now.Before(until) {
-		delete(s.rejectedPeers, addr)
+		delete(s.rejectedPeers, key)
 		return false
 	}
 	return true
@@ -1509,15 +1658,21 @@ func applicationPeerAddress(peer *Peer, from *corepb.Endpoint) string {
 	return ""
 }
 
-// removePeer removes a peer from the map (called on disconnect) and nudges
-// the maintain loop to reconnect to seeds if needed.
-func (s *Server) removePeer(id string) {
-	s.mu.Lock()
-	p := s.peers[id]
-	if p != nil && p.remoteNodeID != "" {
-		delete(s.peerNodeIDs, p.remoteNodeID)
+// removePeer removes p from the map if it is still the registered instance
+// (preventing stale disconnects from clobbering fast reconnects with the same
+// remote host:port) and nudges the maintain loop to reconnect if needed.
+func (s *Server) removePeer(p *Peer) {
+	if p == nil {
+		return
 	}
-	delete(s.peers, id)
+	id := p.ID()
+	s.mu.Lock()
+	if cur := s.peers[id]; cur == p {
+		if p.remoteNodeID != "" && s.peerNodeIDs[p.remoteNodeID] == id {
+			delete(s.peerNodeIDs, p.remoteNodeID)
+		}
+		delete(s.peers, id)
+	}
 	stopping := false
 	select {
 	case <-s.quit:
@@ -1526,7 +1681,7 @@ func (s *Server) removePeer(id string) {
 	}
 	if !stopping && s.config.InboundBanDuration > 0 {
 		host := normalizeHost(id)
-		if p != nil && p.conn != nil && p.conn.RemoteAddr() != nil {
+		if p.conn != nil && p.conn.RemoteAddr() != nil {
 			if rh := normalizeHost(p.conn.RemoteAddr().String()); rh != "" {
 				host = rh
 			}
@@ -1958,7 +2113,7 @@ func (s *Server) OnPeerConnected(p *Peer) {
 }
 
 func (s *Server) OnPeerDisconnected(p *Peer) {
-	s.removePeer(p.ID())
+	s.removePeer(p)
 	s.handler.OnPeerDisconnected(p)
 }
 

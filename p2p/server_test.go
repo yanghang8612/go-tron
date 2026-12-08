@@ -1459,9 +1459,23 @@ func TestServerPerIPHandshakeCapIPv6Slash64AndQuarantineExemptsActive(t *testing
 	}
 	defer extra.Close()
 	_ = extra.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	code, payload, err := ReadMsgLimit(extra, MaxHandshakeMessageSize)
+	if err != nil {
+		t.Fatalf("expected pre-handshake Hello rejection frame before close, got err=%v", err)
+	}
+	if code != MsgLibp2pHello {
+		t.Fatalf("rejection frame code = %#x, want MsgLibp2pHello (%#x)", code, MsgLibp2pHello)
+	}
+	rejHello, err := ParseHello(payload)
+	if err != nil {
+		t.Fatalf("parse rejection hello: %v", err)
+	}
+	if rejHello.Code != DisconnectCodeMaxConnectionsSameIP {
+		t.Fatalf("rejection code = %d, want DisconnectCodeMaxConnectionsSameIP (%d)", rejHello.Code, DisconnectCodeMaxConnectionsSameIP)
+	}
 	buf := make([]byte, 1)
 	if _, err := extra.Read(buf); err == nil {
-		t.Fatal("expected excess concurrent inbound handshake from same IP to be closed immediately")
+		t.Fatal("expected excess concurrent inbound handshake from same IP to close after rejection frame")
 	}
 
 	// QuarantineSyncPeer must exempt ActiveNodes.

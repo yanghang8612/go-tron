@@ -136,7 +136,11 @@ func TestPeerRefreshesLastSeenOnInboundFrame(t *testing.T) {
 	defer p.Stop()
 	defer c2.Close()
 
-	body, err := WrapPostHandshake(MsgLibp2pKeepAlivePing, []byte{0x01})
+	kaPayload, err := EncodeKeepAlive(BuildKeepAlive())
+	if err != nil {
+		t.Fatalf("encode ping: %v", err)
+	}
+	body, err := WrapPostHandshake(MsgLibp2pKeepAlivePing, kaPayload)
 	if err != nil {
 		t.Fatalf("wrap ping: %v", err)
 	}
@@ -532,17 +536,14 @@ func TestPeerUpdateLatencySlidingWindowAndClearReadTimeout(t *testing.T) {
 	if err != nil || code != MsgLibp2pKeepAlivePong {
 		t.Fatalf("expected PONG reply (%#x), got code=%#x err=%v", MsgLibp2pKeepAlivePong, code, err)
 	}
-	// Send a second PING so readLoop definitely observes readTimeoutNanos == 0 and clears deadline.
-	if err := WriteFrameBody(c2, pingBody); err != nil {
+	// Send a PONG frame next so readLoop observes readTimeoutNanos == 0 and clears
+	// its deadline without tripping the 1/s inbound KEEP_ALIVE_PING rate limit.
+	pongBody, err := WrapPostHandshake(MsgLibp2pKeepAlivePong, kaPayload)
+	if err != nil {
 		t.Fatal(err)
 	}
-	respBody2, err := ReadFrameBody(c2)
-	if err != nil {
-		t.Fatalf("expected second PONG frame reply: %v", err)
-	}
-	code2, _, err := UnwrapPostHandshake(respBody2)
-	if err != nil || code2 != MsgLibp2pKeepAlivePong {
-		t.Fatalf("expected second PONG reply, got code=%#x err=%v", code2, err)
+	if err := WriteFrameBody(c2, pongBody); err != nil {
+		t.Fatal(err)
 	}
 
 	time.Sleep(150 * time.Millisecond)

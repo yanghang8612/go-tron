@@ -28,6 +28,7 @@ func newDialLimiter(interval time.Duration) *dialLimiter {
 // "record" half is atomic with the "admit" half so concurrent callers race for
 // a single allowance per window.
 func (l *dialLimiter) Allow(addr string) bool {
+	addr = canonicalPeerAddr(addr)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()

@@ -309,15 +309,13 @@ func TestPeerReadLoopInterceptsLibp2pCodes(t *testing.T) {
 		}
 	}()
 
-	// Send each control code from the other end (CompressMessage-wrapped).
-	controlCodes := []byte{
-		MsgLibp2pKeepAlivePing,
-		MsgLibp2pKeepAlivePong,
-		MsgLibp2pStatus,
-		MsgLibp2pHello,
+	// Send valid keepalive control frames (filtered before handler).
+	kaPayload, err := EncodeKeepAlive(BuildKeepAlive())
+	if err != nil {
+		t.Fatalf("encode keepalive: %v", err)
 	}
-	for _, code := range controlCodes {
-		if err := writeWrappedFrame(c2, code, nil); err != nil {
+	for _, code := range []byte{MsgLibp2pKeepAlivePing, MsgLibp2pKeepAlivePong} {
+		if err := writeWrappedFrame(c2, code, kaPayload); err != nil {
 			t.Fatalf("write code %#x: %v", code, err)
 		}
 	}
@@ -340,12 +338,33 @@ func TestPeerReadLoopInterceptsLibp2pCodes(t *testing.T) {
 	}
 
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if len(h.messages) != 1 {
+		h.mu.Unlock()
 		t.Fatalf("expected 1 application message, got %d", len(h.messages))
 	}
 	if h.messages[0].code != MsgPing {
-		t.Fatalf("expected MsgPing, got %#x", h.messages[0].code)
+		got := h.messages[0].code
+		h.mu.Unlock()
+		t.Fatalf("expected MsgPing, got %#x", got)
+	}
+	h.mu.Unlock()
+
+	// Post-handshake Status/Hello control frames must close the peer rather than
+	// reaching the application handler (libp2p 2.3.0).
+	if err := writeWrappedFrame(c2, MsgLibp2pStatus, nil); err != nil {
+		t.Fatalf("write MsgLibp2pStatus: %v", err)
+	}
+	closeDeadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(closeDeadline) && !p.IsClosed() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !p.IsClosed() {
+		t.Fatal("expected post-handshake MsgLibp2pStatus to close peer")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.messages) != 1 {
+		t.Fatalf("post-handshake status must not reach app handler, got %d messages", len(h.messages))
 	}
 }
 
@@ -358,8 +377,11 @@ func TestPeerKeepalivePingPong(t *testing.T) {
 	p.Start()
 	defer p.Stop()
 
-	// Send a KEEP_ALIVE_PING with a small payload, CompressMessage-wrapped.
-	pingPayload := []byte{0x01, 0x02}
+	// Send a valid KEEP_ALIVE_PING payload, CompressMessage-wrapped.
+	pingPayload, err := EncodeKeepAlive(BuildKeepAlive())
+	if err != nil {
+		t.Fatalf("encode ping: %v", err)
+	}
 	if err := writeWrappedFrame(c2, MsgLibp2pKeepAlivePing, pingPayload); err != nil {
 		t.Fatalf("write ping: %v", err)
 	}
@@ -374,8 +396,8 @@ func TestPeerKeepalivePingPong(t *testing.T) {
 	if code != MsgLibp2pKeepAlivePong {
 		t.Fatalf("expected PONG (%#x), got %#x", MsgLibp2pKeepAlivePong, code)
 	}
-	if len(payload) != len(pingPayload) {
-		t.Fatalf("pong payload length: want %d, got %d", len(pingPayload), len(payload))
+	if _, err := ParseKeepAlive(payload); err != nil {
+		t.Fatalf("invalid pong keepalive payload: %v", err)
 	}
 }
 

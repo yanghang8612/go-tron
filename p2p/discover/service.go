@@ -80,13 +80,24 @@ type pendingPing struct {
 // onNewPeer: callback invoked when a new peer is ready to dial (addr = "host:port").
 // Pass nil for onNewPeer and set it later via SetOnNewPeer before Start().
 func NewService(listenAddr string, nodeID []byte, networkID int32, onNewPeer func(addr string)) (*Service, error) {
-	conn, err := NewConn(listenAddr)
+	return NewServiceWithIPv6(listenAddr, nodeID, networkID, true, onNewPeer)
+}
+
+// NewServiceWithIPv6 creates a discovery service honoring enableIPv6 for the
+// bound UDP socket address family (udp4 when disabled).
+func NewServiceWithIPv6(listenAddr string, nodeID []byte, networkID int32, enableIPv6 bool, onNewPeer func(addr string)) (*Service, error) {
+	conn, err := NewConnWithIPv6(listenAddr, enableIPv6)
 	if err != nil {
 		return nil, err
 	}
 
 	host, portStr, _ := net.SplitHostPort(listenAddr)
 	port, _ := strconv.Atoi(portStr)
+	if port <= 0 {
+		if ua, ok := conn.LocalAddr().(*net.UDPAddr); ok && ua.Port > 0 {
+			port = ua.Port
+		}
+	}
 
 	ip := net.ParseIP(host)
 	if ip == nil || ip.IsUnspecified() {
@@ -103,7 +114,7 @@ func NewService(listenAddr string, nodeID []byte, networkID int32, onNewPeer fun
 		localEP.AddressIpv6 = []byte(ip.String())
 	}
 
-	return &Service{
+	svc := &Service{
 		conn:                conn,
 		table:               NewTable(nodeID),
 		localID:             nodeID,
@@ -117,7 +128,9 @@ func NewService(listenAddr string, nodeID []byte, networkID int32, onNewPeer fun
 		pendingReplacements: make(map[string]*Node),
 		bonded:              make(map[string]time.Time),
 		pendingFindNodes:    make(map[string]time.Time),
-	}, nil
+	}
+	svc.enableIPv6.Store(enableIPv6)
+	return svc, nil
 }
 
 // SetEnableIPv6 toggles whether dual-stack neighbours and peers prefer IPv6 addresses.
@@ -194,8 +207,15 @@ func (s *Service) AddBootstrap(addrs []string) {
 	}
 
 	var toPing []*net.UDPAddr
+	udpNet := "udp"
+	if !s.enableIPv6.Load() {
+		udpNet = "udp4"
+	}
 	for _, addr := range addrs {
-		udpAddr, err := net.ResolveUDPAddr("udp", addr)
+		if !s.enableIPv6.Load() && isIPv6HostPort(addr) {
+			continue
+		}
+		udpAddr, err := net.ResolveUDPAddr(udpNet, addr)
 		if err != nil || udpAddr.IP == nil || udpAddr.Port <= 0 || udpAddr.Port > 65535 {
 			continue
 		}
@@ -432,13 +452,21 @@ func (s *Service) handlePacket(data []byte, from *net.UDPAddr) {
 		return
 	}
 
+	unmarshalOpts := proto.UnmarshalOptions{DiscardUnknown: true}
+
 	switch msgType {
 	case MsgPing:
 		var ping discoverpb.PingMessage
-		if err := proto.Unmarshal(payload, &ping); err != nil {
+		if err := unmarshalOpts.Unmarshal(payload, &ping); err != nil {
 			return
 		}
 		if ping.Version != s.networkID {
+			return
+		}
+		if !ValidEndpoint(ping.From) {
+			return
+		}
+		if ping.To != nil && !ValidAddressFields(ping.To.Address, ping.To.AddressIpv6) {
 			return
 		}
 		sender := EndpointToNode(ping.From)
@@ -466,10 +494,13 @@ func (s *Service) handlePacket(data []byte, from *net.UDPAddr) {
 
 	case MsgPong:
 		var pong discoverpb.PongMessage
-		if err := proto.Unmarshal(payload, &pong); err != nil {
+		if err := unmarshalOpts.Unmarshal(payload, &pong); err != nil {
 			return
 		}
 		if pong.Echo != s.networkID {
+			return
+		}
+		if !ValidEndpoint(pong.From) {
 			return
 		}
 		sender := EndpointToNode(pong.From)
@@ -507,11 +538,14 @@ func (s *Service) handlePacket(data []byte, from *net.UDPAddr) {
 
 	case MsgFindNode:
 		var fn discoverpb.FindNeighbours
-		if err := proto.Unmarshal(payload, &fn); err != nil {
+		if err := unmarshalOpts.Unmarshal(payload, &fn); err != nil {
+			return
+		}
+		if !ValidEndpoint(fn.From) || len(fn.TargetId) != NodeIDLen {
 			return
 		}
 		fromNode := EndpointToNode(fn.From)
-		if fromNode == nil || len(fn.TargetId) != NodeIDLen || !ValidNode(fromNode) {
+		if fromNode == nil || !ValidNode(fromNode) {
 			return
 		}
 		// Require a prior bidirectional Ping/Pong bond before reflecting Neighbours
@@ -532,10 +566,10 @@ func (s *Service) handlePacket(data []byte, from *net.UDPAddr) {
 
 	case MsgNeighbours:
 		var nb discoverpb.Neighbours
-		if err := proto.Unmarshal(payload, &nb); err != nil {
+		if err := unmarshalOpts.Unmarshal(payload, &nb); err != nil {
 			return
 		}
-		if nb.From == nil || len(nb.Neighbours) > BucketSize {
+		if !ValidEndpoint(nb.From) || len(nb.Neighbours) > BucketSize {
 			return
 		}
 		if !s.consumePendingFindNode(from.IP, from.Port) {
@@ -543,12 +577,18 @@ func (s *Service) handlePacket(data []byte, from *net.UDPAddr) {
 		}
 		enableIPv6 := s.enableIPv6.Load()
 		for _, ep := range nb.Neighbours {
+			if !ValidEndpoint(ep) {
+				continue
+			}
 			n := EndpointToNode(ep)
 			if !ValidNode(n) || bytes.Equal(n.ID, s.localID) {
 				continue
 			}
 			targetIP := n.PreferIP(enableIPv6)
 			if targetIP == nil || targetIP.IsUnspecified() {
+				continue
+			}
+			if !enableIPv6 && targetIP.To4() == nil {
 				continue
 			}
 			// Ping each valid neighbour first; add to table only after a solicited Pong confirms liveness.
@@ -695,11 +735,15 @@ func (s *Service) sendPingAndTrack(target *net.UDPAddr, remoteEP *discoverpb.End
 	if s.pendingPings == nil {
 		s.pendingPings = make(map[string]*pendingPing)
 	}
-	if _, exists := s.pendingPings[key]; !exists && len(s.pendingPings) >= maxPendingPings {
-		s.pendingPingsMu.Unlock()
-		return nil
+	if _, exists := s.pendingPings[key]; !exists {
+		if len(s.pendingPings) >= maxPendingPings {
+			s.pendingPingsMu.Unlock()
+			return nil
+		}
+		// Preserve the original sentAt for an already-pending ping so repeated
+		// pings cannot defer dead-node eviction or block bucket replacement.
+		s.pendingPings[key] = &pendingPing{sentAt: now, ip: target.IP, port: target.Port}
 	}
-	s.pendingPings[key] = &pendingPing{sentAt: now, ip: target.IP, port: target.Port}
 	s.pendingPingsMu.Unlock()
 	return s.conn.SendPing(target, s.localEndpoint(), remoteEP, s.networkID)
 }

@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -8,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	corepb "github.com/tronprotocol/go-tron/proto/core"
 	p2ppb "github.com/tronprotocol/go-tron/proto/p2p"
 )
 
@@ -86,14 +88,26 @@ func TestProbeStatusNetworkMismatchAndInt32Clamp(t *testing.T) {
 	}()
 	defer close(respondWith)
 
+	validFrom := &corepb.Endpoint{
+		Address: []byte("127.0.0.1"),
+		Port:    18888,
+		NodeId:  bytes.Repeat([]byte{0x01}, 64),
+	}
+
 	// 1. NetworkId mismatch must be rejected.
-	respondWith <- &p2ppb.StatusMessage{NetworkId: 2019, MaxConnections: 50, CurrentConnections: 10}
+	respondWith <- &p2ppb.StatusMessage{From: validFrom, NetworkId: 2019, MaxConnections: 50, CurrentConnections: 10}
 	if _, err := ProbeStatus(ln.Addr().String(), nil, 11111, 11111, 30, 0, time.Second); err == nil {
 		t.Fatal("expected ProbeStatus to reject mismatched NetworkId")
 	}
 
-	// 2. int32 subtraction overflow (MaxConnections - (-MinInt32)) must clamp to math.MaxInt32.
-	respondWith <- &p2ppb.StatusMessage{NetworkId: 11111, MaxConnections: 100, CurrentConnections: math.MinInt32}
+	// 2. Missing From endpoint must be rejected (libp2p 2.3.0 / ValidateStatus).
+	respondWith <- &p2ppb.StatusMessage{NetworkId: 11111, MaxConnections: 50, CurrentConnections: 10}
+	if _, err := ProbeStatus(ln.Addr().String(), nil, 11111, 11111, 30, 0, time.Second); err == nil {
+		t.Fatal("expected ProbeStatus to reject missing From endpoint")
+	}
+
+	// 3. int32 subtraction overflow (MaxConnections - (-MinInt32)) must clamp to math.MaxInt32.
+	respondWith <- &p2ppb.StatusMessage{From: validFrom, NetworkId: 11111, MaxConnections: 100, CurrentConnections: math.MinInt32}
 	res, err := ProbeStatus(ln.Addr().String(), nil, 11111, 11111, 30, 0, time.Second)
 	if err != nil {
 		t.Fatalf("ProbeStatus clamp test failed: %v", err)

@@ -426,6 +426,22 @@ func TestMakeConfigPhase2To5FlagsAndHelpers(t *testing.T) {
 	if err := validateExternalIPs("not-an-ip", ""); err == nil {
 		t.Fatal("expected non-IP in --external.ip to fail")
 	}
+	for _, badV4 := range []string{"0.0.0.0", "255.255.255.255", "224.0.0.1"} {
+		if err := validateExternalIPs(badV4, ""); err == nil {
+			t.Fatalf("expected %q in --external.ip to fail", badV4)
+		}
+	}
+	for _, badV6 := range []string{"::", "ff02::1", "fe80::1%en0", "::ffff:198.51.100.1"} {
+		if err := validateExternalIPs("", badV6); err == nil {
+			t.Fatalf("expected %q in --external.ipv6 to fail", badV6)
+		}
+	}
+	if err := validateDNSTreeURLs([]string{"tree://AM5X3E7P@example.trondisco.net"}); err == nil {
+		t.Fatal("expected invalid DNS tree URL pubkey to fail validateDNSTreeURLs")
+	}
+	if err := validateDNSTreeURLs([]string{"tree://AKPYQIUQIL7CSVVO5QNITGBUOWEBKUZXNII5EYHA7BZP6Q6L24G3A@example.trondisco.net"}); err != nil {
+		t.Fatalf("expected valid DNS tree URL to pass validateDNSTreeURLs: %v", err)
+	}
 }
 
 func TestMakeConfigMaxOutboundPeersDefaultsAndClamping(t *testing.T) {

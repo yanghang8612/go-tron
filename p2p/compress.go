@@ -86,7 +86,7 @@ func UnwrapPostHandshake(frame []byte) (byte, []byte, error) {
 	}
 
 	var msg p2ppb.CompressMessage
-	if err := proto.Unmarshal(frame, &msg); err != nil {
+	if err := protoUnmarshalDiscardUnknown.Unmarshal(frame, &msg); err != nil {
 		return 0, nil, fmt.Errorf("unwrap: %w", err)
 	}
 	var inner []byte

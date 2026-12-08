@@ -10,6 +10,128 @@ import (
 	p2ppb "github.com/tronprotocol/go-tron/proto/p2p"
 )
 
+// writeBudget bounds pending outbound TCP bytes per peer and globally across a
+// Server, matching libp2p release-v2.3.0 WriteBufferHandler.Budget. Slow peers
+// whose queued/in-flight writes exceed the per-peer or global limit are closed
+// asynchronously outside the budget lock so they cannot pin memory indefinitely.
+type writeBudget struct {
+	mu          sync.Mutex
+	peerLimit   int64
+	globalLimit int64
+	perPeer     map[*Peer]int64
+	closing     map[*Peer]bool
+	total       int64
+	evicting    *Peer
+}
+
+func newWriteBudget(peerLimit, globalLimit int64) *writeBudget {
+	return &writeBudget{
+		peerLimit:   peerLimit,
+		globalLimit: globalLimit,
+		perPeer:     make(map[*Peer]int64),
+		closing:     make(map[*Peer]bool),
+	}
+}
+
+func (b *writeBudget) reserve(p *Peer, sz int64) (bool, *Peer) {
+	if b == nil || p == nil || sz <= 0 {
+		return true, nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closing[p] || p.closed.Load() {
+		return false, nil
+	}
+	nextPeer := b.perPeer[p] + sz
+	if b.peerLimit > 0 && nextPeer > b.peerLimit {
+		b.closing[p] = true
+		if b.evicting == nil {
+			b.evicting = p
+		}
+		return false, p
+	}
+	b.perPeer[p] = nextPeer
+	b.total += sz
+	return true, b.selectVictimLocked()
+}
+
+func (b *writeBudget) release(p *Peer, sz int64) *Peer {
+	if b == nil || p == nil || sz <= 0 {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cur := b.perPeer[p]
+	if cur <= 0 {
+		return b.selectVictimLocked()
+	}
+	if sz > cur {
+		sz = cur
+	}
+	cur -= sz
+	b.total -= sz
+	if b.total < 0 {
+		b.total = 0
+	}
+	if cur == 0 {
+		delete(b.perPeer, p)
+		delete(b.closing, p)
+		if b.evicting == p {
+			b.evicting = nil
+		}
+	} else {
+		b.perPeer[p] = cur
+	}
+	return b.selectVictimLocked()
+}
+
+func (b *writeBudget) releasePeer(p *Peer) *Peer {
+	if b == nil || p == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if cur := b.perPeer[p]; cur > 0 {
+		b.total -= cur
+		if b.total < 0 {
+			b.total = 0
+		}
+		delete(b.perPeer, p)
+	}
+	delete(b.closing, p)
+	if b.evicting == p {
+		b.evicting = nil
+	}
+	return b.selectVictimLocked()
+}
+
+func (b *writeBudget) selectVictimLocked() *Peer {
+	if b.globalLimit <= 0 || b.evicting != nil || b.total < b.globalLimit {
+		return nil
+	}
+	var largest *Peer
+	var largestBytes int64
+	for peer, pending := range b.perPeer {
+		if b.closing[peer] || peer.closed.Load() {
+			continue
+		}
+		if largest == nil || pending > largestBytes {
+			largest = peer
+			largestBytes = pending
+		}
+	}
+	if largest != nil {
+		b.closing[largest] = true
+		b.evicting = largest
+	}
+	return largest
+}
+
+func frameBudgetBytes(payload []byte) int64 {
+	bodyLen := uint32(1 + len(payload))
+	return int64(varint32Size(bodyLen)) + int64(bodyLen)
+}
+
 // Peer represents a connected remote node.
 type Peer struct {
 	conn    net.Conn
@@ -29,6 +151,7 @@ type Peer struct {
 	pbftWriteCh     chan msgFrame
 	ctrlWriteCh     chan msgFrame
 	writeQueueBytes atomic.Int64
+	budget          *writeBudget
 	writeMu         sync.Mutex
 	quit            chan struct{}
 	closed          atomic.Bool
@@ -73,9 +196,16 @@ const (
 	peerWriteDropSummaryInterval = time.Minute
 	defaultKeepaliveTick         = 2 * time.Second
 	defaultReadTimeout           = 60 * time.Second
-	defaultWriteTimeout          = 15 * time.Second
-	maxWriteQueueBytes           = 32 << 20
-	maxKeepAlivePayloadSize      = 256
+	// defaultWriteTimeout matches libp2p 2.3.0 WriteBufferHandler (10s).
+	defaultWriteTimeout = 10 * time.Second
+	// defaultMaxPeerWriteBytes bounds pending+in-flight outbound bytes for one peer.
+	defaultMaxPeerWriteBytes = 64 << 20
+	// defaultMaxGlobalWriteBytes bounds pending+in-flight outbound bytes across all peers.
+	defaultMaxGlobalWriteBytes = 256 << 20
+	maxKeepAlivePayloadSize    = 256
+	// inboundKeepAlivePingRate caps inbound KEEP_ALIVE_PING to 1/s per peer
+	// (matching libp2p 2.3.0 Channel.pingRateLimiter).
+	inboundKeepAlivePingRate = 1.0
 )
 
 type msgFrame struct {
@@ -94,6 +224,7 @@ func NewPeer(conn net.Conn, id string, inbound bool, handler Handler) *Peer {
 		writeCh:             make(chan msgFrame, 256),
 		pbftWriteCh:         make(chan msgFrame, 512),
 		ctrlWriteCh:         make(chan msgFrame, 32),
+		budget:              newWriteBudget(defaultMaxPeerWriteBytes, 0),
 		quit:                make(chan struct{}),
 		pingIdleTimeout:     KeepAliveTimeout,
 		pingResponseTimeout: KeepAliveTimeout,
@@ -169,6 +300,11 @@ func (p *Peer) ID() string { return p.id }
 // Inbound returns true if the peer connected to us (vs us dialing them).
 func (p *Peer) Inbound() bool { return p.inbound }
 
+// IsClosed reports whether the peer connection has been closed or is shutting down.
+func (p *Peer) IsClosed() bool {
+	return p == nil || p.closed.Load()
+}
+
 // RemoteNodeID returns the hex-encoded libp2p node ID learned during handshake.
 func (p *Peer) RemoteNodeID() string {
 	if p == nil {
@@ -243,6 +379,46 @@ func isPriorityControlCode(code byte) bool {
 	}
 }
 
+func (p *Peer) evictForWriteBudget(victim *Peer) {
+	if victim == nil {
+		return
+	}
+	victim.RecordDisconnectCause("pending outbound write budget exceeded")
+	peerLog.Warn("Close peer, pending outbound data limit exceeded", "peer", victim.id)
+	go victim.Close()
+}
+
+func (p *Peer) enqueueFrame(ch chan msgFrame, code byte, payload []byte) bool {
+	if p == nil || p.closed.Load() {
+		return false
+	}
+	sz := frameBudgetBytes(payload)
+	if ok, victim := p.budget.reserve(p, sz); !ok {
+		p.evictForWriteBudget(victim)
+		return false
+	} else if victim != nil {
+		p.evictForWriteBudget(victim)
+	}
+	p.writeQueueBytes.Add(sz)
+	select {
+	case ch <- msgFrame{code: code, payload: payload, queuedBytes: sz}:
+		return true
+	case <-p.quit:
+		p.writeQueueBytes.Add(-sz)
+		if victim := p.budget.release(p, sz); victim != nil {
+			p.evictForWriteBudget(victim)
+		}
+		return false
+	default:
+		p.writeQueueBytes.Add(-sz)
+		if victim := p.budget.release(p, sz); victim != nil {
+			p.evictForWriteBudget(victim)
+		}
+		p.reportWriteDrop(code, time.Now())
+		return false
+	}
+}
+
 func (p *Peer) sendPbft(code byte, payload []byte) bool {
 	if p == nil || p.closed.Load() {
 		return false
@@ -251,36 +427,22 @@ func (p *Peer) sendPbft(code byte, payload []byte) bool {
 	if ch == nil {
 		ch = p.writeCh
 	}
-	select {
-	case ch <- msgFrame{code: code, payload: payload}:
-		return true
-	case <-p.quit:
-		return false
-	default:
-		p.reportWriteDrop(code, time.Now())
-		return false
-	}
+	return p.enqueueFrame(ch, code, payload)
 }
 
 func (p *Peer) sendControl(code byte, payload []byte) bool {
 	if p == nil || p.closed.Load() {
 		return false
 	}
-	if p.ctrlWriteCh == nil {
-		p.ctrlWriteCh = p.writeCh
+	ch := p.ctrlWriteCh
+	if ch == nil {
+		ch = p.writeCh
 	}
-	select {
-	case p.ctrlWriteCh <- msgFrame{code: code, payload: payload}:
-		return true
-	case <-p.quit:
-		return false
-	default:
-		p.reportWriteDrop(code, time.Now())
-		return false
-	}
+	return p.enqueueFrame(ch, code, payload)
 }
 
-// Send queues a message for sending. Non-blocking; drops if buffer full.
+// Send queues a message for sending. Non-blocking; drops if frame queue is full,
+// and closes slow peers that exceed the pending outbound byte budget.
 func (p *Peer) Send(code byte, payload []byte) {
 	if p == nil || p.closed.Load() {
 		return
@@ -293,24 +455,7 @@ func (p *Peer) Send(code byte, payload []byte) {
 		p.sendPbft(code, payload)
 		return
 	}
-	sz := int64(len(payload))
-	if sz > 0 && p.writeQueueBytes.Add(sz) > maxWriteQueueBytes {
-		p.writeQueueBytes.Add(-sz)
-		p.reportWriteDrop(code, time.Now())
-		return
-	}
-	select {
-	case p.writeCh <- msgFrame{code: code, payload: payload, queuedBytes: sz}:
-	case <-p.quit:
-		if sz > 0 {
-			p.writeQueueBytes.Add(-sz)
-		}
-	default:
-		if sz > 0 {
-			p.writeQueueBytes.Add(-sz)
-		}
-		p.reportWriteDrop(code, time.Now())
-	}
+	p.enqueueFrame(p.writeCh, code, payload)
 }
 
 func (p *Peer) reportWriteDrop(code byte, now time.Time) {
@@ -379,6 +524,8 @@ func (p *Peer) readLoop() {
 	// this peer's serial reads, without pinning near-MaxMessageSize buffers.
 	const maxReusableFrameBodyCapacity = 256 << 10
 	var frameBuf []byte
+	pingTokens := inboundKeepAlivePingRate
+	lastPingRefill := time.Now()
 	for {
 		if p.conn != nil {
 			if rt := time.Duration(p.readTimeoutNanos.Load()); rt > 0 {
@@ -415,7 +562,26 @@ func (p *Peer) readLoop() {
 				p.RecordDisconnectCause("oversized keepalive ping")
 				return
 			}
-			p.lastSeenNanos.Store(time.Now().UnixNano())
+			now := time.Now()
+			if dt := now.Sub(lastPingRefill).Seconds(); dt > 0 {
+				pingTokens += dt * inboundKeepAlivePingRate
+				if pingTokens > inboundKeepAlivePingRate {
+					pingTokens = inboundKeepAlivePingRate
+				}
+				lastPingRefill = now
+			}
+			if pingTokens < 1.0 {
+				p.GoodbyeAndClose(p2ppb.DisconnectReason_BAD_PROTOCOL)
+				return
+			}
+			pingTokens -= 1.0
+			if len(payload) > 0 {
+				if _, err := ParseKeepAlive(payload); err != nil {
+					p.RecordDisconnectCause("invalid keepalive ping")
+					return
+				}
+			}
+			p.lastSeenNanos.Store(now.UnixNano())
 			// Echo back as pong — include the caller's timestamp payload so the
 			// remote can measure RTT if desired.
 			p.sendControl(MsgLibp2pKeepAlivePong, payload)
@@ -448,9 +614,15 @@ func (p *Peer) readLoop() {
 			}
 			return
 		case MsgLibp2pStatus:
-			// Accept but ignore — do not refresh idle timer on unexpected post-handshake STATUS.
+			// Matches libp2p 2.3.0 NodeDetectService: unexpected STATUS on an
+			// established peer closes the connection.
+			p.RecordDisconnectCause("unexpected post-handshake status")
+			return
 		case MsgLibp2pHello:
-			// A second HELLO after the handshake is unexpected; drop without refreshing idle timer.
+			// Matches libp2p 2.3.0 HandshakeService: a duplicate HELLO after
+			// handshake disconnects with DUP_HANDSHAKE.
+			p.GoodbyeAndClose(p2ppb.DisconnectReason_DUP_HANDSHAKE)
+			return
 		default:
 			p.lastSeenNanos.Store(time.Now().UnixNano())
 			p.handler.OnMessage(p, code, payload)
@@ -465,7 +637,13 @@ func (p *Peer) readLoop() {
 
 func (p *Peer) writeLoop() {
 	defer p.wg.Done()
-	defer p.Close()
+	defer func() {
+		p.Close()
+		p.writeQueueBytes.Store(0)
+		if victim := p.budget.releasePeer(p); victim != nil {
+			p.evictForWriteBudget(victim)
+		}
+	}()
 	for {
 		var msg msgFrame
 		select {
@@ -484,12 +662,18 @@ func (p *Peer) writeLoop() {
 				}
 			}
 		}
-		if msg.queuedBytes > 0 {
-			p.writeQueueBytes.Add(-msg.queuedBytes)
+		releaseFrame := func() {
+			if msg.queuedBytes > 0 {
+				p.writeQueueBytes.Add(-msg.queuedBytes)
+				if victim := p.budget.release(p, msg.queuedBytes); victim != nil {
+					p.evictForWriteBudget(victim)
+				}
+			}
 		}
 		if p.compress.Load() {
 			body, err := WrapPostHandshake(msg.code, msg.payload)
 			if err != nil {
+				releaseFrame()
 				p.RecordDisconnectCause("wrap: " + err.Error())
 				peerLog.Warn("Peer frame wrap failed",
 					"peer", p.id, "msg", MsgName(msg.code), "err", err)
@@ -501,6 +685,7 @@ func (p *Peer) writeLoop() {
 			}
 			writeErr := WriteFrameBody(p.conn, body)
 			p.writeMu.Unlock()
+			releaseFrame()
 			if writeErr != nil {
 				p.RecordDisconnectCause("write: " + writeErr.Error())
 				return
@@ -513,6 +698,7 @@ func (p *Peer) writeLoop() {
 			}
 			writeErr := WriteMsg(p.conn, msg.code, msg.payload)
 			p.writeMu.Unlock()
+			releaseFrame()
 			if writeErr != nil {
 				p.RecordDisconnectCause("write: " + writeErr.Error())
 				return
@@ -563,9 +749,12 @@ func (p *Peer) keepaliveLoop() {
 			if now.Sub(lastSend) > idleTimeout || now.Sub(lastSeen) > idleTimeout {
 				ka := BuildKeepAlive()
 				if payload, err := EncodeKeepAlive(ka); err == nil {
-					if p.sendControl(MsgLibp2pKeepAlivePing, payload) {
-						p.pingSentNanos.Store(now.UnixNano())
-						p.waitForPong.Store(true)
+					// Register waitForPong before sending so a fast PONG cannot race
+					// ahead and be overwritten (libp2p 2.3.0 KeepAliveService fix).
+					p.pingSentNanos.Store(now.UnixNano())
+					p.waitForPong.Store(true)
+					if !p.sendControl(MsgLibp2pKeepAlivePing, payload) {
+						p.waitForPong.Store(false)
 					}
 				}
 			}

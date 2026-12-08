@@ -1,13 +1,18 @@
 package producer
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	corepb "github.com/tronprotocol/go-tron/proto/core"
@@ -17,9 +22,15 @@ import (
 // Backup wire protocol constants matching java-tron:
 //   - org.tron.common.backup.message.UdpMessageTypeEnum.BACKUP_KEEP_ALIVE = 0x05
 //   - org.tron.common.backup.socket.PacketDecoder.MAXSIZE = 2048
+//   - BackupAuthKeepAliveMsgType (0x06): authenticated go-tron extension
+//     [0x06][timestamp_ms_be8][hmac_sha256_32][proto(BackupMessage)] (Zellic 3.4).
 const (
-	BackupKeepAliveMsgType byte = 0x05
-	backupMaxPacketSize         = 2048
+	BackupKeepAliveMsgType     byte = 0x05
+	BackupAuthKeepAliveMsgType byte = 0x06
+	backupMaxPacketSize             = 2048
+	backupAuthHeaderSize            = 1 + 8 + sha256.Size
+	backupAuthTimestampWindowMs     = int64(30_000)
+	backupWarnLogInterval           = time.Minute
 
 	DefaultBackupPriority          int32         = 8
 	DefaultBackupPort              int           = 10001
@@ -61,6 +72,8 @@ type BackupConfig struct {
 	Members           []string
 	ListenAddr        string       // optional UDP bind override (default ":<Port>")
 	LocalIP           string       // optional local IP override for equal-priority tie-breaker
+	AuthKey           []byte       // optional shared secret for HMAC-SHA256 authenticated keep-alives (Zellic 3.4)
+	EnableIPv6        bool         // when false, wildcard binds use udp4
 	NowFunc           func() int64 // optional millisecond clock override for tests
 }
 
@@ -90,7 +103,8 @@ func EncodeKeepAlive(flag bool, priority int32) ([]byte, error) {
 }
 
 // DecodeKeepAlive decodes a java-tron BACKUP_KEEP_ALIVE UDP packet, enforcing
-// the same packet length bounds as java-tron PacketDecoder (1 < len < 2048).
+// the same packet length bounds as java-tron PacketDecoder (1 < len < 2048)
+// and discarding unknown protobuf fields (#7048).
 func DecodeKeepAlive(packet []byte) (flag bool, priority int32, err error) {
 	if len(packet) <= 1 || len(packet) >= backupMaxPacketSize {
 		return false, 0, fmt.Errorf("invalid backup packet length %d", len(packet))
@@ -99,10 +113,71 @@ func DecodeKeepAlive(packet []byte) (flag bool, priority int32, err error) {
 		return false, 0, fmt.Errorf("unexpected backup message type 0x%02x", packet[0])
 	}
 	var msg corepb.BackupMessage
-	if err := proto.Unmarshal(packet[1:], &msg); err != nil {
+	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(packet[1:], &msg); err != nil {
 		return false, 0, fmt.Errorf("unmarshal BackupMessage: %w", err)
 	}
 	return msg.GetFlag(), msg.GetPriority(), nil
+}
+
+// EncodeAuthenticatedKeepAlive encodes an HMAC-SHA256 authenticated keep-alive
+// packet: [0x06][timestamp_ms_be8][hmac_sha256_32][proto(BackupMessage)].
+func EncodeAuthenticatedKeepAlive(flag bool, priority int32, timestampMs int64, authKey []byte) ([]byte, error) {
+	if len(authKey) == 0 {
+		return nil, errors.New("empty backup auth key")
+	}
+	payload, err := proto.Marshal(&corepb.BackupMessage{
+		Flag:     flag,
+		Priority: priority,
+	})
+	if err != nil {
+		return nil, err
+	}
+	pkt := make([]byte, backupAuthHeaderSize+len(payload))
+	pkt[0] = BackupAuthKeepAliveMsgType
+	binary.BigEndian.PutUint64(pkt[1:9], uint64(timestampMs))
+	copy(pkt[backupAuthHeaderSize:], payload)
+	mac := computeBackupMAC(authKey, pkt[0:9], payload)
+	copy(pkt[9:9+sha256.Size], mac)
+	return pkt, nil
+}
+
+// DecodeAuthenticatedKeepAlive verifies HMAC-SHA256 and timestamp freshness
+// before decoding BackupMessage (mitigating Zellic 3.4 UDP IP spoofing).
+func DecodeAuthenticatedKeepAlive(packet []byte, authKey []byte, nowMs int64) (flag bool, priority int32, err error) {
+	if len(authKey) == 0 {
+		return false, 0, errors.New("empty backup auth key")
+	}
+	if len(packet) <= backupAuthHeaderSize || len(packet) >= backupMaxPacketSize {
+		return false, 0, fmt.Errorf("invalid authenticated backup packet length %d", len(packet))
+	}
+	if packet[0] != BackupAuthKeepAliveMsgType {
+		return false, 0, fmt.Errorf("unauthenticated or unexpected backup message type 0x%02x", packet[0])
+	}
+	tsMs := int64(binary.BigEndian.Uint64(packet[1:9]))
+	delta := nowMs - tsMs
+	if delta < 0 {
+		delta = -delta
+	}
+	if delta > backupAuthTimestampWindowMs {
+		return false, 0, fmt.Errorf("backup keep-alive timestamp outside freshness window (%dms)", delta)
+	}
+	payload := packet[backupAuthHeaderSize:]
+	expectedMAC := computeBackupMAC(authKey, packet[0:9], payload)
+	if !hmac.Equal(packet[9:9+sha256.Size], expectedMAC) {
+		return false, 0, errors.New("backup keep-alive HMAC verification failed")
+	}
+	var msg corepb.BackupMessage
+	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(payload, &msg); err != nil {
+		return false, 0, fmt.Errorf("unmarshal BackupMessage: %w", err)
+	}
+	return msg.GetFlag(), msg.GetPriority(), nil
+}
+
+func computeBackupMAC(key, header, payload []byte) []byte {
+	h := hmac.New(sha256.New, key)
+	h.Write(header)
+	h.Write(payload)
+	return h.Sum(nil)
 }
 
 // BackupManager coordinates Master/Slave block production across redundant SR
@@ -119,7 +194,14 @@ type BackupManager struct {
 	dnsRefreshPeriod  time.Duration
 	listenAddr        string
 	localIP           string
+	authKey           []byte
+	enableIPv6        bool
 	nowMsFn           func() int64
+
+	badPacketWarnDrops  atomic.Uint64
+	lastBadWarnNanos    atomic.Int64
+	nonMemberWarnDrops  atomic.Uint64
+	lastNonMemberNanos  atomic.Int64
 
 	mu              sync.Mutex
 	members         []backupMember
@@ -157,6 +239,10 @@ func NewBackupManager(cfg BackupConfig) (*BackupManager, error) {
 		localIP = detectLocalIP()
 	}
 
+	var authKeyCopy []byte
+	if len(cfg.AuthKey) > 0 {
+		authKeyCopy = append([]byte(nil), cfg.AuthKey...)
+	}
 	bm := &BackupManager{
 		port:              port,
 		priority:          cfg.Priority,
@@ -166,6 +252,8 @@ func NewBackupManager(cfg BackupConfig) (*BackupManager, error) {
 		dnsRefreshPeriod:  dnsRefresh,
 		listenAddr:        strings.TrimSpace(cfg.ListenAddr),
 		localIP:           localIP,
+		authKey:           authKeyCopy,
+		enableIPv6:        cfg.EnableIPv6,
 		nowMsFn:           cfg.NowFunc,
 		status:            BackupStatusMaster,
 	}
@@ -278,11 +366,24 @@ func (bm *BackupManager) bindLocked() error {
 	if addrStr == "" {
 		addrStr = fmt.Sprintf(":%d", bm.port)
 	}
-	udpAddr, err := net.ResolveUDPAddr("udp", addrStr)
+	network := "udp"
+	if !bm.enableIPv6 {
+		host, _, err := net.SplitHostPort(strings.TrimSpace(addrStr))
+		isV6 := false
+		if err == nil && host != "" {
+			if a, perr := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")); perr == nil && a.Is6() && !a.Is4In6() {
+				isV6 = true
+			}
+		}
+		if !isV6 {
+			network = "udp4"
+		}
+	}
+	udpAddr, err := net.ResolveUDPAddr(network, addrStr)
 	if err != nil {
 		return fmt.Errorf("resolve backup listen addr %q: %w", addrStr, err)
 	}
-	conn, err := net.ListenUDP("udp", udpAddr)
+	conn, err := net.ListenUDP(network, udpAddr)
 	if err != nil {
 		return fmt.Errorf("listen backup udp %q: %w", addrStr, err)
 	}
@@ -332,7 +433,12 @@ func (bm *BackupManager) Start() error {
 		"localIP", bm.localIP,
 		"priority", bm.priority,
 		"members", memberCount,
-		"keepAliveMs", bm.keepAliveInterval.Milliseconds())
+		"keepAliveMs", bm.keepAliveInterval.Milliseconds(),
+		"authenticated", len(bm.authKey) > 0)
+	if len(bm.authKey) == 0 && isWildcardUDPAddr(bm.listenAddr) {
+		log.Warn("Backup manager listening on wildcard UDP without --backup.auth-key; ensure the backup port is firewalled to trusted SR peers only or configure --backup.auth-key and --backup.listen-addr",
+			"listen", localAddr)
+	}
 
 	bm.wg.Add(2)
 	go bm.readLoop()
@@ -402,7 +508,9 @@ func (bm *BackupManager) HandleKeepAlive(peerIP string, peerPort int, flag bool,
 	defer bm.mu.Unlock()
 
 	if !bm.isMemberLocked(peerIP, peerPort) {
-		log.Warn("Ignoring backup keep-alive from non-member", "peerIP", peerIP, "peerPort", peerPort)
+		bm.logSampledWarn(&bm.nonMemberWarnDrops, &bm.lastNonMemberNanos,
+			"Ignoring backup keep-alive from non-member",
+			"peerIP", peerIP, "peerPort", peerPort)
 		return false
 	}
 
@@ -469,7 +577,15 @@ func (bm *BackupManager) Tick() {
 	if status == BackupStatusSlave || conn == nil || len(targets) == 0 {
 		return
 	}
-	pkt, err := EncodeKeepAlive(status == BackupStatusMaster, bm.priority)
+	var (
+		pkt []byte
+		err error
+	)
+	if len(bm.authKey) > 0 {
+		pkt, err = EncodeAuthenticatedKeepAlive(status == BackupStatusMaster, bm.priority, bm.nowMs(), bm.authKey)
+	} else {
+		pkt, err = EncodeKeepAlive(status == BackupStatusMaster, bm.priority)
+	}
 	if err != nil {
 		log.Warn("Failed to encode backup keep-alive", "err", err)
 		return
@@ -528,13 +644,59 @@ func (bm *BackupManager) readLoop() {
 			log.Debug("Backup UDP read error", "err", err)
 			continue
 		}
-		flag, priority, err := DecodeKeepAlive(buf[:n])
+		var (
+			flag     bool
+			priority int32
+		)
+		if len(bm.authKey) > 0 {
+			flag, priority, err = DecodeAuthenticatedKeepAlive(buf[:n], bm.authKey, bm.nowMs())
+		} else {
+			flag, priority, err = DecodeKeepAlive(buf[:n])
+		}
 		if err != nil {
-			log.Warn("Malformed backup UDP packet", "from", sender.String(), "len", n, "err", err)
+			bm.logSampledWarn(&bm.badPacketWarnDrops, &bm.lastBadWarnNanos,
+				"Malformed or unauthenticated backup UDP packet",
+				"from", sender.String(), "len", n, "err", err)
 			continue
 		}
 		bm.HandleKeepAlive(sender.IP.String(), sender.Port, flag, priority)
 	}
+}
+
+func (bm *BackupManager) logSampledWarn(suppressed *atomic.Uint64, lastNanos *atomic.Int64, msg string, attrs ...any) {
+	now := time.Now()
+	last := lastNanos.Load()
+	if last != 0 && now.Sub(time.Unix(0, last)) < backupWarnLogInterval {
+		suppressed.Add(1)
+		return
+	}
+	if !lastNanos.CompareAndSwap(last, now.UnixNano()) {
+		suppressed.Add(1)
+		return
+	}
+	if prev := suppressed.Swap(0); prev > 0 {
+		attrs = append(attrs, "suppressedSinceLastReport", prev)
+	}
+	log.Warn(msg, attrs...)
+}
+
+func isWildcardUDPAddr(addrStr string) bool {
+	s := strings.TrimSpace(addrStr)
+	if s == "" {
+		return true
+	}
+	host, _, err := net.SplitHostPort(s)
+	if err != nil {
+		return true
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(host), "["), "]")
+	if host == "" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsUnspecified()
+	}
+	return false
 }
 
 func (bm *BackupManager) dnsRefreshLoop() {

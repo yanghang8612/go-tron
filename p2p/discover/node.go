@@ -4,10 +4,65 @@ import (
 	"crypto/rand"
 	"math/bits"
 	"net"
+	"net/netip"
+	"strings"
 	"time"
 
 	discoverpb "github.com/tronprotocol/go-tron/proto/core"
 )
+
+const (
+	// MaxIPv4AddressLength matches libp2p NetUtil.MAX_IPV4_ADDRESS_LENGTH.
+	MaxIPv4AddressLength = 15
+	// MaxIPv6AddressLength matches libp2p NetUtil.MAX_IPV6_ADDRESS_LENGTH.
+	MaxIPv6AddressLength = 45
+)
+
+func isValidIPv4Bytes(ipv4 []byte) bool {
+	if len(ipv4) == 0 || len(ipv4) > MaxIPv4AddressLength {
+		return false
+	}
+	addr, err := netip.ParseAddr(string(ipv4))
+	return err == nil && addr.Is4() && !addr.IsUnspecified() && !addr.IsMulticast() && addr.As4()[0] != 0
+}
+
+func isValidIPv6Bytes(ipv6 []byte) bool {
+	if len(ipv6) == 0 || len(ipv6) > MaxIPv6AddressLength {
+		return false
+	}
+	s := string(ipv6)
+	if strings.ContainsRune(s, '%') {
+		return false
+	}
+	addr, err := netip.ParseAddr(s)
+	return err == nil && addr.Is6() && !addr.Is4In6() && !addr.IsUnspecified() && !addr.IsMulticast()
+}
+
+// ValidAddressFields validates raw IPv4/IPv6 byte bounds and IPv6 syntax before
+// constructing a Node (matching libp2p 2.3.0 NetUtil.validAddressFields).
+// Matches java-tron Node.java: an invalid/unspecified IPv4 such as "0.0.0.0" is
+// ignored when a valid IPv6 address is present.
+func ValidAddressFields(ipv4, ipv6 []byte) bool {
+	if len(ipv4) > MaxIPv4AddressLength || len(ipv6) > MaxIPv6AddressLength {
+		return false
+	}
+	if len(ipv6) > 0 && !isValidIPv6Bytes(ipv6) {
+		return false
+	}
+	return true
+}
+
+// ValidEndpoint validates raw address bounds, node ID length, and port range
+// before converting an Endpoint into a Node.
+func ValidEndpoint(ep *discoverpb.Endpoint) bool {
+	if ep == nil || len(ep.NodeId) != NodeIDLen || ep.Port <= 0 || ep.Port > 65535 {
+		return false
+	}
+	if !ValidAddressFields(ep.Address, ep.AddressIpv6) {
+		return false
+	}
+	return isValidIPv4Bytes(ep.Address) || isValidIPv6Bytes(ep.AddressIpv6)
+}
 
 // NodeIDLen is java-tron libp2p's Constant.NODE_ID_LEN.
 const NodeIDLen = 64
@@ -50,19 +105,24 @@ func (n *Node) Endpoint() *discoverpb.Endpoint {
 }
 
 // EndpointToNode converts a proto Endpoint back to a Node.
-// Parses the ASCII string addresses back into net.IP fields. Returns nil if ep is nil.
+// Parses the ASCII string addresses back into net.IP fields. Returns nil if ep is nil
+// or carries oversized/malformed address fields.
 func EndpointToNode(ep *discoverpb.Endpoint) *Node {
-	if ep == nil {
+	if ep == nil || !ValidAddressFields(ep.Address, ep.AddressIpv6) {
 		return nil
 	}
 	n := &Node{ID: ep.NodeId, Port: int(ep.Port)}
 	if len(ep.Address) > 0 {
-		if ip := net.ParseIP(string(ep.Address)); ip != nil && !ip.IsUnspecified() {
-			n.IP = ip
+		if addr, err := netip.ParseAddr(string(ep.Address)); err == nil && addr.Is4() && !addr.IsUnspecified() {
+			ip4 := addr.As4()
+			n.IP = net.IPv4(ip4[0], ip4[1], ip4[2], ip4[3])
 		}
 	}
 	if len(ep.AddressIpv6) > 0 {
-		if v6 := net.ParseIP(string(ep.AddressIpv6)); v6 != nil && v6.To4() == nil && !v6.IsUnspecified() {
+		if addr, err := netip.ParseAddr(string(ep.AddressIpv6)); err == nil && addr.Is6() && !addr.Is4In6() && !addr.IsUnspecified() {
+			ip16 := addr.As16()
+			v6 := make(net.IP, net.IPv6len)
+			copy(v6, ip16[:])
 			n.IPv6 = v6
 			if n.IP == nil {
 				n.IP = v6

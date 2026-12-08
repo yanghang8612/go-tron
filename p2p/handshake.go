@@ -2,12 +2,71 @@ package p2p
 
 import (
 	"fmt"
+	"net/netip"
+	"strings"
 	"time"
 
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	p2ppb "github.com/tronprotocol/go-tron/proto/p2p"
 	"google.golang.org/protobuf/proto"
 )
+
+const (
+	// MaxIPv4AddressLength matches libp2p NetUtil.MAX_IPV4_ADDRESS_LENGTH ("255.255.255.255").
+	MaxIPv4AddressLength = 15
+	// MaxIPv6AddressLength matches libp2p NetUtil.MAX_IPV6_ADDRESS_LENGTH.
+	MaxIPv6AddressLength = 45
+)
+
+var protoUnmarshalDiscardUnknown = proto.UnmarshalOptions{DiscardUnknown: true}
+
+func isValidIPv4Bytes(ipv4 []byte) bool {
+	if len(ipv4) == 0 || len(ipv4) > MaxIPv4AddressLength {
+		return false
+	}
+	addr, err := netip.ParseAddr(string(ipv4))
+	return err == nil && addr.Is4() && !addr.IsUnspecified() && !addr.IsMulticast() && addr.As4()[0] != 0
+}
+
+func isValidIPv6Bytes(ipv6 []byte) bool {
+	if len(ipv6) == 0 || len(ipv6) > MaxIPv6AddressLength {
+		return false
+	}
+	s := string(ipv6)
+	if strings.ContainsRune(s, '%') {
+		return false
+	}
+	addr, err := netip.ParseAddr(s)
+	return err == nil && addr.Is6() && !addr.Is4In6() && !addr.IsUnspecified() && !addr.IsMulticast()
+}
+
+// ValidateEndpointAddressFields checks raw IPv4/IPv6 byte bounds and IPv6 syntax
+// before constructing a peer/node record, matching libp2p 2.3.0 NetUtil.validAddressFields.
+func ValidateEndpointAddressFields(ipv4, ipv6 []byte) bool {
+	if len(ipv4) > MaxIPv4AddressLength || len(ipv6) > MaxIPv6AddressLength {
+		return false
+	}
+	if len(ipv6) > 0 && !isValidIPv6Bytes(ipv6) {
+		return false
+	}
+	return true
+}
+
+// ValidateEndpoint checks that ep carries a valid 64-byte node ID, bounded
+// IPv4/IPv6 address fields (with at least one valid IPv4 or IPv6 address),
+// and a valid port (1..65535), matching libp2p 2.3.0 NetUtil.validAddressFields + validNode.
+func ValidateEndpoint(ep *corepb.Endpoint) bool {
+	if ep == nil || len(ep.NodeId) != 64 {
+		return false
+	}
+	if ep.Port <= 0 || ep.Port > 65535 {
+		return false
+	}
+	if !ValidateEndpointAddressFields(ep.Address, ep.AddressIpv6) {
+		return false
+	}
+	return isValidIPv4Bytes(ep.Address) || isValidIPv6Bytes(ep.AddressIpv6)
+}
 
 // ── DisconnectCode (HelloMessage.code, libp2p:2.2.9) ─────────────────────────
 
@@ -92,10 +151,10 @@ func EncodeHello(msg *p2ppb.HelloMessage) ([]byte, error) {
 	return proto.Marshal(msg)
 }
 
-// ParseHello deserializes a HelloMessage payload.
+// ParseHello deserializes a HelloMessage payload, discarding unknown fields.
 func ParseHello(payload []byte) (*p2ppb.HelloMessage, error) {
 	var msg p2ppb.HelloMessage
-	if err := proto.Unmarshal(payload, &msg); err != nil {
+	if err := protoUnmarshalDiscardUnknown.Unmarshal(payload, &msg); err != nil {
 		return nil, fmt.Errorf("parse hello: %w", err)
 	}
 	return &msg, nil
@@ -110,7 +169,7 @@ func ParseHello(payload []byte) (*p2ppb.HelloMessage, error) {
 // HandshakeService rejects non-zero Hello.code and networkId mismatches, while
 // version >= 0 negotiates CompressMessage framing via SupportCompress.
 func ValidateHello(peer *p2ppb.HelloMessage, ourNetworkID, ourVersion int32, now time.Time) p2ppb.DisconnectReason {
-	if peer == nil || peer.From == nil || len(peer.From.NodeId) != 64 {
+	if peer == nil || !ValidateEndpoint(peer.From) {
 		return p2ppb.DisconnectReason_BAD_MESSAGE
 	}
 	if peer.Code != DisconnectCodeNormal {
@@ -123,6 +182,11 @@ func ValidateHello(peer *p2ppb.HelloMessage, ourNetworkID, ourVersion int32, now
 		return p2ppb.DisconnectReason_DIFFERENT_VERSION
 	}
 	return p2ppb.DisconnectReason_PEER_QUITING // "0" = accept
+}
+
+// ValidateStatus checks a libp2p STATUS message's sender endpoint.
+func ValidateStatus(msg *p2ppb.StatusMessage) bool {
+	return msg != nil && ValidateEndpoint(msg.From)
 }
 
 // ── StatusMessage (STATUS, 0xFC) ──────────────────────────────────────────────
@@ -146,7 +210,7 @@ func EncodeStatus(msg *p2ppb.StatusMessage) ([]byte, error) { return proto.Marsh
 
 func ParseStatus(payload []byte) (*p2ppb.StatusMessage, error) {
 	var msg p2ppb.StatusMessage
-	if err := proto.Unmarshal(payload, &msg); err != nil {
+	if err := protoUnmarshalDiscardUnknown.Unmarshal(payload, &msg); err != nil {
 		return nil, fmt.Errorf("parse status: %w", err)
 	}
 	return &msg, nil
@@ -162,7 +226,7 @@ func EncodeKeepAlive(msg *p2ppb.KeepAliveMessage) ([]byte, error) { return proto
 
 func ParseKeepAlive(payload []byte) (*p2ppb.KeepAliveMessage, error) {
 	var msg p2ppb.KeepAliveMessage
-	if err := proto.Unmarshal(payload, &msg); err != nil {
+	if err := protoUnmarshalDiscardUnknown.Unmarshal(payload, &msg); err != nil {
 		return nil, fmt.Errorf("parse keepalive: %w", err)
 	}
 	return &msg, nil
@@ -180,7 +244,7 @@ func EncodeDisconnect(msg *p2ppb.P2PDisconnectMessage) ([]byte, error) {
 
 func ParseDisconnect(payload []byte) (*p2ppb.P2PDisconnectMessage, error) {
 	var msg p2ppb.P2PDisconnectMessage
-	if err := proto.Unmarshal(payload, &msg); err != nil {
+	if err := protoUnmarshalDiscardUnknown.Unmarshal(payload, &msg); err != nil {
 		return nil, fmt.Errorf("parse disconnect: %w", err)
 	}
 	return &msg, nil

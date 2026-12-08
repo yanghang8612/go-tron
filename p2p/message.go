@@ -7,7 +7,8 @@ import (
 
 // MaxHandshakeMessageSize bounds pre-handshake HANDSHAKE_HELLO and STATUS frames
 // so unauthenticated connections cannot force large buffer allocations.
-const MaxHandshakeMessageSize uint32 = 64 << 10
+// Matches libp2p release-v2.3.0 Parameter.MAX_PRE_HANDSHAKE_LENGTH (1024 bytes).
+const MaxHandshakeMessageSize uint32 = 1024
 
 // WriteMsg writes one framed message: varint32(1+len(payload)) || code || payload.
 // `length` covers the type byte and the payload. Max total frame = MaxMessageSize (5 MB).

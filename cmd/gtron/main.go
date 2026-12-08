@@ -206,6 +206,14 @@ var (
 		Name:  "backup.local-ip",
 		Usage: "Override local IP used in SR backup equal-priority tie-breaking (recommended when peering with java-tron across NAT or Debian 127.0.1.1)",
 	}
+	backupListenAddrFlag = &cli.StringFlag{
+		Name:  "backup.listen-addr",
+		Usage: "UDP bind address for SR backup failover (default \":<backup.port>\"; bind to a private/VPN interface when possible)",
+	}
+	backupAuthKeyFlag = &cli.StringFlag{
+		Name:  "backup.auth-key",
+		Usage: "Optional shared secret for HMAC-SHA256 authenticated SR backup keep-alive packets (rejects unauthenticated legacy 0x05 packets when set)",
+	}
 	devFlag = &cli.BoolFlag{
 		Name:  "dev",
 		Usage: "Dev mode: single-witness chain using the provided witness key",
@@ -603,6 +611,8 @@ var app = &cli.App{
 		backupPortFlag,
 		backupKeepAliveFlag,
 		backupLocalIPFlag,
+		backupListenAddrFlag,
+		backupAuthKeyFlag,
 		devFlag,
 		devFullFeaturesFlag,
 		devMaintenanceIntervalFlag,
@@ -1277,6 +1287,14 @@ func gtron(ctx *cli.Context) error {
 		closeStores()
 		return err
 	}
+	if !cfg.EnableIPv6 && externalIPv6 != "" {
+		nodeLog.Warn("Ignoring --external.ipv6 because --p2p.enable-ipv6 is disabled", "ipv6", externalIPv6)
+		externalIPv6 = ""
+	}
+	if err := validateDNSTreeURLs(cfg.DNSTreeURLs); err != nil {
+		closeStores()
+		return err
+	}
 	isCustomOrDev := ctx.String("genesis") != "" || ctx.Bool("dev")
 	if externalIP == "" {
 		if !isCustomOrDev {
@@ -1310,8 +1328,8 @@ func gtron(ctx *cli.Context) error {
 	if discoverPort == 0 {
 		discoverPort = cfg.P2PPort
 	}
-	discSvc, err := discover.NewService(
-		fmt.Sprintf(":%d", discoverPort), nodeID, networkID, nil,
+	discSvc, err := discover.NewServiceWithIPv6(
+		fmt.Sprintf(":%d", discoverPort), nodeID, networkID, cfg.EnableIPv6, nil,
 	)
 	if err != nil {
 		closeStores()
@@ -2021,12 +2039,19 @@ func gtron(ctx *cli.Context) error {
 				nodeLog.Warn("SR backup priority <= 0 is incompatible with java-tron PacketDecoder (1-byte priority=0 BackupMessage frames are dropped); configure --backup.priority >= 1",
 					"priority", prio)
 			}
+			var backupAuthKey []byte
+			if keyStr := strings.TrimSpace(ctx.String("backup.auth-key")); keyStr != "" {
+				backupAuthKey = []byte(keyStr)
+			}
 			bm, err := producer.NewBackupManager(producer.BackupConfig{
 				Port:              ctx.Int("backup.port"),
 				Priority:          int32(ctx.Int("backup.priority")),
 				KeepAliveInterval: time.Duration(ctx.Int("backup.keepalive")) * time.Millisecond,
 				Members:           backupMembers,
+				ListenAddr:        strings.TrimSpace(ctx.String("backup.listen-addr")),
 				LocalIP:           strings.TrimSpace(ctx.String("backup.local-ip")),
+				AuthKey:           backupAuthKey,
+				EnableIPv6:        cfg.EnableIPv6,
 			})
 			if err != nil {
 				closeStores()
