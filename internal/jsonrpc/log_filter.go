@@ -19,20 +19,60 @@ type logFilterArgs struct {
 	Topics    json.RawMessage `json:"topics"`
 }
 
+// MaxLogBlockRange is the default block-number difference for log scans.
+const MaxLogBlockRange = 5000
+
+// DefaultMaxSubTopics is the default maximum OR-topic alternatives per topic position.
+const DefaultMaxSubTopics = 1000
+
+// LogQueryLimits configures JSON-RPC eth_getLogs / filter / subscription limits.
+// Zero fields inherit MaxLogBlockRange and DefaultMaxSubTopics.
+type LogQueryLimits struct {
+	MaxBlockRange uint64
+	MaxSubTopics  int
+}
+
+// DefaultLogQueryLimits returns the default log query limits.
+func DefaultLogQueryLimits() LogQueryLimits {
+	return LogQueryLimits{
+		MaxBlockRange: MaxLogBlockRange,
+		MaxSubTopics:  DefaultMaxSubTopics,
+	}
+}
+
+func (l LogQueryLimits) normalized() LogQueryLimits {
+	if l.MaxBlockRange == 0 {
+		l.MaxBlockRange = MaxLogBlockRange
+	}
+	if l.MaxSubTopics <= 0 {
+		l.MaxSubTopics = DefaultMaxSubTopics
+	}
+	return l
+}
+
 // parseLogFilterJSON parses an eth filter object into the shared LogFilter
 // shape used by eth_getLogs, eth_newFilter, and log subscriptions. When
 // resolveLatest is nil, "latest"/"pending" tags remain as the parseBlockParam
 // sentinel; this preserves subscription filter behavior, which does not bind
 // a backend head at subscription creation time.
 func parseLogFilterJSON(raw json.RawMessage, resolveLatest func() uint64) (LogFilter, error) {
+	return parseLogFilterJSONWithLimits(raw, resolveLatest, DefaultLogQueryLimits())
+}
+
+func parseLogFilterJSONWithLimits(raw json.RawMessage, resolveLatest func() uint64, limits LogQueryLimits) (LogFilter, error) {
 	var obj logFilterArgs
 	if err := json.Unmarshal(raw, &obj); err != nil {
 		return LogFilter{}, fmt.Errorf("invalid filter: %w", err)
 	}
-	return logFilterFromArgs(obj, resolveLatest, nil)
+	return logFilterFromArgsWithLimits(obj, resolveLatest, nil, limits)
 }
 
 func logFilterFromArgs(obj logFilterArgs, resolveLatest, resolveFinalized func() uint64) (LogFilter, error) {
+	return logFilterFromArgsWithLimits(obj, resolveLatest, resolveFinalized, DefaultLogQueryLimits())
+}
+
+func logFilterFromArgsWithLimits(obj logFilterArgs, resolveLatest, resolveFinalized func() uint64, limits LogQueryLimits) (LogFilter, error) {
+	limits = limits.normalized()
 	if resolveFinalized == nil &&
 		(strings.EqualFold(obj.FromBlock, "finalized") || strings.EqualFold(obj.ToBlock, "finalized")) {
 		return LogFilter{}, &invalidParamsError{message: "invalid block range"}
@@ -93,9 +133,8 @@ func logFilterFromArgs(obj logFilterArgs, resolveLatest, resolveFinalized func()
 					copy(h[:], common.FromHex(single))
 					filter.Topics[i] = []common.Hash{h}
 				} else if json.Unmarshal(rt, &multi) == nil {
-					const maxSubTopics = 1000
-					if len(multi) > maxSubTopics {
-						return filter, &invalidParamsError{message: fmt.Sprintf("exceed max topics: %d", maxSubTopics)}
+					if len(multi) > limits.MaxSubTopics {
+						return filter, &invalidParamsError{message: fmt.Sprintf("exceed max topics: %d", limits.MaxSubTopics)}
 					}
 					for _, s := range multi {
 						var h common.Hash
@@ -110,10 +149,11 @@ func logFilterFromArgs(obj logFilterArgs, resolveLatest, resolveFinalized func()
 	return filter, nil
 }
 
-// MaxLogBlockRange is the default block-number difference for log scans.
-const MaxLogBlockRange = 5000
-
 func rpcLogFilter(obj logFilterArgs, head uint64, resolveFinalized func() uint64) (LogFilter, error) {
+	return rpcLogFilterWithLimits(obj, head, resolveFinalized, DefaultLogQueryLimits())
+}
+
+func rpcLogFilterWithLimits(obj logFilterArgs, head uint64, resolveFinalized func() uint64, limits LogQueryLimits) (LogFilter, error) {
 	if obj.BlockHash != "" && (obj.FromBlock != "" || obj.ToBlock != "") {
 		return LogFilter{}, &invalidParamsError{message: "cannot specify both BlockHash and FromBlock/ToBlock, choose one or the other"}
 	}
@@ -124,7 +164,7 @@ func rpcLogFilter(obj logFilterArgs, head uint64, resolveFinalized func() uint64
 		// An open end follows the head when a stored filter is queried.
 		obj.ToBlock = ""
 	}
-	filter, err := logFilterFromArgs(obj, func() uint64 { return head }, resolveFinalized)
+	filter, err := logFilterFromArgsWithLimits(obj, func() uint64 { return head }, resolveFinalized, limits)
 	if err != nil || filter.BlockHash != nil {
 		return filter, err
 	}
@@ -142,6 +182,13 @@ func rpcLogFilter(obj logFilterArgs, head uint64, resolveFinalized func() uint64
 }
 
 func validateLogBlockRange(filter LogFilter, head uint64) error {
+	return validateLogBlockRangeWithLimit(filter, head, MaxLogBlockRange)
+}
+
+func validateLogBlockRangeWithLimit(filter LogFilter, head uint64, maxRange uint64) error {
+	if maxRange == 0 {
+		maxRange = MaxLogBlockRange
+	}
 	if filter.BlockHash != nil || filter.FromBlock == nil {
 		return nil
 	}
@@ -149,8 +196,8 @@ func validateLogBlockRange(filter LogFilter, head uint64) error {
 	if filter.ToBlock != nil {
 		to = min(to, *filter.ToBlock)
 	}
-	if to > *filter.FromBlock && to-*filter.FromBlock > MaxLogBlockRange {
-		return &invalidParamsError{message: fmt.Sprintf("exceed max block range: %d", MaxLogBlockRange)}
+	if to > *filter.FromBlock && to-*filter.FromBlock > maxRange {
+		return &invalidParamsError{message: fmt.Sprintf("exceed max block range: %d", maxRange)}
 	}
 	return nil
 }
@@ -159,4 +206,8 @@ func validateLogBlockRange(filter LogFilter, head uint64) error {
 // as a small wrapper for the subscription code path.
 func parseLogFilterObject(raw json.RawMessage) (LogFilter, error) {
 	return parseLogFilterJSON(raw, nil)
+}
+
+func parseLogFilterObjectWithLimits(raw json.RawMessage, limits LogQueryLimits) (LogFilter, error) {
+	return parseLogFilterJSONWithLimits(raw, nil, limits)
 }

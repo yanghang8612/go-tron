@@ -31,13 +31,15 @@ Environment=GOGC=100
 # Async commit pipeline
 Environment=GTRON_ASYNC_COMMIT_DEPTH=4
 
+# Note: --exec.parallel-transfers is intentionally omitted from the default
+# production template while boundary serial re-verification remains active,
+# keeping serial Pebble GetCursor storage-scope reuse enabled on every block.
 ExecStart=/data/gtron/go-tron/build/bin/gtron \
     --datadir /data/gtron/main/datadir \
     --prune.mode snap \
     --sync.async-commit \
     --p2p.port 18890 \
     --external.ip <YOUR_EXTERNAL_IP> \
-    --exec.parallel-transfers \
     --http.port 8090 \
     --jsonrpc.port 8545 \
     --grpc.port 50051 \

@@ -34,23 +34,30 @@ type filter struct {
 // FilterManager tracks active eth_newFilter / eth_newBlockFilter subscriptions.
 // It subscribes to new blocks from the backend and fans out to registered filters.
 type FilterManager struct {
-	mu      sync.Mutex
-	filters map[string]*filter
-	backend Backend
-	subMgr  *SubscriptionManager // optional; notified after poll filters on each block
-	blockCh chan *types.Block
-	eventCh chan []FilterBlockEvent
-	quit    chan struct{}
-	wg      sync.WaitGroup
+	mu        sync.Mutex
+	filters   map[string]*filter
+	backend   Backend
+	subMgr    *SubscriptionManager // optional; notified after poll filters on each block
+	logLimits LogQueryLimits
+	blockCh   chan *types.Block
+	eventCh   chan []FilterBlockEvent
+	quit      chan struct{}
+	wg        sync.WaitGroup
 }
 
 // NewFilterManager creates a FilterManager backed by the given backend.
 func NewFilterManager(backend Backend) *FilterManager {
+	return NewFilterManagerWithLimits(backend, DefaultLogQueryLimits())
+}
+
+// NewFilterManagerWithLimits creates a FilterManager with explicit log query limits.
+func NewFilterManagerWithLimits(backend Backend, limits LogQueryLimits) *FilterManager {
 	return &FilterManager{
-		filters: make(map[string]*filter),
-		backend: backend,
-		blockCh: make(chan *types.Block, 64),
-		quit:    make(chan struct{}),
+		filters:   make(map[string]*filter),
+		backend:   backend,
+		logLimits: limits.normalized(),
+		blockCh:   make(chan *types.Block, 64),
+		quit:      make(chan struct{}),
 	}
 }
 
@@ -303,7 +310,7 @@ func (fm *FilterManager) GetFilterLogs(id string) ([]*RPCLog, error) {
 	f.lastPoll = time.Now()
 	fm.mu.Unlock()
 
-	if err := validateLogBlockRange(lf, fm.backend.BlockNumber()); err != nil {
+	if err := validateLogBlockRangeWithLimit(lf, fm.backend.BlockNumber(), fm.logLimits.normalized().MaxBlockRange); err != nil {
 		return nil, err
 	}
 	logs, err := fm.backend.GetLogs(lf)

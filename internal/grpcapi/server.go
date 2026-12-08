@@ -3,6 +3,7 @@ package grpcapi
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -93,10 +94,7 @@ func (s *Server) GetBlockByNum(_ context.Context, in *apipb.NumberMessage) (*cor
 	}
 	block, err := s.backend.GetBlockByNumber(uint64(in.Num))
 	if err != nil {
-		if blockLookupNotFound(err) {
-			return nil, status.Error(codes.NotFound, "block not found")
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBlockLookupError(err, "block not found")
 	}
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "block not found")
@@ -126,6 +124,9 @@ func (s *Server) GetAccount(_ context.Context, in *corepb.Account) (*corepb.Acco
 func (s *Server) GetAccountBalance(_ context.Context, in *contractpb.AccountBalanceRequest) (*contractpb.AccountBalanceResponse, error) {
 	resp, err := s.backend.GetAccountBalanceTrace(in)
 	if err != nil {
+		if isPrunedHistoryError(err) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	return resp, nil
@@ -134,6 +135,9 @@ func (s *Server) GetAccountBalance(_ context.Context, in *contractpb.AccountBala
 func (s *Server) GetBlockBalanceTrace(_ context.Context, in *contractpb.BlockBalanceTrace_BlockIdentifier) (*contractpb.BlockBalanceTrace, error) {
 	trace, err := s.backend.GetBlockBalanceTrace(in)
 	if err != nil {
+		if isPrunedHistoryError(err) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	return trace, nil
@@ -214,10 +218,7 @@ func (s *Server) GetBlockByNum2(_ context.Context, in *apipb.NumberMessage) (*ap
 	}
 	block, err := s.backend.GetBlockByNumber(uint64(in.Num))
 	if err != nil {
-		if blockLookupNotFound(err) {
-			return nil, status.Error(codes.NotFound, "block not found")
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBlockLookupError(err, "block not found")
 	}
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "block not found")
@@ -241,10 +242,7 @@ func (s *Server) GetBlock(_ context.Context, in *apipb.BlockReq) (*apipb.BlockEx
 	if strings.EqualFold(idOrNum, "earliest") {
 		block, err := s.backend.GetBlockByNumber(0)
 		if err != nil {
-			if blockLookupNotFound(err) {
-				return nil, status.Error(codes.NotFound, "block not found")
-			}
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, grpcBlockLookupError(err, "block not found")
 		}
 		if block == nil {
 			return nil, status.Error(codes.NotFound, "block not found")
@@ -258,10 +256,7 @@ func (s *Server) GetBlock(_ context.Context, in *apipb.BlockReq) (*apipb.BlockEx
 		}
 		block, err := s.backend.GetBlockByHash(hash)
 		if err != nil {
-			if blockLookupNotFound(err) {
-				return nil, status.Error(codes.NotFound, "block not found")
-			}
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, grpcBlockLookupError(err, "block not found")
 		}
 		if block == nil {
 			return nil, status.Error(codes.NotFound, "block not found")
@@ -275,10 +270,7 @@ func (s *Server) GetBlock(_ context.Context, in *apipb.BlockReq) (*apipb.BlockEx
 	}
 	block, err := s.backend.GetBlockByNumber(num)
 	if err != nil {
-		if blockLookupNotFound(err) {
-			return nil, status.Error(codes.NotFound, "block not found")
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBlockLookupError(err, "block not found")
 	}
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "block not found")
@@ -294,10 +286,7 @@ func (s *Server) GetBlockById(_ context.Context, in *apipb.BytesMessage) (*corep
 	hash := common.BytesToHash(in.Value)
 	block, err := s.backend.GetBlockByHash(hash)
 	if err != nil {
-		if blockLookupNotFound(err) {
-			return nil, status.Error(codes.NotFound, "block not found")
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBlockLookupError(err, "block not found")
 	}
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "block not found")
@@ -316,6 +305,9 @@ func (s *Server) GetBlockByLimitNext(_ context.Context, in *apipb.BlockLimit) (*
 	}
 	blocks, err := s.backend.GetBlocksByRange(start, end)
 	if err != nil {
+		if isPrunedHistoryError(err) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
 		return &apipb.BlockList{}, nil
 	}
 	result := make([]*corepb.Block, len(blocks))
@@ -336,6 +328,9 @@ func (s *Server) GetBlockByLimitNext2(_ context.Context, in *apipb.BlockLimit) (
 	}
 	blocks, err := s.backend.GetBlocksByRange(start, end)
 	if err != nil {
+		if isPrunedHistoryError(err) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
 		return &apipb.BlockListExtention{}, nil
 	}
 	result := make([]*apipb.BlockExtention, len(blocks))
@@ -372,6 +367,9 @@ func (s *Server) GetBlockByLatestNum(_ context.Context, in *apipb.NumberMessage)
 	}
 	blocks, err := s.backend.GetBlocksByRange(start, end)
 	if err != nil {
+		if isPrunedHistoryError(err) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
 		return &apipb.BlockList{}, nil
 	}
 	result := make([]*corepb.Block, len(blocks))
@@ -401,6 +399,9 @@ func (s *Server) GetBlockByLatestNum2(_ context.Context, in *apipb.NumberMessage
 	}
 	blocks, err := s.backend.GetBlocksByRange(start, end)
 	if err != nil {
+		if isPrunedHistoryError(err) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
 		return &apipb.BlockListExtention{}, nil
 	}
 	result := make([]*apipb.BlockExtention, len(blocks))
@@ -417,10 +418,7 @@ func (s *Server) GetTransactionCountByBlockNum(_ context.Context, in *apipb.Numb
 	}
 	block, err := s.backend.GetBlockByNumber(uint64(in.Num))
 	if err != nil {
-		if blockLookupNotFound(err) {
-			return nil, status.Error(codes.NotFound, "block not found")
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBlockLookupError(err, "block not found")
 	}
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "block not found")
@@ -1017,7 +1015,25 @@ func transactionLookupNotFound(err error) bool {
 	return msg == "transaction not found" || msg == "transaction info not found"
 }
 
+func isPrunedHistoryError(err error) bool {
+	var pruned interface{ PrunedHistory() bool }
+	return errors.As(err, &pruned) && pruned.PrunedHistory()
+}
+
+func grpcBlockLookupError(err error, notFoundMsg string) error {
+	if isPrunedHistoryError(err) {
+		return status.Error(codes.FailedPrecondition, err.Error())
+	}
+	if blockLookupNotFound(err) {
+		return status.Error(codes.NotFound, notFoundMsg)
+	}
+	return status.Error(codes.Internal, err.Error())
+}
+
 func blockLookupNotFound(err error) bool {
+	if isPrunedHistoryError(err) {
+		return false
+	}
 	return readLookupMiss(err)
 }
 
@@ -1082,6 +1098,9 @@ func (s *Server) GetTransactionInfoByBlockNum(_ context.Context, in *apipb.Numbe
 	}
 	infos, err := s.backend.GetTransactionInfoByBlockNum(uint64(in.Num))
 	if err != nil {
+		if isPrunedHistoryError(err) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	return &apipb.TransactionInfoList{TransactionInfo: infos}, nil

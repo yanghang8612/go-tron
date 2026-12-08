@@ -46,11 +46,15 @@ func (d *DebugAPI) TraceCall(ctx context.Context, tx callArgs, block *string, co
 	if err != nil {
 		return nil, err
 	}
+	callData, err := tx.callData()
+	if err != nil {
+		return nil, err
+	}
 	blockNumber, err := d.resolveTraceBlock(block)
 	if err != nil {
 		return nil, err
 	}
-	return d.backend.TraceCallContext(ctx, from, &to, common.FromHex(tx.Data), parseCallValue(tx.Value), blockNumber, config)
+	return d.backend.TraceCallContext(ctx, from, &to, callData, parseCallValue(tx.Value), blockNumber, config)
 }
 
 // TraceTransaction serves debug_traceTransaction: re-execute a historical
@@ -93,13 +97,13 @@ func (d *DebugAPI) TraceBlockByHash(ctx context.Context, hashHex string, config 
 }
 
 // resolveTraceBlock maps a block tag to a *uint64 block number: a nil/empty tag
-// or "latest"/"pending" selects head (nil); otherwise the parsed number. It
-// mirrors EthAPI.resolveBlock's sentinel handling.
+// or "latest"/"pending" selects head (nil); "finalized" resolves to the latest
+// solidified block; otherwise the parsed number.
 func (d *DebugAPI) resolveTraceBlock(block *string) (*uint64, error) {
 	if block == nil || *block == "" {
 		return nil, nil
 	}
-	num, err := parseBlockParam(*block)
+	num, err := parseBlockLookupParam(*block, d.backend.SolidifiedBlockNum)
 	if err != nil {
 		return nil, err
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/pruning"
+	"github.com/urfave/cli/v2"
 )
 
 func postingPruneEnabled(value string) (bool, error) {
@@ -24,6 +25,21 @@ func postingPruneEnabled(value string) (bool, error) {
 	default:
 		return false, fmt.Errorf("GTRON_POSTING_PRUNE must be 0 or 1")
 	}
+}
+
+// resolvePostingPruneOption resolves whether bounded posting/directory pruning
+// is enabled, with precedence: explicit --prune.posting flag > explicit
+// GTRON_POSTING_PRUNE env var > defaultEnabled (true whenever history pruning
+// is active across full/blocks/minimal/snap/archive).
+func resolvePostingPruneOption(ctx *cli.Context, envVal string, envSet bool, defaultEnabled bool) (enabled bool, explicit bool, err error) {
+	if ctx != nil && ctx.IsSet(prunePostingFlag.Name) {
+		return ctx.Bool(prunePostingFlag.Name), true, nil
+	}
+	if envSet && envVal != "" {
+		v, err := postingPruneEnabled(envVal)
+		return v, true, err
+	}
+	return defaultEnabled, false, nil
 }
 
 func runtimePostingPruneLimits() rawdb.StateChangePostingPruneLimits {

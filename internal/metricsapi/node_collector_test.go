@@ -12,6 +12,8 @@ func TestNodeCollectorPublishesSnapshot(t *testing.T) {
 	collector := newNodeCollector(NodeSources{
 		HeadBlock:           func() uint64 { return 100 },
 		SolidifiedBlock:     func() int64 { return 92 },
+		LowestBlock:         func() uint64 { return 64 },
+		MuHashHeadBlock:     func() uint64 { return 100 },
 		ConnectedPeers:      func() int { return 9 },
 		HandshakedPeers:     func() int { return 7 },
 		PendingTransactions: func() int { return 12 },
@@ -31,6 +33,8 @@ func TestNodeCollectorPublishesSnapshot(t *testing.T) {
 		"chain/head/block":           100,
 		"chain/solidified/block":     92,
 		"chain/solidified/lag":       8,
+		"chain/lowest/block":         64,
+		"state/muhash/head/block":    100,
 		"p2p/peers/connected":        9,
 		"p2p/peers/handshaked":       7,
 		"txpool/pending":             12,

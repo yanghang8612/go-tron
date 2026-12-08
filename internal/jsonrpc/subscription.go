@@ -24,12 +24,20 @@ type wsSub struct {
 
 // SubscriptionManager tracks active WebSocket subscriptions.
 type SubscriptionManager struct {
-	mu   sync.Mutex
-	subs map[string]*wsSub
+	mu        sync.Mutex
+	subs      map[string]*wsSub
+	logLimits LogQueryLimits
 }
 
 func newSubscriptionManager() *SubscriptionManager {
-	return &SubscriptionManager{subs: make(map[string]*wsSub)}
+	return newSubscriptionManagerWithLimits(DefaultLogQueryLimits())
+}
+
+func newSubscriptionManagerWithLimits(limits LogQueryLimits) *SubscriptionManager {
+	return &SubscriptionManager{
+		subs:      make(map[string]*wsSub),
+		logLimits: limits.normalized(),
+	}
 }
 
 func (sm *SubscriptionManager) eventDemand() (block, logs bool) {
@@ -175,7 +183,7 @@ func (sm *SubscriptionManager) handleSubscribe(req rpcRequest, outCh chan<- []by
 	case "logs":
 		lf := LogFilter{}
 		if len(p) > 1 {
-			lf, err = parseLogFilterObject(p[1])
+			lf, err = parseLogFilterObjectWithLimits(p[1], sm.logLimits.normalized())
 			if err != nil {
 				return "", err
 			}

@@ -831,7 +831,13 @@ func updateAtomicMaxUint64(target *atomic.Uint64, candidate uint64) {
 }
 
 func (p *Pruner) postingBoundaryReadyForSidecarDefer() bool {
-	return p == nil || p.cfg.Policy.Mode != ModeSnap || p.cfg.SnapshotDir == "" || p.postingPruneBoundary.Load() != nil
+	if p == nil {
+		return true
+	}
+	if p.cfg.Policy.Mode != ModeSnap && !(p.cfg.Policy.Mode == ModeArchive && p.cfg.Policy.HistoryWindow > 0) {
+		return true
+	}
+	return p.cfg.SnapshotDir == "" || p.postingPruneBoundary.Load() != nil
 }
 
 // PrunePassContext runs one prune pass that can be interrupted while it is
@@ -869,11 +875,19 @@ func (p *Pruner) PrunePassContext(ctx context.Context) (stats Stats, err error) 
 		return Stats{}, err
 	}
 	// The generic hot pruner also supports stores without a Finish row. Posting
-	// reclamation requires a durable, hash-bound Finish before granting work.
+	// reclamation and range deletion require a durable, hash-bound Finish before
+	// granting work. Cold modes additionally require SnapshotDir.
 	postingProofAvailable := false
-	if p.cfg.Policy.Mode == ModeSnap && p.cfg.SnapshotDir != "" && pruneHeadHasHash {
+	coldPolicy := p.cfg.Policy.Mode == ModeSnap || p.cfg.Policy.Mode == ModeArchive
+	if pruneHeadHasHash && (p.cfg.Policy.Mode != ModeArchive || p.cfg.Policy.HistoryWindow > 0) && (!coldPolicy || p.cfg.SnapshotDir != "") {
 		finished, exists, verifyErr := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(p.chain.DB(), rawdb.StageFinish, p.canonicalBlockHash)
 		postingProofAvailable = verifyErr == nil && exists && finished >= pruneHead
+	}
+	if pruneHead == 0 && !postingProofAvailable && (p.cfg.HistoryRangePrune || p.cfg.HistorySharedChunkGC) {
+		// Before block 1 commits and writes StageFinish, genesis has no
+		// prunable history; avoid emitting spurious startup guard errors.
+		p.lastSolidifiedBlock.Store(uint64(solidified))
+		return Stats{}, nil
 	}
 	var rangeGuard func(context.Context, uint64, func() error) (bool, error)
 	var queuedRangeGuard func(context.Context, uint64, func() error) (bool, error)
@@ -960,13 +974,13 @@ func (p *Pruner) PrunePassContext(ctx context.Context) (stats Stats, err error) 
 		p.lastDomainChangeStartBlock.Store(stats.DomainChangeStartBlock)
 		p.lastDomainChangePrunedThrough.Store(stats.DomainChangePrunedThrough)
 		p.lastDomainChangePrunedThroughTx.Store(stats.DomainChangePrunedThroughTx)
-		if postingProofAvailable && stats.DomainChangePrunedThroughTx > 0 {
+		if postingProofAvailable && (stats.DomainChangePrunedThroughTx > 0 || (!coldPolicy && stats.DomainChangePrunedThrough > 0)) {
 			p.postingPruneBoundary.Store(&PostingPruneBoundary{
 				PrunedThrough: stats.DomainChangePrunedThrough,
 				ProofHead:     pruneHead, ProofHash: pruneHeadHash,
 			})
 		}
-	} else if postingProofAvailable && stats.VerifiedHotPrunedThrough > 0 && stats.VerifiedHotPrunedThroughTx > 0 {
+	} else if postingProofAvailable && stats.VerifiedHotPrunedThrough > 0 && (stats.VerifiedHotPrunedThroughTx > 0 || !coldPolicy) {
 		updateAtomicMaxUint64(&p.lastDomainChangePrunedThrough, stats.VerifiedHotPrunedThrough)
 		updateAtomicMaxUint64(&p.lastDomainChangePrunedThroughTx, stats.VerifiedHotPrunedThroughTx)
 		p.postingPruneBoundary.Store(&PostingPruneBoundary{

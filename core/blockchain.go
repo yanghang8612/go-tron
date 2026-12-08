@@ -250,6 +250,13 @@ type BlockChain struct {
 	lastInsertNano    atomic.Int64
 	closed            atomic.Bool
 
+	// Fast-path cache for StageChainBlockExpiry so LowestBlockNum() avoids
+	// repeated uncached negative Pebble lookups on snap/archive/blocks nodes.
+	lowestBlockMu        sync.Mutex
+	lowestBlockStageInit atomic.Bool
+	lowestBlockStageGen  atomic.Uint64
+	lowestBlockStageTail atomic.Uint64
+
 	genesisBlock            *types.Block
 	genesisWitnesses        []consensus.GenesisWitnessInfo
 	activeWitnesses         atomic.Value // []tcommon.Address
@@ -349,6 +356,7 @@ type BlockChain struct {
 	asyncCommit       bool
 	parallelTransfers bool
 	parallelVM        bool
+	shadowSample      bool
 	// Node-local TransactionInfo persistence flags. All default to false,
 	// preserving gtron's historical receipt shape and matching java-tron's
 	// vm.save* defaults; operators may opt in to richer internal records.
@@ -472,6 +480,13 @@ func (bc *BlockChain) SetParallelVMExecution(enabled bool) bool {
 		parallelVMEnabledGauge.Update(0)
 	}
 	return effective
+}
+
+// SetShadowSampleExecution toggles periodic 1/64 shadow-oracle execution
+// sampling on serial blocks for diagnostic/qualification runs. Disabled by
+// default so normal serial execution pays zero shadow-oracle overhead.
+func (bc *BlockChain) SetShadowSampleExecution(enabled bool) {
+	bc.shadowSample = enabled
 }
 
 // SetInternalTransactionPersistence configures the node-local TransactionInfo
@@ -971,6 +986,44 @@ func (bc *BlockChain) GetBlockByNumber(number uint64) *types.Block {
 		return nil
 	}
 	return rawdb.ReadBlock(bc.chaindb, number)
+}
+
+// LowestBlockNum returns the lowest retained non-genesis block height when
+// direct block-history expiry (full/minimal mode) has discarded blocks
+// [1, tail), or 0 when full block history from genesis is retained. Matches
+// java-tron HelloMessage.lowestBlockNum semantics. Takes the maximum of the
+// persisted StageChainBlockExpiry row and the ancient store's effective tail so
+// a crash between ancient expiry and stage persistence never advertises stale 0.
+func (bc *BlockChain) LowestBlockNum() uint64 {
+	if bc == nil || bc.db == nil {
+		return 0
+	}
+	gen := rawdb.ChainBlockExpiryStageGeneration()
+	var stageTail uint64
+	if bc.lowestBlockStageInit.Load() && bc.lowestBlockStageGen.Load() == gen {
+		stageTail = bc.lowestBlockStageTail.Load()
+	} else {
+		bc.lowestBlockMu.Lock()
+		curGen := rawdb.ChainBlockExpiryStageGeneration()
+		if bc.lowestBlockStageInit.Load() && bc.lowestBlockStageGen.Load() == curGen {
+			stageTail = bc.lowestBlockStageTail.Load()
+		} else {
+			if tail, ok, err := rawdb.ReadChainBlockExpiryTail(bc.db); err == nil && ok {
+				stageTail = tail
+			}
+			bc.lowestBlockStageTail.Store(stageTail)
+			bc.lowestBlockStageGen.Store(curGen)
+			bc.lowestBlockStageInit.Store(true)
+		}
+		bc.lowestBlockMu.Unlock()
+	}
+	lowest := stageTail
+	if bc.chaindb != nil {
+		if tail, err := bc.chaindb.AncientTail(); err == nil && tail > lowest {
+			lowest = tail
+		}
+	}
+	return lowest
 }
 
 // BlockIDByNumber retrieves only the canonical BlockID at number. Sync
@@ -1975,6 +2028,7 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 		canonicalStorageReadScope:      true,
 		parallelTransfers:              bc.parallelTransfers && !bc.speculativeSafetyDisabled.Load(),
 		parallelVM:                     bc.parallelVM && !bc.speculativeSafetyDisabled.Load(),
+		shadowSample:                   bc.shadowSample,
 		captureBalanceTrace:            balanceTraceEnabled,
 		speculativePostOracleTestHook:  bc.speculativePostOracleTestHook,
 		speculativePreOracleTestHook:   bc.speculativePreOracleTestHook,

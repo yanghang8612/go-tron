@@ -408,6 +408,65 @@ func TestStateDomainChangePruneGuardRangeLeavesNewerAsyncRows(t *testing.T) {
 	}
 }
 
+func TestPruneGuardsHandleExpiredBoundaryBelowLowestBlockNum(t *testing.T) {
+	f := newPostingPruneGuardFixture(t)
+	// Simulate block expiry advancing StageChainBlockExpiry to block 3 and
+	// deleting expired canonical block/hash rows for blocks 1..2 while blocks
+	// 3..4 remain canonical.
+	if err := rawdb.WriteStageProgress(f.db, rawdb.StageChainBlockExpiry, 3); err != nil {
+		t.Fatal(err)
+	}
+	for _, height := range []uint64{1, 2} {
+		if err := rawdb.DeleteBlockNumberHash(f.db, height); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.DeleteBlockBody(f.db, height); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := f.bc.LowestBlockNum(); got != 3 {
+		t.Fatalf("LowestBlockNum() = %d, want 3", got)
+	}
+
+	called := false
+	ran, err := f.bc.TryWithStateDomainChangePruneGuard(context.Background(), 2, 4, f.blocks[4].Hash(), func() error {
+		called = true
+		return nil
+	})
+	if err != nil || !ran || !called {
+		t.Fatalf("range guard below LowestBlockNum failed: ran=%v called=%v err=%v", ran, called, err)
+	}
+
+	// Posting prune should also succeed when prunedThrough < LowestBlockNum(),
+	// anchoring on the verified canonical proofHead hash instead of the expired
+	// block hash.
+	chunk, nextAnchor, err := f.bc.PruneStateChangePostingChunk(
+		context.Background(), 2, 4, f.blocks[4].Hash(), common.Hash{}, nil, postingPruneGuardLimits(),
+	)
+	if err != nil {
+		t.Fatalf("posting prune below LowestBlockNum failed: %v", err)
+	}
+	if chunk.RowsDeleted != 2 || !chunk.Complete || nextAnchor != f.blocks[4].Hash() {
+		t.Fatalf("unexpected expired-boundary posting prune result: chunk=%+v anchor=%x want=%x", chunk, nextAnchor, f.blocks[4].Hash())
+	}
+
+	// Fail closed if the lowest canonical block itself is missing.
+	if err := rawdb.DeleteBlockNumberHash(f.db, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.DeleteBlockBody(f.db, 3); err != nil {
+		t.Fatal(err)
+	}
+	if ran, err := f.bc.TryWithStateDomainChangePruneGuard(context.Background(), 2, 4, f.blocks[4].Hash(), func() error { return nil }); err == nil || ran {
+		t.Fatalf("range guard with corrupt lowest block unexpectedly succeeded: ran=%v err=%v", ran, err)
+	}
+	if _, _, err := f.bc.PruneStateChangePostingChunk(
+		context.Background(), 2, 4, f.blocks[4].Hash(), common.Hash{}, nil, postingPruneGuardLimits(),
+	); err == nil {
+		t.Fatal("posting prune with corrupt lowest block unexpectedly succeeded")
+	}
+}
+
 func stateDomainChangeGuardMetricCounts(m *stateDomainChangePruneGuardMetrics) map[string]int64 {
 	return map[string]int64{
 		"attempts": m.attempts.Snapshot().Count(), "busy_index": m.busyIndex.Snapshot().Count(),

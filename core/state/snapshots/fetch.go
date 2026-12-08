@@ -24,7 +24,136 @@ const (
 	snapshotFetchMetadataLimit       = 16 << 20
 	snapshotFetchDefaultConcurrency  = 4
 	snapshotFetchMaxConcurrencyLimit = 64
+
+	defaultFetchFullBlockWindow    = 262_144
+	defaultFetchMinimalBlockWindow = 65_536
 )
+
+// FetchProfile selects which immutable segment families a remote snapshot fetch
+// downloads, mirroring Erigon 3.5 OtterSync mode-aware downloads.
+type FetchProfile string
+
+const (
+	FetchProfileAll     FetchProfile = "all"
+	FetchProfileSnap    FetchProfile = "snap"
+	FetchProfileArchive FetchProfile = "archive"
+	FetchProfileBlocks  FetchProfile = "blocks"
+	FetchProfileFull    FetchProfile = "full"
+	FetchProfileMinimal FetchProfile = "minimal"
+	FetchProfileLatest  FetchProfile = "latest"
+)
+
+// NormalizeFetchProfile validates and normalizes a snapshot fetch profile.
+// An empty value defaults to FetchProfileAll.
+func NormalizeFetchProfile(raw string) (FetchProfile, error) {
+	switch FetchProfile(strings.ToLower(strings.TrimSpace(raw))) {
+	case "", FetchProfileAll:
+		return FetchProfileAll, nil
+	case FetchProfileSnap:
+		return FetchProfileSnap, nil
+	case FetchProfileArchive:
+		return FetchProfileArchive, nil
+	case FetchProfileBlocks:
+		return FetchProfileBlocks, nil
+	case FetchProfileFull:
+		return FetchProfileFull, nil
+	case FetchProfileMinimal:
+		return FetchProfileMinimal, nil
+	case FetchProfileLatest:
+		return FetchProfileLatest, nil
+	default:
+		return "", fmt.Errorf("snapshots: unknown fetch profile %q (expected all|full|blocks|minimal|snap|archive|latest)", raw)
+	}
+}
+
+func isLatestSegmentRef(ref SegmentRef) bool {
+	if ref.Kind == SegmentLatest {
+		return true
+	}
+	switch ref.Dataset {
+	case SegmentDatasetAccountLatest,
+		SegmentDatasetKVLatest,
+		SegmentDatasetKVGeneration,
+		SegmentDatasetCode,
+		SegmentDatasetCommitmentHead,
+		SegmentDatasetExecutionCheckpoint,
+		SegmentDatasetCommitmentRoot,
+		SegmentDatasetCommitmentCheckpoint:
+		return true
+	default:
+		return false
+	}
+}
+
+func isChainFreezerFamilyRef(ref SegmentRef) bool {
+	switch ref.Kind {
+	case SegmentChainFreezer, SegmentChainIndex, SegmentChainFreezerAccessor:
+		return true
+	default:
+		return false
+	}
+}
+
+// SelectManifestSegmentsForProfile partitions manifest.Segments into the subset
+// required by profile (and optional rolling blockWindow for full/minimal) and
+// the segments skipped to avoid unnecessary bandwidth and disk usage.
+func SelectManifestSegmentsForProfile(manifest *Manifest, profile FetchProfile, blockWindow uint64) (selected []SegmentRef, skipped []SegmentRef, err error) {
+	if manifest == nil {
+		return nil, nil, errors.New("snapshots: nil manifest")
+	}
+	norm, err := NormalizeFetchProfile(string(profile))
+	if err != nil {
+		return nil, nil, err
+	}
+	switch norm {
+	case FetchProfileAll, FetchProfileSnap, FetchProfileArchive:
+		return append([]SegmentRef(nil), manifest.Segments...), nil, nil
+	}
+
+	var minKeepBlock uint64
+	if norm == FetchProfileFull || norm == FetchProfileMinimal {
+		window := blockWindow
+		if window == 0 {
+			if norm == FetchProfileMinimal {
+				window = defaultFetchMinimalBlockWindow
+			} else {
+				window = defaultFetchFullBlockWindow
+			}
+		}
+		var maxChainBlock uint64
+		for _, ref := range manifest.Segments {
+			if ref.Kind == SegmentChainFreezer && ref.ToTxNum > maxChainBlock {
+				maxChainBlock = ref.ToTxNum
+			}
+		}
+		if maxChainBlock >= window {
+			minKeepBlock = maxChainBlock - window
+		}
+	}
+
+	for _, ref := range manifest.Segments {
+		keep := false
+		switch norm {
+		case FetchProfileLatest:
+			keep = isLatestSegmentRef(ref)
+		case FetchProfileBlocks:
+			keep = isLatestSegmentRef(ref) || isChainFreezerFamilyRef(ref)
+		case FetchProfileFull, FetchProfileMinimal:
+			if isLatestSegmentRef(ref) {
+				keep = true
+			} else if isChainFreezerFamilyRef(ref) {
+				// Always keep genesis #0 segment and any segment overlapping the rolling window.
+				keep = ref.FromTxNum == 0 || ref.ToTxNum >= minKeepBlock
+			}
+		}
+		if keep {
+			selected = append(selected, ref)
+		} else {
+			skipped = append(skipped, ref)
+		}
+	}
+	return selected, skipped, nil
+}
 
 type FetchRemoteSnapshotOptions struct {
 	BaseURL                string
@@ -34,13 +163,18 @@ type FetchRemoteSnapshotOptions struct {
 	HTTPClient             *http.Client
 	CheckRetired           bool
 	MaxConcurrentDownloads int
+	Profile                FetchProfile
+	BlockWindow            uint64
 }
 
 type FetchRemoteSnapshotResult struct {
-	Catalog         *SnapshotCatalog
-	Verification    ManifestVerificationReport
-	FilesDownloaded int
-	BytesDownloaded uint64
+	Catalog                *SnapshotCatalog
+	Verification           ManifestVerificationReport
+	FilesDownloaded        int
+	BytesDownloaded        uint64
+	SegmentsAlreadyPresent int
+	SegmentsSkipped        int
+	BytesSkipped           uint64
 }
 
 // ValidateRemoteSnapshotBaseURL applies the same URL rules used by the remote
@@ -111,25 +245,54 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 	if err != nil {
 		return nil, err
 	}
-	refs := append([]SegmentRef(nil), manifest.Segments...)
-	if opts.CheckRetired {
+	profile, err := NormalizeFetchProfile(string(opts.Profile))
+	if err != nil {
+		return nil, err
+	}
+	selectedRefs, skippedRefs, err := SelectManifestSegmentsForProfile(manifest, profile, opts.BlockWindow)
+	if err != nil {
+		return nil, err
+	}
+	for _, ref := range skippedRefs {
+		result.SegmentsSkipped++
+		result.BytesSkipped += ref.Size
+	}
+	refs := append([]SegmentRef(nil), selectedRefs...)
+	if opts.CheckRetired && len(skippedRefs) == 0 {
 		refs = append(refs, manifest.Retired...)
 	}
-	files, bytes, err := fetchSnapshotSegments(ctx, client, baseURL, opts.Dir, refs, opts.MaxConcurrentDownloads)
+	files, alreadyPresent, bytes, err := fetchSnapshotSegments(ctx, client, baseURL, opts.Dir, refs, opts.MaxConcurrentDownloads)
 	if err != nil {
 		return nil, err
 	}
 	result.FilesDownloaded += files
+	result.SegmentsAlreadyPresent = alreadyPresent
 	result.BytesDownloaded += bytes
 
-	report, err := VerifyLoadedManifestFiles(opts.Dir, manifest, VerifyManifestOptions{
+	verifyOpts := VerifyManifestOptions{
+		Context:           ctx,
 		ExpectedChain:     &opts.Expected,
-		CheckRetired:      opts.CheckRetired,
+		CheckRetired:      opts.CheckRetired && len(skippedRefs) == 0,
 		RequireRegistered: true,
 		RequireChecksums:  true,
-	})
-	if err != nil {
-		return nil, err
+	}
+	var report *ManifestVerificationReport
+	if len(skippedRefs) == 0 {
+		report, err = VerifyLoadedManifestFiles(opts.Dir, manifest, verifyOpts)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		report = &ManifestVerificationReport{}
+		for _, ref := range selectedRefs {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if err := verifyManifestSegmentRef(opts.Dir, ref, verifyOpts); err != nil {
+				return nil, err
+			}
+			report.ActiveSegments++
+		}
 	}
 
 	// Publish the immutable manifest object before the mutable root view, and
@@ -151,6 +314,53 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 	result.Catalog = catalog
 	result.Verification = *report
 	return result, nil
+}
+
+// VerifySignedSnapshotCatalogProfile verifies a local signed snapshot catalog,
+// its manifest signature/checksum, and the subset of active segments selected
+// by profile (and optional rolling blockWindow). When profile is all/snap/archive,
+// this performs full manifest verification identical to VerifySignedSnapshotCatalog.
+func VerifySignedSnapshotCatalogProfile(dir string, expected ChainIdentity, trustedKeys []ed25519.PublicKey, profile FetchProfile, blockWindow uint64) (*SnapshotCatalog, *ManifestVerificationReport, error) {
+	norm, err := NormalizeFetchProfile(string(profile))
+	if err != nil {
+		return nil, nil, err
+	}
+	if norm == FetchProfileAll || norm == FetchProfileSnap || norm == FetchProfileArchive {
+		return VerifySignedSnapshotCatalog(dir, expected, trustedKeys)
+	}
+	catalogBytes, err := os.ReadFile(filepath.Join(dir, SnapshotCatalogFile))
+	if err != nil {
+		return nil, nil, err
+	}
+	catalog, err := decodeAndVerifyFetchedCatalog(catalogBytes, expected, trustedKeys)
+	if err != nil {
+		return nil, nil, err
+	}
+	manifestBytes, err := os.ReadFile(filepath.Join(dir, catalog.ManifestPath))
+	if err != nil {
+		return nil, nil, err
+	}
+	manifest, err := decodeAndVerifyFetchedManifest(manifestBytes, catalog, expected)
+	if err != nil {
+		return nil, nil, err
+	}
+	selectedRefs, _, err := SelectManifestSegmentsForProfile(manifest, norm, blockWindow)
+	if err != nil {
+		return nil, nil, err
+	}
+	verifyOpts := VerifyManifestOptions{
+		ExpectedChain:     &expected,
+		RequireRegistered: true,
+		RequireChecksums:  true,
+	}
+	report := &ManifestVerificationReport{}
+	for _, ref := range selectedRefs {
+		if err := verifyManifestSegmentRef(dir, ref, verifyOpts); err != nil {
+			return nil, nil, err
+		}
+		report.ActiveSegments++
+	}
+	return catalog, report, nil
 }
 
 func decodeAndVerifyFetchedCatalog(data []byte, expected ChainIdentity, trustedKeys []ed25519.PublicKey) (*SnapshotCatalog, error) {
@@ -231,14 +441,14 @@ type fetchSnapshotSegmentResult struct {
 	err        error
 }
 
-func fetchSnapshotSegments(ctx context.Context, client *http.Client, baseURL, dir string, refs []SegmentRef, concurrency int) (int, uint64, error) {
+func fetchSnapshotSegments(ctx context.Context, client *http.Client, baseURL, dir string, refs []SegmentRef, concurrency int) (int, int, uint64, error) {
 	workers, err := normaliseSnapshotFetchConcurrency(concurrency)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	uniqueRefs := uniqueSnapshotSegmentRefs(refs)
 	if len(uniqueRefs) == 0 {
-		return 0, 0, nil
+		return 0, 0, 0, nil
 	}
 	if workers > len(uniqueRefs) {
 		workers = len(uniqueRefs)
@@ -279,6 +489,7 @@ func fetchSnapshotSegments(ctx context.Context, client *http.Client, baseURL, di
 	}()
 
 	var files int
+	var alreadyPresent int
 	var bytes uint64
 	var firstErr error
 	for result := range results {
@@ -287,15 +498,19 @@ func fetchSnapshotSegments(ctx context.Context, client *http.Client, baseURL, di
 			cancel()
 			continue
 		}
-		if result.err == nil && result.downloaded {
-			files++
-			bytes += result.bytes
+		if result.err == nil {
+			if result.downloaded {
+				files++
+				bytes += result.bytes
+			} else {
+				alreadyPresent++
+			}
 		}
 	}
 	if firstErr != nil {
-		return 0, 0, firstErr
+		return 0, 0, 0, firstErr
 	}
-	return files, bytes, nil
+	return files, alreadyPresent, bytes, nil
 }
 
 func uniqueSnapshotSegmentRefs(refs []SegmentRef) []SegmentRef {

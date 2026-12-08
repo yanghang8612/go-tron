@@ -2,6 +2,7 @@ package tracers
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -39,14 +40,32 @@ func (f *CallFrame) processOutput(output []byte, err error) {
 	}
 }
 
+type callTracerConfig struct {
+	OnlyTopCall bool `json:"onlyTopCall"`
+}
+
 // callTracer builds the call tree from the frame hook stream
 // (CaptureStart/Enter open frames, CaptureExit/End close them).
 type callTracer struct {
-	callstack []*CallFrame
+	callstack   []*CallFrame
+	onlyTopCall bool
 }
 
 func newCallTracer() *callTracer {
 	return &callTracer{callstack: make([]*CallFrame, 0, 8)}
+}
+
+func newCallTracerWithConfig(raw json.RawMessage) (*callTracer, error) {
+	var cfg callTracerConfig
+	if len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return nil, fmt.Errorf("callTracer config: %w", err)
+		}
+	}
+	return &callTracer{
+		callstack:   make([]*CallFrame, 0, 8),
+		onlyTopCall: cfg.OnlyTopCall,
+	}, nil
 }
 
 func (t *callTracer) CaptureStart(from, to tcommon.Address, create bool, input []byte, energy uint64, value int64) {
@@ -73,6 +92,9 @@ func (t *callTracer) CaptureEnd(output []byte, energyUsed uint64, err error) {
 }
 
 func (t *callTracer) CaptureEnter(typ vm.OpCode, from, to tcommon.Address, input []byte, energy uint64, value int64) {
+	if t.onlyTopCall {
+		return
+	}
 	t.callstack = append(t.callstack, &CallFrame{
 		Type:  typ.String(),
 		From:  addrHex(from),
@@ -84,6 +106,9 @@ func (t *callTracer) CaptureEnter(typ vm.OpCode, from, to tcommon.Address, input
 }
 
 func (t *callTracer) CaptureExit(output []byte, energyUsed uint64, err error) {
+	if t.onlyTopCall {
+		return
+	}
 	size := len(t.callstack)
 	if size <= 1 {
 		// Unbalanced exit (no matching enter); drop defensively.
@@ -129,4 +154,53 @@ func valueHex(v int64) string {
 		return ""
 	}
 	return fmt.Sprintf("0x%x", v)
+}
+
+// fourByteTracer mirrors go-ethereum/Erigon's built-in "4byteTracer": it counts
+// observed 4-byte function selectors paired with their calldata parameter length
+// across top-level and nested non-create call frames.
+type fourByteTracer struct {
+	ids map[string]int
+}
+
+func newFourByteTracer() *fourByteTracer {
+	return &fourByteTracer{ids: make(map[string]int)}
+}
+
+func (t *fourByteTracer) record(input []byte) {
+	if len(input) < 4 {
+		return
+	}
+	id := fmt.Sprintf("0x%x-%d", input[:4], len(input)-4)
+	t.ids[id]++
+}
+
+func (t *fourByteTracer) CaptureStart(_, _ tcommon.Address, create bool, input []byte, _ uint64, _ int64) {
+	if !create {
+		t.record(input)
+	}
+}
+
+func (t *fourByteTracer) CaptureEnd(_ []byte, _ uint64, _ error) {}
+
+func (t *fourByteTracer) CaptureEnter(typ vm.OpCode, _, _ tcommon.Address, input []byte, _ uint64, _ int64) {
+	if typ != vm.CREATE && typ != vm.CREATE2 {
+		t.record(input)
+	}
+}
+
+func (t *fourByteTracer) CaptureExit(_ []byte, _ uint64, _ error) {}
+
+func (t *fourByteTracer) CaptureState(_ uint64, _ vm.OpCode, _, _ uint64, _ *vm.ScopeContext, _ []byte, _ int, _ error) {
+}
+
+func (t *fourByteTracer) CaptureFault(_ uint64, _ vm.OpCode, _, _ uint64, _ *vm.ScopeContext, _ int, _ error) {
+}
+
+func (t *fourByteTracer) GetResult() (interface{}, error) {
+	out := make(map[string]int, len(t.ids))
+	for k, v := range t.ids {
+		out[k] = v
+	}
+	return out, nil
 }

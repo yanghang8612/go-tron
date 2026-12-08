@@ -264,3 +264,146 @@ func TestWorkerHistoryRangePruneGuardChunksAndFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestPrunerHistoryRangeAndPostingBoundaryFiniteWindowModes(t *testing.T) {
+	policies := []struct {
+		name   string
+		policy Policy
+	}{
+		{"full", FullPolicy(2, 1)},
+		{"blocks", BlocksPolicy(2, 1)},
+		{"minimal", MinimalPolicy(2, 1)},
+	}
+	for _, tc := range policies {
+		t.Run(tc.name, func(t *testing.T) {
+			db := rawdb.NewMemoryDatabase()
+			t.Cleanup(func() { _ = db.Close() })
+			for block := uint64(1); block <= 66; block++ {
+				writeSnapPruningChange(t, db, block, block*10, block*10+2)
+			}
+			if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageFinish, 66, common.Hash{66}); err != nil {
+				t.Fatal(err)
+			}
+			if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageStateHistoryIndex, 64, common.Hash{64}); err != nil {
+				t.Fatal(err)
+			}
+			chain := &historyRangePruneTestChain{&fakePruneChain{
+				db:              db,
+				solidified:      66,
+				canonicalHashes: map[uint64]common.Hash{66: {66}, 64: {64}},
+			}}
+			cfg := PrunerConfig{
+				Policy:            tc.policy,
+				HistoryRangePrune: true,
+				MetricsNamespace:  "test/pruner/finite-range/" + tc.name + "/",
+			}
+			p := NewPruner(chain, cfg)
+			l := &SnapshotLifecycle{pruner: p}
+			stats, err := p.PrunePass()
+			if err != nil {
+				t.Fatalf("first prune pass failed: %v", err)
+			}
+			if stats.DeletedDomainChangeBlocks != 64 || stats.HistoryDeletes.RangeRuns != 1 || stats.HistoryDeletes.RangeRows != 64 {
+				t.Fatalf("unexpected first pass stats: %+v", stats)
+			}
+			wantBoundary := PostingPruneBoundary{PrunedThrough: 64, ProofHead: 66, ProofHash: common.Hash{66}}
+			if got := l.PostingPruneBoundary(); got != wantBoundary {
+				t.Fatalf("posting boundary = %+v, want %+v", got, wantBoundary)
+			}
+
+			// Simulate restart: a fresh pruner sees zero hot deletes for 1..64
+			// and must restore PostingPruneBoundary at head-HistoryWindow.
+			restarted := &SnapshotLifecycle{pruner: NewPruner(chain, cfg)}
+			restartStats, err := restarted.pruner.PrunePass()
+			if err != nil {
+				t.Fatalf("restart prune pass failed: %v", err)
+			}
+			if restartStats.DeletedDomainChangeBlocks != 0 || restartStats.VerifiedHotPrunedThrough != 64 {
+				t.Fatalf("unexpected restart stats: %+v", restartStats)
+			}
+			if got := restarted.PostingPruneBoundary(); got != wantBoundary {
+				t.Fatalf("restored boundary = %+v, want %+v", got, wantBoundary)
+			}
+		})
+	}
+}
+
+func TestPrunerArchiveColdPolicyHistoryRangeAndPostingBoundary(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	t.Cleanup(func() { _ = db.Close() })
+	dir := t.TempDir()
+	for block := uint64(1); block <= 66; block++ {
+		writeSnapPruningChange(t, db, block, block*10, block*10+2)
+	}
+	if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageFinish, 66, common.Hash{66}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageStateHistoryIndex, 64, common.Hash{64}); err != nil {
+		t.Fatal(err)
+	}
+	refs, err := snapshots.BuildStateDomainChangeHistorySegmentsFromDB(db, dir, 10, 642, "history/state-domain-change-archive.seg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshots.PublishManifest(dir, snapshots.NewManifest(10, 642, refs)); err != nil {
+		t.Fatal(err)
+	}
+	chain := &historyRangePruneTestChain{&fakePruneChain{
+		db:              db,
+		solidified:      66,
+		canonicalHashes: map[uint64]common.Hash{66: {66}, 64: {64}},
+	}}
+	cfg := PrunerConfig{
+		Policy:            ArchiveColdPolicy(2, 1),
+		SnapshotDir:       dir,
+		HistoryRangePrune: true,
+		MetricsNamespace:  "test/pruner/archive-cold-range/",
+	}
+	p := NewPruner(chain, cfg)
+	l := &SnapshotLifecycle{pruner: p}
+	stats, err := p.PrunePass()
+	if err != nil {
+		t.Fatalf("archive cold prune pass failed: %v", err)
+	}
+	if stats.DeletedDomainChangeBlocks != 64 || stats.HistoryDeletes.RangeRuns != 1 || stats.HistoryDeletes.RangeRows != 64 {
+		t.Fatalf("unexpected archive cold stats: %+v", stats)
+	}
+	wantBoundary := PostingPruneBoundary{PrunedThrough: 64, ProofHead: 66, ProofHash: common.Hash{66}}
+	if got := l.PostingPruneBoundary(); got != wantBoundary {
+		t.Fatalf("archive posting boundary = %+v, want %+v", got, wantBoundary)
+	}
+
+	restarted := &SnapshotLifecycle{pruner: NewPruner(chain, cfg)}
+	restartStats, err := restarted.pruner.PrunePass()
+	if err != nil {
+		t.Fatalf("archive restart pass failed: %v", err)
+	}
+	if restartStats.DeletedDomainChangeBlocks != 0 || restartStats.VerifiedHotPrunedThrough != 64 {
+		t.Fatalf("unexpected archive restart stats: %+v", restartStats)
+	}
+	if got := restarted.PostingPruneBoundary(); got != wantBoundary {
+		t.Fatalf("archive restored boundary = %+v, want %+v", got, wantBoundary)
+	}
+}
+
+func TestPrunerHistoryRangeNoErrorAtGenesisBeforeStageFinish(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	t.Cleanup(func() { _ = db.Close() })
+	chain := &historyRangePruneTestChain{&fakePruneChain{
+		db:              db,
+		solidified:      0,
+		canonicalHashes: map[uint64]common.Hash{0: {0x01}},
+	}}
+	p := NewPruner(chain, PrunerConfig{
+		Policy:            FullPolicy(2, 1),
+		HistoryRangePrune: true,
+		MetricsNamespace:  "test/pruner/genesis-range/",
+	})
+	stats, err := p.PrunePass()
+	if err != nil {
+		t.Fatalf("genesis prune pass failed before StageFinish: %v", err)
+	}
+	if stats.DeletedDomainChangeBlocks != 0 {
+		t.Fatalf("unexpected genesis stats: %+v", stats)
+	}
+}

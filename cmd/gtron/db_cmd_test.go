@@ -3227,3 +3227,129 @@ func dbTestSectionBloomBitSetHas(bitset []byte, bit uint64) bool {
 	}
 	return bitset[byteIndex]&(1<<(bit%8)) != 0
 }
+
+func TestDBFreezerAlertIssuesWithBlockExpiry(t *testing.T) {
+	// 1) Direct catch-up expiry at head: V2Tail == Head == 65536, StageChainFreezer == 65535.
+	directExpiryStats := rawdbfreezer.Stats{
+		Head:       65536,
+		Tail:       0,
+		V2Coverage: 65536,
+		V2Tail:     65536,
+		Tables: []rawdbfreezer.TableStats{
+			{Name: rawdb.AncientBlocksTable, Head: 0, HiddenTail: 0, Prunable: true},
+		},
+	}
+	issues := dbFreezerAlertIssuesWithExpiry(
+		directExpiryStats,
+		rawdb.StageProgress{Stage: rawdb.StageChainFreezer, BlockNum: 65535, HasBlockHash: true, BlockHash: common.Hash{0x11}}, true,
+		rawdb.StageProgress{}, false,
+		rawdb.StageProgress{Stage: rawdb.StageChainBlockExpiry, BlockNum: 65536, HasBlockHash: true, BlockHash: common.Hash{0x22}}, true,
+	)
+	if len(issues) != 0 {
+		t.Fatalf("direct expiry at head produced unexpected issues: %+v", issues)
+	}
+
+	// 2) Retained V2 segment after expired prefix: V2Tail == 65536, Head == 131072.
+	retainedStats := rawdbfreezer.Stats{
+		Head:       131072,
+		Tail:       0,
+		V2Coverage: 131072,
+		V2Tail:     65536,
+	}
+	issues = dbFreezerAlertIssuesWithExpiry(
+		retainedStats,
+		rawdb.StageProgress{Stage: rawdb.StageChainFreezer, BlockNum: 131071, HasBlockHash: true, BlockHash: common.Hash{0x33}}, true,
+		rawdb.StageProgress{}, false,
+		rawdb.StageProgress{Stage: rawdb.StageChainBlockExpiry, BlockNum: 65536, HasBlockHash: true, BlockHash: common.Hash{0x22}}, true,
+	)
+	if len(issues) != 0 {
+		t.Fatalf("retained V2 after expiry produced unexpected issues: %+v", issues)
+	}
+
+	// 3) Error cases for StageChainBlockExpiry vs V2Tail.
+	for _, tc := range []struct {
+		name     string
+		stats    rawdbfreezer.Stats
+		expiry   rawdb.StageProgress
+		hasExp   bool
+		wantKind string
+	}{
+		{
+			name:     "missing",
+			stats:    retainedStats,
+			wantKind: "block-expiry-stage-missing",
+		},
+		{
+			name:     "unbound",
+			stats:    retainedStats,
+			expiry:   rawdb.StageProgress{Stage: rawdb.StageChainBlockExpiry, BlockNum: 65536},
+			hasExp:   true,
+			wantKind: "block-expiry-stage-unbound",
+		},
+		{
+			name:     "behind",
+			stats:    retainedStats,
+			expiry:   rawdb.StageProgress{Stage: rawdb.StageChainBlockExpiry, BlockNum: 32768, HasBlockHash: true, BlockHash: common.Hash{0x22}},
+			hasExp:   true,
+			wantKind: "block-expiry-stage-behind-tail",
+		},
+		{
+			name:     "ahead",
+			stats:    retainedStats,
+			expiry:   rawdb.StageProgress{Stage: rawdb.StageChainBlockExpiry, BlockNum: 131072, HasBlockHash: true, BlockHash: common.Hash{0x22}},
+			hasExp:   true,
+			wantKind: "block-expiry-stage-ahead-of-tail",
+		},
+		{
+			name:     "without-tail",
+			stats:    rawdbfreezer.Stats{Head: 131072, V2Coverage: 131072, V2Tail: 0},
+			expiry:   rawdb.StageProgress{Stage: rawdb.StageChainBlockExpiry, BlockNum: 65536, HasBlockHash: true, BlockHash: common.Hash{0x22}},
+			hasExp:   true,
+			wantKind: "block-expiry-stage-without-tail",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := dbFreezerAlertIssuesWithExpiry(
+				tc.stats,
+				rawdb.StageProgress{Stage: rawdb.StageChainFreezer, BlockNum: 131071, HasBlockHash: true, BlockHash: common.Hash{0x33}}, true,
+				rawdb.StageProgress{}, false,
+				tc.expiry, tc.hasExp,
+			)
+			if !dbFreezerAlertIssueKindsContain(got, tc.wantKind) {
+				t.Fatalf("issues missing %q: %+v", tc.wantKind, got)
+			}
+		})
+	}
+}
+
+func TestDBStageStatusVerificationWithBlockExpiry(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	chainDB := rawdb.NewChainDB(db, nil)
+	block4, _ := dbRebuildTxIndexBlock(t, 4, 0)
+	if err := rawdb.WriteBlock(db, block4); err != nil {
+		t.Fatalf("write block 4: %v", err)
+	}
+	if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageChainBlockExpiry, 4, block4.Hash()); err != nil {
+		t.Fatalf("write StageChainBlockExpiry: %v", err)
+	}
+
+	// StageChainBlockExpiry at block 4 is verified canonically.
+	verified, canonicalHash, _ := dbStageStatusVerification(
+		rawdb.StageChainBlockExpiry,
+		rawdb.StageProgress{Stage: rawdb.StageChainBlockExpiry, BlockNum: 4, BlockHash: block4.Hash(), HasBlockHash: true},
+		db, chainDB,
+	)
+	if verified != "canonical" || canonicalHash != block4.Hash() {
+		t.Fatalf("StageChainBlockExpiry verification = (%q, %x), want canonical %x", verified, canonicalHash, block4.Hash())
+	}
+
+	// StageChainFreezer pointing to expired block 3 (< expiry tail 4) is accepted as canonical with expiredBefore detail.
+	verified, _, details := dbStageStatusVerification(
+		rawdb.StageChainFreezer,
+		rawdb.StageProgress{Stage: rawdb.StageChainFreezer, BlockNum: 3, BlockHash: common.Hash{0xaa}, HasBlockHash: true},
+		db, chainDB,
+	)
+	if verified != "canonical" || len(details) != 1 || details[0] != "expiredBefore=4" {
+		t.Fatalf("expired StageChainFreezer verification = (%q, %v), want canonical [expiredBefore=4]", verified, details)
+	}
+}

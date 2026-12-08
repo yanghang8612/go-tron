@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/ethdb"
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -602,5 +603,265 @@ func TestRestartSyncFromHeightIncrementalUnwind(t *testing.T) {
 	}
 	if got := bc.HeadStateRoot(); got != anchorRoot {
 		t.Fatalf("rewound root %x != anchor (straight-to-2) root %x — orphan state leaked", got, anchorRoot)
+	}
+}
+
+type stubRewindAncientWriter struct {
+	v2Coverage   uint64
+	tail         uint64
+	truncateErr  error
+	truncateCall uint64
+	truncatedTo  uint64
+}
+
+func (s *stubRewindAncientWriter) ModifyAncients(func(rawdb.AncientWriteOp) error) (int64, error) {
+	return 0, nil
+}
+func (s *stubRewindAncientWriter) TruncateHead(items uint64) (uint64, error) {
+	s.truncateCall++
+	s.truncatedTo = items
+	if s.truncateErr != nil {
+		return 0, s.truncateErr
+	}
+	if s.v2Coverage > 0 && items < s.v2Coverage {
+		return 0, errors.New("head truncation below immutable V2 coverage")
+	}
+	return items, nil
+}
+func (s *stubRewindAncientWriter) Sync() error          { return nil }
+func (s *stubRewindAncientWriter) V2Coverage() uint64   { return s.v2Coverage }
+func (s *stubRewindAncientWriter) Tail() (uint64, error) { return s.tail, nil }
+
+func setupTestRewindChain(t *testing.T, historyEnabled bool, blocksCount uint64) (ethdb.Database, *BlockChain, *params.Genesis, []*types.Block) {
+	t.Helper()
+	diskdb := ethrawdb.NewMemoryDatabase()
+	witness := testInsertAddr(1)
+	owner := testInsertAddr(2)
+	receiver := testInsertAddr(3)
+	cfg := cloneMainnetChainConfig()
+	cfg.HistoryEnabled = historyEnabled
+	genesis := &params.Genesis{
+		Config:    cfg,
+		Timestamp: 0,
+		Accounts: []params.GenesisAccount{
+			{Address: witness, Balance: 1_000_000},
+			{Address: owner, Balance: 100_000_000},
+		},
+		Witnesses: []params.GenesisWitness{
+			{Address: witness, VoteCount: 1000, URL: "http://w"},
+		},
+		DynamicProperties: map[string]int64{
+			"next_maintenance_time": 1<<62 - 1,
+		},
+	}
+	if _, _, err := SetupGenesisBlock(diskdb, genesis); err != nil {
+		t.Fatalf("SetupGenesisBlock: %v", err)
+	}
+	sdb := state.NewDatabase(diskdb)
+	bc, err := NewBlockChain(diskdb, sdb, cfg)
+	if err != nil {
+		t.Fatalf("NewBlockChain: %v", err)
+	}
+	blocks := make([]*types.Block, blocksCount+1)
+	blocks[0] = bc.CurrentBlock()
+	for i := uint64(1); i <= blocksCount; i++ {
+		parent := bc.CurrentBlock()
+		var txs []*corepb.Transaction
+		if i == 3 {
+			txs = append(txs, testRestartTransferTx(t, owner, receiver, 1_000_000))
+		}
+		block := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:         int64(i),
+					Timestamp:      int64(i) * 3000,
+					ParentHash:     parent.Hash().Bytes(),
+					WitnessAddress: witness.Bytes(),
+					Version:        params.BlockVersion,
+				},
+			},
+			Transactions: txs,
+		})
+		if err := bc.InsertBlock(block); err != nil {
+			t.Fatalf("InsertBlock(%d): %v", i, err)
+		}
+		blocks[i] = block
+	}
+	bc.WaitForFlushSettled()
+	if err := bc.buffer.Flush(bc.db); err != nil {
+		t.Fatalf("flush test chain: %v", err)
+	}
+	return diskdb, bc, genesis, blocks
+}
+
+func TestRestartSyncIncrementalUnwindRejectsBelowV2CoverageWithoutBrickingDB(t *testing.T) {
+	diskdb, bc, genesis, blocks := setupTestRewindChain(t, true, 5)
+	origRoot := bc.HeadStateRoot()
+
+	ancient := &stubRewindAncientWriter{v2Coverage: 4}
+	err := bc.RestartSyncFromHeight(2, genesis, ancient, nil)
+	if err == nil || !strings.Contains(err.Error(), "below immutable V2 coverage") {
+		t.Fatalf("RestartSyncFromHeight(2) err = %v, want V2 coverage error", err)
+	}
+	if ancient.truncateCall != 0 {
+		t.Fatalf("TruncateHead called %d times, want 0", ancient.truncateCall)
+	}
+	if pending, err := rawdb.StateCommitmentUnwindCleanupPending(diskdb); err != nil || pending {
+		t.Fatalf("StateCommitmentUnwindCleanupPending = %v err=%v, want false/nil (must not brick DB)", pending, err)
+	}
+	if bc.CurrentBlock().Hash() != blocks[5].Hash() || bc.HeadStateRoot() != origRoot {
+		t.Fatal("failed rewind mutated live head or root")
+	}
+	if err := bc.Close(); err != nil {
+		t.Fatalf("close chain: %v", err)
+	}
+	reopened, err := NewBlockChain(diskdb, state.NewDatabase(diskdb), genesis.Config)
+	if err != nil {
+		t.Fatalf("reopen chain after rejected rewind failed (DB bricked): %v", err)
+	}
+	defer reopened.Close()
+	if reopened.CurrentBlock().Number() != 5 {
+		t.Fatalf("reopened head = %d, want 5", reopened.CurrentBlock().Number())
+	}
+}
+
+func TestRestartSyncRejectsBelowLowestBlockNum(t *testing.T) {
+	_, bc, genesis, blocks := setupTestRewindChain(t, true, 5)
+	defer bc.Close()
+	origRoot := bc.HeadStateRoot()
+
+	if err := rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageChainBlockExpiry, 3, blocks[3].Hash()); err != nil {
+		t.Fatalf("write StageChainBlockExpiry: %v", err)
+	}
+	for _, target := range []uint64{0, 2} {
+		err := bc.RestartSyncFromHeight(target, genesis, nil, nil)
+		if err == nil || !strings.Contains(err.Error(), "below lowest retained block 3") {
+			t.Fatalf("RestartSyncFromHeight(%d) err = %v, want below lowest retained block error", target, err)
+		}
+	}
+	if bc.CurrentBlock().Number() != 5 || bc.HeadStateRoot() != origRoot {
+		t.Fatal("rejected expiry-bound rewind mutated head or root")
+	}
+}
+
+func TestIncrementalUnwindRewindsFreezerStages(t *testing.T) {
+	_, bc, genesis, blocks := setupTestRewindChain(t, true, 5)
+	defer bc.Close()
+
+	for _, stage := range []rawdb.StageID{
+		rawdb.StageChainFreezer,
+		rawdb.StageChainFreezerStateRootPrune,
+		rawdb.StageChainFreezerBlockHashPrune,
+	} {
+		if err := rawdb.WriteStageProgressWithHash(bc.db, stage, 5, blocks[5].Hash()); err != nil {
+			t.Fatalf("seed %s: %v", stage, err)
+		}
+	}
+	if err := rawdb.WriteStageProgress(bc.db, rawdb.StageFreezerTxIndexPrune, 6); err != nil {
+		t.Fatalf("seed StageFreezerTxIndexPrune: %v", err)
+	}
+
+	ancient := &stubRewindAncientWriter{}
+	if err := bc.RestartSyncFromHeight(2, genesis, ancient, nil); err != nil {
+		t.Fatalf("RestartSyncFromHeight(2): %v", err)
+	}
+	if ancient.truncateCall != 1 || ancient.truncatedTo != 3 {
+		t.Fatalf("ancient truncate = calls:%d to:%d, want 1/3", ancient.truncateCall, ancient.truncatedTo)
+	}
+	for _, stage := range []rawdb.StageID{
+		rawdb.StageChainFreezer,
+		rawdb.StageChainFreezerStateRootPrune,
+		rawdb.StageChainFreezerBlockHashPrune,
+	} {
+		row, ok, err := rawdb.ReadStageProgressRow(bc.db, stage)
+		if err != nil || !ok || row.BlockNum != 2 || !row.HasBlockHash || row.BlockHash != blocks[2].Hash() {
+			t.Fatalf("%s after unwind = %+v ok=%v err=%v, want block 2 hash-bound", stage, row, ok, err)
+		}
+	}
+	if got, ok, err := rawdb.ReadStageProgress(bc.db, rawdb.StageFreezerTxIndexPrune); err != nil || !ok || got != 3 {
+		t.Fatalf("StageFreezerTxIndexPrune after unwind = %d ok=%v err=%v, want 3", got, ok, err)
+	}
+	rows := make(map[rawdb.StageID]rawdb.StageProgress)
+	for _, stage := range rawdb.KnownStageProgressStages() {
+		if row, ok, err := rawdb.ReadStageProgressRow(bc.db, stage); err != nil {
+			t.Fatalf("ReadStageProgressRow(%s): %v", stage, err)
+		} else if ok {
+			rows[stage] = row
+		}
+	}
+	if issues := rawdb.CheckStageProgressOrder(rows); len(issues) != 0 {
+		t.Fatalf("CheckStageProgressOrder issues after unwind = %+v, want none", issues)
+	}
+}
+
+func TestReplayStoredBlocksPreflightRejectsInteriorGapBeforeMutation(t *testing.T) {
+	_, bc, genesis, blocks := setupTestRewindChain(t, true, 5)
+	defer bc.Close()
+
+	if err := bc.RestartSyncFromHeight(1, genesis, nil, nil); err != nil {
+		t.Fatalf("RestartSyncFromHeight(1): %v", err)
+	}
+	head1Root := bc.HeadStateRoot()
+	// Delete block 4 (inside batch 2 when batchSize=2: batch1=[2,3], batch2=[4,5]).
+	if err := rawdb.DeleteFrozenBlockRange(bc.db, blocks[4].Number(), blocks[4].Number()); err != nil {
+		t.Fatalf("DeleteFrozenBlockRange(4): %v", err)
+	}
+
+	err := bc.replayStoredBlocksToHeight(5, 2, nil)
+	if err == nil || !strings.Contains(err.Error(), "preflight: block 4 not found") {
+		t.Fatalf("replayStoredBlocksToHeight err = %v, want preflight missing block 4", err)
+	}
+	if got := bc.CurrentBlock().Number(); got != 1 {
+		t.Fatalf("head after failed replay = %d, want 1 (batch 1 must not have committed)", got)
+	}
+	if got := bc.HeadStateRoot(); got != head1Root {
+		t.Fatalf("root after failed replay changed: %x != %x", got, head1Root)
+	}
+}
+
+type tailOnlyAncientReader struct {
+	rawdb.NoopAncient
+	tail uint64
+}
+
+func (r tailOnlyAncientReader) Tail() (uint64, error) { return r.tail, nil }
+
+type staticCoveringAncientReader struct {
+	rawdb.NoopAncient
+	maxBlock uint64
+}
+
+func (r staticCoveringAncientReader) HasAncient(_ string, number uint64) (bool, error) {
+	return number <= r.maxBlock, nil
+}
+
+func TestBlockChainLowestBlockNumFallsBackToAncientTail(t *testing.T) {
+	db := ethrawdb.NewMemoryDatabase()
+	// 1. Direct local tail with missing StageChainBlockExpiry (crash window).
+	bc := &BlockChain{
+		db:      db,
+		chaindb: rawdb.NewChainDB(db, rawdb.NewFallbackAncientReader(tailOnlyAncientReader{tail: 128}, rawdb.NoopAncient{})),
+	}
+	if got := bc.LowestBlockNum(); got != 128 {
+		t.Fatalf("LowestBlockNum with missing stage = %d, want 128", got)
+	}
+	// 2. Stage lagging behind ancient tail takes max(stage, ancient.Tail()).
+	if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageChainBlockExpiry, 64, tcommon.Hash{64}); err != nil {
+		t.Fatalf("write stage: %v", err)
+	}
+	if got := bc.LowestBlockNum(); got != 128 {
+		t.Fatalf("LowestBlockNum with stale stage 64 = %d, want 128", got)
+	}
+	// 3. Stage ahead of ancient tail takes max(stage, ancient.Tail()).
+	if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageChainBlockExpiry, 256, tcommon.Hash{255}); err != nil {
+		t.Fatalf("write stage 256: %v", err)
+	}
+	if got := bc.LowestBlockNum(); got != 256 {
+		t.Fatalf("LowestBlockNum with stage 256 = %d, want 256", got)
+	}
+	// 4. Cold fallback covering the local tail reports 0 from AncientTail().
+	coldCovered := rawdb.NewChainDB(db, rawdb.NewFallbackAncientReader(tailOnlyAncientReader{tail: 128}, staticCoveringAncientReader{maxBlock: 127}))
+	if tail, err := coldCovered.AncientTail(); err != nil || tail != 0 {
+		t.Fatalf("cold-covered AncientTail() = %d err=%v, want 0/nil", tail, err)
 	}
 }

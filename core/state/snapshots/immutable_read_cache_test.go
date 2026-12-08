@@ -418,3 +418,21 @@ func TestMetadataHistoryRoutingParallelPrefetchAndReadScope(t *testing.T) {
 		t.Fatalf("fresh request scope accepted tampered metadata page")
 	}
 }
+
+func TestImmutableReadCacheConfigForHeapLimit(t *testing.T) {
+	def := DefaultImmutableReadCacheConfig()
+	if got := ImmutableReadCacheConfigForHeapLimit(8 << 30); got != def {
+		t.Fatalf("8GiB heap limit should keep full 400MiB default: got=%+v want=%+v", got, def)
+	}
+	if got := ImmutableReadCacheConfigForHeapLimit(-1); got != def {
+		t.Fatalf("unset heap limit should keep full default: got=%+v want=%+v", got, def)
+	}
+	constrained := ImmutableReadCacheConfigForHeapLimit(2 << 30)
+	if constrained.TotalBudgetBytes() >= def.TotalBudgetBytes() || constrained.TotalBudgetBytes() < 64<<20 {
+		t.Fatalf("2GiB heap limit should scale budget below default and >= 64MiB: got=%d def=%d", constrained.TotalBudgetBytes(), def.TotalBudgetBytes())
+	}
+	tiny := ImmutableReadCacheConfigForHeapLimit(256 << 20)
+	if tiny.TotalBudgetBytes() < 64<<20 {
+		t.Fatalf("tiny heap limit should honor 64MiB floor: got=%d", tiny.TotalBudgetBytes())
+	}
+}

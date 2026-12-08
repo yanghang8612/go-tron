@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"text/tabwriter"
 	"time"
 
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
@@ -48,6 +50,15 @@ var (
 	snapshotFetchConcurrencyFlag = &cli.IntFlag{
 		Name:  "snapshot.fetch.concurrency",
 		Usage: "Maximum concurrent snapshot segment downloads (0 = default)",
+	}
+	snapshotFetchModeFlag = &cli.StringFlag{
+		Name:  "snapshot.fetch.mode",
+		Usage: "Selective OtterSync-style snapshot fetch profile: all (default) | full | blocks | minimal | snap | archive | latest",
+		Value: string(statesnapshots.FetchProfileAll),
+	}
+	snapshotFetchWindowFlag = &cli.Uint64Flag{
+		Name:  "snapshot.fetch.window",
+		Usage: "Optional rolling block window override for --snapshot.fetch.mode=full|minimal (0 = mode default)",
 	}
 	snapshotTrustedCatalogKeyFlag = &cli.StringSliceFlag{
 		Name:    "snapshot.trusted-key",
@@ -228,6 +239,26 @@ func snapshotCommand() *cli.Command {
 		Usage: "Manage verified state snapshots",
 		Subcommands: []*cli.Command{
 			{
+				Name:  "ls",
+				Usage: "List active and retired cold snapshot segments grouped by family without opening chaindata",
+				Flags: []cli.Flag{
+					dataDirFlag,
+					snapshotDirFlag,
+					dbAlertJSONFlag,
+				},
+				Action: snapshotLsCmd,
+			},
+			{
+				Name:  "manifest",
+				Usage: "Print active cold snapshot manifest metadata, progress watermarks, and signed catalog status",
+				Flags: []cli.Flag{
+					dataDirFlag,
+					snapshotDirFlag,
+					dbAlertJSONFlag,
+				},
+				Action: snapshotManifestCmd,
+			},
+			{
 				Name:  "restore",
 				Usage: "Restore latest state and state-domain history from a signed local snapshot catalog",
 				Flags: []cli.Flag{
@@ -251,7 +282,7 @@ func snapshotCommand() *cli.Command {
 			},
 			{
 				Name:  "fetch",
-				Usage: "Download a signed remote snapshot catalog, manifest, and active segments",
+				Usage: "Download a signed remote snapshot catalog, manifest, and mode-selected active segments",
 				Flags: []cli.Flag{
 					dataDirFlag,
 					testnetFlag,
@@ -260,6 +291,8 @@ func snapshotCommand() *cli.Command {
 					snapshotURLFlag,
 					snapshotResetFlag,
 					snapshotFetchConcurrencyFlag,
+					snapshotFetchModeFlag,
+					snapshotFetchWindowFlag,
 					snapshotTrustedCatalogKeyFlag,
 					snapshotTrustedCatalogKeyFileFlag,
 					snapshotForkConfigHashFlag,
@@ -267,13 +300,33 @@ func snapshotCommand() *cli.Command {
 				Action: snapshotFetchCmd,
 			},
 			{
-				Name:  "verify",
-				Usage: "Verify a signed local snapshot catalog, manifest, and active segments",
+				Name:  "sync",
+				Usage: "Incrementally pull newly published immutable snapshot segments into an existing local snapshot dir (OtterSync-style)",
 				Flags: []cli.Flag{
 					dataDirFlag,
 					testnetFlag,
 					genesisFileFlag,
 					snapshotDirFlag,
+					snapshotURLFlag,
+					snapshotFetchConcurrencyFlag,
+					snapshotFetchModeFlag,
+					snapshotFetchWindowFlag,
+					snapshotTrustedCatalogKeyFlag,
+					snapshotTrustedCatalogKeyFileFlag,
+					snapshotForkConfigHashFlag,
+				},
+				Action: snapshotSyncCmd,
+			},
+			{
+				Name:  "verify",
+				Usage: "Verify a signed local snapshot catalog, manifest, and mode-selected active segments",
+				Flags: []cli.Flag{
+					dataDirFlag,
+					testnetFlag,
+					genesisFileFlag,
+					snapshotDirFlag,
+					snapshotFetchModeFlag,
+					snapshotFetchWindowFlag,
 					snapshotTrustedCatalogKeyFlag,
 					snapshotTrustedCatalogKeyFileFlag,
 					snapshotForkConfigHashFlag,
@@ -296,6 +349,8 @@ func snapshotCommand() *cli.Command {
 					snapshotURLFlag,
 					snapshotResetFlag,
 					snapshotFetchConcurrencyFlag,
+					snapshotFetchModeFlag,
+					snapshotFetchWindowFlag,
 					snapshotTrustedCatalogKeyFlag,
 					snapshotTrustedCatalogKeyFileFlag,
 					snapshotForkConfigHashFlag,
@@ -637,6 +692,10 @@ func snapshotFetchCmd(ctx *cli.Context) error {
 	if err := statesnapshots.ValidateRemoteSnapshotFetchConcurrency(concurrency); err != nil {
 		return err
 	}
+	profile, err := statesnapshots.NormalizeFetchProfile(ctx.String("snapshot.fetch.mode"))
+	if err != nil {
+		return err
+	}
 	if ctx.Bool("snapshot.reset") {
 		if err := resetSnapshotFetchDir(dir); err != nil {
 			return err
@@ -648,18 +707,30 @@ func snapshotFetchCmd(ctx *cli.Context) error {
 		Expected:               identity,
 		TrustedKeys:            trustedKeys,
 		MaxConcurrentDownloads: concurrency,
+		Profile:                profile,
+		BlockWindow:            ctx.Uint64("snapshot.fetch.window"),
 	})
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Snapshot fetched: txRange=[%d,%d] activeSegments=%d filesDownloaded=%d bytesDownloaded=%d\n",
+	fmt.Printf("Snapshot fetched: mode=%s txRange=[%d,%d] activeSegments=%d filesDownloaded=%d alreadyPresent=%d skipped=%d bytesDownloaded=%d bytesSkipped=%d\n",
+		profile,
 		result.Catalog.VisibleTxStart,
 		result.Catalog.VisibleTxEnd,
 		result.Verification.ActiveSegments,
 		result.FilesDownloaded,
+		result.SegmentsAlreadyPresent,
+		result.SegmentsSkipped,
 		result.BytesDownloaded,
+		result.BytesSkipped,
 	)
 	return nil
+}
+
+// snapshotSyncCmd incrementally synchronizes new immutable snapshot segments
+// from a signed remote catalog without wiping already-verified local segments.
+func snapshotSyncCmd(ctx *cli.Context) error {
+	return snapshotFetchCmd(ctx)
 }
 
 func snapshotVerifyCmd(ctx *cli.Context) error {
@@ -680,11 +751,22 @@ func snapshotVerifyCmd(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	catalog, report, err := statesnapshots.VerifySignedSnapshotCatalog(snapshotDir(ctx, cfg.DataDir), identity, trustedKeys)
+	profile, err := statesnapshots.NormalizeFetchProfile(ctx.String("snapshot.fetch.mode"))
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Snapshot verified: txRange=[%d,%d] activeSegments=%d signer=%s manifestChecksum=%s\n",
+	catalog, report, err := statesnapshots.VerifySignedSnapshotCatalogProfile(
+		snapshotDir(ctx, cfg.DataDir),
+		identity,
+		trustedKeys,
+		profile,
+		ctx.Uint64("snapshot.fetch.window"),
+	)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Snapshot verified: mode=%s txRange=[%d,%d] activeSegments=%d signer=%s manifestChecksum=%s\n",
+		profile,
 		catalog.VisibleTxStart,
 		catalog.VisibleTxEnd,
 		report.ActiveSegments,
@@ -695,6 +777,13 @@ func snapshotVerifyCmd(ctx *cli.Context) error {
 }
 
 func snapshotBootstrapCmd(ctx *cli.Context) error {
+	profile, err := statesnapshots.NormalizeFetchProfile(ctx.String("snapshot.fetch.mode"))
+	if err != nil {
+		return err
+	}
+	if profile != statesnapshots.FetchProfileAll && profile != statesnapshots.FetchProfileSnap && profile != statesnapshots.FetchProfileArchive {
+		return fmt.Errorf("--snapshot.bootstrap requires a complete snapshot profile (all|snap|archive), got %q; use 'gtron snapshot fetch/sync --snapshot.fetch.mode=%s' for selective segment downloads", profile, profile)
+	}
 	if err := snapshotBootstrapPreflightRestoreTarget(ctx); err != nil {
 		return err
 	}
@@ -2272,4 +2361,192 @@ func rebuildSnapshotTAPOS(target ethdb.KeyValueStore, chain *rawdb.ChainDB, cut 
 			return nil
 		}
 	}
+}
+
+type snapshotFamilySummary struct {
+	Family        string `json:"family"`
+	Kind          string `json:"kind"`
+	Dataset       string `json:"dataset,omitempty"`
+	Files         int    `json:"files"`
+	Bytes         uint64 `json:"bytes"`
+	MissingFiles  int    `json:"missingFiles,omitempty"`
+	MinRange      uint64 `json:"minRange"`
+	MaxRange      uint64 `json:"maxRange"`
+	TotalRows     uint64 `json:"totalRows,omitempty"`
+}
+
+type snapshotLsOutput struct {
+	SnapshotDir    string                  `json:"snapshotDir"`
+	ManifestFound  bool                    `json:"manifestFound"`
+	Generation     uint64                  `json:"generation,omitempty"`
+	VisibleTxStart uint64                  `json:"visibleTxStart,omitempty"`
+	VisibleTxEnd   uint64                  `json:"visibleTxEnd,omitempty"`
+	ActiveSegments int                     `json:"activeSegments"`
+	ActiveBytes    uint64                  `json:"activeBytes"`
+	RetiredFiles   int                     `json:"retiredFiles"`
+	RetiredBytes   uint64                  `json:"retiredBytes"`
+	Families       []snapshotFamilySummary `json:"families"`
+}
+
+func summarizeSnapshotDir(dir string) (*snapshotLsOutput, *statesnapshots.Manifest, error) {
+	out := &snapshotLsOutput{SnapshotDir: dir}
+	manifest, err := statesnapshots.LoadProductionManifestReadOnly(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return out, nil, nil
+		}
+		return nil, nil, err
+	}
+	out.ManifestFound = true
+	out.Generation = manifest.Generation
+	out.VisibleTxStart = manifest.VisibleTxStart
+	out.VisibleTxEnd = manifest.VisibleTxEnd
+	out.ActiveSegments = len(manifest.Segments)
+
+	byFamily := make(map[string]*snapshotFamilySummary)
+	for _, seg := range manifest.Segments {
+		family := string(seg.Kind)
+		if seg.Dataset != "" {
+			family = string(seg.Dataset) + "/" + string(seg.Kind)
+		}
+		summary, ok := byFamily[family]
+		if !ok {
+			summary = &snapshotFamilySummary{
+				Family:   family,
+				Kind:     string(seg.Kind),
+				Dataset:  string(seg.Dataset),
+				MinRange: seg.FromTxNum,
+				MaxRange: seg.ToTxNum,
+			}
+			byFamily[family] = summary
+		}
+		summary.Files++
+		summary.TotalRows += seg.Rows
+		if seg.FromTxNum < summary.MinRange {
+			summary.MinRange = seg.FromTxNum
+		}
+		if seg.ToTxNum > summary.MaxRange {
+			summary.MaxRange = seg.ToTxNum
+		}
+		fileSize := seg.Size
+		if info, statErr := os.Stat(filepath.Join(dir, seg.Path)); statErr == nil {
+			fileSize = uint64(info.Size())
+		} else if os.IsNotExist(statErr) {
+			summary.MissingFiles++
+		}
+		summary.Bytes += fileSize
+		out.ActiveBytes += fileSize
+	}
+	for _, seg := range manifest.Retired {
+		if info, statErr := os.Stat(filepath.Join(dir, seg.Path)); statErr == nil {
+			out.RetiredFiles++
+			out.RetiredBytes += uint64(info.Size())
+		}
+	}
+	out.Families = make([]snapshotFamilySummary, 0, len(byFamily))
+	for _, summary := range byFamily {
+		out.Families = append(out.Families, *summary)
+	}
+	sort.Slice(out.Families, func(i, j int) bool {
+		if out.Families[i].Bytes != out.Families[j].Bytes {
+			return out.Families[i].Bytes > out.Families[j].Bytes
+		}
+		return out.Families[i].Family < out.Families[j].Family
+	})
+	return out, manifest, nil
+}
+
+func snapshotLsCmd(ctx *cli.Context) error {
+	dir := snapshotDir(ctx, ctx.String("datadir"))
+	summary, _, err := summarizeSnapshotDir(dir)
+	if err != nil {
+		return fmt.Errorf("inspect snapshot dir %q: %w", dir, err)
+	}
+	writer := ctx.App.Writer
+	if writer == nil {
+		writer = os.Stdout
+	}
+	if ctx.Bool(dbAlertJSONFlag.Name) {
+		enc := json.NewEncoder(writer)
+		enc.SetIndent("", "  ")
+		return enc.Encode(summary)
+	}
+	fmt.Fprintf(writer, "Snapshot dir: %s\n", summary.SnapshotDir)
+	if !summary.ManifestFound {
+		fmt.Fprintln(writer, "No active manifest.json found.")
+		return nil
+	}
+	fmt.Fprintf(writer, "Generation: %d  VisibleTx: [%d,%d]  Active: %d files (%s)  Retired: %d files (%s)\n\n",
+		summary.Generation, summary.VisibleTxStart, summary.VisibleTxEnd,
+		summary.ActiveSegments, formatIEC(summary.ActiveBytes),
+		summary.RetiredFiles, formatIEC(summary.RetiredBytes))
+	tw := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "FAMILY\tFILES\tMISSING\tBYTES\tRANGE\tROWS")
+	for _, fam := range summary.Families {
+		fmt.Fprintf(tw, "%s\t%d\t%d\t%s\t[%d,%d]\t%d\n",
+			fam.Family, fam.Files, fam.MissingFiles, formatIEC(fam.Bytes), fam.MinRange, fam.MaxRange, fam.TotalRows)
+	}
+	_ = tw.Flush()
+	return nil
+}
+
+type snapshotManifestOutput struct {
+	SnapshotDir      string                   `json:"snapshotDir"`
+	ManifestPath     string                   `json:"manifestPath"`
+	CatalogPath      string                   `json:"catalogPath"`
+	CatalogPresent   bool                     `json:"catalogPresent"`
+	CatalogSizeBytes int64                    `json:"catalogSizeBytes,omitempty"`
+	Manifest         *statesnapshots.Manifest `json:"manifest"`
+}
+
+func snapshotManifestCmd(ctx *cli.Context) error {
+	dir := snapshotDir(ctx, ctx.String("datadir"))
+	manifest, err := statesnapshots.LoadProductionManifestReadOnly(dir)
+	if err != nil {
+		return fmt.Errorf("load snapshot manifest %q: %w", dir, err)
+	}
+	catalogPath := filepath.Join(dir, statesnapshots.SnapshotCatalogFile)
+	out := snapshotManifestOutput{
+		SnapshotDir:  dir,
+		ManifestPath: filepath.Join(dir, statesnapshots.ManifestFile),
+		CatalogPath:  catalogPath,
+		Manifest:     manifest,
+	}
+	if info, statErr := os.Stat(catalogPath); statErr == nil && info.Mode().IsRegular() {
+		out.CatalogPresent = true
+		out.CatalogSizeBytes = info.Size()
+	}
+	writer := ctx.App.Writer
+	if writer == nil {
+		writer = os.Stdout
+	}
+	if ctx.Bool(dbAlertJSONFlag.Name) {
+		enc := json.NewEncoder(writer)
+		enc.SetIndent("", "  ")
+		return enc.Encode(out)
+	}
+	fmt.Fprintf(writer, "Manifest: %s\n", out.ManifestPath)
+	fmt.Fprintf(writer, "Version: %d  Generation: %d  Commitment: %s (v%d)\n",
+		manifest.Version, manifest.Generation, manifest.CommitmentScheme, manifest.ElementVersion)
+	fmt.Fprintf(writer, "VisibleTx: [%d,%d]  LatestStateTxNum: %d  Segments: %d  Retired: %d\n",
+		manifest.VisibleTxStart, manifest.VisibleTxEnd, manifest.LatestStateTxNum, len(manifest.Segments), len(manifest.Retired))
+	if manifest.PublishedUnix > 0 {
+		fmt.Fprintf(writer, "PublishedAt: %s\n", time.Unix(manifest.PublishedUnix, 0).UTC().Format(time.RFC3339))
+	}
+	if manifest.Chain != nil {
+		fmt.Fprintf(writer, "Chain: id=%d networkId=%d genesis=%s\n",
+			manifest.Chain.ChainID, manifest.Chain.NetworkID, manifest.Chain.GenesisHash)
+	}
+	if manifest.Progress != nil {
+		fmt.Fprintf(writer, "Progress: latestTx=%d historyTx=%d accessorTx=%d hotPruneBlock=%d hotPruneTx=%d postingPruneBlock=%d\n",
+			manifest.Progress.LatestBuildTxNum, manifest.Progress.HistoryBuildTxNum,
+			manifest.Progress.AccessorBuildTxNum, manifest.Progress.HotPruneBlockNum,
+			manifest.Progress.HotPruneTxNum, manifest.Progress.StateChangeIndexPruneBlockNum)
+	}
+	fmt.Fprintf(writer, "Signed catalog: present=%t", out.CatalogPresent)
+	if out.CatalogPresent {
+		fmt.Fprintf(writer, " size=%s", formatIEC(uint64(out.CatalogSizeBytes)))
+	}
+	fmt.Fprintln(writer)
+	return nil
 }

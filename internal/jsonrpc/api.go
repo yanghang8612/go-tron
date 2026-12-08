@@ -3,6 +3,7 @@ package jsonrpc
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -205,7 +206,8 @@ func (api *API) dispatch(req rpcRequest) rpcResponse {
 	}
 
 	if err != nil {
-		if coded, ok := err.(interface{ ErrorCode() int }); ok {
+		var coded interface{ ErrorCode() int }
+		if errors.As(err, &coded) {
 			return errResp(id, coded.ErrorCode(), err.Error())
 		}
 		return errResp(id, codeInternal, err.Error())

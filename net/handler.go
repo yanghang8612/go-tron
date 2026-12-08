@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ethereum/go-ethereum/metrics"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/consensus/dpos"
@@ -22,6 +23,12 @@ import (
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"github.com/tronprotocol/go-tron/version"
 	"google.golang.org/protobuf/proto"
+)
+
+var (
+	p2pPrunedPeerHelloRejected       = metrics.GetOrRegisterCounter("p2p/pruned_peer/hello_rejected", nil)
+	p2pPrunedPeerSyncBelowLowest     = metrics.GetOrRegisterCounter("p2p/pruned_peer/sync_below_lowest", nil)
+	p2pPrunedPeerDisconnectLightNode = metrics.GetOrRegisterCounter("p2p/pruned_peer/disconnects_light_node", nil)
 )
 
 // peerConnState is the lifecycle state of a peer connection.
@@ -837,7 +844,6 @@ func (h *TronHandler) BestSyncCandidate(exclude *p2p.Peer) *p2p.Peer {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	ourHead := h.chain.CurrentBlock().Number()
-	needFrom := ourHead + 1
 	now := time.Now()
 	var best *peerState
 	for _, ps := range h.peers {
@@ -850,7 +856,7 @@ func (h *TronHandler) BestSyncCandidate(exclude *p2p.Peer) *p2p.Peer {
 		if ps.headNum <= ourHead {
 			continue
 		}
-		if !ps.canServeSyncFrom(needFrom) {
+		if !ps.canServeSyncFrom(ourHead) {
 			continue
 		}
 		if !ps.canSendFreshSyncChainLocked(ourHead, now) {
@@ -875,7 +881,6 @@ func (h *TronHandler) SyncCandidates(exclude map[string]struct{}, limit int) []*
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	ourHead := h.chain.CurrentBlock().Number()
-	needFrom := ourHead + 1
 	now := time.Now()
 	states := make([]*peerState, 0, len(h.peers))
 	for _, ps := range h.peers {
@@ -890,7 +895,7 @@ func (h *TronHandler) SyncCandidates(exclude map[string]struct{}, limit int) []*
 		if ps.headNum <= ourHead {
 			continue
 		}
-		if !ps.canServeSyncFrom(needFrom) {
+		if !ps.canServeSyncFrom(ourHead) {
 			continue
 		}
 		if !ps.canSendFreshSyncChainLocked(ourHead, now) {
@@ -930,7 +935,6 @@ func (h *TronHandler) FallbackSyncCandidates() []*p2p.Peer {
 			ourHead = cur.Number()
 		}
 	}
-	needFrom := ourHead + 1
 	now := time.Now()
 
 	type candidate struct {
@@ -946,9 +950,12 @@ func (h *TronHandler) FallbackSyncCandidates() []*p2p.Peer {
 		if ps == nil || ps.peer == nil || ps.connState != peerStateHandshaked {
 			continue
 		}
+		if !ps.canServeSyncFrom(ourHead) {
+			continue
+		}
 		cands = append(cands, candidate{
 			peer:     ps.peer,
-			eligible: ps.canServeSyncFrom(needFrom) && ps.canSendFreshSyncChainLocked(ourHead, now),
+			eligible: ps.canSendFreshSyncChainLocked(ourHead, now),
 			headNum:  ps.headNum,
 			lastAct:  ps.effectiveBlockActivityAt(),
 			latency:  ps.peer.AvgLatencyMs(),
@@ -990,6 +997,20 @@ func (h *TronHandler) PeerHead(peer *p2p.Peer) uint64 {
 	defer h.mu.RUnlock()
 	if ps := h.peers[peer.ID()]; ps != nil {
 		return ps.headNum
+	}
+	return 0
+}
+
+// PeerLowestBlockNum returns the peer's advertised LowestBlockNum from Hello,
+// or 0 when the peer retains full block history from genesis.
+func (h *TronHandler) PeerLowestBlockNum(peer *p2p.Peer) uint64 {
+	if peer == nil || h == nil {
+		return 0
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if ps := h.peers[peer.ID()]; ps != nil {
+		return ps.lowestBlockNum
 	}
 	return 0
 }
@@ -2253,9 +2274,10 @@ func (h *TronHandler) buildHello() *corepb.HelloMessage {
 		version = h.server.NetworkID()
 	}
 	hello := &corepb.HelloMessage{
-		Version:     version,
-		Timestamp:   time.Now().UnixMilli(),
-		CodeVersion: []byte(tronCodeVersion),
+		Version:        version,
+		Timestamp:      time.Now().UnixMilli(),
+		CodeVersion:    []byte(tronCodeVersion),
+		LowestBlockNum: int64(h.chain.LowestBlockNum()),
 		GenesisBlockId: &corepb.HelloMessage_BlockId{
 			Hash:   genesisID.Hash[:],
 			Number: int64(genesisID.Num),
@@ -2327,7 +2349,8 @@ func (h *TronHandler) handleHello(peer *p2p.Peer, payload []byte) {
 	}
 	if (hello.HeadBlockId != nil && (len(hello.HeadBlockId.Hash) != tcommon.HashLength || hello.HeadBlockId.Number < 0)) ||
 		(hello.SolidBlockId != nil && (len(hello.SolidBlockId.Hash) != tcommon.HashLength || hello.SolidBlockId.Number < 0)) ||
-		(hello.HeadBlockId != nil && hello.SolidBlockId != nil && hello.SolidBlockId.Number > hello.HeadBlockId.Number) {
+		(hello.HeadBlockId != nil && hello.SolidBlockId != nil && hello.SolidBlockId.Number > hello.HeadBlockId.Number) ||
+		(hello.HeadBlockId != nil && hello.LowestBlockNum > hello.HeadBlockId.Number) {
 		h.disconnectPeer(peer, corepb.ReasonCode_BAD_PROTOCOL)
 		return
 	}
@@ -2349,7 +2372,19 @@ func (h *TronHandler) handleHello(peer *p2p.Peer, payload []byte) {
 		localSolid = uint64(dp.LatestSolidifiedBlockNum())
 	}
 	if hello.LowestBlockNum > 0 && uint64(hello.LowestBlockNum) > localHead {
+		p2pPrunedPeerHelloRejected.Inc(1)
+		if h.server != nil {
+			h.server.ForgetApplicationPeer(peer, hello.From)
+		}
 		h.markPeerBad(peer.ID())
+		h.disconnectPeer(peer, corepb.ReasonCode_LIGHT_NODE_SYNC_FAIL)
+		return
+	}
+	if localLowest := h.chain.LowestBlockNum(); localLowest > 0 && (hello.HeadBlockId == nil || uint64(hello.HeadBlockId.Number) < localLowest) {
+		p2pPrunedPeerHelloRejected.Inc(1)
+		if h.server != nil {
+			h.server.ForgetApplicationPeer(peer, hello.From)
+		}
 		h.disconnectPeer(peer, corepb.ReasonCode_LIGHT_NODE_SYNC_FAIL)
 		return
 	}
@@ -2612,7 +2647,7 @@ func (h *TronHandler) confirmApplicationPeer(peer *p2p.Peer) {
 	localHead := h.chain.CurrentBlock().Number()
 	h.mu.Lock()
 	ps := h.peers[peer.ID()]
-	if ps == nil || ps.cacheConfirmed || ps.headNum < localHead || !ps.canServeSyncFrom(localHead+1) {
+	if ps == nil || ps.cacheConfirmed || ps.headNum < localHead || !ps.canServeSyncFrom(localHead) {
 		h.mu.Unlock()
 		return
 	}
@@ -2667,6 +2702,7 @@ func (h *TronHandler) handleDisconnect(peer *p2p.Peer, payload []byte) {
 			logFields = append(logFields, "age", gtronlog.Duration(age))
 		}
 		if msg.Reason == corepb.ReasonCode_LIGHT_NODE_SYNC_FAIL {
+			p2pPrunedPeerDisconnectLightNode.Inc(1)
 			log.Debug("Peer disconnected", logFields...)
 		} else {
 			log.Info("Peer disconnected", logFields...)
@@ -2760,6 +2796,12 @@ func (h *TronHandler) handleProtocolMessage(peer *p2p.Peer, code byte, payload [
 		}
 		if h.syncService != nil {
 			if err := h.syncService.HandleSyncBlockChain(peer, payload); err != nil {
+				if errors.Is(err, ErrSyncBelowLowestBlock) {
+					p2pPrunedPeerSyncBelowLowest.Inc(1)
+					log.Debug("Disconnecting peer requesting expired sync range", "peer", peer.ID(), "err", err)
+					h.disconnectPeer(peer, corepb.ReasonCode_LIGHT_NODE_SYNC_FAIL)
+					return false
+				}
 				h.rejectBadProtocol(peer, code, err)
 				return false
 			}

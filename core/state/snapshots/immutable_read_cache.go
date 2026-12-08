@@ -6,8 +6,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 
@@ -69,6 +71,7 @@ var (
 	immutableCacheAccessorMisses  = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/accessor/misses", nil)
 	immutableCacheAccessorOpenFDs = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/accessor/open_fds", nil)
 	immutableCacheAccessorBytes   = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/accessor/bytes", nil)
+	immutableCacheBudgetBytes     = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/budget_bytes", nil)
 	immutableCacheEvictions       = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/evictions", nil)
 )
 
@@ -95,6 +98,68 @@ func DefaultImmutableReadCacheConfig() ImmutableReadCacheConfig {
 		AccessorMaxReaders:      DefaultImmutableAccessorCacheReaders,
 		AccessorMaxBytes:        DefaultImmutableAccessorCacheBytes,
 	}
+}
+
+// TotalBudgetBytes returns the sum of positive byte budgets configured across
+// all sub-caches.
+func (cfg ImmutableReadCacheConfig) TotalBudgetBytes() int {
+	norm := normalizeImmutableReadCacheConfig(cfg)
+	total := 0
+	for _, b := range []int{
+		norm.MetadataRoutingMaxBytes,
+		norm.SystemRoutingMaxBytes,
+		norm.AccountRoutingPageBytes,
+		norm.StorageRoutingPageBytes,
+		norm.AccessorMaxBytes,
+	} {
+		if b > 0 {
+			total += b
+		}
+	}
+	return total
+}
+
+// ImmutableReadCacheConfigForHeapLimit coordinates the immutable cold-history
+// read cache budget with the process Go heap limit (GOMEMLIMIT). It reserves
+// at most 10% of heapLimitBytes, clamped to [64 MiB, default 400 MiB], so
+// memory-constrained full/minimal nodes stay comfortably inside GOMEMLIMIT
+// while high-memory nodes (>= 4 GiB, e.g. GOMEMLIMIT=8GiB) keep the full
+// 400 MiB production defaults unchanged.
+func ImmutableReadCacheConfigForHeapLimit(heapLimitBytes int64) ImmutableReadCacheConfig {
+	def := DefaultImmutableReadCacheConfig()
+	if heapLimitBytes <= 0 || heapLimitBytes == math.MaxInt64 {
+		return def
+	}
+	defTotal := int64(def.TotalBudgetBytes())
+	target := heapLimitBytes / 10
+	if target >= defTotal {
+		return def
+	}
+	const minBudget = int64(64 << 20)
+	if target < minBudget {
+		target = minBudget
+	}
+	scale := func(v, floor int) int {
+		scaled := int(int64(v) * target / defTotal)
+		if scaled < floor {
+			return floor
+		}
+		return scaled
+	}
+	return ImmutableReadCacheConfig{
+		MetadataRoutingMaxBytes: scale(def.MetadataRoutingMaxBytes, 16<<20),
+		SystemRoutingMaxBytes:   scale(def.SystemRoutingMaxBytes, 12<<20),
+		AccountRoutingPageBytes: scale(def.AccountRoutingPageBytes, 4<<20),
+		StorageRoutingPageBytes: scale(def.StorageRoutingPageBytes, 8<<20),
+		AccessorMaxReaders:      scale(def.AccessorMaxReaders, 256),
+		AccessorMaxBytes:        scale(def.AccessorMaxBytes, 24<<20),
+	}
+}
+
+// DefaultImmutableReadCacheConfigForRuntime derives the cache budget from the
+// active runtime GOMEMLIMIT (debug.SetMemoryLimit(-1)).
+func DefaultImmutableReadCacheConfigForRuntime() ImmutableReadCacheConfig {
+	return ImmutableReadCacheConfigForHeapLimit(debug.SetMemoryLimit(-1))
 }
 
 func normalizeImmutableReadCacheConfig(cfg ImmutableReadCacheConfig) ImmutableReadCacheConfig {
@@ -355,6 +420,7 @@ func newImmutableReadCache(dir string, cfg ImmutableReadCacheConfig) *ImmutableR
 		kvByPath:      make(map[string]map[immutableAccessorKey]struct{}),
 	}
 	registerImmutableReadCache(dir, c)
+	immutableCacheBudgetBytes.Update(int64(norm.TotalBudgetBytes()))
 	return c
 }
 

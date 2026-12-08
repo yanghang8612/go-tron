@@ -158,6 +158,40 @@ type StageStatusIssue struct {
 	MissingUpstream bool   `json:"missingUpstream,omitempty"`
 }
 
+// StorageAlerts reports live read-only storage, stage, prune-mode, and
+// MuHash3072 health over gtron_storageAlerts without stopping the node.
+type StorageAlerts struct {
+	Status             string              `json:"status"`
+	HeadBlock          uint64              `json:"headBlock"`
+	SolidifiedBlock    uint64              `json:"solidifiedBlock"`
+	LowestBlock        uint64              `json:"lowestBlock"`
+	PruneMode          string              `json:"pruneMode"`
+	PruneModePersisted bool                `json:"pruneModePersisted"`
+	FreezerStatus      string              `json:"freezerStatus"`
+	FreezerIssues      int                 `json:"freezerIssues"`
+	StageStatus        string              `json:"stageStatus"`
+	StageIssues        int                 `json:"stageIssues"`
+	StagePipeline      StageStatusPipeline `json:"stagePipeline"`
+	MuHashStatus       string              `json:"muhashStatus"`
+	MuHashHeadBlock    uint64              `json:"muhashHeadBlock"`
+	MuHashRoot         string              `json:"muhashRoot,omitempty"`
+	Issues             []StorageAlertIssue `json:"issues,omitempty"`
+}
+
+// StorageAlertIssue describes one live storage alert condition.
+type StorageAlertIssue struct {
+	Component string `json:"component"`
+	Severity  string `json:"severity"`
+	Kind      string `json:"kind"`
+	Detail    string `json:"detail"`
+}
+
+// StorageAlertsBackend is optionally implemented by Backend to serve live
+// gtron_storageAlerts diagnostics.
+type StorageAlertsBackend interface {
+	StorageAlerts() (*StorageAlerts, error)
+}
+
 // Backend is the data-access interface for the JSON-RPC API.
 // Implemented by core.TronBackend.
 type Backend interface {

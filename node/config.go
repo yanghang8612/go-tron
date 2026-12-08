@@ -10,6 +10,8 @@ type Config struct {
 	DiscoverPort             int
 	HTTPPort                 int
 	JSONRPCPort              int
+	RPCMaxLogBlockRange      uint64
+	RPCMaxLogSubTopics       int
 	GRPCPort                 int // gRPC Wallet service port; 0 = disabled
 	GRPCMaxConcurrentStreams int64
 	// PProfPort enables the runtime debug/pprof HTTP server when > 0. Default

@@ -85,6 +85,8 @@ func makeConfig(ctx *cli.Context) *node.Config {
 		WitnessAddress:                 strings.TrimSpace(ctx.String("witness.address")),
 		HTTPPort:                       ctx.Int("http.port"),
 		JSONRPCPort:                    ctx.Int("jsonrpc.port"),
+		RPCMaxLogBlockRange:            ctx.Uint64(rpcLogsMaxBlockRangeFlag.Name),
+		RPCMaxLogSubTopics:             ctx.Int(rpcLogsMaxSubTopicsFlag.Name),
 		GRPCMaxConcurrentStreams:       ctx.Int64(grpcMaxConcurrentStreamsFlag.Name),
 		GRPCPort:                       ctx.Int("grpc.port"),
 		PProfPort:                      ctx.Int("pprof.port"),

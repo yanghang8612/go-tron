@@ -15,27 +15,40 @@ curl http://127.0.0.1:6071/metrics
 
 `/debug/metrics/prometheus` is an Erigon-compatible alias for `/metrics`.
 The metrics listener does not serve pprof. The repository's Prometheus scrape
-configuration uses `6071` for mainnet and `6072` for Nile so the two instances
-can run on the same host without colliding with the existing pprof ports.
+configuration uses `6071` for mainnet and `6073` for Nile (`6072` is reserved
+for `--snapshot.serve.port`) so the two instances and the signed snapshot HTTP
+server can run on the same host without port collisions.
 
-The first operator-level gauges are:
+The core operator-level gauges and counters are:
 
 | Prometheus name | Meaning |
 | --- | --- |
 | `chain_head_block` | canonical head height |
 | `chain_solidified_block` | latest solidified block |
 | `chain_solidified_lag` | head minus solidified height |
+| `chain_lowest_block` | lowest retained non-genesis block height (`0` when unpruned) |
+| `state_muhash_head_block` | block height committed in MuHash3072 `HEAD` |
 | `p2p_peers_connected` | transport-level peers |
 | `p2p_peers_handshaked` | peers that completed TRON handshake |
+| `p2p_pruned_peer_hello_rejected` | Hello handshakes rejected due to pruned range mismatch (`LIGHT_NODE_SYNC_FAIL`) |
+| `p2p_pruned_peer_sync_below_lowest` | inbound sync requests rejected because target is below local `LowestBlockNum` |
+| `p2p_pruned_peer_disconnects_light_node` | remote `LIGHT_NODE_SYNC_FAIL` disconnects observed |
 | `txpool_pending` | transactions waiting in the pool |
 | `sync_active` | 1 while a sync session is active |
 | `sync_remaining_blocks` | estimated sync backlog |
-| `state_commitment_rebuild_active` | number of full commitment branch rebuilds currently active |
-| `state_commitment_rebuild_current_rows_scanned` | authoritative latest-domain rows scanned by the active/latest rebuild |
-| `state_commitment_rebuild_current_bytes_scanned` | physical key and value bytes scanned by the active/latest rebuild |
-| `state_commitment_rebuild_current_batches_folded` | commitment batches completed by the active/latest rebuild |
-| `state_commitment_rebuild_last_progress_unix` | Unix timestamp of the latest rebuild phase/counter advance |
+| `chain_freezer_block_expiry_tail` | current block-expiry tail height (`StageChainBlockExpiry`) |
+| `chain_freezer_block_expiry_blocks_expired` | cumulative historical blocks expired (direct hot + ancient tail) |
+| `chain_freezer_block_expiry_segments_removed` | cumulative Ancient V2 segments / V1 shards unlinked by block expiry |
+| `chain_freezer_block_expiry_direct_hot_expired` | cumulative blocks expired directly from hot storage during catch-up |
+| `chain_freezer_block_expiry_errors` | cumulative block-expiry pass errors |
+| `snapshot_http_requests_total` | total requests handled by the signed snapshot HTTP server |
+| `snapshot_http_requests_partial` | HTTP 206 Range responses served by the snapshot HTTP server |
+| `snapshot_http_requests_errors` | HTTP 4xx (excluding 404) and 5xx responses from the snapshot HTTP server |
+| `snapshot_http_bytes_sent` | cumulative bytes transmitted by the signed snapshot HTTP server |
 | `state_lifecycle_failure_active` | 1 while the snapshot/prune lifecycle has an unresolved pass failure |
+
+Live storage health can also be queried over JSON-RPC without stopping the node
+via `gtron_storageAlerts` (alongside `gtron_stageStatus` and `gtron_freezerStatus`).
 
 The exporter also includes the existing RPC, Pebble/freezer and Go process
 metrics registered through go-ethereum's metrics package.

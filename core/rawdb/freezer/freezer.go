@@ -116,6 +116,7 @@ type Freezer struct {
 	repairMetrics freezerRepairMetrics
 	instanceLock  *flock.Flock // File-system lock to prevent double opens
 	closeOnce     sync.Once
+	closed        atomic.Bool
 }
 
 // Stats is a stable, read-only snapshot of freezer-wide and per-table bounds.
@@ -127,6 +128,7 @@ type Stats struct {
 	ReadOnly   bool
 	Head       uint64
 	Tail       uint64
+	V2Tail     uint64
 	V2Coverage uint64
 	Tables     []TableStats
 	Repair     RepairStats
@@ -361,6 +363,21 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 		return nil, fmt.Errorf("transaction index coverage %d exceeds ancient V2 coverage %d", coverage, freezer.V2Coverage())
 	}
 	if !readonly {
+		if freezer.v2 != nil && freezer.v2.tail > 0 {
+			if removed, cleanupErr := cleanupExpiredV2Files(freezer.v2.base, freezer.v2.tail); cleanupErr != nil {
+				freezerLog.Warn("Expired ancient V2 cleanup failed", "db", datadir, "err", cleanupErr)
+			} else if removed > 0 {
+				freezerLog.Info("Cleaned expired ancient V2 segments", "db", datadir, "segments", removed, "tail", freezer.v2.tail)
+			}
+			if freezer.txIndex != nil && freezer.txIndex.Tail() < freezer.v2.tail {
+				if _, _, expErr := ExpireTransactionIndexTail(datadir, freezer.v2.tail); expErr != nil {
+					freezerLog.Warn("Reconcile expired tx-index tail failed", "db", datadir, "tail", freezer.v2.tail, "err", expErr)
+				} else if refreshed, openErr := OpenTransactionIndexStore(datadir); openErr == nil {
+					_ = freezer.txIndex.Close()
+					freezer.txIndex = refreshed
+				}
+			}
+		}
 		cleanup, cleanupErr := cleanupUnreferencedTransactionIndexRuns(datadir, freezer.txIndex)
 		if cleanupErr != nil {
 			// Orphan cleanup is a space-reclamation repair. A transient unlink or
@@ -389,6 +406,7 @@ func (f *Freezer) Close() error {
 	var errs []error
 	f.closeOnce.Do(func() {
 		f.v2Mu.Lock()
+		f.closed.Store(true)
 		if f.v2 != nil {
 			if err := f.v2.Close(); err != nil {
 				errs = append(errs, err)
@@ -452,6 +470,18 @@ func (f *Freezer) TransactionIndexCoverage() uint64 {
 		return 0
 	}
 	return f.txIndex.Coverage()
+}
+
+func (f *Freezer) TransactionIndexTail() uint64 {
+	if f == nil {
+		return 0
+	}
+	f.v2Mu.RLock()
+	defer f.v2Mu.RUnlock()
+	if f.txIndex == nil {
+		return 0
+	}
+	return f.txIndex.Tail()
 }
 
 // PublishTransactionIndexRun publishes a verified contiguous run and refreshes
@@ -847,10 +877,34 @@ func (f *Freezer) HasAncient(kind string, number uint64) (bool, error) {
 
 // Tail returns the number of first stored item in the freezer.
 func (f *Freezer) Tail() (uint64, error) {
-	if f.V2Coverage() > 0 {
+	if f == nil {
 		return 0, nil
 	}
+	f.v2Mu.RLock()
+	if f.closed.Load() {
+		f.v2Mu.RUnlock()
+		return 0, errClosed
+	}
+	if f.v2 != nil && f.v2.coverage > 0 {
+		tail := f.v2.tail
+		f.v2Mu.RUnlock()
+		return tail, nil
+	}
+	f.v2Mu.RUnlock()
 	return f.tail.Load(), nil
+}
+
+// V2Tail is the first non-expired block in the immutable V2 store.
+func (f *Freezer) V2Tail() uint64 {
+	if f == nil {
+		return 0
+	}
+	f.v2Mu.RLock()
+	defer f.v2Mu.RUnlock()
+	if f.v2 == nil {
+		return 0
+	}
+	return f.v2.tail
 }
 
 // V1Tail returns the virtual tail of the mutable V1 tables even when an
@@ -980,6 +1034,7 @@ func (f *Freezer) Stats() (Stats, error) {
 		ReadOnly:   f.readonly,
 		Head:       f.head.Load(),
 		Tail:       f.tail.Load(),
+		V2Tail:     f.V2Tail(),
 		V2Coverage: f.V2Coverage(),
 		Tables:     make([]TableStats, 0, len(f.tables)),
 		Repair:     f.repairStats.clone(),
@@ -1195,6 +1250,173 @@ func (f *Freezer) PruneTailFiles() (uint64, error) {
 		}
 	}
 	return removed, nil
+}
+
+// ExpirableV2Tail returns the exact segment-aligned V2 tail boundary that
+// ExpireV2Tail(targetTail) would advance to without mutating the store.
+func (f *Freezer) ExpirableV2Tail(targetTail uint64) uint64 {
+	f.v2Mu.RLock()
+	defer f.v2Mu.RUnlock()
+	if f.v2 == nil {
+		return 0
+	}
+	candidateTail, count := f.v2.expiredV2BoundaryLocked(targetTail)
+	if count == 0 || candidateTail <= f.v2.tail {
+		return f.v2.tail
+	}
+	return candidateTail
+}
+
+// ExpireV2Tail permanently drops complete leading immutable V2 segments whose
+// block range ends at or below targetTail, updates durable v2/tail.json,
+// unlinks the expired segment and manifest files, and expires matching
+// transaction-index runs. Returns (oldTail, newTail, removedSegments, err).
+func (f *Freezer) ExpireV2Tail(targetTail uint64) (uint64, uint64, int, error) {
+	f.v2Migrate.Lock()
+	defer f.v2Migrate.Unlock()
+	f.tailMutation.Lock()
+	defer f.tailMutation.Unlock()
+	f.writeLock.Lock()
+	defer f.writeLock.Unlock()
+	return f.expireV2TailLocked(targetTail)
+}
+
+func (f *Freezer) expireV2TailLocked(targetTail uint64) (uint64, uint64, int, error) {
+	if f.readonly {
+		return 0, 0, 0, errReadOnly
+	}
+	f.v2Mu.RLock()
+	store := f.v2
+	if store == nil {
+		f.v2Mu.RUnlock()
+		return 0, 0, 0, nil
+	}
+	oldTail := store.tail
+	coverage := store.coverage
+	candidateTail, count := store.expiredV2BoundaryLocked(targetTail)
+	f.v2Mu.RUnlock()
+
+	if count == 0 || candidateTail <= oldTail {
+		if oldTail > 0 {
+			_, _ = cleanupExpiredV2Files(store.base, oldTail)
+			if f.TransactionIndexTail() < oldTail {
+				if _, err := f.expireTransactionIndexTailLocked(oldTail); err != nil {
+					return oldTail, oldTail, 0, err
+				}
+			}
+		}
+		return oldTail, oldTail, 0, nil
+	}
+	if err := writeV2TailState(store.base, v2TailState{
+		Version: v2TailVersion,
+		Tail:    candidateTail,
+		Head:    coverage,
+	}); err != nil {
+		return oldTail, oldTail, 0, err
+	}
+	f.v2Mu.Lock()
+	removedReaders, _, err := store.dropExpiredSegmentsLocked(candidateTail)
+	f.v2Mu.Unlock()
+	if err != nil {
+		return oldTail, oldTail, 0, err
+	}
+	f.mutationGeneration.Add(1)
+	for _, reader := range removedReaders {
+		_ = reader.Close()
+	}
+	if _, err := cleanupExpiredV2Files(store.base, candidateTail); err != nil {
+		return oldTail, candidateTail, count, err
+	}
+	if _, err := f.expireTransactionIndexTailLocked(candidateTail); err != nil {
+		return oldTail, candidateTail, count, err
+	}
+	return oldTail, candidateTail, count, nil
+}
+
+// AdvanceExpiredV2Range advances a direct-V2 freezer's durable logical tail and
+// coverage across [from, to) without materializing Zstd segments or tx-index
+// runs for blocks that are already outside the retention window. Any retained
+// V2 segments ending at or before from are expired first so there is no gap.
+func (f *Freezer) AdvanceExpiredV2Range(from, to uint64) error {
+	f.v2Migrate.Lock()
+	defer f.v2Migrate.Unlock()
+	f.tailMutation.Lock()
+	defer f.tailMutation.Unlock()
+	f.writeLock.Lock()
+	defer f.writeLock.Unlock()
+	if f.readonly {
+		return errReadOnly
+	}
+	if to <= from {
+		return fmt.Errorf("ancient V2: expired range [%d,%d) must be non-empty", from, to)
+	}
+	if !f.canAppendV2DirectLocked(from) {
+		return fmt.Errorf("ancient V2: direct expiry at %d requires a fully reclaimed V1 suffix at coverage %d", from, f.V2Coverage())
+	}
+	f.v2Mu.RLock()
+	store := f.v2
+	var currentTail uint64
+	if store != nil {
+		currentTail = store.tail
+	}
+	f.v2Mu.RUnlock()
+	if store == nil {
+		return errors.New("ancient V2 store is closed")
+	}
+	if currentTail < from {
+		if _, newTail, _, err := f.expireV2TailLocked(from); err != nil {
+			return err
+		} else if newTail != from {
+			return fmt.Errorf("ancient V2: could not expire retained segments to %d (reached %d)", from, newTail)
+		}
+	}
+	if err := writeV2TailState(store.base, v2TailState{
+		Version: v2TailVersion,
+		Tail:    to,
+		Head:    to,
+	}); err != nil {
+		return err
+	}
+	f.v2Mu.Lock()
+	store.tail = to
+	store.coverage = to
+	f.v2Mu.Unlock()
+	f.head.Store(to)
+	f.mutationGeneration.Add(1)
+	if _, err := f.expireTransactionIndexTailLocked(to); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ExpireTransactionIndexTail drops leading immutable transaction-index runs
+// ending at or below targetTail and unlinks their obsolete run files.
+func (f *Freezer) ExpireTransactionIndexTail(targetTail uint64) (uint64, error) {
+	f.v2Migrate.Lock()
+	defer f.v2Migrate.Unlock()
+	if f.readonly {
+		return 0, errReadOnly
+	}
+	return f.expireTransactionIndexTailLocked(targetTail)
+}
+
+func (f *Freezer) expireTransactionIndexTailLocked(targetTail uint64) (uint64, error) {
+	if targetTail == 0 {
+		return f.TransactionIndexTail(), nil
+	}
+	newTail, _, err := ExpireTransactionIndexTail(f.datadir, targetTail)
+	if err != nil {
+		return 0, err
+	}
+	store, err := OpenTransactionIndexStore(f.datadir)
+	if err != nil {
+		return newTail, err
+	}
+	f.replaceTransactionIndexStore(store)
+	if _, err := cleanupUnreferencedTransactionIndexRuns(f.datadir, store); err != nil {
+		return newTail, err
+	}
+	return newTail, nil
 }
 
 // Sync flushes all data tables to disk.

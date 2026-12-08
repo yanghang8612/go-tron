@@ -236,6 +236,59 @@ func IterateSectionBloomRows(db ethdb.Iteratee, fn func(section, bitIndex uint64
 	return it.Error()
 }
 
+// DeleteHotSectionBloomsBefore deletes every hot section-bloom row whose
+// section ends strictly below beforeBlock (i.e. (section+1)*2048 <= beforeBlock).
+func DeleteHotSectionBloomsBefore(db ethdb.KeyValueStore, beforeBlock uint64) (uint64, error) {
+	if db == nil || beforeBlock < SectionBloomBlockPerSection {
+		return 0, nil
+	}
+	maxExcludedSection := beforeBlock / SectionBloomBlockPerSection
+	var keys [][]byte
+	it := db.NewIterator(sectionBloomPrefix, nil)
+	for it.Next() {
+		section, _, ok := parseSectionBloomKey(it.Key())
+		if !ok || section >= maxExcludedSection {
+			continue
+		}
+		keys = append(keys, append([]byte(nil), it.Key()...))
+	}
+	iterErr := it.Error()
+	it.Release()
+	if iterErr != nil {
+		return 0, iterErr
+	}
+	if len(keys) == 0 {
+		return 0, nil
+	}
+	if batcher, ok := db.(ethdb.Batcher); ok {
+		batch := batcher.NewBatch()
+		defer batch.Reset()
+		for _, k := range keys {
+			if err := batch.Delete(k); err != nil {
+				return 0, err
+			}
+			if batch.ValueSize() >= ethdb.IdealBatchSize {
+				if err := batch.Write(); err != nil {
+					return 0, err
+				}
+				batch.Reset()
+			}
+		}
+		if batch.ValueSize() > 0 {
+			if err := batch.Write(); err != nil {
+				return 0, err
+			}
+		}
+		return uint64(len(keys)), nil
+	}
+	for _, k := range keys {
+		if err := db.Delete(k); err != nil {
+			return 0, err
+		}
+	}
+	return uint64(len(keys)), nil
+}
+
 // SectionBloomBitIndexes returns the three section-bloom bit indexes set by
 // java-tron's Bloom.create(Hash.sha3(data)).
 func SectionBloomBitIndexes(data []byte) [3]uint64 {

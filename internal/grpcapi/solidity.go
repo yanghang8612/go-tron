@@ -63,10 +63,7 @@ func (s *SolidityServer) GetBlock(_ context.Context, in *apipb.BlockReq) (*apipb
 		}
 		block, err := s.backend.GetBlockByHash(hash)
 		if err != nil {
-			if blockLookupNotFound(err) {
-				return nil, status.Error(codes.NotFound, "block not found")
-			}
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, grpcBlockLookupError(err, "block not found")
 		}
 		if block == nil {
 			return nil, status.Error(codes.NotFound, "block not found")
@@ -90,10 +87,7 @@ func (s *SolidityServer) getSolidBlockByNumber(num uint64, detail bool) (*apipb.
 	}
 	block, err := s.backend.GetBlockByNumber(num)
 	if err != nil {
-		if blockLookupNotFound(err) {
-			return nil, status.Error(codes.NotFound, "block not found")
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBlockLookupError(err, "block not found")
 	}
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "block not found")
@@ -141,10 +135,7 @@ func (s *SolidityServer) GetNowBlock(_ context.Context, _ *apipb.EmptyMessage) (
 	// java-tron's WalletSolidityApi which returns the solidified-DB head.
 	block, err := s.backend.GetBlockByNumber(s.solidNum())
 	if err != nil {
-		if blockLookupNotFound(err) {
-			return nil, status.Error(codes.NotFound, "solid block not found")
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBlockLookupError(err, "solid block not found")
 	}
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "solid block not found")
@@ -155,10 +146,7 @@ func (s *SolidityServer) GetNowBlock(_ context.Context, _ *apipb.EmptyMessage) (
 func (s *SolidityServer) GetNowBlock2(_ context.Context, _ *apipb.EmptyMessage) (*apipb.BlockExtention, error) {
 	block, err := s.backend.GetBlockByNumber(s.solidNum())
 	if err != nil {
-		if blockLookupNotFound(err) {
-			return nil, status.Error(codes.NotFound, "solid block not found")
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBlockLookupError(err, "solid block not found")
 	}
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "solid block not found")
@@ -175,10 +163,7 @@ func (s *SolidityServer) GetBlockByNum(_ context.Context, in *apipb.NumberMessag
 	}
 	block, err := s.backend.GetBlockByNumber(uint64(in.Num))
 	if err != nil {
-		if blockLookupNotFound(err) {
-			return nil, status.Error(codes.NotFound, "block not found")
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBlockLookupError(err, "block not found")
 	}
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "block not found")
@@ -195,10 +180,7 @@ func (s *SolidityServer) GetBlockByNum2(_ context.Context, in *apipb.NumberMessa
 	}
 	block, err := s.backend.GetBlockByNumber(uint64(in.Num))
 	if err != nil {
-		if blockLookupNotFound(err) {
-			return nil, status.Error(codes.NotFound, "block not found")
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBlockLookupError(err, "block not found")
 	}
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "block not found")
@@ -215,6 +197,9 @@ func (s *SolidityServer) GetTransactionInfoByBlockNum(_ context.Context, in *api
 	}
 	infos, err := s.backend.GetTransactionInfoByBlockNum(uint64(in.Num))
 	if err != nil {
+		if isPrunedHistoryError(err) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	return &apipb.TransactionInfoList{TransactionInfo: infos}, nil
@@ -229,10 +214,7 @@ func (s *SolidityServer) GetTransactionCountByBlockNum(_ context.Context, in *ap
 	}
 	block, err := s.backend.GetBlockByNumber(uint64(in.Num))
 	if err != nil {
-		if blockLookupNotFound(err) {
-			return nil, status.Error(codes.NotFound, "block not found")
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBlockLookupError(err, "block not found")
 	}
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "block not found")

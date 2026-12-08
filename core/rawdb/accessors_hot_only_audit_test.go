@@ -70,6 +70,12 @@ func TestNoUnexpectedProductionRawFreezerReadReferences(t *testing.T) {
 		"core/state/snapshots/event_log_chain_identity.go": {
 			"ReadBlockRawStrict": {},
 		},
+		// Stored-replay preflight accepts only *ChainDB and parses raw bytes
+		// via BlockHeaderSummaryFromRaw (falling back to full block decode) to
+		// verify contiguous parent links before any replay mutation.
+		"core/blockchain_rewind.go": {
+			"ReadBlockRawStrict": {},
+		},
 	})
 	if len(offenders) > 0 {
 		t.Fatalf("production code must route raw freezer reads through the freezer adapter boundary:\n%s", strings.Join(offenders, "\n"))
@@ -430,6 +436,11 @@ func TestProductionColdArchiveReadersUseChainDBBoundary(t *testing.T) {
 		// Orphan hot-block cleanup strictly above canonical head must inspect
 		// hot btrace- rows directly to remove stale per-account trace rows.
 		"core/blockchain.go": {
+			"ReadBlockBalanceTraceStrict": {},
+		},
+		// Direct block-expiry hot cleanup inspects hot btrace- rows directly
+		// to delete their per-account at- index rows before removing btrace-.
+		"core/freezer/block_expiry.go": {
 			"ReadBlockBalanceTraceStrict": {},
 		},
 		"core/state/pruning/pruner.go": {

@@ -40,3 +40,51 @@ groups:
           severity: warning
         annotations:
           summary: "gtron {{ $labels.job }} transaction pool is near capacity"
+
+      - alert: GtronStateLifecycleFailureActive
+        expr: state_lifecycle_failure_active{job=~"gtron-.+"} == 1
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "gtron {{ $labels.job }} state snapshot/prune lifecycle has an unresolved failure"
+
+      - alert: GtronBlockExpiryErrors
+        expr: increase(chain_freezer_block_expiry_errors{job=~"gtron-.+"}[15m]) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "gtron {{ $labels.job }} recorded block-expiry errors"
+
+      - alert: GtronFreezerV2Errors
+        expr: increase(chain_freezer_v2_errors{job=~"gtron-.+"}[15m]) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "gtron {{ $labels.job }} recorded Ancient V2 freezer errors"
+
+      - alert: GtronMuHashHeadLag
+        expr: (chain_solidified_block{job=~"gtron-.+"} - state_muhash_head_block{job=~"gtron-.+"}) > 256
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "gtron {{ $labels.job }} durable MuHash3072 commitment HEAD lags solidified block by {{ $value }} blocks"
+
+      - alert: GtronSnapshotHTTPErrors
+        expr: increase(snapshot_http_requests_errors{job=~"gtron-.+"}[10m]) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "gtron {{ $labels.job }} signed snapshot HTTP server error rate elevated"
+
+      - alert: GtronPrunedPeerSyncRejectsHigh
+        expr: increase(p2p_pruned_peer_sync_below_lowest{job=~"gtron-.+"}[10m]) > 50
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "gtron {{ $labels.job }} rejected {{ $value }} sync requests below LowestBlockNum"

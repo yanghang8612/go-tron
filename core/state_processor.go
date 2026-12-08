@@ -1036,6 +1036,7 @@ type processBlockOptions struct {
 	canonicalStorageReadScope     bool
 	parallelTransfers             bool
 	parallelVM                    bool
+	shadowSample                  bool
 	captureBalanceTrace           bool
 	minParallelTransferCandidates int
 	timing                        *processBlockTiming
@@ -1129,16 +1130,6 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 			dynProps.CommitSnapshot(dpSnap)
 		}
 	}()
-	// Empty blocks still perform history/repair reads through the existing live
-	// reader, but have no transaction SLOADs to amortize a pinned cursor scope.
-	// Keep the original eager cut and cleanup boundary for every nonempty block.
-	if options.canonicalStorageReadScope && !options.parallelVM && !options.parallelTransfers && len(block.Proto().GetTransactions()) > 0 {
-		closeScope, openErr := statedb.BeginCanonicalStorageReadScope(block.Number())
-		if openErr != nil {
-			return nil, tcommon.Hash{}, openErr
-		}
-		defer func() { err = errors.Join(err, closeScope()) }()
-	}
 	// Capture the journal mark before pre-tx block mutations (legacy state
 	// repairs and TIP-2935 writeHistoryBlockHash) so tx 0's domain-change flush
 	// includes them in flat temporal history on non-empty blocks instead of
@@ -1177,7 +1168,7 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 	var txScratch applyTransactionScratch
 	transactionStarted := time.Now()
 	transactions := block.Transactions()
-	sampledShadow := block.Number()%discardShadowSampleInterval == 0
+	sampledShadow := (options.shadowSample || options.parallelTransfers || options.parallelVM) && block.Number()%discardShadowSampleInterval == 0
 	if options.parallelTransfers && !sampledShadow && options.minParallelTransferCandidates > 0 {
 		transferCandidates := countPlainTransferCandidates(transactions)
 		if !shouldRunParallelTransferBlock(true, false, options.minParallelTransferCandidates, transferCandidates) {
@@ -1190,6 +1181,16 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 	// ordinary blocks merely because the global operational switch is enabled.
 	if options.parallelVM && !sampledShadow {
 		options.parallelVM = false
+	}
+	// Open the pinned Pebble GetCursor storage-read scope AFTER parallel
+	// admission has finalized for this block so blocks skipped by candidate
+	// admission or non-sampled VM blocks still reuse storage cursors.
+	if options.canonicalStorageReadScope && !options.parallelVM && !options.parallelTransfers && len(transactions) > 0 {
+		closeScope, openErr := statedb.BeginCanonicalStorageReadScope(block.Number())
+		if openErr != nil {
+			return nil, tcommon.Hash{}, openErr
+		}
+		defer func() { err = errors.Join(err, closeScope()) }()
 	}
 	shadowEnabled := txInfoBatch != nil && (sampledShadow || options.parallelTransfers || options.parallelVM)
 	var transferShadow speculativeTransferShadow

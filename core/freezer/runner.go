@@ -192,6 +192,13 @@ type Config struct {
 	// configurations may not build a cold event-log archive.
 	ExternalizeV2ReceiptLogs bool
 
+	// BlockExpiryWindow, when non-zero (Erigon-aligned full and minimal modes),
+	// permanently discards historical blocks, receipts, state roots, block-hash
+	// lookups, tx lookups, section blooms, and balance traces older than
+	// (solidified - BlockExpiryWindow) without building cold chain snapshots.
+	// Genesis block #0 is always preserved in hot KV.
+	BlockExpiryWindow uint64
+
 	// MetricsNamespace is the go-ethereum metrics prefix used for runner
 	// gauges. Default "chain/freezer/". Tests may override it to avoid
 	// sharing process-global metric names across parallel runners.
@@ -460,6 +467,12 @@ type Stats struct {
 	TransactionIndexResourceDeferred     uint64
 	TransactionIndexErrorBackoffDeferred uint64
 	TransactionIndexErrors               uint64
+	// BlockExpiry* track Erigon 3.5-aligned rolling block-history expiration.
+	BlockExpiryTail             uint64
+	BlockExpiryBlocksExpired    uint64
+	BlockExpirySegmentsRemoved  uint64
+	BlockExpiryDirectHotExpired uint64
+	BlockExpiryErrors           uint64
 }
 
 type runnerMetrics struct {
@@ -497,10 +510,15 @@ type runnerMetrics struct {
 	v2ErrorBackoffDeferred   *metrics.Gauge
 	v2SourcePrunedDeferred   *metrics.Gauge
 	v2Errors                 *metrics.Gauge
-	txIndexCatchupDeferred   *metrics.Gauge
-	txIndexResourceDeferred  *metrics.Gauge
-	txIndexErrorDeferred     *metrics.Gauge
-	txIndexErrors            *metrics.Gauge
+	txIndexCatchupDeferred      *metrics.Gauge
+	txIndexResourceDeferred     *metrics.Gauge
+	txIndexErrorDeferred        *metrics.Gauge
+	txIndexErrors               *metrics.Gauge
+	blockExpiryTail             *metrics.Gauge
+	blockExpiryBlocksExpired    *metrics.Gauge
+	blockExpirySegmentsRemoved  *metrics.Gauge
+	blockExpiryDirectHotExpired *metrics.Gauge
+	blockExpiryErrors           *metrics.Gauge
 }
 
 func newRunnerMetrics(namespace string) runnerMetrics {
@@ -543,10 +561,15 @@ func newRunnerMetrics(namespace string) runnerMetrics {
 		v2ErrorBackoffDeferred:   metrics.GetOrRegisterGauge(namespace+"v2/deferred/error_backoff", nil),
 		v2SourcePrunedDeferred:   metrics.GetOrRegisterGauge(namespace+"v2/deferred/source_pruned", nil),
 		v2Errors:                 metrics.GetOrRegisterGauge(namespace+"v2/errors", nil),
-		txIndexCatchupDeferred:   metrics.GetOrRegisterGauge(namespace+"txindex/deferred/catchup", nil),
-		txIndexResourceDeferred:  metrics.GetOrRegisterGauge(namespace+"txindex/deferred/resource", nil),
-		txIndexErrorDeferred:     metrics.GetOrRegisterGauge(namespace+"txindex/deferred/error_backoff", nil),
-		txIndexErrors:            metrics.GetOrRegisterGauge(namespace+"txindex/errors", nil),
+		txIndexCatchupDeferred:      metrics.GetOrRegisterGauge(namespace+"txindex/deferred/catchup", nil),
+		txIndexResourceDeferred:     metrics.GetOrRegisterGauge(namespace+"txindex/deferred/resource", nil),
+		txIndexErrorDeferred:        metrics.GetOrRegisterGauge(namespace+"txindex/deferred/error_backoff", nil),
+		txIndexErrors:               metrics.GetOrRegisterGauge(namespace+"txindex/errors", nil),
+		blockExpiryTail:             metrics.GetOrRegisterGauge(namespace+"block_expiry/tail", nil),
+		blockExpiryBlocksExpired:    metrics.GetOrRegisterGauge(namespace+"block_expiry/blocks_expired", nil),
+		blockExpirySegmentsRemoved:  metrics.GetOrRegisterGauge(namespace+"block_expiry/segments_removed", nil),
+		blockExpiryDirectHotExpired: metrics.GetOrRegisterGauge(namespace+"block_expiry/direct_hot_expired", nil),
+		blockExpiryErrors:           metrics.GetOrRegisterGauge(namespace+"block_expiry/errors", nil),
 	}
 }
 
@@ -607,6 +630,11 @@ func (m runnerMetrics) update(stats Stats) {
 	m.txIndexResourceDeferred.Update(uint64GaugeValue(stats.TransactionIndexResourceDeferred))
 	m.txIndexErrorDeferred.Update(uint64GaugeValue(stats.TransactionIndexErrorBackoffDeferred))
 	m.txIndexErrors.Update(uint64GaugeValue(stats.TransactionIndexErrors))
+	m.blockExpiryTail.Update(uint64GaugeValue(stats.BlockExpiryTail))
+	m.blockExpiryBlocksExpired.Update(uint64GaugeValue(stats.BlockExpiryBlocksExpired))
+	m.blockExpirySegmentsRemoved.Update(uint64GaugeValue(stats.BlockExpirySegmentsRemoved))
+	m.blockExpiryDirectHotExpired.Update(uint64GaugeValue(stats.BlockExpiryDirectHotExpired))
+	m.blockExpiryErrors.Update(uint64GaugeValue(stats.BlockExpiryErrors))
 }
 
 func boolGaugeValue(v bool) int64 {
@@ -674,6 +702,11 @@ type Runner struct {
 	txIndexResourceDeferred       atomic.Uint64
 	txIndexErrorBackoffDeferred   atomic.Uint64
 	txIndexErrors                 atomic.Uint64
+	blockExpiryTail               atomic.Uint64
+	blockExpiryBlocksExpired      atomic.Uint64
+	blockExpirySegmentsRemoved    atomic.Uint64
+	blockExpiryDirectHotExpired   atomic.Uint64
+	blockExpiryErrors             atomic.Uint64
 	lastV2CatchupMaintenance      atomic.Int64
 	lastTxIndexCatchupMaintenance atomic.Int64
 	lastV2MaintenanceError        atomic.Int64
@@ -860,6 +893,11 @@ func (r *Runner) snapshot() Stats {
 		TransactionIndexResourceDeferred:     r.txIndexResourceDeferred.Load(),
 		TransactionIndexErrorBackoffDeferred: r.txIndexErrorBackoffDeferred.Load(),
 		TransactionIndexErrors:               r.txIndexErrors.Load(),
+		BlockExpiryTail:                      max(r.blockExpiryTail.Load(), r.blockExpiryFloor()),
+		BlockExpiryBlocksExpired:             r.blockExpiryBlocksExpired.Load(),
+		BlockExpirySegmentsRemoved:           r.blockExpirySegmentsRemoved.Load(),
+		BlockExpiryDirectHotExpired:          r.blockExpiryDirectHotExpired.Load(),
+		BlockExpiryErrors:                    r.blockExpiryErrors.Load(),
 	}
 	if sample := r.pebbleSizeSample.Load(); sample != nil {
 		stats.PebbleSizeAfter = sample.bytes
@@ -914,7 +952,11 @@ func (r *Runner) snapshot() Stats {
 	if err == nil && count > 0 {
 		stats.HasFrozen = true
 		stats.FrozenMax = count - 1
-		// FrozenMin = 0 until TruncateTail support arrives.
+		if expiry, ok := r.freezer.(BlockExpiryStore); ok {
+			if tail, tailErr := expiry.Tail(); tailErr == nil {
+				stats.FrozenMin = tail
+			}
+		}
 	}
 	return stats
 }
@@ -1399,11 +1441,13 @@ func (r *Runner) maintainTransactionIndexContext(ctx context.Context, maxIdleTai
 	if bounded, _ := ctx.Value(transactionIndexBoundedContextKey{}).(bool); bounded {
 		syncActive = true
 	}
-	if !syncActive {
+	if !syncActive && !r.blockExpiryEnabled() {
 		// Active maintenance tokens are reserved for bounded build/prune quanta.
 		// Idle production stores expose a context-aware merge so a sync transition
 		// cancels the build before manifest publication. Legacy/fake stores without
 		// that surface are merged only when no sync callback is configured.
+		// Block-expiring modes (full/minimal) keep runs segment-aligned so each
+		// expired segment's run unlinks immediately without straddling merges.
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -1416,7 +1460,7 @@ func (r *Runner) maintainTransactionIndexContext(ctx context.Context, maxIdleTai
 		}
 	}
 	if coverage >= v2Coverage {
-		if syncActive {
+		if syncActive && !r.blockExpiryEnabled() {
 			started := time.Now()
 			if statsCompactor, ok := r.freezer.(transactionIndexStatsCompactor); ok {
 				if bc, ok := r.freezer.(transactionIndexBoundedCompactor); ok && bc.HasBoundedTransactionIndexCompaction(busyTransactionIndexCompactMaxRows) {
@@ -1683,8 +1727,14 @@ func (r *Runner) transactionIndexMaintenanceEnd(start, limit uint64) uint64 {
 
 func (r *Runner) transactionIndexPruneProgress(coverage uint64) (uint64, bool, error) {
 	progress, ok, err := rawdb.ReadStageProgress(r.chain.DB(), rawdb.StageFreezerTxIndexPrune)
-	if err != nil || ok || coverage == 0 {
+	if err != nil {
 		return progress, true, err
+	}
+	if floor := r.blockExpiryFloor(); floor > progress {
+		progress = floor
+	}
+	if ok || coverage == 0 || progress > 0 {
+		return progress, true, nil
 	}
 	// Fresh direct-V2 databases have no legacy pre-pruned state to discover.
 	// Starting from zero is idempotent and avoids an unbounded scan of every
@@ -2129,25 +2179,73 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 	// expensive DeleteRange+Compact only runs when a crash actually left
 	// rows behind; a clean pass pays two point reads.
 	if freezeFromN > 0 {
-		leftoverHi := freezeFromN - 1
-		leftoverBlock, leftoverTxInfos, err := rawdb.HasHotFrozenBlockRows(r.chain.DB(), leftoverHi)
-		if err != nil {
-			return 0, err
+		leftoverLo := uint64(0)
+		if r.blockExpiryEnabled() {
+			leftoverLo = 1
 		}
-		if leftoverBlock || leftoverTxInfos {
-			if err := rawdb.DeleteFrozenBlockRange(r.chain.DB(), 0, leftoverHi); err != nil {
-				return 0, err
-			}
-			advanced, err := r.writeChainFreezerStage(leftoverHi)
+		leftoverHi := freezeFromN - 1
+		if leftoverHi >= leftoverLo {
+			leftoverBlock, leftoverTxInfos, err := rawdb.HasHotFrozenBlockRows(r.chain.DB(), leftoverHi)
 			if err != nil {
 				return 0, err
 			}
-			stageAdvanced = stageAdvanced || advanced
-			if err := r.checkStopping(); err != nil {
-				return 0, err
+			if leftoverBlock || leftoverTxInfos {
+				if err := rawdb.DeleteFrozenBlockRange(r.chain.DB(), leftoverLo, leftoverHi); err != nil {
+					return 0, err
+				}
+				advanced, err := r.writeChainFreezerStage(leftoverHi)
+				if err != nil {
+					return 0, err
+				}
+				stageAdvanced = stageAdvanced || advanced
+				if err := r.checkStopping(); err != nil {
+					return 0, err
+				}
+				r.compactFrozenHotRanges(leftoverLo, leftoverHi, "crash-leftover")
+				log.Info("Swept crash-leftover hot rows", "upTo", leftoverHi)
 			}
-			r.compactFrozenHotRanges(0, leftoverHi, "crash-leftover")
-			log.Info("Swept crash-leftover hot rows", "upTo", leftoverHi)
+		}
+	}
+	if r.blockExpiryEnabled() {
+		if store, ok := r.freezer.(BlockExpiryStore); ok {
+			freezerTail, tailErr := store.Tail()
+			if tailErr != nil {
+				return 0, fmt.Errorf("freezer: read ancient tail during expiry reconciliation: %w", tailErr)
+			}
+			if freezerTail > 0 {
+				stageTail, hasStage, stageErr := rawdb.ReadChainBlockExpiryTail(r.chain.DB())
+				if stageErr != nil {
+					return 0, stageErr
+				}
+				if !hasStage || stageTail < freezerTail {
+					boundaryHash, ok, err := r.chain.ReadBlockHashByNumberStrict(freezerTail)
+					if err != nil {
+						return 0, fmt.Errorf("freezer: read canonical boundary block %d during expiry reconciliation: %w", freezerTail, err)
+					}
+					if !ok || boundaryHash == (tcommon.Hash{}) {
+						if freezerTail <= uint64(solid) {
+							return 0, fmt.Errorf("freezer: canonical boundary block %d missing during expiry reconciliation", freezerTail)
+						}
+					} else {
+						if err := rawdb.WriteStageProgressWithHash(r.chain.DB(), rawdb.StageChainBlockExpiry, freezerTail, boundaryHash); err != nil {
+							return 0, err
+						}
+						if err := syncKVStore(r.chain.DB()); err != nil {
+							return 0, err
+						}
+					}
+				}
+				if curTxPrune, ok, err := rawdb.ReadStageProgress(r.chain.DB(), rawdb.StageFreezerTxIndexPrune); err != nil {
+					return 0, err
+				} else if !ok || curTxPrune < freezerTail {
+					if err := rawdb.WriteStageProgress(r.chain.DB(), rawdb.StageFreezerTxIndexPrune, freezerTail); err != nil {
+						return 0, err
+					}
+				}
+			}
+		}
+		if _, err := r.expireRetainedAncient(uint64(solid), freezeTo); err != nil {
+			return 0, err
 		}
 	}
 	if freezeFromN > 0 {
@@ -2214,6 +2312,15 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 			return 0, nil
 		}
 		capExclusive = freezeFromN + r.cfg.V2SegmentBlocks
+		if r.blockExpiryEnabled() {
+			if expireTarget := r.computeBlockExpiryTarget(uint64(solid), freezeTo); capExclusive <= expireTarget {
+				expired, expErr := r.expireDirectHotSegment(freezeFromN, capExclusive)
+				if expErr != nil {
+					r.blockExpiryErrors.Add(1)
+				}
+				return expired, expErr
+			}
+		}
 		if r.cfg.ExternalizeV2ReceiptLogs {
 			coverage, ok := r.chain.(receiptLogCoverageSource)
 			if !ok {
@@ -2413,8 +2520,20 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 	// bh-<hash> rows retain the ancient fallback path until cold chain-index
 	// coverage permits pruning those lookup rows too.
 	frozenHi := capExclusive - 1
-	if err := rawdb.DeleteFrozenBlockRangeWithStateRoots(r.chain.DB(), freezeFromN, frozenHi, blockHashes); err != nil {
-		return 0, err
+	deleteLo := freezeFromN
+	deleteHashes := blockHashes
+	if r.blockExpiryEnabled() && deleteLo == 0 {
+		// Preserve genesis block #0 (b-0, bh-<genesis>, bsr-<genesis>) in hot KV
+		// so later tail expiry can unlink segment 0 without breaking startup or CHAINID.
+		deleteLo = 1
+		if len(deleteHashes) > 0 {
+			deleteHashes = deleteHashes[1:]
+		}
+	}
+	if deleteLo <= frozenHi {
+		if err := rawdb.DeleteFrozenBlockRangeWithStateRoots(r.chain.DB(), deleteLo, frozenHi, deleteHashes); err != nil {
+			return 0, err
+		}
 	}
 	advanced, err := r.writeChainFreezerStage(frozenHi)
 	if err != nil {
@@ -2468,12 +2587,24 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 	// datadir shrink without waiting for background compaction to roll
 	// through (which can take hours on a healthy LSM).
 	directLease.phase("compact")
-	r.compactFrozenHotRanges(freezeFromN, frozenHi, "freeze")
+	compactLo := freezeFromN
+	if r.blockExpiryEnabled() && compactLo == 0 {
+		compactLo = 1
+	}
+	if compactLo <= frozenHi {
+		r.compactFrozenHotRanges(compactLo, frozenHi, "freeze")
+	}
 	if err := r.pruneFrozenStateRoots(frozenHi); err != nil {
 		return 0, err
 	}
 	if err := r.pruneFrozenBlockHashes(frozenHi); err != nil {
 		return 0, err
+	}
+	if r.blockExpiryEnabled() {
+		if _, err := r.expireRetainedAncient(uint64(solid), freezeTo); err != nil {
+			r.blockExpiryErrors.Add(1)
+			return 0, err
+		}
 	}
 	if err := r.checkStopping(); err != nil {
 		return 0, err
@@ -2766,27 +2897,45 @@ func (r *Runner) pruneFrozenBlockHashes(upTo uint64) error {
 	if err != nil {
 		return err
 	}
+	expiredFloor := r.blockExpiryFloor()
 	start := uint64(0)
+	if r.blockExpiryEnabled() {
+		start = 1
+	}
+	if expiredFloor > start {
+		start = expiredFloor
+	}
 	if hasCurrent {
 		if current.BlockNum > upTo {
 			return fmt.Errorf("freezer: %s stage %d is ahead of local ancient head %d", rawdb.StageChainFreezerBlockHashPrune, current.BlockNum, upTo)
 		}
 		if current.HasBlockHash {
-			canonicalHash, ok, err := r.chain.ReadBlockHashByNumberStrict(current.BlockNum)
-			if err != nil {
-				return fmt.Errorf("freezer: read canonical hash for %s stage %d: %w", rawdb.StageChainFreezerBlockHashPrune, current.BlockNum, err)
+			if current.BlockNum < expiredFloor {
+				if current.BlockNum == upTo {
+					return nil
+				}
+				if next := current.BlockNum + 1; next > start {
+					start = next
+				}
+			} else {
+				canonicalHash, ok, err := r.chain.ReadBlockHashByNumberStrict(current.BlockNum)
+				if err != nil {
+					return fmt.Errorf("freezer: read canonical hash for %s stage %d: %w", rawdb.StageChainFreezerBlockHashPrune, current.BlockNum, err)
+				}
+				if !ok || canonicalHash == (tcommon.Hash{}) {
+					return fmt.Errorf("freezer: cannot resolve block hash for %s stage %d", rawdb.StageChainFreezerBlockHashPrune, current.BlockNum)
+				}
+				if current.BlockHash != canonicalHash {
+					return fmt.Errorf("freezer: %s stage %d hash %x does not match canonical hash %x", rawdb.StageChainFreezerBlockHashPrune, current.BlockNum, current.BlockHash, canonicalHash)
+				}
+				if current.BlockNum == upTo {
+					return nil
+				}
+				if next := current.BlockNum + 1; next > start {
+					start = next
+				}
 			}
-			if !ok || canonicalHash == (tcommon.Hash{}) {
-				return fmt.Errorf("freezer: cannot resolve block hash for %s stage %d", rawdb.StageChainFreezerBlockHashPrune, current.BlockNum)
-			}
-			if current.BlockHash != canonicalHash {
-				return fmt.Errorf("freezer: %s stage %d hash %x does not match canonical hash %x", rawdb.StageChainFreezerBlockHashPrune, current.BlockNum, current.BlockHash, canonicalHash)
-			}
-			if current.BlockNum == upTo {
-				return nil
-			}
-			start = current.BlockNum + 1
-		} else {
+		} else if current.BlockNum > start {
 			start = current.BlockNum
 		}
 	}
@@ -2864,6 +3013,14 @@ func (r *Runner) writeChainFreezerStateRootPruneStage(blockNum uint64) (bool, er
 
 func (r *Runner) writeHashBoundStage(stage rawdb.StageID, blockNum uint64) (bool, error) {
 	db := r.chain.DB()
+	if expiredFloor := r.blockExpiryFloor(); blockNum < expiredFloor {
+		if current, ok, err := rawdb.ReadStageProgressRow(db, stage); err != nil {
+			return false, err
+		} else if ok && current.BlockNum >= blockNum {
+			return false, nil
+		}
+		return false, nil
+	}
 	blockHash, ok, err := r.chain.ReadBlockHashByNumberStrict(blockNum)
 	if err != nil {
 		return false, fmt.Errorf("freezer: read canonical hash for %s stage %d: %w", stage, blockNum, err)
@@ -2903,27 +3060,45 @@ func (r *Runner) pruneFrozenStateRoots(upTo uint64) error {
 	if err != nil {
 		return err
 	}
+	expiredFloor := r.blockExpiryFloor()
 	start := uint64(0)
+	if r.blockExpiryEnabled() {
+		start = 1
+	}
+	if expiredFloor > start {
+		start = expiredFloor
+	}
 	if hasCurrent {
 		if current.BlockNum > upTo {
 			return fmt.Errorf("freezer: %s stage %d is ahead of local ancient head %d", rawdb.StageChainFreezerStateRootPrune, current.BlockNum, upTo)
 		}
 		if current.HasBlockHash {
-			canonicalHash, ok, err := r.chain.ReadBlockHashByNumberStrict(current.BlockNum)
-			if err != nil {
-				return fmt.Errorf("freezer: read canonical hash for %s stage %d: %w", rawdb.StageChainFreezerStateRootPrune, current.BlockNum, err)
+			if current.BlockNum < expiredFloor {
+				if current.BlockNum == upTo {
+					return nil
+				}
+				if next := current.BlockNum + 1; next > start {
+					start = next
+				}
+			} else {
+				canonicalHash, ok, err := r.chain.ReadBlockHashByNumberStrict(current.BlockNum)
+				if err != nil {
+					return fmt.Errorf("freezer: read canonical hash for %s stage %d: %w", rawdb.StageChainFreezerStateRootPrune, current.BlockNum, err)
+				}
+				if !ok || canonicalHash == (tcommon.Hash{}) {
+					return fmt.Errorf("freezer: cannot resolve block hash for %s stage %d", rawdb.StageChainFreezerStateRootPrune, current.BlockNum)
+				}
+				if current.BlockHash != canonicalHash {
+					return fmt.Errorf("freezer: %s stage %d hash %x does not match canonical hash %x", rawdb.StageChainFreezerStateRootPrune, current.BlockNum, current.BlockHash, canonicalHash)
+				}
+				if current.BlockNum == upTo {
+					return nil
+				}
+				if next := current.BlockNum + 1; next > start {
+					start = next
+				}
 			}
-			if !ok || canonicalHash == (tcommon.Hash{}) {
-				return fmt.Errorf("freezer: cannot resolve block hash for %s stage %d", rawdb.StageChainFreezerStateRootPrune, current.BlockNum)
-			}
-			if current.BlockHash != canonicalHash {
-				return fmt.Errorf("freezer: %s stage %d hash %x does not match canonical hash %x", rawdb.StageChainFreezerStateRootPrune, current.BlockNum, current.BlockHash, canonicalHash)
-			}
-			if current.BlockNum == upTo {
-				return nil
-			}
-			start = current.BlockNum + 1
-		} else {
+		} else if current.BlockNum > start {
 			// Reprocess the legacy unbound boundary so it is upgraded to a
 			// hash-bound row before later blocks are skipped.
 			start = current.BlockNum

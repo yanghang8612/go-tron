@@ -25,14 +25,17 @@ type ChainConfig struct {
 	// consensus.
 	HistoryEnabled bool
 	// HistoryMode is the retention policy for StateDomainChange/StateTxRange
-	// rows captured by applyBlock. "full", "blocks", and "minimal" prune rows
-	// older than their effective history window (recent-tip-only archive
-	// coverage); "snap" prunes only after cold snapshot coverage; "archive"
-	// retains every logical history row while allowing a verified immutable
-	// cold copy to replace duplicate hot rows outside the recent window.
+	// and canonical block history. "full" and "minimal" follow Erigon 3.5's
+	// bounded retention semantics for BOTH state history and historical blocks /
+	// receipts / tx-indexes (retaining genesis #0 plus the recent rolling window
+	// without building cold snapshots); "blocks" retains complete local block
+	// history while pruning state history outside the window; "snap" and
+	// "archive" retain permanent cold state history alongside complete local
+	// blocks, pruning duplicate hot rows only after verified cold coverage.
 	//
-	// Ignored when HistoryEnabled is false (no rows to prune, no archive to
-	// keep).
+	// State-history capture itself is gated by HistoryEnabled; block-history
+	// expiry in "full" and "minimal" modes operates independently of whether
+	// temporal state capture is enabled.
 	HistoryMode string
 	// HistoryPruneWindow is the operator override for the number of recent
 	// blocks of state history retained in finite prune modes. Temporal rows for
@@ -63,10 +66,12 @@ const (
 	HistoryModeMinimal = "minimal"
 )
 
-// HistoryDefaultPruneWindow is the default hot state-history window for
-// full/blocks/snap/archive modes. Archive retains older logical history in the
-// verified cold layer. It follows Erigon 3.5's EIP-8252 retention window for
-// full and blocks mode: 262,144 blocks.
+// HistoryDefaultPruneWindow is the default retention window for full and blocks
+// modes: 262,144 blocks (2^18). It matches EIP-8252's REORG_RETENTION_WINDOW
+// and Erigon 3.5's full/blocks window. At TRON's 3-second cadence this retains
+// ~9.1 days (~36 maintenance cycles, 4x TRON's 65,536-block TAPOS/tx-dedup
+// window, 4 exact Ancient V2 segments, and >3x the 3-day governance proposal
+// period).
 const HistoryDefaultPruneWindow uint64 = 262_144
 
 // HistoryColdDefaultPruneWindow is the fresh-genesis snap/archive hot duplicate
@@ -76,10 +81,13 @@ const HistoryDefaultPruneWindow uint64 = 262_144
 // is far wider than the reorg safety window.
 const HistoryColdDefaultPruneWindow uint64 = 65_536
 
-// HistoryMinimalDefaultPruneWindow is the default finite-prune state history
-// window for minimal mode. Erigon 3.5 kept minimal at 100,000 blocks while
-// widening full and blocks mode.
-const HistoryMinimalDefaultPruneWindow uint64 = 100_000
+// HistoryMinimalDefaultPruneWindow is the default retention window for minimal
+// mode: 65,536 blocks (2^16). Unlike Ethereum's 12-second PoS inactivity-leak
+// horizon (where Erigon 3.5 uses 100,000 blocks), TRON's 27-SR DPoS + PBFT
+// solidifies within ~18-20 blocks (~1 min) while TAPOS (recent-block ring),
+// transaction deduplication (hasTransactionBefore), and Ancient V2 segments are
+// all natively aligned to 65,536 blocks (~2.28 days / 9 maintenance cycles).
+const HistoryMinimalDefaultPruneWindow uint64 = 65_536
 
 func chainConfigInt64(v int64) *int64 { return &v }
 
@@ -144,6 +152,32 @@ func (c *ChainConfig) EffectiveHistoryPruneWindow() uint64 {
 		return DefaultHistoryPruneWindowForMode(mode)
 	}
 	return c.HistoryPruneWindow
+}
+
+// PrunesBlockHistory reports whether the active prune mode permanently expires
+// historical blocks, receipts, and transaction indexes older than the rolling
+// retention window (Erigon 3.5 full and minimal modes). Blocks, snap, and
+// archive modes retain complete canonical chain history from genesis.
+func (c *ChainConfig) PrunesBlockHistory() bool {
+	if c == nil {
+		return true
+	}
+	switch c.EffectiveHistoryMode() {
+	case HistoryModeFull, HistoryModeMinimal:
+		return true
+	default:
+		return false
+	}
+}
+
+// EffectiveBlockPruneWindow returns the rolling block-retention window for
+// block-expiring modes (full and minimal), or 0 when complete chain history
+// must be preserved (blocks, snap, archive).
+func (c *ChainConfig) EffectiveBlockPruneWindow() uint64 {
+	if !c.PrunesBlockHistory() {
+		return 0
+	}
+	return c.EffectiveHistoryPruneWindow()
 }
 
 var MainnetChainConfig = &ChainConfig{

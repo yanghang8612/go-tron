@@ -9,6 +9,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -18,6 +19,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/rawdb/etl"
 	rawdbfreezer "github.com/tronprotocol/go-tron/core/rawdb/freezer"
+	statedomains "github.com/tronprotocol/go-tron/core/state/domains"
 	statesnapshots "github.com/tronprotocol/go-tron/core/state/snapshots"
 	"github.com/tronprotocol/go-tron/crypto"
 	syncdl "github.com/tronprotocol/go-tron/net/sync/downloader"
@@ -257,6 +259,18 @@ func dbCommand() *cli.Command {
 				},
 				Action: dbStageStatusCmd,
 			},
+			{
+				Name:        "verify-muhash",
+				Usage:       "Verify MuHash3072 commitment HEAD against a full read-only scan of latest state domains",
+				Description: "Opens chaindata read-only (node must be stopped), recomputes MuHash3072 over all latest account/KV/generation rows, and fails if the digest differs from persisted HEAD or latest commitment root.",
+				Flags: []cli.Flag{
+					dataDirFlag,
+					dbCacheFlag,
+					dbHandlesFlag,
+					dbAlertJSONFlag,
+				},
+				Action: dbVerifyMuHashCmd,
+			},
 		},
 	}
 }
@@ -388,6 +402,13 @@ func dbStoragePruneEvidenceFromStageRows(rows []dbStageStatusRow) dbStoragePrune
 			evidence.SignedColdPrune = true
 		case rawdb.StageSnapshotChainFreezerTailPrune:
 			evidence.TailPrunedThroughBlock = value
+		case rawdb.StageChainBlockExpiry:
+			if row.progress.BlockNum > 0 {
+				prunedThrough := int64(row.progress.BlockNum - 1)
+				if prunedThrough > evidence.TailPrunedThroughBlock {
+					evidence.TailPrunedThroughBlock = prunedThrough
+				}
+			}
 		case rawdb.StageSnapshotBalanceTracePrune:
 			evidence.BalanceTracePruneToBlock = value
 		case rawdb.StageSnapshotSectionBloomPrune:
@@ -428,9 +449,13 @@ func dbFreezerAlertsCmd(ctx *cli.Context) error {
 	if err != nil {
 		return fmt.Errorf("read chain freezer tail prune stage: %w", err)
 	}
+	blockExpiryStage, hasBlockExpiryStage, err := rawdb.ReadStageProgressRow(db, rawdb.StageChainBlockExpiry)
+	if err != nil {
+		return fmt.Errorf("read chain block expiry stage: %w", err)
+	}
 
-	issues := dbFreezerAlertIssues(stats, stage, hasStage, tailPruneStage, hasTailPruneStage)
-	issues = append(issues, dbFreezerAlertStageProofIssues(chainDB, stage, hasStage, tailPruneStage, hasTailPruneStage)...)
+	issues := dbFreezerAlertIssuesWithExpiry(stats, stage, hasStage, tailPruneStage, hasTailPruneStage, blockExpiryStage, hasBlockExpiryStage)
+	issues = append(issues, dbFreezerAlertStageProofIssuesWithExpiry(chainDB, stage, hasStage, tailPruneStage, hasTailPruneStage, blockExpiryStage, hasBlockExpiryStage)...)
 	status := "ok"
 	if dbFreezerAlertHasCritical(issues) {
 		status = "critical"
@@ -441,8 +466,12 @@ func dbFreezerAlertsCmd(ctx *cli.Context) error {
 	if hasStage {
 		stageLabel = fmt.Sprintf("%d", stage.BlockNum)
 	}
+	effectiveTail := stats.Tail
+	if stats.V2Coverage > 0 {
+		effectiveTail = stats.V2Tail
+	}
 	fmt.Printf("Freezer alerts: datadir=%s status=%s issues=%d head=%d tail=%d chainFreezerStage=%s repairApplied=%t hiddenSize=%d\n",
-		cfg.DataDir, status, len(issues), stats.Head, stats.Tail, stageLabel, stats.Repair.Applied, dbFreezerHiddenSize(stats))
+		cfg.DataDir, status, len(issues), stats.Head, effectiveTail, stageLabel, stats.Repair.Applied, dbFreezerHiddenSize(stats))
 	for _, issue := range issues {
 		fmt.Printf("Freezer alert: severity=%s kind=%s detail=%s\n", issue.severity, issue.kind, issue.detail)
 	}
@@ -486,8 +515,12 @@ func dbStorageAlertsCmd(ctx *cli.Context) error {
 	if err != nil {
 		return fmt.Errorf("read chain freezer tail prune stage: %w", err)
 	}
-	freezerIssues := dbFreezerAlertIssues(stats, stage, hasStage, tailPruneStage, hasTailPruneStage)
-	freezerIssues = append(freezerIssues, dbFreezerAlertStageProofIssues(chainDB, stage, hasStage, tailPruneStage, hasTailPruneStage)...)
+	blockExpiryStage, hasBlockExpiryStage, err := rawdb.ReadStageProgressRow(db, rawdb.StageChainBlockExpiry)
+	if err != nil {
+		return fmt.Errorf("read chain block expiry stage: %w", err)
+	}
+	freezerIssues := dbFreezerAlertIssuesWithExpiry(stats, stage, hasStage, tailPruneStage, hasTailPruneStage, blockExpiryStage, hasBlockExpiryStage)
+	freezerIssues = append(freezerIssues, dbFreezerAlertStageProofIssuesWithExpiry(chainDB, stage, hasStage, tailPruneStage, hasTailPruneStage, blockExpiryStage, hasBlockExpiryStage)...)
 	freezerStatus := dbFreezerAlertStatus(freezerIssues)
 
 	stageRows, err := dbStageStatusRows(db, chainDB)
@@ -992,8 +1025,16 @@ func dbFreezerAlertChainDB(db ethdb.KeyValueStore, freezer *rawdbfreezer.Freezer
 }
 
 func dbFreezerAlertIssues(stats rawdbfreezer.Stats, chainFreezerStage rawdb.StageProgress, hasChainFreezerStage bool, tailPruneStage rawdb.StageProgress, hasTailPruneStage bool) []dbFreezerAlertIssue {
+	return dbFreezerAlertIssuesWithExpiry(stats, chainFreezerStage, hasChainFreezerStage, tailPruneStage, hasTailPruneStage, rawdb.StageProgress{}, false)
+}
+
+func dbFreezerAlertIssuesWithExpiry(stats rawdbfreezer.Stats, chainFreezerStage rawdb.StageProgress, hasChainFreezerStage bool, tailPruneStage rawdb.StageProgress, hasTailPruneStage bool, blockExpiryStage rawdb.StageProgress, hasBlockExpiryStage bool) []dbFreezerAlertIssue {
 	var issues []dbFreezerAlertIssue
 	directV2 := stats.Head > 0 && stats.Tail == 0 && stats.V2Coverage == stats.Head
+	effectiveTail := stats.Tail
+	if stats.V2Coverage > 0 {
+		effectiveTail = stats.V2Tail
+	}
 	add := func(severity, kind, format string, args ...interface{}) {
 		issues = append(issues, dbFreezerAlertIssue{
 			severity: severity,
@@ -1002,8 +1043,8 @@ func dbFreezerAlertIssues(stats rawdbfreezer.Stats, chainFreezerStage rawdb.Stag
 		})
 	}
 
-	if stats.Tail > stats.Head {
-		add("critical", "tail-ahead-of-head", "freezer tail %d exceeds head %d", stats.Tail, stats.Head)
+	if effectiveTail > stats.Head {
+		add("critical", "tail-ahead-of-head", "freezer tail %d exceeds head %d", effectiveTail, stats.Head)
 	}
 	if stats.Repair.Applied {
 		add("critical", "repair-applied", "last writable open repaired %d table(s) to head=%d tail=%d recordedAt=%s",
@@ -1013,6 +1054,7 @@ func dbFreezerAlertIssues(stats rawdbfreezer.Stats, chainFreezerStage rawdb.Stag
 		add("critical", "chain-freezer-stage-missing", "freezer head=%d but %s stage is missing", stats.Head, rawdb.StageChainFreezer)
 	}
 	if hasChainFreezerStage {
+		directExpiryAtHead := hasBlockExpiryStage && effectiveTail == stats.Head && stats.Head > 0 && chainFreezerStage.BlockNum == effectiveTail-1
 		switch {
 		case !chainFreezerStage.HasBlockHash:
 			add("critical", "chain-freezer-stage-unbound", "%s=%d is not hash-bound", rawdb.StageChainFreezer, chainFreezerStage.BlockNum)
@@ -1020,18 +1062,36 @@ func dbFreezerAlertIssues(stats rawdbfreezer.Stats, chainFreezerStage rawdb.Stag
 			add("critical", "chain-freezer-stage-with-empty-freezer", "%s=%d but freezer head is 0", rawdb.StageChainFreezer, chainFreezerStage.BlockNum)
 		case chainFreezerStage.BlockNum >= stats.Head:
 			add("critical", "chain-freezer-stage-ahead", "%s=%d exceeds freezer max block %d", rawdb.StageChainFreezer, chainFreezerStage.BlockNum, stats.Head-1)
-		case chainFreezerStage.BlockNum < stats.Tail:
-			add("critical", "chain-freezer-stage-behind-tail", "%s=%d is below freezer visible tail %d", rawdb.StageChainFreezer, chainFreezerStage.BlockNum, stats.Tail)
+		case chainFreezerStage.BlockNum < effectiveTail && !directExpiryAtHead:
+			add("critical", "chain-freezer-stage-behind-tail", "%s=%d is below freezer visible tail %d", rawdb.StageChainFreezer, chainFreezerStage.BlockNum, effectiveTail)
 		case chainFreezerStage.BlockNum < stats.Head-1:
 			add("critical", "chain-freezer-stage-behind-head", "%s=%d is below freezer max block %d; hot frozen rows may still need reconciliation", rawdb.StageChainFreezer, chainFreezerStage.BlockNum, stats.Head-1)
 		}
 	}
-	if stats.Tail == 0 {
+	if effectiveTail == 0 {
 		if hasTailPruneStage && !directV2 {
 			add("critical", "tail-prune-stage-without-hidden-tail", "%s=%d but freezer tail is 0", rawdb.StageSnapshotChainFreezerTailPrune, tailPruneStage.BlockNum)
 		}
+		if hasBlockExpiryStage {
+			add("critical", "block-expiry-stage-without-tail", "%s=%d but freezer tail is 0", rawdb.StageChainBlockExpiry, blockExpiryStage.BlockNum)
+		}
+	} else if hasBlockExpiryStage {
+		if !blockExpiryStage.HasBlockHash {
+			add("critical", "block-expiry-stage-unbound", "%s=%d is not hash-bound", rawdb.StageChainBlockExpiry, blockExpiryStage.BlockNum)
+		} else {
+			switch {
+			case blockExpiryStage.BlockNum < effectiveTail:
+				add("critical", "block-expiry-stage-behind-tail", "%s=%d is below freezer visible tail %d", rawdb.StageChainBlockExpiry, blockExpiryStage.BlockNum, effectiveTail)
+			case blockExpiryStage.BlockNum > effectiveTail:
+				add("critical", "block-expiry-stage-ahead-of-tail", "%s=%d exceeds freezer visible tail %d", rawdb.StageChainBlockExpiry, blockExpiryStage.BlockNum, effectiveTail)
+			}
+		}
 	} else if !hasTailPruneStage {
-		add("critical", "tail-prune-stage-missing", "freezer tail=%d but %s stage is missing", stats.Tail, rawdb.StageSnapshotChainFreezerTailPrune)
+		if stats.V2Coverage > 0 {
+			add("critical", "block-expiry-stage-missing", "freezer v2 tail=%d but %s stage is missing", effectiveTail, rawdb.StageChainBlockExpiry)
+		} else {
+			add("critical", "tail-prune-stage-missing", "freezer tail=%d but %s stage is missing", stats.Tail, rawdb.StageSnapshotChainFreezerTailPrune)
+		}
 	} else if !tailPruneStage.HasBlockHash {
 		add("critical", "tail-prune-stage-unbound", "%s=%d is not hash-bound", rawdb.StageSnapshotChainFreezerTailPrune, tailPruneStage.BlockNum)
 	} else {
@@ -1068,9 +1128,16 @@ func dbFreezerAlertIssues(stats rawdbfreezer.Stats, chainFreezerStage rawdb.Stag
 }
 
 func dbFreezerAlertStageProofIssues(chainDB ethdb.KeyValueReader, chainFreezerStage rawdb.StageProgress, hasChainFreezerStage bool, tailPruneStage rawdb.StageProgress, hasTailPruneStage bool) []dbFreezerAlertIssue {
+	return dbFreezerAlertStageProofIssuesWithExpiry(chainDB, chainFreezerStage, hasChainFreezerStage, tailPruneStage, hasTailPruneStage, rawdb.StageProgress{}, false)
+}
+
+func dbFreezerAlertStageProofIssuesWithExpiry(chainDB ethdb.KeyValueReader, chainFreezerStage rawdb.StageProgress, hasChainFreezerStage bool, tailPruneStage rawdb.StageProgress, hasTailPruneStage bool, blockExpiryStage rawdb.StageProgress, hasBlockExpiryStage bool) []dbFreezerAlertIssue {
 	var issues []dbFreezerAlertIssue
-	issues = append(issues, dbFreezerAlertOneStageProofIssues(chainDB, chainFreezerStage, hasChainFreezerStage, "chain-freezer-stage")...)
+	if !(hasBlockExpiryStage && hasChainFreezerStage && chainFreezerStage.BlockNum > 0 && chainFreezerStage.BlockNum < blockExpiryStage.BlockNum) {
+		issues = append(issues, dbFreezerAlertOneStageProofIssues(chainDB, chainFreezerStage, hasChainFreezerStage, "chain-freezer-stage")...)
+	}
 	issues = append(issues, dbFreezerAlertOneStageProofIssues(chainDB, tailPruneStage, hasTailPruneStage, "tail-prune-stage")...)
+	issues = append(issues, dbFreezerAlertOneStageProofIssues(chainDB, blockExpiryStage, hasBlockExpiryStage, "block-expiry-stage")...)
 	return issues
 }
 
@@ -1687,6 +1754,9 @@ func dbStageStatusProgressRows(rows map[rawdb.StageID]dbStageStatusRow) map[rawd
 			progress[pair.Upstream] = row.progress
 		}
 	}
+	if row, ok := rows[rawdb.StageChainBlockExpiry]; ok {
+		progress[rawdb.StageChainBlockExpiry] = row.progress
+	}
 	return progress
 }
 
@@ -1816,6 +1886,7 @@ func dbStageStatusRequiresCanonicalVerification(stage rawdb.StageID) bool {
 		rawdb.StageChainFreezer,
 		rawdb.StageChainFreezerStateRootPrune,
 		rawdb.StageChainFreezerBlockHashPrune,
+		rawdb.StageChainBlockExpiry,
 		rawdb.StageSnapshotBuild,
 		rawdb.StageSnapshotLatestBuild,
 		rawdb.StageSnapshotEventLogBuild,
@@ -1897,12 +1968,32 @@ func dbStageStatusVerification(stage rawdb.StageID, progress rawdb.StageProgress
 	}
 	canonicalHash, details := dbStageStatusCanonicalHash(canonical, progress)
 	if canonicalHash == (common.Hash{}) {
+		if len(details) == 0 && dbStageAllowsExpiredBeforeBlockTail(stage) && db != nil {
+			if expiryTail, hasExpiry, err := rawdb.ReadChainBlockExpiryTail(db); err == nil && hasExpiry && progress.BlockNum > 0 && progress.BlockNum < expiryTail {
+				return "canonical", common.Hash{}, []string{fmt.Sprintf("expiredBefore=%d", expiryTail)}
+			}
+		}
 		return "missing-canonical", canonicalHash, details
 	}
 	if canonicalHash != progress.BlockHash {
 		return "mismatch", canonicalHash, details
 	}
 	return "canonical", canonicalHash, details
+}
+
+func dbStageAllowsExpiredBeforeBlockTail(stage rawdb.StageID) bool {
+	switch stage {
+	case rawdb.StageChainFreezer,
+		rawdb.StageChainFreezerStateRootPrune,
+		rawdb.StageChainFreezerBlockHashPrune,
+		rawdb.StageSyncImport,
+		rawdb.StageSyncExecution,
+		rawdb.StageSyncCommitment,
+		rawdb.StageSyncFinish:
+		return true
+	default:
+		return false
+	}
 }
 
 func dbStageStatusCanonicalHash(canonical ethdb.KeyValueReader, progress rawdb.StageProgress) (common.Hash, []string) {
@@ -1991,7 +2082,7 @@ func dbStageStatusGroup(stage rawdb.StageID) string {
 		return "snapshot"
 	case rawdb.StageSnapshotHotPrune, rawdb.StageSnapshotPrune, rawdb.StageSnapshotChainLookupPrune, rawdb.StageSnapshotSectionBloomPrune, rawdb.StageSnapshotBalanceTracePrune, rawdb.StageSnapshotChainFreezerTailPrune:
 		return "prune"
-	case rawdb.StageChainFreezer, rawdb.StageChainFreezerStateRootPrune, rawdb.StageChainFreezerBlockHashPrune, rawdb.StageFreezerTxIndexPrune:
+	case rawdb.StageChainFreezer, rawdb.StageChainFreezerStateRootPrune, rawdb.StageChainFreezerBlockHashPrune, rawdb.StageFreezerTxIndexPrune, rawdb.StageChainBlockExpiry:
 		return "freezer"
 	default:
 		return "unknown"
@@ -2530,4 +2621,83 @@ func mibToIntBytes(mib uint64, flag string) (int, error) {
 		return 0, fmt.Errorf("--%s is too large", flag)
 	}
 	return int(mib * 1024 * 1024), nil
+}
+
+type dbVerifyMuHashJSON struct {
+	ChaindataPath    string  `json:"chaindataPath"`
+	Match            bool    `json:"match"`
+	HeadPresent      bool    `json:"headPresent"`
+	HeadBlockNum     uint64  `json:"headBlockNum"`
+	HeadBlockHash    string  `json:"headBlockHash,omitempty"`
+	HeadTxNum        uint64  `json:"headTxNum"`
+	StoredHeadRoot   string  `json:"storedHeadRoot,omitempty"`
+	LatestPresent    bool    `json:"latestRootPresent"`
+	StoredLatestRoot string  `json:"storedLatestRoot,omitempty"`
+	ComputedRoot     string  `json:"computedRoot"`
+	RowsScanned      uint64  `json:"rowsScanned"`
+	ElapsedSeconds   float64 `json:"elapsedSeconds"`
+}
+
+func dbVerifyMuHashCmd(ctx *cli.Context) error {
+	cache := intFlagOrDefault(ctx, "db.cache", dbCacheFlag.Value)
+	if cache <= 0 {
+		return fmt.Errorf("--db.cache must be positive")
+	}
+	handles := intFlagOrDefault(ctx, "db.handles", dbHandlesFlag.Value)
+	if handles <= 0 {
+		return fmt.Errorf("--db.handles must be positive")
+	}
+	chaindataPath := chainDataDir(ctx.String("datadir"))
+	db, err := rawdb.NewPebbleDBReadOnly(chaindataPath, cache, handles)
+	if err != nil {
+		return fmt.Errorf("open chaindata read-only %q (stop gtron before verification): %w", chaindataPath, err)
+	}
+	defer db.Close()
+
+	started := time.Now()
+	res, err := statedomains.VerifyMuHashCommitment(db)
+	if err != nil {
+		return fmt.Errorf("verify MuHash3072 commitment: %w", err)
+	}
+	report := dbVerifyMuHashJSON{
+		ChaindataPath:  chaindataPath,
+		Match:          res.Match,
+		HeadPresent:    res.HeadPresent,
+		HeadBlockNum:   res.HeadBlockNum,
+		HeadTxNum:      res.HeadTxNum,
+		LatestPresent:  res.LatestPresent,
+		ComputedRoot:   "0x" + res.ComputedRoot.Hex(),
+		RowsScanned:    res.RowsScanned,
+		ElapsedSeconds: time.Since(started).Seconds(),
+	}
+	if res.HeadPresent {
+		report.HeadBlockHash = "0x" + res.HeadBlockHash.Hex()
+		report.StoredHeadRoot = "0x" + res.StoredHeadRoot.Hex()
+	}
+	if res.LatestPresent {
+		report.StoredLatestRoot = "0x" + res.StoredLatestRoot.Hex()
+	}
+
+	writer := ctx.App.Writer
+	if writer == nil {
+		writer = os.Stdout
+	}
+	if ctx.Bool(dbAlertJSONFlag.Name) {
+		enc := json.NewEncoder(writer)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(report); err != nil {
+			return err
+		}
+	} else {
+		fmt.Fprintf(writer, "MuHash3072 verification: match=%t headBlock=%d rows=%d elapsed=%s\n",
+			report.Match, report.HeadBlockNum, report.RowsScanned, time.Since(started).Round(time.Millisecond))
+		fmt.Fprintf(writer, "  stored HEAD root:   %s (present=%t)\n", report.StoredHeadRoot, report.HeadPresent)
+		fmt.Fprintf(writer, "  stored latest root: %s (present=%t)\n", report.StoredLatestRoot, report.LatestPresent)
+		fmt.Fprintf(writer, "  computed root:      %s\n", report.ComputedRoot)
+	}
+	if !res.Match {
+		return fmt.Errorf("MuHash3072 verification failed: computed=%s head=%s latest=%s",
+			report.ComputedRoot, report.StoredHeadRoot, report.StoredLatestRoot)
+	}
+	return nil
 }

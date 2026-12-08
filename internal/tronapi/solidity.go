@@ -515,6 +515,10 @@ func (api *API) getSolidNowBlock(w http.ResponseWriter, r *http.Request) {
 	}
 	block, err := api.backend.GetBlockByNumber(boundNum)
 	if err != nil {
+		if isPrunedHistoryError(err) {
+			writeJSONError(w, http.StatusGone, err)
+			return
+		}
 		writeEmptyJSON(w)
 		return
 	}
@@ -550,6 +554,10 @@ func (api *API) getSolidBlockByNum(w http.ResponseWriter, r *http.Request) {
 	}
 	block, err := api.backend.GetBlockByNumber(num)
 	if err != nil {
+		if isPrunedHistoryError(err) {
+			writeJSONError(w, http.StatusGone, err)
+			return
+		}
 		writeEmptyJSON(w)
 		return
 	}
@@ -616,6 +624,10 @@ func (api *API) getPbftNowBlock(w http.ResponseWriter, r *http.Request) {
 	}
 	block, err := api.backend.GetBlockByNumber(boundNum)
 	if err != nil {
+		if isPrunedHistoryError(err) {
+			writeJSONError(w, http.StatusGone, err)
+			return
+		}
 		writeEmptyJSON(w)
 		return
 	}
@@ -651,6 +663,10 @@ func (api *API) getPbftBlockByNum(w http.ResponseWriter, r *http.Request) {
 	}
 	block, err := api.backend.GetBlockByNumber(num)
 	if err != nil {
+		if isPrunedHistoryError(err) {
+			writeJSONError(w, http.StatusGone, err)
+			return
+		}
 		writeEmptyJSON(w)
 		return
 	}

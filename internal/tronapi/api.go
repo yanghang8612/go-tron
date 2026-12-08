@@ -194,6 +194,11 @@ func (api *API) getNowBlock(w http.ResponseWriter, r *http.Request) {
 	writeBlockJSON(w, block.Proto())
 }
 
+func isPrunedHistoryError(err error) bool {
+	var pruned interface{ PrunedHistory() bool }
+	return errors.As(err, &pruned) && pruned.PrunedHistory()
+}
+
 func (api *API) getBlockByNum(w http.ResponseWriter, r *http.Request) {
 	numStr := r.URL.Query().Get("num")
 	if numStr == "" {
@@ -211,6 +216,10 @@ func (api *API) getBlockByNum(w http.ResponseWriter, r *http.Request) {
 	}
 	block, err := api.backend.GetBlockByNumber(num)
 	if err != nil {
+		if isPrunedHistoryError(err) {
+			writeJSONError(w, http.StatusGone, err)
+			return
+		}
 		writeEmptyJSON(w)
 		return
 	}
@@ -938,6 +947,10 @@ func (api *API) getTransactionInfoByBlockNum(w http.ResponseWriter, r *http.Requ
 func (api *API) writeTransactionInfoByBlockNum(w http.ResponseWriter, num uint64) {
 	infos, err := api.backend.GetTransactionInfoByBlockNum(num)
 	if err != nil {
+		if isPrunedHistoryError(err) {
+			writeJSONError(w, http.StatusGone, err)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -994,6 +1007,10 @@ func blockNumberFromBlockIDBytes(hashBytes []byte) (uint64, bool) {
 func (api *API) writeBlockByHash(w http.ResponseWriter, hash common.Hash) {
 	block, err := api.backend.GetBlockByHash(hash)
 	if err != nil {
+		if isPrunedHistoryError(err) {
+			writeJSONError(w, http.StatusGone, err)
+			return
+		}
 		writeEmptyJSON(w)
 		return
 	}
@@ -1023,6 +1040,10 @@ func (api *API) getBlockByLimitNext(w http.ResponseWriter, r *http.Request) {
 func (api *API) writeBlockRange(w http.ResponseWriter, start, end uint64) {
 	blocks, err := api.backend.GetBlocksByRange(start, end)
 	if err != nil {
+		if isPrunedHistoryError(err) {
+			writeJSONError(w, http.StatusGone, err)
+			return
+		}
 		writeBlockListJSON(w, nil)
 		return
 	}
@@ -1062,6 +1083,10 @@ func (api *API) handleGetAccountBalance(w http.ResponseWriter, r *http.Request, 
 	}
 	resp, err := api.backend.GetAccountBalanceTrace(req)
 	if err != nil {
+		if isPrunedHistoryError(err) {
+			writeJSONError(w, http.StatusGone, err)
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -1083,6 +1108,10 @@ func (api *API) handleGetBlockBalanceTrace(w http.ResponseWriter, r *http.Reques
 	}
 	trace, err := api.backend.GetBlockBalanceTrace(id)
 	if err != nil {
+		if isPrunedHistoryError(err) {
+			writeJSONError(w, http.StatusGone, err)
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}

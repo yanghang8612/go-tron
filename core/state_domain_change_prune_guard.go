@@ -179,7 +179,7 @@ func (bc *BlockChain) withStateDomainChangePruneGuard(ctx context.Context, throu
 			}
 		}
 		hash, ok, err := bc.readCanonicalHashStrict(height)
-		if err == nil && ok && hash != (common.Hash{}) {
+		if err == nil && ok && hash != (common.Hash{}) && used < len(heights) {
 			heights[used], hashes[used] = height, hash
 			used++
 		}
@@ -204,12 +204,25 @@ func (bc *BlockChain) withStateDomainChangePruneGuard(ctx context.Context, throu
 			return false, fmt.Errorf("state domain change prune: %s does not cover required block %d", requirement.stage, requirement.block)
 		}
 	}
-	boundary, ok, err := lookup(through)
-	if err != nil {
-		return false, fmt.Errorf("state domain change prune: read selected boundary %d: %w", through, err)
-	}
-	if !ok || boundary == (common.Hash{}) {
-		return false, errors.New("state domain change prune: selected canonical boundary unavailable")
+	if lowest := bc.LowestBlockNum(); lowest > 0 && through < lowest {
+		if proofHead < lowest {
+			return false, fmt.Errorf("state domain change prune: proof head %d behind lowest available block %d", proofHead, lowest)
+		}
+		lowestHash, ok, err := lookup(lowest)
+		if err != nil {
+			return false, fmt.Errorf("state domain change prune: read lowest canonical block %d: %w", lowest, err)
+		}
+		if !ok || lowestHash == (common.Hash{}) {
+			return false, fmt.Errorf("state domain change prune: lowest canonical block %d unavailable", lowest)
+		}
+	} else {
+		boundary, ok, err := lookup(through)
+		if err != nil {
+			return false, fmt.Errorf("state domain change prune: read selected boundary %d: %w", through, err)
+		}
+		if !ok || boundary == (common.Hash{}) {
+			return false, errors.New("state domain change prune: selected canonical boundary unavailable")
+		}
 	}
 	// Finish can already be visible while a flush group is still retained, or
 	// after an ambiguous batch failure. Reject old buffered layers so a later

@@ -82,6 +82,9 @@ func (bc *BlockChain) replayStoredBlocksToHeight(height uint64, batchSize uint64
 		emit("done", height)
 		return nil
 	}
+	if err := preflightStoredReplayRange(bc.chaindb, current, height, target.Hash()); err != nil {
+		return fmt.Errorf("stored replay: preflight: %w", err)
+	}
 
 	type loadedBatch struct {
 		start  uint64
@@ -272,6 +275,9 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 	}
 	if height > current.Number() && !pendingReset {
 		return fmt.Errorf("restart sync: target height %d exceeds current head %d", height, current.Number())
+	}
+	if err := preflightRestartSyncAncientBounds(bc.LowestBlockNum(), ancient, height); err != nil {
+		return fmt.Errorf("restart sync: %w", err)
 	}
 	target, err := readRestartSyncBlock(bc.chaindb, height, fmt.Sprintf("canonical block %d not found", height))
 	if err != nil {
@@ -479,6 +485,73 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 		}
 	}
 	emit("done", height)
+	return nil
+}
+
+func preflightStoredReplayRange(db *rawdb.ChainDB, current *types.Block, targetHeight uint64, targetHash tcommon.Hash) error {
+	if db == nil {
+		return errors.New("missing chain database")
+	}
+	if current == nil {
+		return errors.New("current block is nil")
+	}
+	prevHash := current.Hash()
+	for n := current.Number() + 1; n <= targetHeight; n++ {
+		raw, ok, err := rawdb.ReadBlockRawStrict(db, n)
+		if err != nil {
+			return fmt.Errorf("read block %d: %w", n, err)
+		}
+		if !ok {
+			return fmt.Errorf("block %d not found", n)
+		}
+		id, parentHash, err := types.BlockHeaderSummaryFromRaw(raw)
+		if err != nil {
+			block := rawdb.ReadStoredBlockForReplay(db, n)
+			if block == nil {
+				return fmt.Errorf("decode block %d: %w", n, err)
+			}
+			id = types.BlockID{Num: block.Number(), Hash: block.Hash()}
+			parentHash = block.ParentHash()
+		}
+		if id.Num != n {
+			return fmt.Errorf("block %d has number %d, want %d", n, id.Num, n)
+		}
+		if parentHash != prevHash {
+			return fmt.Errorf("block %d parent mismatch: have %x want %x", n, parentHash, prevHash)
+		}
+		prevHash = id.Hash
+	}
+	if prevHash != targetHash {
+		return fmt.Errorf("target block hash changed during preflight: %x != %x", prevHash, targetHash)
+	}
+	return nil
+}
+
+// preflightRestartSyncAncientBounds fails closed before any mutable state or
+// crash-guard marker is written if rewinding to height would cross expired
+// block history or immutable ancient V2 / tail boundaries.
+func preflightRestartSyncAncientBounds(lowestBlock uint64, ancient rawdb.AncientWriter, height uint64) error {
+	if lowestBlock > 0 && height < lowestBlock {
+		return fmt.Errorf("target height %d is below lowest retained block %d (expired block history)", height, lowestBlock)
+	}
+	if ancient == nil {
+		return nil
+	}
+	targetAncientHead := height + 1
+	if v2, ok := ancient.(interface{ V2Coverage() uint64 }); ok {
+		if cov := v2.V2Coverage(); cov > 0 && targetAncientHead < cov {
+			return fmt.Errorf("target height %d requires ancient head %d below immutable V2 coverage %d (minimum rewind height %d)", height, targetAncientHead, cov, cov-1)
+		}
+	}
+	if tailer, ok := ancient.(interface{ Tail() (uint64, error) }); ok {
+		tail, err := tailer.Tail()
+		if err != nil {
+			return fmt.Errorf("read ancient tail: %w", err)
+		}
+		if tail > 0 && height < tail {
+			return fmt.Errorf("target height %d is below ancient tail %d (minimum rewind height %d)", height, tail, tail)
+		}
+	}
 	return nil
 }
 
@@ -772,6 +845,9 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 		}
 	}()
 	height := target.Number()
+	if err := preflightRestartSyncAncientBounds(bc.LowestBlockNum(), ancient, height); err != nil {
+		return err
+	}
 	rewoundCycleRewards, err := bc.cycleRewardsAfterIncrementalUnwind(height, currentHead)
 	if err != nil {
 		return err
@@ -856,7 +932,13 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 	if err = rewoundState.Error(); err != nil {
 		return err
 	}
-	for _, stage := range []rawdb.StageID{rawdb.StageTxLookup, rawdb.StageStateHistoryIndex} {
+	for _, stage := range []rawdb.StageID{
+		rawdb.StageTxLookup,
+		rawdb.StageStateHistoryIndex,
+		rawdb.StageChainFreezer,
+		rawdb.StageChainFreezerStateRootPrune,
+		rawdb.StageChainFreezerBlockHashPrune,
+	} {
 		row, present, err := rawdb.ReadStageProgressRow(bc.db, stage)
 		if err != nil {
 			return err
@@ -865,6 +947,13 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 			if err = rawdb.WriteStageProgressWithHash(transition, stage, height, target.Hash()); err != nil {
 				return err
 			}
+		}
+	}
+	if txPrune, present, err := rawdb.ReadStageProgress(bc.db, rawdb.StageFreezerTxIndexPrune); err != nil {
+		return err
+	} else if present && txPrune > height+1 {
+		if err = rawdb.WriteStageProgress(transition, rawdb.StageFreezerTxIndexPrune, height+1); err != nil {
+			return err
 		}
 	}
 	// Restore each orphan-overwritten TAPOS ring slot to its last canonical

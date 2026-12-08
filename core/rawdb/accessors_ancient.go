@@ -60,6 +60,12 @@ type AncientStatsReader interface {
 	Stats() (freezer.Stats, error)
 }
 
+// AncientTailReader is an optional capability on local ancient stores that
+// reports the lowest retained non-genesis block height after tail expiry.
+type AncientTailReader interface {
+	Tail() (uint64, error)
+}
+
 // AncientTransactionIndexReader is the optional immutable fingerprint index
 // attached to the local ancient store.
 type AncientTransactionIndexReader interface {
@@ -290,4 +296,42 @@ func (r fallbackAncientReader) Stats() (freezer.Stats, error) {
 		return statsReader.Stats()
 	}
 	return freezer.Stats{}, ErrNotInAncient
+}
+
+// Tail reports the effective lowest retained non-genesis block height for the
+// composite reader. When the primary local freezer has expired blocks [1, tail)
+// and no downstream fallback reader covers those expired blocks, Tail returns
+// tail; if a cold fallback still serves them, Tail returns 0.
+func (r fallbackAncientReader) Tail() (uint64, error) {
+	for idx, reader := range r.readers {
+		tailReader, ok := reader.(AncientTailReader)
+		if !ok {
+			continue
+		}
+		tail, err := tailReader.Tail()
+		if err != nil {
+			return 0, err
+		}
+		if tail == 0 {
+			return 0, nil
+		}
+		probe := tail - 1
+		if probe == 0 {
+			return 0, nil
+		}
+		for _, fallback := range r.readers[idx+1:] {
+			has, err := fallback.HasAncient(AncientBlocksTable, probe)
+			if err != nil {
+				if errors.Is(err, ErrNotInAncient) {
+					continue
+				}
+				return 0, err
+			}
+			if has {
+				return 0, nil
+			}
+		}
+		return tail, nil
+	}
+	return 0, nil
 }

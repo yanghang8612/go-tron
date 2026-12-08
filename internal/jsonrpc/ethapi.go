@@ -76,14 +76,20 @@ func parseCallValue(s string) int64 {
 // framework leaves nil when the caller omits it — mirroring the legacy
 // resolveBlockArg "default to latest" behavior.
 type EthAPI struct {
-	backend Backend
-	filters *FilterManager
+	backend   Backend
+	filters   *FilterManager
+	logLimits LogQueryLimits
 }
 
 // NewEthAPI builds an EthAPI over the given backend and filter manager (the
 // latter backs the eth_*Filter methods).
 func NewEthAPI(backend Backend, filters *FilterManager) *EthAPI {
-	return &EthAPI{backend: backend, filters: filters}
+	return NewEthAPIWithLimits(backend, filters, DefaultLogQueryLimits())
+}
+
+// NewEthAPIWithLimits builds an EthAPI with explicit log query limits.
+func NewEthAPIWithLimits(backend Backend, filters *FilterManager, limits LogQueryLimits) *EthAPI {
+	return &EthAPI{backend: backend, filters: filters, logLimits: limits.normalized()}
 }
 
 // resolveBlock mirrors api.resolveBlockArg for the framework methods: a nil or
@@ -573,12 +579,13 @@ func (e *EthAPI) GetBlockReceipts(blockParam string) (interface{}, error) {
 // GetLogs serves eth_getLogs. A nil result is normalized to an empty array,
 // matching the legacy handler.
 func (e *EthAPI) GetLogs(filterObj logFilterArgs) ([]*RPCLog, error) {
+	limits := e.logLimits.normalized()
 	head := e.backend.BlockNumber()
-	filter, err := rpcLogFilter(filterObj, head, e.backend.SolidifiedBlockNum)
+	filter, err := rpcLogFilterWithLimits(filterObj, head, e.backend.SolidifiedBlockNum, limits)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateLogBlockRange(filter, head); err != nil {
+	if err := validateLogBlockRangeWithLimit(filter, head, limits.MaxBlockRange); err != nil {
 		return nil, err
 	}
 	logs, err := e.backend.GetLogs(filter)
@@ -593,7 +600,7 @@ func (e *EthAPI) GetLogs(filterObj logFilterArgs) ([]*RPCLog, error) {
 
 // NewFilter serves eth_newFilter: install a log filter and return its id.
 func (e *EthAPI) NewFilter(filterObj logFilterArgs) (string, error) {
-	lf, err := rpcLogFilter(filterObj, e.backend.BlockNumber(), nil)
+	lf, err := rpcLogFilterWithLimits(filterObj, e.backend.BlockNumber(), nil, e.logLimits.normalized())
 	if err != nil {
 		return "", err
 	}

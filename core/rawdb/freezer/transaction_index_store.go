@@ -24,8 +24,9 @@ const (
 )
 
 type transactionIndexManifest struct {
-	Version uint32                        `json:"version"`
-	Runs    []transactionIndexManifestRun `json:"runs"`
+	Version   uint32                        `json:"version"`
+	TailBlock uint64                        `json:"tail_block,omitempty"`
+	Runs      []transactionIndexManifestRun `json:"runs"`
 }
 
 type transactionIndexManifestRun struct {
@@ -44,6 +45,7 @@ type TransactionIndexStore struct {
 	base         string
 	runs         []*TransactionIndexRun
 	manifestRuns []transactionIndexManifestRun
+	tail         uint64
 	coverage     uint64
 }
 
@@ -76,7 +78,8 @@ func OpenTransactionIndexStore(ancientDir string) (*TransactionIndexStore, error
 	if err := validateTransactionIndexManifest(manifest); err != nil {
 		return nil, err
 	}
-	expectedStart := uint64(0)
+	expectedStart := manifest.TailBlock
+	store.tail = manifest.TailBlock
 	for _, declared := range manifest.Runs {
 		if declared.StartBlock != expectedStart || declared.EndBlock <= declared.StartBlock {
 			store.Close()
@@ -220,7 +223,7 @@ func validateSelectedTransactionIndexStoreContext(ctx context.Context, ancientDi
 	if err := validateTransactionIndexManifestContext(ctx, manifest); err != nil {
 		return err
 	}
-	if len(manifest.Runs) != len(selected.runs) || len(manifest.Runs) != len(selected.manifestRuns) {
+	if len(manifest.Runs) != len(selected.runs) || len(manifest.Runs) != len(selected.manifestRuns) || manifest.TailBlock != selected.Tail() {
 		return errors.New("transaction index orphan cleanup: selected store is stale")
 	}
 	for i, declared := range manifest.Runs {
@@ -234,8 +237,8 @@ func validateSelectedTransactionIndexStoreContext(ctx context.Context, ancientDi
 		}
 	}
 	if len(manifest.Runs) == 0 {
-		if selected.Coverage() != 0 {
-			return errors.New("transaction index orphan cleanup: empty manifest has non-zero selected coverage")
+		if selected.Coverage() != manifest.TailBlock {
+			return errors.New("transaction index orphan cleanup: empty manifest coverage mismatch")
 		}
 		return nil
 	}
@@ -283,7 +286,7 @@ func PublishTransactionIndexRun(ancientDir string, result TransactionIndexBuildR
 	if err := validateTransactionIndexManifest(manifest); err != nil {
 		return err
 	}
-	expectedStart := uint64(0)
+	expectedStart := manifest.TailBlock
 	if len(manifest.Runs) > 0 {
 		expectedStart = manifest.Runs[len(manifest.Runs)-1].EndBlock
 	}
@@ -377,7 +380,7 @@ func validateTransactionIndexManifestContext(ctx context.Context, manifest trans
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	expectedStart := uint64(0)
+	expectedStart := manifest.TailBlock
 	for _, run := range manifest.Runs {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -416,6 +419,13 @@ func (s *TransactionIndexStore) Close() error {
 	return errors.Join(errs...)
 }
 
+func (s *TransactionIndexStore) Tail() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.tail
+}
+
 func (s *TransactionIndexStore) Coverage() uint64 {
 	if s == nil {
 		return 0
@@ -424,7 +434,57 @@ func (s *TransactionIndexStore) Coverage() uint64 {
 }
 
 func (s *TransactionIndexStore) CoversBlock(number uint64) bool {
-	return s != nil && number < s.coverage
+	return s != nil && number >= s.tail && number < s.coverage
+}
+
+// ExpireTransactionIndexTail drops leading runs whose EndBlock <= targetTail
+// and advances manifest.TailBlock. When all runs are dropped (or the manifest
+// was absent), TailBlock advances directly to targetTail so Coverage == targetTail.
+// A run that straddles targetTail is kept intact until targetTail reaches its EndBlock.
+func ExpireTransactionIndexTail(ancientDir string, targetTail uint64) (newTail uint64, removed int, err error) {
+	base := filepath.Join(ancientDir, transactionIndexDirectoryName)
+	manifest, err := readTransactionIndexManifest(base)
+	if errors.Is(err, os.ErrNotExist) {
+		if targetTail == 0 {
+			return 0, 0, nil
+		}
+		manifest = transactionIndexManifest{
+			Version:   transactionIndexManifestVersion,
+			TailBlock: targetTail,
+		}
+		if err := writeTransactionIndexManifest(base, manifest); err != nil {
+			return 0, 0, err
+		}
+		return targetTail, 0, nil
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := validateTransactionIndexManifest(manifest); err != nil {
+		return 0, 0, err
+	}
+	if targetTail <= manifest.TailBlock {
+		return manifest.TailBlock, 0, nil
+	}
+	drop := 0
+	for drop < len(manifest.Runs) && manifest.Runs[drop].EndBlock <= targetTail {
+		drop++
+	}
+	remaining := append([]transactionIndexManifestRun(nil), manifest.Runs[drop:]...)
+	if len(remaining) > 0 {
+		newTail = remaining[0].StartBlock
+	} else {
+		newTail = targetTail
+	}
+	if newTail == manifest.TailBlock && drop == 0 {
+		return manifest.TailBlock, 0, nil
+	}
+	manifest.TailBlock = newTail
+	manifest.Runs = remaining
+	if err := writeTransactionIndexManifest(base, manifest); err != nil {
+		return 0, 0, err
+	}
+	return newTail, drop, nil
 }
 
 func (s *TransactionIndexStore) Candidates(hash [32]byte) ([]uint64, error) {

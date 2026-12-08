@@ -389,3 +389,32 @@ func ReadBlockKV(db ethdb.KeyValueReader, number uint64) *types.Block {
 	}
 	return block
 }
+
+// ReadHotGenesisBlockHash checks whether genesis block #0 is durably present in
+// the hot KV store (bypassing ancient/cold tiers) and returns its verified
+// block hash. Block expiry uses this helper to guarantee genesis #0 is pinned
+// in hot Pebble before ancient block #0 is discarded.
+func ReadHotGenesisBlockHash(db ethdb.KeyValueReader) (common.Hash, bool, error) {
+	if db == nil {
+		return common.Hash{}, false, errors.New("rawdb: nil kv reader for hot genesis block")
+	}
+	has, err := db.Has(blockKey(0))
+	if err != nil {
+		return common.Hash{}, false, err
+	}
+	if !has {
+		return common.Hash{}, false, nil
+	}
+	data, err := db.Get(blockKey(0))
+	if err != nil {
+		return common.Hash{}, false, err
+	}
+	block, err := unmarshalStoredBlock(data, false)
+	if err != nil {
+		return common.Hash{}, false, err
+	}
+	if block.Number() != 0 {
+		return common.Hash{}, false, fmt.Errorf("rawdb: hot genesis row contains block %d", block.Number())
+	}
+	return block.Hash(), true, nil
+}

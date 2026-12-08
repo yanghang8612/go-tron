@@ -163,6 +163,74 @@ func UnwindMuHashCommitment(db CommitmentDB, from CommitmentIdentity, target Com
 	return ApplyMuHashDeltas(db, deltas, target, expected)
 }
 
+// MuHashVerificationResult summarizes a read-only full-state MuHash3072
+// verification pass against the persisted commitment HEAD and latest root.
+type MuHashVerificationResult struct {
+	HeadPresent      bool        `json:"headPresent"`
+	HeadBlockNum     uint64      `json:"headBlockNum"`
+	HeadBlockHash    common.Hash `json:"headBlockHash"`
+	HeadTxNum        uint64      `json:"headTxNum"`
+	StoredHeadRoot   common.Hash `json:"storedHeadRoot"`
+	LatestPresent    bool        `json:"latestRootPresent"`
+	StoredLatestRoot common.Hash `json:"storedLatestRoot"`
+	ComputedRoot     common.Hash `json:"computedRoot"`
+	RowsScanned      uint64      `json:"rowsScanned"`
+	Match            bool        `json:"match"`
+}
+
+// VerifyMuHashCommitment scans every live latest-domain commitment source row
+// read-only, recomputes the MuHash3072 digest from scratch, and compares it
+// against the persisted StateCommitmentHead and LatestDomainCommitmentRoot
+// without mutating the database.
+func VerifyMuHashCommitment(db CommitmentReader) (MuHashVerificationResult, error) {
+	var res MuHashVerificationResult
+	head, headPresent, err := rawdb.ReadStateCommitmentHead(db)
+	if err != nil {
+		return res, fmt.Errorf("read MuHash commitment HEAD: %w", err)
+	}
+	res.HeadPresent = headPresent
+	if headPresent {
+		res.HeadBlockNum = head.BlockNum
+		res.HeadBlockHash = head.BlockHash
+		res.HeadTxNum = head.TxNum
+		res.StoredHeadRoot = head.Root
+	}
+	latestRoot, latestPresent, err := rawdb.ReadLatestDomainCommitmentRoot(db)
+	if err != nil {
+		return res, fmt.Errorf("read latest domain commitment root: %w", err)
+	}
+	res.LatestPresent = latestPresent
+	if latestPresent {
+		res.StoredLatestRoot = latestRoot
+	}
+
+	acc := muhash3072.NewAccumulator()
+	var element []byte
+	if err := rawdb.IterateLatestDomainCommitmentSources(db, func(k, v []byte) (bool, error) {
+		var encErr error
+		element, encErr = rawdb.AppendStateCommitmentElement(element[:0], k, v)
+		if encErr != nil {
+			return false, encErr
+		}
+		if err := acc.Insert(element); err != nil {
+			return false, err
+		}
+		res.RowsScanned++
+		return true, nil
+	}); err != nil {
+		return res, fmt.Errorf("scan latest domain commitment sources: %w", err)
+	}
+	final, err := acc.Finalize()
+	if err != nil {
+		return res, fmt.Errorf("finalize MuHash accumulator: %w", err)
+	}
+	res.ComputedRoot = common.Hash(final.Digest)
+	res.Match = res.HeadPresent && res.LatestPresent &&
+		res.StoredHeadRoot == res.ComputedRoot &&
+		res.StoredLatestRoot == res.ComputedRoot
+	return res, nil
+}
+
 // RebuildMuHashCommitment is an explicit offline operation, never a startup or
 // failed-update fallback. Every physical row (including old KV generations) is
 // authenticated; malformed source keys fail closed.

@@ -29,18 +29,23 @@ import (
 // can hoist this into a richer loader; until then a focused
 // section-parser keeps the dep tree clean.
 //
-// applyHistoryConfig also turns HistoryEnabled on whenever the operator has
-// explicitly selected an Erigon-style prune mode OR has explicitly opted in via
-// --history.enabled / [history] enabled. An unset mode still defaults to "full"
-// without enabling capture, preserving the legacy zero-cost default. Once an
-// operator explicitly writes a mode, that mode owns the expected history
-// retention semantics instead of being only a label.
+// applyHistoryConfig also enables HistoryEnabled by default so a plain `gtron`
+// invocation matches Erigon 3.5's default `--prune.mode=full` semantics
+// (262,144-block rolling retention for BOTH state history and blocks, keeping
+// /walletsolidity/* and WalletSolidity state queries working out of the box and
+// eliminating silent history gaps on restart). Operators who explicitly want
+// validation-only zero-history capture can pass `--history.enabled=false` (or
+// `[history] enabled = false` in TOML) without setting `--prune.mode`.
 //
 // Precedence for the enable toggle: --history.enabled CLI flag (when set)
-// overrides [history] enabled TOML. A later explicit prune-mode implication can
-// still force capture back on, because a requested retention mode without
-// capture is operationally inconsistent. The function returns an error only
-// when the TOML file exists but is malformed.
+// overrides [history] enabled TOML. A later explicit prune-mode implication
+// forces capture back on, because an explicit retention mode without capture is
+// operationally inconsistent.
+//
+// Block-expiring modes (full and minimal) reject custom prune_window overrides
+// smaller than params.HistoryMinimalDefaultPruneWindow (65,536 blocks) so an
+// operator typo cannot expire blocks inside TRON's mandatory 65,536-block TAPOS
+// and transaction-deduplication window.
 func applyHistoryConfig(ctx *cli.Context, cfg *params.ChainConfig) error {
 	if cfg == nil {
 		return nil
@@ -75,20 +80,38 @@ func applyHistoryConfig(ctx *cli.Context, cfg *params.ChainConfig) error {
 		cfg.HistoryEnabled = ctx.Bool("history.enabled")
 	}
 
-	// Step 3: explicit retention modes imply temporal capture. Without
-	// HistoryEnabled the on-disk history stays empty and the mode cannot deliver
-	// the state-retention behavior it advertises. Archive/snap also imply
-	// capture when sourced from chain defaults because they are never meaningful
-	// without history rows.
+	// Step 3: resolve HistoryEnabled. Explicit retention modes and cold modes
+	// always require capture. Unset mode + unset enabled toggle defaults to
+	// Erigon 3.5 full mode (HistoryEnabled=true) so default launch matches
+	// explicit --prune.mode=full.
 	modeExplicit := (tomlPresent && tomlMode != "") || modeFlagExplicit(ctx)
+	enabledExplicit := (tomlPresent && tomlEnabled != nil) || (ctx != nil && ctx.IsSet("history.enabled"))
 	switch {
 	case modeExplicit:
 		cfg.HistoryEnabled = true
 	case cfg.EffectiveHistoryMode() == params.HistoryModeArchive || cfg.EffectiveHistoryMode() == params.HistoryModeSnap:
 		cfg.HistoryEnabled = true
+	case !enabledExplicit:
+		cfg.HistoryEnabled = true
+	}
+
+	// Step 4: validate operator prune_window floor to prevent unsafe expiry
+	// inside TRON's 65,536-block TAPOS / transaction deduplication window.
+	if cfg.HistoryPruneWindow > 0 {
+		mode := cfg.EffectiveHistoryMode()
+		switch {
+		case cfg.PrunesBlockHistory() && cfg.HistoryPruneWindow < params.HistoryMinimalDefaultPruneWindow:
+			return fmt.Errorf("invalid history prune_window %d for %s mode: minimum safe block-expiry window is %d blocks (TRON TAPOS/tx-dedup window)",
+				cfg.HistoryPruneWindow, mode, params.HistoryMinimalDefaultPruneWindow)
+		case mode == params.HistoryModeBlocks && cfg.HistoryPruneWindow < historyMinBlocksStatePruneWindow:
+			return fmt.Errorf("invalid history prune_window %d for %s mode: minimum safe state retention window is %d blocks",
+				cfg.HistoryPruneWindow, mode, historyMinBlocksStatePruneWindow)
+		}
 	}
 	return nil
 }
+
+const historyMinBlocksStatePruneWindow uint64 = 256
 
 func modeFlagExplicit(ctx *cli.Context) bool {
 	return ctx != nil && ctx.IsSet("prune.mode")
@@ -129,25 +152,54 @@ func shouldEnableChainLookupPruner(cfg *params.ChainConfig) bool {
 	}
 }
 
-func shouldEnableChainFreezerTailPruner(cfg *params.ChainConfig) bool {
-	return cfg != nil && cfg.EffectiveHistoryMode() == params.HistoryModeMinimal
-}
-
-func validateAncientV2PruneMode(cfg *params.ChainConfig, coverage uint64) error {
-	if coverage == 0 || cfg == nil || cfg.EffectiveHistoryMode() != params.HistoryModeMinimal {
-		return nil
+// shouldBuildEventLogSnapshots reports whether the node should continuously
+// build cold event-log + event-log-index segments for fast indexed eth_getLogs
+// queries. Both snap and archive modes build cold event logs; archive keeps
+// self-contained receipts and never prunes hot section blooms or balance traces.
+func shouldBuildEventLogSnapshots(cfg *params.ChainConfig) bool {
+	if cfg == nil || !cfg.HistoryEnabled {
+		return false
 	}
-	return fmt.Errorf("datadir has local Ancient V2 coverage [0,%d), which is incompatible with minimal-mode freezer tail pruning; use the persisted full/blocks mode or migrate through a verified cold snapshot", coverage)
+	switch cfg.EffectiveHistoryMode() {
+	case params.HistoryModeSnap, params.HistoryModeArchive:
+		return true
+	default:
+		return false
+	}
 }
 
-// shouldEnableChainFreezerSnapshotBuilder keeps the duplicate cold
-// chain-freezer snapshot files limited to minimal mode. Other modes retain the
-// local ancient source, so publishing a second full chain copy would consume
-// more disk than the lookup rows it could later replace. Minimal mode is the
-// only mode that advances the local freezer tail after verified cold coverage
-// is available, making this build path a net storage reduction.
+// blockExpiryWindow returns the rolling block-history retention window for
+// Erigon 3.5-aligned modes that expire historical blocks, receipts, and tx
+// indexes without building cold chain snapshots (full = 262,144; minimal =
+// 65,536). Modes that preserve complete block history (blocks, snap, archive)
+// return 0.
+func blockExpiryWindow(cfg *params.ChainConfig) uint64 {
+	if cfg == nil {
+		return 0
+	}
+	return cfg.EffectiveBlockPruneWindow()
+}
+
+// shouldEnableChainFreezerTailPruner returns false now that Erigon 3.5-aligned
+// full and minimal modes expire historical blocks directly via the chain
+// freezer's BlockExpiryWindow without requiring cold chain-freezer snapshots.
+func shouldEnableChainFreezerTailPruner(cfg *params.ChainConfig) bool {
+	return false
+}
+
+// validateAncientV2PruneMode validates local Ancient V2 compatibility with the
+// configured prune mode. Both full and minimal modes natively expire V2
+// segments (and skip V2 compression for already-expired catch-up ranges).
+func validateAncientV2PruneMode(cfg *params.ChainConfig, coverage uint64) error {
+	return nil
+}
+
+// shouldEnableChainFreezerSnapshotBuilder returns false because no runtime
+// mode needs duplicate cold chain-freezer snapshots: blocks/snap/archive retain
+// complete local ancient history, while full and minimal permanently expire
+// blocks outside their rolling window via BlockExpiryWindow.
 func shouldEnableChainFreezerSnapshotBuilder(cfg *params.ChainConfig, ancientAvailable, freezerEnabled bool) bool {
-	return ancientAvailable && freezerEnabled && shouldEnableChainFreezerTailPruner(cfg)
+	return false
 }
 
 // shouldDeferColdSnapshotHistoryWhileSyncing lets cold-backed modes accumulate
@@ -353,8 +405,13 @@ func historyPruneModeConflictStages(mode string) []rawdb.StageID {
 		return historyPruneModeArchiveForbiddenStages()
 	case params.HistoryModeMinimal:
 		return nil
-	default:
+	case params.HistoryModeFull:
 		return []rawdb.StageID{rawdb.StageSnapshotChainFreezerTailPrune}
+	default:
+		return []rawdb.StageID{
+			rawdb.StageSnapshotChainFreezerTailPrune,
+			rawdb.StageChainBlockExpiry,
+		}
 	}
 }
 
@@ -364,6 +421,7 @@ func historyPruneModeArchiveForbiddenStages() []rawdb.StageID {
 		rawdb.StageSnapshotSectionBloomPrune,
 		rawdb.StageSnapshotBalanceTracePrune,
 		rawdb.StageSnapshotChainFreezerTailPrune,
+		rawdb.StageChainBlockExpiry,
 	}
 }
 
@@ -377,6 +435,9 @@ func historyPruneModeStageConflictFor(mode string, stage rawdb.StageID, block ui
 	}
 	if mode != params.HistoryModeMinimal && mode != params.HistoryModeArchive && stage == rawdb.StageSnapshotChainFreezerTailPrune {
 		return "tail-prune-mode-mismatch", fmt.Sprintf("mode %s must not have minimal-only %s progress at block %d", mode, rawdb.StageSnapshotChainFreezerTailPrune, block), true
+	}
+	if mode != params.HistoryModeFull && mode != params.HistoryModeMinimal && mode != params.HistoryModeArchive && stage == rawdb.StageChainBlockExpiry {
+		return "block-expiry-mode-mismatch", fmt.Sprintf("mode %s must not have block-expiry %s progress at block %d", mode, rawdb.StageChainBlockExpiry, block), true
 	}
 	return "", "", false
 }

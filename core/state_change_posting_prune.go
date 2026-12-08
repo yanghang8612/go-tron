@@ -217,7 +217,7 @@ func (bc *BlockChain) pruneStateChangePostingChunkMode(ctx context.Context, prun
 			}
 		}
 		hash, ok, err := bc.readCanonicalHashStrict(height)
-		if err == nil && ok && hash != (common.Hash{}) {
+		if err == nil && ok && hash != (common.Hash{}) && used < len(heights) {
 			heights[used], hashes[used] = height, hash
 			used++
 		}
@@ -245,12 +245,27 @@ func (bc *BlockChain) pruneStateChangePostingChunkMode(ctx context.Context, prun
 			return result, anchor, timing, ErrStateChangePostingPruneDeferred
 		}
 	}
-	canonicalAnchor, ok, err := lookup(prunedThrough)
-	if err != nil {
-		return result, anchor, timing, fmt.Errorf("state-change posting prune: read boundary %d: %w", prunedThrough, err)
-	}
-	if !ok || canonicalAnchor == (common.Hash{}) {
-		return result, anchor, timing, fmt.Errorf("state-change posting prune: missing canonical boundary %d", prunedThrough)
+	var canonicalAnchor common.Hash
+	if lowest := bc.LowestBlockNum(); lowest > 0 && prunedThrough < lowest {
+		if proofHead < lowest {
+			return result, anchor, timing, fmt.Errorf("state-change posting prune: proof head %d behind lowest available block %d", proofHead, lowest)
+		}
+		lowestHash, ok, err := lookup(lowest)
+		if err != nil {
+			return result, anchor, timing, fmt.Errorf("state-change posting prune: read lowest canonical block %d: %w", lowest, err)
+		}
+		if !ok || lowestHash == (common.Hash{}) {
+			return result, anchor, timing, fmt.Errorf("state-change posting prune: missing lowest canonical block %d", lowest)
+		}
+		canonicalAnchor = canonicalProof
+	} else {
+		canonicalAnchor, ok, err = lookup(prunedThrough)
+		if err != nil {
+			return result, anchor, timing, fmt.Errorf("state-change posting prune: read boundary %d: %w", prunedThrough, err)
+		}
+		if !ok || canonicalAnchor == (common.Hash{}) {
+			return result, anchor, timing, fmt.Errorf("state-change posting prune: missing canonical boundary %d", prunedThrough)
+		}
 	}
 	if anchor != (common.Hash{}) && anchor != canonicalAnchor {
 		return result, anchor, timing, ErrStateChangePostingPruneBoundaryChanged

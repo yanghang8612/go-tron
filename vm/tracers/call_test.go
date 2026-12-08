@@ -101,3 +101,51 @@ func TestCallTracerBuildsNestedTree(t *testing.T) {
 		t.Fatalf("nested to: got %q, want child", nested.To)
 	}
 }
+
+func TestCallTracerOnlyTopCallAndFourByteTracer(t *testing.T) {
+	caller := tcommon.Address{0x41, 0x10}
+	parent := tcommon.Address{0x41, 0x20}
+	child := tcommon.Address{0x41, 0x30}
+	inputTop := []byte{0xa9, 0x05, 0x9c, 0xbb, 0x01, 0x02, 0x03, 0x04}
+	inputSub := []byte{0x70, 0xa0, 0x82, 0x31, 0x05, 0x06}
+
+	callName := "callTracer"
+	topOnly, err := tracers.New(&tracers.TraceConfig{
+		Tracer:       &callName,
+		TracerConfig: []byte(`{"onlyTopCall":true}`),
+	})
+	if err != nil {
+		t.Fatalf("new callTracer onlyTopCall: %v", err)
+	}
+	topOnly.CaptureStart(caller, parent, false, inputTop, 1000, 0)
+	topOnly.CaptureEnter(vm.CALL, parent, child, inputSub, 500, 0)
+	topOnly.CaptureExit([]byte{0x01}, 100, nil)
+	topOnly.CaptureEnd([]byte{0x02}, 200, nil)
+	res, err := topOnly.GetResult()
+	if err != nil {
+		t.Fatalf("onlyTopCall GetResult: %v", err)
+	}
+	frame := res.(*tracers.CallFrame)
+	if len(frame.Calls) != 0 {
+		t.Fatalf("onlyTopCall recorded %d nested calls, want 0", len(frame.Calls))
+	}
+
+	fourByteName := "4byteTracer"
+	fb, err := tracers.New(&tracers.TraceConfig{Tracer: &fourByteName})
+	if err != nil {
+		t.Fatalf("new 4byteTracer: %v", err)
+	}
+	fb.CaptureStart(caller, parent, false, inputTop, 1000, 0)
+	fb.CaptureEnter(vm.CALL, parent, child, inputSub, 500, 0)
+	fb.CaptureEnter(vm.CALL, parent, child, inputSub, 500, 0)
+	fb.CaptureEnter(vm.CREATE, parent, child, inputTop, 500, 0) // ignored (CREATE)
+	fb.CaptureEnd(nil, 200, nil)
+	fbRes, err := fb.GetResult()
+	if err != nil {
+		t.Fatalf("4byteTracer GetResult: %v", err)
+	}
+	counts := fbRes.(map[string]int)
+	if counts["0xa9059cbb-4"] != 1 || counts["0x70a08231-2"] != 2 || len(counts) != 2 {
+		t.Fatalf("unexpected 4byteTracer counts: %+v", counts)
+	}
+}

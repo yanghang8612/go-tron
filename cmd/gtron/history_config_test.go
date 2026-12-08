@@ -93,10 +93,47 @@ func TestApplyHistoryConfig_DefaultsToFull(t *testing.T) {
 	if got := cfg.EffectiveHistoryPruneWindow(); got != params.HistoryDefaultPruneWindow {
 		t.Errorf("default window = %d, want %d", got, params.HistoryDefaultPruneWindow)
 	}
-	// Full mode must NOT auto-enable HistoryEnabled — that path is the
-	// zero-cost default for non-archive operators.
+	// Default launch matches Erigon 3.5 --prune.mode=full semantics so Solidity
+	// APIs work out of the box and default launch cannot diverge from explicit full.
+	if !cfg.HistoryEnabled {
+		t.Error("default full mode did not auto-enable HistoryEnabled")
+	}
+}
+
+func TestApplyHistoryConfig_ExplicitDisableWithoutModeOptOut(t *testing.T) {
+	ctx := makeHistoryFlagSet(t, []string{"--history.enabled=false"})
+	cfg := &params.ChainConfig{}
+	if err := applyHistoryConfig(ctx, cfg); err != nil {
+		t.Fatalf("applyHistoryConfig: %v", err)
+	}
+	if got := cfg.EffectiveHistoryMode(); got != params.HistoryModeFull {
+		t.Errorf("mode = %q, want %q", got, params.HistoryModeFull)
+	}
 	if cfg.HistoryEnabled {
-		t.Error("HistoryEnabled was auto-flipped in full mode (expected off)")
+		t.Error("explicit --history.enabled=false without --prune.mode should keep HistoryEnabled=false")
+	}
+}
+
+func TestApplyHistoryConfig_RejectsUnsafeBlockExpiryWindowFloor(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "gtron.toml")
+	if err := os.WriteFile(path, []byte("[history]\nmode = \"minimal\"\nprune_window = 1000\n"), 0o600); err != nil {
+		t.Fatalf("write toml: %v", err)
+	}
+	ctx := makeHistoryFlagSet(t, []string{"--config", path})
+	cfg := &params.ChainConfig{}
+	err := applyHistoryConfig(ctx, cfg)
+	if err == nil || !strings.Contains(err.Error(), "minimum safe block-expiry window is 65536") {
+		t.Fatalf("expected block-expiry floor error, got %v", err)
+	}
+
+	// Blocks mode enforces 256-block state reorg floor without requiring 65,536.
+	blocksPath := filepath.Join(dir, "blocks.toml")
+	if err := os.WriteFile(blocksPath, []byte("[history]\nmode = \"blocks\"\nprune_window = 100\n"), 0o600); err != nil {
+		t.Fatalf("write blocks toml: %v", err)
+	}
+	if err := applyHistoryConfig(makeHistoryFlagSet(t, []string{"--config", blocksPath}), &params.ChainConfig{}); err == nil || !strings.Contains(err.Error(), "minimum safe state retention window is 256") {
+		t.Fatalf("expected blocks floor error, got %v", err)
 	}
 }
 
@@ -129,7 +166,7 @@ prune_window = 12345  # hot duplicate retention; cold history remains permanent
 func TestApplyHistoryConfig_CLIOverridesTOML(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "gtron.toml")
-	body := "[history]\nmode = \"archive\"\nprune_window = 99\n"
+	body := "[history]\nmode = \"archive\"\nprune_window = 131072\n"
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatalf("write toml: %v", err)
 	}
@@ -141,8 +178,8 @@ func TestApplyHistoryConfig_CLIOverridesTOML(t *testing.T) {
 	if got := cfg.EffectiveHistoryMode(); got != params.HistoryModeFull {
 		t.Errorf("CLI override: mode = %q, want %q", got, params.HistoryModeFull)
 	}
-	if cfg.HistoryPruneWindow != 99 {
-		t.Errorf("TOML prune_window not retained when CLI only overrode mode: %d, want 99", cfg.HistoryPruneWindow)
+	if cfg.HistoryPruneWindow != 131072 {
+		t.Errorf("TOML prune_window not retained when CLI only overrode mode: %d, want 131072", cfg.HistoryPruneWindow)
 	}
 }
 
@@ -366,10 +403,10 @@ func TestShouldEnableChainFreezerSnapshotBuilder(t *testing.T) {
 		freezerEnabled   bool
 		want             bool
 	}{
-		{name: "minimal with ancient freezer", mode: params.HistoryModeMinimal, ancientAvailable: true, freezerEnabled: true, want: true},
+		{name: "minimal uses direct block expiry without cold chain snapshots", mode: params.HistoryModeMinimal, ancientAvailable: true, freezerEnabled: true},
 		{name: "minimal without ancient", mode: params.HistoryModeMinimal, freezerEnabled: true},
 		{name: "minimal freezer disabled", mode: params.HistoryModeMinimal, ancientAvailable: true},
-		{name: "full retains local ancient", mode: params.HistoryModeFull, ancientAvailable: true, freezerEnabled: true},
+		{name: "full uses direct block expiry without cold chain snapshots", mode: params.HistoryModeFull, ancientAvailable: true, freezerEnabled: true},
 		{name: "snap retains local ancient", mode: params.HistoryModeSnap, ancientAvailable: true, freezerEnabled: true},
 		{name: "blocks retains local ancient", mode: params.HistoryModeBlocks, ancientAvailable: true, freezerEnabled: true},
 		{name: "archive retains local ancient", mode: params.HistoryModeArchive, ancientAvailable: true, freezerEnabled: true},
@@ -511,41 +548,42 @@ func TestShouldEnableChainLookupPruner(t *testing.T) {
 }
 
 func TestShouldEnableChainFreezerTailPruner(t *testing.T) {
+	for _, mode := range []string{
+		params.HistoryModeFull,
+		params.HistoryModeBlocks,
+		params.HistoryModeMinimal,
+		params.HistoryModeSnap,
+		params.HistoryModeArchive,
+	} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := &params.ChainConfig{HistoryMode: mode, HistoryEnabled: true}
+			if got := shouldEnableChainFreezerTailPruner(cfg); got {
+				t.Fatalf("shouldEnableChainFreezerTailPruner(%q) = true, want false (replaced by BlockExpiryWindow)", mode)
+			}
+		})
+	}
+}
+
+func TestBlockExpiryWindowByMode(t *testing.T) {
 	tests := []struct {
 		name string
-		cfg  params.ChainConfig
-		want bool
+		cfg  *params.ChainConfig
+		want uint64
 	}{
-		{
-			name: "full keeps local block freezer history",
-			cfg:  params.ChainConfig{HistoryMode: params.HistoryModeFull},
-			want: false,
-		},
-		{
-			name: "blocks keeps complete local block freezer history",
-			cfg:  params.ChainConfig{HistoryMode: params.HistoryModeBlocks},
-			want: false,
-		},
-		{
-			name: "minimal prunes local block freezer tail",
-			cfg:  params.ChainConfig{HistoryMode: params.HistoryModeMinimal},
-			want: true,
-		},
-		{
-			name: "snap keeps local block freezer history",
-			cfg:  params.ChainConfig{HistoryMode: params.HistoryModeSnap, HistoryEnabled: true},
-			want: false,
-		},
-		{
-			name: "archive keeps local block freezer history",
-			cfg:  params.ChainConfig{HistoryMode: params.HistoryModeArchive, HistoryEnabled: true},
-			want: false,
-		},
+		{name: "nil", cfg: nil, want: 0},
+		{name: "default full", cfg: &params.ChainConfig{}, want: params.HistoryDefaultPruneWindow},
+		{name: "explicit full", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeFull}, want: params.HistoryDefaultPruneWindow},
+		{name: "full custom window", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeFull, HistoryPruneWindow: 131_072}, want: 131_072},
+		{name: "minimal default", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeMinimal}, want: params.HistoryMinimalDefaultPruneWindow},
+		{name: "minimal custom window", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeMinimal, HistoryPruneWindow: 32_768}, want: 32_768},
+		{name: "blocks keeps all blocks", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeBlocks}, want: 0},
+		{name: "snap keeps all blocks", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeSnap, HistoryEnabled: true}, want: 0},
+		{name: "archive keeps all blocks", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeArchive, HistoryEnabled: true}, want: 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := shouldEnableChainFreezerTailPruner(&tt.cfg); got != tt.want {
-				t.Fatalf("shouldEnableChainFreezerTailPruner = %v, want %v", got, tt.want)
+			if got := blockExpiryWindow(tt.cfg); got != tt.want {
+				t.Fatalf("blockExpiryWindow = %d, want %d", got, tt.want)
 			}
 		})
 	}
@@ -556,19 +594,45 @@ func TestValidateAncientV2PruneMode(t *testing.T) {
 		params.HistoryModeArchive,
 		params.HistoryModeFull,
 		params.HistoryModeBlocks,
+		params.HistoryModeMinimal,
 		params.HistoryModeSnap,
 	} {
 		t.Run(mode, func(t *testing.T) {
 			if err := validateAncientV2PruneMode(&params.ChainConfig{HistoryMode: mode}, 65_536); err != nil {
-				t.Fatalf("validateAncientV2PruneMode: %v", err)
+				t.Fatalf("validateAncientV2PruneMode(%q): %v", mode, err)
 			}
 		})
 	}
-	if err := validateAncientV2PruneMode(&params.ChainConfig{HistoryMode: params.HistoryModeMinimal}, 65_536); err == nil {
-		t.Fatal("minimal mode accepted local Ancient V2 coverage")
+}
+
+func TestShouldBuildEventLogSnapshotsAndArchiveStageCompatibility(t *testing.T) {
+	cases := []struct {
+		mode    string
+		enabled bool
+		want    bool
+	}{
+		{params.HistoryModeSnap, true, true},
+		{params.HistoryModeArchive, true, true},
+		{params.HistoryModeArchive, false, false},
+		{params.HistoryModeFull, true, false},
+		{params.HistoryModeBlocks, true, false},
+		{params.HistoryModeMinimal, true, false},
 	}
-	if err := validateAncientV2PruneMode(&params.ChainConfig{HistoryMode: params.HistoryModeMinimal}, 0); err != nil {
-		t.Fatalf("empty V2 coverage rejected: %v", err)
+	for _, tc := range cases {
+		cfg := &params.ChainConfig{HistoryMode: tc.mode, HistoryEnabled: tc.enabled}
+		if got := shouldBuildEventLogSnapshots(cfg); got != tc.want {
+			t.Fatalf("shouldBuildEventLogSnapshots(mode=%q, enabled=%v) = %v, want %v", tc.mode, tc.enabled, got, tc.want)
+		}
+	}
+
+	// Verify archive mode allows StageSnapshotEventLogBuild without conflict,
+	// while still forbidding archive prune stages.
+	db := rawdb.NewMemoryDatabase()
+	if err := rawdb.WriteStageProgress(db, rawdb.StageSnapshotEventLogBuild, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureHistoryPruneModeStagesCompatible(db, params.HistoryModeArchive); err != nil {
+		t.Fatalf("archive mode unexpectedly rejected StageSnapshotEventLogBuild: %v", err)
 	}
 }
 
@@ -778,6 +842,45 @@ func TestEnsureHistoryPruneModeLockedAllowsTailPruneInMinimal(t *testing.T) {
 
 	if err := ensureHistoryPruneModeLocked(db, params.HistoryModeMinimal); err != nil {
 		t.Fatalf("minimal tail prune should be allowed: %v", err)
+	}
+}
+
+func TestEnsureHistoryPruneModeLockedBlockExpiryStageCompatibility(t *testing.T) {
+	for _, allowed := range []string{params.HistoryModeFull, params.HistoryModeMinimal} {
+		t.Run("allow_"+allowed, func(t *testing.T) {
+			db := rawdb.NewMemoryDatabase()
+			if err := rawdb.WriteHistoryPruneMode(db, allowed); err != nil {
+				t.Fatalf("write prune mode: %v", err)
+			}
+			if err := rawdb.WriteStageProgress(db, rawdb.StageChainBlockExpiry, 65_536); err != nil {
+				t.Fatalf("write block expiry stage: %v", err)
+			}
+			if err := ensureHistoryPruneModeLocked(db, allowed); err != nil {
+				t.Fatalf("mode %s should allow StageChainBlockExpiry: %v", allowed, err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		mode     string
+		wantKind string
+	}{
+		{mode: params.HistoryModeBlocks, wantKind: "block-expiry-mode-mismatch"},
+		{mode: params.HistoryModeSnap, wantKind: "block-expiry-mode-mismatch"},
+		{mode: params.HistoryModeArchive, wantKind: "archive-prune-stage"},
+	} {
+		t.Run("reject_"+tc.mode, func(t *testing.T) {
+			db := rawdb.NewMemoryDatabase()
+			if err := rawdb.WriteHistoryPruneMode(db, tc.mode); err != nil {
+				t.Fatalf("write prune mode: %v", err)
+			}
+			if err := rawdb.WriteStageProgress(db, rawdb.StageChainBlockExpiry, 65_536); err != nil {
+				t.Fatalf("write block expiry stage: %v", err)
+			}
+			err := ensureHistoryPruneModeLocked(db, tc.mode)
+			if err == nil || !strings.Contains(err.Error(), tc.wantKind) || !strings.Contains(err.Error(), string(rawdb.StageChainBlockExpiry)) {
+				t.Fatalf("mode %s conflict error = %v, want %s", tc.mode, err, tc.wantKind)
+			}
+		})
 	}
 }
 

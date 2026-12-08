@@ -762,6 +762,11 @@ func (ss *SyncService) solidBlockNum() uint64 {
 	return solidNum
 }
 
+// ErrSyncBelowLowestBlock indicates a peer's SYNC_BLOCK_CHAIN request requires
+// blocks below this pruned node's LowestBlockNum. Callers translate this to
+// ReasonCode_LIGHT_NODE_SYNC_FAIL instead of BAD_PROTOCOL.
+var ErrSyncBelowLowestBlock = errors.New("sync chain below local lowest retained block")
+
 // BuildChainSummary returns the exponentially-spaced summary of our
 // chain used in SYNC_BLOCK_CHAIN messages. Slice 1 of the SyncService
 // refactor moved the implementation to net/sync/downloader; the wrapper
@@ -769,6 +774,20 @@ func (ss *SyncService) solidBlockNum() uint64 {
 // using the method form until slice 4 migrates them.
 func (ss *SyncService) BuildChainSummary() []types.BlockID {
 	return syncdl.BuildChainSummaryFrom(ss.chain, ss.solidBlockNum())
+}
+
+// BuildChainSummaryForPeer builds a SYNC_BLOCK_CHAIN summary anchored at
+// max(solidBlockNum, peer.LowestBlockNum) so pruned peers (java-tron
+// LiteFullNode or gtron full/minimal) do not reject an expired solidified
+// anchor when localSolid < peer.LowestBlockNum <= localHead.
+func (ss *SyncService) BuildChainSummaryForPeer(peer *p2p.Peer) []types.BlockID {
+	low := ss.solidBlockNum()
+	if ss.handler != nil && peer != nil {
+		if peerLowest := ss.handler.PeerLowestBlockNum(peer); peerLowest > low {
+			low = peerLowest
+		}
+	}
+	return syncdl.BuildChainSummaryFrom(ss.chain, low)
 }
 
 // FindCommonBlock finds the highest block in peerSummary that exists in our
@@ -797,7 +816,6 @@ func (ss *SyncService) StartSyncWithReason(peer *p2p.Peer, reason string) {
 		return
 	}
 	localHead := ss.chain.CurrentBlock().Number()
-	needFrom := localHead + 1
 	if ss.handler != nil && !ss.handler.canSendFreshSyncChain(peer, localHead) {
 		return
 	}
@@ -806,7 +824,7 @@ func (ss *SyncService) StartSyncWithReason(peer *p2p.Peer, reason string) {
 	var lowest, peerHead uint64
 	if ss.handler != nil {
 		availabilityChecked = true
-		ok, serviceLowest, serviceHead := ss.handler.syncPeerCanServe(peer, needFrom)
+		ok, serviceLowest, serviceHead := ss.handler.syncPeerCanServe(peer, localHead)
 		peerCanServe = ok
 		lowest = serviceLowest
 		peerHead = serviceHead
@@ -820,7 +838,7 @@ func (ss *SyncService) StartSyncWithReason(peer *p2p.Peer, reason string) {
 	})
 	if !gate.Allowed {
 		if gate.SkipReason == syncdl.SyncStartSkipPeerUnavailable {
-			ss.reportUnavailableSyncPeer(peer, needFrom, lowest, peerHead)
+			ss.reportUnavailableSyncPeer(peer, localHead, lowest, peerHead)
 		}
 		return
 	}
@@ -1573,7 +1591,8 @@ func (ss *SyncService) joinAvailablePeers() {
 	if ss.handler == nil {
 		return
 	}
-	needFrom := ss.chain.CurrentBlock().Number() + 1
+	localHead := ss.chain.CurrentBlock().Number()
+	needFrom := localHead + 1
 	ss.mu.Lock()
 	need := syncdl.PeerJoinCapacity(len(ss.peers), maxParallelSyncPeers)
 	exclude := make(map[string]struct{}, len(ss.peers))
@@ -1607,7 +1626,7 @@ func (ss *SyncService) joinAvailablePeers() {
 			if _, skip := exclude[id]; skip {
 				continue
 			}
-			ok, _, peerHead := ss.handler.syncPeerCanServe(peer, needFrom)
+			ok, _, peerHead := ss.handler.syncPeerCanServe(peer, localHead)
 			fallback = append(fallback, syncdl.PeerJoinFallbackCandidate{
 				ID:       id,
 				CanServe: ok && peerHead >= needFrom,
@@ -1647,7 +1666,7 @@ func (ss *SyncService) shouldJoinAvailablePeersLocked(now time.Time, progress sy
 }
 
 func (ss *SyncService) sendSyncBlockChain(peer *p2p.Peer) {
-	ss.sendSyncBlockChainWithSummary(peer, ss.BuildChainSummary())
+	ss.sendSyncBlockChainWithSummary(peer, ss.BuildChainSummaryForPeer(peer))
 }
 
 func (ss *SyncService) sendSyncBlockChainWithSummary(peer *p2p.Peer, summary []types.BlockID) {
@@ -1740,9 +1759,13 @@ func (ss *SyncService) HandleSyncBlockChain(peer *p2p.Peer, payload []byte) erro
 	}
 
 	headNum := ss.chain.CurrentBlock().Number()
+	lowest := ss.chain.LowestBlockNum()
 	firstID := peerSummary[0]
 	if firstID.Num > headNum {
 		return fmt.Errorf("sync chain first block #%d > local head #%d", firstID.Num, headNum)
+	}
+	if firstID.Num > 0 && lowest > 0 && firstID.Num < lowest {
+		return fmt.Errorf("%w: first block #%d below local lowest retained block #%d", ErrSyncBelowLowestBlock, firstID.Num, lowest)
 	}
 	localFirst, ok := ss.chain.BlockIDByNumber(firstID.Num)
 	if !ok || localFirst.Hash != firstID.Hash {
@@ -1771,6 +1794,9 @@ func (ss *SyncService) HandleSyncBlockChain(peer *p2p.Peer, payload []byte) erro
 	}
 	if !foundCommon {
 		return fmt.Errorf("sync chain has no common block on main chain")
+	}
+	if lowest > 0 && commonNum < lowest && headNum >= lowest {
+		return fmt.Errorf("%w: common block #%d below local lowest retained block #%d", ErrSyncBelowLowestBlock, commonNum, lowest)
 	}
 
 	responsePlan := syncdl.PlanChainInventoryResponse(syncdl.ChainInventoryResponseInput{

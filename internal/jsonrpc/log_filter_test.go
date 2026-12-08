@@ -136,3 +136,30 @@ func TestRPCLogFilterDefaultsAndRangeLimit(t *testing.T) {
 		t.Fatal("stored filter beyond range limit must fail when queried")
 	}
 }
+
+func TestConfigurableLogQueryLimits(t *testing.T) {
+	limits := LogQueryLimits{MaxBlockRange: 10_000, MaxSubTopics: 2}
+	const head = uint64(20_000)
+
+	// Widened block range above default 5000 succeeds under custom limit 10000.
+	filter, err := rpcLogFilterWithLimits(logFilterArgs{FromBlock: "10000", ToBlock: "20000"}, head, nil, limits)
+	if err != nil {
+		t.Fatalf("rpcLogFilterWithLimits: %v", err)
+	}
+	if err := validateLogBlockRangeWithLimit(filter, head, limits.MaxBlockRange); err != nil {
+		t.Fatalf("expected 10000-block range to pass under custom limit 10000: %v", err)
+	}
+	if err := validateLogBlockRangeWithLimit(filter, head, 5000); err == nil {
+		t.Fatal("expected 10000-block range to fail under default 5000 limit")
+	}
+
+	// Custom MaxSubTopics=2 accepts 2 alternatives and rejects 3.
+	okRaw := json.RawMessage(`{"topics":[["0x01","0x02"]]}`)
+	if _, err := parseLogFilterJSONWithLimits(okRaw, func() uint64 { return head }, limits); err != nil {
+		t.Fatalf("2 subtopics should pass MaxSubTopics=2: %v", err)
+	}
+	tooManyRaw := json.RawMessage(`{"topics":[["0x01","0x02","0x03"]]}`)
+	if _, err := parseLogFilterJSONWithLimits(tooManyRaw, func() uint64 { return head }, limits); err == nil {
+		t.Fatal("3 subtopics must fail MaxSubTopics=2")
+	}
+}

@@ -313,6 +313,18 @@ var (
 		Usage: "Maximum concurrent gRPC calls per connection (0 uses the default of 100)",
 		Value: grpcapi.DefaultMaxConcurrentStreams,
 	}
+	rpcLogsMaxBlockRangeFlag = &cli.Uint64Flag{
+		Name:    "rpc.logs.max-block-range",
+		Usage:   "Maximum block span accepted by eth_getLogs / eth_getFilterLogs",
+		Value:   jsonrpc.MaxLogBlockRange,
+		EnvVars: []string{"GTRON_RPC_LOGS_MAX_BLOCK_RANGE"},
+	}
+	rpcLogsMaxSubTopicsFlag = &cli.IntFlag{
+		Name:    "rpc.logs.max-subtopics",
+		Usage:   "Maximum OR-topic alternatives per topic position in eth_getLogs / eth_newFilter / eth_subscribe",
+		Value:   jsonrpc.DefaultMaxSubTopics,
+		EnvVars: []string{"GTRON_RPC_LOGS_MAX_SUBTOPICS"},
+	}
 	pprofPortFlag = &cli.IntFlag{
 		Name:  "pprof.port",
 		Usage: "HTTP port for pprof + debug endpoints (0 = disabled)",
@@ -416,7 +428,22 @@ var (
 	}
 	pruneModeFlag = &cli.StringFlag{
 		Name:  "prune.mode",
-		Usage: "Erigon-style retention mode: full | blocks | minimal | snap | archive",
+		Usage: "Erigon 3.5-aligned retention mode: full (262,144 state+blocks) | blocks (262,144 state, all blocks) | minimal (65,536 state+blocks) | snap (cold snapshots) | archive (full cold history)",
+	}
+	prunePostingFlag = &cli.BoolFlag{
+		Name:  "prune.posting",
+		Usage: "Enable bounded background pruning of stale state-change posting and directory rows (default true when history is enabled)",
+		Value: true,
+	}
+	pruneHistoryRangeFlag = &cli.BoolFlag{
+		Name:  "prune.history-range",
+		Usage: "Enable Pebble DeleteRange batching for hot state history pruning (default true when history is enabled)",
+		Value: true,
+	}
+	pruneHistoryRangeQueueFlag = &cli.BoolFlag{
+		Name:  "prune.history-range-queue",
+		Usage: "Allow bounded queued chain-lock acquisition during hot history range pruning",
+		Value: false,
 	}
 	historyEnabledFlag = &cli.BoolFlag{
 		Name:  "history.enabled",
@@ -555,6 +582,11 @@ var (
 		Usage:   "Enable sparse speculative VM publication with canonical-boundary serial verification and serial fallback",
 		EnvVars: []string{"GTRON_EXEC_PARALLEL_VM"},
 	}
+	execShadowSampleFlag = &cli.BoolFlag{
+		Name:    "exec.shadow-sample",
+		Usage:   "Enable 1/64 periodic shadow-oracle sampling on serial blocks (diagnostic only; off by default)",
+		EnvVars: []string{"GTRON_EXEC_SHADOW_SAMPLE"},
+	}
 	vmConstantCallTimeoutFlag = &cli.Int64Flag{
 		Name:  "vm.constant-call-timeout-ms",
 		Usage: "TVM constant-call timeout in milliseconds (zero uses max_cpu_time_of_one_tx)",
@@ -594,6 +626,8 @@ var app = &cli.App{
 		jsonrpcPortFlag,
 		grpcPortFlag,
 		grpcMaxConcurrentStreamsFlag,
+		rpcLogsMaxBlockRangeFlag,
+		rpcLogsMaxSubTopicsFlag,
 		pprofPortFlag,
 		pprofAddrFlag,
 		metricsEnabledFlag,
@@ -648,6 +682,9 @@ var app = &cli.App{
 		logModuleFlag,
 		logVmoduleFlag,
 		pruneModeFlag,
+		prunePostingFlag,
+		pruneHistoryRangeFlag,
+		pruneHistoryRangeQueueFlag,
 		historyEnabledFlag,
 		historyBlockDedupFlag,
 		historyCrossBlockDedupFlag,
@@ -667,6 +704,8 @@ var app = &cli.App{
 		snapshotURLFlag,
 		snapshotResetFlag,
 		snapshotFetchConcurrencyFlag,
+		snapshotFetchModeFlag,
+		snapshotFetchWindowFlag,
 		snapshotTrustedCatalogKeyFlag,
 		snapshotTrustedCatalogKeyFileFlag,
 		snapshotForkConfigHashFlag,
@@ -709,6 +748,7 @@ var app = &cli.App{
 		syncAsyncCommitFlag,
 		execParallelTransfersFlag,
 		execParallelVMFlag,
+		execShadowSampleFlag,
 		vmConstantCallTimeoutFlag,
 		vmSaveInternalTxFlag,
 		vmSaveFeaturedInternalTxFlag,
@@ -849,17 +889,23 @@ func gtron(ctx *cli.Context) error {
 			return fmt.Errorf("--%s requires --%s", name, syncRestartFromFlag.Name)
 		}
 	}
-	postingPrune, err := postingPruneEnabled(os.Getenv("GTRON_POSTING_PRUNE"))
-	if err != nil {
-		return err
+	postingPruneEnv, postingPruneEnvSet := os.LookupEnv("GTRON_POSTING_PRUNE")
+	if postingPruneEnvSet && postingPruneEnv != "" {
+		if _, err := postingPruneEnabled(postingPruneEnv); err != nil {
+			return err
+		}
 	}
-	historyRangePrune, err := historyRangePruneEnabled(os.Getenv("GTRON_HISTORY_RANGE_PRUNE"))
-	if err != nil {
-		return err
+	historyRangePruneEnv, historyRangePruneEnvSet := os.LookupEnv("GTRON_HISTORY_RANGE_PRUNE")
+	if historyRangePruneEnvSet && historyRangePruneEnv != "" {
+		if _, err := historyRangePruneEnabled(historyRangePruneEnv); err != nil {
+			return err
+		}
 	}
-	historyRangeQueue, err := historyRangeQueueEnabled(os.Getenv("GTRON_HISTORY_RANGE_QUEUE"), historyRangePrune)
-	if err != nil {
-		return err
+	historyRangeQueueEnv, historyRangeQueueEnvSet := os.LookupEnv("GTRON_HISTORY_RANGE_QUEUE")
+	if historyRangeQueueEnvSet && historyRangeQueueEnv != "" {
+		if _, err := historyRangeQueueEnabled(historyRangeQueueEnv, true); err != nil {
+			return err
+		}
 	}
 	if err := validateStoredReplayOptions(ctx); err != nil {
 		return err
@@ -870,6 +916,12 @@ func gtron(ctx *cli.Context) error {
 	}
 	if cfg.GRPCMaxConcurrentStreams < 0 || cfg.GRPCMaxConcurrentStreams > math.MaxInt32 {
 		return fmt.Errorf("--%s must be between 0 and %d", grpcMaxConcurrentStreamsFlag.Name, math.MaxInt32)
+	}
+	if ctx.IsSet(rpcLogsMaxBlockRangeFlag.Name) && cfg.RPCMaxLogBlockRange == 0 {
+		return fmt.Errorf("--%s must be >= 1", rpcLogsMaxBlockRangeFlag.Name)
+	}
+	if ctx.IsSet(rpcLogsMaxSubTopicsFlag.Name) && cfg.RPCMaxLogSubTopics <= 0 {
+		return fmt.Errorf("--%s must be >= 1", rpcLogsMaxSubTopicsFlag.Name)
 	}
 	if err := validateMetricsConfig(cfg); err != nil {
 		return err
@@ -1054,7 +1106,7 @@ func gtron(ctx *cli.Context) error {
 		closeStores()
 		return fmt.Errorf("open state snapshots: %w", err)
 	}
-	stateSnapshotManager.EnableImmutableReadCache(statesnapshots.DefaultImmutableReadCacheConfig())
+	stateSnapshotManager.EnableImmutableReadCache(statesnapshots.DefaultImmutableReadCacheConfigForRuntime())
 	ancientReader = rawdb.NewFallbackAncientReader(ancientReader, stateSnapshotManager)
 
 	// Setup genesis (idempotent)
@@ -1073,13 +1125,29 @@ func gtron(ctx *cli.Context) error {
 		closeStores()
 		return err
 	}
-	if postingPrune && (!shouldEnableDomainStatePruner(chainConfig) || chainConfig.EffectiveHistoryMode() != params.HistoryModeSnap || !chainConfig.HistoryEnabled) {
+	domainPrunerActive := shouldEnableDomainStatePruner(chainConfig)
+	postingPrune, postingPruneExplicit, err := resolvePostingPruneOption(ctx, postingPruneEnv, postingPruneEnvSet, domainPrunerActive)
+	if err != nil {
 		closeStores()
-		return errors.New("GTRON_POSTING_PRUNE requires snap mode with history enabled")
+		return err
 	}
-	if historyRangePrune && (!shouldEnableDomainStatePruner(chainConfig) || chainConfig.EffectiveHistoryMode() != params.HistoryModeSnap || !chainConfig.HistoryEnabled) {
+	historyRangePrune, historyRangePruneExplicit, err := resolveHistoryRangePruneOption(ctx, historyRangePruneEnv, historyRangePruneEnvSet, domainPrunerActive)
+	if err != nil {
 		closeStores()
-		return errors.New("GTRON_HISTORY_RANGE_PRUNE requires snap mode with history enabled")
+		return err
+	}
+	historyRangeQueue, _, err := resolveHistoryRangeQueueOption(ctx, historyRangeQueueEnv, historyRangeQueueEnvSet, historyRangePrune)
+	if err != nil {
+		closeStores()
+		return err
+	}
+	if postingPrune && postingPruneExplicit && !domainPrunerActive {
+		closeStores()
+		return errors.New("--prune.posting / GTRON_POSTING_PRUNE requires history enabled")
+	}
+	if historyRangePrune && historyRangePruneExplicit && !domainPrunerActive {
+		closeStores()
+		return errors.New("--prune.history-range / GTRON_HISTORY_RANGE_PRUNE requires history enabled")
 	}
 	if err := ensureHistoryPruneModeLocked(db, chainConfig.EffectiveHistoryMode()); err != nil {
 		closeStores()
@@ -1091,13 +1159,11 @@ func gtron(ctx *cli.Context) error {
 	// sidecar. Other modes retain self-contained receipts because they do not
 	// guarantee that lifecycle.
 	freezerCfg.ExternalizeV2ReceiptLogs = chainConfig.EffectiveHistoryMode() == params.HistoryModeSnap && chainConfig.HistoryEnabled
+	freezerCfg.BlockExpiryWindow = blockExpiryWindow(chainConfig)
 	if ancientStore != nil {
 		if err := validateAncientV2PruneMode(chainConfig, ancientStore.V2Coverage()); err != nil {
 			closeStores()
 			return err
-		}
-		if chainConfig.EffectiveHistoryMode() == params.HistoryModeMinimal {
-			freezerCfg.V2Enabled = false
 		}
 	}
 	snapshotCatalogSigningKey, snapshotCatalogSigningEnabled, err := runtimeSnapshotCatalogSigningKey(ctx)
@@ -1158,6 +1224,9 @@ func gtron(ctx *cli.Context) error {
 		nodeLog.Warn("Cancel-all-unfreeze details need internal+featured txs")
 	}
 	parallelTransferEnabled := false
+	if ctx.Bool(execShadowSampleFlag.Name) {
+		bc.SetShadowSampleExecution(true)
+	}
 	if ctx.Bool(execParallelTransfersFlag.Name) {
 		parallelTransferEnabled = bc.SetParallelTransferExecution(true)
 		if !parallelTransferEnabled {
@@ -1254,8 +1323,14 @@ func gtron(ctx *cli.Context) error {
 		})
 	}
 	bc.SetFlushSolidifiedOnClose(true)
+	backend.SetMaxLogBlockRange(cfg.RPCMaxLogBlockRange)
 	apiServer := tronapi.NewServer(backend, cfg.HTTPPort)
-	jrpcServer := jsonrpc.NewServer(backend, cfg.JSONRPCPort)
+	jrpcServer := jsonrpc.NewServerWithOptions(backend, cfg.JSONRPCPort, jsonrpc.ServerOptions{
+		LogQueryLimits: jsonrpc.LogQueryLimits{
+			MaxBlockRange: cfg.RPCMaxLogBlockRange,
+			MaxSubTopics:  cfg.RPCMaxLogSubTopics,
+		},
+	})
 	grpcServer := grpcapi.NewServerWithMaxConcurrentStreams(backend, fmt.Sprintf(":%d", cfg.GRPCPort), uint32(cfg.GRPCMaxConcurrentStreams))
 
 	// Create P2P layer
@@ -1543,6 +1618,13 @@ func gtron(ctx *cli.Context) error {
 			SolidifiedBlock: func() int64 {
 				return bc.DynProps().LatestSolidifiedBlockNum()
 			},
+			LowestBlock: bc.LowestBlockNum,
+			MuHashHeadBlock: func() uint64 {
+				if head, ok, err := rawdb.ReadStateCommitmentHead(bc.DB()); err == nil && ok {
+					return head.BlockNum
+				}
+				return 0
+			},
 			ConnectedPeers:      p2pServer.PeerCount,
 			HandshakedPeers:     handler.HandshakedPeerCount,
 			PendingTransactions: pool.Count,
@@ -1610,6 +1692,7 @@ func gtron(ctx *cli.Context) error {
 			pressureProbe, pressureLimits = probe.read, limits
 		}
 		buildDerivedSnapshots := historyMode == params.HistoryModeSnap
+		buildEventLogSnapshots := shouldBuildEventLogSnapshots(chainConfig)
 		historyDataset := statesnapshots.SegmentDatasetStateDomainChange
 		var syncEventLogTargetBlock func() (uint64, bool, bool)
 		if buildDerivedSnapshots && freezerCfg.Enabled && freezerCfg.V2Enabled && freezerCfg.DirectV2 &&
@@ -1686,8 +1769,8 @@ func gtron(ctx *cli.Context) error {
 				MaxCompactionPasses:         1,
 				BuildSectionBlooms:          buildDerivedSnapshots,
 				BuildBalanceTraces:          buildDerivedSnapshots,
-				BuildEventLogs:              buildDerivedSnapshots,
-				CompactEventLogs:            buildDerivedSnapshots && ctx.Bool(snapshotCompactEventLogsFlag.Name),
+				BuildEventLogs:              buildEventLogSnapshots,
+				CompactEventLogs:            buildEventLogSnapshots && ctx.Bool(snapshotCompactEventLogsFlag.Name),
 				EventLogVersion:             eventLogVersion,
 				ColdChainVerificationCache:  chainFreezerVerificationCache,
 				CatalogSigningKey:           snapshotCatalogSigningKey,
@@ -1706,7 +1789,7 @@ func gtron(ctx *cli.Context) error {
 				SyncBuildReady: func() bool {
 					return syncHistoryBuildAdmission.Ready(syncService.Status(), time.Now())
 				},
-				DeferDerivedSidecarsWhileSyncing: buildDerivedSnapshots,
+				DeferDerivedSidecarsWhileSyncing: buildDerivedSnapshots || buildEventLogSnapshots,
 				BuildEventLogsWhileSyncing:       buildDerivedSnapshots && freezerCfg.ExternalizeV2ReceiptLogs,
 				EventLogIndependentFrontier:      syncEventLogTargetBlock != nil,
 				SyncEventLogCatchupBlocks:        freezerCfg.V2SegmentBlocks,
@@ -1835,7 +1918,7 @@ func gtron(ctx *cli.Context) error {
 			closeStores()
 			return fmt.Errorf("history backlog admission requires the cold state snapshot lifecycle")
 		}
-		nodeLog.Info("State pruning disabled", "mode", chainConfig.EffectiveHistoryMode())
+		nodeLog.Warn("State history capture disabled via --history.enabled=false; /walletsolidity/* and historical state queries below head will fail", "mode", chainConfig.EffectiveHistoryMode())
 	}
 	if !chainLookupPruneLifecycleWired && shouldEnableChainLookupPruner(chainConfig) {
 		stack.RegisterLifecycle(statesnapshots.NewChainLookupPruneLifecycle(rawdb.NewChainDB(db, ancientReader), statesnapshots.ChainLookupPruneLifecycleConfig{
@@ -1912,7 +1995,8 @@ func gtron(ctx *cli.Context) error {
 				"interval", log.Duration(freezerCfg.Interval),
 				"v2", freezerCfg.V2Enabled,
 				"externalLogs", freezerCfg.ExternalizeV2ReceiptLogs,
-				"txIndex", freezerCfg.TransactionIndexEnabled)
+				"txIndex", freezerCfg.TransactionIndexEnabled,
+				"blockExpiryWindow", freezerCfg.BlockExpiryWindow)
 		}
 	} else if ancientStore != nil {
 		nodeLog.Info("Chain freezer disabled (read-only)", "ancient", ancientPath)

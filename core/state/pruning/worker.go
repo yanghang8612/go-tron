@@ -315,8 +315,8 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 		var historyDeletes rawdb.StateDomainChangeDeleteStats
 		historyStore, flushHistory := newPruneBatchStoreWithRanges(w.DB, maxPruneBatchValueSize, w.HistoryRangePrune)
 		if w.HistoryRangePrune {
-			if w.Policy.Mode != ModeSnap || w.SnapshotDir == "" {
-				return Stats{}, errors.New("pruning: history range pruning requires snap mode with cold snapshots")
+			if (w.Policy.Mode == ModeSnap || w.Policy.Mode == ModeArchive) && w.SnapshotDir == "" {
+				return Stats{}, errors.New("pruning: history range pruning in cold modes requires cold snapshots")
 			}
 			if w.HistoryRangeGuard == nil {
 				return Stats{}, errors.New("pruning: history range pruning requires a writer guard")
@@ -374,23 +374,35 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 		if err != nil {
 			return Stats{}, err
 		}
-		if hotStats.DeletedHistoryBlocks == 0 && w.Policy.Mode == ModeSnap && w.SnapshotDir != "" && coverage.manifest != nil && coverage.manifest.Progress != nil {
-			prunedBlock := coverage.manifest.Progress.HotPruneBlockNum
-			prunedTx := coverage.manifest.Progress.HotPruneTxNum
-			if prunedBlock > 0 && prunedTx > 0 && !w.Policy.RetainHotHistory(prunedBlock, headNum) &&
-				coverage.manifest.VisibleTxStart > 0 && coverage.manifest.VisibleTxStart <= prunedTx {
-				stage, stagePresent, stageErr := newRawDBStageProgressStore(w.DB).Read(rawdb.StageSnapshotHotPrune)
-				if stageErr != nil {
-					return Stats{}, fmt.Errorf("pruning: read snapshot/hot-prune stage progress: %w", stageErr)
-				}
-				if stagePresent && stage.BlockNum >= prunedTx && coverage.coversMetadata(coverage.manifest.VisibleTxStart, prunedTx) {
-					covered, covErr := coverage.covers(prunedTx, prunedTx)
-					if covErr != nil {
-						return Stats{}, covErr
+		if hotStats.DeletedHistoryBlocks == 0 {
+			switch w.Policy.Mode {
+			case ModeSnap, ModeArchive:
+				if w.SnapshotDir != "" && coverage.manifest != nil && coverage.manifest.Progress != nil {
+					prunedBlock := coverage.manifest.Progress.HotPruneBlockNum
+					prunedTx := coverage.manifest.Progress.HotPruneTxNum
+					if prunedBlock > 0 && prunedTx > 0 && !w.Policy.RetainHotHistory(prunedBlock, headNum) &&
+						coverage.manifest.VisibleTxStart > 0 && coverage.manifest.VisibleTxStart <= prunedTx {
+						stage, stagePresent, stageErr := newRawDBStageProgressStore(w.DB).Read(rawdb.StageSnapshotHotPrune)
+						if stageErr != nil {
+							return Stats{}, fmt.Errorf("pruning: read snapshot/hot-prune stage progress: %w", stageErr)
+						}
+						if stagePresent && stage.BlockNum >= prunedTx && coverage.coversMetadata(coverage.manifest.VisibleTxStart, prunedTx) {
+							covered, covErr := coverage.covers(prunedTx, prunedTx)
+							if covErr != nil {
+								return Stats{}, covErr
+							}
+							if covered {
+								stats.VerifiedHotPrunedThrough = prunedBlock
+								stats.VerifiedHotPrunedThroughTx = prunedTx
+							}
+						}
 					}
-					if covered {
-						stats.VerifiedHotPrunedThrough = prunedBlock
-						stats.VerifiedHotPrunedThroughTx = prunedTx
+				}
+			case ModeFull, ModeBlocks, ModeMinimal:
+				if w.Policy.HistoryWindow > 0 && headNum >= w.Policy.HistoryWindow {
+					cutoff := headNum - w.Policy.HistoryWindow
+					if cutoff > 0 {
+						stats.VerifiedHotPrunedThrough = cutoff
 					}
 				}
 			}

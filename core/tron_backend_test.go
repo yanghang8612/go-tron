@@ -2339,6 +2339,85 @@ func TestTronBackend_GetLogsUsesColdEventLogSegment(t *testing.T) {
 	}
 }
 
+func TestTronBackendGetLogsHybridColdPrefixAndHotTail(t *testing.T) {
+	bc, cleanup := newTestBlockchain(t)
+	defer cleanup()
+
+	logAddress := bytes20(0x42)
+	topic := tcommon.Hash{0x43}
+	var lastBlock *types.Block
+	for n := uint64(1); n <= 4; n++ {
+		blk, info := testBackendLogBlock(n, &corepb.TransactionInfo_Log{
+			Address: logAddress,
+			Topics:  [][]byte{topic[:]},
+			Data:    []byte{byte(n)},
+		})
+		if err := rawdb.WriteBlock(bc.db, blk); err != nil {
+			t.Fatalf("WriteBlock %d: %v", n, err)
+		}
+		if err := rawdb.WriteTransactionInfosByBlock(bc.db, n, []*corepb.TransactionInfo{info}); err != nil {
+			t.Fatalf("WriteTransactionInfosByBlock %d: %v", n, err)
+		}
+		lastBlock = blk
+	}
+	bc.currentBlock.Store(lastBlock)
+
+	// Build cold event-log snapshots ONLY for blocks 1..2; blocks 3..4 remain hot.
+	dir := t.TempDir()
+	if _, err := statesnapshots.NewAggregator(dir).BuildEventLogs(bc.ChainDB(), 1, 2); err != nil {
+		t.Fatalf("BuildEventLogs 1..2: %v", err)
+	}
+	mgr, err := statesnapshots.OpenManager(dir)
+	if err != nil {
+		t.Fatalf("OpenManager: %v", err)
+	}
+	bc.ChainDB().SetEventLogReader(mgr)
+
+	// Delete hot receipts for blocks 1..2 so a pure hot fallback would miss them!
+	for n := uint64(1); n <= 2; n++ {
+		if err := rawdb.DeleteTransactionInfosByBlock(bc.db, n); err != nil {
+			t.Fatalf("DeleteTransactionInfosByBlock %d: %v", n, err)
+		}
+	}
+
+	backend := &TronBackend{chain: bc}
+	for _, from := range []uint64{1, 0} {
+		to := uint64(4)
+		logs, err := backend.GetLogs(jsonrpc.LogFilter{
+			FromBlock: &from,
+			ToBlock:   &to,
+			Addresses: []tcommon.Address{tcommon.BytesToAddress(logAddress)},
+			Topics:    [][]tcommon.Hash{{topic}},
+		})
+		if err != nil {
+			t.Fatalf("hybrid GetLogs [%d,%d]: %v", from, to, err)
+		}
+		if len(logs) != 4 {
+			t.Fatalf("hybrid GetLogs [%d,%d] returned %d logs, want 4", from, to, len(logs))
+		}
+		for i, wantBlock := range []string{"0x1", "0x2", "0x3", "0x4"} {
+			if logs[i].BlockNumber != wantBlock {
+				t.Fatalf("from=%d log[%d].BlockNumber = %s, want %s", from, i, logs[i].BlockNumber, wantBlock)
+			}
+			wantData := fmt.Sprintf("0x%02x", i+1)
+			if logs[i].Data != wantData {
+				t.Fatalf("from=%d log[%d].Data = %s, want %s", from, i, logs[i].Data, wantData)
+			}
+		}
+	}
+
+	// Custom max log block range enforcement.
+	backend.SetMaxLogBlockRange(2)
+	from, to := uint64(1), uint64(4)
+	if _, err := backend.GetLogs(jsonrpc.LogFilter{FromBlock: &from, ToBlock: &to}); err == nil {
+		t.Fatal("expected GetLogs to reject span 3 when maxLogBlockRange=2")
+	}
+	backend.SetMaxLogBlockRange(10)
+	if logs, err := backend.GetLogs(jsonrpc.LogFilter{FromBlock: &from, ToBlock: &to}); err != nil || len(logs) != 4 {
+		t.Fatalf("GetLogs with maxLogBlockRange=10: len=%d err=%v", len(logs), err)
+	}
+}
+
 func TestJSONRPCReceiptHydratesExternalizedLogsFromEventLogV4(t *testing.T) {
 	bc, cleanup := newTestBlockchain(t)
 	defer cleanup()

@@ -250,3 +250,23 @@ func TestDebugAPI_PropagatesRequestContext(t *testing.T) {
 		t.Fatalf("TraceBlockByHash canceled err = %v, want context.Canceled", err)
 	}
 }
+
+func TestDebugAPI_TraceCallSupportsInputAndFinalizedTag(t *testing.T) {
+	be := &stubBackend{
+		blockNumber:        100,
+		solidifiedBlockNum: 88,
+		traceResult:        map[string]string{"ok": "1"},
+	}
+	ts := debugServer(t, be)
+	body := `{"jsonrpc":"2.0","id":1,"method":"debug_traceCall","params":[{"to":"0x1111111111111111111111111111111111111111","input":"0xa9059cbb"},"finalized",{"tracer":"4byteTracer"}]}`
+	_, errObj := postRPC(t, ts.URL, body)
+	if errObj != nil {
+		t.Fatalf("debug_traceCall failed: %+v", errObj)
+	}
+	if !bytes.Equal(be.gotTraceData, []byte{0xa9, 0x05, 0x9c, 0xbb}) {
+		t.Fatalf("debug_traceCall data = %x, want a9059cbb", be.gotTraceData)
+	}
+	if be.gotTraceBlock == nil || *be.gotTraceBlock != 88 {
+		t.Fatalf("debug_traceCall finalized block = %v, want 88", be.gotTraceBlock)
+	}
+}

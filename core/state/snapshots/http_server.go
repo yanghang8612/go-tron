@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -11,7 +12,59 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ethereum/go-ethereum/metrics"
 )
+
+var (
+	snapshotHTTPRequestsTotal       = metrics.GetOrRegisterCounter("snapshot/http/requests/total", nil)
+	snapshotHTTPRequestsOK          = metrics.GetOrRegisterCounter("snapshot/http/requests/ok", nil)
+	snapshotHTTPRequestsPartial     = metrics.GetOrRegisterCounter("snapshot/http/requests/partial", nil)
+	snapshotHTTPRequestsNotModified = metrics.GetOrRegisterCounter("snapshot/http/requests/not_modified", nil)
+	snapshotHTTPRequestsNotFound    = metrics.GetOrRegisterCounter("snapshot/http/requests/not_found", nil)
+	snapshotHTTPRequestsErrors      = metrics.GetOrRegisterCounter("snapshot/http/requests/errors", nil)
+	snapshotHTTPBytesSent           = metrics.GetOrRegisterCounter("snapshot/http/bytes_sent", nil)
+)
+
+type snapshotHTTPResponseRecorder struct {
+	http.ResponseWriter
+	status int
+	bytes  int64
+}
+
+func (rw *snapshotHTTPResponseRecorder) WriteHeader(code int) {
+	if rw.status == 0 {
+		rw.status = code
+	}
+	rw.ResponseWriter.WriteHeader(code)
+}
+
+func (rw *snapshotHTTPResponseRecorder) Write(p []byte) (int, error) {
+	if rw.status == 0 {
+		rw.status = http.StatusOK
+	}
+	n, err := rw.ResponseWriter.Write(p)
+	rw.bytes += int64(n)
+	return n, err
+}
+
+func (rw *snapshotHTTPResponseRecorder) ReadFrom(r io.Reader) (int64, error) {
+	if rw.status == 0 {
+		rw.status = http.StatusOK
+	}
+	if rf, ok := rw.ResponseWriter.(io.ReaderFrom); ok {
+		n, err := rf.ReadFrom(r)
+		rw.bytes += n
+		return n, err
+	}
+	n, err := io.Copy(rw.ResponseWriter, r)
+	rw.bytes += n
+	return n, err
+}
+
+func (rw *snapshotHTTPResponseRecorder) Unwrap() http.ResponseWriter {
+	return rw.ResponseWriter
+}
 
 type HTTPServerConfig struct {
 	Addr string
@@ -91,6 +144,30 @@ func (s *HTTPServer) Stop() error {
 }
 
 func (s *HTTPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rec := &snapshotHTTPResponseRecorder{ResponseWriter: w}
+	defer func() {
+		status := rec.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		snapshotHTTPRequestsTotal.Inc(1)
+		if rec.bytes > 0 {
+			snapshotHTTPBytesSent.Inc(rec.bytes)
+		}
+		switch {
+		case status == http.StatusOK:
+			snapshotHTTPRequestsOK.Inc(1)
+		case status == http.StatusPartialContent:
+			snapshotHTTPRequestsPartial.Inc(1)
+		case status == http.StatusNotModified:
+			snapshotHTTPRequestsNotModified.Inc(1)
+		case status == http.StatusNotFound:
+			snapshotHTTPRequestsNotFound.Inc(1)
+		case status >= 400:
+			snapshotHTTPRequestsErrors.Inc(1)
+		}
+	}()
+	w = rec
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

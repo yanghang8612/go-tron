@@ -25,10 +25,22 @@ type Server struct {
 	listener   net.Listener
 }
 
-// NewServer creates a JSON-RPC server on the given port.
+// ServerOptions configures optional JSON-RPC server behavior.
+type ServerOptions struct {
+	LogQueryLimits LogQueryLimits
+}
+
+// NewServer creates a JSON-RPC server on the given port with default options.
 func NewServer(backend Backend, port int) *Server {
-	sm := newSubscriptionManager()
-	fm := NewFilterManager(backend)
+	return NewServerWithOptions(backend, port, ServerOptions{})
+}
+
+// NewServerWithOptions creates a JSON-RPC server on the given port with
+// operator-configured options such as log query limits.
+func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server {
+	limits := opts.LogQueryLimits.normalized()
+	sm := newSubscriptionManagerWithLimits(limits)
+	fm := NewFilterManagerWithLimits(backend, limits)
 	fm.subMgr = sm
 	fm.Start()
 
@@ -39,7 +51,7 @@ func NewServer(backend Backend, port int) *Server {
 	}{
 		{"web3", new(Web3API)},
 		{"net", NewNetAPI(backend)},
-		{"eth", NewEthAPI(backend, fm)},
+		{"eth", NewEthAPIWithLimits(backend, fm, limits)},
 		{"debug", NewDebugAPI(backend)},
 		{"gtron", NewGtronAPI(backend)},
 	} {

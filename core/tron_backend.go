@@ -22,6 +22,7 @@ import (
 	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core/blockbuffer"
 	"github.com/tronprotocol/go-tron/core/forks"
+	"github.com/tronprotocol/go-tron/core/pointread"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
@@ -57,6 +58,7 @@ type TronBackend struct {
 	syncInfoFunc        func() tronapi.SyncInfo
 	stateColdHistory    state.StateDomainChangeColdHistory
 	constantCallTimeout time.Duration
+	maxLogBlockRange    uint64
 
 	subsMu      sync.Mutex
 	blockSubs   []chan<- *types.Block
@@ -244,6 +246,9 @@ func (b *TronBackend) GetBlockByNumber(number uint64) (*types.Block, error) {
 	if current := b.chain.CurrentBlock(); current != nil && number > current.Number() {
 		return nil, fmt.Errorf("block %d not found", number)
 	}
+	if err := b.checkBlockNumberNotExpired(number); err != nil {
+		return nil, err
+	}
 	block, ok, err := rawdb.ReadBlockStrict(b.chain.chaindb, number)
 	if err != nil {
 		return nil, err
@@ -396,7 +401,10 @@ func (b *TronBackend) TriggerConstantContractAt(owner, contractAddr tcommon.Addr
 
 func (b *TronBackend) TriggerConstantContractAtContext(ctx context.Context, owner, contractAddr tcommon.Address, data []byte, energyLimit int64, blockNum uint64) (*tronapi.TriggerResult, error) {
 	block, err := b.GetBlockByNumber(blockNum)
-	if err != nil || block == nil {
+	if err != nil {
+		return nil, err
+	}
+	if block == nil {
 		return nil, fmt.Errorf("block %d not found", blockNum)
 	}
 	session, err := b.archiveStateAt(blockNum, ctx)
@@ -896,6 +904,9 @@ func (b *TronBackend) GetTransactionInfoByBlockNum(blockNum uint64) ([]*corepb.T
 	if head := b.chain.CurrentBlock(); head != nil && blockNum > head.Number() {
 		return nil, nil
 	}
+	if err := b.checkBlockNumberNotExpired(blockNum); err != nil {
+		return nil, err
+	}
 	block, hasBlock, err := rawdb.ReadBlockStrict(b.chain.chaindb, blockNum)
 	if err != nil {
 		return nil, err
@@ -922,6 +933,9 @@ func (b *TronBackend) GetBlockByHash(hash tcommon.Hash) (*types.Block, error) {
 		return nil, err
 	}
 	if ok {
+		if err := b.checkBlockNumberNotExpired(num); err != nil {
+			return nil, err
+		}
 		if head := b.chain.CurrentBlock(); head != nil && num > head.Number() {
 			return nil, fmt.Errorf("block not found")
 		}
@@ -958,6 +972,9 @@ func (b *TronBackend) GetBlocksByRange(start, end uint64) ([]*types.Block, error
 	}
 	if end-start > 100 {
 		end = start + 100
+	}
+	if err := b.checkBlockRangeNotExpired(start, end-1); err != nil {
+		return nil, err
 	}
 	var blocks []*types.Block
 	for i := start; i < end; i++ {
@@ -3367,6 +3384,147 @@ func (b *TronBackend) FreezerStatus() (*jsonrpc.FreezerStatus, error) {
 	return status, nil
 }
 
+func (b *TronBackend) StorageAlerts() (*jsonrpc.StorageAlerts, error) {
+	report := &jsonrpc.StorageAlerts{
+		Status:        "ok",
+		FreezerStatus: "ok",
+		StageStatus:   "ok",
+		MuHashStatus:  "ok",
+	}
+	if b == nil || b.chain == nil {
+		report.StagePipeline.Complete = true
+		return report, nil
+	}
+	if head := b.chain.CurrentBlock(); head != nil {
+		report.HeadBlock = head.Number()
+	}
+	report.SolidifiedBlock = b.SolidifiedBlockNum()
+	report.LowestBlock = b.chain.LowestBlockNum()
+	if cfg := b.chain.Config(); cfg != nil {
+		report.PruneMode = cfg.EffectiveHistoryMode()
+	}
+	if persisted, ok, err := rawdb.ReadHistoryPruneMode(b.chain.DB()); err != nil {
+		return nil, fmt.Errorf("read persisted prune mode: %w", err)
+	} else if ok {
+		report.PruneModePersisted = true
+		if report.PruneMode == "" {
+			report.PruneMode = persisted
+		} else if persisted != report.PruneMode {
+			report.Status = "critical"
+			report.Issues = append(report.Issues, jsonrpc.StorageAlertIssue{
+				Component: "mode",
+				Severity:  "critical",
+				Kind:      "prune-mode-mismatch",
+				Detail:    fmt.Sprintf("persisted prune mode %q does not match runtime mode %q", persisted, report.PruneMode),
+			})
+		}
+	}
+
+	freezerStatus, err := b.FreezerStatus()
+	if err != nil {
+		return nil, err
+	}
+	if freezerStatus != nil && freezerStatus.Available && freezerStatus.Physical != nil {
+		for _, table := range freezerStatus.Physical.Tables {
+			if table.HiddenTail > table.PhysicalTail {
+				report.FreezerIssues++
+				if report.FreezerStatus == "ok" {
+					report.FreezerStatus = "warning"
+				}
+				report.Issues = append(report.Issues, jsonrpc.StorageAlertIssue{
+					Component: "freezer",
+					Severity:  "warning",
+					Kind:      "hidden-tail-bytes",
+					Detail:    fmt.Sprintf("table %s has hidden tail %d > physical tail %d (%d bytes)", table.Name, table.HiddenTail, table.PhysicalTail, table.HiddenSize),
+				})
+			}
+		}
+	}
+
+	stageStatus, err := b.StageStatus()
+	if err != nil {
+		return nil, err
+	}
+	if stageStatus != nil {
+		report.StageStatus = stageStatus.Status
+		report.StageIssues = len(stageStatus.IssueDetails)
+		report.StagePipeline = stageStatus.Pipeline
+		for _, issue := range stageStatus.IssueDetails {
+			report.Issues = append(report.Issues, jsonrpc.StorageAlertIssue{
+				Component: "stage",
+				Severity:  "critical",
+				Kind:      issue.Kind,
+				Detail:    issue.Detail,
+			})
+		}
+	}
+
+	var muhashReader ethdb.KeyValueReader = b.chain.DB()
+	if snapFactory, ok := b.chain.DB().(pointread.KeyValueSnapshotter); ok {
+		if snap, snapErr := snapFactory.NewKeyValueSnapshot(); snapErr == nil {
+			defer snap.Close()
+			muhashReader = snap
+		}
+	}
+	if head, present, err := rawdb.ReadStateCommitmentHead(muhashReader); err != nil {
+		report.MuHashStatus = "critical"
+		report.Issues = append(report.Issues, jsonrpc.StorageAlertIssue{
+			Component: "muhash",
+			Severity:  "critical",
+			Kind:      "muhash-head-read-error",
+			Detail:    err.Error(),
+		})
+	} else if !present {
+		if report.HeadBlock > 0 {
+			report.MuHashStatus = "warning"
+			report.Issues = append(report.Issues, jsonrpc.StorageAlertIssue{
+				Component: "muhash",
+				Severity:  "warning",
+				Kind:      "muhash-head-absent",
+				Detail:    fmt.Sprintf("MuHash3072 HEAD missing at chain head %d", report.HeadBlock),
+			})
+		}
+	} else {
+		report.MuHashHeadBlock = head.BlockNum
+		report.MuHashRoot = "0x" + head.Root.Hex()
+		latestRoot, hasLatest, rootErr := rawdb.ReadLatestDomainCommitmentRoot(muhashReader)
+		if rootErr != nil {
+			report.MuHashStatus = "critical"
+			report.Issues = append(report.Issues, jsonrpc.StorageAlertIssue{
+				Component: "muhash",
+				Severity:  "critical",
+				Kind:      "muhash-root-read-error",
+				Detail:    rootErr.Error(),
+			})
+		} else if !hasLatest || latestRoot != head.Root {
+			report.MuHashStatus = "critical"
+			report.Issues = append(report.Issues, jsonrpc.StorageAlertIssue{
+				Component: "muhash",
+				Severity:  "critical",
+				Kind:      "muhash-head-root-mismatch",
+				Detail:    fmt.Sprintf("MuHash3072 HEAD root %x does not match latest commitment root %x (present=%t)", head.Root, latestRoot, hasLatest),
+			})
+		} else if report.SolidifiedBlock > head.BlockNum+64 {
+			report.MuHashStatus = "warning"
+			report.Issues = append(report.Issues, jsonrpc.StorageAlertIssue{
+				Component: "muhash",
+				Severity:  "warning",
+				Kind:      "muhash-head-lag",
+				Detail:    fmt.Sprintf("durable MuHash3072 HEAD block %d lags solidified block %d", head.BlockNum, report.SolidifiedBlock),
+			})
+		}
+	}
+
+	if report.Status != "critical" {
+		if report.FreezerStatus == "critical" || report.StageStatus == "critical" || report.MuHashStatus == "critical" {
+			report.Status = "critical"
+		} else if report.FreezerStatus == "warning" || report.StageStatus == "warning" || report.MuHashStatus == "warning" {
+			report.Status = "warning"
+		}
+	}
+	return report, nil
+}
+
 func (b *TronBackend) StageStatus() (*jsonrpc.StageStatus, error) {
 	status := &jsonrpc.StageStatus{Status: "ok"}
 	if b == nil || b.chain == nil {
@@ -3452,6 +3610,11 @@ func (b *TronBackend) stageStatusVerification(stage rawdb.StageID, progress rawd
 		return "error", "", details
 	}
 	if canonical == (tcommon.Hash{}) {
+		if stageAllowsExpiredBeforeBlockTail(stage) && b != nil && b.chain != nil {
+			if expiryTail := b.chain.LowestBlockNum(); expiryTail > 0 && progress.BlockNum > 0 && progress.BlockNum < expiryTail {
+				return "canonical", "", []string{fmt.Sprintf("expiredBefore=%d", expiryTail)}
+			}
+		}
 		return "missing-canonical", "", details
 	}
 	if canonical != progress.BlockHash {
@@ -3580,6 +3743,7 @@ func stageRequiresCanonicalVerification(stage rawdb.StageID) bool {
 		rawdb.StageSyncCommitment,
 		rawdb.StageSyncFinish,
 		rawdb.StageChainFreezer,
+		rawdb.StageChainBlockExpiry,
 		rawdb.StageSnapshotBuild,
 		rawdb.StageSnapshotLatestBuild,
 		rawdb.StageSnapshotEventLogBuild,
@@ -3587,6 +3751,21 @@ func stageRequiresCanonicalVerification(stage rawdb.StageID) bool {
 		rawdb.StageSnapshotSectionBloomPrune,
 		rawdb.StageSnapshotBalanceTracePrune,
 		rawdb.StageSnapshotChainFreezerTailPrune:
+		return true
+	default:
+		return false
+	}
+}
+
+func stageAllowsExpiredBeforeBlockTail(stage rawdb.StageID) bool {
+	switch stage {
+	case rawdb.StageChainFreezer,
+		rawdb.StageChainFreezerStateRootPrune,
+		rawdb.StageChainFreezerBlockHashPrune,
+		rawdb.StageSyncImport,
+		rawdb.StageSyncExecution,
+		rawdb.StageSyncCommitment,
+		rawdb.StageSyncFinish:
 		return true
 	default:
 		return false
@@ -3616,7 +3795,7 @@ func stageStatusGroup(stage rawdb.StageID) string {
 		return "snapshot"
 	case rawdb.StageSnapshotHotPrune, rawdb.StageSnapshotPrune, rawdb.StageSnapshotChainLookupPrune, rawdb.StageSnapshotSectionBloomPrune, rawdb.StageSnapshotBalanceTracePrune, rawdb.StageSnapshotChainFreezerTailPrune:
 		return "prune"
-	case rawdb.StageChainFreezer:
+	case rawdb.StageChainFreezer, rawdb.StageChainBlockExpiry:
 		return "freezer"
 	default:
 		return "unknown"
@@ -3857,6 +4036,84 @@ func blockBalanceIdentifier(block *types.Block) *contractpb.BlockBalanceTrace_Bl
 // < head) the backend surfaces this clear error. Queries AT head are still
 // served from live state and never hit this path.
 var ErrArchiveHistoryDisabled = fmt.Errorf("archive history not available: node not running with --history.enabled")
+
+// ErrPrunedHistoryCode is the EIP-4444 JSON-RPC error code returned when a
+// client queries expired block history or pruned state history.
+const ErrPrunedHistoryCode = 4444
+
+// ErrBlockHistoryPruned is returned when a query requests canonical blocks,
+// receipts, or logs older than the node's LowestBlockNum after block expiry.
+var ErrBlockHistoryPruned = errors.New("pruned history unavailable")
+
+// BlockHistoryPrunedError carries EIP-4444 block-expiry metadata and implements
+// ErrorCode() int (4444) for JSON-RPC as well as PrunedHistory() bool for
+// TRON HTTP and gRPC adapters.
+type BlockHistoryPrunedError struct {
+	Requested      uint64
+	RangeEnd       uint64
+	LowestBlockNum uint64
+}
+
+func (e *BlockHistoryPrunedError) Error() string {
+	if e.RangeEnd > e.Requested {
+		return fmt.Sprintf("%s: requested block range [%d,%d] overlaps expired blocks below lowest_available=%d",
+			ErrBlockHistoryPruned, e.Requested, e.RangeEnd, e.LowestBlockNum)
+	}
+	return fmt.Sprintf("%s: requested=%d lowest_available=%d",
+		ErrBlockHistoryPruned, e.Requested, e.LowestBlockNum)
+}
+
+func (e *BlockHistoryPrunedError) Unwrap() error       { return ErrBlockHistoryPruned }
+func (e *BlockHistoryPrunedError) ErrorCode() int      { return ErrPrunedHistoryCode }
+func (e *BlockHistoryPrunedError) PrunedHistory() bool { return true }
+
+// ArchiveHistoryPrunedError wraps ErrArchiveHistoryPruned with EIP-4444 error
+// code 4444 and PrunedHistory() marker while preserving the existing message
+// format ("archive history pruned for requested block: requested=... first_available=...").
+type ArchiveHistoryPrunedError struct {
+	Requested      uint64
+	FirstAvailable uint64
+}
+
+func (e *ArchiveHistoryPrunedError) Error() string {
+	return fmt.Sprintf("%s: requested=%d first_available=%d",
+		ErrArchiveHistoryPruned, e.Requested, e.FirstAvailable)
+}
+
+func (e *ArchiveHistoryPrunedError) Unwrap() error       { return ErrArchiveHistoryPruned }
+func (e *ArchiveHistoryPrunedError) ErrorCode() int      { return ErrPrunedHistoryCode }
+func (e *ArchiveHistoryPrunedError) PrunedHistory() bool { return true }
+
+func (b *TronBackend) checkBlockNumberNotExpired(blockNum uint64) error {
+	if blockNum == 0 || b == nil || b.chain == nil {
+		return nil
+	}
+	if lowest := b.chain.LowestBlockNum(); lowest > 0 && blockNum < lowest {
+		return &BlockHistoryPrunedError{Requested: blockNum, LowestBlockNum: lowest}
+	}
+	return nil
+}
+
+func (b *TronBackend) checkBlockRangeNotExpired(from, to uint64) error {
+	if b == nil || b.chain == nil || to < from {
+		return nil
+	}
+	lowest := b.chain.LowestBlockNum()
+	if lowest == 0 {
+		return nil
+	}
+	// Genesis #0 is pinned hot; any positive height < lowest has expired.
+	if from == 0 {
+		if to == 0 || lowest <= 1 {
+			return nil
+		}
+		return &BlockHistoryPrunedError{Requested: 1, RangeEnd: to, LowestBlockNum: lowest}
+	}
+	if from < lowest {
+		return &BlockHistoryPrunedError{Requested: from, RangeEnd: to, LowestBlockNum: lowest}
+	}
+	return nil
+}
 
 // ErrArchiveHistoryPruned is returned when a historical query asks for a block
 // below the local flat-history retention floor. In full mode the domain pruner
@@ -4220,14 +4477,18 @@ func (b *TronBackend) requireArchive(blockNum, headNum uint64) error {
 		return ErrArchiveHistoryDisabled
 	}
 
+	lowestBlock := b.chain.LowestBlockNum()
 	if archiveModeUsesLocalHistoryWindow(cfg.EffectiveHistoryMode()) {
 		window := cfg.EffectiveHistoryPruneWindow()
+		var firstAvailable uint64
 		if window > 0 && headNum >= window {
-			firstAvailable := headNum - window + 1
-			if blockNum < firstAvailable {
-				return fmt.Errorf("%w: requested=%d first_available=%d",
-					ErrArchiveHistoryPruned, blockNum, firstAvailable)
-			}
+			firstAvailable = headNum - window + 1
+		}
+		if lowestBlock > firstAvailable {
+			firstAvailable = lowestBlock
+		}
+		if firstAvailable > 0 && blockNum < firstAvailable {
+			return &ArchiveHistoryPrunedError{Requested: blockNum, FirstAvailable: firstAvailable}
 		}
 	}
 
@@ -4240,8 +4501,11 @@ func (b *TronBackend) requireArchive(blockNum, headNum uint64) error {
 		if ok, err := b.archiveStateTxRangeAvailable(blockNum); err != nil {
 			return fmt.Errorf("read flat history range: %w", err)
 		} else if !ok {
-			return fmt.Errorf("%w: requested=%d first_available=%d",
-				ErrArchiveHistoryPruned, blockNum, blockNum+1)
+			firstAvailable := blockNum + 1
+			if lowestBlock > firstAvailable {
+				firstAvailable = lowestBlock
+			}
+			return &ArchiveHistoryPrunedError{Requested: blockNum, FirstAvailable: firstAvailable}
 		}
 	}
 	return nil
@@ -4453,6 +4717,22 @@ func (b *TronBackend) CallAtContext(ctx context.Context, from, to *tcommon.Addre
 	return result.Result, nil
 }
 
+// SetMaxLogBlockRange configures the maximum block-number span accepted by
+// GetLogs. Zero restores jsonrpc.MaxLogBlockRange.
+func (b *TronBackend) SetMaxLogBlockRange(limit uint64) {
+	if b == nil {
+		return
+	}
+	b.maxLogBlockRange = limit
+}
+
+func (b *TronBackend) effectiveMaxLogBlockRange() uint64 {
+	if b != nil && b.maxLogBlockRange > 0 {
+		return b.maxLogBlockRange
+	}
+	return jsonrpc.MaxLogBlockRange
+}
+
 func (b *TronBackend) GetLogs(filter jsonrpc.LogFilter) ([]*jsonrpc.RPCLog, error) {
 	var fromBlock, toBlock uint64
 
@@ -4486,17 +4766,74 @@ func (b *TronBackend) GetLogs(filter jsonrpc.LogFilter) ([]*jsonrpc.RPCLog, erro
 		if toBlock < fromBlock {
 			return []*jsonrpc.RPCLog{}, nil
 		}
-		if toBlock-fromBlock > jsonrpc.MaxLogBlockRange {
-			return nil, fmt.Errorf("block range too large (max %d)", jsonrpc.MaxLogBlockRange)
+		maxRange := b.effectiveMaxLogBlockRange()
+		if toBlock-fromBlock > maxRange {
+			return nil, fmt.Errorf("block range too large (max %d)", maxRange)
+		}
+		if err := b.checkBlockRangeNotExpired(fromBlock, toBlock); err != nil {
+			return nil, err
 		}
 	}
 
+	// Fast path: entire requested range is covered by authenticated cold
+	// event-log segments (with event-log-index address/topic pruning).
 	if logs, ok, err := b.getLogsFromColdEventLogs(fromBlock, toBlock, filter); err != nil {
 		return nil, err
 	} else if ok {
 		return logs, nil
 	}
 
+	// Hybrid cold+hot path: when a range straddles the cold event-log frontier
+	// (e.g. fromBlock inside cold snapshots, toBlock in the recent hot window),
+	// serve the contiguous cold prefix via cold event-log segments and only scan
+	// the uncovered hot tail via section blooms + hot/freezer receipts.
+	if toBlock > fromBlock {
+		coldStart := fromBlock
+		coldEnd, hasColdPrefix, err := b.chain.chaindb.CoveredEventLogPrefixEnd(fromBlock, toBlock)
+		if err != nil {
+			return nil, err
+		}
+		if !hasColdPrefix && fromBlock == 0 && toBlock >= 1 {
+			coldStart = 1
+			coldEnd, hasColdPrefix, err = b.chain.chaindb.CoveredEventLogPrefixEnd(1, toBlock)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if hasColdPrefix && coldEnd >= coldStart {
+			coldLogs, coldOK, err := b.getLogsFromColdEventLogs(coldStart, coldEnd, filter)
+			if err != nil {
+				return nil, err
+			}
+			if coldOK {
+				var combined []*jsonrpc.RPCLog
+				if coldStart == 1 && fromBlock == 0 {
+					genesisLogs, err := b.scanHotLogsRange(0, 0, filter)
+					if err != nil {
+						return nil, err
+					}
+					combined = append(combined, genesisLogs...)
+				}
+				combined = append(combined, coldLogs...)
+				if coldEnd < toBlock {
+					hotTailLogs, err := b.scanHotLogsRange(coldEnd+1, toBlock, filter)
+					if err != nil {
+						return nil, err
+					}
+					combined = append(combined, hotTailLogs...)
+				}
+				if combined == nil {
+					return []*jsonrpc.RPCLog{}, nil
+				}
+				return combined, nil
+			}
+		}
+	}
+
+	return b.scanHotLogsRange(fromBlock, toBlock, filter)
+}
+
+func (b *TronBackend) scanHotLogsRange(fromBlock, toBlock uint64, filter jsonrpc.LogFilter) ([]*jsonrpc.RPCLog, error) {
 	bloomMatcher := newSectionBloomLogMatcher(b.chain.chaindb, filter)
 	blockNums := make([]uint64, 0, toBlock-fromBlock+1)
 	for num := fromBlock; num <= toBlock; num++ {

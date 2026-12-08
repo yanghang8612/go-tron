@@ -1146,6 +1146,13 @@ func UnmarshalBlockBorrowed(data []byte) (*Block, error) {
 // the staged-body importer performs the one authoritative full decode when the
 // body reaches the contiguous canonical frontier.
 func BlockIDFromRaw(data []byte) (BlockID, error) {
+	id, _, err := BlockHeaderSummaryFromRaw(data)
+	return id, err
+}
+
+// BlockHeaderSummaryFromRaw decodes only the block header fields needed for
+// BlockID and ParentHash validation without unmarshaling transaction bodies.
+func BlockHeaderSummaryFromRaw(data []byte) (BlockID, common.Hash, error) {
 	var header corepb.BlockHeader
 	var foundHeader bool
 	for len(data) != 0 {
@@ -1153,23 +1160,23 @@ func BlockIDFromRaw(data []byte) (BlockID, error) {
 		field, wireType, n := protowire.ConsumeField(fieldData)
 		if n < 0 || !field.IsValid() {
 			if n >= 0 {
-				return BlockID{}, errors.New("invalid block field number")
+				return BlockID{}, common.Hash{}, errors.New("invalid block field number")
 			}
-			return BlockID{}, protowire.ParseError(n)
+			return BlockID{}, common.Hash{}, protowire.ParseError(n)
 		}
 		data = data[n:]
 		if field != 2 {
 			if field == 1 && wireType != protowire.BytesType {
-				return BlockID{}, fmt.Errorf("block transaction has wire type %d, want bytes", wireType)
+				return BlockID{}, common.Hash{}, fmt.Errorf("block transaction has wire type %d, want bytes", wireType)
 			}
 			continue
 		}
 		if wireType != protowire.BytesType {
-			return BlockID{}, fmt.Errorf("block header has wire type %d, want bytes", wireType)
+			return BlockID{}, common.Hash{}, fmt.Errorf("block header has wire type %d, want bytes", wireType)
 		}
 		value, ok := bytesFieldValue(fieldData[:n])
 		if !ok {
-			return BlockID{}, errors.New("malformed block header bytes field")
+			return BlockID{}, common.Hash{}, errors.New("malformed block header bytes field")
 		}
 		if err := blockMergeUnmarshal.Unmarshal(value, &header); err != nil {
 			if rawHeader, okRaw, errRaw := protobufBytesField(value, 1); okRaw && errRaw == nil {
@@ -1182,21 +1189,21 @@ func BlockIDFromRaw(data []byte) (BlockID, error) {
 					}
 				}
 			}
-			return BlockID{}, fmt.Errorf("block header: %w", err)
+			return BlockID{}, common.Hash{}, fmt.Errorf("block header: %w", err)
 		}
 		foundHeader = true
 	}
 	if !foundHeader || header.RawData == nil {
-		return BlockID{}, errors.New("block raw header: missing raw_data")
+		return BlockID{}, common.Hash{}, errors.New("block raw header: missing raw_data")
 	}
 	encoded, err := proto.Marshal(header.RawData)
 	if err != nil {
-		return BlockID{}, fmt.Errorf("block raw header marshal: %w", err)
+		return BlockID{}, common.Hash{}, fmt.Errorf("block raw header marshal: %w", err)
 	}
 	hash := sha256.Sum256(encoded)
 	number := uint64(header.RawData.Number)
 	binary.BigEndian.PutUint64(hash[:8], number)
-	return BlockID{Hash: hash, Num: number}, nil
+	return BlockID{Hash: hash, Num: number}, common.BytesToHash(header.RawData.ParentHash), nil
 }
 
 // BlockHashFromRaw derives the canonical BlockID directly from bytes produced

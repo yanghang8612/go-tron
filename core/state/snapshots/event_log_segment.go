@@ -1128,6 +1128,44 @@ func (m *Manager) IterateEventLogs(fromBlock, toBlock uint64, filter EventLogFil
 
 var _ rawdb.CanonicalEventLogReader = (*Manager)(nil)
 
+// CoveredEventLogPrefixEnd returns the highest contiguous block <= toBlock
+// starting from fromBlock that is covered by active cold event-log segments.
+// Returns ok=false when fromBlock itself is not covered by any event-log
+// segment. Callers still rely on IterateAuthenticatedCoveredEventLogs to
+// perform full canonical authentication and segment integrity verification.
+func (m *Manager) CoveredEventLogPrefixEnd(fromBlock, toBlock uint64) (uint64, bool, error) {
+	if m == nil || toBlock < fromBlock {
+		return 0, false, nil
+	}
+	manifest, err := m.currentManifest()
+	if err != nil || manifest == nil {
+		return 0, false, err
+	}
+	refs := eventLogRefs(manifest)
+	next := fromBlock
+	var coveredEnd uint64
+	covered := false
+	for _, ref := range refs {
+		if ref.ToTxNum < next {
+			continue
+		}
+		if ref.FromTxNum > next {
+			break
+		}
+		segEnd := min(ref.ToTxNum, toBlock)
+		coveredEnd = segEnd
+		covered = true
+		if segEnd >= toBlock || ref.ToTxNum == ^uint64(0) {
+			break
+		}
+		next = ref.ToTxNum + 1
+	}
+	if !covered {
+		return 0, false, nil
+	}
+	return coveredEnd, true, nil
+}
+
 func (m *Manager) IterateCoveredEventLogs(fromBlock, toBlock uint64, filter EventLogFilter, fn func(EventLog) (bool, error)) (bool, error) {
 	return m.IterateAuthenticatedCoveredEventLogs(fromBlock, toBlock, filter, func(row EventLog, _ bool) (bool, error) {
 		return fn(row)

@@ -17,6 +17,8 @@ type NodeSources struct {
 	RefreshMaintenanceMetrics func()
 	HeadBlock                 func() uint64
 	SolidifiedBlock           func() int64
+	LowestBlock               func() uint64
+	MuHashHeadBlock           func() uint64
 	ConnectedPeers            func() int
 	HandshakedPeers           func() int
 	PendingTransactions       func() int
@@ -34,6 +36,8 @@ type NodeCollector struct {
 	headBlock       *metrics.Gauge
 	solidifiedBlock *metrics.Gauge
 	solidifiedLag   *metrics.Gauge
+	lowestBlock     *metrics.Gauge
+	muHashHeadBlock *metrics.Gauge
 	connectedPeers  *metrics.Gauge
 	handshakedPeers *metrics.Gauge
 	pendingTxs      *metrics.Gauge
@@ -67,6 +71,8 @@ func newNodeCollector(sources NodeSources, registry metrics.Registry, interval t
 		headBlock:       metrics.NewRegisteredGauge("chain/head/block", registry),
 		solidifiedBlock: metrics.NewRegisteredGauge("chain/solidified/block", registry),
 		solidifiedLag:   metrics.NewRegisteredGauge("chain/solidified/lag", registry),
+		lowestBlock:     metrics.NewRegisteredGauge("chain/lowest/block", registry),
+		muHashHeadBlock: metrics.NewRegisteredGauge("state/muhash/head/block", registry),
 		connectedPeers:  metrics.NewRegisteredGauge("p2p/peers/connected", registry),
 		handshakedPeers: metrics.NewRegisteredGauge("p2p/peers/handshaked", registry),
 		pendingTxs:      metrics.NewRegisteredGauge("txpool/pending", registry),
@@ -145,6 +151,12 @@ func (c *NodeCollector) collect() {
 			lag = 0
 		}
 		c.solidifiedLag.Update(lag)
+	}
+	if c.sources.LowestBlock != nil {
+		c.lowestBlock.Update(clampUint64(c.sources.LowestBlock()))
+	}
+	if c.sources.MuHashHeadBlock != nil {
+		c.muHashHeadBlock.Update(clampUint64(c.sources.MuHashHeadBlock()))
 	}
 	if c.sources.ConnectedPeers != nil {
 		c.connectedPeers.Update(int64(c.sources.ConnectedPeers()))

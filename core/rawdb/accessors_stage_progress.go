@@ -5,10 +5,21 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
 )
+
+var chainBlockExpiryStageGen atomic.Uint64
+
+// ChainBlockExpiryStageGeneration returns a monotonic process-local counter
+// incremented whenever StageChainBlockExpiry is written or deleted via rawdb.
+// Hot-path readers (such as BlockChain.LowestBlockNum) use this generation to
+// avoid repeated negative Pebble lookups when the expiry boundary is unchanged.
+func ChainBlockExpiryStageGeneration() uint64 {
+	return chainBlockExpiryStageGen.Load()
+}
 
 type StageID string
 
@@ -52,6 +63,12 @@ const (
 	// immutable transaction index is published and whose hot tx-* rows have
 	// subsequently been removed.
 	StageFreezerTxIndexPrune StageID = "FreezerTxIndexPrune"
+	// StageChainBlockExpiry records the lowest retained non-genesis block
+	// number (tail) after direct block-history expiry in Erigon-aligned full
+	// and minimal modes. Blocks [1, BlockNum) have been permanently discarded
+	// without cold chain snapshots while genesis #0 and [BlockNum, head] remain
+	// readable locally. Hash-bound to the retained canonical block BlockNum.
+	StageChainBlockExpiry StageID = "ChainBlockExpiry"
 
 	// StageSyncInventory records the highest block target observed from peer
 	// CHAIN_INVENTORY messages. It is downloader progress, not canonical proof.
@@ -405,7 +422,12 @@ func CheckStageProgressOrder(rows map[StageID]StageProgress) []StageProgressOrde
 		return nil
 	}
 	var issues []StageProgressOrderIssue
-	for _, pair := range StageProgressOrderPairs() {
+	pairs := append(StageProgressOrderPairs(), StageProgressOrderPair{
+		Downstream:      StageChainBlockExpiry,
+		Upstream:        StageFinish,
+		RequireUpstream: true,
+	})
+	for _, pair := range pairs {
 		downstream, downstreamOK := rows[pair.Downstream]
 		if !downstreamOK {
 			continue
@@ -488,6 +510,7 @@ func KnownStageProgressStages() []StageID {
 		StageChainFreezerStateRootPrune,
 		StageChainFreezerBlockHashPrune,
 		StageFreezerTxIndexPrune,
+		StageChainBlockExpiry,
 		StageSnapshotChainLookupPrune,
 		StageSnapshotSectionBloomPrune,
 		StageSnapshotBalanceTracePrune,
@@ -502,7 +525,11 @@ func WriteStageProgress(db ethdb.KeyValueWriter, stage StageID, blockNum uint64)
 	if stage == "" {
 		return errors.New("rawdb: empty stage id")
 	}
-	return db.Put(stageProgressKey(stage), encodeStageProgress(blockNum, common.Hash{}, false))
+	err := db.Put(stageProgressKey(stage), encodeStageProgress(blockNum, common.Hash{}, false))
+	if err == nil && stage == StageChainBlockExpiry {
+		chainBlockExpiryStageGen.Add(1)
+	}
+	return err
 }
 
 func WriteStageProgressWithHash(db ethdb.KeyValueWriter, stage StageID, blockNum uint64, blockHash common.Hash) error {
@@ -512,7 +539,11 @@ func WriteStageProgressWithHash(db ethdb.KeyValueWriter, stage StageID, blockNum
 	if stage == "" {
 		return errors.New("rawdb: empty stage id")
 	}
-	return db.Put(stageProgressKey(stage), encodeStageProgress(blockNum, blockHash, true))
+	err := db.Put(stageProgressKey(stage), encodeStageProgress(blockNum, blockHash, true))
+	if err == nil && stage == StageChainBlockExpiry {
+		chainBlockExpiryStageGen.Add(1)
+	}
+	return err
 }
 
 // WriteStageProgressRows persists a group of stage progress rows. When the
@@ -544,6 +575,12 @@ func WriteStageProgressRows(db ethdb.KeyValueWriter, rows []StageProgress) error
 	if batch != nil {
 		if err := batch.Write(); err != nil {
 			return fmt.Errorf("rawdb: write stage progress batch: %w", err)
+		}
+	}
+	for _, row := range rows {
+		if row.Stage == StageChainBlockExpiry {
+			chainBlockExpiryStageGen.Add(1)
+			break
 		}
 	}
 	return nil
@@ -698,7 +735,22 @@ func DeleteStageProgress(db ethdb.KeyValueWriter, stage StageID) error {
 	if db == nil || stage == "" {
 		return nil
 	}
-	return db.Delete(stageProgressKey(stage))
+	err := db.Delete(stageProgressKey(stage))
+	if err == nil && stage == StageChainBlockExpiry {
+		chainBlockExpiryStageGen.Add(1)
+	}
+	return err
+}
+
+// ReadChainBlockExpiryTail returns the lowest retained non-genesis block number
+// recorded by StageChainBlockExpiry, or (0, false, nil) if direct block expiry
+// has not pruned any blocks.
+func ReadChainBlockExpiryTail(db ethdb.KeyValueReader) (uint64, bool, error) {
+	row, ok, err := ReadStageProgressRow(db, StageChainBlockExpiry)
+	if err != nil || !ok {
+		return 0, ok, err
+	}
+	return row.BlockNum, true, nil
 }
 
 func IterateStageProgress(db ethdb.Iteratee, fn func(StageProgress) (bool, error)) error {

@@ -22,6 +22,8 @@ import (
 const (
 	v2Magic               = "gtanv201"
 	v2Version             = uint32(1)
+	v2TailVersion         = uint32(1)
+	v2TailFilename        = "tail.json"
 	v2HeaderSize          = 64
 	v2FrameEntrySize      = 48
 	v2DefaultFrames       = uint32(64)
@@ -81,6 +83,14 @@ type v2Manifest struct {
 	TxInfoIDsCompacted bool              `json:"tx_info_ids_compacted,omitempty"`
 }
 
+// v2TailState records the durable logical floor after block-expiry prunes or
+// skips expired leading V2 segments. Absent on non-expiring databases (tail=0).
+type v2TailState struct {
+	Version uint32 `json:"version"`
+	Tail    uint64 `json:"tail"`
+	Head    uint64 `json:"head"`
+}
+
 type v2FrameKey struct {
 	segment *v2SegmentReader
 	frame   int
@@ -118,6 +128,7 @@ type v2CompressedBuffer struct {
 type v2Store struct {
 	base              string
 	segments          map[string][]*v2SegmentReader
+	tail              uint64
 	coverage          uint64
 	decoder           *zstd.Decoder
 	cacheMu           sync.Mutex
@@ -127,6 +138,48 @@ type v2Store struct {
 	cacheBytes        uint64
 	cacheLimit        uint64
 	compressedBuffers chan *v2CompressedBuffer
+}
+
+func readV2TailState(base string) (v2TailState, bool, error) {
+	var state v2TailState
+	data, err := os.ReadFile(filepath.Join(base, v2TailFilename))
+	if errors.Is(err, os.ErrNotExist) {
+		return state, false, nil
+	}
+	if err != nil {
+		return state, false, fmt.Errorf("read ancient V2 tail state: %w", err)
+	}
+	if err := json.Unmarshal(data, &state); err != nil {
+		return state, false, fmt.Errorf("decode ancient V2 tail state: %w", err)
+	}
+	if state.Version != v2TailVersion {
+		return state, false, fmt.Errorf("unsupported ancient V2 tail state version %d", state.Version)
+	}
+	if state.Head < state.Tail {
+		return state, false, fmt.Errorf("invalid ancient V2 tail state: head %d < tail %d", state.Head, state.Tail)
+	}
+	return state, true, nil
+}
+
+func writeV2TailState(base string, state v2TailState) error {
+	if state.Version == 0 {
+		state.Version = v2TailVersion
+	}
+	if state.Version != v2TailVersion {
+		return fmt.Errorf("unsupported ancient V2 tail state version %d", state.Version)
+	}
+	if state.Head < state.Tail {
+		return fmt.Errorf("invalid ancient V2 tail state: head %d < tail %d", state.Head, state.Tail)
+	}
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(bytes.TrimSpace(data), '\n')
+	if err := os.MkdirAll(base, 0755); err != nil {
+		return err
+	}
+	return reset(filepath.Join(base, v2TailFilename), data)
 }
 
 func openV2Store(ancientDir string) (*v2Store, error) {
@@ -140,9 +193,22 @@ func openV2Store(ancientDir string) (*v2Store, error) {
 		cacheLimit:        v2DefaultCacheBytes,
 		compressedBuffers: make(chan *v2CompressedBuffer, v2DecoderConcurrency),
 	}
+	tailState, hasTail, err := readV2TailState(base)
+	if err != nil {
+		store.Close()
+		return nil, err
+	}
+	if hasTail {
+		store.tail = tailState.Tail
+		store.coverage = tailState.Tail
+	}
 	manifestDir := filepath.Join(base, "manifests")
 	entries, err := os.ReadDir(manifestDir)
 	if os.IsNotExist(err) {
+		if hasTail && store.coverage < tailState.Head {
+			store.Close()
+			return nil, fmt.Errorf("ancient V2 manifests missing: tail %d head %d", tailState.Tail, tailState.Head)
+		}
 		store.decoder, err = newV2Decoder()
 		if err != nil {
 			store.Close()
@@ -173,10 +239,14 @@ func openV2Store(ancientDir string) (*v2Store, error) {
 			store.Close()
 			return nil, fmt.Errorf("invalid ancient V2 manifest %s", entry.Name())
 		}
+		if hasTail && manifest.Start+manifest.Count <= tailState.Tail {
+			// Superseded by durable tail.json before an interrupted unlink pass.
+			continue
+		}
 		manifests = append(manifests, manifest)
 	}
 	sort.Slice(manifests, func(i, j int) bool { return manifests[i].Start < manifests[j].Start })
-	expected := uint64(0)
+	expected := store.tail
 	for _, manifest := range manifests {
 		if manifest.Start != expected {
 			store.Close()
@@ -193,6 +263,10 @@ func openV2Store(ancientDir string) (*v2Store, error) {
 			return nil, err
 		}
 		expected = store.coverage
+	}
+	if hasTail && store.coverage < tailState.Head {
+		store.Close()
+		return nil, fmt.Errorf("ancient V2 manifests incomplete: coverage %d < persisted head %d", store.coverage, tailState.Head)
 	}
 	store.decoder, err = newV2DecoderForSegments(store.segments)
 	if err != nil {
@@ -1162,4 +1236,165 @@ func publishV2Manifest(base string, manifest v2Manifest) (resultErr error) {
 		return err
 	}
 	return reset(filepath.Join(dir, v2ManifestName(manifest.Start, manifest.Count)), data)
+}
+
+func (s *v2Store) evictSegmentCache(removed map[*v2SegmentReader]struct{}) {
+	if s == nil || len(removed) == 0 {
+		return
+	}
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	for el := s.cacheList.Front(); el != nil; {
+		next := el.Next()
+		val := el.Value.(v2CacheValue)
+		if _, ok := removed[val.key.segment]; ok {
+			delete(s.cacheItems, val.key)
+			s.cacheList.Remove(el)
+			if s.cacheBytes >= val.size {
+				s.cacheBytes -= val.size
+			} else {
+				s.cacheBytes = 0
+			}
+		}
+		el = next
+	}
+}
+
+// expiredV2BoundaryLocked computes the largest complete-segment boundary
+// <= targetTail currently held by s.segments. The caller must exclude concurrent
+// mutations to s.
+func (s *v2Store) expiredV2BoundaryLocked(targetTail uint64) (newTail uint64, count int) {
+	if s == nil || targetTail <= s.tail {
+		return s.tail, 0
+	}
+	var sample []*v2SegmentReader
+	for _, segs := range s.segments {
+		sample = segs
+		break
+	}
+	if len(sample) == 0 {
+		return s.tail, 0
+	}
+	newTail = s.tail
+	for _, seg := range sample {
+		end := seg.start + seg.count
+		if end > targetTail {
+			break
+		}
+		newTail = end
+		count++
+	}
+	return newTail, count
+}
+
+// dropExpiredSegmentsLocked removes the leading segments whose end <= newTail
+// from s, updates s.tail and rebuilds the Zstd decoder if needed, and returns
+// the detached readers to close plus the expired manifest ranges to unlink.
+func (s *v2Store) dropExpiredSegmentsLocked(newTail uint64) ([]*v2SegmentReader, []v2ExpiredRange, error) {
+	if s == nil || newTail <= s.tail {
+		return nil, nil, nil
+	}
+	nextSegments := make(map[string][]*v2SegmentReader, len(s.segments))
+	var removedReaders []*v2SegmentReader
+	removedSet := make(map[*v2SegmentReader]struct{})
+	var ranges []v2ExpiredRange
+	recordedRanges := false
+
+	for kind, segs := range s.segments {
+		drop := 0
+		for drop < len(segs) && segs[drop].start+segs[drop].count <= newTail {
+			seg := segs[drop]
+			removedReaders = append(removedReaders, seg)
+			removedSet[seg] = struct{}{}
+			if !recordedRanges {
+				ranges = append(ranges, v2ExpiredRange{start: seg.start, count: seg.count})
+			}
+			drop++
+		}
+		recordedRanges = true
+		if drop < len(segs) {
+			nextSegments[kind] = append([]*v2SegmentReader(nil), segs[drop:]...)
+		}
+	}
+	decoder, err := newV2DecoderForSegments(nextSegments)
+	if err != nil {
+		return nil, nil, err
+	}
+	oldDecoder := s.decoder
+	s.segments = nextSegments
+	s.tail = newTail
+	if s.coverage < newTail {
+		s.coverage = newTail
+	}
+	s.decoder = decoder
+	if oldDecoder != nil {
+		oldDecoder.Close()
+	}
+	s.evictSegmentCache(removedSet)
+	return removedReaders, ranges, nil
+}
+
+type v2ExpiredRange struct {
+	start uint64
+	count uint64
+}
+
+// cleanupExpiredV2Files unlinks every manifest (and its referenced table files)
+// whose range ends at or below tail. Safe to re-run after an interrupted unlink.
+func cleanupExpiredV2Files(base string, tail uint64) (int, error) {
+	if tail == 0 {
+		return 0, nil
+	}
+	manifestDir := filepath.Join(base, "manifests")
+	entries, err := os.ReadDir(manifestDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read ancient V2 manifests for cleanup: %w", err)
+	}
+	removed := 0
+	touchedDirs := make(map[string]struct{})
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		manifestPath := filepath.Join(manifestDir, entry.Name())
+		data, err := os.ReadFile(manifestPath)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return removed, fmt.Errorf("read expired ancient V2 manifest %s: %w", entry.Name(), err)
+		}
+		var manifest v2Manifest
+		if err := json.Unmarshal(data, &manifest); err != nil {
+			continue
+		}
+		if manifest.Version != v2Version || manifest.Count == 0 || manifest.Start+manifest.Count > tail {
+			continue
+		}
+		for kind, name := range manifest.Tables {
+			if filepath.Base(name) != name {
+				continue
+			}
+			segDir := filepath.Join(base, kind)
+			segPath := filepath.Join(segDir, name)
+			if err := os.Remove(segPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return removed, fmt.Errorf("remove expired ancient V2 segment %s: %w", segPath, err)
+			}
+			touchedDirs[segDir] = struct{}{}
+		}
+		if err := os.Remove(manifestPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return removed, fmt.Errorf("remove expired ancient V2 manifest %s: %w", manifestPath, err)
+		}
+		touchedDirs[manifestDir] = struct{}{}
+		removed++
+	}
+	for dir := range touchedDirs {
+		if err := syncDir(dir); err != nil {
+			return removed, fmt.Errorf("sync ancient V2 dir %s: %w", dir, err)
+		}
+	}
+	return removed, nil
 }

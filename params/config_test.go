@@ -89,6 +89,37 @@ func TestHistoryPruneWindowExplicitOverrideWins(t *testing.T) {
 	}
 }
 
+func TestBlockPruneWindowByMode(t *testing.T) {
+	if HistoryMinimalDefaultPruneWindow != 65_536 {
+		t.Fatalf("HistoryMinimalDefaultPruneWindow = %d, want 65536", HistoryMinimalDefaultPruneWindow)
+	}
+	for _, tc := range []struct {
+		name       string
+		mode       string
+		override   uint64
+		wantPrunes bool
+		wantWindow uint64
+	}{
+		{name: "blank defaults to full", mode: "", wantPrunes: true, wantWindow: HistoryDefaultPruneWindow},
+		{name: "full", mode: HistoryModeFull, wantPrunes: true, wantWindow: HistoryDefaultPruneWindow},
+		{name: "minimal", mode: HistoryModeMinimal, wantPrunes: true, wantWindow: HistoryMinimalDefaultPruneWindow},
+		{name: "minimal override", mode: HistoryModeMinimal, override: 131_072, wantPrunes: true, wantWindow: 131_072},
+		{name: "blocks retains all blocks", mode: HistoryModeBlocks, wantPrunes: false, wantWindow: 0},
+		{name: "snap retains all blocks", mode: HistoryModeSnap, wantPrunes: false, wantWindow: 0},
+		{name: "archive retains all blocks", mode: HistoryModeArchive, wantPrunes: false, wantWindow: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &ChainConfig{HistoryMode: tc.mode, HistoryPruneWindow: tc.override}
+			if got := cfg.PrunesBlockHistory(); got != tc.wantPrunes {
+				t.Fatalf("PrunesBlockHistory() = %v, want %v", got, tc.wantPrunes)
+			}
+			if got := cfg.EffectiveBlockPruneWindow(); got != tc.wantWindow {
+				t.Fatalf("EffectiveBlockPruneWindow() = %d, want %d", got, tc.wantWindow)
+			}
+		})
+	}
+}
+
 // TestNileGenesis_ProposalExpireTimeOverride locks the Nile-specific
 // proposal_expire_time seed against accidental removal. java-tron's
 // config-nile.conf:517 sets `proposalExpireTime = 600000` (10 min);

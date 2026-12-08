@@ -56,7 +56,9 @@ func New(cfg *TraceConfig) (Tracer, error) {
 	}
 	switch *cfg.Tracer {
 	case "callTracer":
-		return newCallTracer(), nil
+		return newCallTracerWithConfig(cfg.TracerConfig)
+	case "4byteTracer":
+		return newFourByteTracer(), nil
 	default:
 		return nil, fmt.Errorf("unknown tracer %q", *cfg.Tracer)
 	}

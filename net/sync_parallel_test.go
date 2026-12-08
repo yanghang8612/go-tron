@@ -686,14 +686,14 @@ func TestSyncCandidatesSkipPeersBelowRequiredRange(t *testing.T) {
 		connState:      peerStateHandshaked,
 		rl:             p2p.NewRateLimiter(),
 		headNum:        20,
-		lowestBlockNum: 11,
+		lowestBlockNum: 10,
 	}
 	handler.peers[pruned.ID()] = &peerState{
 		peer:           pruned,
 		connState:      peerStateHandshaked,
 		rl:             p2p.NewRateLimiter(),
 		headNum:        100,
-		lowestBlockNum: 12,
+		lowestBlockNum: 11,
 	}
 
 	candidates := handler.SyncCandidates(nil, 10)
@@ -724,12 +724,12 @@ func TestStartSyncSkipsPeerBelowRequiredRange(t *testing.T) {
 		connState:      peerStateHandshaked,
 		rl:             p2p.NewRateLimiter(),
 		headNum:        20,
-		lowestBlockNum: 12,
+		lowestBlockNum: 11,
 	}
 
 	ss.StartSync(pruned)
 	if ss.IsSyncing() {
-		t.Fatal("sync started from peer whose lowest block is above the required next block")
+		t.Fatal("sync started from peer whose lowest block is above our common anchor head")
 	}
 
 	eligible, closeEligible := testPeer(t, "start-eligible")
@@ -739,7 +739,7 @@ func TestStartSyncSkipsPeerBelowRequiredRange(t *testing.T) {
 		connState:      peerStateHandshaked,
 		rl:             p2p.NewRateLimiter(),
 		headNum:        20,
-		lowestBlockNum: 11,
+		lowestBlockNum: 10,
 	}
 
 	ss.StartSync(eligible)

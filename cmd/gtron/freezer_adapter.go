@@ -92,6 +92,34 @@ func (s *freezerStore) V2Coverage() uint64 {
 	return s.f.V2Coverage()
 }
 
+func (s *freezerStore) V2Tail() uint64 {
+	return s.f.V2Tail()
+}
+
+func (s *freezerStore) ExpirableV2Tail(targetTail uint64) uint64 {
+	return s.f.ExpirableV2Tail(targetTail)
+}
+
+func (s *freezerStore) Tail() (uint64, error) {
+	return s.f.Tail()
+}
+
+func (s *freezerStore) ExpireV2Tail(targetTail uint64) (uint64, uint64, int, error) {
+	return s.f.ExpireV2Tail(targetTail)
+}
+
+func (s *freezerStore) AdvanceExpiredV2Range(from, to uint64) error {
+	return s.f.AdvanceExpiredV2Range(from, to)
+}
+
+func (s *freezerStore) TruncateTail(items uint64) (uint64, error) {
+	return s.f.TruncateTail(items)
+}
+
+func (s *freezerStore) PruneTailFiles() (uint64, error) {
+	return s.f.PruneTailFiles()
+}
+
 func (s *freezerStore) CanAppendV2Direct(start uint64) bool {
 	return s.f.CanAppendV2Direct(start)
 }

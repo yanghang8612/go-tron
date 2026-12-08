@@ -47,6 +47,18 @@ type ChainDBReadView struct {
 
 // NewKeyValueSnapshot forwards the optional hot-store capability, which is
 // otherwise hidden by embedding the narrower ethdb.KeyValueStore interface.
+// AncientTail returns the effective lowest retained non-genesis block height
+// reported by the attached ancient store, or 0 when full history is retained.
+func (db *ChainDB) AncientTail() (uint64, error) {
+	if db == nil || db.AncientReader == nil {
+		return 0, nil
+	}
+	if tailReader, ok := db.AncientReader.(AncientTailReader); ok {
+		return tailReader.Tail()
+	}
+	return 0, nil
+}
+
 func (db *ChainDB) NewKeyValueSnapshot() (pointread.KeyValueSnapshot, error) {
 	if db != nil {
 		if factory, ok := db.KeyValueStore.(pointread.KeyValueSnapshotter); ok {
@@ -214,6 +226,14 @@ type CoveredEventLogReader interface {
 type CanonicalEventLogReader interface {
 	CoveredEventLogReader
 	IterateAuthenticatedCoveredEventLogs(fromBlock, toBlock uint64, filter EventLogFilter, fn func(row EventLog, segmentAuthenticated bool) (bool, error)) (bool, error)
+}
+
+// EventLogPrefixCoverageReader reports the highest contiguous block <= toBlock
+// starting from fromBlock covered by immutable cold event-log snapshots.
+// Callers use it to execute hybrid cold-prefix + hot-tail log queries across
+// the cold snapshot frontier instead of falling back to full hot scans.
+type EventLogPrefixCoverageReader interface {
+	CoveredEventLogPrefixEnd(fromBlock, toBlock uint64) (coveredEnd uint64, ok bool, err error)
 }
 
 var _ EventLogReader = (*ChainDB)(nil)
@@ -450,6 +470,21 @@ func (db *ChainDB) IterateCoveredEventLogs(fromBlock, toBlock uint64, filter Eve
 		iterFilter = EventLogFilter{}
 	}
 	return true, db.IterateEventLogs(fromBlock, toBlock, iterFilter, db.coveredEventLogValidator(fromBlock, toBlock, filter, fn))
+}
+
+// CoveredEventLogPrefixEnd returns the highest contiguous block in
+// [fromBlock, toBlock] covered by the attached cold event-log reader.
+// Returns ok=false when no prefix coverage reader is attached or when
+// fromBlock itself is not covered.
+func (db *ChainDB) CoveredEventLogPrefixEnd(fromBlock, toBlock uint64) (uint64, bool, error) {
+	if db == nil || db.eventLog == nil || toBlock < fromBlock {
+		return 0, false, nil
+	}
+	reader, ok := db.eventLog.(EventLogPrefixCoverageReader)
+	if !ok {
+		return 0, false, nil
+	}
+	return reader.CoveredEventLogPrefixEnd(fromBlock, toBlock)
 }
 
 // IterateAuthenticatedEventLogs streams event logs from a cold CoveredEventLogReader
@@ -765,6 +800,10 @@ func (r freezerReader) HasAncient(kind string, number uint64) (bool, error) {
 
 func (r freezerReader) Stats() (freezer.Stats, error) {
 	return r.f.Stats()
+}
+
+func (r freezerReader) Tail() (uint64, error) {
+	return r.f.Tail()
 }
 
 func (r freezerReader) TransactionIndexCandidates(hash [32]byte) ([]uint64, error) {

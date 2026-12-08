@@ -51,7 +51,13 @@ func (api *API) handleGetTransactionCountByBlockNum(w http.ResponseWriter, r *ht
 				return
 			}
 		}
-		if block, err := api.backend.GetBlockByNumber(uint64(num)); err == nil && block != nil {
+		block, err := api.backend.GetBlockByNumber(uint64(num))
+		if err != nil {
+			if isPrunedHistoryError(err) {
+				writeJSONError(w, http.StatusGone, err)
+				return
+			}
+		} else if block != nil {
 			writeInt64JSON(w, "count", int64(len(block.Transactions())))
 			return
 		}
