@@ -12,6 +12,7 @@ import (
 	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"github.com/tronprotocol/go-tron/version"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
@@ -32,6 +33,12 @@ func TestTronBackendNodeInfoProvider(t *testing.T) {
 	info := backend.GetNodeInfo()
 	if info.CurrentBlock != 0 || info.LastInsertTime <= 0 {
 		t.Fatalf("base node info = %+v", info)
+	}
+	if info.Client != version.ClientName || info.Version != version.WithCommit() || info.ProtocolVersion != version.ProtocolVersion {
+		t.Fatalf("version identity mismatch = %+v", info)
+	}
+	if info.ConfigNodeInfo == nil || info.ConfigNodeInfo.CodeVersion != version.ClientCodeVersion() {
+		t.Fatalf("configNodeInfo = %+v, want codeVersion %q", info.ConfigNodeInfo, version.ClientCodeVersion())
 	}
 	if info.Sync == nil || !info.Sync.Paused || info.Sync.PeerCount != 16 || info.Sync.PauseBlock != 1 || info.Sync.PauseError != "test failure" {
 		t.Fatalf("sync node info = %+v", info.Sync)

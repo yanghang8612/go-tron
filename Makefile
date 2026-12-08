@@ -5,6 +5,10 @@
 GOBIN = $(shell pwd)/build/bin
 GO ?= go
 GOFLAGS =
+GIT_COMMIT ?= $(shell git rev-parse --short=8 HEAD 2>/dev/null || echo "")
+GIT_DATE ?= $(shell git show -s --format=%cd --date=format:%Y%m%d HEAD 2>/dev/null || echo "")
+VERSION_PKG = github.com/tronprotocol/go-tron/version
+LDFLAGS ?= -X $(VERSION_PKG).GitCommit=$(GIT_COMMIT) -X $(VERSION_PKG).GitDate=$(GIT_DATE)
 # Core integration tests include asynchronous flush/drain windows; the full
 # package legitimately exceeds five minutes even when individual cases are quick.
 TEST_TIMEOUT ?= 900s
@@ -20,20 +24,20 @@ SAPLING_TAGS ?= sapling
 gtron: gtron-sapling
 
 gtron-pure:
-	CGO_ENABLED=$(CGO_ENABLED) $(GO) build $(GOFLAGS) -o $(GOBIN)/gtron ./cmd/gtron
+	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -ldflags='$(LDFLAGS)' $(GOFLAGS) -o $(GOBIN)/gtron ./cmd/gtron
 	@echo "Done building gtron."
 	@echo "Run \"$(GOBIN)/gtron\" to launch."
 
 gtron-replay:
-	CGO_ENABLED=$(CGO_ENABLED) $(GO) build $(GOFLAGS) -o $(GOBIN)/gtron-replay ./cmd/gtron-replay
+	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -ldflags='$(LDFLAGS)' $(GOFLAGS) -o $(GOBIN)/gtron-replay ./cmd/gtron-replay
 	@echo "Done building gtron-replay."
 
 db-compare:
-	CGO_ENABLED=$(CGO_ENABLED) $(GO) build $(GOFLAGS) -o $(GOBIN)/db-compare ./cmd/db-compare
+	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -ldflags='$(LDFLAGS)' $(GOFLAGS) -o $(GOBIN)/db-compare ./cmd/db-compare
 	@echo "Done building db-compare."
 
 precompile-scan:
-	CGO_ENABLED=$(CGO_ENABLED) $(GO) build $(GOFLAGS) -o $(GOBIN)/precompile-scan ./cmd/precompile-scan
+	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -ldflags='$(LDFLAGS)' $(GOFLAGS) -o $(GOBIN)/precompile-scan ./cmd/precompile-scan
 	@echo "Done building precompile-scan."
 
 all: gtron
@@ -69,7 +73,7 @@ clean:
 	$(GO) clean -cache
 
 # Fixture extraction needs a local java-tron; not part of `all` or `test`.
-# See docs/dev/fixture-tooling.md.
+# See docs/compatibility/fixture-tooling.md.
 fixtures-list:
 	@scripts/fixtures/run.sh list
 
@@ -79,7 +83,7 @@ fixtures:
 # Conformance replay — exercises core/conformance against one or more
 # pre-captured mainnet-blocks ranges. Smoke range runs without git-lfs;
 # the real mainnet ranges require `git lfs pull` before use.
-# See docs/dev/conformance-harness.md (to be written in PR-5).
+# See docs/compatibility/conformance-harness.md.
 conformance-replay: gtron-replay
 	@RANGES="$${RANGES:-smoke}" scripts/conformance_replay.sh
 
@@ -89,7 +93,7 @@ conformance-replay-exit-gate: gtron-replay
 
 # Build txsign utility.
 txsign:
-	CGO_ENABLED=$(CGO_ENABLED) $(GO) build $(GOFLAGS) -o $(GOBIN)/txsign ./cmd/txsign
+	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -ldflags='$(LDFLAGS)' $(GOFLAGS) -o $(GOBIN)/txsign ./cmd/txsign
 
 # System test flows — builds binaries, starts dev node, runs HTTP flow tests.
 # EXIT: non-zero if PASS < 30 or WARN > 4.
@@ -99,14 +103,14 @@ system-test-flows: gtron txsign
 # Cross-impl interop smoke: gtron <-> already-running java-tron private chain.
 # Requires JAVA_TRON_ADDR (default 127.0.0.1:18888) reachable; optional
 # JAVA_TRON_HTTP (default 127.0.0.1:8090) enables byte-level cross-checks.
-# See docs/dev/p2p-interop-status.md for the verified-against setup.
+# See docs/compatibility/p2p-interop-status.md for the verified-against setup.
 system-test-cross: gtron
 	@scripts/system_test_cross.sh
 
 # Cross-impl transaction-flow integration tests: drives 7+ contract types
 # end-to-end through the gtron <-> java-tron pair and asserts the post-tx
 # state on both nodes is byte-equal. java-tron must be running with the
-# fixture genesis at /Users/asuka/Works/Tests/TVM/run/config.conf.
+# matching cross-impl private-chain genesis (test/fixtures/cross-impl/java-tron-private.json).
 system-test-cross-flows: gtron txsign
 	@scripts/system_test_cross_flows.sh
 
@@ -120,7 +124,7 @@ system-test-cross-flows: gtron txsign
 #
 # The crate is from 2019-era Rust (rand 0.4, blake2-rfc git rev); a recent
 # stable toolchain may need a pinned older `rust-toolchain` or `cargo +1.65`.
-# See docs/dev/shielded-merkle-audit.md for the verified Rust version.
+# See docs/compatibility/shielded-merkle-audit.md for the verified Rust version.
 #
 # Go 1.27's cgo linker security check rejects LLVM/GCC LTO bitcode sections
 # carried by Rust sysroot objects inside librustzcash.a, so strip_zksnark_lto.sh
@@ -148,5 +152,5 @@ gtron-sapling:
 		echo "Sapling static library missing - run \`make zksnark-deps\` before building gtron."; \
 		exit 1; \
 	fi
-	CGO_ENABLED=1 $(GO) build -tags='$(SAPLING_TAGS)' $(GOFLAGS) -o $(GOBIN)/gtron ./cmd/gtron
+	CGO_ENABLED=1 $(GO) build -tags='$(SAPLING_TAGS)' -ldflags='$(LDFLAGS)' $(GOFLAGS) -o $(GOBIN)/gtron ./cmd/gtron
 	@echo "Done building gtron with Sapling support."

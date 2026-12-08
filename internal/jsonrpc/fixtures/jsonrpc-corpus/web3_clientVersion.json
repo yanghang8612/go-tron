@@ -6,9 +6,9 @@
     "method": "web3_clientVersion",
     "params": []
   },
-  "response": {
-    "id": 1,
+  "response_pattern": {
     "jsonrpc": "2.0",
-    "result": "go-tron/v0.3.0-dev"
+    "id": 1,
+    "result_regex": "^go-tron/v[0-9]+\\.[0-9]+\\.[0-9]+[^\\s/]*/[a-z0-9]+-[a-z0-9]+/go[0-9]+\\.[0-9]+"
   }
 }

@@ -15,6 +15,7 @@ import (
 	apipb "github.com/tronprotocol/go-tron/proto/api"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"github.com/tronprotocol/go-tron/version"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -925,8 +926,15 @@ func (s *Server) ListNodes(_ context.Context, _ *apipb.EmptyMessage) (*apipb.Nod
 // GetNodeInfo returns basic information about the current node.
 func (s *Server) GetNodeInfo(_ context.Context, _ *apipb.EmptyMessage) (*corepb.NodeInfo, error) {
 	info := s.backend.GetNodeInfo()
+	codeVer := version.ClientCodeVersion()
+	if info.ConfigNodeInfo != nil && info.ConfigNodeInfo.CodeVersion != "" {
+		codeVer = info.ConfigNodeInfo.CodeVersion
+	}
 	return &corepb.NodeInfo{
 		Block: fmt.Sprintf("Num:%d", info.CurrentBlock),
+		ConfigNodeInfo: &corepb.NodeInfo_ConfigNodeInfo{
+			CodeVersion: codeVer,
+		},
 	}, nil
 }
 

@@ -13,6 +13,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	"github.com/tronprotocol/go-tron/version"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
 
@@ -443,7 +444,7 @@ func (api *API) netVersion(_ json.RawMessage) (interface{}, error) {
 	return fmt.Sprintf("%d", api.backend.ChainID()), nil
 }
 func (api *API) web3ClientVersion(_ json.RawMessage) (interface{}, error) {
-	return "go-tron/v0.3.0-dev", nil
+	return version.Web3ClientVersion(), nil
 }
 func (api *API) ethChainId(_ json.RawMessage) (interface{}, error) {
 	return hexUint64(uint64(api.backend.ChainID())), nil

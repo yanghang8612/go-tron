@@ -10,6 +10,7 @@ import (
 
 	"github.com/tronprotocol/go-tron/internal/jsonrpc"
 	"github.com/tronprotocol/go-tron/internal/rpc"
+	"github.com/tronprotocol/go-tron/version"
 )
 
 // TestWeb3API_FrameworkParity proves the vendored internal/rpc reflection
@@ -33,7 +34,7 @@ func TestWeb3API_FrameworkParity(t *testing.T) {
 		{
 			name:       "clientVersion",
 			body:       `{"jsonrpc":"2.0","id":1,"method":"web3_clientVersion","params":[]}`,
-			wantResult: `"go-tron/v0.3.0-dev"`,
+			wantResult: `"` + version.Web3ClientVersion() + `"`,
 		},
 		{
 			name:       "sha3",

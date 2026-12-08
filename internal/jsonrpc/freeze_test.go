@@ -90,7 +90,12 @@ func freezeSpecs() []requestSpec {
 		{name: "net_version", method: "net_version", params: []interface{}{}},
 		{name: "net_listening", method: "net_listening", params: []interface{}{}},
 		{name: "net_peerCount", method: "net_peerCount", params: []interface{}{}},
-		{name: "web3_clientVersion", method: "web3_clientVersion", params: []interface{}{}},
+		{
+			name:    "web3_clientVersion",
+			method:  "web3_clientVersion",
+			params:  []interface{}{},
+			pattern: `^go-tron/v[0-9]+\.[0-9]+\.[0-9]+[^\s/]*/[a-z0-9]+-[a-z0-9]+/go[0-9]+\.[0-9]+`,
+		},
 		{name: "web3_sha3", method: "web3_sha3", params: []interface{}{"0x68656c6c6f"}}, // keccak256("hello")
 
 		// ── eth_* chain metadata ──

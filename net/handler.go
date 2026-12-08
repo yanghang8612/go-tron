@@ -20,6 +20,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/p2p"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	"github.com/tronprotocol/go-tron/version"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -121,7 +122,7 @@ type advBlockHeightSample struct {
 
 const (
 	peerRateLimitSummaryInterval   = time.Minute
-	tronCodeVersion                = "4.8.2.4"
+	tronCodeVersion                = version.ProtocolVersion
 	maxAdvBlockSize                = 2_001_000 // java-tron BLOCK_SIZE (2,000,000) + 1,000 (#7115)
 	maxTransactionSize             = 500 << 10
 	maxAdvBlockFutureMs            = 3000

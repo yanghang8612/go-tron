@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -47,6 +48,7 @@ import (
 	"github.com/tronprotocol/go-tron/p2p"
 	"github.com/tronprotocol/go-tron/p2p/discover"
 	"github.com/tronprotocol/go-tron/params"
+	"github.com/tronprotocol/go-tron/version"
 	"github.com/urfave/cli/v2"
 )
 
@@ -54,7 +56,6 @@ var nodeLog = log.NewModule("node")
 
 const (
 	domainStateReorgWindow           uint64 = 128
-	gtronVersion                            = "0.3.0-dev"
 	runtimeSnapshotETLBuffer                = 256 << 20
 	snapshotCatchupBuildInterval            = time.Minute
 	snapshotCatchupHeavyWorkCooldown        = 3 * time.Second
@@ -582,7 +583,7 @@ var (
 var app = &cli.App{
 	Name:    "gtron",
 	Usage:   "TRON blockchain node (Go implementation)",
-	Version: gtronVersion,
+	Version: version.WithCommit(),
 	Flags: []cli.Flag{
 		dataDirFlag,
 		p2pPortFlag,
@@ -735,7 +736,7 @@ var app = &cli.App{
 		}); err != nil {
 			return err
 		}
-		nodeLog.Info("Starting gtron", "version", gtronVersion)
+		nodeLog.Info("Starting gtron", "version", version.ClientCodeVersion(), "protocol", version.ProtocolVersion)
 		nodeLog.Debug("Startup arguments",
 			"command", log.RedactArgs(os.Args,
 				"witness.key",
@@ -2197,7 +2198,8 @@ func versionCmd(ctx *cli.Context) error {
 			saplingStatus = fmt.Sprintf("enabled (params unavailable: %v)", err)
 		}
 	}
-	fmt.Printf("gtron version %s (sapling: %s)\n", ctx.App.Version, saplingStatus)
+	fmt.Printf("gtron version %s (client: %s, protocol: %s, sapling: %s, %s/%s, %s)\n",
+		ctx.App.Version, version.ClientCodeVersion(), version.ProtocolVersion, saplingStatus, runtime.GOOS, runtime.GOARCH, runtime.Version())
 	return nil
 }
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/tronprotocol/go-tron/common"
@@ -1395,6 +1396,9 @@ func TestGetNodeInfo(t *testing.T) {
 	}
 	if resp == nil {
 		t.Fatal("expected non-nil response")
+	}
+	if resp.GetConfigNodeInfo() == nil || !strings.HasPrefix(resp.GetConfigNodeInfo().GetCodeVersion(), "go-tron/v") {
+		t.Fatalf("ConfigNodeInfo.CodeVersion = %q, want go-tron/v prefix", resp.GetConfigNodeInfo().GetCodeVersion())
 	}
 }
 

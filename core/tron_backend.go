@@ -36,6 +36,7 @@ import (
 	apipb "github.com/tronprotocol/go-tron/proto/api"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"github.com/tronprotocol/go-tron/version"
 	"github.com/tronprotocol/go-tron/vm"
 	"github.com/tronprotocol/go-tron/vm/tracers"
 	"google.golang.org/protobuf/proto"
@@ -333,7 +334,12 @@ func (b *TronBackend) BroadcastTransaction(tx *types.Transaction) error {
 func (b *TronBackend) GetNodeInfo() *tronapi.NodeInfo {
 	current := b.chain.CurrentBlock()
 	info := &tronapi.NodeInfo{
-		Version:        "0.2.0-dev",
+		Client:          version.ClientName,
+		Version:         version.WithCommit(),
+		ProtocolVersion: version.ProtocolVersion,
+		ConfigNodeInfo: &tronapi.NodeConfigInfo{
+			CodeVersion: version.ClientCodeVersion(),
+		},
 		CurrentBlock:   current.Number(),
 		LastInsertTime: b.chain.LastInsertTime().UnixMilli(),
 	}

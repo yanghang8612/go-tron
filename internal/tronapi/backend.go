@@ -9,9 +9,19 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// NodeConfigInfo carries a subset of java-tron's NodeInfo.configNodeInfo fields
+// so monitors probing either go-tron or java-tron endpoints can inspect
+// configNodeInfo.codeVersion uniformly and distinguish client implementations.
+type NodeConfigInfo struct {
+	CodeVersion string `json:"codeVersion"`
+}
+
 type NodeInfo struct {
-	Version      string `json:"version"`
-	CurrentBlock uint64 `json:"currentBlock"`
+	Client          string          `json:"client"`
+	Version         string          `json:"version"`
+	ProtocolVersion string          `json:"protocolVersion,omitempty"`
+	ConfigNodeInfo  *NodeConfigInfo `json:"configNodeInfo,omitempty"`
+	CurrentBlock    uint64          `json:"currentBlock"`
 	// LastInsertTime is the Unix-millisecond timestamp of the last block that
 	// successfully reached the canonical chain. It distinguishes a genuinely
 	// idle node from an API response that merely happens to repeat a height.

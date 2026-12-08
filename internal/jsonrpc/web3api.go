@@ -3,12 +3,8 @@ package jsonrpc
 import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/tronprotocol/go-tron/version"
 )
-
-// clientVersion is the value reported by web3_clientVersion. The legacy
-// dispatch handler (api.go) still inlines this literal; the two converge when
-// the hand-rolled web3 cases are deleted at cutover.
-const clientVersion = "go-tron/v0.3.0-dev"
 
 // Web3API implements the "web3" JSON-RPC namespace on the reflection-based
 // internal/rpc framework. It is the migration target for the hand-rolled
@@ -22,7 +18,7 @@ const clientVersion = "go-tron/v0.3.0-dev"
 type Web3API struct{}
 
 // ClientVersion serves web3_clientVersion.
-func (Web3API) ClientVersion() string { return clientVersion }
+func (Web3API) ClientVersion() string { return version.Web3ClientVersion() }
 
 // Sha3 serves web3_sha3: keccak256 of the input, returned as 0x-hex. The input
 // arrives as a 0x-hex string positional argument, mirroring the legacy handler
