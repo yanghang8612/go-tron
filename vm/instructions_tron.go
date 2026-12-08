@@ -1266,6 +1266,15 @@ func tvmWithdrawReward(tvm *TVM, addr tcommon.Address) {
 			return
 		}
 	}
+	currentVotes := tvmVoteEntriesFromAccount(acct)
+	// java-tron's repository.getAccount returns a detached AccountCapsule while
+	// adjustAllowance loads and stores a separate capsule, so the account-vote
+	// snapshot written below retains the pre-settlement allowance. Serialize it
+	// before either tvmAdjustAllowance mutates the cached account in place.
+	var accountVoteSnapshot []byte
+	if len(currentVotes) > 0 {
+		accountVoteSnapshot = tvmMarshalAccountVote(acct)
+	}
 	if beginCycle+1 == endCycle && beginCycle < currentCycle {
 		if votes := tvmReadSnapshotVotes(tvm.StateDB, beginCycle, addr); len(votes) > 0 {
 			tvmAdjustAllowance(tvm, addr, reward.ComputeVoterRewardTVM(tvm.StateDB, votes, beginCycle, endCycle))
@@ -1274,7 +1283,6 @@ func tvmWithdrawReward(tvm *TVM, addr tcommon.Address) {
 	}
 	endCycle = currentCycle
 
-	currentVotes := tvmVoteEntriesFromAccount(acct)
 	if len(currentVotes) == 0 {
 		_ = tvm.StateDB.WriteBeginCycle(addr.Bytes(), endCycle+1)
 		return
@@ -1284,8 +1292,8 @@ func tvmWithdrawReward(tvm *TVM, addr tcommon.Address) {
 	}
 	_ = tvm.StateDB.WriteBeginCycle(addr.Bytes(), endCycle)
 	_ = tvm.StateDB.WriteEndCycle(addr.Bytes(), endCycle+1)
-	if snap := tvmMarshalAccountVote(acct); snap != nil {
-		_ = tvm.StateDB.WriteCycleAccountVote(endCycle, addr.Bytes(), snap)
+	if accountVoteSnapshot != nil {
+		_ = tvm.StateDB.WriteCycleAccountVote(endCycle, addr.Bytes(), accountVoteSnapshot)
 	}
 }
 

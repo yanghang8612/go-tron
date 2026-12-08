@@ -1095,6 +1095,14 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		}
 		defer func() { err = errors.Join(err, closeScope()) }()
 	}
+	// Capture the journal mark before pre-tx block mutations (legacy state
+	// repairs and TIP-2935 writeHistoryBlockHash) so tx 0's domain-change flush
+	// includes them in flat temporal history on non-empty blocks instead of
+	// advancing changeSet.journalMark past them.
+	preTxDomainChangeMark := statedb.DomainChangeJournalMark()
+	if domainChanges != nil {
+		preTxDomainChangeMark = domainChanges.JournalMark()
+	}
 	repairActivated, repairErr := applyMainnetLegacyStateRepairs(statedb, block.Number(), block.Hash(), options.legacyStateRepairHook)
 	if repairErr != nil {
 		return nil, tcommon.Hash{}, repairErr
@@ -1289,6 +1297,9 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		}
 	}()
 	flushDomainChanges := func(txIndex int, mark int) error {
+		if txIndex == 0 && preTxDomainChangeMark < mark {
+			mark = preTxDomainChangeMark
+		}
 		if domainChanges != nil {
 			if err := domainChanges.FlushOrdinal(mark, uint64(txIndex)); err != nil {
 				return fmt.Errorf("tx %d domain changes: %w", txIndex, err)

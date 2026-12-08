@@ -9,6 +9,8 @@ import (
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
+	"github.com/tronprotocol/go-tron/core/types"
+	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 )
 
@@ -212,6 +214,153 @@ func TestWriteHistoryBlockHashMigratesOptimizedStorage(t *testing.T) {
 			}
 			if got, err := statedb.GetStateStrict(historyStorageAddress, slot); err != nil || got != parent {
 				t.Fatalf("strict value = %x, %v; want %x", got, err, parent)
+			}
+		})
+	}
+}
+
+// TestProcessBlockRecordsHistoryBlockHashInNonEmptyBlockDomainChanges is the
+// regression test for TIP-2935 history capture on non-empty blocks.
+// writeHistoryBlockHash runs before the transaction loop in processBlockWithOptions;
+// previously, tx 0 captured domainChangeMark after writeHistoryBlockHash and its
+// FlushOrdinal advanced changeSet.journalMark past the pre-tx storage write,
+// permanently dropping the BlockHashHistory slot pre-image from StateDomainChange
+// history on every non-empty block.
+func TestProcessBlockRecordsHistoryBlockHashInNonEmptyBlockDomainChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		optimized bool
+	}{
+		{name: "legacy", optimized: false},
+		{name: "optimized_key", optimized: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			diskdb := ethrawdb.NewMemoryDatabase()
+			stateDatabase := state.NewDatabase(diskdb)
+			statedb, err := state.New(tcommon.Hash{}, stateDatabase)
+			if err != nil {
+				t.Fatalf("state.New: %v", err)
+			}
+			dp := state.NewDynamicProperties()
+			if tc.optimized {
+				dp.Set("allow_optimize_tvm_storage_key", 1)
+			}
+
+			owner := testProcessorAddr(1)
+			receiver := testProcessorAddr(2)
+			witness := testProcessorAddr(0xff)
+			statedb.CreateAccount(owner, corepb.AccountType_Normal)
+			statedb.AddBalance(owner, 10_000_000)
+			statedb.CreateAccount(receiver, corepb.AccountType_Normal)
+			statedb.CreateAccount(witness, corepb.AccountType_Normal)
+			deployHistoryBlockHash(statedb, dp)
+			root, err := statedb.Commit()
+			if err != nil {
+				t.Fatalf("seed Commit: %v", err)
+			}
+			statedb, err = state.New(root, stateDatabase)
+			if err != nil {
+				t.Fatalf("state.New post-deploy: %v", err)
+			}
+
+			priorHash := tcommon.HexToHash("cafebabecafebabecafebabecafebabecafebabecafebabecafebabecafebabe")
+			writeHistoryBlockHash(statedb, dp, 1, priorHash)
+			root, err = statedb.Commit()
+			if err != nil {
+				t.Fatalf("seed ring Commit: %v", err)
+			}
+			statedb, err = state.New(root, stateDatabase)
+			if err != nil {
+				t.Fatalf("state.New post-ring: %v", err)
+			}
+
+			blockNum := historyServeWindow + 1
+			newParentHash := tcommon.HexToHash("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+			tx := makeTestTransferTx(1, 2, 1_000_000)
+			block := types.NewBlockFromPB(&corepb.Block{
+				BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{
+					Number:         int64(blockNum),
+					ParentHash:     newParentHash.Bytes(),
+					Timestamp:      3000,
+					WitnessAddress: witness.Bytes(),
+				}},
+				Transactions: []*corepb.Transaction{tx.Proto()},
+			})
+
+			historyDB := ethrawdb.NewMemoryDatabase()
+			begin, end, err := rawdb.NextStateTxRange(100, uint64(len(block.Transactions())))
+			if err != nil {
+				t.Fatalf("NextStateTxRange: %v", err)
+			}
+			stage, err := statedb.BeginDomainChangeStage(historyDB, &rawdb.StateTxRange{
+				BlockNum:   blockNum,
+				BlockHash:  block.Hash(),
+				BeginTxNum: begin,
+				EndTxNum:   end,
+			})
+			if err != nil {
+				t.Fatalf("BeginDomainChangeStage: %v", err)
+			}
+			if _, _, err := processBlock(
+				statedb, dp, block, diskdb, nil, 0,
+				params.DefaultBlockNumForEnergyLimit, false, tcommon.Hash{}, nil, nil,
+				stage, nil, nil, false, -1, nil,
+			); err != nil {
+				t.Fatalf("processBlock: %v", err)
+			}
+			if err := stage.FlushFinal(); err != nil {
+				t.Fatalf("FlushFinal: %v", err)
+			}
+
+			slotKey := uint64ToDataWord(0)
+			if got, err := statedb.GetStateStrict(historyStorageAddress, slotKey); err != nil || got != newParentHash {
+				t.Fatalf("live history slot = %s (%v), want %s", got.Hex(), err, newParentHash.Hex())
+			}
+
+			var wantRowKey []byte
+			if tc.optimized {
+				wantRowKey = state.OptimizedStorageRowKey(historyStorageAddress, slotKey, nil)
+			} else {
+				legacyKey := state.LegacyStorageRowKey(historyStorageAddress, slotKey, nil)
+				wantRowKey = legacyKey[:]
+			}
+
+			var (
+				foundHistorySlot bool
+				foundOwnerChange bool
+				gotPrev          tcommon.Hash
+				gotTxNum         uint64
+			)
+			if err := rawdb.IterateStateDomainChanges(historyDB, blockNum, func(change *rawdb.StateDomainChange) (bool, error) {
+				if change.FlatDomain == rawdb.StateFlatDomainKVLatest &&
+					change.Owner == historyStorageAddress &&
+					change.Domain == kvdomains.ContractStorage &&
+					bytes.Equal(change.Key, wantRowKey) {
+					foundHistorySlot = true
+					gotTxNum = change.TxNum
+					if !change.PrevExists {
+						t.Fatalf("history slot StateDomainChange missing PrevExists")
+					}
+					copy(gotPrev[:], change.Prev)
+				}
+				if change.FlatDomain == rawdb.StateFlatDomainAccountLatest && change.Owner == owner {
+					foundOwnerChange = true
+				}
+				return true, nil
+			}); err != nil {
+				t.Fatalf("IterateStateDomainChanges: %v", err)
+			}
+			if !foundHistorySlot {
+				t.Fatalf("StateDomainChange missing TIP-2935 BlockHashHistory slot write on non-empty block")
+			}
+			if gotPrev != priorHash {
+				t.Fatalf("history slot pre-value = %s, want %s", gotPrev.Hex(), priorHash.Hex())
+			}
+			if gotTxNum != begin {
+				t.Fatalf("history slot txNum = %d, want %d (beginTxNum)", gotTxNum, begin)
+			}
+			if !foundOwnerChange {
+				t.Fatalf("StateDomainChange missing tx 0 sender account change")
 			}
 		})
 	}

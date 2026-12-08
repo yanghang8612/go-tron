@@ -12,6 +12,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/reward"
 	"github.com/tronprotocol/go-tron/core/state"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	"google.golang.org/protobuf/proto"
 )
 
 func newVoteRewardTVM(t *testing.T) (*TVM, *state.StateDB, *state.DynamicProperties) {
@@ -414,5 +415,63 @@ func TestSelfDestructNoVotesNoRecord(t *testing.T) {
 
 	if rec := statedb.ReadVotes(contract); rec != nil {
 		t.Fatalf("no votes -> no cancellation record, got %v", rec)
+	}
+}
+
+// TestTvmWithdrawRewardAccountVoteSnapshotPreservesPreSettlementAllowance is the
+// regression test for java-tron VoteRewardUtil.withdrawReward parity:
+// repository.getAccount returns a detached AccountCapsule while adjustAllowance
+// mutates a separate copy, so the account-vote snapshot persisted at endCycle
+// must retain the pre-settlement allowance rather than leaking newly paid
+// rewards into the historical snapshot.
+func TestTvmWithdrawRewardAccountVoteSnapshotPreservesPreSettlementAllowance(t *testing.T) {
+	tvm, statedb, _ := newVoteRewardTVM(t) // currentCycle = 10
+	voter := voteRewardAddr(0x31)
+	witnessSnap := voteRewardAddr(0x32)
+	witnessCur := voteRewardAddr(0x33)
+
+	const initialAllowance = int64(50)
+	statedb.CreateAccount(voter, corepb.AccountType_Contract)
+	statedb.SetAllowance(voter, initialAllowance)
+	statedb.SetVotes(voter, []*corepb.Vote{{VoteAddress: witnessCur.Bytes(), VoteCount: 200}})
+
+	// Seed a pending snapshot at beginCycle=4, endCycle=5 (pays 100 from witnessSnap)
+	// plus active votes spanning [5, 10) (pays 600 from witnessCur).
+	snapRaw, err := proto.Marshal(&corepb.Account{
+		Address: voter.Bytes(),
+		Votes:   []*corepb.Vote{{VoteAddress: witnessSnap.Bytes(), VoteCount: 100}},
+	})
+	if err != nil {
+		t.Fatalf("marshal seed snapshot: %v", err)
+	}
+	_ = statedb.WriteBeginCycle(voter.Bytes(), 4)
+	_ = statedb.WriteEndCycle(voter.Bytes(), 5)
+	_ = statedb.WriteCycleAccountVote(4, voter.Bytes(), snapRaw)
+	_ = statedb.WriteWitnessVI(3, witnessSnap.Bytes(), new(big.Int))
+	_ = statedb.WriteWitnessVI(4, witnessSnap.Bytes(), reward.DecimalOfViReward)
+	_ = statedb.WriteWitnessVI(4, witnessCur.Bytes(), new(big.Int))
+	_ = statedb.WriteWitnessVI(9, witnessCur.Bytes(), new(big.Int).Mul(big.NewInt(3), reward.DecimalOfViReward))
+
+	tvmWithdrawReward(tvm, voter)
+
+	// Live account allowance receives 100 (snapshot cycle 4->5) + 600 (cycles 5->10).
+	const wantLiveAllowance = initialAllowance + 100 + 600
+	if got := statedb.GetAllowance(voter); got != wantLiveAllowance {
+		t.Fatalf("live allowance = %d, want %d", got, wantLiveAllowance)
+	}
+
+	raw := statedb.ReadCycleAccountVote(10, voter.Bytes())
+	if len(raw) == 0 {
+		t.Fatal("missing cycle 10 account-vote snapshot")
+	}
+	var gotSnap corepb.Account
+	if err := proto.Unmarshal(raw, &gotSnap); err != nil {
+		t.Fatalf("unmarshal cycle 10 account-vote snapshot: %v", err)
+	}
+	if gotSnap.Allowance != initialAllowance {
+		t.Fatalf("account-vote snapshot allowance = %d, want pre-settlement %d", gotSnap.Allowance, initialAllowance)
+	}
+	if len(gotSnap.Votes) != 1 || tcommon.BytesToAddress(gotSnap.Votes[0].VoteAddress) != witnessCur || gotSnap.Votes[0].VoteCount != 200 {
+		t.Fatalf("account-vote snapshot votes = %+v, want [%s:200]", gotSnap.Votes, witnessCur.Hex())
 	}
 }
