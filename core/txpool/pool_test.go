@@ -119,11 +119,34 @@ func TestTxPool_AddStripsRet(t *testing.T) {
 	if err := pool.Add(tx); err != nil {
 		t.Fatal(err)
 	}
-	if got := len(tx.Proto().Ret); got != 0 {
-		t.Fatalf("ret count after Add: got %d, want 0", got)
+	stored := pool.Get(hash)
+	if stored == nil {
+		t.Fatal("expected stored tx in pool")
 	}
-	if got := tx.Hash(); got != hash {
+	if got := len(stored.Proto().Ret); got != 0 {
+		t.Fatalf("stored ret count after Add: got %d, want 0", got)
+	}
+	if got := len(tx.Proto().Ret); got != 1 {
+		t.Fatalf("caller tx ret mutated in place: got %d, want 1", got)
+	}
+	if got := stored.Hash(); got != hash {
 		t.Fatalf("hash changed after stripping ret: got %x want %x", got, hash)
+	}
+}
+
+func TestTxPool_RejectsAuthsAndMultipleContracts(t *testing.T) {
+	pool := New()
+	withAuth := makeTx(2, 100)
+	withAuth.Proto().RawData.Auths = []*corepb.Authority{{}}
+	if err := pool.Add(withAuth); err != ErrAuthsNotAllowed {
+		t.Fatalf("expected ErrAuthsNotAllowed, got %v", err)
+	}
+
+	multiContract := makeTx(3, 100)
+	c := multiContract.Proto().RawData.Contract[0]
+	multiContract.Proto().RawData.Contract = append(multiContract.Proto().RawData.Contract, c)
+	if err := pool.Add(multiContract); err != ErrTooManyContracts {
+		t.Fatalf("expected ErrTooManyContracts, got %v", err)
 	}
 }
 

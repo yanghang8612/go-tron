@@ -62,6 +62,31 @@ func signerAddressHash(pubkey []byte) common.Hash {
 	return digest
 }
 
+// SigToAddressStrict recovers the TRON signer address using strict secp256k1
+// ECDSA recovery only (v in {0, 1}, no BouncyCastle fallback for s=0, s>=N,
+// or point-at-infinity). Used by non-historical network authentication paths
+// such as SR Fast-Forward Relay Hello verification (java-tron #7001).
+func SigToAddressStrict(hash, recoverySig []byte) (common.Address, error) {
+	if len(hash) != 32 {
+		return common.Address{}, fmt.Errorf("invalid message hash length %d, want 32", len(hash))
+	}
+	if len(recoverySig) != ethcrypto.SignatureLength {
+		return common.Address{}, fmt.Errorf("invalid signature length %d, want %d", len(recoverySig), ethcrypto.SignatureLength)
+	}
+	if recoverySig[ethcrypto.RecoveryIDOffset] > 1 {
+		return common.Address{}, fmt.Errorf("invalid recovery id %d", recoverySig[ethcrypto.RecoveryIDOffset])
+	}
+	pubBytes, err := ethcrypto.Ecrecover(hash, recoverySig)
+	if err != nil {
+		return common.Address{}, err
+	}
+	digest := signerAddressHash(pubBytes[1:])
+	var addr common.Address
+	addr[0] = common.AddressPrefixMainnet
+	copy(addr[1:], digest[12:])
+	return addr, nil
+}
+
 // SigToAddressJavaCompat recovers the TRON signer address from a transaction
 // signature, reproducing java-tron's ECKey.signatureToAddress EXACTLY —
 // including the point-at-infinity quirk that go-ethereum/decred reject.

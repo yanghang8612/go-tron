@@ -24,6 +24,8 @@ const (
 var (
 	ErrNoContract                = errors.New("transaction has no contract")
 	ErrContractSizeNotEqualToOne = errors.New("transaction contract size should be exactly 1")
+	ErrTransactionHasAuths       = errors.New("transaction auths are not supported")
+	ErrInvalidTxSignatureLength  = errors.New("transaction signature length out of range")
 	ErrTransactionRetCount       = errors.New("transaction result count exceeds contract count")
 	ErrTransactionRetMissing     = errors.New("transaction vm result missing")
 	ErrTransactionRetMismatch    = errors.New("transaction vm result mismatch")
@@ -351,6 +353,30 @@ func ValidateTxVMContractRet(tx *types.Transaction, actual corepb.Transaction_Re
 	expected := ret[0].GetContractRet()
 	if expected != actual {
 		return fmt.Errorf("%w: tx %s expected %s actual %s", ErrTransactionRetMismatch, tx.Hash(), expected, actual)
+	}
+	return nil
+}
+
+const (
+	// MinECDSASignatureLength and MaxECDSASignatureLength match java-tron
+	// SignUtils.isValidLength (PER_SIGN_LENGTH = 65, MAX_PER_SIGN_LENGTH = 68).
+	MinECDSASignatureLength = 65
+	MaxECDSASignatureLength = 68
+)
+
+// ValidateTxSignatureLength mirrors java-tron SignUtils.isValidLength:
+// ECDSA signatures accepted on network/API ingress must be 65..68 bytes.
+func ValidateTxSignatureLength(sig []byte) bool {
+	return len(sig) >= MinECDSASignatureLength && len(sig) <= MaxECDSASignatureLength
+}
+
+// ValidateTxAuths rejects deprecated raw_data.auths entries (Zellic 3.7 / #7064).
+func ValidateTxAuths(tx *types.Transaction) error {
+	if tx == nil || tx.Proto() == nil || tx.Proto().RawData == nil {
+		return nil
+	}
+	if len(tx.Proto().RawData.Auths) > 0 {
+		return ErrTransactionHasAuths
 	}
 	return nil
 }

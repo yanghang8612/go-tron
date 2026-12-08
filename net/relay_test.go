@@ -138,8 +138,8 @@ func TestRelayServiceHelloFillVerifyReplayAndDirectBroadcast(t *testing.T) {
 		peer:        peer,
 		connState:   peerStateHandshaked,
 		witnessAddr: srAddr,
-		isRelayPeer: true,
 	}
+	ps.isRelayPeer.Store(true)
 	h.mu.Lock()
 	h.peers[peer.ID()] = ps
 	h.mu.Unlock()
@@ -294,10 +294,10 @@ func TestRelayEndToEndSRBidirectionalAndMaintenanceRevocation(t *testing.T) {
 	if !relaySrv.IsTrustedPeer(rSr1Peer) || !relaySrv.IsTrustedPeer(rSr2Peer) {
 		t.Fatal("expected relay server to trust both authenticated SRs after Hello")
 	}
-	if sr1PS := sr1H.lookupPeerState(sr1Peer); sr1PS == nil || !sr1PS.isFastForwardRelay {
+	if sr1PS := sr1H.lookupPeerState(sr1Peer); sr1PS == nil || !sr1PS.isFastForwardRelay.Load() {
 		t.Fatal("expected sr1 to mark configured outbound relay peer with isFastForwardRelay")
 	}
-	if sr2PS := sr2H.lookupPeerState(sr2Peer); sr2PS == nil || !sr2PS.isFastForwardRelay {
+	if sr2PS := sr2H.lookupPeerState(sr2Peer); sr2PS == nil || !sr2PS.isFastForwardRelay.Load() {
 		t.Fatal("expected sr2 to mark configured outbound relay peer with isFastForwardRelay")
 	}
 
@@ -339,7 +339,9 @@ func TestRelayEndToEndSRBidirectionalAndMaintenanceRevocation(t *testing.T) {
 	sr1RevokePeer.Start()
 	defer sr1RevokePeer.Stop()
 	sr1H.mu.Lock()
-	sr1H.peers[sr1RevokePeer.ID()] = &peerState{peer: sr1RevokePeer, connState: peerStateHandshaked, isFastForwardRelay: true}
+	revokePS := &peerState{peer: sr1RevokePeer, connState: peerStateHandshaked}
+	revokePS.isFastForwardRelay.Store(true)
+	sr1H.peers[sr1RevokePeer.ID()] = revokePS
 	sr1H.mu.Unlock()
 	rFromSr1DiscCh := make(chan corepb.ReasonCode, 1)
 	go func() {

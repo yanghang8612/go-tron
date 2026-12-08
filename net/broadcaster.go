@@ -206,9 +206,21 @@ func (bs *BroadcastService) cacheBlock(block *types.Block) {
 			bs.txCacheB = bs.txCacheA
 			bs.txCacheA = make(map[tcommon.Hash]*types.Transaction)
 		}
-		bs.txCacheA[th] = tx
+		bs.txCacheA[th] = cleanTxForRelay(tx)
 	}
 	bs.mu.Unlock()
+}
+
+// cleanTxForRelay returns a transaction safe to cache and serve on P2P
+// FETCH_INV_DATA(TRX) without retaining execution results (Ret) or mutating
+// the caller's original Transaction protobuf (java-tron #7050).
+func cleanTxForRelay(tx *types.Transaction) *types.Transaction {
+	if tx == nil || tx.Proto() == nil || len(tx.Proto().Ret) == 0 {
+		return tx
+	}
+	cp := *tx.Proto()
+	cp.Ret = nil
+	return types.NewTransactionFromPB(&cp)
 }
 
 // GetCachedBlock returns a recently broadcast block by hash so peers fetching a
@@ -282,7 +294,7 @@ func (bs *BroadcastService) cacheTx(tx *types.Transaction) {
 		bs.txCacheB = bs.txCacheA
 		bs.txCacheA = make(map[tcommon.Hash]*types.Transaction)
 	}
-	bs.txCacheA[hash] = tx
+	bs.txCacheA[hash] = cleanTxForRelay(tx)
 }
 
 // GetCachedTx returns a recently broadcast transaction by hash when it has
@@ -389,13 +401,20 @@ func (bs *BroadcastService) flush() {
 		}
 	}
 
-	for k, ids := range batches {
-		inv := &corepb.Inventory{Type: k.invType, Ids: ids}
-		if data, err := proto.Marshal(inv); err == nil {
-			if onSpread != nil {
-				onSpread(k.peer, k.invType, batchHashes[k])
+	// Prioritize BLOCK inventory batches before TRX batches (java-tron #7106)
+	// so transaction bursts cannot delay block announcements in peer write queues.
+	for _, invType := range []corepb.Inventory_InventoryType{corepb.Inventory_BLOCK, corepb.Inventory_TRX} {
+		for k, ids := range batches {
+			if k.invType != invType {
+				continue
 			}
-			k.peer.Send(p2p.MsgInventory, data)
+			inv := &corepb.Inventory{Type: k.invType, Ids: ids}
+			if data, err := proto.Marshal(inv); err == nil {
+				if onSpread != nil {
+					onSpread(k.peer, k.invType, batchHashes[k])
+				}
+				k.peer.Send(p2p.MsgInventory, data)
+			}
 		}
 	}
 }

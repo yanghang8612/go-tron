@@ -1,6 +1,7 @@
 package net
 
 import (
+	"errors"
 	gnet "net"
 	"testing"
 	"time"
@@ -163,14 +164,33 @@ func TestMultiPeerSyncPausesAtFailedBlockInBufferedRange(t *testing.T) {
 	if got := bc.CurrentBlock().Number(); got != 1 {
 		t.Fatalf("head after partial buffered range failure = %d, want 1", got)
 	}
-	paused, atNum, _, err := ss.PausedStatus()
-	if !paused || atNum != 2 || err == nil {
-		t.Fatalf("paused=%v at=%d err=%v, want paused at block 2", paused, atNum, err)
+	// A corrupt Peer:nil staged block failing a block-validation error (bad
+	// parent hash) must be purged from buffer & staged DB rather than latching
+	// permanent sticky pauseSync (Zellic 3.13 / java-tron #7093).
+	if paused, _, _, _ := ss.PausedStatus(); paused {
+		t.Fatal("expected corrupt Peer:nil staged block validation error to purge without latching sticky pauseSync")
+	}
+	ss.mu.Lock()
+	_, stillBuffered := ss.blockBuffer[2]
+	ss.mu.Unlock()
+	if stillBuffered {
+		t.Fatal("expected corrupt Peer:nil block 2 to be evicted from blockBuffer")
+	}
+	if _, ok, err := rawdb.ReadSyncStagedBlockRaw(bc.DB(), 2); err != nil || ok {
+		t.Fatalf("expected corrupt staged block 2 deleted from DB, got ok=%v err=%v", ok, err)
 	}
 	if got := ss.stats.CurrentSnapshot().TotalBlocks; got != 1 {
 		t.Fatalf("sync stats total blocks after partial range = %d, want 1", got)
 	}
 	assertSyncPipelineProgress(t, bc.DB(), block1)
+
+	// Genuine non-validation local/storage errors must still latch PauseGate.
+	storageErr := errors.New("simulated local disk I/O error")
+	syncImportBatchRunApplier{service: ss}.PauseImport(nil, 2, storageErr)
+	paused, atNum, _, err := ss.PausedStatus()
+	if !paused || atNum != 2 || !errors.Is(err, storageErr) {
+		t.Fatalf("paused=%v at=%d err=%v, want paused at block 2 with storageErr", paused, atNum, err)
+	}
 }
 
 func TestSyncStageProgressCollectorKeepsLatestAppliedStage(t *testing.T) {

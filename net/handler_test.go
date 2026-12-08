@@ -505,11 +505,15 @@ func TestHandleInventoryIsolationDedupAndAdvBlockGuards(t *testing.T) {
 		t.Fatalf("expected future adv block to be dropped, head=%d", bc.CurrentBlock().Number())
 	}
 
-	// 4) Legacy MsgPing responds with RLP 0xC0 Pong payload.
+	// 4) Obsolete MsgPing (0x22) is rejected with BAD_PROTOCOL (java-tron #7127).
 	h.OnMessage(p2, p2p.MsgPing, nil)
-	pongCode, pongPayload, okPong := readAppFrameFromPipe(t, c4)
-	if !okPong || pongCode != p2p.MsgPong || !bytes.Equal(pongPayload, []byte{0xC0}) {
-		t.Fatalf("expected MsgPong with 0xC0, got ok=%v code=%#x payload=%x", okPong, pongCode, pongPayload)
+	discCode, discPayload, okDisc := readAppFrameFromPipe(t, c4)
+	if !okDisc || discCode != p2p.MsgDisconnect {
+		t.Fatalf("expected MsgDisconnect on obsolete MsgPing, got ok=%v code=%#x", okDisc, discCode)
+	}
+	var discMsg corepb.DisconnectMessage
+	if err := proto.Unmarshal(discPayload, &discMsg); err != nil || discMsg.Reason != corepb.ReasonCode_BAD_PROTOCOL {
+		t.Fatalf("expected BAD_PROTOCOL disconnect on MsgPing, got reason=%v err=%v", discMsg.Reason, err)
 	}
 }
 
@@ -1143,11 +1147,14 @@ func TestHandleBlockUnlinkedTriggersSyncAndUpdatesPeerHead(t *testing.T) {
 	h.mu.Unlock()
 
 	// Send a requested advertised block whose parent is missing (number=5 > localHead=0).
-	blk := stubBlock(5, tcommon.Hash{0xaa, 0xbb})
+	var parentHash tcommon.Hash
+	binary.BigEndian.PutUint64(parentHash[:8], 4)
+	parentHash[31] = 0xaa
+	blk := stubBlock(5, parentHash)
 	h.mu.RLock()
 	ps := h.peers[peer.ID()]
 	h.mu.RUnlock()
-	ps.recordAdvRequest(blk.Hash(), time.Now())
+	ps.recordAdvRequestForType(corepb.Inventory_BLOCK, blk.Hash(), time.Now())
 
 	rawBlk, err := proto.Marshal(blk.Proto())
 	if err != nil {
@@ -1301,17 +1308,27 @@ func TestHandleInventoryUpdatesPeerHeadActivityAndSkipsKhaosOrphans(t *testing.T
 	// Drain any outbound FETCH_INV_DATA triggered for invSpoof before testing orphan skip.
 	_, _, _ = readAppFrameFromPipe(t, c4)
 
-	// Unlinked block parked in KhaosDB must be skipped by handleInventory.
-	orphan := stubBlock(7, tcommon.Hash{0xcc})
-	_ = bc.InsertBlock(orphan) // ErrUnlinkedBlock -> parked in KhaosDB.miniUnlinkedStore
-	if !bc.HasBlockInKhaosDB(orphan.Hash()) {
-		t.Fatal("expected orphan block parked in KhaosDB")
+	// Linked side-chain block in KhaosDB must be skipped by handleInventory.
+	forkB1 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:     1,
+				Timestamp:  99999,
+				ParentHash: bc.GetBlockByNumber(0).Hash().Bytes(),
+			},
+		},
+	})
+	if err := bc.InsertBlock(forkB1); err != nil {
+		t.Fatalf("insert linked side-chain fork block: %v", err)
 	}
-	orphanHash := orphan.Hash()
-	invOrphan, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{orphanHash[:]}})
-	h.handleInventory(p2, ps2, invOrphan)
+	if !bc.HasBlockInKhaosDB(forkB1.Hash()) {
+		t.Fatal("expected side-chain fork block present in KhaosDB")
+	}
+	forkHash := forkB1.Hash()
+	invFork, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{forkHash[:]}})
+	h.handleInventory(p2, ps2, invFork)
 	if code, _, ok := readAppFrameFromPipe(t, c4); ok {
-		t.Fatalf("expected handleInventory to skip KhaosDB orphan block, got outbound code=%#x", code)
+		t.Fatalf("expected handleInventory to skip KhaosDB side-chain block, got outbound code=%#x", code)
 	}
 }
 

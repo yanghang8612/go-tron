@@ -25,9 +25,11 @@ const (
 var log = gtronlog.NewModule("core/txpool")
 
 var (
-	ErrPoolFull     = errors.New("transaction pool is full")
-	ErrAlreadyKnown = errors.New("transaction already in pool")
-	ErrNoContract   = errors.New("transaction has no contract")
+	ErrPoolFull         = errors.New("transaction pool is full")
+	ErrAlreadyKnown     = errors.New("transaction already in pool")
+	ErrNoContract       = errors.New("transaction has no contract")
+	ErrTooManyContracts = errors.New("transaction contract size should be exactly 1")
+	ErrAuthsNotAllowed  = errors.New("transaction auths are not supported")
 	// ErrExchangeRejected mirrors java-tron Manager.pushTransaction's
 	// reject for ExchangeTransactionContract while TIP-836 is disabled.
 	ErrExchangeRejected = errors.New("ExchangeTransactionContract is rejected")
@@ -79,15 +81,26 @@ func (pool *TxPool) now() time.Time {
 
 // Add validates and adds a transaction to the pool.
 func (pool *TxPool) Add(tx *types.Transaction) error {
-	if tx.Contract() == nil {
+	if tx == nil || tx.Proto() == nil || tx.Proto().RawData == nil || len(tx.Proto().RawData.Contract) == 0 {
 		return ErrNoContract
+	}
+	if len(tx.Proto().RawData.Contract) != 1 {
+		return ErrTooManyContracts
+	}
+	if len(tx.Proto().RawData.Auths) > 0 {
+		return ErrAuthsNotAllowed
 	}
 	if tx.ContractType() == corepb.Transaction_Contract_ExchangeTransactionContract &&
 		(pool.allowExchange == nil || !pool.allowExchange()) {
 		return ErrExchangeRejected
 	}
-	if tx.Proto() != nil {
-		tx.Proto().Ret = nil
+	if len(tx.Proto().Ret) > 0 {
+		// Copy outer Transaction message before clearing Ret so callers
+		// retaining the original transaction (e.g., pending execution results
+		// or block assembly) are never mutated in place (java-tron #7050).
+		cp := *tx.Proto()
+		cp.Ret = nil
+		tx = types.NewTransactionFromPB(&cp)
 	}
 
 	hash := tx.Hash()

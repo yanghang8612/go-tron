@@ -71,34 +71,74 @@ func TestKhaosDB_Push_Duplicate(t *testing.T) {
 	}
 }
 
-func TestKhaosDB_Push_Unlinked_ThenPromoted(t *testing.T) {
+func TestKhaosDB_Push_UnlinkedRejectedWithoutRetaining(t *testing.T) {
 	k := NewKhaosDB()
 	chain := chainOfBlocks(5)
 	k.Start(chain[0])
-	k.Push(chain[1])
+	if _, err := k.Push(chain[1]); err != nil {
+		t.Fatal(err)
+	}
 
-	// Push block 3 before block 2 → unlinked.
+	// Push block 3 before block 2 → unlinked and NOT cached (java-tron #7047).
 	_, err := k.Push(chain[3])
 	if err != ErrUnlinkedBlock {
 		t.Fatalf("want ErrUnlinkedBlock, got %v", err)
 	}
-	if k.ContainsInMiniStore(chain[3].Hash()) {
-		t.Fatal("unlinked block should not be in miniStore")
-	}
-	if !k.ContainsBlock(chain[3].Hash()) {
-		t.Fatal("unlinked block should be in miniUnlinkedStore")
+	if k.ContainsBlock(chain[3].Hash()) {
+		t.Fatal("unlinked block must not be retained in KhaosDB")
 	}
 
-	// Now push block 2 → block 3 should be promoted automatically.
-	_, err = k.Push(chain[2])
-	if err != nil {
+	// Pushing block 2 links cleanly, and block 3 can then be pushed normally.
+	if _, err := k.Push(chain[2]); err != nil {
 		t.Fatalf("push block 2: %v", err)
 	}
-	if !k.ContainsInMiniStore(chain[3].Hash()) {
-		t.Fatal("block 3 should have been promoted to miniStore after block 2 arrived")
+	if _, err := k.Push(chain[3]); err != nil {
+		t.Fatalf("push block 3 after parent: %v", err)
 	}
 	if k.Head().Number() != 3 {
 		t.Fatalf("head should be 3, got %d", k.Head().Number())
+	}
+}
+
+func TestKhaosDB_ZeroParentHashAndCanonicalHeadPinning(t *testing.T) {
+	k := NewKhaosDB()
+	k.SetMaxSize(4)
+	chain := chainOfBlocks(6)
+	k.Start(chain[0])
+	k.SetCanonicalHead(chain[0])
+	for i := 1; i <= 3; i++ {
+		if _, err := k.Push(chain[i]); err != nil {
+			t.Fatalf("push %d: %v", i, err)
+		}
+		k.SetCanonicalHead(chain[i])
+	}
+
+	// Zellic 3.26: zero parent hash must be rejected once head != nil.
+	zeroParent := makeKhaosTestBlock(100, tcommon.Hash{})
+	if _, err := k.Push(zeroParent); err != ErrUnlinkedBlock {
+		t.Fatalf("expected ErrUnlinkedBlock for zero parent hash, got %v", err)
+	}
+
+	// Zellic 3.1: pushing a long uncommitted fork taller than maxCapacity must
+	// NEVER evict the pinned canonical head (chain[3]).
+	parent := chain[3].Hash()
+	for h := uint64(4); h <= 15; h++ {
+		fb := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:     int64(h),
+					ParentHash: parent.Bytes(),
+					Timestamp:  int64(h * 999),
+				},
+			},
+		})
+		if _, err := k.Push(fb); err != nil {
+			t.Fatalf("push fork %d: %v", h, err)
+		}
+		parent = fb.Hash()
+	}
+	if !k.ContainsBlock(chain[3].Hash()) {
+		t.Fatal("pinned canonical head was evicted by uncommitted fork (Zellic 3.1)")
 	}
 }
 
@@ -427,22 +467,24 @@ func TestKhaosDB_EvictedBlocksAreCollectable(t *testing.T) {
 	}
 }
 
-// Verify ContainsBlock and GetBlock cover both stores.
+// Verify ContainsBlock and GetBlock cover linked blocks and reject orphans.
 func TestKhaosDB_GetBlock(t *testing.T) {
 	k := NewKhaosDB()
 	chain := chainOfBlocks(2)
 	k.Start(chain[0])
 	k.Push(chain[1])
 
-	// Unlinked block.
+	// Unlinked block is rejected and not retained (#7047).
 	orphan := makeKhaosTestBlock(99, tcommon.HexToHash(fmt.Sprintf("%064d", 99)))
-	k.Push(orphan) // lands in unlinked store
+	if _, err := k.Push(orphan); err != ErrUnlinkedBlock {
+		t.Fatalf("expected ErrUnlinkedBlock for orphan, got %v", err)
+	}
 
 	if k.GetBlock(chain[1].Hash()) == nil {
 		t.Error("block 1 should be retrievable from miniStore")
 	}
-	if k.GetBlock(orphan.Hash()) == nil {
-		t.Error("orphan should be retrievable from miniUnlinkedStore")
+	if k.GetBlock(orphan.Hash()) != nil {
+		t.Error("unlinked orphan must not be retained in KhaosDB")
 	}
 	if k.GetBlock(tcommon.Hash{0xff}) != nil {
 		t.Error("unknown hash should return nil")

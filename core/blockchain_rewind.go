@@ -1082,6 +1082,7 @@ func (bc *BlockChain) resetRuntimeStateLocked(head *types.Block, root tcommon.Ha
 	bc.lastInsertNano.Store(time.Now().UnixNano())
 	bc.khaosDB = NewKhaosDB()
 	bc.khaosDB.Start(head)
+	bc.khaosDB.SetCanonicalHead(head)
 	bc.activeWitnesses.Store([]tcommon.Address(nil))
 	bc.previousActiveWitnesses.Store([]tcommon.Address(nil))
 	bc.reloadActiveWitnesses(root)

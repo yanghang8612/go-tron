@@ -51,26 +51,34 @@ func (s *khaosStore) setMaxCapacity(n int) {
 	s.mu.Unlock()
 }
 
-func (s *khaosStore) insert(kb *KhaosBlock, headNum uint64) {
+func (s *khaosStore) insert(kb *KhaosBlock, evictAnchor uint64, pinnedHash tcommon.Hash) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.byHash[kb.id] = kb
-	s.byNum[kb.num] = append(s.byNum[kb.num], kb)
-	// Evict entries older than the window. Use the prospective head (whichever is
-	// higher: current head or the block being inserted) so the window is always
-	// exactly maxCapacity blocks after each insert.
-	effectiveHead := headNum
-	if kb.num > effectiveHead {
-		effectiveHead = kb.num
+	if _, exists := s.byHash[kb.id]; !exists {
+		s.byHash[kb.id] = kb
+		s.byNum[kb.num] = append(s.byNum[kb.num], kb)
 	}
-	if effectiveHead >= uint64(s.maxCapacity) {
-		threshold := effectiveHead - uint64(s.maxCapacity)
+	// Evict entries older than the window relative to evictAnchor. When a
+	// canonical head is pinned (Zellic 3.1), evictAnchor stays anchored to
+	// canonicalHead so an uncommitted fork taller than canonicalHead cannot
+	// evict the canonical head or its unfinalized spine.
+	if evictAnchor >= uint64(s.maxCapacity) {
+		threshold := evictAnchor - uint64(s.maxCapacity)
 		for num := range s.byNum {
 			if num <= threshold {
-				for _, evicted := range s.byNum[num] {
-					delete(s.byHash, evicted.id)
+				var kept []*KhaosBlock
+				for _, candidate := range s.byNum[num] {
+					if pinnedHash != (tcommon.Hash{}) && candidate.id == pinnedHash {
+						kept = append(kept, candidate)
+						continue
+					}
+					delete(s.byHash, candidate.id)
 				}
-				delete(s.byNum, num)
+				if len(kept) > 0 {
+					s.byNum[num] = kept
+				} else {
+					delete(s.byNum, num)
+				}
 			}
 		}
 	}
@@ -123,13 +131,17 @@ func (s *khaosStore) empty() bool {
 }
 
 // KhaosDB is the in-memory fork-aware block buffer. It tracks a sliding window
-// of recent blocks across all competing chain tips, enabling fork detection and
-// LCA computation. Mirrors java-tron's KhaosDatabase.
+// of recent linked blocks across competing chain tips, enabling fork detection
+// and LCA computation. Mirrors java-tron 4.8.3 KhaosDatabase (#7047): unlinked
+// blocks with missing parents are rejected immediately without caching, and
+// the committed canonical head is pinned so uncommitted forks cannot evict it
+// (Zellic 3.1, 3.26).
 type KhaosDB struct {
-	mu               sync.RWMutex
-	miniStore        *khaosStore
-	miniUnlinkedStore *khaosStore
-	head             *KhaosBlock
+	mu              sync.RWMutex
+	miniStore       *khaosStore
+	head            *KhaosBlock
+	canonicalHead   *KhaosBlock
+	canonicalPinned bool
 }
 
 const khaosDefaultCapacity = 1024
@@ -137,8 +149,7 @@ const khaosDefaultCapacity = 1024
 // NewKhaosDB creates an empty KhaosDB.
 func NewKhaosDB() *KhaosDB {
 	return &KhaosDB{
-		miniStore:        newKhaosStore(khaosDefaultCapacity),
-		miniUnlinkedStore: newKhaosStore(khaosDefaultCapacity),
+		miniStore: newKhaosStore(khaosDefaultCapacity),
 	}
 }
 
@@ -147,17 +158,40 @@ func (k *KhaosDB) Start(block *types.Block) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	kb := &KhaosBlock{block: block, id: block.Hash(), num: block.Number()}
-	k.miniStore.insert(kb, kb.num)
+	k.miniStore.insert(kb, kb.num, kb.id)
 	k.head = kb
+	if k.canonicalPinned {
+		k.canonicalHead = kb
+	}
 }
 
-// SetMaxSize sets the sliding-window capacity on both stores.
+// SetCanonicalHead pins the committed canonical chain head in KhaosDB so
+// eviction stays anchored to committed canonical progress and never evicts
+// canonicalHead when longer uncommitted forks are pushed (Zellic 3.1).
+func (k *KhaosDB) SetCanonicalHead(block *types.Block) {
+	if k == nil || block == nil {
+		return
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	kb := k.miniStore.getByHash(block.Hash())
+	if kb == nil {
+		kb = &KhaosBlock{block: block, id: block.Hash(), num: block.Number()}
+	}
+	k.canonicalPinned = true
+	k.canonicalHead = kb
+	k.miniStore.insert(kb, kb.num, kb.id)
+	if k.head == nil || kb.num >= k.head.num {
+		k.head = kb
+	}
+}
+
+// SetMaxSize sets the sliding-window capacity on miniStore.
 func (k *KhaosDB) SetMaxSize(n int) {
 	if n < 1 {
 		n = 1
 	}
 	k.miniStore.setMaxCapacity(n)
-	k.miniUnlinkedStore.setMaxCapacity(n)
 }
 
 // Push adds a block to KhaosDB, linking it to its parent if known.
@@ -168,13 +202,15 @@ func (k *KhaosDB) Push(block *types.Block) (*types.Block, error) {
 	defer k.mu.Unlock()
 
 	kb := &KhaosBlock{block: block, id: block.Hash(), num: block.Number()}
-	zeroHash := (tcommon.Hash{})
 	parentHash := block.ParentHash()
 
-	if k.head != nil && parentHash != zeroHash {
+	// Once initialized (k.head != nil), EVERY pushed block—including one whose
+	// parentHash happens to be all-zero (Zellic 3.26)—must link to an existing
+	// parent in miniStore with num == parent.num + 1. Unlinked blocks are never
+	// retained (#7047).
+	if k.head != nil {
 		parent := k.miniStore.getByHash(parentHash)
 		if parent == nil {
-			k.miniUnlinkedStore.insert(kb, k.head.num)
 			return nil, ErrUnlinkedBlock
 		}
 		if block.Number() != parent.num+1 {
@@ -182,56 +218,20 @@ func (k *KhaosDB) Push(block *types.Block) (*types.Block, error) {
 		}
 	}
 
-	var headNum uint64
-	if k.head != nil {
-		headNum = k.head.num
+	evictAnchor := kb.num
+	var pinnedHash tcommon.Hash
+	if k.canonicalPinned && k.canonicalHead != nil {
+		evictAnchor = k.canonicalHead.num
+		pinnedHash = k.canonicalHead.id
+	} else if k.head != nil && k.head.num > evictAnchor {
+		evictAnchor = k.head.num
 	}
-	k.miniStore.insert(kb, headNum)
+	k.miniStore.insert(kb, evictAnchor, pinnedHash)
 	if k.head == nil || kb.num > k.head.num {
 		k.head = kb
 	}
 
-	// Promote any previously unlinked blocks whose parent just arrived.
-	k.promoteUnlinked(kb)
-
 	return k.head.block, nil
-}
-
-// promoteUnlinked scans miniUnlinkedStore for blocks whose parent is now available.
-// Must be called with k.mu held.
-func (k *KhaosDB) promoteUnlinked(parent *KhaosBlock) {
-	// Collect candidate num = parent.num+1 from unlinked store.
-	childNum := parent.num + 1
-	k.miniUnlinkedStore.mu.Lock()
-	var promote []*KhaosBlock
-	for _, kb := range k.miniUnlinkedStore.byNum[childNum] {
-		if kb.ParentHash() == parent.id {
-			promote = append(promote, kb)
-		}
-	}
-	for _, kb := range promote {
-		delete(k.miniUnlinkedStore.byHash, kb.id)
-		list := k.miniUnlinkedStore.byNum[childNum]
-		for i, b := range list {
-			if b.id == kb.id {
-				k.miniUnlinkedStore.byNum[childNum] = append(list[:i], list[i+1:]...)
-				break
-			}
-		}
-		if len(k.miniUnlinkedStore.byNum[childNum]) == 0 {
-			delete(k.miniUnlinkedStore.byNum, childNum)
-		}
-	}
-	k.miniUnlinkedStore.mu.Unlock()
-
-	for _, kb := range promote {
-		k.miniStore.insert(kb, k.head.num)
-		if kb.num > k.head.num {
-			k.head = kb
-		}
-		// Recurse: this newly promoted block may unblock further children.
-		k.promoteUnlinked(kb)
-	}
 }
 
 // resolveParent returns the in-window parent of kb, or nil if that parent has
@@ -295,13 +295,15 @@ func (k *KhaosDB) GetBranch(hash1, hash2 tcommon.Hash) (branch1, branch2 []*Khao
 	return branch1, branch2, nil
 }
 
-// RemoveBlk removes a block from miniStore or miniUnlinkedStore, then
-// recomputes head only if the removed block was the current head in miniStore.
+// RemoveBlk removes a block from miniStore (never removing the pinned canonical
+// head), then recomputes head only if the removed block was the current head.
 func (k *KhaosDB) RemoveBlk(hash tcommon.Hash) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if k.canonicalPinned && k.canonicalHead != nil && k.canonicalHead.id == hash {
+		return
+	}
 	if !k.miniStore.remove(hash) {
-		k.miniUnlinkedStore.remove(hash)
 		return
 	}
 	if k.head != nil && k.head.id != hash {
@@ -316,6 +318,9 @@ func (k *KhaosDB) RemoveBlk(hash tcommon.Hash) {
 		break
 	}
 	k.miniStore.mu.Unlock()
+	if newHead == nil && k.canonicalPinned {
+		newHead = k.canonicalHead
+	}
 	k.head = newHead
 }
 
@@ -338,17 +343,23 @@ func (k *KhaosDB) Pop() bool {
 // SetHead sets the in-memory head to the KhaosBlock for the given block.
 // Used in error-recovery paths.
 func (k *KhaosDB) SetHead(block *types.Block) {
+	if k == nil || block == nil {
+		return
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	kb := k.miniStore.getByHash(block.Hash())
 	if kb != nil {
 		k.head = kb
+	} else if k.canonicalPinned && k.canonicalHead != nil && k.canonicalHead.id == block.Hash() {
+		k.miniStore.insert(k.canonicalHead, k.canonicalHead.num, k.canonicalHead.id)
+		k.head = k.canonicalHead
 	}
 }
 
-// ContainsBlock returns true if the hash is in either store.
+// ContainsBlock returns true if the hash is in miniStore.
 func (k *KhaosDB) ContainsBlock(hash tcommon.Hash) bool {
-	return k.miniStore.getByHash(hash) != nil || k.miniUnlinkedStore.getByHash(hash) != nil
+	return k.miniStore.getByHash(hash) != nil
 }
 
 // ContainsInMiniStore returns true if the hash is in the linked store.
@@ -356,12 +367,9 @@ func (k *KhaosDB) ContainsInMiniStore(hash tcommon.Hash) bool {
 	return k.miniStore.getByHash(hash) != nil
 }
 
-// GetBlock returns the block for the given hash from either store, or nil.
+// GetBlock returns the block for the given hash from miniStore, or nil.
 func (k *KhaosDB) GetBlock(hash tcommon.Hash) *types.Block {
 	if kb := k.miniStore.getByHash(hash); kb != nil {
-		return kb.block
-	}
-	if kb := k.miniUnlinkedStore.getByHash(hash); kb != nil {
 		return kb.block
 	}
 	return nil

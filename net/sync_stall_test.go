@@ -147,31 +147,41 @@ func TestUnrequestedSyncPeerBlockDoesNotPauseOrDrainBatch(t *testing.T) {
 }
 
 // TestChainInventorySkipsKhaosDBOrphans verifies HandleChainInventory's
-// dedup filter drops block IDs we already buffer as orphans in KhaosDB.
-// Without the filter step a subsequent FETCH_INV_DATA would re-request
-// blocks java-tron has already sent us, triggering its syncBlockIdCache
-// check → BAD_PROTOCOL disconnect → loss of every peer. The orphans
-// themselves do not need refetching: once the gap parent arrives KhaosDB
-// promoteUnlinked cascades them into miniStore and InsertBlock's
-// switchFork applies the stretch in topological order.
+// dedup filter drops block IDs already present on a linked side-chain in KhaosDB.
 func TestChainInventorySkipsKhaosDBOrphans(t *testing.T) {
 	bc := makeTestChain(t)
 	ss := NewSyncService(bc, nil)
 
-	// Plant orphans into KhaosDB.miniUnlinkedStore by InsertBlock'ing
-	// blocks with bogus parents. KhaosDB.Push sees the missing parent and
-	// stashes them in the unlinked store; InsertBlock returns
-	// ErrUnlinkedBlock which we ignore.
+	// Advance canonical chain to height 20, then insert a linked competing
+	// side-chain branch (heights 1..11) into KhaosDB so HasBlockInKhaosDB is
+	// true for those non-canonical hashes while GetBlockByHash is nil.
+	for i := int64(1); i <= 20; i++ {
+		if err := bc.InsertBlockWithoutVerify(stubBlock(i, bc.CurrentBlock().Hash())); err != nil {
+			t.Fatalf("insert canonical %d: %v", i, err)
+		}
+	}
 	const orphanCount = 11
 	orphanHashes := make([]tcommon.Hash, 0, orphanCount)
+	parentHash := bc.GetBlockByNumber(0).Hash()
 	for i := 0; i < orphanCount; i++ {
-		b := stubBlock(int64(200+i), tcommon.Hash{0xde, 0xad, byte(i)})
-		_ = bc.InsertBlock(b)
+		b := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:     int64(i + 1),
+					Timestamp:  int64(50000 + i*3000),
+					ParentHash: parentHash.Bytes(),
+				},
+			},
+		})
+		if err := bc.InsertBlock(b); err != nil {
+			t.Fatalf("insert side-chain block %d: %v", i+1, err)
+		}
 		orphanHashes = append(orphanHashes, b.Hash())
+		parentHash = b.Hash()
 	}
 	for _, h := range orphanHashes {
 		if !bc.HasBlockInKhaosDB(h) {
-			t.Fatalf("orphan %x missing from KhaosDB after InsertBlock", h)
+			t.Fatalf("side-chain block %x missing from KhaosDB after InsertBlock", h)
 		}
 	}
 
@@ -206,17 +216,17 @@ func TestChainInventorySkipsKhaosDBOrphans(t *testing.T) {
 	// stay in fetchList (101..111 entries total; first 100 popped, 11 left
 	// behind) — that's the failing-assertion shape.
 	ids := make([]*corepb.ChainInventory_BlockId, 0, maxFetchBatch+orphanCount)
-	for n := int64(101); n <= 100+maxFetchBatch; n++ {
+	for i, h := range orphanHashes {
+		ids = append(ids, &corepb.ChainInventory_BlockId{
+			Hash:   h[:],
+			Number: int64(i + 1),
+		})
+	}
+	for n := int64(orphanCount + 1); n <= int64(orphanCount+maxFetchBatch); n++ {
 		gapHash := tcommon.Hash{0x9a, byte(n), byte(n >> 8)}
 		ids = append(ids, &corepb.ChainInventory_BlockId{
 			Hash:   gapHash[:],
 			Number: n,
-		})
-	}
-	for i, h := range orphanHashes {
-		ids = append(ids, &corepb.ChainInventory_BlockId{
-			Hash:   h[:],
-			Number: int64(200 + i),
 		})
 	}
 	payload, err := proto.Marshal(&corepb.ChainInventory{Ids: ids, RemainNum: 1000})

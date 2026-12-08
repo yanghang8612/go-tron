@@ -797,6 +797,7 @@ func NewBlockChainWithAncient(db ethdb.KeyValueStore, stateDB *state.Database, c
 	// Initialize KhaosDB with the current head.
 	bc.khaosDB = NewKhaosDB()
 	bc.khaosDB.Start(bc.currentBlock.Load())
+	bc.khaosDB.SetCanonicalHead(bc.currentBlock.Load())
 
 	// Load the active witness list from the rooted system-KV at the head root.
 	// Genesis seeds it (genesisBlockAndStateRoot selects from the genesis
@@ -1434,7 +1435,9 @@ func (bc *BlockChain) insertBlockLockedWithExecutor(block *types.Block, executor
 			executor.Reset()
 		}
 		if err := bc.switchFork(newHead); err != nil {
-			bc.khaosDB.RemoveBlk(block.Hash())
+			if cur := bc.CurrentBlock(); cur == nil || cur.Hash() != newHead.Hash() {
+				bc.khaosDB.RemoveBlk(block.Hash())
+			}
 			return fmt.Errorf("switchFork: %w", err)
 		}
 		if executor != nil {
@@ -1466,6 +1469,7 @@ func (bc *BlockChain) insertBlockLockedWithExecutor(block *types.Block, executor
 		}
 		return err
 	}
+	bc.khaosDB.SetCanonicalHead(block)
 	return nil
 }
 
@@ -2980,6 +2984,9 @@ func (bc *BlockChain) switchFork(newHead *types.Block) error {
 	// worker takes only the buffer's internal mu and the barriers, never chainmu.
 	bc.WaitForCommitSettled()
 	if errPtr := bc.commitErr.Load(); errPtr != nil {
+		if cur := bc.CurrentBlock(); cur != nil {
+			bc.khaosDB.SetHead(cur)
+		}
 		return fmt.Errorf("async commit failed before fork rewind: %w", *errPtr)
 	}
 	// Drain any in-flight async flushes before rewinding buffer layers.
@@ -2998,6 +3005,7 @@ func (bc *BlockChain) switchFork(newHead *types.Block) error {
 	}
 	currentHash := current.Hash()
 	if err := verifyCanonicalStagePipelineHead(bc.buffer, current.Number(), currentHash); err != nil {
+		bc.khaosDB.SetHead(current)
 		return fmt.Errorf("verify canonical stage head before fork rewind: %w", err)
 	}
 	// Check whether any new-branch block can be discarded cleanly before we
@@ -3197,6 +3205,7 @@ func (bc *BlockChain) switchFork(newHead *types.Block) error {
 	if err := forkExecutor.Close(); err != nil {
 		return restoreOldBranch(forkExecutor, appliedNew, err)
 	}
+	bc.khaosDB.SetCanonicalHead(newHead)
 	bc.flushDeferredForkHooks()
 	filterReplacement = reversed
 	bc.reorgHookMu.Lock()
@@ -3280,23 +3289,74 @@ func countShieldedTransfers(block *types.Block) int {
 	return count
 }
 
-// validateBlockPreAdmission enforces stateless and (for non-linear side-chain
-// blocks) block-signature admission checks before a block is admitted into
-// KhaosDB. Mirrors java-tron Manager.pushBlock + TronNetDelegate.validBlock so
-// malformed or unauthenticated side-chain blocks cannot occupy KhaosDB.
-func (bc *BlockChain) validateBlockPreAdmission(block, current *types.Block, verifyLinearSig bool) (bool, error) {
-	if shieldedCount := countShieldedTransfers(block); shieldedCount > params.ShieldedTransInBlockCounts {
-		return false, fmt.Errorf("block %d: %w (max %d)", block.Number(), ErrTooManyShieldedTxs, params.ShieldedTransInBlockCounts)
+// forkBranchContainsContractForOwner reports whether any block on the
+// KhaosDB branches between parentHash and currentHash contains a contract
+// matching pred owned by targetOwner. Used by validateBlockPreAdmission to
+// handle cross-branch witness permission updates and witness creations
+// (Zellic 3.12 / 3.14) without accepting arbitrary unauthenticated blocks.
+func (bc *BlockChain) forkBranchContainsContractForOwner(parentHash, currentHash tcommon.Hash, targetOwner tcommon.Address, pred func(corepb.Transaction_Contract_ContractType) bool) bool {
+	if bc == nil || bc.khaosDB == nil || parentHash == currentHash {
+		return false
 	}
+	newBranch, oldBranch, err := bc.khaosDB.GetBranch(parentHash, currentHash)
+	if err != nil {
+		return false
+	}
+	scanBranch := func(branch []*KhaosBlock) bool {
+		for _, kb := range branch {
+			if kb == nil || kb.block == nil {
+				continue
+			}
+			for _, tx := range kb.block.Transactions() {
+				if tx == nil || !pred(tx.ContractType()) {
+					continue
+				}
+				if ownerBytes, _, err := tx.ContractOwnerAddress(); err == nil && len(ownerBytes) == tcommon.AddressLength {
+					if tcommon.BytesToAddress(ownerBytes) == targetOwner {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	return scanBranch(newBranch) || scanBranch(oldBranch)
+}
+
+func (bc *BlockChain) isKnownWitnessInState(witnessAddr tcommon.Address, statedb *state.StateDB) bool {
+	for _, w := range bc.ActiveWitnesses() {
+		if w == witnessAddr {
+			return true
+		}
+	}
+	return statedb != nil && statedb.GetWitness(witnessAddr) != nil
+}
+
+// validateBlockPreAdmission enforces stateless and (for non-linear side-chain
+// blocks) block-signature & witness-existence admission checks before a block
+// is admitted into KhaosDB. Mirrors java-tron Manager.pushBlock +
+// TronNetDelegate.validBlock so malformed, non-witness, or unauthenticated
+// side-chain blocks cannot occupy KhaosDB or evict canonical head (Zellic 3.1,
+// 3.12, 3.14, 3.23).
+func (bc *BlockChain) validateBlockPreAdmission(block, current *types.Block, verifyLinearSig bool) (bool, error) {
 	if bc.engine == nil {
+		if shieldedCount := countShieldedTransfers(block); shieldedCount > params.ShieldedTransInBlockCounts {
+			return false, fmt.Errorf("block %d: %w (max %d)", block.Number(), ErrTooManyShieldedTxs, params.ShieldedTransInBlockCounts)
+		}
 		return false, nil
 	}
 	if block.Proto() == nil || block.Proto().BlockHeader == nil || block.Proto().BlockHeader.RawData == nil {
 		return false, dpos.ErrInvalidParentHash
 	}
 	rawHeader := block.Proto().BlockHeader.RawData
+	if rawHeader.Number <= 0 {
+		return false, fmt.Errorf("%w: non-positive block number %d", ErrBadBlockNumber, rawHeader.Number)
+	}
 	if len(rawHeader.ParentHash) != tcommon.HashLength {
 		return false, fmt.Errorf("%w: parent_hash length %d, want %d", dpos.ErrInvalidParentHash, len(rawHeader.ParentHash), tcommon.HashLength)
+	}
+	if parentNum := binary.BigEndian.Uint64(rawHeader.ParentHash[:8]); parentNum != uint64(rawHeader.Number)-1 {
+		return false, fmt.Errorf("%w: parent_hash height %d != %d", ErrBadBlockNumber, parentNum, uint64(rawHeader.Number)-1)
 	}
 	if len(rawHeader.WitnessAddress) != tcommon.AddressLength {
 		return false, fmt.Errorf("%w: witness_address length %d, want %d", dpos.ErrInvalidWitness, len(rawHeader.WitnessAddress), tcommon.AddressLength)
@@ -3304,25 +3364,60 @@ func (bc *BlockChain) validateBlockPreAdmission(block, current *types.Block, ver
 	if err := block.ValidateTransactionMerkleRoot(); err != nil {
 		return false, err
 	}
+	if shieldedCount := countShieldedTransfers(block); shieldedCount > params.ShieldedTransInBlockCounts {
+		return false, fmt.Errorf("block %d: %w (max %d)", block.Number(), ErrTooManyShieldedTxs, params.ShieldedTransInBlockCounts)
+	}
 	isLinear := current != nil && block.ParentHash() == current.Hash()
 	if !isLinear || verifyLinearSig {
 		dp := bc.cachedDynProps()
 		witnessAddr := block.WitnessAddress()
+		var statedb *state.StateDB
+		if sdb, err := bc.openCurrentState(); err == nil {
+			statedb = sdb
+		}
+		// Reject blocks claiming a non-witness address before KhaosDB admission
+		// (Zellic 3.1 / 3.14), allowing witnesses created on a linked fork
+		// branch so legitimate WitnessCreateContract forks remain switchable.
+		isWitness := bc.isKnownWitnessInState(witnessAddr, statedb)
+		if !isWitness && !isLinear && current != nil {
+			isWitness = bc.forkBranchContainsContractForOwner(block.ParentHash(), current.Hash(), witnessAddr, func(ct corepb.Transaction_Contract_ContractType) bool {
+				return ct == corepb.Transaction_Contract_WitnessCreateContract
+			})
+		}
+		if !isWitness {
+			return false, fmt.Errorf("%w: unknown witness %x", dpos.ErrInvalidWitness, witnessAddr[:])
+		}
+
 		expectedSigner := witnessAddr
-		if dp != nil && dp.AllowMultiSign() {
-			if statedb, err := bc.openCurrentState(); err == nil {
+		accountMissing := false
+		if dp != nil && dp.AllowMultiSign() && statedb != nil {
+			if !statedb.AccountExists(witnessAddr) {
+				accountMissing = true
+			} else {
 				expectedSigner = statedb.WitnessPermissionAddress(witnessAddr)
 			}
 		}
-		if err := dpos.VerifyBlockSignature(block, expectedSigner, dp); err != nil {
-			// Under AllowMultiSign, if the already-executed canonical branch
-			// recorded an AccountPermissionUpdate for witnessAddr (so its
-			// permission may differ at the fork ancestor or async range tip),
-			// defer signature verification to applyBlockWithPlan without firing
-			// unauthenticated received-block hooks. Never trust unverified
-			// KhaosDB side-chain transactions for this bypass.
-			if dp != nil && dp.AllowMultiSign() && bc.HasPermissionUpdatedOwner(witnessAddr) {
+		if accountMissing {
+			// Under AllowMultiSign, fail closed if witnessAddr does not exist in
+			// committed state (Zellic 3.1) unless a linked fork branch creates
+			// it via WitnessCreateContract / permission mutation.
+			if !isLinear && current != nil && bc.forkBranchContainsContractForOwner(block.ParentHash(), current.Hash(), witnessAddr, isPermissionMutatingContract) {
 				return false, nil
+			}
+			return false, fmt.Errorf("%w: witness account %x not found", dpos.ErrInvalidSignature, witnessAddr[:])
+		}
+		if err := dpos.VerifyBlockSignature(block, expectedSigner, dp); err != nil {
+			// Under AllowMultiSign, if the canonical branch or the linked fork
+			// branch rotated witnessAddr's permission (AccountPermissionUpdate
+			// or WitnessCreate), defer final signature verification to
+			// applyBlockWithPlan / switchFork where exact post-LCA state is
+			// available, without firing unauthenticated received-block hooks
+			// (Zellic 3.12).
+			if dp != nil && dp.AllowMultiSign() {
+				if bc.HasPermissionUpdatedOwner(witnessAddr) ||
+					(!isLinear && current != nil && bc.forkBranchContainsContractForOwner(block.ParentHash(), current.Hash(), witnessAddr, isPermissionMutatingContract)) {
+					return false, nil
+				}
 			}
 			return false, err
 		}
@@ -4293,7 +4388,16 @@ func (bc *BlockChain) NextMaintenanceTime() int64 {
 // Gated on bc.engine for symmetry with the applyBlock-side check: tests
 // that don't wire an engine accept unsigned txs into the pool without
 // fuss. Production binaries wire the engine and get full validation.
+// HasEngine reports whether a consensus engine is wired to this BlockChain
+// (always true in production; nil only in lightweight engine-less unit tests).
+func (bc *BlockChain) HasEngine() bool {
+	return bc != nil && bc.engine != nil
+}
+
 func (bc *BlockChain) ValidateTransaction(tx *types.Transaction) error {
+	if err := ValidateTxAuths(tx); err != nil {
+		return err
+	}
 	if tx.ContractType() == corepb.Transaction_Contract_ShieldedTransferContract && !zksnark.Available() {
 		return fmt.Errorf("shielded merkle tree backend unavailable: %w", zksnark.ErrPedersenUnimplemented)
 	}
@@ -4302,6 +4406,13 @@ func (bc *BlockChain) ValidateTransaction(tx *types.Transaction) error {
 	}
 	if err := ValidateTxCommon(tx, bc.CurrentBlock().Timestamp()); err != nil {
 		return err
+	}
+	// Reject oversized/undersized ECDSA signatures on transaction pool/API
+	// ingress (Zellic 3.20 / java-tron #7001 SignUtils.isValidLength: 65..68B).
+	for _, sig := range tx.Signatures() {
+		if !ValidateTxSignatureLength(sig) {
+			return ErrInvalidTxSignatureLength
+		}
 	}
 	if bc.HasTransaction(tx.Hash()) {
 		return ErrDuplicateTransaction

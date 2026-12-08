@@ -1,8 +1,10 @@
 package net
 
 import (
+	"encoding/binary"
 	"fmt"
 
+	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
@@ -13,15 +15,99 @@ import (
 )
 
 const (
-	minTransactionSize    = 64
+	// minTransactionSize matches java-tron Constant.MIN_TRANSACTION_SIZE (80)
+	// so Merkle leaf encodings are strictly larger than the 64-byte internal
+	// Merkle node input (Zellic 3.23 / #7066 / #7115).
+	minTransactionSize    = 80
 	maxAdvBlockTxCount    = maxAdvBlockSize / minTransactionSize
 	maxTrxFetchPerPeer    = 1000
 	blockWitnessSigLength = 65
+	maxProtoNestingDepth  = 100
 )
 
+// precheckGroupDepth ensures raw protobuf wire framing does not exceed
+// maxProtoNestingDepth via nested StartGroup/EndGroup tags (protowire's
+// default recursion limit is 10,000, matching java-tron's 100-level cap).
+func precheckWireField(b []byte, depth int) (protowire.Number, protowire.Type, int, error) {
+	if depth > maxProtoNestingDepth {
+		return 0, 0, 0, fmt.Errorf("protobuf nesting depth exceeds %d", maxProtoNestingDepth)
+	}
+	num, typ, n := protowire.ConsumeTag(b)
+	if n < 0 {
+		return 0, 0, 0, protowire.ParseError(n)
+	}
+	if !num.IsValid() {
+		return 0, 0, 0, fmt.Errorf("invalid protobuf field number %d", num)
+	}
+	rest := b[n:]
+	if typ == protowire.StartGroupType {
+		// Walk group explicitly with bounded depth so deeply nested groups fail fast.
+		off := 0
+		for off < len(rest) {
+			gNum, gTyp, gn := protowire.ConsumeTag(rest[off:])
+			if gn < 0 {
+				return 0, 0, 0, protowire.ParseError(gn)
+			}
+			if !gNum.IsValid() {
+				return 0, 0, 0, fmt.Errorf("invalid protobuf field number %d", gNum)
+			}
+			if gTyp == protowire.EndGroupType {
+				if gNum != num {
+					return 0, 0, 0, fmt.Errorf("mismatched protobuf end group %d != %d", gNum, num)
+				}
+				return num, typ, n + off + gn, nil
+			}
+			_, _, fm, err := precheckWireField(rest[off:], depth+1)
+			if err != nil {
+				return 0, 0, 0, err
+			}
+			off += fm
+		}
+		return 0, 0, 0, fmt.Errorf("unterminated protobuf group %d", num)
+	}
+	m := protowire.ConsumeFieldValue(num, typ, rest)
+	if m < 0 {
+		return 0, 0, 0, protowire.ParseError(m)
+	}
+	return num, typ, n + m, nil
+}
+
+// txRawHasAuths inspects raw Transaction wire bytes for any TransactionRaw.auths
+// field (field 9) BEFORE proto.Unmarshal materializes heap objects (Zellic 3.7 / #7064).
+func txWireHasAuths(txBytes []byte) (bool, error) {
+	b := txBytes
+	for len(b) > 0 {
+		num, typ, n, err := precheckWireField(b, 0)
+		if err != nil {
+			return false, err
+		}
+		fieldBytes := b[:n]
+		b = b[n:]
+		if num == 1 && typ == protowire.BytesType {
+			_, _, tagLen := protowire.ConsumeTag(fieldBytes)
+			rawBytes, m := protowire.ConsumeBytes(fieldBytes[tagLen:])
+			if m < 0 {
+				return false, protowire.ParseError(m)
+			}
+			rb := rawBytes
+			for len(rb) > 0 {
+				rNum, rTyp, rn, rErr := precheckWireField(rb, 1)
+				if rErr != nil {
+					return false, rErr
+				}
+				if rNum == 9 && rTyp == protowire.BytesType {
+					return true, nil
+				}
+				rb = rb[rn:]
+			}
+		}
+	}
+	return false, nil
+}
+
 // precheckBlockRaw enforces BlockMessage.precheck limits (size <= maxAdvBlockSize,
-// valid top-level protobuf framing, and transaction count <= maxAdvBlockTxCount)
-// prior to full protobuf materialization.
+// valid top-level protobuf framing with bounded group depth, and transaction
+// count <= maxAdvBlockTxCount) prior to full protobuf materialization.
 func precheckBlockRaw(payload []byte) error {
 	if len(payload) > maxAdvBlockSize {
 		return fmt.Errorf("adv block size %d exceeds max %d", len(payload), maxAdvBlockSize)
@@ -29,50 +115,136 @@ func precheckBlockRaw(payload []byte) error {
 	b := payload
 	txCount := 0
 	for len(b) > 0 {
-		num, typ, n := protowire.ConsumeTag(b)
-		if n < 0 {
-			return protowire.ParseError(n)
+		num, typ, n, err := precheckWireField(b, 0)
+		if err != nil {
+			return err
 		}
-		b = b[n:]
 		if num == 1 && typ == protowire.BytesType {
 			txCount++
 			if txCount > maxAdvBlockTxCount {
 				return fmt.Errorf("block transaction count exceeds max %d", maxAdvBlockTxCount)
 			}
 		}
-		m := protowire.ConsumeFieldValue(num, typ, b)
-		if m < 0 {
-			return protowire.ParseError(m)
-		}
-		b = b[m:]
+		b = b[n:]
 	}
 	return nil
 }
 
-// precheckTrxsRaw enforces TransactionsMessage.precheck limits (valid top-level
-// protobuf framing and transaction count <= maxTrxFetchPerPeer).
+// precheckTrxsRaw enforces TransactionsMessage.precheck limits (non-empty,
+// valid top-level protobuf framing, transaction count <= maxTrxFetchPerPeer,
+// and zero-allocation rejection of unused raw_data.auths fields per Zellic 3.7).
 func precheckTrxsRaw(payload []byte) error {
 	b := payload
 	txCount := 0
 	for len(b) > 0 {
-		num, typ, n := protowire.ConsumeTag(b)
-		if n < 0 {
-			return protowire.ParseError(n)
+		num, typ, n, err := precheckWireField(b, 0)
+		if err != nil {
+			return err
 		}
+		fieldBytes := b[:n]
 		b = b[n:]
 		if num == 1 && typ == protowire.BytesType {
 			txCount++
 			if txCount > maxTrxFetchPerPeer {
 				return fmt.Errorf("transactions count exceeds max %d", maxTrxFetchPerPeer)
 			}
+			_, _, tagLen := protowire.ConsumeTag(fieldBytes)
+			txBytes, m := protowire.ConsumeBytes(fieldBytes[tagLen:])
+			if m < 0 {
+				return protowire.ParseError(m)
+			}
+			hasAuths, err := txWireHasAuths(txBytes)
+			if err != nil {
+				return err
+			}
+			if hasAuths {
+				return core.ErrTransactionHasAuths
+			}
 		}
-		m := protowire.ConsumeFieldValue(num, typ, b)
-		if m < 0 {
-			return protowire.ParseError(m)
-		}
-		b = b[m:]
+	}
+	if txCount == 0 {
+		return fmt.Errorf("empty transactions message")
 	}
 	return nil
+}
+
+// validateBlockHeaderAndTxs enforces java-tron 4.8.3 TronNetDelegate.validBlock
+// and BlockCapsule header invariants before block insertion or relay:
+//   - non-nil BlockHeader/RawData, positive block Number
+//   - 32-byte ParentHash whose embedded height equals Number-1
+//   - 21-byte WitnessAddress (always when engine is wired or WitnessAddress is set)
+//   - every transaction has exactly 1 contract
+//   - when consensus engine is wired (all production chains): serialized tx
+//     size >= 80B (Zellic 3.23) and valid transaction Merkle root (#7066)
+func validateBlockHeaderAndTxs(chain *core.BlockChain, block *types.Block) error {
+	if block == nil || block.Proto() == nil || block.Proto().BlockHeader == nil || block.Proto().BlockHeader.RawData == nil {
+		return fmt.Errorf("block missing header raw_data")
+	}
+	raw := block.Proto().BlockHeader.RawData
+	if raw.Number <= 0 {
+		return fmt.Errorf("invalid block number %d", raw.Number)
+	}
+	if len(raw.ParentHash) != tcommon.HashLength {
+		return fmt.Errorf("invalid parent hash length %d", len(raw.ParentHash))
+	}
+	parentNum := binary.BigEndian.Uint64(raw.ParentHash[:8])
+	if parentNum != uint64(raw.Number)-1 {
+		return fmt.Errorf("parent hash height %d != block number - 1 (%d)", parentNum, uint64(raw.Number)-1)
+	}
+	strict := chain == nil || chain.HasEngine()
+	if (strict || len(raw.WitnessAddress) > 0) && len(raw.WitnessAddress) != tcommon.AddressLength {
+		return fmt.Errorf("invalid witness address length %d", len(raw.WitnessAddress))
+	}
+	for i, tx := range block.Proto().GetTransactions() {
+		if tx == nil || tx.GetRawData() == nil || len(tx.GetRawData().GetContract()) != 1 {
+			return fmt.Errorf("block %d tx %d invalid contract count", raw.Number, i)
+		}
+		if strict {
+			txSize := proto.Size(tx)
+			if txSize < minTransactionSize {
+				return fmt.Errorf("block %d tx %d size %d below minimum %d", raw.Number, i, txSize, minTransactionSize)
+			}
+		}
+	}
+	if strict || len(raw.TxTrieRoot) > 0 {
+		return block.ValidateTransactionMerkleRoot()
+	}
+	return nil
+}
+
+// stripAllUnknownFields recursively clears unknown protobuf fields from m and
+// any nested message fields (used when sanitizing inbound P2P transactions so
+// unknown wire blobs cannot inflate queued/cached memory).
+func stripAllUnknownFields(m protoreflect.Message) {
+	if !m.IsValid() {
+		return
+	}
+	if len(m.GetUnknown()) > 0 {
+		m.SetUnknown(nil)
+	}
+	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		switch {
+		case fd.IsList():
+			if fd.Kind() != protoreflect.MessageKind {
+				return true
+			}
+			list := v.List()
+			for i := 0; i < list.Len(); i++ {
+				stripAllUnknownFields(list.Get(i).Message())
+			}
+		case fd.IsMap():
+			if fd.MapValue().Kind() != protoreflect.MessageKind {
+				return true
+			}
+			v.Map().Range(func(_ protoreflect.MapKey, mv protoreflect.Value) bool {
+				stripAllUnknownFields(mv.Message())
+				return true
+			})
+		case fd.Kind() == protoreflect.MessageKind:
+			stripAllUnknownFields(v.Message())
+		}
+		return true
+	})
 }
 
 func isProtoFilterEnabled(chain *core.BlockChain) bool {
@@ -178,8 +350,8 @@ func newContractProtoMessage(ct corepb.Transaction_Contract_ContractType) proto.
 // it unpacks contract.Parameter into the expected concrete contract protobuf
 // and checks that no unknown fields were present inside the Any payload.
 func validateContractProto(tx *corepb.Transaction) error {
-	if tx == nil || tx.GetRawData() == nil || len(tx.GetRawData().GetContract()) < 1 {
-		return fmt.Errorf("proto filter: transaction missing contract")
+	if tx == nil || tx.GetRawData() == nil || len(tx.GetRawData().GetContract()) != 1 {
+		return fmt.Errorf("proto filter: transaction contract size must be 1")
 	}
 	contract := tx.GetRawData().GetContract()[0]
 	if contract == nil || contract.Parameter == nil {

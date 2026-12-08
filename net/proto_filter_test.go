@@ -218,7 +218,11 @@ func TestProtoFilterPrePQPQAuthSigInnerContractAndSyncValidation(t *testing.T) {
 	// 4) Sync DecodeBufferedBatchWithValidator enforces ProtoFilter only when active and preserves tx unknowns on sanitize.
 	blkWithTxUnknown := &corepb.Block{
 		BlockHeader: &corepb.BlockHeader{
-			RawData:          &corepb.BlockHeaderRaw{Number: 1, Timestamp: 1000},
+			RawData: &corepb.BlockHeaderRaw{
+				Number:     1,
+				Timestamp:  1000,
+				ParentHash: bc.GetBlockByNumber(0).Hash().Bytes(),
+			},
 			WitnessSignature: make([]byte, 75),
 		},
 		Transactions: []*corepb.Transaction{proto.Clone(tx.Proto()).(*corepb.Transaction)},

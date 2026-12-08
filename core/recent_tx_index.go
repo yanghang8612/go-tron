@@ -181,13 +181,18 @@ type permUpdatedOwnerSet struct {
 	byOwner map[tcommon.Address]uint64
 }
 
+func isPermissionMutatingContract(ct corepb.Transaction_Contract_ContractType) bool {
+	return ct == corepb.Transaction_Contract_AccountPermissionUpdateContract ||
+		ct == corepb.Transaction_Contract_WitnessCreateContract
+}
+
 func (s *permUpdatedOwnerSet) RecordBlock(blockNum uint64, txs []*types.Transaction) {
 	if s == nil {
 		return
 	}
 	var owners []tcommon.Address
 	for _, tx := range txs {
-		if tx == nil || tx.ContractType() != corepb.Transaction_Contract_AccountPermissionUpdateContract {
+		if tx == nil || !isPermissionMutatingContract(tx.ContractType()) {
 			continue
 		}
 		if ownerBytes, _, err := tx.ContractOwnerAddress(); err == nil && len(ownerBytes) > 0 {

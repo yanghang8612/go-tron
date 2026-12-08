@@ -305,7 +305,7 @@ func buildBlockLocked(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.A
 		// returns map iteration order).
 		ownerBytes, _, ownerErr := tx.ContractOwnerAddress()
 		hasOwner := ownerErr == nil && len(ownerBytes) > 0
-		isPermUpdate := tx.ContractType() == corepb.Transaction_Contract_AccountPermissionUpdateContract
+		isPermUpdate := isPermissionMutatingContract(tx.ContractType())
 		var ownerAddr tcommon.Address
 		if hasOwner {
 			ownerAddr = tcommon.BytesToAddress(ownerBytes)

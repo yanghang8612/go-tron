@@ -210,7 +210,7 @@ func (r *RelayService) reconcileActiveNodesWithSet(activeSet map[tcommon.Address
 	var toDisconnect []*p2p.Peer
 	r.handler.mu.RLock()
 	for _, ps := range r.handler.peers {
-		if ps != nil && ps.peer != nil && ps.isFastForwardRelay {
+		if ps != nil && ps.peer != nil && ps.isFastForwardRelay.Load() {
 			toDisconnect = append(toDisconnect, ps.peer)
 		}
 	}
@@ -390,10 +390,14 @@ func (r *RelayService) CheckHelloMessage(hello *corepb.HelloMessage, peer *p2p.P
 	digest := sha256.Sum256(tsBuf[:])
 	var norm [65]byte
 	copy(norm[:], hello.Signature)
-	if norm[64] >= 27 {
+	switch norm[64] {
+	case 0, 1:
+	case 27, 28:
 		norm[64] -= 27
+	default:
+		return tcommon.Address{}, false
 	}
-	sigAddr, err := crypto.SigToAddressJavaCompat(digest[:], norm[:])
+	sigAddr, err := crypto.SigToAddressStrict(digest[:], norm[:])
 	if err != nil {
 		return tcommon.Address{}, false
 	}
@@ -482,14 +486,14 @@ func (r *RelayService) BroadcastBlock(block *types.Block) {
 			continue
 		}
 		if relayMode {
-			if !ps.isRelayPeer {
+			if !ps.isRelayPeer.Load() {
 				continue
 			}
 			if _, ok := targets[ps.witnessAddr]; !ok {
 				continue
 			}
 		} else {
-			if !ps.isFastForwardRelay {
+			if !ps.isFastForwardRelay.Load() {
 				continue
 			}
 		}
@@ -537,7 +541,7 @@ func (r *RelayService) OnMaintenance(_ *types.Block, activeWitnesses []tcommon.A
 
 		r.handler.mu.RLock()
 		for _, ps := range r.handler.peers {
-			if ps == nil || ps.peer == nil || !ps.isRelayPeer {
+			if ps == nil || ps.peer == nil || !ps.isRelayPeer.Load() {
 				continue
 			}
 			host := normalizeRelayHost(ps.peer.ID())
