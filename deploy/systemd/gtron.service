@@ -36,7 +36,7 @@ ExecStart=/data/gtron/go-tron/build/bin/gtron \
     --prune.mode snap \
     --sync.async-commit \
     --p2p.port 18890 \
-    --external.ip 3.12.206.71 \
+    --external.ip <YOUR_EXTERNAL_IP> \
     --exec.parallel-transfers \
     --http.port 8090 \
     --jsonrpc.port 8545 \

@@ -7,6 +7,13 @@ build/
 /fixture-digest
 /gtron
 /gtron-replay
+/db-compare
+/precompile-scan
+/txsign
+
+# Local operator handbooks & raw evidence dumps (never commit to git)
+GEMINI.md
+docs/dev/evidence/
 
 # IDE
 .idea/

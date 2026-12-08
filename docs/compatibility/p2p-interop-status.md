@@ -21,7 +21,7 @@ To reproduce:
 # Start java-tron locally (see java-tron-local.md)
 # Note: if a prior test run disconnected from this node, wait 65s for the
 # libp2p DEFAULT_BAN_TIME (60s) to expire before re-running.
-cd /Users/asuka/Projects/asuka/go/go-tron
+cd /path/to/go-tron
 JAVA_TRON_ADDR=127.0.0.1:18888 JAVA_TRON_NETWORK=0 \
   go test -tags=integration ./p2p/ -run "TestJavaTron" -v
 ```
@@ -78,8 +78,8 @@ private chain.** This is the first time gtron has finished a real sync handshake
 against another implementation and stayed byte-identical through ongoing block
 production.
 
-Test setup: java-tron `FullNode.jar` running with the genesis at
-`/Users/asuka/Works/Tests/TVM/run/config.conf` (networkId=0, chain_id=9999,
+Test setup: java-tron `FullNode.jar` running with the private-chain genesis
+(`test/fixtures/cross-impl/java-tron-private.json`, networkId=0, chain_id=9999,
 maintenance_time_interval=21600000ms, single SR). gtron started with
 `--genesis test/fixtures/cross-impl/java-tron-private.json` and
 `--seednode 127.0.0.1:18888` from a fresh datadir.

@@ -504,9 +504,16 @@ func TestProductionStateLatestReadsStayBehindStateBoundaries(t *testing.T) {
 	offenders := auditForbiddenRawDBReferencesSkipping(t, root, stateLatestRawDBReferences(), map[string]map[string]struct{}{
 		// Explicit offline diagnostics require an exclusive immutable image,
 		// not an API/archive read boundary. Keep exemptions reference-specific.
-		"cmd/generation-census/pointers.go":      {"IterateStateAccountLatest": {}},
-		"cmd/other-storage-distribution/code.go": {"IterateStateCode": {}},
-		"cmd/storage-distribution/main.go":       {"ReadStateKVLatest": {}},
+		"cmd/tools/generation-census/pointers.go":      {"IterateStateAccountLatest": {}},
+		"cmd/tools/other-storage-distribution/code.go": {"IterateStateCode": {}},
+		"cmd/tools/storage-distribution/main.go":       {"ReadStateKVLatest": {}},
+		"internal/dbcompare/compare.go":                {"ReadStateAccountLatest": {}},
+		"internal/dbcompare/overlay.go":                {"ReadStateKVLatest": {}},
+		"internal/dbcompare/state_stores.go": {
+			"ReadStateAccountLatest": {},
+			"ReadStateKVGeneration":  {},
+			"ReadStateKVLatest":      {},
+		},
 	}, map[string]struct{}{
 		"core/state": {},
 	})

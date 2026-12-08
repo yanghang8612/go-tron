@@ -85,7 +85,7 @@ HEAD, ETag, and HTTP Range are supported; Range is what lets checksum-bound
 listener at `/snapshots/`, so the matching bootstrap base URL is:
 
 ```bash
-export GTRON_SNAPSHOT_URL=http://3.12.206.71:6060/snapshots
+export GTRON_SNAPSHOT_URL=https://snapshots.example.org/go-tron/mainnet/latest
 ```
 
 Expired immutable manifests are removed before the retired-segment pass. A
