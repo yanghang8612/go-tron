@@ -1,0 +1,40 @@
+# Git & CI metadata
+.git
+.github
+.gitignore
+.gitattributes
+
+# Local build outputs & host Rust artifacts
+build/
+dist/
+third_party/librustzcash/target/
+*.exe
+*.test
+*.out
+/gtron
+/gtron-replay
+/db-compare
+/precompile-scan
+/txsign
+/fixture-closure
+/fixture-digest
+
+# Documentation, deployment templates & test fixtures (not needed to compile binaries)
+docs/
+deploy/
+test/
+fixtures/
+scripts/archive/
+scripts/tests/
+
+# Local handbooks, editor & OS files
+GEMINI.md
+.claude/
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+__pycache__/
+*.py[cod]
+*.log

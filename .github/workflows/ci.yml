@@ -1,0 +1,221 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+jobs:
+  vet-and-tools:
+    name: Vet, Pure Build & Scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Build pure-Go node and auxiliary tools
+        run: make gtron-pure gtron-replay db-compare txsign precompile-scan
+
+      - name: Run conformance replay smoke check
+        run: make conformance-replay
+
+      - name: Run Python script unit tests
+        run: python3 -m unittest discover -s scripts/tests -v
+
+  build-sapling:
+    name: Build Sapling Binary
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
+
+      - name: Compute librustzcash cache metadata
+        id: rust-meta
+        run: |
+          echo "submodule_sha=$(git ls-tree HEAD third_party/librustzcash | awk '{print $3}')" >> "$GITHUB_OUTPUT"
+          echo "rustc=$(rustc --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+
+      - name: Restore librustzcash static archive cache
+        id: zksnark-cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/librustzcash/target/release/librustzcash.a
+          key: librustzcash-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-meta.outputs.rustc }}-${{ steps.rust-meta.outputs.submodule_sha }}
+
+      - name: Build librustzcash static archive
+        if: steps.zksnark-cache.outputs.cache-hit != 'true'
+        run: make zksnark-deps
+
+      - name: Build gtron (Sapling + libsecp256k1) and txsign
+        run: make gtron txsign
+
+      - name: Verify gtron version and Sapling linkage
+        run: |
+          version_out="$(./build/bin/gtron version)"
+          echo "$version_out"
+          echo "$version_out" | grep -Fq "sapling: enabled"
+
+      - name: Upload librustzcash archive for downstream test job
+        uses: actions/upload-artifact@v4
+        with:
+          name: librustzcash-archive
+          path: third_party/librustzcash/target/release/librustzcash.a
+          retention-days: 1
+
+      - name: Upload built gtron and txsign binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: gtron-binaries
+          path: |
+            build/bin/gtron
+            build/bin/txsign
+          retention-days: 1
+
+  test-sapling:
+    name: Go Tests (${{ matrix.shard }})
+    needs: build-sapling
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [core, storage, other]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download librustzcash archive
+        uses: actions/download-artifact@v4
+        with:
+          name: librustzcash-archive
+          path: third_party/librustzcash/target/release
+
+      - name: Run CGO + Sapling test shard (${{ matrix.shard }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          storage_pkgs=(
+            github.com/tronprotocol/go-tron/core/state/snapshots
+            github.com/tronprotocol/go-tron/core/state/pruning
+            github.com/tronprotocol/go-tron/core/freezer
+            github.com/tronprotocol/go-tron/core/rawdb
+            github.com/tronprotocol/go-tron/core/rawdb/etl
+            github.com/tronprotocol/go-tron/core/rawdb/freezer
+            github.com/tronprotocol/go-tron/core/rawdb/pebbledb
+            github.com/tronprotocol/go-tron/cmd/hot-maintenance
+          )
+          case "${{ matrix.shard }}" in
+            core)
+              pkgs=(github.com/tronprotocol/go-tron/core)
+              ;;
+            storage)
+              pkgs=("${storage_pkgs[@]}")
+              ;;
+            other)
+              excluded="$(printf '%s\n' github.com/tronprotocol/go-tron/core "${storage_pkgs[@]}" | sort -u)"
+              mapfile -t pkgs < <(comm -23 <(go list ./... | sort) <(printf '%s\n' "$excluded"))
+              ;;
+            *)
+              echo "unknown shard: ${{ matrix.shard }}" >&2
+              exit 1
+              ;;
+          esac
+          echo "Running ${#pkgs[@]} package(s) in shard '${{ matrix.shard }}'"
+          CGO_ENABLED=1 go test -tags='sapling' -count=1 -timeout 1200s "${pkgs[@]}"
+
+  system-test-flows:
+    name: Devnet System Test Flows
+    needs: build-sapling
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: gtron-binaries
+          path: build/bin
+
+      - name: Run end-to-end devnet HTTP flow suite
+        run: |
+          chmod +x build/bin/gtron build/bin/txsign
+          ./scripts/ci_system_test.sh
+
+  docker-smoke:
+    name: Docker Build Smoke Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Extract Git metadata
+        id: git-meta
+        run: |
+          echo "commit=$(git rev-parse --short=8 HEAD)" >> "$GITHUB_OUTPUT"
+          echo "date=$(git show -s --format=%cd --date=format:%Y%m%d HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: gtron:ci-smoke
+          build-args: |
+            GIT_COMMIT=${{ steps.git-meta.outputs.commit }}
+            GIT_DATE=${{ steps.git-meta.outputs.date }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test container binary
+        run: |
+          version_out="$(docker run --rm gtron:ci-smoke version)"
+          echo "$version_out"
+          echo "$version_out" | grep -Fq "sapling: enabled"

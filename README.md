@@ -1,6 +1,7 @@
 # go-tron (`gtron`)
 
 [![Release](https://img.shields.io/badge/release-v0.9.0--rc.1-blue)](CHANGELOG.md)
+[![CI](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)](.github/workflows/ci.yml)
 [![Go Version](https://img.shields.io/badge/go-1.27%2B-00ADD8?logo=go)](https://go.dev/)
 [![TRON Protocol](https://img.shields.io/badge/TRON%20Protocol-GreatVoyage%20v4.8.2.4%2B-EB0029)](https://github.com/tronprotocol/java-tron)
 [![License: LGPL v3](https://img.shields.io/badge/License-LGPL_v3-blue.svg)](LICENSE)
@@ -111,14 +112,70 @@ Like Erigon and Geth, **`gtron` is sensitive to storage latency (NVMe IOPS)** ra
 
 ---
 
+## Installation: Releases & Docker
+
+### Prebuilt Release Binaries
+
+Tagged releases (`v*`) publish Sapling-enabled binary archives (`gtron`, `gtron-replay`, `db-compare`, `txsign`) plus `SHA256SUMS` via [GitHub Releases](.github/workflows/release.yml) for:
+
+- `linux/amd64` (built on Ubuntu 22.04 / glibc 2.35+)
+- `linux/arm64` (built on Ubuntu 22.04 / glibc 2.35+)
+- `darwin/arm64` (Apple Silicon)
+
+```bash
+# Verify archive integrity before extracting
+sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf gtron-v0.9.0-rc.1-linux-amd64.tar.gz
+./gtron-v0.9.0-rc.1-linux-amd64/gtron version
+```
+
+### Docker
+
+The repository ships a multi-stage [`Dockerfile`](Dockerfile) that compiles `librustzcash` and `gtron` (with CGO, Sapling, and `libsecp256k1`) into a minimal non-root `debian:bookworm-slim` image, and tagged releases publish multi-arch (`linux/amd64`, `linux/arm64`) images to GHCR.
+
+```bash
+# Build locally (requires initialized submodules: git submodule update --init --recursive)
+docker build \
+  --build-arg GIT_COMMIT="$(git rev-parse --short=8 HEAD)" \
+  --build-arg GIT_DATE="$(git show -s --format=%cd --date=format:%Y%m%d HEAD)" \
+  -t gtron:local .
+
+# Verify version and Sapling linkage
+docker run --rm gtron:local version
+
+# Run a TRON Mainnet snap node (give Pebble generous stop-timeout for clean shutdown)
+docker run -d --name gtron-mainnet \
+  --stop-timeout 600 \
+  --ulimit nofile=131072:131072 \
+  -e GOMEMLIMIT=8GiB \
+  -v /var/lib/gtron/mainnet:/data \
+  -v /var/lib/gtron/params:/data/zcash-params:ro \
+  -p 18888:18888/tcp \
+  -p 18888:18888/udp \
+  -p 127.0.0.1:8090:8090 \
+  -p 127.0.0.1:8545:8545 \
+  -p 127.0.0.1:50051:50051 \
+  gtron:local \
+  --datadir /data \
+  --prune.mode snap \
+  --sync.async-commit \
+  --exec.parallel-transfers \
+  --db.cache 12288 \
+  --db.handles 8192
+```
+
+> **Note**: In Docker, `ZCASH_PARAMS_DIR` defaults to `/data/zcash-params` and `gtron` runs as non-root UID/GID `10001`. Ensure host-mounted `/data` is writable by UID `10001` (or pass `--user $(id -u):$(id -g)`).
+
+---
+
 ## Building from Source
 
 ### Prerequisites
 
 - **Go**: `1.27.4` or newer (see `go.mod`).
 - **C Compiler**: `gcc` / `clang` (required for CGO, `libsecp256k1`, and Sapling).
-- **Rust Toolchain** (`cargo`): required for production builds with native Sapling zk-SNARK verification (`third_party/librustzcash`).
-- **Zcash Sapling Parameters** (for mainnet/testnet shielded transactions): `sapling-spend.params` and `sapling-output.params` in `$ZCASH_PARAMS_DIR` (or `~/.zcash-params`).
+- **Rust Toolchain** (`cargo` + `llvm-tools` on macOS): required for production builds with native Sapling zk-SNARK verification (`third_party/librustzcash`).
+- **TRON Sapling zk-SNARK Parameters** (for mainnet/testnet shielded transactions): `sapling-spend.params` and `sapling-output.params` from TRON's Sapling ceremony (`framework/src/main/resources/params/` in [`tronprotocol/java-tron`](https://github.com/tronprotocol/java-tron)), verified at runtime by BLAKE2b-512 checksum and discovered via `GTRON_ZKSNARK_PARAMS`, `ZCASH_PARAMS_DIR`, or `~/.zcash-params`.
 
 ### Production Build (with Native Sapling & `libsecp256k1` — Recommended)
 

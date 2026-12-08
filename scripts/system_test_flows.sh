@@ -25,9 +25,9 @@ BASEDIR="$(cd "$(dirname "$0")/.." && pwd)"
 GTRON="$BASEDIR/build/bin/gtron"
 TXSIGN="$BASEDIR/build/bin/txsign"
 WORKDIR="${WORKDIR:-/tmp/gtron-flow-test}"
-HTTP=18090
-JSONRPC=18091
-P2P=19888
+HTTP="${HTTP:-18090}"
+JSONRPC="${JSONRPC:-18091}"
+P2P="${P2P:-19888}"
 WITNESS_KEY="c85ef7d79691fe79573b1a7064c19c1a9819ebdbd1faaab1a8ec92344438aaf4"
 WITNESS_ADDR="41cd2a3d9f938e13cd947ec05abc7fe734df8dd826"
 B_ADDR="41a614f803b6fd780986a42c78ec9c7f77e6ded13c"
@@ -167,6 +167,11 @@ if [ "$START_NODE" = "1" ]; then
   GTRON_PID=$!
   trap 'kill $GTRON_PID 2>/dev/null' EXIT
   for i in $(seq 1 30); do
+    if ! kill -0 "$GTRON_PID" 2>/dev/null; then
+      echo "ERROR: gtron dev node exited prematurely; log tail:"
+      tail -n 20 "$WORKDIR/sr.log" 2>/dev/null || true
+      exit 2
+    fi
     if curl -sf --max-time 1 http://localhost:$HTTP/wallet/getnodeinfo > /dev/null; then break; fi
     sleep 1
   done
