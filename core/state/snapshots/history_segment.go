@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
@@ -504,7 +506,10 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 			coldMaxTx uint64
 			hasCold   bool
 		)
-		if t := manifestHistorySources(manifest); t != nil {
+		if t := manifestHistorySources(manifest); t != nil && t.coldMaxComputed {
+			hasCold = t.hasCold
+			coldMaxTx = t.coldMaxTx
+		} else if t != nil {
 			for _, s := range t.sources {
 				hasCold = true
 				if h := manifest.Segments[s.row]; h.ToTxNum > coldMaxTx {
@@ -587,11 +592,174 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 	return out, nil
 }
 
+type historyRoutingWave struct {
+	lo int
+	hi int
+}
+
+// partitionHistoryRoutingWaves partitions t.sources[fullLo:fullHi] into
+// disjoint contiguous chronological slices aligned to expanding shard waves
+// (4, 16, 32, 32, ... shards), while placing any uncovered prefix before the
+// first shard, uncovered gaps between wave boundaries, and uncovered tail
+// after the last shard in strict chronological order.
+func partitionHistoryRoutingWaves(manifest *Manifest, t *historySourceTable, fullLo, fullHi int, primaryRefs []SegmentRef) []historyRoutingWave {
+	if t == nil || fullLo >= fullHi {
+		return nil
+	}
+	if len(primaryRefs) == 0 {
+		return []historyRoutingWave{{lo: fullLo, hi: fullHi}}
+	}
+	sources := t.sources[fullLo:fullHi]
+	n := len(sources)
+	m := len(primaryRefs)
+	seg := func(i int) SegmentRef { return manifest.Segments[sources[i].row] }
+
+	var waves []historyRoutingWave
+	pos := 0
+	shardIdx := 0
+	waveIdx := 0
+	for pos < n {
+		for shardIdx < m && primaryRefs[shardIdx].ToTxNum < seg(pos).FromTxNum {
+			shardIdx++
+		}
+		if shardIdx >= m {
+			waves = append(waves, historyRoutingWave{lo: fullLo + pos, hi: fullLo + n})
+			break
+		}
+		if seg(pos).ToTxNum < primaryRefs[shardIdx].FromTxNum {
+			shardFrom := primaryRefs[shardIdx].FromTxNum
+			gapLen := sort.Search(n-pos, func(i int) bool {
+				return seg(pos+i).ToTxNum >= shardFrom
+			})
+			if gapLen == 0 {
+				gapLen = 1
+			}
+			waves = append(waves, historyRoutingWave{lo: fullLo + pos, hi: fullLo + pos + gapLen})
+			pos += gapLen
+			continue
+		}
+		wSize := historyRoutingWaveSize(waveIdx)
+		shardEnd := min(shardIdx+wSize, m)
+		waveMaxTx := primaryRefs[shardEnd-1].ToTxNum
+		spanLen := sort.Search(n-pos, func(i int) bool {
+			return seg(pos+i).FromTxNum > waveMaxTx
+		})
+		if spanLen == 0 {
+			spanLen = 1
+		}
+		waves = append(waves, historyRoutingWave{lo: fullLo + pos, hi: fullLo + pos + spanLen})
+		pos += spanLen
+		shardIdx = shardEnd
+		waveIdx++
+	}
+	return waves
+}
+
+func runHistoryRoutingWaveProbes(
+	ctx context.Context,
+	waveStorage *waveStorageRouting, sLo, sHi int, storageHashes [][storageRoutingKeyHashBytes]byte,
+	waveAccount *waveAccountRouting, aLo, aHi int, accountKeys []accountRoutingProbeKey,
+) error {
+	if err := contextError(ctx); err != nil {
+		return err
+	}
+	type probeJob struct {
+		isStorage bool
+		idx       int
+	}
+	var jobs []probeJob
+	if waveStorage != nil && len(storageHashes) > 0 && sLo < sHi {
+		for idx := sLo; idx < sHi; idx++ {
+			if waveStorage.needsWork(idx, storageHashes) {
+				jobs = append(jobs, probeJob{isStorage: true, idx: idx})
+			}
+		}
+	}
+	if waveAccount != nil && len(accountKeys) > 0 && aLo < aHi {
+		for idx := aLo; idx < aHi; idx++ {
+			if waveAccount.needsWork(idx, accountKeys) {
+				jobs = append(jobs, probeJob{isStorage: false, idx: idx})
+			}
+		}
+	}
+	if len(jobs) == 0 {
+		return contextError(ctx)
+	}
+	runJob := func(job probeJob) {
+		if job.isStorage {
+			waveStorage.openAndProbeShard(ctx, job.idx, storageHashes)
+		} else {
+			waveAccount.openAndProbeShard(ctx, job.idx, accountKeys)
+		}
+	}
+	if len(jobs) == 1 {
+		runJob(jobs[0])
+		return contextError(ctx)
+	}
+	workers := min(len(jobs), historyRoutingWaveWorkers)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				if err := contextError(ctx); err != nil {
+					return
+				}
+				j := int(next.Add(1) - 1)
+				if j >= len(jobs) {
+					return
+				}
+				runJob(jobs[j])
+			}
+		}()
+	}
+	wg.Wait()
+	return contextError(ctx)
+}
+
 func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest *Manifest, fromTxNum, toTxNum uint64, entries []*coldHistoryQueryEntry, byLookup map[string]*coldHistoryQueryEntry) error {
-	var err error
 	immCache := m.getImmutableReadCache()
-	var routing *systemHistoryRouting
-	broadLoaded := false
+	t := manifestHistorySources(manifest)
+	var fullLo, fullHi int
+	if t != nil {
+		fullLo, fullHi = t.txWindow(manifest, fromTxNum, toTxNum)
+		if fullLo >= fullHi {
+			return ctx.Err()
+		}
+	}
+
+	var (
+		storageRefs []SegmentRef
+		accountRefs []SegmentRef
+	)
+	for _, entry := range entries {
+		if storageRoutingQuery(entry.query) {
+			storageRefs = storageRoutingOverlappingShards(manifest, fromTxNum, toTxNum)
+			break
+		}
+	}
+	for _, entry := range entries {
+		if accountRoutingQuery(entry.query) {
+			accountRefs = accountRoutingOverlappingShards(manifest, fromTxNum, toTxNum)
+			break
+		}
+	}
+	waveStorage := newWaveStorageRouting(m.dir, immCache, storageRefs)
+	if waveStorage != nil {
+		defer waveStorage.Close()
+	}
+	waveAccount := newWaveAccountRouting(m.dir, immCache, accountRefs)
+	if waveAccount != nil {
+		defer waveAccount.Close()
+	}
+
+	var (
+		routing     *systemHistoryRouting
+		broadLoaded bool
+		broadErr    error
+	)
 	loadBroad := func() error {
 		if !broadLoaded {
 			broadLoaded = true
@@ -603,13 +771,24 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 					lookups = append(lookups, candidate.lookup)
 				}
 			}
-			routing, err = loadSystemHistoryRoutingForKeysWithCache(ctx, m.dir, manifest, immCache, lookups, TxRange{From: fromTxNum, To: toTxNum})
+			routing, broadErr = loadSystemHistoryRoutingForKeysWithCache(ctx, m.dir, manifest, immCache, lookups, TxRange{From: fromTxNum, To: toTxNum})
 		}
-		return err
+		return broadErr
 	}
+	ensureBroad := func() (*systemHistoryRouting, error) {
+		if err := loadBroad(); err != nil {
+			return nil, err
+		}
+		return routing, nil
+	}
+
 	metadataRouting := newMetadataHistoryRoutingReaderWithCache(manifest, immCache)
+	hasStorageShards := len(storageRefs) > 0
 	for _, entry := range entries {
 		if systemHistoryRoutingQuery(entry.query) && !smallSystemHistoryRoutingQuery(entry.query) && entry.query.Domain != kvdomains.ContractMetadata {
+			if storageRoutingQuery(entry.query) && hasStorageShards {
+				continue
+			}
 			if err := loadBroad(); err != nil {
 				return err
 			}
@@ -619,6 +798,7 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 	var smallRouting *systemHistoryRouting
 	for _, entry := range entries {
 		if smallSystemHistoryRoutingQuery(entry.query) {
+			var err error
 			smallRouting, err = loadSmallSystemHistoryRoutingWithCache(ctx, m.dir, manifest, immCache, TxRange{From: fromTxNum, To: toTxNum})
 			if err != nil {
 				return err
@@ -626,42 +806,7 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 			break
 		}
 	}
-	var accountRouting *accountHistoryRoutingSet
-	for _, entry := range entries {
-		if !accountRoutingQuery(entry.query) {
-			continue
-		}
-		accountRouting, err = openAccountHistoryRoutingSet(ctx, m.dir, manifest, fromTxNum, toTxNum, immCache)
-		if err != nil {
-			return err
-		}
-		if accountRouting != nil {
-			defer accountRouting.Close()
-		}
-		break
-	}
-	var storageRouting *storageHistoryRoutingSet
-	for _, entry := range entries {
-		if !storageRoutingQuery(entry.query) {
-			continue
-		}
-		storageRouting, err = openStorageHistoryRoutingSet(ctx, m.dir, manifest, fromTxNum, toTxNum, immCache)
-		if err != nil {
-			return err
-		}
-		if storageRouting != nil {
-			defer storageRouting.Close()
-		}
-		break
-	}
-	planning := make([]historyCandidateQuery, len(entries))
-	for i, entry := range entries {
-		planning[i] = historyCandidateQuery{entry.query, entry.lookup, entry.accountBound, entry.accountBoundFound}
-	}
-	candidatePlan, err := newHistoryCandidatePlanWithStorage(ctx, m.dir, manifest, fromTxNum, toTxNum, planning, routing, smallRouting, accountRouting, storageRouting, metadataRouting)
-	if err != nil {
-		return err
-	}
+
 	consider := func(lookup []byte, change *rawdb.StateDomainChange) (bool, error) {
 		entry := byLookup[string(lookup)]
 		if entry == nil {
@@ -694,183 +839,334 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 		}
 		return nil
 	}
-	for source, more := candidatePlan.next(active); more; source, more = candidatePlan.next(active) {
-		ref := manifest.Segments[source.row]
-		if err := ctx.Err(); err != nil {
+	flushIfUnresolved := func(stillNeeded func() bool, cause error) error {
+		if cause == nil {
+			return nil
+		}
+		if len(reads.queue) > 0 {
+			if flushErr := flush(); flushErr != nil {
+				return flushErr
+			}
+			if !stillNeeded() {
+				return nil
+			}
+		}
+		return cause
+	}
+	allResolved := func() bool {
+		for _, entry := range entries {
+			if entry.first == nil {
+				return false
+			}
+		}
+		return true
+	}
+
+	runWindow := func(hasWindow bool, winLo, winHi int) error {
+		var activeEntries []*coldHistoryQueryEntry
+		for _, entry := range entries {
+			if entry.first == nil {
+				activeEntries = append(activeEntries, entry)
+			}
+		}
+		if len(activeEntries) == 0 {
+			return nil
+		}
+
+		var (
+			sLo, sHi      int
+			aLo, aHi      int
+			storageHashes [][storageRoutingKeyHashBytes]byte
+			accountKeys   []accountRoutingProbeKey
+		)
+		var seenStorage map[[storageRoutingKeyHashBytes]byte]struct{}
+		var seenAccount map[string]struct{}
+		for _, entry := range activeEntries {
+			if waveStorage != nil && storageRoutingQuery(entry.query) {
+				kh := storageHistoryRoutingKeyHash(entry.lookup)
+				if seenStorage == nil {
+					seenStorage = make(map[[storageRoutingKeyHashBytes]byte]struct{}, len(activeEntries))
+				}
+				if _, ok := seenStorage[kh]; !ok {
+					seenStorage[kh] = struct{}{}
+					storageHashes = append(storageHashes, kh)
+				}
+			}
+			if waveAccount != nil && accountRoutingQuery(entry.query) {
+				akStr := string(entry.lookup)
+				if seenAccount == nil {
+					seenAccount = make(map[string]struct{}, len(activeEntries))
+				}
+				if _, ok := seenAccount[akStr]; !ok {
+					seenAccount[akStr] = struct{}{}
+					accountKeys = append(accountKeys, accountRoutingProbeKey{keyStr: akStr, key: entry.lookup})
+				}
+			}
+		}
+		var prefetchFrom, prefetchTo uint64
+		if hasWindow {
+			firstSeg := manifest.Segments[t.sources[winLo].row]
+			lastSeg := manifest.Segments[t.sources[winHi-1].row]
+			prefetchFrom = max(fromTxNum, firstSeg.FromTxNum)
+			prefetchTo = min(toTxNum, lastSeg.ToTxNum)
+			if len(storageHashes) > 0 {
+				sLo, sHi = waveStorage.overlappingRange(firstSeg.FromTxNum, lastSeg.ToTxNum)
+			}
+			if len(accountKeys) > 0 {
+				aLo, aHi = waveAccount.overlappingRange(firstSeg.FromTxNum, lastSeg.ToTxNum)
+			}
+		} else {
+			if len(storageHashes) > 0 {
+				sLo, sHi = 0, len(waveStorage.shards)
+			}
+			if len(accountKeys) > 0 {
+				aLo, aHi = 0, len(waveAccount.shards)
+			}
+		}
+
+		if err := runHistoryRoutingWaveProbes(ctx, waveStorage, sLo, sHi, storageHashes, waveAccount, aLo, aHi, accountKeys); err != nil {
 			return err
 		}
-		if ref.Dataset != SegmentDatasetStateDomainChange || ref.Kind != SegmentHistory || ref.ToTxNum < fromTxNum || ref.FromTxNum > toTxNum {
-			continue
+
+		storageRouting := waveStorage.subSet(sLo, sHi)
+		accountRouting := waveAccount.subSet(aLo, aHi)
+
+		planning := make([]historyCandidateQuery, len(activeEntries))
+		for i, entry := range activeEntries {
+			planning[i] = historyCandidateQuery{entry.query, entry.lookup, entry.accountBound, entry.accountBoundFound}
 		}
-		var lookupKeys [][]byte
-		if routing == nil && smallRouting == nil && accountRouting == nil && storageRouting == nil {
-			lookupKeys = make([][]byte, 0, len(entries))
+		planOpts := historyCandidatePlanOptions{
+			hasWindow:          hasWindow,
+			winLo:              winLo,
+			winHi:              winHi,
+			prefetchFrom:       prefetchFrom,
+			prefetchTo:         prefetchTo,
+			ensureBroad:        ensureBroad,
+			deferRoutingErrors: true,
 		}
-		column, covered := 0, false
-		smallColumn, smallCovered := 0, false
-		var metadataFilter metadataSourceFilter
-		metadataCovered := false
-		var pairID [32]byte
-		pairFound := false
-		if routing != nil || smallRouting != nil || accountRouting != nil || storageRouting != nil || metadataRouting.count() > 0 || !broadLoaded {
-			if accessor, ok := DefaultDomainRegistry().byDataset[SegmentDatasetStateDomainChange].HistoryAccessorRef(manifest, ref); ok {
-				id := source.id
-				if !source.paired {
-					id = systemHistoryRoutingPairID(ref, accessor)
-				}
-				pairID = id
-				pairFound = true
-				for _, entry := range entries {
-					if entry.first == nil && entry.query.FlatDomain == rawdb.StateFlatDomainKVLatest && entry.query.Domain == kvdomains.ContractMetadata {
-						metadataFilter, metadataCovered, err = metadataRouting.source(ctx, m.dir, ref, id)
-						if err != nil {
-							if len(reads.queue) > 0 {
-								if flushErr := flush(); flushErr != nil {
-									return flushErr
-								}
-								needMeta := false
-								for _, candidate := range entries {
-									if candidate.first == nil && candidate.query.FlatDomain == rawdb.StateFlatDomainKVLatest && candidate.query.Domain == kvdomains.ContractMetadata {
-										needMeta = true
-										break
-									}
-								}
-								if !needMeta {
-									err = nil
-									break
-								}
-							}
-							return err
-						}
-						break
-					}
-				}
-				if smallRouting != nil {
-					smallColumn, smallCovered = smallRouting.columns[id]
-				}
-				if routing != nil {
-					column, covered = routing.columns[id]
-				}
+		candidatePlan, err := newHistoryCandidatePlanInWindow(ctx, m.dir, manifest, fromTxNum, toTxNum, planning, routing, smallRouting, accountRouting, storageRouting, metadataRouting, planOpts)
+		if err != nil {
+			return err
+		}
+
+		for source, more := candidatePlan.next(active); more; source, more = candidatePlan.next(active) {
+			ref := manifest.Segments[source.row]
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-		}
-		for _, entry := range entries {
-			if entry.first != nil {
+			if ref.Dataset != SegmentDatasetStateDomainChange || ref.Kind != SegmentHistory || ref.ToTxNum < fromTxNum || ref.FromTxNum > toTxNum {
 				continue
 			}
-			if entry.query.FlatDomain == rawdb.StateFlatDomainKVLatest && entry.query.Domain == kvdomains.ContractMetadata {
-				if metadataCovered && !metadataFilter.mayContain(entry.lookup) {
-					continue
-				}
-				if !metadataCovered {
-					if err := loadBroad(); err != nil {
-						return err
+			var lookupKeys [][]byte
+			if routing == nil && smallRouting == nil && accountRouting == nil && storageRouting == nil {
+				lookupKeys = make([][]byte, 0, len(activeEntries))
+			}
+			column, covered := 0, false
+			smallColumn, smallCovered := 0, false
+			var metadataFilter metadataSourceFilter
+			metadataCovered := false
+			var pairID [32]byte
+			pairFound := false
+			if routing != nil || broadErr != nil || smallRouting != nil || accountRouting != nil || storageRouting != nil || metadataRouting.count() > 0 || !broadLoaded {
+				if accessor, ok := DefaultDomainRegistry().byDataset[SegmentDatasetStateDomainChange].HistoryAccessorRef(manifest, ref); ok {
+					id := source.id
+					if !source.paired {
+						id = systemHistoryRoutingPairID(ref, accessor)
 					}
-					if routing != nil && pairFound {
-						column, covered = routing.columns[pairID]
+					pairID = id
+					pairFound = true
+					for _, entry := range activeEntries {
+						if entry.first == nil && entry.query.FlatDomain == rawdb.StateFlatDomainKVLatest && entry.query.Domain == kvdomains.ContractMetadata {
+							var metaErr error
+							metadataFilter, metadataCovered, metaErr = metadataRouting.source(ctx, m.dir, ref, id)
+							if metaErr != nil {
+								if err := flushIfUnresolved(func() bool {
+									for _, candidate := range activeEntries {
+										if candidate.first == nil && candidate.query.FlatDomain == rawdb.StateFlatDomainKVLatest && candidate.query.Domain == kvdomains.ContractMetadata {
+											return true
+										}
+									}
+									return false
+								}, metaErr); err != nil {
+									return err
+								}
+							}
+							break
+						}
+					}
+					if smallRouting != nil {
+						smallColumn, smallCovered = smallRouting.columns[id]
+					}
+					if routing != nil {
+						column, covered = routing.columns[id]
 					}
 				}
 			}
-			if accountRouting != nil && pairFound && accountRoutingQuery(entry.query) {
-				skip, skipErr := accountRouting.canSkip(ctx, ref, pairID, fromTxNum, entry.lookup)
-				if skipErr != nil {
-					return skipErr
-				}
-				if skip {
+			for _, entry := range activeEntries {
+				if entry.first != nil {
 					continue
 				}
-			}
-			if storageRouting != nil && pairFound && storageRoutingQuery(entry.query) {
-				skip, storageCovered, skipErr := storageRouting.canSkip(ctx, ref, pairID, fromTxNum, entry.lookup)
-				if skipErr != nil {
-					return skipErr
+				if entry.query.FlatDomain == rawdb.StateFlatDomainKVLatest && entry.query.Domain == kvdomains.ContractMetadata {
+					if metadataCovered && !metadataFilter.mayContain(entry.lookup) {
+						continue
+					}
+					if !metadataCovered {
+						if err := flushIfUnresolved(func() bool { return entry.first == nil }, loadBroad()); err != nil {
+							return err
+						}
+						if entry.first != nil {
+							continue
+						}
+						if routing != nil && pairFound {
+							column, covered = routing.columns[pairID]
+						}
+					}
 				}
-				if storageCovered {
+				if accountRouting != nil && pairFound && accountRoutingQuery(entry.query) {
+					skip, skipErr := accountRouting.canSkip(ctx, ref, pairID, fromTxNum, entry.lookup)
+					if skipErr != nil {
+						if err := flushIfUnresolved(func() bool { return entry.first == nil }, skipErr); err != nil {
+							return err
+						}
+						if entry.first != nil {
+							continue
+						}
+					}
 					if skip {
 						continue
 					}
-					lookupKeys = append(lookupKeys, entry.lookup)
-					continue
 				}
-			}
-			if smallSystemHistoryRoutingQuery(entry.query) {
-				if smallCovered {
-					if !smallRouting.mayContain(smallColumn, entry.lookup) {
+				if storageRoutingQuery(entry.query) {
+					storageCovered := false
+					if storageRouting != nil && pairFound {
+						skip, sc, skipErr := storageRouting.canSkip(ctx, ref, pairID, fromTxNum, entry.lookup)
+						if skipErr != nil {
+							if err := flushIfUnresolved(func() bool { return entry.first == nil }, skipErr); err != nil {
+								return err
+							}
+							if entry.first != nil {
+								continue
+							}
+						}
+						storageCovered = sc
+						if storageCovered {
+							if skip {
+								continue
+							}
+							lookupKeys = append(lookupKeys, entry.lookup)
+							continue
+						}
+					}
+					if !storageCovered && pairFound {
+						if err := flushIfUnresolved(func() bool { return entry.first == nil }, loadBroad()); err != nil {
+							return err
+						}
+						if entry.first != nil {
+							continue
+						}
+						if routing != nil {
+							column, covered = routing.columns[pairID]
+						}
+					}
+				}
+				if smallSystemHistoryRoutingQuery(entry.query) {
+					if smallCovered {
+						if !smallRouting.mayContain(smallColumn, entry.lookup) {
+							continue
+						}
+						// A complete lightweight proof needs no broad object.
+						lookupKeys = append(lookupKeys, entry.lookup)
 						continue
 					}
-					// A complete lightweight proof needs no broad object.
-					lookupKeys = append(lookupKeys, entry.lookup)
-					continue
+					// Bootstrap must retain the old exact-pair negative proofs
+					// until the new lightweight route has caught up. Otherwise
+					// deployment turns formerly indexed sources into raw scans.
+					if pairFound {
+						if err := flushIfUnresolved(func() bool { return entry.first == nil }, loadBroad()); err != nil {
+							return err
+						}
+						if entry.first != nil {
+							continue
+						}
+						if routing != nil {
+							column, covered = routing.columns[pairID]
+						}
+					}
 				}
-				// Bootstrap must retain the old exact-pair negative proofs
-				// until the new lightweight route has caught up. Otherwise
-				// deployment turns formerly indexed sources into raw scans.
-				if pairFound {
-					if err := loadBroad(); err != nil {
+				if entry.first == nil && !(covered && systemHistoryRoutingQuery(entry.query) && !routing.mayContain(column, entry.lookup)) {
+					lookupKeys = append(lookupKeys, entry.lookup)
+				}
+			}
+			if len(lookupKeys) == 0 {
+				// A negative route covers this pair only. Later uncovered segments
+				// still require authoritative reads; never terminate the whole range.
+				if allResolved() {
+					break
+				}
+				continue
+			}
+			cfg, ok := DefaultDomainRegistry().ConfigForRef(ref)
+			if !ok {
+				return fmt.Errorf("snapshots: no history key reader registered for %s", ref.normalizedDataset())
+			}
+			if isStateDomainChangeBinarySegmentPath(ref.Path) {
+				accessorRef, ok := cfg.HistoryAccessorRef(manifest, ref)
+				if !ok {
+					return fmt.Errorf("snapshots: binary state-domain-change history %q missing required accessor %q", ref.Path, cfg.HistoryAccessorPathFor(ref.Path))
+				}
+				// Immutable pairs can issue independent point reads concurrently, but
+				// callbacks and query resolution retain the original manifest order.
+				reads.submit(&historyReadAheadTask{keys: lookupKeys, read: func(readCtx context.Context, keys [][]byte, emit func([]byte, *rawdb.StateDomainChange) (bool, error)) error {
+					return iterateStateDomainChangeBinarySegmentByAccessorKeysFileWithCache(readCtx, m.dir, immCache, ref, accessorRef, keys, fromTxNum, toTxNum, emit)
+				}})
+				if len(reads.queue) >= historyReadAheadWindow {
+					if err := reads.consume(active, consider); err != nil {
 						return err
 					}
-					if routing != nil {
-						column, covered = routing.columns[pairID]
+				}
+				continue
+			}
+			// JSON/legacy readers retain their original sequential path.
+			if err := flush(); err != nil {
+				return err
+			}
+			if err := iterateStateDomainChangeHistoryRange(m.dir, manifest, ref, fromTxNum, toTxNum, func(change *rawdb.StateDomainChange) (bool, error) {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				if change != nil {
+					lookup := stateDomainChangeBinaryAccessorKey(change)
+					if byLookup[string(lookup)] != nil {
+						_, err := consider(lookup, change)
+						return true, err
 					}
 				}
-			}
-			if entry.first == nil && !(covered && systemHistoryRoutingQuery(entry.query) && !routing.mayContain(column, entry.lookup)) {
-				lookupKeys = append(lookupKeys, entry.lookup)
+				return true, nil
+			}); err != nil {
+				return err
 			}
 		}
-		if len(lookupKeys) == 0 {
-			// A negative route covers this pair only. Later uncovered segments
-			// still require authoritative reads; never terminate the whole range.
-			allFound := true
-			for _, entry := range entries {
-				allFound = allFound && entry.first != nil
+		return flush()
+	}
+
+	if t != nil && t.sortedByTx && (len(storageRefs) > 0 || len(accountRefs) > 0) {
+		primaryRefs := storageRefs
+		if len(accountRefs) > len(primaryRefs) {
+			primaryRefs = accountRefs
+		}
+		waves := partitionHistoryRoutingWaves(manifest, t, fullLo, fullHi, primaryRefs)
+		for _, wave := range waves {
+			if err := runWindow(true, wave.lo, wave.hi); err != nil {
+				return err
 			}
-			if allFound {
+			if allResolved() {
 				break
 			}
-			continue
 		}
-		cfg, ok := DefaultDomainRegistry().ConfigForRef(ref)
-		if !ok {
-			return fmt.Errorf("snapshots: no history key reader registered for %s", ref.normalizedDataset())
-		}
-		if isStateDomainChangeBinarySegmentPath(ref.Path) {
-			accessorRef, ok := cfg.HistoryAccessorRef(manifest, ref)
-			if !ok {
-				return fmt.Errorf("snapshots: binary state-domain-change history %q missing required accessor %q", ref.Path, cfg.HistoryAccessorPathFor(ref.Path))
-			}
-			// Immutable pairs can issue independent point reads concurrently, but
-			// callbacks and query resolution retain the original manifest order.
-			reads.submit(&historyReadAheadTask{keys: lookupKeys, read: func(readCtx context.Context, keys [][]byte, emit func([]byte, *rawdb.StateDomainChange) (bool, error)) error {
-				return iterateStateDomainChangeBinarySegmentByAccessorKeysFileWithCache(readCtx, m.dir, immCache, ref, accessorRef, keys, fromTxNum, toTxNum, emit)
-			}})
-			if len(reads.queue) >= historyReadAheadWindow {
-				if err := reads.consume(active, consider); err != nil {
-					return err
-				}
-			}
-			continue
-		}
-		// JSON/legacy readers retain their original sequential path.
-		if err := flush(); err != nil {
-			return err
-		}
-		if err := iterateStateDomainChangeHistoryRange(m.dir, manifest, ref, fromTxNum, toTxNum, func(change *rawdb.StateDomainChange) (bool, error) {
-			if err := ctx.Err(); err != nil {
-				return false, err
-			}
-			if change != nil {
-				lookup := stateDomainChangeBinaryAccessorKey(change)
-				if byLookup[string(lookup)] != nil {
-					_, err := consider(lookup, change)
-					return true, err
-				}
-			}
-			return true, nil
-		}); err != nil {
-			return err
-		}
+		return ctx.Err()
 	}
-	if err := flush(); err != nil {
+
+	if err := runWindow(false, 0, 0); err != nil {
 		return err
 	}
 	return ctx.Err()

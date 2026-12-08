@@ -1,6 +1,8 @@
 package core
 
 import (
+	"context"
+	"errors"
 	"net/http/httptest"
 	"testing"
 
@@ -9,10 +11,12 @@ import (
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/txpool"
+	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/internal/jsonrpc"
 	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"github.com/tronprotocol/go-tron/vm"
 	"github.com/tronprotocol/go-tron/vm/tracers"
 )
 
@@ -287,4 +291,243 @@ func TestDebugTraceBlockUsesTransactionReplay(t *testing.T) {
 
 	assertBlockTrace("debug_traceBlockByNumber", "0x1")
 	assertBlockTrace("debug_traceBlockByHash", "0x"+block.Hash().Hex())
+}
+
+// newMultiTxTraceBackend builds a history-enabled chain with three TriggerSmartContract
+// transactions in block 1 targeting three distinct contracts (contractA stores 0x09 at
+// slot 0, contractB stores 0x0a at slot 0, contractC stores 0x0b at slot 0), plus a
+// funded witness so post-block witness rewards would be observable if executed.
+func newMultiTxTraceBackend(t *testing.T) (*TronBackend, *types.Block, [3]tcommon.Address, tcommon.Address) {
+	t.Helper()
+	diskdb := ethrawdb.NewMemoryDatabase()
+	sdb := state.NewDatabase(diskdb)
+	cfg := cloneMainnetChainConfig()
+	cfg.HistoryEnabled = true
+	owner := testProcessorAddr(1)
+	contracts := [3]tcommon.Address{testProcessorAddr(0x81), testProcessorAddr(0x82), testProcessorAddr(0x83)}
+	witness := testProcessorAddr(0xF0)
+	genesis := &params.Genesis{
+		Config:    cfg,
+		Timestamp: 0,
+		Accounts: []params.GenesisAccount{
+			{Address: owner, Balance: 100_000_000_000},
+			{Address: witness, Balance: 1_000_000},
+		},
+		DynamicProperties: map[string]int64{
+			"allow_creation_of_contracts": 1,
+			"witness_pay_per_block":       16_000_000,
+			"next_maintenance_time":       1<<62 - 1,
+		},
+	}
+	_, genesisHash, err := SetupGenesisBlock(diskdb, genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root := rawdb.ReadGenesisStateRoot(diskdb)
+	statedb, err := state.New(root, sdb)
+	if err != nil {
+		t.Fatalf("open genesis state: %v", err)
+	}
+	for i, caddr := range contracts {
+		statedb.CreateAccount(caddr, corepb.AccountType_Contract)
+		statedb.SetContract(caddr, &contractpb.SmartContract{
+			OriginAddress:   owner.Bytes(),
+			ContractAddress: caddr.Bytes(),
+		})
+		// PUSH1 (0x09+i) PUSH1 00 SSTORE STOP
+		statedb.SetCode(caddr, []byte{0x60, byte(0x09 + i), 0x60, 0x00, 0x55, 0x00})
+	}
+	newRoot, err := commitGenesisFixture(t, diskdb, statedb)
+	if err != nil {
+		t.Fatalf("commit seeded contracts: %v", err)
+	}
+	rawdb.WriteGenesisStateRoot(diskdb, newRoot)
+	rawdb.WriteBlockStateRoot(diskdb, genesisHash, newRoot)
+
+	bc, err := NewBlockChain(diskdb, sdb, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { bc.Close() })
+
+	pool := txpool.New()
+	for i, caddr := range contracts {
+		tx := makeTestTriggerTx(1, caddr, []byte{byte(i + 1)})
+		tx.Proto().RawData.Timestamp = int64(i + 1)
+		tx.Proto().RawData.FeeLimit = 100_000_000
+		if err := pool.Add(tx); err != nil {
+			t.Fatalf("pool.Add(%d): %v", i, err)
+		}
+	}
+	result, err := BuildBlock(bc, pool, witness, 3000)
+	if err != nil {
+		t.Fatalf("BuildBlock: %v", err)
+	}
+	if got := len(result.Block.Transactions()); got != 3 {
+		t.Fatalf("got %d txs in block, want 3", got)
+	}
+	if err := bc.InsertBlock(result.Block); err != nil {
+		t.Fatalf("InsertBlock: %v", err)
+	}
+	// Map contracts in actual block transaction order (txpool order is hash/fee-dependent).
+	var ordered [3]tcommon.Address
+	for i, tx := range result.Block.Transactions() {
+		msg, err := tx.DecodedContract()
+		if err != nil {
+			t.Fatalf("DecodedContract(%d): %v", i, err)
+		}
+		trig := msg.(*contractpb.TriggerSmartContract)
+		ordered[i] = tcommon.BytesToAddress(trig.ContractAddress)
+	}
+	return &TronBackend{chain: bc}, result.Block, ordered, witness
+}
+
+func TestProcessBlockTraced_StopsAtTargetTxAndSkipsPostBlockRewards(t *testing.T) {
+	b, block, contracts, witness := newMultiTxTraceBackend(t)
+
+	session, err := b.archiveStateAt(0, context.Background())
+	if err != nil {
+		t.Fatalf("archiveStateAt(0): %v", err)
+	}
+	defer session.Close()
+	parentRoot, err := b.archiveExecutionRoot(0, session)
+	if err != nil {
+		t.Fatalf("archiveExecutionRoot(0): %v", err)
+	}
+	statedbCopy, err := b.archiveExecutionState(parentRoot, 0, session.reader, 0)
+	if err != nil {
+		t.Fatalf("archiveExecutionState(0): %v", err)
+	}
+	dp, err := b.executionDynamicPropertiesStrict(statedbCopy, block)
+	if err != nil {
+		t.Fatalf("executionDynamicPropertiesStrict: %v", err)
+	}
+	witnessBalBefore := statedbCopy.GetBalance(witness)
+	witnessAllowanceBefore := statedbCopy.GetAllowance(witness)
+
+	tracer, err := tracers.New(&tracers.TraceConfig{})
+	if err != nil {
+		t.Fatalf("tracers.New: %v", err)
+	}
+	txInfos, err := ProcessBlockTracedContext(context.Background(), statedbCopy, dp, block, b.chain.vmKV(b.chain.buffer),
+		b.chain.ActiveWitnesses(), b.chain.GenesisTimestamp(), b.chain.Config().EnergyLimitForkBlockNum(),
+		false, b.chain.versionPassCache, 0, tracer, b.chain.effectiveGenesisHash())
+	if err != nil {
+		t.Fatalf("ProcessBlockTracedContext: %v", err)
+	}
+	if got := len(txInfos); got != 1 {
+		t.Fatalf("len(txInfos) = %d, want 1 (must stop after txIndex 0)", got)
+	}
+	// Verify tx 0's target contract was mutated, while trailing txs (1 and 2) were skipped.
+	slot0 := tcommon.Hash{}
+	if got := statedbCopy.GetState(contracts[0], slot0); got == (tcommon.Hash{}) {
+		t.Fatalf("tx 0 target contract %x slot0 was not written", contracts[0])
+	}
+	if got := statedbCopy.GetState(contracts[1], slot0); got != (tcommon.Hash{}) {
+		t.Fatalf("contract[1] slot0 = %x, want zero (tx 1 must not execute)", got)
+	}
+	if got := statedbCopy.GetState(contracts[2], slot0); got != (tcommon.Hash{}) {
+		t.Fatalf("contract[2] slot0 = %x, want zero (tx 2 must not execute)", got)
+	}
+	// Post-block witness rewards must also be skipped on read-only trace replays.
+	if got := statedbCopy.GetBalance(witness); got != witnessBalBefore {
+		t.Fatalf("witness balance changed %d -> %d; post-block rewards must be skipped", witnessBalBefore, got)
+	}
+	if got := statedbCopy.GetAllowance(witness); got != witnessAllowanceBefore {
+		t.Fatalf("witness allowance changed %d -> %d; post-block rewards must be skipped", witnessAllowanceBefore, got)
+	}
+	res, err := tracer.GetResult()
+	if err != nil {
+		t.Fatalf("tracer.GetResult: %v", err)
+	}
+	exec, ok := res.(*tracers.ExecutionResult)
+	if !ok || exec.Failed || len(exec.StructLogs) == 0 {
+		t.Fatalf("unexpected tx 0 trace result: %#v", res)
+	}
+}
+
+func TestProcessBlockTracedContext_CancelsBetweenTransactions(t *testing.T) {
+	b, block, contracts, _ := newMultiTxTraceBackend(t)
+
+	// 1) Already-canceled context aborts before tx 0 runs.
+	canceled, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	session0, err := b.archiveStateAt(0, context.Background())
+	if err != nil {
+		t.Fatalf("archiveStateAt(0): %v", err)
+	}
+	defer session0.Close()
+	parentRoot0, err := b.archiveExecutionRoot(0, session0)
+	if err != nil {
+		t.Fatalf("archiveExecutionRoot(0): %v", err)
+	}
+	statedb0, err := b.archiveExecutionState(parentRoot0, 0, session0.reader, 0)
+	if err != nil {
+		t.Fatalf("archiveExecutionState(0): %v", err)
+	}
+	dp0, err := b.executionDynamicPropertiesStrict(statedb0, block)
+	if err != nil {
+		t.Fatalf("executionDynamicPropertiesStrict: %v", err)
+	}
+	tracer0, err := tracers.New(&tracers.TraceConfig{})
+	if err != nil {
+		t.Fatalf("tracers.New: %v", err)
+	}
+	if _, err := ProcessBlockTracedContext(canceled, statedb0, dp0, block, b.chain.vmKV(b.chain.buffer),
+		b.chain.ActiveWitnesses(), b.chain.GenesisTimestamp(), b.chain.Config().EnergyLimitForkBlockNum(),
+		false, b.chain.versionPassCache, 2, tracer0, b.chain.effectiveGenesisHash()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ProcessBlockTracedContext(canceled) err = %v, want context.Canceled", err)
+	}
+	if got := statedb0.GetState(contracts[0], tcommon.Hash{}); got != (tcommon.Hash{}) {
+		t.Fatalf("tx 0 executed despite canceled context: slot0=%x", got)
+	}
+
+	// 2) Mid-block cancellation in processBlockTracedEachContext stops before tx 1 runs.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	statedb1, err := b.archiveExecutionState(parentRoot0, 0, session0.reader, 0)
+	if err != nil {
+		t.Fatalf("archiveExecutionState(0): %v", err)
+	}
+	dp1, err := b.executionDynamicPropertiesStrict(statedb1, block)
+	if err != nil {
+		t.Fatalf("executionDynamicPropertiesStrict: %v", err)
+	}
+	var visited []int
+	_, err = processBlockTracedEachContext(ctx, statedb1, dp1, block, b.chain.vmKV(b.chain.buffer),
+		b.chain.ActiveWitnesses(), b.chain.GenesisTimestamp(), b.chain.Config().EnergyLimitForkBlockNum(),
+		false, b.chain.versionPassCache, func(index int, _ *types.Transaction) vm.Tracer {
+			visited = append(visited, index)
+			if index == 0 {
+				cancel()
+			}
+			tr, _ := tracers.New(&tracers.TraceConfig{})
+			return tr
+		}, b.chain.effectiveGenesisHash())
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("processBlockTracedEachContext mid-cancel err = %v, want context.Canceled", err)
+	}
+	if len(visited) != 1 || visited[0] != 0 {
+		t.Fatalf("visited txs = %v, want [0] only", visited)
+	}
+	if got := statedb1.GetState(contracts[1], tcommon.Hash{}); got != (tcommon.Hash{}) {
+		t.Fatalf("tx 1 executed after cancel: slot0=%x", got)
+	}
+}
+
+func TestTraceTransaction_MultiTxBlockTracesEachIndex(t *testing.T) {
+	b, block, _, _ := newMultiTxTraceBackend(t)
+	txs := block.Transactions()
+	callTracer := "callTracer"
+	for i, tx := range txs {
+		res, err := b.TraceTransactionContext(context.Background(), tx.Hash(), &tracers.TraceConfig{Tracer: &callTracer})
+		if err != nil {
+			t.Fatalf("TraceTransactionContext(tx %d): %v", i, err)
+		}
+		frame, ok := res.(*tracers.CallFrame)
+		if !ok || frame.Error != "" || frame.Type != "CALL" {
+			t.Fatalf("tx %d trace frame = %#v, want successful CALL", i, res)
+		}
+	}
 }

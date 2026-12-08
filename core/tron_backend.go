@@ -738,7 +738,7 @@ func (b *TronBackend) TraceTransactionContext(ctx context.Context, hash tcommon.
 		return nil, err
 	}
 
-	_, perr := ProcessBlockTraced(statedbCopy, dp, block, b.chain.vmKV(b.chain.buffer),
+	_, perr := ProcessBlockTracedContext(ctx, statedbCopy, dp, block, b.chain.vmKV(b.chain.buffer),
 		b.chain.ActiveWitnesses(), b.chain.GenesisTimestamp(), b.chain.Config().EnergyLimitForkBlockNum(),
 		false, b.chain.versionPassCache, txIndex, tracer, b.chain.effectiveGenesisHash())
 
@@ -819,7 +819,7 @@ func (b *TronBackend) TraceBlockContext(ctx context.Context, block *types.Block,
 	}
 
 	selected := make([]bool, len(txs))
-	_, replayErr := processBlockTracedEach(statedbCopy, dp, block, b.chain.vmKV(b.chain.buffer),
+	_, replayErr := processBlockTracedEachContext(ctx, statedbCopy, dp, block, b.chain.vmKV(b.chain.buffer),
 		b.chain.ActiveWitnesses(), b.chain.GenesisTimestamp(), b.chain.Config().EnergyLimitForkBlockNum(),
 		false, b.chain.versionPassCache, func(index int, tx *types.Transaction) vm.Tracer {
 			if index >= 0 && index < len(selected) {
@@ -828,6 +828,9 @@ func (b *TronBackend) TraceBlockContext(ctx context.Context, block *types.Block,
 			}
 			return nil
 		}, b.chain.effectiveGenesisHash())
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 
 	results := make([]jsonrpc.BlockTraceResult, 0, len(txs))
 	for i, tx := range txs {

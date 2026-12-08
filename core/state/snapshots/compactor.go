@@ -15,6 +15,7 @@ import (
 
 const defaultCompactionMaxSteps = uint64(1024)
 const irregularCompactionMaxSources = 64
+const idleStep1BacklogPriorityThreshold = 256
 
 // CompactionConfig controls history segment compaction.
 type CompactionConfig struct {
@@ -36,6 +37,12 @@ type CompactionConfig struct {
 	MaxInputLogicalBytes uint64
 	MaxInputRecords      uint64
 	MaxSources           uint64
+	// Optional performance tuning plumbed by idle/busy Stage-2 callers. Zero
+	// values preserve standalone defaults (1 source worker, 64 MiB ETL buffer,
+	// historyCompressionConcurrency() compression workers).
+	SourceWorkers      int
+	ETLBufferLimit     int
+	CompressionWorkers int
 	// Runner-owned admission metadata, only used by the busy streaming path.
 	inputCostCache *historyCompactionCostCache
 	outerMetrics   *historyCompactionOuterMetrics
@@ -88,6 +95,9 @@ type historyCompactionSelection struct {
 	inputRecords         uint64
 	referenceDeferReason string
 	outputMode           historyCompactionOutputMode
+	sourceWorkers        int
+	etlBufferLimit       int
+	compressionWorkers   int
 }
 
 type historyCompactionOutputMode uint8
@@ -236,6 +246,9 @@ func CompactHistoryDomainContext(ctx context.Context, dir string, dataset Segmen
 	} else if selection.outputMode == historyCompactionOutputAuto {
 		selection.outputMode = historyCompactionOutputReference
 	}
+	selection.sourceWorkers = cfg.SourceWorkers
+	selection.etlBufferLimit = cfg.ETLBufferLimit
+	selection.compressionWorkers = cfg.CompressionWorkers
 	if sharedCosts != nil {
 		outer.setPhase(historyCompactionOuterRevalidate)
 		valid, err := revalidateHistoryCompactionCosts(ctx, sharedCosts, selection, cfg, costCache)
@@ -552,64 +565,102 @@ func selectBudgetedCoarseHistoryCompactionRun(
 		return sel, true, nil
 	}
 
-	// Try aligned/irregular selection first (bounded by cfg.MaxSources so
+	selectAlignedBudgeted := func(slice []historyCompactionCandidate) (historyCompactionSelection, bool, error) {
+		for offset := 0; offset < len(slice)-1; {
+			primary, ok := selectHistoryCompactionCandidatesRunBounded(slice[offset:], minSteps, maxSteps, cfg.MaxSources)
+			if !ok {
+				break
+			}
+			if measured, fits, err := measure(primary); err != nil {
+				return historyCompactionSelection{}, false, err
+			} else if fits {
+				return measured, true, nil
+			}
+			if len(primary.candidates) > 2 && primary.aggregationSteps > minSteps {
+				for subMax := primary.aggregationSteps / 2; subMax >= minSteps; subMax /= 2 {
+					sub, subOK := selectHistoryCompactionCandidatesRunBounded(primary.candidates, minSteps, subMax, cfg.MaxSources)
+					if !subOK {
+						break
+					}
+					if measured, fits, err := measure(sub); err != nil {
+						return historyCompactionSelection{}, false, err
+					} else if fits {
+						return measured, true, nil
+					}
+					if subMax == minSteps {
+						break
+					}
+				}
+			}
+			// Locate primary's span in slice[offset:] and advance past it so
+			// later smaller runs can still compact cleanly under Erigon alignment.
+			firstPath := primary.candidates[0].history.Path
+			lastPath := primary.candidates[len(primary.candidates)-1].history.Path
+			endIdx := -1
+			for i := offset; i < len(slice); i++ {
+				if slice[i].history.Path == lastPath {
+					endIdx = i + 1
+					break
+				}
+			}
+			if endIdx <= offset {
+				// Fallback safety: advance past firstPath.
+				advanced := false
+				for i := offset; i < len(slice); i++ {
+					if slice[i].history.Path == firstPath {
+						offset = i + 1
+						advanced = true
+						break
+					}
+				}
+				if !advanced {
+					break
+				}
+				continue
+			}
+			offset = endIdx
+		}
+		return historyCompactionSelection{}, false, nil
+	}
+
+	// Under a heavy step=1 backlog, prioritize draining contiguous pure-step=1
+	// power-of-two runs before re-compacting already-merged step >= 2 segments
+	// (e.g. 64+64 -> 128). Once step=1 drops below the threshold (or no pure
+	// step=1 run fits the budget), resume normal oldest-first alignment.
+	step1Count := 0
+	for _, c := range candidates {
+		if c.history.effectiveAggregationSteps() == 1 {
+			step1Count++
+		}
+	}
+	if step1Count >= idleStep1BacklogPriorityThreshold {
+		for runStart := 0; runStart < len(candidates); {
+			if candidates[runStart].history.effectiveAggregationSteps() != 1 {
+				runStart++
+				continue
+			}
+			runEnd := runStart + 1
+			for runEnd < len(candidates) &&
+				candidates[runEnd].history.effectiveAggregationSteps() == 1 &&
+				historySegmentsAreContiguous(candidates[runEnd-1].history, candidates[runEnd].history) {
+				runEnd++
+			}
+			if runEnd-runStart >= 2 {
+				if sel, ok, err := selectAlignedBudgeted(candidates[runStart:runEnd]); err != nil || ok {
+					return sel, ok, err
+				}
+			}
+			runStart = runEnd
+		}
+	}
+
+	// Try aligned/irregular selection (bounded by cfg.MaxSources so
 	// step=1 catalogs pick a clean power-of-two run immediately instead of
 	// probing oversized spans across the entire manifest). If the selected run
 	// exceeds byte/record caps, bisect its power-of-two step cap before treating
 	// an oversized boundary as frozen and advancing past it.
-	for offset := 0; offset < len(candidates)-1; {
-		primary, ok := selectHistoryCompactionCandidatesRunBounded(candidates[offset:], minSteps, maxSteps, cfg.MaxSources)
-		if !ok {
-			break
-		}
-		if measured, fits, err := measure(primary); err != nil {
-			return historyCompactionSelection{}, false, err
-		} else if fits {
-			return measured, true, nil
-		}
-		if len(primary.candidates) > 2 && primary.aggregationSteps > minSteps {
-			for subMax := primary.aggregationSteps / 2; subMax >= minSteps; subMax /= 2 {
-				sub, subOK := selectHistoryCompactionCandidatesRunBounded(primary.candidates, minSteps, subMax, cfg.MaxSources)
-				if !subOK {
-					break
-				}
-				if measured, fits, err := measure(sub); err != nil {
-					return historyCompactionSelection{}, false, err
-				} else if fits {
-					return measured, true, nil
-				}
-				if subMax == minSteps {
-					break
-				}
-			}
-		}
-		// Locate primary's span in candidates[offset:] and advance past it so
-		// later smaller runs can still compact cleanly under Erigon alignment.
-		firstPath := primary.candidates[0].history.Path
-		lastPath := primary.candidates[len(primary.candidates)-1].history.Path
-		endIdx := -1
-		for i := offset; i < len(candidates); i++ {
-			if candidates[i].history.Path == lastPath {
-				endIdx = i + 1
-				break
-			}
-		}
-		if endIdx <= offset {
-			// Fallback safety: advance past firstPath.
-			advanced := false
-			for i := offset; i < len(candidates); i++ {
-				if candidates[i].history.Path == firstPath {
-					offset = i + 1
-					advanced = true
-					break
-				}
-			}
-			if !advanced {
-				break
-			}
-			continue
-		}
-		offset = endIdx
+	if sel, ok, err := selectAlignedBudgeted(candidates); err != nil || ok {
+		return sel, ok, err
 	}
 
 	// Secondary fallback: if an irregular/budget-clipped run still exists where

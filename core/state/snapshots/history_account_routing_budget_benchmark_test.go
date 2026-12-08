@@ -199,7 +199,7 @@ func benchmarkOldRoute(b *testing.B, dir string, refs []SegmentRef, count uint64
 	for n := uint64(1); n <= 1_000_000; n++ {
 		key, _ := benchmarkRouteKey(n)
 		bound := min(n, count)
-		if err := w.put(key[:], bound); err != nil {
+		if err := w.put(key[:], bound, 1); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -207,7 +207,7 @@ func benchmarkOldRoute(b *testing.B, dir string, refs []SegmentRef, count uint64
 		b.Fatal(err)
 	}
 	header := make([]byte, accountRoutingHeaderBytes)
-	copy(header, accountRoutingMagic[:])
+	copy(header, accountRoutingMagicV2[:])
 	binary.BigEndian.PutUint32(header[8:], 1)
 	binary.BigEndian.PutUint32(header[12:], uint32(count))
 	binary.BigEndian.PutUint64(header[16:], w.rows)

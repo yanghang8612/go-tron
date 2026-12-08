@@ -284,7 +284,7 @@ func TestImmutableReadCacheManifestPruningAndRetiredEviction(t *testing.T) {
 	}
 	// Borrowed handle remains readable until Close.
 	lookupKey := stateDomainChangeBinaryAccessorLookupKey(rawdb.StateFlatDomainAccountLatest, queries[0].Owner, 0, 0, nil)
-	if _, _, err := borrowed.lookup(context.Background(), lookupKey); err != nil {
+	if _, _, _, err := borrowed.lookup(context.Background(), lookupKey); err != nil {
 		_ = borrowed.Close()
 		t.Fatalf("borrowed account routing failed after eviction while still held: %v", err)
 	}

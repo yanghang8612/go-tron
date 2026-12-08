@@ -303,6 +303,7 @@ func TestHistorySourceTableTxWindowAndMonotonicAccountCursor(t *testing.T) {
 type stubAccountRoutingLookup struct {
 	covered map[[32]byte]struct{}
 	bound   uint64
+	mask    uint64
 	found   bool
 	lookups int
 }
@@ -312,9 +313,18 @@ func (s *stubAccountRoutingLookup) coveredSource(id [32]byte) bool {
 	return ok
 }
 
-func (s *stubAccountRoutingLookup) lookup(context.Context, []byte) (uint64, bool, error) {
+func (s *stubAccountRoutingLookup) coveredSourceIndex(id [32]byte) (uint16, bool) {
+	_, ok := s.covered[id]
+	return 0, ok
+}
+
+func (s *stubAccountRoutingLookup) lookup(context.Context, []byte) (uint64, uint64, bool, error) {
 	s.lookups++
-	return s.bound, s.found, nil
+	mask := s.mask
+	if mask == 0 && s.found {
+		mask = ^uint64(0)
+	}
+	return s.bound, mask, s.found, nil
 }
 
 func (s *stubAccountRoutingLookup) Close() error { return nil }

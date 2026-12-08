@@ -357,6 +357,10 @@ func stateDomainChangeBinaryAccessorV6ReadBlockDirectory(r io.ReaderAt, h stateD
 }
 
 func stateDomainChangeBinaryAccessorV6ReadBlock(r io.ReaderAt, fileSize uint64, h stateDomainChangeBinaryAccessorV6Header, block stateDomainChangeBinaryAccessorV6Block, firstKeyID uint32) ([]stateDomainChangeBinaryAccessorV6Record, error) {
+	return stateDomainChangeBinaryAccessorV6ReadBlockWithOwnerCache(r, fileSize, h, block, firstKeyID, nil)
+}
+
+func stateDomainChangeBinaryAccessorV6ReadBlockWithOwnerCache(r io.ReaderAt, fileSize uint64, h stateDomainChangeBinaryAccessorV6Header, block stateDomainChangeBinaryAccessorV6Block, firstKeyID uint32, ownerCache *historyOwnerPageCache) ([]stateDomainChangeBinaryAccessorV6Record, error) {
 	if block.keyCount == 0 || block.keyCount > stateDomainChangeBinaryAccessorV6BlockKeys {
 		return nil, errors.New("snapshots: invalid accessor key block count")
 	}
@@ -485,7 +489,7 @@ func stateDomainChangeBinaryAccessorV6ReadBlock(r io.ReaderAt, fileSize uint64, 
 		previous, keyAt = key, end
 	}
 	if compactOwners {
-		if err := resolveHistoryOwnerKeys(r, h, records); err != nil {
+		if err := resolveHistoryOwnerKeysWithCache(r, h, records, ownerCache); err != nil {
 			return nil, err
 		}
 		for i, rec := range records {
@@ -709,13 +713,32 @@ func iterateStateDomainChangeBinaryAccessorV6Keys(r io.ReaderAt, fileSize uint64
 	if err != nil {
 		return h, err
 	}
-	blocks, err := stateDomainChangeBinaryAccessorV6ReadBlockDirectory(r, h)
+	reader := r
+	if fileSize <= math.MaxInt64 {
+		var buffered *stateDomainChangeAccessorValidationReader
+		if cra, ok := r.(contextReaderAt); ok {
+			if _, already := cra.r.(*stateDomainChangeAccessorValidationReader); !already {
+				buffered = acquireStateDomainChangeAccessorValidationReader(cra.r, fileSize)
+				defer releaseStateDomainChangeAccessorValidationReader(&buffered)
+				reader = contextReaderAt{ctx: cra.ctx, r: buffered}
+			}
+		} else if _, already := r.(*stateDomainChangeAccessorValidationReader); !already {
+			buffered = acquireStateDomainChangeAccessorValidationReader(r, fileSize)
+			defer releaseStateDomainChangeAccessorValidationReader(&buffered)
+			reader = buffered
+		}
+	}
+	blocks, err := stateDomainChangeBinaryAccessorV6ReadBlockDirectory(reader, h)
 	if err != nil {
 		return h, err
 	}
+	var ownerCache *historyOwnerPageCache
+	if h.owners != nil {
+		ownerCache = newHistoryOwnerPageCache()
+	}
 	var seen uint64
 	for blockIndex, block := range blocks {
-		records, err := stateDomainChangeBinaryAccessorV6ReadBlock(r, fileSize, h, block, uint32(blockIndex*stateDomainChangeBinaryAccessorV6BlockKeys))
+		records, err := stateDomainChangeBinaryAccessorV6ReadBlockWithOwnerCache(reader, fileSize, h, block, uint32(blockIndex*stateDomainChangeBinaryAccessorV6BlockKeys), ownerCache)
 		if err != nil {
 			return h, err
 		}

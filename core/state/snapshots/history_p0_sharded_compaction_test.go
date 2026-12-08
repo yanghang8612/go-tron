@@ -272,9 +272,10 @@ func TestIrregularStepCompactionFallbackAndCoarseBudget(t *testing.T) {
 	// Budgeted coarse compaction must advance past an oversized leading pair
 	// instead of deadlocking trailing small segments.
 	cands := makeCandidates(256, 256, 1, 1, 1, 1)
+	oversizedBytes := idleHistoryCompactionMaxInputBytes/2 + (256 << 20)
 	costs := map[string]historyCompactionInputCost{
-		"history/seg-0.seg": {bytes: 1500 << 20, logicalBytes: 2 << 30, records: 80_000_000},
-		"history/seg-1.seg": {bytes: 1500 << 20, logicalBytes: 2 << 30, records: 80_000_000},
+		"history/seg-0.seg": {bytes: oversizedBytes, logicalBytes: oversizedBytes * 2, records: 80_000_000},
+		"history/seg-1.seg": {bytes: oversizedBytes, logicalBytes: oversizedBytes * 2, records: 80_000_000},
 		"history/seg-2.seg": {bytes: 20 << 20, logicalBytes: 60 << 20, records: 500_000},
 		"history/seg-3.seg": {bytes: 20 << 20, logicalBytes: 60 << 20, records: 500_000},
 		"history/seg-4.seg": {bytes: 20 << 20, logicalBytes: 60 << 20, records: 500_000},

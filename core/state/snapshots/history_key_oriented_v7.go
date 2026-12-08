@@ -622,6 +622,7 @@ type stateDomainChangeBinaryAccessorV7PostingCursor struct {
 	finished     bool
 	deferOffsets bool
 	offsets      *historyAccessorOffsetResolver
+	ownerCache   *historyOwnerPageCache
 }
 
 func newStateDomainChangeBinaryAccessorV7PostingCursor(r io.ReaderAt, size uint64) (*stateDomainChangeBinaryAccessorV7PostingCursor, error) {
@@ -636,6 +637,9 @@ func newStateDomainChangeBinaryAccessorV7PostingCursor(r io.ReaderAt, size uint6
 	c := &stateDomainChangeBinaryAccessorV7PostingCursor{r: r, size: size, header: h, blocks: blocks}
 	if isHistoryOffsetAccessor(h.version) {
 		c.offsets = newHistoryAccessorOffsetResolver(r, h)
+	}
+	if h.owners != nil {
+		c.ownerCache = newHistoryOwnerPageCache()
 	}
 	return c, nil
 }
@@ -691,7 +695,7 @@ func (c *stateDomainChangeBinaryAccessorV7PostingCursor) Next() (uint32, stateDo
 			}
 			return 0, stateDomainChangeBinaryAccessorV6Posting{}, false, nil
 		}
-		records, err := stateDomainChangeBinaryAccessorV6ReadBlock(c.r, c.size, c.header, c.blocks[c.block], uint32(c.block*stateDomainChangeBinaryAccessorV6BlockKeys))
+		records, err := stateDomainChangeBinaryAccessorV6ReadBlockWithOwnerCache(c.r, c.size, c.header, c.blocks[c.block], uint32(c.block*stateDomainChangeBinaryAccessorV6BlockKeys), c.ownerCache)
 		if err != nil {
 			return 0, stateDomainChangeBinaryAccessorV6Posting{}, false, err
 		}
@@ -1065,11 +1069,15 @@ func checkStateDomainChangeBinaryAccessorV7(r io.ReaderAt, fileSize uint64) erro
 			return err
 		}
 	}
+	var ownerCache *historyOwnerPageCache
+	if h.owners != nil {
+		ownerCache = newHistoryOwnerPageCache()
+	}
 	var keys, postings uint64
 	var previous []byte
 	var expectedOff uint64
 	for blockIndex, block := range blocks {
-		records, err := stateDomainChangeBinaryAccessorV6ReadBlock(r, fileSize, h, block, uint32(blockIndex*stateDomainChangeBinaryAccessorV6BlockKeys))
+		records, err := stateDomainChangeBinaryAccessorV6ReadBlockWithOwnerCache(r, fileSize, h, block, uint32(blockIndex*stateDomainChangeBinaryAccessorV6BlockKeys), ownerCache)
 		if err != nil {
 			return err
 		}
@@ -1087,18 +1095,40 @@ func checkStateDomainChangeBinaryAccessorV7(r io.ReaderAt, fileSize uint64) erro
 			var last stateDomainChangeBinaryAccessorV6Posting
 			var seen uint64
 			var postingListLength uint64
+			ordinalOnly := h.txRuns != nil && (!record.inline || isHistoryCompactSingletonAccessor(h.version))
 			for _, frame := range frames {
-				rows, frameEnd, err := readHistoryAccessorRawFrame(r, h, record, frame)
+				var (
+					rows     []stateDomainChangeBinaryAccessorV6Posting
+					frameEnd uint64
+				)
+				if ordinalOnly {
+					rows, frameEnd, err = readHistoryAccessorOrdinalFrame(r, h, record, frame)
+				} else {
+					rows, frameEnd, err = readHistoryAccessorRawFrame(r, h, record, frame)
+				}
 				if err != nil {
 					return err
 				}
 				postingListLength = max(postingListLength, frameEnd)
 				for _, p := range rows {
-					if p.txNum < h.fromTxNum || p.txNum > h.toTxNum || uint64(p.recordIndex) >= h.recordCount {
-						return errors.New("snapshots: V7 accessor posting outside segment bounds")
-					}
-					if seen > 0 && (p.txNum < last.txNum || !isHistoryOffsetAccessor(h.version) && p.offset <= last.offset || p.recordIndex <= last.recordIndex) {
-						return errors.New("snapshots: V7 accessor postings are not ordered")
+					if ordinalOnly {
+						// h.txRuns.Check() already proved that txRuns maps every
+						// ordinal in [0, h.recordCount) monotonically into
+						// [h.fromTxNum, h.toTxNum], so ordinal bounds and strict
+						// order are equivalent without O(N) random tx-page lookups.
+						if uint64(p.recordIndex) >= h.recordCount {
+							return errors.New("snapshots: V7 accessor posting outside segment bounds")
+						}
+						if seen > 0 && p.recordIndex <= last.recordIndex {
+							return errors.New("snapshots: V7 accessor postings are not ordered")
+						}
+					} else {
+						if p.txNum < h.fromTxNum || p.txNum > h.toTxNum || uint64(p.recordIndex) >= h.recordCount {
+							return errors.New("snapshots: V7 accessor posting outside segment bounds")
+						}
+						if seen > 0 && (p.txNum < last.txNum || !isHistoryOffsetAccessor(h.version) && p.offset <= last.offset || p.recordIndex <= last.recordIndex) {
+							return errors.New("snapshots: V7 accessor postings are not ordered")
+						}
 					}
 					last = p
 					seen++

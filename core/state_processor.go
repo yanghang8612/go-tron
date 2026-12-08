@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -980,16 +981,33 @@ func ProcessBlockWithJavaAccountStateRootAndEnergyFork(statedb *state.StateDB, d
 
 // ProcessBlockTraced re-executes block against the supplied (copied) PARENT
 // post-state, installing tracer only on the transaction at traceTxIndex. It is
-// the debug_traceTransaction replay entry point: it does NOT commit, and the
-// tracer captures just the target tx's opcode/call stream (every other tx runs
+// the debug_traceTransaction replay entry point: it does NOT commit, stops
+// immediately after tracing traceTxIndex, skips post-transaction block rewards,
+// and captures just the target tx's opcode/call stream (every earlier tx runs
 // with a nil tracer at zero overhead). genesisHash is optional.
 func ProcessBlockTraced(statedb *state.StateDB, dynProps *state.DynamicProperties, block *types.Block, db actuator.BufferedKVStore, activeWitnesses []tcommon.Address, genesisTimestamp int64, energyLimitForkBlockNum int64, validateEnvelope bool, forkPassCache *forks.VersionPassCache, traceTxIndex int, tracer vm.Tracer, genesisHashOpt ...tcommon.Hash) ([]*corepb.TransactionInfo, error) {
-	txInfos, _, err := processBlock(statedb, dynProps, block, db, activeWitnesses, genesisTimestamp, energyLimitForkBlockNum, validateEnvelope, optionalGenesisHash(genesisHashOpt), nil, nil, nil, forkPassCache, nil, true, traceTxIndex, tracer)
+	return ProcessBlockTracedContext(context.Background(), statedb, dynProps, block, db, activeWitnesses, genesisTimestamp, energyLimitForkBlockNum, validateEnvelope, forkPassCache, traceTxIndex, tracer, genesisHashOpt...)
+}
+
+// ProcessBlockTracedContext is ProcessBlockTraced with cooperative context
+// cancellation between replayed transactions.
+func ProcessBlockTracedContext(ctx context.Context, statedb *state.StateDB, dynProps *state.DynamicProperties, block *types.Block, db actuator.BufferedKVStore, activeWitnesses []tcommon.Address, genesisTimestamp int64, energyLimitForkBlockNum int64, validateEnvelope bool, forkPassCache *forks.VersionPassCache, traceTxIndex int, tracer vm.Tracer, genesisHashOpt ...tcommon.Hash) ([]*corepb.TransactionInfo, error) {
+	txInfos, _, err := processBlockWithOptions(statedb, dynProps, block, db, activeWitnesses, genesisTimestamp, energyLimitForkBlockNum, validateEnvelope, optionalGenesisHash(genesisHashOpt), nil, nil, nil, forkPassCache, nil, true, traceTxIndex, tracer, processBlockOptions{
+		ctx:                  ctx,
+		skipPostTransactions: true,
+	})
 	return txInfos, err
 }
 
 func processBlockTracedEach(statedb *state.StateDB, dynProps *state.DynamicProperties, block *types.Block, db actuator.BufferedKVStore, activeWitnesses []tcommon.Address, genesisTimestamp int64, energyLimitForkBlockNum int64, validateEnvelope bool, forkPassCache *forks.VersionPassCache, tracerForTx func(index int, tx *types.Transaction) vm.Tracer, genesisHashOpt ...tcommon.Hash) ([]*corepb.TransactionInfo, error) {
-	txInfos, _, err := processBlock(statedb, dynProps, block, db, activeWitnesses, genesisTimestamp, energyLimitForkBlockNum, validateEnvelope, optionalGenesisHash(genesisHashOpt), nil, nil, nil, forkPassCache, nil, true, -1, nil, tracerForTx)
+	return processBlockTracedEachContext(context.Background(), statedb, dynProps, block, db, activeWitnesses, genesisTimestamp, energyLimitForkBlockNum, validateEnvelope, forkPassCache, tracerForTx, genesisHashOpt...)
+}
+
+func processBlockTracedEachContext(ctx context.Context, statedb *state.StateDB, dynProps *state.DynamicProperties, block *types.Block, db actuator.BufferedKVStore, activeWitnesses []tcommon.Address, genesisTimestamp int64, energyLimitForkBlockNum int64, validateEnvelope bool, forkPassCache *forks.VersionPassCache, tracerForTx func(index int, tx *types.Transaction) vm.Tracer, genesisHashOpt ...tcommon.Hash) ([]*corepb.TransactionInfo, error) {
+	txInfos, _, err := processBlockWithOptions(statedb, dynProps, block, db, activeWitnesses, genesisTimestamp, energyLimitForkBlockNum, validateEnvelope, optionalGenesisHash(genesisHashOpt), nil, nil, nil, forkPassCache, nil, true, -1, nil, processBlockOptions{
+		ctx:                  ctx,
+		skipPostTransactions: true,
+	}, tracerForTx)
 	return txInfos, err
 }
 
@@ -1036,8 +1054,14 @@ type processBlockOptions struct {
 	// txExists reports whether txHash was already committed in an earlier
 	// canonical block (java-tron Manager.validateDup). Consulted only when
 	// validateEnvelope is true.
-	txExists             func(tcommon.Hash) bool
-	precompileHook       func(txIndex int, tx *types.Transaction, ev vm.PrecompileCallEvent)
+	txExists       func(tcommon.Hash) bool
+	precompileHook func(txIndex int, tx *types.Transaction, ev vm.PrecompileCallEvent)
+	// ctx enables cooperative cancellation between transactions during trace
+	// replays (debug_traceTransaction / debug_traceBlock*).
+	ctx context.Context
+	// skipPostTransactions skips end-of-block adaptive-energy updates, witness
+	// rewards, and trailing transactions past traceTxIndex during read-only
+	// trace replays whose mutated StateDB is never committed.
 	skipPostTransactions bool
 }
 
@@ -1342,6 +1366,11 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 	}
 
 	for i, tx := range transactions {
+		if options.ctx != nil {
+			if err := options.ctx.Err(); err != nil {
+				return nil, tcommon.Hash{}, err
+			}
+		}
 		options.timing.observeTransactionType(tx.ContractType())
 		if validateEnvelope {
 			dupHash := tx.Hash()
@@ -1998,6 +2027,16 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		if vmSenderChainPreexecution != nil {
 			vmSenderChainPreexecution.validateBlockEnergyBoundary(i, dynProps)
 		}
+		if traceTxIndex >= 0 && len(traceForTxOpt) == 0 && i == traceTxIndex {
+			if options.skipPostTransactions {
+				if collectTxInfos {
+					txInfos = txInfos[:i+1]
+					filterTransactionInfoInternalTransactions(txInfos, options.saveInternalTx, options.saveFeaturedInternalTx, options.saveCancelAllUnfreezeV2Details)
+				}
+				return txInfos, tcommon.Hash{}, nil
+			}
+			break
+		}
 	}
 
 	if discardShadow != nil && (discardShadow.sampled || senderRetry != nil) {
@@ -2030,6 +2069,10 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 	}
 	if options.timing != nil {
 		options.timing.Transactions = time.Since(transactionStarted)
+	}
+	if options.skipPostTransactions {
+		filterTransactionInfoInternalTransactions(txInfos, options.saveInternalTx, options.saveFeaturedInternalTx, options.saveCancelAllUnfreezeV2Details)
+		return txInfos, javaAccountStateRoot, nil
 	}
 
 	if parentAccountStateRoot != nil {

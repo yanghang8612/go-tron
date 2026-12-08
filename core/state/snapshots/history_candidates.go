@@ -19,9 +19,12 @@ type historySource struct {
 }
 
 type historySourceTable struct {
-	sources    []historySource // original manifest order, including legacy sources
-	byID       map[[32]byte]uint32
-	sortedByTx bool
+	sources         []historySource // original manifest order, including legacy sources
+	byID            map[[32]byte]uint32
+	sortedByTx      bool
+	coldMaxComputed bool
+	hasCold         bool
+	coldMaxTx       uint64
 }
 
 func manifestHistorySources(m *Manifest) *historySourceTable {
@@ -38,12 +41,21 @@ func manifestHistorySources(m *Manifest) *historySourceTable {
 		if n > historyCandidateMaxSources {
 			return
 		}
-		t := &historySourceTable{sources: make([]historySource, 0, n), byID: make(map[[32]byte]uint32, n), sortedByTx: true}
+		t := &historySourceTable{
+			sources:         make([]historySource, 0, n),
+			byID:            make(map[[32]byte]uint32, n),
+			sortedByTx:      true,
+			coldMaxComputed: true,
+		}
 		cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
 		var prevTo uint64
 		for row, h := range m.Segments {
 			if h.Kind != SegmentHistory || h.normalizedDataset() != SegmentDatasetStateDomainChange {
 				continue
+			}
+			t.hasCold = true
+			if h.ToTxNum > t.coldMaxTx {
+				t.coldMaxTx = h.ToTxNum
 			}
 			if h.ToTxNum < h.FromTxNum || (len(t.sources) > 0 && h.FromTxNum <= prevTo) {
 				t.sortedByTx = false
@@ -115,17 +127,31 @@ type historyCandidateRoute struct {
 
 type historyCandidateRoutes map[*systemHistoryRouting]*historyCandidateRoute
 
+type historyCandidatePlanOptions struct {
+	hasWindow          bool
+	winLo              int
+	winHi              int
+	prefetchFrom       uint64
+	prefetchTo         uint64
+	ensureBroad        func() (*systemHistoryRouting, error)
+	deferRoutingErrors bool
+}
+
 func newHistoryCandidatePlan(ctx context.Context, dir string, m *Manifest, from, to uint64, queries []historyCandidateQuery, broad, small *systemHistoryRouting, account *accountHistoryRoutingSet, metadata *metadataHistoryRoutingReader) (*historyCandidatePlan, error) {
-	return newHistoryCandidatePlanWithStorage(ctx, dir, m, from, to, queries, broad, small, account, nil, metadata)
+	return newHistoryCandidatePlanInWindow(ctx, dir, m, from, to, queries, broad, small, account, nil, metadata, historyCandidatePlanOptions{})
 }
 
 func newHistoryCandidatePlanWithStorage(ctx context.Context, dir string, m *Manifest, from, to uint64, queries []historyCandidateQuery, broad, small *systemHistoryRouting, account *accountHistoryRoutingSet, storage *storageHistoryRoutingSet, metadata *metadataHistoryRoutingReader) (*historyCandidatePlan, error) {
+	return newHistoryCandidatePlanInWindow(ctx, dir, m, from, to, queries, broad, small, account, storage, metadata, historyCandidatePlanOptions{})
+}
+
+func newHistoryCandidatePlanInWindow(ctx context.Context, dir string, m *Manifest, from, to uint64, queries []historyCandidateQuery, broad, small *systemHistoryRouting, account *accountHistoryRoutingSet, storage *storageHistoryRoutingSet, metadata *metadataHistoryRoutingReader, opts historyCandidatePlanOptions) (*historyCandidatePlan, error) {
 	p := &historyCandidatePlan{table: manifestHistorySources(m)}
 	routes := make(historyCandidateRoutes, 2)
 	used := 0
 	if p.table != nil && len(queries) <= 256 {
 		for _, q := range queries {
-			candidates, err := historyCandidatesWithRoutes(ctx, dir, m, from, to, []historyCandidateQuery{q}, broad, small, account, storage, metadata, routes)
+			candidates, err := historyCandidatesInWindow(ctx, dir, m, from, to, []historyCandidateQuery{q}, broad, small, account, storage, metadata, routes, opts)
 			if err != nil {
 				return nil, err
 			}
@@ -145,7 +171,7 @@ func newHistoryCandidatePlanWithStorage(ctx context.Context, dir string, m *Mani
 		}
 	}
 	var err error
-	p.fallback, err = historyCandidatesWithRoutes(ctx, dir, m, from, to, queries, broad, small, account, storage, metadata, routes)
+	p.fallback, err = historyCandidatesInWindow(ctx, dir, m, from, to, queries, broad, small, account, storage, metadata, routes, opts)
 	return p, err
 }
 
@@ -193,6 +219,10 @@ func historyCandidates(ctx context.Context, dir string, m *Manifest, from, to ui
 }
 
 func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, from, to uint64, queries []historyCandidateQuery, broad, small *systemHistoryRouting, account *accountHistoryRoutingSet, storage *storageHistoryRoutingSet, metadata *metadataHistoryRoutingReader, routes historyCandidateRoutes) ([]historySource, error) {
+	return historyCandidatesInWindow(ctx, dir, m, from, to, queries, broad, small, account, storage, metadata, routes, historyCandidatePlanOptions{})
+}
+
+func historyCandidatesInWindow(ctx context.Context, dir string, m *Manifest, from, to uint64, queries []historyCandidateQuery, broad, small *systemHistoryRouting, account *accountHistoryRoutingSet, storage *storageHistoryRoutingSet, metadata *metadataHistoryRoutingReader, routes historyCandidateRoutes, opts historyCandidatePlanOptions) ([]historySource, error) {
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
@@ -206,7 +236,12 @@ func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, f
 		}
 		return out, nil
 	}
-	lo, hi := t.txWindow(m, from, to)
+	var lo, hi int
+	if opts.hasWindow {
+		lo, hi = opts.winLo, opts.winHi
+	} else {
+		lo, hi = t.txWindow(m, from, to)
+	}
 	if lo >= hi {
 		return nil, contextError(ctx)
 	}
@@ -218,6 +253,25 @@ func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, f
 		}
 		h := m.Segments[window[rel].row]
 		return h.ToTxNum >= from && h.FromTxNum <= to
+	}
+	broadAttempted := broad != nil
+	resolveBroad := func() (*systemHistoryRouting, error) {
+		if broad != nil || broadAttempted || opts.ensureBroad == nil {
+			return broad, nil
+		}
+		broadAttempted = true
+		loaded, err := opts.ensureBroad()
+		if err != nil {
+			if contextError(ctx) != nil {
+				return nil, err
+			}
+			// Defer non-context broad routing errors to demand order in the
+			// authoritative loop so an earlier resolved key never exposes an
+			// unreadable broad routing object.
+			return nil, nil
+		}
+		broad = loaded
+		return broad, nil
 	}
 	// Build unknown columns once per authenticated route, rather than doing a
 	// source membership lookup for every key at every manifest row.
@@ -261,7 +315,11 @@ func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, f
 	if metadata != nil && metadata.count() > 0 {
 		for _, q := range queries {
 			if q.query.Domain == kvdomains.ContractMetadata && metadataRoutingKey(q.lookup) {
-				metadata.prefetchRange(ctx, dir, from, to)
+				pFrom, pTo := from, to
+				if opts.hasWindow && opts.prefetchTo >= opts.prefetchFrom {
+					pFrom, pTo = opts.prefetchFrom, opts.prefetchTo
+				}
+				metadata.prefetchRange(ctx, dir, pFrom, pTo)
 				break
 			}
 		}
@@ -273,18 +331,27 @@ func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, f
 		if smallSystemHistoryRoutingQuery(q.query) && addRoute(small, q.lookup) {
 			continue
 		}
-		useStorage := storage != nil && storageRoutingQuery(q.query)
-		if !useStorage && systemHistoryRoutingQuery(q.query) && q.query.Domain != kvdomains.ContractMetadata && addRoute(broad, q.lookup) {
-			continue
+		useStorage := storage != nil && len(storage.shards) > 0 && storageRoutingQuery(q.query)
+		if !useStorage && systemHistoryRoutingQuery(q.query) && q.query.Domain != kvdomains.ContractMetadata {
+			if broad == nil && opts.ensureBroad != nil {
+				if _, err := resolveBroad(); err != nil {
+					return nil, err
+				}
+			}
+			if addRoute(broad, q.lookup) {
+				continue
+			}
 		}
-		useAccount := account != nil && accountRoutingQuery(q.query)
+		useAccount := account != nil && len(account.shards) > 0 && accountRoutingQuery(q.query)
 		var acctScan accountShardScanCursor
 		if useAccount {
 			acctScan = account.newScanCursor(q.lookup, t.sortedByTx)
+			acctScan.deferErrors = opts.deferRoutingErrors
 		}
 		var storScan storageShardScanCursor
 		if useStorage {
 			storScan = storage.newScanCursor(q.lookup, t.sortedByTx)
+			storScan.deferErrors = opts.deferRoutingErrors
 		}
 		useMetadata := q.query.Domain == kvdomains.ContractMetadata && metadataRoutingKey(q.lookup)
 		var metaScan metadataShardScanCursor
@@ -319,9 +386,15 @@ func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, f
 					if skip {
 						continue
 					}
-				} else if broad != nil {
-					if col, ok := broad.columns[s.id]; ok && !broad.mayContain(col, q.lookup) {
-						continue
+				} else {
+					b, bErr := resolveBroad()
+					if bErr != nil {
+						return nil, bErr
+					}
+					if b != nil {
+						if col, ok := b.columns[s.id]; ok && !b.mayContain(col, q.lookup) {
+							continue
+						}
 					}
 				}
 			}
@@ -332,9 +405,15 @@ func historyCandidatesWithRoutes(ctx context.Context, dir string, m *Manifest, f
 				}
 				// Defer an unreadable page to demand order. Speculation must not
 				// expose an error belonging only to a later unneeded source.
-				if err == nil && !covered && broad != nil {
-					if col, ok := broad.columns[s.id]; ok && !broad.mayContain(col, q.lookup) {
-						continue
+				if err == nil && !covered {
+					b, bErr := resolveBroad()
+					if bErr != nil {
+						return nil, bErr
+					}
+					if b != nil {
+						if col, ok := b.columns[s.id]; ok && !b.mayContain(col, q.lookup) {
+							continue
+						}
 					}
 				}
 			}
