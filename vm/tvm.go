@@ -1546,7 +1546,7 @@ func (tvm *TVM) CallCode(caller, context, addr tcommon.Address, input []byte, en
 
 func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, input []byte, energy uint64, value int64, internalValue int64) (data []byte, leftover uint64, outErr error) {
 	if tracer := tvm.cfg.Tracer; tracer != nil {
-		tvm.captureFrameStart(tracer, DELEGATECALL, caller, addr, false, input, energy, value)
+		tvm.captureFrameStart(tracer, op, caller, addr, false, input, energy, value)
 		defer func() { tvm.captureFrameEnd(tracer, data, energy-leftover, outErr) }()
 	}
 	if tvm.Depth > maxCallDepth {

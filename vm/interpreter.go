@@ -6,6 +6,7 @@ import (
 
 	"github.com/holiman/uint256"
 
+	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
 )
 
@@ -140,6 +141,8 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 	// are provably unused for the whole frame.
 	deadline := in.tvmConfig.Deadline
 	checkDeadline := !deadline.IsZero()
+	traceDeadline := in.tvmConfig.TraceDeadline
+	checkTraceDeadline := tracer != nil && !traceDeadline.IsZero()
 	if tracer == nil && !dynamicEnergy && !checkDeadline {
 		return in.runBaseEnergy(contract, mem, stack, code, codeLen, table)
 	}
@@ -149,7 +152,7 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 	// EnergyAdjustment is enabled. Convert ordinary top-frame failures into
 	// OUT_OF_TIME when the CPU deadline has already expired.
 	txLastOpTimeout := func(op OpCode, err error) error {
-		if checkDeadline && in.tvmConfig.EnergyAdjustment && in.tvm.Depth == 1 && !isFatalVMError(err) && time.Now().After(deadline) {
+		if checkDeadline && in.tvmConfig.EnergyAdjustment && in.tvm.Depth == 1 && !isFatalVMError(err) && !errors.Is(err, ErrTraceTimeout) && time.Now().After(deadline) {
 			return cpuTimeoutError("CPU timeout for '" + opNameForError(op) + "(TX_LAST_OP)' operation executing")
 		}
 		return err
@@ -158,14 +161,24 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 	// bytecode (e.g. empty constructor initcode): VM.play runs STOP's
 	// checkCPUTimeLimit even when EnergyAdjustment is disabled.
 	if codeLen == 0 {
+		if checkTraceDeadline && time.Now().After(traceDeadline) {
+			return nil, ErrTraceTimeout
+		}
 		if checkDeadline && time.Now().After(deadline) {
 			return nil, cpuTimeoutError("CPU timeout for 'STOP' operation executing")
 		}
 		return nil, nil
 	}
+	var traceSteps uint64
 	for {
 		if *pc >= codeLen {
 			break
+		}
+		if checkTraceDeadline {
+			if traceSteps&0xff == 0 && time.Now().After(traceDeadline) {
+				return nil, ErrTraceTimeout
+			}
+			traceSteps++
 		}
 
 		op := OpCode(code[*pc])
@@ -264,6 +277,24 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 		var preStack *Stack
 		if tracer != nil {
 			preStack = &Stack{data: append([]uint256.Int(nil), stack.data...)}
+			if op == SSTORE && stack.len() >= 2 {
+				if ps, ok := tracer.(PreSStoreTracer); ok {
+					slot := tcommon.Hash(stack.back(0).Bytes32())
+					prev := tvmTraceStateReader{tvm: in.tvm}.GetStorageAt(contract.Address, slot)
+					ps.CapturePreSStore(contract.Address, slot, prev)
+				}
+			} else if op == SELFDESTRUCT && stack.len() >= 1 {
+				if psd, ok := tracer.(PreSelfDestructTracer); ok {
+					beneficiary := uint256ToAddress(stack.back(0))
+					psd.CapturePreSelfDestruct(contract.Address, beneficiary)
+					oldSuicide := !in.tvmConfig.SelfdestructRestrict || in.tvm.isNewContract(contract.Address)
+					if oldSuicide && sameSelfDestructAddress(contract.Address, beneficiary, in.tvmConfig.EnergyAdjustment) && in.tvmConfig.TransferTrc10 {
+						if blackhole := in.tvm.blackholeAddress(); blackhole != (tcommon.Address{}) {
+							psd.CapturePreSelfDestruct(contract.Address, blackhole)
+						}
+					}
+				}
+			}
 		}
 
 		// Execute. PUSH1..PUSH32 dominate deployed bytecode and all share the

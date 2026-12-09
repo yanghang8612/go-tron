@@ -3966,7 +3966,13 @@ func (r *Runner) publishPreparedLatest(ctx context.Context) (bool, bool, error) 
 	if len(refs) == 0 {
 		return false, false, errors.New("snapshots: latest source cut built no segments")
 	}
-	manifest, err := agg.Integrate(1, head.TxNum, refs)
+	pagedCertified := false
+	if reader, ok := r.chain.DB().(ethdb.KeyValueReader); ok {
+		if certified, certErr := rawdb.ReadPagedDelegationLayout(reader); certErr == nil {
+			pagedCertified = certified
+		}
+	}
+	manifest, err := agg.integrateWithOptions(1, head.TxNum, refs, &pagedCertified)
 	if err != nil {
 		return false, false, err
 	}

@@ -60,6 +60,12 @@ type RestoreVerifiedChainFreezerResult struct {
 	// and no duplicate hot ti- rows are materialized.
 	TxInfosRestored   uint64
 	ColdIndexSegments uint64
+	// WindowedRestore metadata populated when restoring non-contiguous
+	// full/minimal snapshots ([0] + [WindowTailBlock, ToBlock]).
+	Windowed         bool
+	WindowTailBlock  uint64
+	WindowTailHash   common.Hash
+	GenesisStateRoot common.Hash
 }
 
 type chainFreezerRow struct {
@@ -77,8 +83,18 @@ type validatedChainFreezerRow struct {
 type RestoreChainFreezerOptions struct {
 	IndexWriter       ethdb.KeyValueWriter
 	ProgressWriter    ethdb.KeyValueWriter
+	HotBlockWriter    ethdb.KeyValueWriter
 	PreferColdIndexes bool
-	ETL               RestoreETLOptions
+	WindowedRestore   bool
+	// CutBlock bounds windowed hot-block materialization to <= CutBlock when
+	// non-zero so a trailing freezer segment ahead of the restored state cut
+	// cannot populate hot blocks beyond HEAD.
+	CutBlock uint64
+	ETL      RestoreETLOptions
+}
+
+type chainFreezerWindowExpirer interface {
+	AdvanceExpiredV2Range(from, to uint64) error
 }
 
 type RestoreChainFreezerSegmentResult struct {
@@ -509,6 +525,10 @@ func RestoreChainFreezerFromVerifiedCatalogWithOptions(store ChainFreezerAncient
 // ancient-head rules used by RestoreChainFreezerSegmentToAncientWithOptions so
 // callers can fail before restoring hot latest/history state.
 func VerifyChainFreezerRestoreTarget(reader rawdb.AncientReader, dir string, manifest *Manifest) error {
+	return VerifyChainFreezerRestoreTargetWithOptions(reader, dir, manifest, false)
+}
+
+func VerifyChainFreezerRestoreTargetWithOptions(reader rawdb.AncientReader, dir string, manifest *Manifest, windowed bool) error {
 	if reader == nil {
 		return errors.New("snapshots: nil ancient reader")
 	}
@@ -519,6 +539,7 @@ func VerifyChainFreezerRestoreTarget(reader rawdb.AncientReader, dir string, man
 	if err != nil {
 		return err
 	}
+	var refs []SegmentRef
 	for _, ref := range manifest.Segments {
 		if ref.Kind != SegmentChainFreezer {
 			continue
@@ -526,6 +547,16 @@ func VerifyChainFreezerRestoreTarget(reader rawdb.AncientReader, dir string, man
 		if err := CheckChainFreezerSegment(dir, ref); err != nil {
 			return err
 		}
+		refs = append(refs, ref)
+	}
+	if windowed && chainFreezerHasWindowGap(refs) {
+		if !chainFreezerHeadsAll(heads, 0) {
+			return fmt.Errorf("snapshots: windowed chain-freezer restore requires empty ancient target, got blocks=%d txInfos=%d stateRoots=%d",
+				heads.blocks, heads.txInfos, heads.stateRoots)
+		}
+		return nil
+	}
+	for _, ref := range refs {
 		expectedHead, err := chainFreezerSegmentExpectedHead(ref)
 		if err != nil {
 			return err
@@ -544,6 +575,21 @@ func VerifyChainFreezerRestoreTarget(reader rawdb.AncientReader, dir string, man
 	return nil
 }
 
+func chainFreezerHasWindowGap(refs []SegmentRef) bool {
+	if len(refs) == 0 {
+		return false
+	}
+	if refs[0].FromTxNum > 0 {
+		return true
+	}
+	for i := 1; i < len(refs); i++ {
+		if refs[i].FromTxNum > refs[i-1].ToTxNum+1 {
+			return true
+		}
+	}
+	return false
+}
+
 func restoreChainFreezerSegmentsFromManifest(store ChainFreezerAncientStore, dir string, manifest *Manifest, report ManifestVerificationReport, opts RestoreChainFreezerOptions) (*RestoreVerifiedChainFreezerResult, error) {
 	if store == nil {
 		return nil, errors.New("snapshots: nil ancient store")
@@ -551,11 +597,17 @@ func restoreChainFreezerSegmentsFromManifest(store ChainFreezerAncientStore, dir
 	if manifest == nil {
 		return nil, errors.New("snapshots: nil manifest")
 	}
-	result := &RestoreVerifiedChainFreezerResult{Verification: report}
+	var refs []SegmentRef
 	for _, ref := range manifest.Segments {
-		if ref.Kind != SegmentChainFreezer {
-			continue
+		if ref.Kind == SegmentChainFreezer {
+			refs = append(refs, ref)
 		}
+	}
+	if opts.WindowedRestore && chainFreezerHasWindowGap(refs) {
+		return restoreChainFreezerWindowedFromManifest(store, dir, refs, report, opts)
+	}
+	result := &RestoreVerifiedChainFreezerResult{Verification: report}
+	for _, ref := range refs {
 		segmentOpts := opts
 		if opts.PreferColdIndexes {
 			if indexRef, ok := chainIndexRefForFreezer(manifest, ref); ok {
@@ -579,6 +631,155 @@ func restoreChainFreezerSegmentsFromManifest(store ChainFreezerAncientStore, dir
 		result.BlockIndexesRestored += restored.BlockIndexesRestored
 		result.TxIndexesRestored += restored.TxIndexesRestored
 		result.TxInfosRestored += restored.TxInfosRestored
+	}
+	return result, nil
+}
+
+// restoreChainFreezerWindowedFromManifest installs an OtterSync-style windowed
+// full/minimal chain-freezer subset ([0] + [tail, cutBlock]): genesis #0 is
+// verified from the genesis segment, [0, tail) is marked expired in Ancient V2,
+// and the retained tail window [tail, cutBlock] is materialized into hot
+// chaindata with StageChainBlockExpiry pinned to tail.
+func restoreChainFreezerWindowedFromManifest(store ChainFreezerAncientStore, dir string, refs []SegmentRef, report ManifestVerificationReport, opts RestoreChainFreezerOptions) (*RestoreVerifiedChainFreezerResult, error) {
+	if opts.HotBlockWriter == nil {
+		return nil, errors.New("snapshots: windowed chain-freezer restore requires HotBlockWriter")
+	}
+	expirer, ok := store.(chainFreezerWindowExpirer)
+	if !ok {
+		return nil, errors.New("snapshots: windowed chain-freezer restore requires AdvanceExpiredV2Range ancient store")
+	}
+	result := &RestoreVerifiedChainFreezerResult{
+		Verification: report,
+		Windowed:     true,
+	}
+	var windowRefs []SegmentRef
+	for _, ref := range refs {
+		if err := CheckChainFreezerSegment(dir, ref); err != nil {
+			return nil, err
+		}
+		if ref.FromTxNum == 0 {
+			row, found, err := readChainFreezerSegmentRow(dir, ref, 0)
+			if err != nil {
+				return nil, err
+			}
+			if !found {
+				return nil, fmt.Errorf("snapshots: genesis chain-freezer segment %q missing block 0", ref.Path)
+			}
+			verified, err := validateChainFreezerRowPayload(row, "windowed genesis restore")
+			if err != nil {
+				return nil, err
+			}
+			if err := rawdb.WriteBlock(opts.HotBlockWriter, verified.block); err != nil {
+				return nil, err
+			}
+			if len(row.stateRootRaw) == common.HashLength {
+				result.GenesisStateRoot = common.BytesToHash(row.stateRootRaw)
+				if err := rawdb.WriteBlockStateRoot(opts.HotBlockWriter, verified.block.Hash(), result.GenesisStateRoot); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		windowRefs = append(windowRefs, ref)
+	}
+	if len(windowRefs) == 0 {
+		return nil, errors.New("snapshots: windowed chain-freezer restore found no non-genesis window segments")
+	}
+	tailBlock := windowRefs[0].FromTxNum
+	for i := 1; i < len(windowRefs); i++ {
+		if windowRefs[i].FromTxNum != windowRefs[i-1].ToTxNum+1 {
+			return nil, fmt.Errorf("snapshots: windowed chain-freezer gap between [%d,%d] and [%d,%d]",
+				windowRefs[i-1].FromTxNum, windowRefs[i-1].ToTxNum, windowRefs[i].FromTxNum, windowRefs[i].ToTxNum)
+		}
+	}
+	if opts.CutBlock > 0 && tailBlock > opts.CutBlock {
+		return nil, fmt.Errorf("snapshots: windowed chain-freezer tail block %d exceeds state cut block %d", tailBlock, opts.CutBlock)
+	}
+	if err := expirer.AdvanceExpiredV2Range(0, tailBlock); err != nil {
+		return nil, fmt.Errorf("snapshots: advance expired ancient V2 range [0,%d): %w", tailBlock, err)
+	}
+	result.HasRange = true
+	result.FromBlock = tailBlock
+	result.WindowTailBlock = tailBlock
+
+	const windowedBatchFlushBytes = 4 << 20
+	var (
+		batch  ethdb.Batch
+		writer ethdb.KeyValueWriter = opts.HotBlockWriter
+	)
+	if batcher, ok := opts.HotBlockWriter.(ethdb.Batcher); ok {
+		batch = batcher.NewBatchWithSize(windowedBatchFlushBytes)
+		writer = batch
+	}
+	flushBatch := func(force bool) error {
+		if batch == nil {
+			return nil
+		}
+		if !force && batch.ValueSize() < windowedBatchFlushBytes {
+			return nil
+		}
+		if batch.ValueSize() == 0 {
+			return nil
+		}
+		if err := batch.Write(); err != nil {
+			return err
+		}
+		batch.Reset()
+		return nil
+	}
+
+	for _, ref := range windowRefs {
+		if opts.CutBlock > 0 && ref.FromTxNum > opts.CutBlock {
+			break
+		}
+		if err := iterateChainFreezerSegmentRows(dir, ref, func(row chainFreezerRow) error {
+			if opts.CutBlock > 0 && row.blockNum > opts.CutBlock {
+				return nil
+			}
+			verified, err := validateChainFreezerRowPayload(row, "windowed chain-freezer restore")
+			if err != nil {
+				return err
+			}
+			block := verified.block
+			hash := block.Hash()
+			if row.blockNum == tailBlock {
+				result.WindowTailHash = hash
+			}
+			if err := rawdb.WriteBlock(writer, block); err != nil {
+				return err
+			}
+			if len(row.txInfosRaw) > 0 {
+				if err := rawdb.WriteTransactionInfosRaw(writer, row.blockNum, row.txInfosRaw); err != nil {
+					return err
+				}
+			}
+			if len(row.stateRootRaw) == common.HashLength {
+				if err := rawdb.WriteBlockStateRoot(writer, hash, common.BytesToHash(row.stateRootRaw)); err != nil {
+					return err
+				}
+			}
+			for _, tx := range block.Transactions() {
+				txHash := tx.Hash()
+				if err := rawdb.WriteTransactionIndex(writer, txHash[:], row.blockNum); err != nil {
+					return err
+				}
+				result.TxIndexesRestored++
+			}
+			result.BlocksRestored++
+			result.BlockIndexesRestored++
+			result.ToBlock = row.blockNum
+			return flushBatch(false)
+		}); err != nil {
+			return nil, err
+		}
+	}
+	if err := flushBatch(true); err != nil {
+		return nil, err
+	}
+	if opts.ProgressWriter != nil && result.WindowTailBlock > 0 && result.WindowTailHash != (common.Hash{}) {
+		if err := rawdb.WriteStageProgressWithHash(opts.ProgressWriter, rawdb.StageChainBlockExpiry, result.WindowTailBlock, result.WindowTailHash); err != nil {
+			return nil, err
+		}
 	}
 	return result, nil
 }

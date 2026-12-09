@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -1280,5 +1281,59 @@ func TestIndexedManifestCompanionLookupsMatchUnindexedAtScale(t *testing.T) {
 	gotBTreeIndexed, ok := latestBinaryBTreeRef(indexed, latestRef)
 	if !ok || gotBTreeIndexed != latestBTree {
 		t.Fatalf("indexed latestBinaryBTreeRef = (%+v, %v), want %+v", gotBTreeIndexed, ok, latestBTree)
+	}
+}
+
+func TestRestoreSnapshotCertifiedPagedDelegationAdmitsRuntime(t *testing.T) {
+	dir, identity, _ := writeVerifiableHistoryManifest(t)
+	manifest, err := LoadProductionManifest(dir)
+	if err != nil {
+		t.Fatalf("LoadProductionManifest: %v", err)
+	}
+	manifest.PagedDelegationCertified = true
+	if err := PublishManifest(dir, manifest); err != nil {
+		t.Fatalf("PublishManifest certified: %v", err)
+	}
+	// Verify marshalManifestJSON matches encoding/json byte-for-byte with PagedDelegationCertified=true.
+	reloaded, err := LoadProductionManifest(dir)
+	if err != nil || !reloaded.PagedDelegationCertified {
+		t.Fatalf("reloaded certified=%v err=%v", reloaded != nil && reloaded.PagedDelegationCertified, err)
+	}
+	gotJSON, err := marshalManifestJSON(reloaded)
+	if err != nil {
+		t.Fatalf("marshalManifestJSON: %v", err)
+	}
+	wantJSON, err := json.Marshal(reloaded)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if !bytes.Equal(gotJSON, wantJSON) {
+		t.Fatalf("marshalManifestJSON mismatch:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
+	}
+
+	restored := rawdb.NewMemoryDatabase()
+	if _, err := RestoreSnapshotFromVerifiedManifestWithOptions(restored, dir, identity, strictBoundaryOptions(t, restored)); err != nil {
+		t.Fatalf("RestoreSnapshotFromVerifiedManifest certified: %v", err)
+	}
+	marked, err := rawdb.ReadPagedDelegationLayout(restored)
+	if err != nil || !marked {
+		t.Fatalf("certified snapshot must mark paged delegation layout on publish: marked=%v err=%v", marked, err)
+	}
+
+	// S1 fail-closed check: integrating a fresh latest cut without explicit
+	// certification must NOT inherit PagedDelegationCertified=true from the prior manifest.
+	agg := NewAggregator(dir)
+	var latestRefs []SegmentRef
+	for _, ref := range reloaded.Segments {
+		if ref.Kind == SegmentLatest || ref.Kind == SegmentAccessor || ref.Kind == SegmentBTree {
+			latestRefs = append(latestRefs, ref)
+		}
+	}
+	uncertified, err := agg.integrateWithOptions(1, reloaded.LatestStateTxNum, latestRefs, nil)
+	if err != nil {
+		t.Fatalf("integrateWithOptions(nil cert): %v", err)
+	}
+	if uncertified.PagedDelegationCertified {
+		t.Fatalf("fresh latest cut with nil certification inherited stale PagedDelegationCertified=true")
 	}
 }

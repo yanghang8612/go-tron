@@ -64,6 +64,9 @@ var (
 	flushInputBytesCounter                       = metrics.NewRegisteredCounter("blockbuffer/flush/input/bytes", nil)
 	flushOutputBytesCounter                      = metrics.NewRegisteredCounter("blockbuffer/flush/output/bytes", nil)
 	flushLayersCounter                           = metrics.NewRegisteredCounter("blockbuffer/flush/layers", nil)
+	bufferedLayersGauge                          = metrics.NewRegisteredGauge("blockbuffer/layers/count", nil)
+	bufferedInflightGauge                        = metrics.NewRegisteredGauge("blockbuffer/inflight/count", nil)
+	bufferedLayersBytesGauge                     = metrics.NewRegisteredGauge("blockbuffer/layers/bytes", nil)
 	flushGroupsCounter                           = metrics.NewRegisteredCounter("blockbuffer/flush/groups", nil)
 	flushExtendedGroupsCounter                   = metrics.NewRegisteredCounter("blockbuffer/flush/extended/groups", nil)
 	flushExtendedLayersCounter                   = metrics.NewRegisteredCounter("blockbuffer/flush/extended/layers", nil)
@@ -241,6 +244,7 @@ type layer struct {
 	// one in-memory point tombstone per durable row.
 	rangeDeleteMu sync.Mutex
 	rangeDeletes  atomic.Pointer[[]layerRangeDelete]
+	approxBytes   atomic.Int64
 	shards        [layerShardCount]layerShard
 }
 
@@ -1345,6 +1349,13 @@ func (b *Buffer) publishReadViewLocked() {
 		view.layers = b.layers[:len(b.layers):len(b.layers)]
 	}
 	b.readView.Store(view)
+	bufferedLayersGauge.Update(int64(len(b.layers)))
+	bufferedInflightGauge.Update(int64(len(b.inflight)))
+	var totalBytes int64
+	for _, l := range b.layers {
+		totalBytes += l.approxBytes.Load()
+	}
+	bufferedLayersBytesGauge.Update(totalBytes)
 }
 
 // loadReadView supports Buffer's zero value for tests and lightweight wrappers:

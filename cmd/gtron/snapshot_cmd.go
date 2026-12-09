@@ -259,18 +259,36 @@ func snapshotCommand() *cli.Command {
 				Action: snapshotManifestCmd,
 			},
 			{
+				Name:  "build-latest",
+				Usage: "Build authenticated latest-state snapshot segments from local chaindata without modifying the database",
+				Flags: []cli.Flag{
+					dataDirFlag,
+					testnetFlag,
+					genesisFileFlag,
+					historyStoreFlag,
+					dbCacheFlag,
+					dbHandlesFlag,
+					snapshotDirFlag,
+					snapshotForkConfigHashFlag,
+				},
+				Action: snapshotBuildLatestCmd,
+			},
+			{
 				Name:  "restore",
 				Usage: "Restore latest state and state-domain history from a signed local snapshot catalog",
 				Flags: []cli.Flag{
 					dataDirFlag,
 					testnetFlag,
 					genesisFileFlag,
+					historyStoreFlag,
 					dbCacheFlag,
 					dbHandlesFlag,
 					dbMemtableFlag,
 					dbL0CompactionFlag,
 					dbL0StopFlag,
 					snapshotDirFlag,
+					snapshotFetchModeFlag,
+					snapshotFetchWindowFlag,
 					snapshotTrustedCatalogKeyFlag,
 					snapshotTrustedCatalogKeyFileFlag,
 					snapshotForkConfigHashFlag,
@@ -340,6 +358,7 @@ func snapshotCommand() *cli.Command {
 					dataDirFlag,
 					testnetFlag,
 					genesisFileFlag,
+					historyStoreFlag,
 					dbCacheFlag,
 					dbHandlesFlag,
 					dbMemtableFlag,
@@ -781,8 +800,8 @@ func snapshotBootstrapCmd(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	if profile != statesnapshots.FetchProfileAll && profile != statesnapshots.FetchProfileSnap && profile != statesnapshots.FetchProfileArchive {
-		return fmt.Errorf("--snapshot.bootstrap requires a complete snapshot profile (all|snap|archive), got %q; use 'gtron snapshot fetch/sync --snapshot.fetch.mode=%s' for selective segment downloads", profile, profile)
+	if profile == statesnapshots.FetchProfileLatest {
+		return fmt.Errorf("--snapshot.bootstrap requires block coverage (all|snap|archive|blocks|full|minimal), got %q; use 'gtron snapshot fetch/sync --snapshot.fetch.mode=latest' for latest-only downloads", profile)
 	}
 	if err := snapshotBootstrapPreflightRestoreTarget(ctx); err != nil {
 		return err
@@ -823,8 +842,21 @@ func snapshotRestoreCmd(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
+	profile, err := statesnapshots.NormalizeFetchProfile(ctx.String("snapshot.fetch.mode"))
+	if err != nil {
+		return err
+	}
+	if profile == statesnapshots.FetchProfileLatest {
+		return errors.New("snapshot restore does not support --snapshot.fetch.mode=latest; use all|snap|archive|blocks|full|minimal")
+	}
+	fetchWindow := ctx.Uint64("snapshot.fetch.window")
+	windowed := profile == statesnapshots.FetchProfileFull || profile == statesnapshots.FetchProfileMinimal
 
-	db, err := openPebbleDB(ctx, chainDataDir(cfg.DataDir))
+	cacheMiB, handles, tune, err := makePebbleConfig(ctx)
+	if err != nil {
+		return err
+	}
+	db, _, err := openDirectHistoryRuntime(ctx, cfg.DataDir, chainDataDir(cfg.DataDir), cacheMiB, handles, tune)
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}
@@ -851,17 +883,35 @@ func snapshotRestoreCmd(ctx *cli.Context) error {
 	}
 	restoreOpts := snapshotRestoreVerificationOptions(db)
 	restoreOpts.ETL = etlOpts
-	if _, manifest, _, err := statesnapshots.VerifySignedSnapshotCatalogManifest(dir, identity, trustedKeys); err != nil {
+	restoreOpts.Profile = profile
+	restoreOpts.WindowBlocks = fetchWindow
+	_, verifiedScopedManifest, _, err := statesnapshots.VerifySignedSnapshotCatalogManifestProfile(dir, identity, trustedKeys, profile, fetchWindow)
+	if err != nil {
 		return err
-	} else if err := statesnapshots.VerifyChainFreezerRestoreTarget(ancientReader, dir, manifest); err != nil {
+	}
+	if err := statesnapshots.VerifyChainFreezerRestoreTargetWithOptions(ancientReader, dir, verifiedScopedManifest, windowed); err != nil {
 		return err
 	}
 	var freezerResult *statesnapshots.RestoreVerifiedChainFreezerResult
 	var canonicalBoundary *statesnapshots.RestoreCanonicalBoundaryResult
 	var genesisStateRoot common.Hash
 	restoreOpts.BeforePublish = func(staged ethdb.KeyValueStore, manifest *statesnapshots.Manifest) error {
+		var cutBlock uint64
+		if head, ok, headErr := rawdb.ReadStateCommitmentHead(staged); headErr != nil {
+			return headErr
+		} else if ok {
+			cutBlock = head.BlockNum
+		}
 		var err error
-		freezerResult, err = statesnapshots.RestoreChainFreezerFromPinnedManifestWithOptions(ancientStore, dir, manifest, statesnapshots.RestoreChainFreezerOptions{IndexWriter: staged, ProgressWriter: staged, PreferColdIndexes: true, ETL: etlOpts})
+		freezerResult, err = statesnapshots.RestoreChainFreezerFromPinnedManifestWithOptions(ancientStore, dir, manifest, statesnapshots.RestoreChainFreezerOptions{
+			IndexWriter:       staged,
+			ProgressWriter:    staged,
+			HotBlockWriter:    staged,
+			PreferColdIndexes: !windowed,
+			WindowedRestore:   windowed,
+			CutBlock:          cutBlock,
+			ETL:               etlOpts,
+		})
 		if err != nil {
 			return err
 		}
@@ -888,13 +938,21 @@ func snapshotRestoreCmd(ctx *cli.Context) error {
 		if javaRoot != (common.Hash{}) && javaRoot != common.Hash(ethtypes.EmptyRootHash) {
 			return errors.New("snapshot restore does not support a nonempty Java account-state trie root")
 		}
-		if err := rebuildSnapshotTAPOS(staged, chain, canonicalBoundary.BlockNum); err != nil {
+		var taposMin uint64
+		if freezerResult != nil && freezerResult.Windowed {
+			taposMin = freezerResult.WindowTailBlock
+		}
+		if err := rebuildSnapshotTAPOSFromMin(staged, chain, taposMin, canonicalBoundary.BlockNum); err != nil {
 			return err
 		}
 		var present bool
 		genesisStateRoot, present, err = rawdb.ReadBlockStateRootStrict(chain, genesisHash)
 		if err != nil {
 			return err
+		}
+		if !present && freezerResult != nil && freezerResult.GenesisStateRoot != (common.Hash{}) {
+			genesisStateRoot = freezerResult.GenesisStateRoot
+			present = true
 		}
 		if !present {
 			// The genesis body was verified by number above. Cold-only indexes
@@ -928,18 +986,43 @@ func snapshotRestoreCmd(ctx *cli.Context) error {
 			witnesses = append(witnesses, rawdb.GenesisWitness{Address: w.Address, VoteCount: w.VoteCount})
 		}
 		rawdb.WriteGenesisWitnesses(guarded, witnesses)
+		if profile == statesnapshots.FetchProfileFull || profile == statesnapshots.FetchProfileMinimal || profile == statesnapshots.FetchProfileBlocks {
+			if err := rawdb.WriteHistoryPruneMode(guarded, string(profile)); err != nil {
+				return err
+			}
+		}
 		return guarded.err
 	}
 	result, err := statesnapshots.RestoreSnapshotFromVerifiedCatalogWithOptions(db, dir, identity, trustedKeys, restoreOpts)
 	if err != nil {
 		return err
 	}
+	// Reconcile the mutable root manifest.json with the restored profile so
+	// stateSnapshotManager on subsequent startup never opens skipped cold
+	// segments (ENOENT). Signed snapshot-catalog.json and its immutable
+	// published manifest remain untouched.
+	switch profile {
+	case statesnapshots.FetchProfileFull, statesnapshots.FetchProfileMinimal:
+		if err := os.Remove(filepath.Join(dir, statesnapshots.ManifestFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("reconcile local snapshot manifest for %s mode: %w", profile, err)
+		}
+	case statesnapshots.FetchProfileBlocks:
+		if verifiedScopedManifest != nil {
+			if err := statesnapshots.PublishManifest(dir, verifiedScopedManifest); err != nil {
+				return fmt.Errorf("publish scoped local snapshot manifest for %s mode: %w", profile, err)
+			}
+		}
+	}
+	var snapshotInstallTxNum uint64
+	if result.Progress != nil {
+		snapshotInstallTxNum = result.Progress.HistoryBuildTxNum
+	}
 	fmt.Printf("Snapshot restored: txNum=%d activeSegments=%d changes=%d txRanges=%d snapshotInstall=%d\n",
 		result.RestoredTxNum,
 		result.Verification.ActiveSegments,
 		result.ChangesRestored,
 		result.TxRangesRestored,
-		result.Progress.HistoryBuildTxNum,
+		snapshotInstallTxNum,
 	)
 	if freezerResult.HasRange {
 		fmt.Printf("Chain freezer restored: blocks=[%d,%d] count=%d coldIndexSegments=%d blockIndexes=%d txIndexes=%d\n",
@@ -983,6 +1066,72 @@ func snapshotPublishCatalogCmd(ctx *cli.Context) error {
 		catalog.VisibleTxStart,
 		catalog.VisibleTxEnd,
 		catalog.ManifestChecksum,
+	)
+	return nil
+}
+
+type readOnlyAggregatorDB struct {
+	ethdb.KeyValueReader
+	ethdb.Iteratee
+}
+
+// snapshotBuildLatestCmd builds authenticated latest-state snapshot segments
+// (account-latest, kv-latest, kv-generation, code, commitment-head, and .bt
+// companions) offline from local chaindata without mutating the database.
+func snapshotBuildLatestCmd(ctx *cli.Context) error {
+	cfg := makeConfig(ctx)
+	forkConfigHash, err := normaliseSnapshotForkConfigHash(ctx.String("snapshot.fork-config-hash"))
+	if err != nil {
+		return err
+	}
+	identity, err := snapshotExpectedChainIdentityFromContext(ctx, forkConfigHash)
+	if err != nil {
+		return err
+	}
+	cacheMiB, handles, _, err := makePebbleConfig(ctx)
+	if err != nil {
+		return err
+	}
+	db, err := rawdb.NewPebbleDBReadOnly(chainDataDir(cfg.DataDir), cacheMiB, handles)
+	if err != nil {
+		return fmt.Errorf("open read-only chaindata: %w", err)
+	}
+	defer db.Close()
+
+	head, ok, err := rawdb.ReadStateCommitmentHead(db)
+	if err != nil {
+		return fmt.Errorf("read commitment HEAD: %w", err)
+	}
+	if !ok || head.TxNum == 0 {
+		return errors.New("snapshot build-latest requires an initialized MuHash3072 commitment HEAD in chaindata")
+	}
+	if err := rawdb.ValidateStateCommitmentHead(head); err != nil {
+		return fmt.Errorf("validate commitment HEAD: %w", err)
+	}
+	dir := snapshotDir(ctx, cfg.DataDir)
+	roDB := readOnlyAggregatorDB{KeyValueReader: db, Iteratee: db}
+	result, err := statesnapshots.NewAggregator(dir).BuildLatestContext(context.Background(), roDB, statesnapshots.AggregatorBuildOptions{
+		FromTxNum: 1,
+		ToTxNum:   head.TxNum,
+	})
+	if err != nil {
+		return err
+	}
+	if err := ensureSnapshotManifestChainIdentity(dir, identity); err != nil {
+		return err
+	}
+	var generation uint64
+	var certified bool
+	if result.Manifest != nil {
+		generation = result.Manifest.Generation
+		certified = result.Manifest.PagedDelegationCertified
+	}
+	fmt.Printf("Latest snapshot built: block=%d txNum=%d segments=%d pagedDelegationCertified=%t manifestGeneration=%d\n",
+		head.BlockNum,
+		head.TxNum,
+		len(result.Segments),
+		certified,
+		generation,
 	)
 	return nil
 }
@@ -2334,12 +2483,31 @@ func openSnapshotPruneAncientReader(dataDir string) (rawdb.AncientReader, func()
 // Build only the ring visible to the authenticated cut. Blocks after the cut
 // may exist in a history-only extension, but must never enter its TAPOS view.
 func rebuildSnapshotTAPOS(target ethdb.KeyValueStore, chain *rawdb.ChainDB, cut uint64) error {
+	return rebuildSnapshotTAPOSFromMin(target, chain, 0, cut)
+}
+
+func rebuildSnapshotTAPOSFromMin(target ethdb.KeyValueStore, chain *rawdb.ChainDB, minBlock, cut uint64) error {
 	from := uint64(0)
 	if cut >= 65536 {
 		from = cut - 65535
 	}
+	if minBlock > from {
+		from = minBlock
+	}
+	if from > cut {
+		return fmt.Errorf("snapshot restore TAPOS range [%d,%d] is empty", from, cut)
+	}
 	batch := target.NewBatch()
 	defer batch.Close()
+	if minBlock > 0 {
+		if gen, ok, err := rawdb.ReadBlockStrict(chain, 0); err != nil {
+			return err
+		} else if ok {
+			if err := rawdb.WriteTaposRef(batch, 0, gen.Hash()); err != nil {
+				return err
+			}
+		}
+	}
 	for n := from; ; n++ {
 		block, present, err := rawdb.ReadBlockStrict(chain, n)
 		if err != nil {

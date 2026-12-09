@@ -352,6 +352,7 @@ type applyTransactionScratch struct {
 	result                   actuator.Result
 	dynamicPropertiesChanged bool
 	precompileHook           func(vm.PrecompileCallEvent)
+	traceDeadline            time.Time
 }
 
 func applyTransaction(statedb *state.StateDB, dynProps *state.DynamicProperties, tx *types.Transaction, prevBlockTime int64, hasHeadSlot bool, headSlot, blockTime int64, blockNum uint64, db actuator.BufferedKVStore, activeWitnesses []tcommon.Address, energyLimitForkBlockNum int64, genesisHash tcommon.Hash, coinbase tcommon.Address, validate, validateEnvelope bool, trustTransactionRet bool, forkPassCache *forks.VersionPassCache, tracer vm.Tracer) (result *actuator.Result, err error) {
@@ -493,6 +494,7 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 	}
 	if scratch != nil {
 		ctx.PrecompileHook = scratch.precompileHook
+		ctx.TraceDeadline = scratch.traceDeadline
 	}
 
 	if validateEnvelope {
@@ -1979,6 +1981,15 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 			}
 		} else {
 			txScratch.precompileHook = nil
+		}
+		if txTracer != nil && options.ctx != nil {
+			if deadline, ok := options.ctx.Deadline(); ok {
+				txScratch.traceDeadline = deadline
+			} else {
+				txScratch.traceDeadline = time.Time{}
+			}
+		} else {
+			txScratch.traceDeadline = time.Time{}
 		}
 		result, err := applyTransactionWithScratch(statedb, dynProps, tx, prevBlockTime, true, prevBlockHeadSlot, block.Timestamp(), block.Number(), transactionDB, activeWitnesses, energyLimitForkBlockNum, genesisHash, block.WitnessAddress(), true, validateEnvelope, true, forkPassCache, txTracer, &txScratch, internalTxArena, executionLogArena)
 		if observeStorage {

@@ -35,6 +35,7 @@ type PostingPruneChunkOutcome struct {
 	Anchor               common.Hash
 	Deferred             bool
 	BoundaryChanged      bool
+	ProofExpired         bool
 	PressureDeferred     bool
 	GateDeferred         bool
 	DirectoryUnsupported bool
@@ -136,7 +137,7 @@ func NewPostingPruneWorker(cfg PostingPruneWorkerConfig) *PostingPruneWorker {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &PostingPruneWorker{cfg: cfg, ctx: ctx, cancel: cancel, done: make(chan struct{}), gauges: make(map[string]*metrics.Gauge), counts: make(map[string]uint64), nextDelay: cfg.Interval}
-	for _, name := range []string{"enabled", "chunks", "sweeps", "errors", "deferred/boundary", "deferred/pressure", "deferred/gate", "deferred/chain", "resets", "scanned/rows", "scanned/bytes", "deleted/rows", "deleted/bytes", "directory/chunks", "directory/sweeps", "directory/scanned_rows", "directory/scanned_bytes", "directory/deleted_rows", "directory/deleted_bytes", "directory/unsupported", "directory/live_filter_entries", "compact/slices", "compact/skipped_slices", "compact/passes", "compact/last_ns", "compact/pending", "target/block", "completed/block", "last/duration_ns", "max/duration_ns", "last/scanned_rows", "last/deleted_bytes", "callbacks", "debt_relief/callbacks", "debt_relief/chunks", "debt_relief/deleted_bytes", "idle/chunks"} {
+	for _, name := range []string{"enabled", "chunks", "sweeps", "errors", "deferred/boundary", "deferred/pressure", "deferred/gate", "deferred/chain", "resets", "proof_refreshes", "scanned/rows", "scanned/bytes", "deleted/rows", "deleted/bytes", "directory/chunks", "directory/sweeps", "directory/scanned_rows", "directory/scanned_bytes", "directory/deleted_rows", "directory/deleted_bytes", "directory/unsupported", "directory/live_filter_entries", "compact/slices", "compact/skipped_slices", "compact/passes", "compact/last_ns", "compact/pending", "target/block", "completed/block", "last/duration_ns", "max/duration_ns", "last/scanned_rows", "last/deleted_bytes", "callbacks", "debt_relief/callbacks", "debt_relief/chunks", "debt_relief/deleted_bytes", "idle/chunks"} {
 		w.gauges[name] = metrics.GetOrRegisterGauge(normalizePrunerMetricNamespace(cfg.MetricsNamespace)+name, nil)
 		w.gauges[name].Update(0)
 	}
@@ -501,7 +502,7 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 	}
 	out, err := chunkFn(chunkCtx, w.target, w.anchor, w.cursor, chunkLimits)
 	elapsed := time.Since(started)
-	productive := err == nil && !out.Deferred && !out.PressureDeferred && !out.GateDeferred && !out.BoundaryChanged && !out.DirectoryUnsupported && out.Result.RowsScanned > 0
+	productive := err == nil && !out.Deferred && !out.PressureDeferred && !out.GateDeferred && !out.BoundaryChanged && !out.ProofExpired && !out.DirectoryUnsupported && out.Result.RowsScanned > 0
 	w.nextDelay = postingPruneRecoveryForMode(w.cfg.Interval, out.Timings.ChainHeld, productive, idle, out.DebtRelief)
 	w.add("callbacks", 1)
 	if idle && productive {
@@ -540,6 +541,32 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 		w.completed = 0
 		w.gauges["completed/block"].Update(0)
 		w.add("resets", 1)
+		return nil
+	}
+	if out.ProofExpired {
+		latest := w.cfg.Boundary()
+		if latest.PrunedThrough < w.target.PrunedThrough || latest.PrunedThrough < w.completed ||
+			latest.PrunedThrough == 0 || latest.ProofHead < latest.PrunedThrough ||
+			latest.ProofHash == (common.Hash{}) || latest == w.rejected {
+			w.rejected = latest
+			w.clearSweep()
+			w.clearCompaction()
+			w.completed = 0
+			w.gauges["completed/block"].Update(0)
+			w.add("resets", 1)
+			return nil
+		}
+		if latest.ProofHead > w.target.ProofHead {
+			w.target.ProofHead = latest.ProofHead
+			w.target.ProofHash = latest.ProofHash
+			if w.anchor != (common.Hash{}) {
+				w.anchor = latest.ProofHash
+			}
+			w.add("proof_refreshes", 1)
+			w.nextDelay = min(w.cfg.Interval, 250*time.Millisecond)
+			return nil
+		}
+		w.add("deferred/boundary", 1)
 		return nil
 	}
 	if out.Deferred {

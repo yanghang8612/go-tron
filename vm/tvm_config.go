@@ -85,6 +85,11 @@ type TVMConfig struct {
 	// pays a single nil check per opcode.
 	Tracer Tracer
 
+	// TraceDeadline, when non-zero alongside a non-nil Tracer, aborts traced
+	// execution with ErrTraceTimeout once wall-clock time passes this instant.
+	// Ignored completely when Tracer is nil so consensus execution is unaffected.
+	TraceDeadline time.Time
+
 	// PrecompileHook, when non-nil, is invoked after each precompiled contract
 	// execution (including inside reverted subframes/transactions). Unlike
 	// Tracer, it leaves the interpreter on its untraced fast loop with zero

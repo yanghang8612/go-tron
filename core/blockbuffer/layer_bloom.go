@@ -116,14 +116,18 @@ func (l *layer) buildBloom() {
 		keys += len(l.shards[i].writes) + len(l.shards[i].deletes)
 	}
 	bloom := newLayerBloom(keys)
+	var approxBytes int64
 	for i := range l.shards {
-		for key := range l.shards[i].writes {
+		for key, val := range l.shards[i].writes {
 			bloom.addHash(layerBloomHashString(key))
+			approxBytes += int64(len(key) + len(val) + 64)
 		}
 		for key := range l.shards[i].deletes {
 			bloom.addHash(layerBloomHashString(key))
+			approxBytes += int64(len(key) + 48)
 		}
 	}
+	l.approxBytes.Store(approxBytes)
 	l.bloom.Store(bloom)
 }
 

@@ -96,6 +96,22 @@ func (v *TVMStorage) Read(s *StateDB, addr tcommon.Address, slot tcommon.Hash) (
 	if cached, ok := v.slots[cacheKey]; ok {
 		return cached.value, cached.exists, false, nil
 	}
+	if obj := s.getStateObject(addr); obj != nil && obj.overrideClearedStorage {
+		if entry, ok := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, newKey); ok && !entry.deleted {
+			value, err := decodeStorageValueHash("read optimized contract storage", entry.val)
+			if err != nil {
+				return tcommon.Hash{}, false, false, s.recordStateError("read optimized contract storage", err)
+			}
+			exists := value != (tcommon.Hash{})
+			if exists {
+				v.own(s, ownerKey, slot)
+			}
+			v.cache(s, cacheKey, tvmStorageSlot{value: value, exists: exists, preserveLegacy: true})
+			return value, exists, false, nil
+		}
+		v.cache(s, cacheKey, tvmStorageSlot{preserveLegacy: true})
+		return tcommon.Hash{}, false, false, nil
+	}
 	raw, found, err := s.getAccountKVForDecoding(addr, kvdomains.ContractStorage, newKey)
 	if err != nil {
 		return tcommon.Hash{}, false, false, err
@@ -201,6 +217,9 @@ func (s *StateDB) ReadLegacyTVMStorageRow(addr tcommon.Address, slot, key tcommo
 			row := obj.storage[slot]
 			// The logical overlay is not the physical before-image.
 			return row.value, nil, false, false, row.exists, nil
+		}
+		if obj.overrideClearedStorage {
+			return tcommon.Hash{}, nil, false, false, false, nil
 		}
 	}
 	raw, exists, err := s.getAccountKVForDecodingFromObject(obj, addr, kvdomains.ContractStorage, s.storageRowKeyScratch[:])

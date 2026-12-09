@@ -9,6 +9,15 @@ import (
 	"github.com/tronprotocol/go-tron/vm"
 )
 
+// CallLog mirrors go-ethereum/Erigon's callTracer log entry emitted when
+// tracerConfig.withLog is enabled.
+type CallLog struct {
+	Address  string   `json:"address"`
+	Topics   []string `json:"topics"`
+	Data     string   `json:"data"`
+	Position string   `json:"position"`
+}
+
 // CallFrame is one node of the callTracer call tree. Energy fills the gas
 // fields; addresses are TRON-format (21-byte, 0x41-prefixed) 0x-hex.
 type CallFrame struct {
@@ -22,11 +31,22 @@ type CallFrame struct {
 	Output  string       `json:"output,omitempty"`
 	Error   string       `json:"error,omitempty"`
 	Calls   []*CallFrame `json:"calls,omitempty"`
+	Logs    []CallLog    `json:"logs,omitempty"`
+}
+
+func clearFailedLogs(f *CallFrame) {
+	if f == nil {
+		return
+	}
+	f.Logs = nil
+	for _, child := range f.Calls {
+		clearFailedLogs(child)
+	}
 }
 
 // processOutput fills the frame's output/error on exit, mirroring geth: a plain
 // success records the output; a REVERT records both the error and the revert
-// payload; any other failure records only the error.
+// payload; any other failure records only the error. Failed frames drop logs.
 func (f *CallFrame) processOutput(output []byte, err error) {
 	if err == nil {
 		if len(output) > 0 {
@@ -35,6 +55,7 @@ func (f *CallFrame) processOutput(output []byte, err error) {
 		return
 	}
 	f.Error = err.Error()
+	clearFailedLogs(f)
 	if err == vm.ErrExecutionReverted && len(output) > 0 {
 		f.Output = bytesHex(output)
 	}
@@ -42,6 +63,7 @@ func (f *CallFrame) processOutput(output []byte, err error) {
 
 type callTracerConfig struct {
 	OnlyTopCall bool `json:"onlyTopCall"`
+	WithLog     bool `json:"withLog"`
 }
 
 // callTracer builds the call tree from the frame hook stream
@@ -49,7 +71,11 @@ type callTracerConfig struct {
 type callTracer struct {
 	callstack   []*CallFrame
 	onlyTopCall bool
+	withLog     bool
+	depth       int
 }
+
+var _ vm.LogTracer = (*callTracer)(nil)
 
 func newCallTracer() *callTracer {
 	return &callTracer{callstack: make([]*CallFrame, 0, 8)}
@@ -65,10 +91,12 @@ func newCallTracerWithConfig(raw json.RawMessage) (*callTracer, error) {
 	return &callTracer{
 		callstack:   make([]*CallFrame, 0, 8),
 		onlyTopCall: cfg.OnlyTopCall,
+		withLog:     cfg.WithLog,
 	}, nil
 }
 
 func (t *callTracer) CaptureStart(from, to tcommon.Address, create bool, input []byte, energy uint64, value int64) {
+	t.depth = 1
 	typ := vm.CALL
 	if create {
 		typ = vm.CREATE
@@ -84,6 +112,7 @@ func (t *callTracer) CaptureStart(from, to tcommon.Address, create bool, input [
 }
 
 func (t *callTracer) CaptureEnd(output []byte, energyUsed uint64, err error) {
+	t.depth = 0
 	if len(t.callstack) == 0 {
 		return
 	}
@@ -92,6 +121,7 @@ func (t *callTracer) CaptureEnd(output []byte, energyUsed uint64, err error) {
 }
 
 func (t *callTracer) CaptureEnter(typ vm.OpCode, from, to tcommon.Address, input []byte, energy uint64, value int64) {
+	t.depth++
 	if t.onlyTopCall {
 		return
 	}
@@ -106,6 +136,9 @@ func (t *callTracer) CaptureEnter(typ vm.OpCode, from, to tcommon.Address, input
 }
 
 func (t *callTracer) CaptureExit(output []byte, energyUsed uint64, err error) {
+	if t.depth > 0 {
+		t.depth--
+	}
 	if t.onlyTopCall {
 		return
 	}
@@ -119,6 +152,26 @@ func (t *callTracer) CaptureExit(output []byte, energyUsed uint64, err error) {
 	call.GasUsed = uintHex(energyUsed)
 	call.processOutput(output, err)
 	t.callstack[size-2].Calls = append(t.callstack[size-2].Calls, call)
+}
+
+func (t *callTracer) CaptureLog(addr tcommon.Address, topics []tcommon.Hash, data []byte) {
+	if !t.withLog || len(t.callstack) == 0 {
+		return
+	}
+	if t.onlyTopCall && t.depth > 1 {
+		return
+	}
+	frame := t.callstack[len(t.callstack)-1]
+	hexTopics := make([]string, len(topics))
+	for i, topic := range topics {
+		hexTopics[i] = "0x" + hex.EncodeToString(topic[:])
+	}
+	frame.Logs = append(frame.Logs, CallLog{
+		Address:  addrHex(addr),
+		Topics:   hexTopics,
+		Data:     bytesHex(data),
+		Position: uintHex(uint64(len(frame.Calls))),
+	})
 }
 
 func (t *callTracer) CaptureState(pc uint64, op vm.OpCode, energy, cost uint64, scope *vm.ScopeContext, rData []byte, depth int, err error) {

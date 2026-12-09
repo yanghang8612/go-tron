@@ -2,9 +2,11 @@ package core
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -529,5 +531,254 @@ func TestTraceTransaction_MultiTxBlockTracesEachIndex(t *testing.T) {
 		if !ok || frame.Error != "" || frame.Type != "CALL" {
 			t.Fatalf("tx %d trace frame = %#v, want successful CALL", i, res)
 		}
+	}
+}
+
+func TestTraceCallContext_StateOverridesAndTimeout(t *testing.T) {
+	b, _, contracts, _ := newMultiTxTraceBackend(t)
+	target := contracts[0]
+	caller := tcommon.Address{0x41, 0xaa}
+
+	// Override code to read slot 0 (SLOAD) and return 32 bytes:
+	// PUSH1 0x00, SLOAD, PUSH1 0x00, MSTORE, PUSH1 0x20, PUSH1 0x00, RETURN
+	readSlot0Hex := "0x60005460005260206000f3"
+	balHex := "0x2710"
+	callTracer := "callTracer"
+	res, err := b.TraceCallContext(context.Background(), &caller, &target, nil, 0, nil, &tracers.TraceConfig{
+		Tracer: &callTracer,
+		StateOverrides: map[string]tracers.OverrideAccount{
+			"0x" + target.Hex(): {
+				Balance: &balHex,
+				Code:    &readSlot0Hex,
+				State: map[string]string{
+					"0x00": "0x2a",
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("TraceCallContext(stateOverrides): %v", err)
+	}
+	frame := res.(*tracers.CallFrame)
+	wantOut := "0x000000000000000000000000000000000000000000000000000000000000002a"
+	if frame.Output != wantOut {
+		t.Fatalf("stateOverrides output = %q, want %q", frame.Output, wantOut)
+	}
+
+	// Verify state + stateDiff mutual exclusion error.
+	if _, err := b.TraceCallContext(context.Background(), &caller, &target, nil, 0, nil, &tracers.TraceConfig{
+		Tracer: &callTracer,
+		StateOverrides: map[string]tracers.OverrideAccount{
+			"0x" + target.Hex(): {
+				State:     map[string]string{"0x00": "0x01"},
+				StateDiff: map[string]string{"0x01": "0x02"},
+			},
+		},
+	}); err == nil {
+		t.Fatal("expected error when both state and stateDiff are specified")
+	}
+
+	// Verify invalid timeout is rejected immediately.
+	badTimeout := "bogus"
+	if _, err := b.TraceCallContext(context.Background(), &caller, &target, nil, 0, nil, &tracers.TraceConfig{
+		Timeout: &badTimeout,
+	}); err == nil {
+		t.Fatal("expected error for malformed trace timeout")
+	}
+
+	// Verify active timeout aborts an infinite loop bytecode injected via stateOverrides.
+	loopCode := "0x5b600056" // JUMPDEST, PUSH1 0x00, JUMP
+	shortTimeout := "15ms"
+	_, err = b.TraceCallContext(context.Background(), &caller, &target, nil, 0, nil, &tracers.TraceConfig{
+		Tracer:  &callTracer,
+		Timeout: &shortTimeout,
+		StateOverrides: map[string]tracers.OverrideAccount{
+			"0x" + target.Hex(): {Code: &loopCode},
+		},
+	})
+	if !errors.Is(err, vm.ErrTraceTimeout) && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("infinite loop with 15ms timeout err = %v, want timeout error", err)
+	}
+
+	// Verify state={} and stateDiff={} (both non-nil empty maps) are mutually exclusive,
+	// and invalid 21-byte TRON address prefix is rejected.
+	if _, err := b.TraceCallContext(context.Background(), &caller, &target, nil, 0, nil, &tracers.TraceConfig{
+		Tracer: &callTracer,
+		StateOverrides: map[string]tracers.OverrideAccount{
+			"0x" + target.Hex(): {
+				State:     map[string]string{},
+				StateDiff: map[string]string{},
+			},
+		},
+	}); err == nil {
+		t.Fatal("expected mutual exclusion error for non-nil empty state and stateDiff")
+	}
+	if _, err := b.TraceCallContext(context.Background(), &caller, &target, nil, 0, nil, &tracers.TraceConfig{
+		Tracer: &callTracer,
+		StateOverrides: map[string]tracers.OverrideAccount{
+			"0x991111111111111111111111111111111111111111": {Balance: &balHex},
+		},
+	}); err == nil {
+		t.Fatal("expected error for invalid 21-byte TRON address prefix")
+	}
+}
+
+func TestTraceCallContext_StateOverridesProposal102AndExtCodeHash(t *testing.T) {
+	for _, optimize := range []bool{false, true} {
+		mode := "legacy"
+		if optimize {
+			mode = "proposal102"
+		}
+		t.Run(mode, func(t *testing.T) {
+			b, _, contracts, _ := newMultiTxTraceBackend(t)
+			target := contracts[0]
+			caller := tcommon.Address{0x41, 0xaa}
+
+			// Seed durable storage on target (slot 0 = 0x11, slot 1 = 0x22) and
+			// optionally enable Proposal-102 (AllowTvmFreeze / OptimizeStorage =
+			// AllowOptimizedReturnValueOfChainId / AllowTvmCompatibleEvm / StorageMigration).
+			// We exercise applyTraceStateOverrides directly on a disposable StateDB
+			// copy with both legacy and Proposal-102 durable rows plus TVM execution.
+			statedb, dp, block, release, err := b.traceStateContextContext(context.Background(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			dp.SetAllowTvmConstantinople(true)
+			if optimize {
+				dp.SetAllowAccountStateRoot(true)
+				dp.SetAllowOptimizedReturnValueOfChainId(true)
+			}
+
+			slot0 := tcommon.Hash{}
+			slot1 := tcommon.BytesToHash([]byte{0x01})
+			statedb.SetState(target, slot0, tcommon.BytesToHash([]byte{0x11}))
+			statedb.SetState(target, slot1, tcommon.BytesToHash([]byte{0x22}))
+			if optimize {
+				// Also seed durable 48-byte optimized rows for both slots to verify
+				// full state replacement clears them and zero stateDiff shadows them.
+				statedb.SetStateForOverride(target, slot0, tcommon.BytesToHash([]byte{0x11}), true)
+				statedb.SetStateForOverride(target, slot1, tcommon.BytesToHash([]byte{0x22}), true)
+			}
+
+			// Bytecode reads slot 0 -> mem[0..31], slot 1 -> mem[32..63],
+			// EXTCODEHASH(ADDRESS) -> mem[64..95], returns 96 bytes.
+			probeCode := []byte{
+				byte(vm.PUSH1), 0x00, byte(vm.SLOAD), byte(vm.PUSH1), 0x00, byte(vm.MSTORE),
+				byte(vm.PUSH1), 0x01, byte(vm.SLOAD), byte(vm.PUSH1), 0x20, byte(vm.MSTORE),
+				byte(vm.ADDRESS), byte(vm.EXTCODEHASH), byte(vm.PUSH1), 0x40, byte(vm.MSTORE),
+				byte(vm.PUSH1), 0x60, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+			}
+			probeCodeHex := "0x" + hex.EncodeToString(probeCode)
+			wantCodeHash := tcommon.Keccak256(probeCode)
+
+			// 1. Full state replacement: sets slot0=0x99, clears slot1 -> 0x00, overrides code.
+			fullCopy, err := statedb.Copy()
+			if err != nil {
+				t.Fatalf("statedb.Copy(full): %v", err)
+			}
+			if err := applyTraceStateOverrides(fullCopy, map[string]tracers.OverrideAccount{
+				"0x" + target.Hex(): {
+					Code:  &probeCodeHex,
+					State: map[string]string{"0x00": "0x99"},
+				},
+			}, optimize); err != nil {
+				t.Fatalf("applyTraceStateOverrides(state): %v", err)
+			}
+			tvmCfg := vm.NewTVMConfig(block.Number(), dp)
+			tvmCfg.OptimizeStorage = optimize
+			evm := vm.NewTVM(fullCopy, dp, caller, block.Number(), block.Timestamp(), tcommon.Address{}, 1, tvmCfg)
+			out, _, vmErr := evm.Call(caller, target, nil, 1_000_000, 0)
+			if vmErr != nil || len(out) != 96 {
+				t.Fatalf("full override call err=%v len=%d", vmErr, len(out))
+			}
+			if got := tcommon.BytesToHash(out[0:32]); got != tcommon.BytesToHash([]byte{0x99}) {
+				t.Fatalf("full override slot0 = %x, want 0x99", got)
+			}
+			if got := tcommon.BytesToHash(out[32:64]); got != (tcommon.Hash{}) {
+				t.Fatalf("full override leaked durable slot1 = %x, want 0x0", got)
+			}
+			if got := tcommon.BytesToHash(out[64:96]); got != wantCodeHash {
+				t.Fatalf("full override EXTCODEHASH = %x, want %x", got, wantCodeHash)
+			}
+
+			// 2. StateDiff override: zeroes slot0 (shadowing durable 0x11), preserves slot1=0x22.
+			diffCopy, err := statedb.Copy()
+			if err != nil {
+				t.Fatalf("statedb.Copy(diff): %v", err)
+			}
+			if err := applyTraceStateOverrides(diffCopy, map[string]tracers.OverrideAccount{
+				"0x" + target.Hex(): {
+					Code:      &probeCodeHex,
+					StateDiff: map[string]string{"0x00": "0x00"},
+				},
+			}, optimize); err != nil {
+				t.Fatalf("applyTraceStateOverrides(stateDiff): %v", err)
+			}
+			evmDiff := vm.NewTVM(diffCopy, dp, caller, block.Number(), block.Timestamp(), tcommon.Address{}, 1, tvmCfg)
+			outDiff, _, vmErr := evmDiff.Call(caller, target, nil, 1_000_000, 0)
+			if vmErr != nil || len(outDiff) != 96 {
+				t.Fatalf("stateDiff call err=%v len=%d", vmErr, len(outDiff))
+			}
+			if got := tcommon.BytesToHash(outDiff[0:32]); got != (tcommon.Hash{}) {
+				t.Fatalf("stateDiff zero slot0 = %x, want 0x0", got)
+			}
+			if got := tcommon.BytesToHash(outDiff[32:64]); got != tcommon.BytesToHash([]byte{0x22}) {
+				t.Fatalf("stateDiff untouched slot1 = %x, want 0x22", got)
+			}
+		})
+	}
+}
+
+func TestTraceTransactionContext_PropagatesTraceTimeout(t *testing.T) {
+	b, block, contracts, _ := newMultiTxTraceBackend(t)
+	callTracer := "callTracer"
+	txHash := block.Transactions()[0].Hash()
+	// 1. Direct ProcessBlockTracedContext against an infinite-loop bytecode
+	// with a live 15ms deadline enters VMActuator.executeTrigger -> vm.Interpreter.Run
+	// and proves V1: VMActuator propagates vm.ErrTraceTimeout rather than
+	// swallowing it into ContractRet.
+	_, storedBlock, txIndex, ok, err := rawdb.ReadTransactionByHashStrict(b.chain.chaindb, txHash[:])
+	if err != nil || !ok {
+		t.Fatalf("ReadTransactionByHashStrict: ok=%v err=%v", ok, err)
+	}
+	parentNum := storedBlock.Number() - 1
+	session, err := b.archiveStateAt(parentNum, context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	parentRoot, err := b.archiveExecutionRoot(parentNum, session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statedbCopy, err := b.archiveExecutionState(parentRoot, parentNum, session.reader, parentNum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statedbCopy.SetCode(contracts[0], []byte{byte(vm.JUMPDEST), byte(vm.PUSH1), 0x00, byte(vm.JUMP)})
+	dp, err := b.executionDynamicPropertiesStrict(statedbCopy, storedBlock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := tracers.New(&tracers.TraceConfig{Tracer: &callTracer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortCtx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer cancel()
+	_, perr := ProcessBlockTracedContext(shortCtx, statedbCopy, dp, storedBlock, b.chain.vmKV(b.chain.buffer),
+		b.chain.ActiveWitnesses(), b.chain.GenesisTimestamp(), b.chain.Config().EnergyLimitForkBlockNum(),
+		false, b.chain.versionPassCache, txIndex, tr, b.chain.effectiveGenesisHash())
+	if !errors.Is(perr, vm.ErrTraceTimeout) {
+		t.Fatalf("ProcessBlockTracedContext(15ms loop) err = %v, want vm.ErrTraceTimeout (V1)", perr)
+	}
+
+	// 2. End-to-end TraceTransactionContext also aborts cleanly on expired context.
+	expiredCtx, expiredCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer expiredCancel()
+	_, err = b.TraceTransactionContext(expiredCtx, txHash, &tracers.TraceConfig{Tracer: &callTracer})
+	if !errors.Is(err, vm.ErrTraceTimeout) && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("TraceTransactionContext(expired) err = %v, want timeout error", err)
 	}
 }

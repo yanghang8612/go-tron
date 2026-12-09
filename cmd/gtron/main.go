@@ -998,8 +998,8 @@ func gtron(ctx *cli.Context) error {
 			"witnesses", len(genesis.Witnesses),
 			"accounts", len(genesis.Accounts))
 	}
-	if ctx.Bool("snapshot.bootstrap") {
-		return errors.New("paged delegation requires sync from genesis; snapshot bootstrap does not authenticate the storage layout")
+	if err := bootstrapRuntimeSnapshot(ctx); err != nil {
+		return err
 	}
 
 	latestCacheBytes, err := stateLatestCacheSizeBytes(ctx.Int(stateLatestCacheFlag.Name))

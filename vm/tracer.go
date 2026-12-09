@@ -49,6 +49,86 @@ type Tracer interface {
 	CaptureFault(pc uint64, op OpCode, energy, cost uint64, scope *ScopeContext, depth int, err error)
 }
 
+// LogTracer is an optional extension interface for tracers that want to
+// observe LOG0..LOG4 events as they are emitted in the active call frame
+// (for example, callTracer configured with withLog=true).
+type LogTracer interface {
+	CaptureLog(addr tcommon.Address, topics []tcommon.Hash, data []byte)
+}
+
+// TraceStateReader exposes read-only pre/post state queries to tracers such as
+// prestateTracer without coupling vm/tracers directly to core/state.
+type TraceStateReader interface {
+	GetBalance(addr tcommon.Address) int64
+	GetCode(addr tcommon.Address) []byte
+	GetStorageAt(addr tcommon.Address, key tcommon.Hash) tcommon.Hash
+	AccountExists(addr tcommon.Address) bool
+}
+
+// StateAwareTracer is an optional extension interface invoked once at outer
+// frame entry so tracers like prestateTracer can capture pre- and post-state.
+type StateAwareTracer interface {
+	SetStateReader(reader TraceStateReader)
+}
+
+// PreSStoreTracer is an optional extension interface invoked right before an
+// SSTORE mutates storage so prestateTracer captures exact pre-write slot values
+// even when no preceding SLOAD occurred.
+type PreSStoreTracer interface {
+	CapturePreSStore(addr tcommon.Address, slot, prevVal tcommon.Hash)
+}
+
+// PreSelfDestructTracer is an optional extension interface invoked right before
+// SELFDESTRUCT transfers balance so prestateTracer captures exact pre-transfer
+// balances for the self-destructing contract and its beneficiary.
+type PreSelfDestructTracer interface {
+	CapturePreSelfDestruct(contractAddr, beneficiary tcommon.Address)
+}
+
+type tvmTraceStateReader struct {
+	tvm *TVM
+}
+
+func (r tvmTraceStateReader) GetBalance(addr tcommon.Address) int64 {
+	if r.tvm == nil || r.tvm.StateDB == nil {
+		return 0
+	}
+	return r.tvm.StateDB.GetBalance(addr)
+}
+
+func (r tvmTraceStateReader) GetCode(addr tcommon.Address) []byte {
+	if r.tvm == nil || r.tvm.StateDB == nil {
+		return nil
+	}
+	return r.tvm.StateDB.GetCode(addr)
+}
+
+func (r tvmTraceStateReader) GetStorageAt(addr tcommon.Address, key tcommon.Hash) tcommon.Hash {
+	if r.tvm == nil || r.tvm.StateDB == nil {
+		return tcommon.Hash{}
+	}
+	for frame := r.tvm.legacyStorage; frame != nil; frame = frame.parent {
+		if cache := frame.caches[addr]; cache != nil {
+			if row, exists := cache.rows[key]; exists {
+				return row.value
+			}
+			break
+		}
+	}
+	if r.tvm.cfg.OptimizeStorage {
+		value, _ := r.tvm.StateDB.GetStateStrict(addr, key)
+		return value
+	}
+	return r.tvm.StateDB.GetState(addr, key)
+}
+
+func (r tvmTraceStateReader) AccountExists(addr tcommon.Address) bool {
+	if r.tvm == nil || r.tvm.StateDB == nil {
+		return false
+	}
+	return r.tvm.StateDB.AccountExists(addr) && !r.tvm.StateDB.HasSelfDestructed(addr)
+}
+
 // depth returns the current 1-based call depth while a frame executes, mirroring
 // the value the interpreter reports to CaptureState. Zero when no TVM is set.
 func (in *Interpreter) traceDepth() int {
@@ -100,6 +180,9 @@ func (in *Interpreter) traceState(tracer Tracer, pc uint64, op OpCode, gas, cost
 // frames; typ is the entry opcode for CaptureEnter.
 func (tvm *TVM) captureFrameStart(tracer Tracer, typ OpCode, from, to tcommon.Address, create bool, input []byte, energy uint64, value int64) {
 	if tvm.Depth == 0 {
+		if sat, ok := tracer.(StateAwareTracer); ok {
+			sat.SetStateReader(tvmTraceStateReader{tvm: tvm})
+		}
 		tracer.CaptureStart(from, to, create, input, energy, value)
 		return
 	}

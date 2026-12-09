@@ -3398,7 +3398,16 @@ func iterateStateDomainChangeBinarySegmentByAccessorKeysFileWithCache(ctx contex
 		if segOpened {
 			return segmentFile, segmentSize, nil
 		}
-		sf, ss, _, err := openHistorySegmentForReadContext(ctx, dir, ref, cbCacheBlocks, false)
+		var (
+			sf  historySegmentReader
+			ss  uint64
+			err error
+		)
+		if cache != nil {
+			sf, ss, _, err = cache.acquireHistorySegmentReader(ctx, dir, ref)
+		} else {
+			sf, ss, _, err = openHistorySegmentForReadContext(ctx, dir, ref, cbCacheBlocks, false)
+		}
 		if err != nil {
 			return nil, 0, err
 		}

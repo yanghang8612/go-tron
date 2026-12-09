@@ -467,6 +467,96 @@ func TestPruneGuardsHandleExpiredBoundaryBelowLowestBlockNum(t *testing.T) {
 	}
 }
 
+func TestPostingPruneGuardProofExpiredAndAnchorStabilityAcrossBlockExpiry(t *testing.T) {
+	f := newPostingPruneGuardFixture(t)
+	// Add a third stale posting row so a 1-row-per-chunk sweep spans two
+	// rolling block-expiry advancements before completing.
+	if err := rawdb.WriteStateDomainChangePostingIndex(f.db, &rawdb.StateDomainChange{
+		BlockNum: 2, FlatDomain: rawdb.StateFlatDomainAccountLatest, Owner: common.Address{0x41, 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Activate rolling block expiry at height 1 (prunedThrough=2 >= lowest=1).
+	if err := rawdb.WriteStageProgress(f.db, rawdb.StageChainBlockExpiry, 1); err != nil {
+		t.Fatal(err)
+	}
+	oneRow := rawdb.StateChangePostingPruneLimits{
+		MaxScannedRows: 1, MaxScannedBytes: 1 << 20, MaxDeleteBytes: 1 << 20, MaxDuration: time.Second,
+	}
+	chunk1, anchor1, err := f.bc.PruneStateChangePostingChunk(
+		context.Background(), 2, 4, f.blocks[4].Hash(), common.Hash{}, nil, oneRow,
+	)
+	if err != nil || chunk1.Complete || len(chunk1.NextCursor) == 0 || anchor1 != f.blocks[4].Hash() {
+		t.Fatalf("chunk1 under active expiry failed: chunk=%+v anchor=%x want=%x err=%v", chunk1, anchor1, f.blocks[4].Hash(), err)
+	}
+
+	// Advance expiry past prunedThrough (lowest=3) while proofHead=4 stays intact.
+	// Resuming with anchor1 must NOT trigger a spurious BoundaryChanged reset.
+	if err := rawdb.WriteStageProgress(f.db, rawdb.StageChainBlockExpiry, 3); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []uint64{1, 2} {
+		if err := rawdb.DeleteBlockNumberHash(f.db, h); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.DeleteBlockBody(f.db, h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	chunk2, anchor2, err := f.bc.PruneStateChangePostingChunk(
+		context.Background(), 2, 4, f.blocks[4].Hash(), anchor1, chunk1.NextCursor, oneRow,
+	)
+	if err != nil || chunk2.Complete || len(chunk2.NextCursor) == 0 || anchor2 != f.blocks[4].Hash() {
+		t.Fatalf("chunk2 after prunedThrough expired failed: chunk=%+v anchor=%x err=%v", chunk2, anchor2, err)
+	}
+
+	// Advance expiry past proofHead=4 (lowest=5). Calling with the retired proof
+	// must classify as ErrStateChangePostingPruneProofExpired (not a generic error).
+	if err := rawdb.WriteStageProgress(f.db, rawdb.StageChainBlockExpiry, 5); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []uint64{3, 4} {
+		if err := rawdb.DeleteBlockNumberHash(f.db, h); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.DeleteBlockBody(f.db, h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := f.bc.PruneStateChangePostingChunk(
+		context.Background(), 2, 4, f.blocks[4].Hash(), anchor2, chunk2.NextCursor, oneRow,
+	); !errors.Is(err, ErrStateChangePostingPruneProofExpired) {
+		t.Fatalf("expired proofHead err = %v, want ErrStateChangePostingPruneProofExpired", err)
+	}
+
+	// Refreshing proofHead/proofHash/anchor to canonical block 6 allows the
+	// resumed cursor to finish the sweep cleanly.
+	chunk3, anchor3, err := f.bc.PruneStateChangePostingChunk(
+		context.Background(), 2, 6, f.blocks[6].Hash(), f.blocks[6].Hash(), chunk2.NextCursor, postingPruneGuardLimits(),
+	)
+	if err != nil || !chunk3.Complete || anchor3 != f.blocks[6].Hash() {
+		t.Fatalf("chunk3 after proof refresh failed: chunk=%+v anchor=%x err=%v", chunk3, anchor3, err)
+	}
+	if rows := postingPruneGuardRows(t, f.db); len(rows) != 1 {
+		t.Fatalf("remaining posting rows after resumed sweep = %d, want 1 (height 5)", len(rows))
+	}
+
+	// Corrupting the lowest canonical block itself must still fail closed with
+	// a non-ProofExpired error.
+	if err := rawdb.DeleteBlockNumberHash(f.db, 5); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.DeleteBlockBody(f.db, 5); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.bc.PruneStateChangePostingChunk(
+		context.Background(), 2, 4, f.blocks[4].Hash(), anchor2, chunk2.NextCursor, oneRow,
+	); err == nil || errors.Is(err, ErrStateChangePostingPruneProofExpired) {
+		t.Fatalf("corrupt lowest block err = %v, want non-ProofExpired error", err)
+	}
+}
+
 func stateDomainChangeGuardMetricCounts(m *stateDomainChangePruneGuardMetrics) map[string]int64 {
 	return map[string]int64{
 		"attempts": m.attempts.Snapshot().Count(), "busy_index": m.busyIndex.Snapshot().Count(),

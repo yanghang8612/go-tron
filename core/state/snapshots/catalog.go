@@ -170,7 +170,16 @@ func RestoreSnapshotFromVerifiedCatalog(db ethdb.KeyValueWriter, dir string, exp
 }
 
 func RestoreSnapshotFromVerifiedCatalogWithOptions(db ethdb.KeyValueWriter, dir string, expected ChainIdentity, trustedKeys []ed25519.PublicKey, opts RestoreVerifiedSnapshotOptions) (*RestoreVerifiedSnapshotResult, error) {
-	_, manifest, report, err := VerifySignedSnapshotCatalogManifest(dir, expected, trustedKeys)
+	var (
+		manifest *Manifest
+		report   *ManifestVerificationReport
+		err      error
+	)
+	if opts.Profile != "" && opts.Profile != FetchProfileAll && opts.Profile != FetchProfileSnap && opts.Profile != FetchProfileArchive {
+		_, manifest, report, err = VerifySignedSnapshotCatalogManifestProfile(dir, expected, trustedKeys, opts.Profile, opts.WindowBlocks)
+	} else {
+		_, manifest, report, err = VerifySignedSnapshotCatalogManifest(dir, expected, trustedKeys)
+	}
 	if err != nil {
 		return nil, err
 	}

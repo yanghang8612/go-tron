@@ -333,6 +333,7 @@ func (a *VMActuator) executeCreate(ctx *Context) (*Result, error) {
 	cfg.StorageAliasCheck = ctx.PassVersion(forks.Version4822(ctx.isNile()) + 1)
 	cfg.ShareLegacyStorage = !energyLimitHardForkActive(ctx)
 	cfg.Tracer = ctx.Tracer
+	cfg.TraceDeadline = ctx.TraceDeadline
 	cfg.PrecompileHook = ctx.PrecompileHook
 	tokenID := int64(0)
 	tokenValue := int64(0)
@@ -374,7 +375,7 @@ func (a *VMActuator) executeCreate(ctx *Context) (*Result, error) {
 	result.InternalTransactions = evm.InternalTransactions
 
 	if vmErr != nil {
-		if vm.IsShieldedBackendUnavailableError(vmErr) {
+		if vm.IsShieldedBackendUnavailableError(vmErr) || errors.Is(vmErr, vm.ErrTraceTimeout) {
 			return nil, vmErr
 		}
 		result.ContractRet = contractRetFromError(vmErr)
@@ -451,6 +452,7 @@ func (a *VMActuator) executeTrigger(ctx *Context) (*Result, error) {
 	cfg.StorageAliasCheck = ctx.PassVersion(forks.Version4822(ctx.isNile()) + 1)
 	cfg.ShareLegacyStorage = !energyLimitHardForkActive(ctx)
 	cfg.Tracer = ctx.Tracer
+	cfg.TraceDeadline = ctx.TraceDeadline
 	cfg.PrecompileHook = ctx.PrecompileHook
 	tokenID := int64(0)
 	tokenValue := int64(0)
@@ -489,7 +491,7 @@ func (a *VMActuator) executeTrigger(ctx *Context) (*Result, error) {
 	result.InternalTransactions = evm.InternalTransactions
 
 	if vmErr != nil {
-		if vm.IsShieldedBackendUnavailableError(vmErr) {
+		if vm.IsShieldedBackendUnavailableError(vmErr) || errors.Is(vmErr, vm.ErrTraceTimeout) {
 			return nil, vmErr
 		}
 		result.ContractRet = contractRetFromError(vmErr)

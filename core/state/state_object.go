@@ -141,6 +141,9 @@ type stateObject struct {
 	// the typed mutators that need them.
 	accountMapsLoaded        bool
 	accountPermissionsLoaded bool
+	// overrideClearedStorage is set only on disposable RPC debug_traceCall
+	// state copies when a caller supplies a full-storage stateOverrides map.
+	overrideClearedStorage bool
 	// accountPermissionPoint caches the last permission id resolved through the
 	// split-domain point path. Transaction validation repeatedly requests the
 	// same owner permission for hot accounts across adjacent blocks; retaining

@@ -3039,6 +3039,7 @@ func makeSnapshotRestoreTestContext(t *testing.T, argv []string) *cli.Context {
 		witnessKeyFlag,
 		devFullFeaturesFlag,
 		devMaintenanceIntervalFlag,
+		historyStoreFlag,
 		dbCacheFlag,
 		dbHandlesFlag,
 		dbMemtableFlag,
@@ -3049,6 +3050,8 @@ func makeSnapshotRestoreTestContext(t *testing.T, argv []string) *cli.Context {
 		snapshotURLFlag,
 		snapshotResetFlag,
 		snapshotFetchConcurrencyFlag,
+		snapshotFetchModeFlag,
+		snapshotFetchWindowFlag,
 		snapshotTrustedCatalogKeyFlag,
 		snapshotTrustedCatalogKeyFileFlag,
 		snapshotForkConfigHashFlag,
@@ -3766,4 +3769,239 @@ func snapshotCmdSeedMuHashHead(t *testing.T, db ethdb.KeyValueStore, block *core
 		t.Fatal(err)
 	}
 	return head
+}
+
+func TestSnapshotBuildLatestAndCertifiedZeroReplayBootstrapFullWindowed(t *testing.T) {
+	// 1. Seed a source node with certified paged delegation layout, 8 blocks [0..7],
+	//    and MuHash3072 HEAD at block 7 (txNum=15).
+	srcDataDir := t.TempDir()
+	srcSnapDir := filepath.Join(t.TempDir(), "published")
+	genesis := params.DefaultMainnetGenesis()
+	wireGenesis, err := corepkg.GenesisWireBlock(genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks := make([]*coretypes.Block, 8)
+	blocks[0] = wireGenesis
+	for n := uint64(1); n <= 7; n++ {
+		pb := &corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:         int64(n),
+					ParentHash:     blocks[n-1].Hash().Bytes(),
+					Timestamp:      1700000000000 + int64(n)*3000,
+					WitnessAddress: append([]byte{common.AddressPrefixMainnet}, bytes.Repeat([]byte{0x11}, common.AccountIDLength)...),
+				},
+			},
+		}
+		blocks[n] = coretypes.NewBlockFromPB(pb)
+	}
+	srcDB, err := rawdb.NewPebbleDB(chainDataDir(srcDataDir), 16, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.MarkPagedDelegationLayout(srcDB); err != nil {
+		srcDB.Close()
+		t.Fatal(err)
+	}
+	addr := common.Address{0x41, 0x55}
+	if err := rawdb.WriteStateAccountLatest(srcDB, addr, []byte("certified-latest-account")); err != nil {
+		srcDB.Close()
+		t.Fatal(err)
+	}
+	head := snapshotCmdSeedMuHashHead(t, srcDB, blocks[7], 15)
+	if err := srcDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build latest segments via offline read-only `gtron snapshot build-latest`.
+	buildCtx := makeSnapshotRestoreTestContext(t, []string{
+		"--datadir", srcDataDir,
+		"--snapshot.dir", srcSnapDir,
+	})
+	if err := snapshotBuildLatestCmd(buildCtx); err != nil {
+		t.Fatalf("snapshotBuildLatestCmd: %v", err)
+	}
+
+	// Populate ancient freezer with blocks [0..7] and export 4 chain-freezer segments:
+	// [0, 1] (genesis), [2, 3] (middle, skipped in full windowed mode with window=2),
+	// [4, 5] + [6, 7] (retained rolling window [4..7]).
+	srcFz, err := rawdbfreezer.NewFreezer(ancientDataDir(srcDataDir), "", false, freezerTableSize, chainfreezer.FreezerTableSet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srcFz.ModifyAncients(func(op rawdb.AncientWriteOp) error {
+		for n := uint64(0); n <= 7; n++ {
+			rawBlock, err := proto.Marshal(blocks[n].Proto())
+			if err != nil {
+				return err
+			}
+			rawTxInfos := snapshotCmdTxInfoRawForBlock(t, blocks[n])
+			root := common.Hash{byte(n + 1)}
+			if n == 7 {
+				root = head.Root
+			}
+			if err := op.AppendRaw(rawdb.AncientBlocksTable, n, rawBlock); err != nil {
+				return err
+			}
+			if err := op.AppendRaw(rawdb.AncientTxInfosTable, n, rawTxInfos); err != nil {
+				return err
+			}
+			if err := op.AppendRaw(rawdb.AncientStateRootsTable, n, root.Bytes()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		srcFz.Close()
+		t.Fatal(err)
+	}
+	if err := srcFz.Sync(); err != nil {
+		srcFz.Close()
+		t.Fatal(err)
+	}
+	agg := statesnapshots.NewAggregator(srcSnapDir)
+	for _, rng := range [][2]uint64{{0, 1}, {2, 3}, {4, 5}, {6, 7}} {
+		if _, err := agg.BuildChainFreezer(rawdb.NewFreezerReader(srcFz), rng[0], rng[1]); err != nil {
+			srcFz.Close()
+			t.Fatalf("BuildChainFreezer [%d,%d]: %v", rng[0], rng[1], err)
+		}
+	}
+	srcFz.Close()
+
+	// Publish signed catalog and serve over live snapshot HTTPServer.
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := statesnapshots.PublishSignedSnapshotCatalog(srcSnapDir, priv); err != nil {
+		t.Fatalf("PublishSignedSnapshotCatalog: %v", err)
+	}
+	server := statesnapshots.NewHTTPServer(statesnapshots.HTTPServerConfig{Addr: "127.0.0.1:0", Dir: srcSnapDir})
+	if err := server.Start(); err != nil {
+		t.Fatalf("HTTPServer.Start: %v", err)
+	}
+	defer server.Stop()
+
+	// 2. Bootstrap a brand-new full-mode node with window=2 (downloads latest + [0,1] + [4,5] + [6,7], skips [2,3]).
+	dstDataDir := t.TempDir()
+	dstSnapDir := filepath.Join(dstDataDir, "state-snapshots")
+	bootCtx := makeSnapshotRestoreTestContext(t, []string{
+		"--datadir", dstDataDir,
+		"--snapshot.dir", dstSnapDir,
+		"--snapshot.url", "http://" + server.ListenAddr(),
+		"--snapshot.trusted-key", hex.EncodeToString(pub),
+		"--snapshot.fetch.mode", "full",
+		"--snapshot.fetch.window", "2",
+	})
+	if err := snapshotBootstrapCmd(bootCtx); err != nil {
+		t.Fatalf("snapshotBootstrapCmd(full, window=2): %v", err)
+	}
+
+	// Verify middle segment [2,3] was skipped and NOT downloaded, and mutable
+	// manifest.json was reconciled (removed) for full mode so stateSnapshotManager
+	// never tries to open skipped cold segments on startup while signed catalog
+	// verification still succeeds.
+	if _, err := os.Stat(filepath.Join(dstSnapDir, statesnapshots.ChainFreezerSegmentPath(2, 3))); !os.IsNotExist(err) {
+		t.Fatalf("middle segment [2,3] should not have been fetched in windowed full mode, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dstSnapDir, statesnapshots.ManifestFile)); !os.IsNotExist(err) {
+		t.Fatalf("full-mode restore should reconcile (remove) mutable manifest.json, stat err=%v", err)
+	}
+	verifyCtx := makeSnapshotRestoreTestContext(t, []string{
+		"--datadir", dstDataDir,
+		"--snapshot.dir", dstSnapDir,
+		"--snapshot.trusted-key", hex.EncodeToString(pub),
+		"--snapshot.fetch.mode", "full",
+		"--snapshot.fetch.window", "2",
+	})
+	if err := snapshotVerifyCmd(verifyCtx); err != nil {
+		t.Fatalf("snapshotVerifyCmd after full-mode manifest reconciliation: %v", err)
+	}
+
+	// Verify the restored datadir opens cleanly through production DirectHistoryRuntime
+	// AND passes ensurePagedDelegationLayout without requiring genesis resync or db move-history!
+	cacheMiB, handles, tune, err := makePebbleConfig(bootCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restoredDB, _, err := openDirectHistoryRuntime(bootCtx, dstDataDir, chainDataDir(dstDataDir), cacheMiB, handles, tune)
+	if err != nil {
+		t.Fatalf("openDirectHistoryRuntime on bootstrapped node: %v", err)
+	}
+	defer restoredDB.Close()
+	if err := ensurePagedDelegationLayout(restoredDB); err != nil {
+		t.Fatalf("ensurePagedDelegationLayout rejected certified bootstrapped node: %v", err)
+	}
+	if mode, ok, err := rawdb.ReadHistoryPruneMode(restoredDB); err != nil || !ok || mode != "full" {
+		t.Fatalf("persisted prune mode = (%q, %v, %v), want full", mode, ok, err)
+	}
+	if row, ok, err := rawdb.ReadStageProgressRow(restoredDB, rawdb.StageChainBlockExpiry); err != nil || !ok || row.BlockNum != 4 || row.BlockHash != blocks[4].Hash() {
+		t.Fatalf("StageChainBlockExpiry = (%+v, %v, %v), want block 4", row, ok, err)
+	}
+	for _, phantomStage := range []rawdb.StageID{rawdb.StageSnapshotHistory, rawdb.StageSnapshotInstall, rawdb.StageSnapshotHotPrune} {
+		if got, ok, err := rawdb.ReadStageProgress(restoredDB, phantomStage); err != nil || ok {
+			t.Fatalf("full-mode restore persisted phantom stage %s = (%d, %v, %v), want absent", phantomStage, got, ok, err)
+		}
+	}
+
+	dstFz, err := rawdbfreezer.NewFreezer(ancientDataDir(dstDataDir), "", true, freezerTableSize, chainfreezer.FreezerTableSet())
+	if err != nil {
+		t.Fatalf("open bootstrapped freezer: %v", err)
+	}
+	defer dstFz.Close()
+	if dstFz.V2Tail() != 4 || dstFz.V2Coverage() != 4 {
+		t.Fatalf("bootstrapped ancient V2 tail=%d coverage=%d, want 4/4", dstFz.V2Tail(), dstFz.V2Coverage())
+	}
+
+	dstMgr, err := statesnapshots.OpenManager(dstSnapDir)
+	if err != nil {
+		t.Fatalf("OpenManager on bootstrapped full-mode node: %v", err)
+	}
+	fallbackAncient := rawdb.NewFallbackAncientReader(rawdb.NewFreezerReader(dstFz), dstMgr)
+	chainConfig := *params.MainnetChainConfig
+	chainConfig.HistoryEnabled = true
+	chainConfig.HistoryMode = params.HistoryModeFull
+	chainConfig.HistoryPruneWindow = 2
+	bc, err := corepkg.NewBlockChainWithAncient(restoredDB, corestate.NewDatabase(rawdb.WrapKeyValueStore(restoredDB)), &chainConfig, fallbackAncient)
+	if err != nil {
+		t.Fatalf("NewBlockChainWithAncient on bootstrapped node: %v", err)
+	}
+	defer bc.Close()
+	if cur := bc.CurrentBlock(); cur == nil || cur.Number() != 7 || cur.Hash() != blocks[7].Hash() {
+		t.Fatalf("bootstrapped CurrentBlock = %v, want block 7", cur)
+	}
+	if got := bc.LowestBlockNum(); got != 4 {
+		t.Fatalf("bootstrapped LowestBlockNum = %d, want 4", got)
+	}
+	if gen := bc.GetBlockByNumber(0); gen == nil || gen.Hash() != blocks[0].Hash() {
+		t.Fatalf("bootstrapped genesis #0 missing: %v", gen)
+	}
+	if b4 := bc.GetBlockByNumber(4); b4 == nil || b4.Hash() != blocks[4].Hash() {
+		t.Fatalf("bootstrapped window block #4 missing: %v", b4)
+	}
+	if b2 := bc.GetBlockByNumber(2); b2 != nil {
+		t.Fatalf("expired block #2 should not be readable, got %v", b2)
+	}
+	if _, _, err := rawdb.ReadBlockStrict(rawdb.NewChainDB(restoredDB, fallbackAncient), 2); os.IsNotExist(err) {
+		t.Fatalf("reading expired block #2 surfaced ENOENT from stale snapshot manifest: %v", err)
+	}
+	// S5: verify `gtron snapshot bootstrap` exposes --history.store so operators
+	// can configure the split history store path consistently with restore/daemon.
+	foundHistoryStore := false
+	for _, sub := range snapshotCommand().Subcommands {
+		if sub.Name != "bootstrap" {
+			continue
+		}
+		for _, fl := range sub.Flags {
+			for _, name := range fl.Names() {
+				if name == "history.store" {
+					foundHistoryStore = true
+				}
+			}
+		}
+	}
+	if !foundHistoryStore {
+		t.Fatal("snapshot bootstrap subcommand missing --history.store flag")
+	}
 }

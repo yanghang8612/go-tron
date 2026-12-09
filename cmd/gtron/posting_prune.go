@@ -135,6 +135,10 @@ func runtimePostingPruneModeChunk(call postingModePruneCall, gate *maintenance.H
 			out.BoundaryChanged = true
 			return out, nil
 		}
+		if errors.Is(err, core.ErrStateChangePostingPruneProofExpired) {
+			out.ProofExpired = true
+			return out, nil
+		}
 		if errors.Is(err, core.ErrStateChangeDirectoryPruneUnsupported) {
 			out.DirectoryUnsupported = true
 			return out, nil

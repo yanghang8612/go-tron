@@ -321,32 +321,41 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 // by profile (and optional rolling blockWindow). When profile is all/snap/archive,
 // this performs full manifest verification identical to VerifySignedSnapshotCatalog.
 func VerifySignedSnapshotCatalogProfile(dir string, expected ChainIdentity, trustedKeys []ed25519.PublicKey, profile FetchProfile, blockWindow uint64) (*SnapshotCatalog, *ManifestVerificationReport, error) {
+	catalog, _, report, err := VerifySignedSnapshotCatalogManifestProfile(dir, expected, trustedKeys, profile, blockWindow)
+	return catalog, report, err
+}
+
+// VerifySignedSnapshotCatalogManifestProfile verifies a local signed snapshot
+// catalog, its manifest signature/checksum, and the subset of active segments
+// selected by profile (and optional rolling blockWindow), returning a cloned
+// manifest scoped to the verified active segments for downstream restore.
+func VerifySignedSnapshotCatalogManifestProfile(dir string, expected ChainIdentity, trustedKeys []ed25519.PublicKey, profile FetchProfile, blockWindow uint64) (*SnapshotCatalog, *Manifest, *ManifestVerificationReport, error) {
 	norm, err := NormalizeFetchProfile(string(profile))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if norm == FetchProfileAll || norm == FetchProfileSnap || norm == FetchProfileArchive {
-		return VerifySignedSnapshotCatalog(dir, expected, trustedKeys)
+		return VerifySignedSnapshotCatalogManifest(dir, expected, trustedKeys)
 	}
 	catalogBytes, err := os.ReadFile(filepath.Join(dir, SnapshotCatalogFile))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	catalog, err := decodeAndVerifyFetchedCatalog(catalogBytes, expected, trustedKeys)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	manifestBytes, err := os.ReadFile(filepath.Join(dir, catalog.ManifestPath))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	manifest, err := decodeAndVerifyFetchedManifest(manifestBytes, catalog, expected)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	selectedRefs, _, err := SelectManifestSegmentsForProfile(manifest, norm, blockWindow)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	verifyOpts := VerifyManifestOptions{
 		ExpectedChain:     &expected,
@@ -356,11 +365,20 @@ func VerifySignedSnapshotCatalogProfile(dir string, expected ChainIdentity, trus
 	report := &ManifestVerificationReport{}
 	for _, ref := range selectedRefs {
 		if err := verifyManifestSegmentRef(dir, ref, verifyOpts); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		report.ActiveSegments++
 	}
-	return catalog, report, nil
+	scoped := cloneManifest(manifest)
+	scoped.Segments = append([]SegmentRef(nil), selectedRefs...)
+	sortSegments(scoped.Segments)
+	if norm == FetchProfileFull || norm == FetchProfileMinimal || norm == FetchProfileBlocks {
+		scoped.VisibleTxStart = 0
+		scoped.VisibleTxEnd = 0
+		scoped.Retired = nil
+		scoped.Progress = progressFromRefs(scoped.Segments, 0)
+	}
+	return catalog, scoped, report, nil
 }
 
 func decodeAndVerifyFetchedCatalog(data []byte, expected ChainIdentity, trustedKeys []ed25519.PublicKey) (*SnapshotCatalog, error) {

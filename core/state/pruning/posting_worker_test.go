@@ -838,3 +838,126 @@ func TestPostingPruneWorkerDirectoryUnsupportedCompletesSweepAndInvalidHintIgnor
 		t.Fatalf("directory unsupported did not complete sweep: completed=%d counts=%+v dir=%v", w.completed, w.counts, w.directoryPhase)
 	}
 }
+
+func TestPostingPruneWorkerProofExpiredRefreshesInPlaceWithoutDroppingSweep(t *testing.T) {
+	boundary := postingWorkerTestBoundary(100, 1) // ProofHead=200, ProofHash={1}
+	postingCalls := 0
+	dirCalls := 0
+	var seenTargets []PostingPruneBoundary
+	var seenAnchors []common.Hash
+
+	cfg := postingWorkerTestConfig(t, func() PostingPruneBoundary { return boundary },
+		func(_ context.Context, got PostingPruneBoundary, anchor common.Hash, cursor []byte, limits rawdb.StateChangePostingPruneLimits) (PostingPruneChunkOutcome, error) {
+			postingCalls++
+			seenTargets = append(seenTargets, got)
+			seenAnchors = append(seenAnchors, anchor)
+			if limits.LiveFilter == nil {
+				t.Error("liveFilter missing during posting phase")
+			}
+			switch postingCalls {
+			case 1:
+				return PostingPruneChunkOutcome{
+					Anchor: got.ProofHash,
+					Result: rawdb.StateChangePostingPruneChunkResult{NextCursor: []byte{1}, RowsScanned: 2, RowsDeleted: 1, BytesDeleted: 10},
+				}, nil
+			case 2, 3:
+				if !bytes.Equal(cursor, []byte{1}) {
+					t.Errorf("call %d cursor=%x, want 01", postingCalls, cursor)
+				}
+				return PostingPruneChunkOutcome{ProofExpired: true}, nil
+			case 4:
+				if !bytes.Equal(cursor, []byte{1}) {
+					t.Errorf("resumed call cursor=%x, want 01", cursor)
+				}
+				return PostingPruneChunkOutcome{
+					Anchor: got.ProofHash,
+					Result: rawdb.StateChangePostingPruneChunkResult{Complete: true, RowsScanned: 2, RowsDeleted: 1, BytesDeleted: 10},
+				}, nil
+			default:
+				t.Fatalf("unexpected posting call %d", postingCalls)
+				return PostingPruneChunkOutcome{}, nil
+			}
+		})
+	cfg.DirectoryChunk = func(_ context.Context, got PostingPruneBoundary, anchor common.Hash, cursor []byte, limits rawdb.StateChangePostingPruneLimits) (PostingPruneChunkOutcome, error) {
+		dirCalls++
+		seenTargets = append(seenTargets, got)
+		seenAnchors = append(seenAnchors, anchor)
+		if limits.LiveFilter == nil {
+			t.Error("liveFilter dropped across proof refresh into directory phase")
+		}
+		if dirCalls == 1 {
+			return PostingPruneChunkOutcome{ProofExpired: true}, nil
+		}
+		return PostingPruneChunkOutcome{
+			Anchor: got.ProofHash,
+			Result: rawdb.StateChangePostingPruneChunkResult{Complete: true, RowsScanned: 3, RowsDeleted: 2, BytesDeleted: 40},
+		}, nil
+	}
+	w := NewPostingPruneWorker(cfg)
+	t.Cleanup(func() { _ = w.Stop() })
+
+	// 1: First posting chunk establishes cursor=[1] and anchor={1}.
+	runPostingWorkerTestChunk(t, w)
+	// 2: ProofExpired before Pruner publishes a fresher ProofHead -> defers calmly.
+	runPostingWorkerTestChunk(t, w)
+	if w.counts["errors"] != 0 || w.counts["resets"] != 0 || w.counts["deferred/boundary"] != 1 || w.counts["proof_refreshes"] != 0 || !bytes.Equal(w.cursor, []byte{1}) {
+		t.Fatalf("unexpected state while waiting for fresher proof: counts=%+v cursor=%x", w.counts, w.cursor)
+	}
+	// 3: Pruner publishes fresher ProofHead=300; ProofExpired refreshes in place
+	//    keeping PrunedThrough=100, cursor=[1], and liveFilter intact.
+	boundary = PostingPruneBoundary{PrunedThrough: 150, ProofHead: 300, ProofHash: common.Hash{2}}
+	runPostingWorkerTestChunk(t, w)
+	if w.counts["errors"] != 0 || w.counts["resets"] != 0 || w.counts["proof_refreshes"] != 1 ||
+		w.target != (PostingPruneBoundary{PrunedThrough: 100, ProofHead: 300, ProofHash: common.Hash{2}}) ||
+		w.anchor != (common.Hash{2}) || !bytes.Equal(w.cursor, []byte{1}) || w.liveFilter == nil {
+		t.Fatalf("proof refresh failed to preserve sweep: target=%+v anchor=%x cursor=%x counts=%+v", w.target, w.anchor, w.cursor, w.counts)
+	}
+	// 4: Posting finishes and enters directory phase.
+	runPostingWorkerTestChunk(t, w)
+	if !w.directoryPhase || !w.liveFilterReady {
+		t.Fatalf("did not enter directory phase cleanly: dir=%v ready=%v", w.directoryPhase, w.liveFilterReady)
+	}
+	// 5: Directory phase also refreshes ProofHead=400 in place on ProofExpired.
+	boundary = PostingPruneBoundary{PrunedThrough: 180, ProofHead: 400, ProofHash: common.Hash{3}}
+	runPostingWorkerTestChunk(t, w)
+	if !w.directoryPhase || w.counts["proof_refreshes"] != 2 || w.target.ProofHead != 400 || w.anchor != (common.Hash{3}) {
+		t.Fatalf("directory phase proof refresh failed: dir=%v target=%+v anchor=%x counts=%+v", w.directoryPhase, w.target, w.anchor, w.counts)
+	}
+	// 6: Directory finishes sweep cleanly with zero errors and zero resets.
+	runPostingWorkerTestChunk(t, w)
+	if w.completed != 100 || w.counts["sweeps"] != 1 || w.counts["directory/sweeps"] != 1 || w.counts["errors"] != 0 || w.counts["resets"] != 0 {
+		t.Fatalf("sweep did not finish cleanly after proof refreshes: completed=%d counts=%+v", w.completed, w.counts)
+	}
+	if seenTargets[3].ProofHead != 300 || seenAnchors[3] != (common.Hash{2}) || seenTargets[5].ProofHead != 400 || seenAnchors[5] != (common.Hash{3}) {
+		t.Fatalf("unexpected refreshed targets/anchors: targets=%+v anchors=%x", seenTargets, seenAnchors)
+	}
+
+	// Regression fail-closed check: ProofExpired with a regressed boundary resets the sweep.
+	boundary = PostingPruneBoundary{PrunedThrough: 200, ProofHead: 500, ProofHash: common.Hash{4}}
+	postingCalls = 0
+	cfg2 := postingWorkerTestConfig(t, func() PostingPruneBoundary { return boundary },
+		func(_ context.Context, got PostingPruneBoundary, _ common.Hash, _ []byte, _ rawdb.StateChangePostingPruneLimits) (PostingPruneChunkOutcome, error) {
+			postingCalls++
+			if postingCalls == 1 {
+				return PostingPruneChunkOutcome{
+					Anchor: got.ProofHash,
+					Result: rawdb.StateChangePostingPruneChunkResult{NextCursor: []byte{2}, RowsScanned: 1},
+				}, nil
+			}
+			// Simulate concurrent permission regression arriving by the time ProofExpired is checked.
+			boundary = PostingPruneBoundary{PrunedThrough: 150, ProofHead: 550, ProofHash: common.Hash{5}}
+			return PostingPruneChunkOutcome{ProofExpired: true}, nil
+		})
+	w2 := NewPostingPruneWorker(cfg2)
+	t.Cleanup(func() { _ = w2.Stop() })
+	runPostingWorkerTestChunk(t, w2)
+	runPostingWorkerTestChunk(t, w2)
+	if w2.target != (PostingPruneBoundary{}) || w2.completed != 0 || w2.counts["resets"] != 1 || w2.counts["proof_refreshes"] != 0 || w2.rejected != boundary {
+		t.Fatalf("regressed ProofExpired did not fail closed: target=%+v rejected=%+v completed=%d counts=%+v", w2.target, w2.rejected, w2.completed, w2.counts)
+	}
+	// 3rd tick with the same regressed boundary must stay rejected/deferred rather than spinning.
+	runPostingWorkerTestChunk(t, w2)
+	if postingCalls != 2 || w2.counts["deferred/boundary"] == 0 {
+		t.Fatalf("regressed boundary spun on 3rd tick: postingCalls=%d counts=%+v", postingCalls, w2.counts)
+	}
+}

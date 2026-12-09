@@ -186,6 +186,11 @@ func (s *unpublishedRestore) publish(manifest *Manifest, finalMetadata func(ethd
 			return nil, err
 		}
 	}
+	if manifest.PagedDelegationCertified {
+		if err := rawdb.MarkPagedDelegationLayout(b); err != nil {
+			return nil, err
+		}
+	}
 	if err := rawdb.DeleteStateCommitmentRestoreMarker(b); err != nil {
 		return nil, err
 	}

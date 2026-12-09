@@ -62,7 +62,11 @@ func (a *Aggregator) Build(db AggregatorDB, opts AggregatorBuildOptions) (*Aggre
 	if err != nil {
 		return nil, err
 	}
-	manifest, err := a.Integrate(opts.FromTxNum, opts.ToTxNum, refs)
+	pagedCertified := false
+	if certified, certErr := rawdb.ReadPagedDelegationLayout(db); certErr == nil {
+		pagedCertified = certified
+	}
+	manifest, err := a.integrateWithOptions(opts.FromTxNum, opts.ToTxNum, refs, &pagedCertified)
 	if err != nil {
 		return nil, err
 	}
@@ -199,7 +203,11 @@ func (a *Aggregator) BuildLatestContext(ctx context.Context, db AggregatorDB, op
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	manifest, err := a.Integrate(opts.FromTxNum, opts.ToTxNum, refs)
+	pagedCertified, err := rawdb.ReadPagedDelegationLayout(db)
+	if err != nil {
+		return nil, err
+	}
+	manifest, err := a.integrateWithOptions(opts.FromTxNum, opts.ToTxNum, refs, &pagedCertified)
 	if err != nil {
 		return nil, err
 	}
@@ -664,6 +672,10 @@ func eventLogBuildStageProgressUpTo(db any, manifest *Manifest, maxBlock uint64)
 }
 
 func (a *Aggregator) Integrate(visibleStart, visibleEnd uint64, refs []SegmentRef) (*Manifest, error) {
+	return a.integrateWithOptions(visibleStart, visibleEnd, refs, nil)
+}
+
+func (a *Aggregator) integrateWithOptions(visibleStart, visibleEnd uint64, refs []SegmentRef, pagedDelegationCertified *bool) (*Manifest, error) {
 	if a == nil || a.dir == "" {
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
 	}
@@ -673,7 +685,7 @@ func (a *Aggregator) Integrate(visibleStart, visibleEnd uint64, refs []SegmentRe
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	return a.integrateWithManifest(visibleStart, visibleEnd, refs, old)
+	return a.integrateWithManifestMode(visibleStart, visibleEnd, refs, old, pagedDelegationCertified)
 }
 
 // integrateWithManifest publishes refs on top of an already authenticated
@@ -682,10 +694,10 @@ func (a *Aggregator) Integrate(visibleStart, visibleEnd uint64, refs []SegmentRe
 // generic callers should continue to use Integrate so they observe the latest
 // on-disk generation themselves.
 func (a *Aggregator) integrateWithManifest(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest) (*Manifest, error) {
-	return a.integrateWithManifestMode(visibleStart, visibleEnd, refs, old)
+	return a.integrateWithManifestMode(visibleStart, visibleEnd, refs, old, nil)
 }
 
-func (a *Aggregator) integrateWithManifestMode(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest) (*Manifest, error) {
+func (a *Aggregator) integrateWithManifestMode(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest, pagedDelegationCertified *bool) (*Manifest, error) {
 	if a == nil || a.dir == "" {
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
 	}
@@ -771,14 +783,22 @@ func (a *Aggregator) integrateWithManifestMode(visibleStart, visibleEnd uint64, 
 		manifest.LatestStateTxNum = old.LatestStateTxNum
 		manifest.SourceRows = old.SourceRows
 	}
+	newLatestCut := false
 	for _, ref := range refs {
 		if ref.Dataset == SegmentDatasetCommitmentHead && ref.Kind == SegmentLatest {
 			manifest.LatestStateTxNum = ref.ToTxNum
 			manifest.SourceRows = latestSourceRowCounts(refs, ref.ToTxNum)
+			newLatestCut = true
 		}
 	}
 	if old != nil {
 		manifest.HistoryStagingResetEpoch = old.HistoryStagingResetEpoch
+		if !newLatestCut {
+			manifest.PagedDelegationCertified = old.PagedDelegationCertified
+		}
+	}
+	if pagedDelegationCertified != nil {
+		manifest.PagedDelegationCertified = *pagedDelegationCertified
 	}
 	manifest.Chain = chain
 	manifest.Progress = mergeProgress(progress, progressFromRefs(refs, visibleEnd))
@@ -823,10 +843,12 @@ func WriteSnapshotInstallProgress(db ethdb.KeyValueWriter, manifest *Manifest) (
 
 func snapshotInstallProgressRows(db ethdb.KeyValueWriter, progress *Progress, manifest *Manifest) ([]rawdb.StageProgress, error) {
 	rows := manifestProgressStageRows(progress)
-	rows = append(rows, rawdb.StageProgress{
-		Stage:    rawdb.StageSnapshotInstall,
-		BlockNum: manifest.VisibleTxEnd,
-	})
+	if manifest.VisibleTxEnd > 0 {
+		rows = append(rows, rawdb.StageProgress{
+			Stage:    rawdb.StageSnapshotInstall,
+			BlockNum: manifest.VisibleTxEnd,
+		})
+	}
 	// Event files can legitimately lead the state cut. Installing them must
 	// not publish an execution/event stage beyond the authenticated restored
 	// HEAD, nor require canonical rows that have not been replayed yet.

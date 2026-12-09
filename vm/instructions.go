@@ -907,6 +907,18 @@ func makeLog(topicCount int) executionFunc {
 			Data:          data,
 			compactTopics: topics,
 		})
+		if tracer := interpreter.tvmConfig.Tracer; tracer != nil {
+			if lt, ok := tracer.(LogTracer); ok {
+				var topicHashes []tcommon.Hash
+				if topicCount > 0 {
+					topicHashes = make([]tcommon.Hash, topicCount)
+					for i := 0; i < topicCount; i++ {
+						copy(topicHashes[i][:], topics[i*32:(i+1)*32])
+					}
+				}
+				lt.CaptureLog(contract.Address, topicHashes, data)
+			}
+		}
 
 		return nil, nil
 	}

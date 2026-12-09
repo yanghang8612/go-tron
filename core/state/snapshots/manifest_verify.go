@@ -70,6 +70,11 @@ type RestoreVerifiedSnapshotOptions struct {
 	FinalMetadata func(ethdb.KeyValueWriter, rawdb.StateCommitmentHead) error
 	Boundary      VerifyRestoredSnapshotBoundaryOptions
 	ETL           RestoreETLOptions
+	// Profile and WindowBlocks enable OtterSync-style selective restore (for
+	// example full/minimal/blocks), skipping pruned historical state-domain
+	// segments while keeping full signed-manifest and MuHash HEAD verification.
+	Profile      FetchProfile
+	WindowBlocks uint64
 }
 
 // VerifyManifestFiles loads the production manifest in dir and verifies every
@@ -270,9 +275,29 @@ func restoreSnapshotFromVerifiedManifestWithOptions(db ethdb.KeyValueWriter, dir
 	if err := VerifyRestoredSnapshotBoundaryWithOptions(reader, mgr, manifest, opts.Boundary); err != nil {
 		return nil, err
 	}
-	restoredHistory, err := mgr.RestoreStateDomainHistoryWithOptions(db, manifest.VisibleTxStart, manifest.VisibleTxEnd, opts.ETL)
-	if err != nil {
-		return nil, err
+	restoredHistory := &RestoreStateDomainHistoryResult{}
+	skipHistory := opts.Profile == FetchProfileFull || opts.Profile == FetchProfileMinimal || opts.Profile == FetchProfileBlocks
+	if !skipHistory {
+		restoredHistory, err = mgr.RestoreStateDomainHistoryWithOptions(db, manifest.VisibleTxStart, manifest.VisibleTxEnd, opts.ETL)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		head, ok, headErr := rawdb.ReadStateCommitmentHead(reader)
+		if headErr != nil {
+			return nil, headErr
+		}
+		if ok && head.TxNum > 0 {
+			if err := staged.WriteSnapshotTxRange(rawdb.StateTxRange{
+				BlockNum:   head.BlockNum,
+				BlockHash:  head.BlockHash,
+				BeginTxNum: head.TxNum,
+				EndTxNum:   head.TxNum,
+			}); err != nil {
+				return nil, err
+			}
+			restoredHistory.TxRangesRestored = 1
+		}
 	}
 	if opts.BeforePublish != nil {
 		if err := opts.BeforePublish(staged, manifest); err != nil {

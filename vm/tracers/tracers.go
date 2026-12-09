@@ -8,6 +8,7 @@ package tracers
 import (
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/tronprotocol/go-tron/vm"
 )
@@ -19,15 +20,25 @@ type Tracer interface {
 	GetResult() (interface{}, error)
 }
 
+// OverrideAccount mirrors go-ethereum/Erigon's ethapi.OverrideAccount for
+// debug_traceCall stateOverrides.
+type OverrideAccount struct {
+	Balance   *string           `json:"balance,omitempty"`
+	Code      *string           `json:"code,omitempty"`
+	State     map[string]string `json:"state,omitempty"`
+	StateDiff map[string]string `json:"stateDiff,omitempty"`
+}
+
 // TraceConfig is the geth debug_trace* configuration object: the named-tracer
 // selector and its config, plus the struct-log toggles (consumed when no named
 // tracer is selected). Matches go-ethereum's TraceConfig JSON shape so existing
 // debug tooling interoperates.
 type TraceConfig struct {
-	Tracer       *string         `json:"tracer,omitempty"`
-	TracerConfig json.RawMessage `json:"tracerConfig,omitempty"`
-	Timeout      *string         `json:"timeout,omitempty"`
-	Reexec       *uint64         `json:"reexec,omitempty"`
+	Tracer         *string                    `json:"tracer,omitempty"`
+	TracerConfig   json.RawMessage            `json:"tracerConfig,omitempty"`
+	Timeout        *string                    `json:"timeout,omitempty"`
+	Reexec         *uint64                    `json:"reexec,omitempty"`
+	StateOverrides map[string]OverrideAccount `json:"stateOverrides,omitempty"`
 
 	// Struct-logger toggles (used only by the default tracer).
 	DisableStack     bool `json:"disableStack"`
@@ -35,6 +46,23 @@ type TraceConfig struct {
 	DisableStorage   bool `json:"disableStorage"`
 	EnableReturnData bool `json:"enableReturnData"`
 	Limit            int  `json:"limit"`
+}
+
+// ParseTimeout parses cfg.Timeout (a Go duration string such as "5s" or
+// "250ms"). A nil or empty Timeout returns (0, nil). Non-positive or malformed
+// durations return an error.
+func ParseTimeout(cfg *TraceConfig) (time.Duration, error) {
+	if cfg == nil || cfg.Timeout == nil || *cfg.Timeout == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(*cfg.Timeout)
+	if err != nil {
+		return 0, fmt.Errorf("invalid trace timeout %q: %w", *cfg.Timeout, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("invalid trace timeout %q: must be positive", *cfg.Timeout)
+	}
+	return d, nil
 }
 
 // New builds the tracer named by cfg.Tracer: the default struct logger when the
@@ -59,6 +87,8 @@ func New(cfg *TraceConfig) (Tracer, error) {
 		return newCallTracerWithConfig(cfg.TracerConfig)
 	case "4byteTracer":
 		return newFourByteTracer(), nil
+	case "prestateTracer":
+		return newPrestateTracerWithConfig(cfg.TracerConfig)
 	default:
 		return nil, fmt.Errorf("unknown tracer %q", *cfg.Tracer)
 	}

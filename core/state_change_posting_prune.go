@@ -19,6 +19,12 @@ var (
 	// ErrStateChangePostingPruneBoundaryChanged invalidates the current traversal
 	// and its hot-prune permission. A fresh permission is required before retrying.
 	ErrStateChangePostingPruneBoundaryChanged = errors.New("state-change posting prune boundary changed")
+	// ErrStateChangePostingPruneProofExpired reports that rolling block expiry
+	// has retired proofHead (proofHead < LowestBlockNum) while the lowest
+	// retained canonical block remains intact. Callers holding a fresher
+	// canonical proof for >= prunedThrough may refresh proofHead/proofHash in
+	// place without discarding their in-progress sweep.
+	ErrStateChangePostingPruneProofExpired = errors.New("state-change posting prune proof expired")
 	// ErrStateChangeDirectoryPruneUnsupported reports that the active database
 	// does not support pinned blockbuffer + durable prefix snapshots required
 	// for safe online orphan directory deletion.
@@ -97,7 +103,7 @@ func (bc *BlockChain) pruneStateChangePostingChunk(ctx context.Context, prunedTh
 // and ancient/OS page cache faults happen without holding chainmu. Authoritative
 // verification still runs under chainmu.
 func (bc *BlockChain) warmPostingPruneProofCache(prunedThrough, proofHead uint64) {
-	var heights [4]uint64
+	var heights [5]uint64
 	used := 0
 	addHeight := func(h uint64) {
 		for i := 0; i < used; i++ {
@@ -105,11 +111,25 @@ func (bc *BlockChain) warmPostingPruneProofCache(prunedThrough, proofHead uint64
 				return
 			}
 		}
+		if used >= len(heights) {
+			return
+		}
 		heights[used] = h
 		used++
 	}
-	addHeight(proofHead)
-	addHeight(prunedThrough)
+	lowest := bc.LowestBlockNum()
+	if lowest > 0 {
+		addHeight(lowest)
+		if proofHead >= lowest {
+			addHeight(proofHead)
+		}
+		if prunedThrough >= lowest {
+			addHeight(prunedThrough)
+		}
+	} else {
+		addHeight(proofHead)
+		addHeight(prunedThrough)
+	}
 	for _, stage := range [...]rawdb.StageID{rawdb.StageFinish, rawdb.StageStateHistoryIndex} {
 		if row, ok, err := rawdb.ReadStageProgressRow(bc.db, stage); err == nil && ok {
 			addHeight(row.BlockNum)
@@ -205,10 +225,10 @@ func (bc *BlockChain) pruneStateChangePostingChunkMode(ctx context.Context, prun
 		}
 	}()
 
-	// At most four canonical heights are read: proof, Finish, index and H.
+	// At most five canonical heights are read: lowest, proof, Finish, index, and H.
 	// Reuse coincident heights without allocating a map.
-	var heights [4]uint64
-	var hashes [4]common.Hash
+	var heights [5]uint64
+	var hashes [5]common.Hash
 	used := 0
 	lookup := func(height uint64) (common.Hash, bool, error) {
 		for i := 0; i < used; i++ {
@@ -222,6 +242,17 @@ func (bc *BlockChain) pruneStateChangePostingChunkMode(ctx context.Context, prun
 			used++
 		}
 		return hash, ok, err
+	}
+	lowest := bc.LowestBlockNum()
+	if lowest > 0 && proofHead < lowest {
+		lowestHash, ok, err := lookup(lowest)
+		if err != nil {
+			return result, anchor, timing, fmt.Errorf("state-change posting prune: read lowest canonical block %d: %w", lowest, err)
+		}
+		if !ok || lowestHash == (common.Hash{}) {
+			return result, anchor, timing, fmt.Errorf("state-change posting prune: missing lowest canonical block %d", lowest)
+		}
+		return result, anchor, timing, ErrStateChangePostingPruneProofExpired
 	}
 	canonicalProof, ok, err := lookup(proofHead)
 	if err != nil {
@@ -246,16 +277,22 @@ func (bc *BlockChain) pruneStateChangePostingChunkMode(ctx context.Context, prun
 		}
 	}
 	var canonicalAnchor common.Hash
-	if lowest := bc.LowestBlockNum(); lowest > 0 && prunedThrough < lowest {
-		if proofHead < lowest {
-			return result, anchor, timing, fmt.Errorf("state-change posting prune: proof head %d behind lowest available block %d", proofHead, lowest)
+	if lowest > 0 {
+		// Under rolling block expiry, anchor on the verified canonical proofHead
+		// hash so advancing LowestBlockNum past prunedThrough mid-sweep does not
+		// spuriously invalidate the traversal anchor.
+		checkHeight := prunedThrough
+		checkLabel := "boundary"
+		if prunedThrough < lowest {
+			checkHeight = lowest
+			checkLabel = "lowest canonical block"
 		}
-		lowestHash, ok, err := lookup(lowest)
+		checkHash, ok, err := lookup(checkHeight)
 		if err != nil {
-			return result, anchor, timing, fmt.Errorf("state-change posting prune: read lowest canonical block %d: %w", lowest, err)
+			return result, anchor, timing, fmt.Errorf("state-change posting prune: read %s %d: %w", checkLabel, checkHeight, err)
 		}
-		if !ok || lowestHash == (common.Hash{}) {
-			return result, anchor, timing, fmt.Errorf("state-change posting prune: missing lowest canonical block %d", lowest)
+		if !ok || checkHash == (common.Hash{}) {
+			return result, anchor, timing, fmt.Errorf("state-change posting prune: missing %s %d", checkLabel, checkHeight)
 		}
 		canonicalAnchor = canonicalProof
 	} else {

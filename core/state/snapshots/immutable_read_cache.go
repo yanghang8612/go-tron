@@ -43,6 +43,15 @@ const (
 	// cached uncompressed and compressed .kv accessor readers.
 	DefaultImmutableAccessorCacheBytes = 128 << 20
 
+	// DefaultImmutableSegmentCacheReaders bounds simultaneously open read-only
+	// .seg history segment descriptors retained across cold-history queries.
+	DefaultImmutableSegmentCacheReaders = 256
+
+	// DefaultImmutableSegmentCacheBytes bounds estimated RAM retained across
+	// cached .seg history segment readers and their bounded decompressed-block
+	// caches.
+	DefaultImmutableSegmentCacheBytes = 64 << 20
+
 	immutableAccountRoutingMaxOpenFiles      = 64
 	immutableStorageRoutingMaxOpenFiles      = 512
 	immutableAccountRoutingDirPageMin        = 64
@@ -52,6 +61,9 @@ const (
 	immutableSystemRoutingFullDecodeMaxBytes = 4 << 20
 	immutableAccessorUncompressedChargeBytes = 64 << 10
 	immutableAccessorCompressedChargeBytes   = 1 << 20
+	immutableSegmentCacheBlocks              = 4
+	immutableSegmentUncompressedChargeBytes  = 64 << 10
+	immutableSegmentCompressedChargeBytes    = 1 << 20
 )
 
 var (
@@ -71,6 +83,10 @@ var (
 	immutableCacheAccessorMisses  = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/accessor/misses", nil)
 	immutableCacheAccessorOpenFDs = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/accessor/open_fds", nil)
 	immutableCacheAccessorBytes   = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/accessor/bytes", nil)
+	immutableCacheSegmentHits     = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/segment/hits", nil)
+	immutableCacheSegmentMisses   = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/segment/misses", nil)
+	immutableCacheSegmentOpenFDs  = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/segment/open_fds", nil)
+	immutableCacheSegmentBytes    = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/segment/bytes", nil)
 	immutableCacheBudgetBytes     = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/budget_bytes", nil)
 	immutableCacheEvictions       = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/evictions", nil)
 )
@@ -85,6 +101,8 @@ type ImmutableReadCacheConfig struct {
 	StorageRoutingPageBytes int
 	AccessorMaxReaders      int
 	AccessorMaxBytes        int
+	SegmentMaxReaders       int
+	SegmentMaxBytes         int
 }
 
 // DefaultImmutableReadCacheConfig returns bounded production defaults suitable
@@ -97,6 +115,8 @@ func DefaultImmutableReadCacheConfig() ImmutableReadCacheConfig {
 		StorageRoutingPageBytes: DefaultImmutableStorageRoutingPageBytes,
 		AccessorMaxReaders:      DefaultImmutableAccessorCacheReaders,
 		AccessorMaxBytes:        DefaultImmutableAccessorCacheBytes,
+		SegmentMaxReaders:       DefaultImmutableSegmentCacheReaders,
+		SegmentMaxBytes:         DefaultImmutableSegmentCacheBytes,
 	}
 }
 
@@ -111,6 +131,7 @@ func (cfg ImmutableReadCacheConfig) TotalBudgetBytes() int {
 		norm.AccountRoutingPageBytes,
 		norm.StorageRoutingPageBytes,
 		norm.AccessorMaxBytes,
+		norm.SegmentMaxBytes,
 	} {
 		if b > 0 {
 			total += b
@@ -121,10 +142,10 @@ func (cfg ImmutableReadCacheConfig) TotalBudgetBytes() int {
 
 // ImmutableReadCacheConfigForHeapLimit coordinates the immutable cold-history
 // read cache budget with the process Go heap limit (GOMEMLIMIT). It reserves
-// at most 10% of heapLimitBytes, clamped to [64 MiB, default 400 MiB], so
+// at most 10% of heapLimitBytes, clamped to [64 MiB, default 464 MiB], so
 // memory-constrained full/minimal nodes stay comfortably inside GOMEMLIMIT
-// while high-memory nodes (>= 4 GiB, e.g. GOMEMLIMIT=8GiB) keep the full
-// 400 MiB production defaults unchanged.
+// while high-memory nodes (>= 4.64 GiB, e.g. GOMEMLIMIT=8GiB) keep the full
+// 464 MiB production defaults unchanged.
 func ImmutableReadCacheConfigForHeapLimit(heapLimitBytes int64) ImmutableReadCacheConfig {
 	def := DefaultImmutableReadCacheConfig()
 	if heapLimitBytes <= 0 || heapLimitBytes == math.MaxInt64 {
@@ -147,12 +168,14 @@ func ImmutableReadCacheConfigForHeapLimit(heapLimitBytes int64) ImmutableReadCac
 		return scaled
 	}
 	return ImmutableReadCacheConfig{
-		MetadataRoutingMaxBytes: scale(def.MetadataRoutingMaxBytes, 16<<20),
-		SystemRoutingMaxBytes:   scale(def.SystemRoutingMaxBytes, 12<<20),
+		MetadataRoutingMaxBytes: scale(def.MetadataRoutingMaxBytes, 12<<20),
+		SystemRoutingMaxBytes:   scale(def.SystemRoutingMaxBytes, 10<<20),
 		AccountRoutingPageBytes: scale(def.AccountRoutingPageBytes, 4<<20),
-		StorageRoutingPageBytes: scale(def.StorageRoutingPageBytes, 8<<20),
+		StorageRoutingPageBytes: scale(def.StorageRoutingPageBytes, 6<<20),
 		AccessorMaxReaders:      scale(def.AccessorMaxReaders, 256),
-		AccessorMaxBytes:        scale(def.AccessorMaxBytes, 24<<20),
+		AccessorMaxBytes:        scale(def.AccessorMaxBytes, 20<<20),
+		SegmentMaxReaders:       scale(def.SegmentMaxReaders, 32),
+		SegmentMaxBytes:         scale(def.SegmentMaxBytes, 12<<20),
 	}
 }
 
@@ -180,6 +203,12 @@ func normalizeImmutableReadCacheConfig(cfg ImmutableReadCacheConfig) ImmutableRe
 	}
 	if cfg.AccessorMaxBytes == 0 {
 		cfg.AccessorMaxBytes = DefaultImmutableAccessorCacheBytes
+	}
+	if cfg.SegmentMaxReaders == 0 {
+		cfg.SegmentMaxReaders = DefaultImmutableSegmentCacheReaders
+	}
+	if cfg.SegmentMaxBytes == 0 {
+		cfg.SegmentMaxBytes = DefaultImmutableSegmentCacheBytes
 	}
 	return cfg
 }
@@ -209,6 +238,10 @@ type ImmutableReadCacheStats struct {
 	AccessorMisses    uint64
 	AccessorOpenFDs   int
 	AccessorBytes     int
+	SegmentHits       uint64
+	SegmentMisses     uint64
+	SegmentOpenFDs    int
+	SegmentBytes      int
 	Evictions         uint64
 }
 
@@ -304,6 +337,11 @@ type ImmutableReadCache struct {
 	kvBytes   int
 	kvByPath  map[string]map[immutableAccessorKey]struct{}
 
+	segEntries map[immutableAccessorKey]*list.Element
+	segLRU     *list.List
+	segBytes   int
+	segByPath  map[string]map[immutableAccessorKey]struct{}
+
 	statsMetaHits       atomic.Uint64
 	statsMetaMisses     atomic.Uint64
 	statsSysHits        atomic.Uint64
@@ -318,6 +356,8 @@ type ImmutableReadCache struct {
 	statsStorPageMisses atomic.Uint64
 	statsKVHits         atomic.Uint64
 	statsKVMisses       atomic.Uint64
+	statsSegHits        atomic.Uint64
+	statsSegMisses      atomic.Uint64
 	statsEvictions      atomic.Uint64
 }
 
@@ -418,6 +458,9 @@ func newImmutableReadCache(dir string, cfg ImmutableReadCacheConfig) *ImmutableR
 		kvEntries:     make(map[immutableAccessorKey]*list.Element),
 		kvLRU:         list.New(),
 		kvByPath:      make(map[string]map[immutableAccessorKey]struct{}),
+		segEntries:    make(map[immutableAccessorKey]*list.Element),
+		segLRU:        list.New(),
+		segByPath:     make(map[string]map[immutableAccessorKey]struct{}),
 	}
 	registerImmutableReadCache(dir, c)
 	immutableCacheBudgetBytes.Update(int64(norm.TotalBudgetBytes()))
@@ -454,6 +497,10 @@ func (c *ImmutableReadCache) Stats() ImmutableReadCacheStats {
 		AccessorMisses:    c.statsKVMisses.Load(),
 		AccessorOpenFDs:   len(c.kvEntries),
 		AccessorBytes:     c.kvBytes,
+		SegmentHits:       c.statsSegHits.Load(),
+		SegmentMisses:     c.statsSegMisses.Load(),
+		SegmentOpenFDs:    len(c.segEntries),
+		SegmentBytes:      c.segBytes,
 		Evictions:         c.statsEvictions.Load(),
 	}
 }
@@ -523,6 +570,17 @@ func (c *ImmutableReadCache) Close() error {
 	c.kvBytes = 0
 	clear(c.kvByPath)
 
+	for k, elem := range c.segEntries {
+		entry := elem.Value.(*cachedAccessorReader)
+		delete(c.segEntries, k)
+		if fn := c.retireAccessorLocked(entry); fn != nil {
+			closers = append(closers, fn)
+		}
+	}
+	c.segLRU.Init()
+	c.segBytes = 0
+	clear(c.segByPath)
+
 	c.updateGaugesLocked()
 	c.mu.Unlock()
 
@@ -589,6 +647,16 @@ func (c *ImmutableReadCache) EvictPath(relPath string) {
 		}
 		delete(c.kvByPath, relPath)
 	}
+	if keys := c.segByPath[relPath]; len(keys) > 0 {
+		for k := range keys {
+			if elem, ok := c.segEntries[k]; ok {
+				if fn := c.removeSegElemLocked(elem); fn != nil {
+					closers = append(closers, fn)
+				}
+			}
+		}
+		delete(c.segByPath, relPath)
+	}
 	c.updateGaugesLocked()
 	c.mu.Unlock()
 	for _, fn := range closers {
@@ -608,6 +676,7 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 		activeAcc  map[immutableAccountRoutingKey]struct{}
 		activeStor map[immutableAccountRoutingKey]struct{}
 		activeKV   map[immutableAccessorKey]struct{}
+		activeSeg  map[immutableAccessorKey]struct{}
 	)
 	if manifest != nil {
 		c.mu.Lock()
@@ -616,8 +685,9 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 		hasAcc := len(c.accEntries) > 0
 		hasStor := len(c.storEntries) > 0
 		hasKV := len(c.kvEntries) > 0
+		hasSeg := len(c.segEntries) > 0
 		c.mu.Unlock()
-		if !hasMeta && !hasSys && !hasAcc && !hasStor && !hasKV {
+		if !hasMeta && !hasSys && !hasAcc && !hasStor && !hasKV && !hasSeg {
 			return
 		}
 		if hasMeta {
@@ -634,6 +704,9 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 		}
 		if hasKV {
 			activeKV = make(map[immutableAccessorKey]struct{})
+		}
+		if hasSeg {
+			activeSeg = make(map[immutableAccessorKey]struct{})
 		}
 		for _, ref := range manifest.Segments {
 			switch ref.Kind {
@@ -656,6 +729,10 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 			case SegmentAccessor:
 				if hasKV && ref.normalizedDataset() == SegmentDatasetStateDomainChange {
 					activeKV[makeImmutableAccessorKey(ref)] = struct{}{}
+				}
+			case SegmentHistory:
+				if hasSeg && ref.normalizedDataset() == SegmentDatasetStateDomainChange {
+					activeSeg[makeImmutableAccessorKey(ref)] = struct{}{}
 				}
 			}
 		}
@@ -694,6 +771,13 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 			}
 		}
 	}
+	for k, elem := range c.segEntries {
+		if _, ok := activeSeg[k]; !ok {
+			if fn := c.removeSegElemLocked(elem); fn != nil {
+				closers = append(closers, fn)
+			}
+		}
+	}
 	c.updateGaugesLocked()
 	c.mu.Unlock()
 
@@ -709,6 +793,8 @@ func (c *ImmutableReadCache) updateGaugesLocked() {
 	immutableCacheStorageOpenFDs.Update(int64(len(c.storEntries)))
 	immutableCacheAccessorOpenFDs.Update(int64(len(c.kvEntries)))
 	immutableCacheAccessorBytes.Update(int64(c.kvBytes))
+	immutableCacheSegmentOpenFDs.Update(int64(len(c.segEntries)))
+	immutableCacheSegmentBytes.Update(int64(c.segBytes))
 }
 
 func (c *ImmutableReadCache) recordEvictionLocked() {
@@ -1747,7 +1833,139 @@ func detachHistorySegmentReaderContext(r historySegmentReader) {
 		if pages, ok := v.f.(*historyAccessorPages); ok {
 			pages.detachContext()
 		}
+	case *historyReferenceReader:
+		v.detachContext()
 	}
+}
+
+func segmentReaderCharge(r historySegmentReader) int {
+	switch r.(type) {
+	case *compressedBlockReader, *historyReferenceReader:
+		return immutableSegmentCompressedChargeBytes
+	default:
+		return immutableSegmentUncompressedChargeBytes
+	}
+}
+
+// acquireHistorySegmentReader returns a request-scoped *stateDomainChangeHistoryReader
+// backed by a ref-counted, FD- and byte-bounded shared .seg reader so repeated
+// cold-history lookups avoid openat/close syscalls and reuse decoded Zstd blocks.
+func (c *ImmutableReadCache) acquireHistorySegmentReader(ctx context.Context, dir string, ref SegmentRef) (historySegmentReader, uint64, stateDomainChangeBinaryHeader, error) {
+	if err := contextError(ctx); err != nil {
+		return nil, 0, stateDomainChangeBinaryHeader{}, err
+	}
+	if c == nil || c.cfg.SegmentMaxReaders <= 0 || c.cfg.SegmentMaxBytes <= 0 {
+		return openHistorySegmentForReadContext(ctx, dir, ref, cbCacheBlocks, false)
+	}
+	wrap := func(entry *cachedAccessorReader) *stateDomainChangeHistoryReader {
+		borrowed := &borrowedHistorySegmentReader{ctx: ctx, cache: c, entry: entry}
+		return &stateDomainChangeHistoryReader{
+			historySegmentReader: borrowed,
+			ctx:                  ctx,
+			header:               entry.header,
+			logicalSize:          entry.logicalSize,
+			ref:                  ref,
+			dir:                  dir,
+		}
+	}
+
+	key := makeImmutableAccessorKey(ref)
+	c.mu.Lock()
+	if !c.closed {
+		if elem, ok := c.segEntries[key]; ok {
+			entry := elem.Value.(*cachedAccessorReader)
+			if !entry.retired {
+				entry.refs++
+				c.segLRU.MoveToFront(elem)
+				header, logicalSize := entry.header, entry.logicalSize
+				c.mu.Unlock()
+				c.statsSegHits.Add(1)
+				immutableCacheSegmentHits.Inc(1)
+				return wrap(entry), logicalSize, header, nil
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	c.statsSegMisses.Add(1)
+	immutableCacheSegmentMisses.Inc(1)
+	opened, logicalSize, header, err := openHistorySegmentForReadContext(ctx, dir, ref, immutableSegmentCacheBlocks, false)
+	if err != nil {
+		return nil, 0, stateDomainChangeBinaryHeader{}, err
+	}
+	hist, ok := opened.(*stateDomainChangeHistoryReader)
+	if !ok || hist.historySegmentReader == nil {
+		return opened, logicalSize, header, nil
+	}
+	underlying := hist.historySegmentReader
+	charge := segmentReaderCharge(underlying)
+	if charge > c.cfg.SegmentMaxBytes {
+		return opened, logicalSize, header, nil
+	}
+	detachHistorySegmentReaderContext(underlying)
+
+	var closers []func() error
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return opened, logicalSize, header, nil
+	}
+	if elem, ok := c.segEntries[key]; ok {
+		existing := elem.Value.(*cachedAccessorReader)
+		if !existing.retired {
+			existing.refs++
+			c.segLRU.MoveToFront(elem)
+			h, sz := existing.header, existing.logicalSize
+			c.mu.Unlock()
+			_ = underlying.Close()
+			return wrap(existing), sz, h, nil
+		}
+	}
+	for (c.segLRU.Len() >= c.cfg.SegmentMaxReaders || c.segBytes+charge > c.cfg.SegmentMaxBytes) && c.segLRU.Len() > 0 {
+		if fn := c.removeSegElemLocked(c.segLRU.Back()); fn != nil {
+			closers = append(closers, fn)
+		}
+		c.recordEvictionLocked()
+	}
+	entry := &cachedAccessorReader{
+		key:         key,
+		reader:      underlying,
+		header:      header,
+		logicalSize: logicalSize,
+		charge:      charge,
+		refs:        1,
+	}
+	elem := c.segLRU.PushFront(entry)
+	c.segEntries[key] = elem
+	c.segBytes += charge
+	set := c.segByPath[key.path]
+	if set == nil {
+		set = make(map[immutableAccessorKey]struct{})
+		c.segByPath[key.path] = set
+	}
+	set[key] = struct{}{}
+	immutableCacheSegmentOpenFDs.Update(int64(len(c.segEntries)))
+	immutableCacheSegmentBytes.Update(int64(c.segBytes))
+	c.mu.Unlock()
+
+	for _, fn := range closers {
+		_ = fn()
+	}
+	return wrap(entry), logicalSize, header, nil
+}
+
+func (c *ImmutableReadCache) removeSegElemLocked(elem *list.Element) func() error {
+	entry := elem.Value.(*cachedAccessorReader)
+	c.segLRU.Remove(elem)
+	delete(c.segEntries, entry.key)
+	c.segBytes -= entry.charge
+	if set := c.segByPath[entry.key.path]; set != nil {
+		delete(set, entry.key)
+		if len(set) == 0 {
+			delete(c.segByPath, entry.key.path)
+		}
+	}
+	return c.retireAccessorLocked(entry)
 }
 
 func (c *ImmutableReadCache) acquireAccessorReader(ctx context.Context, dir string, ref SegmentRef) (historySegmentReader, stateDomainChangeBinaryHeader, uint64, error) {

@@ -90,7 +90,12 @@ type Manifest struct {
 	Generation       uint64    `json:"generation,omitempty"`
 	// HistoryStagingResetEpoch records a durable cold-history isolation after
 	// a complete genesis replay. Subsequent cold publications must retain it.
-	HistoryStagingResetEpoch uint64         `json:"historyStagingResetEpoch,omitempty"`
+	HistoryStagingResetEpoch uint64 `json:"historyStagingResetEpoch,omitempty"`
+	// PagedDelegationCertified records that this manifest's latest-state cut was
+	// built from a database certified for paged delegation storage layout.
+	// Signed catalogs authenticate this bit via manifestChecksum so verified
+	// restores may safely admit the database into runtime without re-syncing.
+	PagedDelegationCertified bool           `json:"pagedDelegationCertified,omitempty"`
 	PublishedUnix            int64          `json:"publishedUnix"`
 	VisibleTxStart           uint64         `json:"visibleTxStart"`
 	VisibleTxEnd             uint64         `json:"visibleTxEnd"`

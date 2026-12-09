@@ -74,6 +74,9 @@ func marshalManifestJSON(m *Manifest) ([]byte, error) {
 		buf = append(buf, `,"historyStagingResetEpoch":`...)
 		buf = strconv.AppendUint(buf, m.HistoryStagingResetEpoch, 10)
 	}
+	if m.PagedDelegationCertified {
+		buf = append(buf, `,"pagedDelegationCertified":true`...)
+	}
 
 	buf = append(buf, `,"publishedUnix":`...)
 	buf = strconv.AppendInt(buf, m.PublishedUnix, 10)
@@ -358,6 +361,9 @@ func estimateManifestJSONSize(m *Manifest) int {
 	}
 	if m.HistoryStagingResetEpoch != 0 {
 		size += len(`,"historyStagingResetEpoch":`) + uintDecimalLen(m.HistoryStagingResetEpoch)
+	}
+	if m.PagedDelegationCertified {
+		size += len(`,"pagedDelegationCertified":true`)
 	}
 	size += len(`,"publishedUnix":`) + intDecimalLen(m.PublishedUnix) +
 		len(`,"visibleTxStart":`) + uintDecimalLen(m.VisibleTxStart) +

@@ -3342,7 +3342,7 @@ func (s *StateDB) GetStateWithExist(addr tcommon.Address, key tcommon.Hash) (tco
 			return slot.value, slot.exists
 		}
 	}
-	if obj.created {
+	if obj.created || obj.overrideClearedStorage {
 		s.storageObservability.createdZero++
 		return tcommon.Hash{}, false
 	}
@@ -3398,6 +3398,56 @@ func (s *StateDB) GetStateWithExist(addr tcommon.Address, key tcommon.Hash) (tco
 	obj.cacheStorageSlot(key, storageSlot{value: h, exists: true})
 	s.recordOversizedStorageReload(obj, key)
 	return h, true
+}
+
+// SetBalanceForOverride sets an account's TRX balance (in sun) on a disposable
+// read-only RPC state copy (e.g. debug_traceCall stateOverrides).
+func (s *StateDB) SetBalanceForOverride(addr tcommon.Address, amount int64) {
+	if amount < 0 {
+		return
+	}
+	obj := s.getOrCreateAccountForField(addr, TransactionAccountFieldBalance)
+	if obj.account.Balance() == amount {
+		return
+	}
+	s.recordAccountFieldWrite(addr, TransactionAccountFieldBalance)
+	s.journalAccountScalars(addr, obj)
+	obj.account.SetBalance(amount)
+	obj.markDirty()
+}
+
+// SetStateForOverride overrides a single contract storage slot on a disposable
+// RPC state copy. When optimizeStorage is active (TRON Proposal 99/102), it
+// also stages the 48-byte optimized ContractStorage row so reads through
+// TVMStorage.Read (including explicit zero overrides shadowing durable legacy
+// rows) observe the overridden value.
+func (s *StateDB) SetStateForOverride(addr tcommon.Address, key, value tcommon.Hash, optimizeStorage bool) {
+	s.SetState(addr, key, value)
+	if optimizeStorage {
+		addrHash := s.storageAddressHash(addr)
+		var buf [OptimizedStorageRowKeyLength]byte
+		newKey := appendOptimizedStorageRowKeyWithAddrHash(buf[:0], addrHash, key)
+		_ = s.SetAccountKV(addr, kvdomains.ContractStorage, newKey, value[:])
+	}
+}
+
+// ReplaceContractStorageForOverride clears all existing storage slots on a
+// disposable RPC state copy and installs the supplied slot map for both legacy
+// and Proposal-102 optimized storage layouts.
+func (s *StateDB) ReplaceContractStorageForOverride(addr tcommon.Address, slots map[tcommon.Hash]tcommon.Hash, optimizeStorage bool) {
+	obj := s.getOrCreateAccountForField(addr, TransactionAccountFieldExistence)
+	obj.storage = make(map[tcommon.Hash]storageSlot, len(slots))
+	obj.dirtyStorage = make(map[tcommon.Hash]storageOrigin, len(slots))
+	for mapKey := range obj.kvDirty {
+		dirtyDomain, _, ok := splitKVCompositeKeyView(ownedStringBytes(mapKey))
+		if ok && dirtyDomain == kvdomains.ContractStorage {
+			delete(obj.kvDirty, mapKey)
+		}
+	}
+	obj.overrideClearedStorage = true
+	for k, v := range slots {
+		s.SetStateForOverride(addr, k, v, optimizeStorage)
+	}
 }
 
 // SetState sets a storage value on a contract.
@@ -4037,6 +4087,7 @@ func (s *StateDB) copyStateObjectInto(cp *StateDB, addr tcommon.Address, obj *st
 		accountDirty:                  obj.accountDirty,
 		accountMapsLoaded:             obj.accountMapsLoaded,
 		accountPermissionsLoaded:      obj.accountPermissionsLoaded,
+		overrideClearedStorage:        obj.overrideClearedStorage,
 		accountPermissionPoint:        permissionPointCopy,
 		accountPermissionPointID:      obj.accountPermissionPointID,
 		accountPermissionPointLoaded:  obj.accountPermissionPointLoaded,

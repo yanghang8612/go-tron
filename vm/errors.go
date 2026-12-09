@@ -33,6 +33,10 @@ var (
 	ErrInvalidOpCode         = errors.New("opcode not available in current fork")
 	ErrExecutionReverted     = errors.New("execution reverted")
 	ErrAlreadyTimeOut        = errors.New("Already Time Out")
+	// ErrTraceTimeout is returned exclusively by the traced interpreter loop
+	// when a caller-configured RPC trace deadline expires. It is never raised
+	// during consensus execution.
+	ErrTraceTimeout          = errors.New("execution aborted (timeout)")
 	ErrOutOfMemory           = errors.New("out of memory")
 	ErrJVMStackOverflow      = errors.New("StackOverflowError:  exceed default JVM stack size!")
 	ErrPrecompiledContract   = errors.New("precompiled contract error")
@@ -289,6 +293,7 @@ func isFatalVMError(err error) bool {
 // still represented by CREATE pushing zero.
 func shouldPropagateCreateError(err error) bool {
 	return isFatalVMError(err) ||
+		errors.Is(err, ErrTraceTimeout) ||
 		errors.Is(err, ErrLegacyCreateEmptyCode) ||
 		errors.Is(err, ErrUnreproducibleJavaHashMapOrder)
 }
@@ -302,6 +307,7 @@ func isTransferFailure(err error) bool {
 
 func shouldPropagateCallError(err error) bool {
 	return isFatalVMError(err) ||
+		errors.Is(err, ErrTraceTimeout) ||
 		errors.Is(err, ErrPrecompiledContract) ||
 		errors.Is(err, ErrPrecompileUnknown) ||
 		errors.Is(err, ErrPrecompileTransferFailure) ||
@@ -311,7 +317,7 @@ func shouldPropagateCallError(err error) bool {
 }
 
 func childCallFailure(err error) error {
-	if isFatalVMError(err) {
+	if isFatalVMError(err) || errors.Is(err, ErrTraceTimeout) {
 		return err
 	}
 	return errExecutionFailed

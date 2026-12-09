@@ -581,10 +581,173 @@ func (b *TronBackend) TraceCall(from, to *tcommon.Address, data []byte, value in
 	return b.TraceCallContext(context.Background(), from, to, data, value, blockNumber, cfg)
 }
 
+func withTraceTimeout(ctx context.Context, cfg *tracers.TraceConfig) (context.Context, context.CancelFunc, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout, err := tracers.ParseTimeout(cfg)
+	if err != nil {
+		return nil, func() {}, err
+	}
+	if timeout <= 0 {
+		return ctx, func() {}, nil
+	}
+	tctx, cancel := context.WithTimeout(ctx, timeout)
+	return tctx, cancel, nil
+}
+
+func parseTraceOverrideAddress(raw string) (tcommon.Address, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return tcommon.Address{}, fmt.Errorf("empty address")
+	}
+	if strings.HasPrefix(s, "T") || strings.HasPrefix(s, "t") {
+		if parsed, err := tcrypto.Base58ToAddress(s); err == nil {
+			return parsed, nil
+		}
+	}
+	hexStr := strings.TrimPrefix(strings.TrimPrefix(s, "0x"), "0X")
+	b, err := hex.DecodeString(hexStr)
+	if err != nil {
+		return tcommon.Address{}, fmt.Errorf("invalid address %q: %w", raw, err)
+	}
+	switch len(b) {
+	case tcommon.AddressLength:
+		addr := tcommon.BytesToAddress(b)
+		if !addr.ValidPrefix() {
+			return tcommon.Address{}, fmt.Errorf("invalid TRON address prefix %#02x in %q", addr[0], raw)
+		}
+		return addr, nil
+	case 20:
+		var addr tcommon.Address
+		addr[0] = tcommon.AddressPrefixMainnet
+		copy(addr[1:], b)
+		return addr, nil
+	default:
+		return tcommon.Address{}, fmt.Errorf("invalid address %q length %d", raw, len(b))
+	}
+}
+
+func parseTraceOverrideInt64(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("empty balance")
+	}
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		v, err := strconv.ParseInt(s[2:], 16, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid hex balance %q: %w", raw, err)
+		}
+		if v < 0 {
+			return 0, fmt.Errorf("negative balance %q", raw)
+		}
+		return v, nil
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid balance %q: %w", raw, err)
+	}
+	if v < 0 {
+		return 0, fmt.Errorf("negative balance %q", raw)
+	}
+	return v, nil
+}
+
+func parseTraceOverrideHash(raw string) (tcommon.Hash, error) {
+	s := strings.TrimSpace(raw)
+	hexStr := strings.TrimPrefix(strings.TrimPrefix(s, "0x"), "0X")
+	if len(hexStr)%2 == 1 {
+		hexStr = "0" + hexStr
+	}
+	b, err := hex.DecodeString(hexStr)
+	if err != nil {
+		return tcommon.Hash{}, fmt.Errorf("invalid storage word %q: %w", raw, err)
+	}
+	if len(b) > tcommon.HashLength {
+		return tcommon.Hash{}, fmt.Errorf("storage word %q exceeds 32 bytes", raw)
+	}
+	return tcommon.BytesToHash(b), nil
+}
+
+func applyTraceStateOverrides(statedb *state.StateDB, overrides map[string]tracers.OverrideAccount, optimizeStorage bool) error {
+	for rawAddr, ov := range overrides {
+		addr, err := parseTraceOverrideAddress(rawAddr)
+		if err != nil {
+			return fmt.Errorf("stateOverrides[%q]: %w", rawAddr, err)
+		}
+		if ov.State != nil && ov.StateDiff != nil {
+			return fmt.Errorf("stateOverrides[%q]: cannot specify both state and stateDiff", rawAddr)
+		}
+		if ov.Balance != nil {
+			bal, err := parseTraceOverrideInt64(*ov.Balance)
+			if err != nil {
+				return fmt.Errorf("stateOverrides[%q].balance: %w", rawAddr, err)
+			}
+			statedb.SetBalanceForOverride(addr, bal)
+		}
+		if ov.Code != nil {
+			hexStr := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(*ov.Code), "0x"), "0X")
+			code, err := hex.DecodeString(hexStr)
+			if err != nil {
+				return fmt.Errorf("stateOverrides[%q].code: %w", rawAddr, err)
+			}
+			statedb.SetCode(addr, code)
+			codeHash := tcommon.Keccak256(code)
+			if meta := statedb.GetContract(addr); meta != nil {
+				cloned := proto.Clone(meta).(*contractpb.SmartContract)
+				cloned.Bytecode = append([]byte(nil), code...)
+				cloned.CodeHash = codeHash.Bytes()
+				statedb.SetContract(addr, cloned)
+			} else if len(code) > 0 {
+				statedb.SetContract(addr, &contractpb.SmartContract{
+					ContractAddress: append([]byte(nil), addr[:]...),
+					Bytecode:        append([]byte(nil), code...),
+					CodeHash:        codeHash.Bytes(),
+				})
+			}
+		}
+		if ov.State != nil {
+			slots := make(map[tcommon.Hash]tcommon.Hash, len(ov.State))
+			for rawK, rawV := range ov.State {
+				k, err := parseTraceOverrideHash(rawK)
+				if err != nil {
+					return fmt.Errorf("stateOverrides[%q].state key %q: %w", rawAddr, rawK, err)
+				}
+				v, err := parseTraceOverrideHash(rawV)
+				if err != nil {
+					return fmt.Errorf("stateOverrides[%q].state[%q]: %w", rawAddr, rawK, err)
+				}
+				slots[k] = v
+			}
+			statedb.ReplaceContractStorageForOverride(addr, slots, optimizeStorage)
+		}
+		if len(ov.StateDiff) > 0 {
+			for rawK, rawV := range ov.StateDiff {
+				k, err := parseTraceOverrideHash(rawK)
+				if err != nil {
+					return fmt.Errorf("stateOverrides[%q].stateDiff key %q: %w", rawAddr, rawK, err)
+				}
+				v, err := parseTraceOverrideHash(rawV)
+				if err != nil {
+					return fmt.Errorf("stateOverrides[%q].stateDiff[%q]: %w", rawAddr, rawK, err)
+				}
+				statedb.SetStateForOverride(addr, k, v, optimizeStorage)
+			}
+		}
+	}
+	return nil
+}
+
 func (b *TronBackend) TraceCallContext(ctx context.Context, from, to *tcommon.Address, data []byte, value int64, blockNumber *uint64, cfg *tracers.TraceConfig) (interface{}, error) {
 	if to == nil {
 		return nil, fmt.Errorf("debug_traceCall: 'to' address is required")
 	}
+	ctx, cancel, err := withTraceTimeout(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
+
 	owner := tcommon.Address{}
 	if from != nil {
 		owner = *from
@@ -613,14 +776,30 @@ func (b *TronBackend) TraceCallContext(ctx context.Context, from, to *tcommon.Ad
 	tvmCfg.StorageAliasCheck = forks.PassVersionFromStore(statedbCopy, stakeGuardVersion+1,
 		dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval())
 	tvmCfg.Tracer = tracer
+	if deadline, ok := ctx.Deadline(); ok {
+		tvmCfg.TraceDeadline = deadline
+	}
+
+	if cfg != nil && len(cfg.StateOverrides) > 0 {
+		if err := applyTraceStateOverrides(statedbCopy, cfg.StateOverrides, tvmCfg.OptimizeStorage); err != nil {
+			return nil, err
+		}
+	}
 
 	evm := vm.NewTVM(statedbCopy, dp, owner, block.Number(), block.Timestamp(), tcommon.Address{}, 1, tvmCfg)
 	evm.SetDB(b.chain.vmKV(b.chain.buffer))
 
 	// The tracer captures the full execution; a revert/VM error is surfaced
 	// through the tracer result (StructLogger.failed / callFrame.error), so the
-	// vmErr is intentionally not propagated as an RPC error.
-	_, _, _ = evm.Call(owner, *to, data, traceEnergyCap, value)
+	// vmErr is intentionally not propagated as an RPC error — except for an
+	// explicit RPC trace timeout or context cancellation.
+	_, _, vmErr := evm.Call(owner, *to, data, traceEnergyCap, value)
+	if errors.Is(vmErr, vm.ErrTraceTimeout) {
+		return nil, vm.ErrTraceTimeout
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	return tracer.GetResult()
 }
 
@@ -698,10 +877,13 @@ func (b *TronBackend) TraceTransaction(hash tcommon.Hash, cfg *tracers.TraceConf
 }
 
 func (b *TronBackend) TraceTransactionContext(ctx context.Context, hash tcommon.Hash, cfg *tracers.TraceConfig) (interface{}, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	ctx, cancel, err := withTraceTimeout(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	_, block, txIndex, ok, err := rawdb.ReadTransactionByHashStrict(b.chain.chaindb, hash[:])
 	if err != nil {
@@ -750,6 +932,9 @@ func (b *TronBackend) TraceTransactionContext(ctx context.Context, hash tcommon.
 		b.chain.ActiveWitnesses(), b.chain.GenesisTimestamp(), b.chain.Config().EnergyLimitForkBlockNum(),
 		false, b.chain.versionPassCache, txIndex, tracer, b.chain.effectiveGenesisHash())
 
+	if errors.Is(perr, vm.ErrTraceTimeout) {
+		return nil, vm.ErrTraceTimeout
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -774,10 +959,13 @@ func (b *TronBackend) TraceBlock(block *types.Block, cfg *tracers.TraceConfig) (
 }
 
 func (b *TronBackend) TraceBlockContext(ctx context.Context, block *types.Block, cfg *tracers.TraceConfig) ([]jsonrpc.BlockTraceResult, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	ctx, cancel, err := withTraceTimeout(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if block == nil {
 		return nil, fmt.Errorf("block not found")
@@ -836,6 +1024,9 @@ func (b *TronBackend) TraceBlockContext(ctx context.Context, block *types.Block,
 			}
 			return nil
 		}, b.chain.effectiveGenesisHash())
+	if errors.Is(replayErr, vm.ErrTraceTimeout) {
+		return nil, vm.ErrTraceTimeout
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -3441,7 +3632,19 @@ func (b *TronBackend) StorageAlerts() (*jsonrpc.StorageAlerts, error) {
 		}
 	}
 
-	stageStatus, err := b.StageStatus()
+	var (
+		snapshotIter   ethdb.Iteratee       = b.chain.DB()
+		snapshotReader ethdb.KeyValueReader = b.chain.DB()
+	)
+	if snapFactory, ok := b.chain.DB().(pointread.KeyValueSnapshotter); ok {
+		if snap, snapErr := snapFactory.NewKeyValueSnapshot(); snapErr == nil && snap != nil {
+			defer snap.Close()
+			snapshotIter = snap
+			snapshotReader = snap
+		}
+	}
+
+	stageStatus, err := b.stageStatusWithSource(snapshotIter, snapshotReader)
 	if err != nil {
 		return nil, err
 	}
@@ -3459,13 +3662,7 @@ func (b *TronBackend) StorageAlerts() (*jsonrpc.StorageAlerts, error) {
 		}
 	}
 
-	var muhashReader ethdb.KeyValueReader = b.chain.DB()
-	if snapFactory, ok := b.chain.DB().(pointread.KeyValueSnapshotter); ok {
-		if snap, snapErr := snapFactory.NewKeyValueSnapshot(); snapErr == nil {
-			defer snap.Close()
-			muhashReader = snap
-		}
-	}
+	muhashReader := snapshotReader
 	if head, present, err := rawdb.ReadStateCommitmentHead(muhashReader); err != nil {
 		report.MuHashStatus = "critical"
 		report.Issues = append(report.Issues, jsonrpc.StorageAlertIssue{
@@ -3526,6 +3723,27 @@ func (b *TronBackend) StorageAlerts() (*jsonrpc.StorageAlerts, error) {
 }
 
 func (b *TronBackend) StageStatus() (*jsonrpc.StageStatus, error) {
+	if b == nil || b.chain == nil {
+		status := &jsonrpc.StageStatus{Status: "ok"}
+		status.Complete = true
+		status.Pipeline.Complete = true
+		return status, nil
+	}
+	var (
+		iter   ethdb.Iteratee       = b.chain.DB()
+		reader ethdb.KeyValueReader = b.chain.DB()
+	)
+	if snapFactory, ok := b.chain.DB().(pointread.KeyValueSnapshotter); ok {
+		if snap, snapErr := snapFactory.NewKeyValueSnapshot(); snapErr == nil && snap != nil {
+			defer snap.Close()
+			iter = snap
+			reader = snap
+		}
+	}
+	return b.stageStatusWithSource(iter, reader)
+}
+
+func (b *TronBackend) stageStatusWithSource(iter ethdb.Iteratee, hotReader ethdb.KeyValueReader) (*jsonrpc.StageStatus, error) {
 	status := &jsonrpc.StageStatus{Status: "ok"}
 	if b == nil || b.chain == nil {
 		status.Complete = true
@@ -3534,7 +3752,7 @@ func (b *TronBackend) StageStatus() (*jsonrpc.StageStatus, error) {
 	}
 
 	progress := make(map[rawdb.StageID]rawdb.StageProgress)
-	if err := rawdb.IterateStageProgress(b.chain.DB(), func(row rawdb.StageProgress) (bool, error) {
+	if err := rawdb.IterateStageProgress(iter, func(row rawdb.StageProgress) (bool, error) {
 		progress[row.Stage] = row
 		return true, nil
 	}); err != nil {
@@ -3547,7 +3765,7 @@ func (b *TronBackend) StageStatus() (*jsonrpc.StageStatus, error) {
 	for _, stage := range known {
 		seen[stage] = struct{}{}
 		row, ok := progress[stage]
-		status.Stages = append(status.Stages, b.stageStatusRow(stage, row, ok))
+		status.Stages = append(status.Stages, b.stageStatusRow(stage, row, ok, hotReader))
 	}
 
 	unknown := make([]rawdb.StageID, 0)
@@ -3560,7 +3778,7 @@ func (b *TronBackend) StageStatus() (*jsonrpc.StageStatus, error) {
 	sort.Slice(unknown, func(i, j int) bool { return string(unknown[i]) < string(unknown[j]) })
 	for _, stage := range unknown {
 		status.UnknownStages = append(status.UnknownStages, string(stage))
-		status.Stages = append(status.Stages, b.stageStatusRow(stage, progress[stage], true))
+		status.Stages = append(status.Stages, b.stageStatusRow(stage, progress[stage], true, hotReader))
 	}
 
 	pipeline := rawdb.PlanStageProgressPipelineCursor(progress)
@@ -3579,7 +3797,7 @@ func (b *TronBackend) StageStatus() (*jsonrpc.StageStatus, error) {
 	return status, nil
 }
 
-func (b *TronBackend) stageStatusRow(stage rawdb.StageID, progress rawdb.StageProgress, present bool) jsonrpc.StageStatusRow {
+func (b *TronBackend) stageStatusRow(stage rawdb.StageID, progress rawdb.StageProgress, present bool, hotReader ethdb.KeyValueReader) jsonrpc.StageStatusRow {
 	row := jsonrpc.StageStatusRow{
 		Stage:    string(stage),
 		Group:    stageStatusGroup(stage),
@@ -3594,18 +3812,18 @@ func (b *TronBackend) stageStatusRow(stage rawdb.StageID, progress rawdb.StagePr
 	if progress.HasBlockHash {
 		row.BlockHash = stageStatusHash(progress.BlockHash)
 	}
-	row.Verified, row.CanonicalHash, row.Details = b.stageStatusVerification(stage, progress)
+	row.Verified, row.CanonicalHash, row.Details = b.stageStatusVerification(stage, progress, hotReader)
 	return row
 }
 
-func (b *TronBackend) stageStatusVerification(stage rawdb.StageID, progress rawdb.StageProgress) (string, string, []string) {
+func (b *TronBackend) stageStatusVerification(stage rawdb.StageID, progress rawdb.StageProgress, hotReader ethdb.KeyValueReader) (string, string, []string) {
 	if !progress.HasBlockHash {
 		return "unbound", "", nil
 	}
 	if !stageRequiresCanonicalVerification(stage) {
 		return "hash-bound", "", nil
 	}
-	canonical, details := b.stageStatusCanonicalHash(stage, progress)
+	canonical, details := b.stageStatusCanonicalHashWithReader(stage, progress, hotReader)
 	if stageStatusDetailsHaveReadError(details) {
 		return "error", "", details
 	}
@@ -3624,6 +3842,10 @@ func (b *TronBackend) stageStatusVerification(stage rawdb.StageID, progress rawd
 }
 
 func (b *TronBackend) stageStatusCanonicalHash(stage rawdb.StageID, progress rawdb.StageProgress) (tcommon.Hash, []string) {
+	return b.stageStatusCanonicalHashWithReader(stage, progress, nil)
+}
+
+func (b *TronBackend) stageStatusCanonicalHashWithReader(stage rawdb.StageID, progress rawdb.StageProgress, hotReader ethdb.KeyValueReader) (tcommon.Hash, []string) {
 	if b == nil || b.chain == nil {
 		return tcommon.Hash{}, nil
 	}
@@ -3641,7 +3863,11 @@ func (b *TronBackend) stageStatusCanonicalHash(stage rawdb.StageID, progress raw
 	if !stageAllowsStateTxRangeHashFallback(stage) {
 		return tcommon.Hash{}, nil
 	}
-	row, ok, err := rawdb.ReadStateTxRange(canonical, progress.BlockNum)
+	txRangeReader := hotReader
+	if txRangeReader == nil {
+		txRangeReader = canonical
+	}
+	row, ok, err := rawdb.ReadStateTxRange(txRangeReader, progress.BlockNum)
 	if err != nil {
 		return tcommon.Hash{}, []string{fmt.Sprintf("stateTxRangeError=%q", err.Error())}
 	}

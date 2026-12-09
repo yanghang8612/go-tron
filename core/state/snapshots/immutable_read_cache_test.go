@@ -74,6 +74,9 @@ func TestImmutableReadCacheRoutingAndAccessorHitsPreserveTamperDetection(t *test
 	if stats1.AccessorOpenFDs == 0 {
 		t.Fatalf("expected cached .kv accessor readers, got %+v", stats1)
 	}
+	if stats1.SegmentOpenFDs == 0 {
+		t.Fatalf("expected cached .seg history readers, got %+v", stats1)
+	}
 
 	// Second independent pinned request must serve metadata, system, account,
 	// account pages, and .kv accessors purely from the immutable read cache.
@@ -104,6 +107,9 @@ func TestImmutableReadCacheRoutingAndAccessorHitsPreserveTamperDetection(t *test
 	}
 	if stats2.AccessorHits <= stats1.AccessorHits || stats2.AccessorMisses != stats1.AccessorMisses {
 		t.Fatalf("accessor readers did not hit cache: before=%+v after=%+v", stats1, stats2)
+	}
+	if stats2.SegmentHits <= stats1.SegmentHits || stats2.SegmentMisses != stats1.SegmentMisses {
+		t.Fatalf("history .seg readers did not hit cache: before=%+v after=%+v", stats1, stats2)
 	}
 
 	// Tamper with one cached metadata routing page on disk after warm-up:

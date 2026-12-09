@@ -816,6 +816,7 @@ func publishEventLogCompactionManifestWithPendingTrim(dir string, sel eventLogCo
 		VisibleTxEnd:             current.VisibleTxEnd,
 		LatestStateTxNum:         current.LatestStateTxNum,
 		HistoryStagingResetEpoch: current.HistoryStagingResetEpoch,
+		PagedDelegationCertified: current.PagedDelegationCertified,
 		SourceRows:               current.SourceRows,
 		Chain:                    cloneChainIdentity(current.Chain),
 		Progress:                 cloneProgress(current.Progress),

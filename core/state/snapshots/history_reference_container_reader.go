@@ -409,6 +409,15 @@ func (r *historyReferenceReader) spanForOffset(offset uint64) (uint64, historyRe
 	return lo, span, err
 }
 
+func (r *historyReferenceReader) detachContext() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.ctx = context.Background()
+	r.mu.Unlock()
+}
+
 func (r *historyReferenceReader) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

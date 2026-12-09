@@ -103,6 +103,9 @@ type Context struct {
 	// debug_traceTransaction replay captures the opcode/call stream. Nil on every
 	// production path (block-apply, producer, pool) — zero overhead.
 	Tracer vm.Tracer
+	// TraceDeadline, when non-zero alongside Tracer, aborts traced VM execution
+	// once the RPC trace timeout expires. Ignored on all non-traced paths.
+	TraceDeadline time.Time
 	// PrecompileHook, when non-nil, is forwarded to TVMConfig.PrecompileHook for
 	// offline precompile scanning without enabling per-opcode tracing.
 	PrecompileHook func(vm.PrecompileCallEvent)
