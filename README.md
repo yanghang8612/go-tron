@@ -1,6 +1,6 @@
 # go-tron (`gtron`)
 
-[![Release](https://img.shields.io/badge/release-v0.9.0--rc.1-blue)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v0.9.0--rc.2-blue)](CHANGELOG.md)
 [![CI](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)](.github/workflows/ci.yml)
 [![Go Version](https://img.shields.io/badge/go-1.27%2B-00ADD8?logo=go)](https://go.dev/)
 [![TRON Protocol](https://img.shields.io/badge/TRON%20Protocol-GreatVoyage%20v4.8.2.4%2B-EB0029)](https://github.com/tronprotocol/java-tron)
@@ -17,13 +17,14 @@ A ground-up Go implementation of the [TRON](https://tron.network/) blockchain fu
   - Complete 27-SR DPoS consensus (3s slot scheduling, 6h maintenance cycles, reward v1/v2, standby witness rewards, double-sign cheat detection) and 3-phase PBFT finality (`0x34` / `0x14`), including SR backup failover.
   - All **38 TRON native contract actuators**, including Stake 1.0 & 2.0, delegated resource accounting, TRC-10, DEX/Market, governance proposals, and native **Sapling zk-SNARK** verification via `librustzcash`.
   - Full **TVM** execution engine supporting Cancun (`TLOAD`, `TSTORE`, `MCOPY`, blob opcodes) & Osaka (`CLZ`, `MODEXP`, `P-256`, `TIP-2935`), TIP-1327 dynamic energy pricing, Proposal 99/102 storage migration, and Java-exact frame rollback & V0 storage commit semantics.
-- **Erigon-Inspired Four-Tier Hot/Cold Storage Engine**:
-  - Replaces heavy Merkle-trie storage overhead with flat temporal domains backed by a custom-tuned **Pebble** LSM store, **MuHash3072** out-of-band state commitment (< 16 KiB on-disk commitment metadata), **Ancient Freezer V2** (Zstandard dictionary-compressed 65,536-block immutable segments), and **Cold State & Event-Log Snapshots** with authenticated routing for deep historical queries (`eth_call`, `eth_getLogs`, `debug_trace*`).
-  - Verified, Ed25519-signed immutable snapshot bootstrap and resumable HTTP Range distribution.
+- **Erigon 3.5-Aligned Four-Tier Hot/Cold Storage Engine**:
+  - Replaces heavy Merkle-trie storage overhead with flat temporal domains backed by a custom-tuned **Pebble** LSM store, **MuHash3072** out-of-band state commitment (< 16 KiB on-disk commitment metadata), **Ancient Freezer V2** (Zstandard dictionary-compressed 65,536-block immutable segments with rolling block-history expiry in `full`/`minimal` modes), and **Cold State & Event-Log Snapshots** with authenticated routing and hybrid cold+hot `eth_getLogs`.
+  - Zero-replay OtterSync-style windowed snapshot bootstrap (`build-latest`, mode-aware `--snapshot.fetch.mode`), Ed25519-signed immutable catalogs, and resumable HTTP Range distribution.
+  - Bidirectional pruned-node P2P interop (`LowestBlockNum` advertisement & `LIGHT_NODE_SYNC_FAIL` handling) plus structured pruned-history RPC error contracts (EIP-4444 JSON-RPC `4444`, TRON HTTP `410 Gone`, gRPC `FailedPrecondition`).
 - **Comprehensive Developer & Operator APIs**:
   - TRON HTTP API (**205 routes** across `/wallet/`, `/walletsolidity/`, `/walletpbft/`).
   - TRON gRPC `Wallet` & `WalletSolidity` services (**115 RPCs**).
-  - Ethereum-compatible **JSON-RPC + WebSocket** (**42 methods**, including `eth_getBlockReceipts`, `eth_subscribe`/`eth_unsubscribe`, and `debug_traceTransaction` / `debug_traceCall` / `debug_traceBlockByNumber`).
+  - Ethereum-compatible **JSON-RPC + WebSocket** (**44 methods**, including `eth_getBlockReceipts`, `eth_subscribe`/`eth_unsubscribe`, `gtron_storageAlerts`/`gtron_stageStatus`/`gtron_freezerStatus`, and `debug_traceTransaction` / `debug_traceCall` / `debug_traceBlockByNumber` / `debug_traceBlockByHash` supporting `callTracer` [`onlyTopCall`, `withLog`], `prestateTracer` [`diffMode`], `4byteTracer`, `stateOverrides`, and trace timeouts).
   - Dedicated loopback **Prometheus** metrics (`/metrics` & Erigon-compatible `/debug/metrics/prometheus`), **pprof**, and structured rotating logs.
 
 ---
@@ -34,7 +35,7 @@ A ground-up Go implementation of the [TRON](https://tron.network/) blockchain fu
 
 | Metric | Observed Value |
 | :--- | :--- |
-| **Mainnet Chain Head** | Synced from Genesis (`#0`) to live tip (`#88,680,800+`, `eth_syncing: false`) |
+| **Mainnet Chain Head** | Synced from Genesis (`#0`) to live tip (`#88,704,000+`, `eth_syncing: false`) |
 | **Protocol Alignment** | `GreatVoyage-v4.8.2.4` (Mainnet Block Version `39` / Nile `40`) + `v4.8.3` security hardening |
 | **Chain Parameters Parity** | `81 / 81` mainnet parameters exact match vs. co-located `java-tron` |
 | **Hot Latest State (`chaindata/`)** | **~88 GiB** (Pebble LSM; MuHash3072 commitment metadata `< 16 KiB`) |
@@ -46,8 +47,8 @@ A ground-up Go implementation of the [TRON](https://tron.network/) blockchain fu
 
 | Role | Status | Notes |
 | :--- | :---: | :--- |
-| **Mainnet / Nile Full Node** | **RC (`v0.9.0-rc.1`)** | Live tip sync, HTTP/gRPC/JSON-RPC/WS, P2P & PBFT verification operational. |
-| **Mainnet / Nile Archive Node (`snap` / `archive`)** | **RC (`v0.9.0-rc.1`)** | Deep historical `eth_call`, `eth_getLogs`, and `debug_trace*` operational from genesis. |
+| **Mainnet / Nile Full Node** | **RC (`v0.9.0-rc.2`)** | Live tip sync, HTTP/gRPC/JSON-RPC/WS, P2P & PBFT verification operational. |
+| **Mainnet / Nile Archive Node (`snap` / `archive`)** | **RC (`v0.9.0-rc.2`)** | Deep historical `eth_call`, `eth_getLogs`, and `debug_trace*` operational from genesis. |
 | **Super Representative (Block Producer / PBFT)** | **Beta** | Verified on private mixed Go+Java SR clusters; mainnet SR shadow validation in progress. |
 
 ### Client Identification vs. `java-tron`
@@ -56,16 +57,16 @@ To let operators, RPC routers, and telemetry distinguish `go-tron` nodes from `j
 
 | Interface | `java-tron` | `go-tron` (`gtron`) |
 | :--- | :--- | :--- |
-| **JSON-RPC `web3_clientVersion`** | `TRON/v4.8.2.4/Linux/Java1.8` | `go-tron/v0.9.0-rc.1[-<commit>]/<os>-<arch>/<goVer>` |
-| **HTTP `/wallet/getnodeinfo`** | `configNodeInfo.codeVersion: "4.8.2.4"` | `client: "go-tron"`, `version: "0.9.0-rc.1[-<commit>]"`, `protocolVersion: "4.8.2.4"`, `configNodeInfo.codeVersion: "go-tron/v0.9.0-rc.1[-<commit>]"` |
-| **gRPC `Wallet.GetNodeInfo`** | `configNodeInfo.codeVersion: "4.8.2.4"` | `configNodeInfo.codeVersion: "go-tron/v0.9.0-rc.1[-<commit>]"` |
+| **JSON-RPC `web3_clientVersion`** | `TRON/v4.8.2.4/Linux/Java1.8` | `go-tron/v0.9.0-rc.2[-<commit>]/<os>-<arch>/<goVer>` |
+| **HTTP `/wallet/getnodeinfo`** | `configNodeInfo.codeVersion: "4.8.2.4"` | `client: "go-tron"`, `version: "0.9.0-rc.2[-<commit>]"`, `protocolVersion: "4.8.2.4"`, `configNodeInfo.codeVersion: "go-tron/v0.9.0-rc.2[-<commit>]"` |
+| **gRPC `Wallet.GetNodeInfo`** | `configNodeInfo.codeVersion: "4.8.2.4"` | `configNodeInfo.codeVersion: "go-tron/v0.9.0-rc.2[-<commit>]"` |
 | **P2P `HelloMessage.codeVersion`** | `"4.8.2.4"` | `"4.8.2.4"` *(intentionally protocol-identical for wire interop)* |
 
 ### Known Compatibility Boundaries vs. `java-tron`
 
 - **Event Plugin V2/V3**: `gtron` does not ship a Kafka/MongoDB Java Event Plugin adapter. Use native JSON-RPC WebSocket subscriptions (`eth_subscribe`) or historical `eth_getLogs` over cold event-log snapshots.
 - **API Rate Limiting**: Shared 3-tier `GlobalRateLimiter` across HTTP/JSON-RPC/gRPC is not yet built in (`--grpc.max-concurrent-streams` is supported); place a reverse proxy (Nginx/Envoy) in front of public RPC endpoints.
-- **gRPC & JSON-RPC Tail**: 115 of 203 `api.proto` RPCs are implemented (covering standard wallet, query, tx build/broadcast, and solidity flows). JSON-RPC `buildTransaction` (java-tron 4.7.7) is not yet implemented; `eth_getLogs` defaults to a 5,000-block span and 1,000 sub-topic limit.
+- **gRPC & JSON-RPC Tail**: 115 of 203 `api.proto` RPCs are implemented (covering standard wallet, query, tx build/broadcast, and solidity flows). JSON-RPC `buildTransaction` (java-tron 4.7.7) is not yet implemented; `eth_getLogs` defaults to a 5,000-block span and 1,000 sub-topic limit (configurable via `--rpc.logs.max-block-range` and `--rpc.logs.max-subtopics`).
 
 ---
 
@@ -125,8 +126,8 @@ Tagged releases (`v*`) publish Sapling-enabled binary archives (`gtron`, `gtron-
 ```bash
 # Verify archive integrity before extracting
 sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf gtron-v0.9.0-rc.1-linux-amd64.tar.gz
-./gtron-v0.9.0-rc.1-linux-amd64/gtron version
+tar -xzf gtron-v0.9.0-rc.2-linux-amd64.tar.gz
+./gtron-v0.9.0-rc.2-linux-amd64/gtron version
 ```
 
 ### Docker
@@ -292,13 +293,13 @@ Modeled on Erigon's retention semantics, `--prune.mode` controls how historical 
 
 | Mode | Hot History Window | Cold State Snapshots | Ancient Blocks | Intended Use Case |
 | :--- | :---: | :---: | :---: | :--- |
-| **`full`** *(default)* | 262,144 blocks (~9 days) | Pruned | Retained | General-purpose full node & recent state queries. |
-| **`minimal`** | 100,000 blocks (~3.5 days) | Pruned | Tail-pruned | Disk-constrained validators and lightweight nodes. |
-| **`blocks`** | 262,144 blocks | Pruned | All blocks retained | Block/transaction indexing without full historical state. |
+| **`full`** *(default)* | 262,144 blocks (~9.1 days) | Pruned | Rolling expiry (262,144 blocks; `#0` pinned) | General-purpose full node & recent state/block queries (EIP-4444 / Erigon 3.5 `full`). |
+| **`minimal`** | 65,536 blocks (~2.3 days) | Pruned | Rolling expiry (65,536 blocks; `#0` pinned) | Disk-constrained validators and lightweight nodes aligned to TRON's TAPOS/tx-dedup window. |
+| **`blocks`** | 262,144 blocks (~9.1 days) | Pruned | All blocks retained | Full block/transaction indexing from genesis without full historical state. |
 | **`snap`** | 65,536 blocks (~2.3 days) | **Permanent** (immutable cold files, continuous build/prune during sync) | All blocks retained | **Recommended production archive & snapshot-seeding node.** |
 | **`archive`** | 65,536 blocks (or unbounded if cold disabled) | **Permanent** (cold build defers during far-behind catch-up) | All blocks retained | Full historical state archive (`eth_call`, `debug_trace*` at any height). |
 
-Additional `[history]` retention overrides can be passed via `--config <file.toml>`.
+Additional `[history]` retention overrides can be passed via `--config <file.toml>` (guarded against shrinking below TRON's 65,536-block TAPOS/tx-dedup floor in block-expiring modes). Queries targeting pruned blocks return structured EIP-4444 JSON-RPC error `4444`, TRON HTTP `410 Gone`, or gRPC `FailedPrecondition`.
 
 ---
 
@@ -341,12 +342,16 @@ gtron init [--testnet | --genesis <file>]   # Initialize genesis block without s
 gtron db stage-status --datadir <dir>       # Inspect sync/history/freezer stage progress
 gtron db freezer-status --datadir <dir>     # Inspect Ancient V2 coverage and health
 gtron db storage-alerts --datadir <dir>     # Check disk, lag, and prune-mode health alerts
+gtron db verify-muhash --datadir <dir>      # Verify MuHash3072 commitment HEAD against latest state
+gtron db inspect --datadir <dir>            # Multi-tier chaindata / history / state-snapshots sizing
 gtron db rebuild-tx-indexes --datadir <dir> # Rebuild transaction lookup indexes via ETL
 gtron db rebuild-section-blooms --datadir <dir>
 gtron db audit-balance-traces --datadir <dir>
 
 # Snapshot lifecycle
-gtron snapshot bootstrap --datadir <dir>    # Fetch, verify, and restore from a signed catalog
+gtron snapshot bootstrap --datadir <dir> --snapshot.fetch.mode full   # Zero-replay windowed bootstrap (all|snap|archive|blocks|full|minimal)
+gtron snapshot sync --datadir <dir> --snapshot.fetch.mode snap        # Selective catalog segment download
+gtron snapshot build-latest --datadir <dir>                           # Build certified latest-state snapshot segments offline
 gtron snapshot verify --datadir <dir>       # Cryptographically verify local snapshot integrity
 gtron snapshot publish-catalog --datadir <dir>
 gtron snapshot compact-event-logs --datadir <dir>

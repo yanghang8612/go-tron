@@ -47,7 +47,7 @@ See [docs/compatibility/java-tron-local.md](docs/compatibility/java-tron-local.m
 - **`core/state/`** owns `StateDB`, `DynamicProperties`, flat domains (`domains/`, `kvdomains/`), cold snapshots & routing (`snapshots/`), pruning (`pruning/`), and compact codecs (`statecodec/`).
 - **`common/muhash3072/`** provides out-of-band 3072-bit state commitment (`HEAD` + per-block 32B anchors) without altering TRON block headers.
 - **`core/forks/`** owns all fork gates and SR version-quorum tracking (`forks.go`, `controller.go`, `versions.go`). Always gate protocol behavior via `forks` predicates, never scattered raw block-height checks. See [docs/compatibility/fork-gates.md](docs/compatibility/fork-gates.md).
-- **`version/version.go`** is the single source of truth for client SemVer (`v0.9.0-rc.1`), `ProtocolVersion` (`4.8.2.4`), `ClientCodeVersion()`, and `Web3ClientVersion()` (with `Makefile` `-ldflags` Git commit/date injection). Never hardcode version strings elsewhere.
+- **`version/version.go`** is the single source of truth for client SemVer, `ProtocolVersion` (`4.8.2.4`), `ClientCodeVersion()`, and `Web3ClientVersion()` (with `Makefile` `-ldflags` Git commit/date injection). Never hardcode version strings elsewhere.
 
 ## Conventions
 

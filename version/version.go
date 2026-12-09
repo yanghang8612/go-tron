@@ -22,9 +22,9 @@ const (
 	VersionMinor = 9
 	// VersionPatch is the patch version component of the current release.
 	VersionPatch = 0
-	// VersionMeta is the pre-release tag (e.g. "rc.1", "beta.1", "dev") or empty
+	// VersionMeta is the pre-release tag (e.g. "rc.2", "beta.1", "dev") or empty
 	// for a final GA release.
-	VersionMeta = "rc.1"
+	VersionMeta = "rc.2"
 
 	// ProtocolVersion is the aligned TRON / java-tron protocol parity version.
 	// P2P HelloMessage.codeVersion continues to advertise this protocol string

@@ -6,6 +6,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v0.9.0-rc.2] - 2026-12-09
+
+Second public release candidate of `go-tron` (`gtron`), completing Erigon 3.5 storage/RPC/tracing parity waves, zero-replay windowed snapshot bootstrap, TVM/StateDB/sync hot-path performance optimizations, and concurrency/stage-boundary hardening verified on live mainnet tip (`#88,704,000+`).
+
+### Added
+
+- **Rolling Block-History Expiry & Prune Mode Alignment (Erigon 3.5)**:
+  - Aligned `--prune.mode=full` (`262,144` blocks) and `--prune.mode=minimal` (`65,536` blocks, matching TRON's TAPOS/tx-dedup window) with Ancient V2 rolling segment expiry, genesis `#0` pinning, `StageChainBlockExpiry` persistence, and derived hot-row cleanup (`at-`/`btrace-`/`psd-`/`tbi-`/`mti-`).
+  - Added fail-closed unwind/replay bounds against `LowestBlockNum` and hot state-history floors, plus operator retention-window guardrails.
+- **Pruned-History RPC Contracts & Hybrid `eth_getLogs`**:
+  - Structured pruned-history error contracts across JSON-RPC (EIP-4444 code `4444`), TRON HTTP (`410 Gone`), and gRPC (`FailedPrecondition`).
+  - Hybrid cold-prefix + hot-tail `eth_getLogs` execution and configurable `--rpc.logs.max-block-range` / `--rpc.logs.max-subtopics`.
+- **Bidirectional Pruned-Node P2P Interop**:
+  - Advertise `LowestBlockNum` in P2P hello/chain-summary, return `LIGHT_NODE_SYNC_FAIL` for expired block fetch requests, and avoid selecting pruned peers for missing historical ranges.
+- **Expanded Debug Tracers & `debug_traceCall` Overrides**:
+  - Added `prestateTracer` (default + `diffMode`), `4byteTracer`, `callTracer` (`onlyTopCall`, `withLog`), `debug_traceCall` `stateOverrides` (supporting both legacy and Proposal-102 optimized storage layouts with `ContractMetadata` `CodeHash` sync), `finalized`/`input` handling, and cooperative RPC trace timeout enforcement across TVM, `VMActuator`, and nested calls.
+- **Zero-Replay OtterSync-Style Windowed Snapshot Bootstrap**:
+  - Added offline `gtron snapshot build-latest`, fail-closed `PagedDelegationCertified` manifest certification, mode-aware `--snapshot.fetch.mode` (`all|snap|archive|blocks|full|minimal|latest`), and windowed `full`/`minimal`/`blocks` restore with ETL-sorted derived index construction and local manifest reconciliation.
+- **Operator Diagnostics, Memory Budgeting & Observability**:
+  - Added `gtron_storageAlerts` JSON-RPC endpoint (with single shared MVCC snapshot across stage/freezer/MuHash checks), `gtron db verify-muhash`, multi-tier `gtron db inspect`, FD- and memory-bounded `.seg` reader sub-cache in `ImmutableReadCache` scaled to `GOMEMLIMIT`, live `blockbuffer` memory/layer Prometheus gauges, and block-expiry / pruned-peer / MuHash metrics and alert rules.
+
+### Performance
+
+- **TVM Hot-Path Execution**: Inlined non-fork-gated hot opcodes in `Interpreter.runBaseEnergy` with 3 MiB memory-limit parity, replaced per-call deep-copied legacy storage maps with undo-journaled pooled caches preserving exact Java `HashMap` collision replay, and embedded reusable `vmKeccak` + `transferBuf` buffers on `TVM`.
+- **StateDB & RawDB Storage Reads**: Added bounded per-`stateObject` committed 32B physical legacy storage row caching, zero-allocation `ReadStateKVLatestNoCopyInto` decoding into `StateDB.kvDecodeScratch`, and single atomic `GetWithPresence` in hot transaction-location lookups.
+- **Parallel Tx-Dup Precheck & `BLOCKHASH` Memo**: Overlapped durable duplicate-tx `chaindb` prechecks with parallel signature prewarm (guarded by `pendingTxIndex.PruneGeneration`), and added per-block strictly-authenticated `vmBlockHashMemo` + zero-copy `blockbuffer.Buffer.getNoCopyWithPresence`.
+
+### Fixed
+
+- **Online Ancient Freezer V2 Migration Read Safety**: Eliminated V2-to-V1 TOCTOU read races across `Ancient`, `AncientNoCopy`, `AncientRange` (including straddling V2→V1 suffix truncation), `HasAncient`, and `Tail` during concurrent online migration.
+- **Windowed Restore Derived Indexes via ETL**: Routed windowed chain-freezer restore derived index writes (`tx-`, `at-`, `tbi-`) through `etl.Collector`, avoiding Pebble L0 write amplification on large restores.
+- **Durable Stage Progress Ordering**: Bounded durable `StageTxLookup` and `StageStateHistoryIndex` publication strictly to durable `bc.db` `StageFinish` (eliminating transient `TxLookup ahead of Finish` critical stage alerts during async-commit catchup/restart while keeping unsolidified tail transactions covered by `pendingTxIndex`), and refreshed expired `PostingPruneWorker` proofs in place without resetting sweep progress.
+- **CI Test Determinism**: Aligned unsolidified `StageTxLookup` sync assertions, stabilized live TVM trace-timeout tests across fast CPUs, and read pre-handshake `DisconnectCodeTimeBanned` replies directly in `p2p` inbound-ban tests without racing writes against closed sockets.
+
+---
+
 ## [v0.9.0-rc.1] - 2026-12-08
 
 First public release candidate of `go-tron` (`gtron`), aligned to TRON **`GreatVoyage-v4.8.2.4`** (Mainnet block version `39`, Nile `40`) with `release_v4.8.3` and Zellic audit security hardening.

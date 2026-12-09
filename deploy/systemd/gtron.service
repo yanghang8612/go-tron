@@ -21,7 +21,7 @@ Environment=ZCASH_PARAMS_DIR=/data/gtron/params
 # Optional signed snapshot publisher/HTTP seed settings. Keep this environment
 # file root-owned 0600 and the referenced Ed25519 key root:java-tron 0640; never
 # put key material in ExecStart or this template.
-# See docs/dev/snapshot-bootstrap.md for the exact variables.
+# See docs/operations/snapshot-bootstrap.md for the exact variables.
 EnvironmentFile=-/etc/gtron/snapshot.env
 
 # Go runtime
@@ -79,7 +79,7 @@ LimitNOFILE=131072
 # limit is the selected mainnet cold-history budget. Keep the Go
 # runtime soft limit at 8 GiB. The 12 GiB Pebble budget splits into 11.5 GiB
 # hot / 0.5 GiB history; memtable reservations reduce actual block-cache targets.
-# These are not additive RSS bounds. See docs/superpowers/specs/2026-10-15-pebble-data-cache-budget.md.
+# These are not additive RSS bounds. See docs/archive/specs/2026-10-15-pebble-data-cache-budget.md.
 MemoryLimit=40G
 
 [Install]
