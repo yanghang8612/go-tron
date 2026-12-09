@@ -970,6 +970,28 @@ func TestProbeStatusReturnsCapacityAndRTT(t *testing.T) {
 	}
 }
 
+func readPreHandshakeHelloCode(t *testing.T, addr string) int32 {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	code, respBytes, err := ReadMsg(conn)
+	if err != nil {
+		t.Fatalf("read pre-handshake hello reply: %v", err)
+	}
+	if code != MsgLibp2pHello {
+		t.Fatalf("expected Hello reply (0xFD), got %#x", code)
+	}
+	resp, err := ParseHello(respBytes)
+	if err != nil {
+		t.Fatalf("parse pre-handshake hello reply: %v", err)
+	}
+	return resp.Code
+}
+
 func sendInboundHelloExpectCode(t *testing.T, addr string, networkID int32, nodeID []byte) int32 {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", addr, time.Second)
@@ -1045,7 +1067,10 @@ func TestServerInboundBanAndTrustBypass(t *testing.T) {
 		t.Fatalf("expected srv peer count 0 after client disconnect, got %d", srv.PeerCount())
 	}
 
-	if got := sendInboundHelloExpectCode(t, srv.ListenAddr(), 1, discover.GenerateNodeID()); got != DisconnectCodeTimeBanned {
+	// Banned IPs are rejected pre-handshake (server writes Hello(TimeBanned)
+	// and closes without reading), so read the rejection directly instead of
+	// racing WriteMsg against the closed socket.
+	if got := readPreHandshakeHelloCode(t, srv.ListenAddr()); got != DisconnectCodeTimeBanned {
 		t.Fatalf("immediate reconnect hello code = %d, want DisconnectCodeTimeBanned (%d)", got, DisconnectCodeTimeBanned)
 	}
 

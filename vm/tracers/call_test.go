@@ -346,6 +346,23 @@ func TestPrestateTracerDefaultAndDiffModeAndTraceDeadline(t *testing.T) {
 	}
 }
 
+type nestedDeadlineWaitTracer struct {
+	vm.Tracer
+	deadline    time.Time
+	targetDepth int
+	waited      bool
+}
+
+func (d *nestedDeadlineWaitTracer) CaptureState(pc uint64, op vm.OpCode, energy, cost uint64, scope *vm.ScopeContext, rData []byte, depth int, err error) {
+	if !d.waited && depth >= d.targetDepth {
+		d.waited = true
+		if rem := time.Until(d.deadline); rem > 0 {
+			time.Sleep(rem + 2*time.Millisecond)
+		}
+	}
+	d.Tracer.CaptureState(pc, op, energy, cost, scope, rData, depth, err)
+}
+
 func TestPrestateTracerSelfDestructStaticCallAndNestedTimeout(t *testing.T) {
 	// 1. V2: Nested CALL into an infinite-loop callee must propagate
 	// vm.ErrTraceTimeout out of the outer CALL rather than swallowing it into 0.
@@ -384,11 +401,20 @@ func TestPrestateTracerSelfDestructStaticCallAndNestedTimeout(t *testing.T) {
 
 	trTimeout, _ := tracers.New(&tracers.TraceConfig{})
 	cfgTimeout := vm.NewTVMConfig(1, dp)
-	cfgTimeout.Tracer = trTimeout
-	cfgTimeout.TraceDeadline = time.Now().Add(20 * time.Millisecond)
+	nestedDeadline := time.Now().Add(50 * time.Millisecond)
+	waitNested := &nestedDeadlineWaitTracer{
+		Tracer:      trTimeout,
+		deadline:    nestedDeadline,
+		targetDepth: 2,
+	}
+	cfgTimeout.Tracer = waitNested
+	cfgTimeout.TraceDeadline = nestedDeadline
 	evmTimeout := vm.NewTVM(sdb, dp, owner, 1, 1000, tcommon.Address{}, 1, cfgTimeout)
 	if _, _, err := evmTimeout.Call(owner, callerAddr, nil, 10_000_000, 0); !errors.Is(err, vm.ErrTraceTimeout) {
 		t.Fatalf("nested CALL timeout err = %v, want vm.ErrTraceTimeout", err)
+	}
+	if !waitNested.waited {
+		t.Fatal("expected nested CALL timeout test to enter depth >= 2 before timing out")
 	}
 
 	// 2. V4: SELFDESTRUCT captures beneficiary PRE-transfer balance in both

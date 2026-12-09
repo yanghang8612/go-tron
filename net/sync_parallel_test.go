@@ -112,8 +112,21 @@ func TestMultiPeerSyncBuffersOutOfOrderBlocks(t *testing.T) {
 	}
 	assertSyncPipelineProgress(t, bc.DB(), block2)
 	ss.derivedWG.Wait()
-	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageTxLookup); err != nil || !ok || row.BlockNum != block2.Number() || !row.HasBlockHash || row.BlockHash != block2.Hash() {
-		t.Fatalf("tx lookup stage = %+v ok=%v err=%v, want block2 hash-bound", row, ok, err)
+	// Blocks 1..2 are still unsolidified on makeTestChain (no active witnesses,
+	// so durable StageFinish stays at genesis #0). Durable StageTxLookup must
+	// remain bounded by durable StageFinish rather than advancing ahead of it.
+	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageTxLookup); err != nil || !ok || row.BlockNum != 0 || !row.HasBlockHash || row.BlockHash != parent {
+		t.Fatalf("tx lookup stage = %+v ok=%v err=%v, want genesis hash-bound while blocks 1..2 are unsolidified", row, ok, err)
+	}
+	stages := make(map[rawdb.StageID]rawdb.StageProgress)
+	if err := rawdb.IterateStageProgress(bc.DB(), func(row rawdb.StageProgress) (bool, error) {
+		stages[row.Stage] = row
+		return true, nil
+	}); err != nil {
+		t.Fatalf("IterateStageProgress: %v", err)
+	}
+	if issues := rawdb.CheckStageProgressOrder(stages); len(issues) != 0 {
+		t.Fatalf("durable stage order issues after buffered range drain: %+v", issues)
 	}
 	for _, block := range []*types.Block{block1, block2} {
 		if _, ok, err := rawdb.ReadSyncStagedBlock(bc.DB(), block.Number()); err != nil || ok {

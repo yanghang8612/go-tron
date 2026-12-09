@@ -114,18 +114,23 @@ func buildWitnessBlock(t *testing.T, number uint64, parent tcommon.Hash, witness
 	})
 }
 
-func waitForStateHistoryIndexBlock(t *testing.T, db ethdb.KeyValueReader, want uint64, timeout time.Duration) {
+func waitForStageProgressBlock(t *testing.T, db ethdb.KeyValueReader, stage rawdb.StageID, want uint64, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		row, ok, err := rawdb.ReadStageProgressRow(db, rawdb.StageStateHistoryIndex)
+		row, ok, err := rawdb.ReadStageProgressRow(db, stage)
 		if err == nil && ok && row.BlockNum >= want {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	row, ok, err := rawdb.ReadStageProgressRow(db, rawdb.StageStateHistoryIndex)
-	t.Fatalf("StageStateHistoryIndex did not reach %d within %v: row=%+v ok=%v err=%v", want, timeout, row, ok, err)
+	row, ok, err := rawdb.ReadStageProgressRow(db, stage)
+	t.Fatalf("%s did not reach %d within %v: row=%+v ok=%v err=%v", stage, want, timeout, row, ok, err)
+}
+
+func waitForStateHistoryIndexBlock(t *testing.T, db ethdb.KeyValueReader, want uint64, timeout time.Duration) {
+	t.Helper()
+	waitForStageProgressBlock(t, db, rawdb.StageStateHistoryIndex, want, timeout)
 }
 
 func TestSyncServiceSteadyDerivedStagesCatchUpStateHistoryIndexInLiveGossip(t *testing.T) {
@@ -166,6 +171,7 @@ func TestSyncServiceSteadyDerivedStagesCatchUpStateHistoryIndexInLiveGossip(t *t
 	defer ss.Stop()
 
 	waitForStateHistoryIndexBlock(t, bc.DB(), 1, 5*time.Second)
+	waitForStageProgressBlock(t, bc.DB(), rawdb.StageTxLookup, 1, 5*time.Second)
 
 	// Step 4: Continue live gossip without any sync session (blocks 4 & 5 push
 	// solidified to 3). Steady-state ticker must keep advancing StageStateHistoryIndex
@@ -183,7 +189,11 @@ func TestSyncServiceSteadyDerivedStagesCatchUpStateHistoryIndexInLiveGossip(t *t
 	}
 
 	waitForStateHistoryIndexBlock(t, bc.DB(), 3, 5*time.Second)
+	waitForStageProgressBlock(t, bc.DB(), rawdb.StageTxLookup, 3, 5*time.Second)
 	bc.WaitForFlushSettled()
+	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageTxLookup); err != nil || !ok || row.BlockNum != 3 || !row.HasBlockHash || row.BlockHash != b3.Hash() {
+		t.Fatalf("StageTxLookup after solidify 3 = %+v ok=%v err=%v, want block 3 hash-bound", row, ok, err)
+	}
 
 	// Verify every state change across bulk-synced block 1 and repacked
 	// live-gossip blocks 2..3 is indexed in strictly increasing, duplicate-free

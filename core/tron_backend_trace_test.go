@@ -730,14 +730,32 @@ func TestTraceCallContext_StateOverridesProposal102AndExtCodeHash(t *testing.T) 
 	}
 }
 
+type deadlineWaitTracer struct {
+	vm.Tracer
+	deadline time.Time
+	waited   bool
+}
+
+func (d *deadlineWaitTracer) CaptureState(pc uint64, op vm.OpCode, energy, cost uint64, scope *vm.ScopeContext, rData []byte, depth int, err error) {
+	if !d.waited {
+		d.waited = true
+		if rem := time.Until(d.deadline); rem > 0 {
+			time.Sleep(rem + 2*time.Millisecond)
+		}
+	}
+	d.Tracer.CaptureState(pc, op, energy, cost, scope, rData, depth, err)
+}
+
 func TestTraceTransactionContext_PropagatesTraceTimeout(t *testing.T) {
 	b, block, contracts, _ := newMultiTxTraceBackend(t)
 	callTracer := "callTracer"
 	txHash := block.Transactions()[0].Hash()
 	// 1. Direct ProcessBlockTracedContext against an infinite-loop bytecode
-	// with a live 15ms deadline enters VMActuator.executeTrigger -> vm.Interpreter.Run
+	// with a live deadline enters VMActuator.executeTrigger -> vm.Interpreter.Run
 	// and proves V1: VMActuator propagates vm.ErrTraceTimeout rather than
-	// swallowing it into ContractRet.
+	// swallowing it into ContractRet. Waiting past the deadline on the first
+	// traced opcode guarantees the interpreter hits ErrTraceTimeout on step 256
+	// instead of racing OUT_OF_ENERGY on fast CPUs.
 	_, storedBlock, txIndex, ok, err := rawdb.ReadTransactionByHashStrict(b.chain.chaindb, txHash[:])
 	if err != nil || !ok {
 		t.Fatalf("ReadTransactionByHashStrict: ok=%v err=%v", ok, err)
@@ -765,13 +783,18 @@ func TestTraceTransactionContext_PropagatesTraceTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	shortCtx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	deadline := time.Now().Add(50 * time.Millisecond)
+	shortCtx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
+	waitTracer := &deadlineWaitTracer{Tracer: tr, deadline: deadline}
 	_, perr := ProcessBlockTracedContext(shortCtx, statedbCopy, dp, storedBlock, b.chain.vmKV(b.chain.buffer),
 		b.chain.ActiveWitnesses(), b.chain.GenesisTimestamp(), b.chain.Config().EnergyLimitForkBlockNum(),
-		false, b.chain.versionPassCache, txIndex, tr, b.chain.effectiveGenesisHash())
+		false, b.chain.versionPassCache, txIndex, waitTracer, b.chain.effectiveGenesisHash())
+	if !waitTracer.waited {
+		t.Fatalf("expected trace deadline test to enter vm.Interpreter.Run before timing out (err=%v)", perr)
+	}
 	if !errors.Is(perr, vm.ErrTraceTimeout) {
-		t.Fatalf("ProcessBlockTracedContext(15ms loop) err = %v, want vm.ErrTraceTimeout (V1)", perr)
+		t.Fatalf("ProcessBlockTracedContext(live loop) err = %v, want vm.ErrTraceTimeout (V1)", perr)
 	}
 
 	// 2. End-to-end TraceTransactionContext also aborts cleanly on expired context.
