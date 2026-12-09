@@ -25,6 +25,7 @@ type NodeSources struct {
 	Syncing                   func() bool
 	SyncRemainingBlocks       func() (int64, bool)
 	P2PTraffic                func() (tcpInBytes, tcpOutBytes, tcpInPkts, tcpOutPkts, udpInBytes, udpOutBytes, udpInPkts, udpOutPkts int64)
+	APIRateLimitStats         func() (allowed, rejEndpoint, rejIP, rejGlobal, httpRej, jsonrpcRej, grpcRej uint64)
 }
 
 // NodeCollector periodically publishes the most useful operator-level node
@@ -51,6 +52,13 @@ type NodeCollector struct {
 	udpOutBytes     *metrics.Gauge
 	udpInPackets    *metrics.Gauge
 	udpOutPackets   *metrics.Gauge
+	rlAllowed       *metrics.Gauge
+	rlRejEndpoint   *metrics.Gauge
+	rlRejIP         *metrics.Gauge
+	rlRejGlobal     *metrics.Gauge
+	rlHTTPRej       *metrics.Gauge
+	rlJSONRPCRej    *metrics.Gauge
+	rlGRPCRej       *metrics.Gauge
 
 	mu       sync.Mutex
 	started  bool
@@ -86,6 +94,13 @@ func newNodeCollector(sources NodeSources, registry metrics.Registry, interval t
 		udpOutBytes:     metrics.NewRegisteredGauge("p2p/traffic/udp/out/bytes", registry),
 		udpInPackets:    metrics.NewRegisteredGauge("p2p/traffic/udp/in/packets", registry),
 		udpOutPackets:   metrics.NewRegisteredGauge("p2p/traffic/udp/out/packets", registry),
+		rlAllowed:       metrics.NewRegisteredGauge("api/ratelimit/allowed", registry),
+		rlRejEndpoint:   metrics.NewRegisteredGauge("api/ratelimit/rejected/endpoint", registry),
+		rlRejIP:         metrics.NewRegisteredGauge("api/ratelimit/rejected/ip", registry),
+		rlRejGlobal:     metrics.NewRegisteredGauge("api/ratelimit/rejected/global", registry),
+		rlHTTPRej:       metrics.NewRegisteredGauge("api/ratelimit/http/rejected", registry),
+		rlJSONRPCRej:    metrics.NewRegisteredGauge("api/ratelimit/jsonrpc/rejected", registry),
+		rlGRPCRej:       metrics.NewRegisteredGauge("api/ratelimit/grpc/rejected", registry),
 		stop:            make(chan struct{}),
 		done:            make(chan struct{}),
 	}
@@ -189,6 +204,16 @@ func (c *NodeCollector) collect() {
 		c.udpOutBytes.Update(uoB)
 		c.udpInPackets.Update(uiP)
 		c.udpOutPackets.Update(uoP)
+	}
+	if c.sources.APIRateLimitStats != nil {
+		allowed, rejEp, rejIP, rejGl, httpRej, jrpcRej, grpcRej := c.sources.APIRateLimitStats()
+		c.rlAllowed.Update(clampUint64(allowed))
+		c.rlRejEndpoint.Update(clampUint64(rejEp))
+		c.rlRejIP.Update(clampUint64(rejIP))
+		c.rlRejGlobal.Update(clampUint64(rejGl))
+		c.rlHTTPRej.Update(clampUint64(httpRej))
+		c.rlJSONRPCRej.Update(clampUint64(jrpcRej))
+		c.rlGRPCRej.Update(clampUint64(grpcRej))
 	}
 }
 

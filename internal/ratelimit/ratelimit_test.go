@@ -1,0 +1,435 @@
+package ratelimit
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
+)
+
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newFakeClock() *fakeClock {
+	return &fakeClock{now: time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+func TestParseRuleSpec(t *testing.T) {
+	r, err := ParseRuleSpec("GetAccountServlet:IPQPSRateLimiterAdapter:qps=2.5")
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if r.Component != "GetAccountServlet" || r.Strategy != AdapterIPQPS || r.ParamString != "qps=2.5" {
+		t.Fatalf("unexpected rule: %+v", r)
+	}
+
+	r2, err := ParseRuleSpec("/wallet/getnowblock:GlobalPreemptibleAdapter")
+	if err != nil {
+		t.Fatalf("unexpected err for default params: %v", err)
+	}
+	if r2.Component != "/wallet/getnowblock" || r2.Strategy != AdapterGlobalPreemptible || r2.ParamString != "" {
+		t.Fatalf("unexpected rule2: %+v", r2)
+	}
+
+	for _, bad := range []string{"", "onlyone", ":QpsRateLimiterAdapter:qps=1", "comp:UnknownAdapter:qps=1"} {
+		if _, err := ParseRuleSpec(bad); err == nil {
+			t.Fatalf("expected error for invalid rule %q", bad)
+		}
+	}
+}
+
+func TestHTTPComponentName(t *testing.T) {
+	cases := map[string]string{
+		"/wallet/getaccount":                   "GetAccountServlet",
+		"/wallet/createtransaction":            "TransferServlet",
+		"/wallet/broadcasttransaction":         "BroadcastServlet",
+		"/wallet/getmemofee":                   "GetMemoFeePricesServlet",
+		"/wallet/getapprovedlist":              "GetTransactionApprovedListServlet",
+		"/wallet/getsignweight":                "GetTransactionSignWeightServlet",
+		"/wallet/candelegateresource":          "GetCanDelegatedMaxSizeServlet",
+		"/wallet/getcandelegatedmaxsize":       "GetCanDelegatedMaxSizeServlet",
+		"/wallet/getmarketordersfromaccount":   "GetMarketOrderByAccountServlet",
+		"/wallet/getblockbalancetrace":         "GetBlockBalanceServlet",
+		"/walletsolidity/getaccount":           "GetAccountOnSolidityServlet",
+		"/walletpbft/getaccount":               "GetAccountOnPBFTServlet",
+		"/walletsolidity/getnowblock":          "GetNowBlockOnSolidityServlet",
+		"/walletpbft/triggerconstantcontract":  "TriggerConstantContractOnPBFTServlet",
+		"/jsonrpc":                             "JsonRpcServlet",
+		"/":                                    "JsonRpcServlet",
+		"GetAccountServlet":                    "GetAccountServlet",
+		"GetAccountOnSolidityServlet":          "GetAccountOnSolidityServlet",
+		"/custom/unknown":                      "/custom/unknown",
+	}
+	for in, want := range cases {
+		if got := HTTPComponentName(in); got != want {
+			t.Errorf("HTTPComponentName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestSmoothRateLimiter_TryAcquireAndBurst(t *testing.T) {
+	clk := newFakeClock()
+	// 2 QPS => stableInterval = 500ms, maxPermits = 2.0
+	lim := newSmoothRateLimiter(2.0, clk.Now)
+
+	// First permit succeeds immediately and advances nextFreeTicket by 500ms.
+	if !lim.TryAcquire() {
+		t.Fatal("first TryAcquire should succeed")
+	}
+	// Immediate second call must fail in non-blocking mode.
+	if lim.TryAcquire() {
+		t.Fatal("immediate second TryAcquire should fail")
+	}
+
+	// After 500ms, next permit succeeds.
+	clk.Advance(500 * time.Millisecond)
+	if !lim.TryAcquire() {
+		t.Fatal("TryAcquire after 500ms should succeed")
+	}
+
+	// After 2s idle (capped at 1s = 2 stored permits), 3 rapid calls succeed:
+	// call 1 spends 1 stored (1 left), call 2 spends 1 stored (0 left), call 3 borrows 1 fresh (nextFree=+500ms).
+	clk.Advance(2 * time.Second)
+	for i := 0; i < 3; i++ {
+		if !lim.TryAcquire() {
+			t.Fatalf("burst call %d should succeed", i)
+		}
+	}
+	if lim.TryAcquire() {
+		t.Fatal("4th call after burst exhaustion should fail")
+	}
+}
+
+func TestManager_PerEndpointCheckedBeforeGlobal(t *testing.T) {
+	clk := newFakeClock()
+	cfg := DefaultConfig()
+	cfg.GlobalQPS = 1.0
+	cfg.GlobalIPQPS = 1.0
+	cfg.GlobalAPIQPS = 100.0
+	cfg.APINonBlocking = true
+	cfg.NowFunc = clk.Now
+	cfg.HTTPRules = []Rule{
+		{Component: "GetAccountServlet", Strategy: AdapterQps, ParamString: "qps=1"},
+	}
+
+	mgr, err := NewManager(cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Request 1 to GetAccount consumes endpoint(1) + globalIP(1) + global(1).
+	if _, tier, ok := mgr.AcquireHTTP(context.Background(), "/wallet/getaccount", "10.0.0.1"); !ok || tier != RejectNone {
+		t.Fatalf("first request expected allow, got ok=%v tier=%q", ok, tier)
+	}
+
+	// Advance clock by 1s so global resets, then consume GetAccount once more via another IP
+	// Wait: simpler test — consume GetAccount endpoint via IP1 when global has 2 QPS!
+	cfg2 := DefaultConfig()
+	cfg2.GlobalQPS = 1.0
+	cfg2.GlobalIPQPS = 1.0
+	cfg2.GlobalAPIQPS = 100.0
+	cfg2.APINonBlocking = true
+	cfg2.NowFunc = clk.Now
+	cfg2.HTTPRules = []Rule{
+		{Component: "/wallet/getaccount", Strategy: AdapterQps, ParamString: "qps=1"},
+	}
+	mgr2, err := NewManager(cfg2)
+	if err != nil {
+		t.Fatalf("NewManager2: %v", err)
+	}
+
+	// Consume endpoint on /wallet/getaccount from IP A.
+	if _, _, ok := mgr2.AcquireHTTP(context.Background(), "/wallet/getaccount", "10.0.0.1"); !ok {
+		t.Fatal("first acquire should pass")
+	}
+	// Advance 1s so global QPS is fresh, then check:
+	// First reject on /wallet/getaccount (still fresh? No, endpoint also refilled).
+	// Instead use GlobalPreemptible permit=1 held by request 1!
+	cfg3 := DefaultConfig()
+	cfg3.GlobalQPS = 1.0
+	cfg3.GlobalIPQPS = 10.0
+	cfg3.GlobalAPIQPS = 10.0
+	cfg3.APINonBlocking = true
+	cfg3.NowFunc = clk.Now
+	cfg3.HTTPRules = []Rule{
+		{Component: "GetNowBlockServlet", Strategy: AdapterGlobalPreemptible, ParamString: "permit=1"},
+	}
+	mgr3, err := NewManager(cfg3)
+	if err != nil {
+		t.Fatalf("NewManager3: %v", err)
+	}
+
+	rel1, _, ok := mgr3.AcquireHTTP(context.Background(), "/wallet/getnowblock", "10.0.0.1")
+	if !ok || rel1 == nil {
+		t.Fatal("first preemptible request should succeed with non-nil release")
+	}
+	defer rel1()
+
+	// Refill global QPS completely while permit=1 is still held.
+	clk.Advance(2 * time.Second)
+
+	// Second request to /wallet/getnowblock must be rejected at endpoint tier
+	// WITHOUT consuming the fresh global QPS token!
+	if _, tier, ok := mgr3.AcquireHTTP(context.Background(), "/wallet/getnowblock", "10.0.0.2"); ok || tier != RejectEndpoint {
+		t.Fatalf("expected RejectEndpoint, got ok=%v tier=%q", ok, tier)
+	}
+
+	// Because endpoint rejected first, a different endpoint MUST still get the global token!
+	if _, tier, ok := mgr3.AcquireHTTP(context.Background(), "/wallet/getaccount", "10.0.0.2"); !ok || tier != RejectNone {
+		t.Fatalf("different endpoint should still have global quota, got ok=%v tier=%q", ok, tier)
+	}
+}
+
+func TestManager_PreemptibleReleasedWhenGlobalRejects(t *testing.T) {
+	clk := newFakeClock()
+	cfg := DefaultConfig()
+	cfg.GlobalQPS = 1.0
+	cfg.GlobalIPQPS = 10.0
+	cfg.GlobalAPIQPS = 10.0
+	cfg.APINonBlocking = true
+	cfg.NowFunc = clk.Now
+	cfg.HTTPRules = []Rule{
+		{Component: "GetNowBlockServlet", Strategy: AdapterGlobalPreemptible, ParamString: "permit=1"},
+	}
+
+	mgr, err := NewManager(cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Exhaust global QPS via another endpoint first.
+	if _, _, ok := mgr.AcquireHTTP(context.Background(), "/wallet/getaccount", "10.0.0.1"); !ok {
+		t.Fatal("expected first call to exhaust global QPS")
+	}
+
+	// Now call preemptible endpoint: acquires permit=1, then global rejects -> MUST release permit=1!
+	if rel, tier, ok := mgr.AcquireHTTP(context.Background(), "/wallet/getnowblock", "10.0.0.2"); ok || tier != RejectGlobal || rel != nil {
+		t.Fatalf("expected RejectGlobal with nil release, got ok=%v tier=%q hasRel=%v", ok, tier, rel != nil)
+	}
+
+	// Refill global QPS: preemptible endpoint MUST succeed immediately (proving zero semaphore leak!).
+	clk.Advance(1 * time.Second)
+	rel, tier, ok := mgr.AcquireHTTP(context.Background(), "/wallet/getnowblock", "10.0.0.2")
+	if !ok || tier != RejectNone || rel == nil {
+		t.Fatalf("expected allow after global refill (no semaphore leak), got ok=%v tier=%q", ok, tier)
+	}
+	// Double release must be safe (sync.Once).
+	rel()
+	rel()
+}
+
+func TestManager_SharedGlobalQuotaAcrossProtocols(t *testing.T) {
+	clk := newFakeClock()
+	cfg := DefaultConfig()
+	cfg.GlobalQPS = 1.0
+	cfg.GlobalIPQPS = 100.0
+	cfg.GlobalAPIQPS = 100.0
+	cfg.APINonBlocking = true
+	cfg.NowFunc = clk.Now
+
+	mgr, err := NewManager(cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Consume global quota via HTTP.
+	httpSrv := mgr.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/wallet/getnowblock", nil)
+	req.RemoteAddr = "10.0.0.1:12345"
+	httpSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("expected HTTP allow, got status=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// JSON-RPC must now be rejected with java-tron's exact wire response!
+	jrpcSrv := mgr.JSONRPCMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("downstream JSON-RPC handler should not be invoked when rate limited")
+	}))
+	jrec := httptest.NewRecorder()
+	jreq := httptest.NewRequest(http.MethodPost, "/jsonrpc", strings.NewReader(`{"jsonrpc":"2.0","method":"eth_blockNumber","id":1}`))
+	jreq.RemoteAddr = "10.0.0.2:54321"
+	jrpcSrv.ServeHTTP(jrec, jreq)
+	if jrec.Code != http.StatusOK {
+		t.Fatalf("expected HTTP 200 (java-tron RateLimiterServlet parity), got %d", jrec.Code)
+	}
+	if ct := jrec.Header().Get("Content-Type"); ct != RateLimitContentType {
+		t.Fatalf("expected Content-Type %q, got %q", RateLimitContentType, ct)
+	}
+	if got := strings.TrimSpace(jrec.Body.String()); got != `{"Error":"lack of computing resources"}` {
+		t.Fatalf("unexpected rate-limit body: %q", got)
+	}
+
+	// gRPC must also be rejected with codes.ResourceExhausted!
+	unary := mgr.GRPCUnaryInterceptor()
+	gctx := peer.NewContext(context.Background(), &peer.Peer{
+		Addr: &net.TCPAddr{IP: net.ParseIP("10.0.0.3"), Port: 9999},
+	})
+	_, gerr := unary(gctx, nil, &grpc.UnaryServerInfo{FullMethod: "/protocol.Wallet/GetNowBlock"}, func(ctx context.Context, req interface{}) (interface{}, error) {
+		t.Fatal("gRPC handler should not run when rate limited")
+		return nil, nil
+	})
+	if status.Code(gerr) != codes.ResourceExhausted {
+		t.Fatalf("expected codes.ResourceExhausted, got %v", gerr)
+	}
+
+	stats := mgr.Stats()
+	if stats.HTTPAllowed != 1 || stats.JSONRPCRejected != 1 || stats.GRPCRejected != 1 || stats.RejectedGlobalTotal != 2 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+}
+
+func TestManager_TrustProxyHeaders(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/wallet/getnowblock", nil)
+	req.RemoteAddr = "192.168.1.10:5555"
+	req.Header.Set("X-Forwarded-For", "1.2.3.4, 5.6.7.8")
+
+	cfgUntrusted := DefaultConfig()
+	mgrUntrusted, _ := NewManager(cfgUntrusted)
+	if ip := mgrUntrusted.ClientIP(req); ip != "192.168.1.10" {
+		t.Fatalf("untrusted proxy should use RemoteAddr, got %q", ip)
+	}
+
+	cfgTrusted := DefaultConfig()
+	cfgTrusted.TrustProxyHeaders = true
+	mgrTrusted, _ := NewManager(cfgTrusted)
+	if ip := mgrTrusted.ClientIP(req); ip != "1.2.3.4" {
+		t.Fatalf("trusted proxy should use leftmost X-Forwarded-For, got %q", ip)
+	}
+}
+
+func TestIPLimiterCache_LRUAndTTL(t *testing.T) {
+	clk := newFakeClock()
+	cache := newIPLimiterCache(2, 10*time.Second, 1.0, clk.Now)
+
+	l1 := cache.getOrCreate("1.1.1.1")
+	_ = cache.getOrCreate("2.2.2.2")
+	if cache.Len() != 2 {
+		t.Fatalf("expected len 2, got %d", cache.Len())
+	}
+	// Touch 1.1.1.1 so 2.2.2.2 becomes LRU.
+	if got := cache.getOrCreate("1.1.1.1"); got != l1 {
+		t.Fatal("expected same limiter instance before TTL")
+	}
+	// Adding 3.3.3.3 evicts 2.2.2.2.
+	_ = cache.getOrCreate("3.3.3.3")
+	if cache.Len() != 2 {
+		t.Fatalf("expected len capped at 2, got %d", cache.Len())
+	}
+	// Advance past TTL: 1.1.1.1 gets fresh instance.
+	clk.Advance(11 * time.Second)
+	if got := cache.getOrCreate("1.1.1.1"); got == l1 {
+		t.Fatal("expected fresh limiter after TTL expiry")
+	}
+}
+
+func TestManager_BlockingPreemptibleTimeoutAndConcurrency(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.APINonBlocking = false
+	cfg.PreemptibleAcquireTimeout = 60 * time.Millisecond
+	cfg.RPCRules = []Rule{
+		{Component: "protocol.Wallet/GetNowBlock", Strategy: AdapterGlobalPreemptible, ParamString: "permit=2"},
+	}
+
+	mgr, err := NewManager(cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	rel1, _, ok1 := mgr.AcquireGRPC(context.Background(), "/protocol.Wallet/GetNowBlock", "10.0.0.1")
+	rel2, _, ok2 := mgr.AcquireGRPC(context.Background(), "/protocol.Wallet/GetNowBlock", "10.0.0.2")
+	if !ok1 || !ok2 {
+		t.Fatal("first two permits should succeed")
+	}
+
+	// Third caller blocks and times out after ~60ms because permits remain held.
+	start := time.Now()
+	_, tier, ok3 := mgr.AcquireGRPC(context.Background(), "/protocol.Wallet/GetNowBlock", "10.0.0.3")
+	elapsed := time.Since(start)
+	if ok3 || tier != RejectEndpoint {
+		t.Fatalf("expected timeout RejectEndpoint, got ok=%v tier=%q", ok3, tier)
+	}
+	if elapsed < 40*time.Millisecond {
+		t.Fatalf("expected blocking wait near 60ms, returned too fast in %v", elapsed)
+	}
+
+	// Fourth caller succeeds once rel1 is released mid-wait.
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		rel1()
+	}()
+	rel4, _, ok4 := mgr.AcquireGRPC(context.Background(), "/protocol.Wallet/GetNowBlock", "10.0.0.4")
+	if !ok4 || rel4 == nil {
+		t.Fatal("expected 4th caller to acquire released permit")
+	}
+	rel2()
+	rel4()
+}
+
+func TestManager_ConcurrentRace(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.GlobalQPS = 10000
+	cfg.GlobalIPQPS = 5000
+	cfg.GlobalAPIQPS = 5000
+	cfg.APINonBlocking = true
+	cfg.HTTPRules = []Rule{
+		{Component: "GetAccountServlet", Strategy: AdapterIPQPS, ParamString: "qps=100"},
+		{Component: "GetNowBlockServlet", Strategy: AdapterGlobalPreemptible, ParamString: "permit=4"},
+	}
+	mgr, err := NewManager(cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	var okCount atomic.Int64
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			ip := "10.0.0." + string(rune('1'+id%5))
+			for i := 0; i < 50; i++ {
+				rel, _, ok := mgr.AcquireHTTP(context.Background(), "/wallet/getnowblock", ip)
+				if ok {
+					okCount.Add(1)
+					if rel != nil {
+						rel()
+					}
+				}
+				_, _, _ = mgr.AcquireHTTP(context.Background(), "/wallet/getaccount", ip)
+				_, _, _ = mgr.AcquireGRPC(context.Background(), "/protocol.Wallet/GetAccount", ip)
+			}
+		}(g)
+	}
+	wg.Wait()
+	if okCount.Load() == 0 {
+		t.Fatal("expected some concurrent acquisitions to succeed")
+	}
+}

@@ -28,6 +28,19 @@ func makeNodeConfigFlagSet(t *testing.T, argv []string) *cli.Context {
 		jsonrpcPortFlag,
 		grpcPortFlag,
 		grpcMaxConcurrentStreamsFlag,
+		rpcLogsMaxBlockRangeFlag,
+		rpcLogsMaxSubTopicsFlag,
+		rpcMaxBatchSizeFlag,
+		rpcMaxResponseSizeFlag,
+		rpcMaxRequestSizeFlag,
+		rateLimitDisableFlag,
+		rateLimitGlobalQPSFlag,
+		rateLimitGlobalIPQPSFlag,
+		rateLimitGlobalAPIQPSFlag,
+		rateLimitAPINonBlockingFlag,
+		rateLimitTrustProxyHeadersFlag,
+		rateLimitHTTPFlag,
+		rateLimitRPCFlag,
 		pprofPortFlag,
 		pprofAddrFlag,
 		metricsEnabledFlag,
@@ -120,6 +133,48 @@ func TestMakeConfigGRPCAndVMTimeout(t *testing.T) {
 	}))
 	if cfg.GRPCMaxConcurrentStreams != 25 || cfg.ConstantCallTimeoutMs != 250 {
 		t.Fatalf("configured gRPC streams %d, VM timeout %d", cfg.GRPCMaxConcurrentStreams, cfg.ConstantCallTimeoutMs)
+	}
+}
+
+func TestMakeConfigRateLimitAndJSONRPCLimits(t *testing.T) {
+	cfg := makeConfig(makeNodeConfigFlagSet(t, nil))
+	if cfg.RPCMaxBatchSize != 100 || cfg.RPCMaxResponseSize != 25*1024*1024 || cfg.RPCMaxRequestSize != 4*1024*1024 {
+		t.Fatalf("unexpected default JSON-RPC limits: batch=%d resp=%d req=%d",
+			cfg.RPCMaxBatchSize, cfg.RPCMaxResponseSize, cfg.RPCMaxRequestSize)
+	}
+	if cfg.RateLimitDisabled || cfg.RateLimitGlobalQPS != 50000 || cfg.RateLimitGlobalIPQPS != 10000 || cfg.RateLimitGlobalAPIQPS != 1000 {
+		t.Fatalf("unexpected default rate limit config: %+v", cfg)
+	}
+	mgr, err := buildRateLimitManager(cfg)
+	if err != nil || !mgr.Enabled() {
+		t.Fatalf("expected enabled default rate limit manager, err=%v", err)
+	}
+
+	cfgOff := makeConfig(makeNodeConfigFlagSet(t, []string{"--ratelimit.disable"}))
+	mgrOff, err := buildRateLimitManager(cfgOff)
+	if err != nil || mgrOff != nil {
+		t.Fatalf("expected nil manager when disabled, mgr=%v err=%v", mgrOff, err)
+	}
+
+	cfgCustom := makeConfig(makeNodeConfigFlagSet(t, []string{
+		"--ratelimit.global-qps", "200",
+		"--ratelimit.global-ip-qps", "50",
+		"--ratelimit.global-api-qps", "25",
+		"--ratelimit.api-non-blocking",
+		"--ratelimit.trust-proxy-headers",
+		"--ratelimit.http", "GetAccountServlet:IPQPSRateLimiterAdapter:qps=5",
+		"--ratelimit.rpc", "protocol.Wallet/GetNowBlock:GlobalPreemptibleAdapter:permit=2",
+	}))
+	mgrCustom, err := buildRateLimitManager(cfgCustom)
+	if err != nil || !mgrCustom.Enabled() {
+		t.Fatalf("expected valid custom rate limit manager, err=%v", err)
+	}
+
+	cfgBad := makeConfig(makeNodeConfigFlagSet(t, []string{
+		"--ratelimit.http", "GetAccountServlet:NoSuchAdapter:qps=5",
+	}))
+	if _, err := buildRateLimitManager(cfgBad); err == nil {
+		t.Fatal("expected error for invalid rate limit strategy")
 	}
 }
 

@@ -41,6 +41,7 @@ import (
 	"github.com/tronprotocol/go-tron/internal/grpcapi"
 	"github.com/tronprotocol/go-tron/internal/jsonrpc"
 	"github.com/tronprotocol/go-tron/internal/metricsapi"
+	"github.com/tronprotocol/go-tron/internal/ratelimit"
 	"github.com/tronprotocol/go-tron/internal/tronapi"
 	tnet "github.com/tronprotocol/go-tron/net"
 	tsync "github.com/tronprotocol/go-tron/net/sync"
@@ -324,6 +325,65 @@ var (
 		Usage:   "Maximum OR-topic alternatives per topic position in eth_getLogs / eth_newFilter / eth_subscribe",
 		Value:   jsonrpc.DefaultMaxSubTopics,
 		EnvVars: []string{"GTRON_RPC_LOGS_MAX_SUBTOPICS"},
+	}
+	rpcMaxBatchSizeFlag = &cli.IntFlag{
+		Name:    "rpc.max-batch-size",
+		Usage:   "Maximum JSON-RPC batch request count (<=0 disables limit, java-tron default 100)",
+		Value:   jsonrpc.DefaultMaxBatchSize,
+		EnvVars: []string{"GTRON_RPC_MAX_BATCH_SIZE"},
+	}
+	rpcMaxResponseSizeFlag = &cli.IntFlag{
+		Name:    "rpc.max-response-size",
+		Usage:   "Maximum JSON-RPC batch response payload bytes (<=0 disables limit, java-tron default 26214400)",
+		Value:   jsonrpc.DefaultMaxResponseSize,
+		EnvVars: []string{"GTRON_RPC_MAX_RESPONSE_SIZE"},
+	}
+	rpcMaxRequestSizeFlag = &cli.IntFlag{
+		Name:    "rpc.max-request-size",
+		Usage:   "Maximum JSON-RPC HTTP request body bytes (java-tron default 4194304)",
+		Value:   jsonrpc.DefaultMaxRequestSize,
+		EnvVars: []string{"GTRON_RPC_MAX_REQUEST_SIZE"},
+	}
+	rateLimitDisableFlag = &cli.BoolFlag{
+		Name:    "ratelimit.disable",
+		Usage:   "Disable shared HTTP/JSON-RPC/gRPC API rate limiting",
+		EnvVars: []string{"GTRON_RATELIMIT_DISABLE"},
+	}
+	rateLimitGlobalQPSFlag = &cli.Float64Flag{
+		Name:    "ratelimit.global-qps",
+		Usage:   "Node-wide QPS ceiling across all HTTP, JSON-RPC, and gRPC requests (java-tron rate.limiter.global.qps)",
+		Value:   ratelimit.DefaultGlobalQPS,
+		EnvVars: []string{"GTRON_RATELIMIT_GLOBAL_QPS"},
+	}
+	rateLimitGlobalIPQPSFlag = &cli.Float64Flag{
+		Name:    "ratelimit.global-ip-qps",
+		Usage:   "Per-source-IP QPS ceiling across all HTTP, JSON-RPC, and gRPC requests (java-tron rate.limiter.global.ip.qps)",
+		Value:   ratelimit.DefaultGlobalIPQPS,
+		EnvVars: []string{"GTRON_RATELIMIT_GLOBAL_IP_QPS"},
+	}
+	rateLimitGlobalAPIQPSFlag = &cli.Float64Flag{
+		Name:    "ratelimit.global-api-qps",
+		Usage:   "Default per-endpoint QPS limit for endpoints without an explicit rule (java-tron rate.limiter.global.api.qps)",
+		Value:   ratelimit.DefaultGlobalAPIQPS,
+		EnvVars: []string{"GTRON_RATELIMIT_GLOBAL_API_QPS"},
+	}
+	rateLimitAPINonBlockingFlag = &cli.BoolFlag{
+		Name:    "ratelimit.api-non-blocking",
+		Usage:   "Immediately reject over-limit API requests instead of blocking/queueing (java-tron rate.limiter.apiNonBlocking)",
+		EnvVars: []string{"GTRON_RATELIMIT_API_NON_BLOCKING"},
+	}
+	rateLimitTrustProxyHeadersFlag = &cli.BoolFlag{
+		Name:    "ratelimit.trust-proxy-headers",
+		Usage:   "Extract client IP from X-Forwarded-For / X-Real-IP headers for rate limiting (only enable behind a trusted proxy)",
+		EnvVars: []string{"GTRON_RATELIMIT_TRUST_PROXY_HEADERS"},
+	}
+	rateLimitHTTPFlag = &cli.StringSliceFlag{
+		Name:  "ratelimit.http",
+		Usage: "Per-endpoint HTTP/JSON-RPC rate-limit rule '<component>:<strategy>[:<params>]' (repeatable, e.g. GetAccountServlet:IPQPSRateLimiterAdapter:qps=10)",
+	}
+	rateLimitRPCFlag = &cli.StringSliceFlag{
+		Name:  "ratelimit.rpc",
+		Usage: "Per-method gRPC rate-limit rule '<Service/Method>:<strategy>[:<params>]' (repeatable, e.g. protocol.Wallet/GetAccount:QpsRateLimiterAdapter:qps=50)",
 	}
 	pprofPortFlag = &cli.IntFlag{
 		Name:  "pprof.port",
@@ -628,6 +688,17 @@ var app = &cli.App{
 		grpcMaxConcurrentStreamsFlag,
 		rpcLogsMaxBlockRangeFlag,
 		rpcLogsMaxSubTopicsFlag,
+		rpcMaxBatchSizeFlag,
+		rpcMaxResponseSizeFlag,
+		rpcMaxRequestSizeFlag,
+		rateLimitDisableFlag,
+		rateLimitGlobalQPSFlag,
+		rateLimitGlobalIPQPSFlag,
+		rateLimitGlobalAPIQPSFlag,
+		rateLimitAPINonBlockingFlag,
+		rateLimitTrustProxyHeadersFlag,
+		rateLimitHTTPFlag,
+		rateLimitRPCFlag,
 		pprofPortFlag,
 		pprofAddrFlag,
 		metricsEnabledFlag,
@@ -922,6 +993,13 @@ func gtron(ctx *cli.Context) error {
 	}
 	if ctx.IsSet(rpcLogsMaxSubTopicsFlag.Name) && cfg.RPCMaxLogSubTopics <= 0 {
 		return fmt.Errorf("--%s must be >= 1", rpcLogsMaxSubTopicsFlag.Name)
+	}
+	if ctx.IsSet(rpcMaxRequestSizeFlag.Name) && cfg.RPCMaxRequestSize <= 0 {
+		return fmt.Errorf("--%s must be >= 1", rpcMaxRequestSizeFlag.Name)
+	}
+	rateLimitMgr, err := buildRateLimitManager(cfg)
+	if err != nil {
+		return err
 	}
 	if err := validateMetricsConfig(cfg); err != nil {
 		return err
@@ -1324,14 +1402,23 @@ func gtron(ctx *cli.Context) error {
 	}
 	bc.SetFlushSolidifiedOnClose(true)
 	backend.SetMaxLogBlockRange(cfg.RPCMaxLogBlockRange)
-	apiServer := tronapi.NewServer(backend, cfg.HTTPPort)
+	apiServer := tronapi.NewServerWithOptions(backend, cfg.HTTPPort, tronapi.ServerOptions{
+		RateLimiter: rateLimitMgr,
+	})
 	jrpcServer := jsonrpc.NewServerWithOptions(backend, cfg.JSONRPCPort, jsonrpc.ServerOptions{
 		LogQueryLimits: jsonrpc.LogQueryLimits{
 			MaxBlockRange: cfg.RPCMaxLogBlockRange,
 			MaxSubTopics:  cfg.RPCMaxLogSubTopics,
 		},
+		MaxBatchSize:    cfg.RPCMaxBatchSize,
+		MaxResponseSize: cfg.RPCMaxResponseSize,
+		MaxRequestSize:  cfg.RPCMaxRequestSize,
+		RateLimiter:     rateLimitMgr,
 	})
-	grpcServer := grpcapi.NewServerWithMaxConcurrentStreams(backend, fmt.Sprintf(":%d", cfg.GRPCPort), uint32(cfg.GRPCMaxConcurrentStreams))
+	grpcServer := grpcapi.NewServerWithOptions(backend, fmt.Sprintf(":%d", cfg.GRPCPort), grpcapi.ServerOptions{
+		MaxConcurrentStreams: uint32(cfg.GRPCMaxConcurrentStreams),
+		RateLimiter:          rateLimitMgr,
+	})
 
 	// Create P2P layer
 	broadcaster := tnet.NewBroadcastService(nil)
@@ -1634,6 +1721,14 @@ func gtron(ctx *cli.Context) error {
 				tcp, udp := p2p.TrafficStatsSnapshot()
 				return tcp.InBytes, tcp.OutBytes, tcp.InPackets, tcp.OutPackets,
 					udp.InBytes, udp.OutBytes, udp.InPackets, udp.OutPackets
+			},
+			APIRateLimitStats: func() (uint64, uint64, uint64, uint64, uint64, uint64, uint64) {
+				if rateLimitMgr == nil {
+					return 0, 0, 0, 0, 0, 0, 0
+				}
+				st := rateLimitMgr.Stats()
+				return st.AllowedTotal, st.RejectedEndpointTotal, st.RejectedGlobalIPTotal,
+					st.RejectedGlobalTotal, st.HTTPRejected, st.JSONRPCRejected, st.GRPCRejected
 			},
 		}))
 		chainMetrics := metricsapi.NewChainMetrics()

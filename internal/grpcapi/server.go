@@ -12,6 +12,7 @@ import (
 	"github.com/tronprotocol/go-tron/common"
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/core/types"
+	"github.com/tronprotocol/go-tron/internal/ratelimit"
 	"github.com/tronprotocol/go-tron/internal/tronapi"
 	apipb "github.com/tronprotocol/go-tron/proto/api"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
@@ -27,6 +28,12 @@ const DefaultMaxConcurrentStreams = 100
 
 var log = gtronlog.NewModule("api/grpc")
 
+// ServerOptions configures optional gRPC server behavior.
+type ServerOptions struct {
+	MaxConcurrentStreams uint32
+	RateLimiter          *ratelimit.Manager
+}
+
 // Server implements the gRPC Wallet service as a thin adapter over tronapi.Backend.
 // Unimplemented methods return codes.Unimplemented via the embedded stub.
 // Server implements node.Lifecycle: Start() binds the configured addr; Stop() is idempotent.
@@ -35,21 +42,43 @@ type Server struct {
 	backend              tronapi.Backend
 	addr                 string
 	grpc                 *grpc.Server
+	listener             net.Listener
 	maxConcurrentStreams uint32
+	rateLimiter          *ratelimit.Manager
 }
 
 // NewServer creates a Server that will listen on addr when Start is called.
 func NewServer(backend tronapi.Backend, addr string) *Server {
-	return NewServerWithMaxConcurrentStreams(backend, addr, 0)
+	return NewServerWithOptions(backend, addr, ServerOptions{})
 }
 
 // NewServerWithMaxConcurrentStreams bounds simultaneous HTTP/2 streams for
 // each incoming connection. Zero selects the java-tron default.
 func NewServerWithMaxConcurrentStreams(backend tronapi.Backend, addr string, limit uint32) *Server {
+	return NewServerWithOptions(backend, addr, ServerOptions{MaxConcurrentStreams: limit})
+}
+
+// NewServerWithOptions creates a gRPC server with stream limits and optional
+// shared API rate limiting.
+func NewServerWithOptions(backend tronapi.Backend, addr string, opts ServerOptions) *Server {
+	limit := opts.MaxConcurrentStreams
 	if limit == 0 {
 		limit = DefaultMaxConcurrentStreams
 	}
-	return &Server{backend: backend, addr: addr, maxConcurrentStreams: limit}
+	return &Server{
+		backend:              backend,
+		addr:                 addr,
+		maxConcurrentStreams: limit,
+		rateLimiter:          opts.RateLimiter,
+	}
+}
+
+// ListenAddr returns the actual bind address after Start. Useful for port-0 tests.
+func (s *Server) ListenAddr() string {
+	if s == nil || s.listener == nil {
+		return ""
+	}
+	return s.listener.Addr().String()
 }
 
 // Start binds the listener and begins serving.
@@ -58,7 +87,17 @@ func (s *Server) Start() error {
 	if err != nil {
 		return fmt.Errorf("grpc listen %s: %w", s.addr, err)
 	}
-	s.grpc = grpc.NewServer(grpc.MaxConcurrentStreams(s.maxConcurrentStreams))
+	s.listener = ln
+	grpcOpts := []grpc.ServerOption{
+		grpc.MaxConcurrentStreams(s.maxConcurrentStreams),
+	}
+	if s.rateLimiter.Enabled() {
+		grpcOpts = append(grpcOpts,
+			grpc.UnaryInterceptor(s.rateLimiter.GRPCUnaryInterceptor()),
+			grpc.StreamInterceptor(s.rateLimiter.GRPCStreamInterceptor()),
+		)
+	}
+	s.grpc = grpc.NewServer(grpcOpts...)
 	apipb.RegisterWalletServer(s.grpc, s)
 	apipb.RegisterWalletSolidityServer(s.grpc, NewSolidityServer(s.backend))
 	go func() {
@@ -66,7 +105,7 @@ func (s *Server) Start() error {
 			log.Warn("gRPC server stopped", "err", err)
 		}
 	}()
-	log.Info("gRPC listening", "addr", s.addr)
+	log.Info("gRPC listening", "addr", ln.Addr().String())
 	return nil
 }
 

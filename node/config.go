@@ -8,12 +8,23 @@ type Config struct {
 	// DiscoverPort is the UDP port used by Kademlia discovery. 0 → reuse P2PPort
 	// (java-tron's default; UDP and TCP share the same port number).
 	DiscoverPort             int
-	HTTPPort                 int
-	JSONRPCPort              int
-	RPCMaxLogBlockRange      uint64
-	RPCMaxLogSubTopics       int
-	GRPCPort                 int // gRPC Wallet service port; 0 = disabled
-	GRPCMaxConcurrentStreams int64
+	HTTPPort                   int
+	JSONRPCPort                int
+	RPCMaxLogBlockRange        uint64
+	RPCMaxLogSubTopics         int
+	RPCMaxBatchSize            int
+	RPCMaxResponseSize         int
+	RPCMaxRequestSize          int
+	GRPCPort                   int // gRPC Wallet service port; 0 = disabled
+	GRPCMaxConcurrentStreams   int64
+	RateLimitDisabled          bool
+	RateLimitGlobalQPS         float64
+	RateLimitGlobalIPQPS       float64
+	RateLimitGlobalAPIQPS      float64
+	RateLimitAPINonBlocking    bool
+	RateLimitTrustProxyHeaders bool
+	RateLimitHTTPRules         []string
+	RateLimitRPCRules          []string
 	// PProfPort enables the runtime debug/pprof HTTP server when > 0. Default
 	// off — pprof exposes process internals and is not authenticated.
 	PProfPort int

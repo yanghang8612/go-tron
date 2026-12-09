@@ -13,6 +13,7 @@ import (
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb/etl"
 	"github.com/tronprotocol/go-tron/crypto"
+	"github.com/tronprotocol/go-tron/internal/ratelimit"
 	tsync "github.com/tronprotocol/go-tron/net/sync"
 	"github.com/tronprotocol/go-tron/node"
 	"github.com/tronprotocol/go-tron/p2p/dns"
@@ -87,8 +88,19 @@ func makeConfig(ctx *cli.Context) *node.Config {
 		JSONRPCPort:                    ctx.Int("jsonrpc.port"),
 		RPCMaxLogBlockRange:            ctx.Uint64(rpcLogsMaxBlockRangeFlag.Name),
 		RPCMaxLogSubTopics:             ctx.Int(rpcLogsMaxSubTopicsFlag.Name),
+		RPCMaxBatchSize:                ctx.Int(rpcMaxBatchSizeFlag.Name),
+		RPCMaxResponseSize:             ctx.Int(rpcMaxResponseSizeFlag.Name),
+		RPCMaxRequestSize:              ctx.Int(rpcMaxRequestSizeFlag.Name),
 		GRPCMaxConcurrentStreams:       ctx.Int64(grpcMaxConcurrentStreamsFlag.Name),
 		GRPCPort:                       ctx.Int("grpc.port"),
+		RateLimitDisabled:              ctx.Bool(rateLimitDisableFlag.Name),
+		RateLimitGlobalQPS:             ctx.Float64(rateLimitGlobalQPSFlag.Name),
+		RateLimitGlobalIPQPS:           ctx.Float64(rateLimitGlobalIPQPSFlag.Name),
+		RateLimitGlobalAPIQPS:          ctx.Float64(rateLimitGlobalAPIQPSFlag.Name),
+		RateLimitAPINonBlocking:        ctx.Bool(rateLimitAPINonBlockingFlag.Name),
+		RateLimitTrustProxyHeaders:     ctx.Bool(rateLimitTrustProxyHeadersFlag.Name),
+		RateLimitHTTPRules:             ctx.StringSlice(rateLimitHTTPFlag.Name),
+		RateLimitRPCRules:              ctx.StringSlice(rateLimitRPCFlag.Name),
 		PProfPort:                      ctx.Int("pprof.port"),
 		PProfAddr:                      ctx.String("pprof.addr"),
 		MetricsEnabled:                 ctx.Bool("metrics"),
@@ -130,6 +142,39 @@ func validateMetricsConfig(cfg *node.Config) error {
 		return fmt.Errorf("metrics port must be between 1 and 65535")
 	}
 	return nil
+}
+
+func buildRateLimitManager(cfg *node.Config) (*ratelimit.Manager, error) {
+	if cfg == nil || cfg.RateLimitDisabled {
+		return nil, nil
+	}
+	rlCfg := ratelimit.DefaultConfig()
+	if cfg.RateLimitGlobalQPS != 0 {
+		rlCfg.GlobalQPS = cfg.RateLimitGlobalQPS
+	}
+	if cfg.RateLimitGlobalIPQPS != 0 {
+		rlCfg.GlobalIPQPS = cfg.RateLimitGlobalIPQPS
+	}
+	if cfg.RateLimitGlobalAPIQPS != 0 {
+		rlCfg.GlobalAPIQPS = cfg.RateLimitGlobalAPIQPS
+	}
+	rlCfg.APINonBlocking = cfg.RateLimitAPINonBlocking
+	rlCfg.TrustProxyHeaders = cfg.RateLimitTrustProxyHeaders
+	for _, spec := range cfg.RateLimitHTTPRules {
+		rule, err := ratelimit.ParseRuleSpec(spec)
+		if err != nil {
+			return nil, fmt.Errorf("--%s: %w", rateLimitHTTPFlag.Name, err)
+		}
+		rlCfg.HTTPRules = append(rlCfg.HTTPRules, rule)
+	}
+	for _, spec := range cfg.RateLimitRPCRules {
+		rule, err := ratelimit.ParseRuleSpec(spec)
+		if err != nil {
+			return nil, fmt.Errorf("--%s: %w", rateLimitRPCFlag.Name, err)
+		}
+		rlCfg.RPCRules = append(rlCfg.RPCRules, rule)
+	}
+	return ratelimit.NewManager(rlCfg)
 }
 
 func syncTransactionLookupETLOptions(cfg *node.Config) (etl.Options, error) {

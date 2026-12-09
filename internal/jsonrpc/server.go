@@ -10,7 +10,15 @@ import (
 
 	"github.com/gorilla/websocket"
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
+	"github.com/tronprotocol/go-tron/internal/ratelimit"
 	"github.com/tronprotocol/go-tron/internal/rpc"
+)
+
+const (
+	// Default JSON-RPC DoS limits matching java-tron reference.conf (node.jsonrpc.*).
+	DefaultMaxBatchSize    = 100
+	DefaultMaxResponseSize = 25 * 1024 * 1024 // 26214400 bytes
+	DefaultMaxRequestSize  = 4 * 1024 * 1024  // 4194304 bytes
 )
 
 var log = gtronlog.NewModule("api/jsonrpc")
@@ -27,7 +35,11 @@ type Server struct {
 
 // ServerOptions configures optional JSON-RPC server behavior.
 type ServerOptions struct {
-	LogQueryLimits LogQueryLimits
+	LogQueryLimits  LogQueryLimits
+	MaxBatchSize    int // <= 0 means unlimited
+	MaxResponseSize int // <= 0 means unlimited
+	MaxRequestSize  int // <= 0 uses rpc package default
+	RateLimiter     *ratelimit.Manager
 }
 
 // NewServer creates a JSON-RPC server on the given port with default options.
@@ -36,7 +48,8 @@ func NewServer(backend Backend, port int) *Server {
 }
 
 // NewServerWithOptions creates a JSON-RPC server on the given port with
-// operator-configured options such as log query limits.
+// operator-configured options such as log query limits, batch/size caps, and
+// shared API rate limiting.
 func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server {
 	limits := opts.LogQueryLimits.normalized()
 	sm := newSubscriptionManagerWithLimits(limits)
@@ -45,6 +58,20 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 	fm.Start()
 
 	rpcSrv := rpc.NewServer()
+	batchItems := opts.MaxBatchSize
+	if batchItems < 0 {
+		batchItems = 0
+	}
+	batchResp := opts.MaxResponseSize
+	if batchResp < 0 {
+		batchResp = 0
+	}
+	if batchItems > 0 || batchResp > 0 {
+		rpcSrv.SetBatchLimits(batchItems, batchResp)
+	}
+	if opts.MaxRequestSize > 0 {
+		rpcSrv.SetHTTPBodyLimit(opts.MaxRequestSize)
+	}
 	for _, reg := range []struct {
 		name string
 		svc  interface{}
@@ -62,13 +89,16 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 		}
 	}
 
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if websocket.IsWebSocketUpgrade(r) {
 			sm.ServeWS(w, r)
 			return
 		}
 		rpcSrv.ServeHTTP(w, r)
 	})
+	if opts.RateLimiter.Enabled() {
+		handler = opts.RateLimiter.JSONRPCMiddleware(handler)
+	}
 
 	return &Server{
 		httpServer: &http.Server{
