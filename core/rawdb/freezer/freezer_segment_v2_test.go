@@ -1149,6 +1149,12 @@ func TestFreezerMigrateV2OnlineKeepsConcurrentReadsAvailable(t *testing.T) {
 	stop := make(chan struct{})
 	readErr := make(chan error, 1)
 	var readers sync.WaitGroup
+	reportErr := func(err error) {
+		select {
+		case readErr <- err:
+		default:
+		}
+	}
 	for worker := 0; worker < 8; worker++ {
 		worker := worker
 		readers.Add(1)
@@ -1161,14 +1167,46 @@ func TestFreezerMigrateV2OnlineKeepsConcurrentReadsAvailable(t *testing.T) {
 				default:
 				}
 				number := (iteration*37 + uint64(worker)) % rows
+				if tail, err := freezer.Tail(); err != nil || tail != 0 {
+					reportErr(fmt.Errorf("Tail(): tail=%d err=%v", tail, err))
+					return
+				}
 				for kind := range tables {
+					ok, err := freezer.HasAncient(kind, number)
+					if err != nil || !ok {
+						reportErr(fmt.Errorf("HasAncient %s[%d]: ok=%v err=%v", kind, number, ok, err))
+						return
+					}
 					got, err := freezer.Ancient(kind, number)
 					if err != nil || !bytes.Equal(got, want[kind][number]) {
-						select {
-						case readErr <- fmt.Errorf("read %s[%d]: match=%v err=%v", kind, number, bytes.Equal(got, want[kind][number]), err):
-						default:
-						}
+						reportErr(fmt.Errorf("read %s[%d]: match=%v err=%v", kind, number, bytes.Equal(got, want[kind][number]), err))
 						return
+					}
+					noCopyGot, err := freezer.AncientNoCopy(kind, number)
+					if err != nil || !bytes.Equal(noCopyGot, want[kind][number]) {
+						reportErr(fmt.Errorf("readNoCopy %s[%d]: match=%v err=%v", kind, number, bytes.Equal(noCopyGot, want[kind][number]), err))
+						return
+					}
+					// Exercise ranges straddling 64-block V2 migration boundaries.
+					rangeStart := number
+					if iteration%2 == 0 {
+						boundary := ((iteration/2+uint64(worker))%(rows/64-1) + 1) * 64
+						rangeStart = boundary - 4
+					}
+					rangeCount := uint64(8)
+					if rangeStart+rangeCount > rows {
+						rangeCount = rows - rangeStart
+					}
+					items, err := freezer.AncientRange(kind, rangeStart, rangeCount, 0)
+					if err != nil || uint64(len(items)) != rangeCount {
+						reportErr(fmt.Errorf("AncientRange %s[%d:+%d]: len=%d err=%v", kind, rangeStart, rangeCount, len(items), err))
+						return
+					}
+					for i, item := range items {
+						if !bytes.Equal(item, want[kind][rangeStart+uint64(i)]) {
+							reportErr(fmt.Errorf("AncientRange %s[%d] mismatch", kind, rangeStart+uint64(i)))
+							return
+						}
 					}
 				}
 			}

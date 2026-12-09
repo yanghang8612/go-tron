@@ -496,6 +496,7 @@ func TestStateChangePostingLiveFilterRaceSafetyPreSweepAndMidSweep(t *testing.T)
 	if err := bc.InsertBlocks(blocks); err != nil {
 		t.Fatal(err)
 	}
+	bc.WaitForFlushSettled()
 	if err := bc.EnsureStateHistoryIndexStage(); err != nil {
 		t.Fatal(err)
 	}
@@ -793,6 +794,7 @@ func TestStateChangeDirectoryPruneDirectHistoryPebbleSafety(t *testing.T) {
 	if err := bc.InsertBlocks(blocks); err != nil {
 		t.Fatal(err)
 	}
+	bc.WaitForFlushSettled()
 	if err := bc.EnsureStateHistoryIndexStage(); err != nil {
 		t.Fatal(err)
 	}
@@ -851,10 +853,30 @@ func TestStateChangeDirectoryPruneDirectHistoryPebbleSafety(t *testing.T) {
 			overlayDirKey = k
 		}
 	}
-	// Remove durable postings for orphanChange and overlayChange so their
-	// directory keys remain in history without durable postings.
+	// Resolve exact posting hashes for orphanChange and overlayChange so we
+	// remove only their durable postings without touching real chain state
+	// postings flushed from blocks 1..4.
+	targetHashes := make(map[[32]byte]struct{}, 2)
+	for _, ch := range []*rawdb.StateDomainChange{orphanChange, overlayChange} {
+		tmp := ethrawdb.NewMemoryDatabase()
+		if err := rawdb.WriteStateDomainChangePostingIndex(tmp, ch); err != nil {
+			tmp.Close()
+			t.Fatal(err)
+		}
+		if err := rawdb.ScanStateChangePostingFrames(context.Background(), tmp, func(row rawdb.StateChangePostingFrameCursor) error {
+			targetHashes[row.Hash] = struct{}{}
+			return nil
+		}); err != nil {
+			tmp.Close()
+			t.Fatal(err)
+		}
+		tmp.Close()
+	}
+	if len(targetHashes) != 2 {
+		t.Fatalf("expected 2 target posting hashes, got %d", len(targetHashes))
+	}
 	if err := rawdb.ScanStateChangePostingFrames(context.Background(), history, func(row rawdb.StateChangePostingFrameCursor) error {
-		if row.FirstBlock == 1 || row.FirstBlock == 3 {
+		if _, match := targetHashes[row.Hash]; match {
 			return history.Delete(row.Key)
 		}
 		return nil

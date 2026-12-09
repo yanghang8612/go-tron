@@ -731,49 +731,58 @@ func (f *Freezer) AncientDatadir() (string, error) {
 
 // Ancient retrieves an ancient binary blob from the append-only immutable files.
 func (f *Freezer) Ancient(kind string, number uint64) ([]byte, error) {
-	if table := f.tables[kind]; table != nil {
-		f.v2Mu.RLock()
-		store := f.v2
-		if store != nil && store.has(kind, number) {
-			data, err := store.read(kind, number)
-			f.v2Mu.RUnlock()
-			if err == nil {
-				return data, nil
-			}
-			// A published segment can overlap V1 until reclamation. Keep the
-			// verified source as a fallback during that rollback window.
-			if !table.has(number) {
-				return nil, err
-			}
-		} else {
-			f.v2Mu.RUnlock()
-		}
-		return table.Retrieve(number)
-	}
-	return nil, errUnknownTable
+	return f.ancientRead(kind, number, false)
 }
 
 // AncientNoCopy returns an immutable view into a decoded V2 frame. Callers must
 // not mutate the returned bytes. V1 data follows the same immutable contract.
 func (f *Freezer) AncientNoCopy(kind string, number uint64) ([]byte, error) {
-	if table := f.tables[kind]; table != nil {
-		f.v2Mu.RLock()
-		store := f.v2
-		if store != nil && store.has(kind, number) {
-			data, err := store.readNoCopy(kind, number)
-			f.v2Mu.RUnlock()
-			if err == nil {
-				return data, nil
-			}
-			if !table.has(number) {
-				return nil, err
-			}
-		} else {
-			f.v2Mu.RUnlock()
-		}
-		return table.Retrieve(number)
+	return f.ancientRead(kind, number, true)
+}
+
+func (f *Freezer) ancientRead(kind string, number uint64, noCopy bool) ([]byte, error) {
+	table := f.tables[kind]
+	if table == nil {
+		return nil, errUnknownTable
 	}
-	return nil, errUnknownTable
+	readV2 := func(store *v2Store) ([]byte, error) {
+		if noCopy {
+			return store.readNoCopy(kind, number)
+		}
+		return store.read(kind, number)
+	}
+	f.v2Mu.RLock()
+	store := f.v2
+	if store != nil && store.has(kind, number) {
+		data, err := readV2(store)
+		f.v2Mu.RUnlock()
+		if err == nil {
+			return data, nil
+		}
+		// A published segment can overlap V1 until reclamation. Keep the
+		// verified source as a fallback during that rollback window.
+		if !table.has(number) {
+			return nil, err
+		}
+	} else {
+		f.v2Mu.RUnlock()
+	}
+	data, err := table.Retrieve(number)
+	if err == nil || !errors.Is(err, errOutOfBounds) {
+		return data, err
+	}
+	// Online V2 migration installs a new V2 segment under v2Mu before
+	// reclaiming the migrated V1 tail. If that transition completed between
+	// our V2 miss and table.Retrieve, the row is now authoritative in V2.
+	f.v2Mu.RLock()
+	store = f.v2
+	if store != nil && store.has(kind, number) {
+		data, v2Err := readV2(store)
+		f.v2Mu.RUnlock()
+		return data, v2Err
+	}
+	f.v2Mu.RUnlock()
+	return nil, err
 }
 
 // AncientRange retrieves multiple items in sequence, starting from the index 'start'.
@@ -787,48 +796,94 @@ func (f *Freezer) AncientRange(kind string, start, count, maxBytes uint64) ([][]
 	if table == nil {
 		return nil, errUnknownTable
 	}
-	f.v2Mu.RLock()
-	store := f.v2
-	if store == nil || len(store.segments[kind]) == 0 || start >= store.coverage {
+	if count == 0 {
+		return nil, nil
+	}
+	var (
+		output    [][]byte
+		total     uint64
+		next      = start
+		remaining = count
+	)
+	for remaining > 0 {
+		var remBytes uint64
+		if maxBytes != 0 {
+			if len(output) > 0 && total >= maxBytes {
+				return output, nil
+			}
+			remBytes = maxBytes - total
+		}
+		f.v2Mu.RLock()
+		store := f.v2
+		var (
+			v2Covered  bool
+			v2Coverage uint64
+			v2Items    [][]byte
+			v2Err      error
+		)
+		if store != nil && len(store.segments[kind]) > 0 && next < store.coverage {
+			v2Covered = true
+			v2Coverage = store.coverage
+			v2Items, v2Err = store.readRange(kind, next, remaining, remBytes)
+		}
 		f.v2Mu.RUnlock()
-		return table.RetrieveItems(start, count, maxBytes)
-	}
-	output, err := store.readRange(kind, start, count, maxBytes)
-	coverage := store.coverage
-	f.v2Mu.RUnlock()
-	if err != nil {
-		if table.has(start) {
-			return table.RetrieveItems(start, count, maxBytes)
+
+		if v2Covered {
+			if v2Err != nil {
+				if len(output) == 0 && table.has(next) {
+					return table.RetrieveItems(start, count, maxBytes)
+				}
+				if len(output) > 0 && errors.Is(v2Err, errOutOfBounds) {
+					return output, nil
+				}
+				return nil, v2Err
+			}
+			for _, data := range v2Items {
+				if len(output) > 0 && maxBytes != 0 && total+uint64(len(data)) > maxBytes {
+					return output, nil
+				}
+				output = append(output, data)
+				total += uint64(len(data))
+				next++
+				remaining--
+			}
+			if remaining == 0 || (maxBytes != 0 && len(output) > 0 && total >= maxBytes) || next < v2Coverage {
+				return output, nil
+			}
+			if maxBytes != 0 {
+				remBytes = maxBytes - total
+			}
 		}
-		return nil, err
-	}
-	if uint64(len(output)) == count || start+uint64(len(output)) < coverage {
+
+		suffix, err := table.RetrieveItems(next, remaining, remBytes)
+		if err != nil {
+			if errors.Is(err, errOutOfBounds) {
+				// Online V2 migration may have installed the segment covering
+				// `next` and reclaimed V1 before RetrieveItems ran. Re-check
+				// V2 so concurrent range readers neither error nor silently
+				// truncate across the moving V2/V1 boundary.
+				f.v2Mu.RLock()
+				migrated := f.v2 != nil && f.v2.has(kind, next)
+				f.v2Mu.RUnlock()
+				if migrated {
+					continue
+				}
+				if len(output) > 0 {
+					return output, nil
+				}
+			}
+			return nil, err
+		}
+		for _, data := range suffix {
+			if len(output) > 0 && maxBytes != 0 && total+uint64(len(data)) > maxBytes {
+				return output, nil
+			}
+			output = append(output, data)
+			total += uint64(len(data))
+			next++
+			remaining--
+		}
 		return output, nil
-	}
-	var total uint64
-	for _, data := range output {
-		total += uint64(len(data))
-	}
-	if maxBytes != 0 && total >= maxBytes {
-		return output, nil
-	}
-	var remainingBytes uint64
-	if maxBytes != 0 {
-		remainingBytes = maxBytes - total
-	}
-	suffix, err := table.RetrieveItems(coverage, count-uint64(len(output)), remainingBytes)
-	if err != nil {
-		if len(output) > 0 && errors.Is(err, errOutOfBounds) {
-			return output, nil
-		}
-		return nil, err
-	}
-	for _, data := range suffix {
-		if len(output) > 0 && maxBytes != 0 && total+uint64(len(data)) > maxBytes {
-			break
-		}
-		output = append(output, data)
-		total += uint64(len(data))
 	}
 	return output, nil
 }
@@ -869,10 +924,16 @@ func (f *Freezer) HasAncient(kind string, number uint64) (bool, error) {
 	if table == nil {
 		return false, errUnknownTable
 	}
+	// Check V1 before V2: online V2 migration installs the V2 segment under
+	// v2Mu strictly before advancing the V1 virtual tail, so checking V1 then
+	// V2 eliminates false negatives across the transition.
+	if table.has(number) {
+		return true, nil
+	}
 	f.v2Mu.RLock()
 	hasV2 := f.v2 != nil && f.v2.has(kind, number)
 	f.v2Mu.RUnlock()
-	return table.has(number) || hasV2, nil
+	return hasV2, nil
 }
 
 // Tail returns the number of first stored item in the freezer.
@@ -881,16 +942,13 @@ func (f *Freezer) Tail() (uint64, error) {
 		return 0, nil
 	}
 	f.v2Mu.RLock()
+	defer f.v2Mu.RUnlock()
 	if f.closed.Load() {
-		f.v2Mu.RUnlock()
 		return 0, errClosed
 	}
 	if f.v2 != nil && f.v2.coverage > 0 {
-		tail := f.v2.tail
-		f.v2Mu.RUnlock()
-		return tail, nil
+		return f.v2.tail, nil
 	}
-	f.v2Mu.RUnlock()
 	return f.tail.Load(), nil
 }
 

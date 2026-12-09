@@ -728,6 +728,13 @@ func restoreChainFreezerWindowedFromManifest(store ChainFreezerAncientStore, dir
 		return nil
 	}
 
+	indexCollector, err := etl.NewCollector(opts.ETL.collectorOptions())
+	if err != nil {
+		return nil, fmt.Errorf("snapshots: create windowed chain-freezer index restore ETL collector: %w", err)
+	}
+	defer indexCollector.Close()
+	indexWriter := ethdb.KeyValueWriter(indexCollector)
+
 	for _, ref := range windowRefs {
 		if opts.CutBlock > 0 && ref.FromTxNum > opts.CutBlock {
 			break
@@ -745,7 +752,7 @@ func restoreChainFreezerWindowedFromManifest(store ChainFreezerAncientStore, dir
 			if row.blockNum == tailBlock {
 				result.WindowTailHash = hash
 			}
-			if err := rawdb.WriteBlock(writer, block); err != nil {
+			if err := rawdb.WriteBlockEncoded(writer, block, row.blockRaw); err != nil {
 				return err
 			}
 			if len(row.txInfosRaw) > 0 {
@@ -758,15 +765,14 @@ func restoreChainFreezerWindowedFromManifest(store ChainFreezerAncientStore, dir
 					return err
 				}
 			}
-			for _, tx := range block.Transactions() {
-				txHash := tx.Hash()
-				if err := rawdb.WriteTransactionIndex(writer, txHash[:], row.blockNum); err != nil {
-					return err
-				}
-				result.TxIndexesRestored++
+			counts, err := restoreChainFreezerIndexesForRow(indexWriter, row)
+			if err != nil {
+				return err
 			}
 			result.BlocksRestored++
-			result.BlockIndexesRestored++
+			result.BlockIndexesRestored += counts.BlockIndexesRestored
+			result.TxIndexesRestored += counts.TxIndexesRestored
+			result.TxInfosRestored += counts.TxInfosRestored
 			result.ToBlock = row.blockNum
 			return flushBatch(false)
 		}); err != nil {
@@ -775,6 +781,9 @@ func restoreChainFreezerWindowedFromManifest(store ChainFreezerAncientStore, dir
 	}
 	if err := flushBatch(true); err != nil {
 		return nil, err
+	}
+	if _, err := indexCollector.Load(opts.HotBlockWriter); err != nil {
+		return nil, fmt.Errorf("snapshots: load windowed chain-freezer index restore ETL collector: %w", err)
 	}
 	if opts.ProgressWriter != nil && result.WindowTailBlock > 0 && result.WindowTailHash != (common.Hash{}) {
 		if err := rawdb.WriteStageProgressWithHash(opts.ProgressWriter, rawdb.StageChainBlockExpiry, result.WindowTailBlock, result.WindowTailHash); err != nil {
