@@ -38,11 +38,58 @@ const creatorDefaultEnergyLimit = 1000 * 10_000
 // every reverted smart-contract call; callers must keep it immutable.
 var revertRuntimeMessage = []byte("REVERT opcode executed")
 
+var emptyCodeHash = common.Keccak256(nil)
+
+// buildBaseTVMConfig constructs the block-invariant TVMConfig fields (fork
+// gates, governance DP booleans, and SR version-quorum predicates). Proposals
+// only take effect at maintenance boundaries, so these fields never change
+// between transactions of the same block.
+func buildBaseTVMConfig(ctx *Context) vm.TVMConfig {
+	cfg := vm.NewTVMConfig(ctx.BlockNumber, ctx.DynProps)
+	cfg.MultiSigCheckV2 = multiSigCheckV2Pass(ctx)
+	cfg.CpuTimeGuard = cpuTimeGuardPass(ctx)
+	cfg.StakeV2TimeGuard = ctx.PassVersion4822()
+	cfg.StorageAliasCheck = ctx.PassVersion(forks.Version4822(ctx.isNile()) + 1)
+	cfg.ShareLegacyStorage = !energyLimitHardForkActive(ctx)
+	return cfg
+}
+
+func (ctx *Context) buildTVMConfig(forCreate bool) vm.TVMConfig {
+	var cfg vm.TVMConfig
+	if ctx.BlockTVMConfig != nil && ctx.BlockTVMConfigReady != nil {
+		if !*ctx.BlockTVMConfigReady {
+			*ctx.BlockTVMConfig = buildBaseTVMConfig(ctx)
+			*ctx.BlockTVMConfigReady = true
+		}
+		cfg = *ctx.BlockTVMConfig
+	} else {
+		cfg = buildBaseTVMConfig(ctx)
+	}
+	if forCreate {
+		cfg.ValidateDeploymentHashes = cfg.StakeV2TimeGuard
+	}
+	if isReplayOutOfTime(ctx) {
+		// Mirror java-tron VMActuator peer-block verification (minTimeRatio=0.0):
+		// run opcode 0 validation/energy checks before triggering CPU timeout so a
+		// peer cannot stamp OUT_OF_TIME onto an invalid/zero-energy transaction.
+		cfg.Deadline = time.Unix(0, 1)
+	} else if !ctx.TrustTransactionRet && ctx.Tracer == nil {
+		cfg.Deadline = time.Now().Add(time.Duration(ctx.DynProps.MaxCpuTimeOfOneTx()) * time.Millisecond)
+	}
+	cfg.Tracer = ctx.Tracer
+	cfg.TraceDeadline = ctx.TraceDeadline
+	cfg.PrecompileHook = ctx.PrecompileHook
+	return cfg
+}
+
 // VMActuator handles CreateSmartContract (type 30) and TriggerSmartContract (type 31).
 type VMActuator struct{}
 
 // Validate checks basic smart contract transaction validity.
 func (a *VMActuator) Validate(ctx *Context) error {
+	ctx.validatedTriggerOK = false
+	ctx.validatedTriggerState = nil
+	ctx.validatedTriggerContract = state.ContractRuntimeMetadata{}
 	ct := ctx.Tx.ContractType()
 	if !ctx.DynProps.AllowCreationOfContracts() {
 		return errors.New("vm work is off, need to be opened by the committee")
@@ -141,7 +188,8 @@ func (a *VMActuator) Validate(ctx *Context) error {
 		if err != nil {
 			return err
 		}
-		if _, ok := ctx.State.ContractRuntime(contractAddr); !ok {
+		contract, ok := ctx.State.ContractRuntime(contractAddr)
+		if !ok {
 			return errors.New("no contract or not a smart contract")
 		}
 		if energyLimitHardForkActive(ctx) {
@@ -191,6 +239,11 @@ func (a *VMActuator) Validate(ctx *Context) error {
 				return errors.New("long overflow")
 			}
 		}
+		ctx.validatedTriggerOK = true
+		ctx.validatedTriggerState = ctx.State
+		ctx.validatedTriggerAddr = contractAddr
+		ctx.validatedTriggerJournalMark = ctx.State.JournalMark()
+		ctx.validatedTriggerContract = contract
 		return nil
 
 	default:
@@ -317,24 +370,7 @@ func (a *VMActuator) executeCreate(ctx *Context) (*Result, error) {
 	// accountEnergyLimit pre-charged the creator's energy_usage into the
 	// VM-visible state; undo it after the VM on every return path (see executeTrigger).
 	defer restoreEnergyPreCharges(ctx, result)
-	cfg := vm.NewTVMConfig(ctx.BlockNumber, ctx.DynProps)
-	cfg.MultiSigCheckV2 = multiSigCheckV2Pass(ctx)
-	cfg.CpuTimeGuard = cpuTimeGuardPass(ctx)
-	cfg.StakeV2TimeGuard = ctx.PassVersion4822()
-	if isReplayOutOfTime(ctx) {
-		// Mirror java-tron VMActuator peer-block verification (minTimeRatio=0.0):
-		// run opcode 0 validation/energy checks before triggering CPU timeout so a
-		// peer cannot stamp OUT_OF_TIME onto an invalid/zero-energy transaction.
-		cfg.Deadline = time.Unix(0, 1)
-	} else if !ctx.TrustTransactionRet && ctx.Tracer == nil {
-		cfg.Deadline = time.Now().Add(time.Duration(ctx.DynProps.MaxCpuTimeOfOneTx()) * time.Millisecond)
-	}
-	cfg.ValidateDeploymentHashes = cfg.StakeV2TimeGuard
-	cfg.StorageAliasCheck = ctx.PassVersion(forks.Version4822(ctx.isNile()) + 1)
-	cfg.ShareLegacyStorage = !energyLimitHardForkActive(ctx)
-	cfg.Tracer = ctx.Tracer
-	cfg.TraceDeadline = ctx.TraceDeadline
-	cfg.PrecompileHook = ctx.PrecompileHook
+	cfg := ctx.buildTVMConfig(true)
 	tokenID := int64(0)
 	tokenValue := int64(0)
 	if cfg.TransferTrc10 {
@@ -417,13 +453,32 @@ func (a *VMActuator) executeTrigger(ctx *Context) (*Result, error) {
 	}
 	callValue := tsc.CallValue
 	data := tsc.Data
-	if err := requireTriggerRuntimeCode(ctx.State, contractAddr); err != nil {
-		return nil, err
+	reuseValidated := ctx.validatedTriggerOK &&
+		ctx.validatedTriggerState == ctx.State &&
+		ctx.validatedTriggerAddr == contractAddr &&
+		ctx.validatedTriggerJournalMark == ctx.State.JournalMark()
+	validatedContract := ctx.validatedTriggerContract
+	// Consume the handoff once so reused standalone Contexts can never observe
+	// stale metadata after a commit or journal-length ABA cycle.
+	ctx.validatedTriggerOK = false
+	ctx.validatedTriggerState = nil
+	ctx.validatedTriggerContract = state.ContractRuntimeMetadata{}
+	if !reuseValidated {
+		if err := requireTriggerRuntimeCode(ctx.State, contractAddr); err != nil {
+			return nil, err
+		}
 	}
 
 	result := ctx.newResult()
 	result.setContractAddress(contractAddr)
-	energyLimitVal, err := triggerEnergyLimit(ctx, owner, contractAddr, ctx.Tx.FeeLimit(), callValue, result)
+	var (
+		energyLimitVal int64
+	)
+	if reuseValidated {
+		energyLimitVal, err = triggerEnergyLimitWithContract(ctx, owner, validatedContract, ctx.Tx.FeeLimit(), callValue, result)
+	} else {
+		energyLimitVal, err = triggerEnergyLimit(ctx, owner, contractAddr, ctx.Tx.FeeLimit(), callValue, result)
+	}
 	if err != nil {
 		// java getTotalEnergyLimitWithFixRatio throws ContractValidateException
 		// (e.g. origin_energy_limit < 0) before VM.play, which rejects the whole
@@ -437,23 +492,7 @@ func (a *VMActuator) executeTrigger(ctx *Context) (*Result, error) {
 	// VM-visible state; undo it after the VM (java resetAccountUsage on success,
 	// discard on revert) on every return path, before PayEnergyBill settles.
 	defer restoreEnergyPreCharges(ctx, result)
-	cfg := vm.NewTVMConfig(ctx.BlockNumber, ctx.DynProps)
-	cfg.MultiSigCheckV2 = multiSigCheckV2Pass(ctx)
-	cfg.CpuTimeGuard = cpuTimeGuardPass(ctx)
-	cfg.StakeV2TimeGuard = ctx.PassVersion4822()
-	if isReplayOutOfTime(ctx) {
-		// Mirror java-tron VMActuator peer-block verification (minTimeRatio=0.0):
-		// run opcode 0 validation/energy checks before triggering CPU timeout so a
-		// peer cannot stamp OUT_OF_TIME onto an invalid/zero-energy transaction.
-		cfg.Deadline = time.Unix(0, 1)
-	} else if !ctx.TrustTransactionRet && ctx.Tracer == nil {
-		cfg.Deadline = time.Now().Add(time.Duration(ctx.DynProps.MaxCpuTimeOfOneTx()) * time.Millisecond)
-	}
-	cfg.StorageAliasCheck = ctx.PassVersion(forks.Version4822(ctx.isNile()) + 1)
-	cfg.ShareLegacyStorage = !energyLimitHardForkActive(ctx)
-	cfg.Tracer = ctx.Tracer
-	cfg.TraceDeadline = ctx.TraceDeadline
-	cfg.PrecompileHook = ctx.PrecompileHook
+	cfg := ctx.buildTVMConfig(false)
 	tokenID := int64(0)
 	tokenValue := int64(0)
 	if cfg.TransferTrc10 {
@@ -508,7 +547,7 @@ func requireTriggerRuntimeCode(st *state.StateDB, contractAddr common.Address) e
 		return errors.New("contract runtime code check requires state")
 	}
 	codeHash := st.GetCodeHash(contractAddr)
-	if codeHash == (common.Hash{}) || codeHash == common.Keccak256(nil) {
+	if codeHash == (common.Hash{}) || codeHash == emptyCodeHash {
 		// Match java-tron VMActuator.java:530-574: when runtime code is empty,
 		// program is never constructed and program.getResult() throws NPE,
 		// rejecting the transaction/block rather than succeeding as a no-op.
@@ -622,6 +661,10 @@ func triggerEnergyLimit(ctx *Context, caller, contractAddr common.Address, feeLi
 	if !ok {
 		return accountEnergyLimit(ctx, caller, feeLimit, callValue, result), nil
 	}
+	return triggerEnergyLimitWithContract(ctx, caller, contract, feeLimit, callValue, result)
+}
+
+func triggerEnergyLimitWithContract(ctx *Context, caller common.Address, contract state.ContractRuntimeMetadata, feeLimit, callValue int64, result *Result) (int64, error) {
 	origin := contract.OriginAddress
 	if origin == (common.Address{}) || origin == caller {
 		return accountEnergyLimit(ctx, caller, feeLimit, callValue, result), nil
@@ -630,9 +673,9 @@ func triggerEnergyLimit(ctx *Context, caller, contractAddr common.Address, feeLi
 		return accountEnergyLimit(ctx, caller, feeLimit, callValue, result), nil
 	}
 	if energyLimitHardForkActive(ctx) {
-		return totalEnergyLimitWithFixRatio(ctx, origin, caller, contractAddr, feeLimit, callValue, result)
+		return totalEnergyLimitWithFixRatioContract(ctx, origin, caller, contract, feeLimit, callValue, result)
 	}
-	return totalEnergyLimitWithFloatRatio(ctx, origin, caller, contractAddr, feeLimit, callValue), nil
+	return totalEnergyLimitWithFloatRatioContract(ctx, origin, caller, contract, feeLimit, callValue), nil
 }
 
 func totalEnergyLimitWithFixRatio(ctx *Context, origin, caller, contractAddr common.Address, feeLimit, callValue int64, result *Result) (int64, error) {
@@ -644,7 +687,18 @@ func totalEnergyLimitWithFixRatio(ctx *Context, origin, caller, contractAddr com
 	if !ok {
 		return callerEnergyLimit, nil
 	}
+	return totalEnergyLimitWithFixRatioLoaded(ctx, origin, caller, callerEnergyLimit, contract, result)
+}
 
+func totalEnergyLimitWithFixRatioContract(ctx *Context, origin, caller common.Address, contract state.ContractRuntimeMetadata, feeLimit, callValue int64, result *Result) (int64, error) {
+	callerEnergyLimit := accountEnergyLimitWithFixRatio(ctx, caller, feeLimit, callValue, result)
+	if origin == caller {
+		return callerEnergyLimit, nil
+	}
+	return totalEnergyLimitWithFixRatioLoaded(ctx, origin, caller, callerEnergyLimit, contract, result)
+}
+
+func totalEnergyLimitWithFixRatioLoaded(ctx *Context, origin, caller common.Address, callerEnergyLimit int64, contract state.ContractRuntimeMetadata, result *Result) (int64, error) {
 	userPercent := clampPercent(contract.ConsumeUserResourcePercent)
 	originPercent := 100 - userPercent
 
@@ -699,16 +753,12 @@ func totalEnergyLimitWithFixRatio(ctx *Context, origin, caller, contractAddr com
 	return callerEnergyLimit + originEnergyLimit, nil
 }
 
-func totalEnergyLimitWithFloatRatio(ctx *Context, origin, caller, contractAddr common.Address, feeLimit, callValue int64) int64 {
+func totalEnergyLimitWithFloatRatioContract(ctx *Context, origin, caller common.Address, contract state.ContractRuntimeMetadata, feeLimit, callValue int64) int64 {
 	callerEnergyLimit := accountEnergyLimitWithFloatRatio(ctx, caller, feeLimit, callValue)
 	if origin == caller {
 		return callerEnergyLimit
 	}
 	creatorEnergyLimit := availableAccountEnergyForBill(ctx.State, ctx.DynProps, origin, ctx.ResourceTime())
-	contract, ok := ctx.State.ContractRuntime(contractAddr)
-	if !ok {
-		return callerEnergyLimit
-	}
 	userPercent := clampPercent(contract.ConsumeUserResourcePercent)
 	originPercent := 100 - userPercent
 	if userPercent > 0 && creatorEnergyLimit*userPercent > originPercent*callerEnergyLimit {

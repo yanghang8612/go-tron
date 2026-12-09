@@ -353,6 +353,11 @@ type applyTransactionScratch struct {
 	dynamicPropertiesChanged bool
 	precompileHook           func(vm.PrecompileCallEvent)
 	traceDeadline            time.Time
+	enableBlockTemplates     bool
+	tvmConfig                vm.TVMConfig
+	tvmConfigReady           bool
+	multiSigByAddress        bool
+	multiSigByAddressReady   bool
 }
 
 func applyTransaction(statedb *state.StateDB, dynProps *state.DynamicProperties, tx *types.Transaction, prevBlockTime int64, hasHeadSlot bool, headSlot, blockTime int64, blockNum uint64, db actuator.BufferedKVStore, activeWitnesses []tcommon.Address, energyLimitForkBlockNum int64, genesisHash tcommon.Hash, coinbase tcommon.Address, validate, validateEnvelope bool, trustTransactionRet bool, forkPassCache *forks.VersionPassCache, tracer vm.Tracer) (result *actuator.Result, err error) {
@@ -495,13 +500,26 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 	if scratch != nil {
 		ctx.PrecompileHook = scratch.precompileHook
 		ctx.TraceDeadline = scratch.traceDeadline
+		if scratch.enableBlockTemplates {
+			ctx.BlockTVMConfig = &scratch.tvmConfig
+			ctx.BlockTVMConfigReady = &scratch.tvmConfigReady
+		}
 	}
 
 	if validateEnvelope {
 		// VERSION_4_7_1 (value 27): java-tron swapped the multi-sig dedup
 		// key from raw signature bytes to recovered address. We mirror by
 		// passing the fork-pass result through.
-		multiSigByAddress := forkPassCache.Pass(statedb, 27, prevBlockTime, dynProps.MaintenanceTimeInterval())
+		var multiSigByAddress bool
+		if scratch != nil && scratch.enableBlockTemplates {
+			if !scratch.multiSigByAddressReady {
+				scratch.multiSigByAddress = forkPassCache.Pass(statedb, 27, prevBlockTime, dynProps.MaintenanceTimeInterval())
+				scratch.multiSigByAddressReady = true
+			}
+			multiSigByAddress = scratch.multiSigByAddress
+		} else {
+			multiSigByAddress = forkPassCache.Pass(statedb, 27, prevBlockTime, dynProps.MaintenanceTimeInterval())
+		}
 		if err := ValidateTxEnvelope(tx, statedb, multiSigByAddress, dynProps); err != nil {
 			return nil, fmt.Errorf("validate envelope: %w", err)
 		}
@@ -1195,6 +1213,7 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		defer func() { err = errors.Join(err, closeScope()) }()
 	}
 	shadowEnabled := txInfoBatch != nil && (sampledShadow || options.parallelTransfers || options.parallelVM)
+	txScratch.enableBlockTemplates = !shadowEnabled && !statedb.HasTransactionAccessRecorder() && !dynProps.HasTransactionAccessRecorder()
 	var transferShadow speculativeTransferShadow
 	var versionedShadow *versionedAccessShadow
 	if shadowEnabled {
@@ -1940,7 +1959,9 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		// (e.g. an AccountPermissionUpdate followed by a Transfer signed with
 		// the post-rotation key).
 		txHash := tx.Hash()
-		statedb.BeginBalanceTraceTransaction(txHash.Bytes(), tx.ContractType().String())
+		if statedb.BalanceTraceActive() {
+			statedb.BeginBalanceTraceTransaction(txHash.Bytes(), tx.ContractType().String())
+		}
 		//
 		// traceTracer is installed only on the target tx index (debug_traceTransaction
 		// replay); -1 disables it for the normal block-apply path.
@@ -2017,7 +2038,10 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		if collectTxInfos {
 			txInfos[i] = txInfoSlots[i].build(tx, result, block.Number(), block.Timestamp(), dynProps.AllowTransactionFeePool())
 		}
-		balanceTraceStatus := balanceTraceTransactionStatus(result)
+		var balanceTraceStatus string
+		if statedb.BalanceTraceActive() {
+			balanceTraceStatus = balanceTraceTransactionStatus(result)
+		}
 		// When collected, TransactionInfo now owns copies of the log slice headers
 		// while their immutable payload bytes stay independently allocated. Stored
 		// replay with an archived TransactionRet needs neither copy. In both cases,
@@ -2026,7 +2050,9 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		vm.ReleaseExecutionLogs(result.Logs)
 		result.Logs = nil
 		statedb.FinalizeTransaction()
-		statedb.EndBalanceTraceTransaction(balanceTraceStatus)
+		if statedb.BalanceTraceActive() {
+			statedb.EndBalanceTraceTransaction(balanceTraceStatus)
+		}
 		if len(discardCfg.canonicalBalanceTraces) == len(transactions) {
 			discardCfg.canonicalBalanceTraces[i] = statedb.CopyLastBalanceTraceTransaction(txHash.Bytes())
 		}

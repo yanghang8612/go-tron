@@ -295,6 +295,69 @@ func TestLegacyStorageCollisionOrderMatchesReferenceAcrossNestedCopies(t *testin
 	finishRoot()
 }
 
+func TestLegacyStorageSingleAndMultiContractLazyCachesAndRollback(t *testing.T) {
+	tvm := newTestEVM(t)
+	defer ReleaseTVM(tvm)
+
+	addrA := tcommon.Address{0: 0x41, 20: 0xa1}
+	addrB := tcommon.Address{0: 0x41, 20: 0xb2}
+	tvm.StateDB.GetOrCreateAccount(addrA)
+	tvm.StateDB.GetOrCreateAccount(addrB)
+	slot1 := tcommon.Hash{31: 1}
+	slot2 := tcommon.Hash{31: 2}
+	valA := tcommon.Hash{30: 0xaa}
+	valB := tcommon.Hash{30: 0xbb}
+
+	var rootErr error
+	finishRoot := tvm.enterLegacyStorageFrame(tvm.StateDB.Snapshot(), &rootErr)
+	tvm.writeLegacyStorage(addrA, slot1, valA)
+	if len(tvm.legacyStorage.caches) != 0 {
+		t.Fatalf("expected single-contract tx to keep caches map empty, got len=%d", len(tvm.legacyStorage.caches))
+	}
+	if got, ok := tvm.lookupLegacyStorage(addrA, slot1); !ok || got != valA {
+		t.Fatalf("single-contract lookupLegacyStorage = (%x, %v), want (%x, true)", got, ok, valA)
+	}
+
+	// Child frame touches second contract -> promotes caches map, then reverts.
+	var childErr error = errStorageTestRevert
+	finishChild := tvm.enterLegacyStorageFrame(tvm.StateDB.Snapshot(), &childErr)
+	tvm.writeLegacyStorage(addrB, slot2, valB)
+	if len(tvm.legacyStorage.caches) != 2 {
+		t.Fatalf("expected multi-contract tx to populate caches map, got len=%d", len(tvm.legacyStorage.caches))
+	}
+	if got, ok := tvm.lookupLegacyStorage(addrB, slot2); !ok || got != valB {
+		t.Fatalf("multi-contract lookupLegacyStorage(B) = (%x, %v), want (%x, true)", got, ok, valB)
+	}
+	finishChild()
+
+	if _, ok := tvm.lookupLegacyStorage(addrB, slot2); ok {
+		t.Fatal("expected reverted contract B slot to vanish")
+	}
+	if got, ok := tvm.lookupLegacyStorage(addrA, slot1); !ok || got != valA {
+		t.Fatalf("post-child-revert lookupLegacyStorage(A) = (%x, %v), want (%x, true)", got, ok, valA)
+	}
+
+	finishRoot()
+
+	// Verify A committed to StateDB while B did not.
+	physA := tvm.StateDB.LegacyTVMStorageRowKey(addrA, slot1)
+	gotA, _, _, _, existsA, err := tvm.StateDB.ReadLegacyTVMStorageRow(addrA, slot1, physA)
+	if err != nil || !existsA || gotA != valA {
+		t.Fatalf("committed A row = (%x, %v, %v), want (%x, true, nil)", gotA, existsA, err, valA)
+	}
+	physB := tvm.StateDB.LegacyTVMStorageRowKey(addrB, slot2)
+	_, _, _, _, existsB, err := tvm.StateDB.ReadLegacyTVMStorageRow(addrB, slot2, physB)
+	if err != nil || existsB {
+		t.Fatalf("reverted B row should not exist, exists=%v err=%v", existsB, err)
+	}
+}
+
+var errStorageTestRevert = &storageTestRevertError{}
+
+type storageTestRevertError struct{}
+
+func (*storageTestRevertError) Error() string { return "test revert" }
+
 func BenchmarkLegacyStorageNestedCalls(b *testing.B) {
 	tvm := newTestEVM(b)
 	defer ReleaseTVM(tvm)

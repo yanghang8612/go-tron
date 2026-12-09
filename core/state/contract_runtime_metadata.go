@@ -118,6 +118,7 @@ type ContractRuntimeMetadata struct {
 	OriginEnergyLimit          int64
 	Version                    int32
 
+	storageAddrHash    tcommon.Hash
 	storageKeyPrefix   [storageKeyPrefixBytes]byte
 	storageKeyHashSlot bool
 }
@@ -126,14 +127,17 @@ func contractRuntimeMetadataFromProto(addr tcommon.Address, meta *contractpb.Sma
 	if meta == nil {
 		return ContractRuntimeMetadata{}, false
 	}
-	prefix, hashSlot := javaStorageKeyLayout(addr, meta)
+	addrHash := javaStorageAddressHash(addr, meta.GetTrxHash())
+	var prefix [storageKeyPrefixBytes]byte
+	copy(prefix[:], addrHash[:storageKeyPrefixBytes])
 	return ContractRuntimeMetadata{
 		OriginAddress:              tcommon.BytesToAddress(meta.GetOriginAddress()),
 		ConsumeUserResourcePercent: meta.GetConsumeUserResourcePercent(),
 		OriginEnergyLimit:          meta.GetOriginEnergyLimit(),
 		Version:                    meta.GetVersion(),
+		storageAddrHash:            addrHash,
 		storageKeyPrefix:           prefix,
-		storageKeyHashSlot:         hashSlot,
+		storageKeyHashSlot:         meta.GetVersion() == 1,
 	}, true
 }
 
@@ -153,7 +157,10 @@ func decodeContractRuntimeMetadata(addr tcommon.Address, data []byte) (ContractR
 			OriginEnergyLimit:          fields.OriginEnergyLimit,
 			Version:                    fields.Version,
 		}
-		meta.storageKeyPrefix, meta.storageKeyHashSlot = javaStorageKeyLayoutFields(addr, fields.TrxHash, fields.Version)
+		addrHash := javaStorageAddressHash(addr, fields.TrxHash)
+		meta.storageAddrHash = addrHash
+		copy(meta.storageKeyPrefix[:], addrHash[:storageKeyPrefixBytes])
+		meta.storageKeyHashSlot = fields.Version == 1
 		return meta, nil
 	}
 	var (
@@ -212,7 +219,10 @@ func decodeContractRuntimeMetadata(addr tcommon.Address, data []byte) (ContractR
 			data = data[size:]
 		}
 	}
-	meta.storageKeyPrefix, meta.storageKeyHashSlot = javaStorageKeyLayoutFields(addr, trxHash, meta.Version)
+	addrHash := javaStorageAddressHash(addr, trxHash)
+	meta.storageAddrHash = addrHash
+	copy(meta.storageKeyPrefix[:], addrHash[:storageKeyPrefixBytes])
+	meta.storageKeyHashSlot = meta.Version == 1
 	return meta, nil
 }
 
@@ -224,6 +234,44 @@ func (s *StateDB) ContractRuntime(addr tcommon.Address) (ContractRuntimeMetadata
 		return ContractRuntimeMetadata{}, false
 	}
 	return s.contractRuntime(obj)
+}
+
+func (s *StateDB) lookupContractRuntimeCache(obj *stateObject) (ContractRuntimeMetadata, bool, bool) {
+	if s == nil || len(s.contractRuntimeCache) == 0 || obj == nil || obj.deleted ||
+		!s.supportsExecutionReadCaches() || hasFreshAccountKVGeneration(obj) {
+		return ContractRuntimeMetadata{}, false, false
+	}
+	if len(obj.kvDirty) > 0 {
+		if _, dirty := lookupKVEntry(obj.kvDirty, kvdomains.ContractMetadata, contractMetaKVKey); dirty {
+			return ContractRuntimeMetadata{}, false, false
+		}
+	}
+	entry, ok := s.contractRuntimeCache[obj.address]
+	if !ok || entry.generation != obj.accountKVGeneration {
+		return ContractRuntimeMetadata{}, false, false
+	}
+	return entry.meta, entry.exists, true
+}
+
+func (s *StateDB) storeContractRuntimeCache(obj *stateObject, meta ContractRuntimeMetadata, exists bool) {
+	if s == nil || obj == nil || obj.deleted || !s.supportsExecutionReadCaches() || hasFreshAccountKVGeneration(obj) {
+		return
+	}
+	if len(obj.kvDirty) > 0 {
+		if _, dirty := lookupKVEntry(obj.kvDirty, kvdomains.ContractMetadata, contractMetaKVKey); dirty {
+			return
+		}
+	}
+	if s.contractRuntimeCache == nil {
+		s.contractRuntimeCache = make(map[tcommon.Address]cachedContractRuntime, 64)
+	} else if len(s.contractRuntimeCache) >= maxContractRuntimeCacheEntries {
+		clear(s.contractRuntimeCache)
+	}
+	s.contractRuntimeCache[obj.address] = cachedContractRuntime{
+		generation: obj.accountKVGeneration,
+		meta:       meta,
+		exists:     exists,
+	}
 }
 
 func (s *StateDB) contractRuntime(obj *stateObject) (ContractRuntimeMetadata, bool) {
@@ -239,7 +287,14 @@ func (s *StateDB) contractRuntime(obj *stateObject) (ContractRuntimeMetadata, bo
 	if obj.contractRuntimeLoaded {
 		return obj.contractRuntime, obj.contractRuntimeExists
 	}
-	data, ok, err := s.getAccountKVForDecoding(obj.address, kvdomains.ContractMetadata, contractMetaKVKey)
+	if meta, exists, hit := s.lookupContractRuntimeCache(obj); hit {
+		s.recordAccountKVRead(obj.address, kvdomains.ContractMetadata, contractMetaKVKey)
+		obj.contractRuntime = meta
+		obj.contractRuntimeLoaded = true
+		obj.contractRuntimeExists = exists
+		return meta, exists
+	}
+	data, ok, err := s.getAccountKVForDecodingFromObject(obj, obj.address, kvdomains.ContractMetadata, contractMetaKVKey)
 	if err != nil {
 		return ContractRuntimeMetadata{}, false
 	}
@@ -247,6 +302,7 @@ func (s *StateDB) contractRuntime(obj *stateObject) (ContractRuntimeMetadata, bo
 		obj.contractRuntime = ContractRuntimeMetadata{}
 		obj.contractRuntimeLoaded = true
 		obj.contractRuntimeExists = false
+		s.storeContractRuntimeCache(obj, ContractRuntimeMetadata{}, false)
 		return ContractRuntimeMetadata{}, false
 	}
 	meta, err := decodeContractRuntimeMetadata(obj.address, data)
@@ -259,6 +315,7 @@ func (s *StateDB) contractRuntime(obj *stateObject) (ContractRuntimeMetadata, bo
 	obj.contractRuntime = meta
 	obj.contractRuntimeLoaded = true
 	obj.contractRuntimeExists = true
+	s.storeContractRuntimeCache(obj, meta, true)
 	return meta, true
 }
 
@@ -280,6 +337,14 @@ func (s *StateDB) GetContractVersion(addr tcommon.Address) (int32, bool) {
 	if obj.contractRuntimeLoaded {
 		s.recordContractMetadataRead(obj.address)
 		return obj.contractRuntime.Version, obj.contractRuntimeExists
+	}
+	if meta, exists, hit := s.lookupContractRuntimeCache(obj); hit {
+		s.recordContractMetadataRead(obj.address)
+		s.recordAccountKVRead(obj.address, kvdomains.ContractMetadata, contractMetaKVKey)
+		obj.contractRuntime = meta
+		obj.contractRuntimeLoaded = true
+		obj.contractRuntimeExists = exists
+		return meta.Version, exists
 	}
 	if info, ok := s.contractStorageLayout(obj); ok {
 		return info.version, true
@@ -337,10 +402,39 @@ func (s *StateDB) contractStorageLayout(obj *stateObject) (contractStorageLayout
 		s.recordContractMetadataRead(obj.address)
 		return contractStorageLayoutFromProto(obj.address, obj.contractMeta)
 	}
+	if obj.contractRuntimeLoaded {
+		s.recordContractMetadataRead(obj.address)
+		s.recordAccountKVRead(obj.address, kvdomains.ContractMetadata, contractMetaKVKey)
+		if !obj.contractRuntimeExists {
+			return contractStorageLayoutInfo{}, false
+		}
+		return contractStorageLayoutInfo{
+			addrHash: obj.contractRuntime.storageAddrHash,
+			prefix:   obj.contractRuntime.storageKeyPrefix,
+			hashSlot: obj.contractRuntime.storageKeyHashSlot,
+			version:  obj.contractRuntime.Version,
+		}, true
+	}
 	if view, ok := s.accountKVLatestReader.(historicalLatestView); ok && view.reader != nil {
 		if info, exists, handled := s.contractStorageLayoutHistorical(obj, view); handled {
 			return info, exists
 		}
+	}
+	if meta, exists, hit := s.lookupContractRuntimeCache(obj); hit {
+		s.recordContractMetadataRead(obj.address)
+		s.recordAccountKVRead(obj.address, kvdomains.ContractMetadata, contractMetaKVKey)
+		obj.contractRuntime = meta
+		obj.contractRuntimeLoaded = true
+		obj.contractRuntimeExists = exists
+		if !exists {
+			return contractStorageLayoutInfo{}, false
+		}
+		return contractStorageLayoutInfo{
+			addrHash: meta.storageAddrHash,
+			prefix:   meta.storageKeyPrefix,
+			hashSlot: meta.storageKeyHashSlot,
+			version:  meta.Version,
+		}, true
 	}
 	s.recordContractMetadataRead(obj.address)
 	data, ok, err := s.getAccountKVForDecodingFromObject(obj, obj.address, kvdomains.ContractMetadata, contractMetaKVKey)

@@ -177,11 +177,38 @@ func (s *StateDB) accountPermissionByKeyFromObject(obj *stateObject, addr common
 		return obj.accountPermissionPoint, nil
 	}
 
+	canUseMissCache := (id == 0 || id == 2) &&
+		!obj.deleted &&
+		s.supportsExecutionReadCaches() &&
+		!hasFreshAccountKVGeneration(obj)
+	var missDirty bool
+	if canUseMissCache {
+		if len(obj.kvDirty) > 0 {
+			_, missDirty = lookupKVEntry(obj.kvDirty, kvdomains.AccountPermissionAux, key)
+		}
+		if !missDirty && len(s.defaultPermissionMissCache) > 0 {
+			if cachedGen, ok := s.defaultPermissionMissCache[accountPermissionMissKey{addr: addr, id: id}]; ok && cachedGen == obj.accountKVGeneration {
+				obj.accountPermissionPoint = nil
+				obj.accountPermissionPointID = id
+				obj.accountPermissionPointLoaded = true
+				return nil, nil
+			}
+		}
+	}
+
 	value, exists, err := s.getAccountKVForDecodingFromObject(obj, addr, kvdomains.AccountPermissionAux, key)
 	if err != nil {
 		return nil, err
 	}
 	if !exists {
+		if canUseMissCache && !missDirty {
+			if s.defaultPermissionMissCache == nil {
+				s.defaultPermissionMissCache = make(map[accountPermissionMissKey]uint64, 256)
+			} else if len(s.defaultPermissionMissCache) >= maxDefaultPermissionMissCacheEntries {
+				clear(s.defaultPermissionMissCache)
+			}
+			s.defaultPermissionMissCache[accountPermissionMissKey{addr: addr, id: id}] = obj.accountKVGeneration
+		}
 		obj.accountPermissionPoint = nil
 		obj.accountPermissionPointID = id
 		obj.accountPermissionPointLoaded = true

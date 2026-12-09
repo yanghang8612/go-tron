@@ -40,12 +40,14 @@ func (tvm *TVM) writeStorage(addr tcommon.Address, key, value tcommon.Hash) erro
 	return tvm.storage.Write(tvm.StateDB, addr, key, value)
 }
 
+var emptyCodeHash = tcommon.Keccak256(nil)
+
 // extCodeHash returns the persisted contract hash or computes it from code.
 // Proposal 102 skips caching the result for an empty code byte array.
 func (tvm *TVM) extCodeHash(addr tcommon.Address) tcommon.Hash {
 	meta := tvm.StateDB.GetContract(addr)
 	if meta == nil {
-		return tcommon.Keccak256(nil)
+		return emptyCodeHash
 	}
 	if cached := meta.GetCodeHash(); len(cached) > 0 {
 		return tcommon.BytesToHash(cached)

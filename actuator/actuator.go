@@ -109,6 +109,21 @@ type Context struct {
 	// PrecompileHook, when non-nil, is forwarded to TVMConfig.PrecompileHook for
 	// offline precompile scanning without enabling per-opcode tracing.
 	PrecompileHook func(vm.PrecompileCallEvent)
+	// BlockTVMConfig and BlockTVMConfigReady optionally memoize the block-invariant
+	// TVMConfig fields (fork gates and governance DP flags) across all VM
+	// transactions in a single block on the canonical non-shadowed replay path.
+	// Standalone callers and shadowed/OCC blocks leave them nil.
+	BlockTVMConfig      *vm.TVMConfig
+	BlockTVMConfigReady *bool
+
+	// Per-transaction validated trigger-contract handoff from Validate to Execute.
+	// Lives strictly on the per-transaction Context (never on stateless VMActuator)
+	// and is only reused when StateDB and JournalMark match identically.
+	validatedTriggerOK          bool
+	validatedTriggerState       *state.StateDB
+	validatedTriggerAddr        common.Address
+	validatedTriggerJournalMark int
+	validatedTriggerContract    state.ContractRuntimeMetadata
 }
 
 // PassVersion reports whether SR software-fork `version` has activated as of

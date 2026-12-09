@@ -668,3 +668,129 @@ func BenchmarkAccountSnapshotStrategies(b *testing.B) {
 		}
 	})
 }
+
+func TestNoOpScalarSettersAndEnergySettlementPreserveStateAndOCC(t *testing.T) {
+	disk := ethrawdb.NewMemoryDatabase()
+	db := NewDatabase(disk)
+	sdb, err := New(tcommon.Hash(ethtypes.EmptyRootHash), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := testAddr(0x9a)
+	sdb.GetOrCreateAccount(addr)
+	sdb.SetNetUsage(addr, 11)
+	sdb.SetLatestOperationTime(addr, 22)
+	sdb.SetLatestConsumeTime(addr, 33)
+	sdb.SetFreeNetUsage(addr, 44)
+	sdb.SetLatestConsumeFreeTime(addr, 55)
+	sdb.SetNetWindow(addr, 66, true)
+	sdb.SetEnergyUsageWindowAndLatestConsumeTime(addr, 77, 88, 99, true)
+	root, err := sdb.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Open clean StateDB. First no-op write in a block must STILL journal so
+	// JavaAccountStateRoot observes every touched account even on synthetic
+	// zero-timestamp chains; once addr has a live Account journal entry in this
+	// block, subsequent identical scalar/energy writes across transactions skip
+	// redundant journal entries.
+	sdb, err = New(root, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sdb.changeSet.enabled = true
+	snap := sdb.Snapshot()
+	mark := sdb.journal.length()
+	sdb.SetNetUsage(addr, 11)
+	if got := sdb.journal.length(); got != mark+1 {
+		t.Fatalf("first scalar touch on clean account must journal for JavaAccountStateRoot: got %d entries, want 1", got-mark)
+	}
+	afterFirst := sdb.journal.length()
+	// Start a new tx snapshot (matching subsequent txs in the same block).
+	tx2Snap := sdb.Snapshot()
+	sdb.SetNetUsage(addr, 11)
+	sdb.SetLatestOperationTime(addr, 22)
+	sdb.SetLatestConsumeTime(addr, 33)
+	sdb.SetFreeNetUsage(addr, 44)
+	sdb.SetLatestConsumeFreeTime(addr, 55)
+	sdb.SetNetWindow(addr, 66, true)
+	sdb.SetEnergyUsageWindowAndLatestConsumeTime(addr, 77, 88, 99, true)
+	if got := sdb.journal.length(); got != afterFirst {
+		t.Fatalf("expected zero journal entries for repeat no-op scalar/energy writes after live journal entry, got %d", got-afterFirst)
+	}
+	_ = tx2Snap
+
+	// Reverting the first touch pops the live journal entry; a subsequent no-op
+	// touch must journal again so JavaAccountStateRoot never misses addr even
+	// though revert leaves obj.accountDirty == true.
+	sdb.RevertToSnapshot(snap)
+	snapAfterRevert := sdb.Snapshot()
+	markAfterRevert := sdb.journal.length()
+	sdb.SetLatestOperationTime(addr, 22)
+	if got := sdb.journal.length(); got != markAfterRevert+1 {
+		t.Fatalf("no-op touch after reverted first touch must journal again for JavaAccountStateRoot: got %d, want 1", got-markAfterRevert)
+	}
+
+	// Mutating then repeating the new value must still revert cleanly to original.
+	sdb.SetLatestOperationTime(addr, 222)
+	sdb.SetLatestOperationTime(addr, 222)
+	sdb.SetEnergyUsageWindowAndLatestConsumeTime(addr, 777, 88, 999, true)
+	sdb.SetEnergyUsageWindowAndLatestConsumeTime(addr, 777, 88, 999, true)
+	sdb.RevertToSnapshot(snapAfterRevert)
+	if got := sdb.GetLatestOperationTime(addr); got != 22 {
+		t.Fatalf("reverted LatestOperationTime = %d, want 22", got)
+	}
+	if got := sdb.GetEnergyUsage(addr); got != 77 {
+		t.Fatalf("reverted EnergyUsage = %d, want 77", got)
+	}
+
+	// With an OCC recorder attached, even identical writes must record field writes.
+	var rec TransactionAccessRecorder
+	rec.Reset(8)
+	sdb.SetTransactionAccessRecorder(&rec)
+	sdb.SetLatestOperationTime(addr, 22)
+	sdb.SetTransactionAccessRecorder(nil)
+	_, hasFields := rec.AccountWriteCoverage(addr)
+	if !hasFields {
+		t.Fatal("expected OCC field write recorded for SetLatestOperationTime")
+	}
+}
+
+func TestJournalSlabMultiChunkResetAndRevert(t *testing.T) {
+	j := newJournal()
+	const total = journalSlabChunkSize*(journalSlabMaxRetained+3) + 7
+	addr := testAddr(0x9b)
+	ptrs := make([]*accountChange, 0, total)
+	for i := 0; i < total; i++ {
+		e := j.allocAccountChange(addr, []byte{byte(i)}, nil, false, false, false, false)
+		ptrs = append(ptrs, e)
+		j.append(e)
+		j.append(j.allocAccountScalarChange())
+		j.append(j.allocKVChange(addr, "k", false, kvEntry{}))
+		j.append(j.allocStorageChange(addr, tcommon.Hash{31: byte(i)}, tcommon.Hash{}, false, false))
+	}
+	// Verify pointer stability across multi-chunk growth.
+	for i, p := range ptrs {
+		if len(p.prev) != 1 || p.prev[0] != byte(i) {
+			t.Fatalf("slab pointer %d corrupted: prev=%x", i, p.prev)
+		}
+	}
+	// Revert tail entries and reset; retained chunk count must be bounded.
+	j.revert(map[tcommon.Address]*stateObject{}, map[tcommon.Address]*types.Witness{}, j.length()-40, false)
+	j.reset()
+	if len(j.entries) != 0 {
+		t.Fatalf("entries len after reset = %d, want 0", len(j.entries))
+	}
+	if len(j.accountChanges.chunks) != journalSlabMaxRetained {
+		t.Fatalf("retained accountChanges chunks = %d, want %d", len(j.accountChanges.chunks), journalSlabMaxRetained)
+	}
+	if len(j.kvChanges.chunks) != journalSlabMaxRetained {
+		t.Fatalf("retained kvChanges chunks = %d, want %d", len(j.kvChanges.chunks), journalSlabMaxRetained)
+	}
+	// Verify post-reset allocations start cleanly zeroed.
+	fresh := j.allocAccountChange(addr, nil, nil, false, false, false, false)
+	if fresh.prev != nil || fresh.prevLatest != nil {
+		t.Fatalf("reused slab slot retained stale bytes: %+v", fresh)
+	}
+}

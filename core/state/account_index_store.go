@@ -78,17 +78,33 @@ func (s *StateDB) ReadAccountNameIndex(accountName []byte) []byte {
 // a compatibility fallback for unit tests and legacy databases without the
 // index row.
 func (s *StateDB) BlackholeAddress() tcommon.Address {
+	if s.blackholeAddrCached && s.transactionAccess == nil && s.supportsExecutionReadCaches() {
+		return s.blackholeAddr
+	}
 	raw, ok, err := s.systemKVGetForDecoding(kvdomains.SystemAccountIndex, blackholeAccountNameIndexKey[:])
 	if err != nil {
 		return params.BlackholeAddress
 	}
+	addr := params.BlackholeAddress
+	cacheable := true
 	if ok && len(raw) == tcommon.AddressLength {
-		return tcommon.BytesToAddress(raw)
-	}
-	if ok {
+		addr = tcommon.BytesToAddress(raw)
+	} else if ok {
 		s.recordStateError("decode blackhole account name index", fmt.Errorf("length %d, want %d", len(raw), tcommon.AddressLength))
+		cacheable = false
 	}
-	return params.BlackholeAddress
+	if cacheable && s.transactionAccess == nil && s.supportsExecutionReadCaches() {
+		sysObj := s.stateObjects[tcommon.SystemAccountAddress]
+		dirtyBlackhole := false
+		if sysObj != nil && len(sysObj.kvDirty) > 0 {
+			_, dirtyBlackhole = lookupKVEntry(sysObj.kvDirty, kvdomains.SystemAccountIndex, blackholeAccountNameIndexKey[:])
+		}
+		if sysObj == nil || (!sysObj.deleted && !hasFreshAccountKVGeneration(sysObj) && !dirtyBlackhole) {
+			s.blackholeAddr = addr
+			s.blackholeAddrCached = true
+		}
+	}
+	return addr
 }
 
 // HasAccountNameIndex reports whether accountName is registered. Mirrors

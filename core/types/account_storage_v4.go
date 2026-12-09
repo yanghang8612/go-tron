@@ -46,60 +46,174 @@ func accountStorageV4BytesSize(value []byte) int {
 	return accountStorageV4VarintSize(uint64(len(value))) + len(value)
 }
 
-func accountStorageV4Presence(pb *corepb.Account, owner ...common.Address) uint32 {
+func accountStorageV4PresenceAndUnknown(pb *corepb.Account, owner ...common.Address) (uint32, []byte) {
 	var fields uint32
-	setBytes := func(bit uint, value []byte) {
-		if len(value) != 0 {
-			fields |= 1 << bit
-		}
+	if len(pb.AccountName) != 0 {
+		fields |= 1 << 0
 	}
-	setInt := func(bit uint, value int64) {
-		if value != 0 {
-			fields |= 1 << bit
-		}
-	}
-	setBytes(0, pb.AccountName)
 	if pb.Type != 0 {
 		fields |= 1 << 1
 	}
-	setBytes(2, pb.Address)
-	setInt(3, pb.Balance)
-	setInt(4, pb.NetUsage)
-	setInt(5, pb.AcquiredDelegatedFrozenBalanceForBandwidth)
-	setInt(6, pb.DelegatedFrozenBalanceForBandwidth)
-	setInt(7, pb.OldTronPower)
+	if len(pb.Address) != 0 {
+		fields |= 1 << 2
+	}
+	if pb.Balance != 0 {
+		fields |= 1 << 3
+	}
+	if pb.NetUsage != 0 {
+		fields |= 1 << 4
+	}
+	if pb.AcquiredDelegatedFrozenBalanceForBandwidth != 0 {
+		fields |= 1 << 5
+	}
+	if pb.DelegatedFrozenBalanceForBandwidth != 0 {
+		fields |= 1 << 6
+	}
+	if pb.OldTronPower != 0 {
+		fields |= 1 << 7
+	}
 	if pb.AssetOptimized {
 		fields |= 1 << 8
 	}
-	setInt(9, pb.CreateTime)
-	setInt(10, pb.LatestOprationTime)
-	setInt(11, pb.Allowance)
-	setInt(12, pb.LatestWithdrawTime)
-	setBytes(13, pb.Code)
+	if pb.CreateTime != 0 {
+		fields |= 1 << 9
+	}
+	if pb.LatestOprationTime != 0 {
+		fields |= 1 << 10
+	}
+	if pb.Allowance != 0 {
+		fields |= 1 << 11
+	}
+	if pb.LatestWithdrawTime != 0 {
+		fields |= 1 << 12
+	}
+	if len(pb.Code) != 0 {
+		fields |= 1 << 13
+	}
 	if pb.IsWitness {
 		fields |= 1 << 14
 	}
 	if pb.IsCommittee {
 		fields |= 1 << 15
 	}
-	setBytes(16, pb.AssetIssuedName)
-	setBytes(17, pb.AssetIssued_ID)
-	setInt(18, pb.FreeNetUsage)
-	setInt(19, pb.LatestConsumeTime)
-	setInt(20, pb.LatestConsumeFreeTime)
-	setBytes(21, pb.AccountId)
-	setInt(22, pb.NetWindowSize)
+	if len(pb.AssetIssuedName) != 0 {
+		fields |= 1 << 16
+	}
+	if len(pb.AssetIssued_ID) != 0 {
+		fields |= 1 << 17
+	}
+	if pb.FreeNetUsage != 0 {
+		fields |= 1 << 18
+	}
+	if pb.LatestConsumeTime != 0 {
+		fields |= 1 << 19
+	}
+	if pb.LatestConsumeFreeTime != 0 {
+		fields |= 1 << 20
+	}
+	if len(pb.AccountId) != 0 {
+		fields |= 1 << 21
+	}
+	if pb.NetWindowSize != 0 {
+		fields |= 1 << 22
+	}
 	if pb.NetWindowOptimized {
 		fields |= 1 << 23
 	}
-	setBytes(24, pb.CodeHash)
-	setInt(25, pb.DelegatedFrozenV2BalanceForBandwidth)
-	setInt(26, pb.AcquiredDelegatedFrozenV2BalanceForBandwidth)
-	setBytes(27, pb.ProtoReflect().GetUnknown())
+	if len(pb.CodeHash) != 0 {
+		fields |= 1 << 24
+	}
+	if pb.DelegatedFrozenV2BalanceForBandwidth != 0 {
+		fields |= 1 << 25
+	}
+	if pb.AcquiredDelegatedFrozenV2BalanceForBandwidth != 0 {
+		fields |= 1 << 26
+	}
+	unknown := pb.ProtoReflect().GetUnknown()
+	if len(unknown) != 0 {
+		fields |= 1 << 27
+	}
 	if len(owner) == 1 && owner[0][0] == common.AddressPrefixMainnet && bytes.Equal(pb.Address, owner[0][:]) {
 		fields = fields&^(1<<2) | accountStorageOwnerAddress
 	}
-	return fields
+	return fields, unknown
+}
+
+func accountStorageV4SizeWithFields(pb *corepb.Account, fields uint32, unknown []byte) int {
+	size := len(accountStorageV4Magic) + 1 + 4
+	if fields&(1<<0) != 0 {
+		size += accountStorageV4BytesSize(pb.AccountName)
+	}
+	if fields&(1<<1) != 0 {
+		size += accountStorageV4VarintSize(accountStorageV4Signed(int64(pb.Type)))
+	}
+	if fields&(1<<2) != 0 {
+		size += accountStorageV4BytesSize(pb.Address)
+	}
+	if fields&(1<<3) != 0 {
+		size += accountStorageV4VarintSize(accountStorageV4Signed(pb.Balance))
+	}
+	if fields&(1<<4) != 0 {
+		size += accountStorageV4VarintSize(accountStorageV4Signed(pb.NetUsage))
+	}
+	if fields&(1<<5) != 0 {
+		size += accountStorageV4VarintSize(accountStorageV4Signed(pb.AcquiredDelegatedFrozenBalanceForBandwidth))
+	}
+	if fields&(1<<6) != 0 {
+		size += accountStorageV4VarintSize(accountStorageV4Signed(pb.DelegatedFrozenBalanceForBandwidth))
+	}
+	if fields&(1<<7) != 0 {
+		size += accountStorageV4VarintSize(accountStorageV4Signed(pb.OldTronPower))
+	}
+	if fields&(1<<9) != 0 {
+		size += accountStorageV4VarintSize(accountStorageV4Signed(pb.CreateTime))
+	}
+	if fields&(1<<10) != 0 {
+		size += accountStorageV4VarintSize(accountStorageV4Signed(pb.LatestOprationTime))
+	}
+	if fields&(1<<11) != 0 {
+		size += accountStorageV4VarintSize(accountStorageV4Signed(pb.Allowance))
+	}
+	if fields&(1<<12) != 0 {
+		size += accountStorageV4VarintSize(accountStorageV4Signed(pb.LatestWithdrawTime))
+	}
+	if fields&(1<<13) != 0 {
+		size += accountStorageV4BytesSize(pb.Code)
+	}
+	if fields&(1<<16) != 0 {
+		size += accountStorageV4BytesSize(pb.AssetIssuedName)
+	}
+	if fields&(1<<17) != 0 {
+		size += accountStorageV4BytesSize(pb.AssetIssued_ID)
+	}
+	if fields&(1<<18) != 0 {
+		size += accountStorageV4VarintSize(accountStorageV4Signed(pb.FreeNetUsage))
+	}
+	if fields&(1<<19) != 0 {
+		size += accountStorageV4VarintSize(accountStorageV4Signed(pb.LatestConsumeTime))
+	}
+	if fields&(1<<20) != 0 {
+		size += accountStorageV4VarintSize(accountStorageV4Signed(pb.LatestConsumeFreeTime))
+	}
+	if fields&(1<<21) != 0 {
+		size += accountStorageV4BytesSize(pb.AccountId)
+	}
+	if fields&(1<<22) != 0 {
+		size += accountStorageV4VarintSize(accountStorageV4Signed(pb.NetWindowSize))
+	}
+	if fields&(1<<24) != 0 {
+		size += accountStorageV4BytesSize(pb.CodeHash)
+	}
+	if fields&(1<<25) != 0 {
+		size += accountStorageV4VarintSize(accountStorageV4Signed(pb.DelegatedFrozenV2BalanceForBandwidth))
+	}
+	if fields&(1<<26) != 0 {
+		size += accountStorageV4VarintSize(accountStorageV4Signed(pb.AcquiredDelegatedFrozenV2BalanceForBandwidth))
+	}
+	if fields&(1<<27) != 0 {
+		size += accountStorageV4BytesSize(unknown)
+	}
+	return size
 }
 
 // StorageCoreV4Size returns the exact size of MarshalStorageCoreV4. A presence
@@ -113,43 +227,8 @@ func (a *Account) StorageCoreV4Size(owner ...common.Address) (int, error) {
 		return 0, errors.New("account protobuf schema changed; update storage-v4 codec")
 	}
 	pb := a.pb
-	fields := accountStorageV4Presence(pb, owner...)
-	size := len(accountStorageV4Magic) + 1 + 4
-	addBytes := func(bit uint, value []byte) {
-		if fields&(1<<bit) != 0 {
-			size += accountStorageV4BytesSize(value)
-		}
-	}
-	addInt := func(bit uint, value int64) {
-		if fields&(1<<bit) != 0 {
-			size += accountStorageV4VarintSize(accountStorageV4Signed(value))
-		}
-	}
-	addBytes(0, pb.AccountName)
-	addInt(1, int64(pb.Type))
-	addBytes(2, pb.Address)
-	addInt(3, pb.Balance)
-	addInt(4, pb.NetUsage)
-	addInt(5, pb.AcquiredDelegatedFrozenBalanceForBandwidth)
-	addInt(6, pb.DelegatedFrozenBalanceForBandwidth)
-	addInt(7, pb.OldTronPower)
-	addInt(9, pb.CreateTime)
-	addInt(10, pb.LatestOprationTime)
-	addInt(11, pb.Allowance)
-	addInt(12, pb.LatestWithdrawTime)
-	addBytes(13, pb.Code)
-	addBytes(16, pb.AssetIssuedName)
-	addBytes(17, pb.AssetIssued_ID)
-	addInt(18, pb.FreeNetUsage)
-	addInt(19, pb.LatestConsumeTime)
-	addInt(20, pb.LatestConsumeFreeTime)
-	addBytes(21, pb.AccountId)
-	addInt(22, pb.NetWindowSize)
-	addBytes(24, pb.CodeHash)
-	addInt(25, pb.DelegatedFrozenV2BalanceForBandwidth)
-	addInt(26, pb.AcquiredDelegatedFrozenV2BalanceForBandwidth)
-	addBytes(27, pb.ProtoReflect().GetUnknown())
-	return size, nil
+	fields, unknown := accountStorageV4PresenceAndUnknown(pb, owner...)
+	return accountStorageV4SizeWithFields(pb, fields, unknown), nil
 }
 
 func appendAccountStorageV4Bytes(dst, value []byte) []byte {
@@ -159,6 +238,91 @@ func appendAccountStorageV4Bytes(dst, value []byte) []byte {
 
 func appendAccountStorageV4Int64(dst []byte, value int64) []byte {
 	return binary.AppendUvarint(dst, accountStorageV4Signed(value))
+}
+
+func appendAccountStorageV4WithFields(dst []byte, pb *corepb.Account, fields uint32, unknown []byte) []byte {
+	dst = append(dst, accountStorageV4Magic[:]...)
+	version := accountStorageV4CodecVersion
+	if fields&accountStorageOwnerAddress != 0 {
+		version = 2
+	}
+	dst = append(dst, version)
+	var bitmap [4]byte
+	binary.BigEndian.PutUint32(bitmap[:], fields)
+	dst = append(dst, bitmap[:]...)
+	if fields&(1<<0) != 0 {
+		dst = appendAccountStorageV4Bytes(dst, pb.AccountName)
+	}
+	if fields&(1<<1) != 0 {
+		dst = appendAccountStorageV4Int64(dst, int64(pb.Type))
+	}
+	if fields&(1<<2) != 0 {
+		dst = appendAccountStorageV4Bytes(dst, pb.Address)
+	}
+	if fields&(1<<3) != 0 {
+		dst = appendAccountStorageV4Int64(dst, pb.Balance)
+	}
+	if fields&(1<<4) != 0 {
+		dst = appendAccountStorageV4Int64(dst, pb.NetUsage)
+	}
+	if fields&(1<<5) != 0 {
+		dst = appendAccountStorageV4Int64(dst, pb.AcquiredDelegatedFrozenBalanceForBandwidth)
+	}
+	if fields&(1<<6) != 0 {
+		dst = appendAccountStorageV4Int64(dst, pb.DelegatedFrozenBalanceForBandwidth)
+	}
+	if fields&(1<<7) != 0 {
+		dst = appendAccountStorageV4Int64(dst, pb.OldTronPower)
+	}
+	if fields&(1<<9) != 0 {
+		dst = appendAccountStorageV4Int64(dst, pb.CreateTime)
+	}
+	if fields&(1<<10) != 0 {
+		dst = appendAccountStorageV4Int64(dst, pb.LatestOprationTime)
+	}
+	if fields&(1<<11) != 0 {
+		dst = appendAccountStorageV4Int64(dst, pb.Allowance)
+	}
+	if fields&(1<<12) != 0 {
+		dst = appendAccountStorageV4Int64(dst, pb.LatestWithdrawTime)
+	}
+	if fields&(1<<13) != 0 {
+		dst = appendAccountStorageV4Bytes(dst, pb.Code)
+	}
+	if fields&(1<<16) != 0 {
+		dst = appendAccountStorageV4Bytes(dst, pb.AssetIssuedName)
+	}
+	if fields&(1<<17) != 0 {
+		dst = appendAccountStorageV4Bytes(dst, pb.AssetIssued_ID)
+	}
+	if fields&(1<<18) != 0 {
+		dst = appendAccountStorageV4Int64(dst, pb.FreeNetUsage)
+	}
+	if fields&(1<<19) != 0 {
+		dst = appendAccountStorageV4Int64(dst, pb.LatestConsumeTime)
+	}
+	if fields&(1<<20) != 0 {
+		dst = appendAccountStorageV4Int64(dst, pb.LatestConsumeFreeTime)
+	}
+	if fields&(1<<21) != 0 {
+		dst = appendAccountStorageV4Bytes(dst, pb.AccountId)
+	}
+	if fields&(1<<22) != 0 {
+		dst = appendAccountStorageV4Int64(dst, pb.NetWindowSize)
+	}
+	if fields&(1<<24) != 0 {
+		dst = appendAccountStorageV4Bytes(dst, pb.CodeHash)
+	}
+	if fields&(1<<25) != 0 {
+		dst = appendAccountStorageV4Int64(dst, pb.DelegatedFrozenV2BalanceForBandwidth)
+	}
+	if fields&(1<<26) != 0 {
+		dst = appendAccountStorageV4Int64(dst, pb.AcquiredDelegatedFrozenV2BalanceForBandwidth)
+	}
+	if fields&(1<<27) != 0 {
+		dst = appendAccountStorageV4Bytes(dst, unknown)
+	}
+	return dst
 }
 
 // AppendStorageCoreV4 appends the deterministic non-protobuf account storage
@@ -173,59 +337,21 @@ func (a *Account) AppendStorageCoreV4(dst []byte, owner ...common.Address) ([]by
 		return dst, errors.New("account protobuf schema changed; update storage-v4 codec")
 	}
 	pb := a.pb
-	fields := accountStorageV4Presence(pb, owner...)
-	dst = append(dst, accountStorageV4Magic[:]...)
-	version := accountStorageV4CodecVersion
-	if fields&accountStorageOwnerAddress != 0 {
-		version = 2
-	}
-	dst = append(dst, version)
-	var bitmap [4]byte
-	binary.BigEndian.PutUint32(bitmap[:], fields)
-	dst = append(dst, bitmap[:]...)
-	putBytes := func(bit uint, value []byte) {
-		if fields&(1<<bit) != 0 {
-			dst = appendAccountStorageV4Bytes(dst, value)
-		}
-	}
-	putInt := func(bit uint, value int64) {
-		if fields&(1<<bit) != 0 {
-			dst = appendAccountStorageV4Int64(dst, value)
-		}
-	}
-	putBytes(0, pb.AccountName)
-	putInt(1, int64(pb.Type))
-	putBytes(2, pb.Address)
-	putInt(3, pb.Balance)
-	putInt(4, pb.NetUsage)
-	putInt(5, pb.AcquiredDelegatedFrozenBalanceForBandwidth)
-	putInt(6, pb.DelegatedFrozenBalanceForBandwidth)
-	putInt(7, pb.OldTronPower)
-	putInt(9, pb.CreateTime)
-	putInt(10, pb.LatestOprationTime)
-	putInt(11, pb.Allowance)
-	putInt(12, pb.LatestWithdrawTime)
-	putBytes(13, pb.Code)
-	putBytes(16, pb.AssetIssuedName)
-	putBytes(17, pb.AssetIssued_ID)
-	putInt(18, pb.FreeNetUsage)
-	putInt(19, pb.LatestConsumeTime)
-	putInt(20, pb.LatestConsumeFreeTime)
-	putBytes(21, pb.AccountId)
-	putInt(22, pb.NetWindowSize)
-	putBytes(24, pb.CodeHash)
-	putInt(25, pb.DelegatedFrozenV2BalanceForBandwidth)
-	putInt(26, pb.AcquiredDelegatedFrozenV2BalanceForBandwidth)
-	putBytes(27, pb.ProtoReflect().GetUnknown())
-	return dst, nil
+	fields, unknown := accountStorageV4PresenceAndUnknown(pb, owner...)
+	return appendAccountStorageV4WithFields(dst, pb, fields, unknown), nil
 }
 
 func (a *Account) MarshalStorageCoreV4(owner ...common.Address) ([]byte, error) {
-	size, err := a.StorageCoreV4Size(owner...)
-	if err != nil || size == 0 {
-		return nil, err
+	if a == nil || a.pb == nil {
+		return nil, nil
 	}
-	return a.AppendStorageCoreV4(make([]byte, 0, size), owner...)
+	if !accountDirectMapLayoutOK {
+		return nil, errors.New("account protobuf schema changed; update storage-v4 codec")
+	}
+	pb := a.pb
+	fields, unknown := accountStorageV4PresenceAndUnknown(pb, owner...)
+	size := accountStorageV4SizeWithFields(pb, fields, unknown)
+	return appendAccountStorageV4WithFields(make([]byte, 0, size), pb, fields, unknown), nil
 }
 
 type accountStorageV4Decoder struct {

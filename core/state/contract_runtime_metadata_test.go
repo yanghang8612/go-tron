@@ -275,3 +275,132 @@ func BenchmarkContractRuntimeNativeFirstRead(b *testing.B) {
 		})
 	}
 }
+
+func TestContractRuntimeCacheSurvivesWorkingSetEvictionAndInvalidates(t *testing.T) {
+	addr, _, input := contractRuntimeFixture(t)
+	seed := newTestStateDB(t)
+	seed.CreateAccount(addr, corepb.AccountType_Contract)
+	seed.SetContract(addr, input)
+	root, err := seed.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Open a fresh StateDB (matching production sync where contracts are hydrated
+	// from durable storage rather than carrying an in-memory contractMeta proto).
+	sdb, err := New(root, seed.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, ok := sdb.ContractRuntime(addr)
+	if !ok {
+		t.Fatal("expected committed contract runtime")
+	}
+	if _, cached := sdb.contractRuntimeCache[addr]; !cached {
+		t.Fatal("expected ContractRuntime read to populate contractRuntimeCache")
+	}
+
+	// Evict stateObject via 5 empty commits (past the 4-block working set window).
+	for i := 0; i < 5; i++ {
+		if _, err := sdb.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, present := sdb.stateObjects[addr]; present {
+		t.Fatal("test setup: expected contract stateObject to be evicted after 5 idle blocks")
+	}
+	if _, cached := sdb.contractRuntimeCache[addr]; !cached {
+		t.Fatal("expected contractRuntimeCache to survive 4-block stateObject eviction")
+	}
+
+	// Reload with OCC recorder active and verify identical metadata + OCC read keys.
+	var rec TransactionAccessRecorder
+	rec.Reset(8)
+	sdb.SetTransactionAccessRecorder(&rec)
+	got, ok := sdb.ContractRuntime(addr)
+	sdb.SetTransactionAccessRecorder(nil)
+	if !ok || got != want {
+		t.Fatalf("ContractRuntime after eviction = (%+v, %v), want (%+v, true)", got, ok, want)
+	}
+	reads := rec.CaptureReadSet()
+	sawMeta, sawKV := false, false
+	for _, r := range reads.Reads {
+		if r.Key.Kind == TransactionAccessContractMetadata && r.Key.Address == addr {
+			sawMeta = true
+		}
+		if r.Key.Kind == TransactionAccessAccountKV && r.Key.Address == addr && r.Key.KVDomain == kvdomains.ContractMetadata {
+			sawKV = true
+		}
+	}
+	if !sawMeta || !sawKV {
+		t.Fatalf("contractRuntimeCache hit dropped OCC read deps: sawMeta=%v sawKV=%v", sawMeta, sawKV)
+	}
+
+	// SetContract (UpdateSetting) + RevertToSnapshot must invalidate cache cleanly.
+	snap := sdb.Snapshot()
+	updated := proto.Clone(input).(*contractpb.SmartContract)
+	updated.ConsumeUserResourcePercent = 77
+	sdb.SetContract(addr, updated)
+	if _, cached := sdb.contractRuntimeCache[addr]; cached {
+		t.Fatal("SetContract must invalidate contractRuntimeCache")
+	}
+	if m, ok := sdb.ContractRuntime(addr); !ok || m.ConsumeUserResourcePercent != 77 {
+		t.Fatalf("uncommitted updated ContractRuntime = (%+v, %v), want percent=77", m, ok)
+	}
+	sdb.RevertToSnapshot(snap)
+	if m, ok := sdb.ContractRuntime(addr); !ok || m.ConsumeUserResourcePercent != want.ConsumeUserResourcePercent {
+		t.Fatalf("reverted ContractRuntime = (%+v, %v), want percent=%d", m, ok, want.ConsumeUserResourcePercent)
+	}
+
+	// Commit updated percent and verify new value is observed after eviction.
+	sdb.SetContract(addr, updated)
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := sdb.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if m, ok := sdb.ContractRuntime(addr); !ok || m.ConsumeUserResourcePercent != 77 {
+		t.Fatalf("committed updated ContractRuntime after eviction = (%+v, %v), want percent=77", m, ok)
+	}
+
+	// Copy must NOT inherit contractRuntimeCache.
+	cp, err := sdb.Copy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cp.contractRuntimeCache) != 0 {
+		t.Fatalf("Copy leaked contractRuntimeCache: len=%d", len(cp.contractRuntimeCache))
+	}
+
+	// ResetAccountKV must invalidate contractRuntimeCache.
+	if err := sdb.ResetAccountKV(addr); err != nil {
+		t.Fatal(err)
+	}
+	if _, cached := sdb.contractRuntimeCache[addr]; cached {
+		t.Fatal("ResetAccountKV must invalidate contractRuntimeCache")
+	}
+}
+
+func TestContractStorageLayoutCacheSetEncodedSkipsDuplicateDecode(t *testing.T) {
+	addr, _, input := contractRuntimeFixture(t)
+	encoded, err := statecodec.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := newContractStorageLayoutCache()
+	cache.setEncoded(addr, 1, encoded)
+	want, ok := cache.get(addr, 1)
+	if !ok {
+		t.Fatal("expected layout to be cached on first setEncoded")
+	}
+	// Passing invalid bytes for an already-cached (addr, generation) must return
+	// immediately without re-decoding or overwriting the immutable layout entry.
+	cache.setEncoded(addr, 1, []byte{0xff, 0x00, 0x01})
+	got, ok := cache.get(addr, 1)
+	if !ok || got != want {
+		t.Fatalf("cached layout changed on duplicate setEncoded: got=%+v ok=%v want=%+v", got, ok, want)
+	}
+}

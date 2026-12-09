@@ -69,6 +69,16 @@ func (c *contractStorageLayoutCache) setEncoded(addr tcommon.Address, generation
 	if c == nil || len(encoded) == 0 {
 		return
 	}
+	// Creation-time layout fields (TrxHash, Version) are immutable within a
+	// single AccountKVGeneration, so skip full native ABI validation when this
+	// (addr, generation) is already cached.
+	key := contractGenKey{address: addr, generation: generation}
+	c.mu.RLock()
+	_, exists := c.entries[key]
+	c.mu.RUnlock()
+	if exists {
+		return
+	}
 	fields, err := statecodec.ReadContractRuntime(encoded)
 	if err != nil {
 		return
@@ -81,7 +91,6 @@ func (c *contractStorageLayoutCache) setEncoded(addr tcommon.Address, generation
 		addrHash: addrHash,
 		hashSlot: fields.Version == 1,
 	}
-	key := contractGenKey{address: addr, generation: generation}
 	c.mu.Lock()
 	if len(c.entries) >= maxContractLayoutCacheEntries {
 		clear(c.entries)

@@ -209,3 +209,85 @@ func TestVMKVStoreBlockHashMemoPerBlockStrict(t *testing.T) {
 		t.Fatalf("after reset strict calls = %d, want 6", counting.strictCalls)
 	}
 }
+
+func TestVMKVStoreBlockHashMemoSlidingCanonicalRingAndReorgInvalidation(t *testing.T) {
+	kv := ethrawdb.NewMemoryDatabase()
+	b99 := testChainBlock(t, 99)
+	b100 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:     100,
+				Timestamp:  100 * 3000,
+				ParentHash: b99.Hash().Bytes(),
+			},
+		},
+	})
+	b101 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:     101,
+				Timestamp:  101 * 3000,
+				ParentHash: b100.Hash().Bytes(),
+			},
+		},
+	})
+	buf := blockbuffer.New(kv)
+	for _, b := range []*types.Block{b99, b100, b101} {
+		buf.BeginBlock(b.Hash(), b.Number())
+		if err := rawdb.WriteBlock(buf, b); err != nil {
+			t.Fatal(err)
+		}
+		buf.CommitBlock()
+	}
+
+	counting := &countingStrictBlockHashStore{Buffer: buf}
+	var memo vmBlockHashMemo
+	store := vmKVStore{
+		BufferedKVStore: counting,
+		chaindb:         rawdb.NewChainDB(kv, rawdb.NoopAncient{}),
+		blockHashMemo:   &memo,
+	}
+
+	// Block 100 (first block): cold lookup of 99 hits strict DB once.
+	memo.prepareBlock(100, b100.ParentHash())
+	if got, found, err := store.BlockHashByNumberStrict(99); err != nil || !found || got != b99.Hash() {
+		t.Fatalf("block100 lookup 99 = (%x, %v, %v)", got, found, err)
+	}
+	if counting.strictCalls != 1 {
+		t.Fatalf("strict calls after block 100 = %d, want 1", counting.strictCalls)
+	}
+	memo.markApplied(100, b100.Hash())
+
+	// Block 101 contiguous child: both 99 (retained) and 100 (seeded from markApplied/prepareBlock)
+	// must hit the sliding ring with ZERO strict DB calls.
+	memo.prepareBlock(101, b101.ParentHash())
+	if got, found, err := store.BlockHashByNumberStrict(99); err != nil || !found || got != b99.Hash() {
+		t.Fatalf("block101 lookup 99 = (%x, %v, %v)", got, found, err)
+	}
+	if got, found, err := store.BlockHashByNumberStrict(100); err != nil || !found || got != b100.Hash() {
+		t.Fatalf("block101 lookup 100 = (%x, %v, %v)", got, found, err)
+	}
+	if counting.strictCalls != 1 {
+		t.Fatalf("contiguous child unexpectedly hit DB: strictCalls=%d, want 1", counting.strictCalls)
+	}
+	memo.markApplied(101, b101.Hash())
+
+	// Mismatched parentHash (fork/reorg at block 102) MUST wipe the entire ring.
+	memo.prepareBlock(102, tcommon.Hash{0xfa})
+	if got, found, err := store.BlockHashByNumberStrict(99); err != nil || !found || got != b99.Hash() {
+		t.Fatalf("after fork mismatch lookup 99 = (%x, %v, %v)", got, found, err)
+	}
+	if counting.strictCalls != 2 {
+		t.Fatalf("fork mismatch did not invalidate ring: strictCalls=%d, want 2", counting.strictCalls)
+	}
+
+	// Non-contiguous height jump MUST also wipe the ring.
+	memo.markApplied(102, tcommon.Hash{0xfb})
+	memo.prepareBlock(104, tcommon.Hash{0xfb})
+	if got, found, err := store.BlockHashByNumberStrict(99); err != nil || !found || got != b99.Hash() {
+		t.Fatalf("after height gap lookup 99 = (%x, %v, %v)", got, found, err)
+	}
+	if counting.strictCalls != 3 {
+		t.Fatalf("height gap did not invalidate ring: strictCalls=%d, want 3", counting.strictCalls)
+	}
+}

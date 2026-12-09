@@ -1132,3 +1132,88 @@ func TestTxDupPrecheckFastPathAndGenerationInvalidation(t *testing.T) {
 		t.Fatal("expected fail-closed error on corrupt tx-index row, got nil")
 	}
 }
+
+func TestPendingTxIndexOrderedPruneRemoveRewindAndOutOfOrder(t *testing.T) {
+	var idx pendingTxIndex
+	// Monotonic insertion across >300 blocks exercises compaction, O(1) no-op
+	// prune, incremental prune, RemoveBlock, and RewindAfter.
+	txs := make([]*types.Transaction, 320)
+	for i := range txs {
+		txs[i] = types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				RefBlockBytes: []byte{byte(i >> 8), byte(i)},
+				Timestamp:     int64(i) + 1000,
+			},
+		})
+		idx.AddBlock(uint64(i+1), []*types.Transaction{txs[i]})
+	}
+	if !idx.ordered || idx.minBlock != 1 || idx.maxBlock != 320 {
+		t.Fatalf("unexpected ordered state: ordered=%v min=%d max=%d", idx.ordered, idx.minBlock, idx.maxBlock)
+	}
+
+	// Prune below minBlock must be a no-op (no pruneGen bump).
+	gen0 := idx.PruneGeneration()
+	idx.PruneUpTo(0)
+	if idx.PruneGeneration() != gen0 {
+		t.Fatal("PruneUpTo(0) should not bump pruneGen when minBlock=1")
+	}
+
+	// RemoveBlock on interior and minBlock.
+	idx.RemoveBlock(2)
+	idx.RemoveBlock(1)
+	if idx.minBlock != 3 {
+		t.Fatalf("minBlock after removing 1 and 2 = %d, want 3", idx.minBlock)
+	}
+	if idx.HasBefore(txs[0].Hash(), 500) || idx.HasBefore(txs[1].Hash(), 500) {
+		t.Fatal("removed blocks 1 and 2 still visible")
+	}
+	if !idx.HasBefore(txs[2].Hash(), 500) {
+		t.Fatal("block 3 should still be visible")
+	}
+
+	// Prune through 280 triggers queue compaction and advances minBlock to 281.
+	idx.PruneUpTo(280)
+	if idx.minBlock != 281 {
+		t.Fatalf("minBlock after PruneUpTo(280) = %d, want 281", idx.minBlock)
+	}
+	if idx.HasBefore(txs[279].Hash(), 500) || !idx.HasBefore(txs[280].Hash(), 500) {
+		t.Fatal("PruneUpTo(280) boundary mismatch")
+	}
+
+	// RewindAfter(300) drops 301..320 and updates maxBlock to 300.
+	idx.RewindAfter(300)
+	if !idx.ordered || idx.maxBlock != 300 {
+		t.Fatalf("post-rewind ordered=%v max=%d, want true/300", idx.ordered, idx.maxBlock)
+	}
+	if idx.HasBefore(txs[300].Hash(), 500) || !idx.HasBefore(txs[299].Hash(), 500) {
+		t.Fatal("RewindAfter(300) boundary mismatch")
+	}
+
+	// RemoveBlock on maxBlock trims trailing tombstones, updates maxBlock, and
+	// preserves ordered=true when the same height is subsequently re-inserted
+	// (e.g. single-block fork replacement).
+	idx.RemoveBlock(300)
+	if !idx.ordered || idx.maxBlock != 299 {
+		t.Fatalf("post-RemoveBlock(300) ordered=%v max=%d, want true/299", idx.ordered, idx.maxBlock)
+	}
+	idx.AddBlock(300, []*types.Transaction{txs[299]})
+	if !idx.ordered || idx.maxBlock != 300 {
+		t.Fatalf("re-insert block 300 ordered=%v max=%d, want true/300", idx.ordered, idx.maxBlock)
+	}
+
+	// Out-of-order insert falls back cleanly and restores ordered=true once drained.
+	oobTx := types.NewTransactionFromPB(&corepb.Transaction{
+		RawData: &corepb.TransactionRaw{Timestamp: 999999},
+	})
+	idx.AddBlock(250, []*types.Transaction{oobTx})
+	if idx.ordered {
+		t.Fatal("expected out-of-order insert to disable ordered fast path")
+	}
+	if !idx.HasBefore(oobTx.Hash(), 251) {
+		t.Fatal("expected out-of-order tx visible")
+	}
+	idx.PruneUpTo(300)
+	if !idx.ordered || len(idx.byBlock) != 0 || len(idx.txBlock) != 0 {
+		t.Fatalf("expected full drain to restore ordered=true, ordered=%v byBlock=%d txBlock=%d", idx.ordered, len(idx.byBlock), len(idx.txBlock))
+	}
+}

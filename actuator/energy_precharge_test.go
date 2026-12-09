@@ -1,12 +1,15 @@
 package actuator
 
 import (
+	"reflect"
 	"testing"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/forks"
 	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"github.com/tronprotocol/go-tron/vm"
 )
 
 // TestAccountEnergyLimitWithFixRatio_PreChargesCallerEnergyUsage pins java-tron's
@@ -269,5 +272,92 @@ func TestTotalEnergyLimitWithFixRatio_PreChargesOriginAtPercent100(t *testing.T)
 	if got := ctx.State.GetLatestConsumeTimeForEnergy(origin); got != ctx.HeadSlot {
 		t.Fatalf("origin lastConsumeTimeForEnergy = %d, want now=%d "+
 			"(java pre-charges the origin even at percent==100)", got, ctx.HeadSlot)
+	}
+}
+
+func TestBlockTVMConfigTemplateMatchesFreshBuild(t *testing.T) {
+	caller := tcommon.Address{0x41, 0x05}
+	ctx := newEnergyBillCtx(t, caller)
+	ctx.BlockNumber = 80_000_000
+	ctx.PrevBlockTime = 1_800_000_000_000
+	ctx.DynProps.SetLatestBlockHeaderNumber(80_000_000)
+	ctx.DynProps.SetAllowTvmConstantinople(true)
+	ctx.DynProps.SetAllowTvmSolidity059(true)
+	ctx.DynProps.SetAllowTvmIstanbul(true)
+	ctx.DynProps.SetAllowTvmLondon(true)
+	ctx.DynProps.SetAllowTvmShanghai(true)
+	ctx.DynProps.SetAllowTvmCancun(true)
+	ctx.DynProps.SetAllowDynamicEnergy(true)
+	ctx.DynProps.SetUnfreezeDelayDays(14)
+	// Activate 4.8.2.2 so StakeV2TimeGuard == true and ValidateDeploymentHashes
+	// differs between Create (true) and Trigger (false).
+	ctx.State.WriteForkStats(forks.Version4822(false), []byte{forks.VoteUpgrade})
+	ctx.TrustTransactionRet = true
+
+	wantTrigger := ctx.buildTVMConfig(false)
+	wantCreate := ctx.buildTVMConfig(true)
+	if !wantCreate.StakeV2TimeGuard || !wantCreate.ValidateDeploymentHashes || wantTrigger.ValidateDeploymentHashes {
+		t.Fatalf("test setup did not differentiate create/trigger ValidateDeploymentHashes: create=%+v trigger=%+v", wantCreate, wantTrigger)
+	}
+
+	// Build Create FIRST to verify ValidateDeploymentHashes never leaks into the
+	// shared block template for subsequent Trigger calls.
+	var tmpl vm.TVMConfig
+	ready := false
+	ctx.BlockTVMConfig = &tmpl
+	ctx.BlockTVMConfigReady = &ready
+
+	gotCreate := ctx.buildTVMConfig(true)
+	if !ready {
+		t.Fatal("expected BlockTVMConfigReady to become true on first build")
+	}
+	gotTrigger1 := ctx.buildTVMConfig(false)
+	gotTrigger2 := ctx.buildTVMConfig(false)
+
+	if !reflect.DeepEqual(gotCreate, wantCreate) {
+		t.Fatalf("cached create TVMConfig mismatch:\ngot=%+v\nwant=%+v", gotCreate, wantCreate)
+	}
+	if !reflect.DeepEqual(gotTrigger1, wantTrigger) || !reflect.DeepEqual(gotTrigger2, wantTrigger) {
+		t.Fatalf("cached trigger TVMConfig mismatch:\ngot1=%+v\ngot2=%+v\nwant=%+v", gotTrigger1, gotTrigger2, wantTrigger)
+	}
+}
+
+func TestVMActuatorValidatedTriggerHandoffIsOneShot(t *testing.T) {
+	caller := tcommon.Address{0x41, 0x06}
+	contractAddr := tcommon.Address{0x41, 0x02}
+	ctx := newEnergyBillCtx(t, caller)
+	ctx.DynProps.SetAllowCreationOfContracts(true)
+	ctx.State.CreateAccount(caller, corepb.AccountType_Normal)
+	ctx.State.CreateAccount(contractAddr, corepb.AccountType_Contract)
+	ctx.State.SetCode(contractAddr, []byte{0x00}) // STOP
+	ctx.State.SetContract(contractAddr, &contractpb.SmartContract{
+		OriginAddress:              caller[:],
+		ConsumeUserResourcePercent: 100,
+		OriginEnergyLimit:          1_000_000,
+	})
+
+	act := &VMActuator{}
+	if err := act.Validate(ctx); err != nil {
+		t.Fatalf("Validate failed: %v", err)
+	}
+	if !ctx.validatedTriggerOK || ctx.validatedTriggerState != ctx.State || ctx.validatedTriggerAddr != contractAddr {
+		t.Fatalf("expected Validate to populate trigger handoff, got ok=%v addr=%x", ctx.validatedTriggerOK, ctx.validatedTriggerAddr)
+	}
+	// Execute consumes the handoff immediately.
+	if _, err := act.Execute(ctx); err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	if ctx.validatedTriggerOK || ctx.validatedTriggerState != nil {
+		t.Fatal("expected Execute to clear one-shot validated trigger handoff")
+	}
+	// Re-validating against a failing state must clear any stale handoff at entry.
+	ctx.validatedTriggerOK = true
+	ctx.validatedTriggerState = ctx.State
+	ctx.DynProps.SetAllowCreationOfContracts(false)
+	if err := act.Validate(ctx); err == nil {
+		t.Fatal("expected Validate to fail when VM work is disabled")
+	}
+	if ctx.validatedTriggerOK || ctx.validatedTriggerState != nil {
+		t.Fatal("expected failing Validate to clear validated trigger handoff at entry")
 	}
 }

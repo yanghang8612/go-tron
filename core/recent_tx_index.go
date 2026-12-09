@@ -22,10 +22,15 @@ const recentTxWindowBlocks uint64 = 65536
 // and cold transaction indexes, it gives BlockChain an exact validateDup view
 // matching java-tron Manager.validateDup.
 type pendingTxIndex struct {
-	mu       sync.RWMutex
-	txBlock  map[tcommon.Hash]uint64
-	byBlock  map[uint64][]tcommon.Hash
-	pruneGen atomic.Uint64
+	mu         sync.RWMutex
+	txBlock    map[tcommon.Hash]uint64
+	byBlock    map[uint64][]tcommon.Hash
+	blockOrder []uint64
+	orderHead  int
+	minBlock   uint64
+	maxBlock   uint64
+	ordered    bool
+	pruneGen   atomic.Uint64
 }
 
 // PruneGeneration returns a monotonically increasing counter bumped whenever
@@ -67,10 +72,12 @@ func (idx *pendingTxIndex) AddBlock(blockNum uint64, txs []*types.Transaction) {
 	if idx.txBlock == nil {
 		idx.txBlock = make(map[tcommon.Hash]uint64, len(hashes))
 		idx.byBlock = make(map[uint64][]tcommon.Hash)
+		idx.ordered = true
 	}
 	mutated := false
 	// Replace any stale entries at blockNum before recording.
-	if old, ok := idx.byBlock[blockNum]; ok {
+	old, replacing := idx.byBlock[blockNum]
+	if replacing {
 		mutated = true
 		for _, h := range old {
 			if prev, exists := idx.txBlock[h]; exists && prev == blockNum {
@@ -78,7 +85,24 @@ func (idx *pendingTxIndex) AddBlock(blockNum uint64, txs []*types.Transaction) {
 			}
 		}
 	}
+	wasEmpty := len(idx.byBlock) == 0
 	idx.byBlock[blockNum] = hashes
+	if !replacing {
+		if wasEmpty {
+			idx.ordered = true
+			idx.blockOrder = append(idx.blockOrder[:0], blockNum)
+			idx.orderHead = 0
+			idx.minBlock = blockNum
+			idx.maxBlock = blockNum
+		} else if idx.ordered && blockNum > idx.maxBlock {
+			idx.blockOrder = append(idx.blockOrder, blockNum)
+			idx.maxBlock = blockNum
+		} else {
+			idx.ordered = false
+			idx.blockOrder = nil
+			idx.orderHead = 0
+		}
+	}
 	for _, h := range hashes {
 		if prev, exists := idx.txBlock[h]; !exists || blockNum < prev {
 			idx.txBlock[h] = blockNum
@@ -143,12 +167,88 @@ func (idx *pendingTxIndex) RemoveBlock(blockNum uint64) {
 		}
 	}
 	delete(idx.byBlock, blockNum)
+	if len(idx.byBlock) == 0 {
+		idx.resetOrderLocked()
+	} else if idx.ordered {
+		if blockNum == idx.minBlock {
+			idx.advanceOrderHeadLocked()
+		}
+		if blockNum == idx.maxBlock {
+			for len(idx.blockOrder) > idx.orderHead {
+				num := idx.blockOrder[len(idx.blockOrder)-1]
+				if _, ok := idx.byBlock[num]; ok {
+					idx.maxBlock = num
+					break
+				}
+				idx.blockOrder = idx.blockOrder[:len(idx.blockOrder)-1]
+			}
+		}
+	}
 	idx.pruneGen.Add(1)
+}
+
+func (idx *pendingTxIndex) resetOrderLocked() {
+	idx.blockOrder = idx.blockOrder[:0]
+	idx.orderHead = 0
+	idx.minBlock = 0
+	idx.maxBlock = 0
+	idx.ordered = true
+}
+
+func (idx *pendingTxIndex) compactOrderLocked() {
+	if idx.orderHead >= 256 && idx.orderHead*2 >= len(idx.blockOrder) {
+		n := copy(idx.blockOrder, idx.blockOrder[idx.orderHead:])
+		idx.blockOrder = idx.blockOrder[:n]
+		idx.orderHead = 0
+	}
+}
+
+func (idx *pendingTxIndex) advanceOrderHeadLocked() {
+	for idx.orderHead < len(idx.blockOrder) {
+		num := idx.blockOrder[idx.orderHead]
+		if _, ok := idx.byBlock[num]; ok {
+			idx.minBlock = num
+			idx.compactOrderLocked()
+			return
+		}
+		idx.orderHead++
+	}
+	idx.resetOrderLocked()
 }
 
 func (idx *pendingTxIndex) pruneUpToLocked(blockNum uint64) bool {
 	if len(idx.byBlock) == 0 {
 		return false
+	}
+	if idx.ordered {
+		if blockNum < idx.minBlock {
+			return false
+		}
+		removed := false
+		for idx.orderHead < len(idx.blockOrder) {
+			num := idx.blockOrder[idx.orderHead]
+			if num > blockNum {
+				break
+			}
+			idx.orderHead++
+			hashes, ok := idx.byBlock[num]
+			if !ok {
+				continue
+			}
+			removed = true
+			for _, h := range hashes {
+				if prev, exists := idx.txBlock[h]; exists && prev == num {
+					delete(idx.txBlock, h)
+				}
+			}
+			delete(idx.byBlock, num)
+		}
+		if len(idx.byBlock) == 0 {
+			idx.resetOrderLocked()
+		} else {
+			idx.advanceOrderHeadLocked()
+		}
+		return removed
 	}
 	removed := false
 	for num, hashes := range idx.byBlock {
@@ -163,6 +263,9 @@ func (idx *pendingTxIndex) pruneUpToLocked(blockNum uint64) bool {
 		}
 		delete(idx.byBlock, num)
 	}
+	if len(idx.byBlock) == 0 {
+		idx.resetOrderLocked()
+	}
 	return removed
 }
 
@@ -172,16 +275,50 @@ func (idx *pendingTxIndex) RewindAfter(lca uint64) {
 	}
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	for num, hashes := range idx.byBlock {
-		if num <= lca {
-			continue
-		}
-		for _, h := range hashes {
-			if prev, exists := idx.txBlock[h]; exists && prev == num {
-				delete(idx.txBlock, h)
+	if idx.ordered {
+		for len(idx.blockOrder) > idx.orderHead {
+			num := idx.blockOrder[len(idx.blockOrder)-1]
+			if num <= lca {
+				break
+			}
+			idx.blockOrder = idx.blockOrder[:len(idx.blockOrder)-1]
+			if hashes, ok := idx.byBlock[num]; ok {
+				for _, h := range hashes {
+					if prev, exists := idx.txBlock[h]; exists && prev == num {
+						delete(idx.txBlock, h)
+					}
+				}
+				delete(idx.byBlock, num)
 			}
 		}
-		delete(idx.byBlock, num)
+		if len(idx.byBlock) == 0 {
+			idx.resetOrderLocked()
+		} else {
+			for len(idx.blockOrder) > idx.orderHead {
+				num := idx.blockOrder[len(idx.blockOrder)-1]
+				if _, ok := idx.byBlock[num]; ok {
+					idx.maxBlock = num
+					break
+				}
+				idx.blockOrder = idx.blockOrder[:len(idx.blockOrder)-1]
+			}
+			idx.advanceOrderHeadLocked()
+		}
+	} else {
+		for num, hashes := range idx.byBlock {
+			if num <= lca {
+				continue
+			}
+			for _, h := range hashes {
+				if prev, exists := idx.txBlock[h]; exists && prev == num {
+					delete(idx.txBlock, h)
+				}
+			}
+			delete(idx.byBlock, num)
+		}
+		if len(idx.byBlock) == 0 {
+			idx.resetOrderLocked()
+		}
 	}
 	// Always bump pruneGen on rewind even when pendingTxIndex was already empty
 	// (e.g. after non-deferred commits drained it), because the caller may have
@@ -198,6 +335,11 @@ func (idx *pendingTxIndex) Reset() {
 	defer idx.mu.Unlock()
 	idx.txBlock = nil
 	idx.byBlock = nil
+	idx.blockOrder = nil
+	idx.orderHead = 0
+	idx.minBlock = 0
+	idx.maxBlock = 0
+	idx.ordered = true
 	idx.pruneGen.Add(1)
 }
 

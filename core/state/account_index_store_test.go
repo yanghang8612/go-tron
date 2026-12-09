@@ -70,6 +70,96 @@ func TestBlackholeAddressUsesGenesisNameIndex(t *testing.T) {
 	}
 }
 
+func TestBlackholeAddressCacheLifecycleAndInvalidation(t *testing.T) {
+	sdb := newTestStateDB(t)
+	// First call on empty DB caches mainnet default fallback.
+	if got := sdb.BlackholeAddress(); got == (tcommon.Address{}) || !sdb.blackholeAddrCached {
+		t.Fatalf("initial BlackholeAddress = %s cached=%v", got.Hex(), sdb.blackholeAddrCached)
+	}
+
+	// Uncommitted write must invalidate cache and never cache dirty bytes.
+	snap := sdb.Snapshot()
+	custom1 := testAddr(0x51)
+	if err := sdb.WriteAccountNameIndex([]byte("Blackhole"), custom1); err != nil {
+		t.Fatal(err)
+	}
+	if sdb.blackholeAddrCached {
+		t.Fatal("WriteAccountNameIndex must invalidate blackholeAddrCached")
+	}
+	if got := sdb.BlackholeAddress(); got != custom1 {
+		t.Fatalf("uncommitted BlackholeAddress = %s, want %s", got.Hex(), custom1.Hex())
+	}
+	if sdb.blackholeAddrCached {
+		t.Fatal("dirty BlackholeAddress must not be cached before commit")
+	}
+
+	// Revert must restore fallback cleanly.
+	sdb.RevertToSnapshot(snap)
+	if got := sdb.BlackholeAddress(); got == custom1 {
+		t.Fatalf("reverted BlackholeAddress still returned %s", custom1.Hex())
+	}
+
+	// Committed write caches the committed address.
+	if err := sdb.WriteAccountNameIndex([]byte("Blackhole"), custom1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if got := sdb.BlackholeAddress(); got != custom1 || !sdb.blackholeAddrCached {
+		t.Fatalf("committed BlackholeAddress = %s cached=%v, want %s true", got.Hex(), sdb.blackholeAddrCached, custom1.Hex())
+	}
+
+	// OCC recorder must bypass cache and still record SystemAccountIndex read.
+	var rec TransactionAccessRecorder
+	rec.Reset(8)
+	sdb.SetTransactionAccessRecorder(&rec)
+	if got := sdb.BlackholeAddress(); got != custom1 {
+		t.Fatalf("OCC BlackholeAddress = %s, want %s", got.Hex(), custom1.Hex())
+	}
+	sdb.SetTransactionAccessRecorder(nil)
+	reads := rec.CaptureReadSet()
+	sawIndexRead := false
+	for _, r := range reads.Reads {
+		if r.Key.Kind == TransactionAccessAccountKV && r.Key.Address == tcommon.SystemAccountAddress && r.Key.KVDomain == kvdomains.SystemAccountIndex {
+			sawIndexRead = true
+		}
+	}
+	if !sawIndexRead {
+		t.Fatal("OCC BlackholeAddress must record SystemAccountIndex read dependency")
+	}
+
+	// Copy must NOT leak blackholeAddrCached.
+	cp, err := sdb.Copy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp.blackholeAddrCached {
+		t.Fatal("Copy leaked blackholeAddrCached")
+	}
+
+	// DeleteAccountNameIndex and ResetAccountKV must invalidate cache.
+	if err := sdb.DeleteAccountNameIndex([]byte("Blackhole")); err != nil {
+		t.Fatal(err)
+	}
+	if sdb.blackholeAddrCached {
+		t.Fatal("DeleteAccountNameIndex must invalidate blackholeAddrCached")
+	}
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	_ = sdb.BlackholeAddress()
+	if !sdb.blackholeAddrCached {
+		t.Fatal("expected cache repopulation after delete commit")
+	}
+	if err := sdb.ResetAccountKV(tcommon.SystemAccountAddress); err != nil {
+		t.Fatal(err)
+	}
+	if sdb.blackholeAddrCached {
+		t.Fatal("ResetAccountKV(SystemAccountAddress) must invalidate blackholeAddrCached")
+	}
+}
+
 func BenchmarkBlackholeAddress(b *testing.B) {
 	sdb, err := New(tcommon.Hash(ethtypes.EmptyRootHash), NewDatabase(ethrawdb.NewMemoryDatabase()))
 	if err != nil {
@@ -77,6 +167,26 @@ func BenchmarkBlackholeAddress(b *testing.B) {
 	}
 	want := testAddr(0x42)
 	if err := sdb.WriteAccountNameIndex([]byte("Blackhole"), want); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if got := sdb.BlackholeAddress(); got != want {
+			b.Fatalf("blackhole address = %s, want %s", got.Hex(), want.Hex())
+		}
+	}
+}
+
+func BenchmarkBlackholeAddressCommitted(b *testing.B) {
+	sdb, err := New(tcommon.Hash(ethtypes.EmptyRootHash), NewDatabase(ethrawdb.NewMemoryDatabase()))
+	if err != nil {
+		b.Fatal(err)
+	}
+	want := testAddr(0x42)
+	if err := sdb.WriteAccountNameIndex([]byte("Blackhole"), want); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := sdb.Commit(); err != nil {
 		b.Fatal(err)
 	}
 	b.ReportAllocs()

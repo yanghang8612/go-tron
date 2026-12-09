@@ -835,6 +835,12 @@ func (dp *DynamicProperties) SetTransactionAccessRecorder(recorder *TransactionA
 	dp.SwapTransactionAccessRecorder(recorder)
 }
 
+// HasTransactionAccessRecorder reports whether a transaction-scoped access
+// recorder is currently attached to these DynamicProperties.
+func (dp *DynamicProperties) HasTransactionAccessRecorder() bool {
+	return dp != nil && dp.transactionAccess != nil
+}
+
 // SwapTransactionAccessRecorder installs recorder and returns the previous
 // transaction-scoped recorder so nested execution can restore ownership on
 // every exit.

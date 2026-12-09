@@ -330,11 +330,37 @@ type StateDB struct {
 	// Execution-confined fast-path cache for SystemShielded transparent blocks.
 	shieldedBest shieldedBestCache
 
+	// Execution-confined zero-pointer caches for committed ContractRuntimeMetadata,
+	// committed absent default permissions (id 0/2), and the genesis Blackhole
+	// account index row. All survive the 4-block stateObject eviction window
+	// without inflating Go GC scan surface and are cleared on view/store switches,
+	// scope abort/discard, Copy, and mutated-domain writes.
+	contractRuntimeCache       map[tcommon.Address]cachedContractRuntime
+	defaultPermissionMissCache map[accountPermissionMissKey]uint64
+	blackholeAddr              tcommon.Address
+	blackholeAddrCached        bool
+
 	// Execution-confined single-transaction slot observer for StateReadAhead slot learning.
 	storageReadObserverActive   bool
 	storageReadObserverContract tcommon.Address
 	storageReadObserverSlots    [32]tcommon.Hash
 	storageReadObserverCount    int
+}
+
+const (
+	maxContractRuntimeCacheEntries       = 4096
+	maxDefaultPermissionMissCacheEntries = 8192
+)
+
+type accountPermissionMissKey struct {
+	addr tcommon.Address
+	id   int32
+}
+
+type cachedContractRuntime struct {
+	generation uint64
+	meta       ContractRuntimeMetadata
+	exists     bool
 }
 
 type shieldedBestCache struct {
@@ -349,6 +375,12 @@ type shieldedBestCache struct {
 // state values, journal entries, snapshots, or commit behavior.
 func (s *StateDB) SetTransactionAccessRecorder(recorder *TransactionAccessRecorder) {
 	s.SwapTransactionAccessRecorder(recorder)
+}
+
+// HasTransactionAccessRecorder reports whether an OCC transaction access
+// recorder is currently attached to this StateDB.
+func (s *StateDB) HasTransactionAccessRecorder() bool {
+	return s != nil && s.transactionAccess != nil
 }
 
 // SwapTransactionAccessRecorder installs recorder and returns the previous
@@ -1096,6 +1128,52 @@ func (s *StateDB) clearLegacyStorageRowCache() {
 	for _, obj := range s.stateObjects {
 		if obj != nil {
 			obj.releaseLegacyStorageRows()
+		}
+	}
+	if len(s.contractRuntimeCache) > 0 {
+		clear(s.contractRuntimeCache)
+	}
+	if len(s.defaultPermissionMissCache) > 0 {
+		clear(s.defaultPermissionMissCache)
+	}
+	s.blackholeAddrCached = false
+}
+
+// supportsExecutionReadCaches reports whether this StateDB is reading live
+// canonical/head state (rather than a historical or custom archive LatestReader
+// view), permitting execution-confined derived caches such as BlackholeAddress,
+// contractRuntimeCache, and defaultPermissionMissCache.
+func (s *StateDB) supportsExecutionReadCaches() bool {
+	if s == nil || s.transactionVersionedReader != nil {
+		return false
+	}
+	if s.accountKVLatestReader == nil {
+		return true
+	}
+	_, ok := s.accountKVLatestReader.(*commitScopeLatestReader)
+	return ok
+}
+
+func (s *StateDB) invalidateDefaultPermissionMissCache(owner tcommon.Address) {
+	if s == nil || len(s.defaultPermissionMissCache) == 0 {
+		return
+	}
+	delete(s.defaultPermissionMissCache, accountPermissionMissKey{addr: owner, id: 0})
+	delete(s.defaultPermissionMissCache, accountPermissionMissKey{addr: owner, id: 2})
+}
+
+func (s *StateDB) invalidateDerivedKVCache(owner tcommon.Address, domain kvdomains.KVDomain) {
+	if s == nil {
+		return
+	}
+	switch domain {
+	case kvdomains.ContractMetadata:
+		delete(s.contractRuntimeCache, owner)
+	case kvdomains.AccountPermissionAux:
+		s.invalidateDefaultPermissionMissCache(owner)
+	case kvdomains.SystemAccountIndex:
+		if owner == tcommon.SystemAccountAddress {
+			s.blackholeAddrCached = false
 		}
 	}
 }
@@ -2988,6 +3066,9 @@ func (s *StateDB) SetNetUsage(addr tcommon.Address, usage int64) {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldNetUsage)
+	if s.transactionAccess == nil && obj.account.NetUsage() == usage && s.hasJournaledAccount(addr) {
+		return
+	}
 	s.journalAccountScalars(addr, obj)
 	obj.account.SetNetUsage(usage)
 	obj.markDirty()
@@ -3009,6 +3090,9 @@ func (s *StateDB) SetLatestOperationTime(addr tcommon.Address, t int64) {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldLatestOperationTime)
+	if s.transactionAccess == nil && obj.account.LatestOperationTime() == t && s.hasJournaledAccount(addr) {
+		return
+	}
 	s.journalAccountScalars(addr, obj)
 	obj.account.SetLatestOperationTime(t)
 	obj.markDirty()
@@ -3030,6 +3114,9 @@ func (s *StateDB) SetLatestConsumeTime(addr tcommon.Address, t int64) {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldLatestConsumeTime)
+	if s.transactionAccess == nil && obj.account.LatestConsumeTime() == t && s.hasJournaledAccount(addr) {
+		return
+	}
 	s.journalAccountScalars(addr, obj)
 	obj.account.SetLatestConsumeTime(t)
 	obj.markDirty()
@@ -3051,6 +3138,9 @@ func (s *StateDB) SetFreeNetUsage(addr tcommon.Address, usage int64) {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldFreeNetUsage)
+	if s.transactionAccess == nil && obj.account.FreeNetUsage() == usage && s.hasJournaledAccount(addr) {
+		return
+	}
 	s.journalAccountScalars(addr, obj)
 	obj.account.SetFreeNetUsage(usage)
 	obj.markDirty()
@@ -3072,6 +3162,9 @@ func (s *StateDB) SetLatestConsumeFreeTime(addr tcommon.Address, t int64) {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldLatestConsumeFreeTime)
+	if s.transactionAccess == nil && obj.account.LatestConsumeFreeTime() == t && s.hasJournaledAccount(addr) {
+		return
+	}
 	s.journalAccountScalars(addr, obj)
 	obj.account.SetLatestConsumeFreeTime(t)
 	obj.markDirty()
@@ -3206,6 +3299,15 @@ func (s *StateDB) setEnergySettlement(addr tcommon.Address, usage, t, rawWindow 
 	if err := s.materializeAccountResource(obj); err != nil {
 		return
 	}
+	if s.transactionAccess == nil {
+		if res := obj.account.Proto().AccountResource; res != nil &&
+			res.EnergyUsage == usage &&
+			res.LatestConsumeTimeForEnergy == t &&
+			(!updateWindow || (res.EnergyWindowSize == rawWindow && res.EnergyWindowOptimized == optimized)) &&
+			s.hasJournaledAccount(addr) {
+			return
+		}
+	}
 	obj.account.SetEnergyUsage(usage)
 	if updateWindow {
 		obj.account.SetEnergyWindow(rawWindow, optimized)
@@ -3236,6 +3338,9 @@ func (s *StateDB) SetNetWindow(addr tcommon.Address, raw int64, optimized bool) 
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldNetWindow)
+	if s.transactionAccess == nil && obj.account.RawNetWindowSize() == raw && obj.account.NetWindowOptimized() == optimized && s.hasJournaledAccount(addr) {
+		return
+	}
 	s.journalAccountScalars(addr, obj)
 	obj.account.SetNetWindow(raw, optimized)
 	obj.markDirty()
@@ -3522,7 +3627,7 @@ func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
 		}
 		obj.recordDirtyStorageOrigin(key, origin)
 	}
-	s.journal.append(acquireStorageChange(addr, key, prev, prevExists, prevDirty))
+	s.journal.append(s.journal.allocStorageChange(addr, key, prev, prevExists, prevDirty))
 	obj.setStorageValue(key, value, true)
 	// A write to zero leaves a present-zero row that FinalizeTransaction must
 	// flip to non-existent; record the address so the boundary scan can skip
@@ -3689,6 +3794,7 @@ func (s *StateDB) SetContract(addr tcommon.Address, contract *contractpb.SmartCo
 	}
 	obj.contractMetaDirty = true
 	obj.invalidateStorageKeyLayout()
+	delete(s.contractRuntimeCache, addr)
 	obj.markDirty()
 }
 
@@ -3870,6 +3976,11 @@ func (s *StateDB) SelfDestruct(addr tcommon.Address) {
 		prev:    obj.selfDestructed,
 	})
 	obj.markSelfDestructed()
+	delete(s.contractRuntimeCache, addr)
+	s.invalidateDefaultPermissionMissCache(addr)
+	if addr == tcommon.SystemAccountAddress {
+		s.blackholeAddrCached = false
+	}
 	// FinalizeTransaction deletes self-destructed accounts at the boundary;
 	// record the address so the boundary scan can skip untouched objects.
 	s.txFinalizeDirty[addr] = struct{}{}
@@ -3908,6 +4019,11 @@ func (s *StateDB) DeleteAccount(addr tcommon.Address) {
 	obj.contractMeta = nil
 	obj.contractMetaDirty = true
 	obj.deleted = true
+	delete(s.contractRuntimeCache, addr)
+	s.invalidateDefaultPermissionMissCache(addr)
+	if addr == tcommon.SystemAccountAddress {
+		s.blackholeAddrCached = false
+	}
 	obj.markDirty()
 }
 
@@ -4806,6 +4922,11 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 		obj.releaseStorage()
 		obj.releaseLegacyStorageRows()
 		obj.releaseDirtyStorage()
+		delete(s.contractRuntimeCache, obj.address)
+		s.invalidateDefaultPermissionMissCache(obj.address)
+		if obj.address == tcommon.SystemAccountAddress {
+			s.blackholeAddrCached = false
+		}
 		obj.blockStartLatest = nil
 		obj.blockStartLatestExists = false
 		obj.blockStartLatestLoaded = true
@@ -4814,6 +4935,11 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 	}
 	if plan.generationDirty || obj.created {
 		obj.releaseLegacyStorageRows()
+		delete(s.contractRuntimeCache, obj.address)
+		s.invalidateDefaultPermissionMissCache(obj.address)
+		if obj.address == tcommon.SystemAccountAddress {
+			s.blackholeAddrCached = false
+		}
 	} else if plan.kvPlan != nil {
 		updateCommittedLegacyStorageRows(obj, plan.kvPlan.items)
 	}
@@ -4828,6 +4954,7 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 	}
 	if obj.contractMetaDirty {
 		obj.contractMetaDirty = false
+		delete(s.contractRuntimeCache, obj.address)
 	}
 	if plan.committedAccountLatestWritten {
 		obj.blockStartLatest = plan.committedAccountLatest
@@ -5588,7 +5715,7 @@ func (s *StateDB) rotateStateObjectWorkingSet() {
 				obj.releaseStorage()
 			}
 			if !obj.dirty && len(obj.legacyStorageRows) > maxStateObjectCachedStorageSlots {
-				obj.releaseLegacyStorageRows()
+				obj.trimLegacyStorageRows(maxStateObjectCachedStorageSlots)
 			}
 			obj.cacheTouched = false
 		}
@@ -5666,7 +5793,7 @@ func (s *StateDB) journalAccountPreimage(addr tcommon.Address, obj *stateObject)
 		obj.invalidateAccountProto()
 	}
 	pos := s.journal.length()
-	s.journal.append(acquireAccountChange(
+	s.journal.append(s.journal.allocAccountChange(
 		addr,
 		prev,
 		prevLatest,
@@ -5718,7 +5845,7 @@ func (s *StateDB) journalAccountScalars(addr tcommon.Address, obj *stateObject) 
 		}
 	}
 	pb := obj.account.Proto()
-	change := acquireAccountScalarChange()
+	change := s.journal.allocAccountScalarChange()
 	change.address = addr
 	change.prevProto = obj.accountProto
 	change.prevProtoLoaded = obj.accountProtoLoaded
@@ -5757,6 +5884,31 @@ func (s *StateDB) accountJournalBoundary() (int, bool) {
 		boundary = s.changeSet.journalMark
 	}
 	return boundary, true
+}
+
+// hasJournaledAccount reports whether addr already has a live (un-reverted)
+// Account journal entry in the current block journal. No-op scalar/energy
+// setters use this to skip redundant journaling while still guaranteeing that
+// JavaAccountStateRoot observes every touched account, even on synthetic
+// zero-timestamp chains or after an earlier reverted transaction.
+func (s *StateDB) hasJournaledAccount(addr tcommon.Address) bool {
+	if s == nil || len(s.accountJournalPos) == 0 {
+		return false
+	}
+	pos, exists := s.accountJournalPos[addr]
+	if !exists || pos < 0 || pos >= s.journal.length() {
+		return false
+	}
+	switch change := s.journal.entries[pos].(type) {
+	case accountChange:
+		return change.address == addr
+	case *accountChange:
+		return change != nil && change.address == addr
+	case *accountScalarChange:
+		return change != nil && change.address == addr
+	default:
+		return false
+	}
 }
 
 func (s *StateDB) resetJournal() {

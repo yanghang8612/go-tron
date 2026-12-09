@@ -449,33 +449,46 @@ func (i *layerPrefixBucketIndex) buildBucket(bucket byte, writes map[string][]by
 // many distinct accounts while a sync layer is live; rebuilding one bucket at
 // a time rescans the same writes/deletes map for every distinct first byte.
 //
-// Two map passes keep the retained index compact: the first computes exact
-// bucket sizes and the second fills one shared string arena. Each published
-// bucket has cap == len, so a mutation after the build appends into independent
-// storage instead of overwriting the next bucket's arena segment. Callers hold
-// the layer-shard lock across this build and every later mutation.
+// A single map pass collects matching keys into a small stack-backed buffer and
+// counts exact bucket sizes before scattering into one shared string arena.
+// Each published bucket has cap == len, so a mutation after the build appends
+// into independent storage instead of overwriting the next bucket's arena
+// segment. Callers hold the layer-shard lock across this build and every later
+// mutation.
 func (i *layerPrefixBucketIndex) buildAllBuckets(writes map[string][]byte, deletes map[string]struct{}) {
 	if i == nil {
 		return
 	}
 	i.sorted = [4]uint64{}
-	var counts [256]int
-	total := 0
-	count := func(key string) {
-		if len(key) <= len(i.prefix) || !strings.HasPrefix(key, i.prefix) {
-			return
+	if len(writes) == 0 && len(deletes) == 0 {
+		for word := range i.built {
+			i.built[word] = ^uint64(0)
 		}
-		counts[key[len(i.prefix)]]++
-		total++
+		return
 	}
+	prefix := i.prefix
+	prefixLen := len(prefix)
+	var counts [256]int
+	var matchBuf [32]string
+	matched := matchBuf[:0]
 	for key := range writes {
-		count(key)
+		if len(key) <= prefixLen || !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		counts[key[prefixLen]]++
+		matched = append(matched, key)
 	}
-	for key := range deletes {
-		count(key)
+	if len(deletes) != 0 {
+		for key := range deletes {
+			if len(key) <= prefixLen || !strings.HasPrefix(key, prefix) {
+				continue
+			}
+			counts[key[prefixLen]]++
+			matched = append(matched, key)
+		}
 	}
 
-	if total != 0 {
+	if len(matched) != 0 {
 		var offsets [257]int
 		bucketCount := 0
 		for bucket, size := range counts {
@@ -484,21 +497,12 @@ func (i *layerPrefixBucketIndex) buildAllBuckets(writes map[string][]byte, delet
 				bucketCount++
 			}
 		}
-		arena := make([]string, total)
+		arena := make([]string, len(matched))
 		next := offsets
-		place := func(key string) {
-			if len(key) <= len(i.prefix) || !strings.HasPrefix(key, i.prefix) {
-				return
-			}
-			bucket := key[len(i.prefix)]
+		for _, key := range matched {
+			bucket := key[prefixLen]
 			arena[next[bucket]] = key
 			next[bucket]++
-		}
-		for key := range writes {
-			place(key)
-		}
-		for key := range deletes {
-			place(key)
 		}
 
 		i.buckets = make(map[byte][]string, bucketCount)
@@ -4272,6 +4276,32 @@ func (o *overlayState) walkPrefixBucket(l *layer, schema string, bucket byte, ph
 	}
 	for shardNum := range l.shards {
 		s := &l.shards[shardNum]
+		if l.bloom.Load() != nil && s.flags.Load()&layerShardFlagNonEmpty == 0 {
+			continue
+		}
+		if schema != "" {
+			s.mu.RLock()
+			if index := s.prefixBucketIndex; index != nil && index.prefix == schema && index.bucketBuilt(bucket) {
+				for _, key := range index.buckets[bucket] {
+					if !strings.HasPrefix(key, physical) {
+						continue
+					}
+					if _, resolved := o.m[key]; resolved || o.rangeDeletesString(key) {
+						continue
+					}
+					if value, exists := s.writes[key]; exists {
+						o.m[key] = overlayOp{value: append([]byte(nil), value...)}
+						continue
+					}
+					if _, deleted := s.deletes[key]; deleted {
+						o.m[key] = overlayOp{deleted: true}
+					}
+				}
+				s.mu.RUnlock()
+				continue
+			}
+			s.mu.RUnlock()
+		}
 		s.mu.Lock()
 		if s.prefixBucketIndex == nil {
 			s.prefixBucketIndex = newLayerPrefixBucketIndex(schema)

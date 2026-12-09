@@ -2566,7 +2566,7 @@ func (s *StateDB) setAccountKVResolved(obj *stateObject, domain kvdomains.KVDoma
 	mk := s.kvCompositeKeyString(domain, key)
 	s.recordAccountKVWrite(obj.address, domain, key)
 	if journal {
-		s.journal.append(acquireKVChange(obj.address, mk, dirty, prevDirty))
+		s.journal.append(s.journal.allocKVChange(obj.address, mk, dirty, prevDirty))
 	} else if s.changeSet.enabled && !s.changeSet.captureAtCommit {
 		s.domainChangeNoJournal = append(s.domainChangeNoJournal, kvChange{address: obj.address, mapKey: mk, hadEntry: dirty, prevEntry: prevDirty})
 	}
@@ -2584,6 +2584,7 @@ func (s *StateDB) setAccountKVResolved(obj *stateObject, domain kvdomains.KVDoma
 	if domain == kvdomains.SystemShielded {
 		s.shieldedBest = shieldedBestCache{}
 	}
+	s.invalidateDerivedKVCache(obj.address, domain)
 	obj.setKVDirty(mk, entry)
 	invalidateAccountKVMaterialization(obj, domain)
 	obj.markDirty()
@@ -2687,6 +2688,7 @@ func (s *StateDB) stageAccountKVCommitWithPrev(obj *stateObject, domain kvdomain
 	if domain == kvdomains.SystemShielded {
 		s.shieldedBest = shieldedBestCache{}
 	}
+	s.invalidateDerivedKVCache(obj.address, domain)
 	obj.setKVDirty(mk, entry)
 	return true, nil
 }
@@ -2748,7 +2750,7 @@ func (s *StateDB) deleteAccountKVForObjectWithPrev(obj *stateObject, domain kvdo
 	}
 	mk := s.kvCompositeKeyString(domain, key)
 	s.recordAccountKVWrite(owner, domain, key)
-	s.journal.append(acquireKVChange(owner, mk, dirty, prevDirty))
+	s.journal.append(s.journal.allocKVChange(owner, mk, dirty, prevDirty))
 	entry := s.newKVEntry(nil, true)
 	if dirty {
 		entry.inheritPrev(prevDirty)
@@ -2758,6 +2760,7 @@ func (s *StateDB) deleteAccountKVForObjectWithPrev(obj *stateObject, domain kvdo
 	if domain == kvdomains.SystemShielded {
 		s.shieldedBest = shieldedBestCache{}
 	}
+	s.invalidateDerivedKVCache(owner, domain)
 	if owner == tcommon.SystemAccountAddress && domain == kvdomains.SystemReward && s.oldRewardVICache != nil &&
 		(bytes.HasSuffix(key, []byte("-reward")) || bytes.HasSuffix(key, []byte("-vote"))) {
 		s.oldRewardVICache.Reset()
@@ -2878,8 +2881,11 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 	obj.accountKVGeneration++
 	clearAccountResourceRawCache(obj)
 	clearAccountFrozenBandwidthCache(obj)
+	delete(s.contractRuntimeCache, owner)
+	s.invalidateDefaultPermissionMissCache(owner)
 	if owner == tcommon.SystemAccountAddress {
 		s.shieldedBest = shieldedBestCache{}
+		s.blackholeAddrCached = false
 		if s.oldRewardVICache != nil {
 			s.oldRewardVICache.Reset()
 		}

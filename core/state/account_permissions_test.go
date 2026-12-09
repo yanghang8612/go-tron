@@ -615,3 +615,108 @@ func TestDecodeAccountPermissionRowOwnsBytes(t *testing.T) {
 		t.Fatal("decoded permission aliases the rooted-state input buffer")
 	}
 }
+
+func TestDefaultPermissionMissCacheSurvivesEvictionAndInvalidates(t *testing.T) {
+	disk := ethrawdb.NewMemoryDatabase()
+	db := NewDatabase(disk)
+	root := tcommon.Hash(ethtypes.EmptyRootHash)
+
+	addr := tcommon.Address{0: 0x41, 20: 0x91}
+	sdb, err := New(root, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sdb.GetOrCreateAccount(addr)
+	sdb.AddBalance(addr, 1000)
+	root, err = sdb.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Open a fresh StateDB over committed state (mirrors production sync).
+	sdb, err = New(root, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First lookups populate defaultPermissionMissCache for id=0 and id=2.
+	for _, id := range []int32{0, 2} {
+		perm, exists, err := sdb.AccountPermissionOrMissing(addr, id)
+		if err != nil || !exists || perm != nil {
+			t.Fatalf("initial id=%d: perm=%v exists=%v err=%v", id, perm, exists, err)
+		}
+		if _, ok := sdb.defaultPermissionMissCache[accountPermissionMissKey{addr: addr, id: id}]; !ok {
+			t.Fatalf("expected defaultPermissionMissCache entry for id=%d", id)
+		}
+	}
+
+	// Evict addr across >4 empty block commits; cache must survive.
+	for range 6 {
+		if _, err := sdb.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, present := sdb.stateObjects[addr]; present {
+		t.Fatal("expected addr stateObject to be evicted after 6 empty commits")
+	}
+	if len(sdb.defaultPermissionMissCache) != 2 {
+		t.Fatalf("expected defaultPermissionMissCache to survive eviction, len=%d", len(sdb.defaultPermissionMissCache))
+	}
+
+	// OCC recorder must still record the AccountPermissionAux read on a cache hit.
+	var rec TransactionAccessRecorder
+	rec.Reset(8)
+	sdb.SetTransactionAccessRecorder(&rec)
+	perm, exists, err := sdb.AccountPermissionOrMissing(addr, 0)
+	sdb.SetTransactionAccessRecorder(nil)
+	if err != nil || !exists || perm != nil {
+		t.Fatalf("OCC hit id=0: perm=%v exists=%v err=%v", perm, exists, err)
+	}
+	sawPermRead := false
+	for _, r := range rec.CaptureReadSet().Reads {
+		if r.Key.Kind == TransactionAccessAccountKV && r.Key.Address == addr && r.Key.KVDomain == kvdomains.AccountPermissionAux {
+			sawPermRead = true
+		}
+	}
+	if !sawPermRead {
+		t.Fatal("expected OCC AccountPermissionAux read to be recorded on miss-cache hit")
+	}
+
+	// Copy must start with a clean miss cache (never aliasing parent).
+	cp, err := sdb.Copy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cp.defaultPermissionMissCache) != 0 {
+		t.Fatalf("expected Copy() defaultPermissionMissCache empty, got %d", len(cp.defaultPermissionMissCache))
+	}
+
+	// Mutating permissions must invalidate the miss cache immediately and stay visible.
+	ownerPerm := splitTestPermission(corepb.Permission_Owner, 0, "custom-owner", 0x92)
+	val, err := encodeAccountPermission(ownerPerm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sdb.SetAccountKV(addr, kvdomains.AccountPermissionAux, accountOwnerPermissionKey, val); err != nil {
+		t.Fatal(err)
+	}
+	if len(sdb.defaultPermissionMissCache) != 0 {
+		t.Fatalf("expected miss cache invalidated after permission write, got %d", len(sdb.defaultPermissionMissCache))
+	}
+	perm, exists, err = sdb.AccountPermissionOrMissing(addr, 0)
+	if err != nil || !exists || perm == nil || perm.PermissionName != "custom-owner" {
+		t.Fatalf("post-write id=0: perm=%v exists=%v err=%v", perm, exists, err)
+	}
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	for range 6 {
+		if _, err := sdb.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	perm, exists, err = sdb.AccountPermissionOrMissing(addr, 0)
+	if err != nil || !exists || perm == nil || perm.PermissionName != "custom-owner" {
+		t.Fatalf("post-commit-eviction id=0: perm=%v exists=%v err=%v", perm, exists, err)
+	}
+}

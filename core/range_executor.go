@@ -410,8 +410,10 @@ func (e *canonicalRangeExecutor) Apply(block *types.Block) error {
 		plan.parentDynProps = e.lastDynProps
 	}
 	if err := bc.applyBlockWithPlan(block, plan); err != nil {
+		e.blockHashMemo.reset(0)
 		return err
 	}
+	e.blockHashMemo.markApplied(block.Number(), block.Hash())
 	// Advance the range-local tip. With async commit off this matches
 	// bc.CurrentBlock() (already stored synchronously inside applyBlockWithPlan);
 	// it is the load-bearing tip only once async commit lets currentBlock lag.

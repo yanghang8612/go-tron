@@ -2066,7 +2066,7 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	if blockHashMemo == nil {
 		blockHashMemo = &vmBlockHashMemo{}
 	}
-	blockHashMemo.reset(block.Number())
+	blockHashMemo.prepareBlock(block.Number(), block.ParentHash())
 	vmStore := bc.vmKVWithBlockHashMemo(bc.buffer, blockHashMemo)
 	if err == nil && accountStateRootEnabled {
 		parentRoot := current.AccountStateRoot()
@@ -4830,17 +4830,31 @@ type vmBlockHashEntry struct {
 }
 
 // vmBlockHashMemo caches strictly-authenticated ancestor block hashes
-// (number < blockNum) for the duration of a single block's execution.
+// (number < blockNum) across contiguous linear blocks on a canonical executor.
 // Historical block rows strictly below the executing block number are
-// immutable during processBlockWithOptions; the first lookup for each height
-// still runs full strict verification (catching corrupt rows), and repeated
-// BLOCKHASH opcodes within the same block resolve in O(1) without cloning or
-// re-comparing raw block bytes.
+// immutable along a verified parentHash chain; the first lookup for each height
+// runs full strict verification (catching corrupt rows), and repeated BLOCKHASH
+// opcodes resolve in O(1) without cloning or re-comparing raw block bytes.
 type vmBlockHashMemo struct {
-	mu       sync.Mutex
-	gen      uint64
-	blockNum uint64
-	entries  [256]vmBlockHashEntry
+	mu        sync.Mutex
+	gen       uint64
+	blockNum  uint64
+	headBlock uint64
+	headHash  tcommon.Hash
+	hasHead   bool
+	entries   [256]vmBlockHashEntry
+}
+
+func (m *vmBlockHashMemo) resetLocked(blockNum uint64) {
+	m.gen++
+	if m.gen == 0 {
+		clear(m.entries[:])
+		m.gen = 1
+	}
+	m.blockNum = blockNum
+	m.headBlock = 0
+	m.headHash = tcommon.Hash{}
+	m.hasHead = false
 }
 
 func (m *vmBlockHashMemo) reset(blockNum uint64) {
@@ -4848,12 +4862,54 @@ func (m *vmBlockHashMemo) reset(blockNum uint64) {
 		return
 	}
 	m.mu.Lock()
-	m.gen++
+	m.resetLocked(blockNum)
+	m.mu.Unlock()
+}
+
+// prepareBlock advances the 256-slot canonical ring across contiguous linear
+// blocks (where parentHash cryptographically matches the previously applied
+// canonical head) and invalidates the entire ring on any discontinuity, fork,
+// or first block.
+func (m *vmBlockHashMemo) prepareBlock(blockNum uint64, parentHash tcommon.Hash) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if blockNum > 0 && m.hasHead && blockNum == m.headBlock+1 && parentHash == m.headHash {
+		m.hasHead = false
+		m.blockNum = blockNum
+		m.entries[(blockNum-1)&255] = vmBlockHashEntry{
+			gen:    m.gen,
+			number: blockNum - 1,
+			hash:   parentHash,
+			found:  true,
+		}
+		m.mu.Unlock()
+		return
+	}
+	m.resetLocked(blockNum)
+	m.mu.Unlock()
+}
+
+// markApplied records a successfully applied canonical block so the immediate
+// child block can retain the ring in O(1) without re-verifying ancestor rows.
+func (m *vmBlockHashMemo) markApplied(blockNum uint64, blockHash tcommon.Hash) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
 	if m.gen == 0 {
-		clear(m.entries[:])
 		m.gen = 1
 	}
-	m.blockNum = blockNum
+	m.headBlock = blockNum
+	m.headHash = blockHash
+	m.hasHead = true
+	m.entries[blockNum&255] = vmBlockHashEntry{
+		gen:    m.gen,
+		number: blockNum,
+		hash:   blockHash,
+		found:  true,
+	}
 	m.mu.Unlock()
 }
 

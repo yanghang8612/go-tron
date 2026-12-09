@@ -618,3 +618,111 @@ func TestWriteLegacyTVMStorageRowOCCReadSetAndOverrideParity(t *testing.T) {
 		t.Fatalf("after override writeback read keyA = (%x, ex=%v, err=%v), want %x", v, ex, err, valA)
 	}
 }
+
+func TestLegacyStorageRowCacheSecondChanceEvictionAndFreshness(t *testing.T) {
+	s := newTestStateDB(t)
+	addr := testAddr(0x89)
+	s.CreateAccount(addr, 2)
+
+	// Seed a hot slot and a cold slot.
+	hotSlot := tcommon.Hash{31: 1}
+	coldSlot := tcommon.Hash{31: 2}
+	hotKey := s.LegacyTVMStorageRowKey(addr, hotSlot)
+	coldKey := s.LegacyTVMStorageRowKey(addr, coldSlot)
+	hotVal1 := tcommon.Hash{31: 0x11}
+	hotVal2 := tcommon.Hash{31: 0x22}
+	coldVal := tcommon.Hash{31: 0x33}
+
+	if err := s.SetAccountKV(addr, kvdomains.ContractStorage, hotKey[:], hotVal1[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetAccountKV(addr, kvdomains.ContractStorage, coldKey[:], coldVal[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read hotSlot twice (second read promotes hot=true) and coldSlot once (hot=false).
+	if v, _, _, _, ex, err := s.ReadLegacyTVMStorageRow(addr, hotSlot, hotKey); err != nil || !ex || v != hotVal1 {
+		t.Fatalf("read1 hot = (%x, ex=%v, err=%v)", v, ex, err)
+	}
+	if v, _, _, _, ex, err := s.ReadLegacyTVMStorageRow(addr, hotSlot, hotKey); err != nil || !ex || v != hotVal1 {
+		t.Fatalf("read2 hot = (%x, ex=%v, err=%v)", v, ex, err)
+	}
+	if v, _, _, _, ex, err := s.ReadLegacyTVMStorageRow(addr, coldSlot, coldKey); err != nil || !ex || v != coldVal {
+		t.Fatalf("read1 cold = (%x, ex=%v, err=%v)", v, ex, err)
+	}
+
+	// Overflow cache with > maxStateObjectCachedStorageSlots single-hit cold slots
+	// AND mutate hotKey in the SAME commit (guaranteeing surviving hot entries
+	// are updated before trimming and never left stale).
+	obj := s.stateObjects[addr]
+	for i := 0; i < maxStateObjectCachedStorageSlots+10; i++ {
+		var k tcommon.Hash
+		k[0] = 0xee
+		k[30] = byte(i >> 8)
+		k[31] = byte(i)
+		obj.cacheLegacyStorageRow(k, legacyPhysicalRow{value: k, exists: true, before32: true})
+	}
+	if err := s.WriteLegacyTVMStorageRow(addr, hotKey, hotVal2, hotVal1[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	obj = s.stateObjects[addr]
+	if obj == nil {
+		t.Fatal("expected retained stateObject after commit")
+	}
+	if len(obj.legacyStorageRows) > maxStateObjectCachedStorageSlots {
+		t.Fatalf("legacyStorageRows exceeded cap: len=%d", len(obj.legacyStorageRows))
+	}
+	row, survived := obj.legacyStorageRows[hotKey]
+	if !survived {
+		t.Fatal("expected hot slot to survive second-chance trim")
+	}
+	if row.value != hotVal2 || !row.exists {
+		t.Fatalf("surviving hot slot stale: got %x (exists=%v), want %x", row.value, row.exists, hotVal2)
+	}
+	if _, coldKept := obj.legacyStorageRows[coldKey]; coldKept {
+		t.Fatal("expected single-hit cold slot to be evicted during second-chance trim")
+	}
+
+	// Pathological all-hot overflow must still bound survivors to <= cap/2.
+	for i := 0; i < maxStateObjectCachedStorageSlots+20; i++ {
+		var k tcommon.Hash
+		k[0] = 0xdd
+		k[30] = byte(i >> 8)
+		k[31] = byte(i)
+		obj.cacheLegacyStorageRow(k, legacyPhysicalRow{value: k, exists: true, before32: true, hot: true})
+	}
+	obj.trimLegacyStorageRows(maxStateObjectCachedStorageSlots)
+	if len(obj.legacyStorageRows) > maxStateObjectCachedStorageSlots/2 {
+		t.Fatalf("all-hot trim failed to bound survivors: len=%d > %d", len(obj.legacyStorageRows), maxStateObjectCachedStorageSlots/2)
+	}
+
+	// Huge single-block spike (> 2*cap) followed by trim must compact the map
+	// backing table so persistently hot contracts (e.g. USDT on 50M-80M) never
+	// pin oversized Go map buckets across blocks.
+	spikeCount := maxStateObjectCachedStorageSlots*2 + 64
+	for i := 0; i < spikeCount; i++ {
+		var k tcommon.Hash
+		k[0] = 0xcc
+		k[29] = byte(i >> 16)
+		k[30] = byte(i >> 8)
+		k[31] = byte(i)
+		obj.cacheLegacyStorageRow(k, legacyPhysicalRow{value: k, exists: true, before32: true, hot: i < 8})
+	}
+	if obj.legacyStorageRowsHighWater <= maxStateObjectCachedStorageSlots*2 {
+		t.Fatalf("expected highWater > %d before compaction, got %d", maxStateObjectCachedStorageSlots*2, obj.legacyStorageRowsHighWater)
+	}
+	obj.trimLegacyStorageRows(maxStateObjectCachedStorageSlots)
+	if len(obj.legacyStorageRows) > maxStateObjectCachedStorageSlots/2 {
+		t.Fatalf("post-spike len=%d > %d", len(obj.legacyStorageRows), maxStateObjectCachedStorageSlots/2)
+	}
+	if obj.legacyStorageRowsHighWater != len(obj.legacyStorageRows) {
+		t.Fatalf("expected map compaction to reset highWater to len (%d), got %d", len(obj.legacyStorageRows), obj.legacyStorageRowsHighWater)
+	}
+}

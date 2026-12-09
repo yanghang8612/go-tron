@@ -57,6 +57,7 @@ type legacyPhysicalRow struct {
 	beforeNon32 []byte
 	exists      bool
 	before32    bool
+	hot         bool
 }
 
 // stateObjectPool is the GC-sensitive fallback for detached stateObjects that
@@ -474,6 +475,56 @@ func (s *stateObject) releaseLegacyStorageRows() {
 	clear(rows)
 	if highWater <= maxPooledStorageEntries {
 		legacyStorageRowMapPool.Put(rows)
+	}
+}
+
+// trimLegacyStorageRows enforces the per-contract legacy physical row cache
+// ceiling with a 1-bit second-chance sweep instead of discarding the entire
+// map. Single-hit cold mapping slots are evicted while repeatedly accessed hot
+// contract slots survive (demoted to cold for the next cycle). Survivors are
+// additionally capped at limit/2 so amortized trim overhead stays O(1), and an
+// empty post-trim map is released back to the pool.
+func (s *stateObject) trimLegacyStorageRows(limit int) {
+	rows := s.legacyStorageRows
+	if len(rows) <= limit {
+		return
+	}
+	for k, row := range rows {
+		if !row.hot {
+			delete(rows, k)
+			continue
+		}
+		row.hot = false
+		rows[k] = row
+	}
+	if len(rows) == 0 {
+		s.releaseLegacyStorageRows()
+		return
+	}
+	keepCap := limit / 2
+	if len(rows) > keepCap {
+		for k := range rows {
+			delete(rows, k)
+			if len(rows) <= keepCap {
+				break
+			}
+		}
+	}
+	if len(rows) == 0 {
+		s.releaseLegacyStorageRows()
+		return
+	}
+	if s.legacyStorageRowsHighWater > limit*2 {
+		// Go delete() never shrinks a map's backing bucket array. After a
+		// single-block spike on a persistently hot contract (e.g. USDT), copy
+		// the <= limit/2 survivors into a right-sized map so neither heap nor
+		// GC scan retains the oversized table permanently.
+		compact := make(map[tcommon.Hash]legacyPhysicalRow, len(rows))
+		for k, row := range rows {
+			compact[k] = row
+		}
+		s.legacyStorageRows = compact
+		s.legacyStorageRowsHighWater = len(compact)
 	}
 }
 

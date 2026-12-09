@@ -1,14 +1,81 @@
 package state
 
 import (
-	"sync"
-
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
+
+const (
+	journalSlabChunkSize   = 64
+	journalSlabMaxRetained = 8
+)
+
+// journalSlab bump-allocates stable pointers to journal entries inside a
+// single-goroutine StateDB without touching global sync.Pool queues. Chunks
+// never move once allocated, and reset() clears used elements in bulk while
+// capping retained slabs so pathological blocks cannot pin memory.
+type journalSlab[T any] struct {
+	chunks    [][]T
+	chunkIdx  int
+	usedChunk int
+	elemIdx   int
+}
+
+func (s *journalSlab[T]) alloc() *T {
+	if s.usedChunk == 0 {
+		if len(s.chunks) == 0 {
+			s.chunks = append(s.chunks, make([]T, journalSlabChunkSize))
+		}
+		s.chunkIdx = 0
+		s.usedChunk = 1
+		s.elemIdx = 0
+	} else if s.elemIdx >= len(s.chunks[s.chunkIdx]) {
+		next := s.chunkIdx + 1
+		if next < len(s.chunks) {
+			s.chunkIdx = next
+			if next+1 > s.usedChunk {
+				s.usedChunk = next + 1
+			}
+			s.elemIdx = 0
+		} else {
+			s.chunks = append(s.chunks, make([]T, journalSlabChunkSize))
+			s.chunkIdx = next
+			s.usedChunk = len(s.chunks)
+			s.elemIdx = 0
+		}
+	}
+	p := &s.chunks[s.chunkIdx][s.elemIdx]
+	s.elemIdx++
+	return p
+}
+
+func (s *journalSlab[T]) reset() {
+	if s.usedChunk == 0 {
+		return
+	}
+	for i := 0; i < s.usedChunk && i < len(s.chunks); i++ {
+		used := len(s.chunks[i])
+		if i == s.chunkIdx && s.elemIdx < used {
+			used = s.elemIdx
+		}
+		clear(s.chunks[i][:used])
+	}
+	if len(s.chunks) > journalSlabMaxRetained {
+		clear(s.chunks[journalSlabMaxRetained:])
+		s.chunks = s.chunks[:journalSlabMaxRetained]
+	}
+	if cap(s.chunks) > journalSlabMaxRetained*4 {
+		compact := make([][]T, len(s.chunks))
+		copy(compact, s.chunks)
+		s.chunks = compact
+	}
+	s.chunkIdx = 0
+	s.usedChunk = 0
+	s.elemIdx = 0
+}
 
 // journalChange represents a single undoable state change.
 type journalChange interface {
@@ -31,27 +98,8 @@ type accountChange struct {
 	prevSelfDestruct bool
 }
 
-var accountChangePool = sync.Pool{
-	New: func() any { return new(accountChange) },
-}
-
-func acquireAccountChange(addr tcommon.Address, prev, prevLatest []byte, prevProtoLoaded, prevDeleted, prevCreated, prevSelfDestruct bool) *accountChange {
-	e := accountChangePool.Get().(*accountChange)
-	*e = accountChange{
-		address:          addr,
-		prev:             prev,
-		prevLatest:       prevLatest,
-		prevProtoLoaded:  prevProtoLoaded,
-		prevDeleted:      prevDeleted,
-		prevCreated:      prevCreated,
-		prevSelfDestruct: prevSelfDestruct,
-	}
-	return e
-}
-
 func (e *accountChange) release() {
 	*e = accountChange{}
-	accountChangePool.Put(e)
 }
 
 // accountScalarChange is the compact history-disabled pre-image for the hot
@@ -81,19 +129,8 @@ type accountScalarChange struct {
 	netWindowOptimized    bool
 }
 
-var accountScalarChangePool = sync.Pool{
-	New: func() any { return new(accountScalarChange) },
-}
-
-func acquireAccountScalarChange() *accountScalarChange {
-	e := accountScalarChangePool.Get().(*accountScalarChange)
-	*e = accountScalarChange{}
-	return e
-}
-
 func (e *accountScalarChange) release() {
 	*e = accountScalarChange{}
-	accountScalarChangePool.Put(e)
 }
 
 func (e *accountScalarChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
@@ -185,23 +222,8 @@ type storageChange struct {
 	prevDirty  bool
 }
 
-var storageChangePool = sync.Pool{
-	New: func() any { return new(storageChange) },
-}
-
-func acquireStorageChange(address tcommon.Address, key, prev tcommon.Hash, prevExists, prevDirty bool) *storageChange {
-	e := storageChangePool.Get().(*storageChange)
-	e.address = address
-	e.key = key
-	e.prev = prev
-	e.prevExists = prevExists
-	e.prevDirty = prevDirty
-	return e
-}
-
 func (e *storageChange) release() {
 	*e = storageChange{}
-	storageChangePool.Put(e)
 }
 
 func (e *storageChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
@@ -297,24 +319,8 @@ type kvChange struct {
 // under the same typed speculative write cell as its materialized protobuf.
 type contractMetadataKVChange struct{ kvChange }
 
-var kvChangePool = sync.Pool{
-	New: func() any { return new(kvChange) },
-}
-
-func acquireKVChange(address tcommon.Address, mapKey string, hadEntry bool, prevEntry kvEntry) *kvChange {
-	e := kvChangePool.Get().(*kvChange)
-	*e = kvChange{
-		address:   address,
-		mapKey:    mapKey,
-		hadEntry:  hadEntry,
-		prevEntry: prevEntry,
-	}
-	return e
-}
-
 func (e *kvChange) release() {
 	*e = kvChange{}
-	kvChangePool.Put(e)
 }
 
 func (e kvChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
@@ -451,12 +457,59 @@ func (e resourceWeightChange) revert(_ map[tcommon.Address]*stateObject, _ map[t
 
 // journal tracks state changes for snapshot/revert.
 type journal struct {
-	entries           []journalChange
-	transactionAccess *TransactionAccessRecorder
+	entries              []journalChange
+	transactionAccess    *TransactionAccessRecorder
+	accountChanges       journalSlab[accountChange]
+	accountScalarChanges journalSlab[accountScalarChange]
+	kvChanges            journalSlab[kvChange]
+	storageChanges       journalSlab[storageChange]
 }
 
 func newJournal() *journal {
 	return &journal{}
+}
+
+func (j *journal) allocAccountChange(addr tcommon.Address, prev, prevLatest []byte, prevProtoLoaded, prevDeleted, prevCreated, prevSelfDestruct bool) *accountChange {
+	e := j.accountChanges.alloc()
+	*e = accountChange{
+		address:          addr,
+		prev:             prev,
+		prevLatest:       prevLatest,
+		prevProtoLoaded:  prevProtoLoaded,
+		prevDeleted:      prevDeleted,
+		prevCreated:      prevCreated,
+		prevSelfDestruct: prevSelfDestruct,
+	}
+	return e
+}
+
+func (j *journal) allocAccountScalarChange() *accountScalarChange {
+	e := j.accountScalarChanges.alloc()
+	*e = accountScalarChange{}
+	return e
+}
+
+func (j *journal) allocKVChange(address tcommon.Address, mapKey string, hadEntry bool, prevEntry kvEntry) *kvChange {
+	e := j.kvChanges.alloc()
+	*e = kvChange{
+		address:   address,
+		mapKey:    mapKey,
+		hadEntry:  hadEntry,
+		prevEntry: prevEntry,
+	}
+	return e
+}
+
+func (j *journal) allocStorageChange(address tcommon.Address, key, prev tcommon.Hash, prevExists, prevDirty bool) *storageChange {
+	e := j.storageChanges.alloc()
+	*e = storageChange{
+		address:    address,
+		key:        key,
+		prev:       prev,
+		prevExists: prevExists,
+		prevDirty:  prevDirty,
+	}
+	return e
 }
 
 func (j *journal) append(entry journalChange) {
@@ -512,11 +565,12 @@ func (j *journal) revert(stateObjects map[tcommon.Address]*stateObject, witnesse
 }
 
 func (j *journal) reset() {
-	for i, entry := range j.entries {
-		if recyclable, ok := entry.(recyclableJournalChange); ok {
-			recyclable.release()
-		}
-		j.entries[i] = nil
+	if len(j.entries) > 0 {
+		clear(j.entries)
+		j.entries = j.entries[:0]
 	}
-	j.entries = j.entries[:0]
+	j.accountChanges.reset()
+	j.accountScalarChanges.reset()
+	j.kvChanges.reset()
+	j.storageChanges.reset()
 }

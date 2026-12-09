@@ -37,8 +37,14 @@ type legacyStorageCache struct {
 
 const (
 	legacyStoragePoolMaxCaches = 16
-	legacyStorageMaxRetainRows = 128
-	legacyStorageMaxRetainOps  = 256
+	// Align map retention with Go's 7/8 SwissTable load boundary for a 32-slot
+	// table (~5.2 KiB): retains typical 50M-80M DeFi single-contract working
+	// sets while dropping oversized 256+ slot tables so small txs do not pay
+	// multi-tens-of-KiB clear() sweeps. Slice retention stays decoupled because
+	// small txs only reslice [:0] or clear 0..len (zero cost when unused).
+	legacyStorageMaxRetainMapRows   = 28
+	legacyStorageMaxRetainSliceRows = 128
+	legacyStorageMaxRetainOps       = 256
 )
 
 func newLegacyJavaHashMap() *javaHashMap[tcommon.Hash] {
@@ -60,13 +66,13 @@ func newLegacyStorageCache() *legacyStorageCache {
 func (c *legacyStorageCache) reset() {
 	c.addr = tcommon.Address{}
 	c.touchedDepth = 0
-	if len(c.rows) > legacyStorageMaxRetainRows || c.rowsHighWater > legacyStorageMaxRetainRows {
+	if len(c.rows) > legacyStorageMaxRetainMapRows || c.rowsHighWater > legacyStorageMaxRetainMapRows {
 		c.rows = make(map[tcommon.Hash]legacyStorageRow, 8)
 	} else if len(c.rows) > 0 {
 		clear(c.rows)
 	}
 	c.rowsHighWater = 0
-	if len(c.owners) > legacyStorageMaxRetainRows || c.ownersHighWater > legacyStorageMaxRetainRows {
+	if len(c.owners) > legacyStorageMaxRetainMapRows || c.ownersHighWater > legacyStorageMaxRetainMapRows {
 		c.owners = nil
 	} else if len(c.owners) > 0 {
 		clear(c.owners)
@@ -77,7 +83,7 @@ func (c *legacyStorageCache) reset() {
 	} else {
 		c.orderOps = c.orderOps[:0]
 	}
-	if cap(c.dirtySlots) > legacyStorageMaxRetainRows {
+	if cap(c.dirtySlots) > legacyStorageMaxRetainSliceRows {
 		c.dirtySlots = nil
 	} else {
 		c.dirtySlots = c.dirtySlots[:0]
@@ -90,6 +96,27 @@ func (c *legacyStorageCache) put(slot tcommon.Hash, row legacyStorageRow) {
 		c.orderOps = append(c.orderOps, legacyOrderOp{slot: slot})
 	}
 	if row.dirty && (!exists || !prev.dirty) {
+		c.dirtySlots = append(c.dirtySlots, slot)
+	}
+	c.rows[slot] = row
+	if len(c.rows) > c.rowsHighWater {
+		c.rowsHighWater = len(c.rows)
+	}
+}
+
+func (c *legacyStorageCache) putNewClean(slot tcommon.Hash, row legacyStorageRow) {
+	c.orderOps = append(c.orderOps, legacyOrderOp{slot: slot})
+	c.rows[slot] = row
+	if len(c.rows) > c.rowsHighWater {
+		c.rowsHighWater = len(c.rows)
+	}
+}
+
+func (c *legacyStorageCache) putDirty(slot tcommon.Hash, row legacyStorageRow, exists, prevDirty bool) {
+	if !exists {
+		c.orderOps = append(c.orderOps, legacyOrderOp{slot: slot})
+	}
+	if !exists || !prevDirty {
 		c.dirtySlots = append(c.dirtySlots, slot)
 	}
 	c.rows[slot] = row
@@ -246,8 +273,12 @@ func (s *legacyStorageState) releaseCache(c *legacyStorageCache) {
 
 func (s *legacyStorageState) resetAll() {
 	s.lastCache = nil
+	dropCachesMap := len(s.caches) > legacyStoragePoolMaxCaches || s.cachesHighWater > legacyStoragePoolMaxCaches
+	deleteFromCaches := !dropCachesMap && len(s.caches) > 0
 	for _, c := range s.active {
-		delete(s.caches, c.addr)
+		if deleteFromCaches {
+			delete(s.caches, c.addr)
+		}
 		s.releaseCache(c)
 	}
 	if len(s.active) > 0 {
@@ -258,8 +289,8 @@ func (s *legacyStorageState) resetAll() {
 	} else {
 		s.active = s.active[:0]
 	}
-	if len(s.caches) > legacyStoragePoolMaxCaches || s.cachesHighWater > legacyStoragePoolMaxCaches {
-		s.caches = make(map[tcommon.Address]*legacyStorageCache, 8)
+	if dropCachesMap {
+		s.caches = nil
 	} else if len(s.caches) > 0 {
 		clear(s.caches)
 	}
@@ -275,7 +306,7 @@ func (s *legacyStorageState) resetAll() {
 	if len(s.touchedStack) > 0 {
 		clear(s.touchedStack)
 	}
-	if cap(s.touchedStack) > legacyStorageMaxRetainRows {
+	if cap(s.touchedStack) > legacyStorageMaxRetainSliceRows {
 		s.touchedStack = nil
 	} else {
 		s.touchedStack = s.touchedStack[:0]
@@ -290,7 +321,9 @@ func (s *legacyStorageState) rollbackTo(journalMark, touchedMark int) {
 		c := e.cache
 		switch e.kind {
 		case legacyJournalNewCache:
-			delete(s.caches, c.addr)
+			if len(s.caches) > 0 {
+				delete(s.caches, c.addr)
+			}
 			if n := len(s.active); n > 0 && s.active[n-1] == c {
 				s.active[n-1] = nil
 				s.active = s.active[:n-1]
@@ -331,9 +364,7 @@ func (tvm *TVM) enterLegacyStorageFrame(snapshot int, outErr *error) func() {
 	if s == nil {
 		s = tvm.legacyStoragePool
 		if s == nil {
-			s = &legacyStorageState{
-				caches: make(map[tcommon.Address]*legacyStorageCache, 8),
-			}
+			s = &legacyStorageState{}
 			tvm.legacyStoragePool = s
 		}
 		tvm.legacyStorage = s
@@ -404,9 +435,16 @@ func (tvm *TVM) legacyStorageCache(addr tcommon.Address) (*legacyStorageCache, b
 	share := tvm.cfg.ShareLegacyStorage
 	cache := s.lastCache
 	if cache == nil || cache.addr != addr {
-		cache = s.caches[addr]
-		if cache != nil {
+		if len(s.active) == 1 && s.active[0].addr == addr {
+			cache = s.active[0]
 			s.lastCache = cache
+		} else if len(s.caches) > 0 {
+			cache = s.caches[addr]
+			if cache != nil {
+				s.lastCache = cache
+			}
+		} else {
+			cache = nil
 		}
 	}
 	if cache != nil {
@@ -437,13 +475,20 @@ func (tvm *TVM) legacyStorageCache(addr tcommon.Address) (*legacyStorageCache, b
 		return cache, recordMutations
 	}
 
-	if s.caches == nil {
-		s.caches = make(map[tcommon.Address]*legacyStorageCache, 8)
-	}
 	cache = s.borrowCache(addr, s.depth)
-	s.caches[addr] = cache
-	if len(s.caches) > s.cachesHighWater {
-		s.cachesHighWater = len(s.caches)
+	if len(s.active) > 0 {
+		if s.caches == nil {
+			s.caches = make(map[tcommon.Address]*legacyStorageCache, 8)
+		}
+		if len(s.caches) == 0 {
+			for _, existing := range s.active {
+				s.caches[existing.addr] = existing
+			}
+		}
+		s.caches[addr] = cache
+		if len(s.caches) > s.cachesHighWater {
+			s.cachesHighWater = len(s.caches)
+		}
 	}
 	s.lastCache = cache
 	s.active = append(s.active, cache)
@@ -464,7 +509,18 @@ func (tvm *TVM) lookupLegacyStorage(addr tcommon.Address, slot tcommon.Hash) (tc
 	if tvm == nil || tvm.legacyStorage == nil {
 		return tcommon.Hash{}, false
 	}
-	if cache := tvm.legacyStorage.caches[addr]; cache != nil {
+	s := tvm.legacyStorage
+	cache := s.lastCache
+	if cache == nil || cache.addr != addr {
+		if len(s.active) == 1 && s.active[0].addr == addr {
+			cache = s.active[0]
+		} else if len(s.caches) > 0 {
+			cache = s.caches[addr]
+		} else {
+			cache = nil
+		}
+	}
+	if cache != nil {
 		if row, exists := cache.rows[slot]; exists {
 			return row.value, true
 		}
@@ -478,8 +534,17 @@ func (tvm *TVM) readLegacyStorage(addr tcommon.Address, slot tcommon.Hash) (tcom
 	if cached && !tvm.cfg.StorageAliasCheck {
 		return row.value, true, nil
 	}
-	key := tvm.StateDB.LegacyTVMStorageRowKey(addr, slot)
+	var (
+		key         tcommon.Hash
+		value       tcommon.Hash
+		beforeNon32 []byte
+		hasBefore   bool
+		before32    bool
+		exists      bool
+		err         error
+	)
 	if tvm.cfg.StorageAliasCheck {
+		key = tvm.StateDB.LegacyTVMStorageRowKey(addr, slot)
 		ok, added := cache.claim(key, slot)
 		if !ok {
 			return tcommon.Hash{}, false, storageAliasTimeout
@@ -491,11 +556,13 @@ func (tvm *TVM) readLegacyStorage(addr tcommon.Address, slot tcommon.Hash) (tcom
 				slot:  key,
 			})
 		}
+		if cached {
+			return row.value, true, nil
+		}
+		value, beforeNon32, hasBefore, before32, exists, err = tvm.StateDB.ReadLegacyTVMStorageRow(addr, slot, key)
+	} else {
+		key, value, beforeNon32, hasBefore, before32, exists, err = tvm.StateDB.ReadLegacyTVMStorageSlot(addr, slot)
 	}
-	if cached {
-		return row.value, true, nil
-	}
-	value, beforeNon32, hasBefore, before32, exists, err := tvm.StateDB.ReadLegacyTVMStorageRow(addr, slot, key)
 	if exists {
 		if recordMutations {
 			tvm.legacyStorage.journal = append(tvm.legacyStorage.journal, legacyJournalEntry{
@@ -507,7 +574,7 @@ func (tvm *TVM) readLegacyStorage(addr tcommon.Address, slot tcommon.Hash) (tcom
 				prevDirtyLen: len(cache.dirtySlots),
 			})
 		}
-		cache.put(slot, legacyStorageRow{
+		cache.putNewClean(slot, legacyStorageRow{
 			key:          key,
 			value:        value,
 			initialValue: value,
@@ -539,5 +606,5 @@ func (tvm *TVM) writeLegacyStorage(addr tcommon.Address, slot, value tcommon.Has
 	}
 	row.dirty = true
 	row.value = value
-	cache.put(slot, row)
+	cache.putDirty(slot, row, exists, prev.dirty)
 }

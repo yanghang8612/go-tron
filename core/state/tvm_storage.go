@@ -201,6 +201,21 @@ func (s *StateDB) LegacyTVMStorageRowKey(addr tcommon.Address, slot tcommon.Hash
 	return s.storageRowKey(addr, slot)
 }
 
+// ReadLegacyTVMStorageSlot resolves the physical row key and reads the backing
+// row in a single stateObject lookup for callers that do not need the physical
+// key beforehand (when StorageAliasCheck is inactive).
+func (s *StateDB) ReadLegacyTVMStorageSlot(addr tcommon.Address, slot tcommon.Hash) (key, value tcommon.Hash, beforeNon32 []byte, hasBefore, before32, exists bool, err error) {
+	s.recordContractMetadataRead(addr)
+	s.recordObservedStorageSlot(addr, slot)
+	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	if obj == nil || obj.deleted {
+		return javaStorageRowKey(addr, slot, nil), tcommon.Hash{}, nil, false, false, false, nil
+	}
+	key = s.storageRowKeyForObject(obj, slot)
+	value, beforeNon32, hasBefore, before32, exists, err = s.readLegacyTVMStorageRowForObject(obj, addr, slot, key)
+	return key, value, beforeNon32, hasBefore, before32, exists, err
+}
+
 // ReadLegacyTVMStorageRow reads the backing row before the current TVM frame's
 // slot cache is published. Present zero values remain distinguishable from misses.
 // Standard 32-byte rows return beforeNon32 == nil with hasBefore == true so callers
@@ -211,6 +226,10 @@ func (s *StateDB) ReadLegacyTVMStorageRow(addr tcommon.Address, slot, key tcommo
 	if obj == nil || obj.deleted {
 		return tcommon.Hash{}, nil, false, false, false, nil
 	}
+	return s.readLegacyTVMStorageRowForObject(obj, addr, slot, key)
+}
+
+func (s *StateDB) readLegacyTVMStorageRowForObject(obj *stateObject, addr tcommon.Address, slot, key tcommon.Hash) (value tcommon.Hash, beforeNon32 []byte, hasBefore, before32, exists bool, err error) {
 	s.storageRowKeyScratch = key
 	if entry, physical := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, s.storageRowKeyScratch[:]); physical {
 		s.recordAccountKVRead(addr, kvdomains.ContractStorage, s.storageRowKeyScratch[:])
@@ -242,6 +261,10 @@ func (s *StateDB) ReadLegacyTVMStorageRow(addr tcommon.Address, slot, key tcommo
 			return tcommon.Hash{}, nil, false, false, false, nil
 		}
 		if cached, ok := obj.legacyStorageRows[key]; ok {
+			if !cached.hot {
+				cached.hot = true
+				obj.legacyStorageRows[key] = cached
+			}
 			if !cached.exists {
 				return tcommon.Hash{}, nil, false, false, false, nil
 			}
@@ -286,8 +309,8 @@ func (s *StateDB) ReadLegacyTVMStorageRow(addr tcommon.Address, slot, key tcommo
 
 // updateCommittedLegacyStorageRows advances obj.legacyStorageRows with the
 // 32-byte ContractStorage mutations that just committed to durable latest state.
-// Dropping the whole map once it exceeds maxStateObjectCachedStorageSlots keeps
-// memory bounded without risking any stale cached row.
+// All committed items are applied before enforcing maxStateObjectCachedStorageSlots
+// via second-chance trimming so surviving hot entries are never left stale.
 func updateCommittedLegacyStorageRows(obj *stateObject, items []kvCommitItem) {
 	for _, item := range items {
 		if item.domain != kvdomains.ContractStorage || len(item.logicalKey) != tcommon.HashLength {
@@ -295,21 +318,21 @@ func updateCommittedLegacyStorageRows(obj *stateObject, items []kvCommitItem) {
 		}
 		var rowKey tcommon.Hash
 		copy(rowKey[:], item.logicalKey)
+		_, existed := obj.legacyStorageRows[rowKey]
 		if item.entry.deleted {
-			obj.cacheLegacyStorageRow(rowKey, legacyPhysicalRow{})
+			obj.cacheLegacyStorageRow(rowKey, legacyPhysicalRow{hot: existed})
 		} else if len(item.entry.val) == tcommon.HashLength {
 			var val tcommon.Hash
 			copy(val[:], item.entry.val)
-			obj.cacheLegacyStorageRow(rowKey, legacyPhysicalRow{value: val, exists: true, before32: true})
+			obj.cacheLegacyStorageRow(rowKey, legacyPhysicalRow{value: val, exists: true, before32: true, hot: existed})
 		} else if val, err := decodeStorageValueHash("cache committed legacy TVM row", item.entry.val); err == nil {
-			obj.cacheLegacyStorageRow(rowKey, legacyPhysicalRow{value: val, beforeNon32: bytes.Clone(item.entry.val), exists: true, before32: false})
+			obj.cacheLegacyStorageRow(rowKey, legacyPhysicalRow{value: val, beforeNon32: bytes.Clone(item.entry.val), exists: true, before32: false, hot: existed})
 		} else {
 			delete(obj.legacyStorageRows, rowKey)
 		}
-		if len(obj.legacyStorageRows) > maxStateObjectCachedStorageSlots {
-			obj.releaseLegacyStorageRows()
-			return
-		}
+	}
+	if len(obj.legacyStorageRows) > maxStateObjectCachedStorageSlots {
+		obj.trimLegacyStorageRows(maxStateObjectCachedStorageSlots)
 	}
 }
 
@@ -333,6 +356,10 @@ func (s *StateDB) WriteLegacyTVMStorageRow(addr tcommon.Address, key, value tcom
 				return s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], nil, false, true)
 			}
 			if cached, ok := obj.legacyStorageRows[key]; ok {
+				if !cached.hot {
+					cached.hot = true
+					obj.legacyStorageRows[key] = cached
+				}
 				if !cached.exists {
 					return s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], nil, false, true)
 				}
@@ -357,6 +384,10 @@ func (s *StateDB) WriteLegacyTVMStorageRow(addr tcommon.Address, key, value tcom
 				return s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, true)
 			}
 			if cached, ok := obj.legacyStorageRows[key]; ok {
+				if !cached.hot {
+					cached.hot = true
+					obj.legacyStorageRows[key] = cached
+				}
 				if !cached.exists {
 					return s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, true)
 				}
