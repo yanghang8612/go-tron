@@ -56,6 +56,32 @@ func (bc *BlockChain) EnsureTransactionLookupStage() error {
 	return bc.ensureTransactionLookupStageLocked()
 }
 
+func (bc *BlockChain) durableStageFinishCeilingLocked() (uint64, tcommon.Hash, bool, error) {
+	finishRow, finishOK, err := rawdb.ReadStageProgressRow(bc.db, rawdb.StageFinish)
+	if err != nil {
+		return 0, tcommon.Hash{}, false, err
+	}
+	if !finishOK {
+		return 0, tcommon.Hash{}, false, nil
+	}
+	blockNum, _, err := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(bc.db, rawdb.StageFinish, bc.readCanonicalHashStrict)
+	if err != nil {
+		return 0, tcommon.Hash{}, false, err
+	}
+	hash := finishRow.BlockHash
+	if !finishRow.HasBlockHash {
+		var ok bool
+		hash, ok, err = bc.readCanonicalHashStrict(blockNum)
+		if err != nil {
+			return 0, tcommon.Hash{}, false, err
+		}
+		if !ok {
+			return 0, tcommon.Hash{}, false, fmt.Errorf("missing canonical hash for durable finish block %d", blockNum)
+		}
+	}
+	return blockNum, hash, true, nil
+}
+
 func (bc *BlockChain) ensureTransactionLookupStageLocked() error {
 	if bc == nil || bc.db == nil || bc.chaindb == nil {
 		return fmt.Errorf("tx lookup stage: unavailable database")
@@ -68,15 +94,21 @@ func (bc *BlockChain) ensureTransactionLookupStageLocked() error {
 	if head == nil {
 		return fmt.Errorf("tx lookup stage: nil canonical head")
 	}
+	ceilingNum, ceilingHash := head.Number(), head.Hash()
+	if durableNum, durableHash, hasDurable, err := bc.durableStageFinishCeilingLocked(); err != nil {
+		return fmt.Errorf("tx lookup stage: verify durable finish ceiling: %w", err)
+	} else if hasDurable && durableNum < ceilingNum {
+		ceilingNum, ceilingHash = durableNum, durableHash
+	}
 	if ok {
-		// Metadata and derived rows may be durable ahead of the stored head after
-		// a crash: block import writes those rows before the buffered head layer
-		// is flushed. This is already a supported recovery shape for block/tx
-		// metadata. Clamp the derived watermark to the durable head so the next
-		// pass deterministically rebuilds any not-yet-published suffix.
-		if row.BlockNum > head.Number() {
-			if err := rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageTxLookup, head.Number(), head.Hash()); err != nil {
-				return fmt.Errorf("tx lookup stage: clamp progress to canonical head: %w", err)
+		// Metadata and derived rows may be durable ahead of the stored head or
+		// durable Finish after a crash: block import writes those rows before
+		// the buffered head layer is flushed. Clamp the derived watermark to
+		// the durable ceiling so StageTxLookup never exceeds durable StageFinish
+		// and the next pass deterministically rebuilds any unindexed suffix.
+		if row.BlockNum > ceilingNum {
+			if err := rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageTxLookup, ceilingNum, ceilingHash); err != nil {
+				return fmt.Errorf("tx lookup stage: clamp progress to durable ceiling: %w", err)
 			}
 			return nil
 		}
@@ -86,7 +118,7 @@ func (bc *BlockChain) ensureTransactionLookupStageLocked() error {
 		}
 		return nil
 	}
-	if err := rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageTxLookup, head.Number(), head.Hash()); err != nil {
+	if err := rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageTxLookup, ceilingNum, ceilingHash); err != nil {
 		return fmt.Errorf("tx lookup stage: write baseline: %w", err)
 	}
 	return nil
@@ -161,30 +193,20 @@ func (bc *BlockChain) AdvanceTransactionLookupStageInterruptible(maxBlocks uint6
 		return TransactionLookupStageResult{}, err
 	}
 
-	finishBlock, finishOK, err := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(bc.buffer, rawdb.StageFinish, bc.readCanonicalHashStrict)
+	// Bound durable StageTxLookup publication by durable bc.db StageFinish
+	// rather than bc.buffer's unsolidified head. Writing StageTxLookup directly
+	// to bc.db ahead of durable StageFinish violates StageProgressOrderPairs
+	// (causing critical stage-order alerts on restart/catchup) and persists
+	// unsolidified block hashes before flush-at-solidified commits them. The
+	// unsolidified tail remains covered by bc.pendingTxIndex for validateDup.
+	finishBlock, finishOK, err := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(bc.db, rawdb.StageFinish, bc.readCanonicalHashStrict)
 	if err != nil {
 		bc.chainmu.Unlock()
-		return TransactionLookupStageResult{}, fmt.Errorf("tx lookup stage: verify finish progress: %w", err)
+		return TransactionLookupStageResult{}, fmt.Errorf("tx lookup stage: verify durable finish progress: %w", err)
 	}
 	if !finishOK {
 		bc.chainmu.Unlock()
 		return TransactionLookupStageResult{}, fmt.Errorf("tx lookup stage: missing finish progress")
-	}
-	// Steady-state live gossip writes tx- rows durably to bc.db and records
-	// StageTxLookup in bc.buffer's unsolidified layers. When bc.buffer is
-	// already canonically caught up to finishBlock, there is no deferred gap
-	// to rebuild; flushing solidified layers advances bc.db monotonically.
-	bufLookupRow, bufLookupOK, err := rawdb.ReadStageProgressRow(bc.buffer, rawdb.StageTxLookup)
-	if err == nil && bufLookupOK && bufLookupRow.BlockNum == finishBlock {
-		_, _, err = rawdb.ReadVerifiedStageProgressBlockWithHashLookup(bc.buffer, rawdb.StageTxLookup, bc.readCanonicalHashStrict)
-		if err == nil {
-			bc.chainmu.Unlock()
-			return TransactionLookupStageResult{}, nil
-		}
-	}
-	if err != nil {
-		bc.chainmu.Unlock()
-		return TransactionLookupStageResult{}, fmt.Errorf("tx lookup stage: verify buffered lookup progress: %w", err)
 	}
 	lookupRow, lookupOK, err := rawdb.ReadStageProgressRow(bc.db, rawdb.StageTxLookup)
 	if err == nil && lookupOK {
@@ -286,6 +308,11 @@ func (bc *BlockChain) validateTransactionLookupStagePublishLocked(lookupRow rawd
 		}
 		return false, fmt.Errorf("tx lookup stage: progress changed before load from %d/%x to %d/%x", lookupRow.BlockNum, lookupRow.BlockHash, currentRow.BlockNum, currentRow.BlockHash)
 	}
+	if durableFinish, finishOK, err := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(bc.db, rawdb.StageFinish, bc.readCanonicalHashStrict); err != nil {
+		return false, fmt.Errorf("tx lookup stage: verify durable finish before load: %w", err)
+	} else if !finishOK || toBlock > durableFinish {
+		return false, fmt.Errorf("tx lookup stage: durable finish %d behind target %d before load", durableFinish, toBlock)
+	}
 	if canonicalHash, ok, err := bc.readCanonicalHashStrict(toBlock); err != nil {
 		return false, fmt.Errorf("tx lookup stage: read canonical hash at %d before load: %w", toBlock, err)
 	} else if !ok {
@@ -316,6 +343,11 @@ func (bc *BlockChain) publishTransactionLookupStageLocked(lookupRow rawdb.StageP
 			}
 		}
 		return TransactionLookupStageResult{}, fmt.Errorf("tx lookup stage: progress changed during rebuild from %d/%x to %d/%x", lookupRow.BlockNum, lookupRow.BlockHash, currentRow.BlockNum, currentRow.BlockHash)
+	}
+	if durableFinish, finishOK, err := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(bc.db, rawdb.StageFinish, bc.readCanonicalHashStrict); err != nil {
+		return TransactionLookupStageResult{}, fmt.Errorf("tx lookup stage: verify durable finish before publish: %w", err)
+	} else if !finishOK || toBlock > durableFinish {
+		return TransactionLookupStageResult{}, fmt.Errorf("tx lookup stage: durable finish %d behind target %d before publish", durableFinish, toBlock)
 	}
 	hash, ok, err := bc.readCanonicalHashStrict(toBlock)
 	if err != nil {

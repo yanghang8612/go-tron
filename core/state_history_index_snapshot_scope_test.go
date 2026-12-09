@@ -323,6 +323,9 @@ func TestStateHistoryIndexStageDirectSnapshotScopeAndFailures(t *testing.T) {
 			if err := bc.InsertSyncBlocksWithStageHook([]*types.Block{block}, nil); err != nil {
 				t.Fatal(err)
 			}
+			if err := bc.buffer.FlushUpTo(1, disk); err != nil {
+				t.Fatal(err)
+			}
 			dp := bc.cachedDynProps()
 			dp.SetLatestSolidifiedBlockNum(1)
 			bc.storeDynPropsCache(dp)

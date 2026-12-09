@@ -58,14 +58,20 @@ func (bc *BlockChain) ensureStateHistoryIndexStageLocked() error {
 	if head == nil {
 		return fmt.Errorf("state history index stage: nil canonical head")
 	}
+	ceilingNum, ceilingHash := head.Number(), head.Hash()
+	if durableNum, durableHash, hasDurable, err := bc.durableStageFinishCeilingLocked(); err != nil {
+		return fmt.Errorf("state history index stage: verify durable finish ceiling: %w", err)
+	} else if hasDurable && durableNum < ceilingNum {
+		ceilingNum, ceilingHash = durableNum, durableHash
+	}
 	row, ok, err := rawdb.ReadStageProgressRow(bc.db, rawdb.StageStateHistoryIndex)
 	if err != nil {
 		return fmt.Errorf("state history index stage: read progress: %w", err)
 	}
 	if ok {
-		if row.BlockNum > head.Number() {
-			if err := rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageStateHistoryIndex, head.Number(), head.Hash()); err != nil {
-				return fmt.Errorf("state history index stage: clamp progress to canonical head: %w", err)
+		if row.BlockNum > ceilingNum {
+			if err := rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageStateHistoryIndex, ceilingNum, ceilingHash); err != nil {
+				return fmt.Errorf("state history index stage: clamp progress to durable ceiling: %w", err)
 			}
 			return nil
 		}
@@ -150,10 +156,15 @@ func (bc *BlockChain) advanceStateHistoryIndexStageInterruptible(minBlocks, maxB
 		return StateHistoryIndexStageResult{}, err
 	}
 
-	finishBlock, finishOK, err := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(bc.buffer, rawdb.StageFinish, bc.readCanonicalHashStrict)
+	// Bound durable StageStateHistoryIndex publication by durable bc.db
+	// StageFinish as well as LatestSolidifiedBlockNum. Under --sync.async-commit,
+	// in-memory LatestSolidifiedBlockNum can lead flushWorker's durable Pebble
+	// StageFinish flush by 1+ blocks; clamping to durable StageFinish prevents
+	// StateHistoryIndex from transiently jumping ahead of durable Finish.
+	finishBlock, finishOK, err := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(bc.db, rawdb.StageFinish, bc.readCanonicalHashStrict)
 	if err != nil {
 		bc.chainmu.Unlock()
-		return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: verify finish progress: %w", err)
+		return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: verify durable finish progress: %w", err)
 	}
 	if !finishOK {
 		bc.chainmu.Unlock()
@@ -316,6 +327,11 @@ func (bc *BlockChain) publishStateHistoryIndexStageLocked(indexedRow rawdb.Stage
 			}
 		}
 		return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: progress changed during rebuild from %d/%x to %d/%x", indexedRow.BlockNum, indexedRow.BlockHash, currentRow.BlockNum, currentRow.BlockHash)
+	}
+	if durableFinish, finishOK, err := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(bc.db, rawdb.StageFinish, bc.readCanonicalHashStrict); err != nil {
+		return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: verify durable finish before publish: %w", err)
+	} else if !finishOK || toBlock > durableFinish {
+		return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: durable finish %d behind target %d before publish", durableFinish, toBlock)
 	}
 	hash, ok, err := bc.readCanonicalHashStrict(toBlock)
 	if err != nil {

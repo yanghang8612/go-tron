@@ -86,6 +86,15 @@ func TestBlockChainSyncInsertDefersStateHistoryIndexUntilSolidifiedStage(t *test
 	dynProps := bc.cachedDynProps()
 	dynProps.SetLatestSolidifiedBlockNum(int64(block.Number()))
 	bc.storeDynPropsCache(dynProps)
+	// Async-commit flush-lag guard: even after LatestSolidifiedBlockNum advances
+	// in memory to block 1, durable bc.db StageFinish is still 0 until FlushUpTo
+	// lands; StageStateHistoryIndex must NOT jump ahead of durable StageFinish.
+	if result, err := bc.AdvanceStateHistoryIndexStage(1); err != nil || result.Advanced {
+		t.Fatalf("history index advanced ahead of durable StageFinish=0: result=%+v err=%v", result, err)
+	}
+	if err := bc.buffer.FlushUpTo(block.Number(), diskdb); err != nil {
+		t.Fatalf("flush block 1 to durable db: %v", err)
+	}
 	if result, err := bc.AdvanceStateHistoryIndexStageBatchedInterruptible(2, 10, nil); err != nil || result.Advanced {
 		t.Fatalf("history index ignored minimum batch: result=%+v err=%v", result, err)
 	}
@@ -115,6 +124,16 @@ func TestBlockChainSyncInsertDefersStateHistoryIndexUntilSolidifiedStage(t *test
 	}
 	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageStateHistoryIndex); err != nil || !ok || row.BlockNum != block.Number() || !row.HasBlockHash || row.BlockHash != block.Hash() {
 		t.Fatalf("StateHistoryIndex progress = %+v ok=%v err=%v", row, ok, err)
+	}
+	stages := make(map[rawdb.StageID]rawdb.StageProgress)
+	if err := rawdb.IterateStageProgress(bc.DB(), func(row rawdb.StageProgress) (bool, error) {
+		stages[row.Stage] = row
+		return true, nil
+	}); err != nil {
+		t.Fatalf("IterateStageProgress: %v", err)
+	}
+	if issues := rawdb.CheckStageProgressOrder(stages); len(issues) != 0 {
+		t.Fatalf("durable stage order issues after StateHistoryIndex advance: %+v", issues)
 	}
 }
 
@@ -159,6 +178,9 @@ func TestStateHistoryIndexStage_RebuildsPebbleSnapshotWithoutChainLock(t *testin
 	dynProps := bc.cachedDynProps()
 	dynProps.SetLatestSolidifiedBlockNum(int64(block.Number()))
 	bc.storeDynPropsCache(dynProps)
+	if err := bc.buffer.FlushUpTo(block.Number(), diskdb); err != nil {
+		t.Fatalf("flush block 1 to durable pebble: %v", err)
+	}
 
 	checkedUnlocked := false
 	result, err := bc.AdvanceStateHistoryIndexStageInterruptible(1, func() bool {

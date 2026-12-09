@@ -5983,9 +5983,10 @@ func (ss *SyncService) finishSyncInternal(waitDrain bool) {
 		// live gossip, matching the TxLookup drain loop below.
 		for !ss.stopping.Load() && ss.advanceStateHistoryIndexStageWithMinimum(1, false) {
 		}
-		// Loop TxLookup stage until caught up to HEAD (or stopping) so
-		// transitioning back to live gossip/SR production never leaves a
-		// deferred tx- lookup hole (which would allow duplicate tx replay).
+		// Drain all solidified/durable-Finish TxLookup batches before returning
+		// to live gossip; any remaining unsolidified tail blocks stay covered
+		// by pendingTxIndex for duplicate-tx validation and drain via
+		// scheduleSteadyDerivedSyncStages as they solidify and flush.
 		for !ss.stopping.Load() && ss.advanceTransactionLookupStage() {
 		}
 	}
