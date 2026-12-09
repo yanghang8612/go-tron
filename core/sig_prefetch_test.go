@@ -13,6 +13,7 @@ import (
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/consensus/dpos"
+	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
@@ -963,4 +964,171 @@ func setTestBlockTransactionMerkleRoot(t *testing.T, block *corepb.Block) {
 		t.Fatalf("transaction merkle root: %v", err)
 	}
 	block.BlockHeader.RawData.TxTrieRoot = root.Bytes()
+}
+
+func TestTxDupPrecheckFastPathAndGenerationInvalidation(t *testing.T) {
+	prevMin := ParallelSigVerifyMinTxs
+	ParallelSigVerifyMinTxs = 1
+	defer func() { ParallelSigVerifyMinTxs = prevMin }()
+
+	mem := ethrawdb.NewMemoryDatabase()
+	bc := &BlockChain{
+		db:      mem,
+		chaindb: rawdb.NewChainDB(mem, rawdb.NoopAncient{}),
+	}
+
+	makeTx := func(nonce int64) *types.Transaction {
+		return types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Timestamp:  nonce,
+				Expiration: nonce + 60_000,
+			},
+		})
+	}
+
+	dupDurableTx := makeTx(100)
+	dupPendingMovedTx := makeTx(101)
+	freshTx := makeTx(102)
+
+	// Block 5 is already durably indexed in chaindb.
+	if err := rawdb.WriteTransactionIndex(mem, dupDurableTx.Hash().Bytes(), 5); err != nil {
+		t.Fatal(err)
+	}
+	// Block 8 is still in pendingTxIndex (not yet written to chaindb).
+	bc.pendingTxIndex.AddBlock(8, []*types.Transaction{dupPendingMovedTx})
+
+	blk := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 10},
+		},
+		Transactions: []*corepb.Transaction{
+			dupDurableTx.Proto(),
+			dupPendingMovedTx.Proto(),
+			freshTx.Proto(),
+		},
+	})
+
+	run := bc.StartSignaturePrewarm([]*types.Block{blk})
+	if run == nil {
+		t.Fatal("expected non-nil prewarm run")
+	}
+	run.Wait()
+
+	cursor := 0
+	slots, gen := run.txDupForBlock(blk, &cursor)
+	if len(slots) != 3 {
+		t.Fatalf("slots = %d, want 3", len(slots))
+	}
+
+	// 1. Durable duplicate detected from precheck fast path.
+	hitsBefore := txDupPrecheckHitsCounter.Snapshot().Count()
+	if dup, err := bc.hasTransactionBeforeWithPrecheck(dupDurableTx.Hash(), 10, true, gen, &slots[0]); err != nil || !dup {
+		t.Fatalf("expected durable duplicate to be detected, got dup=%v err=%v", dup, err)
+	}
+	// 2. Fresh tx confirmed miss from precheck fast path.
+	if dup, err := bc.hasTransactionBeforeWithPrecheck(freshTx.Hash(), 10, true, gen, &slots[2]); err != nil || dup {
+		t.Fatalf("expected fresh tx to report non-duplicate, got dup=%v err=%v", dup, err)
+	}
+	if txDupPrecheckHitsCounter.Snapshot().Count()-hitsBefore != 2 {
+		t.Fatalf("expected 2 precheck hits, got %d", txDupPrecheckHitsCounter.Snapshot().Count()-hitsBefore)
+	}
+
+	// 3. Pending duplicate caught by pendingTxIndex before consulting precheck.
+	if dup, err := bc.hasTransactionBeforeWithPrecheck(dupPendingMovedTx.Hash(), 10, true, gen, &slots[1]); err != nil || !dup {
+		t.Fatalf("expected pending duplicate to be detected, got dup=%v err=%v", dup, err)
+	}
+
+	// 4. Simulate StageTxLookup moving block 8 from pendingTxIndex to chaindb
+	// AFTER precheck ran: PruneUpTo bumps pruneGen, forcing synchronous fallback
+	// so dupPendingMovedTx is still caught with zero false negatives.
+	if err := rawdb.WriteTransactionIndex(mem, dupPendingMovedTx.Hash().Bytes(), 8); err != nil {
+		t.Fatal(err)
+	}
+	bc.pendingTxIndex.PruneUpTo(8)
+	fallbacksBefore := txDupPrecheckFallbacksCounter.Snapshot().Count()
+	if dup, err := bc.hasTransactionBeforeWithPrecheck(dupPendingMovedTx.Hash(), 10, true, gen, &slots[1]); err != nil || !dup {
+		t.Fatalf("expected duplicate moved from pendingTxIndex to chaindb to be caught via fallback, got dup=%v err=%v", dup, err)
+	}
+	if txDupPrecheckFallbacksCounter.Snapshot().Count()-fallbacksBefore != 1 {
+		t.Fatalf("expected fallback after PruneUpTo generation bump")
+	}
+
+	// 5. Simulate fork rewind when pendingTxIndex is already empty: durable
+	// orphaned tx- row deleted on disk + RewindAfter must still bump pruneGen so
+	// a stale precheck Hit does not falsely reject a valid Fork-B re-inclusion.
+	bc.pendingTxIndex.PruneUpTo(100) // drain pendingTxIndex completely
+	runReorg := bc.StartSignaturePrewarm([]*types.Block{blk})
+	runReorg.Wait()
+	cursor = 0
+	slotsReorg, genReorg := runReorg.txDupForBlock(blk, &cursor)
+	if slotsReorg[0].state.Load() != txDupPrecheckHit {
+		t.Fatalf("expected precheck hit on durable tx before rewind, got state=%d", slotsReorg[0].state.Load())
+	}
+	if err := rawdb.DeleteTransactionIndex(mem, dupDurableTx.Hash().Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	bc.pendingTxIndex.RewindAfter(4)
+	if bc.pendingTxIndex.PruneGeneration() == genReorg {
+		t.Fatal("RewindAfter on empty pendingTxIndex must still bump pruneGen")
+	}
+	if dup, err := bc.hasTransactionBeforeWithPrecheck(dupDurableTx.Hash(), 10, true, genReorg, &slotsReorg[0]); err != nil || dup {
+		t.Fatalf("expected orphaned tx after rewind to report non-duplicate, got dup=%v err=%v", dup, err)
+	}
+
+	// 6. Simulate buffered non-deferred tx-lookup write: blocks fast path until flushed.
+	run2 := bc.StartSignaturePrewarm([]*types.Block{blk})
+	run2.Wait()
+	cursor = 0
+	slots2, gen2 := run2.txDupForBlock(blk, &cursor)
+	bc.noteNonDeferredTxLookupBlock(9)
+	fallbacksBefore = txDupPrecheckFallbacksCounter.Snapshot().Count()
+	if dup, err := bc.hasTransactionBeforeWithPrecheck(freshTx.Hash(), 10, true, gen2, &slots2[2]); err != nil || dup {
+		t.Fatalf("fresh tx unexpectedly duplicated or errored: dup=%v err=%v", dup, err)
+	}
+	if txDupPrecheckFallbacksCounter.Snapshot().Count()-fallbacksBefore != 1 {
+		t.Fatal("expected fallback while non-deferred tx-lookup block is unflushed")
+	}
+	// While nonDeferredTxLookupMaxBlock > 0, new prewarms skip wasted DB dup precheck.
+	runSkipped := bc.StartSignaturePrewarm([]*types.Block{blk})
+	runSkipped.Wait()
+	cursor = 0
+	if skippedSlots, _ := runSkipped.txDupForBlock(blk, &cursor); len(skippedSlots) != 0 {
+		t.Fatalf("expected no dup precheck slots while nonDeferredTxLookupMaxBlock > 0, got %d", len(skippedSlots))
+	}
+	// Partial flush up to 8 must NOT clear nonDeferredTxLookupMaxBlock (9).
+	bc.clearNonDeferredTxLookupFlushed(8)
+	if bc.nonDeferredTxLookupMaxBlock.Load() != 9 {
+		t.Fatalf("partial flush cleared nonDeferredTxLookupMaxBlock: got %d", bc.nonDeferredTxLookupMaxBlock.Load())
+	}
+	// Flush up to 9 clears it and bumps pruneGen.
+	genBeforeFlush := bc.pendingTxIndex.PruneGeneration()
+	bc.clearNonDeferredTxLookupFlushed(9)
+	if bc.nonDeferredTxLookupMaxBlock.Load() != 0 || bc.pendingTxIndex.PruneGeneration() == genBeforeFlush {
+		t.Fatal("full flush must clear nonDeferredTxLookupMaxBlock and bump pruneGen")
+	}
+
+	// 7. Non-deferred signaturePrewarmForBlocks skips dup precheck slots.
+	runNonDeferred := bc.signaturePrewarmForBlocks([]*types.Block{blk}, nil)
+	runNonDeferred.Wait()
+	cursor = 0
+	if ndSlots, _ := runNonDeferred.txDupForBlock(blk, &cursor); len(ndSlots) != 0 {
+		t.Fatalf("expected non-deferred prewarm to skip dup precheck slots, got %d", len(ndSlots))
+	}
+
+	// 8. Corrupt tx-index row fails closed instead of silently reporting non-duplicate.
+	corruptHash := freshTx.Hash()
+	corruptKey := append([]byte("tx-"), corruptHash.Bytes()...)
+	if err := mem.Put(corruptKey, []byte{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	runCorrupt := bc.StartSignaturePrewarm([]*types.Block{blk})
+	runCorrupt.Wait()
+	cursor = 0
+	slotsCorrupt, genCorrupt := runCorrupt.txDupForBlock(blk, &cursor)
+	if slotsCorrupt[2].state.Load() != txDupPrecheckError {
+		t.Fatalf("expected precheck error on corrupt tx-index row, got state=%d", slotsCorrupt[2].state.Load())
+	}
+	if _, err := bc.hasTransactionBeforeWithPrecheck(corruptHash, 10, true, genCorrupt, &slotsCorrupt[2]); err == nil {
+		t.Fatal("expected fail-closed error on corrupt tx-index row, got nil")
+	}
 }

@@ -70,7 +70,7 @@ func (s *StateDB) readCanonicalAccountKVLatest(owner tcommon.Address, generation
 			return pending.value, true, nil
 		}
 	}
-	return rawdb.ReadStateKVLatestNoCopy(s.storageReadScope, owner, generation, domain, key)
+	return rawdb.ReadStateKVLatestNoCopyInto(s.storageReadScope, owner, generation, domain, key, &s.kvDecodeScratch)
 }
 
 func (s *StateDB) readCanonicalStateKVGeneration(owner tcommon.Address) (uint64, bool, error) {

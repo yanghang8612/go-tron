@@ -372,6 +372,7 @@ func (e kvResetChange) revert(stateObjects map[tcommon.Address]*stateObject, _ m
 	// Release only the replaced generation's maps. The saved maps were detached
 	// at reset and belong to this object again after restoration.
 	obj.releaseStorage()
+	obj.releaseLegacyStorageRows()
 	obj.releaseDirtyStorage()
 	obj.storage = e.prevStorage
 	obj.storageHighWater = e.prevStorageHighWater

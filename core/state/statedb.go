@@ -115,6 +115,7 @@ type StateDB struct {
 	// prevents stack arrays from escaping to the heap.
 	storageRowKeyScratch [tcommon.HashLength]byte
 	storageRowValScratch [tcommon.HashLength]byte
+	kvDecodeScratch      [tcommon.HashLength]byte
 	delegKeyScratch      [64]byte
 
 	// lastStateObject is a single-entry lookup cache for the account map. TVM
@@ -586,12 +587,18 @@ func (scope *CommitScope) Close() error {
 		return nil
 	}
 	if err := scope.FlushLatest(); err != nil {
+		if scope.state != nil {
+			scope.state.clearLegacyStorageRowCache()
+		}
 		return err
 	}
 	if err := scope.tx.Close(); err != nil {
+		if scope.state != nil {
+			scope.state.clearLegacyStorageRowCache()
+		}
 		return err
 	}
-	scope.discard()
+	scope.discardWithCachePolicy(scope.atomicBuffer != nil)
 	return nil
 }
 
@@ -695,6 +702,10 @@ func (scope *CommitScope) FlushLatestCommitted() error {
 }
 
 func (scope *CommitScope) discard() {
+	scope.discardWithCachePolicy(false)
+}
+
+func (scope *CommitScope) discardWithCachePolicy(preserveAtomicCaches bool) {
 	if scope == nil {
 		return
 	}
@@ -713,7 +724,7 @@ func (scope *CommitScope) discard() {
 	if scope.latestReader != nil {
 		scope.latestReader.generation = nil
 	}
-	scope.detachLatestView()
+	scope.detachLatestView(preserveAtomicCaches)
 	if scope.atomicBuffer != nil {
 		scope.atomicClosed = true
 		scope.atomicPending = false
@@ -833,6 +844,13 @@ func (r *commitScopeLatestReader) kvLatestForDecoding(owner tcommon.Address, gen
 	return r.writer.readLatestBorrowed(owner, generation, domain, key, !r.disableStoragePendingMetric)
 }
 
+func (r *commitScopeLatestReader) kvLatestForDecodingInto(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, key []byte, scratch *[tcommon.HashLength]byte) ([]byte, bool, error) {
+	if r == nil || r.writer == nil {
+		return nil, false, nil
+	}
+	return r.writer.readLatestBorrowedInto(owner, generation, domain, key, !r.disableStoragePendingMetric, scratch)
+}
+
 func (r *commitScopeLatestReader) KVLatestPrefix(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte, fn func(key, value []byte) (bool, error)) error {
 	if r == nil || r.writer == nil {
 		return nil
@@ -851,13 +869,16 @@ func (r *commitScopeLatestReader) DomainIterate(owner tcommon.Address, domain kv
 	return r.writer.iterateLatestPrefix(owner, generation, domain, prefix, fn)
 }
 
-func (scope *CommitScope) detachLatestView() {
+func (scope *CommitScope) detachLatestView(preserveAtomicCaches bool) {
 	if scope == nil || scope.state == nil {
 		return
 	}
 	if scope.state.accountKVLatestReader == scope.latestReader {
 		if scope.atomicBuffer == nil {
 			scope.state.clearLegacyDelegationCache()
+		}
+		if !preserveAtomicCaches {
+			scope.state.clearLegacyStorageRowCache()
 		}
 		scope.state.accountKVLatestReader = nil
 	}
@@ -1063,8 +1084,20 @@ func (s *StateDB) SetAccountKVIndexStore(store interface {
 		reflect.TypeOf(s.accountKVIndexStore) == storeType && s.accountKVIndexStore == store
 	if !sameView {
 		s.clearLegacyDelegationCache()
+		s.clearLegacyStorageRowCache()
 	}
 	s.accountKVIndexStore = store
+}
+
+func (s *StateDB) clearLegacyStorageRowCache() {
+	if s == nil {
+		return
+	}
+	for _, obj := range s.stateObjects {
+		if obj != nil {
+			obj.releaseLegacyStorageRows()
+		}
+	}
 }
 
 // SetCodeColdHistory enables content-addressed CodeDomain snapshot fallback
@@ -3437,6 +3470,7 @@ func (s *StateDB) SetStateForOverride(addr tcommon.Address, key, value tcommon.H
 func (s *StateDB) ReplaceContractStorageForOverride(addr tcommon.Address, slots map[tcommon.Hash]tcommon.Hash, optimizeStorage bool) {
 	obj := s.getOrCreateAccountForField(addr, TransactionAccountFieldExistence)
 	obj.storage = make(map[tcommon.Hash]storageSlot, len(slots))
+	obj.releaseLegacyStorageRows()
 	obj.dirtyStorage = make(map[tcommon.Hash]storageOrigin, len(slots))
 	for mapKey := range obj.kvDirty {
 		dirtyDomain, _, ok := splitKVCompositeKeyView(ownedStringBytes(mapKey))
@@ -4219,9 +4253,10 @@ type accountCommitPlan struct {
 	storageDeletes       int
 	storageNoops         int
 	kvPlan               *accountKVCommitPlan
-	hadKVDirty           bool
-	physicalStorageDirty bool
-	accountLatestDirty           bool
+	hadKVDirty                    bool
+	physicalStorageDirty          bool
+	generationDirty               bool
+	accountLatestDirty            bool
 	committedAccountLatest       []byte
 	committedAccountLatestExists bool
 	committedAccountLatestWritten bool
@@ -4335,6 +4370,7 @@ func (s *StateDB) prepareAccountCommitPlanWithArena(addr tcommon.Address, obj *s
 		addr:               addr,
 		obj:                obj,
 		deleteAccount:      obj.deleted || obj.selfDestructed,
+		generationDirty:    obj.accountKVGenerationDirty,
 		accountLatestDirty: obj.accountDirty || obj.created || obj.codeDirty || obj.accountKVGenerationDirty,
 	}
 	if plan.deleteAccount {
@@ -4768,12 +4804,18 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 		obj.contractMeta = nil
 		obj.contractMetaDirty = false
 		obj.releaseStorage()
+		obj.releaseLegacyStorageRows()
 		obj.releaseDirtyStorage()
 		obj.blockStartLatest = nil
 		obj.blockStartLatestExists = false
 		obj.blockStartLatestLoaded = true
 		obj.dirty = false
 		return
+	}
+	if plan.generationDirty || obj.created {
+		obj.releaseLegacyStorageRows()
+	} else if plan.kvPlan != nil {
+		updateCommittedLegacyStorageRows(obj, plan.kvPlan.items)
 	}
 	if plan.hadKVDirty {
 		obj.releaseKVDirty()
@@ -5022,6 +5064,8 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	if err != nil {
 		if scope != nil {
 			scope.discard()
+		} else {
+			s.clearLegacyStorageRowCache()
 		}
 		return tcommon.Hash{}, stats, err
 	}
@@ -5069,6 +5113,8 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	if err != nil {
 		if scope != nil {
 			scope.discard()
+		} else {
+			s.clearLegacyStorageRowCache()
 		}
 		return tcommon.Hash{}, stats, err
 	}
@@ -5540,6 +5586,9 @@ func (s *StateDB) rotateStateObjectWorkingSet() {
 			if !obj.dirty && len(obj.storage) > maxStateObjectCachedStorageSlots {
 				s.recordOversizedStorageRelease(obj)
 				obj.releaseStorage()
+			}
+			if !obj.dirty && len(obj.legacyStorageRows) > maxStateObjectCachedStorageSlots {
+				obj.releaseLegacyStorageRows()
 			}
 			obj.cacheTouched = false
 		}

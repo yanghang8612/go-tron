@@ -8,12 +8,16 @@ import (
 )
 
 // Every strict lookup still reads the authoritative current raw row. This
-// adapter only removes Buffer.Get's defensive overlay copy; GetNoCopy values
-// are immutable, and the memo makes its own bounded copy before retaining one.
-// Keeping Has unchanged preserves ReadBlockRawStrict's presence/error behavior.
+// adapter only removes Buffer.Get / Buffer.GetWithPresence's defensive overlay
+// copy; borrowed overlay slices are immutable, and the memo makes its own
+// bounded copy before retaining one. Base presence/error behavior is unchanged.
 type strictBlockRawReader struct{ *Buffer }
 
 func (r strictBlockRawReader) Get(key []byte) ([]byte, error) { return r.GetNoCopy(key) }
+
+func (r strictBlockRawReader) GetWithPresence(key []byte) ([]byte, bool, error) {
+	return r.getNoCopyWithPresence(key)
+}
 
 const (
 	strictBlockHashSlots       = 256

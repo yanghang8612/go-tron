@@ -22,9 +22,30 @@ const recentTxWindowBlocks uint64 = 65536
 // and cold transaction indexes, it gives BlockChain an exact validateDup view
 // matching java-tron Manager.validateDup.
 type pendingTxIndex struct {
-	mu      sync.RWMutex
-	txBlock map[tcommon.Hash]uint64
-	byBlock map[uint64][]tcommon.Hash
+	mu       sync.RWMutex
+	txBlock  map[tcommon.Hash]uint64
+	byBlock  map[uint64][]tcommon.Hash
+	pruneGen atomic.Uint64
+}
+
+// PruneGeneration returns a monotonically increasing counter bumped whenever
+// any previously tracked block is removed, replaced, or rewound from
+// pendingTxIndex (or when a direct durable tx-lookup write bypasses it).
+// Parallel durable duplicate-tx prechecks capture this generation before
+// reading chaindb; an unchanged generation proves every block absent from
+// pendingTxIndex was already durable in chaindb before the precheck read.
+func (idx *pendingTxIndex) PruneGeneration() uint64 {
+	if idx == nil {
+		return 0
+	}
+	return idx.pruneGen.Load()
+}
+
+func (idx *pendingTxIndex) BumpPruneGeneration() {
+	if idx == nil {
+		return
+	}
+	idx.pruneGen.Add(1)
 }
 
 func (idx *pendingTxIndex) AddBlock(blockNum uint64, txs []*types.Transaction) {
@@ -47,8 +68,10 @@ func (idx *pendingTxIndex) AddBlock(blockNum uint64, txs []*types.Transaction) {
 		idx.txBlock = make(map[tcommon.Hash]uint64, len(hashes))
 		idx.byBlock = make(map[uint64][]tcommon.Hash)
 	}
+	mutated := false
 	// Replace any stale entries at blockNum before recording.
 	if old, ok := idx.byBlock[blockNum]; ok {
+		mutated = true
 		for _, h := range old {
 			if prev, exists := idx.txBlock[h]; exists && prev == blockNum {
 				delete(idx.txBlock, h)
@@ -62,7 +85,12 @@ func (idx *pendingTxIndex) AddBlock(blockNum uint64, txs []*types.Transaction) {
 		}
 	}
 	if blockNum > recentTxWindowBlocks {
-		idx.pruneUpToLocked(blockNum - recentTxWindowBlocks)
+		if idx.pruneUpToLocked(blockNum - recentTxWindowBlocks) {
+			mutated = true
+		}
+	}
+	if mutated {
+		idx.pruneGen.Add(1)
 	}
 }
 
@@ -92,7 +120,9 @@ func (idx *pendingTxIndex) PruneUpTo(blockNum uint64) {
 	}
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	idx.pruneUpToLocked(blockNum)
+	if idx.pruneUpToLocked(blockNum) {
+		idx.pruneGen.Add(1)
+	}
 }
 
 // RemoveBlock removes only the transactions recorded for blockNum, leaving
@@ -113,16 +143,19 @@ func (idx *pendingTxIndex) RemoveBlock(blockNum uint64) {
 		}
 	}
 	delete(idx.byBlock, blockNum)
+	idx.pruneGen.Add(1)
 }
 
-func (idx *pendingTxIndex) pruneUpToLocked(blockNum uint64) {
+func (idx *pendingTxIndex) pruneUpToLocked(blockNum uint64) bool {
 	if len(idx.byBlock) == 0 {
-		return
+		return false
 	}
+	removed := false
 	for num, hashes := range idx.byBlock {
 		if num > blockNum {
 			continue
 		}
+		removed = true
 		for _, h := range hashes {
 			if prev, exists := idx.txBlock[h]; exists && prev == num {
 				delete(idx.txBlock, h)
@@ -130,6 +163,7 @@ func (idx *pendingTxIndex) pruneUpToLocked(blockNum uint64) {
 		}
 		delete(idx.byBlock, num)
 	}
+	return removed
 }
 
 func (idx *pendingTxIndex) RewindAfter(lca uint64) {
@@ -138,9 +172,6 @@ func (idx *pendingTxIndex) RewindAfter(lca uint64) {
 	}
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	if len(idx.byBlock) == 0 {
-		return
-	}
 	for num, hashes := range idx.byBlock {
 		if num <= lca {
 			continue
@@ -152,6 +183,11 @@ func (idx *pendingTxIndex) RewindAfter(lca uint64) {
 		}
 		delete(idx.byBlock, num)
 	}
+	// Always bump pruneGen on rewind even when pendingTxIndex was already empty
+	// (e.g. after non-deferred commits drained it), because the caller may have
+	// deleted orphaned durable tx-index rows from chaindb that an in-flight
+	// parallel precheck already observed as hits.
+	idx.pruneGen.Add(1)
 }
 
 func (idx *pendingTxIndex) Reset() {
@@ -162,6 +198,7 @@ func (idx *pendingTxIndex) Reset() {
 	defer idx.mu.Unlock()
 	idx.txBlock = nil
 	idx.byBlock = nil
+	idx.pruneGen.Add(1)
 }
 
 // recentPermUpdateWindowBlocks bounds how long an account's permission update

@@ -292,3 +292,33 @@ func BenchmarkBufferStrictBlockHash(b *testing.B) {
 		}
 	}
 }
+
+func TestStrictBlockHashMemoHotOverlayDoesNotCloneRawBlock(t *testing.T) {
+	disk := rawdb.NewMemoryDatabase()
+	buf := New(disk)
+	buf.BeginBlock(bufHash(1), 1)
+	raw, want := strictHashBlock(t, 100, 100, 7)
+	if err := buf.Put(rawdb.BlockStorageKey(100), raw); err != nil {
+		t.Fatal(err)
+	}
+	// Warm the strict hash memo once.
+	if got, found, err := buf.BlockHashByNumberStrict(100); err != nil || !found || got != want {
+		t.Fatalf("warm lookup = %x,%v,%v", got, found, err)
+	}
+	var got common.Hash
+	allocs := testing.AllocsPerRun(50, func() {
+		h, found, err := buf.BlockHashByNumberStrict(100)
+		if err != nil || !found {
+			t.Fatalf("hot lookup = %x,%v,%v", h, found, err)
+		}
+		got = h
+	})
+	if got != want {
+		t.Fatalf("hash = %x, want %x", got, want)
+	}
+	// Overlay lookup must not clone the ~18 KB serialized block on every hit
+	// (only tiny key construction allocations at most).
+	if allocs > 2 {
+		t.Fatalf("unexpected allocations on hot overlay strict block hash lookup: %.1f", allocs)
+	}
+}

@@ -107,13 +107,8 @@ func (r tvmTraceStateReader) GetStorageAt(addr tcommon.Address, key tcommon.Hash
 	if r.tvm == nil || r.tvm.StateDB == nil {
 		return tcommon.Hash{}
 	}
-	for frame := r.tvm.legacyStorage; frame != nil; frame = frame.parent {
-		if cache := frame.caches[addr]; cache != nil {
-			if row, exists := cache.rows[key]; exists {
-				return row.value
-			}
-			break
-		}
+	if val, exists := r.tvm.lookupLegacyStorage(addr, key); exists {
+		return val
 	}
 	if r.tvm.cfg.OptimizeStorage {
 		value, _ := r.tvm.StateDB.GetStateStrict(addr, key)
@@ -150,13 +145,8 @@ func (in *Interpreter) newScope(mem *Memory, stack *Stack, contract *Contract) *
 			if in.tvm == nil || in.tvm.StateDB == nil {
 				return tcommon.Hash{}
 			}
-			for frame := in.tvm.legacyStorage; frame != nil; frame = frame.parent {
-				if cache := frame.caches[contract.Address]; cache != nil {
-					if row, exists := cache.rows[key]; exists {
-						return row.value
-					}
-					break
-				}
+			if val, exists := in.tvm.lookupLegacyStorage(contract.Address, key); exists {
+				return val
 			}
 			if in.tvm.cfg.OptimizeStorage {
 				value, _ := in.tvm.StateDB.GetStateStrict(contract.Address, key)

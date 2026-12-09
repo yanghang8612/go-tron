@@ -799,6 +799,7 @@ func (s *StateDB) applyTransactionAccountCreate(key TransactionAccessKey, value 
 		return err
 	}
 	obj := s.getOrCreateAccountLoaded(key.Address, nil)
+	obj.releaseLegacyStorageRows()
 	obj.account = account
 	obj.accountProto = envelope.AccountProto
 	obj.accountProtoLoaded = true

@@ -154,7 +154,8 @@ func WriteStateKVLatestEncodedOwnedByKey(db ethdb.KeyValueWriter, physicalKey, w
 }
 
 func ReadStateKVLatest(db ethdb.KeyValueReader, owner common.Address, generation uint64, domain kvdomains.KVDomain, logicalKey []byte) ([]byte, bool, error) {
-	value, ok, err := ReadStateKVLatestNoCopy(db, owner, generation, domain, logicalKey)
+	var scratch [common.HashLength]byte
+	value, ok, err := ReadStateKVLatestNoCopyInto(db, owner, generation, domain, logicalKey, &scratch)
 	if err != nil || !ok {
 		return nil, ok, err
 	}
@@ -166,6 +167,14 @@ func ReadStateKVLatest(db ethdb.KeyValueReader, owner common.Address, generation
 // and must be consumed before the next database operation. Internal StateDB
 // decode paths use it only for immediate protobuf or scalar decoding.
 func ReadStateKVLatestNoCopy(db ethdb.KeyValueReader, owner common.Address, generation uint64, domain kvdomains.KVDomain, logicalKey []byte) ([]byte, bool, error) {
+	return ReadStateKVLatestNoCopyInto(db, owner, generation, domain, logicalKey, nil)
+}
+
+// ReadStateKVLatestNoCopyInto is ReadStateKVLatestNoCopy that expands compact
+// 32-byte word and 8-byte uint64 envelopes into caller-owned scratch storage
+// instead of allocating a fresh byte slice on every read. Callers must consume
+// the returned slice before reusing scratch or performing another database read.
+func ReadStateKVLatestNoCopyInto(db ethdb.KeyValueReader, owner common.Address, generation uint64, domain kvdomains.KVDomain, logicalKey []byte, scratch *[common.HashLength]byte) ([]byte, bool, error) {
 	var raw []byte
 	if reader, ok := db.(cachedNoCopyStateKVLatestReader); ok {
 		var err error
@@ -190,7 +199,7 @@ func ReadStateKVLatestNoCopy(db ethdb.KeyValueReader, owner common.Address, gene
 			return nil, ok, err
 		}
 	}
-	value, err := decodeStateKVLatestValueNoCopy(raw)
+	value, err := decodeStateKVLatestValueNoCopyInto(raw, scratch)
 	if err != nil {
 		return nil, false, fmt.Errorf("%w for %s domain %#04x", err, owner.Hex(), uint16(domain))
 	}
@@ -411,6 +420,10 @@ func DecodeStateKVLatestValueNoCopy(raw []byte) ([]byte, error) {
 }
 
 func decodeStateKVLatestValueNoCopy(raw []byte) ([]byte, error) {
+	return decodeStateKVLatestValueNoCopyInto(raw, nil)
+}
+
+func decodeStateKVLatestValueNoCopyInto(raw []byte, scratch *[common.HashLength]byte) ([]byte, error) {
 	if err := ValidateStateKVLatestValue(raw); err != nil {
 		return nil, err
 	}
@@ -420,6 +433,12 @@ func decodeStateKVLatestValueNoCopy(raw []byte) ([]byte, error) {
 		width := common.HashLength
 		if raw[0] == stateKVLatestUint64Prefix {
 			width = 8
+		}
+		if scratch != nil {
+			word := scratch[:width:width]
+			clear(word)
+			copy(word[width-len(raw)+1:], raw[1:])
+			return word, nil
 		}
 		word := make([]byte, width)
 		copy(word[width-len(raw)+1:], raw[1:])

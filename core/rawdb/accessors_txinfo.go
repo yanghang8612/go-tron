@@ -942,16 +942,29 @@ func readHotTransactionLocationStrict(db ethdb.KeyValueReader, txHash []byte) (u
 		return 0, 0, false, false, fmt.Errorf("rawdb: nil database during read transaction index")
 	}
 	key := txKey(txHash)
-	exists, err := db.Has(key)
+	var (
+		data   []byte
+		exists bool
+		err    error
+	)
+	if reader, ok := db.(interface {
+		GetWithPresence([]byte) ([]byte, bool, error)
+	}); ok {
+		data, exists, err = reader.GetWithPresence(key)
+	} else {
+		exists, err = db.Has(key)
+		if err != nil {
+			return 0, 0, false, false, err
+		}
+		if exists {
+			data, err = db.Get(key)
+		}
+	}
 	if err != nil {
 		return 0, 0, false, false, err
 	}
 	if !exists {
 		return 0, 0, false, false, nil
-	}
-	data, err := db.Get(key)
-	if err != nil {
-		return 0, 0, false, false, err
 	}
 	if len(data) != 8 {
 		return 0, 0, false, true, fmt.Errorf("rawdb: transaction index %x has length %d, want 8", txHash, len(data))

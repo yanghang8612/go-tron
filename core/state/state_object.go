@@ -46,6 +46,19 @@ const maxPooledStorageEntries = 512
 
 var storageMapPool sync.Pool
 
+// legacyStorageRowMapPool reuses the per-stateObject physical legacy storage
+// cache across commit intervals and object evictions. Entries are keyed by the
+// 32-byte physical ContractStorage row key and hold immutable pre-block durable
+// values (never uncommitted writes), updated only at successful Commit.
+var legacyStorageRowMapPool sync.Pool
+
+type legacyPhysicalRow struct {
+	value       tcommon.Hash
+	beforeNon32 []byte
+	exists      bool
+	before32    bool
+}
+
 // stateObjectPool is the GC-sensitive fallback for detached stateObjects that
 // do not belong to a shared Database, plus Database-pool overflow.
 //
@@ -212,9 +225,11 @@ type stateObject struct {
 	storageKeyPrefix       [storageKeyPrefixBytes]byte
 	storageKeyLayoutCached bool
 	storageKeyHashSlot     bool
-	storage                map[tcommon.Hash]storageSlot // cached current contract storage and StorageRow existence
-	storageHighWater       int
-	dirtyStorage           map[tcommon.Hash]storageOrigin // slots written this block and their pre-write values
+	storage                    map[tcommon.Hash]storageSlot // cached current contract storage and StorageRow existence
+	storageHighWater           int
+	legacyStorageRows          map[tcommon.Hash]legacyPhysicalRow // cached committed 32-byte physical ContractStorage rows
+	legacyStorageRowsHighWater int
+	dirtyStorage               map[tcommon.Hash]storageOrigin // slots written this block and their pre-write values
 	dirtyStorageHighWater  int
 	selfDestructed         bool
 
@@ -299,6 +314,7 @@ func clearStateObjectForReuse(obj *stateObject) bool {
 		return false
 	}
 	obj.releaseStorage()
+	obj.releaseLegacyStorageRows()
 	obj.releaseDirtyStorage()
 	obj.releaseKVDirty()
 	obj.legacyDelegation = nil
@@ -422,6 +438,42 @@ func (s *stateObject) releaseStorage() {
 	clear(storage)
 	if highWater <= maxPooledStorageEntries {
 		storageMapPool.Put(storage)
+	}
+}
+
+func (s *stateObject) ensureLegacyStorageRows() {
+	if s.legacyStorageRows != nil {
+		return
+	}
+	if pooled := legacyStorageRowMapPool.Get(); pooled != nil {
+		s.legacyStorageRows = pooled.(map[tcommon.Hash]legacyPhysicalRow)
+	} else {
+		s.legacyStorageRows = make(map[tcommon.Hash]legacyPhysicalRow)
+	}
+}
+
+func (s *stateObject) cacheLegacyStorageRow(key tcommon.Hash, row legacyPhysicalRow) {
+	s.ensureLegacyStorageRows()
+	s.legacyStorageRows[key] = row
+	if len(s.legacyStorageRows) > s.legacyStorageRowsHighWater {
+		s.legacyStorageRowsHighWater = len(s.legacyStorageRows)
+	}
+}
+
+func (s *stateObject) releaseLegacyStorageRows() {
+	rows := s.legacyStorageRows
+	highWater := s.legacyStorageRowsHighWater
+	s.legacyStorageRows = nil
+	s.legacyStorageRowsHighWater = 0
+	if rows == nil {
+		return
+	}
+	if len(rows) > highWater {
+		highWater = len(rows)
+	}
+	clear(rows)
+	if highWater <= maxPooledStorageEntries {
+		legacyStorageRowMapPool.Put(rows)
 	}
 }
 

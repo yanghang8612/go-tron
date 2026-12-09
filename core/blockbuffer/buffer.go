@@ -2368,6 +2368,26 @@ func (b *Buffer) GetWithPresence(key []byte) ([]byte, bool, error) {
 	return readBaseWithPresence(b.base, key)
 }
 
+// getNoCopyWithPresence is GetWithPresence without the defensive overlay copy.
+// Overlay values are immutable once staged; callers must not mutate the
+// returned slice. Base reads still use readBaseWithPresence to preserve strict
+// presence and error semantics.
+func (b *Buffer) getNoCopyWithPresence(key []byte) ([]byte, bool, error) {
+	view := b.loadReadView()
+	keyHash := layerBloomHashBytes(key)
+	if v, found, tomb := lookupLayersNewest(view.inflight, key, keyHash); tomb {
+		return nil, false, nil
+	} else if found {
+		return v, true, nil
+	}
+	if v, found, tomb := lookupLayersNewest(view.layers, key, keyHash); tomb {
+		return nil, false, nil
+	} else if found {
+		return v, true, nil
+	}
+	return readBaseWithPresence(b.base, key)
+}
+
 // GetNoCopy is Get without the defensive value copy: on a buffer hit it returns
 // the layer's internal value slice directly (aliasing buffer storage), saving
 // the per-Get allocation that dominates the commitment-fold read path. The

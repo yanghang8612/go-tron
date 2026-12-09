@@ -241,6 +241,320 @@ func TestSharedDupHandlerUsesOpcodeDepth(t *testing.T) {
 	}
 }
 
+func TestSharedSwapHandlerUsesOpcodeDepth(t *testing.T) {
+	for depth := 1; depth <= 16; depth++ {
+		stack := newStack()
+		for value := 1; value <= depth+1; value++ {
+			stack.push(uint256.NewInt(uint64(value)))
+		}
+		interpreter := &Interpreter{currentOp: SWAP1 + OpCode(depth-1)}
+		pc := uint64(9)
+
+		if _, err := opSwap(&pc, interpreter, nil, nil, stack); err != nil {
+			t.Fatalf("SWAP%d: %v", depth, err)
+		}
+		if got := stack.peek().Uint64(); got != 1 {
+			t.Fatalf("SWAP%d top = %d, want 1", depth, got)
+		}
+		if got := stack.back(depth).Uint64(); got != uint64(depth+1) {
+			t.Fatalf("SWAP%d back(%d) = %d, want %d", depth, depth, got, depth+1)
+		}
+		if pc != 9 {
+			t.Fatalf("SWAP%d changed pc to %d", depth, pc)
+		}
+	}
+}
+
+func TestBaseEnergyInlineDispatchExhaustiveParity(t *testing.T) {
+	type testCase struct {
+		name          string
+		code          []byte
+		input         []byte
+		energy        uint64
+		value         int64
+		returnData    []byte
+		multiSign     bool
+		higherMemCost bool
+		staleErr      bool
+		wantErr       error
+		wantRet       []byte
+	}
+
+	// Hash all 32 pushed values into memory sequentially and return memory[0..32]
+	var pushMem []byte
+	for sz := 1; sz <= 32; sz++ {
+		pushMem = append(pushMem, byte(PUSH0+OpCode(sz)))
+		for j := 0; j < sz; j++ {
+			pushMem = append(pushMem, byte(0x10+j))
+		}
+		if sz > 1 {
+			pushMem = append(pushMem, byte(XOR))
+		}
+	}
+	pushMem = append(pushMem, byte(PUSH1), 0, byte(MSTORE), byte(PUSH1), 32, byte(PUSH1), 0, byte(RETURN))
+
+	var dupSwap []byte
+	for i := 1; i <= 17; i++ {
+		dupSwap = append(dupSwap, byte(PUSH1), byte(i))
+	}
+	for d := 1; d <= 16; d++ {
+		dupSwap = append(dupSwap, byte(DUP1+OpCode(d-1)))
+		dupSwap = append(dupSwap, byte(SWAP1+OpCode(d-1)))
+		dupSwap = append(dupSwap, byte(ADD))
+	}
+	dupSwap = append(dupSwap, byte(PUSH1), 0, byte(MSTORE), byte(PUSH1), 32, byte(PUSH1), 0, byte(RETURN))
+
+	aluAndCmp := []byte{
+		byte(PUSH1), 100, byte(PUSH1), 37, byte(ADD),
+		byte(PUSH1), 19, byte(SUB),
+		byte(PUSH1), 7, byte(MUL),
+		byte(PUSH1), 5, byte(DIV),
+		byte(PUSH1), 0, byte(SWAP1), byte(DIV), // div by zero
+		byte(PUSH1), 42, byte(PUSH1), 13, byte(MOD),
+		byte(PUSH1), 0, byte(SWAP1), byte(MOD), // mod by zero
+		byte(PUSH1), 0xf0, byte(PUSH1), 0x3c, byte(AND),
+		byte(PUSH1), 0x05, byte(OR),
+		byte(PUSH1), 0xff, byte(XOR),
+		byte(NOT),
+		byte(ISZERO),
+		byte(ISZERO),
+		byte(PUSH1), 1, byte(EQ),
+		byte(PUSH1), 2, byte(LT),
+		byte(PUSH1), 0, byte(GT),
+		byte(PUSH1), 1, byte(NOT), byte(PUSH1), 1, byte(SLT), // 1 < -2 (false)
+		byte(PUSH1), 1, byte(NOT), byte(PUSH1), 1, byte(SGT), // 1 > -2 (true)
+		byte(ADD), byte(ADD), byte(ADD), byte(ADD),
+		byte(PUSH1), 0, byte(MSTORE),
+		byte(PUSH1), 0, byte(MLOAD), // fast-path MLOAD (already expanded!)
+		byte(PUSH1), 0, byte(MSTORE), // fast-path MSTORE (already expanded!)
+		byte(PUSH1), 32, byte(PUSH1), 0, byte(RETURN),
+	}
+
+	envAndCalldata := []byte{
+		byte(CALLDATASIZE),
+		byte(PUSH1), 0, byte(CALLDATALOAD), // full 32B
+		byte(PUSH1), 20, byte(CALLDATALOAD), // straddling end
+		byte(PUSH1), 99, byte(CALLDATALOAD), // OOB
+		byte(PUSH9), 1, 0, 0, 0, 0, 0, 0, 0, 0, byte(CALLDATALOAD), // > uint64
+		byte(CODESIZE),
+		byte(RETURNDATASIZE),
+		byte(PC),
+		byte(MSIZE),
+		byte(GAS),
+		byte(CALLVALUE),
+		byte(CALLER),
+		byte(ADDRESS),
+		byte(XOR), byte(XOR), byte(XOR), byte(XOR), byte(XOR), byte(XOR),
+		byte(XOR), byte(XOR), byte(XOR), byte(XOR), byte(XOR), byte(XOR),
+		byte(PUSH1), 0, byte(MSTORE),
+		byte(PUSH1), 32, byte(PUSH1), 0, byte(RETURN),
+	}
+
+	// JUMP + JUMPI taken + JUMPI not-taken (even with invalid dest when cond==0!)
+	jumps := []byte{
+		byte(PUSH1), 0, byte(PUSH1), 0xff, byte(JUMPI), // not taken, invalid dest 0xff ignored
+		byte(PUSH1), 1, byte(PUSH1), 11, byte(JUMPI), // taken -> pc=11
+		0xfe,
+		byte(JUMPDEST), // pc=11
+		byte(PUSH1), 16, byte(JUMP), // -> pc=16
+		0xfe,
+		byte(JUMPDEST), // pc=16
+		byte(PUSH1), 0x77, byte(PUSH1), 0, byte(MSTORE),
+		byte(PUSH1), 32, byte(PUSH1), 0, byte(RETURN),
+	}
+
+	// Overflow builder: 1024 items on stack followed by a pushing opcode.
+	makeOverflow := func(op OpCode, tail ...byte) []byte {
+		b := make([]byte, 0, 1024*2+1+len(tail))
+		for i := 0; i < 1024; i++ {
+			b = append(b, byte(PUSH1), 1)
+		}
+		b = append(b, byte(op))
+		b = append(b, tail...)
+		return b
+	}
+
+	// Pre-SelfdestructRestrict precompile return writes full payload past
+	// tvmMemoryLimit when retOff == tvmMemoryLimit and retSz == 0; subsequent
+	// MLOAD/MSTORE at tvmMemoryLimit must still fail with ErrOutOfMemory even
+	// though len(mem.store) >= tvmMemoryLimit+32.
+	precompileExpandPrefix := []byte{
+		byte(PUSH1), 0, // retSize = 0
+		byte(PUSH3), 0x30, 0x00, 0x00, // retOffset = tvmMemoryLimit (3,145,728)
+		byte(PUSH1), 0, // inSize = 0
+		byte(PUSH1), 0, // inOffset = 0
+		byte(PUSH1), 0, // value = 0
+		byte(PUSH1), 2, // SHA256 precompile (returns 32 bytes)
+		byte(PUSH3), 0x01, 0x86, 0xa0, // gas = 100,000
+		byte(CALL),
+		byte(POP),
+	}
+	precompileOversizeMLoad := append(append([]byte(nil), precompileExpandPrefix...),
+		byte(PUSH3), 0x30, 0x00, 0x00, byte(MLOAD), byte(STOP),
+	)
+	precompileOversizeMStore := append(append([]byte(nil), precompileExpandPrefix...),
+		byte(PUSH1), 0x42, byte(PUSH3), 0x30, 0x00, 0x00, byte(MSTORE), byte(STOP),
+	)
+	nonEmptyReturnDataSize := []byte{
+		byte(PUSH1), 0, // retSize = 0
+		byte(PUSH1), 0, // retOffset = 0
+		byte(PUSH1), 0, // inSize = 0
+		byte(PUSH1), 0, // inOffset = 0
+		byte(PUSH1), 0, // value = 0
+		byte(PUSH1), 2, // SHA256 precompile (returns 32 bytes)
+		byte(PUSH3), 0x01, 0x86, 0xa0, // gas = 100,000
+		byte(CALL),
+		byte(POP),
+		byte(RETURNDATASIZE),
+		byte(PUSH1), 0, byte(MSTORE),
+		byte(PUSH1), 32, byte(PUSH1), 0, byte(RETURN),
+	}
+
+	wantRet32 := make([]byte, 32)
+	wantRet32[31] = 32
+	tests := []testCase{
+		{name: "precompile-oversize-mload-oom", code: precompileOversizeMLoad, energy: 10_000_000, wantErr: ErrOutOfMemory},
+		{name: "precompile-oversize-mstore-oom", code: precompileOversizeMStore, energy: 10_000_000, wantErr: ErrOutOfMemory},
+		{name: "nested-call-nonempty-returndatasize", code: nonEmptyReturnDataSize, energy: 1_000_000, wantRet: wantRet32},
+		{name: "push1-32-all", code: pushMem, energy: 1_000_000},
+		{name: "dup1-16-swap1-16", code: dupSwap, energy: 1_000_000},
+		{name: "alu-cmp-mem-fastpath", code: aluAndCmp, energy: 1_000_000},
+		{name: "alu-cmp-mem-higher-cost", code: aluAndCmp, energy: 1_000_000, higherMemCost: true},
+		{name: "env-calldata-multisign-off", code: envAndCalldata, input: bytes.Repeat([]byte{0xab}, 36), energy: 1_000_000, value: 999, returnData: []byte{1, 2, 3, 4, 5}},
+		{name: "env-calldata-multisign-on", code: envAndCalldata, input: bytes.Repeat([]byte{0xcd}, 36), energy: 1_000_000, value: 123, returnData: []byte{9, 8}, multiSign: true},
+		{name: "jumps-valid", code: jumps, energy: 1_000_000},
+		{name: "jump-invalid-dest", code: []byte{byte(PUSH1), 1, byte(JUMP)}, energy: 1_000_000},
+		{name: "jump-negative-int32", code: []byte{byte(PUSH4), 0x80, 0, 0, 0, byte(JUMP)}, energy: 1_000_000},
+		{name: "jump-wide-gt-uint64", code: []byte{byte(PUSH9), 1, 0, 0, 0, 0, 0, 0, 0, 0, byte(JUMP)}, energy: 1_000_000},
+		{name: "jumpi-invalid-dest", code: []byte{byte(PUSH1), 1, byte(PUSH1), 2, byte(JUMPI)}, energy: 1_000_000},
+		{name: "jump-into-push-data-5b", code: []byte{byte(PUSH1), byte(JUMPDEST), byte(PUSH1), 1, byte(JUMP)}, energy: 1_000_000},
+		{name: "truncated-push1-eof", code: []byte{byte(PUSH1)}, energy: 1_000_000},
+		{name: "truncated-push2-eof", code: []byte{byte(PUSH2), 0xab}, energy: 1_000_000},
+		{name: "truncated-push4-eof", code: []byte{byte(PUSH4), 0x01, 0x02}, energy: 1_000_000},
+		{name: "truncated-push6-eof", code: []byte{byte(PUSH6), 0x01, 0x02, 0x03}, energy: 1_000_000},
+		{name: "truncated-push32-eof", code: []byte{byte(PUSH32), 0xfe, 0xed}, energy: 1_000_000},
+		{name: "underflow-pop", code: []byte{byte(POP)}, energy: 1_000_000},
+		{name: "underflow-add", code: []byte{byte(PUSH1), 1, byte(ADD)}, energy: 1_000_000},
+		{name: "underflow-dup3", code: []byte{byte(PUSH1), 1, byte(PUSH1), 2, byte(DUP3)}, energy: 1_000_000},
+		{name: "underflow-swap2", code: []byte{byte(PUSH1), 1, byte(PUSH1), 2, byte(SWAP2)}, energy: 1_000_000},
+		{name: "underflow-mload", code: []byte{byte(MLOAD)}, energy: 1_000_000},
+		{name: "underflow-mstore", code: []byte{byte(PUSH1), 0, byte(MSTORE)}, energy: 1_000_000},
+		{name: "underflow-jumpi", code: []byte{byte(PUSH1), 0, byte(JUMPI)}, energy: 1_000_000},
+		{name: "overflow-push1", code: makeOverflow(PUSH1, 1), energy: 1_000_000},
+		{name: "overflow-push2", code: makeOverflow(PUSH2, 1, 2), energy: 1_000_000},
+		{name: "overflow-push4", code: makeOverflow(PUSH4, 1, 2, 3, 4), energy: 1_000_000},
+		{name: "overflow-dup1", code: makeOverflow(DUP1), energy: 1_000_000},
+		{name: "overflow-gas", code: makeOverflow(GAS), energy: 1_000_000},
+		{name: "overflow-caller", code: makeOverflow(CALLER), energy: 1_000_000},
+		{name: "ooe-push1", code: []byte{byte(PUSH1), 1}, energy: 2},
+		{name: "ooe-jumpdest", code: []byte{byte(JUMPDEST)}, energy: 0},
+		{name: "ooe-div", code: []byte{byte(PUSH1), 1, byte(PUSH1), 2, byte(DIV)}, energy: 10},
+		{name: "ooe-jump", code: []byte{byte(PUSH1), 3, byte(JUMP), byte(JUMPDEST)}, energy: 10},
+		{name: "ooe-jumpi", code: []byte{byte(PUSH1), 1, byte(PUSH1), 5, byte(JUMPI), byte(JUMPDEST)}, energy: 15},
+		{name: "ooe-mload-fastpath-higher-cost", code: []byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(MSTORE), byte(PUSH1), 0, byte(MLOAD)}, energy: 13, higherMemCost: true},
+		{name: "ooe-mstore-fastpath-higher-cost", code: []byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(MSTORE), byte(PUSH1), 2, byte(PUSH1), 0, byte(MSTORE)}, energy: 16, higherMemCost: true},
+		{name: "oom-mload-huge-offset", code: []byte{byte(PUSH32), 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, byte(MLOAD)}, energy: 1_000_000},
+		{name: "unknown-opcode-preserves-prior-currentOp", code: []byte{byte(PUSH1), 1, byte(0xef)}, energy: 1_000_000},
+		{name: "fork-gated-after-inline", code: []byte{byte(PUSH1), 1, byte(SHL)}, energy: 1_000_000},
+		{name: "stop-clears-stale-energyErr", code: []byte{byte(PUSH1), 1, byte(STOP)}, energy: 1_000_000, staleErr: true},
+		{name: "mload-fastpath-clears-stale-energyErr", code: []byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(MSTORE), byte(PUSH1), 0, byte(MLOAD), byte(POP)}, energy: 1_000_000, staleErr: true},
+		{name: "falloff-eof-preserves-last-op", code: []byte{byte(PUSH1), 1, byte(PUSH1), 2, byte(ADD)}, energy: 1_000_000},
+	}
+
+	type runResult struct {
+		ret        []byte
+		err        error
+		energy     uint64
+		energyUsed uint64
+		currentOp  OpCode
+		energyErr  error
+	}
+	exec := func(tc testCase, traced bool) runResult {
+		cfg := TVMConfig{
+			MultiSign:                       tc.multiSign,
+			HigherLimitForMaxCpuTimeOfOneTx: tc.higherMemCost,
+		}
+		if traced {
+			cfg.Tracer = &recorderTracer{}
+		}
+		tvm := newTestEVMWithConfig(t, cfg)
+		contract := NewContract(tcommon.Address{0x41, 1, 2, 3}, tcommon.Address{0x41, 4, 5, 6}, tc.value, tc.energy)
+		contract.SetCode(contract.Address, tc.code)
+		contract.SetInput(tc.input)
+		if tc.staleErr {
+			tvm.interpreter.energyErr = newOutOfEnergyError(SHA3, contract, 99, 0, false)
+		}
+		// Run resets returnData at entry; set it via a wrapper test only when needed,
+		// or test RETURNDATASIZE=0 at entry (EIP-211).
+		ret, err := tvm.interpreter.Run(contract)
+		return runResult{
+			ret:        ret,
+			err:        err,
+			energy:     contract.Energy,
+			energyUsed: contract.EnergyUsed,
+			currentOp:  tvm.interpreter.currentOp,
+			energyErr:  tvm.interpreter.energyErr,
+		}
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fast := exec(tc, false)
+			ref := exec(tc, true)
+			if !bytes.Equal(fast.ret, ref.ret) {
+				t.Fatalf("ret = %x, ref = %x", fast.ret, ref.ret)
+			}
+			if reflect.TypeOf(fast.err) != reflect.TypeOf(ref.err) || errorText(fast.err) != errorText(ref.err) {
+				t.Fatalf("err = %T(%v), ref = %T(%v)", fast.err, fast.err, ref.err, ref.err)
+			}
+			if fast.energy != ref.energy || fast.energyUsed != ref.energyUsed {
+				t.Fatalf("energy = (%d, used %d), ref = (%d, used %d)", fast.energy, fast.energyUsed, ref.energy, ref.energyUsed)
+			}
+			if fast.currentOp != ref.currentOp {
+				t.Fatalf("currentOp = %s, ref = %s", fast.currentOp, ref.currentOp)
+			}
+			if errorText(fast.energyErr) != errorText(ref.energyErr) {
+				t.Fatalf("energyErr = %v, ref = %v", fast.energyErr, ref.energyErr)
+			}
+			if tc.wantErr != nil && !errors.Is(fast.err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", fast.err, tc.wantErr)
+			}
+			if tc.wantRet != nil && !bytes.Equal(fast.ret, tc.wantRet) {
+				t.Fatalf("ret = %x, want %x", fast.ret, tc.wantRet)
+			}
+		})
+	}
+}
+
+func BenchmarkRunBaseEnergyHotOpcodes(b *testing.B) {
+	// Tight loop of 100 iterations exercising PUSH, DUP, SWAP, MLOAD, MSTORE, ADD, SUB, LT, JUMPI, JUMPDEST.
+	// Stack holds counter i; memory[0] accumulates sum.
+	code := []byte{
+		byte(PUSH1), 0, byte(PUSH1), 0, byte(MSTORE), // mem[0] = 0
+		byte(PUSH1), 100, // i = 100
+		byte(JUMPDEST), // pc=7
+		byte(DUP1), byte(PUSH1), 0, byte(MLOAD), byte(ADD), byte(PUSH1), 0, byte(MSTORE),
+		byte(PUSH1), 1, byte(SWAP1), byte(SUB),
+		byte(DUP1), byte(PUSH1), 0, byte(SWAP1), byte(GT),
+		byte(PUSH1), 7, byte(JUMPI),
+		byte(POP),
+		byte(PUSH1), 32, byte(PUSH1), 0, byte(RETURN),
+	}
+	tvm := newTestEVM(b)
+	contract := NewContract(tcommon.Address{0x41, 1}, tcommon.Address{0x41, 2}, 0, 10_000_000)
+	contract.SetCode(contract.Address, code)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		contract.Energy = 10_000_000
+		contract.EnergyUsed = 0
+		ret, err := tvm.interpreter.Run(contract)
+		if err != nil || len(ret) != 32 {
+			b.Fatalf("run failed: len=%d err=%v", len(ret), err)
+		}
+	}
+}
+
 func BenchmarkInterpreterRepeatedMissingSload(b *testing.B) {
 	const loads = 1000
 	diskdb := ethrawdb.NewMemoryDatabase()

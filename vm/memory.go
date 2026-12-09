@@ -92,8 +92,7 @@ func (m *Memory) set32(offset uint64, val *uint256.Int) {
 	if offset+32 > uint64(len(m.store)) {
 		m.resize(offset + 32)
 	}
-	b32 := val.Bytes32()
-	copy(m.store[offset:offset+32], b32[:])
+	val.PutUint256(m.store[offset : offset+32])
 }
 
 // getCopy returns a copy of the memory range [offset, offset+size).

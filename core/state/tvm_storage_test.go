@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"testing"
 
+	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/blockbuffer"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
 
@@ -260,5 +262,359 @@ func BenchmarkWriteLegacyTVMStorageRow(b *testing.B) {
 			reopened.resetJournal()
 			reopened.kvEntryArena.reset()
 		}
+	}
+}
+
+func TestLegacyStorageRowCacheDifferentialParity(t *testing.T) {
+	s := newTestStateDB(t)
+	addr := testAddr(0x61)
+	slotA := tcommon.Hash{31: 1}
+	slotB := tcommon.Hash{31: 2}
+	slotC := tcommon.Hash{31: 3}
+	slotAbsent := tcommon.Hash{31: 4}
+	slotShort := tcommon.Hash{31: 5}
+	slotZero := tcommon.Hash{31: 6}
+
+	keyA := s.LegacyTVMStorageRowKey(addr, slotA)
+	keyB := s.LegacyTVMStorageRowKey(addr, slotB)
+	keyC := s.LegacyTVMStorageRowKey(addr, slotC)
+	keyAbsent := s.LegacyTVMStorageRowKey(addr, slotAbsent)
+	keyShort := s.LegacyTVMStorageRowKey(addr, slotShort)
+	keyZero := s.LegacyTVMStorageRowKey(addr, slotZero)
+
+	valA1 := tcommon.Hash{31: 0x11}
+	valA2 := tcommon.Hash{31: 0x22}
+	valB1 := tcommon.Hash{31: 0x33}
+	valC1 := tcommon.Hash{0: 0xaa, 31: 0x44}
+	shortRaw := []byte{0x05, 0x06, 0x07}
+	zeroRaw := make([]byte, tcommon.HashLength)
+
+	assertRowMatchesOracle := func(step string, cached *StateDB, root tcommon.Hash, slot, key tcommon.Hash) {
+		t.Helper()
+		oracle, err := New(root, cached.db)
+		if err != nil {
+			t.Fatalf("%s: open oracle: %v", step, err)
+		}
+		v1, b1, hb1, b32_1, ex1, err1 := cached.ReadLegacyTVMStorageRow(addr, slot, key)
+		v2, b2, hb2, b32_2, ex2, err2 := oracle.ReadLegacyTVMStorageRow(addr, slot, key)
+		if (err1 != nil) != (err2 != nil) || v1 != v2 || !bytes.Equal(b1, b2) || hb1 != hb2 || b32_1 != b32_2 || ex1 != ex2 {
+			t.Fatalf("%s: cached=(%x,%x,hb=%v,b32=%v,ex=%v,err=%v) != oracle=(%x,%x,hb=%v,b32=%v,ex=%v,err=%v)",
+				step, v1, b1, hb1, b32_1, ex1, err1, v2, b2, hb2, b32_2, ex2, err2)
+		}
+	}
+
+	// Block 1: seed 32-byte, short, and present-zero rows.
+	if err := s.SetAccountKV(addr, kvdomains.ContractStorage, keyA[:], valA1[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetAccountKV(addr, kvdomains.ContractStorage, keyShort[:], shortRaw); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetAccountKV(addr, kvdomains.ContractStorage, keyZero[:], zeroRaw); err != nil {
+		t.Fatal(err)
+	}
+	root, err := s.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Warm clean cache (hits + absent miss + short + present-zero) and compare vs fresh oracle.
+	for _, pair := range [][2]tcommon.Hash{
+		{slotA, keyA}, {slotB, keyB}, {slotAbsent, keyAbsent}, {slotShort, keyShort}, {slotZero, keyZero},
+	} {
+		assertRowMatchesOracle("block1-warm-1", s, root, pair[0], pair[1])
+		assertRowMatchesOracle("block1-warm-2", s, root, pair[0], pair[1])
+	}
+
+	// Block 2: write + delete + revert must NOT pollute clean pre-block cache.
+	snap := s.Snapshot()
+	if err := s.WriteLegacyTVMStorageRow(addr, keyA, valA2, valA1[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteLegacyTVMStorageRow(addr, keyB, valB1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteLegacyTVMStorageRow(addr, keyShort, tcommon.Hash{}, shortRaw); err != nil {
+		t.Fatal(err)
+	}
+	if v, _, _, _, ex, err := s.ReadLegacyTVMStorageRow(addr, slotA, keyA); err != nil || !ex || v != valA2 {
+		t.Fatalf("dirty read keyA = (%x, ex=%v, err=%v)", v, ex, err)
+	}
+	if _, _, _, _, ex, err := s.ReadLegacyTVMStorageRow(addr, slotShort, keyShort); err != nil || ex {
+		t.Fatalf("dirty deleted read keyShort = (ex=%v, err=%v)", ex, err)
+	}
+	s.RevertToSnapshot(snap)
+	for _, pair := range [][2]tcommon.Hash{
+		{slotA, keyA}, {slotB, keyB}, {slotShort, keyShort}, {slotZero, keyZero},
+	} {
+		assertRowMatchesOracle("after-revert", s, root, pair[0], pair[1])
+	}
+
+	// Commit Block 2: overwrite keyA, insert keyB (from cached absent), delete keyShort, delete absent keyAbsent (no-op), SetState slotC.
+	if err := s.WriteLegacyTVMStorageRow(addr, keyA, valA2, valA1[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteLegacyTVMStorageRow(addr, keyB, valB1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteLegacyTVMStorageRow(addr, keyShort, tcommon.Hash{}, shortRaw); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteLegacyTVMStorageRow(addr, keyAbsent, tcommon.Hash{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	s.SetState(addr, slotC, valC1)
+	root, err = s.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Non-vacuity guard: standalone Commit must retain updated legacyStorageRows
+	// so the cross-commit assertions below genuinely exercise cached entries.
+	if obj := s.stateObjects[addr]; obj == nil || len(obj.legacyStorageRows) < 5 {
+		t.Fatalf("expected surviving updated legacyStorageRows after standalone Commit, got obj=%v len=%d", obj != nil, len(obj.legacyStorageRows))
+	}
+	if cachedA, ok := s.stateObjects[addr].legacyStorageRows[keyA]; !ok || !cachedA.exists || cachedA.value != valA2 {
+		t.Fatalf("expected cached keyA=%x after commit, got ok=%v row=%+v", valA2, ok, cachedA)
+	}
+	if cachedShort, ok := s.stateObjects[addr].legacyStorageRows[keyShort]; !ok || cachedShort.exists {
+		t.Fatalf("expected cached deleted keyShort after commit, got ok=%v row=%+v", ok, cachedShort)
+	}
+	for _, pair := range [][2]tcommon.Hash{
+		{slotA, keyA}, {slotB, keyB}, {slotC, keyC}, {slotAbsent, keyAbsent}, {slotShort, keyShort}, {slotZero, keyZero},
+	} {
+		assertRowMatchesOracle("block2-committed", s, root, pair[0], pair[1])
+	}
+
+	// Copy isolation: mutations on copy must not disturb parent clean cache.
+	cp, err := s.Copy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cp.WriteLegacyTVMStorageRow(addr, keyA, tcommon.Hash{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertRowMatchesOracle("after-copy-mutate", s, root, slotA, keyA)
+
+	// ResetAccountKV + revert must restore prior generation cleanly.
+	snapReset := s.Snapshot()
+	if err := s.ResetAccountKV(addr); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, ex, err := s.ReadLegacyTVMStorageRow(addr, slotA, keyA); err != nil || ex {
+		t.Fatalf("after ResetAccountKV read keyA = (ex=%v, err=%v), want absent", ex, err)
+	}
+	s.RevertToSnapshot(snapReset)
+	assertRowMatchesOracle("after-reset-revert", s, root, slotA, keyA)
+
+	// ResetAccountKV + commit must never serve old-generation cached rows.
+	if err := s.ResetAccountKV(addr); err != nil {
+		t.Fatal(err)
+	}
+	root, err = s.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj := s.stateObjects[addr]; obj != nil && len(obj.legacyStorageRows) != 0 {
+		t.Fatalf("ResetAccountKV commit must clear legacyStorageRows, got len=%d", len(obj.legacyStorageRows))
+	}
+	for _, pair := range [][2]tcommon.Hash{
+		{slotA, keyA}, {slotB, keyB}, {slotC, keyC}, {slotZero, keyZero},
+	} {
+		assertRowMatchesOracle("after-reset-commit", s, root, pair[0], pair[1])
+	}
+
+	// SelfDestruct + commit + recreate must never leak old storage.
+	if err := s.WriteLegacyTVMStorageRow(addr, keyA, valA1, nil); err != nil {
+		t.Fatal(err)
+	}
+	root, err = s.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRowMatchesOracle("before-selfdestruct", s, root, slotA, keyA)
+	if obj := s.stateObjects[addr]; obj == nil || len(obj.legacyStorageRows) == 0 {
+		t.Fatal("expected populated legacyStorageRows before SelfDestruct")
+	}
+	s.SelfDestruct(addr)
+	s.FinalizeTransaction()
+	root, err = s.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj := s.stateObjects[addr]; obj != nil && len(obj.legacyStorageRows) != 0 {
+		t.Fatalf("SelfDestruct commit must clear legacyStorageRows, got len=%d", len(obj.legacyStorageRows))
+	}
+	s.CreateAccount(addr, 2)
+	root, err = s.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRowMatchesOracle("after-selfdestruct-recreate", s, root, slotA, keyA)
+
+	// Oversized legacyStorageRows cache (> maxStateObjectCachedStorageSlots) is bounded at commit rotation.
+	obj := s.getStateObject(addr)
+	for i := 0; i <= maxStateObjectCachedStorageSlots; i++ {
+		var k tcommon.Hash
+		k[30] = byte(i >> 8)
+		k[31] = byte(i)
+		obj.cacheLegacyStorageRow(k, legacyPhysicalRow{value: k, exists: true, before32: true})
+	}
+	if _, err := s.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if obj := s.stateObjects[addr]; obj != nil && len(obj.legacyStorageRows) != 0 {
+		t.Fatalf("oversized legacyStorageRows not released: len=%d", len(obj.legacyStorageRows))
+	}
+}
+
+func TestLegacyStorageRowCacheBlockBufferCommitScopeParity(t *testing.T) {
+	base := ethrawdb.NewMemoryDatabase()
+	buf := blockbuffer.New(base)
+	db := NewDatabase(base)
+	s, err := New(tcommon.Hash{}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetAccountKVIndexStore(buf)
+	scope := s.NewCommitScope()
+	defer scope.Discard()
+
+	addr := testAddr(0x73)
+	slot1 := tcommon.Hash{31: 1}
+	slot2 := tcommon.Hash{31: 2}
+	key1 := s.LegacyTVMStorageRowKey(addr, slot1)
+	key2 := s.LegacyTVMStorageRowKey(addr, slot2)
+	val1 := tcommon.Hash{31: 0xaa}
+	val2 := tcommon.Hash{31: 0xbb}
+	val3 := tcommon.Hash{31: 0xcc}
+
+	// Block 1 inside long-lived CommitScope.
+	buf.BeginBlock(tcommon.Hash{31: 1}, 1)
+	if err := s.SetAccountKV(addr, kvdomains.ContractStorage, key1[:], val1[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.CommitWithStatsOptionsInScope(scope, CommitOptions{BlockNumber: 1}); err != nil {
+		t.Fatal(err)
+	}
+	buf.CommitBlock()
+
+	// Warm clean cache inside CommitScope and verify survival across Block 2 commit.
+	v, _, hb, b32, ex, err := s.ReadLegacyTVMStorageRow(addr, slot1, key1)
+	if err != nil || !ex || !hb || !b32 || v != val1 {
+		t.Fatalf("block1 read key1 = (%x, hb=%v, b32=%v, ex=%v, err=%v)", v, hb, b32, ex, err)
+	}
+	if _, _, _, _, ex2, err := s.ReadLegacyTVMStorageRow(addr, slot2, key2); err != nil || ex2 {
+		t.Fatalf("block1 read key2 = (ex=%v, err=%v)", ex2, err)
+	}
+
+	buf.BeginBlock(tcommon.Hash{31: 2}, 2)
+	if err := s.WriteLegacyTVMStorageRow(addr, key1, val2, val1[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteLegacyTVMStorageRow(addr, key2, val3, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.CommitWithStatsOptionsInScope(scope, CommitOptions{BlockNumber: 2}); err != nil {
+		t.Fatal(err)
+	}
+	buf.CommitBlock()
+
+	obj := s.stateObjects[addr]
+	if obj == nil || len(obj.legacyStorageRows) != 2 {
+		t.Fatalf("expected 2 cached legacyStorageRows in CommitScope after block 2, got %d", len(obj.legacyStorageRows))
+	}
+	if obj.legacyStorageRows[key1].value != val2 || obj.legacyStorageRows[key2].value != val3 {
+		t.Fatalf("unexpected cached values after block 2: key1=%x key2=%x", obj.legacyStorageRows[key1].value, obj.legacyStorageRows[key2].value)
+	}
+
+	// Discard must wipe legacyStorageRows to prevent stale reads after aborting a scope.
+	scope.Discard()
+	if len(obj.legacyStorageRows) != 0 {
+		t.Fatalf("CommitScope.Discard must clear legacyStorageRows, got len=%d", len(obj.legacyStorageRows))
+	}
+}
+
+func TestWriteLegacyTVMStorageRowOCCReadSetAndOverrideParity(t *testing.T) {
+	s := newTestStateDB(t)
+	addr := testAddr(0x88)
+	slotA := tcommon.Hash{31: 1}
+	slotB := tcommon.Hash{31: 2}
+	keyA := s.LegacyTVMStorageRowKey(addr, slotA)
+	keyB := s.LegacyTVMStorageRowKey(addr, slotB)
+	valA := tcommon.Hash{31: 0x11}
+	valB := tcommon.Hash{31: 0x22}
+
+	s.CreateAccount(addr, 2)
+	if err := s.SetAccountKV(addr, kvdomains.ContractStorage, keyA[:], valA[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Warm absent cache for keyB and present cache for keyA.
+	if _, _, _, _, ex, err := s.ReadLegacyTVMStorageRow(addr, slotB, keyB); err != nil || ex {
+		t.Fatalf("warm absent keyB = (ex=%v, err=%v)", ex, err)
+	}
+	if v, _, _, _, ex, err := s.ReadLegacyTVMStorageRow(addr, slotA, keyA); err != nil || !ex || v != valA {
+		t.Fatalf("warm present keyA = (%x, ex=%v, err=%v)", v, ex, err)
+	}
+
+	assertNoCoarseAccountRead := func(name string, fn func() error) {
+		t.Helper()
+		snap := s.Snapshot()
+		var rec TransactionAccessRecorder
+		rec.Reset(8)
+		s.SetTransactionAccessRecorder(&rec)
+		err := fn()
+		s.SetTransactionAccessRecorder(nil)
+		s.RevertToSnapshot(snap)
+		if err != nil {
+			t.Fatalf("%s: unexpected err: %v", name, err)
+		}
+		reads := rec.CaptureReadSet()
+		sawExistence := false
+		for _, r := range reads.Reads {
+			if r.Key.Kind == TransactionAccessAccount && r.Key.Address == addr {
+				t.Fatalf("%s: recorded coarse TransactionAccessAccount barrier instead of narrow existence dependency", name)
+			}
+			if r.Key.Kind == TransactionAccessAccountField && r.Key.Address == addr && r.Key.AccountField == TransactionAccountFieldExistence {
+				sawExistence = true
+			}
+		}
+		if !sawExistence {
+			t.Fatalf("%s: missing narrow TransactionAccountFieldExistence read dependency", name)
+		}
+	}
+
+	assertNoCoarseAccountRead("write-absent-before-nil", func() error {
+		return s.WriteLegacyTVMStorageRow(addr, keyB, valB, nil)
+	})
+	assertNoCoarseAccountRead("write-present-with-before", func() error {
+		return s.WriteLegacyTVMStorageRow(addr, keyA, valB, valA[:])
+	})
+	assertNoCoarseAccountRead("delete-present-before-nil", func() error {
+		return s.WriteLegacyTVMStorageRow(addr, keyA, tcommon.Hash{}, nil)
+	})
+	assertNoCoarseAccountRead("delete-absent-before-nil", func() error {
+		return s.WriteLegacyTVMStorageRow(addr, keyB, tcommon.Hash{}, nil)
+	})
+
+	// ReplaceContractStorageForOverride clears durable keyA logically to 0;
+	// writing back the original durable value valA via WriteLegacyTVMStorageRow
+	// with before == nil must NOT be dropped as a no-op.
+	cp, err := s.Copy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp.ReplaceContractStorageForOverride(addr, map[tcommon.Hash]tcommon.Hash{}, false)
+	if _, _, _, _, ex, err := cp.ReadLegacyTVMStorageRow(addr, slotA, keyA); err != nil || ex {
+		t.Fatalf("after override read keyA = (ex=%v, err=%v), want absent", ex, err)
+	}
+	if err := cp.WriteLegacyTVMStorageRow(addr, keyA, valA, nil); err != nil {
+		t.Fatal(err)
+	}
+	if v, _, _, _, ex, err := cp.ReadLegacyTVMStorageRow(addr, slotA, keyA); err != nil || !ex || v != valA {
+		t.Fatalf("after override writeback read keyA = (%x, ex=%v, err=%v), want %x", v, ex, err, valA)
 	}
 }

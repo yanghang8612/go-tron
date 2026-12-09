@@ -87,3 +87,240 @@ func TestLegacyStorageChildCacheAndOuterSnapshot(t *testing.T) {
 		t.Fatalf("state snapshot did not restore physical row: %x", got)
 	}
 }
+
+func TestLegacyStorageNestedFramesRevertAndShareParity(t *testing.T) {
+	t.Run("deep_revert_and_alias_claim_rollback", func(t *testing.T) {
+		tvm := newTestEVMWithConfig(t, TVMConfig{StorageAliasCheck: true})
+		addr := tcommon.Address{0: 0x41, 20: 9}
+		s1, s2, s3 := tcommon.Hash{31: 1}, tcommon.Hash{31: 2}, tcommon.Hash{31: 3}
+		v1, v2, v3 := tcommon.Hash{31: 11}, tcommon.Hash{31: 22}, tcommon.Hash{31: 33}
+		s := tvm.StateDB
+		s.GetOrCreateAccount(addr)
+
+		var rootErr error
+		finishRoot := tvm.enterLegacyStorageFrame(s.Snapshot(), &rootErr)
+		tvm.writeLegacyStorage(addr, s1, v1)
+
+		// Depth 2 enters, spawns Depth 3 which writes s2 + succeeds, then Depth 2 reverts.
+		d2Err := errors.New("depth 2 reverted")
+		finishD2 := tvm.enterLegacyStorageFrame(s.Snapshot(), &d2Err)
+		var d3Err error
+		finishD3 := tvm.enterLegacyStorageFrame(s.Snapshot(), &d3Err)
+		tvm.writeLegacyStorage(addr, s2, v2)
+		// Also create a brand-new contract cache only in Depth 3.
+		addrNew := tcommon.Address{0: 0x41, 20: 10}
+		s.GetOrCreateAccount(addrNew)
+		tvm.writeLegacyStorage(addrNew, s3, v3)
+		finishD3()
+		// Before Depth 2 reverts, Depth 3's writes are visible.
+		if got, ok := tvm.lookupLegacyStorage(addr, s2); !ok || got != v2 {
+			t.Fatalf("expected s2 visible before depth 2 revert: %x ok=%v", got, ok)
+		}
+		if got, ok := tvm.lookupLegacyStorage(addrNew, s3); !ok || got != v3 {
+			t.Fatalf("expected addrNew visible before depth 2 revert: %x ok=%v", got, ok)
+		}
+		finishD2()
+
+		// After Depth 2 reverts, BOTH Depth 3's s2 and addrNew must be completely undone.
+		if _, ok := tvm.lookupLegacyStorage(addr, s2); ok {
+			t.Fatal("s2 leaked past reverted depth 2")
+		}
+		if _, ok := tvm.lookupLegacyStorage(addrNew, s3); ok {
+			t.Fatal("addrNew leaked past reverted depth 2")
+		}
+		if got, ok := tvm.lookupLegacyStorage(addr, s1); !ok || got != v1 {
+			t.Fatalf("root s1 corrupted: %x ok=%v", got, ok)
+		}
+		// Depth 2B reverts a read claim on a missing slot; subsequent read must still succeed.
+		d2bErr := errors.New("depth 2b reverted")
+		finishD2b := tvm.enterLegacyStorageFrame(s.Snapshot(), &d2bErr)
+		if _, exists, err := tvm.readLegacyStorage(addr, s2); err != nil || exists {
+			t.Fatalf("unexpected d2b read: exists=%v err=%v", exists, err)
+		}
+		finishD2b()
+		if len(tvm.legacyStorage.caches[addr].owners) != 0 {
+			t.Fatalf("reverted claim leaked into parent owners: %v", tvm.legacyStorage.caches[addr].owners)
+		}
+
+		finishRoot()
+		if rootErr != nil {
+			t.Fatalf("root commit err: %v", rootErr)
+		}
+		if got := s.GetState(addr, s1); got != v1 {
+			t.Fatalf("final s1 = %x, want %x", got, v1)
+		}
+		if got := s.GetState(addr, s2); got != (tcommon.Hash{}) {
+			t.Fatalf("final s2 = %x, want zero", got)
+		}
+		if got := s.GetState(addrNew, s3); got != (tcommon.Hash{}) {
+			t.Fatalf("final addrNew s3 = %x, want zero", got)
+		}
+	})
+
+	t.Run("share_legacy_storage_semantics", func(t *testing.T) {
+		tvm := newTestEVMWithConfig(t, TVMConfig{ShareLegacyStorage: true})
+		addr := tcommon.Address{0: 0x41, 20: 11}
+		addrChildOnly := tcommon.Address{0: 0x41, 20: 12}
+		slot := tcommon.Hash{31: 1}
+		v1, v2 := tcommon.Hash{31: 5}, tcommon.Hash{31: 6}
+		s := tvm.StateDB
+		s.GetOrCreateAccount(addr)
+		s.GetOrCreateAccount(addrChildOnly)
+
+		var rootErr error
+		finishRoot := tvm.enterLegacyStorageFrame(s.Snapshot(), &rootErr)
+		tvm.writeLegacyStorage(addr, slot, v1)
+
+		childErr := errors.New("child reverted")
+		finishChild := tvm.enterLegacyStorageFrame(s.Snapshot(), &childErr)
+		// Mutating inherited cache survives child revert under ShareLegacyStorage.
+		tvm.writeLegacyStorage(addr, slot, v2)
+		// Creating a new cache inside the reverted child is still discarded.
+		tvm.writeLegacyStorage(addrChildOnly, slot, v2)
+		finishChild()
+
+		if got, ok := tvm.lookupLegacyStorage(addr, slot); !ok || got != v2 {
+			t.Fatalf("shared cache write did not survive child revert: %x ok=%v", got, ok)
+		}
+		if _, ok := tvm.lookupLegacyStorage(addrChildOnly, slot); ok {
+			t.Fatal("child-only cache leaked on revert under ShareLegacyStorage")
+		}
+		finishRoot()
+		if rootErr != nil {
+			t.Fatalf("root err: %v", rootErr)
+		}
+		if got := s.GetState(addr, slot); got != v2 {
+			t.Fatalf("final shared slot = %x, want %x", got, v2)
+		}
+		if got := s.GetState(addrChildOnly, slot); got != (tcommon.Hash{}) {
+			t.Fatalf("final child-only slot = %x, want zero", got)
+		}
+	})
+}
+
+func TestLegacyStorageCollisionOrderMatchesReferenceAcrossNestedCopies(t *testing.T) {
+	// Simulate 20 slots (forcing Java HashMap resizes) across nested child frames
+	// with skipped intermediate depths and physical row collisions, verifying our
+	// lazy orderOps replay produces the EXACT same publication order as eager
+	// copyForChild() + javaHashMap.
+	refHM := newLegacyJavaHashMap()
+	copyRef := func(hm *javaHashMap[tcommon.Hash]) *javaHashMap[tcommon.Hash] {
+		next := newLegacyJavaHashMap()
+		for _, k := range hm.iterationOrder() {
+			next.put(k)
+		}
+		return next
+	}
+
+	tvm := newTestEVM(t)
+	addr := tcommon.Address{0: 0x41, 20: 15}
+	tvm.StateDB.GetOrCreateAccount(addr)
+	sharedPhys := tcommon.Hash{0: 0x77}
+
+	var rootErr error
+	finishRoot := tvm.enterLegacyStorageFrame(tvm.StateDB.Snapshot(), &rootErr)
+	rootCache, _ := tvm.legacyStorageCache(addr)
+	for i := 1; i <= 14; i++ {
+		slot := tcommon.Hash{31: byte(i)}
+		dirty := i == 3 || i == 11
+		row := legacyStorageRow{key: sharedPhys, value: tcommon.Hash{30: byte(i)}, dirty: dirty}
+		rootCache.put(slot, row)
+		refHM.put(slot)
+	}
+
+	// Depth 2 skips addr; Depth 3 touches addr (2 copyForChild transitions).
+	var d2Err error
+	finishD2 := tvm.enterLegacyStorageFrame(tvm.StateDB.Snapshot(), &d2Err)
+	var d3Err error
+	finishD3 := tvm.enterLegacyStorageFrame(tvm.StateDB.Snapshot(), &d3Err)
+	d3Cache, rec := tvm.legacyStorageCache(addr)
+	if !rec {
+		t.Fatal("expected depth 3 to record mutations")
+	}
+	refHM = copyRef(copyRef(refHM))
+	for i := 15; i <= 20; i++ {
+		slot := tcommon.Hash{31: byte(i)}
+		row := legacyStorageRow{key: sharedPhys, value: tcommon.Hash{30: byte(i)}, dirty: i == 17}
+		tvm.legacyStorage.journal = append(tvm.legacyStorage.journal, legacyJournalEntry{
+			kind:         legacyJournalPut,
+			cache:        d3Cache,
+			slot:         slot,
+			prevOrderLen: len(d3Cache.orderOps),
+			prevDirtyLen: len(d3Cache.dirtySlots),
+		})
+		d3Cache.put(slot, row)
+		refHM.put(slot)
+	}
+	finishD3()
+
+	// Depth 3B touches addr, adds a colliding slot, then REVERTS (must not alter orderOps!).
+	d3bErr := errors.New("revert")
+	finishD3b := tvm.enterLegacyStorageFrame(tvm.StateDB.Snapshot(), &d3bErr)
+	d3bCache, _ := tvm.legacyStorageCache(addr)
+	revSlot := tcommon.Hash{31: 99}
+	tvm.legacyStorage.journal = append(tvm.legacyStorage.journal, legacyJournalEntry{
+		kind:         legacyJournalPut,
+		cache:        d3bCache,
+		slot:         revSlot,
+		prevOrderLen: len(d3bCache.orderOps),
+		prevDirtyLen: len(d3bCache.dirtySlots),
+	})
+	d3bCache.put(revSlot, legacyStorageRow{key: sharedPhys, value: tcommon.Hash{30: 99}, dirty: true})
+	finishD3b()
+
+	finishD2()
+
+	var gotOrder []tcommon.Hash
+	if err := rootCache.commit(func(row legacyStorageRow) error {
+		gotOrder = append(gotOrder, row.value)
+		return nil
+	}); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	var wantOrder []tcommon.Hash
+	for _, slot := range refHM.iterationOrder() {
+		if row := rootCache.rows[slot]; row.dirty {
+			wantOrder = append(wantOrder, row.value)
+		}
+	}
+	if len(gotOrder) != len(wantOrder) {
+		t.Fatalf("len(gotOrder)=%d != len(wantOrder)=%d", len(gotOrder), len(wantOrder))
+	}
+	for i := range wantOrder {
+		if gotOrder[i] != wantOrder[i] {
+			t.Fatalf("order[%d] = %x, want %x", i, gotOrder[i], wantOrder[i])
+		}
+	}
+	finishRoot()
+}
+
+func BenchmarkLegacyStorageNestedCalls(b *testing.B) {
+	tvm := newTestEVM(b)
+	defer ReleaseTVM(tvm)
+	addr := tcommon.Address{0: 0x41, 20: 7}
+	tvm.StateDB.GetOrCreateAccount(addr)
+	slots := make([]tcommon.Hash, 16)
+	for i := range slots {
+		slots[i] = tcommon.Hash{31: byte(i + 1)}
+		phys := tvm.StateDB.LegacyTVMStorageRowKey(addr, slots[i])
+		_ = tvm.StateDB.WriteLegacyTVMStorageRow(addr, phys, tcommon.Hash{30: byte(i + 1)}, nil)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var rootErr error
+		finishRoot := tvm.enterLegacyStorageFrame(tvm.StateDB.Snapshot(), &rootErr)
+		for _, sl := range slots {
+			_, _, _ = tvm.readLegacyStorage(addr, sl)
+		}
+		for c := 0; c < 4; c++ {
+			var childErr error
+			finishChild := tvm.enterLegacyStorageFrame(tvm.StateDB.Snapshot(), &childErr)
+			_, _, _ = tvm.readLegacyStorage(addr, slots[c])
+			tvm.writeLegacyStorage(addr, slots[c], tcommon.Hash{29: byte(i + c)})
+			finishChild()
+		}
+		finishRoot()
+	}
+}

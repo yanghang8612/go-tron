@@ -26,12 +26,23 @@ type keccakState interface {
 
 type vmKeccak struct {
 	keccakState
-	digest     [tcommon.HashLength]byte
-	valueNonce [16]byte
+	digest      [tcommon.HashLength]byte
+	valueNonce  [16]byte
+	transferBuf [tcommon.AddressLength]byte
 }
 
-func internalTransactionHash(parent, transferTo []byte, includeReceiver bool, data []byte, value int64, nonce uint64) (out tcommon.Hash) {
-	h := vmKeccakPool.Get().(*vmKeccak)
+func newVMKeccak() *vmKeccak {
+	return &vmKeccak{keccakState: gethkeccak.NewLegacyKeccak256().(keccakState)}
+}
+
+func (h *vmKeccak) sum(data []byte) (out tcommon.Hash) {
+	h.Reset()
+	_, _ = h.Write(data)
+	_, _ = h.Read(h.digest[:])
+	return h.digest
+}
+
+func (h *vmKeccak) internalTransactionHash(parent, transferTo []byte, includeReceiver bool, data []byte, value int64, nonce uint64) (out tcommon.Hash) {
 	h.Reset()
 	_, _ = h.Write(parent)
 	if includeReceiver {
@@ -42,7 +53,12 @@ func internalTransactionHash(parent, transferTo []byte, includeReceiver bool, da
 	binary.BigEndian.PutUint64(h.valueNonce[8:], nonce)
 	_, _ = h.Write(h.valueNonce[:])
 	_, _ = h.Read(h.digest[:])
-	copy(out[:], h.digest[:])
+	return h.digest
+}
+
+func internalTransactionHash(parent, transferTo []byte, includeReceiver bool, data []byte, value int64, nonce uint64) (out tcommon.Hash) {
+	h := vmKeccakPool.Get().(*vmKeccak)
+	out = h.internalTransactionHash(parent, transferTo, includeReceiver, data, value, nonce)
 	vmKeccakPool.Put(h)
 	return out
 }

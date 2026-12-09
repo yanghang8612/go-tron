@@ -231,7 +231,7 @@ func newJumpTable() JumpTable {
 	for i := 1; i <= 16; i++ {
 		n := i
 		tbl[SWAP1+OpCode(i-1)] = operation{
-			execute:    makeSwap(n),
+			execute:    opSwap,
 			energyCost: EnergyVeryLow,
 			minStack:   n + 1,
 			maxStack:   1024,

@@ -266,9 +266,10 @@ type BlockChain struct {
 	// after replacement, eliminating their per-block map allocations without
 	// racing PBFT hooks or range-boundary readers. Snapshots installed by other
 	// paths are never recycled because their ownership may remain external.
-	dynPropsCacheMu   sync.RWMutex
-	pendingTxIndex    pendingTxIndex
-	permUpdatedOwners permUpdatedOwnerSet
+	dynPropsCacheMu              sync.RWMutex
+	pendingTxIndex               pendingTxIndex
+	nonDeferredTxLookupMaxBlock  atomic.Uint64
+	permUpdatedOwners            permUpdatedOwnerSet
 	dynPropsCache         *state.DynamicProperties
 	dynPropsCacheReusable bool
 	dynPropsCopyPool      []*state.DynamicProperties
@@ -1316,7 +1317,7 @@ func (bc *BlockChain) insertBlocksLockedModeWithOptionsPrewarmed(blocks []*types
 	// a full ECDSA recovery pass solely to discard it.
 	var sigPrewarm *SignaturePrewarmRun
 	if bc.engine != nil {
-		sigPrewarm = bc.signaturePrewarmForBlocks(blocks, prewarm)
+		sigPrewarm = bc.signaturePrewarmForBlocksWithDupPrecheck(blocks, prewarm, deferTransactionLookup)
 	} else {
 		prewarm.Wait()
 	}
@@ -1324,6 +1325,7 @@ func (bc *BlockChain) insertBlocksLockedModeWithOptionsPrewarmed(blocks []*types
 
 	executor := newCanonicalRangeExecutorWithOptions(bc, true, hook, deferTransactionLookup)
 	if deferTransactionLookup {
+		executor.txDupPrewarm = sigPrewarm
 		executor.enableStateReadAhead()
 		executor.PrepareReadAhead(blocks)
 	}
@@ -2024,6 +2026,10 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	if balanceTraceEnabled {
 		statedb.BeginBalanceTrace(int64(block.Number()), block.Hash().Bytes(), block.Timestamp())
 	}
+	precheckSlots := plan.txDupPrecheck
+	precheckGen := plan.txDupPrecheckGen
+	precheckCursor := 0
+	deferTxLookup := plan.deferTransactionLookup
 	processorOptions := processBlockOptions{
 		canonicalStorageReadScope:      true,
 		parallelTransfers:              bc.parallelTransfers && !bc.speculativeSafetyDisabled.Load(),
@@ -2039,8 +2045,13 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 		saveFeaturedInternalTx:         bc.saveFeaturedInternalTx,
 		saveCancelAllUnfreezeV2Details: bc.saveCancelAllUnfreezeV2Details,
 		storageLearner:                 plan.readAhead,
-		txExists: func(txHash tcommon.Hash) bool {
-			return bc.hasTransactionBefore(txHash, block.Number())
+		txExists: func(txHash tcommon.Hash) (bool, error) {
+			var slot *txDupPrecheckSlot
+			if precheckCursor < len(precheckSlots) {
+				slot = &precheckSlots[precheckCursor]
+				precheckCursor++
+			}
+			return bc.hasTransactionBeforeWithPrecheck(txHash, block.Number(), deferTxLookup, precheckGen, slot)
 		},
 	}
 	processorTiming := processBlockTiming{}
@@ -2051,11 +2062,17 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	if bc.speculativeSafetyTestHook != nil {
 		err = bc.speculativeSafetyTestHook(block, processorOptions)
 	}
+	blockHashMemo := plan.blockHashMemo
+	if blockHashMemo == nil {
+		blockHashMemo = &vmBlockHashMemo{}
+	}
+	blockHashMemo.reset(block.Number())
+	vmStore := bc.vmKVWithBlockHashMemo(bc.buffer, blockHashMemo)
 	if err == nil && accountStateRootEnabled {
 		parentRoot := current.AccountStateRoot()
-		txInfos, javaAccountStateRoot, err = processBlockWithOptions(statedb, dynProps, block, bc.vmKV(bc.buffer), bc.ActiveWitnesses(), bc.GenesisTimestamp(), energyLimitForkBlockNum, bc.engine != nil, bc.effectiveGenesisHash(), &parentRoot, standbyPaySet, domainChangeStage, bc.versionPassCache, plan.txInfoBatch, true, -1, nil, processorOptions)
+		txInfos, javaAccountStateRoot, err = processBlockWithOptions(statedb, dynProps, block, vmStore, bc.ActiveWitnesses(), bc.GenesisTimestamp(), energyLimitForkBlockNum, bc.engine != nil, bc.effectiveGenesisHash(), &parentRoot, standbyPaySet, domainChangeStage, bc.versionPassCache, plan.txInfoBatch, true, -1, nil, processorOptions)
 	} else if err == nil {
-		txInfos, _, err = processBlockWithOptions(statedb, dynProps, block, bc.vmKV(bc.buffer), bc.ActiveWitnesses(), bc.GenesisTimestamp(), energyLimitForkBlockNum, bc.engine != nil, bc.effectiveGenesisHash(), nil, standbyPaySet, domainChangeStage, bc.versionPassCache, plan.txInfoBatch, true, -1, nil, processorOptions)
+		txInfos, _, err = processBlockWithOptions(statedb, dynProps, block, vmStore, bc.ActiveWitnesses(), bc.GenesisTimestamp(), energyLimitForkBlockNum, bc.engine != nil, bc.effectiveGenesisHash(), nil, standbyPaySet, domainChangeStage, bc.versionPassCache, plan.txInfoBatch, true, -1, nil, processorOptions)
 	}
 	if statedb.StandbyWitnessVersion() != standbyWitnessVersion {
 		// The reward path rebuilt from the post-transaction witness view. Drop
@@ -2511,6 +2528,9 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	published = true
 	if plan.deferTransactionLookup {
 		bc.pendingTxIndex.AddBlock(block.Number(), block.Transactions())
+	} else {
+		bc.noteNonDeferredTxLookupBlock(block.Number())
+		bc.pendingTxIndex.BumpPruneGeneration()
 	}
 	bc.permUpdatedOwners.RecordBlock(block.Number(), block.Transactions())
 	// Publish the new head only after all metadata needed by readers
@@ -2859,6 +2879,8 @@ func (bc *BlockChain) runFlushCutoffs(cutoff uint64, pending int) {
 		// and applyBlock callers.
 		bc.flushErr.CompareAndSwap(nil, &wrapped)
 		log.Error("Async buffer flush failed", "cutoff", cutoff, "err", err)
+	} else {
+		bc.clearNonDeferredTxLookupFlushed(cutoff)
 	}
 }
 
@@ -4503,19 +4525,89 @@ func (bc *BlockChain) HasTransaction(txHash tcommon.Hash) bool {
 	if head == nil {
 		return false
 	}
-	return bc.hasTransactionBefore(txHash, head.Number()+1)
+	exists, err := bc.hasTransactionBefore(txHash, head.Number()+1)
+	return err == nil && exists
 }
 
-func (bc *BlockChain) hasTransactionBefore(txHash tcommon.Hash, blockNum uint64) bool {
+func (bc *BlockChain) noteNonDeferredTxLookupBlock(blockNum uint64) {
 	if bc == nil || blockNum == 0 {
-		return false
+		return
+	}
+	for {
+		cur := bc.nonDeferredTxLookupMaxBlock.Load()
+		if cur >= blockNum {
+			return
+		}
+		if bc.nonDeferredTxLookupMaxBlock.CompareAndSwap(cur, blockNum) {
+			return
+		}
+	}
+}
+
+func (bc *BlockChain) clearNonDeferredTxLookupFlushed(cutoff uint64) {
+	if bc == nil {
+		return
+	}
+	for {
+		cur := bc.nonDeferredTxLookupMaxBlock.Load()
+		if cur == 0 || cutoff < cur {
+			return
+		}
+		// Bump pruneGen BEFORE clearing nonDeferredTxLookupMaxBlock so any
+		// concurrent foreground reader observing nonDeferredTxLookupMaxBlock == 0
+		// is guaranteed to see the newer generation and fall back to chaindb
+		// instead of trusting a precheck captured while cur > 0.
+		bc.pendingTxIndex.BumpPruneGeneration()
+		if bc.nonDeferredTxLookupMaxBlock.CompareAndSwap(cur, 0) {
+			return
+		}
+	}
+}
+
+func (bc *BlockChain) hasTransactionBefore(txHash tcommon.Hash, blockNum uint64) (bool, error) {
+	if bc == nil || blockNum == 0 {
+		return false, nil
 	}
 	if bc.pendingTxIndex.HasBefore(txHash, blockNum) {
-		return true
+		return true, nil
 	}
 	if bc.chaindb == nil {
-		return false
+		return false, nil
 	}
+	return bc.hasTransactionInChainDBBefore(txHash, blockNum)
+}
+
+func (bc *BlockChain) hasTransactionBeforeWithPrecheck(txHash tcommon.Hash, blockNum uint64, deferTxLookup bool, precheckGen uint64, slot *txDupPrecheckSlot) (bool, error) {
+	if bc == nil || blockNum == 0 {
+		return false, nil
+	}
+	if bc.pendingTxIndex.HasBefore(txHash, blockNum) {
+		return true, nil
+	}
+	if bc.chaindb == nil {
+		return false, nil
+	}
+	if deferTxLookup && slot != nil && bc.nonDeferredTxLookupMaxBlock.Load() == 0 && bc.pendingTxIndex.PruneGeneration() == precheckGen {
+		switch slot.state.Load() {
+		case txDupPrecheckMiss:
+			if slot.hash == txHash {
+				txDupPrecheckHitsCounter.Inc(1)
+				return false, nil
+			}
+		case txDupPrecheckHit:
+			if slot.hash == txHash {
+				txDupPrecheckHitsCounter.Inc(1)
+				return slot.foundBlock < blockNum, nil
+			}
+		}
+	}
+	if deferTxLookup && slot != nil {
+		txDupPrecheckFallbacksCounter.Inc(1)
+	}
+	return bc.hasTransactionInChainDBBefore(txHash, blockNum)
+}
+
+func (bc *BlockChain) hasTransactionInChainDBBefore(txHash tcommon.Hash, blockNum uint64) (bool, error) {
 	// A non-expired transaction cannot originate from blocks older than the
 	// 24h expiration / 65,536-block TAPOS window. Bound ancient tx-index and
 	// cold chain-index lookups to [blockNum-recentTxWindowBlocks, coverage) so
@@ -4525,7 +4617,10 @@ func (bc *BlockChain) hasTransactionBefore(txHash tcommon.Hash, blockNum uint64)
 		minBlock = blockNum - recentTxWindowBlocks
 	}
 	num, found, err := rawdb.ReadTransactionIndexSinceStrict(bc.chaindb, txHash[:], minBlock)
-	return err == nil && found && num < blockNum
+	if err != nil {
+		return false, err
+	}
+	return found && num < blockNum, nil
 }
 
 // DynProps returns a snapshot of the current dynamic properties. Reads the
@@ -4727,9 +4822,79 @@ func (bc *BlockChain) gatherWitnessVotes(statedb *state.StateDB) []dpos.WitnessV
 // and eventually covers genesis (CHAINID); the fall-through below keeps both
 // opcodes resolving after pruning. Plain KV reads and writes pass through to
 // the wrapped view unchanged.
+type vmBlockHashEntry struct {
+	gen    uint64
+	number uint64
+	hash   tcommon.Hash
+	found  bool
+}
+
+// vmBlockHashMemo caches strictly-authenticated ancestor block hashes
+// (number < blockNum) for the duration of a single block's execution.
+// Historical block rows strictly below the executing block number are
+// immutable during processBlockWithOptions; the first lookup for each height
+// still runs full strict verification (catching corrupt rows), and repeated
+// BLOCKHASH opcodes within the same block resolve in O(1) without cloning or
+// re-comparing raw block bytes.
+type vmBlockHashMemo struct {
+	mu       sync.Mutex
+	gen      uint64
+	blockNum uint64
+	entries  [256]vmBlockHashEntry
+}
+
+func (m *vmBlockHashMemo) reset(blockNum uint64) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.gen++
+	if m.gen == 0 {
+		clear(m.entries[:])
+		m.gen = 1
+	}
+	m.blockNum = blockNum
+	m.mu.Unlock()
+}
+
+func (m *vmBlockHashMemo) lookup(number uint64) (tcommon.Hash, bool, bool) {
+	if m == nil {
+		return tcommon.Hash{}, false, false
+	}
+	m.mu.Lock()
+	if number >= m.blockNum {
+		m.mu.Unlock()
+		return tcommon.Hash{}, false, false
+	}
+	e := m.entries[number&255]
+	gen := m.gen
+	m.mu.Unlock()
+	if e.gen == gen && e.number == number {
+		return e.hash, e.found, true
+	}
+	return tcommon.Hash{}, false, false
+}
+
+func (m *vmBlockHashMemo) remember(number uint64, hash tcommon.Hash, found bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if number < m.blockNum {
+		m.entries[number&255] = vmBlockHashEntry{
+			gen:    m.gen,
+			number: number,
+			hash:   hash,
+			found:  found,
+		}
+	}
+	m.mu.Unlock()
+}
+
 type vmKVStore struct {
 	actuator.BufferedKVStore
-	chaindb *rawdb.ChainDB
+	chaindb       *rawdb.ChainDB
+	blockHashMemo *vmBlockHashMemo
 }
 
 type cachedNoCopyKeyPartsReader interface {
@@ -4819,25 +4984,41 @@ func (s vmKVStore) BlockHashByNumber(number uint64) (tcommon.Hash, bool) {
 }
 
 func (s vmKVStore) BlockHashByNumberStrict(number uint64) (tcommon.Hash, bool, error) {
+	if hash, found, hit := s.blockHashMemo.lookup(number); hit {
+		return hash, found, nil
+	}
 	// Hot/buffered path first. Buffer implements the strict variant, so
 	// malformed staged rows fail before execution can silently push hash 0.
 	if reader, ok := s.BufferedKVStore.(rawdb.BlockHashReaderStrict); ok {
 		if hash, found, err := reader.BlockHashByNumberStrict(number); err != nil || found {
+			if err == nil {
+				s.blockHashMemo.remember(number, hash, found)
+			}
 			return hash, found, err
 		}
 	} else if reader, ok := s.BufferedKVStore.(rawdb.BlockHashReader); ok {
 		if hash, found := reader.BlockHashByNumber(number); found {
+			s.blockHashMemo.remember(number, hash, true)
 			return hash, true, nil
 		}
 	}
 	block, found, err := rawdb.ReadBlockStrict(s.chaindb, number)
 	if err != nil || !found {
+		if err == nil {
+			s.blockHashMemo.remember(number, tcommon.Hash{}, false)
+		}
 		return tcommon.Hash{}, found, err
 	}
-	return block.Hash(), true, nil
+	hash := block.Hash()
+	s.blockHashMemo.remember(number, hash, true)
+	return hash, true, nil
 }
 
 // vmKV wraps a processing view for handoff to the actuator/VM layer.
 func (bc *BlockChain) vmKV(view actuator.BufferedKVStore) vmKVStore {
 	return vmKVStore{BufferedKVStore: view, chaindb: bc.chaindb}
+}
+
+func (bc *BlockChain) vmKVWithBlockHashMemo(view actuator.BufferedKVStore, memo *vmBlockHashMemo) vmKVStore {
+	return vmKVStore{BufferedKVStore: view, chaindb: bc.chaindb, blockHashMemo: memo}
 }

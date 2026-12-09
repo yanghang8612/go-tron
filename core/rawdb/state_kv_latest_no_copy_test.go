@@ -1,6 +1,7 @@
 package rawdb
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"strings"
@@ -84,5 +85,44 @@ func TestReadStateKVLatestNoCopyStructuredFastPath(t *testing.T) {
 	_, ok, err = read(malformed)
 	if ok || err == nil || !strings.Contains(err.Error(), "domain 0x") || malformed.hasCalls != 0 {
 		t.Fatalf("malformed value: present=%v err=%v Has calls=%d", ok, err, malformed.hasCalls)
+	}
+}
+
+func TestReadStateKVLatestNoCopyIntoZeroAlloc(t *testing.T) {
+	owner := common.BytesToAddress([]byte{common.AddressPrefixMainnet, 0x42})
+	key := []byte("slot")
+	wordVal := make([]byte, common.HashLength)
+	wordVal[30] = 0x12
+	wordVal[31] = 0x34
+	zeroWord := make([]byte, common.HashLength)
+	uint64Val := []byte{0, 0, 0, 0, 0, 0, 0x05, 0x06}
+	plainVal := []byte{0xff, 0x01, 0x02}
+
+	var scratch [common.HashLength]byte
+	for _, tc := range []struct {
+		name string
+		want []byte
+	}{
+		{"compact-word", wordVal},
+		{"compact-zero-word", zeroWord},
+		{"compact-uint64", uint64Val},
+		{"plain", plainVal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := &structuredStateKVReadCase{value: EncodeStateKVLatestValue(tc.want)}
+			got, ok, err := ReadStateKVLatestNoCopyInto(reader, owner, 7, kvdomains.ContractStorage, key, &scratch)
+			if err != nil || !ok || !bytes.Equal(got, tc.want) {
+				t.Fatalf("got=(%x, ok=%v, err=%v), want %x", got, ok, err, tc.want)
+			}
+			allocs := testing.AllocsPerRun(50, func() {
+				v, ok, err := ReadStateKVLatestNoCopyInto(reader, owner, 7, kvdomains.ContractStorage, key, &scratch)
+				if err != nil || !ok || len(v) != len(tc.want) {
+					t.Fatalf("unexpected result: ok=%v len=%d err=%v", ok, len(v), err)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("%s allocated %.1f allocs/op, want 0", tc.name, allocs)
+			}
+		})
 	}
 }

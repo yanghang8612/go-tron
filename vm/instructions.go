@@ -278,7 +278,12 @@ func opSHA3(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Me
 	}
 	// SHA3 is read-only: hash the expanded memory directly instead of copying
 	// the whole range into a temporary allocation first.
-	hash := keccak256(memory.getPtr(int64(off), int64(sz)))
+	var hash tcommon.Hash
+	if interpreter.tvm != nil {
+		hash = interpreter.tvm.keccakState().sum(memory.getPtr(int64(off), int64(sz)))
+	} else {
+		hash = keccak256(memory.getPtr(int64(off), int64(sz)))
+	}
 	size.SetBytes(hash[:])
 	return nil, nil
 }

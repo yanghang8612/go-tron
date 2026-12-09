@@ -357,6 +357,10 @@ type accountKVLatestNoCopyPhysicalStore interface {
 	ReadKVLatestNoCopy(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, logicalKey []byte) ([]byte, bool, error)
 }
 
+type accountKVLatestNoCopyIntoPhysicalStore interface {
+	ReadKVLatestNoCopyInto(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, logicalKey []byte, scratch *[tcommon.HashLength]byte) ([]byte, bool, error)
+}
+
 // accountLatestHydrationBorrower is package-private because its result is only
 // valid for immediate RLP decoding. General AccountLatest callers keep their
 // defensive-copy contract.
@@ -369,6 +373,10 @@ type accountLatestHydrationBorrower interface {
 // callers retain their defensive-copy contract.
 type accountKVLatestDecodingBorrower interface {
 	kvLatestForDecoding(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, key []byte) ([]byte, bool, error)
+}
+
+type accountKVLatestDecodingIntoBorrower interface {
+	kvLatestForDecodingInto(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, key []byte, scratch *[tcommon.HashLength]byte) ([]byte, bool, error)
 }
 
 func newAccountKVLatestBatch(index accountKVIndexStore, record func(rawdb.StateCommitmentUpdate)) *accountKVLatestBatch {
@@ -1355,6 +1363,10 @@ func (w *accountKVLatestBatch) readLatestForDecoding(owner tcommon.Address, gene
 // readLatestBorrowed lends an immutable row until immediate decoding or owned
 // commitment capture. Only execution decoding counts pending SLOAD resolutions.
 func (w *accountKVLatestBatch) readLatestBorrowed(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, logicalKey []byte, countStoragePending bool) ([]byte, bool, error) {
+	return w.readLatestBorrowedInto(owner, generation, domain, logicalKey, countStoragePending, nil)
+}
+
+func (w *accountKVLatestBatch) readLatestBorrowedInto(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, logicalKey []byte, countStoragePending bool, scratch *[tcommon.HashLength]byte) ([]byte, bool, error) {
 	if w != nil && w.mayHavePendingKV(owner, domain) {
 		if pending, ok := w.pending[accountKVLatestPendingLookupKey(owner, generation, domain, logicalKey)]; ok {
 			if countStoragePending && domain == kvdomains.ContractStorage && w.storagePendingResolved != nil {
@@ -1368,6 +1380,11 @@ func (w *accountKVLatestBatch) readLatestBorrowed(owner tcommon.Address, generat
 	}
 	if w == nil || w.latestStore == nil {
 		return nil, false, nil
+	}
+	if scratch != nil {
+		if reader, ok := w.latestStore.(accountKVLatestNoCopyIntoPhysicalStore); ok {
+			return reader.ReadKVLatestNoCopyInto(owner, generation, domain, logicalKey, scratch)
+		}
 	}
 	if reader, ok := w.latestStore.(accountKVLatestNoCopyPhysicalStore); ok {
 		return reader.ReadKVLatestNoCopy(owner, generation, domain, logicalKey)
@@ -2026,6 +2043,7 @@ func (s *StateDB) setAccountKVLatestView(reader statedomains.LatestReader, itera
 		return
 	}
 	s.clearLegacyDelegationCache()
+	s.clearLegacyStorageRowCache()
 	s.shieldedBest = shieldedBestCache{}
 	s.accountKVLatestReader = reader
 	s.accountKVLatestIterator = iterator
@@ -2062,6 +2080,9 @@ func (s *StateDB) readAccountKVLatestBorrowed(owner tcommon.Address, generation 
 		return s.readCanonicalAccountKVLatest(owner, generation, domain, key, countStoragePending)
 	}
 	if s != nil && s.accountKVLatestReader != nil {
+		if reader, ok := s.accountKVLatestReader.(accountKVLatestDecodingIntoBorrower); ok {
+			return reader.kvLatestForDecodingInto(owner, generation, domain, key, &s.kvDecodeScratch)
+		}
 		if reader, ok := s.accountKVLatestReader.(accountKVLatestDecodingBorrower); ok {
 			return reader.kvLatestForDecoding(owner, generation, domain, key)
 		}
@@ -2071,6 +2092,9 @@ func (s *StateDB) readAccountKVLatestBorrowed(owner tcommon.Address, generation 
 		return s.accountKVLatestReader.GetLatest(owner, domain, key)
 	}
 	store := s.accountKVPhysicalLatestStore()
+	if reader, ok := store.(accountKVLatestNoCopyIntoPhysicalStore); ok {
+		return reader.ReadKVLatestNoCopyInto(owner, generation, domain, key, &s.kvDecodeScratch)
+	}
 	if reader, ok := store.(accountKVLatestNoCopyPhysicalStore); ok {
 		return reader.ReadKVLatestNoCopy(owner, generation, domain, key)
 	}
@@ -2695,8 +2719,7 @@ func (s *StateDB) deleteAccountKVForObjectWithPrev(obj *stateObject, domain kvdo
 	if !kvdomains.IsRegistered(domain) {
 		return s.recordStateError("delete rooted account kv", fmt.Errorf("account kv: unregistered domain %#04x", uint16(domain)))
 	}
-	mk := s.kvCompositeKeyString(domain, key)
-	prevDirty, dirty := obj.kvDirty[mk]
+	prevDirty, dirty := lookupKVEntry(obj.kvDirty, domain, key)
 	if !dirty {
 		if prevLoaded {
 			s.recordAccountKVRead(owner, domain, key)
@@ -2723,6 +2746,7 @@ func (s *StateDB) deleteAccountKVForObjectWithPrev(obj *stateObject, domain kvdo
 			prevLoaded = true
 		}
 	}
+	mk := s.kvCompositeKeyString(domain, key)
 	s.recordAccountKVWrite(owner, domain, key)
 	s.journal.append(acquireKVChange(owner, mk, dirty, prevDirty))
 	entry := s.newKVEntry(nil, true)
@@ -2839,6 +2863,7 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 	// New-generation reads/writes receive separate maps.
 	obj.storage = nil
 	obj.storageHighWater = 0
+	obj.releaseLegacyStorageRows()
 	obj.dirtyStorage = nil
 	obj.dirtyStorageHighWater = 0
 	obj.releaseKVDirty()

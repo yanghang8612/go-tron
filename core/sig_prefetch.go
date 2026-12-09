@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/metrics"
+	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/types"
 )
 
@@ -18,7 +20,27 @@ var (
 	blockPreprocessWallNanosCounter      = metrics.NewRegisteredCounter("core/block_preprocess/wall_nanos", nil)
 	blockPreprocessReusedRunsCounter     = metrics.NewRegisteredCounter("core/block_preprocess/reused_runs", nil)
 	blockPreprocessMismatchedRunsCounter = metrics.NewRegisteredCounter("core/block_preprocess/mismatched_runs", nil)
+	txDupPrecheckHitsCounter             = metrics.NewRegisteredCounter("core/tx_dup_precheck/hits", nil)
+	txDupPrecheckFallbacksCounter        = metrics.NewRegisteredCounter("core/tx_dup_precheck/fallbacks", nil)
 )
+
+const (
+	txDupPrecheckPending int32 = 0
+	txDupPrecheckMiss    int32 = 1
+	txDupPrecheckHit     int32 = 2
+	txDupPrecheckError   int32 = -1
+)
+
+type txDupPrecheckSlot struct {
+	hash       tcommon.Hash
+	foundBlock uint64
+	state      atomic.Int32
+}
+
+type blockTxDupPrecheck struct {
+	block *types.Block
+	slots []txDupPrecheckSlot
+}
 
 // ParallelSigVerifyMinTxs gates the immutable block-preprocessing pass run at
 // the top of InsertBlocks. Above the threshold, one bounded pool warms sender
@@ -72,24 +94,50 @@ var sigPrewarmJobHook func()
 // previous batch is still importing, then hand ownership to canonical insertion
 // instead of creating a duplicate worker pool for the same blocks.
 type SignaturePrewarmRun struct {
-	wg         sync.WaitGroup
-	remaining  atomic.Int64
-	wallNanos  atomic.Int64
-	started    time.Time
-	jobs       int
-	blockCount int
-	firstBlock *types.Block
-	lastBlock  *types.Block
+	wg          sync.WaitGroup
+	remaining   atomic.Int64
+	wallNanos   atomic.Int64
+	started     time.Time
+	jobs        int
+	blockCount  int
+	firstBlock  *types.Block
+	lastBlock   *types.Block
+	txDupGen    uint64
+	txDupBlocks []blockTxDupPrecheck
 }
 
-// signaturePrewarmJob is deliberately pointer-only. The former job shape kept
-// a full transaction slice plus an index (40 bytes on 64-bit systems) for every
-// transaction in a sync batch. A direct transaction pointer carries the same
-// immutable work item in 16 bytes and avoids repeatedly retaining the parent
-// slice header in the flattened queue.
+func (r *SignaturePrewarmRun) txDupForBlock(block *types.Block, cursor *int) ([]txDupPrecheckSlot, uint64) {
+	if r == nil || block == nil || len(r.txDupBlocks) == 0 {
+		return nil, 0
+	}
+	if pb := block.Proto(); pb == nil || len(pb.GetTransactions()) == 0 {
+		return nil, 0
+	}
+	if cursor != nil {
+		idx := *cursor
+		if idx >= 0 && idx < len(r.txDupBlocks) && r.txDupBlocks[idx].block == block {
+			*cursor = idx + 1
+			return r.txDupBlocks[idx].slots, r.txDupGen
+		}
+	}
+	for i := range r.txDupBlocks {
+		if r.txDupBlocks[i].block == block {
+			if cursor != nil {
+				*cursor = i + 1
+			}
+			return r.txDupBlocks[i].slots, r.txDupGen
+		}
+	}
+	return nil, 0
+}
+
+// signaturePrewarmJob carries one immutable preprocessing item and an optional
+// lock-free durable duplicate-tx precheck output slot.
 type signaturePrewarmJob struct {
-	block *types.Block
-	tx    *types.Transaction
+	block    *types.Block
+	tx       *types.Transaction
+	blockNum uint64
+	dupSlot  *txDupPrecheckSlot
 }
 
 func (r *SignaturePrewarmRun) Wait() {
@@ -151,6 +199,10 @@ func prewarmBlockSignatures(blocks []*types.Block, engine headerSignaturePrewarm
 // facts are each populated at most once from immutable protobuf fields. Blocks
 // the pass never sees simply compute the same facts inline.
 func startBlockSignaturePrewarm(blocks []*types.Block, engine headerSignaturePrewarmer) *SignaturePrewarmRun {
+	return startBlockSignaturePrewarmWithDupPrecheck(blocks, engine, nil, nil, nil)
+}
+
+func startBlockSignaturePrewarmWithDupPrecheck(blocks []*types.Block, engine headerSignaturePrewarmer, chaindb *rawdb.ChainDB, pendingIdx *pendingTxIndex, closed *atomic.Bool) *SignaturePrewarmRun {
 	if ParallelSigVerifyMinTxs <= 0 || len(blocks) == 0 {
 		return nil
 	}
@@ -177,6 +229,24 @@ func startBlockSignaturePrewarm(blocks []*types.Block, engine headerSignaturePre
 		return nil
 	}
 
+	// Capture pendingTxIndex's prune generation BEFORE reading chaindb in
+	// background workers. If the generation stays unchanged until serial
+	// execution checks a tx, every block removed from pendingTxIndex was
+	// already durable in chaindb before the precheck read, while every newer
+	// unpruned block remains visible in pendingTxIndex.
+	var (
+		txDupGen    uint64
+		allDupSlots []txDupPrecheckSlot
+		txDupBlocks []blockTxDupPrecheck
+		dupOffset   int
+	)
+	enableDupPrecheck := chaindb != nil && pendingIdx != nil && (closed == nil || !closed.Load())
+	if enableDupPrecheck {
+		txDupGen = pendingIdx.PruneGeneration()
+		allDupSlots = make([]txDupPrecheckSlot, totalTx)
+		txDupBlocks = make([]blockTxDupPrecheck, 0, len(blocks))
+	}
+
 	// Flatten the batch into independent preprocessing jobs so work is balanced
 	// across goroutines regardless of how txs are distributed between blocks.
 	jobs := make([]signaturePrewarmJob, 0, totalTx+blockJobs)
@@ -185,19 +255,40 @@ func startBlockSignaturePrewarm(blocks []*types.Block, engine headerSignaturePre
 			continue
 		}
 		jobs = append(jobs, signaturePrewarmJob{block: block})
-		for _, tx := range block.Transactions() {
-			jobs = append(jobs, signaturePrewarmJob{tx: tx})
+		txs := block.Transactions()
+		blockNum := block.Number()
+		var blockSlots []txDupPrecheckSlot
+		if enableDupPrecheck && len(txs) > 0 && dupOffset+len(txs) <= len(allDupSlots) {
+			blockSlots = allDupSlots[dupOffset : dupOffset+len(txs)]
+			dupOffset += len(txs)
+			txDupBlocks = append(txDupBlocks, blockTxDupPrecheck{
+				block: block,
+				slots: blockSlots,
+			})
+		}
+		for i, tx := range txs {
+			var dupSlot *txDupPrecheckSlot
+			if i < len(blockSlots) {
+				dupSlot = &blockSlots[i]
+			}
+			jobs = append(jobs, signaturePrewarmJob{
+				tx:       tx,
+				blockNum: blockNum,
+				dupSlot:  dupSlot,
+			})
 		}
 	}
 
 	workers := signaturePrewarmWorkerCount(len(jobs))
 
 	run := &SignaturePrewarmRun{
-		started:    time.Now(),
-		jobs:       len(jobs),
-		blockCount: len(blocks),
-		firstBlock: blocks[0],
-		lastBlock:  blocks[len(blocks)-1],
+		started:     time.Now(),
+		jobs:        len(jobs),
+		blockCount:  len(blocks),
+		firstBlock:  blocks[0],
+		lastBlock:   blocks[len(blocks)-1],
+		txDupGen:    txDupGen,
+		txDupBlocks: txDupBlocks,
 	}
 	run.remaining.Store(int64(len(jobs)))
 	blockPreprocessRunsCounter.Inc(1)
@@ -212,7 +303,7 @@ func startBlockSignaturePrewarm(blocks []*types.Block, engine headerSignaturePre
 				if idx >= n {
 					return
 				}
-				runSigJob(jobs[idx], engine)
+				runSigJob(jobs[idx], engine, chaindb, closed)
 				if run.remaining.Add(-1) == 0 {
 					elapsed := time.Since(run.started).Nanoseconds()
 					run.wallNanos.Store(elapsed)
@@ -231,6 +322,16 @@ func (bc *BlockChain) StartSignaturePrewarm(blocks []*types.Block) *SignaturePre
 	if bc == nil {
 		return nil
 	}
+	return bc.startSignaturePrewarmWithDupPrecheck(blocks, true)
+}
+
+func (bc *BlockChain) startSignaturePrewarmWithDupPrecheck(blocks []*types.Block, enableDupPrecheck bool) *SignaturePrewarmRun {
+	if bc == nil {
+		return nil
+	}
+	if enableDupPrecheck && bc.nonDeferredTxLookupMaxBlock.Load() == 0 {
+		return startBlockSignaturePrewarmWithDupPrecheck(blocks, bc.headerSigPrewarmer(), bc.chaindb, &bc.pendingTxIndex, &bc.closed)
+	}
 	return startBlockSignaturePrewarm(blocks, bc.headerSigPrewarmer())
 }
 
@@ -238,6 +339,10 @@ func (bc *BlockChain) StartSignaturePrewarm(blocks []*types.Block) *SignaturePre
 // to a fresh run when necessary. A mismatched run is joined before replacement
 // so its workers never escape the lifetime promised by its original caller.
 func (bc *BlockChain) signaturePrewarmForBlocks(blocks []*types.Block, reusable *SignaturePrewarmRun) *SignaturePrewarmRun {
+	return bc.signaturePrewarmForBlocksWithDupPrecheck(blocks, reusable, false)
+}
+
+func (bc *BlockChain) signaturePrewarmForBlocksWithDupPrecheck(blocks []*types.Block, reusable *SignaturePrewarmRun, enableDupPrecheck bool) *SignaturePrewarmRun {
 	if reusable != nil {
 		if reusable.Matches(blocks) {
 			blockPreprocessReusedRunsCounter.Inc(1)
@@ -246,7 +351,7 @@ func (bc *BlockChain) signaturePrewarmForBlocks(blocks []*types.Block, reusable 
 		blockPreprocessMismatchedRunsCounter.Inc(1)
 		reusable.Wait()
 	}
-	return bc.StartSignaturePrewarm(blocks)
+	return bc.startSignaturePrewarmWithDupPrecheck(blocks, enableDupPrecheck)
 }
 
 func signaturePrewarmWorkerCount(jobCount int) int {
@@ -273,7 +378,7 @@ func signaturePrewarmWorkerCount(jobCount int) int {
 // runSigJob executes one immutable preprocessing job. Errors are intentionally
 // discarded here: the serial path consumes the same memo and returns them at
 // the original ordered validation boundary.
-func runSigJob(job signaturePrewarmJob, engine headerSignaturePrewarmer) {
+func runSigJob(job signaturePrewarmJob, engine headerSignaturePrewarmer, chaindb *rawdb.ChainDB, closed *atomic.Bool) {
 	if sigPrewarmJobHook != nil {
 		sigPrewarmJobHook()
 	}
@@ -290,5 +395,22 @@ func runSigJob(job signaturePrewarmJob, engine headerSignaturePrewarmer) {
 		blockPreprocessContractErrorsCounter.Inc(1)
 	}
 	_, _ = job.tx.RecoverSigners()
+	if job.dupSlot != nil && chaindb != nil && (closed == nil || !closed.Load()) {
+		h := job.tx.Hash()
+		var minBlock uint64
+		if job.blockNum > recentTxWindowBlocks {
+			minBlock = job.blockNum - recentTxWindowBlocks
+		}
+		num, found, err := rawdb.ReadTransactionIndexSinceStrict(chaindb, h[:], minBlock)
+		job.dupSlot.hash = h
+		if err != nil {
+			job.dupSlot.state.Store(txDupPrecheckError)
+		} else if !found {
+			job.dupSlot.state.Store(txDupPrecheckMiss)
+		} else {
+			job.dupSlot.foundBlock = num
+			job.dupSlot.state.Store(txDupPrecheckHit)
+		}
+	}
 	blockPreprocessTransactionsCounter.Inc(1)
 }

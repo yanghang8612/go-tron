@@ -1,7 +1,9 @@
 package vm
 
 import (
+	"encoding/binary"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -352,30 +354,834 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 // runBaseEnergy is Run's no-tracer, pre-DynamicEnergy execution loop. Keep its
 // validation, charging, dispatch, terminal and error order byte-for-byte aligned
 // with the general loop above; only tracing and dynamic-energy-only work is
-// absent. Selecting it once at frame entry avoids adding another opcode-level
-// dispatch branch.
+// absent. Hot non-fork-gated, side-effect-free opcodes execute inline against
+// local register state (pc, remaining energy, operand stack slice) so the loop
+// avoids jump-table loads, indirect function calls, and per-op pointer chasing.
 func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Stack, code []byte, codeLen uint64, table *JumpTable) ([]byte, error) {
+	if codeLen == 0 {
+		return nil, nil
+	}
 	pc := &stack.pc
-	for {
-		if *pc >= codeLen {
-			break
+	pcVal := *pc
+	energy := contract.Energy
+	initialEnergy := energy
+	sdata := stack.data
+	memBaseCost := uint64(0)
+	if in.tvmConfig.HigherLimitForMaxCpuTimeOfOneTx {
+		memBaseCost = EnergySpecial
+	}
+	jumpdests := contract.jumpdests
+	input := contract.Input
+	inputLen := uint64(len(input))
+	var (
+		op        OpCode
+		lastOp    OpCode
+		hasLastOp bool
+		errMin    int
+		errCost   uint64
+		errJumpPC int64
+	)
+
+	for pcVal < codeLen {
+		op = OpCode(code[pcVal])
+		switch op {
+		case PUSH1:
+			if len(sdata) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			if pcVal+1 < codeLen {
+				sdata = append(sdata, uint256.Int{uint64(code[pcVal+1])})
+			} else {
+				sdata = append(sdata, uint256.Int{})
+			}
+			lastOp = op
+			hasLastOp = true
+			pcVal += 2
+			continue
+
+		case PUSH2:
+			if len(sdata) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			if pcVal+2 < codeLen {
+				sdata = append(sdata, uint256.Int{uint64(code[pcVal+1])<<8 | uint64(code[pcVal+2])})
+			} else {
+				sdata = append(sdata, uint256.Int{})
+				sdata[len(sdata)-1].SetBytes(code[pcVal+1 : codeLen])
+			}
+			lastOp = op
+			hasLastOp = true
+			pcVal += 3
+			continue
+
+		case PUSH4:
+			if len(sdata) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			if pcVal+4 < codeLen {
+				sdata = append(sdata, uint256.Int{uint64(binary.BigEndian.Uint32(code[pcVal+1 : pcVal+5]))})
+			} else {
+				sdata = append(sdata, uint256.Int{})
+				sdata[len(sdata)-1].SetBytes(code[pcVal+1 : codeLen])
+			}
+			lastOp = op
+			hasLastOp = true
+			pcVal += 5
+			continue
+
+		case PUSH3, PUSH5, PUSH6, PUSH7, PUSH8:
+			if len(sdata) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			size := uint64(op - PUSH0)
+			end := pcVal + 1 + size
+			if end > codeLen {
+				end = codeLen
+			}
+			var v uint64
+			for i := pcVal + 1; i < end; i++ {
+				v = (v << 8) | uint64(code[i])
+			}
+			sdata = append(sdata, uint256.Int{v})
+			lastOp = op
+			hasLastOp = true
+			pcVal += size + 1
+			continue
+
+		case PUSH9, PUSH10, PUSH11, PUSH12, PUSH13, PUSH14, PUSH15, PUSH16,
+			PUSH17, PUSH18, PUSH19, PUSH20, PUSH21, PUSH22, PUSH23, PUSH24,
+			PUSH25, PUSH26, PUSH27, PUSH28, PUSH29, PUSH30, PUSH31, PUSH32:
+			if len(sdata) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			size := uint64(op - PUSH0)
+			end := pcVal + 1 + size
+			if end > codeLen {
+				end = codeLen
+			}
+			sdata = append(sdata, uint256.Int{})
+			sdata[len(sdata)-1].SetBytes(code[pcVal+1 : end])
+			lastOp = op
+			hasLastOp = true
+			pcVal += size + 1
+			continue
+
+		case DUP1, DUP2, DUP3, DUP4, DUP5, DUP6, DUP7, DUP8,
+			DUP9, DUP10, DUP11, DUP12, DUP13, DUP14, DUP15, DUP16:
+			n := int(op-DUP1) + 1
+			if len(sdata) < n {
+				errMin = n
+				goto errUnderflow
+			}
+			if len(sdata) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			v := sdata[len(sdata)-n]
+			sdata = append(sdata, v)
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case SWAP1, SWAP2, SWAP3, SWAP4, SWAP5, SWAP6, SWAP7, SWAP8,
+			SWAP9, SWAP10, SWAP11, SWAP12, SWAP13, SWAP14, SWAP15, SWAP16:
+			n := int(op-SWAP1) + 1
+			if len(sdata) < n+1 {
+				errMin = n + 1
+				goto errUnderflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			top := len(sdata) - 1
+			sdata[top], sdata[top-n] = sdata[top-n], sdata[top]
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case JUMPDEST:
+			if energy < EnergyJumpDest {
+				errCost = EnergyJumpDest
+				goto errOOE
+			}
+			energy -= EnergyJumpDest
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case POP:
+			if len(sdata) < 1 {
+				errMin = 1
+				goto errUnderflow
+			}
+			if energy < EnergyBase {
+				errCost = EnergyBase
+				goto errOOE
+			}
+			energy -= EnergyBase
+			sdata = sdata[:len(sdata)-1]
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case ADD:
+			if len(sdata) < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			top := len(sdata) - 1
+			sdata[top-1].Add(&sdata[top], &sdata[top-1])
+			sdata = sdata[:top]
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case SUB:
+			if len(sdata) < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			top := len(sdata) - 1
+			sdata[top-1].Sub(&sdata[top], &sdata[top-1])
+			sdata = sdata[:top]
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case MUL:
+			if len(sdata) < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < EnergyLow {
+				errCost = EnergyLow
+				goto errOOE
+			}
+			energy -= EnergyLow
+			top := len(sdata) - 1
+			sdata[top-1].Mul(&sdata[top], &sdata[top-1])
+			sdata = sdata[:top]
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case DIV:
+			if len(sdata) < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < EnergyLow {
+				errCost = EnergyLow
+				goto errOOE
+			}
+			energy -= EnergyLow
+			top := len(sdata) - 1
+			y := &sdata[top-1]
+			if y.IsZero() {
+				y.Clear()
+			} else {
+				y.Div(&sdata[top], y)
+			}
+			sdata = sdata[:top]
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case MOD:
+			if len(sdata) < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < EnergyLow {
+				errCost = EnergyLow
+				goto errOOE
+			}
+			energy -= EnergyLow
+			top := len(sdata) - 1
+			y := &sdata[top-1]
+			if y.IsZero() {
+				y.Clear()
+			} else {
+				y.Mod(&sdata[top], y)
+			}
+			sdata = sdata[:top]
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case AND:
+			if len(sdata) < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			top := len(sdata) - 1
+			sdata[top-1].And(&sdata[top], &sdata[top-1])
+			sdata = sdata[:top]
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case OR:
+			if len(sdata) < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			top := len(sdata) - 1
+			sdata[top-1].Or(&sdata[top], &sdata[top-1])
+			sdata = sdata[:top]
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case XOR:
+			if len(sdata) < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			top := len(sdata) - 1
+			sdata[top-1].Xor(&sdata[top], &sdata[top-1])
+			sdata = sdata[:top]
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case NOT:
+			if len(sdata) < 1 {
+				errMin = 1
+				goto errUnderflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			x := &sdata[len(sdata)-1]
+			x.Not(x)
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case ISZERO:
+			if len(sdata) < 1 {
+				errMin = 1
+				goto errUnderflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			x := &sdata[len(sdata)-1]
+			if x.IsZero() {
+				x.SetOne()
+			} else {
+				x.Clear()
+			}
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case EQ:
+			if len(sdata) < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			top := len(sdata) - 1
+			y := &sdata[top-1]
+			if sdata[top].Eq(y) {
+				y.SetOne()
+			} else {
+				y.Clear()
+			}
+			sdata = sdata[:top]
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case LT:
+			if len(sdata) < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			top := len(sdata) - 1
+			y := &sdata[top-1]
+			if sdata[top].Lt(y) {
+				y.SetOne()
+			} else {
+				y.Clear()
+			}
+			sdata = sdata[:top]
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case GT:
+			if len(sdata) < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			top := len(sdata) - 1
+			y := &sdata[top-1]
+			if sdata[top].Gt(y) {
+				y.SetOne()
+			} else {
+				y.Clear()
+			}
+			sdata = sdata[:top]
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case SLT:
+			if len(sdata) < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			top := len(sdata) - 1
+			y := &sdata[top-1]
+			if sdata[top].Slt(y) {
+				y.SetOne()
+			} else {
+				y.Clear()
+			}
+			sdata = sdata[:top]
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case SGT:
+			if len(sdata) < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			top := len(sdata) - 1
+			y := &sdata[top-1]
+			if sdata[top].Sgt(y) {
+				y.SetOne()
+			} else {
+				y.Clear()
+			}
+			sdata = sdata[:top]
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case JUMP:
+			if len(sdata) < 1 {
+				errMin = 1
+				goto errUnderflow
+			}
+			if energy < EnergyMid {
+				errCost = EnergyMid
+				goto errOOE
+			}
+			energy -= EnergyMid
+			top := len(sdata) - 1
+			pos := &sdata[top]
+			sdata = sdata[:top]
+			if !pos.IsUint64() || pos.Uint64() > math.MaxInt32 {
+				errJumpPC = invalidJumpPCForError(pos)
+				goto errBadJump
+			}
+			dest := pos.Uint64()
+			if dest >= codeLen || !jumpdests.isSet(dest) {
+				errJumpPC = int64(int32(dest))
+				goto errBadJump
+			}
+			lastOp = op
+			hasLastOp = true
+			pcVal = dest
+			continue
+
+		case JUMPI:
+			if len(sdata) < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < EnergyHigh {
+				errCost = EnergyHigh
+				goto errOOE
+			}
+			energy -= EnergyHigh
+			top := len(sdata) - 1
+			pos := &sdata[top]
+			cond := &sdata[top-1]
+			sdata = sdata[:top-1]
+			if cond.IsZero() {
+				lastOp = op
+				hasLastOp = true
+				pcVal++
+				continue
+			}
+			if !pos.IsUint64() || pos.Uint64() > math.MaxInt32 {
+				errJumpPC = invalidJumpPCForError(pos)
+				goto errBadJump
+			}
+			dest := pos.Uint64()
+			if dest >= codeLen || !jumpdests.isSet(dest) {
+				errJumpPC = int64(int32(dest))
+				goto errBadJump
+			}
+			lastOp = op
+			hasLastOp = true
+			pcVal = dest
+			continue
+
+		case MLOAD:
+			if len(sdata) < 1 {
+				errMin = 1
+				goto errUnderflow
+			}
+			x := &sdata[len(sdata)-1]
+			if x.IsUint64() {
+				off := x.Uint64()
+				if off <= tvmMemoryLimit-32 && off+32 <= uint64(len(mem.store)) {
+					if in.energyErr != nil {
+						in.energyErr = nil
+					}
+					if memBaseCost > 0 {
+						if energy < memBaseCost {
+							errCost = memBaseCost
+							goto errDynamicOOE
+						}
+						energy -= memBaseCost
+					}
+					x.SetBytes32(mem.store[off : off+32])
+					lastOp = op
+					hasLastOp = true
+					pcVal++
+					continue
+				}
+			}
+			goto slowPath
+
+		case MSTORE:
+			if len(sdata) < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			top := len(sdata) - 1
+			offWord := &sdata[top]
+			if offWord.IsUint64() {
+				off := offWord.Uint64()
+				if off <= tvmMemoryLimit-32 && off+32 <= uint64(len(mem.store)) {
+					if in.energyErr != nil {
+						in.energyErr = nil
+					}
+					if memBaseCost > 0 {
+						if energy < memBaseCost {
+							errCost = memBaseCost
+							goto errDynamicOOE
+						}
+						energy -= memBaseCost
+					}
+					sdata[top-1].PutUint256(mem.store[off : off+32])
+					sdata = sdata[:top-1]
+					lastOp = op
+					hasLastOp = true
+					pcVal++
+					continue
+				}
+			}
+			goto slowPath
+
+		case CALLDATALOAD:
+			if len(sdata) < 1 {
+				errMin = 1
+				goto errUnderflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			x := &sdata[len(sdata)-1]
+			if x.IsUint64() {
+				off := x.Uint64()
+				if off <= inputLen && inputLen-off >= 32 {
+					x.SetBytes32(input[off : off+32])
+				} else if off < inputLen {
+					var data [32]byte
+					copy(data[:], input[off:])
+					x.SetBytes32(data[:])
+				} else {
+					x.Clear()
+				}
+			} else {
+				x.Clear()
+			}
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case CALLDATASIZE:
+			if len(sdata) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < EnergyBase {
+				errCost = EnergyBase
+				goto errOOE
+			}
+			energy -= EnergyBase
+			sdata = append(sdata, uint256.Int{inputLen})
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case CODESIZE:
+			if len(sdata) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < EnergyBase {
+				errCost = EnergyBase
+				goto errOOE
+			}
+			energy -= EnergyBase
+			sdata = append(sdata, uint256.Int{codeLen})
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case RETURNDATASIZE:
+			if len(sdata) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < EnergyBase {
+				errCost = EnergyBase
+				goto errOOE
+			}
+			energy -= EnergyBase
+			sdata = append(sdata, uint256.Int{uint64(len(in.returnData))})
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case PC:
+			if len(sdata) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < EnergyBase {
+				errCost = EnergyBase
+				goto errOOE
+			}
+			energy -= EnergyBase
+			sdata = append(sdata, uint256.Int{pcVal})
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case MSIZE:
+			if len(sdata) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < EnergyBase {
+				errCost = EnergyBase
+				goto errOOE
+			}
+			energy -= EnergyBase
+			sdata = append(sdata, uint256.Int{uint64(len(mem.store))})
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case GAS:
+			if len(sdata) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < EnergyBase {
+				errCost = EnergyBase
+				goto errOOE
+			}
+			energy -= EnergyBase
+			sdata = append(sdata, uint256.Int{energy})
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case CALLVALUE:
+			if len(sdata) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < EnergyBase {
+				errCost = EnergyBase
+				goto errOOE
+			}
+			energy -= EnergyBase
+			sdata = append(sdata, uint256.Int{uint64(contract.Value)})
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case CALLER:
+			if len(sdata) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < EnergyBase {
+				errCost = EnergyBase
+				goto errOOE
+			}
+			energy -= EnergyBase
+			sdata = append(sdata, addressToUint256(contract.Caller))
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case ADDRESS:
+			if len(sdata) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < EnergyBase {
+				errCost = EnergyBase
+				goto errOOE
+			}
+			energy -= EnergyBase
+			sdata = append(sdata, addressToUint256WithMode(contract.Address, in.tvmConfig.MultiSign))
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case STOP:
+			in.currentOp = STOP
+			in.energyErr = nil
+			contract.Energy = energy
+			contract.EnergyUsed += initialEnergy - energy
+			*pc = pcVal
+			stack.data = sdata
+			return nil, nil
 		}
 
-		op := OpCode(code[*pc])
+	slowPath:
 		operation := &table[op]
+		contract.Energy = energy
+		contract.EnergyUsed += initialEnergy - energy
+		*pc = pcVal
+		stack.data = sdata
 		if operation.execute == nil {
 			// Preserve the general loop's bookkeeping for a known opcode disabled
-			// by the resolved fork table. Unknown opcodes return immediately.
+			// by the resolved fork table. Unknown opcodes leave currentOp at the
+			// prior completed instruction.
 			if isForkGatedOpcode(op) {
 				in.currentOp = op
 				in.energyErr = nil
 				in.opBaseAccum = 0
+			} else if hasLastOp {
+				in.currentOp = lastOp
 			}
 			return nil, newInvalidOpCodeError(op)
 		}
 		in.currentOp = op
 
-		stackLen := stack.len()
+		stackLen := len(sdata)
 		if stackLen < operation.minStack {
 			return nil, newStackUnderflowError(operation.minStack, stackLen)
 		}
@@ -396,28 +1202,74 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			in.energyErr = nil
 		}
 
-		var ret []byte
-		var err error
-		if op >= PUSH1 && op <= PUSH32 {
-			ret, err = opPush(pc, in, contract, mem, stack)
-		} else {
-			ret, err = operation.execute(pc, in, contract, mem, stack)
-		}
+		ret, err := operation.execute(pc, in, contract, mem, stack)
 		if err != nil {
 			if errors.Is(err, ErrOutOfEnergy) {
 				return nil, in.outOfEnergyError()
 			}
 			return nil, err
 		}
-		if op == STOP || op == RETURN || op == REVERT || op == SELFDESTRUCT {
+		if op == RETURN || op == REVERT || op == SELFDESTRUCT {
 			if op == REVERT {
 				return ret, ErrExecutionReverted
 			}
 			return ret, nil
 		}
-		(*pc)++
+		pcVal = *pc + 1
+		energy = contract.Energy
+		initialEnergy = energy
+		sdata = stack.data
+		hasLastOp = false
 	}
+	if hasLastOp {
+		in.currentOp = lastOp
+	}
+	contract.Energy = energy
+	contract.EnergyUsed += initialEnergy - energy
+	*pc = pcVal
+	stack.data = sdata
 	return nil, nil
+
+errUnderflow:
+	in.currentOp = op
+	contract.Energy = energy
+	contract.EnergyUsed += initialEnergy - energy
+	*pc = pcVal
+	stack.data = sdata
+	return nil, newStackUnderflowError(errMin, len(sdata))
+
+errOverflow:
+	in.currentOp = op
+	contract.Energy = energy
+	contract.EnergyUsed += initialEnergy - energy
+	*pc = pcVal
+	stack.data = sdata
+	return nil, newStackOverflowError()
+
+errOOE:
+	in.currentOp = op
+	contract.Energy = energy
+	contract.EnergyUsed += initialEnergy - energy
+	*pc = pcVal
+	stack.data = sdata
+	return nil, newOutOfEnergyError(op, contract, errCost, 0, false)
+
+errDynamicOOE:
+	in.currentOp = op
+	contract.Energy = energy
+	contract.EnergyUsed += initialEnergy - energy
+	*pc = pcVal
+	stack.data = sdata
+	in.energyErr = newOutOfEnergyError(op, contract, errCost, 0, false)
+	return nil, in.outOfEnergyError()
+
+errBadJump:
+	in.currentOp = op
+	contract.Energy = energy
+	contract.EnergyUsed += initialEnergy - energy
+	*pc = pcVal
+	stack.data = sdata
+	return nil, newInvalidJumpError(errJumpPC)
 }
 
 func operationStackReturns(op OpCode, operation *operation) int {
@@ -548,10 +1400,8 @@ func opDup(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Mem
 	return nil, nil
 }
 
-// makeSwap creates a SWAP instruction handler.
-func makeSwap(n int) executionFunc {
-	return func(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Memory, stack *Stack) ([]byte, error) {
-		stack.swap(n)
-		return nil, nil
-	}
+// opSwap handles SWAP1..SWAP16 using the depth encoded in the current opcode.
+func opSwap(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Memory, stack *Stack) ([]byte, error) {
+	stack.swap(int(interpreter.currentOp-SWAP1) + 1)
+	return nil, nil
 }

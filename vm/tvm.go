@@ -63,7 +63,8 @@ type TVM struct {
 	EnergyPenaltyTotal uint64
 
 	storage             *state.TVMStorage
-	legacyStorage       *legacyStorageFrame
+	legacyStorage       *legacyStorageState
+	legacyStoragePool   *legacyStorageState
 	cfg                 TVMConfig
 	interpreter         *Interpreter
 	newContracts        map[tcommon.Address]bool
@@ -71,6 +72,7 @@ type TVM struct {
 	internalTxArena     *InternalTransactionArena
 	executionLogArena   *ExecutionLogArena
 	nestedReturns       *nestedReturnBuffers
+	keccak              *vmKeccak
 	// rawEnergyUsage is process-local execution telemetry. Dynamic-energy
 	// interpreter frames add their pre-factor opcode usage on return; energy
 	// spent outside the interpreter (precompiles and code deposit) is added at
@@ -88,8 +90,19 @@ var tvmPool = sync.Pool{
 		return &TVM{
 			interpreter:   new(Interpreter),
 			nestedReturns: new(nestedReturnBuffers),
+			keccak:        newVMKeccak(),
 		}
 	},
+}
+
+func (tvm *TVM) keccakState() *vmKeccak {
+	if tvm == nil {
+		return newVMKeccak()
+	}
+	if tvm.keccak == nil {
+		tvm.keccak = newVMKeccak()
+	}
+	return tvm.keccak
 }
 
 func (tvm *TVM) LogSnapshot() int {
@@ -206,7 +219,9 @@ func (tvm *TVM) addInternalTransaction(caller, transferTo tcommon.Address, value
 	if tokenID > 0 {
 		tokenInfo = map[string]int64{strconv.FormatInt(tokenID, 10): tokenValue}
 	}
-	return tvm.addInternalTransactionBytes(caller, transferTo[:], value, data, note, tokenInfo)
+	h := tvm.keccakState()
+	h.transferBuf = transferTo
+	return tvm.addInternalTransactionBytes(caller, h.transferBuf[:], value, data, note, tokenInfo)
 }
 
 // addInternalTransactionWithoutReceiver constructs the featured VOTEWITNESS
@@ -310,7 +325,7 @@ func (tvm *TVM) addInternalTransactionBytes(caller tcommon.Address, transferTo [
 	// java-tron's identity is keccak(parent || receive || data || value ||
 	// nonce). Absorb the fields directly: the former concatenation allocated
 	// one data-sized buffer, then append(nonce) allocated and copied it again.
-	hash := internalTransactionHash(tvm.currentInternalTxHashBytes(), transferTo, note != "create", data, value, tvm.Nonce)
+	hash := tvm.keccakState().internalTransactionHash(tvm.currentInternalTxHashBytes(), transferTo, note != "create", data, value, tvm.Nonce)
 
 	// The protobuf owns these bytes, but the four immutable fields can share a
 	// single backing allocation. Full-slice expressions cap each field at its
@@ -417,6 +432,8 @@ func NewTVM(stateDB *state.StateDB, dp *state.DynamicProperties, origin tcommon.
 	interpreter := tvm.interpreter
 	internalTxHashStack := tvm.internalTxHashStack[:0]
 	nestedReturns := tvm.nestedReturns
+	legacyStoragePool := tvm.legacyStoragePool
+	keccak := tvm.keccak
 	*tvm = TVM{
 		StateDB:             stateDB,
 		DynProps:            dp,
@@ -429,6 +446,8 @@ func NewTVM(stateDB *state.StateDB, dp *state.DynamicProperties, origin tcommon.
 		interpreter:         interpreter,
 		internalTxHashStack: internalTxHashStack,
 		nestedReturns:       nestedReturns,
+		legacyStoragePool:   legacyStoragePool,
+		keccak:              keccak,
 		pooled:              true,
 	}
 	resetInterpreter(interpreter, tvm, cfg)
@@ -446,11 +465,23 @@ func ReleaseTVM(tvm *TVM) {
 	interpreter := tvm.interpreter
 	internalTxHashStack := tvm.internalTxHashStack[:0]
 	nestedReturns := tvm.nestedReturns
+	legacyStoragePool := tvm.legacyStoragePool
+	keccak := tvm.keccak
+	if legacyStoragePool != nil && (legacyStoragePool.depth != 0 ||
+		len(legacyStoragePool.active) != 0 ||
+		len(legacyStoragePool.caches) != 0 ||
+		len(legacyStoragePool.journal) != 0 ||
+		len(legacyStoragePool.touchedStack) != 0 ||
+		legacyStoragePool.lastCache != nil) {
+		legacyStoragePool.resetAll()
+	}
 	*interpreter = Interpreter{}
 	*tvm = TVM{
 		interpreter:         interpreter,
 		internalTxHashStack: internalTxHashStack,
 		nestedReturns:       nestedReturns,
+		legacyStoragePool:   legacyStoragePool,
+		keccak:              keccak,
 	}
 	tvmPool.Put(tvm)
 }

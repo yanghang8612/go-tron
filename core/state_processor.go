@@ -1056,8 +1056,8 @@ type processBlockOptions struct {
 	storageLearner                 *state.StateReadAhead
 	// txExists reports whether txHash was already committed in an earlier
 	// canonical block (java-tron Manager.validateDup). Consulted only when
-	// validateEnvelope is true.
-	txExists       func(tcommon.Hash) bool
+	// validateEnvelope is true. Any storage/corruption error fails closed.
+	txExists       func(tcommon.Hash) (bool, error)
 	precompileHook func(txIndex int, tx *types.Transaction, ev vm.PrecompileCallEvent)
 	// ctx enables cooperative cancellation between transactions during trace
 	// replays (debug_traceTransaction / debug_traceBlock*).
@@ -1382,8 +1382,14 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 					return nil, tcommon.Hash{}, fmt.Errorf("tx %d: %w", i, ErrDuplicateTransaction)
 				}
 			}
-			if options.txExists != nil && options.txExists(dupHash) {
-				return nil, tcommon.Hash{}, fmt.Errorf("tx %d: %w", i, ErrDuplicateTransaction)
+			if options.txExists != nil {
+				exists, err := options.txExists(dupHash)
+				if err != nil {
+					return nil, tcommon.Hash{}, fmt.Errorf("tx %d: check duplicate transaction: %w", i, err)
+				}
+				if exists {
+					return nil, tcommon.Hash{}, fmt.Errorf("tx %d: %w", i, ErrDuplicateTransaction)
+				}
 			}
 			if seenTxIDs != nil {
 				seenTxIDs[dupHash] = struct{}{}

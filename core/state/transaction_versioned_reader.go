@@ -27,6 +27,7 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 		return
 	}
 	s.clearLegacyDelegationCache()
+	s.clearLegacyStorageRowCache()
 	s.transactionVersionedReader = reader
 	s.transactionVersionedTxIndex = txIndex
 	if reader == nil {

@@ -50,6 +50,9 @@ type canonicalBlockExecution struct {
 	txInfoBatchPool      *transactionInfoBatchPool
 	txInfoBatchHandedOff bool
 	readAhead            *state.StateReadAhead
+	blockHashMemo        *vmBlockHashMemo
+	txDupPrecheck        []txDupPrecheckSlot
+	txDupPrecheckGen     uint64
 	// isForkSwitch marks blocks re-applied inside switchFork so PBFT hooks
 	// propagate java-tron's BlockCapsule.isSwitch flag (clearing slot state
 	// without emitting PREPARE).
@@ -267,10 +270,13 @@ type canonicalRangeExecutor struct {
 	// the next block threads them directly under async commit (decision-b),
 	// rather than reading the lazily-published dynPropsCache. Only populated when
 	// bc.asyncCommit; nil for the synchronous path (which reads the head cache).
-	lastDynProps  *state.DynamicProperties
-	txInfoBatches *transactionInfoBatchPool
-	readAhead     *state.StateReadAhead
-	isForkSwitch  bool
+	lastDynProps       *state.DynamicProperties
+	txInfoBatches      *transactionInfoBatchPool
+	readAhead          *state.StateReadAhead
+	blockHashMemo      vmBlockHashMemo
+	txDupPrewarm       *SignaturePrewarmRun
+	txDupPrewarmCursor int
+	isForkSwitch       bool
 }
 
 func (e *canonicalRangeExecutor) enableStateReadAhead() {
@@ -386,7 +392,11 @@ func (e *canonicalRangeExecutor) Apply(block *types.Block) error {
 		txInfoBatch:            e.txInfoBatches.acquire(),
 		txInfoBatchPool:        e.txInfoBatches,
 		readAhead:              e.readAhead,
+		blockHashMemo:          &e.blockHashMemo,
 		isForkSwitch:           e.isForkSwitch,
+	}
+	if e.deferTransactionLookup && e.txDupPrewarm != nil {
+		plan.txDupPrecheck, plan.txDupPrecheckGen = e.txDupPrewarm.txDupForBlock(block, &e.txDupPrewarmCursor)
 	}
 	defer func() {
 		if !plan.txInfoBatchHandedOff {
@@ -427,6 +437,7 @@ func (e *canonicalRangeExecutor) Reset() {
 	e.txRanges = nil
 	e.tipBlock = nil
 	e.lastDynProps = nil
+	e.blockHashMemo.reset(0)
 }
 
 // FlushLatest makes the shared scope's latest-domain writes visible through the
@@ -457,6 +468,7 @@ func (e *canonicalRangeExecutor) Abort() error {
 	e.txRanges = nil
 	e.tipBlock = nil
 	e.lastDynProps = nil
+	e.blockHashMemo.reset(0)
 	if e.bc != nil && e.bc.rangeExecutorAbortTestHook != nil {
 		if hookErr := e.bc.rangeExecutorAbortTestHook(); err == nil {
 			err = hookErr

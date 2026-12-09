@@ -126,3 +126,86 @@ func BenchmarkVMKVStoreBlockHashCompactIndex(b *testing.B) {
 		}
 	}
 }
+
+type countingStrictBlockHashStore struct {
+	*blockbuffer.Buffer
+	strictCalls int
+	errAt       map[uint64]error
+}
+
+func (s *countingStrictBlockHashStore) BlockHashByNumberStrict(number uint64) (tcommon.Hash, bool, error) {
+	s.strictCalls++
+	if err := s.errAt[number]; err != nil {
+		return tcommon.Hash{}, true, err
+	}
+	return s.Buffer.BlockHashByNumberStrict(number)
+}
+
+func TestVMKVStoreBlockHashMemoPerBlockStrict(t *testing.T) {
+	kv := ethrawdb.NewMemoryDatabase()
+	b99 := testChainBlock(t, 99)
+	b100 := testChainBlock(t, 100)
+	buf := blockbuffer.New(kv)
+	buf.BeginBlock(b99.Hash(), b99.Number())
+	if err := rawdb.WriteBlock(buf, b99); err != nil {
+		t.Fatal(err)
+	}
+	buf.CommitBlock()
+	buf.BeginBlock(b100.Hash(), b100.Number())
+	if err := rawdb.WriteBlock(buf, b100); err != nil {
+		t.Fatal(err)
+	}
+
+	counting := &countingStrictBlockHashStore{
+		Buffer: buf,
+		errAt:  map[uint64]error{98: rawdb.ErrNotInAncient},
+	}
+	var memo vmBlockHashMemo
+	memo.reset(100)
+	store := vmKVStore{
+		BufferedKVStore: counting,
+		chaindb:         rawdb.NewChainDB(kv, rawdb.NoopAncient{}),
+		blockHashMemo:   &memo,
+	}
+
+	// Ancestor < 100 hits strict lookup once, then serves from per-block memo.
+	for i := 0; i < 5; i++ {
+		got, found, err := store.BlockHashByNumberStrict(99)
+		if err != nil || !found || got != b99.Hash() {
+			t.Fatalf("call %d: got=%x found=%v err=%v", i, got, found, err)
+		}
+	}
+	if counting.strictCalls != 1 {
+		t.Fatalf("ancestor strict calls = %d, want 1", counting.strictCalls)
+	}
+
+	// Current block (>= 100) must never be served from or stored in the memo.
+	for i := 0; i < 2; i++ {
+		got, found, err := store.BlockHashByNumberStrict(100)
+		if err != nil || !found || got != b100.Hash() {
+			t.Fatalf("current block call %d: got=%x found=%v err=%v", i, got, found, err)
+		}
+	}
+	if counting.strictCalls != 3 {
+		t.Fatalf("current block must bypass memo: strictCalls=%d, want 3", counting.strictCalls)
+	}
+
+	// Strict errors must propagate and never be cached.
+	for i := 0; i < 2; i++ {
+		if _, _, err := store.BlockHashByNumberStrict(98); err == nil {
+			t.Fatalf("expected error on corrupt block 98 (call %d)", i)
+		}
+	}
+	if counting.strictCalls != 5 {
+		t.Fatalf("errors must not be cached: strictCalls=%d, want 5", counting.strictCalls)
+	}
+
+	// Resetting for the next block invalidates prior entries cleanly.
+	memo.reset(101)
+	if got, found, err := store.BlockHashByNumberStrict(99); err != nil || !found || got != b99.Hash() {
+		t.Fatalf("after reset: got=%x found=%v err=%v", got, found, err)
+	}
+	if counting.strictCalls != 6 {
+		t.Fatalf("after reset strict calls = %d, want 6", counting.strictCalls)
+	}
+}
