@@ -244,8 +244,170 @@ type layer struct {
 	// one in-memory point tombstone per durable row.
 	rangeDeleteMu sync.Mutex
 	rangeDeletes  atomic.Pointer[[]layerRangeDelete]
-	approxBytes   atomic.Int64
-	shards        [layerShardCount]layerShard
+	// prefixSnap holds a lock-free immutable layer-wide index for committed
+	// layers queried via NewStateKVLatestIterator. States: nil (unbuilt),
+	// layerPrefixSnapBuilding (sentinel while building), or a published snapshot.
+	// Any mutation to a key matching *prefixSchema stores nil under the shard
+	// lock so an in-flight build's final CAS(building, snap) fails cleanly.
+	prefixSnapMu sync.Mutex
+	prefixSchema atomic.Pointer[string]
+	prefixSnap   atomic.Pointer[layerPrefixBucketSnapshot]
+	approxBytes  atomic.Int64
+	shards       [layerShardCount]layerShard
+}
+
+type layerPrefixBucketEntry struct {
+	key     string
+	value   []byte
+	deleted bool
+}
+
+type layerPrefixBucketSnapshot struct {
+	prefix  string
+	offsets [257]uint32
+	entries []layerPrefixBucketEntry
+}
+
+var layerPrefixSnapBuilding = new(layerPrefixBucketSnapshot)
+
+const prefixBucketScratchMaxPoolCap = 4096
+
+type prefixBucketBuildScratch struct {
+	entries []layerPrefixBucketEntry
+}
+
+var prefixBucketBuildScratchPool = sync.Pool{
+	New: func() any {
+		return &prefixBucketBuildScratch{
+			entries: make([]layerPrefixBucketEntry, 0, 256),
+		}
+	},
+}
+
+func (l *layer) invalidatePrefixSnapForKey(key string) {
+	if ps := l.prefixSchema.Load(); ps != nil && strings.HasPrefix(key, *ps) {
+		l.prefixSnap.Store(nil)
+	}
+}
+
+func (l *layer) invalidatePrefixSnapForKeyPrefix(prefix []byte) {
+	ps := l.prefixSchema.Load()
+	if ps == nil {
+		return
+	}
+	schema := *ps
+	if len(prefix) == 0 {
+		l.prefixSnap.Store(nil)
+		return
+	}
+	p := unsafe.String(unsafe.SliceData(prefix), len(prefix))
+	if len(p) >= len(schema) {
+		if strings.HasPrefix(p, schema) {
+			l.prefixSnap.Store(nil)
+		}
+	} else if strings.HasPrefix(schema, p) {
+		l.prefixSnap.Store(nil)
+	}
+}
+
+// ensurePrefixBucketSnapshot returns a lock-free immutable account-bucket index
+// covering all shards of a committed layer for schema. Returns (nil, false) if
+// another schema owns the layer snapshot or a concurrent matching mutation
+// invalidated the build, allowing the caller to fall back cleanly to shard scans.
+func (l *layer) ensurePrefixBucketSnapshot(schema string) (*layerPrefixBucketSnapshot, bool) {
+	if snap := l.prefixSnap.Load(); snap != nil && snap != layerPrefixSnapBuilding {
+		if snap.prefix == schema {
+			return snap, true
+		}
+		return nil, false
+	}
+	l.prefixSnapMu.Lock()
+	defer l.prefixSnapMu.Unlock()
+	if snap := l.prefixSnap.Load(); snap != nil && snap != layerPrefixSnapBuilding {
+		if snap.prefix == schema {
+			return snap, true
+		}
+		return nil, false
+	}
+	ps := l.prefixSchema.Load()
+	if ps == nil {
+		owned := strings.Clone(schema)
+		l.prefixSchema.Store(&owned)
+		ps = &owned
+	} else if *ps != schema {
+		return nil, false
+	}
+	if !l.prefixSnap.CompareAndSwap(nil, layerPrefixSnapBuilding) {
+		if snap := l.prefixSnap.Load(); snap != nil && snap != layerPrefixSnapBuilding && snap.prefix == schema {
+			return snap, true
+		}
+		return nil, false
+	}
+	done := false
+	defer func() {
+		if !done {
+			l.prefixSnap.CompareAndSwap(layerPrefixSnapBuilding, nil)
+		}
+	}()
+	prefix := *ps
+	prefixLen := len(prefix)
+	var counts [256]uint32
+	scratch := prefixBucketBuildScratchPool.Get().(*prefixBucketBuildScratch)
+	matched := scratch.entries[:0]
+	defer func() {
+		clear(matched)
+		if cap(matched) <= prefixBucketScratchMaxPoolCap {
+			scratch.entries = matched[:0]
+			prefixBucketBuildScratchPool.Put(scratch)
+		} else {
+			scratch.entries = nil
+		}
+	}()
+	for shardNum := range l.shards {
+		s := &l.shards[shardNum]
+		if s.flags.Load()&layerShardFlagNonEmpty == 0 {
+			continue
+		}
+		s.mu.RLock()
+		for key, val := range s.writes {
+			if len(key) <= prefixLen || !strings.HasPrefix(key, prefix) {
+				continue
+			}
+			counts[key[prefixLen]]++
+			matched = append(matched, layerPrefixBucketEntry{key: key, value: val})
+		}
+		if len(s.deletes) != 0 {
+			for key := range s.deletes {
+				if len(key) <= prefixLen || !strings.HasPrefix(key, prefix) {
+					continue
+				}
+				counts[key[prefixLen]]++
+				matched = append(matched, layerPrefixBucketEntry{key: key, deleted: true})
+			}
+		}
+		s.mu.RUnlock()
+	}
+	snap := &layerPrefixBucketSnapshot{prefix: prefix}
+	if len(matched) > 0 {
+		for b := 0; b < 256; b++ {
+			snap.offsets[b+1] = snap.offsets[b] + counts[b]
+		}
+		entries := make([]layerPrefixBucketEntry, len(matched))
+		next := snap.offsets
+		for _, e := range matched {
+			bucket := e.key[prefixLen]
+			pos := next[bucket]
+			entries[pos] = e
+			next[bucket] = pos + 1
+		}
+		snap.entries = entries
+	}
+	if !l.prefixSnap.CompareAndSwap(layerPrefixSnapBuilding, snap) {
+		done = true
+		return nil, false
+	}
+	done = true
+	return snap, true
 }
 
 type layerRangeDelete struct {
@@ -972,14 +1134,14 @@ func (s *ReadSnapshot) NewIterator(prefix, start []byte) ethdb.Iterator {
 	if s == nil || s.closed.Load() || s.view == nil || s.base == nil {
 		return &bufferIterator{err: ErrNotFound}
 	}
-	overlay := newOverlayState()
+	var overlay overlayState
 	for i := len(s.view.inflight) - 1; i >= 0; i-- {
 		overlay.walk(s.view.inflight[i], prefix, start)
 	}
 	for i := len(s.view.layers) - 1; i >= 0; i-- {
 		overlay.walk(s.view.layers[i], prefix, start)
 	}
-	return finishIteratorWithBase(s.base, overlay, prefix, start)
+	return finishIteratorWithBase(s.base, &overlay, prefix, start)
 }
 
 func (s *ReadSnapshot) SeekPrefix(prefix, start []byte) (key, value []byte, ok bool, err error) {
@@ -1069,16 +1231,22 @@ func (s *ReadSnapshot) NewStateKVLatestIterator(schemaPrefix []byte, accountID c
 	if s == nil || s.closed.Load() || s.view == nil || s.base == nil {
 		return &bufferIterator{err: ErrNotFound}
 	}
-	overlay := newOverlayState()
-	schema := string(schemaPrefix)
-	physical := unsafe.String(unsafe.SliceData(physicalPrefix), len(physicalPrefix))
+	var overlay overlayState
+	var schema string
+	if len(schemaPrefix) != 0 {
+		schema = unsafe.String(unsafe.SliceData(schemaPrefix), len(schemaPrefix))
+	}
+	var physical string
+	if len(physicalPrefix) != 0 {
+		physical = unsafe.String(unsafe.SliceData(physicalPrefix), len(physicalPrefix))
+	}
 	for i := len(s.view.inflight) - 1; i >= 0; i-- {
 		overlay.walkPrefixBucket(s.view.inflight[i], schema, accountID[0], physical)
 	}
 	for i := len(s.view.layers) - 1; i >= 0; i-- {
 		overlay.walkPrefixBucket(s.view.layers[i], schema, accountID[0], physical)
 	}
-	return finishIteratorWithBase(s.base, overlay, physicalPrefix, nil)
+	return finishIteratorWithBase(s.base, &overlay, physicalPrefix, nil)
 }
 
 func (s *ReadSnapshot) Close() error {
@@ -1102,15 +1270,149 @@ type bufferBatchOp struct {
 	target           *layer
 }
 
+type bufferBatchTargetRun struct {
+	target *layer
+	start  int
+	end    int
+	size   int
+}
+
 type bufferBatch struct {
 	parent               *Buffer
 	ops                  []bufferBatchOp
+	head                 int
+	runs                 []bufferBatchTargetRun
+	runHead              int
 	size                 int
 	closed               bool
 	lastOpLayer          uint64
 	hasLastOpLayer       bool
 	minRemainingLayer    uint64
 	hasMinRemainingLayer bool
+}
+
+func (b *bufferBatch) appendOp(op bufferBatchOp, opSize int) {
+	b.recordOpLayer(op.target)
+	if len(b.ops) == cap(b.ops) && b.head > 0 && b.head >= cap(b.ops)/4 {
+		b.compactPrefix()
+	}
+	idx := len(b.ops)
+	b.ops = append(b.ops, op)
+	b.size += opSize
+	if n := len(b.runs); n > b.runHead && b.runs[n-1].target == op.target && b.runs[n-1].end == idx {
+		b.runs[n-1].end = idx + 1
+		b.runs[n-1].size += opSize
+		return
+	}
+	if len(b.runs) == cap(b.runs) && b.runHead > 0 && b.runHead >= cap(b.runs)/4 {
+		b.compactRuns()
+	}
+	b.runs = append(b.runs, bufferBatchTargetRun{
+		target: op.target,
+		start:  idx,
+		end:    idx + 1,
+		size:   opSize,
+	})
+}
+
+func (b *bufferBatch) compactRuns() {
+	if b.runHead == 0 {
+		return
+	}
+	rem := len(b.runs) - b.runHead
+	copy(b.runs[:rem], b.runs[b.runHead:])
+	clear(b.runs[rem:])
+	b.runs = b.runs[:rem]
+	b.runHead = 0
+}
+
+func (b *bufferBatch) compactPrefix() {
+	if b.head == 0 {
+		b.compactRuns()
+		return
+	}
+	oldHead := b.head
+	remOps := len(b.ops) - oldHead
+	copy(b.ops[:remOps], b.ops[oldHead:])
+	clear(b.ops[remOps:])
+	b.ops = b.ops[:remOps]
+	b.head = 0
+
+	remRuns := len(b.runs) - b.runHead
+	if remRuns > 0 {
+		for i := 0; i < remRuns; i++ {
+			r := b.runs[b.runHead+i]
+			r.start -= oldHead
+			r.end -= oldHead
+			b.runs[i] = r
+		}
+		clear(b.runs[remRuns:])
+		b.runs = b.runs[:remRuns]
+	} else {
+		clear(b.runs)
+		b.runs = b.runs[:0]
+	}
+	b.runHead = 0
+}
+
+// ensureRunsValid performs an O(runs) structural validation so direct whitebox
+// construction or endpoint swaps of b.ops transparently rebuild b.runs.
+func (b *bufferBatch) ensureRunsValid() {
+	if b.head < 0 {
+		b.head = 0
+	}
+	if b.head >= len(b.ops) {
+		if b.head > 0 {
+			b.ops = b.ops[:0]
+			b.head = 0
+		}
+		if len(b.runs) > 0 {
+			clear(b.runs)
+			b.runs = b.runs[:0]
+		}
+		b.runHead = 0
+		return
+	}
+	valid := b.runHead >= 0 && b.runHead < len(b.runs) &&
+		b.runs[b.runHead].start == b.head &&
+		b.runs[len(b.runs)-1].end == len(b.ops)
+	if valid {
+		prevEnd := b.head
+		for i := b.runHead; i < len(b.runs); i++ {
+			r := b.runs[i]
+			if r.start != prevEnd || r.end <= r.start || r.end > len(b.ops) ||
+				b.ops[r.start].target != r.target ||
+				b.ops[r.end-1].target != r.target {
+				valid = false
+				break
+			}
+			prevEnd = r.end
+		}
+	}
+	if !valid {
+		b.rebuildRuns()
+	}
+}
+
+func (b *bufferBatch) rebuildRuns() {
+	clear(b.runs)
+	b.runs = b.runs[:0]
+	b.runHead = 0
+	for i := b.head; i < len(b.ops); i++ {
+		op := b.ops[i]
+		opSize := bufferBatchOpSize(op)
+		if n := len(b.runs); n > 0 && b.runs[n-1].target == op.target {
+			b.runs[n-1].end = i + 1
+			b.runs[n-1].size += opSize
+			continue
+		}
+		b.runs = append(b.runs, bufferBatchTargetRun{
+			target: op.target,
+			start:  i,
+			end:    i + 1,
+			size:   opSize,
+		})
+	}
 }
 
 func (b *bufferBatch) recordOpLayer(target *layer) {
@@ -1457,9 +1759,7 @@ func (b *bufferBatch) Put(key, value []byte) error {
 	k := string(key)
 	v := append([]byte(nil), value...)
 	target := b.parent.activeLayer()
-	b.recordOpLayer(target)
-	b.ops = append(b.ops, bufferBatchOp{key: k, value: v, target: target})
-	b.size += len(k) + len(v)
+	b.appendOp(bufferBatchOp{key: k, value: v, target: target}, len(k)+len(v))
 	return nil
 }
 
@@ -1473,9 +1773,7 @@ func (b *bufferBatch) PutStateKVLatest(prefix []byte, accountID common.AccountID
 	k := joinStateKVLatestKey(prefix, accountID, generation, domain, logicalKey)
 	v := append([]byte(nil), value...)
 	target := b.parent.activeLayer()
-	b.recordOpLayer(target)
-	b.ops = append(b.ops, bufferBatchOp{key: k, value: v, target: target})
-	b.size += len(k) + len(v)
+	b.appendOp(bufferBatchOp{key: k, value: v, target: target}, len(k)+len(v))
 	return nil
 }
 
@@ -1487,9 +1785,7 @@ func (b *bufferBatch) PutStateKVLatestOwnedValue(prefix []byte, accountID common
 	}
 	k := joinStateKVLatestKey(prefix, accountID, generation, domain, logicalKey)
 	target := b.parent.activeLayer()
-	b.recordOpLayer(target)
-	b.ops = append(b.ops, bufferBatchOp{key: k, value: value, target: target})
-	b.size += len(k) + len(value)
+	b.appendOp(bufferBatchOp{key: k, value: value, target: target}, len(k)+len(value))
 	return nil
 }
 
@@ -1503,9 +1799,7 @@ func (b *bufferBatch) PutOwnedValue(key, value []byte) error {
 	}
 	k := string(key)
 	target := b.parent.activeLayer()
-	b.recordOpLayer(target)
-	b.ops = append(b.ops, bufferBatchOp{key: k, value: value, target: target})
-	b.size += len(k) + len(value)
+	b.appendOp(bufferBatchOp{key: k, value: value, target: target}, len(k)+len(value))
 	return nil
 }
 
@@ -1517,9 +1811,7 @@ func (b *bufferBatch) PutStringOwnedValue(key string, value []byte) error {
 		return errors.New("blockbuffer: batch closed")
 	}
 	target := b.parent.activeLayer()
-	b.recordOpLayer(target)
-	b.ops = append(b.ops, bufferBatchOp{key: key, value: value, target: target})
-	b.size += len(key) + len(value)
+	b.appendOp(bufferBatchOp{key: key, value: value, target: target}, len(key)+len(value))
 	return nil
 }
 
@@ -1537,7 +1829,6 @@ func (b *bufferBatch) PutOwnedKeyValue(key, value []byte) error {
 		k = unsafe.String(unsafe.SliceData(key), len(key))
 	}
 	target := b.parent.activeLayer()
-	b.recordOpLayer(target)
 	op := bufferBatchOp{key: k, value: value, target: target}
 	if target != nil {
 		s := target.shardForString(k)
@@ -1546,8 +1837,7 @@ func (b *bufferBatch) PutOwnedKeyValue(key, value []byte) error {
 		s.mu.Unlock()
 		op.reservedOwnedPut = true
 	}
-	b.ops = append(b.ops, op)
-	b.size += len(k) + len(value)
+	b.appendOp(op, len(k)+len(value))
 	return nil
 }
 
@@ -1557,9 +1847,7 @@ func (b *bufferBatch) Delete(key []byte) error {
 	}
 	k := string(key)
 	target := b.parent.activeLayer()
-	b.recordOpLayer(target)
-	b.ops = append(b.ops, bufferBatchOp{delete: true, key: k, target: target})
-	b.size += len(k)
+	b.appendOp(bufferBatchOp{delete: true, key: k, target: target}, len(k))
 	return nil
 }
 
@@ -1570,9 +1858,7 @@ func (b *bufferBatch) DeleteStateKVLatest(prefix []byte, accountID common.Accoun
 	}
 	k := joinStateKVLatestKey(prefix, accountID, generation, domain, logicalKey)
 	target := b.parent.activeLayer()
-	b.recordOpLayer(target)
-	b.ops = append(b.ops, bufferBatchOp{delete: true, key: k, target: target})
-	b.size += len(k)
+	b.appendOp(bufferBatchOp{delete: true, key: k, target: target}, len(k))
 	return nil
 }
 
@@ -1595,7 +1881,7 @@ func (b *bufferBatch) Write() error {
 	// different layers (foreground/worker) proceed concurrently.
 	b.parent.mu.RLock()
 	defer b.parent.mu.RUnlock()
-	for i := range b.ops {
+	for i := b.head; i < len(b.ops); i++ {
 		op := &b.ops[i]
 		target := op.target
 		if target == nil {
@@ -1635,6 +1921,7 @@ func applyBatchOpToLayer(target *layer, op *bufferBatchOp) {
 			s.deletes = make(map[string]struct{})
 		}
 		s.deletes[k] = struct{}{}
+		target.invalidatePrefixSnapForKey(k)
 		return
 	}
 	delete(s.deletes, k)
@@ -1646,6 +1933,7 @@ func applyBatchOpToLayer(target *layer, op *bufferBatchOp) {
 		s.writes = make(map[string][]byte)
 	}
 	s.writes[k] = op.value
+	target.invalidatePrefixSnapForKey(k)
 }
 
 func releaseBatchOpReservation(op *bufferBatchOp) {
@@ -1717,53 +2005,56 @@ func (b *bufferBatch) writeFiltered(matchCommitted func(*layer) bool, dropStale 
 	}
 }
 
-// writeFilteredAttempt holds mu from the all-ops preflight through publication.
+const (
+	batchRunKeep uint8 = iota
+	batchRunApply
+	batchRunDrop
+)
+
+// writeFilteredAttempt holds mu from the all-runs preflight through publication.
 // The defer keeps the lock releasable if a map/shard helper panics, matching the
 // original writeFiltered lock lifetime. The caller waits only after it returns.
 func (b *bufferBatch) writeFilteredAttempt(matchCommitted func(*layer) bool, dropStale bool) (<-chan struct{}, int, error) {
+	if b.head == len(b.ops) {
+		if b.head > 0 {
+			b.ops = b.ops[:0]
+			b.head = 0
+		}
+		if len(b.runs) > 0 {
+			clear(b.runs)
+			b.runs = b.runs[:0]
+		}
+		b.runHead = 0
+		b.size = 0
+		b.minRemainingLayer = 0
+		b.hasMinRemainingLayer = false
+		return nil, 0, nil
+	}
+	b.ensureRunsValid()
+
 	b.parent.mu.RLock()
 	defer b.parent.mu.RUnlock()
-	// A batch can include both a layer currently being flushed and newer
-	// committed layers. Preflight the whole batch before applying any op: if a
-	// matched target is in the flush prefix, wait outside mu and then reclassify
-	// it after the flush either drops or retains it. The RLock makes preflight
-	// atomic with FlushUpTo's marking step and final prefix drop.
-	if b.parent.activeFlushDone != nil {
-		for i := range b.ops {
-			target := b.ops[i].target
-			if target == nil {
-				target = b.parent.newestInflightLocked()
-			}
-			if target == nil {
-				continue
-			}
-			state := b.parent.layerStateLocked(target)
-			// Retain the old all-or-nothing stale-target validation before
-			// compacting ops or consuming owned reservations.
-			if !dropStale && state == layerDetached {
-				return nil, len(b.ops), errors.New("blockbuffer: batch target layer is no longer pending")
-			}
-			if state == layerCommitted && matchCommitted(target) && target.flushDone != nil {
-				return target.flushDone, len(b.ops), nil
-			}
-		}
-	} else if !dropStale {
-		// The common no-flush path keeps its original single validation scan,
-		// even for a large range-owned batch mostly kept for later.
-		for i := range b.ops {
-			target := b.ops[i].target
-			if target != nil && b.parent.layerStateLocked(target) == layerDetached {
-				return nil, len(b.ops), errors.New("blockbuffer: batch target layer is no longer pending")
-			}
-		}
+
+	activeRuns := b.runs[b.runHead:]
+	remainingCount := len(b.ops) - b.head
+	var stackActions [64]uint8
+	var actions []uint8
+	if len(activeRuns) <= len(stackActions) {
+		actions = stackActions[:len(activeRuns)]
+	} else {
+		actions = make([]uint8, len(activeRuns))
 	}
 
-	kept := b.ops[:0]
-	keptSize := 0
 	var (
+		hasActiveFlush      = b.parent.activeFlushDone != nil
+		newestInflight      = b.parent.newestInflightLocked()
+		keptSize            int
 		minRem              uint64
 		hasMinRem           bool
 		hasUnboundRemaining bool
+		prefixConsumedRuns  int
+		seenKeptRun         bool
+		hasInteriorConsumed bool
 	)
 	recordKept := func(target *layer) {
 		if target == nil {
@@ -1775,59 +2066,180 @@ func (b *bufferBatch) writeFilteredAttempt(matchCommitted func(*layer) bool, dro
 			hasMinRem = true
 		}
 	}
-	for i := range b.ops {
-		op := &b.ops[i]
-		target := op.target
+
+	// Preflight and classify every target run in O(runs) instead of scanning
+	// every op. Since a run shares one captured target, all ops in a run share
+	// the exact same layer state, flush status, and match decision.
+	for i := range activeRuns {
+		r := activeRuns[i]
+		target := r.target
 		if target == nil {
-			target = b.parent.newestInflightLocked()
+			target = newestInflight
 		}
 		if target == nil {
 			if dropStale {
-				releaseBatchOpReservation(op)
-				continue
+				actions[i] = batchRunDrop
+				if !seenKeptRun {
+					prefixConsumedRuns++
+				} else {
+					hasInteriorConsumed = true
+				}
+			} else {
+				actions[i] = batchRunKeep
+				seenKeptRun = true
+				keptSize += r.size
+				recordKept(nil)
 			}
-			kept = append(kept, *op)
-			keptSize += bufferBatchOpSize(*op)
-			recordKept(nil)
 			continue
 		}
 		state := b.parent.layerStateLocked(target)
 		if state == layerDetached {
-			if dropStale {
-				releaseBatchOpReservation(op)
-				continue
+			if !dropStale {
+				return nil, remainingCount, errors.New("blockbuffer: batch target layer is no longer pending")
 			}
-			return nil, len(b.ops), errors.New("blockbuffer: batch target layer is no longer pending")
-		}
-		if state != layerCommitted || !matchCommitted(target) {
-			kept = append(kept, *op)
-			keptSize += bufferBatchOpSize(*op)
-			recordKept(target)
+			actions[i] = batchRunDrop
+			if !seenKeptRun {
+				prefixConsumedRuns++
+			} else {
+				hasInteriorConsumed = true
+			}
 			continue
 		}
-		applyBatchOpToLayer(target, op)
+		if state == layerCommitted && matchCommitted(target) {
+			if hasActiveFlush && target.flushDone != nil {
+				return target.flushDone, remainingCount, nil
+			}
+			actions[i] = batchRunApply
+			if !seenKeptRun {
+				prefixConsumedRuns++
+			} else {
+				hasInteriorConsumed = true
+			}
+			continue
+		}
+		actions[i] = batchRunKeep
+		seenKeptRun = true
+		keptSize += r.size
+		recordKept(target)
 	}
-	clear(b.ops[len(kept):])
-	b.ops = kept
+
+	setMinRemaining := func() {
+		if !hasUnboundRemaining && hasMinRem {
+			b.minRemainingLayer = minRem
+			b.hasMinRemainingLayer = true
+		} else {
+			b.minRemainingLayer = 0
+			b.hasMinRemainingLayer = false
+		}
+	}
+
+	// Fast path 1: nothing matched or dropped — zero op scans or copies.
+	if prefixConsumedRuns == 0 && !hasInteriorConsumed {
+		b.size = keptSize
+		setMinRemaining()
+		return nil, remainingCount, nil
+	}
+
+	// Fast path 2: monotonic prefix consumption — apply/drop only the leading
+	// matched runs and advance head/runHead without shifting any kept ops.
+	if !hasInteriorConsumed {
+		for i := 0; i < prefixConsumedRuns; i++ {
+			r := activeRuns[i]
+			if actions[i] == batchRunApply {
+				for j := r.start; j < r.end; j++ {
+					if b.ops[j].target != r.target {
+						panic("blockbuffer: batch target run mismatch")
+					}
+					applyBatchOpToLayer(r.target, &b.ops[j])
+				}
+			} else {
+				for j := r.start; j < r.end; j++ {
+					releaseBatchOpReservation(&b.ops[j])
+				}
+			}
+		}
+		newHead := activeRuns[prefixConsumedRuns-1].end
+		clear(b.ops[b.head:newHead])
+		b.head = newHead
+		newRunHead := b.runHead + prefixConsumedRuns
+		clear(b.runs[b.runHead:newRunHead])
+		b.runHead = newRunHead
+		b.size = keptSize
+		if b.head == len(b.ops) {
+			b.ops = b.ops[:0]
+			b.head = 0
+			b.runs = b.runs[:0]
+			b.runHead = 0
+		} else if b.head >= cap(b.ops)/2 && b.head >= 1024 {
+			b.compactPrefix()
+		} else if b.runHead >= cap(b.runs)/2 && b.runHead >= 64 {
+			b.compactRuns()
+		}
+		setMinRemaining()
+		return nil, len(b.ops) - b.head, nil
+	}
+
+	// General path: at least one run after a kept run was applied or dropped.
+	// Apply/drop matched runs and compact kept spans down to index 0.
+	writePos := 0
+	keptRuns := b.runs[:0]
+	for i := range activeRuns {
+		r := activeRuns[i]
+		switch actions[i] {
+		case batchRunApply:
+			for j := r.start; j < r.end; j++ {
+				if b.ops[j].target != r.target {
+					panic("blockbuffer: batch target run mismatch")
+				}
+				applyBatchOpToLayer(r.target, &b.ops[j])
+			}
+		case batchRunDrop:
+			for j := r.start; j < r.end; j++ {
+				releaseBatchOpReservation(&b.ops[j])
+			}
+		case batchRunKeep:
+			span := r.end - r.start
+			if writePos != r.start {
+				copy(b.ops[writePos:writePos+span], b.ops[r.start:r.end])
+			}
+			newStart := writePos
+			writePos += span
+			if n := len(keptRuns); n > 0 && keptRuns[n-1].target == r.target {
+				keptRuns[n-1].end = writePos
+				keptRuns[n-1].size += r.size
+			} else {
+				keptRuns = append(keptRuns, bufferBatchTargetRun{
+					target: r.target,
+					start:  newStart,
+					end:    writePos,
+					size:   r.size,
+				})
+			}
+		}
+	}
+	clear(b.ops[writePos:])
+	b.ops = b.ops[:writePos]
+	b.head = 0
+	clear(b.runs[len(keptRuns):])
+	b.runs = keptRuns
+	b.runHead = 0
 	b.size = keptSize
-	if !hasUnboundRemaining && hasMinRem {
-		b.minRemainingLayer = minRem
-		b.hasMinRemainingLayer = true
-	} else {
-		b.minRemainingLayer = 0
-		b.hasMinRemainingLayer = false
-	}
+	setMinRemaining()
 	return nil, len(b.ops), nil
 }
 
 func (b *bufferBatch) Reset() {
 	// Operations may retain caller-transferred key arenas and values. Clear the
 	// reusable backing slice so Reset releases them immediately.
-	for i := range b.ops {
+	for i := b.head; i < len(b.ops); i++ {
 		releaseBatchOpReservation(&b.ops[i])
 	}
-	clear(b.ops)
+	clear(b.ops[b.head:])
 	b.ops = b.ops[:0]
+	b.head = 0
+	clear(b.runs[b.runHead:])
+	b.runs = b.runs[:0]
+	b.runHead = 0
 	b.size = 0
 	b.lastOpLayer = 0
 	b.hasLastOpLayer = false
@@ -1836,7 +2248,8 @@ func (b *bufferBatch) Reset() {
 }
 
 func (b *bufferBatch) Replay(w ethdb.KeyValueWriter) error {
-	for _, op := range b.ops {
+	for i := b.head; i < len(b.ops); i++ {
+		op := &b.ops[i]
 		// Replay targets an arbitrary ethdb writer whose ownership contract may
 		// retain the key. Give it an owned []byte; the normal blockbuffer Write /
 		// WriteUpTo paths publish the batch-owned string without this conversion.
@@ -1855,12 +2268,15 @@ func (b *bufferBatch) Replay(w ethdb.KeyValueWriter) error {
 }
 
 func (b *bufferBatch) Close() {
-	for i := range b.ops {
+	for i := b.head; i < len(b.ops); i++ {
 		releaseBatchOpReservation(&b.ops[i])
 	}
 	b.closed = true
 	b.parent = nil
 	b.ops = nil
+	b.head = 0
+	b.runs = nil
+	b.runHead = 0
 	b.lastOpLayer = 0
 	b.hasLastOpLayer = false
 	b.minRemainingLayer = 0
@@ -4075,14 +4491,14 @@ func (b *Buffer) NewIterator(prefix, start []byte) ethdb.Iterator {
 	// committed newest→oldest) from one immutable topology view. Step 2-4 (base
 	// merge + sort) are shared with LayerView via finishIterator.
 	view := b.loadReadView()
-	overlay := newOverlayState()
+	var overlay overlayState
 	for i := len(view.inflight) - 1; i >= 0; i-- {
 		overlay.walk(view.inflight[i], prefix, start)
 	}
 	for i := len(view.layers) - 1; i >= 0; i-- {
 		overlay.walk(view.layers[i], prefix, start)
 	}
-	return b.finishIterator(overlay, prefix, start)
+	return b.finishIterator(&overlay, prefix, start)
 }
 
 // SeekPrefix is the one-row counterpart of NewIterator. It preserves the same
@@ -4090,14 +4506,14 @@ func (b *Buffer) NewIterator(prefix, start []byte) ethdb.Iterator {
 // prefix before the caller can stop.
 func (b *Buffer) SeekPrefix(prefix, start []byte) (key, value []byte, ok bool, err error) {
 	view := b.loadReadView()
-	overlay := newOverlayState()
+	var overlay overlayState
 	for i := len(view.inflight) - 1; i >= 0; i-- {
 		overlay.walk(view.inflight[i], prefix, start)
 	}
 	for i := len(view.layers) - 1; i >= 0; i-- {
 		overlay.walk(view.layers[i], prefix, start)
 	}
-	return seekPrefixWithBase(b.base, overlay, prefix, start)
+	return seekPrefixWithBase(b.base, &overlay, prefix, start)
 }
 
 // NewStateKVLatestIterator is rawdb's optional structured iterator path. It
@@ -4106,16 +4522,22 @@ func (b *Buffer) SeekPrefix(prefix, start []byte) (key, value []byte, ok bool, e
 // generation, domain, and logical-prefix filtering is still applied below.
 func (b *Buffer) NewStateKVLatestIterator(schemaPrefix []byte, accountID common.AccountID, physicalPrefix []byte) ethdb.Iterator {
 	view := b.loadReadView()
-	overlay := newOverlayState()
-	schema := string(schemaPrefix)
-	physical := unsafe.String(unsafe.SliceData(physicalPrefix), len(physicalPrefix))
+	var overlay overlayState
+	var schema string
+	if len(schemaPrefix) != 0 {
+		schema = unsafe.String(unsafe.SliceData(schemaPrefix), len(schemaPrefix))
+	}
+	var physical string
+	if len(physicalPrefix) != 0 {
+		physical = unsafe.String(unsafe.SliceData(physicalPrefix), len(physicalPrefix))
+	}
 	for i := len(view.inflight) - 1; i >= 0; i-- {
 		overlay.walkPrefixBucket(view.inflight[i], schema, accountID[0], physical)
 	}
 	for i := len(view.layers) - 1; i >= 0; i-- {
 		overlay.walkPrefixBucket(view.layers[i], schema, accountID[0], physical)
 	}
-	return b.finishIterator(overlay, physicalPrefix, nil)
+	return b.finishIterator(&overlay, physicalPrefix, nil)
 }
 
 // overlayOp is one resolved overlay entry: a value write, or a tombstone.
@@ -4133,6 +4555,13 @@ type overlayState struct {
 }
 
 func newOverlayState() *overlayState { return &overlayState{m: make(map[string]overlayOp)} }
+
+func (o *overlayState) set(key string, op overlayOp) {
+	if o.m == nil {
+		o.m = make(map[string]overlayOp)
+	}
+	o.m[key] = op
+}
 
 // walk folds layer l into the overlay, keeping only keys in [prefix+start, …)
 // that have the given prefix. The caller's immutable read view keeps the layer
@@ -4238,11 +4667,11 @@ func (o *overlayState) addShardKeyLocked(s *layerShard, key string) {
 		return
 	}
 	if value, exists := s.writes[key]; exists {
-		o.m[key] = overlayOp{value: append([]byte(nil), value...)}
+		o.set(key, overlayOp{value: append([]byte(nil), value...)})
 		return
 	}
 	if _, deleted := s.deletes[key]; deleted {
-		o.m[key] = overlayOp{deleted: true}
+		o.set(key, overlayOp{deleted: true})
 	}
 }
 
@@ -4274,6 +4703,28 @@ func (o *overlayState) walkPrefixBucket(l *layer, schema string, bucket byte, ph
 	if l == nil {
 		return
 	}
+	if schema != "" && l.bloom.Load() != nil {
+		if snap, ok := l.ensurePrefixBucketSnapshot(schema); ok {
+			start, end := snap.offsets[int(bucket)], snap.offsets[int(bucket)+1]
+			if start != end {
+				for _, e := range snap.entries[start:end] {
+					if !strings.HasPrefix(e.key, physical) {
+						continue
+					}
+					if _, resolved := o.m[e.key]; resolved || o.rangeDeletesString(e.key) {
+						continue
+					}
+					if e.deleted {
+						o.set(e.key, overlayOp{deleted: true})
+					} else {
+						o.set(e.key, overlayOp{value: append([]byte(nil), e.value...)})
+					}
+				}
+			}
+			o.addLayerRanges(l)
+			return
+		}
+	}
 	for shardNum := range l.shards {
 		s := &l.shards[shardNum]
 		if l.bloom.Load() != nil && s.flags.Load()&layerShardFlagNonEmpty == 0 {
@@ -4290,11 +4741,11 @@ func (o *overlayState) walkPrefixBucket(l *layer, schema string, bucket byte, ph
 						continue
 					}
 					if value, exists := s.writes[key]; exists {
-						o.m[key] = overlayOp{value: append([]byte(nil), value...)}
+						o.set(key, overlayOp{value: append([]byte(nil), value...)})
 						continue
 					}
 					if _, deleted := s.deletes[key]; deleted {
-						o.m[key] = overlayOp{deleted: true}
+						o.set(key, overlayOp{deleted: true})
 					}
 				}
 				s.mu.RUnlock()
@@ -4304,13 +4755,13 @@ func (o *overlayState) walkPrefixBucket(l *layer, schema string, bucket byte, ph
 		}
 		s.mu.Lock()
 		if s.prefixBucketIndex == nil {
-			s.prefixBucketIndex = newLayerPrefixBucketIndex(schema)
+			s.prefixBucketIndex = newLayerPrefixBucketIndex(strings.Clone(schema))
 		}
 		index := s.prefixBucketIndex
 		if index.prefix == "" {
 			// A generic iterator may have created the shared key-index holder
 			// before the structured account iterator initializes its schema.
-			index.prefix = schema
+			index.prefix = strings.Clone(schema)
 		}
 		if index.prefix != schema {
 			s.mu.Unlock()
@@ -4329,11 +4780,11 @@ func (o *overlayState) walkPrefixBucket(l *layer, schema string, bucket byte, ph
 				continue
 			}
 			if value, exists := s.writes[key]; exists {
-				o.m[key] = overlayOp{value: append([]byte(nil), value...)}
+				o.set(key, overlayOp{value: append([]byte(nil), value...)})
 				continue
 			}
 			if _, deleted := s.deletes[key]; deleted {
-				o.m[key] = overlayOp{deleted: true}
+				o.set(key, overlayOp{deleted: true})
 			}
 		}
 		s.mu.Unlock()
@@ -4350,14 +4801,6 @@ func (b *Buffer) finishIterator(overlay *overlayState, prefix, start []byte) eth
 }
 
 func finishIteratorWithBase(base ethdb.KeyValueReader, overlay *overlayState, prefix, start []byte) ethdb.Iterator {
-	entries := make([]bufferIteratorEntry, 0, len(overlay.m))
-	for key, op := range overlay.m {
-		entries = append(entries, bufferIteratorEntry{key: key, value: op.value, deleted: op.deleted})
-	}
-	slices.SortFunc(entries, func(a, b bufferIteratorEntry) int {
-		return strings.Compare(a.key, b.key)
-	})
-
 	var baseIt ethdb.Iterator
 	if base != nil {
 		if iter, ok := base.(ethdb.Iteratee); ok {
@@ -4367,6 +4810,19 @@ func finishIteratorWithBase(base ethdb.KeyValueReader, overlay *overlayState, pr
 		// surfaced. This matches the contract that NewIterator on a reader
 		// with no iteration support cannot synthesize one.
 	}
+	if len(overlay.m) == 0 && len(overlay.ranges) == 0 {
+		if baseIt != nil {
+			return baseIt
+		}
+		return &bufferIterator{}
+	}
+	entries := make([]bufferIteratorEntry, 0, len(overlay.m))
+	for key, op := range overlay.m {
+		entries = append(entries, bufferIteratorEntry{key: key, value: op.value, deleted: op.deleted})
+	}
+	slices.SortFunc(entries, func(a, b bufferIteratorEntry) int {
+		return strings.Compare(a.key, b.key)
+	})
 	// Keep the base iterator lazy. Full latest-domain scans can cover tens of
 	// gigabytes, and materialising every base key/value here made a single
 	// iterator exceed the service's memory limit before its caller could consume

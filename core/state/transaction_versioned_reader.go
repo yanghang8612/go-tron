@@ -161,6 +161,9 @@ func (s *StateDB) hydrateTransactionVersionedAccount(addr tcommon.Address, obj *
 	}
 	if overlaid {
 		obj.invalidateAccountProto()
+		obj.blockStartLatest = nil
+		obj.blockStartLatestExists = false
+		obj.blockStartLatestLoaded = false
 	}
 	return obj
 }

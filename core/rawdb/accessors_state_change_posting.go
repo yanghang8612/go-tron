@@ -149,6 +149,10 @@ func decodeStateChangePostingInto(firstBlock uint64, value []byte, dst []uint64)
 	return blocks, nil
 }
 
+// singletonStateChangePostingValue is the immutable canonical encoding of a
+// single-block live posting frame (version=1, count=1).
+var singletonStateChangePostingValue = []byte{stateChangePostingValueVersion, 1}
+
 // writeStateChangePostingIndex publishes the live-block form. Bulk sync uses
 // stateChangePostingCollector below to combine up to 256 blocks per frame.
 func writeStateChangePostingIndex(db ethdb.KeyValueWriter, latestKey []byte, blockNum uint64) error {
@@ -157,14 +161,23 @@ func writeStateChangePostingIndex(db ethdb.KeyValueWriter, latestKey []byte, blo
 	// so any live-posting sweep activated concurrently cannot observe a new
 	// directory row or miss a newly written posting.
 	ObserveStateChangePostingWrite(hash)
+	if writer, ok := db.(keyPartsOwnedValueWriter); ok {
+		if err := writer.PutKeyPartsOwnedValue(stateChangeKeyDirectoryPrefix, latestKey, nil); err != nil {
+			return err
+		}
+		var suffix [sha256.Size + 8]byte
+		copy(suffix[:], hash[:])
+		binary.BigEndian.PutUint64(suffix[sha256.Size:], blockNum)
+		if err := writer.PutKeyPartsOwnedValue(stateChangePostingPrefix, suffix[:], singletonStateChangePostingValue); err != nil {
+			return err
+		}
+		ObserveStateChangePostingWrite(hash)
+		return nil
+	}
 	if err := db.Put(stateChangeKeyDirectoryKey(latestKey), nil); err != nil {
 		return err
 	}
-	value, err := encodeStateChangePosting([]uint64{blockNum})
-	if err != nil {
-		return err
-	}
-	if err := db.Put(stateChangePostingKey(hash, blockNum), value); err != nil {
+	if err := db.Put(stateChangePostingKey(hash, blockNum), singletonStateChangePostingValue); err != nil {
 		return err
 	}
 	ObserveStateChangePostingWrite(hash)

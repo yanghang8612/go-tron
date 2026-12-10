@@ -2568,7 +2568,10 @@ func (s *StateDB) setAccountKVResolved(obj *stateObject, domain kvdomains.KVDoma
 	if journal {
 		s.journal.append(s.journal.allocKVChange(obj.address, mk, dirty, prevDirty))
 	} else if s.changeSet.enabled && !s.changeSet.captureAtCommit {
-		s.domainChangeNoJournal = append(s.domainChangeNoJournal, kvChange{address: obj.address, mapKey: mk, hadEntry: dirty, prevEntry: prevDirty})
+		s.domainChangeNoJournalKVs = append(s.domainChangeNoJournalKVs, kvFinalDomainTouch{
+			journalPos: s.journal.length(),
+			change:     kvChange{address: obj.address, mapKey: mk, hadEntry: dirty, prevEntry: prevDirty},
+		})
 	}
 	var entry kvEntry
 	if ownedWrapped == nil {

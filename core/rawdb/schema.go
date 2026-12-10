@@ -926,15 +926,24 @@ func blockNumberHashKey(number uint64) []byte {
 }
 
 func blockStateRootKey(hash []byte) []byte {
-	return append(append([]byte{}, blockStateRootPrefix...), hash...)
+	k := make([]byte, len(blockStateRootPrefix)+len(hash))
+	copy(k, blockStateRootPrefix)
+	copy(k[len(blockStateRootPrefix):], hash)
+	return k
 }
 
 func txKey(hash []byte) []byte {
-	return append(append([]byte{}, txPrefix...), hash...)
+	k := make([]byte, len(txPrefix)+len(hash))
+	copy(k, txPrefix)
+	copy(k[len(txPrefix):], hash)
+	return k
 }
 
 func txInfoKey(hash []byte) []byte {
-	return append(append([]byte{}, txInfoPrefix...), hash...)
+	k := make([]byte, len(txInfoPrefix)+len(hash))
+	copy(k, txInfoPrefix)
+	copy(k[len(txInfoPrefix):], hash)
+	return k
 }
 
 func txInfoBlockKey(number uint64) []byte {

@@ -2,6 +2,7 @@ package blockbuffer
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
@@ -2559,5 +2560,201 @@ func TestBuffer_FlushUpToPreservesConcurrentCommit(t *testing.T) {
 	mustGet(t, b, []byte("dp-new"), []byte("v2"))
 	if pending := b.PendingBlocks(); len(pending) != 1 || pending[0] != bufHash(2) {
 		t.Fatalf("after flush: pending = %v, want [hash2]", pending)
+	}
+}
+
+func TestBufferBatchTargetRunsSlidingPrefixAndInterior(t *testing.T) {
+	base := rawdb.NewMemoryDatabase()
+	b := New(base)
+	batch := b.NewBatch().(*bufferBatch)
+
+	// Simulate a sliding 20-block window over 120 blocks to exercise both
+	// O(1) prefix consumption and amortized prefix compaction.
+	const (
+		totalBlocks = 120
+		window      = 20
+		opsPerBlock = 40
+	)
+	expected := make(map[string][]byte)
+	for num := uint64(1); num <= totalBlocks; num++ {
+		var h common.Hash
+		binary.BigEndian.PutUint64(h[:8], num)
+		b.BeginBlock(h, num)
+		for j := 0; j < opsPerBlock; j++ {
+			k := fmt.Sprintf("k-%04d-%02d", num, j)
+			v := []byte(fmt.Sprintf("v-%d-%d", num, j))
+			if j%7 == 0 {
+				if err := batch.PutOwnedValue([]byte(k), v); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := batch.Put([]byte(k), v); err != nil {
+					t.Fatal(err)
+				}
+			}
+			expected[k] = v
+		}
+		b.CommitBlock()
+
+		if num > window {
+			cutoff := num - window
+			rem, err := batch.WriteUpTo(cutoff)
+			if err != nil {
+				t.Fatalf("WriteUpTo(%d): %v", cutoff, err)
+			}
+			wantRem := window * opsPerBlock
+			if rem != wantRem {
+				t.Fatalf("block %d: remaining = %d, want %d", num, rem, wantRem)
+			}
+			minRem, ok := batch.MinRemainingLayerNumber()
+			if !ok || minRem != cutoff+1 {
+				t.Fatalf("block %d: MinRemainingLayerNumber = (%d,%v), want (%d,true)", num, minRem, ok, cutoff+1)
+			}
+			// Verify no-match WriteUpTo keeps state intact without scanning ops.
+			rem2, err := batch.WriteUpTo(cutoff)
+			if err != nil || rem2 != wantRem {
+				t.Fatalf("noop WriteUpTo(%d) = (%d,%v), want (%d,nil)", cutoff, rem2, err, wantRem)
+			}
+			if err := b.FlushUpTo(cutoff, base); err != nil {
+				t.Fatalf("FlushUpTo(%d): %v", cutoff, err)
+			}
+		}
+	}
+
+	// Verify Replay sees only unconsumed remaining ops (last `window` blocks).
+	replayDB := rawdb.NewMemoryDatabase()
+	if err := batch.Replay(replayDB); err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+	if _, err := replayDB.Get([]byte("k-0001-00")); err == nil {
+		t.Fatal("Replay emitted already-consumed op from block 1")
+	}
+	if got, err := replayDB.Get([]byte(fmt.Sprintf("k-%04d-00", totalBlocks))); err != nil || string(got) != fmt.Sprintf("v-%d-0", totalBlocks) {
+		t.Fatalf("Replay missing latest op: (%q,%v)", got, err)
+	}
+
+	// Drain remaining ops.
+	rem, err := batch.WriteCommitted(false)
+	if err != nil || rem != 0 {
+		t.Fatalf("final WriteCommitted = (%d,%v), want (0,nil)", rem, err)
+	}
+	if batch.ValueSize() != 0 {
+		t.Fatalf("drained ValueSize = %d, want 0", batch.ValueSize())
+	}
+	if _, ok := batch.MinRemainingLayerNumber(); ok {
+		t.Fatal("drained batch still reported MinRemainingLayerNumber")
+	}
+	for k, want := range expected {
+		mustGet(t, b, []byte(k), want)
+	}
+	batch.Close()
+
+	// Exercise interior consumption path:
+	// 1) Queue ops across layers 1, 2, 3 (committed), then DiscardBlock(layer 2)
+	//    and keep layer 3 > cutoff while layer 1 <= cutoff; WriteCommitted(true)
+	//    drops the detached interior layer 2 while keeping inflight layer 4.
+	// 2) Interleaved [layer3, layer1, layer3] via whitebox swap verifies
+	//    ensureRunsValid + interior apply + coalescing kept runs.
+	b2 := New(rawdb.NewMemoryDatabase())
+	batch2 := b2.NewBatch().(*bufferBatch)
+	b2.BeginBlock(bufHash(0x01), 1)
+	if err := batch2.Put([]byte("l1"), []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+	b2.CommitBlock()
+	b2.BeginBlock(bufHash(0x02), 2)
+	if err := batch2.Put([]byte("l2-stale"), []byte("v2")); err != nil {
+		t.Fatal(err)
+	}
+	b2.CommitBlock()
+	b2.BeginBlock(bufHash(0x03), 3)
+	if err := batch2.Put([]byte("l3-a"), []byte("v3a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch2.Put([]byte("l3-b"), []byte("v3b")); err != nil {
+		t.Fatal(err)
+	}
+	b2.CommitBlock()
+	// Reorder ops so layer 1 is in the interior between two layer 3 ops:
+	// [l3-a, l2-stale, l1, l3-b].
+	batch2.ops[0], batch2.ops[2] = batch2.ops[2], batch2.ops[0]
+	b2.DiscardBlock(bufHash(0x02))
+	// With dropStale=false, detached layer 2 must fail atomically without applying l1.
+	if rem, err := batch2.WriteUpTo(1); err == nil || rem != 4 {
+		t.Fatalf("strict interior stale WriteUpTo(1) = (%d,%v), want (4,err)", rem, err)
+	}
+	if _, err := b2.Get([]byte("l1")); err == nil {
+		t.Fatal("strict WriteUpTo applied op despite detached layer")
+	}
+	// With dropStale=true via writeFiltered (cutoff=1), l1 is applied, l2-stale is
+	// dropped, and both l3-a and l3-b remain coalesced.
+	if rem, err := batch2.writeFiltered(func(l *layer) bool { return l.number <= 1 }, true); err != nil || rem != 2 {
+		t.Fatalf("interior dropStale writeFiltered = (%d,%v), want (2,nil)", rem, err)
+	}
+	mustGet(t, b2, []byte("l1"), []byte("v1"))
+	if _, err := b2.Get([]byte("l2-stale")); err == nil {
+		t.Fatal("detached layer 2 op was not dropped")
+	}
+	if minRem, ok := batch2.MinRemainingLayerNumber(); !ok || minRem != 3 {
+		t.Fatalf("interior MinRemaining = (%d,%v), want (3,true)", minRem, ok)
+	}
+	if len(batch2.runs) != 1 || batch2.runs[0].end-batch2.runs[0].start != 2 {
+		t.Fatalf("expected coalesced single remaining run of len 2, got %+v", batch2.runs)
+	}
+	rem, err = batch2.WriteCommitted(false)
+	if err != nil || rem != 0 {
+		t.Fatalf("remaining WriteCommitted = (%d,%v), want (0,nil)", rem, err)
+	}
+	mustGet(t, b2, []byte("l3-a"), []byte("v3a"))
+	mustGet(t, b2, []byte("l3-b"), []byte("v3b"))
+	batch2.Close()
+}
+
+func BenchmarkBufferBatchWriteUpToSlidingWindow(b *testing.B) {
+	const (
+		window      = 20
+		opsPerBlock = 250
+	)
+	keys := make([]string, opsPerBlock)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("state-kv-latest-v2-win-%06d", i)
+	}
+	val := []byte("value-payload-32-bytes-012345678")
+
+	base := rawdb.NewMemoryDatabase()
+	buf := New(base)
+	batch := buf.NewBatch().(*bufferBatch)
+	nextNum := uint64(1)
+	for i := 0; i < window; i++ {
+		var h common.Hash
+		binary.BigEndian.PutUint64(h[:8], nextNum)
+		buf.BeginBlock(h, nextNum)
+		for _, k := range keys {
+			_ = batch.PutStringOwnedValue(k, val)
+		}
+		buf.CommitBlock()
+		nextNum++
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var h common.Hash
+		binary.BigEndian.PutUint64(h[:8], nextNum)
+		buf.BeginBlock(h, nextNum)
+		for _, k := range keys {
+			_ = batch.PutStringOwnedValue(k, val)
+		}
+		buf.CommitBlock()
+		cutoff := nextNum - window
+		if _, err := batch.WriteUpTo(cutoff); err != nil {
+			b.Fatal(err)
+		}
+		buf.DiscardBlock(func() common.Hash {
+			var old common.Hash
+			binary.BigEndian.PutUint64(old[:8], cutoff)
+			return old
+		}())
+		nextNum++
 	}
 }

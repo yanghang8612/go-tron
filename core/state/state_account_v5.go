@@ -98,3 +98,58 @@ func appendStateAccountV5Fields(dst, core []byte, root tcommon.Hash, generation 
 	dst = appendRLPBytes(dst, core)
 	return appendStateAccountV5Trailer(dst, root, generation, hash, reference)
 }
+
+// isCanonicalFlatStateAccountV5 reports whether data is already a canonical
+// version-5 flat AccountLatest envelope with EmptyKVRoot, matching the exact
+// output of appendStateAccountV5Fields(nil, core, EmptyKVRoot, gen, codeHash).
+func isCanonicalFlatStateAccountV5(data []byte) bool {
+	content, trailing, err := rlp.SplitList(data)
+	if err != nil || len(trailing) != 0 {
+		return false
+	}
+	version, content, err := rlp.SplitUint64(content)
+	if err != nil || version != StateAccountVersion {
+		return false
+	}
+	core, content, err := rlp.SplitString(content)
+	if err != nil || !types.IsAccountStorageCoreV4(core) {
+		return false
+	}
+	// Canonical flat V5 elides EmptyKVRoot as empty RLP bytes (0x80).
+	root, content, err := rlp.SplitString(content)
+	if err != nil || len(root) != 0 {
+		return false
+	}
+	_, content, err = rlp.SplitUint64(content)
+	if err != nil {
+		return false
+	}
+	codeHash, content, err := rlp.SplitString(content)
+	if err != nil || len(content) != 0 {
+		return false
+	}
+	switch len(codeHash) {
+	case 0:
+		return true
+	case 1:
+		if codeHash[0] == stateAccountV5EmptyCodeHashReference {
+			return true
+		}
+		if codeHash[0] != stateAccountV5CoreCodeHashReference {
+			return false
+		}
+		inner, err := types.AccountStorageCoreV4CodeHash(core)
+		if err != nil || len(inner) != tcommon.HashLength {
+			return false
+		}
+		var h tcommon.Hash
+		copy(h[:], inner)
+		return h != (tcommon.Hash{}) && h != stateAccountV5EmptyCodeHash
+	case tcommon.HashLength:
+		var h tcommon.Hash
+		copy(h[:], codeHash)
+		return h != (tcommon.Hash{}) && h != stateAccountV5EmptyCodeHash && !stateAccountV5ReferencesCodeHash(core, h)
+	default:
+		return false
+	}
+}

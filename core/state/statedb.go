@@ -274,9 +274,11 @@ type StateDB struct {
 	// transaction, including restricted operations that keep the account.
 	selfDestructMarks map[tcommon.Address]struct{}
 
-	// domainChangeNoJournal mirrors block-final writes that intentionally
-	// bypass the snapshot/revert journal but still need temporal change rows.
-	domainChangeNoJournal []journalChange
+	// domainChangeNoJournalAccounts and domainChangeNoJournalKVs mirror
+	// block-final writes that intentionally bypass the snapshot/revert journal
+	// but still need temporal change rows without interface boxing.
+	domainChangeNoJournalAccounts []accountFinalDomainTouch
+	domainChangeNoJournalKVs      []kvFinalDomainTouch
 
 	dynProps *DynamicProperties
 
@@ -1202,6 +1204,14 @@ func (s *StateDB) SetDomainChangeSetWriter(writer ethdb.KeyValueWriter, blockNum
 // without changing the persisted StateTxRange contract.
 func (s *StateDB) SetDomainChangeSetWriterRange(writer ethdb.KeyValueWriter, blockNum uint64, blockHash tcommon.Hash, beginTxNum, endTxNum uint64) {
 	scratch := s.changeSet.scratch
+	if len(s.domainChangeNoJournalAccounts) > 0 {
+		clear(s.domainChangeNoJournalAccounts)
+		s.domainChangeNoJournalAccounts = s.domainChangeNoJournalAccounts[:0]
+	}
+	if len(s.domainChangeNoJournalKVs) > 0 {
+		clear(s.domainChangeNoJournalKVs)
+		s.domainChangeNoJournalKVs = s.domainChangeNoJournalKVs[:0]
+	}
 	if writer == nil {
 		s.changeSet = domainChangeSetCapture{scratch: scratch}
 		return
@@ -3000,23 +3010,51 @@ func (s *StateDB) AddAllowanceFinalReward(addr tcommon.Address, amount int64) {
 	if obj == nil {
 		return
 	}
-	if s.changeSet.enabled {
+	if s.changeSet.enabled && !s.changeSet.captureAtCommit {
 		var prevLatest []byte
-		if latest, exists, err := encodeAccountLatestObject(obj, true); err == nil && exists {
-			prevLatest = latest
+		if obj.blockStartLatestLoaded && obj.blockStartLatestExists && len(obj.blockStartLatest) > 0 &&
+			!obj.accountDirty && !obj.created && !obj.codeDirty && !obj.accountKVGenerationDirty &&
+			!obj.deleted && !obj.selfDestructed && isCanonicalFlatStateAccountV5(obj.blockStartLatest) {
+			prevLatest = obj.blockStartLatest
+		} else if encoded, exists := s.encodeAccountLatestIntoJournalArena(obj); exists {
+			prevLatest = encoded
 		}
-		s.domainChangeNoJournal = append(s.domainChangeNoJournal, accountChange{
-			address:          addr,
-			prevLatest:       prevLatest,
-			prevDeleted:      obj.deleted,
-			prevCreated:      obj.created,
-			prevSelfDestruct: obj.selfDestructed,
+		s.domainChangeNoJournalAccounts = append(s.domainChangeNoJournalAccounts, accountFinalDomainTouch{
+			journalPos:  s.journal.length(),
+			address:     addr,
+			prevLatest:  prevLatest,
+			prevDeleted: obj.deleted,
 		})
 	}
 	obj.account.SetAllowance(obj.account.Allowance() + amount)
 	obj.invalidateAccountProto()
 	obj.accountDirty = true
 	obj.markDirty()
+}
+
+// encodeAccountLatestIntoJournalArena serializes obj's current flat V5
+// AccountLatest pre-image directly into s.journalLatestArena using a stack
+// buffer for the core encoding, matching encodeAccountLatestObject(obj, true)
+// without per-call heap allocations.
+func (s *StateDB) encodeAccountLatestIntoJournalArena(obj *stateObject) ([]byte, bool) {
+	if obj == nil || obj.deleted || obj.selfDestructed || obj.account == nil {
+		return nil, false
+	}
+	var core []byte
+	var scratch [256]byte
+	if obj.accountProto != nil && types.IsAccountStorageCoreV4(obj.accountProto) {
+		core = obj.accountProto
+	} else {
+		encoded, err := obj.account.AppendStorageCoreV4(scratch[:0], obj.address)
+		if err != nil {
+			return nil, false
+		}
+		core = encoded
+	}
+	size := stateAccountV5EncodedSize(core, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
+	buf := s.journalLatestArena.alloc(size)
+	out := appendStateAccountV2Fields(buf[:0], StateAccountVersion, core, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
+	return out[:len(out):len(out)], true
 }
 
 // GetLatestWithdrawTime returns the latest withdraw timestamp.
@@ -5119,7 +5157,7 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 			return tcommon.Hash{}, stats, err
 		}
 		defer func() {
-			s.changeSet = domainChangeSetCapture{}
+			s.changeSet = domainChangeSetCapture{scratch: s.changeSet.scratch}
 		}()
 	}
 	plans, err := s.dirtyAccountCommitPlans()
@@ -6015,6 +6053,14 @@ func (s *StateDB) hasJournaledAccount(addr tcommon.Address) bool {
 func (s *StateDB) resetJournal() {
 	s.journal.reset()
 	s.journalLatestArena.reset()
+	if len(s.domainChangeNoJournalAccounts) > 0 {
+		clear(s.domainChangeNoJournalAccounts)
+		s.domainChangeNoJournalAccounts = s.domainChangeNoJournalAccounts[:0]
+	}
+	if len(s.domainChangeNoJournalKVs) > 0 {
+		clear(s.domainChangeNoJournalKVs)
+		s.domainChangeNoJournalKVs = s.domainChangeNoJournalKVs[:0]
+	}
 	s.snapshots = s.snapshots[:0]
 	s.balanceTraceSnapshots = s.balanceTraceSnapshots[:0]
 	clear(s.accountJournalPos)

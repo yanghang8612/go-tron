@@ -2697,13 +2697,13 @@ func (bc *BlockChain) writeBlockMetadataBatch(block *types.Block, blockData []by
 		return PersistStats{}, fmt.Errorf("write block tx infos: %w", err)
 	}
 	if writeTransactionLookup && !rawdb.HasAncientTransactionIndex(bc.chaindb, block.Number()) {
-		for _, tx := range block.Transactions() {
-			hash := tx.Hash()
-			if err := rawdb.WriteTransactionIndex(batch, hash[:], block.Number()); err != nil {
+		txs := block.Transactions()
+		if len(txs) > 0 {
+			if err := rawdb.WriteTransactionIndices(batch, txs, block.Number()); err != nil {
 				return PersistStats{}, fmt.Errorf("write tx index: %w", err)
 			}
-			stats.MetadataRecords++
-			stats.TransactionLookupRows++
+			stats.MetadataRecords += uint64(len(txs))
+			stats.TransactionLookupRows += uint64(len(txs))
 		}
 	}
 	if balanceTrace != nil {

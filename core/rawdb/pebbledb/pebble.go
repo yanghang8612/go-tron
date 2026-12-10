@@ -1782,7 +1782,11 @@ func (iter *pebbleIterator) Value() []byte {
 // be called multiple times without causing error.
 func (iter *pebbleIterator) Release() {
 	if iter != nil && !iter.released && iter.iter != nil {
-		iter.iter.Close()
+		if iter.err == nil {
+			iter.err = iter.iter.Error()
+		}
+		_ = iter.iter.Close()
+		iter.iter = nil
 		iter.released = true
 	}
 }

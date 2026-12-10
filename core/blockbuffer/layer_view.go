@@ -281,6 +281,7 @@ func (b *Buffer) putIntoKeyPartsStringsOwnedValuesFromKeyArena(l *layer, first [
 			delete(s.deletes, key)
 			s.writes[key] = values[i]
 		}
+		l.invalidatePrefixSnapForKeyPrefix(first)
 		s.mu.Unlock()
 	}
 }
@@ -313,6 +314,7 @@ func (b *Buffer) putIntoStringOwnedValue(l *layer, key string, value []byte) {
 		s.writes = make(map[string][]byte)
 	}
 	s.writes[key] = value
+	l.invalidatePrefixSnapForKey(key)
 	s.mu.Unlock()
 }
 
@@ -341,6 +343,7 @@ func (b *Buffer) deleteIntoString(l *layer, key string) {
 		s.deletes = make(map[string]struct{})
 	}
 	s.deletes[key] = struct{}{}
+	l.invalidatePrefixSnapForKey(key)
 	s.mu.Unlock()
 }
 
@@ -394,8 +397,10 @@ func (b *Buffer) deleteRangeInto(l *layer, start, end []byte) error {
 			s.prefixBucketIndex.built = [4]uint64{}
 			s.prefixBucketIndex.sorted = [4]uint64{}
 		}
+		l.prefixSnap.Store(nil)
 		s.mu.Unlock()
 	}
+	l.prefixSnap.Store(nil)
 	l.rangeDeleteMu.Unlock()
 
 	// A snapshot captured before the range publication may still populate the
@@ -784,12 +789,12 @@ func (v *LayerView) Has(key []byte) (bool, error) {
 func (v *LayerView) NewIterator(prefix, start []byte) ethdb.Iterator {
 	b := v.b
 	view := b.loadReadView()
-	overlay := newOverlayState()
+	var overlay overlayState
 	overlay.walk(v.l, prefix, start)
 	for i := len(view.layers) - 1; i >= 0; i-- {
 		overlay.walk(view.layers[i], prefix, start)
 	}
-	return b.finishIterator(overlay, prefix, start)
+	return b.finishIterator(&overlay, prefix, start)
 }
 
 // NewStateKVLatestIterator is the layer-bound form of Buffer's structured
@@ -798,12 +803,18 @@ func (v *LayerView) NewIterator(prefix, start []byte) ethdb.Iterator {
 func (v *LayerView) NewStateKVLatestIterator(schemaPrefix []byte, accountID common.AccountID, physicalPrefix []byte) ethdb.Iterator {
 	b := v.b
 	view := b.loadReadView()
-	overlay := newOverlayState()
-	schema := string(schemaPrefix)
-	physical := unsafe.String(unsafe.SliceData(physicalPrefix), len(physicalPrefix))
+	var overlay overlayState
+	var schema string
+	if len(schemaPrefix) != 0 {
+		schema = unsafe.String(unsafe.SliceData(schemaPrefix), len(schemaPrefix))
+	}
+	var physical string
+	if len(physicalPrefix) != 0 {
+		physical = unsafe.String(unsafe.SliceData(physicalPrefix), len(physicalPrefix))
+	}
 	overlay.walkPrefixBucket(v.l, schema, accountID[0], physical)
 	for i := len(view.layers) - 1; i >= 0; i-- {
 		overlay.walkPrefixBucket(view.layers[i], schema, accountID[0], physical)
 	}
-	return b.finishIterator(overlay, physicalPrefix, nil)
+	return b.finishIterator(&overlay, physicalPrefix, nil)
 }

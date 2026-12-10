@@ -742,7 +742,47 @@ func WriteTransactionIndex(db ethdb.KeyValueWriter, txHash []byte, blockNum uint
 	}
 	num := make([]byte, 8)
 	binary.BigEndian.PutUint64(num, blockNum)
+	if owned, ok := db.(ownedValueWriter); ok {
+		return owned.PutOwnedValue(txKey(txHash), num)
+	}
 	return db.Put(txKey(txHash), num)
+}
+
+// WriteTransactionIndices stores tx-hash to block-number mappings for every
+// transaction in txs while reusing one physical key buffer and one immutable
+// 8-byte block number across the entire block.
+func WriteTransactionIndices(db ethdb.KeyValueWriter, txs []*types.Transaction, blockNum uint64) error {
+	if len(txs) == 0 {
+		return nil
+	}
+	num := make([]byte, 8)
+	binary.BigEndian.PutUint64(num, blockNum)
+	keyBuf := make([]byte, len(txPrefix)+common.HashLength)
+	copy(keyBuf, txPrefix)
+	if owned, ok := db.(ownedValueWriter); ok {
+		for _, tx := range txs {
+			if tx == nil {
+				return errors.New("rawdb: nil transaction during write transaction index")
+			}
+			hash := tx.Hash()
+			copy(keyBuf[len(txPrefix):], hash[:])
+			if err := owned.PutOwnedValue(keyBuf, num); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, tx := range txs {
+		if tx == nil {
+			return errors.New("rawdb: nil transaction during write transaction index")
+		}
+		hash := tx.Hash()
+		copy(keyBuf[len(txPrefix):], hash[:])
+		if err := db.Put(keyBuf, num); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ReadTransactionIndex retrieves the block number for a tx hash. The hot

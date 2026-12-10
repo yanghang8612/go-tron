@@ -1930,6 +1930,7 @@ func derivedIndexWriteRawDBReferences() map[string]struct{} {
 		"WriteBlockBalanceTrace":       {},
 		"WriteSectionBloom":            {},
 		"WriteTransactionIndex":        {},
+		"WriteTransactionIndices":      {},
 		"WriteTransactionInfo":         {},
 		"WriteTransactionInfosByBlock": {},
 	}

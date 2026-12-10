@@ -2,6 +2,7 @@ package rawdb
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"strings"
 	"testing"
@@ -1323,4 +1324,86 @@ func TestTransactionOrdinalFastPathAndFallback(t *testing.T) {
 			t.Fatalf("ReadTransactionReceiptDataStrict corrupt explicit id err=%v, want canonical tx mismatch", err)
 		}
 	})
+}
+
+type ownedValueTxIndexWriter struct {
+	ethdb.KeyValueStore
+	ownedCalls int
+}
+
+func (w *ownedValueTxIndexWriter) PutOwnedValue(key, value []byte) error {
+	w.ownedCalls++
+	return w.Put(key, value)
+}
+
+func TestWriteTransactionIndicesMatchesSingleWriter(t *testing.T) {
+	txs := make([]*types.Transaction, 8)
+	for i := range txs {
+		txs[i] = types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Timestamp: int64(1000 + i),
+				RefBlockBytes: []byte{
+					byte(i), byte(i + 1),
+				},
+			},
+		})
+	}
+	const blockNum = uint64(20_400_123)
+
+	plainDB := NewMemoryChainDB()
+	if err := WriteTransactionIndices(plainDB, txs, blockNum); err != nil {
+		t.Fatalf("WriteTransactionIndices(plain): %v", err)
+	}
+	ownedStore := &ownedValueTxIndexWriter{KeyValueStore: NewMemoryDatabase()}
+	if err := WriteTransactionIndices(ownedStore, txs, blockNum); err != nil {
+		t.Fatalf("WriteTransactionIndices(owned): %v", err)
+	}
+	if ownedStore.ownedCalls != len(txs) {
+		t.Fatalf("ownedCalls = %d, want %d", ownedStore.ownedCalls, len(txs))
+	}
+	for i, tx := range txs {
+		h := tx.Hash()
+		got, ok, err := ReadTransactionIndexStrict(plainDB, h[:])
+		if err != nil || !ok || got != blockNum {
+			t.Fatalf("tx[%d] plain = (%d,%v,%v), want (%d,true,nil)", i, got, ok, err, blockNum)
+		}
+		rawVal, err := ownedStore.Get(txKey(h[:]))
+		if err != nil || len(rawVal) != 8 || binary.BigEndian.Uint64(rawVal) != blockNum {
+			t.Fatalf("tx[%d] owned raw = (%x,%v)", i, rawVal, err)
+		}
+	}
+	if err := WriteTransactionIndices(plainDB, nil, blockNum); err != nil {
+		t.Fatalf("WriteTransactionIndices(empty): %v", err)
+	}
+	if err := WriteTransactionIndices(plainDB, []*types.Transaction{nil}, blockNum); err == nil {
+		t.Fatal("WriteTransactionIndices accepted nil transaction")
+	}
+}
+
+type noopKVWriter struct{}
+
+func (noopKVWriter) Put(_, _ []byte) error { return nil }
+func (noopKVWriter) Delete(_ []byte) error { return nil }
+
+func BenchmarkWriteTransactionIndices(b *testing.B) {
+	txs := make([]*types.Transaction, 200)
+	for i := range txs {
+		txs[i] = types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Timestamp: int64(2000 + i),
+				RefBlockBytes: []byte{
+					byte(i >> 8), byte(i),
+				},
+			},
+		})
+		_ = txs[i].Hash()
+	}
+	var w noopKVWriter
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := WriteTransactionIndices(w, txs, 20_400_000+uint64(i)); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

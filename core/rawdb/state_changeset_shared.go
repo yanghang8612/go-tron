@@ -215,14 +215,27 @@ func planAndWriteSharedStateHistoryWithChunkWork(db ethdb.KeyValueWriter, blockN
 		sharedHistoryFallback.Inc(1)
 		return baseline, nil, nil
 	}
-	for _, chunk := range missing {
-		if err := store.Put(chunk.key, chunk.encoded); err != nil {
-			return nil, nil, err
+	if owned, ok := store.(ownedValueWriter); ok {
+		for _, chunk := range missing {
+			if err := owned.PutOwnedValue(chunk.key, chunk.encoded); err != nil {
+				return nil, nil, err
+			}
 		}
-	}
-	if !exists {
-		if err := store.Put(metaKey, []byte{1, 0}); err != nil {
-			return nil, nil, err
+		if !exists {
+			if err := owned.PutOwnedValue(metaKey, []byte{1, 0}); err != nil {
+				return nil, nil, err
+			}
+		}
+	} else {
+		for _, chunk := range missing {
+			if err := store.Put(chunk.key, chunk.encoded); err != nil {
+				return nil, nil, err
+			}
+		}
+		if !exists {
+			if err := store.Put(metaKey, []byte{1, 0}); err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	stats.work = time.Since(started)

@@ -8,6 +8,7 @@ import (
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
@@ -848,5 +849,348 @@ func TestDomainChangeArenaAccountEncodeAndRevertNoDanglingProto(t *testing.T) {
 	}
 	if sdb.stateObjects[addr].accountProto == nil || sdb.stateObjects[addr].accountProtoLoaded {
 		t.Fatal("committed object missing owned post-image accountProto")
+	}
+}
+
+func TestAddAllowanceFinalRewardDomainChangeParity(t *testing.T) {
+	disk := ethrawdb.NewMemoryDatabase()
+	sdb, err := New(tcommon.Hash{}, NewDatabase(disk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanAddr := testAddr(0xd1)
+	dirtyAddr := testAddr(0xd2)
+	v4Addr := testAddr(0xd3)
+	codeAddr := testAddr(0xd4)
+	for _, a := range []tcommon.Address{cleanAddr, dirtyAddr, v4Addr, codeAddr} {
+		sdb.GetOrCreateAccount(a)
+		sdb.AddBalance(a, 500)
+	}
+	sdb.SetCode(codeAddr, []byte{0x60, 0x00, 0x60, 0x00, 0xf3})
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a hydrated legacy V4 envelope on v4Addr to verify fallback.
+	v4Obj := sdb.getStateObject(v4Addr)
+	v4Core, err := v4Obj.deterministicAccountProto()
+	if err != nil {
+		t.Fatal(err)
+	}
+	v4Envelope := encodeStateAccountV2Fields(stateAccountVersionV4, v4Core, EmptyKVRoot, v4Obj.accountKVGeneration, v4Obj.codeHash)
+	if isCanonicalFlatStateAccountV5(v4Envelope) {
+		t.Fatal("V4 envelope misclassified as canonical V5")
+	}
+	v4Obj.blockStartLatest = v4Envelope
+
+	// Expected V5 pre-images before final rewards.
+	cleanObj := sdb.getStateObject(cleanAddr)
+	wantCleanPrev, exists, err := encodeAccountLatestObject(cleanObj, true)
+	if err != nil || !exists {
+		t.Fatalf("encode clean: exists=%v err=%v", exists, err)
+	}
+	codeObj := sdb.getStateObject(codeAddr)
+	wantCodePrev, exists, err := encodeAccountLatestObject(codeObj, true)
+	if err != nil || !exists {
+		t.Fatalf("encode code: exists=%v err=%v", exists, err)
+	}
+	wantV4Prev, exists, err := encodeAccountLatestObject(v4Obj, true)
+	if err != nil || !exists {
+		t.Fatalf("encode v4: exists=%v err=%v", exists, err)
+	}
+
+	// Start block 2 with temporal journal capture.
+	sdb.BeginDomainChangeJournalCapture(disk, 2, tcommon.Hash{0x22}, 10, 12)
+	// Modify dirtyAddr mid-block (tx 10) and flush its tx changes.
+	mark10 := sdb.JournalMark()
+	sdb.AddBalance(dirtyAddr, 77)
+	if err := sdb.FlushDomainChangesSince(mark10, 10); err != nil {
+		t.Fatalf("flush tx10: %v", err)
+	}
+	dirtyObj := sdb.getStateObject(dirtyAddr)
+	wantDirtyPrev, exists, err := encodeAccountLatestObject(dirtyObj, true)
+	if err != nil || !exists {
+		t.Fatalf("encode dirty: exists=%v err=%v", exists, err)
+	}
+
+	// Block-final rewards on all 4 accounts (plus a second reward on cleanAddr).
+	markEnd := sdb.JournalMark()
+	sdb.AddAllowanceFinalReward(cleanAddr, 100)
+	sdb.AddAllowanceFinalReward(cleanAddr, 50)
+	sdb.AddAllowanceFinalReward(dirtyAddr, 200)
+	sdb.AddAllowanceFinalReward(v4Addr, 300)
+	sdb.AddAllowanceFinalReward(codeAddr, 400)
+
+	// Verify cleanAddr reused blockStartLatest zero-copy on first touch.
+	if len(sdb.domainChangeNoJournalAccounts) != 5 {
+		t.Fatalf("no-journal account touches = %d, want 5", len(sdb.domainChangeNoJournalAccounts))
+	}
+	if &sdb.domainChangeNoJournalAccounts[0].prevLatest[0] != &cleanObj.blockStartLatest[0] {
+		t.Fatal("clean AddAllowanceFinalReward did not reuse canonical V5 blockStartLatest")
+	}
+	if &sdb.domainChangeNoJournalAccounts[3].prevLatest[0] == &v4Envelope[0] {
+		t.Fatal("V4 AddAllowanceFinalReward unexpectedly reused non-V5 blockStartLatest")
+	}
+
+	changes, err := sdb.appendDomainChangesSince(nil, markEnd, 12)
+	if err != nil {
+		t.Fatalf("appendDomainChangesSince end: %v", err)
+	}
+	byOwner := make(map[tcommon.Address]*rawdb.StateDomainChange, len(changes))
+	for _, ch := range changes {
+		if ch.FlatDomain == rawdb.StateFlatDomainAccountLatest {
+			byOwner[ch.Owner] = ch
+		}
+	}
+	for name, tc := range map[string]struct {
+		addr     tcommon.Address
+		wantPrev []byte
+		wantAllw int64
+	}{
+		"clean": {cleanAddr, wantCleanPrev, 150},
+		"dirty": {dirtyAddr, wantDirtyPrev, 200},
+		"v4":    {v4Addr, wantV4Prev, 300},
+		"code":  {codeAddr, wantCodePrev, 400},
+	} {
+		ch := byOwner[tc.addr]
+		if ch == nil || !ch.PrevExists || !bytes.Equal(ch.Prev, tc.wantPrev) {
+			t.Fatalf("%s Prev mismatch: got exists=%v len=%d want len=%d", name, ch != nil && ch.PrevExists, len(ch.Prev), len(tc.wantPrev))
+		}
+		if got := sdb.GetAllowance(tc.addr); got != tc.wantAllw {
+			t.Fatalf("%s allowance = %d, want %d", name, got, tc.wantAllw)
+		}
+	}
+	sdb.finishDomainChangeFlush()
+	if len(sdb.domainChangeNoJournalAccounts) != 0 || len(sdb.domainChangeNoJournalKVs) != 0 {
+		t.Fatal("finishDomainChangeFlush did not clear no-journal slices")
+	}
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatalf("commit block 2: %v", err)
+	}
+}
+
+func TestDomainChangeScratchRetainedAcrossCommit(t *testing.T) {
+	disk := ethrawdb.NewMemoryDatabase()
+	sdb, err := New(tcommon.Hash{}, NewDatabase(disk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const count = 320 // > old 256 threshold, < new 2048 threshold
+	addrs := make([]tcommon.Address, count)
+	for i := range addrs {
+		var a tcommon.Address
+		a[0] = 0x41
+		a[19] = byte(i >> 8)
+		a[20] = byte(i)
+		addrs[i] = a
+		sdb.GetOrCreateAccount(a)
+		sdb.AddBalance(a, 100)
+	}
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Block 2 spills scratch.accounts past smallDomainChangeTouchThreshold and > 256.
+	sdb.BeginDomainChangeJournalCapture(disk, 2, tcommon.Hash{0x02}, 10, 11)
+	mark := sdb.JournalMark()
+	for _, a := range addrs {
+		sdb.AddAllowanceFinalReward(a, 10)
+	}
+	if err := sdb.FlushDomainChangesSince(mark, 11); err != nil {
+		t.Fatal(err)
+	}
+	scratchBefore := sdb.changeSet.scratch
+	if scratchBefore == nil || scratchBefore.accounts == nil {
+		t.Fatalf("expected retained scratch with accounts map after 320-account flush, got %+v", scratchBefore)
+	}
+	if len(scratchBefore.accounts) != 0 || len(scratchBefore.accountKeys) != 0 {
+		t.Fatalf("scratch not cleared after flush: accounts=%d keys=%d", len(scratchBefore.accounts), len(scratchBefore.accountKeys))
+	}
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if sdb.changeSet.scratch != scratchBefore {
+		t.Fatal("Commit discarded s.changeSet.scratch instead of retaining it across blocks")
+	}
+	if sdb.changeSet.scratch.accounts == nil {
+		t.Fatal("Commit cleared scratch.accounts map pointer")
+	}
+}
+
+func BenchmarkAddAllowanceFinalRewardSteadyState(b *testing.B) {
+	disk := ethrawdb.NewMemoryDatabase()
+	sdb, err := New(tcommon.Hash{}, NewDatabase(disk))
+	if err != nil {
+		b.Fatal(err)
+	}
+	const witnesses = 127
+	addrs := make([]tcommon.Address, witnesses)
+	for i := range addrs {
+		var a tcommon.Address
+		a[0] = 0x41
+		a[20] = byte(i + 1)
+		addrs[i] = a
+		sdb.GetOrCreateAccount(a)
+		sdb.AddBalance(a, 1_000_000)
+	}
+	if _, err := sdb.Commit(); err != nil {
+		b.Fatal(err)
+	}
+	// Warm the no-journal slice capacity once.
+	sdb.BeginDomainChangeJournalCapture(disk, 2, tcommon.Hash{0x02}, 1, 2)
+	for _, a := range addrs {
+		sdb.AddAllowanceFinalReward(a, 1)
+	}
+	sdb.finishDomainChangeFlush()
+	for _, a := range addrs {
+		obj := sdb.stateObjects[a]
+		obj.accountDirty = false
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for _, a := range addrs {
+			sdb.AddAllowanceFinalReward(a, 1)
+		}
+		sdb.finishDomainChangeFlush()
+		for _, a := range addrs {
+			sdb.stateObjects[a].accountDirty = false
+		}
+	}
+}
+
+func TestAddAllowanceFinalRewardCombinedJournalMaintenanceOrder(t *testing.T) {
+	disk := ethrawdb.NewMemoryDatabase()
+	sdb, err := New(tcommon.Hash{}, NewDatabase(disk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wNoJournalFirst := testAddr(0xe1)
+	wJournalFirst := testAddr(0xe2)
+	for _, a := range []tcommon.Address{wNoJournalFirst, wJournalFirst} {
+		sdb.GetOrCreateAccount(a)
+		sdb.AddBalance(a, 1000)
+	}
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	wantPrev1, ok, err := encodeAccountLatestObject(sdb.getStateObject(wNoJournalFirst), true)
+	if err != nil || !ok {
+		t.Fatalf("encode w1: ok=%v err=%v", ok, err)
+	}
+	wantPrev2, ok, err := encodeAccountLatestObject(sdb.getStateObject(wJournalFirst), true)
+	if err != nil || !ok {
+		t.Fatalf("encode w2: ok=%v err=%v", ok, err)
+	}
+
+	// Simulate a maintenance block final flush where both no-journal final rewards
+	// and journaled standby payouts touch the same witness in either order.
+	sdb.BeginDomainChangeJournalCapture(disk, 2, tcommon.Hash{0x22}, 10, 11)
+	mark := sdb.JournalMark()
+
+	// Case 1: AddAllowanceFinalReward (no-journal) BEFORE journaled AddAllowance.
+	sdb.AddAllowanceFinalReward(wNoJournalFirst, 100)
+	sdb.AddAllowance(wNoJournalFirst, 250)
+
+	// Case 2: journaled AddAllowance BEFORE AddAllowanceFinalReward (no-journal).
+	sdb.AddAllowance(wJournalFirst, 300)
+	sdb.AddAllowanceFinalReward(wJournalFirst, 150)
+
+	changes, err := sdb.appendDomainChangesSince(nil, mark, 11)
+	if err != nil {
+		t.Fatalf("appendDomainChangesSince combined: %v", err)
+	}
+	counts := make(map[tcommon.Address]int)
+	byOwner := make(map[tcommon.Address]*rawdb.StateDomainChange)
+	for _, ch := range changes {
+		if ch.FlatDomain == rawdb.StateFlatDomainAccountLatest {
+			counts[ch.Owner]++
+			byOwner[ch.Owner] = ch
+		}
+	}
+	for name, tc := range map[string]struct {
+		addr     tcommon.Address
+		wantPrev []byte
+		wantAllw int64
+	}{
+		"no-journal-first": {wNoJournalFirst, wantPrev1, 350},
+		"journal-first":    {wJournalFirst, wantPrev2, 450},
+	} {
+		if counts[tc.addr] != 1 {
+			t.Fatalf("%s emitted %d AccountLatest changes, want exactly 1", name, counts[tc.addr])
+		}
+		ch := byOwner[tc.addr]
+		if ch == nil || !ch.PrevExists || !bytes.Equal(ch.Prev, tc.wantPrev) {
+			t.Fatalf("%s Prev mismatch: did not capture earliest pre-image", name)
+		}
+		if got := sdb.GetAllowance(tc.addr); got != tc.wantAllw {
+			t.Fatalf("%s allowance = %d, want %d", name, got, tc.wantAllw)
+		}
+	}
+}
+
+func TestIsCanonicalFlatStateAccountV5Validation(t *testing.T) {
+	addr := testAddr(0xf1)
+	eoa := types.NewAccount(addr, corepb.AccountType_Normal)
+	eoaCore, err := eoa.MarshalStorageCoreV4(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Manually build an invalid V5 envelope with {0x01} core-code-hash ref on an EOA core.
+	buildRawV5 := func(core, root []byte, gen uint64, codeRef []byte) []byte {
+		var body []byte
+		body = append(body, byte(StateAccountVersion))
+		body = appendRLPBytes(body, core)
+		body = appendRLPBytes(body, root)
+		body = append(body, 0x80) // generation 0
+		body = appendRLPBytes(body, codeRef)
+		out := appendRLPSize(nil, 0xc0, 0xf7, len(body))
+		return append(out, body...)
+	}
+	if isCanonicalFlatStateAccountV5(buildRawV5(eoaCore, nil, 0, []byte{stateAccountV5CoreCodeHashReference})) {
+		t.Fatal("accepted {0x01} core-code-hash reference on EOA without core CodeHash")
+	}
+	if !isCanonicalFlatStateAccountV5(buildRawV5(eoaCore, nil, 0, nil)) {
+		t.Fatal("rejected canonical EOA V5 envelope")
+	}
+	if !isCanonicalFlatStateAccountV5(buildRawV5(eoaCore, nil, 0, []byte{stateAccountV5EmptyCodeHashReference})) {
+		t.Fatal("rejected canonical {0x02} empty-code-hash V5 envelope")
+	}
+	// Non-canonical: core has all-zero 32B CodeHash referenced via {0x01}.
+	zeroHashAcct := types.NewAccount(addr, corepb.AccountType_Normal)
+	zeroHashAcct.Proto().CodeHash = make([]byte, tcommon.HashLength)
+	zeroCore, err := zeroHashAcct.MarshalStorageCoreV4(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isCanonicalFlatStateAccountV5(buildRawV5(zeroCore, nil, 0, []byte{stateAccountV5CoreCodeHashReference})) {
+		t.Fatal("accepted {0x01} referencing all-zero core CodeHash")
+	}
+	// Non-canonical: core has Keccak256(nil) referenced via {0x01} instead of {0x02}.
+	emptyHashAcct := types.NewAccount(addr, corepb.AccountType_Normal)
+	emptyHashAcct.Proto().CodeHash = append([]byte(nil), stateAccountV5EmptyCodeHash[:]...)
+	emptyCore, err := emptyHashAcct.MarshalStorageCoreV4(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isCanonicalFlatStateAccountV5(buildRawV5(emptyCore, nil, 0, []byte{stateAccountV5CoreCodeHashReference})) {
+		t.Fatal("accepted {0x01} referencing empty-code hash instead of {0x02}")
+	}
+	// Canonical: core has a real 32B CodeHash referenced via {0x01}.
+	realHash := tcommon.Keccak256([]byte{0x60, 0x00, 0xf3})
+	realAcct := types.NewAccount(addr, corepb.AccountType_Normal)
+	realAcct.Proto().CodeHash = append([]byte(nil), realHash[:]...)
+	realCore, err := realAcct.MarshalStorageCoreV4(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isCanonicalFlatStateAccountV5(buildRawV5(realCore, nil, 0, []byte{stateAccountV5CoreCodeHashReference})) {
+		t.Fatal("rejected valid canonical {0x01} core-code-hash reference")
+	}
+	// Non-canonical: explicit 32B CodeHash matching real core CodeHash (must use {0x01}).
+	if isCanonicalFlatStateAccountV5(buildRawV5(realCore, nil, 0, realHash[:])) {
+		t.Fatal("accepted redundant explicit 32B CodeHash that should use {0x01}")
 	}
 }

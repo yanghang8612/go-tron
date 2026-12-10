@@ -481,11 +481,23 @@ func writeStateDomainChangeBlockRows(db ethdb.KeyValueWriter, changes []*StateDo
 		stateChangeBlockRawBufferPool.Put(rawBuffer)
 	}
 	physicalKey := stateChangeSetKey(blockNum, 0)
-	if err := db.Put(physicalKey, data); err != nil {
+	owned, isOwned := db.(ownedValueWriter)
+	// Transfer ownership directly only when the backing array is tight; avoid
+	// pinning oversized Snappy MaxEncodedLen or 1 MiB CDC scratch buffers in
+	// long-lived blockbuffer layers.
+	if isOwned && compressed && cap(data) <= len(data)+len(data)/4 {
+		if err := owned.PutOwnedValue(physicalKey, data); err != nil {
+			return err
+		}
+	} else if err := db.Put(physicalKey, data); err != nil {
 		return err
 	}
 	if len(ownerSpans) != 0 {
-		if err := db.Put(stateChangeOwnerSpansKey(blockNum), ownerSpans); err != nil {
+		if isOwned && cap(ownerSpans) <= len(ownerSpans)+len(ownerSpans)/4 {
+			if err := owned.PutOwnedValue(stateChangeOwnerSpansKey(blockNum), ownerSpans); err != nil {
+				return err
+			}
+		} else if err := db.Put(stateChangeOwnerSpansKey(blockNum), ownerSpans); err != nil {
 			return err
 		}
 	}

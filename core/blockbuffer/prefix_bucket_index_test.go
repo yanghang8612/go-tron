@@ -480,6 +480,159 @@ func TestStateKVLatestPackedIteratorConcurrentMutation(t *testing.T) {
 	}
 }
 
+func TestStateKVLatestCommittedSnapshotConcurrentInvalidation(t *testing.T) {
+	schema := []byte("state-kv-snap/")
+	const (
+		generation = uint64(9)
+		domain     = uint16(0x0204)
+		readers    = 4
+		batches    = 40
+	)
+	base := rawdb.NewMemoryDatabase()
+	b := New(base)
+	// Create a committed layer that will receive late range-owned writes via
+	// WriteCommitted while concurrent readers build and query prefixSnap.
+	b.BeginBlock(bufHash(0xe1), 1)
+	batch := b.NewBatch().(*bufferBatch)
+	seedID := prefixBucketAccountID(0x11, 0x01)
+	if err := b.PutStateKVLatest(schema, seedID, generation, domain, []byte("seed"), []byte("v0")); err != nil {
+		t.Fatal(err)
+	}
+	// Queue late writes bound to committed layer 1 before committing.
+	lateBatches := make([]*bufferBatch, batches)
+	expected := map[string][]byte{
+		string(appendStateKVLatestKey(nil, schema, seedID, generation, domain, []byte("seed"))): []byte("v0"),
+	}
+	for bi := 0; bi < batches; bi++ {
+		lb := b.NewBatch().(*bufferBatch)
+		for k := 0; k < 8; k++ {
+			id := prefixBucketAccountID(byte((bi*7+k)&0xff), byte(bi))
+			var logical [4]byte
+			binary.BigEndian.PutUint32(logical[:], uint32(bi*8+k))
+			phys := appendStateKVLatestKey(nil, schema, id, generation, domain, logical[:])
+			if (bi+k)%5 == 0 {
+				if err := lb.DeleteStateKVLatest(schema, id, generation, domain, logical[:]); err != nil {
+					t.Fatal(err)
+				}
+				delete(expected, string(phys))
+			} else {
+				val := []byte(fmt.Sprintf("late-%d-%d", bi, k))
+				if err := lb.PutStateKVLatest(schema, id, generation, domain, logical[:], val); err != nil {
+					t.Fatal(err)
+				}
+				expected[string(phys)] = val
+			}
+		}
+		lateBatches[bi] = lb
+	}
+	if err := batch.PutStateKVLatest(schema, seedID, generation, domain, []byte("seed2"), []byte("v2")); err != nil {
+		t.Fatal(err)
+	}
+	expected[string(appendStateKVLatestKey(nil, schema, seedID, generation, domain, []byte("seed2")))] = []byte("v2")
+	b.CommitBlock()
+
+	// Warm the committed layer snapshot before concurrent invalidations start.
+	warmPrefix := appendStateKVLatestKey(nil, schema, seedID, generation, domain, nil)
+	if entries, err := collectPrefixBucketIterator(b.NewStateKVLatestIterator(schema, seedID, warmPrefix)); err != nil || len(entries) != 1 {
+		t.Fatalf("warm entries=%v err=%v", entries, err)
+	}
+	if b.layers[0].prefixSnap.Load() == nil {
+		t.Fatal("committed layer did not publish prefixSnap")
+	}
+
+	done := make(chan struct{})
+	errCh := make(chan error, readers)
+	var wg sync.WaitGroup
+	for r := 0; r < readers; r++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for n := 0; ; n++ {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				acct := prefixBucketAccountID(byte((n+id*29)&0xff), byte(n%batches))
+				phys := appendStateKVLatestKey(nil, schema, acct, generation, domain, nil)
+				entries, err := collectPrefixBucketIterator(b.NewStateKVLatestIterator(schema, acct, phys))
+				if err != nil {
+					errCh <- err
+					return
+				}
+				for _, e := range entries {
+					if !bytes.HasPrefix(e.key, phys) {
+						errCh <- fmt.Errorf("out-of-prefix key %x", e.key)
+						return
+					}
+				}
+				runtime.Gosched()
+			}
+		}(r)
+	}
+
+	if _, err := batch.WriteCommitted(false); err != nil {
+		t.Fatal(err)
+	}
+	for _, lb := range lateBatches {
+		if _, err := lb.WriteCommitted(false); err != nil {
+			t.Fatal(err)
+		}
+		runtime.Gosched()
+	}
+	close(done)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// Verify exact final visibility across every touched account after all invalidations.
+	for bi := 0; bi < batches; bi++ {
+		for k := 0; k < 8; k++ {
+			id := prefixBucketAccountID(byte((bi*7+k)&0xff), byte(bi))
+			assertPrefixBucketIteratorEquivalent(t, b, schema, id, generation, domain, nil)
+		}
+	}
+	assertPrefixBucketIteratorEquivalent(t, b, schema, seedID, generation, domain, nil)
+}
+
+func TestStateKVLatestEmptyOverlayPassthrough(t *testing.T) {
+	schema := []byte("state-kv-empty/")
+	const (
+		generation = uint64(4)
+		domain     = uint16(0x0201)
+	)
+	base := rawdb.NewMemoryDatabase()
+	targetID := prefixBucketAccountID(0x42, 0x01)
+	otherID := prefixBucketAccountID(0x99, 0x02)
+	k1 := appendStateKVLatestKey(nil, schema, targetID, generation, domain, []byte("a"))
+	k2 := appendStateKVLatestKey(nil, schema, targetID, generation, domain, []byte("b"))
+	if err := base.Put(k1, []byte("va")); err != nil {
+		t.Fatal(err)
+	}
+	if err := base.Put(k2, []byte("vb")); err != nil {
+		t.Fatal(err)
+	}
+	b := New(base)
+	b.BeginBlock(bufHash(0xf1), 1)
+	if err := b.PutStateKVLatest(schema, otherID, generation, domain, []byte("x"), []byte("vx")); err != nil {
+		t.Fatal(err)
+	}
+	b.CommitBlock()
+
+	phys := appendStateKVLatestKey(nil, schema, targetID, generation, domain, nil)
+	it := b.NewStateKVLatestIterator(schema, targetID, phys)
+	if _, isWrapped := it.(*bufferIterator); isWrapped {
+		it.Release()
+		t.Fatal("empty overlay unexpectedly wrapped base iterator in bufferIterator")
+	}
+	entries, err := collectPrefixBucketIterator(it)
+	if err != nil || len(entries) != 2 || !bytes.Equal(entries[0].key, k1) || !bytes.Equal(entries[1].key, k2) {
+		t.Fatalf("passthrough entries=%v err=%v", entries, err)
+	}
+}
+
 var prefixBucketBenchmarkSink int
 
 func benchmarkPrefixBucketMaps(keys int) (map[string][]byte, map[string]struct{}) {
@@ -564,6 +717,7 @@ func newStateKVLatestIteratorLegacyForBenchmark(b *Buffer, schemaPrefix []byte, 
 func resetPrefixBucketIndexesForBenchmark(b *Buffer) {
 	view := b.loadReadView()
 	reset := func(layer *layer) {
+		layer.prefixSnap.Store(nil)
 		for shardNum := range layer.shards {
 			shard := &layer.shards[shardNum]
 			shard.mu.Lock()

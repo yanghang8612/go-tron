@@ -454,6 +454,18 @@ func (s *StateDB) collectDomainChangesSince(mark int, txNum uint64) ([]*rawdb.St
 	return s.appendDomainChangesSince(nil, mark, txNum)
 }
 
+type accountFinalDomainTouch struct {
+	journalPos  int
+	address     tcommon.Address
+	prevLatest  []byte
+	prevDeleted bool
+}
+
+type kvFinalDomainTouch struct {
+	journalPos int
+	change     kvChange
+}
+
 func (s *StateDB) appendDomainChangesSince(dst []*rawdb.StateDomainChange, mark int, txNum uint64) ([]*rawdb.StateDomainChange, error) {
 	if s == nil || !s.changeSet.enabled || s.changeSet.captureAtCommit {
 		return dst, nil
@@ -470,174 +482,240 @@ func (s *StateDB) appendDomainChangesSince(dst []*rawdb.StateDomainChange, mark 
 		mark = s.journal.length()
 	}
 	s.SetDomainChangeTxNum(txNum)
-	var err error
-	if mark < s.journal.length() {
-		dst, err = s.appendJournalDomainChanges(dst, s.journal.entries[mark:])
-		if err != nil {
-			return nil, err
-		}
+	hasJournal := mark < s.journal.length()
+	hasNoJournal := len(s.domainChangeNoJournalAccounts) > 0 || len(s.domainChangeNoJournalKVs) > 0
+	switch {
+	case hasJournal && hasNoJournal:
+		return s.appendCombinedDomainChanges(dst, mark, s.journal.entries[mark:], s.domainChangeNoJournalAccounts, s.domainChangeNoJournalKVs)
+	case hasJournal:
+		return s.appendJournalDomainChanges(dst, s.journal.entries[mark:])
+	case hasNoJournal:
+		return s.appendNoJournalDomainChanges(dst, s.domainChangeNoJournalAccounts, s.domainChangeNoJournalKVs)
+	default:
+		return dst, nil
 	}
-	if len(s.domainChangeNoJournal) > 0 {
-		dst, err = s.appendJournalDomainChanges(dst, s.domainChangeNoJournal)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return dst, nil
 }
 
 func (s *StateDB) finishDomainChangeFlush() {
 	if s == nil || !s.changeSet.enabled || s.changeSet.captureAtCommit {
 		return
 	}
-	s.domainChangeNoJournal = s.domainChangeNoJournal[:0]
+	if len(s.domainChangeNoJournalAccounts) > 0 {
+		clear(s.domainChangeNoJournalAccounts)
+		s.domainChangeNoJournalAccounts = s.domainChangeNoJournalAccounts[:0]
+	}
+	if len(s.domainChangeNoJournalKVs) > 0 {
+		clear(s.domainChangeNoJournalKVs)
+		s.domainChangeNoJournalKVs = s.domainChangeNoJournalKVs[:0]
+	}
 	s.changeSet.journalMark = s.journal.length()
+}
+
+func (s *StateDB) ensureDomainChangeCollectScratch() *domainChangeCollectScratch {
+	scratch := s.changeSet.scratch
+	if scratch == nil {
+		scratch = &domainChangeCollectScratch{}
+		s.changeSet.scratch = scratch
+	}
+	return scratch
+}
+
+func resetDomainChangeCollectScratch(scratch *domainChangeCollectScratch) {
+	const (
+		maxRetainedTouchScratch     = 2048
+		perKeyDeleteScratchMaxCount = 32
+	)
+	if len(scratch.accountList) > 0 {
+		clear(scratch.accountList)
+		scratch.accountList = scratch.accountList[:0]
+	}
+	if len(scratch.kvList) > 0 {
+		clear(scratch.kvList)
+		scratch.kvList = scratch.kvList[:0]
+	}
+	if n := len(scratch.accountKeys); n > 0 {
+		if n > maxRetainedTouchScratch {
+			scratch.accounts = nil
+			scratch.accountKeys = nil
+		} else {
+			if n <= perKeyDeleteScratchMaxCount {
+				for _, k := range scratch.accountKeys {
+					delete(scratch.accounts, k)
+				}
+			} else {
+				clear(scratch.accounts)
+			}
+			scratch.accountKeys = scratch.accountKeys[:0]
+		}
+	}
+	if n := len(scratch.generationKeys); n > 0 {
+		if n > maxRetainedTouchScratch {
+			scratch.generations = nil
+			scratch.generationKeys = nil
+		} else {
+			if n <= perKeyDeleteScratchMaxCount {
+				for _, k := range scratch.generationKeys {
+					delete(scratch.generations, k)
+				}
+			} else {
+				clear(scratch.generations)
+			}
+			scratch.generationKeys = scratch.generationKeys[:0]
+		}
+	}
+	if n := len(scratch.kvKeys); n > 0 {
+		if n > maxRetainedTouchScratch {
+			scratch.kvs = nil
+			scratch.kvKeys = nil
+		} else {
+			if n <= perKeyDeleteScratchMaxCount {
+				for _, k := range scratch.kvKeys {
+					delete(scratch.kvs, k)
+				}
+			} else {
+				clear(scratch.kvs)
+			}
+			clear(scratch.kvKeys)
+			scratch.kvKeys = scratch.kvKeys[:0]
+		}
+	}
+	if n := len(scratch.storageKeys); n > 0 {
+		if n > maxRetainedTouchScratch {
+			scratch.storages = nil
+			scratch.storageKeys = nil
+		} else {
+			if n <= perKeyDeleteScratchMaxCount {
+				for _, k := range scratch.storageKeys {
+					delete(scratch.storages, k)
+				}
+			} else {
+				clear(scratch.storages)
+			}
+			scratch.storageKeys = scratch.storageKeys[:0]
+		}
+	}
+}
+
+func (s *StateDB) appendNoJournalDomainChanges(dst []*rawdb.StateDomainChange, accounts []accountFinalDomainTouch, kvs []kvFinalDomainTouch) ([]*rawdb.StateDomainChange, error) {
+	if len(accounts) == 0 && len(kvs) == 0 {
+		return dst, nil
+	}
+	scratch := s.ensureDomainChangeCollectScratch()
+	defer resetDomainChangeCollectScratch(scratch)
+	for i := range accounts {
+		a := &accounts[i]
+		s.collectAccountJournalTouch(scratch, a.address, a.prevLatest, a.prevDeleted)
+	}
+	for i := range kvs {
+		s.collectKVJournalTouch(scratch, &kvs[i].change)
+	}
+	return s.emitDomainChangeScratch(dst, scratch)
+}
+
+func (s *StateDB) appendCombinedDomainChanges(dst []*rawdb.StateDomainChange, mark int, entries []journalChange, accounts []accountFinalDomainTouch, kvs []kvFinalDomainTouch) ([]*rawdb.StateDomainChange, error) {
+	scratch := s.ensureDomainChangeCollectScratch()
+	defer resetDomainChangeCollectScratch(scratch)
+	ai, ki := 0, 0
+	for i, entry := range entries {
+		pos := mark + i
+		for ai < len(accounts) && accounts[ai].journalPos <= pos {
+			a := &accounts[ai]
+			s.collectAccountJournalTouch(scratch, a.address, a.prevLatest, a.prevDeleted)
+			ai++
+		}
+		for ki < len(kvs) && kvs[ki].journalPos <= pos {
+			s.collectKVJournalTouch(scratch, &kvs[ki].change)
+			ki++
+		}
+		s.collectJournalEntryTouch(scratch, entry)
+	}
+	for ; ai < len(accounts); ai++ {
+		a := &accounts[ai]
+		s.collectAccountJournalTouch(scratch, a.address, a.prevLatest, a.prevDeleted)
+	}
+	for ; ki < len(kvs); ki++ {
+		s.collectKVJournalTouch(scratch, &kvs[ki].change)
+	}
+	return s.emitDomainChangeScratch(dst, scratch)
 }
 
 func (s *StateDB) appendJournalDomainChanges(dst []*rawdb.StateDomainChange, entries []journalChange) ([]*rawdb.StateDomainChange, error) {
 	if len(entries) == 0 {
 		return dst, nil
 	}
-	const maxRetainedTouchScratch = 256
-	scratch := s.changeSet.scratch
-	if scratch == nil {
-		scratch = &domainChangeCollectScratch{}
-		s.changeSet.scratch = scratch
-	}
-	defer func() {
-		if len(scratch.accountList) > 0 {
-			clear(scratch.accountList)
-			scratch.accountList = scratch.accountList[:0]
-		}
-		if len(scratch.kvList) > 0 {
-			clear(scratch.kvList)
-			scratch.kvList = scratch.kvList[:0]
-		}
-		if n := len(scratch.accountKeys); n > 0 {
-			if n > maxRetainedTouchScratch {
-				scratch.accounts = nil
-				scratch.accountKeys = nil
-			} else {
-				if n <= 4 {
-					for _, k := range scratch.accountKeys {
-						delete(scratch.accounts, k)
-					}
-				} else {
-					clear(scratch.accounts)
-				}
-				scratch.accountKeys = scratch.accountKeys[:0]
-			}
-		}
-		if n := len(scratch.generationKeys); n > 0 {
-			if n > maxRetainedTouchScratch {
-				scratch.generations = nil
-				scratch.generationKeys = nil
-			} else {
-				if n <= 4 {
-					for _, k := range scratch.generationKeys {
-						delete(scratch.generations, k)
-					}
-				} else {
-					clear(scratch.generations)
-				}
-				scratch.generationKeys = scratch.generationKeys[:0]
-			}
-		}
-		if n := len(scratch.kvKeys); n > 0 {
-			if n > maxRetainedTouchScratch {
-				scratch.kvs = nil
-				scratch.kvKeys = nil
-			} else {
-				if n <= 4 {
-					for _, k := range scratch.kvKeys {
-						delete(scratch.kvs, k)
-					}
-				} else {
-					clear(scratch.kvs)
-				}
-				clear(scratch.kvKeys)
-				scratch.kvKeys = scratch.kvKeys[:0]
-			}
-		}
-		if n := len(scratch.storageKeys); n > 0 {
-			if n > maxRetainedTouchScratch {
-				scratch.storages = nil
-				scratch.storageKeys = nil
-			} else {
-				if n <= 4 {
-					for _, k := range scratch.storageKeys {
-						delete(scratch.storages, k)
-					}
-				} else {
-					clear(scratch.storages)
-				}
-				scratch.storageKeys = scratch.storageKeys[:0]
-			}
-		}
-	}()
+	scratch := s.ensureDomainChangeCollectScratch()
+	defer resetDomainChangeCollectScratch(scratch)
 
 	// Copy journal-owned slices into block-stage ownership only when a domain
 	// change actually emits. The values must remain stable across later
 	// transactions until the complete block changeset is encoded by FlushFinal.
 	for _, entry := range entries {
-		switch e := entry.(type) {
-		case accountChange:
-			s.collectAccountJournalTouch(scratch, e.address, e.prevLatest, e.prevDeleted)
-		case *accountChange:
-			if e == nil {
-				continue
-			}
-			s.collectAccountJournalTouch(scratch, e.address, e.prevLatest, e.prevDeleted)
-		case codeChange:
-			s.collectAccountJournalTouch(scratch, e.address, e.prevLatest, false)
-		case kvChange:
-			s.collectKVJournalTouch(scratch, &e)
-		case *kvChange:
-			s.collectKVJournalTouch(scratch, e)
-		case contractMetadataKVChange:
-			s.collectKVJournalTouch(scratch, &e.kvChange)
-		case *storageChange:
-			id := storageDomainTouchKey{addr: e.address, slot: e.key}
-			if scratch.storages == nil {
-				scratch.storages = make(map[storageDomainTouchKey]storageDomainJournalTouch)
-			} else if _, ok := scratch.storages[id]; ok {
-				continue
-			}
-			prevExist := e.prevExists && e.prev != (tcommon.Hash{})
-			scratch.storages[id] = storageDomainJournalTouch{
-				addr:      e.address,
-				slot:      e.key,
-				prev:      e.prev,
-				prevExist: prevExist,
-			}
-			scratch.storageKeys = append(scratch.storageKeys, id)
-		case kvResetChange:
-			if scratch.generations == nil {
-				scratch.generations = make(map[tcommon.Address]generationDomainJournalTouch)
-			} else if _, ok := scratch.generations[e.address]; ok {
-				continue
-			}
-			scratch.generations[e.address] = generationDomainJournalTouch{
-				addr:      e.address,
-				prev:      e.prevGeneration,
-				prevExist: e.prevGenerationExists,
-			}
-			scratch.generationKeys = append(scratch.generationKeys, e.address)
-		case kvGenerationHistoryChange:
-			if scratch.generations == nil {
-				scratch.generations = make(map[tcommon.Address]generationDomainJournalTouch)
-			} else if _, ok := scratch.generations[e.address]; ok {
-				continue
-			}
-			scratch.generations[e.address] = generationDomainJournalTouch{
-				addr:      e.address,
-				prev:      e.previous,
-				prevExist: e.prevExists,
-			}
-			scratch.generationKeys = append(scratch.generationKeys, e.address)
-		}
+		s.collectJournalEntryTouch(scratch, entry)
 	}
 
+	return s.emitDomainChangeScratch(dst, scratch)
+}
+
+func (s *StateDB) collectJournalEntryTouch(scratch *domainChangeCollectScratch, entry journalChange) {
+	switch e := entry.(type) {
+	case accountChange:
+		s.collectAccountJournalTouch(scratch, e.address, e.prevLatest, e.prevDeleted)
+	case *accountChange:
+		if e == nil {
+			return
+		}
+		s.collectAccountJournalTouch(scratch, e.address, e.prevLatest, e.prevDeleted)
+	case codeChange:
+		s.collectAccountJournalTouch(scratch, e.address, e.prevLatest, false)
+	case kvChange:
+		s.collectKVJournalTouch(scratch, &e)
+	case *kvChange:
+		s.collectKVJournalTouch(scratch, e)
+	case contractMetadataKVChange:
+		s.collectKVJournalTouch(scratch, &e.kvChange)
+	case *storageChange:
+		id := storageDomainTouchKey{addr: e.address, slot: e.key}
+		if scratch.storages == nil {
+			scratch.storages = make(map[storageDomainTouchKey]storageDomainJournalTouch)
+		} else if _, ok := scratch.storages[id]; ok {
+			return
+		}
+		prevExist := e.prevExists && e.prev != (tcommon.Hash{})
+		scratch.storages[id] = storageDomainJournalTouch{
+			addr:      e.address,
+			slot:      e.key,
+			prev:      e.prev,
+			prevExist: prevExist,
+		}
+		scratch.storageKeys = append(scratch.storageKeys, id)
+	case kvResetChange:
+		if scratch.generations == nil {
+			scratch.generations = make(map[tcommon.Address]generationDomainJournalTouch)
+		} else if _, ok := scratch.generations[e.address]; ok {
+			return
+		}
+		scratch.generations[e.address] = generationDomainJournalTouch{
+			addr:      e.address,
+			prev:      e.prevGeneration,
+			prevExist: e.prevGenerationExists,
+		}
+		scratch.generationKeys = append(scratch.generationKeys, e.address)
+	case kvGenerationHistoryChange:
+		if scratch.generations == nil {
+			scratch.generations = make(map[tcommon.Address]generationDomainJournalTouch)
+		} else if _, ok := scratch.generations[e.address]; ok {
+			return
+		}
+		scratch.generations[e.address] = generationDomainJournalTouch{
+			addr:      e.address,
+			prev:      e.previous,
+			prevExist: e.prevExists,
+		}
+		scratch.generationKeys = append(scratch.generationKeys, e.address)
+	}
+}
+
+func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratch *domainChangeCollectScratch) ([]*rawdb.StateDomainChange, error) {
 	if len(scratch.accountList) > 0 {
 		if len(scratch.accountList) > 1 {
 			slices.SortFunc(scratch.accountList, func(a, b accountDomainJournalTouch) int { return bytes.Compare(a.addr[:], b.addr[:]) })
