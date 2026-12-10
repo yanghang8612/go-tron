@@ -294,6 +294,67 @@ func TestTronJSONStream_ByteForByteParity(t *testing.T) {
 	}
 }
 
+func TestResolveAnyMessageTypeDoesNotCacheMissesOrArbitraryPrefixes(t *testing.T) {
+	countCache := func() int {
+		n := 0
+		tronAnyTypeCache.Range(func(_, _ any) bool {
+			n++
+			return true
+		})
+		return n
+	}
+	// Warm canonical TransferContract entry first.
+	if _, ok := resolveAnyMessageType("type.googleapis.com/protocol.TransferContract"); !ok {
+		t.Fatal("expected TransferContract to resolve")
+	}
+	before := countCache()
+	for i := 0; i < 200; i++ {
+		if _, ok := resolveAnyMessageType("evil.example/" + "NonExistentType_" + string(rune('a'+i%26)) + string(rune('0'+i%10))); ok {
+			t.Fatal("expected unknown typeURL to fail")
+		}
+		if _, ok := resolveAnyMessageType("attacker-" + string(rune('a'+i%26)) + ".example/protocol.TransferContract"); !ok {
+			t.Fatal("expected valid full name under arbitrary prefix to resolve")
+		}
+	}
+	if after := countCache(); after != before {
+		t.Fatalf("tronAnyTypeCache grew from %d to %d on untrusted typeURLs", before, after)
+	}
+}
+
+func TestMarshalAnyDepthLimitPreventsStackOverflow(t *testing.T) {
+	// Build a 48-level nested google.protobuf.Any chain (> maxAnyUnpackDepth).
+	cur := &anypb.Any{
+		TypeUrl: "type.googleapis.com/protocol.TransferContract",
+		Value:   []byte{0x01, 0x02},
+	}
+	for i := 0; i < 48; i++ {
+		b, err := proto.Marshal(cur)
+		if err != nil {
+			t.Fatalf("marshal depth %d: %v", i, err)
+		}
+		cur = &anypb.Any{
+			TypeUrl: "type.googleapis.com/google.protobuf.Any",
+			Value:   b,
+		}
+	}
+	opts := tronJSON{}
+	gotStream, err := opts.marshalStream(cur)
+	if err != nil {
+		t.Fatalf("marshalStream nested Any: %v", err)
+	}
+	gotMap, err := json.Marshal(opts.marshalMessage(cur.ProtoReflect()))
+	if err != nil {
+		t.Fatalf("marshalMessage nested Any: %v", err)
+	}
+	if string(gotStream) != string(gotMap) {
+		t.Fatalf("stream vs map mismatch at maxAnyUnpackDepth:\nstream=%s\nmap=%s", gotStream, gotMap)
+	}
+	// Verify both halted recursion and emitted raw hex at depth bound.
+	if !json.Valid(gotStream) {
+		t.Fatalf("invalid JSON output: %s", gotStream)
+	}
+}
+
 func BenchmarkMarshalBlock216Tx_Stream(b *testing.B) {
 	blk := makeSampleMainnetBlock(216)
 	opts := tronJSON{}

@@ -23,6 +23,7 @@ type Config struct {
 	RateLimitGlobalAPIQPS      float64
 	RateLimitAPINonBlocking    bool
 	RateLimitTrustProxyHeaders bool
+	RateLimitTrustedProxies    []string
 	RateLimitHTTPRules         []string
 	RateLimitRPCRules          []string
 	// PProfPort enables the runtime debug/pprof HTTP server when > 0. Default

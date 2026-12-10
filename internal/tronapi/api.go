@@ -308,7 +308,7 @@ func (api *API) broadcastTransaction(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		http.Error(w, "read body failed", http.StatusBadRequest)
+		writeReadBodyError(w, err)
 		return
 	}
 
@@ -2430,10 +2430,14 @@ func (api *API) handleGetMarketOrdersFromAccount(w http.ResponseWriter, r *http.
 		orders, err = api.backend.GetMarketOrdersByAccountAt(addr, blockNum)
 	}
 	if err != nil {
+		if isPrunedHistoryError(err) {
+			writeJSONError(w, http.StatusGone, err)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeMarketOrderListJSON(w, orders)
+	writeMarketOrderListJSONVisible(w, orders, body.Visible)
 }
 
 func (api *API) getMarketPriceByPair(w http.ResponseWriter, r *http.Request) {
@@ -2489,6 +2493,10 @@ func (api *API) handleGetMarketOrderListByPair(w http.ResponseWriter, r *http.Re
 		orders, err = api.backend.GetMarketOrderListByPairAt(sell, buy, blockNum)
 	}
 	if err != nil {
+		if isPrunedHistoryError(err) {
+			writeJSONError(w, http.StatusGone, err)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -2546,12 +2554,17 @@ func parseMarketPairRequest(w http.ResponseWriter, r *http.Request) ([]byte, []b
 }
 
 func writeMarketOrderListJSON(w http.ResponseWriter, orders []*corepb.MarketOrder) {
+	writeMarketOrderListJSONVisible(w, orders, false)
+}
+
+func writeMarketOrderListJSONVisible(w http.ResponseWriter, orders []*corepb.MarketOrder, visible bool) {
+	opts := responseTronJSON(w).withVisible(visible)
 	var list []map[string]any
 	for _, o := range orders {
 		if o == nil {
 			continue
 		}
-		list = append(list, responseTronJSON(w).marshalMessage(o.ProtoReflect()))
+		list = append(list, opts.marshalMessage(o.ProtoReflect()))
 	}
 	if list == nil {
 		list = []map[string]any{}

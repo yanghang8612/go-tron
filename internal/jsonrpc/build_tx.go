@@ -83,6 +83,15 @@ func asProtocolVersionBackend(backend Backend) protocolVersionBackend {
 	return pv
 }
 
+type headHashBackend interface {
+	CurrentBlockHash() (common.Hash, bool)
+}
+
+func asHeadHashBackend(backend Backend) headHashBackend {
+	hh, _ := backend.(headHashBackend)
+	return hh
+}
+
 // BuildTransaction serves the top-level JSON-RPC method "buildTransaction"
 // introduced in java-tron 4.7.7. It constructs an unsigned TRON transaction
 // (CreateSmartContract, TriggerSmartContract, TransferAssetContract, or
@@ -138,7 +147,13 @@ func (a *BuildArguments) resolveDataBytes() ([]byte, bool, error) {
 	if a.Input != nil {
 		hasInput = true
 		if *a.Input != "" {
-			hexStr, prefixed := strings.CutPrefix(*a.Input, "0x")
+			var hexStr string
+			var prefixed bool
+			if s, ok := strings.CutPrefix(*a.Input, "0x"); ok {
+				hexStr, prefixed = s, true
+			} else if s, ok := strings.CutPrefix(*a.Input, "0X"); ok {
+				hexStr, prefixed = s, true
+			}
 			if !prefixed || len(hexStr)%2 != 0 {
 				return nil, false, &invalidParamsError{message: `invalid hex string for "input"`}
 			}
@@ -152,7 +167,7 @@ func (a *BuildArguments) resolveDataBytes() ([]byte, bool, error) {
 	if a.Data != nil {
 		hasData = true
 		if *a.Data != "" {
-			hexStr := strings.TrimPrefix(*a.Data, "0x")
+			hexStr := strings.TrimPrefix(strings.TrimPrefix(*a.Data, "0x"), "0X")
 			if len(hexStr)%2 != 0 {
 				hexStr = "0" + hexStr
 			}
@@ -187,7 +202,11 @@ func (a *BuildArguments) resolveContractType(builder BuildTransactionBackend, ha
 	if err != nil {
 		return 0, common.Address{}, err
 	}
-	if sc, err := builder.GetContract(toAddr); err == nil && sc != nil {
+	sc, err := builder.GetContract(toAddr)
+	if err != nil && strings.TrimSpace(err.Error()) != "contract not found" {
+		return 0, common.Address{}, &internalRPCError{message: err.Error()}
+	}
+	if sc != nil {
 		return corepb.Transaction_Contract_TriggerSmartContract, toAddr, nil
 	}
 
@@ -202,7 +221,7 @@ func (a *BuildArguments) resolveContractType(builder BuildTransactionBackend, ha
 
 func isZeroOrEmptyQuantity(s string) bool {
 	s = strings.TrimSpace(s)
-	if s == "" || s == "0" || s == "0x" || s == "0x0" {
+	if s == "" || s == "0" || s == "0x" || s == "0X" || s == "0x0" || s == "0X0" {
 		return true
 	}
 	v, err := parseBuildQuantity(s)
@@ -211,11 +230,18 @@ func isZeroOrEmptyQuantity(s string) bool {
 
 func parseBuildQuantity(s string) (int64, error) {
 	s = strings.TrimSpace(s)
-	if s == "" || s == "0x" {
+	if s == "" || s == "0x" || s == "0X" {
 		return 0, nil
 	}
+	if strings.HasPrefix(s, "+") {
+		return 0, &invalidParamsError{message: fmt.Sprintf("invalid quantity: %s", s)}
+	}
 	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
-		v, err := strconv.ParseInt(s[2:], 16, 64)
+		body := s[2:]
+		if strings.HasPrefix(body, "+") || strings.HasPrefix(body, "-") {
+			return 0, &invalidParamsError{message: fmt.Sprintf("invalid quantity: %s", s)}
+		}
+		v, err := strconv.ParseInt(body, 16, 64)
 		if err != nil || v < 0 {
 			return 0, &invalidParamsError{message: fmt.Sprintf("invalid quantity: %s", s)}
 		}
@@ -241,7 +267,28 @@ func calcBuildFeeLimit(gas, energyFee int64) (int64, error) {
 	return gas * energyFee, nil
 }
 
+func validateBuildCommonFields(args *BuildArguments, checkDeployParams bool) error {
+	if args.PermissionID < 0 {
+		return &invalidParamsError{message: "invalid permissionId"}
+	}
+	if args.TokenID < 0 || args.TokenValue < 0 {
+		return &invalidParamsError{message: "invalid tokenId or tokenValue"}
+	}
+	if checkDeployParams {
+		if args.ConsumeUserResourcePercent < 0 || args.ConsumeUserResourcePercent > 100 {
+			return &invalidParamsError{message: "consumeUserResourcePercent must be between 0 and 100"}
+		}
+		if args.OriginEnergyLimit < 0 {
+			return &invalidParamsError{message: "originEnergyLimit must be non-negative"}
+		}
+	}
+	return nil
+}
+
 func (api *TronTopLevelAPI) buildCreateSmartContract(builder BuildTransactionBackend, owner common.Address, bytecode []byte, args *BuildArguments) (*TransactionJson, error) {
+	if err := validateBuildCommonFields(args, true); err != nil {
+		return nil, err
+	}
 	val, err := parseBuildQuantity(args.Value)
 	if err != nil {
 		return nil, err
@@ -286,11 +333,17 @@ func (api *TronTopLevelAPI) buildCreateSmartContract(builder BuildTransactionBac
 		return nil, &internalRPCError{message: err.Error()}
 	}
 	applyBuildTxPermissionID(tx, args.PermissionID)
+	if err := applyBuildTxExtraData(tx, args.ExtraData, args.Visible); err != nil {
+		return nil, err
+	}
 	// java-tron buildCreateSmartContractTransaction calls Util.printCreateTransaction(tx, false)
 	return &TransactionJson{Transaction: tronapi.MarshalTransactionMap(tx, false)}, nil
 }
 
 func (api *TronTopLevelAPI) buildTriggerSmartContract(builder BuildTransactionBackend, owner, contractAddr common.Address, callData []byte, args *BuildArguments) (*TransactionJson, error) {
+	if err := validateBuildCommonFields(args, false); err != nil {
+		return nil, err
+	}
 	val, err := parseBuildQuantity(args.Value)
 	if err != nil {
 		return nil, err
@@ -318,10 +371,16 @@ func (api *TronTopLevelAPI) buildTriggerSmartContract(builder BuildTransactionBa
 		return nil, &internalRPCError{message: err.Error()}
 	}
 	applyBuildTxPermissionID(tx, args.PermissionID)
+	if err := applyBuildTxExtraData(tx, args.ExtraData, args.Visible); err != nil {
+		return nil, err
+	}
 	return &TransactionJson{Transaction: tronapi.MarshalTransactionMap(tx, args.Visible)}, nil
 }
 
 func (api *TronTopLevelAPI) buildTransfer(builder BuildTransactionBackend, owner, to common.Address, args *BuildArguments) (*TransactionJson, error) {
+	if err := validateBuildCommonFields(args, false); err != nil {
+		return nil, err
+	}
 	amount, err := parseBuildQuantity(args.Value)
 	if err != nil {
 		return nil, err
@@ -343,6 +402,9 @@ func (api *TronTopLevelAPI) buildTransfer(builder BuildTransactionBackend, owner
 }
 
 func (api *TronTopLevelAPI) buildTransferAsset(builder BuildTransactionBackend, owner, to common.Address, args *BuildArguments) (*TransactionJson, error) {
+	if err := validateBuildCommonFields(args, false); err != nil {
+		return nil, err
+	}
 	tac := &contractpb.TransferAssetContract{
 		OwnerAddress: owner[:],
 		ToAddress:    to[:],
@@ -375,7 +437,7 @@ func applyBuildTxExtraData(tx *corepb.Transaction, extraData string, visible boo
 		tx.RawData.Data = []byte(extraData)
 		return nil
 	}
-	hexStr := strings.TrimPrefix(extraData, "0x")
+	hexStr := strings.TrimPrefix(strings.TrimPrefix(extraData, "0x"), "0X")
 	if len(hexStr)%2 != 0 {
 		hexStr = "0" + hexStr
 	}
@@ -405,8 +467,24 @@ func parseContractABIJSON(raw string) (*contractpb.SmartContract_ABI, error) {
 	}
 
 	var entries []abiEntry
-	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
-		return nil, err
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "{") {
+		var wrapped struct {
+			Entrys  []abiEntry `json:"entrys"`
+			Entries []abiEntry `json:"entries"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &wrapped); err != nil {
+			return nil, err
+		}
+		if len(wrapped.Entrys) > 0 {
+			entries = wrapped.Entrys
+		} else {
+			entries = wrapped.Entries
+		}
+	} else {
+		if err := json.Unmarshal([]byte(trimmed), &entries); err != nil {
+			return nil, err
+		}
 	}
 
 	pbEntries := make([]*contractpb.SmartContract_ABI_Entry, 0, len(entries))

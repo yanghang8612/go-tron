@@ -578,7 +578,9 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 			return
 		}
 	}
+	bc.beginHeadStateTransition()
 	if err := bc.buffer.CommitInflight(job.layer); err != nil {
+		bc.endHeadStateTransition()
 		bc.failCommit(job, fmt.Errorf("async commit promote layer block %d: %w", job.block.Number(), err))
 		return
 	}
@@ -586,6 +588,7 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 	bc.currentBlock.Store(job.block)
 	bc.lastInsertNano.Store(time.Now().UnixNano())
 	bc.storeReusableDynPropsCache(job.dynProps)
+	bc.endHeadStateTransition()
 	job.deferredPersist += time.Since(phaseStarted)
 
 	// Fire maintenance hooks before block hooks so the SRL PBFT message precedes

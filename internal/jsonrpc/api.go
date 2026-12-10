@@ -23,6 +23,7 @@ type API struct {
 	backend      Backend
 	miningInfo   MiningInfoBackend
 	protoVersion protocolVersionBackend
+	headHash     headHashBackend
 	topLevel     *TronTopLevelAPI
 	filters      *FilterManager
 	subMgr       *SubscriptionManager
@@ -38,6 +39,7 @@ func NewAPI(backend Backend) *API {
 		backend:      backend,
 		miningInfo:   asMiningInfoBackend(backend),
 		protoVersion: asProtocolVersionBackend(backend),
+		headHash:     asHeadHashBackend(backend),
 		topLevel:     NewTronTopLevelAPI(backend),
 		filters:      fm,
 		subMgr:       sm,
@@ -275,7 +277,11 @@ func (api *API) ethMining() bool {
 
 func (api *API) ethGetWork() []interface{} {
 	var blockHash interface{}
-	if block, err := api.backend.GetBlockByNumber(api.backend.BlockNumber()); err == nil && block != nil {
+	if api.headHash != nil {
+		if h, ok := api.headHash.CurrentBlockHash(); ok {
+			blockHash = hexHash(h)
+		}
+	} else if block, err := api.backend.GetBlockByNumber(api.backend.BlockNumber()); err == nil && block != nil {
 		blockHash = hexHash(block.Hash())
 	}
 	return []interface{}{blockHash, nil, nil}

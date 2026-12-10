@@ -79,6 +79,7 @@ type EthAPI struct {
 	backend      Backend
 	miningInfo   MiningInfoBackend
 	protoVersion protocolVersionBackend
+	headHash     headHashBackend
 	filters      *FilterManager
 	logLimits    LogQueryLimits
 }
@@ -95,6 +96,7 @@ func NewEthAPIWithLimits(backend Backend, filters *FilterManager, limits LogQuer
 		backend:      backend,
 		miningInfo:   asMiningInfoBackend(backend),
 		protoVersion: asProtocolVersionBackend(backend),
+		headHash:     asHeadHashBackend(backend),
 		filters:      filters,
 		logLimits:    limits.normalized(),
 	}
@@ -216,7 +218,11 @@ func (e *EthAPI) Hashrate() string { return "0x0" }
 // GetWork serves eth_getWork: returns [currentBlockHash, null, null] matching java-tron.
 func (e *EthAPI) GetWork() []interface{} {
 	var blockHash interface{}
-	if block, err := e.backend.GetBlockByNumber(e.backend.BlockNumber()); err == nil && block != nil {
+	if e.headHash != nil {
+		if h, ok := e.headHash.CurrentBlockHash(); ok {
+			blockHash = hexHash(h)
+		}
+	} else if block, err := e.backend.GetBlockByNumber(e.backend.BlockNumber()); err == nil && block != nil {
 		blockHash = hexHash(block.Hash())
 	}
 	return []interface{}{blockHash, nil, nil}

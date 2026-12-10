@@ -80,6 +80,7 @@ type TronBackend struct {
 }
 
 type headDPCacheEntry struct {
+	stateSeq    uint64
 	headHash    tcommon.Hash
 	headNum     uint64
 	headRoot    tcommon.Hash
@@ -400,6 +401,58 @@ func (b *TronBackend) GetContract(addr tcommon.Address) (*contractpb.SmartContra
 		return nil, fmt.Errorf("contract not found")
 	}
 	return sc, nil
+}
+
+// GetContractInfo returns the contract metadata along with its deployed runtime
+// bytecode (distinct from creation initcode) and dynamic-energy ContractState,
+// matching java-tron's Wallet.getContractInfo.
+func (b *TronBackend) GetContractInfo(addr tcommon.Address) (*contractpb.SmartContractDataWrapper, error) {
+	statedb, err := b.chain.openCurrentState()
+	if err != nil {
+		return nil, fmt.Errorf("open head state: %w", err)
+	}
+	sc := statedb.GetContract(addr)
+	if sc == nil {
+		return nil, fmt.Errorf("contract not found")
+	}
+	runtimeCode := statedb.GetCode(addr)
+	wrapper := &contractpb.SmartContractDataWrapper{
+		SmartContract: sc,
+		Runtimecode:   append([]byte(nil), runtimeCode...),
+	}
+	cs, ok, err := statedb.ReadContractStateStrict(addr)
+	if err != nil {
+		return nil, fmt.Errorf("read contract state: %w", err)
+	}
+	if ok && cs != nil {
+		wrapper.ContractState = cs.Proto()
+	}
+	return wrapper, nil
+}
+
+// CurrentBlockHash returns the canonical head block hash in O(1) without
+// deserializing a full block body from storage.
+func (b *TronBackend) CurrentBlockHash() (tcommon.Hash, bool) {
+	if b == nil || b.chain == nil {
+		return tcommon.Hash{}, false
+	}
+	current := b.chain.CurrentBlock()
+	if current == nil {
+		return tcommon.Hash{}, false
+	}
+	return current.Hash(), true
+}
+
+// TotalSignNum returns the dynamic property total_sign_num (default 5).
+func (b *TronBackend) TotalSignNum() int {
+	dp, err := b.headDynamicPropertiesStrict()
+	if err != nil || dp == nil {
+		return 5
+	}
+	if n := dp.TotalSignNum(); n > 0 {
+		return int(n)
+	}
+	return 5
 }
 
 func (b *TronBackend) GetContractAt(addr tcommon.Address, blockNum uint64) (*contractpb.SmartContract, error) {
@@ -1496,42 +1549,85 @@ func (b *TronBackend) headDynamicPropertiesEntryStrict() (*headDPCacheEntry, err
 	if b == nil || b.chain == nil {
 		return nil, errors.New("read head state root: head state root: nil backend")
 	}
-	current := b.chain.CurrentBlock()
-	root, ok, err := b.chain.stateRootForKnownBlockStrict(current)
-	if err != nil {
-		return nil, fmt.Errorf("read head state root: %w", err)
+	const maxTransitionRetries = 3
+	for attempt := 0; attempt <= maxTransitionRetries; attempt++ {
+		seq1 := b.chain.HeadStateSeq()
+		current := b.chain.CurrentBlock()
+		if current == nil {
+			return nil, errors.New("read head state root: no current block")
+		}
+		headHash := current.Hash()
+		headNum := current.Number()
+		if seq1&1 == 0 {
+			if cached := b.headDPCache.Load(); cached != nil &&
+				cached.stateSeq == seq1 && cached.headHash == headHash && cached.headNum == headNum &&
+				b.chain.HeadStateSeq() == seq1 {
+				return cached, nil
+			}
+		}
+		root, ok, err := b.chain.stateRootForKnownBlockStrict(current)
+		if err != nil {
+			return nil, fmt.Errorf("read head state root: %w", err)
+		}
+		if !ok {
+			return nil, fmt.Errorf("read head state root: state root for current block %d not available", headNum)
+		}
+		entry, stable, err := b.loadOrRefreshHeadDPEntry(seq1, headHash, headNum, root)
+		if err != nil {
+			return nil, err
+		}
+		if stable || attempt == maxTransitionRetries {
+			return entry, nil
+		}
+		runtime.Gosched()
 	}
-	if !ok {
-		return nil, fmt.Errorf("read head state root: state root for current block %d not available", current.Number())
-	}
-	return b.loadOrRefreshHeadDPEntry(current.Hash(), current.Number(), root)
+	return nil, errors.New("read head state root: unreachable")
 }
 
-func (b *TronBackend) loadOrRefreshHeadDPEntry(headHash tcommon.Hash, headNum uint64, root tcommon.Hash) (*headDPCacheEntry, error) {
-	if cached := b.headDPCache.Load(); cached != nil &&
-		cached.headHash == headHash && cached.headNum == headNum && cached.headRoot == root {
-		return cached, nil
+func (b *TronBackend) loadOrRefreshHeadDPEntry(seqBefore uint64, headHash tcommon.Hash, headNum uint64, root tcommon.Hash) (*headDPCacheEntry, bool, error) {
+	if seqBefore&1 == 0 {
+		if cached := b.headDPCache.Load(); cached != nil &&
+			cached.stateSeq == seqBefore && cached.headHash == headHash && cached.headNum == headNum && cached.headRoot == root &&
+			b.chain.HeadStateSeq() == seqBefore {
+			return cached, true, nil
+		}
 	}
 	b.headDPLoadMu.Lock()
 	defer b.headDPLoadMu.Unlock()
-	if cached := b.headDPCache.Load(); cached != nil &&
-		cached.headHash == headHash && cached.headNum == headNum && cached.headRoot == root {
-		return cached, nil
+
+	seq1 := b.chain.HeadStateSeq()
+	if seq1&1 == 0 && seq1 == seqBefore {
+		if cached := b.headDPCache.Load(); cached != nil &&
+			cached.stateSeq == seq1 && cached.headHash == headHash && cached.headNum == headNum && cached.headRoot == root &&
+			b.chain.HeadStateSeq() == seq1 {
+			return cached, true, nil
+		}
 	}
 	dp, err := b.dynamicPropertiesAtRootStrict(root)
 	if err != nil {
-		return nil, fmt.Errorf("load head dynamic properties: %w", err)
+		return nil, false, fmt.Errorf("load head dynamic properties: %w", err)
 	}
 	nile := b.chain.effectiveGenesisHash() == params.NileGenesisHash
 	entry := &headDPCacheEntry{
+		stateSeq:    seq1,
 		headHash:    headHash,
 		headNum:     headNum,
 		headRoot:    root,
 		dp:          dp,
 		chainParams: chainParametersFromDynamicProperties(dp, nile),
 	}
-	b.headDPCache.Store(entry)
-	return entry, nil
+	// Publish to headDPCache ONLY if no head/buffer transition occurred across
+	// the entire snapshot read and the canonical head still matches. This makes
+	// cache poisoning across CommitBlock/CommitInflight/switchFork/RestartSync
+	// impossible.
+	seq2 := b.chain.HeadStateSeq()
+	curAfter := b.chain.CurrentBlock()
+	stable := seqBefore&1 == 0 && seq1 == seqBefore && seq2 == seq1 &&
+		curAfter != nil && curAfter.Hash() == headHash && curAfter.Number() == headNum
+	if stable {
+		b.headDPCache.Store(entry)
+	}
+	return entry, stable, nil
 }
 
 // headDynamicPropertiesForRootStrict returns the cached immutable head
@@ -1542,6 +1638,10 @@ func (b *TronBackend) headDynamicPropertiesForRootStrict(root tcommon.Hash) (*st
 	if b == nil || b.chain == nil {
 		return nil, false, nil
 	}
+	seq1 := b.chain.HeadStateSeq()
+	if seq1&1 != 0 {
+		return nil, false, nil
+	}
 	current := b.chain.CurrentBlock()
 	if current == nil {
 		return nil, false, nil
@@ -1549,16 +1649,20 @@ func (b *TronBackend) headDynamicPropertiesForRootStrict(root tcommon.Hash) (*st
 	headHash := current.Hash()
 	headNum := current.Number()
 	if cached := b.headDPCache.Load(); cached != nil &&
-		cached.headHash == headHash && cached.headNum == headNum && cached.headRoot == root {
+		cached.stateSeq == seq1 && cached.headHash == headHash && cached.headNum == headNum && cached.headRoot == root &&
+		b.chain.HeadStateSeq() == seq1 {
 		return cached.dp, true, nil
 	}
 	headRoot, ok, err := b.chain.stateRootForKnownBlockStrict(current)
 	if err != nil || !ok || headRoot != root {
 		return nil, false, nil
 	}
-	entry, err := b.loadOrRefreshHeadDPEntry(headHash, headNum, root)
+	entry, stable, err := b.loadOrRefreshHeadDPEntry(seq1, headHash, headNum, root)
 	if err != nil {
 		return nil, false, err
+	}
+	if !stable {
+		return nil, false, nil
 	}
 	return entry.dp, true, nil
 }
@@ -3466,7 +3570,13 @@ func accountNetFromAccount(acc *types.Account, dynProps *state.DynamicProperties
 // ── M5.1 PR-3+: Generic contract builder ────────────────────────────────
 
 func (b *TronBackend) BuildContractTransaction(contractType corepb.Transaction_Contract_ContractType, contract proto.Message, feeLimit int64) (*corepb.Transaction, error) {
+	if b == nil || b.chain == nil {
+		return nil, errors.New("build contract transaction: nil backend")
+	}
 	current := b.chain.CurrentBlock()
+	if current == nil {
+		return nil, errors.New("build contract transaction: no current block")
+	}
 	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
 		contractType, contract, feeLimit)
 }

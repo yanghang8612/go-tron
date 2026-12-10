@@ -233,6 +233,12 @@ type BlockChain struct {
 	historyStagingMover       atomic.Pointer[HistoryStagingMover]
 
 	currentBlock atomic.Pointer[types.Block]
+	// headStateSeq is a seqlock incremented to odd before mutating bc.buffer or
+	// bc.currentBlock (CommitBlock, CommitInflight, switchFork, RestartSync) and
+	// incremented to even once currentBlock + dynPropsCache settle. Lock-free
+	// head-state caches (e.g. TronBackend.headDPCache) verify even, unchanged
+	// headStateSeq across reads so concurrent transitions can never poison them.
+	headStateSeq atomic.Uint64
 	// archiveHead is the newest block whose async state layer has been fully
 	// promoted. Historical readers may lag CurrentBlock briefly, but can capture
 	// this boundary without draining the commit pipeline.
@@ -1140,8 +1146,10 @@ func (bc *BlockChain) InsertBlockWithoutVerify(block *types.Block) error {
 	}
 	rawdb.WriteHeadBlockHash(bc.db, block.Hash())
 
+	bc.beginHeadStateTransition()
 	bc.currentBlock.Store(block)
 	bc.lastInsertNano.Store(time.Now().UnixNano())
+	bc.endHeadStateTransition()
 
 	return nil
 }
@@ -2531,6 +2539,9 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 
 	// Promote the buffer layer to the layered stack. Slice 1 introduced the
 	// layered stack; slice 2 adds the flush-at-solidified policy below.
+	if !plan.isForkSwitch {
+		bc.beginHeadStateTransition()
+	}
 	bc.buffer.CommitBlock()
 	published = true
 	if plan.deferTransactionLookup {
@@ -2547,6 +2558,9 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	bc.lastInsertNano.Store(time.Now().UnixNano())
 
 	bc.storeDynPropsCache(dynProps)
+	if !plan.isForkSwitch {
+		bc.endHeadStateTransition()
+	}
 	bc.updateKhaosWindow(block.Number(), dynProps.LatestSolidifiedBlockNum())
 	stats.mark(&stats.Persist)
 
@@ -3127,12 +3141,15 @@ func (bc *BlockChain) Close() error {
 							if err := bc.buffer.FlushUpTo(cut, bc.db); err != nil {
 								return fmt.Errorf("close: flush solidified buffer up to %d: %w", cut, err)
 							}
+							bc.beginHeadStateTransition()
 							bc.buffer.Discard()
 							if err := bc.cleanupOrphanedMetadataAboveHead(cut); err != nil {
+								bc.endHeadStateTransition()
 								return fmt.Errorf("close: cleanup unsolidified metadata above %d: %w", cut, err)
 							}
 							bc.currentBlock.Store(cutBlock)
 							bc.archiveHead.Store(cutBlock)
+							bc.endHeadStateTransition()
 							persistedHead = cutBlock
 						}
 					}
@@ -3199,6 +3216,9 @@ func (bc *BlockChain) switchFork(newHead *types.Block) error {
 	// returned. We wait on the chainmu-holding caller's path; the flush
 	// worker holds only the buffer's internal mu, so this can't deadlock.
 	bc.flushPending.wait()
+
+	bc.beginHeadStateTransition()
+	defer bc.endHeadStateTransition()
 
 	current := bc.CurrentBlock()
 	if current == nil {
@@ -4347,6 +4367,24 @@ func (bc *BlockChain) cleanupOrphanedMetadataAboveHead(headNum uint64) error {
 	log.Info("Cleaned orphaned post-head block metadata",
 		"head", headNum, "orphanBlocks", len(orphanNums), "deletedTxIndexes", deletedTxIndexes)
 	return nil
+}
+
+// HeadStateSeq returns the current head-state seqlock counter. Odd values
+// indicate a head/buffer state transition is in progress; even values are
+// stable generations.
+func (bc *BlockChain) HeadStateSeq() uint64 {
+	if bc == nil {
+		return 0
+	}
+	return bc.headStateSeq.Load()
+}
+
+func (bc *BlockChain) beginHeadStateTransition() {
+	bc.headStateSeq.Add(1)
+}
+
+func (bc *BlockChain) endHeadStateTransition() {
+	bc.headStateSeq.Add(1)
 }
 
 func (bc *BlockChain) cachedDynProps() *state.DynamicProperties {

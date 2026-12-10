@@ -9,6 +9,21 @@ import (
 
 const defaultCollectionInterval = 3 * time.Second
 
+// APIRateLimitSnapshot holds the rate-limiter counters published by NodeCollector.
+type APIRateLimitSnapshot struct {
+	AllowedTotal      uint64
+	RejectedEndpoint  uint64
+	RejectedGlobalIP  uint64
+	RejectedGlobal    uint64
+	HTTPAllowed       uint64
+	HTTPRejected      uint64
+	JSONRPCAllowed    uint64
+	JSONRPCRejected   uint64
+	GRPCAllowed       uint64
+	GRPCRejected      uint64
+	GlobalIPCacheSize int
+}
+
 // NodeSources contains concurrency-safe snapshots of the node's core state.
 // Function fields keep this package independent of the chain, P2P and sync
 // implementations and make the collection loop cheap to test.
@@ -25,7 +40,7 @@ type NodeSources struct {
 	Syncing                   func() bool
 	SyncRemainingBlocks       func() (int64, bool)
 	P2PTraffic                func() (tcpInBytes, tcpOutBytes, tcpInPkts, tcpOutPkts, udpInBytes, udpOutBytes, udpInPkts, udpOutPkts int64)
-	APIRateLimitStats         func() (allowed, rejEndpoint, rejIP, rejGlobal, httpRej, jsonrpcRej, grpcRej uint64)
+	APIRateLimitStats         func() APIRateLimitSnapshot
 }
 
 // NodeCollector periodically publishes the most useful operator-level node
@@ -52,13 +67,17 @@ type NodeCollector struct {
 	udpOutBytes     *metrics.Gauge
 	udpInPackets    *metrics.Gauge
 	udpOutPackets   *metrics.Gauge
-	rlAllowed       *metrics.Gauge
-	rlRejEndpoint   *metrics.Gauge
-	rlRejIP         *metrics.Gauge
-	rlRejGlobal     *metrics.Gauge
-	rlHTTPRej       *metrics.Gauge
-	rlJSONRPCRej    *metrics.Gauge
-	rlGRPCRej       *metrics.Gauge
+	rlAllowed           *metrics.Gauge
+	rlRejEndpoint       *metrics.Gauge
+	rlRejIP             *metrics.Gauge
+	rlRejGlobal         *metrics.Gauge
+	rlHTTPAllowed       *metrics.Gauge
+	rlHTTPRej           *metrics.Gauge
+	rlJSONRPCAllowed    *metrics.Gauge
+	rlJSONRPCRej        *metrics.Gauge
+	rlGRPCAllowed       *metrics.Gauge
+	rlGRPCRej           *metrics.Gauge
+	rlGlobalIPCacheSize *metrics.Gauge
 
 	mu       sync.Mutex
 	started  bool
@@ -94,13 +113,17 @@ func newNodeCollector(sources NodeSources, registry metrics.Registry, interval t
 		udpOutBytes:     metrics.NewRegisteredGauge("p2p/traffic/udp/out/bytes", registry),
 		udpInPackets:    metrics.NewRegisteredGauge("p2p/traffic/udp/in/packets", registry),
 		udpOutPackets:   metrics.NewRegisteredGauge("p2p/traffic/udp/out/packets", registry),
-		rlAllowed:       metrics.NewRegisteredGauge("api/ratelimit/allowed", registry),
-		rlRejEndpoint:   metrics.NewRegisteredGauge("api/ratelimit/rejected/endpoint", registry),
-		rlRejIP:         metrics.NewRegisteredGauge("api/ratelimit/rejected/ip", registry),
-		rlRejGlobal:     metrics.NewRegisteredGauge("api/ratelimit/rejected/global", registry),
-		rlHTTPRej:       metrics.NewRegisteredGauge("api/ratelimit/http/rejected", registry),
-		rlJSONRPCRej:    metrics.NewRegisteredGauge("api/ratelimit/jsonrpc/rejected", registry),
-		rlGRPCRej:       metrics.NewRegisteredGauge("api/ratelimit/grpc/rejected", registry),
+		rlAllowed:           metrics.NewRegisteredGauge("api/ratelimit/allowed", registry),
+		rlRejEndpoint:       metrics.NewRegisteredGauge("api/ratelimit/rejected/endpoint", registry),
+		rlRejIP:             metrics.NewRegisteredGauge("api/ratelimit/rejected/ip", registry),
+		rlRejGlobal:         metrics.NewRegisteredGauge("api/ratelimit/rejected/global", registry),
+		rlHTTPAllowed:       metrics.NewRegisteredGauge("api/ratelimit/http/allowed", registry),
+		rlHTTPRej:           metrics.NewRegisteredGauge("api/ratelimit/http/rejected", registry),
+		rlJSONRPCAllowed:    metrics.NewRegisteredGauge("api/ratelimit/jsonrpc/allowed", registry),
+		rlJSONRPCRej:        metrics.NewRegisteredGauge("api/ratelimit/jsonrpc/rejected", registry),
+		rlGRPCAllowed:       metrics.NewRegisteredGauge("api/ratelimit/grpc/allowed", registry),
+		rlGRPCRej:           metrics.NewRegisteredGauge("api/ratelimit/grpc/rejected", registry),
+		rlGlobalIPCacheSize: metrics.NewRegisteredGauge("api/ratelimit/global_ip_cache_size", registry),
 		stop:            make(chan struct{}),
 		done:            make(chan struct{}),
 	}
@@ -206,14 +229,18 @@ func (c *NodeCollector) collect() {
 		c.udpOutPackets.Update(uoP)
 	}
 	if c.sources.APIRateLimitStats != nil {
-		allowed, rejEp, rejIP, rejGl, httpRej, jrpcRej, grpcRej := c.sources.APIRateLimitStats()
-		c.rlAllowed.Update(clampUint64(allowed))
-		c.rlRejEndpoint.Update(clampUint64(rejEp))
-		c.rlRejIP.Update(clampUint64(rejIP))
-		c.rlRejGlobal.Update(clampUint64(rejGl))
-		c.rlHTTPRej.Update(clampUint64(httpRej))
-		c.rlJSONRPCRej.Update(clampUint64(jrpcRej))
-		c.rlGRPCRej.Update(clampUint64(grpcRej))
+		st := c.sources.APIRateLimitStats()
+		c.rlAllowed.Update(clampUint64(st.AllowedTotal))
+		c.rlRejEndpoint.Update(clampUint64(st.RejectedEndpoint))
+		c.rlRejIP.Update(clampUint64(st.RejectedGlobalIP))
+		c.rlRejGlobal.Update(clampUint64(st.RejectedGlobal))
+		c.rlHTTPAllowed.Update(clampUint64(st.HTTPAllowed))
+		c.rlHTTPRej.Update(clampUint64(st.HTTPRejected))
+		c.rlJSONRPCAllowed.Update(clampUint64(st.JSONRPCAllowed))
+		c.rlJSONRPCRej.Update(clampUint64(st.JSONRPCRejected))
+		c.rlGRPCAllowed.Update(clampUint64(st.GRPCAllowed))
+		c.rlGRPCRej.Update(clampUint64(st.GRPCRejected))
+		c.rlGlobalIPCacheSize.Update(int64(st.GlobalIPCacheSize))
 	}
 }
 

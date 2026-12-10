@@ -5,14 +5,27 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
+	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+)
+
+var log = gtronlog.NewModule("api/ratelimit")
+
+const (
+	unknownIPBucket       = "_unknown_ip"
+	maxDynamicRPCLimiters = 512
+	rejectWarnInterval    = 30 * time.Second
 )
 
 // RejectTier identifies which tier rejected an API request.
@@ -37,6 +50,7 @@ type Stats struct {
 	JSONRPCRejected       uint64
 	GRPCAllowed           uint64
 	GRPCRejected          uint64
+	GlobalIPCacheSize     int
 }
 
 // Manager enforces java-tron's shared 3-tier API rate limiting across HTTP,
@@ -52,15 +66,19 @@ type Stats struct {
 // global quota; if global rejects after a preemptible endpoint permit was
 // acquired, the endpoint permit is immediately released to prevent leaks.
 type Manager struct {
-	cfg Config
+	cfg            Config
+	trustedProxies []netip.Prefix
 
-	globalLimiter *smoothRateLimiter
-	globalIPCache *ipLimiterCache
+	globalLimiter      *smoothRateLimiter
+	globalIPCache      *ipLimiterCache
+	unknownHTTPLimiter Limiter
+	unknownRPCLimiter  Limiter
 
 	// Lock-free read-mostly per-endpoint limiter maps (string -> Limiter),
 	// avoiding RWMutex cache-line bouncing across multi-core API workers.
-	httpLimiters sync.Map
-	rpcLimiters  sync.Map
+	httpLimiters    sync.Map
+	rpcLimiters     sync.Map
+	rpcLimiterCount atomic.Int32
 
 	allowedTotal          atomic.Uint64
 	rejectedEndpointTotal atomic.Uint64
@@ -72,6 +90,9 @@ type Manager struct {
 	jsonrpcRejected       atomic.Uint64
 	grpcAllowed           atomic.Uint64
 	grpcRejected          atomic.Uint64
+
+	warnLastNano   atomic.Int64
+	warnSuppressed atomic.Uint64
 }
 
 // NewManager constructs a rate-limit manager from cfg.
@@ -80,15 +101,31 @@ func NewManager(cfg Config) (*Manager, error) {
 	if !cfg.Enabled {
 		return nil, nil
 	}
-	norm, err := cfg.normalized()
+	norm, proxies, err := cfg.normalized()
+	if err != nil {
+		return nil, err
+	}
+
+	unknownHTTP, err := newQpsAdapter(AdapterDefaultBaseQps, "", norm.GlobalAPIQPS, norm.MaxBlockingWait, norm.NowFunc)
+	if err != nil {
+		return nil, err
+	}
+	unknownRPC, err := newQpsAdapter(AdapterDefaultBaseQps, "", norm.GlobalAPIQPS, norm.MaxBlockingWait, norm.NowFunc)
 	if err != nil {
 		return nil, err
 	}
 
 	m := &Manager{
-		cfg:           norm,
-		globalLimiter: newSmoothRateLimiter(norm.GlobalQPS, norm.NowFunc),
-		globalIPCache: newIPLimiterCache(norm.GlobalIPCacheMaxSize, norm.GlobalIPCacheTTL, norm.GlobalIPQPS, norm.NowFunc),
+		cfg:                norm,
+		trustedProxies:     proxies,
+		globalLimiter:      newSmoothRateLimiter(norm.GlobalQPS, norm.NowFunc),
+		globalIPCache:      newIPLimiterCache(norm.GlobalIPCacheMaxSize, norm.GlobalIPCacheTTL, norm.GlobalIPQPS, norm.NowFunc),
+		unknownHTTPLimiter: unknownHTTP,
+		unknownRPCLimiter:  unknownRPC,
+	}
+
+	if norm.TrustProxyHeaders && len(proxies) == 0 {
+		log.Warn("ratelimit: trust-proxy-headers enabled without trusted-proxies CIDR restriction; consider configuring --ratelimit.trusted-proxies")
 	}
 
 	for _, r := range norm.HTTPRules {
@@ -100,6 +137,9 @@ func NewManager(cfg Config) (*Manager, error) {
 			return nil, fmt.Errorf("ratelimit http component %q: %w", r.Component, err)
 		}
 		comp := HTTPComponentName(r.Component)
+		if !IsKnownHTTPComponent(comp) {
+			log.Warn("ratelimit: configured HTTP component is not a recognized servlet name", "component", r.Component, "normalized", comp)
+		}
 		m.httpLimiters.Store(keyPrefixHTTP+comp, lim)
 	}
 
@@ -139,7 +179,80 @@ func (m *Manager) Stats() Stats {
 		JSONRPCRejected:       m.jsonrpcRejected.Load(),
 		GRPCAllowed:           m.grpcAllowed.Load(),
 		GRPCRejected:          m.grpcRejected.Load(),
+		GlobalIPCacheSize:     m.globalIPCache.Len(),
 	}
+}
+
+// HTTPLimiterCount reports the number of distinct entries stored in httpLimiters.
+// Intended for diagnostics and regression tests.
+func (m *Manager) HTTPLimiterCount() int {
+	if m == nil {
+		return 0
+	}
+	n := 0
+	m.httpLimiters.Range(func(_, _ any) bool {
+		n++
+		return true
+	})
+	return n
+}
+
+// RPCLimiterCount reports the number of distinct entries stored in rpcLimiters.
+// Intended for diagnostics and regression tests.
+func (m *Manager) RPCLimiterCount() int {
+	if m == nil {
+		return 0
+	}
+	n := 0
+	m.rpcLimiters.Range(func(_, _ any) bool {
+		n++
+		return true
+	})
+	return n
+}
+
+func (m *Manager) logRejection(protocol, component, remoteIP string, tier RejectTier) {
+	m.warnSuppressed.Add(1)
+	nowNano := m.cfg.NowFunc().UnixNano()
+	last := m.warnLastNano.Load()
+	if last != 0 && time.Duration(nowNano-last) < rejectWarnInterval {
+		return
+	}
+	if !m.warnLastNano.CompareAndSwap(last, nowNano) {
+		return
+	}
+	suppressed := m.warnSuppressed.Swap(0)
+	if suppressed > 0 {
+		suppressed--
+	}
+	log.Warn("API request rate-limited",
+		"protocol", protocol,
+		"component", component,
+		"tier", string(tier),
+		"client", remoteIP,
+		"suppressed", suppressed,
+	)
+}
+
+func (m *Manager) resolveHTTPRequestComponent(pathOrComponent string) string {
+	s := strings.TrimSpace(pathOrComponent)
+	if !strings.HasPrefix(s, "/") {
+		if strings.EqualFold(s, "jsonrpc") {
+			return JSONRPCComponentName
+		}
+		return s
+	}
+	if comp := TRONHTTPComponentName(s); comp != UnknownHTTPComponentName {
+		return comp
+	}
+	cleaned := path.Clean(s)
+	// Never route TRON HTTP "/" or "/jsonrpc" 404s onto JsonRpcServlet.
+	if cleaned != "/" && !strings.EqualFold(cleaned, "/jsonrpc") {
+		if _, ok := m.httpLimiters.Load(keyPrefixHTTP + cleaned); ok {
+			return cleaned
+		}
+	}
+	return UnknownHTTPComponentName
 }
 
 func (m *Manager) getHTTPLimiter(component string) Limiter {
@@ -147,7 +260,10 @@ func (m *Manager) getHTTPLimiter(component string) Limiter {
 	if v, ok := m.httpLimiters.Load(key); ok {
 		return v.(Limiter)
 	}
-	lim := newQpsAdapter(AdapterDefaultBaseQps, "", m.cfg.GlobalAPIQPS, m.cfg.NowFunc)
+	if !IsKnownHTTPComponent(component) {
+		return m.unknownHTTPLimiter
+	}
+	lim, _ := newQpsAdapter(AdapterDefaultBaseQps, "", m.cfg.GlobalAPIQPS, m.cfg.MaxBlockingWait, m.cfg.NowFunc)
 	actual, _ := m.httpLimiters.LoadOrStore(key, lim)
 	return actual.(Limiter)
 }
@@ -157,30 +273,37 @@ func (m *Manager) getRPCLimiter(fullMethod string) Limiter {
 	if v, ok := m.rpcLimiters.Load(key); ok {
 		return v.(Limiter)
 	}
-	lim := newQpsAdapter(AdapterDefaultBaseQps, "", m.cfg.GlobalAPIQPS, m.cfg.NowFunc)
-	actual, _ := m.rpcLimiters.LoadOrStore(key, lim)
+	if !IsKnownGRPCService(fullMethod) || m.rpcLimiterCount.Load() >= maxDynamicRPCLimiters {
+		return m.unknownRPCLimiter
+	}
+	lim, _ := newQpsAdapter(AdapterDefaultBaseQps, "", m.cfg.GlobalAPIQPS, m.cfg.MaxBlockingWait, m.cfg.NowFunc)
+	actual, loaded := m.rpcLimiters.LoadOrStore(key, lim)
+	if !loaded {
+		m.rpcLimiterCount.Add(1)
+	}
 	return actual.(Limiter)
 }
 
-func (m *Manager) acquireGlobal(ctx context.Context, remoteIP string) (RejectTier, bool) {
-	if remoteIP != "" {
-		ipLim := m.globalIPCache.getOrCreate(remoteIP)
-		var ok bool
-		if m.cfg.APINonBlocking {
-			ok = ipLim.TryAcquire()
-		} else {
-			ok = ipLim.Acquire(ctx)
-		}
-		if !ok {
-			return RejectGlobalIP, false
-		}
+func (m *Manager) acquireGlobal(ctx context.Context, remoteIP string, maxWait time.Duration) (RejectTier, bool) {
+	ipKey := remoteIP
+	if ipKey == "" {
+		ipKey = unknownIPBucket
+	}
+	ipLim := m.globalIPCache.getOrCreate(ipKey)
+	var ok bool
+	if m.cfg.APINonBlocking {
+		ok = ipLim.TryAcquire()
+	} else {
+		ok = ipLim.Acquire(ctx, maxWait)
+	}
+	if !ok {
+		return RejectGlobalIP, false
 	}
 
-	var ok bool
 	if m.cfg.APINonBlocking {
 		ok = m.globalLimiter.TryAcquire()
 	} else {
-		ok = m.globalLimiter.Acquire(ctx)
+		ok = m.globalLimiter.Acquire(ctx, maxWait)
 	}
 	if !ok {
 		return RejectGlobal, false
@@ -198,11 +321,18 @@ func (m *Manager) acquireWithEndpoint(ctx context.Context, endpoint Limiter, rem
 			return nil, RejectEndpoint, false
 		}
 	}
-
-	if tier, ok := m.acquireGlobal(ctx, remoteIP); !ok {
-		if release != nil {
+	committed := false
+	defer func() {
+		if !committed && release != nil {
 			release()
 		}
+	}()
+
+	globalMaxWait := m.cfg.MaxBlockingWait
+	if release != nil && m.cfg.PreemptibleAcquireTimeout > 0 && m.cfg.PreemptibleAcquireTimeout < globalMaxWait {
+		globalMaxWait = m.cfg.PreemptibleAcquireTimeout
+	}
+	if tier, ok := m.acquireGlobal(ctx, remoteIP, globalMaxWait); !ok {
 		switch tier {
 		case RejectGlobalIP:
 			m.rejectedGlobalIPTotal.Add(1)
@@ -212,8 +342,33 @@ func (m *Manager) acquireWithEndpoint(ctx context.Context, endpoint Limiter, rem
 		return nil, tier, false
 	}
 
+	committed = true
 	m.allowedTotal.Add(1)
 	return release, RejectNone, true
+}
+
+// acquireWithEndpointQPSOnly charges QPS tiers (skipping concurrency permits
+// already held by the outer request) for additional calls within a JSON-RPC batch.
+func (m *Manager) acquireWithEndpointQPSOnly(ctx context.Context, endpoint Limiter, remoteIP string) (RejectTier, bool) {
+	if endpoint != nil {
+		if _, isPreemptible := endpoint.(*globalPreemptibleAdapter); !isPreemptible {
+			if _, ok := endpoint.Acquire(ctx, remoteIP, m.cfg.APINonBlocking); !ok {
+				m.rejectedEndpointTotal.Add(1)
+				return RejectEndpoint, false
+			}
+		}
+	}
+	if tier, ok := m.acquireGlobal(ctx, remoteIP, m.cfg.MaxBlockingWait); !ok {
+		switch tier {
+		case RejectGlobalIP:
+			m.rejectedGlobalIPTotal.Add(1)
+		case RejectGlobal:
+			m.rejectedGlobalTotal.Add(1)
+		}
+		return tier, false
+	}
+	m.allowedTotal.Add(1)
+	return RejectNone, true
 }
 
 // AcquireHTTP attempts to acquire rate-limit permits for an HTTP route path or
@@ -222,29 +377,48 @@ func (m *Manager) AcquireHTTP(ctx context.Context, pathOrComponent, remoteIP str
 	if !m.Enabled() {
 		return nil, RejectNone, true
 	}
-	comp := HTTPComponentName(pathOrComponent)
-	release, tier, ok := m.acquireWithEndpoint(ctx, m.getHTTPLimiter(comp), remoteIP)
+	comp := m.resolveHTTPRequestComponent(pathOrComponent)
+	release, tier, ok := m.acquireWithEndpoint(ctx, m.getHTTPLimiter(comp), normalizeIPBucket(remoteIP))
 	if ok {
 		m.httpAllowed.Add(1)
 	} else {
 		m.httpRejected.Add(1)
+		m.logRejection("http", comp, remoteIP, tier)
 	}
 	return release, tier, ok
 }
 
-// AcquireJSONRPC attempts to acquire rate-limit permits for a JSON-RPC HTTP
-// request under java-tron's JsonRpcServlet component.
+// AcquireJSONRPC attempts to acquire rate-limit permits for a JSON-RPC HTTP or
+// WebSocket request under java-tron's JsonRpcServlet component.
 func (m *Manager) AcquireJSONRPC(ctx context.Context, remoteIP string) (func(), RejectTier, bool) {
 	if !m.Enabled() {
 		return nil, RejectNone, true
 	}
-	release, tier, ok := m.acquireWithEndpoint(ctx, m.getHTTPLimiter(JSONRPCComponentName), remoteIP)
+	release, tier, ok := m.acquireWithEndpoint(ctx, m.getHTTPLimiter(JSONRPCComponentName), normalizeIPBucket(remoteIP))
 	if ok {
 		m.jsonrpcAllowed.Add(1)
 	} else {
 		m.jsonrpcRejected.Add(1)
+		m.logRejection("jsonrpc", JSONRPCComponentName, remoteIP, tier)
 	}
 	return release, tier, ok
+}
+
+// AcquireJSONRPCBatchItem charges QPS permits for subsequent items (index >= 1)
+// inside an already-admitted JSON-RPC batch request without re-acquiring a
+// GlobalPreemptibleAdapter concurrency slot.
+func (m *Manager) AcquireJSONRPCBatchItem(ctx context.Context, remoteIP string) (RejectTier, bool) {
+	if !m.Enabled() {
+		return RejectNone, true
+	}
+	tier, ok := m.acquireWithEndpointQPSOnly(ctx, m.getHTTPLimiter(JSONRPCComponentName), normalizeIPBucket(remoteIP))
+	if ok {
+		m.jsonrpcAllowed.Add(1)
+	} else {
+		m.jsonrpcRejected.Add(1)
+		m.logRejection("jsonrpc_batch", JSONRPCComponentName, remoteIP, tier)
+	}
+	return tier, ok
 }
 
 // AcquireGRPC attempts to acquire rate-limit permits for a gRPC full method name.
@@ -253,53 +427,147 @@ func (m *Manager) AcquireGRPC(ctx context.Context, fullMethod, remoteIP string) 
 		return nil, RejectNone, true
 	}
 	comp := GRPCComponentName(fullMethod)
-	release, tier, ok := m.acquireWithEndpoint(ctx, m.getRPCLimiter(comp), remoteIP)
+	release, tier, ok := m.acquireWithEndpoint(ctx, m.getRPCLimiter(comp), normalizeIPBucket(remoteIP))
 	if ok {
 		m.grpcAllowed.Add(1)
 	} else {
 		m.grpcRejected.Add(1)
+		m.logRejection("grpc", comp, remoteIP, tier)
 	}
 	return release, tier, ok
 }
 
-// ClientIP extracts the client IP from an HTTP request.
+// ClientIP extracts the canonical rate-limit client IP bucket from an HTTP request.
 // By default it uses r.RemoteAddr (matching java-tron's req.getRemoteAddr()).
-// When TrustProxyHeaders is enabled, X-Forwarded-For (leftmost entry) or
-// X-Real-IP takes precedence if non-empty.
+// When TrustProxyHeaders is enabled (and r.RemoteAddr matches TrustedProxies if
+// configured), X-Forwarded-For is parsed right-to-left skipping trusted proxies,
+// falling back to X-Real-IP and finally r.RemoteAddr. Malformed header values
+// never suppress per-IP rate limiting.
 func (m *Manager) ClientIP(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
+	return m.extractClientIP(r.RemoteAddr, r.Header.Values("X-Forwarded-For"), r.Header.Get("X-Real-IP"))
+}
+
+func (m *Manager) grpcClientIP(ctx context.Context) string {
+	var peerAddr string
+	if p, ok := peer.FromContext(ctx); ok && p != nil && p.Addr != nil {
+		peerAddr = p.Addr.String()
+	}
+	var xff []string
+	var xri string
 	if m != nil && m.cfg.TrustProxyHeaders {
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			if first, _, _ := strings.Cut(xff, ","); strings.TrimSpace(first) != "" {
-				return normalizeIP(strings.TrimSpace(first))
+		if md, ok := metadata.FromIncomingContext(ctx); ok {
+			xff = md.Get("x-forwarded-for")
+			if vals := md.Get("x-real-ip"); len(vals) > 0 {
+				xri = vals[len(vals)-1]
 			}
 		}
-		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-			return normalizeIP(xri)
+	}
+	return m.extractClientIP(peerAddr, xff, xri)
+}
+
+func (m *Manager) extractClientIP(peerRaw string, xffValues []string, xRealIP string) string {
+	peerAddr, peerValid := parseAddrOnly(peerRaw)
+	peerBucket := canonicalIPBucket(peerAddr, peerValid)
+
+	if m == nil || !m.cfg.TrustProxyHeaders {
+		return peerBucket
+	}
+	if len(m.trustedProxies) > 0 && (!peerValid || !m.isTrustedProxy(peerAddr)) {
+		return peerBucket
+	}
+
+	// Walk X-Forwarded-For from right to left (most-recently appended hop first),
+	// stripping any trusted proxy hops so clients cannot spoof leftmost entries.
+	var lastValid netip.Addr
+	hasValid := false
+	for i := len(xffValues) - 1; i >= 0; i-- {
+		parts := strings.Split(xffValues[i], ",")
+		for j := len(parts) - 1; j >= 0; j-- {
+			addr, ok := parseAddrOnly(parts[j])
+			if !ok {
+				continue
+			}
+			lastValid = addr
+			hasValid = true
+			if len(m.trustedProxies) > 0 && m.isTrustedProxy(addr) {
+				continue
+			}
+			return canonicalIPBucket(addr, true)
 		}
 	}
-	return normalizeIP(r.RemoteAddr)
+	if hasValid {
+		return canonicalIPBucket(lastValid, true)
+	}
+
+	if xriAddr, ok := parseAddrOnly(xRealIP); ok {
+		return canonicalIPBucket(xriAddr, true)
+	}
+	return peerBucket
 }
 
-func normalizeIP(addr string) string {
-	addr = strings.TrimSpace(addr)
-	if addr == "" {
-		return ""
+func (m *Manager) isTrustedProxy(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
 	}
-	if host, _, err := net.SplitHostPort(addr); err == nil {
-		return host
+	addr = addr.Unmap()
+	for _, p := range m.trustedProxies {
+		if p.Contains(addr) {
+			return true
+		}
 	}
-	return strings.Trim(addr, "[]")
+	return false
 }
 
-func grpcPeerIP(ctx context.Context) string {
-	p, ok := peer.FromContext(ctx)
-	if !ok || p == nil || p.Addr == nil {
+func parseAddrOnly(raw string) (netip.Addr, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return netip.Addr{}, false
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
+	}
+	s = strings.TrimSpace(strings.Trim(s, "[]"))
+	if s == "" {
+		return netip.Addr{}, false
+	}
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+func canonicalIPBucket(addr netip.Addr, ok bool) string {
+	if !ok || !addr.IsValid() {
 		return ""
 	}
-	return normalizeIP(p.Addr.String())
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return addr.String()
+	}
+	if addr.IsLoopback() {
+		return "::1"
+	}
+	// Bucket non-loopback IPv6 by /64 prefix to prevent host-bit rotation bypass
+	// and LRU cache thrashing.
+	return netip.PrefixFrom(addr, 64).Masked().String()
+}
+
+func normalizeIPBucket(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if p, err := netip.ParsePrefix(s); err == nil {
+		return p.Masked().String()
+	}
+	if addr, ok := parseAddrOnly(s); ok {
+		return canonicalIPBucket(addr, true)
+	}
+	return s
 }
 
 // WriteHTTPRateLimitError writes java-tron's exact rate-limit rejection payload:
@@ -355,7 +623,7 @@ func (m *Manager) GRPCUnaryInterceptor() grpc.UnaryServerInterceptor {
 		if !m.Enabled() {
 			return handler(ctx, req)
 		}
-		release, _, ok := m.AcquireGRPC(ctx, info.FullMethod, grpcPeerIP(ctx))
+		release, _, ok := m.AcquireGRPC(ctx, info.FullMethod, m.grpcClientIP(ctx))
 		if !ok {
 			return nil, status.Error(codes.ResourceExhausted, RateLimitErrorMessage)
 		}
@@ -373,7 +641,7 @@ func (m *Manager) GRPCStreamInterceptor() grpc.StreamServerInterceptor {
 		if !m.Enabled() {
 			return handler(srv, ss)
 		}
-		release, _, ok := m.AcquireGRPC(ss.Context(), info.FullMethod, grpcPeerIP(ss.Context()))
+		release, _, ok := m.AcquireGRPC(ss.Context(), info.FullMethod, m.grpcClientIP(ss.Context()))
 		if !ok {
 			return status.Error(codes.ResourceExhausted, RateLimitErrorMessage)
 		}

@@ -39,6 +39,7 @@ func makeNodeConfigFlagSet(t *testing.T, argv []string) *cli.Context {
 		rateLimitGlobalAPIQPSFlag,
 		rateLimitAPINonBlockingFlag,
 		rateLimitTrustProxyHeadersFlag,
+		rateLimitTrustedProxiesFlag,
 		rateLimitHTTPFlag,
 		rateLimitRPCFlag,
 		pprofPortFlag,
@@ -162,6 +163,7 @@ func TestMakeConfigRateLimitAndJSONRPCLimits(t *testing.T) {
 		"--ratelimit.global-api-qps", "25",
 		"--ratelimit.api-non-blocking",
 		"--ratelimit.trust-proxy-headers",
+		"--ratelimit.trusted-proxies", "127.0.0.1/32,10.0.0.0/8",
 		"--ratelimit.http", "GetAccountServlet:IPQPSRateLimiterAdapter:qps=5",
 		"--ratelimit.rpc", "protocol.Wallet/GetNowBlock:GlobalPreemptibleAdapter:permit=2",
 	}))
@@ -170,11 +172,17 @@ func TestMakeConfigRateLimitAndJSONRPCLimits(t *testing.T) {
 		t.Fatalf("expected valid custom rate limit manager, err=%v", err)
 	}
 
-	cfgBad := makeConfig(makeNodeConfigFlagSet(t, []string{
-		"--ratelimit.http", "GetAccountServlet:NoSuchAdapter:qps=5",
-	}))
-	if _, err := buildRateLimitManager(cfgBad); err == nil {
-		t.Fatal("expected error for invalid rate limit strategy")
+	for _, args := range [][]string{
+		{"--ratelimit.http", "GetAccountServlet:NoSuchAdapter:qps=5"},
+		{"--ratelimit.http", "GetAccountServlet:QpsRateLimiterAdapter:qsp=5"},
+		{"--ratelimit.http", "GetAccountServlet:QpsRateLimiterAdapter:qps=-1"},
+		{"--ratelimit.http", "GetAccountServlet:GlobalPreemptibleAdapter:qps=5"},
+		{"--ratelimit.trusted-proxies", "not-a-cidr"},
+	} {
+		cfgBad := makeConfig(makeNodeConfigFlagSet(t, args))
+		if _, err := buildRateLimitManager(cfgBad); err == nil {
+			t.Fatalf("expected error for invalid rate limit flags %v", args)
+		}
 	}
 }
 

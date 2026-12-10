@@ -105,6 +105,9 @@ func (r *serviceRegistry) callback(method string) (cb *callback, service, method
 	if !found {
 		return r.services[""].callbacks[method], "", method
 	}
+	if before == "" {
+		return nil, "", ""
+	}
 	return r.services[before].callbacks[after], before, after
 }
 

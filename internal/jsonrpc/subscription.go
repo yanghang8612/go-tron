@@ -1,13 +1,23 @@
 package jsonrpc
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/tronprotocol/go-tron/core/types"
+	"github.com/tronprotocol/go-tron/internal/ratelimit"
+)
+
+const (
+	defaultMaxWSSubsPerConn = 128
+	defaultMaxWSTotalSubs   = 10000
+	defaultMaxWSConnections = 1024
+	defaultWSWriteTimeout   = 10 * time.Second
 )
 
 var wsUpgrader = websocket.Upgrader{
@@ -24,9 +34,15 @@ type wsSub struct {
 
 // SubscriptionManager tracks active WebSocket subscriptions.
 type SubscriptionManager struct {
-	mu        sync.Mutex
-	subs      map[string]*wsSub
-	logLimits LogQueryLimits
+	mu             sync.Mutex
+	subs           map[string]*wsSub
+	activeConns    int
+	logLimits      LogQueryLimits
+	rateLimiter    *ratelimit.Manager
+	maxReadBytes   int64
+	maxSubsPerConn int
+	maxTotalSubs   int
+	maxConns       int
 }
 
 func newSubscriptionManager() *SubscriptionManager {
@@ -34,9 +50,21 @@ func newSubscriptionManager() *SubscriptionManager {
 }
 
 func newSubscriptionManagerWithLimits(limits LogQueryLimits) *SubscriptionManager {
+	return newSubscriptionManagerWithOptions(limits, nil, DefaultMaxRequestSize)
+}
+
+func newSubscriptionManagerWithOptions(limits LogQueryLimits, rl *ratelimit.Manager, maxReadBytes int64) *SubscriptionManager {
+	if maxReadBytes <= 0 {
+		maxReadBytes = DefaultMaxRequestSize
+	}
 	return &SubscriptionManager{
-		subs:      make(map[string]*wsSub),
-		logLimits: limits.normalized(),
+		subs:           make(map[string]*wsSub),
+		logLimits:      limits.normalized(),
+		rateLimiter:    rl,
+		maxReadBytes:   maxReadBytes,
+		maxSubsPerConn: defaultMaxWSSubsPerConn,
+		maxTotalSubs:   defaultMaxWSTotalSubs,
+		maxConns:       defaultMaxWSConnections,
 	}
 }
 
@@ -102,11 +130,46 @@ func (sm *SubscriptionManager) notify(block *types.Block, logs []*RPCLog, remove
 
 // ServeWS upgrades the HTTP connection to WebSocket and runs the subscription loop.
 func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
-	conn, err := wsUpgrader.Upgrade(w, r, nil)
-	if err != nil {
+	var clientIP string
+	if sm.rateLimiter.Enabled() {
+		clientIP = sm.rateLimiter.ClientIP(r)
+		release, _, ok := sm.rateLimiter.AcquireJSONRPC(r.Context(), clientIP)
+		if !ok {
+			ratelimit.WriteHTTPRateLimitError(w)
+			return
+		}
+		// Release immediately after handshake so idle long-lived WebSocket
+		// connections never starve GlobalPreemptibleAdapter concurrency slots.
+		if release != nil {
+			release()
+		}
+	}
+
+	sm.mu.Lock()
+	if sm.maxConns > 0 && sm.activeConns >= sm.maxConns {
+		sm.mu.Unlock()
+		http.Error(w, ratelimit.RateLimitErrorMessage, http.StatusTooManyRequests)
 		return
 	}
-	defer conn.Close()
+	sm.activeConns++
+	sm.mu.Unlock()
+
+	conn, err := wsUpgrader.Upgrade(w, r, nil)
+	if err != nil {
+		sm.mu.Lock()
+		sm.activeConns--
+		sm.mu.Unlock()
+		return
+	}
+	defer func() {
+		_ = conn.Close()
+		sm.mu.Lock()
+		sm.activeConns--
+		sm.mu.Unlock()
+	}()
+	if sm.maxReadBytes > 0 {
+		conn.SetReadLimit(sm.maxReadBytes)
+	}
 
 	outCh := make(chan []byte, 128)
 	quit := make(chan struct{})
@@ -117,12 +180,12 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 		writerLoop(conn, outCh, quit)
 	}()
 
-	var connSubIDs []string
+	connSubIDs := make(map[string]struct{})
 	defer func() {
 		close(quit)
 		wg.Wait()
 		sm.mu.Lock()
-		for _, id := range connSubIDs {
+		for id := range connSubIDs {
 			delete(sm.subs, id)
 		}
 		sm.mu.Unlock()
@@ -133,6 +196,20 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
+		if sm.rateLimiter.Enabled() {
+			msgRelease, _, ok := sm.rateLimiter.AcquireJSONRPC(context.Background(), clientIP)
+			if !ok {
+				var reqMeta struct {
+					ID json.RawMessage `json:"id"`
+				}
+				_ = json.Unmarshal(msg, &reqMeta)
+				sendWS(outCh, errResp(reqMeta.ID, codeRateLimited, ratelimit.RateLimitErrorMessage))
+				continue
+			}
+			if msgRelease != nil {
+				msgRelease()
+			}
+		}
 		var req rpcRequest
 		if err := json.Unmarshal(msg, &req); err != nil {
 			sendWS(outCh, errResp(nil, codeParseError, "parse error"))
@@ -140,12 +217,16 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 		}
 		switch req.Method {
 		case "eth_subscribe":
+			if sm.maxSubsPerConn > 0 && len(connSubIDs) >= sm.maxSubsPerConn {
+				sendWS(outCh, errResp(req.ID, codeRateLimited, "too many subscriptions for connection"))
+				continue
+			}
 			id, err := sm.handleSubscribe(req, outCh)
 			if err != nil {
 				sendWS(outCh, errResp(req.ID, codeInvalidParams, err.Error()))
 				continue
 			}
-			connSubIDs = append(connSubIDs, id)
+			connSubIDs[id] = struct{}{}
 			sendWS(outCh, rpcResponse{JSONRPC: "2.0", Result: id, ID: req.ID})
 		case "eth_unsubscribe":
 			var p []string
@@ -153,7 +234,11 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 				sendWS(outCh, errResp(req.ID, codeInvalidParams, "invalid params"))
 				continue
 			}
-			removed := sm.removeByID(p[0])
+			removed := false
+			if _, owned := connSubIDs[p[0]]; owned {
+				delete(connSubIDs, p[0])
+				removed = sm.removeByID(p[0])
+			}
 			sendWS(outCh, rpcResponse{JSONRPC: "2.0", Result: removed, ID: req.ID})
 		default:
 			sendWS(outCh, errResp(req.ID, codeMethodNotFound, "method not found"))
@@ -194,6 +279,10 @@ func (sm *SubscriptionManager) handleSubscribe(req rpcRequest, outCh chan<- []by
 	}
 
 	sm.mu.Lock()
+	if sm.maxTotalSubs > 0 && len(sm.subs) >= sm.maxTotalSubs {
+		sm.mu.Unlock()
+		return "", fmt.Errorf("subscription limit reached")
+	}
 	sm.subs[id] = sub
 	sm.mu.Unlock()
 	return id, nil
@@ -219,6 +308,7 @@ func writerLoop(conn *websocket.Conn, ch <-chan []byte, quit <-chan struct{}) {
 			if !ok {
 				return
 			}
+			_ = conn.SetWriteDeadline(time.Now().Add(defaultWSWriteTimeout))
 			if err := conn.WriteMessage(websocket.TextMessage, data); err != nil {
 				return
 			}

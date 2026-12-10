@@ -49,10 +49,11 @@ type Server struct {
 	mutex              sync.Mutex
 	codecs             map[ServerCodec]struct{}
 	run                atomic.Bool
-	batchItemLimit     int
-	batchResponseLimit int
-	httpBodyLimit      int
-	wsReadLimit        int64
+	batchItemLimit       int
+	batchResponseLimit   int
+	batchItemRateLimiter func(context.Context) error
+	httpBodyLimit        int
+	wsReadLimit          int64
 }
 
 // NewServer creates a new server instance with no registered handlers.
@@ -73,13 +74,20 @@ func NewServer() *Server {
 
 // SetBatchLimits sets limits applied to batch requests. There are two limits: 'itemLimit'
 // is the maximum number of items in a batch. 'maxResponseSize' is the maximum number of
-// response bytes across all requests in a batch.
+// response bytes across all requests in a batch (and for single responses).
 //
 // This method should be called before processing any requests via ServeCodec, ServeHTTP,
 // ServeListener etc.
 func (s *Server) SetBatchLimits(itemLimit, maxResponseSize int) {
 	s.batchItemLimit = itemLimit
 	s.batchResponseLimit = maxResponseSize
+}
+
+// SetBatchItemRateLimiter installs an optional callback invoked before executing
+// each additional item (index >= 1) in a JSON-RPC batch request. Returning a
+// non-nil error terminates the batch and responds to remaining calls with that error.
+func (s *Server) SetBatchItemRateLimiter(fn func(context.Context) error) {
+	s.batchItemRateLimiter = fn
 }
 
 // SetHTTPBodyLimit sets the size limit for HTTP requests.
@@ -162,6 +170,7 @@ func (s *Server) serveSingleRequest(ctx context.Context, codec ServerCodec) {
 
 	h := newHandler(ctx, codec, s.idgen, &s.services, s.batchItemLimit, s.batchResponseLimit)
 	h.allowSubscribe = false
+	h.batchItemRateLimiter = s.batchItemRateLimiter
 	defer h.close(io.EOF, nil)
 
 	reqs, batch, err := codec.readBatch()

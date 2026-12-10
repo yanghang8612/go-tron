@@ -99,6 +99,7 @@ func makeConfig(ctx *cli.Context) *node.Config {
 		RateLimitGlobalAPIQPS:          ctx.Float64(rateLimitGlobalAPIQPSFlag.Name),
 		RateLimitAPINonBlocking:        ctx.Bool(rateLimitAPINonBlockingFlag.Name),
 		RateLimitTrustProxyHeaders:     ctx.Bool(rateLimitTrustProxyHeadersFlag.Name),
+		RateLimitTrustedProxies:        ctx.StringSlice(rateLimitTrustedProxiesFlag.Name),
 		RateLimitHTTPRules:             ctx.StringSlice(rateLimitHTTPFlag.Name),
 		RateLimitRPCRules:              ctx.StringSlice(rateLimitRPCFlag.Name),
 		PProfPort:                      ctx.Int("pprof.port"),
@@ -160,6 +161,7 @@ func buildRateLimitManager(cfg *node.Config) (*ratelimit.Manager, error) {
 	}
 	rlCfg.APINonBlocking = cfg.RateLimitAPINonBlocking
 	rlCfg.TrustProxyHeaders = cfg.RateLimitTrustProxyHeaders
+	rlCfg.TrustedProxies = cfg.RateLimitTrustedProxies
 	for _, spec := range cfg.RateLimitHTTPRules {
 		rule, err := ratelimit.ParseRuleSpec(spec)
 		if err != nil {

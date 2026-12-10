@@ -1,11 +1,20 @@
 package ratelimit
 
-import "strings"
+import (
+	"path"
+	"strings"
+)
 
 const (
 	// JSONRPCComponentName mirrors java-tron's JsonRpcServlet component name
 	// used under rate.limiter.http.
 	JSONRPCComponentName = "JsonRpcServlet"
+
+	// UnknownHTTPComponentName and UnknownRPCComponentName bucket all
+	// unrecognized routes/methods into fixed limiters so arbitrary 404 or
+	// unimplemented paths can never grow per-endpoint limiter maps unboundedly.
+	UnknownHTTPComponentName = "_unknown"
+	UnknownRPCComponentName  = "_unknown_rpc"
 )
 
 // httpSuffixToServlet maps TRON HTTP API path suffixes (case-normalized where
@@ -111,6 +120,7 @@ var httpSuffixToServlet = map[string]string{
 	"listwitnesses":                            "ListWitnessesServlet",
 	"marketcancelorder":                        "MarketCancelOrderServlet",
 	"marketsellasset":                          "MarketSellAssetServlet",
+	"metrics":                                  "MetricsServlet",
 	"participateassetissue":                    "ParticipateAssetIssueServlet",
 	"proposalapprove":                          "ProposalApproveServlet",
 	"proposalcreate":                           "ProposalCreateServlet",
@@ -138,6 +148,69 @@ var httpSuffixToServlet = map[string]string{
 	"withdrawexpireunfreeze":                   "WithdrawExpireUnfreezeServlet",
 }
 
+var knownHTTPServlets = func() map[string]struct{} {
+	m := make(map[string]struct{}, len(httpSuffixToServlet)*3+1)
+	m[JSONRPCComponentName] = struct{}{}
+	for _, base := range httpSuffixToServlet {
+		m[base] = struct{}{}
+		stem := strings.TrimSuffix(base, "Servlet")
+		m[stem+"OnSolidityServlet"] = struct{}{}
+		m[stem+"OnPBFTServlet"] = struct{}{}
+	}
+	return m
+}()
+
+// IsKnownHTTPComponent reports whether comp is a recognized java-tron servlet
+// component name (including JsonRpcServlet and Solidity/PBFT variants).
+func IsKnownHTTPComponent(comp string) bool {
+	_, ok := knownHTTPServlets[comp]
+	return ok
+}
+
+// resolveKnownTRONHTTPPath maps a cleaned TRON HTTP path (/wallet/*,
+// /walletsolidity/*, /walletpbft/*) to its canonical servlet name.
+func resolveKnownTRONHTTPPath(cleanedPath string) (string, bool) {
+	trimmed := strings.TrimPrefix(cleanedPath, "/")
+	prefix, suffix, ok := strings.Cut(trimmed, "/")
+	if !ok || suffix == "" || strings.Contains(suffix, "/") {
+		return "", false
+	}
+	lowerPrefix := strings.ToLower(prefix)
+	lowerSuffix := strings.ToLower(suffix)
+
+	base, known := httpSuffixToServlet[lowerSuffix]
+	if !known {
+		return "", false
+	}
+	stem := strings.TrimSuffix(base, "Servlet")
+	switch lowerPrefix {
+	case "wallet":
+		return base, true
+	case "walletsolidity":
+		return stem + "OnSolidityServlet", true
+	case "walletpbft":
+		return stem + "OnPBFTServlet", true
+	default:
+		return "", false
+	}
+}
+
+// TRONHTTPComponentName resolves an incoming TRON HTTP (:8090) request path to
+// its canonical servlet name. Unknown paths — as well as "/" and "/jsonrpc",
+// which are 404s on the TRON HTTP port — are mapped to UnknownHTTPComponentName
+// so they neither grow limiter maps unboundedly nor burn JsonRpcServlet quota.
+func TRONHTTPComponentName(reqPath string) string {
+	s := strings.TrimSpace(reqPath)
+	if !strings.HasPrefix(s, "/") {
+		return UnknownHTTPComponentName
+	}
+	cleaned := path.Clean(s)
+	if comp, ok := resolveKnownTRONHTTPPath(cleaned); ok {
+		return comp
+	}
+	return UnknownHTTPComponentName
+}
+
 // HTTPComponentName converts an HTTP request path or configured component name
 // to the canonical java-tron RateLimiterServlet component name:
 //
@@ -154,35 +227,34 @@ func HTTPComponentName(pathOrComponent string) string {
 	if !strings.HasPrefix(s, "/") {
 		return s
 	}
-
-	// Split "/<prefix>/<suffix>"
-	trimmed := strings.TrimPrefix(s, "/")
-	prefix, suffix, ok := strings.Cut(trimmed, "/")
-	if !ok || suffix == "" {
-		return s
+	cleaned := path.Clean(s)
+	if cleaned == "/" || strings.EqualFold(cleaned, "/jsonrpc") {
+		return JSONRPCComponentName
 	}
-	lowerPrefix := strings.ToLower(prefix)
-	lowerSuffix := strings.ToLower(strings.TrimSuffix(suffix, "/"))
-
-	base, known := httpSuffixToServlet[lowerSuffix]
-	if !known {
-		return s
+	if comp, ok := resolveKnownTRONHTTPPath(cleaned); ok {
+		return comp
 	}
-	stem := strings.TrimSuffix(base, "Servlet")
-	switch lowerPrefix {
-	case "wallet":
-		return base
-	case "walletsolidity":
-		return stem + "OnSolidityServlet"
-	case "walletpbft":
-		return stem + "OnPBFTServlet"
-	default:
-		return s
-	}
+	return cleaned
 }
 
 // GRPCComponentName normalizes a gRPC full method name to java-tron's format
 // ("protocol.Wallet/GetAccount", without a leading slash).
 func GRPCComponentName(fullMethod string) string {
 	return strings.TrimPrefix(strings.TrimSpace(fullMethod), "/")
+}
+
+// IsKnownGRPCService reports whether a normalized gRPC full method belongs to
+// one of the TRON gRPC services exposed by go-tron.
+func IsKnownGRPCService(fullMethod string) bool {
+	svc, method, ok := strings.Cut(GRPCComponentName(fullMethod), "/")
+	if !ok || method == "" || strings.Contains(method, "/") {
+		return false
+	}
+	switch svc {
+	case "protocol.Wallet", "protocol.WalletSolidity", "protocol.Database",
+		"protocol.WalletExtension", "protocol.Network", "protocol.Monitor":
+		return true
+	default:
+		return false
+	}
 }

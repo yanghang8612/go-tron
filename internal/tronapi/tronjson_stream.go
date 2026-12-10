@@ -24,6 +24,8 @@ import (
 const (
 	tronEncoderMaxPooledBufCap     = 512 << 10 // 512 KiB
 	tronEncoderMaxPooledScratchCap = 64 << 10  // 64 KiB
+	maxAnyUnpackDepth              = 8
+	maxAnyUnpacksPerMessage        = 4096
 )
 
 type tronFieldPlan struct {
@@ -52,10 +54,8 @@ type tronMsgPlan struct {
 
 var (
 	tronMsgPlanCache sync.Map // protoreflect.MessageDescriptor -> *tronMsgPlan
-	tronAnyTypeCache sync.Map // string (typeURL) -> protoreflect.MessageType (or nil sentinel)
+	tronAnyTypeCache sync.Map // protoreflect.FullName -> protoreflect.MessageType (hits only; bounded by registry)
 )
-
-type tronAnyMiss struct{}
 
 func buildFieldPlan(fd protoreflect.FieldDescriptor, isBlock bool) tronFieldPlan {
 	name := string(fd.Name())
@@ -76,7 +76,7 @@ func buildFieldPlan(fd protoreflect.FieldDescriptor, isBlock bool) tronFieldPlan
 	if kind == protoreflect.BytesKind {
 		p.isAssetID = fullName == "protocol.Account.asset_issued_ID"
 		p.isAccountName = fullName == "protocol.Account.account_name"
-		p.isVisibleAddr = name == "address" || strings.HasSuffix(name, "_address") || name == "vote_address"
+		p.isVisibleAddr = name == "address" || strings.HasSuffix(name, "_address") || name == "vote_address" || name == "approved_list"
 	} else if kind == protoreflect.MessageKind || kind == protoreflect.GroupKind {
 		p.isAny = fd.Message().FullName() == "google.protobuf.Any"
 		p.isBlockTxs = isBlock && p.isList && name == "transactions"
@@ -120,12 +120,6 @@ func getTronMsgPlan(md protoreflect.MessageDescriptor) *tronMsgPlan {
 }
 
 func resolveAnyMessageType(typeURL string) (protoreflect.MessageType, bool) {
-	if v, ok := tronAnyTypeCache.Load(typeURL); ok {
-		if mt, ok := v.(protoreflect.MessageType); ok {
-			return mt, true
-		}
-		return nil, false
-	}
 	name := protoreflect.FullName(typeURL)
 	for i := len(name) - 1; i >= 0; i-- {
 		if name[i] == '/' {
@@ -133,12 +127,20 @@ func resolveAnyMessageType(typeURL string) (protoreflect.MessageType, bool) {
 			break
 		}
 	}
-	mt, err := protoregistry.GlobalTypes.FindMessageByName(name)
-	if err != nil {
-		tronAnyTypeCache.Store(typeURL, tronAnyMiss{})
+	if name == "" {
 		return nil, false
 	}
-	tronAnyTypeCache.Store(typeURL, mt)
+	if v, ok := tronAnyTypeCache.Load(name); ok {
+		return v.(protoreflect.MessageType), true
+	}
+	mt, err := protoregistry.GlobalTypes.FindMessageByName(name)
+	if err != nil {
+		// Never cache misses: untrusted type URLs must not grow tronAnyTypeCache.
+		return nil, false
+	}
+	// Cache keyed strictly by registered protoreflect.FullName (bounded set),
+	// never by arbitrary caller-controlled typeURL prefixes.
+	tronAnyTypeCache.Store(mt.Descriptor().FullName(), mt)
 	return mt, true
 }
 
@@ -146,6 +148,8 @@ type tronEncoder struct {
 	opts       tronJSON
 	buf        []byte
 	rawScratch []byte
+	anyDepth   int
+	anyUnpacks int
 }
 
 var tronEncoderPool = sync.Pool{
@@ -162,6 +166,8 @@ func acquireTronEncoder(opts tronJSON) *tronEncoder {
 	enc.opts = opts
 	enc.buf = enc.buf[:0]
 	enc.rawScratch = enc.rawScratch[:0]
+	enc.anyDepth = 0
+	enc.anyUnpacks = 0
 	return enc
 }
 
@@ -545,12 +551,17 @@ func (enc *tronEncoder) appendAny(msg protoreflect.Message) {
 	if len(valueBytes) > 0 {
 		enc.buf = append(enc.buf, ',')
 		enc.buf = append(enc.buf, keyValue...)
-		if mt, ok := resolveAnyMessageType(typeURL); ok {
-			inner := mt.New().Interface()
-			if err := proto.Unmarshal(valueBytes, inner); err == nil {
-				enc.appendMessage(inner.ProtoReflect(), nil, false)
-				enc.buf = append(enc.buf, '}')
-				return
+		if enc.anyDepth < maxAnyUnpackDepth && enc.anyUnpacks < maxAnyUnpacksPerMessage {
+			if mt, ok := resolveAnyMessageType(typeURL); ok {
+				inner := mt.New().Interface()
+				if err := proto.Unmarshal(valueBytes, inner); err == nil {
+					enc.anyDepth++
+					enc.anyUnpacks++
+					enc.appendMessage(inner.ProtoReflect(), nil, false)
+					enc.anyDepth--
+					enc.buf = append(enc.buf, '}')
+					return
+				}
 			}
 		}
 		enc.buf = appendHexJSONString(enc.buf, valueBytes)

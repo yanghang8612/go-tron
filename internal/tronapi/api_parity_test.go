@@ -6,8 +6,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	ethcrypto "github.com/ethereum/go-ethereum/crypto"
@@ -329,5 +332,278 @@ func TestHTTPParityEndpoints(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s expected 200, got %d", path, rec.Code)
 		}
+	}
+}
+
+type prunedHistoryErr string
+
+func (e prunedHistoryErr) Error() string       { return string(e) }
+func (e prunedHistoryErr) PrunedHistory() bool { return true }
+
+type auditHardeningBackend struct {
+	parityHTTPBackend
+	contractInfo       map[common.Address]*contractpb.SmartContractDataWrapper
+	contractInfoErr    error
+	accountErr         error
+	validateErr        error
+	canDelegateErr     error
+	marketOrdersAtErr  error
+}
+
+func (a *auditHardeningBackend) GetAccount(addr common.Address) (*types.Account, error) {
+	if a.accountErr != nil {
+		return nil, a.accountErr
+	}
+	return a.parityHTTPBackend.GetAccount(addr)
+}
+
+func (a *auditHardeningBackend) GetContractInfo(addr common.Address) (*contractpb.SmartContractDataWrapper, error) {
+	if a.contractInfoErr != nil {
+		return nil, a.contractInfoErr
+	}
+	if a.contractInfo != nil {
+		if w, ok := a.contractInfo[addr]; ok {
+			return w, nil
+		}
+	}
+	return nil, errors.New("contract not found")
+}
+
+func (a *auditHardeningBackend) ValidateTransaction(tx *types.Transaction) error {
+	return a.validateErr
+}
+
+func (a *auditHardeningBackend) CanDelegateResourceAt(addr common.Address, amount int64, resource corepb.ResourceCode, blockNum uint64) (*tronapi.CanDelegateInfo, error) {
+	if a.canDelegateErr != nil {
+		return nil, a.canDelegateErr
+	}
+	return a.parityHTTPBackend.CanDelegateResourceAt(addr, amount, resource, blockNum)
+}
+
+func (a *auditHardeningBackend) GetMarketOrdersByAccountAt(addr common.Address, blockNum uint64) ([]*corepb.MarketOrder, error) {
+	if a.marketOrdersAtErr != nil {
+		return nil, a.marketOrdersAtErr
+	}
+	return a.parityHTTPBackend.GetMarketOrdersByAccountAt(addr, blockNum)
+}
+
+func (a *auditHardeningBackend) BuildContractTransaction(contractType corepb.Transaction_Contract_ContractType, contract proto.Message, feeLimit int64) (*corepb.Transaction, error) {
+	return tronapi.BuildTransaction(1, make([]byte, 32), 1700000000000, contractType, contract, feeLimit)
+}
+
+func TestHTTPParityAuditHardening(t *testing.T) {
+	key, err := ethcrypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerAddr := crypto.PubkeyToAddress(&key.PublicKey)
+	toAddr := common.BytesToAddress(common.FromHex("412222222222222222222222222222222222222222"))
+	contractAddr := common.BytesToAddress(common.FromHex("413333333333333333333333333333333333333333"))
+
+	ownerAcc := types.NewAccount(ownerAddr, corepb.AccountType_Normal)
+	ownerAcc.Proto().IsWitness = true
+	ownerAcc.Proto().WitnessPermission = &corepb.Permission{
+		Type:      corepb.Permission_Witness,
+		Id:        1,
+		Threshold: 1,
+		Keys:      []*corepb.Key{{Address: ownerAddr[:], Weight: 1}},
+	}
+	// Active permission id=2 with empty Operations (MUST deny all operations!).
+	ownerAcc.Proto().ActivePermission = []*corepb.Permission{
+		{
+			Type:       corepb.Permission_Active,
+			Id:         2,
+			Threshold:  1,
+			Operations: nil,
+			Keys:       []*corepb.Key{{Address: ownerAddr[:], Weight: 1}},
+		},
+		{
+			Type:       corepb.Permission_Active,
+			Id:         3,
+			Threshold:  math.MaxInt64,
+			Operations: []byte{0xff},
+			Keys: []*corepb.Key{
+				{Address: ownerAddr[:], Weight: math.MaxInt64},
+			},
+		},
+	}
+
+	be := &auditHardeningBackend{
+		parityHTTPBackend: parityHTTPBackend{
+			stubBackend: stubBackend{
+				blocks: map[uint64]*types.Block{
+					1: types.NewBlockFromPB(&corepb.Block{BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 1, Timestamp: 1000}}}),
+				},
+			},
+			accounts:      map[common.Address]*types.Account{ownerAddr: ownerAcc},
+			solidBlockNum: 1,
+			marketOrders: []*corepb.MarketOrder{
+				{OrderId: []byte{0xaa}, OwnerAddress: ownerAddr[:]},
+			},
+		},
+		contractInfo: map[common.Address]*contractpb.SmartContractDataWrapper{
+			contractAddr: {
+				SmartContract: &contractpb.SmartContract{ContractAddress: contractAddr[:], Bytecode: []byte{0x60, 0x00}},
+				Runtimecode:   []byte{0x60, 0x80, 0xfe},
+				ContractState: &contractpb.ContractState{EnergyUsage: 1234, EnergyFactor: 2000, UpdateCycle: 7},
+			},
+		},
+	}
+
+	srv := tronapi.NewServerWithOptions(be, 0, tronapi.ServerOptions{MaxRequestSize: 1024})
+	handler := srv.Handler()
+
+	// 1. Oversized HTTP body returns 413 Request Entity Too Large (API-C3).
+	bigBody := strings.Repeat("a", 2048)
+	reqBig := httptest.NewRequest(http.MethodPost, "/wallet/getblock", strings.NewReader(`{"id_or_num":"`+bigBody+`"}`))
+	recBig := httptest.NewRecorder()
+	handler.ServeHTTP(recBig, reqBig)
+	if recBig.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized body, got %d (%s)", recBig.Code, recBig.Body.String())
+	}
+
+	// 2. signweight & approvedlist: Java v=27/28 + 66-byte signature, visible=true Base58 approved_list,
+	//    nested txID/raw_data_hex, and structured raw_data without raw_data_hex (API-H1, API-M2).
+	signedTx := makeSignedTransferTx(t, key, toAddr, 1000)
+	sigV27 := append([]byte(nil), signedTx.Signature[0]...)
+	sigV27[64] += 27         // standard TRON v = 27/28
+	sigV27 = append(sigV27, 0x00) // 66-byte signature accepted by java-tron
+	rawDataBytes, _ := proto.Marshal(signedTx.RawData)
+	bodyV27, _ := json.Marshal(map[string]any{
+		"raw_data_hex": hex.EncodeToString(rawDataBytes),
+		"signature":    []string{hex.EncodeToString(sigV27)},
+		"visible":      true,
+	})
+	recSW := httptest.NewRecorder()
+	handler.ServeHTTP(recSW, httptest.NewRequest(http.MethodPost, "/wallet/getsignweight", bytes.NewReader(bodyV27)))
+	var swOut map[string]any
+	if err := json.Unmarshal(recSW.Body.Bytes(), &swOut); err != nil {
+		t.Fatalf("unmarshal signweight: %v (%s)", err, recSW.Body.String())
+	}
+	if swOut["current_weight"] != float64(1) {
+		t.Fatalf("v=27/28 66B sig failed signweight: %#v", swOut)
+	}
+	wantB58 := crypto.AddressToBase58(ownerAddr)
+	al, _ := swOut["approved_list"].([]any)
+	if len(al) != 1 || al[0] != wantB58 {
+		t.Fatalf("visible=true approved_list expected Base58 %s, got %#v", wantB58, al)
+	}
+	nestedTx := swOut["transaction"].(map[string]any)["transaction"].(map[string]any)
+	if nestedTx["txID"] == nil || nestedTx["raw_data_hex"] != hex.EncodeToString(rawDataBytes) {
+		t.Fatalf("nested transaction missing txID/raw_data_hex: %#v", nestedTx)
+	}
+
+	// 3. signweight rejects WitnessPermission (id=1), empty ActivePermission.Operations (id=2),
+	//    and duplicate signer (API-H2).
+	for _, permID := range []int32{1, 2} {
+		txCopy := proto.Clone(signedTx).(*corepb.Transaction)
+		txCopy.RawData.Contract[0].PermissionId = permID
+		res := tronapi.EvaluateTransactionSignWeight(be, txCopy)
+		if res.Result.Code != 4 { // PERMISSION_ERROR
+			t.Fatalf("permID=%d should be rejected with PERMISSION_ERROR, got %v (%s)", permID, res.Result.Code, res.Result.Message)
+		}
+	}
+	dupTx := proto.Clone(signedTx).(*corepb.Transaction)
+	dupTx.Signature = [][]byte{signedTx.Signature[0], sigV27}
+	dupRes := tronapi.EvaluateTransactionSignWeight(be, dupTx)
+	if dupRes.Result.Code != 4 { // PERMISSION_ERROR
+		t.Fatalf("duplicate signer must fail with PERMISSION_ERROR, got %v (%s)", dupRes.Result.Code, dupRes.Result.Message)
+	}
+
+	// 4. Structured raw_data JSON accepted without raw_data_hex (API-M2).
+	recStruct := httptest.NewRecorder()
+	structBody := `{"raw_data":{"contract":[{"type":"TransferContract","parameter":{"value":{"owner_address":"` + wantB58 + `","to_address":"` + crypto.AddressToBase58(toAddr) + `","amount":100}}}],"timestamp":1700000000000,"expiration":1700000060000},"visible":true}`
+	handler.ServeHTTP(recStruct, httptest.NewRequest(http.MethodPost, "/wallet/getapprovedlist", strings.NewReader(structBody)))
+	if recStruct.Code != http.StatusOK {
+		t.Fatalf("structured raw_data expected 200, got %d (%s)", recStruct.Code, recStruct.Body.String())
+	}
+
+	// 5. createCommonTransaction preserves int64 > 2^53, rejects invalid address, and sets extra_data (API-H3).
+	const bigAmount int64 = 9007199254740993 // 2^53 + 1
+	recCommon := httptest.NewRecorder()
+	commonBody := `{"contractType":"TransferContract","owner_address":"` + hex.EncodeToString(ownerAddr[:]) + `","to_address":"` + hex.EncodeToString(toAddr[:]) + `","amount":9007199254740993,"extra_data":"deadbeef"}`
+	handler.ServeHTTP(recCommon, httptest.NewRequest(http.MethodPost, "/wallet/createCommonTransaction", strings.NewReader(commonBody)))
+	if recCommon.Code != http.StatusOK {
+		t.Fatalf("createCommonTransaction big int64 expected 200, got %d (%s)", recCommon.Code, recCommon.Body.String())
+	}
+	dec := json.NewDecoder(bytes.NewReader(recCommon.Body.Bytes()))
+	dec.UseNumber()
+	var commonOut map[string]any
+	if err := dec.Decode(&commonOut); err != nil {
+		t.Fatal(err)
+	}
+	rawObj := commonOut["raw_data"].(map[string]any)
+	if rawObj["data"] != "deadbeef" {
+		t.Fatalf("expected extra_data=deadbeef, got %#v", rawObj["data"])
+	}
+	paramVal := rawObj["contract"].([]any)[0].(map[string]any)["parameter"].(map[string]any)["value"].(map[string]any)
+	gotAmt, _ := paramVal["amount"].(json.Number).Int64()
+	if gotAmt != bigAmount {
+		t.Fatalf("int64 precision lost: got %d, want %d", gotAmt, bigAmount)
+	}
+	// Invalid address must fail 400, never silently encode ASCII bytes!
+	recBadAddr := httptest.NewRecorder()
+	handler.ServeHTTP(recBadAddr, httptest.NewRequest(http.MethodPost, "/wallet/createCommonTransaction",
+		strings.NewReader(`{"contractType":"TransferContract","owner_address":"NOT_A_VALID_ADDR","to_address":"`+hex.EncodeToString(toAddr[:])+`","amount":1}`)))
+	if recBadAddr.Code != http.StatusBadRequest {
+		t.Fatalf("invalid address must return 400, got %d (%s)", recBadAddr.Code, recBadAddr.Body.String())
+	}
+
+	// 6. getcontractinfo returns deployed runtimecode + contract_state and surfaces DB error as 500 (API-H4, API-M4).
+	recCI := httptest.NewRecorder()
+	handler.ServeHTTP(recCI, httptest.NewRequest(http.MethodPost, "/wallet/getcontractinfo",
+		strings.NewReader(`{"value":"`+hex.EncodeToString(contractAddr[:])+`"}`)))
+	var ciOut map[string]any
+	if err := json.Unmarshal(recCI.Body.Bytes(), &ciOut); err != nil {
+		t.Fatal(err)
+	}
+	if ciOut["runtimecode"] != "6080fe" || ciOut["contract_state"] == nil {
+		t.Fatalf("getcontractinfo expected deployed runtimecode 6080fe and contract_state, got %#v", ciOut)
+	}
+	be.contractInfoErr = errors.New("pebble io error")
+	recCIErr := httptest.NewRecorder()
+	handler.ServeHTTP(recCIErr, httptest.NewRequest(http.MethodPost, "/wallet/getcontractinfo",
+		strings.NewReader(`{"value":"`+hex.EncodeToString(contractAddr[:])+`"}`)))
+	if recCIErr.Code != http.StatusInternalServerError {
+		t.Fatalf("getcontractinfo DB error expected 500, got %d", recCIErr.Code)
+	}
+	be.contractInfoErr = nil
+
+	// 7. broadcasthex encodes visible=false and hex-encodes error message (API-M5).
+	be.validateErr = errors.New("bad tx")
+	txBytes, _ := proto.Marshal(signedTx)
+	recBH := httptest.NewRecorder()
+	handler.ServeHTTP(recBH, httptest.NewRequest(http.MethodPost, "/wallet/broadcasthex",
+		strings.NewReader(`{"transaction":"`+hex.EncodeToString(txBytes)+`"}`)))
+	var bhOut map[string]any
+	if err := json.Unmarshal(recBH.Body.Bytes(), &bhOut); err != nil {
+		t.Fatal(err)
+	}
+	if bhOut["message"] != hex.EncodeToString([]byte("bad tx")) {
+		t.Fatalf("broadcasthex message expected hex, got %#v", bhOut["message"])
+	}
+	if strings.Contains(bhOut["transaction"].(string), `"visible":true`) {
+		t.Fatalf("broadcasthex transaction should use visible=false, got %s", bhOut["transaction"])
+	}
+	be.validateErr = nil
+
+	// 8. getcandelegatedmaxsize returns 410 Gone on pruned history, and getmarketorderbyaccount honors visible=true.
+	be.canDelegateErr = prunedHistoryErr("pruned")
+	recPruned := httptest.NewRecorder()
+	handler.ServeHTTP(recPruned, httptest.NewRequest(http.MethodPost, "/walletsolidity/getcandelegatedmaxsize",
+		strings.NewReader(`{"owner_address":"`+hex.EncodeToString(ownerAddr[:])+`"}`)))
+	if recPruned.Code != http.StatusGone {
+		t.Fatalf("pruned getcandelegatedmaxsize expected 410, got %d", recPruned.Code)
+	}
+	recMkt := httptest.NewRecorder()
+	handler.ServeHTTP(recMkt, httptest.NewRequest(http.MethodPost, "/wallet/getmarketorderbyaccount",
+		strings.NewReader(`{"value":"`+wantB58+`","visible":true}`)))
+	var mktOut map[string]any
+	if err := json.Unmarshal(recMkt.Body.Bytes(), &mktOut); err != nil {
+		t.Fatal(err)
+	}
+	o0 := mktOut["orders"].([]any)[0].(map[string]any)
+	if o0["owner_address"] != wantB58 {
+		t.Fatalf("visible=true market order expected Base58 %s, got %#v", wantB58, o0["owner_address"])
 	}
 }

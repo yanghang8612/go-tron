@@ -32,6 +32,8 @@ func marshalTronJSON(msg proto.Message) ([]byte, error) {
 type tronJSON struct {
 	int64AsString bool
 	visible       bool
+	anyDepth      int
+	anyUnpacks    *int
 }
 
 func (opts tronJSON) marshal(msg proto.Message) ([]byte, error) {
@@ -116,7 +118,7 @@ func (opts tronJSON) marshalSingular(fd protoreflect.FieldDescriptor, val protor
 				return string(b)
 			}
 			name := string(fd.Name())
-			if len(b) == 21 && b[0] == 0x41 && (name == "address" || strings.HasSuffix(name, "_address") || name == "vote_address") {
+			if len(b) == 21 && b[0] == 0x41 && (name == "address" || strings.HasSuffix(name, "_address") || name == "vote_address" || name == "approved_list") {
 				return crypto.AddressToBase58(common.BytesToAddress(b))
 			}
 		}
@@ -183,10 +185,19 @@ func (opts tronJSON) marshalAny(msg protoreflect.Message) map[string]any {
 	}
 
 	if len(valueBytes) > 0 {
-		inner, err := unpackAny(typeURL, valueBytes)
-		if err == nil {
-			result["value"] = opts.marshalMessage(inner.ProtoReflect())
-			return result
+		if opts.anyUnpacks == nil {
+			n := 0
+			opts.anyUnpacks = &n
+		}
+		if opts.anyDepth < maxAnyUnpackDepth && *opts.anyUnpacks < maxAnyUnpacksPerMessage {
+			inner, err := unpackAny(typeURL, valueBytes)
+			if err == nil {
+				*opts.anyUnpacks++
+				nested := opts
+				nested.anyDepth++
+				result["value"] = nested.marshalMessage(inner.ProtoReflect())
+				return result
+			}
 		}
 		result["value"] = hex.EncodeToString(valueBytes)
 	}

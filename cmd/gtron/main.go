@@ -377,13 +377,20 @@ var (
 		Usage:   "Extract client IP from X-Forwarded-For / X-Real-IP headers for rate limiting (only enable behind a trusted proxy)",
 		EnvVars: []string{"GTRON_RATELIMIT_TRUST_PROXY_HEADERS"},
 	}
+	rateLimitTrustedProxiesFlag = &cli.StringSliceFlag{
+		Name:    "ratelimit.trusted-proxies",
+		Usage:   "Trusted reverse-proxy IP or CIDR list for --ratelimit.trust-proxy-headers (repeatable or comma-separated, e.g. 127.0.0.1/32,10.0.0.0/8)",
+		EnvVars: []string{"GTRON_RATELIMIT_TRUSTED_PROXIES"},
+	}
 	rateLimitHTTPFlag = &cli.StringSliceFlag{
-		Name:  "ratelimit.http",
-		Usage: "Per-endpoint HTTP/JSON-RPC rate-limit rule '<component>:<strategy>[:<params>]' (repeatable, e.g. GetAccountServlet:IPQPSRateLimiterAdapter:qps=10)",
+		Name:    "ratelimit.http",
+		Usage:   "Per-endpoint HTTP/JSON-RPC rate-limit rule '<component>:<strategy>[:<params>]' (repeatable, e.g. GetAccountServlet:IPQPSRateLimiterAdapter:qps=10)",
+		EnvVars: []string{"GTRON_RATELIMIT_HTTP"},
 	}
 	rateLimitRPCFlag = &cli.StringSliceFlag{
-		Name:  "ratelimit.rpc",
-		Usage: "Per-method gRPC rate-limit rule '<Service/Method>:<strategy>[:<params>]' (repeatable, e.g. protocol.Wallet/GetAccount:QpsRateLimiterAdapter:qps=50)",
+		Name:    "ratelimit.rpc",
+		Usage:   "Per-method gRPC rate-limit rule '<Service/Method>:<strategy>[:<params>]' (repeatable, e.g. protocol.Wallet/GetAccount:QpsRateLimiterAdapter:qps=50)",
+		EnvVars: []string{"GTRON_RATELIMIT_RPC"},
 	}
 	pprofPortFlag = &cli.IntFlag{
 		Name:  "pprof.port",
@@ -697,6 +704,7 @@ var app = &cli.App{
 		rateLimitGlobalAPIQPSFlag,
 		rateLimitAPINonBlockingFlag,
 		rateLimitTrustProxyHeadersFlag,
+		rateLimitTrustedProxiesFlag,
 		rateLimitHTTPFlag,
 		rateLimitRPCFlag,
 		pprofPortFlag,
@@ -997,9 +1005,37 @@ func gtron(ctx *cli.Context) error {
 	if ctx.IsSet(rpcMaxRequestSizeFlag.Name) && cfg.RPCMaxRequestSize <= 0 {
 		return fmt.Errorf("--%s must be >= 1", rpcMaxRequestSizeFlag.Name)
 	}
+	if !cfg.RateLimitDisabled {
+		for _, fc := range []struct {
+			name string
+			val  float64
+		}{
+			{rateLimitGlobalQPSFlag.Name, cfg.RateLimitGlobalQPS},
+			{rateLimitGlobalIPQPSFlag.Name, cfg.RateLimitGlobalIPQPS},
+			{rateLimitGlobalAPIQPSFlag.Name, cfg.RateLimitGlobalAPIQPS},
+		} {
+			if ctx.IsSet(fc.name) && (math.IsNaN(fc.val) || math.IsInf(fc.val, 0) || fc.val < ratelimit.MinQPS) {
+				return fmt.Errorf("--%s must be a finite number >= %g", fc.name, ratelimit.MinQPS)
+			}
+		}
+	}
 	rateLimitMgr, err := buildRateLimitManager(cfg)
 	if err != nil {
 		return err
+	}
+	if rateLimitMgr.Enabled() {
+		log.Info("Shared API rate limiter enabled",
+			"globalQPS", cfg.RateLimitGlobalQPS,
+			"globalIPQPS", cfg.RateLimitGlobalIPQPS,
+			"globalAPIQPS", cfg.RateLimitGlobalAPIQPS,
+			"nonBlocking", cfg.RateLimitAPINonBlocking,
+			"trustProxyHeaders", cfg.RateLimitTrustProxyHeaders,
+			"trustedProxies", len(cfg.RateLimitTrustedProxies),
+			"httpRules", len(cfg.RateLimitHTTPRules),
+			"rpcRules", len(cfg.RateLimitRPCRules),
+		)
+	} else {
+		log.Info("Shared API rate limiter disabled")
 	}
 	if err := validateMetricsConfig(cfg); err != nil {
 		return err
@@ -1404,7 +1440,8 @@ func gtron(ctx *cli.Context) error {
 	bc.SetFlushSolidifiedOnClose(true)
 	backend.SetMaxLogBlockRange(cfg.RPCMaxLogBlockRange)
 	apiServer := tronapi.NewServerWithOptions(backend, cfg.HTTPPort, tronapi.ServerOptions{
-		RateLimiter: rateLimitMgr,
+		RateLimiter:    rateLimitMgr,
+		MaxRequestSize: cfg.RPCMaxRequestSize,
 	})
 	jrpcServer := jsonrpc.NewServerWithOptions(backend, cfg.JSONRPCPort, jsonrpc.ServerOptions{
 		LogQueryLimits: jsonrpc.LogQueryLimits{
@@ -1723,13 +1760,24 @@ func gtron(ctx *cli.Context) error {
 				return tcp.InBytes, tcp.OutBytes, tcp.InPackets, tcp.OutPackets,
 					udp.InBytes, udp.OutBytes, udp.InPackets, udp.OutPackets
 			},
-			APIRateLimitStats: func() (uint64, uint64, uint64, uint64, uint64, uint64, uint64) {
+			APIRateLimitStats: func() metricsapi.APIRateLimitSnapshot {
 				if rateLimitMgr == nil {
-					return 0, 0, 0, 0, 0, 0, 0
+					return metricsapi.APIRateLimitSnapshot{}
 				}
 				st := rateLimitMgr.Stats()
-				return st.AllowedTotal, st.RejectedEndpointTotal, st.RejectedGlobalIPTotal,
-					st.RejectedGlobalTotal, st.HTTPRejected, st.JSONRPCRejected, st.GRPCRejected
+				return metricsapi.APIRateLimitSnapshot{
+					AllowedTotal:      st.AllowedTotal,
+					RejectedEndpoint:  st.RejectedEndpointTotal,
+					RejectedGlobalIP:  st.RejectedGlobalIPTotal,
+					RejectedGlobal:    st.RejectedGlobalTotal,
+					HTTPAllowed:       st.HTTPAllowed,
+					HTTPRejected:      st.HTTPRejected,
+					JSONRPCAllowed:    st.JSONRPCAllowed,
+					JSONRPCRejected:   st.JSONRPCRejected,
+					GRPCAllowed:       st.GRPCAllowed,
+					GRPCRejected:      st.GRPCRejected,
+					GlobalIPCacheSize: st.GlobalIPCacheSize,
+				}
 			},
 		}))
 		chainMetrics := metricsapi.NewChainMetrics()

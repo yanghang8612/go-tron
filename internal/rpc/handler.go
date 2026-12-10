@@ -66,6 +66,7 @@ type handler struct {
 	allowSubscribe       bool
 	batchRequestLimit    int
 	batchResponseMaxSize int
+	batchItemRateLimiter func(context.Context) error
 
 	subLock    sync.Mutex
 	serverSubs map[ID]*Subscription
@@ -221,6 +222,7 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage) {
 		}
 
 		responseBytes := 0
+		itemIdx := 0
 		for {
 			// No need to handle rest of calls if timed out.
 			if cp.ctx.Err() != nil {
@@ -230,6 +232,15 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage) {
 			if msg == nil {
 				break
 			}
+			// Item 0 was admitted at HTTP transport level; charge QPS permits
+			// for every subsequent call so batches cannot amplify rate limits.
+			if itemIdx > 0 && h.batchItemRateLimiter != nil {
+				if rlErr := h.batchItemRateLimiter(cp.ctx); rlErr != nil {
+					callBuffer.respondWithError(cp.ctx, h.conn, rlErr)
+					break
+				}
+			}
+			itemIdx++
 			resp := h.handleCallMsg(cp, msg)
 			callBuffer.pushResponse(resp)
 			if resp != nil && h.batchResponseMaxSize != 0 {
@@ -302,6 +313,9 @@ func (h *handler) handleNonBatchCall(cp *callProc, msg *jsonrpcMessage) {
 	answer := h.handleCallMsg(cp, msg)
 	if timer != nil {
 		timer.Stop()
+	}
+	if answer != nil && h.batchResponseMaxSize != 0 && len(answer.Result) > h.batchResponseMaxSize {
+		answer = msg.errorResponse(&internalServerError{errcodeResponseTooLarge, errMsgResponseTooLarge})
 	}
 	h.addSubscriptions(cp.notifiers)
 	if answer != nil {

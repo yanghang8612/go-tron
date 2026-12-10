@@ -2,8 +2,11 @@ package grpcapi
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/internal/tronapi"
@@ -355,6 +358,15 @@ func (s *Server) CreateCommonTransaction(_ context.Context, in *corepb.Transacti
 			},
 		}, nil
 	}
+	if in.RawData.FeeLimit < 0 {
+		return &apipb.TransactionExtention{
+			Result: &apipb.Return{
+				Result:  false,
+				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
+				Message: []byte("fee_limit must be non-negative"),
+			},
+		}, nil
+	}
 	tx, err := s.backend.BuildContractTransaction(c.Type, inner, in.RawData.FeeLimit)
 	if err != nil {
 		return &apipb.TransactionExtention{
@@ -367,6 +379,9 @@ func (s *Server) CreateCommonTransaction(_ context.Context, in *corepb.Transacti
 	}
 	if c.PermissionId > 0 && tx.RawData != nil && len(tx.RawData.Contract) > 0 {
 		tx.RawData.Contract[0].PermissionId = c.PermissionId
+	}
+	if len(in.RawData.Data) > 0 && tx.RawData != nil {
+		tx.RawData.Data = append([]byte(nil), in.RawData.Data...)
 	}
 	return txToExtention(tx), nil
 }
@@ -388,13 +403,60 @@ func (s *Server) GetAccountNet(_ context.Context, in *corepb.Account) (*apipb.Ac
 	return netMsg, nil
 }
 
+func parseProposalIDMessage(in *apipb.BytesMessage) (int64, error) {
+	if in == nil || len(in.Value) == 0 {
+		return 0, fmt.Errorf("proposal id required")
+	}
+	if exchangeIDValueLooksText(in.Value) {
+		id, err := strconv.ParseInt(strings.TrimSpace(string(in.Value)), 10, 64)
+		if err != nil || id <= 0 {
+			return 0, fmt.Errorf("proposal id must be numeric")
+		}
+		return id, nil
+	}
+	if len(in.Value) > 8 {
+		return 0, fmt.Errorf("proposal id must be numeric")
+	}
+	var buf [8]byte
+	copy(buf[8-len(in.Value):], in.Value)
+	id := int64(binary.BigEndian.Uint64(buf[:]))
+	if id <= 0 {
+		return 0, fmt.Errorf("proposal id must be positive")
+	}
+	return id, nil
+}
+
+func proposalStateFromString(s string) corepb.Proposal_State {
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "APPROVED":
+		return corepb.Proposal_APPROVED
+	case "DISAPPROVED":
+		return corepb.Proposal_DISAPPROVED
+	case "CANCELED":
+		return corepb.Proposal_CANCELED
+	default:
+		return corepb.Proposal_PENDING
+	}
+}
+
+func proposalLookupNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(err.Error()))
+	return strings.Contains(msg, "not found")
+}
+
 func (s *Server) GetProposalById(_ context.Context, in *apipb.BytesMessage) (*corepb.Proposal, error) {
-	id, err := parseExchangeIDMessage(in)
+	id, err := parseProposalIDMessage(in)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	p, err := s.backend.GetProposalByID(id)
 	if err != nil {
+		if proposalLookupNotFound(err) {
+			return nil, status.Error(codes.NotFound, "proposal not found")
+		}
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	if p == nil {
@@ -415,6 +477,7 @@ func (s *Server) GetProposalById(_ context.Context, in *apipb.BytesMessage) (*co
 		ExpirationTime:  p.ExpirationTime,
 		CreateTime:      p.CreateTime,
 		Approvals:       approvals,
+		State:           proposalStateFromString(p.State),
 	}, nil
 }
 
@@ -425,11 +488,33 @@ func (s *Server) GetTransactionApprovedList(_ context.Context, in *corepb.Transa
 	return tronapi.EvaluateTransactionApprovedList(s.backend, in), nil
 }
 
+func decodePendingTxIDMessage(raw []byte) (string, error) {
+	if len(raw) == 0 {
+		return "", fmt.Errorf("transaction hash required")
+	}
+	// Accept raw 32-byte hash as well as java-tron's standard 64-byte UTF-8 hex
+	// BytesMessage payload (with optional 0x prefix).
+	if len(raw) == 32 {
+		return hex.EncodeToString(raw), nil
+	}
+	s := strings.TrimSpace(string(raw))
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "0x"), "0X")
+	if len(s) == 64 {
+		if _, err := hex.DecodeString(s); err == nil {
+			return strings.ToLower(s), nil
+		}
+	}
+	return "", fmt.Errorf("invalid transaction hash")
+}
+
 func (s *Server) GetTransactionFromPending(_ context.Context, in *apipb.BytesMessage) (*corepb.Transaction, error) {
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "transaction hash required")
 	}
-	txID := hex.EncodeToString(in.Value)
+	txID, err := decodePendingTxIDMessage(in.Value)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	tx, err := s.backend.GetTransactionFromPending(txID)
 	if err != nil || tx == nil {
 		return &corepb.Transaction{}, nil

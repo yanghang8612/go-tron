@@ -4,6 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"strings"
 	"testing"
 
 	ethcrypto "github.com/ethereum/go-ethereum/crypto"
@@ -16,7 +19,9 @@ import (
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -27,6 +32,8 @@ type parityGRPCBackend struct {
 	accountNet    *apipb.AccountNetMessage
 	proposal      *tronapi.ProposalInfo
 	pendingTx     *corepb.Transaction
+	lastPendingID string
+	contractInfo  *contractpb.SmartContractDataWrapper
 }
 
 func (p *parityGRPCBackend) SolidifiedBlockNum() uint64 { return p.solidNum }
@@ -40,10 +47,17 @@ func (p *parityGRPCBackend) GetProposalByID(id int64) (*tronapi.ProposalInfo, er
 	if p.proposal != nil && p.proposal.ProposalID == id {
 		return p.proposal, nil
 	}
-	return nil, nil
+	return nil, errors.New("proposal not found")
 }
-func (p *parityGRPCBackend) GetTransactionFromPending(string) (*corepb.Transaction, error) {
+func (p *parityGRPCBackend) GetTransactionFromPending(txID string) (*corepb.Transaction, error) {
+	p.lastPendingID = txID
 	return p.pendingTx, nil
+}
+func (p *parityGRPCBackend) GetContractInfo(common.Address) (*contractpb.SmartContractDataWrapper, error) {
+	if p.contractInfo != nil {
+		return p.contractInfo, nil
+	}
+	return nil, errors.New("contract not found")
 }
 func (p *parityGRPCBackend) BuildContractTransaction(ct corepb.Transaction_Contract_ContractType, msg proto.Message, feeLimit int64) (*corepb.Transaction, error) {
 	return tronapi.BuildTransaction(10, make([]byte, 32), 1700000000000, ct, msg, feeLimit)
@@ -81,8 +95,14 @@ func TestGRPCWalletAndDatabaseParity(t *testing.T) {
 			ProposalID:      108,
 			ProposerAddress: "412222222222222222222222222222222222222222",
 			Parameters:      []tronapi.ProposalParameterEntry{{Key: 102, Value: 1}},
+			State:           "APPROVED",
 		},
 		pendingTx: pendingTx,
+		contractInfo: &contractpb.SmartContractDataWrapper{
+			SmartContract: &contractpb.SmartContract{ContractAddress: other[:], Bytecode: []byte{0x60, 0x00}},
+			Runtimecode:   []byte{0x60, 0x80, 0xfe},
+			ContractState: &contractpb.ContractState{EnergyUsage: 99, EnergyFactor: 500, UpdateCycle: 3},
+		},
 	}
 
 	srv := grpcapi.NewServer(be, "127.0.0.1:0")
@@ -128,8 +148,15 @@ func TestGRPCWalletAndDatabaseParity(t *testing.T) {
 	propID := make([]byte, 8)
 	binary.BigEndian.PutUint64(propID, 108)
 	propResp, err := wallet.GetProposalById(ctx, &apipb.BytesMessage{Value: propID})
-	if err != nil || propResp.ProposalId != 108 || propResp.Parameters[102] != 1 {
+	if err != nil || propResp.ProposalId != 108 || propResp.Parameters[102] != 1 || propResp.State != corepb.Proposal_APPROVED {
 		t.Fatalf("GetProposalById unexpected: %v err=%v", propResp, err)
+	}
+	// Missing proposal returns codes.NotFound; invalid id error mentions "proposal id".
+	if _, err := wallet.GetProposalById(ctx, &apipb.BytesMessage{Value: []byte("9999")}); status.Code(err) != codes.NotFound {
+		t.Fatalf("missing proposal expected codes.NotFound, got %v", err)
+	}
+	if _, err := wallet.GetProposalById(ctx, &apipb.BytesMessage{}); status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "proposal id") {
+		t.Fatalf("empty proposal id expected InvalidArgument mentioning proposal id, got %v", err)
 	}
 
 	memoResp, err := wallet.GetMemoFee(ctx, &apipb.EmptyMessage{})
@@ -137,9 +164,21 @@ func TestGRPCWalletAndDatabaseParity(t *testing.T) {
 		t.Fatalf("GetMemoFee unexpected: %v err=%v", memoResp, err)
 	}
 
+	// GetTransactionFromPending supports both 32-byte raw hash and 64-byte ASCII hex string (API-H7).
 	pendResp, err := wallet.GetTransactionFromPending(ctx, &apipb.BytesMessage{Value: make([]byte, 32)})
-	if err != nil || pendResp.RawData == nil {
-		t.Fatalf("GetTransactionFromPending unexpected: %v err=%v", pendResp, err)
+	if err != nil || pendResp.RawData == nil || len(be.lastPendingID) != 64 {
+		t.Fatalf("GetTransactionFromPending (raw 32B) unexpected: %v id=%q err=%v", pendResp, be.lastPendingID, err)
+	}
+	asciiHex := strings.Repeat("ab", 32)
+	pendResp2, err := wallet.GetTransactionFromPending(ctx, &apipb.BytesMessage{Value: []byte(asciiHex)})
+	if err != nil || pendResp2.RawData == nil || be.lastPendingID != asciiHex {
+		t.Fatalf("GetTransactionFromPending (ASCII 64B hex) unexpected: %v id=%q err=%v", pendResp2, be.lastPendingID, err)
+	}
+
+	// GetContractInfo uses ContractInfoBackend for true Runtimecode + ContractState (API-H4).
+	ciResp, err := wallet.GetContractInfo(ctx, &apipb.BytesMessage{Value: other[:]})
+	if err != nil || hex.EncodeToString(ciResp.Runtimecode) != "6080fe" || ciResp.GetContractState().GetEnergyUsage() != 99 {
+		t.Fatalf("GetContractInfo unexpected: %v err=%v", ciResp, err)
 	}
 
 	// Sign pendingTx and verify GetTransactionSignWeight + GetTransactionApprovedList
@@ -204,12 +243,23 @@ func TestGRPCWalletAndDatabaseParity(t *testing.T) {
 		{"MarketSellAsset", func() error { _, e := wallet.MarketSellAsset(ctx, &contractpb.MarketSellAssetContract{OwnerAddress: owner[:]}); return e }},
 		{"MarketCancelOrder", func() error { _, e := wallet.MarketCancelOrder(ctx, &contractpb.MarketCancelOrderContract{OwnerAddress: owner[:]}); return e }},
 		{"CreateCommonTransaction", func() error {
-			ext, e := wallet.CreateCommonTransaction(ctx, pendingTx)
+			memoTx := proto.Clone(pendingTx).(*corepb.Transaction)
+			memoTx.RawData.Data = []byte("tron-memo")
+			ext, e := wallet.CreateCommonTransaction(ctx, memoTx)
 			if e != nil {
 				return e
 			}
 			if ext == nil || !ext.GetResult().GetResult() || len(ext.Txid) != 32 {
 				t.Fatalf("CreateCommonTransaction unexpected: %v", ext)
+			}
+			if string(ext.GetTransaction().GetRawData().GetData()) != "tron-memo" {
+				t.Fatalf("CreateCommonTransaction dropped RawData.Data memo: %q", ext.GetTransaction().GetRawData().GetData())
+			}
+			negFeeTx := proto.Clone(pendingTx).(*corepb.Transaction)
+			negFeeTx.RawData.FeeLimit = -1
+			negExt, e := wallet.CreateCommonTransaction(ctx, negFeeTx)
+			if e != nil || negExt.GetResult().GetResult() {
+				t.Fatalf("CreateCommonTransaction negative fee_limit must be rejected: %v err=%v", negExt, e)
 			}
 			return nil
 		}},

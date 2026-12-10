@@ -17,16 +17,21 @@ type Limiter interface {
 }
 
 type qpsAdapter struct {
-	name    string
-	limiter *smoothRateLimiter
+	name            string
+	limiter         *smoothRateLimiter
+	maxBlockingWait time.Duration
 }
 
-func newQpsAdapter(name string, paramString string, defaultQPS float64, nowFn func() time.Time) *qpsAdapter {
-	qps := parseQPSParam(paramString, defaultQPS)
-	return &qpsAdapter{
-		name:    name,
-		limiter: newSmoothRateLimiter(qps, nowFn),
+func newQpsAdapter(name string, paramString string, defaultQPS float64, maxWait time.Duration, nowFn func() time.Time) (*qpsAdapter, error) {
+	qps, err := parseQPSParamStrict(paramString, defaultQPS)
+	if err != nil {
+		return nil, err
 	}
+	return &qpsAdapter{
+		name:            name,
+		limiter:         newSmoothRateLimiter(qps, nowFn),
+		maxBlockingWait: maxWait,
+	}, nil
 }
 
 func (a *qpsAdapter) Name() string { return a.name }
@@ -35,28 +40,36 @@ func (a *qpsAdapter) Acquire(ctx context.Context, _ string, nonBlocking bool) (f
 	if nonBlocking {
 		return nil, a.limiter.TryAcquire()
 	}
-	return nil, a.limiter.Acquire(ctx)
+	return nil, a.limiter.Acquire(ctx, a.maxBlockingWait)
 }
 
 type ipQPSAdapter struct {
-	cache *ipLimiterCache
+	cache           *ipLimiterCache
+	maxBlockingWait time.Duration
 }
 
-func newIPQPSAdapter(paramString string, maxSize int, ttl time.Duration, nowFn func() time.Time) *ipQPSAdapter {
-	qps := parseQPSParam(paramString, DefaultIPQPS)
-	return &ipQPSAdapter{
-		cache: newIPLimiterCache(maxSize, ttl, qps, nowFn),
+func newIPQPSAdapter(paramString string, maxSize int, ttl time.Duration, maxWait time.Duration, nowFn func() time.Time) (*ipQPSAdapter, error) {
+	qps, err := parseQPSParamStrict(paramString, DefaultIPQPS)
+	if err != nil {
+		return nil, err
 	}
+	return &ipQPSAdapter{
+		cache:           newIPLimiterCache(maxSize, ttl, qps, nowFn),
+		maxBlockingWait: maxWait,
+	}, nil
 }
 
 func (a *ipQPSAdapter) Name() string { return AdapterIPQPS }
 
 func (a *ipQPSAdapter) Acquire(ctx context.Context, remoteIP string, nonBlocking bool) (func(), bool) {
+	if remoteIP == "" {
+		remoteIP = unknownIPBucket
+	}
 	lim := a.cache.getOrCreate(remoteIP)
 	if nonBlocking {
 		return nil, lim.TryAcquire()
 	}
-	return nil, lim.Acquire(ctx)
+	return nil, lim.Acquire(ctx, a.maxBlockingWait)
 }
 
 type globalPreemptibleAdapter struct {
@@ -64,15 +77,18 @@ type globalPreemptibleAdapter struct {
 	acquireTimeout time.Duration
 }
 
-func newGlobalPreemptibleAdapter(paramString string, timeout time.Duration) *globalPreemptibleAdapter {
-	permits := parsePermitParam(paramString, DefaultPreemptiblePermits)
+func newGlobalPreemptibleAdapter(paramString string, timeout time.Duration) (*globalPreemptibleAdapter, error) {
+	permits, err := parsePermitParamStrict(paramString, DefaultPreemptiblePermits)
+	if err != nil {
+		return nil, err
+	}
 	if timeout <= 0 {
 		timeout = DefaultPreemptibleAcquireTimeout
 	}
 	return &globalPreemptibleAdapter{
 		sem:            make(chan struct{}, permits),
 		acquireTimeout: timeout,
-	}
+	}, nil
 }
 
 func (a *globalPreemptibleAdapter) Name() string { return AdapterGlobalPreemptible }
@@ -133,13 +149,13 @@ func (a *globalPreemptibleAdapter) makeRelease() func() {
 func buildAdapter(strategy, paramString string, cfg Config) (Limiter, error) {
 	switch strategy {
 	case AdapterGlobalPreemptible:
-		return newGlobalPreemptibleAdapter(paramString, cfg.PreemptibleAcquireTimeout), nil
+		return newGlobalPreemptibleAdapter(paramString, cfg.PreemptibleAcquireTimeout)
 	case AdapterQps:
-		return newQpsAdapter(AdapterQps, paramString, cfg.GlobalAPIQPS, cfg.NowFunc), nil
+		return newQpsAdapter(AdapterQps, paramString, cfg.GlobalAPIQPS, cfg.MaxBlockingWait, cfg.NowFunc)
 	case AdapterDefaultBaseQps:
-		return newQpsAdapter(AdapterDefaultBaseQps, paramString, cfg.GlobalAPIQPS, cfg.NowFunc), nil
+		return newQpsAdapter(AdapterDefaultBaseQps, paramString, cfg.GlobalAPIQPS, cfg.MaxBlockingWait, cfg.NowFunc)
 	case AdapterIPQPS:
-		return newIPQPSAdapter(paramString, cfg.EndpointIPCacheMaxSize, cfg.EndpointIPCacheTTL, cfg.NowFunc), nil
+		return newIPQPSAdapter(paramString, cfg.EndpointIPCacheMaxSize, cfg.EndpointIPCacheTTL, cfg.MaxBlockingWait, cfg.NowFunc)
 	default:
 		return nil, fmt.Errorf("ratelimit: unknown adapter %q (allowed: %v)", strategy, AllowedAdapterNames())
 	}

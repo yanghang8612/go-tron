@@ -19,7 +19,21 @@ const (
 	DefaultMaxBatchSize    = 100
 	DefaultMaxResponseSize = 25 * 1024 * 1024 // 26214400 bytes
 	DefaultMaxRequestSize  = 4 * 1024 * 1024  // 4194304 bytes
+
+	defaultHTTPReadHeaderTimeout = 10 * time.Second
+	defaultHTTPReadTimeout       = 30 * time.Second
+	defaultHTTPWriteTimeout      = 60 * time.Second
+	defaultHTTPIdleTimeout       = 120 * time.Second
+
+	codeRateLimited = -32005
 )
+
+type jsonrpcClientIPKey struct{}
+
+type rateLimitRPCError struct{}
+
+func (*rateLimitRPCError) Error() string  { return ratelimit.RateLimitErrorMessage }
+func (*rateLimitRPCError) ErrorCode() int { return codeRateLimited }
 
 var log = gtronlog.NewModule("api/jsonrpc")
 
@@ -52,7 +66,11 @@ func NewServer(backend Backend, port int) *Server {
 // shared API rate limiting.
 func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server {
 	limits := opts.LogQueryLimits.normalized()
-	sm := newSubscriptionManagerWithLimits(limits)
+	wsReadLimit := int64(opts.MaxRequestSize)
+	if wsReadLimit <= 0 {
+		wsReadLimit = DefaultMaxRequestSize
+	}
+	sm := newSubscriptionManagerWithOptions(limits, opts.RateLimiter, wsReadLimit)
 	fm := NewFilterManagerWithLimits(backend, limits)
 	fm.subMgr = sm
 	fm.Start()
@@ -71,6 +89,16 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 	}
 	if opts.MaxRequestSize > 0 {
 		rpcSrv.SetHTTPBodyLimit(opts.MaxRequestSize)
+	}
+	if opts.RateLimiter.Enabled() {
+		rl := opts.RateLimiter
+		rpcSrv.SetBatchItemRateLimiter(func(ctx context.Context) error {
+			ip, _ := ctx.Value(jsonrpcClientIPKey{}).(string)
+			if _, ok := rl.AcquireJSONRPCBatchItem(ctx, ip); !ok {
+				return &rateLimitRPCError{}
+			}
+			return nil
+		})
 	}
 	for _, reg := range []struct {
 		name string
@@ -92,21 +120,36 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 		panic(fmt.Sprintf("jsonrpc: register top-level TRON service: %v", err))
 	}
 
-	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if websocket.IsWebSocketUpgrade(r) {
-			sm.ServeWS(w, r)
-			return
+	var httpHandler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if opts.RateLimiter.Enabled() {
+			r = r.WithContext(context.WithValue(r.Context(), jsonrpcClientIPKey{}, opts.RateLimiter.ClientIP(r)))
 		}
 		rpcSrv.ServeHTTP(w, r)
 	})
 	if opts.RateLimiter.Enabled() {
-		handler = opts.RateLimiter.JSONRPCMiddleware(handler)
+		httpHandler = opts.RateLimiter.JSONRPCMiddleware(httpHandler)
 	}
+
+	// Handle WebSocket upgrades outside JSONRPCMiddleware so long-lived idle
+	// WebSocket connections never hold GlobalPreemptibleAdapter concurrency
+	// permits across their entire lifetime; ServeWS enforces handshake + per-message
+	// rate limits, read-size caps, and subscription bounds directly.
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if websocket.IsWebSocketUpgrade(r) {
+			sm.ServeWS(w, r)
+			return
+		}
+		httpHandler.ServeHTTP(w, r)
+	})
 
 	return &Server{
 		httpServer: &http.Server{
-			Addr:    fmt.Sprintf(":%d", port),
-			Handler: handler,
+			Addr:              fmt.Sprintf(":%d", port),
+			Handler:           handler,
+			ReadHeaderTimeout: defaultHTTPReadHeaderTimeout,
+			ReadTimeout:       defaultHTTPReadTimeout,
+			WriteTimeout:      defaultHTTPWriteTimeout,
+			IdleTimeout:       defaultHTTPIdleTimeout,
 		},
 		filters: fm,
 	}

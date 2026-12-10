@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,11 +21,12 @@ import (
 
 type parityStubBackend struct {
 	stubBackend
-	contracts   map[common.Address]*contractpb.SmartContract
-	mining      bool
-	coinbase    common.Address
-	hasCoinbase bool
-	energyFee   int64
+	contracts       map[common.Address]*contractpb.SmartContract
+	getContractErr  error
+	mining          bool
+	coinbase        common.Address
+	hasCoinbase     bool
+	energyFee       int64
 }
 
 func (p *parityStubBackend) GasPrice() int64 {
@@ -35,12 +37,15 @@ func (p *parityStubBackend) GasPrice() int64 {
 }
 
 func (p *parityStubBackend) GetContract(addr common.Address) (*contractpb.SmartContract, error) {
+	if p.getContractErr != nil {
+		return nil, p.getContractErr
+	}
 	if p.contracts != nil {
 		if sc, ok := p.contracts[addr]; ok {
 			return sc, nil
 		}
 	}
-	return nil, nil
+	return nil, errors.New("contract not found")
 }
 
 func (p *parityStubBackend) BuildContractTransaction(contractType corepb.Transaction_Contract_ContractType, contract proto.Message, feeLimit int64) (*corepb.Transaction, error) {
@@ -244,7 +249,53 @@ func TestParityJSONRPCMethods_ServerAndLegacy(t *testing.T) {
 			if !ok || errObj["code"] != float64(-32602) || !strings.Contains(errObj["message"].(string), "fee limit overflow") {
 				t.Fatalf("expected -32602 overflow error, got %#v", r["error"])
 			}
+
+			// buildTransaction: wrapped TRON {"entrys":[...]} ABI + extraData on smart contract (API-M1)
+			r = postParityRPC(t, tc.handler, "buildTransaction", []any{map[string]any{
+				"from":      "0x1111111111111111111111111111111111111111",
+				"gas":       "0X100",
+				"data":      "0X6080",
+				"extraData": "0Xdeadbeef",
+				"abi":       `{"entrys":[{"type":"function","name":"foo","stateMutability":"view"}]}`,
+			}})
+			if r["error"] != nil {
+				t.Fatalf("wrapped ABI + extraData failed: %v", r["error"])
+			}
+			rawData = r["result"].(map[string]any)["transaction"].(map[string]any)["raw_data"].(map[string]any)
+			if rawData["data"] != "deadbeef" {
+				t.Fatalf("CreateSmartContract dropped extraData: %#v", rawData["data"])
+			}
+
+			// buildTransaction: rejects leading '+' quantity and out-of-range consumeUserResourcePercent
+			r = postParityRPC(t, tc.handler, "buildTransaction", []any{map[string]any{
+				"from":  "0x1111111111111111111111111111111111111111",
+				"to":    "0x3333333333333333333333333333333333333333",
+				"value": "+100",
+			}})
+			if r["error"] == nil {
+				t.Fatalf("expected error for leading '+' quantity, got %#v", r)
+			}
+			r = postParityRPC(t, tc.handler, "buildTransaction", []any{map[string]any{
+				"from":                       "0x1111111111111111111111111111111111111111",
+				"data":                       "0x6080",
+				"consumeUserResourcePercent": 150,
+			}})
+			if r["error"] == nil {
+				t.Fatalf("expected error for consumeUserResourcePercent=150, got %#v", r)
+			}
 		})
+	}
+
+	// GetContract DB error must surface as internal RPC error (-32603), not silently fall back to TransferContract.
+	be.getContractErr = errors.New("state db corrupted")
+	rErr := postParityRPC(t, srv.Handler(), "buildTransaction", []any{map[string]any{
+		"from":  "0x1111111111111111111111111111111111111111",
+		"to":    "0x2222222222222222222222222222222222222222",
+		"value": "0x1",
+	}})
+	be.getContractErr = nil
+	if errObj, ok := rErr["error"].(map[string]any); !ok || errObj["code"] != float64(-32603) {
+		t.Fatalf("expected -32603 internal error when GetContract fails, got %#v", rErr)
 	}
 
 	// Unconfigured coinbase returns internal error matching java-tron verbatim.

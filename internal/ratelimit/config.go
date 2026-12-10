@@ -3,10 +3,11 @@ package ratelimit
 import (
 	"fmt"
 	"math"
-	"regexp"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -15,10 +16,14 @@ const (
 	DefaultGlobalIPQPS  = 10000.0
 	DefaultGlobalAPIQPS = 1000.0
 
+	// MinQPS prevents int64 time.Duration overflow when computing 1s / qps.
+	MinQPS = 1e-6
+
 	// Per-strategy defaults matching java-tron QpsStrategy, IPQpsStrategy, and GlobalPreemptibleStrategy.
 	DefaultIPQPS                     = 2.0
 	DefaultPreemptiblePermits        = 1
 	DefaultPreemptibleAcquireTimeout = 2 * time.Second
+	DefaultMaxBlockingWait           = 5 * time.Second
 
 	// Per-IP cache bounds matching java-tron GlobalRateLimiter and IPQpsStrategy.
 	DefaultGlobalIPCacheMaxSize   = 10000
@@ -78,6 +83,12 @@ type Config struct {
 	// req.getRemoteAddr() so untrusted clients cannot spoof their IP.
 	TrustProxyHeaders bool
 
+	// TrustedProxies restricts which immediate peer IPs/CIDRs are allowed to supply
+	// X-Forwarded-For / X-Real-IP headers when TrustProxyHeaders is true, and which
+	// proxy hops are stripped from the right of X-Forwarded-For. Each entry may be
+	// a CIDR (e.g. "127.0.0.1/32", "10.0.0.0/8") or single IP (e.g. "127.0.0.1").
+	TrustedProxies []string
+
 	// HTTPRules overrides per-endpoint rate-limit strategies for HTTP and JSON-RPC
 	// endpoints. Component accepts either a java-tron servlet name (e.g.
 	// "GetAccountServlet", "GetAccountOnSolidityServlet", "JsonRpcServlet") or a
@@ -91,6 +102,7 @@ type Config struct {
 	// Optional clock and cache/timeout overrides for deterministic testing.
 	NowFunc                   func() time.Time
 	PreemptibleAcquireTimeout time.Duration
+	MaxBlockingWait           time.Duration
 	GlobalIPCacheMaxSize      int
 	GlobalIPCacheTTL          time.Duration
 	EndpointIPCacheMaxSize    int
@@ -107,6 +119,7 @@ func DefaultConfig() Config {
 		APINonBlocking:            false,
 		TrustProxyHeaders:         false,
 		PreemptibleAcquireTimeout: DefaultPreemptibleAcquireTimeout,
+		MaxBlockingWait:           DefaultMaxBlockingWait,
 		GlobalIPCacheMaxSize:      DefaultGlobalIPCacheMaxSize,
 		GlobalIPCacheTTL:          DefaultGlobalIPCacheTTL,
 		EndpointIPCacheMaxSize:    DefaultEndpointIPCacheMaxSize,
@@ -115,10 +128,10 @@ func DefaultConfig() Config {
 }
 
 // Validate checks configuration invariants and returns a normalized copy.
-func (c Config) normalized() (Config, error) {
+func (c Config) normalized() (Config, []netip.Prefix, error) {
 	out := c
 	if !out.Enabled {
-		return out, nil
+		return out, nil, nil
 	}
 	if out.GlobalQPS == 0 {
 		out.GlobalQPS = DefaultGlobalQPS
@@ -130,19 +143,26 @@ func (c Config) normalized() (Config, error) {
 		out.GlobalAPIQPS = DefaultGlobalAPIQPS
 	}
 	if err := validatePositiveFloat("global.qps", out.GlobalQPS); err != nil {
-		return Config{}, err
+		return Config{}, nil, err
 	}
 	if err := validatePositiveFloat("global.ip.qps", out.GlobalIPQPS); err != nil {
-		return Config{}, err
+		return Config{}, nil, err
 	}
 	if err := validatePositiveFloat("global.api.qps", out.GlobalAPIQPS); err != nil {
-		return Config{}, err
+		return Config{}, nil, err
+	}
+	proxies, err := parseTrustedProxies(out.TrustedProxies)
+	if err != nil {
+		return Config{}, nil, err
 	}
 	if out.NowFunc == nil {
 		out.NowFunc = time.Now
 	}
 	if out.PreemptibleAcquireTimeout <= 0 {
 		out.PreemptibleAcquireTimeout = DefaultPreemptibleAcquireTimeout
+	}
+	if out.MaxBlockingWait <= 0 {
+		out.MaxBlockingWait = DefaultMaxBlockingWait
 	}
 	if out.GlobalIPCacheMaxSize <= 0 {
 		out.GlobalIPCacheMaxSize = DefaultGlobalIPCacheMaxSize
@@ -156,12 +176,49 @@ func (c Config) normalized() (Config, error) {
 	if out.EndpointIPCacheTTL <= 0 {
 		out.EndpointIPCacheTTL = DefaultEndpointIPCacheTTL
 	}
+	return out, proxies, nil
+}
+
+func parseTrustedProxies(specs []string) ([]netip.Prefix, error) {
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	out := make([]netip.Prefix, 0, len(specs))
+	for _, raw := range specs {
+		for _, part := range strings.Split(raw, ",") {
+			s := strings.TrimSpace(part)
+			if s == "" {
+				continue
+			}
+			if strings.Contains(s, "/") {
+				p, err := netip.ParsePrefix(s)
+				if err != nil {
+					return nil, fmt.Errorf("ratelimit: invalid trusted proxy CIDR %q: %w", s, err)
+				}
+				if p.Addr().Is4In6() {
+					bits := p.Bits() - 96
+					if bits < 0 {
+						bits = 0
+					}
+					p = netip.PrefixFrom(p.Addr().Unmap(), bits)
+				}
+				out = append(out, p.Masked())
+			} else {
+				addr, err := netip.ParseAddr(strings.Trim(s, "[]"))
+				if err != nil {
+					return nil, fmt.Errorf("ratelimit: invalid trusted proxy IP %q: %w", s, err)
+				}
+				addr = addr.Unmap()
+				out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+			}
+		}
+	}
 	return out, nil
 }
 
 func validatePositiveFloat(name string, v float64) error {
-	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
-		return fmt.Errorf("ratelimit: %s must be a positive finite number, got %v", name, v)
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < MinQPS {
+		return fmt.Errorf("ratelimit: %s must be a finite number >= %g, got %v", name, MinQPS, v)
 	}
 	return nil
 }
@@ -177,7 +234,7 @@ func validatePositiveFloat(name string, v float64) error {
 //	protocol.Wallet/GetAccount:QpsRateLimiterAdapter:qps=50
 //
 // If paramString is omitted (only "<component>:<strategy>"), the strategy's
-// default parameters are used.
+// default parameters are used. Malformed or unrecognized parameters fail fast.
 func ParseRuleSpec(spec string) (Rule, error) {
 	trimmed := strings.TrimSpace(spec)
 	if trimmed == "" {
@@ -202,6 +259,9 @@ func ParseRuleSpec(spec string) (Rule, error) {
 	if !IsAllowedAdapter(strategy) {
 		return Rule{}, fmt.Errorf("ratelimit: unknown strategy %q in rule %q (allowed: %s)",
 			strategy, spec, strings.Join(AllowedAdapterNames(), ", "))
+	}
+	if err := validateStrategyParams(strategy, params); err != nil {
+		return Rule{}, fmt.Errorf("ratelimit: invalid params in rule %q: %w", spec, err)
 	}
 	return Rule{
 		Component:   comp,
@@ -230,44 +290,94 @@ func AllowedAdapterNames() []string {
 	}
 }
 
-// strategyParamPattern mirrors java-tron Strategy.parseStrategyParams: `\b([^\s]+)=([^\s]+)\b`
-// constrained so key does not swallow '='.
-var strategyParamPattern = regexp.MustCompile(`\b([^\s=]+)=([^\s=]+)\b`)
-
-func parseQPSParam(paramString string, defaultQPS float64) float64 {
-	if strings.TrimSpace(paramString) == "" {
-		return defaultQPS
+func parseStrategyParamTokens(paramString string) (map[string]string, error) {
+	trimmed := strings.TrimSpace(paramString)
+	if trimmed == "" {
+		return nil, nil
 	}
-	val := defaultQPS
-	matches := strategyParamPattern.FindAllStringSubmatch(paramString, -1)
-	for _, m := range matches {
-		if m[1] != "qps" {
-			continue
-		}
-		parsed, err := strconv.ParseFloat(m[2], 64)
-		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed <= 0 {
-			return defaultQPS
-		}
-		val = parsed
+	tokens := strings.FieldsFunc(trimmed, func(r rune) bool {
+		return unicode.IsSpace(r) || r == ','
+	})
+	if len(tokens) == 0 {
+		return nil, nil
 	}
-	return val
+	out := make(map[string]string, len(tokens))
+	for _, tok := range tokens {
+		k, v, ok := strings.Cut(tok, "=")
+		if !ok || k == "" || v == "" || strings.Contains(v, "=") {
+			return nil, fmt.Errorf("malformed parameter %q (expected key=value)", tok)
+		}
+		if _, dup := out[k]; dup {
+			return nil, fmt.Errorf("duplicate parameter %q", k)
+		}
+		out[k] = v
+	}
+	return out, nil
 }
 
-func parsePermitParam(paramString string, defaultPermit int) int {
-	if strings.TrimSpace(paramString) == "" {
-		return defaultPermit
+func validateStrategyParams(strategy, paramString string) error {
+	switch strategy {
+	case AdapterGlobalPreemptible:
+		_, err := parsePermitParamStrict(paramString, DefaultPreemptiblePermits)
+		return err
+	case AdapterQps, AdapterDefaultBaseQps, AdapterIPQPS:
+		_, err := parseQPSParamStrict(paramString, DefaultGlobalAPIQPS)
+		return err
+	default:
+		return fmt.Errorf("unknown adapter %q", strategy)
 	}
-	val := defaultPermit
-	matches := strategyParamPattern.FindAllStringSubmatch(paramString, -1)
-	for _, m := range matches {
-		if m[1] != "permit" {
-			continue
+}
+
+func parseQPSParamStrict(paramString string, defaultQPS float64) (float64, error) {
+	params, err := parseStrategyParamTokens(paramString)
+	if err != nil {
+		return 0, err
+	}
+	if len(params) == 0 {
+		return defaultQPS, nil
+	}
+	var qps float64
+	hasQPS := false
+	for k, v := range params {
+		if k != "qps" {
+			return 0, fmt.Errorf("unsupported parameter %q for QPS strategy (only 'qps' is allowed)", k)
 		}
-		parsed, err := strconv.Atoi(m[2])
+		parsed, err := strconv.ParseFloat(v, 64)
+		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < MinQPS {
+			return 0, fmt.Errorf("qps must be a finite number >= %g, got %q", MinQPS, v)
+		}
+		qps = parsed
+		hasQPS = true
+	}
+	if !hasQPS {
+		return defaultQPS, nil
+	}
+	return qps, nil
+}
+
+func parsePermitParamStrict(paramString string, defaultPermit int) (int, error) {
+	params, err := parseStrategyParamTokens(paramString)
+	if err != nil {
+		return 0, err
+	}
+	if len(params) == 0 {
+		return defaultPermit, nil
+	}
+	var permit int
+	hasPermit := false
+	for k, v := range params {
+		if k != "permit" {
+			return 0, fmt.Errorf("unsupported parameter %q for %s (only 'permit' is allowed)", k, AdapterGlobalPreemptible)
+		}
+		parsed, err := strconv.Atoi(v)
 		if err != nil || parsed <= 0 {
-			return defaultPermit
+			return 0, fmt.Errorf("permit must be a positive integer, got %q", v)
 		}
-		val = parsed
+		permit = parsed
+		hasPermit = true
 	}
-	return val
+	if !hasPermit {
+		return defaultPermit, nil
+	}
+	return permit, nil
 }

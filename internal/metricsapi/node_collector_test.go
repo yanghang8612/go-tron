@@ -20,6 +20,21 @@ func TestNodeCollectorPublishesSnapshot(t *testing.T) {
 		Syncing:             func() bool { return true },
 		SyncRemainingBlocks: func() (int64, bool) { return 55, true },
 		P2PTraffic:          func() (int64, int64, int64, int64, int64, int64, int64, int64) { return 10, 20, 1, 2, 30, 40, 3, 4 },
+		APIRateLimitStats: func() APIRateLimitSnapshot {
+			return APIRateLimitSnapshot{
+				AllowedTotal:      150,
+				RejectedEndpoint:  3,
+				RejectedGlobalIP:  2,
+				RejectedGlobal:    1,
+				HTTPAllowed:       70,
+				HTTPRejected:      4,
+				JSONRPCAllowed:    50,
+				JSONRPCRejected:   1,
+				GRPCAllowed:       30,
+				GRPCRejected:      1,
+				GlobalIPCacheSize: 17,
+			}
+		},
 	}, registry, time.Hour)
 
 	if err := collector.Start(); err != nil {
@@ -46,8 +61,19 @@ func TestNodeCollectorPublishesSnapshot(t *testing.T) {
 		"p2p/traffic/tcp/out/packets": 2,
 		"p2p/traffic/udp/in/bytes":   30,
 		"p2p/traffic/udp/out/bytes":  40,
-		"p2p/traffic/udp/in/packets": 3,
-		"p2p/traffic/udp/out/packets": 4,
+		"p2p/traffic/udp/in/packets":         3,
+		"p2p/traffic/udp/out/packets":        4,
+		"api/ratelimit/allowed":              150,
+		"api/ratelimit/rejected/endpoint":    3,
+		"api/ratelimit/rejected/ip":          2,
+		"api/ratelimit/rejected/global":      1,
+		"api/ratelimit/http/allowed":         70,
+		"api/ratelimit/http/rejected":        4,
+		"api/ratelimit/jsonrpc/allowed":      50,
+		"api/ratelimit/jsonrpc/rejected":     1,
+		"api/ratelimit/grpc/allowed":         30,
+		"api/ratelimit/grpc/rejected":        1,
+		"api/ratelimit/global_ip_cache_size": 17,
 	}
 	for name, want := range wants {
 		gauge, ok := registry.Get(name).(*metrics.Gauge)

@@ -49,17 +49,22 @@ func (l *smoothRateLimiter) resyncLocked(now time.Time) {
 	}
 }
 
-func (l *smoothRateLimiter) reserveOneLocked(now time.Time) time.Time {
+func (l *smoothRateLimiter) reserveOneLocked(now time.Time) (momentAvailable time.Time, waitAdded time.Duration) {
 	l.resyncLocked(now)
-	momentAvailable := l.nextFreeTicket
+	momentAvailable = l.nextFreeTicket
 	storedToSpend := math.Min(1.0, l.storedPermits)
 	freshPermits := 1.0 - storedToSpend
 	l.storedPermits -= storedToSpend
 	if freshPermits > 0 {
-		waitNs := time.Duration(math.Ceil(freshPermits * l.stableIntervalNs))
-		l.nextFreeTicket = l.nextFreeTicket.Add(waitNs)
+		rawNs := math.Ceil(freshPermits * l.stableIntervalNs)
+		if math.IsNaN(rawNs) || math.IsInf(rawNs, 0) || rawNs >= float64(math.MaxInt64) {
+			waitAdded = time.Duration(math.MaxInt64 / 2)
+		} else if rawNs > 0 {
+			waitAdded = time.Duration(rawNs)
+		}
+		l.nextFreeTicket = l.nextFreeTicket.Add(waitAdded)
 	}
-	return momentAvailable
+	return momentAvailable, waitAdded
 }
 
 // TryAcquire consumes a permit immediately if one is available without waiting.
@@ -75,9 +80,11 @@ func (l *smoothRateLimiter) TryAcquire() bool {
 	return true
 }
 
-// Acquire blocks until a permit is available or ctx is cancelled.
-// Returns false if ctx is cancelled or its deadline expires before the permit matures.
-func (l *smoothRateLimiter) Acquire(ctx context.Context) bool {
+// Acquire blocks until a permit is available or ctx is cancelled, bounded by
+// maxWait (> 0). Rejects immediately without advancing nextFreeTicket whenever
+// the required wait would exceed maxWait or ctx.Deadline(), and refunds unused
+// future reservation time if ctx is cancelled mid-wait.
+func (l *smoothRateLimiter) Acquire(ctx context.Context, maxWait time.Duration) bool {
 	if ctx != nil && ctx.Err() != nil {
 		return false
 	}
@@ -85,15 +92,30 @@ func (l *smoothRateLimiter) Acquire(ctx context.Context) bool {
 	l.mu.Lock()
 	now := l.nowFn()
 	l.resyncLocked(now)
+
+	var (
+		effectiveDeadline time.Time
+		hasDeadline       bool
+	)
+	if maxWait > 0 {
+		effectiveDeadline = now.Add(maxWait)
+		hasDeadline = true
+	}
 	if ctx != nil {
-		if deadline, ok := ctx.Deadline(); ok && l.nextFreeTicket.After(deadline) {
-			// Avoid burning a future reservation when the caller's deadline cannot
-			// possibly wait long enough to use it.
-			l.mu.Unlock()
-			return false
+		if deadline, ok := ctx.Deadline(); ok {
+			if !hasDeadline || deadline.Before(effectiveDeadline) {
+				effectiveDeadline = deadline
+				hasDeadline = true
+			}
 		}
 	}
-	momentAvailable := l.reserveOneLocked(now)
+	if hasDeadline && l.nextFreeTicket.After(effectiveDeadline) {
+		// Reject before reserving so bursts or aborted clients cannot push
+		// nextFreeTicket arbitrarily far into the future.
+		l.mu.Unlock()
+		return false
+	}
+	momentAvailable, waitAdded := l.reserveOneLocked(now)
 	l.mu.Unlock()
 
 	wait := momentAvailable.Sub(now)
@@ -112,6 +134,20 @@ func (l *smoothRateLimiter) Acquire(ctx context.Context) bool {
 	case <-timer.C:
 		return true
 	case <-ctx.Done():
+		// Refund unused future reservation time so cancelled callers do not
+		// starve subsequent legitimate requests.
+		if waitAdded > 0 {
+			l.mu.Lock()
+			refundNow := l.nowFn()
+			if l.nextFreeTicket.After(refundNow) {
+				rewound := l.nextFreeTicket.Add(-waitAdded)
+				if rewound.Before(refundNow) {
+					rewound = refundNow
+				}
+				l.nextFreeTicket = rewound
+			}
+			l.mu.Unlock()
+		}
 		return false
 	}
 }

@@ -55,7 +55,20 @@ func TestParseRuleSpec(t *testing.T) {
 		t.Fatalf("unexpected rule2: %+v", r2)
 	}
 
-	for _, bad := range []string{"", "onlyone", ":QpsRateLimiterAdapter:qps=1", "comp:UnknownAdapter:qps=1"} {
+	for _, bad := range []string{
+		"",
+		"onlyone",
+		":QpsRateLimiterAdapter:qps=1",
+		"comp:UnknownAdapter:qps=1",
+		"comp:QpsRateLimiterAdapter:qsp=5",
+		"comp:QpsRateLimiterAdapter:qps=-1",
+		"comp:QpsRateLimiterAdapter:qps=1e-12",
+		"comp:QpsRateLimiterAdapter:permit=2",
+		"comp:GlobalPreemptibleAdapter:qps=5",
+		"comp:GlobalPreemptibleAdapter:permit=0",
+		"comp:IPQPSRateLimiterAdapter:qps=abc",
+		"comp:QpsRateLimiterAdapter:qps=1,qps=2",
+	} {
 		if _, err := ParseRuleSpec(bad); err == nil {
 			t.Fatalf("expected error for invalid rule %q", bad)
 		}
@@ -78,6 +91,8 @@ func TestHTTPComponentName(t *testing.T) {
 		"/walletpbft/getaccount":               "GetAccountOnPBFTServlet",
 		"/walletsolidity/getnowblock":          "GetNowBlockOnSolidityServlet",
 		"/walletpbft/triggerconstantcontract":  "TriggerConstantContractOnPBFTServlet",
+		"/wallet/metrics":                      "MetricsServlet",
+		"//wallet//getaccount/":                "GetAccountServlet",
 		"/jsonrpc":                             "JsonRpcServlet",
 		"/":                                    "JsonRpcServlet",
 		"GetAccountServlet":                    "GetAccountServlet",
@@ -307,6 +322,7 @@ func TestManager_SharedGlobalQuotaAcrossProtocols(t *testing.T) {
 }
 
 func TestManager_TrustProxyHeaders(t *testing.T) {
+	// Simulate client spoofing leftmost "1.2.3.4" while Nginx appends real IP "5.6.7.8".
 	req := httptest.NewRequest(http.MethodGet, "/wallet/getnowblock", nil)
 	req.RemoteAddr = "192.168.1.10:5555"
 	req.Header.Set("X-Forwarded-For", "1.2.3.4, 5.6.7.8")
@@ -317,11 +333,156 @@ func TestManager_TrustProxyHeaders(t *testing.T) {
 		t.Fatalf("untrusted proxy should use RemoteAddr, got %q", ip)
 	}
 
+	// Without TrustedProxies, right-to-left selects the proxy-appended rightmost IP.
 	cfgTrusted := DefaultConfig()
 	cfgTrusted.TrustProxyHeaders = true
 	mgrTrusted, _ := NewManager(cfgTrusted)
-	if ip := mgrTrusted.ClientIP(req); ip != "1.2.3.4" {
-		t.Fatalf("trusted proxy should use leftmost X-Forwarded-For, got %q", ip)
+	if ip := mgrTrusted.ClientIP(req); ip != "5.6.7.8" {
+		t.Fatalf("trusted proxy should use rightmost X-Forwarded-For, got %q", ip)
+	}
+
+	// With TrustedProxies CIDR: spoofed header from untrusted direct peer is ignored.
+	cfgCIDR := DefaultConfig()
+	cfgCIDR.TrustProxyHeaders = true
+	cfgCIDR.TrustedProxies = []string{"10.0.0.0/8", "127.0.0.1"}
+	mgrCIDR, err := NewManager(cfgCIDR)
+	if err != nil {
+		t.Fatalf("NewManager CIDR: %v", err)
+	}
+	if ip := mgrCIDR.ClientIP(req); ip != "192.168.1.10" {
+		t.Fatalf("untrusted peer 192.168.1.10 must ignore XFF, got %q", ip)
+	}
+	// From a trusted proxy hop chaining through another trusted hop: strips trusted hops right-to-left.
+	reqProxy := httptest.NewRequest(http.MethodGet, "/wallet/getnowblock", nil)
+	reqProxy.RemoteAddr = "127.0.0.1:5555"
+	reqProxy.Header.Set("X-Forwarded-For", "9.9.9.9, 203.0.113.42, 10.1.2.3")
+	if ip := mgrCIDR.ClientIP(reqProxy); ip != "203.0.113.42" {
+		t.Fatalf("trusted proxy chain should yield 203.0.113.42, got %q", ip)
+	}
+	// Malformed XFF (":1" / "[]") must NEVER yield "" or skip Tier-2; must fall back to RemoteAddr.
+	reqBad := httptest.NewRequest(http.MethodGet, "/wallet/getnowblock", nil)
+	reqBad.RemoteAddr = "127.0.0.1:5555"
+	reqBad.Header.Set("X-Forwarded-For", ":1, []")
+	if ip := mgrCIDR.ClientIP(reqBad); ip != "127.0.0.1" {
+		t.Fatalf("malformed XFF must fall back to RemoteAddr 127.0.0.1, got %q", ip)
+	}
+	// IPv4-mapped IPv6 canonicalizes to IPv4; non-loopback IPv6 buckets by /64.
+	reqV6A := httptest.NewRequest(http.MethodGet, "/wallet/getnowblock", nil)
+	reqV6A.RemoteAddr = "[2001:db8:1:2::1]:1234"
+	reqV6B := httptest.NewRequest(http.MethodGet, "/wallet/getnowblock", nil)
+	reqV6B.RemoteAddr = "[2001:db8:1:2::ffff]:5678"
+	if a, b := mgrUntrusted.ClientIP(reqV6A), mgrUntrusted.ClientIP(reqV6B); a != "2001:db8:1:2::/64" || a != b {
+		t.Fatalf("IPv6 /64 bucketing mismatch: a=%q b=%q", a, b)
+	}
+	reqMapped := httptest.NewRequest(http.MethodGet, "/wallet/getnowblock", nil)
+	reqMapped.RemoteAddr = "[::ffff:198.51.100.7]:4321"
+	if got := mgrUntrusted.ClientIP(reqMapped); got != "198.51.100.7" {
+		t.Fatalf("IPv4-mapped IPv6 should unmap to 198.51.100.7, got %q", got)
+	}
+}
+
+func TestManager_UnknownPathsBoundedAndIsolatedFromJSONRPC(t *testing.T) {
+	clk := newFakeClock()
+	cfg := DefaultConfig()
+	cfg.GlobalQPS = 10000
+	cfg.GlobalIPQPS = 10000
+	cfg.GlobalAPIQPS = 100
+	cfg.APINonBlocking = true
+	cfg.NowFunc = clk.Now
+	cfg.HTTPRules = []Rule{
+		{Component: JSONRPCComponentName, Strategy: AdapterQps, ParamString: "qps=1"},
+	}
+	mgr, err := NewManager(cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	before := mgr.HTTPLimiterCount()
+	// Flood 500 distinct 404 paths plus "/" and "/jsonrpc" on TRON HTTP (:8090).
+	for i := 0; i < 500; i++ {
+		_, _, _ = mgr.AcquireHTTP(context.Background(), "/nonexistent/path/"+strings.Repeat("x", i%17)+string(rune('a'+i%26))+string(rune('A'+(i/26)%26)), "10.0.0.1")
+	}
+	_, _, _ = mgr.AcquireHTTP(context.Background(), "/", "10.0.0.2")
+	_, _, _ = mgr.AcquireHTTP(context.Background(), "/jsonrpc", "10.0.0.2")
+	if after := mgr.HTTPLimiterCount(); after != before {
+		t.Fatalf("unknown HTTP paths grew httpLimiters map: before=%d after=%d", before, after)
+	}
+
+	// Advance 5ms so GlobalQPS (10000, 0.1ms interval) is refilled while JsonRpcServlet
+	// (1 QPS, 1s interval) would still be exhausted if TRON HTTP "/" or "/jsonrpc" touched it.
+	clk.Advance(5 * time.Millisecond)
+	if _, tier, ok := mgr.AcquireJSONRPC(context.Background(), "10.0.0.3"); !ok || tier != RejectNone {
+		t.Fatalf("JSON-RPC quota was polluted by TRON HTTP 404s: ok=%v tier=%q", ok, tier)
+	}
+
+	// Unknown gRPC methods must not grow rpcLimiters unboundedly either.
+	rpcBefore := mgr.RPCLimiterCount()
+	for i := 0; i < 50; i++ {
+		_, _, _ = mgr.AcquireGRPC(context.Background(), "/evil.UnknownService/Method"+string(rune('a'+i%26)), "10.0.0.1")
+	}
+	if rpcAfter := mgr.RPCLimiterCount(); rpcAfter != rpcBefore {
+		t.Fatalf("unknown gRPC services grew rpcLimiters: before=%d after=%d", rpcBefore, rpcAfter)
+	}
+}
+
+func TestSmoothRateLimiter_BoundedBlockingWaitAndCancelRefund(t *testing.T) {
+	clk := newFakeClock()
+	// 1 QPS -> 1s interval. MaxBlockingWait = 2s.
+	lim := newSmoothRateLimiter(1.0, clk.Now)
+	// First acquires immediately (nextFreeTicket = +1s).
+	if !lim.Acquire(context.Background(), 2*time.Second) {
+		t.Fatal("1st acquire should succeed")
+	}
+	// Cancel a waiter mid-wait: reservation must be refunded so subsequent caller is not starved.
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan bool, 1)
+	go func() {
+		done <- lim.Acquire(ctx, 2*time.Second)
+	}()
+	time.Sleep(15 * time.Millisecond)
+	cancel()
+	if <-done {
+		t.Fatal("cancelled acquire should return false")
+	}
+	// After 1s advance, next caller must succeed immediately (refund restored nextFreeTicket to +1s).
+	clk.Advance(1 * time.Second)
+	if !lim.TryAcquire() {
+		t.Fatal("cancelled reservation was not refunded")
+	}
+	// Overflow guard: tiny QPS rejected by validatePositiveFloat, and maxWait caps queue depth.
+	if err := validatePositiveFloat("qps", 1e-12); err == nil {
+		t.Fatal("expected sub-MinQPS to be rejected")
+	}
+	// With nextFreeTicket at +1s and maxWait=500ms, Acquire rejects immediately without advancing nextFreeTicket.
+	if lim.Acquire(context.Background(), 500*time.Millisecond) {
+		t.Fatal("acquire exceeding maxWait should reject immediately")
+	}
+	clk.Advance(1 * time.Second)
+	if !lim.TryAcquire() {
+		t.Fatal("rejected over-maxWait call must not advance nextFreeTicket")
+	}
+}
+
+func TestManager_EmptyRemoteIPStillEnforcesTier2(t *testing.T) {
+	clk := newFakeClock()
+	cfg := DefaultConfig()
+	cfg.GlobalQPS = 100
+	cfg.GlobalIPQPS = 1
+	cfg.GlobalAPIQPS = 100
+	cfg.APINonBlocking = true
+	cfg.NowFunc = clk.Now
+	mgr, err := NewManager(cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if _, _, ok := mgr.AcquireHTTP(context.Background(), "/wallet/getnowblock", ""); !ok {
+		t.Fatal("first empty-IP call should pass")
+	}
+	// Advance 20ms so endpoint (100 QPS, 10ms) and global (100 QPS, 10ms) refill while
+	// GlobalIPQPS (1 QPS, 1s) remains exhausted.
+	clk.Advance(20 * time.Millisecond)
+	if _, tier, ok := mgr.AcquireHTTP(context.Background(), "/wallet/getnowblock", ""); ok || tier != RejectGlobalIP {
+		t.Fatalf("second empty-IP call must hit RejectGlobalIP, got ok=%v tier=%q", ok, tier)
 	}
 }
 

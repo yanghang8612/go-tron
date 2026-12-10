@@ -12,11 +12,23 @@ import (
 	"github.com/tronprotocol/go-tron/internal/ratelimit"
 )
 
+const (
+	// DefaultMaxRequestSize bounds HTTP request bodies on TRON HTTP (:8090),
+	// matching JSON-RPC's 4 MiB default and preventing unbounded io.ReadAll OOM.
+	DefaultMaxRequestSize = 4 * 1024 * 1024
+
+	defaultHTTPReadHeaderTimeout = 10 * time.Second
+	defaultHTTPReadTimeout       = 30 * time.Second
+	defaultHTTPWriteTimeout      = 60 * time.Second
+	defaultHTTPIdleTimeout       = 120 * time.Second
+)
+
 var log = gtronlog.NewModule("api/http")
 
 // ServerOptions configures optional HTTP API server behavior.
 type ServerOptions struct {
-	RateLimiter *ratelimit.Manager
+	RateLimiter    *ratelimit.Manager
+	MaxRequestSize int // <= 0 uses DefaultMaxRequestSize
 }
 
 type Server struct {
@@ -34,15 +46,29 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 	mux := http.NewServeMux()
 	api.RegisterRoutes(mux)
 
-	var handler http.Handler = mux
+	maxReqBytes := int64(opts.MaxRequestSize)
+	if maxReqBytes <= 0 {
+		maxReqBytes = DefaultMaxRequestSize
+	}
+
+	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxReqBytes)
+		}
+		mux.ServeHTTP(w, r)
+	})
 	if opts.RateLimiter.Enabled() {
 		handler = opts.RateLimiter.HTTPMiddleware(handler)
 	}
 
 	return &Server{
 		httpServer: &http.Server{
-			Addr:    fmt.Sprintf(":%d", port),
-			Handler: handler,
+			Addr:              fmt.Sprintf(":%d", port),
+			Handler:           handler,
+			ReadHeaderTimeout: defaultHTTPReadHeaderTimeout,
+			ReadTimeout:       defaultHTTPReadTimeout,
+			WriteTimeout:      defaultHTTPWriteTimeout,
+			IdleTimeout:       defaultHTTPIdleTimeout,
 		},
 		api: api,
 	}

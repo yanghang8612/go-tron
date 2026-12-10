@@ -8,6 +8,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/tronprotocol/go-tron/common"
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
@@ -110,10 +111,24 @@ func (s *Server) Start() error {
 	return nil
 }
 
-// Stop gracefully shuts down the gRPC server.
+// Stop gracefully shuts down the gRPC server, falling back to an immediate stop
+// after 5 seconds so hung client streams cannot block node shutdown indefinitely.
 func (s *Server) Stop() error {
 	if s.grpc != nil {
-		s.grpc.GracefulStop()
+		done := make(chan struct{})
+		go func() {
+			s.grpc.GracefulStop()
+			close(done)
+		}()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			log.Warn("gRPC graceful stop timed out; forcing immediate stop")
+			s.grpc.Stop()
+			<-done
+		}
 	}
 	return nil
 }
@@ -522,12 +537,26 @@ func (s *Server) GetContract(_ context.Context, in *apipb.BytesMessage) (*contra
 	return sc, nil
 }
 
-// GetContractInfo returns the smart contract along with its runtime bytecode.
+// GetContractInfo returns the smart contract along with its deployed runtime
+// bytecode and dynamic-energy ContractState.
 func (s *Server) GetContractInfo(_ context.Context, in *apipb.BytesMessage) (*contractpb.SmartContractDataWrapper, error) {
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "address required")
 	}
 	addr := common.BytesToAddress(in.Value)
+	if ci, ok := s.backend.(tronapi.ContractInfoBackend); ok {
+		wrapper, err := ci.GetContractInfo(addr)
+		if err != nil {
+			if contractLookupNotFound(err) {
+				return nil, status.Error(codes.NotFound, "contract not found")
+			}
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		if wrapper == nil {
+			return nil, status.Error(codes.NotFound, "contract not found")
+		}
+		return wrapper, nil
+	}
 	sc, err := s.backend.GetContract(addr)
 	if err != nil {
 		if contractLookupNotFound(err) {

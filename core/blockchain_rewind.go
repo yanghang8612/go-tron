@@ -255,6 +255,9 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 		return fmt.Errorf("restart sync: pending async commit failed: %w", *errPtr)
 	}
 
+	bc.beginHeadStateTransition()
+	defer bc.endHeadStateTransition()
+
 	current := bc.CurrentBlock()
 	if current == nil {
 		return errors.New("restart sync: current block is nil")
