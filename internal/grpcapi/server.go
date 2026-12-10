@@ -100,6 +100,7 @@ func (s *Server) Start() error {
 	s.grpc = grpc.NewServer(grpcOpts...)
 	apipb.RegisterWalletServer(s.grpc, s)
 	apipb.RegisterWalletSolidityServer(s.grpc, NewSolidityServer(s.backend))
+	apipb.RegisterDatabaseServer(s.grpc, NewDatabaseServer(s.backend))
 	go func() {
 		if err := s.grpc.Serve(ln); err != nil {
 			log.Warn("gRPC server stopped", "err", err)
@@ -1476,12 +1477,7 @@ func (s *Server) GetTransactionSignWeight(_ context.Context, in *corepb.Transact
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "transaction required")
 	}
-	return &apipb.TransactionSignWeight{
-		Transaction: txToExtention(in),
-		Result: &apipb.TransactionSignWeight_Result{
-			Code: apipb.TransactionSignWeight_Result_ENOUGH_PERMISSION,
-		},
-	}, nil
+	return tronapi.EvaluateTransactionSignWeight(s.backend, in), nil
 }
 
 // ── PR-E: Monitor/Node — paginated + price history ────────────────────────────
