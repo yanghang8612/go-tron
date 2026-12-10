@@ -47,15 +47,18 @@ func (api *API) RegisterRoutes(root *http.ServeMux) {
 	mux.HandleFunc("/wallet/getblockbynum", api.getBlockByNum)
 	mux.HandleFunc("/wallet/getaccount", api.getAccount)
 	mux.HandleFunc("/wallet/broadcasttransaction", api.broadcastTransaction)
+	mux.HandleFunc("/wallet/broadcasthex", api.broadcastHex)
 	mux.HandleFunc("/wallet/getnodeinfo", api.getNodeInfo)
 	mux.HandleFunc("/wallet/gettransactioncountinpool", api.getTxPoolCount)
 	mux.HandleFunc("/wallet/getpendingsize", api.getPendingSize)
 	mux.HandleFunc("/wallet/gettransactioncountbyblocknum", api.getTransactionCountByBlockNum)
 	mux.HandleFunc("/wallet/getcontract", api.getContract)
+	mux.HandleFunc("/wallet/getcontractinfo", api.getContractInfo)
 	mux.HandleFunc("/wallet/triggerconstantcontract", api.triggerConstantContract)
 
 	// Transaction building
 	mux.HandleFunc("/wallet/createtransaction", api.createTransaction)
+	mux.HandleFunc("/wallet/createCommonTransaction", api.createCommonTransaction)
 	mux.HandleFunc("/wallet/deploycontract", api.deployContract)
 	mux.HandleFunc("/wallet/triggersmartcontract", api.triggerSmartContract)
 	mux.HandleFunc("/wallet/estimateenergy", api.estimateEnergy)
@@ -64,14 +67,20 @@ func (api *API) RegisterRoutes(root *http.ServeMux) {
 	mux.HandleFunc("/wallet/gettransactionbyid", api.getTransactionByID)
 	mux.HandleFunc("/wallet/gettransactioninfobyid", api.getTransactionInfoByID)
 	mux.HandleFunc("/wallet/gettransactioninfobyblocknum", api.getTransactionInfoByBlockNum)
+	mux.HandleFunc("/wallet/getsignweight", api.getSignWeight)
+	mux.HandleFunc("/wallet/getapprovedlist", api.getApprovedList)
+	mux.HandleFunc("/wallet/totaltransaction", api.totalTransaction)
 
 	// Block queries
+	mux.HandleFunc("/wallet/getblock", api.getBlock)
 	mux.HandleFunc("/wallet/getblockbyid", api.getBlockByID)
 	mux.HandleFunc("/wallet/getblockbylimitnext", api.getBlockByLimitNext)
+	mux.HandleFunc("/wallet/getblockbylatestnum", api.getBlockByLatestNum)
 
 	// Resource & chain queries
 	mux.HandleFunc("/wallet/getaccountresource", api.getAccountResource)
 	mux.HandleFunc("/wallet/getaccountbalance", api.getAccountBalance)
+	mux.HandleFunc("/wallet/getblockbalance", api.getBlockBalanceTrace)
 	mux.HandleFunc("/wallet/getblockbalancetrace", api.getBlockBalanceTrace)
 	mux.HandleFunc("/wallet/getchainparameters", api.getChainParameters)
 	mux.HandleFunc("/wallet/listwitnesses", api.listWitnesses)
@@ -80,6 +89,7 @@ func (api *API) RegisterRoutes(root *http.ServeMux) {
 	mux.HandleFunc("/wallet/getburntrx", api.getBurnTrx)
 	mux.HandleFunc("/wallet/getbandwidthprices", api.getBandwidthPrices)
 	mux.HandleFunc("/wallet/getenergyprices", api.getEnergyPrices)
+	mux.HandleFunc("/wallet/getmemofee", api.getMemoFee)
 
 	// Proposal APIs
 	mux.HandleFunc("/wallet/proposalcreate", api.proposalCreate)
@@ -92,6 +102,7 @@ func (api *API) RegisterRoutes(root *http.ServeMux) {
 	mux.HandleFunc("/wallet/getdelegatedresourcev2", api.getDelegatedResourceV2)
 	mux.HandleFunc("/wallet/getdelegatedresourceaccountindex", api.getDelegatedResourceAccountIndex)
 	mux.HandleFunc("/wallet/getdelegatedresourceaccountindexv2", api.getDelegatedResourceAccountIndexV2)
+	mux.HandleFunc("/wallet/getcandelegatedmaxsize", api.getCanDelegatedMaxSize)
 	mux.HandleFunc("/wallet/candelegateresource", api.canDelegateResource)
 
 	// Phase 10: unfreeze/reward queries
@@ -116,6 +127,7 @@ func (api *API) RegisterRoutes(root *http.ServeMux) {
 
 	// Phase 13: Market order queries
 	mux.HandleFunc("/wallet/getmarketorderbyid", api.getMarketOrderByID)
+	mux.HandleFunc("/wallet/getmarketorderbyaccount", api.getMarketOrdersFromAccount)
 	mux.HandleFunc("/wallet/getmarketordersfromaccount", api.getMarketOrdersFromAccount)
 	mux.HandleFunc("/wallet/getmarketpricebypair", api.getMarketPriceByPair)
 	mux.HandleFunc("/wallet/getmarketorderlistbypair", api.getMarketOrderListByPair)
@@ -150,6 +162,7 @@ func (api *API) RegisterRoutes(root *http.ServeMux) {
 	// M5.1 PR-3: TRC10 asset extras
 	mux.HandleFunc("/wallet/createassetissue", api.createAssetIssue)
 	mux.HandleFunc("/wallet/updateasset", api.updateAsset)
+	mux.HandleFunc("/wallet/unfreezeasset", api.unfreezeAsset)
 	mux.HandleFunc("/wallet/getassetissuelistbyname", api.getAssetIssueListByName)
 
 	// M5.1 PR-4: Smart contract extras
@@ -2399,18 +2412,31 @@ func (api *API) getMarketOrdersFromAccount(w http.ResponseWriter, r *http.Reques
 
 func (api *API) handleGetMarketOrdersFromAccount(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
 	var body struct {
+		Value   string `json:"value"`
 		Address string `json:"address"`
 		Visible bool   `json:"visible"`
 	}
-	json.NewDecoder(r.Body).Decode(&body)
-	if body.Address == "" {
-		body.Address = r.URL.Query().Get("address")
+	if r.Body != nil {
+		json.NewDecoder(r.Body).Decode(&body)
 	}
-	if body.Address == "" {
+	addrStr := body.Value
+	if addrStr == "" {
+		addrStr = body.Address
+	}
+	if addrStr == "" {
+		addrStr = r.URL.Query().Get("value")
+	}
+	if addrStr == "" {
+		addrStr = r.URL.Query().Get("address")
+	}
+	if !body.Visible && strings.EqualFold(r.URL.Query().Get("visible"), "true") {
+		body.Visible = true
+	}
+	if addrStr == "" {
 		http.Error(w, "address required", http.StatusBadRequest)
 		return
 	}
-	addr, err := parseAddress(body.Address, body.Visible)
+	addr, err := parseAddress(addrStr, body.Visible)
 	if err != nil {
 		httpFieldErr(w, "address", err)
 		return

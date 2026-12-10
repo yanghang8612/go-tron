@@ -14,6 +14,7 @@ import (
 func TestTronAPIBoundHandlersUseArchiveBackends(t *testing.T) {
 	expectedArchive := map[string][]string{
 		"handleCanDelegateResource":                {"CanDelegateResource", "CanDelegateResourceAt"},
+		"handleGetCanDelegatedMaxSize":             {"CanDelegateResource", "CanDelegateResourceAt"},
 		"handleEstimateEnergy":                     {"EstimateEnergy", "EstimateEnergyAt"},
 		"handleGetAvailableUnfreezeCount":          {"GetAvailableUnfreezeCount", "GetAvailableUnfreezeCountAt"},
 		"handleGetAccount":                         {"GetAccount", "GetAccountAt"},
@@ -55,7 +56,9 @@ func TestTronAPIBoundHandlersUseArchiveBackends(t *testing.T) {
 		"handleTriggerConstantContract":            {"TriggerConstantContract", "TriggerConstantContractAt"},
 	}
 	expectedBoundGate := map[string][]string{
+		"handleGetBlockAtBound":               {"CurrentBlock", "GetBlockByHash", "GetBlockByNumber"},
 		"handleGetBlockByIDAtBound":           nil,
+		"handleGetBlockByLatestNumAtBound":    {"CurrentBlock", "GetBlocksByRange"},
 		"handleGetTransactionCountByBlockNum": {"GetBlockByNumber"},
 		"handleGetBlockByLimitNextAtBound":    nil,
 		"handleGetAccountBalance":             {"GetAccountBalanceTrace"},

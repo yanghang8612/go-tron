@@ -3114,6 +3114,16 @@ func (b *TronBackend) GetEnergyPrices() (string, error) {
 	return dynProps.EnergyPriceHistory(), nil
 }
 
+// GetMemoFeePrices returns the historical memo fee price schedule string
+// (encoded as "timestamp:price,...") for /wallet/getmemofee and gRPC GetMemoFee.
+func (b *TronBackend) GetMemoFeePrices() (string, error) {
+	dynProps, err := b.headDynamicPropertiesStrict()
+	if err != nil {
+		return "", err
+	}
+	return dynProps.MemoFeeHistory(), nil
+}
+
 func (b *TronBackend) GetEnergyPricesAt(blockNum uint64) (string, error) {
 	session, err := b.archiveStateAt(blockNum)
 	if err != nil {
