@@ -220,3 +220,83 @@ func TestServer_WebSocketDoesNotLockPreemptibleAndEnforcesLimits(t *testing.T) {
 		t.Fatal("expected oversized WS message to close connection")
 	}
 }
+
+func TestServer_WebSocketHeartbeatReapsDeadAndKeepsAlive(t *testing.T) {
+	srv := jsonrpc.NewServerWithOptions(&stubBackend{}, 0, jsonrpc.ServerOptions{
+		WSPingInterval: 30 * time.Millisecond,
+		WSPongWait:     110 * time.Millisecond,
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Stop()
+
+	wsURL := "ws://" + srv.ListenAddr() + "/ws"
+
+	// 1. Healthy client that reads continuously (default PingHandler sends Pong)
+	// must survive well beyond WSPongWait.
+	aliveConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("Dial aliveConn: %v", err)
+	}
+	defer aliveConn.Close()
+
+	aliveFrames := make(chan []byte, 4)
+	aliveErr := make(chan error, 1)
+	go func() {
+		for {
+			_, msg, rerr := aliveConn.ReadMessage()
+			if rerr != nil {
+				aliveErr <- rerr
+				return
+			}
+			aliveFrames <- msg
+		}
+	}()
+
+	// 2. Unresponsive half-open client that ignores Pings (never sends Pong)
+	// must be reaped shortly after WSPongWait.
+	deadConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("Dial deadConn: %v", err)
+	}
+	defer deadConn.Close()
+	deadConn.SetPingHandler(func(string) error { return nil })
+
+	deadClosed := make(chan error, 1)
+	go func() {
+		for {
+			if _, _, rerr := deadConn.ReadMessage(); rerr != nil {
+				deadClosed <- rerr
+				return
+			}
+		}
+	}()
+
+	select {
+	case <-deadClosed:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("expected unresponsive WS connection to be reaped by pongWait timeout")
+	}
+
+	// Wait >2x WSPongWait to confirm aliveConn survives multiple Ping/Pong rounds.
+	time.Sleep(240 * time.Millisecond)
+	select {
+	case rerr := <-aliveErr:
+		t.Fatalf("responsive WS connection unexpectedly closed: %v", rerr)
+	default:
+	}
+	if err := aliveConn.WriteMessage(websocket.TextMessage, []byte(`{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}`)); err != nil {
+		t.Fatalf("aliveConn subscribe write: %v", err)
+	}
+	select {
+	case raw := <-aliveFrames:
+		if !strings.Contains(string(raw), `"result"`) {
+			t.Fatalf("expected subscribe result on aliveConn, got %q", string(raw))
+		}
+	case rerr := <-aliveErr:
+		t.Fatalf("aliveConn read error after subscribe: %v", rerr)
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for subscribe response on aliveConn")
+	}
+}

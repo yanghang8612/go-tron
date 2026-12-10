@@ -567,16 +567,88 @@ func (api *API) getMemoFee(w http.ResponseWriter, r *http.Request) {
 
 // ── /wallet/getsignweight & /wallet/getapprovedlist ──────────────────────────
 
+func parsePQAuthSigsJSON(raw []json.RawMessage) ([]*corepb.PQAuthSig, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]*corepb.PQAuthSig, 0, len(raw))
+	for _, item := range raw {
+		var entry struct {
+			Scheme    json.RawMessage `json:"scheme"`
+			PublicKey string          `json:"public_key"`
+			Signature string          `json:"signature"`
+		}
+		if err := json.Unmarshal(item, &entry); err != nil {
+			return nil, errors.New("invalid pq_auth_sig entry")
+		}
+		var scheme corepb.PQScheme
+		trimmedScheme := bytes.TrimSpace(entry.Scheme)
+		if len(trimmedScheme) > 0 && !bytes.Equal(trimmedScheme, []byte("null")) {
+			if trimmedScheme[0] == '"' {
+				var s string
+				if err := json.Unmarshal(trimmedScheme, &s); err != nil {
+					return nil, errors.New("invalid pq_auth_sig scheme")
+				}
+				s = strings.TrimSpace(s)
+				if v, ok := corepb.PQScheme_value[s]; ok {
+					scheme = corepb.PQScheme(v)
+				} else if v, ok := corepb.PQScheme_value[strings.ToUpper(s)]; ok {
+					scheme = corepb.PQScheme(v)
+				} else if n, err := strconv.ParseInt(s, 10, 32); err == nil {
+					scheme = corepb.PQScheme(n)
+				} else {
+					return nil, fmt.Errorf("invalid pq_auth_sig scheme %q", s)
+				}
+			} else {
+				dec := json.NewDecoder(bytes.NewReader(trimmedScheme))
+				dec.UseNumber()
+				var num json.Number
+				if err := dec.Decode(&num); err != nil {
+					return nil, errors.New("invalid pq_auth_sig scheme")
+				}
+				n, err := num.Int64()
+				if err != nil || n < math.MinInt32 || n > math.MaxInt32 {
+					return nil, errors.New("invalid pq_auth_sig scheme")
+				}
+				scheme = corepb.PQScheme(n)
+			}
+		}
+		var pubKey []byte
+		if s := strings.TrimSpace(entry.PublicKey); s != "" {
+			var err error
+			pubKey, err = hex.DecodeString(strings.TrimPrefix(strings.TrimPrefix(s, "0x"), "0X"))
+			if err != nil {
+				return nil, errors.New("invalid pq_auth_sig public_key hex")
+			}
+		}
+		var sig []byte
+		if s := strings.TrimSpace(entry.Signature); s != "" {
+			var err error
+			sig, err = hex.DecodeString(strings.TrimPrefix(strings.TrimPrefix(s, "0x"), "0X"))
+			if err != nil {
+				return nil, errors.New("invalid pq_auth_sig signature hex")
+			}
+		}
+		out = append(out, &corepb.PQAuthSig{
+			Scheme:    scheme,
+			PublicKey: pubKey,
+			Signature: sig,
+		})
+	}
+	return out, nil
+}
+
 func decodeHTTPTransactionBody(r *http.Request) (*corepb.Transaction, []byte, bool, error) {
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
 		return nil, nil, false, err
 	}
 	var envelope struct {
-		RawDataHex string          `json:"raw_data_hex"`
-		RawData    json.RawMessage `json:"raw_data"`
-		Signature  []string        `json:"signature"`
-		Visible    bool            `json:"visible"`
+		RawDataHex string            `json:"raw_data_hex"`
+		RawData    json.RawMessage   `json:"raw_data"`
+		Signature  []string          `json:"signature"`
+		PqAuthSig  []json.RawMessage `json:"pq_auth_sig"`
+		Visible    bool              `json:"visible"`
 	}
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return nil, nil, false, errors.New("INVALID JSON body")
@@ -615,9 +687,14 @@ func decodeHTTPTransactionBody(r *http.Request) (*corepb.Transaction, []byte, bo
 		}
 		sigs = append(sigs, sigBytes)
 	}
+	pqSigs, err := parsePQAuthSigsJSON(envelope.PqAuthSig)
+	if err != nil {
+		return nil, nil, envelope.Visible, err
+	}
 	return &corepb.Transaction{
 		RawData:   rawData,
 		Signature: sigs,
+		PqAuthSig: pqSigs,
 	}, rawBytes, envelope.Visible, nil
 }
 

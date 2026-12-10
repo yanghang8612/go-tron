@@ -594,3 +594,55 @@ func TestManager_ConcurrentRace(t *testing.T) {
 		t.Fatal("expected some concurrent acquisitions to succeed")
 	}
 }
+
+func TestNormalizeIPBucketFastPathsAndMiddlewareParity(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"127.0.0.1", "127.0.0.1"},
+		{" 10.20.30.40 ", "10.20.30.40"},
+		{"10.20.30.40:54321", "10.20.30.40"},
+		{"::1", "::1"},
+		{"[::1]:8080", "::1"},
+		{"::ffff:10.20.30.40", "10.20.30.40"},
+		{"2001:db8:abcd:1234::99", "2001:db8:abcd:1234::/64"},
+		{"[2001:db8:abcd:1234::99]:443", "2001:db8:abcd:1234::/64"},
+		{"2001:db8:abcd:1234::/64", "2001:db8:abcd:1234::/64"},
+		{"not-an-ip", "not-an-ip"},
+	}
+	for _, tc := range cases {
+		if got := normalizeIPBucket(tc.in); got != tc.want {
+			t.Fatalf("normalizeIPBucket(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// Verify middleware path shares the exact same IP bucket as direct AcquireHTTP.
+	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	cfg := DefaultConfig()
+	cfg.GlobalIPQPS = 1
+	cfg.APINonBlocking = true
+	cfg.NowFunc = func() time.Time { return now }
+	mgr, err := NewManager(cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	h := mgr.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	req := httptest.NewRequest(http.MethodPost, "/wallet/getnowblock", nil)
+	req.RemoteAddr = "[2001:db8:1:2::1]:12345"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if strings.Contains(rec.Body.String(), RateLimitErrorMessage) {
+		t.Fatalf("first middleware request should pass, got %q", rec.Body.String())
+	}
+
+	// Second request on a different endpoint from a different host in the same
+	// /64 must share the Tier-2 IP bucket and hit RejectGlobalIP.
+	if _, tier, ok := mgr.AcquireHTTP(context.Background(), "/wallet/getaccount", "2001:db8:1:2::ffff"); ok || tier != RejectGlobalIP {
+		t.Fatalf("expected second request in same /64 to hit RejectGlobalIP, got ok=%v tier=%s", ok, tier)
+	}
+}

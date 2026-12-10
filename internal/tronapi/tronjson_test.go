@@ -1,6 +1,7 @@
 package tronapi
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"testing"
 
@@ -352,6 +353,79 @@ func TestMarshalAnyDepthLimitPreventsStackOverflow(t *testing.T) {
 	// Verify both halted recursion and emitted raw hex at depth bound.
 	if !json.Valid(gotStream) {
 		t.Fatalf("invalid JSON output: %s", gotStream)
+	}
+}
+
+func TestMarshalAnySiblingBudgetSharedAcrossMapAndStream(t *testing.T) {
+	// Build a block with maxAnyUnpacksPerMessage+4 sibling transactions so both
+	// streaming and map-based marshalMessage must stop unpacking Any after 4096.
+	totalTxs := maxAnyUnpacksPerMessage + 4
+	tcBytes, err := proto.Marshal(&contractpb.TransferContract{
+		OwnerAddress: []byte{0x41, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20},
+		ToAddress:    []byte{0x41, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1},
+		Amount:       100,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Contract: []*corepb.Transaction_Contract{{
+				Type: corepb.Transaction_Contract_TransferContract,
+				Parameter: &anypb.Any{
+					TypeUrl: "type.googleapis.com/protocol.TransferContract",
+					Value:   tcBytes,
+				},
+			}},
+		},
+	}
+	txs := make([]*corepb.Transaction, totalTxs)
+	for i := range txs {
+		txs[i] = tx
+	}
+	blk := &corepb.Block{
+		BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 1}},
+		Transactions: txs,
+	}
+
+	opts := tronJSON{}
+	gotStream, err := opts.marshalBlockBytes(blk)
+	if err != nil {
+		t.Fatalf("marshalBlockBytes: %v", err)
+	}
+	gotMap, err := json.Marshal(opts.block(blk))
+	if err != nil {
+		t.Fatalf("json.Marshal(opts.block): %v", err)
+	}
+	if string(gotStream) != string(gotMap) {
+		t.Fatalf("stream vs map mismatch on >maxAnyUnpacksPerMessage sibling Any fields (stream len=%d, map len=%d)", len(gotStream), len(gotMap))
+	}
+
+	var decoded struct {
+		Transactions []struct {
+			RawData struct {
+				Contract []struct {
+					Parameter struct {
+						Value any `json:"value"`
+					} `json:"parameter"`
+				} `json:"contract"`
+			} `json:"raw_data"`
+		} `json:"transactions"`
+	}
+	if err := json.Unmarshal(gotMap, &decoded); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(decoded.Transactions) != totalTxs {
+		t.Fatalf("got %d transactions, want %d", len(decoded.Transactions), totalTxs)
+	}
+	if _, ok := decoded.Transactions[0].RawData.Contract[0].Parameter.Value.(map[string]any); !ok {
+		t.Fatalf("tx[0] parameter.value should be unpacked object, got %T", decoded.Transactions[0].RawData.Contract[0].Parameter.Value)
+	}
+	if _, ok := decoded.Transactions[maxAnyUnpacksPerMessage-1].RawData.Contract[0].Parameter.Value.(map[string]any); !ok {
+		t.Fatalf("tx[%d] parameter.value should be unpacked object, got %T", maxAnyUnpacksPerMessage-1, decoded.Transactions[maxAnyUnpacksPerMessage-1].RawData.Contract[0].Parameter.Value)
+	}
+	if s, ok := decoded.Transactions[maxAnyUnpacksPerMessage].RawData.Contract[0].Parameter.Value.(string); !ok || s != hex.EncodeToString(tcBytes) {
+		t.Fatalf("tx[%d] parameter.value should fall back to raw hex after budget exhaustion, got %T (%v)", maxAnyUnpacksPerMessage, decoded.Transactions[maxAnyUnpacksPerMessage].RawData.Contract[0].Parameter.Value, s)
 	}
 }
 

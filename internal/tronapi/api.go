@@ -313,8 +313,9 @@ func (api *API) broadcastTransaction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var envelope struct {
-		RawDataHex string   `json:"raw_data_hex"`
-		Signature  []string `json:"signature"`
+		RawDataHex string            `json:"raw_data_hex"`
+		Signature  []string          `json:"signature"`
+		PqAuthSig  []json.RawMessage `json:"pq_auth_sig"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil || envelope.RawDataHex == "" {
 		http.Error(w, "invalid transaction: missing raw_data_hex", http.StatusBadRequest)
@@ -343,9 +344,16 @@ func (api *API) broadcastTransaction(w http.ResponseWriter, r *http.Request) {
 		sigs = append(sigs, sigBytes)
 	}
 
+	pqSigs, err := parsePQAuthSigsJSON(envelope.PqAuthSig)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
 	pbTx := &corepb.Transaction{
 		RawData:   &rawData,
 		Signature: sigs,
+		PqAuthSig: pqSigs,
 	}
 
 	// Compute txID from raw_data

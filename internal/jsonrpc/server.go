@@ -54,6 +54,8 @@ type ServerOptions struct {
 	MaxResponseSize int // <= 0 means unlimited
 	MaxRequestSize  int // <= 0 uses rpc package default
 	RateLimiter     *ratelimit.Manager
+	WSPingInterval  time.Duration // <= 0 uses defaultWSPingInterval (30s)
+	WSPongWait      time.Duration // <= 0 uses defaultWSPongWait (75s)
 }
 
 // NewServer creates a JSON-RPC server on the given port with default options.
@@ -70,7 +72,7 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 	if wsReadLimit <= 0 {
 		wsReadLimit = DefaultMaxRequestSize
 	}
-	sm := newSubscriptionManagerWithOptions(limits, opts.RateLimiter, wsReadLimit)
+	sm := newSubscriptionManagerWithOptions(limits, opts.RateLimiter, wsReadLimit, opts.WSPingInterval, opts.WSPongWait)
 	fm := NewFilterManagerWithLimits(backend, limits)
 	fm.subMgr = sm
 	fm.Start()

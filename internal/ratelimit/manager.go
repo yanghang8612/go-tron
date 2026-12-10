@@ -377,13 +377,17 @@ func (m *Manager) AcquireHTTP(ctx context.Context, pathOrComponent, remoteIP str
 	if !m.Enabled() {
 		return nil, RejectNone, true
 	}
+	return m.acquireHTTPBucket(ctx, pathOrComponent, normalizeIPBucket(remoteIP))
+}
+
+func (m *Manager) acquireHTTPBucket(ctx context.Context, pathOrComponent, ipBucket string) (func(), RejectTier, bool) {
 	comp := m.resolveHTTPRequestComponent(pathOrComponent)
-	release, tier, ok := m.acquireWithEndpoint(ctx, m.getHTTPLimiter(comp), normalizeIPBucket(remoteIP))
+	release, tier, ok := m.acquireWithEndpoint(ctx, m.getHTTPLimiter(comp), ipBucket)
 	if ok {
 		m.httpAllowed.Add(1)
 	} else {
 		m.httpRejected.Add(1)
-		m.logRejection("http", comp, remoteIP, tier)
+		m.logRejection("http", comp, ipBucket, tier)
 	}
 	return release, tier, ok
 }
@@ -394,12 +398,16 @@ func (m *Manager) AcquireJSONRPC(ctx context.Context, remoteIP string) (func(), 
 	if !m.Enabled() {
 		return nil, RejectNone, true
 	}
-	release, tier, ok := m.acquireWithEndpoint(ctx, m.getHTTPLimiter(JSONRPCComponentName), normalizeIPBucket(remoteIP))
+	return m.acquireJSONRPCBucket(ctx, normalizeIPBucket(remoteIP))
+}
+
+func (m *Manager) acquireJSONRPCBucket(ctx context.Context, ipBucket string) (func(), RejectTier, bool) {
+	release, tier, ok := m.acquireWithEndpoint(ctx, m.getHTTPLimiter(JSONRPCComponentName), ipBucket)
 	if ok {
 		m.jsonrpcAllowed.Add(1)
 	} else {
 		m.jsonrpcRejected.Add(1)
-		m.logRejection("jsonrpc", JSONRPCComponentName, remoteIP, tier)
+		m.logRejection("jsonrpc", JSONRPCComponentName, ipBucket, tier)
 	}
 	return release, tier, ok
 }
@@ -411,12 +419,13 @@ func (m *Manager) AcquireJSONRPCBatchItem(ctx context.Context, remoteIP string) 
 	if !m.Enabled() {
 		return RejectNone, true
 	}
-	tier, ok := m.acquireWithEndpointQPSOnly(ctx, m.getHTTPLimiter(JSONRPCComponentName), normalizeIPBucket(remoteIP))
+	ipBucket := normalizeIPBucket(remoteIP)
+	tier, ok := m.acquireWithEndpointQPSOnly(ctx, m.getHTTPLimiter(JSONRPCComponentName), ipBucket)
 	if ok {
 		m.jsonrpcAllowed.Add(1)
 	} else {
 		m.jsonrpcRejected.Add(1)
-		m.logRejection("jsonrpc_batch", JSONRPCComponentName, remoteIP, tier)
+		m.logRejection("jsonrpc_batch", JSONRPCComponentName, ipBucket, tier)
 	}
 	return tier, ok
 }
@@ -426,13 +435,17 @@ func (m *Manager) AcquireGRPC(ctx context.Context, fullMethod, remoteIP string) 
 	if !m.Enabled() {
 		return nil, RejectNone, true
 	}
+	return m.acquireGRPCBucket(ctx, fullMethod, normalizeIPBucket(remoteIP))
+}
+
+func (m *Manager) acquireGRPCBucket(ctx context.Context, fullMethod, ipBucket string) (func(), RejectTier, bool) {
 	comp := GRPCComponentName(fullMethod)
-	release, tier, ok := m.acquireWithEndpoint(ctx, m.getRPCLimiter(comp), normalizeIPBucket(remoteIP))
+	release, tier, ok := m.acquireWithEndpoint(ctx, m.getRPCLimiter(comp), ipBucket)
 	if ok {
 		m.grpcAllowed.Add(1)
 	} else {
 		m.grpcRejected.Add(1)
-		m.logRejection("grpc", comp, remoteIP, tier)
+		m.logRejection("grpc", comp, ipBucket, tier)
 	}
 	return release, tier, ok
 }
@@ -526,12 +539,14 @@ func parseAddrOnly(raw string) (netip.Addr, bool) {
 	if s == "" {
 		return netip.Addr{}, false
 	}
-	if host, _, err := net.SplitHostPort(s); err == nil {
-		s = host
-	}
-	s = strings.TrimSpace(strings.Trim(s, "[]"))
-	if s == "" {
-		return netip.Addr{}, false
+	if strings.IndexByte(s, ':') >= 0 {
+		if host, _, err := net.SplitHostPort(s); err == nil {
+			s = host
+		}
+		s = strings.TrimSpace(strings.Trim(s, "[]"))
+		if s == "" {
+			return netip.Addr{}, false
+		}
 	}
 	addr, err := netip.ParseAddr(s)
 	if err != nil {
@@ -561,8 +576,17 @@ func normalizeIPBucket(raw string) string {
 	if s == "" {
 		return ""
 	}
-	if p, err := netip.ParsePrefix(s); err == nil {
-		return p.Masked().String()
+	if strings.IndexByte(s, '/') >= 0 {
+		if p, err := netip.ParsePrefix(s); err == nil {
+			return p.Masked().String()
+		}
+	} else if strings.IndexByte(s, ':') < 0 {
+		// Fast path for canonical dotted-quad IPv4 (no port, no prefix):
+		// netip.ParseAddr rejects leading zeros so accepted IPv4 strings are
+		// already canonical and need no heap allocation.
+		if addr, err := netip.ParseAddr(s); err == nil && addr.Is4() {
+			return s
+		}
 	}
 	if addr, ok := parseAddrOnly(s); ok {
 		return canonicalIPBucket(addr, true)
@@ -585,7 +609,7 @@ func (m *Manager) HTTPMiddleware(next http.Handler) http.Handler {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		release, _, ok := m.AcquireHTTP(r.Context(), r.URL.Path, m.ClientIP(r))
+		release, _, ok := m.acquireHTTPBucket(r.Context(), r.URL.Path, m.ClientIP(r))
 		if !ok {
 			WriteHTTPRateLimitError(w)
 			return
@@ -604,7 +628,7 @@ func (m *Manager) JSONRPCMiddleware(next http.Handler) http.Handler {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		release, _, ok := m.AcquireJSONRPC(r.Context(), m.ClientIP(r))
+		release, _, ok := m.acquireJSONRPCBucket(r.Context(), m.ClientIP(r))
 		if !ok {
 			WriteHTTPRateLimitError(w)
 			return
@@ -623,7 +647,7 @@ func (m *Manager) GRPCUnaryInterceptor() grpc.UnaryServerInterceptor {
 		if !m.Enabled() {
 			return handler(ctx, req)
 		}
-		release, _, ok := m.AcquireGRPC(ctx, info.FullMethod, m.grpcClientIP(ctx))
+		release, _, ok := m.acquireGRPCBucket(ctx, info.FullMethod, m.grpcClientIP(ctx))
 		if !ok {
 			return nil, status.Error(codes.ResourceExhausted, RateLimitErrorMessage)
 		}
@@ -641,7 +665,7 @@ func (m *Manager) GRPCStreamInterceptor() grpc.StreamServerInterceptor {
 		if !m.Enabled() {
 			return handler(srv, ss)
 		}
-		release, _, ok := m.AcquireGRPC(ss.Context(), info.FullMethod, m.grpcClientIP(ss.Context()))
+		release, _, ok := m.acquireGRPCBucket(ss.Context(), info.FullMethod, m.grpcClientIP(ss.Context()))
 		if !ok {
 			return status.Error(codes.ResourceExhausted, RateLimitErrorMessage)
 		}

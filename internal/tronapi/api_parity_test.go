@@ -13,10 +13,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
 	ethcrypto "github.com/ethereum/go-ethereum/crypto"
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
+	"github.com/tronprotocol/go-tron/crypto/pq"
 	"github.com/tronprotocol/go-tron/internal/tronapi"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
@@ -605,5 +607,129 @@ func TestHTTPParityAuditHardening(t *testing.T) {
 	o0 := mktOut["orders"].([]any)[0].(map[string]any)
 	if o0["owner_address"] != wantB58 {
 		t.Fatalf("visible=true market order expected Base58 %s, got %#v", wantB58, o0["owner_address"])
+	}
+}
+
+func TestHTTPPQAuthSig_SignWeightApprovedListAndBroadcast(t *testing.T) {
+	var seed [mldsa44.SeedSize]byte
+	for i := range seed {
+		seed[i] = byte(i + 7)
+	}
+	pk, sk := mldsa44.NewKeyFromSeed(&seed)
+	pkBytes, err := pk.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pqAddr, err := pq.Address(corepb.PQScheme_ML_DSA_44, pkBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	toAddr := common.Address{0x41, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22}
+
+	ownerAcc := types.NewAccountFromPB(&corepb.Account{
+		Address: pqAddr[:],
+		OwnerPermission: &corepb.Permission{
+			Type:      corepb.Permission_Owner,
+			Id:        0,
+			Threshold: 1,
+			Keys:      []*corepb.Key{{Address: pqAddr[:], Weight: 1}},
+		},
+	})
+	be := &parityHTTPBackend{
+		accounts: map[common.Address]*types.Account{pqAddr: ownerAcc},
+	}
+	srv := tronapi.NewServer(be, 0)
+	handler := srv.Handler()
+
+	tc := &contractpb.TransferContract{
+		OwnerAddress: pqAddr[:],
+		ToAddress:    toAddr[:],
+		Amount:       1000,
+	}
+	builtTx, err := tronapi.BuildTransaction(10, make([]byte, 32), 1700000000000, corepb.Transaction_Contract_TransferContract, tc, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawBytes, err := proto.Marshal(builtTx.RawData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txHash := sha256.Sum256(rawBytes)
+	sig := make([]byte, mldsa44.SignatureSize)
+	if err := mldsa44.SignTo(sk, txHash[:], nil, false, sig); err != nil {
+		t.Fatal(err)
+	}
+
+	wantB58 := crypto.AddressToBase58(pqAddr)
+	pkHex := hex.EncodeToString(pkBytes)
+	sigHex := hex.EncodeToString(sig)
+	rawHex := hex.EncodeToString(rawBytes)
+
+	// 1. /wallet/getsignweight with string scheme "ML_DSA_44" and numeric scheme 2.
+	for _, schemeJSON := range []string{`"ML_DSA_44"`, `2`} {
+		body := `{"raw_data_hex":"` + rawHex + `","pq_auth_sig":[{"scheme":` + schemeJSON + `,"public_key":"` + pkHex + `","signature":"` + sigHex + `"}],"visible":true}`
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/wallet/getsignweight", strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("getsignweight scheme=%s status=%d body=%s", schemeJSON, rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if res, _ := out["result"].(map[string]any); res["code"] != nil && res["code"] != "ENOUGH_PERMISSION" {
+			t.Fatalf("getsignweight scheme=%s expected ENOUGH_PERMISSION, got %#v", schemeJSON, res)
+		}
+		if cw, _ := out["current_weight"].(float64); cw != 1 {
+			t.Fatalf("getsignweight scheme=%s expected current_weight=1, got %#v", schemeJSON, out["current_weight"])
+		}
+		approved := out["approved_list"].([]any)
+		if len(approved) != 1 || approved[0] != wantB58 {
+			t.Fatalf("getsignweight scheme=%s expected approved_list=[%s], got %#v", schemeJSON, wantB58, approved)
+		}
+	}
+
+	// 2. /wallet/getapprovedlist with PQ signature.
+	recApp := httptest.NewRecorder()
+	appBody := `{"raw_data_hex":"` + rawHex + `","pq_auth_sig":[{"scheme":"ML_DSA_44","public_key":"` + pkHex + `","signature":"` + sigHex + `"}],"visible":true}`
+	handler.ServeHTTP(recApp, httptest.NewRequest(http.MethodPost, "/wallet/getapprovedlist", strings.NewReader(appBody)))
+	if recApp.Code != http.StatusOK {
+		t.Fatalf("getapprovedlist status=%d body=%s", recApp.Code, recApp.Body.String())
+	}
+	var appOut map[string]any
+	if err := json.Unmarshal(recApp.Body.Bytes(), &appOut); err != nil {
+		t.Fatal(err)
+	}
+	if res, _ := appOut["result"].(map[string]any); res["code"] != nil && res["code"] != "SUCCESS" {
+		t.Fatalf("getapprovedlist expected SUCCESS, got %#v", res)
+	}
+	if approved := appOut["approved_list"].([]any); len(approved) != 1 || approved[0] != wantB58 {
+		t.Fatalf("getapprovedlist expected [%s], got %#v", wantB58, approved)
+	}
+
+	// 3. /wallet/broadcasttransaction preserves pq_auth_sig onto corepb.Transaction.
+	recBC := httptest.NewRecorder()
+	handler.ServeHTTP(recBC, httptest.NewRequest(http.MethodPost, "/wallet/broadcasttransaction", strings.NewReader(appBody)))
+	if recBC.Code != http.StatusOK {
+		t.Fatalf("broadcasttransaction status=%d body=%s", recBC.Code, recBC.Body.String())
+	}
+	if len(be.broadcastedTxs) != 1 {
+		t.Fatalf("expected 1 broadcasted tx, got %d", len(be.broadcastedTxs))
+	}
+	gotPQ := be.broadcastedTxs[0].Proto().GetPqAuthSig()
+	if len(gotPQ) != 1 || gotPQ[0].Scheme != corepb.PQScheme_ML_DSA_44 || !bytes.Equal(gotPQ[0].PublicKey, pkBytes) || !bytes.Equal(gotPQ[0].Signature, sig) {
+		t.Fatalf("broadcasttransaction did not preserve pq_auth_sig: %#v", gotPQ)
+	}
+
+	// 4. Invalid pq_auth_sig scheme or hex returns 400.
+	for _, bad := range []string{
+		`{"raw_data_hex":"` + rawHex + `","pq_auth_sig":[{"scheme":"NOT_A_SCHEME","public_key":"` + pkHex + `","signature":"` + sigHex + `"}]}`,
+		`{"raw_data_hex":"` + rawHex + `","pq_auth_sig":[{"scheme":"ML_DSA_44","public_key":"zzzz","signature":"` + sigHex + `"}]}`,
+	} {
+		recBad := httptest.NewRecorder()
+		handler.ServeHTTP(recBad, httptest.NewRequest(http.MethodPost, "/wallet/getsignweight", strings.NewReader(bad)))
+		if recBad.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for malformed pq_auth_sig %s, got %d (%s)", bad, recBad.Code, recBad.Body.String())
+		}
 	}
 }

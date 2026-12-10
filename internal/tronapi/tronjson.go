@@ -41,6 +41,10 @@ func (opts tronJSON) marshal(msg proto.Message) ([]byte, error) {
 }
 
 func (opts tronJSON) marshalMessage(msg protoreflect.Message) map[string]any {
+	if opts.anyUnpacks == nil {
+		n := 0
+		opts.anyUnpacks = &n
+	}
 	result := make(map[string]any)
 	fields := msg.Descriptor().Fields()
 	for i := 0; i < fields.Len(); i++ {

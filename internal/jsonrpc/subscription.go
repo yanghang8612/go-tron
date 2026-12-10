@@ -18,6 +18,8 @@ const (
 	defaultMaxWSTotalSubs   = 10000
 	defaultMaxWSConnections = 1024
 	defaultWSWriteTimeout   = 10 * time.Second
+	defaultWSPingInterval   = 30 * time.Second
+	defaultWSPongWait       = 75 * time.Second
 )
 
 var wsUpgrader = websocket.Upgrader{
@@ -43,6 +45,8 @@ type SubscriptionManager struct {
 	maxSubsPerConn int
 	maxTotalSubs   int
 	maxConns       int
+	pingInterval   time.Duration
+	pongWait       time.Duration
 }
 
 func newSubscriptionManager() *SubscriptionManager {
@@ -50,12 +54,24 @@ func newSubscriptionManager() *SubscriptionManager {
 }
 
 func newSubscriptionManagerWithLimits(limits LogQueryLimits) *SubscriptionManager {
-	return newSubscriptionManagerWithOptions(limits, nil, DefaultMaxRequestSize)
+	return newSubscriptionManagerWithOptions(limits, nil, DefaultMaxRequestSize, 0, 0)
 }
 
-func newSubscriptionManagerWithOptions(limits LogQueryLimits, rl *ratelimit.Manager, maxReadBytes int64) *SubscriptionManager {
+func newSubscriptionManagerWithOptions(limits LogQueryLimits, rl *ratelimit.Manager, maxReadBytes int64, pingInterval, pongWait time.Duration) *SubscriptionManager {
 	if maxReadBytes <= 0 {
 		maxReadBytes = DefaultMaxRequestSize
+	}
+	if pongWait <= 0 {
+		pongWait = defaultWSPongWait
+	}
+	if pingInterval <= 0 {
+		pingInterval = defaultWSPingInterval
+	}
+	if pingInterval >= pongWait {
+		pingInterval = pongWait / 2
+		if pingInterval <= 0 {
+			pingInterval = time.Millisecond
+		}
 	}
 	return &SubscriptionManager{
 		subs:           make(map[string]*wsSub),
@@ -65,6 +81,8 @@ func newSubscriptionManagerWithOptions(limits LogQueryLimits, rl *ratelimit.Mana
 		maxSubsPerConn: defaultMaxWSSubsPerConn,
 		maxTotalSubs:   defaultMaxWSTotalSubs,
 		maxConns:       defaultMaxWSConnections,
+		pingInterval:   pingInterval,
+		pongWait:       pongWait,
 	}
 }
 
@@ -170,6 +188,28 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 	if sm.maxReadBytes > 0 {
 		conn.SetReadLimit(sm.maxReadBytes)
 	}
+	pongWait := sm.pongWait
+	if pongWait <= 0 {
+		pongWait = defaultWSPongWait
+	}
+	pingInterval := sm.pingInterval
+	if pingInterval <= 0 {
+		pingInterval = defaultWSPingInterval
+	}
+	if pingInterval >= pongWait {
+		pingInterval = pongWait / 2
+		if pingInterval <= 0 {
+			pingInterval = time.Millisecond
+		}
+	}
+	writeTimeout := defaultWSWriteTimeout
+	if writeTimeout > pongWait {
+		writeTimeout = pongWait
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(pongWait))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(pongWait))
+	})
 
 	outCh := make(chan []byte, 128)
 	quit := make(chan struct{})
@@ -177,7 +217,7 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		writerLoop(conn, outCh, quit)
+		writerLoop(conn, outCh, quit, pingInterval, writeTimeout)
 	}()
 
 	connSubIDs := make(map[string]struct{})
@@ -196,6 +236,7 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
+		_ = conn.SetReadDeadline(time.Now().Add(pongWait))
 		if sm.rateLimiter.Enabled() {
 			msgRelease, _, ok := sm.rateLimiter.AcquireJSONRPC(context.Background(), clientIP)
 			if !ok {
@@ -299,17 +340,27 @@ func (sm *SubscriptionManager) removeByID(id string) bool {
 }
 
 // writerLoop is the single writer goroutine for a WebSocket connection.
-func writerLoop(conn *websocket.Conn, ch <-chan []byte, quit <-chan struct{}) {
+// It also drives periodic Ping frames so half-open idle connections are reaped.
+func writerLoop(conn *websocket.Conn, ch <-chan []byte, quit <-chan struct{}, pingInterval, writeTimeout time.Duration) {
+	ticker := time.NewTicker(pingInterval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-quit:
 			return
+		case <-ticker.C:
+			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				_ = conn.Close()
+				return
+			}
 		case data, ok := <-ch:
 			if !ok {
 				return
 			}
-			_ = conn.SetWriteDeadline(time.Now().Add(defaultWSWriteTimeout))
+			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 			if err := conn.WriteMessage(websocket.TextMessage, data); err != nil {
+				_ = conn.Close()
 				return
 			}
 		}
