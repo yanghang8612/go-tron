@@ -1018,8 +1018,9 @@ func TestReadFirstStateDomainChangeByKeyBlockRangeUsesPostingIterator(t *testing
 	if change == nil || change.BlockNum != 100 {
 		t.Fatalf("first change = %+v, want block 100", change)
 	}
-	if db.seekCalls != 0 || db.inverseIteratorCalls != 1 {
-		t.Fatalf("seek calls = %d posting iterator calls = %d, want 0/1", db.seekCalls, db.inverseIteratorCalls)
+	// Dual-read opens 1 legacy v3 + 1 direct single-epoch v4 posting iterator = 2.
+	if db.seekCalls != 0 || db.inverseIteratorCalls != 2 {
+		t.Fatalf("seek calls = %d posting iterator calls = %d, want 0/2", db.seekCalls, db.inverseIteratorCalls)
 	}
 }
 
@@ -1066,8 +1067,9 @@ func TestReadFirstStateDomainChangeByKeyBlockRangeUsesPostingForStagedIndex(t *t
 	if change == nil || change.BlockNum != 100 || !bytes.Equal(change.Prev, []byte("before")) {
 		t.Fatalf("first change = %+v, want durable block 100", change)
 	}
-	if db.durableSeekCalls != 0 || db.seekCalls != 0 || db.inverseIteratorCalls != 1 {
-		t.Fatalf("durable/logical/posting iterator calls = %d/%d/%d, want 0/0/1", db.durableSeekCalls, db.seekCalls, db.inverseIteratorCalls)
+	// Dual-read opens 1 legacy v3 + 1 direct single-epoch v4 posting iterator = 2.
+	if db.durableSeekCalls != 0 || db.seekCalls != 0 || db.inverseIteratorCalls != 2 {
+		t.Fatalf("durable/logical/posting iterator calls = %d/%d/%d, want 0/0/2", db.durableSeekCalls, db.seekCalls, db.inverseIteratorCalls)
 	}
 }
 
@@ -1367,7 +1369,7 @@ type cancelingPostingHistoryDB struct {
 
 func (db *cancelingPostingHistoryDB) NewIterator(prefix, start []byte) ethdb.Iterator {
 	it := db.Database.NewIterator(prefix, start)
-	if !bytes.HasPrefix(prefix, stateChangePostingPrefix) {
+	if !isStateChangePostingKeyPrefix(prefix) {
 		return it
 	}
 	return &cancelingPostingIterator{Iterator: it, db: db}
@@ -1408,7 +1410,7 @@ func (db *prefixSeekingHistoryDB) SeekDurablePrefix(prefix, start []byte) (key, 
 }
 
 func (db *prefixSeekingHistoryDB) NewIterator(prefix, start []byte) ethdb.Iterator {
-	if bytes.HasPrefix(prefix, stateChangePostingPrefix) {
+	if isStateChangePostingKeyPrefix(prefix) {
 		db.inverseIteratorCalls++
 	}
 	if bytes.HasPrefix(prefix, stateChangeSetPrefix) && len(prefix) == len(stateChangeSetPrefix)+8 {
@@ -1775,9 +1777,11 @@ func TestDeleteStateDomainChangeBlocksHandlesPackedRepairLegacyAndSparseSelectio
 		}
 	}
 	for _, change := range append(append(packedOne, repair), legacyThree) {
-		postingKey := stateChangePostingKey(stateChangePostingHash(mustStateDomainChangeLatestKey(t, change)), change.BlockNum)
-		if has, err := db.Has(postingKey); err != nil || has {
-			t.Fatalf("deleted posting %x present=%v err=%v", postingKey, has, err)
+		hash := stateChangePostingHash(mustStateDomainChangeLatestKey(t, change))
+		for _, postingKey := range [][]byte{stateChangePostingKey(hash, change.BlockNum), stateChangePostingV4Key(hash, change.BlockNum)} {
+			if has, err := db.Has(postingKey); err != nil || has {
+				t.Fatalf("deleted posting %x present=%v err=%v", postingKey, has, err)
+			}
 		}
 	}
 }
@@ -1864,11 +1868,11 @@ func TestDeleteStateDomainChangeBlocksSkipsIndexedPostingPointReads(t *testing.T
 	if db.postingPresenceReads != 1 {
 		t.Fatalf("posting point reads = %d, want only the unindexed tail", db.postingPresenceReads)
 	}
-	indexedPosting := stateChangePostingKey(stateChangePostingHash(mustStateDomainChangeLatestKey(t, changes[0])), 1)
+	indexedPosting := stateChangePostingV4Key(stateChangePostingHash(mustStateDomainChangeLatestKey(t, changes[0])), 1)
 	if ok, err := db.Has(indexedPosting); err != nil || !ok {
 		t.Fatalf("indexed packed posting should await ordered sweep: ok=%v err=%v", ok, err)
 	}
-	tailPosting := stateChangePostingKey(stateChangePostingHash(mustStateDomainChangeLatestKey(t, changes[1])), 2)
+	tailPosting := stateChangePostingV4Key(stateChangePostingHash(mustStateDomainChangeLatestKey(t, changes[1])), 2)
 	if ok, err := db.Has(tailPosting); err != nil || ok {
 		t.Fatalf("unindexed singleton posting survived: ok=%v err=%v", ok, err)
 	}
@@ -1947,7 +1951,7 @@ type postingReadCountingStore struct {
 }
 
 func (s *postingReadCountingStore) Has(key []byte) (bool, error) {
-	if bytes.HasPrefix(key, stateChangePostingPrefix) {
+	if isStateChangePostingKeyPrefix(key) {
 		s.postingPresenceReads++
 	}
 	return s.KeyValueStore.Has(key)

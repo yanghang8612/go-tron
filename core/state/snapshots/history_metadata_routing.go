@@ -68,21 +68,27 @@ type metadataRoutingPageCache struct {
 var sharedMetadataHistoryRouting = &metadataRoutingPageCache{limit: metadataRoutingSharedCachePages}
 
 func (c *metadataRoutingPageCache) get(key metadataRoutingCacheKey) (map[[32]byte]metadataSourceFilter, bool) {
-	if c == nil || c.limit <= 0 {
+	if c == nil {
 		return nil, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.limit <= 0 {
+		return nil, false
+	}
 	rows, ok := c.entries[key]
 	return rows, ok
 }
 
 func (c *metadataRoutingPageCache) put(key metadataRoutingCacheKey, rows map[[32]byte]metadataSourceFilter) {
-	if c == nil || c.limit <= 0 || rows == nil {
+	if c == nil || rows == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.limit <= 0 {
+		return
+	}
 	if c.entries == nil {
 		c.entries = make(map[metadataRoutingCacheKey]map[[32]byte]metadataSourceFilter, c.limit)
 	}
@@ -97,6 +103,38 @@ func (c *metadataRoutingPageCache) put(key metadataRoutingCacheKey, rows map[[32
 		c.next = (c.next + 1) % c.limit
 	}
 	c.entries[key] = rows
+}
+
+func (c *metadataRoutingPageCache) setLimit(limit int) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.limit = limit
+	if limit <= 0 {
+		c.entries = nil
+		c.fifo = nil
+		c.next = 0
+		return
+	}
+	if len(c.fifo) <= limit {
+		return
+	}
+	// Preserve the newest limit entries in insertion order and drop the oldest.
+	n := len(c.fifo)
+	ordered := make([]metadataRoutingCacheKey, 0, limit)
+	drop := n - limit
+	for i := 0; i < n; i++ {
+		k := c.fifo[(c.next+i)%n]
+		if i < drop {
+			delete(c.entries, k)
+		} else {
+			ordered = append(ordered, k)
+		}
+	}
+	c.fifo = ordered
+	c.next = 0
 }
 
 var metadataRoutingRefreshCursor struct {

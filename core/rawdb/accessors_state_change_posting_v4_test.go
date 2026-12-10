@@ -1,0 +1,391 @@
+package rawdb
+
+import (
+	"context"
+	"path/filepath"
+	"reflect"
+	"testing"
+	"time"
+
+	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/rawdb/etl"
+	"github.com/tronprotocol/go-tron/core/state/kvdomains"
+)
+
+func TestStateChangePostingV4DualReadMergeAndUnboundedUpperBound(t *testing.T) {
+	db, err := NewPebbleDB(t.TempDir(), 16, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	latestKey := StateKVLatestCommitmentKey(common.Address{0x41, 0xaa}, 0, kvdomains.ContractStorage, []byte("slot-merge"))
+	hash := stateChangePostingHash(latestKey)
+
+	// Seed legacy v3 frames (including an overlapping block 65530) AND v4 frames
+	// spanning multiple epochs plus a distant sparse epoch 10.
+	v3Enc1, err := encodeStateChangePosting([]uint64{10, 500, 65530})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put(stateChangePostingKey(hash, 10), v3Enc1); err != nil {
+		t.Fatal(err)
+	}
+	v4Enc0, err := encodeStateChangePosting([]uint64{65530, 65535})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put(stateChangePostingV4Key(hash, 65530), v4Enc0); err != nil {
+		t.Fatal(err)
+	}
+	v4Enc1, err := encodeStateChangePosting([]uint64{65536, 131071})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put(stateChangePostingV4Key(hash, 65536), v4Enc1); err != nil {
+		t.Fatal(err)
+	}
+	v4Enc10, err := encodeStateChangePosting([]uint64{10*StateChangePostingEpochBlocks + 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put(stateChangePostingV4Key(hash, 10*StateChangePostingEpochBlocks+7), v4Enc10); err != nil {
+		t.Fatal(err)
+	}
+
+	collect := func(from, to uint64) []uint64 {
+		t.Helper()
+		var got []uint64
+		if err := iterateStateChangePostingCandidatesContext(context.Background(), db, latestKey, from, to, func(b uint64) (bool, error) {
+			got = append(got, b)
+			return true, nil
+		}); err != nil {
+			t.Fatalf("iterate [%d,%d]: %v", from, to, err)
+		}
+		return got
+	}
+
+	// Unbounded upper bound (^uint64(0)) must finish instantly by epoch jumping
+	// and deduplicate overlapping block 65530 across v3 and v4.
+	wantAll := []uint64{10, 500, 65530, 65535, 65536, 131071, 10*StateChangePostingEpochBlocks + 7}
+	if got := collect(0, ^uint64(0)); !reflect.DeepEqual(got, wantAll) {
+		t.Fatalf("unbounded dual-read = %v, want %v", got, wantAll)
+	}
+
+	// Sub-range crossing the epoch 0 -> epoch 1 boundary.
+	wantMid := []uint64{500, 65530, 65535, 65536}
+	if got := collect(500, 65536); !reflect.DeepEqual(got, wantMid) {
+		t.Fatalf("mid dual-read = %v, want %v", got, wantMid)
+	}
+
+	// Exact boundary points.
+	if got := collect(65535, 65535); !reflect.DeepEqual(got, []uint64{65535}) {
+		t.Fatalf("epoch-0 end = %v, want [65535]", got)
+	}
+	if got := collect(65536, 65536); !reflect.DeepEqual(got, []uint64{65536}) {
+		t.Fatalf("epoch-1 start = %v, want [65536]", got)
+	}
+}
+
+func TestStateChangePostingV4ETLSplitsFramesAtEpochBoundary(t *testing.T) {
+	db := ethrawdb.NewMemoryDatabase()
+	owner := common.Address{0x41, 0xbb}
+	slot := []byte("cross-epoch-slot")
+	blocks := []uint64{65530, 65535, 65536, 65540, 131072}
+
+	collector, err := newStateChangePostingCollector(blocks[0], blocks[len(blocks)-1], etl.Options{TempDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer collector.Close()
+
+	for i, b := range blocks {
+		if err := collector.Collect(&StateDomainChange{
+			BlockNum:   b,
+			TxNum:      uint64(i + 1),
+			Seq:        1,
+			FlatDomain: StateFlatDomainKVLatest,
+			Owner:      owner,
+			Domain:     kvdomains.ContractStorage,
+			Key:        slot,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := collector.Load(db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 5 blocks across 3 epochs (0, 1, 2) MUST produce 3 single-epoch v4 frames,
+	// never 1 combined cross-epoch frame.
+	if res.PostingRows != 3 {
+		t.Fatalf("ETL PostingRows = %d, want 3 single-epoch frames", res.PostingRows)
+	}
+
+	latestKey := StateKVLatestCommitmentKey(owner, 0, kvdomains.ContractStorage, slot)
+	hash := stateChangePostingHash(latestKey)
+	for _, first := range []uint64{65530, 65536, 131072} {
+		val, err := db.Get(stateChangePostingV4Key(hash, first))
+		if err != nil {
+			t.Fatalf("missing expected v4 frame at firstBlock=%d: %v", first, err)
+		}
+		decoded, err := decodeStateChangePosting(first, val)
+		if err != nil {
+			t.Fatalf("decode v4 frame %d: %v", first, err)
+		}
+		wantEpoch := StateChangePostingEpoch(first)
+		for _, b := range decoded {
+			if StateChangePostingEpoch(b) != wantEpoch {
+				t.Fatalf("v4 frame at %d crossed epoch: block %d in epoch %d, want %d", first, b, StateChangePostingEpoch(b), wantEpoch)
+			}
+		}
+	}
+
+	var got []uint64
+	if err := iterateStateChangePostingCandidatesContext(context.Background(), db, latestKey, 0, ^uint64(0), func(b uint64) (bool, error) {
+		got = append(got, b)
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, blocks) {
+		t.Fatalf("ETL v4 candidates = %v, want %v", got, blocks)
+	}
+}
+
+func TestStateChangePostingV4EpochRangeDropAndDirectoryProtection(t *testing.T) {
+	dir := t.TempDir()
+	hot, err := NewPebbleDB(filepath.Join(dir, "hot"), 16, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err := NewPebbleDB(filepath.Join(dir, "history"), 16, 16)
+	if err != nil {
+		hot.Close()
+		t.Fatal(err)
+	}
+	db := NewDirectHistoryStore(hot, history)
+	t.Cleanup(func() { _ = db.Close() })
+
+	makeKey := func(name string) ([]byte, [32]byte) {
+		lk := StateKVLatestCommitmentKey(common.Address{0x41, 0xcc}, 0, kvdomains.ContractStorage, []byte(name))
+		return lk, stateChangePostingHash(lk)
+	}
+	putDir := func(lk []byte) {
+		if err := db.Put(stateChangeKeyDirectoryKey(lk), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	putV3 := func(lk []byte, blocks ...uint64) []byte {
+		putDir(lk)
+		h := stateChangePostingHash(lk)
+		enc, err := encodeStateChangePosting(blocks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k := stateChangePostingKey(h, blocks[0])
+		if err := db.Put(k, enc); err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	putV4 := func(lk []byte, blocks ...uint64) []byte {
+		putDir(lk)
+		h := stateChangePostingHash(lk)
+		enc, err := encodeStateChangePosting(blocks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k := stateChangePostingV4Key(h, blocks[0])
+		if err := db.Put(k, enc); err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+
+	// A: legacy v3 wholly expired (block 100) -> deleted, directory deleted
+	keyA, _ := makeKey("A-v3-expired")
+	postA := putV3(keyA, 100)
+	// B: legacy v3 live (block 200000) -> retained, directory retained
+	keyB, _ := makeKey("B-v3-live")
+	postB := putV3(keyB, 200000)
+	// C: v4 only in expired epochs 0 and 1 -> dropped via O(1) DeleteRange, directory deleted
+	keyC, _ := makeKey("C-v4-expired-epochs")
+	postC0 := putV4(keyC, 100, 500)
+	postC1 := putV4(keyC, 70000)
+	// D: v4 in expired epoch 1, expired frame in straddling epoch 2 (131072 <= 140000),
+	// AND live frame in straddling epoch 2 (150000 > 140000) -> epoch 1 dropped by range delete,
+	// 131072 deleted by row prune, 150000 retained, directory retained
+	keyD, _ := makeKey("D-v4-straddle")
+	postD1 := putV4(keyD, 70000)
+	postD2Expired := putV4(keyD, 131072)
+	postD2Live := putV4(keyD, 150000)
+	// E: v4 ONLY in active epoch 3 (200000 > 140000) -> retained without frame decode,
+	// hash seeded into LiveFilter so directory is NEVER falsely deleted!
+	keyE, _ := makeKey("E-v4-active-only")
+	postE3 := putV4(keyE, 200000)
+
+	// Confirm v4 keys routed exclusively to history Pebble, never hot Pebble.
+	if has, err := hot.Has(postE3); err != nil || has {
+		t.Fatalf("v4 posting leaked into hot Pebble: has=%v err=%v", has, err)
+	}
+	if has, err := history.Has(postE3); err != nil || !has {
+		t.Fatalf("v4 posting missing from history Pebble: has=%v err=%v", has, err)
+	}
+
+	// Run chunked posting prune with LiveFilter through prunedThrough = 140000 (expiredEndEpoch = 2).
+	filter := NewStateChangeLivePostingFilter(64 << 10)
+	limits := StateChangePostingPruneLimits{
+		MaxScannedRows:  2,
+		MaxScannedBytes: 1 << 20,
+		MaxDeleteBytes:  1 << 20,
+		MaxDuration:     time.Second,
+		LiveFilter:      filter,
+	}
+	var (
+		cursor       []byte
+		rangeDeletes uint64
+		epochsDrop   uint64
+		rowsDeleted  uint64
+	)
+	for i := 0; i < 16; i++ {
+		res, err := PruneStaleStateChangePostingChunkContext(context.Background(), db, 140000, cursor, limits)
+		if err != nil {
+			t.Fatalf("chunk %d: %v", i, err)
+		}
+		cursor = res.NextCursor
+		rangeDeletes += res.V4RangeDeletes
+		epochsDrop += res.V4EpochsDropped
+		rowsDeleted += res.RowsDeleted
+		if res.Complete {
+			break
+		}
+		if i == 15 {
+			t.Fatal("posting sweep did not complete")
+		}
+	}
+	if rangeDeletes != 1 || epochsDrop != 2 {
+		t.Fatalf("v4 rangeDeletes=%d epochsDropped=%d, want 1/2 (epochs 0 and 1)", rangeDeletes, epochsDrop)
+	}
+	// Rows deleted individually: postA (v3) + postD2Expired (v4 straddling epoch 2) = 2.
+	if rowsDeleted != 2 {
+		t.Fatalf("individual rowsDeleted=%d, want 2 (postA + postD2Expired)", rowsDeleted)
+	}
+
+	assertExists := func(k []byte, want bool, label string) {
+		t.Helper()
+		got, err := db.Has(k)
+		if err != nil || got != want {
+			t.Fatalf("%s exists=%v err=%v, want %v", label, got, err, want)
+		}
+	}
+	assertExists(postA, false, "postA (v3 expired)")
+	assertExists(postB, true, "postB (v3 live)")
+	assertExists(postC0, false, "postC0 (v4 epoch 0 dropped)")
+	assertExists(postC1, false, "postC1 (v4 epoch 1 dropped)")
+	assertExists(postD1, false, "postD1 (v4 epoch 1 dropped)")
+	assertExists(postD2Expired, false, "postD2Expired (v4 epoch 2 <= 140000)")
+	assertExists(postD2Live, true, "postD2Live (v4 epoch 2 > 140000)")
+	assertExists(postE3, true, "postE3 (v4 active epoch 3)")
+
+	// Verify LiveFilter contains B, D, E and rejects A, C.
+	for _, tc := range []struct {
+		name string
+		lk   []byte
+		want bool
+	}{
+		{"A", keyA, false},
+		{"B", keyB, true},
+		{"C", keyC, false},
+		{"D", keyD, true},
+		{"E", keyE, true},
+	} {
+		if got := filter.MayContainHash(stateChangePostingHash(tc.lk)); got != tc.want {
+			t.Fatalf("LiveFilter(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// Run directory GC using LiveFilter, and also verify fallback direct SeekPrefix
+	// without LiveFilter preserves V4-only key E while deleting orphans.
+	view := stagingGCPinnedView(t, db)
+	dirRes, err := PruneStagingStateChangeDirectoryChunk(context.Background(), db, view, nil, StateChangePostingPruneLimits{
+		MaxScannedRows:  100,
+		MaxScannedBytes: 1 << 20,
+		MaxDeleteBytes:  1 << 20,
+		MaxDuration:     time.Second,
+		LiveFilter:      filter,
+	})
+	if err != nil || !dirRes.Complete || dirRes.RowsDeleted != 2 {
+		t.Fatalf("directory GC with LiveFilter = %+v err=%v, want complete with 2 deleted (A, C)", dirRes, err)
+	}
+	assertExists(stateChangeKeyDirectoryKey(keyA), false, "dir A")
+	assertExists(stateChangeKeyDirectoryKey(keyC), false, "dir C")
+	assertExists(stateChangeKeyDirectoryKey(keyB), true, "dir B")
+	assertExists(stateChangeKeyDirectoryKey(keyD), true, "dir D")
+	assertExists(stateChangeKeyDirectoryKey(keyE), true, "dir E")
+
+	// Re-seed orphan directory row for C and run directory GC WITHOUT LiveFilter
+	// (testing the PrefixSeeker v4 epoch-jumping fallback).
+	putDir(keyC)
+	view2 := stagingGCPinnedView(t, db)
+	dirRes2, err := PruneStagingStateChangeDirectoryChunk(context.Background(), db, view2, nil, StateChangePostingPruneLimits{
+		MaxScannedRows:  100,
+		MaxScannedBytes: 1 << 20,
+		MaxDeleteBytes:  1 << 20,
+		MaxDuration:     time.Second,
+	})
+	if err != nil || !dirRes2.Complete || dirRes2.RowsDeleted != 1 {
+		t.Fatalf("directory GC without LiveFilter = %+v err=%v, want complete with 1 deleted (C)", dirRes2, err)
+	}
+	assertExists(stateChangeKeyDirectoryKey(keyC), false, "dir C fallback")
+	assertExists(stateChangeKeyDirectoryKey(keyB), true, "dir B fallback")
+	assertExists(stateChangeKeyDirectoryKey(keyD), true, "dir D fallback")
+	assertExists(stateChangeKeyDirectoryKey(keyE), true, "dir E fallback")
+
+	// Re-running O(1) epoch prune when no expired v4 rows remain must be a zero-tombstone no-op.
+	dropped, didRange, err := PruneStateChangePostingV4EpochsThrough(context.Background(), db, 140000)
+	if err != nil || dropped != 0 || didRange {
+		t.Fatalf("idempotent v4 epoch prune = (%d, %v, %v), want (0, false, nil)", dropped, didRange, err)
+	}
+
+	// Verify full offline PruneStaleStateChangePostingIndexThroughContext advances
+	// cleanly across epochs 2 and 3 when prunedThrough = 250000.
+	fullRes, err := PruneStaleStateChangePostingIndexThroughContext(context.Background(), db, 250000)
+	if err != nil {
+		t.Fatalf("full prune through 250000: %v", err)
+	}
+	if fullRes.PostingV4RangeDeletes != 1 || fullRes.PostingV4EpochsDropped != 1 || fullRes.DirectoryRowsDeleted != 3 {
+		t.Fatalf("full prune through 250000 = %+v, want v4RangeDeletes=1 epochsDropped=1 (epoch 2) dirDeleted=3", fullRes)
+	}
+	assertExists(postB, false, "postB after full prune")
+	assertExists(postD2Live, false, "postD2Live after full prune")
+	assertExists(postE3, false, "postE3 after full prune")
+	assertExists(stateChangeKeyDirectoryKey(keyE), false, "dir E after full prune")
+}
+
+func TestStateChangePostingV4NoFalseNegativeOnMixedV3AndV4Reset(t *testing.T) {
+	db, err := NewPebbleDB(t.TempDir(), 16, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	lk := StateKVLatestCommitmentKey(common.Address{0x41, 0xdd}, 0, kvdomains.ContractStorage, []byte("reset-slot"))
+	h := stateChangePostingHash(lk)
+	if err := db.Put(stateChangePostingKey(h, 5), singletonStateChangePostingValue); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put(stateChangePostingV4Key(h, 70000), singletonStateChangePostingValue); err != nil {
+		t.Fatal(err)
+	}
+	if err := ResetMutableState(db); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := db.Has(stateChangePostingKey(h, 5)); err != nil || has {
+		t.Fatalf("v3 posting survived ResetMutableState: has=%v err=%v", has, err)
+	}
+	if has, err := db.Has(stateChangePostingV4Key(h, 70000)); err != nil || has {
+		t.Fatalf("v4 posting survived ResetMutableState: has=%v err=%v", has, err)
+	}
+}

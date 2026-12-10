@@ -64,33 +64,34 @@ func InspectStateChangePostingComplement(ctx context.Context, db ethdb.Iteratee)
 	digest := sha256.New()
 	_, _ = digest.Write([]byte("go-tron-posting-complement-v1\x00"))
 	var length [8]byte
-	// Skip the entire posting range, rather than reading its billions of
-	// frames again. Prefix definitions and their lexicographic successor stay
-	// in the schema-owning package.
-	upper := bytes.Clone(stateChangePostingPrefix)
-	for i := len(upper) - 1; i >= 0; i-- {
-		if upper[i] != 255 {
-			upper[i]++
-			upper = upper[:i+1]
-			break
-		}
-		if i == 0 {
-			return report, errors.New("rawdb: posting prefix has no successor")
-		}
+	// Skip both legacy v3 and epoch-prefixed v4 posting ranges without reading
+	// their frames again. v3 sorts strictly before v4.
+	v3Upper := prefixUpperBound(stateChangePostingPrefix)
+	v4Upper := prefixUpperBound(stateChangePostingV4Prefix)
+	if v3Upper == nil || v4Upper == nil {
+		return report, errors.New("rawdb: posting prefix has no successor")
 	}
-	for _, start := range [][]byte{nil, upper} {
+	segments := [3]struct {
+		start []byte
+		stop  []byte
+	}{
+		{start: nil, stop: stateChangePostingPrefix},
+		{start: v3Upper, stop: stateChangePostingV4Prefix},
+		{start: v4Upper, stop: nil},
+	}
+	for _, seg := range segments {
 		if e := ctx.Err(); e != nil {
 			return report, e
 		}
 		e := func() error {
-			it := db.NewIterator(nil, start)
+			it := db.NewIterator(nil, seg.start)
 			defer it.Release()
 			for it.Next() {
 				if e := ctx.Err(); e != nil {
 					return e
 				}
 				key, value := it.Key(), it.Value()
-				if start == nil && bytes.Compare(key, stateChangePostingPrefix) >= 0 {
+				if seg.stop != nil && bytes.Compare(key, seg.stop) >= 0 {
 					break
 				}
 				n := uint64(len(key)) + uint64(len(value))
@@ -206,49 +207,49 @@ func InspectStateChangePostings(ctx context.Context, db ethdb.Iteratee, cutoffs 
 	if err := ctx.Err(); err != nil {
 		return report, err
 	}
-	err := func() error {
-		it := db.NewIterator(stateChangePostingPrefix, nil)
-		defer it.Release()
-		var previous []byte
-		for it.Next() {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			key, value := it.Key(), it.Value()
-			if len(key) != len(stateChangePostingPrefix)+sha256.Size+8 || !bytes.HasPrefix(key, stateChangePostingPrefix) ||
-				len(previous) > 0 && bytes.Compare(key, previous) <= 0 || len(value) > maxStateChangePostingEncodedBytes {
-				return errors.New("rawdb: malformed or unordered census posting")
-			}
-			first := binary.BigEndian.Uint64(key[len(key)-8:])
-			last, refs, err := stateChangePostingLastBlock(first, value)
-			if err != nil {
-				return err
-			}
-			var keyHash [32]byte
-			copy(keyHash[:], key[len(stateChangePostingPrefix):])
-			if err := all.add(key, value, refs, keyHash); err != nil {
-				return err
-			}
-			for i, h := range cutoffs {
-				class := 2
-				if last <= h {
-					class = 0
-				} else if first <= h {
-					class = 1
-				}
-				if err := groups[i][class].add(key, value, refs, keyHash); err != nil {
+	var previous []byte
+	for _, prefix := range [...][]byte{stateChangePostingPrefix, stateChangePostingV4Prefix} {
+		err := func() error {
+			it := db.NewIterator(prefix, nil)
+			defer it.Release()
+			for it.Next() {
+				if err := ctx.Err(); err != nil {
 					return err
 				}
+				key, value := it.Key(), it.Value()
+				_, _, keyHash, first, valid := parseStateChangePostingKey(key)
+				if !valid || !bytes.HasPrefix(key, prefix) ||
+					len(previous) > 0 && bytes.Compare(key, previous) <= 0 || len(value) > maxStateChangePostingEncodedBytes {
+					return errors.New("rawdb: malformed or unordered census posting")
+				}
+				last, refs, err := stateChangePostingLastBlock(first, value)
+				if err != nil {
+					return err
+				}
+				if err := all.add(key, value, refs, keyHash); err != nil {
+					return err
+				}
+				for i, h := range cutoffs {
+					class := 2
+					if last <= h {
+						class = 0
+					} else if first <= h {
+						class = 1
+					}
+					if err := groups[i][class].add(key, value, refs, keyHash); err != nil {
+						return err
+					}
+				}
+				previous = append(previous[:0], key...)
+				if progress != nil && report.All.Frames%65536 == 0 {
+					progress("posting", report.All.Frames, report.All.LogicalBytes)
+				}
 			}
-			previous = append(previous[:0], key...)
-			if progress != nil && report.All.Frames%65536 == 0 {
-				progress("posting", report.All.Frames, report.All.LogicalBytes)
-			}
+			return errors.Join(it.Error(), ctx.Err())
+		}()
+		if err != nil {
+			return report, err
 		}
-		return errors.Join(it.Error(), ctx.Err())
-	}()
-	if err != nil {
-		return report, err
 	}
 	if err := ScanStateChangeKeyDirectory(ctx, db, func(row StateChangeDirectoryCursor) error {
 		n := uint64(len(row.Key))

@@ -363,7 +363,9 @@ func (bc *BlockChain) pruneStateChangePostingChunkMode(ctx context.Context, prun
 		defer view.Close()
 		if limits.LiveFilter != nil {
 			postingPrefix, _, _, _ := rawdb.StateHistoryPostingKeyspaceBounds()
+			v4Prefix, _ := rawdb.StateHistoryPostingV4KeyspaceBounds()
 			view.VisitOverlayKeysWithPrefix(postingPrefix, limits.LiveFilter.AddPostingKey)
+			view.VisitOverlayKeysWithPrefix(v4Prefix, limits.LiveFilter.AddPostingKey)
 		}
 		result, err = rawdb.PruneStagingStateChangeDirectoryChunk(ctx, bc.db, view, cursor, limits)
 		if err != nil {
@@ -379,7 +381,9 @@ func (bc *BlockChain) pruneStateChangePostingChunkMode(ctx context.Context, prun
 		bc.WaitForCommitSettled()
 		if bc.buffer != nil {
 			postingPrefix, _, _, _ := rawdb.StateHistoryPostingKeyspaceBounds()
+			v4Prefix, _ := rawdb.StateHistoryPostingV4KeyspaceBounds()
 			bc.buffer.VisitOverlayKeysWithPrefix(postingPrefix, limits.LiveFilter.AddPostingKey)
+			bc.buffer.VisitOverlayKeysWithPrefix(v4Prefix, limits.LiveFilter.AddPostingKey)
 		}
 	}
 	result, err = rawdb.PruneStaleStateChangePostingChunkContext(ctx, bc.db, prunedThrough, cursor, limits)

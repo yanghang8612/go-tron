@@ -74,7 +74,7 @@ func TestPruneStateChangePostingChunkWholeFramesAndExclusiveResume(t *testing.T)
 	if err != nil || string(value) != "directory marker" {
 		t.Fatalf("directory changed: %q, %v", value, err)
 	}
-	if db.iterators != 3 || db.releases != 3 || db.writes != 3 || db.pointReads != 0 {
+	if db.iterators != 4 || db.releases != 4 || db.writes != 3 || db.pointReads != 0 {
 		t.Fatalf("resource work = %+v", db)
 	}
 }
@@ -143,8 +143,8 @@ func TestPruneStateChangePostingChunkFailuresDoNotAdvance(t *testing.T) {
 			if !errors.Is(err, wantErr) || got.Complete || got.StoppedByBudget || !bytes.Equal(got.NextCursor, resume) || got.RowsDeleted != 0 || got.BytesDeleted != 0 {
 				t.Fatalf("failed chunk = %+v, %v, want %v and unchanged cursor", got, err, wantErr)
 			}
-			if db.releases != 1 || db.closes != 1 {
-				t.Fatalf("leaked resource: releases=%d closes=%d", db.releases, db.closes)
+			if db.releases != db.iterators || db.iterators == 0 || db.closes != 1 {
+				t.Fatalf("leaked resource: iterators=%d releases=%d closes=%d", db.iterators, db.releases, db.closes)
 			}
 			assertPostingChunkExists(t, store, stale, failure != "write-ambiguous")
 			// Retrying the unconfirmed cursor is safe even if the failed write
@@ -386,7 +386,7 @@ func (db *postingChunkTestDB) Has(key []byte) (bool, error) {
 }
 
 func (db *postingChunkTestDB) NewIterator(prefix, start []byte) ethdb.Iterator {
-	if !bytes.Equal(prefix, stateChangePostingPrefix) {
+	if !bytes.Equal(prefix, stateChangePostingPrefix) && !bytes.Equal(prefix, stateChangePostingV4Prefix) {
 		panic(fmt.Sprintf("unexpected non-posting iterator %x", prefix))
 	}
 	db.iterators++

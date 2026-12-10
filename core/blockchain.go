@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -335,11 +336,14 @@ type BlockChain struct {
 	// sync error severity — a write failure at this layer corrupts the
 	// chain regardless of timing.
 	flushQueue             chan uint64
+	flushExpedite          chan struct{}
 	flushPending           *flushBarrier
 	flushWorkerWg          sync.WaitGroup
 	flushClosed            bool
 	flushErr               atomic.Pointer[error]
 	flushSolidifiedOnClose atomic.Bool
+	bufferSoftBytes        atomic.Int64
+	bufferHardBytes        atomic.Int64
 
 	// Async-commit plumbing (default OFF — see SetAsyncCommit). When enabled,
 	// applyBlockWithPlan runs only the foreground half (exec + maintenance +
@@ -691,6 +695,7 @@ func NewBlockChainWithAncient(db ethdb.KeyValueStore, stateDB *state.Database, c
 		config:            config,
 		buffer:            buffer,
 		flushQueue:        make(chan uint64, flushQueueCap),
+		flushExpedite:     make(chan struct{}, 1),
 		flushPending:      newFlushBarrier(),
 		commitDepth:       commitDepth,
 		commitQueue:       make(chan *commitJob, max(0, commitDepth-2)),
@@ -726,6 +731,8 @@ func NewBlockChainWithAncient(db ethdb.KeyValueStore, stateDB *state.Database, c
 		return nil, fmt.Errorf("load cycle reward pending accumulator: %w", err)
 	}
 	bc.lastInsertNano.Store(time.Now().UnixNano())
+	softLimit, hardLimit := BlockBufferBackpressureLimitsForHeapLimit(debug.SetMemoryLimit(-1))
+	bc.SetBufferBackpressureLimits(softLimit, hardLimit)
 
 	// Load genesis
 	genesisBlock, ok, err := rawdb.ReadBlockStrict(chaindb, 0)
@@ -2796,7 +2803,7 @@ func (bc *BlockChain) startFlushWorker() {
 				timer.Reset(flushCoalesceWait)
 				wait = timer.C
 			}
-			cutoff, pending, closed := collectFlushCutoffs(bc.flushQueue, cutoff, wait)
+			cutoff, pending, closed := collectFlushCutoffsWithExpedite(bc.flushQueue, cutoff, wait, bc.flushExpedite)
 			if wait != nil && !timer.Stop() {
 				select {
 				case <-timer.C:
@@ -2816,8 +2823,13 @@ func (bc *BlockChain) startFlushWorker() {
 // cumulative cutoff. wait is nil when work was already queued; tests pass a
 // controllable channel to pin the delayed-arrival behaviour without sleeping.
 func collectFlushCutoffs(queue <-chan uint64, cutoff uint64, wait <-chan time.Time) (uint64, int, bool) {
+	return collectFlushCutoffsWithExpedite(queue, cutoff, wait, nil)
+}
+
+func collectFlushCutoffsWithExpedite(queue <-chan uint64, cutoff uint64, wait <-chan time.Time, expedite <-chan struct{}) (uint64, int, bool) {
 	pending := 1
 	collectionEnd := flushCollectionQueued
+	expedited := false
 	for wait != nil {
 		select {
 		case next, ok := <-queue:
@@ -2829,6 +2841,9 @@ func collectFlushCutoffs(queue <-chan uint64, cutoff uint64, wait <-chan time.Ti
 			if next > cutoff {
 				cutoff = next
 			}
+		case <-expedite:
+			expedited = true
+			wait = nil
 		case <-wait:
 			collectionEnd = flushCollectionTimeout
 			wait = nil
@@ -2845,7 +2860,11 @@ func collectFlushCutoffs(queue <-chan uint64, cutoff uint64, wait <-chan time.Ti
 			cutoff = next
 		}
 	}
-	flushCollectionCounters[collectionEnd].Inc(1)
+	if expedited {
+		flushCollectionExpeditedCounter.Inc(1)
+	} else {
+		flushCollectionCounters[collectionEnd].Inc(1)
+	}
 	return cutoff, pending, false
 }
 
@@ -2894,6 +2913,71 @@ func (bc *BlockChain) runFlushCutoffs(cutoff uint64, pending int) {
 // fallback path we additionally surface the error to the caller so the
 // current applyBlock unwinds (same observable behaviour as the pre-async
 // inline flush).
+const (
+	defaultBufferBackpressureSoftBytes = int64(256 << 20)
+	defaultBufferBackpressureHardBytes = int64(512 << 20)
+	minBufferBackpressureSoftBytes     = int64(32 << 20)
+	minBufferBackpressureHardBytes     = int64(64 << 20)
+	bufferBackpressureFullHeapLimit    = int64(8 << 30)
+)
+
+// BlockBufferBackpressureLimitsForHeapLimit derives soft (expedite async flush)
+// and hard (bounded inline solidified flush) byte thresholds for committed
+// blockbuffer layers from the process GOMEMLIMIT. High-memory hosts (>= 8 GiB
+// or unconstrained) retain 256 MiB / 512 MiB; constrained heaps scale down to
+// 1/32 and 1/16 of GOMEMLIMIT with 32 MiB / 64 MiB floors.
+func BlockBufferBackpressureLimitsForHeapLimit(heapLimitBytes int64) (softBytes, hardBytes int64) {
+	if heapLimitBytes <= 0 || heapLimitBytes == math.MaxInt64 || heapLimitBytes >= bufferBackpressureFullHeapLimit {
+		return defaultBufferBackpressureSoftBytes, defaultBufferBackpressureHardBytes
+	}
+	soft := heapLimitBytes / 32
+	if soft < minBufferBackpressureSoftBytes {
+		soft = minBufferBackpressureSoftBytes
+	} else if soft > defaultBufferBackpressureSoftBytes {
+		soft = defaultBufferBackpressureSoftBytes
+	}
+	hard := heapLimitBytes / 16
+	if hard < minBufferBackpressureHardBytes {
+		hard = minBufferBackpressureHardBytes
+	} else if hard > defaultBufferBackpressureHardBytes {
+		hard = defaultBufferBackpressureHardBytes
+	}
+	if hard < soft*2 {
+		hard = soft * 2
+	}
+	return soft, hard
+}
+
+// SetBufferBackpressureLimits configures the soft/hard byte thresholds for
+// blockbuffer solidified-layer flush backpressure. Zero disables that tier.
+// Only solidified layers (<= latest_solidified_block_num) are ever flushed,
+// strictly preserving multi-SR finality and fork rewindability.
+func (bc *BlockChain) SetBufferBackpressureLimits(softBytes, hardBytes int64) {
+	if bc == nil {
+		return
+	}
+	if softBytes < 0 {
+		softBytes = 0
+	}
+	if hardBytes < 0 {
+		hardBytes = 0
+	}
+	bc.bufferSoftBytes.Store(softBytes)
+	bc.bufferHardBytes.Store(hardBytes)
+	bufferBackpressureSoftLimitGauge.Update(softBytes)
+	bufferBackpressureHardLimitGauge.Update(hardBytes)
+}
+
+func (bc *BlockChain) signalFlushExpedite() {
+	if bc.flushExpedite == nil {
+		return
+	}
+	select {
+	case bc.flushExpedite <- struct{}{}:
+	default:
+	}
+}
+
 func (bc *BlockChain) postFlush(solidified int64) error {
 	if solidified <= 0 {
 		return nil
@@ -2908,8 +2992,46 @@ func (bc *BlockChain) postFlush(solidified int64) error {
 		}
 		return nil
 	}
+	// Byte-size backpressure over committed layers. In normal steady state
+	// totalBytes < softLimit, costing one atomic load. Under heavy block bursts
+	// or constrained GOMEMLIMIT:
+	//  - Hard limit on solidified bytes forces a synchronous flush (strictly
+	//    <= cutoff so unsolidified blocks never flush early).
+	//  - Soft limit on buffered bytes wakes the flush worker out of its
+	//    1920ms coalesce window immediately so solidified layers drain promptly.
+	softLimit := bc.bufferSoftBytes.Load()
+	hardLimit := bc.bufferHardBytes.Load()
+	expedite := false
+	if (softLimit > 0 || hardLimit > 0) && bc.buffer != nil {
+		totalBytes := bc.buffer.BufferedLayersBytes()
+		if (softLimit > 0 && totalBytes >= softLimit) || (hardLimit > 0 && totalBytes >= hardLimit) {
+			solidBytes := bc.buffer.SolidifiedBufferedBytes(cutoff)
+			unsolid := totalBytes - solidBytes
+			if unsolid < 0 {
+				unsolid = 0
+			}
+			bufferBackpressureUnsolidGauge.Update(unsolid)
+			if hardLimit > 0 && solidBytes >= hardLimit {
+				started := time.Now()
+				bufferBackpressureSyncCount.Inc(1)
+				bc.runFlushCutoff(cutoff)
+				bufferBackpressureSyncNanos.Inc(time.Since(started).Nanoseconds())
+				if errPtr := bc.flushErr.Load(); errPtr != nil {
+					return *errPtr
+				}
+				return nil
+			}
+			if softLimit > 0 && solidBytes > 0 {
+				expedite = true
+			}
+		}
+	}
 	select {
 	case bc.flushQueue <- cutoff:
+		if expedite {
+			bufferBackpressureExpediteCount.Inc(1)
+			bc.signalFlushExpedite()
+		}
 		return nil
 	default:
 		flushInlineFull.Inc(1)
@@ -2953,11 +3075,14 @@ func (bc *BlockChain) WaitForFlushSettled() {
 // and equally self-consistent at the last async-flushed block after a crash,
 // so startup can trust the persisted head without any state rebuild.
 func (bc *BlockChain) Close() error {
-	// A snapshot-based history-index pass writes into bc.db after releasing
-	// chainmu. Join it before closing/flushing the database. The stage always
-	// takes this mutex before chainmu, so preserve that lock order here.
+	// Snapshot-based background stage passes (history-index and tx-lookup) hold
+	// MVCC snapshots and write into bc.db after releasing chainmu. Join both
+	// before closing/flushing the database. Both stages always take their stage
+	// mutex before chainmu, so preserve that lock order here.
 	bc.stateHistoryIndexMu.Lock()
 	defer bc.stateHistoryIndexMu.Unlock()
+	bc.transactionLookupStageMu.Lock()
+	defer bc.transactionLookupStageMu.Unlock()
 	// A sync InsertSession may be between batch calls with chainmu free while
 	// still owning an open StateDB/CommitScope. Wait for Finish before the final
 	// buffer Discard and database close. Keep the same writer-gate -> chainmu

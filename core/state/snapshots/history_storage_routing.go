@@ -125,9 +125,40 @@ type storageRoutingMetadataCacheEntry struct {
 
 var sharedStorageRoutingMetadata struct {
 	sync.Mutex
-	entries map[[32]byte]storageRoutingMetadataCacheEntry
-	order   [][32]byte
-	bytes   int
+	entries    map[[32]byte]storageRoutingMetadataCacheEntry
+	order      [][32]byte
+	bytes      int
+	maxEntries int
+	maxBytes   int
+}
+
+func sharedStorageRoutingMetadataLimitsLocked() (int, int) {
+	maxEntries := sharedStorageRoutingMetadata.maxEntries
+	if maxEntries <= 0 {
+		maxEntries = storageRoutingSharedMetadataEntries
+	}
+	maxBytes := sharedStorageRoutingMetadata.maxBytes
+	if maxBytes <= 0 {
+		maxBytes = storageRoutingSharedMetadataMaxBytes
+	}
+	return maxEntries, maxBytes
+}
+
+func resizeSharedStorageRoutingMetadata(maxEntries, maxBytes int) {
+	sharedStorageRoutingMetadata.Lock()
+	defer sharedStorageRoutingMetadata.Unlock()
+	sharedStorageRoutingMetadata.maxEntries = maxEntries
+	sharedStorageRoutingMetadata.maxBytes = maxBytes
+	limEntries, limBytes := sharedStorageRoutingMetadataLimitsLocked()
+	for (len(sharedStorageRoutingMetadata.order) > limEntries || sharedStorageRoutingMetadata.bytes > limBytes) && len(sharedStorageRoutingMetadata.order) > 0 {
+		oldest := sharedStorageRoutingMetadata.order[0]
+		sharedStorageRoutingMetadata.order = sharedStorageRoutingMetadata.order[1:]
+		if old, ok := sharedStorageRoutingMetadata.entries[oldest]; ok {
+			sharedStorageRoutingMetadata.bytes -= old.charge
+			delete(sharedStorageRoutingMetadata.entries, oldest)
+		}
+	}
+	heapCacheStorageRoutingGauge.Update(int64(sharedStorageRoutingMetadata.bytes))
 }
 
 func getSharedStorageRoutingMetadata(digest [32]byte) *storageRoutingMetadata {
@@ -140,18 +171,22 @@ func getSharedStorageRoutingMetadata(digest [32]byte) *storageRoutingMetadata {
 }
 
 func putSharedStorageRoutingMetadata(digest [32]byte, meta *storageRoutingMetadata, charge int) {
-	if meta == nil || charge > storageRoutingSharedMetadataMaxBytes {
+	if meta == nil {
 		return
 	}
 	sharedStorageRoutingMetadata.Lock()
 	defer sharedStorageRoutingMetadata.Unlock()
+	limEntries, limBytes := sharedStorageRoutingMetadataLimitsLocked()
+	if charge > limBytes {
+		return
+	}
 	if sharedStorageRoutingMetadata.entries == nil {
 		sharedStorageRoutingMetadata.entries = make(map[[32]byte]storageRoutingMetadataCacheEntry)
 	}
 	if _, exists := sharedStorageRoutingMetadata.entries[digest]; exists {
 		return
 	}
-	for (len(sharedStorageRoutingMetadata.order) >= storageRoutingSharedMetadataEntries || sharedStorageRoutingMetadata.bytes+charge > storageRoutingSharedMetadataMaxBytes) && len(sharedStorageRoutingMetadata.order) > 0 {
+	for (len(sharedStorageRoutingMetadata.order) >= limEntries || sharedStorageRoutingMetadata.bytes+charge > limBytes) && len(sharedStorageRoutingMetadata.order) > 0 {
 		oldest := sharedStorageRoutingMetadata.order[0]
 		sharedStorageRoutingMetadata.order = sharedStorageRoutingMetadata.order[1:]
 		if old, ok := sharedStorageRoutingMetadata.entries[oldest]; ok {
@@ -162,6 +197,7 @@ func putSharedStorageRoutingMetadata(digest [32]byte, meta *storageRoutingMetada
 	sharedStorageRoutingMetadata.entries[digest] = storageRoutingMetadataCacheEntry{digest: digest, value: meta, charge: charge}
 	sharedStorageRoutingMetadata.order = append(sharedStorageRoutingMetadata.order, digest)
 	sharedStorageRoutingMetadata.bytes += charge
+	heapCacheStorageRoutingGauge.Update(int64(sharedStorageRoutingMetadata.bytes))
 }
 
 func storageRoutingShards(manifest *Manifest) []SegmentRef {

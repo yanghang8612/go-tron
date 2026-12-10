@@ -238,9 +238,40 @@ type accountRoutingMetadataCacheEntry struct {
 
 var sharedAccountRoutingMetadata struct {
 	sync.Mutex
-	entries map[[32]byte]accountRoutingMetadataCacheEntry
-	order   [][32]byte
-	bytes   int
+	entries    map[[32]byte]accountRoutingMetadataCacheEntry
+	order      [][32]byte
+	bytes      int
+	maxEntries int
+	maxBytes   int
+}
+
+func sharedAccountRoutingMetadataLimitsLocked() (int, int) {
+	maxEntries := sharedAccountRoutingMetadata.maxEntries
+	if maxEntries <= 0 {
+		maxEntries = accountRoutingSharedMetadataEntries
+	}
+	maxBytes := sharedAccountRoutingMetadata.maxBytes
+	if maxBytes <= 0 {
+		maxBytes = systemHistoryRoutingMaxBytes
+	}
+	return maxEntries, maxBytes
+}
+
+func resizeSharedAccountRoutingMetadata(maxEntries, maxBytes int) {
+	sharedAccountRoutingMetadata.Lock()
+	defer sharedAccountRoutingMetadata.Unlock()
+	sharedAccountRoutingMetadata.maxEntries = maxEntries
+	sharedAccountRoutingMetadata.maxBytes = maxBytes
+	limEntries, limBytes := sharedAccountRoutingMetadataLimitsLocked()
+	for (len(sharedAccountRoutingMetadata.order) > limEntries || sharedAccountRoutingMetadata.bytes > limBytes) && len(sharedAccountRoutingMetadata.order) > 0 {
+		oldest := sharedAccountRoutingMetadata.order[0]
+		sharedAccountRoutingMetadata.order = sharedAccountRoutingMetadata.order[1:]
+		if old, ok := sharedAccountRoutingMetadata.entries[oldest]; ok {
+			sharedAccountRoutingMetadata.bytes -= old.charge
+			delete(sharedAccountRoutingMetadata.entries, oldest)
+		}
+	}
+	heapCacheAccountRoutingGauge.Update(int64(sharedAccountRoutingMetadata.bytes))
 }
 
 func getSharedAccountRoutingMetadata(digest [32]byte) *accountRoutingMetadata {
@@ -253,18 +284,22 @@ func getSharedAccountRoutingMetadata(digest [32]byte) *accountRoutingMetadata {
 }
 
 func putSharedAccountRoutingMetadata(digest [32]byte, meta *accountRoutingMetadata, charge int) {
-	if meta == nil || charge > systemHistoryRoutingMaxBytes {
+	if meta == nil {
 		return
 	}
 	sharedAccountRoutingMetadata.Lock()
 	defer sharedAccountRoutingMetadata.Unlock()
+	limEntries, limBytes := sharedAccountRoutingMetadataLimitsLocked()
+	if charge > limBytes {
+		return
+	}
 	if sharedAccountRoutingMetadata.entries == nil {
 		sharedAccountRoutingMetadata.entries = make(map[[32]byte]accountRoutingMetadataCacheEntry)
 	}
 	if _, exists := sharedAccountRoutingMetadata.entries[digest]; exists {
 		return
 	}
-	for (len(sharedAccountRoutingMetadata.order) >= accountRoutingSharedMetadataEntries || sharedAccountRoutingMetadata.bytes+charge > systemHistoryRoutingMaxBytes) && len(sharedAccountRoutingMetadata.order) > 0 {
+	for (len(sharedAccountRoutingMetadata.order) >= limEntries || sharedAccountRoutingMetadata.bytes+charge > limBytes) && len(sharedAccountRoutingMetadata.order) > 0 {
 		oldest := sharedAccountRoutingMetadata.order[0]
 		sharedAccountRoutingMetadata.order = sharedAccountRoutingMetadata.order[1:]
 		if old, ok := sharedAccountRoutingMetadata.entries[oldest]; ok {
@@ -275,6 +310,7 @@ func putSharedAccountRoutingMetadata(digest [32]byte, meta *accountRoutingMetada
 	sharedAccountRoutingMetadata.entries[digest] = accountRoutingMetadataCacheEntry{digest: digest, value: meta, charge: charge}
 	sharedAccountRoutingMetadata.order = append(sharedAccountRoutingMetadata.order, digest)
 	sharedAccountRoutingMetadata.bytes += charge
+	heapCacheAccountRoutingGauge.Update(int64(sharedAccountRoutingMetadata.bytes))
 }
 
 type accountRoutingCachedPage struct {

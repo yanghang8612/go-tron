@@ -169,7 +169,8 @@ func TestStagingIndexGCDirectoryExactPresenceAndSeekFailure(t *testing.T) {
 	}
 	assertPostingChunkExists(t, db, stateChangeKeyDirectoryKey(orphan), false)
 	assertPostingChunkExists(t, db, stateChangeKeyDirectoryKey(live), true)
-	if view.seeks != 3 {
-		t.Fatalf("seeks=%d want=3 including failed seek", view.seeks)
+	// 1 failed seek + 1 v3 hit (live) + 1 v3 miss & 1 v4 miss (orphan) = 4 seeks.
+	if view.seeks != 4 {
+		t.Fatalf("seeks=%d want=4 including failed seek and v4 fallback probe", view.seeks)
 	}
 }

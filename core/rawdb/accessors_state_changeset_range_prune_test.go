@@ -311,7 +311,7 @@ func TestDeleteStateDomainChangeRangeUnindexedPostingSemantics(t *testing.T) {
 			}
 			for i, change := range changes {
 				assertPostingChunkExists(t, base, stateChangeSetKey(change.BlockNum, 0), false)
-				posting := stateChangePostingKey(stateChangePostingHash(mustStateDomainChangeLatestKey(t, change)), change.BlockNum)
+				posting := stateChangePostingV4Key(stateChangePostingHash(mustStateDomainChangeLatestKey(t, change)), change.BlockNum)
 				assertPostingChunkExists(t, base, posting, i == 0)
 			}
 		})

@@ -92,6 +92,7 @@ func DirectHistoryRanges() []PhysicalSpaceRange {
 		{"state_history_chunk", stateHistorySharedChunkPrefix},
 		{"state_history_chunk_bucket", stateHistorySharedBucketPrefix},
 		{"state_change_posting", stateChangePostingPrefix},
+		{"state_change_posting_v4", stateChangePostingV4Prefix},
 		{"state_change_directory", stateChangeKeyDirectoryPrefix},
 		{"state_change_owner_spans", stateChangeOwnerSpansPrefix},
 	}
@@ -113,6 +114,7 @@ func IsDirectHistoryKey(key []byte) bool {
 		bytes.HasPrefix(key, stateHistorySharedChunkPrefix) ||
 		bytes.HasPrefix(key, stateHistorySharedBucketPrefix) ||
 		bytes.HasPrefix(key, stateChangePostingPrefix) ||
+		bytes.HasPrefix(key, stateChangePostingV4Prefix) ||
 		bytes.HasPrefix(key, stateChangeKeyDirectoryPrefix) ||
 		bytes.HasPrefix(key, stateChangeOwnerSpansPrefix) ||
 		bytes.Equal(key, []byte(stageProgressPrefixString+string(StageStateHistoryIndex)))
@@ -124,7 +126,7 @@ func IsDirectHistoryKey(key []byte) bool {
 func directHistoryPrefixPartition(prefix []byte) (history, exclusive bool) {
 	for _, family := range [...][]byte{
 		stateChangeSetPrefix, stateTxRangePrefix, stateHistorySharedChunkPrefix,
-		stateHistorySharedBucketPrefix, stateChangePostingPrefix, stateChangeKeyDirectoryPrefix, stateChangeOwnerSpansPrefix,
+		stateHistorySharedBucketPrefix, stateChangePostingPrefix, stateChangePostingV4Prefix, stateChangeKeyDirectoryPrefix, stateChangeOwnerSpansPrefix,
 	} {
 		if bytes.HasPrefix(prefix, family) {
 			return true, true
@@ -145,6 +147,7 @@ func isDirectHistoryKeyString(key string) bool {
 		strings.HasPrefix(key, string(stateHistorySharedChunkPrefix)) ||
 		strings.HasPrefix(key, string(stateHistorySharedBucketPrefix)) ||
 		strings.HasPrefix(key, string(stateChangePostingPrefix)) ||
+		strings.HasPrefix(key, string(stateChangePostingV4Prefix)) ||
 		strings.HasPrefix(key, string(stateChangeKeyDirectoryPrefix)) ||
 		strings.HasPrefix(key, string(stateChangeOwnerSpansPrefix)) ||
 		key == stageProgressPrefixString+string(StageStateHistoryIndex)
@@ -236,6 +239,7 @@ func HotMaintenanceRanges() []PhysicalSpaceRange {
 		{"state_history_chunk", stateHistorySharedChunkPrefix},
 		{"state_history_chunk_bucket", stateHistorySharedBucketPrefix},
 		{"state_change_posting", stateChangePostingPrefix},
+		{"state_change_posting_v4", stateChangePostingV4Prefix},
 		{"state_change_directory", stateChangeKeyDirectoryPrefix},
 		{"state_change_owner_spans", stateChangeOwnerSpansPrefix},
 		{"state_kv_latest", stateKVLatestPrefix},
@@ -311,6 +315,7 @@ func ClassifyPhysicalKeyString(key string) PhysicalKeyFamily {
 	case strings.HasPrefix(key, "state-changeset-v2-"):
 		return PhysicalKeyFamilyStateChangeSet
 	case strings.HasPrefix(key, "state-change-posting-v3-"),
+		strings.HasPrefix(key, "state-change-posting-v4-"),
 		strings.HasPrefix(key, "state-change-keys-v3-"),
 		strings.HasPrefix(key, string(stateChangeOwnerSpansPrefix)):
 		return PhysicalKeyFamilyStateChangeIndex
@@ -605,7 +610,7 @@ var (
 	// Key: state-change-owner-spans-v1- || blockNum BE64
 	stateChangeOwnerSpansPrefix = []byte("state-change-owner-spans-v1-")
 
-	// stateChangePostingPrefix is the compact exact-key history index. The
+	// stateChangePostingPrefix is the compact exact-key history index (v3). The
 	// SHA-256 digest narrows a lookup to candidate blocks; readers must still
 	// compare the original latest key reconstructed from the authoritative
 	// changeset before reporting a match.
@@ -613,6 +618,17 @@ var (
 	// Key:   state-change-posting-v3- || sha256(latest_row_key) || firstBlock u64
 	// Value: version byte || count uvarint || ascending block deltas uvarint
 	stateChangePostingPrefix = []byte("state-change-posting-v3-")
+
+	// stateChangePostingV4Prefix is the epoch-prefixed exact-key history index.
+	// Grouping posting frames by big-endian epoch (blockNum / 65536) allows
+	// wholly expired epochs to be dropped in O(1) via a single DeleteRange
+	// instead of scanning and tombstoning the full SHA-256 keyspace. Frames
+	// never cross an epoch boundary. Legacy v3 rows remain readable and
+	// drainable seamlessly alongside v4.
+	//
+	// Key:   state-change-posting-v4- || epoch u64 BE || sha256(latest_row_key) || firstBlock u64 BE
+	// Value: version byte || count uvarint || ascending block deltas uvarint
+	stateChangePostingV4Prefix = []byte("state-change-posting-v4-")
 
 	// stateChangeKeyDirectoryPrefix retains logical-prefix history queries
 	// without repeating the original latest key once per changed block.

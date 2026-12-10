@@ -40,8 +40,25 @@ var (
 // cross-request hit still reads and hashes CURRENT physical bytes first.
 var sharedSystemHistoryRouting struct {
 	sync.Mutex
-	digest [32]byte
-	value  *systemHistoryRouting
+	digest   [32]byte
+	value    *systemHistoryRouting
+	charge   int
+	maxBytes int
+}
+
+func resizeSharedSystemHistoryRouting(maxBytes int) {
+	sharedSystemHistoryRouting.Lock()
+	defer sharedSystemHistoryRouting.Unlock()
+	sharedSystemHistoryRouting.maxBytes = maxBytes
+	lim := maxBytes
+	if lim <= 0 {
+		lim = systemHistoryRoutingMaxBytes
+	}
+	if sharedSystemHistoryRouting.charge > lim {
+		sharedSystemHistoryRouting.digest = [32]byte{}
+		sharedSystemHistoryRouting.value = nil
+		sharedSystemHistoryRouting.charge = 0
+	}
 }
 
 type systemHistoryRouting struct {
@@ -225,10 +242,17 @@ func readSystemHistoryRoutingSelected(ctx context.Context, dir string, ref Segme
 	for key, members := range decoded.keys {
 		charge += len(key) + len(members)
 	}
-	if wanted == nil && charge <= systemHistoryRoutingMaxBytes {
+	if wanted == nil {
 		sharedSystemHistoryRouting.Lock()
-		sharedSystemHistoryRouting.digest = digest
-		sharedSystemHistoryRouting.value = decoded
+		lim := sharedSystemHistoryRouting.maxBytes
+		if lim <= 0 {
+			lim = systemHistoryRoutingMaxBytes
+		}
+		if charge <= lim {
+			sharedSystemHistoryRouting.digest = digest
+			sharedSystemHistoryRouting.value = decoded
+			sharedSystemHistoryRouting.charge = charge
+		}
 		sharedSystemHistoryRouting.Unlock()
 	}
 	return decoded, nil

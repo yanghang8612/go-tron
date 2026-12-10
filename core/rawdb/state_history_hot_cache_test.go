@@ -31,7 +31,7 @@ func (v *hotCacheCountingView) Get(key []byte) ([]byte, error) {
 }
 
 func (v *hotCacheCountingView) NewIterator(prefix, start []byte) ethdb.Iterator {
-	if bytes.HasPrefix(prefix, stateChangePostingPrefix) {
+	if isStateChangePostingKeyPrefix(prefix) {
 		v.postingSeeks++
 	}
 	if bytes.Equal(prefix, stateChangeSetPrefix) {

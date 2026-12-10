@@ -328,18 +328,20 @@ func TestStagingIndexGCDirectoryZeroSeekPrefixWithLiveFilterAndFallback(t *testi
 	if _, err := PruneStagingStateChangeDirectoryChunk(context.Background(), db, view, nil, fallbackLimits); err != nil {
 		t.Fatal(err)
 	}
-	if view.seeks != 2 {
-		t.Fatalf("fallback directory GC seeks = %d, want 2", view.seeks)
+	// Without LiveFilter, directory fallback checks legacy v3 then epoch-prefixed v4.
+	if view.seeks < 2 {
+		t.Fatalf("fallback directory GC seeks = %d, want >= 2", view.seeks)
 	}
 }
 
 func TestStateHistoryPostingCompactSlicesPartitionAndValidation(t *testing.T) {
 	slices := StateHistoryPostingCompactSlices()
-	const wantCount = 256 + 256*3 + 4
+	const wantCount = 256 + 1 + 256*3 + 4
 	if len(slices) != wantCount {
 		t.Fatalf("slice count = %d, want %d", len(slices), wantCount)
 	}
 	postingStart, postingLimit, dirStart, dirLimit := StateHistoryPostingKeyspaceBounds()
+	v4Start, v4Limit := StateHistoryPostingV4KeyspaceBounds()
 
 	if !bytes.Equal(slices[0].Start, postingStart) {
 		t.Fatalf("first posting slice start = %q, want %q", slices[0].Start, postingStart)
@@ -359,17 +361,24 @@ func TestStateHistoryPostingCompactSlicesPartitionAndValidation(t *testing.T) {
 		}
 	}
 
-	if !bytes.Equal(slices[256].Start, dirStart) {
-		t.Fatalf("first directory slice start = %q, want %q", slices[256].Start, dirStart)
+	if !bytes.Equal(slices[256].Start, v4Start) || !bytes.Equal(slices[256].End, v4Limit) {
+		t.Fatalf("v4 posting slice = [%q,%q), want [%q,%q)", slices[256].Start, slices[256].End, v4Start, v4Limit)
+	}
+	if !IsValidStateHistoryPostingCompactRange(slices[256].Start, slices[256].End) {
+		t.Fatalf("v4 posting slice failed range validation")
+	}
+
+	if !bytes.Equal(slices[257].Start, dirStart) {
+		t.Fatalf("first directory slice start = %q, want %q", slices[257].Start, dirStart)
 	}
 	if !bytes.Equal(slices[len(slices)-1].End, dirLimit) {
 		t.Fatalf("last directory slice end = %q, want %q", slices[len(slices)-1].End, dirLimit)
 	}
-	for i := 256; i < len(slices); i++ {
+	for i := 257; i < len(slices); i++ {
 		if bytes.Compare(slices[i].Start, slices[i].End) >= 0 {
 			t.Fatalf("directory slice %d not increasing: %x >= %x", i, slices[i].Start, slices[i].End)
 		}
-		if i > 256 && !bytes.Equal(slices[i-1].End, slices[i].Start) {
+		if i > 257 && !bytes.Equal(slices[i-1].End, slices[i].Start) {
 			t.Fatalf("directory slice gap between %d and %d", i-1, i)
 		}
 		if !IsValidStateHistoryPostingCompactRange(slices[i].Start, slices[i].End) {

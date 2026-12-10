@@ -1184,7 +1184,8 @@ func gtron(ctx *cli.Context) error {
 		closeStores()
 		return fmt.Errorf("open state snapshots: %w", err)
 	}
-	stateSnapshotManager.EnableImmutableReadCache(statesnapshots.DefaultImmutableReadCacheConfigForRuntime())
+	snapshotHeapBudget := statesnapshots.ApplySnapshotHeapCacheBudgetForRuntime()
+	stateSnapshotManager.EnableImmutableReadCache(snapshotHeapBudget.ImmutableReadCache)
 	ancientReader = rawdb.NewFallbackAncientReader(ancientReader, stateSnapshotManager)
 
 	// Setup genesis (idempotent)

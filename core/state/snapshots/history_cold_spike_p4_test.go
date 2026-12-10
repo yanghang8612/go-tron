@@ -936,8 +936,8 @@ func TestP4CacheBudgetAndReadAheadConstants(t *testing.T) {
 	if DefaultImmutableAccessorCacheReaders != 2048 {
 		t.Fatalf("DefaultImmutableAccessorCacheReaders = %d, want 2048", DefaultImmutableAccessorCacheReaders)
 	}
-	if DefaultImmutableAccessorCacheBytes != 128<<20 {
-		t.Fatalf("DefaultImmutableAccessorCacheBytes = %d, want 128 MiB", DefaultImmutableAccessorCacheBytes)
+	if DefaultImmutableAccessorCacheBytes != 256<<20 {
+		t.Fatalf("DefaultImmutableAccessorCacheBytes = %d, want 256 MiB", DefaultImmutableAccessorCacheBytes)
 	}
 	if immutableStorageRoutingMaxOpenFiles != 512 {
 		t.Fatalf("immutableStorageRoutingMaxOpenFiles = %d, want 512", immutableStorageRoutingMaxOpenFiles)

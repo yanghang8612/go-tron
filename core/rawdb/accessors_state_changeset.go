@@ -1346,7 +1346,7 @@ func deleteStateDomainChanges(db stateKVLatestStore, blockNum uint64, skipPostin
 	var postingDeduper stateChangePostingDeduper
 	postingDeduper.Reset()
 	latestKeyScratch := make([]byte, 0, 128)
-	postingKeyScratch := make([]byte, 0, len(stateChangePostingPrefix)+sha256.Size+8)
+	postingKeyScratch := make([]byte, 0, len(stateChangePostingV4Prefix)+8+sha256.Size+8)
 	if err := iteratePhysicalStateDomainChangesBorrowed(db, blockNum, func(change *StateDomainChange) (bool, error) {
 		if skipPostingDelete {
 			return true, nil

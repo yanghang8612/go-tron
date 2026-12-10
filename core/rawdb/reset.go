@@ -83,6 +83,7 @@ var resetMutablePrefixes = [][]byte{
 	syncStagedBlockPrefix,
 	stateTxRangePrefix,
 	stateChangePostingPrefix,
+	stateChangePostingV4Prefix,
 	stateChangeKeyDirectoryPrefix,
 	stateCommitmentBranchPrefix,
 	stateCommitmentBranchDeltaPrefix,

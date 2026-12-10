@@ -946,7 +946,8 @@ type Buffer struct {
 	// maxInflight bounds how many layers may be in flight at once. Zero is
 	// treated as 1 (single-active, the default). BeginBlock panics past it,
 	// preserving the legacy double-Begin guard in the default configuration.
-	maxInflight int
+	maxInflight   int
+	bufferedBytes atomic.Int64
 }
 
 // ReadSnapshot pins both halves of one logical Buffer view: the immutable
@@ -1670,7 +1671,37 @@ func (b *Buffer) publishReadViewLocked() {
 	for _, l := range b.layers {
 		totalBytes += l.approxBytes.Load()
 	}
+	b.bufferedBytes.Store(totalBytes)
 	bufferedLayersBytesGauge.Update(totalBytes)
+}
+
+// BufferedLayersBytes returns the approximate heap byte size of all currently
+// committed, not-yet-flushed buffer layers. O(1) lock-free read.
+func (b *Buffer) BufferedLayersBytes() int64 {
+	if b == nil {
+		return 0
+	}
+	return b.bufferedBytes.Load()
+}
+
+// SolidifiedBufferedBytes returns the approximate heap byte size of committed
+// buffer layers whose block number is <= cutoff. Layers above cutoff remain
+// unsolidified and are excluded so callers never trigger premature finality
+// flushes based on unsolidified memory alone.
+func (b *Buffer) SolidifiedBufferedBytes(cutoff uint64) int64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	var total int64
+	for _, l := range b.layers {
+		if l.number > cutoff {
+			break
+		}
+		total += l.approxBytes.Load()
+	}
+	return total
 }
 
 // loadReadView supports Buffer's zero value for tests and lightweight wrappers:

@@ -125,8 +125,12 @@ func dbCompactStateHistoryCmd(ctx *cli.Context) error {
 		return fmt.Errorf("compact state changesets: %w", err)
 	}
 	postingStart, postingLimit, directoryStart, directoryLimit := rawdb.StateHistoryPostingKeyspaceBounds()
+	postingV4Start, postingV4Limit := rawdb.StateHistoryPostingV4KeyspaceBounds()
 	if err := compactKeyRangeWithHeartbeat(db, "state-change-posting-v3-*", postingStart, postingLimit, ctx.Duration("progress"), errWriter); err != nil {
 		return fmt.Errorf("compact state change postings: %w", err)
+	}
+	if err := compactKeyRangeWithHeartbeat(db, "state-change-posting-v4-*", postingV4Start, postingV4Limit, ctx.Duration("progress"), errWriter); err != nil {
+		return fmt.Errorf("compact state change v4 postings: %w", err)
 	}
 	if err := compactKeyRangeWithHeartbeat(db, "state-change-keys-v3-*", directoryStart, directoryLimit, ctx.Duration("progress"), errWriter); err != nil {
 		return fmt.Errorf("compact state change key directory: %w", err)

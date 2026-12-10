@@ -121,14 +121,16 @@ func (f *StateChangeLivePostingFilter) MayContainHash(hash [sha256.Size]byte) bo
 }
 
 // AddPostingKey extracts the 32-byte SHA-256 hash from a valid physical
-// state-change posting key and adds it to the filter. Non-posting or malformed
-// keys are ignored.
+// state-change posting key (legacy v3 or epoch-prefixed v4) and adds it to the
+// filter. Non-posting or malformed keys are ignored.
 func (f *StateChangeLivePostingFilter) AddPostingKey(key []byte) {
-	if f == nil || !IsValidStateChangePostingCursor(key) {
+	if f == nil {
 		return
 	}
-	var hash [sha256.Size]byte
-	copy(hash[:], key[len(stateChangePostingPrefix):len(stateChangePostingPrefix)+sha256.Size])
+	_, _, hash, _, ok := parseStateChangePostingKey(key)
+	if !ok {
+		return
+	}
 	f.AddHash(hash)
 }
 

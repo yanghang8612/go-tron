@@ -125,15 +125,19 @@ func (f postingPruneGuardFixture) prune(ctx context.Context, anchor common.Hash,
 
 func postingPruneGuardRows(t *testing.T, db ethdb.Iteratee) [][]byte {
 	t.Helper()
-	prefix, _, _, _ := rawdb.StateHistoryPostingKeyspaceBounds()
-	it := db.NewIterator(prefix, nil)
-	defer it.Release()
+	v3Prefix, _, _, _ := rawdb.StateHistoryPostingKeyspaceBounds()
+	v4Prefix, _ := rawdb.StateHistoryPostingV4KeyspaceBounds()
 	var rows [][]byte
-	for it.Next() {
-		rows = append(rows, bytes.Clone(it.Key()))
-	}
-	if err := it.Error(); err != nil {
-		t.Fatal(err)
+	for _, prefix := range [][]byte{v3Prefix, v4Prefix} {
+		it := db.NewIterator(prefix, nil)
+		for it.Next() {
+			rows = append(rows, bytes.Clone(it.Key()))
+		}
+		err := it.Error()
+		it.Release()
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	return rows
 }
@@ -530,14 +534,18 @@ func TestStateChangePostingLiveFilterRaceSafetyPreSweepAndMidSweep(t *testing.T)
 			if err := rawdb.WriteStateDomainChangePostingIndex(tmp, ch); err != nil {
 				t.Fatal(err)
 			}
-			var postingKey []byte
+			var (
+				postingKey  []byte
+				postingHash [32]byte
+			)
 			if err := rawdb.ScanStateChangePostingFrames(context.Background(), tmp, func(row rawdb.StateChangePostingFrameCursor) error {
 				postingKey = bytes.Clone(row.Key)
+				postingHash = row.Hash
 				return nil
 			}); err != nil {
 				t.Fatal(err)
 			}
-			firstHashByte := postingKey[len("state-change-posting-v3-")]
+			firstHashByte := postingHash[0]
 			if err := tmp.Delete(postingKey); err != nil {
 				t.Fatal(err)
 			}
@@ -568,9 +576,14 @@ func TestStateChangePostingLiveFilterRaceSafetyPreSweepAndMidSweep(t *testing.T)
 	// so ZERO durable postings exist for them, and put their ONLY live postings
 	// inside committed bc.buffer layers!
 	preOverlayHashes := map[[32]byte]struct{}{}
+	v4Prefix, _ := rawdb.StateHistoryPostingV4KeyspaceBounds()
 	for _, k := range [][]byte{preOverlayFlushedKey, preOverlayKeptKey} {
 		var h [32]byte
-		copy(h[:], k[len("state-change-posting-v3-"):len("state-change-posting-v3-")+32])
+		if bytes.HasPrefix(k, v4Prefix) {
+			copy(h[:], k[len(v4Prefix)+8:len(v4Prefix)+8+32])
+		} else {
+			copy(h[:], k[len("state-change-posting-v3-"):len("state-change-posting-v3-")+32])
+		}
 		preOverlayHashes[h] = struct{}{}
 	}
 	for _, ch := range []*rawdb.StateDomainChange{preOverlayFlushedCh, preOverlayKeptCh} {

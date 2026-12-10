@@ -93,6 +93,7 @@ var inspectPrefixes = []inspectKeyspace{
 	{name: "legacy-state-account-latest-v2", pattern: "state-account-latest-v2-*", prefix: []byte("state-account-latest-v2-")},
 	{name: "state-kv-generation", pattern: "state-kv-generation-v2-*", prefix: stateKVGenerationPrefix},
 	{name: "state-change-posting", pattern: "state-change-posting-v3-*", prefix: stateChangePostingPrefix},
+	{name: "state-change-posting-v4", pattern: "state-change-posting-v4-*", prefix: stateChangePostingV4Prefix},
 	{name: "state-change-key-directory", pattern: "state-change-keys-v3-*", prefix: stateChangeKeyDirectoryPrefix},
 	{name: "state-changeset", pattern: "state-changeset-v2-*", prefix: stateChangeSetPrefix},
 	{name: "state-history-shared-chunk", pattern: "state-history-chunk-v1-*", prefix: stateHistorySharedChunkPrefix},

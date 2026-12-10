@@ -143,10 +143,10 @@ func (cfg ImmutableReadCacheConfig) TotalBudgetBytes() int {
 
 // ImmutableReadCacheConfigForHeapLimit coordinates the immutable cold-history
 // read cache budget with the process Go heap limit (GOMEMLIMIT). It reserves
-// at most 10% of heapLimitBytes, clamped to [64 MiB, default 464 MiB], so
+// at most 10% of heapLimitBytes, clamped to [64 MiB, default 592 MiB], so
 // memory-constrained full/minimal nodes stay comfortably inside GOMEMLIMIT
-// while high-memory nodes (>= 4.64 GiB, e.g. GOMEMLIMIT=8GiB) keep the full
-// 464 MiB production defaults unchanged.
+// while high-memory nodes (>= 5.92 GiB, e.g. GOMEMLIMIT=8GiB) keep the full
+// 592 MiB production defaults unchanged.
 func ImmutableReadCacheConfigForHeapLimit(heapLimitBytes int64) ImmutableReadCacheConfig {
 	def := DefaultImmutableReadCacheConfig()
 	if heapLimitBytes <= 0 || heapLimitBytes == math.MaxInt64 {

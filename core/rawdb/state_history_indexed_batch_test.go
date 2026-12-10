@@ -148,7 +148,7 @@ type shortWindowCountView struct {
 }
 
 func (v *shortWindowCountView) NewIterator(prefix, start []byte) ethdb.Iterator {
-	if bytes.HasPrefix(prefix, stateChangePostingPrefix) {
+	if isStateChangePostingKeyPrefix(prefix) {
 		v.postings++
 	}
 	return v.StateHistoryReadView.NewIterator(prefix, start)

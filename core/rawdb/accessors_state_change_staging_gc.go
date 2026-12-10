@@ -3,7 +3,6 @@ package rawdb
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"time"
@@ -53,18 +52,17 @@ func stagingIndexGCChunk(ctx context.Context, db ethdb.KeyValueStore, view Stagi
 	if ctx == nil || db == nil || limits.MaxScannedRows == 0 || limits.MaxScannedBytes == 0 || limits.MaxDeleteBytes == 0 || limits.MaxDuration <= 0 {
 		return result, errors.New("rawdb: invalid staging index GC context/store/limits")
 	}
-	prefix := stateChangePostingPrefix
+	var afterIsV4 bool
 	if directory {
-		prefix = stateChangeKeyDirectoryPrefix
-	}
-	validKey := func(key []byte) bool {
-		if !bytes.HasPrefix(key, prefix) || len(key) <= len(prefix) || len(key) > 16<<20 {
-			return false
+		if len(after) != 0 && (!bytes.HasPrefix(after, stateChangeKeyDirectoryPrefix) || len(after) <= len(stateChangeKeyDirectoryPrefix) || len(after) > 16<<20) {
+			return result, errors.New("rawdb: invalid staging index GC cursor")
 		}
-		return directory || len(key) == len(prefix)+sha256.Size+8
-	}
-	if len(after) != 0 && !validKey(after) {
-		return result, errors.New("rawdb: invalid staging index GC cursor")
+	} else if len(after) != 0 {
+		var ok bool
+		afterIsV4, _, _, _, ok = parseStateChangePostingKey(after)
+		if !ok {
+			return result, errors.New("rawdb: invalid staging index GC cursor")
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -74,42 +72,47 @@ func stagingIndexGCChunk(ctx context.Context, db ethdb.KeyValueStore, view Stagi
 	defer batch.Close()
 	next := bytes.Clone(after)
 	var deleted, deletedBytes uint64
+	var v4EpochsDropped, v4RangeDeletes uint64
 	var complete, bounded bool
-	err = func() error {
-		var start []byte
-		if len(after) != 0 {
-			start = after[len(prefix):]
-		}
-		it := db.NewIterator(prefix, start)
-		defer it.Release()
-		for {
-			if err := ctx.Err(); err != nil {
-				return err
+	budgetReached := func() bool {
+		return result.RowsScanned > 0 && (result.RowsScanned >= limits.MaxScannedRows || result.BytesScanned >= limits.MaxScannedBytes || deletedBytes >= limits.MaxDeleteBytes || time.Since(started) >= limits.MaxDuration)
+	}
+	if directory {
+		prefix := stateChangeKeyDirectoryPrefix
+		err = func() error {
+			var start []byte
+			if len(after) != 0 {
+				start = after[len(prefix):]
 			}
-			if result.RowsScanned > 0 && (result.RowsScanned >= limits.MaxScannedRows || result.BytesScanned >= limits.MaxScannedBytes || deletedBytes >= limits.MaxDeleteBytes || time.Since(started) >= limits.MaxDuration) {
-				bounded = true
-				break
-			}
-			if !it.Next() {
-				complete = true
-				break
-			}
-			key, value := it.Key(), it.Value()
-			if bytes.Equal(key, after) {
-				continue
-			}
-			result.RowsScanned++
-			cost := uint64(len(key)) + uint64(len(value))
-			result.BytesScanned += cost
-			if !validKey(key) || bytes.Compare(key, after) <= 0 {
-				return errors.New("rawdb: malformed staging index GC key")
-			}
-			remove := false
-			if directory {
+			it := db.NewIterator(prefix, start)
+			defer it.Release()
+			for {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if budgetReached() {
+					bounded = true
+					break
+				}
+				if !it.Next() {
+					complete = true
+					break
+				}
+				key, value := it.Key(), it.Value()
+				if bytes.Equal(key, after) {
+					continue
+				}
+				result.RowsScanned++
+				cost := uint64(len(key)) + uint64(len(value))
+				result.BytesScanned += cost
+				if !bytes.HasPrefix(key, prefix) || len(key) <= len(prefix) || len(key) > 16<<20 || bytes.Compare(key, after) <= 0 {
+					return errors.New("rawdb: malformed staging index GC key")
+				}
 				if len(value) != 0 {
 					return errors.New("rawdb: malformed staging directory value")
 				}
 				hash := stateChangePostingHash(key[len(prefix):])
+				remove := false
 				if limits.LiveFilter != nil {
 					remove = !limits.LiveFilter.MayContainHash(hash)
 				} else {
@@ -126,34 +129,164 @@ func stagingIndexGCChunk(ctx context.Context, db ethdb.KeyValueStore, view Stagi
 						if _, _, err := stateChangePostingLastBlock(binary.BigEndian.Uint64(postingKey[len(postingPrefix):]), postingValue); err != nil {
 							return err
 						}
+					} else {
+						v4Key, v4Val, v4Present, v4Err := hasStateChangePostingV4InPrefixSeeker(view, hash)
+						if v4Err != nil {
+							return v4Err
+						}
+						if v4Present {
+							result.BytesScanned += uint64(len(v4Key)) + uint64(len(v4Val))
+							present = true
+						}
 					}
 					remove = !present
 				}
-			} else {
-				if len(value) > maxStateChangePostingEncodedBytes {
-					return errors.New("rawdb: oversized staging posting")
+				if remove {
+					if err := batch.Delete(key); err != nil {
+						return err
+					}
+					deleted++
+					deletedBytes += cost
 				}
-				first := binary.BigEndian.Uint64(key[len(key)-8:])
-				last, _, err := stateChangePostingLastBlock(first, value)
-				if err != nil {
-					return err
-				}
-				remove = first >= StateHistoryChunkBucketBlocks && last <= through
-				if !remove && limits.LiveFilter != nil {
-					limits.LiveFilter.AddPostingKey(key)
-				}
+				next = append(next[:0], key...)
 			}
-			if remove {
-				if err := batch.Delete(key); err != nil {
-					return err
+			return it.Error()
+		}()
+	} else {
+		v3Done := afterIsV4
+		if !afterIsV4 {
+			err = func() error {
+				var start []byte
+				if len(after) != 0 {
+					start = after[len(stateChangePostingPrefix):]
 				}
-				deleted++
-				deletedBytes += cost
-			}
-			next = append(next[:0], key...)
+				it := db.NewIterator(stateChangePostingPrefix, start)
+				defer it.Release()
+				for {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					if budgetReached() {
+						bounded = true
+						return nil
+					}
+					if !it.Next() {
+						v3Done = true
+						return it.Error()
+					}
+					key, value := it.Key(), it.Value()
+					if bytes.Equal(key, after) {
+						continue
+					}
+					result.RowsScanned++
+					cost := uint64(len(key)) + uint64(len(value))
+					result.BytesScanned += cost
+					isV4, _, hash, first, valid := parseStateChangePostingKey(key)
+					if !valid || isV4 || bytes.Compare(key, after) <= 0 {
+						return errors.New("rawdb: malformed staging index GC key")
+					}
+					if len(value) > maxStateChangePostingEncodedBytes {
+						return errors.New("rawdb: oversized staging posting")
+					}
+					last, _, err := stateChangePostingLastBlock(first, value)
+					if err != nil {
+						return err
+					}
+					remove := first >= StateHistoryChunkBucketBlocks && last <= through
+					if !remove && limits.LiveFilter != nil {
+						limits.LiveFilter.AddHash(hash)
+					}
+					if remove {
+						if err := batch.Delete(key); err != nil {
+							return err
+						}
+						deleted++
+						deletedBytes += cost
+					}
+					next = append(next[:0], key...)
+				}
+			}()
 		}
-		return it.Error()
-	}()
+		if err == nil && !bounded && v3Done {
+			// Staging GC retains bucket 0 (blocks 0..1023, inside epoch 0), so
+			// O(1) epoch DeleteRange starts at epoch 1 and covers [1, expiredEndEpoch).
+			expiredEndEpoch := stateChangePostingExpiredEndEpoch(through)
+			if !afterIsV4 && expiredEndEpoch > 1 {
+				dropped, didRange, dropErr := pruneStateChangePostingV4EpochRange(ctx, db, 1, expiredEndEpoch)
+				if dropErr != nil {
+					err = dropErr
+				} else if didRange {
+					v4EpochsDropped += dropped
+					v4RangeDeletes++
+				}
+			}
+			if err == nil {
+				err = func() error {
+					var start []byte
+					if afterIsV4 {
+						start = after[len(stateChangePostingV4Prefix):]
+					}
+					it := db.NewIterator(stateChangePostingV4Prefix, start)
+					defer it.Release()
+					for {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						if budgetReached() {
+							bounded = true
+							return nil
+						}
+						if !it.Next() {
+							complete = true
+							return it.Error()
+						}
+						key, value := it.Key(), it.Value()
+						if bytes.Equal(key, after) {
+							continue
+						}
+						result.RowsScanned++
+						cost := uint64(len(key)) + uint64(len(value))
+						result.BytesScanned += cost
+						isV4, epoch, hash, first, valid := parseStateChangePostingKey(key)
+						if !valid || !isV4 || bytes.Compare(key, after) <= 0 {
+							return errors.New("rawdb: malformed staging index GC key")
+						}
+						if epoch > expiredEndEpoch {
+							if limits.LiveFilter == nil {
+								complete = true
+								return nil
+							}
+							limits.LiveFilter.AddHash(hash)
+							next = append(next[:0], key...)
+							continue
+						}
+						if len(value) > maxStateChangePostingEncodedBytes {
+							return errors.New("rawdb: oversized staging posting")
+						}
+						last, _, err := stateChangePostingLastBlock(first, value)
+						if err != nil {
+							return err
+						}
+						if StateChangePostingEpoch(last) != epoch {
+							return errors.New("rawdb: malformed staging index GC key")
+						}
+						remove := first >= StateHistoryChunkBucketBlocks && last <= through
+						if !remove && limits.LiveFilter != nil {
+							limits.LiveFilter.AddHash(hash)
+						}
+						if remove {
+							if err := batch.Delete(key); err != nil {
+								return err
+							}
+							deleted++
+							deletedBytes += cost
+						}
+						next = append(next[:0], key...)
+					}
+				}()
+			}
+		}
+	}
 	result.ScanDuration = time.Since(started)
 	if err != nil {
 		return result, err
@@ -171,5 +304,6 @@ func stagingIndexGCChunk(ctx context.Context, db ethdb.KeyValueStore, view Stagi
 	result.WriteDuration = time.Since(writeStarted)
 	result.NextCursor, result.Complete, result.StoppedByBudget = next, complete, bounded
 	result.RowsDeleted, result.BytesDeleted = deleted, deletedBytes
+	result.V4EpochsDropped, result.V4RangeDeletes = v4EpochsDropped, v4RangeDeletes
 	return result, nil
 }

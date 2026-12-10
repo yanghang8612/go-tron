@@ -31,32 +31,48 @@ func StateHistoryPostingKeyspaceBounds() (postingStart, postingLimit, directoryS
 		append([]byte(nil), stateChangeKeyDirectoryPrefix...), prefixUpperBound(stateChangeKeyDirectoryPrefix)
 }
 
+// StateHistoryPostingV4KeyspaceBounds returns the half-open key range occupied
+// by epoch-prefixed v4 state-change postings.
+func StateHistoryPostingV4KeyspaceBounds() (postingV4Start, postingV4Limit []byte) {
+	return append([]byte(nil), stateChangePostingV4Prefix...), prefixUpperBound(stateChangePostingV4Prefix)
+}
+
 // IsValidStateHistoryPostingCompactRange reports whether [start, limit) is a
-// non-empty half-open key range strictly contained within either the posting or
-// key-directory keyspace.
+// non-empty half-open key range strictly contained within the v3 posting, v4
+// posting, or key-directory keyspace.
 func IsValidStateHistoryPostingCompactRange(start, limit []byte) bool {
 	if len(start) == 0 || len(limit) == 0 || bytes.Compare(start, limit) >= 0 {
 		return false
 	}
 	postingStart, postingLimit, dirStart, dirLimit := StateHistoryPostingKeyspaceBounds()
+	v4Start, v4Limit := StateHistoryPostingV4KeyspaceBounds()
 	inPosting := bytes.Compare(start, postingStart) >= 0 && bytes.Compare(limit, postingLimit) <= 0
+	inPostingV4 := bytes.Compare(start, v4Start) >= 0 && bytes.Compare(limit, v4Limit) <= 0
 	inDirectory := bytes.Compare(start, dirStart) >= 0 && bytes.Compare(limit, dirLimit) <= 0
-	return inPosting || inDirectory
+	return inPosting || inPostingV4 || inDirectory
 }
 
-// StateHistoryPostingCompactSlices partitions both state-change-posting-v3-*
-// and state-change-keys-v3-* into bounded disjoint half-open compaction slices
-// so online idle compaction can reclaim tombstoned SSTs incrementally and stop
-// promptly between slices.
+// StateHistoryPostingCompactSlices partitions state-change-posting-v3-*,
+// state-change-posting-v4-*, and state-change-keys-v3-* into bounded disjoint
+// half-open compaction slices so online idle compaction can reclaim tombstoned
+// SSTs incrementally and stop promptly between slices.
 //
-// Posting keys start with a uniform 32-byte SHA-256 digest and split cleanly on
-// the first digest byte into 256 equal slices. Directory keys embed the latest
-// schema prefix ("kv3-", "state-account-latest-v1-", "state-kv-generation-v2-")
-// before the 20-byte AccountID, so each known sub-prefix splits into 256 slices
-// on AccountID[0] while residual boundary gaps preserve 100% keyspace coverage.
+// Legacy v3 posting keys start with a uniform 32-byte SHA-256 digest and split
+// cleanly on the first digest byte into 256 equal slices. Epoch-prefixed v4
+// posting keys reclaim expired epochs via DeleteRange and compact as one coarse
+// range. Directory keys embed the latest schema prefix ("kv3-",
+// "state-account-latest-v1-", "state-kv-generation-v2-") before the 20-byte
+// AccountID, so each known sub-prefix splits into 256 slices on AccountID[0]
+// while residual boundary gaps preserve 100% keyspace coverage.
 func StateHistoryPostingCompactSlices() []PhysicalSpaceRange {
-	slices := make([]PhysicalSpaceRange, 0, 256*4+4)
+	slices := make([]PhysicalSpaceRange, 0, 256*4+5)
 	slices = appendPrefixByteSlices(slices, "state_change_posting", stateChangePostingPrefix)
+	v4Start, v4End := StateHistoryPostingV4KeyspaceBounds()
+	slices = append(slices, PhysicalSpaceRange{
+		Name:  "state_change_posting_v4",
+		Start: v4Start,
+		End:   v4End,
+	})
 
 	dirStart := bytes.Clone(stateChangeKeyDirectoryPrefix)
 	dirEnd := prefixUpperBound(stateChangeKeyDirectoryPrefix)

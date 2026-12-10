@@ -18,6 +18,13 @@ var flushCollectionCounters = func() [3]*metrics.Counter {
 	return counters
 }()
 var (
-	flushInlineUnavailable = metrics.NewRegisteredCounter("chain/flush/inline/not_started_or_closed", nil)
-	flushInlineFull        = metrics.NewRegisteredCounter("chain/flush/inline/queue_full", nil)
+	flushInlineUnavailable           = metrics.NewRegisteredCounter("chain/flush/inline/not_started_or_closed", nil)
+	flushInlineFull                  = metrics.NewRegisteredCounter("chain/flush/inline/queue_full", nil)
+	flushCollectionExpeditedCounter  = metrics.NewRegisteredCounter("chain/flush/collect/expedited_backpressure", nil)
+	bufferBackpressureSoftLimitGauge = metrics.NewRegisteredGauge("blockbuffer/backpressure/soft_limit_bytes", nil)
+	bufferBackpressureHardLimitGauge = metrics.NewRegisteredGauge("blockbuffer/backpressure/hard_limit_bytes", nil)
+	bufferBackpressureUnsolidGauge   = metrics.NewRegisteredGauge("blockbuffer/backpressure/unsolidified_bytes", nil)
+	bufferBackpressureExpediteCount  = metrics.NewRegisteredCounter("blockbuffer/backpressure/expedite_flushes", nil)
+	bufferBackpressureSyncCount      = metrics.NewRegisteredCounter("blockbuffer/backpressure/sync_flushes", nil)
+	bufferBackpressureSyncNanos      = metrics.NewRegisteredCounter("blockbuffer/backpressure/sync_flush_nanos", nil)
 )

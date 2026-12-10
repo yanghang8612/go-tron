@@ -39,8 +39,25 @@ var smallSystemRoutingRefreshCursor struct {
 var smallSystemHistoryRoutingMagic = [8]byte{'G', 'T', 'S', 'M', 'L', 'R', '0', '1'}
 var sharedSmallSystemHistoryRouting struct {
 	sync.Mutex
-	digest [32]byte
-	value  *systemHistoryRouting
+	digest   [32]byte
+	value    *systemHistoryRouting
+	charge   int
+	maxBytes int
+}
+
+func resizeSharedSmallSystemHistoryRouting(maxBytes int) {
+	sharedSmallSystemHistoryRouting.Lock()
+	defer sharedSmallSystemHistoryRouting.Unlock()
+	sharedSmallSystemHistoryRouting.maxBytes = maxBytes
+	lim := maxBytes
+	if lim <= 0 {
+		lim = systemHistoryRoutingMaxBytes
+	}
+	if sharedSmallSystemHistoryRouting.charge > lim {
+		sharedSmallSystemHistoryRouting.digest = [32]byte{}
+		sharedSmallSystemHistoryRouting.value = nil
+		sharedSmallSystemHistoryRouting.charge = 0
+	}
 }
 
 func smallSystemHistoryRoutingKey(key []byte) bool {
@@ -162,12 +179,17 @@ func readSmallSystemHistoryRouting(ctx context.Context, dir string, ref SegmentR
 	for key, members := range decoded.keys {
 		charge += len(key) + len(members)
 	}
-	if charge <= systemHistoryRoutingMaxBytes {
-		sharedSmallSystemHistoryRouting.Lock()
+	sharedSmallSystemHistoryRouting.Lock()
+	lim := sharedSmallSystemHistoryRouting.maxBytes
+	if lim <= 0 {
+		lim = systemHistoryRoutingMaxBytes
+	}
+	if charge <= lim {
 		sharedSmallSystemHistoryRouting.digest = digest
 		sharedSmallSystemHistoryRouting.value = decoded
-		sharedSmallSystemHistoryRouting.Unlock()
+		sharedSmallSystemHistoryRouting.charge = charge
 	}
+	sharedSmallSystemHistoryRouting.Unlock()
 	return decoded, nil
 }
 

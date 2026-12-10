@@ -91,7 +91,7 @@ func manifestCacheConfiguredBudget() (uint64, error) {
 	default:
 		return 0, fmt.Errorf("snapshots: invalid GTRON_SNAPSHOT_MANIFEST_CACHE %q (want 0 or 1)", value)
 	}
-	budget := uint64(manifestCacheDefaultBytes)
+	budget := activeManifestCacheDefaultBytes()
 	if value := strings.TrimSpace(os.Getenv(manifestCacheBudgetEnv)); value != "" {
 		// Accept decimal bytes only, not signs, units, exponent or base prefixes.
 		for _, digit := range value {

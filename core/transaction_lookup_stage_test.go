@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -496,5 +497,82 @@ func TestTransactionLookupStageNeverExceedsDurableFinishAcrossUnsolidifiedTail(t
 	row, ok, err = rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageTxLookup)
 	if err != nil || !ok || row.BlockNum != 1 || row.BlockHash != b1.Hash() {
 		t.Fatalf("clamped StageTxLookup = %+v ok=%v err=%v, want block 1", row, ok, err)
+	}
+}
+
+func TestBlockChainCloseJoinsActiveTransactionLookupStage(t *testing.T) {
+	diskdb, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer diskdb.Close()
+	cfg := cloneMainnetChainConfig()
+	genesis := &params.Genesis{
+		Config: cfg,
+		Accounts: []params.GenesisAccount{{
+			Address: testInsertAddr(1),
+			Balance: 99_000_000_000_000_000,
+		}},
+		DynamicProperties: map[string]int64{"next_maintenance_time": 1<<62 - 1},
+	}
+	_, genesisHash, err := SetupGenesisBlock(diskdb, genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bc, err := NewBlockChain(diskdb, state.NewDatabase(rawdb.WrapKeyValueStore(diskdb)), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	b1 := buildTransferBlock(t, 1, 3000, genesisHash, testInsertAddr(1), 5_000_000)
+	b2 := buildTransferBlock(t, 2, 6000, b1.Hash(), testInsertAddr(1), 6_000_000)
+	if err := bc.InsertSyncBlocksWithStageHook([]*types.Block{b1, b2}, nil); err != nil {
+		t.Fatalf("InsertSyncBlocksWithStageHook: %v", err)
+	}
+	if err := bc.buffer.FlushUpTo(b2.Number(), diskdb); err != nil {
+		t.Fatalf("FlushUpTo(2): %v", err)
+	}
+
+	inCollect := make(chan struct{})
+	releaseCollect := make(chan struct{})
+	stageDone := make(chan error, 1)
+	go func() {
+		signaled := false
+		_, stageErr := bc.AdvanceTransactionLookupStageInterruptible(2, func() bool {
+			if !signaled {
+				signaled = true
+				close(inCollect)
+				<-releaseCollect
+			}
+			return false
+		})
+		stageDone <- stageErr
+	}()
+
+	// Wait until AdvanceTransactionLookupStageInterruptible is inside its
+	// unlocked MVCC snapshot collection pass (chainmu released,
+	// transactionLookupStageMu still held).
+	<-inCollect
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- bc.Close()
+	}()
+
+	// Close must block waiting on transactionLookupStageMu rather than
+	// returning while the MVCC snapshot collector still owns an open snapshot.
+	select {
+	case err := <-closeDone:
+		t.Fatalf("bc.Close() returned prematurely while tx-lookup snapshot pass was active: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(releaseCollect)
+
+	if err := <-stageDone; err != nil {
+		t.Fatalf("AdvanceTransactionLookupStageInterruptible: %v", err)
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatalf("bc.Close(): %v", err)
 	}
 }

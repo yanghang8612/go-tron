@@ -220,7 +220,7 @@ func TestStateChangePostingCollectorPacksFixed256FramesAndIsRerunnable(t *testin
 		t.Fatalf("build result = %+v", result)
 	}
 	latestKey := StateKVLatestCommitmentKey(owner, 0, kvdomains.ContractStorage, []byte("slot"))
-	it := db.NewIterator(stateChangePostingHashPrefix(stateChangePostingHash(latestKey)), nil)
+	it := db.NewIterator(stateChangePostingV4EpochHashPrefix(0, stateChangePostingHash(latestKey)), nil)
 	defer it.Release()
 	var sizes []int
 	for it.Next() {
@@ -344,8 +344,8 @@ func TestPruneStaleStateChangePostingIndexThroughUsesLiveHashDirectory(t *testin
 	if stats.PostingRowsScanned != 2 || stats.PostingRowsDeleted != 1 || stats.DirectoryRowsScanned != 2 || stats.DirectoryRowsDeleted != 1 {
 		t.Fatalf("watermark prune stats = %+v", stats)
 	}
-	if countingDB.iterators != 2 {
-		t.Fatalf("watermark prune iterators = %d, want only posting + directory", countingDB.iterators)
+	if countingDB.iterators != 3 {
+		t.Fatalf("watermark prune iterators = %d, want v3 posting + v4 posting + directory", countingDB.iterators)
 	}
 	if !slices.Contains(phases, "postings-complete") || !slices.Contains(phases, "directory-complete") {
 		t.Fatalf("progress phases = %v", phases)

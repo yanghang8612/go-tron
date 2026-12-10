@@ -108,6 +108,7 @@ type PostingPruneWorker struct {
 	unregisterLiveFilter func()
 	liveFilterReady      bool
 	sweepDeletedBytes    uint64
+	sweepV4RangeDeletes  uint64
 	compactPending       bool
 	compactSliceIdx      int
 	compactSlices        []rawdb.PhysicalSpaceRange
@@ -137,7 +138,7 @@ func NewPostingPruneWorker(cfg PostingPruneWorkerConfig) *PostingPruneWorker {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &PostingPruneWorker{cfg: cfg, ctx: ctx, cancel: cancel, done: make(chan struct{}), gauges: make(map[string]*metrics.Gauge), counts: make(map[string]uint64), nextDelay: cfg.Interval}
-	for _, name := range []string{"enabled", "chunks", "sweeps", "errors", "deferred/boundary", "deferred/pressure", "deferred/gate", "deferred/chain", "resets", "proof_refreshes", "scanned/rows", "scanned/bytes", "deleted/rows", "deleted/bytes", "directory/chunks", "directory/sweeps", "directory/scanned_rows", "directory/scanned_bytes", "directory/deleted_rows", "directory/deleted_bytes", "directory/unsupported", "directory/live_filter_entries", "compact/slices", "compact/skipped_slices", "compact/passes", "compact/last_ns", "compact/pending", "target/block", "completed/block", "last/duration_ns", "max/duration_ns", "last/scanned_rows", "last/deleted_bytes", "callbacks", "debt_relief/callbacks", "debt_relief/chunks", "debt_relief/deleted_bytes", "idle/chunks"} {
+	for _, name := range []string{"enabled", "chunks", "sweeps", "errors", "deferred/boundary", "deferred/pressure", "deferred/gate", "deferred/chain", "resets", "proof_refreshes", "scanned/rows", "scanned/bytes", "deleted/rows", "deleted/bytes", "v4/epochs_dropped", "v4/range_deletes", "directory/chunks", "directory/sweeps", "directory/scanned_rows", "directory/scanned_bytes", "directory/deleted_rows", "directory/deleted_bytes", "directory/unsupported", "directory/live_filter_entries", "compact/slices", "compact/skipped_slices", "compact/passes", "compact/last_ns", "compact/pending", "target/block", "completed/block", "last/duration_ns", "max/duration_ns", "last/scanned_rows", "last/deleted_bytes", "callbacks", "debt_relief/callbacks", "debt_relief/chunks", "debt_relief/deleted_bytes", "idle/chunks"} {
 		w.gauges[name] = metrics.GetOrRegisterGauge(normalizePrunerMetricNamespace(cfg.MetricsNamespace)+name, nil)
 		w.gauges[name].Update(0)
 	}
@@ -331,6 +332,7 @@ func (w *PostingPruneWorker) clearSweep() {
 	w.wrapped = false
 	w.directoryPhase = false
 	w.sweepDeletedBytes = 0
+	w.sweepV4RangeDeletes = 0
 	w.chunksSinceHint = 0
 	w.releaseLiveFilter()
 	w.gauges["target/block"].Update(0)
@@ -347,12 +349,13 @@ func (w *PostingPruneWorker) enterDirectoryPhase() {
 
 func (w *PostingPruneWorker) finishSweep() {
 	deletedInSweep := w.sweepDeletedBytes
+	v4RangeDeletesInSweep := w.sweepV4RangeDeletes
 	w.completed = w.target.PrunedThrough
 	w.gauges["completed/block"].Update(prunerUintGauge(w.completed))
 	w.add("sweeps", 1)
-	log.Info("Bounded posting-only sweep completed", "prunedThrough", w.completed, "deletedLogicalBytes", w.counts["deleted/bytes"], "chunks", w.counts["chunks"], "directoryDeletedBytes", w.counts["directory/deleted_bytes"], "directoryChunks", w.counts["directory/chunks"])
+	log.Info("Bounded posting-only sweep completed", "prunedThrough", w.completed, "deletedLogicalBytes", w.counts["deleted/bytes"], "v4EpochsDropped", w.counts["v4/epochs_dropped"], "v4RangeDeletes", w.counts["v4/range_deletes"], "chunks", w.counts["chunks"], "directoryDeletedBytes", w.counts["directory/deleted_bytes"], "directoryChunks", w.counts["directory/chunks"])
 	w.clearSweep()
-	if w.cfg.CompactSlice != nil && deletedInSweep > 0 {
+	if w.cfg.CompactSlice != nil && (deletedInSweep > 0 || v4RangeDeletesInSweep > 0) {
 		w.compactPending = true
 		w.compactSliceIdx = 0
 		if len(w.compactSlices) == 0 {
@@ -454,6 +457,7 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 		w.pendingHintJump = false
 		w.cursor = nil
 		w.sweepDeletedBytes = 0
+		w.sweepV4RangeDeletes = 0
 		w.chunksSinceHint = 0
 		if w.cfg.LoadCursorHint != nil {
 			if hint := w.cfg.LoadCursorHint(); rawdb.IsValidStateChangePostingCursor(hint) {
@@ -502,7 +506,7 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 	}
 	out, err := chunkFn(chunkCtx, w.target, w.anchor, w.cursor, chunkLimits)
 	elapsed := time.Since(started)
-	productive := err == nil && !out.Deferred && !out.PressureDeferred && !out.GateDeferred && !out.BoundaryChanged && !out.ProofExpired && !out.DirectoryUnsupported && out.Result.RowsScanned > 0
+	productive := err == nil && !out.Deferred && !out.PressureDeferred && !out.GateDeferred && !out.BoundaryChanged && !out.ProofExpired && !out.DirectoryUnsupported && (out.Result.RowsScanned > 0 || out.Result.V4RangeDeletes > 0)
 	w.nextDelay = postingPruneRecoveryForMode(w.cfg.Interval, out.Timings.ChainHeld, productive, idle, out.DebtRelief)
 	w.add("callbacks", 1)
 	if idle && productive {
@@ -602,9 +606,12 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 		w.pendingHintJump = false
 		w.anchor = out.Anchor
 		w.sweepDeletedBytes += out.Result.BytesDeleted
+		w.sweepV4RangeDeletes += out.Result.V4RangeDeletes
 		w.add("chunks", 1)
 		w.add("deleted/rows", out.Result.RowsDeleted)
 		w.add("deleted/bytes", out.Result.BytesDeleted)
+		w.add("v4/epochs_dropped", out.Result.V4EpochsDropped)
+		w.add("v4/range_deletes", out.Result.V4RangeDeletes)
 		if out.DebtRelief {
 			w.add("debt_relief/chunks", 1)
 			w.add("debt_relief/deleted_bytes", out.Result.BytesDeleted)
@@ -635,9 +642,12 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 	w.anchor = out.Anchor
 	w.cursor = append(w.cursor[:0], out.Result.NextCursor...)
 	w.sweepDeletedBytes += out.Result.BytesDeleted
+	w.sweepV4RangeDeletes += out.Result.V4RangeDeletes
 	w.add("chunks", 1)
 	w.add("deleted/rows", out.Result.RowsDeleted)
 	w.add("deleted/bytes", out.Result.BytesDeleted)
+	w.add("v4/epochs_dropped", out.Result.V4EpochsDropped)
+	w.add("v4/range_deletes", out.Result.V4RangeDeletes)
 	if out.DebtRelief {
 		w.add("debt_relief/chunks", 1)
 		w.add("debt_relief/deleted_bytes", out.Result.BytesDeleted)

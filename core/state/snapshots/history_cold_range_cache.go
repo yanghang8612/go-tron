@@ -237,7 +237,8 @@ func (c *HistoryColdRangeCache) record(gen uint64, k coldRangeCacheKey, origFrom
 	}
 	c.evictForSpaceLocked(size)
 	proof := coldRangeProof{fromTx: effectiveFrom, checkedTo: checkedTo, hit: cloneStateDomainChangeForSegment(hit), bytes: size}
-	if len(c.slots) < historyColdRangeCacheEntries {
+	_, maxEntries := activeColdRangeCacheLimits()
+	if len(c.slots) < maxEntries {
 		idx := len(c.slots)
 		c.slots = append(c.slots, coldRangeSlot{key: k, proof: proof, used: true})
 		c.index[k] = idx
@@ -271,7 +272,8 @@ func (c *HistoryColdRangeCache) evictLocked(keepIdx int) {
 	if len(c.slots) == 0 {
 		return
 	}
-	for c.usedBytes > historyColdRangeCacheBytes && len(c.index) > 1 {
+	maxBytes, _ := activeColdRangeCacheLimits()
+	for c.usedBytes > maxBytes && len(c.index) > 1 {
 		if c.hand != keepIdx {
 			slot := &c.slots[c.hand]
 			if slot.proof.bytes > 0 {
@@ -292,7 +294,8 @@ func (c *HistoryColdRangeCache) evictForSpaceLocked(needed int) {
 	if len(c.slots) == 0 {
 		return
 	}
-	for len(c.index) > 0 && (len(c.index) >= historyColdRangeCacheEntries || c.usedBytes+needed > historyColdRangeCacheBytes) {
+	maxBytes, maxEntries := activeColdRangeCacheLimits()
+	for len(c.index) > 0 && (len(c.index) >= maxEntries || c.usedBytes+needed > maxBytes) {
 		slot := &c.slots[c.hand]
 		if slot.proof.bytes > 0 {
 			if !slot.used {
