@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
@@ -440,5 +441,101 @@ func TestImmutableReadCacheConfigForHeapLimit(t *testing.T) {
 	tiny := ImmutableReadCacheConfigForHeapLimit(256 << 20)
 	if tiny.TotalBudgetBytes() < 64<<20 {
 		t.Fatalf("tiny heap limit should honor 64MiB floor: got=%d", tiny.TotalBudgetBytes())
+	}
+}
+
+func TestImmutableReadCacheCompressedAccessorFramedHeaderCacheHit(t *testing.T) {
+	dir := t.TempDir()
+	db := rawdb.NewMemoryDatabase()
+	defer db.Close()
+	for tx := uint64(1); tx <= 64; tx++ {
+		if err := rawdb.WriteStateTxRange(db, tx, common.Hash{byte(tx)}, tx, tx); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStateDomainChange(db, &rawdb.StateDomainChange{
+			BlockNum:   tx,
+			BlockHash:  common.Hash{byte(tx)},
+			TxNum:      tx,
+			Seq:        0,
+			FlatDomain: rawdb.StateFlatDomainAccountLatest,
+			Owner:      common.Address{0x41, byte(tx%7 + 1)},
+			PrevExists: true,
+			Prev:       bytes.Repeat([]byte{byte(tx)}, 48),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refs, err := BuildStateDomainChangeHistorySegmentsFromDB(db, dir, 1, 64, "history/state-domain-change-v11-comp.seg")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var accessorRef SegmentRef
+	for _, ref := range refs {
+		if ref.Kind == SegmentAccessor && ref.normalizedDataset() == SegmentDatasetStateDomainChange {
+			path := filepath.Join(dir, ref.Path)
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tmp := path + ".compressed"
+			if err := compressBlobToFile(dir, tmp, raw, historyCompressChunkSize); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(tmp, path); err != nil {
+				t.Fatal(err)
+			}
+			ref.Size, ref.Checksum, err = stateDomainChangeBinaryFileMetadata(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			accessorRef = ref
+			break
+		}
+	}
+	if accessorRef.Path == "" {
+		t.Fatal("missing compressed accessor ref")
+	}
+
+	cache := newImmutableReadCache(dir, DefaultImmutableReadCacheConfig())
+	defer func() { _ = cache.Close() }()
+
+	// Request A opens compressed accessor with cancellable context and populates framedHeader cache.
+	ctxA, cancelA := context.WithCancel(context.Background())
+	bA, _, szA, err := cache.acquireAccessorReader(ctxA, dir, accessorRef)
+	if err != nil {
+		t.Fatalf("acquire A: %v", err)
+	}
+	if _, isCompressed := bA.(*borrowedHistorySegmentReader).entry.reader.(*compressedBlockReader); !isCompressed {
+		_ = bA.Close()
+		t.Fatalf("expected *compressedBlockReader under borrowed reader, got %T", bA.(*borrowedHistorySegmentReader).entry.reader)
+	}
+	hA, err := decodeStateDomainChangeBinaryAccessorV7Header(contextReaderAt{ctx: ctxA, r: bA}, szA)
+	if err != nil {
+		_ = bA.Close()
+		t.Fatalf("decode V7 header A: %v", err)
+	}
+	_ = bA.Close()
+	cancelA()
+
+	// Request B borrows the same cached compressed accessor with a fresh context.
+	// cachedHistoryFramedHeader MUST hit through *borrowedHistorySegmentReader -> *compressedBlockReader
+	// -> *historyAccessorPages, and rebound txRuns MUST read cleanly without inheriting A's canceled ctx.
+	bB, _, szB, err := cache.acquireAccessorReader(context.Background(), dir, accessorRef)
+	if err != nil {
+		t.Fatalf("acquire B: %v", err)
+	}
+	defer func() { _ = bB.Close() }()
+	hB, ok, err := cachedHistoryFramedHeader(contextReaderAt{ctx: context.Background(), r: bB}, szB)
+	if err != nil || !ok {
+		t.Fatalf("expected compressed accessor framed header cache hit, ok=%v err=%v", ok, err)
+	}
+	if hB.version != hA.version || hB.recordCount != hA.recordCount || hB.keyCount != hA.keyCount {
+		t.Fatalf("cached header mismatch: got=%+v want=%+v", hB, hA)
+	}
+	if hB.txRuns != nil {
+		if _, err := hB.txRuns.page(0); err != nil {
+			t.Fatalf("rebound txRuns.page(0) failed after request A close/cancel: %v", err)
+		}
 	}
 }

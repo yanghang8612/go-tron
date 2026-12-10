@@ -4649,6 +4649,10 @@ func openStateDomainChangeBinaryAccessorReader(dir string, ref SegmentRef) (hist
 }
 
 func openStateDomainChangeBinaryAccessorReaderContext(ctx context.Context, dir string, ref SegmentRef) (historySegmentReader, stateDomainChangeBinaryHeader, uint64, error) {
+	return openStateDomainChangeBinaryAccessorReaderWithCacheLimitContext(ctx, dir, ref, cbCacheBlocks)
+}
+
+func openStateDomainChangeBinaryAccessorReaderWithCacheLimitContext(ctx context.Context, dir string, ref SegmentRef, cacheBlocks int) (historySegmentReader, stateDomainChangeBinaryHeader, uint64, error) {
 	if ref.Dataset != SegmentDatasetStateDomainChange || ref.Kind != SegmentAccessor {
 		return nil, stateDomainChangeBinaryHeader{}, 0, fmt.Errorf("snapshots: state-domain-change binary accessor %q is %s/%s, want state-domain-change/accessor", ref.Path, ref.Dataset, ref.Kind)
 	}
@@ -4678,7 +4682,7 @@ func openStateDomainChangeBinaryAccessorReaderContext(ctx context.Context, dir s
 	var reader historySegmentReader = physicalFile
 	logicalSize := uint64(stat.Size())
 	if string(magic[:]) == compressedBlockMagic {
-		cr, err := openCompressedBlockFileWithCacheLimitContext(ctx, physicalFile, stat, cbCacheBlocks)
+		cr, err := openCompressedBlockFileWithCacheLimitContext(ctx, physicalFile, stat, cacheBlocks)
 		if err != nil {
 			return nil, stateDomainChangeBinaryHeader{}, 0, err
 		}

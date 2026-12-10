@@ -79,7 +79,39 @@ func readTransactionInfoFromCanonicalBlock(db *ChainDB, txID []byte) (*corepb.Tr
 		if hit, ok, err := readAncientTransactionHitStrict(db, txID); err != nil {
 			return nil, false, err
 		} else if ok {
-			infos, hasInfos, err := ReadTransactionInfosByBlockStrict(db, hit.blockNum)
+			if data, hasRaw, rawErr := readAncientTransactionInfosStrict(db, hit.blockNum); rawErr != nil {
+				return nil, hasRaw, rawErr
+			} else if hasRaw {
+				ck := makeAncientTxInfoCacheKey(hit.blockNum, data)
+				if info, totalInfos, cached := db.ancientTxInfos.getAt(ck, hit.txIndex); cached {
+					if totalInfos == len(hit.block.Transactions()) {
+						if hit.txIndex >= totalInfos || info == nil {
+							return nil, false, nil
+						}
+						if len(info.Id) == 0 {
+							info.Id = append([]byte(nil), txID...)
+						}
+						return info, true, nil
+					}
+				}
+				infos, err := decodeTransactionRetForBlockWithBlock(db, data, hit.blockNum, hit.block)
+				if err != nil {
+					return nil, true, err
+				}
+				if err := ValidateTransactionInfosForBlock(hit.blockNum, hit.block.Transactions(), infos, "read transaction info"); err != nil {
+					return nil, true, err
+				}
+				db.ancientTxInfos.put(ck, infos)
+				if hit.txIndex >= len(infos) {
+					return nil, false, nil
+				}
+				info := infos[hit.txIndex]
+				if len(info.Id) == 0 {
+					info.Id = append([]byte(nil), txID...)
+				}
+				return info, true, nil
+			}
+			infos, hasInfos, err := readTransactionInfosByBlockStrict(db, hit.blockNum, hit.block)
 			if err != nil || !hasInfos {
 				return nil, hasInfos, err
 			}
@@ -544,7 +576,14 @@ func readTransactionInfosByBlockWithIdentityStrict(db *ChainDB, blockNum uint64,
 		if err != nil {
 			return nil, ok, err
 		}
+		ck := makeAncientTxInfoCacheKey(blockNum, data)
+		if cached, hit := db.ancientTxInfos.get(ck); hit {
+			return cached, true, nil
+		}
 		infos, err := decodeTransactionRetForBlockWithIdentity(db, data, blockNum, hasIdentity, blockHash, txHashes)
+		if err == nil {
+			db.ancientTxInfos.put(ck, infos)
+		}
 		return infos, true, err
 	}
 	data, ok, err := readValueThenVerifyMiss(db, txInfoBlockKey(blockNum), fmt.Sprintf("transaction infos for block %d", blockNum), nil)
@@ -563,7 +602,14 @@ func readTransactionInfosByBlockStrict(db *ChainDB, blockNum uint64, block *type
 		if err != nil {
 			return nil, ok, err
 		}
+		ck := makeAncientTxInfoCacheKey(blockNum, data)
+		if cached, hit := db.ancientTxInfos.get(ck); hit {
+			return cached, true, nil
+		}
 		infos, err := decodeTransactionRetForBlockWithBlock(db, data, blockNum, block)
+		if err == nil {
+			db.ancientTxInfos.put(ck, infos)
+		}
 		return infos, true, err
 	}
 	data, ok, err := readValueThenVerifyMiss(db, txInfoBlockKey(blockNum), fmt.Sprintf("transaction infos for block %d", blockNum), nil)

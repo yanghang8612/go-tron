@@ -132,6 +132,7 @@ func (r *historyAccessorPages) Close() error {
 // is often larger than the physical page cache; reuse its validated structure
 // rather than reading and decoding that directory three times in one open.
 func cachedHistoryFramedHeader(r io.ReaderAt, size uint64) (stateDomainChangeBinaryAccessorV6Header, bool, error) {
+	origR := r
 	for {
 		switch v := r.(type) {
 		case contextReaderAt:
@@ -147,6 +148,11 @@ func cachedHistoryFramedHeader(r io.ReaderAt, size uint64) (stateDomainChangeBin
 				return stateDomainChangeBinaryAccessorV6Header{}, false, os.ErrClosed
 			}
 			r = v.entry.reader
+		case *compressedBlockReader:
+			if v == nil || v.f == nil {
+				return stateDomainChangeBinaryAccessorV6Header{}, false, nil
+			}
+			r = v.f
 		case *historyAccessorPages:
 			v.mu.Lock()
 			defer v.mu.Unlock()
@@ -157,7 +163,11 @@ func cachedHistoryFramedHeader(r io.ReaderAt, size uint64) (stateDomainChangeBin
 				return stateDomainChangeBinaryAccessorV6Header{}, false, err
 			}
 			if v.framedHeader != nil && v.framedSize == size {
-				return *v.framedHeader, true, nil
+				out := *v.framedHeader
+				if out.txRuns != nil {
+					out.txRuns = out.txRuns.cloneForReader(origR)
+				}
+				return out, true, nil
 			}
 			return stateDomainChangeBinaryAccessorV6Header{}, false, nil
 		default:
@@ -176,11 +186,20 @@ func rememberHistoryFramedHeader(r io.ReaderAt, size uint64, h stateDomainChange
 				return
 			}
 			r = v.entry.reader
+		case *compressedBlockReader:
+			if v == nil || v.f == nil {
+				return
+			}
+			r = v.f
 		case *historyAccessorPages:
 			v.mu.Lock()
 			defer v.mu.Unlock()
 			if v.pages != nil {
-				v.framedHeader, v.framedSize = &h, size
+				stored := h
+				if stored.txRuns != nil {
+					stored.txRuns = stored.txRuns.cloneForReader(nil)
+				}
+				v.framedHeader, v.framedSize = &stored, size
 			}
 			return
 		default:

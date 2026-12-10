@@ -9,10 +9,20 @@ import (
 )
 
 const (
-	historyColdRangeCacheBytes        = 16 << 20
-	historyColdRangeCacheEntries      = 16384
+	historyColdRangeCacheBytes        = 32 << 20
+	historyColdRangeCacheEntries      = 32768
 	historyColdRangeCacheMaxEntrySize = 256 << 10
 )
+
+type coldRangeLookupResult struct {
+	resolved      bool
+	hit           *rawdb.StateDomainChange
+	searchFrom    uint64
+	searchTo      uint64
+	tailProof     bool
+	tailHit       *rawdb.StateDomainChange
+	tailCheckedTo uint64
+}
 
 type coldRangeCacheKey struct {
 	flat       rawdb.StateFlatDomain
@@ -99,41 +109,61 @@ func (c *HistoryColdRangeCache) ensureEpoch(resetEpoch, visibleTxStart uint64) u
 	return c.gen
 }
 
-func (c *HistoryColdRangeCache) lookup(gen uint64, k coldRangeCacheKey, fromTx, effectiveTo uint64) (hit *rawdb.StateDomainChange, resolved bool, resumeFrom uint64) {
+func (c *HistoryColdRangeCache) lookup(gen uint64, k coldRangeCacheKey, fromTx, effectiveTo uint64) coldRangeLookupResult {
 	if c == nil || fromTx > effectiveTo {
-		return nil, false, fromTx
+		return coldRangeLookupResult{searchFrom: fromTx, searchTo: effectiveTo}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.gen != gen {
-		return nil, false, fromTx
+		return coldRangeLookupResult{searchFrom: fromTx, searchTo: effectiveTo}
 	}
 	idx, ok := c.index[k]
 	if !ok {
-		return nil, false, fromTx
+		return coldRangeLookupResult{searchFrom: fromTx, searchTo: effectiveTo}
 	}
 	slot := &c.slots[idx]
 	slot.used = true
 	p := slot.proof
-	if p.fromTx > fromTx {
-		return nil, false, fromTx
-	}
-	if p.hit != nil {
-		if fromTx <= p.hit.TxNum && p.hit.TxNum <= effectiveTo {
-			return cloneStateDomainChangeForSegment(p.hit), true, 0
+	if p.fromTx <= fromTx {
+		if p.hit != nil {
+			if fromTx <= p.hit.TxNum && p.hit.TxNum <= effectiveTo {
+				return coldRangeLookupResult{resolved: true, hit: cloneStateDomainChangeForSegment(p.hit)}
+			}
+			if effectiveTo < p.hit.TxNum {
+				return coldRangeLookupResult{resolved: true}
+			}
+			return coldRangeLookupResult{searchFrom: fromTx, searchTo: effectiveTo}
 		}
-		if effectiveTo < p.hit.TxNum {
-			return nil, true, 0
+		if effectiveTo <= p.checkedTo {
+			return coldRangeLookupResult{resolved: true}
 		}
-		return nil, false, fromTx
+		if fromTx <= p.checkedTo {
+			return coldRangeLookupResult{searchFrom: p.checkedTo + 1, searchTo: effectiveTo}
+		}
+		return coldRangeLookupResult{searchFrom: fromTx, searchTo: effectiveTo}
 	}
-	if effectiveTo <= p.checkedTo {
-		return nil, true, 0
+	// Backward-extending prefix lookup: fromTx < p.fromTx.
+	// When the cached proof already covers [p.fromTx .. effectiveTo], scan only
+	// the unproved prefix [fromTx .. p.fromTx - 1] and reuse the proven tail.
+	if p.hit != nil && p.fromTx <= effectiveTo {
+		return coldRangeLookupResult{
+			searchFrom:    fromTx,
+			searchTo:      p.fromTx - 1,
+			tailProof:     true,
+			tailHit:       cloneStateDomainChangeForSegment(p.hit),
+			tailCheckedTo: p.hit.TxNum,
+		}
 	}
-	if fromTx <= p.checkedTo {
-		return nil, false, p.checkedTo + 1
+	if p.hit == nil && p.fromTx <= effectiveTo+1 && effectiveTo <= p.checkedTo {
+		return coldRangeLookupResult{
+			searchFrom:    fromTx,
+			searchTo:      p.fromTx - 1,
+			tailProof:     true,
+			tailCheckedTo: p.checkedTo,
+		}
 	}
-	return nil, false, fromTx
+	return coldRangeLookupResult{searchFrom: fromTx, searchTo: effectiveTo}
 }
 
 func (c *HistoryColdRangeCache) record(gen uint64, k coldRangeCacheKey, origFrom, queriedFrom, effectiveTo uint64, hit *rawdb.StateDomainChange) {

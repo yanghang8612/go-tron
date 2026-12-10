@@ -531,7 +531,12 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 			return out, nil
 		}
 		effectiveTo := min(toTxNum, coldMaxTx)
-		groups := make(map[uint64][]*coldHistoryQueryEntry)
+		type coldRangeWindow struct {
+			from uint64
+			to   uint64
+		}
+		groups := make(map[coldRangeWindow][]*coldHistoryQueryEntry)
+		entryLookups := make(map[*coldHistoryQueryEntry]coldRangeLookupResult, len(entries))
 		for _, entry := range entries {
 			ck := coldRangeCacheKey{
 				flat:       entry.query.FlatDomain,
@@ -540,30 +545,38 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 				domain:     entry.query.Domain,
 				key:        string(entry.query.Key),
 			}
-			hit, resolved, resumeFrom := cache.lookup(cacheGen, ck, fromTxNum, effectiveTo)
-			if resolved {
-				entry.first = hit
+			res := cache.lookup(cacheGen, ck, fromTxNum, effectiveTo)
+			if res.resolved {
+				entry.first = res.hit
 				continue
 			}
-			groups[resumeFrom] = append(groups[resumeFrom], entry)
+			entryLookups[entry] = res
+			win := coldRangeWindow{from: res.searchFrom, to: res.searchTo}
+			groups[win] = append(groups[win], entry)
 		}
 		if len(groups) > 0 {
-			starts := make([]uint64, 0, len(groups))
-			for s := range groups {
-				starts = append(starts, s)
+			windows := make([]coldRangeWindow, 0, len(groups))
+			for w := range groups {
+				windows = append(windows, w)
 			}
-			sort.Slice(starts, func(i, j int) bool { return starts[i] < starts[j] })
-			for _, searchFrom := range starts {
-				group := groups[searchFrom]
+			sort.Slice(windows, func(i, j int) bool {
+				if windows[i].from != windows[j].from {
+					return windows[i].from < windows[j].from
+				}
+				return windows[i].to < windows[j].to
+			})
+			for _, win := range windows {
+				group := groups[win]
 				groupByLookup := make(map[string]*coldHistoryQueryEntry, len(group))
 				for _, entry := range group {
 					groupByLookup[string(entry.lookup)] = entry
 				}
-				if err := m.firstStateDomainChangesUncached(ctx, manifest, searchFrom, effectiveTo, group, groupByLookup); err != nil {
+				if err := m.firstStateDomainChangesUncached(ctx, manifest, win.from, win.to, group, groupByLookup); err != nil {
 					return nil, err
 				}
 				if ctx.Err() == nil {
 					for _, entry := range group {
+						res := entryLookups[entry]
 						ck := coldRangeCacheKey{
 							flat:       entry.query.FlatDomain,
 							owner:      entry.query.Owner,
@@ -571,7 +584,22 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 							domain:     entry.query.Domain,
 							key:        string(entry.query.Key),
 						}
-						cache.record(cacheGen, ck, fromTxNum, searchFrom, effectiveTo, entry.first)
+						if entry.first == nil && res.tailProof {
+							if res.tailHit != nil {
+								// Prefix [fromTxNum..win.to] had no mutation, so the proven
+								// tailHit is the first mutation from fromTxNum onward.
+								cache.record(cacheGen, ck, fromTxNum, fromTxNum, res.tailHit.TxNum, res.tailHit)
+								if res.tailHit.TxNum <= effectiveTo {
+									entry.first = res.tailHit
+								}
+							} else {
+								// Prefix and tail are both proved absent through max(effectiveTo, tailCheckedTo).
+								provedTo := max(effectiveTo, res.tailCheckedTo)
+								cache.record(cacheGen, ck, fromTxNum, fromTxNum, provedTo, nil)
+							}
+						} else {
+							cache.record(cacheGen, ck, fromTxNum, win.from, win.to, entry.first)
+						}
 					}
 				}
 			}

@@ -41,7 +41,7 @@ const (
 
 	// DefaultImmutableAccessorCacheBytes bounds estimated RAM retained across
 	// cached uncompressed and compressed .kv accessor readers.
-	DefaultImmutableAccessorCacheBytes = 128 << 20
+	DefaultImmutableAccessorCacheBytes = 256 << 20
 
 	// DefaultImmutableSegmentCacheReaders bounds simultaneously open read-only
 	// .seg history segment descriptors retained across cold-history queries.
@@ -59,8 +59,9 @@ const (
 	immutableStorageRoutingDirPageMax        = 4096
 	immutableAccountRoutingLeafPageMin       = 64
 	immutableSystemRoutingFullDecodeMaxBytes = 4 << 20
+	immutableAccessorCacheBlocks             = 4
 	immutableAccessorUncompressedChargeBytes = 64 << 10
-	immutableAccessorCompressedChargeBytes   = 1 << 20
+	immutableAccessorCompressedChargeBytes   = 256 << 10
 	immutableSegmentCacheBlocks              = 4
 	immutableSegmentUncompressedChargeBytes  = 64 << 10
 	immutableSegmentCompressedChargeBytes    = 1 << 20
@@ -1995,7 +1996,7 @@ func (c *ImmutableReadCache) acquireAccessorReader(ctx context.Context, dir stri
 
 	c.statsKVMisses.Add(1)
 	immutableCacheAccessorMisses.Inc(1)
-	reader, header, logicalSize, err := openStateDomainChangeBinaryAccessorReaderContext(ctx, dir, ref)
+	reader, header, logicalSize, err := openStateDomainChangeBinaryAccessorReaderWithCacheLimitContext(ctx, dir, ref, immutableAccessorCacheBlocks)
 	if err != nil {
 		return nil, stateDomainChangeBinaryHeader{}, 0, err
 	}

@@ -182,3 +182,112 @@ func TestHistoryColdRangeCacheHitsAbsenceExtensionAndEpochReset(t *testing.T) {
 		t.Fatalf("post-epoch-reset lookup failed: %+v err=%v", got3, err)
 	}
 }
+
+func TestHistoryColdRangeCacheBackwardExtensionSkipsProvenTail(t *testing.T) {
+	dir := t.TempDir()
+	db := rawdb.NewMemoryDatabase()
+	defer db.Close()
+
+	ownerPrefixHit := common.Address{0x41, 0x11} // changes at tx=1 and tx=3
+	ownerTailHit := common.Address{0x41, 0x12}   // changes at tx=4 only
+	ownerAbsent := common.Address{0x41, 0x13}    // never changes
+
+	writeBlock := func(tx uint64, rows ...*rawdb.StateDomainChange) []SegmentRef {
+		if err := rawdb.WriteStateTxRange(db, tx, common.Hash{byte(tx)}, tx, tx); err != nil {
+			t.Fatal(err)
+		}
+		for i, r := range rows {
+			r.BlockNum = tx
+			r.BlockHash = common.Hash{byte(tx)}
+			r.TxNum = tx
+			r.Seq = uint64(i)
+			if err := rawdb.WriteStateDomainChange(db, r); err != nil {
+				t.Fatal(err)
+			}
+		}
+		built, err := BuildStateDomainChangeHistorySegmentsFromDB(db, dir, tx, tx, fmt.Sprintf("history/state-domain-change-backward-%d.seg", tx))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return built
+	}
+
+	var refs []SegmentRef
+	refs = append(refs, writeBlock(1, &rawdb.StateDomainChange{FlatDomain: rawdb.StateFlatDomainAccountLatest, Owner: ownerPrefixHit, PrevExists: true, Prev: []byte("p-t1")})...)
+	refs = append(refs, writeBlock(2, &rawdb.StateDomainChange{FlatDomain: rawdb.StateFlatDomainAccountLatest, Owner: common.Address{0x41, 0x99}, PrevExists: true, Prev: []byte("noise")})...)
+	refs = append(refs, writeBlock(3, &rawdb.StateDomainChange{FlatDomain: rawdb.StateFlatDomainAccountLatest, Owner: ownerPrefixHit, PrevExists: true, Prev: []byte("p-t3")})...)
+	refs = append(refs, writeBlock(4, &rawdb.StateDomainChange{FlatDomain: rawdb.StateFlatDomainAccountLatest, Owner: ownerTailHit, PrevExists: true, Prev: []byte("tail-t4")})...)
+
+	m := NewManifest(1, 4, refs)
+	m.HistoryStagingResetEpoch = 9
+	if err := PublishManifest(dir, m); err != nil {
+		t.Fatal(err)
+	}
+
+	cache := NewHistoryColdRangeCache()
+	mgr, err := OpenManager(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Close() }()
+	mgr.SetColdRangeCache(cache)
+
+	queries := []StateHistoryQuery{
+		{FlatDomain: rawdb.StateFlatDomainAccountLatest, Owner: ownerPrefixHit},
+		{FlatDomain: rawdb.StateFlatDomainAccountLatest, Owner: ownerTailHit},
+		{FlatDomain: rawdb.StateFlatDomainAccountLatest, Owner: ownerAbsent},
+	}
+
+	// Step 1: Query tail window [3..4] to warm proofs for [3..4].
+	gotTail, err := mgr.FirstStateDomainChangesContext(context.Background(), 3, 4, queries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotTail[0] == nil || !bytes.Equal(gotTail[0].Prev, []byte("p-t3")) ||
+		gotTail[1] == nil || !bytes.Equal(gotTail[1].Prev, []byte("tail-t4")) ||
+		gotTail[2] != nil {
+		t.Fatalf("tail lookup mismatch: %+v", gotTail)
+	}
+
+	// Step 2: chmod 0 on segments covering [3..4] so any re-scan of the proven
+	// tail immediately fails with EACCES.
+	var lockedPaths []string
+	for _, r := range m.Segments {
+		if r.FromTxNum >= 3 && r.ToTxNum <= 4 {
+			p := filepath.Join(dir, r.Path)
+			if err := os.Chmod(p, 0); err != nil {
+				t.Fatal(err)
+			}
+			lockedPaths = append(lockedPaths, p)
+		}
+	}
+	defer func() {
+		for _, p := range lockedPaths {
+			_ = os.Chmod(p, 0o600)
+		}
+	}()
+
+	// Step 3: Query [1..3] (effectiveTo < tailHit.TxNum=4 for ownerTailHit):
+	// must scan [1..2] only, return p-t1 for ownerPrefixHit, nil for ownerTailHit
+	// (while preserving tailHit=4 merged from tx=1), and nil for ownerAbsent.
+	got13, err := mgr.FirstStateDomainChangesContext(context.Background(), 1, 3, queries)
+	if err != nil {
+		t.Fatalf("backward extension [1..3] re-opened proven tail [3..4]: %v", err)
+	}
+	if got13[0] == nil || !bytes.Equal(got13[0].Prev, []byte("p-t1")) ||
+		got13[1] != nil || got13[2] != nil {
+		t.Fatalf("backward extension [1..3] mismatch: %+v", got13)
+	}
+
+	// Step 4: Query [1..4] must now resolve 100% from cache (including ownerTailHit=t4)
+	// without touching locked [3..4] segments.
+	got14, err := mgr.FirstStateDomainChangesContext(context.Background(), 1, 4, queries)
+	if err != nil {
+		t.Fatalf("merged proof [1..4] failed: %v", err)
+	}
+	if got14[0] == nil || !bytes.Equal(got14[0].Prev, []byte("p-t1")) ||
+		got14[1] == nil || !bytes.Equal(got14[1].Prev, []byte("tail-t4")) ||
+		got14[2] != nil {
+		t.Fatalf("merged proof [1..4] mismatch: %+v", got14)
+	}
+}

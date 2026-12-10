@@ -1,0 +1,176 @@
+package rawdb
+
+import (
+	"container/list"
+	"sync"
+
+	"github.com/cespare/xxhash/v2"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	ancientTxInfoCacheMaxBlocks = 64
+	ancientTxInfoCacheMaxBytes  = 16 << 20 // 16 MiB
+)
+
+type ancientTxInfoCacheKey struct {
+	blockNum uint64
+	dataHash uint64
+	dataLen  int
+}
+
+type ancientTxInfoCacheEntry struct {
+	key   ancientTxInfoCacheKey
+	infos []*corepb.TransactionInfo // immutable after publication; always cloned on read
+	bytes int
+}
+
+// ancientTxInfoCache caches hydrated immutable ancient block TransactionInfos
+// keyed by (blockNum, xxhash64(rawAncientBytes), len(rawAncientBytes)) so
+// repeated single-tx or block-receipt reads on frozen blocks avoid reopening
+// cold event-log segments and re-unmarshaling entire TransactionRet payloads.
+type ancientTxInfoCache struct {
+	mu        sync.Mutex
+	entries   map[ancientTxInfoCacheKey]*list.Element
+	lru       *list.List
+	usedBytes int
+}
+
+func makeAncientTxInfoCacheKey(blockNum uint64, raw []byte) ancientTxInfoCacheKey {
+	return ancientTxInfoCacheKey{
+		blockNum: blockNum,
+		dataHash: xxhash.Sum64(raw),
+		dataLen:  len(raw),
+	}
+}
+
+func (c *ancientTxInfoCache) reset() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.entries = nil
+	c.lru = nil
+	c.usedBytes = 0
+	c.mu.Unlock()
+}
+
+func (c *ancientTxInfoCache) get(key ancientTxInfoCacheKey) ([]*corepb.TransactionInfo, bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.mu.Lock()
+	if c.entries == nil {
+		c.mu.Unlock()
+		return nil, false
+	}
+	elem, ok := c.entries[key]
+	if !ok {
+		c.mu.Unlock()
+		return nil, false
+	}
+	c.lru.MoveToFront(elem)
+	src := elem.Value.(*ancientTxInfoCacheEntry).infos
+	c.mu.Unlock()
+	return cloneTransactionInfos(src), true
+}
+
+func (c *ancientTxInfoCache) getAt(key ancientTxInfoCacheKey, txIndex int) (*corepb.TransactionInfo, int, bool) {
+	if c == nil {
+		return nil, 0, false
+	}
+	c.mu.Lock()
+	if c.entries == nil {
+		c.mu.Unlock()
+		return nil, 0, false
+	}
+	elem, ok := c.entries[key]
+	if !ok {
+		c.mu.Unlock()
+		return nil, 0, false
+	}
+	c.lru.MoveToFront(elem)
+	src := elem.Value.(*ancientTxInfoCacheEntry).infos
+	n := len(src)
+	var item *corepb.TransactionInfo
+	if txIndex >= 0 && txIndex < n && src[txIndex] != nil {
+		item = proto.Clone(src[txIndex]).(*corepb.TransactionInfo)
+	}
+	c.mu.Unlock()
+	return item, n, true
+}
+
+func (c *ancientTxInfoCache) put(key ancientTxInfoCacheKey, infos []*corepb.TransactionInfo) {
+	if c == nil || len(infos) == 0 {
+		return
+	}
+	cloned := cloneTransactionInfos(infos)
+	estBytes := estimateTransactionInfosBytes(cloned)
+	if estBytes > ancientTxInfoCacheMaxBytes/2 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[ancientTxInfoCacheKey]*list.Element, ancientTxInfoCacheMaxBlocks)
+		c.lru = list.New()
+	}
+	if elem, ok := c.entries[key]; ok {
+		old := elem.Value.(*ancientTxInfoCacheEntry)
+		c.usedBytes -= old.bytes
+		old.infos = cloned
+		old.bytes = estBytes
+		c.usedBytes += estBytes
+		c.lru.MoveToFront(elem)
+	} else {
+		ent := &ancientTxInfoCacheEntry{key: key, infos: cloned, bytes: estBytes}
+		elem := c.lru.PushFront(ent)
+		c.entries[key] = elem
+		c.usedBytes += estBytes
+	}
+	for (c.lru.Len() > ancientTxInfoCacheMaxBlocks || c.usedBytes > ancientTxInfoCacheMaxBytes) && c.lru.Len() > 1 {
+		back := c.lru.Back()
+		if back == nil {
+			break
+		}
+		old := back.Value.(*ancientTxInfoCacheEntry)
+		c.lru.Remove(back)
+		delete(c.entries, old.key)
+		c.usedBytes -= old.bytes
+	}
+}
+
+func cloneTransactionInfos(in []*corepb.TransactionInfo) []*corepb.TransactionInfo {
+	if in == nil {
+		return nil
+	}
+	out := make([]*corepb.TransactionInfo, len(in))
+	for i, info := range in {
+		if info != nil {
+			out[i] = proto.Clone(info).(*corepb.TransactionInfo)
+		}
+	}
+	return out
+}
+
+func estimateTransactionInfosBytes(infos []*corepb.TransactionInfo) int {
+	total := 64 + len(infos)*160
+	for _, info := range infos {
+		if info == nil {
+			continue
+		}
+		total += len(info.Id) + len(info.ResMessage) + len(info.ContractAddress)
+		for _, res := range info.ContractResult {
+			total += len(res) + 24
+		}
+		for _, lg := range info.Log {
+			if lg == nil {
+				continue
+			}
+			total += 96 + len(lg.Address) + len(lg.Data) + len(lg.Topics)*48
+		}
+		total += len(info.InternalTransactions) * 192
+	}
+	return total
+}

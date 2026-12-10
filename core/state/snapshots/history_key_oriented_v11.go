@@ -54,6 +54,25 @@ type historyTxTable struct {
 	cacheBytes                                       int
 }
 
+// cloneForReader returns a lightweight copy sharing the immutable pages slice
+// while binding page reads to r (or nil when sanitizing for descriptor caching).
+func (t *historyTxTable) cloneForReader(r io.ReaderAt) *historyTxTable {
+	if t == nil {
+		return nil
+	}
+	return &historyTxTable{
+		r:           r,
+		prefix:      t.prefix,
+		dataLen:     t.dataLen,
+		runCount:    t.runCount,
+		recordCount: t.recordCount,
+		from:        t.from,
+		to:          t.to,
+		owners:      t.owners,
+		pages:       t.pages,
+	}
+}
+
 func historyTxPageCRC(index uint64, entry, raw []byte) uint32 {
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], index)

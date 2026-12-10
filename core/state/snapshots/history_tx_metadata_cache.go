@@ -5,9 +5,11 @@ import (
 	"sync"
 )
 
-const historyTxMetadataBytes = 8 << 20
-const historyTxScratchBytes = 2 << 20
-const historyTxScratchCount = 4
+const historyTxDirectoryCacheBytes = 64 << 20
+const historyTxRunCacheBytes = 32 << 20
+const historyTxMetadataBytes = historyTxDirectoryCacheBytes
+const historyTxScratchBytes = 16 << 20
+const historyTxScratchCount = 32
 
 // Keys select a candidate parse; exact equality with the CURRENT complete
 // bytes authenticates reuse. CRC collisions only cause misses. Include every
@@ -30,23 +32,23 @@ type historyTxMetadataValue[V any] struct {
 }
 
 type historyTxMetadataCache[K comparable, V any] struct {
-	mu                             sync.Mutex
+	mu                             sync.RWMutex
 	values                         map[K]historyTxMetadataValue[V]
 	fifo                           []K
 	next, bytes                    int
 	maxBytes, maxEntries, rowBytes int
 }
 
-var sharedHistoryTxDirectories = &historyTxMetadataCache[historyTxDirectoryKey, historyTxPage]{maxBytes: historyTxMetadataBytes, maxEntries: 256, rowBytes: 32}
-var sharedHistoryTxRuns = &historyTxMetadataCache[historyTxRunKey, historyTxRun]{maxBytes: historyTxMetadataBytes, maxEntries: 2048, rowBytes: 16}
+var sharedHistoryTxDirectories = &historyTxMetadataCache[historyTxDirectoryKey, historyTxPage]{maxBytes: historyTxDirectoryCacheBytes, maxEntries: 4096, rowBytes: 32}
+var sharedHistoryTxRuns = &historyTxMetadataCache[historyTxRunKey, historyTxRun]{maxBytes: historyTxRunCacheBytes, maxEntries: 8192, rowBytes: 16}
 
 func (c *historyTxMetadataCache[K, V]) get(key K, current []byte) ([]V, bool) {
 	if c == nil {
 		return nil, false
 	}
-	c.mu.Lock()
+	c.mu.RLock()
 	v, ok := c.values[key]
-	c.mu.Unlock()
+	c.mu.RUnlock()
 	if !ok || !bytes.Equal(v.raw, current) {
 		return nil, false
 	}

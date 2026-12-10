@@ -30,10 +30,11 @@ import (
 type ChainDB struct {
 	ethdb.KeyValueStore
 	AncientReader
-	chainIndex   ChainIndexReader
-	balanceTrace BalanceTraceReader
-	sectionBloom SectionBloomReader
-	eventLog     EventLogReader
+	chainIndex     ChainIndexReader
+	balanceTrace   BalanceTraceReader
+	sectionBloom   SectionBloomReader
+	eventLog       EventLogReader
+	ancientTxInfos *ancientTxInfoCache
 }
 
 // ChainDBReadView composes an immutable hot KV snapshot with the same ancient
@@ -247,7 +248,11 @@ func NewChainDB(kv ethdb.KeyValueStore, anc AncientReader) *ChainDB {
 	if anc == nil {
 		anc = NoopAncient{}
 	}
-	return &ChainDB{KeyValueStore: kv, AncientReader: anc}
+	return &ChainDB{
+		KeyValueStore:  kv,
+		AncientReader:  anc,
+		ancientTxInfos: &ancientTxInfoCache{},
+	}
 }
 
 // SetChainIndexReader attaches a cold hash lookup sidecar. Passing nil disables
@@ -411,6 +416,7 @@ func (db *ChainDB) SetEventLogReader(reader EventLogReader) {
 		return
 	}
 	db.eventLog = reader
+	db.ancientTxInfos = &ancientTxInfoCache{}
 }
 
 func (db *ChainDB) EventLogRangeCovered(fromBlock, toBlock uint64) (bool, error) {
