@@ -35,10 +35,7 @@ type tronJSON struct {
 }
 
 func (opts tronJSON) marshal(msg proto.Message) ([]byte, error) {
-	if msg == nil {
-		return []byte("{}"), nil
-	}
-	return json.Marshal(opts.marshalMessage(msg.ProtoReflect()))
+	return opts.marshalStream(msg)
 }
 
 func (opts tronJSON) marshalMessage(msg protoreflect.Message) map[string]any {
@@ -198,19 +195,9 @@ func (opts tronJSON) marshalAny(msg protoreflect.Message) map[string]any {
 
 // unpackAny resolves a type URL to a message and unmarshals the value bytes.
 func unpackAny(typeURL string, value []byte) (proto.Message, error) {
-	// type URL format: "type.googleapis.com/package.MessageName"
-	name := protoreflect.FullName(typeURL)
-	// Strip the URL prefix if present
-	for i := len(name) - 1; i >= 0; i-- {
-		if name[i] == '/' {
-			name = name[i+1:]
-			break
-		}
-	}
-
-	mt, err := protoregistry.GlobalTypes.FindMessageByName(name)
-	if err != nil {
-		return nil, err
+	mt, ok := resolveAnyMessageType(typeURL)
+	if !ok {
+		return nil, protoregistry.NotFound
 	}
 	msg := mt.New().Interface()
 	if err := proto.Unmarshal(value, msg); err != nil {
@@ -223,7 +210,7 @@ func unpackAny(typeURL string, value []byte) (proto.Message, error) {
 
 // MarshalBlock converts a Block proto to JSON, adding blockID and txID fields.
 func MarshalBlock(msg proto.Message) ([]byte, error) {
-	return json.Marshal((tronJSON{}).block(msg))
+	return (tronJSON{}).marshalBlockBytes(msg)
 }
 
 // MarshalTransactionMap converts a Transaction proto to a TRON HTTP JSON map

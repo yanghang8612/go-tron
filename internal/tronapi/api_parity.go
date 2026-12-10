@@ -143,13 +143,7 @@ func (api *API) handleGetBlockAtBound(w http.ResponseWriter, r *http.Request, bo
 		}
 	}
 	opts := responseTronJSON(w).withVisible(visible)
-	data, err := json.Marshal(opts.block(pbBlock))
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
+	opts.writeBlock(w, pbBlock)
 }
 
 // ── /wallet*/getblockbylatestnum ─────────────────────────────────────────────
@@ -236,13 +230,7 @@ func (api *API) handleGetBlockByLatestNumAtBound(w http.ResponseWriter, r *http.
 	}
 
 	opts := responseTronJSON(w).withVisible(visible)
-	blockMaps := make([]map[string]any, 0, len(blocks))
-	for _, b := range blocks {
-		blockMaps = append(blockMaps, opts.block(b.Proto()))
-	}
-	data, _ := json.Marshal(map[string]any{"block": blockMaps})
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
+	opts.writeBlockList(w, blocks)
 }
 
 // ── /wallet*/getcandelegatedmaxsize ──────────────────────────────────────────

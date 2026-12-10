@@ -1,0 +1,643 @@
+package tronapi
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"unicode/utf8"
+
+	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/types"
+	"github.com/tronprotocol/go-tron/crypto"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+)
+
+const (
+	tronEncoderMaxPooledBufCap     = 512 << 10 // 512 KiB
+	tronEncoderMaxPooledScratchCap = 64 << 10  // 64 KiB
+)
+
+type tronFieldPlan struct {
+	fd            protoreflect.FieldDescriptor
+	name          string
+	keyPrefix     []byte // pre-encoded `"name":`
+	kind          protoreflect.Kind
+	isList        bool
+	isMap         bool
+	isAny         bool
+	isAssetID     bool
+	isAccountName bool
+	isVisibleAddr bool
+	isBlockTxs    bool
+	mapKeyPlan    *tronFieldPlan
+	mapValPlan    *tronFieldPlan
+}
+
+type tronMsgPlan struct {
+	fields     []tronFieldPlan
+	anyTypeURL protoreflect.FieldDescriptor
+	anyValue   protoreflect.FieldDescriptor
+	blockHdr   protoreflect.FieldDescriptor
+	txRawData  protoreflect.FieldDescriptor
+}
+
+var (
+	tronMsgPlanCache sync.Map // protoreflect.MessageDescriptor -> *tronMsgPlan
+	tronAnyTypeCache sync.Map // string (typeURL) -> protoreflect.MessageType (or nil sentinel)
+)
+
+type tronAnyMiss struct{}
+
+func buildFieldPlan(fd protoreflect.FieldDescriptor, isBlock bool) tronFieldPlan {
+	name := string(fd.Name())
+	keyPrefix := make([]byte, 0, len(name)+3)
+	keyPrefix = appendJSONString(keyPrefix, name)
+	keyPrefix = append(keyPrefix, ':')
+
+	fullName := fd.FullName()
+	kind := fd.Kind()
+	p := tronFieldPlan{
+		fd:        fd,
+		name:      name,
+		keyPrefix: keyPrefix,
+		kind:      kind,
+		isList:    fd.IsList(),
+		isMap:     fd.IsMap(),
+	}
+	if kind == protoreflect.BytesKind {
+		p.isAssetID = fullName == "protocol.Account.asset_issued_ID"
+		p.isAccountName = fullName == "protocol.Account.account_name"
+		p.isVisibleAddr = name == "address" || strings.HasSuffix(name, "_address") || name == "vote_address"
+	} else if kind == protoreflect.MessageKind || kind == protoreflect.GroupKind {
+		p.isAny = fd.Message().FullName() == "google.protobuf.Any"
+		p.isBlockTxs = isBlock && p.isList && name == "transactions"
+	}
+	if p.isMap {
+		kp := buildFieldPlan(fd.MapKey(), false)
+		vp := buildFieldPlan(fd.MapValue(), false)
+		p.mapKeyPlan = &kp
+		p.mapValPlan = &vp
+	}
+	return p
+}
+
+func getTronMsgPlan(md protoreflect.MessageDescriptor) *tronMsgPlan {
+	if v, ok := tronMsgPlanCache.Load(md); ok {
+		return v.(*tronMsgPlan)
+	}
+	fields := md.Fields()
+	isBlock := md.FullName() == "protocol.Block"
+	plan := &tronMsgPlan{
+		fields: make([]tronFieldPlan, fields.Len()),
+	}
+	for i := 0; i < fields.Len(); i++ {
+		plan.fields[i] = buildFieldPlan(fields.Get(i), isBlock)
+	}
+	sort.Slice(plan.fields, func(i, j int) bool {
+		return plan.fields[i].name < plan.fields[j].name
+	})
+	if md.FullName() == "google.protobuf.Any" {
+		plan.anyTypeURL = fields.ByName("type_url")
+		plan.anyValue = fields.ByName("value")
+	}
+	if isBlock {
+		plan.blockHdr = fields.ByName("block_header")
+	}
+	if md.FullName() == "protocol.Transaction" {
+		plan.txRawData = fields.ByName("raw_data")
+	}
+	actual, _ := tronMsgPlanCache.LoadOrStore(md, plan)
+	return actual.(*tronMsgPlan)
+}
+
+func resolveAnyMessageType(typeURL string) (protoreflect.MessageType, bool) {
+	if v, ok := tronAnyTypeCache.Load(typeURL); ok {
+		if mt, ok := v.(protoreflect.MessageType); ok {
+			return mt, true
+		}
+		return nil, false
+	}
+	name := protoreflect.FullName(typeURL)
+	for i := len(name) - 1; i >= 0; i-- {
+		if name[i] == '/' {
+			name = name[i+1:]
+			break
+		}
+	}
+	mt, err := protoregistry.GlobalTypes.FindMessageByName(name)
+	if err != nil {
+		tronAnyTypeCache.Store(typeURL, tronAnyMiss{})
+		return nil, false
+	}
+	tronAnyTypeCache.Store(typeURL, mt)
+	return mt, true
+}
+
+type tronEncoder struct {
+	opts       tronJSON
+	buf        []byte
+	rawScratch []byte
+}
+
+var tronEncoderPool = sync.Pool{
+	New: func() any {
+		return &tronEncoder{
+			buf:        make([]byte, 0, 4096),
+			rawScratch: make([]byte, 0, 1024),
+		}
+	},
+}
+
+func acquireTronEncoder(opts tronJSON) *tronEncoder {
+	enc := tronEncoderPool.Get().(*tronEncoder)
+	enc.opts = opts
+	enc.buf = enc.buf[:0]
+	enc.rawScratch = enc.rawScratch[:0]
+	return enc
+}
+
+func releaseTronEncoder(enc *tronEncoder) {
+	if cap(enc.buf) > tronEncoderMaxPooledBufCap {
+		enc.buf = make([]byte, 0, 4096)
+	} else {
+		enc.buf = enc.buf[:0]
+	}
+	if cap(enc.rawScratch) > tronEncoderMaxPooledScratchCap {
+		enc.rawScratch = make([]byte, 0, 1024)
+	} else {
+		enc.rawScratch = enc.rawScratch[:0]
+	}
+	tronEncoderPool.Put(enc)
+}
+
+type tronExtraField struct {
+	name      string
+	keyPrefix []byte
+	rawBytes  []byte // encoded as lowercase hex string when non-nil
+}
+
+var (
+	keyBlockID    = []byte(`"blockID":`)
+	keyRawDataHex = []byte(`"raw_data_hex":`)
+	keyTxID       = []byte(`"txID":`)
+	keyTypeURL    = []byte(`"type_url":`)
+	keyValue      = []byte(`"value":`)
+	keyMapKey     = []byte(`{"key":`)
+	keyMapValue   = []byte(`,"value":`)
+)
+
+func (opts tronJSON) marshalStream(msg proto.Message) ([]byte, error) {
+	if msg == nil {
+		return []byte("{}"), nil
+	}
+	enc := acquireTronEncoder(opts)
+	defer releaseTronEncoder(enc)
+	enc.appendMessage(msg.ProtoReflect(), nil, false)
+	out := make([]byte, len(enc.buf))
+	copy(out, enc.buf)
+	return out, nil
+}
+
+func (opts tronJSON) writeMessage(w http.ResponseWriter, msg proto.Message) {
+	w.Header().Set("Content-Type", "application/json")
+	if msg == nil {
+		_, _ = w.Write([]byte("{}"))
+		return
+	}
+	enc := acquireTronEncoder(opts)
+	defer releaseTronEncoder(enc)
+	enc.appendMessage(msg.ProtoReflect(), nil, false)
+	_, _ = w.Write(enc.buf)
+}
+
+func (opts tronJSON) marshalBlockBytes(msg proto.Message) ([]byte, error) {
+	if msg == nil {
+		return []byte("{}"), nil
+	}
+	enc := acquireTronEncoder(opts)
+	defer releaseTronEncoder(enc)
+	enc.appendBlock(msg)
+	out := make([]byte, len(enc.buf))
+	copy(out, enc.buf)
+	return out, nil
+}
+
+func (opts tronJSON) writeBlock(w http.ResponseWriter, msg proto.Message) {
+	w.Header().Set("Content-Type", "application/json")
+	if msg == nil {
+		_, _ = w.Write([]byte("{}"))
+		return
+	}
+	enc := acquireTronEncoder(opts)
+	defer releaseTronEncoder(enc)
+	enc.appendBlock(msg)
+	_, _ = w.Write(enc.buf)
+}
+
+func (opts tronJSON) writeBlockList(w http.ResponseWriter, blocks []*types.Block) {
+	w.Header().Set("Content-Type", "application/json")
+	enc := acquireTronEncoder(opts)
+	defer releaseTronEncoder(enc)
+	enc.buf = append(enc.buf, `{"block":[`...)
+	for i, b := range blocks {
+		if i > 0 {
+			enc.buf = append(enc.buf, ',')
+		}
+		if b == nil {
+			enc.buf = append(enc.buf, "{}"...)
+		} else {
+			enc.appendBlock(b.Proto())
+		}
+	}
+	enc.buf = append(enc.buf, "]}"...)
+	_, _ = w.Write(enc.buf)
+}
+
+func (enc *tronEncoder) appendBlock(msg proto.Message) {
+	if msg == nil {
+		enc.buf = append(enc.buf, "{}"...)
+		return
+	}
+	pm := msg.ProtoReflect()
+	var idBuf [32]byte
+	var extras [1]tronExtraField
+	var extraSlice []tronExtraField
+	if enc.computeBlockID(pm, &idBuf) {
+		extras[0] = tronExtraField{
+			name:      "blockID",
+			keyPrefix: keyBlockID,
+			rawBytes:  idBuf[:],
+		}
+		extraSlice = extras[:1]
+	}
+	enc.appendMessage(pm, extraSlice, true)
+}
+
+func (enc *tronEncoder) computeBlockID(pm protoreflect.Message, out *[32]byte) bool {
+	plan := getTronMsgPlan(pm.Descriptor())
+	headerFD := plan.blockHdr
+	if headerFD == nil {
+		headerFD = pm.Descriptor().Fields().ByName("block_header")
+	}
+	if headerFD == nil || !pm.Has(headerFD) {
+		return false
+	}
+	headerMsg := pm.Get(headerFD).Message()
+	rawFD := headerMsg.Descriptor().Fields().ByName("raw_data")
+	if rawFD == nil || !headerMsg.Has(rawFD) {
+		return false
+	}
+	rawMsg := headerMsg.Get(rawFD).Message()
+	rawBytes, err := (proto.MarshalOptions{}).MarshalAppend(enc.rawScratch[:0], rawMsg.Interface())
+	if err != nil {
+		return false
+	}
+	enc.rawScratch = rawBytes[:0]
+	numFD := rawMsg.Descriptor().Fields().ByName("number")
+	blockNum := rawMsg.Get(numFD).Int()
+	hash := sha256.Sum256(rawBytes)
+	binary.BigEndian.PutUint64(out[:8], uint64(blockNum))
+	copy(out[8:], hash[8:])
+	return true
+}
+
+func (enc *tronEncoder) appendBlockTransaction(txMsg protoreflect.Message) {
+	plan := getTronMsgPlan(txMsg.Descriptor())
+	rawFD := plan.txRawData
+	if rawFD == nil {
+		rawFD = txMsg.Descriptor().Fields().ByName("raw_data")
+	}
+	var extras [2]tronExtraField
+	var extraSlice []tronExtraField
+	var hash [32]byte
+	if rawFD != nil && txMsg.Has(rawFD) {
+		rawBytes, err := (proto.MarshalOptions{}).MarshalAppend(enc.rawScratch[:0], txMsg.Get(rawFD).Message().Interface())
+		if err == nil {
+			hash = sha256.Sum256(rawBytes)
+			// Preserve rawBytes slice while emitting extras inside appendMessage;
+			// nested messages inside a transaction never touch enc.rawScratch.
+			enc.rawScratch = rawBytes
+			extras[0] = tronExtraField{
+				name:      "raw_data_hex",
+				keyPrefix: keyRawDataHex,
+				rawBytes:  rawBytes,
+			}
+			extras[1] = tronExtraField{
+				name:      "txID",
+				keyPrefix: keyTxID,
+				rawBytes:  hash[:],
+			}
+			extraSlice = extras[:2]
+		}
+	}
+	enc.appendMessage(txMsg, extraSlice, false)
+	enc.rawScratch = enc.rawScratch[:0]
+}
+
+// appendMessage streams msg as a JSON object with fields in strict alphabetical
+// order, merging any sorted extraFields so output is byte-for-byte identical to
+// encoding/json.Marshal over map[string]any.
+func (enc *tronEncoder) appendMessage(msg protoreflect.Message, extraFields []tronExtraField, withBlockTxFields bool) {
+	plan := getTronMsgPlan(msg.Descriptor())
+	enc.buf = append(enc.buf, '{')
+	first := true
+	extraIdx := 0
+
+	emitExtra := func(ef tronExtraField) {
+		if !first {
+			enc.buf = append(enc.buf, ',')
+		}
+		first = false
+		enc.buf = append(enc.buf, ef.keyPrefix...)
+		enc.buf = appendHexJSONString(enc.buf, ef.rawBytes)
+	}
+
+	for i := range plan.fields {
+		fp := &plan.fields[i]
+		if !msg.Has(fp.fd) {
+			continue
+		}
+		for extraIdx < len(extraFields) && extraFields[extraIdx].name < fp.name {
+			emitExtra(extraFields[extraIdx])
+			extraIdx++
+		}
+		if !first {
+			enc.buf = append(enc.buf, ',')
+		}
+		first = false
+		enc.buf = append(enc.buf, fp.keyPrefix...)
+		enc.appendValue(fp, msg.Get(fp.fd), withBlockTxFields && fp.isBlockTxs)
+	}
+	for extraIdx < len(extraFields) {
+		emitExtra(extraFields[extraIdx])
+		extraIdx++
+	}
+	enc.buf = append(enc.buf, '}')
+}
+
+func (enc *tronEncoder) appendValue(fp *tronFieldPlan, val protoreflect.Value, isBlockTxs bool) {
+	if fp.isList {
+		list := val.List()
+		n := list.Len()
+		enc.buf = append(enc.buf, '[')
+		for i := 0; i < n; i++ {
+			if i > 0 {
+				enc.buf = append(enc.buf, ',')
+			}
+			if isBlockTxs {
+				enc.appendBlockTransaction(list.Get(i).Message())
+			} else {
+				enc.appendSingular(fp, list.Get(i))
+			}
+		}
+		enc.buf = append(enc.buf, ']')
+		return
+	}
+	if fp.isMap {
+		enc.appendMap(fp, val.Map())
+		return
+	}
+	enc.appendSingular(fp, val)
+}
+
+func (enc *tronEncoder) appendMap(fp *tronFieldPlan, m protoreflect.Map) {
+	type mapEntry struct {
+		sortKey string
+		k       protoreflect.Value
+		v       protoreflect.Value
+	}
+	entries := make([]mapEntry, 0, m.Len())
+	m.Range(func(k protoreflect.MapKey, v protoreflect.Value) bool {
+		kv := k.Value()
+		var sk string
+		if fp.mapKeyPlan.kind == protoreflect.StringKind {
+			sk = kv.String()
+		} else {
+			sk = fmt.Sprint(kv.Interface())
+		}
+		entries = append(entries, mapEntry{sortKey: sk, k: kv, v: v})
+		return true
+	})
+	sort.Slice(entries, func(i, j int) bool { return entries[i].sortKey < entries[j].sortKey })
+	enc.buf = append(enc.buf, '[')
+	for i := range entries {
+		if i > 0 {
+			enc.buf = append(enc.buf, ',')
+		}
+		enc.buf = append(enc.buf, keyMapKey...)
+		enc.appendSingular(fp.mapKeyPlan, entries[i].k)
+		enc.buf = append(enc.buf, keyMapValue...)
+		enc.appendSingular(fp.mapValPlan, entries[i].v)
+		enc.buf = append(enc.buf, '}')
+	}
+	enc.buf = append(enc.buf, ']')
+}
+
+func (enc *tronEncoder) appendSingular(fp *tronFieldPlan, val protoreflect.Value) {
+	switch fp.kind {
+	case protoreflect.BytesKind:
+		b := val.Bytes()
+		if len(b) == 0 {
+			enc.buf = append(enc.buf, `""`...)
+			return
+		}
+		if fp.isAssetID {
+			enc.buf = appendJSONStringBytes(enc.buf, b)
+			return
+		}
+		if enc.opts.visible {
+			if fp.isAccountName {
+				enc.buf = appendJSONStringBytes(enc.buf, b)
+				return
+			}
+			if fp.isVisibleAddr && len(b) == 21 && b[0] == 0x41 {
+				b58 := crypto.AddressToBase58(common.BytesToAddress(b))
+				enc.buf = append(enc.buf, '"')
+				enc.buf = append(enc.buf, b58...)
+				enc.buf = append(enc.buf, '"')
+				return
+			}
+		}
+		enc.buf = appendHexJSONString(enc.buf, b)
+
+	case protoreflect.MessageKind, protoreflect.GroupKind:
+		if fp.isAny {
+			enc.appendAny(val.Message())
+			return
+		}
+		enc.appendMessage(val.Message(), nil, false)
+
+	case protoreflect.EnumKind:
+		ed := fp.fd.Enum().Values().ByNumber(val.Enum())
+		if ed != nil {
+			enc.buf = appendJSONString(enc.buf, string(ed.Name()))
+			return
+		}
+		enc.buf = strconv.AppendInt(enc.buf, int64(val.Enum()), 10)
+
+	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
+		enc.buf = strconv.AppendInt(enc.buf, val.Int(), 10)
+
+	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
+		if enc.opts.int64AsString {
+			enc.buf = append(enc.buf, '"')
+			enc.buf = strconv.AppendInt(enc.buf, val.Int(), 10)
+			enc.buf = append(enc.buf, '"')
+			return
+		}
+		enc.buf = strconv.AppendInt(enc.buf, val.Int(), 10)
+
+	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind:
+		enc.buf = strconv.AppendUint(enc.buf, val.Uint(), 10)
+
+	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		if enc.opts.int64AsString {
+			enc.buf = append(enc.buf, '"')
+			enc.buf = strconv.AppendUint(enc.buf, val.Uint(), 10)
+			enc.buf = append(enc.buf, '"')
+			return
+		}
+		enc.buf = strconv.AppendUint(enc.buf, val.Uint(), 10)
+
+	case protoreflect.FloatKind:
+		if raw, err := json.Marshal(float32(val.Float())); err == nil {
+			enc.buf = append(enc.buf, raw...)
+		} else {
+			enc.buf = append(enc.buf, '0')
+		}
+
+	case protoreflect.DoubleKind:
+		if raw, err := json.Marshal(val.Float()); err == nil {
+			enc.buf = append(enc.buf, raw...)
+		} else {
+			enc.buf = append(enc.buf, '0')
+		}
+
+	case protoreflect.BoolKind:
+		enc.buf = strconv.AppendBool(enc.buf, val.Bool())
+
+	case protoreflect.StringKind:
+		enc.buf = appendJSONString(enc.buf, val.String())
+
+	default:
+		enc.buf = appendJSONString(enc.buf, fmt.Sprint(val.Interface()))
+	}
+}
+
+func (enc *tronEncoder) appendAny(msg protoreflect.Message) {
+	plan := getTronMsgPlan(msg.Descriptor())
+	typeURL := msg.Get(plan.anyTypeURL).String()
+	valueBytes := msg.Get(plan.anyValue).Bytes()
+
+	enc.buf = append(enc.buf, '{')
+	enc.buf = append(enc.buf, keyTypeURL...)
+	enc.buf = appendJSONString(enc.buf, typeURL)
+
+	if len(valueBytes) > 0 {
+		enc.buf = append(enc.buf, ',')
+		enc.buf = append(enc.buf, keyValue...)
+		if mt, ok := resolveAnyMessageType(typeURL); ok {
+			inner := mt.New().Interface()
+			if err := proto.Unmarshal(valueBytes, inner); err == nil {
+				enc.appendMessage(inner.ProtoReflect(), nil, false)
+				enc.buf = append(enc.buf, '}')
+				return
+			}
+		}
+		enc.buf = appendHexJSONString(enc.buf, valueBytes)
+	}
+	enc.buf = append(enc.buf, '}')
+}
+
+func appendHexJSONString(dst, src []byte) []byte {
+	need := len(src)*2 + 2
+	start := len(dst)
+	if cap(dst)-start < need {
+		grown := make([]byte, start, max(cap(dst)*2, start+need))
+		copy(grown, dst)
+		dst = grown
+	}
+	dst = dst[:start+need]
+	dst[start] = '"'
+	hex.Encode(dst[start+1:start+need-1], src)
+	dst[start+need-1] = '"'
+	return dst
+}
+
+const hexDigits = "0123456789abcdef"
+
+// appendJSONString encodes s as a JSON string matching encoding/json.Marshal
+// (including HTML escaping of '<', '>', '&' and U+2028/U+2029).
+func appendJSONString(dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if b >= 0x20 && b != '"' && b != '\\' && b != '<' && b != '>' && b != '&' {
+				i++
+				continue
+			}
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			switch b {
+			case '"', '\\':
+				dst = append(dst, '\\', b)
+			case '\b':
+				dst = append(dst, '\\', 'b')
+			case '\f':
+				dst = append(dst, '\\', 'f')
+			case '\n':
+				dst = append(dst, '\\', 'n')
+			case '\r':
+				dst = append(dst, '\\', 'r')
+			case '\t':
+				dst = append(dst, '\\', 't')
+			default:
+				dst = append(dst, '\\', 'u', '0', '0', hexDigits[b>>4], hexDigits[b&0x0f])
+			}
+			i++
+			start = i
+			continue
+		}
+		c, size := utf8.DecodeRuneInString(s[i:])
+		if c == utf8.RuneError && size == 1 {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = append(dst, 0xef, 0xbf, 0xbd)
+			i += size
+			start = i
+			continue
+		}
+		if c == '\u2028' || c == '\u2029' {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = append(dst, '\\', 'u', '2', '0', '2', hexDigits[c&0x0f])
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	dst = append(dst, '"')
+	return dst
+}
+
+func appendJSONStringBytes(dst, b []byte) []byte {
+	return appendJSONString(dst, string(b))
+}

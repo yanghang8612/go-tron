@@ -184,3 +184,138 @@ func TestWireFormatAccount_ConsumeTimesConvertedFromSlots(t *testing.T) {
 		t.Fatal("WireFormatAccount mutated input proto")
 	}
 }
+
+func makeSampleMainnetBlock(txCount int) *corepb.Block {
+	owner := common.Address{0x41, 0x4e, 0xc9, 0xc1, 0x37, 0xce, 0x52, 0xc6, 0x00, 0x82, 0x64, 0x45, 0x34, 0x29, 0x3d, 0x6e, 0xbe, 0xd1, 0xbc, 0x40, 0x13}
+	contract := common.Address{0x41, 0xa6, 0x14, 0xf8, 0x03, 0xb6, 0xfd, 0x78, 0x09, 0x86, 0xa4, 0x2c, 0x78, 0xec, 0x9c, 0x7f, 0x77, 0xe6, 0xde, 0xd1, 0x3c}
+	to := common.Address{0x41, 0x68, 0x72, 0x93, 0xbc, 0x1e, 0x29, 0x65, 0xa4, 0xc8, 0xca, 0xc1, 0x71, 0xb8, 0x14, 0x27, 0xdd, 0x58, 0xba, 0x86, 0x1e}
+	triggerBytes, _ := proto.Marshal(&contractpb.TriggerSmartContract{
+		OwnerAddress:    owner.Bytes(),
+		ContractAddress: contract.Bytes(),
+		Data:            make([]byte, 68),
+	})
+	xferBytes, _ := proto.Marshal(&contractpb.TransferContract{
+		OwnerAddress: owner.Bytes(),
+		ToAddress:    to.Bytes(),
+		Amount:       1_000_000,
+	})
+	sig := make([]byte, 65)
+	for i := range sig {
+		sig[i] = byte(i + 1)
+	}
+	txs := make([]*corepb.Transaction, txCount)
+	for i := 0; i < txCount; i++ {
+		var ct corepb.Transaction_Contract_ContractType
+		var typeURL string
+		var val []byte
+		if i%2 == 0 {
+			ct = corepb.Transaction_Contract_TriggerSmartContract
+			typeURL = "type.googleapis.com/protocol.TriggerSmartContract"
+			val = triggerBytes
+		} else {
+			ct = corepb.Transaction_Contract_TransferContract
+			typeURL = "type.googleapis.com/protocol.TransferContract"
+			val = xferBytes
+		}
+		txs[i] = &corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				RefBlockBytes: []byte{0xab, 0xcd},
+				RefBlockHash:  []byte{1, 2, 3, 4, 5, 6, 7, 8},
+				Expiration:    1796865500000 + int64(i),
+				Timestamp:     1796865470000 + int64(i),
+				FeeLimit:      100_000_000,
+				Contract: []*corepb.Transaction_Contract{{
+					Type: ct,
+					Parameter: &anypb.Any{
+						TypeUrl: typeURL,
+						Value:   val,
+					},
+				}},
+			},
+			Signature: [][]byte{sig},
+			Ret:       []*corepb.Transaction_Result{{ContractRet: corepb.Transaction_Result_SUCCESS}},
+		}
+	}
+	return &corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Timestamp:      1796865474000,
+				TxTrieRoot:     make([]byte, 32),
+				ParentHash:     make([]byte, 32),
+				Number:         88730290,
+				WitnessAddress: owner.Bytes(),
+				Version:        39,
+			},
+			WitnessSignature: sig,
+		},
+		Transactions: txs,
+	}
+}
+
+func TestTronJSONStream_ByteForByteParity(t *testing.T) {
+	blk := makeSampleMainnetBlock(8)
+	acc := &corepb.Account{
+		AccountName:     []byte("Alice <\"&'>\n\t\b\f\x00\u2028\u2029\xff"),
+		Address:         []byte{0x41, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14},
+		Balance:         9007199254740993,
+		AssetIssued_ID:  []byte("1000001"),
+		AssetIssuedName: []byte("MYTOKEN"),
+		AssetV2:         map[string]int64{"1000002": 200, "1000001": 100},
+		Votes:           []*corepb.Vote{{VoteAddress: []byte{0x41, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, VoteCount: 123}},
+	}
+	for _, visible := range []bool{false, true} {
+		for _, int64Str := range []bool{false, true} {
+			opts := tronJSON{visible: visible, int64AsString: int64Str}
+			// 1. Account parity
+			wantAcc, err := json.Marshal(opts.marshalMessage(acc.ProtoReflect()))
+			if err != nil {
+				t.Fatalf("ref marshal account: %v", err)
+			}
+			gotAcc, err := opts.marshalStream(acc)
+			if err != nil {
+				t.Fatalf("stream marshal account: %v", err)
+			}
+			if string(gotAcc) != string(wantAcc) {
+				t.Fatalf("account mismatch (visible=%v int64Str=%v):\ngot:  %s\nwant: %s", visible, int64Str, gotAcc, wantAcc)
+			}
+			// 2. Block parity
+			wantBlk, err := json.Marshal(opts.block(blk))
+			if err != nil {
+				t.Fatalf("ref marshal block: %v", err)
+			}
+			gotBlk, err := opts.marshalBlockBytes(blk)
+			if err != nil {
+				t.Fatalf("stream marshal block: %v", err)
+			}
+			if string(gotBlk) != string(wantBlk) {
+				t.Fatalf("block mismatch (visible=%v int64Str=%v):\ngot len=%d want len=%d\ngot:  %s\nwant: %s", visible, int64Str, len(gotBlk), len(wantBlk), gotBlk[:min(len(gotBlk), 400)], wantBlk[:min(len(wantBlk), 400)])
+			}
+		}
+	}
+}
+
+func BenchmarkMarshalBlock216Tx_Stream(b *testing.B) {
+	blk := makeSampleMainnetBlock(216)
+	opts := tronJSON{}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, err := opts.marshalBlockBytes(blk)
+		if err != nil || len(out) == 0 {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkMarshalBlock216Tx_LegacyMap(b *testing.B) {
+	blk := makeSampleMainnetBlock(216)
+	opts := tronJSON{}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, err := json.Marshal(opts.block(blk))
+		if err != nil || len(out) == 0 {
+			b.Fatal(err)
+		}
+	}
+}

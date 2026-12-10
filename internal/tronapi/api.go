@@ -406,23 +406,11 @@ func writeTronJSON(w http.ResponseWriter, msg proto.Message) {
 }
 
 func writeTronJSONVisible(w http.ResponseWriter, msg proto.Message, visible bool) {
-	data, err := responseTronJSON(w).withVisible(visible).marshal(msg)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
+	responseTronJSON(w).withVisible(visible).writeMessage(w, msg)
 }
 
 func writeBlockJSON(w http.ResponseWriter, msg proto.Message) {
-	data, err := json.Marshal(responseTronJSON(w).block(msg))
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
+	responseTronJSON(w).writeBlock(w, msg)
 }
 
 func writeJSONError(w http.ResponseWriter, statusCode int, err error) {
@@ -1064,17 +1052,7 @@ func (api *API) writeBlockRange(w http.ResponseWriter, start, end uint64) {
 }
 
 func writeBlockListJSON(w http.ResponseWriter, blocks []*types.Block) {
-	blockList := make([]map[string]any, 0, len(blocks))
-	opts := responseTronJSON(w)
-	for _, block := range blocks {
-		blockList = append(blockList, opts.block(block.Proto()))
-	}
-	resp := map[string]interface{}{
-		"block": blockList,
-	}
-	data, _ := json.Marshal(resp)
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
+	responseTronJSON(w).writeBlockList(w, blocks)
 }
 
 func (api *API) getAccountResource(w http.ResponseWriter, r *http.Request) {
