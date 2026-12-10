@@ -2173,6 +2173,7 @@ func gtron(ctx *cli.Context) error {
 			}
 		}
 		prod.SetWitnessAddress(witnessAddr)
+		backend.SetMiningInfo(true, witnessAddr)
 		for _, ek := range extraKeys {
 			if crypto.PubkeyToAddress(&ek.PublicKey) == primarySignerAddr {
 				continue

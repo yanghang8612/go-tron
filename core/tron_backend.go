@@ -59,6 +59,9 @@ type TronBackend struct {
 	stateColdHistory    state.StateDomainChangeColdHistory
 	constantCallTimeout time.Duration
 	maxLogBlockRange    uint64
+	mining              bool
+	coinbase            tcommon.Address
+	hasCoinbase         bool
 
 	subsMu      sync.Mutex
 	blockSubs   []chan<- *types.Block
@@ -193,6 +196,23 @@ func (b *TronBackend) SetPeerLister(fn func() []*tronapi.PeerInfo) {
 // core-to-net import cycle.
 func (b *TronBackend) SetSyncInfoProvider(fn func() tronapi.SyncInfo) {
 	b.syncInfoFunc = fn
+}
+
+// SetMiningInfo configures local witness producer status for eth_mining and eth_coinbase.
+func (b *TronBackend) SetMiningInfo(mining bool, coinbase tcommon.Address) {
+	b.mining = mining
+	b.coinbase = coinbase
+	b.hasCoinbase = mining && coinbase != (tcommon.Address{})
+}
+
+// Coinbase returns the configured local witness address when mining is enabled.
+func (b *TronBackend) Coinbase() (tcommon.Address, bool) {
+	return b.coinbase, b.hasCoinbase
+}
+
+// IsMining reports whether local witness block production is active.
+func (b *TronBackend) IsMining() bool {
+	return b.mining
 }
 
 // SyncInfo returns a point-in-time downloader status for Ethereum-compatible

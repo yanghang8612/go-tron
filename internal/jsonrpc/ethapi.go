@@ -76,9 +76,10 @@ func parseCallValue(s string) int64 {
 // framework leaves nil when the caller omits it — mirroring the legacy
 // resolveBlockArg "default to latest" behavior.
 type EthAPI struct {
-	backend   Backend
-	filters   *FilterManager
-	logLimits LogQueryLimits
+	backend    Backend
+	miningInfo MiningInfoBackend
+	filters    *FilterManager
+	logLimits  LogQueryLimits
 }
 
 // NewEthAPI builds an EthAPI over the given backend and filter manager (the
@@ -89,7 +90,12 @@ func NewEthAPI(backend Backend, filters *FilterManager) *EthAPI {
 
 // NewEthAPIWithLimits builds an EthAPI with explicit log query limits.
 func NewEthAPIWithLimits(backend Backend, filters *FilterManager, limits LogQueryLimits) *EthAPI {
-	return &EthAPI{backend: backend, filters: filters, logLimits: limits.normalized()}
+	return &EthAPI{
+		backend:    backend,
+		miningInfo: asMiningInfoBackend(backend),
+		filters:    filters,
+		logLimits:  limits.normalized(),
+	}
 }
 
 // resolveBlock mirrors api.resolveBlockArg for the framework methods: a nil or
@@ -161,6 +167,51 @@ func ethSyncingResult(head uint64, syncInfo *tronapi.SyncInfo) interface{} {
 
 // GasPrice serves eth_gasPrice: the energy fee in SUN as 0x-hex.
 func (e *EthAPI) GasPrice() string { return hexUint64(uint64(e.backend.GasPrice())) }
+
+// ProtocolVersion serves eth_protocolVersion: the current block header version as 0x-hex.
+func (e *EthAPI) ProtocolVersion() string {
+	block, err := e.backend.GetBlockByNumber(e.backend.BlockNumber())
+	if err != nil || block == nil || block.Proto() == nil ||
+		block.Proto().BlockHeader == nil || block.Proto().BlockHeader.RawData == nil {
+		return "0x0"
+	}
+	v := block.Proto().BlockHeader.RawData.Version
+	if v < 0 {
+		return "0x0"
+	}
+	return hexUint64(uint64(v))
+}
+
+// Coinbase serves eth_coinbase: returns the local witness address ("0x" + 21-byte hex,
+// matching java-tron Wallet.getCoinbase) when configured, or an internal error otherwise.
+func (e *EthAPI) Coinbase() (string, error) {
+	if e.miningInfo != nil {
+		if addr, has := e.miningInfo.Coinbase(); has {
+			return "0x" + hex.EncodeToString(addr.Bytes()), nil
+		}
+	}
+	return "", &internalRPCError{message: "etherbase must be explicitly specified"}
+}
+
+// Mining serves eth_mining: reports whether the local node is running as a witness producer.
+func (e *EthAPI) Mining() bool {
+	if e.miningInfo != nil {
+		return e.miningInfo.IsMining()
+	}
+	return false
+}
+
+// Hashrate serves eth_hashrate: DPoS has no PoW mining hashrate, always "0x0".
+func (e *EthAPI) Hashrate() string { return "0x0" }
+
+// GetWork serves eth_getWork: returns [currentBlockHash, null, null] matching java-tron.
+func (e *EthAPI) GetWork() []interface{} {
+	var blockHash interface{}
+	if block, err := e.backend.GetBlockByNumber(e.backend.BlockNumber()); err == nil && block != nil {
+		blockHash = hexHash(block.Hash())
+	}
+	return []interface{}{blockHash, nil, nil}
+}
 
 // Accounts serves eth_accounts: always empty (the node holds no managed keys).
 func (e *EthAPI) Accounts() []string { return []string{} }

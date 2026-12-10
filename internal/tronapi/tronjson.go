@@ -226,6 +226,21 @@ func MarshalBlock(msg proto.Message) ([]byte, error) {
 	return json.Marshal((tronJSON{}).block(msg))
 }
 
+// MarshalTransactionMap converts a Transaction proto to a TRON HTTP JSON map
+// (with txID, raw_data, raw_data_hex, and optional Base58 visible encoding).
+func MarshalTransactionMap(tx proto.Message, visible bool) map[string]any {
+	if tx == nil {
+		return map[string]any{}
+	}
+	opts := tronJSON{visible: visible}
+	result := opts.marshalMessage(tx.ProtoReflect())
+	addTxComputedFields(result, tx.ProtoReflect())
+	if visible {
+		result["visible"] = true
+	}
+	return result
+}
+
 func (opts tronJSON) block(msg proto.Message) map[string]any {
 	if msg == nil {
 		return map[string]any{}

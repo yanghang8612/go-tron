@@ -20,9 +20,11 @@ import (
 
 // API implements http.Handler and dispatches JSON-RPC 2.0 requests.
 type API struct {
-	backend Backend
-	filters *FilterManager
-	subMgr  *SubscriptionManager
+	backend    Backend
+	miningInfo MiningInfoBackend
+	topLevel   *TronTopLevelAPI
+	filters    *FilterManager
+	subMgr     *SubscriptionManager
 }
 
 // NewAPI creates a new API handler with an active filter manager. Exposed for testing.
@@ -31,7 +33,13 @@ func NewAPI(backend Backend) *API {
 	fm := NewFilterManager(backend)
 	fm.subMgr = sm
 	fm.Start()
-	return &API{backend: backend, filters: fm, subMgr: sm}
+	return &API{
+		backend:    backend,
+		miningInfo: asMiningInfoBackend(backend),
+		topLevel:   NewTronTopLevelAPI(backend),
+		filters:    fm,
+		subMgr:     sm,
+	}
 }
 
 // ── JSON-RPC protocol types ────────────────────────────────────────────────
@@ -175,6 +183,18 @@ func (api *API) dispatch(req rpcRequest) rpcResponse {
 		result, err = api.ethGetLogs(req.Params)
 	case "eth_gasPrice":
 		result, err = api.ethGasPrice(req.Params)
+	case "eth_protocolVersion":
+		result = api.ethProtocolVersion()
+	case "eth_coinbase":
+		result, err = api.ethCoinbase()
+	case "eth_mining":
+		result = api.ethMining()
+	case "eth_hashrate":
+		result = "0x0"
+	case "eth_getWork":
+		result = api.ethGetWork()
+	case "buildTransaction":
+		result, err = api.buildTransaction(req.Params)
 	case "web3_sha3":
 		result, err = api.web3Sha3(req.Params)
 	case "net_listening":
@@ -213,6 +233,55 @@ func (api *API) dispatch(req rpcRequest) rpcResponse {
 		return errResp(id, codeInternal, err.Error())
 	}
 	return rpcResponse{JSONRPC: "2.0", Result: result, ID: id}
+}
+
+func (api *API) ethProtocolVersion() string {
+	block, err := api.backend.GetBlockByNumber(api.backend.BlockNumber())
+	if err != nil || block == nil || block.Proto() == nil ||
+		block.Proto().BlockHeader == nil || block.Proto().BlockHeader.RawData == nil {
+		return "0x0"
+	}
+	v := block.Proto().BlockHeader.RawData.Version
+	if v < 0 {
+		return "0x0"
+	}
+	return hexUint64(uint64(v))
+}
+
+func (api *API) ethCoinbase() (string, error) {
+	if api.miningInfo != nil {
+		if addr, has := api.miningInfo.Coinbase(); has {
+			return fmt.Sprintf("0x%x", addr.Bytes()), nil
+		}
+	}
+	return "", &internalRPCError{message: "etherbase must be explicitly specified"}
+}
+
+func (api *API) ethMining() bool {
+	if api.miningInfo != nil {
+		return api.miningInfo.IsMining()
+	}
+	return false
+}
+
+func (api *API) ethGetWork() []interface{} {
+	var blockHash interface{}
+	if block, err := api.backend.GetBlockByNumber(api.backend.BlockNumber()); err == nil && block != nil {
+		blockHash = hexHash(block.Hash())
+	}
+	return []interface{}{blockHash, nil, nil}
+}
+
+func (api *API) buildTransaction(params json.RawMessage) (interface{}, error) {
+	var p []json.RawMessage
+	if err := json.Unmarshal(params, &p); err != nil || len(p) < 1 {
+		return nil, &invalidParamsError{message: "invalid params"}
+	}
+	var args BuildArguments
+	if err := json.Unmarshal(p[0], &args); err != nil {
+		return nil, &invalidParamsError{message: "invalid params"}
+	}
+	return api.topLevel.BuildTransaction(&args)
 }
 
 func (api *API) ethNewFilter(params json.RawMessage) (interface{}, error) {

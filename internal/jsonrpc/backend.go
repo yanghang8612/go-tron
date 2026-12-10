@@ -7,7 +7,9 @@ import (
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/internal/tronapi"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 	"github.com/tronprotocol/go-tron/vm/tracers"
+	"google.golang.org/protobuf/proto"
 )
 
 // FilterBlockEvent contains logs captured from a single block's receipts
@@ -190,6 +192,20 @@ type StorageAlertIssue struct {
 // gtron_storageAlerts diagnostics.
 type StorageAlertsBackend interface {
 	StorageAlerts() (*StorageAlerts, error)
+}
+
+// BuildTransactionBackend is optionally implemented by Backend to serve
+// TRON's top-level JSON-RPC buildTransaction method (introduced in java-tron 4.7.7).
+type BuildTransactionBackend interface {
+	GetContract(addr common.Address) (*contractpb.SmartContract, error)
+	BuildContractTransaction(contractType corepb.Transaction_Contract_ContractType, contract proto.Message, feeLimit int64) (*corepb.Transaction, error)
+}
+
+// MiningInfoBackend is optionally implemented by Backend to expose local
+// witness / block-producer status to eth_coinbase and eth_mining.
+type MiningInfoBackend interface {
+	Coinbase() (common.Address, bool)
+	IsMining() bool
 }
 
 // Backend is the data-access interface for the JSON-RPC API.

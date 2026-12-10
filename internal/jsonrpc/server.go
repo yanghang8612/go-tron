@@ -88,6 +88,9 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 			panic(fmt.Sprintf("jsonrpc: register %q service: %v", reg.name, err))
 		}
 	}
+	if err := rpcSrv.RegisterTopLevel(NewTronTopLevelAPI(backend)); err != nil {
+		panic(fmt.Sprintf("jsonrpc: register top-level TRON service: %v", err))
+	}
 
 	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if websocket.IsWebSocketUpgrade(r) {

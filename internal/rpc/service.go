@@ -60,9 +60,17 @@ func (r *serviceRegistry) registerName(name string, rcvr interface{}) error {
 	if name == "" {
 		return fmt.Errorf("no service name for type %s", rcvrVal.Type().String())
 	}
+	return r.registerService(name, rcvrVal)
+}
+
+func (r *serviceRegistry) registerTopLevel(rcvr interface{}) error {
+	return r.registerService("", reflect.ValueOf(rcvr))
+}
+
+func (r *serviceRegistry) registerService(name string, rcvrVal reflect.Value) error {
 	callbacks := suitableCallbacks(rcvrVal)
 	if len(callbacks) == 0 {
-		return fmt.Errorf("service %T doesn't have any suitable methods/subscriptions to expose", rcvr)
+		return fmt.Errorf("service %T doesn't have any suitable methods/subscriptions to expose", rcvrVal.Interface())
 	}
 
 	r.mu.Lock()
@@ -79,11 +87,11 @@ func (r *serviceRegistry) registerName(name string, rcvr interface{}) error {
 		}
 		r.services[name] = svc
 	}
-	for name, cb := range callbacks {
+	for cbName, cb := range callbacks {
 		if cb.isSubscribe {
-			svc.subscriptions[name] = cb
+			svc.subscriptions[cbName] = cb
 		} else {
-			svc.callbacks[name] = cb
+			svc.callbacks[cbName] = cb
 		}
 	}
 	return nil
@@ -92,11 +100,11 @@ func (r *serviceRegistry) registerName(name string, rcvr interface{}) error {
 // callback returns the callback corresponding to the given RPC method name.
 func (r *serviceRegistry) callback(method string) (cb *callback, service, methodName string) {
 	before, after, found := strings.Cut(method, serviceMethodSeparator)
-	if !found {
-		return nil, "", ""
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if !found {
+		return r.services[""].callbacks[method], "", method
+	}
 	return r.services[before].callbacks[after], before, after
 }
 

@@ -104,6 +104,12 @@ func (s *Server) RegisterName(name string, receiver interface{}) error {
 	return s.services.registerName(name, receiver)
 }
 
+// RegisterTopLevel registers methods on receiver as top-level (un-namespaced)
+// JSON-RPC methods such as TRON's "buildTransaction".
+func (s *Server) RegisterTopLevel(receiver interface{}) error {
+	return s.services.registerTopLevel(receiver)
+}
+
 // ServeCodec reads incoming requests from codec, calls the appropriate callback and writes
 // the response back using the given codec. It will block until the codec is closed or the
 // server is stopped. In either case the codec is closed.
@@ -215,6 +221,9 @@ func (s *RPCService) Modules() map[string]string {
 
 	modules := make(map[string]string)
 	for name := range s.server.services.services {
+		if name == "" {
+			continue
+		}
 		modules[name] = "1.0"
 	}
 	return modules
