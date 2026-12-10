@@ -93,6 +93,7 @@ type accountChange struct {
 	prev             []byte // serialized Account protobuf before mutation, nil if account didn't exist
 	prevLatest       []byte // encoded flat account-latest envelope before mutation
 	prevProtoLoaded  bool   // prev came directly from this block's durable envelope load
+	prevArena        bool   // prev points into StateDB.journalLatestArena (do not retain past resetJournal)
 	prevDeleted      bool
 	prevCreated      bool
 	prevSelfDestruct bool
@@ -179,8 +180,13 @@ func (e accountChange) revert(stateObjects map[tcommon.Address]*stateObject, _ m
 		// so the restored object can reuse the exact bytes until its next
 		// mutation. The journal owns the backing slice for as long as the object
 		// can reference it, including after the entry is removed on revert.
-		obj.accountProto = e.prev
-		obj.accountProtoLoaded = e.prevProtoLoaded
+		if e.prevArena {
+			obj.accountProto = nil
+			obj.accountProtoLoaded = false
+		} else {
+			obj.accountProto = e.prev
+			obj.accountProtoLoaded = e.prevProtoLoaded
+		}
 		obj.accountMapsLoaded = false
 		obj.accountPermissionsLoaded = false
 		clearAccountPermissionCaches(obj)
@@ -272,6 +278,8 @@ func (e codeChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[
 	obj.code = e.prevCode
 	obj.codeHash = e.prevHash
 	obj.codeDirty = true
+	obj.codeReadOnly = nil
+	obj.codeReadOnlyHash = tcommon.Hash{}
 }
 
 // contractMetaChange records a contract metadata change for revert.

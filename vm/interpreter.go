@@ -137,16 +137,17 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 	code := contract.Code
 	codeLen := uint64(len(code))
 	table := in.table
-	// Historical replay runs without tracing before DynamicEnergy activates.
-	// Select that stable mode once per frame so its per-op loop does not keep
-	// sampling tracer state, dynamic-energy bookkeeping and trace operands that
-	// are provably unused for the whole frame.
+	// Canonical sync runs without tracing or per-op wall-clock deadlines.
+	// Select the inline fast loop both before DynamicEnergy activates and on
+	// post-DynamicEnergy 1.0x frames (in.factor == DynamicEnergyFactorDecimal),
+	// where per-op penalties are provably zero and only frame-local raw energy
+	// accounting needs to be updated at slowPath/exit boundaries.
 	deadline := in.tvmConfig.Deadline
 	checkDeadline := !deadline.IsZero()
 	traceDeadline := in.tvmConfig.TraceDeadline
 	checkTraceDeadline := tracer != nil && !traceDeadline.IsZero()
-	if tracer == nil && !dynamicEnergy && !checkDeadline {
-		return in.runBaseEnergy(contract, mem, stack, code, codeLen, table)
+	if tracer == nil && !checkDeadline && (!dynamicEnergy || in.factor == types.DynamicEnergyFactorDecimal) {
+		return in.runBaseEnergy(contract, mem, stack, code, codeLen, table, dynamicEnergy)
 	}
 	// Mirror java-tron VMActuator.java:198-202 + VM.java:110-122: VM.play
 	// catches ordinary runtime failures and returns normally, then VMActuator
@@ -351,13 +352,15 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 	return nil, nil
 }
 
-// runBaseEnergy is Run's no-tracer, pre-DynamicEnergy execution loop. Keep its
-// validation, charging, dispatch, terminal and error order byte-for-byte aligned
-// with the general loop above; only tracing and dynamic-energy-only work is
-// absent. Hot non-fork-gated, side-effect-free opcodes execute inline against
-// local register state (pc, remaining energy, operand stack slice) so the loop
-// avoids jump-table loads, indirect function calls, and per-op pointer chasing.
-func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Stack, code []byte, codeLen uint64, table *JumpTable) ([]byte, error) {
+// runBaseEnergy is Run's no-tracer, zero-penalty execution loop (both
+// pre-DynamicEnergy and post-DynamicEnergy frames whose effective factor is
+// 1.0x). Keep its validation, charging, raw-energy feedback, dispatch, terminal
+// and error order byte-for-byte aligned with the general loop above. Hot
+// side-effect-free opcodes execute inline against local register state (pc,
+// remaining energy, fixed-array stack pointer sp) so the loop avoids jump-table
+// loads, indirect function calls, slice-append capacity checks, and per-op
+// pointer chasing.
+func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Stack, code []byte, codeLen uint64, table *JumpTable, dynamicEnergy bool) ([]byte, error) {
 	if codeLen == 0 {
 		return nil, nil
 	}
@@ -365,11 +368,14 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 	pcVal := *pc
 	energy := contract.Energy
 	initialEnergy := energy
-	sdata := stack.data
+	backing := stack.backing
+	sp := len(stack.data)
 	memBaseCost := uint64(0)
 	if in.tvmConfig.HigherLimitForMaxCpuTimeOfOneTx {
 		memBaseCost = EnergySpecial
 	}
+	shanghai := in.tvmConfig.Shanghai
+	constantinople := in.tvmConfig.Constantinople
 	jumpdests := contract.jumpdests
 	input := contract.Input
 	inputLen := uint64(len(input))
@@ -377,16 +383,36 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 		op        OpCode
 		lastOp    OpCode
 		hasLastOp bool
-		errMin    int
-		errCost   uint64
-		errJumpPC int64
+		errMin     int
+		errCost    uint64
+		errJumpPC  int64
+		inlineUsed uint64
 	)
 
 	for pcVal < codeLen {
 		op = OpCode(code[pcVal])
 		switch op {
+		case PUSH0:
+			if !shanghai {
+				goto slowPath
+			}
+			if uint(sp) >= stackLimit {
+				goto errOverflow
+			}
+			if energy < EnergyBase {
+				errCost = EnergyBase
+				goto errOOE
+			}
+			energy -= EnergyBase
+			backing[sp] = uint256.Int{}
+			sp++
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
 		case PUSH1:
-			if len(sdata) >= stackLimit {
+			if uint(sp) >= stackLimit {
 				goto errOverflow
 			}
 			if energy < EnergyVeryLow {
@@ -395,17 +421,18 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			}
 			energy -= EnergyVeryLow
 			if pcVal+1 < codeLen {
-				sdata = append(sdata, uint256.Int{uint64(code[pcVal+1])})
+				backing[sp] = uint256.Int{uint64(code[pcVal+1])}
 			} else {
-				sdata = append(sdata, uint256.Int{})
+				backing[sp] = uint256.Int{}
 			}
+			sp++
 			lastOp = op
 			hasLastOp = true
 			pcVal += 2
 			continue
 
 		case PUSH2:
-			if len(sdata) >= stackLimit {
+			if uint(sp) >= stackLimit {
 				goto errOverflow
 			}
 			if energy < EnergyVeryLow {
@@ -414,18 +441,18 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			}
 			energy -= EnergyVeryLow
 			if pcVal+2 < codeLen {
-				sdata = append(sdata, uint256.Int{uint64(code[pcVal+1])<<8 | uint64(code[pcVal+2])})
+				backing[sp] = uint256.Int{uint64(code[pcVal+1])<<8 | uint64(code[pcVal+2])}
 			} else {
-				sdata = append(sdata, uint256.Int{})
-				sdata[len(sdata)-1].SetBytes(code[pcVal+1 : codeLen])
+				backing[sp].SetBytes(code[pcVal+1 : codeLen])
 			}
+			sp++
 			lastOp = op
 			hasLastOp = true
 			pcVal += 3
 			continue
 
 		case PUSH4:
-			if len(sdata) >= stackLimit {
+			if uint(sp) >= stackLimit {
 				goto errOverflow
 			}
 			if energy < EnergyVeryLow {
@@ -434,18 +461,18 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			}
 			energy -= EnergyVeryLow
 			if pcVal+4 < codeLen {
-				sdata = append(sdata, uint256.Int{uint64(binary.BigEndian.Uint32(code[pcVal+1 : pcVal+5]))})
+				backing[sp] = uint256.Int{uint64(binary.BigEndian.Uint32(code[pcVal+1 : pcVal+5]))}
 			} else {
-				sdata = append(sdata, uint256.Int{})
-				sdata[len(sdata)-1].SetBytes(code[pcVal+1 : codeLen])
+				backing[sp].SetBytes(code[pcVal+1 : codeLen])
 			}
+			sp++
 			lastOp = op
 			hasLastOp = true
 			pcVal += 5
 			continue
 
 		case PUSH3, PUSH5, PUSH6, PUSH7, PUSH8:
-			if len(sdata) >= stackLimit {
+			if uint(sp) >= stackLimit {
 				goto errOverflow
 			}
 			if energy < EnergyVeryLow {
@@ -462,7 +489,8 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			for i := pcVal + 1; i < end; i++ {
 				v = (v << 8) | uint64(code[i])
 			}
-			sdata = append(sdata, uint256.Int{v})
+			backing[sp] = uint256.Int{v}
+			sp++
 			lastOp = op
 			hasLastOp = true
 			pcVal += size + 1
@@ -471,7 +499,7 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 		case PUSH9, PUSH10, PUSH11, PUSH12, PUSH13, PUSH14, PUSH15, PUSH16,
 			PUSH17, PUSH18, PUSH19, PUSH20, PUSH21, PUSH22, PUSH23, PUSH24,
 			PUSH25, PUSH26, PUSH27, PUSH28, PUSH29, PUSH30, PUSH31, PUSH32:
-			if len(sdata) >= stackLimit {
+			if uint(sp) >= stackLimit {
 				goto errOverflow
 			}
 			if energy < EnergyVeryLow {
@@ -484,8 +512,8 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			if end > codeLen {
 				end = codeLen
 			}
-			sdata = append(sdata, uint256.Int{})
-			sdata[len(sdata)-1].SetBytes(code[pcVal+1 : end])
+			backing[sp].SetBytes(code[pcVal+1 : end])
+			sp++
 			lastOp = op
 			hasLastOp = true
 			pcVal += size + 1
@@ -494,11 +522,11 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 		case DUP1, DUP2, DUP3, DUP4, DUP5, DUP6, DUP7, DUP8,
 			DUP9, DUP10, DUP11, DUP12, DUP13, DUP14, DUP15, DUP16:
 			n := int(op-DUP1) + 1
-			if len(sdata) < n {
+			if sp < n {
 				errMin = n
 				goto errUnderflow
 			}
-			if len(sdata) >= stackLimit {
+			if uint(sp) >= stackLimit {
 				goto errOverflow
 			}
 			if energy < EnergyVeryLow {
@@ -506,8 +534,8 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyVeryLow
-			v := sdata[len(sdata)-n]
-			sdata = append(sdata, v)
+			backing[sp] = backing[sp-n]
+			sp++
 			lastOp = op
 			hasLastOp = true
 			pcVal++
@@ -516,7 +544,7 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 		case SWAP1, SWAP2, SWAP3, SWAP4, SWAP5, SWAP6, SWAP7, SWAP8,
 			SWAP9, SWAP10, SWAP11, SWAP12, SWAP13, SWAP14, SWAP15, SWAP16:
 			n := int(op-SWAP1) + 1
-			if len(sdata) < n+1 {
+			if sp < n+1 {
 				errMin = n + 1
 				goto errUnderflow
 			}
@@ -525,8 +553,8 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyVeryLow
-			top := len(sdata) - 1
-			sdata[top], sdata[top-n] = sdata[top-n], sdata[top]
+			top := sp - 1
+			backing[top], backing[top-n] = backing[top-n], backing[top]
 			lastOp = op
 			hasLastOp = true
 			pcVal++
@@ -544,7 +572,7 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			continue
 
 		case POP:
-			if len(sdata) < 1 {
+			if sp < 1 {
 				errMin = 1
 				goto errUnderflow
 			}
@@ -553,14 +581,14 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyBase
-			sdata = sdata[:len(sdata)-1]
+			sp--
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case ADD:
-			if len(sdata) < 2 {
+			if sp < 2 {
 				errMin = 2
 				goto errUnderflow
 			}
@@ -569,16 +597,16 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyVeryLow
-			top := len(sdata) - 1
-			sdata[top-1].Add(&sdata[top], &sdata[top-1])
-			sdata = sdata[:top]
+			top := sp - 1
+			backing[top-1].Add(&backing[top], &backing[top-1])
+			sp = top
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case SUB:
-			if len(sdata) < 2 {
+			if sp < 2 {
 				errMin = 2
 				goto errUnderflow
 			}
@@ -587,16 +615,16 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyVeryLow
-			top := len(sdata) - 1
-			sdata[top-1].Sub(&sdata[top], &sdata[top-1])
-			sdata = sdata[:top]
+			top := sp - 1
+			backing[top-1].Sub(&backing[top], &backing[top-1])
+			sp = top
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case MUL:
-			if len(sdata) < 2 {
+			if sp < 2 {
 				errMin = 2
 				goto errUnderflow
 			}
@@ -605,16 +633,16 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyLow
-			top := len(sdata) - 1
-			sdata[top-1].Mul(&sdata[top], &sdata[top-1])
-			sdata = sdata[:top]
+			top := sp - 1
+			backing[top-1].Mul(&backing[top], &backing[top-1])
+			sp = top
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case DIV:
-			if len(sdata) < 2 {
+			if sp < 2 {
 				errMin = 2
 				goto errUnderflow
 			}
@@ -623,21 +651,21 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyLow
-			top := len(sdata) - 1
-			y := &sdata[top-1]
+			top := sp - 1
+			y := &backing[top-1]
 			if y.IsZero() {
 				y.Clear()
 			} else {
-				y.Div(&sdata[top], y)
+				y.Div(&backing[top], y)
 			}
-			sdata = sdata[:top]
+			sp = top
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case MOD:
-			if len(sdata) < 2 {
+			if sp < 2 {
 				errMin = 2
 				goto errUnderflow
 			}
@@ -646,21 +674,21 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyLow
-			top := len(sdata) - 1
-			y := &sdata[top-1]
+			top := sp - 1
+			y := &backing[top-1]
 			if y.IsZero() {
 				y.Clear()
 			} else {
-				y.Mod(&sdata[top], y)
+				y.Mod(&backing[top], y)
 			}
-			sdata = sdata[:top]
+			sp = top
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case AND:
-			if len(sdata) < 2 {
+			if sp < 2 {
 				errMin = 2
 				goto errUnderflow
 			}
@@ -669,16 +697,16 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyVeryLow
-			top := len(sdata) - 1
-			sdata[top-1].And(&sdata[top], &sdata[top-1])
-			sdata = sdata[:top]
+			top := sp - 1
+			backing[top-1].And(&backing[top], &backing[top-1])
+			sp = top
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case OR:
-			if len(sdata) < 2 {
+			if sp < 2 {
 				errMin = 2
 				goto errUnderflow
 			}
@@ -687,16 +715,16 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyVeryLow
-			top := len(sdata) - 1
-			sdata[top-1].Or(&sdata[top], &sdata[top-1])
-			sdata = sdata[:top]
+			top := sp - 1
+			backing[top-1].Or(&backing[top], &backing[top-1])
+			sp = top
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case XOR:
-			if len(sdata) < 2 {
+			if sp < 2 {
 				errMin = 2
 				goto errUnderflow
 			}
@@ -705,16 +733,16 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyVeryLow
-			top := len(sdata) - 1
-			sdata[top-1].Xor(&sdata[top], &sdata[top-1])
-			sdata = sdata[:top]
+			top := sp - 1
+			backing[top-1].Xor(&backing[top], &backing[top-1])
+			sp = top
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case NOT:
-			if len(sdata) < 1 {
+			if sp < 1 {
 				errMin = 1
 				goto errUnderflow
 			}
@@ -723,15 +751,69 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyVeryLow
-			x := &sdata[len(sdata)-1]
+			x := &backing[sp-1]
 			x.Not(x)
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
+		case SHL:
+			if !constantinople {
+				goto slowPath
+			}
+			if sp < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			top := sp - 1
+			shift := &backing[top]
+			val := &backing[top-1]
+			if shift.LtUint64(256) {
+				val.Lsh(val, uint(shift.Uint64()))
+			} else {
+				val.Clear()
+			}
+			sp = top
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
+		case SHR:
+			if !constantinople {
+				goto slowPath
+			}
+			if sp < 2 {
+				errMin = 2
+				goto errUnderflow
+			}
+			if energy < EnergyVeryLow {
+				errCost = EnergyVeryLow
+				goto errOOE
+			}
+			energy -= EnergyVeryLow
+			top := sp - 1
+			shift := &backing[top]
+			val := &backing[top-1]
+			if shift.LtUint64(256) {
+				val.Rsh(val, uint(shift.Uint64()))
+			} else {
+				val.Clear()
+			}
+			sp = top
+			lastOp = op
+			hasLastOp = true
+			pcVal++
+			continue
+
 		case ISZERO:
-			if len(sdata) < 1 {
+			if sp < 1 {
 				errMin = 1
 				goto errUnderflow
 			}
@@ -740,7 +822,7 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyVeryLow
-			x := &sdata[len(sdata)-1]
+			x := &backing[sp-1]
 			if x.IsZero() {
 				x.SetOne()
 			} else {
@@ -752,7 +834,7 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			continue
 
 		case EQ:
-			if len(sdata) < 2 {
+			if sp < 2 {
 				errMin = 2
 				goto errUnderflow
 			}
@@ -761,21 +843,21 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyVeryLow
-			top := len(sdata) - 1
-			y := &sdata[top-1]
-			if sdata[top].Eq(y) {
+			top := sp - 1
+			y := &backing[top-1]
+			if backing[top].Eq(y) {
 				y.SetOne()
 			} else {
 				y.Clear()
 			}
-			sdata = sdata[:top]
+			sp = top
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case LT:
-			if len(sdata) < 2 {
+			if sp < 2 {
 				errMin = 2
 				goto errUnderflow
 			}
@@ -784,21 +866,21 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyVeryLow
-			top := len(sdata) - 1
-			y := &sdata[top-1]
-			if sdata[top].Lt(y) {
+			top := sp - 1
+			y := &backing[top-1]
+			if backing[top].Lt(y) {
 				y.SetOne()
 			} else {
 				y.Clear()
 			}
-			sdata = sdata[:top]
+			sp = top
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case GT:
-			if len(sdata) < 2 {
+			if sp < 2 {
 				errMin = 2
 				goto errUnderflow
 			}
@@ -807,21 +889,21 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyVeryLow
-			top := len(sdata) - 1
-			y := &sdata[top-1]
-			if sdata[top].Gt(y) {
+			top := sp - 1
+			y := &backing[top-1]
+			if backing[top].Gt(y) {
 				y.SetOne()
 			} else {
 				y.Clear()
 			}
-			sdata = sdata[:top]
+			sp = top
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case SLT:
-			if len(sdata) < 2 {
+			if sp < 2 {
 				errMin = 2
 				goto errUnderflow
 			}
@@ -830,21 +912,21 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyVeryLow
-			top := len(sdata) - 1
-			y := &sdata[top-1]
-			if sdata[top].Slt(y) {
+			top := sp - 1
+			y := &backing[top-1]
+			if backing[top].Slt(y) {
 				y.SetOne()
 			} else {
 				y.Clear()
 			}
-			sdata = sdata[:top]
+			sp = top
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case SGT:
-			if len(sdata) < 2 {
+			if sp < 2 {
 				errMin = 2
 				goto errUnderflow
 			}
@@ -853,21 +935,21 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyVeryLow
-			top := len(sdata) - 1
-			y := &sdata[top-1]
-			if sdata[top].Sgt(y) {
+			top := sp - 1
+			y := &backing[top-1]
+			if backing[top].Sgt(y) {
 				y.SetOne()
 			} else {
 				y.Clear()
 			}
-			sdata = sdata[:top]
+			sp = top
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case JUMP:
-			if len(sdata) < 1 {
+			if sp < 1 {
 				errMin = 1
 				goto errUnderflow
 			}
@@ -876,9 +958,9 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyMid
-			top := len(sdata) - 1
-			pos := &sdata[top]
-			sdata = sdata[:top]
+			top := sp - 1
+			pos := &backing[top]
+			sp = top
 			if !pos.IsUint64() || pos.Uint64() > math.MaxInt32 {
 				errJumpPC = invalidJumpPCForError(pos)
 				goto errBadJump
@@ -894,7 +976,7 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			continue
 
 		case JUMPI:
-			if len(sdata) < 2 {
+			if sp < 2 {
 				errMin = 2
 				goto errUnderflow
 			}
@@ -903,10 +985,10 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyHigh
-			top := len(sdata) - 1
-			pos := &sdata[top]
-			cond := &sdata[top-1]
-			sdata = sdata[:top-1]
+			top := sp - 1
+			pos := &backing[top]
+			cond := &backing[top-1]
+			sp = top - 1
 			if cond.IsZero() {
 				lastOp = op
 				hasLastOp = true
@@ -928,11 +1010,11 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			continue
 
 		case MLOAD:
-			if len(sdata) < 1 {
+			if sp < 1 {
 				errMin = 1
 				goto errUnderflow
 			}
-			x := &sdata[len(sdata)-1]
+			x := &backing[sp-1]
 			if x.IsUint64() {
 				off := x.Uint64()
 				if off <= tvmMemoryLimit-32 && off+32 <= uint64(len(mem.store)) {
@@ -956,12 +1038,12 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			goto slowPath
 
 		case MSTORE:
-			if len(sdata) < 2 {
+			if sp < 2 {
 				errMin = 2
 				goto errUnderflow
 			}
-			top := len(sdata) - 1
-			offWord := &sdata[top]
+			top := sp - 1
+			offWord := &backing[top]
 			if offWord.IsUint64() {
 				off := offWord.Uint64()
 				if off <= tvmMemoryLimit-32 && off+32 <= uint64(len(mem.store)) {
@@ -975,8 +1057,8 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 						}
 						energy -= memBaseCost
 					}
-					sdata[top-1].PutUint256(mem.store[off : off+32])
-					sdata = sdata[:top-1]
+					backing[top-1].PutUint256(mem.store[off : off+32])
+					sp = top - 1
 					lastOp = op
 					hasLastOp = true
 					pcVal++
@@ -986,7 +1068,7 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			goto slowPath
 
 		case CALLDATALOAD:
-			if len(sdata) < 1 {
+			if sp < 1 {
 				errMin = 1
 				goto errUnderflow
 			}
@@ -995,7 +1077,7 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyVeryLow
-			x := &sdata[len(sdata)-1]
+			x := &backing[sp-1]
 			if x.IsUint64() {
 				off := x.Uint64()
 				if off <= inputLen && inputLen-off >= 32 {
@@ -1016,7 +1098,7 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			continue
 
 		case CALLDATASIZE:
-			if len(sdata) >= stackLimit {
+			if uint(sp) >= stackLimit {
 				goto errOverflow
 			}
 			if energy < EnergyBase {
@@ -1024,14 +1106,15 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyBase
-			sdata = append(sdata, uint256.Int{inputLen})
+			backing[sp] = uint256.Int{inputLen}
+			sp++
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case CODESIZE:
-			if len(sdata) >= stackLimit {
+			if uint(sp) >= stackLimit {
 				goto errOverflow
 			}
 			if energy < EnergyBase {
@@ -1039,14 +1122,15 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyBase
-			sdata = append(sdata, uint256.Int{codeLen})
+			backing[sp] = uint256.Int{codeLen}
+			sp++
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case RETURNDATASIZE:
-			if len(sdata) >= stackLimit {
+			if uint(sp) >= stackLimit {
 				goto errOverflow
 			}
 			if energy < EnergyBase {
@@ -1054,14 +1138,15 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyBase
-			sdata = append(sdata, uint256.Int{uint64(len(in.returnData))})
+			backing[sp] = uint256.Int{uint64(len(in.returnData))}
+			sp++
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case PC:
-			if len(sdata) >= stackLimit {
+			if uint(sp) >= stackLimit {
 				goto errOverflow
 			}
 			if energy < EnergyBase {
@@ -1069,14 +1154,15 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyBase
-			sdata = append(sdata, uint256.Int{pcVal})
+			backing[sp] = uint256.Int{pcVal}
+			sp++
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case MSIZE:
-			if len(sdata) >= stackLimit {
+			if uint(sp) >= stackLimit {
 				goto errOverflow
 			}
 			if energy < EnergyBase {
@@ -1084,14 +1170,15 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyBase
-			sdata = append(sdata, uint256.Int{uint64(len(mem.store))})
+			backing[sp] = uint256.Int{uint64(len(mem.store))}
+			sp++
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case GAS:
-			if len(sdata) >= stackLimit {
+			if uint(sp) >= stackLimit {
 				goto errOverflow
 			}
 			if energy < EnergyBase {
@@ -1099,14 +1186,15 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyBase
-			sdata = append(sdata, uint256.Int{energy})
+			backing[sp] = uint256.Int{energy}
+			sp++
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case CALLVALUE:
-			if len(sdata) >= stackLimit {
+			if uint(sp) >= stackLimit {
 				goto errOverflow
 			}
 			if energy < EnergyBase {
@@ -1114,14 +1202,15 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyBase
-			sdata = append(sdata, uint256.Int{uint64(contract.Value)})
+			backing[sp] = uint256.Int{uint64(contract.Value)}
+			sp++
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case CALLER:
-			if len(sdata) >= stackLimit {
+			if uint(sp) >= stackLimit {
 				goto errOverflow
 			}
 			if energy < EnergyBase {
@@ -1129,14 +1218,15 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyBase
-			sdata = append(sdata, addressToUint256(contract.Caller))
+			backing[sp] = addressToUint256(contract.Caller)
+			sp++
 			lastOp = op
 			hasLastOp = true
 			pcVal++
 			continue
 
 		case ADDRESS:
-			if len(sdata) >= stackLimit {
+			if uint(sp) >= stackLimit {
 				goto errOverflow
 			}
 			if energy < EnergyBase {
@@ -1144,7 +1234,8 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 				goto errOOE
 			}
 			energy -= EnergyBase
-			sdata = append(sdata, addressToUint256WithMode(contract.Address, in.tvmConfig.MultiSign))
+			backing[sp] = addressToUint256WithMode(contract.Address, in.tvmConfig.MultiSign)
+			sp++
 			lastOp = op
 			hasLastOp = true
 			pcVal++
@@ -1154,18 +1245,29 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			in.currentOp = STOP
 			in.energyErr = nil
 			contract.Energy = energy
-			contract.EnergyUsed += initialEnergy - energy
+			inlineUsed = initialEnergy - energy
+			contract.EnergyUsed += inlineUsed
 			*pc = pcVal
-			stack.data = sdata
+			stack.data = backing[:sp:stackLimit]
+			if dynamicEnergy {
+				in.rawEnergyUsed += inlineUsed
+				recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+			}
 			return nil, nil
 		}
 
 	slowPath:
 		operation := &table[op]
 		contract.Energy = energy
-		contract.EnergyUsed += initialEnergy - energy
+		inlineUsed = initialEnergy - energy
+		contract.EnergyUsed += inlineUsed
+		if dynamicEnergy {
+			in.rawEnergyUsed += inlineUsed
+			in.opBaseAccum = 0
+			in.opPenaltyCharged = 0
+		}
 		*pc = pcVal
-		stack.data = sdata
+		stack.data = backing[:sp:stackLimit]
 		if operation.execute == nil {
 			// Preserve the general loop's bookkeeping for a known opcode disabled
 			// by the resolved fork table. Unknown opcodes leave currentOp at the
@@ -1181,18 +1283,21 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 		}
 		in.currentOp = op
 
-		stackLen := len(sdata)
-		if stackLen < operation.minStack {
-			return nil, newStackUnderflowError(operation.minStack, stackLen)
+		if sp < operation.minStack {
+			return nil, newStackUnderflowError(operation.minStack, sp)
 		}
-		if stackLen > operation.maxInputStack {
+		if sp > operation.maxInputStack {
 			return nil, newStackOverflowError()
 		}
 		if in.readOnly && operation.writes {
 			return nil, ErrWriteProtection
 		}
 		if operation.energyCost > 0 {
-			if !contract.UseEnergy(operation.energyCost) {
+			if dynamicEnergy {
+				if !in.useEnergy(contract, operation.energyCost) {
+					return nil, in.outOfEnergyError()
+				}
+			} else if !contract.UseEnergy(operation.energyCost) {
 				return nil, newOutOfEnergyError(op, contract, operation.energyCost, 0, false)
 			}
 		} else {
@@ -1204,12 +1309,18 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 
 		ret, err := operation.execute(pc, in, contract, mem, stack)
 		if err != nil {
+			if dynamicEnergy {
+				recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+			}
 			if errors.Is(err, ErrOutOfEnergy) {
 				return nil, in.outOfEnergyError()
 			}
 			return nil, err
 		}
 		if op == RETURN || op == REVERT || op == SELFDESTRUCT {
+			if dynamicEnergy {
+				recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+			}
 			if op == REVERT {
 				return ret, ErrExecutionReverted
 			}
@@ -1218,57 +1329,96 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 		pcVal = *pc + 1
 		energy = contract.Energy
 		initialEnergy = energy
-		sdata = stack.data
+		sp = len(stack.data)
 		hasLastOp = false
 	}
 	if hasLastOp {
 		in.currentOp = lastOp
+		in.energyErr = nil
 	}
 	contract.Energy = energy
-	contract.EnergyUsed += initialEnergy - energy
+	inlineUsed = initialEnergy - energy
+	contract.EnergyUsed += inlineUsed
 	*pc = pcVal
-	stack.data = sdata
+	stack.data = backing[:sp:stackLimit]
+	if dynamicEnergy {
+		in.rawEnergyUsed += inlineUsed
+		recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+	}
 	return nil, nil
 
 errUnderflow:
 	in.currentOp = op
+	in.energyErr = nil
 	contract.Energy = energy
-	contract.EnergyUsed += initialEnergy - energy
+	inlineUsed = initialEnergy - energy
+	contract.EnergyUsed += inlineUsed
+	if dynamicEnergy {
+		in.rawEnergyUsed += inlineUsed
+	}
 	*pc = pcVal
-	stack.data = sdata
-	return nil, newStackUnderflowError(errMin, len(sdata))
+	stack.data = backing[:sp:stackLimit]
+	return nil, newStackUnderflowError(errMin, sp)
 
 errOverflow:
 	in.currentOp = op
+	in.energyErr = nil
 	contract.Energy = energy
-	contract.EnergyUsed += initialEnergy - energy
+	inlineUsed = initialEnergy - energy
+	contract.EnergyUsed += inlineUsed
+	if dynamicEnergy {
+		in.rawEnergyUsed += inlineUsed
+	}
 	*pc = pcVal
-	stack.data = sdata
+	stack.data = backing[:sp:stackLimit]
 	return nil, newStackOverflowError()
 
 errOOE:
 	in.currentOp = op
 	contract.Energy = energy
-	contract.EnergyUsed += initialEnergy - energy
+	inlineUsed = initialEnergy - energy
+	contract.EnergyUsed += inlineUsed
 	*pc = pcVal
-	stack.data = sdata
-	return nil, newOutOfEnergyError(op, contract, errCost, 0, false)
+	stack.data = backing[:sp:stackLimit]
+	{
+		opErr := newOutOfEnergyError(op, contract, errCost, 0, false)
+		if dynamicEnergy {
+			in.rawEnergyUsed += inlineUsed + errCost
+			in.rawEnergyUncharged += errCost
+			in.energyErr = opErr
+		} else {
+			in.energyErr = nil
+		}
+		return nil, opErr
+	}
 
 errDynamicOOE:
 	in.currentOp = op
 	contract.Energy = energy
-	contract.EnergyUsed += initialEnergy - energy
+	inlineUsed = initialEnergy - energy
+	contract.EnergyUsed += inlineUsed
 	*pc = pcVal
-	stack.data = sdata
+	stack.data = backing[:sp:stackLimit]
+	if dynamicEnergy {
+		in.rawEnergyUsed += inlineUsed + errCost
+		in.rawEnergyUncharged += errCost
+		recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+	}
 	in.energyErr = newOutOfEnergyError(op, contract, errCost, 0, false)
 	return nil, in.outOfEnergyError()
 
 errBadJump:
 	in.currentOp = op
+	in.energyErr = nil
 	contract.Energy = energy
-	contract.EnergyUsed += initialEnergy - energy
+	inlineUsed = initialEnergy - energy
+	contract.EnergyUsed += inlineUsed
 	*pc = pcVal
-	stack.data = sdata
+	stack.data = backing[:sp:stackLimit]
+	if dynamicEnergy {
+		in.rawEnergyUsed += inlineUsed
+		recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+	}
 	return nil, newInvalidJumpError(errJumpPC)
 }
 

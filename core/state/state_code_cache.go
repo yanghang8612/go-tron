@@ -80,7 +80,9 @@ func (c *stateCodeCache) get(hash tcommon.Hash) ([]byte, bool) {
 		stateCodeCacheMissCounter.Inc(1)
 		return nil, false
 	}
-	c.lru.MoveToFront(elem)
+	if c.lru.Front() != elem {
+		c.lru.MoveToFront(elem)
+	}
 	// Keep only the LRU mutation under the mutex. Eviction drops the cache's
 	// reference but never mutates entry bytes, and this local slice keeps the
 	// backing allocation alive while the caller-owned copy is made.
@@ -89,6 +91,34 @@ func (c *stateCodeCache) get(hash tcommon.Hash) ([]byte, bool) {
 	code := append([]byte(nil), canonical...)
 	stateCodeCacheHitCounter.Inc(1)
 	return code, true
+}
+
+// getReadOnly returns the cache's immutable hash-verified bytecode slice
+// capped to its exact length. Callers MUST treat the returned bytes as strictly
+// read-only (execution/verification paths only); public StateDB.GetCode retains
+// defensive cloning via get.
+func (c *stateCodeCache) getReadOnly(hash tcommon.Hash) ([]byte, bool) {
+	if c == nil || hash == (tcommon.Hash{}) {
+		return nil, false
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, false
+	}
+	elem := c.entries[hash]
+	if elem == nil {
+		c.mu.Unlock()
+		stateCodeCacheMissCounter.Inc(1)
+		return nil, false
+	}
+	if c.lru.Front() != elem {
+		c.lru.MoveToFront(elem)
+	}
+	canonical := elem.Value.(*stateCodeCacheEntry).code
+	c.mu.Unlock()
+	stateCodeCacheHitCounter.Inc(1)
+	return canonical[:len(canonical):len(canonical)], true
 }
 
 // matches verifies an object-owned slice against the cache's private, already
@@ -109,7 +139,9 @@ func (c *stateCodeCache) matches(hash tcommon.Hash, code []byte) bool {
 		c.mu.Unlock()
 		return false
 	}
-	c.lru.MoveToFront(elem)
+	if c.lru.Front() != elem {
+		c.lru.MoveToFront(elem)
+	}
 	canonical := elem.Value.(*stateCodeCacheEntry).code
 	c.mu.Unlock()
 	return bytes.Equal(code, canonical)

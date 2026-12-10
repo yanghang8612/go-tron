@@ -1128,6 +1128,8 @@ func (s *StateDB) clearLegacyStorageRowCache() {
 	for _, obj := range s.stateObjects {
 		if obj != nil {
 			obj.releaseLegacyStorageRows()
+			obj.codeReadOnly = nil
+			obj.codeReadOnlyHash = tcommon.Hash{}
 		}
 	}
 	if len(s.contractRuntimeCache) > 0 {
@@ -3372,6 +3374,14 @@ func (s *StateDB) GetCode(addr tcommon.Address) []byte {
 		return nil
 	}
 	if obj.code == nil && !obj.codeDirty && obj.codeHash != (tcommon.Hash{}) {
+		if len(obj.codeReadOnly) > 0 && obj.codeReadOnlyHash == obj.codeHash {
+			// Materialize a private mutable copy from the hash-verified
+			// immutable slice so callers of GetCode/SetCode/revert never
+			// diverge from GetCodeReadOnlyStrict even if hot storage was
+			// pruned and the shared LRU cache evicted this entry.
+			obj.code = bytes.Clone(obj.codeReadOnly)
+			return obj.code
+		}
 		if code := s.readStateCodeWithContext(obj.codeHash, stateCodeDiagnosticContext{state: s, address: addr, addressKnown: true, source: "cache_admission_hot"}); len(code) > 0 {
 			// stateCodeReader transfers ownership. Bytecode is immutable and the
 			// state object retains it for the rest of its cache lifetime, so no
@@ -3407,8 +3417,69 @@ func (s *StateDB) SetCode(addr tcommon.Address, code []byte) {
 }
 
 // GetCodeSize returns the length of the contract bytecode.
+// GetCodeAndHashReadOnly returns contract bytecode and its hash for read-only
+// execution paths (VM calls, EXTCODESIZE, EXTCODECOPY). When the contract is
+// unmodified and its hash-verified bytecode resides in the shared code cache,
+// this avoids cloning the bytecode slice and resolves code+hash in one
+// stateObject lookup. Callers MUST treat the returned slice as immutable.
+func (s *StateDB) GetCodeAndHashReadOnly(addr tcommon.Address) ([]byte, tcommon.Hash) {
+	s.recordCodeRead(addr)
+	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	if obj == nil || obj.deleted {
+		return nil, tcommon.Hash{}
+	}
+	codeHash := obj.codeHash
+	if codeHash == emptyCodeHash && len(obj.code) == 0 {
+		return nil, codeHash
+	}
+	if !obj.codeDirty && codeHash != (tcommon.Hash{}) {
+		if len(obj.codeReadOnly) > 0 && obj.codeReadOnlyHash == codeHash {
+			return obj.codeReadOnly, codeHash
+		}
+		if code, ok := s.cachedStateCodeReadOnly(codeHash, s.getStateCodeStore()); ok {
+			obj.codeReadOnly = code
+			obj.codeReadOnlyHash = codeHash
+			return code, codeHash
+		}
+	}
+	if obj.code != nil {
+		if codeHash == (tcommon.Hash{}) {
+			if len(obj.code) > 0 {
+				obj.codeHash = tcommon.Keccak256(obj.code)
+				codeHash = obj.codeHash
+			} else {
+				return obj.code, emptyCodeHash
+			}
+		}
+		return obj.code, codeHash
+	}
+	if codeHash == (tcommon.Hash{}) {
+		return nil, emptyCodeHash
+	}
+	code := s.GetCode(addr)
+	if obj.codeHash == (tcommon.Hash{}) {
+		if len(code) > 0 {
+			obj.codeHash = tcommon.Keccak256(code)
+		} else {
+			return nil, emptyCodeHash
+		}
+	}
+	codeHash = obj.codeHash
+	if len(code) > 0 && !obj.codeDirty && codeHash != (tcommon.Hash{}) {
+		if ro, ok := s.cachedStateCodeReadOnly(codeHash, s.getStateCodeStore()); ok {
+			obj.codeReadOnly = ro
+			obj.codeReadOnlyHash = codeHash
+			return ro, codeHash
+		}
+	}
+	return code, codeHash
+}
+
+// GetCodeSize returns the byte length of contract code at addr without copying
+// cached bytecode.
 func (s *StateDB) GetCodeSize(addr tcommon.Address) int {
-	return len(s.GetCode(addr))
+	code, _ := s.GetCodeAndHashReadOnly(addr)
+	return len(code)
 }
 
 // GetCodeHash returns the java-tron EXTCODEHASH value for an existing account:
@@ -3427,7 +3498,7 @@ func (s *StateDB) GetCodeHash(addr tcommon.Address) tcommon.Hash {
 		obj.codeHash = tcommon.Keccak256(obj.code)
 		return obj.codeHash
 	}
-	return tcommon.Keccak256(nil)
+	return emptyCodeHash
 }
 
 // GetState returns a storage value from a contract.
@@ -4016,6 +4087,8 @@ func (s *StateDB) DeleteAccount(addr tcommon.Address) {
 	obj.code = nil
 	obj.codeHash = tcommon.Hash{}
 	obj.codeDirty = true
+	obj.codeReadOnly = nil
+	obj.codeReadOnlyHash = tcommon.Hash{}
 	obj.contractMeta = nil
 	obj.contractMetaDirty = true
 	obj.deleted = true
@@ -4094,7 +4167,7 @@ func (s *StateDB) CopyBlockExecutionBase() (*StateDB, error) {
 	// execution copies otherwise omit clean objects.
 	cachedCode := 0
 	for addr, obj := range s.stateObjects {
-		if obj == nil || obj.dirty || obj.deleted || len(obj.code) == 0 {
+		if obj == nil || obj.dirty || obj.deleted || (len(obj.code) == 0 && len(obj.codeReadOnly) == 0) {
 			continue
 		}
 		if _, exists := cp.stateObjects[addr]; exists {
@@ -4287,6 +4360,10 @@ func (s *StateDB) copyStateObjectInto(cp *StateDB, addr tcommon.Address, obj *st
 		kvDirty:                       kvDirtyCopy,
 		kvDirtyHighWater:              len(obj.kvDirty),
 	}
+	if !obj.codeDirty && len(obj.codeReadOnly) > 0 && obj.codeReadOnlyHash == obj.codeHash {
+		newObj.codeReadOnly = obj.codeReadOnly
+		newObj.codeReadOnlyHash = obj.codeReadOnlyHash
+	}
 	if obj.account != nil {
 		newObj.account = obj.account.Copy()
 		if obj.accountProto != nil && types.IsAccountStorageCoreV4(obj.accountProto) {
@@ -4321,7 +4398,8 @@ func (s *StateDB) copyStateObjectInto(cp *StateDB, addr tcommon.Address, obj *st
 // caches remain lazy; copying those potentially large read caches would undo
 // the purpose of CopyBlockExecutionBase.
 func (s *StateDB) copyCachedCodeStateObjectInto(cp *StateDB, addr tcommon.Address, obj *stateObject) (bool, error) {
-	if cp == nil || obj == nil || obj.account == nil || len(obj.code) == 0 {
+	hasReadOnly := !obj.codeDirty && len(obj.codeReadOnly) > 0 && obj.codeReadOnlyHash == obj.codeHash
+	if cp == nil || obj == nil || obj.account == nil || (len(obj.code) == 0 && !hasReadOnly) {
 		return false, nil
 	}
 	var metaCopy *contractpb.SmartContract
@@ -4353,6 +4431,10 @@ func (s *StateDB) copyCachedCodeStateObjectInto(cp *StateDB, addr tcommon.Addres
 		accountKVGenerationDirty: false,
 		dirtySet:                 cp.dirtyObjects,
 		accountProto:             accountProto,
+	}
+	if hasReadOnly {
+		newObj.codeReadOnly = obj.codeReadOnly
+		newObj.codeReadOnlyHash = obj.codeReadOnlyHash
 	}
 	cp.stateObjects[addr] = newObj
 	return true, nil
@@ -4916,6 +4998,8 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 		obj.code = nil
 		obj.codeHash = tcommon.Hash{}
 		obj.codeDirty = false
+		obj.codeReadOnly = nil
+		obj.codeReadOnlyHash = tcommon.Hash{}
 		obj.accountDirty = false
 		obj.contractMeta = nil
 		obj.contractMetaDirty = false
@@ -4951,6 +5035,8 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 	}
 	if obj.codeDirty {
 		obj.codeDirty = false
+		obj.codeReadOnly = nil
+		obj.codeReadOnlyHash = tcommon.Hash{}
 	}
 	if obj.contractMetaDirty {
 		obj.contractMetaDirty = false
@@ -5780,10 +5866,23 @@ func (s *StateDB) journalAccountPreimage(addr tcommon.Address, obj *stateObject)
 	var prev []byte
 	var prevLatest []byte
 	var prevProtoLoaded bool
+	var prevArena bool
 	if obj != nil && obj.account != nil {
 		prevProtoLoaded = obj.accountProtoLoaded
 		var err error
-		prev, err = obj.deterministicAccountProto()
+		if obj.accountProto != nil && types.IsAccountStorageCoreV4(obj.accountProto) {
+			prev = obj.accountProto
+		} else {
+			var scratch [256]byte
+			encoded, encErr := obj.account.AppendStorageCoreV4(scratch[:0], addr)
+			err = encErr
+			if err == nil && len(encoded) > 0 {
+				buf := s.journalLatestArena.alloc(len(encoded))
+				copy(buf, encoded)
+				prev = buf[:len(encoded):len(encoded)]
+				prevArena = true
+			}
+		}
 		if err == nil && !obj.deleted && !obj.selfDestructed {
 			size := stateAccountV5EncodedSize(prev, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
 			buf := s.journalLatestArena.alloc(size)
@@ -5793,7 +5892,7 @@ func (s *StateDB) journalAccountPreimage(addr tcommon.Address, obj *stateObject)
 		obj.invalidateAccountProto()
 	}
 	pos := s.journal.length()
-	s.journal.append(s.journal.allocAccountChange(
+	entry := s.journal.allocAccountChange(
 		addr,
 		prev,
 		prevLatest,
@@ -5801,7 +5900,9 @@ func (s *StateDB) journalAccountPreimage(addr tcommon.Address, obj *stateObject)
 		obj != nil && obj.deleted,
 		obj != nil && obj.created,
 		obj != nil && obj.selfDestructed,
-	))
+	)
+	entry.prevArena = prevArena
+	s.journal.append(entry)
 	if len(s.snapshots) > 0 {
 		if s.accountJournalPos == nil {
 			s.accountJournalPos = make(map[tcommon.Address]int)

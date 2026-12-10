@@ -301,3 +301,238 @@ func BenchmarkStateCodeCacheHitParallel(b *testing.B) {
 		runtime.KeepAlive(local)
 	})
 }
+
+func TestGetCodeReadOnlyStrictAndAndHashZeroCopyAndTamperIsolation(t *testing.T) {
+	code, hash := cacheTestCode(0x9a, 256)
+	disk := ethrawdb.NewMemoryDatabase()
+	rawdb.WriteStateCode(disk, hash, code)
+	db := NewDatabaseWithConfig(disk, DatabaseConfig{CodeCacheSizeBytes: 64 << 10})
+	t.Cleanup(func() { _ = db.Close() })
+
+	addr := tcommon.Address{0x41, 0x09, 0x0a}
+	sdb := stateDBWithCodeHash(db, addr, hash)
+
+	got1, gotHash1, err := sdb.GetCodeReadOnlyStrict(addr)
+	if err != nil || gotHash1 != hash || !bytes.Equal(got1, code) {
+		t.Fatalf("first GetCodeReadOnlyStrict = (len=%d hash=%x err=%v), want len=%d hash=%x", len(got1), gotHash1, err, len(code), hash)
+	}
+	if cap(got1) != len(got1) {
+		t.Fatalf("read-only cached code must cap slice at len: cap=%d len=%d", cap(got1), len(got1))
+	}
+	// Repeat read hits object codeReadOnly without touching shared cache or allocating.
+	got2, gotHash2, err := sdb.GetCodeReadOnlyStrict(addr)
+	if err != nil || gotHash2 != hash || &got2[0] != &got1[0] {
+		t.Fatalf("second GetCodeReadOnlyStrict did not reuse cached immutable backing")
+	}
+	if gotSize := sdb.GetCodeSize(addr); gotSize != len(code) {
+		t.Fatalf("GetCodeSize = %d, want %d", gotSize, len(code))
+	}
+	got3, gotHash3 := sdb.GetCodeAndHashReadOnly(addr)
+	if gotHash3 != hash || &got3[0] != &got1[0] {
+		t.Fatal("GetCodeAndHashReadOnly did not reuse cached immutable backing")
+	}
+
+	// SetCode + RevertToSnapshot must invalidate obj.codeReadOnly cleanly and
+	// still return the original verified code after revert.
+	sdb.journal = newJournal()
+	snap := sdb.Snapshot()
+	newCode := []byte{0x60, 0x01, 0x00}
+	sdb.SetCode(addr, newCode)
+	gotNew, gotNewHash, err := sdb.GetCodeReadOnlyStrict(addr)
+	if err != nil || !bytes.Equal(gotNew, newCode) || gotNewHash != tcommon.Keccak256(newCode) {
+		t.Fatalf("post-SetCode GetCodeReadOnlyStrict = (%x, %x, %v)", gotNew, gotNewHash, err)
+	}
+	sdb.RevertToSnapshot(snap)
+	if sdb.stateObjects[addr].codeReadOnly != nil {
+		t.Fatal("RevertToSnapshot left stale codeReadOnly")
+	}
+	gotRestored, gotRestoredHash, err := sdb.GetCodeReadOnlyStrict(addr)
+	if err != nil || gotRestoredHash != hash || !bytes.Equal(gotRestored, code) {
+		t.Fatalf("post-revert GetCodeReadOnlyStrict = (len=%d hash=%x err=%v), want original", len(gotRestored), gotRestoredHash, err)
+	}
+
+	// Mutating a slice returned by public GetCode(addr) corrupts obj.code (which
+	// GetCodeStrict must still reject), while GetCodeReadOnlyStrict on a clean
+	// unmodified object keeps serving tamper-proof canonical bytes from cache.
+	clean := stateDBWithCodeHash(db, addr, hash)
+	mutable := clean.GetCode(addr)
+	mutable[0] ^= 0xff
+	if _, err := clean.GetCodeStrict(addr); err == nil {
+		t.Fatal("GetCodeStrict failed to reject corrupted obj.code")
+	}
+	got4, _, err := clean.GetCodeReadOnlyStrict(addr)
+	if err != nil || !bytes.Equal(got4, code) {
+		t.Fatalf("GetCodeReadOnlyStrict did not stay isolated from mutated obj.code: err=%v", err)
+	}
+}
+
+func TestCodeReadOnlySurvivesPrunedAndEvictedCopyAndRevert(t *testing.T) {
+	code, hash := cacheTestCode(0x9b, 256)
+	disk := ethrawdb.NewMemoryDatabase()
+	if err := rawdb.WriteStateCode(disk, hash, code); err != nil {
+		t.Fatal(err)
+	}
+	// Exact 1-entry cache so admitting a second same-sized contract evicts hash
+	// while obj retains codeReadOnly.
+	entryCharge := int(int64(len(code)) + codeCacheEntryOverhead)
+	db := NewDatabaseWithConfig(disk, DatabaseConfig{CodeCacheSizeBytes: entryCharge})
+	t.Cleanup(func() { _ = db.Close() })
+
+	addr := tcommon.Address{0x41, 0x09, 0x0b}
+	sdb, err := New(tcommon.Hash{}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sdb.CreateAccount(addr, corepb.AccountType_Contract)
+	sdb.SetCode(addr, code)
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	// Admit code into the shared database cache first, then open a fresh StateDB
+	// view so GetCodeReadOnlyStrict populates ONLY obj.codeReadOnly (leaving
+	// obj.code == nil, matching steady-state hot sync).
+	sdbWarm, err := New(tcommon.Hash{}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := sdbWarm.GetCodeReadOnlyStrict(addr); err != nil {
+		t.Fatalf("cache warm GetCodeReadOnlyStrict: %v", err)
+	}
+	sdb2, err := New(tcommon.Hash{}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, gotHash, err := sdb2.GetCodeReadOnlyStrict(addr)
+	if err != nil || gotHash != hash || !bytes.Equal(got, code) {
+		t.Fatalf("warm GetCodeReadOnlyStrict = (len=%d hash=%x err=%v)", len(got), gotHash, err)
+	}
+	if sdb2.stateObjects[addr].code != nil || sdb2.stateObjects[addr].codeReadOnly == nil {
+		t.Fatalf("expected clean codeReadOnly-only hydration, got code=%v codeReadOnly=%v",
+			sdb2.stateObjects[addr].code != nil, sdb2.stateObjects[addr].codeReadOnly != nil)
+	}
+
+	// Simulate live hot-code pruning AND LRU eviction from the shared cache.
+	if err := rawdb.DeleteStateCode(disk, hash); err != nil {
+		t.Fatal(err)
+	}
+	evictCode, evictHash := cacheTestCode(0x9c, len(code))
+	if !db.codeCache.admit(evictHash, evictCode) {
+		t.Fatal("expected eviction candidate to be admitted")
+	}
+	if _, ok := db.codeCache.getReadOnly(hash); ok {
+		t.Fatal("expected target hash to be evicted from shared code cache")
+	}
+
+	// CopyBlockExecutionBase and Copy must preserve codeReadOnly across the
+	// pruned+evicted window so workers/oracles match canonical StateDB.
+	execCopy, err := sdb2.CopyBlockExecutionBase()
+	if err != nil {
+		t.Fatalf("CopyBlockExecutionBase: %v", err)
+	}
+	if cpCode, cpHash, err := execCopy.GetCodeReadOnlyStrict(addr); err != nil || cpHash != hash || !bytes.Equal(cpCode, code) {
+		t.Fatalf("CopyBlockExecutionBase GetCodeReadOnlyStrict = (len=%d hash=%x err=%v)", len(cpCode), cpHash, err)
+	}
+	if cpCode, err := execCopy.GetCodeStrict(addr); err != nil || !bytes.Equal(cpCode, code) {
+		t.Fatalf("CopyBlockExecutionBase GetCodeStrict = (len=%d err=%v)", len(cpCode), err)
+	}
+
+	fullCopy, err := sdb2.Copy()
+	if err != nil {
+		t.Fatalf("Copy: %v", err)
+	}
+	if cpCode := fullCopy.GetCode(addr); !bytes.Equal(cpCode, code) {
+		t.Fatalf("Copy GetCode = len %d, want %d", len(cpCode), len(code))
+	}
+
+	// Intra-StateDB SetCode + RevertToSnapshot must preserve original code from
+	// obj.codeReadOnly instead of capturing prevCode=nil and wiping bytecode.
+	snap := sdb2.Snapshot()
+	sdb2.SetCode(addr, []byte{0x60, 0x01, 0x00})
+	sdb2.RevertToSnapshot(snap)
+	if restored := sdb2.GetCode(addr); !bytes.Equal(restored, code) {
+		t.Fatalf("post-revert GetCode = %x, want original code", restored)
+	}
+	if restoredStrict, err := sdb2.GetCodeStrict(addr); err != nil || !bytes.Equal(restoredStrict, code) {
+		t.Fatalf("post-revert GetCodeStrict = (len=%d err=%v), want original code", len(restoredStrict), err)
+	}
+}
+
+func TestGetCodeReadOnlyStrictOCCReadSetCacheSymmetryAndEmptyHash(t *testing.T) {
+	code, hash := cacheTestCode(0x9d, 192)
+	disk := ethrawdb.NewMemoryDatabase()
+	if err := rawdb.WriteStateCode(disk, hash, code); err != nil {
+		t.Fatal(err)
+	}
+	db := NewDatabaseWithConfig(disk, DatabaseConfig{CodeCacheSizeBytes: 64 << 10})
+	t.Cleanup(func() { _ = db.Close() })
+
+	addr := tcommon.Address{0x41, 0x09, 0x0d}
+	codeless := tcommon.Address{0x41, 0x09, 0x0e}
+	setup, err := New(tcommon.Hash{}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup.CreateAccount(addr, corepb.AccountType_Contract)
+	setup.SetCode(addr, code)
+	setup.CreateAccount(codeless, corepb.AccountType_Normal)
+	if _, err := setup.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	collectAccess := func(sdb *StateDB) map[TransactionAccessKey]TransactionAccessMode {
+		var rec TransactionAccessRecorder
+		rec.Reset(8)
+		sdb.SetTransactionAccessRecorder(&rec)
+		got, gotHash, err := sdb.GetCodeReadOnlyStrict(addr)
+		sdb.SetTransactionAccessRecorder(nil)
+		if err != nil || gotHash != hash || !bytes.Equal(got, code) {
+			t.Fatalf("GetCodeReadOnlyStrict = (len=%d hash=%x err=%v)", len(got), gotHash, err)
+		}
+		out := make(map[TransactionAccessKey]TransactionAccessMode)
+		rec.Visit(func(k TransactionAccessKey, m TransactionAccessMode) bool {
+			out[k] = m
+			return true
+		})
+		return out
+	}
+
+	// Cache miss (fresh db with cold cache) vs cache hit must record identical
+	// narrow OCC read sets without escalating to coarse TransactionAccessAccount.
+	dbCold := NewDatabaseWithConfig(disk, DatabaseConfig{CodeCacheSizeBytes: 0})
+	t.Cleanup(func() { _ = dbCold.Close() })
+	coldDB, err := New(tcommon.Hash{}, dbCold)
+	if err != nil {
+		t.Fatal(err)
+	}
+	missAccess := collectAccess(coldDB)
+	warmDB, err := New(tcommon.Hash{}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = warmDB.GetCodeReadOnlyStrict(addr) // warm cache
+	hitAccess := collectAccess(warmDB)
+
+	if len(missAccess) != len(hitAccess) {
+		t.Fatalf("OCC access set size diverged: miss=%v hit=%v", missAccess, hitAccess)
+	}
+	for k, m := range missAccess {
+		if k.Kind == TransactionAccessAccount {
+			t.Fatalf("unexpected coarse TransactionAccessAccount read on cache miss: %+v", k)
+		}
+		if hitAccess[k] != m {
+			t.Fatalf("OCC access mismatch for %+v: miss=%v hit=%v", k, m, hitAccess[k])
+		}
+	}
+
+	// Existing codeless account returns emptyCodeHash (matching GetCodeHash).
+	wantHash := warmDB.GetCodeHash(codeless)
+	if wantHash != emptyCodeHash {
+		t.Fatalf("GetCodeHash(codeless) = %x, want emptyCodeHash", wantHash)
+	}
+	if c, h, err := warmDB.GetCodeReadOnlyStrict(codeless); err != nil || len(c) != 0 || h != emptyCodeHash {
+		t.Fatalf("GetCodeReadOnlyStrict(codeless) = (%x, %x, %v), want emptyCodeHash", c, h, err)
+	}
+	if c, h := warmDB.GetCodeAndHashReadOnly(codeless); len(c) != 0 || h != emptyCodeHash {
+		t.Fatalf("GetCodeAndHashReadOnly(codeless) = (%x, %x), want emptyCodeHash", c, h)
+	}
+}

@@ -212,6 +212,8 @@ type stateObject struct {
 	code              []byte                    // contract bytecode
 	codeHash          tcommon.Hash              // Keccak-256 hash of the code
 	codeDirty         bool                      // true if code was modified
+	codeReadOnly      []byte                    // private immutable cache-backed bytecode for read-only VM execution
+	codeReadOnlyHash  tcommon.Hash              // codeHash matching codeReadOnly
 	contractMeta      *contractpb.SmartContract // contract metadata
 	contractMetaDirty bool                      // true if contractMeta was modified
 	// contractRuntime caches the scalar metadata and storage-key layout decoded
@@ -627,6 +629,8 @@ func (s *stateObject) setCode(code []byte) {
 		s.codeHash = tcommon.Keccak256(code)
 	}
 	s.codeDirty = true
+	s.codeReadOnly = nil
+	s.codeReadOnlyHash = tcommon.Hash{}
 	s.markDirty()
 }
 

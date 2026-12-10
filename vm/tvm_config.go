@@ -95,6 +95,12 @@ type TVMConfig struct {
 	// Tracer, it leaves the interpreter on its untraced fast loop with zero
 	// per-opcode overhead.
 	PrecompileHook func(PrecompileCallEvent)
+
+	// SkipInternalTransactions elides InternalTransaction protobuf allocation
+	// and identity Keccak hashing when node-local persistence (saveInternalTx)
+	// and tracing/shadow audits are disabled. Consensus-affecting tvm.Nonce
+	// increments remain completely untouched.
+	SkipInternalTransactions bool
 }
 
 // NewTVMConfig builds a TVMConfig from the current DynamicProperties and block number.

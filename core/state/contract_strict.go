@@ -12,6 +12,8 @@ import (
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
 
+var emptyCodeHash = tcommon.Keccak256(nil)
+
 var (
 	stateCodeStrictObjectHitCounter      = metrics.NewRegisteredCounter("state/code_strict/source/object", nil)
 	stateCodeStrictObjectPromoteCounter  = metrics.NewRegisteredCounter("state/code_strict/object_promotions", nil)
@@ -61,6 +63,10 @@ func (s *StateDB) GetStateStrict(addr tcommon.Address, key tcommon.Hash) (tcommo
 // cold-history storage errors are preserved.
 func (s *StateDB) GetCodeStrict(addr tcommon.Address) ([]byte, error) {
 	obj := s.getStateObject(addr)
+	return s.getCodeStrictLoaded(addr, obj)
+}
+
+func (s *StateDB) getCodeStrictLoaded(addr tcommon.Address, obj *stateObject) ([]byte, error) {
 	if obj == nil || obj.deleted {
 		return nil, nil
 	}
@@ -87,6 +93,15 @@ func (s *StateDB) GetCodeStrict(addr tcommon.Address) ([]byte, error) {
 	}
 	if obj.codeDirty || obj.codeHash == (tcommon.Hash{}) {
 		return nil, nil
+	}
+	if len(obj.codeReadOnly) > 0 && obj.codeReadOnlyHash == obj.codeHash {
+		obj.code = append([]byte(nil), obj.codeReadOnly...)
+		stateCodeStrictObjectVerifiedCounter.Inc(1)
+		stateCodeStrictObjectHitCounter.Inc(1)
+		if store := s.getStateCodeStore(); store != nil && s.admitVerifiedStateCode(obj.codeHash, obj.code, store) {
+			stateCodeStrictObjectPromoteCounter.Inc(1)
+		}
+		return obj.code, nil
 	}
 	code, ok, err := s.readStateCodeStrictWithContext(obj.codeHash, stateCodeDiagnosticContext{state: s, address: addr, addressKnown: true, source: "strict_hot"})
 	if err != nil {
@@ -118,6 +133,63 @@ func (s *StateDB) GetCodeStrict(addr tcommon.Address) ([]byte, error) {
 	}
 	stateCodeStrictFinalMissCounter.Inc(1)
 	return nil, nil
+}
+
+// GetCodeReadOnlyStrict returns verified live bytecode and its hash for
+// read-only execution and validation paths (e.g. VMActuator trigger checks).
+// When the database code cache already holds the hash-verified canonical bytes
+// for an unmodified contract, this avoids both defensive bytecode cloning and
+// per-transaction full-bytecode bytes.Equal comparisons against obj.code.
+// Callers MUST treat the returned slice as immutable.
+func (s *StateDB) GetCodeReadOnlyStrict(addr tcommon.Address) ([]byte, tcommon.Hash, error) {
+	s.recordCodeRead(addr)
+	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	if obj == nil || obj.deleted {
+		return nil, tcommon.Hash{}, nil
+	}
+	codeHash := obj.codeHash
+	if codeHash == emptyCodeHash && len(obj.code) == 0 {
+		return nil, codeHash, nil
+	}
+	if !obj.codeDirty && codeHash != (tcommon.Hash{}) {
+		if len(obj.codeReadOnly) > 0 && obj.codeReadOnlyHash == codeHash {
+			stateCodeStrictObjectVerifiedCounter.Inc(1)
+			stateCodeStrictObjectHitCounter.Inc(1)
+			return obj.codeReadOnly, codeHash, nil
+		}
+		if code, ok := s.cachedStateCodeReadOnly(codeHash, s.getStateCodeStore()); ok {
+			obj.codeReadOnly = code
+			obj.codeReadOnlyHash = codeHash
+			stateCodeStrictSharedCacheHitCounter.Inc(1)
+			return code, codeHash, nil
+		}
+	}
+	if codeHash == (tcommon.Hash{}) && len(obj.code) == 0 {
+		return nil, emptyCodeHash, nil
+	}
+	// Reuse the already-loaded object so a cache miss preserves identical
+	// narrow OCC read dependencies ({TransactionAccessCode, Existence}) without
+	// escalating to a coarse TransactionAccessAccount read barrier.
+	code, err := s.getCodeStrictLoaded(addr, obj)
+	if err != nil {
+		return nil, obj.codeHash, err
+	}
+	if obj.codeHash == (tcommon.Hash{}) {
+		if len(code) > 0 {
+			obj.codeHash = tcommon.Keccak256(code)
+		} else {
+			return nil, emptyCodeHash, nil
+		}
+	}
+	codeHash = obj.codeHash
+	if len(code) > 0 && !obj.codeDirty && codeHash != (tcommon.Hash{}) {
+		if ro, ok := s.cachedStateCodeReadOnly(codeHash, s.getStateCodeStore()); ok {
+			obj.codeReadOnly = ro
+			obj.codeReadOnlyHash = codeHash
+			return ro, codeHash, nil
+		}
+	}
+	return code, codeHash, nil
 }
 
 func (s *StateDB) ReadContractStateStrict(addr tcommon.Address) (*types.ContractState, bool, error) {

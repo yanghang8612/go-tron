@@ -10,38 +10,44 @@ const stackLimit = 1024
 
 // Stack is the TVM operand stack.
 type Stack struct {
-	data []uint256.Int
-	pc   uint64
+	data    []uint256.Int
+	backing *[stackLimit]uint256.Int
+	pc      uint64
 }
 
 // executionStackPool reuses call-frame operand stacks and their program
 // counters. Keeping pc on this already-heap-resident frame lets indirect opcode
 // handlers receive *pc without forcing a fresh uint64 allocation per Run, while
-// nested calls naturally acquire independent frame state. A contract call can
-// allocate several nested frames and every frame previously allocated both a
-// Stack and its initial 16-word backing slice. Stacks contain no pointers and
-// never exceed stackLimit, so retaining their high-water capacity is bounded.
+// nested calls naturally acquire independent frame state. Backing the pooled
+// slice with a fixed stackLimit array (32 KiB, zero pointers) lets the hot
+// interpreter loop index directly via a register sp without append capacity
+// checks or slice-header mutations while tracer pre-stack snapshots keep a
+// lightweight nil backing.
 var executionStackPool = sync.Pool{
 	New: func() any { return newStack() },
 }
 
 func acquireExecutionStack() *Stack {
 	stack := executionStackPool.Get().(*Stack)
-	stack.data = stack.data[:0]
+	stack.data = stack.backing[:0:stackLimit]
 	stack.pc = 0
 	return stack
 }
 
 func releaseExecutionStack(stack *Stack) {
-	if stack == nil {
+	if stack == nil || stack.backing == nil {
 		return
 	}
-	stack.data = stack.data[:0]
+	stack.data = stack.backing[:0:stackLimit]
 	executionStackPool.Put(stack)
 }
 
 func newStack() *Stack {
-	return &Stack{data: make([]uint256.Int, 0, 16)}
+	backing := new([stackLimit]uint256.Int)
+	return &Stack{
+		data:    backing[:0:stackLimit],
+		backing: backing,
+	}
 }
 
 func (s *Stack) push(v *uint256.Int) {

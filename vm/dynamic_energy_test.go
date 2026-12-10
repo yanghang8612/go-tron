@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 
@@ -520,4 +521,154 @@ func TestInterpreter_DynamicEnergyPenalty_MemoryOps(t *testing.T) {
 			t.Errorf("MLOAD penalty total: got %d, want %d", got, wantCharged-wantRaw)
 		}
 	})
+}
+
+type noopParityTracer struct{}
+
+func (noopParityTracer) CaptureStart(tcommon.Address, tcommon.Address, bool, []byte, uint64, int64) {}
+func (noopParityTracer) CaptureEnd([]byte, uint64, error)                                           {}
+func (noopParityTracer) CaptureEnter(OpCode, tcommon.Address, tcommon.Address, []byte, uint64, int64) {
+}
+func (noopParityTracer) CaptureExit([]byte, uint64, error)                                          {}
+func (noopParityTracer) CaptureState(uint64, OpCode, uint64, uint64, *ScopeContext, []byte, int, error) {
+}
+func (noopParityTracer) CaptureFault(uint64, OpCode, uint64, uint64, *ScopeContext, int, error) {}
+
+func TestRunBaseEnergyDynamicEnergy1xParityWithGeneralLoop(t *testing.T) {
+	parentAddr := tcommon.Address{0x41, 0xb1}
+	childAddr := tcommon.Address{0x41, 0xb2}
+
+	// Child runs with 2.0x dynamic energy penalty (stored factor=10_000 -> effective 20_000).
+	childCode := []byte{
+		byte(PUSH1), 0x05, byte(PUSH1), 0x07, byte(ADD),
+		byte(PUSH1), 0x00, byte(MSTORE),
+		byte(PUSH1), 0x20, byte(PUSH1), 0x00, byte(RETURN),
+	}
+
+	// Parent runs at 1.0x (stored factor=0) and exercises PUSH0, SHL, SHR, PUSH1/2/4,
+	// DUP, SWAP, MSTORE/MLOAD, and a nested CALL into penalized childAddr.
+	nestedCallCode := []byte{
+		byte(PUSH0), byte(PUSH1), 0x02, byte(PUSH1), 0x04, byte(SHL),
+		byte(PUSH1), 0x01, byte(SHR), byte(DUP1), byte(SWAP1), byte(POP),
+		byte(PUSH1), 0x00, byte(MSTORE), byte(PUSH1), 0x00, byte(MLOAD), byte(POP),
+		byte(PUSH1), 0x20, byte(PUSH1), 0x00, byte(PUSH1), 0x00, byte(PUSH1), 0x00,
+		byte(PUSH1), 0x00, byte(PUSH20),
+	}
+	nestedCallCode = append(nestedCallCode, childAddr[1:]...)
+	nestedCallCode = append(nestedCallCode,
+		byte(PUSH2), 0x4e, 0x20, // 20_000 gas
+		byte(CALL), byte(POP),
+		byte(PUSH1), 0x20, byte(PUSH1), 0x00, byte(RETURN),
+	)
+
+	cases := []struct {
+		name           string
+		code           []byte
+		energy         uint64
+		shanghai       bool
+		constantinople bool
+		higherMem      bool
+	}{
+		{name: "nested_1x_to_2x_call", code: nestedCallCode, energy: 100_000, shanghai: true, constantinople: true, higherMem: true},
+		{name: "stop_and_stack_ops", code: []byte{byte(PUSH0), byte(PUSH2), 0x12, 0x34, byte(PUSH4), 1, 2, 3, 4, byte(DUP2), byte(SWAP1), byte(ADD), byte(POP), byte(STOP)}, energy: 10_000, shanghai: true, constantinople: true},
+		{name: "falloff_end", code: []byte{byte(PUSH1), 0x01, byte(PUSH1), 0x02, byte(ADD)}, energy: 10_000},
+		{name: "static_ooe", code: []byte{byte(PUSH1), 0x01, byte(PUSH1), 0x02, byte(ADD)}, energy: 7},
+		{name: "dynamic_mload_ooe", code: []byte{byte(PUSH1), 0x00, byte(MSTORE), byte(PUSH1), 0x00, byte(MLOAD)}, energy: 13, higherMem: true},
+		{name: "bad_jump", code: []byte{byte(PUSH1), 0x09, byte(JUMP)}, energy: 10_000},
+		{name: "underflow", code: []byte{byte(PUSH1), 0x01, byte(ADD)}, energy: 10_000},
+		{name: "push0_pre_shanghai_invalid", code: []byte{byte(PUSH0)}, energy: 10_000, shanghai: false},
+		{name: "shl_pre_constantinople_invalid", code: []byte{byte(PUSH1), 0x01, byte(PUSH1), 0x01, byte(SHL)}, energy: 10_000, constantinople: false},
+		{name: "shl_shr_large_shift_zeroes", code: []byte{
+			byte(PUSH1), 0xff, byte(PUSH2), 0x01, 0x00, byte(SHL),
+			byte(PUSH1), 0xff, byte(PUSH2), 0x01, 0x00, byte(SHR),
+			byte(OR), byte(PUSH1), 0x00, byte(MSTORE),
+			byte(PUSH1), 0x20, byte(PUSH1), 0x00, byte(RETURN),
+		}, energy: 10_000, constantinople: true},
+	}
+
+	type runResult struct {
+		ret           []byte
+		errStr        string
+		energyErrStr  string
+		energyLeft    uint64
+		penalty       uint64
+		rawTotal      uint64
+		parentCSUsage int64
+		childCSUsage  int64
+	}
+
+	execCase := func(code []byte, energy uint64, shanghai, constantinople, higherMem, forceGeneral bool) runResult {
+		tvm, sdb, dp := newTestTVMWithDB(t)
+		defer ReleaseTVM(tvm)
+		dp.SetAllowDynamicEnergy(true)
+		dp.SetCurrentCycleNumber(5)
+		dp.SetDynamicEnergyThreshold(1_000_000)
+		dp.SetDynamicEnergyIncreaseFactor(2_000)
+		dp.SetDynamicEnergyMaxFactor(34_000)
+
+		sdb.CreateAccount(parentAddr, 2)
+		sdb.CreateAccount(childAddr, 2)
+		sdb.SetCode(parentAddr, code)
+		sdb.SetCode(childAddr, childCode)
+
+		pcs := types.NewContractState(5)
+		pcs.SetEnergyFactor(0) // 1.0x
+		_ = sdb.WriteContractState(parentAddr, pcs)
+
+		ccs := types.NewContractState(5)
+		ccs.SetEnergyFactor(10_000) // 2.0x
+		_ = sdb.WriteContractState(childAddr, ccs)
+
+		cfg := TVMConfig{
+			DynamicEnergy:                   true,
+			Shanghai:                        shanghai,
+			Constantinople:                  constantinople,
+			HigherLimitForMaxCpuTimeOfOneTx: higherMem,
+		}
+		if forceGeneral {
+			cfg.Tracer = noopParityTracer{}
+		}
+		runTVM := NewTVM(sdb, dp, tcommon.Address{0x41, 0x01}, 60_000_000, 1_700_000_000_000, tcommon.Address{}, 1, cfg)
+		defer ReleaseTVM(runTVM)
+		ret, left, err := runTVM.Call(tcommon.Address{0x41, 0x01}, parentAddr, nil, energy, 0)
+		errStr := ""
+		if err != nil {
+			errStr = err.Error()
+		}
+		energyErrStr := ""
+		if runTVM.interpreter != nil && runTVM.interpreter.energyErr != nil {
+			energyErrStr = runTVM.interpreter.energyErr.Error()
+		}
+		var pUsage, cUsage int64
+		if cs := sdb.ReadContractState(parentAddr); cs != nil {
+			pUsage = cs.EnergyUsage()
+		}
+		if cs := sdb.ReadContractState(childAddr); cs != nil {
+			cUsage = cs.EnergyUsage()
+		}
+		return runResult{
+			ret:           ret,
+			errStr:        errStr,
+			energyErrStr:  energyErrStr,
+			energyLeft:    left,
+			penalty:       runTVM.EnergyPenaltyTotal,
+			rawTotal:      runTVM.rawEnergyUsage,
+			parentCSUsage: pUsage,
+			childCSUsage:  cUsage,
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fast := execCase(tc.code, tc.energy, tc.shanghai, tc.constantinople, tc.higherMem, false)
+			ref := execCase(tc.code, tc.energy, tc.shanghai, tc.constantinople, tc.higherMem, true)
+			if !bytes.Equal(fast.ret, ref.ret) || fast.errStr != ref.errStr ||
+				fast.energyErrStr != ref.energyErrStr ||
+				fast.energyLeft != ref.energyLeft || fast.penalty != ref.penalty ||
+				fast.rawTotal != ref.rawTotal || fast.parentCSUsage != ref.parentCSUsage ||
+				fast.childCSUsage != ref.childCSUsage {
+				t.Fatalf("1.0x fast-loop parity mismatch:\nfast=%+v\nref =%+v", fast, ref)
+			}
+		})
+	}
 }

@@ -2,6 +2,7 @@ package state
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
@@ -724,5 +725,37 @@ func TestLegacyStorageRowCacheSecondChanceEvictionAndFreshness(t *testing.T) {
 	}
 	if obj.legacyStorageRowsHighWater != len(obj.legacyStorageRows) {
 		t.Fatalf("expected map compaction to reset highWater to len (%d), got %d", len(obj.legacyStorageRows), obj.legacyStorageRowsHighWater)
+	}
+}
+
+func TestLegacyTVMStorageCommitterStickyErrorNotBypassed(t *testing.T) {
+	s := newTestStateDB(t)
+	addr := testAddr(0x66)
+	s.CreateAccount(addr, 2)
+	slot := tcommon.Hash{31: 0x09}
+	orig := tcommon.Hash{31: 0x05}
+	phys := s.LegacyTVMStorageRowKey(addr, slot)
+	if err := s.WriteLegacyTVMStorageRow(addr, phys, orig, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate sticky StateDB error set mid-execution: BeginLegacyTVMStorageCommit
+	// must not probe StateDB (or record OCC access), and WriteRow's fastNoOp must
+	// NEVER swallow s.Error().
+	sentinel := errors.New("injected sticky state error")
+	s.setError(sentinel)
+	var rec TransactionAccessRecorder
+	rec.Reset(4)
+	s.SetTransactionAccessRecorder(&rec)
+	c := s.BeginLegacyTVMStorageCommit(addr, true)
+	s.SetTransactionAccessRecorder(nil)
+	if rec.Len() != 0 {
+		t.Fatalf("BeginLegacyTVMStorageCommit probed StateDB despite sticky error: rec.Len()=%d", rec.Len())
+	}
+	if err := c.WriteRow(phys, orig, orig, true, true, nil); !errors.Is(err, sentinel) {
+		t.Fatalf("WriteRow bypassed sticky error on fastNoOp: got %v, want %v", err, sentinel)
 	}
 }

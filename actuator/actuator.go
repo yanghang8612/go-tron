@@ -103,6 +103,10 @@ type Context struct {
 	// debug_traceTransaction replay captures the opcode/call stream. Nil on every
 	// production path (block-apply, producer, pool) — zero overhead.
 	Tracer vm.Tracer
+	// SkipInternalTransactions elides VM InternalTransaction allocation and
+	// identity hashing when node-local persistence, tracing, and shadow audits
+	// are all disabled.
+	SkipInternalTransactions bool
 	// TraceDeadline, when non-zero alongside Tracer, aborts traced VM execution
 	// once the RPC trace timeout expires. Ignored on all non-traced paths.
 	TraceDeadline time.Time

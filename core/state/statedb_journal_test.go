@@ -794,3 +794,59 @@ func TestJournalSlabMultiChunkResetAndRevert(t *testing.T) {
 		t.Fatalf("reused slab slot retained stale bytes: %+v", fresh)
 	}
 }
+
+func TestDomainChangeArenaAccountEncodeAndRevertNoDanglingProto(t *testing.T) {
+	disk := ethrawdb.NewMemoryDatabase()
+	db := NewDatabase(disk)
+	sdb, err := New(tcommon.Hash(ethtypes.EmptyRootHash), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := testAddr(0x9c)
+	sdb.GetOrCreateAccount(addr)
+	sdb.AddBalance(addr, 1000)
+	root, err := sdb.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sdb, err = New(root, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sdb.SetDomainChangeSetWriterRange(disk, 2, tcommon.Hash{0x02}, 10, 12)
+	sdb.changeSet.captureAtCommit = false
+
+	// Tx 1 mutates addr; FlushOrdinal encodes via domainChangeBlockArena.protoScratch
+	// without populating a separate heap obj.accountProto.
+	_ = sdb.Snapshot()
+	mark1 := sdb.JournalMark()
+	sdb.AddBalance(addr, 10)
+	if _, err := sdb.appendDomainChangesSince(nil, mark1, 10); err != nil {
+		t.Fatalf("tx1 domain changes: %v", err)
+	}
+	sdb.finishDomainChangeFlush()
+	if sdb.stateObjects[addr].accountProto != nil {
+		t.Fatal("expected domainChangeBlockArena.appendAccountLatest to avoid heap-allocating obj.accountProto")
+	}
+
+	// Tx 2 mutates addr (allocating prev from journalLatestArena) and reverts:
+	// revert must NOT retain an arena-backed slice in obj.accountProto across resetJournal.
+	snap2 := sdb.Snapshot()
+	sdb.AddBalance(addr, 20)
+	sdb.RevertToSnapshot(snap2)
+	if got := sdb.GetBalance(addr); got != 1010 {
+		t.Fatalf("reverted balance = %d, want 1010", got)
+	}
+	if sdb.stateObjects[addr].accountProto != nil {
+		t.Fatal("reverted arena-backed accountChange leaked arena slice into obj.accountProto")
+	}
+
+	// Commit must still produce a valid, cached post-image proto owned by commit arena.
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if sdb.stateObjects[addr].accountProto == nil || sdb.stateObjects[addr].accountProtoLoaded {
+		t.Fatal("committed object missing owned post-image accountProto")
+	}
+}

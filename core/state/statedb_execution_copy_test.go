@@ -41,6 +41,7 @@ func TestStateObjectCopyFieldPolicy(t *testing.T) {
 		"accountFrozenV2PointLoaded":            "copy", "accountFrozenV2PointExists": "copy",
 		"accountFrozenV2PointAmounts": "copy", "deleted": "copy", "created": "copy",
 		"code": "deep-copy", "codeHash": "copy", "codeDirty": "copy",
+		"codeReadOnly": "copy-immutable", "codeReadOnlyHash": "copy-immutable",
 		"contractMeta": "deep-copy", "contractMetaDirty": "copy",
 		"contractRuntime": "copy", "contractRuntimeLoaded": "copy",
 		"contractRuntimeExists": "copy", "storageKeyPrefix": "copy",

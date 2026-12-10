@@ -354,6 +354,7 @@ type applyTransactionScratch struct {
 	precompileHook           func(vm.PrecompileCallEvent)
 	traceDeadline            time.Time
 	enableBlockTemplates     bool
+	skipInternalTx           bool
 	tvmConfig                vm.TVMConfig
 	tvmConfigReady           bool
 	multiSigByAddress        bool
@@ -500,6 +501,7 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 	if scratch != nil {
 		ctx.PrecompileHook = scratch.precompileHook
 		ctx.TraceDeadline = scratch.traceDeadline
+		ctx.SkipInternalTransactions = scratch.skipInternalTx && tracer == nil
 		if scratch.enableBlockTemplates {
 			ctx.BlockTVMConfig = &scratch.tvmConfig
 			ctx.BlockTVMConfigReady = &scratch.tvmConfigReady
@@ -1214,6 +1216,7 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 	}
 	shadowEnabled := txInfoBatch != nil && (sampledShadow || options.parallelTransfers || options.parallelVM)
 	txScratch.enableBlockTemplates = !shadowEnabled && !statedb.HasTransactionAccessRecorder() && !dynProps.HasTransactionAccessRecorder()
+	txScratch.skipInternalTx = !options.saveInternalTx && !shadowEnabled && !statedb.HasTransactionAccessRecorder()
 	var transferShadow speculativeTransferShadow
 	var versionedShadow *versionedAccessShadow
 	if shadowEnabled {

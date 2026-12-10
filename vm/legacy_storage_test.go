@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/state"
 )
 
 func TestLegacyStorageCommitUsesJavaOrderForResolvedRows(t *testing.T) {
@@ -385,5 +386,126 @@ func BenchmarkLegacyStorageNestedCalls(b *testing.B) {
 			finishChild()
 		}
 		finishRoot()
+	}
+}
+
+func TestLegacyStorageBatchedCommitNoOpSkipAndOCCParity(t *testing.T) {
+	tvm := newTestEVM(t)
+	defer ReleaseTVM(tvm)
+	addr := tcommon.Address{0: 0x41, 20: 0xc1}
+	tvm.StateDB.CreateAccount(addr, 2)
+	slot := tcommon.Hash{31: 0x42}
+	orig := tcommon.Hash{31: 0x01}
+	temp := tcommon.Hash{31: 0x02}
+	phys := tvm.StateDB.LegacyTVMStorageRowKey(addr, slot)
+	if err := tvm.StateDB.WriteLegacyTVMStorageRow(addr, phys, orig, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tvm.StateDB.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate ReentrancyGuard (1 -> 2 -> 1) without OCC recorder: root commit
+	// must skip journaling/dirtying StateDB for the unchanged 32-byte physical row.
+	markBefore := tvm.StateDB.JournalMark()
+	var rootErr error
+	finish := tvm.enterLegacyStorageFrame(tvm.StateDB.Snapshot(), &rootErr)
+	val, exists, err := tvm.readLegacyStorage(addr, slot)
+	if err != nil || !exists || val != orig {
+		t.Fatalf("initial read = (%x, %v, %v), want %x", val, exists, err, orig)
+	}
+	tvm.writeLegacyStorage(addr, slot, temp)
+	tvm.writeLegacyStorage(addr, slot, orig)
+	finish()
+	if rootErr != nil {
+		t.Fatalf("root commit err: %v", rootErr)
+	}
+	if got := tvm.StateDB.JournalMark(); got != markBefore {
+		t.Fatalf("expected 0 journal entries for unchanged 1->2->1 writeback without OCC, got %d", got-markBefore)
+	}
+
+	// With an OCC recorder attached, the same 1 -> 2 -> 1 writeback MUST record
+	// the exact same access set as direct WriteLegacyTVMStorageRow (never taking
+	// fastNoOp).
+	recordAccess := func(useDirect bool) map[state.TransactionAccessKey]state.TransactionAccessMode {
+		var rec state.TransactionAccessRecorder
+		rec.Reset(8)
+		tvm.StateDB.SetTransactionAccessRecorder(&rec)
+		defer tvm.StateDB.SetTransactionAccessRecorder(nil)
+		if useDirect {
+			gotPhys, _, _, _, _, _, err := tvm.StateDB.ReadLegacyTVMStorageSlot(addr, slot)
+			if err != nil {
+				t.Fatalf("direct ReadLegacyTVMStorageSlot: %v", err)
+			}
+			prev := orig
+			if err := tvm.StateDB.WriteLegacyTVMStorageRow(addr, gotPhys, orig, prev[:]); err != nil {
+				t.Fatalf("direct WriteLegacyTVMStorageRow: %v", err)
+			}
+		} else {
+			finishOCC := tvm.enterLegacyStorageFrame(tvm.StateDB.Snapshot(), &rootErr)
+			_, _, _ = tvm.readLegacyStorage(addr, slot)
+			tvm.writeLegacyStorage(addr, slot, temp)
+			tvm.writeLegacyStorage(addr, slot, orig)
+			finishOCC()
+			if rootErr != nil {
+				t.Fatalf("OCC root commit err: %v", rootErr)
+			}
+		}
+		out := make(map[state.TransactionAccessKey]state.TransactionAccessMode)
+		rec.Visit(func(k state.TransactionAccessKey, m state.TransactionAccessMode) bool {
+			out[k] = m
+			return true
+		})
+		return out
+	}
+	gotOCC := recordAccess(false)
+	wantOCC := recordAccess(true)
+	if len(gotOCC) == 0 || len(gotOCC) != len(wantOCC) {
+		t.Fatalf("OCC access set diverged: got=%v want=%v", gotOCC, wantOCC)
+	}
+	for k, wantMode := range wantOCC {
+		if gotOCC[k] != wantMode {
+			t.Fatalf("OCC access mismatch for %+v: got=%v want=%v", k, gotOCC[k], wantMode)
+		}
+	}
+	if gotVal, _, _, _, gotEx, err := tvm.StateDB.ReadLegacyTVMStorageRow(addr, slot, phys); err != nil || !gotEx || gotVal != orig {
+		t.Fatalf("post-OCC read = (%x, %v, %v), want %x", gotVal, gotEx, err, orig)
+	}
+}
+
+func TestLegacyTVMStorageCommitterErrorAndDeletedAccountParity(t *testing.T) {
+	tvm := newTestEVM(t)
+	defer ReleaseTVM(tvm)
+	addr := tcommon.Address{0: 0x41, 20: 0xc2}
+	tvm.StateDB.CreateAccount(addr, 2)
+	slot := tcommon.Hash{31: 0x51}
+	orig := tcommon.Hash{31: 0x07}
+	phys := tvm.StateDB.LegacyTVMStorageRowKey(addr, slot)
+	if err := tvm.StateDB.WriteLegacyTVMStorageRow(addr, phys, orig, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tvm.StateDB.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deleting the account leaves a deleted tombstone in StateDB; a subsequent
+	// non-zero WriteRow must recreate the account identically to
+	// WriteLegacyTVMStorageRow (and fastNoOp must not skip recreation).
+	tvm.StateDB.DeleteAccount(addr)
+	if tvm.StateDB.Exist(addr) {
+		t.Fatal("expected deleted account before WriteRow")
+	}
+	c := tvm.StateDB.BeginLegacyTVMStorageCommit(addr, true)
+	if err := c.WriteRow(phys, orig, orig, true, true, nil); err != nil {
+		t.Fatalf("WriteRow on deleted account: %v", err)
+	}
+	if !tvm.StateDB.Exist(addr) {
+		t.Fatal("WriteRow failed to recreate deleted account on non-zero write")
+	}
+	if _, err := tvm.StateDB.Commit(); err != nil {
+		t.Fatalf("Commit recreated account: %v", err)
+	}
+	if gotVal, _, _, _, gotEx, err := tvm.StateDB.ReadLegacyTVMStorageRow(addr, slot, phys); err != nil || !gotEx || gotVal != orig {
+		t.Fatalf("post-recreate ReadLegacyTVMStorageRow = (%x, %v, %v), want %x", gotVal, gotEx, err, orig)
 	}
 }

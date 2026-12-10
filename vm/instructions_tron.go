@@ -1588,7 +1588,9 @@ func opCancelAllUnfreezeV2(_ *uint64, in *Interpreter, contract *Contract, _ *Me
 	// Java conditionally copies this exact fixed-order JSON into TransactionInfo
 	// when saveCancelAllUnfreezeV2Details is enabled. Keep the execution result
 	// complete; the node-local receipt filter removes it unless that option is on.
-	internalTx.Extra = featuredCancelAllUnfreezeV2Extra(cancelled)
+	if internalTx != nil {
+		internalTx.Extra = featuredCancelAllUnfreezeV2Extra(cancelled)
+	}
 	// java OperationActions.cancelAllUnfreezeV2Action pushes ONE/ZERO for
 	// success/failure (Program.cancelAllUnfreezeV2Action returns boolean), NOT
 	// the cancelled amount. The processor succeeds whenever the account exists,

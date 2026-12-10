@@ -200,6 +200,16 @@ func (s *StateDB) matchesCachedStateCode(hash tcommon.Hash, code []byte) bool {
 	return s.db.codeCache.matches(hash, code)
 }
 
+func (s *StateDB) cachedStateCodeReadOnly(hash tcommon.Hash, store stateCodeStore) ([]byte, bool) {
+	if s == nil || s.db == nil || s.db.codeCache == nil {
+		return nil, false
+	}
+	if _, ok := store.(rawDBStateCodeStore); !ok {
+		return nil, false
+	}
+	return s.db.codeCache.getReadOnly(hash)
+}
+
 func (s *StateDB) admitStateCode(hash tcommon.Hash, code []byte, store stateCodeStore, diagnostic stateCodeDiagnosticContext) bool {
 	if s == nil || s.db == nil || s.db.codeCache == nil {
 		return false

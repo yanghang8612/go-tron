@@ -79,6 +79,7 @@ func (ctx *Context) buildTVMConfig(forCreate bool) vm.TVMConfig {
 	cfg.Tracer = ctx.Tracer
 	cfg.TraceDeadline = ctx.TraceDeadline
 	cfg.PrecompileHook = ctx.PrecompileHook
+	cfg.SkipInternalTransactions = ctx.SkipInternalTransactions && ctx.Tracer == nil
 	return cfg
 }
 
@@ -338,7 +339,9 @@ func configureTVMExecutionContext(evm *vm.TVM, ctx *Context) {
 	}
 	evm.SetDB(ctx.DB)
 	evm.SetRootTransactionID(ctx.Tx.Hash())
-	evm.SetInternalTransactionArena(ctx.InternalTransactionArena)
+	if !ctx.SkipInternalTransactions || ctx.Tracer != nil {
+		evm.SetInternalTransactionArena(ctx.InternalTransactionArena)
+	}
 	evm.SetExecutionLogArena(ctx.ExecutionLogArena)
 	if ctx.State != nil {
 		evm.SetBlackholeAddress(ctx.State.BlackholeAddress())
@@ -546,14 +549,13 @@ func requireTriggerRuntimeCode(st *state.StateDB, contractAddr common.Address) e
 	if st == nil {
 		return errors.New("contract runtime code check requires state")
 	}
-	codeHash := st.GetCodeHash(contractAddr)
+	code, codeHash, err := st.GetCodeReadOnlyStrict(contractAddr)
 	if codeHash == (common.Hash{}) || codeHash == emptyCodeHash {
 		// Match java-tron VMActuator.java:530-574: when runtime code is empty,
 		// program is never constructed and program.getResult() throws NPE,
 		// rejecting the transaction/block rather than succeeding as a no-op.
 		return fmt.Errorf("contract runtime code is empty for %s", contractAddr.Hex())
 	}
-	code, err := st.GetCodeStrict(contractAddr)
 	if err != nil {
 		return fmt.Errorf("read contract runtime code contract=%s codeHash=%s: %w", contractAddr.Hex(), codeHash.Hex(), err)
 	}

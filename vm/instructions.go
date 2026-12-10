@@ -409,7 +409,7 @@ func opExtCodeCopy(pc *uint64, interpreter *Interpreter, contract *Contract, mem
 		return nil, ErrOutOfEnergy
 	}
 	resizeMemory(memory, off, size)
-	code := interpreter.tvm.StateDB.GetCode(address)
+	code, _ := interpreter.tvm.StateDB.GetCodeAndHashReadOnly(address)
 	memory.setPadded(off, size, code, javaCopySourceOffset(&codeOffset))
 	return nil, nil
 }
@@ -999,6 +999,9 @@ func opSelfDestruct(pc *uint64, interpreter *Interpreter, contract *Contract, me
 
 	addSuicideInternal := func(value int64) *corepb.InternalTransaction {
 		interpreter.tvm.Nonce++
+		if interpreter.tvm.cfg.SkipInternalTransactions {
+			return nil
+		}
 		var tokenInfo map[string]int64
 		if account := interpreter.tvm.StateDB.GetAccount(contract.Address); account != nil {
 			if assets := account.Proto().GetAssetV2(); len(assets) > 0 {

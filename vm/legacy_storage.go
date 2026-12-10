@@ -405,19 +405,27 @@ func (tvm *TVM) enterLegacyStorageFrame(snapshot int, outErr *error) func() {
 		// Root frame exit: publish dirty rows on success, then recycle state.
 		if *outErr == nil && len(s.active) > 0 {
 			for _, cache := range s.active {
-				addr := cache.addr
-				err := cache.commit(func(row legacyStorageRow) error {
-					var before []byte
-					if row.hasBefore {
-						if row.before32 {
-							initial := row.initialValue
-							before = initial[:]
-						} else {
-							before = row.beforeNon32
+				if len(cache.dirtySlots) == 0 {
+					continue
+				}
+				var err error
+				if !cache.hasDirtyPhysicalCollision() {
+					committer := tvm.StateDB.BeginLegacyTVMStorageCommit(cache.addr, true)
+					for _, slot := range cache.dirtySlots {
+						row := cache.rows[slot]
+						if !row.dirty {
+							continue
+						}
+						if err = committer.WriteRow(row.key, row.value, row.initialValue, row.hasBefore, row.before32, row.beforeNon32); err != nil {
+							break
 						}
 					}
-					return tvm.StateDB.WriteLegacyTVMStorageRow(addr, row.key, row.value, before)
-				})
+				} else {
+					committer := tvm.StateDB.BeginLegacyTVMStorageCommit(cache.addr, false)
+					err = cache.commit(func(row legacyStorageRow) error {
+						return committer.WriteRow(row.key, row.value, row.initialValue, row.hasBefore, row.before32, row.beforeNon32)
+					})
+				}
 				if err != nil {
 					tvm.StateDB.RevertToSnapshot(snapshot)
 					*outErr = err

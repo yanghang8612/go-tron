@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -140,14 +141,18 @@ func (tvm *TVM) rejectInternalTransactionsFrom(snapshot int) {
 }
 
 func (tvm *TVM) runContract(contract *Contract) ([]byte, error) {
-	if contract.InternalTxHash.IsEmpty() {
-		contract.InternalTxHash = tvm.RootTxID
+	if !tvm.cfg.SkipInternalTransactions {
+		if contract.InternalTxHash.IsEmpty() {
+			contract.InternalTxHash = tvm.RootTxID
+		}
+		tvm.internalTxHashStack = append(tvm.internalTxHashStack, contract.InternalTxHash)
 	}
-	tvm.internalTxHashStack = append(tvm.internalTxHashStack, contract.InternalTxHash)
 	tvm.Depth++
 	ret, err := tvm.interpreter.Run(contract)
 	tvm.Depth--
-	tvm.internalTxHashStack = tvm.internalTxHashStack[:len(tvm.internalTxHashStack)-1]
+	if !tvm.cfg.SkipInternalTransactions {
+		tvm.internalTxHashStack = tvm.internalTxHashStack[:len(tvm.internalTxHashStack)-1]
+	}
 	return ret, err
 }
 
@@ -215,6 +220,9 @@ func (tvm *TVM) currentInternalTxHashBytes() []byte {
 }
 
 func (tvm *TVM) addInternalTransaction(caller, transferTo tcommon.Address, value int64, data []byte, note string, tokenID, tokenValue int64) *corepb.InternalTransaction {
+	if tvm.cfg.SkipInternalTransactions {
+		return nil
+	}
 	var tokenInfo map[string]int64
 	if tokenID > 0 {
 		tokenInfo = map[string]int64{strconv.FormatInt(tokenID, 10): tokenValue}
@@ -230,6 +238,9 @@ func (tvm *TVM) addInternalTransaction(caller, transferTo tcommon.Address, value
 // A zero-valued 21-byte TRON address is observably different in both the wire
 // message and the internal-transaction identity hash.
 func (tvm *TVM) addInternalTransactionWithoutReceiver(caller tcommon.Address, value int64, data []byte, note string) *corepb.InternalTransaction {
+	if tvm.cfg.SkipInternalTransactions {
+		return nil
+	}
 	return tvm.addInternalTransactionBytes(caller, nil, value, data, note, nil)
 }
 
@@ -318,10 +329,16 @@ func (tvm *TVM) SetInternalTransactionArena(arena *InternalTransactionArena) {
 }
 
 func (tvm *TVM) addInternalTransactionWithTokenInfo(caller, transferTo tcommon.Address, value int64, data []byte, note string, tokenInfo map[string]int64) *corepb.InternalTransaction {
+	if tvm.cfg.SkipInternalTransactions {
+		return nil
+	}
 	return tvm.addInternalTransactionBytes(caller, transferTo[:], value, data, note, tokenInfo)
 }
 
 func (tvm *TVM) addInternalTransactionBytes(caller tcommon.Address, transferTo []byte, value int64, data []byte, note string, tokenInfo map[string]int64) *corepb.InternalTransaction {
+	if tvm.cfg.SkipInternalTransactions {
+		return nil
+	}
 	// java-tron's identity is keccak(parent || receive || data || value ||
 	// nonce). Absorb the fields directly: the former concatenation allocated
 	// one data-sized buffer, then append(nonce) allocated and copied it again.
@@ -1151,6 +1168,18 @@ func (tvm *TVM) isNewContract(addr tcommon.Address) bool {
 	return tvm.newContracts[addr]
 }
 
+// readCodeForCall loads contract bytecode and its hash for message-call frame
+// setup. On untraced production paths it returns the zero-copy read-only cached
+// slice; when a Tracer is attached it clones the bytes so third-party tracers
+// inspecting ScopeContext.Contract.Code cannot mutate shared stateCodeCache.
+func (tvm *TVM) readCodeForCall(addr tcommon.Address) ([]byte, tcommon.Hash) {
+	code, codeHash := tvm.StateDB.GetCodeAndHashReadOnly(addr)
+	if tvm.cfg.Tracer != nil && len(code) > 0 {
+		code = bytes.Clone(code)
+	}
+	return code, codeHash
+}
+
 // Call executes a contract call.
 func (tvm *TVM) Call(caller, addr tcommon.Address, input []byte, energy uint64, value int64) (data []byte, leftover uint64, outErr error) {
 	if tracer := tvm.cfg.Tracer; tracer != nil {
@@ -1213,7 +1242,7 @@ func (tvm *TVM) Call(caller, addr tcommon.Address, input []byte, energy uint64, 
 	if tvm.Depth > 0 {
 		internalTx = tvm.addInternalTransaction(caller, addr, value, input, "call", 0, 0)
 	}
-	code := tvm.StateDB.GetCode(addr)
+	code, codeHash := tvm.readCodeForCall(addr)
 	if len(code) == 0 {
 		return nil, energy, nil
 	}
@@ -1226,7 +1255,7 @@ func (tvm *TVM) Call(caller, addr tcommon.Address, input []byte, energy uint64, 
 	} else {
 		contract.InternalTxHash = tvm.RootTxID
 	}
-	contract.CodeHash = tvm.StateDB.GetCodeHash(addr) // reuse state's keccak(code) to key the jumpdest cache
+	contract.CodeHash = codeHash // reuse state's keccak(code) to key the jumpdest cache
 	contract.SetCode(addr, code)
 	contract.SetInput(input)
 	contract.reuseReturnBuffer = tvm.Depth > 0
@@ -1416,7 +1445,7 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 		}
 		internalTx = tvm.addInternalTransaction(caller, addr, callValue, input, "call", internalTokenID, internalTokenValue)
 	}
-	code := tvm.StateDB.GetCode(addr)
+	code, codeHash := tvm.readCodeForCall(addr)
 	if len(code) == 0 {
 		return nil, energy, nil
 	}
@@ -1429,7 +1458,7 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 	} else {
 		contract.InternalTxHash = tvm.RootTxID
 	}
-	contract.CodeHash = tvm.StateDB.GetCodeHash(addr) // reuse state's keccak(code) to key the jumpdest cache
+	contract.CodeHash = codeHash // reuse state's keccak(code) to key the jumpdest cache
 	contract.SetCode(addr, code)
 	contract.SetInput(input)
 	contract.TokenID = tokenID
@@ -1516,7 +1545,7 @@ func (tvm *TVM) StaticCall(caller, addr tcommon.Address, input []byte, energy ui
 	if tvm.Depth > 0 {
 		internalTx = tvm.addInternalTransaction(caller, addr, 0, input, "call", 0, 0)
 	}
-	code := tvm.StateDB.GetCode(addr)
+	code, codeHash := tvm.readCodeForCall(addr)
 	if len(code) == 0 {
 		return nil, energy, nil
 	}
@@ -1529,7 +1558,7 @@ func (tvm *TVM) StaticCall(caller, addr tcommon.Address, input []byte, energy ui
 	} else {
 		contract.InternalTxHash = tvm.RootTxID
 	}
-	contract.CodeHash = tvm.StateDB.GetCodeHash(addr) // reuse state's keccak(code) to key the jumpdest cache
+	contract.CodeHash = codeHash // reuse state's keccak(code) to key the jumpdest cache
 	contract.SetCode(addr, code)
 	contract.SetInput(input)
 	contract.reuseReturnBuffer = tvm.Depth > 0
@@ -1626,7 +1655,7 @@ func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, i
 	if tvm.Depth > 0 {
 		internalTx = tvm.addInternalTransaction(context, context, internalValue, input, "call", 0, 0)
 	}
-	code := tvm.StateDB.GetCode(addr)
+	code, codeHash := tvm.readCodeForCall(addr)
 	if len(code) == 0 {
 		return nil, energy, nil
 	}
@@ -1639,7 +1668,7 @@ func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, i
 	} else {
 		contract.InternalTxHash = tvm.RootTxID
 	}
-	contract.CodeHash = tvm.StateDB.GetCodeHash(addr) // reuse state's keccak(code) to key the jumpdest cache
+	contract.CodeHash = codeHash // reuse state's keccak(code) to key the jumpdest cache
 	contract.SetCode(addr, code)
 	contract.SetInput(input)
 	contract.reuseReturnBuffer = tvm.Depth > 0

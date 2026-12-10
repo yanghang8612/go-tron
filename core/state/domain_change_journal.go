@@ -11,6 +11,7 @@ import (
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
+	"github.com/tronprotocol/go-tron/core/types"
 )
 
 const (
@@ -40,6 +41,7 @@ type domainChangeBlockArena struct {
 	byteSlabIdx   int
 	byteUsed      int
 	byteSlab      []byte
+	protoScratch  []byte
 }
 
 func acquireDomainChangeBlockArena() *domainChangeBlockArena {
@@ -76,6 +78,11 @@ func (a *domainChangeBlockArena) Release() {
 	a.byteSlabIdx = 0
 	a.byteUsed = 0
 	a.byteSlab = nil
+	if cap(a.protoScratch) > 4096 {
+		a.protoScratch = nil
+	} else {
+		a.protoScratch = a.protoScratch[:0]
+	}
 	domainChangeBlockArenaPool.Put(a)
 }
 
@@ -198,9 +205,15 @@ func (a *domainChangeBlockArena) appendAccountLatest(obj *stateObject, flatRoot 
 	if obj == nil || obj.deleted || obj.selfDestructed || obj.account == nil {
 		return nil, false, 0, false, nil
 	}
-	accBytes, err := obj.deterministicAccountProto()
-	if err != nil {
-		return nil, false, 0, false, err
+	var accBytes []byte
+	if obj.accountProto != nil && types.IsAccountStorageCoreV4(obj.accountProto) {
+		accBytes = obj.accountProto
+	} else {
+		accBytes, err = obj.account.AppendStorageCoreV4(a.protoScratch[:0], obj.address)
+		if err != nil {
+			return nil, false, 0, false, err
+		}
+		a.protoScratch = accBytes
 	}
 	accountKVRoot := obj.accountKVRoot
 	if flatRoot {

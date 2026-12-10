@@ -2722,7 +2722,11 @@ func (s *StateDB) deleteAccountKVForObjectWithPrev(obj *stateObject, domain kvdo
 		return s.recordStateError("delete rooted account kv", fmt.Errorf("account kv: unregistered domain %#04x", uint16(domain)))
 	}
 	prevDirty, dirty := lookupKVEntry(obj.kvDirty, domain, key)
-	if !dirty {
+	if dirty {
+		if prevDirty.deleted && s.transactionAccess == nil {
+			return nil
+		}
+	} else {
 		if prevLoaded {
 			s.recordAccountKVRead(owner, domain, key)
 			if !prevExists {
