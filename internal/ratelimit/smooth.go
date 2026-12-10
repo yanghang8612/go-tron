@@ -5,6 +5,7 @@ import (
 	"context"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -117,12 +118,17 @@ func (l *smoothRateLimiter) Acquire(ctx context.Context) bool {
 
 // ipLimiterCache is a bounded LRU + expire-after-write cache of per-IP
 // smoothRateLimiters, mirroring Guava CacheBuilder.maximumSize(...).expireAfterWrite(...).
+// front caches an immutable pointer to the MRU (lru.Front()) entry so repeated
+// requests from the hottest IP (e.g., loopback, reverse proxy, or burst traffic)
+// skip mu completely while preserving 100% exact LRU ordering.
 type ipLimiterCache struct {
 	mu      sync.Mutex
 	maxSize int
 	ttl     time.Duration
 	qps     float64
 	nowFn   func() time.Time
+
+	front atomic.Pointer[ipCacheEntry]
 
 	entries map[string]*list.Element
 	lru     *list.List // front = most recently used
@@ -157,6 +163,12 @@ func newIPLimiterCache(maxSize int, ttl time.Duration, qps float64, nowFn func()
 // getOrCreate atomically returns the active limiter for ip, creating a new one
 // if absent or expired after write.
 func (c *ipLimiterCache) getOrCreate(ip string) *smoothRateLimiter {
+	if ent := c.front.Load(); ent != nil && ent.ip == ip {
+		if c.nowFn().Sub(ent.createdAt) < c.ttl {
+			return ent.limiter
+		}
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -165,13 +177,19 @@ func (c *ipLimiterCache) getOrCreate(ip string) *smoothRateLimiter {
 		ent := elem.Value.(*ipCacheEntry)
 		if now.Sub(ent.createdAt) < c.ttl {
 			c.lru.MoveToFront(elem)
+			c.front.Store(ent)
 			return ent.limiter
 		}
-		// Expired after write: replace in place and refresh timestamp.
-		ent.limiter = newSmoothRateLimiter(c.qps, c.nowFn)
-		ent.createdAt = now
+		// Expired after write: publish a fresh immutable entry and refresh LRU.
+		fresh := &ipCacheEntry{
+			ip:        ip,
+			limiter:   newSmoothRateLimiter(c.qps, c.nowFn),
+			createdAt: now,
+		}
+		elem.Value = fresh
 		c.lru.MoveToFront(elem)
-		return ent.limiter
+		c.front.Store(fresh)
+		return fresh.limiter
 	}
 
 	// Evict least-recently-used entries if at capacity.
@@ -180,8 +198,9 @@ func (c *ipLimiterCache) getOrCreate(ip string) *smoothRateLimiter {
 		if back == nil {
 			break
 		}
+		evicted := back.Value.(*ipCacheEntry)
 		c.lru.Remove(back)
-		delete(c.entries, back.Value.(*ipCacheEntry).ip)
+		delete(c.entries, evicted.ip)
 	}
 
 	ent := &ipCacheEntry{
@@ -191,6 +210,7 @@ func (c *ipLimiterCache) getOrCreate(ip string) *smoothRateLimiter {
 	}
 	elem := c.lru.PushFront(ent)
 	c.entries[ip] = elem
+	c.front.Store(ent)
 	return ent.limiter
 }
 

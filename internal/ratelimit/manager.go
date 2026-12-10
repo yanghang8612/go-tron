@@ -57,11 +57,10 @@ type Manager struct {
 	globalLimiter *smoothRateLimiter
 	globalIPCache *ipLimiterCache
 
-	httpMu       sync.RWMutex
-	httpLimiters map[string]Limiter
-
-	rpcMu       sync.RWMutex
-	rpcLimiters map[string]Limiter
+	// Lock-free read-mostly per-endpoint limiter maps (string -> Limiter),
+	// avoiding RWMutex cache-line bouncing across multi-core API workers.
+	httpLimiters sync.Map
+	rpcLimiters  sync.Map
 
 	allowedTotal          atomic.Uint64
 	rejectedEndpointTotal atomic.Uint64
@@ -90,8 +89,6 @@ func NewManager(cfg Config) (*Manager, error) {
 		cfg:           norm,
 		globalLimiter: newSmoothRateLimiter(norm.GlobalQPS, norm.NowFunc),
 		globalIPCache: newIPLimiterCache(norm.GlobalIPCacheMaxSize, norm.GlobalIPCacheTTL, norm.GlobalIPQPS, norm.NowFunc),
-		httpLimiters:  make(map[string]Limiter),
-		rpcLimiters:   make(map[string]Limiter),
 	}
 
 	for _, r := range norm.HTTPRules {
@@ -103,7 +100,7 @@ func NewManager(cfg Config) (*Manager, error) {
 			return nil, fmt.Errorf("ratelimit http component %q: %w", r.Component, err)
 		}
 		comp := HTTPComponentName(r.Component)
-		m.httpLimiters[keyPrefixHTTP+comp] = lim
+		m.httpLimiters.Store(keyPrefixHTTP+comp, lim)
 	}
 
 	for _, r := range norm.RPCRules {
@@ -115,7 +112,7 @@ func NewManager(cfg Config) (*Manager, error) {
 			return nil, fmt.Errorf("ratelimit rpc component %q: %w", r.Component, err)
 		}
 		comp := GRPCComponentName(r.Component)
-		m.rpcLimiters[keyPrefixRPC+comp] = lim
+		m.rpcLimiters.Store(keyPrefixRPC+comp, lim)
 	}
 
 	return m, nil
@@ -147,40 +144,22 @@ func (m *Manager) Stats() Stats {
 
 func (m *Manager) getHTTPLimiter(component string) Limiter {
 	key := keyPrefixHTTP + component
-	m.httpMu.RLock()
-	lim, ok := m.httpLimiters[key]
-	m.httpMu.RUnlock()
-	if ok {
-		return lim
+	if v, ok := m.httpLimiters.Load(key); ok {
+		return v.(Limiter)
 	}
-
-	m.httpMu.Lock()
-	defer m.httpMu.Unlock()
-	if lim, ok = m.httpLimiters[key]; ok {
-		return lim
-	}
-	lim = newQpsAdapter(AdapterDefaultBaseQps, "", m.cfg.GlobalAPIQPS, m.cfg.NowFunc)
-	m.httpLimiters[key] = lim
-	return lim
+	lim := newQpsAdapter(AdapterDefaultBaseQps, "", m.cfg.GlobalAPIQPS, m.cfg.NowFunc)
+	actual, _ := m.httpLimiters.LoadOrStore(key, lim)
+	return actual.(Limiter)
 }
 
 func (m *Manager) getRPCLimiter(fullMethod string) Limiter {
 	key := keyPrefixRPC + fullMethod
-	m.rpcMu.RLock()
-	lim, ok := m.rpcLimiters[key]
-	m.rpcMu.RUnlock()
-	if ok {
-		return lim
+	if v, ok := m.rpcLimiters.Load(key); ok {
+		return v.(Limiter)
 	}
-
-	m.rpcMu.Lock()
-	defer m.rpcMu.Unlock()
-	if lim, ok = m.rpcLimiters[key]; ok {
-		return lim
-	}
-	lim = newQpsAdapter(AdapterDefaultBaseQps, "", m.cfg.GlobalAPIQPS, m.cfg.NowFunc)
-	m.rpcLimiters[key] = lim
-	return lim
+	lim := newQpsAdapter(AdapterDefaultBaseQps, "", m.cfg.GlobalAPIQPS, m.cfg.NowFunc)
+	actual, _ := m.rpcLimiters.LoadOrStore(key, lim)
+	return actual.(Limiter)
 }
 
 func (m *Manager) acquireGlobal(ctx context.Context, remoteIP string) (RejectTier, bool) {
