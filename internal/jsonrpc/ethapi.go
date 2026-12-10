@@ -76,10 +76,11 @@ func parseCallValue(s string) int64 {
 // framework leaves nil when the caller omits it — mirroring the legacy
 // resolveBlockArg "default to latest" behavior.
 type EthAPI struct {
-	backend    Backend
-	miningInfo MiningInfoBackend
-	filters    *FilterManager
-	logLimits  LogQueryLimits
+	backend      Backend
+	miningInfo   MiningInfoBackend
+	protoVersion protocolVersionBackend
+	filters      *FilterManager
+	logLimits    LogQueryLimits
 }
 
 // NewEthAPI builds an EthAPI over the given backend and filter manager (the
@@ -91,10 +92,11 @@ func NewEthAPI(backend Backend, filters *FilterManager) *EthAPI {
 // NewEthAPIWithLimits builds an EthAPI with explicit log query limits.
 func NewEthAPIWithLimits(backend Backend, filters *FilterManager, limits LogQueryLimits) *EthAPI {
 	return &EthAPI{
-		backend:    backend,
-		miningInfo: asMiningInfoBackend(backend),
-		filters:    filters,
-		logLimits:  limits.normalized(),
+		backend:      backend,
+		miningInfo:   asMiningInfoBackend(backend),
+		protoVersion: asProtocolVersionBackend(backend),
+		filters:      filters,
+		logLimits:    limits.normalized(),
 	}
 }
 
@@ -170,6 +172,13 @@ func (e *EthAPI) GasPrice() string { return hexUint64(uint64(e.backend.GasPrice(
 
 // ProtocolVersion serves eth_protocolVersion: the current block header version as 0x-hex.
 func (e *EthAPI) ProtocolVersion() string {
+	if e.protoVersion != nil {
+		v := e.protoVersion.HeadProtocolVersion()
+		if v < 0 {
+			return "0x0"
+		}
+		return hexUint64(uint64(v))
+	}
 	block, err := e.backend.GetBlockByNumber(e.backend.BlockNumber())
 	if err != nil || block == nil || block.Proto() == nil ||
 		block.Proto().BlockHeader == nil || block.Proto().BlockHeader.RawData == nil {

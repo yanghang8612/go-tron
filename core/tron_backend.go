@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -71,6 +72,19 @@ type TronBackend struct {
 	archiveCacheMu   sync.Mutex
 	archiveHotCache  *rawdb.StateHistoryHotTailCache
 	archiveColdCache *snapshots.HistoryColdRangeCache
+
+	// Lock-free immutable snapshot of head DynamicProperties and derived
+	// ChainParameters, refreshed once per head block/state-root transition.
+	headDPCache  atomic.Pointer[headDPCacheEntry]
+	headDPLoadMu sync.Mutex
+}
+
+type headDPCacheEntry struct {
+	headHash    tcommon.Hash
+	headNum     uint64
+	headRoot    tcommon.Hash
+	dp          *state.DynamicProperties // strictly immutable after publication
+	chainParams []tronapi.ChainParameter
 }
 
 func (b *TronBackend) archiveCaches() (*rawdb.StateHistoryHotTailCache, *snapshots.HistoryColdRangeCache) {
@@ -481,6 +495,15 @@ func (b *TronBackend) triggerConstantContractAtRoot(ctx context.Context, owner, 
 			return nil, err
 		}
 		dp, err = b.executionTVMDynamicPropertiesStrict(statedbCopy, block)
+	} else if cached, hit, dpErr := b.headDynamicPropertiesForRootStrict(root); dpErr != nil {
+		return nil, fmt.Errorf("load constant-call dynamic properties: %w", dpErr)
+	} else if hit {
+		dp = cached.Copy()
+		if block != nil {
+			dp.SetLatestBlockHeaderNumber(int64(block.Number()))
+			dp.SetLatestBlockHeaderTimestamp(block.Timestamp())
+			dp.SetLatestBlockHeaderHash(block.Hash())
+		}
 	} else {
 		dp, err = b.executionDynamicPropertiesStrict(statedbCopy, block)
 	}
@@ -1308,15 +1331,16 @@ func (b *TronBackend) accountResourceAtRoot(addr tcommon.Address, root tcommon.H
 	// fresh as the rooted reads even before the async flush settles —
 	// matching cachedDynProps / block_builder. (Only rooted limit keys are
 	// returned today, so this is defensive alignment, not a behaviour change.)
-	var dpReader ethdb.KeyValueReader
-	if b.chain.buffer != nil {
-		dpReader = b.chain.buffer
+	var dynProps *state.DynamicProperties
+	if cached, hit, dpErr := b.headDynamicPropertiesForRootStrict(root); dpErr != nil {
+		return nil, fmt.Errorf("load account resource dynamic properties: %w", dpErr)
+	} else if hit {
+		dynProps = cached
 	} else {
-		dpReader = b.chain.db
-	}
-	dynProps, err := state.LoadDynamicPropertiesStrict(dpReader, statedb)
-	if err != nil {
-		return nil, fmt.Errorf("load account resource dynamic properties: %w", err)
+		dynProps, err = state.LoadDynamicPropertiesStrict(b.dynamicPropertyReader(), statedb)
+		if err != nil {
+			return nil, fmt.Errorf("load account resource dynamic properties: %w", err)
+		}
 	}
 	return accountResourceFromAccount(statedb.GetAccount(addr), dynProps), nil
 }
@@ -1468,24 +1492,106 @@ func (b *TronBackend) dynamicPropertiesAtRootStrict(root tcommon.Hash) (*state.D
 	return b.dynamicPropertiesFromStateStrict(statedb)
 }
 
-func (b *TronBackend) headDynamicPropertiesStrict() (*state.DynamicProperties, error) {
-	root, err := b.headStateRootStrict()
+func (b *TronBackend) headDynamicPropertiesEntryStrict() (*headDPCacheEntry, error) {
+	if b == nil || b.chain == nil {
+		return nil, errors.New("read head state root: head state root: nil backend")
+	}
+	current := b.chain.CurrentBlock()
+	root, ok, err := b.chain.stateRootForKnownBlockStrict(current)
 	if err != nil {
 		return nil, fmt.Errorf("read head state root: %w", err)
+	}
+	if !ok {
+		return nil, fmt.Errorf("read head state root: state root for current block %d not available", current.Number())
+	}
+	return b.loadOrRefreshHeadDPEntry(current.Hash(), current.Number(), root)
+}
+
+func (b *TronBackend) loadOrRefreshHeadDPEntry(headHash tcommon.Hash, headNum uint64, root tcommon.Hash) (*headDPCacheEntry, error) {
+	if cached := b.headDPCache.Load(); cached != nil &&
+		cached.headHash == headHash && cached.headNum == headNum && cached.headRoot == root {
+		return cached, nil
+	}
+	b.headDPLoadMu.Lock()
+	defer b.headDPLoadMu.Unlock()
+	if cached := b.headDPCache.Load(); cached != nil &&
+		cached.headHash == headHash && cached.headNum == headNum && cached.headRoot == root {
+		return cached, nil
 	}
 	dp, err := b.dynamicPropertiesAtRootStrict(root)
 	if err != nil {
 		return nil, fmt.Errorf("load head dynamic properties: %w", err)
 	}
-	return dp, nil
+	nile := b.chain.effectiveGenesisHash() == params.NileGenesisHash
+	entry := &headDPCacheEntry{
+		headHash:    headHash,
+		headNum:     headNum,
+		headRoot:    root,
+		dp:          dp,
+		chainParams: chainParametersFromDynamicProperties(dp, nile),
+	}
+	b.headDPCache.Store(entry)
+	return entry, nil
 }
 
-func (b *TronBackend) GetChainParameters() ([]tronapi.ChainParameter, error) {
-	dynProps, err := b.headDynamicPropertiesStrict()
+// headDynamicPropertiesForRootStrict returns the cached immutable head
+// DynamicProperties snapshot when root matches the canonical head state root.
+// Callers MUST NOT mutate the returned object (use .Copy() when mutations such
+// as setting block header metadata are required).
+func (b *TronBackend) headDynamicPropertiesForRootStrict(root tcommon.Hash) (*state.DynamicProperties, bool, error) {
+	if b == nil || b.chain == nil {
+		return nil, false, nil
+	}
+	current := b.chain.CurrentBlock()
+	if current == nil {
+		return nil, false, nil
+	}
+	headHash := current.Hash()
+	headNum := current.Number()
+	if cached := b.headDPCache.Load(); cached != nil &&
+		cached.headHash == headHash && cached.headNum == headNum && cached.headRoot == root {
+		return cached.dp, true, nil
+	}
+	headRoot, ok, err := b.chain.stateRootForKnownBlockStrict(current)
+	if err != nil || !ok || headRoot != root {
+		return nil, false, nil
+	}
+	entry, err := b.loadOrRefreshHeadDPEntry(headHash, headNum, root)
+	if err != nil {
+		return nil, false, err
+	}
+	return entry.dp, true, nil
+}
+
+// HeadProtocolVersion returns the current head block header version without
+// deserializing a full block body from storage.
+func (b *TronBackend) HeadProtocolVersion() int32 {
+	if b == nil || b.chain == nil {
+		return 0
+	}
+	current := b.chain.CurrentBlock()
+	if current == nil || current.Proto() == nil || current.Proto().BlockHeader == nil || current.Proto().BlockHeader.RawData == nil {
+		return 0
+	}
+	return current.Proto().BlockHeader.RawData.Version
+}
+
+func (b *TronBackend) headDynamicPropertiesStrict() (*state.DynamicProperties, error) {
+	entry, err := b.headDynamicPropertiesEntryStrict()
 	if err != nil {
 		return nil, err
 	}
-	return chainParametersFromDynamicProperties(dynProps, b.chain.effectiveGenesisHash() == params.NileGenesisHash), nil
+	return entry.dp, nil
+}
+
+func (b *TronBackend) GetChainParameters() ([]tronapi.ChainParameter, error) {
+	entry, err := b.headDynamicPropertiesEntryStrict()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]tronapi.ChainParameter, len(entry.chainParams))
+	copy(out, entry.chainParams)
+	return out, nil
 }
 
 func (b *TronBackend) GetChainParametersAt(blockNum uint64) ([]tronapi.ChainParameter, error) {
@@ -3005,15 +3111,16 @@ func (b *TronBackend) GetBrokerageInfo(addr tcommon.Address) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("open head state: %w", err)
 	}
-	var dpReader ethdb.KeyValueReader
-	if b.chain.buffer != nil {
-		dpReader = b.chain.buffer
+	var dp *state.DynamicProperties
+	if cached, hit, dpErr := b.headDynamicPropertiesForRootStrict(root); dpErr != nil {
+		return 0, dpErr
+	} else if hit {
+		dp = cached
 	} else {
-		dpReader = b.chain.db
-	}
-	dp, err := state.LoadDynamicPropertiesStrict(dpReader, statedb)
-	if err != nil {
-		return 0, fmt.Errorf("load head dynamic properties: %w", err)
+		dp, err = state.LoadDynamicPropertiesStrict(b.dynamicPropertyReader(), statedb)
+		if err != nil {
+			return 0, fmt.Errorf("load head dynamic properties: %w", err)
+		}
 	}
 	cycle := dp.CurrentCycleNumber()
 	rate, _, err := statedb.ReadCycleBrokerageStrict(cycle, addr.Bytes())
@@ -3318,15 +3425,16 @@ func (b *TronBackend) accountNetAtRoot(addr tcommon.Address, root tcommon.Hash) 
 	if acc == nil {
 		return nil, nil
 	}
-	var dpReader ethdb.KeyValueReader
-	if b.chain.buffer != nil {
-		dpReader = b.chain.buffer
+	var dynProps *state.DynamicProperties
+	if cached, hit, dpErr := b.headDynamicPropertiesForRootStrict(root); dpErr != nil {
+		return nil, fmt.Errorf("load account net dynamic properties: %w", dpErr)
+	} else if hit {
+		dynProps = cached
 	} else {
-		dpReader = b.chain.db
-	}
-	dynProps, err := state.LoadDynamicPropertiesStrict(dpReader, statedb)
-	if err != nil {
-		return nil, fmt.Errorf("load account net dynamic properties: %w", err)
+		dynProps, err = state.LoadDynamicPropertiesStrict(b.dynamicPropertyReader(), statedb)
+		if err != nil {
+			return nil, fmt.Errorf("load account net dynamic properties: %w", err)
+		}
 	}
 	return accountNetFromAccount(acc, dynProps), nil
 }
@@ -5516,11 +5624,17 @@ func (b *TronBackend) ValidateTransaction(tx *types.Transaction) error {
 	validationBuf.BeginBlock(tcommon.Hash{}, 0) // sentinel; validation layer, never committed
 	defer validationBuf.DiscardActive()
 
-	// statedb is opened at the head root; reuse it as the system-KV reader so
-	// rooted dynprops match the state the tx is simulated against.
-	dynProps, err := b.executionDynamicPropertiesStrict(statedb, head)
+	// statedb is opened at the head root; reuse the cached head dynprops snapshot
+	// (copied because transaction simulation may mutate DP fields in-memory).
+	headDP, err := b.headDynamicPropertiesStrict()
 	if err != nil {
 		return fmt.Errorf("load validation dynamic properties: %w", err)
+	}
+	dynProps := headDP.Copy()
+	if head != nil {
+		dynProps.SetLatestBlockHeaderNumber(int64(head.Number()))
+		dynProps.SetLatestBlockHeaderTimestamp(head.Timestamp())
+		dynProps.SetLatestBlockHeaderHash(head.Hash())
 	}
 
 	// Hydrate witnesses into statedb, matching InsertBlock's pre-processing

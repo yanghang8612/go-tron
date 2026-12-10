@@ -20,11 +20,12 @@ import (
 
 // API implements http.Handler and dispatches JSON-RPC 2.0 requests.
 type API struct {
-	backend    Backend
-	miningInfo MiningInfoBackend
-	topLevel   *TronTopLevelAPI
-	filters    *FilterManager
-	subMgr     *SubscriptionManager
+	backend      Backend
+	miningInfo   MiningInfoBackend
+	protoVersion protocolVersionBackend
+	topLevel     *TronTopLevelAPI
+	filters      *FilterManager
+	subMgr       *SubscriptionManager
 }
 
 // NewAPI creates a new API handler with an active filter manager. Exposed for testing.
@@ -34,11 +35,12 @@ func NewAPI(backend Backend) *API {
 	fm.subMgr = sm
 	fm.Start()
 	return &API{
-		backend:    backend,
-		miningInfo: asMiningInfoBackend(backend),
-		topLevel:   NewTronTopLevelAPI(backend),
-		filters:    fm,
-		subMgr:     sm,
+		backend:      backend,
+		miningInfo:   asMiningInfoBackend(backend),
+		protoVersion: asProtocolVersionBackend(backend),
+		topLevel:     NewTronTopLevelAPI(backend),
+		filters:      fm,
+		subMgr:       sm,
 	}
 }
 
@@ -236,6 +238,13 @@ func (api *API) dispatch(req rpcRequest) rpcResponse {
 }
 
 func (api *API) ethProtocolVersion() string {
+	if api.protoVersion != nil {
+		v := api.protoVersion.HeadProtocolVersion()
+		if v < 0 {
+			return "0x0"
+		}
+		return hexUint64(uint64(v))
+	}
 	block, err := api.backend.GetBlockByNumber(api.backend.BlockNumber())
 	if err != nil || block == nil || block.Proto() == nil ||
 		block.Proto().BlockHeader == nil || block.Proto().BlockHeader.RawData == nil {

@@ -4257,3 +4257,48 @@ func TestTronBackend_AncientTransactionOrdinalSingleBlockRead(t *testing.T) {
 		}
 	}
 }
+
+func TestTronBackend_HeadDynamicPropertiesCacheHitAndInvalidation(t *testing.T) {
+	bc, cleanup := newTestBlockchain(t)
+	defer cleanup()
+	backend := &TronBackend{chain: bc}
+
+	params1, err := backend.GetChainParameters()
+	if err != nil || len(params1) == 0 {
+		t.Fatalf("initial GetChainParameters err=%v len=%d", err, len(params1))
+	}
+	entry1 := backend.headDPCache.Load()
+	if entry1 == nil {
+		t.Fatal("expected headDPCache to be populated after GetChainParameters")
+	}
+
+	// Second call at same head/root must hit the exact same cached entry and return an isolated slice copy.
+	params1[0].Value = -999999
+	params2, err := backend.GetChainParameters()
+	if err != nil {
+		t.Fatalf("second GetChainParameters err=%v", err)
+	}
+	if backend.headDPCache.Load() != entry1 {
+		t.Fatal("expected second GetChainParameters to reuse headDPCache entry")
+	}
+	if params2[0].Value == -999999 {
+		t.Fatal("caller mutation leaked into cached chainParams slice")
+	}
+
+	// Commit a rooted DP mutation at head (advancing head state root) and verify immediate invalidation.
+	commitHeadStateForBackendTest(t, bc, func(statedb *state.StateDB) {
+		if err := statedb.SystemKVPut(kvdomains.SystemDynamicProperty, []byte("memo_fee_history"), []byte("0:0,1700000000000:2000000")); err != nil {
+			t.Fatalf("write memo_fee_history: %v", err)
+		}
+	})
+	gotMemo, err := backend.GetMemoFeePrices()
+	if err != nil {
+		t.Fatalf("GetMemoFeePrices after DP update err=%v", err)
+	}
+	if gotMemo != "0:0,1700000000000:2000000" {
+		t.Fatalf("GetMemoFeePrices = %q, want updated schedule", gotMemo)
+	}
+	if backend.headDPCache.Load() == entry1 {
+		t.Fatal("expected headDPCache to refresh after head state root change")
+	}
+}
