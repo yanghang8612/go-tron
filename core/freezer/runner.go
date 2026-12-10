@@ -2804,11 +2804,73 @@ func validateFreezerStateRootRaw(blockNum uint64, raw []byte) error {
 	return nil
 }
 
+// frozenHotDeadCompactThreshold is the high-height safety valve for deferred
+// manual compaction during active catch-up sync. Pebble's background picker
+// reclaims DeleteRange tombstones asynchronously via RangeDeletionsBytesEstimate
+// without forcing L0->L6 Zstd rewrite storms; if settled older frozen b-*/tib-*
+// ranges ever accumulate past this threshold (e.g., dense 50M-88M+ blocks),
+// compactFrozenHotRanges reclaims that settled prefix before disk usage grows
+// unbounded.
+const frozenHotDeadCompactThreshold uint64 = 2 << 30
+
 func (r *Runner) compactFrozenHotRanges(lo, hi uint64, reason string) {
 	if r == nil || r.chain == nil || r.chain.DB() == nil || lo > hi {
 		return
 	}
-	ranges := []struct {
+	db := r.chain.DB()
+	syncActive := r.cfg.SyncActive != nil && r.cfg.SyncActive()
+	if syncActive && reason != "crash-leftover" {
+		// Avoid synchronous L0->L6 manual compaction of the just-deleted hot
+		// segment [lo, hi] while catch-up sync is actively importing blocks.
+		// Only reclaim settled older frozen ranges [1, lo-1] if Pebble's
+		// automatic range-deletion picker fell behind the high-height safety
+		// valve.
+		if lo <= 1 {
+			return
+		}
+		estDB := any(db)
+		if cdb, ok := db.(*rawdb.ChainDB); ok && cdb != nil && cdb.KeyValueStore != nil {
+			estDB = cdb.KeyValueStore
+		}
+		estimator, ok := estDB.(interface {
+			EstimateDiskUsage(start, end []byte) (uint64, error)
+		})
+		if !ok {
+			return
+		}
+		olderHi := lo - 1
+		olderRanges := [2]struct {
+			name         string
+			start, limit []byte
+		}{
+			{name: rawdbAncientBlocks},
+			{name: rawdbAncientTxInfos},
+		}
+		olderRanges[0].start, olderRanges[0].limit = rawdb.BlockRangeSettledBounds(1, olderHi)
+		olderRanges[1].start, olderRanges[1].limit = rawdb.TxInfoBlockRangeSettledBounds(1, olderHi)
+		for index, keyRange := range olderRanges {
+			if index > 0 && r.checkStopping() != nil {
+				return
+			}
+			usage, estErr := estimator.EstimateDiskUsage(keyRange.start, keyRange.limit)
+			if estErr != nil {
+				log.Debug("Hot range disk estimate failed",
+					"reason", reason+"-dead-prefix", "table", keyRange.name,
+					"from", uint64(1), "to", olderHi, "err", estErr)
+				continue
+			}
+			if usage < frozenHotDeadCompactThreshold {
+				continue
+			}
+			if err := db.Compact(keyRange.start, keyRange.limit); err != nil {
+				log.Warn("Hot range compact failed",
+					"reason", reason+"-dead-prefix", "table", keyRange.name,
+					"from", uint64(1), "to", olderHi, "deadBytes", usage, "err", err)
+			}
+		}
+		return
+	}
+	ranges := [2]struct {
 		name         string
 		start, limit []byte
 	}{
@@ -2821,7 +2883,7 @@ func (r *Runner) compactFrozenHotRanges(lo, hi uint64, reason string) {
 		if index > 0 && r.checkStopping() != nil {
 			return
 		}
-		if err := r.chain.DB().Compact(keyRange.start, keyRange.limit); err != nil {
+		if err := db.Compact(keyRange.start, keyRange.limit); err != nil {
 			// Compaction only reclaims physical space. Logical deletion already
 			// committed atomically, so a failure is safe to retry in the background.
 			log.Warn("Hot range compact failed",

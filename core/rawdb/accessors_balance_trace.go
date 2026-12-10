@@ -51,6 +51,37 @@ func DeleteBlockBalanceTrace(db ethdb.KeyValueWriter, blockNum int64) error {
 	return db.Delete(balanceTraceKey(blockNum))
 }
 
+// DeleteBlockBalanceTraceRange removes all hot balance traces in the inclusive
+// range [lo, hi] with a single Pebble range tombstone.
+func DeleteBlockBalanceTraceRange(db ethdb.KeyValueRangeDeleter, lo, hi int64) error {
+	if db == nil {
+		return nil
+	}
+	if lo < 0 || hi < 0 {
+		return fmt.Errorf("rawdb: negative balance trace delete range [%d,%d]", lo, hi)
+	}
+	if lo > hi {
+		return nil
+	}
+	return db.DeleteRange(balanceTraceKey(lo), append(balanceTraceKey(hi), 0))
+}
+
+// DecodeBlockBalanceTraceStrict decodes and validates raw hot balance trace
+// bytes for blockNum using the same validation contract as ReadBlockBalanceTraceStrict.
+func DecodeBlockBalanceTraceStrict(blockNum int64, raw []byte) (*contractpb.BlockBalanceTrace, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var trace contractpb.BlockBalanceTrace
+	if err := proto.Unmarshal(raw, &trace); err != nil {
+		return nil, err
+	}
+	if err := validateBlockBalanceTraceForKey(blockNum, &trace, "read block balance trace"); err != nil {
+		return nil, err
+	}
+	return &trace, nil
+}
+
 // IterateBlockBalanceTraceRows walks hot BlockBalanceTrace rows in ascending
 // block order over the inclusive block range. It deliberately does not consult
 // cold snapshot sidecars; snapshot builders and repair tools use it to freeze

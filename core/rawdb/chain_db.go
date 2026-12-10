@@ -780,6 +780,17 @@ func (r freezerReader) Ancient(kind string, number uint64) ([]byte, error) {
 	return data, nil
 }
 
+// AncientNoCopy returns a borrowed immutable view into a cached V2 frame when
+// available (falling back to V1 Retrieve otherwise), translating freezer
+// boundary sentinels into ErrNotInAncient. Callers must not mutate the slice.
+func (r freezerReader) AncientNoCopy(kind string, number uint64) ([]byte, error) {
+	data, err := r.f.AncientNoCopy(kind, number)
+	if err != nil {
+		return nil, translateFreezerErr(err)
+	}
+	return data, nil
+}
+
 func (r freezerReader) AncientRange(kind string, start, count, maxBytes uint64) ([][]byte, error) {
 	out, err := r.f.AncientRange(kind, start, count, maxBytes)
 	if err != nil {

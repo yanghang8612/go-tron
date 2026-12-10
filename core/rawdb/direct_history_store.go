@@ -18,12 +18,15 @@ import (
 // Both databases must be accessed for mutations through this wrapper. Existing
 // single-database data must be moved offline before the partition is enabled.
 //
-// The mutex serializes mutations with acquisition of both engine snapshots.
-// A mixed batch writes and syncs history before writing hot. This is a durability
-// ordering across independent databases, not a transaction spanning them.
+// The RWMutex serializes mixed hot+history batches, SyncKeyValue, and Close
+// exclusively against dual-engine snapshots. Single-engine writes and
+// snapshots share RLock so hot-only background cleanup (e.g. rolling block
+// expiry) never stalls foreground StorageReadScope snapshot acquisition while
+// preserving mixed-batch atomicity and history-before-hot causal visibility
+// (snapshots pin hot before history, matching history-before-hot write order).
 type DirectHistoryStore struct {
 	hot, history ethdb.KeyValueStore
-	mu           sync.Mutex
+	mu           sync.RWMutex
 }
 
 var _ ethdb.KeyValueStore = (*DirectHistoryStore)(nil)
@@ -82,13 +85,13 @@ func (d *DirectHistoryStore) GetReturnsOwnedBytes() bool {
 	return directHistoryOwned(d.hot) && directHistoryOwned(d.history)
 }
 func (d *DirectHistoryStore) Put(key, value []byte) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	return d.store(key).Put(key, value)
 }
 func (d *DirectHistoryStore) Delete(key []byte) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	return d.store(key).Delete(key)
 }
 func (d *DirectHistoryStore) DeleteRange(start, end []byte) error {
@@ -333,22 +336,29 @@ func (b *directHistoryBatch) DeleteRange(start, end []byte) error {
 }
 func (b *directHistoryBatch) ValueSize() int { return b.hot.ValueSize() + b.history.ValueSize() }
 func (b *directHistoryBatch) Write() error {
-	b.db.mu.Lock()
-	defer b.db.mu.Unlock()
+	if b.historyDirty && b.hotDirty {
+		b.db.mu.Lock()
+		defer b.db.mu.Unlock()
+		if err := b.history.Write(); err != nil {
+			return fmt.Errorf("write direct history: %w", err)
+		}
+		if err := b.db.history.SyncKeyValue(); err != nil {
+			return fmt.Errorf("sync direct history before hot write: %w", err)
+		}
+		return b.hot.Write()
+	}
+	if !b.historyDirty && !b.hotDirty {
+		return nil
+	}
+	b.db.mu.RLock()
+	defer b.db.mu.RUnlock()
 	if b.historyDirty {
 		if err := b.history.Write(); err != nil {
 			return fmt.Errorf("write direct history: %w", err)
 		}
-		if b.hotDirty {
-			if err := b.db.history.SyncKeyValue(); err != nil {
-				return fmt.Errorf("sync direct history before hot write: %w", err)
-			}
-		}
+		return nil
 	}
-	if b.hotDirty {
-		return b.hot.Write()
-	}
-	return nil
+	return b.hot.Write()
 }
 func (b *directHistoryBatch) Reset() {
 	b.hot.Reset()
@@ -367,8 +377,8 @@ func (b *directHistoryBatch) Replay(w ethdb.KeyValueWriter) error {
 // Engine iterators each pin their own sequence at creation. Hold the shared
 // mutation lock until both have been created, then merge their visible keys.
 func (d *DirectHistoryStore) NewIterator(prefix, start []byte) ethdb.Iterator {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	return newDirectHistoryIterator(d.hot, d.history, prefix, start)
 }
 func (d *DirectHistoryStore) SeekPrefix(prefix, start []byte) ([]byte, []byte, bool, error) {
@@ -379,8 +389,8 @@ func (d *DirectHistoryStore) SeekPrefixBefore(prefix, upper []byte) ([]byte, []b
 	// State namespaces belong exclusively to hot storage. An ambiguous prefix
 	// must retain the merged iterator's semantics rather than bypass history.
 	if history, exclusive := directHistoryPrefixPartition(prefix); exclusive {
-		d.mu.Lock()
-		defer d.mu.Unlock()
+		d.mu.RLock()
+		defer d.mu.RUnlock()
 		if history {
 			return pointread.SeekBefore(d.history, prefix, upper)
 		}
@@ -485,8 +495,8 @@ func (d *DirectHistoryStore) SupportsKeyValueSnapshots() bool {
 	return pointread.SupportsKeyValueSnapshots(d.hot) && pointread.SupportsKeyValueSnapshots(d.history)
 }
 func (d *DirectHistoryStore) NewKeyValueSnapshot() (pointread.KeyValueSnapshot, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	hotFactory, ho := d.hot.(pointread.KeyValueSnapshotter)
 	historyFactory, io := d.history.(pointread.KeyValueSnapshotter)
 	if !ho || !io {
@@ -508,8 +518,8 @@ func (d *DirectHistoryStore) NewKeyValueSnapshot() (pointread.KeyValueSnapshot, 
 // Keep the general snapshot factory above dual-engine and scope this view so
 // accidental hot reads fail rather than silently observing missing data.
 func (d *DirectHistoryStore) NewStateHistoryReadSnapshot() (pointread.KeyValueSnapshot, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	factory, ok := d.history.(pointread.KeyValueSnapshotter)
 	if !ok {
 		return nil, pointread.ErrKeyValueSnapshotUnsupported
@@ -612,8 +622,8 @@ func (s *directHistorySnapshot) ConcurrentOwnedHistoryReads() bool {
 type directHistoryPointView struct{ hot, history pointread.View }
 
 func (d *DirectHistoryStore) NewPointReadView() (pointread.View, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	hf, ho := d.hot.(pointread.Viewer)
 	inf, io := d.history.(pointread.Viewer)
 	if !ho || !io {
@@ -643,8 +653,8 @@ func (d *DirectHistoryStore) NewPointReadSnapshot() (pointread.Snapshot, error) 
 	return d.NewPointReadSnapshotWithCapacity(0)
 }
 func (d *DirectHistoryStore) NewPointReadSnapshotWithCapacity(capacity int) (pointread.Snapshot, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	open := func(source any) (pointread.Snapshot, error) {
 		if factory, ok := source.(pointread.CapacitySnapshotter); ok {
 			return factory.NewPointReadSnapshotWithCapacity(capacity)

@@ -180,18 +180,113 @@ func TestStorageReadScopeStructuredDurableOwnership(t *testing.T) {
 			if err != nil || string(got) != "durable" {
 				t.Fatalf("durable %q/%v", got, err)
 			}
-			// Reuse the scratch path for a different key and release its value.
+			// Reuse the scratch path for an absent key; misses do not invoke
+			// consume() and leave the previously returned borrowed slice intact.
+			// Callers must still consume borrowed results before the next
+			// present durable read (Get() clones for owned retention).
 			logical[0]++
 			if _, err := s.GetNoCopyCachedStateKVLatest(prefix, owner, 23, 2, logical); err != ErrNotFound {
 				t.Fatalf("absent %v", err)
 			}
 			logical[0]--
 			if string(got) != "durable" {
-				t.Fatalf("borrowed result changed: %q", got)
+				t.Fatalf("borrowed result changed after absent lookup: %q", got)
 			}
 			if got, err := s.GetNoCopyCachedStateKVLatest(prefix, owner, 23, 2, logical); err != nil || string(got) != "durable" {
 				t.Fatalf("reused key %q/%v", got, err)
 			}
 		})
+	}
+}
+
+func TestStorageReadScopeValueScratchAndOwnedGet(t *testing.T) {
+	disk, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	prefix, owner := []byte("scope-"), common.AccountID{19: 9}
+	sizes := []int{0, 35, 256, storageReadScopeMaxRetainedValCap + 128}
+	keys := make([][]byte, len(sizes))
+	vals := make([][]byte, len(sizes))
+	for i, sz := range sizes {
+		logical := make([]byte, 32)
+		logical[31] = byte(i + 1)
+		keys[i] = logical
+		v := bytes.Repeat([]byte{byte(0x20 + i)}, sz)
+		vals[i] = v
+		physical := appendStateKVLatestKey(nil, prefix, owner, 1, 2, logical)
+		if err := disk.Put(physical, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b := New(disk)
+	b.SetBaseReadCacheSize(1 << 20)
+	b.BeginBlock(bufHash(1), 1)
+	s, err := b.TryStorageReadScope(1)
+	if err != nil || s == nil {
+		t.Fatalf("scope %v/%v", s, err)
+	}
+	defer s.Close()
+
+	// Verify Get() always returns an independent owned copy across reads of all size tiers.
+	owned := make([][]byte, len(sizes))
+	for i := range sizes {
+		physical := appendStateKVLatestKey(nil, prefix, owner, 1, 2, keys[i])
+		v, err := s.Get(physical)
+		if err != nil || !bytes.Equal(v, vals[i]) {
+			t.Fatalf("Get[%d] = len %d err %v, want len %d", i, len(v), err, len(vals[i]))
+		}
+		owned[i] = v
+	}
+	// Verify GetNoCopyCachedStateKVLatest returns exact bytes for every size tier
+	// without corrupting earlier owned copies.
+	for i := range sizes {
+		got, err := s.GetNoCopyCachedStateKVLatest(prefix, owner, 1, 2, keys[i])
+		if err != nil || !bytes.Equal(got, vals[i]) {
+			t.Fatalf("GetNoCopy[%d] = len %d err %v, want len %d", i, len(got), err, len(vals[i]))
+		}
+	}
+	for i := range sizes {
+		if !bytes.Equal(owned[i], vals[i]) {
+			t.Fatalf("owned[%d] mutated after subsequent scope reads", i)
+		}
+	}
+}
+
+func BenchmarkStorageReadScopeDurableRead35B(b *testing.B) {
+	disk, err := rawdb.NewPebbleDB(b.TempDir(), 16, 16)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer disk.Close()
+	prefix, owner := []byte("sk-"), common.AccountID{19: 7}
+	val := bytes.Repeat([]byte{0xab}, 35)
+	const nKeys = 256
+	logicalKeys := make([][]byte, nKeys)
+	for i := 0; i < nKeys; i++ {
+		logical := make([]byte, 32)
+		logical[30] = byte(i >> 8)
+		logical[31] = byte(i)
+		logicalKeys[i] = logical
+		if err := disk.Put(appendStateKVLatestKey(nil, prefix, owner, 0, 2, logical), val); err != nil {
+			b.Fatal(err)
+		}
+	}
+	buf := New(disk)
+	// Cache disabled so every iteration measures the uncached durable read path.
+	buf.BeginBlock(bufHash(1), 1)
+	s, err := buf.TryStorageReadScope(1)
+	if err != nil || s == nil {
+		b.Fatalf("scope %v/%v", s, err)
+	}
+	defer s.Close()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		got, err := s.GetNoCopyCachedStateKVLatest(prefix, owner, 0, 2, logicalKeys[i%nKeys])
+		if err != nil || len(got) != len(val) {
+			b.Fatalf("read failed: len=%d err=%v", len(got), err)
+		}
 	}
 }

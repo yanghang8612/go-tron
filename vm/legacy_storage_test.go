@@ -2,6 +2,7 @@ package vm
 
 import (
 	"errors"
+	"reflect"
 	"testing"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -508,4 +509,132 @@ func TestLegacyTVMStorageCommitterErrorAndDeletedAccountParity(t *testing.T) {
 	if gotVal, _, _, _, gotEx, err := tvm.StateDB.ReadLegacyTVMStorageRow(addr, slot, phys); err != nil || !gotEx || gotVal != orig {
 		t.Fatalf("post-recreate ReadLegacyTVMStorageRow = (%x, %v, %v), want %x", gotVal, gotEx, err, orig)
 	}
+}
+
+func TestLegacyStorageCacheRetainHeavyAndSmallReset(t *testing.T) {
+	c := newLegacyStorageCache()
+	// Populate 64 slots (> old 28 cap, <= new 224 cap) and verify table is retained.
+	for i := 0; i < 64; i++ {
+		var slot tcommon.Hash
+		slot[31] = byte(i)
+		c.putNewClean(slot, legacyStorageRow{key: slot, value: slot})
+	}
+	if len(c.rows) != 64 {
+		t.Fatalf("len(rows) = %d, want 64", len(c.rows))
+	}
+	c.reset()
+	if len(c.rows) != 0 {
+		t.Fatalf("len(rows) after heavy reset = %d, want 0", len(c.rows))
+	}
+
+	// Small 4-slot tx (e.g. USDT transfer) on retained map uses O(k) delete reset.
+	for i := 0; i < 4; i++ {
+		var slot tcommon.Hash
+		slot[31] = byte(100 + i)
+		c.putNewClean(slot, legacyStorageRow{key: slot, value: slot})
+	}
+	c.reset()
+	if len(c.rows) != 0 || len(c.orderOps) != 0 {
+		t.Fatalf("len after small reset = rows:%d ops:%d, want 0/0", len(c.rows), len(c.orderOps))
+	}
+
+	// Verify steady-state 64-slot clean populate + reset allocates 0 bytes.
+	var slots [64]tcommon.Hash
+	for i := range slots {
+		slots[i][31] = byte(i)
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		for i := range slots {
+			c.putNewClean(slots[i], legacyStorageRow{key: slots[i], value: slots[i]})
+		}
+		c.reset()
+	})
+	if allocs != 0 {
+		t.Fatalf("steady-state 64-slot putNewClean+reset allocs = %.1f, want 0", allocs)
+	}
+
+	// Oversized spike (> legacyStorageMaxRetainMapRows) must drop and replace the oversized table.
+	preSpikePtr := reflect.ValueOf(c.rows).Pointer()
+	for i := 0; i <= legacyStorageMaxRetainMapRows+4; i++ {
+		var slot tcommon.Hash
+		slot[30] = byte(i >> 8)
+		slot[31] = byte(i)
+		c.putNewClean(slot, legacyStorageRow{key: slot, value: slot})
+	}
+	c.reset()
+	if len(c.rows) != 0 || c.rowsHighWater != 0 {
+		t.Fatalf("post-spike reset rows=%d highWater=%d, want 0/0", len(c.rows), c.rowsHighWater)
+	}
+	if reflect.ValueOf(c.rows).Pointer() == preSpikePtr {
+		t.Fatal("expected post-spike reset to replace oversized map instance")
+	}
+
+	// High-water rollback to len==0 (e.g. reverted nested child) must still
+	// clear tombstones without silently doubling on subsequent inserts.
+	for i := 0; i < 96; i++ {
+		var slot tcommon.Hash
+		slot[31] = byte(i)
+		c.putNewClean(slot, legacyStorageRow{key: slot, value: slot})
+	}
+	for i := 0; i < 96; i++ {
+		var slot tcommon.Hash
+		slot[31] = byte(i)
+		delete(c.rows, slot)
+	}
+	c.orderOps = c.orderOps[:0]
+	c.reset()
+	if len(c.rows) != 0 || c.rowsHighWater != 0 {
+		t.Fatalf("post-rollback reset rows=%d highWater=%d", len(c.rows), c.rowsHighWater)
+	}
+
+	// c.owners retains its tighter legacyStorageMaxRetainOwnerRows cap (28).
+	for i := 0; i <= legacyStorageMaxRetainOwnerRows+2; i++ {
+		var row, slot tcommon.Hash
+		row[31] = byte(i)
+		slot[31] = byte(i)
+		c.claim(row, slot)
+	}
+	c.reset()
+	if c.owners != nil {
+		t.Fatalf("expected c.owners to drop above cap %d", legacyStorageMaxRetainOwnerRows)
+	}
+}
+
+func BenchmarkLegacyStorageCacheReset(b *testing.B) {
+	b.Run("heavy64", func(b *testing.B) {
+		c := newLegacyStorageCache()
+		var slots [64]tcommon.Hash
+		for i := range slots {
+			slots[i][31] = byte(i)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			for j := range slots {
+				c.putNewClean(slots[j], legacyStorageRow{key: slots[j], value: slots[j]})
+			}
+			c.reset()
+		}
+	})
+	b.Run("small4_on_retained64", func(b *testing.B) {
+		c := newLegacyStorageCache()
+		for i := 0; i < 64; i++ {
+			var s tcommon.Hash
+			s[31] = byte(i)
+			c.putNewClean(s, legacyStorageRow{key: s, value: s})
+		}
+		c.reset()
+		var slots [4]tcommon.Hash
+		for i := range slots {
+			slots[i][31] = byte(200 + i)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			for j := range slots {
+				c.putNewClean(slots[j], legacyStorageRow{key: slots[j], value: slots[j]})
+			}
+			c.reset()
+		}
+	})
 }

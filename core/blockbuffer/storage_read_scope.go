@@ -18,18 +18,26 @@ var (
 
 var errStorageReadScope = errors.New("blockbuffer: storage read scope no longer owns its active layer")
 
+const (
+	storageReadScopeInlineValSize      = 64
+	storageReadScopeMaxRetainedValCap  = 4096
+)
+
 // StorageReadScope is one canonical block's fixed durable cut and captured
 // layer topology. The active layer remains mutable during that block. Its
 // caller owns the canonical writer lock, does not replace/discard the active
 // layer, and closes before publishing that layer or starting the next block.
 // It is execution-confined, including its cursor and callback scratch state.
 type StorageReadScope struct {
-	buffer   *Buffer
-	snapshot *ReadSnapshot
-	cursor   pointread.Cursor
-	active   *layer
-	callback func([]byte) error
-	result   []byte
+	buffer     *Buffer
+	snapshot   *ReadSnapshot
+	cursor     pointread.Cursor
+	active     *layer
+	callback   func([]byte) error
+	result     []byte
+	keyScratch [splitReadKeyStackSize]byte
+	valScratch [storageReadScopeInlineValSize]byte
+	valBuf     []byte
 }
 
 // TryStorageReadScope never queues behind a base flush. Absence of the optional
@@ -103,8 +111,37 @@ func storageSnapshotUnsupportedOnly(err error) bool {
 }
 
 func (s *StorageReadScope) consume(value []byte) error {
-	// ReleaseValue can itself fail after the callback. Own the bytes here and
-	// publish to the shared cache only after View has completely succeeded.
+	// ReleaseValue can itself fail after the callback. Copy out of the
+	// Pebble-owned slice into execution-confined scratch storage so durable
+	// point reads avoid a per-hit heap allocation while still publishing to
+	// the shared cache only after View has completely succeeded.
+	if value == nil {
+		s.result = nil
+		return nil
+	}
+	if len(value) <= len(s.valScratch) {
+		s.result = s.valScratch[:len(value):len(value)]
+		copy(s.result, value)
+		return nil
+	}
+	if len(value) <= storageReadScopeMaxRetainedValCap {
+		if cap(s.valBuf) < len(value) {
+			nextCap := cap(s.valBuf) * 2
+			if nextCap < 128 {
+				nextCap = 128
+			}
+			for nextCap < len(value) {
+				nextCap *= 2
+			}
+			if nextCap > storageReadScopeMaxRetainedValCap {
+				nextCap = storageReadScopeMaxRetainedValCap
+			}
+			s.valBuf = make([]byte, len(value), nextCap)
+		}
+		s.result = s.valBuf[:len(value):len(value)]
+		copy(s.result, value)
+		return nil
+	}
 	s.result = bytes.Clone(value)
 	return nil
 }
@@ -141,16 +178,14 @@ func (s *StorageReadScope) get(key []byte) ([]byte, error) {
 }
 
 // Keep the caller's stack key out of the cursor/cache interface calls. Overlay
-// and resident-cache hits never borrow a scratch key; only a durable miss pays
-// for the copy. Neither the cursor nor cache may retain the pooled key after
-// readDurable returns (cache admission owns its copy).
+// and resident-cache hits never touch keyScratch; only a durable miss copies
+// into the scope-owned scratch array. Neither the cursor nor cache may retain
+// the key after readDurable returns (cache admission owns its copy).
 func (s *StorageReadScope) readDurablePooledKey(key []byte, cache *baseReadCache, epoch baseReadCacheEpoch, cacheable bool) ([]byte, error) {
 	if len(key) > splitReadKeyStackSize {
 		return s.readDurable(bytes.Clone(key), cache, epoch, cacheable)
 	}
-	scratch := borrowSplitReadKey()
-	defer returnSplitReadKey(scratch)
-	pooledKey := scratch[:len(key)]
+	pooledKey := s.keyScratch[:len(key)]
 	copy(pooledKey, key)
 	return s.readDurable(pooledKey, cache, epoch, cacheable)
 }
@@ -162,6 +197,9 @@ func (s *StorageReadScope) readDurable(key []byte, cache *baseReadCache, epoch b
 	found, err := s.cursor.View(key, s.callback)
 	value := s.result
 	s.result = nil
+	if err != nil {
+		value = nil
+	}
 	if err == nil && found && cacheable {
 		if stored, ok := cache.setSnapshotEntry(key, value, false, epoch, s.snapshot.cacheVersion); ok {
 			value = stored
@@ -193,6 +231,11 @@ func (s *StorageReadScope) Has(key []byte) (bool, error) {
 // IsKeyNotFound does not classify a joined storage/cleanup failure as absence.
 func (*StorageReadScope) IsKeyNotFound(err error) bool { return err == ErrNotFound }
 
+// GetNoCopyCachedStateKVLatest implements rawdb's structured flat-latest read
+// path for this execution-confined scope. The returned slice may alias
+// scope-owned scratch storage (for uncached durable hits) or cache/overlay
+// storage and MUST be consumed before the next GetNoCopyCachedStateKVLatest,
+// Get, or Has call on this scope.
 func (s *StorageReadScope) GetNoCopyCachedStateKVLatest(prefix []byte, accountID common.AccountID, generation uint64, domain uint16, logicalKey []byte) ([]byte, error) {
 	size := len(prefix) + common.AccountIDLength + 10 + len(logicalKey)
 	if size > splitReadKeyStackSize {
@@ -210,5 +253,6 @@ func (s *StorageReadScope) Close() error {
 	cursor, snapshot := s.cursor, s.snapshot
 	s.cursor, s.snapshot, s.buffer, s.active = nil, nil, nil, nil
 	s.result = nil
+	s.valBuf = nil
 	return errors.Join(cursor.Close(), snapshot.Close())
 }

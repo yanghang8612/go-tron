@@ -515,3 +515,58 @@ func TestDirectHistorySplitBatchSizeHints(t *testing.T) {
 		})
 	}
 }
+
+func TestDirectHistorySingleEngineBatchConcurrentWithSnapshot(t *testing.T) {
+	var events []string
+	hotInner := directTestPebble(t, filepath.Join(t.TempDir(), "hot"))
+	historyInner := directTestPebble(t, filepath.Join(t.TempDir(), "history"))
+	hot := &directRecordingDB{
+		KeyValueStore: hotInner,
+		name:          "hot",
+		events:        &events,
+		writeEntered:  make(chan struct{}),
+		writeRelease:  make(chan struct{}),
+	}
+	db := NewDirectHistoryStore(hot, historyInner)
+	defer db.Close()
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(hot.writeRelease) }) }
+	defer release()
+
+	directTestPut(t, db, headBlockKey, []byte("old"))
+	directTestPut(t, db, stateChangeSetPrefix, []byte("old"))
+
+	// Hot-only batch holds RLock (not exclusive Lock), so foreground
+	// NewKeyValueSnapshot() must NOT stall behind hot-only expiry deletes.
+	batch := db.NewBatch()
+	defer batch.Close()
+	directTestPut(t, batch, headBlockKey, []byte("new-hot-only"))
+	written := make(chan error, 1)
+	go func() {
+		written <- batch.Write()
+	}()
+	<-hot.writeEntered
+
+	type snapshotResult struct {
+		snap pointread.KeyValueSnapshot
+		err  error
+	}
+	taken := make(chan snapshotResult, 1)
+	go func() {
+		s, e := db.NewKeyValueSnapshot()
+		taken <- snapshotResult{s, e}
+	}()
+	select {
+	case res := <-taken:
+		if res.err != nil {
+			t.Fatalf("snapshot error during hot-only write: %v", res.err)
+		}
+		res.snap.Close()
+	case <-time.After(2 * time.Second):
+		t.Fatal("NewKeyValueSnapshot stalled behind hot-only batch")
+	}
+	release()
+	if err := <-written; err != nil {
+		t.Fatalf("hot-only batch write: %v", err)
+	}
+}

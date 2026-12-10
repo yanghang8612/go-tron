@@ -118,6 +118,24 @@ func HasBlockSignDataStrict(db ethdb.KeyValueReader, blockNum int64) (bool, erro
 	return readKeyPresence(db, pbftBlockSignKey(blockNum), fmt.Sprintf("pbft block sign data %d", blockNum))
 }
 
+// HasAnyBlockSignData reports whether any per-block PBFT sign-data (`psd-BLOCK*`)
+// row exists in db using a single prefix seek. PBFT block sign keys use decimal
+// block numbers rather than fixed-width big-endian bytes, so range deletes are
+// unsafe, but a single seek lets block expiry skip 65k futile point deletes when
+// no PBFT sign rows exist.
+func HasAnyBlockSignData(db ethdb.Iteratee) (bool, error) {
+	if db == nil {
+		return false, nil
+	}
+	prefix := make([]byte, len(pbftSignDataPrefix)+len("BLOCK"))
+	copy(prefix, pbftSignDataPrefix)
+	copy(prefix[len(pbftSignDataPrefix):], "BLOCK")
+	it := db.NewIterator(prefix, nil)
+	defer it.Release()
+	has := it.Next()
+	return has, it.Error()
+}
+
 // DeleteBlockSignData removes the per-block entry.
 func DeleteBlockSignData(db ethdb.KeyValueWriter, blockNum int64) error {
 	return db.Delete(pbftBlockSignKey(blockNum))

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -1129,5 +1130,74 @@ func TestReadBlockHashByNumberStrictHeaderOnlyAndPresence(t *testing.T) {
 	got, ok, err = ReadBlockHashByNumberStrict(cdb, 19)
 	if err != nil || !ok || got != block.Hash() {
 		t.Fatalf("reordered BlockIDFromRaw = %x/%v/%v, want %x/true/nil", got, ok, err, block.Hash())
+	}
+}
+
+type raceToggleAncient struct {
+	AncientReader
+	mu        sync.Mutex
+	published bool
+	blockNum  uint64
+	body      []byte
+}
+
+func (a *raceToggleAncient) Ancient(kind string, number uint64) ([]byte, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if kind == ancientBlocks && number == a.blockNum && a.published {
+		return append([]byte(nil), a.body...), nil
+	}
+	return nil, ErrNotInAncient
+}
+
+func (a *raceToggleAncient) AncientCount(kind string) (uint64, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.published {
+		return a.blockNum + 1, nil
+	}
+	return 0, nil
+}
+
+func (a *raceToggleAncient) HasAncient(kind string, number uint64) (bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return kind == ancientBlocks && number == a.blockNum && a.published, nil
+}
+
+type raceHotMissDB struct {
+	ethdb.KeyValueStore
+	onMiss func()
+}
+
+func (r *raceHotMissDB) GetWithPresence(key []byte) ([]byte, bool, error) {
+	if r.onMiss != nil {
+		r.onMiss()
+	}
+	return nil, false, nil
+}
+
+func TestReadBlockRawStrictRetriesAncientAfterConcurrentHotDelete(t *testing.T) {
+	t.Parallel()
+	blk := types.NewBlockFromPB(newBlockProto(42, 4242))
+	raw, err := blk.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	anc := &raceToggleAncient{blockNum: 42, body: raw}
+	hot := &raceHotMissDB{
+		KeyValueStore: NewMemoryDatabase(),
+		onMiss: func() {
+			// Simulate freezer publishing ancient segment + deleting hot row
+			// right between ReadBlockRawStrict's initial ancient miss and hot read.
+			anc.mu.Lock()
+			anc.published = true
+			anc.mu.Unlock()
+		},
+	}
+	cdb := NewChainDB(hot, anc)
+	got, ok, err := ReadBlockRawStrict(cdb, 42)
+	if err != nil || !ok || !bytes.Equal(got, raw) {
+		t.Fatalf("ReadBlockRawStrict during concurrent freeze = len %d ok=%v err=%v, want len %d ok=true", len(got), ok, err, len(raw))
 	}
 }

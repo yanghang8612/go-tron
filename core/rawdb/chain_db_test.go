@@ -367,6 +367,27 @@ func TestChainDBFreezerReader(t *testing.T) {
 	if !ok {
 		t.Fatalf("HasAncient(headers,0)=false")
 	}
+	// AncientNoCopy forwards to the underlying freezer and translates out-of-bounds
+	// and unknown-table sentinels to ErrNotInAncient.
+	nc, ok := NewFreezerReader(f).(interface {
+		AncientNoCopy(kind string, number uint64) ([]byte, error)
+	})
+	if !ok {
+		t.Fatal("NewFreezerReader must implement AncientNoCopy")
+	}
+	gotNoCopy, err := nc.AncientNoCopy("headers", 0)
+	if err != nil {
+		t.Fatalf("AncientNoCopy: %v", err)
+	}
+	if !bytes.Equal(gotNoCopy, []byte("first")) {
+		t.Fatalf("AncientNoCopy: %x", gotNoCopy)
+	}
+	if _, err := nc.AncientNoCopy("headers", 1); !errors.Is(err, ErrNotInAncient) {
+		t.Fatalf("AncientNoCopy post-head: want ErrNotInAncient, got %v", err)
+	}
+	if _, err := nc.AncientNoCopy("missing", 0); !errors.Is(err, ErrNotInAncient) {
+		t.Fatalf("AncientNoCopy unknown table: want ErrNotInAncient, got %v", err)
+	}
 }
 
 func TestChainDBEventLogCoverageUsesFilteredReaderWhenAvailable(t *testing.T) {

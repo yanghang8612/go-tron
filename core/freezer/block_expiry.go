@@ -1,14 +1,22 @@
 package freezer
 
 import (
+	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"runtime"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	coretypes "github.com/tronprotocol/go-tron/core/types"
 )
+
+// expiryDeleteBatchBytes bounds each Pebble delete batch during rolling block
+// expiry so background cleanup avoids multi-ten-MiB L0 write bursts while
+// syncing.
+const expiryDeleteBatchBytes = 2 << 20
 
 // BlockExpiryStore is the optional ancient-store surface used by Erigon-aligned
 // full and minimal modes to permanently discard historical blocks, receipts,
@@ -122,11 +130,69 @@ func syncKVStore(db ethdb.KeyValueStore) error {
 	return nil
 }
 
+// newHotExpiryBatch allocates a batch sized on the hot engine only when db
+// supports split hot/history sizing, avoiding unnecessary history-engine batch
+// reservations for hot-only expiry deletes. Callers should defer batch.Close().
+func newHotExpiryBatch(db ethdb.KeyValueStore, size int) ethdb.Batch {
+	if splitter, ok := db.(interface {
+		NewSplitBatchWithSize(hotSize, historySize int) ethdb.Batch
+	}); ok {
+		return splitter.NewSplitBatchWithSize(size, 0)
+	}
+	return db.NewBatchWithSize(size)
+}
+
+// extractExpiryBlockIdentity extracts the canonical block hash and (when
+// wantTxHashes is true) every transaction hash from rawBody using the canonical
+// wire scanner without full protobuf unmarshaling, falling back to
+// UnmarshalBlock only for non-canonical wire encodings. Context cancellation is
+// always propagated and mismatched block numbers are rejected fail-closed.
+func extractExpiryBlockIdentity(ctx context.Context, num uint64, rawBody []byte, wantTxHashes bool, txScratch []tcommon.Hash) (tcommon.Hash, []tcommon.Hash, error) {
+	if !wantTxHashes {
+		gotNum, hash, err := coretypes.ExtractBlockWireHeader(ctx, rawBody)
+		if err == nil && gotNum == num {
+			return hash, txScratch[:0], nil
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return tcommon.Hash{}, txScratch[:0], err
+		}
+		blk, unmarshalErr := coretypes.UnmarshalBlock(rawBody)
+		if unmarshalErr != nil {
+			return tcommon.Hash{}, txScratch[:0], unmarshalErr
+		}
+		if blk.Number() != num {
+			return tcommon.Hash{}, txScratch[:0], fmt.Errorf("freezer: block row %d contains block number %d", num, blk.Number())
+		}
+		return blk.Hash(), txScratch[:0], nil
+	}
+	gotNum, hash, txHashes, err := coretypes.ExtractBlockWireIdentity(ctx, rawBody, txScratch[:0])
+	if err == nil && gotNum == num {
+		return hash, txHashes, nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return tcommon.Hash{}, txScratch[:0], err
+	}
+	blk, unmarshalErr := coretypes.UnmarshalBlock(rawBody)
+	if unmarshalErr != nil {
+		return tcommon.Hash{}, txScratch[:0], unmarshalErr
+	}
+	if blk.Number() != num {
+		return tcommon.Hash{}, txScratch[:0], fmt.Errorf("freezer: block row %d contains block number %d", num, blk.Number())
+	}
+	txs := blk.Transactions()
+	txScratch = txScratch[:0]
+	for _, tx := range txs {
+		txScratch = append(txScratch, tx.Hash())
+	}
+	return blk.Hash(), txScratch, nil
+}
+
 // deleteBlockScopedDerivedHotRows removes hot block-keyed derived rows
 // (at-* account traces, btrace-* balance traces, psd-* PBFT sign data, tbi-*
 // shielded tree block index, mti-* shielded merkle roots by block) for [lo, hi],
-// always skipping genesis block #0. AccountTrace rows are removed before
-// btrace-* so owner addresses can be discovered from the balance trace.
+// always skipping genesis block #0. Each family is probed once before writing
+// deletes so nodes without optional traces/PBFT/shielded data do zero point
+// deletes instead of 65k+ reads and 260k+ tombstones per segment.
 func deleteBlockScopedDerivedHotRows(db ethdb.KeyValueStore, lo, hi uint64) error {
 	if db == nil {
 		return nil
@@ -137,22 +203,36 @@ func deleteBlockScopedDerivedHotRows(db ethdb.KeyValueStore, lo, hi uint64) erro
 	if lo > hi {
 		return nil
 	}
-	batch := db.NewBatch()
-	defer batch.Reset()
-	flush := func() error {
-		if batch.ValueSize() == 0 {
+
+	// 1. Account traces (at-*) + balance traces (btrace-*): iterate only
+	// existing btrace-* rows in [lo, hi] instead of issuing 65k point reads.
+	var atBatch ethdb.Batch
+	defer func() {
+		if atBatch != nil {
+			atBatch.Close()
+		}
+	}()
+	flushAT := func() error {
+		if atBatch == nil || atBatch.ValueSize() == 0 {
 			return nil
 		}
-		if err := batch.Write(); err != nil {
+		if err := atBatch.Write(); err != nil {
 			return err
 		}
-		batch.Reset()
+		atBatch.Reset()
 		return nil
 	}
-	for num := lo; num <= hi; num++ {
-		if btrace, foundTrace, err := rawdb.ReadBlockBalanceTraceStrict(db, int64(num)); err != nil {
-			return fmt.Errorf("freezer: read expiring balance trace %d: %w", num, err)
-		} else if foundTrace && btrace != nil {
+	hadBalanceTraces := false
+	if err := rawdb.IterateBlockBalanceTraceRows(db, int64(lo), int64(hi), func(blockNum int64, raw []byte) (bool, error) {
+		hadBalanceTraces = true
+		btrace, err := rawdb.DecodeBlockBalanceTraceStrict(blockNum, raw)
+		if err != nil {
+			return false, fmt.Errorf("freezer: read expiring balance trace %d: %w", blockNum, err)
+		}
+		if btrace != nil {
+			if atBatch == nil {
+				atBatch = db.NewBatch()
+			}
 			seenOwners := make(map[tcommon.Address]struct{})
 			for _, txTrace := range btrace.GetTransactionBalanceTrace() {
 				for _, op := range txTrace.GetOperation() {
@@ -165,101 +245,94 @@ func deleteBlockScopedDerivedHotRows(db ethdb.KeyValueStore, lo, hi uint64) erro
 						continue
 					}
 					seenOwners[addr] = struct{}{}
-					if err := rawdb.DeleteAccountTrace(batch, addr.Bytes(), int64(num)); err != nil {
-						return fmt.Errorf("freezer: delete expiring account trace %d owner %x: %w", num, addr, err)
+					if err := rawdb.DeleteAccountTrace(atBatch, addr.Bytes(), blockNum); err != nil {
+						return false, fmt.Errorf("freezer: delete expiring account trace %d owner %x: %w", blockNum, addr, err)
 					}
 				}
 			}
-		}
-		if err := rawdb.DeleteBlockBalanceTrace(batch, int64(num)); err != nil {
-			return err
-		}
-		if err := rawdb.DeleteBlockSignData(batch, int64(num)); err != nil {
-			return err
-		}
-		if err := rawdb.DeleteTreeBlockIndex(batch, int64(num)); err != nil {
-			return err
-		}
-		if err := rawdb.DeleteMerkleTreeRootByBlock(batch, int64(num)); err != nil {
-			return err
-		}
-		if batch.ValueSize() >= txIndexDeleteBatchBytes {
-			if err := flush(); err != nil {
-				return err
-			}
-		}
-	}
-	return flush()
-}
-
-// deleteExpiredDerivedHotArtifacts removes hot Pebble derived/index rows for
-// expired blocks in [lo, hi] (tx-*, ti-*, bh-*, bsr-*, at-*, btrace-*, psd-*,
-// tbi-*, mti-*, sb-*) while keeping b-* and tib-* intact so a crash before
-// AdvanceExpiredV2Range can safely retry from hot bodies without orphaning
-// derived keys. Always skips genesis block #0.
-func (r *Runner) deleteExpiredDerivedHotArtifacts(lo, hi uint64, blockHashes []tcommon.Hash, txHashes [][32]byte) error {
-	if r == nil || r.chain == nil || r.chain.DB() == nil {
-		return nil
-	}
-	db := r.chain.DB()
-	if lo == 0 {
-		lo = 1
-		if len(blockHashes) > 0 {
-			blockHashes = blockHashes[1:]
-		}
-	}
-	if lo > hi {
-		return nil
-	}
-
-	// 1. Delete hot tx-index (tx-*) and any legacy per-tx receipt (ti-*) rows.
-	if len(txHashes) > 0 {
-		batch := db.NewBatchWithSize(txIndexDeleteBatchBytes)
-		defer batch.Reset()
-		flush := func() error {
-			if batch.ValueSize() == 0 {
-				return nil
-			}
-			if err := batch.Write(); err != nil {
-				return err
-			}
-			batch.Reset()
-			return nil
-		}
-		for _, h := range txHashes {
-			if err := r.checkStopping(); err != nil {
-				return err
-			}
-			if err := rawdb.DeleteTransactionIndex(batch, h[:]); err != nil {
-				return err
-			}
-			if err := rawdb.DeleteTransactionInfo(batch, h[:]); err != nil {
-				return err
-			}
-			if batch.ValueSize() >= txIndexDeleteBatchBytes {
-				if err := flush(); err != nil {
-					return err
+			if atBatch.ValueSize() >= expiryDeleteBatchBytes {
+				if err := flushAT(); err != nil {
+					return false, err
 				}
 			}
 		}
-		if err := flush(); err != nil {
+		return true, nil
+	}); err != nil {
+		return err
+	}
+	if err := flushAT(); err != nil {
+		return err
+	}
+	if hadBalanceTraces {
+		if err := rawdb.DeleteBlockBalanceTraceRange(db, int64(lo), int64(hi)); err != nil {
 			return err
 		}
 	}
 
-	// 2. Delete bsr-* and bh-* rows (including non-height-prefixed synthetic
-	// test hashes) without touching b-* / tib-* yet.
-	if len(blockHashes) > 0 && uint64(len(blockHashes)-1) == hi-lo {
-		if err := rawdb.DeleteFrozenBlockStateRoots(db, blockHashes); err != nil {
+	// 2. Shielded tree-block-index (tbi-*) and merkle-tree-index (mti-*):
+	// big-endian height-ordered, probed once before issuing a range delete.
+	if err := rawdb.DeleteTreeBlockIndexRange(db, int64(lo), int64(hi)); err != nil {
+		return err
+	}
+	if err := rawdb.DeleteMerkleTreeRootByBlockRange(db, int64(lo), int64(hi)); err != nil {
+		return err
+	}
+
+	// 3. PBFT block sign data (psd-BLOCK<decimal>): decimal string keys cannot
+	// be range-deleted, so probe the prefix once and skip all 65k point deletes
+	// when no PBFT block sign rows exist.
+	hasPSD, err := rawdb.HasAnyBlockSignData(db)
+	if err != nil {
+		return err
+	}
+	if !hasPSD {
+		return nil
+	}
+	psdBatch := db.NewBatch()
+	defer psdBatch.Close()
+	for num := lo; num <= hi; num++ {
+		if err := rawdb.DeleteBlockSignData(psdBatch, int64(num)); err != nil {
 			return err
 		}
-		bhBatch := db.NewBatchWithSize(txIndexDeleteBatchBytes)
-		defer bhBatch.Reset()
+		if psdBatch.ValueSize() >= expiryDeleteBatchBytes {
+			if err := psdBatch.Write(); err != nil {
+				return err
+			}
+			psdBatch.Reset()
+		}
+	}
+	if psdBatch.ValueSize() > 0 {
+		return psdBatch.Write()
+	}
+	return nil
+}
+
+func deleteExpiringBlockHashes(db ethdb.KeyValueStore, lo, hi uint64, blockHashes []tcommon.Hash) error {
+	if lo > hi {
+		return nil
+	}
+	fullCount := uint64(len(blockHashes)) == hi-lo+1
+	allHeightPrefixed := fullCount
+	if allHeightPrefixed {
+		for i, hash := range blockHashes {
+			if binary.BigEndian.Uint64(hash[:8]) != lo+uint64(i) {
+				allHeightPrefixed = false
+				break
+			}
+		}
+	}
+	if allHeightPrefixed {
+		_, _, err := rawdb.DeleteFrozenBlockHashesInRange(db, lo, hi)
+		return err
+	}
+	if len(blockHashes) > 0 {
+		bhBatch := newHotExpiryBatch(db, expiryDeleteBatchBytes)
+		defer bhBatch.Close()
 		for _, hash := range blockHashes {
 			if err := rawdb.DeleteBlockNumber(bhBatch, hash); err != nil {
 				return err
 			}
-			if bhBatch.ValueSize() >= txIndexDeleteBatchBytes {
+			if bhBatch.ValueSize() >= expiryDeleteBatchBytes {
 				if err := bhBatch.Write(); err != nil {
 					return err
 				}
@@ -271,21 +344,120 @@ func (r *Runner) deleteExpiredDerivedHotArtifacts(lo, hi uint64, blockHashes []t
 				return err
 			}
 		}
-	} else {
-		if _, _, err := rawdb.DeleteFrozenBlockHashesInRange(db, lo, hi); err != nil {
+		if fullCount {
+			return nil
+		}
+	}
+	// Cover any height-prefixed canonical bh-* rows not represented in a
+	// partial or empty blockHashes slice.
+	_, _, err := rawdb.DeleteFrozenBlockHashesInRange(db, lo, hi)
+	return err
+}
+
+// deleteExpiredDerivedHotArtifactsFromHotBodies streams hot block bodies in
+// [lo, hi] to delete derived/index rows (tx-*, legacy ti-* when present, bh-*,
+// bsr-*, at-*, btrace-*, psd-*, tbi-*, mti-*, sb-*) while keeping b-* and
+// tib-* intact so a crash before AdvanceExpiredV2Range can safely retry.
+// Always skips genesis block #0.
+func (r *Runner) deleteExpiredDerivedHotArtifactsFromHotBodies(lo, hi uint64, blockHashes []tcommon.Hash) (int, error) {
+	if r == nil || r.chain == nil || r.chain.DB() == nil {
+		return 0, nil
+	}
+	db := r.chain.DB()
+	if lo == 0 {
+		lo = 1
+		if len(blockHashes) > 0 {
+			blockHashes = blockHashes[1:]
+		}
+	}
+	if lo > hi {
+		return 0, nil
+	}
+	hasLegacyTxInfo, err := rawdb.HasAnyTransactionInfo(db)
+	if err != nil {
+		return 0, err
+	}
+	syncActive := r.cfg.SyncActive != nil && r.cfg.SyncActive()
+
+	// 1. Stream hot tx-index (tx-*) and legacy per-tx receipt (ti-*) deletes
+	// directly from hot block bodies without buffering millions of tx hashes.
+	txBatch := newHotExpiryBatch(db, expiryDeleteBatchBytes)
+	defer txBatch.Close()
+	flushTx := func() error {
+		if txBatch.ValueSize() == 0 {
+			return nil
+		}
+		if err := txBatch.Write(); err != nil {
 			return err
 		}
+		txBatch.Reset()
+		if syncActive {
+			runtime.Gosched()
+		}
+		return nil
+	}
+	var (
+		txKeyBuf   [3 + tcommon.HashLength]byte
+		tiKeyBuf   [3 + tcommon.HashLength]byte
+		txScratch  []tcommon.Hash
+		txsDeleted int
+	)
+	for num := lo; num <= hi; num++ {
+		if err := r.checkStopping(); err != nil {
+			return txsDeleted, err
+		}
+		rawBody, ok, err := r.chain.ReadBlockRawStrict(num)
+		if err != nil {
+			return txsDeleted, fmt.Errorf("freezer: read hot block %d for direct expiry cleanup: %w", num, err)
+		}
+		if !ok || len(rawBody) == 0 {
+			return txsDeleted, errMissingBlock(num)
+		}
+		_, txHashes, err := extractExpiryBlockIdentity(r.pauseCtx, num, rawBody, true, txScratch)
+		if err != nil {
+			return txsDeleted, fmt.Errorf("freezer: decode hot block %d for direct expiry cleanup: %w", num, err)
+		}
+		txScratch = txHashes
+		for _, h := range txHashes {
+			if err := rawdb.DeleteTransactionIndexInto(txBatch, txKeyBuf[:], h[:]); err != nil {
+				return txsDeleted, err
+			}
+			if hasLegacyTxInfo {
+				if err := rawdb.DeleteTransactionInfoInto(txBatch, tiKeyBuf[:], h[:]); err != nil {
+					return txsDeleted, err
+				}
+			}
+			txsDeleted++
+			if txBatch.ValueSize() >= expiryDeleteBatchBytes {
+				if err := flushTx(); err != nil {
+					return txsDeleted, err
+				}
+			}
+		}
+	}
+	if err := flushTx(); err != nil {
+		return txsDeleted, err
+	}
+
+	// 2. Delete bsr-* and bh-* rows without touching b-* / tib-* yet.
+	if len(blockHashes) > 0 && uint64(len(blockHashes)-1) == hi-lo {
+		if err := rawdb.DeleteFrozenBlockStateRoots(db, blockHashes); err != nil {
+			return txsDeleted, err
+		}
+	}
+	if err := deleteExpiringBlockHashes(db, lo, hi, blockHashes); err != nil {
+		return txsDeleted, err
 	}
 
 	// 3. Delete block-keyed derived rows (at-*, btrace-*, psd-*, tbi-*, mti-*)
 	// and hot section blooms (sb-*).
 	if err := deleteBlockScopedDerivedHotRows(db, lo, hi); err != nil {
-		return err
+		return txsDeleted, err
 	}
 	if _, err := rawdb.DeleteHotSectionBloomsBefore(db, hi+1); err != nil {
-		return err
+		return txsDeleted, err
 	}
-	return nil
+	return txsDeleted, nil
 }
 
 // expireDirectHotSegment skips V2 Zstd compression and tx-index publication
@@ -324,7 +496,7 @@ func (r *Runner) expireDirectHotSegment(freezeFromN, capExclusive uint64) (uint6
 	}
 
 	blockHashes := make([]tcommon.Hash, 0, capExclusive-freezeFromN)
-	var txHashes [][32]byte
+	var validateTxScratch []tcommon.Hash
 	for num := freezeFromN; num < capExclusive; num++ {
 		if err := r.checkStopping(); err != nil {
 			return 0, err
@@ -336,16 +508,15 @@ func (r *Runner) expireDirectHotSegment(freezeFromN, capExclusive uint64) (uint6
 		if !ok || len(rawBody) == 0 {
 			return 0, errMissingBlock(num)
 		}
-		blk, err := coretypes.UnmarshalBlock(rawBody)
+		// Validate both header and transaction wire frames BEFORE durably
+		// advancing StageChainBlockExpiry so corrupt bodies fail closed
+		// without stranding the expiry boundary ahead of V2Tail.
+		hash, txHashes, err := extractExpiryBlockIdentity(r.pauseCtx, num, rawBody, num > 0, validateTxScratch)
 		if err != nil {
 			return 0, fmt.Errorf("freezer: decode hot block %d for direct expiry: %w", num, err)
 		}
-		blockHashes = append(blockHashes, blk.Hash())
-		if num > 0 {
-			for _, tx := range blk.Transactions() {
-				txHashes = append(txHashes, tx.Hash())
-			}
-		}
+		validateTxScratch = txHashes
+		blockHashes = append(blockHashes, hash)
 	}
 
 	frozenHi := capExclusive - 1
@@ -356,7 +527,8 @@ func (r *Runner) expireDirectHotSegment(freezeFromN, capExclusive uint64) (uint6
 	}
 	// Remove derived hot rows while b-*/tib-* are still intact so any crash
 	// before AdvanceExpiredV2Range can retry cleanly without orphaning keys.
-	if err := r.deleteExpiredDerivedHotArtifacts(freezeFromN, frozenHi, blockHashes, txHashes); err != nil {
+	txsDeleted, err := r.deleteExpiredDerivedHotArtifactsFromHotBodies(freezeFromN, frozenHi, blockHashes)
+	if err != nil {
 		return 0, fmt.Errorf("freezer: delete expired hot block artifacts [%d,%d]: %w", freezeFromN, frozenHi, err)
 	}
 	if err := store.AdvanceExpiredV2Range(freezeFromN, capExclusive); err != nil {
@@ -389,7 +561,7 @@ func (r *Runner) expireDirectHotSegment(freezeFromN, capExclusive uint64) (uint6
 	r.blockExpiryTail.Store(capExclusive)
 	log.Info("Expired historical blocks directly",
 		"from", freezeFromN, "to", capExclusive,
-		"blocks", expired, "txsDeleted", len(txHashes), "tail", capExclusive)
+		"blocks", expired, "txsDeleted", txsDeleted, "tail", capExclusive)
 	return expired, r.sampleHotBlockNamespaceSize()
 }
 
@@ -591,7 +763,10 @@ func (r *Runner) expireRetainedAncient(solid, freezeTo uint64) (uint64, error) {
 
 // cleanupHotRowsBeforeAncientExpiry removes any remaining hot tx-*, ti-*, bh-*,
 // bsr-*, bt-*, and sb-* rows covering [max(1, from), to) while those block
-// bodies are still readable from ancient storage.
+// bodies are still readable from ancient storage. Already-pruned bsr-*/bh-*
+// stages and empty legacy ti-*/btrace-*/psd-*/tbi-*/mti-* families are skipped
+// without emitting futile tombstones, and tx-* deletes stream block-by-block
+// via the wire identity scanner to avoid large heap spikes during sync.
 func (r *Runner) cleanupHotRowsBeforeAncientExpiry(from, to uint64) error {
 	db := r.chain.DB()
 	lo := from
@@ -601,6 +776,7 @@ func (r *Runner) cleanupHotRowsBeforeAncientExpiry(from, to uint64) error {
 	if lo >= to {
 		return nil
 	}
+	hi := to - 1
 	txPruned, _, err := rawdb.ReadStageProgress(db, rawdb.StageFreezerTxIndexPrune)
 	if err != nil {
 		return err
@@ -609,83 +785,133 @@ func (r *Runner) cleanupHotRowsBeforeAncientExpiry(from, to uint64) error {
 	if txPruned > needTxDeleteFrom {
 		needTxDeleteFrom = txPruned
 	}
-	var txHashes [][32]byte
-	var blockHashes []tcommon.Hash
-	for num := lo; num < to; num++ {
-		if err := r.checkStopping(); err != nil {
-			return err
+	needTx := needTxDeleteFrom < to
+
+	stageCoversHi := func(stage rawdb.StageID) (bool, error) {
+		row, ok, err := rawdb.ReadStageProgressRow(db, stage)
+		if err != nil || !ok || !row.HasBlockHash || row.BlockNum < hi {
+			return false, err
 		}
-		rawBody, err := r.freezer.Ancient(rawdbAncientBlocks, num)
+		canonicalHash, found, err := r.chain.ReadBlockHashByNumberStrict(row.BlockNum)
 		if err != nil {
-			continue
+			return false, fmt.Errorf("freezer: verify %s stage %d before expiry: %w", stage, row.BlockNum, err)
 		}
-		if num >= needTxDeleteFrom {
-			blk, err := coretypes.UnmarshalBlock(rawBody)
+		return found && canonicalHash != (tcommon.Hash{}) && canonicalHash == row.BlockHash, nil
+	}
+	srCovered, err := stageCoversHi(rawdb.StageChainFreezerStateRootPrune)
+	if err != nil {
+		return err
+	}
+	needSR := !srCovered
+
+	bhCovered, err := stageCoversHi(rawdb.StageChainFreezerBlockHashPrune)
+	if err != nil {
+		return err
+	}
+	needBH := !bhCovered
+
+	if needTx || needSR || needBH {
+		hasLegacyTxInfo := false
+		if needTx {
+			hasLegacyTxInfo, err = rawdb.HasAnyTransactionInfo(db)
+			if err != nil {
+				return err
+			}
+		}
+		syncActive := r.cfg.SyncActive != nil && r.cfg.SyncActive()
+
+		var (
+			txBatch     ethdb.Batch
+			txKeyBuf    [3 + tcommon.HashLength]byte
+			tiKeyBuf    [3 + tcommon.HashLength]byte
+			txScratch   []tcommon.Hash
+			blockHashes []tcommon.Hash
+		)
+		if needTx {
+			txBatch = newHotExpiryBatch(db, expiryDeleteBatchBytes)
+			defer txBatch.Close()
+		}
+		flushTx := func() error {
+			if txBatch == nil || txBatch.ValueSize() == 0 {
+				return nil
+			}
+			if err := txBatch.Write(); err != nil {
+				return err
+			}
+			txBatch.Reset()
+			if syncActive {
+				runtime.Gosched()
+			}
+			return nil
+		}
+		if needSR || needBH {
+			blockHashes = make([]tcommon.Hash, 0, to-lo)
+		}
+		noCopyReader, hasNoCopy := r.freezer.(interface {
+			AncientNoCopy(kind string, number uint64) ([]byte, error)
+		})
+		for num := lo; num < to; num++ {
+			if err := r.checkStopping(); err != nil {
+				return err
+			}
+			wantTx := needTx && num >= needTxDeleteFrom
+			if !wantTx && !needSR && !needBH {
+				continue
+			}
+			var rawBody []byte
+			if hasNoCopy {
+				rawBody, err = noCopyReader.AncientNoCopy(rawdbAncientBlocks, num)
+			} else {
+				rawBody, err = r.freezer.Ancient(rawdbAncientBlocks, num)
+			}
+			if err != nil {
+				has, hasErr := r.freezer.HasAncient(rawdbAncientBlocks, num)
+				if hasErr == nil && !has {
+					continue
+				}
+				return fmt.Errorf("freezer: read ancient block %d before expiry: %w", num, err)
+			}
+			hash, txHashes, err := extractExpiryBlockIdentity(r.pauseCtx, num, rawBody, wantTx, txScratch)
 			if err != nil {
 				return fmt.Errorf("freezer: decode ancient block %d before expiry: %w", num, err)
 			}
-			blockHashes = append(blockHashes, blk.Hash())
-			for _, tx := range blk.Transactions() {
-				txHashes = append(txHashes, tx.Hash())
-			}
-		} else if hash, err := coretypes.BlockHashFromRaw(rawBody); err == nil {
-			blockHashes = append(blockHashes, hash)
-		}
-	}
-	if len(txHashes) > 0 {
-		batch := db.NewBatchWithSize(txIndexDeleteBatchBytes)
-		defer batch.Reset()
-		flush := func() error {
-			if batch.ValueSize() == 0 {
-				return nil
-			}
-			if err := batch.Write(); err != nil {
-				return err
-			}
-			batch.Reset()
-			return nil
-		}
-		for _, h := range txHashes {
-			if err := rawdb.DeleteTransactionIndex(batch, h[:]); err != nil {
-				return err
-			}
-			if err := rawdb.DeleteTransactionInfo(batch, h[:]); err != nil {
-				return err
-			}
-			if batch.ValueSize() >= txIndexDeleteBatchBytes {
-				if err := flush(); err != nil {
-					return err
+			if wantTx {
+				txScratch = txHashes
+				for _, h := range txHashes {
+					if err := rawdb.DeleteTransactionIndexInto(txBatch, txKeyBuf[:], h[:]); err != nil {
+						return err
+					}
+					if hasLegacyTxInfo {
+						if err := rawdb.DeleteTransactionInfoInto(txBatch, tiKeyBuf[:], h[:]); err != nil {
+							return err
+						}
+					}
+					if txBatch.ValueSize() >= expiryDeleteBatchBytes {
+						if err := flushTx(); err != nil {
+							return err
+						}
+					}
 				}
 			}
+			if needSR || needBH {
+				blockHashes = append(blockHashes, hash)
+			}
 		}
-		if err := flush(); err != nil {
+		if err := flushTx(); err != nil {
 			return err
 		}
-	}
-	if len(blockHashes) > 0 {
-		if err := rawdb.DeleteFrozenBlockStateRoots(db, blockHashes); err != nil {
-			return err
-		}
-		batch := db.NewBatch()
-		defer batch.Reset()
-		for _, hash := range blockHashes {
-			if err := rawdb.DeleteBlockNumber(batch, hash); err != nil {
+		if needSR && len(blockHashes) > 0 {
+			if err := rawdb.DeleteFrozenBlockStateRoots(db, blockHashes); err != nil {
 				return err
 			}
-			if batch.ValueSize() >= txIndexDeleteBatchBytes {
-				if err := batch.Write(); err != nil {
-					return err
-				}
-				batch.Reset()
-			}
 		}
-		if batch.ValueSize() > 0 {
-			if err := batch.Write(); err != nil {
+		if needBH {
+			if err := deleteExpiringBlockHashes(db, lo, hi, blockHashes); err != nil {
 				return err
 			}
 		}
 	}
-	if err := deleteBlockScopedDerivedHotRows(db, lo, to-1); err != nil {
+	if err := deleteBlockScopedDerivedHotRows(db, lo, hi); err != nil {
 		return err
 	}
 	if _, err := rawdb.DeleteHotSectionBloomsBefore(db, to); err != nil {

@@ -37,12 +37,15 @@ type legacyStorageCache struct {
 
 const (
 	legacyStoragePoolMaxCaches = 16
-	// Align map retention with Go's 7/8 SwissTable load boundary for a 32-slot
-	// table (~5.2 KiB): retains typical 50M-80M DeFi single-contract working
-	// sets while dropping oversized 256+ slot tables so small txs do not pay
-	// multi-tens-of-KiB clear() sweeps. Slice retention stays decoupled because
-	// small txs only reslice [:0] or clear 0..len (zero cost when unused).
-	legacyStorageMaxRetainMapRows   = 28
+	// Align map retention with Go's 7/8 SwissTable load boundary for a 128-slot
+	// table (~20.6 KiB): retains heavy 22M DApp and 50M-88M DeFi single-contract
+	// working sets without per-tx map growth churn while keeping clear() bounded
+	// for 8-28 slot txs. Keeping legacyStorageSmallResetLimit = 7 (< 8-slot
+	// SwissTable group width) guarantees an 8/8-full group — and thus persistent
+	// delete tombstones — can never form on the O(k) delete fast path.
+	legacyStorageMaxRetainMapRows   = 112
+	legacyStorageMaxRetainOwnerRows = 28
+	legacyStorageSmallResetLimit    = 7
 	legacyStorageMaxRetainSliceRows = 128
 	legacyStorageMaxRetainOps       = 256
 )
@@ -68,13 +71,24 @@ func (c *legacyStorageCache) reset() {
 	c.touchedDepth = 0
 	if len(c.rows) > legacyStorageMaxRetainMapRows || c.rowsHighWater > legacyStorageMaxRetainMapRows {
 		c.rows = make(map[tcommon.Hash]legacyStorageRow, 8)
-	} else if len(c.rows) > 0 {
-		clear(c.rows)
+	} else if len(c.rows) > 0 || c.rowsHighWater > 0 {
+		if len(c.rows) <= legacyStorageSmallResetLimit && c.rowsHighWater <= legacyStorageSmallResetLimit && len(c.orderOps) <= legacyStorageSmallResetLimit*2 {
+			for _, op := range c.orderOps {
+				if !op.isCopy {
+					delete(c.rows, op.slot)
+				}
+			}
+			if len(c.rows) > 0 {
+				clear(c.rows)
+			}
+		} else {
+			clear(c.rows)
+		}
 	}
 	c.rowsHighWater = 0
-	if len(c.owners) > legacyStorageMaxRetainMapRows || c.ownersHighWater > legacyStorageMaxRetainMapRows {
+	if len(c.owners) > legacyStorageMaxRetainOwnerRows || c.ownersHighWater > legacyStorageMaxRetainOwnerRows {
 		c.owners = nil
-	} else if len(c.owners) > 0 {
+	} else if len(c.owners) > 0 || c.ownersHighWater > 0 {
 		clear(c.owners)
 	}
 	c.ownersHighWater = 0

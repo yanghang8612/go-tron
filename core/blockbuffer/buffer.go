@@ -231,6 +231,14 @@ type layer struct {
 	flushDone chan struct{}
 	bloom     atomic.Pointer[layerBloom]
 	segment   atomic.Pointer[layerBloomSegment]
+	// rangeDeletes is an immutable, atomically published union of half-open
+	// key ranges deleted by this layer. Kept next to bloom/segment so hot
+	// lookupHash reads stay on the same read-mostly cache line.
+	rangeDeletes atomic.Pointer[[]layerRangeDelete]
+	// emptyLayer is set only by BeginBlock on a newly created inflight layer
+	// and cleared before any shard or range-delete mutation becomes visible.
+	// Zero value is false so hand-built test layers are never skipped.
+	emptyLayer atomic.Bool
 	// ownedKeyArena packs commitment physical keys across sibling batches.
 	// Reservations are disjoint before the caller copies bytes, so the lock is
 	// never held with a shard lock and concurrent fold workers can populate
@@ -238,12 +246,7 @@ type layer struct {
 	ownedKeyArenaMu      sync.Mutex
 	ownedKeyArena        []byte
 	ownedKeyArenaBatches int
-	// rangeDeletes is an immutable, atomically published union of half-open
-	// key ranges deleted by this layer. A commitment rebuild can retire a very
-	// large derived keyspace with one range tombstone instead of materialising
-	// one in-memory point tombstone per durable row.
-	rangeDeleteMu sync.Mutex
-	rangeDeletes  atomic.Pointer[[]layerRangeDelete]
+	rangeDeleteMu        sync.Mutex
 	// prefixSnap holds a lock-free immutable layer-wide index for committed
 	// layers queried via NewStateKVLatestIterator. States: nil (unbuilt),
 	// layerPrefixSnapBuilding (sentinel while building), or a published snapshot.
@@ -254,6 +257,12 @@ type layer struct {
 	prefixSnap   atomic.Pointer[layerPrefixBucketSnapshot]
 	approxBytes  atomic.Int64
 	shards       [layerShardCount]layerShard
+}
+
+func (l *layer) clearEmpty() {
+	if l.emptyLayer.Load() {
+		l.emptyLayer.Store(false)
+	}
 }
 
 type layerPrefixBucketEntry struct {
@@ -1903,6 +1912,7 @@ func applyBatchOpToLayer(target *layer, op *bufferBatchOp) {
 	s := target.shardForString(k)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	target.clearEmpty()
 	s.markFlag(layerShardFlagNonEmpty)
 	if op.reservedOwnedPut {
 		if s.pendingOwnedPuts == 0 {
@@ -2400,6 +2410,7 @@ func (b *Buffer) BeginBlock(hash common.Hash, number uint64) {
 	l := newLayer(hash, number)
 	l.owner = b
 	l.state = layerInflight
+	l.emptyLayer.Store(true)
 	b.inflight = append(b.inflight, l)
 	b.publishReadViewLocked()
 }
@@ -2684,11 +2695,14 @@ func (b *Buffer) PendingBlocks() []common.Hash {
 // allocation-free (the compiler elides the conversion), so GetNoCopy stays
 // alloc-free on a buffer hit.
 func (l *layer) lookup(key []byte) (v []byte, found, tomb bool) {
+	if l.emptyLayer.Load() {
+		return nil, false, false
+	}
 	if l.bloom.Load() == nil {
 		if v, found, tomb = l.lookupMap(key); found || tomb {
 			return v, found, tomb
 		}
-		if l.rangeDeletesBytes(key) {
+		if l.rangeDeletes.Load() != nil && l.rangeDeletesBytes(key) {
 			return nil, false, true
 		}
 		return nil, false, false
@@ -2699,12 +2713,15 @@ func (l *layer) lookup(key []byte) (v []byte, found, tomb bool) {
 // lookupHash is lookup with a caller-precomputed filter hash. Stack walks
 // compute it once and reuse it across every committed layer.
 func (l *layer) lookupHash(key []byte, keyHash uint64) (v []byte, found, tomb bool) {
+	if l.emptyLayer.Load() {
+		return nil, false, false
+	}
 	if bloom := l.bloom.Load(); bloom == nil || bloom.mayContainHash(keyHash) {
 		if v, found, tomb = l.lookupMap(key); found || tomb {
 			return v, found, tomb
 		}
 	}
-	if l.rangeDeletesBytes(key) {
+	if l.rangeDeletes.Load() != nil && l.rangeDeletesBytes(key) {
 		return nil, false, true
 	}
 	return nil, false, false

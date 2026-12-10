@@ -311,6 +311,40 @@ func DeleteMerkleTreeRootByBlock(db ethdb.KeyValueWriter, blockNum int64) error 
 	return db.Delete(merkleTreeIndexKey(blockNum))
 }
 
+// DeleteMerkleTreeRootByBlockRange removes all hot merkle-tree-index rows in
+// the inclusive range [lo, hi]. A single prefix probe skips writing empty range
+// tombstones when no rows exist in the range.
+func DeleteMerkleTreeRootByBlockRange(db ethdb.KeyValueStore, lo, hi int64) error {
+	if db == nil {
+		return nil
+	}
+	if lo < 0 || hi < 0 {
+		return fmt.Errorf("rawdb: negative merkle tree index range [%d,%d]", lo, hi)
+	}
+	if lo > hi {
+		return nil
+	}
+	var start [8]byte
+	binary.BigEndian.PutUint64(start[:], uint64(lo))
+	it := db.NewIterator(merkleTreeIndexPrefix, start[:])
+	hasInRange := false
+	if it.Next() {
+		key := it.Key()
+		if len(key) != len(merkleTreeIndexPrefix)+8 || binary.BigEndian.Uint64(key[len(merkleTreeIndexPrefix):]) <= uint64(hi) {
+			hasInRange = true
+		}
+	}
+	iterErr := it.Error()
+	it.Release()
+	if iterErr != nil {
+		return iterErr
+	}
+	if !hasInRange {
+		return nil
+	}
+	return db.DeleteRange(merkleTreeIndexKey(lo), append(merkleTreeIndexKey(hi), 0))
+}
+
 func NullifierStateKey(nullifier []byte) []byte {
 	return nullifierKey(nullifier)
 }

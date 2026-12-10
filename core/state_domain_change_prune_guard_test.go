@@ -2,8 +2,10 @@ package core
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -555,6 +557,70 @@ func TestPostingPruneGuardProofExpiredAndAnchorStabilityAcrossBlockExpiry(t *tes
 	); err == nil || errors.Is(err, ErrStateChangePostingPruneProofExpired) {
 		t.Fatalf("corrupt lowest block err = %v, want non-ProofExpired error", err)
 	}
+}
+
+func TestPostingPruneClassifiesConcurrentProofExpiryRace(t *testing.T) {
+	f := newPostingPruneGuardFixture(t)
+	if err := rawdb.WriteStateDomainChangePostingIndex(f.db, &rawdb.StateDomainChange{
+		BlockNum: 2, FlatDomain: rawdb.StateFlatDomainAccountLatest, Owner: common.Address{0x41, 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	oneRow := rawdb.StateChangePostingPruneLimits{
+		MaxScannedRows: 1, MaxScannedBytes: 1 << 20, MaxDeleteBytes: 1 << 20, MaxDuration: time.Second,
+	}
+	chunk1, anchor1, err := f.bc.PruneStateChangePostingChunk(
+		context.Background(), 2, 4, f.blocks[4].Hash(), common.Hash{}, nil, oneRow,
+	)
+	if err != nil || chunk1.Complete || len(chunk1.NextCursor) == 0 {
+		t.Fatalf("chunk1 failed: chunk=%+v err=%v", chunk1, err)
+	}
+
+	// Simulate rolling block expiry retiring proofHead=4 AFTER LowestBlockNum()
+	// was initially observed as 0 (and after warmPostingPruneProofCache) but
+	// BEFORE the authoritative lookup(4) under chainmu executes.
+	var calls atomic.Int32
+	base := f.db
+	hooked := &postingProofRaceDB{
+		KeyValueStore: base,
+		onReadBlock4: func() {
+			// Call 1 is warmPostingPruneProofCache (pre-lock); call 2 is the
+			// authoritative lookup(proofHead) under chainmu after LowestBlockNum().
+			if calls.Add(1) == 2 {
+				_ = rawdb.WriteStageProgress(base, rawdb.StageChainBlockExpiry, 5)
+				_ = rawdb.DeleteBlockNumberHash(base, 4)
+				_ = rawdb.DeleteBlockBody(base, 4)
+			}
+		},
+	}
+	f.bc.chaindb = rawdb.NewChainDB(hooked, nil)
+	if _, _, err := f.bc.PruneStateChangePostingChunk(
+		context.Background(), 2, 4, f.blocks[4].Hash(), anchor1, chunk1.NextCursor, oneRow,
+	); !errors.Is(err, ErrStateChangePostingPruneProofExpired) {
+		t.Fatalf("concurrent proof expiry race err = %v, want ErrStateChangePostingPruneProofExpired", err)
+	}
+}
+
+type postingProofRaceDB struct {
+	ethdb.KeyValueStore
+	onReadBlock4 func()
+}
+
+func (d *postingProofRaceDB) GetWithPresence(key []byte) ([]byte, bool, error) {
+	if len(key) == 10 && key[0] == 'b' && key[1] == '-' && binary.BigEndian.Uint64(key[2:]) == 4 {
+		d.onReadBlock4()
+	}
+	if r, ok := d.KeyValueStore.(interface {
+		GetWithPresence([]byte) ([]byte, bool, error)
+	}); ok {
+		return r.GetWithPresence(key)
+	}
+	ok, err := d.KeyValueStore.Has(key)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	v, err := d.KeyValueStore.Get(key)
+	return v, err == nil, err
 }
 
 func stateDomainChangeGuardMetricCounts(m *stateDomainChangePruneGuardMetrics) map[string]int64 {

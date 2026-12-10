@@ -239,6 +239,7 @@ func (b *Buffer) putIntoKeyPartsStringsOwnedValuesFromKeyArena(l *layer, first [
 		}
 		s := &l.shards[shard]
 		s.mu.Lock()
+		l.clearEmpty()
 		s.markFlag(layerShardFlagNonEmpty)
 		// The packed branch writer can introduce many generic keys at once.
 		// Invalidate a previously built sorted iterator index once per shard,
@@ -305,6 +306,7 @@ func (b *Buffer) putIntoString(l *layer, key string, value []byte) {
 func (b *Buffer) putIntoStringOwnedValue(l *layer, key string, value []byte) {
 	s := l.shardForString(key)
 	s.mu.Lock()
+	l.clearEmpty()
 	s.markFlag(layerShardFlagNonEmpty)
 	l.addBloomString(key)
 	s.trackPrefixBucketKeyBeforeMutation(key)
@@ -334,6 +336,7 @@ func (b *Buffer) deleteIntoStateKVLatest(l *layer, prefix []byte, accountID comm
 func (b *Buffer) deleteIntoString(l *layer, key string) {
 	s := l.shardForString(key)
 	s.mu.Lock()
+	l.clearEmpty()
 	s.markFlag(layerShardFlagNonEmpty)
 	l.addBloomString(key)
 	s.trackPrefixBucketKeyBeforeMutation(key)
@@ -376,6 +379,7 @@ func (b *Buffer) deleteRangeInto(l *layer, start, end []byte) error {
 		}
 	}
 	published := append([]layerRangeDelete(nil), merged...)
+	l.clearEmpty()
 	l.rangeDeletes.Store(&published)
 	for i := range l.shards {
 		s := &l.shards[i]

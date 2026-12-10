@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	rawdbfreezer "github.com/tronprotocol/go-tron/core/rawdb/freezer"
@@ -418,5 +419,215 @@ func TestRunnerBlockExpiryDedicatedMetricsNotContaminatingBlocksFrozen(t *testin
 	}
 	if stats.BlockExpiryTail != 4 || stats.BlockExpiryBlocksExpired != 4 || stats.BlockExpiryDirectHotExpired != 4 || stats.BlockExpiryErrors != 0 {
 		t.Fatalf("unexpected block expiry stats: %+v", stats)
+	}
+}
+
+type expirySpyDB struct {
+	ethdb.KeyValueStore
+	deletedKeys    []string
+	deleteRanges   [][2]string
+	compactCalls   [][2]string
+	estimatedUsage uint64
+}
+
+func (d *expirySpyDB) Delete(key []byte) error {
+	d.deletedKeys = append(d.deletedKeys, string(key))
+	return d.KeyValueStore.Delete(key)
+}
+
+func (d *expirySpyDB) DeleteRange(start, end []byte) error {
+	d.deleteRanges = append(d.deleteRanges, [2]string{string(start), string(end)})
+	return d.KeyValueStore.DeleteRange(start, end)
+}
+
+func (d *expirySpyDB) Compact(start, limit []byte) error {
+	d.compactCalls = append(d.compactCalls, [2]string{string(start), string(limit)})
+	return d.KeyValueStore.Compact(start, limit)
+}
+
+func (d *expirySpyDB) EstimateDiskUsage(start, end []byte) (uint64, error) {
+	return d.estimatedUsage, nil
+}
+
+func (d *expirySpyDB) NewBatch() ethdb.Batch {
+	return &expirySpyBatch{Batch: d.KeyValueStore.NewBatch(), spy: d}
+}
+
+func (d *expirySpyDB) NewBatchWithSize(size int) ethdb.Batch {
+	return &expirySpyBatch{Batch: d.KeyValueStore.NewBatchWithSize(size), spy: d}
+}
+
+type expirySpyBatch struct {
+	ethdb.Batch
+	spy *expirySpyDB
+}
+
+func (b *expirySpyBatch) Delete(key []byte) error {
+	b.spy.deletedKeys = append(b.spy.deletedKeys, string(key))
+	return b.Batch.Delete(key)
+}
+
+func (b *expirySpyBatch) DeleteRange(start, end []byte) error {
+	b.spy.deleteRanges = append(b.spy.deleteRanges, [2]string{string(start), string(end)})
+	return b.Batch.DeleteRange(start, end)
+}
+
+func TestRunnerBlockExpiryEmptyOptionalFamiliesAndStageSkip(t *testing.T) {
+	ancientDir := t.TempDir()
+	store, err := rawdbfreezer.NewFreezer(ancientDir, "", false, 2049, FreezerTableSet())
+	if err != nil {
+		t.Fatalf("open freezer: %v", err)
+	}
+	defer store.Close()
+
+	chain := newFakeChain()
+	spy := &expirySpyDB{KeyValueStore: chain.db}
+	chain.db = spy
+
+	// Plant 16 blocks WITHOUT optional legacy ti-*, btrace-*, psd-*, tbi-*, mti-*.
+	hashes := make(map[uint64]tcommon.Hash)
+	txHashes := make(map[uint64][32]byte)
+	for n := uint64(0); n <= 15; n++ {
+		var txs []*corepb.Transaction
+		if n > 0 {
+			txs = []*corepb.Transaction{{
+				RawData: &corepb.TransactionRaw{Timestamp: int64(n)*3000 + 1, Expiration: int64(n)*3000 + 60000},
+			}}
+		}
+		block := coretypes.NewBlockFromPB(&corepb.Block{
+			BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: int64(n), Timestamp: int64(n) * 3000}},
+			Transactions: txs,
+		})
+		rawBody, err := proto.Marshal(block.Proto())
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash := block.Hash()
+		hashes[n] = hash
+		var infos []*corepb.TransactionInfo
+		if len(block.Transactions()) > 0 {
+			txH := block.Transactions()[0].Hash()
+			txHashes[n] = txH
+			infos = []*corepb.TransactionInfo{{Id: txH[:], BlockNumber: int64(n), BlockTimeStamp: int64(n) * 3000}}
+			if err := rawdb.WriteTransactionIndex(chain.db, txH[:], n); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := rawdb.WriteTransactionInfosByBlock(chain.db, n, infos); err != nil {
+			t.Fatal(err)
+		}
+		txBlob, err := chain.db.Get(txInfoBlockKVKey(n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stateRoot := stateRootBytes(n)
+		chain.mu.Lock()
+		chain.blockRaw[n] = rawBody
+		chain.txInfosRaw[n] = txBlob
+		chain.stateRootRaw[n] = stateRoot
+		chain.blockHashByNo[n] = hash
+		chain.mu.Unlock()
+		if err := rawdb.WriteBlock(chain.db, block); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteBlockStateRoot(chain.db, hash, tcommon.BytesToHash(stateRoot)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageFinish, 15, hashes[15]); err != nil {
+		t.Fatal(err)
+	}
+	chain.setSolidified(7)
+
+	runner := New(chain, store, Config{
+		Enabled:           true,
+		MarginBlocks:      1,
+		BatchBlocks:       16,
+		V2Enabled:         true,
+		DirectV2:          true,
+		V2SegmentBlocks:   4,
+		V2FrameBlocks:     2,
+		BlockExpiryWindow: 8,
+		Interval:          time.Hour,
+	})
+	// Pass 1: freezes [0, 4) into V2 and fast-forwards bsr-*/bh-* stages.
+	if _, err := runner.OnePass(); err != nil {
+		t.Fatalf("pass 1: %v", err)
+	}
+	// Reset spy before retained V2 expiry of [0, 4).
+	spy.deletedKeys = nil
+	spy.deleteRanges = nil
+	chain.setSolidified(15) // expireTarget = 7 -> expires V2 [0, 4)
+	if _, err := runner.OnePass(); err != nil {
+		t.Fatalf("pass 2: %v", err)
+	}
+	for _, k := range spy.deletedKeys {
+		for _, forbidden := range []string{"ti-", "btrace-", "psd-", "tbi-", "mti-"} {
+			if len(k) >= len(forbidden) && k[:len(forbidden)] == forbidden {
+				t.Fatalf("unexpected futile delete for empty family %q: key=%x", forbidden, k)
+			}
+		}
+	}
+	// Hot tx-* for blocks 1..3 must still be deleted cleanly.
+	hotChain := rawdb.NewChainDB(chain.db, nil)
+	for n := uint64(1); n <= 3; n++ {
+		txH := txHashes[n]
+		if num := rawdb.ReadTransactionIndex(hotChain, txH[:]); num != nil {
+			t.Fatalf("expired tx %d still present in hot KV", n)
+		}
+	}
+}
+
+func TestRunnerCompactFrozenHotRangesSyncActiveSafetyValve(t *testing.T) {
+	chain := newFakeChain()
+	spy := &expirySpyDB{KeyValueStore: chain.db}
+	chain.db = spy
+
+	syncActive := true
+	runner := &Runner{
+		chain: chain,
+		cfg: Config{
+			Enabled:    true,
+			SyncActive: func() bool { return syncActive },
+		},
+	}
+
+	// 1. SyncActive=true and dead older prefix < 2 GiB: skips manual Compact.
+	spy.estimatedUsage = frozenHotDeadCompactThreshold - 1
+	runner.compactFrozenHotRanges(65536, 131071, "freeze")
+	if len(spy.compactCalls) != 0 {
+		t.Fatalf("expected 0 compact calls below threshold while syncing, got %d", len(spy.compactCalls))
+	}
+
+	// 2. SyncActive=true and dead older prefix >= 2 GiB: compacts settled [1, lo-1] only.
+	spy.estimatedUsage = frozenHotDeadCompactThreshold
+	runner.compactFrozenHotRanges(65536, 131071, "freeze")
+	if len(spy.compactCalls) != 2 {
+		t.Fatalf("expected 2 safety-valve compact calls for settled prefix, got %d", len(spy.compactCalls))
+	}
+	wantBStart, wantBLimit := rawdb.BlockRangeSettledBounds(1, 65535)
+	if spy.compactCalls[0][0] != string(wantBStart) || spy.compactCalls[0][1] != string(wantBLimit) {
+		t.Fatalf("safety valve compacted wrong b-* range: got [%x,%x) want [%x,%x)",
+			spy.compactCalls[0][0], spy.compactCalls[0][1], wantBStart, wantBLimit)
+	}
+
+	// 3. SyncActive=true with crash-leftover still compacts [lo, hi] immediately.
+	spy.compactCalls = nil
+	spy.estimatedUsage = 0
+	runner.compactFrozenHotRanges(65536, 131071, "crash-leftover")
+	if len(spy.compactCalls) != 2 {
+		t.Fatalf("expected crash-leftover to compact immediately, got %d", len(spy.compactCalls))
+	}
+
+	// 4. SyncActive=false (chain tip): compacts [lo, hi] immediately as before.
+	spy.compactCalls = nil
+	syncActive = false
+	runner.compactFrozenHotRanges(65536, 131071, "freeze")
+	if len(spy.compactCalls) != 2 {
+		t.Fatalf("expected steady-state freeze to compact immediately, got %d", len(spy.compactCalls))
+	}
+	wantCurStart, wantCurLimit := rawdb.BlockRangeBounds(65536, 131071)
+	if spy.compactCalls[0][0] != string(wantCurStart) || spy.compactCalls[0][1] != string(wantCurLimit) {
+		t.Fatalf("steady-state compacted wrong range")
 	}
 }

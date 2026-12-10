@@ -62,6 +62,7 @@ type freezerStore struct {
 }
 
 var _ interface {
+	AncientNoCopy(string, uint64) ([]byte, error)
 	CompactTransactionIndexTailContext(context.Context) (bool, error)
 	CompactTransactionIndexTailWithStatsContext(context.Context) (rawdbfreezer.TransactionIndexCompactStats, error)
 	HasBoundedTransactionIndexCompaction(uint64) bool
@@ -74,6 +75,15 @@ func newFreezerStore(f *rawdbfreezer.Freezer) chainfreezer.FreezerStore {
 		return nil
 	}
 	return &freezerStore{AncientReader: rawdb.NewFreezerReader(f), f: f}
+}
+
+func (s *freezerStore) AncientNoCopy(kind string, number uint64) ([]byte, error) {
+	if nc, ok := s.AncientReader.(interface {
+		AncientNoCopy(kind string, number uint64) ([]byte, error)
+	}); ok {
+		return nc.AncientNoCopy(kind, number)
+	}
+	return s.Ancient(kind, number)
 }
 
 func (s *freezerStore) ModifyAncients(fn func(rawdb.AncientWriteOp) error) (int64, error) {

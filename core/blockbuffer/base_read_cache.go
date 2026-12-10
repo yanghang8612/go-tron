@@ -496,7 +496,7 @@ func (c *baseReadCache) getWithEpochMode(key []byte, recordUseful bool) ([]byte,
 			e.recordUsefulPrefetch()
 		}
 		value := e.value
-		if value != nil {
+		if value != nil && !e.exposed.Load() {
 			e.exposed.Store(true)
 		}
 		s.mu.RUnlock()
@@ -524,7 +524,7 @@ func (c *baseReadCache) getAtVersion(key []byte, maxVersion uint64) (value []byt
 			e.reference(baseReadCacheReferenceForeground)
 			e.recordUsefulPrefetch()
 			value := e.value
-			if value != nil {
+			if value != nil && !e.exposed.Load() {
 				e.exposed.Store(true)
 			}
 			s.mu.RUnlock()
@@ -590,7 +590,9 @@ func (c *baseReadCache) viewWithEpoch(key []byte, fn func(value []byte, stable b
 			return true, false, baseReadCacheEpoch{}, nil
 		}
 		if !c.scopedRefreshKey(key) {
-			e.exposed.Store(true)
+			if !e.exposed.Load() {
+				e.exposed.Store(true)
+			}
 			value := e.value
 			s.mu.RUnlock()
 			return true, true, baseReadCacheEpoch{}, fn(value, true)
@@ -631,7 +633,9 @@ func (c *baseReadCache) viewAtVersion(key []byte, maxVersion uint64, fn func(val
 				return true, false, windowHit, usefulPrefetch, baseReadCacheEpoch{}, false, nil
 			}
 			if !c.scopedRefreshKey(key) {
-				e.exposed.Store(true)
+				if !e.exposed.Load() {
+					e.exposed.Store(true)
+				}
 				value := e.value
 				s.mu.RUnlock()
 				return true, true, windowHit, usefulPrefetch, baseReadCacheEpoch{}, false, fn(value, true)

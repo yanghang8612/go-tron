@@ -438,11 +438,6 @@ func TestProductionColdArchiveReadersUseChainDBBoundary(t *testing.T) {
 		"core/blockchain.go": {
 			"ReadBlockBalanceTraceStrict": {},
 		},
-		// Direct block-expiry hot cleanup inspects hot btrace- rows directly
-		// to delete their per-account at- index rows before removing btrace-.
-		"core/freezer/block_expiry.go": {
-			"ReadBlockBalanceTraceStrict": {},
-		},
 		"core/state/pruning/pruner.go": {
 			"ReadBlockHashByNumber":       {},
 			"ReadBlockHashByNumberStrict": {},
@@ -469,6 +464,12 @@ func TestProductionDerivedHotRowIteratorsStayOnSnapshotBoundaries(t *testing.T) 
 	offenders := auditForbiddenRawDBReferencesOutsideAllowedFuncs(t, root, derivedHotRowIteratorReferences(), map[string]map[string]struct{}{
 		"core/balance_trace_backfill.go": {
 			"collectReplayedBalanceTraceRows": {},
+		},
+		// Direct block-expiry hot cleanup iterates only existing hot btrace-
+		// rows in the expiring block range to delete their per-account at- rows
+		// before removing btrace-.
+		"core/freezer/block_expiry.go": {
+			"deleteBlockScopedDerivedHotRows": {},
 		},
 		"core/state/snapshots/balance_trace_prune.go": {
 			"verifyHotBalanceTraceRowsCovered": {},

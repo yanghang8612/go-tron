@@ -58,10 +58,12 @@ func ReadBlockRawStrict(db ethdb.KeyValueReader, number uint64) ([]byte, bool, e
 	if db == nil {
 		return nil, false, fmt.Errorf("rawdb: nil database during read block raw")
 	}
-	if cdb, ok := db.(*ChainDB); ok {
-		if cdb == nil {
+	var cdb *ChainDB
+	if chainDB, ok := db.(*ChainDB); ok {
+		if chainDB == nil {
 			return nil, false, fmt.Errorf("rawdb: nil database during read block raw")
 		}
+		cdb = chainDB
 		data, ok, err := readAncientStrict(cdb, ancientBlocks, number)
 		if err != nil || ok {
 			return data, ok, err
@@ -69,7 +71,7 @@ func ReadBlockRawStrict(db ethdb.KeyValueReader, number uint64) ([]byte, bool, e
 	}
 	key := blockKey(number)
 	kv := db
-	if cdb, ok := db.(*ChainDB); ok && cdb != nil && cdb.KeyValueStore != nil {
+	if cdb != nil && cdb.KeyValueStore != nil {
 		kv = cdb.KeyValueStore
 	} else if view, ok := db.(*ChainDBReadView); ok && view != nil && view.reader != nil {
 		kv = view.reader
@@ -77,17 +79,35 @@ func ReadBlockRawStrict(db ethdb.KeyValueReader, number uint64) ([]byte, bool, e
 	if reader, ok := kv.(interface {
 		GetWithPresence([]byte) ([]byte, bool, error)
 	}); ok {
-		return reader.GetWithPresence(key)
+		data, found, err := reader.GetWithPresence(key)
+		if err != nil || found {
+			return data, found, err
+		}
+		// Close the concurrent freeze TOCTOU window where a background pass
+		// publishes an ancient segment and deletes hot `b-<num>` between our
+		// initial ancient miss and the hot lookup above.
+		if cdb != nil {
+			return readAncientStrict(cdb, ancientBlocks, number)
+		}
+		return nil, false, nil
 	}
 	exists, err := db.Has(key)
 	if err != nil {
 		return nil, false, err
 	}
 	if !exists {
+		if cdb != nil {
+			return readAncientStrict(cdb, ancientBlocks, number)
+		}
 		return nil, false, nil
 	}
 	data, err := db.Get(key)
 	if err != nil {
+		if cdb != nil {
+			if ancientData, ok, ancientErr := readAncientStrict(cdb, ancientBlocks, number); ancientErr != nil || ok {
+				return ancientData, ok, ancientErr
+			}
+		}
 		return nil, false, err
 	}
 	return data, true, nil
@@ -616,6 +636,14 @@ func BlockRangeBounds(lo, hi uint64) (start, limit []byte) {
 	return blockKey(lo), blockKey(endBlock)
 }
 
+// BlockRangeSettledBounds returns inclusive-end Pebble bounds covering
+// [lo, hi] whose upper bound `b-<hi>\x00` stays strictly below `b-<hi+1>`.
+// Used by Pebble EstimateDiskUsage and deferred Compacts so an inclusive upper
+// bound never overlaps the active memtable or SSTs starting at block hi+1.
+func BlockRangeSettledBounds(lo, hi uint64) (start, end []byte) {
+	return blockKey(lo), append(blockKey(hi), 0)
+}
+
 // TxInfoBlockRangeBounds returns the prefix-encoded `tib-<num>` half-open key
 // bounds covering [lo, hi]. The freezer compacts this range independently from
 // b-* because the two keyspaces are not adjacent and transaction receipts are
@@ -626,4 +654,9 @@ func TxInfoBlockRangeBounds(lo, hi uint64) (start, limit []byte) {
 		endBlock = hi
 	}
 	return txInfoBlockKey(lo), txInfoBlockKey(endBlock)
+}
+
+// TxInfoBlockRangeSettledBounds is the tib-* counterpart of BlockRangeSettledBounds.
+func TxInfoBlockRangeSettledBounds(lo, hi uint64) (start, end []byte) {
+	return txInfoBlockKey(lo), append(txInfoBlockKey(hi), 0)
 }
