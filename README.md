@@ -65,8 +65,8 @@ To let operators, RPC routers, and telemetry distinguish `go-tron` nodes from `j
 ### Known Compatibility Boundaries vs. `java-tron`
 
 - **Event Plugin V2/V3**: `gtron` does not ship a Kafka/MongoDB Java Event Plugin adapter. Use native JSON-RPC WebSocket subscriptions (`eth_subscribe`) or historical `eth_getLogs` over cold event-log snapshots.
-- **API Rate Limiting**: Shared 3-tier `GlobalRateLimiter` across HTTP/JSON-RPC/gRPC is not yet built in (`--grpc.max-concurrent-streams` is supported); place a reverse proxy (Nginx/Envoy) in front of public RPC endpoints.
-- **gRPC & JSON-RPC Tail**: 115 of 203 `api.proto` RPCs are implemented (covering standard wallet, query, tx build/broadcast, and solidity flows). JSON-RPC `buildTransaction` (java-tron 4.7.7) is not yet implemented; `eth_getLogs` defaults to a 5,000-block span and 1,000 sub-topic limit (configurable via `--rpc.logs.max-block-range` and `--rpc.logs.max-subtopics`).
+- **API Rate Limiting & DoS Caps**: Shared 3-tier `GlobalRateLimiter` parity across HTTP, JSON-RPC, and gRPC is built in (`--ratelimit.global-qps`, `--ratelimit.global-ip-qps`, `--ratelimit.global-api-qps`, `--ratelimit.api-non-blocking`, `--ratelimit.http`, `--ratelimit.rpc`, plus `--grpc.max-concurrent-streams` and `--rpc.max-{batch,response,request}-size`).
+- **Shielded Wallet RPCs & Deprecated Services**: All active non-shielded TRON HTTP routes (186/186 across `/wallet/`, `/walletsolidity/`, `/walletpbft/`), JSON-RPC methods (39/39 implemented `java-tron` methods including `buildTransaction`, plus `debug_*`/`gtron_*`/WebSocket), and gRPC methods (`Wallet` 119/119, `WalletSolidity` 39/39, `Database` 4/4) are implemented. Interactive Sapling shielded wallet key/note-scanning RPCs (22 HTTP / 33 gRPC), removed `WalletExtension`, and deprecated `Monitor.GetStatsInfo` are out of scope (`--rpc.logs.max-block-range` and `--rpc.logs.max-subtopics` remain configurable).
 
 ---
 
@@ -309,9 +309,9 @@ Additional `[history]` retention overrides can be passed via `--config <file.tom
 | :--- | :---: | :--- | :--- |
 | **P2P TCP** | `18888` | `--p2p.port` | TRON `libp2p` wire transport (`--maxpeers 30`). |
 | **Discovery UDP** | `18888` | `--discover.port` | Kademlia UDP discovery (`0` reuses `--p2p.port`). |
-| **TRON HTTP API** | `8090` | `--http.port` | `/wallet/*`, `/walletsolidity/*`, `/walletpbft/*`. |
-| **JSON-RPC & WebSocket** | `8545` | `--jsonrpc.port` | `eth_*`, `net_*`, `web3_*`, `debug_trace*`, WS `eth_subscribe`. |
-| **TRON gRPC API** | `50051` | `--grpc.port` | `Wallet` & `WalletSolidity` services (`0` disables). |
+| **TRON HTTP API** | `8090` | `--http.port` | 228 routes across `/wallet/*`, `/walletsolidity/*`, `/walletpbft/*` (100% non-shielded `java-tron` parity). |
+| **JSON-RPC & WebSocket** | `8545` | `--jsonrpc.port` | `eth_*`, `net_*`, `web3_*`, `buildTransaction`, `debug_trace*`, `gtron_*`, WS `eth_subscribe`. |
+| **TRON gRPC API** | `50051` | `--grpc.port` | `Wallet`, `WalletSolidity`, and `Database` services (`0` disables). |
 | **Prometheus Metrics** | `6061` *(off)* | `--metrics --metrics.port` | Loopback-only by default (`--metrics.addr 127.0.0.1`). |
 | **pprof & Debug** | *(off)* | `--pprof.port` | Loopback-only (`--pprof.addr 127.0.0.1`). **Never expose publicly.** |
 | **Snapshot HTTP Seed** | `6072` *(off)* | `--snapshot.serve` | Serves signed immutable catalogs & segments with HTTP Range. |
