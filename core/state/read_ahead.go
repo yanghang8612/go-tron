@@ -932,7 +932,7 @@ func stateReadAheadTargets(block *types.Block) stateReadAheadPlanTargets {
 	return stateReadAheadTargetsForTxs(block.WitnessAddress(), block.Transactions())
 }
 
-func stateReadAheadTargetsForTxs(witness tcommon.Address, transactions []*types.Transaction) ([]stateReadAheadTarget, []stateReadAheadTransferAsset, []stateReadAheadDelegation, []stateReadAheadRewardOwner, []stateReadAheadStorageTrigger) {
+func stateReadAheadTargetsForTxs(witness tcommon.Address, transactions []*types.Transaction) stateReadAheadPlanTargets {
 	index := make(map[tcommon.Address]int)
 	targets := make([]stateReadAheadTarget, 0, len(transactions)*2+1)
 	assetTransfers := make([]stateReadAheadTransferAsset, 0)

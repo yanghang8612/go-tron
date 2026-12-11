@@ -293,7 +293,8 @@ func (r *PersistentHistoryReader) PrefetchBlockTraceAt(parentBlock uint64, block
 	if maxTxs > 0 && maxTxs < len(txs) {
 		txs = txs[:maxTxs]
 	}
-	targets, _, delegations, rewardOwners, _ := stateReadAheadTargetsForTxs(block.WitnessAddress(), txs)
+	plan := stateReadAheadTargetsForTxs(block.WitnessAddress(), txs)
+	targets, delegations, rewardOwners := plan.targets, plan.delegations, plan.rewardOwners
 	if len(targets) == 0 && len(delegations) == 0 && len(rewardOwners) == 0 {
 		return nil
 	}
