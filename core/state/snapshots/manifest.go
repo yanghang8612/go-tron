@@ -36,6 +36,7 @@ const (
 	SegmentMetadataHistoryRouting    SegmentKind = "metadata-history-routing"
 	SegmentAccountHistoryRouting     SegmentKind = "account-history-routing"
 	SegmentStorageHistoryRouting     SegmentKind = "storage-history-routing"
+	SegmentAuxiliaryKVHistoryRouting SegmentKind = "auxiliary-kv-history-routing"
 	// SegmentChainFreezer is a block-numbered chain-freezer snapshot family.
 	// SegmentRef.FromTxNum/ToTxNum carry freezer block numbers for this kind.
 	SegmentChainFreezer SegmentKind = "chain-freezer"
@@ -732,14 +733,14 @@ func validateSegmentRef(seg SegmentRef) error {
 		}
 	}
 	switch seg.Kind {
-	case SegmentLatest, SegmentAccessor, SegmentBTree, SegmentHistory, SegmentInverted, SegmentSmallSystemHistoryRouting, SegmentMetadataHistoryRouting, SegmentSystemHistoryRouting, SegmentAccountHistoryRouting, SegmentStorageHistoryRouting, SegmentChainFreezer, SegmentChainIndex, SegmentChainFreezerAccessor, SegmentBalanceTrace, SegmentSectionBloom, SegmentEventLog, SegmentEventLogIndex:
+	case SegmentLatest, SegmentAccessor, SegmentBTree, SegmentHistory, SegmentInverted, SegmentSmallSystemHistoryRouting, SegmentMetadataHistoryRouting, SegmentSystemHistoryRouting, SegmentAccountHistoryRouting, SegmentStorageHistoryRouting, SegmentAuxiliaryKVHistoryRouting, SegmentChainFreezer, SegmentChainIndex, SegmentChainFreezerAccessor, SegmentBalanceTrace, SegmentSectionBloom, SegmentEventLog, SegmentEventLogIndex:
 	default:
 		return fmt.Errorf("snapshots: unknown segment kind %q", seg.Kind)
 	}
-	if seg.LookupRoot != "" && seg.Kind != SegmentAccountHistoryRouting && seg.Kind != SegmentStorageHistoryRouting {
+	if seg.LookupRoot != "" && seg.Kind != SegmentAccountHistoryRouting && seg.Kind != SegmentStorageHistoryRouting && seg.Kind != SegmentAuxiliaryKVHistoryRouting {
 		return errors.New("snapshots: unexpected lookup root on canonical segment")
 	}
-	if seg.Kind == SegmentAccountHistoryRouting || seg.Kind == SegmentStorageHistoryRouting {
+	if seg.Kind == SegmentAccountHistoryRouting || seg.Kind == SegmentStorageHistoryRouting || seg.Kind == SegmentAuxiliaryKVHistoryRouting {
 		if digest, ok := snapshotChecksumDigest(seg.LookupRoot); !ok || len(digest) != 64 || seg.LookupRoot != "sha256:"+digest {
 			return fmt.Errorf("snapshots: %s requires a SHA256 metadata root", seg.Kind)
 		}

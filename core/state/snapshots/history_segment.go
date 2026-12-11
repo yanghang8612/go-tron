@@ -687,26 +687,39 @@ func runHistoryRoutingWaveProbes(
 	ctx context.Context,
 	waveStorage *waveStorageRouting, sLo, sHi int, storageHashes [][storageRoutingKeyHashBytes]byte,
 	waveAccount *waveAccountRouting, aLo, aHi int, accountKeys []accountRoutingProbeKey,
+	waveAuxKV *waveAuxKVRouting, xLo, xHi int, auxKVHashes [][hashedRoutingKeyHashBytes]byte,
 ) error {
 	if err := contextError(ctx); err != nil {
 		return err
 	}
+	const (
+		probeStorage = 0
+		probeAccount = 1
+		probeAuxKV   = 2
+	)
 	type probeJob struct {
-		isStorage bool
-		idx       int
+		family uint8
+		idx    int
 	}
 	var jobs []probeJob
 	if waveStorage != nil && len(storageHashes) > 0 && sLo < sHi {
 		for idx := sLo; idx < sHi; idx++ {
 			if waveStorage.needsWork(idx, storageHashes) {
-				jobs = append(jobs, probeJob{isStorage: true, idx: idx})
+				jobs = append(jobs, probeJob{family: probeStorage, idx: idx})
 			}
 		}
 	}
 	if waveAccount != nil && len(accountKeys) > 0 && aLo < aHi {
 		for idx := aLo; idx < aHi; idx++ {
 			if waveAccount.needsWork(idx, accountKeys) {
-				jobs = append(jobs, probeJob{isStorage: false, idx: idx})
+				jobs = append(jobs, probeJob{family: probeAccount, idx: idx})
+			}
+		}
+	}
+	if waveAuxKV != nil && len(auxKVHashes) > 0 && xLo < xHi {
+		for idx := xLo; idx < xHi; idx++ {
+			if waveAuxKV.needsWork(idx, auxKVHashes) {
+				jobs = append(jobs, probeJob{family: probeAuxKV, idx: idx})
 			}
 		}
 	}
@@ -714,10 +727,13 @@ func runHistoryRoutingWaveProbes(
 		return contextError(ctx)
 	}
 	runJob := func(job probeJob) {
-		if job.isStorage {
+		switch job.family {
+		case probeStorage:
 			waveStorage.openAndProbeShard(ctx, job.idx, storageHashes)
-		} else {
+		case probeAccount:
 			waveAccount.openAndProbeShard(ctx, job.idx, accountKeys)
+		case probeAuxKV:
+			waveAuxKV.openAndProbeShard(ctx, job.idx, auxKVHashes)
 		}
 	}
 	if len(jobs) == 1 {
@@ -761,6 +777,7 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 	var (
 		storageRefs []SegmentRef
 		accountRefs []SegmentRef
+		auxKVRefs   []SegmentRef
 	)
 	for _, entry := range entries {
 		if storageRoutingQuery(entry.query) {
@@ -774,6 +791,12 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 			break
 		}
 	}
+	for _, entry := range entries {
+		if auxKVRoutingQuery(entry.query) {
+			auxKVRefs = auxKVRoutingOverlappingShards(manifest, fromTxNum, toTxNum)
+			break
+		}
+	}
 	waveStorage := newWaveStorageRouting(m.dir, immCache, storageRefs)
 	if waveStorage != nil {
 		defer waveStorage.Close()
@@ -781,6 +804,10 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 	waveAccount := newWaveAccountRouting(m.dir, immCache, accountRefs)
 	if waveAccount != nil {
 		defer waveAccount.Close()
+	}
+	waveAuxKV := newWaveAuxKVRouting(m.dir, immCache, auxKVRefs)
+	if waveAuxKV != nil {
+		defer waveAuxKV.Close()
 	}
 
 	var (
@@ -904,11 +931,14 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 		var (
 			sLo, sHi      int
 			aLo, aHi      int
+			xLo, xHi      int
 			storageHashes [][storageRoutingKeyHashBytes]byte
 			accountKeys   []accountRoutingProbeKey
+			auxKVHashes   [][hashedRoutingKeyHashBytes]byte
 		)
 		var seenStorage map[[storageRoutingKeyHashBytes]byte]struct{}
 		var seenAccount map[string]struct{}
+		var seenAuxKV map[[hashedRoutingKeyHashBytes]byte]struct{}
 		for _, entry := range activeEntries {
 			if waveStorage != nil && storageRoutingQuery(entry.query) {
 				kh := storageHistoryRoutingKeyHash(entry.lookup)
@@ -930,6 +960,16 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 					accountKeys = append(accountKeys, accountRoutingProbeKey{keyStr: akStr, key: entry.lookup})
 				}
 			}
+			if waveAuxKV != nil && auxKVRoutingQuery(entry.query) {
+				kh := auxKVHistoryRoutingKeyHash(entry.lookup)
+				if seenAuxKV == nil {
+					seenAuxKV = make(map[[hashedRoutingKeyHashBytes]byte]struct{}, len(activeEntries))
+				}
+				if _, ok := seenAuxKV[kh]; !ok {
+					seenAuxKV[kh] = struct{}{}
+					auxKVHashes = append(auxKVHashes, kh)
+				}
+			}
 		}
 		var prefetchFrom, prefetchTo uint64
 		if hasWindow {
@@ -943,6 +983,9 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 			if len(accountKeys) > 0 {
 				aLo, aHi = waveAccount.overlappingRange(firstSeg.FromTxNum, lastSeg.ToTxNum)
 			}
+			if len(auxKVHashes) > 0 {
+				xLo, xHi = waveAuxKV.overlappingRange(firstSeg.FromTxNum, lastSeg.ToTxNum)
+			}
 		} else {
 			if len(storageHashes) > 0 {
 				sLo, sHi = 0, len(waveStorage.shards)
@@ -950,14 +993,18 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 			if len(accountKeys) > 0 {
 				aLo, aHi = 0, len(waveAccount.shards)
 			}
+			if len(auxKVHashes) > 0 {
+				xLo, xHi = 0, len(waveAuxKV.shards)
+			}
 		}
 
-		if err := runHistoryRoutingWaveProbes(ctx, waveStorage, sLo, sHi, storageHashes, waveAccount, aLo, aHi, accountKeys); err != nil {
+		if err := runHistoryRoutingWaveProbes(ctx, waveStorage, sLo, sHi, storageHashes, waveAccount, aLo, aHi, accountKeys, waveAuxKV, xLo, xHi, auxKVHashes); err != nil {
 			return err
 		}
 
 		storageRouting := waveStorage.subSet(sLo, sHi)
 		accountRouting := waveAccount.subSet(aLo, aHi)
+		auxKVRouting := waveAuxKV.subSet(xLo, xHi)
 
 		planning := make([]historyCandidateQuery, len(activeEntries))
 		for i, entry := range activeEntries {
@@ -971,6 +1018,7 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 			prefetchTo:         prefetchTo,
 			ensureBroad:        ensureBroad,
 			deferRoutingErrors: true,
+			auxKV:              auxKVRouting,
 		}
 		candidatePlan, err := newHistoryCandidatePlanInWindow(ctx, m.dir, manifest, fromTxNum, toTxNum, planning, routing, smallRouting, accountRouting, storageRouting, metadataRouting, planOpts)
 		if err != nil {
@@ -986,7 +1034,7 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 				continue
 			}
 			var lookupKeys [][]byte
-			if routing == nil && smallRouting == nil && accountRouting == nil && storageRouting == nil {
+			if routing == nil && smallRouting == nil && accountRouting == nil && storageRouting == nil && auxKVRouting == nil {
 				lookupKeys = make([][]byte, 0, len(activeEntries))
 			}
 			column, covered := 0, false
@@ -995,7 +1043,7 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 			metadataCovered := false
 			var pairID [32]byte
 			pairFound := false
-			if routing != nil || broadErr != nil || smallRouting != nil || accountRouting != nil || storageRouting != nil || metadataRouting.count() > 0 || !broadLoaded {
+			if routing != nil || broadErr != nil || smallRouting != nil || accountRouting != nil || storageRouting != nil || auxKVRouting != nil || metadataRouting.count() > 0 || !broadLoaded {
 				if accessor, ok := DefaultDomainRegistry().byDataset[SegmentDatasetStateDomainChange].HistoryAccessorRef(manifest, ref); ok {
 					id := source.id
 					if !source.paired {
@@ -1097,6 +1145,24 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 						}
 					}
 				}
+				if auxKVRouting != nil && pairFound && auxKVRoutingQuery(entry.query) {
+					skip, auxCovered, skipErr := auxKVRouting.canSkip(ctx, ref, pairID, fromTxNum, entry.lookup)
+					if skipErr != nil {
+						if err := flushIfUnresolved(func() bool { return entry.first == nil }, skipErr); err != nil {
+							return err
+						}
+						if entry.first != nil {
+							continue
+						}
+					}
+					if auxCovered {
+						if skip {
+							continue
+						}
+						lookupKeys = append(lookupKeys, entry.lookup)
+						continue
+					}
+				}
 				if smallSystemHistoryRoutingQuery(entry.query) {
 					if smallCovered {
 						if !smallRouting.mayContain(smallColumn, entry.lookup) {
@@ -1177,10 +1243,13 @@ func (m *Manager) firstStateDomainChangesUncached(ctx context.Context, manifest 
 		return flush()
 	}
 
-	if t != nil && t.sortedByTx && (len(storageRefs) > 0 || len(accountRefs) > 0) {
+	if t != nil && t.sortedByTx && (len(storageRefs) > 0 || len(accountRefs) > 0 || len(auxKVRefs) > 0) {
 		primaryRefs := storageRefs
 		if len(accountRefs) > len(primaryRefs) {
 			primaryRefs = accountRefs
+		}
+		if len(auxKVRefs) > len(primaryRefs) {
+			primaryRefs = auxKVRefs
 		}
 		waves := partitionHistoryRoutingWaves(manifest, t, fullLo, fullHi, primaryRefs)
 		for _, wave := range waves {

@@ -240,19 +240,21 @@ func TestCompactionBudgetP3IdleFairShareCycleAndLegacySystemDeprioritization(t *
 		t.Fatalf("turn 4 nonEventCompactionTurns = %d, want 4", r.compactionBudget.nonEventCompactionTurns)
 	}
 
-	// Turn 5: heavy routing preempts after 1 light turn and alternates 2-way to storage (ahead of legacy system).
+	// Turn 5: heavy routing preempts after 1 light turn and alternates 3-way to storage (ahead of aux-kv and legacy system).
 	t5, m5 := runIdleTurn(5)
 	if !t5.RoutingBuilt || t5.Merged || t5.EventLogsCompacted {
 		t.Fatalf("turn 5 = %+v, want heavy routing (storage)", t5)
 	}
 	if p3TestCountRoutingKind(m5, SegmentStorageHistoryRouting) != 1 ||
+		p3TestCountRoutingKind(m5, SegmentAuxiliaryKVHistoryRouting) != 0 ||
 		p3TestCountRoutingKind(m5, SegmentSystemHistoryRouting) != 0 {
-		t.Fatalf("turn 5 expected storage ahead of legacy system: stor=%d sys=%d",
+		t.Fatalf("turn 5 expected storage ahead of aux-kv & legacy system: stor=%d aux=%d sys=%d",
 			p3TestCountRoutingKind(m5, SegmentStorageHistoryRouting),
+			p3TestCountRoutingKind(m5, SegmentAuxiliaryKVHistoryRouting),
 			p3TestCountRoutingKind(m5, SegmentSystemHistoryRouting))
 	}
-	if r.compactionBudget.nonEventCompactionTurns != 5 || r.compactionBudget.heavyRoutingTurn != 0 {
-		t.Fatalf("turn 5 counters: nonEvent=%d heavyTurn=%d, want 5, 0",
+	if r.compactionBudget.nonEventCompactionTurns != 5 || r.compactionBudget.heavyRoutingTurn != 2 {
+		t.Fatalf("turn 5 counters: nonEvent=%d heavyTurn=%d, want 5, 2",
 			r.compactionBudget.nonEventCompactionTurns, r.compactionBudget.heavyRoutingTurn)
 	}
 
@@ -275,12 +277,29 @@ func TestCompactionBudgetP3IdleFairShareCycleAndLegacySystemDeprioritization(t *
 		t.Fatalf("turn 7 nonEventCompactionTurns = %d, want 0", r.compactionBudget.nonEventCompactionTurns)
 	}
 
-	// Verify legacy system-routing ONLY runs once BOTH account and storage return built=false.
-	// Turns 3 and 6 compacted [1..2] and [3..4], leaving account (turn 2) and storage (turn 5)
-	// each needing one refresh pass before both are caught up.
+	// Verify legacy system-routing ONLY runs once ALL THREE primary sharded
+	// families (account, storage, auxiliary-kv) return built=false.
+	// Next heavy turn (heavyRoutingTurn == 2) builds auxiliary-kv first; then
+	// turns 3 and 6 compacted [1..2] and [3..4], leaving account (turn 2) and
+	// storage (turn 5) each needing one refresh pass before all three are caught up.
+	builtAux, deniedAux, err := r.refreshHeavyHistoryRouting(ctx, false, defaultAccountRoutingRefreshLimits())
+	if err != nil || !builtAux || deniedAux {
+		t.Fatalf("heavy catch-up 1 (aux-kv): built=%v denied=%v err=%v", builtAux, deniedAux, err)
+	}
+	mAux, err := LoadProductionManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p3TestCountRoutingKind(mAux, SegmentAuxiliaryKVHistoryRouting) != 1 ||
+		p3TestCountRoutingKind(mAux, SegmentSystemHistoryRouting) != 0 {
+		t.Fatalf("expected aux-kv shard ahead of legacy system: aux=%d sys=%d",
+			p3TestCountRoutingKind(mAux, SegmentAuxiliaryKVHistoryRouting),
+			p3TestCountRoutingKind(mAux, SegmentSystemHistoryRouting))
+	}
+
 	builtA, deniedA, err := r.refreshHeavyHistoryRouting(ctx, false, defaultAccountRoutingRefreshLimits())
 	if err != nil || !builtA || deniedA {
-		t.Fatalf("heavy catch-up 1 (account): built=%v denied=%v err=%v", builtA, deniedA, err)
+		t.Fatalf("heavy catch-up 2 (account): built=%v denied=%v err=%v", builtA, deniedA, err)
 	}
 	mA, err := LoadProductionManifest(dir)
 	if err != nil {
@@ -292,7 +311,7 @@ func TestCompactionBudgetP3IdleFairShareCycleAndLegacySystemDeprioritization(t *
 
 	builtS, deniedS, err := r.refreshHeavyHistoryRouting(ctx, false, defaultAccountRoutingRefreshLimits())
 	if err != nil || !builtS || deniedS {
-		t.Fatalf("heavy catch-up 2 (storage): built=%v denied=%v err=%v", builtS, deniedS, err)
+		t.Fatalf("heavy catch-up 3 (storage): built=%v denied=%v err=%v", builtS, deniedS, err)
 	}
 	mS, err := LoadProductionManifest(dir)
 	if err != nil {
@@ -302,7 +321,7 @@ func TestCompactionBudgetP3IdleFairShareCycleAndLegacySystemDeprioritization(t *
 		t.Fatal("legacy system-routing ran while storage still had work")
 	}
 
-	// Now both account and storage return built=false -> legacy system-routing finally runs.
+	// Now account, storage, and aux-kv all return built=false -> legacy system-routing finally runs.
 	builtSys, deniedSys, err := r.refreshHeavyHistoryRouting(ctx, false, defaultAccountRoutingRefreshLimits())
 	if err != nil || !builtSys || deniedSys {
 		t.Fatalf("heavy fallback (legacy system): built=%v denied=%v err=%v", builtSys, deniedSys, err)
@@ -312,7 +331,7 @@ func TestCompactionBudgetP3IdleFairShareCycleAndLegacySystemDeprioritization(t *
 		t.Fatal(err)
 	}
 	if p3TestCountRoutingKind(mSys, SegmentSystemHistoryRouting) != 1 {
-		t.Fatalf("expected legacy system-routing fallback once account & storage caught up, got %d",
+		t.Fatalf("expected legacy system-routing fallback once account, storage & aux-kv caught up, got %d",
 			p3TestCountRoutingKind(mSys, SegmentSystemHistoryRouting))
 	}
 }

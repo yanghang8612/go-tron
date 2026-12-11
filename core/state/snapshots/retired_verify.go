@@ -290,6 +290,7 @@ func VerifyActiveHistoryRoutingForRetiredContext(
 		wantSystem     bool
 		retiredAccount []SegmentRef
 		retiredStorage []SegmentRef
+		retiredAuxKV   []SegmentRef
 		retiredMeta    []SegmentRef
 	)
 	for _, ref := range retiredRoutingRefs {
@@ -302,6 +303,8 @@ func VerifyActiveHistoryRoutingForRetiredContext(
 			retiredAccount = append(retiredAccount, ref)
 		case SegmentStorageHistoryRouting:
 			retiredStorage = append(retiredStorage, ref)
+		case SegmentAuxiliaryKVHistoryRouting:
+			retiredAuxKV = append(retiredAuxKV, ref)
 		case SegmentMetadataHistoryRouting:
 			retiredMeta = append(retiredMeta, ref)
 		default:
@@ -311,6 +314,7 @@ func VerifyActiveHistoryRoutingForRetiredContext(
 
 	var activeAccount []SegmentRef
 	var activeStorage []SegmentRef
+	var activeAuxKV []SegmentRef
 	var activeMeta []SegmentRef
 	verified := 0
 	for _, ref := range manifest.Segments {
@@ -344,6 +348,10 @@ func VerifyActiveHistoryRoutingForRetiredContext(
 		case SegmentStorageHistoryRouting:
 			if len(retiredStorage) > 0 {
 				activeStorage = append(activeStorage, ref)
+			}
+		case SegmentAuxiliaryKVHistoryRouting:
+			if len(retiredAuxKV) > 0 {
+				activeAuxKV = append(activeAuxKV, ref)
 			}
 		case SegmentMetadataHistoryRouting:
 			if len(retiredMeta) > 0 {
@@ -383,6 +391,24 @@ func VerifyActiveHistoryRoutingForRetiredContext(
 				return err
 			}
 			reader, err := openStorageHistoryRouting(ctx, dir, ref)
+			if err != nil {
+				return err
+			}
+			_ = reader.Close()
+			verified++
+		}
+	}
+
+	if len(retiredAuxKV) > 0 {
+		targetAuxKV := FilterOverlappingRefs(activeAuxKV, retiredAuxKV)
+		for _, ref := range targetAuxKV {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := checkSegmentFileMetadataContext(ctx, dir, ref, true); err != nil {
+				return err
+			}
+			reader, err := openAuxKVHistoryRouting(ctx, dir, ref)
 			if err != nil {
 				return err
 			}

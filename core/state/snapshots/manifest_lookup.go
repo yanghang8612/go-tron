@@ -27,6 +27,7 @@ type manifestLookup struct {
 	metadataRouting        []uint32 // ascending FromTxNum order of SegmentMetadataHistoryRouting refs
 	accountRouting         []uint32 // ascending FromTxNum order of SegmentAccountHistoryRouting refs
 	storageRouting         []uint32 // ascending FromTxNum order of SegmentStorageHistoryRouting refs
+	auxKVRouting           []uint32 // ascending FromTxNum order of SegmentAuxiliaryKVHistoryRouting refs
 	systemRoutingRow       int32    // -1 none, -2 multiple, >=0 row
 	smallSystemRoutingRow  int32    // -1 none, -2 multiple, >=0 row
 	txRangeHistoryOnce     sync.Once
@@ -222,6 +223,8 @@ func (index *manifestLookup) ensureRouting(m *Manifest) {
 				index.accountRouting = append(index.accountRouting, uint32(i))
 			case SegmentStorageHistoryRouting:
 				index.storageRouting = append(index.storageRouting, uint32(i))
+			case SegmentAuxiliaryKVHistoryRouting:
+				index.auxKVRouting = append(index.auxKVRouting, uint32(i))
 			case SegmentSystemHistoryRouting:
 				if index.systemRoutingRow == -1 {
 					index.systemRoutingRow = int32(i)
@@ -272,6 +275,18 @@ func (index *manifestLookup) ensureRouting(m *Manifest) {
 				return int(a) - int(b)
 			})
 		}
+		if len(index.auxKVRouting) > 1 {
+			slices.SortFunc(index.auxKVRouting, func(a, b uint32) int {
+				left, right := m.Segments[a].FromTxNum, m.Segments[b].FromTxNum
+				if left < right {
+					return -1
+				}
+				if left > right {
+					return 1
+				}
+				return int(a) - int(b)
+			})
+		}
 	})
 }
 
@@ -297,6 +312,14 @@ func manifestStorageRoutingRows(m *Manifest) ([]uint32, bool) {
 	}
 	m.lookup.ensureRouting(m)
 	return m.lookup.storageRouting, true
+}
+
+func manifestAuxKVRoutingRows(m *Manifest) ([]uint32, bool) {
+	if m == nil || m.lookup == nil {
+		return nil, false
+	}
+	m.lookup.ensureRouting(m)
+	return m.lookup.auxKVRouting, true
 }
 
 func manifestSystemRoutingRef(m *Manifest) (*SegmentRef, bool) {

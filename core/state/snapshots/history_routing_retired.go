@@ -48,6 +48,8 @@ func historyRoutingRetiredObject(ref SegmentRef) bool {
 		prefix = "account-routing"
 	case SegmentStorageHistoryRouting:
 		prefix = "storage-routing"
+	case SegmentAuxiliaryKVHistoryRouting:
+		prefix = "aux-kv-routing"
 	default:
 		return false
 	}
@@ -333,6 +335,8 @@ func historyRoutingMagicMatches(kind SegmentKind, magic []byte) bool {
 		return bytes.Equal(magic, accountRoutingMagic[:]) || bytes.Equal(magic, accountRoutingMagicV2[:])
 	case SegmentStorageHistoryRouting:
 		return bytes.Equal(magic, storageRoutingMagic[:])
+	case SegmentAuxiliaryKVHistoryRouting:
+		return bytes.Equal(magic, auxKVRoutingMagic[:])
 	case SegmentSystemHistoryRouting:
 		return bytes.Equal(magic, systemHistoryRoutingMagic[:])
 	default:
@@ -351,6 +355,7 @@ func parseHistoryRoutingFilename(name string) (SegmentKind, bool) {
 	}{
 		{"account-routing-", SegmentAccountHistoryRouting},
 		{"storage-routing-", SegmentStorageHistoryRouting},
+		{"aux-kv-routing-", SegmentAuxiliaryKVHistoryRouting},
 		{"system-routing-", SegmentSystemHistoryRouting},
 		{"metadata-routing-", SegmentMetadataHistoryRouting},
 		{"small-system-routing-", SegmentSmallSystemHistoryRouting},

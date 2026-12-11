@@ -35,6 +35,10 @@ const (
 	// shared across open storage-history-routing shard readers.
 	DefaultImmutableStorageRoutingPageBytes = 32 << 20
 
+	// DefaultImmutableAuxKVRoutingPageBytes bounds verified 4 KiB leaf pages
+	// shared across open auxiliary-kv-history-routing shard readers.
+	DefaultImmutableAuxKVRoutingPageBytes = 16 << 20
+
 	// DefaultImmutableAccessorCacheReaders bounds simultaneously open read-only
 	// .kv accessor descriptors retained across cold-history queries.
 	DefaultImmutableAccessorCacheReaders = 2048
@@ -54,9 +58,11 @@ const (
 
 	immutableAccountRoutingMaxOpenFiles      = 64
 	immutableStorageRoutingMaxOpenFiles      = 512
+	immutableAuxKVRoutingMaxOpenFiles        = 256
 	immutableAccountRoutingDirPageMin        = 64
 	immutableAccountRoutingDirPageMax        = 512
 	immutableStorageRoutingDirPageMax        = 4096
+	immutableAuxKVRoutingDirPageMax          = 2048
 	immutableAccountRoutingLeafPageMin       = 64
 	immutableSystemRoutingFullDecodeMaxBytes = 4 << 20
 	immutableAccessorCacheBlocks             = 4
@@ -81,6 +87,9 @@ var (
 	immutableCacheStorageHits     = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/storage_routing/hits", nil)
 	immutableCacheStorageMisses   = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/storage_routing/misses", nil)
 	immutableCacheStorageOpenFDs  = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/storage_routing/open_fds", nil)
+	immutableCacheAuxKVHits       = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/aux_kv_routing/hits", nil)
+	immutableCacheAuxKVMisses     = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/aux_kv_routing/misses", nil)
+	immutableCacheAuxKVOpenFDs    = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/aux_kv_routing/open_fds", nil)
 	immutableCacheAccessorHits    = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/accessor/hits", nil)
 	immutableCacheAccessorMisses  = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/accessor/misses", nil)
 	immutableCacheAccessorOpenFDs = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/accessor/open_fds", nil)
@@ -101,6 +110,7 @@ type ImmutableReadCacheConfig struct {
 	SystemRoutingMaxBytes   int
 	AccountRoutingPageBytes int
 	StorageRoutingPageBytes int
+	AuxKVRoutingPageBytes   int
 	AccessorMaxReaders      int
 	AccessorMaxBytes        int
 	SegmentMaxReaders       int
@@ -116,6 +126,7 @@ func DefaultImmutableReadCacheConfig() ImmutableReadCacheConfig {
 		SystemRoutingMaxBytes:   DefaultImmutableSystemRoutingCacheBytes,
 		AccountRoutingPageBytes: DefaultImmutableAccountRoutingPageBytes,
 		StorageRoutingPageBytes: DefaultImmutableStorageRoutingPageBytes,
+		AuxKVRoutingPageBytes:   DefaultImmutableAuxKVRoutingPageBytes,
 		AccessorMaxReaders:      DefaultImmutableAccessorCacheReaders,
 		AccessorMaxBytes:        DefaultImmutableAccessorCacheBytes,
 		SegmentMaxReaders:       DefaultImmutableSegmentCacheReaders,
@@ -134,6 +145,7 @@ func (cfg ImmutableReadCacheConfig) TotalBudgetBytes() int {
 		norm.SystemRoutingMaxBytes,
 		norm.AccountRoutingPageBytes,
 		norm.StorageRoutingPageBytes,
+		norm.AuxKVRoutingPageBytes,
 		norm.AccessorMaxBytes,
 		norm.SegmentMaxBytes,
 		norm.DecodedBlockCacheBytes,
@@ -177,6 +189,7 @@ func ImmutableReadCacheConfigForHeapLimit(heapLimitBytes int64) ImmutableReadCac
 		SystemRoutingMaxBytes:   scale(def.SystemRoutingMaxBytes, 10<<20),
 		AccountRoutingPageBytes: scale(def.AccountRoutingPageBytes, 4<<20),
 		StorageRoutingPageBytes: scale(def.StorageRoutingPageBytes, 6<<20),
+		AuxKVRoutingPageBytes:   scale(def.AuxKVRoutingPageBytes, 4<<20),
 		AccessorMaxReaders:      scale(def.AccessorMaxReaders, 256),
 		AccessorMaxBytes:        scale(def.AccessorMaxBytes, 20<<20),
 		SegmentMaxReaders:       scale(def.SegmentMaxReaders, 32),
@@ -203,6 +216,9 @@ func normalizeImmutableReadCacheConfig(cfg ImmutableReadCacheConfig) ImmutableRe
 	}
 	if cfg.StorageRoutingPageBytes == 0 {
 		cfg.StorageRoutingPageBytes = DefaultImmutableStorageRoutingPageBytes
+	}
+	if cfg.AuxKVRoutingPageBytes == 0 {
+		cfg.AuxKVRoutingPageBytes = DefaultImmutableAuxKVRoutingPageBytes
 	}
 	if cfg.AccessorMaxReaders == 0 {
 		cfg.AccessorMaxReaders = DefaultImmutableAccessorCacheReaders
@@ -238,12 +254,17 @@ type ImmutableReadCacheStats struct {
 	AccountOpenFDs    int
 	AccountPageHits   uint64
 	AccountPageMisses uint64
-	StorageHits       uint64
-	StorageMisses     uint64
-	StorageOpenFDs    int
-	StoragePageHits   uint64
-	StoragePageMisses uint64
-	AccessorHits      uint64
+	StorageHits        uint64
+	StorageMisses      uint64
+	StorageOpenFDs     int
+	StoragePageHits    uint64
+	StoragePageMisses  uint64
+	AuxKVHits          uint64
+	AuxKVMisses        uint64
+	AuxKVOpenFDs       int
+	AuxKVPageHits      uint64
+	AuxKVPageMisses    uint64
+	AccessorHits       uint64
 	AccessorMisses    uint64
 	AccessorOpenFDs   int
 	AccessorBytes     int
@@ -344,6 +365,13 @@ type ImmutableReadCache struct {
 	storDirPages  *accountRoutingPageLRU
 	storLeafPages *accountRoutingPageLRU
 
+	auxEntries   map[immutableAccountRoutingKey]*list.Element
+	auxLRU       *list.List
+	auxByPath    map[string]map[immutableAccountRoutingKey]struct{}
+	auxPageMu    sync.Mutex
+	auxDirPages  *accountRoutingPageLRU
+	auxLeafPages *accountRoutingPageLRU
+
 	kvEntries map[immutableAccessorKey]*list.Element
 	kvLRU     *list.List
 	kvBytes   int
@@ -372,6 +400,10 @@ type ImmutableReadCache struct {
 	statsStorMisses     atomic.Uint64
 	statsStorPageHits   atomic.Uint64
 	statsStorPageMisses atomic.Uint64
+	statsAuxHits        atomic.Uint64
+	statsAuxMisses      atomic.Uint64
+	statsAuxPageHits    atomic.Uint64
+	statsAuxPageMisses  atomic.Uint64
 	statsKVHits         atomic.Uint64
 	statsKVMisses       atomic.Uint64
 	statsSegHits        atomic.Uint64
@@ -454,6 +486,12 @@ func newImmutableReadCache(dir string, cfg ImmutableReadCacheConfig) *ImmutableR
 		storLeafCap = max(immutableAccountRoutingLeafPageMin, norm.StorageRoutingPageBytes/storageRoutingPageBytes)
 		storDirCap = min(immutableStorageRoutingDirPageMax, max(immutableAccountRoutingDirPageMin, storLeafCap/2))
 	}
+	auxLeafCap := 1
+	auxDirCap := 1
+	if norm.AuxKVRoutingPageBytes > 0 {
+		auxLeafCap = max(immutableAccountRoutingLeafPageMin, norm.AuxKVRoutingPageBytes/hashedRoutingPageBytes)
+		auxDirCap = min(immutableAuxKVRoutingDirPageMax, max(immutableAccountRoutingDirPageMin, auxLeafCap/2))
+	}
 	c := &ImmutableReadCache{
 		dir:           filepath.Clean(dir),
 		cfg:           norm,
@@ -473,6 +511,11 @@ func newImmutableReadCache(dir string, cfg ImmutableReadCacheConfig) *ImmutableR
 		storByPath:    make(map[string]map[immutableAccountRoutingKey]struct{}),
 		storDirPages:  newAccountRoutingPageLRU(storDirCap),
 		storLeafPages: newAccountRoutingPageLRU(storLeafCap),
+		auxEntries:    make(map[immutableAccountRoutingKey]*list.Element),
+		auxLRU:        list.New(),
+		auxByPath:     make(map[string]map[immutableAccountRoutingKey]struct{}),
+		auxDirPages:   newAccountRoutingPageLRU(auxDirCap),
+		auxLeafPages:  newAccountRoutingPageLRU(auxLeafCap),
 		kvEntries:     make(map[immutableAccessorKey]*list.Element),
 		kvLRU:         list.New(),
 		kvByPath:      make(map[string]map[immutableAccessorKey]struct{}),
@@ -516,6 +559,11 @@ func (c *ImmutableReadCache) Stats() ImmutableReadCacheStats {
 		StorageOpenFDs:     len(c.storEntries),
 		StoragePageHits:    c.statsStorPageHits.Load(),
 		StoragePageMisses:  c.statsStorPageMisses.Load(),
+		AuxKVHits:          c.statsAuxHits.Load(),
+		AuxKVMisses:        c.statsAuxMisses.Load(),
+		AuxKVOpenFDs:       len(c.auxEntries),
+		AuxKVPageHits:      c.statsAuxPageHits.Load(),
+		AuxKVPageMisses:    c.statsAuxPageMisses.Load(),
 		AccessorHits:       c.statsKVHits.Load(),
 		AccessorMisses:     c.statsKVMisses.Load(),
 		AccessorOpenFDs:    len(c.kvEntries),
@@ -572,9 +620,9 @@ func (c *ImmutableReadCache) Close() error {
 	c.accPageMu.Unlock()
 
 	for k, elem := range c.storEntries {
-		entry := elem.Value.(*cachedStorageRouting)
+		entry := elem.Value.(*cachedHashedRouting)
 		delete(c.storEntries, k)
-		if fn := c.retireStorageLocked(entry); fn != nil {
+		if fn := c.retireHashedLocked(entry); fn != nil {
 			closers = append(closers, fn)
 		}
 	}
@@ -584,6 +632,20 @@ func (c *ImmutableReadCache) Close() error {
 	c.storDirPages.reset()
 	c.storLeafPages.reset()
 	c.storPageMu.Unlock()
+
+	for k, elem := range c.auxEntries {
+		entry := elem.Value.(*cachedHashedRouting)
+		delete(c.auxEntries, k)
+		if fn := c.retireHashedLocked(entry); fn != nil {
+			closers = append(closers, fn)
+		}
+	}
+	c.auxLRU.Init()
+	clear(c.auxByPath)
+	c.auxPageMu.Lock()
+	c.auxDirPages.reset()
+	c.auxLeafPages.reset()
+	c.auxPageMu.Unlock()
 
 	for k, elem := range c.kvEntries {
 		entry := elem.Value.(*cachedAccessorReader)
@@ -675,6 +737,16 @@ func (c *ImmutableReadCache) EvictPath(relPath string) {
 		}
 		delete(c.storByPath, relPath)
 	}
+	if keys := c.auxByPath[relPath]; len(keys) > 0 {
+		for k := range keys {
+			if elem, ok := c.auxEntries[k]; ok {
+				if fn := c.removeAuxElemLocked(elem); fn != nil {
+					closers = append(closers, fn)
+				}
+			}
+		}
+		delete(c.auxByPath, relPath)
+	}
 	if keys := c.kvByPath[relPath]; len(keys) > 0 {
 		for k := range keys {
 			if elem, ok := c.kvEntries[k]; ok {
@@ -721,8 +793,9 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 	var (
 		activeMeta map[immutableMetadataRoutingKey]struct{}
 		activeSys  map[immutableSystemRoutingKey]struct{}
-		activeAcc  map[immutableAccountRoutingKey]struct{}
-		activeStor map[immutableAccountRoutingKey]struct{}
+		activeAcc   map[immutableAccountRoutingKey]struct{}
+		activeStor  map[immutableAccountRoutingKey]struct{}
+		activeAux   map[immutableAccountRoutingKey]struct{}
 		activeKV    map[immutableAccessorKey]struct{}
 		activeSeg   map[immutableAccessorKey]struct{}
 		activeEvLog map[immutableAccessorKey]struct{}
@@ -733,11 +806,12 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 		hasSys := len(c.sysEntries) > 0
 		hasAcc := len(c.accEntries) > 0
 		hasStor := len(c.storEntries) > 0
+		hasAux := len(c.auxEntries) > 0
 		hasKV := len(c.kvEntries) > 0
 		hasSeg := len(c.segEntries) > 0
 		hasEvLog := len(c.evLogEntries) > 0
 		c.mu.Unlock()
-		if !hasMeta && !hasSys && !hasAcc && !hasStor && !hasKV && !hasSeg && !hasEvLog {
+		if !hasMeta && !hasSys && !hasAcc && !hasStor && !hasAux && !hasKV && !hasSeg && !hasEvLog {
 			return
 		}
 		if hasMeta {
@@ -751,6 +825,9 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 		}
 		if hasStor {
 			activeStor = make(map[immutableAccountRoutingKey]struct{})
+		}
+		if hasAux {
+			activeAux = make(map[immutableAccountRoutingKey]struct{})
 		}
 		if hasKV {
 			activeKV = make(map[immutableAccessorKey]struct{})
@@ -778,6 +855,10 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 			case SegmentStorageHistoryRouting:
 				if hasStor {
 					activeStor[makeImmutableAccountRoutingKey(ref)] = struct{}{}
+				}
+			case SegmentAuxiliaryKVHistoryRouting:
+				if hasAux {
+					activeAux[makeImmutableAccountRoutingKey(ref)] = struct{}{}
 				}
 			case SegmentAccessor:
 				if hasKV && ref.normalizedDataset() == SegmentDatasetStateDomainChange {
@@ -821,6 +902,13 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 			}
 		}
 	}
+	for k, elem := range c.auxEntries {
+		if _, ok := activeAux[k]; !ok {
+			if fn := c.removeAuxElemLocked(elem); fn != nil {
+				closers = append(closers, fn)
+			}
+		}
+	}
 	for k, elem := range c.kvEntries {
 		if _, ok := activeKV[k]; !ok {
 			if fn := c.removeKVElemLocked(elem); fn != nil {
@@ -855,6 +943,7 @@ func (c *ImmutableReadCache) updateGaugesLocked() {
 	immutableCacheSystemBytes.Update(int64(c.sysBytes))
 	immutableCacheAccountOpenFDs.Update(int64(len(c.accEntries)))
 	immutableCacheStorageOpenFDs.Update(int64(len(c.storEntries)))
+	immutableCacheAuxKVOpenFDs.Update(int64(len(c.auxEntries)))
 	immutableCacheAccessorOpenFDs.Update(int64(len(c.kvEntries)))
 	immutableCacheAccessorBytes.Update(int64(c.kvBytes))
 	immutableCacheSegmentOpenFDs.Update(int64(len(c.segEntries)))
@@ -1584,13 +1673,19 @@ func (c *ImmutableReadCache) removeAccElemLocked(elem *list.Element) func() erro
 	return c.retireAccountLocked(entry)
 }
 
-// --- Storage history routing shared reader + bounded verified 4KiB page cache ---
+// --- Hashed history routing (storage & aux-KV) shared reader + bounded verified 4KiB page cache ---
 
-type cachedStorageRouting struct {
-	key      immutableAccountRoutingKey
-	file     *os.File
-	metadata *storageRoutingMetadata
-	parent   *ImmutableReadCache
+type cachedHashedRouting struct {
+	family      *hashedRoutingFamily
+	key         immutableAccountRoutingKey
+	file        *os.File
+	metadata    *hashedRoutingMetadata
+	parent      *ImmutableReadCache
+	pageMu      *sync.Mutex
+	dirPages    *accountRoutingPageLRU
+	leafPages   *accountRoutingPageLRU
+	pageHits    *atomic.Uint64
+	pageMisses  *atomic.Uint64
 
 	// Guarded by parent.mu:
 	refs    int
@@ -1598,90 +1693,90 @@ type cachedStorageRouting struct {
 	closed  bool
 }
 
-func (r *cachedStorageRouting) directory(ctx context.Context, index uint64) ([]byte, error) {
+func (r *cachedHashedRouting) directory(ctx context.Context, index uint64) ([]byte, error) {
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
 	h := r.metadata.header
 	if index >= h.directories {
-		return nil, errStorageRoutingCorrupt
+		return nil, r.family.corruptErr
 	}
 	pageKey := immutableAccountPageKey{shard: r.key, index: index}
-	r.parent.storPageMu.Lock()
-	if page, ok := r.parent.storDirPages.get(pageKey); ok {
-		r.parent.storPageMu.Unlock()
-		r.parent.statsStorPageHits.Add(1)
+	r.pageMu.Lock()
+	if page, ok := r.dirPages.get(pageKey); ok {
+		r.pageMu.Unlock()
+		r.pageHits.Add(1)
 		return page, nil
 	}
-	r.parent.storPageMu.Unlock()
-	r.parent.statsStorPageMisses.Add(1)
-	page := make([]byte, storageRoutingPageBytes)
-	off := h.metadataBytes() + index*storageRoutingPageBytes
+	r.pageMu.Unlock()
+	r.pageMisses.Add(1)
+	page := make([]byte, hashedRoutingPageBytes)
+	off := h.metadataBytes() + index*hashedRoutingPageBytes
 	if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
 		return nil, err
 	}
-	if err := validateStorageRoutingDirectoryPage(r.metadata, index, page); err != nil {
+	if err := validateHashedRoutingDirectoryPage(r.metadata, index, page, r.family.corruptErr); err != nil {
 		return nil, err
 	}
-	r.parent.storPageMu.Lock()
-	r.parent.storDirPages.put(pageKey, page)
-	r.parent.storPageMu.Unlock()
+	r.pageMu.Lock()
+	r.dirPages.put(pageKey, page)
+	r.pageMu.Unlock()
 	return page, nil
 }
 
-func (r *cachedStorageRouting) page(ctx context.Context, index uint64) ([]byte, error) {
+func (r *cachedHashedRouting) page(ctx context.Context, index uint64) ([]byte, error) {
 	return r.pageWithDir(ctx, index, nil)
 }
 
-func (r *cachedStorageRouting) pageWithDir(ctx context.Context, index uint64, dir []byte) ([]byte, error) {
+func (r *cachedHashedRouting) pageWithDir(ctx context.Context, index uint64, dir []byte) ([]byte, error) {
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
 	h := r.metadata.header
 	if index >= h.pages {
-		return nil, errStorageRoutingCorrupt
+		return nil, r.family.corruptErr
 	}
 	pageKey := immutableAccountPageKey{shard: r.key, index: index}
-	r.parent.storPageMu.Lock()
-	if page, ok := r.parent.storLeafPages.get(pageKey); ok {
-		r.parent.storPageMu.Unlock()
-		r.parent.statsStorPageHits.Add(1)
+	r.pageMu.Lock()
+	if page, ok := r.leafPages.get(pageKey); ok {
+		r.pageMu.Unlock()
+		r.pageHits.Add(1)
 		return page, nil
 	}
-	r.parent.storPageMu.Unlock()
-	r.parent.statsStorPageMisses.Add(1)
-	if len(dir) != storageRoutingPageBytes {
+	r.pageMu.Unlock()
+	r.pageMisses.Add(1)
+	if len(dir) != hashedRoutingPageBytes {
 		var err error
-		dir, err = r.directory(ctx, index/storageRoutingDirectoryEntries)
+		dir, err = r.directory(ctx, index/hashedRoutingDirectoryEntries)
 		if err != nil {
 			return nil, err
 		}
 	}
-	page := make([]byte, storageRoutingPageBytes)
-	off := h.metadataBytes() + h.directories*storageRoutingPageBytes + index*storageRoutingPageBytes
+	page := make([]byte, hashedRoutingPageBytes)
+	off := h.metadataBytes() + h.directories*hashedRoutingPageBytes + index*hashedRoutingPageBytes
 	if _, err := (contextReaderAt{ctx: ctx, r: r.file}).ReadAt(page, int64(off)); err != nil {
 		return nil, err
 	}
-	if err := validateStorageRoutingDataPage(r.metadata, dir, index, page); err != nil {
+	if err := validateHashedRoutingDataPage(r.metadata, dir, index, page, r.family.corruptErr); err != nil {
 		return nil, err
 	}
-	r.parent.storPageMu.Lock()
-	r.parent.storLeafPages.put(pageKey, page)
-	r.parent.storPageMu.Unlock()
+	r.pageMu.Lock()
+	r.leafPages.put(pageKey, page)
+	r.pageMu.Unlock()
 	return page, nil
 }
 
-func (r *cachedStorageRouting) lookup(ctx context.Context, keyHash [storageRoutingKeyHashBytes]byte) (uint64, uint64, bool, error) {
-	return lookupStorageRoutingInMetaAndPagesWithDir(ctx, r.metadata, r.directory, r.pageWithDir, keyHash)
+func (r *cachedHashedRouting) lookup(ctx context.Context, keyHash [hashedRoutingKeyHashBytes]byte) (uint64, uint64, bool, error) {
+	return lookupHashedRoutingInMetaAndPagesWithDir(ctx, r.metadata, r.directory, r.pageWithDir, keyHash, r.family.corruptErr)
 }
 
-type borrowedStorageRouting struct {
+type borrowedHashedRouting struct {
 	cache  *ImmutableReadCache
-	entry  *cachedStorageRouting
+	entry  *cachedHashedRouting
 	closed atomic.Bool
 }
 
-func (b *borrowedStorageRouting) coveredSourceIndex(id [32]byte) (uint16, bool) {
+func (b *borrowedHashedRouting) coveredSourceIndex(id [32]byte) (uint16, bool) {
 	if b == nil || b.entry == nil || b.entry.metadata == nil {
 		return 0, false
 	}
@@ -1689,47 +1784,111 @@ func (b *borrowedStorageRouting) coveredSourceIndex(id [32]byte) (uint16, bool) 
 	return idx, ok
 }
 
-func (b *borrowedStorageRouting) lookup(ctx context.Context, keyHash [storageRoutingKeyHashBytes]byte) (uint64, uint64, bool, error) {
+func (b *borrowedHashedRouting) lookup(ctx context.Context, keyHash [hashedRoutingKeyHashBytes]byte) (uint64, uint64, bool, error) {
 	if b == nil || b.entry == nil || b.closed.Load() {
 		return 0, 0, false, os.ErrClosed
 	}
 	return b.entry.lookup(ctx, keyHash)
 }
 
-func (b *borrowedStorageRouting) Close() error {
+func (b *borrowedHashedRouting) Close() error {
 	if b == nil || b.entry == nil || !b.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	return b.cache.releaseStorageRouting(b.entry)
+	return b.cache.releaseHashedRouting(b.entry)
 }
 
 func (c *ImmutableReadCache) acquireStorageRouting(ctx context.Context, dir string, ref SegmentRef) (storageHistoryRoutingLookup, error) {
+	return c.acquireHashedRouting(ctx, &storageHistoryRoutingFamily, dir, ref)
+}
+
+func (c *ImmutableReadCache) acquireAuxKVRouting(ctx context.Context, dir string, ref SegmentRef) (auxKVHistoryRoutingLookup, error) {
+	return c.acquireHashedRouting(ctx, &auxKVHistoryRoutingFamily, dir, ref)
+}
+
+func (c *ImmutableReadCache) acquireHashedRouting(ctx context.Context, family *hashedRoutingFamily, dir string, ref SegmentRef) (hashedRoutingLookup, error) {
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
-	if c == nil || c.cfg.StorageRoutingPageBytes <= 0 {
-		return openStorageHistoryRouting(ctx, dir, ref)
+	var (
+		pageBudget  int
+		maxOpenFDs  int
+		entries     map[immutableAccountRoutingKey]*list.Element
+		lruList     *list.List
+		byPath      map[string]map[immutableAccountRoutingKey]struct{}
+		pageMu      *sync.Mutex
+		dirPages    *accountRoutingPageLRU
+		leafPages   *accountRoutingPageLRU
+		statsHits   *atomic.Uint64
+		statsMisses *atomic.Uint64
+		pageHits    *atomic.Uint64
+		pageMisses  *atomic.Uint64
+		hitsMetric  *metrics.Counter
+		missMetric  *metrics.Counter
+		openGauge   *metrics.Gauge
+		removeElem  func(*list.Element) func() error
+	)
+	if c != nil {
+		switch family.kind {
+		case SegmentAuxiliaryKVHistoryRouting:
+			pageBudget = c.cfg.AuxKVRoutingPageBytes
+			maxOpenFDs = immutableAuxKVRoutingMaxOpenFiles
+			entries = c.auxEntries
+			lruList = c.auxLRU
+			byPath = c.auxByPath
+			pageMu = &c.auxPageMu
+			dirPages = c.auxDirPages
+			leafPages = c.auxLeafPages
+			statsHits = &c.statsAuxHits
+			statsMisses = &c.statsAuxMisses
+			pageHits = &c.statsAuxPageHits
+			pageMisses = &c.statsAuxPageMisses
+			hitsMetric = immutableCacheAuxKVHits
+			missMetric = immutableCacheAuxKVMisses
+			openGauge = immutableCacheAuxKVOpenFDs
+			removeElem = c.removeAuxElemLocked
+		default:
+			pageBudget = c.cfg.StorageRoutingPageBytes
+			maxOpenFDs = immutableStorageRoutingMaxOpenFiles
+			entries = c.storEntries
+			lruList = c.storLRU
+			byPath = c.storByPath
+			pageMu = &c.storPageMu
+			dirPages = c.storDirPages
+			leafPages = c.storLeafPages
+			statsHits = &c.statsStorHits
+			statsMisses = &c.statsStorMisses
+			pageHits = &c.statsStorPageHits
+			pageMisses = &c.statsStorPageMisses
+			hitsMetric = immutableCacheStorageHits
+			missMetric = immutableCacheStorageMisses
+			openGauge = immutableCacheStorageOpenFDs
+			removeElem = c.removeStorElemLocked
+		}
+	}
+	if c == nil || pageBudget <= 0 {
+		return family.open(ctx, dir, ref)
 	}
 	key := makeImmutableAccountRoutingKey(ref)
 	c.mu.Lock()
 	if !c.closed {
-		if elem, ok := c.storEntries[key]; ok {
-			entry := elem.Value.(*cachedStorageRouting)
+		if elem, ok := entries[key]; ok {
+			entry := elem.Value.(*cachedHashedRouting)
 			if !entry.retired {
 				entry.refs++
-				c.storLRU.MoveToFront(elem)
+				lruList.MoveToFront(elem)
 				c.mu.Unlock()
-				c.statsStorHits.Add(1)
-				immutableCacheStorageHits.Inc(1)
-				return &borrowedStorageRouting{cache: c, entry: entry}, nil
+				statsHits.Add(1)
+				hitsMetric.Inc(1)
+				return &borrowedHashedRouting{cache: c, entry: entry}, nil
 			}
 		}
 	}
 	c.mu.Unlock()
 
-	c.statsStorMisses.Add(1)
-	immutableCacheStorageMisses.Inc(1)
-	opened, err := openStorageHistoryRouting(ctx, dir, ref)
+	statsMisses.Add(1)
+	missMetric.Inc(1)
+	opened, err := family.open(ctx, dir, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -1740,48 +1899,54 @@ func (c *ImmutableReadCache) acquireStorageRouting(ctx context.Context, dir stri
 		c.mu.Unlock()
 		return opened, nil
 	}
-	if elem, ok := c.storEntries[key]; ok {
-		existing := elem.Value.(*cachedStorageRouting)
+	if elem, ok := entries[key]; ok {
+		existing := elem.Value.(*cachedHashedRouting)
 		if !existing.retired {
 			existing.refs++
-			c.storLRU.MoveToFront(elem)
+			lruList.MoveToFront(elem)
 			c.mu.Unlock()
 			_ = opened.Close()
-			return &borrowedStorageRouting{cache: c, entry: existing}, nil
+			return &borrowedHashedRouting{cache: c, entry: existing}, nil
 		}
 	}
-	for c.storLRU.Len() >= immutableStorageRoutingMaxOpenFiles {
-		if fn := c.removeStorElemLocked(c.storLRU.Back()); fn != nil {
+	for lruList.Len() >= maxOpenFDs {
+		if fn := removeElem(lruList.Back()); fn != nil {
 			closers = append(closers, fn)
 		}
 		c.recordEvictionLocked()
 	}
-	entry := &cachedStorageRouting{
-		key:      key,
-		file:     opened.file,
-		metadata: opened.metadata,
-		parent:   c,
-		refs:     1,
+	entry := &cachedHashedRouting{
+		family:     family,
+		key:        key,
+		file:       opened.file,
+		metadata:   opened.metadata,
+		parent:     c,
+		pageMu:     pageMu,
+		dirPages:   dirPages,
+		leafPages:  leafPages,
+		pageHits:   pageHits,
+		pageMisses: pageMisses,
+		refs:       1,
 	}
 	opened.file = nil
-	elem := c.storLRU.PushFront(entry)
-	c.storEntries[key] = elem
-	set := c.storByPath[key.path]
+	elem := lruList.PushFront(entry)
+	entries[key] = elem
+	set := byPath[key.path]
 	if set == nil {
 		set = make(map[immutableAccountRoutingKey]struct{})
-		c.storByPath[key.path] = set
+		byPath[key.path] = set
 	}
 	set[key] = struct{}{}
-	immutableCacheStorageOpenFDs.Update(int64(len(c.storEntries)))
+	openGauge.Update(int64(len(entries)))
 	c.mu.Unlock()
 
 	for _, fn := range closers {
 		_ = fn()
 	}
-	return &borrowedStorageRouting{cache: c, entry: entry}, nil
+	return &borrowedHashedRouting{cache: c, entry: entry}, nil
 }
 
-func (c *ImmutableReadCache) releaseStorageRouting(entry *cachedStorageRouting) error {
+func (c *ImmutableReadCache) releaseHashedRouting(entry *cachedHashedRouting) error {
 	var closeFn func() error
 	c.mu.Lock()
 	entry.refs--
@@ -1798,7 +1963,7 @@ func (c *ImmutableReadCache) releaseStorageRouting(entry *cachedStorageRouting) 
 	return nil
 }
 
-func (c *ImmutableReadCache) retireStorageLocked(entry *cachedStorageRouting) func() error {
+func (c *ImmutableReadCache) retireHashedLocked(entry *cachedHashedRouting) func() error {
 	entry.retired = true
 	if entry.refs == 0 && !entry.closed {
 		entry.closed = true
@@ -1810,7 +1975,7 @@ func (c *ImmutableReadCache) retireStorageLocked(entry *cachedStorageRouting) fu
 }
 
 func (c *ImmutableReadCache) removeStorElemLocked(elem *list.Element) func() error {
-	entry := elem.Value.(*cachedStorageRouting)
+	entry := elem.Value.(*cachedHashedRouting)
 	c.storLRU.Remove(elem)
 	delete(c.storEntries, entry.key)
 	if set := c.storByPath[entry.key.path]; set != nil {
@@ -1819,7 +1984,20 @@ func (c *ImmutableReadCache) removeStorElemLocked(elem *list.Element) func() err
 			delete(c.storByPath, entry.key.path)
 		}
 	}
-	return c.retireStorageLocked(entry)
+	return c.retireHashedLocked(entry)
+}
+
+func (c *ImmutableReadCache) removeAuxElemLocked(elem *list.Element) func() error {
+	entry := elem.Value.(*cachedHashedRouting)
+	c.auxLRU.Remove(elem)
+	delete(c.auxEntries, entry.key)
+	if set := c.auxByPath[entry.key.path]; set != nil {
+		delete(set, entry.key)
+		if len(set) == 0 {
+			delete(c.auxByPath, entry.key.path)
+		}
+	}
+	return c.retireHashedLocked(entry)
 }
 
 // --- Hot .kv binary accessor reader cache (FD-bounded, ref-counted) ---

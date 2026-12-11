@@ -218,14 +218,16 @@ func hasPotentialIdleHistoryRouting(manifest *Manifest, now, systemNotBefore tim
 	var historyCount int
 	var minHistoryFrom uint64 = ^uint64(0)
 	var maxHistoryTo uint64
-	var smallSeen, metaSeen, sysSeen, accSeen, storSeen bool
-	var smallMaxTo, metaMaxTo, sysMaxTo, accMaxTo, storMaxTo uint64
+	var smallSeen, metaSeen, sysSeen, accSeen, storSeen, auxSeen bool
+	var smallMaxTo, metaMaxTo, sysMaxTo, accMaxTo, storMaxTo, auxMaxTo uint64
 	var smallMetaPages int
 	var metaMinFrom uint64 = ^uint64(0)
 	var accMinFrom uint64 = ^uint64(0)
 	var storMinFrom uint64 = ^uint64(0)
+	var auxMinFrom uint64 = ^uint64(0)
 	var accShards [][2]uint64
 	var storShards [][2]uint64
+	var auxShards [][2]uint64
 	for _, ref := range manifest.Segments {
 		if ref.normalizedDataset() != SegmentDatasetStateDomainChange {
 			continue
@@ -278,6 +280,15 @@ func hasPotentialIdleHistoryRouting(manifest *Manifest, now, systemNotBefore tim
 				storMaxTo = ref.ToTxNum
 			}
 			storShards = append(storShards, [2]uint64{ref.FromTxNum, ref.ToTxNum})
+		case SegmentAuxiliaryKVHistoryRouting:
+			auxSeen = true
+			if ref.FromTxNum < auxMinFrom {
+				auxMinFrom = ref.FromTxNum
+			}
+			if ref.ToTxNum > auxMaxTo {
+				auxMaxTo = ref.ToTxNum
+			}
+			auxShards = append(auxShards, [2]uint64{ref.FromTxNum, ref.ToTxNum})
 		}
 	}
 	if historyCount == 0 {
@@ -321,7 +332,10 @@ func hasPotentialIdleHistoryRouting(manifest *Manifest, now, systemNotBefore tim
 	storagePending := (!storSeen && historyCount >= systemHistoryRoutingMaxNewSources) ||
 		(storSeen && (storMaxTo < maxHistoryTo || storMinFrom > minHistoryFrom)) ||
 		shardsHaveUncoveredGap(storShards)
-	if familyPending(smallSeen, smallMaxTo) || metaPending || accountPending || storagePending {
+	auxKVPending := (!auxSeen && historyCount >= systemHistoryRoutingMaxNewSources) ||
+		(auxSeen && (auxMaxTo < maxHistoryTo || auxMinFrom > minHistoryFrom)) ||
+		shardsHaveUncoveredGap(auxShards)
+	if familyPending(smallSeen, smallMaxTo) || metaPending || accountPending || storagePending || auxKVPending {
 		return true
 	}
 	return !now.Before(systemNotBefore) && familyPending(sysSeen, sysMaxTo)
@@ -385,7 +399,7 @@ func manifestHasHeavyRoutingOrStep1Backlog(manifest *Manifest, canCompact bool) 
 		step1    bool
 	}
 	var history []histSpan
-	var accShards, storShards [][2]uint64
+	var accShards, storShards, auxShards [][2]uint64
 	sorted := true
 	for _, ref := range manifest.Segments {
 		if ref.normalizedDataset() != SegmentDatasetStateDomainChange {
@@ -405,6 +419,8 @@ func manifestHasHeavyRoutingOrStep1Backlog(manifest *Manifest, canCompact bool) 
 			accShards = append(accShards, [2]uint64{ref.FromTxNum, ref.ToTxNum})
 		case SegmentStorageHistoryRouting:
 			storShards = append(storShards, [2]uint64{ref.FromTxNum, ref.ToTxNum})
+		case SegmentAuxiliaryKVHistoryRouting:
+			auxShards = append(auxShards, [2]uint64{ref.FromTxNum, ref.ToTxNum})
 		}
 	}
 	if len(history) == 0 {
@@ -449,7 +465,7 @@ func manifestHasHeavyRoutingOrStep1Backlog(manifest *Manifest, canCompact bool) 
 		}
 		return false
 	}
-	return shardsHaveBacklog(accShards) || shardsHaveBacklog(storShards)
+	return shardsHaveBacklog(accShards) || shardsHaveBacklog(storShards) || shardsHaveBacklog(auxShards)
 }
 
 func (r *Runner) smallSystemRoutingMinTipSources(busy bool) (int, error) {
@@ -741,13 +757,18 @@ func (r *Runner) refreshHeavyHistoryRouting(ctx context.Context, busy bool, rout
 		b, e := refreshStorageHistoryRoutingContext(ctx, r.cfg.Dir, busy)
 		return b, false, e
 	}
-	// Round-robin sharded account and sharded slot-level storage routing FIRST
-	// so neither starves while deep-cold history backlog drains. Only fall back
-	// to legacy system-routing (capped at 64 MiB / 1M keys and superseded by
-	// small-system + metadata + account + storage) when both account and
-	// storage have no immediate work. Respect a fresh expansion denial
-	// immediately rather than starting another heavy routing job in the same pass.
-	primary := []func() (bool, bool, error){runAccount, runStorage}
+	runAuxKV := func() (bool, bool, error) {
+		b, e := refreshAuxKVHistoryRoutingContext(ctx, r.cfg.Dir, busy)
+		return b, false, e
+	}
+	// Round-robin sharded account, slot-level storage, and auxiliary-KV routing
+	// FIRST so none starves while deep-cold history backlog drains. Only fall
+	// back to legacy system-routing (capped at 64 MiB / 1M keys and superseded
+	// by small-system + metadata + account + storage + auxiliary-kv) when all
+	// three primary sharded families have no immediate work. Respect a fresh
+	// expansion denial immediately rather than starting another heavy routing
+	// job in the same pass.
+	primary := []func() (bool, bool, error){runAccount, runStorage, runAuxKV}
 	start := r.compactionBudget.heavyRoutingTurn % len(primary)
 	for i := 0; i < len(primary); i++ {
 		idx := (start + i) % len(primary)

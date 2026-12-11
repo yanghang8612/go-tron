@@ -22,6 +22,7 @@ var (
 	heapCacheMemLimitGauge           = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/gomemlimit_bytes", nil)
 	heapCacheTotalBudgetGauge        = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/total_budget_bytes", nil)
 	heapCacheStorageRoutingGauge     = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/shared_storage_routing_bytes", nil)
+	heapCacheAuxKVRoutingGauge       = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/shared_aux_kv_routing_bytes", nil)
 	heapCacheAccountRoutingGauge     = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/shared_account_routing_bytes", nil)
 	heapCacheTxDirectoryGauge        = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/shared_tx_directory_bytes", nil)
 	heapCacheTxRunGauge              = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/shared_tx_run_bytes", nil)
@@ -43,6 +44,8 @@ type SnapshotHeapCacheBudget struct {
 	ManifestCacheBytes            uint64
 	StorageRoutingMetadataBytes   int
 	StorageRoutingMetadataEntries int
+	AuxKVRoutingMetadataBytes     int
+	AuxKVRoutingMetadataEntries   int
 	AccountRoutingMetadataBytes   int
 	AccountRoutingMetadataEntries int
 	SystemRoutingBytes            int
@@ -66,6 +69,8 @@ func DefaultSnapshotHeapCacheBudget() SnapshotHeapCacheBudget {
 		ManifestCacheBytes:            manifestCacheDefaultBytes,
 		StorageRoutingMetadataBytes:   storageRoutingSharedMetadataMaxBytes,
 		StorageRoutingMetadataEntries: storageRoutingSharedMetadataEntries,
+		AuxKVRoutingMetadataBytes:     auxKVRoutingSharedMetadataMaxBytes,
+		AuxKVRoutingMetadataEntries:   auxKVRoutingSharedMetadataEntries,
 		AccountRoutingMetadataBytes:   systemHistoryRoutingMaxBytes,
 		AccountRoutingMetadataEntries: accountRoutingSharedMetadataEntries,
 		SystemRoutingBytes:            systemHistoryRoutingMaxBytes,
@@ -87,6 +92,7 @@ func (b SnapshotHeapCacheBudget) computeTotalBytes() int64 {
 	return int64(b.ImmutableReadCache.TotalBudgetBytes()) +
 		int64(b.ManifestCacheBytes) +
 		int64(b.StorageRoutingMetadataBytes) +
+		int64(b.AuxKVRoutingMetadataBytes) +
 		int64(b.AccountRoutingMetadataBytes) +
 		int64(b.SystemRoutingBytes)*2 + // broad + small system routing
 		int64(b.MetadataRoutingPages)*metadataRoutingNominalPageBytes +
@@ -138,6 +144,8 @@ func SnapshotHeapCacheBudgetForHeapLimit(heapLimitBytes int64) SnapshotHeapCache
 		ManifestCacheBytes:            scaleUint64(def.ManifestCacheBytes, 16<<20),
 		StorageRoutingMetadataBytes:   scaleInt(def.StorageRoutingMetadataBytes, 16<<20),
 		StorageRoutingMetadataEntries: scaleInt(def.StorageRoutingMetadataEntries, 64),
+		AuxKVRoutingMetadataBytes:     scaleInt(def.AuxKVRoutingMetadataBytes, 8<<20),
+		AuxKVRoutingMetadataEntries:   scaleInt(def.AuxKVRoutingMetadataEntries, 32),
 		AccountRoutingMetadataBytes:   scaleInt(def.AccountRoutingMetadataBytes, 8<<20),
 		AccountRoutingMetadataEntries: scaleInt(def.AccountRoutingMetadataEntries, 32),
 		SystemRoutingBytes:            scaleInt(def.SystemRoutingBytes, 8<<20),
@@ -180,6 +188,7 @@ func ApplySnapshotHeapCacheBudgetForHeapLimit(heapLimitBytes int64) SnapshotHeap
 	activeSnapshotHeapCacheBudgetPtr.Store(&copied)
 
 	resizeSharedStorageRoutingMetadata(budget.StorageRoutingMetadataEntries, budget.StorageRoutingMetadataBytes)
+	resizeSharedAuxKVRoutingMetadata(budget.AuxKVRoutingMetadataEntries, budget.AuxKVRoutingMetadataBytes)
 	resizeSharedAccountRoutingMetadata(budget.AccountRoutingMetadataEntries, budget.AccountRoutingMetadataBytes)
 	resizeSharedSystemHistoryRouting(budget.SystemRoutingBytes)
 	resizeSharedSmallSystemHistoryRouting(budget.SystemRoutingBytes)
@@ -194,6 +203,7 @@ func ApplySnapshotHeapCacheBudgetForHeapLimit(heapLimitBytes int64) SnapshotHeap
 	heapCacheColdRangeBudgetGauge.Update(int64(budget.ColdRangeCacheBytes))
 	heapCacheManifestDefaultGauge.Update(manifestCacheMetricBytes(budget.ManifestCacheBytes))
 	heapCacheSharedRoutingBudget.Update(int64(budget.StorageRoutingMetadataBytes) +
+		int64(budget.AuxKVRoutingMetadataBytes) +
 		int64(budget.AccountRoutingMetadataBytes) +
 		int64(budget.SystemRoutingBytes)*2 +
 		int64(budget.MetadataRoutingPages)*metadataRoutingNominalPageBytes)
@@ -207,6 +217,7 @@ func ApplySnapshotHeapCacheBudgetForHeapLimit(heapLimitBytes int64) SnapshotHeap
 // package-level shared snapshot caches.
 type SnapshotHeapCacheOccupancy struct {
 	StorageRoutingBytes int
+	AuxKVRoutingBytes   int
 	AccountRoutingBytes int
 	SystemRoutingBytes  int
 	SmallSystemBytes    int
@@ -223,6 +234,10 @@ func CurrentSnapshotHeapCacheOccupancy() SnapshotHeapCacheOccupancy {
 	sharedStorageRoutingMetadata.Lock()
 	occ.StorageRoutingBytes = sharedStorageRoutingMetadata.bytes
 	sharedStorageRoutingMetadata.Unlock()
+
+	sharedAuxKVRoutingMetadata.Lock()
+	occ.AuxKVRoutingBytes = sharedAuxKVRoutingMetadata.bytes
+	sharedAuxKVRoutingMetadata.Unlock()
 
 	sharedAccountRoutingMetadata.Lock()
 	occ.AccountRoutingBytes = sharedAccountRoutingMetadata.bytes

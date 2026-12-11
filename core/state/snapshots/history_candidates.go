@@ -135,6 +135,7 @@ type historyCandidatePlanOptions struct {
 	prefetchTo         uint64
 	ensureBroad        func() (*systemHistoryRouting, error)
 	deferRoutingErrors bool
+	auxKV              *auxKVHistoryRoutingSet
 }
 
 func newHistoryCandidatePlan(ctx context.Context, dir string, m *Manifest, from, to uint64, queries []historyCandidateQuery, broad, small *systemHistoryRouting, account *accountHistoryRoutingSet, metadata *metadataHistoryRoutingReader) (*historyCandidatePlan, error) {
@@ -353,6 +354,12 @@ func historyCandidatesInWindow(ctx context.Context, dir string, m *Manifest, fro
 			storScan = storage.newScanCursor(q.lookup, t.sortedByTx)
 			storScan.deferErrors = opts.deferRoutingErrors
 		}
+		useAuxKV := opts.auxKV != nil && len(opts.auxKV.shards) > 0 && auxKVRoutingQuery(q.query)
+		var auxScan auxKVShardScanCursor
+		if useAuxKV {
+			auxScan = opts.auxKV.newScanCursor(q.lookup, t.sortedByTx)
+			auxScan.deferErrors = opts.deferRoutingErrors
+		}
 		useMetadata := q.query.Domain == kvdomains.ContractMetadata && metadataRoutingKey(q.lookup)
 		var metaScan metadataShardScanCursor
 		if useMetadata && metadata != nil {
@@ -398,6 +405,15 @@ func historyCandidatesInWindow(ctx context.Context, dir string, m *Manifest, fro
 					}
 				}
 			}
+			if useAuxKV && s.paired {
+				skip, covered, err := auxScan.canSkip(ctx, h, s.id, from)
+				if err != nil {
+					return nil, err
+				}
+				if covered && skip {
+					continue
+				}
+			}
 			if useMetadata && s.paired {
 				f, covered, err := metaScan.source(ctx, h, s.id)
 				if err == nil && covered && !f.mayContain(q.lookup) {
@@ -415,6 +431,15 @@ func historyCandidatesInWindow(ctx context.Context, dir string, m *Manifest, fro
 							continue
 						}
 					}
+				}
+			}
+			if useAuxKV && s.paired {
+				skip, covered, err := auxScan.canSkip(ctx, h, s.id, from)
+				if err != nil {
+					return nil, err
+				}
+				if covered && skip {
+					continue
 				}
 			}
 			possible[rel] = true

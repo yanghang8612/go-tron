@@ -732,7 +732,8 @@ func partitionRetiredSegmentRefs(refs []snapshots.SegmentRef) (stateHistory, eve
 			case snapshots.SegmentHistory, snapshots.SegmentAccessor, snapshots.SegmentInverted:
 				stateHistory = append(stateHistory, ref)
 			case snapshots.SegmentSmallSystemHistoryRouting, snapshots.SegmentSystemHistoryRouting,
-				snapshots.SegmentAccountHistoryRouting, snapshots.SegmentStorageHistoryRouting, snapshots.SegmentMetadataHistoryRouting:
+				snapshots.SegmentAccountHistoryRouting, snapshots.SegmentStorageHistoryRouting,
+				snapshots.SegmentAuxiliaryKVHistoryRouting, snapshots.SegmentMetadataHistoryRouting:
 				routing = append(routing, ref)
 			default:
 				hasOther = true
