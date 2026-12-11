@@ -3,7 +3,6 @@ package state
 import (
 	"bytes"
 	"fmt"
-	"maps"
 	"math/rand"
 	"testing"
 
@@ -20,11 +19,15 @@ func TestLegacyDelegationMembershipArenaOwnedKeys(t *testing.T) {
 			}
 			want := frozenLegacyDelegationMembership(list)
 			got := legacyDelegationMembership(list)
-			if (got == nil) != (want == nil) || !maps.Equal(got, want) {
+			if !legacyDelegationSetEqualsMap(got, want) {
 				t.Fatal("membership differs from frozen pre-arena builder")
 			}
 			for _, peer := range values {
-				if legacyDelegationContains(list, got, peer) != legacyDelegationContains(list, want, peer) {
+				_, wantOK := want[string(peer)]
+				if len(list) < legacyDelegationSetMinimum {
+					wantOK = legacyDelegationContains(list, nil, peer)
+				}
+				if legacyDelegationContains(list, got, peer) != wantOK {
 					t.Fatalf("contains differs for %x", peer)
 				}
 			}
@@ -36,15 +39,15 @@ func TestLegacyDelegationMembershipArenaOwnedKeys(t *testing.T) {
 				}
 				list[i] = []byte("replacement")
 			}
-			if !maps.Equal(got, want) {
+			if !legacyDelegationSetEqualsMap(got, want) {
 				t.Fatal("mutating the source changed owned keys")
 			}
 			for key := range want {
-				delete(got, key)
+				got.remove([]byte(key))
 				delete(want, key)
 				break
 			}
-			if !maps.Equal(got, want) {
+			if !legacyDelegationSetEqualsMap(got, want) {
 				t.Fatal("deleting a key changed another key sharing the arena")
 			}
 		})
@@ -64,7 +67,7 @@ func TestLegacyDelegationMembershipArenaRandomOracle(t *testing.T) {
 			_, _ = rng.Read(list[i])
 		}
 		want, got := frozenLegacyDelegationMembership(list), legacyDelegationMembership(list)
-		if (got == nil) != (want == nil) || !maps.Equal(got, want) {
+		if !legacyDelegationSetEqualsMap(got, want) {
 			t.Fatalf("iteration %d: set differs", iteration)
 		}
 	}
@@ -80,7 +83,7 @@ func TestLegacyDelegationMembershipArenaDirectOversizeFallback(t *testing.T) {
 		list[i] = peer
 	}
 	set := legacyDelegationMembership(list)
-	if len(set) != 1 || !legacyDelegationContains(nil, set, peer) {
+	if set.len() != 1 || !legacyDelegationContains(nil, set, peer) {
 		t.Fatal("direct oversized call lost duplicate membership")
 	}
 	peer[0] = 0x42
@@ -90,7 +93,7 @@ func TestLegacyDelegationMembershipArenaDirectOversizeFallback(t *testing.T) {
 }
 
 func TestLegacyDelegationMembershipArenaEntryBudget(t *testing.T) {
-	for _, degree := range []int{15, 16, 10_000, 250_000} {
+	for _, degree := range []int{15, 16, 10_000, 250_000, 400_000, 600_000} {
 		t.Run(fmt.Sprint(degree), func(t *testing.T) {
 			peer := bytes.Repeat([]byte{0x41}, 21)
 			list := make([][]byte, degree)
@@ -98,24 +101,36 @@ func TestLegacyDelegationMembershipArenaEntryBudget(t *testing.T) {
 				list[i] = peer
 			}
 			record := &corepb.DelegatedResourceAccountIndex{Account: []byte("owner"), ToAccounts: list}
-			got, want := newLegacyDelegationEntry([]byte("key"), record), frozenLegacyDelegationEntry([]byte("key"), record)
-			if got.key != want.key || got.record != record || (got.toSet == nil) != (want.toSet == nil) || !maps.Equal(got.toSet, want.toSet) {
-				t.Fatal("arena changed ownership, threshold or membership")
+			got := newLegacyDelegationEntry([]byte("key"), record)
+			wantCharge, _, wantTo := frozenLegacyDelegationEntry([]byte("key"), record)
+			if got.key != "key" || got.record != record {
+				t.Fatal("entry changed key or record ownership")
 			}
-			if degree < 250_000 && got.charge < want.charge {
-				t.Fatal("resident membership lost conservative allocation charge")
-			}
-			// The frozen implementation remains the arena/membership oracle.
-			// Its hypothetical-map admission charge is intentionally obsolete:
-			// this base fits without allocating the oversized optional map.
-			if degree == 250_000 && (want.charge <= legacyDelegationCacheBytes || got.charge >= want.charge || got.charge > legacyDelegationCacheBytes || got.toSet != nil) {
-				t.Fatal("map-free admission charged an unallocated membership map")
+			if degree < legacyDelegationSetMinimum {
+				if got.toSet != nil || wantTo != nil {
+					t.Fatal("below-threshold entry built membership set")
+				}
+			} else if degree <= 400_000 {
+				// Compact 21-byte noscan set + 64 MiB cache must keep O(1)
+				// membership active for real mainnet mega-delegators (250k-400k+).
+				if got.toSet == nil || got.charge > legacyDelegationCacheBytes {
+					t.Fatalf("degree=%d expected resident O(1) set within budget: set=%v charge=%d budget=%d", degree, got.toSet != nil, got.charge, legacyDelegationCacheBytes)
+				}
+				if !legacyDelegationSetEqualsMap(got.toSet, frozenLegacyDelegationMembership(list)) {
+					t.Fatal("compact membership set disagrees with oracle")
+				}
+			} else if degree == 600_000 {
+				// Base (~47.4 MiB) fits in 64 MiB, while base + set (~76.2 MiB)
+				// exceeds 64 MiB: must admit map-free without bypassing the cache.
+				if got.charge > legacyDelegationCacheBytes || got.toSet != nil || wantCharge <= legacyDelegationCacheBytes {
+					t.Fatalf("degree=%d expected map-free admission: charge=%d set=%v wantCharge=%d", degree, got.charge, got.toSet != nil, wantCharge)
+				}
 			}
 			cache := &legacyDelegationCache{entries: make(map[string]*legacyDelegationEntry)}
 			cache.admit(got)
 			assertDelegationCacheBounds(t, cache)
-			if degree == 250_000 && cache.entries[got.key] != got {
-				t.Fatal("fitting map-free base was bypassed")
+			if got.charge <= legacyDelegationCacheBytes && cache.entries[got.key] != got {
+				t.Fatal("fitting entry was bypassed")
 			}
 			if got.charge > legacyDelegationCacheBytes && (got.toSet != nil || cache.entries[got.key] != nil) {
 				t.Fatal("oversized row built or retained membership")

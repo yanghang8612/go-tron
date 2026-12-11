@@ -719,4 +719,41 @@ func TestDefaultPermissionMissCacheSurvivesEvictionAndInvalidates(t *testing.T) 
 	if err != nil || !exists || perm == nil || perm.PermissionName != "custom-owner" {
 		t.Fatalf("post-commit-eviction id=0: perm=%v exists=%v err=%v", perm, exists, err)
 	}
+	// Non-nil committed permission hit must now be cached and survive object eviction.
+	cachedEntry, ok := sdb.defaultPermissionMissCache[accountPermissionMissKey{addr: addr, id: 0}]
+	if !ok || cachedEntry.perm == nil || cachedEntry.perm.PermissionName != "custom-owner" {
+		t.Fatalf("expected non-nil custom permission cached after commit, got ok=%v entry=%+v", ok, cachedEntry)
+	}
+
+	// Simulate 2-generation hot->warm rotation: entry moved into prev bank must
+	// still hit, promote back into hot bank, and invalidate cleanly on write.
+	sdb.defaultPermissionMissCachePrev = sdb.defaultPermissionMissCache
+	sdb.defaultPermissionMissCache = make(map[accountPermissionMissKey]accountPermissionCacheEntry, 8)
+	for range 6 {
+		if _, err := sdb.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	perm, exists, err = sdb.AccountPermissionOrMissing(addr, 0)
+	if err != nil || !exists || perm == nil || perm.PermissionName != "custom-owner" {
+		t.Fatalf("warm-bank hit id=0: perm=%v exists=%v err=%v", perm, exists, err)
+	}
+	if promoted, ok := sdb.defaultPermissionMissCache[accountPermissionMissKey{addr: addr, id: 0}]; !ok || promoted.perm == nil {
+		t.Fatalf("expected warm-bank hit to promote into hot bank")
+	}
+	// Invalidating must clear BOTH hot and warm banks.
+	sdb.invalidateDefaultPermissionMissCache(addr)
+	if _, ok := sdb.defaultPermissionMissCache[accountPermissionMissKey{addr: addr, id: 0}]; ok {
+		t.Fatal("hot bank not invalidated")
+	}
+	if _, ok := sdb.defaultPermissionMissCachePrev[accountPermissionMissKey{addr: addr, id: 0}]; ok {
+		t.Fatal("warm bank not invalidated")
+	}
+	cp2, err := sdb.Copy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cp2.defaultPermissionMissCache) != 0 || len(cp2.defaultPermissionMissCachePrev) != 0 {
+		t.Fatal("Copy() must reset both permission cache banks")
+	}
 }

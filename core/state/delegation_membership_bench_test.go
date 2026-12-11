@@ -3,7 +3,6 @@ package state
 import (
 	"bytes"
 	"fmt"
-	"maps"
 	"testing"
 
 	"github.com/tronprotocol/go-tron/core/state/statecodec"
@@ -11,8 +10,10 @@ import (
 )
 
 var (
-	delegationMembershipBenchmarkSet   map[string]struct{}
-	delegationMembershipBenchmarkEntry *legacyDelegationEntry
+	delegationMembershipBenchmarkLegacySet map[string]struct{}
+	delegationMembershipBenchmarkSet       *legacyDelegationSet
+	delegationMembershipBenchmarkEntry     *legacyDelegationEntry
+	delegationMembershipBenchmarkCharge    int
 )
 
 func delegationMembershipBenchmarkRecord(degree int, mixed bool) *corepb.DelegatedResourceAccountIndex {
@@ -61,8 +62,9 @@ func BenchmarkLegacyDelegationMembershipArena(b *testing.B) {
 				b.Fatal(err)
 			}
 			key := []byte("fixed-legacy-delegation-key")
-			old, current := frozenLegacyDelegationEntry(key, decoded), newLegacyDelegationEntry(key, decoded)
-			if old.charge > current.charge || !maps.Equal(old.fromSet, current.fromSet) || !maps.Equal(old.toSet, current.toSet) {
+			_, oldFrom, oldTo := frozenLegacyDelegationEntry(key, decoded)
+			current := newLegacyDelegationEntry(key, decoded)
+			if !legacyDelegationSetEqualsMap(current.fromSet, oldFrom) || !legacyDelegationSetEqualsMap(current.toSet, oldTo) {
 				b.Fatal("fixed-input complete entry differs from frozen control")
 			}
 			encoded, err := statecodec.MarshalDelegationIndex(current.record)
@@ -70,32 +72,40 @@ func BenchmarkLegacyDelegationMembershipArena(b *testing.B) {
 				b.Fatal("fixed native bytes differ from generic codec")
 			}
 			for _, workload := range []string{"Membership", "NewEntry", "DecodeEntry"} {
-				for _, mode := range []string{"Legacy", "Arena"} {
+				for _, mode := range []string{"Legacy", "Compact"} {
 					b.Run(workload+"/"+mode, func(b *testing.B) {
-						builder, entryBuilder := frozenLegacyDelegationMembership, frozenLegacyDelegationEntry
-						if mode == "Arena" {
-							builder, entryBuilder = legacyDelegationMembership, newLegacyDelegationEntry
-						}
 						b.ReportAllocs()
 						b.ResetTimer()
 						for i := 0; i < b.N; i++ {
 							switch workload {
 							case "Membership":
-								delegationMembershipBenchmarkSet = builder(decoded.ToAccounts)
+								if mode == "Legacy" {
+									delegationMembershipBenchmarkLegacySet = frozenLegacyDelegationMembership(decoded.ToAccounts)
+								} else {
+									delegationMembershipBenchmarkSet = legacyDelegationMembership(decoded.ToAccounts)
+								}
 							case "NewEntry":
-								delegationMembershipBenchmarkEntry = entryBuilder(key, decoded)
+								if mode == "Legacy" {
+									delegationMembershipBenchmarkCharge, _, delegationMembershipBenchmarkLegacySet = frozenLegacyDelegationEntry(key, decoded)
+								} else {
+									delegationMembershipBenchmarkEntry = newLegacyDelegationEntry(key, decoded)
+								}
 							case "DecodeEntry":
 								owned, err := statecodec.UnmarshalDelegationIndex(raw)
 								if err != nil {
 									b.Fatal(err)
 								}
-								delegationMembershipBenchmarkEntry = entryBuilder(key, owned)
+								if mode == "Legacy" {
+									delegationMembershipBenchmarkCharge, _, delegationMembershipBenchmarkLegacySet = frozenLegacyDelegationEntry(key, owned)
+								} else {
+									delegationMembershipBenchmarkEntry = newLegacyDelegationEntry(key, owned)
+								}
 							}
 						}
 						b.StopTimer()
 						b.ReportMetric(float64(len(raw)), "native-B")
 						b.ReportMetric(float64(current.charge), "entry-charge-B")
-						delegationMembershipBenchmarkSet, delegationMembershipBenchmarkEntry = nil, nil
+						delegationMembershipBenchmarkLegacySet, delegationMembershipBenchmarkSet, delegationMembershipBenchmarkEntry = nil, nil, nil
 					})
 				}
 			}

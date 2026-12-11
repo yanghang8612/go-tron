@@ -51,6 +51,7 @@ type canonicalBlockExecution struct {
 	txInfoBatchHandedOff bool
 	readAhead            *state.StateReadAhead
 	blockHashMemo        *vmBlockHashMemo
+	taposRing            *vmTaposRing
 	txDupPrecheck        []txDupPrecheckSlot
 	txDupPrecheckGen     uint64
 	// isForkSwitch marks blocks re-applied inside switchFork so PBFT hooks
@@ -274,6 +275,7 @@ type canonicalRangeExecutor struct {
 	txInfoBatches      *transactionInfoBatchPool
 	readAhead          *state.StateReadAhead
 	blockHashMemo      vmBlockHashMemo
+	taposRing          *vmTaposRing
 	txDupPrewarm       *SignaturePrewarmRun
 	txDupPrewarmCursor int
 	isForkSwitch       bool
@@ -381,6 +383,9 @@ func (e *canonicalRangeExecutor) Apply(block *types.Block) error {
 		}
 		e.commit = e.state.NewCommitScope()
 	}
+	if e.allowSharedCommit && e.taposRing == nil {
+		e.taposRing = &vmTaposRing{}
+	}
 	plan := &canonicalBlockExecution{
 		state:                  e.state,
 		commit:                 e.commit,
@@ -393,6 +398,7 @@ func (e *canonicalRangeExecutor) Apply(block *types.Block) error {
 		txInfoBatchPool:        e.txInfoBatches,
 		readAhead:              e.readAhead,
 		blockHashMemo:          &e.blockHashMemo,
+		taposRing:              e.taposRing,
 		isForkSwitch:           e.isForkSwitch,
 	}
 	if e.deferTransactionLookup && e.txDupPrewarm != nil {
@@ -411,9 +417,11 @@ func (e *canonicalRangeExecutor) Apply(block *types.Block) error {
 	}
 	if err := bc.applyBlockWithPlan(block, plan); err != nil {
 		e.blockHashMemo.reset(0)
+		e.taposRing.reset()
 		return err
 	}
 	e.blockHashMemo.markApplied(block.Number(), block.Hash())
+	e.taposRing.markApplied(block.Number(), block.Hash())
 	// Advance the range-local tip. With async commit off this matches
 	// bc.CurrentBlock() (already stored synchronously inside applyBlockWithPlan);
 	// it is the load-bearing tip only once async commit lets currentBlock lag.
@@ -440,6 +448,7 @@ func (e *canonicalRangeExecutor) Reset() {
 	e.tipBlock = nil
 	e.lastDynProps = nil
 	e.blockHashMemo.reset(0)
+	e.taposRing.reset()
 }
 
 // FlushLatest makes the shared scope's latest-domain writes visible through the
@@ -471,6 +480,7 @@ func (e *canonicalRangeExecutor) Abort() error {
 	e.tipBlock = nil
 	e.lastDynProps = nil
 	e.blockHashMemo.reset(0)
+	e.taposRing.reset()
 	if e.bc != nil && e.bc.rangeExecutorAbortTestHook != nil {
 		if hookErr := e.bc.rangeExecutorAbortTestHook(); err == nil {
 			err = hookErr
@@ -487,6 +497,8 @@ func (e *canonicalRangeExecutor) Close() error {
 		e.readAhead.Close()
 		e.readAhead = nil
 	}
+	e.taposRing.reset()
+	e.taposRing = nil
 	if e.commit == nil {
 		return nil
 	}

@@ -72,6 +72,16 @@ func (db *transactionRecordingKVStore) IsKeyNotFound(err error) bool {
 	return ok && classifier.IsKeyNotFound(err)
 }
 
+func (db *transactionRecordingKVStore) ReadTaposRefFast(slot uint16) ([8]byte, bool, bool) {
+	reader, ok := db.parent.(rawdb.TaposRefFastReader)
+	if !ok {
+		return [8]byte{}, false, false
+	}
+	var key [6]byte
+	db.recorder.RecordRawKVRead(rawdb.AppendTaposRefKey(key[:0], slot))
+	return reader.ReadTaposRefFast(slot)
+}
+
 func (db *transactionRecordingKVStore) BlockHashByNumber(number uint64) (tcommon.Hash, bool) {
 	if reader, ok := db.parent.(rawdb.BlockHashReader); ok {
 		return reader.BlockHashByNumber(number)

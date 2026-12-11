@@ -46,8 +46,8 @@ func TestLegacyDelegationOptionalMembershipKeepsRepeatedReadsResident(t *testing
 	}
 	cache := s.stateObjects[tcommon.SystemAccountAddress].legacyDelegation
 	entry := cache.entries[string(rawdb.DrAccountIndexLegacyStateKey(f.from))]
-	if entry == nil || entry.toSet != nil || entry.charge > legacyDelegationCacheBytes {
-		t.Fatal("owned list was not admitted without optional map")
+	if entry == nil || entry.toSet == nil || entry.charge > legacyDelegationCacheBytes {
+		t.Fatal("250k owned list was not admitted with compact O(1) membership set")
 	}
 	if reads.pageCalls < 1950 {
 		t.Fatal("fixture did not read the full large paged index")
@@ -63,15 +63,16 @@ func TestLegacyDelegationOptionalMembershipKeepsRepeatedReadsResident(t *testing
 		t.Fatal("resident duplicate re-read or decoded pages")
 	}
 	// Multiple new peers grow the aggregate after its one spare header, change
-	// the final page, and commit actual encoded versions. Map allocation failures
-	// must not inflate charge and immediately bypass this otherwise fitting row.
+	// the final page, and commit actual encoded versions. Slice growth must only
+	// charge the net capacity delta so the mega-account retains its O(1) set and
+	// stays resident instead of bypassing and re-decoding pages.
 	for i := 0; i < 64; i++ {
 		peer := legacyBenchmarkAddress(uint64(300_000 + i))
 		if err := s.WriteDrAccountIndexLegacyDelegate(f.from, peer); err != nil {
 			t.Fatal(err)
 		}
-		if cache.entries[entry.key] != entry || entry.toSet != nil {
-			t.Fatal("append discarded resident owned pages")
+		if cache.entries[entry.key] != entry || entry.toSet == nil || !entry.toSet.contains(peer) {
+			t.Fatal("append discarded resident owned pages or compact O(1) set")
 		}
 		if i%8 == 7 {
 			if _, err := s.Commit(); err != nil {
@@ -159,10 +160,20 @@ func TestLegacyDelegationOptionalMembershipChargeBoundaries(t *testing.T) {
 		list[i] = []byte{byte(i)}
 	}
 	if charge, ok := legacyDelegationMembershipCharge(list, 16*97); !ok || charge != 16*97 {
-		t.Fatal("exact membership charge rejected")
+		t.Fatal("exact non-21-byte membership charge rejected")
 	}
 	if charge, ok := legacyDelegationMembershipCharge(list, 16*97-1); ok || charge != 0 {
 		t.Fatal("failed optional map was charged")
+	}
+	list21 := make([][]byte, 16)
+	for i := range list21 {
+		list21[i] = legacyBenchmarkAddress(uint64(i + 1))
+	}
+	if charge, ok := legacyDelegationMembershipCharge(list21, 16*legacyDelegationSetAddr21Bytes); !ok || charge != 16*legacyDelegationSetAddr21Bytes {
+		t.Fatal("exact 21-byte membership charge rejected")
+	}
+	if charge, ok := legacyDelegationMembershipCharge(list21, 16*legacyDelegationSetAddr21Bytes-1); ok || charge != 0 {
+		t.Fatal("failed 21-byte optional set was charged")
 	}
 	if _, ok := legacyDelegationMembershipCharge(list, -1); ok {
 		t.Fatal("negative remaining budget accepted")
@@ -181,20 +192,31 @@ func TestLegacyDelegationOptionalMembershipChargeBoundaries(t *testing.T) {
 }
 
 // The budget applies to the complete two-direction entry. Neither optional
-// map may consume space needed by the other direction's owned pages.
+// set may consume space needed by the other direction's owned pages.
 func TestLegacyDelegationOptionalMembershipCombinedAndExactBase(t *testing.T) {
+	// 100k + 100k 21-byte peers fit comfortably with both compact O(1) sets.
 	list := make([][]byte, 100_000)
 	for i := range list {
 		list[i] = legacyBenchmarkAddress(uint64(i + 1))
 	}
 	e := newLegacyDelegationEntry([]byte("both"), &corepb.DelegatedResourceAccountIndex{FromAccounts: list, ToAccounts: list})
-	if e.charge >= legacyDelegationCacheBytes || e.fromSet != nil || e.toSet != nil {
-		t.Fatalf("combined base/map policy charge%d", e.charge)
+	if e.charge > legacyDelegationCacheBytes || e.fromSet == nil || e.toSet == nil {
+		t.Fatalf("combined 100k+100k expected both sets resident: charge=%d from=%v to=%v", e.charge, e.fromSet != nil, e.toSet != nil)
+	}
+	// 350k + 350k 21-byte peers fit base (~55.3 MiB <= 64 MiB) but neither
+	// 16.8 MiB optional set fits in remaining ~8.7 MiB, so base admits map-free.
+	huge := make([][]byte, 350_000)
+	for i := range huge {
+		huge[i] = list[i%len(list)]
+	}
+	eHuge := newLegacyDelegationEntry([]byte("both-huge"), &corepb.DelegatedResourceAccountIndex{FromAccounts: huge, ToAccounts: huge})
+	if eHuge.charge > legacyDelegationCacheBytes || eHuge.fromSet != nil || eHuge.toSet != nil {
+		t.Fatalf("combined 350k+350k map-free policy failed: charge=%d from=%v to=%v", eHuge.charge, eHuge.fromSet != nil, eHuge.toSet != nil)
 	}
 	c := &legacyDelegationCache{entries: make(map[string]*legacyDelegationEntry)}
-	c.admit(e)
-	if c.entries[e.key] != e {
-		t.Fatal("combined base was bypassed")
+	c.admit(eHuge)
+	if c.entries[eHuge.key] != eHuge {
+		t.Fatal("combined map-free base was bypassed")
 	}
 	// Empty rows isolate the actual fixed/key charge, including its exact bound.
 	key := make([]byte, legacyDelegationCacheBytes-512)

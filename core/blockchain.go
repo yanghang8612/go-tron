@@ -280,20 +280,20 @@ type BlockChain struct {
 	// after replacement, eliminating their per-block map allocations without
 	// racing PBFT hooks or range-boundary readers. Snapshots installed by other
 	// paths are never recycled because their ownership may remain external.
-	dynPropsCacheMu              sync.RWMutex
-	pendingTxIndex               pendingTxIndex
-	nonDeferredTxLookupMaxBlock  atomic.Uint64
-	permUpdatedOwners            permUpdatedOwnerSet
-	dynPropsCache         *state.DynamicProperties
-	dynPropsCacheReusable bool
-	dynPropsCopyPool      []*state.DynamicProperties
-	standbyPayCache       *standbyWitnessPaySet
-	rewardAcctCache       map[tcommon.Address]*state.AccountSnapshot
-	systemAcctCache       *state.AccountSnapshot
-	rewardAcctSeen        map[tcommon.Address]struct{}
-	rewardAcctAddrs       []tcommon.Address
-	witnessBlockCache     map[tcommon.Address]int64
-	forkStatsCache        map[int32][]byte
+	dynPropsCacheMu             sync.RWMutex
+	pendingTxIndex              pendingTxIndex
+	nonDeferredTxLookupMaxBlock atomic.Uint64
+	permUpdatedOwners           permUpdatedOwnerSet
+	dynPropsCache               *state.DynamicProperties
+	dynPropsCacheReusable       bool
+	dynPropsCopyPool            []*state.DynamicProperties
+	standbyPayCache             *standbyWitnessPaySet
+	rewardAcctCache             map[tcommon.Address]*state.AccountSnapshot
+	systemAcctCache             *state.AccountSnapshot
+	rewardAcctSeen              map[tcommon.Address]struct{}
+	rewardAcctAddrs             []tcommon.Address
+	witnessBlockCache           map[tcommon.Address]int64
+	forkStatsCache              map[int32][]byte
 	// stateForkController is the rooted-state controller used by canonical
 	// block execution. The pipeline is serialized by chainmu, so its typed
 	// store can be rebound to each range's current StateDB instead of allocating
@@ -2089,7 +2089,8 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 		blockHashMemo = &vmBlockHashMemo{}
 	}
 	blockHashMemo.prepareBlock(block.Number(), block.ParentHash())
-	vmStore := bc.vmKVWithBlockHashMemo(bc.buffer, blockHashMemo)
+	plan.taposRing.prepareBlock(block.Number(), block.ParentHash())
+	vmStore := bc.vmKVWithExecutionCaches(bc.buffer, blockHashMemo, plan.taposRing)
 	if err == nil && accountStateRootEnabled {
 		parentRoot := current.AccountStateRoot()
 		txInfos, javaAccountStateRoot, err = processBlockWithOptions(statedb, dynProps, block, vmStore, bc.ActiveWitnesses(), bc.GenesisTimestamp(), energyLimitForkBlockNum, bc.engine != nil, bc.effectiveGenesisHash(), &parentRoot, standbyPaySet, domainChangeStage, bc.versionPassCache, plan.txInfoBatch, true, -1, nil, processorOptions)
@@ -5126,6 +5127,7 @@ type vmKVStore struct {
 	actuator.BufferedKVStore
 	chaindb       *rawdb.ChainDB
 	blockHashMemo *vmBlockHashMemo
+	taposRing     *vmTaposRing
 }
 
 type cachedNoCopyKeyPartsReader interface {
@@ -5203,6 +5205,37 @@ func (s vmKVStore) GetNoCopyCachedKeyParts(first, second []byte) ([]byte, error)
 	return s.BufferedKVStore.Get(key)
 }
 
+// ReadTaposRefFast serves canonical TAPOS lookups from the 65,536-slot ring
+// cache when attached to a canonical range executor, falling back to the
+// underlying layered store on cold slots and never caching transient I/O errors.
+func (s vmKVStore) ReadTaposRefFast(slot uint16) ([8]byte, bool, bool) {
+	if s.taposRing == nil {
+		return [8]byte{}, false, false
+	}
+	if hash, found, hit := s.taposRing.lookup(slot); hit {
+		return hash, found, true
+	}
+	prefix := rawdb.TaposPrefixBytes()
+	var ref [2]byte
+	binary.BigEndian.PutUint16(ref[:], slot)
+	v, err := s.GetNoCopyCachedKeyParts(prefix[:], ref[:])
+	if err != nil {
+		if s.IsKeyNotFound(err) {
+			s.taposRing.remember(slot, [8]byte{}, false)
+			return [8]byte{}, false, true
+		}
+		return [8]byte{}, false, false
+	}
+	if len(v) != 8 {
+		s.taposRing.remember(slot, [8]byte{}, false)
+		return [8]byte{}, false, true
+	}
+	var h [8]byte
+	copy(h[:], v)
+	s.taposRing.remember(slot, h, true)
+	return h, true, true
+}
+
 func (s vmKVStore) BlockHashByNumber(number uint64) (tcommon.Hash, bool) {
 	// Hot path: the wrapped view (buffer layers fall through to Pebble),
 	// covering everything the freezer has not pruned, including blocks of
@@ -5252,4 +5285,8 @@ func (bc *BlockChain) vmKV(view actuator.BufferedKVStore) vmKVStore {
 
 func (bc *BlockChain) vmKVWithBlockHashMemo(view actuator.BufferedKVStore, memo *vmBlockHashMemo) vmKVStore {
 	return vmKVStore{BufferedKVStore: view, chaindb: bc.chaindb, blockHashMemo: memo}
+}
+
+func (bc *BlockChain) vmKVWithExecutionCaches(view actuator.BufferedKVStore, memo *vmBlockHashMemo, taposRing *vmTaposRing) vmKVStore {
+	return vmKVStore{BufferedKVStore: view, chaindb: bc.chaindb, blockHashMemo: memo, taposRing: taposRing}
 }

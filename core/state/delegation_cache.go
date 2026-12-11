@@ -13,9 +13,10 @@ import (
 )
 
 const (
-	legacyDelegationCacheBytes = 32 << 20
-	legacyDelegationCacheRows  = 1024
-	legacyDelegationSetMinimum = 16
+	legacyDelegationCacheBytes     = 64 << 20
+	legacyDelegationCacheRows      = 4096
+	legacyDelegationSetMinimum     = 16
+	legacyDelegationSetAddr21Bytes = 48
 )
 
 var (
@@ -42,14 +43,81 @@ type legacyDelegationCache struct {
 	generation uint64
 }
 
+type legacyDelegationSet struct {
+	addr21 map[[tcommon.AddressLength]byte]struct{}
+	other  map[string]struct{}
+}
+
+func (s *legacyDelegationSet) len() int {
+	if s == nil {
+		return 0
+	}
+	return len(s.addr21) + len(s.other)
+}
+
+func (s *legacyDelegationSet) contains(peer []byte) bool {
+	if s == nil {
+		return false
+	}
+	if len(peer) == tcommon.AddressLength {
+		if s.addr21 == nil {
+			return false
+		}
+		_, ok := s.addr21[[tcommon.AddressLength]byte(peer)]
+		return ok
+	}
+	if s.other == nil {
+		return false
+	}
+	_, ok := s.other[string(peer)]
+	return ok
+}
+
+func (s *legacyDelegationSet) add(peer []byte) {
+	if s == nil {
+		return
+	}
+	if len(peer) == tcommon.AddressLength {
+		if s.addr21 == nil {
+			s.addr21 = make(map[[tcommon.AddressLength]byte]struct{}, 1)
+		}
+		s.addr21[[tcommon.AddressLength]byte(peer)] = struct{}{}
+		return
+	}
+	if s.other == nil {
+		s.other = make(map[string]struct{}, 1)
+	}
+	// Copy via string(peer) so map keys never borrow mutable caller bytes.
+	s.other[string(peer)] = struct{}{}
+}
+
+func (s *legacyDelegationSet) remove(peer []byte) {
+	if s == nil {
+		return
+	}
+	if len(peer) == tcommon.AddressLength {
+		delete(s.addr21, [tcommon.AddressLength]byte(peer))
+		return
+	}
+	delete(s.other, string(peer))
+}
+
+func legacyDelegationPeerSetCharge(addr []byte) int {
+	if len(addr) == tcommon.AddressLength {
+		return legacyDelegationSetAddr21Bytes
+	}
+	return 96 + len(addr)
+}
+
 type legacyDelegationEntry struct {
-	key            string
-	record         *corepb.DelegatedResourceAccountIndex
-	pages          legacyDelegationPages
-	exists         bool
-	fromSet, toSet map[string]struct{}
-	charge         int
-	newer, older   *legacyDelegationEntry
+	key                        string
+	record                     *corepb.DelegatedResourceAccountIndex
+	pages                      legacyDelegationPages
+	exists                     bool
+	fromSet, toSet             *legacyDelegationSet
+	fromSetCharge, toSetCharge int
+	charge                     int
+	newer, older               *legacyDelegationEntry
 }
 
 func (c *legacyDelegationCache) remove(e *legacyDelegationEntry) {
@@ -159,26 +227,42 @@ func newLegacyDelegationEntryWithPages(key []byte, rec *corepb.DelegatedResource
 			e.charge += len(addr) + 10
 		}
 	}
-	// Membership maps are optional accelerators. A list whose owned pages fit
-	// must not bypass the cache because of maps which were never allocated.
-	fromCharge, fromFits := legacyDelegationMembershipCharge(rec.FromAccounts, legacyDelegationCacheBytes-e.charge)
-	toCharge, toFits := legacyDelegationMembershipCharge(rec.ToAccounts, legacyDelegationCacheBytes-e.charge-fromCharge)
+	// Membership sets are optional accelerators. A list whose owned pages fit
+	// must not bypass the cache because of sets which were never allocated.
+	// Budget each direction independently so one oversized side does not
+	// disable O(1) lookups on the other side.
 	if e.charge > legacyDelegationCacheBytes {
 		legacyDelegationBaseOversize.Inc(1)
-	} else if !fromFits || !toFits {
-		legacyDelegationMapSkipped.Inc(1)
+		return e
 	}
-	if fromFits && toFits {
-		e.charge += fromCharge + toCharge
-		e.fromSet = legacyDelegationMembership(rec.FromAccounts)
-		e.toSet = legacyDelegationMembership(rec.ToAccounts)
+	skipped := false
+	if len(rec.FromAccounts) >= legacyDelegationSetMinimum {
+		if fromCharge, fits := legacyDelegationMembershipCharge(rec.FromAccounts, legacyDelegationCacheBytes-e.charge); fits {
+			e.charge += fromCharge
+			e.fromSetCharge = fromCharge
+			e.fromSet = legacyDelegationMembership(rec.FromAccounts)
+		} else {
+			skipped = true
+		}
+	}
+	if len(rec.ToAccounts) >= legacyDelegationSetMinimum {
+		if toCharge, fits := legacyDelegationMembershipCharge(rec.ToAccounts, legacyDelegationCacheBytes-e.charge); fits {
+			e.charge += toCharge
+			e.toSetCharge = toCharge
+			e.toSet = legacyDelegationMembership(rec.ToAccounts)
+		} else {
+			skipped = true
+		}
+	}
+	if skipped {
+		legacyDelegationMapSkipped.Inc(1)
 	}
 	return e
 }
 
-// Return the conservative map/owned-key-arena charge only if the complete
-// optional index fits. Do not charge failed construction attempts; membership
-// without a map uses the original bytewise scan over the owned list.
+// Return the conservative map charge only if the complete optional index fits.
+// Do not charge failed construction attempts; membership without a set uses
+// the original bytewise scan over the owned list.
 func legacyDelegationMembershipCharge(list [][]byte, budget int) (charge int, fits bool) {
 	if budget < 0 {
 		return 0, false
@@ -186,60 +270,82 @@ func legacyDelegationMembershipCharge(list [][]byte, budget int) (charge int, fi
 	if len(list) < legacyDelegationSetMinimum {
 		return 0, true
 	}
-	if len(list) > budget/96 {
+	if len(list) > budget/legacyDelegationSetAddr21Bytes {
 		return 0, false
 	}
 	for _, addr := range list {
-		if budget-charge < 96 || len(addr) > budget-charge-96 {
+		entryCharge := legacyDelegationPeerSetCharge(addr)
+		if budget-charge < entryCharge {
 			return 0, false
 		}
-		charge += 96 + len(addr)
+		charge += entryCharge
 	}
 	return charge, true
 }
 
-func legacyDelegationMembership(list [][]byte) map[string]struct{} {
+func legacyDelegationMembership(list [][]byte) *legacyDelegationSet {
 	if len(list) < legacyDelegationSetMinimum {
 		return nil
 	}
-	// Own the immutable keys in one arena instead of allocating a string for
-	// every address. The builder is never written after String, so no map key
-	// borrows mutable record bytes. Existing per-address accounting covers the
-	// whole arena even after deletions, including keys retained by duplicates.
-	var keys strings.Builder
-	var size int
+	count21 := 0
+	countOther := 0
+	otherBytes := 0
+	otherOverflow := false
 	for _, addr := range list {
-		if len(addr) > legacyDelegationCacheBytes-size {
-			// Resident entries have already passed the smaller complete-row
-			// budget. Preserve the original allocation path for any other
-			// caller, and avoid overflowing the arena length before Grow.
-			set := make(map[string]struct{}, len(list))
-			for _, addr := range list {
-				set[string(addr)] = struct{}{}
-			}
-			return set
+		if len(addr) == tcommon.AddressLength {
+			count21++
+			continue
 		}
-		size += len(addr)
+		countOther++
+		if len(addr) > legacyDelegationCacheBytes-otherBytes {
+			otherOverflow = true
+		} else {
+			otherBytes += len(addr)
+		}
 	}
-	keys.Grow(size)
+	set := &legacyDelegationSet{}
+	if count21 > 0 {
+		set.addr21 = make(map[[tcommon.AddressLength]byte]struct{}, count21)
+	}
+	if countOther > 0 {
+		set.other = make(map[string]struct{}, countOther)
+	}
+	if countOther == 0 || otherOverflow {
+		for _, addr := range list {
+			if len(addr) == tcommon.AddressLength {
+				set.addr21[[tcommon.AddressLength]byte(addr)] = struct{}{}
+			} else {
+				set.other[string(addr)] = struct{}{}
+			}
+		}
+		return set
+	}
+	// Own non-21-byte keys in one immutable string arena instead of allocating
+	// a separate string per key.
+	var keys strings.Builder
+	keys.Grow(otherBytes)
 	for _, addr := range list {
-		keys.Write(addr)
+		if len(addr) != tcommon.AddressLength {
+			keys.Write(addr)
+		}
 	}
 	arena := keys.String()
-	set := make(map[string]struct{}, len(list))
 	offset := 0
 	for _, addr := range list {
+		if len(addr) == tcommon.AddressLength {
+			set.addr21[[tcommon.AddressLength]byte(addr)] = struct{}{}
+			continue
+		}
 		end := offset + len(addr)
-		set[arena[offset:end]] = struct{}{}
+		set.other[arena[offset:end]] = struct{}{}
 		offset = end
 	}
 	return set
 }
 
-func legacyDelegationContains(list [][]byte, set map[string]struct{}, peer []byte) bool {
+func legacyDelegationContains(list [][]byte, set *legacyDelegationSet, peer []byte) bool {
 	if set != nil {
-		_, ok := set[string(peer)]
-		return ok
+		return set.contains(peer)
 	}
 	for _, addr := range list {
 		if bytes.Equal(addr, peer) {
@@ -295,38 +401,64 @@ func (s *StateDB) changeLegacyDelegation(e *legacyDelegationEntry, peer []byte, 
 	if err := s.changeLegacyDelegationPages(e, peer, incoming, remove); err != nil {
 		return err
 	}
-	list, set := &e.record.ToAccounts, e.toSet
+	list, setPtr, setCharge := &e.record.ToAccounts, &e.toSet, &e.toSetCharge
 	if incoming {
-		list, set = &e.record.FromAccounts, e.fromSet
+		list, setPtr, setCharge = &e.record.FromAccounts, &e.fromSet, &e.fromSetCharge
 	}
 	if remove {
 		old := *list
 		*list = removeDelegationAccount(old, peer)
 		clear(old[len(*list):])
-		delete(set, string(peer))
+		(*setPtr).remove(peer)
 	} else {
 		oldCap := cap(*list)
 		ownedPeer := bytes.Clone(peer)
 		*list = append(*list, ownedPeer)
+		// Each direction owns an independent header slice (readPagedDelegationIndex
+		// allocates FromAccounts and ToAccounts separately), so reallocation only
+		// adds the net header capacity delta rather than pinning oldCap.
 		e.charge += 2*cap(ownedPeer) + 10
-		if cap(*list) != oldCap {
-			// The other list may still pin the old shared header arena. Retain
-			// its charge and add the whole new allocation, not just the delta.
-			e.charge += cap(*list) * 24
+		if cap(*list) > oldCap {
+			e.charge += (cap(*list) - oldCap) * 24
 		}
-		if set != nil {
-			set[string(peer)] = struct{}{}
-			e.charge += 96 + len(peer)
-		} else {
+		if *setPtr != nil {
+			peerCharge := legacyDelegationPeerSetCharge(peer)
+			if e.charge+peerCharge <= legacyDelegationCacheBytes {
+				(*setPtr).add(peer)
+				e.charge += peerCharge
+				*setCharge += peerCharge
+			} else {
+				// Shed optional membership before exceeding the cache byte cap
+				// so the owned paged row remains resident instead of bypassing.
+				e.charge -= *setCharge
+				*setCharge = 0
+				*setPtr = nil
+				if e.charge <= legacyDelegationCacheBytes {
+					legacyDelegationMapSkipped.Inc(1)
+				}
+			}
+		} else if len(*list) >= legacyDelegationSetMinimum {
 			charge, fits := legacyDelegationMembershipCharge(*list, legacyDelegationCacheBytes-e.charge)
 			if fits {
 				e.charge += charge
-				if incoming {
-					e.fromSet = legacyDelegationMembership(*list)
-				} else {
-					e.toSet = legacyDelegationMembership(*list)
-				}
+				*setCharge = charge
+				*setPtr = legacyDelegationMembership(*list)
 			} else if e.charge <= legacyDelegationCacheBytes {
+				legacyDelegationMapSkipped.Inc(1)
+			}
+		}
+		// If base growth alone pushed charge above the byte cap while the
+		// opposite direction still holds an optional set, shed that optional
+		// set first so the base row stays resident when it still fits.
+		if e.charge > legacyDelegationCacheBytes {
+			otherSet, otherCharge := &e.fromSet, &e.fromSetCharge
+			if incoming {
+				otherSet, otherCharge = &e.toSet, &e.toSetCharge
+			}
+			if *otherSet != nil && e.charge-*otherCharge <= legacyDelegationCacheBytes {
+				e.charge -= *otherCharge
+				*otherCharge = 0
+				*otherSet = nil
 				legacyDelegationMapSkipped.Inc(1)
 			}
 		}

@@ -332,15 +332,17 @@ type StateDB struct {
 	// Execution-confined fast-path cache for SystemShielded transparent blocks.
 	shieldedBest shieldedBestCache
 
-	// Execution-confined zero-pointer caches for committed ContractRuntimeMetadata,
-	// committed absent default permissions (id 0/2), and the genesis Blackhole
-	// account index row. All survive the 4-block stateObject eviction window
-	// without inflating Go GC scan surface and are cleared on view/store switches,
+	// Execution-confined caches for committed ContractRuntimeMetadata,
+	// committed account permissions (id 0/2, both absent and read-only decoded
+	// hits across a 2-generation hot/warm rotation to avoid cliff wipes), and
+	// the genesis Blackhole account index row. All survive the 4-block
+	// stateObject eviction window and are cleared on view/store switches,
 	// scope abort/discard, Copy, and mutated-domain writes.
-	contractRuntimeCache       map[tcommon.Address]cachedContractRuntime
-	defaultPermissionMissCache map[accountPermissionMissKey]uint64
-	blackholeAddr              tcommon.Address
-	blackholeAddrCached        bool
+	contractRuntimeCache           map[tcommon.Address]cachedContractRuntime
+	defaultPermissionMissCache     map[accountPermissionMissKey]accountPermissionCacheEntry
+	defaultPermissionMissCachePrev map[accountPermissionMissKey]accountPermissionCacheEntry
+	blackholeAddr                  tcommon.Address
+	blackholeAddrCached            bool
 
 	// Execution-confined single-transaction slot observer for StateReadAhead slot learning.
 	storageReadObserverActive   bool
@@ -351,12 +353,18 @@ type StateDB struct {
 
 const (
 	maxContractRuntimeCacheEntries       = 4096
-	maxDefaultPermissionMissCacheEntries = 8192
+	maxDefaultPermissionMissCacheEntries = 28672 // 7/8 of 32768 SwissTable slots (avoids 2x table doubling)
+	maxCachedPermissionValueBytes        = 1024
 )
 
 type accountPermissionMissKey struct {
 	addr tcommon.Address
 	id   int32
+}
+
+type accountPermissionCacheEntry struct {
+	generation uint64
+	perm       *corepb.Permission // nil = verified default/absent; non-nil = read-only decoded permission
 }
 
 type cachedContractRuntime struct {
@@ -1140,6 +1148,9 @@ func (s *StateDB) clearLegacyStorageRowCache() {
 	if len(s.defaultPermissionMissCache) > 0 {
 		clear(s.defaultPermissionMissCache)
 	}
+	// Release warm bank buckets immediately; storePermissionCache replaces this
+	// map on rotation rather than inserting into it directly.
+	s.defaultPermissionMissCachePrev = nil
 	s.blackholeAddrCached = false
 }
 
@@ -1159,11 +1170,17 @@ func (s *StateDB) supportsExecutionReadCaches() bool {
 }
 
 func (s *StateDB) invalidateDefaultPermissionMissCache(owner tcommon.Address) {
-	if s == nil || len(s.defaultPermissionMissCache) == 0 {
+	if s == nil {
 		return
 	}
-	delete(s.defaultPermissionMissCache, accountPermissionMissKey{addr: owner, id: 0})
-	delete(s.defaultPermissionMissCache, accountPermissionMissKey{addr: owner, id: 2})
+	if len(s.defaultPermissionMissCache) > 0 {
+		delete(s.defaultPermissionMissCache, accountPermissionMissKey{addr: owner, id: 0})
+		delete(s.defaultPermissionMissCache, accountPermissionMissKey{addr: owner, id: 2})
+	}
+	if len(s.defaultPermissionMissCachePrev) > 0 {
+		delete(s.defaultPermissionMissCachePrev, accountPermissionMissKey{addr: owner, id: 0})
+		delete(s.defaultPermissionMissCachePrev, accountPermissionMissKey{addr: owner, id: 2})
+	}
 }
 
 func (s *StateDB) invalidateDerivedKVCache(owner tcommon.Address, domain kvdomains.KVDomain) {
@@ -4343,60 +4360,60 @@ func (s *StateDB) copyStateObjectInto(cp *StateDB, addr tcommon.Address, obj *st
 	}
 	newObj := acquireStateObject()
 	*newObj = stateObject{
-		address:                       addr,
-		dirty:                         obj.dirty,
-		accountDirty:                  obj.accountDirty,
-		accountMapsLoaded:             obj.accountMapsLoaded,
-		accountPermissionsLoaded:      obj.accountPermissionsLoaded,
-		overrideClearedStorage:        obj.overrideClearedStorage,
-		accountPermissionPoint:        permissionPointCopy,
-		accountPermissionPointID:      obj.accountPermissionPointID,
-		accountPermissionPointLoaded:  obj.accountPermissionPointLoaded,
-		witnessPermissionSigner:       obj.witnessPermissionSigner,
-		witnessPermissionSignerLoaded: obj.witnessPermissionSignerLoaded,
-		accountVotesLoaded:            obj.accountVotesLoaded,
-		accountStakeV2Loaded:          obj.accountStakeV2Loaded,
-		accountFrozenSupplyLoaded:     obj.accountFrozenSupplyLoaded,
-		accountResourceLoaded:         obj.accountResourceLoaded,
-		accountResourceRaw:            bytes.Clone(obj.accountResourceRaw),
-		accountResourceRawExists:      obj.accountResourceRawExists,
-		accountResourceRawLoaded:      obj.accountResourceRawLoaded,
+		address:                        addr,
+		dirty:                          obj.dirty,
+		accountDirty:                   obj.accountDirty,
+		accountMapsLoaded:              obj.accountMapsLoaded,
+		accountPermissionsLoaded:       obj.accountPermissionsLoaded,
+		overrideClearedStorage:         obj.overrideClearedStorage,
+		accountPermissionPoint:         permissionPointCopy,
+		accountPermissionPointID:       obj.accountPermissionPointID,
+		accountPermissionPointLoaded:   obj.accountPermissionPointLoaded,
+		witnessPermissionSigner:        obj.witnessPermissionSigner,
+		witnessPermissionSignerLoaded:  obj.witnessPermissionSignerLoaded,
+		accountVotesLoaded:             obj.accountVotesLoaded,
+		accountStakeV2Loaded:           obj.accountStakeV2Loaded,
+		accountFrozenSupplyLoaded:      obj.accountFrozenSupplyLoaded,
+		accountResourceLoaded:          obj.accountResourceLoaded,
+		accountResourceRaw:             bytes.Clone(obj.accountResourceRaw),
+		accountResourceRawExists:       obj.accountResourceRawExists,
+		accountResourceRawLoaded:       obj.accountResourceRawLoaded,
 		accountFrozenBandwidthLoaded:   obj.accountFrozenBandwidthLoaded,
 		accountFrozenBandwidthMode:     obj.accountFrozenBandwidthMode,
 		accountFrozenBandwidthMissMask: obj.accountFrozenBandwidthMissMask,
 		accountFrozenBandwidthPoints:   cloneAccountFrozenBandwidthPoints(obj.accountFrozenBandwidthPoints),
-		accountTronPowerLoaded:        obj.accountTronPowerLoaded,
-		trc10PointDomain:              obj.trc10PointDomain,
-		trc10PointKey:                 obj.trc10PointKey,
-		trc10PointValue:               obj.trc10PointValue,
-		trc10PointExists:              obj.trc10PointExists,
-		trc10PointLoaded:              obj.trc10PointLoaded,
-		accountFrozenV2PointLoaded:    obj.accountFrozenV2PointLoaded,
-		accountFrozenV2PointExists:    obj.accountFrozenV2PointExists,
-		accountFrozenV2PointAmounts:   obj.accountFrozenV2PointAmounts,
-		deleted:                       obj.deleted,
-		created:                       obj.created,
-		code:                          bytes.Clone(obj.code), // preserve nil for lazy, unchanged bytecode
-		codeHash:                      obj.codeHash,
-		codeDirty:                     obj.codeDirty,
-		contractMeta:                  metaCopy,
-		contractMetaDirty:             obj.contractMetaDirty,
-		contractRuntime:               obj.contractRuntime,
-		contractRuntimeLoaded:         obj.contractRuntimeLoaded,
-		contractRuntimeExists:         obj.contractRuntimeExists,
-		storageKeyPrefix:              obj.storageKeyPrefix,
-		storageKeyLayoutCached:        obj.storageKeyLayoutCached,
-		storageKeyHashSlot:            obj.storageKeyHashSlot,
-		storage:                       storageCopy,
-		storageHighWater:              storageEntries,
-		dirtyStorage:                  dirtyStorageCopy,
-		dirtyStorageHighWater:         len(obj.dirtyStorage),
-		selfDestructed:                obj.selfDestructed,
-		accountKVRoot:                 obj.accountKVRoot,
-		accountKVGeneration:           obj.accountKVGeneration,
-		accountKVGenerationDirty:      obj.accountKVGenerationDirty,
-		kvDirty:                       kvDirtyCopy,
-		kvDirtyHighWater:              len(obj.kvDirty),
+		accountTronPowerLoaded:         obj.accountTronPowerLoaded,
+		trc10PointDomain:               obj.trc10PointDomain,
+		trc10PointKey:                  obj.trc10PointKey,
+		trc10PointValue:                obj.trc10PointValue,
+		trc10PointExists:               obj.trc10PointExists,
+		trc10PointLoaded:               obj.trc10PointLoaded,
+		accountFrozenV2PointLoaded:     obj.accountFrozenV2PointLoaded,
+		accountFrozenV2PointExists:     obj.accountFrozenV2PointExists,
+		accountFrozenV2PointAmounts:    obj.accountFrozenV2PointAmounts,
+		deleted:                        obj.deleted,
+		created:                        obj.created,
+		code:                           bytes.Clone(obj.code), // preserve nil for lazy, unchanged bytecode
+		codeHash:                       obj.codeHash,
+		codeDirty:                      obj.codeDirty,
+		contractMeta:                   metaCopy,
+		contractMetaDirty:              obj.contractMetaDirty,
+		contractRuntime:                obj.contractRuntime,
+		contractRuntimeLoaded:          obj.contractRuntimeLoaded,
+		contractRuntimeExists:          obj.contractRuntimeExists,
+		storageKeyPrefix:               obj.storageKeyPrefix,
+		storageKeyLayoutCached:         obj.storageKeyLayoutCached,
+		storageKeyHashSlot:             obj.storageKeyHashSlot,
+		storage:                        storageCopy,
+		storageHighWater:               storageEntries,
+		dirtyStorage:                   dirtyStorageCopy,
+		dirtyStorageHighWater:          len(obj.dirtyStorage),
+		selfDestructed:                 obj.selfDestructed,
+		accountKVRoot:                  obj.accountKVRoot,
+		accountKVGeneration:            obj.accountKVGeneration,
+		accountKVGenerationDirty:       obj.accountKVGenerationDirty,
+		kvDirty:                        kvDirtyCopy,
+		kvDirtyHighWater:               len(obj.kvDirty),
 	}
 	if !obj.codeDirty && len(obj.codeReadOnly) > 0 && obj.codeReadOnlyHash == obj.codeHash {
 		newObj.codeReadOnly = obj.codeReadOnly
@@ -4485,16 +4502,16 @@ type accountCommitPlan struct {
 	// Storage staging only needs per-kind totals after preparation. Keeping
 	// counters here avoids retaining one result object (and a duplicate value)
 	// for every dirty slot until mutation statistics are summarized.
-	storagePuts          int
-	storageDeletes       int
-	storageNoops         int
-	kvPlan               *accountKVCommitPlan
+	storagePuts                   int
+	storageDeletes                int
+	storageNoops                  int
+	kvPlan                        *accountKVCommitPlan
 	hadKVDirty                    bool
 	physicalStorageDirty          bool
 	generationDirty               bool
 	accountLatestDirty            bool
-	committedAccountLatest       []byte
-	committedAccountLatestExists bool
+	committedAccountLatest        []byte
+	committedAccountLatestExists  bool
 	committedAccountLatestWritten bool
 	// accountProtoSize is measured without marshaling during the first commit
 	// pass, then reused to append the protobuf directly into the value arena.

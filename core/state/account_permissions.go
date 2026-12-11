@@ -128,6 +128,7 @@ func (s *StateDB) AccountPermissionByID(addr common.Address, id int32) (_ *corep
 
 // AccountPermissionOrMissing checks account existence and resolves permission
 // id in a single stateObject lookup for transaction envelope validation.
+// The returned permission is read-only and must never be mutated by callers.
 func (s *StateDB) AccountPermissionOrMissing(addr common.Address, id int32) (_ *corepb.Permission, exists bool, err error) {
 	defer func() {
 		if err != nil {
@@ -177,21 +178,22 @@ func (s *StateDB) accountPermissionByKeyFromObject(obj *stateObject, addr common
 		return obj.accountPermissionPoint, nil
 	}
 
-	canUseMissCache := (id == 0 || id == 2) &&
+	canUsePermCache := (id == 0 || id == 2) &&
 		!obj.deleted &&
 		s.supportsExecutionReadCaches() &&
 		!hasFreshAccountKVGeneration(obj)
-	var missDirty bool
-	if canUseMissCache {
+	var permDirty bool
+	cacheKey := accountPermissionMissKey{addr: addr, id: id}
+	if canUsePermCache {
 		if len(obj.kvDirty) > 0 {
-			_, missDirty = lookupKVEntry(obj.kvDirty, kvdomains.AccountPermissionAux, key)
+			_, permDirty = lookupKVEntry(obj.kvDirty, kvdomains.AccountPermissionAux, key)
 		}
-		if !missDirty && len(s.defaultPermissionMissCache) > 0 {
-			if cachedGen, ok := s.defaultPermissionMissCache[accountPermissionMissKey{addr: addr, id: id}]; ok && cachedGen == obj.accountKVGeneration {
-				obj.accountPermissionPoint = nil
+		if !permDirty {
+			if entry, ok := s.lookupPermissionCache(cacheKey, obj.accountKVGeneration); ok {
+				obj.accountPermissionPoint = entry.perm
 				obj.accountPermissionPointID = id
 				obj.accountPermissionPointLoaded = true
-				return nil, nil
+				return entry.perm, nil
 			}
 		}
 	}
@@ -201,13 +203,11 @@ func (s *StateDB) accountPermissionByKeyFromObject(obj *stateObject, addr common
 		return nil, err
 	}
 	if !exists {
-		if canUseMissCache && !missDirty {
-			if s.defaultPermissionMissCache == nil {
-				s.defaultPermissionMissCache = make(map[accountPermissionMissKey]uint64, 256)
-			} else if len(s.defaultPermissionMissCache) >= maxDefaultPermissionMissCacheEntries {
-				clear(s.defaultPermissionMissCache)
-			}
-			s.defaultPermissionMissCache[accountPermissionMissKey{addr: addr, id: id}] = obj.accountKVGeneration
+		if canUsePermCache && !permDirty {
+			s.storePermissionCache(cacheKey, accountPermissionCacheEntry{
+				generation: obj.accountKVGeneration,
+				perm:       nil,
+			})
 		}
 		obj.accountPermissionPoint = nil
 		obj.accountPermissionPointID = id
@@ -223,10 +223,47 @@ func (s *StateDB) accountPermissionByKeyFromObject(obj *stateObject, addr common
 	if id >= 2 && permission.GetId() != id {
 		return nil, fmt.Errorf("account active permission row %d contains id %d", id, permission.GetId())
 	}
+	if canUsePermCache && !permDirty &&
+		len(value) <= maxCachedPermissionValueBytes &&
+		len(permission.ProtoReflect().GetUnknown()) == 0 {
+		s.storePermissionCache(cacheKey, accountPermissionCacheEntry{
+			generation: obj.accountKVGeneration,
+			perm:       permission,
+		})
+	}
 	obj.accountPermissionPoint = permission
 	obj.accountPermissionPointID = id
 	obj.accountPermissionPointLoaded = true
 	return permission, nil
+}
+
+func (s *StateDB) lookupPermissionCache(key accountPermissionMissKey, generation uint64) (accountPermissionCacheEntry, bool) {
+	if len(s.defaultPermissionMissCache) > 0 {
+		if entry, ok := s.defaultPermissionMissCache[key]; ok {
+			if entry.generation == generation {
+				return entry, true
+			}
+			return accountPermissionCacheEntry{}, false
+		}
+	}
+	if len(s.defaultPermissionMissCachePrev) > 0 {
+		if entry, ok := s.defaultPermissionMissCachePrev[key]; ok && entry.generation == generation {
+			s.storePermissionCache(key, entry)
+			return entry, true
+		}
+	}
+	return accountPermissionCacheEntry{}, false
+}
+
+func (s *StateDB) storePermissionCache(key accountPermissionMissKey, entry accountPermissionCacheEntry) {
+	if s.defaultPermissionMissCache == nil {
+		s.defaultPermissionMissCache = make(map[accountPermissionMissKey]accountPermissionCacheEntry, 256)
+	} else if len(s.defaultPermissionMissCache) >= maxDefaultPermissionMissCacheEntries {
+		// Rotate hot -> warm bank instead of clearing cold to prevent 1-2s thrashing cliffs.
+		s.defaultPermissionMissCachePrev = s.defaultPermissionMissCache
+		s.defaultPermissionMissCache = make(map[accountPermissionMissKey]accountPermissionCacheEntry, 256)
+	}
+	s.defaultPermissionMissCache[key] = entry
 }
 
 func (s *StateDB) materializeAccountPermissions(obj *stateObject) (err error) {

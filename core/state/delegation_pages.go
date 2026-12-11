@@ -100,21 +100,30 @@ func (s *StateDB) writeLegacyDelegationDescriptor(e *legacyDelegationEntry) erro
 }
 
 func (s *StateDB) deleteDrAccountIndexLegacy(account []byte) error {
-	entry, exists, err := s.loadLegacyDelegation(account)
+	// Read only the small descriptor to obtain page counts instead of loading
+	// and decoding every page into legacyDelegationCache right before deleting
+	// them (which otherwise causes transient CPU/heap spikes during post-Proposal-69
+	// ConvertDrAccountIndexLegacy bursts at #50M-#88M+).
+	descKey := rawdb.DrAccountIndexLegacyStateKey(account)
+	data, exists, err := s.readSystemDelegationWithError(descKey)
 	if err != nil || !exists {
 		return err
 	}
+	_, fromCount, toCount, err := statecodec.UnmarshalDelegationDescriptor(data)
+	if err != nil {
+		return fmt.Errorf("decode dr account index legacy: %w", err)
+	}
 	for _, dir := range []struct {
 		incoming bool
-		pages    [][][]byte
-	}{{true, entry.pages.from}, {false, entry.pages.to}} {
-		for i := range dir.pages {
-			if err := s.deleteSystemDelegation(rawdb.DrAccountIndexLegacyPageStateKey(account, dir.incoming, uint64(i))); err != nil {
+		count    uint64
+	}{{true, fromCount}, {false, toCount}} {
+		for i := uint64(0); i < dir.count; i++ {
+			if err := s.deleteSystemDelegation(rawdb.DrAccountIndexLegacyPageStateKey(account, dir.incoming, i)); err != nil {
 				return err
 			}
 		}
 	}
-	return s.deleteSystemDelegation(rawdb.DrAccountIndexLegacyStateKey(account))
+	return s.deleteSystemDelegation(descKey)
 }
 
 func (s *StateDB) writeLegacyDelegationPage(e *legacyDelegationEntry, incoming bool, page int, list [][]byte) error {

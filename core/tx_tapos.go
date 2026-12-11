@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -46,6 +47,17 @@ func ValidateTAPOS(tx *types.Transaction, db ethdb.KeyValueReader) error {
 	refHash := pb.RawData.RefBlockHash
 	if len(refBytes) != 2 || len(refHash) != 8 {
 		return ErrTaposBadLength
+	}
+	if fast, ok := db.(rawdb.TaposRefFastReader); ok {
+		if recent, found, handled := fast.ReadTaposRefFast(binary.BigEndian.Uint16(refBytes)); handled {
+			if !found {
+				return ErrTaposUnknownRef
+			}
+			if !bytes.Equal(recent[:], refHash) {
+				return ErrTaposHashMismatch
+			}
+			return nil
+		}
 	}
 	recent := rawdb.ReadTaposRefNoCopy(db, refBytes)
 	if recent == nil {

@@ -286,18 +286,29 @@ func appendCommitmentBlobSlice(blob []byte, exists bool, src []byte) ([]byte, []
 // CoalesceStateCommitmentDeltas retains first-before/last-after and validates
 // intermediate captures. Caller data is copied before retention.
 func CoalesceStateCommitmentDeltas(input []StateCommitmentDelta) ([]StateCommitmentDelta, error) {
-	return coalesceStateCommitmentItems(len(input), func(i int) StateCommitmentDelta {
+	return coalesceStateCommitmentItems(len(input), false, func(i int) StateCommitmentDelta {
 		return input[i]
 	})
 }
 
 func StateCommitmentDeltasFromUpdates(updates []StateCommitmentUpdate) ([]StateCommitmentDelta, error) {
+	return stateCommitmentDeltasFromUpdates(updates, false)
+}
+
+// StateCommitmentDeltasFromUpdatesBorrowed coalesces updates without copying
+// keys/values into a fresh blob. Callers MUST consume the returned deltas
+// synchronously without mutating or retaining slices past updates' lifetime.
+func StateCommitmentDeltasFromUpdatesBorrowed(updates []StateCommitmentUpdate) ([]StateCommitmentDelta, error) {
+	return stateCommitmentDeltasFromUpdates(updates, true)
+}
+
+func stateCommitmentDeltasFromUpdates(updates []StateCommitmentUpdate, borrow bool) ([]StateCommitmentDelta, error) {
 	for i := range updates {
 		if !updates[i].BeforeKnown {
 			return nil, fmt.Errorf("commitment update %x lacks pre-write before image", updates[i].Key)
 		}
 	}
-	return coalesceStateCommitmentItems(len(updates), func(i int) StateCommitmentDelta {
+	return coalesceStateCommitmentItems(len(updates), borrow, func(i int) StateCommitmentDelta {
 		u := &updates[i]
 		return StateCommitmentDelta{
 			Key:          u.Key,
@@ -309,7 +320,7 @@ func StateCommitmentDeltasFromUpdates(updates []StateCommitmentUpdate) ([]StateC
 	})
 }
 
-func coalesceStateCommitmentItems(n int, get func(int) StateCommitmentDelta) ([]StateCommitmentDelta, error) {
+func coalesceStateCommitmentItems(n int, borrow bool, get func(int) StateCommitmentDelta) ([]StateCommitmentDelta, error) {
 	if n == 0 {
 		return make([]StateCommitmentDelta, 0), nil
 	}
@@ -374,29 +385,53 @@ func coalesceStateCommitmentItems(n int, get func(int) StateCommitmentDelta) ([]
 		return make([]StateCommitmentDelta, 0), nil
 	}
 	out := make([]StateCommitmentDelta, 0, surviving)
-	var blob []byte
-	if totalBytes > 0 {
-		blob = make([]byte, 0, totalBytes)
-	}
-	for i := range s.slots {
-		d := &s.slots[i]
-		if d.BeforeExists == d.AfterExists && (!d.BeforeExists || bytes.Equal(d.Before, d.After)) {
-			continue
+	if borrow {
+		for i := range s.slots {
+			d := &s.slots[i]
+			if d.BeforeExists == d.AfterExists && (!d.BeforeExists || bytes.Equal(d.Before, d.After)) {
+				continue
+			}
+			before := d.Before
+			if d.BeforeExists && before != nil && len(before) == 0 {
+				before = commitmentEmptyBytes
+			}
+			after := d.After
+			if d.AfterExists && after != nil && len(after) == 0 {
+				after = commitmentEmptyBytes
+			}
+			out = append(out, StateCommitmentDelta{
+				Key:          d.Key,
+				BeforeExists: d.BeforeExists,
+				Before:       before,
+				AfterExists:  d.AfterExists,
+				After:        after,
+			})
 		}
-		start := len(blob)
-		blob = append(blob, d.Key...)
-		end := len(blob)
-		ownedKey := blob[start:end:end]
-		var ownedBefore, ownedAfter []byte
-		blob, ownedBefore = appendCommitmentBlobSlice(blob, d.BeforeExists, d.Before)
-		blob, ownedAfter = appendCommitmentBlobSlice(blob, d.AfterExists, d.After)
-		out = append(out, StateCommitmentDelta{
-			Key:          ownedKey,
-			BeforeExists: d.BeforeExists,
-			Before:       ownedBefore,
-			AfterExists:  d.AfterExists,
-			After:        ownedAfter,
-		})
+	} else {
+		var blob []byte
+		if totalBytes > 0 {
+			blob = make([]byte, 0, totalBytes)
+		}
+		for i := range s.slots {
+			d := &s.slots[i]
+			if d.BeforeExists == d.AfterExists && (!d.BeforeExists || bytes.Equal(d.Before, d.After)) {
+				continue
+			}
+			start := len(blob)
+			blob = append(blob, d.Key...)
+			end := len(blob)
+			ownedKey := blob[start:end:end]
+			var ownedBefore, ownedAfter []byte
+			blob, ownedBefore = appendCommitmentBlobSlice(blob, d.BeforeExists, d.Before)
+			blob, ownedAfter = appendCommitmentBlobSlice(blob, d.AfterExists, d.After)
+			out = append(out, StateCommitmentDelta{
+				Key:          ownedKey,
+				BeforeExists: d.BeforeExists,
+				Before:       ownedBefore,
+				AfterExists:  d.AfterExists,
+				After:        ownedAfter,
+			})
+		}
 	}
 	slices.SortFunc(out, func(a, b StateCommitmentDelta) int {
 		return bytes.Compare(a.Key, b.Key)

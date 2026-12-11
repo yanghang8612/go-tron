@@ -6,12 +6,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/big"
-
-	"golang.org/x/crypto/chacha20"
+	"math/bits"
+	"sync"
 )
 
 const fieldBytes = 384
 const fieldBits = fieldBytes * 8
+const fieldWords = fieldBytes / (bits.UintSize / 8)
 
 // State is the complete canonical group element, fixed-width little endian.
 // Restoring State resumes an accumulator with denominator one.
@@ -94,21 +95,186 @@ func toLE(n *big.Int) (out [fieldBytes]byte) {
 	return out
 }
 
+// ResetIdentity resets a to the empty-set identity (1/1) while retaining its
+// pre-allocated limb buffers for reuse in pooled chunk accumulators.
+func (a *Accumulator) ResetIdentity() {
+	if a == nil {
+		return
+	}
+	a.num.SetInt64(1)
+	a.den.SetInt64(1)
+}
+
+func isBigOne(n *big.Int) bool {
+	if n.Sign() <= 0 {
+		return false
+	}
+	w := n.Bits()
+	return len(w) == 1 && w[0] == 1
+}
+
+// chacha20MapWords expands the 32-byte key with an all-zero 12-byte nonce over
+// RFC 8439 counters 0..5 (384 bytes) directly into little-endian big.Word limbs,
+// matching the byte-reversed big.Int.SetBytes representation with zero heap
+// allocations.
+func chacha20MapWords(key [32]byte, dst []big.Word) {
+	const (
+		c0 = 0x61707865
+		c1 = 0x3320646e
+		c2 = 0x79622d32
+		c3 = 0x6b206574
+	)
+	k0 := binary.LittleEndian.Uint32(key[0:4])
+	k1 := binary.LittleEndian.Uint32(key[4:8])
+	k2 := binary.LittleEndian.Uint32(key[8:12])
+	k3 := binary.LittleEndian.Uint32(key[12:16])
+	k4 := binary.LittleEndian.Uint32(key[16:20])
+	k5 := binary.LittleEndian.Uint32(key[20:24])
+	k6 := binary.LittleEndian.Uint32(key[24:28])
+	k7 := binary.LittleEndian.Uint32(key[28:32])
+
+	for block := uint32(0); block < 6; block++ {
+		x0, x1, x2, x3 := uint32(c0), uint32(c1), uint32(c2), uint32(c3)
+		x4, x5, x6, x7 := k0, k1, k2, k3
+		x8, x9, x10, x11 := k4, k5, k6, k7
+		x12, x13, x14, x15 := block, uint32(0), uint32(0), uint32(0)
+
+		for range 10 {
+			// Column quarter-rounds.
+			x0 += x4
+			x12 = bits.RotateLeft32(x12^x0, 16)
+			x8 += x12
+			x4 = bits.RotateLeft32(x4^x8, 12)
+			x0 += x4
+			x12 = bits.RotateLeft32(x12^x0, 8)
+			x8 += x12
+			x4 = bits.RotateLeft32(x4^x8, 7)
+
+			x1 += x5
+			x13 = bits.RotateLeft32(x13^x1, 16)
+			x9 += x13
+			x5 = bits.RotateLeft32(x5^x9, 12)
+			x1 += x5
+			x13 = bits.RotateLeft32(x13^x1, 8)
+			x9 += x13
+			x5 = bits.RotateLeft32(x5^x9, 7)
+
+			x2 += x6
+			x14 = bits.RotateLeft32(x14^x2, 16)
+			x10 += x14
+			x6 = bits.RotateLeft32(x6^x10, 12)
+			x2 += x6
+			x14 = bits.RotateLeft32(x14^x2, 8)
+			x10 += x14
+			x6 = bits.RotateLeft32(x6^x10, 7)
+
+			x3 += x7
+			x15 = bits.RotateLeft32(x15^x3, 16)
+			x11 += x15
+			x7 = bits.RotateLeft32(x7^x11, 12)
+			x3 += x7
+			x15 = bits.RotateLeft32(x15^x3, 8)
+			x11 += x15
+			x7 = bits.RotateLeft32(x7^x11, 7)
+
+			// Diagonal quarter-rounds.
+			x0 += x5
+			x15 = bits.RotateLeft32(x15^x0, 16)
+			x10 += x15
+			x5 = bits.RotateLeft32(x5^x10, 12)
+			x0 += x5
+			x15 = bits.RotateLeft32(x15^x0, 8)
+			x10 += x15
+			x5 = bits.RotateLeft32(x5^x10, 7)
+
+			x1 += x6
+			x12 = bits.RotateLeft32(x12^x1, 16)
+			x11 += x12
+			x6 = bits.RotateLeft32(x6^x11, 12)
+			x1 += x6
+			x12 = bits.RotateLeft32(x12^x1, 8)
+			x11 += x12
+			x6 = bits.RotateLeft32(x6^x11, 7)
+
+			x2 += x7
+			x13 = bits.RotateLeft32(x13^x2, 16)
+			x8 += x13
+			x7 = bits.RotateLeft32(x7^x8, 12)
+			x2 += x7
+			x13 = bits.RotateLeft32(x13^x2, 8)
+			x8 += x13
+			x7 = bits.RotateLeft32(x7^x8, 7)
+
+			x3 += x4
+			x14 = bits.RotateLeft32(x14^x3, 16)
+			x9 += x14
+			x4 = bits.RotateLeft32(x4^x9, 12)
+			x3 += x4
+			x14 = bits.RotateLeft32(x14^x3, 8)
+			x9 += x14
+			x4 = bits.RotateLeft32(x4^x9, 7)
+		}
+
+		x0 += c0
+		x1 += c1
+		x2 += c2
+		x3 += c3
+		x4 += k0
+		x5 += k1
+		x6 += k2
+		x7 += k3
+		x8 += k4
+		x9 += k5
+		x10 += k6
+		x11 += k7
+		x12 += block
+
+		if bits.UintSize == 64 {
+			base := int(block) * 8
+			dst[base+0] = big.Word(uint64(x0) | uint64(x1)<<32)
+			dst[base+1] = big.Word(uint64(x2) | uint64(x3)<<32)
+			dst[base+2] = big.Word(uint64(x4) | uint64(x5)<<32)
+			dst[base+3] = big.Word(uint64(x6) | uint64(x7)<<32)
+			dst[base+4] = big.Word(uint64(x8) | uint64(x9)<<32)
+			dst[base+5] = big.Word(uint64(x10) | uint64(x11)<<32)
+			dst[base+6] = big.Word(uint64(x12) | uint64(x13)<<32)
+			dst[base+7] = big.Word(uint64(x14) | uint64(x15)<<32)
+		} else {
+			base := int(block) * 16
+			dst[base+0] = big.Word(x0)
+			dst[base+1] = big.Word(x1)
+			dst[base+2] = big.Word(x2)
+			dst[base+3] = big.Word(x3)
+			dst[base+4] = big.Word(x4)
+			dst[base+5] = big.Word(x5)
+			dst[base+6] = big.Word(x6)
+			dst[base+7] = big.Word(x7)
+			dst[base+8] = big.Word(x8)
+			dst[base+9] = big.Word(x9)
+			dst[base+10] = big.Word(x10)
+			dst[base+11] = big.Word(x11)
+			dst[base+12] = big.Word(x12)
+			dst[base+13] = big.Word(x13)
+			dst[base+14] = big.Word(x14)
+			dst[base+15] = big.Word(x15)
+		}
+	}
+}
+
 func (a *Accumulator) mapElement(raw []byte) (*big.Int, error) {
 	key := sha256.Sum256(raw)
-	var nonce [12]byte
-	c, e := chacha20.NewUnauthenticatedCipher(key[:], nonce[:])
-	if e != nil {
-		return nil, e
+	words := a.mapping.Bits()
+	if cap(words) < fieldWords {
+		words = make([]big.Word, fieldWords)
+	} else {
+		words = words[:fieldWords]
 	}
-	var stream [fieldBytes]byte
-	c.XORKeyStream(stream[:], stream[:])
-	// The stream is local and no longer needed in little-endian order. Reuse
-	// its fixed storage while SetBytes copies into accumulator-owned limbs.
-	for i, j := 0, len(stream)-1; i < j; i, j = i+1, j-1 {
-		stream[i], stream[j] = stream[j], stream[i]
+	chacha20MapWords(key, words)
+	trimmed := fieldWords
+	for trimmed > 0 && words[trimmed-1] == 0 {
+		trimmed--
 	}
-	n := a.mapping.SetBytes(stream[:])
+	n := a.mapping.SetBits(words[:trimmed])
 	// The 384-byte mapping is already below 2^3072, so at most one
 	// subtraction is needed. Do not normalize values read by FromState.
 	if n.Cmp(modulus) >= 0 {
@@ -148,6 +314,39 @@ func (a *Accumulator) Remove(raw []byte) error {
 	return nil
 }
 
+// Combine multiplies other's numerator and denominator into a modulo p,
+// exploiting the commutativity and associativity of the multiplicative group
+// for parallel chunked folding. Both accumulators remain exclusively owned.
+func (a *Accumulator) Combine(other *Accumulator) error {
+	if e := a.valid(); e != nil {
+		return e
+	}
+	if e := other.valid(); e != nil {
+		return e
+	}
+	if !isBigOne(&other.num) {
+		a.product.Mul(&a.num, &other.num)
+		a.reduction.reduceProduct(&a.product)
+		a.num, a.product = a.product, a.num
+	}
+	if !isBigOne(&other.den) {
+		a.product.Mul(&a.den, &other.den)
+		a.reduction.reduceProduct(&a.product)
+		a.den, a.product = a.product, a.den
+	}
+	return nil
+}
+
+type finalizeScratch struct {
+	inv  big.Int
+	prod big.Int
+	red  reductionScratch
+}
+
+var finalizeScratchPool = sync.Pool{
+	New: func() any { return new(finalizeScratch) },
+}
+
 // Finalize is observational like the official Python reference. It always pays
 // ModInverse, fixed-width LE serialization and SHA256, including identity/no-op.
 func (a *Accumulator) Finalize() (Finalized, error) {
@@ -155,19 +354,19 @@ func (a *Accumulator) Finalize() (Finalized, error) {
 	if e := a.valid(); e != nil {
 		return out, e
 	}
-	inverse := new(big.Int).ModInverse(&a.den, modulus)
-	if inverse == nil {
+	sc := finalizeScratchPool.Get().(*finalizeScratch)
+	defer finalizeScratchPool.Put(sc)
+	if sc.inv.ModInverse(&a.den, modulus) == nil {
 		return out, errState
 	}
-	n := new(big.Int).Mul(&a.num, inverse)
+	sc.prod.Mul(&a.num, &sc.inv)
 	// Finalize is observational: never mutate the accumulator's scratch or
 	// field elements, and never share temporary storage with its parent.
-	var scratch reductionScratch
-	scratch.reduceProduct(n)
-	if n.Sign() == 0 {
+	sc.red.reduceProduct(&sc.prod)
+	if sc.prod.Sign() == 0 {
 		return out, errState
 	}
-	out.State = State(toLE(n))
+	out.State = State(toLE(&sc.prod))
 	out.Digest = sha256.Sum256(out.State[:])
 	return out, nil
 }

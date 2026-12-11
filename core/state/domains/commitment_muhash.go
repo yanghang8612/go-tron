@@ -3,11 +3,139 @@ package domains
 import (
 	"errors"
 	"fmt"
+	"runtime"
+	"sync"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/common/muhash3072"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 )
+
+const (
+	muhashParallelDeltaThreshold = 64
+	muhashParallelMaxWorkers     = 4
+	muhashElemBufMaxCap          = 64 << 10
+)
+
+var (
+	muhashChunkAccPool = sync.Pool{
+		New: func() any { return muhash3072.NewAccumulator() },
+	}
+	muhashElemBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 512)
+			return &b
+		},
+	}
+)
+
+func acquireMuHashElemBuf() *[]byte {
+	bp := muhashElemBufPool.Get().(*[]byte)
+	*bp = (*bp)[:0]
+	return bp
+}
+
+func releaseMuHashElemBuf(bp *[]byte) {
+	if bp == nil || cap(*bp) > muhashElemBufMaxCap {
+		return
+	}
+	*bp = (*bp)[:0]
+	muhashElemBufPool.Put(bp)
+}
+
+func foldMuHashDeltaSlice(acc *muhash3072.Accumulator, deltas []rawdb.StateCommitmentDelta) error {
+	bp := acquireMuHashElemBuf()
+	defer releaseMuHashElemBuf(bp)
+	element := *bp
+	for _, d := range deltas {
+		if d.BeforeExists {
+			next, e := rawdb.AppendStateCommitmentElement(element[:0], d.Key, d.Before)
+			if e != nil {
+				if next != nil {
+					*bp = next
+				} else {
+					*bp = element
+				}
+				return e
+			}
+			element = next
+			if e = acc.Remove(element); e != nil {
+				*bp = element
+				return e
+			}
+		}
+		if d.AfterExists {
+			next, e := rawdb.AppendStateCommitmentElement(element[:0], d.Key, d.After)
+			if e != nil {
+				if next != nil {
+					*bp = next
+				} else {
+					*bp = element
+				}
+				return e
+			}
+			element = next
+			if e = acc.Insert(element); e != nil {
+				*bp = element
+				return e
+			}
+		}
+	}
+	*bp = element
+	return nil
+}
+
+func foldMuHashDeltas(acc *muhash3072.Accumulator, deltas []rawdb.StateCommitmentDelta) error {
+	maxProcs := runtime.GOMAXPROCS(0)
+	workers := min(muhashParallelMaxWorkers, len(deltas)/32, maxProcs)
+	if len(deltas) < muhashParallelDeltaThreshold || workers <= 1 {
+		return foldMuHashDeltaSlice(acc, deltas)
+	}
+	var (
+		partials [muhashParallelMaxWorkers]*muhash3072.Accumulator
+		errs     [muhashParallelMaxWorkers]error
+		wg       sync.WaitGroup
+	)
+	for w := 0; w < workers; w++ {
+		pa := muhashChunkAccPool.Get().(*muhash3072.Accumulator)
+		pa.ResetIdentity()
+		partials[w] = pa
+	}
+	defer func() {
+		// Always join spawned workers before resetting or returning accumulators
+		// to the pool, even if inline worker 0 panics while unwinding.
+		wg.Wait()
+		for w := 0; w < workers; w++ {
+			if partials[w] != nil {
+				partials[w].ResetIdentity()
+				muhashChunkAccPool.Put(partials[w])
+			}
+		}
+	}()
+	// Fold chunks concurrently; worker 0 runs inline on the caller goroutine.
+	for w := 1; w < workers; w++ {
+		start := w * len(deltas) / workers
+		end := (w + 1) * len(deltas) / workers
+		wg.Add(1)
+		go func(idx, s, e int) {
+			defer wg.Done()
+			errs[idx] = foldMuHashDeltaSlice(partials[idx], deltas[s:e])
+		}(w, start, end)
+	}
+	errs[0] = foldMuHashDeltaSlice(partials[0], deltas[:len(deltas)/workers])
+	wg.Wait()
+	for w := 0; w < workers; w++ {
+		if errs[w] != nil {
+			return errs[w]
+		}
+	}
+	for w := 0; w < workers; w++ {
+		if err := acc.Combine(partials[w]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // CommitmentIdentity binds a canonical source cut; zero Hash is reserved for
 // explicitly initialized standalone state/genesis construction, never startup.
@@ -18,7 +146,10 @@ type CommitmentIdentity struct {
 }
 
 func ApplyMuHashCommitment(db CommitmentDB, updates []rawdb.StateCommitmentUpdate, id CommitmentIdentity) (common.Hash, error) {
-	deltas, err := rawdb.StateCommitmentDeltasFromUpdates(updates)
+	// applyMuHashDeltas consumes deltas synchronously and never retains slices
+	// past return (db.Put copies per ethdb.KeyValueWriter contract), so borrow
+	// directly from updates instead of cloning into a transient blob.
+	deltas, err := rawdb.StateCommitmentDeltasFromUpdatesBorrowed(updates)
 	if err != nil {
 		return common.Hash{}, err
 	}
@@ -29,8 +160,9 @@ func ApplyMuHashDeltas(db CommitmentDB, deltas []rawdb.StateCommitmentDelta, id 
 }
 
 // ownedCanonical is only true for the private Updates path whose conversion
-// already copied, validated and coalesced deltas. Public Deltas callers retain
-// HEAD/root-before-coalesce error order and defensive ownership validation.
+// already validated and coalesced deltas (borrowing directly from updates).
+// Public Deltas callers retain HEAD/root-before-coalesce error order and
+// defensive ownership validation.
 func applyMuHashDeltas(db CommitmentDB, deltas []rawdb.StateCommitmentDelta, id CommitmentIdentity, expected common.Hash, ownedCanonical bool) (common.Hash, error) {
 	head, present, err := rawdb.ReadStateCommitmentHead(db)
 	if err != nil {
@@ -72,30 +204,8 @@ func applyMuHashDeltas(db CommitmentDB, deltas []rawdb.StateCommitmentDelta, id 
 	if err != nil {
 		return common.Hash{}, err
 	}
-	// FromState already owns an independent accumulator. Elements are consumed
-	// synchronously, so this invocation can reuse one local encoding buffer.
-	var element []byte
-	for _, d := range deltas {
-		if d.BeforeExists {
-			var e error
-			element, e = rawdb.AppendStateCommitmentElement(element[:0], d.Key, d.Before)
-			if e != nil {
-				return common.Hash{}, e
-			}
-			if e = acc.Remove(element); e != nil {
-				return common.Hash{}, e
-			}
-		}
-		if d.AfterExists {
-			var e error
-			element, e = rawdb.AppendStateCommitmentElement(element[:0], d.Key, d.After)
-			if e != nil {
-				return common.Hash{}, e
-			}
-			if e = acc.Insert(element); e != nil {
-				return common.Hash{}, e
-			}
-		}
+	if err := foldMuHashDeltas(acc, deltas); err != nil {
+		return common.Hash{}, err
 	}
 	final, err := acc.Finalize()
 	if err != nil {

@@ -144,3 +144,128 @@ func TestOwnedBuffersInvalidStateRejectsWithoutMutation(t *testing.T) {
 		}
 	}
 }
+
+func TestInlineChaCha20MatchesGenericMapDifferential(t *testing.T) {
+	a := NewAccumulator()
+	for i := range 512 {
+		raw := make([]byte, i%97)
+		for j := range raw {
+			raw[j] = byte((i*31 + j*17) & 0xff)
+		}
+		got, err := a.mapElement(raw)
+		if err != nil {
+			t.Fatalf("mapElement(%d): %v", i, err)
+		}
+		want := genericMap(t, raw)
+		if got.Cmp(want) != 0 {
+			t.Fatalf("inline ChaCha20 mapping diverged at i=%d", i)
+		}
+	}
+	assertDisjointOwnedFields(t, a)
+}
+
+func TestCombineCommutativeAssociativeAndOwnedBuffers(t *testing.T) {
+	serial := NewAccumulator()
+	p0 := NewAccumulator()
+	p1 := NewAccumulator()
+	p2 := NewAccumulator()
+	for i := range 120 {
+		raw := []byte{0x5a, byte(i), byte(i >> 8)}
+		remove := i%3 == 0
+		var target *Accumulator
+		switch i % 3 {
+		case 0:
+			target = p0
+		case 1:
+			target = p1
+		default:
+			target = p2
+		}
+		if remove {
+			if err := serial.Remove(raw); err != nil {
+				t.Fatal(err)
+			}
+			if err := target.Remove(raw); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := serial.Insert(raw); err != nil {
+				t.Fatal(err)
+			}
+			if err := target.Insert(raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	merged := NewAccumulator()
+	for _, p := range []*Accumulator{p2, p0, p1} {
+		if err := merged.Combine(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertDisjointOwnedFields(t, serial, merged, p0, p1, p2)
+	want, err := serial.Finalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := merged.Finalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("Combine result differs from serial accumulator")
+	}
+	// Identity combine is a no-op; invalid other is rejected without mutating a.
+	if err := merged.Combine(NewAccumulator()); err != nil {
+		t.Fatal(err)
+	}
+	gotAfterIdentity, err := merged.Finalize()
+	if err != nil || gotAfterIdentity != want {
+		t.Fatalf("identity Combine mutated accumulator: err=%v", err)
+	}
+	bad := NewAccumulator()
+	bad.num.Set(modulus)
+	if err := merged.Combine(bad); err == nil {
+		t.Fatal("Combine accepted invalid other accumulator")
+	}
+	gotAfterBad, err := merged.Finalize()
+	if err != nil || gotAfterBad != want {
+		t.Fatalf("rejected Combine mutated accumulator: err=%v", err)
+	}
+	// Invalid/nil other and nil ResetIdentity are handled safely.
+	if err := merged.Combine(nil); err == nil {
+		t.Fatal("Combine accepted nil other accumulator")
+	}
+	var nilAcc *Accumulator
+	nilAcc.ResetIdentity()
+	// Self-combine squares both numerator and denominator cleanly without aliasing.
+	cloneA, err := merged.Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloneB, err := merged.Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cloneA.Combine(cloneA); err != nil {
+		t.Fatalf("self Combine failed: %v", err)
+	}
+	if err := cloneB.Combine(merged); err != nil {
+		t.Fatal(err)
+	}
+	fSelf, err := cloneA.Finalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fRef, err := cloneB.Finalize()
+	if err != nil || fSelf != fRef {
+		t.Fatalf("self Combine diverged from independent squaring: err=%v", err)
+	}
+	assertDisjointOwnedFields(t, cloneA, cloneB, merged)
+	// ResetIdentity reuses accumulator cleanly.
+	p0.ResetIdentity()
+	f0, err := p0.Finalize()
+	if err != nil || f0.State != EmptyState() || f0.Digest != EmptyDigest() {
+		t.Fatalf("ResetIdentity did not restore empty set: err=%v", err)
+	}
+}

@@ -17,6 +17,30 @@ func taposRefBytes(blockNum uint64) [2]byte {
 	return b
 }
 
+// TaposPrefixBytes returns a fixed-size copy of the physical key prefix for
+// the 65,536-slot TAPOS ring without exposing the mutable package slice or
+// allocating on hot paths.
+func TaposPrefixBytes() [4]byte {
+	var out [4]byte
+	copy(out[:], taposPrefix)
+	return out
+}
+
+// AppendTaposRefKey appends the physical TAPOS storage key for slot to dst.
+func AppendTaposRefKey(dst []byte, slot uint16) []byte {
+	dst = append(dst, taposPrefix...)
+	return binary.BigEndian.AppendUint16(dst, slot)
+}
+
+// TaposRefFastReader is an optional capability implemented by canonical
+// execution KV views backed by a rollback-safe 65,536-slot TAPOS ring cache.
+// When handled is true, (hash, found) is authoritative and the caller skips
+// blockbuffer/Pebble lookups; when handled is false, the caller falls back to
+// ReadTaposRefNoCopy.
+type TaposRefFastReader interface {
+	ReadTaposRefFast(slot uint16) (hash [8]byte, found bool, handled bool)
+}
+
 // TaposRefStorageKey returns the recent-block ring key selected by blockNum.
 // It is used by layered writers that retain the TAPOS row for overlay/reorg
 // reads after a direct metadata batch has already persisted the same value.
