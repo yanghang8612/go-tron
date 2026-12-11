@@ -1393,7 +1393,7 @@ func accountRoutingDictionaryCost(dir string, ref SegmentRef) (uint64, error) {
 	if stat.Size() < 0 || uint64(stat.Size()) != ref.Size {
 		return 0, errAccountRoutingCorrupt
 	}
-	if ref.Size > systemHistoryRoutingMaxAccessorBytes {
+	if ref.Size > historyRoutingMaxAccessorBytes {
 		return 0, errSystemHistoryRoutingBudget
 	}
 	var raw [12]byte
@@ -1671,13 +1671,25 @@ func buildAccountHistoryRoutingWithPolicy(
 	}
 
 	// Priority 3: refresh uncovered (e.g. newly compacted) sources inside an
-	// existing shard, scoped strictly to that shard's [FromTxNum, ToTxNum].
-	// Try smaller non-sealed shards before rewriting any large sealed shard.
+	// existing shard, newest-first, scoped strictly to [FromTxNum, ToTxNum].
+	// Try smaller non-sealed shards first; when idle with full dictionary budget,
+	// upgrade any legacy v1 shard (newest-first) BEFORE rewriting already-v2
+	// sealed shards so ongoing Stage-2 high-level compaction churn in older v2
+	// shards cannot starve v1->v2 migration.
 	for _, rewriteSealed := range []bool{false, true} {
-		if rewriteSealed && !allowSealedRewrite {
-			break
+		if rewriteSealed {
+			if !allowSealedRewrite {
+				break
+			}
+			if budget.permitExtra == nil && budget.remaining >= accountRoutingIdleDictionaryKeys {
+				ref, built, err := upgradeNewestAccountHistoryRoutingV1Shard(ctx, dir, manifest, shards)
+				if err != nil || built {
+					return ref, built, err
+				}
+			}
 		}
-		for _, shard := range shards {
+		for idx := len(shards) - 1; idx >= 0; idx-- {
+			shard := shards[idx]
 			old, err := openAccountHistoryRouting(ctx, dir, shard)
 			if err != nil {
 				return ref, false, err
@@ -1898,12 +1910,21 @@ func buildAccountHistoryRoutingShard(
 				return ref, false, e
 			}
 			if !budget.fits(cost) {
-				budgetTruncated = true
-				if added > 0 {
-					stopAdding = true
-					break
+				if old == nil && added == 0 && budget.permitExtra == nil &&
+					budget.remaining >= accountRoutingIdleDictionaryKeys &&
+					cost <= accountRoutingIdleDictionaryKeys*4 {
+					// Always admit at least one oversized coarse source when idle
+					// fresh/gap building so Stage-2 merged coarse segments never
+					// deadlock account routing coverage.
+					budget.remaining = cost
+				} else {
+					budgetTruncated = true
+					if added > 0 {
+						stopAdding = true
+						break
+					}
+					continue
 				}
-				continue
 			}
 			srcIdx := len(ids)
 			bit := uint64(1) << (uint(srcIdx) / accountRoutingBucketSources)
@@ -1950,11 +1971,17 @@ func buildAccountHistoryRoutingShard(
 				return ref, false, e
 			}
 			if !budget.fits(cost) {
-				budgetTruncated = true
-				if len(toScan) > 0 {
-					break
+				if old == nil && len(toScan) == 0 && budget.permitExtra == nil &&
+					budget.remaining >= accountRoutingIdleDictionaryKeys &&
+					cost <= accountRoutingIdleDictionaryKeys*4 {
+					budget.remaining = cost
+				} else {
+					budgetTruncated = true
+					if len(toScan) > 0 {
+						break
+					}
+					continue
 				}
-				continue
 			}
 			if cost <= budget.remaining {
 				budget.remaining -= cost

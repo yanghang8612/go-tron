@@ -25,11 +25,18 @@ const (
 	systemHistoryRoutingMaxSources       = 1 << 18
 	systemHistoryRoutingMaxKeys          = 1 << 20
 	systemHistoryRoutingMaxNewSources    = 64
-	systemHistoryRoutingMaxAccessorBytes = 512 << 20
+	systemHistoryRoutingMaxAccessorBytes = 8 << 30
 	systemHistoryRoutingHeaderSize       = 40
 	systemHistoryRoutingSourceKeyBytes   = 16 << 20
 	systemHistoryRoutingBuildKeyBytes    = 32 << 20
 )
+
+// historyRoutingMaxAccessorBytes bounds the maximum physical .kv accessor size
+// admitted by streaming history-routing builders. All routing builders stream
+// SHA-256 verification and paginated dictionary scans with O(1) memory, so coarse
+// Stage-2 compacted accessors (step>=64, commonly 512 MiB-2+ GiB) are safe up
+// to 8 GiB. Mutable only by package tests.
+var historyRoutingMaxAccessorBytes uint64 = systemHistoryRoutingMaxAccessorBytes
 
 var (
 	systemHistoryRoutingMagic     = [8]byte{'G', 'T', 'S', 'Y', 'S', 'R', '0', '1'}
@@ -577,7 +584,7 @@ func withAuthenticatedHistoryRoutingDictionary(ctx context.Context, dir string, 
 	if stat.Size() < 0 || uint64(stat.Size()) != accessor.Size {
 		return errors.New("snapshots: routing source accessor size mismatch")
 	}
-	if stat.Size() > systemHistoryRoutingMaxAccessorBytes {
+	if uint64(stat.Size()) > historyRoutingMaxAccessorBytes {
 		return errSystemHistoryRoutingBudget
 	}
 	var version [12]byte

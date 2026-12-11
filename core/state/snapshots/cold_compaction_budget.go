@@ -221,7 +221,10 @@ func hasPotentialIdleHistoryRouting(manifest *Manifest, now, systemNotBefore tim
 	var smallSeen, metaSeen, sysSeen, accSeen, storSeen bool
 	var smallMaxTo, metaMaxTo, sysMaxTo, accMaxTo, storMaxTo uint64
 	var smallMetaPages int
+	var metaMinFrom uint64 = ^uint64(0)
+	var accMinFrom uint64 = ^uint64(0)
 	var storMinFrom uint64 = ^uint64(0)
+	var accShards [][2]uint64
 	var storShards [][2]uint64
 	for _, ref := range manifest.Segments {
 		if ref.normalizedDataset() != SegmentDatasetStateDomainChange {
@@ -243,6 +246,9 @@ func hasPotentialIdleHistoryRouting(manifest *Manifest, now, systemNotBefore tim
 			}
 		case SegmentMetadataHistoryRouting:
 			metaSeen = true
+			if ref.FromTxNum < metaMinFrom {
+				metaMinFrom = ref.FromTxNum
+			}
 			if ref.ToTxNum > metaMaxTo {
 				metaMaxTo = ref.ToTxNum
 			}
@@ -256,9 +262,13 @@ func hasPotentialIdleHistoryRouting(manifest *Manifest, now, systemNotBefore tim
 			}
 		case SegmentAccountHistoryRouting:
 			accSeen = true
+			if ref.FromTxNum < accMinFrom {
+				accMinFrom = ref.FromTxNum
+			}
 			if ref.ToTxNum > accMaxTo {
 				accMaxTo = ref.ToTxNum
 			}
+			accShards = append(accShards, [2]uint64{ref.FromTxNum, ref.ToTxNum})
 		case SegmentStorageHistoryRouting:
 			storSeen = true
 			if ref.FromTxNum < storMinFrom {
@@ -276,34 +286,94 @@ func hasPotentialIdleHistoryRouting(manifest *Manifest, now, systemNotBefore tim
 	familyPending := func(seen bool, maxTo uint64) bool {
 		return (!seen && historyCount >= systemHistoryRoutingMaxNewSources) || (seen && maxTo < maxHistoryTo)
 	}
-	storagePending := (!storSeen && historyCount >= systemHistoryRoutingMaxNewSources) ||
-		(storSeen && (storMaxTo < maxHistoryTo || storMinFrom > minHistoryFrom))
-	if !storagePending && len(storShards) > 1 {
-		sort.Slice(storShards, func(i, j int) bool { return storShards[i][0] < storShards[j][0] })
+	shardsHaveUncoveredGap := func(shards [][2]uint64) bool {
+		if len(shards) <= 1 {
+			return false
+		}
+		sort.Slice(shards, func(i, j int) bool { return shards[i][0] < shards[j][0] })
 		hasGap := false
-		for i := 1; i < len(storShards); i++ {
-			if storShards[i-1][1]+1 < storShards[i][0] {
+		for i := 1; i < len(shards); i++ {
+			if shards[i-1][1]+1 < shards[i][0] {
 				hasGap = true
 				break
 			}
 		}
-		if hasGap {
-			for _, ref := range manifest.Segments {
-				if ref.Kind != SegmentHistory || ref.normalizedDataset() != SegmentDatasetStateDomainChange {
-					continue
-				}
-				idx := sort.Search(len(storShards), func(i int) bool { return storShards[i][1] >= ref.FromTxNum })
-				if idx == len(storShards) || storShards[idx][0] > ref.FromTxNum || storShards[idx][1] < ref.ToTxNum {
-					storagePending = true
-					break
-				}
+		if !hasGap {
+			return false
+		}
+		for _, ref := range manifest.Segments {
+			if ref.Kind != SegmentHistory || ref.normalizedDataset() != SegmentDatasetStateDomainChange {
+				continue
+			}
+			idx := sort.Search(len(shards), func(i int) bool { return shards[i][1] >= ref.FromTxNum })
+			if idx == len(shards) || shards[idx][0] > ref.FromTxNum || shards[idx][1] < ref.ToTxNum {
+				return true
 			}
 		}
+		return false
 	}
-	if familyPending(smallSeen, smallMaxTo) || familyPending(metaSeen, metaMaxTo) || smallMetaPages >= metadataRoutingCoalesceMinExcess || familyPending(accSeen, accMaxTo) || storagePending {
+	metaPending := familyPending(metaSeen, metaMaxTo) ||
+		(metaSeen && metaMinFrom > minHistoryFrom) ||
+		smallMetaPages >= metadataRoutingCoalesceMinExcess
+	accountPending := (!accSeen && historyCount >= systemHistoryRoutingMaxNewSources) ||
+		(accSeen && (accMaxTo < maxHistoryTo || accMinFrom > minHistoryFrom)) ||
+		shardsHaveUncoveredGap(accShards)
+	storagePending := (!storSeen && historyCount >= systemHistoryRoutingMaxNewSources) ||
+		(storSeen && (storMaxTo < maxHistoryTo || storMinFrom > minHistoryFrom)) ||
+		shardsHaveUncoveredGap(storShards)
+	if familyPending(smallSeen, smallMaxTo) || metaPending || accountPending || storagePending {
 		return true
 	}
 	return !now.Before(systemNotBefore) && familyPending(sysSeen, sysMaxTo)
+}
+
+func manifestHasUpgradeableAccountRoutingV1Shard(dir string, manifest *Manifest) bool {
+	if dir == "" || manifest == nil {
+		return false
+	}
+	shards := accountRoutingShards(manifest)
+	if len(shards) == 0 {
+		return false
+	}
+	var historySpans [][2]uint64
+	historyLoaded := false
+	hasContainedHistory := func(fromTx, toTx uint64) bool {
+		if !historyLoaded {
+			for _, ref := range manifest.Segments {
+				if ref.Kind == SegmentHistory && ref.normalizedDataset() == SegmentDatasetStateDomainChange {
+					historySpans = append(historySpans, [2]uint64{ref.FromTxNum, ref.ToTxNum})
+				}
+			}
+			historyLoaded = true
+		}
+		for _, span := range historySpans {
+			if span[0] >= fromTx && span[1] <= toTx {
+				return true
+			}
+		}
+		return false
+	}
+	for i := len(shards) - 1; i >= 0; i-- {
+		shard := shards[i]
+		if isVerifiedAccountRoutingV2(shard.LookupRoot) {
+			continue
+		}
+		if !hasContainedHistory(shard.FromTxNum, shard.ToTxNum) {
+			continue
+		}
+		ver, err := accountRoutingShardVersion(context.Background(), dir, shard)
+		if err == nil && ver == accountRoutingVersionV1 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPotentialIdleHistoryRoutingWithDir(dir string, manifest *Manifest, now, systemNotBefore time.Time) bool {
+	if hasPotentialIdleHistoryRouting(manifest, now, systemNotBefore) {
+		return true
+	}
+	return manifestHasUpgradeableAccountRoutingV1Shard(dir, manifest)
 }
 
 func manifestHasHeavyRoutingOrStep1Backlog(manifest *Manifest, canCompact bool) bool {
@@ -423,7 +493,7 @@ func (r *Runner) hasPotentialIdleCompaction(now time.Time) (bool, error) {
 			return true, nil
 		}
 	}
-	if r.cfg.HistoryDataset == SegmentDatasetStateDomainChange && hasPotentialIdleHistoryRouting(manifest, now, r.compactionBudget.systemRouting.notBefore) {
+	if r.cfg.HistoryDataset == SegmentDatasetStateDomainChange && hasPotentialIdleHistoryRoutingWithDir(r.cfg.Dir, manifest, now, r.compactionBudget.systemRouting.notBefore) {
 		return true, nil
 	}
 	return r.hasPotentialEventLogCompaction(manifest, false), nil

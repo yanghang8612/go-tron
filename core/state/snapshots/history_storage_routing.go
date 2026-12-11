@@ -1540,7 +1540,11 @@ func buildStorageHistoryRoutingWithPolicy(
 				_ = old.Close()
 				continue
 			}
-			ref, built, err := buildStorageHistoryRoutingShard(ctx, dir, sources, shard.FromTxNum, shard.ToTxNum, min(maxNew, policy.maxSources), old, dictBudget, workers)
+			rebuildBudget := dictBudget
+			if allowSealedRewrite && dictBudget >= storageRoutingIdleDictionaryKeys {
+				rebuildBudget = ^uint64(0)
+			}
+			ref, built, err := buildStorageHistoryRoutingShard(ctx, dir, sources, shard.FromTxNum, shard.ToTxNum, min(maxNew, policy.maxSources), old, rebuildBudget, workers)
 			_ = old.Close()
 			if err != nil || built {
 				return ref, built, err
@@ -1599,6 +1603,14 @@ func buildStorageHistoryRoutingShard(
 			}
 		}
 		appendOnly = allSurvive
+	}
+	// When rebuilding an existing shard from scratch after compaction, do not
+	// replace it with a truncated prefix if maxNew cannot cover the shard.
+	if old != nil && !appendOnly {
+		targetSources := min(len(windowSources), storageRoutingShardMaxSources)
+		if maxNew < targetSources {
+			return ref, false, nil
+		}
 	}
 
 	collector, err := etl.NewCollector(etl.Options{TempDir: filepath.Join(dir, "etl"), BufferLimit: storageRoutingETLBufferLimit})
@@ -1682,6 +1694,7 @@ func buildStorageHistoryRoutingShard(
 	remainingBudget := dictBudget
 	added := 0
 	if workers <= 1 {
+		budgetTruncated := false
 		for _, s := range windowSources {
 			if err := contextError(ctx); err != nil {
 				return ref, false, err
@@ -1706,11 +1719,13 @@ func buildStorageHistoryRoutingShard(
 			}
 			if cost > remainingBudget {
 				if added > 0 {
+					budgetTruncated = true
 					break
 				}
 				// Always admit at least one oversized coarse source when fresh/tailing
 				// so Stage-2 merged coarse segments never deadlock storage routing.
 				if cost > storageRoutingIdleDictionaryKeys*4 {
+					budgetTruncated = true
 					continue
 				}
 				remainingBudget = cost
@@ -1734,6 +1749,9 @@ func buildStorageHistoryRoutingShard(
 			to = max(to, history.ToTxNum)
 			added++
 		}
+		if old != nil && !appendOnly && budgetTruncated {
+			return ref, false, nil
+		}
 	} else {
 		type storageScanItem struct {
 			source accountRoutingHistorySource
@@ -1741,6 +1759,7 @@ func buildStorageHistoryRoutingShard(
 		}
 		var toScan []storageScanItem
 		baseLen := len(ids)
+		budgetTruncated := false
 		for _, s := range windowSources {
 			if err := contextError(ctx); err != nil {
 				return ref, false, err
@@ -1765,9 +1784,11 @@ func buildStorageHistoryRoutingShard(
 			}
 			if cost > remainingBudget {
 				if len(toScan) > 0 {
+					budgetTruncated = true
 					break
 				}
 				if cost > storageRoutingIdleDictionaryKeys*4 {
+					budgetTruncated = true
 					continue
 				}
 				remainingBudget = cost
@@ -1780,6 +1801,9 @@ func buildStorageHistoryRoutingShard(
 			srcIdx := baseLen + len(toScan)
 			bit := uint64(1) << uint(srcIdx/storageRoutingBucketSources)
 			toScan = append(toScan, storageScanItem{source: s, bit: bit})
+		}
+		if old != nil && !appendOnly && budgetTruncated {
+			return ref, false, nil
 		}
 		if len(toScan) == 0 {
 			return ref, false, nil

@@ -267,7 +267,7 @@ func withAuthenticatedMetadataRoutingDictionary(ctx context.Context, dir string,
 	if stat.Size() < 0 || uint64(stat.Size()) != accessor.Size {
 		return errors.New("snapshots: routing source accessor size mismatch")
 	}
-	if stat.Size() > systemHistoryRoutingMaxAccessorBytes {
+	if uint64(stat.Size()) > historyRoutingMaxAccessorBytes {
 		return errSystemHistoryRoutingBudget
 	}
 	var version [12]byte
