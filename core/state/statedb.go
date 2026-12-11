@@ -6078,3 +6078,48 @@ func (s *StateDB) journalWitness(addr tcommon.Address) {
 		prev:    prev,
 	})
 }
+
+// LoadedContractAddresses returns a deterministically sorted slice of distinct
+// non-system contract addresses currently loaded in this StateDB's working set,
+// omitting any addresses listed in exclude. It is intended for post-execution
+// call-graph learning on disposable RPC constant-call / trace copies and has
+// zero cost on block execution paths.
+func (s *StateDB) LoadedContractAddresses(exclude ...tcommon.Address) []tcommon.Address {
+	if s == nil || len(s.stateObjects) == 0 {
+		return nil
+	}
+	var out []tcommon.Address
+	for addr, obj := range s.stateObjects {
+		if addr == (tcommon.Address{}) || addr == tcommon.SystemAccountAddress {
+			continue
+		}
+		if obj == nil || obj.deleted {
+			continue
+		}
+		isContract := obj.contractMeta != nil ||
+			len(obj.code) > 0 ||
+			len(obj.codeReadOnly) > 0 ||
+			(obj.codeHash != (tcommon.Hash{}) && obj.codeHash != emptyCodeHash) ||
+			(obj.account != nil && obj.account.Type() == corepb.AccountType_Contract)
+		if !isContract {
+			continue
+		}
+		excluded := false
+		for _, ex := range exclude {
+			if addr == ex {
+				excluded = true
+				break
+			}
+		}
+		if excluded {
+			continue
+		}
+		out = append(out, addr)
+	}
+	if len(out) > 1 {
+		slices.SortFunc(out, func(a, b tcommon.Address) int {
+			return bytes.Compare(a[:], b[:])
+		})
+	}
+	return out
+}

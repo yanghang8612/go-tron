@@ -264,9 +264,28 @@ type DynamicProperties struct {
 }
 
 type dpLazyLoader struct {
-	state  *StateDB
-	loaded map[string]struct{}
-	err    error
+	state      *StateDB
+	baseLoaded map[string]struct{} // immutable shared set of eagerly loaded keys
+	loaded     map[string]struct{}
+	err        error
+}
+
+func (l *dpLazyLoader) isLoaded(key string) bool {
+	if _, ok := l.baseLoaded[key]; ok {
+		return true
+	}
+	_, ok := l.loaded[key]
+	return ok
+}
+
+func (l *dpLazyLoader) markLoaded(key string) {
+	if _, ok := l.baseLoaded[key]; ok {
+		return
+	}
+	if l.loaded == nil {
+		l.loaded = make(map[string]struct{})
+	}
+	l.loaded[key] = struct{}{}
 }
 
 type dynamicPropertyChangeKind uint8
@@ -460,6 +479,14 @@ var tvmExecutionDPKeys = []string{
 	"allow_cancel_all_unfreeze_v2",
 }
 
+var tvmExecutionDPKeySet = func() map[string]struct{} {
+	m := make(map[string]struct{}, len(tvmExecutionDPKeys))
+	for _, k := range tvmExecutionDPKeys {
+		m[k] = struct{}{}
+	}
+	return m
+}()
+
 // FlushRooted stages dirty non-derived dynamic properties into the system
 // account's SystemDynamicProperty KV (committed by statedb.Commit, thus part of
 // the internal full-state root). Derived keys are intentionally left dirty so
@@ -561,15 +588,22 @@ func LoadTVMExecutionDynamicPropertiesStrict(db ethdb.KeyValueReader, sysKV *Sta
 	if err := dp.loadRootedKeysStrict(sysKV, tvmExecutionDPKeys); err != nil {
 		return nil, err
 	}
-	loaded := make(map[string]struct{}, len(tvmExecutionDPKeys)+8)
-	for _, k := range tvmExecutionDPKeys {
-		loaded[k] = struct{}{}
+	dp.AttachTVMLazyLoader(sysKV)
+	return dp, nil
+}
+
+// AttachTVMLazyLoader installs sysKV as an on-demand fallback for rooted
+// dynamic properties outside tvmExecutionDPKeys. It is intended for cloned
+// snapshots served out of a solidified historical TVM DP cache so rare
+// property accesses still resolve strictly against the caller's StateDB.
+func (dp *DynamicProperties) AttachTVMLazyLoader(sysKV *StateDB) {
+	if dp == nil || sysKV == nil {
+		return
 	}
 	dp.lazyLoader = &dpLazyLoader{
-		state:  sysKV,
-		loaded: loaded,
+		state:      sysKV,
+		baseLoaded: tvmExecutionDPKeySet,
 	}
-	return dp, nil
 }
 
 func (dp *DynamicProperties) loadRootedKeysStrict(sysKV *StateDB, keyNames []string) error {
@@ -617,13 +651,10 @@ func (dp *DynamicProperties) ensureLazyInt(key string) {
 	if dp == nil || dp.lazyLoader == nil || dp.lazyLoader.state == nil || isDerivedDPKey(key) {
 		return
 	}
-	if _, loaded := dp.lazyLoader.loaded[key]; loaded {
+	if dp.lazyLoader.isLoaded(key) {
 		return
 	}
-	if dp.lazyLoader.loaded == nil {
-		dp.lazyLoader.loaded = make(map[string]struct{})
-	}
-	dp.lazyLoader.loaded[key] = struct{}{}
+	dp.lazyLoader.markLoaded(key)
 	val, ok, err := dp.lazyLoader.state.GetAccountKV(common.SystemAccountAddress, kvdomains.SystemDynamicProperty, []byte(key))
 	if err != nil {
 		if dp.lazyLoader.err == nil {
@@ -651,13 +682,10 @@ func (dp *DynamicProperties) ensureLazyString(key string) {
 	if dp == nil || dp.lazyLoader == nil || dp.lazyLoader.state == nil || isDerivedDPKey(key) {
 		return
 	}
-	if _, loaded := dp.lazyLoader.loaded[key]; loaded {
+	if dp.lazyLoader.isLoaded(key) {
 		return
 	}
-	if dp.lazyLoader.loaded == nil {
-		dp.lazyLoader.loaded = make(map[string]struct{})
-	}
-	dp.lazyLoader.loaded[key] = struct{}{}
+	dp.lazyLoader.markLoaded(key)
 	val, ok, err := dp.lazyLoader.state.GetAccountKV(common.SystemAccountAddress, kvdomains.SystemDynamicProperty, []byte(key))
 	if err != nil {
 		if dp.lazyLoader.err == nil {
@@ -860,8 +888,8 @@ func DefaultDPInt64(key string) (int64, bool) {
 
 // Set sets a value and marks the key dirty when the stored value changes.
 func (dp *DynamicProperties) Set(key string, value int64) {
-	if dp.lazyLoader != nil && dp.lazyLoader.loaded != nil {
-		dp.lazyLoader.loaded[key] = struct{}{}
+	if dp.lazyLoader != nil {
+		dp.lazyLoader.markLoaded(key)
 	}
 	dp.recordDynamicAccess(TransactionAccessDynamicInt, key, TransactionAccessRead)
 	if current, ok := dp.props[key]; ok && current == value {
@@ -2378,8 +2406,8 @@ func (dp *DynamicProperties) GetString(key string) (string, bool) {
 
 // SetString sets a string-typed DP key and marks it dirty when it changes.
 func (dp *DynamicProperties) SetString(key string, value string) {
-	if dp.lazyLoader != nil && dp.lazyLoader.loaded != nil {
-		dp.lazyLoader.loaded[key] = struct{}{}
+	if dp.lazyLoader != nil {
+		dp.lazyLoader.markLoaded(key)
 	}
 	dp.recordDynamicAccess(TransactionAccessDynamicString, key, TransactionAccessRead)
 	if current, ok := dp.stringProps[key]; ok && current == value {

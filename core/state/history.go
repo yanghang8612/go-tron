@@ -237,8 +237,9 @@ type PersistentHistoryReader struct {
 	hotHistoryMinTxNum        uint64
 	hotHistoryMinTxNumChecked bool
 	firstMemo                 map[historyFirstKey]*rawdb.StateDomainChange
-	firstMemoBytes      int
-	firstMemoPinned     bool
+	firstMemoBytes            int
+	firstMemoPinned           bool
+	sharedFirstMemo           *SharedHistoryFirstMemo
 
 	headStorageOptKnown      bool
 	headStorageOptEnabled    bool
@@ -1781,6 +1782,9 @@ func (r *PersistentHistoryReader) firstStateDomainChangeByKey(targetTxNum, headT
 	query := snapshots.StateHistoryQuery{FlatDomain: flatDomain, Owner: owner, Generation: generation, Domain: domain, Key: key}
 	if change, ok := r.memoFirst(targetTxNum, headTxNum, query); ok {
 		return change, nil
+	}
+	if r.sharedFirstMemo != nil && r.firstMemoPinned && r.hotHistoryBounded && targetTxNum < headTxNum {
+		return r.firstStateDomainChangeByKeyShared(targetTxNum, headTxNum, query)
 	}
 	change, err := r.firstStateDomainChangeByKeyUncached(targetTxNum, headTxNum, flatDomain, owner, generation, domain, key)
 	if err != nil {

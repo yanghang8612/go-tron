@@ -70,6 +70,218 @@ func (c *solidifiedHeaderCache) put(blockNum uint64, block *types.Block) {
 	c.mu.Unlock()
 }
 
+const solidifiedTVMContextCacheSlots = 1024
+
+type historicalTVMForkFlags struct {
+	valid             bool
+	multiSigCheckV2   bool
+	cpuTimeGuard      bool
+	stakeV2TimeGuard  bool
+	storageAliasCheck bool
+}
+
+type solidifiedTVMContextEntry struct {
+	blockNum  uint64
+	blockHash tcommon.Hash
+	valid     bool
+	dp        *state.DynamicProperties // strictly immutable snapshot (lazyLoader == nil)
+	forks     historicalTVMForkFlags
+}
+
+// solidifiedTVMContextCache is a bounded in-memory ring of immutable
+// historical TVM DynamicProperties snapshots and derived fork-version pass
+// flags for finalized (<= latest_solidified_block_num) blocks. Keyed by both
+// blockNum and blockHash, and cleared on resetArchiveCaches().
+type solidifiedTVMContextCache struct {
+	mu      sync.RWMutex
+	entries [solidifiedTVMContextCacheSlots]solidifiedTVMContextEntry
+}
+
+func (c *solidifiedTVMContextCache) reset() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.entries[:])
+	c.mu.Unlock()
+}
+
+func (c *solidifiedTVMContextCache) get(blockNum uint64, blockHash tcommon.Hash) (*state.DynamicProperties, historicalTVMForkFlags, bool) {
+	if c == nil || blockHash == (tcommon.Hash{}) {
+		return nil, historicalTVMForkFlags{}, false
+	}
+	slot := blockNum & (solidifiedTVMContextCacheSlots - 1)
+	c.mu.RLock()
+	ent := c.entries[slot]
+	c.mu.RUnlock()
+	if !ent.valid || ent.blockNum != blockNum || ent.blockHash != blockHash || ent.dp == nil {
+		return nil, historicalTVMForkFlags{}, false
+	}
+	return ent.dp, ent.forks, true
+}
+
+func (c *solidifiedTVMContextCache) put(blockNum uint64, blockHash tcommon.Hash, dp *state.DynamicProperties, forks historicalTVMForkFlags) {
+	if c == nil || dp == nil || blockHash == (tcommon.Hash{}) {
+		return
+	}
+	stored := dp.Copy()
+	forks.valid = true
+	slot := blockNum & (solidifiedTVMContextCacheSlots - 1)
+	c.mu.Lock()
+	c.entries[slot] = solidifiedTVMContextEntry{
+		blockNum:  blockNum,
+		blockHash: blockHash,
+		valid:     true,
+		dp:        stored,
+		forks:     forks,
+	}
+	c.mu.Unlock()
+}
+
+const (
+	contractCallGraphCacheSlots = 1024
+	maxLearnedSubContracts      = 8
+)
+
+type contractCallGraphEntry struct {
+	entry   tcommon.Address
+	valid   bool
+	targets [maxLearnedSubContracts]tcommon.Address
+	count   uint8
+}
+
+// contractCallGraphCache is a bounded, pointer-free advisory cache mapping an
+// entry contract address (e.g., proxy or DeFi router) to recently observed
+// sub-contract targets (e.g., implementation, underlying token, pool pairs).
+// Historical constant calls and debug_traceCall feed learned sub-contracts
+// into Stage 1+2 cold prefetch so multi-hop cold misses resolve in one batch.
+type contractCallGraphCache struct {
+	mu      sync.RWMutex
+	entries [contractCallGraphCacheSlots]contractCallGraphEntry
+}
+
+func contractCallGraphSlot(addr tcommon.Address) uint32 {
+	h := uint32(2166136261)
+	for _, b := range addr[1:] {
+		h ^= uint32(b)
+		h *= 16777619
+	}
+	return h & (contractCallGraphCacheSlots - 1)
+}
+
+func (c *contractCallGraphCache) reset() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.entries[:])
+	c.mu.Unlock()
+}
+
+func (c *contractCallGraphCache) get(entry tcommon.Address) []tcommon.Address {
+	if c == nil || entry == (tcommon.Address{}) {
+		return nil
+	}
+	slot := contractCallGraphSlot(entry)
+	c.mu.RLock()
+	ent := c.entries[slot]
+	c.mu.RUnlock()
+	if !ent.valid || ent.entry != entry || ent.count == 0 {
+		return nil
+	}
+	out := make([]tcommon.Address, int(ent.count))
+	copy(out, ent.targets[:ent.count])
+	return out
+}
+
+func (c *contractCallGraphCache) record(entry tcommon.Address, observed []tcommon.Address) {
+	if c == nil || entry == (tcommon.Address{}) || len(observed) == 0 {
+		return
+	}
+	var filtered [maxLearnedSubContracts]tcommon.Address
+	nFiltered := 0
+	for _, sub := range observed {
+		if nFiltered >= maxLearnedSubContracts {
+			break
+		}
+		if sub == (tcommon.Address{}) || sub == entry || sub == tcommon.SystemAccountAddress {
+			continue
+		}
+		dup := false
+		for i := 0; i < nFiltered; i++ {
+			if filtered[i] == sub {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			filtered[nFiltered] = sub
+			nFiltered++
+		}
+	}
+	if nFiltered == 0 {
+		return
+	}
+
+	slot := contractCallGraphSlot(entry)
+	// Fast read-only check avoids taking a write lock in steady state once all
+	// observed sub-contracts are already cached for this entry contract.
+	c.mu.RLock()
+	ent := c.entries[slot]
+	c.mu.RUnlock()
+	if ent.valid && ent.entry == entry {
+		allPresent := true
+		for i := 0; i < nFiltered; i++ {
+			found := false
+			for j := 0; j < int(ent.count); j++ {
+				if ent.targets[j] == filtered[i] {
+					found = true
+					break
+				}
+			}
+			if !found {
+				allPresent = false
+				break
+			}
+		}
+		if allPresent {
+			return
+		}
+	}
+
+	c.mu.Lock()
+	cur := c.entries[slot]
+	var merged [maxLearnedSubContracts]tcommon.Address
+	nMerged := 0
+	for i := 0; i < nFiltered; i++ {
+		merged[nMerged] = filtered[i]
+		nMerged++
+	}
+	if cur.valid && cur.entry == entry {
+		for j := 0; j < int(cur.count) && nMerged < maxLearnedSubContracts; j++ {
+			cand := cur.targets[j]
+			dup := false
+			for i := 0; i < nMerged; i++ {
+				if merged[i] == cand {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				merged[nMerged] = cand
+				nMerged++
+			}
+		}
+	}
+	c.entries[slot] = contractCallGraphEntry{
+		entry:   entry,
+		valid:   true,
+		targets: merged,
+		count:   uint8(nMerged),
+	}
+	c.mu.Unlock()
+}
+
 type archiveBatchContextKey struct{}
 
 type sharedArchiveBaseSnapshot struct {
@@ -78,6 +290,7 @@ type sharedArchiveBaseSnapshot struct {
 	headRoot    tcommon.Hash
 	coldHistory state.StateDomainChangeColdHistory
 	solidified  uint64
+	sharedMemo  *state.SharedHistoryFirstMemo
 	closeFn     func()
 }
 
@@ -227,6 +440,7 @@ func (b *TronBackend) captureSharedArchiveBase(ctx context.Context, requiredBloc
 		headRoot:    root,
 		coldHistory: readerColdHistory,
 		solidified:  solidified,
+		sharedMemo:  state.NewSharedHistoryFirstMemo(),
 		closeFn:     closeSnapshot,
 	}, true, nil
 }
@@ -274,6 +488,7 @@ func (b *TronBackend) archiveStateFromBatch(ctx context.Context, batch *archiveB
 	historyDB := rawdb.WithStateHistoryQueryTailCacheWithHotCache(ctx, base.snapshot, hotCache, base.solidified)
 	reader := state.NewPersistentHistoryReaderWithColdHistory(historyDB, live, base.headNum, base.coldHistory)
 	reader.SetContext(ctx)
+	reader.SetSharedFirstMemo(base.sharedMemo)
 
 	session := &archiveStateSession{
 		reader:   reader,

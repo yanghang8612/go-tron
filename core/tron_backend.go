@@ -74,6 +74,8 @@ type TronBackend struct {
 	archiveColdCache  *snapshots.HistoryColdRangeCache
 	recentLogBloom    recentLogBloomCache
 	solidifiedHeaders solidifiedHeaderCache
+	solidifiedTVMCtx  solidifiedTVMContextCache
+	contractCallGraph contractCallGraphCache
 
 	// Lock-free immutable snapshot of head DynamicProperties and derived
 	// ChainParameters, refreshed once per head block/state-root transition.
@@ -121,6 +123,8 @@ func (b *TronBackend) resetArchiveCaches() {
 	}
 	b.recentLogBloom.reset()
 	b.solidifiedHeaders.reset()
+	b.solidifiedTVMCtx.reset()
+	b.contractCallGraph.reset()
 }
 
 func (b *TronBackend) fastSolidifiedBlockNum(headNum uint64) uint64 {
@@ -583,12 +587,13 @@ func (b *TronBackend) triggerConstantContractAtRoot(ctx context.Context, owner, 
 	}
 
 	stakeGuardVersion := forks.Version4822(b.chain.effectiveGenesisHash() == params.NileGenesisHash)
-	var dp *state.DynamicProperties
+	var (
+		dp        *state.DynamicProperties
+		forkFlags historicalTVMForkFlags
+	)
 	if history != nil {
-		if err := history.PrefetchExecutionAt(historyBlock, owner, contractAddr, []int32{27, 35, stakeGuardVersion, stakeGuardVersion + 1}); err != nil {
-			return nil, err
-		}
-		dp, err = b.executionTVMDynamicPropertiesStrict(statedbCopy, block)
+		subContracts := b.contractCallGraph.get(contractAddr)
+		dp, forkFlags, err = b.resolveHistoricalTVMContext(ctx, statedbCopy, block, history, historyBlock, owner, contractAddr, subContracts, stakeGuardVersion)
 	} else if cached, hit, dpErr := b.headDynamicPropertiesForRootStrict(root); dpErr != nil {
 		return nil, fmt.Errorf("load constant-call dynamic properties: %w", dpErr)
 	} else if hit {
@@ -605,15 +610,22 @@ func (b *TronBackend) triggerConstantContractAtRoot(ctx context.Context, owner, 
 		return nil, fmt.Errorf("load constant-call dynamic properties: %w", err)
 	}
 	cfg := vm.NewTVMConfig(block.Number(), dp)
-	cfg.MultiSigCheckV2 = forks.PassVersionFromStore(statedbCopy, 27,
-		dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval())
-	cfg.CpuTimeGuard = forks.PassVersionFromStore(statedbCopy, 35,
-		dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval())
-	cfg.StakeV2TimeGuard = forks.PassVersionFromStore(statedbCopy, stakeGuardVersion,
-		dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval())
+	if forkFlags.valid {
+		cfg.MultiSigCheckV2 = forkFlags.multiSigCheckV2
+		cfg.CpuTimeGuard = forkFlags.cpuTimeGuard
+		cfg.StakeV2TimeGuard = forkFlags.stakeV2TimeGuard
+		cfg.StorageAliasCheck = forkFlags.storageAliasCheck
+	} else {
+		cfg.MultiSigCheckV2 = forks.PassVersionFromStore(statedbCopy, 27,
+			dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval())
+		cfg.CpuTimeGuard = forks.PassVersionFromStore(statedbCopy, 35,
+			dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval())
+		cfg.StakeV2TimeGuard = forks.PassVersionFromStore(statedbCopy, stakeGuardVersion,
+			dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval())
+		cfg.StorageAliasCheck = forks.PassVersionFromStore(statedbCopy, stakeGuardVersion+1,
+			dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval())
+	}
 	cfg.ShareLegacyStorage = dp.LatestBlockHeaderNumber() < b.chain.Config().EnergyLimitForkBlockNum()
-	cfg.StorageAliasCheck = forks.PassVersionFromStore(statedbCopy, stakeGuardVersion+1,
-		dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval())
 	timeout := b.constantCallTimeout
 	if timeout == 0 {
 		if history != nil {
@@ -658,6 +670,11 @@ func (b *TronBackend) triggerConstantContractAtRoot(ctx context.Context, owner, 
 	}
 	if dpErr := dp.LazyError(); dpErr != nil {
 		return nil, dpErr
+	}
+	if statedbCopy.Error() == nil {
+		if subs := statedbCopy.LoadedContractAddresses(owner, contractAddr); len(subs) > 0 {
+			b.contractCallGraph.record(contractAddr, subs)
+		}
 	}
 
 	if vmErr != nil {
@@ -895,23 +912,42 @@ func (b *TronBackend) TraceCallContext(ctx context.Context, from, to *tcommon.Ad
 		return nil, err
 	}
 
-	statedbCopy, dp, block, release, err := b.traceStateContextContext(ctx, blockNumber)
+	stakeGuardVersion := forks.Version4822(b.chain.effectiveGenesisHash() == params.NileGenesisHash)
+	var forkFlags historicalTVMForkFlags
+	var subContracts []tcommon.Address
+	if blockNumber != nil && (cfg == nil || len(cfg.StateOverrides) == 0) {
+		subContracts = b.contractCallGraph.get(*to)
+	}
+	statedbCopy, dp, block, release, err := b.traceStateContextContext(ctx, blockNumber, traceStateOptions{
+		useTVMContext:     true,
+		owner:             owner,
+		contractAddr:      *to,
+		subContracts:      subContracts,
+		stakeGuardVersion: stakeGuardVersion,
+		forkFlagsOut:      &forkFlags,
+	})
 	if err != nil {
 		return nil, err
 	}
 	defer release()
 
 	tvmCfg := vm.NewTVMConfig(block.Number(), dp)
-	tvmCfg.MultiSigCheckV2 = forks.PassVersionFromStore(statedbCopy, 27,
-		dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval())
-	tvmCfg.CpuTimeGuard = forks.PassVersionFromStore(statedbCopy, 35,
-		dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval())
-	stakeGuardVersion := forks.Version4822(b.chain.effectiveGenesisHash() == params.NileGenesisHash)
-	tvmCfg.StakeV2TimeGuard = forks.PassVersionFromStore(statedbCopy, stakeGuardVersion,
-		dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval())
+	if forkFlags.valid {
+		tvmCfg.MultiSigCheckV2 = forkFlags.multiSigCheckV2
+		tvmCfg.CpuTimeGuard = forkFlags.cpuTimeGuard
+		tvmCfg.StakeV2TimeGuard = forkFlags.stakeV2TimeGuard
+		tvmCfg.StorageAliasCheck = forkFlags.storageAliasCheck
+	} else {
+		tvmCfg.MultiSigCheckV2 = forks.PassVersionFromStore(statedbCopy, 27,
+			dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval())
+		tvmCfg.CpuTimeGuard = forks.PassVersionFromStore(statedbCopy, 35,
+			dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval())
+		tvmCfg.StakeV2TimeGuard = forks.PassVersionFromStore(statedbCopy, stakeGuardVersion,
+			dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval())
+		tvmCfg.StorageAliasCheck = forks.PassVersionFromStore(statedbCopy, stakeGuardVersion+1,
+			dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval())
+	}
 	tvmCfg.ShareLegacyStorage = dp.LatestBlockHeaderNumber() < b.chain.Config().EnergyLimitForkBlockNum()
-	tvmCfg.StorageAliasCheck = forks.PassVersionFromStore(statedbCopy, stakeGuardVersion+1,
-		dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval())
 	tvmCfg.Tracer = tracer
 	if deadline, ok := ctx.Deadline(); ok {
 		tvmCfg.TraceDeadline = deadline
@@ -937,7 +973,89 @@ func (b *TronBackend) TraceCallContext(ctx context.Context, from, to *tcommon.Ad
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	if dpErr := dp.LazyError(); dpErr != nil {
+		return nil, dpErr
+	}
+	if (cfg == nil || len(cfg.StateOverrides) == 0) && statedbCopy.Error() == nil {
+		if subs := statedbCopy.LoadedContractAddresses(owner, *to); len(subs) > 0 {
+			b.contractCallGraph.record(*to, subs)
+		}
+	}
 	return tracer.GetResult()
+}
+
+type traceStateOptions struct {
+	useTVMContext     bool
+	owner             tcommon.Address
+	contractAddr      tcommon.Address
+	subContracts      []tcommon.Address
+	stakeGuardVersion int32
+	forkFlagsOut      *historicalTVMForkFlags
+}
+
+func (b *TronBackend) resolveHistoricalTVMContext(
+	ctx context.Context,
+	statedbCopy *state.StateDB,
+	block *types.Block,
+	history *state.PersistentHistoryReader,
+	historyBlock uint64,
+	owner, contractAddr tcommon.Address,
+	subContracts []tcommon.Address,
+	stakeGuardVersion int32,
+) (*state.DynamicProperties, historicalTVMForkFlags, error) {
+	var (
+		solidified  uint64
+		canCacheTVM bool
+		blockHash   tcommon.Hash
+	)
+	if block != nil && b.chain != nil {
+		if head := b.chain.CurrentBlock(); head != nil {
+			solidified = b.fastSolidifiedBlockNum(head.Number())
+			if solidified > 0 && historyBlock < head.Number() && historyBlock <= solidified {
+				canCacheTVM = true
+				blockHash = block.Hash()
+			}
+		}
+	}
+	versions := []int32{27, 35, stakeGuardVersion, stakeGuardVersion + 1}
+	if canCacheTVM {
+		if cachedDP, cachedForks, hit := b.solidifiedTVMCtx.get(historyBlock, blockHash); hit {
+			if err := history.PrefetchExecutionWithOptionsAt(historyBlock, owner, contractAddr, versions, state.ExecutionPrefetchOptions{
+				SubContracts: subContracts,
+				SkipSystemDP: true,
+			}); err != nil {
+				return nil, historicalTVMForkFlags{}, err
+			}
+			dp := cachedDP.Copy()
+			dp.SetLatestSolidifiedBlockNum(int64(solidified))
+			dp.AttachTVMLazyLoader(statedbCopy)
+			return dp, cachedForks, nil
+		}
+	}
+	if err := history.PrefetchExecutionWithOptionsAt(historyBlock, owner, contractAddr, versions, state.ExecutionPrefetchOptions{
+		SubContracts: subContracts,
+	}); err != nil {
+		return nil, historicalTVMForkFlags{}, err
+	}
+	dp, err := b.executionTVMDynamicPropertiesStrict(statedbCopy, block)
+	if err != nil {
+		return nil, historicalTVMForkFlags{}, err
+	}
+	forkFlags := historicalTVMForkFlags{
+		valid: true,
+		multiSigCheckV2: forks.PassVersionFromStore(statedbCopy, 27,
+			dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval()),
+		cpuTimeGuard: forks.PassVersionFromStore(statedbCopy, 35,
+			dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval()),
+		stakeV2TimeGuard: forks.PassVersionFromStore(statedbCopy, stakeGuardVersion,
+			dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval()),
+		storageAliasCheck: forks.PassVersionFromStore(statedbCopy, stakeGuardVersion+1,
+			dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval()),
+	}
+	if canCacheTVM && dp.LazyError() == nil && statedbCopy.Error() == nil && (ctx == nil || ctx.Err() == nil) {
+		b.solidifiedTVMCtx.put(historyBlock, blockHash, dp, forkFlags)
+	}
+	return dp, forkFlags, nil
 }
 
 // traceStateContext resolves the state and block context for a trace: a nil
@@ -948,7 +1066,11 @@ func (b *TronBackend) traceStateContext(blockNumber *uint64) (*state.StateDB, *s
 	return b.traceStateContextContext(context.Background(), blockNumber)
 }
 
-func (b *TronBackend) traceStateContextContext(ctx context.Context, blockNumber *uint64) (*state.StateDB, *state.DynamicProperties, *types.Block, func(), error) {
+func (b *TronBackend) traceStateContextContext(ctx context.Context, blockNumber *uint64, options ...traceStateOptions) (*state.StateDB, *state.DynamicProperties, *types.Block, func(), error) {
+	var opts traceStateOptions
+	if len(options) > 0 {
+		opts = options[0]
+	}
 	release := func() {}
 	if blockNumber == nil {
 		current := b.chain.CurrentBlock()
@@ -963,9 +1085,22 @@ func (b *TronBackend) traceStateContextContext(ctx context.Context, blockNumber 
 		if err != nil {
 			return nil, nil, nil, release, err
 		}
-		dp, err := b.executionDynamicPropertiesStrict(statedbCopy, current)
-		if err != nil {
-			return nil, nil, nil, release, fmt.Errorf("load trace dynamic properties: %w", err)
+		var dp *state.DynamicProperties
+		if opts.useTVMContext {
+			if cached, hit, dpErr := b.headDynamicPropertiesForRootStrict(root); dpErr != nil {
+				return nil, nil, nil, release, fmt.Errorf("load trace dynamic properties: %w", dpErr)
+			} else if hit {
+				dp = cached.Copy()
+				dp.SetLatestBlockHeaderNumber(int64(current.Number()))
+				dp.SetLatestBlockHeaderTimestamp(current.Timestamp())
+				dp.SetLatestBlockHeaderHash(current.Hash())
+			}
+		}
+		if dp == nil {
+			dp, err = b.executionDynamicPropertiesStrict(statedbCopy, current)
+			if err != nil {
+				return nil, nil, nil, release, fmt.Errorf("load trace dynamic properties: %w", err)
+			}
 		}
 		return statedbCopy, dp, current, release, nil
 	}
@@ -993,7 +1128,16 @@ func (b *TronBackend) traceStateContextContext(ctx context.Context, blockNumber 
 		release()
 		return nil, nil, nil, func() {}, err
 	}
-	dp, err := b.executionDynamicPropertiesStrict(statedbCopy, block)
+	var dp *state.DynamicProperties
+	if opts.useTVMContext && session.reader != nil {
+		var forkFlags historicalTVMForkFlags
+		dp, forkFlags, err = b.resolveHistoricalTVMContext(ctx, statedbCopy, block, session.reader, num, opts.owner, opts.contractAddr, opts.subContracts, opts.stakeGuardVersion)
+		if err == nil && opts.forkFlagsOut != nil {
+			*opts.forkFlagsOut = forkFlags
+		}
+	} else {
+		dp, err = b.executionDynamicPropertiesStrict(statedbCopy, block)
+	}
 	if err != nil {
 		release()
 		return nil, nil, nil, func() {}, fmt.Errorf("load trace dynamic properties: %w", err)
@@ -5864,7 +6008,10 @@ func (b *TronBackend) getLogsFromColdEventLogsContext(ctx context.Context, fromB
 	if estBytes != nil {
 		running = *estBytes
 	}
-	var seen uint64
+	var (
+		seen uint64
+		fmtc coldEventLogHexMemo
+	)
 	covered, err := db.IterateAuthenticatedEventLogs(fromBlock, toBlock, coldFilter, func(row rawdb.EventLog) (bool, error) {
 		seen++
 		if seen&63 == 0 {
@@ -5875,7 +6022,7 @@ func (b *TronBackend) getLogsFromColdEventLogsContext(ctx context.Context, fromB
 		if filter.BlockHash != nil && row.BlockHash != *filter.BlockHash {
 			return true, nil
 		}
-		rpcLog := rpcLogFromColdEventLog(row)
+		rpcLog := fmtc.toRPCLog(row)
 		if filter.MaxResponseBytes > 0 {
 			running += int64(estimateRPCLogJSONBytes(rpcLog))
 			if running > int64(filter.MaxResponseBytes) {
@@ -5963,6 +6110,92 @@ func fastHexTopic(topic []byte) string {
 	buf[1] = 'x'
 	hex.Encode(buf[2:], topic)
 	return string(buf)
+}
+
+type coldEventLogHexMemo struct {
+	hasBlock     bool
+	blockNum     uint64
+	blockHash    tcommon.Hash
+	blockNumHex  string
+	blockHashHex string
+
+	hasTx      bool
+	txHash     tcommon.Hash
+	txIndex    uint64
+	txHashHex  string
+	txIndexHex string
+
+	hasAddr    bool
+	addrBytes  [21]byte
+	addrLen    int
+	addrHex    string
+
+	hasTopic0  bool
+	topic0Raw  [32]byte
+	topic0Len  int
+	topic0Hex  string
+}
+
+func (m *coldEventLogHexMemo) toRPCLog(row rawdb.EventLog) *jsonrpc.RPCLog {
+	log := row.Log
+	if !m.hasBlock || m.blockNum != row.BlockNum || m.blockHash != row.BlockHash {
+		m.hasBlock = true
+		m.blockNum = row.BlockNum
+		m.blockHash = row.BlockHash
+		m.blockNumHex = fastHexUint64(row.BlockNum)
+		m.blockHashHex = fastHexHash(row.BlockHash)
+	}
+	if !m.hasTx || m.txHash != row.TxHash || m.txIndex != row.TxIndex {
+		m.hasTx = true
+		m.txHash = row.TxHash
+		m.txIndex = row.TxIndex
+		m.txHashHex = fastHexHash(row.TxHash)
+		m.txIndexHex = fastHexUint64(row.TxIndex)
+	}
+	rawAddr := log.GetAddress()
+	var addrHex string
+	if len(rawAddr) <= len(m.addrBytes) {
+		if m.hasAddr && m.addrLen == len(rawAddr) && bytes.Equal(m.addrBytes[:m.addrLen], rawAddr) {
+			addrHex = m.addrHex
+		} else {
+			addrHex = rpcLogAddress(rawAddr)
+			m.hasAddr = true
+			m.addrLen = len(rawAddr)
+			copy(m.addrBytes[:], rawAddr)
+			m.addrHex = addrHex
+		}
+	} else {
+		addrHex = rpcLogAddress(rawAddr)
+	}
+	rawTopics := log.GetTopics()
+	topics := make([]string, len(rawTopics))
+	for i, topic := range rawTopics {
+		if i == 0 && len(topic) <= len(m.topic0Raw) {
+			if m.hasTopic0 && m.topic0Len == len(topic) && bytes.Equal(m.topic0Raw[:m.topic0Len], topic) {
+				topics[0] = m.topic0Hex
+				continue
+			}
+			hexTopic := fastHexTopic(topic)
+			m.hasTopic0 = true
+			m.topic0Len = len(topic)
+			copy(m.topic0Raw[:], topic)
+			m.topic0Hex = hexTopic
+			topics[0] = hexTopic
+			continue
+		}
+		topics[i] = fastHexTopic(topic)
+	}
+	return &jsonrpc.RPCLog{
+		Address:          addrHex,
+		Topics:           topics,
+		Data:             fastHexBytes(log.GetData()),
+		BlockNumber:      m.blockNumHex,
+		TransactionHash:  m.txHashHex,
+		TransactionIndex: m.txIndexHex,
+		BlockHash:        m.blockHashHex,
+		LogIndex:         fastHexUint64(row.LogIndex),
+		Removed:          false,
+	}
 }
 
 func rpcLogFromColdEventLog(row rawdb.EventLog) *jsonrpc.RPCLog {
