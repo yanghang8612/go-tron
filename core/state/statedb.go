@@ -34,6 +34,7 @@ var (
 	stateObjectCacheOlderReuseCounter    = metrics.NewRegisteredCounter("state/account_cache/reuse/older", nil)
 	stateObjectCacheOldestReuseCounter   = metrics.NewRegisteredCounter("state/account_cache/reuse/oldest", nil)
 	stateObjectCacheAncientReuseCounter  = metrics.NewRegisteredCounter("state/account_cache/reuse/ancient", nil)
+	stateObjectCacheCleanPromoteCounter  = metrics.NewRegisteredCounter("state/account_cache/clean_promote_hits", nil)
 	stateObjectCacheHydrationCounter     = metrics.NewRegisteredCounter("state/account_cache/hydrations", nil)
 	stateObjectCacheEvictionCounter      = metrics.NewRegisteredCounter("state/account_cache/evictions", nil)
 	stateExecutionCopySourceCounter      = metrics.NewRegisteredCounter("state/copy/execution/source_objects", nil)
@@ -341,8 +342,20 @@ type StateDB struct {
 	contractRuntimeCache           map[tcommon.Address]cachedContractRuntime
 	defaultPermissionMissCache     map[accountPermissionMissKey]accountPermissionCacheEntry
 	defaultPermissionMissCachePrev map[accountPermissionMissKey]accountPermissionCacheEntry
-	blackholeAddr                  tcommon.Address
-	blackholeAddrCached            bool
+	// cleanAccountCache / cleanAccountCachePrev form a strictly bounded
+	// 2-generation hot/warm cache for clean stateObjects evicted past the
+	// 4-block stateObjects working window. Keeping them outside stateObjects
+	// preserves small stateObjects maps for Copy / CopyBlockExecutionBase
+	// while avoiding repeated account hydration and V4 decoding for active
+	// addresses reused across 5-500 blocks.
+	cleanAccountCache     map[tcommon.Address]*stateObject
+	cleanAccountCachePrev map[tcommon.Address]*stateObject
+	// Execution-confined bounded caches for committed TRC10 SystemAsset static
+	// metadata (tags 0x01/0x02) and split mutable bandwidth counters (0x06/0x07).
+	assetStaticCache    map[string]cachedAssetStaticMeta
+	assetBandwidthCache map[string]cachedAssetBandwidth
+	blackholeAddr       tcommon.Address
+	blackholeAddrCached bool
 
 	// Execution-confined single-transaction slot observer for StateReadAhead slot learning.
 	storageReadObserverActive   bool
@@ -352,9 +365,17 @@ type StateDB struct {
 }
 
 const (
-	maxContractRuntimeCacheEntries       = 4096
-	maxDefaultPermissionMissCacheEntries = 28672 // 7/8 of 32768 SwissTable slots (avoids 2x table doubling)
-	maxCachedPermissionValueBytes        = 1024
+	maxContractRuntimeCacheEntries = 4096
+	// 7/8 of 65,536 SwissTable slots (~114k hot+warm entries). Including non-nil
+	// *corepb.Permission allocations (~288B each post-AllowMultiSign), total live
+	// heap across both banks stays ~38-45 MiB under GOMEMLIMIT=8GiB at #50M-#88M+.
+	maxDefaultPermissionMissCacheEntries = 57344
+	// 7/8 of 16,384 SwissTable slots (~28.6k hot+warm clean stateObjects ≈ ~35-40 MiB
+	// live heap, covering ~150-300 blocks without inflating Copy / ExecutionCopy).
+	maxCleanAccountCacheEntries    = 14336
+	maxCleanAccountBlockStartBytes = 512
+	maxCachedPermissionValueBytes  = 1024
+	maxAssetCacheEntries           = 1024
 )
 
 type accountPermissionMissKey struct {
@@ -900,6 +921,13 @@ func (r *commitScopeLatestReader) KVLatestPrefix(owner tcommon.Address, generati
 	return r.writer.iterateLatestPrefix(owner, generation, domain, prefix, fn)
 }
 
+func (r *commitScopeLatestReader) KVLatestDomainGroup(owner tcommon.Address, generation uint64, domainHighByte byte, fn func(domain kvdomains.KVDomain, key, value []byte) (bool, error)) error {
+	if r == nil || r.writer == nil {
+		return nil
+	}
+	return r.writer.iterateLatestDomainGroup(owner, generation, domainHighByte, fn)
+}
+
 func (r *commitScopeLatestReader) DomainIterate(owner tcommon.Address, domain kvdomains.KVDomain, prefix []byte, fn statedomains.IterateFunc) error {
 	if r == nil || r.writer == nil {
 		return nil
@@ -1151,7 +1179,177 @@ func (s *StateDB) clearLegacyStorageRowCache() {
 	// Release warm bank buckets immediately; storePermissionCache replaces this
 	// map on rotation rather than inserting into it directly.
 	s.defaultPermissionMissCachePrev = nil
+	s.clearCleanAccountCache()
+	s.clearAssetReadCaches()
 	s.blackholeAddrCached = false
+}
+
+func (s *StateDB) clearAssetReadCaches() {
+	if s == nil {
+		return
+	}
+	if len(s.assetStaticCache) > 0 {
+		clear(s.assetStaticCache)
+	}
+	if len(s.assetBandwidthCache) > 0 {
+		clear(s.assetBandwidthCache)
+	}
+}
+
+func (s *StateDB) evictCleanAccount(addr tcommon.Address) {
+	if s == nil {
+		return
+	}
+	if len(s.cleanAccountCache) > 0 {
+		if obj, ok := s.cleanAccountCache[addr]; ok {
+			delete(s.cleanAccountCache, addr)
+			clearAccountFrozenBandwidthCache(obj)
+			s.releaseStateObject(obj)
+		}
+	}
+	if len(s.cleanAccountCachePrev) > 0 {
+		if obj, ok := s.cleanAccountCachePrev[addr]; ok {
+			delete(s.cleanAccountCachePrev, addr)
+			clearAccountFrozenBandwidthCache(obj)
+			s.releaseStateObject(obj)
+		}
+	}
+}
+
+func (s *StateDB) clearCleanAccountCache() {
+	if s == nil {
+		return
+	}
+	s.releaseStateObjectMap(s.cleanAccountCache)
+	s.releaseStateObjectMap(s.cleanAccountCachePrev)
+	s.cleanAccountCachePrev = nil
+}
+
+func prepareCleanAccountForDemotion(obj *stateObject) bool {
+	if obj == nil || obj.account == nil ||
+		obj.dirty || obj.deleted || obj.created || obj.wrapperEscaped ||
+		obj.accountDirty || obj.codeDirty || obj.contractMetaDirty ||
+		obj.accountKVGenerationDirty || obj.selfDestructed ||
+		obj.overrideClearedStorage ||
+		obj.address == tcommon.SystemAccountAddress {
+		return false
+	}
+	// Release bulky per-object maps and transient buffers so the 2-gen clean
+	// cache stays strictly memory-bounded across #0-#88M+.
+	obj.releaseStorage()
+	obj.releaseLegacyStorageRows()
+	obj.releaseDirtyStorage()
+	obj.releaseKVDirty()
+	obj.accountProto = nil
+	obj.accountProtoLoaded = false
+	obj.code = nil
+	obj.codeReadOnly = nil
+	obj.codeReadOnlyHash = tcommon.Hash{}
+	obj.contractMeta = nil
+	obj.contractRuntime = ContractRuntimeMetadata{}
+	obj.contractRuntimeLoaded = false
+	obj.contractRuntimeExists = false
+	obj.invalidateStorageKeyLayout()
+	obj.legacyDelegation = nil
+	obj.trc10PointDomain = 0
+	obj.trc10PointKey = ""
+	obj.trc10PointValue = 0
+	obj.trc10PointExists = false
+	obj.trc10PointLoaded = false
+
+	// Unconditionally strip all non-canonical split-domain proto subfields
+	// (even if a prior KV write or revert cleared *Loaded without clearing pb.*)
+	// and release pooled canonical frozen-bandwidth slices so clean cache
+	// entries retain only core V4 account scalars plus tiny non-pooled hot
+	// point-caches (frozen bandwidth miss mask / point cache, FrozenV2 point
+	// amounts, and an unaliased small blockStartLatest envelope).
+	pb := obj.account.Proto()
+	clearAccountAuxProto(pb)
+	obj.accountMapsLoaded = false
+	clearAccountPermissionProto(pb)
+	obj.accountPermissionsLoaded = false
+	// Clear per-object permission point cache on demotion so cleanAccountCache
+	// does not retain extra *corepb.Permission graphs; id 0/2 hits and misses
+	// are served in O(1) from the larger 2-generation defaultPermissionMissCache.
+	obj.accountPermissionPoint = nil
+	obj.accountPermissionPointID = 0
+	obj.accountPermissionPointLoaded = false
+	clearAccountVotesProto(pb)
+	obj.accountVotesLoaded = false
+	clearAccountStakeV2Proto(pb)
+	obj.accountStakeV2Loaded = false
+	clearAccountFrozenSupplyProto(pb)
+	obj.accountFrozenSupplyLoaded = false
+	clearAccountResourceProto(pb)
+	obj.accountResourceLoaded = false
+	clearAccountResourceRawCache(obj)
+	pb.TronPower = nil
+	obj.accountTronPowerLoaded = false
+	clearAccountFrozenBandwidthMaterialization(obj)
+	if obj.accountFrozenBandwidthPoints != nil && obj.accountFrozenBandwidthPoints.generation != obj.accountKVGeneration {
+		obj.accountFrozenBandwidthPoints = nil
+	}
+	if obj.blockStartLatestLoaded {
+		if len(obj.blockStartLatest) > maxCleanAccountBlockStartBytes {
+			obj.blockStartLatest = nil
+			obj.blockStartLatestExists = false
+			obj.blockStartLatestLoaded = false
+			obj.blockStartLatestAliased = false
+		} else if obj.blockStartLatestAliased && len(obj.blockStartLatest) > 0 {
+			obj.blockStartLatest = bytes.Clone(obj.blockStartLatest)
+			obj.blockStartLatestAliased = false
+		}
+	}
+	obj.cacheTouched = false
+	return true
+}
+
+func (s *StateDB) demoteCleanAccount(addr tcommon.Address, obj *stateObject) bool {
+	if !s.supportsExecutionReadCaches() || !prepareCleanAccountForDemotion(obj) {
+		return false
+	}
+	if s.cleanAccountCache == nil {
+		s.cleanAccountCache = make(map[tcommon.Address]*stateObject, 256)
+	} else if len(s.cleanAccountCache) >= maxCleanAccountCacheEntries {
+		evicted := s.cleanAccountCachePrev
+		s.cleanAccountCachePrev = s.cleanAccountCache
+		if evicted != nil {
+			s.releaseStateObjectMap(evicted)
+			s.cleanAccountCache = evicted
+		} else {
+			s.cleanAccountCache = make(map[tcommon.Address]*stateObject, 256)
+		}
+	}
+	if prev, ok := s.cleanAccountCachePrev[addr]; ok {
+		delete(s.cleanAccountCachePrev, addr)
+		clearAccountFrozenBandwidthCache(prev)
+		s.releaseStateObject(prev)
+	}
+	if existing, ok := s.cleanAccountCache[addr]; ok && existing != obj {
+		clearAccountFrozenBandwidthCache(existing)
+		s.releaseStateObject(existing)
+	}
+	s.cleanAccountCache[addr] = obj
+	return true
+}
+
+func (s *StateDB) promoteCleanAccount(addr tcommon.Address) *stateObject {
+	if !s.supportsExecutionReadCaches() {
+		return nil
+	}
+	if len(s.cleanAccountCache) > 0 {
+		if obj, ok := s.cleanAccountCache[addr]; ok {
+			delete(s.cleanAccountCache, addr)
+			return obj
+		}
+	}
+	if len(s.cleanAccountCachePrev) > 0 {
+		if obj, ok := s.cleanAccountCachePrev[addr]; ok {
+			delete(s.cleanAccountCachePrev, addr)
+			return obj
+		}
+	}
+	return nil
 }
 
 // supportsExecutionReadCaches reports whether this StateDB is reading live
@@ -1184,6 +1382,10 @@ func (s *StateDB) invalidateDefaultPermissionMissCache(owner tcommon.Address) {
 }
 
 func (s *StateDB) invalidateDerivedKVCache(owner tcommon.Address, domain kvdomains.KVDomain) {
+	s.invalidateDerivedKVKeyCache(owner, domain, nil)
+}
+
+func (s *StateDB) invalidateDerivedKVKeyCache(owner tcommon.Address, domain kvdomains.KVDomain, key []byte) {
 	if s == nil {
 		return
 	}
@@ -1195,6 +1397,28 @@ func (s *StateDB) invalidateDerivedKVCache(owner tcommon.Address, domain kvdomai
 	case kvdomains.SystemAccountIndex:
 		if owner == tcommon.SystemAccountAddress {
 			s.blackholeAddrCached = false
+		}
+	case kvdomains.SystemAsset:
+		if owner == tcommon.SystemAccountAddress {
+			if len(key) == 0 {
+				s.clearAssetReadCaches()
+			} else {
+				switch key[0] {
+				case assetV2BandwidthTag, assetLegacyBandwidthTag:
+					if len(s.assetBandwidthCache) > 0 {
+						delete(s.assetBandwidthCache, string(key))
+					}
+				case assetV2Tag, assetLegacyTag:
+					if len(s.assetStaticCache) > 0 {
+						delete(s.assetStaticCache, string(key))
+					}
+				}
+			}
+		}
+	}
+	if owner != tcommon.SystemAccountAddress {
+		if _, active := s.stateObjects[owner]; !active {
+			s.evictCleanAccount(owner)
 		}
 	}
 }
@@ -1302,25 +1526,7 @@ func (s *StateDB) GetAccount(addr tcommon.Address) *types.Account {
 	if obj == nil || obj.deleted {
 		return nil
 	}
-	if err := s.materializeAccountAux(obj); err != nil {
-		return nil
-	}
-	if err := s.materializeAccountPermissions(obj); err != nil {
-		return nil
-	}
-	if err := s.materializeAccountVotes(obj); err != nil {
-		return nil
-	}
-	if err := s.materializeAccountStakeV1(obj); err != nil {
-		return nil
-	}
-	if err := s.materializeAccountStakeV2(obj); err != nil {
-		return nil
-	}
-	if err := s.materializeAccountFrozenSupply(obj); err != nil {
-		return nil
-	}
-	if err := s.materializeAccountResource(obj); err != nil {
+	if err := s.materializeAccountAllSplitDomains(obj); err != nil {
 		return nil
 	}
 	return obj.account
@@ -1339,9 +1545,12 @@ func (s *StateDB) LoadAccount(acc *types.Account) {
 		return
 	}
 	if obj := s.getStateObject(addr); obj != nil {
+		clearAccountFrozenBandwidthCache(obj)
+		obj.invalidateAccountProto()
 		obj.account = acc.Copy()
 		return
 	}
+	s.evictCleanAccount(addr)
 	obj := s.newStateObject(addr, acc.Copy())
 	obj.dirtySet = s.dirtyObjects
 	s.stateObjects[addr] = obj
@@ -1362,9 +1571,12 @@ func (s *StateDB) LoadAccountReference(acc *types.Account) {
 		return
 	}
 	if obj := s.getStateObject(addr); obj != nil {
+		clearAccountFrozenBandwidthCache(obj)
+		obj.invalidateAccountProto()
 		obj.account = acc
 		return
 	}
+	s.evictCleanAccount(addr)
 	obj := s.newStateObject(addr, acc)
 	obj.dirtySet = s.dirtyObjects
 	s.stateObjects[addr] = obj
@@ -1384,6 +1596,7 @@ func (s *StateDB) LoadAccountSnapshotReference(snapshot *AccountSnapshot) {
 		s.touchStateObject(obj)
 		return
 	}
+	s.evictCleanAccount(addr)
 	obj := s.newStateObject(addr, snapshot.Account)
 	obj.accountProto = snapshot.AccountProto
 	obj.accountKVRoot = snapshot.AccountKVRoot
@@ -1518,10 +1731,12 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 	prevStartLatestLoaded := false
 	var prevStartLatest []byte
 	prevStartLatestExists := false
+	prevStartLatestAliased := false
 	if obj != nil && obj.deleted {
 		prevStartLatestLoaded = obj.blockStartLatestLoaded
 		prevStartLatest = obj.blockStartLatest
 		prevStartLatestExists = obj.blockStartLatestExists
+		prevStartLatestAliased = obj.blockStartLatestAliased
 	} else if s.Error() == nil && s.transactionVersionedReader == nil {
 		prevStartLatestLoaded = true
 	}
@@ -1550,6 +1765,7 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 	obj.blockStartLatest = prevStartLatest
 	obj.blockStartLatestExists = prevStartLatestExists
 	obj.blockStartLatestLoaded = prevStartLatestLoaded
+	obj.blockStartLatestAliased = prevStartLatestAliased
 	// A non-zero generation means this is a recreate after SELFDESTRUCT: the
 	// counter was bumped past the destroyed incarnation, which is semantically a
 	// generation reset (a fresh KV namespace). Record it exactly as
@@ -1588,6 +1804,7 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 	// The new object is born dirty (created/accountDirty); record it directly
 	// since this path constructs the object instead of going through markDirty.
 	obj.dirtySet = s.dirtyObjects
+	s.evictCleanAccount(addr)
 	s.dirtyObjects[addr] = struct{}{}
 	s.stateObjects[addr] = obj
 	s.lastStateObject = obj
@@ -4106,6 +4323,7 @@ func (s *StateDB) SelfDestruct(addr tcommon.Address) {
 	s.invalidateDefaultPermissionMissCache(addr)
 	if addr == tcommon.SystemAccountAddress {
 		s.blackholeAddrCached = false
+		s.clearAssetReadCaches()
 	}
 	// FinalizeTransaction deletes self-destructed accounts at the boundary;
 	// record the address so the boundary scan can skip untouched objects.
@@ -4151,6 +4369,7 @@ func (s *StateDB) DeleteAccount(addr tcommon.Address) {
 	s.invalidateDefaultPermissionMissCache(addr)
 	if addr == tcommon.SystemAccountAddress {
 		s.blackholeAddrCached = false
+		s.clearAssetReadCaches()
 	}
 	obj.markDirty()
 }
@@ -4524,8 +4743,13 @@ type accountCommitPlan struct {
 // to spare while limiting retained scratch to well below that size.
 const maxRetainedAccountCommitPlans = 4096
 
+type dirtyAccountRef struct {
+	addr tcommon.Address
+	obj  *stateObject
+}
+
 type accountCommitPlanWorkspace struct {
-	addrs       []tcommon.Address
+	addrs       []dirtyAccountRef
 	planStorage []accountCommitPlan
 	plans       []*accountCommitPlan
 }
@@ -4534,6 +4758,7 @@ func (s *StateDB) releaseAccountCommitPlans(plans []*accountCommitPlan) {
 	releaseAccountKVCommitPlans(plans)
 
 	w := &s.accountCommitPlans
+	clear(w.addrs)
 	clear(w.planStorage)
 	clear(w.plans)
 	if cap(w.addrs) > maxRetainedAccountCommitPlans {
@@ -4564,7 +4789,7 @@ func (s *StateDB) dirtyAccountCommitPlans() ([]*accountCommitPlan, error) {
 	// the full scan.
 	w := &s.accountCommitPlans
 	if cap(w.addrs) < len(s.dirtyObjects) {
-		w.addrs = make([]tcommon.Address, 0, len(s.dirtyObjects))
+		w.addrs = make([]dirtyAccountRef, 0, len(s.dirtyObjects))
 	} else {
 		w.addrs = w.addrs[:0]
 	}
@@ -4573,18 +4798,18 @@ func (s *StateDB) dirtyAccountCommitPlans() ([]*accountCommitPlan, error) {
 		if obj == nil || !obj.dirty {
 			continue
 		}
-		w.addrs = append(w.addrs, addr)
+		w.addrs = append(w.addrs, dirtyAccountRef{addr: addr, obj: obj})
 	}
-	slices.SortFunc(w.addrs, func(a, b tcommon.Address) int {
-		return bytes.Compare(a[:], b[:])
+	slices.SortFunc(w.addrs, func(a, b dirtyAccountRef) int {
+		return bytes.Compare(a.addr[:], b.addr[:])
 	})
 
 	// Downstream phases keep pointer-based plans, but every plan lives only for
 	// this commit. Allocate their stable addresses from one commit-sized arena
 	// instead of creating one heap object per dirty account.
 	storageCompositeBytes := 0
-	for _, addr := range w.addrs {
-		storageCompositeBytes += len(s.stateObjects[addr].dirtyStorage) * (2 + tcommon.HashLength)
+	for _, ref := range w.addrs {
+		storageCompositeBytes += len(ref.obj.dirtyStorage) * (2 + tcommon.HashLength)
 	}
 	// Map keys and OwnedWriter calls may lend slices backed by this arena to the
 	// unsolidified blockbuffer. Allocate one immutable arena per commit; retaining
@@ -4602,10 +4827,10 @@ func (s *StateDB) dirtyAccountCommitPlans() ([]*accountCommitPlan, error) {
 		w.plans = w.plans[:len(w.addrs)]
 		clear(w.plans)
 	}
-	for i, addr := range w.addrs {
+	for i, ref := range w.addrs {
 		plan := &w.planStorage[i]
 		w.plans[i] = plan
-		if err := s.prepareAccountCommitPlanWithArena(addr, s.stateObjects[addr], plan, &storageKeyArena); err != nil {
+		if err := s.prepareAccountCommitPlanWithArena(ref.addr, ref.obj, plan, &storageKeyArena); err != nil {
 			s.releaseAccountCommitPlans(w.plans[:i+1])
 			return nil, err
 		}
@@ -5065,10 +5290,12 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 		s.invalidateDefaultPermissionMissCache(obj.address)
 		if obj.address == tcommon.SystemAccountAddress {
 			s.blackholeAddrCached = false
+			s.clearAssetReadCaches()
 		}
 		obj.blockStartLatest = nil
 		obj.blockStartLatestExists = false
 		obj.blockStartLatestLoaded = true
+		obj.blockStartLatestAliased = false
 		obj.dirty = false
 		return
 	}
@@ -5078,6 +5305,7 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 		s.invalidateDefaultPermissionMissCache(obj.address)
 		if obj.address == tcommon.SystemAccountAddress {
 			s.blackholeAddrCached = false
+			s.clearAssetReadCaches()
 		}
 	} else if plan.kvPlan != nil {
 		updateCommittedLegacyStorageRows(obj, plan.kvPlan.items)
@@ -5101,6 +5329,7 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 		obj.blockStartLatest = plan.committedAccountLatest
 		obj.blockStartLatestExists = plan.committedAccountLatestExists
 		obj.blockStartLatestLoaded = true
+		obj.blockStartLatestAliased = true
 	}
 	obj.accountDirty = false
 	// Origins are only needed between the first SSTORE and this commit. Detach
@@ -5282,6 +5511,8 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 		if err := s.applyAccountPlanFlat(plan, accountKVIndex, accountKVTemporalTx); err != nil {
 			if scope != nil {
 				scope.discard()
+			} else {
+				s.clearLegacyStorageRowCache()
 			}
 			return tcommon.Hash{}, stats, err
 		}
@@ -5291,12 +5522,16 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	if err := accountKVTemporalTx.Flush(context.Background()); err != nil {
 		if scope != nil {
 			scope.discard()
+		} else {
+			s.clearLegacyStorageRowCache()
 		}
 		return tcommon.Hash{}, stats, err
 	}
 	if err := s.writeFlatAccountLatestPlans(plans, true, commitmentState, accountKVLatestWriter); err != nil {
 		if scope != nil {
 			scope.discard()
+		} else {
+			s.clearLegacyStorageRowCache()
 		}
 		return tcommon.Hash{}, stats, err
 	}
@@ -5311,6 +5546,8 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 		if err := accountKVLatestWriter.flush(); err != nil {
 			if scope != nil {
 				scope.discard()
+			} else {
+				s.clearLegacyStorageRowCache()
 			}
 			return tcommon.Hash{}, stats, err
 		}
@@ -5733,6 +5970,14 @@ func (s *StateDB) getStateObjectWithoutAccess(addr tcommon.Address) *stateObject
 			return nil
 		}
 	}
+	if promoted := s.promoteCleanAccount(addr); promoted != nil {
+		promoted.dirtySet = s.dirtyObjects
+		s.stateObjects[addr] = promoted
+		s.lastStateObject = promoted
+		s.touchStateObject(promoted)
+		stateObjectCacheCleanPromoteCounter.Inc(1)
+		return promoted
+	}
 	data, ok, err := s.readStateAccountLatestForHydration(addr)
 	var obj *stateObject
 	if err != nil {
@@ -5840,13 +6085,15 @@ func (s *StateDB) rotateStateObjectWorkingSet() {
 			current = append(current, addr)
 			continue
 		}
-		clearAccountFrozenBandwidthCache(obj)
 		s.settleOversizedStorageSample(addr)
 		delete(s.stateObjects, addr)
 		if s.lastStateObject == obj {
 			s.lastStateObject = nil
 		}
-		s.releaseStateObject(obj)
+		if !s.demoteCleanAccount(addr, obj) {
+			clearAccountFrozenBandwidthCache(obj)
+			s.releaseStateObject(obj)
+		}
 		evictions++
 	}
 	for _, addr := range current {

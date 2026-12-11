@@ -148,9 +148,13 @@ type stateObject struct {
 	// blockStartLatest caches the pre-block flat AccountLatest envelope bytes
 	// when hydrated or committed on a reused StateDB so DomainCommitmentState can
 	// record account before-images without re-reading blockbuffer or Pebble.
-	blockStartLatest       []byte
-	blockStartLatestExists bool
-	blockStartLatestLoaded bool
+	// blockStartLatestAliased marks slices carved from a block commit's shared
+	// valueArena; demoting such an object into cleanAccountCache clones small
+	// envelopes so a cached account never pins an entire commit arena.
+	blockStartLatest        []byte
+	blockStartLatestExists  bool
+	blockStartLatestLoaded  bool
+	blockStartLatestAliased bool
 	// Split account fields are materialized only for full Account responses or
 	// the typed mutators that need them.
 	accountMapsLoaded        bool
@@ -170,20 +174,20 @@ type stateObject struct {
 	// Only 27 active SR accounts normally serve thousands of consecutive
 	// header checks, so retaining this scalar avoids reopening the flat latest
 	// row through blockbuffer/Pebble for every block.
-	witnessPermissionSigner       tcommon.Address
-	witnessPermissionSignerLoaded bool
-	accountVotesLoaded            bool
-	accountStakeV2Loaded          bool
-	accountFrozenSupplyLoaded     bool
-	accountResourceLoaded         bool
-	accountResourceRaw            []byte
-	accountResourceRawExists      bool
-	accountResourceRawLoaded      bool
+	witnessPermissionSigner        tcommon.Address
+	witnessPermissionSignerLoaded  bool
+	accountVotesLoaded             bool
+	accountStakeV2Loaded           bool
+	accountFrozenSupplyLoaded      bool
+	accountResourceLoaded          bool
+	accountResourceRaw             []byte
+	accountResourceRawExists       bool
+	accountResourceRawLoaded       bool
 	accountFrozenBandwidthLoaded   bool
 	accountFrozenBandwidthMode     uint8
 	accountFrozenBandwidthMissMask uint8
 	accountFrozenBandwidthPoints   *accountFrozenBandwidthPointCache
-	accountTronPowerLoaded        bool
+	accountTronPowerLoaded         bool
 	// trc10Point caches the last durable TRC10 balance point-read for this
 	// account. TransferAsset validation, bandwidth charging, execution, and the
 	// balance mutator otherwise reopen the same flat-latest row several times in
@@ -225,16 +229,16 @@ type stateObject struct {
 	// storageKeyPrefix is the java StorageRow address-derived prefix. Every
 	// slot of one contract shares it, so cache the Keccak result instead of
 	// hashing address||creationTxHash for every first SLOAD/SSTORE.
-	storageKeyPrefix       [storageKeyPrefixBytes]byte
-	storageKeyLayoutCached bool
-	storageKeyHashSlot     bool
+	storageKeyPrefix           [storageKeyPrefixBytes]byte
+	storageKeyLayoutCached     bool
+	storageKeyHashSlot         bool
 	storage                    map[tcommon.Hash]storageSlot // cached current contract storage and StorageRow existence
 	storageHighWater           int
 	legacyStorageRows          map[tcommon.Hash]legacyPhysicalRow // cached committed 32-byte physical ContractStorage rows
 	legacyStorageRowsHighWater int
 	dirtyStorage               map[tcommon.Hash]storageOrigin // slots written this block and their pre-write values
-	dirtyStorageHighWater  int
-	selfDestructed         bool
+	dirtyStorageHighWater      int
+	selfDestructed             bool
 
 	// Generic-KV generation is the Erigon-style incarnation number. AccountKVRoot
 	// is retained in the envelope as EmptyKVRoot while the flat latest rows carry
@@ -399,6 +403,50 @@ func (db *Database) releaseStateObject(obj *stateObject) {
 	}
 	db.stateObjectPoolMu.Unlock()
 	stateObjectPool.Put(obj)
+}
+
+// releaseStateObjectMap clears and releases every clean stateObject in m while
+// acquiring db.stateObjectPoolMu at most once, avoiding thousands of per-entry
+// lock round-trips during cache rotation or clear.
+func (s *StateDB) releaseStateObjectMap(m map[tcommon.Address]*stateObject) {
+	if len(m) == 0 {
+		return
+	}
+	if s.db == nil {
+		for _, obj := range m {
+			clearAccountFrozenBandwidthCache(obj)
+			releaseStateObject(obj)
+		}
+		clear(m)
+		return
+	}
+	var toPool []*stateObject
+	for _, obj := range m {
+		clearAccountFrozenBandwidthCache(obj)
+		if !clearStateObjectForReuse(obj) {
+			continue
+		}
+		if len(toPool) < maxDatabaseStateObjectPool {
+			toPool = append(toPool, obj)
+		} else {
+			stateObjectPool.Put(obj)
+		}
+	}
+	clear(m)
+	if len(toPool) == 0 {
+		return
+	}
+	s.db.stateObjectPoolMu.Lock()
+	avail := maxDatabaseStateObjectPool - len(s.db.stateObjectPool)
+	if avail > 0 {
+		take := min(avail, len(toPool))
+		s.db.stateObjectPool = append(s.db.stateObjectPool, toPool[:take]...)
+		toPool = toPool[take:]
+	}
+	s.db.stateObjectPoolMu.Unlock()
+	for _, obj := range toPool {
+		stateObjectPool.Put(obj)
+	}
 }
 
 func (s *stateObject) markDirty() {

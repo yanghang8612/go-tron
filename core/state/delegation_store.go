@@ -300,7 +300,7 @@ func (s *StateDB) WriteDrAccountIndexLegacyDelegate(from, to []byte) error {
 		if err != nil {
 			return err
 		}
-		contains := legacyDelegationContains(entry.record.FromAccounts, entry.fromSet, from)
+		contains := legacyDelegationPagesContains(entry.pages.from, entry.fromSet, from)
 		if !exists || !contains {
 			return s.changeLegacyDelegation(entry, from, true, false)
 		}
@@ -315,14 +315,14 @@ func (s *StateDB) WriteDrAccountIndexLegacyDelegate(from, to []byte) error {
 	if err != nil {
 		return err
 	}
-	if !fromExists || !legacyDelegationContains(fromEntry.record.ToAccounts, fromEntry.toSet, to) {
+	if !fromExists || !legacyDelegationPagesContains(fromEntry.pages.to, fromEntry.toSet, to) {
 		if err := s.changeLegacyDelegation(fromEntry, to, false, false); err != nil {
 			return err
 		}
 	} else {
 		legacyDelegationNoops.Inc(1)
 	}
-	if !toExists || !legacyDelegationContains(toEntry.record.FromAccounts, toEntry.fromSet, from) {
+	if !toExists || !legacyDelegationPagesContains(toEntry.pages.from, toEntry.fromSet, from) {
 		return s.changeLegacyDelegation(toEntry, from, true, false)
 	}
 	legacyDelegationNoops.Inc(1)
@@ -342,7 +342,7 @@ func (s *StateDB) WriteDrAccountIndexLegacyUnDelegate(from, to []byte) error {
 		if err != nil {
 			return err
 		}
-		contains := legacyDelegationContains(entry.record.FromAccounts, entry.fromSet, from)
+		contains := legacyDelegationPagesContains(entry.pages.from, entry.fromSet, from)
 		if exists && contains {
 			return s.changeLegacyDelegation(entry, from, true, true)
 		}
@@ -357,14 +357,14 @@ func (s *StateDB) WriteDrAccountIndexLegacyUnDelegate(from, to []byte) error {
 	if err != nil {
 		return err
 	}
-	if fromExists && legacyDelegationContains(fromEntry.record.ToAccounts, fromEntry.toSet, to) {
+	if fromExists && legacyDelegationPagesContains(fromEntry.pages.to, fromEntry.toSet, to) {
 		if err := s.changeLegacyDelegation(fromEntry, to, false, true); err != nil {
 			return err
 		}
 	} else {
 		legacyDelegationNoops.Inc(1)
 	}
-	if toExists && legacyDelegationContains(toEntry.record.FromAccounts, toEntry.fromSet, from) {
+	if toExists && legacyDelegationPagesContains(toEntry.pages.from, toEntry.fromSet, from) {
 		return s.changeLegacyDelegation(toEntry, from, true, true)
 	}
 	legacyDelegationNoops.Inc(1)

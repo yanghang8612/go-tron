@@ -93,7 +93,7 @@ func TestLegacyDelegationMembershipArenaDirectOversizeFallback(t *testing.T) {
 }
 
 func TestLegacyDelegationMembershipArenaEntryBudget(t *testing.T) {
-	for _, degree := range []int{15, 16, 10_000, 250_000, 400_000, 600_000} {
+	for _, degree := range []int{15, 16, 10_000, 250_000, 400_000, 700_000} {
 		t.Run(fmt.Sprint(degree), func(t *testing.T) {
 			peer := bytes.Repeat([]byte{0x41}, 21)
 			list := make([][]byte, degree)
@@ -119,8 +119,8 @@ func TestLegacyDelegationMembershipArenaEntryBudget(t *testing.T) {
 				if !legacyDelegationSetEqualsMap(got.toSet, frozenLegacyDelegationMembership(list)) {
 					t.Fatal("compact membership set disagrees with oracle")
 				}
-			} else if degree == 600_000 {
-				// Base (~47.4 MiB) fits in 64 MiB, while base + set (~76.2 MiB)
+			} else if degree == 700_000 {
+				// Base (~36.7 MiB) fits in 64 MiB, while base + set (~71.5 MiB)
 				// exceeds 64 MiB: must admit map-free without bypassing the cache.
 				if got.charge > legacyDelegationCacheBytes || got.toSet != nil || wantCharge <= legacyDelegationCacheBytes {
 					t.Fatalf("degree=%d expected map-free admission: charge=%d set=%v wantCharge=%d", degree, got.charge, got.toSet != nil, wantCharge)

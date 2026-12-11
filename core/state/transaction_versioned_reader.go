@@ -164,6 +164,7 @@ func (s *StateDB) hydrateTransactionVersionedAccount(addr tcommon.Address, obj *
 		obj.blockStartLatest = nil
 		obj.blockStartLatestExists = false
 		obj.blockStartLatestLoaded = false
+		obj.blockStartLatestAliased = false
 	}
 	return obj
 }

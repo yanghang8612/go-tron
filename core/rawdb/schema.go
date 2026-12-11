@@ -1124,6 +1124,15 @@ func stateKVLatestDomainPrefix(owner common.Address, generation uint64, domain k
 	return appendStateKVLatestKeyHeader(k, owner, generation, domain)
 }
 
+func stateKVLatestDomainGroupPrefix(owner common.Address, generation uint64, domainHighByte byte) []byte {
+	accountID := owner.AccountID()
+	k := make([]byte, 0, len(stateKVLatestPrefix)+common.AccountIDLength+8+1)
+	k = append(k, stateKVLatestPrefix...)
+	k = append(k, accountID[:]...)
+	k = binary.BigEndian.AppendUint64(k, generation)
+	return append(k, domainHighByte)
+}
+
 func stateKVLatestLogicalPrefix(owner common.Address, generation uint64, domain kvdomains.KVDomain, logicalPrefix []byte) []byte {
 	return append(stateKVLatestDomainPrefix(owner, generation, domain), logicalPrefix...)
 }

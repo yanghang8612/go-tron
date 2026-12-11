@@ -180,7 +180,7 @@ func TestLegacyDelegationOptionalMembershipChargeBoundaries(t *testing.T) {
 	}
 	// True oversized base bytes remain bypassed without constructing maps.
 	peer := bytes.Repeat([]byte{0x41}, 1024)
-	count := legacyDelegationCacheBytes/(1024+58) + 1
+	count := legacyDelegationCacheBytes/(1024+34) + 1
 	large := make([][]byte, count)
 	for i := range large {
 		large[i] = peer
@@ -203,15 +203,15 @@ func TestLegacyDelegationOptionalMembershipCombinedAndExactBase(t *testing.T) {
 	if e.charge > legacyDelegationCacheBytes || e.fromSet == nil || e.toSet == nil {
 		t.Fatalf("combined 100k+100k expected both sets resident: charge=%d from=%v to=%v", e.charge, e.fromSet != nil, e.toSet != nil)
 	}
-	// 350k + 350k 21-byte peers fit base (~55.3 MiB <= 64 MiB) but neither
-	// 16.8 MiB optional set fits in remaining ~8.7 MiB, so base admits map-free.
-	huge := make([][]byte, 350_000)
+	// 450k + 450k 21-byte peers fit base (~47.3 MiB <= 64 MiB) but neither
+	// 22.3 MiB optional set fits in remaining ~16.7 MiB, so base admits map-free.
+	huge := make([][]byte, 450_000)
 	for i := range huge {
 		huge[i] = list[i%len(list)]
 	}
 	eHuge := newLegacyDelegationEntry([]byte("both-huge"), &corepb.DelegatedResourceAccountIndex{FromAccounts: huge, ToAccounts: huge})
 	if eHuge.charge > legacyDelegationCacheBytes || eHuge.fromSet != nil || eHuge.toSet != nil {
-		t.Fatalf("combined 350k+350k map-free policy failed: charge=%d from=%v to=%v", eHuge.charge, eHuge.fromSet != nil, eHuge.toSet != nil)
+		t.Fatalf("combined 450k+450k map-free policy failed: charge=%d from=%v to=%v", eHuge.charge, eHuge.fromSet != nil, eHuge.toSet != nil)
 	}
 	c := &legacyDelegationCache{entries: make(map[string]*legacyDelegationEntry)}
 	c.admit(eHuge)
@@ -236,7 +236,7 @@ func TestLegacyDelegationOptionalMembershipCombinedAndExactBase(t *testing.T) {
 }
 
 func TestLegacyDelegationOptionalMembershipGrowthReloadAndRemoval(t *testing.T) {
-	for _, degree := range []int{300_000, 400_000, 1_000_000} {
+	for _, degree := range []int{300_000, 400_000, 1_300_000} {
 		t.Run(fmt.Sprint(degree), func(t *testing.T) {
 			f := seedLegacyBenchmark(t, degree)
 			s := f.open(t)
@@ -247,7 +247,7 @@ func TestLegacyDelegationOptionalMembershipGrowthReloadAndRemoval(t *testing.T) 
 				t.Fatal(err)
 			}
 			cache := s.stateObjects[tcommon.SystemAccountAddress].legacyDelegation
-			if degree == 1_000_000 && cache.entries[e.key] != nil {
+			if degree == 1_300_000 && cache.entries[e.key] != nil {
 				t.Fatal("genuine oversized row retained")
 			}
 			for i := 0; i < 4; i++ {

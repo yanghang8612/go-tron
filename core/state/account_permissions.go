@@ -259,9 +259,16 @@ func (s *StateDB) storePermissionCache(key accountPermissionMissKey, entry accou
 	if s.defaultPermissionMissCache == nil {
 		s.defaultPermissionMissCache = make(map[accountPermissionMissKey]accountPermissionCacheEntry, 256)
 	} else if len(s.defaultPermissionMissCache) >= maxDefaultPermissionMissCacheEntries {
-		// Rotate hot -> warm bank instead of clearing cold to prevent 1-2s thrashing cliffs.
+		// Rotate hot -> warm bank and reuse the evicted warm map's backing
+		// buckets via clear() so steady-state sync avoids repeated table growth.
+		evicted := s.defaultPermissionMissCachePrev
 		s.defaultPermissionMissCachePrev = s.defaultPermissionMissCache
-		s.defaultPermissionMissCache = make(map[accountPermissionMissKey]accountPermissionCacheEntry, 256)
+		if evicted != nil {
+			clear(evicted)
+			s.defaultPermissionMissCache = evicted
+		} else {
+			s.defaultPermissionMissCache = make(map[accountPermissionMissKey]accountPermissionCacheEntry, 256)
+		}
 	}
 	s.defaultPermissionMissCache[key] = entry
 }

@@ -258,6 +258,43 @@ func IterateStateKVLatest(db ethdb.Iteratee, owner common.Address, generation ui
 	return it.Error()
 }
 
+// IterateStateKVLatestDomainGroup scans every committed latest-KV row for
+// (owner, generation) whose 2-byte big-endian domain ID starts with
+// domainHighByte (for example 0x02 for all account-local split domains
+// 0x0200..0x02ff) in a single iterator pass. logicalKey is borrowed from the
+// underlying iterator and valid only for the duration of fn.
+func IterateStateKVLatestDomainGroup(db ethdb.Iteratee, owner common.Address, generation uint64, domainHighByte byte, fn func(domain kvdomains.KVDomain, logicalKey, value []byte) (bool, error)) error {
+	prefix := stateKVLatestDomainGroupPrefix(owner, generation, domainHighByte)
+	domainOff := len(stateKVLatestPrefix) + common.AccountIDLength + 8
+	headerLen := domainOff + 2
+	var it ethdb.Iterator
+	if structured, ok := db.(stateKVLatestStructuredIteratee); ok {
+		it = structured.NewStateKVLatestIterator(stateKVLatestPrefix, owner.AccountID(), prefix)
+	} else {
+		it = db.NewIterator(prefix, nil)
+	}
+	defer it.Release()
+	for it.Next() {
+		key := it.Key()
+		if len(key) < headerLen || !bytes.HasPrefix(key, prefix) {
+			continue
+		}
+		domain := kvdomains.KVDomain(binary.BigEndian.Uint16(key[domainOff:headerLen]))
+		value, err := DecodeStateKVLatestValue(it.Value())
+		if err != nil {
+			return fmt.Errorf("%w for key %x", err, key)
+		}
+		cont, err := fn(domain, key[headerLen:], value)
+		if err != nil {
+			return err
+		}
+		if !cont {
+			return nil
+		}
+	}
+	return it.Error()
+}
+
 func IterateStateKVLatestRows(db ethdb.Iteratee, fn func(StateKVLatestRow) (bool, error)) error {
 	return IterateStateKVLatestRowsContext(context.Background(), db, fn)
 }

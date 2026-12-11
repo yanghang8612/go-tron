@@ -2,7 +2,9 @@ package state
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -173,8 +175,8 @@ type accountKVLatestBatch struct {
 	pendingBlocksHead   int
 	pendingBlocksBroken bool
 	generation          func(tcommon.Address) (uint64, error)
-	changeSet         *domainChangeSetCapture
-	record            func(rawdb.StateCommitmentUpdate)
+	changeSet           *domainChangeSetCapture
+	record              func(rawdb.StateCommitmentUpdate)
 	// commitBlock is the block number whose commit is currently writing through
 	// this batch. Every overlay put made while it is set is tagged with it, so a
 	// later partial flush can prune the entries whose puts are now durable in the
@@ -200,10 +202,10 @@ type accountKVLatestBatch struct {
 	// Stable readers may share a writer through StateDB.Copy. This mutex only
 	// protects lazy index publication; pending writes remain execution-confined.
 	// Keep this metadata last so existing hot fields retain their layout.
-	pendingPrefixMu        sync.Mutex
-	pendingPrefixScans     uint8
-	pendingPrefixPruned    int
-	pendingFrozenBandwidth int // includes both puts and tombstones
+	pendingPrefixMu          sync.Mutex
+	pendingPrefixScans       uint8
+	pendingPrefixPruned      int
+	pendingFrozenBandwidth   int // includes both puts and tombstones
 	pendingDomainCounts      [kvDomainStatCount]int
 	pendingOtherDomain       int
 	pendingOwnerDomainFilter [pendingOwnerDomainFilterSize]uint16
@@ -327,6 +329,23 @@ type accountKVLatestGenerationBatchReader interface {
 type accountKVLatestGenerationIterator interface {
 	KVLatestPrefix(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte, fn func(key, value []byte) (bool, error)) error
 }
+
+// accountKVLatestDomainGroupIterator scans all latest KV rows across every
+// domain sharing domainHighByte for (owner, generation) in physical key order.
+// Callers must treat key and value slices passed to fn as borrowed from the
+// iterator and copy them if retained beyond the callback.
+type accountKVLatestDomainGroupIterator interface {
+	KVLatestDomainGroup(owner tcommon.Address, generation uint64, domainHighByte byte, fn func(domain kvdomains.KVDomain, key, value []byte) (bool, error)) error
+}
+
+// accountKVPhysicalDomainGroupIterStore is the physical-store counterpart to
+// accountKVLatestDomainGroupIterator; key and value slices passed to fn may be
+// borrowed from the underlying Pebble iterator and must not be retained.
+type accountKVPhysicalDomainGroupIterStore interface {
+	IterateKVLatestDomainGroup(owner tcommon.Address, generation uint64, domainHighByte byte, fn func(domain kvdomains.KVDomain, key, value []byte) (bool, error)) error
+}
+
+var errDomainGroupIterUnsupported = errors.New("state: domain-group latest iterator unsupported")
 
 type accountKVPhysicalLatestStore interface {
 	ReadAccountLatest(owner tcommon.Address) ([]byte, bool, error)
@@ -1423,6 +1442,120 @@ func (w *accountKVLatestBatch) iterateLatestPrefix(owner tcommon.Address, genera
 	sort.Strings(keys)
 	for _, key := range keys {
 		cont, err := fn([]byte(key), append([]byte(nil), entries[key]...))
+		if err != nil {
+			return err
+		}
+		if !cont {
+			return nil
+		}
+	}
+	return nil
+}
+
+type accountKVDomainKey struct {
+	domain kvdomains.KVDomain
+	key    string
+}
+
+func (w *accountKVLatestBatch) hasPendingDomainHighByte(owner tcommon.Address, domainHighByte byte) bool {
+	if len(w.pending) == 0 {
+		return false
+	}
+	if domainHighByte == 0x02 {
+		if w.pendingOtherDomain > 0 {
+			return true
+		}
+		if w.pendingDomainCount(kvdomains.AccountLocalIndex) > 0 && w.mayHavePendingKV(owner, kvdomains.AccountLocalIndex) {
+			return true
+		}
+		for _, domain := range accountSplitDomains {
+			if w.pendingDomainCount(domain) > 0 && w.mayHavePendingKV(owner, domain) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func (w *accountKVLatestBatch) iterateLatestDomainGroup(owner tcommon.Address, generation uint64, domainHighByte byte, fn func(domain kvdomains.KVDomain, logicalKey, value []byte) (bool, error)) error {
+	if w == nil || w.latestStore == nil {
+		return nil
+	}
+	groupStore, ok := w.latestStore.(accountKVPhysicalDomainGroupIterStore)
+	if !ok {
+		return errDomainGroupIterUnsupported
+	}
+	if !w.hasPendingDomainHighByte(owner, domainHighByte) {
+		return groupStore.IterateKVLatestDomainGroup(owner, generation, domainHighByte, fn)
+	}
+	entries := make(map[accountKVDomainKey][]byte)
+	if err := groupStore.IterateKVLatestDomainGroup(owner, generation, domainHighByte, func(domain kvdomains.KVDomain, key, value []byte) (bool, error) {
+		entries[accountKVDomainKey{domain: domain, key: string(key)}] = append([]byte(nil), value...)
+		return true, nil
+	}); err != nil {
+		return err
+	}
+	ownerID := owner.AccountID()
+	if domainHighByte == 0x02 {
+		// Every 0x02xx domain (AccountLocalIndex 0x0200 and all 14 split
+		// account domains 0x0201..0x020e) passes isPendingPrefixIndexedDomain,
+		// so one owner-bucket lookup merges all pending 0x02xx puts and
+		// tombstones without partial-merge edge cases.
+		if keys, indexed := w.pendingPrefixKeys(accountKVLatestPendingGroup{owner: ownerID, generation: generation, domain: kvdomains.AccountLocalIndex}); indexed {
+			for _, row := range keys {
+				if row.generation != generation || byte(row.domain>>8) != 0x02 {
+					continue
+				}
+				pending, present := w.pending[accountKVLatestPendingMapKey{owner: ownerID, generation: generation, domain: row.domain, logicalKey: row.logicalKey}]
+				if !present {
+					continue
+				}
+				dk := accountKVDomainKey{domain: row.domain, key: row.logicalKey}
+				if pending.deleted {
+					delete(entries, dk)
+					continue
+				}
+				entries[dk] = append([]byte(nil), pending.value...)
+			}
+		} else {
+			for key, pending := range w.pending {
+				if key.owner != ownerID || key.generation != generation || byte(key.domain>>8) != 0x02 {
+					continue
+				}
+				dk := accountKVDomainKey{domain: key.domain, key: key.logicalKey}
+				if pending.deleted {
+					delete(entries, dk)
+					continue
+				}
+				entries[dk] = append([]byte(nil), pending.value...)
+			}
+		}
+	} else {
+		for key, pending := range w.pending {
+			if key.owner != ownerID || key.generation != generation || byte(key.domain>>8) != domainHighByte {
+				continue
+			}
+			dk := accountKVDomainKey{domain: key.domain, key: key.logicalKey}
+			if pending.deleted {
+				delete(entries, dk)
+				continue
+			}
+			entries[dk] = append([]byte(nil), pending.value...)
+		}
+	}
+	ordered := make([]accountKVDomainKey, 0, len(entries))
+	for dk := range entries {
+		ordered = append(ordered, dk)
+	}
+	slices.SortFunc(ordered, func(a, b accountKVDomainKey) int {
+		if c := cmp.Compare(a.domain, b.domain); c != 0 {
+			return c
+		}
+		return strings.Compare(a.key, b.key)
+	})
+	for _, dk := range ordered {
+		cont, err := fn(dk.domain, []byte(dk.key), entries[dk])
 		if err != nil {
 			return err
 		}
@@ -2587,7 +2720,7 @@ func (s *StateDB) setAccountKVResolved(obj *stateObject, domain kvdomains.KVDoma
 	if domain == kvdomains.SystemShielded {
 		s.shieldedBest = shieldedBestCache{}
 	}
-	s.invalidateDerivedKVCache(obj.address, domain)
+	s.invalidateDerivedKVKeyCache(obj.address, domain, key)
 	obj.setKVDirty(mk, entry)
 	invalidateAccountKVMaterialization(obj, domain)
 	obj.markDirty()
@@ -2691,7 +2824,7 @@ func (s *StateDB) stageAccountKVCommitWithPrev(obj *stateObject, domain kvdomain
 	if domain == kvdomains.SystemShielded {
 		s.shieldedBest = shieldedBestCache{}
 	}
-	s.invalidateDerivedKVCache(obj.address, domain)
+	s.invalidateDerivedKVKeyCache(obj.address, domain, key)
 	obj.setKVDirty(mk, entry)
 	return true, nil
 }
@@ -2767,7 +2900,7 @@ func (s *StateDB) deleteAccountKVForObjectWithPrev(obj *stateObject, domain kvdo
 	if domain == kvdomains.SystemShielded {
 		s.shieldedBest = shieldedBestCache{}
 	}
-	s.invalidateDerivedKVCache(owner, domain)
+	s.invalidateDerivedKVKeyCache(owner, domain, key)
 	if owner == tcommon.SystemAccountAddress && domain == kvdomains.SystemReward && s.oldRewardVICache != nil &&
 		(bytes.HasSuffix(key, []byte("-reward")) || bytes.HasSuffix(key, []byte("-vote"))) {
 		s.oldRewardVICache.Reset()
@@ -2884,15 +3017,40 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 	obj.contractRuntimeExists = false
 	obj.invalidateStorageKeyLayout()
 	clearAccountPermissionCaches(obj)
+	clearAccountFrozenV2PointCache(obj)
 	obj.accountKVRoot = EmptyKVRoot
 	obj.accountKVGeneration++
 	clearAccountResourceRawCache(obj)
 	clearAccountFrozenBandwidthCache(obj)
+	if obj.account != nil {
+		pb := obj.account.Proto()
+		clearAccountAuxProto(pb)
+		clearAccountPermissionProto(pb)
+		clearAccountVotesProto(pb)
+		clearAccountStakeV2Proto(pb)
+		clearAccountFrozenSupplyProto(pb)
+		clearAccountResourceProto(pb)
+		pb.TronPower = nil
+	}
+	obj.accountMapsLoaded = false
+	obj.accountPermissionsLoaded = false
+	obj.accountVotesLoaded = false
+	obj.accountStakeV2Loaded = false
+	obj.accountFrozenSupplyLoaded = false
+	obj.accountResourceLoaded = false
+	obj.accountTronPowerLoaded = false
+	obj.trc10PointDomain = 0
+	obj.trc10PointKey = ""
+	obj.trc10PointValue = 0
+	obj.trc10PointExists = false
+	obj.trc10PointLoaded = false
+	obj.invalidateAccountProto()
 	delete(s.contractRuntimeCache, owner)
 	s.invalidateDefaultPermissionMissCache(owner)
 	if owner == tcommon.SystemAccountAddress {
 		s.shieldedBest = shieldedBestCache{}
 		s.blackholeAddrCached = false
+		s.clearAssetReadCaches()
 		if s.oldRewardVICache != nil {
 			s.oldRewardVICache.Reset()
 		}

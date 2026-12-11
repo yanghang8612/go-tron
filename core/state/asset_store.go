@@ -6,9 +6,27 @@ import (
 	"fmt"
 	"strconv"
 
+	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
+
+type cachedAssetStaticMeta struct {
+	generation              uint64
+	exists                  bool
+	tokenID                 int64
+	tokenIDValid            bool
+	owner                   [21]byte
+	freeAssetNetLimit       int64
+	publicFreeAssetNetLimit int64
+}
+
+type cachedAssetBandwidth struct {
+	generation uint64
+	exists     bool
+	usage      int64
+	latest     int64
+}
 
 // AssetBandwidthView is the fixed-size subset of AssetIssueContract consumed
 // by BandwidthProcessor. It avoids materializing immutable issuance metadata
@@ -78,34 +96,138 @@ func decodeAssetIssue(raw []byte) (*contractpb.AssetIssueContract, error) {
 	return decodeAssetIssueNative(raw)
 }
 
-func (s *StateDB) readAssetBandwidthView(key []byte) (AssetBandwidthView, bool, error) {
-	var out AssetBandwidthView
-	raw, ok, err := s.systemKVGetForDecoding(kvdomains.SystemAsset, key)
+func (s *StateDB) storeAssetStaticCache(key []byte, entry cachedAssetStaticMeta) {
+	if s.assetStaticCache == nil {
+		s.assetStaticCache = make(map[string]cachedAssetStaticMeta, 64)
+	} else if len(s.assetStaticCache) >= maxAssetCacheEntries {
+		clear(s.assetStaticCache)
+	}
+	s.assetStaticCache[string(key)] = entry
+}
+
+func (s *StateDB) storeAssetBandwidthCache(key []byte, entry cachedAssetBandwidth) {
+	if s.assetBandwidthCache == nil {
+		s.assetBandwidthCache = make(map[string]cachedAssetBandwidth, 64)
+	} else if len(s.assetBandwidthCache) >= maxAssetCacheEntries {
+		clear(s.assetBandwidthCache)
+	}
+	s.assetBandwidthCache[string(key)] = entry
+}
+
+func (s *StateDB) lookupAssetStaticMeta(key []byte) (cachedAssetStaticMeta, error) {
+	// Always record the generic KV dependency even on cache hits so optimistic
+	// / parallel execution observes the exact same read set.
+	s.recordAccountKVRead(tcommon.SystemAccountAddress, kvdomains.SystemAsset, key)
+	sysObj := s.getStateObjectForField(tcommon.SystemAccountAddress, TransactionAccountFieldExistence)
+	if sysObj == nil || sysObj.deleted {
+		return cachedAssetStaticMeta{}, nil
+	}
+	canCache := s.supportsExecutionReadCaches() && !hasFreshAccountKVGeneration(sysObj)
+	dirty := false
+	if canCache && len(sysObj.kvDirty) > 0 {
+		_, dirty = lookupKVEntry(sysObj.kvDirty, kvdomains.SystemAsset, key)
+	}
+	if canCache && !dirty && len(s.assetStaticCache) > 0 {
+		if entry, ok := s.assetStaticCache[string(key)]; ok && entry.generation == sysObj.accountKVGeneration {
+			return entry, nil
+		}
+	}
+	raw, ok, err := s.getAccountKVForDecodingFromObject(sysObj, tcommon.SystemAccountAddress, kvdomains.SystemAsset, key)
 	if err != nil {
-		return out, false, s.recordStateError(fmt.Sprintf("read asset bandwidth view key=%x", key), err)
+		return cachedAssetStaticMeta{}, err
 	}
 	if !ok {
-		return out, ok, err
+		entry := cachedAssetStaticMeta{generation: sysObj.accountKVGeneration, exists: false}
+		if canCache && !dirty {
+			s.storeAssetStaticCache(key, entry)
+		}
+		return entry, nil
 	}
 	view, err := decodeAssetBandwidthView(raw)
 	if err != nil {
-		return out, true, s.recordStateError(fmt.Sprintf("decode asset bandwidth view key=%x", key), err)
+		return cachedAssetStaticMeta{exists: true}, err
 	}
-	out.TokenID = view.tokenID
-	out.tokenIDValid = view.tokenIDValid
-	out.Owner = view.owner
-	out.FreeAssetNetLimit = view.freeAssetNetLimit
-	out.PublicFreeAssetNetLimit = view.publicFreeAssetNetLimit
+	entry := cachedAssetStaticMeta{
+		generation:              sysObj.accountKVGeneration,
+		exists:                  true,
+		tokenID:                 view.tokenID,
+		tokenIDValid:            view.tokenIDValid,
+		owner:                   view.owner,
+		freeAssetNetLimit:       view.freeAssetNetLimit,
+		publicFreeAssetNetLimit: view.publicFreeAssetNetLimit,
+	}
+	if canCache && !dirty {
+		s.storeAssetStaticCache(key, entry)
+	}
+	return entry, nil
+}
+
+func (s *StateDB) lookupAssetBandwidthHot(hotKey []byte) (usage, latest int64, exists bool, err error) {
+	s.recordAccountKVRead(tcommon.SystemAccountAddress, kvdomains.SystemAsset, hotKey)
+	sysObj := s.getStateObjectForField(tcommon.SystemAccountAddress, TransactionAccountFieldExistence)
+	if sysObj == nil || sysObj.deleted {
+		return 0, 0, false, nil
+	}
+	canCache := s.supportsExecutionReadCaches() && !hasFreshAccountKVGeneration(sysObj)
+	dirty := false
+	if canCache && len(sysObj.kvDirty) > 0 {
+		_, dirty = lookupKVEntry(sysObj.kvDirty, kvdomains.SystemAsset, hotKey)
+	}
+	if canCache && !dirty && len(s.assetBandwidthCache) > 0 {
+		if entry, ok := s.assetBandwidthCache[string(hotKey)]; ok && entry.generation == sysObj.accountKVGeneration {
+			return entry.usage, entry.latest, entry.exists, nil
+		}
+	}
+	hotRaw, hotOK, hotErr := s.getAccountKVForDecodingFromObject(sysObj, tcommon.SystemAccountAddress, kvdomains.SystemAsset, hotKey)
+	if hotErr != nil {
+		return 0, 0, false, hotErr
+	}
+	if !hotOK {
+		if canCache && !dirty {
+			s.storeAssetBandwidthCache(hotKey, cachedAssetBandwidth{
+				generation: sysObj.accountKVGeneration,
+				exists:     false,
+			})
+		}
+		return 0, 0, false, nil
+	}
+	usage, latest, err = decodeAssetBandwidth(hotRaw)
+	if err != nil {
+		return 0, 0, true, err
+	}
+	if canCache && !dirty {
+		s.storeAssetBandwidthCache(hotKey, cachedAssetBandwidth{
+			generation: sysObj.accountKVGeneration,
+			exists:     true,
+			usage:      usage,
+			latest:     latest,
+		})
+	}
+	return usage, latest, true, nil
+}
+
+func (s *StateDB) readAssetBandwidthView(key []byte) (AssetBandwidthView, bool, error) {
+	var out AssetBandwidthView
+	meta, err := s.lookupAssetStaticMeta(key)
+	if err != nil {
+		return out, meta.exists, s.recordStateError(fmt.Sprintf("read asset bandwidth view key=%x", key), err)
+	}
+	if !meta.exists {
+		return out, false, nil
+	}
+	out.TokenID = meta.tokenID
+	out.tokenIDValid = meta.tokenIDValid
+	out.Owner = meta.owner
+	out.FreeAssetNetLimit = meta.freeAssetNetLimit
+	out.PublicFreeAssetNetLimit = meta.publicFreeAssetNetLimit
 	if hotKey := s.assetBandwidthKey(key); hotKey != nil {
-		hotRaw, hotOK, hotErr := s.systemKVGetForDecoding(kvdomains.SystemAsset, hotKey)
+		usage, latest, hotOK, hotErr := s.lookupAssetBandwidthHot(hotKey)
 		if hotErr != nil {
 			return out, true, s.recordStateError(fmt.Sprintf("read asset bandwidth row key=%x", hotKey), hotErr)
 		}
 		if hotOK {
-			out.PublicFreeAssetNetUsage, out.PublicLatestFreeNetTime, err = decodeAssetBandwidth(hotRaw)
-			if err != nil {
-				return out, true, s.recordStateError(fmt.Sprintf("decode asset bandwidth row key=%x", hotKey), err)
-			}
+			out.PublicFreeAssetNetUsage = usage
+			out.PublicLatestFreeNetTime = latest
 		}
 	}
 	return out, true, nil
@@ -311,19 +433,12 @@ func (s *StateDB) ReadAssetIssue(tokenID int64) *contractpb.AssetIssueContract {
 // fields; the structural scan keeps that hot-path shape while failing closed on
 // go-tron's internal rooted-state encoding.
 func (s *StateDB) HasAssetIssue(tokenID int64) bool {
-	raw, ok, err := s.systemKVGetForDecoding(kvdomains.SystemAsset, s.assetIDKey(assetV2Tag, tokenID))
+	meta, err := s.lookupAssetStaticMeta(s.assetIDKey(assetV2Tag, tokenID))
 	if err != nil {
-		s.recordStateError(fmt.Sprintf("read asset issue id %d", tokenID), err)
-		return false
-	}
-	if !ok {
-		return false
-	}
-	if err := validateAssetIssueNative(raw); err != nil {
 		s.recordStateError(fmt.Sprintf("decode asset issue id %d", tokenID), err)
 		return false
 	}
-	return true
+	return meta.exists
 }
 
 // WriteAssetIssue stages the V2 (ID-keyed) AssetIssueContract for tokenID.
@@ -341,40 +456,29 @@ func (s *StateDB) ReadAssetIssueByName(name []byte) *contractpb.AssetIssueContra
 // It is used only by the pre-AllowSameTokenName bandwidth mirror path, where
 // a defensive name-index fallback must not create an orphan legacy hot row.
 func (s *StateDB) HasAssetIssueByName(name []byte) bool {
-	raw, ok, err := s.systemKVGetForDecoding(kvdomains.SystemAsset, s.assetBytesKey(assetLegacyTag, name))
+	meta, err := s.lookupAssetStaticMeta(s.assetBytesKey(assetLegacyTag, name))
 	if err != nil {
-		s.recordStateError(fmt.Sprintf("read legacy asset issue name %q", string(name)), err)
-		return false
-	}
-	if !ok {
-		return false
-	}
-	if err := validateAssetIssueNative(raw); err != nil {
 		s.recordStateError(fmt.Sprintf("decode legacy asset issue name %q", string(name)), err)
 		return false
 	}
-	return true
+	return meta.exists
 }
 
 // ReadAssetIssueIDByName reads the numeric id from the legacy name-keyed row
 // without materializing the full AssetIssueContract. It is the narrow read
 // needed by pre-AllowSameTokenName balance routing.
 func (s *StateDB) ReadAssetIssueIDByName(name []byte) (int64, bool, error) {
-	raw, ok, err := s.systemKVGetForDecoding(kvdomains.SystemAsset, s.assetBytesKey(assetLegacyTag, name))
+	meta, err := s.lookupAssetStaticMeta(s.assetBytesKey(assetLegacyTag, name))
 	if err != nil {
-		return 0, false, s.recordStateError(fmt.Sprintf("read legacy asset issue name %q", string(name)), err)
+		return 0, meta.exists, s.recordStateError(fmt.Sprintf("decode legacy asset issue name %q", string(name)), err)
 	}
-	if !ok {
+	if !meta.exists {
 		return 0, false, nil
 	}
-	if len(raw) == 0 {
-		return 0, true, s.recordStateError(fmt.Sprintf("decode legacy asset issue name %q", string(name)), errors.New("empty value"))
+	if !meta.tokenIDValid {
+		return 0, true, s.recordStateError(fmt.Sprintf("decode legacy asset issue name %q", string(name)), errors.New("invalid legacy asset ID"))
 	}
-	id, decodeErr := decodeAssetIssueID(raw)
-	if decodeErr != nil {
-		return 0, true, s.recordStateError(fmt.Sprintf("decode legacy asset issue name %q", string(name)), decodeErr)
-	}
-	return id, true, nil
+	return meta.tokenID, true, nil
 }
 
 // WriteAssetIssueByName stages the legacy (name-keyed) AssetIssueContract.
