@@ -9,11 +9,14 @@ import (
 
 // Page transform emitted by physical container 5 (HRC2). Default Stage-1/recent
 // builds use 128 KiB pages; Stage-2 deep-cold coarse merges (step >= 16) use
-// 1 MiB pages with SpeedBetterCompression. Readers accept up to 2 MiB pages
-// while byte-budgeting the per-reader decoded frame cache to 2 MiB.
+// 256 KiB pages with SpeedBetterCompression (4x faster single-page decode and
+// 4x more decoded_blocks cache slots vs 1 MiB at ~+2.6% .seg size). Readers
+// keep accepting up to 2 MiB pages so legacy 1 MiB cold segments stay readable
+// with zero migration while byte-budgeting the per-reader decoded frame cache
+// to 2 MiB.
 const historyRecordColumnHeader = 36
 const historyRecordColumnPageMax = 128 << 10
-const historyRecordColumnColdPageBytes = 1 << 20
+const historyRecordColumnColdPageBytes = 256 << 10
 const historyRecordColumnReaderPageMax = 2 << 20
 const historyRecordColumnColdMinSteps = uint64(16)
 

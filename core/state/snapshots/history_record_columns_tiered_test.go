@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"math/rand"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 )
 
@@ -47,14 +49,14 @@ func TestCompressedBlockFooterDecodedCacheLimit(t *testing.T) {
 			want:      cbCacheBlocks,
 		},
 		{
-			name:      "256KiB halves to 8 blocks (2 MiB)",
-			layout:    makeLayout(historyHeaderPrefixBytes, 256<<10, 256<<10),
+			name:      "256KiB cold pages halve to 8 blocks (2 MiB)",
+			layout:    makeLayout(historyHeaderPrefixBytes, historyRecordColumnColdPageBytes-historyHeaderPrefixBytes, historyRecordColumnColdPageBytes, 180<<10),
 			requested: cbCacheBlocks,
 			want:      8,
 		},
 		{
-			name:      "1MiB cold pages cap to 2 blocks (2 MiB)",
-			layout:    makeLayout(historyHeaderPrefixBytes, historyRecordColumnColdPageBytes-historyHeaderPrefixBytes, historyRecordColumnColdPageBytes, 300<<10),
+			name:      "legacy 1MiB cold pages cap to 2 blocks (2 MiB)",
+			layout:    makeLayout(historyHeaderPrefixBytes, (1<<20)-historyHeaderPrefixBytes, 1<<20, 300<<10),
 			requested: cbCacheBlocks,
 			want:      2,
 		},
@@ -204,12 +206,12 @@ func TestRecordColumnColdStreamParallelResetAndMemoryBudget(t *testing.T) {
 		t.Fatalf("decompressBlockBlob mismatch: err=%v len=%d want=%d", err, len(got), len(raw))
 	}
 	if selected := recordColumnSelectedPages(t, coldPath); selected == 0 {
-		t.Fatal("expected HRC2-transformed pages in 1 MiB cold segment")
+		t.Fatal("expected HRC2-transformed pages in 256 KiB cold segment")
 	}
 	if len(coldBlob) >= len(stdBlob) {
-		t.Fatalf("expected 1 MiB SpeedBetterCompression cold stream (%d B) < 128 KiB SpeedDefault (%d B)", len(coldBlob), len(stdBlob))
+		t.Fatalf("expected 256 KiB SpeedBetterCompression cold stream (%d B) < 128 KiB SpeedDefault (%d B)", len(coldBlob), len(stdBlob))
 	}
-	t.Logf("Format 5 compression delta: 128KiB=%d B (%s) vs 1MiB-cold=%d B (%.2f%% smaller)",
+	t.Logf("Format 5 compression delta: 128KiB=%d B (%s) vs 256KiB-cold=%d B (%.2f%% smaller)",
 		len(stdBlob), filepath.Base(stdPath), len(coldBlob), 100*float64(len(stdBlob)-len(coldBlob))/float64(len(stdBlob)))
 
 	for _, limit := range []int{1, cbCacheBlocks} {
@@ -235,7 +237,7 @@ func TestRecordColumnColdStreamParallelResetAndMemoryBudget(t *testing.T) {
 		}
 		wantCacheLimit := 1
 		if limit == cbCacheBlocks {
-			wantCacheLimit = 2
+			wantCacheLimit = cbCacheBlocks * historyCompressChunkSize / historyRecordColumnColdPageBytes
 		}
 		if r.cacheLimit != wantCacheLimit {
 			t.Fatalf("cacheLimit for requested=%d: got %d, want %d", limit, r.cacheLimit, wantCacheLimit)
@@ -280,7 +282,7 @@ func TestRecordColumnColdStreamParallelResetAndMemoryBudget(t *testing.T) {
 			t.Fatalf("decoded cache budget exceeded: entries=%d/%d retained=%d B > %d B", len(r.cache), wantCacheLimit, retained, cbCacheBlocks*historyCompressChunkSize)
 		}
 		if cap(r.columnScratch) > historyRecordColumnColdPageBytes+historyRecordColumnHeader {
-			t.Fatalf("columnScratch exceeded 1 MiB page bound: cap=%d", cap(r.columnScratch))
+			t.Fatalf("columnScratch exceeded 256 KiB page bound: cap=%d", cap(r.columnScratch))
 		}
 		r.Close()
 		other.Close()
@@ -408,7 +410,7 @@ func TestTieredColdCompactionEndToEndStep16(t *testing.T) {
 		t.Fatalf("step=8 expected <=128KiB pages & cacheLimit=%d, got maxPage=%d cacheLimit=%d", cbCacheBlocks, maxPage8, cacheLimit8)
 	}
 
-	// 2) Compacting step=16 (>= 16) tiers automatically to 1 MiB Format 5 cold pages.
+	// 2) Compacting step=16 (>= 16) tiers automatically to 256 KiB Format 5 cold pages.
 	dir16 := t.TempDir()
 	allChanges := makeFixture(t, dir16)
 	res16, err := CompactHistoryDomain(dir16, SegmentDatasetStateDomainChange, CompactionConfig{
@@ -427,10 +429,11 @@ func TestTieredColdCompactionEndToEndStep16(t *testing.T) {
 	seg16Path := filepath.Join(dir16, seg16Ref.Path)
 	maxPage16, cacheLimit16 := inspectMaxPage(t, seg16Path)
 	if maxPage16 != historyRecordColumnColdPageBytes {
-		t.Fatalf("step=16 maxPage = %d, want %d (1 MiB)", maxPage16, historyRecordColumnColdPageBytes)
+		t.Fatalf("step=16 maxPage = %d, want %d (256 KiB)", maxPage16, historyRecordColumnColdPageBytes)
 	}
-	if cacheLimit16 != 2 {
-		t.Fatalf("step=16 cacheLimit = %d, want 2 (2 MiB decoded budget)", cacheLimit16)
+	wantCacheLimit16 := cbCacheBlocks * historyCompressChunkSize / historyRecordColumnColdPageBytes
+	if cacheLimit16 != wantCacheLimit16 {
+		t.Fatalf("step=16 cacheLimit = %d, want %d (2 MiB decoded budget)", cacheLimit16, wantCacheLimit16)
 	}
 	if recordColumnSelectedPages(t, seg16Path) == 0 {
 		t.Fatal("step=16 merge did not emit HRC2 pages")
@@ -465,5 +468,210 @@ func TestTieredColdCompactionEndToEndStep16(t *testing.T) {
 	stats, err := mgr.RestoreStateDomainHistory(actualDB, 1, totalRecords)
 	if err != nil || stats.ChangesRestored != totalRecords || stats.TxRangesRestored != totalRecords {
 		t.Fatalf("step=16 RestoreStateDomainHistory: stats=%+v err=%v", stats, err)
+	}
+}
+
+func buildMixedRealisticV6Stream(t testing.TB, records int) ([]byte, []uint64) {
+	t.Helper()
+	raw := bytes.Repeat([]byte{0xa5}, historyHeaderPrefixBytes)
+	offsets := make([]uint64, 0, records)
+	for i := 0; i < records; i++ {
+		offsets = append(offsets, uint64(len(raw)))
+		// Mix realistic TRON state payloads: ~50% 32B storage slots (zero-prefixed
+		// uint256 balances/allowances), ~35% ~110B account records, ~15% ~220B
+		// higher-entropy contract/aux records.
+		var n int
+		switch i % 20 {
+		case 0, 1, 2, 3, 4, 5, 6, 7, 8, 9:
+			n = 32
+		case 10, 11, 12, 13, 14, 15, 16:
+			n = 96 + (i*17)%40
+		default:
+			n = 180 + (i*31)%80
+		}
+		frame := binary.BigEndian.AppendUint32(nil, uint32(17+n))
+		// Mix hot keys (repeated across blocks) and cold keys (unique/sparse).
+		var keyID uint32
+		if i%3 == 0 {
+			keyID = uint32((i / 7) % 1024)
+		} else {
+			keyID = uint32(1024 + (i*2654435761)%500000)
+		}
+		frame = binary.BigEndian.AppendUint32(frame, keyID)
+		frame = binary.BigEndian.AppendUint64(frame, uint64(50_000_000+i/4))
+		frame = append(frame, 1)
+		frame = binary.BigEndian.AppendUint32(frame, uint32(n))
+		var seed [8]byte
+		binary.BigEndian.PutUint64(seed[:], uint64(keyID)^(uint64(i/16)<<32))
+		sum := sha256.Sum256(seed[:])
+		if n == 32 {
+			// Uint256 storage value: 20 leading zero bytes + 12 value bytes.
+			frame = append(frame, make([]byte, 20)...)
+			for j := 0; j < 12; j++ {
+				frame = append(frame, sum[j]^byte((i+j)&0xff))
+			}
+		} else {
+			for j := 0; j < n; j++ {
+				switch {
+				case j < 20:
+					frame = append(frame, sum[j]) // address-like prefix
+				case j < 36:
+					frame = append(frame, 0) // zeroed fields
+				case j < 44:
+					frame = append(frame, byte((i*13+j)&0xff)) // changing balance/time
+				default:
+					frame = append(frame, sum[j%32])
+				}
+			}
+		}
+		raw = append(raw, frame...)
+	}
+	return raw, offsets
+}
+
+func writeRecordColumnSweepSegment(tb testing.TB, dir, name string, raw []byte, offsets []uint64, pageBytes int, level zstd.EncoderLevel) (string, []byte) {
+	tb.Helper()
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(level), zstd.WithWindowSize(pageBytes))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer enc.Close()
+	w, err := newRecordColumnStreamWriterWithOptions(dir, pageBytes, historyHeaderPrefixBytes, 4, enc)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer w.Abort()
+	buf := bufio.NewWriterSize(w, stateDomainChangeHistoryWriteBufferSize)
+	if _, err = buf.Write(raw[:historyHeaderPrefixBytes]); err != nil {
+		tb.Fatal(err)
+	}
+	for i, off := range offsets {
+		if err = w.NoteRecordHeader(off); err != nil {
+			tb.Fatal(err)
+		}
+		end := uint64(len(raw))
+		if i+1 < len(offsets) {
+			end = offsets[i+1]
+		}
+		if _, err = buf.Write(raw[off:end]); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	if err = buf.Flush(); err != nil {
+		tb.Fatal(err)
+	}
+	path := filepath.Join(dir, name)
+	if _, err = w.FinishWithMetadata(path); err != nil {
+		tb.Fatal(err)
+	}
+	blob, err := os.ReadFile(path)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return path, blob
+}
+
+func TestRecordColumnColdPageSizeSweep(t *testing.T) {
+	raw, offsets := buildMixedRealisticV6Stream(t, 80_000)
+	dir := t.TempDir()
+	_, base128Default := writeRecordColumnSweepSegment(t, dir, "128k-def.seg", raw, offsets, 128<<10, zstd.SpeedDefault)
+
+	sizes := []int{128 << 10, 256 << 10, 512 << 10, 1 << 20}
+	blobs := make(map[int][]byte, len(sizes))
+	paths := make(map[int]string, len(sizes))
+	for _, sz := range sizes {
+		p, b := writeRecordColumnSweepSegment(t, dir, fmt.Sprintf("cold-%dk.seg", sz>>10), raw, offsets, sz, zstd.SpeedBetterCompression)
+		paths[sz] = p
+		blobs[sz] = b
+		// Verify reader decodes every tier identically.
+		got, err := decompressBlockBlob(b)
+		if err != nil || !bytes.Equal(got, raw) {
+			t.Fatalf("page=%dKiB round-trip mismatch: err=%v", sz>>10, err)
+		}
+	}
+	// Verify legacy 1 MiB segments and new 256 KiB cold segments coexist in the
+	// same compressedBlockSharedCache with exact byte accounting and zero errors.
+	shared := newCompressedBlockSharedCache(32 << 20)
+	defer shared.close()
+	r1M, err := openCompressedBlockReaderWithCacheLimit(paths[1<<20], cbCacheBlocks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r1M.Close()
+	r256K, err := openCompressedBlockReaderWithCacheLimit(paths[historyRecordColumnColdPageBytes], cbCacheBlocks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r256K.Close()
+	r1M.attachSharedBlockCache(shared)
+	r256K.attachSharedBlockCache(shared)
+	for _, off := range []int{0, historyHeaderPrefixBytes, len(raw) / 3, (2 * len(raw)) / 3, len(raw) - 64} {
+		n := min(64, len(raw)-off)
+		b1, b2 := make([]byte, n), make([]byte, n)
+		if _, err := r1M.ReadAt(b1, int64(off)); err != nil || !bytes.Equal(b1, raw[off:off+n]) {
+			t.Fatalf("legacy 1MiB ReadAt(%d) mismatch: err=%v", off, err)
+		}
+		if _, err := r256K.ReadAt(b2, int64(off)); err != nil || !bytes.Equal(b2, raw[off:off+n]) {
+			t.Fatalf("new 256KiB ReadAt(%d) mismatch: err=%v", off, err)
+		}
+	}
+	if shared.total.Load() == 0 || shared.total.Load() > 32<<20 {
+		t.Fatalf("shared cache total bytes out of bounds: %d", shared.total.Load())
+	}
+	ref1M := blobs[1<<20]
+	t.Logf("raw=%d B (%.2f MiB), 128KiB-SpeedDefault=%d B (%.2fx)",
+		len(raw), float64(len(raw))/(1<<20), len(base128Default), float64(len(raw))/float64(len(base128Default)))
+	for _, sz := range sizes {
+		b := blobs[sz]
+		vs1M := 100 * (float64(len(b)) - float64(len(ref1M))) / float64(len(ref1M))
+		vs128Def := 100 * (float64(len(b)) - float64(len(base128Default))) / float64(len(base128Default))
+		slots := DefaultImmutableDecodedBlockCacheBytes / sz
+		t.Logf("  page=%4d KiB (Better): %8d B (%.2fx) | vs 1MiB: %+6.2f%% | vs 128KiB-Def: %+6.2f%% | 192MiB cache=%4d blocks",
+			sz>>10, len(b), float64(len(raw))/float64(len(b)), vs1M, vs128Def, slots)
+	}
+}
+
+func BenchmarkRecordColumnColdPageDecode(b *testing.B) {
+	raw, offsets := buildMixedRealisticV6Stream(b, 80_000)
+	dir := b.TempDir()
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"128KiB", 128 << 10},
+		{"256KiB", 256 << 10},
+		{"512KiB", 512 << 10},
+		{"1MiB", 1 << 20},
+	} {
+		path, blob := writeRecordColumnSweepSegment(b, dir, tc.name+".seg", raw, offsets, tc.size, zstd.SpeedBetterCompression)
+		r, err := openCompressedBlockReaderWithCacheLimit(path, 1)
+		if err != nil {
+			b.Fatal(err)
+		}
+		// Pick a full interior data block (block 1..len-2).
+		blkIdx := len(r.table) / 2
+		blk := r.table[blkIdx]
+		expected, err := compressedBlockExpectedLen(r.table, r.uncSize, blkIdx)
+		if err != nil {
+			b.Fatal(err)
+		}
+		start := compressedBlockHeaderSize + blk.compressedStart
+		comp := append([]byte(nil), blob[start:start+blk.compressedLen]...)
+		r.Close()
+
+		b.Run(tc.name, func(b *testing.B) {
+			dst := make([]byte, 0, int(expected))
+			scratch := make([]byte, 0, int(expected)+historyRecordColumnHeader)
+			b.SetBytes(int64(expected))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var err error
+				dst, scratch, err = decodeRecordColumnStoredPage(comp, expected, dst, scratch)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

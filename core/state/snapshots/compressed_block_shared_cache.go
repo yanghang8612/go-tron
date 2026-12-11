@@ -13,8 +13,8 @@ const (
 	// DefaultImmutableDecodedBlockCacheBytes bounds immutable decompressed
 	// compressedBlockReader pages shared across concurrent archive queries.
 	// Sized so DefaultImmutableReadCacheConfig().TotalBudgetBytes() stays below
-	// 10% of GOMEMLIMIT=8GiB while holding ~192 hot 1 MiB pages instead of
-	// thrashing a 2-slot per-reader cache under concurrency.
+	// 10% of GOMEMLIMIT=8GiB while holding ~768 hot 256 KiB cold pages (or
+	// ~192 legacy 1 MiB cold pages) instead of thrashing a per-reader cache.
 	DefaultImmutableDecodedBlockCacheBytes = 192 << 20
 
 	decodedBlockCacheShards = 16
@@ -35,7 +35,7 @@ var (
 	}
 	cbColumnScratchPool = sync.Pool{
 		New: func() any {
-			b := make([]byte, 0, 256<<10)
+			b := make([]byte, 0, historyRecordColumnColdPageBytes+historyRecordColumnHeader)
 			return &b
 		},
 	}
