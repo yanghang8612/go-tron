@@ -65,6 +65,7 @@ const (
 	immutableSegmentCacheBlocks              = 4
 	immutableSegmentUncompressedChargeBytes  = 64 << 10
 	immutableSegmentCompressedChargeBytes    = 1 << 20
+	immutableEventLogMaxOpenFDs              = 32
 )
 
 var (
@@ -104,6 +105,7 @@ type ImmutableReadCacheConfig struct {
 	AccessorMaxBytes        int
 	SegmentMaxReaders       int
 	SegmentMaxBytes         int
+	DecodedBlockCacheBytes  int
 }
 
 // DefaultImmutableReadCacheConfig returns bounded production defaults suitable
@@ -118,6 +120,7 @@ func DefaultImmutableReadCacheConfig() ImmutableReadCacheConfig {
 		AccessorMaxBytes:        DefaultImmutableAccessorCacheBytes,
 		SegmentMaxReaders:       DefaultImmutableSegmentCacheReaders,
 		SegmentMaxBytes:         DefaultImmutableSegmentCacheBytes,
+		DecodedBlockCacheBytes:  DefaultImmutableDecodedBlockCacheBytes,
 	}
 }
 
@@ -133,6 +136,7 @@ func (cfg ImmutableReadCacheConfig) TotalBudgetBytes() int {
 		norm.StorageRoutingPageBytes,
 		norm.AccessorMaxBytes,
 		norm.SegmentMaxBytes,
+		norm.DecodedBlockCacheBytes,
 	} {
 		if b > 0 {
 			total += b
@@ -177,6 +181,7 @@ func ImmutableReadCacheConfigForHeapLimit(heapLimitBytes int64) ImmutableReadCac
 		AccessorMaxBytes:        scale(def.AccessorMaxBytes, 20<<20),
 		SegmentMaxReaders:       scale(def.SegmentMaxReaders, 32),
 		SegmentMaxBytes:         scale(def.SegmentMaxBytes, 12<<20),
+		DecodedBlockCacheBytes:  scale(def.DecodedBlockCacheBytes, 8<<20),
 	}
 }
 
@@ -211,6 +216,9 @@ func normalizeImmutableReadCacheConfig(cfg ImmutableReadCacheConfig) ImmutableRe
 	if cfg.SegmentMaxBytes == 0 {
 		cfg.SegmentMaxBytes = DefaultImmutableSegmentCacheBytes
 	}
+	if cfg.DecodedBlockCacheBytes == 0 {
+		cfg.DecodedBlockCacheBytes = DefaultImmutableDecodedBlockCacheBytes
+	}
 	return cfg
 }
 
@@ -243,6 +251,9 @@ type ImmutableReadCacheStats struct {
 	SegmentMisses     uint64
 	SegmentOpenFDs    int
 	SegmentBytes      int
+	DecodedBlockHits  uint64
+	DecodedBlockMisses uint64
+	DecodedBlockBytes int
 	Evictions         uint64
 }
 
@@ -342,6 +353,12 @@ type ImmutableReadCache struct {
 	segLRU     *list.List
 	segBytes   int
 	segByPath  map[string]map[immutableAccessorKey]struct{}
+
+	evLogEntries map[immutableAccessorKey]*list.Element
+	evLogLRU     *list.List
+	evLogByPath  map[string]map[immutableAccessorKey]struct{}
+
+	decodedBlocks *compressedBlockSharedCache
 
 	statsMetaHits       atomic.Uint64
 	statsMetaMisses     atomic.Uint64
@@ -462,6 +479,10 @@ func newImmutableReadCache(dir string, cfg ImmutableReadCacheConfig) *ImmutableR
 		segEntries:    make(map[immutableAccessorKey]*list.Element),
 		segLRU:        list.New(),
 		segByPath:     make(map[string]map[immutableAccessorKey]struct{}),
+		evLogEntries:  make(map[immutableAccessorKey]*list.Element),
+		evLogLRU:      list.New(),
+		evLogByPath:   make(map[string]map[immutableAccessorKey]struct{}),
+		decodedBlocks: newCompressedBlockSharedCache(norm.DecodedBlockCacheBytes),
 	}
 	registerImmutableReadCache(dir, c)
 	immutableCacheBudgetBytes.Update(int64(norm.TotalBudgetBytes()))
@@ -475,34 +496,38 @@ func (c *ImmutableReadCache) Stats() ImmutableReadCacheStats {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	decHits, decMisses, decBytes := c.decodedBlocks.stats()
 	return ImmutableReadCacheStats{
-		MetadataHits:      c.statsMetaHits.Load(),
-		MetadataMisses:    c.statsMetaMisses.Load(),
-		MetadataEntries:   len(c.metaEntries),
-		MetadataBytes:     c.metaBytes,
-		SystemHits:        c.statsSysHits.Load(),
-		SystemMisses:      c.statsSysMisses.Load(),
-		SystemEntries:     len(c.sysEntries),
-		SystemBytes:       c.sysBytes,
-		AccountHits:       c.statsAccHits.Load(),
-		AccountMisses:     c.statsAccMisses.Load(),
-		AccountOpenFDs:    len(c.accEntries),
-		AccountPageHits:   c.statsAccPageHits.Load(),
-		AccountPageMisses: c.statsAccPageMisses.Load(),
-		StorageHits:       c.statsStorHits.Load(),
-		StorageMisses:     c.statsStorMisses.Load(),
-		StorageOpenFDs:    len(c.storEntries),
-		StoragePageHits:   c.statsStorPageHits.Load(),
-		StoragePageMisses: c.statsStorPageMisses.Load(),
-		AccessorHits:      c.statsKVHits.Load(),
-		AccessorMisses:    c.statsKVMisses.Load(),
-		AccessorOpenFDs:   len(c.kvEntries),
-		AccessorBytes:     c.kvBytes,
-		SegmentHits:       c.statsSegHits.Load(),
-		SegmentMisses:     c.statsSegMisses.Load(),
-		SegmentOpenFDs:    len(c.segEntries),
-		SegmentBytes:      c.segBytes,
-		Evictions:         c.statsEvictions.Load(),
+		MetadataHits:       c.statsMetaHits.Load(),
+		MetadataMisses:     c.statsMetaMisses.Load(),
+		MetadataEntries:    len(c.metaEntries),
+		MetadataBytes:      c.metaBytes,
+		SystemHits:         c.statsSysHits.Load(),
+		SystemMisses:       c.statsSysMisses.Load(),
+		SystemEntries:      len(c.sysEntries),
+		SystemBytes:        c.sysBytes,
+		AccountHits:        c.statsAccHits.Load(),
+		AccountMisses:      c.statsAccMisses.Load(),
+		AccountOpenFDs:     len(c.accEntries),
+		AccountPageHits:    c.statsAccPageHits.Load(),
+		AccountPageMisses:  c.statsAccPageMisses.Load(),
+		StorageHits:        c.statsStorHits.Load(),
+		StorageMisses:      c.statsStorMisses.Load(),
+		StorageOpenFDs:     len(c.storEntries),
+		StoragePageHits:    c.statsStorPageHits.Load(),
+		StoragePageMisses:  c.statsStorPageMisses.Load(),
+		AccessorHits:       c.statsKVHits.Load(),
+		AccessorMisses:     c.statsKVMisses.Load(),
+		AccessorOpenFDs:    len(c.kvEntries),
+		AccessorBytes:      c.kvBytes,
+		SegmentHits:        c.statsSegHits.Load(),
+		SegmentMisses:      c.statsSegMisses.Load(),
+		SegmentOpenFDs:     len(c.segEntries),
+		SegmentBytes:       c.segBytes,
+		DecodedBlockHits:   decHits,
+		DecodedBlockMisses: decMisses,
+		DecodedBlockBytes:  decBytes,
+		Evictions:          c.statsEvictions.Load(),
 	}
 }
 
@@ -582,8 +607,20 @@ func (c *ImmutableReadCache) Close() error {
 	c.segBytes = 0
 	clear(c.segByPath)
 
+	for k, elem := range c.evLogEntries {
+		entry := elem.Value.(*cachedEventLogSegment)
+		delete(c.evLogEntries, k)
+		if fn := c.retireEventLogLocked(entry); fn != nil {
+			closers = append(closers, fn)
+		}
+	}
+	c.evLogLRU.Init()
+	clear(c.evLogByPath)
+
 	c.updateGaugesLocked()
 	c.mu.Unlock()
+
+	c.decodedBlocks.close()
 
 	var firstErr error
 	for _, fn := range closers {
@@ -658,6 +695,16 @@ func (c *ImmutableReadCache) EvictPath(relPath string) {
 		}
 		delete(c.segByPath, relPath)
 	}
+	if keys := c.evLogByPath[relPath]; len(keys) > 0 {
+		for k := range keys {
+			if elem, ok := c.evLogEntries[k]; ok {
+				if fn := c.removeEvLogElemLocked(elem); fn != nil {
+					closers = append(closers, fn)
+				}
+			}
+		}
+		delete(c.evLogByPath, relPath)
+	}
 	c.updateGaugesLocked()
 	c.mu.Unlock()
 	for _, fn := range closers {
@@ -676,8 +723,9 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 		activeSys  map[immutableSystemRoutingKey]struct{}
 		activeAcc  map[immutableAccountRoutingKey]struct{}
 		activeStor map[immutableAccountRoutingKey]struct{}
-		activeKV   map[immutableAccessorKey]struct{}
-		activeSeg  map[immutableAccessorKey]struct{}
+		activeKV    map[immutableAccessorKey]struct{}
+		activeSeg   map[immutableAccessorKey]struct{}
+		activeEvLog map[immutableAccessorKey]struct{}
 	)
 	if manifest != nil {
 		c.mu.Lock()
@@ -687,8 +735,9 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 		hasStor := len(c.storEntries) > 0
 		hasKV := len(c.kvEntries) > 0
 		hasSeg := len(c.segEntries) > 0
+		hasEvLog := len(c.evLogEntries) > 0
 		c.mu.Unlock()
-		if !hasMeta && !hasSys && !hasAcc && !hasStor && !hasKV && !hasSeg {
+		if !hasMeta && !hasSys && !hasAcc && !hasStor && !hasKV && !hasSeg && !hasEvLog {
 			return
 		}
 		if hasMeta {
@@ -708,6 +757,9 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 		}
 		if hasSeg {
 			activeSeg = make(map[immutableAccessorKey]struct{})
+		}
+		if hasEvLog {
+			activeEvLog = make(map[immutableAccessorKey]struct{})
 		}
 		for _, ref := range manifest.Segments {
 			switch ref.Kind {
@@ -734,6 +786,10 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 			case SegmentHistory:
 				if hasSeg && ref.normalizedDataset() == SegmentDatasetStateDomainChange {
 					activeSeg[makeImmutableAccessorKey(ref)] = struct{}{}
+				}
+			case SegmentEventLog:
+				if hasEvLog {
+					activeEvLog[makeImmutableAccessorKey(ref)] = struct{}{}
 				}
 			}
 		}
@@ -775,6 +831,13 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 	for k, elem := range c.segEntries {
 		if _, ok := activeSeg[k]; !ok {
 			if fn := c.removeSegElemLocked(elem); fn != nil {
+				closers = append(closers, fn)
+			}
+		}
+	}
+	for k, elem := range c.evLogEntries {
+		if _, ok := activeEvLog[k]; !ok {
+			if fn := c.removeEvLogElemLocked(elem); fn != nil {
 				closers = append(closers, fn)
 			}
 		}
@@ -1762,11 +1825,12 @@ func (c *ImmutableReadCache) removeStorElemLocked(elem *list.Element) func() err
 // --- Hot .kv binary accessor reader cache (FD-bounded, ref-counted) ---
 
 type cachedAccessorReader struct {
-	key         immutableAccessorKey
-	reader      historySegmentReader
-	header      stateDomainChangeBinaryHeader
-	logicalSize uint64
-	charge      int
+	key          immutableAccessorKey
+	reader       historySegmentReader
+	header       stateDomainChangeBinaryHeader
+	logicalSize  uint64
+	charge       int
+	v6DictDigest atomic.Pointer[[sha256.Size]byte]
 
 	// Guarded by parent.mu:
 	refs    int
@@ -1899,7 +1963,19 @@ func (c *ImmutableReadCache) acquireHistorySegmentReader(ctx context.Context, di
 		return opened, logicalSize, header, nil
 	}
 	underlying := hist.historySegmentReader
+	if c.decodedBlocks != nil {
+		if cb, ok := underlying.(*compressedBlockReader); ok {
+			cb.attachSharedBlockCache(c.decodedBlocks)
+		}
+	}
 	charge := segmentReaderCharge(underlying)
+	if c.decodedBlocks != nil {
+		if _, ok := underlying.(*compressedBlockReader); ok {
+			// Decoded blocks are accounted in c.decodedBlocks; charge only
+			// descriptor + block-table metadata so all 256 FDs stay warm.
+			charge = 128 << 10
+		}
+	}
 	if charge > c.cfg.SegmentMaxBytes {
 		return opened, logicalSize, header, nil
 	}
@@ -2000,6 +2076,11 @@ func (c *ImmutableReadCache) acquireAccessorReader(ctx context.Context, dir stri
 	if err != nil {
 		return nil, stateDomainChangeBinaryHeader{}, 0, err
 	}
+	if c.decodedBlocks != nil {
+		if cb, ok := reader.(*compressedBlockReader); ok {
+			cb.attachSharedBlockCache(c.decodedBlocks)
+		}
+	}
 	charge := accessorReaderCharge(reader)
 	if charge > c.cfg.AccessorMaxBytes {
 		return reader, header, logicalSize, nil
@@ -2098,4 +2179,145 @@ func (c *ImmutableReadCache) removeKVElemLocked(elem *list.Element) func() error
 		}
 	}
 	return c.retireAccessorLocked(entry)
+}
+
+type cachedEventLogSegment struct {
+	key     immutableAccessorKey
+	seg     *EventLogSegment
+	refs    int
+	retired bool
+	closed  bool
+}
+
+// acquireEventLogSegment returns a ref-counted open *EventLogSegment backed by
+// the immutable read cache so repeated cold eth_getLogs queries reuse parsed
+// headers, lookup directories, and V4/V5/V6 topic/frame caches without
+// reopening the file descriptor on every call.
+func (c *ImmutableReadCache) acquireEventLogSegment(dir string, ref SegmentRef) (*EventLogSegment, func() error, error) {
+	if c == nil {
+		seg, err := OpenEventLogSegment(dir, ref)
+		if err != nil {
+			return nil, nil, err
+		}
+		return seg, seg.Close, nil
+	}
+	key := makeImmutableAccessorKey(ref)
+	c.mu.Lock()
+	if !c.closed {
+		if elem, ok := c.evLogEntries[key]; ok {
+			entry := elem.Value.(*cachedEventLogSegment)
+			if !entry.retired {
+				entry.refs++
+				c.evLogLRU.MoveToFront(elem)
+				seg := entry.seg
+				c.mu.Unlock()
+				var once sync.Once
+				return seg, func() error {
+					var relErr error
+					once.Do(func() { relErr = c.releaseEventLogSegment(entry) })
+					return relErr
+				}, nil
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	seg, err := OpenEventLogSegment(dir, ref)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var closers []func() error
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return seg, seg.Close, nil
+	}
+	if elem, ok := c.evLogEntries[key]; ok {
+		existing := elem.Value.(*cachedEventLogSegment)
+		if !existing.retired {
+			existing.refs++
+			c.evLogLRU.MoveToFront(elem)
+			existingSeg := existing.seg
+			c.mu.Unlock()
+			_ = seg.Close()
+			var once sync.Once
+			return existingSeg, func() error {
+				var relErr error
+				once.Do(func() { relErr = c.releaseEventLogSegment(existing) })
+				return relErr
+			}, nil
+		}
+	}
+	for c.evLogLRU.Len() >= immutableEventLogMaxOpenFDs && c.evLogLRU.Len() > 0 {
+		if fn := c.removeEvLogElemLocked(c.evLogLRU.Back()); fn != nil {
+			closers = append(closers, fn)
+		}
+		c.recordEvictionLocked()
+	}
+	entry := &cachedEventLogSegment{
+		key:  key,
+		seg:  seg,
+		refs: 1,
+	}
+	elem := c.evLogLRU.PushFront(entry)
+	c.evLogEntries[key] = elem
+	set := c.evLogByPath[key.path]
+	if set == nil {
+		set = make(map[immutableAccessorKey]struct{})
+		c.evLogByPath[key.path] = set
+	}
+	set[key] = struct{}{}
+	c.mu.Unlock()
+
+	for _, fn := range closers {
+		_ = fn()
+	}
+	var once sync.Once
+	return seg, func() error {
+		var relErr error
+		once.Do(func() { relErr = c.releaseEventLogSegment(entry) })
+		return relErr
+	}, nil
+}
+
+func (c *ImmutableReadCache) releaseEventLogSegment(entry *cachedEventLogSegment) error {
+	var closeFn func() error
+	c.mu.Lock()
+	entry.refs--
+	if entry.refs <= 0 && entry.retired && !entry.closed {
+		entry.closed = true
+		if entry.seg != nil {
+			closeFn = entry.seg.Close
+		}
+	}
+	c.mu.Unlock()
+	if closeFn != nil {
+		return closeFn()
+	}
+	return nil
+}
+
+func (c *ImmutableReadCache) retireEventLogLocked(entry *cachedEventLogSegment) func() error {
+	entry.retired = true
+	if entry.refs == 0 && !entry.closed {
+		entry.closed = true
+		if entry.seg != nil {
+			return entry.seg.Close
+		}
+	}
+	return nil
+}
+
+func (c *ImmutableReadCache) removeEvLogElemLocked(elem *list.Element) func() error {
+	entry := elem.Value.(*cachedEventLogSegment)
+	c.evLogLRU.Remove(elem)
+	delete(c.evLogEntries, entry.key)
+	if set := c.evLogByPath[entry.key.path]; set != nil {
+		delete(set, entry.key)
+		if len(set) == 0 {
+			delete(c.evLogByPath, entry.key.path)
+		}
+	}
+	return c.retireEventLogLocked(entry)
 }

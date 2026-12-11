@@ -36,6 +36,7 @@ type coldRangeProof struct {
 	fromTx    uint64
 	checkedTo uint64
 	hit       *rawdb.StateDomainChange
+	hydrated  bool
 	bytes     int
 }
 
@@ -110,6 +111,10 @@ func (c *HistoryColdRangeCache) ensureEpoch(resetEpoch, visibleTxStart uint64) u
 }
 
 func (c *HistoryColdRangeCache) lookup(gen uint64, k coldRangeCacheKey, fromTx, effectiveTo uint64) coldRangeLookupResult {
+	return c.lookupForHydrateMinTx(gen, k, fromTx, effectiveTo, 0)
+}
+
+func (c *HistoryColdRangeCache) lookupForHydrateMinTx(gen uint64, k coldRangeCacheKey, fromTx, effectiveTo, hydrateMinTx uint64) coldRangeLookupResult {
 	if c == nil || fromTx > effectiveTo {
 		return coldRangeLookupResult{searchFrom: fromTx, searchTo: effectiveTo}
 	}
@@ -125,9 +130,18 @@ func (c *HistoryColdRangeCache) lookup(gen uint64, k coldRangeCacheKey, fromTx, 
 	slot := &c.slots[idx]
 	slot.used = true
 	p := slot.proof
+	hitUsable := func(hit *rawdb.StateDomainChange, hydrated bool) bool {
+		if hit == nil || hydrated {
+			return true
+		}
+		return hydrateMinTx > 0 && hit.TxNum < hydrateMinTx
+	}
 	if p.fromTx <= fromTx {
 		if p.hit != nil {
 			if fromTx <= p.hit.TxNum && p.hit.TxNum <= effectiveTo {
+				if !hitUsable(p.hit, p.hydrated) {
+					return coldRangeLookupResult{searchFrom: fromTx, searchTo: effectiveTo}
+				}
 				return coldRangeLookupResult{resolved: true, hit: cloneStateDomainChangeForSegment(p.hit)}
 			}
 			if effectiveTo < p.hit.TxNum {
@@ -147,6 +161,9 @@ func (c *HistoryColdRangeCache) lookup(gen uint64, k coldRangeCacheKey, fromTx, 
 	// When the cached proof already covers [p.fromTx .. effectiveTo], scan only
 	// the unproved prefix [fromTx .. p.fromTx - 1] and reuse the proven tail.
 	if p.hit != nil && p.fromTx <= effectiveTo {
+		if !hitUsable(p.hit, p.hydrated) {
+			return coldRangeLookupResult{searchFrom: fromTx, searchTo: effectiveTo}
+		}
 		return coldRangeLookupResult{
 			searchFrom:    fromTx,
 			searchTo:      p.fromTx - 1,
@@ -223,12 +240,17 @@ func (c *HistoryColdRangeCache) record(gen uint64, k coldRangeCacheKey, origFrom
 	if hit != nil && (hit.TxNum < effectiveFrom || hit.TxNum > checkedTo) {
 		return
 	}
+	hydrated := hit == nil || hit.BlockNum != 0
 	if ok {
 		prev := c.slots[idx].proof
+		if prev.hydrated && !hydrated && prev.hit != nil && hit != nil && prev.hit.TxNum == hit.TxNum && prev.fromTx <= effectiveFrom {
+			// Do not downgrade a hydrated cached hit to an unhydrated copy.
+			return
+		}
 		c.usedBytes -= prev.bytes
 		c.slots[idx] = coldRangeSlot{
 			key:   k,
-			proof: coldRangeProof{fromTx: effectiveFrom, checkedTo: checkedTo, hit: cloneStateDomainChangeForSegment(hit), bytes: size},
+			proof: coldRangeProof{fromTx: effectiveFrom, checkedTo: checkedTo, hit: cloneStateDomainChangeForSegment(hit), hydrated: hydrated, bytes: size},
 			used:  true,
 		}
 		c.usedBytes += size
@@ -236,7 +258,7 @@ func (c *HistoryColdRangeCache) record(gen uint64, k coldRangeCacheKey, origFrom
 		return
 	}
 	c.evictForSpaceLocked(size)
-	proof := coldRangeProof{fromTx: effectiveFrom, checkedTo: checkedTo, hit: cloneStateDomainChangeForSegment(hit), bytes: size}
+	proof := coldRangeProof{fromTx: effectiveFrom, checkedTo: checkedTo, hit: cloneStateDomainChangeForSegment(hit), hydrated: hydrated, bytes: size}
 	_, maxEntries := activeColdRangeCacheLimits()
 	if len(c.slots) < maxEntries {
 		idx := len(c.slots)

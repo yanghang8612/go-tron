@@ -1205,7 +1205,30 @@ func (m *Manager) IterateAuthenticatedCoveredEventLogs(fromBlock, toBlock uint64
 	return true, nil
 }
 
+const (
+	eventLogParallelSegmentWorkers   = 4
+	eventLogParallelChunkSize        = 64
+	eventLogParallelChannelBufferLen = 4
+)
+
+func (m *Manager) openCachedEventLogSegment(ref SegmentRef) (*EventLogSegment, func() error, error) {
+	if cache := m.getImmutableReadCache(); cache != nil {
+		return cache.acquireEventLogSegment(m.dir, ref)
+	}
+	seg, err := OpenEventLogSegment(m.dir, ref)
+	if err != nil {
+		return nil, nil, err
+	}
+	return seg, seg.Close, nil
+}
+
 func (m *Manager) iterateEventLogRefs(refs []SegmentRef, fromBlock, toBlock uint64, filter EventLogFilter, useLookup bool, fn func(EventLog) (bool, error)) error {
+	type segmentSpan struct {
+		ref      SegmentRef
+		iterFrom uint64
+		iterTo   uint64
+	}
+	spans := make([]segmentSpan, 0, len(refs))
 	nextBlock := fromBlock
 	for _, ref := range refs {
 		if ref.ToTxNum < nextBlock || ref.FromTxNum > toBlock {
@@ -1216,44 +1239,152 @@ func (m *Manager) iterateEventLogRefs(refs []SegmentRef, fromBlock, toBlock uint
 		if iterTo < iterFrom {
 			continue
 		}
-		seg, err := OpenEventLogSegment(m.dir, ref)
+		spans = append(spans, segmentSpan{ref: ref, iterFrom: iterFrom, iterTo: iterTo})
+		if ref.ToTxNum >= toBlock || ref.ToTxNum == ^uint64(0) {
+			break
+		}
+		nextBlock = ref.ToTxNum + 1
+	}
+	if len(spans) == 0 {
+		return nil
+	}
+
+	// Single-segment fast path: stream directly into fn without channel overhead.
+	if len(spans) == 1 {
+		span := spans[0]
+		seg, release, err := m.openCachedEventLogSegment(span.ref)
 		if err != nil {
 			return err
 		}
-		stopped := false
 		iterate := seg.IterateLogs
 		if !useLookup {
 			iterate = seg.iterateLogsFullScan
 		}
-		err = iterate(iterFrom, iterTo, filter, func(row EventLog) (bool, error) {
-			cont, err := fn(row)
-			if err != nil {
-				return false, err
-			}
-			if !cont {
-				stopped = true
-			}
-			return cont, nil
-		})
-		closeErr := seg.Close()
+		err = iterate(span.iterFrom, span.iterTo, filter, fn)
+		relErr := release()
 		if err != nil {
 			return err
 		}
-		if closeErr != nil {
-			return closeErr
-		}
-		if stopped {
-			return nil
-		}
-		if ref.ToTxNum >= toBlock {
-			return nil
-		}
-		if ref.ToTxNum == ^uint64(0) {
-			return nil
-		}
-		nextBlock = ref.ToTxNum + 1
+		return relErr
 	}
-	return nil
+
+	// Multi-segment bounded parallel pipeline: workers scan up to 4 segments
+	// concurrently into small chunked channels while the consumer emits rows in
+	// strict ascending segment order and propagates early stops immediately.
+	workers := min(len(spans), eventLogParallelSegmentWorkers)
+	streams := make([]chan []EventLog, len(spans))
+	segErrs := make([]error, len(spans))
+	for i := range streams {
+		streams[i] = make(chan []EventLog, eventLogParallelChannelBufferLen)
+	}
+	jobs := make(chan int, len(spans))
+	for i := range spans {
+		jobs <- i
+	}
+	close(jobs)
+
+	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	signalStop := func() { stopOnce.Do(func() { close(stopCh) }) }
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				select {
+				case <-stopCh:
+					close(streams[idx])
+					continue
+				default:
+				}
+				span := spans[idx]
+				ch := streams[idx]
+				seg, release, openErr := m.openCachedEventLogSegment(span.ref)
+				if openErr != nil {
+					segErrs[idx] = openErr
+					close(ch)
+					continue
+				}
+				iterate := seg.IterateLogs
+				if !useLookup {
+					iterate = seg.iterateLogsFullScan
+				}
+				batch := make([]EventLog, 0, eventLogParallelChunkSize)
+				flushBatch := func() bool {
+					if len(batch) == 0 {
+						return true
+					}
+					select {
+					case ch <- batch:
+						batch = make([]EventLog, 0, eventLogParallelChunkSize)
+						return true
+					case <-stopCh:
+						batch = nil
+						return false
+					}
+				}
+				iterErr := iterate(span.iterFrom, span.iterTo, filter, func(row EventLog) (bool, error) {
+					select {
+					case <-stopCh:
+						return false, nil
+					default:
+					}
+					batch = append(batch, row)
+					if len(batch) >= eventLogParallelChunkSize {
+						if !flushBatch() {
+							return false, nil
+						}
+					}
+					return true, nil
+				})
+				if iterErr == nil {
+					flushBatch()
+				}
+				relErr := release()
+				if iterErr != nil {
+					segErrs[idx] = iterErr
+				} else if relErr != nil {
+					segErrs[idx] = relErr
+				}
+				close(ch)
+			}
+		}()
+	}
+
+	var retErr error
+	stopped := false
+	for i := range streams {
+		if stopped || retErr != nil {
+			break
+		}
+		for chunk := range streams[i] {
+			for _, row := range chunk {
+				cont, err := fn(row)
+				if err != nil {
+					retErr = err
+					signalStop()
+					break
+				}
+				if !cont {
+					stopped = true
+					signalStop()
+					break
+				}
+			}
+			if stopped || retErr != nil {
+				break
+			}
+		}
+		if retErr == nil && !stopped && segErrs[i] != nil {
+			retErr = segErrs[i]
+			signalStop()
+		}
+	}
+	signalStop()
+	wg.Wait()
+	return retErr
 }
 
 func (m *Manager) eventLogRefsForQuery(manifest *Manifest, fromBlock, toBlock uint64, filter EventLogFilter) ([]SegmentRef, error) {

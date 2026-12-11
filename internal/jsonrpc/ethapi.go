@@ -76,12 +76,14 @@ func parseCallValue(s string) int64 {
 // framework leaves nil when the caller omits it — mirroring the legacy
 // resolveBlockArg "default to latest" behavior.
 type EthAPI struct {
-	backend      Backend
-	miningInfo   MiningInfoBackend
-	protoVersion protocolVersionBackend
-	headHash     headHashBackend
-	filters      *FilterManager
-	logLimits    LogQueryLimits
+	backend          Backend
+	miningInfo       MiningInfoBackend
+	protoVersion     protocolVersionBackend
+	headHash         headHashBackend
+	logsContext      LogsContextBackend
+	filters          *FilterManager
+	logLimits        LogQueryLimits
+	maxResponseBytes int
 }
 
 // NewEthAPI builds an EthAPI over the given backend and filter manager (the
@@ -92,13 +94,21 @@ func NewEthAPI(backend Backend, filters *FilterManager) *EthAPI {
 
 // NewEthAPIWithLimits builds an EthAPI with explicit log query limits.
 func NewEthAPIWithLimits(backend Backend, filters *FilterManager, limits LogQueryLimits) *EthAPI {
+	return NewEthAPIWithOptions(backend, filters, limits, 0)
+}
+
+// NewEthAPIWithOptions builds an EthAPI with explicit log query limits and
+// optional early response-size cutoff (<= 0 means unlimited).
+func NewEthAPIWithOptions(backend Backend, filters *FilterManager, limits LogQueryLimits, maxResponseBytes int) *EthAPI {
 	return &EthAPI{
-		backend:      backend,
-		miningInfo:   asMiningInfoBackend(backend),
-		protoVersion: asProtocolVersionBackend(backend),
-		headHash:     asHeadHashBackend(backend),
-		filters:      filters,
-		logLimits:    limits.normalized(),
+		backend:          backend,
+		miningInfo:       asMiningInfoBackend(backend),
+		protoVersion:     asProtocolVersionBackend(backend),
+		headHash:         asHeadHashBackend(backend),
+		logsContext:      asLogsContextBackend(backend),
+		filters:          filters,
+		logLimits:        limits.normalized(),
+		maxResponseBytes: maxResponseBytes,
 	}
 }
 
@@ -644,7 +654,7 @@ func (e *EthAPI) GetBlockReceipts(blockParam string) (interface{}, error) {
 
 // GetLogs serves eth_getLogs. A nil result is normalized to an empty array,
 // matching the legacy handler.
-func (e *EthAPI) GetLogs(filterObj logFilterArgs) ([]*RPCLog, error) {
+func (e *EthAPI) GetLogs(ctx context.Context, filterObj logFilterArgs) ([]*RPCLog, error) {
 	limits := e.logLimits.normalized()
 	head := e.backend.BlockNumber()
 	filter, err := rpcLogFilterWithLimits(filterObj, head, e.backend.SolidifiedBlockNum, limits)
@@ -654,7 +664,15 @@ func (e *EthAPI) GetLogs(filterObj logFilterArgs) ([]*RPCLog, error) {
 	if err := validateLogBlockRangeWithLimit(filter, head, limits.MaxBlockRange); err != nil {
 		return nil, err
 	}
-	logs, err := e.backend.GetLogs(filter)
+	if e.maxResponseBytes > 0 {
+		filter.MaxResponseBytes = e.maxResponseBytes
+	}
+	var logs []*RPCLog
+	if e.logsContext != nil {
+		logs, err = e.logsContext.GetLogsContext(ctx, filter)
+	} else {
+		logs, err = e.backend.GetLogs(filter)
+	}
 	if err != nil {
 		return nil, err
 	}

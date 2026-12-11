@@ -5,21 +5,34 @@ import (
 	"io"
 	"os"
 	"sync"
+	"sync/atomic"
 )
+
+type cachedHistoryFramedHeaderEntry struct {
+	header stateDomainChangeBinaryAccessorV6Header
+	size   uint64
+}
 
 // Immutable history files repeatedly read small physical header, directory and
 // frame fields. Coalesce only small reads on this open descriptor; large
 // payloads still use one direct read. Validation remains in existing callers.
 // Pages never survive Close or cross a descriptor/request boundary.
 type historyAccessorPages struct {
-	mu     sync.Mutex
-	file   *os.File
-	pages  *historyDirectoryPages
-	prefix int
+	// closeMu guards r.file lifetime so concurrent large direct ReadAt calls
+	// execute pread(2) in parallel without holding r.mu while Close waits for
+	// in-flight direct reads to finish.
+	closeMu sync.RWMutex
+	closed  atomic.Bool
+
+	mu       sync.Mutex
+	file     *os.File
+	pages    *historyDirectoryPages
+	end      int64
+	prefix   int
+	ctxGuard atomic.Pointer[context.Context]
 	// Parsed metadata belongs to this immutable open descriptor only. In
 	// particular, it must never bypass authentication on a subsequent open.
-	framedHeader *stateDomainChangeBinaryAccessorV6Header
-	framedSize   uint64
+	framedHeader atomic.Pointer[cachedHistoryFramedHeaderEntry]
 }
 
 func newHistoryAccessorPages(ctx context.Context, file *os.File, size uint64) *historyAccessorPages {
@@ -27,10 +40,28 @@ func newHistoryAccessorPages(ctx context.Context, file *os.File, size uint64) *h
 }
 
 func newHistoryPhysicalPages(ctx context.Context, file *os.File, size uint64, prefix int) *historyAccessorPages {
-	return &historyAccessorPages{file: file, pages: acquireHistoryDirectoryPages(ctx, file, 0, size), prefix: prefix}
+	pages := acquireHistoryDirectoryPages(ctx, file, 0, size)
+	h := &historyAccessorPages{
+		file:   file,
+		pages:  pages,
+		end:    pages.end,
+		prefix: prefix,
+	}
+	if ctx != nil {
+		c := ctx
+		h.ctxGuard.Store(&c)
+	}
+	return h
 }
 
 func (r *historyAccessorPages) Name() string { return r.file.Name() }
+
+func (r *historyAccessorPages) requestCtx() context.Context {
+	if p := r.ctxGuard.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
 
 // detachContext removes any request-scoped cancellation context from a
 // validated descriptor before placing it in a shared cross-request cache.
@@ -39,6 +70,7 @@ func (r *historyAccessorPages) detachContext() {
 	if r == nil {
 		return
 	}
+	r.ctxGuard.Store(nil)
 	r.mu.Lock()
 	if r.pages != nil {
 		r.pages.ctx = nil
@@ -47,6 +79,25 @@ func (r *historyAccessorPages) detachContext() {
 }
 
 func (r *historyAccessorPages) ReadAt(dst []byte, off int64) (int, error) {
+	if r.closed.Load() {
+		return 0, os.ErrClosed
+	}
+	if err := contextError(r.requestCtx()); err != nil {
+		return 0, err
+	}
+	// Large direct reads (e.g. compressed block preads) bypass the small-page
+	// cache and execute concurrently under closeMu.RLock so parallel queries do
+	// not serialize behind disk I/O or starve cached header/directory reads.
+	if len(dst) == 0 || off < 0 || uint64(off) >= uint64(r.end) || len(dst) > historyDirectoryPageSize {
+		r.closeMu.RLock()
+		if r.closed.Load() {
+			r.closeMu.RUnlock()
+			return 0, os.ErrClosed
+		}
+		n, err := r.file.ReadAt(dst, off)
+		r.closeMu.RUnlock()
+		return n, err
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.pages == nil {
@@ -54,9 +105,6 @@ func (r *historyAccessorPages) ReadAt(dst []byte, off int64) (int, error) {
 	}
 	if err := contextError(r.pages.ctx); err != nil {
 		return 0, err
-	}
-	if len(dst) == 0 || off < 0 || uint64(off) >= uint64(r.pages.end) || len(dst) > historyDirectoryPageSize {
-		return r.file.ReadAt(dst, off)
 	}
 	// Match ReaderAt EOF semantics without fetching past the sized descriptor.
 	if int64(len(dst)) > r.pages.end-off {
@@ -117,13 +165,18 @@ func (r *historyAccessorPages) readWindow(dst []byte, off int64) (int, error) {
 
 func (r *historyAccessorPages) Close() error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.pages == nil {
+		r.mu.Unlock()
 		return os.ErrClosed
 	}
+	r.closed.Store(true)
 	releaseHistoryDirectoryPages(r.pages)
 	r.pages = nil
-	r.framedHeader = nil
+	r.framedHeader.Store(nil)
+	r.mu.Unlock()
+
+	r.closeMu.Lock()
+	defer r.closeMu.Unlock()
 	return r.file.Close()
 }
 
@@ -154,16 +207,14 @@ func cachedHistoryFramedHeader(r io.ReaderAt, size uint64) (stateDomainChangeBin
 			}
 			r = v.f
 		case *historyAccessorPages:
-			v.mu.Lock()
-			defer v.mu.Unlock()
-			if v.pages == nil {
+			if v.closed.Load() {
 				return stateDomainChangeBinaryAccessorV6Header{}, false, os.ErrClosed
 			}
-			if err := contextError(v.pages.ctx); err != nil {
+			if err := contextError(v.requestCtx()); err != nil {
 				return stateDomainChangeBinaryAccessorV6Header{}, false, err
 			}
-			if v.framedHeader != nil && v.framedSize == size {
-				out := *v.framedHeader
+			if entry := v.framedHeader.Load(); entry != nil && entry.size == size {
+				out := entry.header
 				if out.txRuns != nil {
 					out.txRuns = out.txRuns.cloneForReader(origR)
 				}
@@ -192,15 +243,14 @@ func rememberHistoryFramedHeader(r io.ReaderAt, size uint64, h stateDomainChange
 			}
 			r = v.f
 		case *historyAccessorPages:
-			v.mu.Lock()
-			defer v.mu.Unlock()
-			if v.pages != nil {
-				stored := h
-				if stored.txRuns != nil {
-					stored.txRuns = stored.txRuns.cloneForReader(nil)
-				}
-				v.framedHeader, v.framedSize = &stored, size
+			if v.closed.Load() {
+				return
 			}
+			stored := h
+			if stored.txRuns != nil {
+				stored.txRuns = stored.txRuns.cloneForReader(nil)
+			}
+			v.framedHeader.Store(&cachedHistoryFramedHeaderEntry{header: stored, size: size})
 			return
 		default:
 			return

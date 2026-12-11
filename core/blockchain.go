@@ -254,6 +254,13 @@ type BlockChain struct {
 	// Finish itself needs chainmu in order to drain and close the executor.
 	insertSessionGate sync.RWMutex
 	chainmu           sync.Mutex // serializes block insertion
+	// archiveSnapshotMu decouples read-only MVCC archive snapshot capture from
+	// chainmu (which is held across PostingPruneWorker chunks and block VM
+	// execution). Only destructive/non-monotonic mutations (Close, switchFork,
+	// RestartSyncFromHeight) take the write side after chainmu.
+	// Lock order is strictly chainmu -> archiveSnapshotMu; readers holding
+	// archiveSnapshotMu.RLock() must never acquire chainmu.
+	archiveSnapshotMu sync.RWMutex
 	lastInsertNano    atomic.Int64
 	closed            atomic.Bool
 
@@ -3105,6 +3112,8 @@ func (bc *BlockChain) Close() error {
 	defer bc.insertSessionGate.Unlock()
 	bc.chainmu.Lock()
 	defer bc.chainmu.Unlock()
+	bc.archiveSnapshotMu.Lock()
+	defer bc.archiveSnapshotMu.Unlock()
 	if bc.closed.Swap(true) {
 		return nil
 	}
@@ -3216,6 +3225,9 @@ func (bc *BlockChain) switchFork(newHead *types.Block) error {
 	// returned. We wait on the chainmu-holding caller's path; the flush
 	// worker holds only the buffer's internal mu, so this can't deadlock.
 	bc.flushPending.wait()
+
+	bc.archiveSnapshotMu.Lock()
+	defer bc.archiveSnapshotMu.Unlock()
 
 	bc.beginHeadStateTransition()
 	defer bc.endHeadStateTransition()

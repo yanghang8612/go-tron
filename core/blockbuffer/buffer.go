@@ -1005,6 +1005,57 @@ func (b *Buffer) NewReadSnapshotThrough(maxBlock uint64) (*ReadSnapshot, error) 
 	return b.newReadSnapshot(&maxBlock)
 }
 
+// NewReadSnapshotThroughDynamic captures a consistent base+layer MVCC snapshot
+// while resolving maxBlock inside flushMu.Lock() + mu.RLock(). Holding flushMu
+// guarantees durable flushes cannot advance past the resolved head during
+// capture, allowing callers guarded against rewinds/close to pin archive reads
+// without acquiring BlockChain.chainmu.
+func (b *Buffer) NewReadSnapshotThroughDynamic(resolveMaxBlock func() (uint64, bool)) (*ReadSnapshot, uint64, error) {
+	if b == nil || b.base == nil {
+		return nil, 0, ErrReadSnapshotUnsupported
+	}
+	factory, ok := b.base.(pointread.KeyValueSnapshotter)
+	if !ok {
+		return nil, 0, ErrReadSnapshotUnsupported
+	}
+	b.flushMu.Lock()
+	b.mu.RLock()
+	maxBlock, ok := resolveMaxBlock()
+	if !ok {
+		b.mu.RUnlock()
+		b.flushMu.Unlock()
+		return nil, 0, errors.New("blockbuffer: archive head is unavailable")
+	}
+	base, err := factory.NewKeyValueSnapshot()
+	if err != nil {
+		b.mu.RUnlock()
+		b.flushMu.Unlock()
+		if errors.Is(err, pointread.ErrKeyValueSnapshotUnsupported) {
+			return nil, 0, errors.Join(ErrReadSnapshotUnsupported, err)
+		}
+		return nil, 0, err
+	}
+	view := b.readView.Load()
+	bounded := &bufferReadView{baseReadCache: b.baseReadCache}
+	if view == nil {
+		view = &bufferReadView{baseReadCache: b.baseReadCache}
+		view.inflight = append(view.inflight, b.inflight...)
+		view.layers = append(view.layers, b.layers...)
+	}
+	for _, l := range view.layers {
+		if l != nil && l.number <= maxBlock {
+			bounded.layers = append(bounded.layers, l)
+		}
+	}
+	var cacheVersion uint64
+	if bounded.baseReadCache != nil {
+		cacheVersion = bounded.baseReadCache.version.Load()
+	}
+	b.mu.RUnlock()
+	b.flushMu.Unlock()
+	return &ReadSnapshot{view: bounded, base: base, cacheVersion: cacheVersion}, maxBlock, nil
+}
+
 func (b *Buffer) newReadSnapshot(maxBlock *uint64) (*ReadSnapshot, error) {
 	return b.captureReadSnapshot(maxBlock, false, false)
 }

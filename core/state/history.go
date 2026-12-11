@@ -231,10 +231,12 @@ type PersistentHistoryReader struct {
 	txRanges    map[uint64]stateTxRangeCacheEntry
 	ctx         context.Context
 
-	hotHistoryFromBlock uint64
-	hotHistoryToBlock   uint64
-	hotHistoryBounded   bool
-	firstMemo           map[historyFirstKey]*rawdb.StateDomainChange
+	hotHistoryFromBlock       uint64
+	hotHistoryToBlock         uint64
+	hotHistoryBounded         bool
+	hotHistoryMinTxNum        uint64
+	hotHistoryMinTxNumChecked bool
+	firstMemo                 map[historyFirstKey]*rawdb.StateDomainChange
 	firstMemoBytes      int
 	firstMemoPinned     bool
 
@@ -434,7 +436,31 @@ func (r *PersistentHistoryReader) SetHotHistoryBlockRange(targetBlock, headBlock
 	r.hotHistoryFromBlock = targetBlock
 	r.hotHistoryToBlock = headBlock
 	r.hotHistoryBounded = true
+	r.hotHistoryMinTxNum = 0
+	r.hotHistoryMinTxNumChecked = false
 	return nil
+}
+
+// hotHistoryMinTx returns the earliest TxNum that can appear in hot history
+// for this reader's bounded hot block range [hotHistoryFromBlock, headBlock].
+// Cold segments strictly below this TxNum cannot overlap hot history, so
+// FirstStateDomainChanges can skip per-record StateTxRange BlockNum hydration
+// and point lookups can skip scanning hot history once a cold hit is found.
+func (r *PersistentHistoryReader) hotHistoryMinTx() uint64 {
+	if r == nil || !r.hotHistoryBounded || r.hotHistoryFromBlock == 0 {
+		return 0
+	}
+	if !r.hotHistoryMinTxNumChecked {
+		r.hotHistoryMinTxNumChecked = true
+		if row, ok, err := r.stateTxRangeForBlock(r.hotHistoryFromBlock); err == nil && ok && row.BeginTxNum > 0 && row.EndTxNum >= row.BeginTxNum {
+			r.hotHistoryMinTxNum = row.BeginTxNum
+		}
+	}
+	return r.hotHistoryMinTxNum
+}
+
+func (r *PersistentHistoryReader) coldHistoryContext() context.Context {
+	return snapshots.WithColdHydrateMinTxNum(r.ctx, r.hotHistoryMinTx())
 }
 
 func (r *PersistentHistoryReader) verifyPinnedColdBindings(first, last uint64) error {
@@ -1153,7 +1179,7 @@ func (r *PersistentHistoryReader) readStateKVBatchAsOfUncached(owner tcommon.Add
 	if r.coldHistory != nil && targetTxNum != ^uint64(0) {
 		fromTxNum := targetTxNum + 1
 		if batched, ok := r.coldHistory.(StateDomainChangeColdKeyBatchHistory); ok {
-			coldFirst, err := batched.FirstStateDomainChangesByKeysContext(r.ctx, fromTxNum, headTxNum, rawdb.StateFlatDomainKVLatest, owner, generation, domain, keys)
+			coldFirst, err := batched.FirstStateDomainChangesByKeysContext(r.coldHistoryContext(), fromTxNum, headTxNum, rawdb.StateFlatDomainKVLatest, owner, generation, domain, keys)
 			if err != nil {
 				return nil, err
 			}
@@ -1797,7 +1823,7 @@ func (r *PersistentHistoryReader) firstStateDomainChangeByKeyUncached(targetTxNu
 	if r.coldHistory != nil && targetTxNum != ^uint64(0) {
 		fromTxNum := targetTxNum + 1
 		if batch, ok := r.coldHistory.(StateDomainChangeColdKeyBatchHistory); ok {
-			changes, err := batch.FirstStateDomainChangesByKeysContext(r.ctx, fromTxNum, headTxNum, flatDomain, owner, generation, domain, [][]byte{key})
+			changes, err := batch.FirstStateDomainChangesByKeysContext(r.coldHistoryContext(), fromTxNum, headTxNum, flatDomain, owner, generation, domain, [][]byte{key})
 			if err != nil {
 				return nil, err
 			}
@@ -1821,11 +1847,16 @@ func (r *PersistentHistoryReader) firstStateDomainChangeByKeyUncached(targetTxNu
 			return nil, err
 		}
 	}
+	if first != nil {
+		if hotMinTx := r.hotHistoryMinTx(); hotMinTx > 0 && first.TxNum < hotMinTx {
+			return first, nil
+		}
+	}
 	hotHeadTxNum := headTxNum
 	hotHeadBlock := r.hotHistoryToBlock
 	if first != nil {
 		hotHeadTxNum = first.TxNum
-		if first.BlockNum < hotHeadBlock {
+		if first.BlockNum > 0 && first.BlockNum < hotHeadBlock {
 			hotHeadBlock = first.BlockNum
 		}
 	}

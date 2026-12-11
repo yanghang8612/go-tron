@@ -4941,11 +4941,15 @@ func stateDomainChangeBinaryIndexBlockLowerBound(segment io.ReaderAt, segmentSiz
 // reader. v1/v2 records carry their legacy context. v5 records recover Seq from
 // the immutable record ordinal and block identity from the StateTxRange table.
 func readStateDomainChangeBinaryRecordAtBoundedIndex(r io.ReaderAt, offset, fileSize, recordIndex uint64) (*rawdb.StateDomainChange, uint64, error) {
+	return readStateDomainChangeBinaryRecordAtBoundedIndexWithHydrate(r, offset, fileSize, recordIndex, true)
+}
+
+func readStateDomainChangeBinaryRecordAtBoundedIndexWithHydrate(r io.ReaderAt, offset, fileSize, recordIndex uint64, hydrateBlock bool) (*rawdb.StateDomainChange, uint64, error) {
 	header, err := stateDomainChangeBinaryHeaderForReader(r)
 	if err != nil {
 		return nil, 0, err
 	}
-	return readStateDomainChangeBinaryRecordFrame(r, offset, fileSize, header.version, recordIndex, true)
+	return readStateDomainChangeBinaryRecordFrame(r, offset, fileSize, header.version, recordIndex, hydrateBlock)
 }
 
 func stateDomainChangeBinaryHeaderForReader(r io.ReaderAt) (stateDomainChangeBinaryHeader, error) {

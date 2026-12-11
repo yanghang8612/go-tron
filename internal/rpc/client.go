@@ -86,6 +86,9 @@ type Client struct {
 	// config fields
 	batchItemLimit       int
 	batchResponseMaxSize int
+	batchConcurrency     int
+	batchParallelSafe    func(method string) bool
+	batchContextWrapper  func(context.Context) (context.Context, func())
 
 	// writeConn is used for writing to the connection on the caller's goroutine. It should
 	// only be accessed outside of dispatch, with the write lock held. The write lock is
@@ -118,6 +121,9 @@ func (c *Client) newClientConn(conn ServerCodec) *clientConn {
 	ctx = context.WithValue(ctx, clientContextKey{}, c)
 	ctx = context.WithValue(ctx, peerInfoContextKey{}, conn.peerInfo())
 	handler := newHandler(ctx, conn, c.idgen, c.services, c.batchItemLimit, c.batchResponseMaxSize)
+	handler.batchConcurrency = c.batchConcurrency
+	handler.batchParallelSafe = c.batchParallelSafe
+	handler.batchContextWrapper = c.batchContextWrapper
 	return &clientConn{conn, handler}
 }
 
@@ -245,6 +251,9 @@ func initClient(conn ServerCodec, services *serviceRegistry, cfg *clientConfig) 
 		idgen:                cfg.idgen,
 		batchItemLimit:       cfg.batchItemLimit,
 		batchResponseMaxSize: cfg.batchResponseLimit,
+		batchConcurrency:     cfg.batchConcurrency,
+		batchParallelSafe:    cfg.batchParallelSafe,
+		batchContextWrapper:  cfg.batchContextWrapper,
 		writeConn:            conn,
 		close:                make(chan struct{}),
 		closing:              make(chan struct{}),

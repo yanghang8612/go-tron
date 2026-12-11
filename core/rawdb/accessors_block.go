@@ -167,6 +167,25 @@ func ReadBlockStrict(db *ChainDB, number uint64) (*types.Block, bool, error) {
 	return block, true, nil
 }
 
+// ReadBlockHeaderStrict returns a header-only *types.Block for the given block
+// number without decoding transaction protobuf payloads. Callers that only need
+// block number, timestamp, hash, parent hash, or witness fields avoid decoding
+// hundreds of transactions on every historical eth_call or debug_traceCall.
+func ReadBlockHeaderStrict(db *ChainDB, number uint64) (*types.Block, bool, error) {
+	data, ok, err := ReadBlockRawStrict(db, number)
+	if err != nil || !ok {
+		return nil, ok, err
+	}
+	block, err := types.UnmarshalBlockHeader(data)
+	if err != nil {
+		return nil, true, fmt.Errorf("rawdb: block %d header decode: %w", number, err)
+	}
+	if block.Number() != number {
+		return block, true, fmt.Errorf("rawdb: block row %d contains block number %d", number, block.Number())
+	}
+	return block, true, nil
+}
+
 // ReadBlockNumber returns the block number persisted for the given block hash,
 // or nil if unknown. The hot `bh-<hash>` row is preferred; on a miss, a ChainDB
 // with an attached cold chain-index sidecar can resolve historical hashes

@@ -858,7 +858,10 @@ func stateReadAheadTargets(block *types.Block) ([]stateReadAheadTarget, []stateR
 	if block == nil {
 		return nil, nil, nil, nil, nil
 	}
-	transactions := block.Transactions()
+	return stateReadAheadTargetsForTxs(block.WitnessAddress(), block.Transactions())
+}
+
+func stateReadAheadTargetsForTxs(witness tcommon.Address, transactions []*types.Transaction) ([]stateReadAheadTarget, []stateReadAheadTransferAsset, []stateReadAheadDelegation, []stateReadAheadRewardOwner, []stateReadAheadStorageTrigger) {
 	index := make(map[tcommon.Address]int)
 	targets := make([]stateReadAheadTarget, 0, len(transactions)*2+1)
 	assetTransfers := make([]stateReadAheadTransferAsset, 0)
@@ -899,7 +902,6 @@ func stateReadAheadTargets(block *types.Block) ([]stateReadAheadTarget, []stateR
 		add(tcommon.SystemAccountAddress[:], false)
 	}
 
-	witness := block.WitnessAddress()
 	if i := add(witness[:], false); i >= 0 {
 		targets[i].permissions = append(targets[i].permissions, 1)
 	}

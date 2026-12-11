@@ -67,6 +67,9 @@ type handler struct {
 	batchRequestLimit    int
 	batchResponseMaxSize int
 	batchItemRateLimiter func(context.Context) error
+	batchConcurrency     int
+	batchParallelSafe    func(method string) bool
+	batchContextWrapper  func(context.Context) (context.Context, func())
 
 	subLock    sync.Mutex
 	serverSubs map[ID]*Subscription
@@ -210,6 +213,14 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage) {
 		cp.ctx, cancel = context.WithCancel(cp.ctx)
 		defer cancel()
 
+		if h.batchContextWrapper != nil && len(calls) > 1 {
+			var finishBatch func()
+			cp.ctx, finishBatch = h.batchContextWrapper(cp.ctx)
+			if finishBatch != nil {
+				defer finishBatch()
+			}
+		}
+
 		// Cancel the request context after timeout and send an error response. Since the
 		// currently-running method might not return immediately on timeout, we must wait
 		// for the timeout concurrently with processing the request.
@@ -221,34 +232,38 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage) {
 			})
 		}
 
-		responseBytes := 0
-		itemIdx := 0
-		for {
-			// No need to handle rest of calls if timed out.
-			if cp.ctx.Err() != nil {
-				break
-			}
-			msg := callBuffer.nextCall()
-			if msg == nil {
-				break
-			}
-			// Item 0 was admitted at HTTP transport level; charge QPS permits
-			// for every subsequent call so batches cannot amplify rate limits.
-			if itemIdx > 0 && h.batchItemRateLimiter != nil {
-				if rlErr := h.batchItemRateLimiter(cp.ctx); rlErr != nil {
-					callBuffer.respondWithError(cp.ctx, h.conn, rlErr)
+		if h.canRunBatchParallel(calls) {
+			h.executeBatchParallel(cp, calls, callBuffer)
+		} else {
+			responseBytes := 0
+			itemIdx := 0
+			for {
+				// No need to handle rest of calls if timed out.
+				if cp.ctx.Err() != nil {
 					break
 				}
-			}
-			itemIdx++
-			resp := h.handleCallMsg(cp, msg)
-			callBuffer.pushResponse(resp)
-			if resp != nil && h.batchResponseMaxSize != 0 {
-				responseBytes += len(resp.Result)
-				if responseBytes > h.batchResponseMaxSize {
-					err := &internalServerError{errcodeResponseTooLarge, errMsgResponseTooLarge}
-					callBuffer.respondWithError(cp.ctx, h.conn, err)
+				msg := callBuffer.nextCall()
+				if msg == nil {
 					break
+				}
+				// Item 0 was admitted at HTTP transport level; charge QPS permits
+				// for every subsequent call so batches cannot amplify rate limits.
+				if itemIdx > 0 && h.batchItemRateLimiter != nil {
+					if rlErr := h.batchItemRateLimiter(cp.ctx); rlErr != nil {
+						callBuffer.respondWithError(cp.ctx, h.conn, rlErr)
+						break
+					}
+				}
+				itemIdx++
+				resp := h.handleCallMsg(cp, msg)
+				callBuffer.pushResponse(resp)
+				if resp != nil && h.batchResponseMaxSize != 0 {
+					responseBytes += len(resp.Result)
+					if responseBytes > h.batchResponseMaxSize {
+						err := &internalServerError{errcodeResponseTooLarge, errMsgResponseTooLarge}
+						callBuffer.respondWithError(cp.ctx, h.conn, err)
+						break
+					}
 				}
 			}
 		}
@@ -262,6 +277,107 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage) {
 			n.activate()
 		}
 	})
+}
+
+func (h *handler) canRunBatchParallel(calls []*jsonrpcMessage) bool {
+	if h.batchConcurrency <= 1 || len(calls) <= 1 {
+		return false
+	}
+	for _, msg := range calls {
+		if !msg.isCall() || msg.isSubscribe() || msg.isUnsubscribe() {
+			return false
+		}
+		if h.batchParallelSafe != nil && !h.batchParallelSafe(msg.Method) {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *handler) executeBatchParallel(cp *callProc, calls []*jsonrpcMessage, callBuffer *batchCallBuffer) {
+	admitted := len(calls)
+	var rateLimitErr error
+	if h.batchItemRateLimiter != nil {
+		for i := 1; i < len(calls); i++ {
+			if cp.ctx.Err() != nil {
+				admitted = i
+				break
+			}
+			if rlErr := h.batchItemRateLimiter(cp.ctx); rlErr != nil {
+				admitted = i
+				rateLimitErr = rlErr
+				break
+			}
+		}
+	}
+	if admitted == 0 {
+		if rateLimitErr != nil && cp.ctx.Err() == nil {
+			callBuffer.respondWithError(cp.ctx, h.conn, rateLimitErr)
+		}
+		return
+	}
+
+	subCtx, subCancel := context.WithCancel(cp.ctx)
+	defer subCancel()
+
+	workers := h.batchConcurrency
+	if workers > admitted {
+		workers = admitted
+	}
+	jobs := make(chan int, admitted)
+	for i := 0; i < admitted; i++ {
+		jobs <- i
+	}
+	close(jobs)
+
+	results := make([]*jsonrpcMessage, admitted)
+	done := make([]bool, admitted)
+	var (
+		mu           sync.Mutex
+		prefixNext   int
+		prefixBytes  int
+		sizeExceeded bool
+	)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if subCtx.Err() != nil {
+					return
+				}
+				workerCP := &callProc{ctx: subCtx, isBatch: true}
+				resp := h.handleCallMsg(workerCP, calls[idx])
+
+				mu.Lock()
+				results[idx] = resp
+				done[idx] = true
+				for prefixNext < admitted && done[prefixNext] && !sizeExceeded && cp.ctx.Err() == nil {
+					r := results[prefixNext]
+					callBuffer.pushResponse(r)
+					prefixNext++
+					if r != nil && h.batchResponseMaxSize != 0 {
+						prefixBytes += len(r.Result)
+						if prefixBytes > h.batchResponseMaxSize {
+							sizeExceeded = true
+							subCancel()
+							err := &internalServerError{errcodeResponseTooLarge, errMsgResponseTooLarge}
+							callBuffer.respondWithError(cp.ctx, h.conn, err)
+							break
+						}
+					}
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if rateLimitErr != nil && !sizeExceeded && cp.ctx.Err() == nil {
+		callBuffer.respondWithError(cp.ctx, h.conn, rateLimitErr)
+	}
 }
 
 func (h *handler) respondWithBatchTooLarge(cp *callProc, batch []*jsonrpcMessage) {

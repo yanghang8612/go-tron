@@ -3786,6 +3786,12 @@ func (b *recordingLogBackend) GetLogs(filter jsonrpc.LogFilter) ([]*jsonrpc.RPCL
 	return b.TronBackend.GetLogs(filter)
 }
 
+func (b *recordingLogBackend) GetLogsContext(ctx context.Context, filter jsonrpc.LogFilter) ([]*jsonrpc.RPCLog, error) {
+	cp := filter
+	b.lastFilter = &cp
+	return b.TronBackend.GetLogsContext(ctx, filter)
+}
+
 func testSectionBloomSetBit(bitset []byte, bit uint64) []byte {
 	byteIndex := bit / 8
 	if byteIndex >= uint64(len(bitset)) {

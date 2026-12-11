@@ -248,6 +248,8 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 
 	bc.chainmu.Lock()
 	defer bc.chainmu.Unlock()
+	bc.archiveSnapshotMu.Lock()
+	defer bc.archiveSnapshotMu.Unlock()
 	if bc.commitPending != nil {
 		bc.WaitForCommitSettled()
 	}

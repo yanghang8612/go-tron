@@ -506,6 +506,37 @@ type compressedBlockReader struct {
 	cacheLimit int
 	compressed []byte
 	cache      []cbCacheEntry // small MRU-ordered decompressed-block cache (front = newest)
+
+	// Optional shared cross-reader decoded-block cache attached by
+	// ImmutableReadCache. When non-nil, reads execute concurrently without
+	// holding mu across disk I/O or Zstd decompression, using per-block
+	// singleflight deduplication.
+	sharedID     uint64
+	sharedBlocks *compressedBlockSharedCache
+	inflight     map[int]*cbInflight
+}
+
+type cbInflight struct {
+	done chan struct{}
+	blk  []byte
+	err  error
+}
+
+func (r *compressedBlockReader) attachSharedBlockCache(cache *compressedBlockSharedCache) {
+	if r == nil || cache == nil || r.cdc != nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sharedBlocks != nil {
+		return
+	}
+	r.sharedID = nextCompressedBlockReaderID.Add(1)
+	r.sharedBlocks = cache
+	// Release any small local cache entries now superseded by the shared LRU.
+	r.cache = nil
+	r.compressed = nil
+	r.columnScratch = nil
 }
 
 // The owner may coalesce physical reads while preserving the same descriptor
@@ -658,7 +689,12 @@ func openCompressedBlockFileWithCacheLimitContext(ctx context.Context, f compres
 	return r, nil
 }
 
-func (r *compressedBlockReader) Close() error { return r.f.Close() }
+func (r *compressedBlockReader) Close() error {
+	if r != nil && r.sharedBlocks != nil && r.sharedID != 0 {
+		r.sharedBlocks.purgeReader(r.sharedID)
+	}
+	return r.f.Close()
+}
 
 func compressedBlockMaxAlloc() uint64 {
 	return uint64(int(^uint(0) >> 1))
@@ -873,6 +909,131 @@ func (r *compressedBlockReader) decodeBlock(i int, comp []byte, expectedLen uint
 	return dst, nil
 }
 
+// getBlockShared returns an immutable decompressed copy of block i via the
+// shared LRU cache, deduplicating concurrent misses per block index via
+// singleflight while executing both physical pread and Zstd/column decoding
+// outside r.mu.
+func (r *compressedBlockReader) getBlockShared(i int) ([]byte, error) {
+	if blk, ok := r.sharedBlocks.get(r.sharedID, i); ok {
+		return blk, nil
+	}
+	r.mu.Lock()
+	if blk, ok := r.sharedBlocks.get(r.sharedID, i); ok {
+		r.mu.Unlock()
+		return blk, nil
+	}
+	if call := r.inflight[i]; call != nil {
+		r.mu.Unlock()
+		<-call.done
+		return call.blk, call.err
+	}
+	if r.inflight == nil {
+		r.inflight = make(map[int]*cbInflight)
+	}
+	call := &cbInflight{done: make(chan struct{})}
+	r.inflight[i] = call
+	r.mu.Unlock()
+
+	blk, err := r.readAndDecodeBlockConcurrent(i)
+	if err == nil {
+		r.sharedBlocks.put(r.sharedID, i, blk)
+	}
+
+	r.mu.Lock()
+	call.blk = blk
+	call.err = err
+	delete(r.inflight, i)
+	r.mu.Unlock()
+	close(call.done)
+	return blk, err
+}
+
+func (r *compressedBlockReader) readAndDecodeBlockConcurrent(i int) ([]byte, error) {
+	b := r.table[i]
+	expectedLen, err := compressedBlockExpectedLen(r.table, r.uncSize, i)
+	if err != nil {
+		return nil, err
+	}
+	compStart, overflow := checkedAdd(r.dataOff, b.compressedStart)
+	if overflow {
+		return nil, fmt.Errorf("snapshots: compressed-block entry %d physical offset overflows", i)
+	}
+	compEnd, overflow := checkedAdd(compStart, b.compressedLen)
+	if overflow || compEnd > r.fileSize {
+		return nil, fmt.Errorf("snapshots: compressed-block entry %d range [%d,%d] outside file size %d", i, compStart, compEnd, r.fileSize)
+	}
+	if compEnd > uint64(1<<63-1) {
+		return nil, fmt.Errorf("snapshots: compressed-block entry %d end %d exceeds int64", i, compEnd)
+	}
+	if b.compressedLen > compressedBlockMaxAlloc() {
+		return nil, fmt.Errorf("snapshots: compressed-block entry %d compressed length %d exceeds allocation limit", i, b.compressedLen)
+	}
+	compressedLen := int(b.compressedLen)
+	compPtr := cbCompressedBufPool.Get().(*[]byte)
+	compBuf := *compPtr
+	if cap(compBuf) < compressedLen {
+		compBuf = make([]byte, compressedLen)
+	} else {
+		compBuf = compBuf[:compressedLen]
+	}
+	defer func() {
+		if cap(compBuf) <= 4<<20 {
+			*compPtr = compBuf[:0]
+			cbCompressedBufPool.Put(compPtr)
+		}
+	}()
+	if _, err := r.f.ReadAt(compBuf, int64(compStart)); err != nil {
+		return nil, err
+	}
+	decoded := make([]byte, 0, int(expectedLen))
+	var dst []byte
+	if r.recordColumns {
+		scratchPtr := cbColumnScratchPool.Get().(*[]byte)
+		scratch := *scratchPtr
+		var retained []byte
+		dst, retained, err = decodeRecordColumnStoredPage(compBuf, expectedLen, decoded, scratch)
+		if cap(retained) <= 4<<20 {
+			*scratchPtr = retained[:0]
+			cbColumnScratchPool.Put(scratchPtr)
+		}
+	} else if r.accountDelta {
+		dst, err = decodeAccountDeltaStoredPage(compBuf, expectedLen, decoded)
+	} else {
+		dst, err = r.dec.DecodeAll(compBuf, decoded)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if uint64(len(dst)) != expectedLen {
+		return nil, fmt.Errorf("snapshots: compressed-block entry %d decoded to %d bytes, want %d", i, len(dst), expectedLen)
+	}
+	return dst, nil
+}
+
+func (r *compressedBlockReader) readAtShared(p []byte, uoff uint64) (int, error) {
+	n := 0
+	for n < len(p) {
+		cur := uoff + uint64(n)
+		if cur >= r.uncSize {
+			return n, io.EOF
+		}
+		i := r.findBlock(cur)
+		if i < 0 {
+			return n, fmt.Errorf("snapshots: no compressed block for offset %d", cur)
+		}
+		blk, err := r.getBlockShared(i)
+		if err != nil {
+			return n, err
+		}
+		intra := cur - r.table[i].uncompressedStart
+		if intra >= uint64(len(blk)) {
+			return n, io.ErrUnexpectedEOF
+		}
+		n += copy(p[n:], blk[intra:])
+	}
+	return n, nil
+}
+
 // RecordTailAt returns a private copy of the decompressed block from the record
 // at offset to the end of its block. The caller decodes one self-delimiting
 // record from the head of the returned slice. Used for keyed point lookups.
@@ -886,6 +1047,21 @@ func (r *compressedBlockReader) RecordTailAt(offset uint64) ([]byte, error) {
 	}
 	if offset >= r.uncSize {
 		return nil, fmt.Errorf("snapshots: compressed-block offset %d >= size %d", offset, r.uncSize)
+	}
+	if r.sharedBlocks != nil {
+		i := r.findBlock(offset)
+		if i < 0 {
+			return nil, fmt.Errorf("snapshots: no compressed block for offset %d", offset)
+		}
+		blk, err := r.getBlockShared(i)
+		if err != nil {
+			return nil, err
+		}
+		intra := offset - r.table[i].uncompressedStart
+		if intra > uint64(len(blk)) {
+			return nil, fmt.Errorf("snapshots: compressed-block intra offset %d > block len %d", intra, len(blk))
+		}
+		return append([]byte(nil), blk[intra:]...), nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -923,6 +1099,9 @@ func (r *compressedBlockReader) ReadAt(p []byte, off int64) (int, error) {
 	uoff := uint64(off)
 	if uoff >= r.uncSize {
 		return 0, io.EOF
+	}
+	if r.sharedBlocks != nil {
+		return r.readAtShared(p, uoff)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -972,6 +1151,45 @@ func (r *compressedBlockReader) ReadRecordFrameAt(offset uint64, scratch []byte)
 	}
 	if offset > r.uncSize || r.uncSize-offset < 4 {
 		return scratch, 0, false, io.ErrUnexpectedEOF
+	}
+	if r.sharedBlocks != nil {
+		i := r.findBlock(offset)
+		if i < 0 {
+			return scratch, 0, false, fmt.Errorf("snapshots: no compressed block for record offset %d", offset)
+		}
+		blk, err := r.getBlockShared(i)
+		if err != nil {
+			return scratch, 0, false, err
+		}
+		intra := offset - r.table[i].uncompressedStart
+		var prefix [4]byte
+		if intra <= uint64(len(blk)) && uint64(len(blk))-intra >= uint64(len(prefix)) {
+			copy(prefix[:], blk[intra:intra+uint64(len(prefix))])
+		} else if _, err := r.readAtShared(prefix[:], offset); err != nil {
+			return scratch, 0, false, err
+		}
+		length := uint64(binary.BigEndian.Uint32(prefix[:]))
+		frameSize, overflow := checkedAdd(4, length)
+		if overflow || frameSize > r.uncSize-offset {
+			return scratch, 0, false, io.ErrUnexpectedEOF
+		}
+		next = offset + frameSize
+		if intra <= uint64(len(blk)) && frameSize <= uint64(len(blk))-intra {
+			start := intra + 4
+			return blk[start : start+length], next, true, nil
+		}
+		if length > compressedBlockMaxAlloc() {
+			return scratch, 0, false, fmt.Errorf("snapshots: compressed-block record length %d exceeds allocation limit", length)
+		}
+		if cap(scratch) < int(length) {
+			scratch = make([]byte, length)
+		} else {
+			scratch = scratch[:length]
+		}
+		if _, err := r.readAtShared(scratch, offset+4); err != nil {
+			return scratch, 0, false, err
+		}
+		return scratch, next, false, nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1786,6 +2004,17 @@ func (r *compressedBlockReader) BlockAt(offset uint64) ([]byte, uint64, error) {
 	}
 	if offset >= r.uncSize {
 		return nil, 0, fmt.Errorf("snapshots: compressed-block offset %d >= size %d", offset, r.uncSize)
+	}
+	if r.sharedBlocks != nil {
+		i := r.findBlock(offset)
+		if i < 0 {
+			return nil, 0, fmt.Errorf("snapshots: no compressed block for offset %d", offset)
+		}
+		blk, err := r.getBlockShared(i)
+		if err != nil {
+			return nil, 0, err
+		}
+		return append([]byte(nil), blk...), r.table[i].uncompressedStart, nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

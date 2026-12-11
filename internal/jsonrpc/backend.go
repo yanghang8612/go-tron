@@ -29,11 +29,36 @@ type FilterEventBackend interface {
 
 // LogFilter selects logs across a block range with optional address/topic constraints.
 type LogFilter struct {
-	FromBlock *uint64
-	ToBlock   *uint64
-	BlockHash *common.Hash
-	Addresses []common.Address
-	Topics    [][]common.Hash // Topics[i] = required hashes for position i; nil = any
+	FromBlock        *uint64
+	ToBlock          *uint64
+	BlockHash        *common.Hash
+	Addresses        []common.Address
+	Topics           [][]common.Hash // Topics[i] = required hashes for position i; nil = any
+	MaxResponseBytes int             // optional early-cutoff byte budget (<= 0 means unlimited)
+}
+
+// ResponseTooLargeError carries JSON-RPC error code -32003 ("response too large")
+// so backend log scans can abort early before materializing oversize responses.
+type ResponseTooLargeError struct{}
+
+func (*ResponseTooLargeError) Error() string  { return "response too large" }
+func (*ResponseTooLargeError) ErrorCode() int { return -32003 }
+
+// ErrResponseTooLarge is returned by log scans when the cumulative encoded
+// response size would exceed LogFilter.MaxResponseBytes.
+var ErrResponseTooLarge error = &ResponseTooLargeError{}
+
+// LogsContextBackend is optionally implemented by Backend to support context
+// cancellation and early response-size enforcement during eth_getLogs scans.
+type LogsContextBackend interface {
+	GetLogsContext(ctx context.Context, filter LogFilter) ([]*RPCLog, error)
+}
+
+// BatchContextBackend is optionally implemented by Backend to attach shared
+// request-scoped read resources (such as a single MVCC archive snapshot) across
+// all calls in a JSON-RPC batch and release them when the batch finishes.
+type BatchContextBackend interface {
+	BeginBatchContext(ctx context.Context) (context.Context, func())
 }
 
 // RPCLog is an Ethereum-format event log entry.

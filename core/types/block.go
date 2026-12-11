@@ -1150,9 +1150,36 @@ func BlockIDFromRaw(data []byte) (BlockID, error) {
 	return id, err
 }
 
+// UnmarshalBlockHeader decodes only the protobuf BlockHeader (field 2),
+// skipping transaction bodies without constructing transaction protobuf graphs.
+// Suitable for read-only constant calls and trace contexts that only require
+// block number, timestamp, hash, parent hash, and witness metadata.
+func UnmarshalBlockHeader(data []byte) (*Block, error) {
+	header, err := unmarshalBlockHeaderProto(data)
+	if err != nil {
+		return nil, err
+	}
+	return NewBlockFromPB(&corepb.Block{BlockHeader: header}), nil
+}
+
 // BlockHeaderSummaryFromRaw decodes only the block header fields needed for
 // BlockID and ParentHash validation without unmarshaling transaction bodies.
 func BlockHeaderSummaryFromRaw(data []byte) (BlockID, common.Hash, error) {
+	header, err := unmarshalBlockHeaderProto(data)
+	if err != nil {
+		return BlockID{}, common.Hash{}, err
+	}
+	encoded, err := proto.Marshal(header.RawData)
+	if err != nil {
+		return BlockID{}, common.Hash{}, fmt.Errorf("block raw header marshal: %w", err)
+	}
+	hash := sha256.Sum256(encoded)
+	number := uint64(header.RawData.Number)
+	binary.BigEndian.PutUint64(hash[:8], number)
+	return BlockID{Hash: hash, Num: number}, common.BytesToHash(header.RawData.ParentHash), nil
+}
+
+func unmarshalBlockHeaderProto(data []byte) (*corepb.BlockHeader, error) {
 	var header corepb.BlockHeader
 	var foundHeader bool
 	for len(data) != 0 {
@@ -1160,23 +1187,23 @@ func BlockHeaderSummaryFromRaw(data []byte) (BlockID, common.Hash, error) {
 		field, wireType, n := protowire.ConsumeField(fieldData)
 		if n < 0 || !field.IsValid() {
 			if n >= 0 {
-				return BlockID{}, common.Hash{}, errors.New("invalid block field number")
+				return nil, errors.New("invalid block field number")
 			}
-			return BlockID{}, common.Hash{}, protowire.ParseError(n)
+			return nil, protowire.ParseError(n)
 		}
 		data = data[n:]
 		if field != 2 {
 			if field == 1 && wireType != protowire.BytesType {
-				return BlockID{}, common.Hash{}, fmt.Errorf("block transaction has wire type %d, want bytes", wireType)
+				return nil, fmt.Errorf("block transaction has wire type %d, want bytes", wireType)
 			}
 			continue
 		}
 		if wireType != protowire.BytesType {
-			return BlockID{}, common.Hash{}, fmt.Errorf("block header has wire type %d, want bytes", wireType)
+			return nil, fmt.Errorf("block header has wire type %d, want bytes", wireType)
 		}
 		value, ok := bytesFieldValue(fieldData[:n])
 		if !ok {
-			return BlockID{}, common.Hash{}, errors.New("malformed block header bytes field")
+			return nil, errors.New("malformed block header bytes field")
 		}
 		if err := blockMergeUnmarshal.Unmarshal(value, &header); err != nil {
 			if rawHeader, okRaw, errRaw := protobufBytesField(value, 1); okRaw && errRaw == nil {
@@ -1189,21 +1216,14 @@ func BlockHeaderSummaryFromRaw(data []byte) (BlockID, common.Hash, error) {
 					}
 				}
 			}
-			return BlockID{}, common.Hash{}, fmt.Errorf("block header: %w", err)
+			return nil, fmt.Errorf("block header: %w", err)
 		}
 		foundHeader = true
 	}
 	if !foundHeader || header.RawData == nil {
-		return BlockID{}, common.Hash{}, errors.New("block raw header: missing raw_data")
+		return nil, errors.New("block raw header: missing raw_data")
 	}
-	encoded, err := proto.Marshal(header.RawData)
-	if err != nil {
-		return BlockID{}, common.Hash{}, fmt.Errorf("block raw header marshal: %w", err)
-	}
-	hash := sha256.Sum256(encoded)
-	number := uint64(header.RawData.Number)
-	binary.BigEndian.PutUint64(hash[:8], number)
-	return BlockID{Hash: hash, Num: number}, common.BytesToHash(header.RawData.ParentHash), nil
+	return &header, nil
 }
 
 // BlockHashFromRaw derives the canonical BlockID directly from bytes produced

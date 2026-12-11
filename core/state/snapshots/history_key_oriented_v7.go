@@ -711,6 +711,10 @@ func iterateStateDomainChangeBinarySegmentByAccessorV7Record(segment io.ReaderAt
 }
 
 func iterateStateDomainChangeBinarySegmentByAccessorV7RecordLazy(openSegment func() (io.ReaderAt, uint64, error), accessor io.ReaderAt, h stateDomainChangeBinaryAccessorV6Header, record stateDomainChangeBinaryAccessorV6Record, fromTxNum, toTxNum uint64, fn func(*rawdb.StateDomainChange) (bool, error), shared ...*historyAccessorOffsetResolver) error {
+	return iterateStateDomainChangeBinarySegmentByAccessorV7RecordLazyWithHydrate(openSegment, accessor, h, record, fromTxNum, toTxNum, true, fn, shared...)
+}
+
+func iterateStateDomainChangeBinarySegmentByAccessorV7RecordLazyWithHydrate(openSegment func() (io.ReaderAt, uint64, error), accessor io.ReaderAt, h stateDomainChangeBinaryAccessorV6Header, record stateDomainChangeBinaryAccessorV6Record, fromTxNum, toTxNum uint64, hydrateBlock bool, fn func(*rawdb.StateDomainChange) (bool, error), shared ...*historyAccessorOffsetResolver) error {
 	var resolver *historyAccessorOffsetResolver
 	if isHistoryOffsetAccessor(h.version) {
 		if len(shared) > 0 {
@@ -759,7 +763,7 @@ func iterateStateDomainChangeBinarySegmentByAccessorV7RecordLazy(openSegment fun
 		if err != nil {
 			return err
 		}
-		change, _, err := readStateDomainChangeBinaryRecordAtBoundedIndex(segment, p.offset, segmentSize, uint64(p.recordIndex))
+		change, _, err := readStateDomainChangeBinaryRecordAtBoundedIndexWithHydrate(segment, p.offset, segmentSize, uint64(p.recordIndex), hydrateBlock)
 		if err != nil {
 			return err
 		}
@@ -847,7 +851,7 @@ func iterateStateDomainChangeBinarySegmentByAccessorV7RecordLazy(openSegment fun
 			if err != nil {
 				return err
 			}
-			change, _, err := readStateDomainChangeBinaryRecordAtBoundedIndex(segment, posting.offset, segmentSize, uint64(posting.recordIndex))
+			change, _, err := readStateDomainChangeBinaryRecordAtBoundedIndexWithHydrate(segment, posting.offset, segmentSize, uint64(posting.recordIndex), hydrateBlock)
 			if err != nil {
 				return err
 			}
@@ -978,7 +982,9 @@ func iterateStateDomainChangeBinarySegmentByAccessorV7KeysLazyContext(ctx contex
 		if pos == len(records) || !bytes.Equal(records[pos].key, lookupKey) {
 			continue
 		}
-		if err := iterateStateDomainChangeBinarySegmentByAccessorV7RecordLazy(openSegment, accessor, h, records[pos], fromTxNum, toTxNum, func(change *rawdb.StateDomainChange) (bool, error) {
+		hydrateMinTx := coldHydrateMinTxNum(ctx)
+		hydrateBlock := hydrateMinTx == 0 || h.toTxNum >= hydrateMinTx
+		if err := iterateStateDomainChangeBinarySegmentByAccessorV7RecordLazyWithHydrate(openSegment, accessor, h, records[pos], fromTxNum, toTxNum, hydrateBlock, func(change *rawdb.StateDomainChange) (bool, error) {
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}

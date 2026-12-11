@@ -17,6 +17,7 @@
 package rpc
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/gorilla/websocket"
@@ -38,9 +39,12 @@ type clientConfig struct {
 	wsMessageSizeLimit *int64 // wsMessageSizeLimit nil = default, 0 = no limit
 
 	// RPC handler options
-	idgen              func() ID
-	batchItemLimit     int
-	batchResponseLimit int
+	idgen               func() ID
+	batchItemLimit      int
+	batchResponseLimit  int
+	batchConcurrency    int
+	batchParallelSafe   func(method string) bool
+	batchContextWrapper func(context.Context) (context.Context, func())
 }
 
 func (cfg *clientConfig) initHeaders() {

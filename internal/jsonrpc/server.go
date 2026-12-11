@@ -25,8 +25,62 @@ const (
 	defaultHTTPWriteTimeout      = 60 * time.Second
 	defaultHTTPIdleTimeout       = 120 * time.Second
 
+	defaultBatchConcurrency = 8
+
 	codeRateLimited = -32005
 )
+
+// isParallelSafeJSONRPCMethod reports whether a JSON-RPC method is strictly
+// read-only and safe to execute concurrently with other read-only items in the
+// same JSON-RPC batch request.
+func isParallelSafeJSONRPCMethod(method string) bool {
+	switch method {
+	case "eth_call",
+		"eth_estimateGas",
+		"eth_getBalance",
+		"eth_getCode",
+		"eth_getStorageAt",
+		"eth_getLogs",
+		"eth_getTransactionCount",
+		"eth_getBlockByNumber",
+		"eth_getBlockByHash",
+		"eth_getBlockTransactionCountByNumber",
+		"eth_getBlockTransactionCountByHash",
+		"eth_getUncleCountByBlockNumber",
+		"eth_getUncleCountByBlockHash",
+		"eth_getUncleByBlockNumberAndIndex",
+		"eth_getUncleByBlockHashAndIndex",
+		"eth_getTransactionByHash",
+		"eth_getTransactionByBlockNumberAndIndex",
+		"eth_getTransactionByBlockHashAndIndex",
+		"eth_getTransactionReceipt",
+		"eth_getBlockReceipts",
+		"eth_blockNumber",
+		"eth_chainId",
+		"eth_gasPrice",
+		"eth_maxPriorityFeePerGas",
+		"eth_feeHistory",
+		"eth_syncing",
+		"eth_mining",
+		"eth_coinbase",
+		"eth_hashrate",
+		"eth_accounts",
+		"eth_protocolVersion",
+		"debug_traceCall",
+		"debug_traceTransaction",
+		"debug_traceBlockByNumber",
+		"debug_traceBlockByHash",
+		"web3_clientVersion",
+		"web3_sha3",
+		"net_version",
+		"net_peerCount",
+		"net_listening",
+		"gtron_freezerStatus":
+		return true
+	default:
+		return false
+	}
+}
 
 type jsonrpcClientIPKey struct{}
 
@@ -89,6 +143,10 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 	if batchItems > 0 || batchResp > 0 {
 		rpcSrv.SetBatchLimits(batchItems, batchResp)
 	}
+	rpcSrv.SetBatchConcurrency(defaultBatchConcurrency, isParallelSafeJSONRPCMethod)
+	if bcb, ok := backend.(BatchContextBackend); ok {
+		rpcSrv.SetBatchContextWrapper(bcb.BeginBatchContext)
+	}
 	if opts.MaxRequestSize > 0 {
 		rpcSrv.SetHTTPBodyLimit(opts.MaxRequestSize)
 	}
@@ -108,7 +166,7 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 	}{
 		{"web3", new(Web3API)},
 		{"net", NewNetAPI(backend)},
-		{"eth", NewEthAPIWithLimits(backend, fm, limits)},
+		{"eth", NewEthAPIWithOptions(backend, fm, limits, batchResp)},
 		{"debug", NewDebugAPI(backend)},
 		{"gtron", NewGtronAPI(backend)},
 	} {
@@ -128,6 +186,7 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 		}
 		rpcSrv.ServeHTTP(w, r)
 	})
+	httpHandler = gzipHTTPMiddleware(httpHandler)
 	if opts.RateLimiter.Enabled() {
 		httpHandler = opts.RateLimiter.JSONRPCMiddleware(httpHandler)
 	}

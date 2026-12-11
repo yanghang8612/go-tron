@@ -92,6 +92,11 @@ func asHeadHashBackend(backend Backend) headHashBackend {
 	return hh
 }
 
+func asLogsContextBackend(backend Backend) LogsContextBackend {
+	lc, _ := backend.(LogsContextBackend)
+	return lc
+}
+
 // BuildTransaction serves the top-level JSON-RPC method "buildTransaction"
 // introduced in java-tron 4.7.7. It constructs an unsigned TRON transaction
 // (CreateSmartContract, TriggerSmartContract, TransferAssetContract, or

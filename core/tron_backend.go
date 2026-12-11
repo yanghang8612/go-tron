@@ -69,9 +69,11 @@ type TronBackend struct {
 	filterSubs  []filterEventSubscriber
 	filterReorg bool
 
-	archiveCacheMu   sync.Mutex
-	archiveHotCache  *rawdb.StateHistoryHotTailCache
-	archiveColdCache *snapshots.HistoryColdRangeCache
+	archiveCacheMu    sync.Mutex
+	archiveHotCache   *rawdb.StateHistoryHotTailCache
+	archiveColdCache  *snapshots.HistoryColdRangeCache
+	recentLogBloom    recentLogBloomCache
+	solidifiedHeaders solidifiedHeaderCache
 
 	// Lock-free immutable snapshot of head DynamicProperties and derived
 	// ChainParameters, refreshed once per head block/state-root transition.
@@ -117,6 +119,8 @@ func (b *TronBackend) resetArchiveCaches() {
 	if cold != nil {
 		cold.Reset()
 	}
+	b.recentLogBloom.reset()
+	b.solidifiedHeaders.reset()
 }
 
 func (b *TronBackend) fastSolidifiedBlockNum(headNum uint64) uint64 {
@@ -290,6 +294,43 @@ func (b *TronBackend) GetBlockByNumber(number uint64) (*types.Block, error) {
 	}
 	if !ok {
 		return nil, fmt.Errorf("block %d not found", number)
+	}
+	return block, nil
+}
+
+// getBlockHeaderByNumber resolves a header-only *types.Block without decoding
+// transaction bodies, backed by solidifiedHeaderCache for finalized heights.
+func (b *TronBackend) getBlockHeaderByNumber(number uint64) (*types.Block, error) {
+	current := b.chain.CurrentBlock()
+	if current != nil {
+		if number > current.Number() {
+			return nil, fmt.Errorf("block %d not found", number)
+		}
+		if number == current.Number() {
+			return current, nil
+		}
+	}
+	if err := b.checkBlockNumberNotExpired(number); err != nil {
+		return nil, err
+	}
+	var solidified uint64
+	if current != nil {
+		solidified = b.fastSolidifiedBlockNum(current.Number())
+	}
+	if number <= solidified {
+		if cached, ok := b.solidifiedHeaders.get(number); ok {
+			return cached, nil
+		}
+	}
+	block, ok, err := rawdb.ReadBlockHeaderStrict(b.chain.chaindb, number)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("block %d not found", number)
+	}
+	if number <= solidified {
+		b.solidifiedHeaders.put(number, block)
 	}
 	return block, nil
 }
@@ -487,7 +528,7 @@ func (b *TronBackend) TriggerConstantContractAt(owner, contractAddr tcommon.Addr
 }
 
 func (b *TronBackend) TriggerConstantContractAtContext(ctx context.Context, owner, contractAddr tcommon.Address, data []byte, energyLimit int64, blockNum uint64) (*tronapi.TriggerResult, error) {
-	block, err := b.GetBlockByNumber(blockNum)
+	block, err := b.getBlockHeaderByNumber(blockNum)
 	if err != nil {
 		return nil, err
 	}
@@ -930,7 +971,7 @@ func (b *TronBackend) traceStateContextContext(ctx context.Context, blockNumber 
 	}
 
 	num := *blockNumber
-	block, err := b.GetBlockByNumber(num)
+	block, err := b.getBlockHeaderByNumber(num)
 	if err != nil {
 		return nil, nil, nil, release, err
 	}
@@ -1008,6 +1049,12 @@ func (b *TronBackend) TraceTransactionContext(ctx context.Context, hash tcommon.
 	statedbCopy, err := b.archiveExecutionState(parentRoot, parentNum, session.reader, parentNum)
 	if err != nil {
 		return nil, err
+	}
+	if session.reader != nil {
+		stakeGuardVersion := forks.Version4822(b.chain.effectiveGenesisHash() == params.NileGenesisHash)
+		if err := session.reader.PrefetchBlockTraceAt(parentNum, block, txIndex+1, []int32{27, 35, stakeGuardVersion, stakeGuardVersion + 1}); err != nil {
+			return nil, err
+		}
 	}
 	dp, err := b.executionDynamicPropertiesStrict(statedbCopy, block)
 	if err != nil {
@@ -1099,6 +1146,12 @@ func (b *TronBackend) TraceBlockContext(ctx context.Context, block *types.Block,
 	statedbCopy, err := b.archiveExecutionState(parentRoot, parentNum, session.reader, parentNum)
 	if err != nil {
 		return nil, err
+	}
+	if session.reader != nil {
+		stakeGuardVersion := forks.Version4822(b.chain.effectiveGenesisHash() == params.NileGenesisHash)
+		if err := session.reader.PrefetchBlockTraceAt(parentNum, block, len(txs), []int32{27, 35, stakeGuardVersion, stakeGuardVersion + 1}); err != nil {
+			return nil, err
+		}
 	}
 	dp, err := b.executionDynamicPropertiesStrict(statedbCopy, block)
 	if err != nil {
@@ -4687,6 +4740,16 @@ func (b *TronBackend) historyReaderAtContext(ctx context.Context, requiredBlocks
 }
 
 func (b *TronBackend) historyReaderAtContextOnce(ctx context.Context, requiredBlocks ...uint64) (*state.PersistentHistoryReader, uint64, tcommon.Hash, func(), error) {
+	// Fast path: when direct history (no staging route transitions) is backed
+	// by an MVCC snapshot-capable database (Pebble), capture the read snapshot
+	// under archiveSnapshotMu.RLock() instead of BlockChain.chainmu. This avoids
+	// stalling archive RPCs behind PostingPruneWorker chunks (hundreds of ms),
+	// StageStateHistoryIndex proof checks, or block VM execution.
+	if b.chain.historyStaging.Load() == nil && b.chain.buffer != nil {
+		if reader, headNum, root, release, handled, err := b.historyReaderAtContextFastMVCC(ctx, requiredBlocks...); handled {
+			return reader, headNum, root, release, err
+		}
+	}
 	var releasePublication func()
 	if b.chain.historyStaging.Load() != nil {
 		coldManager, ok := b.stateColdHistory.(*snapshots.Manager)
@@ -4852,6 +4915,123 @@ func (b *TronBackend) historyReaderAtContextOnce(ctx context.Context, requiredBl
 	return reader, headNum, root, release, nil
 }
 
+// historyReaderAtContextFastMVCC captures an immutable MVCC Pebble+blockbuffer
+// snapshot under archiveSnapshotMu.RLock() without touching BlockChain.chainmu.
+// Returns handled=false when the caller must fall back to the chainmu path
+// (e.g. non-MVCC memorydb backends or an in-flight async block ahead of
+// archiveReadableHead).
+func (b *TronBackend) historyReaderAtContextFastMVCC(ctx context.Context, requiredBlocks ...uint64) (*state.PersistentHistoryReader, uint64, tcommon.Hash, func(), bool, error) {
+	if err := lockRWMutexReadContext(ctx, &b.chain.archiveSnapshotMu); err != nil {
+		return nil, 0, tcommon.Hash{}, nil, true, err
+	}
+	if b.chain.closed.Load() {
+		b.chain.archiveSnapshotMu.RUnlock()
+		return nil, 0, tcommon.Hash{}, nil, true, ErrBlockChainClosed
+	}
+	if errPtr := b.chain.commitErr.Load(); errPtr != nil {
+		b.chain.archiveSnapshotMu.RUnlock()
+		return nil, 0, tcommon.Hash{}, nil, true, fmt.Errorf("settle archive state snapshot: %w", *errPtr)
+	}
+	peekHead := b.chain.archiveReadableHead()
+	if peekHead == nil {
+		b.chain.archiveSnapshotMu.RUnlock()
+		return nil, 0, tcommon.Hash{}, nil, true, errors.New("archive state head is unavailable")
+	}
+	if len(requiredBlocks) > 0 && requiredBlocks[0] > peekHead.Number() && b.chain.commitPending != nil {
+		b.chain.archiveSnapshotMu.RUnlock()
+		return nil, 0, tcommon.Hash{}, nil, false, nil
+	}
+	var capturedHead *types.Block
+	snapshot, headNum, snapshotErr := b.chain.buffer.NewReadSnapshotThroughDynamic(func() (uint64, bool) {
+		h := b.chain.archiveReadableHead()
+		if h == nil {
+			return 0, false
+		}
+		capturedHead = h
+		return h.Number(), true
+	})
+	if snapshotErr != nil {
+		b.chain.archiveSnapshotMu.RUnlock()
+		if errors.Is(snapshotErr, blockbuffer.ErrReadSnapshotUnsupported) {
+			return nil, 0, tcommon.Hash{}, nil, false, nil
+		}
+		return nil, 0, tcommon.Hash{}, nil, true, fmt.Errorf("snapshot archive state: %w", snapshotErr)
+	}
+	readerColdHistory := b.stateColdHistory
+	var releaseDirectCold func()
+	if coldManager, ok := b.stateColdHistory.(*snapshots.Manager); ok && coldManager != nil {
+		pinned, release, err := coldManager.PinHistoryReadView()
+		if err != nil {
+			_ = snapshot.Close()
+			b.chain.archiveSnapshotMu.RUnlock()
+			return nil, 0, tcommon.Hash{}, nil, true, err
+		}
+		if pinned != nil {
+			_, coldCache := b.archiveCaches()
+			pinned.SetColdRangeCache(coldCache)
+		}
+		readerColdHistory, releaseDirectCold = pinned, release
+	}
+	closeSnapshot := func() {
+		_ = snapshot.Close()
+		if releaseDirectCold != nil {
+			releaseDirectCold()
+		}
+	}
+	root, ok, err := b.chain.stateRootForKnownBlockStrict(capturedHead)
+	if err != nil {
+		closeSnapshot()
+		b.chain.archiveSnapshotMu.RUnlock()
+		return nil, 0, tcommon.Hash{}, nil, true, err
+	}
+	if !ok {
+		closeSnapshot()
+		b.chain.archiveSnapshotMu.RUnlock()
+		return nil, 0, tcommon.Hash{}, nil, true, fmt.Errorf("state root for head block %d not available", headNum)
+	}
+	live, err := b.chain.openState(root)
+	if err != nil {
+		closeSnapshot()
+		b.chain.archiveSnapshotMu.RUnlock()
+		return nil, 0, tcommon.Hash{}, nil, true, fmt.Errorf("open head state: %w", err)
+	}
+	live.SetStateCodeReader(snapshot)
+	live.SetAccountKVIndexStore(snapshot)
+	b.chain.archiveSnapshotMu.RUnlock()
+
+	hotCache, _ := b.archiveCaches()
+	historyDB := rawdb.WithStateHistoryQueryTailCacheWithHotCache(ctx, snapshot, hotCache, b.fastSolidifiedBlockNum(headNum))
+	reader := state.NewPersistentHistoryReaderWithColdHistory(historyDB, live, headNum, readerColdHistory)
+	reader.SetContext(ctx)
+	return reader, headNum, root, closeSnapshot, true, nil
+}
+
+func lockRWMutexReadContext(ctx context.Context, mu *sync.RWMutex) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if mu.TryRLock() {
+		return nil
+	}
+	acquired := make(chan struct{})
+	cancelled := make(chan struct{})
+	go func() {
+		mu.RLock()
+		select {
+		case acquired <- struct{}{}:
+		case <-cancelled:
+			mu.RUnlock()
+		}
+	}()
+	select {
+	case <-acquired:
+		return nil
+	case <-ctx.Done():
+		close(cancelled)
+		return ctx.Err()
+	}
+}
+
 type stateHistoryReaderDB interface {
 	ethdb.KeyValueReader
 	ethdb.Iteratee
@@ -4912,6 +5092,13 @@ func (b *TronBackend) archiveStateAt(blockNum uint64, contexts ...context.Contex
 	ctx := context.Background()
 	if len(contexts) > 0 && contexts[0] != nil {
 		ctx = contexts[0]
+	}
+	if batch := archiveBatchFromContext(ctx); batch != nil {
+		if session, handled, err := b.archiveStateFromBatch(ctx, batch, blockNum); err != nil {
+			return nil, err
+		} else if handled {
+			return session, nil
+		}
 	}
 	reader, headNum, headRoot, releaseHistory, err := b.historyReaderAtContext(ctx, blockNum)
 	if err != nil {
@@ -5208,6 +5395,16 @@ func (b *TronBackend) effectiveMaxLogBlockRange() uint64 {
 }
 
 func (b *TronBackend) GetLogs(filter jsonrpc.LogFilter) ([]*jsonrpc.RPCLog, error) {
+	return b.GetLogsContext(context.Background(), filter)
+}
+
+func (b *TronBackend) GetLogsContext(ctx context.Context, filter jsonrpc.LogFilter) ([]*jsonrpc.RPCLog, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var fromBlock, toBlock uint64
 
 	if filter.BlockHash != nil {
@@ -5249,9 +5446,11 @@ func (b *TronBackend) GetLogs(filter jsonrpc.LogFilter) ([]*jsonrpc.RPCLog, erro
 		}
 	}
 
+	var estBytes int64
+
 	// Fast path: entire requested range is covered by authenticated cold
 	// event-log segments (with event-log-index address/topic pruning).
-	if logs, ok, err := b.getLogsFromColdEventLogs(fromBlock, toBlock, filter); err != nil {
+	if logs, ok, err := b.getLogsFromColdEventLogsContext(ctx, fromBlock, toBlock, filter, &estBytes); err != nil {
 		return nil, err
 	} else if ok {
 		return logs, nil
@@ -5275,14 +5474,15 @@ func (b *TronBackend) GetLogs(filter jsonrpc.LogFilter) ([]*jsonrpc.RPCLog, erro
 			}
 		}
 		if hasColdPrefix && coldEnd >= coldStart {
-			coldLogs, coldOK, err := b.getLogsFromColdEventLogs(coldStart, coldEnd, filter)
+			estBytes = 0
+			coldLogs, coldOK, err := b.getLogsFromColdEventLogsContext(ctx, coldStart, coldEnd, filter, &estBytes)
 			if err != nil {
 				return nil, err
 			}
 			if coldOK {
 				var combined []*jsonrpc.RPCLog
 				if coldStart == 1 && fromBlock == 0 {
-					genesisLogs, err := b.scanHotLogsRange(0, 0, filter)
+					genesisLogs, err := b.scanHotLogsRangeContext(ctx, 0, 0, filter, &estBytes)
 					if err != nil {
 						return nil, err
 					}
@@ -5290,7 +5490,7 @@ func (b *TronBackend) GetLogs(filter jsonrpc.LogFilter) ([]*jsonrpc.RPCLog, erro
 				}
 				combined = append(combined, coldLogs...)
 				if coldEnd < toBlock {
-					hotTailLogs, err := b.scanHotLogsRange(coldEnd+1, toBlock, filter)
+					hotTailLogs, err := b.scanHotLogsRangeContext(ctx, coldEnd+1, toBlock, filter, &estBytes)
 					if err != nil {
 						return nil, err
 					}
@@ -5304,25 +5504,55 @@ func (b *TronBackend) GetLogs(filter jsonrpc.LogFilter) ([]*jsonrpc.RPCLog, erro
 		}
 	}
 
-	return b.scanHotLogsRange(fromBlock, toBlock, filter)
+	estBytes = 0
+	return b.scanHotLogsRangeContext(ctx, fromBlock, toBlock, filter, &estBytes)
 }
 
 func (b *TronBackend) scanHotLogsRange(fromBlock, toBlock uint64, filter jsonrpc.LogFilter) ([]*jsonrpc.RPCLog, error) {
+	var estBytes int64
+	return b.scanHotLogsRangeContext(context.Background(), fromBlock, toBlock, filter, &estBytes)
+}
+
+func (b *TronBackend) scanHotLogsRangeContext(ctx context.Context, fromBlock, toBlock uint64, filter jsonrpc.LogFilter, estBytes *int64) ([]*jsonrpc.RPCLog, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	bloomMatcher := newSectionBloomLogMatcher(b.chain.chaindb, filter)
+	recentGroups := buildLogFilterBloomGroups(filter)
+	var solidified uint64
+	if head := b.chain.CurrentBlock(); head != nil {
+		solidified = b.fastSolidifiedBlockNum(head.Number())
+	}
 	blockNums := make([]uint64, 0, toBlock-fromBlock+1)
 	for num := fromBlock; num <= toBlock; num++ {
+		if (num-fromBlock)&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		sectionKnown := false
 		if bloomMatcher != nil {
-			mayContain, err := bloomMatcher.mayContain(num)
+			mayContain, known, err := bloomMatcher.mayContainKnown(num)
 			if err != nil {
 				bloomMatcher = nil
-			} else if !mayContain {
+			} else if known {
+				sectionKnown = true
+				if !mayContain {
+					continue
+				}
+			}
+		}
+		if !sectionKnown && len(recentGroups) > 0 && num <= solidified {
+			if mayContain, known := b.recentLogBloom.mayContainSolidified(num, recentGroups); known && !mayContain {
 				continue
 			}
 		}
 		blockNums = append(blockNums, num)
 	}
 
-	return scanHotLogsByBlock(b.chain.chaindb, blockNums, filter)
+	return scanLogBlocksContext(ctx, blockNums, logScanWorkerCount(len(blockNums)), filter.MaxResponseBytes, estBytes, func(scanCtx context.Context, blockNum uint64) ([]*jsonrpc.RPCLog, error) {
+		return b.scanHotLogsAtBlockContext(scanCtx, blockNum, solidified, recentGroups, filter)
+	})
 }
 
 const (
@@ -5362,11 +5592,33 @@ func logScanWorkerCount(blockCount int) int {
 // preserves the serial query's observable failure boundary even if a later
 // worker completes first.
 func scanLogBlocks(blockNums []uint64, workers int, scan func(uint64) ([]*jsonrpc.RPCLog, error)) ([]*jsonrpc.RPCLog, error) {
+	if scan == nil {
+		return nil, errors.New("log scan callback is nil")
+	}
+	return scanLogBlocksContext(context.Background(), blockNums, workers, 0, nil, func(_ context.Context, blockNum uint64) ([]*jsonrpc.RPCLog, error) {
+		return scan(blockNum)
+	})
+}
+
+func scanLogBlocksContext(
+	ctx context.Context,
+	blockNums []uint64,
+	workers int,
+	maxResponseBytes int,
+	estBytes *int64,
+	scan func(context.Context, uint64) ([]*jsonrpc.RPCLog, error),
+) ([]*jsonrpc.RPCLog, error) {
 	if len(blockNums) == 0 {
 		return []*jsonrpc.RPCLog{}, nil
 	}
 	if scan == nil {
 		return nil, errors.New("log scan callback is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if workers < 1 {
 		workers = 1
@@ -5375,37 +5627,106 @@ func scanLogBlocks(blockNums []uint64, workers int, scan func(uint64) ([]*jsonrp
 		workers = len(blockNums)
 	}
 
+	var baseBytes int64
+	if estBytes != nil {
+		baseBytes = *estBytes
+	}
+	if maxResponseBytes > 0 && baseBytes > int64(maxResponseBytes) {
+		return nil, jsonrpc.ErrResponseTooLarge
+	}
+
 	results := make([][]*jsonrpc.RPCLog, len(blockNums))
 	errs := make([]error, len(blockNums))
+	var runningBytes atomic.Int64
+	runningBytes.Store(baseBytes)
+	var sizeExceeded atomic.Bool
+
 	if workers == 1 {
 		for i, blockNum := range blockNums {
-			results[i], errs[i] = scan(blockNum)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			logs, err := scan(ctx, blockNum)
+			results[i], errs[i] = logs, err
+			if err != nil {
+				return nil, err
+			}
+			if maxResponseBytes > 0 {
+				var delta int64
+				for _, l := range logs {
+					delta += int64(estimateRPCLogJSONBytes(l))
+				}
+				if runningBytes.Add(delta) > int64(maxResponseBytes) {
+					return nil, jsonrpc.ErrResponseTooLarge
+				}
+			}
 		}
 	} else {
-		jobs := make(chan int)
+		subCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		jobs := make(chan int, len(blockNums))
+		for index := range blockNums {
+			jobs <- index
+		}
+		close(jobs)
+
 		var wg sync.WaitGroup
 		for worker := 0; worker < workers; worker++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				for index := range jobs {
-					results[index], errs[index] = scan(blockNums[index])
+					if err := subCtx.Err(); err != nil {
+						errs[index] = err
+						continue
+					}
+					logs, err := scan(subCtx, blockNums[index])
+					results[index], errs[index] = logs, err
+					if err != nil {
+						if errors.Is(err, jsonrpc.ErrResponseTooLarge) {
+							sizeExceeded.Store(true)
+							cancel()
+						}
+						continue
+					}
+					if maxResponseBytes > 0 && len(logs) > 0 {
+						var delta int64
+						for _, l := range logs {
+							delta += int64(estimateRPCLogJSONBytes(l))
+						}
+						if runningBytes.Add(delta) > int64(maxResponseBytes) {
+							sizeExceeded.Store(true)
+							cancel()
+						}
+					}
 				}
 			}()
 		}
-		for index := range blockNums {
-			jobs <- index
-		}
-		close(jobs)
 		wg.Wait()
 	}
 
 	var logs []*jsonrpc.RPCLog
+	combinedBytes := baseBytes
 	for i := range results {
 		if errs[i] != nil {
+			if errors.Is(errs[i], context.Canceled) && ctx.Err() == nil && sizeExceeded.Load() {
+				return nil, jsonrpc.ErrResponseTooLarge
+			}
 			return nil, errs[i]
 		}
+		if maxResponseBytes > 0 {
+			for _, l := range results[i] {
+				combinedBytes += int64(estimateRPCLogJSONBytes(l))
+				if combinedBytes > int64(maxResponseBytes) {
+					return nil, jsonrpc.ErrResponseTooLarge
+				}
+			}
+		}
 		logs = append(logs, results[i]...)
+	}
+	if estBytes != nil {
+		*estBytes = combinedBytes
 	}
 	if logs == nil {
 		return []*jsonrpc.RPCLog{}, nil
@@ -5413,7 +5734,29 @@ func scanLogBlocks(blockNums []uint64, workers int, scan func(uint64) ([]*jsonrp
 	return logs, nil
 }
 
+func (b *TronBackend) scanHotLogsAtBlockContext(ctx context.Context, num uint64, solidified uint64, recentGroups [][][3]uint64, filter jsonrpc.LogFilter) ([]*jsonrpc.RPCLog, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	db := b.chain.chaindb
+	if len(recentGroups) > 0 && num > solidified && b.recentLogBloom.hasBlock(num) {
+		if blockHash, ok, err := rawdb.ReadBlockHashByNumberStrict(db, num); err == nil && ok {
+			if mayContain, known := b.recentLogBloom.mayContain(num, blockHash, recentGroups); known && !mayContain {
+				return nil, nil
+			}
+		}
+	}
+	return scanHotLogsAtBlockWithBloom(ctx, db, num, filter, &b.recentLogBloom, num <= solidified)
+}
+
 func scanHotLogsAtBlock(db *rawdb.ChainDB, num uint64, filter jsonrpc.LogFilter) ([]*jsonrpc.RPCLog, error) {
+	return scanHotLogsAtBlockWithBloom(context.Background(), db, num, filter, nil, false)
+}
+
+func scanHotLogsAtBlockWithBloom(ctx context.Context, db *rawdb.ChainDB, num uint64, filter jsonrpc.LogFilter, bloom *recentLogBloomCache, solidified bool) ([]*jsonrpc.RPCLog, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	block, hasBlock, err := rawdb.ReadBlockStrict(db, num)
 	if err != nil {
 		return nil, err
@@ -5435,11 +5778,23 @@ func scanHotLogsAtBlock(db *rawdb.ChainDB, num uint64, filter jsonrpc.LogFilter)
 		}
 		return nil, err
 	}
+	if bloom != nil {
+		bloom.record(num, blockHash, solidified, infos)
+	}
 
 	logs := make([]*jsonrpc.RPCLog, 0)
 	logIndex := uint64(0)
 	txs := block.Transactions()
+	blockNumHex := fastHexUint64(num)
+	blockHashHex := fastHexHash(blockHash)
+	var estBytes int64
 	for txIdx, info := range infos {
+		if txIdx&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		var txHashHex, txIdxHex string
 		for _, l := range info.Log {
 			thisIndex := logIndex
 			logIndex++
@@ -5459,56 +5814,75 @@ func scanHotLogsAtBlock(db *rawdb.ChainDB, num uint64, filter jsonrpc.LogFilter)
 			if !matchTopics(filter.Topics, l.Topics) {
 				continue
 			}
-
-			topics := make([]string, len(l.Topics))
-			for i, topic := range l.Topics {
-				topics[i] = fmt.Sprintf("0x%064x", topic)
+			if txHashHex == "" {
+				txHash := tcommon.Hash{}
+				if txIdx < len(txs) {
+					txHash = txs[txIdx].Hash()
+				}
+				txHashHex = fastHexHash(txHash)
+				txIdxHex = fastHexUint64(uint64(txIdx))
 			}
-			txHash := tcommon.Hash{}
-			if txIdx < len(txs) {
-				txHash = txs[txIdx].Hash()
-			}
-			addrStart := 0
-			if len(l.Address) > 20 {
-				addrStart = len(l.Address) - 20
-			}
-			logs = append(logs, &jsonrpc.RPCLog{
-				Address:          fmt.Sprintf("0x%x", l.Address[addrStart:]),
-				Topics:           topics,
-				Data:             fmt.Sprintf("0x%x", l.Data),
-				BlockNumber:      fmt.Sprintf("0x%x", num),
-				TransactionHash:  "0x" + hex.EncodeToString(txHash[:]),
-				TransactionIndex: fmt.Sprintf("0x%x", txIdx),
-				BlockHash:        "0x" + hex.EncodeToString(blockHash[:]),
-				LogIndex:         fmt.Sprintf("0x%x", thisIndex),
+			rpcLog := &jsonrpc.RPCLog{
+				Address:          rpcLogAddress(l.Address),
+				Topics:           rpcLogTopics(l.Topics),
+				Data:             fastHexBytes(l.Data),
+				BlockNumber:      blockNumHex,
+				TransactionHash:  txHashHex,
+				TransactionIndex: txIdxHex,
+				BlockHash:        blockHashHex,
+				LogIndex:         fastHexUint64(thisIndex),
 				Removed:          false,
-			})
+			}
+			if filter.MaxResponseBytes > 0 {
+				estBytes += int64(estimateRPCLogJSONBytes(rpcLog))
+				if estBytes > int64(filter.MaxResponseBytes) {
+					return nil, jsonrpc.ErrResponseTooLarge
+				}
+			}
+			logs = append(logs, rpcLog)
 		}
 	}
 	return logs, nil
 }
 
 func (b *TronBackend) getLogsFromColdEventLogs(fromBlock, toBlock uint64, filter jsonrpc.LogFilter) ([]*jsonrpc.RPCLog, bool, error) {
+	var estBytes int64
+	return b.getLogsFromColdEventLogsContext(context.Background(), fromBlock, toBlock, filter, &estBytes)
+}
+
+func (b *TronBackend) getLogsFromColdEventLogsContext(ctx context.Context, fromBlock, toBlock uint64, filter jsonrpc.LogFilter, estBytes *int64) ([]*jsonrpc.RPCLog, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
+	}
 	db := b.chain.chaindb
 	coldFilter := rawdb.EventLogFilter{
 		Addresses: filter.Addresses,
 		Topics:    filter.Topics,
 	}
 	logs := make([]*jsonrpc.RPCLog, 0)
+	var running int64
+	if estBytes != nil {
+		running = *estBytes
+	}
+	var seen uint64
 	covered, err := db.IterateAuthenticatedEventLogs(fromBlock, toBlock, coldFilter, func(row rawdb.EventLog) (bool, error) {
-		if row.BlockNum < fromBlock || row.BlockNum > toBlock {
-			return true, nil
+		seen++
+		if seen&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 		}
 		if filter.BlockHash != nil && row.BlockHash != *filter.BlockHash {
 			return true, nil
 		}
-		if row.Log == nil {
-			return false, fmt.Errorf("cold event log row block=%d tx=%d log=%d is nil", row.BlockNum, row.TxIndex, row.LogIndex)
+		rpcLog := rpcLogFromColdEventLog(row)
+		if filter.MaxResponseBytes > 0 {
+			running += int64(estimateRPCLogJSONBytes(rpcLog))
+			if running > int64(filter.MaxResponseBytes) {
+				return false, jsonrpc.ErrResponseTooLarge
+			}
 		}
-		if !coldEventLogPayloadMatchesFilter(row.Log, filter) {
-			return true, nil
-		}
-		logs = append(logs, rpcLogFromColdEventLog(row))
+		logs = append(logs, rpcLog)
 		return true, nil
 	})
 	if err != nil {
@@ -5517,24 +5891,78 @@ func (b *TronBackend) getLogsFromColdEventLogs(fromBlock, toBlock uint64, filter
 	if !covered {
 		return nil, false, nil
 	}
+	if estBytes != nil {
+		*estBytes = running
+	}
 	return logs, true, nil
 }
 
-func coldEventLogPayloadMatchesFilter(log *corepb.TransactionInfo_Log, filter jsonrpc.LogFilter) bool {
-	if len(filter.Addresses) > 0 {
-		addr := logAddressFromRaw(log.GetAddress())
-		matched := false
-		for _, candidate := range filter.Addresses {
-			if candidate.AccountID() == addr.AccountID() {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false
-		}
+func estimateRPCLogJSONBytes(l *jsonrpc.RPCLog) int {
+	if l == nil {
+		return 4
 	}
-	return matchTopics(filter.Topics, log.GetTopics())
+	// Strict lower bound for json.Marshal(RPCLog) inside a JSON array.
+	// Fixed JSON keys, quotes, colons, delimiters, and "removed":false total
+	// 161 bytes; 160 guarantees we never reject a valid response within budget.
+	n := 160 +
+		len(l.Address) +
+		len(l.Data) +
+		len(l.BlockNumber) +
+		len(l.BlockTimestamp) +
+		len(l.TransactionHash) +
+		len(l.TransactionIndex) +
+		len(l.BlockHash) +
+		len(l.LogIndex)
+	if len(l.Topics) > 0 {
+		for _, t := range l.Topics {
+			n += len(t) + 2
+		}
+		n += len(l.Topics) - 1
+	}
+	return n
+}
+
+func fastHexUint64(v uint64) string {
+	return "0x" + strconv.FormatUint(v, 16)
+}
+
+func fastHexBytes(b []byte) string {
+	if len(b) == 0 {
+		return "0x"
+	}
+	buf := make([]byte, 2+len(b)*2)
+	buf[0] = '0'
+	buf[1] = 'x'
+	hex.Encode(buf[2:], b)
+	return string(buf)
+}
+
+func fastHexHash(h tcommon.Hash) string {
+	var buf [66]byte
+	buf[0] = '0'
+	buf[1] = 'x'
+	hex.Encode(buf[2:], h[:])
+	return string(buf[:])
+}
+
+func fastHexTopic(topic []byte) string {
+	hexLen := len(topic) * 2
+	if hexLen <= 64 {
+		var buf [66]byte
+		buf[0] = '0'
+		buf[1] = 'x'
+		pad := 64 - hexLen
+		for i := 0; i < pad; i++ {
+			buf[2+i] = '0'
+		}
+		hex.Encode(buf[2+pad:], topic)
+		return string(buf[:])
+	}
+	buf := make([]byte, 2+hexLen)
+	buf[0] = '0'
+	buf[1] = 'x'
+	hex.Encode(buf[2:], topic)
+	return string(buf)
 }
 
 func rpcLogFromColdEventLog(row rawdb.EventLog) *jsonrpc.RPCLog {
@@ -5542,22 +5970,28 @@ func rpcLogFromColdEventLog(row rawdb.EventLog) *jsonrpc.RPCLog {
 	return &jsonrpc.RPCLog{
 		Address:          rpcLogAddress(log.GetAddress()),
 		Topics:           rpcLogTopics(log.GetTopics()),
-		Data:             fmt.Sprintf("0x%x", log.GetData()),
-		BlockNumber:      fmt.Sprintf("0x%x", row.BlockNum),
-		TransactionHash:  "0x" + hex.EncodeToString(row.TxHash[:]),
-		TransactionIndex: fmt.Sprintf("0x%x", row.TxIndex),
-		BlockHash:        "0x" + hex.EncodeToString(row.BlockHash[:]),
-		LogIndex:         fmt.Sprintf("0x%x", row.LogIndex),
+		Data:             fastHexBytes(log.GetData()),
+		BlockNumber:      fastHexUint64(row.BlockNum),
+		TransactionHash:  fastHexHash(row.TxHash),
+		TransactionIndex: fastHexUint64(row.TxIndex),
+		BlockHash:        fastHexHash(row.BlockHash),
+		LogIndex:         fastHexUint64(row.LogIndex),
 		Removed:          false,
 	}
 }
 
 func rpcLogAddress(raw []byte) string {
-	addrStart := 0
 	if len(raw) > 20 {
-		addrStart = len(raw) - 20
+		raw = raw[len(raw)-20:]
 	}
-	return fmt.Sprintf("0x%x", raw[addrStart:])
+	if len(raw) == 20 {
+		var buf [42]byte
+		buf[0] = '0'
+		buf[1] = 'x'
+		hex.Encode(buf[2:], raw)
+		return string(buf[:])
+	}
+	return fastHexBytes(raw)
 }
 
 func logAddressFromRaw(raw []byte) tcommon.Address {
@@ -5570,7 +6004,7 @@ func logAddressFromRaw(raw []byte) tcommon.Address {
 func rpcLogTopics(rawTopics [][]byte) []string {
 	topics := make([]string, len(rawTopics))
 	for i, topic := range rawTopics {
-		topics[i] = fmt.Sprintf("0x%064x", topic)
+		topics[i] = fastHexTopic(topic)
 	}
 	return topics
 }
@@ -5656,15 +6090,21 @@ func newSectionBloomLogMatcher(db *rawdb.ChainDB, filter jsonrpc.LogFilter) *sec
 }
 
 func (m *sectionBloomLogMatcher) mayContain(blockNum uint64) (bool, error) {
+	may, _, err := m.mayContainKnown(blockNum)
+	return may, err
+}
+
+func (m *sectionBloomLogMatcher) mayContainKnown(blockNum uint64) (bool, bool, error) {
 	section := blockNum / rawdb.SectionBloomBlockPerSection
 	blockOffset := blockNum % rawdb.SectionBloomBlockPerSection
+	allKnown := true
 	for _, group := range m.groups {
 		groupMayMatch := false
 		groupUnknown := false
 		for _, itemBits := range group {
 			match, known, err := m.itemMayContain(section, blockOffset, itemBits)
 			if err != nil {
-				return false, err
+				return false, false, err
 			}
 			if !known {
 				groupUnknown = true
@@ -5675,12 +6115,16 @@ func (m *sectionBloomLogMatcher) mayContain(blockNum uint64) (bool, error) {
 				break
 			}
 		}
-		if groupMayMatch || groupUnknown {
+		if groupMayMatch {
 			continue
 		}
-		return false, nil
+		if groupUnknown {
+			allKnown = false
+			continue
+		}
+		return false, true, nil
 	}
-	return true, nil
+	return true, allKnown, nil
 }
 
 func (m *sectionBloomLogMatcher) itemMayContain(section, blockOffset uint64, bitIndexes [3]uint64) (match bool, known bool, err error) {

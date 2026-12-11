@@ -545,7 +545,7 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 				domain:     entry.query.Domain,
 				key:        string(entry.query.Key),
 			}
-			res := cache.lookup(cacheGen, ck, fromTxNum, effectiveTo)
+			res := cache.lookupForHydrateMinTx(cacheGen, ck, fromTxNum, effectiveTo, coldHydrateMinTxNum(ctx))
 			if res.resolved {
 				entry.first = res.hit
 				continue

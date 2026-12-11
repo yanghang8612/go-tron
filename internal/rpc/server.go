@@ -52,6 +52,9 @@ type Server struct {
 	batchItemLimit       int
 	batchResponseLimit   int
 	batchItemRateLimiter func(context.Context) error
+	batchConcurrency     int
+	batchParallelSafe    func(method string) bool
+	batchContextWrapper  func(context.Context) (context.Context, func())
 	httpBodyLimit        int
 	wsReadLimit          int64
 }
@@ -88,6 +91,21 @@ func (s *Server) SetBatchLimits(itemLimit, maxResponseSize int) {
 // non-nil error terminates the batch and responds to remaining calls with that error.
 func (s *Server) SetBatchItemRateLimiter(fn func(context.Context) error) {
 	s.batchItemRateLimiter = fn
+}
+
+// SetBatchConcurrency enables bounded parallel execution of JSON-RPC batches
+// whose items all satisfy parallelSafe (or all non-subscription calls when
+// parallelSafe is nil). Values <= 1 preserve sequential execution.
+func (s *Server) SetBatchConcurrency(workers int, parallelSafe func(method string) bool) {
+	s.batchConcurrency = workers
+	s.batchParallelSafe = parallelSafe
+}
+
+// SetBatchContextWrapper installs an optional callback that derives a shared
+// context for the lifetime of a multi-item batch and returns a cleanup func
+// invoked when the batch finishes.
+func (s *Server) SetBatchContextWrapper(fn func(context.Context) (context.Context, func())) {
+	s.batchContextWrapper = fn
 }
 
 // SetHTTPBodyLimit sets the size limit for HTTP requests.
@@ -132,9 +150,12 @@ func (s *Server) ServeCodec(codec ServerCodec, options CodecOption) {
 	defer s.untrackCodec(codec)
 
 	cfg := &clientConfig{
-		idgen:              s.idgen,
-		batchItemLimit:     s.batchItemLimit,
-		batchResponseLimit: s.batchResponseLimit,
+		idgen:               s.idgen,
+		batchItemLimit:      s.batchItemLimit,
+		batchResponseLimit:  s.batchResponseLimit,
+		batchConcurrency:    s.batchConcurrency,
+		batchParallelSafe:   s.batchParallelSafe,
+		batchContextWrapper: s.batchContextWrapper,
 	}
 	c := initClient(codec, &s.services, cfg)
 	<-codec.closed()
@@ -171,6 +192,9 @@ func (s *Server) serveSingleRequest(ctx context.Context, codec ServerCodec) {
 	h := newHandler(ctx, codec, s.idgen, &s.services, s.batchItemLimit, s.batchResponseLimit)
 	h.allowSubscribe = false
 	h.batchItemRateLimiter = s.batchItemRateLimiter
+	h.batchConcurrency = s.batchConcurrency
+	h.batchParallelSafe = s.batchParallelSafe
+	h.batchContextWrapper = s.batchContextWrapper
 	defer h.close(io.EOF, nil)
 
 	reqs, batch, err := codec.readBatch()

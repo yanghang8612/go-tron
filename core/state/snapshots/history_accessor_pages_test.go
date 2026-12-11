@@ -291,7 +291,7 @@ func TestHistoryFramedHeaderDescriptorLifetime(t *testing.T) {
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if r.framedHeader != nil {
+	if r.framedHeader.Load() != nil {
 		t.Fatal("parsed metadata survived close")
 	}
 	if _, err := decodeStateDomainChangeBinaryAccessorV7Header(r, uint64(len(data))); !errors.Is(err, os.ErrClosed) {
@@ -306,7 +306,7 @@ func TestHistoryFramedHeaderDescriptorLifetime(t *testing.T) {
 	if _, err := decodeStateDomainChangeBinaryAccessorV7Header(fresh, uint64(len(data))); err == nil {
 		t.Fatal("new descriptor accepted changed physical header")
 	}
-	if fresh.framedHeader != nil {
+	if fresh.framedHeader.Load() != nil {
 		t.Fatal("failed validation cached metadata")
 	}
 }

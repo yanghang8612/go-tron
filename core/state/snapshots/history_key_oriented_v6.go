@@ -31,9 +31,40 @@ func writeStateDomainChangeBinaryV6DictionaryCommitment(w io.Writer, digest [sha
 	return err
 }
 
+func cachedV6DictionaryEntry(r io.ReaderAt) *cachedAccessorReader {
+	for {
+		switch v := r.(type) {
+		case contextReaderAt:
+			r = v.r
+		case *stateDomainChangeHistoryReader:
+			if v == nil {
+				return nil
+			}
+			r = v.historySegmentReader
+		case *borrowedHistorySegmentReader:
+			if v == nil || v.closed.Load() {
+				return nil
+			}
+			return v.entry
+		default:
+			return nil
+		}
+	}
+}
+
 func readStateDomainChangeBinaryV6DictionaryCommitment(r io.ReaderAt) ([sha256.Size]byte, error) {
+	entry := cachedV6DictionaryEntry(r)
+	if entry != nil {
+		if cached := entry.v6DictDigest.Load(); cached != nil {
+			return *cached, nil
+		}
+	}
 	var digest [sha256.Size]byte
 	_, err := r.ReadAt(digest[:], stateDomainChangeBinaryHeaderSize)
+	if err == nil && entry != nil {
+		stored := digest
+		entry.v6DictDigest.Store(&stored)
+	}
 	return digest, err
 }
 
