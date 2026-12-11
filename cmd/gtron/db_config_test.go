@@ -4,13 +4,26 @@ import (
 	"flag"
 	"testing"
 
+	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/urfave/cli/v2"
 )
 
 func makeDBFlagSet(t *testing.T, argv []string) *cli.Context {
 	t.Helper()
 	app := cli.NewApp()
-	app.Flags = []cli.Flag{dbCacheFlag, dbHandlesFlag, dbMemtableFlag, dbTargetFileSizeFlag, dbLBaseMaxSizeFlag, dbL0CompactionFlag, dbL0StopFlag, stateTrieCacheFlag, stateCodeCacheFlag}
+	app.Flags = []cli.Flag{
+		dbCacheFlag,
+		dbHandlesFlag,
+		dbMemtableFlag,
+		dbTargetFileSizeFlag,
+		dbLBaseMaxSizeFlag,
+		dbL0CompactionFlag,
+		dbL0StopFlag,
+		stateTrieCacheFlag,
+		stateCodeCacheFlag,
+		stateStoragePreimagesFlag,
+		stateStoragePreimagesCacheFlag,
+	}
 	set := flag.NewFlagSet("test", flag.ContinueOnError)
 	for _, f := range app.Flags {
 		if err := f.Apply(set); err != nil {
@@ -170,5 +183,48 @@ func TestMakeStateDatabaseConfigCodeCacheOverrideAndDisable(t *testing.T) {
 	}
 	if cfg.CodeCacheSizeBytes != 0 {
 		t.Fatalf("disabled code cache=%d, want 0", cfg.CodeCacheSizeBytes)
+	}
+}
+
+func TestMakeStateDatabaseConfigStoragePreimages(t *testing.T) {
+	ctx := makeDBFlagSet(t, nil)
+	cfg, err := makeStateDatabaseConfig(ctx)
+	if err != nil {
+		t.Fatalf("defaults: %v", err)
+	}
+	if cfg.RecordStoragePreimages || cfg.StoragePreimageCacheSizeBytes != 0 {
+		t.Fatalf("defaults: record=%v cache=%d, want false/0", cfg.RecordStoragePreimages, cfg.StoragePreimageCacheSizeBytes)
+	}
+
+	ctx = makeDBFlagSet(t, []string{"--state.storage-preimages"})
+	cfg, err = makeStateDatabaseConfig(ctx)
+	if err != nil {
+		t.Fatalf("enabled default cache: %v", err)
+	}
+	if !cfg.RecordStoragePreimages || cfg.StoragePreimageCacheSizeBytes != state.DefaultStoragePreimageCacheSizeBytes {
+		t.Fatalf("enabled default: record=%v cache=%d, want true/%d", cfg.RecordStoragePreimages, cfg.StoragePreimageCacheSizeBytes, state.DefaultStoragePreimageCacheSizeBytes)
+	}
+
+	ctx = makeDBFlagSet(t, []string{"--state.storage-preimages", "--state.storage-preimages.cache", "64"})
+	cfg, err = makeStateDatabaseConfig(ctx)
+	if err != nil {
+		t.Fatalf("enabled 64MiB cache: %v", err)
+	}
+	if !cfg.RecordStoragePreimages || cfg.StoragePreimageCacheSizeBytes != 64*1024*1024 {
+		t.Fatalf("enabled 64MiB: record=%v cache=%d, want true/64MiB", cfg.RecordStoragePreimages, cfg.StoragePreimageCacheSizeBytes)
+	}
+
+	ctx = makeDBFlagSet(t, []string{"--state.storage-preimages", "--state.storage-preimages.cache", "0"})
+	cfg, err = makeStateDatabaseConfig(ctx)
+	if err != nil {
+		t.Fatalf("enabled zero cache: %v", err)
+	}
+	if !cfg.RecordStoragePreimages || cfg.StoragePreimageCacheSizeBytes != state.DisableStoragePreimageCache {
+		t.Fatalf("enabled zero cache: record=%v cache=%d, want true/%d", cfg.RecordStoragePreimages, cfg.StoragePreimageCacheSizeBytes, state.DisableStoragePreimageCache)
+	}
+
+	ctx = makeDBFlagSet(t, []string{"--state.storage-preimages.cache", "-1"})
+	if _, err := makeStateDatabaseConfig(ctx); err == nil {
+		t.Fatal("expected negative --state.storage-preimages.cache to fail")
 	}
 }

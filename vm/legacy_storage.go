@@ -182,6 +182,12 @@ func (c *legacyStorageCache) hasDirtyPhysicalCollision() bool {
 }
 
 func (c *legacyStorageCache) commit(publish func(legacyStorageRow) error) error {
+	return c.commitWithSlot(func(_ tcommon.Hash, row legacyStorageRow) error {
+		return publish(row)
+	})
+}
+
+func (c *legacyStorageCache) commitWithSlot(publish func(slot tcommon.Hash, row legacyStorageRow) error) error {
 	if len(c.dirtySlots) == 0 {
 		return nil
 	}
@@ -192,7 +198,7 @@ func (c *legacyStorageCache) commit(publish func(legacyStorageRow) error) error 
 		for _, slot := range c.dirtySlots {
 			row := c.rows[slot]
 			if row.dirty {
-				if err := publish(row); err != nil {
+				if err := publish(slot, row); err != nil {
 					return err
 				}
 			}
@@ -218,7 +224,7 @@ func (c *legacyStorageCache) commit(publish func(legacyStorageRow) error) error 
 	for _, slot := range hm.iterationOrder() {
 		row := c.rows[slot]
 		if row.dirty {
-			if err := publish(row); err != nil {
+			if err := publish(slot, row); err != nil {
 				return err
 			}
 		}
@@ -430,14 +436,14 @@ func (tvm *TVM) enterLegacyStorageFrame(snapshot int, outErr *error) func() {
 						if !row.dirty {
 							continue
 						}
-						if err = committer.WriteRow(row.key, row.value, row.initialValue, row.hasBefore, row.before32, row.beforeNon32); err != nil {
+						if err = committer.WriteRowWithSlot(slot, row.key, row.value, row.initialValue, row.hasBefore, row.before32, row.beforeNon32); err != nil {
 							break
 						}
 					}
 				} else {
 					committer := tvm.StateDB.BeginLegacyTVMStorageCommit(cache.addr, false)
-					err = cache.commit(func(row legacyStorageRow) error {
-						return committer.WriteRow(row.key, row.value, row.initialValue, row.hasBefore, row.before32, row.beforeNon32)
+					err = cache.commitWithSlot(func(slot tcommon.Hash, row legacyStorageRow) error {
+						return committer.WriteRowWithSlot(slot, row.key, row.value, row.initialValue, row.hasBefore, row.before32, row.beforeNon32)
 					})
 				}
 				if err != nil {

@@ -24,6 +24,7 @@ const (
 	PhysicalKeyFamilyKVLatest
 	PhysicalKeyFamilyKVGeneration
 	PhysicalKeyFamilyStateCode
+	PhysicalKeyFamilyStoragePreimage
 	PhysicalKeyFamilyStateTxRange
 	PhysicalKeyFamilyStateChangeSet
 	PhysicalKeyFamilyStateChangeIndex
@@ -48,6 +49,8 @@ func PhysicalKeyFamilyName(family PhysicalKeyFamily) string {
 		return "kv_generation"
 	case PhysicalKeyFamilyStateCode:
 		return "state_code"
+	case PhysicalKeyFamilyStoragePreimage:
+		return "storage_preimage"
 	case PhysicalKeyFamilyStateTxRange:
 		return "state_tx_range"
 	case PhysicalKeyFamilyStateChangeSet:
@@ -191,7 +194,7 @@ func DecodeLegacyHistoryPayloadKey(epoch uint64, key []byte) ([]byte, error) {
 	return bytes.Clone(key[len(prefix):]), nil
 }
 
-// DiskSpaceObservationRanges returns independently owned bounds for the twelve
+// DiskSpaceObservationRanges returns independently owned bounds for the thirteen
 // primary hot database families. Keeping the prefixes here makes the physical
 // layout a schema concern; collectors must not reconstruct it themselves.
 func DiskSpaceObservationRanges() []PhysicalSpaceRange {
@@ -203,6 +206,7 @@ func DiskSpaceObservationRanges() []PhysicalSpaceRange {
 		{"account_kv_latest", stateKVLatestPrefix},
 		{"kv_generation", stateKVGenerationPrefix},
 		{"state_code", stateCodePrefix},
+		{"storage_preimage", stateStoragePreimagePrefix},
 		// Includes legacy branches, generation-specific deltas, commitment
 		// domain rows, and the base/rotation/engine singleton markers.
 		{"commitment", []byte("state-commitment-")},
@@ -245,6 +249,7 @@ func HotMaintenanceRanges() []PhysicalSpaceRange {
 		{"state_kv_latest", stateKVLatestPrefix},
 		{"state_kv_generation", stateKVGenerationPrefix},
 		{"state_account_latest", stateAccountLatestPrefix},
+		{"state_storage_preimage", stateStoragePreimagePrefix},
 		{"commitment_branch", stateCommitmentBranchPrefix},
 		{"commitment_branch_delta", stateCommitmentBranchDeltaPrefix},
 		{"commitment_domain", stateCommitmentDomainPrefix},
@@ -310,6 +315,8 @@ func ClassifyPhysicalKeyString(key string) PhysicalKeyFamily {
 		return PhysicalKeyFamilyKVGeneration
 	case strings.HasPrefix(key, "state-code-v1-"):
 		return PhysicalKeyFamilyStateCode
+	case strings.HasPrefix(key, "sp1-"):
+		return PhysicalKeyFamilyStoragePreimage
 	case strings.HasPrefix(key, "state-tx-range-v1-"):
 		return PhysicalKeyFamilyStateTxRange
 	case strings.HasPrefix(key, "state-changeset-v2-"):
@@ -567,6 +574,17 @@ var (
 	// Key:   state-code-v1- || code_hash32
 	// Value: contract bytecode
 	stateCodePrefix = []byte("state-code-v1-")
+
+	// stateStoragePreimagePrefix stores opt-in reverse mappings from physical
+	// ContractStorage row keys (32-byte legacy or 48-byte Proposal 99/102
+	// optimized keys) back to their original 32-byte TVM storage slots.
+	//
+	// Key:   sp1- || owner AccountID20 || generation u64 BE || physicalRowKey (32B or 48B)
+	// Value: rawSlot (32B)
+	//
+	// Derived side-table: never enters MuHash3072, never enters state changesets
+	// or cold history snapshots, and never affects java-tron consensus parity.
+	stateStoragePreimagePrefix = []byte("sp1-")
 
 	// stageProgressPrefix stores Erigon-style staged-sync progress. Stages are
 	// monotonic per canonical execution pipeline and are rewindable metadata on

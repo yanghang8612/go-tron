@@ -14,8 +14,8 @@ import (
 
 func TestDiskSpaceObservationRangesCoverFamilies(t *testing.T) {
 	ranges := DiskSpaceObservationRanges()
-	if len(ranges) != 12 {
-		t.Fatalf("range count = %d, want 12", len(ranges))
+	if len(ranges) != 13 {
+		t.Fatalf("range count = %d, want 13", len(ranges))
 	}
 	cases := []struct {
 		key, family string
@@ -24,6 +24,7 @@ func TestDiskSpaceObservationRangesCoverFamilies(t *testing.T) {
 		{"kv3-\x00owner\xff", "account_kv_latest"},
 		{"state-kv-generation-v2-\x00owner\xff", "kv_generation"},
 		{"state-code-v1-\x00hash\xff", "state_code"},
+		{"sp1-\x00owner\xff", "storage_preimage"},
 		{"state-commitment-branch-v1-\x00\xff", "commitment"},
 		{"state-commitment-branch-delta-v1-\x00\xff", "commitment"},
 		{"state-commitment-branch-base-v1", "commitment"},

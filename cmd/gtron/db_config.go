@@ -118,9 +118,24 @@ func makeStateDatabaseConfig(ctx *cli.Context) (state.DatabaseConfig, error) {
 	if codeCacheMiB < 0 {
 		return state.DatabaseConfig{}, fmt.Errorf("--state.code.cache must be >= 0")
 	}
+	recordStoragePreimages := ctx.Bool("state.storage-preimages")
+	storagePreimagesCacheMiB := intFlagOrDefault(ctx, "state.storage-preimages.cache", stateStoragePreimagesCacheFlag.Value)
+	if storagePreimagesCacheMiB < 0 {
+		return state.DatabaseConfig{}, fmt.Errorf("--state.storage-preimages.cache must be >= 0")
+	}
+	storagePreimagesCacheBytes := 0
+	if recordStoragePreimages {
+		if storagePreimagesCacheMiB == 0 {
+			storagePreimagesCacheBytes = state.DisableStoragePreimageCache
+		} else {
+			storagePreimagesCacheBytes = storagePreimagesCacheMiB * 1024 * 1024
+		}
+	}
 	return state.DatabaseConfig{
-		CleanTrieCacheSizeBytes: trieCacheMiB * 1024 * 1024,
-		CodeCacheSizeBytes:      codeCacheMiB * 1024 * 1024,
+		CleanTrieCacheSizeBytes:       trieCacheMiB * 1024 * 1024,
+		CodeCacheSizeBytes:            codeCacheMiB * 1024 * 1024,
+		RecordStoragePreimages:        recordStoragePreimages,
+		StoragePreimageCacheSizeBytes: storagePreimagesCacheBytes,
 	}, nil
 }
 

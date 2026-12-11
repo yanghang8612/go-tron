@@ -195,6 +195,7 @@ func repairMainnetCOSTMissedReward(statedb *state.StateDB, blockNum uint64, bloc
 	if err := statedb.WriteLegacyTVMStorageRow(mainnetCOSTMissedRewardContract, row, mainnetCOSTMissedRewardStorageValue, nil); err != nil {
 		return false
 	}
+	statedb.RecordContractStoragePreimage(mainnetCOSTMissedRewardContract, row[:], mainnetCOSTMissedRewardStorageSlot)
 	statedb.AddBalance(mainnetCOSTMissedRewardRecipient, mainnetCOSTMissedRewardAmount)
 	statedb.AddBalance(mainnetCOSTMissedRewardContract, -mainnetCOSTMissedRewardAmount)
 	statedb.AddBalance(mainnetCOSTMissedRewardPayer, -mainnetCOSTMissedRewardEnergyFee)
@@ -1528,6 +1529,7 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 					writeSeal.markMatched()
 					statedb.FinalizeTransaction()
 					statedb.AppendBalanceTraceTransaction(writeSeal.balanceTrace)
+					statedb.RecordStoragePreimages(writeSeal.storagePreimages)
 					if collectTxInfos {
 						txInfos[i] = writeSeal.info
 					}
@@ -1650,6 +1652,7 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 				writeSeal.markMatched()
 				statedb.FinalizeTransaction()
 				statedb.AppendBalanceTraceTransaction(writeSeal.balanceTrace)
+				statedb.RecordStoragePreimages(writeSeal.storagePreimages)
 				if collectTxInfos {
 					txInfos[i] = writeSeal.info
 				}
@@ -1774,6 +1777,7 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 					writeSeal.markMatched()
 					statedb.FinalizeTransaction()
 					statedb.AppendBalanceTraceTransaction(writeSeal.balanceTrace)
+					statedb.RecordStoragePreimages(writeSeal.storagePreimages)
 					if collectTxInfos {
 						txInfos[i] = writeSeal.info
 					}
@@ -1908,6 +1912,7 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 				writeSeal.markMatched()
 				statedb.FinalizeTransaction()
 				statedb.AppendBalanceTraceTransaction(writeSeal.balanceTrace)
+				statedb.RecordStoragePreimages(writeSeal.storagePreimages)
 				if collectTxInfos {
 					txInfos[i] = writeSeal.info
 				}

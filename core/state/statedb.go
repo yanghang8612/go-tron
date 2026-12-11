@@ -281,6 +281,13 @@ type StateDB struct {
 	domainChangeNoJournalAccounts []accountFinalDomainTouch
 	domainChangeNoJournalKVs      []kvFinalDomainTouch
 
+	// storagePreimages buffers opt-in physical-row-key -> raw-32B-slot reverse
+	// mappings for the current uncommitted block. Entries recorded during
+	// transaction execution are journaled via storagePreimageChange so reverted
+	// calls/transactions roll them back cleanly before Commit flushes them to
+	// chaindata under the sp1- prefix.
+	storagePreimages []StoragePreimageRecord
+
 	dynProps *DynamicProperties
 
 	// transactionAccess is installed only around canonical transaction
@@ -3972,6 +3979,10 @@ func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
 	}
 	s.journal.append(s.journal.allocStorageChange(addr, key, prev, prevExists, prevDirty))
 	obj.setStorageValue(key, value, true)
+	if s.shouldCaptureStoragePreimages() {
+		rowKey := s.storageRowKeyForObject(obj, key)
+		s.recordStoragePreimage(addr, obj.accountKVGeneration, rowKey[:], key)
+	}
 	// A write to zero leaves a present-zero row that FinalizeTransaction must
 	// flip to non-existent; record the address so the boundary scan can skip
 	// untouched objects. (Non-zero writes here are harmless no-ops there.)
@@ -4921,6 +4932,9 @@ func (s *StateDB) prepareAccountCommitPlanWithArena(addr tcommon.Address, obj *s
 			value := obj.storage[key].value
 			origin := obj.dirtyStorage[key]
 			rowKey := s.storageRowKey(addr, key)
+			if s.shouldCaptureStoragePreimages() {
+				s.recordStoragePreimageForCommit(addr, obj.accountKVGeneration, rowKey[:], key)
+			}
 			if origin.loaded {
 				staged := s.stageStorageCommitWithPrevArena(obj, rowKey, value, value == (tcommon.Hash{}), origin, storageKeyArena)
 				if staged {
@@ -5551,6 +5565,14 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 			}
 			return tcommon.Hash{}, stats, err
 		}
+	}
+	if err := s.flushStoragePreimages(); err != nil {
+		if scope != nil {
+			scope.discard()
+		} else {
+			s.clearLegacyStorageRowCache()
+		}
+		return tcommon.Hash{}, stats, err
 	}
 	mark(&stats.FlatFlush)
 
@@ -6328,6 +6350,7 @@ func (s *StateDB) resetJournal() {
 	s.snapshots = s.snapshots[:0]
 	s.balanceTraceSnapshots = s.balanceTraceSnapshots[:0]
 	clear(s.accountJournalPos)
+	s.resetStoragePreimages()
 }
 
 // journalWitness records the current witness state for revert.

@@ -531,6 +531,15 @@ var (
 		Usage: "Immutable contract bytecode cache size in MiB (0 disables)",
 		Value: state.DefaultStateCodeCacheSizeBytes / (1024 * 1024),
 	}
+	stateStoragePreimagesFlag = &cli.BoolFlag{
+		Name:  "state.storage-preimages",
+		Usage: "Persist reverse mappings from physical ContractStorage row keys to original 32-byte TVM storage slots (sp1- prefix)",
+	}
+	stateStoragePreimagesCacheFlag = &cli.IntFlag{
+		Name:  "state.storage-preimages.cache",
+		Usage: "Dedup cache size in MiB for --state.storage-preimages (0 disables cross-block dedup)",
+		Value: state.DefaultStoragePreimageCacheSizeBytes / (1024 * 1024),
+	}
 	stateLatestCacheFlag = &cli.IntFlag{Name: "state.latest.cache", Usage: "Flat latest state/SLOAD read cache size in MiB (0 disables)", Value: 128}
 	configFileFlag       = &cli.StringFlag{
 		Name:  "config",
@@ -801,6 +810,8 @@ var app = &cli.App{
 		snapshotCatalogGraceFlag,
 		stateTrieCacheFlag,
 		stateCodeCacheFlag,
+		stateStoragePreimagesFlag,
+		stateStoragePreimagesCacheFlag,
 		stateLatestCacheFlag,
 		configFileFlag,
 		dbCacheFlag,
@@ -1360,11 +1371,22 @@ func gtron(ctx *cli.Context) error {
 		"trieCache", log.Bytes(uint64(stateDBConfig.CleanTrieCacheSizeBytes)),
 		"codeCache", log.Bytes(uint64(stateDBConfig.CodeCacheSizeBytes)),
 		"latestCache", log.Bytes(uint64(latestCacheBytes)),
+		"storagePreimages", stateDBConfig.RecordStoragePreimages,
 		"asyncCommit", asyncCommitDepth,
 		"parallelTransfer", parallelTransferEnabled,
 		"speculativeVM", parallelVMEnabled)
+	if !stateDBConfig.RecordStoragePreimages {
+		if hasPreimages, checkErr := rawdb.HasAnyStateStoragePreimages(db); checkErr == nil && hasPreimages {
+			nodeLog.Warn("Database contains contract storage preimages (sp1-) while --state.storage-preimages is disabled; new storage writes will not be recorded")
+		}
+	}
+	storagePreimagesCacheBytes := uint64(0)
+	if stateDBConfig.RecordStoragePreimages && stateDBConfig.StoragePreimageCacheSizeBytes > 0 {
+		storagePreimagesCacheBytes = uint64(stateDBConfig.StoragePreimageCacheSizeBytes)
+	}
 	nodeLog.Debug("Execution & state details",
 		"storageMode", "latest",
+		"storagePreimagesCache", log.Bytes(storagePreimagesCacheBytes),
 		"saveInternalTx", cfg.SaveInternalTx,
 		"saveFeaturedInternalTx", cfg.SaveFeaturedInternalTx,
 		"saveCancelAllUnfreezeV2Details", cfg.SaveCancelAllUnfreezeV2Details,

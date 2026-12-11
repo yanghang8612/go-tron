@@ -1,0 +1,398 @@
+package state
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"sync"
+
+	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/metrics"
+	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/types"
+)
+
+const (
+	// DefaultStoragePreimageCacheSizeBytes is the default memory budget for the
+	// fixed-size 2-way set-associative dedup cache used when opt-in contract
+	// storage preimage recording is enabled.
+	DefaultStoragePreimageCacheSizeBytes = 32 << 20
+
+	// DisableStoragePreimageCache may be passed in DatabaseConfig.StoragePreimageCacheSizeBytes
+	// when RecordStoragePreimages is true to explicitly disable cross-block
+	// deduplication while keeping preimage recording active.
+	DisableStoragePreimageCache = -1
+
+	storagePreimageCacheEntryBytes = 32 // 4 * uint64, pointer-free
+	storagePreimageCacheWays       = 2
+	storagePreimageMaxRetainedCap  = 4096
+)
+
+var (
+	storagePreimageWritesCounter    = metrics.NewRegisteredCounter("state/storage_preimage/writes", nil)
+	storagePreimageDedupHitsCounter = metrics.NewRegisteredCounter("state/storage_preimage/dedup_hits", nil)
+	storagePreimageBatchesCounter   = metrics.NewRegisteredCounter("state/storage_preimage/batches", nil)
+)
+
+// StoragePreimageRecord captures one committed reverse mapping from a physical
+// ContractStorage row key (32-byte legacy or 48-byte Proposal 99/102 optimized)
+// back to its original 32-byte TVM storage slot key.
+type StoragePreimageRecord struct {
+	Owner          tcommon.Address
+	Generation     uint64
+	PhysicalKeyLen uint8
+	PhysicalKey    [rawdb.StateStoragePreimageOptimizedKeyLen]byte
+	RawSlot        tcommon.Hash
+}
+
+type storagePreimageCacheEntry struct {
+	kLo uint64
+	kHi uint64
+	vLo uint64
+	vHi uint64
+}
+
+// storagePreimageCache is a pointer-free, fixed-size 2-way set-associative
+// deduplication table keyed by a 128-bit SHA-256 digest of (owner, generation,
+// physicalKey) and storing a 128-bit SHA-256 digest of rawSlot.
+//
+// Indexing solely by physical key ensures that if two distinct legacy V0 slots
+// collide on the same physical row key and overwrite each other across blocks
+// (slotA -> slotB -> slotA), updating the matching key slot in place prevents
+// stale fingerprints from falsely deduplicating a revert back to slotA.
+type storagePreimageCache struct {
+	mu      sync.Mutex
+	table   []storagePreimageCacheEntry
+	setMask uint64
+	closed  bool
+}
+
+func newStoragePreimageCache(sizeBytes int) *storagePreimageCache {
+	c := &storagePreimageCache{}
+	if sizeBytes <= 0 {
+		return c
+	}
+	const setBytes = storagePreimageCacheWays * storagePreimageCacheEntryBytes
+	maxSets := uint64(sizeBytes / setBytes)
+	if maxSets == 0 {
+		maxSets = 1
+	}
+	numSets := uint64(1)
+	for (numSets << 1) <= maxSets {
+		numSets <<= 1
+	}
+	c.table = make([]storagePreimageCacheEntry, numSets*storagePreimageCacheWays)
+	c.setMask = numSets - 1
+	return c
+}
+
+func (c *storagePreimageCache) close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.closed = true
+	c.table = nil
+	c.setMask = 0
+	c.mu.Unlock()
+}
+
+func computeStoragePreimageEntry(rec *StoragePreimageRecord) storagePreimageCacheEntry {
+	var keyBuf [tcommon.AccountIDLength + 8 + 1 + rawdb.StateStoragePreimageOptimizedKeyLen]byte
+	id := rec.Owner.AccountID()
+	copy(keyBuf[:tcommon.AccountIDLength], id[:])
+	off := tcommon.AccountIDLength
+	binary.BigEndian.PutUint64(keyBuf[off:off+8], rec.Generation)
+	off += 8
+	keyBuf[off] = rec.PhysicalKeyLen
+	off++
+	copy(keyBuf[off:off+int(rec.PhysicalKeyLen)], rec.PhysicalKey[:rec.PhysicalKeyLen])
+	off += int(rec.PhysicalKeyLen)
+
+	keyDigest := sha256.Sum256(keyBuf[:off])
+	valDigest := sha256.Sum256(rec.RawSlot[:])
+	kLo := binary.LittleEndian.Uint64(keyDigest[0:8])
+	kHi := binary.LittleEndian.Uint64(keyDigest[8:16])
+	if kLo == 0 && kHi == 0 {
+		// Reserve (0, 0) as the empty-slot sentinel.
+		kLo = 1
+	}
+	return storagePreimageCacheEntry{
+		kLo: kLo,
+		kHi: kHi,
+		vLo: binary.LittleEndian.Uint64(valDigest[0:8]),
+		vHi: binary.LittleEndian.Uint64(valDigest[8:16]),
+	}
+}
+
+func (c *storagePreimageCache) containsLocked(e storagePreimageCacheEntry) bool {
+	if len(c.table) == 0 {
+		return false
+	}
+	base := (e.kLo & c.setMask) * storagePreimageCacheWays
+	w0 := c.table[base]
+	if w0.kLo == e.kLo && w0.kHi == e.kHi {
+		return w0.vLo == e.vLo && w0.vHi == e.vHi
+	}
+	w1 := c.table[base+1]
+	if w1.kLo == e.kLo && w1.kHi == e.kHi {
+		// Promote on match (2-way LRU).
+		c.table[base] = w1
+		c.table[base+1] = w0
+		return w1.vLo == e.vLo && w1.vHi == e.vHi
+	}
+	return false
+}
+
+func (c *storagePreimageCache) insertLocked(e storagePreimageCacheEntry) {
+	if len(c.table) == 0 {
+		return
+	}
+	base := (e.kLo & c.setMask) * storagePreimageCacheWays
+	w0 := c.table[base]
+	if w0.kLo == e.kLo && w0.kHi == e.kHi {
+		c.table[base] = e
+		return
+	}
+	// Either way 1 matched the key (update in place + promote to way 0) or
+	// both ways missed (evict way 1, demote way 0, place new entry in way 0).
+	c.table[base] = e
+	c.table[base+1] = w0
+}
+
+type pendingStoragePreimageWrite struct {
+	idx   int
+	entry storagePreimageCacheEntry
+}
+
+func (c *storagePreimageCache) flushRecords(db ethdb.Database, records []StoragePreimageRecord) error {
+	if c == nil || db == nil || len(records) == 0 {
+		return nil
+	}
+
+	var candidates []pendingStoragePreimageWrite
+	if len(records) == 1 {
+		rec := &records[0]
+		if !validStoragePreimageRecord(rec) {
+			return nil
+		}
+		candidates = []pendingStoragePreimageWrite{{
+			idx:   0,
+			entry: computeStoragePreimageEntry(rec),
+		}}
+	} else {
+		// Coalesce within the block keeping the last writer per physical key.
+		seen := make(map[[2]uint64]struct{}, len(records))
+		candidates = make([]pendingStoragePreimageWrite, 0, len(records))
+		for i := len(records) - 1; i >= 0; i-- {
+			rec := &records[i]
+			if !validStoragePreimageRecord(rec) {
+				continue
+			}
+			entry := computeStoragePreimageEntry(rec)
+			k := [2]uint64{entry.kLo, entry.kHi}
+			if _, dup := seen[k]; dup {
+				continue
+			}
+			seen[k] = struct{}{}
+			candidates = append(candidates, pendingStoragePreimageWrite{
+				idx:   i,
+				entry: entry,
+			})
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	// Filter against the cross-block cache under a single lock acquisition.
+	toWrite := candidates[:0]
+	c.mu.Lock()
+	if !c.closed && len(c.table) > 0 {
+		for _, item := range candidates {
+			if !c.containsLocked(item.entry) {
+				toWrite = append(toWrite, item)
+			}
+		}
+	} else {
+		toWrite = candidates
+	}
+	c.mu.Unlock()
+
+	dedupHits := len(records) - len(toWrite)
+	if len(toWrite) == 0 {
+		if dedupHits > 0 {
+			storagePreimageDedupHitsCounter.Inc(int64(dedupHits))
+		}
+		return nil
+	}
+
+	batch := db.NewBatch()
+	var keyBuf [4 + tcommon.AccountIDLength + 8 + rawdb.StateStoragePreimageOptimizedKeyLen]byte
+	for _, item := range toWrite {
+		rec := &records[item.idx]
+		k := rawdb.AppendStateStoragePreimageKey(keyBuf[:0], rec.Owner, rec.Generation, rec.PhysicalKey[:rec.PhysicalKeyLen])
+		if err := batch.Put(k, rec.RawSlot[:]); err != nil {
+			return err
+		}
+	}
+	if err := batch.Write(); err != nil {
+		return err
+	}
+
+	// Only admit into the seen-cache after durable batch.Write() succeeds so a
+	// transient write error can never poison deduplication on retry.
+	c.mu.Lock()
+	if !c.closed && len(c.table) > 0 {
+		for _, item := range toWrite {
+			c.insertLocked(item.entry)
+		}
+	}
+	c.mu.Unlock()
+
+	storagePreimageWritesCounter.Inc(int64(len(toWrite)))
+	if dedupHits > 0 {
+		storagePreimageDedupHitsCounter.Inc(int64(dedupHits))
+	}
+	storagePreimageBatchesCounter.Inc(1)
+	return nil
+}
+
+func validStoragePreimageRecord(rec *StoragePreimageRecord) bool {
+	return rec != nil && (rec.PhysicalKeyLen == rawdb.StateStoragePreimageLegacyKeyLen ||
+		rec.PhysicalKeyLen == rawdb.StateStoragePreimageOptimizedKeyLen)
+}
+
+type storagePreimageChange struct {
+	state   *StateDB
+	prevLen int
+}
+
+func (c storagePreimageChange) revert(_ map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
+	if c.state == nil || c.prevLen < 0 || c.prevLen >= len(c.state.storagePreimages) {
+		return
+	}
+	clear(c.state.storagePreimages[c.prevLen:])
+	c.state.storagePreimages = c.state.storagePreimages[:c.prevLen]
+}
+
+// RecordStoragePreimagesEnabled reports whether the backing Database was
+// configured to persist physical-to-raw contract storage slot preimages.
+func (s *StateDB) RecordStoragePreimagesEnabled() bool {
+	return s != nil && s.db != nil && s.db.storagePreimages != nil
+}
+
+func (s *StateDB) shouldCaptureStoragePreimages() bool {
+	if s == nil || s.db == nil || s.db.storagePreimages == nil {
+		return false
+	}
+	if _, isHist := s.accountKVLatestReader.(historicalLatestView); isHist {
+		return false
+	}
+	return true
+}
+
+func makeStoragePreimageRecord(addr tcommon.Address, generation uint64, physicalKey []byte, rawSlot tcommon.Hash) (StoragePreimageRecord, bool) {
+	if len(physicalKey) != rawdb.StateStoragePreimageLegacyKeyLen && len(physicalKey) != rawdb.StateStoragePreimageOptimizedKeyLen {
+		return StoragePreimageRecord{}, false
+	}
+	rec := StoragePreimageRecord{
+		Owner:          addr,
+		Generation:     generation,
+		PhysicalKeyLen: uint8(len(physicalKey)),
+		RawSlot:        rawSlot,
+	}
+	copy(rec.PhysicalKey[:], physicalKey)
+	return rec, true
+}
+
+func (s *StateDB) recordStoragePreimage(addr tcommon.Address, generation uint64, physicalKey []byte, rawSlot tcommon.Hash) {
+	rec, ok := makeStoragePreimageRecord(addr, generation, physicalKey, rawSlot)
+	if !ok {
+		return
+	}
+	prevLen := len(s.storagePreimages)
+	s.storagePreimages = append(s.storagePreimages, rec)
+	s.journal.append(storagePreimageChange{state: s, prevLen: prevLen})
+}
+
+func (s *StateDB) recordStoragePreimageForCommit(addr tcommon.Address, generation uint64, physicalKey []byte, rawSlot tcommon.Hash) {
+	rec, ok := makeStoragePreimageRecord(addr, generation, physicalKey, rawSlot)
+	if !ok {
+		return
+	}
+	s.storagePreimages = append(s.storagePreimages, rec)
+}
+
+// RecordContractStoragePreimage appends a journaled physical-to-raw slot
+// preimage mapping for addr's current account-KV generation when recording is
+// enabled. It is a no-op when disabled or if addr does not exist in state.
+func (s *StateDB) RecordContractStoragePreimage(addr tcommon.Address, physicalKey []byte, rawSlot tcommon.Hash) {
+	if !s.shouldCaptureStoragePreimages() {
+		return
+	}
+	obj := s.stateObjects[addr]
+	if obj == nil {
+		obj = s.getStateObjectForField(addr, TransactionAccountFieldExistence)
+	}
+	if obj == nil {
+		return
+	}
+	s.recordStoragePreimage(addr, obj.accountKVGeneration, physicalKey, rawSlot)
+}
+
+// StoragePreimageCount returns the number of uncommitted storage preimage
+// records currently buffered on this StateDB.
+func (s *StateDB) StoragePreimageCount() int {
+	if s == nil {
+		return 0
+	}
+	return len(s.storagePreimages)
+}
+
+// SnapshotStoragePreimagesSince returns an owned copy of uncommitted storage
+// preimage records appended at or after mark.
+func (s *StateDB) SnapshotStoragePreimagesSince(mark int) []StoragePreimageRecord {
+	if s == nil {
+		return nil
+	}
+	if mark < 0 {
+		mark = 0
+	}
+	if mark >= len(s.storagePreimages) {
+		return nil
+	}
+	out := make([]StoragePreimageRecord, len(s.storagePreimages)-mark)
+	copy(out, s.storagePreimages[mark:])
+	return out
+}
+
+// RecordStoragePreimages appends pre-captured storage preimage records (for
+// example from a speculative parallel VM worker) onto this StateDB with full
+// journal rollback support.
+func (s *StateDB) RecordStoragePreimages(records []StoragePreimageRecord) {
+	if !s.shouldCaptureStoragePreimages() || len(records) == 0 {
+		return
+	}
+	prevLen := len(s.storagePreimages)
+	s.storagePreimages = append(s.storagePreimages, records...)
+	s.journal.append(storagePreimageChange{state: s, prevLen: prevLen})
+}
+
+func (s *StateDB) flushStoragePreimages() error {
+	if s == nil || s.db == nil || s.db.storagePreimages == nil || len(s.storagePreimages) == 0 {
+		return nil
+	}
+	return s.db.storagePreimages.flushRecords(s.db.DiskDB(), s.storagePreimages)
+}
+
+func (s *StateDB) resetStoragePreimages() {
+	if len(s.storagePreimages) > 0 {
+		clear(s.storagePreimages)
+	}
+	if cap(s.storagePreimages) > storagePreimageMaxRetainedCap {
+		s.storagePreimages = nil
+	} else {
+		s.storagePreimages = s.storagePreimages[:0]
+	}
+}

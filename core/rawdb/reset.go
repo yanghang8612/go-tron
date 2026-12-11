@@ -79,6 +79,7 @@ var resetMutablePrefixes = [][]byte{
 	stateKVLatestPrefix,
 	stateAccountLatestPrefix,
 	stateCodePrefix,
+	stateStoragePreimagePrefix,
 	stageProgressPrefix,
 	syncStagedBlockPrefix,
 	stateTxRangePrefix,

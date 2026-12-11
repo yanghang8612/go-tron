@@ -69,12 +69,17 @@ func writeHistoryBlockHash(statedb *state.StateDB, dynProps *state.DynamicProper
 		if err := statedb.SetAccountKV(historyStorageAddress, domain, key, parentHash[:]); err != nil {
 			return
 		}
+		statedb.RecordContractStoragePreimage(historyStorageAddress, key, slotKey)
 		oldKey := state.LegacyStorageRowKey(historyStorageAddress, slotKey, nil)
-		_ = statedb.DeleteAccountKV(historyStorageAddress, domain, oldKey[:])
+		if err := statedb.DeleteAccountKV(historyStorageAddress, domain, oldKey[:]); err == nil {
+			statedb.RecordContractStoragePreimage(historyStorageAddress, oldKey[:], slotKey)
+		}
 		return
 	}
 	row := state.LegacyStorageRowKey(historyStorageAddress, slotKey, nil)
-	_ = statedb.WriteLegacyTVMStorageRow(historyStorageAddress, row, parentHash, nil)
+	if err := statedb.WriteLegacyTVMStorageRow(historyStorageAddress, row, parentHash, nil); err == nil {
+		statedb.RecordContractStoragePreimage(historyStorageAddress, row[:], slotKey)
+	}
 }
 
 func uint64ToDataWord(v uint64) tcommon.Hash {

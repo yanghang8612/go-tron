@@ -742,6 +742,7 @@ type discardShadowTaskResult struct {
 	reads                state.TransactionReadSet
 	info                 *corepb.TransactionInfo
 	balanceTrace         *contractpb.TransactionBalanceTrace
+	storagePreimages     []state.StoragePreimageRecord
 	publicNet            state.PublicNetReservation
 	publicNetValid       bool
 	senderPredecessor    int
@@ -3334,13 +3335,14 @@ func validatePublishedRetryAudit(family string, stats discardShadowSenderRetrySt
 // controlled consumed fields into the canonical publication path. Worker read
 // metadata is not rechecked here because publication uses only canonical.reads.
 type canonicalPublicationWriteSeal struct {
-	family       string
-	writes       state.TransactionWriteSet
-	reads        state.TransactionReadSet
-	info         *corepb.TransactionInfo
-	balanceTrace *contractpb.TransactionBalanceTrace
-	matches      interface{ Inc(int64) }
-	mismatches   interface{ Inc(int64) }
+	family           string
+	writes           state.TransactionWriteSet
+	reads            state.TransactionReadSet
+	info             *corepb.TransactionInfo
+	balanceTrace     *contractpb.TransactionBalanceTrace
+	storagePreimages []state.StoragePreimageRecord
+	matches          interface{ Inc(int64) }
+	mismatches       interface{ Inc(int64) }
 }
 
 func newCanonicalPublicationWriteSeal(family string, source, canonical *discardShadowTaskResult) (*canonicalPublicationWriteSeal, error) {
@@ -3362,12 +3364,13 @@ func newCanonicalPublicationWriteSeal(family string, source, canonical *discardS
 	}
 	candidates.Inc(1)
 	seal := &canonicalPublicationWriteSeal{
-		family:       family,
-		writes:       canonical.writes,
-		reads:        canonical.reads,
-		info:         canonical.info,
-		balanceTrace: canonical.balanceTrace,
-		matches:      matches, mismatches: mismatches,
+		family:           family,
+		writes:           canonical.writes,
+		reads:            canonical.reads,
+		info:             canonical.info,
+		balanceTrace:     canonical.balanceTrace,
+		storagePreimages: canonical.storagePreimages,
+		matches:          matches, mismatches: mismatches,
 	}
 	if err := seal.validateSource("at admission", source); err != nil {
 		return nil, err
@@ -5401,6 +5404,7 @@ func (worker *discardShadowWorker) execute(txIndex int, cfg discardShadowRunConf
 	stateSnapshot := worker.state.Snapshot()
 	dpSnapshot := worker.dynProps.Snapshot()
 	journalMark := worker.state.DomainChangeJournalMark()
+	preimageMark := worker.state.StoragePreimageCount()
 	worker.recorder.Reset(64)
 	previousStateRecorder := worker.state.SwapTransactionAccessRecorder(&worker.recorder)
 	previousDPRecorder := worker.dynProps.SwapTransactionAccessRecorder(&worker.recorder)
@@ -5502,6 +5506,7 @@ func (worker *discardShadowWorker) execute(txIndex int, cfg discardShadowRunConf
 			applyUnsupported = classifyDiscardShadowApplyUnsupported(writes)
 		}
 	}
+	storagePreimages := worker.state.SnapshotStoragePreimagesSince(preimageMark)
 	worker.state.RevertToSnapshot(stateSnapshot)
 	worker.dynProps.RevertToSnapshot(dpSnapshot)
 	if applyEligible {
@@ -5558,6 +5563,7 @@ func (worker *discardShadowWorker) execute(txIndex int, cfg discardShadowRunConf
 		reads:               reads,
 		info:                retainedInfo,
 		balanceTrace:        balanceTrace,
+		storagePreimages:    storagePreimages,
 		publicNet:           publicNet,
 		publicNetValid:      publicNetValid,
 		contractRetBlock:    contractRetBlock,

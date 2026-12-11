@@ -101,6 +101,7 @@ func TestStateDBCopyTopLevelFieldPolicy(t *testing.T) {
 		"transientStorage": "deep-copy", "selfDestructMarks": "deep-copy",
 		"domainChangeNoJournalAccounts": "reset-temporal-capture",
 		"domainChangeNoJournalKVs":      "reset-temporal-capture",
+		"storagePreimages":              "reset-journal-buffer",
 		"dynProps":                      "share-requires-explicit-copy-before-execution",
 		"transactionAccess":             "reset-recorder", "originRoot": "copy",
 		"deferFold": "reset-commit-control", "capturedFold": "reset-commit-control",

@@ -116,6 +116,7 @@ var inspectPrefixes = []inspectKeyspace{
 	{name: "stage-progress", pattern: "stage-progress-v1-*", prefix: stageProgressPrefix},
 	{name: "state-tx-range", pattern: "state-tx-range-v1-*", prefix: stateTxRangePrefix},
 	{name: "state-code", pattern: "state-code-v1-*", prefix: stateCodePrefix},
+	{name: "state-storage-preimage", pattern: "sp1-*", prefix: stateStoragePreimagePrefix},
 	{name: "witness-latest-block", pattern: "wlb-*", prefix: witnessLatestBlockPrefix},
 	{name: "block-number-hash", pattern: "bnh-*", prefix: blockNumberHashPrefix},
 	{name: "block-state-root", pattern: "bsr-*", prefix: blockStateRootPrefix},

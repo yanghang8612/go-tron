@@ -1,0 +1,597 @@
+package state
+
+import (
+	"errors"
+	"testing"
+
+	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/ethdb"
+	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/state/kvdomains"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+)
+
+type preimageCountingDB struct {
+	ethdb.Database
+	batchWrites int
+	putKeys     int
+	injectErr   error
+}
+
+type preimageCountingBatch struct {
+	ethdb.Batch
+	parent *preimageCountingDB
+	puts   int
+}
+
+func (db *preimageCountingDB) NewBatch() ethdb.Batch {
+	return &preimageCountingBatch{
+		Batch:  db.Database.NewBatch(),
+		parent: db,
+	}
+}
+
+func (db *preimageCountingDB) NewBatchWithSize(size int) ethdb.Batch {
+	return &preimageCountingBatch{
+		Batch:  db.Database.NewBatchWithSize(size),
+		parent: db,
+	}
+}
+
+func (b *preimageCountingBatch) Put(key, value []byte) error {
+	if len(key) >= 4 && string(key[:4]) == "sp1-" {
+		b.puts++
+	}
+	return b.Batch.Put(key, value)
+}
+
+func (b *preimageCountingBatch) Write() error {
+	if b.puts > 0 {
+		if b.parent.injectErr != nil {
+			return b.parent.injectErr
+		}
+		b.parent.batchWrites++
+		b.parent.putKeys += b.puts
+	}
+	return b.Batch.Write()
+}
+
+func newPreimageTestState(t *testing.T, cfg DatabaseConfig) (*StateDB, *preimageCountingDB, *Database) {
+	t.Helper()
+	disk := &preimageCountingDB{Database: ethrawdb.NewMemoryDatabase()}
+	db := NewDatabaseWithConfig(disk, cfg)
+	t.Cleanup(func() { _ = db.Close() })
+	s, err := New(tcommon.Hash{}, db)
+	if err != nil {
+		t.Fatalf("state.New: %v", err)
+	}
+	return s, disk, db
+}
+
+func TestStoragePreimageDisabledWritesNothing(t *testing.T) {
+	s, disk, _ := newPreimageTestState(t, DatabaseConfig{})
+	if s.RecordStoragePreimagesEnabled() {
+		t.Fatal("expected preimage recording disabled by default")
+	}
+
+	addr := testAddr(10)
+	slot1 := tcommon.HexToHash("0x1111111111111111111111111111111111111111111111111111111111111111")
+	slot2 := tcommon.HexToHash("0x2222222222222222222222222222222222222222222222222222222222222222")
+	slot3 := tcommon.HexToHash("0x3333333333333333333333333333333333333333333333333333333333333333")
+	val := tcommon.Hash{31: 99}
+
+	s.CreateAccount(addr, corepb.AccountType_Contract)
+	s.SetState(addr, slot1, val)
+
+	c := s.BeginLegacyTVMStorageCommit(addr, true)
+	phys2 := s.LegacyTVMStorageRowKey(addr, slot2)
+	if err := c.WriteRowWithSlot(slot2, phys2, val, tcommon.Hash{}, false, false, nil); err != nil {
+		t.Fatalf("WriteRowWithSlot: %v", err)
+	}
+
+	tvmStore := &TVMStorage{Optimize: true, ProtectLegacyReads: true}
+	if err := tvmStore.Write(s, addr, slot3, val); err != nil {
+		t.Fatalf("TVMStorage.Write: %v", err)
+	}
+
+	if _, err := s.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	has, err := rawdb.HasAnyStateStoragePreimages(disk)
+	if err != nil {
+		t.Fatalf("HasAnyStateStoragePreimages: %v", err)
+	}
+	if has || disk.putKeys != 0 {
+		t.Fatalf("disabled mode persisted preimages: has=%v putKeys=%d", has, disk.putKeys)
+	}
+}
+
+func TestStoragePreimageAllPathsAndMuHashParity(t *testing.T) {
+	runSequence := func(t *testing.T, record bool) (roots []tcommon.Hash, disk *preimageCountingDB) {
+		t.Helper()
+		s, diskDB, db := newPreimageTestState(t, DatabaseConfig{RecordStoragePreimages: record})
+		disk = diskDB
+
+		addrV0 := testAddr(20)
+		addrV1 := testAddr(21)
+		addrOpt := testAddr(22)
+		addrRecreate := testAddr(23)
+
+		slotDirect := tcommon.HexToHash("0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
+		slotLegacyV0 := tcommon.HexToHash("0xaa000000000000000000000000000000bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+		slotLegacyV1 := tcommon.HexToHash("0xcc112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+		slotOpt := tcommon.HexToHash("0xdeadbeefdeadbeefdeadbeefdeadbeef00000000000000000000000000000007")
+		slotGen0 := tcommon.HexToHash("0x00000000000000000000000000000000000000000000000000000000000000aa")
+		slotGen1 := tcommon.HexToHash("0x00000000000000000000000000000000000000000000000000000000000000bb")
+
+		val1 := tcommon.Hash{31: 1}
+		val2 := tcommon.Hash{31: 2}
+
+		// Block 1: SetState, legacy V0, legacy V1, optimized 48B, and gen=0 contract.
+		s.CreateAccount(addrV0, corepb.AccountType_Contract)
+		s.SetContract(addrV0, &contractpb.SmartContract{ContractAddress: addrV0.Bytes(), Version: 0})
+		s.SetState(addrV0, slotDirect, val1)
+		cV0 := s.BeginLegacyTVMStorageCommit(addrV0, true)
+		physV0 := s.LegacyTVMStorageRowKey(addrV0, slotLegacyV0)
+		if err := cV0.WriteRowWithSlot(slotLegacyV0, physV0, val1, tcommon.Hash{}, false, false, nil); err != nil {
+			t.Fatalf("cV0.WriteRowWithSlot: %v", err)
+		}
+
+		s.CreateAccount(addrV1, corepb.AccountType_Contract)
+		s.SetContract(addrV1, &contractpb.SmartContract{ContractAddress: addrV1.Bytes(), Version: 1})
+		cV1 := s.BeginLegacyTVMStorageCommit(addrV1, true)
+		physV1 := s.LegacyTVMStorageRowKey(addrV1, slotLegacyV1)
+		if err := cV1.WriteRowWithSlot(slotLegacyV1, physV1, val2, tcommon.Hash{}, false, false, nil); err != nil {
+			t.Fatalf("cV1.WriteRowWithSlot: %v", err)
+		}
+
+		s.CreateAccount(addrOpt, corepb.AccountType_Contract)
+		tvmStore := &TVMStorage{Optimize: true, ProtectLegacyReads: true}
+		if err := tvmStore.Write(s, addrOpt, slotOpt, val1); err != nil {
+			t.Fatalf("TVMStorage.Write: %v", err)
+		}
+
+		s.CreateAccount(addrRecreate, corepb.AccountType_Contract)
+		cRec := s.BeginLegacyTVMStorageCommit(addrRecreate, true)
+		physGen0 := s.LegacyTVMStorageRowKey(addrRecreate, slotGen0)
+		if err := cRec.WriteRowWithSlot(slotGen0, physGen0, val1, tcommon.Hash{}, false, false, nil); err != nil {
+			t.Fatalf("gen0 WriteRowWithSlot: %v", err)
+		}
+
+		r1, err := s.Commit()
+		if err != nil {
+			t.Fatalf("Commit block 1: %v", err)
+		}
+		roots = append(roots, r1)
+
+		// Block 2: SSTORE(0) deletion + DeleteAccount/recreate generation bump.
+		s, err = New(r1, db)
+		if err != nil {
+			t.Fatalf("reopen block 2: %v", err)
+		}
+		cV0Del := s.BeginLegacyTVMStorageCommit(addrV0, true)
+		if err := cV0Del.WriteRowWithSlot(slotLegacyV0, physV0, tcommon.Hash{}, val1, true, true, nil); err != nil {
+			t.Fatalf("SSTORE(0) WriteRowWithSlot: %v", err)
+		}
+		s.DeleteAccount(addrRecreate)
+		r2, err := s.Commit()
+		if err != nil {
+			t.Fatalf("Commit block 2: %v", err)
+		}
+		roots = append(roots, r2)
+
+		// Block 3: Recreate addrRecreate at generation=1 and write a new slot.
+		s, err = New(r2, db)
+		if err != nil {
+			t.Fatalf("reopen block 3: %v", err)
+		}
+		s.CreateAccount(addrRecreate, corepb.AccountType_Contract)
+		cRec1 := s.BeginLegacyTVMStorageCommit(addrRecreate, true)
+		physGen1 := s.LegacyTVMStorageRowKey(addrRecreate, slotGen1)
+		if err := cRec1.WriteRowWithSlot(slotGen1, physGen1, val2, tcommon.Hash{}, false, false, nil); err != nil {
+			t.Fatalf("gen1 WriteRowWithSlot: %v", err)
+		}
+		r3, err := s.Commit()
+		if err != nil {
+			t.Fatalf("Commit block 3: %v", err)
+		}
+		roots = append(roots, r3)
+
+		if record {
+			metaV0 := &contractpb.SmartContract{ContractAddress: addrV0.Bytes(), Version: 0}
+			metaV1 := &contractpb.SmartContract{ContractAddress: addrV1.Bytes(), Version: 1}
+			physDirect := LegacyStorageRowKey(addrV0, slotDirect, metaV0)
+			physV0Check := LegacyStorageRowKey(addrV0, slotLegacyV0, metaV0)
+			physV1Check := LegacyStorageRowKey(addrV1, slotLegacyV1, metaV1)
+			optKeyCheck := OptimizedStorageRowKey(addrOpt, slotOpt, nil)
+			physGen0Check := LegacyStorageRowKey(addrRecreate, slotGen0, nil)
+			physGen1Check := LegacyStorageRowKey(addrRecreate, slotGen1, nil)
+
+			checks := []struct {
+				name  string
+				owner tcommon.Address
+				gen   uint64
+				phys  []byte
+				want  tcommon.Hash
+			}{
+				{"direct SetState", addrV0, 0, physDirect[:], slotDirect},
+				{"legacy V0 retained after SSTORE(0)", addrV0, 0, physV0Check[:], slotLegacyV0},
+				{"legacy V1 hashed slot", addrV1, 0, physV1Check[:], slotLegacyV1},
+				{"optimized 48B key", addrOpt, 0, optKeyCheck, slotOpt},
+				{"recreate gen=0 retained", addrRecreate, 0, physGen0Check[:], slotGen0},
+				{"recreate gen=1 recorded", addrRecreate, 1, physGen1Check[:], slotGen1},
+			}
+			for _, tc := range checks {
+				got, ok, err := rawdb.ReadStateStoragePreimage(disk, tc.owner, tc.gen, tc.phys)
+				if err != nil || !ok || got != tc.want {
+					t.Errorf("%s: got (%s, ok=%v, err=%v), want (%s, true, nil)", tc.name, got.Hex(), ok, err, tc.want.Hex())
+				}
+			}
+		}
+		return roots, disk
+	}
+
+	rootsOff, _ := runSequence(t, false)
+	rootsOn, _ := runSequence(t, true)
+	if len(rootsOff) != len(rootsOn) {
+		t.Fatalf("root count mismatch: %d vs %d", len(rootsOff), len(rootsOn))
+	}
+	for i := range rootsOff {
+		if rootsOff[i] != rootsOn[i] {
+			t.Fatalf("MuHash root diverged at block %d: off=%s on=%s", i+1, rootsOff[i].Hex(), rootsOn[i].Hex())
+		}
+	}
+}
+
+func TestStoragePreimageProposal99And102Migration(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		protectLegacyReads bool
+		wantOnPureRead     bool
+	}{
+		{"proposal99_read_migrates", false, true},
+		{"proposal102_read_does_not_migrate", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, disk, db := newPreimageTestState(t, DatabaseConfig{RecordStoragePreimages: true})
+			addr := testAddr(30)
+			slot := tcommon.HexToHash("0xabcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+			val := tcommon.Hash{31: 77}
+			legacyKey := LegacyStorageRowKey(addr, slot, nil)
+			optKey := OptimizedStorageRowKey(addr, slot, nil)
+
+			// Seed legacy row via raw KV (simulating pre-flag historical sync).
+			s.CreateAccount(addr, corepb.AccountType_Contract)
+			if err := s.SetAccountKV(addr, kvdomains.ContractStorage, legacyKey[:], val[:]); err != nil {
+				t.Fatalf("seed legacy kv: %v", err)
+			}
+			root, err := s.Commit()
+			if err != nil {
+				t.Fatalf("seed commit: %v", err)
+			}
+
+			// Pure read block.
+			s, err = New(root, db)
+			if err != nil {
+				t.Fatalf("reopen: %v", err)
+			}
+			store := &TVMStorage{Optimize: true, ProtectLegacyReads: tc.protectLegacyReads}
+			got, exists, _, err := store.Read(s, addr, slot)
+			if err != nil || !exists || got != val {
+				t.Fatalf("Read: got=%s exists=%v err=%v", got.Hex(), exists, err)
+			}
+			root, err = s.Commit()
+			if err != nil {
+				t.Fatalf("read commit: %v", err)
+			}
+
+			gotOpt, okOpt, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, optKey)
+			if err != nil {
+				t.Fatalf("read opt preimage: %v", err)
+			}
+			gotLeg, okLeg, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, legacyKey[:])
+			if err != nil {
+				t.Fatalf("read legacy preimage: %v", err)
+			}
+			if okOpt != tc.wantOnPureRead || okLeg != tc.wantOnPureRead {
+				t.Fatalf("after pure read: okOpt=%v okLeg=%v, want %v", okOpt, okLeg, tc.wantOnPureRead)
+			}
+			if tc.wantOnPureRead && (gotOpt != slot || gotLeg != slot) {
+				t.Fatalf("preimage mismatch: opt=%s leg=%s want=%s", gotOpt.Hex(), gotLeg.Hex(), slot.Hex())
+			}
+
+			// Explicit SSTORE(0) write under Proposal 102 must record both keys.
+			if tc.protectLegacyReads {
+				s, err = New(root, db)
+				if err != nil {
+					t.Fatalf("reopen write: %v", err)
+				}
+				store2 := &TVMStorage{Optimize: true, ProtectLegacyReads: true}
+				if _, _, _, err := store2.Read(s, addr, slot); err != nil {
+					t.Fatalf("Read before write: %v", err)
+				}
+				if err := store2.Write(s, addr, slot, tcommon.Hash{}); err != nil {
+					t.Fatalf("Write zero: %v", err)
+				}
+				if _, err := s.Commit(); err != nil {
+					t.Fatalf("write commit: %v", err)
+				}
+				if g, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, optKey); err != nil || !ok || g != slot {
+					t.Fatalf("after write opt preimage: (%s, %v, %v), want %s", g.Hex(), ok, err, slot.Hex())
+				}
+				if g, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, legacyKey[:]); err != nil || !ok || g != slot {
+					t.Fatalf("after write legacy preimage: (%s, %v, %v), want %s", g.Hex(), ok, err, slot.Hex())
+				}
+			}
+		})
+	}
+}
+
+func TestStoragePreimageRevertAndNestedSnapshot(t *testing.T) {
+	s, disk, _ := newPreimageTestState(t, DatabaseConfig{RecordStoragePreimages: true})
+	addr := testAddr(40)
+	s.CreateAccount(addr, corepb.AccountType_Contract)
+
+	keptSlot := tcommon.Hash{0: 1, 31: 1}
+	revSetState := tcommon.Hash{0: 2, 31: 2}
+	revLegacy := tcommon.Hash{0: 3, 31: 3}
+	revOpt := tcommon.Hash{0: 4, 31: 4}
+	revFwd := tcommon.Hash{0: 5, 31: 5}
+	val := tcommon.Hash{31: 88}
+
+	s.SetState(addr, keptSlot, val)
+	markAfterKept := s.StoragePreimageCount()
+	if markAfterKept == 0 {
+		t.Fatal("expected keptSlot preimage buffered")
+	}
+
+	snap := s.Snapshot()
+	s.SetState(addr, revSetState, val)
+	c := s.BeginLegacyTVMStorageCommit(addr, true)
+	physRevLegacy := s.LegacyTVMStorageRowKey(addr, revLegacy)
+	if err := c.WriteRowWithSlot(revLegacy, physRevLegacy, val, tcommon.Hash{}, false, false, nil); err != nil {
+		t.Fatalf("WriteRowWithSlot: %v", err)
+	}
+	store := &TVMStorage{Optimize: true, ProtectLegacyReads: true}
+	if err := store.Write(s, addr, revOpt, val); err != nil {
+		t.Fatalf("TVMStorage.Write: %v", err)
+	}
+	physRevFwd := s.LegacyTVMStorageRowKey(addr, revFwd)
+	rec, _ := makeStoragePreimageRecord(addr, 0, physRevFwd[:], revFwd)
+	s.RecordStoragePreimages([]StoragePreimageRecord{rec})
+
+	if s.StoragePreimageCount() <= markAfterKept {
+		t.Fatal("expected reverted writes to increase buffered preimage count before revert")
+	}
+
+	s.RevertToSnapshot(snap)
+	if got := s.StoragePreimageCount(); got != markAfterKept {
+		t.Fatalf("StoragePreimageCount after revert = %d, want %d", got, markAfterKept)
+	}
+
+	if _, err := s.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	physKept := LegacyStorageRowKey(addr, keptSlot, nil)
+	if got, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, physKept[:]); err != nil || !ok || got != keptSlot {
+		t.Fatalf("kept preimage: (%s, %v, %v), want %s", got.Hex(), ok, err, keptSlot.Hex())
+	}
+	for _, absent := range [][]byte{
+		LegacyStorageRowKey(addr, revSetState, nil).Bytes(),
+		physRevLegacy[:],
+		OptimizedStorageRowKey(addr, revOpt, nil),
+		physRevFwd[:],
+	} {
+		if got, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, absent); err != nil || ok {
+			t.Fatalf("reverted preimage leaked: phys=%x got=%s ok=%v err=%v", absent, got.Hex(), ok, err)
+		}
+	}
+}
+
+func TestStoragePreimageCollidingLegacyV0AcrossBlocks(t *testing.T) {
+	s, disk, db := newPreimageTestState(t, DatabaseConfig{RecordStoragePreimages: true})
+	addr := testAddr(50)
+	s.CreateAccount(addr, corepb.AccountType_Contract)
+	s.SetContract(addr, &contractpb.SmartContract{ContractAddress: addr.Bytes(), Version: 0})
+
+	// Two distinct slots sharing identical low 16 bytes -> same legacy V0 physical row key.
+	slotA := tcommon.HexToHash("0x11111111111111111111111111111111deadbeefcafebabe0123456789abcdef")
+	slotB := tcommon.HexToHash("0x22222222222222222222222222222222deadbeefcafebabe0123456789abcdef")
+	physA := s.LegacyTVMStorageRowKey(addr, slotA)
+	physB := s.LegacyTVMStorageRowKey(addr, slotB)
+	if physA != physB {
+		t.Fatalf("expected legacy V0 collision: %s vs %s", physA.Hex(), physB.Hex())
+	}
+
+	writeBlock := func(root tcommon.Hash, slot, val tcommon.Hash) tcommon.Hash {
+		t.Helper()
+		var err error
+		if root != (tcommon.Hash{}) {
+			s, err = New(root, db)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+		}
+		c := s.BeginLegacyTVMStorageCommit(addr, false)
+		if err := c.WriteRowWithSlot(slot, physA, val, tcommon.Hash{}, false, false, nil); err != nil {
+			t.Fatalf("WriteRowWithSlot: %v", err)
+		}
+		nextRoot, err := s.Commit()
+		if err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+		got, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, physA[:])
+		if err != nil || !ok || got != slot {
+			t.Fatalf("after writing %s: got (%s, ok=%v, err=%v)", slot.Hex(), got.Hex(), ok, err)
+		}
+		return nextRoot
+	}
+
+	// Block 1: slotA -> Block 2: slotB -> Block 3: slotA again.
+	// Block 3 must NOT falsely hit a stale slotA cache entry from Block 1.
+	r1 := writeBlock(tcommon.Hash{}, slotA, tcommon.Hash{31: 1})
+	r2 := writeBlock(r1, slotB, tcommon.Hash{31: 2})
+	_ = writeBlock(r2, slotA, tcommon.Hash{31: 3})
+}
+
+func TestStoragePreimageDedupCacheZeroCacheAndCrashSafety(t *testing.T) {
+	t.Run("dedup_skips_repeat_block_writes", func(t *testing.T) {
+		s, disk, db := newPreimageTestState(t, DatabaseConfig{
+			RecordStoragePreimages:        true,
+			StoragePreimageCacheSizeBytes: 1 << 20,
+		})
+		addr := testAddr(60)
+		slot := tcommon.Hash{31: 9}
+		s.CreateAccount(addr, corepb.AccountType_Contract)
+		phys := s.LegacyTVMStorageRowKey(addr, slot)
+
+		// Block 1: write same slot multiple times in one block -> coalesced to 1 Put.
+		c := s.BeginLegacyTVMStorageCommit(addr, false)
+		for i := 1; i <= 5; i++ {
+			if err := c.WriteRowWithSlot(slot, phys, tcommon.Hash{31: byte(i)}, tcommon.Hash{}, false, false, nil); err != nil {
+				t.Fatalf("write %d: %v", i, err)
+			}
+		}
+		r1, err := s.Commit()
+		if err != nil {
+			t.Fatalf("Commit block 1: %v", err)
+		}
+		if disk.batchWrites != 1 || disk.putKeys != 1 {
+			t.Fatalf("block 1 writes: batches=%d keys=%d, want 1/1", disk.batchWrites, disk.putKeys)
+		}
+
+		// Block 2: same slot again -> 100% cache hit, 0 Pebble batches!
+		s2, err := New(r1, db)
+		if err != nil {
+			t.Fatalf("New block 2: %v", err)
+		}
+		c2 := s2.BeginLegacyTVMStorageCommit(addr, false)
+		if err := c2.WriteRowWithSlot(slot, phys, tcommon.Hash{31: 99}, tcommon.Hash{31: 5}, true, true, nil); err != nil {
+			t.Fatalf("block 2 write: %v", err)
+		}
+		if _, err := s2.Commit(); err != nil {
+			t.Fatalf("Commit block 2: %v", err)
+		}
+		if disk.batchWrites != 1 || disk.putKeys != 1 {
+			t.Fatalf("block 2 should hit dedup cache: batches=%d keys=%d, want 1/1", disk.batchWrites, disk.putKeys)
+		}
+	})
+
+	t.Run("disable_cache_writes_every_block", func(t *testing.T) {
+		s, disk, db := newPreimageTestState(t, DatabaseConfig{
+			RecordStoragePreimages:        true,
+			StoragePreimageCacheSizeBytes: DisableStoragePreimageCache,
+		})
+		addr := testAddr(61)
+		slot := tcommon.Hash{31: 10}
+		s.CreateAccount(addr, corepb.AccountType_Contract)
+		phys := s.LegacyTVMStorageRowKey(addr, slot)
+
+		c := s.BeginLegacyTVMStorageCommit(addr, false)
+		if err := c.WriteRowWithSlot(slot, phys, tcommon.Hash{31: 1}, tcommon.Hash{}, false, false, nil); err != nil {
+			t.Fatal(err)
+		}
+		r1, err := s.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2, err := New(r1, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c2 := s2.BeginLegacyTVMStorageCommit(addr, false)
+		if err := c2.WriteRowWithSlot(slot, phys, tcommon.Hash{31: 2}, tcommon.Hash{31: 1}, true, true, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s2.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if disk.batchWrites != 2 || disk.putKeys != 2 {
+			t.Fatalf("cache-disabled writes: batches=%d keys=%d, want 2/2", disk.batchWrites, disk.putKeys)
+		}
+	})
+
+	t.Run("batch_error_does_not_pollute_cache", func(t *testing.T) {
+		s, disk, _ := newPreimageTestState(t, DatabaseConfig{
+			RecordStoragePreimages:        true,
+			StoragePreimageCacheSizeBytes: 1 << 20,
+		})
+		addr := testAddr(62)
+		slot := tcommon.Hash{31: 11}
+		s.CreateAccount(addr, corepb.AccountType_Contract)
+		phys := s.LegacyTVMStorageRowKey(addr, slot)
+
+		c := s.BeginLegacyTVMStorageCommit(addr, false)
+		if err := c.WriteRowWithSlot(slot, phys, tcommon.Hash{31: 1}, tcommon.Hash{}, false, false, nil); err != nil {
+			t.Fatal(err)
+		}
+		disk.injectErr = errors.New("simulated disk write failure")
+		if _, err := s.Commit(); err == nil {
+			t.Fatal("expected Commit to fail on injected batch error")
+		}
+		if _, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, phys[:]); err != nil || ok {
+			t.Fatalf("failed batch should not persist preimage: ok=%v err=%v", ok, err)
+		}
+
+		// Clear injected error and retry: cache must not have admitted the failed write.
+		disk.injectErr = nil
+		if _, err := s.Commit(); err != nil {
+			t.Fatalf("retry Commit: %v", err)
+		}
+		got, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, phys[:])
+		if err != nil || !ok || got != slot {
+			t.Fatalf("after retry: got (%s, ok=%v, err=%v), want %s", got.Hex(), ok, err, slot.Hex())
+		}
+	})
+}
+
+func TestStoragePreimageDeferFoldAsyncCommit(t *testing.T) {
+	s, disk, _ := newPreimageTestState(t, DatabaseConfig{RecordStoragePreimages: true})
+	addr := testAddr(70)
+	slot := tcommon.HexToHash("0x4242424242424242424242424242424242424242424242424242424242424242")
+	s.CreateAccount(addr, corepb.AccountType_Contract)
+	phys := s.LegacyTVMStorageRowKey(addr, slot)
+	c := s.BeginLegacyTVMStorageCommit(addr, true)
+	if err := c.WriteRowWithSlot(slot, phys, tcommon.Hash{31: 5}, tcommon.Hash{}, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate --sync.async-commit (deferFold with CommitScope).
+	scope := s.NewCommitScope()
+	defer scope.Discard()
+	s.SetDeferFold(true)
+	if _, _, err := s.CommitWithStatsOptionsInScope(scope, CommitOptions{BlockNumber: 1, DeepAsync: true}); err != nil {
+		t.Fatalf("Commit with deferFold: %v", err)
+	}
+	if s.StoragePreimageCount() != 0 {
+		t.Fatalf("expected buffered preimages cleared after deferFold Commit, got %d", s.StoragePreimageCount())
+	}
+	got, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, phys[:])
+	if err != nil || !ok || got != slot {
+		t.Fatalf("deferFold preimage: got (%s, ok=%v, err=%v), want %s", got.Hex(), ok, err, slot.Hex())
+	}
+	captured := s.TakeCapturedFold()
+	if captured == nil {
+		t.Fatal("expected deferred commit to capture fold")
+	}
+	if _, err := captured.Fold(s.accountKVIndex()); err != nil {
+		t.Fatalf("captured.Fold: %v", err)
+	}
+	if err := scope.FlushLatest(); err != nil {
+		t.Fatalf("scope.FlushLatest: %v", err)
+	}
+}
+
+func TestStoragePreimageHistoricalViewNeverCaptures(t *testing.T) {
+	s, _, _ := newPreimageTestState(t, DatabaseConfig{RecordStoragePreimages: true})
+	if !s.shouldCaptureStoragePreimages() {
+		t.Fatal("expected normal StateDB to capture preimages")
+	}
+	s.accountKVLatestReader = historicalLatestView{blockNum: 100}
+	if s.shouldCaptureStoragePreimages() {
+		t.Fatal("expected historicalLatestView StateDB to never capture preimages")
+	}
+}

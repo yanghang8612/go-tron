@@ -16,6 +16,7 @@ func TestClassifyPhysicalKeyString(t *testing.T) {
 		{"kv3-owner", PhysicalKeyFamilyKVLatest},
 		{"state-kv-generation-v2-owner", PhysicalKeyFamilyKVGeneration},
 		{"state-code-v1-hash", PhysicalKeyFamilyStateCode},
+		{"sp1-owner-gen-slot", PhysicalKeyFamilyStoragePreimage},
 		{"state-tx-range-v1-row", PhysicalKeyFamilyStateTxRange},
 		{"state-changeset-v2-row", PhysicalKeyFamilyStateChangeSet},
 		{"state-change-posting-v3-row", PhysicalKeyFamilyStateChangeIndex},

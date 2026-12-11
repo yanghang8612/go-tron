@@ -20,15 +20,25 @@ type DatabaseConfig struct {
 	// CodeCacheSizeBytes bounds the database-owned cache of successfully read,
 	// content-addressed contract bytecode. Zero disables it.
 	CodeCacheSizeBytes int
+	// RecordStoragePreimages opts into persisting reverse mappings from physical
+	// ContractStorage row keys (32B legacy and 48B Proposal 99/102 optimized)
+	// back to original 32-byte TVM storage slots under the sp1- rawdb prefix.
+	RecordStoragePreimages bool
+	// StoragePreimageCacheSizeBytes bounds the fixed-size dedup cache when
+	// RecordStoragePreimages is true. Zero uses DefaultStoragePreimageCacheSizeBytes;
+	// negative values (DisableStoragePreimageCache) disable cross-block dedup
+	// while keeping preimage recording enabled.
+	StoragePreimageCacheSizeBytes int
 }
 
 // Database wraps state storage plus the independent java-tron accountStateRoot trie.
 type Database struct {
-	disk          ethdb.Database
-	trieDisk      ethdb.Database
-	trieDB        *triedb.Database
-	trieNodeCache *fastcache.Cache
-	codeCache     *stateCodeCache
+	disk             ethdb.Database
+	trieDisk         ethdb.Database
+	trieDB           *triedb.Database
+	trieNodeCache    *fastcache.Cache
+	codeCache        *stateCodeCache
+	storagePreimages *storagePreimageCache
 
 	// stateObjectPool spans the short-lived StateDB instances created when a
 	// sync drain ends at a temporary buffer gap. It is guarded because Database
@@ -68,12 +78,23 @@ func NewDatabaseWithConfig(diskdb ethdb.Database, cfg DatabaseConfig) *Database 
 		HashDB: &hashdb.Config{CleanCacheSize: 0},
 	}
 	trieDB := triedb.NewDatabase(trieDisk, trieDBCfg)
+	var storagePreimages *storagePreimageCache
+	if cfg.RecordStoragePreimages {
+		cacheBytes := cfg.StoragePreimageCacheSizeBytes
+		if cacheBytes == 0 {
+			cacheBytes = DefaultStoragePreimageCacheSizeBytes
+		} else if cacheBytes < 0 {
+			cacheBytes = 0
+		}
+		storagePreimages = newStoragePreimageCache(cacheBytes)
+	}
 	db := &Database{
-		disk:          diskdb,
-		trieDisk:      trieDisk,
-		trieDB:        trieDB,
-		trieNodeCache: trieNodeCache,
-		codeCache:     newStateCodeCache(cfg.CodeCacheSizeBytes),
+		disk:             diskdb,
+		trieDisk:         trieDisk,
+		trieDB:           trieDB,
+		trieNodeCache:    trieNodeCache,
+		codeCache:        newStateCodeCache(cfg.CodeCacheSizeBytes),
+		storagePreimages: storagePreimages,
 	}
 	return db
 }
@@ -105,6 +126,9 @@ func (db *Database) Close() error {
 	db.stateObjectPoolMu.Unlock()
 	if db.codeCache != nil {
 		db.codeCache.close()
+	}
+	if db.storagePreimages != nil {
+		db.storagePreimages.close()
 	}
 	if db.trieDB == nil {
 		return nil
