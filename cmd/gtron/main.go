@@ -1988,6 +1988,7 @@ func gtron(ctx *cli.Context) error {
 				Boundary:       domainLifecycle.PostingPruneBoundary,
 				Chunk:          runtimePostingPruneChunk(bc, heavyWorkGate, historyResources.postingPressure),
 				DirectoryChunk: runtimeDirectoryPruneChunk(bc, heavyWorkGate, historyResources.postingPressure),
+				DropV4Epochs:   runtimePostingDropV4Epochs(bc, heavyWorkGate, historyResources.enginePressure),
 				CompactSlice:   runtimePostingCompactSlice(bc),
 				LoadCursorHint: func() []byte { return loadPostingPruneCursorHint(cursorHintPath) },
 				SaveCursorHint: func(cursor []byte) { savePostingPruneCursorHint(cursorHintPath, cursor) },

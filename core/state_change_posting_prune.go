@@ -82,6 +82,14 @@ func (bc *BlockChain) PruneStateChangePostingChunkWithAdmission(ctx context.Cont
 	return bc.pruneStateChangePostingChunk(ctx, prunedThrough, proofHead, proofHash, anchor, cursor, limits, admit)
 }
 
+type postingPruneMode uint8
+
+const (
+	postingPruneModeChunk postingPruneMode = iota
+	postingPruneModeDirectory
+	postingPruneModeV4Epochs
+)
+
 // PruneStateChangeDirectoryChunkWithAdmission removes one bounded page of
 // orphan state-change key directory rows whose latest key has zero posting
 // frames in a pinned view spanning durable storage and every live blockbuffer
@@ -91,11 +99,26 @@ func (bc *BlockChain) PruneStateChangeDirectoryChunkWithAdmission(ctx context.Co
 	if admit == nil {
 		return rawdb.StateChangePostingPruneChunkResult{NextCursor: bytes.Clone(cursor)}, anchor, StateChangePostingPruneTimings{}, errors.New("state-change directory prune: missing resource admission")
 	}
-	return bc.pruneStateChangePostingChunkMode(ctx, prunedThrough, proofHead, proofHash, anchor, cursor, limits, admit, true)
+	return bc.pruneStateChangePostingChunkMode(ctx, prunedThrough, proofHead, proofHash, anchor, cursor, limits, admit, postingPruneModeDirectory)
+}
+
+// PruneStateChangePostingV4EpochsWithAdmission drops every wholly expired v4
+// posting epoch [0, StateChangePostingExpiredEndEpoch(prunedThrough)) in O(1)
+// via DeleteRange under the same lock ordering, canonical boundary proof, stage
+// verification, and resource admission as PruneStateChangePostingChunkWithAdmission.
+// It never scans rows or modifies cursor/directory state, allowing newly expired
+// v4 epochs to be reclaimed immediately even while a legacy v3 or directory
+// sweep is in progress against an older frozen target.
+func (bc *BlockChain) PruneStateChangePostingV4EpochsWithAdmission(ctx context.Context, prunedThrough, proofHead uint64, proofHash common.Hash, admit StateChangePostingPruneAdmission) (rawdb.StateChangePostingPruneChunkResult, StateChangePostingPruneTimings, error) {
+	if admit == nil {
+		return rawdb.StateChangePostingPruneChunkResult{}, StateChangePostingPruneTimings{}, errors.New("state-change posting v4 epoch prune: missing resource admission")
+	}
+	result, _, timing, err := bc.pruneStateChangePostingChunkMode(ctx, prunedThrough, proofHead, proofHash, common.Hash{}, nil, rawdb.StateChangePostingPruneLimits{}, admit, postingPruneModeV4Epochs)
+	return result, timing, err
 }
 
 func (bc *BlockChain) pruneStateChangePostingChunk(ctx context.Context, prunedThrough, proofHead uint64, proofHash, anchor common.Hash, cursor []byte, limits rawdb.StateChangePostingPruneLimits, admit StateChangePostingPruneAdmission) (rawdb.StateChangePostingPruneChunkResult, common.Hash, StateChangePostingPruneTimings, error) {
-	return bc.pruneStateChangePostingChunkMode(ctx, prunedThrough, proofHead, proofHash, anchor, cursor, limits, admit, false)
+	return bc.pruneStateChangePostingChunkMode(ctx, prunedThrough, proofHead, proofHash, anchor, cursor, limits, admit, postingPruneModeChunk)
 }
 
 // warmPostingPruneProofCache performs unlocked best-effort reads of the up to
@@ -140,7 +163,7 @@ func (bc *BlockChain) warmPostingPruneProofCache(prunedThrough, proofHead uint64
 	}
 }
 
-func (bc *BlockChain) pruneStateChangePostingChunkMode(ctx context.Context, prunedThrough, proofHead uint64, proofHash, anchor common.Hash, cursor []byte, limits rawdb.StateChangePostingPruneLimits, admit StateChangePostingPruneAdmission, directory bool) (result rawdb.StateChangePostingPruneChunkResult, nextAnchor common.Hash, timing StateChangePostingPruneTimings, retErr error) {
+func (bc *BlockChain) pruneStateChangePostingChunkMode(ctx context.Context, prunedThrough, proofHead uint64, proofHash, anchor common.Hash, cursor []byte, limits rawdb.StateChangePostingPruneLimits, admit StateChangePostingPruneAdmission, mode postingPruneMode) (result rawdb.StateChangePostingPruneChunkResult, nextAnchor common.Hash, timing StateChangePostingPruneTimings, retErr error) {
 	result = rawdb.StateChangePostingPruneChunkResult{NextCursor: bytes.Clone(cursor)}
 	if ctx == nil {
 		ctx = context.Background()
@@ -343,7 +366,20 @@ func (bc *BlockChain) pruneStateChangePostingChunkMode(ctx context.Context, prun
 	}
 	timing.Proof = time.Since(proofStarted)
 	verifying = false
-	if directory {
+	if mode == postingPruneModeV4Epochs {
+		writeStarted := time.Now()
+		dropped, didRange, err := rawdb.PruneStateChangePostingV4EpochsThrough(ctx, bc.db, prunedThrough)
+		result.WriteDuration = time.Since(writeStarted)
+		if err != nil {
+			return result, canonicalAnchor, timing, err
+		}
+		if didRange {
+			result.V4EpochsDropped = dropped
+			result.V4RangeDeletes = 1
+		}
+		return result, canonicalAnchor, timing, nil
+	}
+	if mode == postingPruneModeDirectory {
 		if bc.buffer == nil {
 			return result, anchor, timing, ErrStateChangeDirectoryPruneUnsupported
 		}

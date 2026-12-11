@@ -47,7 +47,15 @@ type PostingPruneChunkOutcome struct {
 // writer locks. The worker's CanTryAcquire check is only a scheduling hint.
 type PostingPruneChunkFunc func(context.Context, PostingPruneBoundary, common.Hash, []byte, rawdb.StateChangePostingPruneLimits) (PostingPruneChunkOutcome, error)
 
-const defaultCursorHintSaveEvery uint64 = 32
+// PostingPruneV4EpochsFunc drops wholly expired v4 posting epochs in O(1) via
+// DeleteRange against the latest verified boundary, independent of any active
+// cursor traversal. It must reacquire resource admission under writer locks.
+type PostingPruneV4EpochsFunc func(context.Context, PostingPruneBoundary) (PostingPruneChunkOutcome, error)
+
+const (
+	defaultCursorHintSaveEvery uint64 = 32
+	v4EpochDropRetryBackoff           = 10 * time.Second
+)
 
 // ErrPostingCompactSliceEmpty may be returned by PostingPruneWorkerConfig.CompactSlice
 // to report that a slice had zero SST bytes on disk and required no compaction,
@@ -71,6 +79,7 @@ type PostingPruneWorkerConfig struct {
 	Boundary            func() PostingPruneBoundary
 	Chunk               PostingPruneChunkFunc
 	DirectoryChunk      PostingPruneChunkFunc
+	DropV4Epochs        PostingPruneV4EpochsFunc
 	CompactSlice        func(ctx context.Context, start, limit []byte) error
 	LoadCursorHint      func() []byte
 	SaveCursorHint      func([]byte)
@@ -89,35 +98,39 @@ type PostingPruneWorkerConfig struct {
 // PostingPruneWorker owns a single in-memory sweep. It never writes a manifest
 // or persistent cursor authority and must stop before the blockchain/database lifecycle.
 type PostingPruneWorker struct {
-	cfg                  PostingPruneWorkerConfig
-	ctx                  context.Context
-	cancel               context.CancelFunc
-	done                 chan struct{}
-	mu                   sync.Mutex
-	started              bool
-	stopped              bool
-	target               PostingPruneBoundary
-	rejected             PostingPruneBoundary
-	anchor               common.Hash
-	cursor               []byte
-	startCursor          []byte
-	pendingHintJump      bool
-	wrapped              bool
-	directoryPhase       bool
-	liveFilter           *rawdb.StateChangeLivePostingFilter
-	unregisterLiveFilter func()
-	liveFilterReady      bool
-	sweepDeletedBytes    uint64
-	sweepV4RangeDeletes  uint64
-	compactPending       bool
-	compactSliceIdx      int
-	compactSlices        []rawdb.PhysicalSpaceRange
-	chunksSinceHint      uint64
-	completed            uint64
-	gauges               map[string]*metrics.Gauge
-	counts               map[string]uint64
-	lastErrorLog         time.Time
-	nextDelay            time.Duration
+	cfg                    PostingPruneWorkerConfig
+	ctx                    context.Context
+	cancel                 context.CancelFunc
+	done                   chan struct{}
+	mu                     sync.Mutex
+	started                bool
+	stopped                bool
+	target                 PostingPruneBoundary
+	rejected               PostingPruneBoundary
+	anchor                 common.Hash
+	cursor                 []byte
+	startCursor            []byte
+	pendingHintJump        bool
+	wrapped                bool
+	directoryPhase         bool
+	liveFilter             *rawdb.StateChangeLivePostingFilter
+	unregisterLiveFilter   func()
+	liveFilterReady        bool
+	sweepDeletedBytes      uint64
+	sweepV4RangeDeletes    uint64
+	v4EpochsDroppedThrough uint64
+	v4DropRetryEpoch       uint64
+	v4DropRetryAfter       time.Time
+	compactPending         bool
+	compactV4Only          bool
+	compactSliceIdx        int
+	compactSlices          []rawdb.PhysicalSpaceRange
+	chunksSinceHint        uint64
+	completed              uint64
+	gauges                 map[string]*metrics.Gauge
+	counts                 map[string]uint64
+	lastErrorLog           time.Time
+	nextDelay              time.Duration
 }
 
 func NewPostingPruneWorker(cfg PostingPruneWorkerConfig) *PostingPruneWorker {
@@ -295,6 +308,23 @@ func PostingPrunePressureAdmission(p maintenance.StoragePressure, now time.Time)
 	return p.DeviceAwait <= 5*time.Millisecond && p.DeviceQueueMilli <= 32_000, false
 }
 
+// PostingPruneV4EpochPressureReady is shared by the scheduling precheck and
+// locked admission callback for O(1) v4 epoch DeleteRange drops. Because an
+// epoch drop performs one probe seek and at most one range tombstone once per
+// 65,536 blocks while directly relieving history compaction debt, it defers
+// only on unavailable/stale engine telemetry or hard write-stall limits rather
+// than routine L0 sublevel depth.
+func PostingPruneV4EpochPressureReady(p maintenance.StoragePressure, now time.Time) bool {
+	if !p.Available || p.SampledAt.IsZero() {
+		return false
+	}
+	age := now.Sub(p.SampledAt)
+	if age < -time.Second || age > 15*time.Second {
+		return false
+	}
+	return !p.HardLimitReached(now)
+}
+
 func (w *PostingPruneWorker) initLiveFilter() {
 	w.releaseLiveFilter()
 	f := rawdb.NewStateChangeLivePostingFilter(w.cfg.LiveFilterBytes)
@@ -318,6 +348,10 @@ func (w *PostingPruneWorker) releaseLiveFilter() {
 func (w *PostingPruneWorker) clearCompaction() {
 	w.compactPending = false
 	w.compactSliceIdx = 0
+	if w.compactV4Only {
+		w.compactV4Only = false
+		w.compactSlices = nil
+	}
 	if g := w.gauges["compact/pending"]; g != nil {
 		g.Update(0)
 	}
@@ -358,7 +392,8 @@ func (w *PostingPruneWorker) finishSweep() {
 	if w.cfg.CompactSlice != nil && (deletedInSweep > 0 || v4RangeDeletesInSweep > 0) {
 		w.compactPending = true
 		w.compactSliceIdx = 0
-		if len(w.compactSlices) == 0 {
+		if len(w.compactSlices) == 0 || w.compactV4Only {
+			w.compactV4Only = false
 			w.compactSlices = rawdb.StateHistoryPostingCompactSlices()
 		}
 		w.gauges["compact/pending"].Update(1)
@@ -404,6 +439,10 @@ func (w *PostingPruneWorker) runCompactSlice(ctx context.Context) error {
 	if w.compactSliceIdx >= len(w.compactSlices) {
 		w.compactPending = false
 		w.compactSliceIdx = 0
+		if w.compactV4Only {
+			w.compactV4Only = false
+			w.compactSlices = nil
+		}
 		w.gauges["compact/pending"].Update(0)
 		w.add("compact/passes", 1)
 		log.Info("Idle posting/directory slice compaction completed", "slices", w.counts["compact/slices"], "skipped", w.counts["compact/skipped_slices"], "passes", w.counts["compact/passes"])
@@ -419,10 +458,14 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 		return err
 	}
 	boundary := w.cfg.Boundary()
-	if boundary.PrunedThrough < w.target.PrunedThrough || boundary.PrunedThrough < w.completed {
+	latestExpiredEndEpoch := rawdb.StateChangePostingExpiredEndEpoch(boundary.PrunedThrough)
+	if boundary.PrunedThrough < w.target.PrunedThrough || boundary.PrunedThrough < w.completed || latestExpiredEndEpoch < w.v4EpochsDroppedThrough {
 		w.clearSweep()
 		w.clearCompaction()
 		w.completed = 0
+		w.v4EpochsDroppedThrough = 0
+		w.v4DropRetryEpoch = 0
+		w.v4DropRetryAfter = time.Time{}
 		w.gauges["completed/block"].Update(0)
 		w.add("resets", 1)
 		w.rejected = boundary
@@ -430,16 +473,24 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 		return nil
 	}
 	if boundary.PrunedThrough == 0 || boundary.ProofHead < boundary.PrunedThrough || boundary.ProofHash == (common.Hash{}) || boundary == w.rejected {
-		if w.target.PrunedThrough != 0 || w.completed != 0 {
+		if w.target.PrunedThrough != 0 || w.completed != 0 || w.v4EpochsDroppedThrough != 0 {
 			w.clearSweep()
 			w.clearCompaction()
 			w.completed = 0
+			w.v4EpochsDroppedThrough = 0
+			w.v4DropRetryEpoch = 0
+			w.v4DropRetryAfter = time.Time{}
 			w.gauges["completed/block"].Update(0)
 			w.add("resets", 1)
 		}
 		w.rejected = boundary
 		w.add("deferred/boundary", 1)
 		return nil
+	}
+	if w.cfg.DropV4Epochs != nil && latestExpiredEndEpoch > 0 && latestExpiredEndEpoch > w.v4EpochsDroppedThrough {
+		if latestExpiredEndEpoch != w.v4DropRetryEpoch || w.v4DropRetryAfter.IsZero() || !time.Now().Before(w.v4DropRetryAfter) {
+			return w.runDropV4Epochs(ctx, boundary, latestExpiredEndEpoch)
+		}
 	}
 	if w.target.PrunedThrough == 0 {
 		if w.compactPending && w.cfg.CompactSlice != nil {
@@ -542,7 +593,11 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 	if out.BoundaryChanged {
 		w.rejected = w.target
 		w.clearSweep()
+		w.clearCompaction()
 		w.completed = 0
+		w.v4EpochsDroppedThrough = 0
+		w.v4DropRetryEpoch = 0
+		w.v4DropRetryAfter = time.Time{}
 		w.gauges["completed/block"].Update(0)
 		w.add("resets", 1)
 		return nil
@@ -556,6 +611,9 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 			w.clearSweep()
 			w.clearCompaction()
 			w.completed = 0
+			w.v4EpochsDroppedThrough = 0
+			w.v4DropRetryEpoch = 0
+			w.v4DropRetryAfter = time.Time{}
 			w.gauges["completed/block"].Update(0)
 			w.add("resets", 1)
 			return nil
@@ -682,6 +740,100 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 }
 
 var postingPrunePhases = [...]string{"chain_wait", "chain_held", "admission", "proof", "gate_held", "scan", "write"}
+
+func (w *PostingPruneWorker) runDropV4Epochs(ctx context.Context, boundary PostingPruneBoundary, latestExpiredEndEpoch uint64) error {
+	if !PostingPruneV4EpochPressureReady(w.cfg.LoadProbe(), time.Now()) {
+		w.add("deferred/pressure", 1)
+		return nil
+	}
+	idle := w.cfg.SyncActive != nil && !w.cfg.SyncActive()
+	if !idle && !w.cfg.HeavyWorkGate.CanTryAcquire() {
+		w.add("deferred/gate", 1)
+		return nil
+	}
+	chunkCtx := ctx
+	if idle {
+		chunkCtx = context.WithValue(ctx, postingPruneIdleContextKey{}, true)
+	}
+	started := time.Now()
+	out, err := w.cfg.DropV4Epochs(chunkCtx, boundary)
+	elapsed := time.Since(started)
+	productive := err == nil && !out.Deferred && !out.PressureDeferred && !out.GateDeferred && !out.BoundaryChanged && !out.ProofExpired && out.Result.V4RangeDeletes > 0
+	w.nextDelay = postingPruneRecoveryForMode(w.cfg.Interval, out.Timings.ChainHeld, productive, idle, false)
+	w.add("callbacks", 1)
+	w.recordPhases(out)
+	w.gauges["last/duration_ns"].Update(int64(elapsed))
+	if uint64(elapsed) > w.counts["max/duration_ns"] {
+		w.counts["max/duration_ns"] = uint64(elapsed)
+		w.gauges["max/duration_ns"].Update(int64(elapsed))
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			w.add("errors", 1)
+			w.v4DropRetryEpoch = latestExpiredEndEpoch
+			w.v4DropRetryAfter = time.Now().Add(v4EpochDropRetryBackoff)
+		}
+		return err
+	}
+	if out.PressureDeferred {
+		w.add("deferred/pressure", 1)
+		return nil
+	}
+	if out.GateDeferred {
+		w.add("deferred/gate", 1)
+		return nil
+	}
+	if out.BoundaryChanged {
+		w.rejected = boundary
+		w.clearSweep()
+		w.clearCompaction()
+		w.completed = 0
+		w.v4EpochsDroppedThrough = 0
+		w.v4DropRetryEpoch = 0
+		w.v4DropRetryAfter = time.Time{}
+		w.gauges["completed/block"].Update(0)
+		w.add("resets", 1)
+		return nil
+	}
+	if out.ProofExpired {
+		w.add("deferred/boundary", 1)
+		w.v4DropRetryEpoch = latestExpiredEndEpoch
+		w.v4DropRetryAfter = time.Now().Add(v4EpochDropRetryBackoff)
+		return nil
+	}
+	if out.Deferred {
+		w.add("deferred/chain", 1)
+		w.v4DropRetryEpoch = latestExpiredEndEpoch
+		w.v4DropRetryAfter = time.Now().Add(v4EpochDropRetryBackoff)
+		return nil
+	}
+	w.v4EpochsDroppedThrough = latestExpiredEndEpoch
+	w.v4DropRetryEpoch = 0
+	w.v4DropRetryAfter = time.Time{}
+	if out.Result.V4RangeDeletes > 0 {
+		w.sweepV4RangeDeletes += out.Result.V4RangeDeletes
+		w.add("v4/epochs_dropped", out.Result.V4EpochsDropped)
+		w.add("v4/range_deletes", out.Result.V4RangeDeletes)
+		log.Info("Dropped expired v4 state-change posting epochs",
+			"prunedThrough", boundary.PrunedThrough,
+			"endEpoch", latestExpiredEndEpoch,
+			"epochsDropped", out.Result.V4EpochsDropped,
+			"elapsed", elapsed)
+		if w.cfg.CompactSlice != nil && w.target.PrunedThrough == 0 && !w.compactPending {
+			v4Start, v4End := rawdb.StateHistoryPostingV4KeyspaceBounds()
+			w.compactV4Only = true
+			w.compactSlices = []rawdb.PhysicalSpaceRange{{
+				Name:  "state_change_posting_v4",
+				Start: v4Start,
+				End:   v4End,
+			}}
+			w.compactPending = true
+			w.compactSliceIdx = 0
+			w.gauges["compact/pending"].Update(1)
+		}
+	}
+	return nil
+}
 
 func (w *PostingPruneWorker) recordPhases(out PostingPruneChunkOutcome) {
 	values := [...]time.Duration{out.Timings.ChainWait, out.Timings.ChainHeld, out.Timings.Admission,

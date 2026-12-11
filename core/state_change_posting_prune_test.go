@@ -1073,3 +1073,70 @@ func TestStateChangePostingPruneGuardQueuedHandoffAndCancellation(t *testing.T) 
 		})
 	}
 }
+
+func TestBlockChainPruneStateChangePostingV4EpochsWithAdmission(t *testing.T) {
+	f := newPostingPruneGuardFixture(t)
+	// Seed canonical blocks at high epoch heights (epoch 1 = 65536..131071, epoch 2 = 131072..).
+	// Write epoch-0 (block 100), epoch-1 (block 70000), and epoch-2 (block 150000) v4 postings.
+	const (
+		prunedThrough = uint64(131071) // expiredEndEpoch = 2 (epochs 0 and 1 wholly expired)
+		proofHeight   = uint64(150000)
+	)
+	writeSynthBlock := func(height uint64) *types.Block {
+		b := types.NewBlockFromPB(&corepb.Block{BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{
+			Number: int64(height), Timestamp: int64(height * 3000), ParentHash: f.blocks[6].Hash().Bytes(),
+		}}})
+		if err := rawdb.WriteBlock(f.db.KeyValueStore, b); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	_ = writeSynthBlock(prunedThrough)
+	proofBlock := writeSynthBlock(proofHeight)
+	f.bc.currentBlock.Store(proofBlock)
+	dp := f.bc.cachedDynProps()
+	dp.SetLatestSolidifiedBlockNum(int64(proofHeight))
+	f.bc.storeDynPropsCache(dp)
+	for _, stage := range []rawdb.StageID{rawdb.StageFinish, rawdb.StageStateHistoryIndex} {
+		if err := rawdb.WriteStageProgressWithHash(f.db.KeyValueStore, stage, proofHeight, proofBlock.Hash()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, h := range []uint64{100, 70000, 150000} {
+		if err := putPostingPruneGuardRow(f.db.KeyValueStore, h); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	admit := func() (func(), bool) { return func() {}, true }
+
+	// Wrong proof hash must fail closed with ErrStateChangePostingPruneBoundaryChanged.
+	if _, _, err := f.bc.PruneStateChangePostingV4EpochsWithAdmission(
+		context.Background(), prunedThrough, proofHeight, common.Hash{0xee}, admit,
+	); !errors.Is(err, ErrStateChangePostingPruneBoundaryChanged) {
+		t.Fatalf("wrong proof hash err=%v, want ErrStateChangePostingPruneBoundaryChanged", err)
+	}
+
+	// Valid proof drops epochs 0 and 1 in O(1) while preserving epoch 2 (150000).
+	res, _, err := f.bc.PruneStateChangePostingV4EpochsWithAdmission(
+		context.Background(), prunedThrough, proofHeight, proofBlock.Hash(), admit,
+	)
+	if err != nil {
+		t.Fatalf("PruneStateChangePostingV4EpochsWithAdmission: %v", err)
+	}
+	if res.V4RangeDeletes != 1 || res.V4EpochsDropped != 2 {
+		t.Fatalf("got V4RangeDeletes=%d V4EpochsDropped=%d, want 1/2", res.V4RangeDeletes, res.V4EpochsDropped)
+	}
+	rows := postingPruneGuardRows(t, f.db)
+	if len(rows) != 1 {
+		t.Fatalf("surviving posting rows = %d, want 1 (block 150000 only)", len(rows))
+	}
+
+	// Re-running at the same boundary is a zero-tombstone no-op.
+	res2, _, err := f.bc.PruneStateChangePostingV4EpochsWithAdmission(
+		context.Background(), prunedThrough, proofHeight, proofBlock.Hash(), admit,
+	)
+	if err != nil || res2.V4RangeDeletes != 0 || res2.V4EpochsDropped != 0 {
+		t.Fatalf("idempotent re-run = %+v err=%v, want 0/0/nil", res2, err)
+	}
+}

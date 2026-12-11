@@ -58,15 +58,24 @@ func TestLevelOptionsScaleTargetAndPreserveFilters(t *testing.T) {
 	if levels[len(levels)-1].FilterPolicy != nil {
 		t.Fatal("last level unexpectedly has a Bloom filter")
 	}
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 5; i++ {
 		if levels[i].Compression != pebble.NoCompression {
 			t.Fatalf("level %d compression = %v, want none", i, levels[i].Compression)
 		}
 	}
-	for i := 4; i < len(levels); i++ {
+	for i := 5; i < len(levels); i++ {
 		if levels[i].Compression != pebble.ZstdCompression {
 			t.Fatalf("level %d compression = %v, want zstd", i, levels[i].Compression)
 		}
+	}
+	histLevels := levelOptionsWithMinZstdLevel(base, 6)
+	for i := 0; i < 6; i++ {
+		if histLevels[i].Compression != pebble.NoCompression {
+			t.Fatalf("history level %d compression = %v, want none", i, histLevels[i].Compression)
+		}
+	}
+	if histLevels[6].Compression != pebble.ZstdCompression {
+		t.Fatalf("history level 6 compression = %v, want zstd", histLevels[6].Compression)
 	}
 }
 

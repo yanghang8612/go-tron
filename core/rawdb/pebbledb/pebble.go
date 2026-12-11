@@ -26,14 +26,13 @@
 //   - LBaseMaxBytes is raised from Pebble's 64 MiB default to 1 GiB. On the
 //     production LSM shape the smaller base kept every intermediate level at
 //     its compaction limit and amplified sustained sync writes.
-//   - L0 through L5 use no block compression; only the long-lived bottom level
-//     stays Snappy-compressed. Pebble's dynamic base moves as the database grows,
-//     so a fixed L0-L2 rule eventually starts compressing short-lived base-level
-//     rewrites again. At 3.6M mainnet blocks L4 produced 15.5 GiB (63% of all
-//     compacted output) while retaining only 1 GiB, and Snappy consumed 5.6% of
-//     sampled CPU. The production volume had ample sequential-write headroom
-//     and no write stalls, making Erigon-style uncompressed transient levels the
-//     better full-sync tradeoff. Existing compressed SSTables remain readable.
+//   - L0 through L4 use no block compression by default; L5 and L6 stay
+//     Zstd-compressed for chaindata so Pebble's dynamic base level (L4, ~80%
+//     of chaindata compaction writes) avoids repeated Zstd encode/decode churn
+//     while L5 preserves the 10x logical fanout into L6 on large 100+ GiB
+//     databases. Append-only partitions such as history/ can raise
+//     MinZstdLevel to 6 (L0-L5 uncompressed, L6 Zstd). Existing compressed
+//     SSTables remain readable regardless of level policy.
 //   - L0CompactionThreshold is relaxed above Pebble's upstream default of 4 (go-eth
 //     hard-codes 2 to keep compaction debt low at the cost of more frequent L0
 //     compactions). Under sync write load that choice pegs background compaction
@@ -201,6 +200,19 @@ type Options struct {
 	// trades write-burst smoothing for higher per-flush cost. Default: 256 MiB.
 	MemTableSizeBytes uint64
 
+	// MemTableStopWritesThreshold caps the number of active/queued memtables
+	// before Pebble stalls writes. Zero preserves the default (8 = 4 × 2).
+	// Partitions with a small cache budget and larger memtables can lower this
+	// so memtable arena reservations cannot starve the block cache under backlog.
+	MemTableStopWritesThreshold int
+
+	// MinZstdLevel is the lowest LSM level (0..6) that uses Zstd block
+	// compression; levels below it use NoCompression. Zero preserves the
+	// default (5: L0..L4 uncompressed, L5..L6 Zstd), avoiding dynamic base
+	// level (L4) Zstd churn while preserving L5->L6 logical fanout on large
+	// random-key state DBs. Append-only partitions (e.g. history/) may set 6.
+	MinZstdLevel int
+
 	// TargetFileSizeBytes is the target size of L0 SSTables. Each subsequent
 	// level doubles the target. Default: 8 MiB.
 	TargetFileSizeBytes int64
@@ -251,15 +263,20 @@ func DefaultOptions() Options {
 	}
 }
 
+const defaultMinZstdLevel = 5
+
 func levelOptions(baseTarget int64) []pebble.LevelOptions {
+	return levelOptionsWithMinZstdLevel(baseTarget, defaultMinZstdLevel)
+}
+
+func levelOptionsWithMinZstdLevel(baseTarget int64, minZstdLevel int) []pebble.LevelOptions {
+	if minZstdLevel <= 0 {
+		minZstdLevel = defaultMinZstdLevel
+	}
 	levels := make([]pebble.LevelOptions, 7)
 	for i := range levels {
 		levels[i].TargetFileSize = baseTarget << i
-		// Keep hot top levels (L0..L3) uncompressed for fast flushes and
-		// short-lived compactions; compress deep levels (L4..L6) with Zstd
-		// to reclaim ~35-50% of on-disk state space while hot point reads
-		// remain served from the uncompressed block cache.
-		if i < 4 {
+		if i < minZstdLevel {
 			levels[i].Compression = pebble.NoCompression
 		} else {
 			levels[i].Compression = pebble.ZstdCompression
@@ -977,6 +994,10 @@ func New(file string, cache int, handles int, namespace string, readonly bool, t
 		// of course). Geth is expected to handle recovery from an unclean shutdown.
 		writeOptions: pebble.NoSync,
 	}
+	memTableStopWritesThreshold := memTableNumber * 2
+	if tune.MemTableStopWritesThreshold > 0 {
+		memTableStopWritesThreshold = tune.MemTableStopWritesThreshold
+	}
 	opt := &pebble.Options{
 		Comparer: exactPointComparer,
 		FS:       newPhysicalReadFS(vfs.Default, namespace),
@@ -999,9 +1020,9 @@ func New(file string, cache int, handles int, namespace string, readonly bool, t
 		// according to https://github.com/cockroachdb/pebble/blob/master/options.go#L738-L742
 		// and to https://github.com/cockroachdb/pebble/blob/master/db.go#L1892-L1903.
 		//
-		// MemTableStopWritesThreshold is set to twice the maximum number of
-		// allowed memtables to accommodate temporary spikes.
-		MemTableStopWritesThreshold: memTableNumber * 2,
+		// MemTableStopWritesThreshold defaults to twice the maximum number of
+		// allowed memtables to accommodate temporary spikes, unless overridden.
+		MemTableStopWritesThreshold: memTableStopWritesThreshold,
 		LBaseMaxBytes:               tune.LBaseMaxBytes,
 
 		// Scale against the scheduler's quota-aware CPU budget while reserving
@@ -1014,7 +1035,7 @@ func New(file string, cache int, handles int, namespace string, readonly bool, t
 		// Full-sync state writes benefit from fewer, larger SSTables. Bloom
 		// filters remain enabled through L5. L6 filters are a separate writer
 		// option for the state-prefetch reader; ordinary Get ignores them.
-		Levels:           levelOptions(tune.TargetFileSizeBytes),
+		Levels:           levelOptionsWithMinZstdLevel(tune.TargetFileSizeBytes, tune.MinZstdLevel),
 		ReadOnly:         readonly,
 		ErrorIfNotExists: readonly,
 		EventListener: &pebble.EventListener{

@@ -1,7 +1,9 @@
 package rawdb
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -387,5 +389,111 @@ func TestStateChangePostingV4NoFalseNegativeOnMixedV3AndV4Reset(t *testing.T) {
 	}
 	if has, err := db.Has(stateChangePostingV4Key(h, 70000)); err != nil || has {
 		t.Fatalf("v4 posting survived ResetMutableState: has=%v err=%v", has, err)
+	}
+}
+
+func TestStateChangePostingV4DropsExpiredEpochsBeforeV3Completes(t *testing.T) {
+	db, err := NewPebbleDB(t.TempDir(), 16, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	putV3 := func(ord byte, block uint64) []byte {
+		var h [sha256.Size]byte
+		h[0] = ord
+		k := stateChangePostingKey(h, block)
+		enc, err := encodeStateChangePosting([]uint64{block})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Put(k, enc); err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	putV4 := func(ord byte, block uint64) []byte {
+		var h [sha256.Size]byte
+		h[0] = ord
+		k := stateChangePostingV4Key(h, block)
+		enc, err := encodeStateChangePosting([]uint64{block})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Put(k, enc); err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+
+	v3First := putV3(0x10, 100)
+	v3Second := putV3(0x20, 200)
+	v3Third := putV3(0x30, 200000)
+	v4Expired0 := putV4(0x11, 500)
+	v4Expired1 := putV4(0x22, 70000)
+	v4Active3 := putV4(0x33, 200000)
+
+	// Wrap-around leg with StopKeyInclusive in v3 must NOT touch v4.
+	wrapRes, err := PruneStaleStateChangePostingChunkContext(context.Background(), db, 140000, nil, StateChangePostingPruneLimits{
+		MaxScannedRows:   1,
+		MaxScannedBytes:  1 << 20,
+		MaxDeleteBytes:   1 << 20,
+		MaxDuration:      time.Second,
+		StopKeyInclusive: v3First,
+	})
+	if err != nil || wrapRes.V4RangeDeletes != 0 || wrapRes.V4EpochsDropped != 0 {
+		t.Fatalf("v3-bounded wrap chunk unexpectedly touched v4: %+v err=%v", wrapRes, err)
+	}
+	if has, err := db.Has(v4Expired0); err != nil || !has {
+		t.Fatalf("v4Expired0 dropped during v3-bounded wrap leg: has=%v err=%v", has, err)
+	}
+
+	// Single forward chunk (resuming inside v3, stopping after 1 v3 row) must
+	// immediately drop expired v4 epochs [0, 2) before v3 finishes.
+	res, err := PruneStaleStateChangePostingChunkContext(context.Background(), db, 140000, v3First, StateChangePostingPruneLimits{
+		MaxScannedRows:  1,
+		MaxScannedBytes: 1 << 20,
+		MaxDeleteBytes:  1 << 20,
+		MaxDuration:     time.Second,
+	})
+	if err != nil {
+		t.Fatalf("forward chunk: %v", err)
+	}
+	if res.Complete || !res.StoppedByBudget || !bytes.Equal(res.NextCursor, v3Second) {
+		t.Fatalf("expected budget-stopped v3 chunk at v3Second, got %+v", res)
+	}
+	if res.V4RangeDeletes != 1 || res.V4EpochsDropped != 2 {
+		t.Fatalf("expected immediate O(1) v4 epoch drop before v3 completion, got rangeDeletes=%d epochsDropped=%d", res.V4RangeDeletes, res.V4EpochsDropped)
+	}
+	for _, tc := range []struct {
+		name string
+		key  []byte
+		want bool
+	}{
+		{"v3First (deleted in wrap)", v3First, false},
+		{"v3Second (deleted in chunk)", v3Second, false},
+		{"v3Third (unscanned live v3)", v3Third, true},
+		{"v4Expired0 (dropped in phase 0)", v4Expired0, false},
+		{"v4Expired1 (dropped in phase 0)", v4Expired1, false},
+		{"v4Active3 (preserved)", v4Active3, true},
+	} {
+		if has, err := db.Has(tc.key); err != nil || has != tc.want {
+			t.Fatalf("%s exists=%v err=%v, want %v", tc.name, has, err, tc.want)
+		}
+	}
+}
+
+func TestDirectHistoryMemTableBudget(t *testing.T) {
+	if sz, stop := directHistoryMemTableBudget(128); sz != 32<<20 || stop != 0 {
+		t.Fatalf("cache=128 MiB budget=(%d,%d), want (32 MiB, 0)", sz, stop)
+	}
+	if sz, stop := directHistoryMemTableBudget(511); sz != 32<<20 || stop != 0 {
+		t.Fatalf("cache=511 MiB budget=(%d,%d), want (32 MiB, 0)", sz, stop)
+	}
+	if sz, stop := directHistoryMemTableBudget(512); sz != 64<<20 || stop != 5 {
+		t.Fatalf("cache=512 MiB budget=(%d,%d), want (64 MiB, 5)", sz, stop)
+	}
+	if sz, stop := directHistoryMemTableBudget(1024); sz != 64<<20 || stop != 5 {
+		t.Fatalf("cache=1024 MiB budget=(%d,%d), want (64 MiB, 5)", sz, stop)
 	}
 }

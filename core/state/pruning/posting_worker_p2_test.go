@@ -378,3 +378,133 @@ func TestPostingPruneWorkerIdleSliceCompactionAndCancellation(t *testing.T) {
 		}
 	})
 }
+
+func TestPostingPruneWorkerDropsV4EpochsWhileV3SweepInProgress(t *testing.T) {
+	boundary := postingWorkerTestBoundary(140000, 1) // expiredEndEpoch = 2
+	now := time.Now()
+	pressure := maintenance.StoragePressure{
+		Available:                   true,
+		SampledAt:                   now,
+		L0Sublevels:                 12, // >= 8 defers heavy row-scanning chunks, but NOT O(1) v4 epoch drops!
+		L0StopWritesThreshold:       64,
+		MemTableCount:               2,
+		MemTableStopWritesThreshold: 8,
+		DeviceAvailable:             true,
+		DeviceSampledAt:             now,
+		DeviceAwait:                 time.Millisecond,
+		DeviceQueueMilli:            1000,
+	}
+
+	var dropCalls []uint64
+	var chunkCalls int
+	v3Cursor := makeWorkerTestPostingCursor(0x42, 10)
+	cfg := postingWorkerTestConfig(t, func() PostingPruneBoundary { return boundary },
+		func(_ context.Context, target PostingPruneBoundary, _ common.Hash, cursor []byte, _ rawdb.StateChangePostingPruneLimits) (PostingPruneChunkOutcome, error) {
+			chunkCalls++
+			return PostingPruneChunkOutcome{
+				Anchor: target.ProofHash,
+				Result: rawdb.StateChangePostingPruneChunkResult{
+					NextCursor:   v3Cursor,
+					RowsScanned:  1,
+					BytesScanned: 64,
+				},
+			}, nil
+		})
+	cfg.LoadProbe = func() maintenance.StoragePressure { return pressure }
+	cfg.DropV4Epochs = func(_ context.Context, b PostingPruneBoundary) (PostingPruneChunkOutcome, error) {
+		dropCalls = append(dropCalls, b.PrunedThrough)
+		return PostingPruneChunkOutcome{
+			Anchor: b.ProofHash,
+			Result: rawdb.StateChangePostingPruneChunkResult{
+				V4RangeDeletes:  1,
+				V4EpochsDropped: 1,
+			},
+		}, nil
+	}
+
+	w := NewPostingPruneWorker(cfg)
+	t.Cleanup(func() { _ = w.Stop() })
+
+	// Tick 1: L0Sublevels=12 -> O(1) DropV4Epochs STILL runs for epoch 2!
+	runPostingWorkerTestChunk(t, w)
+	if len(dropCalls) != 1 || dropCalls[0] != 140000 || w.v4EpochsDroppedThrough != 2 || chunkCalls != 0 {
+		t.Fatalf("tick 1: dropCalls=%v v4Dropped=%d chunkCalls=%d", dropCalls, w.v4EpochsDroppedThrough, chunkCalls)
+	}
+
+	// Tick 2: same epoch 2 with L0Sublevels=12 -> DropV4Epochs is skipped; heavy chunk defers on pressure.
+	runPostingWorkerTestChunk(t, w)
+	if len(dropCalls) != 1 || chunkCalls != 0 || w.counts["deferred/pressure"] != 1 {
+		t.Fatalf("tick 2: dropCalls=%v chunkCalls=%d deferredPressure=%d", dropCalls, chunkCalls, w.counts["deferred/pressure"])
+	}
+
+	// Tick 3: L0 clears -> heavy v3 chunk starts sweep with frozen w.target=140000.
+	pressure.L0Sublevels = 2
+	runPostingWorkerTestChunk(t, w)
+	if chunkCalls != 1 || w.target.PrunedThrough != 140000 || !bytes.Equal(w.cursor, v3Cursor) {
+		t.Fatalf("tick 3: chunkCalls=%d target=%d cursor=%x", chunkCalls, w.target.PrunedThrough, w.cursor)
+	}
+
+	// Tick 4: live boundary crosses epoch 3 (200000) while v3 sweep is STILL mid-cursor at target=140000!
+	// DropV4Epochs must fire immediately for epoch 3 WITHOUT resetting w.target or w.cursor.
+	boundary = postingWorkerTestBoundary(200000, 2)
+	pressure.L0Sublevels = 12
+	runPostingWorkerTestChunk(t, w)
+	if len(dropCalls) != 2 || dropCalls[1] != 200000 || w.v4EpochsDroppedThrough != 3 {
+		t.Fatalf("tick 4: dropCalls=%v v4Dropped=%d", dropCalls, w.v4EpochsDroppedThrough)
+	}
+	if w.target.PrunedThrough != 140000 || !bytes.Equal(w.cursor, v3Cursor) {
+		t.Fatalf("DropV4Epochs disturbed active v3 sweep: target=%d cursor=%x", w.target.PrunedThrough, w.cursor)
+	}
+
+	// Tick 5: hard write stall MUST still defer DropV4Epochs on epoch 4.
+	boundary = postingWorkerTestBoundary(270000, 3) // expiredEndEpoch = 4
+	pressure.WriteStalled = true
+	runPostingWorkerTestChunk(t, w)
+	if len(dropCalls) != 2 || w.v4EpochsDroppedThrough != 3 {
+		t.Fatalf("hard write stall failed to defer DropV4Epochs: dropCalls=%v v4Dropped=%d", dropCalls, w.v4EpochsDroppedThrough)
+	}
+
+	// Boundary regression must reset v4EpochsDroppedThrough.
+	pressure.WriteStalled = false
+	boundary = postingWorkerTestBoundary(100000, 4) // regressed below w.target=140000
+	runPostingWorkerTestChunk(t, w)
+	if w.v4EpochsDroppedThrough != 0 || w.target.PrunedThrough != 0 {
+		t.Fatalf("regression did not reset v4EpochsDroppedThrough: v4Dropped=%d target=%d", w.v4EpochsDroppedThrough, w.target.PrunedThrough)
+	}
+
+	// Regression when w.target == 0 && w.completed == 0 must STILL reset v4EpochsDroppedThrough!
+	boundary = postingWorkerTestBoundary(200000, 5) // epoch 3
+	w.cfg.CompactSlice = func(_ context.Context, _, _ []byte) error { return nil }
+	runPostingWorkerTestChunk(t, w)
+	if w.v4EpochsDroppedThrough != 3 || !w.compactPending || len(w.compactSlices) != 1 || w.compactSlices[0].Name != "state_change_posting_v4" {
+		t.Fatalf("idle v4-only drop should schedule only the 1 v4 slice: v4Dropped=%d pending=%v slices=%d", w.v4EpochsDroppedThrough, w.compactPending, len(w.compactSlices))
+	}
+	boundary = postingWorkerTestBoundary(140000, 6) // regressed to epoch 2 while target=0 completed=0
+	runPostingWorkerTestChunk(t, w)
+	if w.v4EpochsDroppedThrough != 0 || w.compactPending {
+		t.Fatalf("regression with target=0/completed=0 did not reset v4EpochsDroppedThrough: v4Dropped=%d pending=%v", w.v4EpochsDroppedThrough, w.compactPending)
+	}
+
+	// Stage lag (out.Deferred) on a newer epoch must back off DropV4Epochs so an
+	// active w.target sweep is NEVER starved!
+	boundary = postingWorkerTestBoundary(140000, 7) // epoch 2
+	w.cfg.CompactSlice = nil
+	runPostingWorkerTestChunk(t, w) // drops epoch 2
+	pressure.L0Sublevels = 2
+	runPostingWorkerTestChunk(t, w) // starts active v3 sweep at w.target=140000
+	chunksBefore := chunkCalls
+	deferDrop := true
+	origDrop := cfg.DropV4Epochs
+	w.cfg.DropV4Epochs = func(ctx context.Context, b PostingPruneBoundary) (PostingPruneChunkOutcome, error) {
+		if deferDrop {
+			return PostingPruneChunkOutcome{Deferred: true}, nil
+		}
+		return origDrop(ctx, b)
+	}
+	boundary = postingWorkerTestBoundary(200000, 8) // epoch 3 (not yet indexed -> Deferred)
+	runPostingWorkerTestChunk(t, w)                 // tick gets Deferred -> sets backoff
+	runPostingWorkerTestChunk(t, w)                 // next tick must NOT starve active v3 sweep!
+	if chunkCalls != chunksBefore+1 {
+		t.Fatalf("deferred DropV4Epochs starved active v3 sweep: chunkCalls=%d want=%d", chunkCalls, chunksBefore+1)
+	}
+}

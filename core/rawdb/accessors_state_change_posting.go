@@ -41,13 +41,17 @@ func StateChangePostingEpoch(blockNum uint64) uint64 {
 	return blockNum / StateChangePostingEpochBlocks
 }
 
-// stateChangePostingExpiredEndEpoch returns the exclusive upper epoch bound
+// StateChangePostingExpiredEndEpoch returns the exclusive upper epoch bound
 // whose epochs [0, endEpoch) have every block <= prunedThrough.
-func stateChangePostingExpiredEndEpoch(prunedThrough uint64) uint64 {
+func StateChangePostingExpiredEndEpoch(prunedThrough uint64) uint64 {
 	if prunedThrough == math.MaxUint64 {
 		return stateChangePostingMaxEpoch + 1
 	}
 	return (prunedThrough + 1) / StateChangePostingEpochBlocks
+}
+
+func stateChangePostingExpiredEndEpoch(prunedThrough uint64) uint64 {
+	return StateChangePostingExpiredEndEpoch(prunedThrough)
 }
 
 func stateChangePostingHash(latestKey []byte) [sha256.Size]byte { return sha256.Sum256(latestKey) }

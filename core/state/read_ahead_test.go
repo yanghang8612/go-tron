@@ -760,3 +760,184 @@ func TestStateReadAheadWarmsWithdrawBalanceAndRewardRows(t *testing.T) {
 		t.Fatalf("reward/vote read-ahead missed cache: base gets %d -> %d", before, after)
 	}
 }
+
+func TestStateReadAheadWarmsVoteWitnessLegacyFreezeAndVMCallToken(t *testing.T) {
+	disk := rawdb.NewMemoryDatabase()
+	voter := readAheadAddress(0xa1)
+	srTarget := readAheadAddress(0xa2)
+	delegOwner := readAheadAddress(0xa3)
+	delegRecv := readAheadAddress(0xa4)
+	unfreezeOwner := readAheadAddress(0xa5)
+	unfreezeV2Owner := readAheadAddress(0xa6)
+	vmCaller := readAheadAddress(0xa7)
+	vmContract := readAheadAddress(0xa8)
+	witness := readAheadAddress(0xa9)
+	freezeV2Owner := readAheadAddress(0xaa)
+	createOwner := readAheadAddress(0xab)
+	const generation = uint64(6)
+	const tokenID = int64(1002000)
+
+	for _, addr := range []tcommon.Address{
+		voter, srTarget, delegOwner, delegRecv, unfreezeOwner, unfreezeV2Owner,
+		freezeV2Owner, createOwner, vmCaller, vmContract, witness, tcommon.SystemAccountAddress,
+	} {
+		encoded, err := (&StateAccountV3{Version: StateAccountVersion, AccountKVGeneration: generation}).Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStateAccountLatest(disk, addr, encoded); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tokenKey := []byte(strconv.FormatInt(tokenID, 10))
+	expectedKV := []struct {
+		addr   tcommon.Address
+		domain kvdomains.KVDomain
+		key    []byte
+		val    []byte
+	}{
+		// VoteWitnessContract: SystemReward + AccountVotesAux + WitnessVoteState
+		{tcommon.SystemAccountAddress, kvdomains.SystemReward, rawdb.BeginCycleStateKey(voter[:]), []byte("v-begin")},
+		{tcommon.SystemAccountAddress, kvdomains.SystemReward, rawdb.EndCycleStateKey(voter[:]), []byte("v-end")},
+		{voter, kvdomains.AccountVotesAux, accountVoteKey(0), []byte("v-vote-0")},
+		{tcommon.SystemAccountAddress, kvdomains.WitnessVoteState, votesStoreKey(voter), []byte("v-pending")},
+		{tcommon.SystemAccountAddress, kvdomains.WitnessVoteState, rawdb.VotesIndexMemberStateKey(voter), []byte{1}},
+		// FreezeBalanceContract (delegated V1 ENERGY): SystemDelegation legacy + receiver AccountResourceAux (no spurious AccountFrozenBandwidthAux)
+		{tcommon.SystemAccountAddress, kvdomains.SystemDelegation, rawdb.DelegatedResourceStateKey(delegOwner, delegRecv), []byte("dr-leg")},
+		{tcommon.SystemAccountAddress, kvdomains.SystemDelegation, rawdb.DrAccountIndexLegacyStateKey(delegOwner[:]), []byte("idx-owner")},
+		{tcommon.SystemAccountAddress, kvdomains.SystemDelegation, rawdb.DrAccountIndexLegacyStateKey(delegRecv[:]), []byte("idx-recv")},
+		{delegRecv, kvdomains.AccountResourceAux, accountResourceKey, []byte("recv-res")},
+		// UnfreezeBalanceContract (V1): withdrawReward + AccountVotesAux
+		{tcommon.SystemAccountAddress, kvdomains.SystemReward, rawdb.BeginCycleStateKey(unfreezeOwner[:]), []byte("u1-begin")},
+		{tcommon.SystemAccountAddress, kvdomains.SystemReward, rawdb.EndCycleStateKey(unfreezeOwner[:]), []byte("u1-end")},
+		{unfreezeOwner, kvdomains.AccountVotesAux, accountVoteKey(0), []byte("u1-vote-0")},
+		// FreezeBalanceV2Contract (ENERGY): AccountFrozenV2Aux(ENERGY) only (no spurious SystemReward)
+		{freezeV2Owner, kvdomains.AccountFrozenV2Aux, accountFrozenV2Key(corepb.ResourceCode_ENERGY), []byte("f2-en")},
+		// UnfreezeBalanceV2Contract (ENERGY): AccountFrozenV2Aux(ENERGY) + AccountVotesAux
+		{unfreezeV2Owner, kvdomains.AccountFrozenV2Aux, accountFrozenV2Key(corepb.ResourceCode_ENERGY), []byte("u2-en")},
+		{unfreezeV2Owner, kvdomains.AccountVotesAux, accountVoteKey(0), []byte("u2-vote-0")},
+		// TriggerSmartContract & CreateSmartContract with CallTokenValue > 0: AccountAssetV2 + SystemAsset
+		{vmCaller, kvdomains.AccountAssetV2, tokenKey, encodeAccountAuxInt64(500)},
+		{vmContract, kvdomains.AccountAssetV2, tokenKey, encodeAccountAuxInt64(100)},
+		{createOwner, kvdomains.AccountAssetV2, tokenKey, encodeAccountAuxInt64(250)},
+		{tcommon.SystemAccountAddress, kvdomains.SystemAsset, assetIDKey(assetV2Tag, tokenID), []byte("asset-meta")},
+	}
+	for _, row := range expectedKV {
+		if err := rawdb.WriteStateKVLatest(disk, row.addr, generation, row.domain, row.key, row.val); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Seed unused rows to verify we do NOT issue spurious prefetches for them.
+	if err := rawdb.WriteStateKVLatest(disk, delegRecv, generation, kvdomains.AccountFrozenBandwidthAux, accountFrozenBandwidthKey(0), []byte("unused-bw1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStateKVLatest(disk, tcommon.SystemAccountAddress, generation, kvdomains.SystemReward, rawdb.BeginCycleStateKey(freezeV2Owner[:]), []byte("unused-f2-begin")); err != nil {
+		t.Fatal(err)
+	}
+
+	voteParam, err := anypb.New(&contractpb.VoteWitnessContract{
+		OwnerAddress: voter.Bytes(),
+		Votes:        []*contractpb.VoteWitnessContract_Vote{{VoteAddress: srTarget.Bytes(), VoteCount: 10}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	freezeParam, err := anypb.New(&contractpb.FreezeBalanceContract{
+		OwnerAddress:    delegOwner.Bytes(),
+		ReceiverAddress: delegRecv.Bytes(),
+		FrozenBalance:   1_000_000,
+		FrozenDuration:  3,
+		Resource:        corepb.ResourceCode_ENERGY,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unfreezeParam, err := anypb.New(&contractpb.UnfreezeBalanceContract{
+		OwnerAddress: unfreezeOwner.Bytes(),
+		Resource:     corepb.ResourceCode_BANDWIDTH,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	freezeV2Param, err := anypb.New(&contractpb.FreezeBalanceV2Contract{
+		OwnerAddress:  freezeV2Owner.Bytes(),
+		FrozenBalance: 1_000_000,
+		Resource:      corepb.ResourceCode_ENERGY,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unfreezeV2Param, err := anypb.New(&contractpb.UnfreezeBalanceV2Contract{
+		OwnerAddress:    unfreezeV2Owner.Bytes(),
+		UnfreezeBalance: 1_000_000,
+		Resource:        corepb.ResourceCode_ENERGY,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vmTokenParam, err := anypb.New(&contractpb.TriggerSmartContract{
+		OwnerAddress:    vmCaller.Bytes(),
+		ContractAddress: vmContract.Bytes(),
+		TokenId:         tokenID,
+		CallTokenValue:  50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	createTokenParam, err := anypb.New(&contractpb.CreateSmartContract{
+		OwnerAddress:   createOwner.Bytes(),
+		TokenId:        tokenID,
+		CallTokenValue: 25,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	block := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 1, WitnessAddress: witness.Bytes()}},
+		Transactions: []*corepb.Transaction{
+			{RawData: &corepb.TransactionRaw{Contract: []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_VoteWitnessContract, Parameter: voteParam}}}},
+			{RawData: &corepb.TransactionRaw{Contract: []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_FreezeBalanceContract, Parameter: freezeParam}}}},
+			{RawData: &corepb.TransactionRaw{Contract: []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_UnfreezeBalanceContract, Parameter: unfreezeParam}}}},
+			{RawData: &corepb.TransactionRaw{Contract: []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_FreezeBalanceV2Contract, Parameter: freezeV2Param}}}},
+			{RawData: &corepb.TransactionRaw{Contract: []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_UnfreezeBalanceV2Contract, Parameter: unfreezeV2Param}}}},
+			{RawData: &corepb.TransactionRaw{Contract: []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_TriggerSmartContract, Parameter: vmTokenParam}}}},
+			{RawData: &corepb.TransactionRaw{Contract: []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_CreateSmartContract, Parameter: createTokenParam}}}},
+		},
+	})
+
+	base := &readAheadCountingReader{KeyValueReader: disk}
+	buffer := blockbuffer.New(base)
+	buffer.SetBaseReadCacheSize(2 << 20)
+	p := NewStateReadAhead(buffer, StateReadAheadConfig{Workers: 1})
+	defer p.Close()
+	if !p.EnqueueBlock(block, 1) {
+		t.Fatal("read-ahead block rejected")
+	}
+	p.Wait()
+
+	before := base.gets.Load()
+	if _, ok, err := rawdb.ReadStateAccountLatestNoCopy(buffer, srTarget); err != nil || !ok {
+		t.Fatalf("vote target account miss: ok=%t err=%v", ok, err)
+	}
+	for i, row := range expectedKV {
+		got, ok, err := rawdb.ReadStateKVLatestNoCopy(buffer, row.addr, generation, row.domain, row.key)
+		if err != nil || !ok || !bytes.Equal(got, row.val) {
+			t.Fatalf("row %d (domain=%#x): got=%q ok=%v err=%v, want %q", i, row.domain, got, ok, err, row.val)
+		}
+	}
+	if after := base.gets.Load(); after != before {
+		t.Fatalf("expanded read-ahead missed cache: base gets %d -> %d", before, after)
+	}
+	// Verify spurious rows were NOT prefetched (must hit durable base on demand).
+	if _, ok, err := rawdb.ReadStateKVLatestNoCopy(buffer, delegRecv, generation, kvdomains.AccountFrozenBandwidthAux, accountFrozenBandwidthKey(0)); err != nil || !ok {
+		t.Fatalf("unused receiver bw1 read failed: ok=%t err=%v", ok, err)
+	}
+	if _, ok, err := rawdb.ReadStateKVLatestNoCopy(buffer, tcommon.SystemAccountAddress, generation, kvdomains.SystemReward, rawdb.BeginCycleStateKey(freezeV2Owner[:])); err != nil || !ok {
+		t.Fatalf("unused freezeV2 reward read failed: ok=%t err=%v", ok, err)
+	}
+	if after := base.gets.Load(); after != before+2 {
+		t.Fatalf("spurious rows were unexpectedly prefetched: base gets %d -> %d, want +2", before, after)
+	}
+}

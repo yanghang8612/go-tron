@@ -24,6 +24,7 @@ const (
 	defaultStateReadAheadQueueBytes  = 16 << 20
 	maxTransferAssetPrefetchRows     = 1024
 	maxWithdrawRewardPrefetchOwners  = 32
+	maxVoteTargetPrefetchAccounts    = 512
 	maxStateReadAheadWorkers         = 8
 	maxStateReadAheadPlanRows        = 8192
 )
@@ -46,13 +47,13 @@ var (
 	stateReadAheadAssetCappedCounter    = metrics.NewRegisteredCounter("core/state_read_ahead/asset/cap/rejected_attempts", nil)
 	stateReadAheadAssetLegacyCounter    = metrics.NewRegisteredCounter("core/state_read_ahead/asset/legacy/rows", nil)
 	stateReadAheadAssetV2Counter        = metrics.NewRegisteredCounter("core/state_read_ahead/asset/v2/rows", nil)
-	stateReadAheadAssetBalanceCounter      = metrics.NewRegisteredCounter("core/state_read_ahead/asset/balance/rows", nil)
-	stateReadAheadAssetPlanFullCounter     = metrics.NewRegisteredCounter("core/state_read_ahead/asset/plan_full/rows", nil)
-	stateReadAheadStorageLearnedCounter    = metrics.NewRegisteredCounter("core/state_read_ahead/storage/learned/contracts", nil)
-	stateReadAheadStorageRowsCounter       = metrics.NewRegisteredCounter("core/state_read_ahead/storage/rows", nil)
-	stateReadAheadStoragePresentCounter    = metrics.NewRegisteredCounter("core/state_read_ahead/storage/present", nil)
-	stateReadAheadStorageMissingCounter    = metrics.NewRegisteredCounter("core/state_read_ahead/storage/missing", nil)
-	stateReadAheadStorageCappedCounter     = metrics.NewRegisteredCounter("core/state_read_ahead/storage/capped_attempts", nil)
+	stateReadAheadAssetBalanceCounter   = metrics.NewRegisteredCounter("core/state_read_ahead/asset/balance/rows", nil)
+	stateReadAheadAssetPlanFullCounter  = metrics.NewRegisteredCounter("core/state_read_ahead/asset/plan_full/rows", nil)
+	stateReadAheadStorageLearnedCounter = metrics.NewRegisteredCounter("core/state_read_ahead/storage/learned/contracts", nil)
+	stateReadAheadStorageRowsCounter    = metrics.NewRegisteredCounter("core/state_read_ahead/storage/rows", nil)
+	stateReadAheadStoragePresentCounter = metrics.NewRegisteredCounter("core/state_read_ahead/storage/present", nil)
+	stateReadAheadStorageMissingCounter = metrics.NewRegisteredCounter("core/state_read_ahead/storage/missing", nil)
+	stateReadAheadStorageCappedCounter  = metrics.NewRegisteredCounter("core/state_read_ahead/storage/capped_attempts", nil)
 )
 
 // StateReadAheadConfig bounds the non-consensus bulk-sync warmup pipeline.
@@ -339,23 +340,23 @@ func (p *StateReadAhead) Stats() StateReadAheadStats {
 		return StateReadAheadStats{}
 	}
 	return StateReadAheadStats{
-		EnqueuedBlocks:       p.enqueuedBlocks.Load(),
-		EnqueuedBytes:        p.enqueuedBytes.Load(),
-		QueuedBytes:          p.queuedBytes.Load(),
-		DroppedBlocks:        p.droppedBlocks.Load(),
-		DroppedBytes:         p.droppedBytes.Load(),
-		ProcessedBlocks:      p.processed.Load(),
-		StaleBlocks:          p.stale.Load(),
-		Rows:                 p.rows.Load(),
-		Present:              p.present.Load(),
-		Missing:              p.missing.Load(),
-		Errors:               p.errors.Load(),
-		CompletedBeforeApply: p.completedBeforeApply.Load(),
-		CompletedAfterApply:  p.completedAfterApply.Load(),
-		AssetCapBlocks:       p.assetCapBlocks.Load(),
-		AssetCappedAttempts:  p.assetCappedAttempts.Load(),
-		AssetLegacyRows:      p.assetLegacyRows.Load(),
-		AssetV2Rows:          p.assetV2Rows.Load(),
+		EnqueuedBlocks:          p.enqueuedBlocks.Load(),
+		EnqueuedBytes:           p.enqueuedBytes.Load(),
+		QueuedBytes:             p.queuedBytes.Load(),
+		DroppedBlocks:           p.droppedBlocks.Load(),
+		DroppedBytes:            p.droppedBytes.Load(),
+		ProcessedBlocks:         p.processed.Load(),
+		StaleBlocks:             p.stale.Load(),
+		Rows:                    p.rows.Load(),
+		Present:                 p.present.Load(),
+		Missing:                 p.missing.Load(),
+		Errors:                  p.errors.Load(),
+		CompletedBeforeApply:    p.completedBeforeApply.Load(),
+		CompletedAfterApply:     p.completedAfterApply.Load(),
+		AssetCapBlocks:          p.assetCapBlocks.Load(),
+		AssetCappedAttempts:     p.assetCappedAttempts.Load(),
+		AssetLegacyRows:         p.assetLegacyRows.Load(),
+		AssetV2Rows:             p.assetV2Rows.Load(),
 		AssetBalanceRows:        p.assetBalanceRows.Load(),
 		AssetPlanFullRows:       p.assetPlanFullRows.Load(),
 		StorageLearnedContracts: p.storageLearnedContracts.Load(),
@@ -440,8 +441,9 @@ type stateReadAheadTarget struct {
 }
 
 type stateReadAheadRewardOwner struct {
-	owner     tcommon.Address
-	withVotes bool
+	owner            tcommon.Address
+	withVotes        bool
+	withPendingVotes bool
 }
 
 type stateReadAheadTransferAsset struct {
@@ -450,9 +452,26 @@ type stateReadAheadTransferAsset struct {
 	assetName []byte
 }
 
+type stateReadAheadVMToken struct {
+	owner       tcommon.Address
+	contract    tcommon.Address
+	hasContract bool
+	tokenID     int64
+}
+
 type stateReadAheadDelegation struct {
 	owner    tcommon.Address
 	receiver tcommon.Address
+}
+
+type stateReadAheadPlanTargets struct {
+	targets           []stateReadAheadTarget
+	assetTransfers    []stateReadAheadTransferAsset
+	vmTokens          []stateReadAheadVMToken
+	delegations       []stateReadAheadDelegation
+	legacyDelegations []stateReadAheadDelegation
+	rewardOwners      []stateReadAheadRewardOwner
+	storageTriggers   []stateReadAheadStorageTrigger
 }
 
 type stateReadAheadKVTarget struct {
@@ -471,29 +490,44 @@ type stateReadAheadStorageTrigger struct {
 }
 
 func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
-	targets, assetTransfers, delegations, rewardOwners, storageTriggers := stateReadAheadTargets(job.block)
-	assetAccounts := make(map[tcommon.Address]struct{}, len(assetTransfers)*2+1)
-	if len(assetTransfers) > 0 {
+	plan := stateReadAheadTargets(job.block)
+	targets := plan.targets
+	assetTransfers := plan.assetTransfers
+	vmTokens := plan.vmTokens
+	delegations := plan.delegations
+	legacyDelegations := plan.legacyDelegations
+	rewardOwners := plan.rewardOwners
+	storageTriggers := plan.storageTriggers
+	assetAccountsCap := min(len(assetTransfers)*2+len(vmTokens)*2+1, maxStateReadAheadPlanRows)
+	assetAccounts := make(map[tcommon.Address]struct{}, assetAccountsCap)
+	if len(assetTransfers) > 0 || len(vmTokens) > 0 {
 		assetAccounts[tcommon.SystemAccountAddress] = struct{}{}
 		for _, transfer := range assetTransfers {
 			assetAccounts[transfer.owner] = struct{}{}
 			assetAccounts[transfer.to] = struct{}{}
 		}
+		for _, vt := range vmTokens {
+			assetAccounts[vt.owner] = struct{}{}
+			if vt.hasContract {
+				assetAccounts[vt.contract] = struct{}{}
+			}
+		}
 	}
-	delegationSystem := len(delegations) > 0
+	delegationSystem := len(delegations) > 0 || len(legacyDelegations) > 0
 	rewardSystem := len(rewardOwners) > 0
 	// Stage one resolves account generations. Stage two groups all predictable
 	// subrows into a deduplicated physical read plan. Hints may observe an old
 	// generation, but canonical access still reopens the current envelope.
 	accounts := rawdb.AcquireStatePrefetchPlan(maxStateReadAheadPlanRows)
 	defer accounts.Release()
-	byID := make(map[int]stateReadAheadTarget, len(targets))
+	targetMapCap := min(len(targets), maxStateReadAheadPlanRows)
+	byID := make(map[int]stateReadAheadTarget, targetMapCap)
 	for _, target := range targets {
 		if id := accounts.AddAccount(target.address); id >= 0 {
 			byID[id] = target
 		}
 	}
-	generations := make(map[tcommon.Address]uint64, len(targets))
+	generations := make(map[tcommon.Address]uint64, targetMapCap)
 	rows := rawdb.AcquireStatePrefetchPlan(maxStateReadAheadPlanRows)
 	defer rows.Release()
 	var metaIDs map[int]tcommon.Address
@@ -588,14 +622,43 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 			rows.AddKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDelegation, rawdb.AppendDrAccountIndexStateKey(delegKeyBuf[:0], rawdb.DrAccIdxV2To, d.receiver[:], d.owner[:]))
 		}
 	}
+	if sysGen, ok := generations[tcommon.SystemAccountAddress]; ok && len(legacyDelegations) > 0 {
+		seenPairs := make(map[[tcommon.AddressLength * 2]byte]struct{}, min(len(legacyDelegations), maxStateReadAheadPlanRows))
+		seenAccounts := make(map[tcommon.Address]struct{}, min(len(legacyDelegations)*2, maxStateReadAheadPlanRows))
+		for _, d := range legacyDelegations {
+			var pair [tcommon.AddressLength * 2]byte
+			copy(pair[:tcommon.AddressLength], d.owner[:])
+			copy(pair[tcommon.AddressLength:], d.receiver[:])
+			if _, seen := seenPairs[pair]; !seen {
+				seenPairs[pair] = struct{}{}
+				rows.AddKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDelegation, rawdb.DelegatedResourceStateKey(d.owner, d.receiver))
+			}
+			if _, seen := seenAccounts[d.owner]; !seen {
+				seenAccounts[d.owner] = struct{}{}
+				rows.AddKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDelegation, rawdb.DrAccountIndexLegacyStateKey(d.owner[:]))
+			}
+			if _, seen := seenAccounts[d.receiver]; !seen {
+				seenAccounts[d.receiver] = struct{}{}
+				rows.AddKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDelegation, rawdb.DrAccountIndexLegacyStateKey(d.receiver[:]))
+			}
+		}
+	}
 	if sysGen, ok := generations[tcommon.SystemAccountAddress]; ok && len(rewardOwners) > 0 {
-		seenReward := make(map[tcommon.Address]bool, len(rewardOwners))
+		seenReward := make(map[tcommon.Address]bool, min(len(rewardOwners), maxStateReadAheadPlanRows))
+		seenPendingVotes := make(map[tcommon.Address]struct{})
 		for _, ro := range rewardOwners {
 			if _, exists := seenReward[ro.owner]; !exists {
 				rows.AddKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemReward, rawdb.BeginCycleStateKey(ro.owner[:]))
 				rows.AddKV(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemReward, rawdb.EndCycleStateKey(ro.owner[:]))
 			}
 			seenReward[ro.owner] = seenReward[ro.owner] || ro.withVotes
+			if ro.withPendingVotes {
+				if _, seen := seenPendingVotes[ro.owner]; !seen {
+					seenPendingVotes[ro.owner] = struct{}{}
+					rows.AddKV(tcommon.SystemAccountAddress, sysGen, kvdomains.WitnessVoteState, votesStoreKey(ro.owner))
+					rows.AddKV(tcommon.SystemAccountAddress, sysGen, kvdomains.WitnessVoteState, rawdb.VotesIndexMemberStateKey(ro.owner))
+				}
+			}
 		}
 		voteOwners := 0
 		for _, ro := range rewardOwners {
@@ -621,7 +684,7 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 	// literal pre-fork name or a post-fork V2 ID, so retain both balance forms;
 	// putting all V2 balances first ensures a dense modern block does not spend
 	// its bounded asset-row budget on less useful ancillary or legacy rows.
-	seenCapacity := len(assetTransfers) * 8
+	seenCapacity := len(assetTransfers)*8 + len(vmTokens)*3
 	if seenCapacity > maxTransferAssetPrefetchRows {
 		seenCapacity = maxTransferAssetPrefetchRows
 	}
@@ -666,6 +729,14 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 		tokenKey := []byte(strconv.FormatInt(tokenID, 10))
 		prefetchKV(transfer.owner, kvdomains.AccountAssetV2, tokenKey, true, true)
 		prefetchKV(transfer.to, kvdomains.AccountAssetV2, tokenKey, true, true)
+	}
+	for _, vt := range vmTokens {
+		tokenKey := []byte(strconv.FormatInt(vt.tokenID, 10))
+		prefetchKV(vt.owner, kvdomains.AccountAssetV2, tokenKey, true, true)
+		if vt.hasContract {
+			prefetchKV(vt.contract, kvdomains.AccountAssetV2, tokenKey, true, true)
+		}
+		prefetchKV(tcommon.SystemAccountAddress, kvdomains.SystemAsset, assetIDKey(assetV2Tag, vt.tokenID), true, false)
 	}
 	if !skipLegacyAsset {
 		for _, transfer := range assetTransfers {
@@ -854,9 +925,9 @@ func (p *StateReadAhead) recordError() {
 	stateReadAheadErrorsCounter.Inc(1)
 }
 
-func stateReadAheadTargets(block *types.Block) ([]stateReadAheadTarget, []stateReadAheadTransferAsset, []stateReadAheadDelegation, []stateReadAheadRewardOwner, []stateReadAheadStorageTrigger) {
+func stateReadAheadTargets(block *types.Block) stateReadAheadPlanTargets {
 	if block == nil {
-		return nil, nil, nil, nil, nil
+		return stateReadAheadPlanTargets{}
 	}
 	return stateReadAheadTargetsForTxs(block.WitnessAddress(), block.Transactions())
 }
@@ -865,9 +936,13 @@ func stateReadAheadTargetsForTxs(witness tcommon.Address, transactions []*types.
 	index := make(map[tcommon.Address]int)
 	targets := make([]stateReadAheadTarget, 0, len(transactions)*2+1)
 	assetTransfers := make([]stateReadAheadTransferAsset, 0)
+	var vmTokens []stateReadAheadVMToken
 	delegations := make([]stateReadAheadDelegation, 0)
+	var legacyDelegations []stateReadAheadDelegation
 	var rewardOwners []stateReadAheadRewardOwner
 	var storageTriggers []stateReadAheadStorageTrigger
+	var voteTargets []tcommon.Address
+	var voteTargetSeen map[tcommon.Address]struct{}
 	add := func(raw []byte, contract bool) int {
 		if len(raw) != tcommon.AddressLength {
 			return -1
@@ -885,7 +960,24 @@ func stateReadAheadTargetsForTxs(witness tcommon.Address, transactions []*types.
 		targets = append(targets, stateReadAheadTarget{address: address, contract: contract})
 		return idx
 	}
-	addRewardOwner := func(raw []byte, withVotes bool) {
+	addVoteTarget := func(raw []byte) {
+		if len(voteTargets) >= maxVoteTargetPrefetchAccounts || len(raw) != tcommon.AddressLength {
+			return
+		}
+		address := tcommon.BytesToAddress(raw)
+		if !address.ValidPrefix() {
+			return
+		}
+		if voteTargetSeen == nil {
+			voteTargetSeen = make(map[tcommon.Address]struct{}, 16)
+		}
+		if _, seen := voteTargetSeen[address]; seen {
+			return
+		}
+		voteTargetSeen[address] = struct{}{}
+		voteTargets = append(voteTargets, address)
+	}
+	addRewardOwner := func(raw []byte, withVotes, withPendingVotes bool) {
 		if len(raw) != tcommon.AddressLength {
 			return
 		}
@@ -893,12 +985,35 @@ func stateReadAheadTargetsForTxs(witness tcommon.Address, transactions []*types.
 		if !owner.ValidPrefix() {
 			return
 		}
-		rewardOwners = append(rewardOwners, stateReadAheadRewardOwner{owner: owner, withVotes: withVotes})
+		rewardOwners = append(rewardOwners, stateReadAheadRewardOwner{owner: owner, withVotes: withVotes, withPendingVotes: withPendingVotes})
 		if withVotes {
 			if idx := add(owner[:], false); idx >= 0 {
 				targets[idx].rewardVotes = true
 			}
 		}
+		add(tcommon.SystemAccountAddress[:], false)
+	}
+	recordLegacyDelegation := func(ownerRaw, receiverRaw []byte, resource corepb.ResourceCode) {
+		if resource == corepb.ResourceCode_TRON_POWER {
+			return
+		}
+		if len(ownerRaw) != tcommon.AddressLength || len(receiverRaw) != tcommon.AddressLength {
+			return
+		}
+		owner := tcommon.BytesToAddress(ownerRaw)
+		receiver := tcommon.BytesToAddress(receiverRaw)
+		if !owner.ValidPrefix() || !receiver.ValidPrefix() || owner == receiver {
+			return
+		}
+		// Only V1 ENERGY delegation reads/writes receiver's AccountResourceAux;
+		// BANDWIDTH delegation mutates only the compact account envelope scalar,
+		// and neither path reads receiver's AccountFrozenBandwidthAux(0).
+		if resource == corepb.ResourceCode_ENERGY {
+			if ri := add(receiver[:], false); ri >= 0 {
+				targets[ri].delegationReceiver = true
+			}
+		}
+		legacyDelegations = append(legacyDelegations, stateReadAheadDelegation{owner: owner, receiver: receiver})
 		add(tcommon.SystemAccountAddress[:], false)
 	}
 
@@ -991,6 +1106,17 @@ func stateReadAheadTargetsForTxs(witness tcommon.Address, transactions []*types.
 			if toIdx := add(c.TransparentToAddress, false); toIdx >= 0 {
 				targets[toIdx].mayCreate = true
 			}
+		case *contractpb.CreateSmartContract:
+			if ownerIdx >= 0 {
+				targets[ownerIdx].needsEnergyV2 = true
+			}
+			if c.CallTokenValue > 0 && c.TokenId > 0 && len(c.OwnerAddress) == tcommon.AddressLength {
+				owner := tcommon.BytesToAddress(c.OwnerAddress)
+				if owner.ValidPrefix() {
+					vmTokens = append(vmTokens, stateReadAheadVMToken{owner: owner, tokenID: c.TokenId})
+					add(tcommon.SystemAccountAddress[:], false)
+				}
+			}
 		case *contractpb.TriggerSmartContract:
 			if ownerIdx >= 0 {
 				targets[ownerIdx].needsEnergyV2 = true
@@ -998,6 +1124,18 @@ func stateReadAheadTargetsForTxs(witness tcommon.Address, transactions []*types.
 			if len(c.ContractAddress) == tcommon.AddressLength {
 				contractAddr := tcommon.BytesToAddress(c.ContractAddress)
 				if contractAddr.ValidPrefix() {
+					if c.CallTokenValue > 0 && c.TokenId > 0 && len(c.OwnerAddress) == tcommon.AddressLength {
+						owner := tcommon.BytesToAddress(c.OwnerAddress)
+						if owner.ValidPrefix() {
+							vmTokens = append(vmTokens, stateReadAheadVMToken{
+								owner:       owner,
+								contract:    contractAddr,
+								hasContract: true,
+								tokenID:     c.TokenId,
+							})
+							add(tcommon.SystemAccountAddress[:], false)
+						}
+					}
 					if sel, caller20, arg0, arg1, ok := ExtractTriggerStorageCall(c.OwnerAddress, c.Data); ok {
 						storageTriggers = append(storageTriggers, stateReadAheadStorageTrigger{
 							contract: contractAddr,
@@ -1009,18 +1147,40 @@ func stateReadAheadTargetsForTxs(witness tcommon.Address, transactions []*types.
 					}
 				}
 			}
+		case *contractpb.FreezeBalanceContract:
+			if len(c.ReceiverAddress) > 0 {
+				recordLegacyDelegation(c.GetOwnerAddress(), c.GetReceiverAddress(), c.GetResource())
+			}
+		case *contractpb.UnfreezeBalanceContract:
+			addRewardOwner(c.GetOwnerAddress(), true, false)
+			if len(c.ReceiverAddress) > 0 {
+				recordLegacyDelegation(c.GetOwnerAddress(), c.GetReceiverAddress(), c.GetResource())
+			}
 		case *contractpb.DelegateResourceContract:
 			recordDelegation(c.GetOwnerAddress(), c.GetReceiverAddress(), c.GetResource())
 		case *contractpb.UnDelegateResourceContract:
 			recordDelegation(c.GetOwnerAddress(), c.GetReceiverAddress(), c.GetResource())
 		case *contractpb.WithdrawBalanceContract:
-			addRewardOwner(c.GetOwnerAddress(), true)
+			addRewardOwner(c.GetOwnerAddress(), true, false)
 		case *contractpb.VoteWitnessContract:
-			addRewardOwner(c.GetOwnerAddress(), false)
+			addRewardOwner(c.GetOwnerAddress(), true, true)
+			for i, vote := range c.Votes {
+				if i >= params.MaxVoteNumber {
+					break
+				}
+				if vote != nil {
+					addVoteTarget(vote.GetVoteAddress())
+				}
+			}
 		case *contractpb.FreezeBalanceV2Contract:
-			addRewardOwner(c.GetOwnerAddress(), false)
+			if ownerIdx >= 0 && c.GetResource() == corepb.ResourceCode_ENERGY {
+				targets[ownerIdx].needsEnergyV2 = true
+			}
 		case *contractpb.UnfreezeBalanceV2Contract:
-			addRewardOwner(c.GetOwnerAddress(), false)
+			if ownerIdx >= 0 && c.GetResource() == corepb.ResourceCode_ENERGY {
+				targets[ownerIdx].needsEnergyV2 = true
+			}
+			addRewardOwner(c.GetOwnerAddress(), true, false)
 		case *contractpb.TransferAssetContract:
 			if toIdx := add(c.ToAddress, false); toIdx >= 0 {
 				targets[toIdx].mayCreate = true
@@ -1035,5 +1195,18 @@ func stateReadAheadTargetsForTxs(witness tcommon.Address, transactions []*types.
 			}
 		}
 	}
-	return targets, assetTransfers, delegations, rewardOwners, storageTriggers
+	// Append bounded VoteWitness target accounts after all primary tx actors so
+	// 30-vote fan-out can never crowd out contracts/owners/receivers from Stage 1.
+	for _, voteTarget := range voteTargets {
+		add(voteTarget[:], false)
+	}
+	return stateReadAheadPlanTargets{
+		targets:           targets,
+		assetTransfers:    assetTransfers,
+		vmTokens:          vmTokens,
+		delegations:       delegations,
+		legacyDelegations: legacyDelegations,
+		rewardOwners:      rewardOwners,
+		storageTriggers:   storageTriggers,
+	}
 }

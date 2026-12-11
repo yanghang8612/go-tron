@@ -68,6 +68,10 @@ type directoryPruneChain interface {
 	PruneStateChangeDirectoryChunkWithAdmission(context.Context, uint64, uint64, common.Hash, common.Hash, []byte, rawdb.StateChangePostingPruneLimits, core.StateChangePostingPruneAdmission) (rawdb.StateChangePostingPruneChunkResult, common.Hash, core.StateChangePostingPruneTimings, error)
 }
 
+type postingV4EpochDropChain interface {
+	PruneStateChangePostingV4EpochsWithAdmission(context.Context, uint64, uint64, common.Hash, core.StateChangePostingPruneAdmission) (rawdb.StateChangePostingPruneChunkResult, core.StateChangePostingPruneTimings, error)
+}
+
 type postingCompactChain interface {
 	CompactStateHistoryPostingSlice(context.Context, []byte, []byte) (bool, error)
 }
@@ -78,6 +82,50 @@ func runtimePostingPruneChunk(bc postingPruneChain, gate *maintenance.HeavyWorkG
 
 func runtimeDirectoryPruneChunk(bc directoryPruneChain, gate *maintenance.HeavyWorkGate, lockedLoad func() maintenance.StoragePressure) pruning.PostingPruneChunkFunc {
 	return runtimePostingPruneModeChunk(bc.PruneStateChangeDirectoryChunkWithAdmission, gate, lockedLoad)
+}
+
+func runtimePostingDropV4Epochs(bc postingV4EpochDropChain, gate *maintenance.HeavyWorkGate, lockedLoad func() maintenance.StoragePressure) pruning.PostingPruneV4EpochsFunc {
+	if bc == nil {
+		return nil
+	}
+	return func(ctx context.Context, boundary pruning.PostingPruneBoundary) (pruning.PostingPruneChunkOutcome, error) {
+		out := pruning.PostingPruneChunkOutcome{}
+		admit := func() (func(), bool) {
+			if lockedLoad == nil {
+				out.PressureDeferred = true
+				return nil, false
+			}
+			if !pruning.PostingPruneV4EpochPressureReady(lockedLoad(), time.Now()) {
+				out.PressureDeferred = true
+				return nil, false
+			}
+			if pruning.PostingPruneIdleContext(ctx) {
+				return func() {}, true
+			}
+			release, ok := gate.TryAcquireWithCooldown(0)
+			if !ok {
+				out.GateDeferred = true
+			}
+			return release, ok
+		}
+		result, timing, err := bc.PruneStateChangePostingV4EpochsWithAdmission(ctx, boundary.PrunedThrough, boundary.ProofHead, boundary.ProofHash, admit)
+		out.Result = result
+		out.Timings = pruning.PostingPruneTimings{ChainWait: timing.ChainWait, ChainHeld: timing.ChainHeld,
+			Admission: timing.Admission, Proof: timing.Proof, GateHeld: timing.GateHeld}
+		if errors.Is(err, core.ErrStateChangePostingPruneDeferred) {
+			out.Deferred = true
+			return out, nil
+		}
+		if errors.Is(err, core.ErrStateChangePostingPruneBoundaryChanged) {
+			out.BoundaryChanged = true
+			return out, nil
+		}
+		if errors.Is(err, core.ErrStateChangePostingPruneProofExpired) {
+			out.ProofExpired = true
+			return out, nil
+		}
+		return out, err
+	}
 }
 
 func runtimePostingCompactSlice(bc postingCompactChain) func(context.Context, []byte, []byte) error {
