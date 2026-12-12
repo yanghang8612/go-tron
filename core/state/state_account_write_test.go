@@ -21,14 +21,14 @@ func TestAppendAccountLatestObjectPreparedOwnsProtoInFinalArena(t *testing.T) {
 		t.Fatal(err)
 	}
 	obj.accountProto = nil
-	encodedSize, protoSize, exists, err := accountLatestObjectEncodedSize(obj, true)
+	encodedSize, protoSize, prepared, hasPrepared, exists, err := accountLatestObjectEncodedSize(obj, true)
 	if err != nil || !exists {
 		t.Fatalf("size: exists=%v err=%v", exists, err)
 	}
 	if protoSize != len(wantProto) {
 		t.Fatalf("proto size = %d, want %d", protoSize, len(wantProto))
 	}
-	got, exists, err := appendAccountLatestObjectPrepared(make([]byte, 0, encodedSize), obj, true, protoSize)
+	got, exists, err := appendAccountLatestObjectPrepared(make([]byte, 0, encodedSize), obj, true, protoSize, prepared, hasPrepared)
 	if err != nil || !exists {
 		t.Fatalf("append: exists=%v err=%v", exists, err)
 	}
@@ -53,11 +53,11 @@ func TestAppendAccountLatestObjectPreparedMinimumV4Core(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	encodedSize, protoSize, exists, err := accountLatestObjectEncodedSize(obj, true)
+	encodedSize, protoSize, prepared, hasPrepared, exists, err := accountLatestObjectEncodedSize(obj, true)
 	if err != nil || !exists || protoSize != len(wantProto) {
 		t.Fatalf("size fallback = encoded:%d proto:%d exists:%v cache:%x err:%v", encodedSize, protoSize, exists, obj.accountProto, err)
 	}
-	got, exists, err := appendAccountLatestObjectPrepared(make([]byte, 0, encodedSize), obj, true, protoSize)
+	got, exists, err := appendAccountLatestObjectPrepared(make([]byte, 0, encodedSize), obj, true, protoSize, prepared, hasPrepared)
 	if err != nil || !exists {
 		t.Fatalf("append fallback: exists=%v err=%v", exists, err)
 	}

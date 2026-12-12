@@ -226,6 +226,15 @@ type StateDB struct {
 	// committing goroutine (the deferred-fold worker only folds captured data and
 	// never touches stateObjects/dirtyObjects), so there is no exec/worker race.
 	dirtyObjects map[tcommon.Address]struct{}
+	// dirtyContractMeta is the per-block superset of addresses whose
+	// contractMetaDirty was set (new accounts, SetContract, DeleteAccount).
+	// Cleared alongside dirtyObjects after commit finalization so
+	// stageFinalContractABIHistory only inspects accounts with metadata intent.
+	dirtyContractMeta map[tcommon.Address]struct{}
+	// systemRewardCycleDataDirty records in O(1) whether this uncommitted block
+	// has mutated any cycle reward/vote/VI key under SystemAccountAddress's
+	// SystemReward domain, replacing O(len(kvDirty)) scans on every reward lookup.
+	systemRewardCycleDataDirty bool
 
 	// accountCommitPlans owns the address ordering, stable plan records, and
 	// pointer view used by one block's commit planning. The sync path reuses one
@@ -363,6 +372,10 @@ type StateDB struct {
 	assetBandwidthCache map[string]cachedAssetBandwidth
 	blackholeAddr       tcommon.Address
 	blackholeAddrCached bool
+	// Execution-confined cache for the immutable genesis witness set keyed by
+	// db identity once a non-empty genesis witness list is observed.
+	genesisWitnessDB ethdb.KeyValueReader
+	genesisWitnesses map[tcommon.Address]struct{}
 
 	// Execution-confined single-transaction slot observer for StateReadAhead slot learning.
 	storageReadObserverActive   bool
@@ -1162,6 +1175,7 @@ func (s *StateDB) SetAccountKVIndexStore(store interface {
 	if !sameView {
 		s.clearLegacyDelegationCache()
 		s.clearLegacyStorageRowCache()
+		s.oldRewardVICache = nil
 	}
 	s.accountKVIndexStore = store
 }
@@ -1189,6 +1203,8 @@ func (s *StateDB) clearLegacyStorageRowCache() {
 	s.clearCleanAccountCache()
 	s.clearAssetReadCaches()
 	s.blackholeAddrCached = false
+	s.genesisWitnessDB = nil
+	s.genesisWitnesses = nil
 }
 
 func (s *StateDB) clearAssetReadCaches() {
@@ -1404,6 +1420,24 @@ func (s *StateDB) invalidateDerivedKVKeyCache(owner tcommon.Address, domain kvdo
 	case kvdomains.SystemAccountIndex:
 		if owner == tcommon.SystemAccountAddress {
 			s.blackholeAddrCached = false
+		}
+	case kvdomains.SystemReward:
+		if owner == tcommon.SystemAccountAddress {
+			if len(key) == 0 {
+				s.systemRewardCycleDataDirty = true
+				if s.oldRewardVICache != nil {
+					s.oldRewardVICache.Reset()
+				}
+			} else if !isVoterOrBrokerageSystemRewardKey(key) {
+				s.systemRewardCycleDataDirty = true
+				if s.oldRewardVICache != nil {
+					if cycle, ok := parseSystemRewardCycleKey(key); ok {
+						s.oldRewardVICache.InvalidateCycle(cycle)
+					} else {
+						s.oldRewardVICache.Reset()
+					}
+				}
+			}
 		}
 	case kvdomains.SystemAsset:
 		if owner == tcommon.SystemAccountAddress {
@@ -1808,6 +1842,7 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 	// new in-memory object until Commit removes the raw keys.
 	obj.codeDirty = true
 	obj.contractMetaDirty = true
+	s.markContractMetaDirty(addr)
 	// The new object is born dirty (created/accountDirty); record it directly
 	// since this path constructs the object instead of going through markDirty.
 	obj.dirtySet = s.dirtyObjects
@@ -3640,10 +3675,52 @@ func (s *StateDB) GetNetWindow(addr tcommon.Address) (raw int64, optimized bool)
 // --- Contract support ---
 
 var (
-	contractMetaKVKey  = []byte("meta")
-	contractABIKVKey   = []byte("abi")
-	contractStateKVKey = []byte("state")
+	contractMetaKVKey        = []byte("meta")
+	contractABIKVKey         = []byte("abi")
+	contractStateKVKey       = []byte("state")
+	contractMetaCompositeKey = kvCompositeKeyString(kvdomains.ContractMetadata, contractMetaKVKey)
+	contractABICompositeKey  = kvCompositeKeyString(kvdomains.ContractABI, contractABIKVKey)
 )
+
+func (s *StateDB) markContractMetaDirty(addr tcommon.Address) {
+	if s.dirtyContractMeta == nil {
+		s.dirtyContractMeta = make(map[tcommon.Address]struct{}, 8)
+	}
+	s.dirtyContractMeta[addr] = struct{}{}
+}
+
+// IsGenesisWitness reports whether addr is one of the immutable genesis
+// witnesses stored in db. Once a non-empty genesis witness list is observed for
+// a comparable db reader, subsequent checks resolve in O(1) without DB reads.
+func (s *StateDB) IsGenesisWitness(db ethdb.KeyValueReader, addr tcommon.Address) bool {
+	if db == nil {
+		return false
+	}
+	if s != nil && s.genesisWitnessDB != nil && s.genesisWitnessDB == db && len(s.genesisWitnesses) > 0 {
+		_, ok := s.genesisWitnesses[addr]
+		return ok
+	}
+	witnesses := rawdb.ReadGenesisWitnesses(db)
+	if len(witnesses) == 0 {
+		return false
+	}
+	if s != nil && reflect.TypeOf(db).Kind() == reflect.Pointer {
+		set := make(map[tcommon.Address]struct{}, len(witnesses))
+		for _, w := range witnesses {
+			set[w.Address] = struct{}{}
+		}
+		s.genesisWitnessDB = db
+		s.genesisWitnesses = set
+		_, ok := set[addr]
+		return ok
+	}
+	for _, w := range witnesses {
+		if w.Address == addr {
+			return true
+		}
+	}
+	return false
+}
 
 // GetCode returns the contract bytecode at addr.
 func (s *StateDB) GetCode(addr tcommon.Address) []byte {
@@ -4147,6 +4224,7 @@ func (s *StateDB) SetContract(addr tcommon.Address, contract *contractpb.SmartCo
 		obj.contractMeta = proto.Clone(contract).(*contractpb.SmartContract)
 	}
 	obj.contractMetaDirty = true
+	s.markContractMetaDirty(addr)
 	obj.invalidateStorageKeyLayout()
 	delete(s.contractRuntimeCache, addr)
 	obj.markDirty()
@@ -4175,10 +4253,19 @@ func (s *StateDB) stageContractMetadataJournal(obj *stateObject, domain kvdomain
 func (s *StateDB) stageFinalContractABIHistory() error {
 	// Preserve the existing deferred ABI cleanup: nil followed by non-nil
 	// metadata must leave ABI untouched. Only block-final nil deletes it.
-	for addr := range s.dirtyObjects {
+	if len(s.dirtyContractMeta) == 0 {
+		return nil
+	}
+	for addr := range s.dirtyContractMeta {
 		obj := s.stateObjects[addr]
 		if obj == nil || obj.deleted || obj.selfDestructed || !obj.contractMetaDirty || obj.contractMeta != nil {
 			continue
+		}
+		if hasFreshAccountKVGeneration(obj) {
+			if _, dirty := obj.kvDirty[contractABICompositeKey]; !dirty {
+				recordFreshAccountKVPreimageReadAvoided()
+				continue
+			}
 		}
 		if err := s.stageContractMetadataJournal(obj, kvdomains.ContractABI, contractABIKVKey, nil, true); err != nil {
 			return err
@@ -4335,6 +4422,10 @@ func (s *StateDB) SelfDestruct(addr tcommon.Address) {
 	if addr == tcommon.SystemAccountAddress {
 		s.blackholeAddrCached = false
 		s.clearAssetReadCaches()
+		s.systemRewardCycleDataDirty = true
+		if s.oldRewardVICache != nil {
+			s.oldRewardVICache.Reset()
+		}
 	}
 	// FinalizeTransaction deletes self-destructed accounts at the boundary;
 	// record the address so the boundary scan can skip untouched objects.
@@ -4375,12 +4466,17 @@ func (s *StateDB) DeleteAccount(addr tcommon.Address) {
 	obj.codeReadOnlyHash = tcommon.Hash{}
 	obj.contractMeta = nil
 	obj.contractMetaDirty = true
+	s.markContractMetaDirty(addr)
 	obj.deleted = true
 	delete(s.contractRuntimeCache, addr)
 	s.invalidateDefaultPermissionMissCache(addr)
 	if addr == tcommon.SystemAccountAddress {
 		s.blackholeAddrCached = false
 		s.clearAssetReadCaches()
+		s.systemRewardCycleDataDirty = true
+		if s.oldRewardVICache != nil {
+			s.oldRewardVICache.Reset()
+		}
 	}
 	obj.markDirty()
 }
@@ -4510,20 +4606,21 @@ func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 		// A copy may be taken after SetState/SELFDESTRUCT but before the
 		// transaction boundary. Preserve the address set so zero-row existence
 		// and account deletion semantics remain identical on the copy.
-		txFinalizeDirty:         txFinalizeDirty,
-		dirtyObjects:            make(map[tcommon.Address]struct{}, accountHint),
-		journal:                 newJournal(),
-		transientStorage:        maps.Clone(s.transientStorage),
-		selfDestructMarks:       maps.Clone(s.selfDestructMarks),
-		dynProps:                s.dynProps,
-		originRoot:              s.originRoot,
-		accountKVIndexStore:     s.accountKVIndexStore,
-		accountKVLatestReader:   s.accountKVLatestReader,
-		accountKVLatestIterator: s.accountKVLatestIterator,
-		flatLatestReader:        s.flatLatestReader,
-		codeStore:               s.codeStore,
-		codeColdHistory:         s.codeColdHistory,
-		codeColdTxNum:           s.codeColdTxNum,
+		txFinalizeDirty:            txFinalizeDirty,
+		dirtyObjects:               make(map[tcommon.Address]struct{}, accountHint),
+		systemRewardCycleDataDirty: s.systemRewardCycleDataDirty,
+		journal:                    newJournal(),
+		transientStorage:           maps.Clone(s.transientStorage),
+		selfDestructMarks:          maps.Clone(s.selfDestructMarks),
+		dynProps:                   s.dynProps,
+		originRoot:                 s.originRoot,
+		accountKVIndexStore:        s.accountKVIndexStore,
+		accountKVLatestReader:      s.accountKVLatestReader,
+		accountKVLatestIterator:    s.accountKVLatestIterator,
+		flatLatestReader:           s.flatLatestReader,
+		codeStore:                  s.codeStore,
+		codeColdHistory:            s.codeColdHistory,
+		codeColdTxNum:              s.codeColdTxNum,
 	}
 	// Clone commitScopeLatestReader per copy so concurrent shadow/speculative
 	// workers never race on the parent StateDB's stateObjects map (via r.state
@@ -4675,6 +4772,9 @@ func (s *StateDB) copyStateObjectInto(cp *StateDB, addr tcommon.Address, obj *st
 	if newObj.dirty {
 		cp.dirtyObjects[addr] = struct{}{}
 	}
+	if newObj.contractMetaDirty {
+		cp.markContractMetaDirty(addr)
+	}
 	cp.stateObjects[addr] = newObj
 }
 
@@ -4743,9 +4843,12 @@ type accountCommitPlan struct {
 	committedAccountLatest        []byte
 	committedAccountLatestExists  bool
 	committedAccountLatestWritten bool
-	// accountProtoSize is measured without marshaling during the first commit
-	// pass, then reused to append the protobuf directly into the value arena.
-	accountProtoSize int
+	// accountProtoSize and accountV4Prepared are measured without marshaling
+	// during the first commit pass, then reused to append directly into the
+	// value arena without rescanning Account presence/unknown fields.
+	accountProtoSize     int
+	accountV4Prepared    types.AccountStorageV4Prepared
+	hasAccountV4Prepared bool
 }
 
 // Keep normal block-sized commit-planning workspaces on the range-reused
@@ -4891,11 +4994,25 @@ func (s *StateDB) prepareAccountCommitPlanWithArena(addr tcommon.Address, obj *s
 	}
 	if obj.contractMetaDirty {
 		if obj.contractMeta == nil {
-			if _, err := s.stageAccountKVCommit(obj, kvdomains.ContractMetadata, contractMetaKVKey, nil, true); err != nil {
-				return err
-			}
-			if _, err := s.stageAccountKVCommit(obj, kvdomains.ContractABI, contractABIKVKey, nil, true); err != nil {
-				return err
+			freshGen := hasFreshAccountKVGeneration(obj)
+			if freshGen {
+				if _, dirty := obj.kvDirty[contractMetaCompositeKey]; !dirty {
+					recordFreshAccountKVPreimageReadAvoided()
+				} else if _, err := s.stageAccountKVCommit(obj, kvdomains.ContractMetadata, contractMetaKVKey, nil, true); err != nil {
+					return err
+				}
+				if _, dirty := obj.kvDirty[contractABICompositeKey]; !dirty {
+					recordFreshAccountKVPreimageReadAvoided()
+				} else if _, err := s.stageAccountKVCommit(obj, kvdomains.ContractABI, contractABIKVKey, nil, true); err != nil {
+					return err
+				}
+			} else {
+				if _, err := s.stageAccountKVCommit(obj, kvdomains.ContractMetadata, contractMetaKVKey, nil, true); err != nil {
+					return err
+				}
+				if _, err := s.stageAccountKVCommit(obj, kvdomains.ContractABI, contractABIKVKey, nil, true); err != nil {
+					return err
+				}
 			}
 		} else {
 			metaBytes, err := statecodec.Marshal(obj.contractMeta)
@@ -5039,37 +5156,38 @@ func encodeAccountLatestObject(obj *stateObject, flatRoot bool) ([]byte, bool, e
 	return appendAccountLatestObject(nil, obj, flatRoot)
 }
 
-func accountLatestObjectEncodedSize(obj *stateObject, flatRoot bool) (encodedSize, accountProtoSize int, exists bool, err error) {
+func accountLatestObjectEncodedSize(obj *stateObject, flatRoot bool) (encodedSize, accountProtoSize int, prepared types.AccountStorageV4Prepared, hasPrepared, exists bool, err error) {
 	if obj == nil || obj.deleted || obj.selfDestructed || obj.account == nil {
-		return 0, 0, false, nil
+		return 0, 0, types.AccountStorageV4Prepared{}, false, false, nil
 	}
 	accountKVRoot := obj.accountKVRoot
 	if flatRoot {
 		accountKVRoot = EmptyKVRoot
 	}
 	if obj.accountProto != nil && types.IsAccountStorageCoreV4(obj.accountProto) {
-		return stateAccountV5EncodedSize(obj.accountProto, accountKVRoot, obj.accountKVGeneration, obj.codeHash), len(obj.accountProto), true, nil
+		return stateAccountV5EncodedSize(obj.accountProto, accountKVRoot, obj.accountKVGeneration, obj.codeHash), len(obj.accountProto), types.AccountStorageV4Prepared{}, false, true, nil
 	}
 	// A cached non-native core is an internal invariant violation. Re-encode the
 	// authoritative in-memory account rather than copying it into rooted state.
 	obj.accountProto = nil
 	obj.accountProtoLoaded = false
-	accountProtoSize, err = obj.account.StorageCoreV4Size(obj.address)
+	prepared, err = obj.account.PrepareStorageCoreV4(obj.address)
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, types.AccountStorageV4Prepared{}, false, false, err
 	}
+	accountProtoSize = prepared.Size()
 	if accountProtoSize == 1 {
 		// RLP encodes a one-byte string differently when the byte is below 0x80.
 		// Structured Account protobufs do not normally reach this case; retain the
 		// authoritative byte-aware path for synthetic unknown-field values.
 		accBytes, marshalErr := obj.deterministicAccountProto()
 		if marshalErr != nil {
-			return 0, 0, false, marshalErr
+			return 0, 0, types.AccountStorageV4Prepared{}, false, false, marshalErr
 		}
-		return stateAccountV5EncodedSize(accBytes, accountKVRoot, obj.accountKVGeneration, obj.codeHash), len(accBytes), true, nil
+		return stateAccountV5EncodedSize(accBytes, accountKVRoot, obj.accountKVGeneration, obj.codeHash), len(accBytes), types.AccountStorageV4Prepared{}, false, true, nil
 	}
 	reference := obj.codeHash != (tcommon.Hash{}) && bytes.Equal(obj.account.Proto().CodeHash, obj.codeHash[:])
-	return stateAccountV5EncodedSizeFromCoreSize(accountProtoSize, accountKVRoot, obj.accountKVGeneration, obj.codeHash, reference), accountProtoSize, true, nil
+	return stateAccountV5EncodedSizeFromCoreSize(accountProtoSize, accountKVRoot, obj.accountKVGeneration, obj.codeHash, reference), accountProtoSize, prepared, true, true, nil
 }
 
 func appendAccountLatestObject(dst []byte, obj *stateObject, flatRoot bool) ([]byte, bool, error) {
@@ -5099,10 +5217,10 @@ func appendAccountLatestObjectFromProto(dst []byte, obj *stateObject, accBytes [
 	return appendStateAccountV2Fields(dst, StateAccountVersion, accBytes, accountKVRoot, obj.accountKVGeneration, obj.codeHash)
 }
 
-// appendAccountLatestObjectPrepared encodes an uncached storage-core protobuf
-// directly into the final commit-wide value arena. The protobuf sub-slice also
-// becomes the state object's post-image cache, avoiding a second owned copy.
-func appendAccountLatestObjectPrepared(dst []byte, obj *stateObject, flatRoot bool, accountProtoSize int) ([]byte, bool, error) {
+// appendAccountLatestObjectPrepared encodes an uncached storage-core directly
+// into the final commit-wide value arena. The encoded sub-slice also becomes
+// the state object's post-image cache, avoiding a second owned copy.
+func appendAccountLatestObjectPrepared(dst []byte, obj *stateObject, flatRoot bool, accountProtoSize int, prepared types.AccountStorageV4Prepared, hasPrepared bool) ([]byte, bool, error) {
 	if obj == nil || obj.deleted || obj.selfDestructed || obj.account == nil {
 		return dst, false, nil
 	}
@@ -5124,7 +5242,11 @@ func appendAccountLatestObjectPrepared(dst []byte, obj *stateObject, flatRoot bo
 	dst = appendStateAccountV5Prefix(dst, accountProtoSize, accountKVRoot, obj.accountKVGeneration, obj.codeHash, reference)
 	protoStart := len(dst)
 	var err error
-	dst, err = obj.account.AppendStorageCoreV4(dst, obj.address)
+	if hasPrepared {
+		dst, err = obj.account.AppendPreparedStorageCoreV4(dst, prepared)
+	} else {
+		dst, err = obj.account.AppendStorageCoreV4(dst, obj.address)
+	}
 	if err != nil {
 		return dst, false, err
 	}
@@ -5240,13 +5362,15 @@ func (s *StateDB) writeFlatAccountLatestPlans(plans []*accountCommitPlan, flatRo
 		if plan == nil || plan.deleteAccount || !plan.accountLatestDirty {
 			continue
 		}
-		size, protoSize, exists, err := accountLatestObjectEncodedSize(plan.obj, flatRoot)
+		size, protoSize, prepared, hasPrepared, exists, err := accountLatestObjectEncodedSize(plan.obj, flatRoot)
 		if err != nil {
 			return err
 		}
 		if exists {
 			accountLatestValueBytes += size
 			plan.accountProtoSize = protoSize
+			plan.accountV4Prepared = prepared
+			plan.hasAccountV4Prepared = hasPrepared
 		}
 	}
 	keyArena := make([]byte, 0, accountLatestWrites*rawdb.StateAccountLatestCommitmentKeySize())
@@ -5265,7 +5389,7 @@ func (s *StateDB) writeFlatAccountLatestPlans(plans []*accountCommitPlan, flatRo
 		if plan != nil && !plan.deleteAccount && plan.accountLatestDirty {
 			start := len(valueArena)
 			var err error
-			valueArena, accountLatestExists, err = appendAccountLatestObjectPrepared(valueArena, plan.obj, flatRoot, plan.accountProtoSize)
+			valueArena, accountLatestExists, err = appendAccountLatestObjectPrepared(valueArena, plan.obj, flatRoot, plan.accountProtoSize, plan.accountV4Prepared, plan.hasAccountV4Prepared)
 			if err != nil {
 				return err
 			}
@@ -5297,6 +5421,9 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 		obj.accountDirty = false
 		obj.contractMeta = nil
 		obj.contractMetaDirty = false
+		obj.contractRuntime = ContractRuntimeMetadata{}
+		obj.contractRuntimeLoaded = false
+		obj.contractRuntimeExists = false
 		obj.releaseStorage()
 		obj.releaseLegacyStorageRows()
 		obj.releaseDirtyStorage()
@@ -5305,6 +5432,9 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 		if obj.address == tcommon.SystemAccountAddress {
 			s.blackholeAddrCached = false
 			s.clearAssetReadCaches()
+			if s.oldRewardVICache != nil {
+				s.oldRewardVICache.Reset()
+			}
 		}
 		obj.blockStartLatest = nil
 		obj.blockStartLatestExists = false
@@ -5320,6 +5450,9 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 		if obj.address == tcommon.SystemAccountAddress {
 			s.blackholeAddrCached = false
 			s.clearAssetReadCaches()
+			if s.oldRewardVICache != nil {
+				s.oldRewardVICache.Reset()
+			}
 		}
 	} else if plan.kvPlan != nil {
 		updateCommittedLegacyStorageRows(obj, plan.kvPlan.items)
@@ -5337,8 +5470,15 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 	}
 	if obj.contractMetaDirty {
 		obj.contractMetaDirty = false
+		obj.contractRuntime = ContractRuntimeMetadata{}
+		obj.contractRuntimeLoaded = false
+		obj.contractRuntimeExists = false
 		delete(s.contractRuntimeCache, obj.address)
 	}
+	// Drop clean materialized SmartContract protobuf after commit so a one-off
+	// GetContract() / SetContract() never permanently forces hot contracts off
+	// the lightweight obj.contractRuntime / contractRuntimeCache fast path.
+	obj.contractMeta = nil
 	if plan.committedAccountLatestWritten {
 		obj.blockStartLatest = plan.committedAccountLatest
 		obj.blockStartLatestExists = plan.committedAccountLatestExists
@@ -5585,6 +5725,10 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	// dirtySet back-pointer valid for the next block. No object is marked dirty
 	// between dirtyAccountCommitPlans and here, so nothing is lost.
 	clear(s.dirtyObjects)
+	if len(s.dirtyContractMeta) > 0 {
+		clear(s.dirtyContractMeta)
+	}
+	s.systemRewardCycleDataDirty = false
 	mark(&stats.Finalize)
 
 	touchBatch, err := commitmentState.latestUpdateBatchFromTouchesSorted(false)
@@ -6384,6 +6528,7 @@ func (s *StateDB) LoadedContractAddresses(exclude ...tcommon.Address) []tcommon.
 			continue
 		}
 		isContract := obj.contractMeta != nil ||
+			(obj.contractRuntimeLoaded && obj.contractRuntimeExists) ||
 			len(obj.code) > 0 ||
 			len(obj.codeReadOnly) > 0 ||
 			(obj.codeHash != (tcommon.Hash{}) && obj.codeHash != emptyCodeHash) ||

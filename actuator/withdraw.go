@@ -1,10 +1,10 @@
 package actuator
 
 import (
-	"bytes"
 	"errors"
 	"math"
 
+	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
@@ -29,7 +29,7 @@ func (a *WithdrawBalanceActuator) Validate(ctx *Context) error {
 	if !ctx.State.AccountExists(ownerAddr) {
 		return errors.New("owner account does not exist")
 	}
-	if ctx.DB != nil && isGenesisWitness(ctx, ownerAddr[:]) {
+	if ctx.DB != nil && isGenesisWitness(ctx, ownerAddr) {
 		return errors.New("guard representative is not allowed to withdraw balance")
 	}
 	lastWithdraw := ctx.State.GetLatestWithdrawTime(ownerAddr)
@@ -53,9 +53,12 @@ func (a *WithdrawBalanceActuator) Validate(ctx *Context) error {
 	return nil
 }
 
-func isGenesisWitness(ctx *Context, owner []byte) bool {
+func isGenesisWitness(ctx *Context, owner common.Address) bool {
+	if ctx.State != nil {
+		return ctx.State.IsGenesisWitness(ctx.DB, owner)
+	}
 	for _, w := range rawdb.ReadGenesisWitnesses(ctx.DB) {
-		if bytes.Equal(w.Address[:], owner) {
+		if w.Address == owner {
 			return true
 		}
 	}

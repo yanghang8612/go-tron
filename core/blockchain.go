@@ -1827,6 +1827,7 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	if err := bc.prepareOpenState(statedb); err != nil {
 		return fmt.Errorf("prepare reusable state: %w", err)
 	}
+	statedb.SetOldRewardVICache(bc.oldRewardVICache)
 	bc.preloadSystemAccount(statedb)
 	// HistoryEnabled on the live block path now means flat temporal domain
 	// capture. The legacy SHI journal flag stays off here; StateDomainChange
@@ -4185,7 +4186,6 @@ func (bc *BlockChain) prepareOpenState(statedb *state.StateDB) error {
 	// writes on StateDB's existing durable writer.
 	statedb.SetStateCodeReader(bc.buffer)
 	statedb.SetAccountKVIndexStore(bc.buffer)
-	statedb.SetOldRewardVICache(bc.oldRewardVICache)
 	return nil
 }
 

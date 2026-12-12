@@ -117,6 +117,8 @@ type ContractRuntimeMetadata struct {
 	ConsumeUserResourcePercent int64
 	OriginEnergyLimit          int64
 	Version                    int32
+	CodeHash                   tcommon.Hash
+	HasCodeHash                bool
 
 	storageAddrHash    tcommon.Hash
 	storageKeyPrefix   [storageKeyPrefixBytes]byte
@@ -130,11 +132,19 @@ func contractRuntimeMetadataFromProto(addr tcommon.Address, meta *contractpb.Sma
 	addrHash := javaStorageAddressHash(addr, meta.GetTrxHash())
 	var prefix [storageKeyPrefixBytes]byte
 	copy(prefix[:], addrHash[:storageKeyPrefixBytes])
+	var codeHash tcommon.Hash
+	hasCodeHash := false
+	if cached := meta.GetCodeHash(); len(cached) > 0 {
+		codeHash = tcommon.BytesToHash(cached)
+		hasCodeHash = true
+	}
 	return ContractRuntimeMetadata{
 		OriginAddress:              tcommon.BytesToAddress(meta.GetOriginAddress()),
 		ConsumeUserResourcePercent: meta.GetConsumeUserResourcePercent(),
 		OriginEnergyLimit:          meta.GetOriginEnergyLimit(),
 		Version:                    meta.GetVersion(),
+		CodeHash:                   codeHash,
+		HasCodeHash:                hasCodeHash,
 		storageAddrHash:            addrHash,
 		storageKeyPrefix:           prefix,
 		storageKeyHashSlot:         meta.GetVersion() == 1,
@@ -156,6 +166,10 @@ func decodeContractRuntimeMetadata(addr tcommon.Address, data []byte) (ContractR
 			ConsumeUserResourcePercent: fields.ConsumeUserResourcePercent,
 			OriginEnergyLimit:          fields.OriginEnergyLimit,
 			Version:                    fields.Version,
+		}
+		if len(fields.CodeHash) > 0 {
+			meta.CodeHash = tcommon.BytesToHash(fields.CodeHash)
+			meta.HasCodeHash = true
 		}
 		addrHash := javaStorageAddressHash(addr, fields.TrxHash)
 		meta.storageAddrHash = addrHash
@@ -201,6 +215,22 @@ func decodeContractRuntimeMetadata(addr tcommon.Address, data []byte) (ContractR
 				meta.Version = int32(value)
 			}
 			data = data[size:]
+		case 9: // code_hash
+			if wireType != protowire.BytesType {
+				return ContractRuntimeMetadata{}, fmt.Errorf("contract metadata field %d has wire type %d, want bytes", number, wireType)
+			}
+			value, size := protowire.ConsumeBytes(data)
+			if size < 0 {
+				return ContractRuntimeMetadata{}, protowire.ParseError(size)
+			}
+			if len(value) > 0 {
+				meta.CodeHash = tcommon.BytesToHash(value)
+				meta.HasCodeHash = true
+			} else {
+				meta.CodeHash = tcommon.Hash{}
+				meta.HasCodeHash = false
+			}
+			data = data[size:]
 		case 10: // trx_hash
 			if wireType != protowire.BytesType {
 				return ContractRuntimeMetadata{}, fmt.Errorf("contract metadata field %d has wire type %d, want bytes", number, wireType)
@@ -229,6 +259,7 @@ func decodeContractRuntimeMetadata(addr tcommon.Address, data []byte) (ContractR
 // ContractRuntime returns the lightweight metadata used by hot execution
 // paths. It never materializes SmartContract's ABI graph for clean state.
 func (s *StateDB) ContractRuntime(addr tcommon.Address) (ContractRuntimeMetadata, bool) {
+	s.recordContractMetadataRead(addr)
 	obj := s.getStateObjectForField(addr, TransactionAccountFieldExistence)
 	if obj == nil || obj.deleted {
 		return ContractRuntimeMetadata{}, false
@@ -285,6 +316,7 @@ func (s *StateDB) contractRuntime(obj *stateObject) (ContractRuntimeMetadata, bo
 		return contractRuntimeMetadataFromProto(obj.address, obj.contractMeta)
 	}
 	if obj.contractRuntimeLoaded {
+		s.recordAccountKVRead(obj.address, kvdomains.ContractMetadata, contractMetaKVKey)
 		return obj.contractRuntime, obj.contractRuntimeExists
 	}
 	if meta, exists, hit := s.lookupContractRuntimeCache(obj); hit {
@@ -298,18 +330,20 @@ func (s *StateDB) contractRuntime(obj *stateObject) (ContractRuntimeMetadata, bo
 	if err != nil {
 		return ContractRuntimeMetadata{}, false
 	}
-	if !ok || len(data) == 0 {
+	if !ok {
 		obj.contractRuntime = ContractRuntimeMetadata{}
 		obj.contractRuntimeLoaded = true
 		obj.contractRuntimeExists = false
 		s.storeContractRuntimeCache(obj, ContractRuntimeMetadata{}, false)
 		return ContractRuntimeMetadata{}, false
 	}
+	if len(data) == 0 {
+		s.recordStateError(fmt.Sprintf("decode contract metadata %s", obj.address.Hex()), errors.New("empty value"))
+		return ContractRuntimeMetadata{}, false
+	}
 	meta, err := decodeContractRuntimeMetadata(obj.address, data)
 	if err != nil {
-		obj.contractRuntime = ContractRuntimeMetadata{}
-		obj.contractRuntimeLoaded = true
-		obj.contractRuntimeExists = false
+		s.recordStateError(fmt.Sprintf("decode contract metadata %s", obj.address.Hex()), err)
 		return ContractRuntimeMetadata{}, false
 	}
 	obj.contractRuntime = meta

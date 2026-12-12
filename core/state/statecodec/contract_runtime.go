@@ -10,12 +10,13 @@ import (
 )
 
 // ContractRuntimeFields is the subset of SmartContract needed during execution.
-// OriginAddress and TrxHash borrow data passed to ReadContractRuntime; callers
-// must not modify them or retain them beyond the input's lifetime.
+// OriginAddress, CodeHash, and TrxHash borrow data passed to ReadContractRuntime;
+// callers must not modify them or retain them beyond the input's lifetime.
 type ContractRuntimeFields struct {
 	OriginAddress              []byte
 	ConsumeUserResourcePercent int64
 	OriginEnergyLimit          int64
+	CodeHash                   []byte
 	TrxHash                    []byte
 	Version                    int32
 }
@@ -70,7 +71,7 @@ var contractRuntimeSchema = []contractRuntimeField{
 func ReadContractRuntime(data []byte) (ContractRuntimeFields, error) {
 	var fields [11][]byte
 	if IsNative(data) && validateContractRuntimeMessage(data[len(magic):], contractRuntimeSchema, &fields) {
-		out := ContractRuntimeFields{OriginAddress: fields[0], TrxHash: fields[9]}
+		out := ContractRuntimeFields{OriginAddress: fields[0], CodeHash: fields[8], TrxHash: fields[9]}
 		if fields[5] != nil {
 			out.ConsumeUserResourcePercent = int64(binary.BigEndian.Uint64(fields[5]))
 		}
@@ -88,7 +89,7 @@ func ReadContractRuntime(data []byte) (ContractRuntimeFields, error) {
 	}
 	return ContractRuntimeFields{
 		OriginAddress: out.OriginAddress, ConsumeUserResourcePercent: out.ConsumeUserResourcePercent,
-		OriginEnergyLimit: out.OriginEnergyLimit, TrxHash: out.TrxHash, Version: out.Version,
+		OriginEnergyLimit: out.OriginEnergyLimit, CodeHash: out.CodeHash, TrxHash: out.TrxHash, Version: out.Version,
 	}, nil
 }
 

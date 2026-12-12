@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash"
+	"sync"
 
 	"golang.org/x/crypto/sha3"
 )
@@ -119,11 +121,24 @@ func (h Hash) TerminalString() string {
 	return string(buf[:])
 }
 
+type pooledKeccak256 struct {
+	h   hash.Hash
+	buf [HashLength]byte
+}
+
+var legacyKeccak256Pool = sync.Pool{
+	New: func() any {
+		return &pooledKeccak256{h: sha3.NewLegacyKeccak256()}
+	},
+}
+
 func Keccak256(data []byte) Hash {
-	h := sha3.NewLegacyKeccak256()
-	h.Write(data)
-	var result Hash
-	h.Sum(result[:0])
+	p := legacyKeccak256Pool.Get().(*pooledKeccak256)
+	p.h.Reset()
+	_, _ = p.h.Write(data)
+	p.h.Sum(p.buf[:0])
+	result := Hash(p.buf)
+	legacyKeccak256Pool.Put(p)
 	return result
 }
 

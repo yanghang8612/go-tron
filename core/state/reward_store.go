@@ -314,6 +314,9 @@ func (s *StateDB) WriteWitnessVI(cycle int64, addr []byte, vi *big.Int) error {
 	if vi == nil {
 		vi = new(big.Int)
 	}
+	if s.oldRewardVICache != nil {
+		s.oldRewardVICache.InvalidateCycle(cycle)
+	}
 	return s.writeSystemReward(rawdb.WitnessVIStateKey(cycle, addr), vi.Bytes())
 }
 
@@ -402,6 +405,55 @@ func (s *StateDB) WriteCycleAccountVote(cycle int64, addr, data []byte) error {
 		return err
 	}
 	return s.writeSystemReward(rawdb.CycleAccountVoteStateKey(cycle, addr), native)
+}
+
+// WriteCycleAccountVoteNative stores an already statecodec-encoded Account
+// snapshot without round-tripping through protobuf wire serialization.
+func (s *StateDB) WriteCycleAccountVoteNative(cycle int64, addr, native []byte) error {
+	if !statecodec.IsNative(native) {
+		return fmt.Errorf("state: non-native cycle account vote snapshot")
+	}
+	return s.writeSystemReward(rawdb.CycleAccountVoteStateKey(cycle, addr), native)
+}
+
+// HasCycleAccountVote reports whether a non-empty voter account snapshot exists
+// for (cycle, addr) without materializing or re-marshaling the Account proto.
+func (s *StateDB) HasCycleAccountVote(cycle int64, addr []byte) bool {
+	key := rawdb.AppendCycleAccountVoteStateKey(s.delegRewardKeyScratch[:0], cycle, addr)
+	raw, ok, err := s.readSystemRewardForDecodingStrict(key)
+	if err != nil {
+		s.recordStateError(fmt.Sprintf("read cycle account vote cycle=%d addr=%x", cycle, addr), err)
+		return false
+	}
+	if !ok {
+		return false
+	}
+	_, nonEmpty, err := statecodec.ReadAccountVotes(raw)
+	if err != nil {
+		s.recordStateError(fmt.Sprintf("decode cycle account vote cycle=%d addr=%x", cycle, addr), err)
+		return false
+	}
+	return nonEmpty
+}
+
+// ReadCycleAccountVoteVotes extracts only Account.votes from the stored native
+// cycle snapshot without allocating or round-tripping the full Account protobuf.
+func (s *StateDB) ReadCycleAccountVoteVotes(cycle int64, addr []byte) []statecodec.AccountVote {
+	key := rawdb.AppendCycleAccountVoteStateKey(s.delegRewardKeyScratch[:0], cycle, addr)
+	raw, ok, err := s.readSystemRewardForDecodingStrict(key)
+	if err != nil {
+		s.recordStateError(fmt.Sprintf("read cycle account vote cycle=%d addr=%x", cycle, addr), err)
+		return nil
+	}
+	if !ok {
+		return nil
+	}
+	votes, _, err := statecodec.ReadAccountVotes(raw)
+	if err != nil {
+		s.recordStateError(fmt.Sprintf("decode cycle account vote cycle=%d addr=%x", cycle, addr), err)
+		return nil
+	}
+	return votes
 }
 
 func (s *StateDB) ReadBeginCycle(addr []byte) int64 {

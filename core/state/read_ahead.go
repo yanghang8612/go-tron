@@ -812,7 +812,8 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 	// sheds storage work once canonical execution catches up within one block so
 	// speculative storage reads never starve foreground permission/resource I/O.
 	applying := p.applyingBlock.Load()
-	if len(storageTriggers) > 0 && p.slotLearner != nil && p.layoutCache != nil && (applying == 0 || job.block.Number() > applying+1) {
+	if len(storageTriggers) > 0 && p.slotLearner != nil && p.layoutCache != nil &&
+		p.slotLearner.learnedCountFast() > 0 && (applying == 0 || job.block.Number() > applying+1) {
 		useOptimized := p.useOptimizedStorage != nil && p.useOptimizedStorage()
 		storageRows := rawdb.AcquireStatePrefetchPlan(maxStoragePrefetchRows)
 		defer storageRows.Release()
@@ -820,17 +821,47 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 		nextStorageID := 0
 		var predicted [16]tcommon.Hash
 		var optKeyBuf [OptimizedStorageRowKeyLength]byte
+		var (
+			lastSelKey    slotLearnerKey
+			lastTpl       storageSlotTemplate
+			lastHasTpl    bool
+			lastSelValid  bool
+			lastLayoutKey contractGenKey
+			lastLayout    contractStorageLayout
+			lastHasLayout bool
+			lastLayValid  bool
+		)
 		for _, trig := range storageTriggers {
 			gen, hasGen := generations[trig.contract]
 			if !hasGen {
 				continue
 			}
-			layout, hasLayout := p.layoutCache.get(trig.contract, gen)
-			if !hasLayout {
+			selKey := slotLearnerKey{address: trig.contract, generation: gen, selector: trig.selector}
+			var (
+				tpl         storageSlotTemplate
+				hasTemplate bool
+			)
+			if lastSelValid && selKey == lastSelKey {
+				tpl, hasTemplate = lastTpl, lastHasTpl
+			} else {
+				tpl, hasTemplate = p.slotLearner.learnedTemplate(trig.contract, gen, trig.selector)
+				lastSelKey, lastTpl, lastHasTpl, lastSelValid = selKey, tpl, hasTemplate, true
+			}
+			if !hasTemplate {
 				continue
 			}
-			tpl, hasTemplate := p.slotLearner.learnedTemplate(trig.contract, gen, trig.selector)
-			if !hasTemplate {
+			layKey := contractGenKey{address: trig.contract, generation: gen}
+			var (
+				layout    contractStorageLayout
+				hasLayout bool
+			)
+			if lastLayValid && layKey == lastLayoutKey {
+				layout, hasLayout = lastLayout, lastHasLayout
+			} else {
+				layout, hasLayout = p.layoutCache.get(trig.contract, gen)
+				lastLayoutKey, lastLayout, lastHasLayout, lastLayValid = layKey, layout, hasLayout, true
+			}
+			if !hasLayout {
 				continue
 			}
 			slots := appendPredictedStorageSlots(predicted[:0], tpl, trig.caller20, trig.arg0, trig.arg1)

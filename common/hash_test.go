@@ -4,7 +4,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
+
+	"golang.org/x/crypto/sha3"
 )
 
 func TestHashSize(t *testing.T) {
@@ -69,5 +72,56 @@ func TestHashFormat(t *testing.T) {
 	}
 	if got := fmt.Sprintf("%#v", h); !strings.HasPrefix(got, "common.Hash{") {
 		t.Errorf("fmt.Sprintf(\"%%#v\", h) = %q, want common.Hash{...}", got)
+	}
+}
+
+func TestKeccak256PooledMatchesReferenceAndConcurrent(t *testing.T) {
+	ref := func(b []byte) Hash {
+		h := sha3.NewLegacyKeccak256()
+		_, _ = h.Write(b)
+		var out Hash
+		h.Sum(out[:0])
+		return out
+	}
+	inputs := [][]byte{
+		nil,
+		{},
+		[]byte("hello tron"),
+		make([]byte, 1024),
+	}
+	for i := range inputs[3] {
+		inputs[3][i] = byte(i * 31)
+	}
+	for _, in := range inputs {
+		if got, want := Keccak256(in), ref(in); got != want {
+			t.Fatalf("Keccak256(%x) = %x, want %x", in, got, want)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			buf := make([]byte, 64)
+			for i := range 200 {
+				buf[0] = byte(id)
+				buf[1] = byte(i)
+				if got, want := Keccak256(buf), ref(buf); got != want {
+					t.Errorf("concurrent Keccak256 mismatch: got %x want %x", got, want)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Warm pool and verify 0 allocs/op on pooled Keccak256.
+	sample := []byte("benchmark-keccak-payload")
+	_ = Keccak256(sample)
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = Keccak256(sample)
+	}); allocs != 0 {
+		t.Fatalf("Keccak256 allocs/op = %v, want 0", allocs)
 	}
 }

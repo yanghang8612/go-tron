@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
 
@@ -45,5 +46,49 @@ func TestExtCodeHashMetadataBeforeAndAfterProposal102(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestExtCodeHashUsesContractRuntimeFastPathAfterCommit(t *testing.T) {
+	tvm := newTestEVMWithConfig(t, TVMConfig{ProtectLegacyStorageReads: true})
+	contract := tcommon.Address{0: 0x41, 20: 0x43}
+	eoa := tcommon.Address{0: 0x41, 20: 0x44}
+	code := []byte{byte(JUMPDEST), byte(STOP)}
+	wantHash := tcommon.Keccak256(code)
+
+	tvm.StateDB.CreateAccount(contract, 2)
+	tvm.StateDB.SetCode(contract, code)
+	tvm.StateDB.SetContract(contract, &contractpb.SmartContract{
+		OriginAddress:   eoa.Bytes(),
+		ContractAddress: contract.Bytes(),
+		CodeHash:        wantHash.Bytes(),
+		Version:         1,
+	})
+	if _, err := tvm.StateDB.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Steady-state contract with persisted CodeHash returns exact hash without
+	// materializing full SmartContract metadata.
+	if got := tvm.extCodeHash(contract); got != wantHash {
+		t.Fatalf("extCodeHash(contract) = %x, want %x", got, wantHash)
+	}
+	// Missing / EOA address returns emptyCodeHash.
+	if got := tvm.extCodeHash(eoa); got != emptyCodeHash {
+		t.Fatalf("extCodeHash(eoa) = %x, want %x", got, emptyCodeHash)
+	}
+
+	// Corrupt ContractMetadata row must poison StateDB.Error() (fail-closed parity).
+	corrupt := tcommon.Address{0: 0x41, 20: 0x45}
+	tvm.StateDB.CreateAccount(corrupt, 2)
+	if err := tvm.StateDB.SetAccountKV(corrupt, kvdomains.ContractMetadata, []byte("meta"), []byte{0xff, 0xfe}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tvm.StateDB.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	_ = tvm.extCodeHash(corrupt)
+	if tvm.StateDB.Error() == nil {
+		t.Fatal("extCodeHash on corrupt ContractMetadata did not poison StateDB.Error()")
 	}
 }

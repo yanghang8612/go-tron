@@ -3,9 +3,11 @@ package reward
 import (
 	"math"
 	"math/big"
+	"sync/atomic"
 	"testing"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state"
 )
@@ -481,4 +483,132 @@ func BenchmarkOldRewardSumOpt(b *testing.B) {
 			}
 		}
 	})
+}
+
+type countingRewardDiskDB struct {
+	ethdb.Database
+	gets atomic.Int64
+}
+
+func (d *countingRewardDiskDB) Get(key []byte) ([]byte, error) {
+	d.gets.Add(1)
+	return d.Database.Get(key)
+}
+
+func TestOldRewardSumSplitsSettledPrefixAndUncachedTail(t *testing.T) {
+	disk := ethrawdb.NewMemoryDatabase()
+	seedDB := state.NewDatabase(disk)
+	seed, err := state.New(tcommon.Hash{}, seedDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1 := tcommon.BytesToAddress([]byte{0x41, 0x21})
+	w2 := tcommon.BytesToAddress([]byte{0x41, 0x22})
+	const currentCycle = int64(20)
+	for c := int64(1); c < currentCycle; c++ {
+		_ = seed.WriteCycleReward(c, w1.Bytes(), 1_000_003+c*17)
+		_ = seed.WriteCycleVote(c, w1.Bytes(), 7_000_009+c*3)
+		if c%3 != 0 {
+			_ = seed.WriteCycleReward(c, w2.Bytes(), 500_001+c*29)
+			_ = seed.WriteCycleVote(c, w2.Bytes(), 3_000_007+c*11)
+		}
+	}
+	root, err := seed.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	counted := &countingRewardDiskDB{Database: disk}
+	sdb := state.NewDatabase(counted)
+	uncached, err := state.New(root, sdb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached, err := state.New(root, sdb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached.SetOldRewardVICache(state.NewOldRewardVICache())
+
+	dp := state.NewDynamicProperties()
+	dp.SetNewRewardAlgorithmEffectiveCycle(100) // pre-new-algorithm, pre-#79 (like #35M)
+	dp.SetAllowOldRewardOpt(false)
+	dp.SetCurrentCycleNumber(currentCycle)
+	votes := []VoteEntry{
+		{Witness: w1, Count: 123_456},
+		{Witness: w2, Count: 654_321},
+	}
+
+	// Exact #35M condition: end == currentCycle! Prefix [1, 19) is cached, tail [19, 20) read directly.
+	want := ComputeVoterReward(uncached, dp, votes, 1, currentCycle)
+	got1 := ComputeVoterReward(cached, dp, votes, 1, currentCycle)
+	if got1 != want {
+		t.Fatalf("first cached ComputeVoterReward = %d, want %d", got1, want)
+	}
+
+	// Second call over [1, currentCycle): only tail cycle 19 (2 witnesses * 2 reads = 4 reads) hits disk!
+	before := counted.gets.Load()
+	got2 := ComputeVoterReward(cached, dp, votes, 1, currentCycle)
+	after := counted.gets.Load()
+	if got2 != want {
+		t.Fatalf("second cached ComputeVoterReward = %d, want %d", got2, want)
+	}
+	// Each uncached witness reads reward+vote (2 reads); allow up to 6 for account-meta/tail overhead,
+	// whereas uncached [1, 20) would read 19 cycles * ~4 = ~70+ rows.
+	if delta := after - before; delta > 6 {
+		t.Fatalf("expected only tail cycle 19 disk reads (<=6), got %d reads", delta)
+	}
+}
+
+func TestViDifferenceRewardUsesSettledWitnessVICache(t *testing.T) {
+	disk := ethrawdb.NewMemoryDatabase()
+	seedDB := state.NewDatabase(disk)
+	seed, err := state.New(tcommon.Hash{}, seedDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1 := tcommon.BytesToAddress([]byte{0x41, 0x31})
+	_ = seed.WriteWitnessVI(4, w1.Bytes(), new(big.Int).Mul(big.NewInt(2), DecimalOfViReward))
+	_ = seed.WriteWitnessVI(9, w1.Bytes(), new(big.Int).Mul(big.NewInt(11), DecimalOfViReward))
+	_ = seed.WriteWitnessVI(11, w1.Bytes(), new(big.Int).Mul(big.NewInt(15), DecimalOfViReward))
+	root, err := seed.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	counted := &countingRewardDiskDB{Database: disk}
+	sdb := state.NewDatabase(counted)
+	uncached, err := state.New(root, sdb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached, err := state.New(root, sdb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached.SetOldRewardVICache(state.NewOldRewardVICache())
+
+	dp := state.NewDynamicProperties()
+	dp.SetNewRewardAlgorithmEffectiveCycle(1)
+	dp.SetCurrentCycleNumber(12)
+	votes := []VoteEntry{{Witness: w1, Count: 100}}
+
+	// Both begin-1=4 and end-1=9 are deeply settled (<= currentCycle-2 = 10): 0 disk reads on repeat.
+	wantSettled := ComputeVoterReward(uncached, dp, votes, 5, 10)
+	if got := ComputeVoterReward(cached, dp, votes, 5, 10); got != wantSettled {
+		t.Fatalf("settled VI reward = %d, want %d", got, wantSettled)
+	}
+	before := counted.gets.Load()
+	if got := ComputeVoterReward(cached, dp, votes, 5, 10); got != wantSettled {
+		t.Fatalf("repeat settled VI reward = %d, want %d", got, wantSettled)
+	}
+	if after := counted.gets.Load(); after != before {
+		t.Fatalf("settled VI repeat hit disk: before=%d after=%d", before, after)
+	}
+
+	// end == currentCycle (end-1 = 11 == currentCycle-1): begin-1=4 hits cache, end-1=11 reads directly.
+	wantLive := ComputeVoterReward(uncached, dp, votes, 5, 12)
+	if got := ComputeVoterReward(cached, dp, votes, 5, 12); got != wantLive {
+		t.Fatalf("live-tail VI reward = %d, want %d", got, wantLive)
+	}
 }

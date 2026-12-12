@@ -44,7 +44,17 @@ var emptyCodeHash = tcommon.Keccak256(nil)
 
 // extCodeHash returns the persisted contract hash or computes it from code.
 // Proposal 102 skips caching the result for an empty code byte array.
+// Reading ContractRuntime first avoids materializing the full SmartContract
+// protobuf (and pinning obj.contractMeta != nil across blocks) on the steady-
+// state path where CodeHash is already persisted.
 func (tvm *TVM) extCodeHash(addr tcommon.Address) tcommon.Hash {
+	runtimeMeta, exists := tvm.StateDB.ContractRuntime(addr)
+	if !exists {
+		return emptyCodeHash
+	}
+	if runtimeMeta.HasCodeHash {
+		return runtimeMeta.CodeHash
+	}
 	meta := tvm.StateDB.GetContract(addr)
 	if meta == nil {
 		return emptyCodeHash

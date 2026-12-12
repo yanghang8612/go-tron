@@ -325,6 +325,53 @@ func appendAccountStorageV4WithFields(dst []byte, pb *corepb.Account, fields uin
 	return dst
 }
 
+// AccountStorageV4Prepared holds the precomputed presence bitmap, unknown
+// protobuf trailer, and exact encoded byte length for AppendPreparedStorageCoreV4.
+// It is valid only while the source Account is not mutated between prepare and
+// append.
+type AccountStorageV4Prepared struct {
+	fields  uint32
+	unknown []byte
+	size    int
+}
+
+// Size returns the exact encoded byte length of AppendPreparedStorageCoreV4.
+func (p AccountStorageV4Prepared) Size() int { return p.size }
+
+// PrepareStorageCoreV4 computes the field presence bitmap, unknown fields, and
+// exact encoded size in one pass so callers can pre-size an arena and append
+// without re-scanning the protobuf Account fields.
+func (a *Account) PrepareStorageCoreV4(owner ...common.Address) (AccountStorageV4Prepared, error) {
+	if a == nil || a.pb == nil {
+		return AccountStorageV4Prepared{}, nil
+	}
+	if !accountDirectMapLayoutOK {
+		return AccountStorageV4Prepared{}, errors.New("account protobuf schema changed; update storage-v4 codec")
+	}
+	pb := a.pb
+	fields, unknown := accountStorageV4PresenceAndUnknown(pb, owner...)
+	return AccountStorageV4Prepared{
+		fields:  fields,
+		unknown: unknown,
+		size:    accountStorageV4SizeWithFields(pb, fields, unknown),
+	}, nil
+}
+
+// AppendPreparedStorageCoreV4 appends the deterministic non-protobuf account
+// storage core using metadata computed by PrepareStorageCoreV4.
+func (a *Account) AppendPreparedStorageCoreV4(dst []byte, prepared AccountStorageV4Prepared) ([]byte, error) {
+	if a == nil || a.pb == nil {
+		return dst, nil
+	}
+	if prepared.size == 0 {
+		return dst, errors.New("account storage-v4 prepared metadata is uninitialized")
+	}
+	if !accountDirectMapLayoutOK {
+		return dst, errors.New("account protobuf schema changed; update storage-v4 codec")
+	}
+	return appendAccountStorageV4WithFields(dst, a.pb, prepared.fields, prepared.unknown), nil
+}
+
 // AppendStorageCoreV4 appends the deterministic non-protobuf account storage
 // core. The field bitmap is the schema; present values follow in bit order.
 // Unknown protobuf fields are retained as an opaque final field so a

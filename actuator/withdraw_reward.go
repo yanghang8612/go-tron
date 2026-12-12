@@ -4,8 +4,8 @@ import (
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/reward"
 	"github.com/tronprotocol/go-tron/core/state"
+	"github.com/tronprotocol/go-tron/core/state/statecodec"
 	"github.com/tronprotocol/go-tron/core/types"
-	"google.golang.org/protobuf/proto"
 
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 )
@@ -36,7 +36,7 @@ func withdrawReward(db BufferedKVStore, statedb *state.StateDB, dp *state.Dynami
 	// Current-cycle edge: a snapshot exists for beginCycle — voter's vote
 	// was already counted there — skip.
 	if beginCycle == currentCycle {
-		if snap := statedb.ReadCycleAccountVote(beginCycle, addr.Bytes()); snap != nil {
+		if statedb.HasCycleAccountVote(beginCycle, addr.Bytes()) {
 			return
 		}
 	}
@@ -52,13 +52,24 @@ func withdrawReward(db BufferedKVStore, statedb *state.StateDB, dp *state.Dynami
 	// complete account and serialize it before either AddAllowance below so the
 	// newly paid reward cannot leak into the historical snapshot. Early returns
 	// and accounts without current votes never need unrelated auxiliary domains.
-	var accountVoteSnapshot []byte
+	var (
+		accountVoteNative   []byte
+		accountVoteFallback []byte
+	)
 	if len(currentVotes) != 0 {
 		acct := statedb.GetAccount(addr)
 		if acct == nil {
 			return
 		}
-		accountVoteSnapshot = marshalAccountVote(acct)
+		pb := acct.Proto()
+		if pb != nil && len(pb.ProtoReflect().GetUnknown()) == 0 {
+			if encoded, err := statecodec.Marshal(pb); err == nil {
+				accountVoteNative = encoded
+			}
+		}
+		if accountVoteNative == nil {
+			accountVoteFallback = marshalAccountVote(acct)
+		}
 	}
 
 	// Finalize the most-recent recorded-but-not-yet-settled cycle.
@@ -88,8 +99,10 @@ func withdrawReward(db BufferedKVStore, statedb *state.StateDB, dp *state.Dynami
 
 	_ = statedb.WriteBeginCycle(addr.Bytes(), endCycle)
 	_ = statedb.WriteEndCycle(addr.Bytes(), endCycle+1)
-	if accountVoteSnapshot != nil {
-		_ = statedb.WriteCycleAccountVote(endCycle, addr.Bytes(), accountVoteSnapshot)
+	if accountVoteNative != nil {
+		_ = statedb.WriteCycleAccountVoteNative(endCycle, addr.Bytes(), accountVoteNative)
+	} else if accountVoteFallback != nil {
+		_ = statedb.WriteCycleAccountVote(endCycle, addr.Bytes(), accountVoteFallback)
 	}
 }
 
@@ -146,22 +159,19 @@ func voteEntriesFromVotes(pb []*corepb.Vote) []reward.VoteEntry {
 }
 
 // readSnapshotVotes loads a voter's cycle-snapshot vote list (written via
-// WriteCycleAccountVote) into reward.VoteEntry slice.
+// WriteCycleAccountVote) into reward.VoteEntry slice without materializing
+// unrelated Account fields or round-tripping through protobuf wire encoding.
 func readSnapshotVotes(statedb *state.StateDB, cycle int64, addr common.Address) []reward.VoteEntry {
-	raw := statedb.ReadCycleAccountVote(cycle, addr.Bytes())
-	if len(raw) == 0 {
+	votes := statedb.ReadCycleAccountVoteVotes(cycle, addr.Bytes())
+	if len(votes) == 0 {
 		return nil
 	}
-	snap := &corepb.Account{}
-	if err := proto.Unmarshal(raw, snap); err != nil {
-		return nil
-	}
-	out := make([]reward.VoteEntry, 0, len(snap.Votes))
-	for _, v := range snap.Votes {
-		out = append(out, reward.VoteEntry{
+	out := make([]reward.VoteEntry, len(votes))
+	for i, v := range votes {
+		out[i] = reward.VoteEntry{
 			Witness: common.BytesToAddress(v.VoteAddress),
 			Count:   v.VoteCount,
-		})
+		}
 	}
 	return out
 }

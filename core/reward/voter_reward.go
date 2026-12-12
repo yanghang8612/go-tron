@@ -35,6 +35,14 @@ type oldRewardVISumProvider interface {
 	OldRewardVISum(witness tcommon.Address, begin, end, currentCycle int64) (*big.Int, bool)
 }
 
+type oldRewardPairVisitor interface {
+	OldRewardVisitPairs(witnesses []tcommon.Address, begin, end, currentCycle int64, visit func(cycle int64, witnessIdx int, totalReward, totalVote int64)) bool
+}
+
+type settledWitnessVIProvider interface {
+	SettledWitnessVI(witness tcommon.Address, cycle, currentCycle int64) (*big.Int, bool)
+}
+
 // ComputeVoterReward computes the pending reward for a voter across cycles
 // [beginCycle, endCycle). Uses the old pro-rata algorithm for cycles before
 // new_reward_algorithm_effective_cycle and the VI-based algorithm after.
@@ -59,12 +67,12 @@ func ComputeVoterReward(store SnapshotReader, dp *state.DynamicProperties, votes
 		if dp.AllowOldRewardOpt() {
 			reward += oldRewardSumOpt(store, votes, beginCycle, oldEnd, dp.CurrentCycleNumber())
 		} else {
-			reward += oldRewardSum(store, votes, beginCycle, oldEnd)
+			reward += oldRewardSumWithCurrentCycle(store, votes, beginCycle, oldEnd, dp.CurrentCycleNumber())
 		}
 		beginCycle = oldEnd
 	}
 	if beginCycle < endCycle {
-		reward += viDifferenceReward(store, votes, beginCycle, endCycle)
+		reward += viDifferenceRewardWithCurrentCycle(store, votes, beginCycle, endCycle, dp.CurrentCycleNumber())
 	}
 	return reward
 }
@@ -91,17 +99,38 @@ func ComputeVoterRewardTVM(store SnapshotReader, votes []VoteEntry, beginCycle, 
 // the actuator path and the whole of the TVM path — both mirror java's identical
 // VI loop (MortgageService.computeReward new segment / VoteRewardUtil.computeReward).
 func viDifferenceReward(store SnapshotReader, votes []VoteEntry, beginCycle, endCycle int64) int64 {
+	return viDifferenceRewardWithCurrentCycle(store, votes, beginCycle, endCycle, -1)
+}
+
+func viDifferenceRewardWithCurrentCycle(store SnapshotReader, votes []VoteEntry, beginCycle, endCycle, currentCycle int64) int64 {
 	var reward int64
+	viCache, hasVICache := store.(settledWitnessVIProvider)
+	delta := new(big.Int)
+	voteBig := new(big.Int)
 	for _, v := range votes {
-		beginVi := store.ReadWitnessVI(beginCycle-1, v.Witness.Bytes())
-		endVi := store.ReadWitnessVI(endCycle-1, v.Witness.Bytes())
-		delta := new(big.Int).Sub(endVi, beginVi)
+		var beginVi, endVi *big.Int
+		if hasVICache && currentCycle >= 0 {
+			if cached, ok := viCache.SettledWitnessVI(v.Witness, beginCycle-1, currentCycle); ok {
+				beginVi = cached
+			}
+			if cached, ok := viCache.SettledWitnessVI(v.Witness, endCycle-1, currentCycle); ok {
+				endVi = cached
+			}
+		}
+		if beginVi == nil {
+			beginVi = store.ReadWitnessVI(beginCycle-1, v.Witness.Bytes())
+		}
+		if endVi == nil {
+			endVi = store.ReadWitnessVI(endCycle-1, v.Witness.Bytes())
+		}
+		delta.Sub(endVi, beginVi)
 		if delta.Sign() <= 0 {
 			continue
 		}
-		share := new(big.Int).Mul(delta, big.NewInt(v.Count))
-		share.Quo(share, DecimalOfViReward)
-		reward += share.Int64()
+		voteBig.SetInt64(v.Count)
+		delta.Mul(delta, voteBig)
+		delta.Quo(delta, DecimalOfViReward)
+		reward += delta.Int64()
 	}
 	return reward
 }
@@ -168,7 +197,56 @@ func oldRewardSumOpt(store SnapshotReader, votes []VoteEntry, begin, end, curren
 // oldRewardSum sums per-cycle pro-rata voter reward using the pre-new
 // algorithm path. Mirrors java-tron's MortgageService.computeReward(cycle, votes).
 func oldRewardSum(store SnapshotReader, votes []VoteEntry, begin, end int64) int64 {
+	return oldRewardSumWithCurrentCycle(store, votes, begin, end, -1)
+}
+
+func oldRewardSumWithCurrentCycle(store SnapshotReader, votes []VoteEntry, begin, end, currentCycle int64) int64 {
 	var reward int64
+	if currentCycle >= 0 && len(votes) > 0 {
+		settledEnd := end
+		if settledEnd > currentCycle-1 {
+			settledEnd = currentCycle - 1
+		}
+		if settledEnd > begin {
+			if visitor, ok := store.(oldRewardPairVisitor); ok {
+				var witnessBuf [32]tcommon.Address
+				var witnesses []tcommon.Address
+				if len(votes) <= len(witnessBuf) {
+					witnesses = witnessBuf[:len(votes)]
+				} else {
+					witnesses = make([]tcommon.Address, len(votes))
+				}
+				for i, v := range votes {
+					witnesses[i] = v.Witness
+				}
+				curCycle := int64(-1)
+				var cycleReward int64
+				if visitor.OldRewardVisitPairs(witnesses, begin, settledEnd, currentCycle, func(cycle int64, wi int, totalReward, totalVote int64) {
+					if cycle != curCycle {
+						if curCycle >= 0 {
+							reward += cycleReward
+						}
+						curCycle = cycle
+						cycleReward = 0
+					}
+					if totalReward <= 0 {
+						return
+					}
+					if totalVote == rawdb.RewardRemark || totalVote == 0 {
+						return
+					}
+					voteRate := float64(votes[wi].Count) / float64(totalVote)
+					product := float64(voteRate * float64(totalReward))
+					cycleReward = tcommon.JavaDoubleToInt64(float64(cycleReward) + product)
+				}) {
+					if curCycle >= 0 {
+						reward += cycleReward
+					}
+					begin = settledEnd
+				}
+			}
+		}
+	}
 	for cycle := begin; cycle < end; cycle++ {
 		var cycleReward int64
 		for _, v := range votes {

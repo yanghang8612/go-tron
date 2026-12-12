@@ -3,6 +3,7 @@ package state
 import (
 	"hash"
 	"sync"
+	"sync/atomic"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state/statecodec"
@@ -11,11 +12,13 @@ import (
 
 const (
 	maxContractLayoutCacheEntries = 4096
-	maxSlotLearnerEntries         = 1024
+	maxSlotLearnerLearnedEntries  = 4096
+	maxSlotLearnerTrackingBank    = 2048
 	maxStoragePrefetchRows        = 2048
 	maxLearnedMappingSlot         = 15
 	maxLearnedConstSlot           = 31
 	maxLearnerRejectedSamples     = 4
+	maxGenericRejectedSamples     = 2
 	maxTemplateSingleMapSlots     = 3
 	maxTemplateNestedMapSlots     = 2
 	maxTemplateConstSlots         = 4
@@ -99,16 +102,38 @@ func (c *contractStorageLayoutCache) setEncoded(addr tcommon.Address, generation
 	c.mu.Unlock()
 }
 
+func isABIAddressWord(word []byte) bool {
+	for i := 0; i < 12; i++ {
+		if word[i] != 0 {
+			return false
+		}
+	}
+	// Require at least one non-zero byte in the upper 4 bytes of the 20-byte
+	// address (>= 2^128) so uint64/uint96/uint112/uint128 token amounts,
+	// reserves, and timestamps are never misclassified as addresses.
+	for i := 12; i < 16; i++ {
+		if word[i] != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // ExtractTriggerStorageCall extracts the 4-byte ABI selector and EVM address
-// arguments for supported TRC20/ERC20 standard calls (`transfer`, `transferFrom`,
-// `approve`). Calldata that is shorter or uses another selector returns ok=false.
+// arguments for TriggerSmartContract calls. Standard TRC20/ERC20 selectors
+// (`transfer`, `transferFrom`, `approve`) keep their exact ABI minimum-length
+// rules; other 4-byte selectors always extract caller20 and opportunistically
+// extract ABI address candidates from words 0 and 1.
 func ExtractTriggerStorageCall(owner, data []byte) (selector [4]byte, caller20, arg0, arg1 [20]byte, ok bool) {
-	if len(owner) != tcommon.AddressLength || len(data) < 68 {
+	if len(owner) != tcommon.AddressLength || len(data) < 4 {
 		return selector, caller20, arg0, arg1, false
 	}
 	copy(selector[:], data[:4])
 	switch selector {
 	case selectorERC20Transfer, selectorERC20Approve:
+		if len(data) < 68 {
+			return selector, caller20, arg0, arg1, false
+		}
 		copy(caller20[:], owner[1:21])
 		copy(arg0[:], data[16:36])
 		return selector, caller20, arg0, arg1, true
@@ -121,8 +146,21 @@ func ExtractTriggerStorageCall(owner, data []byte) (selector [4]byte, caller20, 
 		copy(arg1[:], data[48:68])
 		return selector, caller20, arg0, arg1, true
 	default:
-		return selector, caller20, arg0, arg1, false
+		copy(caller20[:], owner[1:21])
+		if len(data) >= 36 && isABIAddressWord(data[4:36]) {
+			copy(arg0[:], data[16:36])
+		}
+		if len(data) >= 68 && isABIAddressWord(data[36:68]) {
+			copy(arg1[:], data[48:68])
+		}
+		return selector, caller20, arg0, arg1, true
 	}
+}
+
+func isStandardERC20Selector(selector [4]byte) bool {
+	return selector == selectorERC20Transfer ||
+		selector == selectorERC20TransferFrom ||
+		selector == selectorERC20Approve
 }
 
 type slotLearnerKey struct {
@@ -133,8 +171,7 @@ type slotLearnerKey struct {
 
 const (
 	slotLearnLearning    uint8 = 0
-	slotLearnLearned     uint8 = 1
-	slotLearnUnlearnable uint8 = 2
+	slotLearnUnlearnable uint8 = 1
 )
 
 type nestedMapSlotSpec struct {
@@ -160,17 +197,24 @@ type slotLearnerEntry struct {
 	candArg1Mask    uint16
 	candNested      []nestedMapSlotSpec
 	candConstMask   uint32
-	template        storageSlotTemplate
 }
 
+// contractSlotLearner maintains learned templates separately from learning /
+// unlearnable tracking banks (2-generation hot/warm rotation) so long-tail
+// unlearnable selectors at high heights can never evict learned hot templates
+// like USDT / USDC / WTRX / DEX pairs.
 type contractSlotLearner struct {
-	mu      sync.RWMutex
-	entries map[slotLearnerKey]*slotLearnerEntry
+	mu           sync.RWMutex
+	learnedSize  atomic.Int32
+	learned      map[slotLearnerKey]storageSlotTemplate
+	tracking     map[slotLearnerKey]*slotLearnerEntry
+	trackingPrev map[slotLearnerKey]*slotLearnerEntry
 }
 
 func newContractSlotLearner() *contractSlotLearner {
 	return &contractSlotLearner{
-		entries: make(map[slotLearnerKey]*slotLearnerEntry, 128),
+		learned:  make(map[slotLearnerKey]storageSlotTemplate, 128),
+		tracking: make(map[slotLearnerKey]*slotLearnerEntry, 256),
 	}
 }
 
@@ -180,67 +224,76 @@ func (l *contractSlotLearner) needsObservation(addr tcommon.Address, generation 
 	}
 	key := slotLearnerKey{address: addr, generation: generation, selector: selector}
 	l.mu.RLock()
-	entry := l.entries[key]
-	needs := entry == nil || entry.state == slotLearnLearning
+	if _, ok := l.learned[key]; ok {
+		l.mu.RUnlock()
+		return false
+	}
+	if entry := l.tracking[key]; entry != nil {
+		needs := entry.state == slotLearnLearning
+		l.mu.RUnlock()
+		return needs
+	}
+	if entry := l.trackingPrev[key]; entry != nil {
+		needs := entry.state == slotLearnLearning
+		l.mu.RUnlock()
+		return needs
+	}
 	l.mu.RUnlock()
-	return needs
+	return true
 }
 
 func (l *contractSlotLearner) learnedTemplate(addr tcommon.Address, generation uint64, selector [4]byte) (storageSlotTemplate, bool) {
-	if l == nil {
+	if l == nil || l.learnedSize.Load() == 0 {
 		return storageSlotTemplate{}, false
 	}
 	key := slotLearnerKey{address: addr, generation: generation, selector: selector}
 	l.mu.RLock()
-	entry := l.entries[key]
-	ok := entry != nil && entry.state == slotLearnLearned
-	var tpl storageSlotTemplate
-	if ok {
-		tpl = entry.template
-	}
+	tpl, ok := l.learned[key]
 	l.mu.RUnlock()
 	return tpl, ok
 }
 
-func (l *contractSlotLearner) learnedCount() int {
+func (l *contractSlotLearner) learnedCountFast() int {
 	if l == nil {
 		return 0
 	}
-	l.mu.RLock()
-	count := 0
-	for _, entry := range l.entries {
-		if entry.state == slotLearnLearned {
-			count++
-		}
-	}
-	l.mu.RUnlock()
-	return count
+	return int(l.learnedSize.Load())
 }
 
-type keccakBufHasher interface {
-	hash.Hash
+func (l *contractSlotLearner) learnedCount() int {
+	return l.learnedCountFast()
 }
 
-func computeMappingSlotWithHasher(h hash.Hash, scratch *[64]byte, key20 [20]byte, baseSlot uint8) tcommon.Hash {
-	clear(scratch[:])
-	copy(scratch[12:32], key20[:])
-	scratch[63] = baseSlot
-	h.Reset()
-	_, _ = h.Write(scratch[:])
-	var out tcommon.Hash
-	h.Sum(out[:0])
-	return out
+type pooledReadAheadKeccak struct {
+	h       hash.Hash
+	scratch [64]byte
+	out     tcommon.Hash
 }
 
-func computeNestedMappingSlotWithHasher(h hash.Hash, scratch *[64]byte, innerKey20 [20]byte, outerHash tcommon.Hash) tcommon.Hash {
-	clear(scratch[:32])
-	copy(scratch[12:32], innerKey20[:])
-	copy(scratch[32:64], outerHash[:])
-	h.Reset()
-	_, _ = h.Write(scratch[:])
-	var out tcommon.Hash
-	h.Sum(out[:0])
-	return out
+var readAheadKeccakPool = sync.Pool{
+	New: func() any {
+		return &pooledReadAheadKeccak{h: sha3.NewLegacyKeccak256()}
+	},
+}
+
+func (p *pooledReadAheadKeccak) mappingSlot(key20 [20]byte, baseSlot uint8) tcommon.Hash {
+	clear(p.scratch[:])
+	copy(p.scratch[12:32], key20[:])
+	p.scratch[63] = baseSlot
+	p.h.Reset()
+	_, _ = p.h.Write(p.scratch[:])
+	p.h.Sum(p.out[:0])
+	return p.out
+}
+
+func (p *pooledReadAheadKeccak) nestedMappingSlot(innerKey20 [20]byte, outerHash tcommon.Hash) tcommon.Hash {
+	clear(p.scratch[:32])
+	copy(p.scratch[12:32], innerKey20[:])
+	copy(p.scratch[32:64], outerHash[:])
+	p.h.Reset()
+	_, _ = p.h.Write(p.scratch[:])
+	p.h.Sum(p.out[:0])
+	return p.out
 }
 
 func actorKeyByRole(role uint8, caller20, arg0, arg1 [20]byte) [20]byte {
@@ -260,14 +313,20 @@ func (l *contractSlotLearner) observe(addr tcommon.Address, generation uint64, s
 	}
 	key := slotLearnerKey{address: addr, generation: generation, selector: selector}
 	l.mu.RLock()
-	if existing := l.entries[key]; existing != nil && existing.state != slotLearnLearning {
+	if _, learned := l.learned[key]; learned {
+		l.mu.RUnlock()
+		return false
+	}
+	if existing := l.tracking[key]; existing != nil && existing.state != slotLearnLearning {
+		l.mu.RUnlock()
+		return false
+	}
+	if existing := l.trackingPrev[key]; existing != nil && existing.state != slotLearnLearning {
 		l.mu.RUnlock()
 		return false
 	}
 	l.mu.RUnlock()
 
-	h := sha3.NewLegacyKeccak256()
-	var scratch [64]byte
 	var (
 		callerMask uint16
 		arg0Mask   uint16
@@ -275,57 +334,94 @@ func (l *contractSlotLearner) observe(addr tcommon.Address, generation uint64, s
 		constMask  uint32
 		nested     []nestedMapSlotSpec
 	)
-	var callerHashes [maxLearnedMappingSlot + 1]tcommon.Hash
-	var arg0Hashes [maxLearnedMappingSlot + 1]tcommon.Hash
-	var arg1Hashes [maxLearnedMappingSlot + 1]tcommon.Hash
-	for s := uint8(0); s <= maxLearnedMappingSlot; s++ {
-		callerHashes[s] = computeMappingSlotWithHasher(h, &scratch, caller20, s)
-		arg0Hashes[s] = computeMappingSlotWithHasher(h, &scratch, arg0, s)
-		if selector == selectorERC20TransferFrom {
-			arg1Hashes[s] = computeMappingSlotWithHasher(h, &scratch, arg1, s)
-		}
-	}
+	hasNonScalar := false
 	for _, obs := range observed {
 		if isLowScalarSlot(obs) {
 			constMask |= uint32(1) << obs[31]
+		} else {
+			hasNonScalar = true
 		}
+	}
+	if hasNonScalar {
+		var zero20 [20]byte
+		standard := isStandardERC20Selector(selector)
+		hasArg0 := arg0 != zero20 && (standard || arg0 != caller20)
+		hasArg1 := arg1 != zero20 && (standard || (arg1 != caller20 && arg1 != arg0))
+		checkArg0Caller := hasArg0 && selector == selectorERC20TransferFrom
+		checkCallerArg0 := hasArg0 && selector == selectorERC20Approve
+
+		p := readAheadKeccakPool.Get().(*pooledReadAheadKeccak)
+		var callerHashes [maxLearnedMappingSlot + 1]tcommon.Hash
+		var arg0Hashes [maxLearnedMappingSlot + 1]tcommon.Hash
+		var arg1Hashes [maxLearnedMappingSlot + 1]tcommon.Hash
+		var nestedArg0Caller [maxLearnedMappingSlot + 1]tcommon.Hash
+		var nestedCallerArg0 [maxLearnedMappingSlot + 1]tcommon.Hash
 		for s := uint8(0); s <= maxLearnedMappingSlot; s++ {
-			bit := uint16(1) << s
-			if obs == callerHashes[s] {
-				callerMask |= bit
+			callerHashes[s] = p.mappingSlot(caller20, s)
+			if hasArg0 {
+				arg0Hashes[s] = p.mappingSlot(arg0, s)
 			}
-			if obs == arg0Hashes[s] {
-				arg0Mask |= bit
+			if hasArg1 {
+				arg1Hashes[s] = p.mappingSlot(arg1, s)
 			}
-			if selector == selectorERC20TransferFrom && obs == arg1Hashes[s] {
-				arg1Mask |= bit
+			if checkArg0Caller {
+				nestedArg0Caller[s] = p.nestedMappingSlot(caller20, arg0Hashes[s])
+			}
+			if checkCallerArg0 {
+				nestedCallerArg0[s] = p.nestedMappingSlot(arg0, callerHashes[s])
 			}
 		}
-		switch selector {
-		case selectorERC20TransferFrom:
+		readAheadKeccakPool.Put(p)
+
+		for _, obs := range observed {
+			if isLowScalarSlot(obs) {
+				continue
+			}
 			for s := uint8(0); s <= maxLearnedMappingSlot; s++ {
-				if obs == computeNestedMappingSlotWithHasher(h, &scratch, caller20, arg0Hashes[s]) {
+				bit := uint16(1) << s
+				if obs == callerHashes[s] {
+					callerMask |= bit
+				}
+				if hasArg0 && obs == arg0Hashes[s] {
+					arg0Mask |= bit
+				}
+				if hasArg1 && obs == arg1Hashes[s] {
+					arg1Mask |= bit
+				}
+				if checkArg0Caller && obs == nestedArg0Caller[s] {
 					nested = appendUniqueNestedSpec(nested, nestedMapSlotSpec{outerRole: slotActorArg0, innerRole: slotActorCaller, slot: s})
 				}
-			}
-		case selectorERC20Approve:
-			for s := uint8(0); s <= maxLearnedMappingSlot; s++ {
-				if obs == computeNestedMappingSlotWithHasher(h, &scratch, arg0, callerHashes[s]) {
+				if checkCallerArg0 && obs == nestedCallerArg0[s] {
 					nested = appendUniqueNestedSpec(nested, nestedMapSlotSpec{outerRole: slotActorCaller, innerRole: slotActorArg0, slot: s})
 				}
 			}
 		}
 	}
 
+	rejectLimit := uint8(maxGenericRejectedSamples)
+	if isStandardERC20Selector(selector) {
+		rejectLimit = maxLearnerRejectedSamples
+	}
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.entries) >= maxSlotLearnerEntries {
-		clear(l.entries)
+	if _, learned := l.learned[key]; learned {
+		return false
 	}
-	entry := l.entries[key]
+	entry := l.tracking[key]
 	if entry == nil {
-		entry = &slotLearnerEntry{}
-		l.entries[key] = entry
+		if prev := l.trackingPrev[key]; prev != nil {
+			delete(l.trackingPrev, key)
+			entry = prev
+		}
+		if len(l.tracking) >= maxSlotLearnerTrackingBank {
+			l.trackingPrev = l.tracking
+			l.tracking = make(map[slotLearnerKey]*slotLearnerEntry, 256)
+		}
+		if entry == nil {
+			entry = &slotLearnerEntry{}
+		}
+		l.tracking[key] = entry
 	}
 	if entry.state != slotLearnLearning {
 		return false
@@ -342,7 +438,7 @@ func (l *contractSlotLearner) observe(addr tcommon.Address, generation uint64, s
 			entry.candConstMask = constMask
 			return false
 		}
-		if entry.samples >= maxLearnerRejectedSamples {
+		if entry.samples >= rejectLimit {
 			entry.state = slotLearnUnlearnable
 		}
 		return false
@@ -355,18 +451,24 @@ func (l *contractSlotLearner) observe(addr tcommon.Address, generation uint64, s
 	entry.candConstMask &= constMask
 
 	if entry.candCallerMask != 0 || entry.candArg0Mask != 0 || entry.candArg1Mask != 0 || len(entry.candNested) != 0 {
-		entry.template = buildStorageSlotTemplate(
+		if len(l.learned) >= maxSlotLearnerLearnedEntries {
+			// Preserve existing hot learned templates instead of clear-storming.
+			entry.candNested = nil
+			entry.state = slotLearnUnlearnable
+			return false
+		}
+		l.learned[key] = buildStorageSlotTemplate(
 			entry.candCallerMask,
 			entry.candArg0Mask,
 			entry.candArg1Mask,
 			entry.candNested,
 			entry.candConstMask,
 		)
-		entry.candNested = nil
-		entry.state = slotLearnLearned
+		delete(l.tracking, key)
+		l.learnedSize.Store(int32(len(l.learned)))
 		return true
 	}
-	if entry.samples >= maxLearnerRejectedSamples {
+	if entry.samples >= rejectLimit {
 		entry.candNested = nil
 		entry.state = slotLearnUnlearnable
 	}
@@ -439,23 +541,31 @@ func buildStorageSlotTemplate(callerMask, arg0Mask, arg1Mask uint16, nested []ne
 }
 
 func appendPredictedStorageSlots(dst []tcommon.Hash, tpl storageSlotTemplate, caller20, arg0, arg1 [20]byte) []tcommon.Hash {
-	h := sha3.NewLegacyKeccak256()
-	var scratch [64]byte
+	var zero20 [20]byte
+	p := readAheadKeccakPool.Get().(*pooledReadAheadKeccak)
 	for _, s := range tpl.callerMapSlots {
-		dst = append(dst, computeMappingSlotWithHasher(h, &scratch, caller20, s))
+		dst = append(dst, p.mappingSlot(caller20, s))
 	}
-	for _, s := range tpl.arg0MapSlots {
-		dst = append(dst, computeMappingSlotWithHasher(h, &scratch, arg0, s))
+	if arg0 != zero20 {
+		for _, s := range tpl.arg0MapSlots {
+			dst = append(dst, p.mappingSlot(arg0, s))
+		}
 	}
-	for _, s := range tpl.arg1MapSlots {
-		dst = append(dst, computeMappingSlotWithHasher(h, &scratch, arg1, s))
+	if arg1 != zero20 {
+		for _, s := range tpl.arg1MapSlots {
+			dst = append(dst, p.mappingSlot(arg1, s))
+		}
 	}
 	for _, spec := range tpl.nestedMapSlots {
 		outerKey := actorKeyByRole(spec.outerRole, caller20, arg0, arg1)
 		innerKey := actorKeyByRole(spec.innerRole, caller20, arg0, arg1)
-		outerHash := computeMappingSlotWithHasher(h, &scratch, outerKey, spec.slot)
-		dst = append(dst, computeNestedMappingSlotWithHasher(h, &scratch, innerKey, outerHash))
+		if outerKey == zero20 || innerKey == zero20 {
+			continue
+		}
+		outerHash := p.mappingSlot(outerKey, spec.slot)
+		dst = append(dst, p.nestedMappingSlot(innerKey, outerHash))
 	}
+	readAheadKeccakPool.Put(p)
 	for _, s := range tpl.constSlots {
 		dst = append(dst, tcommon.Hash{31: s})
 	}

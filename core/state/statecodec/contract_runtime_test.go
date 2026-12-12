@@ -51,7 +51,8 @@ func assertContractRuntimeEquivalent(t testing.TB, data []byte) {
 	if gotErr != nil {
 		t.Fatalf("runtime reader rejected generic-valid %x: %v", data, gotErr)
 	}
-	if !bytes.Equal(got.OriginAddress, want.OriginAddress) || !bytes.Equal(got.TrxHash, want.TrxHash) ||
+	if !bytes.Equal(got.OriginAddress, want.OriginAddress) || !bytes.Equal(got.CodeHash, want.CodeHash) ||
+		!bytes.Equal(got.TrxHash, want.TrxHash) ||
 		got.ConsumeUserResourcePercent != want.ConsumeUserResourcePercent ||
 		got.OriginEnergyLimit != want.OriginEnergyLimit || got.Version != want.Version {
 		t.Fatalf("runtime fields differ: got %+v, want %v", got, &want)

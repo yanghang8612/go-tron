@@ -3051,6 +3051,7 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 		s.shieldedBest = shieldedBestCache{}
 		s.blackholeAddrCached = false
 		s.clearAssetReadCaches()
+		s.systemRewardCycleDataDirty = true
 		if s.oldRewardVICache != nil {
 			s.oldRewardVICache.Reset()
 		}

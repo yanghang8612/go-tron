@@ -27,14 +27,24 @@ func testTRC20Calldata(selector [4]byte, addrs ...[20]byte) []byte {
 func testMapSlot(key20 [20]byte, slot uint8) tcommon.Hash {
 	h := sha3.NewLegacyKeccak256()
 	var buf [64]byte
-	return computeMappingSlotWithHasher(h, &buf, key20, slot)
+	copy(buf[12:32], key20[:])
+	buf[63] = slot
+	_, _ = h.Write(buf[:])
+	var out tcommon.Hash
+	h.Sum(out[:0])
+	return out
 }
 
 func testNestedMapSlot(outer20, inner20 [20]byte, slot uint8) tcommon.Hash {
 	h := sha3.NewLegacyKeccak256()
+	outer := testMapSlot(outer20, slot)
 	var buf [64]byte
-	outer := computeMappingSlotWithHasher(h, &buf, outer20, slot)
-	return computeNestedMappingSlotWithHasher(h, &buf, inner20, outer)
+	copy(buf[12:32], inner20[:])
+	copy(buf[32:64], outer[:])
+	_, _ = h.Write(buf[:])
+	var out tcommon.Hash
+	h.Sum(out[:0])
+	return out
 }
 
 func testTriggerBlock(t *testing.T, num int64, owner, contract tcommon.Address, data []byte) *types.Block {
