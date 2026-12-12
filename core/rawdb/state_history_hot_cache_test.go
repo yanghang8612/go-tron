@@ -1041,3 +1041,95 @@ func TestStateHistoryHotTailSummaryOverflowDuringPrefixSpill(t *testing.T) {
 		_ = rel()
 	}
 }
+
+func TestStateHistoryHotTailCache_FullClockEvictionReusesSlotO1(t *testing.T) {
+	c := NewStateHistoryHotTailCache()
+	var digest [32]byte
+	digest[0] = 0xab
+
+	// 1) Fill keySlots to capacity and churn 20,000 more entries via putKeyBlock
+	//    and backfillKeyBlocksFromSummary. Without the free-slot stack, every
+	//    eviction would walk ~32,767 slots to wrap back to the evicted index.
+	totalKeyInserts := stateHistoryHotKeyBlockEntries + 20_000
+	for i := 0; i < totalKeyInserts; i++ {
+		c.putKeyBlock(uint64(i), digest, "k", nil)
+	}
+	blocks := make([]hotTailBlockRef, 256)
+	for i := range blocks {
+		blocks[i] = hotTailBlockRef{blockNum: uint64(totalKeyInserts + i), digest: digest}
+	}
+	backfillKeyBlocksFromSummary(c, blocks, "summary-key", &StateDomainChange{
+		BlockNum: uint64(totalKeyInserts + 255),
+		TxNum:    999,
+		Seq:      1,
+	})
+
+	c.keyMu.Lock()
+	if got, want := len(c.keyIndex)+len(c.keyFree), len(c.keySlots); got != want {
+		c.keyMu.Unlock()
+		t.Fatalf("keySlots invariant violated: index=%d free=%d slots=%d", len(c.keyIndex), len(c.keyFree), len(c.keySlots))
+	}
+	if len(c.keySlots) > stateHistoryHotKeyBlockEntries {
+		c.keyMu.Unlock()
+		t.Fatalf("keySlots exceeded cap: %d > %d", len(c.keySlots), stateHistoryHotKeyBlockEntries)
+	}
+	if c.keyUsedBytes > stateHistoryHotKeyBlockCacheBytes {
+		c.keyMu.Unlock()
+		t.Fatalf("keyUsedBytes exceeded cap: %d > %d", c.keyUsedBytes, stateHistoryHotKeyBlockCacheBytes)
+	}
+	c.keyMu.Unlock()
+	if hit, ok := c.getKeyBlock(uint64(totalKeyInserts+255), digest, "summary-key"); !ok || hit == nil || hit.TxNum != 999 {
+		t.Fatalf("summary-key hit = (%+v, %v), want txNum=999", hit, ok)
+	}
+	if hit, ok := c.getKeyBlock(uint64(totalKeyInserts), digest, "summary-key"); !ok || hit != nil {
+		t.Fatalf("summary-key absence = (%+v, %v), want (nil, true)", hit, ok)
+	}
+
+	// 2) Fill ownerSlots to capacity and churn past cap.
+	var owner common.Address
+	owner[0] = 0x41
+	totalOwnerInserts := stateHistoryHotOwnerBlockEntries + 4_000
+	for i := 0; i < totalOwnerInserts; i++ {
+		c.putOwnerBlock(uint64(i), digest, owner, &hotTailOwnerBlockEntry{empty: true, bytes: 128})
+	}
+	c.ownerMu.Lock()
+	if got, want := len(c.ownerIndex)+len(c.ownerFree), len(c.ownerSlots); got != want {
+		c.ownerMu.Unlock()
+		t.Fatalf("ownerSlots invariant violated: index=%d free=%d slots=%d", len(c.ownerIndex), len(c.ownerFree), len(c.ownerSlots))
+	}
+	if len(c.ownerSlots) > stateHistoryHotOwnerBlockEntries {
+		c.ownerMu.Unlock()
+		t.Fatalf("ownerSlots exceeded cap: %d > %d", len(c.ownerSlots), stateHistoryHotOwnerBlockEntries)
+	}
+	c.ownerMu.Unlock()
+	if got := c.getOwnerBlock(uint64(totalOwnerInserts-1), digest, owner); got == nil || !got.empty {
+		t.Fatalf("latest ownerBlock = %+v, want empty entry", got)
+	}
+
+	// 3) Fill postingSlots to capacity and churn past cap.
+	totalPostingInserts := stateHistorySolidPostingCacheEntries + 4_000
+	var keyBuf [8]byte
+	for i := 0; i < totalPostingInserts; i++ {
+		keyBuf[0] = byte(i >> 24)
+		keyBuf[1] = byte(i >> 16)
+		keyBuf[2] = byte(i >> 8)
+		keyBuf[3] = byte(i)
+		c.recordSolidPosting(0, keyBuf[:], 1, 1, 10, nil)
+	}
+	c.postingMu.Lock()
+	if got, want := len(c.postingIndex)+len(c.postingFree), len(c.postingSlots); got != want {
+		c.postingMu.Unlock()
+		t.Fatalf("postingSlots invariant violated: index=%d free=%d slots=%d", len(c.postingIndex), len(c.postingFree), len(c.postingSlots))
+	}
+	if len(c.postingSlots) > stateHistorySolidPostingCacheEntries {
+		c.postingMu.Unlock()
+		t.Fatalf("postingSlots exceeded cap: %d > %d", len(c.postingSlots), stateHistorySolidPostingCacheEntries)
+	}
+	c.postingMu.Unlock()
+
+	// 4) Reset must clear all free lists alongside slots and indices.
+	c.Reset()
+	if len(c.ownerFree) != 0 || len(c.keyFree) != 0 || len(c.postingFree) != 0 {
+		t.Fatalf("Reset left non-empty free lists: owner=%d key=%d posting=%d", len(c.ownerFree), len(c.keyFree), len(c.postingFree))
+	}
+}

@@ -101,12 +101,14 @@ type StateHistoryHotTailCache struct {
 	ownerMu        sync.Mutex
 	ownerSlots     []hotTailOwnerBlockSlot
 	ownerIndex     map[hotTailOwnerBlockKey]int
+	ownerFree      []int
 	ownerHand      int
 	ownerUsedBytes int
 
 	keyMu        sync.Mutex
 	keySlots     []hotTailKeyBlockSlot
 	keyIndex     map[hotTailKeyBlockKey]int
+	keyFree      []int
 	keyHand      int
 	keyUsedBytes int
 
@@ -114,6 +116,7 @@ type StateHistoryHotTailCache struct {
 	postingGen       uint64
 	postingSlots     []solidPostingSlot
 	postingIndex     map[string]int
+	postingFree      []int
 	postingHand      int
 	postingUsedBytes int
 }
@@ -140,6 +143,7 @@ func (c *StateHistoryHotTailCache) Reset() {
 	c.ownerMu.Lock()
 	c.ownerSlots = nil
 	clear(c.ownerIndex)
+	c.ownerFree = nil
 	c.ownerHand = 0
 	c.ownerUsedBytes = 0
 	c.ownerMu.Unlock()
@@ -147,6 +151,7 @@ func (c *StateHistoryHotTailCache) Reset() {
 	c.keyMu.Lock()
 	c.keySlots = nil
 	clear(c.keyIndex)
+	c.keyFree = nil
 	c.keyHand = 0
 	c.keyUsedBytes = 0
 	c.keyMu.Unlock()
@@ -155,6 +160,7 @@ func (c *StateHistoryHotTailCache) Reset() {
 	c.postingGen++
 	c.postingSlots = nil
 	clear(c.postingIndex)
+	c.postingFree = nil
 	c.postingHand = 0
 	c.postingUsedBytes = 0
 	c.postingMu.Unlock()
@@ -197,17 +203,27 @@ func (c *StateHistoryHotTailCache) putOwnerBlock(blockNum uint64, digest [32]byt
 		return
 	}
 	for len(c.ownerIndex) > 0 && (len(c.ownerIndex) >= stateHistoryHotOwnerBlockEntries || c.ownerUsedBytes+entry.bytes > stateHistoryHotOwnerBlockCacheBytes) {
-		slot := &c.ownerSlots[c.ownerHand]
+		idx := c.ownerHand
+		slot := &c.ownerSlots[idx]
 		if slot.entry != nil {
 			if !slot.used {
 				delete(c.ownerIndex, slot.key)
 				c.ownerUsedBytes -= slot.entry.bytes
 				slot.entry = nil
+				c.ownerFree = append(c.ownerFree, idx)
 			} else {
 				slot.used = false
 			}
 		}
 		c.ownerHand = (c.ownerHand + 1) % len(c.ownerSlots)
+	}
+	if n := len(c.ownerFree); n > 0 {
+		idx := c.ownerFree[n-1]
+		c.ownerFree = c.ownerFree[:n-1]
+		c.ownerSlots[idx] = hotTailOwnerBlockSlot{key: key, entry: entry, used: true}
+		c.ownerIndex[key] = idx
+		c.ownerUsedBytes += entry.bytes
+		return
 	}
 	if len(c.ownerSlots) < stateHistoryHotOwnerBlockEntries {
 		idx := len(c.ownerSlots)
@@ -252,6 +268,28 @@ func (c *StateHistoryHotTailCache) putKeyBlock(blockNum uint64, digest [32]byte,
 	if c == nil || latestKey == "" {
 		return
 	}
+	c.keyMu.Lock()
+	c.putKeyBlockLocked(blockNum, digest, latestKey, hit)
+	c.keyMu.Unlock()
+}
+
+func (c *StateHistoryHotTailCache) putKeyBlocksFromSummary(blocks []hotTailBlockRef, latestKey string, hit *StateDomainChange) {
+	if c == nil || latestKey == "" || len(blocks) == 0 {
+		return
+	}
+	c.keyMu.Lock()
+	defer c.keyMu.Unlock()
+	for _, b := range blocks {
+		if hit == nil || b.blockNum < hit.BlockNum {
+			c.putKeyBlockLocked(b.blockNum, b.digest, latestKey, nil)
+		} else if b.blockNum == hit.BlockNum {
+			c.putKeyBlockLocked(b.blockNum, b.digest, latestKey, hit)
+			return
+		}
+	}
+}
+
+func (c *StateHistoryHotTailCache) putKeyBlockLocked(blockNum uint64, digest [32]byte, latestKey string, hit *StateDomainChange) {
 	size := 160 + len(latestKey)
 	if hit != nil {
 		size += len(hit.Key) + len(hit.Prev) + len(hit.Next)
@@ -260,25 +298,33 @@ func (c *StateHistoryHotTailCache) putKeyBlock(blockNum uint64, digest [32]byte,
 		return
 	}
 	key := hotTailKeyBlockKey{blockNum: blockNum, digest: digest, latestKey: latestKey}
-	entry := hotTailKeyBlockEntry{hit: cloneStateDomainChange(hit), bytes: size}
-	c.keyMu.Lock()
-	defer c.keyMu.Unlock()
 	if idx, ok := c.keyIndex[key]; ok {
 		c.keySlots[idx].used = true
 		return
 	}
+	entry := hotTailKeyBlockEntry{hit: cloneStateDomainChange(hit), bytes: size}
 	for len(c.keyIndex) > 0 && (len(c.keyIndex) >= stateHistoryHotKeyBlockEntries || c.keyUsedBytes+size > stateHistoryHotKeyBlockCacheBytes) {
-		slot := &c.keySlots[c.keyHand]
+		idx := c.keyHand
+		slot := &c.keySlots[idx]
 		if slot.valid {
 			if !slot.used {
 				delete(c.keyIndex, slot.key)
 				c.keyUsedBytes -= slot.entry.bytes
 				*slot = hotTailKeyBlockSlot{}
+				c.keyFree = append(c.keyFree, idx)
 			} else {
 				slot.used = false
 			}
 		}
 		c.keyHand = (c.keyHand + 1) % len(c.keySlots)
+	}
+	if n := len(c.keyFree); n > 0 {
+		idx := c.keyFree[n-1]
+		c.keyFree = c.keyFree[:n-1]
+		c.keySlots[idx] = hotTailKeyBlockSlot{key: key, entry: entry, used: true, valid: true}
+		c.keyIndex[key] = idx
+		c.keyUsedBytes += size
+		return
 	}
 	if len(c.keySlots) < stateHistoryHotKeyBlockEntries {
 		idx := len(c.keySlots)
@@ -413,6 +459,14 @@ func (c *StateHistoryHotTailCache) recordSolidPosting(gen uint64, latestKey []by
 	}
 	c.evictSolidPostingsForSpaceLocked(size)
 	proof := solidPostingProof{fromBlock: effectiveFrom, checkedTo: checkedTo, hit: cloneStateDomainChange(hit), bytes: size}
+	if n := len(c.postingFree); n > 0 {
+		idx := c.postingFree[n-1]
+		c.postingFree = c.postingFree[:n-1]
+		c.postingSlots[idx] = solidPostingSlot{key: keyStr, proof: proof, used: true}
+		c.postingIndex[keyStr] = idx
+		c.postingUsedBytes += size
+		return
+	}
 	if len(c.postingSlots) < stateHistorySolidPostingCacheEntries {
 		idx := len(c.postingSlots)
 		c.postingSlots = append(c.postingSlots, solidPostingSlot{key: keyStr, proof: proof, used: true})
@@ -448,13 +502,15 @@ func (c *StateHistoryHotTailCache) evictSolidPostingsLocked(keepIdx int) {
 		return
 	}
 	for c.postingUsedBytes > stateHistorySolidPostingCacheBytes && len(c.postingIndex) > 1 {
-		if c.postingHand != keepIdx {
-			slot := &c.postingSlots[c.postingHand]
+		idx := c.postingHand
+		if idx != keepIdx {
+			slot := &c.postingSlots[idx]
 			if slot.key != "" {
 				if !slot.used {
 					delete(c.postingIndex, slot.key)
 					c.postingUsedBytes -= slot.proof.bytes
 					*slot = solidPostingSlot{}
+					c.postingFree = append(c.postingFree, idx)
 				} else {
 					slot.used = false
 				}
@@ -469,12 +525,14 @@ func (c *StateHistoryHotTailCache) evictSolidPostingsForSpaceLocked(needed int) 
 		return
 	}
 	for len(c.postingIndex) > 0 && (len(c.postingIndex) >= stateHistorySolidPostingCacheEntries || c.postingUsedBytes+needed > stateHistorySolidPostingCacheBytes) {
-		slot := &c.postingSlots[c.postingHand]
+		idx := c.postingHand
+		slot := &c.postingSlots[idx]
 		if slot.key != "" {
 			if !slot.used {
 				delete(c.postingIndex, slot.key)
 				c.postingUsedBytes -= slot.proof.bytes
 				*slot = solidPostingSlot{}
+				c.postingFree = append(c.postingFree, idx)
 			} else {
 				slot.used = false
 			}
@@ -524,17 +582,10 @@ func isEarlierStateDomainChange(a, b *StateDomainChange) bool {
 }
 
 func backfillKeyBlocksFromSummary(hotCache *StateHistoryHotTailCache, blocks []hotTailBlockRef, latestKey string, hit *StateDomainChange) {
-	if hotCache == nil || latestKey == "" {
+	if hotCache == nil || latestKey == "" || len(blocks) == 0 {
 		return
 	}
-	for _, b := range blocks {
-		if hit == nil || b.blockNum < hit.BlockNum {
-			hotCache.putKeyBlock(b.blockNum, b.digest, latestKey, nil)
-		} else if b.blockNum == hit.BlockNum {
-			hotCache.putKeyBlock(b.blockNum, b.digest, latestKey, hit)
-			return
-		}
-	}
+	hotCache.putKeyBlocksFromSummary(blocks, latestKey, hit)
 }
 
 // readFirstStateHistoryTailOwnerKeys resolves earliest tail mutations for one

@@ -1033,7 +1033,11 @@ func TestTraceTransactionContext_IntraBlockAsOfTxNumDifferentialAndFallback(t *t
 		if err != nil {
 			t.Fatalf("archiveExecutionState(%d): %v", parentNum, err)
 		}
-		dp, err := b.executionDynamicPropertiesStrict(sdbCopy, blk)
+		parentBlock := bc.GetBlockByNumber(parentNum)
+		if parentBlock == nil {
+			t.Fatalf("GetBlockByNumber(%d) = nil", parentNum)
+		}
+		dp, err := b.executionDynamicPropertiesStrict(sdbCopy, parentBlock)
 		if err != nil {
 			t.Fatalf("executionDynamicPropertiesStrict: %v", err)
 		}
@@ -1150,5 +1154,211 @@ func TestTraceTransactionContext_IntraBlockAsOfTxNumDifferentialAndFallback(t *t
 	wantJSON := referencePrefixTrace(t, res1.Block, 2, &tracers.TraceConfig{Tracer: &callName})
 	if string(gotJSON) != string(wantJSON) {
 		t.Fatalf("fallback trace mismatch:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
+	}
+}
+
+// TestTraceTransaction_AsOfTxNum_OriginEnergyOneSlotAndNonVMError reproduces
+// the mainnet USDT 1-slot origin-energy recovery pattern and non-VM tracer
+// error path:
+//  1. Passing parentBlock (not block) to executionDynamicPropertiesStrictFromKV
+//     keeps prevBlockHeadSlot aligned with canonical applyBlock so contract
+//     origin accounts that recover energy per slot do not gain phantom energy
+//     on subsequent intra-block transactions and trigger AsOf(txNum) fallback.
+//  2. When ProcessBlockTracedFromContext succeeds and matches canonical
+//     TransactionInfo, a tracer.GetResult() error on a non-VM TransferContract
+//     is surfaced directly instead of falling back to full-prefix replay.
+func TestTraceTransaction_AsOfTxNum_OriginEnergyOneSlotAndNonVMError(t *testing.T) {
+	diskdb := ethrawdb.NewMemoryDatabase()
+	sdb := state.NewDatabase(diskdb)
+	cfg := *params.MainnetChainConfig
+	cfg.HistoryEnabled = true
+	cfg.HistoryMode = params.HistoryModeArchive
+
+	caller := testProcessorAddr(1)
+	origin := testProcessorAddr(2)
+	recipient := testProcessorAddr(3)
+	witness := testProcessorAddr(0x0b)
+	contractAddr := testProcessorAddr(0x88)
+
+	genesis := &params.Genesis{
+		Config:    &cfg,
+		Timestamp: 0,
+		Accounts: []params.GenesisAccount{
+			{Address: caller, Balance: 100_000_000_000},
+			{Address: origin, Balance: 100_000_000_000},
+			{Address: recipient, Balance: 1_000_000},
+			{Address: witness, Balance: 1_000_000},
+		},
+		DynamicProperties: map[string]int64{
+			"allow_creation_of_contracts": 1,
+			"witness_pay_per_block":       16_000_000,
+			"next_maintenance_time":       1<<62 - 1,
+			"total_energy_limit":          57_600,
+			"total_energy_current_limit":  57_600,
+			"total_energy_weight":         10_000,
+		},
+	}
+	_, genesisHash, err := SetupGenesisBlock(diskdb, genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := rawdb.ReadGenesisStateRoot(diskdb)
+	statedb, err := state.New(root, sdb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed origin with 10,000 TRX frozen for energy (= 57,600 energy limit),
+	// 100% used at slot 0. Every 1 slot recovers 57600 - floor(57600*28799/28800) = 2 energy.
+	statedb.FreezeV1Energy(origin, 10_000_000_000, 1<<60)
+	statedb.SetEnergyUsage(origin, 57_600)
+	statedb.SetLatestConsumeTimeForEnergy(origin, 0)
+
+	statedb.CreateAccount(contractAddr, corepb.AccountType_Contract)
+	statedb.SetContract(contractAddr, &contractpb.SmartContract{
+		OriginAddress:              origin.Bytes(),
+		ContractAddress:            contractAddr.Bytes(),
+		ConsumeUserResourcePercent: 30,
+		OriginEnergyLimit:          10_000_000,
+	})
+	// Simple state-mutating contract: slot0 = slot0 + 1; return slot0.
+	code := []byte{
+		byte(vm.PUSH1), 0x00, byte(vm.SLOAD),
+		byte(vm.PUSH1), 0x01, byte(vm.ADD),
+		byte(vm.DUP1),
+		byte(vm.PUSH1), 0x00, byte(vm.SSTORE),
+		byte(vm.PUSH1), 0x00, byte(vm.MSTORE),
+		byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+	}
+	statedb.SetCode(contractAddr, code)
+	newRoot, err := commitGenesisFixture(t, diskdb, statedb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawdb.WriteGenesisStateRoot(diskdb, newRoot)
+	rawdb.WriteBlockStateRoot(diskdb, genesisHash, newRoot)
+
+	bc, err := NewBlockChain(diskdb, sdb, &cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { bc.Close() })
+
+	// Block 1 at timestamp 3000 (slot 1), empty — advances parentBlock to slot 1
+	// while origin still has LatestConsumeTimeForEnergy=0.
+	res1, err := BuildBlock(bc, txpool.New(), witness, 3000)
+	if err != nil {
+		t.Fatalf("BuildBlock(1): %v", err)
+	}
+	if err := bc.InsertBlock(res1.Block); err != nil {
+		t.Fatalf("InsertBlock(1): %v", err)
+	}
+
+	// Block 2 at timestamp 6000 (slot 2): prevBlockTime=3000 (slot 1).
+	// Include two contract triggers (origin recovers 2 energy on the first
+	// trigger and 0 on the second) plus a native TransferContract (FeeLimit=0
+	// so txpool orders it after both high-FeeLimit triggers).
+	pool2 := txpool.New()
+	txTrigA := makeTestTriggerTx(1, contractAddr, []byte{0x01})
+	txTrigA.Proto().RawData.Timestamp = 10
+	txTrigA.Proto().RawData.FeeLimit = 100_000_000
+	txTrigB := makeTestTriggerTx(1, contractAddr, []byte{0x02})
+	txTrigB.Proto().RawData.Timestamp = 20
+	txTrigB.Proto().RawData.FeeLimit = 100_000_000
+	txXfer := makeTestTransferTx(1, 3, 1_000)
+	txXfer.Proto().RawData.Timestamp = 30
+	for _, tx := range []*types.Transaction{txTrigA, txTrigB, txXfer} {
+		if err := pool2.Add(tx); err != nil {
+			t.Fatalf("pool2.Add: %v", err)
+		}
+	}
+	res2, err := BuildBlock(bc, pool2, witness, 6000)
+	if err != nil {
+		t.Fatalf("BuildBlock(2): %v", err)
+	}
+	blk2 := res2.Block
+	if len(blk2.Transactions()) != 3 {
+		t.Fatalf("block 2 tx count = %d, want 3", len(blk2.Transactions()))
+	}
+	if err := bc.InsertBlock(blk2); err != nil {
+		t.Fatalf("InsertBlock(2): %v", err)
+	}
+
+	var trigIndices []int
+	xferIdx := -1
+	for i, tx := range blk2.Transactions() {
+		switch tx.ContractType() {
+		case corepb.Transaction_Contract_TriggerSmartContract:
+			trigIndices = append(trigIndices, i)
+		case corepb.Transaction_Contract_TransferContract:
+			xferIdx = i
+		}
+	}
+	if len(trigIndices) != 2 || xferIdx <= 0 {
+		t.Fatalf("unexpected tx ordering in block 2: trigIndices=%v xferIdx=%d", trigIndices, xferIdx)
+	}
+	firstTrigIdx, secondTrigIdx := trigIndices[0], trigIndices[1]
+	secondTrigHash := blk2.Transactions()[secondTrigIdx].Hash()
+	xferHash := blk2.Transactions()[xferIdx].Hash()
+
+	infos, ok, err := rawdb.ReadTransactionInfosByBlockStrict(bc.chaindb, 2)
+	if err != nil || !ok || len(infos) != 3 {
+		t.Fatalf("ReadTransactionInfosByBlockStrict(2): ok=%v len=%d err=%v", ok, len(infos), err)
+	}
+	if got := infos[firstTrigIdx].GetReceipt().GetOriginEnergyUsage(); got <= 0 {
+		t.Fatalf("first trigger (idx=%d) origin_energy_usage = %d, want > 0 (1-slot recovery)", firstTrigIdx, got)
+	}
+	if got := infos[secondTrigIdx].GetReceipt().GetOriginEnergyUsage(); got != 0 {
+		t.Fatalf("second trigger (idx=%d) origin_energy_usage = %d, want 0 (already consumed at slot 1)", secondTrigIdx, got)
+	}
+
+	b := &TronBackend{chain: bc}
+
+	// 1) Second trigger must hit AsOf(txNum) directly with zero fallback (would fail closed
+	//    with +2 phantom origin energy if dpJump wrongly used block 2's timestamp).
+	flatName := "flatCallTracer"
+	hitsBefore := traceTxAsOfJumpHitsCounter.Snapshot().Count()
+	fallbacksBefore := traceTxAsOfJumpFallbacksCounter.Snapshot().Count()
+	res, err := b.TraceTransactionContext(context.Background(), secondTrigHash, &tracers.TraceConfig{Tracer: &flatName})
+	if err != nil {
+		t.Fatalf("TraceTransactionContext(second trigger, flatCallTracer): %v", err)
+	}
+	if traceTxAsOfJumpHitsCounter.Snapshot().Count() != hitsBefore+1 {
+		t.Fatalf("second trigger expected AsOf(txNum) hit (hits %d -> %d, fallbacks %d -> %d)",
+			hitsBefore, traceTxAsOfJumpHitsCounter.Snapshot().Count(),
+			fallbacksBefore, traceTxAsOfJumpFallbacksCounter.Snapshot().Count())
+	}
+	if traceTxAsOfJumpFallbacksCounter.Snapshot().Count() != fallbacksBefore {
+		t.Fatalf("second trigger unexpectedly incremented fallback counter (%d -> %d)",
+			fallbacksBefore, traceTxAsOfJumpFallbacksCounter.Snapshot().Count())
+	}
+	frames, ok := res.([]tracers.FlatCallFrame)
+	if !ok || len(frames) != 1 || frames[0].Result == nil || frames[0].Result.Output != "0x0000000000000000000000000000000000000000000000000000000000000002" {
+		t.Fatalf("unexpected second trigger flatCallTracer output: %#v", res)
+	}
+
+	// 2) TransferContract with flatCallTracer must return the tracer's error
+	//    directly from AsOf(txNum) without falling back to full-prefix replay.
+	hitsBefore = traceTxAsOfJumpHitsCounter.Snapshot().Count()
+	fallbacksBefore = traceTxAsOfJumpFallbacksCounter.Snapshot().Count()
+	if _, err := b.TraceTransactionContext(context.Background(), xferHash, &tracers.TraceConfig{Tracer: &flatName}); err == nil {
+		t.Fatal("expected flatCallTracer error on non-VM TransferContract")
+	}
+	if traceTxAsOfJumpHitsCounter.Snapshot().Count() != hitsBefore+1 {
+		t.Fatalf("non-VM TransferContract expected AsOf(txNum) hit without fallback (hits %d -> %d, fallbacks %d -> %d)",
+			hitsBefore, traceTxAsOfJumpHitsCounter.Snapshot().Count(),
+			fallbacksBefore, traceTxAsOfJumpFallbacksCounter.Snapshot().Count())
+	}
+	if traceTxAsOfJumpFallbacksCounter.Snapshot().Count() != fallbacksBefore {
+		t.Fatalf("non-VM TransferContract unexpectedly fell back to full-prefix replay (%d -> %d)",
+			fallbacksBefore, traceTxAsOfJumpFallbacksCounter.Snapshot().Count())
+	}
+
+	// 3) TraceBlockContext on block 2 must also match canonical execution cleanly.
+	blockTraces, err := b.TraceBlockContext(context.Background(), blk2, &tracers.TraceConfig{Tracer: &flatName})
+	if err != nil {
+		t.Fatalf("TraceBlockContext(2): %v", err)
+	}
+	if len(blockTraces) != 3 || blockTraces[firstTrigIdx].Error != "" || blockTraces[secondTrigIdx].Error != "" {
+		t.Fatalf("unexpected TraceBlockContext(2) results: %+v", blockTraces)
 	}
 }

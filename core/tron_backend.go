@@ -1566,6 +1566,7 @@ func traceTransactionInfoMatchesCanonical(got, canonical *corepb.TransactionInfo
 		gr.GetEnergyUsage() != cr.GetEnergyUsage() ||
 		gr.GetEnergyUsageTotal() != cr.GetEnergyUsageTotal() ||
 		gr.GetEnergyFee() != cr.GetEnergyFee() ||
+		gr.GetEnergyPenaltyTotal() != cr.GetEnergyPenaltyTotal() ||
 		gr.GetOriginEnergyUsage() != cr.GetOriginEnergyUsage() ||
 		gr.GetNetUsage() != cr.GetNetUsage() ||
 		gr.GetNetFee() != cr.GetNetFee() {
@@ -1617,10 +1618,11 @@ func (b *TronBackend) tryTraceTransactionAsOfTxNum(
 	txIndex int,
 	parentNum uint64,
 	parentRoot tcommon.Hash,
+	loadParentDP func() (*state.DynamicProperties, error),
 	session *archiveStateSession,
 	cfg *tracers.TraceConfig,
 ) (interface{}, bool, error) {
-	if txIndex <= 0 || block == nil || session == nil || session.reader == nil {
+	if txIndex <= 0 || block == nil || session == nil || session.reader == nil || loadParentDP == nil {
 		return nil, false, nil
 	}
 	txs := block.Transactions()
@@ -1658,15 +1660,17 @@ func (b *TronBackend) tryTraceTransactionAsOfTxNum(
 		return nil, false, nil
 	}
 
-	targetTxNum := txRange.BeginTxNum + uint64(txIndex) - 1
-	statedbJump, err := b.archiveExecutionStateAtTxNumInSession(parentRoot, block.Number(), session.reader, parentNum, targetTxNum, session)
+	// Load dynamic properties once at parentNum (block boundary) with parentBlock's
+	// header so prevBlockTime matches canonical applyBlock and hot-tail reads hit
+	// compact block-level owner caches instead of sub-block targetTxNum scans.
+	parentDP, err := loadParentDP()
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
 		return nil, false, nil
 	}
-	dpJump, err := b.executionDynamicPropertiesStrictFromKV(session.kvReader(b), statedbJump, block)
-	if err != nil {
-		return nil, false, nil
-	}
+	dpJump := parentDP.Copy()
 	if !publicNetHeadroomSafeForTxJump(dpJump, txs, txIndex) {
 		return nil, false, nil
 	}
@@ -1677,6 +1681,12 @@ func (b *TronBackend) tryTraceTransactionAsOfTxNum(
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}
+	}
+
+	targetTxNum := txRange.BeginTxNum + uint64(txIndex) - 1
+	statedbJump, err := b.archiveExecutionStateAtTxNumInSession(parentRoot, block.Number(), session.reader, parentNum, targetTxNum, session)
+	if err != nil {
+		return nil, false, nil
 	}
 
 	tracer, err := tracers.New(cfg)
@@ -1697,12 +1707,14 @@ func (b *TronBackend) tryTraceTransactionAsOfTxNum(
 		traceTxAsOfJumpFallbacksCounter.Inc(1)
 		return nil, false, nil
 	}
+	traceTxAsOfJumpHitsCounter.Inc(1)
 	res, gerr := tracer.GetResult()
 	if gerr != nil {
-		traceTxAsOfJumpFallbacksCounter.Inc(1)
-		return nil, false, nil
+		// Execution already matched the canonical receipt; surfacing a tracer
+		// error (e.g. callTracer/flatCallTracer on a non-VM TransferContract)
+		// directly avoids a redundant full-prefix replay that will fail identically.
+		return nil, true, gerr
 	}
-	traceTxAsOfJumpHitsCounter.Inc(1)
 	return res, true, nil
 }
 
@@ -1744,12 +1756,38 @@ func (b *TronBackend) TraceTransactionContext(ctx context.Context, hash tcommon.
 		return nil, err
 	}
 	defer session.Close()
-	parentRoot, err := session.executionRoot(parentNum, nil)
+	parentBlock, err := session.blockHeaderByNumber(b, parentNum)
+	if err != nil {
+		return nil, fmt.Errorf("load parent block %d for transaction trace: %w", parentNum, err)
+	}
+	parentRoot, err := session.executionRoot(parentNum, parentBlock)
 	if err != nil {
 		return nil, err
 	}
+	var (
+		parentState *state.StateDB
+		parentDP    *state.DynamicProperties
+	)
+	loadParentDP := func() (*state.DynamicProperties, error) {
+		if parentDP != nil {
+			return parentDP, nil
+		}
+		if parentState == nil {
+			var openErr error
+			parentState, openErr = b.archiveExecutionStateInSession(parentRoot, parentNum, session.reader, parentNum, session)
+			if openErr != nil {
+				return nil, openErr
+			}
+		}
+		loaded, dpErr := b.executionDynamicPropertiesStrictFromKV(session.kvReader(b), parentState, parentBlock)
+		if dpErr != nil {
+			return nil, dpErr
+		}
+		parentDP = loaded
+		return parentDP, nil
+	}
 	if txIndex > 0 {
-		res, handled, jumpErr := b.tryTraceTransactionAsOfTxNum(ctx, hash, block, txIndex, parentNum, parentRoot, session, cfg)
+		res, handled, jumpErr := b.tryTraceTransactionAsOfTxNum(ctx, hash, block, txIndex, parentNum, parentRoot, loadParentDP, session, cfg)
 		if jumpErr != nil {
 			return nil, jumpErr
 		}
@@ -1757,9 +1795,12 @@ func (b *TronBackend) TraceTransactionContext(ctx context.Context, hash tcommon.
 			return res, nil
 		}
 	}
-	statedbCopy, err := b.archiveExecutionStateInSession(parentRoot, parentNum, session.reader, parentNum, session)
-	if err != nil {
-		return nil, err
+	statedbCopy := parentState
+	if statedbCopy == nil {
+		statedbCopy, err = b.archiveExecutionStateInSession(parentRoot, parentNum, session.reader, parentNum, session)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if session.reader != nil {
 		stakeGuardVersion := forks.Version4822(b.chain.effectiveGenesisHash() == params.NileGenesisHash)
@@ -1767,9 +1808,12 @@ func (b *TronBackend) TraceTransactionContext(ctx context.Context, hash tcommon.
 			return nil, err
 		}
 	}
-	dp, err := b.executionDynamicPropertiesStrictFromKV(session.kvReader(b), statedbCopy, block)
-	if err != nil {
-		return nil, fmt.Errorf("load transaction trace dynamic properties: %w", err)
+	dp := parentDP
+	if dp == nil {
+		dp, err = b.executionDynamicPropertiesStrictFromKV(session.kvReader(b), statedbCopy, parentBlock)
+		if err != nil {
+			return nil, fmt.Errorf("load transaction trace dynamic properties: %w", err)
+		}
 	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -1854,7 +1898,11 @@ func (b *TronBackend) TraceBlockContext(ctx context.Context, block *types.Block,
 		return nil, err
 	}
 	defer session.Close()
-	parentRoot, err := session.executionRoot(parentNum, nil)
+	parentBlock, err := session.blockHeaderByNumber(b, parentNum)
+	if err != nil {
+		return nil, fmt.Errorf("load parent block %d for block trace: %w", parentNum, err)
+	}
+	parentRoot, err := session.executionRoot(parentNum, parentBlock)
 	if err != nil {
 		return nil, err
 	}
@@ -1868,7 +1916,7 @@ func (b *TronBackend) TraceBlockContext(ctx context.Context, block *types.Block,
 			return nil, err
 		}
 	}
-	dp, err := b.executionDynamicPropertiesStrictFromKV(session.kvReader(b), statedbCopy, block)
+	dp, err := b.executionDynamicPropertiesStrictFromKV(session.kvReader(b), statedbCopy, parentBlock)
 	if err != nil {
 		return nil, fmt.Errorf("load block trace dynamic properties: %w", err)
 	}
