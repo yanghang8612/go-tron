@@ -422,11 +422,18 @@ func CheckStageProgressOrder(rows map[StageID]StageProgress) []StageProgressOrde
 		return nil
 	}
 	var issues []StageProgressOrderIssue
-	pairs := append(StageProgressOrderPairs(), StageProgressOrderPair{
-		Downstream:      StageChainBlockExpiry,
-		Upstream:        StageFinish,
-		RequireUpstream: true,
-	})
+	pairs := append(StageProgressOrderPairs(),
+		StageProgressOrderPair{
+			Downstream:      StageChainBlockExpiry,
+			Upstream:        StageFinish,
+			RequireUpstream: true,
+		},
+		StageProgressOrderPair{
+			Downstream:      StageChainBlockExpiry,
+			Upstream:        StageTxLookup,
+			RequireUpstream: false,
+		},
+	)
 	for _, pair := range pairs {
 		downstream, downstreamOK := rows[pair.Downstream]
 		if !downstreamOK {

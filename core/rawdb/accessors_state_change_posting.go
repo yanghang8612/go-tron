@@ -374,18 +374,154 @@ func readLiveStateChangePosting(db StateKVLatestStore, key []byte, blockNum uint
 	return append([]byte(nil), value...), true, nil
 }
 
-// stateChangePostingV3Cursor lazily yields ascending candidate blocks in
-// [fromBlock, toBlock] from legacy v3 posting rows for hash.
+type postingActiveFrame struct {
+	blocks []uint64
+	idx    int
+}
+
+// postingFrameMerger maintains active decoded posting frames in ascending order
+// of their next unread block. When frames are disjoint, only the inline scratch
+// buffer is used (zero heap allocations).
+type postingFrameMerger struct {
+	scratch [StateChangePostingFrameRows]uint64
+	blocks  []uint64
+	idx     int
+	extra   []postingActiveFrame
+}
+
+func (m *postingFrameMerger) empty() bool {
+	return m.idx >= len(m.blocks) && len(m.extra) == 0
+}
+
+func (m *postingFrameMerger) spillInlineToHeap() {
+	if m.idx < len(m.blocks) {
+		rem := make([]uint64, len(m.blocks)-m.idx)
+		copy(rem, m.blocks[m.idx:])
+		m.pushHeap(postingActiveFrame{blocks: rem})
+		m.blocks = nil
+		m.idx = 0
+	}
+}
+
+func (m *postingFrameMerger) addDecoded(blocks []uint64, fromBlock, toBlock uint64) {
+	start := 0
+	for start < len(blocks) && blocks[start] < fromBlock {
+		start++
+	}
+	end := len(blocks)
+	for end > start && blocks[end-1] > toBlock {
+		end--
+	}
+	if start < end {
+		m.blocks = blocks[start:end]
+		m.idx = 0
+	} else {
+		m.blocks = nil
+		m.idx = 0
+	}
+}
+
+func (m *postingFrameMerger) peekMin() (uint64, bool) {
+	hasInline := m.idx < len(m.blocks)
+	hasHeap := len(m.extra) > 0
+	if !hasInline && !hasHeap {
+		return 0, false
+	}
+	if !hasHeap {
+		return m.blocks[m.idx], true
+	}
+	if !hasInline {
+		return m.extra[0].blocks[m.extra[0].idx], true
+	}
+	a := m.blocks[m.idx]
+	b := m.extra[0].blocks[m.extra[0].idx]
+	if a <= b {
+		return a, true
+	}
+	return b, true
+}
+
+func (m *postingFrameMerger) popMin() uint64 {
+	hasInline := m.idx < len(m.blocks)
+	hasHeap := len(m.extra) > 0
+	if hasInline && (!hasHeap || m.blocks[m.idx] <= m.extra[0].blocks[m.extra[0].idx]) {
+		v := m.blocks[m.idx]
+		m.idx++
+		if m.idx >= len(m.blocks) {
+			m.blocks = nil
+			m.idx = 0
+		}
+		return v
+	}
+	top := &m.extra[0]
+	v := top.blocks[top.idx]
+	top.idx++
+	if top.idx >= len(top.blocks) {
+		last := len(m.extra) - 1
+		m.extra[0] = m.extra[last]
+		m.extra[last] = postingActiveFrame{}
+		m.extra = m.extra[:last]
+		if len(m.extra) > 0 {
+			m.siftDown(0)
+		}
+	} else {
+		m.siftDown(0)
+	}
+	return v
+}
+
+func (m *postingFrameMerger) pushHeap(f postingActiveFrame) {
+	m.extra = append(m.extra, f)
+	m.siftUp(len(m.extra) - 1)
+}
+
+func (m *postingFrameMerger) siftUp(i int) {
+	for i > 0 {
+		p := (i - 1) / 2
+		if m.extra[p].blocks[m.extra[p].idx] <= m.extra[i].blocks[m.extra[i].idx] {
+			break
+		}
+		m.extra[p], m.extra[i] = m.extra[i], m.extra[p]
+		i = p
+	}
+}
+
+func (m *postingFrameMerger) siftDown(i int) {
+	n := len(m.extra)
+	for {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		smallest := left
+		if right := left + 1; right < n && m.extra[right].blocks[m.extra[right].idx] < m.extra[left].blocks[m.extra[left].idx] {
+			smallest = right
+		}
+		if m.extra[i].blocks[m.extra[i].idx] <= m.extra[smallest].blocks[m.extra[smallest].idx] {
+			break
+		}
+		m.extra[i], m.extra[smallest] = m.extra[smallest], m.extra[i]
+		i = smallest
+	}
+}
+
+// stateChangePostingV3Cursor lazily yields strictly ascending candidate blocks
+// in [fromBlock, toBlock] from legacy v3 posting rows for hash, merging
+// overlapping frames with a bounded lookahead horizon.
 type stateChangePostingV3Cursor struct {
-	ctx       context.Context
-	prefix    []byte
-	fromBlock uint64
-	toBlock   uint64
-	it        ethdb.Iterator
-	scratch   [StateChangePostingFrameRows]uint64
-	blocks    []uint64
-	idx       int
-	done      bool
+	ctx             context.Context
+	prefix          []byte
+	fromBlock       uint64
+	toBlock         uint64
+	it              ethdb.Iterator
+	merger          postingFrameMerger
+	hasPeek         bool
+	peekFirst       uint64
+	hasLastLoaded   bool
+	lastLoadedFirst uint64
+	hasYielded      bool
+	lastYielded     uint64
+	itDone          bool
 }
 
 func newStateChangePostingV3Cursor(ctx context.Context, db ethdb.Iteratee, hash [sha256.Size]byte, fromBlock, toBlock uint64) *stateChangePostingV3Cursor {
@@ -400,35 +536,26 @@ func newStateChangePostingV3Cursor(ctx context.Context, db ethdb.Iteratee, hash 
 }
 
 func (c *stateChangePostingV3Cursor) Close() {
+	c.hasPeek = false
 	if c.it != nil {
 		c.it.Release()
 		c.it = nil
 	}
 }
 
-func (c *stateChangePostingV3Cursor) Next() (uint64, bool, error) {
+func (c *stateChangePostingV3Cursor) peekNextKey() (uint64, bool, error) {
+	if c.hasPeek {
+		return c.peekFirst, true, nil
+	}
+	if c.itDone || c.it == nil {
+		return 0, false, nil
+	}
 	for {
-		for c.idx < len(c.blocks) {
-			b := c.blocks[c.idx]
-			c.idx++
-			if b < c.fromBlock {
-				continue
-			}
-			if b > c.toBlock {
-				c.done = true
-				c.blocks = nil
-				return 0, false, nil
-			}
-			return b, true, nil
-		}
-		if c.done || c.it == nil {
-			return 0, false, nil
-		}
 		if err := c.ctx.Err(); err != nil {
 			return 0, false, err
 		}
 		if !c.it.Next() {
-			c.done = true
+			c.itDone = true
 			if err := c.ctx.Err(); err != nil {
 				return 0, false, err
 			}
@@ -443,38 +570,97 @@ func (c *stateChangePostingV3Cursor) Next() (uint64, bool, error) {
 		}
 		first := binary.BigEndian.Uint64(key[len(c.prefix):])
 		if first > c.toBlock {
-			c.done = true
+			c.itDone = true
 			return 0, false, nil
 		}
-		blocks, err := decodeStateChangePostingInto(first, c.it.Value(), c.scratch[:0])
-		if err != nil {
-			return 0, false, err
-		}
-		c.blocks = blocks
-		c.idx = 0
+		c.hasPeek = true
+		c.peekFirst = first
+		return first, true, nil
 	}
 }
 
-// stateChangePostingV4Cursor lazily yields ascending candidate blocks in
-// [fromBlock, toBlock] from epoch-prefixed v4 posting rows for hash. It uses
+func (c *stateChangePostingV3Cursor) loadPeeked() error {
+	first := c.peekFirst
+	c.hasPeek = false
+	c.merger.spillInlineToHeap()
+	blocks, err := decodeStateChangePostingInto(first, c.it.Value(), c.merger.scratch[:0])
+	if err != nil {
+		return err
+	}
+	c.hasLastLoaded = true
+	c.lastLoadedFirst = first
+	c.merger.addDecoded(blocks, c.fromBlock, c.toBlock)
+	return nil
+}
+
+func (c *stateChangePostingV3Cursor) Next() (uint64, bool, error) {
+	for {
+		if c.merger.empty() {
+			_, ok, err := c.peekNextKey()
+			if err != nil {
+				return 0, false, err
+			}
+			if !ok {
+				return 0, false, nil
+			}
+			if err := c.loadPeeked(); err != nil {
+				return 0, false, err
+			}
+			continue
+		}
+		minB, _ := c.merger.peekMin()
+		if c.hasYielded && minB <= c.lastYielded {
+			c.merger.popMin()
+			continue
+		}
+		if !c.hasLastLoaded || minB > c.lastLoadedFirst {
+			nextFirst, ok, err := c.peekNextKey()
+			if err != nil {
+				return 0, false, err
+			}
+			if ok && nextFirst < minB {
+				if err := c.loadPeeked(); err != nil {
+					return 0, false, err
+				}
+				continue
+			}
+		}
+		b := c.merger.popMin()
+		if c.hasYielded && b == c.lastYielded {
+			continue
+		}
+		c.hasYielded = true
+		c.lastYielded = b
+		return b, true, nil
+	}
+}
+
+// stateChangePostingV4Cursor lazily yields strictly ascending candidate blocks
+// in [fromBlock, toBlock] from epoch-prefixed v4 posting rows for hash. It uses
 // epoch-jumping probes over stateChangePostingV4Prefix so unbounded queries
 // (e.g. toBlock == ^uint64(0)) touch only populated epochs (+1 probe) and
-// empty-v4 databases exit in a single seek.
+// empty-v4 databases exit in a single seek, while merging overlapping frames
+// within each epoch without speculatively opening the next epoch.
 type stateChangePostingV4Cursor struct {
-	ctx       context.Context
-	db        ethdb.Iteratee
-	hash      [sha256.Size]byte
-	fromBlock uint64
-	toBlock   uint64
-	nextEpoch uint64
-	maxEpoch  uint64
-	curEpoch  uint64
-	curPrefix []byte
-	it        ethdb.Iterator
-	scratch   [StateChangePostingFrameRows]uint64
-	blocks    []uint64
-	idx       int
-	done      bool
+	ctx             context.Context
+	db              ethdb.Iteratee
+	hash            [sha256.Size]byte
+	fromBlock       uint64
+	toBlock         uint64
+	nextEpoch       uint64
+	maxEpoch        uint64
+	curEpoch        uint64
+	curPrefix       []byte
+	it              ethdb.Iterator
+	merger          postingFrameMerger
+	hasPeek         bool
+	peekFirst       uint64
+	hasLastLoaded   bool
+	lastLoadedFirst uint64
+	hasYielded      bool
+	lastYielded     uint64
+	epochItDone     bool
+	done            bool
 }
 
 func newStateChangePostingV4Cursor(ctx context.Context, db ethdb.Iteratee, hash [sha256.Size]byte, fromBlock, toBlock uint64) *stateChangePostingV4Cursor {
@@ -490,6 +676,7 @@ func newStateChangePostingV4Cursor(ctx context.Context, db ethdb.Iteratee, hash 
 }
 
 func (c *stateChangePostingV4Cursor) Close() {
+	c.hasPeek = false
 	if c.it != nil {
 		c.it.Release()
 		c.it = nil
@@ -500,6 +687,10 @@ const stateChangePostingV4DirectEpochWindow = 4
 
 func (c *stateChangePostingV4Cursor) openNextEpoch() (bool, error) {
 	c.Close()
+	c.peekFirst = 0
+	c.hasLastLoaded = false
+	c.lastLoadedFirst = 0
+	c.epochItDone = false
 	for !c.done {
 		if err := c.ctx.Err(); err != nil {
 			return false, err
@@ -571,47 +762,28 @@ func (c *stateChangePostingV4Cursor) openNextEpoch() (bool, error) {
 	return false, nil
 }
 
-func (c *stateChangePostingV4Cursor) Next() (uint64, bool, error) {
+func (c *stateChangePostingV4Cursor) peekNextKeyInEpoch() (uint64, bool, error) {
+	if c.hasPeek {
+		return c.peekFirst, true, nil
+	}
+	if c.epochItDone || c.it == nil {
+		return 0, false, nil
+	}
 	for {
-		for c.idx < len(c.blocks) {
-			b := c.blocks[c.idx]
-			c.idx++
-			if StateChangePostingEpoch(b) != c.curEpoch {
-				return 0, false, fmt.Errorf("rawdb: v4 posting block %d crosses epoch %d", b, c.curEpoch)
-			}
-			if b < c.fromBlock {
-				continue
-			}
-			if b > c.toBlock {
-				c.done = true
-				c.blocks = nil
-				c.Close()
-				return 0, false, nil
-			}
-			return b, true, nil
-		}
-		if c.it == nil {
-			if c.done {
-				return 0, false, nil
-			}
-			opened, err := c.openNextEpoch()
-			if err != nil || !opened {
-				return 0, false, err
-			}
-		}
 		if err := c.ctx.Err(); err != nil {
 			return 0, false, err
 		}
 		if !c.it.Next() {
 			err := c.it.Error()
 			c.Close()
+			c.epochItDone = true
 			if err != nil {
 				return 0, false, err
 			}
 			if err := c.ctx.Err(); err != nil {
 				return 0, false, err
 			}
-			continue
+			return 0, false, nil
 		}
 		if err := c.ctx.Err(); err != nil {
 			return 0, false, err
@@ -626,15 +798,81 @@ func (c *stateChangePostingV4Cursor) Next() (uint64, bool, error) {
 		}
 		if first > c.toBlock {
 			c.done = true
+			c.epochItDone = true
 			c.Close()
 			return 0, false, nil
 		}
-		blocks, err := decodeStateChangePostingInto(first, c.it.Value(), c.scratch[:0])
-		if err != nil {
-			return 0, false, err
+		c.hasPeek = true
+		c.peekFirst = first
+		return first, true, nil
+	}
+}
+
+func (c *stateChangePostingV4Cursor) loadPeekedInEpoch() error {
+	first := c.peekFirst
+	c.hasPeek = false
+	c.merger.spillInlineToHeap()
+	blocks, err := decodeStateChangePostingInto(first, c.it.Value(), c.merger.scratch[:0])
+	if err != nil {
+		return err
+	}
+	if last := blocks[len(blocks)-1]; StateChangePostingEpoch(last) != c.curEpoch {
+		return fmt.Errorf("rawdb: v4 posting block %d crosses epoch %d", last, c.curEpoch)
+	}
+	c.hasLastLoaded = true
+	c.lastLoadedFirst = first
+	c.merger.addDecoded(blocks, c.fromBlock, c.toBlock)
+	return nil
+}
+
+func (c *stateChangePostingV4Cursor) Next() (uint64, bool, error) {
+	for {
+		if c.merger.empty() {
+			if c.it == nil || c.epochItDone {
+				if c.done {
+					return 0, false, nil
+				}
+				opened, err := c.openNextEpoch()
+				if err != nil || !opened {
+					return 0, false, err
+				}
+			}
+			_, ok, err := c.peekNextKeyInEpoch()
+			if err != nil {
+				return 0, false, err
+			}
+			if !ok {
+				continue
+			}
+			if err := c.loadPeekedInEpoch(); err != nil {
+				return 0, false, err
+			}
+			continue
 		}
-		c.blocks = blocks
-		c.idx = 0
+		minB, _ := c.merger.peekMin()
+		if c.hasYielded && minB <= c.lastYielded {
+			c.merger.popMin()
+			continue
+		}
+		if !c.hasLastLoaded || minB > c.lastLoadedFirst {
+			nextFirst, ok, err := c.peekNextKeyInEpoch()
+			if err != nil {
+				return 0, false, err
+			}
+			if ok && nextFirst < minB {
+				if err := c.loadPeekedInEpoch(); err != nil {
+					return 0, false, err
+				}
+				continue
+			}
+		}
+		b := c.merger.popMin()
+		if c.hasYielded && b == c.lastYielded {
+			continue
+		}
+		c.hasYielded = true
+		c.lastYielded = b
+		return b, true, nil
 	}
 }
 
@@ -1366,4 +1604,196 @@ func pruneStaleStateChangePostingIndex(ctx context.Context, db ethdb.KeyValueSto
 	}
 	report("directory-complete")
 	return result, nil
+}
+
+// CollectStateChangePostingHashesForBlocks gathers the deduplicated posting
+// key hashes touched by physical StateDomainChange rows in blockNums.
+func CollectStateChangePostingHashesForBlocks(db ethdb.Iteratee, blockNums []uint64) ([][sha256.Size]byte, error) {
+	if db == nil {
+		return nil, errors.New("rawdb: nil database for collecting state change posting hashes")
+	}
+	if len(blockNums) == 0 {
+		return nil, nil
+	}
+	var deduper stateChangePostingDeduper
+	deduper.Reset()
+	latestKeyScratch := make([]byte, 0, 128)
+	hashes := make([][sha256.Size]byte, 0, len(blockNums)*4)
+	for _, blockNum := range blockNums {
+		if err := iteratePhysicalStateDomainChangesBorrowed(db, blockNum, func(change *StateDomainChange) (bool, error) {
+			var err error
+			latestKeyScratch, err = appendStateDomainChangeLatestKey(latestKeyScratch[:0], change)
+			if err != nil {
+				return false, err
+			}
+			hash := stateChangePostingHash(latestKeyScratch)
+			if deduper.Seen(hash) {
+				return true, nil
+			}
+			hashes = append(hashes, hash)
+			return true, nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return hashes, nil
+}
+
+// TruncateStateChangePostingsAbove removes orphaned block heights strictly
+// greater than keepThrough from both v4 and legacy v3 posting frames for the
+// given key hashes. Frames starting above keepThrough are deleted; frames
+// starting at or below keepThrough whose last block exceeds keepThrough are
+// re-encoded in-place with only their blocks <= keepThrough.
+func TruncateStateChangePostingsAbove(db ethdb.KeyValueStore, keepThrough uint64, maxOrphanBlock uint64, hashes [][sha256.Size]byte) error {
+	if db == nil {
+		return errors.New("rawdb: nil database for state change posting truncation")
+	}
+	if len(hashes) == 0 || maxOrphanBlock <= keepThrough {
+		return nil
+	}
+	startEpoch := StateChangePostingEpoch(keepThrough)
+	endEpoch := StateChangePostingEpoch(maxOrphanBlock)
+
+	var v4Epochs []uint64
+	if endEpoch-startEpoch <= stateChangePostingV4DirectEpochWindow {
+		v4Epochs = make([]uint64, 0, endEpoch-startEpoch+1)
+		for epoch := startEpoch; ; epoch++ {
+			v4Epochs = append(v4Epochs, epoch)
+			if epoch == endEpoch {
+				break
+			}
+		}
+	} else {
+		nextEpoch := startEpoch
+		for nextEpoch <= endEpoch {
+			var start [8]byte
+			binary.BigEndian.PutUint64(start[:], nextEpoch)
+			probe := db.NewIterator(stateChangePostingV4Prefix, start[:])
+			hasNext := probe.Next()
+			if !hasNext {
+				err := probe.Error()
+				probe.Release()
+				if err != nil {
+					return err
+				}
+				break
+			}
+			key := bytes.Clone(probe.Key())
+			probeErr := probe.Error()
+			probe.Release()
+			if probeErr != nil {
+				return probeErr
+			}
+			isV4, foundEpoch, _, _, valid := parseStateChangePostingKey(key)
+			if !valid || !isV4 {
+				return fmt.Errorf("rawdb: malformed v4 state change posting key length %d", len(key))
+			}
+			if foundEpoch > endEpoch {
+				break
+			}
+			v4Epochs = append(v4Epochs, foundEpoch)
+			if foundEpoch >= stateChangePostingMaxEpoch || foundEpoch == endEpoch {
+				break
+			}
+			nextEpoch = foundEpoch + 1
+		}
+	}
+
+	batch := db.NewBatch()
+	defer batch.Close()
+	pendingOps := 0
+	flushBatch := func(force bool) error {
+		if pendingOps == 0 {
+			return nil
+		}
+		if !force && batch.ValueSize() < ethdb.IdealBatchSize && pendingOps < resetScanBatch {
+			return nil
+		}
+		if err := batch.Write(); err != nil {
+			return err
+		}
+		batch.Reset()
+		pendingOps = 0
+		return nil
+	}
+
+	var scratch [StateChangePostingFrameRows]uint64
+	truncatePrefix := func(hash [sha256.Size]byte, prefix []byte, isV4 bool, expectedEpoch uint64) error {
+		it := db.NewIterator(prefix, nil)
+		defer it.Release()
+		for it.Next() {
+			key := it.Key()
+			if len(key) != len(prefix)+8 || !bytes.HasPrefix(key, prefix) {
+				continue
+			}
+			firstBlock := binary.BigEndian.Uint64(key[len(prefix):])
+			if isV4 && StateChangePostingEpoch(firstBlock) != expectedEpoch {
+				return fmt.Errorf("rawdb: v4 posting key firstBlock %d mismatches epoch %d", firstBlock, expectedEpoch)
+			}
+			if firstBlock > keepThrough {
+				if err := batch.Delete(bytes.Clone(key)); err != nil {
+					return err
+				}
+				pendingOps++
+				continue
+			}
+			val := it.Value()
+			lastBlock, _, err := stateChangePostingLastBlock(firstBlock, val)
+			if err != nil {
+				return err
+			}
+			if isV4 && StateChangePostingEpoch(lastBlock) != expectedEpoch {
+				return fmt.Errorf("rawdb: v4 posting block %d crosses epoch %d", lastBlock, expectedEpoch)
+			}
+			if lastBlock <= keepThrough {
+				continue
+			}
+			blocks, err := decodeStateChangePostingInto(firstBlock, val, scratch[:0])
+			if err != nil {
+				return err
+			}
+			keptCount := 0
+			for keptCount < len(blocks) && blocks[keptCount] <= keepThrough {
+				keptCount++
+			}
+			if keptCount == 0 {
+				if err := batch.Delete(bytes.Clone(key)); err != nil {
+					return err
+				}
+				pendingOps++
+				continue
+			}
+			encoded, err := encodeStateChangePosting(blocks[:keptCount])
+			if err != nil {
+				return err
+			}
+			ObserveStateChangePostingWrite(hash)
+			if err := batch.Put(bytes.Clone(key), encoded); err != nil {
+				return err
+			}
+			ObserveStateChangePostingWrite(hash)
+			pendingOps++
+		}
+		return it.Error()
+	}
+
+	seen := make(map[[sha256.Size]byte]struct{}, len(hashes))
+	for _, hash := range hashes {
+		if _, dup := seen[hash]; dup {
+			continue
+		}
+		seen[hash] = struct{}{}
+		for _, epoch := range v4Epochs {
+			if err := truncatePrefix(hash, stateChangePostingV4EpochHashPrefix(epoch, hash), true, epoch); err != nil {
+				return err
+			}
+		}
+		if err := truncatePrefix(hash, stateChangePostingHashPrefix(hash), false, 0); err != nil {
+			return err
+		}
+		if err := flushBatch(false); err != nil {
+			return err
+		}
+	}
+	return flushBatch(true)
 }

@@ -151,8 +151,11 @@ func (bc *BlockChain) hydratePendingTxIndexLocked() error {
 		}
 	}
 	for n := start; n <= head.Number(); n++ {
-		blk := rawdb.ReadBlock(bc.chaindb, n)
-		if blk == nil {
+		blk, found, err := rawdb.ReadBlockStrict(bc.chaindb, n)
+		if err != nil {
+			return fmt.Errorf("tx lookup stage: read canonical block %d while hydrating pending tx index: %w", n, err)
+		}
+		if !found || blk == nil {
 			return fmt.Errorf("tx lookup stage: missing canonical block %d while hydrating pending tx index", n)
 		}
 		bc.pendingTxIndex.AddBlock(n, blk.Transactions())

@@ -417,6 +417,56 @@ func TestCheckStageProgressOrder(t *testing.T) {
 	}
 }
 
+func TestCheckStageProgressOrderChainBlockExpiryVsTxLookup(t *testing.T) {
+	hash10 := common.Hash{0x10}
+	hash10Alt := common.Hash{0x11}
+	hash20 := common.Hash{0x20}
+
+	// 1. ChainBlockExpiry ahead of TxLookup reports an ordering issue.
+	ahead := CheckStageProgressOrder(map[StageID]StageProgress{
+		StageFinish:           {Stage: StageFinish, BlockNum: 20, BlockHash: hash20, HasBlockHash: true},
+		StageTxLookup:         {Stage: StageTxLookup, BlockNum: 10, BlockHash: hash10, HasBlockHash: true},
+		StageChainBlockExpiry: {Stage: StageChainBlockExpiry, BlockNum: 12, BlockHash: common.Hash{0x12}, HasBlockHash: true},
+	})
+	if len(ahead) != 1 || ahead[0].String() != "ChainBlockExpiry=12 ahead of TxLookup=10" {
+		t.Fatalf("ahead issues = %+v, want ChainBlockExpiry=12 ahead of TxLookup=10", ahead)
+	}
+
+	// 2. ChainBlockExpiry == TxLookup with matching hash is valid (exclusive tail
+	// keeps block 10 readable so TxLookup=10 remains verifiable).
+	equal := CheckStageProgressOrder(map[StageID]StageProgress{
+		StageFinish:           {Stage: StageFinish, BlockNum: 20, BlockHash: hash20, HasBlockHash: true},
+		StageTxLookup:         {Stage: StageTxLookup, BlockNum: 10, BlockHash: hash10, HasBlockHash: true},
+		StageChainBlockExpiry: {Stage: StageChainBlockExpiry, BlockNum: 10, BlockHash: hash10, HasBlockHash: true},
+	})
+	if len(equal) != 0 {
+		t.Fatalf("equal height matching hash issues = %+v, want none", equal)
+	}
+
+	// 3. ChainBlockExpiry == TxLookup with mismatched hash reports hash mismatch.
+	mismatch := CheckStageProgressOrder(map[StageID]StageProgress{
+		StageFinish:           {Stage: StageFinish, BlockNum: 20, BlockHash: hash20, HasBlockHash: true},
+		StageTxLookup:         {Stage: StageTxLookup, BlockNum: 10, BlockHash: hash10, HasBlockHash: true},
+		StageChainBlockExpiry: {Stage: StageChainBlockExpiry, BlockNum: 10, BlockHash: hash10Alt, HasBlockHash: true},
+	})
+	wantMismatch := fmt.Sprintf("ChainBlockExpiry=10/%x hash does not match TxLookup=10/%x", hash10Alt, hash10)
+	if len(mismatch) != 1 || mismatch[0].String() != wantMismatch {
+		t.Fatalf("mismatch issues = %+v, want %q", mismatch, wantMismatch)
+	}
+
+	// 4. ChainBlockExpiry without TxLookup is tolerated (RequireUpstream=false),
+	// and a frozen historical StageStateHistoryIndex behind ChainBlockExpiry is
+	// not unconditionally rejected (e.g. when --history.enabled=false).
+	withoutTxLookup := CheckStageProgressOrder(map[StageID]StageProgress{
+		StageFinish:            {Stage: StageFinish, BlockNum: 20, BlockHash: hash20, HasBlockHash: true},
+		StageStateHistoryIndex: {Stage: StageStateHistoryIndex, BlockNum: 2, BlockHash: common.Hash{0x02}, HasBlockHash: true},
+		StageChainBlockExpiry:  {Stage: StageChainBlockExpiry, BlockNum: 8, BlockHash: common.Hash{0x08}, HasBlockHash: true},
+	})
+	if len(withoutTxLookup) != 0 {
+		t.Fatalf("without TxLookup issues = %+v, want none", withoutTxLookup)
+	}
+}
+
 func TestPlanStageProgressPipelineCursor(t *testing.T) {
 	var (
 		hashA = common.Hash{0x0a}

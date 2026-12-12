@@ -199,6 +199,15 @@ type Config struct {
 	// Genesis block #0 is always preserved in hot KV.
 	BlockExpiryWindow uint64
 
+	// DisableStateHistoryIndexExpiryGuard disables clamping rolling block
+	// expiry by the verified StageStateHistoryIndex watermark. It defaults to
+	// false so any datadir with a StageStateHistoryIndex row cannot expire
+	// blocks still needed to verify or advance that stage. Callers running
+	// with state history explicitly disabled (--history.enabled=false) set
+	// this true so a frozen historical StageStateHistoryIndex row left from
+	// an earlier run cannot permanently stall rolling block expiry.
+	DisableStateHistoryIndexExpiryGuard bool
+
 	// MetricsNamespace is the go-ethereum metrics prefix used for runner
 	// gauges. Default "chain/freezer/". Tests may override it to avoid
 	// sharing process-global metric names across parallel runners.
@@ -2244,8 +2253,11 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 				}
 			}
 		}
-		if _, err := r.expireRetainedAncient(uint64(solid), freezeTo); err != nil {
-			return 0, err
+		if _, expErr := r.expireRetainedAncient(uint64(solid), freezeTo); expErr != nil {
+			if !errors.Is(expErr, errRunnerStopping) {
+				r.blockExpiryErrors.Add(1)
+			}
+			return 0, expErr
 		}
 	}
 	if freezeFromN > 0 {
@@ -2313,9 +2325,15 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 		}
 		capExclusive = freezeFromN + r.cfg.V2SegmentBlocks
 		if r.blockExpiryEnabled() {
-			if expireTarget := r.computeBlockExpiryTarget(uint64(solid), freezeTo); capExclusive <= expireTarget {
+			expireTarget, expTargetErr := r.computeBlockExpiryTarget(uint64(solid), freezeTo)
+			if expTargetErr != nil {
+				r.blockExpiryErrors.Add(1)
+				log.Warn("Skipping direct block expiry due to unverified stage progress", "err", expTargetErr)
+				return 0, expTargetErr
+			}
+			if capExclusive <= expireTarget {
 				expired, expErr := r.expireDirectHotSegment(freezeFromN, capExclusive)
-				if expErr != nil {
+				if expErr != nil && !errors.Is(expErr, errRunnerStopping) {
 					r.blockExpiryErrors.Add(1)
 				}
 				return expired, expErr
@@ -2601,9 +2619,11 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 		return 0, err
 	}
 	if r.blockExpiryEnabled() {
-		if _, err := r.expireRetainedAncient(uint64(solid), freezeTo); err != nil {
-			r.blockExpiryErrors.Add(1)
-			return 0, err
+		if _, expErr := r.expireRetainedAncient(uint64(solid), freezeTo); expErr != nil {
+			if !errors.Is(expErr, errRunnerStopping) {
+				r.blockExpiryErrors.Add(1)
+			}
+			return 0, expErr
 		}
 	}
 	if err := r.checkStopping(); err != nil {
@@ -3050,19 +3070,26 @@ func (r *Runner) pruneFrozenBlockHashes(upTo uint64) error {
 	return nil
 }
 
-func (r *Runner) verifiedFinishStageBlock() (uint64, bool, error) {
+func (r *Runner) verifiedStageBlock(stage rawdb.StageID) (uint64, bool, error) {
 	if r == nil || r.chain == nil || r.chain.DB() == nil {
 		return 0, false, nil
 	}
 	block, ok, err := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(
 		r.chain.DB(),
-		rawdb.StageFinish,
+		stage,
 		r.chain.ReadBlockHashByNumberStrict,
 	)
 	if err != nil {
-		return 0, ok, fmt.Errorf("freezer: %w", err)
+		return 0, false, fmt.Errorf("freezer: %w", err)
 	}
-	return block, ok, nil
+	if !ok {
+		return 0, false, nil
+	}
+	return block, true, nil
+}
+
+func (r *Runner) verifiedFinishStageBlock() (uint64, bool, error) {
+	return r.verifiedStageBlock(rawdb.StageFinish)
 }
 
 func (r *Runner) writeChainFreezerStage(blockNum uint64) (bool, error) {

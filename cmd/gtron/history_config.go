@@ -180,6 +180,13 @@ func blockExpiryWindow(cfg *params.ChainConfig) uint64 {
 	return cfg.EffectiveBlockPruneWindow()
 }
 
+// disableStateHistoryIndexExpiryGuard reports whether rolling block expiry
+// should bypass the StageStateHistoryIndex watermark guard because state
+// history capture is explicitly disabled (--history.enabled=false).
+func disableStateHistoryIndexExpiryGuard(cfg *params.ChainConfig) bool {
+	return cfg != nil && !cfg.HistoryEnabled
+}
+
 // shouldEnableChainFreezerTailPruner returns false now that Erigon 3.5-aligned
 // full and minimal modes expire historical blocks directly via the chain
 // freezer's BlockExpiryWindow without requiring cold chain-freezer snapshots.

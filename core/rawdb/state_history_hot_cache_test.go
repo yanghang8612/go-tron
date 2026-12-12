@@ -354,3 +354,690 @@ func TestStateHistorySolidPostingCacheHitAbsenceAndExtension(t *testing.T) {
 		t.Fatalf("keyExt extension mismatch: %+v", res2[string(keyExt)])
 	}
 }
+
+func makeSlotKey32(n uint64) []byte {
+	k := make([]byte, 32)
+	binary.BigEndian.PutUint64(k[24:], n)
+	return k
+}
+
+func assertStateDomainChangeParity(t *testing.T, label string, got, want *StateDomainChange) {
+	t.Helper()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s mismatch:\n got=%+v\nwant=%+v", label, got, want)
+	}
+}
+
+func TestStateHistoryHotTailLargeOwnerPrefixPreservationKeyAndByteLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		numKeys   int
+		valBytes  int
+		probeIdxs []int // 1-based indices to verify
+	}{
+		{
+			name:      "512-key-limit",
+			numKeys:   600,
+			valBytes:  32,
+			probeIdxs: []int{1, 2, 256, 511, 512, 513, 514, 600},
+		},
+		{
+			name:      "128KiB-byte-limit-under-512-keys",
+			numKeys:   60,
+			valBytes:  4096, // ~31 keys fit in 128 KiB, triggering byte limit well below 512 keys
+			probeIdxs: []int{1, 2, 16, 30, 31, 32, 33, 60},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &historyViewTestFactory{KeyValueStore: NewMemoryDatabase()}
+			defer f.KeyValueStore.Close()
+
+			owner := common.Address{0x41, 0x31}
+			rows := make([]*StateDomainChange, 0, tc.numKeys)
+			for i := 1; i <= tc.numKeys; i++ {
+				rows = append(rows, &StateDomainChange{
+					BlockNum: 2, Seq: uint64(i), TxNum: 100 + uint64(i),
+					FlatDomain: StateFlatDomainKVLatest, Owner: owner, Generation: 1, Domain: kvdomains.ContractStorage,
+					Key:        makeSlotKey32(uint64(i)),
+					PrevExists: true, Prev: bytes.Repeat([]byte{byte(i)}, tc.valBytes),
+				})
+			}
+			if err := WriteStateDomainChangeBlockRows(f, rows); err != nil {
+				t.Fatal(err)
+			}
+			if err := WriteStageProgressWithHash(f, StageStateHistoryIndex, 1, common.Hash{1}); err != nil {
+				t.Fatal(err)
+			}
+
+			rawView, relRaw, err := AcquireStateHistoryReadView(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer relRaw()
+
+			query := func(r StateKVHistoryReader, k []byte) *StateDomainChange {
+				t.Helper()
+				row, err := ReadFirstStateDomainChangeByKeyBlockRange(r, 1, 2, 100, 2000, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, k)
+				if err != nil {
+					t.Fatalf("query key %x: %v", k, err)
+				}
+				return row
+			}
+
+			hotCache := NewStateHistoryHotTailCache()
+			absentKey := makeSlotKey32(999999)
+
+			// Request 1: absent key triggers full scan & publishes reqSummary, then probe keys hit reqSummary + backfill keyBlocks.
+			v1Raw, rel1, err := AcquireStateHistoryReadView(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rel1()
+			c1 := &hotCacheCountingView{StateHistoryReadView: v1Raw}
+			req1 := WithStateHistoryQueryTailCacheWithHotCache(context.Background(), c1, hotCache, 0)
+			if got := query(req1, absentKey); got != nil {
+				t.Fatalf("req1 absent key got %+v, want nil", got)
+			}
+			csAfterWarm := c1.changeSets
+			for _, idx := range tc.probeIdxs {
+				k := makeSlotKey32(uint64(idx))
+				want := query(rawView, k)
+				if want == nil || want.Seq != uint64(idx) {
+					t.Fatalf("oracle idx=%d got %+v", idx, want)
+				}
+				got := query(req1, k)
+				assertStateDomainChangeParity(t, "req1", got, want)
+			}
+			if c1.changeSets != csAfterWarm {
+				t.Fatalf("expected req1 probes to hit per-request summary with 0 extra changeset scans, got delta %d", c1.changeSets-csAfterWarm)
+			}
+
+			// Request 2: fresh view sharing hotCache must match uncached oracle from keyBlocks with zero chunk/span reads.
+			v2Raw, rel2, err := AcquireStateHistoryReadView(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rel2()
+			c2 := &hotCacheCountingView{StateHistoryReadView: v2Raw}
+			req2 := WithStateHistoryQueryTailCacheWithHotCache(context.Background(), c2, hotCache, 0)
+			if got := query(req2, absentKey); got != nil {
+				t.Fatalf("req2 absent key got %+v, want nil", got)
+			}
+			for _, idx := range tc.probeIdxs {
+				k := makeSlotKey32(uint64(idx))
+				want := query(rawView, k)
+				got := query(req2, k)
+				assertStateDomainChangeParity(t, "req2", got, want)
+			}
+			if c2.chunkGets != 0 || c2.ownerSpanGets != 0 {
+				t.Fatalf("expected 0 chunk/span reads on req2 keyBlocks hit, got chunks=%d spans=%d", c2.chunkGets, c2.ownerSpanGets)
+			}
+		})
+	}
+}
+
+func TestStateHistoryHotTailLargeOwnerSameKeyMultipleUpdates(t *testing.T) {
+	f := &historyViewTestFactory{KeyValueStore: NewMemoryDatabase()}
+	defer f.KeyValueStore.Close()
+
+	owner := common.Address{0x41, 0x32}
+	keyEarlyTwice := makeSlotKey32(1)
+	keySpanThreshold := makeSlotKey32(2)
+	keyLateTwice := makeSlotKey32(520)
+
+	var rows []*StateDomainChange
+	seq := uint64(1)
+	addRow := func(k []byte, prevByte byte) {
+		rows = append(rows, &StateDomainChange{
+			BlockNum: 2, Seq: seq, TxNum: 100 + seq,
+			FlatDomain: StateFlatDomainKVLatest, Owner: owner, Generation: 1, Domain: kvdomains.ContractStorage,
+			Key: k, PrevExists: true, Prev: bytes.Repeat([]byte{prevByte}, 32),
+		})
+		seq++
+	}
+
+	// Keys 1..512 before threshold, with keyEarlyTwice updated again at seq 5.
+	addRow(keyEarlyTwice, 0x01)
+	addRow(keySpanThreshold, 0x02)
+	for i := 3; i <= 512; i++ {
+		if i == 5 {
+			addRow(keyEarlyTwice, 0xe5) // duplicate update before threshold
+		}
+		addRow(makeSlotKey32(uint64(i)), byte(i))
+	}
+	// Keys 513..600 after threshold, including updates to keySpanThreshold and keyLateTwice.
+	for i := 513; i <= 600; i++ {
+		addRow(makeSlotKey32(uint64(i)), byte(i))
+		if i == 550 {
+			addRow(keySpanThreshold, 0xf5) // second update after threshold
+		}
+		if i == 580 {
+			addRow(keyLateTwice, 0xf8) // second update after threshold
+		}
+	}
+
+	if err := WriteStateDomainChangeBlockRows(f, rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteStageProgressWithHash(f, StageStateHistoryIndex, 1, common.Hash{1}); err != nil {
+		t.Fatal(err)
+	}
+
+	rawView, relRaw, err := AcquireStateHistoryReadView(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relRaw()
+
+	query := func(r StateKVHistoryReader, k []byte) *StateDomainChange {
+		t.Helper()
+		row, err := ReadFirstStateDomainChangeByKeyBlockRange(r, 1, 2, 100, 2000, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+
+	hotCache := NewStateHistoryHotTailCache()
+	for _, reqNum := range []int{1, 2} {
+		vRaw, rel, err := AcquireStateHistoryReadView(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := WithStateHistoryQueryTailCacheWithHotCache(context.Background(), vRaw, hotCache, 0)
+		if reqNum == 1 {
+			if got := query(req, makeSlotKey32(999999)); got != nil {
+				_ = rel()
+				t.Fatalf("absent key got %+v", got)
+			}
+		}
+		for _, tc := range []struct {
+			name     string
+			key      []byte
+			wantPrev byte
+		}{
+			{"early-twice", keyEarlyTwice, 0x01},
+			{"span-threshold", keySpanThreshold, 0x02},
+			{"late-twice", keyLateTwice, byte(520 & 0xff)},
+		} {
+			want := query(rawView, tc.key)
+			got := query(req, tc.key)
+			assertStateDomainChangeParity(t, tc.name, got, want)
+			if got == nil || got.Prev[0] != tc.wantPrev {
+				_ = rel()
+				t.Fatalf("req%d %s got=%+v want prev byte 0x%x", reqNum, tc.name, got, tc.wantPrev)
+			}
+		}
+		_ = rel()
+	}
+}
+
+func TestStateHistoryHotTailMultiBlockCombinations(t *testing.T) {
+	t.Run("compact-large-compact", func(t *testing.T) {
+		f := &historyViewTestFactory{KeyValueStore: NewMemoryDatabase()}
+		defer f.KeyValueStore.Close()
+		owner := common.Address{0x41, 0x33}
+
+		// Block 2: compact (keys 1..10)
+		var b2 []*StateDomainChange
+		for i := 1; i <= 10; i++ {
+			b2 = append(b2, &StateDomainChange{
+				BlockNum: 2, Seq: uint64(i), TxNum: 200 + uint64(i),
+				FlatDomain: StateFlatDomainKVLatest, Owner: owner, Generation: 1, Domain: kvdomains.ContractStorage,
+				Key: makeSlotKey32(uint64(i)), PrevExists: true, Prev: []byte{2, byte(i)},
+			})
+		}
+		// Block 3: large (keys 5..604, overlapping 5..10 with block 2, early 11..516, late 517..604)
+		var b3 []*StateDomainChange
+		for i := 1; i <= 600; i++ {
+			kNum := uint64(i + 4)
+			b3 = append(b3, &StateDomainChange{
+				BlockNum: 3, Seq: uint64(i), TxNum: 300 + uint64(i),
+				FlatDomain: StateFlatDomainKVLatest, Owner: owner, Generation: 1, Domain: kvdomains.ContractStorage,
+				Key: makeSlotKey32(kNum), PrevExists: true, Prev: []byte{3, byte(kNum)},
+			})
+		}
+		// Block 4: compact (keys 1, 20, 550 overlapping earlier blocks + new keys 701..705)
+		var b4 []*StateDomainChange
+		for idx, kNum := range []uint64{1, 20, 550, 701, 702, 703, 704, 705} {
+			b4 = append(b4, &StateDomainChange{
+				BlockNum: 4, Seq: uint64(idx + 1), TxNum: 1000 + uint64(idx+1),
+				FlatDomain: StateFlatDomainKVLatest, Owner: owner, Generation: 1, Domain: kvdomains.ContractStorage,
+				Key: makeSlotKey32(kNum), PrevExists: true, Prev: []byte{4, byte(kNum)},
+			})
+		}
+		for _, rows := range [][]*StateDomainChange{b2, b3, b4} {
+			if err := WriteStateDomainChangeBlockRows(f, rows); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := WriteStageProgressWithHash(f, StageStateHistoryIndex, 1, common.Hash{1}); err != nil {
+			t.Fatal(err)
+		}
+
+		rawView, relRaw, err := AcquireStateHistoryReadView(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer relRaw()
+
+		hotCache := NewStateHistoryHotTailCache()
+		probeKeys := []uint64{1, 5, 10, 11, 20, 515, 516, 517, 550, 604, 701, 705, 9999}
+		for _, reqNum := range []int{1, 2} {
+			vRaw, rel, err := AcquireStateHistoryReadView(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := &hotCacheCountingView{StateHistoryReadView: vRaw}
+			req := WithStateHistoryQueryTailCacheWithHotCache(context.Background(), c, hotCache, 0)
+			if reqNum == 1 {
+				got, err := ReadFirstStateDomainChangeByKeyBlockRange(req, 1, 4, 100, 2000, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, makeSlotKey32(888888))
+				if err != nil || got != nil {
+					_ = rel()
+					t.Fatalf("req1 warm absent got=%+v err=%v", got, err)
+				}
+			}
+			csAfter := c.changeSets
+			for _, kNum := range probeKeys {
+				k := makeSlotKey32(kNum)
+				want, err := ReadFirstStateDomainChangeByKeyBlockRange(rawView, 1, 4, 100, 2000, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, k)
+				if err != nil {
+					_ = rel()
+					t.Fatal(err)
+				}
+				got, err := ReadFirstStateDomainChangeByKeyBlockRange(req, 1, 4, 100, 2000, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, k)
+				if err != nil {
+					_ = rel()
+					t.Fatal(err)
+				}
+				assertStateDomainChangeParity(t, "compact-large-compact", got, want)
+			}
+			if reqNum == 1 && c.changeSets != csAfter {
+				_ = rel()
+				t.Fatalf("req1 expected 0 extra changeset scans from summary, got %d", c.changeSets-csAfter)
+			}
+			_ = rel()
+		}
+	})
+
+	t.Run("large-then-large", func(t *testing.T) {
+		f := &historyViewTestFactory{KeyValueStore: NewMemoryDatabase()}
+		defer f.KeyValueStore.Close()
+		owner := common.Address{0x41, 0x34}
+
+		var b2, b3 []*StateDomainChange
+		for i := 1; i <= 600; i++ {
+			b2 = append(b2, &StateDomainChange{
+				BlockNum: 2, Seq: uint64(i), TxNum: 200 + uint64(i),
+				FlatDomain: StateFlatDomainKVLatest, Owner: owner, Generation: 1, Domain: kvdomains.ContractStorage,
+				Key: makeSlotKey32(uint64(i)), PrevExists: true, Prev: []byte{2, byte(i)},
+			})
+			// Block 3 overlaps 301..600 and adds new keys 601..900 (first 300 overlap, next 212 before threshold, rest after threshold).
+			kNum := uint64(i + 300)
+			b3 = append(b3, &StateDomainChange{
+				BlockNum: 3, Seq: uint64(i), TxNum: 1000 + uint64(i),
+				FlatDomain: StateFlatDomainKVLatest, Owner: owner, Generation: 1, Domain: kvdomains.ContractStorage,
+				Key: makeSlotKey32(kNum), PrevExists: true, Prev: []byte{3, byte(kNum)},
+			})
+		}
+		if err := WriteStateDomainChangeBlockRows(f, b2); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteStateDomainChangeBlockRows(f, b3); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteStageProgressWithHash(f, StageStateHistoryIndex, 1, common.Hash{1}); err != nil {
+			t.Fatal(err)
+		}
+
+		rawView, relRaw, err := AcquireStateHistoryReadView(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer relRaw()
+
+		hotCache := NewStateHistoryHotTailCache()
+		probeKeys := []uint64{1, 300, 301, 512, 513, 600, 601, 811, 812, 813, 900, 9999}
+		for _, reqNum := range []int{1, 2} {
+			vRaw, rel, err := AcquireStateHistoryReadView(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := WithStateHistoryQueryTailCacheWithHotCache(context.Background(), vRaw, hotCache, 0)
+			if reqNum == 1 {
+				got, err := ReadFirstStateDomainChangeByKeyBlockRange(req, 1, 3, 100, 2000, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, makeSlotKey32(888888))
+				if err != nil || got != nil {
+					_ = rel()
+					t.Fatalf("req1 warm absent got=%+v err=%v", got, err)
+				}
+			}
+			for _, kNum := range probeKeys {
+				k := makeSlotKey32(kNum)
+				want, err := ReadFirstStateDomainChangeByKeyBlockRange(rawView, 1, 3, 100, 2000, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, k)
+				if err != nil {
+					_ = rel()
+					t.Fatal(err)
+				}
+				got, err := ReadFirstStateDomainChangeByKeyBlockRange(req, 1, 3, 100, 2000, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, k)
+				if err != nil {
+					_ = rel()
+					t.Fatal(err)
+				}
+				assertStateDomainChangeParity(t, "large-then-large", got, want)
+			}
+			_ = rel()
+		}
+	})
+
+	t.Run("cached-compact-subblock-boundary-then-large", func(t *testing.T) {
+		f := &historyViewTestFactory{KeyValueStore: NewMemoryDatabase()}
+		defer f.KeyValueStore.Close()
+		owner := common.Address{0x41, 0x35}
+
+		// Block 2: compact with TxNum 201..210.
+		var b2 []*StateDomainChange
+		for i := 1; i <= 10; i++ {
+			b2 = append(b2, &StateDomainChange{
+				BlockNum: 2, Seq: uint64(i), TxNum: 200 + uint64(i),
+				FlatDomain: StateFlatDomainKVLatest, Owner: owner, Generation: 1, Domain: kvdomains.ContractStorage,
+				Key: makeSlotKey32(uint64(i)), PrevExists: true, Prev: []byte{2, byte(i)},
+			})
+		}
+		// Block 3: large with TxNum 301..900, touching keys 1..600.
+		var b3 []*StateDomainChange
+		for i := 1; i <= 600; i++ {
+			b3 = append(b3, &StateDomainChange{
+				BlockNum: 3, Seq: uint64(i), TxNum: 300 + uint64(i),
+				FlatDomain: StateFlatDomainKVLatest, Owner: owner, Generation: 1, Domain: kvdomains.ContractStorage,
+				Key: makeSlotKey32(uint64(i)), PrevExists: true, Prev: []byte{3, byte(i)},
+			})
+		}
+		if err := WriteStateDomainChangeBlockRows(f, b2); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteStateDomainChangeBlockRows(f, b3); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteStageProgressWithHash(f, StageStateHistoryIndex, 1, common.Hash{1}); err != nil {
+			t.Fatal(err)
+		}
+
+		rawView, relRaw, err := AcquireStateHistoryReadView(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer relRaw()
+
+		hotCache := NewStateHistoryHotTailCache()
+		// Step 1: Warm Block 2 into ownerBlocks with a full-block query (1..2).
+		vWarm, relWarm, err := AcquireStateHistoryReadView(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		warmReq := WithStateHistoryQueryTailCacheWithHotCache(context.Background(), vWarm, hotCache, 0)
+		if got, err := ReadFirstStateDomainChangeByKeyBlockRange(warmReq, 1, 2, 100, 300, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, makeSlotKey32(1)); err != nil || got == nil || got.BlockNum != 2 {
+			_ = relWarm()
+			t.Fatalf("warm block 2 failed: got=%+v err=%v", got, err)
+		}
+		_ = relWarm()
+
+		// Step 2: Query blocks 1..3 with sub-block targetTxNum=205 (straddles cached compact Block 2!).
+		// Must abandon reqSummary so Block 2's in-window keys (6..10) are NOT omitted from a published summary.
+		for _, reqNum := range []int{1, 2} {
+			vRaw, rel, err := AcquireStateHistoryReadView(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := WithStateHistoryQueryTailCacheWithHotCache(context.Background(), vRaw, hotCache, 0)
+			if _, err := ReadFirstStateDomainChangeByKeyBlockRange(req, 1, 3, 205, 1000, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, makeSlotKey32(999999)); err != nil {
+				_ = rel()
+				t.Fatal(err)
+			}
+			// Verify reqSummary was NOT published on the sub-block request.
+			if tv, ok := req.(*stateHistoryQueryTailView); ok {
+				tv.mu.Lock()
+				hasSummary := tv.ownerTailFirst[owner] != nil
+				tv.mu.Unlock()
+				if hasSummary {
+					_ = rel()
+					t.Fatalf("req%d published incomplete reqSummary across sub-block compact boundary", reqNum)
+				}
+			}
+			for _, kNum := range []uint64{1, 5, 6, 8, 10, 11, 512, 513, 600} {
+				k := makeSlotKey32(kNum)
+				want, err := ReadFirstStateDomainChangeByKeyBlockRange(rawView, 1, 3, 205, 1000, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, k)
+				if err != nil {
+					_ = rel()
+					t.Fatal(err)
+				}
+				got, err := ReadFirstStateDomainChangeByKeyBlockRange(req, 1, 3, 205, 1000, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, k)
+				if err != nil {
+					_ = rel()
+					t.Fatal(err)
+				}
+				assertStateDomainChangeParity(t, "subblock-compact-then-large", got, want)
+			}
+			_ = rel()
+		}
+	})
+}
+
+func TestStateHistoryHotTailPartialTxWindowStraddlingLargeBlock(t *testing.T) {
+	f := &historyViewTestFactory{KeyValueStore: NewMemoryDatabase()}
+	defer f.KeyValueStore.Close()
+	owner := common.Address{0x41, 0x36}
+
+	// Block 2: 600 keys with TxNum 201..800, plus key 2 updated again at TxNum 750.
+	var rows []*StateDomainChange
+	seq := uint64(1)
+	for i := 1; i <= 600; i++ {
+		rows = append(rows, &StateDomainChange{
+			BlockNum: 2, Seq: seq, TxNum: 200 + uint64(i),
+			FlatDomain: StateFlatDomainKVLatest, Owner: owner, Generation: 1, Domain: kvdomains.ContractStorage,
+			Key: makeSlotKey32(uint64(i)), PrevExists: true, Prev: []byte{0x10, byte(i)},
+		})
+		seq++
+	}
+	rows = append(rows, &StateDomainChange{
+		BlockNum: 2, Seq: seq, TxNum: 850,
+		FlatDomain: StateFlatDomainKVLatest, Owner: owner, Generation: 1, Domain: kvdomains.ContractStorage,
+		Key: makeSlotKey32(2), PrevExists: true, Prev: []byte{0x20, 2},
+	})
+	if err := WriteStateDomainChangeBlockRows(f, rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteStageProgressWithHash(f, StageStateHistoryIndex, 1, common.Hash{1}); err != nil {
+		t.Fatal(err)
+	}
+
+	rawView, relRaw, err := AcquireStateHistoryReadView(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relRaw()
+
+	hotCache := NewStateHistoryHotTailCache()
+	probeKeys := []uint64{1, 2, 199, 200, 201, 512, 513, 600, 9999}
+
+	// Request 1: partial lower TxNum window (400, 900] straddling the large block.
+	v1Raw, rel1, err := AcquireStateHistoryReadView(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req1 := WithStateHistoryQueryTailCacheWithHotCache(context.Background(), v1Raw, hotCache, 0)
+	if got, err := ReadFirstStateDomainChangeByKeyBlockRange(req1, 1, 2, 400, 900, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, makeSlotKey32(9999)); err != nil || got != nil {
+		_ = rel1()
+		t.Fatalf("partial lower warm absent got=%+v err=%v", got, err)
+	}
+	if tv, ok := req1.(*stateHistoryQueryTailView); ok {
+		tv.mu.Lock()
+		hasSummary := tv.ownerTailFirst[owner] != nil
+		tv.mu.Unlock()
+		if hasSummary {
+			_ = rel1()
+			t.Fatal("partial lower TxNum window published reqSummary")
+		}
+	}
+	for _, kNum := range probeKeys {
+		k := makeSlotKey32(kNum)
+		want, err := ReadFirstStateDomainChangeByKeyBlockRange(rawView, 1, 2, 400, 900, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, k)
+		if err != nil {
+			_ = rel1()
+			t.Fatal(err)
+		}
+		got, err := ReadFirstStateDomainChangeByKeyBlockRange(req1, 1, 2, 400, 900, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, k)
+		if err != nil {
+			_ = rel1()
+			t.Fatal(err)
+		}
+		assertStateDomainChangeParity(t, "partial-lower", got, want)
+	}
+	_ = rel1()
+
+	// Request 2: partial upper TxNum window (100, 400] straddling the large block.
+	v2Raw, rel2, err := AcquireStateHistoryReadView(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req2 := WithStateHistoryQueryTailCacheWithHotCache(context.Background(), v2Raw, hotCache, 0)
+	if got, err := ReadFirstStateDomainChangeByKeyBlockRange(req2, 1, 2, 100, 400, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, makeSlotKey32(9999)); err != nil || got != nil {
+		_ = rel2()
+		t.Fatalf("partial upper warm absent got=%+v err=%v", got, err)
+	}
+	if tv, ok := req2.(*stateHistoryQueryTailView); ok {
+		tv.mu.Lock()
+		hasSummary := tv.ownerTailFirst[owner] != nil
+		tv.mu.Unlock()
+		if hasSummary {
+			_ = rel2()
+			t.Fatal("partial upper TxNum window published reqSummary")
+		}
+	}
+	for _, kNum := range probeKeys {
+		k := makeSlotKey32(kNum)
+		want, err := ReadFirstStateDomainChangeByKeyBlockRange(rawView, 1, 2, 100, 400, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, k)
+		if err != nil {
+			_ = rel2()
+			t.Fatal(err)
+		}
+		got, err := ReadFirstStateDomainChangeByKeyBlockRange(req2, 1, 2, 100, 400, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, k)
+		if err != nil {
+			_ = rel2()
+			t.Fatal(err)
+		}
+		assertStateDomainChangeParity(t, "partial-upper", got, want)
+	}
+	_ = rel2()
+
+	// Request 3: full window (100, 900] sharing the SAME hotCache proves keySlots was never poisoned by Requests 1 or 2.
+	v3Raw, rel3, err := AcquireStateHistoryReadView(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel3()
+	req3 := WithStateHistoryQueryTailCacheWithHotCache(context.Background(), v3Raw, hotCache, 0)
+	for _, kNum := range probeKeys {
+		k := makeSlotKey32(kNum)
+		want, err := ReadFirstStateDomainChangeByKeyBlockRange(rawView, 1, 2, 100, 900, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := ReadFirstStateDomainChangeByKeyBlockRange(req3, 1, 2, 100, 900, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertStateDomainChangeParity(t, "full-after-partial", got, want)
+	}
+}
+
+func TestStateHistoryHotTailSummaryOverflowDuringPrefixSpill(t *testing.T) {
+	f := &historyViewTestFactory{KeyValueStore: NewMemoryDatabase()}
+	defer f.KeyValueStore.Close()
+	owner := common.Address{0x41, 0x37}
+
+	// Populate 32 preceding compact blocks with 510 unique keys each (32 * 510 = 16,320 rows,
+	// just under stateHistoryQueryTailRows = 16,384), so ensureReqSummary() succeeds and fills
+	// reqSummary to 16,320 rows.
+	nextKeyID := uint64(1)
+	nextTx := uint64(1000)
+	for block := uint64(2); block <= 33; block++ {
+		rows := make([]*StateDomainChange, 0, 510)
+		for seq := uint64(1); seq <= 510; seq++ {
+			rows = append(rows, &StateDomainChange{
+				BlockNum: block, Seq: seq, TxNum: nextTx,
+				FlatDomain: StateFlatDomainKVLatest, Owner: owner, Generation: 1, Domain: kvdomains.ContractStorage,
+				Key: makeSlotKey32(nextKeyID), PrevExists: true, Prev: []byte{byte(block), byte(seq)},
+			})
+			nextKeyID++
+			nextTx++
+		}
+		if err := WriteStateDomainChangeBlockRows(f, rows); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Block 34: large block with 600 unique keys (> 512). When row 513 spills the 512-key
+	// prefix of block 34 into reqSummary, 16,320 + 65 > 16,384 triggers budget abandonment mid-spill.
+	largeFirstKeyID := nextKeyID
+	largeRows := make([]*StateDomainChange, 0, 600)
+	for seq := uint64(1); seq <= 600; seq++ {
+		largeRows = append(largeRows, &StateDomainChange{
+			BlockNum: 34, Seq: seq, TxNum: nextTx,
+			FlatDomain: StateFlatDomainKVLatest, Owner: owner, Generation: 1, Domain: kvdomains.ContractStorage,
+			Key: makeSlotKey32(nextKeyID), PrevExists: true, Prev: []byte{34, byte(seq)},
+		})
+		nextKeyID++
+		nextTx++
+	}
+	if err := WriteStateDomainChangeBlockRows(f, largeRows); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteStageProgressWithHash(f, StageStateHistoryIndex, 1, common.Hash{1}); err != nil {
+		t.Fatal(err)
+	}
+
+	rawView, relRaw, err := AcquireStateHistoryReadView(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relRaw()
+
+	hotCache := NewStateHistoryHotTailCache()
+	probeKeyIDs := []uint64{1, 510, largeFirstKeyID, largeFirstKeyID + 255, largeFirstKeyID + 511, largeFirstKeyID + 512, largeFirstKeyID + 599, 9999999}
+
+	for _, reqNum := range []int{1, 2} {
+		vRaw, rel, err := AcquireStateHistoryReadView(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := WithStateHistoryQueryTailCacheWithHotCache(context.Background(), vRaw, hotCache, 0)
+		// Query absent key first to trigger full scan + spill overflow.
+		if got, err := ReadFirstStateDomainChangeByKeyBlockRange(req, 1, 34, 999, nextTx+10, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, makeSlotKey32(8888888)); err != nil || got != nil {
+			_ = rel()
+			t.Fatalf("req%d absent got=%+v err=%v", reqNum, got, err)
+		}
+		if tv, ok := req.(*stateHistoryQueryTailView); ok {
+			tv.mu.Lock()
+			hasSummary := tv.ownerTailFirst[owner] != nil
+			tv.mu.Unlock()
+			if hasSummary {
+				_ = rel()
+				t.Fatalf("req%d published reqSummary despite spill overflow", reqNum)
+			}
+		}
+		for _, kID := range probeKeyIDs {
+			k := makeSlotKey32(kID)
+			want, err := ReadFirstStateDomainChangeByKeyBlockRange(rawView, 1, 34, 999, nextTx+10, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, k)
+			if err != nil {
+				_ = rel()
+				t.Fatal(err)
+			}
+			got, err := ReadFirstStateDomainChangeByKeyBlockRange(req, 1, 34, 999, nextTx+10, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, k)
+			if err != nil {
+				_ = rel()
+				t.Fatal(err)
+			}
+			assertStateDomainChangeParity(t, "overflow-spill", got, want)
+		}
+		_ = rel()
+	}
+}

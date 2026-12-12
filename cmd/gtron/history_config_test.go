@@ -589,6 +589,25 @@ func TestBlockExpiryWindowByMode(t *testing.T) {
 	}
 }
 
+func TestDisableStateHistoryIndexExpiryGuard(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  *params.ChainConfig
+		want bool
+	}{
+		{name: "nil defaults to guarded", cfg: nil, want: false},
+		{name: "history enabled guards expiry", cfg: &params.ChainConfig{HistoryEnabled: true}, want: false},
+		{name: "history disabled bypasses guard", cfg: &params.ChainConfig{HistoryEnabled: false}, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := disableStateHistoryIndexExpiryGuard(tt.cfg); got != tt.want {
+				t.Fatalf("disableStateHistoryIndexExpiryGuard = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestValidateAncientV2PruneMode(t *testing.T) {
 	for _, mode := range []string{
 		params.HistoryModeArchive,

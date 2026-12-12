@@ -238,7 +238,12 @@ type BlockChain struct {
 	// incremented to even once currentBlock + dynPropsCache settle. Lock-free
 	// head-state caches (e.g. TronBackend.headDPCache) verify even, unchanged
 	// headStateSeq across reads so concurrent transitions can never poison them.
-	headStateSeq atomic.Uint64
+	// Nested transitions (e.g. switchFork -> replayForkLCALocked -> applyBlockWithPlan,
+	// or RestartSyncFromHeight -> replayBlocks) are reference-counted so inner
+	// calls never flip headStateSeq back to even mid-transition.
+	headStateSeq             atomic.Uint64
+	headStateTransitionMu    sync.Mutex
+	headStateTransitionDepth int
 	// archiveHead is the newest block whose async state layer has been fully
 	// promoted. Historical readers may lag CurrentBlock briefly, but can capture
 	// this boundary without draining the commit pipeline.
@@ -261,6 +266,12 @@ type BlockChain struct {
 	// Lock order is strictly chainmu -> archiveSnapshotMu; readers holding
 	// archiveSnapshotMu.RLock() must never acquire chainmu.
 	archiveSnapshotMu sync.RWMutex
+	// reorgEpoch increments under archiveSnapshotMu.Lock() on every canonical
+	// fork switch or offline rewind. solidifiedReorgEpoch additionally
+	// increments when the reorg/rewind can affect heights <= solidified
+	// (offline RestartSyncFromHeight or finality-fence-disabled tests).
+	reorgEpoch           atomic.Uint64
+	solidifiedReorgEpoch atomic.Uint64
 	lastInsertNano    atomic.Int64
 	closed            atomic.Bool
 
@@ -3291,6 +3302,11 @@ func (bc *BlockChain) switchFork(newHead *types.Block) error {
 		}
 	}
 
+	bc.reorgEpoch.Add(1)
+	if !bc.enforceFinalityFence() {
+		bc.solidifiedReorgEpoch.Add(1)
+	}
+
 	// Block bodies at an orphaned height will be overwritten by the replacement
 	// branch below, but their hash-keyed metadata will not. Capture the small
 	// history-mode account-trace key set before dropping the buffer layers, then
@@ -4393,11 +4409,23 @@ func (bc *BlockChain) HeadStateSeq() uint64 {
 }
 
 func (bc *BlockChain) beginHeadStateTransition() {
-	bc.headStateSeq.Add(1)
+	bc.headStateTransitionMu.Lock()
+	if bc.headStateTransitionDepth == 0 {
+		bc.headStateSeq.Add(1)
+	}
+	bc.headStateTransitionDepth++
+	bc.headStateTransitionMu.Unlock()
 }
 
 func (bc *BlockChain) endHeadStateTransition() {
-	bc.headStateSeq.Add(1)
+	bc.headStateTransitionMu.Lock()
+	if bc.headStateTransitionDepth > 0 {
+		bc.headStateTransitionDepth--
+		if bc.headStateTransitionDepth == 0 {
+			bc.headStateSeq.Add(1)
+		}
+	}
+	bc.headStateTransitionMu.Unlock()
 }
 
 func (bc *BlockChain) cachedDynProps() *state.DynamicProperties {

@@ -295,6 +295,9 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 		}
 	}
 
+	bc.reorgEpoch.Add(1)
+	bc.solidifiedReorgEpoch.Add(1)
+
 	emit("reset", 0)
 	if bc.oldRewardVICache != nil {
 		bc.oldRewardVICache.Reset()
@@ -1055,12 +1058,27 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 		return fmt.Errorf("write flat-delete batch: %w", err)
 	}
 
-	// 6. Delete changeset + tx-range rows for orphan blocks through the registered
+	// 6. Truncate any packed/singleton posting frames referencing orphan blocks
+	//    above height before deleting the authoritative orphan changesets, then
+	//    delete changeset + tx-range rows for orphan blocks through the registered
 	//    StateDomainChange history-domain hooks (not direct rawdb), so the rewind
 	//    path dispatches through the DomainRegistry like the pruner does
 	//    (erigon gap #9). These are outside the batch above because the registered
 	//    block deleter uses its own iteration loop which does not compose with a
 	//    batch.
+	if len(orphans) > 0 {
+		orphanNums := make([]uint64, len(orphans))
+		for i, b := range orphans {
+			orphanNums[i] = b.Number()
+		}
+		orphanPostingHashes, err := rawdb.CollectStateChangePostingHashesForBlocks(bc.db, orphanNums)
+		if err != nil {
+			return fmt.Errorf("collect orphan state change posting hashes %d..%d: %w", height+1, currentHead, err)
+		}
+		if err := rawdb.TruncateStateChangePostingsAbove(bc.db, height, currentHead, orphanPostingHashes); err != nil {
+			return fmt.Errorf("truncate state change postings above %d: %w", height, err)
+		}
+	}
 	histCfg, ok := snapshots.DefaultDomainRegistry().Dataset(snapshots.SegmentDatasetStateDomainChange)
 	if !ok || histCfg.DeleteHotHistoryBlock == nil || histCfg.DeleteHotHistoryTxRange == nil {
 		return errors.New("incremental unwind: StateDomainChange history-domain delete hooks unavailable")
@@ -1172,6 +1190,9 @@ func (bc *BlockChain) resetRuntimeStateLocked(head *types.Block, root tcommon.Ha
 	bc.currentBlock.Store(head)
 	bc.pendingTxIndex.Reset()
 	bc.nonDeferredTxLookupMaxBlock.Store(0)
+	if err := bc.hydratePendingTxIndexLocked(); err != nil {
+		return fmt.Errorf("hydrate pending tx index after reset: %w", err)
+	}
 	bc.permUpdatedOwners.Reset()
 	bc.archiveHead.Store(head)
 	bc.lastInsertNano.Store(time.Now().UnixNano())

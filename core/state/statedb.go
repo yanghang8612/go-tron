@@ -1793,7 +1793,7 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 	// is resolved by ReadContractState walking prior generations.
 	var preservedInMemoryRuntimeState []byte
 	if nextGeneration > 0 && prevObj != nil {
-		if e, ok := lookupKVEntry(prevObj.kvDirty, kvdomains.ContractRuntimeState, contractStateKVKey); ok && !e.deleted && len(e.val) > 0 {
+		if e, ok := prevObj.kvDirty[contractStateCompositeKey]; ok && persistsDirtyKVOnAccountDelete(kvdomains.ContractRuntimeState, string(contractStateKVKey), e) && len(e.val) > 0 {
 			preservedInMemoryRuntimeState = append([]byte(nil), e.val...)
 		}
 	}
@@ -1826,13 +1826,45 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 	// matching prior behavior.
 	if nextGeneration > 0 {
 		s.recordAccountKVGenerationWrite(addr)
+		var prevDirty map[string]kvEntry
+		var prevGenerationDirty bool
+		var prevContractMeta *contractpb.SmartContract
+		var prevContractMetaDirty bool
+		var prevStorage map[tcommon.Hash]storageSlot
+		var prevStorageHighWater int
+		var prevDirtyStorage map[tcommon.Hash]storageOrigin
+		var prevDirtyStorageHighWater int
+		if prevObj != nil {
+			prevGenerationDirty = prevObj.accountKVGenerationDirty
+			if len(prevObj.kvDirty) > 0 {
+				prevDirty = make(map[string]kvEntry, len(prevObj.kvDirty))
+				for k, v := range prevObj.kvDirty {
+					prevDirty[k] = v
+				}
+			}
+			prevContractMeta = prevObj.contractMeta
+			prevContractMetaDirty = prevObj.contractMetaDirty
+			prevStorage = prevObj.storage
+			prevStorageHighWater = prevObj.storageHighWater
+			prevDirtyStorage = prevObj.dirtyStorage
+			prevDirtyStorageHighWater = prevObj.dirtyStorageHighWater
+		}
+		if prevDirty == nil {
+			prevDirty = make(map[string]kvEntry)
+		}
 		s.journal.append(kvResetChange{
-			address:              addr,
-			prevRoot:             EmptyKVRoot,
-			prevGeneration:       nextGeneration - 1,
-			prevGenerationExists: true,
-			prevGenerationDirty:  false,
-			prevDirty:            make(map[string]kvEntry),
+			address:                   addr,
+			prevRoot:                  EmptyKVRoot,
+			prevGeneration:            nextGeneration - 1,
+			prevGenerationExists:      true,
+			prevGenerationDirty:       prevGenerationDirty,
+			prevDirty:                 prevDirty,
+			prevContractMeta:          prevContractMeta,
+			prevContractMetaDirty:     prevContractMetaDirty,
+			prevStorage:               prevStorage,
+			prevStorageHighWater:      prevStorageHighWater,
+			prevDirtyStorage:          prevDirtyStorage,
+			prevDirtyStorageHighWater: prevDirtyStorageHighWater,
 		})
 		obj.accountKVGenerationDirty = true
 	}
@@ -3675,12 +3707,23 @@ func (s *StateDB) GetNetWindow(addr tcommon.Address) (raw int64, optimized bool)
 // --- Contract support ---
 
 var (
-	contractMetaKVKey        = []byte("meta")
-	contractABIKVKey         = []byte("abi")
-	contractStateKVKey       = []byte("state")
-	contractMetaCompositeKey = kvCompositeKeyString(kvdomains.ContractMetadata, contractMetaKVKey)
-	contractABICompositeKey  = kvCompositeKeyString(kvdomains.ContractABI, contractABIKVKey)
+	contractMetaKVKey         = []byte("meta")
+	contractABIKVKey          = []byte("abi")
+	contractStateKVKey        = []byte("state")
+	contractMetaCompositeKey  = kvCompositeKeyString(kvdomains.ContractMetadata, contractMetaKVKey)
+	contractABICompositeKey   = kvCompositeKeyString(kvdomains.ContractABI, contractABIKVKey)
+	contractStateCompositeKey = kvCompositeKeyString(kvdomains.ContractRuntimeState, contractStateKVKey)
 )
+
+// persistsDirtyKVOnAccountDelete reports whether a dirty account-KV entry
+// survives account deletion / SELFDESTRUCT and must therefore be persisted on
+// Commit and captured in domain-change history.
+// Mirrors java-tron RepositoryImpl.deleteContract: ContractStateStore (TIP-1327
+// dynamic energy usage/factor) survives SELFDESTRUCT so a later CREATE2
+// recreation observes the destruction block's energy usage.
+func persistsDirtyKVOnAccountDelete(domain kvdomains.KVDomain, keyStr string, entry kvEntry) bool {
+	return domain == kvdomains.ContractRuntimeState && keyStr == string(contractStateKVKey) && !entry.deleted
+}
 
 func (s *StateDB) markContractMetaDirty(addr tcommon.Address) {
 	if s.dirtyContractMeta == nil {
@@ -4971,8 +5014,7 @@ func (s *StateDB) prepareAccountCommitPlanWithArena(addr tcommon.Address, obj *s
 		// any dirty ContractRuntimeState row from the destruction block so a
 		// later CREATE2 recreation observes the final block's energy usage.
 		if len(obj.kvDirty) > 0 {
-			composite := kvCompositeKeyString(kvdomains.ContractRuntimeState, contractStateKVKey)
-			if e, ok := obj.kvDirty[composite]; ok && !e.deleted {
+			if e, ok := obj.kvDirty[contractStateCompositeKey]; ok && persistsDirtyKVOnAccountDelete(kvdomains.ContractRuntimeState, string(contractStateKVKey), e) {
 				if noop, known := e.latestNoop(); !(known && noop) {
 					items, pooledItems := borrowAccountKVCommitItems(1)
 					kvPlan := accountKVCommitPlanPool.Get().(*accountKVCommitPlan)

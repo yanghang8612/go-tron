@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -496,4 +497,269 @@ func TestDirectHistoryMemTableBudget(t *testing.T) {
 	if sz, stop := directHistoryMemTableBudget(1024); sz != 64<<20 || stop != 5 {
 		t.Fatalf("cache=1024 MiB budget=(%d,%d), want (64 MiB, 5)", sz, stop)
 	}
+}
+
+func TestStateChangePostingV4CrossEpochV3OverlapAndNoSpeculativeEpochOpen(t *testing.T) {
+	db := NewMemoryDatabase()
+	defer db.Close()
+
+	latestKey := StateKVLatestCommitmentKey(common.Address{0x41, 0xee}, 0, kvdomains.ContractStorage, []byte("cross-epoch-overlap"))
+	hash := stateChangePostingHash(latestKey)
+
+	putV3 := func(blocks ...uint64) {
+		enc, err := encodeStateChangePosting(blocks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Put(stateChangePostingKey(hash, blocks[0]), enc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	putV4 := func(blocks ...uint64) {
+		enc, err := encodeStateChangePosting(blocks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Put(stateChangePostingV4Key(hash, blocks[0]), enc); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Legacy v3 frame crossing epoch 0 -> epoch 1 boundary (65536), overlapping v4 frames in both epochs.
+	putV3(65500, 65600)
+	putV4(65510, 65535)
+	putV4(65520)
+	putV4(65536, 65650)
+	putV4(65550)
+
+	collect := func(from, to uint64) []uint64 {
+		t.Helper()
+		var got []uint64
+		if err := iterateStateChangePostingCandidatesContext(context.Background(), db, latestKey, from, to, func(b uint64) (bool, error) {
+			got = append(got, b)
+			return true, nil
+		}); err != nil {
+			t.Fatalf("iterate [%d,%d]: %v", from, to, err)
+		}
+		return got
+	}
+
+	if got := collect(65500, 65650); !slices.Equal(got, []uint64{65500, 65510, 65520, 65535, 65536, 65550, 65600, 65650}) {
+		t.Fatalf("cross-epoch full = %v", got)
+	}
+	if got := collect(65505, 65540); !slices.Equal(got, []uint64{65510, 65520, 65535, 65536}) {
+		t.Fatalf("cross-epoch straddle = %v", got)
+	}
+	if got := collect(65505, 65530); !slices.Equal(got, []uint64{65510, 65520}) {
+		t.Fatalf("cross-epoch pre-boundary = %v", got)
+	}
+
+	// Verify V4 cursor NEVER speculatively opens curEpoch+1 while draining overlapping frames in curEpoch.
+	db2 := NewMemoryDatabase()
+	defer db2.Close()
+	key2 := StateKVLatestCommitmentKey(common.Address{0x41, 0xef}, 0, kvdomains.ContractStorage, []byte("no-speculative-epoch"))
+	hash2 := stateChangePostingHash(key2)
+	enc1, err := encodeStateChangePosting([]uint64{10, 120})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc2, err := encodeStateChangePosting([]uint64{40})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db2.Put(stateChangePostingV4Key(hash2, 10), enc1); err != nil {
+		t.Fatal(err)
+	}
+	if err := db2.Put(stateChangePostingV4Key(hash2, 40), enc2); err != nil {
+		t.Fatal(err)
+	}
+	// Put corrupt key in epoch 1 (block 70000).
+	if err := db2.Put(stateChangePostingV4Key(hash2, 70000), []byte("corrupt-epoch-1")); err != nil {
+		t.Fatal(err)
+	}
+
+	counting := &stateChangePostingIteratorCountingDB{KeyValueStore: db2}
+	cursor := newStateChangePostingV4Cursor(context.Background(), counting, hash2, 11, 100000)
+	defer cursor.Close()
+
+	b1, ok, err := cursor.Next()
+	if err != nil || !ok || b1 != 40 {
+		t.Fatalf("first block = (%d,%v,%v), want (40,true,nil)", b1, ok, err)
+	}
+	if counting.iterators != 1 {
+		t.Fatalf("iterators after first block = %d, want 1 (epoch 0 only)", counting.iterators)
+	}
+	b2, ok, err := cursor.Next()
+	if err != nil || !ok || b2 != 120 {
+		t.Fatalf("second block = (%d,%v,%v), want (120,true,nil)", b2, ok, err)
+	}
+	// Draining 120 (last active element of epoch 0) must NOT have opened epoch 1 yet.
+	if counting.iterators != 1 {
+		t.Fatalf("iterators while draining epoch 0 = %d, want 1 (must not speculatively open epoch 1)", counting.iterators)
+	}
+	// Calling Next() again now advances into epoch 1 and surfaces the corrupt frame.
+	if _, _, err := cursor.Next(); err == nil {
+		t.Fatal("expected error when finally opening corrupt epoch 1")
+	}
+	if counting.iterators != 2 {
+		t.Fatalf("iterators after advancing to epoch 1 = %d, want 2", counting.iterators)
+	}
+}
+
+func TestTruncateStateChangePostingsAbove(t *testing.T) {
+	db, err := NewPebbleDB(t.TempDir(), 16, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Validation & no-op edge cases.
+	if err := TruncateStateChangePostingsAbove(nil, 10, 20, [][sha256.Size]byte{{1}}); err == nil {
+		t.Fatal("expected error for nil database")
+	}
+	if err := TruncateStateChangePostingsAbove(db, 10, 20, nil); err != nil {
+		t.Fatalf("empty hashes error: %v", err)
+	}
+	if err := TruncateStateChangePostingsAbove(db, 20, 20, [][sha256.Size]byte{{1}}); err != nil {
+		t.Fatalf("maxOrphanBlock == keepThrough error: %v", err)
+	}
+	if err := TruncateStateChangePostingsAbove(db, 20, 10, [][sha256.Size]byte{{1}}); err != nil {
+		t.Fatalf("maxOrphanBlock < keepThrough error: %v", err)
+	}
+
+	makeHash := func(label string) ([]byte, [sha256.Size]byte) {
+		lk := StateKVLatestCommitmentKey(common.Address{0x41, 0xf1}, 0, kvdomains.ContractStorage, []byte(label))
+		return lk, stateChangePostingHash(lk)
+	}
+	putV3 := func(h [sha256.Size]byte, blocks ...uint64) []byte {
+		enc, err := encodeStateChangePosting(blocks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k := stateChangePostingKey(h, blocks[0])
+		if err := db.Put(k, enc); err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	putV4 := func(h [sha256.Size]byte, blocks ...uint64) []byte {
+		enc, err := encodeStateChangePosting(blocks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k := stateChangePostingV4Key(h, blocks[0])
+		if err := db.Put(k, enc); err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	readDecoded := func(key []byte, first uint64) ([]uint64, bool) {
+		t.Helper()
+		has, err := db.Has(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !has {
+			return nil, false
+		}
+		val, err := db.Get(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		blocks, err := decodeStateChangePosting(first, val)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return blocks, true
+	}
+
+	// Target hash 1: mix of untouched, cross-boundary, singleton orphan, and packed orphan frames in both V4 and V3 across epochs.
+	lk1, h1 := makeHash("target-1")
+	k1V4Untouched := putV4(h1, 1, 5, 10)
+	k1V4Straddle := putV4(h1, 100, 65530, 65535) // keepThrough=65530 -> [100, 65530]
+	k1V4OrphanSingletonE0 := putV4(h1, 65532)     // deleted
+	k1V4OrphanPackedE1 := putV4(h1, 65536, 70000) // epoch 1 -> deleted
+	k1V4OrphanSparseE8 := putV4(h1, 8*StateChangePostingEpochBlocks+5)
+	k1V3Untouched := putV3(h1, 2, 20)
+	k1V3Straddle := putV3(h1, 50, 65530, 65600, 200000) // cross-epoch v3 -> [50, 65530]
+	k1V3OrphanSingleton := putV3(h1, 65531)
+	k1V3OrphanPacked := putV3(h1, 70000, 80000)
+
+	// Target hash 2: keepThrough boundary keeps only firstBlock (becomes singleton).
+	lk2, h2 := makeHash("target-2")
+	k2V4StraddleToSingle := putV4(h2, 65530, 65534) // -> [65530]
+	k2V3StraddleToSingle := putV3(h2, 65530, 99999) // -> [65530]
+
+	// Unrelated hash 3: MUST NOT be modified even though it has blocks > keepThrough.
+	_, h3 := makeHash("unrelated-3")
+	k3V4Untouched := putV4(h3, 65530, 65535)
+	k3V4OrphanKept := putV4(h3, 70000)
+	k3V3OrphanKept := putV3(h3, 80000)
+
+	// Test long-span (> 4 epochs, exercising epoch-jumping probe) and duplicate hash tolerance.
+	maxOrphan := 8*StateChangePostingEpochBlocks + 100
+	if err := TruncateStateChangePostingsAbove(db, 65530, maxOrphan, [][sha256.Size]byte{h1, h2, h1}); err != nil {
+		t.Fatalf("TruncateStateChangePostingsAbove failed: %v", err)
+	}
+
+	assertFrame := func(label string, key []byte, first uint64, want []uint64) {
+		t.Helper()
+		got, exists := readDecoded(key, first)
+		if want == nil {
+			if exists {
+				t.Fatalf("%s still exists with %v, want deleted", label, got)
+			}
+			return
+		}
+		if !exists || !slices.Equal(got, want) {
+			t.Fatalf("%s = (%v, exists=%v), want %v", label, got, exists, want)
+		}
+	}
+
+	assertFrame("k1V4Untouched", k1V4Untouched, 1, []uint64{1, 5, 10})
+	assertFrame("k1V4Straddle", k1V4Straddle, 100, []uint64{100, 65530})
+	assertFrame("k1V4OrphanSingletonE0", k1V4OrphanSingletonE0, 65532, nil)
+	assertFrame("k1V4OrphanPackedE1", k1V4OrphanPackedE1, 65536, nil)
+	assertFrame("k1V4OrphanSparseE8", k1V4OrphanSparseE8, 8*StateChangePostingEpochBlocks+5, nil)
+	assertFrame("k1V3Untouched", k1V3Untouched, 2, []uint64{2, 20})
+	assertFrame("k1V3Straddle", k1V3Straddle, 50, []uint64{50, 65530})
+	assertFrame("k1V3OrphanSingleton", k1V3OrphanSingleton, 65531, nil)
+	assertFrame("k1V3OrphanPacked", k1V3OrphanPacked, 70000, nil)
+	assertFrame("k2V4StraddleToSingle", k2V4StraddleToSingle, 65530, []uint64{65530})
+	assertFrame("k2V3StraddleToSingle", k2V3StraddleToSingle, 65530, []uint64{65530})
+	assertFrame("k3V4Untouched", k3V4Untouched, 65530, []uint64{65530, 65535})
+	assertFrame("k3V4OrphanKept", k3V4OrphanKept, 70000, []uint64{70000})
+	assertFrame("k3V3OrphanKept", k3V3OrphanKept, 80000, []uint64{80000})
+
+	// Verify reader sees only the preserved blocks for lk1 and lk2.
+	collect := func(lk []byte) []uint64 {
+		var got []uint64
+		if err := iterateStateChangePostingCandidatesContext(context.Background(), db, lk, 0, ^uint64(0), func(b uint64) (bool, error) {
+			got = append(got, b)
+			return true, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := collect(lk1); !slices.Equal(got, []uint64{1, 2, 5, 10, 20, 50, 100, 65530}) {
+		t.Fatalf("lk1 post-truncate candidates = %v", got)
+	}
+	if got := collect(lk2); !slices.Equal(got, []uint64{65530}) {
+		t.Fatalf("lk2 post-truncate candidates = %v", got)
+	}
+
+	// Test keepThrough = 0 (short-span direct epoch loop) truncating block 0 frame and deleting > 0 frames.
+	_, hZero := makeHash("keep-zero")
+	kZeroV4 := putV4(hZero, 0, 5, 10)
+	kZeroV4Orphan := putV4(hZero, 1, 2)
+	kZeroV3 := putV3(hZero, 0, 100)
+	kZeroV3Orphan := putV3(hZero, 3)
+	if err := TruncateStateChangePostingsAbove(db, 0, 100, [][sha256.Size]byte{hZero}); err != nil {
+		t.Fatalf("truncate keepThrough=0 failed: %v", err)
+	}
+	assertFrame("kZeroV4", kZeroV4, 0, []uint64{0})
+	assertFrame("kZeroV4Orphan", kZeroV4Orphan, 1, nil)
+	assertFrame("kZeroV3", kZeroV3, 0, []uint64{0})
+	assertFrame("kZeroV3Orphan", kZeroV3Orphan, 3, nil)
 }

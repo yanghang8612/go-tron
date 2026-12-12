@@ -1286,6 +1286,7 @@ func gtron(ctx *cli.Context) error {
 	// guarantee that lifecycle.
 	freezerCfg.ExternalizeV2ReceiptLogs = chainConfig.EffectiveHistoryMode() == params.HistoryModeSnap && chainConfig.HistoryEnabled
 	freezerCfg.BlockExpiryWindow = blockExpiryWindow(chainConfig)
+	freezerCfg.DisableStateHistoryIndexExpiryGuard = disableStateHistoryIndexExpiryGuard(chainConfig)
 	if ancientStore != nil {
 		if err := validateAncientV2PruneMode(chainConfig, ancientStore.V2Coverage()); err != nil {
 			closeStores()

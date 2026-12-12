@@ -874,11 +874,14 @@ func (s *StateDB) kvJournalDomainChange(touch kvDomainJournalTouch) (*rawdb.Stat
 	if obj == nil {
 		obj = s.stateObjects[touch.addr]
 	}
-	if obj == nil || obj.deleted || obj.selfDestructed {
+	if obj == nil {
 		return nil, nil
 	}
 	entry, ok := obj.kvDirty[touch.mapKey]
 	if !ok {
+		return nil, nil
+	}
+	if (obj.deleted || obj.selfDestructed) && !persistsDirtyKVOnAccountDelete(touch.domain, touch.keyStr, entry) {
 		return nil, nil
 	}
 	prev := touch.prev

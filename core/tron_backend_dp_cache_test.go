@@ -137,3 +137,73 @@ func TestTronBackend_BuildContractTransactionNilHeadAndCurrentBlockHash(t *testi
 		t.Fatal("expected error from BuildContractTransaction with nil currentBlock")
 	}
 }
+
+func TestHeadStateTransitionNestingKeepsSeqOdd(t *testing.T) {
+	bc, cleanup := newTestBlockchain(t)
+	defer cleanup()
+	backend := NewTronBackend(bc, nil)
+
+	startSeq := bc.HeadStateSeq()
+	if startSeq%2 != 0 {
+		t.Fatalf("initial HeadStateSeq = %d, want even", startSeq)
+	}
+
+	// Outer transition enters odd state.
+	bc.beginHeadStateTransition()
+	oddSeq := bc.HeadStateSeq()
+	if oddSeq != startSeq+1 || oddSeq%2 != 1 {
+		t.Fatalf("after outer begin: seq = %d, want odd %d", oddSeq, startSeq+1)
+	}
+
+	// Nested transitions (e.g. switchFork -> replayForkLCALocked -> applyBlockWithPlan,
+	// or RestartSyncFromHeight -> insertBlocksLocked) must NOT flip parity back to even.
+	bc.beginHeadStateTransition()
+	if got := bc.HeadStateSeq(); got != oddSeq {
+		t.Fatalf("after nested begin (depth 2): seq = %d, want unchanged odd %d", got, oddSeq)
+	}
+	bc.beginHeadStateTransition()
+	if got := bc.HeadStateSeq(); got != oddSeq {
+		t.Fatalf("after nested begin (depth 3): seq = %d, want unchanged odd %d", got, oddSeq)
+	}
+
+	// Ending inner transitions must keep HeadStateSeq odd and prevent headDPCache population.
+	bc.endHeadStateTransition()
+	if got := bc.HeadStateSeq(); got != oddSeq {
+		t.Fatalf("after inner end (depth 2): seq = %d, want unchanged odd %d", got, oddSeq)
+	}
+	backend.headDPCache.Store(nil)
+	if _, err := backend.headDynamicPropertiesStrict(); err != nil {
+		t.Fatalf("headDynamicPropertiesStrict during nested transition: %v", err)
+	}
+	if cached := backend.headDPCache.Load(); cached != nil {
+		t.Fatalf("headDPCache populated during active nested transition: %+v", cached)
+	}
+
+	bc.endHeadStateTransition()
+	if got := bc.HeadStateSeq(); got != oddSeq {
+		t.Fatalf("after inner end (depth 1): seq = %d, want unchanged odd %d", got, oddSeq)
+	}
+
+	// Outermost end finally returns HeadStateSeq to even.
+	bc.endHeadStateTransition()
+	endSeq := bc.HeadStateSeq()
+	if endSeq != oddSeq+1 || endSeq%2 != 0 {
+		t.Fatalf("after outer end (depth 0): seq = %d, want even %d", endSeq, oddSeq+1)
+	}
+
+	// Unmatched extra end must be a safe no-op and never underflow or toggle parity.
+	bc.endHeadStateTransition()
+	if got := bc.HeadStateSeq(); got != endSeq {
+		t.Fatalf("after extra unmatched end: seq = %d, want unchanged even %d", got, endSeq)
+	}
+
+	// Subsequent transition advances cleanly to next odd/even pair.
+	bc.beginHeadStateTransition()
+	if got := bc.HeadStateSeq(); got != endSeq+1 {
+		t.Fatalf("next begin: seq = %d, want %d", got, endSeq+1)
+	}
+	bc.endHeadStateTransition()
+	if got := bc.HeadStateSeq(); got != endSeq+2 {
+		t.Fatalf("next end: seq = %d, want %d", got, endSeq+2)
+	}
+}

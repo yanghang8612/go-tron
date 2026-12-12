@@ -54,15 +54,40 @@ func (r *Runner) blockExpiryFloor() uint64 {
 	return floor
 }
 
-func (r *Runner) computeBlockExpiryTarget(solid, freezeTo uint64) uint64 {
+// computeBlockExpiryTarget computes the exclusive upper bound for rolling block
+// expiry (blocks [1, target) may be expired while genesis #0 and block target
+// remain readable). Beyond the configured rolling window and freeze ceiling,
+// target is clamped to verified StageTxLookup and (unless disabled) verified
+// StageStateHistoryIndex watermarks so expiry never removes blocks still needed
+// to verify or advance those derived stages. Verification errors fail closed.
+func (r *Runner) computeBlockExpiryTarget(solid, freezeTo uint64) (uint64, error) {
 	if !r.blockExpiryEnabled() || solid <= r.cfg.BlockExpiryWindow {
-		return 0
+		return 0, nil
 	}
 	target := solid - r.cfg.BlockExpiryWindow
 	if capExclusive := freezeTo + 1; target > capExclusive {
 		target = capExclusive
 	}
-	return target
+	if target == 0 {
+		return 0, nil
+	}
+	txLookupBlock, hasTxLookup, err := r.verifiedStageBlock(rawdb.StageTxLookup)
+	if err != nil {
+		return 0, err
+	}
+	if hasTxLookup && txLookupBlock < target {
+		target = txLookupBlock
+	}
+	if !r.cfg.DisableStateHistoryIndexExpiryGuard {
+		histIdxBlock, hasHistIdx, err := r.verifiedStageBlock(rawdb.StageStateHistoryIndex)
+		if err != nil {
+			return 0, err
+		}
+		if hasHistIdx && histIdxBlock < target {
+			target = histIdxBlock
+		}
+	}
+	return target, nil
 }
 
 // pinGenesisHot ensures genesis block #0 (body, hash->number index, optional
@@ -626,7 +651,10 @@ func (r *Runner) expireRetainedAncient(solid, freezeTo uint64) (uint64, error) {
 	if !r.blockExpiryEnabled() {
 		return 0, nil
 	}
-	expireTarget := r.computeBlockExpiryTarget(solid, freezeTo)
+	expireTarget, err := r.computeBlockExpiryTarget(solid, freezeTo)
+	if err != nil {
+		return 0, err
+	}
 	if expireTarget == 0 {
 		return 0, nil
 	}

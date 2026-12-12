@@ -1,6 +1,7 @@
 package freezer
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -630,4 +631,520 @@ func TestRunnerCompactFrozenHotRangesSyncActiveSafetyValve(t *testing.T) {
 	if spy.compactCalls[0][0] != string(wantCurStart) || spy.compactCalls[0][1] != string(wantCurLimit) {
 		t.Fatalf("steady-state compacted wrong range")
 	}
+}
+
+func TestRunnerBlockExpiryCappedByStageTxLookupDirectAndRetainedV2(t *testing.T) {
+	// Lagging StageTxLookup (0 and 2) must prevent direct hot expiry of [0, 4),
+	// falling through cleanly to normal V2 segment freezing so blocks remain
+	// readable until StageTxLookup catches up and expireRetainedAncient reclaims
+	// the V2 segment.
+	for _, initialTxLookup := range []uint64{0, 2} {
+		t.Run(fmt.Sprintf("lagging_txLookup=%d", initialTxLookup), func(t *testing.T) {
+			ancientDir := t.TempDir()
+			store, err := rawdbfreezer.NewFreezer(ancientDir, "", false, 2049, FreezerTableSet())
+			if err != nil {
+				t.Fatalf("open freezer: %v", err)
+			}
+			defer store.Close()
+
+			chain := newFakeChain()
+			hashes := make(map[uint64]tcommon.Hash)
+			for n := uint64(0); n <= 15; n++ {
+				h, _ := plantBlockWithTx(t, chain, n)
+				hashes[n] = h
+			}
+			if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageFinish, 11, hashes[11]); err != nil {
+				t.Fatalf("write StageFinish: %v", err)
+			}
+			if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageTxLookup, initialTxLookup, hashes[initialTxLookup]); err != nil {
+				t.Fatalf("write StageTxLookup: %v", err)
+			}
+			chain.setSolidified(11)
+
+			runner := New(chain, store, Config{
+				Enabled:           true,
+				MarginBlocks:      1,
+				BatchBlocks:       16,
+				V2Enabled:         true,
+				DirectV2:          true,
+				V2SegmentBlocks:   4,
+				V2FrameBlocks:     2,
+				BlockExpiryWindow: 4, // base target = 7, clamped to initialTxLookup (< 4)
+				Interval:          time.Hour,
+				MetricsNamespace:  fmt.Sprintf("test/freezer/block_expiry_txlookup_lag_%d/", initialTxLookup),
+			})
+
+			// Pass 1: [0, 4) falls through to normal V2 freeze instead of direct expiry.
+			if _, err := runner.OnePass(); err != nil {
+				t.Fatalf("pass 1 OnePass: %v", err)
+			}
+			if store.V2Tail() != 0 || store.V2Coverage() != 4 {
+				t.Fatalf("after pass 1: v2Tail=%d v2Coverage=%d, want 0/4", store.V2Tail(), store.V2Coverage())
+			}
+			if _, ok, err := rawdb.ReadStageProgressRow(chain.db, rawdb.StageChainBlockExpiry); err != nil || ok {
+				t.Fatalf("StageChainBlockExpiry should be absent while StageTxLookup=%d: ok=%v err=%v", initialTxLookup, ok, err)
+			}
+			for n := uint64(1); n < 4; n++ {
+				if _, err := store.Ancient(rawdb.AncientBlocksTable, n); err != nil {
+					t.Fatalf("block %d should remain readable in retained V2 while StageTxLookup=%d: %v", n, initialTxLookup, err)
+				}
+			}
+
+			// Pass 2: [4, 8) freezes into V2 while V2Tail stays 0 because StageTxLookup < 4.
+			if _, err := runner.OnePass(); err != nil {
+				t.Fatalf("pass 2 OnePass: %v", err)
+			}
+			if store.V2Tail() != 0 || store.V2Coverage() != 8 {
+				t.Fatalf("after pass 2: v2Tail=%d v2Coverage=%d, want 0/8", store.V2Tail(), store.V2Coverage())
+			}
+
+			// Advance StageTxLookup to 4: retained V2 segment [0, 4) now expires while [4, 8) stays retained.
+			if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageTxLookup, 4, hashes[4]); err != nil {
+				t.Fatalf("advance StageTxLookup to 4: %v", err)
+			}
+			if _, err := runner.OnePass(); err != nil {
+				t.Fatalf("pass 3 OnePass: %v", err)
+			}
+			if store.V2Tail() != 4 || store.V2Coverage() != 8 {
+				t.Fatalf("after StageTxLookup=4 catch-up: v2Tail=%d v2Coverage=%d, want 4/8", store.V2Tail(), store.V2Coverage())
+			}
+			expiryRow, ok, err := rawdb.ReadStageProgressRow(chain.db, rawdb.StageChainBlockExpiry)
+			if err != nil || !ok || expiryRow.BlockNum != 4 || !expiryRow.HasBlockHash || expiryRow.BlockHash != hashes[4] {
+				t.Fatalf("StageChainBlockExpiry = %+v ok=%v err=%v, want block=4 hash=%x", expiryRow, ok, err, hashes[4])
+			}
+			if _, err := store.Ancient(rawdb.AncientBlocksTable, 4); err != nil {
+				t.Fatalf("retained boundary block 4 must remain readable: %v", err)
+			}
+
+			// Advance solid/Finish to 15 (base target=11) with StageTxLookup still at 4:
+			// [4, 8) must stay retained until StageTxLookup reaches 8.
+			if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageFinish, 15, hashes[15]); err != nil {
+				t.Fatalf("write StageFinish 15: %v", err)
+			}
+			chain.setSolidified(15)
+			if _, err := runner.OnePass(); err != nil {
+				t.Fatalf("pass 4 OnePass: %v", err)
+			}
+			if store.V2Tail() != 4 {
+				t.Fatalf("v2Tail advanced to %d while StageTxLookup=4, want 4", store.V2Tail())
+			}
+
+			// Catch StageTxLookup up to 8: [4, 8) now reclaims cleanly.
+			if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageTxLookup, 8, hashes[8]); err != nil {
+				t.Fatalf("advance StageTxLookup to 8: %v", err)
+			}
+			if _, err := runner.OnePass(); err != nil {
+				t.Fatalf("pass 5 OnePass: %v", err)
+			}
+			if store.V2Tail() != 8 {
+				t.Fatalf("after StageTxLookup=8 catch-up: v2Tail=%d, want 8", store.V2Tail())
+			}
+			expiryRow, ok, err = rawdb.ReadStageProgressRow(chain.db, rawdb.StageChainBlockExpiry)
+			if err != nil || !ok || expiryRow.BlockNum != 8 || !expiryRow.HasBlockHash || expiryRow.BlockHash != hashes[8] {
+				t.Fatalf("StageChainBlockExpiry after catch-up = %+v ok=%v err=%v, want block=8 hash=%x", expiryRow, ok, err, hashes[8])
+			}
+		})
+	}
+
+	// When StageTxLookup is already at 4 or 8 (>= segment boundary 4), direct
+	// hot expiry of [0, 4) proceeds without V2 compression.
+	for _, initialTxLookup := range []uint64{4, 8} {
+		t.Run(fmt.Sprintf("ready_txLookup=%d", initialTxLookup), func(t *testing.T) {
+			ancientDir := t.TempDir()
+			store, err := rawdbfreezer.NewFreezer(ancientDir, "", false, 2049, FreezerTableSet())
+			if err != nil {
+				t.Fatalf("open freezer: %v", err)
+			}
+			defer store.Close()
+
+			chain := newFakeChain()
+			hashes := make(map[uint64]tcommon.Hash)
+			for n := uint64(0); n <= 15; n++ {
+				h, _ := plantBlockWithTx(t, chain, n)
+				hashes[n] = h
+			}
+			if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageFinish, 15, hashes[15]); err != nil {
+				t.Fatalf("write StageFinish: %v", err)
+			}
+			if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageTxLookup, initialTxLookup, hashes[initialTxLookup]); err != nil {
+				t.Fatalf("write StageTxLookup: %v", err)
+			}
+			chain.setSolidified(15) // base target = 11
+
+			runner := New(chain, store, Config{
+				Enabled:           true,
+				MarginBlocks:      1,
+				BatchBlocks:       16,
+				V2Enabled:         true,
+				DirectV2:          true,
+				V2SegmentBlocks:   4,
+				V2FrameBlocks:     2,
+				BlockExpiryWindow: 4,
+				Interval:          time.Hour,
+				MetricsNamespace:  fmt.Sprintf("test/freezer/block_expiry_txlookup_ready_%d/", initialTxLookup),
+			})
+
+			// Pass 1: [0, 4) direct-expires immediately.
+			if _, err := runner.OnePass(); err != nil {
+				t.Fatalf("pass 1 OnePass: %v", err)
+			}
+			if store.V2Tail() != 4 || store.V2Coverage() != 4 {
+				t.Fatalf("after pass 1: v2Tail=%d v2Coverage=%d, want 4/4", store.V2Tail(), store.V2Coverage())
+			}
+			if stats := runner.Snapshot(); stats.BlockExpiryDirectHotExpired != 4 {
+				t.Fatalf("BlockExpiryDirectHotExpired = %d, want 4", stats.BlockExpiryDirectHotExpired)
+			}
+
+			// Pass 2: [4, 8) direct-expires only when initialTxLookup >= 8; when
+			// initialTxLookup == 4 it must fall through to retained V2 freeze.
+			if _, err := runner.OnePass(); err != nil {
+				t.Fatalf("pass 2 OnePass: %v", err)
+			}
+			wantTail := uint64(4)
+			if initialTxLookup >= 8 {
+				wantTail = 8
+			}
+			if store.V2Tail() != wantTail || store.V2Coverage() != 8 {
+				t.Fatalf("after pass 2 (txLookup=%d): v2Tail=%d v2Coverage=%d, want %d/8",
+					initialTxLookup, store.V2Tail(), store.V2Coverage(), wantTail)
+			}
+		})
+	}
+}
+
+func TestRunnerBlockExpiryLegacyV1CappedByStageTxLookup(t *testing.T) {
+	ancientDir := t.TempDir()
+	store, err := rawdbfreezer.NewFreezer(ancientDir, "", false, 2049, FreezerTableSet())
+	if err != nil {
+		t.Fatalf("open freezer: %v", err)
+	}
+	defer store.Close()
+
+	chain := newFakeChain()
+	hashes := make(map[uint64]tcommon.Hash)
+	for n := uint64(0); n <= 10; n++ {
+		h, _ := plantBlockWithTx(t, chain, n)
+		hashes[n] = h
+	}
+	if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageFinish, 10, hashes[10]); err != nil {
+		t.Fatalf("write StageFinish: %v", err)
+	}
+	if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageTxLookup, 0, hashes[0]); err != nil {
+		t.Fatalf("write StageTxLookup=0: %v", err)
+	}
+	chain.setSolidified(10)
+
+	runner := New(chain, store, Config{
+		Enabled:           true,
+		MarginBlocks:      1,
+		BatchBlocks:       16,
+		V2Enabled:         false,
+		DirectV2:          false,
+		BlockExpiryWindow: 4, // base target = 6
+		Interval:          time.Hour,
+		MetricsNamespace:  "test/freezer/block_expiry_v1_txlookup/",
+	})
+
+	// Pass 1 with StageTxLookup=0: freezes [0, 10) into V1, expires nothing.
+	if _, err := runner.OnePass(); err != nil {
+		t.Fatalf("pass 1 V1 OnePass: %v", err)
+	}
+	if tail, err := store.Tail(); err != nil || tail != 0 {
+		t.Fatalf("V1 tail with StageTxLookup=0 = %d err=%v, want 0", tail, err)
+	}
+	if _, err := store.Ancient(rawdb.AncientBlocksTable, 1); err != nil {
+		t.Fatalf("V1 block 1 should stay readable while StageTxLookup=0: %v", err)
+	}
+
+	// Advance StageTxLookup to 2: V1 tail advances only to 2 (block 1 expired, block 2 retained).
+	if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageTxLookup, 2, hashes[2]); err != nil {
+		t.Fatalf("write StageTxLookup=2: %v", err)
+	}
+	if _, err := runner.OnePass(); err != nil {
+		t.Fatalf("pass 2 V1 OnePass: %v", err)
+	}
+	if tail, err := store.Tail(); err != nil || tail != 2 {
+		t.Fatalf("V1 tail with StageTxLookup=2 = %d err=%v, want 2", tail, err)
+	}
+	if _, err := store.Ancient(rawdb.AncientBlocksTable, 2); err != nil {
+		t.Fatalf("V1 boundary block 2 must stay readable: %v", err)
+	}
+	expiryRow, ok, err := rawdb.ReadStageProgressRow(chain.db, rawdb.StageChainBlockExpiry)
+	if err != nil || !ok || expiryRow.BlockNum != 2 || !expiryRow.HasBlockHash || expiryRow.BlockHash != hashes[2] {
+		t.Fatalf("V1 StageChainBlockExpiry = %+v ok=%v err=%v, want block=2 hash=%x", expiryRow, ok, err, hashes[2])
+	}
+
+	// Advance StageTxLookup to 6: V1 tail catches up to base target 6.
+	if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageTxLookup, 6, hashes[6]); err != nil {
+		t.Fatalf("write StageTxLookup=6: %v", err)
+	}
+	if _, err := runner.OnePass(); err != nil {
+		t.Fatalf("pass 3 V1 OnePass: %v", err)
+	}
+	if tail, err := store.Tail(); err != nil || tail != 6 {
+		t.Fatalf("V1 tail with StageTxLookup=6 = %d err=%v, want 6", tail, err)
+	}
+	if _, err := store.Ancient(rawdb.AncientBlocksTable, 6); err != nil {
+		t.Fatalf("V1 boundary block 6 must stay readable: %v", err)
+	}
+}
+
+func TestRunnerBlockExpiryCappedByStageStateHistoryIndexAndGuardBypass(t *testing.T) {
+	for _, histIdxBlock := range []uint64{0, 2} {
+		t.Run(fmt.Sprintf("guarded_histIdx=%d", histIdxBlock), func(t *testing.T) {
+			ancientDir := t.TempDir()
+			store, err := rawdbfreezer.NewFreezer(ancientDir, "", false, 2049, FreezerTableSet())
+			if err != nil {
+				t.Fatalf("open freezer: %v", err)
+			}
+			defer store.Close()
+
+			chain := newFakeChain()
+			hashes := make(map[uint64]tcommon.Hash)
+			for n := uint64(0); n <= 15; n++ {
+				h, _ := plantBlockWithTx(t, chain, n)
+				hashes[n] = h
+			}
+			if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageFinish, 11, hashes[11]); err != nil {
+				t.Fatalf("write StageFinish: %v", err)
+			}
+			// StageTxLookup is fully caught up; only StageStateHistoryIndex lags.
+			if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageTxLookup, 11, hashes[11]); err != nil {
+				t.Fatalf("write StageTxLookup: %v", err)
+			}
+			if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageStateHistoryIndex, histIdxBlock, hashes[histIdxBlock]); err != nil {
+				t.Fatalf("write StageStateHistoryIndex: %v", err)
+			}
+			chain.setSolidified(11)
+
+			runner := New(chain, store, Config{
+				Enabled:           true,
+				MarginBlocks:      1,
+				BatchBlocks:       16,
+				V2Enabled:         true,
+				DirectV2:          true,
+				V2SegmentBlocks:   4,
+				V2FrameBlocks:     2,
+				BlockExpiryWindow: 4, // base target = 7, clamped to histIdxBlock
+				Interval:          time.Hour,
+				MetricsNamespace:  fmt.Sprintf("test/freezer/block_expiry_histidx_guarded_%d/", histIdxBlock),
+			})
+
+			if _, err := runner.OnePass(); err != nil {
+				t.Fatalf("pass 1 OnePass: %v", err)
+			}
+			if store.V2Tail() != 0 || store.V2Coverage() != 4 {
+				t.Fatalf("guarded histIdx=%d: v2Tail=%d v2Coverage=%d, want 0/4", histIdxBlock, store.V2Tail(), store.V2Coverage())
+			}
+			if _, ok, err := rawdb.ReadStageProgressRow(chain.db, rawdb.StageChainBlockExpiry); err != nil || ok {
+				t.Fatalf("StageChainBlockExpiry should be absent while StageStateHistoryIndex=%d: ok=%v err=%v", histIdxBlock, ok, err)
+			}
+
+			// Catch StageStateHistoryIndex up to 4: retained V2 [0, 4) reclaims cleanly.
+			if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageStateHistoryIndex, 4, hashes[4]); err != nil {
+				t.Fatalf("advance StageStateHistoryIndex to 4: %v", err)
+			}
+			if _, err := runner.OnePass(); err != nil {
+				t.Fatalf("pass 2 OnePass: %v", err)
+			}
+			if store.V2Tail() != 4 {
+				t.Fatalf("after StageStateHistoryIndex=4 catch-up: v2Tail=%d, want 4", store.V2Tail())
+			}
+		})
+
+		t.Run(fmt.Sprintf("bypassed_histIdx=%d", histIdxBlock), func(t *testing.T) {
+			ancientDir := t.TempDir()
+			store, err := rawdbfreezer.NewFreezer(ancientDir, "", false, 2049, FreezerTableSet())
+			if err != nil {
+				t.Fatalf("open freezer: %v", err)
+			}
+			defer store.Close()
+
+			chain := newFakeChain()
+			hashes := make(map[uint64]tcommon.Hash)
+			for n := uint64(0); n <= 15; n++ {
+				h, _ := plantBlockWithTx(t, chain, n)
+				hashes[n] = h
+			}
+			if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageFinish, 15, hashes[15]); err != nil {
+				t.Fatalf("write StageFinish: %v", err)
+			}
+			if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageTxLookup, 15, hashes[15]); err != nil {
+				t.Fatalf("write StageTxLookup: %v", err)
+			}
+			if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageStateHistoryIndex, histIdxBlock, hashes[histIdxBlock]); err != nil {
+				t.Fatalf("write StageStateHistoryIndex: %v", err)
+			}
+			chain.setSolidified(15) // base target = 11
+
+			runner := New(chain, store, Config{
+				Enabled:                             true,
+				MarginBlocks:                        1,
+				BatchBlocks:                         16,
+				V2Enabled:                           true,
+				DirectV2:                            true,
+				V2SegmentBlocks:                     4,
+				V2FrameBlocks:                       2,
+				BlockExpiryWindow:                   4,
+				DisableStateHistoryIndexExpiryGuard: true,
+				Interval:                            time.Hour,
+				MetricsNamespace:                    fmt.Sprintf("test/freezer/block_expiry_histidx_bypass_%d/", histIdxBlock),
+			})
+
+			// Pass 1: direct hot expiry proceeds despite frozen StageStateHistoryIndex.
+			if _, err := runner.OnePass(); err != nil {
+				t.Fatalf("pass 1 OnePass: %v", err)
+			}
+			if store.V2Tail() != 4 || store.V2Coverage() != 4 {
+				t.Fatalf("bypassed histIdx=%d pass 1: v2Tail=%d v2Coverage=%d, want 4/4", histIdxBlock, store.V2Tail(), store.V2Coverage())
+			}
+			// Simulate block 2 no longer resolvable after expiry and verify Pass 2 still succeeds cleanly.
+			if histIdxBlock > 0 {
+				chain.mu.Lock()
+				delete(chain.blockHashByNo, histIdxBlock)
+				chain.mu.Unlock()
+			}
+			if _, err := runner.OnePass(); err != nil {
+				t.Fatalf("pass 2 OnePass after frozen histIdx block expired: %v", err)
+			}
+			if store.V2Tail() != 8 || store.V2Coverage() != 8 {
+				t.Fatalf("bypassed histIdx=%d pass 2: v2Tail=%d v2Coverage=%d, want 8/8", histIdxBlock, store.V2Tail(), store.V2Coverage())
+			}
+		})
+	}
+}
+
+func TestRunnerBlockExpiryCorruptStageProgressFailsClosed(t *testing.T) {
+	setup := func(t *testing.T, ns string) (*rawdbfreezer.Freezer, *fakeChain, map[uint64]tcommon.Hash, map[uint64][32]byte, *Runner) {
+		t.Helper()
+		ancientDir := t.TempDir()
+		store, err := rawdbfreezer.NewFreezer(ancientDir, "", false, 2049, FreezerTableSet())
+		if err != nil {
+			t.Fatalf("open freezer: %v", err)
+		}
+		t.Cleanup(func() { store.Close() })
+
+		chain := newFakeChain()
+		hashes := make(map[uint64]tcommon.Hash)
+		txHashes := make(map[uint64][32]byte)
+		for n := uint64(0); n <= 11; n++ {
+			h, txH := plantBlockWithTx(t, chain, n)
+			hashes[n] = h
+			txHashes[n] = txH
+		}
+		if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageFinish, 11, hashes[11]); err != nil {
+			t.Fatalf("write StageFinish: %v", err)
+		}
+		chain.setSolidified(11)
+
+		runner := New(chain, store, Config{
+			Enabled:           true,
+			MarginBlocks:      1,
+			BatchBlocks:       16,
+			V2Enabled:         true,
+			DirectV2:          true,
+			V2SegmentBlocks:   4,
+			V2FrameBlocks:     2,
+			BlockExpiryWindow: 4, // base target = 7
+			Interval:          time.Hour,
+			MetricsNamespace:  ns,
+		})
+		return store, chain, hashes, txHashes, runner
+	}
+
+	t.Run("corrupt_txlookup_hash_direct_expiry", func(t *testing.T) {
+		store, chain, _, txHashes, runner := setup(t, "test/freezer/block_expiry_corrupt_txlookup/")
+		if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageTxLookup, 4, tcommon.Hash{0xde, 0xad}); err != nil {
+			t.Fatalf("write corrupt StageTxLookup: %v", err)
+		}
+		if _, err := runner.OnePass(); err == nil {
+			t.Fatal("expected OnePass error on corrupt StageTxLookup hash, got nil")
+		}
+		if stats := runner.Snapshot(); stats.BlockExpiryErrors == 0 {
+			t.Fatalf("expected BlockExpiryErrors > 0, got %+v", stats)
+		}
+		if store.V2Tail() != 0 || store.V2Coverage() != 0 {
+			t.Fatalf("corrupt StageTxLookup must not advance freezer: v2Tail=%d v2Coverage=%d", store.V2Tail(), store.V2Coverage())
+		}
+		if _, ok, err := rawdb.ReadStageProgressRow(chain.db, rawdb.StageChainBlockExpiry); err != nil || ok {
+			t.Fatalf("StageChainBlockExpiry must not be written on corrupt StageTxLookup: ok=%v err=%v", ok, err)
+		}
+		hotChain := rawdb.NewChainDB(chain.db, nil)
+		for n := uint64(1); n <= 3; n++ {
+			if blk := rawdb.ReadBlock(hotChain, n); blk == nil {
+				t.Fatalf("hot block %d deleted despite corrupt StageTxLookup", n)
+			}
+			txH := txHashes[n]
+			if num := rawdb.ReadTransactionIndex(hotChain, txH[:]); num == nil || *num != n {
+				t.Fatalf("hot tx index %d deleted despite corrupt StageTxLookup", n)
+			}
+		}
+	})
+
+	t.Run("unbound_txlookup_fails_closed", func(t *testing.T) {
+		store, chain, _, _, runner := setup(t, "test/freezer/block_expiry_unbound_txlookup/")
+		if err := rawdb.WriteStageProgress(chain.db, rawdb.StageTxLookup, 4); err != nil {
+			t.Fatalf("write unbound StageTxLookup: %v", err)
+		}
+		if _, err := runner.OnePass(); err == nil {
+			t.Fatal("expected OnePass error on unbound StageTxLookup, got nil")
+		}
+		if store.V2Tail() != 0 {
+			t.Fatalf("unbound StageTxLookup must not expire blocks: v2Tail=%d", store.V2Tail())
+		}
+		if _, ok, err := rawdb.ReadStageProgressRow(chain.db, rawdb.StageChainBlockExpiry); err != nil || ok {
+			t.Fatalf("StageChainBlockExpiry must not be written on unbound StageTxLookup: ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("corrupt_txlookup_hash_retained_v2", func(t *testing.T) {
+		store, chain, hashes, _, runner := setup(t, "test/freezer/block_expiry_corrupt_txlookup_v2/")
+		// First freeze [0, 4) into retained V2 by lagging StageTxLookup at 2.
+		if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageTxLookup, 2, hashes[2]); err != nil {
+			t.Fatalf("write valid StageTxLookup=2: %v", err)
+		}
+		if _, err := runner.OnePass(); err != nil {
+			t.Fatalf("freeze pass: %v", err)
+		}
+		if store.V2Coverage() != 4 || store.V2Tail() != 0 {
+			t.Fatalf("precondition v2Coverage=%d v2Tail=%d, want 4/0", store.V2Coverage(), store.V2Tail())
+		}
+		// Now corrupt StageTxLookup hash at block 6 and verify retained V2 expiry fails closed.
+		if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageTxLookup, 6, tcommon.Hash{0xba, 0xad}); err != nil {
+			t.Fatalf("write corrupt StageTxLookup=6: %v", err)
+		}
+		if _, err := runner.OnePass(); err == nil {
+			t.Fatal("expected OnePass error on corrupt StageTxLookup during retained V2 expiry, got nil")
+		}
+		if store.V2Tail() != 0 {
+			t.Fatalf("retained V2 segment expired despite corrupt StageTxLookup: v2Tail=%d", store.V2Tail())
+		}
+		if _, ok, err := rawdb.ReadStageProgressRow(chain.db, rawdb.StageChainBlockExpiry); err != nil || ok {
+			t.Fatalf("StageChainBlockExpiry must not advance on corrupt StageTxLookup: ok=%v err=%v", ok, err)
+		}
+		for n := uint64(1); n < 4; n++ {
+			if _, err := store.Ancient(rawdb.AncientBlocksTable, n); err != nil {
+				t.Fatalf("retained V2 block %d lost despite corrupt StageTxLookup: %v", n, err)
+			}
+		}
+	})
+
+	t.Run("corrupt_state_history_index_hash_fails_closed", func(t *testing.T) {
+		store, chain, hashes, _, runner := setup(t, "test/freezer/block_expiry_corrupt_histidx/")
+		if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageTxLookup, 11, hashes[11]); err != nil {
+			t.Fatalf("write valid StageTxLookup=11: %v", err)
+		}
+		if err := rawdb.WriteStageProgressWithHash(chain.db, rawdb.StageStateHistoryIndex, 4, tcommon.Hash{0xfe, 0xed}); err != nil {
+			t.Fatalf("write corrupt StageStateHistoryIndex: %v", err)
+		}
+		if _, err := runner.OnePass(); err == nil {
+			t.Fatal("expected OnePass error on corrupt StageStateHistoryIndex hash, got nil")
+		}
+		if store.V2Tail() != 0 {
+			t.Fatalf("corrupt StageStateHistoryIndex must not expire blocks: v2Tail=%d", store.V2Tail())
+		}
+		if _, ok, err := rawdb.ReadStageProgressRow(chain.db, rawdb.StageChainBlockExpiry); err != nil || ok {
+			t.Fatalf("StageChainBlockExpiry must not be written on corrupt StageStateHistoryIndex: ok=%v err=%v", ok, err)
+		}
+	})
 }

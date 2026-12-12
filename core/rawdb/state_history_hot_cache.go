@@ -513,6 +513,16 @@ func stateHistoryPackDigest(value []byte, blockNum uint64) ([32]byte, bool) {
 	return out, true
 }
 
+func isEarlierStateDomainChange(a, b *StateDomainChange) bool {
+	if a.BlockNum != b.BlockNum {
+		return a.BlockNum < b.BlockNum
+	}
+	if a.TxNum != b.TxNum {
+		return a.TxNum < b.TxNum
+	}
+	return a.Seq < b.Seq
+}
+
 func backfillKeyBlocksFromSummary(hotCache *StateHistoryHotTailCache, blocks []hotTailBlockRef, latestKey string, hit *StateDomainChange) {
 	if hotCache == nil || latestKey == "" {
 		return
@@ -604,7 +614,17 @@ func readFirstStateHistoryTailOwnerKeys(
 		if reqSummaryAbandoned || reqSummary == nil {
 			return
 		}
-		if _, exists := reqSummary.byKey[kStr]; exists {
+		if existing, exists := reqSummary.byKey[kStr]; exists {
+			if !isEarlierStateDomainChange(row, existing) {
+				return
+			}
+			delta := (len(row.Key) + len(row.Prev) + len(row.Next)) - (len(existing.Key) + len(existing.Prev) + len(existing.Next))
+			if reqSummaryBytes+delta > stateHistoryQueryTailBytes {
+				abandonReqSummary()
+				return
+			}
+			reqSummary.byKey[kStr] = cloneStateDomainChange(row)
+			reqSummaryBytes += delta
 			return
 		}
 		sz := 256 + len(kStr) + len(row.Key) + len(row.Prev) + len(row.Next)
@@ -722,6 +742,7 @@ func readFirstStateHistoryTailOwnerKeys(
 					return true, nil
 				}
 				// Sub-block TxNum boundary: fall through to exact single-owner decode without mutating ownerBlocks.
+				abandonReqSummary()
 			}
 
 			// Check per-key cache when ownerEntry was a miss (typically large high-churn owners).
@@ -757,12 +778,13 @@ func readFirstStateHistoryTailOwnerKeys(
 			}
 
 			var (
-				ownerBuild        *hotTailOwnerBlockEntry
-				ownerTooLarge     bool
-				ownerEmpty        = true
-				ownerMinTx        = uint64(^uint64(0))
-				ownerMaxTx        uint64
-				blockFirstWanted  = make(map[string]*StateDomainChange, len(unresolved))
+				ownerBuild       *hotTailOwnerBlockEntry
+				ownerTooLarge    bool
+				skipBlockCache   bool
+				ownerEmpty       = true
+				ownerMinTx       = uint64(^uint64(0))
+				ownerMaxTx       uint64
+				blockFirstWanted = make(map[string]*StateDomainChange, len(unresolved))
 			)
 			canCacheOwner := ownerEntry == nil && digestOK && view.hotCache != nil
 			if canCacheOwner {
@@ -786,13 +808,19 @@ func readFirstStateHistoryTailOwnerKeys(
 				if row.TxNum > ownerMaxTx {
 					ownerMaxTx = row.TxNum
 				}
+				inTxWindow := stateDomainChangeInTxWindow(row, targetTxNum, headTxNum)
+				if !inTxWindow {
+					abandonReqSummary()
+				}
 				var kerr error
 				keyBuf, kerr = appendStateDomainChangeLatestKey(keyBuf[:0], row)
 				if kerr != nil {
+					skipBlockCache = true
+					ownerTooLarge = true
 					if ownerBuild != nil {
-						ownerTooLarge = true
 						ownerBuild.byKey = nil
 					}
+					abandonReqSummary()
 				} else {
 					kStr := string(keyBuf)
 					if ownerBuild != nil && !ownerTooLarge {
@@ -806,11 +834,21 @@ func readFirstStateHistoryTailOwnerKeys(
 							}
 							if (!exists && len(ownerBuild.byKey)+1 > stateHistoryHotOwnerBlockMaxKeys) || ownerBuild.bytes+sz > stateHistoryHotOwnerBlockMaxBytes {
 								ownerTooLarge = true
-								ownerBuild.byKey = nil
-								if !sawLargeOwner {
-									sawLargeOwner = true
-									ensureReqSummary()
+								if !reqSummaryAbandoned {
+									if !sawLargeOwner {
+										sawLargeOwner = true
+										ensureReqSummary()
+									}
+									if !reqSummaryAbandoned && reqSummary != nil {
+										for earlyKey, earlyRow := range ownerBuild.byKey {
+											recordSummaryRow(earlyKey, earlyRow)
+											if reqSummaryAbandoned {
+												break
+											}
+										}
+									}
 								}
+								ownerBuild.byKey = nil
 							} else {
 								ownerBuild.byKey[kStr] = cloneStateDomainChange(row)
 								ownerBuild.bytes += sz
@@ -823,7 +861,7 @@ func readFirstStateHistoryTailOwnerKeys(
 							blockFirstWanted[kStr] = cloneStateDomainChange(row)
 						}
 					}
-					if stateDomainChangeInTxWindow(row, targetTxNum, headTxNum) {
+					if inTxWindow {
 						recordSummaryRow(kStr, row)
 						if callerKey, ok := wantedLatest[kStr]; ok {
 							first[callerKey] = cloneStateDomainChange(row)
@@ -853,8 +891,10 @@ func readFirstStateHistoryTailOwnerKeys(
 						view.hotCache.putOwnerBlock(num, digest, owner, ownerBuild)
 						recordCompactBlock(num, digest, digestOK, ownerBuild)
 					} else {
-						for kStr := range unresolved {
-							view.hotCache.putKeyBlock(num, digest, kStr, blockFirstWanted[kStr])
+						if !skipBlockCache {
+							for kStr := range unresolved {
+								view.hotCache.putKeyBlock(num, digest, kStr, blockFirstWanted[kStr])
+							}
 						}
 						if !reqSummaryAbandoned && reqSummary != nil {
 							if ownerEmpty || (targetTxNum < ownerMinTx && ownerMaxTx <= headTxNum) {
@@ -864,7 +904,7 @@ func readFirstStateHistoryTailOwnerKeys(
 							}
 						}
 					}
-				} else if ownerTooLarge {
+				} else {
 					abandonReqSummary()
 				}
 				if len(wantedLatest) == 0 {

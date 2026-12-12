@@ -321,8 +321,13 @@ func (b *TronBackend) getBlockHeaderByNumber(number uint64) (*types.Block, error
 	if current != nil {
 		solidified = b.fastSolidifiedBlockNum(current.Number())
 	}
-	if number <= solidified {
-		if cached, ok := b.solidifiedHeaders.get(number); ok {
+	var epoch uint64
+	if b.chain != nil {
+		epoch = b.chain.solidifiedReorgEpoch.Load()
+	}
+	canCache := number <= solidified && (number == 0 || (b.chain != nil && b.chain.enforceFinalityFence()))
+	if canCache {
+		if cached, ok := b.solidifiedHeaders.get(number, epoch); ok {
 			return cached, nil
 		}
 	}
@@ -333,8 +338,8 @@ func (b *TronBackend) getBlockHeaderByNumber(number uint64) (*types.Block, error
 	if !ok {
 		return nil, fmt.Errorf("block %d not found", number)
 	}
-	if number <= solidified {
-		b.solidifiedHeaders.put(number, block)
+	if canCache {
+		b.solidifiedHeaders.put(number, epoch, block)
 	}
 	return block, nil
 }
@@ -532,28 +537,31 @@ func (b *TronBackend) TriggerConstantContractAt(owner, contractAddr tcommon.Addr
 }
 
 func (b *TronBackend) TriggerConstantContractAtContext(ctx context.Context, owner, contractAddr tcommon.Address, data []byte, energyLimit int64, blockNum uint64) (*tronapi.TriggerResult, error) {
-	block, err := b.getBlockHeaderByNumber(blockNum)
+	session, err := b.archiveStateAt(blockNum, ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer session.Close()
+	block, err := session.blockHeaderByNumber(b, blockNum)
 	if err != nil {
 		return nil, err
 	}
 	if block == nil {
 		return nil, fmt.Errorf("block %d not found", blockNum)
 	}
-	session, err := b.archiveStateAt(blockNum, ctx)
+	root, err := session.executionRoot(blockNum, block)
 	if err != nil {
 		return nil, err
 	}
-	defer session.Close()
-	root, err := b.archiveExecutionRoot(blockNum, session)
-	if err != nil {
-		return nil, err
-	}
-	return b.triggerConstantContractAtRoot(ctx, owner, contractAddr, data, energyLimit, root, block, session.reader, blockNum)
+	return b.triggerConstantContractAtRoot(ctx, owner, contractAddr, data, energyLimit, root, block, session, blockNum)
 }
 
 func (b *TronBackend) archiveExecutionRoot(blockNum uint64, session *archiveStateSession) (tcommon.Hash, error) {
 	if session != nil && blockNum == session.headNum {
 		return session.headRoot, nil
+	}
+	if session != nil && session.chainView != nil {
+		return session.executionRoot(blockNum, nil)
 	}
 	if root, ok, err := b.chain.stateRootAtBlockStrict(blockNum); err != nil {
 		return tcommon.Hash{}, err
@@ -568,7 +576,7 @@ func (b *TronBackend) archiveExecutionRoot(blockNum uint64, session *archiveStat
 
 const defaultArchiveConstantCallTimeout = 30 * time.Second
 
-func (b *TronBackend) triggerConstantContractAtRoot(ctx context.Context, owner, contractAddr tcommon.Address, data []byte, energyLimit int64, root tcommon.Hash, block *types.Block, history *state.PersistentHistoryReader, historyBlock uint64) (*tronapi.TriggerResult, error) {
+func (b *TronBackend) triggerConstantContractAtRoot(ctx context.Context, owner, contractAddr tcommon.Address, data []byte, energyLimit int64, root tcommon.Hash, block *types.Block, session *archiveStateSession, historyBlock uint64) (*tronapi.TriggerResult, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -577,7 +585,11 @@ func (b *TronBackend) triggerConstantContractAtRoot(ctx context.Context, owner, 
 	if block == nil {
 		return nil, fmt.Errorf("block context not available")
 	}
-	statedbCopy, err := b.archiveExecutionState(root, block.Number(), history, historyBlock)
+	var history *state.PersistentHistoryReader
+	if session != nil {
+		history = session.reader
+	}
+	statedbCopy, err := b.archiveExecutionStateInSession(root, block.Number(), history, historyBlock, session)
 	if err != nil {
 		return nil, err
 	}
@@ -593,7 +605,7 @@ func (b *TronBackend) triggerConstantContractAtRoot(ctx context.Context, owner, 
 	)
 	if history != nil {
 		subContracts := b.contractCallGraph.get(contractAddr)
-		dp, forkFlags, err = b.resolveHistoricalTVMContext(ctx, statedbCopy, block, history, historyBlock, owner, contractAddr, subContracts, stakeGuardVersion)
+		dp, forkFlags, err = b.resolveHistoricalTVMContext(ctx, statedbCopy, block, session, historyBlock, owner, contractAddr, subContracts, stakeGuardVersion)
 	} else if cached, hit, dpErr := b.headDynamicPropertiesForRootStrict(root); dpErr != nil {
 		return nil, fmt.Errorf("load constant-call dynamic properties: %w", dpErr)
 	} else if hit {
@@ -655,8 +667,9 @@ func (b *TronBackend) triggerConstantContractAtRoot(ctx context.Context, owner, 
 	evm := vm.NewTVM(statedbCopy, dp, owner, block.Number(), block.Timestamp(), tcommon.Address{}, 1, cfg)
 	defer vm.ReleaseTVM(evm)
 	// BLOCKHASH/CHAINID need chain data; route through the ancient-aware
-	// lookup so constant calls see the same hashes as block execution.
-	evm.SetDB(b.chain.vmKV(b.chain.buffer))
+	// lookup (pinned to the archive session when present) so constant calls
+	// see the same hashes as block execution on that exact branch.
+	evm.SetDB(session.vmKV(b.chain))
 
 	ret, energyLeft, vmErr := evm.Call(owner, contractAddr, data, uint64(energyLimit), 0)
 	energyUsed := energyLimit - int64(energyLeft)
@@ -693,6 +706,10 @@ func (b *TronBackend) triggerConstantContractAtRoot(ctx context.Context, owner, 
 }
 
 func (b *TronBackend) archiveExecutionState(root tcommon.Hash, blockNum uint64, history *state.PersistentHistoryReader, historyBlock uint64) (*state.StateDB, error) {
+	return b.archiveExecutionStateInSession(root, blockNum, history, historyBlock, nil)
+}
+
+func (b *TronBackend) archiveExecutionStateInSession(root tcommon.Hash, blockNum uint64, history *state.PersistentHistoryReader, historyBlock uint64, session *archiveStateSession) (*state.StateDB, error) {
 	if root == (tcommon.Hash{}) {
 		return nil, fmt.Errorf("state root for block %d not available", blockNum)
 	}
@@ -700,18 +717,26 @@ func (b *TronBackend) archiveExecutionState(root tcommon.Hash, blockNum uint64, 
 	if err != nil {
 		return nil, fmt.Errorf("open state: %w", err)
 	}
+	if session != nil && session.kv != nil {
+		statedb.SetStateCodeReader(session.kv)
+		statedb.SetAccountKVIndexStore(session.kv)
+	}
 
 	statedbCopy, err := statedb.Copy()
 	if err != nil {
 		return nil, fmt.Errorf("copy state: %w", err)
+	}
+	if session != nil && session.kv != nil {
+		statedbCopy.SetStateCodeReader(session.kv)
+		statedbCopy.SetAccountKVIndexStore(session.kv)
 	}
 	if history == nil {
 		return statedbCopy, nil
 	}
 
 	statedbCopy.SetHistoricalLatestView(history, historyBlock)
-	if codeColdHistory, ok := b.stateColdHistory.(state.StateCodeColdHistoryAtOrBefore); ok {
-		txNum, err := b.archiveStateTxNumAtBlockEnd(historyBlock)
+	if codeColdHistory, ok := session.effectiveColdHistory(b).(state.StateCodeColdHistoryAtOrBefore); ok {
+		txNum, _, err := session.txNumAtBlockEnd(b, historyBlock)
 		if err != nil {
 			return nil, fmt.Errorf("resolve archive code txnum for block %d: %w", historyBlock, err)
 		}
@@ -914,6 +939,7 @@ func (b *TronBackend) TraceCallContext(ctx context.Context, from, to *tcommon.Ad
 
 	stakeGuardVersion := forks.Version4822(b.chain.effectiveGenesisHash() == params.NileGenesisHash)
 	var forkFlags historicalTVMForkFlags
+	var tvmDB vmKVStore
 	var subContracts []tcommon.Address
 	if blockNumber != nil && (cfg == nil || len(cfg.StateOverrides) == 0) {
 		subContracts = b.contractCallGraph.get(*to)
@@ -925,6 +951,7 @@ func (b *TronBackend) TraceCallContext(ctx context.Context, from, to *tcommon.Ad
 		subContracts:      subContracts,
 		stakeGuardVersion: stakeGuardVersion,
 		forkFlagsOut:      &forkFlags,
+		vmKVOut:           &tvmDB,
 	})
 	if err != nil {
 		return nil, err
@@ -960,7 +987,7 @@ func (b *TronBackend) TraceCallContext(ctx context.Context, from, to *tcommon.Ad
 	}
 
 	evm := vm.NewTVM(statedbCopy, dp, owner, block.Number(), block.Timestamp(), tcommon.Address{}, 1, tvmCfg)
-	evm.SetDB(b.chain.vmKV(b.chain.buffer))
+	evm.SetDB(tvmDB)
 
 	// The tracer captures the full execution; a revert/VM error is surfaced
 	// through the tracer result (StructLogger.failed / callFrame.error), so the
@@ -991,30 +1018,31 @@ type traceStateOptions struct {
 	subContracts      []tcommon.Address
 	stakeGuardVersion int32
 	forkFlagsOut      *historicalTVMForkFlags
+	vmKVOut           *vmKVStore
 }
 
 func (b *TronBackend) resolveHistoricalTVMContext(
 	ctx context.Context,
 	statedbCopy *state.StateDB,
 	block *types.Block,
-	history *state.PersistentHistoryReader,
+	session *archiveStateSession,
 	historyBlock uint64,
 	owner, contractAddr tcommon.Address,
 	subContracts []tcommon.Address,
 	stakeGuardVersion int32,
 ) (*state.DynamicProperties, historicalTVMForkFlags, error) {
+	history := session.reader
 	var (
 		solidified  uint64
 		canCacheTVM bool
 		blockHash   tcommon.Hash
 	)
-	if block != nil && b.chain != nil {
-		if head := b.chain.CurrentBlock(); head != nil {
-			solidified = b.fastSolidifiedBlockNum(head.Number())
-			if solidified > 0 && historyBlock < head.Number() && historyBlock <= solidified {
-				canCacheTVM = true
-				blockHash = block.Hash()
-			}
+	if block != nil && session != nil {
+		solidified = session.solidified
+		if solidified > 0 && historyBlock < session.headNum && historyBlock <= solidified &&
+			(b.chain == nil || b.chain.enforceFinalityFence()) {
+			canCacheTVM = true
+			blockHash = block.Hash()
 		}
 	}
 	versions := []int32{27, 35, stakeGuardVersion, stakeGuardVersion + 1}
@@ -1037,7 +1065,7 @@ func (b *TronBackend) resolveHistoricalTVMContext(
 	}); err != nil {
 		return nil, historicalTVMForkFlags{}, err
 	}
-	dp, err := b.executionTVMDynamicPropertiesStrict(statedbCopy, block)
+	dp, err := b.executionTVMDynamicPropertiesStrictFromKV(session.kvReader(b), statedbCopy, block)
 	if err != nil {
 		return nil, historicalTVMForkFlags{}, err
 	}
@@ -1102,28 +1130,33 @@ func (b *TronBackend) traceStateContextContext(ctx context.Context, blockNumber 
 				return nil, nil, nil, release, fmt.Errorf("load trace dynamic properties: %w", err)
 			}
 		}
+		if opts.vmKVOut != nil {
+			*opts.vmKVOut = b.chain.vmKV(b.chain.buffer)
+		}
 		return statedbCopy, dp, current, release, nil
 	}
 
 	num := *blockNumber
-	block, err := b.getBlockHeaderByNumber(num)
-	if err != nil {
-		return nil, nil, nil, release, err
-	}
-	if block == nil {
-		return nil, nil, nil, release, fmt.Errorf("block %d not found", num)
-	}
 	session, err := b.archiveStateAt(num, ctx)
 	if err != nil {
 		return nil, nil, nil, release, err
 	}
 	release = session.Close
-	root, err := b.archiveExecutionRoot(num, session)
+	block, err := session.blockHeaderByNumber(b, num)
 	if err != nil {
 		release()
 		return nil, nil, nil, func() {}, err
 	}
-	statedbCopy, err := b.archiveExecutionState(root, num, session.reader, num)
+	if block == nil {
+		release()
+		return nil, nil, nil, func() {}, fmt.Errorf("block %d not found", num)
+	}
+	root, err := session.executionRoot(num, block)
+	if err != nil {
+		release()
+		return nil, nil, nil, func() {}, err
+	}
+	statedbCopy, err := b.archiveExecutionStateInSession(root, num, session.reader, num, session)
 	if err != nil {
 		release()
 		return nil, nil, nil, func() {}, err
@@ -1131,16 +1164,19 @@ func (b *TronBackend) traceStateContextContext(ctx context.Context, blockNumber 
 	var dp *state.DynamicProperties
 	if opts.useTVMContext && session.reader != nil {
 		var forkFlags historicalTVMForkFlags
-		dp, forkFlags, err = b.resolveHistoricalTVMContext(ctx, statedbCopy, block, session.reader, num, opts.owner, opts.contractAddr, opts.subContracts, opts.stakeGuardVersion)
+		dp, forkFlags, err = b.resolveHistoricalTVMContext(ctx, statedbCopy, block, session, num, opts.owner, opts.contractAddr, opts.subContracts, opts.stakeGuardVersion)
 		if err == nil && opts.forkFlagsOut != nil {
 			*opts.forkFlagsOut = forkFlags
 		}
 	} else {
-		dp, err = b.executionDynamicPropertiesStrict(statedbCopy, block)
+		dp, err = b.executionDynamicPropertiesStrictFromKV(session.kvReader(b), statedbCopy, block)
 	}
 	if err != nil {
 		release()
 		return nil, nil, nil, func() {}, fmt.Errorf("load trace dynamic properties: %w", err)
+	}
+	if opts.vmKVOut != nil {
+		*opts.vmKVOut = session.vmKV(b.chain)
 	}
 	return statedbCopy, dp, block, release, nil
 }
@@ -1181,16 +1217,23 @@ func (b *TronBackend) TraceTransactionContext(ctx context.Context, hash tcommon.
 	// Reproduce the tx's pre-state: open the parent block's post-state and replay
 	// this block's transactions up to and including the target.
 	parentNum := blockNum - 1
-	session, err := b.archiveStateAt(parentNum, ctx)
+	traceCtx := withExpectedBlockHashes(ctx, archiveExpectedBlockHashes{
+		parentNum:      parentNum,
+		parentHash:     block.ParentHash(),
+		blockNum:       blockNum,
+		blockHash:      block.Hash(),
+		checkBlockHash: true,
+	})
+	session, err := b.archiveStateAt(parentNum, traceCtx)
 	if err != nil {
 		return nil, err
 	}
 	defer session.Close()
-	parentRoot, err := b.archiveExecutionRoot(parentNum, session)
+	parentRoot, err := session.executionRoot(parentNum, nil)
 	if err != nil {
 		return nil, err
 	}
-	statedbCopy, err := b.archiveExecutionState(parentRoot, parentNum, session.reader, parentNum)
+	statedbCopy, err := b.archiveExecutionStateInSession(parentRoot, parentNum, session.reader, parentNum, session)
 	if err != nil {
 		return nil, err
 	}
@@ -1200,7 +1243,7 @@ func (b *TronBackend) TraceTransactionContext(ctx context.Context, hash tcommon.
 			return nil, err
 		}
 	}
-	dp, err := b.executionDynamicPropertiesStrict(statedbCopy, block)
+	dp, err := b.executionDynamicPropertiesStrictFromKV(session.kvReader(b), statedbCopy, block)
 	if err != nil {
 		return nil, fmt.Errorf("load transaction trace dynamic properties: %w", err)
 	}
@@ -1215,7 +1258,7 @@ func (b *TronBackend) TraceTransactionContext(ctx context.Context, hash tcommon.
 		return nil, err
 	}
 
-	_, perr := ProcessBlockTracedContext(ctx, statedbCopy, dp, block, b.chain.vmKV(b.chain.buffer),
+	_, perr := ProcessBlockTracedContext(ctx, statedbCopy, dp, block, session.vmKV(b.chain),
 		b.chain.ActiveWitnesses(), b.chain.GenesisTimestamp(), b.chain.Config().EnergyLimitForkBlockNum(),
 		false, b.chain.versionPassCache, txIndex, tracer, b.chain.effectiveGenesisHash())
 
@@ -1278,16 +1321,20 @@ func (b *TronBackend) TraceBlockContext(ctx context.Context, block *types.Block,
 	}
 
 	parentNum := block.Number() - 1
-	session, err := b.archiveStateAt(parentNum, ctx)
+	traceCtx := withExpectedBlockHashes(ctx, archiveExpectedBlockHashes{
+		parentNum:  parentNum,
+		parentHash: block.ParentHash(),
+	})
+	session, err := b.archiveStateAt(parentNum, traceCtx)
 	if err != nil {
 		return nil, err
 	}
 	defer session.Close()
-	parentRoot, err := b.archiveExecutionRoot(parentNum, session)
+	parentRoot, err := session.executionRoot(parentNum, nil)
 	if err != nil {
 		return nil, err
 	}
-	statedbCopy, err := b.archiveExecutionState(parentRoot, parentNum, session.reader, parentNum)
+	statedbCopy, err := b.archiveExecutionStateInSession(parentRoot, parentNum, session.reader, parentNum, session)
 	if err != nil {
 		return nil, err
 	}
@@ -1297,7 +1344,7 @@ func (b *TronBackend) TraceBlockContext(ctx context.Context, block *types.Block,
 			return nil, err
 		}
 	}
-	dp, err := b.executionDynamicPropertiesStrict(statedbCopy, block)
+	dp, err := b.executionDynamicPropertiesStrictFromKV(session.kvReader(b), statedbCopy, block)
 	if err != nil {
 		return nil, fmt.Errorf("load block trace dynamic properties: %w", err)
 	}
@@ -1308,7 +1355,7 @@ func (b *TronBackend) TraceBlockContext(ctx context.Context, block *types.Block,
 	}
 
 	selected := make([]bool, len(txs))
-	_, replayErr := processBlockTracedEachContext(ctx, statedbCopy, dp, block, b.chain.vmKV(b.chain.buffer),
+	_, replayErr := processBlockTracedEachContext(ctx, statedbCopy, dp, block, session.vmKV(b.chain),
 		b.chain.ActiveWitnesses(), b.chain.GenesisTimestamp(), b.chain.Config().EnergyLimitForkBlockNum(),
 		false, b.chain.versionPassCache, func(index int, tx *types.Transaction) vm.Tracer {
 			if index >= 0 && index < len(selected) {
@@ -1709,9 +1756,16 @@ func (b *TronBackend) dynamicPropertiesFromStateStrict(statedb *state.StateDB) (
 }
 
 func (b *TronBackend) executionDynamicPropertiesStrict(statedb *state.StateDB, block *types.Block) (*state.DynamicProperties, error) {
-	dp, err := b.dynamicPropertiesFromStateStrict(statedb)
+	return b.executionDynamicPropertiesStrictFromKV(b.dynamicPropertyReader(), statedb, block)
+}
+
+func (b *TronBackend) executionDynamicPropertiesStrictFromKV(kv ethdb.KeyValueReader, statedb *state.StateDB, block *types.Block) (*state.DynamicProperties, error) {
+	if kv == nil {
+		kv = b.dynamicPropertyReader()
+	}
+	dp, err := state.LoadDynamicPropertiesStrict(kv, statedb)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("load dynamic properties: %w", err)
 	}
 	if block != nil {
 		dp.SetLatestBlockHeaderNumber(int64(block.Number()))
@@ -1722,7 +1776,14 @@ func (b *TronBackend) executionDynamicPropertiesStrict(statedb *state.StateDB, b
 }
 
 func (b *TronBackend) executionTVMDynamicPropertiesStrict(statedb *state.StateDB, block *types.Block) (*state.DynamicProperties, error) {
-	dp, err := state.LoadTVMExecutionDynamicPropertiesStrict(b.dynamicPropertyReader(), statedb)
+	return b.executionTVMDynamicPropertiesStrictFromKV(b.dynamicPropertyReader(), statedb, block)
+}
+
+func (b *TronBackend) executionTVMDynamicPropertiesStrictFromKV(kv ethdb.KeyValueReader, statedb *state.StateDB, block *types.Block) (*state.DynamicProperties, error) {
+	if kv == nil {
+		kv = b.dynamicPropertyReader()
+	}
+	dp, err := state.LoadTVMExecutionDynamicPropertiesStrict(kv, statedb)
 	if err != nil {
 		return nil, fmt.Errorf("load dynamic properties: %w", err)
 	}
@@ -4818,7 +4879,11 @@ var ErrArchiveHistoryPruned = fmt.Errorf("archive history pruned for requested b
 // responsible for the flat-history availability gate (see requireArchive) and
 // must call the returned release function.
 func (b *TronBackend) historyReaderAt() (*state.PersistentHistoryReader, uint64, tcommon.Hash, func(), error) {
-	return b.historyReaderAtContext(context.Background())
+	session, err := b.historySessionAtContext(context.Background())
+	if err != nil {
+		return nil, 0, tcommon.Hash{}, nil, err
+	}
+	return session.reader, session.headNum, session.headRoot, session.Close, nil
 }
 
 const (
@@ -4865,45 +4930,40 @@ func retryHistoryReadLeaseBusy(ctx context.Context, budget time.Duration, fn fun
 	}
 }
 
-func (b *TronBackend) historyReaderAtContext(ctx context.Context, requiredBlocks ...uint64) (*state.PersistentHistoryReader, uint64, tcommon.Hash, func(), error) {
-	var (
-		reader  *state.PersistentHistoryReader
-		headNum uint64
-		root    tcommon.Hash
-		release func()
-	)
+func (b *TronBackend) historySessionAtContext(ctx context.Context, requiredBlocks ...uint64) (*archiveStateSession, error) {
+	var session *archiveStateSession
 	err := retryHistoryReadLeaseBusy(ctx, historyReadLeaseRetryBudget, func() error {
 		var attemptErr error
-		reader, headNum, root, release, attemptErr = b.historyReaderAtContextOnce(ctx, requiredBlocks...)
+		session, attemptErr = b.historySessionAtContextOnce(ctx, requiredBlocks...)
 		return attemptErr
 	})
 	if err != nil {
-		return nil, 0, tcommon.Hash{}, nil, err
+		return nil, err
 	}
-	return reader, headNum, root, release, nil
+	return session, nil
 }
 
-func (b *TronBackend) historyReaderAtContextOnce(ctx context.Context, requiredBlocks ...uint64) (*state.PersistentHistoryReader, uint64, tcommon.Hash, func(), error) {
+func (b *TronBackend) historySessionAtContextOnce(ctx context.Context, requiredBlocks ...uint64) (*archiveStateSession, error) {
 	// Fast path: when direct history (no staging route transitions) is backed
 	// by an MVCC snapshot-capable database (Pebble), capture the read snapshot
 	// under archiveSnapshotMu.RLock() instead of BlockChain.chainmu. This avoids
 	// stalling archive RPCs behind PostingPruneWorker chunks (hundreds of ms),
 	// StageStateHistoryIndex proof checks, or block VM execution.
 	if b.chain.historyStaging.Load() == nil && b.chain.buffer != nil {
-		if reader, headNum, root, release, handled, err := b.historyReaderAtContextFastMVCC(ctx, requiredBlocks...); handled {
-			return reader, headNum, root, release, err
+		if session, handled, err := b.historySessionAtContextFastMVCC(ctx, requiredBlocks...); handled {
+			return session, err
 		}
 	}
 	var releasePublication func()
 	if b.chain.historyStaging.Load() != nil {
 		coldManager, ok := b.stateColdHistory.(*snapshots.Manager)
 		if !ok || coldManager == nil {
-			return nil, 0, tcommon.Hash{}, nil, errors.New("archive history staging requires a pinnable cold manager")
+			return nil, errors.New("archive history staging requires a pinnable cold manager")
 		}
 		var err error
 		releasePublication, err = snapshots.AcquireHistoryStagingPublicationRead(ctx, coldManager.HistoryStagingDir())
 		if err != nil {
-			return nil, 0, tcommon.Hash{}, nil, err
+			return nil, err
 		}
 		defer func() {
 			if releasePublication != nil {
@@ -4912,7 +4972,7 @@ func (b *TronBackend) historyReaderAtContextOnce(ctx context.Context, requiredBl
 		}()
 	}
 	if err := lockMutexContext(ctx, &b.chain.chainmu); err != nil {
-		return nil, 0, tcommon.Hash{}, nil, err
+		return nil, err
 	}
 	// Deep historical requests can pin the last fully promoted archive head
 	// immediately. Only a request for a newer, still-in-flight block must drain
@@ -4924,11 +4984,11 @@ func (b *TronBackend) historyReaderAtContextOnce(ctx context.Context, requiredBl
 	}
 	if errPtr := b.chain.commitErr.Load(); errPtr != nil {
 		b.chain.chainmu.Unlock()
-		return nil, 0, tcommon.Hash{}, nil, fmt.Errorf("settle archive state snapshot: %w", *errPtr)
+		return nil, fmt.Errorf("settle archive state snapshot: %w", *errPtr)
 	}
 	if head == nil {
 		b.chain.chainmu.Unlock()
-		return nil, 0, tcommon.Hash{}, nil, errors.New("archive state head is unavailable")
+		return nil, errors.New("archive state head is unavailable")
 	}
 	headNum := head.Number()
 	var snapshot *blockbuffer.ReadSnapshot
@@ -4940,7 +5000,7 @@ func (b *TronBackend) historyReaderAtContextOnce(ctx context.Context, requiredBl
 		coldManager, ok := b.stateColdHistory.(*snapshots.Manager)
 		if !ok || coldManager == nil {
 			b.chain.chainmu.Unlock()
-			return nil, 0, tcommon.Hash{}, nil, errors.New("archive history staging requires a pinnable cold manager")
+			return nil, errors.New("archive history staging requires a pinnable cold manager")
 		}
 		// The manager captures the hot snapshot under its route-generation lock
 		// while chainmu holds the canonical head fixed. A previously captured hot
@@ -4967,7 +5027,7 @@ func (b *TronBackend) historyReaderAtContextOnce(ctx context.Context, requiredBl
 		})
 		if snapshotErr != nil {
 			b.chain.chainmu.Unlock()
-			return nil, 0, tcommon.Hash{}, nil, fmt.Errorf("snapshot staged archive history: %w", snapshotErr)
+			return nil, fmt.Errorf("snapshot staged archive history: %w", snapshotErr)
 		}
 	} else {
 		snapshot, snapshotErr = b.chain.buffer.NewReadSnapshotThrough(headNum)
@@ -4981,7 +5041,7 @@ func (b *TronBackend) historyReaderAtContextOnce(ctx context.Context, requiredBl
 						_ = snapshot.Close()
 					}
 					b.chain.chainmu.Unlock()
-					return nil, 0, tcommon.Hash{}, nil, err
+					return nil, err
 				}
 				if pinned != nil {
 					_, coldCache := b.archiveCaches()
@@ -5013,29 +5073,64 @@ func (b *TronBackend) historyReaderAtContextOnce(ctx context.Context, requiredBl
 		if errPtr := b.chain.commitErr.Load(); errPtr != nil {
 			closeSnapshot()
 			b.chain.chainmu.Unlock()
-			return nil, 0, tcommon.Hash{}, nil, fmt.Errorf("settle archive state snapshot: %w", *errPtr)
+			return nil, fmt.Errorf("settle archive state snapshot: %w", *errPtr)
 		}
 		head = b.chain.archiveReadableHead()
 		headNum = head.Number()
 	}
-	root, ok, err := b.chain.stateRootAtBlockStrict(headNum)
+	var (
+		chainView *rawdb.ChainDB
+		kv        archiveKVStore
+		txRangeKV ethdb.KeyValueReader
+		root      tcommon.Hash
+		ok        bool
+		err       error
+	)
+	if snapshotErr == nil {
+		chainView = b.newPinnedChainView(snapshot, readerColdHistory)
+		kv = snapshot
+		txRangeKV = snapshot
+		if historyView != nil {
+			txRangeKV = historyView
+		}
+		root, ok, err = stateRootForKnownBlockStrictInView(chainView, snapshot, head)
+	} else if errors.Is(snapshotErr, blockbuffer.ErrReadSnapshotUnsupported) {
+		chainView = b.chain.chaindb
+		if b.chain.buffer != nil {
+			kv = b.chain.buffer
+		} else if b.chain.db != nil {
+			kv = b.chain.db
+		}
+		txRangeKV = kv
+		root, ok, err = b.chain.stateRootAtBlockStrict(headNum)
+	} else {
+		closeSnapshot()
+		b.chain.chainmu.Unlock()
+		return nil, fmt.Errorf("snapshot archive state: %w", snapshotErr)
+	}
 	if err != nil {
 		closeSnapshot()
 		b.chain.chainmu.Unlock()
-		return nil, 0, tcommon.Hash{}, nil, err
+		return nil, err
 	}
 	if !ok {
 		closeSnapshot()
 		b.chain.chainmu.Unlock()
-		return nil, 0, tcommon.Hash{}, nil, fmt.Errorf("state root for head block %d not available", headNum)
+		return nil, fmt.Errorf("state root for head block %d not available", headNum)
 	}
 	live, err := b.chain.openState(root)
 	if err != nil {
 		closeSnapshot()
 		b.chain.chainmu.Unlock()
-		return nil, 0, tcommon.Hash{}, nil, fmt.Errorf("open head state: %w", err)
+		return nil, fmt.Errorf("open head state: %w", err)
 	}
-	historyDB := stateHistoryReaderDB(b.chain.buffer)
+	solidified := b.fastSolidifiedBlockNum(headNum)
+	var historyDB stateHistoryReaderDB
+	if b.chain.buffer != nil {
+		historyDB = b.chain.buffer
+	} else if b.chain.db != nil {
+		historyDB = b.chain.db
+	}
 	release := func() { closeSnapshot(); b.chain.chainmu.Unlock() }
 	if snapshotErr == nil {
 		if historyView != nil {
@@ -5047,43 +5142,51 @@ func (b *TronBackend) historyReaderAtContextOnce(ctx context.Context, requiredBl
 		live.SetAccountKVIndexStore(snapshot)
 		b.chain.chainmu.Unlock()
 		release = closeSnapshot
-	} else if !errors.Is(snapshotErr, blockbuffer.ErrReadSnapshotUnsupported) {
-		closeSnapshot()
-		b.chain.chainmu.Unlock()
-		return nil, 0, tcommon.Hash{}, nil, fmt.Errorf("snapshot archive state: %w", snapshotErr)
 	}
 	hotCache, _ := b.archiveCaches()
-	historyDB = rawdb.WithStateHistoryQueryTailCacheWithHotCache(ctx, historyDB, hotCache, b.fastSolidifiedBlockNum(headNum))
+	historyDB = rawdb.WithStateHistoryQueryTailCacheWithHotCache(ctx, historyDB, hotCache, solidified)
 	reader := state.NewPersistentHistoryReaderWithColdHistory(historyDB, live, headNum, readerColdHistory)
 	reader.SetContext(ctx)
-	return reader, headNum, root, release, nil
+	return &archiveStateSession{
+		reader:      reader,
+		headNum:     headNum,
+		headHash:    head.Hash(),
+		headBlock:   head,
+		headRoot:    root,
+		solidified:  solidified,
+		kv:          kv,
+		txRangeKV:   txRangeKV,
+		chainView:   chainView,
+		coldHistory: readerColdHistory,
+		release:     release,
+	}, nil
 }
 
-// historyReaderAtContextFastMVCC captures an immutable MVCC Pebble+blockbuffer
+// historySessionAtContextFastMVCC captures an immutable MVCC Pebble+blockbuffer
 // snapshot under archiveSnapshotMu.RLock() without touching BlockChain.chainmu.
 // Returns handled=false when the caller must fall back to the chainmu path
 // (e.g. non-MVCC memorydb backends or an in-flight async block ahead of
 // archiveReadableHead).
-func (b *TronBackend) historyReaderAtContextFastMVCC(ctx context.Context, requiredBlocks ...uint64) (*state.PersistentHistoryReader, uint64, tcommon.Hash, func(), bool, error) {
+func (b *TronBackend) historySessionAtContextFastMVCC(ctx context.Context, requiredBlocks ...uint64) (*archiveStateSession, bool, error) {
 	if err := lockRWMutexReadContext(ctx, &b.chain.archiveSnapshotMu); err != nil {
-		return nil, 0, tcommon.Hash{}, nil, true, err
+		return nil, true, err
 	}
 	if b.chain.closed.Load() {
 		b.chain.archiveSnapshotMu.RUnlock()
-		return nil, 0, tcommon.Hash{}, nil, true, ErrBlockChainClosed
+		return nil, true, ErrBlockChainClosed
 	}
 	if errPtr := b.chain.commitErr.Load(); errPtr != nil {
 		b.chain.archiveSnapshotMu.RUnlock()
-		return nil, 0, tcommon.Hash{}, nil, true, fmt.Errorf("settle archive state snapshot: %w", *errPtr)
+		return nil, true, fmt.Errorf("settle archive state snapshot: %w", *errPtr)
 	}
 	peekHead := b.chain.archiveReadableHead()
 	if peekHead == nil {
 		b.chain.archiveSnapshotMu.RUnlock()
-		return nil, 0, tcommon.Hash{}, nil, true, errors.New("archive state head is unavailable")
+		return nil, true, errors.New("archive state head is unavailable")
 	}
 	if len(requiredBlocks) > 0 && requiredBlocks[0] > peekHead.Number() && b.chain.commitPending != nil {
 		b.chain.archiveSnapshotMu.RUnlock()
-		return nil, 0, tcommon.Hash{}, nil, false, nil
+		return nil, false, nil
 	}
 	var capturedHead *types.Block
 	snapshot, headNum, snapshotErr := b.chain.buffer.NewReadSnapshotThroughDynamic(func() (uint64, bool) {
@@ -5097,9 +5200,9 @@ func (b *TronBackend) historyReaderAtContextFastMVCC(ctx context.Context, requir
 	if snapshotErr != nil {
 		b.chain.archiveSnapshotMu.RUnlock()
 		if errors.Is(snapshotErr, blockbuffer.ErrReadSnapshotUnsupported) {
-			return nil, 0, tcommon.Hash{}, nil, false, nil
+			return nil, false, nil
 		}
-		return nil, 0, tcommon.Hash{}, nil, true, fmt.Errorf("snapshot archive state: %w", snapshotErr)
+		return nil, true, fmt.Errorf("snapshot archive state: %w", snapshotErr)
 	}
 	readerColdHistory := b.stateColdHistory
 	var releaseDirectCold func()
@@ -5108,7 +5211,7 @@ func (b *TronBackend) historyReaderAtContextFastMVCC(ctx context.Context, requir
 		if err != nil {
 			_ = snapshot.Close()
 			b.chain.archiveSnapshotMu.RUnlock()
-			return nil, 0, tcommon.Hash{}, nil, true, err
+			return nil, true, err
 		}
 		if pinned != nil {
 			_, coldCache := b.archiveCaches()
@@ -5122,32 +5225,46 @@ func (b *TronBackend) historyReaderAtContextFastMVCC(ctx context.Context, requir
 			releaseDirectCold()
 		}
 	}
-	root, ok, err := b.chain.stateRootForKnownBlockStrict(capturedHead)
+	chainView := b.newPinnedChainView(snapshot, readerColdHistory)
+	root, ok, err := stateRootForKnownBlockStrictInView(chainView, snapshot, capturedHead)
 	if err != nil {
 		closeSnapshot()
 		b.chain.archiveSnapshotMu.RUnlock()
-		return nil, 0, tcommon.Hash{}, nil, true, err
+		return nil, true, err
 	}
 	if !ok {
 		closeSnapshot()
 		b.chain.archiveSnapshotMu.RUnlock()
-		return nil, 0, tcommon.Hash{}, nil, true, fmt.Errorf("state root for head block %d not available", headNum)
+		return nil, true, fmt.Errorf("state root for head block %d not available", headNum)
 	}
 	live, err := b.chain.openState(root)
 	if err != nil {
 		closeSnapshot()
 		b.chain.archiveSnapshotMu.RUnlock()
-		return nil, 0, tcommon.Hash{}, nil, true, fmt.Errorf("open head state: %w", err)
+		return nil, true, fmt.Errorf("open head state: %w", err)
 	}
 	live.SetStateCodeReader(snapshot)
 	live.SetAccountKVIndexStore(snapshot)
+	solidified := b.fastSolidifiedBlockNum(headNum)
 	b.chain.archiveSnapshotMu.RUnlock()
 
 	hotCache, _ := b.archiveCaches()
-	historyDB := rawdb.WithStateHistoryQueryTailCacheWithHotCache(ctx, snapshot, hotCache, b.fastSolidifiedBlockNum(headNum))
+	historyDB := rawdb.WithStateHistoryQueryTailCacheWithHotCache(ctx, snapshot, hotCache, solidified)
 	reader := state.NewPersistentHistoryReaderWithColdHistory(historyDB, live, headNum, readerColdHistory)
 	reader.SetContext(ctx)
-	return reader, headNum, root, closeSnapshot, true, nil
+	return &archiveStateSession{
+		reader:      reader,
+		headNum:     headNum,
+		headHash:    capturedHead.Hash(),
+		headBlock:   capturedHead,
+		headRoot:    root,
+		solidified:  solidified,
+		kv:          snapshot,
+		txRangeKV:   snapshot,
+		chainView:   chainView,
+		coldHistory: readerColdHistory,
+		release:     closeSnapshot,
+	}, true, nil
 }
 
 func lockRWMutexReadContext(ctx context.Context, mu *sync.RWMutex) error {
@@ -5217,11 +5334,24 @@ func lockMutexContext(ctx context.Context, mu *sync.Mutex) error {
 	}
 }
 
+type archiveKVStore interface {
+	ethdb.KeyValueReader
+	ethdb.KeyValueWriter
+	ethdb.Iteratee
+}
+
 type archiveStateSession struct {
-	reader   *state.PersistentHistoryReader
-	headNum  uint64
-	headRoot tcommon.Hash
-	release  func()
+	reader      *state.PersistentHistoryReader
+	headNum     uint64
+	headHash    tcommon.Hash
+	headBlock   *types.Block
+	headRoot    tcommon.Hash
+	solidified  uint64
+	kv          archiveKVStore
+	txRangeKV   ethdb.KeyValueReader
+	chainView   *rawdb.ChainDB
+	coldHistory state.StateDomainChangeColdHistory
+	release     func()
 }
 
 func (s *archiveStateSession) Close() {
@@ -5232,35 +5362,279 @@ func (s *archiveStateSession) Close() {
 	s.release = nil
 }
 
+func (s *archiveStateSession) kvReader(b *TronBackend) ethdb.KeyValueReader {
+	if s != nil && s.kv != nil {
+		return s.kv
+	}
+	if b != nil {
+		return b.dynamicPropertyReader()
+	}
+	return nil
+}
+
+func (s *archiveStateSession) txRangeReader(b *TronBackend) ethdb.KeyValueReader {
+	if s != nil && s.txRangeKV != nil {
+		return s.txRangeKV
+	}
+	if s != nil && s.kv != nil {
+		return s.kv
+	}
+	if b != nil && b.chain != nil {
+		if b.chain.buffer != nil {
+			return b.chain.buffer
+		}
+		return b.chain.db
+	}
+	return nil
+}
+
+func (s *archiveStateSession) effectiveColdHistory(b *TronBackend) state.StateDomainChangeColdHistory {
+	if s != nil && s.coldHistory != nil {
+		return s.coldHistory
+	}
+	if b != nil {
+		return b.stateColdHistory
+	}
+	return nil
+}
+
+func (s *archiveStateSession) blockHeaderByNumber(b *TronBackend, num uint64) (*types.Block, error) {
+	if s != nil {
+		if num > s.headNum {
+			return nil, fmt.Errorf("block %d not found", num)
+		}
+		if num == s.headNum && s.headBlock != nil {
+			return s.headBlock, nil
+		}
+	}
+	if b != nil {
+		if err := b.checkBlockNumberNotExpired(num); err != nil {
+			return nil, err
+		}
+	}
+	var epoch uint64
+	if b != nil && b.chain != nil {
+		epoch = b.chain.solidifiedReorgEpoch.Load()
+	}
+	canCache := b != nil && s != nil && num <= s.solidified &&
+		(num == 0 || (b.chain != nil && b.chain.enforceFinalityFence()))
+	if canCache {
+		if cached, ok := b.solidifiedHeaders.get(num, epoch); ok {
+			return cached, nil
+		}
+	}
+	var view *rawdb.ChainDB
+	if s != nil && s.chainView != nil {
+		view = s.chainView
+	} else if b != nil && b.chain != nil {
+		view = b.chain.chaindb
+	}
+	block, ok, err := rawdb.ReadBlockHeaderStrict(view, num)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("block %d not found", num)
+	}
+	if canCache {
+		b.solidifiedHeaders.put(num, epoch, block)
+	}
+	return block, nil
+}
+
+func stateRootForKnownBlockStrictInView(chainView *rawdb.ChainDB, kv ethdb.KeyValueReader, block *types.Block) (tcommon.Hash, bool, error) {
+	if chainView == nil {
+		return tcommon.Hash{}, false, errors.New("state root for block: nil chain database")
+	}
+	if block == nil {
+		return tcommon.Hash{}, false, errors.New("state root for block: nil block")
+	}
+	root, ok, err := rawdb.ReadBlockStateRootStrict(chainView, block.Hash())
+	if err != nil {
+		return tcommon.Hash{}, false, fmt.Errorf("state root for block %d (%x): %w", block.Number(), block.Hash(), err)
+	}
+	if ok {
+		return root, true, nil
+	}
+	if block.Number() == 0 {
+		if kv == nil {
+			kv = chainView
+		}
+		root, ok, err := rawdb.ReadGenesisStateRootStrict(kv)
+		if err != nil {
+			return tcommon.Hash{}, false, fmt.Errorf("state root for genesis block: %w", err)
+		}
+		if !ok || root == (tcommon.Hash{}) {
+			return tcommon.Hash{}, false, nil
+		}
+		return root, true, nil
+	}
+	return tcommon.Hash{}, false, nil
+}
+
+func (s *archiveStateSession) executionRoot(num uint64, block *types.Block) (tcommon.Hash, error) {
+	if s != nil && num == s.headNum {
+		return s.headRoot, nil
+	}
+	if s == nil || s.chainView == nil {
+		return tcommon.Hash{}, fmt.Errorf("state root for block %d not available", num)
+	}
+	if block == nil {
+		var ok bool
+		var err error
+		block, ok, err = rawdb.ReadBlockHeaderStrict(s.chainView, num)
+		if err != nil {
+			return tcommon.Hash{}, fmt.Errorf("read block %d for state root: %w", num, err)
+		}
+		if !ok {
+			if num < s.headNum {
+				return s.headRoot, nil
+			}
+			return tcommon.Hash{}, fmt.Errorf("state root for block %d not available", num)
+		}
+	}
+	root, ok, err := stateRootForKnownBlockStrictInView(s.chainView, s.kv, block)
+	if err != nil {
+		return tcommon.Hash{}, err
+	}
+	if ok {
+		return root, nil
+	}
+	if num < s.headNum {
+		return s.headRoot, nil
+	}
+	return tcommon.Hash{}, fmt.Errorf("state root for block %d not available", num)
+}
+
+func (s *archiveStateSession) vmKV(bc *BlockChain) vmKVStore {
+	if s != nil && s.kv != nil && s.chainView != nil {
+		return vmKVStore{BufferedKVStore: s.kv, chaindb: s.chainView}
+	}
+	return bc.vmKV(bc.buffer)
+}
+
+func (s *archiveStateSession) txRangeAvailable(b *TronBackend, num uint64) (bool, error) {
+	if kv := s.txRangeReader(b); kv != nil {
+		if _, ok, err := snapshots.StateDomainHistoryTxRangeForBlock(kv, num); err != nil {
+			return false, err
+		} else if ok {
+			return true, nil
+		}
+	}
+	if cold, ok := s.effectiveColdHistory(b).(state.StateDomainChangeColdTxRange); ok {
+		_, ok, err := cold.StateTxRangeForBlock(num)
+		return ok, err
+	}
+	return false, nil
+}
+
+func (s *archiveStateSession) txNumAtBlockEnd(b *TronBackend, num uint64) (uint64, bool, error) {
+	if kv := s.txRangeReader(b); kv != nil {
+		if row, ok, err := snapshots.StateDomainHistoryTxRangeForBlock(kv, num); err != nil {
+			return 0, false, err
+		} else if ok {
+			return row.EndTxNum, true, nil
+		}
+	}
+	if cold, ok := s.effectiveColdHistory(b).(state.StateDomainChangeColdTxRange); ok {
+		row, ok, err := cold.StateTxRangeForBlock(num)
+		if err != nil {
+			return 0, false, err
+		}
+		if ok {
+			return row.EndTxNum, true, nil
+		}
+	}
+	return num, false, nil
+}
+
+func (s *archiveStateSession) blockHashAt(num uint64) (tcommon.Hash, bool, error) {
+	if s == nil {
+		return tcommon.Hash{}, false, errors.New("nil archive state session")
+	}
+	if num > s.headNum {
+		return tcommon.Hash{}, false, nil
+	}
+	if num == s.headNum && s.headHash != (tcommon.Hash{}) {
+		return s.headHash, true, nil
+	}
+	if s.chainView == nil {
+		return tcommon.Hash{}, false, errors.New("archive state session missing chain view")
+	}
+	return rawdb.ReadBlockHashByNumberStrict(s.chainView, num)
+}
+
+func (s *archiveStateSession) verifyExpectedHashes(expected *archiveExpectedBlockHashes) error {
+	if expected == nil {
+		return nil
+	}
+	gotParent, ok, err := s.blockHashAt(expected.parentNum)
+	if err != nil {
+		return fmt.Errorf("read parent block %d hash: %w", expected.parentNum, err)
+	}
+	if !ok {
+		return fmt.Errorf("parent block %d not found in archive snapshot", expected.parentNum)
+	}
+	if gotParent != expected.parentHash {
+		return fmt.Errorf("parent block %d hash mismatch: canonical %x != expected %x", expected.parentNum, gotParent, expected.parentHash)
+	}
+	if expected.checkBlockHash {
+		gotBlock, ok, err := s.blockHashAt(expected.blockNum)
+		if err != nil {
+			return fmt.Errorf("read block %d hash: %w", expected.blockNum, err)
+		}
+		if !ok {
+			return fmt.Errorf("block %d not found in archive snapshot", expected.blockNum)
+		}
+		if gotBlock != expected.blockHash {
+			return fmt.Errorf("block %d hash mismatch: canonical %x != expected %x", expected.blockNum, gotBlock, expected.blockHash)
+		}
+	}
+	return nil
+}
+
 func (b *TronBackend) archiveStateAt(blockNum uint64, contexts ...context.Context) (*archiveStateSession, error) {
 	ctx := context.Background()
 	if len(contexts) > 0 && contexts[0] != nil {
 		ctx = contexts[0]
 	}
+	expected := archiveExpectedHashesFromContext(ctx)
 	if batch := archiveBatchFromContext(ctx); batch != nil {
 		if session, handled, err := b.archiveStateFromBatch(ctx, batch, blockNum); err != nil {
 			return nil, err
 		} else if handled {
-			return session, nil
+			if expected == nil {
+				return session, nil
+			}
+			if verifyErr := session.verifyExpectedHashes(expected); verifyErr == nil {
+				return session, nil
+			}
+			// Batch snapshot predates a reorg or lacks the expected block/parent hash;
+			// retry once against a fresh unbatched snapshot below.
+			session.Close()
 		}
 	}
-	reader, headNum, headRoot, releaseHistory, err := b.historyReaderAtContext(ctx, blockNum)
+	requiredBlock := blockNum
+	if expected != nil && expected.checkBlockHash && expected.blockNum > requiredBlock {
+		requiredBlock = expected.blockNum
+	}
+	session, err := b.historySessionAtContext(ctx, requiredBlock)
 	if err != nil {
 		return nil, err
 	}
-	session := &archiveStateSession{
-		reader:   reader,
-		headNum:  headNum,
-		headRoot: headRoot,
-		release:  releaseHistory,
-	}
-	if err := reader.SetHotHistoryBlockRange(blockNum, headNum); err != nil {
+	if err := session.reader.SetHotHistoryBlockRange(blockNum, session.headNum); err != nil {
 		session.Close()
 		return nil, err
 	}
-	if err := b.requireArchive(blockNum, headNum); err != nil {
+	if err := b.requireArchiveInSession(blockNum, session); err != nil {
 		session.Close()
 		return nil, err
+	}
+	if expected != nil {
+		if err := session.verifyExpectedHashes(expected); err != nil {
+			session.Close()
+			return nil, err
+		}
 	}
 	return session, nil
 }
@@ -5271,6 +5645,11 @@ func (b *TronBackend) archiveStateAt(blockNum uint64, contexts ...context.Contex
 // A query for a strictly-older block requires StateTxRange metadata at head and
 // at the requested block (except genesis block 0).
 func (b *TronBackend) requireArchive(blockNum, headNum uint64) error {
+	return b.requireArchiveInSession(blockNum, &archiveStateSession{headNum: headNum})
+}
+
+func (b *TronBackend) requireArchiveInSession(blockNum uint64, session *archiveStateSession) error {
+	headNum := session.headNum
 	if blockNum > headNum {
 		return fmt.Errorf("block %d is beyond current head %d", blockNum, headNum)
 	}
@@ -5297,13 +5676,13 @@ func (b *TronBackend) requireArchive(blockNum, headNum uint64) error {
 		}
 	}
 
-	if ok, err := b.archiveStateTxRangeAvailable(headNum); err != nil {
+	if ok, err := session.txRangeAvailable(b, headNum); err != nil {
 		return fmt.Errorf("read flat history head range: %w", err)
 	} else if !ok {
 		return ErrArchiveHistoryDisabled
 	}
 	if blockNum > 0 {
-		if ok, err := b.archiveStateTxRangeAvailable(blockNum); err != nil {
+		if ok, err := session.txRangeAvailable(b, blockNum); err != nil {
 			return fmt.Errorf("read flat history range: %w", err)
 		} else if !ok {
 			firstAvailable := blockNum + 1
@@ -5326,34 +5705,12 @@ func archiveModeUsesLocalHistoryWindow(mode string) bool {
 }
 
 func (b *TronBackend) archiveStateTxRangeAvailable(blockNum uint64) (bool, error) {
-	if _, ok, err := snapshots.StateDomainHistoryTxRangeForBlock(b.chain.buffer, blockNum); err != nil {
-		return false, err
-	} else if ok {
-		return true, nil
-	}
-	if cold, ok := b.stateColdHistory.(state.StateDomainChangeColdTxRange); ok {
-		_, ok, err := cold.StateTxRangeForBlock(blockNum)
-		return ok, err
-	}
-	return false, nil
+	return (*archiveStateSession)(nil).txRangeAvailable(b, blockNum)
 }
 
 func (b *TronBackend) archiveStateTxNumAtBlockEnd(blockNum uint64) (uint64, error) {
-	if row, ok, err := snapshots.StateDomainHistoryTxRangeForBlock(b.chain.buffer, blockNum); err != nil {
-		return 0, err
-	} else if ok {
-		return row.EndTxNum, nil
-	}
-	if cold, ok := b.stateColdHistory.(state.StateDomainChangeColdTxRange); ok {
-		row, ok, err := cold.StateTxRangeForBlock(blockNum)
-		if err != nil {
-			return 0, err
-		}
-		if ok {
-			return row.EndTxNum, nil
-		}
-	}
-	return blockNum, nil
+	txNum, _, err := (*archiveStateSession)(nil).txNumAtBlockEnd(b, blockNum)
+	return txNum, err
 }
 
 // GetBalanceAt returns addr's TRX balance (in SUN) as it stood at the end of

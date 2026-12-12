@@ -462,3 +462,252 @@ func TestIterateStateChangePostingCandidatesDeduplicatesOverlappingFrames(t *tes
 		t.Fatalf("interior window candidates = %v, want [5]", got)
 	}
 }
+
+func TestIterateStateChangePostingOverlappingFramesV3V4AndMixed(t *testing.T) {
+	putFrame := func(t *testing.T, db ethdb.KeyValueStore, hash [sha256.Size]byte, v4 bool, blocks []uint64) {
+		t.Helper()
+		enc, err := encodeStateChangePosting(blocks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var key []byte
+		if v4 {
+			key = stateChangePostingV4Key(hash, blocks[0])
+		} else {
+			key = stateChangePostingKey(hash, blocks[0])
+		}
+		if err := db.Put(key, enc); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	modes := []struct {
+		name      string
+		frame1V4  bool
+		frame2V4  bool
+	}{
+		{name: "v3-only", frame1V4: false, frame2V4: false},
+		{name: "v4-only", frame1V4: true, frame2V4: true},
+		{name: "mixed-v3-stale-v4-new", frame1V4: false, frame2V4: true},
+		{name: "mixed-v4-stale-v3-new", frame1V4: true, frame2V4: false},
+	}
+
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, block120Exists := range []bool{false, true} {
+				sub := "orphan-120-absent"
+				if block120Exists {
+					sub = "canonical-40-and-120-both-exist"
+				}
+				t.Run(sub, func(t *testing.T) {
+					db := NewMemoryDatabase()
+					defer db.Close()
+					owner := common.Address{0x41, 0x7a}
+					const slot = "overlap-slot"
+
+					c10 := writePostingTestChange(t, db, owner, 10, slot, false)
+					_ = writePostingTestChange(t, db, owner, 40, slot, false)
+					if block120Exists {
+						_ = writePostingTestChange(t, db, owner, 120, slot, false)
+					}
+					latestKey := mustStateDomainChangeLatestKey(t, c10)
+					hash := stateChangePostingHash(latestKey)
+
+					// Frame 1: [10, 120] (pre-unwind packed frame), Frame 2: [40] (post-unwind canonical block).
+					putFrame(t, db, hash, tc.frame1V4, []uint64{10, 120})
+					putFrame(t, db, hash, tc.frame2V4, []uint64{40})
+					if err := WriteStageProgressWithHash(db, StageStateHistoryIndex, 130, common.Hash{0x13}); err != nil {
+						t.Fatal(err)
+					}
+
+					// Raw posting candidates must be strictly ascending.
+					collectCandidates := func(from, to uint64) []uint64 {
+						var got []uint64
+						if err := iterateStateChangePostingCandidatesContext(context.Background(), db, latestKey, from, to, func(b uint64) (bool, error) {
+							got = append(got, b)
+							return true, nil
+						}); err != nil {
+							t.Fatalf("candidates [%d,%d]: %v", from, to, err)
+						}
+						return got
+					}
+					if got := collectCandidates(11, 100); !slices.Equal(got, []uint64{40}) {
+						t.Fatalf("candidates [11,100] = %v, want [40]", got)
+					}
+					if got := collectCandidates(11, 130); !slices.Equal(got, []uint64{40, 120}) {
+						t.Fatalf("candidates [11,130] = %v, want [40 120]", got)
+					}
+
+					// Authoritative changeset blocks must match canonical existence in strictly ascending order.
+					wantBlocks := []uint64{10, 40}
+					if block120Exists {
+						wantBlocks = []uint64{10, 40, 120}
+					}
+					if got := collectPostingTestBlocks(t, db, owner, []byte(slot)); !slices.Equal(got, wantBlocks) {
+						t.Fatalf("canonical blocks = %v, want %v", got, wantBlocks)
+					}
+
+					// Earliest-change queries for (10, 100] and (10, 130] must both yield block 40.
+					for _, head := range []uint64{100, 130} {
+						got, err := ReadFirstStateDomainChangeByKeyBlockRange(db, 10, head, 10, head, StateFlatDomainKVLatest, owner, 0, kvdomains.ContractStorage, []byte(slot))
+						if err != nil || got == nil || got.BlockNum != 40 {
+							t.Fatalf("first change (10,%d] = (%+v, %v), want block 40", head, got, err)
+						}
+					}
+					// Query (40, 130] must yield block 120 iff block 120 exists on the new chain.
+					gotAfter40, err := ReadFirstStateDomainChangeByKeyBlockRange(db, 40, 130, 40, 130, StateFlatDomainKVLatest, owner, 0, kvdomains.ContractStorage, []byte(slot))
+					if err != nil {
+						t.Fatalf("first change (40,130]: %v", err)
+					}
+					if block120Exists {
+						if gotAfter40 == nil || gotAfter40.BlockNum != 120 {
+							t.Fatalf("first change (40,130] = %+v, want block 120", gotAfter40)
+						}
+					} else if gotAfter40 != nil {
+						t.Fatalf("first change (40,130] = %+v, want nil", gotAfter40)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestIterateStateChangePostingMultiFrameChainsDuplicatesAndCorruptTail(t *testing.T) {
+	for _, isV4 := range []bool{false, true} {
+		name := "v3"
+		if isV4 {
+			name = "v4"
+		}
+		t.Run(name, func(t *testing.T) {
+			db := NewMemoryDatabase()
+			defer db.Close()
+			latestKey := []byte("posting-chain-key-" + name)
+			hash := stateChangePostingHash(latestKey)
+
+			put := func(blocks []uint64) {
+				enc, err := encodeStateChangePosting(blocks)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var key []byte
+				if isV4 {
+					key = stateChangePostingV4Key(hash, blocks[0])
+				} else {
+					key = stateChangePostingKey(hash, blocks[0])
+				}
+				if err := db.Put(key, enc); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Multi-frame overlapping chain with duplicate block heights across frames.
+			put([]uint64{0, 10, 40, 120})
+			put([]uint64{10, 80})
+			put([]uint64{20, 40, 80})
+			put([]uint64{30, 60})
+			put([]uint64{40})
+			put([]uint64{50, 90})
+			put([]uint64{150, 200})
+			// Corrupt frame strictly above toBlock for bounded queries.
+			var corruptKey []byte
+			if isV4 {
+				corruptKey = stateChangePostingV4Key(hash, 300)
+			} else {
+				corruptKey = stateChangePostingKey(hash, 300)
+			}
+			if err := db.Put(corruptKey, []byte("corrupt-beyond-upper-bound")); err != nil {
+				t.Fatal(err)
+			}
+
+			collect := func(from, to uint64) []uint64 {
+				t.Helper()
+				var got []uint64
+				if err := iterateStateChangePostingCandidatesContext(context.Background(), db, latestKey, from, to, func(b uint64) (bool, error) {
+					got = append(got, b)
+					return true, nil
+				}); err != nil {
+					t.Fatalf("iterate [%d,%d]: %v", from, to, err)
+				}
+				return got
+			}
+
+			if got := collect(0, 250); !slices.Equal(got, []uint64{0, 10, 20, 30, 40, 50, 60, 80, 90, 120, 150, 200}) {
+				t.Fatalf("[0,250] = %v", got)
+			}
+			if got := collect(11, 100); !slices.Equal(got, []uint64{20, 30, 40, 50, 60, 80, 90}) {
+				t.Fatalf("[11,100] = %v", got)
+			}
+			if got := collect(15, 55); !slices.Equal(got, []uint64{20, 30, 40, 50}) {
+				t.Fatalf("[15,55] = %v", got)
+			}
+			if got := collect(40, 40); !slices.Equal(got, []uint64{40}) {
+				t.Fatalf("[40,40] = %v", got)
+			}
+			if got := collect(81, 120); !slices.Equal(got, []uint64{90, 120}) {
+				t.Fatalf("[81,120] = %v", got)
+			}
+			// In-range corruption at 300 must surface an error when toBlock >= 300.
+			if err := iterateStateChangePostingCandidatesContext(context.Background(), db, latestKey, 250, 300, func(uint64) (bool, error) { return true, nil }); err == nil {
+				t.Fatal("expected decode error for in-range corrupt frame at 300")
+			}
+		})
+	}
+}
+
+func TestStateChangePostingDisjointFramesStayOnZeroAllocFastPath(t *testing.T) {
+	db := NewMemoryDatabase()
+	defer db.Close()
+	latestKey := []byte("posting-disjoint-fast-path")
+	hash := stateChangePostingHash(latestKey)
+
+	for f := uint64(0); f < 5; f++ {
+		blocks := make([]uint64, 10)
+		for i := range blocks {
+			blocks[i] = f*100 + uint64(i) + 1
+		}
+		enc, err := encodeStateChangePosting(blocks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Put(stateChangePostingKey(hash, blocks[0]), enc); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Put(stateChangePostingV4Key(hash, blocks[0]), enc); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	v3 := newStateChangePostingV3Cursor(context.Background(), db, hash, 1, 1000)
+	defer v3.Close()
+	var count3 int
+	for {
+		_, ok, err := v3.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			break
+		}
+		count3++
+	}
+	if count3 != 50 || v3.merger.extra != nil {
+		t.Fatalf("v3 disjoint fast path: count=%d extra=%v", count3, v3.merger.extra)
+	}
+
+	v4 := newStateChangePostingV4Cursor(context.Background(), db, hash, 1, 1000)
+	defer v4.Close()
+	var count4 int
+	for {
+		_, ok, err := v4.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			break
+		}
+		count4++
+	}
+	if count4 != 50 || v4.merger.extra != nil {
+		t.Fatalf("v4 disjoint fast path: count=%d extra=%v", count4, v4.merger.extra)
+	}
+}

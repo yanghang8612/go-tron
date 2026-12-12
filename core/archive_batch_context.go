@@ -6,18 +6,20 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/blockbuffer"
+	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/state/snapshots"
 	"github.com/tronprotocol/go-tron/core/types"
-	"github.com/tronprotocol/go-tron/core/rawdb"
 )
 
 const solidifiedHeaderCacheSlots = 4096
 
 type solidifiedHeaderEntry struct {
 	blockNum uint64
+	epoch    uint64
 	valid    bool
 	block    *types.Block
 }
@@ -40,7 +42,7 @@ func (c *solidifiedHeaderCache) reset() {
 	c.mu.Unlock()
 }
 
-func (c *solidifiedHeaderCache) get(blockNum uint64) (*types.Block, bool) {
+func (c *solidifiedHeaderCache) get(blockNum, epoch uint64) (*types.Block, bool) {
 	if c == nil {
 		return nil, false
 	}
@@ -48,13 +50,13 @@ func (c *solidifiedHeaderCache) get(blockNum uint64) (*types.Block, bool) {
 	c.mu.RLock()
 	ent := c.entries[slot]
 	c.mu.RUnlock()
-	if !ent.valid || ent.blockNum != blockNum || ent.block == nil {
+	if !ent.valid || ent.blockNum != blockNum || ent.epoch != epoch || ent.block == nil {
 		return nil, false
 	}
 	return ent.block, true
 }
 
-func (c *solidifiedHeaderCache) put(blockNum uint64, block *types.Block) {
+func (c *solidifiedHeaderCache) put(blockNum, epoch uint64, block *types.Block) {
 	if c == nil || block == nil {
 		return
 	}
@@ -64,6 +66,7 @@ func (c *solidifiedHeaderCache) put(blockNum uint64, block *types.Block) {
 	c.mu.Lock()
 	c.entries[slot] = solidifiedHeaderEntry{
 		blockNum: blockNum,
+		epoch:    epoch,
 		valid:    true,
 		block:    block,
 	}
@@ -282,16 +285,80 @@ func (c *contractCallGraphCache) record(entry tcommon.Address, observed []tcommo
 	c.mu.Unlock()
 }
 
+var errReadOnlyArchiveSnapshot = errors.New("archive snapshot view is read-only")
+
+// readOnlySnapshotKVStore adapts a pinned *blockbuffer.ReadSnapshot to
+// ethdb.KeyValueStore so rawdb.NewChainDB can serve block headers, bodies,
+// hashes, and out-of-band state roots from the exact pinned MVCC snapshot +
+// ancient freezer without touching live ChainDB/Pebble state.
+type readOnlySnapshotKVStore struct {
+	*blockbuffer.ReadSnapshot
+}
+
+var _ ethdb.KeyValueStore = readOnlySnapshotKVStore{}
+
+func (readOnlySnapshotKVStore) Stat() (string, error) { return "", errReadOnlyArchiveSnapshot }
+func (readOnlySnapshotKVStore) SyncKeyValue() error   { return errReadOnlyArchiveSnapshot }
+func (readOnlySnapshotKVStore) DeleteRange([]byte, []byte) error {
+	return errReadOnlyArchiveSnapshot
+}
+func (readOnlySnapshotKVStore) NewBatch() ethdb.Batch            { return nil }
+func (readOnlySnapshotKVStore) NewBatchWithSize(int) ethdb.Batch { return nil }
+func (readOnlySnapshotKVStore) Compact([]byte, []byte) error     { return errReadOnlyArchiveSnapshot }
+func (readOnlySnapshotKVStore) Close() error                     { return nil }
+
+func (b *TronBackend) newPinnedChainView(snapshot *blockbuffer.ReadSnapshot, coldHistory state.StateDomainChangeColdHistory) *rawdb.ChainDB {
+	var anc rawdb.AncientReader
+	if b != nil && b.chain != nil && b.chain.chaindb != nil {
+		anc = b.chain.chaindb.AncientReader
+	}
+	view := rawdb.NewChainDB(readOnlySnapshotKVStore{snapshot}, anc)
+	if ci, ok := coldHistory.(rawdb.ChainIndexReader); ok && ci != nil {
+		view.SetChainIndexReader(ci)
+	}
+	return view
+}
+
 type archiveBatchContextKey struct{}
 
+type archiveExpectedHashKey struct{}
+
+type archiveExpectedBlockHashes struct {
+	parentNum      uint64
+	parentHash     tcommon.Hash
+	blockNum       uint64
+	blockHash      tcommon.Hash
+	checkBlockHash bool
+}
+
+func withExpectedBlockHashes(ctx context.Context, expected archiveExpectedBlockHashes) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, archiveExpectedHashKey{}, &expected)
+}
+
+func archiveExpectedHashesFromContext(ctx context.Context) *archiveExpectedBlockHashes {
+	if ctx == nil {
+		return nil
+	}
+	exp, _ := ctx.Value(archiveExpectedHashKey{}).(*archiveExpectedBlockHashes)
+	return exp
+}
+
 type sharedArchiveBaseSnapshot struct {
-	snapshot    *blockbuffer.ReadSnapshot
-	headNum     uint64
-	headRoot    tcommon.Hash
-	coldHistory state.StateDomainChangeColdHistory
-	solidified  uint64
-	sharedMemo  *state.SharedHistoryFirstMemo
-	closeFn     func()
+	snapshot             *blockbuffer.ReadSnapshot
+	chainView            *rawdb.ChainDB
+	headNum              uint64
+	headHash             tcommon.Hash
+	headBlock            *types.Block
+	headRoot             tcommon.Hash
+	reorgEpoch           uint64
+	solidifiedReorgEpoch uint64
+	coldHistory          state.StateDomainChangeColdHistory
+	solidified           uint64
+	sharedMemo           *state.SharedHistoryFirstMemo
+	closeFn              func()
 }
 
 type archiveBatchSharedState struct {
@@ -383,6 +450,8 @@ func (b *TronBackend) captureSharedArchiveBase(ctx context.Context, requiredBloc
 		b.chain.archiveSnapshotMu.RUnlock()
 		return nil, false, nil
 	}
+	reorgEpoch := b.chain.reorgEpoch.Load()
+	solidifiedReorgEpoch := b.chain.solidifiedReorgEpoch.Load()
 	var capturedHead *types.Block
 	snapshot, headNum, snapshotErr := b.chain.buffer.NewReadSnapshotThroughDynamic(func() (uint64, bool) {
 		h := b.chain.archiveReadableHead()
@@ -420,7 +489,8 @@ func (b *TronBackend) captureSharedArchiveBase(ctx context.Context, requiredBloc
 			releaseDirectCold()
 		}
 	}
-	root, ok, err := b.chain.stateRootForKnownBlockStrict(capturedHead)
+	chainView := b.newPinnedChainView(snapshot, readerColdHistory)
+	root, ok, err := stateRootForKnownBlockStrictInView(chainView, snapshot, capturedHead)
 	if err != nil {
 		closeSnapshot()
 		b.chain.archiveSnapshotMu.RUnlock()
@@ -435,13 +505,18 @@ func (b *TronBackend) captureSharedArchiveBase(ctx context.Context, requiredBloc
 	b.chain.archiveSnapshotMu.RUnlock()
 
 	return &sharedArchiveBaseSnapshot{
-		snapshot:    snapshot,
-		headNum:     headNum,
-		headRoot:    root,
-		coldHistory: readerColdHistory,
-		solidified:  solidified,
-		sharedMemo:  state.NewSharedHistoryFirstMemo(),
-		closeFn:     closeSnapshot,
+		snapshot:             snapshot,
+		chainView:            chainView,
+		headNum:              headNum,
+		headHash:             capturedHead.Hash(),
+		headBlock:            capturedHead,
+		headRoot:             root,
+		reorgEpoch:           reorgEpoch,
+		solidifiedReorgEpoch: solidifiedReorgEpoch,
+		coldHistory:          readerColdHistory,
+		solidified:           solidified,
+		sharedMemo:           state.NewSharedHistoryFirstMemo(),
+		closeFn:              closeSnapshot,
 	}, true, nil
 }
 
@@ -468,7 +543,9 @@ func (b *TronBackend) archiveStateFromBatch(ctx context.Context, batch *archiveB
 		batch.base = captured
 		base = captured
 	}
-	if blockNum > base.headNum {
+	if blockNum > base.headNum ||
+		(b.chain.reorgEpoch.Load() != base.reorgEpoch &&
+			(blockNum > base.solidified || b.chain.solidifiedReorgEpoch.Load() != base.solidifiedReorgEpoch)) {
 		batch.mu.Unlock()
 		return nil, false, nil
 	}
@@ -491,17 +568,24 @@ func (b *TronBackend) archiveStateFromBatch(ctx context.Context, batch *archiveB
 	reader.SetSharedFirstMemo(base.sharedMemo)
 
 	session := &archiveStateSession{
-		reader:   reader,
-		headNum:  base.headNum,
-		headRoot: base.headRoot,
-		release:  batch.releaseRef,
+		reader:      reader,
+		headNum:     base.headNum,
+		headHash:    base.headHash,
+		headBlock:   base.headBlock,
+		headRoot:    base.headRoot,
+		solidified:  base.solidified,
+		kv:          base.snapshot,
+		txRangeKV:   base.snapshot,
+		chainView:   base.chainView,
+		coldHistory: base.coldHistory,
+		release:     batch.releaseRef,
 	}
 	if err := reader.SetHotHistoryBlockRange(blockNum, base.headNum); err != nil {
 		session.Close()
 		return nil, true, err
 	}
 	if !reqValidated {
-		if err := b.requireArchive(blockNum, base.headNum); err != nil {
+		if err := b.requireArchiveInSession(blockNum, session); err != nil {
 			session.Close()
 			return nil, true, err
 		}
