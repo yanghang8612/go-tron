@@ -3,9 +3,20 @@ package vm
 import (
 	"time"
 
+	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/forks"
 	"github.com/tronprotocol/go-tron/core/state"
 )
+
+// TraceBlockOverrides carries optional debug_traceCall block-context overrides
+// for opcodes that normally return TRON constants or chain-DB lookups
+// (DIFFICULTY/PREVRANDAO, GASLIMIT, BLOCKHASH). Canonical block execution
+// always leaves TVMConfig.TraceBlockOverrides nil.
+type TraceBlockOverrides struct {
+	Difficulty  *tcommon.Hash
+	GasLimit    *uint64
+	BlockHashes map[uint64]tcommon.Hash
+}
 
 // TVMConfig holds per-transaction fork flags for the TVM interpreter.
 // Computed once in VMActuator before constructing the TVM.
@@ -89,6 +100,11 @@ type TVMConfig struct {
 	// execution with ErrTraceTimeout once wall-clock time passes this instant.
 	// Ignored completely when Tracer is nil so consensus execution is unaffected.
 	TraceDeadline time.Time
+
+	// TraceBlockOverrides, when non-nil alongside a non-nil Tracer, overrides
+	// DIFFICULTY/PREVRANDAO, GASLIMIT, and BLOCKHASH during read-only
+	// debug_traceCall simulations. Never set on canonical block execution.
+	TraceBlockOverrides *TraceBlockOverrides
 
 	// PrecompileHook, when non-nil, is invoked after each precompiled contract
 	// execution (including inside reverted subframes/transactions). Unlike

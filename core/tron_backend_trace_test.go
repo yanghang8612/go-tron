@@ -3,8 +3,10 @@ package core
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -803,5 +805,350 @@ func TestTraceTransactionContext_PropagatesTraceTimeout(t *testing.T) {
 	_, err = b.TraceTransactionContext(expiredCtx, txHash, &tracers.TraceConfig{Tracer: &callTracer})
 	if !errors.Is(err, vm.ErrTraceTimeout) && !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("TraceTransactionContext(expired) err = %v, want timeout error", err)
+	}
+}
+
+func TestTraceCallContext_BlockOverridesAndFlatCallTracer(t *testing.T) {
+	b, _, contracts, _ := newMultiTxTraceBackend(t)
+	target := contracts[0]
+	caller := tcommon.Address{0x41, 0xaa}
+
+	// Bytecode reads all overridden block context opcodes and returns 6 * 32 = 192 bytes:
+	//   [0..32)   NUMBER
+	//   [32..64)  TIMESTAMP
+	//   [64..96)  COINBASE
+	//   [96..128) DIFFICULTY (0x44)
+	//   [128..160) GASLIMIT (0x45)
+	//   [160..192) BLOCKHASH(NUMBER - 1)
+	// Also reads BASEFEE (0x48) if London is active; test BASEFEE in a second call
+	// with dp.AllowTvmLondon enabled or verify via GASPRICE/BASEFEE.
+	probeCode := []byte{
+		byte(vm.NUMBER), byte(vm.PUSH1), 0x00, byte(vm.MSTORE),
+		byte(vm.TIMESTAMP), byte(vm.PUSH1), 0x20, byte(vm.MSTORE),
+		byte(vm.COINBASE), byte(vm.PUSH1), 0x40, byte(vm.MSTORE),
+		byte(vm.DIFFICULTY), byte(vm.PUSH1), 0x60, byte(vm.MSTORE),
+		byte(vm.GASLIMIT), byte(vm.PUSH1), 0x80, byte(vm.MSTORE),
+		byte(vm.PUSH1), 0x01, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.PUSH1), 0xa0, byte(vm.MSTORE),
+		byte(vm.PUSH1), 0xc0, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+	}
+	probeCodeHex := "0x" + hex.EncodeToString(probeCode)
+
+	numHex := "0x100"       // 256
+	timeHex := "0x65432100" // 1698898176 seconds
+	coinbaseAddr := tcommon.Address{0x41, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c}
+	coinbaseHex := "0x" + coinbaseAddr.Hex()
+	randomHex := "0x1111111111111111111111111111111111111111111111111111111111111111"
+	gasLimitHex := "0x1c9c380" // 30_000_000
+	baseFeeHex := "0x1a4"      // 420 sun
+	prevHashHex := "0xabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd"
+
+	flatTracer := "flatCallTracer"
+	res, err := b.TraceCallContext(context.Background(), &caller, &target, nil, 0, nil, &tracers.TraceConfig{
+		Tracer: &flatTracer,
+		StateOverrides: map[string]tracers.OverrideAccount{
+			"0x" + target.Hex(): {Code: &probeCodeHex},
+		},
+		BlockOverrides: &tracers.BlockOverrides{
+			Number:       &numHex,
+			Time:         &timeHex,
+			FeeRecipient: &coinbaseHex,
+			Random:       &randomHex,
+			GasLimit:     &gasLimitHex,
+			BaseFee:      &baseFeeHex,
+			BlockHashes: map[string]string{
+				"0xff": prevHashHex,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("TraceCallContext(blockOverrides + flatCallTracer): %v", err)
+	}
+	frames, ok := res.([]tracers.FlatCallFrame)
+	if !ok || len(frames) != 1 || frames[0].Result == nil {
+		t.Fatalf("unexpected flatCallTracer result: %#v", res)
+	}
+	outBytes, err := hex.DecodeString(strings.TrimPrefix(frames[0].Result.Output, "0x"))
+	if err != nil || len(outBytes) != 192 {
+		t.Fatalf("decoded output len=%d err=%v", len(outBytes), err)
+	}
+	if got := tcommon.BytesToHash(outBytes[0:32]); got != tcommon.BytesToHash([]byte{0x01, 0x00}) {
+		t.Fatalf("NUMBER override = %x, want 0x100", got)
+	}
+	if got := tcommon.BytesToHash(outBytes[32:64]); got != tcommon.BytesToHash([]byte{0x65, 0x43, 0x21, 0x00}) {
+		t.Fatalf("TIMESTAMP override = %x, want 0x65432100", got)
+	}
+	if got := tcommon.BytesToHash(outBytes[64:96]); got != tcommon.BytesToHash(coinbaseAddr[:]) {
+		t.Fatalf("COINBASE override = %x, want %x", got, coinbaseAddr[:])
+	}
+	if got := tcommon.BytesToHash(outBytes[96:128]); got != tcommon.HexToHash(strings.TrimPrefix(randomHex, "0x")) {
+		t.Fatalf("DIFFICULTY/RANDOM override = %x, want %s", got, randomHex)
+	}
+	if got := tcommon.BytesToHash(outBytes[128:160]); got != tcommon.BytesToHash([]byte{0x01, 0xc9, 0xc3, 0x80}) {
+		t.Fatalf("GASLIMIT override = %x, want 0x1c9c380", got)
+	}
+	if got := tcommon.BytesToHash(outBytes[160:192]); got != tcommon.HexToHash(strings.TrimPrefix(prevHashHex, "0x")) {
+		t.Fatalf("BLOCKHASH override = %x, want %s", got, prevHashHex)
+	}
+
+	// Verify baseFee override updates DynamicProperties energy_fee for BASEFEE/GASPRICE.
+	testDP := state.NewDynamicProperties()
+	testNum, testTime := uint64(1), int64(1000)
+	var testCB tcommon.Address
+	if _, err := applyTraceBlockOverrides(&tracers.BlockOverrides{BaseFeePerGas: &baseFeeHex}, testDP, &testNum, &testTime, &testCB); err != nil {
+		t.Fatalf("applyTraceBlockOverrides(baseFeePerGas): %v", err)
+	}
+	if got := testDP.EnergyFee(); got != 420 {
+		t.Fatalf("EnergyFee after baseFeePerGas override = %d, want 420", got)
+	}
+
+	// Verify conflicting aliases are rejected cleanly.
+	otherCoinbase := "0x" + caller.Hex()
+	if _, err := b.TraceCallContext(context.Background(), &caller, &target, nil, 0, nil, &tracers.TraceConfig{
+		Tracer: &flatTracer,
+		BlockOverrides: &tracers.BlockOverrides{
+			Coinbase:     &coinbaseHex,
+			FeeRecipient: &otherCoinbase,
+		},
+	}); err == nil {
+		t.Fatal("expected error for conflicting coinbase and feeRecipient")
+	}
+	otherFee := "0x100"
+	if _, err := b.TraceCallContext(context.Background(), &caller, &target, nil, 0, nil, &tracers.TraceConfig{
+		Tracer: &flatTracer,
+		BlockOverrides: &tracers.BlockOverrides{
+			BaseFee:       &baseFeeHex,
+			BaseFeePerGas: &otherFee,
+		},
+	}); err == nil {
+		t.Fatal("expected error for conflicting baseFee and baseFeePerGas")
+	}
+	otherDiff := "999"
+	if _, err := b.TraceCallContext(context.Background(), &caller, &target, nil, 0, nil, &tracers.TraceConfig{
+		Tracer: &flatTracer,
+		BlockOverrides: &tracers.BlockOverrides{
+			Random:     &randomHex,
+			Difficulty: &otherDiff,
+		},
+	}); err == nil {
+		t.Fatal("expected error for conflicting random and difficulty")
+	}
+}
+
+func TestTraceTransactionContext_IntraBlockAsOfTxNumDifferentialAndFallback(t *testing.T) {
+	diskdb := ethrawdb.NewMemoryDatabase()
+	sdb := state.NewDatabase(diskdb)
+	cfg := cloneMainnetChainConfig()
+	cfg.HistoryEnabled = true
+	owner := testProcessorAddr(1)
+	counterAddr := testProcessorAddr(0x88)
+	witness := testProcessorAddr(0xF0)
+
+	genesis := &params.Genesis{
+		Config:    cfg,
+		Timestamp: 0,
+		Accounts: []params.GenesisAccount{
+			{Address: owner, Balance: 100_000_000_000},
+			{Address: witness, Balance: 1_000_000},
+		},
+		DynamicProperties: map[string]int64{
+			"allow_creation_of_contracts": 1,
+			"witness_pay_per_block":       16_000_000,
+			"next_maintenance_time":       1<<62 - 1,
+		},
+	}
+	_, genesisHash, err := SetupGenesisBlock(diskdb, genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := rawdb.ReadGenesisStateRoot(diskdb)
+	statedb, err := state.New(root, sdb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statedb.CreateAccount(counterAddr, corepb.AccountType_Contract)
+	statedb.SetContract(counterAddr, &contractpb.SmartContract{
+		OriginAddress:   owner.Bytes(),
+		ContractAddress: counterAddr.Bytes(),
+	})
+	// Shared counter contract: slot0 = slot0 + 1; return slot0 (32 bytes).
+	// PUSH1 00 SLOAD PUSH1 01 ADD DUP1 PUSH1 00 SSTORE PUSH1 00 MSTORE PUSH1 20 PUSH1 00 RETURN
+	counterCode := []byte{
+		byte(vm.PUSH1), 0x00, byte(vm.SLOAD),
+		byte(vm.PUSH1), 0x01, byte(vm.ADD),
+		byte(vm.DUP1),
+		byte(vm.PUSH1), 0x00, byte(vm.SSTORE),
+		byte(vm.PUSH1), 0x00, byte(vm.MSTORE),
+		byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+	}
+	statedb.SetCode(counterAddr, counterCode)
+	newRoot, err := commitGenesisFixture(t, diskdb, statedb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawdb.WriteGenesisStateRoot(diskdb, newRoot)
+	rawdb.WriteBlockStateRoot(diskdb, genesisHash, newRoot)
+
+	bc, err := NewBlockChain(diskdb, sdb, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { bc.Close() })
+
+	// Block 1: three dependent calls to counterAddr (slot0: 0->1, 1->2, 2->3).
+	pool1 := txpool.New()
+	for i := 0; i < 3; i++ {
+		tx := makeTestTriggerTx(1, counterAddr, []byte{byte(i + 1)})
+		tx.Proto().RawData.Timestamp = int64(i + 1)
+		tx.Proto().RawData.FeeLimit = 100_000_000
+		if err := pool1.Add(tx); err != nil {
+			t.Fatalf("pool1.Add(%d): %v", i, err)
+		}
+	}
+	res1, err := BuildBlock(bc, pool1, witness, 3000)
+	if err != nil {
+		t.Fatalf("BuildBlock(1): %v", err)
+	}
+	if len(res1.Block.Transactions()) != 3 {
+		t.Fatalf("block 1 tx count = %d, want 3", len(res1.Block.Transactions()))
+	}
+	if err := bc.InsertBlock(res1.Block); err != nil {
+		t.Fatalf("InsertBlock(1): %v", err)
+	}
+
+	b := &TronBackend{chain: bc}
+
+	referencePrefixTrace := func(t *testing.T, blk *types.Block, txIdx int, traceCfg *tracers.TraceConfig) []byte {
+		t.Helper()
+		parentNum := blk.Number() - 1
+		session, err := b.archiveStateAt(parentNum, context.Background())
+		if err != nil {
+			t.Fatalf("archiveStateAt(%d): %v", parentNum, err)
+		}
+		defer session.Close()
+		parentRoot, err := b.archiveExecutionRoot(parentNum, session)
+		if err != nil {
+			t.Fatalf("archiveExecutionRoot(%d): %v", parentNum, err)
+		}
+		sdbCopy, err := b.archiveExecutionState(parentRoot, parentNum, session.reader, parentNum)
+		if err != nil {
+			t.Fatalf("archiveExecutionState(%d): %v", parentNum, err)
+		}
+		dp, err := b.executionDynamicPropertiesStrict(sdbCopy, blk)
+		if err != nil {
+			t.Fatalf("executionDynamicPropertiesStrict: %v", err)
+		}
+		tr, err := tracers.New(traceCfg)
+		if err != nil {
+			t.Fatalf("tracers.New: %v", err)
+		}
+		if _, err := ProcessBlockTracedContext(context.Background(), sdbCopy, dp, blk, b.chain.vmKV(b.chain.buffer),
+			b.chain.ActiveWitnesses(), b.chain.GenesisTimestamp(), b.chain.Config().EnergyLimitForkBlockNum(),
+			false, b.chain.versionPassCache, txIdx, tr, b.chain.effectiveGenesisHash()); err != nil {
+			t.Fatalf("ProcessBlockTracedContext: %v", err)
+		}
+		res, err := tr.GetResult()
+		if err != nil {
+			t.Fatalf("reference GetResult: %v", err)
+		}
+		raw, err := json.Marshal(res)
+		if err != nil {
+			t.Fatalf("json.Marshal(ref): %v", err)
+		}
+		return raw
+	}
+
+	callName := "callTracer"
+	flatName := "flatCallTracer"
+	prestateName := "prestateTracer"
+	traceConfigs := []struct {
+		name string
+		cfg  *tracers.TraceConfig
+	}{
+		{"structLogger", &tracers.TraceConfig{}},
+		{"callTracer", &tracers.TraceConfig{Tracer: &callName}},
+		{"flatCallTracer", &tracers.TraceConfig{Tracer: &flatName, TracerConfig: json.RawMessage(`{"convertParityErrors":true}`)}},
+		{"prestateDiff", &tracers.TraceConfig{Tracer: &prestateName, TracerConfig: json.RawMessage(`{"diffMode":true}`)}},
+	}
+
+	verifyBlock1Traces := func(t *testing.T, phase string) {
+		t.Helper()
+		for _, txIdx := range []int{1, 2} {
+			txHash := res1.Block.Transactions()[txIdx].Hash()
+			for _, tc := range traceConfigs {
+				hitsBefore := traceTxAsOfJumpHitsCounter.Snapshot().Count()
+				got, err := b.TraceTransactionContext(context.Background(), txHash, tc.cfg)
+				if err != nil {
+					t.Fatalf("%s tx %d (%s): %v", phase, txIdx, tc.name, err)
+				}
+				if traceTxAsOfJumpHitsCounter.Snapshot().Count() != hitsBefore+1 {
+					t.Fatalf("%s tx %d (%s): expected intra-block AsOf(txNum) jump hit (before=%d after=%d)",
+						phase, txIdx, tc.name, hitsBefore, traceTxAsOfJumpHitsCounter.Snapshot().Count())
+				}
+				gotJSON, err := json.Marshal(got)
+				if err != nil {
+					t.Fatalf("json.Marshal(got): %v", err)
+				}
+				wantJSON := referencePrefixTrace(t, res1.Block, txIdx, tc.cfg)
+				if string(gotJSON) != string(wantJSON) {
+					t.Fatalf("%s tx %d (%s) mismatch:\ngot:  %s\nwant: %s", phase, txIdx, tc.name, gotJSON, wantJSON)
+				}
+			}
+			// Sanity-check exact intra-block counter return value via callTracer.
+			res, err := b.TraceTransactionContext(context.Background(), txHash, &tracers.TraceConfig{Tracer: &callName})
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantOut := "0x000000000000000000000000000000000000000000000000000000000000000" + string(rune('1'+txIdx))
+			if frame := res.(*tracers.CallFrame); frame.Output != wantOut {
+				t.Fatalf("%s tx %d output = %q, want %q", phase, txIdx, frame.Output, wantOut)
+			}
+		}
+	}
+
+	// Phase 1: Block 1 is HEAD (rolling back intra-block txs from live head).
+	verifyBlock1Traces(t, "head-block")
+
+	// Phase 2: Commit Block 2 on top (mutating slot0 3->4), so Block 1 is now archived below HEAD.
+	pool2 := txpool.New()
+	tx2 := makeTestTriggerTx(2, counterAddr, []byte{0x99})
+	tx2.Proto().RawData.Timestamp = 100
+	tx2.Proto().RawData.FeeLimit = 100_000_000
+	if err := pool2.Add(tx2); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := BuildBlock(bc, pool2, witness, 6000)
+	if err != nil {
+		t.Fatalf("BuildBlock(2): %v", err)
+	}
+	if err := bc.InsertBlock(res2.Block); err != nil {
+		t.Fatalf("InsertBlock(2): %v", err)
+	}
+	verifyBlock1Traces(t, "historical-block")
+
+	// Phase 3: Corrupt canonical TransactionRet fee for block 1 tx 2 and verify
+	// receipt verification fails closed -> increments fallback counter -> still
+	// returns the exact prefix-replayed trace.
+	infos, ok, err := rawdb.ReadTransactionInfosByBlockStrict(bc.chaindb, 1)
+	if err != nil || !ok || len(infos) != 3 {
+		t.Fatalf("ReadTransactionInfosByBlockStrict(1): ok=%v len=%d err=%v", ok, len(infos), err)
+	}
+	infos[2].Fee += 12345
+	if err := rawdb.WriteTransactionInfosByBlock(bc.db, 1, infos); err != nil {
+		t.Fatalf("WriteTransactionInfosByBlock(corrupt): %v", err)
+	}
+	fallbacksBefore := traceTxAsOfJumpFallbacksCounter.Snapshot().Count()
+	tx2Hash := res1.Block.Transactions()[2].Hash()
+	gotFallback, err := b.TraceTransactionContext(context.Background(), tx2Hash, &tracers.TraceConfig{Tracer: &callName})
+	if err != nil {
+		t.Fatalf("TraceTransactionContext(fallback): %v", err)
+	}
+	if traceTxAsOfJumpFallbacksCounter.Snapshot().Count() != fallbacksBefore+1 {
+		t.Fatalf("expected fallback counter increment on receipt mismatch (before=%d after=%d)",
+			fallbacksBefore, traceTxAsOfJumpFallbacksCounter.Snapshot().Count())
+	}
+	gotJSON, _ := json.Marshal(gotFallback)
+	wantJSON := referencePrefixTrace(t, res1.Block, 2, &tracers.TraceConfig{Tracer: &callName})
+	if string(gotJSON) != string(wantJSON) {
+		t.Fatalf("fallback trace mismatch:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
 	}
 }

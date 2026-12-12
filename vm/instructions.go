@@ -510,7 +510,21 @@ func opBlockHash(pc *uint64, interpreter *Interpreter, contract *Contract, memor
 	if current > blockHashHistoryWindow {
 		lower = current - blockHashHistoryWindow
 	}
-	if interpreter.tvm.DB == nil || index >= current || index < lower {
+	if interpreter.tvm.DB == nil && (interpreter.tvmConfig.TraceBlockOverrides == nil || len(interpreter.tvmConfig.TraceBlockOverrides.BlockHashes) == 0) {
+		num.Clear()
+		return nil, nil
+	}
+	if index >= current || index < lower {
+		num.Clear()
+		return nil, nil
+	}
+	if ov := interpreter.tvmConfig.TraceBlockOverrides; ov != nil && len(ov.BlockHashes) > 0 {
+		if hash, ok := ov.BlockHashes[index]; ok {
+			num.SetBytes(hash.Bytes())
+			return nil, nil
+		}
+	}
+	if interpreter.tvm.DB == nil {
 		num.Clear()
 		return nil, nil
 	}
@@ -550,11 +564,21 @@ func opNumber(pc *uint64, interpreter *Interpreter, contract *Contract, memory *
 }
 
 func opDifficulty(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Memory, stack *Stack) ([]byte, error) {
+	if ov := interpreter.tvmConfig.TraceBlockOverrides; ov != nil && ov.Difficulty != nil {
+		var v uint256.Int
+		v.SetBytes(ov.Difficulty.Bytes())
+		stack.push(&v)
+		return nil, nil
+	}
 	stack.push(uint256.NewInt(0))
 	return nil, nil
 }
 
 func opGasLimit(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Memory, stack *Stack) ([]byte, error) {
+	if ov := interpreter.tvmConfig.TraceBlockOverrides; ov != nil && ov.GasLimit != nil {
+		stack.push(uint256.NewInt(*ov.GasLimit))
+		return nil, nil
+	}
 	// java-tron OperationActions.gasLimitAction pushes DataWord.ZERO(): TRON has
 	// no block gas limit, so GASLIMIT is always 0. Pushing the energy limit (a
 	// non-zero value) diverged any contract that mixes GASLIMIT into derived

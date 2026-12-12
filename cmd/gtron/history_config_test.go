@@ -22,7 +22,7 @@ import (
 func makeHistoryFlagSet(t *testing.T, argv []string) *cli.Context {
 	t.Helper()
 	app := cli.NewApp()
-	app.Flags = []cli.Flag{pruneModeFlag, historyEnabledFlag, configFileFlag}
+	app.Flags = []cli.Flag{pruneModeFlag, pruneDistanceBlocksFlag, pruneDistanceHistoryFlag, historyEnabledFlag, configFileFlag}
 	set := flag.NewFlagSet("test", flag.ContinueOnError)
 	for _, f := range app.Flags {
 		if err := f.Apply(set); err != nil {
@@ -912,5 +912,96 @@ func TestSteadyColdHistoryMinBatch(t *testing.T) {
 	}
 	if blocks, txs := steadyColdHistoryMinBatch(128); blocks != 0 || txs != 0 {
 		t.Fatalf("steadyColdHistoryMinBatch(128) = (%d, %d), want (0, 0)", blocks, txs)
+	}
+}
+
+func TestApplyHistoryConfig_FineGrainedPruneDistances(t *testing.T) {
+	// 1. Independent --prune.distance.blocks and --prune.distance.history in full mode.
+	ctx := makeHistoryFlagSet(t, []string{
+		"--prune.mode", "full",
+		"--prune.distance.blocks", "131072",
+		"--prune.distance.history", "16384",
+	})
+	cfg := &params.ChainConfig{}
+	if err := applyHistoryConfig(ctx, cfg); err != nil {
+		t.Fatalf("applyHistoryConfig(full independent): %v", err)
+	}
+	if got := cfg.EffectiveBlockPruneWindow(); got != 131_072 {
+		t.Fatalf("EffectiveBlockPruneWindow = %d, want 131072", got)
+	}
+	if got := cfg.EffectiveHistoryPruneWindow(); got != 16_384 {
+		t.Fatalf("EffectiveHistoryPruneWindow = %d, want 16384", got)
+	}
+	if got := blockExpiryWindow(cfg); got != 131_072 {
+		t.Fatalf("blockExpiryWindow = %d, want 131072", got)
+	}
+
+	// 2. Reject --prune.distance.blocks below TRON's 65,536 TAPOS/tx-dedup floor.
+	ctxLowBlocks := makeHistoryFlagSet(t, []string{
+		"--prune.mode", "minimal",
+		"--prune.distance.blocks", "65535",
+	})
+	if err := applyHistoryConfig(ctxLowBlocks, &params.ChainConfig{}); err == nil || !strings.Contains(err.Error(), "TAPOS") {
+		t.Fatalf("expected TAPOS floor error for --prune.distance.blocks=65535, got %v", err)
+	}
+
+	// 3. Reject --prune.distance.blocks on complete-block modes (blocks, snap, archive).
+	for _, mode := range []string{params.HistoryModeBlocks, params.HistoryModeSnap, params.HistoryModeArchive} {
+		ctxMode := makeHistoryFlagSet(t, []string{
+			"--prune.mode", mode,
+			"--prune.distance.blocks", "131072",
+		})
+		if err := applyHistoryConfig(ctxMode, &params.ChainConfig{}); err == nil || !strings.Contains(err.Error(), "complete block history") {
+			t.Fatalf("mode %s should reject --prune.distance.blocks, got %v", mode, err)
+		}
+	}
+
+	// 4. Reject --prune.distance.history below 256 when blocks distance is set separately,
+	// and below 65,536 when it governs block expiry in full/minimal mode.
+	ctxLowHistIndependent := makeHistoryFlagSet(t, []string{
+		"--prune.mode", "full",
+		"--prune.distance.blocks", "65536",
+		"--prune.distance.history", "128",
+	})
+	if err := applyHistoryConfig(ctxLowHistIndependent, &params.ChainConfig{}); err == nil || !strings.Contains(err.Error(), "minimum safe state retention window") {
+		t.Fatalf("expected 256 floor error for --prune.distance.history=128, got %v", err)
+	}
+	ctxLowHistCoupled := makeHistoryFlagSet(t, []string{
+		"--prune.mode", "full",
+		"--prune.distance.history", "16384",
+	})
+	if err := applyHistoryConfig(ctxLowHistCoupled, &params.ChainConfig{}); err == nil || !strings.Contains(err.Error(), "TAPOS") {
+		t.Fatalf("expected TAPOS floor error when --prune.distance.history governs block expiry, got %v", err)
+	}
+
+	// 5. TOML block_prune_window + history_prune_window and CLI override precedence.
+	dir := t.TempDir()
+	tomlPath := filepath.Join(dir, "gtron.toml")
+	body := "[history]\nmode = \"full\"\nblock_prune_window = 196608\nhistory_prune_window = 32768\n"
+	if err := os.WriteFile(tomlPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctxTOML := makeHistoryFlagSet(t, []string{"--config", tomlPath})
+	cfgTOML := &params.ChainConfig{}
+	if err := applyHistoryConfig(ctxTOML, cfgTOML); err != nil {
+		t.Fatalf("applyHistoryConfig(TOML): %v", err)
+	}
+	if cfgTOML.EffectiveBlockPruneWindow() != 196_608 || cfgTOML.EffectiveHistoryPruneWindow() != 32_768 {
+		t.Fatalf("TOML windows = blocks:%d history:%d, want 196608/32768",
+			cfgTOML.EffectiveBlockPruneWindow(), cfgTOML.EffectiveHistoryPruneWindow())
+	}
+
+	ctxOverride := makeHistoryFlagSet(t, []string{
+		"--config", tomlPath,
+		"--prune.distance.blocks", "262144",
+		"--prune.distance.history", "65536",
+	})
+	cfgOverride := &params.ChainConfig{}
+	if err := applyHistoryConfig(ctxOverride, cfgOverride); err != nil {
+		t.Fatalf("applyHistoryConfig(CLI override TOML): %v", err)
+	}
+	if cfgOverride.EffectiveBlockPruneWindow() != 262_144 || cfgOverride.EffectiveHistoryPruneWindow() != 65_536 {
+		t.Fatalf("CLI override windows = blocks:%d history:%d, want 262144/65536",
+			cfgOverride.EffectiveBlockPruneWindow(), cfgOverride.EffectiveHistoryPruneWindow())
 	}
 }

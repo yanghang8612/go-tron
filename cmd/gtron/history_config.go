@@ -52,19 +52,22 @@ func applyHistoryConfig(ctx *cli.Context, cfg *params.ChainConfig) error {
 	}
 
 	// Step 1: load [history] from the TOML config file when present.
-	tomlMode, tomlWindow, tomlEnabled, tomlPresent, err := loadHistoryTOML(ctx.String("config"))
+	tomlCfg, tomlPresent, err := loadHistoryTOMLConfig(ctx.String("config"))
 	if err != nil {
 		return err
 	}
 	if tomlPresent {
-		if tomlMode != "" {
-			cfg.HistoryMode = tomlMode
+		if tomlCfg.mode != "" {
+			cfg.HistoryMode = tomlCfg.mode
 		}
-		if tomlWindow > 0 {
-			cfg.HistoryPruneWindow = tomlWindow
+		if tomlCfg.historyWindow > 0 {
+			cfg.HistoryPruneWindow = tomlCfg.historyWindow
 		}
-		if tomlEnabled != nil {
-			cfg.HistoryEnabled = *tomlEnabled
+		if tomlCfg.blockWindow > 0 {
+			cfg.BlockPruneWindow = tomlCfg.blockWindow
+		}
+		if tomlCfg.enabled != nil {
+			cfg.HistoryEnabled = *tomlCfg.enabled
 		}
 	}
 
@@ -76,7 +79,15 @@ func applyHistoryConfig(ctx *cli.Context, cfg *params.ChainConfig) error {
 	} else if ok {
 		cfg.HistoryMode = mode
 	}
-	if ctx.IsSet("history.enabled") {
+	if ctx != nil && ctx.IsSet("prune.distance.history") {
+		cfg.HistoryPruneWindow = ctx.Uint64("prune.distance.history")
+	}
+	blockDistanceExplicit := tomlPresent && tomlCfg.blockWindowSet
+	if ctx != nil && ctx.IsSet("prune.distance.blocks") {
+		cfg.BlockPruneWindow = ctx.Uint64("prune.distance.blocks")
+		blockDistanceExplicit = cfg.BlockPruneWindow > 0
+	}
+	if ctx != nil && ctx.IsSet("history.enabled") {
 		cfg.HistoryEnabled = ctx.Bool("history.enabled")
 	}
 
@@ -84,8 +95,8 @@ func applyHistoryConfig(ctx *cli.Context, cfg *params.ChainConfig) error {
 	// always require capture. Unset mode + unset enabled toggle defaults to
 	// Erigon 3.5 full mode (HistoryEnabled=true) so default launch matches
 	// explicit --prune.mode=full.
-	modeExplicit := (tomlPresent && tomlMode != "") || modeFlagExplicit(ctx)
-	enabledExplicit := (tomlPresent && tomlEnabled != nil) || (ctx != nil && ctx.IsSet("history.enabled"))
+	modeExplicit := (tomlPresent && tomlCfg.mode != "") || modeFlagExplicit(ctx)
+	enabledExplicit := (tomlPresent && tomlCfg.enabled != nil) || (ctx != nil && ctx.IsSet("history.enabled"))
 	switch {
 	case modeExplicit:
 		cfg.HistoryEnabled = true
@@ -95,14 +106,28 @@ func applyHistoryConfig(ctx *cli.Context, cfg *params.ChainConfig) error {
 		cfg.HistoryEnabled = true
 	}
 
-	// Step 4: validate operator prune_window floor to prevent unsafe expiry
-	// inside TRON's 65,536-block TAPOS / transaction deduplication window.
+	// Step 4: validate operator retention floors so typos cannot expire blocks
+	// inside TRON's 65,536-block TAPOS/tx-dedup window or silently enable block
+	// expiry on complete-block modes (blocks, snap, archive).
+	mode := cfg.EffectiveHistoryMode()
+	if blockDistanceExplicit || cfg.BlockPruneWindow > 0 {
+		if !cfg.PrunesBlockHistory() {
+			return fmt.Errorf("invalid --prune.distance.blocks (%d) for %s mode: %s mode retains complete block history from genesis (use full or minimal mode for block expiry)",
+				cfg.BlockPruneWindow, mode, mode)
+		}
+		if cfg.BlockPruneWindow > 0 && cfg.BlockPruneWindow < params.HistoryMinimalDefaultPruneWindow {
+			return fmt.Errorf("invalid --prune.distance.blocks %d for %s mode: minimum safe block-expiry window is %d blocks (TRON TAPOS/tx-dedup window)",
+				cfg.BlockPruneWindow, mode, params.HistoryMinimalDefaultPruneWindow)
+		}
+	}
 	if cfg.HistoryPruneWindow > 0 {
-		mode := cfg.EffectiveHistoryMode()
 		switch {
-		case cfg.PrunesBlockHistory() && cfg.HistoryPruneWindow < params.HistoryMinimalDefaultPruneWindow:
+		case cfg.PrunesBlockHistory() && cfg.BlockPruneWindow == 0 && cfg.HistoryPruneWindow < params.HistoryMinimalDefaultPruneWindow:
 			return fmt.Errorf("invalid history prune_window %d for %s mode: minimum safe block-expiry window is %d blocks (TRON TAPOS/tx-dedup window)",
 				cfg.HistoryPruneWindow, mode, params.HistoryMinimalDefaultPruneWindow)
+		case cfg.PrunesBlockHistory() && cfg.BlockPruneWindow > 0 && cfg.HistoryPruneWindow < historyMinBlocksStatePruneWindow:
+			return fmt.Errorf("invalid --prune.distance.history %d for %s mode: minimum safe state retention window is %d blocks",
+				cfg.HistoryPruneWindow, mode, historyMinBlocksStatePruneWindow)
 		case mode == params.HistoryModeBlocks && cfg.HistoryPruneWindow < historyMinBlocksStatePruneWindow:
 			return fmt.Errorf("invalid history prune_window %d for %s mode: minimum safe state retention window is %d blocks",
 				cfg.HistoryPruneWindow, mode, historyMinBlocksStatePruneWindow)
@@ -501,26 +526,42 @@ func normaliseHistoryMode(s string) (string, error) {
 // The narrow contract avoids pulling in a TOML library for three scalars.
 // A future slice that needs deeply-nested config can swap this for a
 // real parser without changing the call site.
+type historyTOMLConfig struct {
+	mode           string
+	historyWindow  uint64
+	blockWindow    uint64
+	blockWindowSet bool
+	enabled        *bool
+}
+
 func loadHistoryTOML(path string) (string, uint64, *bool, bool, error) {
+	cfg, present, err := loadHistoryTOMLConfig(path)
+	if err != nil {
+		return "", 0, nil, false, err
+	}
+	return cfg.mode, cfg.historyWindow, cfg.enabled, present, nil
+}
+
+func loadHistoryTOMLConfig(path string) (historyTOMLConfig, bool, error) {
 	if path == "" {
-		return "", 0, nil, false, nil
+		return historyTOMLConfig{}, false, nil
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return "", 0, nil, false, fmt.Errorf("config: open %s: %w", path, err)
+		return historyTOMLConfig{}, false, fmt.Errorf("config: open %s: %w", path, err)
 	}
 	defer f.Close()
 
 	scanner := bufio.NewScanner(f)
 	inSection := false
 	sawSection := false
-	var mode string
-	var window uint64
-	var enabled *bool
+	var out historyTOMLConfig
+	var legacyWindow uint64
+	var explicitHistoryWindow bool
 	for lineNum := 1; scanner.Scan(); lineNum++ {
 		line := strings.TrimSpace(scanner.Text())
 		// Strip trailing comments. Quotes within keys are not supported
-		// — slice 5's TOML schema is scalars, no string values
+		// — the [history] TOML schema is scalars, no string values
 		// containing '#'.
 		if idx := strings.Index(line, "#"); idx >= 0 {
 			line = strings.TrimSpace(line[:idx])
@@ -541,7 +582,7 @@ func loadHistoryTOML(path string) (string, uint64, *bool, bool, error) {
 		}
 		eq := strings.IndexByte(line, '=')
 		if eq < 0 {
-			return "", 0, nil, false, fmt.Errorf("config %s:%d: expected key = value in [history]", path, lineNum)
+			return historyTOMLConfig{}, false, fmt.Errorf("config %s:%d: expected key = value in [history]", path, lineNum)
 		}
 		key := strings.TrimSpace(line[:eq])
 		value := strings.TrimSpace(line[eq+1:])
@@ -550,19 +591,33 @@ func loadHistoryTOML(path string) (string, uint64, *bool, bool, error) {
 		value = trimMatching(value, '\'')
 		switch key {
 		case "mode":
-			mode = value
+			out.mode = value
 		case "prune_window":
 			n, err := strconv.ParseUint(value, 10, 64)
 			if err != nil {
-				return "", 0, nil, false, fmt.Errorf("config %s:%d: prune_window: %w", path, lineNum, err)
+				return historyTOMLConfig{}, false, fmt.Errorf("config %s:%d: prune_window: %w", path, lineNum, err)
 			}
-			window = n
+			legacyWindow = n
+		case "history_prune_window":
+			n, err := strconv.ParseUint(value, 10, 64)
+			if err != nil {
+				return historyTOMLConfig{}, false, fmt.Errorf("config %s:%d: history_prune_window: %w", path, lineNum, err)
+			}
+			out.historyWindow = n
+			explicitHistoryWindow = true
+		case "block_prune_window":
+			n, err := strconv.ParseUint(value, 10, 64)
+			if err != nil {
+				return historyTOMLConfig{}, false, fmt.Errorf("config %s:%d: block_prune_window: %w", path, lineNum, err)
+			}
+			out.blockWindow = n
+			out.blockWindowSet = n > 0
 		case "enabled":
 			b, err := strconv.ParseBool(value)
 			if err != nil {
-				return "", 0, nil, false, fmt.Errorf("config %s:%d: enabled: %w", path, lineNum, err)
+				return historyTOMLConfig{}, false, fmt.Errorf("config %s:%d: enabled: %w", path, lineNum, err)
 			}
-			enabled = &b
+			out.enabled = &b
 		default:
 			// Unknown keys in [history] are ignored rather than
 			// rejected so a forward-compatible TOML written by a
@@ -570,16 +625,19 @@ func loadHistoryTOML(path string) (string, uint64, *bool, bool, error) {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return "", 0, nil, false, fmt.Errorf("config %s: %w", path, err)
+		return historyTOMLConfig{}, false, fmt.Errorf("config %s: %w", path, err)
 	}
-	if mode != "" {
-		normalised, err := normaliseHistoryMode(mode)
+	if !explicitHistoryWindow {
+		out.historyWindow = legacyWindow
+	}
+	if out.mode != "" {
+		normalised, err := normaliseHistoryMode(out.mode)
 		if err != nil {
-			return "", 0, nil, false, fmt.Errorf("config %s: %w", path, err)
+			return historyTOMLConfig{}, false, fmt.Errorf("config %s: %w", path, err)
 		}
-		mode = normalised
+		out.mode = normalised
 	}
-	return mode, window, enabled, sawSection, nil
+	return out, sawSection, nil
 }
 
 // trimMatching removes a matching pair of surrounding quote runes. Used

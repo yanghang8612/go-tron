@@ -29,6 +29,24 @@ type OverrideAccount struct {
 	StateDiff map[string]string `json:"stateDiff,omitempty"`
 }
 
+// BlockOverrides mirrors go-ethereum/Erigon's ethapi.BlockOverrides for
+// debug_traceCall blockOverrides. Both Geth-style ("coinbase", "baseFee",
+// "random") and execution-apis ("feeRecipient", "baseFeePerGas", "prevRandao")
+// field aliases are accepted.
+type BlockOverrides struct {
+	Number        *string           `json:"number,omitempty"`
+	Difficulty    *string           `json:"difficulty,omitempty"`
+	Time          *string           `json:"time,omitempty"`
+	GasLimit      *string           `json:"gasLimit,omitempty"`
+	Coinbase      *string           `json:"coinbase,omitempty"`
+	FeeRecipient  *string           `json:"feeRecipient,omitempty"`
+	Random        *string           `json:"random,omitempty"`
+	PrevRandao    *string           `json:"prevRandao,omitempty"`
+	BaseFee       *string           `json:"baseFee,omitempty"`
+	BaseFeePerGas *string           `json:"baseFeePerGas,omitempty"`
+	BlockHashes   map[string]string `json:"blockHashes,omitempty"`
+}
+
 // TraceConfig is the geth debug_trace* configuration object: the named-tracer
 // selector and its config, plus the struct-log toggles (consumed when no named
 // tracer is selected). Matches go-ethereum's TraceConfig JSON shape so existing
@@ -39,6 +57,7 @@ type TraceConfig struct {
 	Timeout        *string                    `json:"timeout,omitempty"`
 	Reexec         *uint64                    `json:"reexec,omitempty"`
 	StateOverrides map[string]OverrideAccount `json:"stateOverrides,omitempty"`
+	BlockOverrides *BlockOverrides            `json:"blockOverrides,omitempty"`
 
 	// Struct-logger toggles (used only by the default tracer).
 	DisableStack     bool `json:"disableStack"`
@@ -85,6 +104,8 @@ func New(cfg *TraceConfig) (Tracer, error) {
 	switch *cfg.Tracer {
 	case "callTracer":
 		return newCallTracerWithConfig(cfg.TracerConfig)
+	case "flatCallTracer":
+		return newFlatCallTracerWithConfig(cfg.TracerConfig)
 	case "4byteTracer":
 		return newFourByteTracer(), nil
 	case "prestateTracer":

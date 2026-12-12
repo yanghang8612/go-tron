@@ -27,7 +27,7 @@ var historyStagingSHAPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 func dbHistoryStagingCommand() *cli.Command {
 	common := []cli.Flag{dataDirFlag, snapshotDirFlag, snapshotForkConfigHashFlag,
 		testnetFlag, genesisFileFlag,
-		configFileFlag, pruneModeFlag, historyEnabledFlag,
+		configFileFlag, pruneModeFlag, pruneDistanceBlocksFlag, pruneDistanceHistoryFlag, historyEnabledFlag,
 		&cli.StringFlag{Name: "staging-dir", Usage: "Separate history-staging Pebble directory"},
 		&cli.StringFlag{Name: "job-id", Usage: "Durable 32-hex offline migration job identity"},
 		&cli.UintFlag{Name: "apply-workers", Usage: "Parallel apply proof workers; 0 uses up to 8 available Go CPUs"},

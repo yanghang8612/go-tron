@@ -85,6 +85,14 @@ type PreSelfDestructTracer interface {
 	CapturePreSelfDestruct(contractAddr, beneficiary tcommon.Address)
 }
 
+// PrecompileTracer is an optional extension interface invoked when the current
+// open call frame dispatches to a precompiled contract. Tracers such as
+// flatCallTracer use it to accurately honor includePrecompiles under the active
+// fork configuration without hardcoding precompile address ranges.
+type PrecompileTracer interface {
+	MarkPrecompileFrame()
+}
+
 type tvmTraceStateReader struct {
 	tvm *TVM
 }

@@ -70,6 +70,9 @@ func isParallelSafeJSONRPCMethod(method string) bool {
 		"debug_traceTransaction",
 		"debug_traceBlockByNumber",
 		"debug_traceBlockByHash",
+		"trace_call",
+		"trace_transaction",
+		"trace_block",
 		"web3_clientVersion",
 		"web3_sha3",
 		"net_version",
@@ -168,6 +171,7 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 		{"net", NewNetAPI(backend)},
 		{"eth", NewEthAPIWithOptions(backend, fm, limits, batchResp)},
 		{"debug", NewDebugAPI(backend)},
+		{"trace", NewTraceAPI(backend)},
 		{"gtron", NewGtronAPI(backend)},
 	} {
 		// RegisterName only fails if a service exposes no eligible methods,

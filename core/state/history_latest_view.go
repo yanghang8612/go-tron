@@ -20,14 +20,41 @@ func (s *StateDB) SetHistoricalLatestView(reader *PersistentHistoryReader, block
 	s.setAccountKVLatestView(view, view)
 }
 
+// SetHistoricalLatestViewAtTxNum redirects StateDB flat-latest reads through a
+// PersistentHistoryReader at an exact intra-block targetTxNum. cycleBlockNum
+// must be a block whose current_cycle_number matches targetTxNum (typically the
+// parent block when jumping inside blockNum before post-block maintenance).
+func (s *StateDB) SetHistoricalLatestViewAtTxNum(reader *PersistentHistoryReader, cycleBlockNum, targetTxNum uint64) {
+	if s == nil || reader == nil {
+		return
+	}
+	view := historicalLatestView{
+		reader:      reader,
+		blockNum:    cycleBlockNum,
+		useTxNum:    true,
+		targetTxNum: targetTxNum,
+	}
+	s.flatLatestReader = view
+	s.setAccountKVLatestView(view, view)
+}
+
 type historicalLatestView struct {
-	reader   *PersistentHistoryReader
-	blockNum uint64
+	reader      *PersistentHistoryReader
+	blockNum    uint64
+	useTxNum    bool
+	targetTxNum uint64
 }
 
 func (v historicalLatestView) AccountLatest(owner tcommon.Address) ([]byte, bool, error) {
 	if v.reader == nil {
 		return nil, false, nil
+	}
+	if v.useTxNum {
+		headTxNum, err := v.reader.stateTxNumAtBlockEnd(v.reader.headNum)
+		if err != nil {
+			return nil, false, err
+		}
+		return v.reader.readStateAccountLatestAsOfTxNum(owner, v.targetTxNum, headTxNum)
 	}
 	return v.reader.readStateAccountLatestAsOf(owner, v.blockNum, v.reader.headNum)
 }
@@ -36,9 +63,13 @@ func (v historicalLatestView) KVGeneration(owner tcommon.Address) (uint64, bool,
 	if v.reader == nil {
 		return 0, false, nil
 	}
-	targetTxNum, err := v.reader.stateTxNumAtBlockEnd(v.blockNum)
-	if err != nil {
-		return 0, false, err
+	targetTxNum := v.targetTxNum
+	if !v.useTxNum {
+		var err error
+		targetTxNum, err = v.reader.stateTxNumAtBlockEnd(v.blockNum)
+		if err != nil {
+			return 0, false, err
+		}
 	}
 	headTxNum, err := v.reader.stateTxNumAtBlockEnd(v.reader.headNum)
 	if err != nil {
@@ -59,12 +90,26 @@ func (v historicalLatestView) KVLatest(owner tcommon.Address, generation uint64,
 	if v.reader == nil {
 		return nil, false, nil
 	}
+	if v.useTxNum {
+		headTxNum, err := v.reader.stateTxNumAtBlockEnd(v.reader.headNum)
+		if err != nil {
+			return nil, false, err
+		}
+		return v.reader.readStateKVAsOfTxNumWithBlock(owner, generation, domain, key, v.blockNum, v.reader.headNum, v.targetTxNum, headTxNum)
+	}
 	return v.reader.readStateKVAsOf(owner, generation, domain, key, v.blockNum, v.reader.headNum)
 }
 
 func (v historicalLatestView) KVLatestBatch(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, keys [][]byte) (map[string][]byte, error) {
 	if v.reader == nil {
 		return map[string][]byte{}, nil
+	}
+	if v.useTxNum {
+		headTxNum, err := v.reader.stateTxNumAtBlockEnd(v.reader.headNum)
+		if err != nil {
+			return nil, err
+		}
+		return v.reader.readStateKVBatchAsOfTxNum(owner, generation, domain, keys, v.blockNum, v.reader.headNum, v.targetTxNum, headTxNum)
 	}
 	return v.reader.readStateKVBatchAsOf(owner, generation, domain, keys, v.blockNum, v.reader.headNum)
 }
@@ -73,12 +118,18 @@ func (v historicalLatestView) DomainIterate(owner tcommon.Address, domain kvdoma
 	if v.reader == nil {
 		return nil
 	}
+	if v.useTxNum {
+		return v.reader.AccountKVPrefixAtTxNum(owner, domain, prefix, v.targetTxNum, fn)
+	}
 	return v.reader.AccountKVPrefixAt(owner, domain, prefix, v.blockNum, fn)
 }
 
 func (v historicalLatestView) KVLatestPrefix(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte, fn func(key, value []byte) (bool, error)) error {
 	if v.reader == nil {
 		return nil
+	}
+	if v.useTxNum {
+		return v.reader.KVLatestPrefixAtTxNum(owner, generation, domain, prefix, v.targetTxNum, fn)
 	}
 	return v.reader.KVLatestPrefixAt(owner, generation, domain, prefix, v.blockNum, fn)
 }

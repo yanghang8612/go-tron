@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"runtime"
 	"sort"
 	"strconv"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/tronprotocol/go-tron/actuator"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/consensus/dpos"
@@ -775,6 +778,40 @@ func (b *TronBackend) archiveExecutionStateInSession(root tcommon.Hash, blockNum
 	return statedbCopy, nil
 }
 
+func (b *TronBackend) archiveExecutionStateAtTxNum(root tcommon.Hash, blockNum uint64, history *state.PersistentHistoryReader, cycleBlockNum, targetTxNum uint64) (*state.StateDB, error) {
+	return b.archiveExecutionStateAtTxNumInSession(root, blockNum, history, cycleBlockNum, targetTxNum, nil)
+}
+
+func (b *TronBackend) archiveExecutionStateAtTxNumInSession(root tcommon.Hash, blockNum uint64, history *state.PersistentHistoryReader, cycleBlockNum, targetTxNum uint64, session *archiveStateSession) (*state.StateDB, error) {
+	if root == (tcommon.Hash{}) {
+		return nil, fmt.Errorf("state root for block %d not available", blockNum)
+	}
+	statedb, err := b.chain.openState(root)
+	if err != nil {
+		return nil, fmt.Errorf("open state: %w", err)
+	}
+	if session != nil && session.kv != nil {
+		statedb.SetStateCodeReader(session.kv)
+		statedb.SetAccountKVIndexStore(session.kv)
+	}
+	statedbCopy, err := statedb.Copy()
+	if err != nil {
+		return nil, fmt.Errorf("copy state: %w", err)
+	}
+	if session != nil && session.kv != nil {
+		statedbCopy.SetStateCodeReader(session.kv)
+		statedbCopy.SetAccountKVIndexStore(session.kv)
+	}
+	if history == nil {
+		return statedbCopy, nil
+	}
+	statedbCopy.SetHistoricalLatestViewAtTxNum(history, cycleBlockNum, targetTxNum)
+	if codeColdHistory, ok := session.effectiveColdHistory(b).(state.StateCodeColdHistoryAtOrBefore); ok {
+		statedbCopy.SetCodeColdHistory(codeColdHistory, targetTxNum)
+	}
+	return statedbCopy, nil
+}
+
 // traceEnergyCap is the generous energy ceiling for debug_trace* simulations.
 // geth uses a high gas cap for traces so the call runs to completion regardless
 // of the caller's fee limit; the struct logger's `limit` bounds the output.
@@ -947,6 +984,197 @@ func applyTraceStateOverrides(statedb *state.StateDB, overrides map[string]trace
 	return nil
 }
 
+func parseTraceOverrideUint64(raw string) (uint64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("empty quantity")
+	}
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		v, err := strconv.ParseUint(s[2:], 16, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid hex quantity %q: %w", raw, err)
+		}
+		return v, nil
+	}
+	v, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid quantity %q: %w", raw, err)
+	}
+	return v, nil
+}
+
+func parseTraceOverrideWord32(raw string) (tcommon.Hash, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return tcommon.Hash{}, fmt.Errorf("empty 32-byte word")
+	}
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		return parseTraceOverrideHash(s)
+	}
+	bi, ok := new(big.Int).SetString(s, 10)
+	if !ok {
+		return tcommon.Hash{}, fmt.Errorf("invalid 32-byte quantity %q", raw)
+	}
+	if bi.Sign() < 0 {
+		return tcommon.Hash{}, fmt.Errorf("negative 32-byte quantity %q", raw)
+	}
+	b := bi.Bytes()
+	if len(b) > tcommon.HashLength {
+		return tcommon.Hash{}, fmt.Errorf("quantity %q exceeds 32 bytes", raw)
+	}
+	return tcommon.BytesToHash(b), nil
+}
+
+func applyTraceBlockOverrides(
+	overrides *tracers.BlockOverrides,
+	dp *state.DynamicProperties,
+	blockNum *uint64,
+	blockTime *int64,
+	coinbase *tcommon.Address,
+) (*vm.TraceBlockOverrides, error) {
+	if overrides == nil {
+		return nil, nil
+	}
+	var tvmOv *vm.TraceBlockOverrides
+	ensureTVM := func() *vm.TraceBlockOverrides {
+		if tvmOv == nil {
+			tvmOv = &vm.TraceBlockOverrides{}
+		}
+		return tvmOv
+	}
+
+	if overrides.Number != nil {
+		num, err := parseTraceOverrideUint64(*overrides.Number)
+		if err != nil {
+			return nil, fmt.Errorf("blockOverrides.number: %w", err)
+		}
+		if num > math.MaxInt64 {
+			return nil, fmt.Errorf("blockOverrides.number: %d exceeds int64 max", num)
+		}
+		*blockNum = num
+		if dp != nil {
+			dp.SetLatestBlockHeaderNumber(int64(num))
+		}
+	}
+	if overrides.Time != nil {
+		sec, err := parseTraceOverrideUint64(*overrides.Time)
+		if err != nil {
+			return nil, fmt.Errorf("blockOverrides.time: %w", err)
+		}
+		if sec > math.MaxInt64/1000 {
+			return nil, fmt.Errorf("blockOverrides.time: %d overflows millisecond int64 timestamp", sec)
+		}
+		ts := int64(sec) * 1000
+		*blockTime = ts
+		if dp != nil {
+			dp.SetLatestBlockHeaderTimestamp(ts)
+		}
+	}
+	var hasCoinbase bool
+	var resolvedCoinbase tcommon.Address
+	if overrides.Coinbase != nil {
+		addr, err := parseTraceOverrideAddress(*overrides.Coinbase)
+		if err != nil {
+			return nil, fmt.Errorf("blockOverrides.coinbase: %w", err)
+		}
+		hasCoinbase = true
+		resolvedCoinbase = addr
+	}
+	if overrides.FeeRecipient != nil {
+		addr, err := parseTraceOverrideAddress(*overrides.FeeRecipient)
+		if err != nil {
+			return nil, fmt.Errorf("blockOverrides.feeRecipient: %w", err)
+		}
+		if hasCoinbase && resolvedCoinbase != addr {
+			return nil, fmt.Errorf("blockOverrides: conflicting coinbase and feeRecipient")
+		}
+		hasCoinbase = true
+		resolvedCoinbase = addr
+	}
+	if hasCoinbase {
+		*coinbase = resolvedCoinbase
+	}
+
+	var hasBaseFee bool
+	var resolvedBaseFee int64
+	if overrides.BaseFee != nil {
+		fee, err := parseTraceOverrideInt64(*overrides.BaseFee)
+		if err != nil {
+			return nil, fmt.Errorf("blockOverrides.baseFee: %w", err)
+		}
+		hasBaseFee = true
+		resolvedBaseFee = fee
+	}
+	if overrides.BaseFeePerGas != nil {
+		fee, err := parseTraceOverrideInt64(*overrides.BaseFeePerGas)
+		if err != nil {
+			return nil, fmt.Errorf("blockOverrides.baseFeePerGas: %w", err)
+		}
+		if hasBaseFee && resolvedBaseFee != fee {
+			return nil, fmt.Errorf("blockOverrides: conflicting baseFee and baseFeePerGas")
+		}
+		hasBaseFee = true
+		resolvedBaseFee = fee
+	}
+	if hasBaseFee && dp != nil {
+		dp.Set("energy_fee", resolvedBaseFee)
+	}
+
+	var hasDiff bool
+	var resolvedDiff tcommon.Hash
+	for _, pair := range []struct {
+		name string
+		raw  *string
+	}{
+		{"random", overrides.Random},
+		{"prevRandao", overrides.PrevRandao},
+		{"difficulty", overrides.Difficulty},
+	} {
+		if pair.raw == nil {
+			continue
+		}
+		word, err := parseTraceOverrideWord32(*pair.raw)
+		if err != nil {
+			return nil, fmt.Errorf("blockOverrides.%s: %w", pair.name, err)
+		}
+		if hasDiff && resolvedDiff != word {
+			return nil, fmt.Errorf("blockOverrides: conflicting random/prevRandao/difficulty values")
+		}
+		hasDiff = true
+		resolvedDiff = word
+	}
+	if hasDiff {
+		diff := resolvedDiff
+		ensureTVM().Difficulty = &diff
+	}
+
+	if overrides.GasLimit != nil {
+		gl, err := parseTraceOverrideUint64(*overrides.GasLimit)
+		if err != nil {
+			return nil, fmt.Errorf("blockOverrides.gasLimit: %w", err)
+		}
+		ensureTVM().GasLimit = &gl
+	}
+
+	if len(overrides.BlockHashes) > 0 {
+		hashes := make(map[uint64]tcommon.Hash, len(overrides.BlockHashes))
+		for rawNum, rawHash := range overrides.BlockHashes {
+			num, err := parseTraceOverrideUint64(rawNum)
+			if err != nil {
+				return nil, fmt.Errorf("blockOverrides.blockHashes key %q: %w", rawNum, err)
+			}
+			hash, err := parseTraceOverrideHash(rawHash)
+			if err != nil {
+				return nil, fmt.Errorf("blockOverrides.blockHashes[%q]: %w", rawNum, err)
+			}
+			hashes[num] = hash
+		}
+		ensureTVM().BlockHashes = hashes
+	}
+
+	return tvmOv, nil
+}
+
 func (b *TronBackend) TraceCallContext(ctx context.Context, from, to *tcommon.Address, data []byte, value int64, blockNumber *uint64, cfg *tracers.TraceConfig) (interface{}, error) {
 	if to == nil {
 		return nil, fmt.Errorf("debug_traceCall: 'to' address is required")
@@ -1016,7 +1244,18 @@ func (b *TronBackend) TraceCallContext(ctx context.Context, from, to *tcommon.Ad
 		}
 	}
 
-	evm := vm.NewTVM(statedbCopy, dp, owner, block.Number(), block.Timestamp(), tcommon.Address{}, 1, tvmCfg)
+	callBlockNum := block.Number()
+	callBlockTime := block.Timestamp()
+	var callCoinbase tcommon.Address
+	if cfg != nil && cfg.BlockOverrides != nil {
+		tvmBlockOv, err := applyTraceBlockOverrides(cfg.BlockOverrides, dp, &callBlockNum, &callBlockTime, &callCoinbase)
+		if err != nil {
+			return nil, err
+		}
+		tvmCfg.TraceBlockOverrides = tvmBlockOv
+	}
+
+	evm := vm.NewTVM(statedbCopy, dp, owner, callBlockNum, callBlockTime, callCoinbase, 1, tvmCfg)
 	evm.SetDB(tvmDB)
 
 	// The tracer captures the full execution; a revert/VM error is surfaced
@@ -1223,6 +1462,250 @@ func (b *TronBackend) TraceTransaction(hash tcommon.Hash, cfg *tracers.TraceConf
 	return b.TraceTransactionContext(context.Background(), hash, cfg)
 }
 
+var (
+	traceTxAsOfJumpHitsCounter      = metrics.NewRegisteredCounter("tron/trace/tx_asof_jump_hits", nil)
+	traceTxAsOfJumpFallbacksCounter = metrics.NewRegisteredCounter("tron/trace/tx_asof_jump_fallbacks", nil)
+)
+
+func txMutatesTraceSensitiveDynamicProperties(tx *types.Transaction) bool {
+	if tx == nil {
+		return true
+	}
+	switch tx.ContractType() {
+	case corepb.Transaction_Contract_FreezeBalanceContract,
+		corepb.Transaction_Contract_UnfreezeBalanceContract,
+		corepb.Transaction_Contract_FreezeBalanceV2Contract,
+		corepb.Transaction_Contract_UnfreezeBalanceV2Contract,
+		corepb.Transaction_Contract_CancelAllUnfreezeV2Contract,
+		corepb.Transaction_Contract_AssetIssueContract,
+		corepb.Transaction_Contract_ExchangeCreateContract,
+		corepb.Transaction_Contract_ProposalCreateContract:
+		return true
+	default:
+		return false
+	}
+}
+
+func decodeDPInt64OrDefault(raw []byte, ok bool, def int64) (int64, bool) {
+	if !ok || len(raw) == 0 {
+		return def, true
+	}
+	if len(raw) != 8 {
+		return 0, false
+	}
+	return int64(binary.BigEndian.Uint64(raw)), true
+}
+
+func blockHasStableDynamicPropertiesForTxJump(reader *state.PersistentHistoryReader, blockNum uint64, dpAtTarget *state.DynamicProperties) bool {
+	if reader == nil || dpAtTarget == nil {
+		return false
+	}
+	checks := []struct {
+		key  string
+		want int64
+		def  int64
+	}{
+		{"total_net_weight", dpAtTarget.TotalNetWeight(), 0},
+		{"total_energy_weight", dpAtTarget.TotalEnergyWeight(), 0},
+		{"total_tron_power_weight", dpAtTarget.TotalTronPowerWeight(), 0},
+		{"latest_proposal_num", dpAtTarget.LatestProposalNum(), 0},
+		{"token_id_num", dpAtTarget.TokenIdNum(), 1_000_000},
+		{"latest_exchange_num", dpAtTarget.LatestExchangeNum(), 0},
+	}
+	for _, chk := range checks {
+		raw, ok, err := reader.AccountKVAt(tcommon.SystemAccountAddress, kvdomains.SystemDynamicProperty, []byte(chk.key), blockNum)
+		if err != nil {
+			return false
+		}
+		got, valid := decodeDPInt64OrDefault(raw, ok, chk.def)
+		if !valid || got != chk.want {
+			return false
+		}
+	}
+	return true
+}
+
+func publicNetHeadroomSafeForTxJump(dp *state.DynamicProperties, txs []*types.Transaction, txIndex int) bool {
+	if dp == nil {
+		return false
+	}
+	limit := dp.PublicNetLimit()
+	usage := dp.PublicNetUsage()
+	if limit <= 0 || usage < 0 || usage > limit {
+		return false
+	}
+	var prefixBytes int64
+	for i := 0; i <= txIndex && i < len(txs); i++ {
+		if txs[i] == nil || txs[i].Proto() == nil {
+			return false
+		}
+		sz := int64(proto.Size(txs[i].Proto())) + 128
+		if sz < 0 || prefixBytes > limit-usage-sz {
+			return false
+		}
+		prefixBytes += sz
+	}
+	return usage+prefixBytes <= limit
+}
+
+func traceTransactionInfoMatchesCanonical(got, canonical *corepb.TransactionInfo) bool {
+	if got == nil || canonical == nil {
+		return false
+	}
+	if got.GetResult() != canonical.GetResult() {
+		return false
+	}
+	if !bytes.Equal(got.GetResMessage(), canonical.GetResMessage()) {
+		return false
+	}
+	if got.GetFee() != canonical.GetFee() {
+		return false
+	}
+	gr, cr := got.GetReceipt(), canonical.GetReceipt()
+	if gr.GetResult() != cr.GetResult() ||
+		gr.GetEnergyUsage() != cr.GetEnergyUsage() ||
+		gr.GetEnergyUsageTotal() != cr.GetEnergyUsageTotal() ||
+		gr.GetEnergyFee() != cr.GetEnergyFee() ||
+		gr.GetOriginEnergyUsage() != cr.GetOriginEnergyUsage() ||
+		gr.GetNetUsage() != cr.GetNetUsage() ||
+		gr.GetNetFee() != cr.GetNetFee() {
+		return false
+	}
+	gotCR, canCR := got.GetContractResult(), canonical.GetContractResult()
+	if len(gotCR) != len(canCR) {
+		return false
+	}
+	for i := range gotCR {
+		if !bytes.Equal(gotCR[i], canCR[i]) {
+			return false
+		}
+	}
+	// When snap mode externalizes ancient V2 receipt logs, canonical.Log may be
+	// empty even for log-emitting contracts; compare logs whenever canonical
+	// retains them inline.
+	if canLogs := canonical.GetLog(); len(canLogs) > 0 {
+		gotLogs := got.GetLog()
+		if len(gotLogs) != len(canLogs) {
+			return false
+		}
+		for i := range canLogs {
+			if !bytes.Equal(gotLogs[i].GetAddress(), canLogs[i].GetAddress()) ||
+				!bytes.Equal(gotLogs[i].GetData(), canLogs[i].GetData()) ||
+				len(gotLogs[i].GetTopics()) != len(canLogs[i].GetTopics()) {
+				return false
+			}
+			for j := range canLogs[i].GetTopics() {
+				if !bytes.Equal(gotLogs[i].GetTopics()[j], canLogs[i].GetTopics()[j]) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// tryTraceTransactionAsOfTxNum attempts Erigon-style intra-block AsOf(txNum)
+// tracing for txIndex > 0, jumping directly to targetTxNum = beginTxNum +
+// txIndex - 1 instead of replaying transactions 0..txIndex-1. It fails closed
+// and returns (nil, false, nil) to trigger full prefix replay if per-tx history
+// is unavailable, any prefix tx mutates dynamic properties, or the executed
+// TransactionInfo disagrees with the canonical stored receipt.
+func (b *TronBackend) tryTraceTransactionAsOfTxNum(
+	ctx context.Context,
+	hash tcommon.Hash,
+	block *types.Block,
+	txIndex int,
+	parentNum uint64,
+	parentRoot tcommon.Hash,
+	session *archiveStateSession,
+	cfg *tracers.TraceConfig,
+) (interface{}, bool, error) {
+	if txIndex <= 0 || block == nil || session == nil || session.reader == nil {
+		return nil, false, nil
+	}
+	txs := block.Transactions()
+	if txIndex >= len(txs) {
+		return nil, false, nil
+	}
+	for i := 0; i < txIndex; i++ {
+		if txMutatesTraceSensitiveDynamicProperties(txs[i]) {
+			return nil, false, nil
+		}
+	}
+	txRange, ok, err := session.reader.StateTxRangeForBlock(block.Number())
+	if err != nil || !ok || txRange == nil {
+		return nil, false, nil
+	}
+	if txRange.BlockHash != (tcommon.Hash{}) && txRange.BlockHash != block.Hash() {
+		return nil, false, nil
+	}
+	if txRange.EndTxNum <= txRange.BeginTxNum || txRange.EndTxNum-txRange.BeginTxNum != uint64(len(txs)) {
+		return nil, false, nil
+	}
+	chainView := session.chainView
+	if chainView == nil {
+		chainView = b.chain.chaindb
+	}
+	canonicalInfos, hasInfos, err := rawdb.ReadTransactionInfosByBlockStrict(chainView, block.Number())
+	if err != nil || !hasInfos || len(canonicalInfos) != len(txs) {
+		return nil, false, nil
+	}
+	if err := rawdb.PopulateTransactionInfoIDsForBlock(block.Number(), txs, canonicalInfos, "trace transaction as-of jump"); err != nil {
+		return nil, false, nil
+	}
+	canonicalInfo := canonicalInfos[txIndex]
+	if canonicalInfo == nil || !bytes.Equal(canonicalInfo.GetId(), hash[:]) {
+		return nil, false, nil
+	}
+
+	targetTxNum := txRange.BeginTxNum + uint64(txIndex) - 1
+	statedbJump, err := b.archiveExecutionStateAtTxNumInSession(parentRoot, block.Number(), session.reader, parentNum, targetTxNum, session)
+	if err != nil {
+		return nil, false, nil
+	}
+	dpJump, err := b.executionDynamicPropertiesStrictFromKV(session.kvReader(b), statedbJump, block)
+	if err != nil {
+		return nil, false, nil
+	}
+	if !publicNetHeadroomSafeForTxJump(dpJump, txs, txIndex) {
+		return nil, false, nil
+	}
+	if !blockHasStableDynamicPropertiesForTxJump(session.reader, block.Number(), dpJump) {
+		return nil, false, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+	}
+
+	tracer, err := tracers.New(cfg)
+	if err != nil {
+		return nil, false, err
+	}
+
+	gotInfos, perr := ProcessBlockTracedFromContext(ctx, statedbJump, dpJump, block, session.vmKV(b.chain),
+		b.chain.ActiveWitnesses(), b.chain.GenesisTimestamp(), b.chain.Config().EnergyLimitForkBlockNum(),
+		false, b.chain.versionPassCache, txIndex, txIndex, tracer, b.chain.effectiveGenesisHash())
+	if errors.Is(perr, vm.ErrTraceTimeout) {
+		return nil, false, vm.ErrTraceTimeout
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, false, ctx.Err()
+	}
+	if perr != nil || len(gotInfos) <= txIndex || !traceTransactionInfoMatchesCanonical(gotInfos[txIndex], canonicalInfo) {
+		traceTxAsOfJumpFallbacksCounter.Inc(1)
+		return nil, false, nil
+	}
+	res, gerr := tracer.GetResult()
+	if gerr != nil {
+		traceTxAsOfJumpFallbacksCounter.Inc(1)
+		return nil, false, nil
+	}
+	traceTxAsOfJumpHitsCounter.Inc(1)
+	return res, true, nil
+}
+
 func (b *TronBackend) TraceTransactionContext(ctx context.Context, hash tcommon.Hash, cfg *tracers.TraceConfig) (interface{}, error) {
 	ctx, cancel, err := withTraceTimeout(ctx, cfg)
 	if err != nil {
@@ -1244,8 +1727,10 @@ func (b *TronBackend) TraceTransactionContext(ctx context.Context, hash tcommon.
 		return nil, fmt.Errorf("cannot trace a genesis-block transaction")
 	}
 
-	// Reproduce the tx's pre-state: open the parent block's post-state and replay
-	// this block's transactions up to and including the target.
+	// Reproduce the tx's pre-state: open the parent block's post-state. When
+	// txIndex > 0 and per-tx flat history + canonical receipt verification
+	// succeed, jump directly to intra-block AsOf(txNum) instead of replaying
+	// transactions 0..txIndex-1; otherwise fall back to full prefix replay.
 	parentNum := blockNum - 1
 	traceCtx := withExpectedBlockHashes(ctx, archiveExpectedBlockHashes{
 		parentNum:      parentNum,
@@ -1262,6 +1747,15 @@ func (b *TronBackend) TraceTransactionContext(ctx context.Context, hash tcommon.
 	parentRoot, err := session.executionRoot(parentNum, nil)
 	if err != nil {
 		return nil, err
+	}
+	if txIndex > 0 {
+		res, handled, jumpErr := b.tryTraceTransactionAsOfTxNum(ctx, hash, block, txIndex, parentNum, parentRoot, session, cfg)
+		if jumpErr != nil {
+			return nil, jumpErr
+		}
+		if handled {
+			return res, nil
+		}
 	}
 	statedbCopy, err := b.archiveExecutionStateInSession(parentRoot, parentNum, session.reader, parentNum, session)
 	if err != nil {

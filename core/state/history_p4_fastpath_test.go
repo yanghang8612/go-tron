@@ -983,6 +983,36 @@ func TestCorruptContractMetadataFallbackAndErrorIsolation(t *testing.T) {
 		if gotHead, errHead := r.StorageAt(addr, slot, 2); errHead == nil || gotHead != (tcommon.Hash{}) {
 			t.Fatalf("StorageAt(head block 2) = %x, %v; want zero + decode error", gotHead, errHead)
 		}
+		// Intra-block AsOf(txNum) path must share the exact same fallback semantics:
+		// targetTxNum < headTxNum falls back to valid historical metadata, while
+		// targetTxNum >= headTxNum surfaces the decode error.
+		tr1, ok1, err1 := r.StateTxRangeForBlock(1)
+		if err1 != nil || !ok1 || tr1 == nil {
+			t.Fatalf("StateTxRangeForBlock(1) = (%+v, %v, %v)", tr1, ok1, err1)
+		}
+		tr2, ok2, err2 := r.StateTxRangeForBlock(2)
+		if err2 != nil || !ok2 || tr2 == nil {
+			t.Fatalf("StateTxRangeForBlock(2) = (%+v, %v, %v)", tr2, ok2, err2)
+		}
+		txView, err := New(tcommon.Hash{}, NewDatabase(f.disk))
+		if err != nil {
+			t.Fatalf("New(txView): %v", err)
+		}
+		txView.SetHistoricalLatestViewAtTxNum(r, 1, tr1.EndTxNum)
+		if gotTx := txView.GetState(addr, slot); gotTx != want || txView.Error() != nil {
+			t.Fatalf("AsOf(txNum=%d) GetState = %x (err=%v), want %x, nil", tr1.EndTxNum, gotTx, txView.Error(), want)
+		}
+		if strictTx, strictErr := txView.GetStateStrict(addr, slot); strictErr != nil || strictTx != want {
+			t.Fatalf("AsOf(txNum=%d) GetStateStrict = %x, %v; want %x, nil", tr1.EndTxNum, strictTx, strictErr, want)
+		}
+		headTxView, err := New(tcommon.Hash{}, NewDatabase(f.disk))
+		if err != nil {
+			t.Fatalf("New(headTxView): %v", err)
+		}
+		headTxView.SetHistoricalLatestViewAtTxNum(r, 2, tr2.EndTxNum)
+		if gotHeadTx, errHeadTx := headTxView.GetStateStrict(addr, slot); errHeadTx == nil || gotHeadTx != (tcommon.Hash{}) {
+			t.Fatalf("AsOf(head txNum=%d) GetStateStrict = %x, %v; want zero + decode error", tr2.EndTxNum, gotHeadTx, errHeadTx)
+		}
 	})
 
 	t.Run("corrupt_historical_metadata_surfaces_error_without_poisoning_storage_cache", func(t *testing.T) {

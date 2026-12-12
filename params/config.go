@@ -44,6 +44,13 @@ type ChainConfig struct {
 	// Erigon's current retention policy. In archive mode this is the mutable hot
 	// tail; it never limits historical query availability.
 	HistoryPruneWindow uint64
+	// BlockPruneWindow is the optional independent override (--prune.distance.blocks)
+	// for the rolling block, receipt, and transaction-index retention window in
+	// block-expiring modes (full and minimal). When zero, EffectiveBlockPruneWindow
+	// falls back to EffectiveHistoryPruneWindow so legacy single-window overrides
+	// continue to govern both. Must never be used to expire blocks in complete-block
+	// modes (blocks, snap, archive).
+	BlockPruneWindow uint64
 	// BalanceTraceEnabled enables java-tron-specific BlockBalanceTrace and
 	// AccountTrace capture. It is deliberately independent of flat temporal
 	// state history: Ethereum-compatible historical state queries use
@@ -172,10 +179,15 @@ func (c *ChainConfig) PrunesBlockHistory() bool {
 
 // EffectiveBlockPruneWindow returns the rolling block-retention window for
 // block-expiring modes (full and minimal), or 0 when complete chain history
-// must be preserved (blocks, snap, archive).
+// must be preserved (blocks, snap, archive). An explicit BlockPruneWindow
+// overrides HistoryPruneWindow so operators can tune block expiry independently
+// of hot state history retention.
 func (c *ChainConfig) EffectiveBlockPruneWindow() uint64 {
 	if !c.PrunesBlockHistory() {
 		return 0
+	}
+	if c != nil && c.BlockPruneWindow > 0 {
+		return c.BlockPruneWindow
 	}
 	return c.EffectiveHistoryPruneWindow()
 }

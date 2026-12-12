@@ -421,8 +421,18 @@ func (s *StateDB) contractStorageLayoutHistorical(obj *stateObject, view histori
 	}
 	s.recordContractMetadataRead(obj.address)
 	s.recordAccountKVRead(obj.address, kvdomains.ContractMetadata, contractMetaKVKey)
-	ctxDesc := fmt.Sprintf("storage layout at block %d", view.blockNum)
-	info, exists, err := view.reader.storageLayoutInfoAt(obj.address, obj.accountKVGeneration, view.blockNum, ctxDesc)
+	var (
+		info   contractStorageLayoutInfo
+		exists bool
+		err    error
+	)
+	if view.useTxNum {
+		ctxDesc := fmt.Sprintf("storage layout at txNum %d", view.targetTxNum)
+		info, exists, err = view.reader.storageLayoutInfoAtTxNum(obj.address, obj.accountKVGeneration, view.blockNum, view.targetTxNum, ctxDesc)
+	} else {
+		ctxDesc := fmt.Sprintf("storage layout at block %d", view.blockNum)
+		info, exists, err = view.reader.storageLayoutInfoAt(obj.address, obj.accountKVGeneration, view.blockNum, ctxDesc)
+	}
 	if err != nil {
 		recorded := s.recordStateError(fmt.Sprintf("read contract metadata %s", obj.address.Hex()), err)
 		return contractStorageLayoutInfo{}, false, true, recorded

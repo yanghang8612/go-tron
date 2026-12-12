@@ -497,6 +497,14 @@ var (
 		Name:  "prune.mode",
 		Usage: "Erigon 3.5-aligned retention mode: full (262,144 state+blocks) | blocks (262,144 state, all blocks) | minimal (65,536 state+blocks) | snap (cold snapshots) | archive (full cold history)",
 	}
+	pruneDistanceBlocksFlag = &cli.Uint64Flag{
+		Name:  "prune.distance.blocks",
+		Usage: "Fine-grained rolling block/receipt/tx-index retention distance for full/minimal modes (0 = mode/history default; minimum 65,536 blocks for TRON TAPOS/tx-dedup)",
+	}
+	pruneDistanceHistoryFlag = &cli.Uint64Flag{
+		Name:  "prune.distance.history",
+		Usage: "Fine-grained hot state history retention distance in blocks (0 = mode default; minimum 256 blocks in finite state modes, 65,536 when also governing block expiry)",
+	}
 	prunePostingFlag = &cli.BoolFlag{
 		Name:  "prune.posting",
 		Usage: "Enable bounded background pruning of stale state-change posting and directory rows (default true when history is enabled)",
@@ -770,6 +778,8 @@ var app = &cli.App{
 		logModuleFlag,
 		logVmoduleFlag,
 		pruneModeFlag,
+		pruneDistanceBlocksFlag,
+		pruneDistanceHistoryFlag,
 		prunePostingFlag,
 		pruneHistoryRangeFlag,
 		pruneHistoryRangeQueueFlag,

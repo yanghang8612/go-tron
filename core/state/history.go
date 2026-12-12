@@ -651,6 +651,70 @@ func (r *PersistentHistoryReader) AccountKVAt(owner tcommon.Address, domain kvdo
 	return r.readStateAccountKVAsOf(owner, domain, key, blockNum, r.headNum)
 }
 
+func (r *PersistentHistoryReader) StateTxRangeForBlock(blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+	return r.stateTxRangeForBlock(blockNum)
+}
+
+func (r *PersistentHistoryReader) AccountKVPrefixAtTxNum(owner tcommon.Address, domain kvdomains.KVDomain, prefix []byte, targetTxNum uint64, fn func(key, value []byte) (bool, error)) error {
+	if r == nil {
+		return nil
+	}
+	if !kvdomains.IsRegistered(domain) {
+		return fmt.Errorf("history account kv: unregistered domain %#04x", uint16(domain))
+	}
+	headTxNum, err := r.stateTxNumAtBlockEnd(r.headNum)
+	if err != nil {
+		return err
+	}
+	if targetTxNum >= headTxNum {
+		latest, err := r.latestAtHead()
+		if err != nil {
+			return err
+		}
+		generation, _, err := latest.KVGeneration(owner)
+		if err != nil {
+			return err
+		}
+		return r.readStateKVLatestPrefixWithReader(latest, owner, generation, domain, prefix, fn)
+	}
+	ok, err := r.stateDomainHistoryAvailable()
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrStateDomainHistoryUnavailable
+	}
+	return r.readStateAccountKVPrefixAsOfTxNum(owner, domain, prefix, targetTxNum, headTxNum, fn)
+}
+
+func (r *PersistentHistoryReader) KVLatestPrefixAtTxNum(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte, targetTxNum uint64, fn func(key, value []byte) (bool, error)) error {
+	if r == nil {
+		return nil
+	}
+	if !kvdomains.IsRegistered(domain) {
+		return fmt.Errorf("history account kv: unregistered domain %#04x", uint16(domain))
+	}
+	headTxNum, err := r.stateTxNumAtBlockEnd(r.headNum)
+	if err != nil {
+		return err
+	}
+	if targetTxNum >= headTxNum {
+		latest, err := r.latestAtHead()
+		if err != nil {
+			return err
+		}
+		return r.readStateKVLatestPrefixWithReader(latest, owner, generation, domain, prefix, fn)
+	}
+	ok, err := r.stateDomainHistoryAvailable()
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrStateDomainHistoryUnavailable
+	}
+	return r.readStateKVPrefixAsOfTxNum(owner, generation, domain, prefix, targetTxNum, headTxNum, fn)
+}
+
 func (r *PersistentHistoryReader) AccountKVPrefixAt(owner tcommon.Address, domain kvdomains.KVDomain, prefix []byte, blockNum uint64, fn func(key, value []byte) (bool, error)) error {
 	if r == nil {
 		return nil
@@ -1022,6 +1086,70 @@ func (r *PersistentHistoryReader) storageLayoutInfoAt(addr tcommon.Address, gene
 	return info, true, nil
 }
 
+func (r *PersistentHistoryReader) storageLayoutInfoAtTxNum(addr tcommon.Address, generation, cycleBlockNum, targetTxNum uint64, ctxDesc string) (contractStorageLayoutInfo, bool, error) {
+	var (
+		headTxNum   uint64
+		headTxReady bool
+	)
+	resolveHeadTxNum := func() (uint64, error) {
+		if headTxReady {
+			return headTxNum, nil
+		}
+		var err error
+		headTxNum, err = r.stateTxNumAtBlockEnd(r.headNum)
+		if err != nil {
+			return 0, err
+		}
+		headTxReady = true
+		return headTxNum, nil
+	}
+	if latest, err := r.latestAtHead(); err == nil && latest != nil {
+		if headGen, _, genErr := latest.KVGeneration(addr); genErr == nil && headGen == generation {
+			headMetaBytes, headMetaOK, metaErr := latest.KVLatest(addr, generation, kvdomains.ContractMetadata, contractMetaKVKey)
+			if metaErr != nil {
+				return contractStorageLayoutInfo{}, false, metaErr
+			}
+			if headMetaOK && len(headMetaBytes) > 0 {
+				info, err := decodeContractStorageLayoutInfo(addr, headMetaBytes)
+				if err == nil {
+					return info, true, nil
+				}
+				hTx, headTxErr := resolveHeadTxNum()
+				if headTxErr != nil {
+					return contractStorageLayoutInfo{}, false, headTxErr
+				}
+				if targetTxNum >= hTx {
+					return contractStorageLayoutInfo{}, false, fmt.Errorf("decode contract metadata for storage key %s (%s): %w", addr.Hex(), ctxDesc, err)
+				}
+				stateHistoryLog.Warn("Head contract metadata decode failed; falling back to historical txNum metadata",
+					"contract", addr.Hex(),
+					"generation", generation,
+					"txNum", targetTxNum,
+					"headTxNum", hTx,
+					"head", r.headNum,
+					"err", err,
+				)
+			}
+		}
+	}
+	hTx, err := resolveHeadTxNum()
+	if err != nil {
+		return contractStorageLayoutInfo{}, false, err
+	}
+	metaBytes, metaOK, err := r.readStateKVAsOfTxNumWithBlock(addr, generation, kvdomains.ContractMetadata, contractMetaKVKey, cycleBlockNum, r.headNum, targetTxNum, hTx)
+	if err != nil {
+		return contractStorageLayoutInfo{}, false, err
+	}
+	if !metaOK || len(metaBytes) == 0 {
+		return contractStorageLayoutInfo{}, false, nil
+	}
+	info, err := decodeContractStorageLayoutInfo(addr, metaBytes)
+	if err != nil {
+		return contractStorageLayoutInfo{}, false, fmt.Errorf("decode contract metadata for storage key %s (%s): %w", addr.Hex(), ctxDesc, err)
+	}
+	return info, true, nil
+}
+
 func (r *PersistentHistoryReader) readStateAccountLatestAsOf(owner tcommon.Address, targetBlock, headBlock uint64) ([]byte, bool, error) {
 	targetTxNum, err := r.stateTxNumAtBlockEnd(targetBlock)
 	if err != nil {
@@ -1031,6 +1159,10 @@ func (r *PersistentHistoryReader) readStateAccountLatestAsOf(owner tcommon.Addre
 	if err != nil {
 		return nil, false, err
 	}
+	return r.readStateAccountLatestAsOfTxNum(owner, targetTxNum, headTxNum)
+}
+
+func (r *PersistentHistoryReader) readStateAccountLatestAsOfTxNum(owner tcommon.Address, targetTxNum, headTxNum uint64) ([]byte, bool, error) {
 	if r.coldHistory == nil && !r.hotHistoryBounded {
 		cfg, err := stateDomainHistoryConfig()
 		if err != nil {
@@ -1074,9 +1206,6 @@ func (r *PersistentHistoryReader) readStateKVBatchAsOf(owner tcommon.Address, ge
 	if err := r.contextError(); err != nil {
 		return nil, err
 	}
-	if !r.firstMemoPinned || !r.hotHistoryBounded {
-		return r.readStateKVBatchAsOfUncached(owner, generation, domain, keys, targetBlock, headBlock)
-	}
 	target, err := r.stateTxNumAtBlockEnd(targetBlock)
 	if err != nil {
 		return nil, err
@@ -1084,6 +1213,16 @@ func (r *PersistentHistoryReader) readStateKVBatchAsOf(owner tcommon.Address, ge
 	head, err := r.stateTxNumAtBlockEnd(headBlock)
 	if err != nil {
 		return nil, err
+	}
+	return r.readStateKVBatchAsOfTxNum(owner, generation, domain, keys, targetBlock, headBlock, target, head)
+}
+
+func (r *PersistentHistoryReader) readStateKVBatchAsOfTxNum(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, keys [][]byte, targetBlock, headBlock, target, head uint64) (map[string][]byte, error) {
+	if err := r.contextError(); err != nil {
+		return nil, err
+	}
+	if !r.firstMemoPinned || !r.hotHistoryBounded {
+		return r.readStateKVBatchAsOfUncachedTxNum(owner, generation, domain, keys, targetBlock, headBlock, target, head)
 	}
 	out := make(map[string][]byte, len(keys))
 	pending := make([][]byte, 0, len(keys))
@@ -1096,6 +1235,7 @@ func (r *PersistentHistoryReader) readStateKVBatchAsOf(owner tcommon.Address, ge
 		}
 		var value []byte
 		var exists bool
+		var err error
 		if change != nil {
 			value, exists = previousStateDomainValue(change)
 		} else {
@@ -1109,7 +1249,7 @@ func (r *PersistentHistoryReader) readStateKVBatchAsOf(owner tcommon.Address, ge
 		}
 	}
 	if len(pending) > 0 {
-		values, err := r.readStateKVBatchAsOfUncached(owner, generation, domain, pending, targetBlock, headBlock)
+		values, err := r.readStateKVBatchAsOfUncachedTxNum(owner, generation, domain, pending, targetBlock, headBlock, target, head)
 		if err != nil {
 			return nil, err
 		}
@@ -1123,20 +1263,12 @@ func (r *PersistentHistoryReader) readStateKVBatchAsOf(owner tcommon.Address, ge
 	return out, nil
 }
 
-func (r *PersistentHistoryReader) readStateKVBatchAsOfUncached(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, keys [][]byte, targetBlock, headBlock uint64) (map[string][]byte, error) {
+func (r *PersistentHistoryReader) readStateKVBatchAsOfUncachedTxNum(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, keys [][]byte, targetBlock, headBlock, targetTxNum, headTxNum uint64) (map[string][]byte, error) {
 	out := make(map[string][]byte, len(keys))
 	if len(keys) == 0 {
 		return out, nil
 	}
 	if err := r.contextError(); err != nil {
-		return nil, err
-	}
-	targetTxNum, err := r.stateTxNumAtBlockEnd(targetBlock)
-	if err != nil {
-		return nil, err
-	}
-	headTxNum, err := r.stateTxNumAtBlockEnd(headBlock)
-	if err != nil {
 		return nil, err
 	}
 	// Direct/test readers do not carry the block bounds required by the staged

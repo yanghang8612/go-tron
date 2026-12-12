@@ -1022,6 +1022,20 @@ func ProcessBlockTracedContext(ctx context.Context, statedb *state.StateDB, dynP
 	return txInfos, err
 }
 
+// ProcessBlockTracedFromContext re-executes block starting at startTxIndex
+// against an already-positioned intra-block AsOf(txNum) state, installing
+// tracer on traceTxIndex. When startTxIndex > 0, pre-tx block mutations
+// (legacy repairs and TIP-2935 writeHistoryBlockHash) are skipped because they
+// are already materialized at txNum >= beginTxNum.
+func ProcessBlockTracedFromContext(ctx context.Context, statedb *state.StateDB, dynProps *state.DynamicProperties, block *types.Block, db actuator.BufferedKVStore, activeWitnesses []tcommon.Address, genesisTimestamp int64, energyLimitForkBlockNum int64, validateEnvelope bool, forkPassCache *forks.VersionPassCache, startTxIndex, traceTxIndex int, tracer vm.Tracer, genesisHashOpt ...tcommon.Hash) ([]*corepb.TransactionInfo, error) {
+	txInfos, _, err := processBlockWithOptions(statedb, dynProps, block, db, activeWitnesses, genesisTimestamp, energyLimitForkBlockNum, validateEnvelope, optionalGenesisHash(genesisHashOpt), nil, nil, nil, forkPassCache, nil, true, traceTxIndex, tracer, processBlockOptions{
+		ctx:                  ctx,
+		skipPostTransactions: true,
+		startTxIndex:         startTxIndex,
+	})
+	return txInfos, err
+}
+
 func processBlockTracedEach(statedb *state.StateDB, dynProps *state.DynamicProperties, block *types.Block, db actuator.BufferedKVStore, activeWitnesses []tcommon.Address, genesisTimestamp int64, energyLimitForkBlockNum int64, validateEnvelope bool, forkPassCache *forks.VersionPassCache, tracerForTx func(index int, tx *types.Transaction) vm.Tracer, genesisHashOpt ...tcommon.Hash) ([]*corepb.TransactionInfo, error) {
 	return processBlockTracedEachContext(context.Background(), statedb, dynProps, block, db, activeWitnesses, genesisTimestamp, energyLimitForkBlockNum, validateEnvelope, forkPassCache, tracerForTx, genesisHashOpt...)
 }
@@ -1087,6 +1101,10 @@ type processBlockOptions struct {
 	// rewards, and trailing transactions past traceTxIndex during read-only
 	// trace replays whose mutated StateDB is never committed.
 	skipPostTransactions bool
+	// startTxIndex starts transaction execution at this ordinal when tracing
+	// directly from an intra-block AsOf(txNum) state view (always 0 on canonical
+	// block execution).
+	startTxIndex int
 }
 
 // errSpeculativePublicationAudit marks a publication attempt that cannot
@@ -1161,16 +1179,18 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 	if domainChanges != nil {
 		preTxDomainChangeMark = domainChanges.JournalMark()
 	}
-	repairActivated, repairErr := applyMainnetLegacyStateRepairs(statedb, block.Number(), block.Hash(), options.legacyStateRepairHook)
-	if repairErr != nil {
-		return nil, tcommon.Hash{}, repairErr
-	}
-	if repairActivated {
-		// A legacy-corrupted pre-image is incompatible with a clean rollout.
-		// Even recovery execution in this process must remain serial from the
-		// repair boundary onward.
-		options.parallelTransfers = false
-		options.parallelVM = false
+	if options.startTxIndex == 0 {
+		repairActivated, repairErr := applyMainnetLegacyStateRepairs(statedb, block.Number(), block.Hash(), options.legacyStateRepairHook)
+		if repairErr != nil {
+			return nil, tcommon.Hash{}, repairErr
+		}
+		if repairActivated {
+			// A legacy-corrupted pre-image is incompatible with a clean rollout.
+			// Even recovery execution in this process must remain serial from the
+			// repair boundary onward.
+			options.parallelTransfers = false
+			options.parallelVM = false
+		}
 	}
 
 	// Reset per-block energy accumulator (matches java-tron Manager.processBlock).
@@ -1186,7 +1206,9 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 	prevBlockTime := dynProps.LatestBlockHeaderTimestamp()
 	prevBlockHeadSlot := HeadSlot(prevBlockTime, genesisTimestamp)
 
-	writeHistoryBlockHash(statedb, dynProps, block.Number(), block.ParentHash())
+	if options.startTxIndex == 0 {
+		writeHistoryBlockHash(statedb, dynProps, block.Number(), block.ParentHash())
+	}
 	accountStateMark := statedb.JournalMark()
 	var txScratch applyTransactionScratch
 	transactionStarted := time.Now()
@@ -1391,7 +1413,12 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		seenTxIDs = make(map[tcommon.Hash]struct{}, len(transactions))
 	}
 
-	for i, tx := range transactions {
+	startIdx := options.startTxIndex
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	for i := startIdx; i < len(transactions); i++ {
+		tx := transactions[i]
 		if options.ctx != nil {
 			if err := options.ctx.Err(); err != nil {
 				return nil, tcommon.Hash{}, err

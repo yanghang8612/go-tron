@@ -38,6 +38,9 @@ type PrecompileCallEvent struct {
 }
 
 func runPrecompile(tvm *TVM, op OpCode, p PrecompiledContract, caller, target tcommon.Address, input []byte, energy uint64) ([]byte, uint64, bool, error) {
+	if pt, ok := tvm.cfg.Tracer.(PrecompileTracer); ok {
+		pt.MarkPrecompileFrame()
+	}
 	var (
 		ret     []byte
 		used    uint64
