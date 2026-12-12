@@ -11,6 +11,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
@@ -495,6 +496,67 @@ func BenchmarkAccountPermissionLookup(b *testing.B) {
 			}
 		}
 	})
+	b.Run("short-lived-point-read", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			view, err := New(root, db)
+			if err != nil {
+				b.Fatal(err)
+			}
+			view.SetShortLivedReadView()
+			permission, err := view.AccountPermissionByID(addr, 0)
+			if err != nil || permission == nil {
+				b.Fatalf("permission lookup: permission=%+v err=%v", permission, err)
+			}
+		}
+	})
+	b.Run("multi-block-long-lived", func(b *testing.B) {
+		multiDisk := ethrawdb.NewMemoryDatabase()
+		multiDB := NewDatabase(multiDisk)
+		seed, err := New(tcommon.Hash(ethtypes.EmptyRootHash), multiDB)
+		if err != nil {
+			b.Fatal(err)
+		}
+		const accountCount = 64
+		addrs := make([]tcommon.Address, accountCount)
+		for i := range addrs {
+			a := tcommon.Address{0x41, 0xaa, byte(i)}
+			addrs[i] = a
+			seed.CreateAccount(a, corepb.AccountType_Normal)
+			if i%2 == 0 {
+				seed.SetPermissions(a, splitTestPermission(corepb.Permission_Owner, 0, "owner", byte(i+1)), nil, nil)
+			}
+		}
+		multiRoot, err := seed.Commit()
+		if err != nil {
+			b.Fatal(err)
+		}
+		longLived, err := New(multiRoot, multiDB)
+		if err != nil {
+			b.Fatal(err)
+		}
+		// Warm the 2-generation permission cache and advance past the 4-block
+		// stateObject eviction window so steady-state lookups exercise the
+		// cross-block cache across blocks.
+		for _, a := range addrs {
+			if _, _, err := longLived.AccountPermissionOrMissing(a, 0); err != nil {
+				b.Fatal(err)
+			}
+		}
+		for range 6 {
+			if _, err := longLived.Commit(); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			a := addrs[i&(accountCount-1)]
+			if _, exists, err := longLived.AccountPermissionOrMissing(a, 0); err != nil || !exists {
+				b.Fatalf("multi-block lookup failed: exists=%v err=%v", exists, err)
+			}
+		}
+	})
 	b.Run("full-account", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
@@ -755,5 +817,132 @@ func TestDefaultPermissionMissCacheSurvivesEvictionAndInvalidates(t *testing.T) 
 	}
 	if len(cp2.defaultPermissionMissCache) != 0 || len(cp2.defaultPermissionMissCachePrev) != 0 {
 		t.Fatal("Copy() must reset both permission cache banks")
+	}
+}
+
+func TestSetShortLivedReadViewSkipsCrossObjectCaches(t *testing.T) {
+	diskdb := ethrawdb.NewMemoryDatabase()
+	db := NewDatabase(diskdb)
+	seed, err := New(tcommon.Hash(ethtypes.EmptyRootHash), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	customAddr := testAddr(0x9a)
+	defaultAddr := testAddr(0x9b)
+	contractAddr := testAddr(0x9c)
+
+	seed.CreateAccount(customAddr, corepb.AccountType_Normal)
+	seed.SetPermissions(customAddr, splitTestPermission(corepb.Permission_Owner, 0, "custom", 0x33), nil, nil)
+	seed.CreateAccount(defaultAddr, corepb.AccountType_Normal)
+	seed.AddBalance(defaultAddr, 100)
+	seed.CreateAccount(contractAddr, corepb.AccountType_Contract)
+	seed.SetContract(contractAddr, &contractpb.SmartContract{ContractAddress: contractAddr.Bytes(), Version: 1})
+
+	root, err := seed.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	view, err := New(root, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view.SetShortLivedReadView()
+	if view.supportsExecutionReadCaches() {
+		t.Fatal("expected supportsExecutionReadCaches() == false after SetShortLivedReadView()")
+	}
+	if view.storageReadObserverSlots != nil {
+		t.Fatal("expected storageReadObserverSlots nil on fresh StateDB")
+	}
+
+	// Custom permission point read populates obj.accountPermissionPoint without
+	// allocating defaultPermissionMissCache.
+	perm, exists, err := view.AccountPermissionOrMissing(customAddr, 0)
+	if err != nil || !exists || perm == nil || perm.GetPermissionName() != "custom" {
+		t.Fatalf("custom lookup = perm:%v exists:%v err:%v", perm, exists, err)
+	}
+	if view.defaultPermissionMissCache != nil || view.defaultPermissionMissCachePrev != nil {
+		t.Fatal("short-lived read view must not allocate defaultPermissionMissCache")
+	}
+	obj := view.stateObjects[customAddr]
+	if obj == nil || !obj.accountPermissionPointLoaded || obj.accountPermissionPointID != 0 || obj.accountPermissionPoint == nil {
+		t.Fatalf("expected obj.accountPermissionPoint cached, got obj=%+v", obj)
+	}
+
+	// Default (absent) permission lookup also caches on obj.accountPermissionPoint
+	// without allocating defaultPermissionMissCache.
+	defPerm, defExists, err := view.AccountPermissionOrMissing(defaultAddr, 0)
+	if err != nil || !defExists || defPerm != nil {
+		t.Fatalf("default lookup = perm:%v exists:%v err:%v", defPerm, defExists, err)
+	}
+	if view.defaultPermissionMissCache != nil || view.defaultPermissionMissCachePrev != nil {
+		t.Fatal("short-lived read view must not allocate defaultPermissionMissCache on miss")
+	}
+	defObj := view.stateObjects[defaultAddr]
+	if defObj == nil || !defObj.accountPermissionPointLoaded || defObj.accountPermissionPointID != 0 {
+		t.Fatalf("expected default obj.accountPermissionPoint cached, got obj=%+v", defObj)
+	}
+
+	// Verify repeated point reads on the same account hit obj.accountPermissionPoint
+	// without issuing any further KV reads.
+	counter := &countingGenerationBatchReader{}
+	view.setAccountKVLatestView(counter, nil)
+	perm2, exists2, err := view.AccountPermissionOrMissing(customAddr, 0)
+	if err != nil || !exists2 || perm2 == nil || perm2.GetPermissionName() != "custom" {
+		t.Fatalf("cached custom lookup = perm:%v exists:%v err:%v", perm2, exists2, err)
+	}
+	defPerm2, defExists2, err := view.AccountPermissionOrMissing(defaultAddr, 0)
+	if err != nil || !defExists2 || defPerm2 != nil {
+		t.Fatalf("cached default lookup = perm:%v exists:%v err:%v", defPerm2, defExists2, err)
+	}
+	if counter.pointReads != 0 {
+		t.Fatalf("expected repeated lookups to hit obj.accountPermissionPoint, got %d KV reads", counter.pointReads)
+	}
+
+	// ContractRuntime also skips contractRuntimeCache allocation.
+	view2, err := New(root, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view2.SetShortLivedReadView()
+	if rt, ok := view2.ContractRuntime(contractAddr); !ok || rt.Version != 1 {
+		t.Fatalf("ContractRuntime = (%+v, %v), want version=1", rt, ok)
+	}
+	if view2.contractRuntimeCache != nil {
+		t.Fatal("short-lived read view must not allocate contractRuntimeCache")
+	}
+
+	// Copy preserves shortLivedReadView so cloned views also skip cross-object caches.
+	cp, err := view2.Copy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cp.shortLivedReadView || cp.supportsExecutionReadCaches() {
+		t.Fatal("Copy() must preserve shortLivedReadView")
+	}
+	if _, _, err := cp.AccountPermissionOrMissing(customAddr, 0); err != nil {
+		t.Fatal(err)
+	}
+	if cp.defaultPermissionMissCache != nil {
+		t.Fatal("copied short-lived view allocated defaultPermissionMissCache")
+	}
+
+	// Lazy storageReadObserverSlots allocates only when BeginStorageReadObservation is called.
+	slot := tcommon.Hash{31: 0x09}
+	view2.BeginStorageReadObservation(contractAddr)
+	if view2.storageReadObserverSlots == nil {
+		t.Fatal("expected BeginStorageReadObservation to allocate storageReadObserverSlots")
+	}
+	_ = view2.GetState(contractAddr, slot)
+	observed := view2.FinishStorageReadObservation()
+	if len(observed) != 1 || observed[0] != slot {
+		t.Fatalf("observed slots = %x, want [%x]", observed, slot)
+	}
+	cpObs, err := view2.Copy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cpObs.storageReadObserverSlots != nil {
+		t.Fatal("Copy() must reset storageReadObserverSlots to nil")
 	}
 }

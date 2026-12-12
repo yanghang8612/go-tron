@@ -508,3 +508,143 @@ func TestPostingPruneWorkerDropsV4EpochsWhileV3SweepInProgress(t *testing.T) {
 		t.Fatalf("deferred DropV4Epochs starved active v3 sweep: chunkCalls=%d want=%d", chunkCalls, chunksBefore+1)
 	}
 }
+
+func TestPostingPruneWorkerCompactionSkipsLegacyV3SlicesWhenNoV3Deleted(t *testing.T) {
+	countByFamily := func(slices []rawdb.PhysicalSpaceRange) (v3, v4, dir int) {
+		for _, s := range slices {
+			switch s.Name {
+			case "state_change_posting":
+				v3++
+			case "state_change_posting_v4":
+				v4++
+			default:
+				dir++
+			}
+		}
+		return v3, v4, dir
+	}
+
+	t.Run("directory-only-sweep-skips-legacy-v3-slices", func(t *testing.T) {
+		cfg := postingWorkerTestConfig(t, func() PostingPruneBoundary { return postingWorkerTestBoundary(100, 1) },
+			func(context.Context, PostingPruneBoundary, common.Hash, []byte, rawdb.StateChangePostingPruneLimits) (PostingPruneChunkOutcome, error) {
+				return PostingPruneChunkOutcome{
+					Anchor: common.Hash{1},
+					Result: rawdb.StateChangePostingPruneChunkResult{Complete: true, RowsScanned: 0, RowsDeleted: 0, BytesDeleted: 0},
+				}, nil
+			})
+		cfg.DirectoryChunk = func(context.Context, PostingPruneBoundary, common.Hash, []byte, rawdb.StateChangePostingPruneLimits) (PostingPruneChunkOutcome, error) {
+			return PostingPruneChunkOutcome{
+				Anchor: common.Hash{1},
+				Result: rawdb.StateChangePostingPruneChunkResult{Complete: true, RowsScanned: 4, RowsDeleted: 2, BytesDeleted: 128},
+			}, nil
+		}
+		cfg.SyncActive = func() bool { return false }
+		cfg.CompactSlice = func(context.Context, []byte, []byte) error { return nil }
+
+		w := NewPostingPruneWorker(cfg)
+		t.Cleanup(func() { _ = w.Stop() })
+
+		runPostingWorkerTestChunk(t, w) // v3 phase completes with 0 deletes -> enters directory phase
+		runPostingWorkerTestChunk(t, w) // directory phase completes with 2 deletes -> finishSweep
+		if !w.compactPending {
+			t.Fatal("expected compactPending=true after directory deletes")
+		}
+		v3, v4, dir := countByFamily(w.compactSlices)
+		if v3 != 0 || v4 != 0 || dir == 0 {
+			t.Fatalf("directory-only sweep scheduled wrong families: v3=%d v4=%d dir=%d (want v3=0 v4=0 dir>0)", v3, v4, dir)
+		}
+	})
+
+	t.Run("v4-only-sweep-schedules-only-v4-slice", func(t *testing.T) {
+		cfg := postingWorkerTestConfig(t, func() PostingPruneBoundary { return postingWorkerTestBoundary(100, 1) },
+			func(context.Context, PostingPruneBoundary, common.Hash, []byte, rawdb.StateChangePostingPruneLimits) (PostingPruneChunkOutcome, error) {
+				return PostingPruneChunkOutcome{
+					Anchor: common.Hash{1},
+					Result: rawdb.StateChangePostingPruneChunkResult{Complete: true, V4RangeDeletes: 1, V4EpochsDropped: 1},
+				}, nil
+			})
+		cfg.DirectoryChunk = func(context.Context, PostingPruneBoundary, common.Hash, []byte, rawdb.StateChangePostingPruneLimits) (PostingPruneChunkOutcome, error) {
+			return PostingPruneChunkOutcome{
+				Anchor: common.Hash{1},
+				Result: rawdb.StateChangePostingPruneChunkResult{Complete: true, RowsScanned: 2, RowsDeleted: 0, BytesDeleted: 0},
+			}, nil
+		}
+		cfg.SyncActive = func() bool { return false }
+		cfg.CompactSlice = func(context.Context, []byte, []byte) error { return nil }
+
+		w := NewPostingPruneWorker(cfg)
+		t.Cleanup(func() { _ = w.Stop() })
+
+		runPostingWorkerTestChunk(t, w) // v3 phase drops v4 epoch only
+		runPostingWorkerTestChunk(t, w) // directory phase deletes 0 rows -> finishSweep
+		if !w.compactPending {
+			t.Fatal("expected compactPending=true after v4 epoch drop")
+		}
+		v3, v4, dir := countByFamily(w.compactSlices)
+		if v3 != 0 || v4 != 1 || dir != 0 {
+			t.Fatalf("v4-only sweep scheduled wrong families: v3=%d v4=%d dir=%d (want v3=0 v4=1 dir=0)", v3, v4, dir)
+		}
+	})
+
+	t.Run("v4-and-directory-sweep-skips-legacy-v3-slices", func(t *testing.T) {
+		cfg := postingWorkerTestConfig(t, func() PostingPruneBoundary { return postingWorkerTestBoundary(100, 1) },
+			func(context.Context, PostingPruneBoundary, common.Hash, []byte, rawdb.StateChangePostingPruneLimits) (PostingPruneChunkOutcome, error) {
+				return PostingPruneChunkOutcome{
+					Anchor: common.Hash{1},
+					Result: rawdb.StateChangePostingPruneChunkResult{Complete: true, V4RangeDeletes: 1, V4EpochsDropped: 1},
+				}, nil
+			})
+		cfg.DirectoryChunk = func(context.Context, PostingPruneBoundary, common.Hash, []byte, rawdb.StateChangePostingPruneLimits) (PostingPruneChunkOutcome, error) {
+			return PostingPruneChunkOutcome{
+				Anchor: common.Hash{1},
+				Result: rawdb.StateChangePostingPruneChunkResult{Complete: true, RowsScanned: 3, RowsDeleted: 1, BytesDeleted: 64},
+			}, nil
+		}
+		cfg.SyncActive = func() bool { return false }
+		cfg.CompactSlice = func(context.Context, []byte, []byte) error { return nil }
+
+		w := NewPostingPruneWorker(cfg)
+		t.Cleanup(func() { _ = w.Stop() })
+
+		runPostingWorkerTestChunk(t, w)
+		runPostingWorkerTestChunk(t, w)
+		if !w.compactPending {
+			t.Fatal("expected compactPending=true after v4+directory deletes")
+		}
+		v3, v4, dir := countByFamily(w.compactSlices)
+		if v3 != 0 || v4 != 1 || dir == 0 {
+			t.Fatalf("v4+directory sweep scheduled wrong families: v3=%d v4=%d dir=%d (want v3=0 v4=1 dir>0)", v3, v4, dir)
+		}
+	})
+
+	t.Run("v3-only-sweep-schedules-only-legacy-v3-slices", func(t *testing.T) {
+		cfg := postingWorkerTestConfig(t, func() PostingPruneBoundary { return postingWorkerTestBoundary(100, 1) },
+			func(context.Context, PostingPruneBoundary, common.Hash, []byte, rawdb.StateChangePostingPruneLimits) (PostingPruneChunkOutcome, error) {
+				return PostingPruneChunkOutcome{
+					Anchor: common.Hash{1},
+					Result: rawdb.StateChangePostingPruneChunkResult{Complete: true, RowsScanned: 5, RowsDeleted: 2, BytesDeleted: 128},
+				}, nil
+			})
+		cfg.DirectoryChunk = func(context.Context, PostingPruneBoundary, common.Hash, []byte, rawdb.StateChangePostingPruneLimits) (PostingPruneChunkOutcome, error) {
+			return PostingPruneChunkOutcome{
+				Anchor: common.Hash{1},
+				Result: rawdb.StateChangePostingPruneChunkResult{Complete: true, RowsScanned: 1, RowsDeleted: 0, BytesDeleted: 0},
+			}, nil
+		}
+		cfg.SyncActive = func() bool { return false }
+		cfg.CompactSlice = func(context.Context, []byte, []byte) error { return nil }
+
+		w := NewPostingPruneWorker(cfg)
+		t.Cleanup(func() { _ = w.Stop() })
+
+		runPostingWorkerTestChunk(t, w)
+		runPostingWorkerTestChunk(t, w)
+		if !w.compactPending {
+			t.Fatal("expected compactPending=true after v3 deletes")
+		}
+		v3, v4, dir := countByFamily(w.compactSlices)
+		if v3 != 256 || v4 != 0 || dir != 0 {
+			t.Fatalf("v3-only sweep scheduled wrong families: v3=%d v4=%d dir=%d (want v3=256 v4=0 dir=0)", v3, v4, dir)
+		}
+	})
+}

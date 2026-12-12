@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -367,6 +368,13 @@ type archiveBatchSharedState struct {
 	refs       int
 	base       *sharedArchiveBaseSnapshot
 	requiredOK map[uint64]struct{}
+	capturing  bool
+	captureCh  chan struct{}
+	captureErr error
+
+	// Optional test hooks (nil/zero in production).
+	captureBaseFn func(ctx context.Context, requiredBlock uint64) (*sharedArchiveBaseSnapshot, bool, error)
+	retryBudget   time.Duration
 }
 
 func archiveBatchFromContext(ctx context.Context) *archiveBatchSharedState {
@@ -525,24 +533,111 @@ func (b *TronBackend) archiveStateFromBatch(ctx context.Context, batch *archiveB
 		return nil, false, nil
 	}
 	batch.mu.Lock()
-	if batch.closed {
-		batch.mu.Unlock()
-		return nil, false, nil
-	}
-	base := batch.base
-	if base == nil {
-		captured, handled, err := b.captureSharedArchiveBase(ctx, blockNum)
-		if err != nil {
-			batch.mu.Unlock()
-			return nil, true, err
-		}
-		if !handled || captured == nil {
+	for {
+		if batch.closed {
 			batch.mu.Unlock()
 			return nil, false, nil
 		}
+		if batch.base != nil {
+			break
+		}
+		if batch.capturing {
+			ch := batch.captureCh
+			batch.mu.Unlock()
+			if ctx != nil {
+				select {
+				case <-ch:
+				case <-ctx.Done():
+					return nil, true, ctx.Err()
+				}
+			} else {
+				<-ch
+			}
+			batch.mu.Lock()
+			if batch.closed {
+				batch.mu.Unlock()
+				return nil, false, nil
+			}
+			if batch.base != nil {
+				break
+			}
+			if batch.captureErr != nil {
+				err := batch.captureErr
+				batch.mu.Unlock()
+				return nil, true, err
+			}
+			batch.mu.Unlock()
+			return nil, false, nil
+		}
+		if batch.captureErr != nil {
+			err := batch.captureErr
+			batch.mu.Unlock()
+			return nil, true, err
+		}
+		batch.capturing = true
+		ch := make(chan struct{})
+		batch.captureCh = ch
+		captureFn := batch.captureBaseFn
+		if captureFn == nil {
+			captureFn = b.captureSharedArchiveBase
+		}
+		budget := batch.retryBudget
+		if budget <= 0 {
+			budget = historyReadLeaseRetryBudget
+		}
+		batch.mu.Unlock()
+
+		var captured *sharedArchiveBaseSnapshot
+		var handled bool
+		err := retryHistoryReadLeaseBusy(ctx, budget, func() error {
+			batch.mu.Lock()
+			closed := batch.closed
+			batch.mu.Unlock()
+			if closed {
+				captured = nil
+				handled = false
+				return nil
+			}
+			var attemptErr error
+			captured, handled, attemptErr = captureFn(ctx, blockNum)
+			return attemptErr
+		})
+
+		batch.mu.Lock()
+		batch.capturing = false
+		batch.captureCh = nil
+		if err != nil {
+			if ctx == nil || ctx.Err() == nil {
+				batch.captureErr = err
+			}
+			close(ch)
+			batch.mu.Unlock()
+			if captured != nil && captured.closeFn != nil {
+				captured.closeFn()
+			}
+			return nil, true, err
+		}
+		if !handled || captured == nil {
+			close(ch)
+			batch.mu.Unlock()
+			if captured != nil && captured.closeFn != nil {
+				captured.closeFn()
+			}
+			return nil, false, nil
+		}
+		if batch.closed {
+			close(ch)
+			batch.mu.Unlock()
+			if captured.closeFn != nil {
+				captured.closeFn()
+			}
+			return nil, false, nil
+		}
 		batch.base = captured
-		base = captured
+		close(ch)
+		break
 	}
+	base := batch.base
 	if blockNum > base.headNum ||
 		(b.chain.reorgEpoch.Load() != base.reorgEpoch &&
 			(blockNum > base.solidified || b.chain.solidifiedReorgEpoch.Load() != base.solidifiedReorgEpoch)) {

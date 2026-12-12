@@ -72,10 +72,18 @@ func TestTronBackend_GetContractInfoRuntimeCodeAndState(t *testing.T) {
 
 	parentHash := bc.CurrentBlock().Hash()
 	blockHash := tcommon.Hash{0x42}
+	bc.beginHeadStateTransition()
 	bc.buffer.BeginBlock(blockHash, 1)
 	sdb, err := bc.openCurrentState()
 	if err != nil {
+		bc.endHeadStateTransition()
 		t.Fatalf("openCurrentState: %v", err)
+	}
+	dp := state.NewDynamicProperties()
+	dp.SetCurrentCycleNumber(5)
+	if err := dp.FlushRooted(sdb); err != nil {
+		bc.endHeadStateTransition()
+		t.Fatalf("FlushRooted: %v", err)
 	}
 	sdb.CreateAccount(addr, corepb.AccountType_Contract)
 	sdb.SetContract(addr, &contractpb.SmartContract{
@@ -88,6 +96,7 @@ func TestTronBackend_GetContractInfoRuntimeCodeAndState(t *testing.T) {
 	cs.AddEnergyUsage(12345)
 	cs.SetEnergyFactor(3000)
 	if err := sdb.WriteContractState(addr, cs); err != nil {
+		bc.endHeadStateTransition()
 		t.Fatalf("WriteContractState: %v", err)
 	}
 	if _, _, err := sdb.CommitWithStatsOptions(state.CommitOptions{
@@ -95,9 +104,11 @@ func TestTronBackend_GetContractInfoRuntimeCodeAndState(t *testing.T) {
 		BlockHash:   blockHash,
 		ParentHash:  parentHash,
 	}); err != nil {
+		bc.endHeadStateTransition()
 		t.Fatalf("state commit: %v", err)
 	}
 	bc.buffer.CommitBlock()
+	bc.endHeadStateTransition()
 
 	info, err := backend.GetContractInfo(addr)
 	if err != nil {
@@ -109,6 +120,140 @@ func TestTronBackend_GetContractInfoRuntimeCodeAndState(t *testing.T) {
 	if info.ContractState == nil || info.ContractState.EnergyUsage != 12345 || info.ContractState.EnergyFactor != 3000 || info.ContractState.UpdateCycle != 5 {
 		t.Fatalf("unexpected ContractState: %+v", info.ContractState)
 	}
+}
+
+func TestTronBackend_GetContractInfoDynamicEnergyCatchUpAndDefault(t *testing.T) {
+	seedBackend := func(t *testing.T, currentCycle int64, strictMath bool, initial *contractpb.ContractState) (*TronBackend, tcommon.Address) {
+		t.Helper()
+		bc, cleanup := newTestBlockchain(t)
+		t.Cleanup(cleanup)
+		addr := testCoreAddr(77)
+
+		commitHeadStateForBackendTest(t, bc, func(sdb *state.StateDB) {
+			dp := state.NewDynamicProperties()
+			dp.SetCurrentCycleNumber(currentCycle)
+			dp.SetDynamicEnergyThreshold(250_000)
+			dp.SetDynamicEnergyIncreaseFactor(2000)
+			dp.SetDynamicEnergyMaxFactor(34_000)
+			dp.SetAllowStrictMath(strictMath)
+			if err := dp.FlushRooted(sdb); err != nil {
+				t.Fatalf("FlushRooted: %v", err)
+			}
+			sdb.CreateAccount(addr, corepb.AccountType_Contract)
+			sdb.SetContract(addr, &contractpb.SmartContract{
+				ContractAddress: addr[:],
+				Name:            "DynamicEnergyContract",
+			})
+			sdb.SetCode(addr, []byte{0x60, 0x00, 0x00})
+			if initial != nil {
+				if err := sdb.WriteContractState(addr, types.NewContractStateFromPB(initial)); err != nil {
+					t.Fatalf("WriteContractState: %v", err)
+				}
+			}
+		})
+		return NewTronBackend(bc, nil), addr
+	}
+
+	t.Run("MissingStateReturnsDefaultCurrentCycle", func(t *testing.T) {
+		backend, addr := seedBackend(t, 13, false, nil)
+		info, err := backend.GetContractInfo(addr)
+		if err != nil {
+			t.Fatalf("GetContractInfo: %v", err)
+		}
+		if info.ContractState == nil ||
+			info.ContractState.UpdateCycle != 13 ||
+			info.ContractState.EnergyFactor != 0 ||
+			info.ContractState.EnergyUsage != 0 {
+			t.Fatalf("missing state = %+v, want {UpdateCycle:13 EnergyFactor:0 EnergyUsage:0}", info.ContractState)
+		}
+		// Must not mutate persisted chain state.
+		sdb, err := backend.chain.openCurrentState()
+		if err != nil {
+			t.Fatalf("openCurrentState: %v", err)
+		}
+		if cs, ok, err := sdb.ReadContractStateStrict(addr); err != nil || ok || cs != nil {
+			t.Fatalf("GetContractInfo mutated missing state: cs=%+v ok=%v err=%v", cs, ok, err)
+		}
+	})
+
+	t.Run("SameCycleNoOp", func(t *testing.T) {
+		seed := &contractpb.ContractState{UpdateCycle: 13, EnergyUsage: 500_000, EnergyFactor: 4000}
+		backend, addr := seedBackend(t, 13, true, seed)
+		info, err := backend.GetContractInfo(addr)
+		if err != nil {
+			t.Fatalf("GetContractInfo: %v", err)
+		}
+		if info.ContractState == nil ||
+			info.ContractState.UpdateCycle != 13 ||
+			info.ContractState.EnergyUsage != 500_000 ||
+			info.ContractState.EnergyFactor != 4000 {
+			t.Fatalf("same-cycle state = %+v, want unchanged %+v", info.ContractState, seed)
+		}
+	})
+
+	t.Run("PriorCycleIncreaseAndMultiCycleDecayReadOnly", func(t *testing.T) {
+		for _, strictMath := range []bool{false, true} {
+			for _, tc := range []struct {
+				name         string
+				currentCycle int64
+				seed         *contractpb.ContractState
+			}{
+				{
+					name:         "single_cycle_increase",
+					currentCycle: 13,
+					seed:         &contractpb.ContractState{UpdateCycle: 12, EnergyUsage: 500_000, EnergyFactor: 4000},
+				},
+				{
+					name:         "increase_then_multi_cycle_decay",
+					currentCycle: 20,
+					seed:         &contractpb.ContractState{UpdateCycle: 12, EnergyUsage: 500_000, EnergyFactor: 8000},
+				},
+				{
+					name:         "pure_multi_cycle_decay",
+					currentCycle: 18,
+					seed:         &contractpb.ContractState{UpdateCycle: 12, EnergyUsage: 100_000, EnergyFactor: 8000},
+				},
+			} {
+				backend, addr := seedBackend(t, tc.currentCycle, strictMath, &contractpb.ContractState{
+					UpdateCycle:  tc.seed.UpdateCycle,
+					EnergyUsage:  tc.seed.EnergyUsage,
+					EnergyFactor: tc.seed.EnergyFactor,
+				})
+				want := types.NewContractStateFromPB(&contractpb.ContractState{
+					UpdateCycle:  tc.seed.UpdateCycle,
+					EnergyUsage:  tc.seed.EnergyUsage,
+					EnergyFactor: tc.seed.EnergyFactor,
+				})
+				want.CatchUpToCycle(tc.currentCycle, 250_000, 2000, 34_000, strictMath)
+
+				info, err := backend.GetContractInfo(addr)
+				if err != nil {
+					t.Fatalf("%s strict=%v GetContractInfo: %v", tc.name, strictMath, err)
+				}
+				if info.ContractState == nil ||
+					info.ContractState.UpdateCycle != want.UpdateCycle() ||
+					info.ContractState.EnergyFactor != want.EnergyFactor() ||
+					info.ContractState.EnergyUsage != want.EnergyUsage() {
+					t.Fatalf("%s strict=%v got=%+v want=%+v", tc.name, strictMath, info.ContractState, want.Proto())
+				}
+
+				// Persisted ContractState must remain untouched (read-only catch-up).
+				sdb, err := backend.chain.openCurrentState()
+				if err != nil {
+					t.Fatalf("openCurrentState: %v", err)
+				}
+				stored, ok, err := sdb.ReadContractStateStrict(addr)
+				if err != nil || !ok || stored == nil {
+					t.Fatalf("ReadContractStateStrict: stored=%v ok=%v err=%v", stored, ok, err)
+				}
+				if stored.UpdateCycle() != tc.seed.UpdateCycle ||
+					stored.EnergyUsage() != tc.seed.EnergyUsage ||
+					stored.EnergyFactor() != tc.seed.EnergyFactor {
+					t.Fatalf("%s strict=%v GetContractInfo mutated stored state: got=%+v want=%+v", tc.name, strictMath, stored.Proto(), tc.seed)
+				}
+			}
+		}
+	})
 }
 
 func TestTronBackend_BuildContractTransactionNilHeadAndCurrentBlockHash(t *testing.T) {

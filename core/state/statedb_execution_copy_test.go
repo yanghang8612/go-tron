@@ -124,6 +124,7 @@ func TestStateDBCopyTopLevelFieldPolicy(t *testing.T) {
 		"assetBandwidthCache":            "reset-cache",
 		"blackholeAddr":                  "reset-cache",
 		"blackholeAddrCached":            "reset-cache",
+		"shortLivedReadView":             "copy",
 		"genesisWitnessDB":               "reset-cache",
 		"genesisWitnesses":               "reset-cache",
 		"storageReadObserverActive":      "reset-execution-observer",

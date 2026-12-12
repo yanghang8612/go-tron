@@ -625,6 +625,83 @@ func (m *Manager) IterateStateTxRangesByBlockRangeContext(ctx context.Context, f
 	return ctx.Err()
 }
 
+// IterateStateTxRangesByBlockAndTxRangeContext streams visible cold StateTxRange
+// rows for blocks in [fromBlock, toBlock] whose transaction bounds can fall
+// within [fromTxNum, toTxNum]. Narrowing candidate segments by manifest
+// [FromTxNum, ToTxNum] avoids probing unrelated segments on disk.
+func (m *Manager) IterateStateTxRangesByBlockAndTxRangeContext(ctx context.Context, fromBlock, toBlock, fromTxNum, toTxNum uint64, fn func(*rawdb.StateTxRange) (bool, error)) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if toBlock < fromBlock {
+		return fmt.Errorf("snapshots: inverted state tx block range [%d,%d]", fromBlock, toBlock)
+	}
+	if toTxNum < fromTxNum {
+		return fmt.Errorf("snapshots: inverted state tx range [%d,%d]", fromTxNum, toTxNum)
+	}
+	if fn == nil {
+		return nil
+	}
+	manifest, err := m.currentManifest()
+	if err != nil || manifest == nil {
+		return err
+	}
+	rows, disjoint := visibleTxRangeHistoryRows(manifest)
+	if len(rows) == 0 {
+		return nil
+	}
+	registry := DefaultDomainRegistry()
+	boundsCache := m.getTxRangeBoundsCache()
+
+	startIdx := 0
+	if disjoint {
+		startIdx = sort.Search(len(rows), func(i int) bool {
+			return manifest.Segments[rows[i]].ToTxNum >= fromTxNum
+		})
+	}
+
+	for i := startIdx; i < len(rows); i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ref := manifest.Segments[rows[i]]
+		if ref.ToTxNum < fromTxNum {
+			continue
+		}
+		if ref.FromTxNum > toTxNum {
+			break
+		}
+		key := stateTxRangeBoundsKeyFor(ref)
+		if cached, ok := boundsCache.get(key); ok {
+			if !cached.hasBlocks || cached.lastBlock < fromBlock {
+				continue
+			}
+			if cached.firstBlock > toBlock {
+				if disjoint {
+					break
+				}
+				continue
+			}
+		}
+		m.notifyTxRangeSegmentProbe(ref)
+		bounds, cont, err := iterateStateTxRangesInSegmentByBlockRangeContext(ctx, m.dir, manifest, registry, ref, fromBlock, toBlock, fn)
+		if err != nil {
+			return err
+		}
+		boundsCache.put(key, bounds)
+		if !cont {
+			return nil
+		}
+		if disjoint && bounds.hasBlocks && bounds.lastBlock >= toBlock {
+			break
+		}
+	}
+	return ctx.Err()
+}
+
 func (m *Manager) segmentTxRangeBoundsContext(ctx context.Context, manifest *Manifest, registry DomainRegistry, boundsCache *stateTxRangeBoundsCache, ref SegmentRef) (stateTxRangeSegmentBounds, error) {
 	key := stateTxRangeBoundsKeyFor(ref)
 	if bounds, ok := boundsCache.get(key); ok {

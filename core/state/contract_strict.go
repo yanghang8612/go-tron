@@ -194,12 +194,37 @@ func (s *StateDB) GetCodeReadOnlyStrict(addr tcommon.Address) ([]byte, tcommon.H
 
 func (s *StateDB) ReadContractStateStrict(addr tcommon.Address) (*types.ContractState, bool, error) {
 	obj := s.getStateObject(addr)
-	if obj == nil || obj.deleted {
+	if obj == nil {
+		if err := s.Error(); err != nil {
+			return nil, false, err
+		}
+		return nil, false, nil
+	}
+	if obj.deleted {
 		return nil, false, nil
 	}
 	data, ok, err := s.GetAccountKV(addr, kvdomains.ContractRuntimeState, contractStateKVKey)
-	if err != nil || !ok {
-		return nil, ok, err
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok && obj.accountKVGeneration > 0 {
+		for gen := obj.accountKVGeneration; gen > 0; gen-- {
+			prevData, prevOK, prevErr := s.readAccountKVLatest(addr, gen-1, kvdomains.ContractRuntimeState, contractStateKVKey)
+			if prevErr != nil {
+				return nil, false, prevErr
+			}
+			if prevOK {
+				data = prevData
+				ok = true
+				break
+			}
+		}
+	}
+	if !ok {
+		return nil, false, nil
+	}
+	if len(data) == 0 {
+		return nil, true, fmt.Errorf("decode contract state %s: empty value", addr.Hex())
 	}
 	pb, err := statecodec.UnmarshalContractState(data)
 	if err != nil {

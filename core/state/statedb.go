@@ -372,6 +372,7 @@ type StateDB struct {
 	assetBandwidthCache map[string]cachedAssetBandwidth
 	blackholeAddr       tcommon.Address
 	blackholeAddrCached bool
+	shortLivedReadView  bool
 	// Execution-confined cache for the immutable genesis witness set keyed by
 	// db identity once a non-empty genesis witness list is observed.
 	genesisWitnessDB ethdb.KeyValueReader
@@ -380,7 +381,7 @@ type StateDB struct {
 	// Execution-confined single-transaction slot observer for StateReadAhead slot learning.
 	storageReadObserverActive   bool
 	storageReadObserverContract tcommon.Address
-	storageReadObserverSlots    [32]tcommon.Hash
+	storageReadObserverSlots    *[32]tcommon.Hash
 	storageReadObserverCount    int
 }
 
@@ -456,6 +457,9 @@ func (s *StateDB) BeginStorageReadObservation(contract tcommon.Address) {
 	if s == nil {
 		return
 	}
+	if s.storageReadObserverSlots == nil {
+		s.storageReadObserverSlots = new([32]tcommon.Hash)
+	}
 	s.storageReadObserverContract = contract
 	s.storageReadObserverCount = 0
 	s.storageReadObserverActive = true
@@ -470,11 +474,14 @@ func (s *StateDB) FinishStorageReadObservation() []tcommon.Hash {
 	s.storageReadObserverActive = false
 	count := s.storageReadObserverCount
 	s.storageReadObserverCount = 0
+	if s.storageReadObserverSlots == nil || count == 0 {
+		return nil
+	}
 	return s.storageReadObserverSlots[:count]
 }
 
 func (s *StateDB) recordObservedStorageSlot(addr tcommon.Address, slot tcommon.Hash) {
-	if s.storageReadObserverActive && addr == s.storageReadObserverContract && s.storageReadObserverCount < len(s.storageReadObserverSlots) {
+	if s.storageReadObserverActive && addr == s.storageReadObserverContract && s.storageReadObserverSlots != nil && s.storageReadObserverCount < len(s.storageReadObserverSlots) {
 		s.storageReadObserverSlots[s.storageReadObserverCount] = slot
 		s.storageReadObserverCount++
 	}
@@ -1375,12 +1382,24 @@ func (s *StateDB) promoteCleanAccount(addr tcommon.Address) *stateObject {
 	return nil
 }
 
+// SetShortLivedReadView disables cross-object execution read caches on this
+// StateDB (such as defaultPermissionMissCache, contractRuntimeCache,
+// cleanAccountCache, and asset read caches). Single-transaction and RPC views
+// still cache repeated lookups on the same account via per-object fields (such
+// as obj.accountPermissionPoint) without allocating cross-block cache maps.
+func (s *StateDB) SetShortLivedReadView() {
+	if s == nil {
+		return
+	}
+	s.shortLivedReadView = true
+}
+
 // supportsExecutionReadCaches reports whether this StateDB is reading live
-// canonical/head state (rather than a historical or custom archive LatestReader
-// view), permitting execution-confined derived caches such as BlackholeAddress,
-// contractRuntimeCache, and defaultPermissionMissCache.
+// canonical/head state (rather than a historical, short-lived, or custom
+// archive LatestReader view), permitting execution-confined derived caches such
+// as BlackholeAddress, contractRuntimeCache, and defaultPermissionMissCache.
 func (s *StateDB) supportsExecutionReadCaches() bool {
-	if s == nil || s.transactionVersionedReader != nil {
+	if s == nil || s.shortLivedReadView || s.transactionVersionedReader != nil {
 		return false
 	}
 	if s.accountKVLatestReader == nil {
@@ -3922,7 +3941,10 @@ func (s *StateDB) GetStateWithExist(addr tcommon.Address, key tcommon.Hash) (tco
 	// The legacy TVM publishes physical rows at transaction boundaries.
 	// Consult its current overlay before using a clean logical-slot cache.
 	if len(obj.kvDirty) > 0 {
-		row := s.storageRowKeyForObject(obj, key)
+		row, okKey := s.resolveStorageRowKeyForObject(obj, key)
+		if !okKey {
+			return tcommon.Hash{}, false
+		}
 		if entry, ok := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, row[:]); ok {
 			value := tcommon.BytesToHash(entry.val)
 			return value, !entry.deleted && value != (tcommon.Hash{})
@@ -3972,8 +3994,13 @@ func (s *StateDB) GetStateWithExist(addr tcommon.Address, key tcommon.Hash) (tco
 	}
 	// Load from persistent storage on cache miss.
 	s.storageObservability.coldReads++
+	resolvedKey, okKey := s.resolveStorageRowKeyForObject(obj, key)
+	if !okKey {
+		s.storageObservability.coldErrors++
+		return tcommon.Hash{}, false
+	}
 	rowKey := storageReadKeyPool.Get().(*tcommon.Hash)
-	*rowKey = s.storageRowKeyForObject(obj, key)
+	*rowKey = resolvedKey
 	raw, ok, err := s.getAccountKVForDecodingFromObject(obj, addr, kvdomains.ContractStorage, rowKey[:])
 	storageReadKeyPool.Put(rowKey)
 	if err != nil {
@@ -4086,7 +4113,10 @@ func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
 					origin.physical = &storagePhysicalBefore{value: make([]byte, int(cached.physicalZero-2)), exists: true}
 				}
 			} else {
-				row := s.storageRowKeyForObject(obj, key)
+				row, okKey := s.resolveStorageRowKeyForObject(obj, key)
+				if !okKey {
+					return
+				}
 				raw, exists, err := s.readAccountKVLatest(addr, obj.accountKVGeneration, kvdomains.ContractStorage, row[:])
 				if err != nil {
 					s.recordStateError("capture physical zero storage before-image", err)
@@ -4100,8 +4130,9 @@ func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
 	s.journal.append(s.journal.allocStorageChange(addr, key, prev, prevExists, prevDirty))
 	obj.setStorageValue(key, value, true)
 	if s.shouldCaptureStoragePreimages() {
-		rowKey := s.storageRowKeyForObject(obj, key)
-		s.recordStoragePreimage(addr, obj.accountKVGeneration, rowKey[:], key)
+		if rowKey, okKey := s.resolveStorageRowKeyForObject(obj, key); okKey {
+			s.recordStoragePreimage(addr, obj.accountKVGeneration, rowKey[:], key)
+		}
 	}
 	// A write to zero leaves a present-zero row that FinalizeTransaction must
 	// flip to non-existent; record the address so the boundary scan can skip
@@ -4121,35 +4152,55 @@ func (s *StateDB) storageRowKey(addr tcommon.Address, key tcommon.Hash) tcommon.
 // storageRowKeyForObject is the SLOAD path after account existence and contract
 // metadata dependencies have already been recorded by the caller.
 func (s *StateDB) storageRowKeyForObject(obj *stateObject, key tcommon.Hash) tcommon.Hash {
+	if rowKey, ok := s.resolveStorageRowKeyForObject(obj, key); ok {
+		return rowKey
+	}
+	return javaStorageRowKey(obj.address, key, nil)
+}
+
+func (s *StateDB) resolveStorageRowKeyForObject(obj *stateObject, key tcommon.Hash) (tcommon.Hash, bool) {
 	if obj.deleted {
-		return javaStorageRowKey(obj.address, key, nil)
+		return javaStorageRowKey(obj.address, key, nil), true
 	}
 	if !obj.storageKeyLayoutCached {
 		resolved := false
+		var (
+			prefix   [storageKeyPrefixBytes]byte
+			hashSlot bool
+		)
 		if obj.contractMeta == nil && !obj.contractMetaDirty && !obj.contractRuntimeLoaded {
 			if view, isHist := s.accountKVLatestReader.(historicalLatestView); isHist && view.reader != nil {
-				if info, exists, handled := s.contractStorageLayoutHistorical(obj, view); handled {
+				if info, exists, handled, err := s.contractStorageLayoutHistorical(obj, view); handled {
+					if err != nil {
+						return tcommon.Hash{}, false
+					}
 					if exists {
-						obj.storageKeyPrefix = info.prefix
-						obj.storageKeyHashSlot = info.hashSlot
+						prefix = info.prefix
+						hashSlot = info.hashSlot
 					} else {
-						obj.storageKeyPrefix, obj.storageKeyHashSlot = javaStorageKeyLayoutFields(obj.address, nil, 0)
+						prefix, hashSlot = javaStorageKeyLayoutFields(obj.address, nil, 0)
 					}
 					resolved = true
 				}
 			}
 		}
 		if !resolved {
-			if meta, ok := s.contractRuntime(obj); ok {
-				obj.storageKeyPrefix = meta.storageKeyPrefix
-				obj.storageKeyHashSlot = meta.storageKeyHashSlot
+			meta, ok, err := s.contractRuntimeWithErr(obj)
+			if err != nil {
+				return tcommon.Hash{}, false
+			}
+			if ok {
+				prefix = meta.storageKeyPrefix
+				hashSlot = meta.storageKeyHashSlot
 			} else {
-				obj.storageKeyPrefix, obj.storageKeyHashSlot = javaStorageKeyLayoutFields(obj.address, nil, 0)
+				prefix, hashSlot = javaStorageKeyLayoutFields(obj.address, nil, 0)
 			}
 		}
+		obj.storageKeyPrefix = prefix
+		obj.storageKeyHashSlot = hashSlot
 		obj.storageKeyLayoutCached = true
 	}
-	return storageRowKeyWithLayout(key, obj.storageKeyPrefix, obj.storageKeyHashSlot)
+	return storageRowKeyWithLayout(key, obj.storageKeyPrefix, obj.storageKeyHashSlot), true
 }
 
 func (s *StateDB) storageAddressHash(addr tcommon.Address) tcommon.Hash {
@@ -4664,6 +4715,7 @@ func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 		codeStore:                  s.codeStore,
 		codeColdHistory:            s.codeColdHistory,
 		codeColdTxNum:              s.codeColdTxNum,
+		shortLivedReadView:         s.shortLivedReadView,
 	}
 	// Clone commitScopeLatestReader per copy so concurrent shadow/speculative
 	// workers never race on the parent StateDB's stateObjects map (via r.state

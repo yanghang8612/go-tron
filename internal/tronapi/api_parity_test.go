@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -23,6 +24,7 @@ import (
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 type parityHTTPBackend struct {
@@ -344,12 +346,12 @@ func (e prunedHistoryErr) PrunedHistory() bool { return true }
 
 type auditHardeningBackend struct {
 	parityHTTPBackend
-	contractInfo       map[common.Address]*contractpb.SmartContractDataWrapper
-	contractInfoErr    error
-	accountErr         error
-	validateErr        error
-	canDelegateErr     error
-	marketOrdersAtErr  error
+	contractInfo      map[common.Address]*contractpb.SmartContractDataWrapper
+	contractInfoErr   error
+	accountErr        error
+	validateErr       error
+	canDelegateErr    error
+	marketOrdersAtErr error
 }
 
 func (a *auditHardeningBackend) GetAccount(addr common.Address) (*types.Account, error) {
@@ -468,7 +470,7 @@ func TestHTTPParityAuditHardening(t *testing.T) {
 	//    nested txID/raw_data_hex, and structured raw_data without raw_data_hex (API-H1, API-M2).
 	signedTx := makeSignedTransferTx(t, key, toAddr, 1000)
 	sigV27 := append([]byte(nil), signedTx.Signature[0]...)
-	sigV27[64] += 27         // standard TRON v = 27/28
+	sigV27[64] += 27              // standard TRON v = 27/28
 	sigV27 = append(sigV27, 0x00) // 66-byte signature accepted by java-tron
 	rawDataBytes, _ := proto.Marshal(signedTx.RawData)
 	bodyV27, _ := json.Marshal(map[string]any{
@@ -730,6 +732,145 @@ func TestHTTPPQAuthSig_SignWeightApprovedListAndBroadcast(t *testing.T) {
 		handler.ServeHTTP(recBad, httptest.NewRequest(http.MethodPost, "/wallet/getsignweight", strings.NewReader(bad)))
 		if recBad.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 for malformed pq_auth_sig %s, got %d (%s)", bad, recBad.Code, recBad.Body.String())
+		}
+	}
+}
+
+func TestBlockListHTTPMatchesSingleBlockAcrossAnyBudget(t *testing.T) {
+	owner := common.Address{0x41, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20}
+	to := common.Address{0x41, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1}
+
+	be := &parityHTTPBackend{
+		stubBackend: stubBackend{blocks: make(map[uint64]*types.Block)},
+	}
+	// 21 blocks x 200 txs = 4,200 txs total, crossing 4095, 4096, and 4097 inside block 21.
+	const numBlocks = 21
+	const txsPerBlock = 200
+	for i := 0; i < numBlocks; i++ {
+		txs := make([]*corepb.Transaction, txsPerBlock)
+		for j := 0; j < txsPerBlock; j++ {
+			tc, err := anypb.New(&contractpb.TransferContract{
+				OwnerAddress: owner.Bytes(),
+				ToAddress:    to.Bytes(),
+				Amount:       int64(1 + i*txsPerBlock + j),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			txs[j] = &corepb.Transaction{
+				RawData: &corepb.TransactionRaw{
+					Contract: []*corepb.Transaction_Contract{{
+						Type:      corepb.Transaction_Contract_TransferContract,
+						Parameter: tc,
+					}},
+				},
+			}
+		}
+		num := uint64(i + 1)
+		be.blocks[num] = types.NewBlockFromPB(&corepb.Block{
+			BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: int64(num)}},
+			Transactions: txs,
+		})
+	}
+
+	srv := tronapi.NewServer(be, 0)
+	handler := srv.Handler()
+
+	type parsedBlock struct {
+		Transactions []struct {
+			RawData struct {
+				Contract []struct {
+					Parameter struct {
+						Value any `json:"value"`
+					} `json:"parameter"`
+				} `json:"contract"`
+			} `json:"raw_data"`
+		} `json:"transactions"`
+	}
+	extractValues := func(t *testing.T, raw []byte) []any {
+		t.Helper()
+		var pb parsedBlock
+		if err := json.Unmarshal(raw, &pb); err != nil {
+			t.Fatalf("unmarshal block: %v", err)
+		}
+		out := make([]any, len(pb.Transactions))
+		for i, tx := range pb.Transactions {
+			out[i] = tx.RawData.Contract[0].Parameter.Value
+		}
+		return out
+	}
+
+	// Single-block baseline via /wallet/getblockbynum (visible=false).
+	recSingle := httptest.NewRecorder()
+	handler.ServeHTTP(recSingle, httptest.NewRequest(http.MethodPost, "/wallet/getblockbynum", strings.NewReader(`{"num":21}`)))
+	if recSingle.Code != http.StatusOK {
+		t.Fatalf("getblockbynum status=%d", recSingle.Code)
+	}
+	wantHex := extractValues(t, recSingle.Body.Bytes())
+
+	// Single-block baseline via /wallet/getblock (visible=true, detail=true).
+	recSingleVis := httptest.NewRecorder()
+	handler.ServeHTTP(recSingleVis, httptest.NewRequest(http.MethodPost, "/wallet/getblock", strings.NewReader(`{"id_or_num":"21","detail":true,"visible":true}`)))
+	if recSingleVis.Code != http.StatusOK {
+		t.Fatalf("getblock visible status=%d", recSingleVis.Code)
+	}
+	wantVis := extractValues(t, recSingleVis.Body.Bytes())
+
+	// 1. /wallet/getblockbylimitnext across all 21 blocks (4,200 txs).
+	recLimit := httptest.NewRecorder()
+	handler.ServeHTTP(recLimit, httptest.NewRequest(http.MethodPost, "/wallet/getblockbylimitnext", strings.NewReader(`{"startNum":1,"endNum":22}`)))
+	if recLimit.Code != http.StatusOK {
+		t.Fatalf("getblockbylimitnext status=%d", recLimit.Code)
+	}
+	var limitList struct {
+		Block []json.RawMessage `json:"block"`
+	}
+	if err := json.Unmarshal(recLimit.Body.Bytes(), &limitList); err != nil {
+		t.Fatalf("unmarshal getblockbylimitnext: %v", err)
+	}
+	if len(limitList.Block) != numBlocks {
+		t.Fatalf("getblockbylimitnext len=%d, want %d", len(limitList.Block), numBlocks)
+	}
+	gotLimit := extractValues(t, limitList.Block[numBlocks-1])
+	for i := range wantHex {
+		if _, ok := gotLimit[i].(map[string]any); !ok {
+			t.Fatalf("getblockbylimitnext block 21 tx[%d]: got %T, want map[string]any", i, gotLimit[i])
+		}
+		if !reflect.DeepEqual(gotLimit[i], wantHex[i]) {
+			t.Fatalf("getblockbylimitnext block 21 tx[%d]: got %#v, want %#v", i, gotLimit[i], wantHex[i])
+		}
+	}
+
+	// 2. /wallet/getblockbylatestnum for both visible=false and visible=true.
+	for _, visible := range []bool{false, true} {
+		body := `{"num":21,"visible":false}`
+		want := wantHex
+		if visible {
+			body = `{"num":21,"visible":true}`
+			want = wantVis
+		}
+		recLatest := httptest.NewRecorder()
+		handler.ServeHTTP(recLatest, httptest.NewRequest(http.MethodPost, "/wallet/getblockbylatestnum", strings.NewReader(body)))
+		if recLatest.Code != http.StatusOK {
+			t.Fatalf("getblockbylatestnum (visible=%v) status=%d", visible, recLatest.Code)
+		}
+		var latestList struct {
+			Block []json.RawMessage `json:"block"`
+		}
+		if err := json.Unmarshal(recLatest.Body.Bytes(), &latestList); err != nil {
+			t.Fatalf("unmarshal getblockbylatestnum (visible=%v): %v", visible, err)
+		}
+		if len(latestList.Block) != numBlocks {
+			t.Fatalf("getblockbylatestnum (visible=%v) len=%d, want %d", visible, len(latestList.Block), numBlocks)
+		}
+		got := extractValues(t, latestList.Block[numBlocks-1])
+		for i := range want {
+			if _, ok := got[i].(map[string]any); !ok {
+				t.Fatalf("getblockbylatestnum (visible=%v) block 21 tx[%d]: got %T, want map[string]any", visible, i, got[i])
+			}
+			if !reflect.DeepEqual(got[i], want[i]) {
+				t.Fatalf("getblockbylatestnum (visible=%v) block 21 tx[%d]: got %#v, want %#v", visible, i, got[i], want[i])
+			}
 		}
 	}
 }

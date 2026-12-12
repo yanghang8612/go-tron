@@ -2,7 +2,12 @@ package rpc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -153,5 +158,306 @@ func TestServerBatchParallelResponseSizeLimit(t *testing.T) {
 		if !ok || re.ErrorCode() != errcodeResponseTooLarge {
 			t.Fatalf("batch elem %d error = %v, want code %d", i, batch[i].Error, errcodeResponseTooLarge)
 		}
+	}
+}
+
+type windowThrottleService struct {
+	invoked     atomic.Int32
+	slow0Done   chan struct{}
+	item1Done   chan struct{}
+	item1Once   sync.Once
+	payloadSize int
+}
+
+func (s *windowThrottleService) Read(ctx context.Context, i int) (string, error) {
+	s.invoked.Add(1)
+	if i == 0 {
+		select {
+		case <-s.slow0Done:
+		case <-time.After(80 * time.Millisecond):
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	} else if i == 1 {
+		s.item1Once.Do(func() { close(s.item1Done) })
+	}
+	return strings.Repeat("a", s.payloadSize), nil
+}
+
+func TestServerBatchParallelSlidingWindowAndSerialParity(t *testing.T) {
+	run := func(workers int) (invoked int32, rateCalls int32, results []string, codes []int) {
+		svc := &windowThrottleService{
+			slow0Done:   make(chan struct{}),
+			item1Done:   make(chan struct{}),
+			payloadSize: 80, // 82 JSON bytes per item
+		}
+		srv := NewServer()
+		defer srv.Stop()
+		if err := srv.RegisterName("win", svc); err != nil {
+			t.Fatal(err)
+		}
+		srv.SetBatchLimits(100, 100)
+		srv.SetBatchConcurrency(workers, func(string) bool { return true })
+		var rlCount atomic.Int32
+		srv.SetBatchItemRateLimiter(func(ctx context.Context) error {
+			rlCount.Add(1)
+			return nil
+		})
+
+		client := DialInProc(srv)
+		defer client.Close()
+
+		batch := make([]BatchElem, 20)
+		out := make([]string, 20)
+		for i := range batch {
+			batch[i] = BatchElem{Method: "win_read", Args: []any{i}, Result: &out[i]}
+		}
+		if err := client.BatchCall(batch); err != nil {
+			t.Fatalf("workers=%d BatchCall: %v", workers, err)
+		}
+		codes = make([]int, len(batch))
+		for i, elem := range batch {
+			if elem.Error != nil {
+				re, ok := elem.Error.(Error)
+				if !ok {
+					t.Fatalf("workers=%d elem %d non-RPC error: %v", workers, i, elem.Error)
+				}
+				codes[i] = re.ErrorCode()
+			}
+		}
+		return svc.invoked.Load(), rlCount.Load(), out, codes
+	}
+
+	serialInvoked, serialRL, serialRes, serialCodes := run(1)
+	parInvoked, parRL, parRes, parCodes := run(2)
+
+	if serialInvoked != 2 {
+		t.Fatalf("serial invoked = %d, want 2", serialInvoked)
+	}
+	if parInvoked > 2 {
+		t.Fatalf("parallel (workers=2) invoked = %d, want <= 2 (sliding window must not drain trailing calls while item 0 is slow)", parInvoked)
+	}
+	if parRL > 1 {
+		t.Fatalf("parallel (workers=2) rate limiter calls = %d, want <= 1 (serial=%d)", parRL, serialRL)
+	}
+	for i := range serialCodes {
+		if parCodes[i] != serialCodes[i] {
+			t.Fatalf("elem %d error code = %d, want serial parity %d", i, parCodes[i], serialCodes[i])
+		}
+		if parRes[i] != serialRes[i] {
+			t.Fatalf("elem %d result mismatch vs serial", i)
+		}
+	}
+}
+
+type earlyCutoffService struct {
+	invoked        atomic.Int32
+	item3Started   chan struct{}
+	item3Canceled  chan struct{}
+	item3StartOnce sync.Once
+	item3CancOnce  sync.Once
+}
+
+func (s *earlyCutoffService) Call(ctx context.Context, i int) (string, error) {
+	s.invoked.Add(1)
+	switch i {
+	case 0:
+		// Wait until item 3 is canceled by the early lower-bound cutoff triggered
+		// by items 1 and 2 completing, proving cancellation occurs BEFORE item 0 finishes.
+		select {
+		case <-s.item3Canceled:
+			return strings.Repeat("0", 10), nil // 12 JSON bytes
+		case <-time.After(2 * time.Second):
+			return "", errors.New("timed out waiting for early cutoff cancellation of item 3")
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	case 1, 2:
+		// Wait until item 3 has started so we specifically exercise canceling an in-flight item.
+		select {
+		case <-s.item3Started:
+		case <-time.After(2 * time.Second):
+			return "", errors.New("timed out waiting for item 3 to start")
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		return strings.Repeat("b", 60), nil // 62 JSON bytes; items 1+2 = 124 > 100
+	case 3:
+		s.item3StartOnce.Do(func() { close(s.item3Started) })
+		select {
+		case <-ctx.Done():
+			s.item3CancOnce.Do(func() { close(s.item3Canceled) })
+			return "", ctx.Err()
+		case <-time.After(2 * time.Second):
+			return strings.Repeat("d", 60), nil
+		}
+	default:
+		return strings.Repeat("z", 60), nil
+	}
+}
+
+func TestServerBatchParallelEarlyCutoffCancelsTrailingInFlightItems(t *testing.T) {
+	svc := &earlyCutoffService{
+		item3Started:  make(chan struct{}),
+		item3Canceled: make(chan struct{}),
+	}
+	srv := NewServer()
+	defer srv.Stop()
+	if err := srv.RegisterName("cut", svc); err != nil {
+		t.Fatal(err)
+	}
+	srv.SetBatchLimits(100, 100)
+	srv.SetBatchConcurrency(4, func(string) bool { return true })
+
+	client := DialInProc(srv)
+	defer client.Close()
+
+	batch := make([]BatchElem, 10)
+	out := make([]string, 10)
+	for i := range batch {
+		batch[i] = BatchElem{Method: "cut_call", Args: []any{i}, Result: &out[i]}
+	}
+	if err := client.BatchCall(batch); err != nil {
+		t.Fatalf("BatchCall: %v", err)
+	}
+	// Items 0 (12B), 1 (62B), 2 (62B) total 136B > 100B -> 0, 1, 2 succeed; 3..9 fail with response too large.
+	for i := range batch {
+		if i < 3 {
+			if batch[i].Error != nil {
+				t.Fatalf("elem %d unexpected error: %v", i, batch[i].Error)
+			}
+			continue
+		}
+		re, ok := batch[i].Error.(Error)
+		if !ok || re.ErrorCode() != errcodeResponseTooLarge {
+			t.Fatalf("elem %d error = %v, want code %d", i, batch[i].Error, errcodeResponseTooLarge)
+		}
+	}
+	if got := svc.invoked.Load(); got != 4 {
+		t.Fatalf("invoked = %d, want 4 (items 4..9 must never dispatch after early cutoff)", got)
+	}
+}
+
+type cancelParkedService struct {
+	item0Started chan struct{}
+	item0Once    sync.Once
+	trailingDone atomic.Int32
+	allFastDone  chan struct{}
+	fastDoneOnce sync.Once
+	invoked      atomic.Int32
+}
+
+func (s *cancelParkedService) Call(ctx context.Context, i int) (string, error) {
+	s.invoked.Add(1)
+	if i == 0 {
+		s.item0Once.Do(func() { close(s.item0Started) })
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	if s.trailingDone.Add(1) == 3 {
+		s.fastDoneOnce.Do(func() { close(s.allFastDone) })
+	}
+	return "ok", nil
+}
+
+func TestServerBatchParallelContextCancelWakesParkedWorkers(t *testing.T) {
+	svc := &cancelParkedService{
+		item0Started: make(chan struct{}),
+		allFastDone:  make(chan struct{}),
+	}
+	srv := NewServer()
+	defer srv.Stop()
+	if err := srv.RegisterName("park", svc); err != nil {
+		t.Fatal(err)
+	}
+	srv.SetBatchLimits(100, 1024)
+	srv.SetBatchConcurrency(4, func(string) bool { return true })
+
+	// Build a 20-item JSON-RPC batch request. With workers=4 and batchResponseMaxSize>0,
+	// window=4: worker 0 blocks on item 0, workers 1..3 finish items 1..3 quickly and park
+	// on cond.Wait(). Canceling the request context must wake all parked workers cleanly.
+	type rpcReq struct {
+		JSONRPC string `json:"jsonrpc"`
+		ID      int    `json:"id"`
+		Method  string `json:"method"`
+		Params  []int  `json:"params"`
+	}
+	reqs := make([]rpcReq, 20)
+	for i := range reqs {
+		reqs[i] = rpcReq{JSONRPC: "2.0", ID: i + 1, Method: "park_call", Params: []int{i}}
+	}
+	payload, err := json.Marshal(reqs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(string(payload))).WithContext(reqCtx)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.ServeHTTP(rec, req)
+	}()
+
+	select {
+	case <-svc.item0Started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for item 0 to start")
+	}
+	select {
+	case <-svc.allFastDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for items 1..3 to finish and park")
+	}
+	// Brief yield so workers 1..3 enter cond.Wait() before cancel.
+	time.Sleep(15 * time.Millisecond)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeHTTP did not exit promptly after context cancellation (possible parked worker deadlock)")
+	}
+	if got := svc.invoked.Load(); got != 4 {
+		t.Fatalf("invoked = %d, want 4 (window bound must prevent dispatching items 4..19)", got)
+	}
+}
+
+func TestServerBatchParallelFastBatchStaysConcurrentWithSizeLimit(t *testing.T) {
+	svc := &parallelBatchTestService{}
+	srv := NewServer()
+	defer srv.Stop()
+	if err := srv.RegisterName("par", svc); err != nil {
+		t.Fatal(err)
+	}
+	srv.SetBatchLimits(100, 1024*1024)
+	srv.SetBatchConcurrency(4, func(method string) bool { return method == "par_slowRead" })
+
+	client := DialInProc(srv)
+	defer client.Close()
+
+	batch := make([]BatchElem, 12)
+	out := make([]int, 12)
+	for i := range batch {
+		batch[i] = BatchElem{Method: "par_slowRead", Args: []any{i + 1}, Result: &out[i]}
+	}
+	if err := client.BatchCall(batch); err != nil {
+		t.Fatalf("BatchCall: %v", err)
+	}
+	for i, elem := range batch {
+		if elem.Error != nil {
+			t.Fatalf("elem %d error: %v", i, elem.Error)
+		}
+		if out[i] != (i+1)*10 {
+			t.Fatalf("elem %d result = %d, want %d", i, out[i], (i+1)*10)
+		}
+	}
+	if got := svc.maxActive.Load(); got < 3 {
+		t.Fatalf("expected concurrent worker saturation (maxActive >= 3), got %d", got)
 	}
 }

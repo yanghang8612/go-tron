@@ -10,6 +10,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/core/pointread"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
@@ -19,7 +20,10 @@ import (
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
 
-var ErrStateDomainHistoryUnavailable = errors.New("flat state domain history unavailable")
+var (
+	ErrStateDomainHistoryUnavailable = errors.New("flat state domain history unavailable")
+	stateHistoryLog                  = gtronlog.NewModule("state/history")
+)
 
 func stateDomainHistoryConfig() (snapshots.DomainCfg, error) {
 	cfg, ok := snapshots.DefaultDomainRegistry().Dataset(snapshots.SegmentDatasetStateDomainChange)
@@ -985,11 +989,20 @@ func (r *PersistentHistoryReader) storageLayoutInfoAt(addr tcommon.Address, gene
 			}
 			if headMetaOK && len(headMetaBytes) > 0 {
 				info, err := decodeContractStorageLayoutInfo(addr, headMetaBytes)
-				if err != nil {
+				if err == nil {
+					r.cache[cacheKey] = contractLayoutCacheEntry{generation: generation, info: info, exists: true}
+					return info, true, nil
+				}
+				if blockNum >= r.headNum {
 					return contractStorageLayoutInfo{}, false, fmt.Errorf("decode contract metadata for storage key %s (%s): %w", addr.Hex(), ctxDesc, err)
 				}
-				r.cache[cacheKey] = contractLayoutCacheEntry{generation: generation, info: info, exists: true}
-				return info, true, nil
+				stateHistoryLog.Warn("Head contract metadata decode failed; falling back to historical metadata",
+					"contract", addr.Hex(),
+					"generation", generation,
+					"block", blockNum,
+					"head", r.headNum,
+					"err", err,
+				)
 			}
 		}
 	}

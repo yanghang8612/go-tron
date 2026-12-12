@@ -20,28 +20,118 @@ var gzipWriterPool = sync.Pool{
 	},
 }
 
-// acceptsGzip checks whether the HTTP request advertises gzip support in
-// Accept-Encoding without an explicit q=0 rejection.
-func acceptsGzip(r *http.Request) bool {
-	ae := r.Header.Get("Accept-Encoding")
-	if ae == "" {
-		return false
+func trimOWS(s string) string {
+	return strings.Trim(s, " \t")
+}
+
+// parseQValue parses an RFC 9110 §12.4.2 quality value:
+//
+//	qvalue = ( "0" [ "." 0*3DIGIT ] )
+//	       / ( "1" [ "." 0*3("0") ] )
+//
+// It returns the parsed weight scaled to [0, 1000] and whether s is valid.
+func parseQValue(s string) (int, bool) {
+	if len(s) == 0 || len(s) > 5 {
+		return 0, false
 	}
-	for _, part := range strings.Split(ae, ",") {
-		part = strings.TrimSpace(part)
-		name, params, hasParams := strings.Cut(part, ";")
-		if !strings.EqualFold(strings.TrimSpace(name), "gzip") {
-			continue
+	switch s[0] {
+	case '0':
+		if len(s) == 1 {
+			return 0, true
 		}
-		if hasParams {
-			p := strings.ReplaceAll(strings.ToLower(params), " ", "")
-			if strings.Contains(p, "q=0") && !strings.Contains(p, "q=0.") || strings.Contains(p, "q=0.000") || strings.HasSuffix(p, "q=0.0") {
-				return false
+		if s[1] != '.' {
+			return 0, false
+		}
+		frac := s[2:]
+		if len(frac) > 3 {
+			return 0, false
+		}
+		val := 0
+		mult := 100
+		for i := 0; i < len(frac); i++ {
+			c := frac[i]
+			if c < '0' || c > '9' {
+				return 0, false
+			}
+			val += int(c-'0') * mult
+			mult /= 10
+		}
+		return val, true
+	case '1':
+		if len(s) == 1 {
+			return 1000, true
+		}
+		if s[1] != '.' {
+			return 0, false
+		}
+		frac := s[2:]
+		if len(frac) > 3 {
+			return 0, false
+		}
+		for i := 0; i < len(frac); i++ {
+			if frac[i] != '0' {
+				return 0, false
 			}
 		}
-		return true
+		return 1000, true
+	default:
+		return 0, false
 	}
-	return false
+}
+
+// acceptsGzip checks whether the HTTP request advertises gzip support in
+// Accept-Encoding per RFC 9110 §12.4.2 / §12.5.3 with a positive q-value and
+// without an explicit q=0 rejection.
+func acceptsGzip(r *http.Request) bool {
+	accepted := false
+	for _, hdr := range r.Header.Values("Accept-Encoding") {
+		for _, part := range strings.Split(hdr, ",") {
+			part = trimOWS(part)
+			if part == "" {
+				continue
+			}
+			name, params, hasParams := strings.Cut(part, ";")
+			if !strings.EqualFold(trimOWS(name), "gzip") {
+				continue
+			}
+			weight := 1000
+			valid := true
+			if hasParams {
+				sawQ := false
+				for _, rawParam := range strings.Split(params, ";") {
+					param := trimOWS(rawParam)
+					if param == "" {
+						continue
+					}
+					k, v, hasEq := strings.Cut(param, "=")
+					if !hasEq {
+						continue
+					}
+					if strings.EqualFold(trimOWS(k), "q") {
+						if sawQ || k != trimOWS(k) {
+							valid = false
+							break
+						}
+						q, ok := parseQValue(v)
+						if !ok {
+							valid = false
+							break
+						}
+						sawQ = true
+						weight = q
+					}
+				}
+			}
+			if !valid {
+				continue
+			}
+			if weight == 0 {
+				return false
+			}
+			accepted = true
+		}
+	}
+	return accepted
 }
 
 type gzipResponseWriter struct {

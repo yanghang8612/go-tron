@@ -138,6 +138,20 @@ func (idx *pendingTxIndex) HasAtOrBefore(txHash tcommon.Hash, blockNum uint64) b
 	return ok && prev <= blockNum
 }
 
+// Lookup returns the block number recorded for txHash while its durable
+// tx-lookup row is still in flight or deferred. Callers serving RPC reads must
+// still verify canonical membership against the current chain head and block
+// body before returning a transaction or receipt.
+func (idx *pendingTxIndex) Lookup(txHash tcommon.Hash) (uint64, bool) {
+	if idx == nil {
+		return 0, false
+	}
+	idx.mu.RLock()
+	blockNum, ok := idx.txBlock[txHash]
+	idx.mu.RUnlock()
+	return blockNum, ok
+}
+
 func (idx *pendingTxIndex) PruneUpTo(blockNum uint64) {
 	if idx == nil {
 		return

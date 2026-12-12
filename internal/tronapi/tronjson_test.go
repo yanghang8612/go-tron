@@ -1,11 +1,14 @@
 package tronapi
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
@@ -358,7 +361,7 @@ func TestMarshalAnyDepthLimitPreventsStackOverflow(t *testing.T) {
 
 func TestMarshalAnySiblingBudgetSharedAcrossMapAndStream(t *testing.T) {
 	// Build a block with maxAnyUnpacksPerMessage+4 sibling transactions so both
-	// streaming and map-based marshalMessage must stop unpacking Any after 4096.
+	// streaming and map-based marshalMessage must stop unpacking Any after maxAnyUnpacksPerMessage.
 	totalTxs := maxAnyUnpacksPerMessage + 4
 	tcBytes, err := proto.Marshal(&contractpb.TransferContract{
 		OwnerAddress: []byte{0x41, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20},
@@ -384,7 +387,7 @@ func TestMarshalAnySiblingBudgetSharedAcrossMapAndStream(t *testing.T) {
 		txs[i] = tx
 	}
 	blk := &corepb.Block{
-		BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 1}},
+		BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 1}},
 		Transactions: txs,
 	}
 
@@ -426,6 +429,118 @@ func TestMarshalAnySiblingBudgetSharedAcrossMapAndStream(t *testing.T) {
 	}
 	if s, ok := decoded.Transactions[maxAnyUnpacksPerMessage].RawData.Contract[0].Parameter.Value.(string); !ok || s != hex.EncodeToString(tcBytes) {
 		t.Fatalf("tx[%d] parameter.value should fall back to raw hex after budget exhaustion, got %T (%v)", maxAnyUnpacksPerMessage, decoded.Transactions[maxAnyUnpacksPerMessage].RawData.Contract[0].Parameter.Value, s)
+	}
+}
+
+func TestWriteBlockListResetsAnyBudgetPerBlock(t *testing.T) {
+	owner := common.Address{0x41, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20}
+	to := common.Address{0x41, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1}
+	tcBytes, err := proto.Marshal(&contractpb.TransferContract{
+		OwnerAddress: owner.Bytes(),
+		ToAddress:    to.Bytes(),
+		Amount:       12345,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTx := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Contract: []*corepb.Transaction_Contract{{
+				Type: corepb.Transaction_Contract_TransferContract,
+				Parameter: &anypb.Any{
+					TypeUrl: "type.googleapis.com/protocol.TransferContract",
+					Value:   tcBytes,
+				},
+			}},
+		},
+	}
+	makeBlock := func(num int64, txCount int) *types.Block {
+		txs := make([]*corepb.Transaction, txCount)
+		for i := range txs {
+			txs[i] = baseTx
+		}
+		return types.NewBlockFromPB(&corepb.Block{
+			BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: num}},
+			Transactions: txs,
+		})
+	}
+
+	cases := []struct {
+		name   string
+		counts []int
+	}{
+		{name: "total_4095", counts: []int{2048, 2047}},
+		{name: "total_4096", counts: []int{2048, 2048}},
+		{name: "total_4097", counts: []int{2048, 2049}},
+		{name: "single_block_4097", counts: []int{4097}},
+		{name: "multi_block_over_per_block_cap", counts: []int{4096, 4096, 4096, 4096, 4096}},
+	}
+
+	for _, visible := range []bool{false, true} {
+		wantOwner := hex.EncodeToString(owner.Bytes())
+		wantTo := hex.EncodeToString(to.Bytes())
+		if visible {
+			wantOwner = crypto.AddressToBase58(owner)
+			wantTo = crypto.AddressToBase58(to)
+		}
+		opts := tronJSON{visible: visible}
+
+		for _, tc := range cases {
+			blocks := make([]*types.Block, len(tc.counts))
+			for i, n := range tc.counts {
+				blocks[i] = makeBlock(int64(i+1), n)
+			}
+			listRec := httptest.NewRecorder()
+			opts.writeBlockList(listRec, blocks)
+
+			var parsed struct {
+				Block []json.RawMessage `json:"block"`
+			}
+			if err := json.Unmarshal(listRec.Body.Bytes(), &parsed); err != nil {
+				t.Fatalf("%s (visible=%v): unmarshal block list: %v", tc.name, visible, err)
+			}
+			if len(parsed.Block) != len(blocks) {
+				t.Fatalf("%s (visible=%v): got %d blocks, want %d", tc.name, visible, len(parsed.Block), len(blocks))
+			}
+
+			// Verify every block in writeBlockList matches single-block writeBlock byte-for-byte
+			// and unpacks the last transaction's Any payload as an object.
+			for i, blk := range blocks {
+				singleRec := httptest.NewRecorder()
+				opts.writeBlock(singleRec, blk.Proto())
+				if !bytes.Equal(parsed.Block[i], singleRec.Body.Bytes()) {
+					t.Fatalf("%s (visible=%v) block[%d]: writeBlockList output differs from single writeBlock (listLen=%d singleLen=%d)",
+						tc.name, visible, i, len(parsed.Block[i]), singleRec.Body.Len())
+				}
+			}
+
+			// Spot-check the final block's first and last transaction parameter.value.
+			var lastBlk struct {
+				Transactions []struct {
+					RawData struct {
+						Contract []struct {
+							Parameter struct {
+								Value any `json:"value"`
+							} `json:"parameter"`
+						} `json:"contract"`
+					} `json:"raw_data"`
+				} `json:"transactions"`
+			}
+			if err := json.Unmarshal(parsed.Block[len(parsed.Block)-1], &lastBlk); err != nil {
+				t.Fatalf("%s (visible=%v): unmarshal last block: %v", tc.name, visible, err)
+			}
+			for _, idx := range []int{0, len(lastBlk.Transactions) - 1} {
+				val, ok := lastBlk.Transactions[idx].RawData.Contract[0].Parameter.Value.(map[string]any)
+				if !ok {
+					t.Fatalf("%s (visible=%v) last block tx[%d]: parameter.value is %T, want map[string]any",
+						tc.name, visible, idx, lastBlk.Transactions[idx].RawData.Contract[0].Parameter.Value)
+				}
+				if val["owner_address"] != wantOwner || val["to_address"] != wantTo {
+					t.Fatalf("%s (visible=%v) last block tx[%d]: addresses = (%v, %v), want (%s, %s)",
+						tc.name, visible, idx, val["owner_address"], val["to_address"], wantOwner, wantTo)
+				}
+			}
+		}
 	}
 }
 

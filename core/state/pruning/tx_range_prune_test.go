@@ -341,3 +341,329 @@ func TestWorkerSnapSharedChunkGCRetiresBucketAfterAllHotTxRangesDeleted(t *testi
 		t.Fatalf("bucket was not retired: page=%+v err=%v", page, err)
 	}
 }
+
+func TestWorkerSnapPrunePreservesSplitMissingAndMismatchedTxRanges(t *testing.T) {
+	t.Run("split-block-across-two-segments", func(t *testing.T) {
+		for _, pinExternalMgr := range []bool{true, false} {
+			name := "pinned-coverage-manager"
+			if pinExternalMgr {
+				name = "external-cold-manager"
+			}
+			t.Run(name, func(t *testing.T) {
+				db, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = db.Close() })
+				dir := t.TempDir()
+
+				for i := uint64(1); i <= 3; i++ {
+					writeSnapPruningChange(t, db, i, 10+3*(i-1), 12+3*(i-1))
+				}
+				var refs []snapshots.SegmentRef
+				for _, pair := range [][2]uint64{{10, 14}, {15, 18}} {
+					built, err := snapshots.BuildStateDomainChangeHistorySegmentsFromDB(db, dir, pair[0], pair[1], "history/state-domain-change-split.seg")
+					if err != nil {
+						t.Fatal(err)
+					}
+					refs = append(refs, built...)
+				}
+				if err := snapshots.PublishManifest(dir, snapshots.NewManifest(10, 18, refs)); err != nil {
+					t.Fatal(err)
+				}
+				mgr, err := snapshots.OpenManager(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer mgr.Close()
+
+				worker := Worker{DB: db, Policy: SnapPolicy(5, 2), SnapshotDir: dir}
+				if pinExternalMgr {
+					worker.coldManager = mgr
+				}
+				stats, err := worker.PruneTo(20)
+				if err != nil {
+					t.Fatalf("pass 1 prune: %v", err)
+				}
+				if stats.DeletedTxRanges != 1 {
+					t.Fatalf("pass 1 DeletedTxRanges = %d, want 1 (only block 1 before split block 2)", stats.DeletedTxRanges)
+				}
+				for _, tc := range []struct {
+					block    uint64
+					wantHot  bool
+					wantCold bool
+				}{
+					{1, false, true},
+					{2, true, false},
+					{3, true, true},
+				} {
+					_, hot, err := rawdb.ReadStateTxRange(db, tc.block)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, cold, err := mgr.StateTxRangeForBlock(tc.block)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if hot != tc.wantHot || cold != tc.wantCold {
+						t.Fatalf("block %d hot=%v cold=%v, want hot=%v cold=%v", tc.block, hot, cold, tc.wantHot, tc.wantCold)
+					}
+				}
+
+				pass2, err := worker.PruneTo(20)
+				if err != nil {
+					t.Fatalf("pass 2 prune: %v", err)
+				}
+				if pass2.DeletedTxRanges != 0 {
+					t.Fatalf("pass 2 DeletedTxRanges = %d, want 0 while split block 2 remains missing in cold", pass2.DeletedTxRanges)
+				}
+				if _, hot, err := rawdb.ReadStateTxRange(db, 2); err != nil || !hot {
+					t.Fatalf("split block 2 hot tx range missing after pass 2: hot=%v err=%v", hot, err)
+				}
+			})
+		}
+	})
+
+	t.Run("missing-middle-block-in-cold-segment", func(t *testing.T) {
+		db, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		dir := t.TempDir()
+
+		writeSnapPruningChange(t, db, 1, 10, 12)
+		writeSnapPruningChange(t, db, 3, 16, 18)
+		refs, err := snapshots.BuildStateDomainChangeHistorySegmentsFromDB(db, dir, 10, 18, "history/state-domain-change-missing.seg")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStateTxRange(db, 2, common.Hash{2}, 13, 15); err != nil {
+			t.Fatal(err)
+		}
+		if err := snapshots.PublishManifest(dir, snapshots.NewManifest(10, 18, refs)); err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := snapshots.OpenManager(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		worker := Worker{DB: db, Policy: SnapPolicy(5, 2), SnapshotDir: dir, coldManager: mgr}
+		stats, err := worker.PruneTo(20)
+		if err != nil {
+			t.Fatalf("pass 1 prune: %v", err)
+		}
+		if stats.DeletedTxRanges != 1 {
+			t.Fatalf("DeletedTxRanges = %d, want 1", stats.DeletedTxRanges)
+		}
+		for _, tc := range []struct {
+			block    uint64
+			wantHot  bool
+			wantCold bool
+		}{
+			{1, false, true},
+			{2, true, false},
+			{3, true, true},
+		} {
+			_, hot, err := rawdb.ReadStateTxRange(db, tc.block)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, cold, err := mgr.StateTxRangeForBlock(tc.block)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hot != tc.wantHot || cold != tc.wantCold {
+				t.Fatalf("block %d hot=%v cold=%v, want hot=%v cold=%v", tc.block, hot, cold, tc.wantHot, tc.wantCold)
+			}
+		}
+
+		pass2, err := worker.PruneTo(20)
+		if err != nil {
+			t.Fatalf("pass 2 prune: %v", err)
+		}
+		if pass2.DeletedTxRanges != 0 {
+			t.Fatalf("pass 2 DeletedTxRanges = %d, want 0", pass2.DeletedTxRanges)
+		}
+	})
+
+	t.Run("hash-mismatch-middle-block-stops-before-mismatch", func(t *testing.T) {
+		db, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		dir := t.TempDir()
+
+		for i := uint64(1); i <= 3; i++ {
+			writeSnapPruningChange(t, db, i, 10+3*(i-1), 12+3*(i-1))
+		}
+		refs, err := snapshots.BuildStateDomainChangeHistorySegmentsFromDB(db, dir, 10, 18, "history/state-domain-change-mismatch.seg")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := snapshots.PublishManifest(dir, snapshots.NewManifest(10, 18, refs)); err != nil {
+			t.Fatal(err)
+		}
+		// Corrupt block 2's hot hash so cold and hot disagree on BlockHash.
+		if err := rawdb.WriteStateTxRange(db, 2, common.Hash{0xde, 0xad}, 13, 15); err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := snapshots.OpenManager(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		worker := Worker{DB: db, Policy: SnapPolicy(5, 2), SnapshotDir: dir, coldManager: mgr}
+		stats, err := worker.PruneTo(20)
+		if err != nil {
+			t.Fatalf("prune: %v", err)
+		}
+		if stats.DeletedTxRanges != 1 {
+			t.Fatalf("DeletedTxRanges = %d, want 1", stats.DeletedTxRanges)
+		}
+		for _, tc := range []struct {
+			block   uint64
+			wantHot bool
+		}{
+			{1, false},
+			{2, true},
+			{3, true},
+		} {
+			_, hot, err := rawdb.ReadStateTxRange(db, tc.block)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hot != tc.wantHot {
+				t.Fatalf("block %d hot=%v, want %v", tc.block, hot, tc.wantHot)
+			}
+		}
+	})
+
+	t.Run("legacy-chunk-gap-deletes-only-verified-prefix", func(t *testing.T) {
+		db, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		dir := t.TempDir()
+
+		writeSnapPruningChange(t, db, 1, 10, 12)
+		writeSnapPruningChange(t, db, 3, 16, 18)
+		writeSnapPruningChange(t, db, 4, 19, 21)
+		refs, err := snapshots.BuildStateDomainChangeHistorySegmentsFromDB(db, dir, 10, 21, "history/state-domain-change-legacy-gap.seg")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStateTxRange(db, 2, common.Hash{2}, 13, 15); err != nil {
+			t.Fatal(err)
+		}
+		for i := uint64(1); i <= 4; i++ {
+			if err := rawdb.DeleteStateDomainChanges(db, i); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m := snapshots.NewManifest(10, 21, refs)
+		m.Progress = &snapshots.Progress{HistoryBuildTxNum: 21, HotPruneBlockNum: 4, HotPruneTxNum: 21}
+		if err := rawdb.WriteStageProgress(db, rawdb.StageSnapshotHotPrune, 21); err != nil {
+			t.Fatal(err)
+		}
+		if err := snapshots.PublishManifest(dir, m); err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := snapshots.OpenManager(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		worker := Worker{DB: db, Policy: SnapPolicy(5, 2), SnapshotDir: dir, coldManager: mgr}
+		pass1, err := worker.PruneTo(20)
+		if err != nil {
+			t.Fatalf("pass 1: %v", err)
+		}
+		if pass1.DeletedTxRanges != 1 {
+			t.Fatalf("pass 1 DeletedTxRanges = %d, want 1", pass1.DeletedTxRanges)
+		}
+		for _, tc := range []struct {
+			block    uint64
+			wantHot  bool
+			wantCold bool
+		}{
+			{1, false, true},
+			{2, true, false},
+			{3, true, true},
+			{4, true, true},
+		} {
+			_, hot, err := rawdb.ReadStateTxRange(db, tc.block)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, cold, err := mgr.StateTxRangeForBlock(tc.block)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hot != tc.wantHot || cold != tc.wantCold {
+				t.Fatalf("block %d hot=%v cold=%v, want hot=%v cold=%v", tc.block, hot, cold, tc.wantHot, tc.wantCold)
+			}
+		}
+
+		pass2, err := worker.PruneTo(20)
+		if err != nil {
+			t.Fatalf("pass 2: %v", err)
+		}
+		if pass2.DeletedTxRanges != 0 {
+			t.Fatalf("pass 2 DeletedTxRanges = %d, want 0", pass2.DeletedTxRanges)
+		}
+	})
+
+	t.Run("happy-path-complete-segments-prunes-all-tx-ranges", func(t *testing.T) {
+		db, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		dir := t.TempDir()
+
+		for i := uint64(1); i <= 6; i++ {
+			writeSnapPruningChange(t, db, i, 10+3*(i-1), 12+3*(i-1))
+		}
+		var refs []snapshots.SegmentRef
+		for _, pair := range [][2]uint64{{10, 18}, {19, 27}} {
+			built, err := snapshots.BuildStateDomainChangeHistorySegmentsFromDB(db, dir, pair[0], pair[1], "history/state-domain-change-happy.seg")
+			if err != nil {
+				t.Fatal(err)
+			}
+			refs = append(refs, built...)
+		}
+		if err := snapshots.PublishManifest(dir, snapshots.NewManifest(10, 27, refs)); err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := snapshots.OpenManager(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		worker := Worker{DB: db, Policy: SnapPolicy(5, 2), SnapshotDir: dir, coldManager: mgr}
+		stats, err := worker.PruneTo(20)
+		if err != nil {
+			t.Fatalf("prune: %v", err)
+		}
+		if stats.DeletedDomainChangeBlocks != 6 || stats.DeletedTxRanges != 6 {
+			t.Fatalf("stats = %+v, want 6 domain change blocks and 6 tx ranges", stats)
+		}
+		for i := uint64(1); i <= 6; i++ {
+			if _, hot, err := rawdb.ReadStateTxRange(db, i); err != nil || hot {
+				t.Fatalf("block %d hot tx range survived: hot=%v err=%v", i, hot, err)
+			}
+			cold, found, err := mgr.StateTxRangeForBlock(i)
+			if err != nil || !found || cold == nil || cold.BlockNum != i {
+				t.Fatalf("block %d cold tx range missing: row=%+v found=%v err=%v", i, cold, found, err)
+			}
+		}
+	})
+}

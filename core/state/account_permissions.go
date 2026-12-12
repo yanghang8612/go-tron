@@ -257,7 +257,7 @@ func (s *StateDB) lookupPermissionCache(key accountPermissionMissKey, generation
 
 func (s *StateDB) storePermissionCache(key accountPermissionMissKey, entry accountPermissionCacheEntry) {
 	if s.defaultPermissionMissCache == nil {
-		s.defaultPermissionMissCache = make(map[accountPermissionMissKey]accountPermissionCacheEntry, 256)
+		s.defaultPermissionMissCache = make(map[accountPermissionMissKey]accountPermissionCacheEntry)
 	} else if len(s.defaultPermissionMissCache) >= maxDefaultPermissionMissCacheEntries {
 		// Rotate hot -> warm bank and reuse the evicted warm map's backing
 		// buckets via clear() so steady-state sync avoids repeated table growth.

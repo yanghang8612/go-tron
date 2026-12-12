@@ -24,6 +24,12 @@ type HotHistoryPruneOptions struct {
 	// value so borrowed iteration cannot leak an ephemeral callback pointer and
 	// does not force one heap allocation per scanned block.
 	Decide func(rawdb.StateTxRange) (HotHistoryPruneDecision, error)
+	// VerifyTxRangeDeletes, when set, runs after Decide finishes collecting the
+	// delete plan and before any hot history or tx-range mutation executes. It
+	// receives the ordered candidate rows with DeleteTxRange=true and returns
+	// the verified contiguous prefix length that may safely be deleted; any
+	// candidates at or after that prefix keep their hot tx-range intact.
+	VerifyTxRangeDeletes func([]rawdb.StateTxRange) (int, error)
 }
 
 type HotHistoryPruneStats struct {
@@ -56,6 +62,7 @@ func (cfg DomainCfg) PruneHotHistory(db rawdb.StateKVLatestStore, opts HotHistor
 	}
 
 	var blocks []hotHistoryPruneBlock
+	var txRangeCandidates []rawdb.StateTxRange
 	visit := func(row *rawdb.StateTxRange) (bool, error) {
 		if row == nil {
 			return false, errors.New("snapshots: nil hot history tx range")
@@ -76,6 +83,9 @@ func (cfg DomainCfg) PruneHotHistory(db rawdb.StateKVLatestStore, opts HotHistor
 			deleteHistoryBlock: decision.DeleteHistoryBlock,
 			deleteTxRange:      decision.DeleteTxRange,
 		})
+		if decision.DeleteTxRange && opts.VerifyTxRangeDeletes != nil {
+			txRangeCandidates = append(txRangeCandidates, *row)
+		}
 		if decision.Stop {
 			return false, nil
 		}
@@ -100,6 +110,27 @@ func (cfg DomainCfg) PruneHotHistory(db rawdb.StateKVLatestStore, opts HotHistor
 	}
 	if err != nil {
 		return HotHistoryPruneStats{}, err
+	}
+	if opts.VerifyTxRangeDeletes != nil && len(txRangeCandidates) > 0 {
+		verified, err := opts.VerifyTxRangeDeletes(txRangeCandidates)
+		if err != nil {
+			return HotHistoryPruneStats{}, err
+		}
+		if verified < 0 {
+			verified = 0
+		}
+		if verified < len(txRangeCandidates) {
+			seen := 0
+			for i := range blocks {
+				if !blocks[i].deleteTxRange {
+					continue
+				}
+				if seen >= verified {
+					blocks[i].deleteTxRange = false
+				}
+				seen++
+			}
+		}
 	}
 
 	var stats HotHistoryPruneStats

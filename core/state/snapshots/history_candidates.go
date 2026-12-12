@@ -433,15 +433,6 @@ func historyCandidatesInWindow(ctx context.Context, dir string, m *Manifest, fro
 					}
 				}
 			}
-			if useAuxKV && s.paired {
-				skip, covered, err := auxScan.canSkip(ctx, h, s.id, from)
-				if err != nil {
-					return nil, err
-				}
-				if covered && skip {
-					continue
-				}
-			}
 			possible[rel] = true
 		}
 	}

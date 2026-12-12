@@ -750,19 +750,12 @@ func TestCompactStateHistoryPostingSliceKeyspaceGuardAndNoChainMu(t *testing.T) 
 		t.Fatalf("canceled compact err=%v, want context.Canceled", err)
 	}
 
-	// Seed a posting + directory key and flush history SSTs so at least one slice is non-empty.
-	ch := &rawdb.StateDomainChange{
-		BlockNum:   10,
-		FlatDomain: rawdb.StateFlatDomainKVLatest,
-		Owner:      common.Address{0x41, 0x42},
-		Domain:     kvdomains.ContractStorage,
-		Key:        []byte("compact-slice-key"),
-	}
-	if err := rawdb.WriteStateDomainChangePostingIndex(bc.db, ch); err != nil {
-		t.Fatal(err)
-	}
-	postingStart, postingLimit, dirStart, dirLimit := rawdb.StateHistoryPostingKeyspaceBounds()
-	if err := history.Compact(postingStart, postingLimit); err != nil {
+	// Seed a directory-only key and flush history SSTs so the directory slice is
+	// non-empty while trailing posting-v3/v4 slices lie past Largest.UserKey and
+	// real Pebble EstimateDiskUsage returns 0 for them.
+	_, _, dirStart, dirLimit := rawdb.StateHistoryPostingKeyspaceBounds()
+	dirKey := append(bytes.Clone(dirStart), []byte("compact-slice-dir-key")...)
+	if err := bc.db.Put(dirKey, []byte{1}); err != nil {
 		t.Fatal(err)
 	}
 	if err := history.Compact(dirStart, dirLimit); err != nil {
@@ -789,6 +782,37 @@ func TestCompactStateHistoryPostingSliceKeyspaceGuardAndNoChainMu(t *testing.T) 
 	if compactedCount == 0 || emptyCount == 0 {
 		t.Fatalf("expected both compacted and empty slices, got compacted=%d empty=%d", compactedCount, emptyCount)
 	}
+
+	t.Run("DeterministicEstimatorBranches", func(t *testing.T) {
+		target := slices[0]
+		compacted, err := bc.compactStateHistoryPostingSliceWithEstimator(
+			context.Background(),
+			target.Start,
+			target.End,
+			func(_, _ []byte) (uint64, error) { return 0, nil },
+		)
+		if err != nil || compacted {
+			t.Fatalf("zero estimate = (%v, %v), want (false, nil)", compacted, err)
+		}
+		compacted, err = bc.compactStateHistoryPostingSliceWithEstimator(
+			context.Background(),
+			target.Start,
+			target.End,
+			func(_, _ []byte) (uint64, error) { return 4096, nil },
+		)
+		if err != nil || !compacted {
+			t.Fatalf("non-zero estimate = (%v, %v), want (true, nil)", compacted, err)
+		}
+		compacted, err = bc.compactStateHistoryPostingSliceWithEstimator(
+			context.Background(),
+			target.Start,
+			target.End,
+			func(_, _ []byte) (uint64, error) { return 0, errors.New("estimate unavailable") },
+		)
+		if err != nil || !compacted {
+			t.Fatalf("error estimate fallback = (%v, %v), want (true, nil)", compacted, err)
+		}
+	})
 }
 
 func TestStateChangeDirectoryPruneDirectHistoryPebbleSafety(t *testing.T) {

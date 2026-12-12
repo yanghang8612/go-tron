@@ -435,6 +435,22 @@ func (bc *BlockChain) pruneStateChangePostingChunkMode(ctx context.Context, prun
 // continues uninterrupted. Returns compacted=false when the underlying engine
 // reports zero SST bytes overlapping [start, limit).
 func (bc *BlockChain) CompactStateHistoryPostingSlice(ctx context.Context, start, limit []byte) (bool, error) {
+	var estimate func([]byte, []byte) (uint64, error)
+	if bc != nil && bc.db != nil {
+		if estimator, ok := bc.db.(interface {
+			EstimateDiskUsage([]byte, []byte) (uint64, error)
+		}); ok {
+			estimate = estimator.EstimateDiskUsage
+		}
+	}
+	return bc.compactStateHistoryPostingSliceWithEstimator(ctx, start, limit, estimate)
+}
+
+func (bc *BlockChain) compactStateHistoryPostingSliceWithEstimator(
+	ctx context.Context,
+	start, limit []byte,
+	estimate func([]byte, []byte) (uint64, error),
+) (bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -447,10 +463,8 @@ func (bc *BlockChain) CompactStateHistoryPostingSlice(ctx context.Context, start
 	if !rawdb.IsValidStateHistoryPostingCompactRange(start, limit) {
 		return false, errors.New("state-change posting compact: range outside posting/directory keyspace")
 	}
-	if estimator, ok := bc.db.(interface {
-		EstimateDiskUsage([]byte, []byte) (uint64, error)
-	}); ok {
-		if est, err := estimator.EstimateDiskUsage(start, limit); err == nil && est == 0 {
+	if estimate != nil {
+		if est, err := estimate(start, limit); err == nil && est == 0 {
 			return false, nil
 		}
 	}

@@ -2,6 +2,7 @@ package state
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	statedomains "github.com/tronprotocol/go-tron/core/state/domains"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/state/snapshots"
 	"github.com/tronprotocol/go-tron/core/types"
@@ -485,6 +487,276 @@ func TestStateDBContractRuntimeStateStrictSurfacesCorruptPayload(t *testing.T) {
 	if err == nil || !ok || got != nil || !strings.Contains(err.Error(), "decode contract state") {
 		t.Fatalf("ReadContractStateStrict corrupt payload = %v/%v/%v, want decode error", got, ok, err)
 	}
+}
+
+type failingAccountLatestReader struct {
+	domainCommitmentLatestReader
+	err error
+}
+
+func (r failingAccountLatestReader) AccountLatest(tcommon.Address) ([]byte, bool, error) {
+	return nil, false, r.err
+}
+
+type failingPriorGenContractStateReader struct {
+	statedomains.LatestReader
+	failGen uint64
+	err     error
+}
+
+func (r failingPriorGenContractStateReader) GetLatest(tcommon.Address, kvdomains.KVDomain, []byte) ([]byte, bool, error) {
+	return nil, false, nil
+}
+
+func (r failingPriorGenContractStateReader) KVLatest(_ tcommon.Address, generation uint64, _ kvdomains.KVDomain, _ []byte) ([]byte, bool, error) {
+	if generation == r.failGen {
+		return nil, false, r.err
+	}
+	return nil, false, nil
+}
+
+func TestStateDBReadContractStateStrictCrossGenerationAndErrors(t *testing.T) {
+	t.Run("live_cross_generation_parity", func(t *testing.T) {
+		sdb := newTestStateDB(t)
+		addr := tcommon.Address{0x41, 0x36}
+		create := func(s *StateDB) {
+			s.CreateAccount(addr, corepb.AccountType_Contract)
+			s.SetContract(addr, &contractpb.SmartContract{ContractAddress: addr.Bytes()})
+		}
+		write := func(s *StateDB, usage int64) {
+			cs := types.NewContractStateFromPB(&contractpb.ContractState{
+				UpdateCycle:  12,
+				EnergyUsage:  usage,
+				EnergyFactor: 4000,
+			})
+			if err := s.WriteContractState(addr, cs); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Gen 0: create + write 500k, commit.
+		create(sdb)
+		write(sdb, 500000)
+		if _, err := sdb.Commit(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Gen 0: update to 750k + delete in same block, commit.
+		write(sdb, 750000)
+		sdb.DeleteAccount(addr)
+		if _, err := sdb.Commit(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Gen 1: recreate without writing ContractState, commit.
+		create(sdb)
+		root1, err := sdb.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		reopened1, err := New(root1, sdb.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compat1 := reopened1.ReadContractState(addr)
+		strict1, ok1, err := reopened1.ReadContractStateStrict(addr)
+		if err != nil || !ok1 || strict1 == nil || compat1 == nil {
+			t.Fatalf("gen1 read: compat=%v strict=%v ok=%v err=%v dbErr=%v", compat1, strict1, ok1, err, reopened1.Error())
+		}
+		if strict1.EnergyUsage() != 750000 || !proto.Equal(strict1.Proto(), compat1.Proto()) {
+			t.Fatalf("gen1 mismatch: strict=%+v compat=%+v", strict1.Proto(), compat1.Proto())
+		}
+
+		// Gen 2: delete and recreate a second time with no writes in gen 1 or gen 2.
+		sdb.DeleteAccount(addr)
+		if _, err := sdb.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		create(sdb)
+		root2, err := sdb.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+		reopened2, err := New(root2, sdb.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		strict2, ok2, err := reopened2.ReadContractStateStrict(addr)
+		compat2 := reopened2.ReadContractState(addr)
+		if err != nil || !ok2 || strict2 == nil || compat2 == nil || strict2.EnergyUsage() != 750000 || !proto.Equal(strict2.Proto(), compat2.Proto()) {
+			t.Fatalf("gen2 walkback: strict=%v ok=%v err=%v compat=%v", strict2, ok2, err, compat2)
+		}
+
+		// Gen 2: write new ContractState (900k); current gen shadows gen 0.
+		write(sdb, 900000)
+		root3, err := sdb.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+		reopened3, err := New(root3, sdb.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		strict3, ok3, err := reopened3.ReadContractStateStrict(addr)
+		compat3 := reopened3.ReadContractState(addr)
+		if err != nil || !ok3 || strict3 == nil || compat3 == nil || strict3.EnergyUsage() != 900000 || !proto.Equal(strict3.Proto(), compat3.Proto()) {
+			t.Fatalf("gen2 override: strict=%v ok=%v err=%v compat=%v", strict3, ok3, err, compat3)
+		}
+	})
+
+	t.Run("historical_cross_generation_parity", func(t *testing.T) {
+		f := newHistoryFixture(t)
+		addr := testAddr(0x45)
+		create := func(s *StateDB) {
+			s.CreateAccount(addr, corepb.AccountType_Contract)
+			s.SetContract(addr, &contractpb.SmartContract{ContractAddress: addr.Bytes()})
+		}
+		write := func(s *StateDB, usage int64) {
+			if err := s.WriteContractState(addr, types.NewContractStateFromPB(&contractpb.ContractState{
+				UpdateCycle:  12,
+				EnergyUsage:  usage,
+				EnergyFactor: 4000,
+			})); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.applyBlock(tcommon.Hash{1}, func(s *StateDB) { create(s); write(s, 500000) })
+		f.applyBlock(tcommon.Hash{2}, func(s *StateDB) { write(s, 750000); s.DeleteAccount(addr) })
+		f.applyBlock(tcommon.Hash{3}, create)
+
+		cold := newP4ColdHistoryFromFixture(t, f)
+		for _, tc := range []struct {
+			block     uint64
+			wantOK    bool
+			wantUsage int64
+		}{
+			{block: 1, wantOK: true, wantUsage: 500000},
+			{block: 2, wantOK: false},
+			{block: 3, wantOK: true, wantUsage: 750000},
+		} {
+			db, _ := openHistoricalStateDB(t, f, cold, tc.block)
+			compat := db.ReadContractState(addr)
+			strict, ok, err := db.ReadContractStateStrict(addr)
+			if err != nil || db.Error() != nil {
+				t.Fatalf("block %d: unexpected err=%v dbErr=%v", tc.block, err, db.Error())
+			}
+			if ok != tc.wantOK {
+				t.Fatalf("block %d: strict ok=%v, want %v (strict=%v compat=%v)", tc.block, ok, tc.wantOK, strict, compat)
+			}
+			if !tc.wantOK {
+				if compat != nil || strict != nil {
+					t.Fatalf("block %d: expected nil for deleted contract, got compat=%v strict=%v", tc.block, compat, strict)
+				}
+				continue
+			}
+			if compat == nil || strict == nil || strict.EnergyUsage() != tc.wantUsage || !proto.Equal(strict.Proto(), compat.Proto()) {
+				t.Fatalf("block %d: strict=%v compat=%v, want usage=%d", tc.block, strict, compat, tc.wantUsage)
+			}
+		}
+	})
+
+	t.Run("missing_empty_and_prior_gen_corrupt_errors", func(t *testing.T) {
+		sdb := newTestStateDB(t)
+		missing := tcommon.Address{0x41, 0x37}
+		if got, ok, err := sdb.ReadContractStateStrict(missing); err != nil || ok || got != nil {
+			t.Fatalf("missing account = %v/%v/%v, want nil/false/nil", got, ok, err)
+		}
+
+		noState := tcommon.Address{0x41, 0x38}
+		sdb.CreateAccount(noState, corepb.AccountType_Contract)
+		if _, err := sdb.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		sdb.DeleteAccount(noState)
+		if _, err := sdb.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		sdb.CreateAccount(noState, corepb.AccountType_Contract)
+		rootNoState, err := sdb.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+		reopenedNoState, err := New(rootNoState, sdb.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok, err := reopenedNoState.ReadContractStateStrict(noState); err != nil || ok || got != nil {
+			t.Fatalf("recreated contract with no runtime state = %v/%v/%v, want nil/false/nil", got, ok, err)
+		}
+
+		// Empty payload in current generation must error (matching ReadContractState).
+		emptyAddr := tcommon.Address{0x41, 0x39}
+		sdb.CreateAccount(emptyAddr, corepb.AccountType_Contract)
+		if err := sdb.SetAccountKV(emptyAddr, kvdomains.ContractRuntimeState, contractStateKVKey, []byte{}); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok, err := sdb.ReadContractStateStrict(emptyAddr); err == nil || !ok || got != nil || !strings.Contains(err.Error(), "empty value") {
+			t.Fatalf("empty payload = %v/%v/%v, want empty-value decode error", got, ok, err)
+		}
+
+		// Corrupt payload in prior generation must surface decode error on fallback.
+		corruptPrior := tcommon.Address{0x41, 0x3a}
+		sdb2 := newTestStateDB(t)
+		sdb2.CreateAccount(corruptPrior, corepb.AccountType_Contract)
+		if err := sdb2.SetAccountKV(corruptPrior, kvdomains.ContractRuntimeState, contractStateKVKey, []byte{0xff}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sdb2.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		sdb2.DeleteAccount(corruptPrior)
+		if _, err := sdb2.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		sdb2.CreateAccount(corruptPrior, corepb.AccountType_Contract)
+		rootCorruptPrior, err := sdb2.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+		reopenedCorrupt, err := New(rootCorruptPrior, sdb2.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok, err := reopenedCorrupt.ReadContractStateStrict(corruptPrior); err == nil || !ok || got != nil || !strings.Contains(err.Error(), "decode contract state") {
+			t.Fatalf("prior-gen corrupt payload = %v/%v/%v, want decode error", got, ok, err)
+		}
+	})
+
+	t.Run("db_error_propagation", func(t *testing.T) {
+		wantAccountErr := errors.New("injected account read error")
+		sdb := newTestStateDB(t)
+		addr := tcommon.Address{0x41, 0x3b}
+		sdb.flatLatestReader = failingAccountLatestReader{err: wantAccountErr}
+		if got, ok, err := sdb.ReadContractStateStrict(addr); !errors.Is(err, wantAccountErr) || ok || got != nil {
+			t.Fatalf("account DB error = %v/%v/%v, want %v", got, ok, err, wantAccountErr)
+		}
+
+		// Prior-generation KV read error must propagate directly.
+		wantPriorErr := errors.New("injected prior-gen kv error")
+		sdb2 := newTestStateDB(t)
+		sdb2.CreateAccount(addr, corepb.AccountType_Contract)
+		if _, err := sdb2.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		sdb2.DeleteAccount(addr)
+		if _, err := sdb2.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		sdb2.CreateAccount(addr, corepb.AccountType_Contract)
+		root, err := sdb2.Commit()
+		if err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := New(root, sdb2.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reopened.setAccountKVLatestView(failingPriorGenContractStateReader{failGen: 0, err: wantPriorErr}, nil)
+		if got, ok, err := reopened.ReadContractStateStrict(addr); !errors.Is(err, wantPriorErr) || ok || got != nil {
+			t.Fatalf("prior-gen DB error = %v/%v/%v, want %v", got, ok, err, wantPriorErr)
+		}
+	})
 }
 
 func TestStateDBContractABIRoundTrip(t *testing.T) {

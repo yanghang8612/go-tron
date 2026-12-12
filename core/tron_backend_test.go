@@ -690,6 +690,8 @@ func TestTronBackend_TotalTransactionUsesStrictBufferedRead(t *testing.T) {
 
 func commitHeadStateForBackendTest(t *testing.T, bc *BlockChain, mutate func(*state.StateDB)) {
 	t.Helper()
+	bc.beginHeadStateTransition()
+	defer bc.endHeadStateTransition()
 
 	statedb, err := state.New(bc.HeadStateRoot(), bc.StateDB())
 	if err != nil {

@@ -25,7 +25,7 @@ const (
 	tronEncoderMaxPooledBufCap     = 512 << 10 // 512 KiB
 	tronEncoderMaxPooledScratchCap = 64 << 10  // 64 KiB
 	maxAnyUnpackDepth              = 8
-	maxAnyUnpacksPerMessage        = 4096
+	maxAnyUnpacksPerMessage        = 16384
 )
 
 type tronFieldPlan struct {
@@ -261,6 +261,8 @@ func (opts tronJSON) writeBlockList(w http.ResponseWriter, blocks []*types.Block
 		if b == nil {
 			enc.buf = append(enc.buf, "{}"...)
 		} else {
+			enc.anyUnpacks = 0
+			enc.anyDepth = 0
 			enc.appendBlock(b.Proto())
 		}
 	}

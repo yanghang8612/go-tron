@@ -295,81 +295,203 @@ func (h *handler) canRunBatchParallel(calls []*jsonrpcMessage) bool {
 }
 
 func (h *handler) executeBatchParallel(cp *callProc, calls []*jsonrpcMessage, callBuffer *batchCallBuffer) {
-	admitted := len(calls)
-	var rateLimitErr error
-	if h.batchItemRateLimiter != nil {
-		for i := 1; i < len(calls); i++ {
-			if cp.ctx.Err() != nil {
-				admitted = i
-				break
-			}
-			if rlErr := h.batchItemRateLimiter(cp.ctx); rlErr != nil {
-				admitted = i
-				rateLimitErr = rlErr
-				break
-			}
-		}
-	}
-	if admitted == 0 {
-		if rateLimitErr != nil && cp.ctx.Err() == nil {
-			callBuffer.respondWithError(cp.ctx, h.conn, rateLimitErr)
-		}
+	total := len(calls)
+	if total == 0 {
 		return
+	}
+
+	workers := h.batchConcurrency
+	if workers > total {
+		workers = total
+	}
+	window := workers
+	if h.batchResponseMaxSize == 0 {
+		window = workers * 2
+	}
+	if window > total {
+		window = total
 	}
 
 	subCtx, subCancel := context.WithCancel(cp.ctx)
 	defer subCancel()
 
-	workers := h.batchConcurrency
-	if workers > admitted {
-		workers = admitted
-	}
-	jobs := make(chan int, admitted)
-	for i := 0; i < admitted; i++ {
-		jobs <- i
-	}
-	close(jobs)
-
-	results := make([]*jsonrpcMessage, admitted)
-	done := make([]bool, admitted)
 	var (
-		mu           sync.Mutex
-		prefixNext   int
-		prefixBytes  int
-		sizeExceeded bool
+		mu            sync.Mutex
+		cond          = sync.NewCond(&mu)
+		prefixNext    int
+		prefixBytes   int
+		nextDispatch  int
+		dispatchLimit = total
+		sizeExceeded  bool
+		rateLimitErr  error
+		rateLimiting  bool
+		done          = make([]bool, total)
+		results       = make([]*jsonrpcMessage, total)
+		itemCancels   = make([]context.CancelFunc, total)
 	)
+
+	// Wake any workers parked on the sliding window when subCtx is canceled
+	// (e.g., request timeout or connection close) so they exit promptly without deadlock.
+	stopWake := context.AfterFunc(subCtx, func() {
+		mu.Lock()
+		cond.Broadcast()
+		mu.Unlock()
+	})
+	defer stopWake()
+
+	// shrinkDispatchLimitLocked lowers dispatchLimit to newLimit, immediately
+	// releasing buffered results and canceling any in-flight calls at >= newLimit.
+	// Caller must hold mu.
+	shrinkDispatchLimitLocked := func(newLimit int) {
+		if newLimit >= dispatchLimit {
+			return
+		}
+		oldLimit := dispatchLimit
+		dispatchLimit = newLimit
+		for j := newLimit; j < oldLimit; j++ {
+			if itemCancels[j] != nil {
+				itemCancels[j]()
+				itemCancels[j] = nil
+			}
+			results[j] = nil
+		}
+	}
+
+	acquireNext := func() (int, context.Context, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		for {
+			if sizeExceeded || subCtx.Err() != nil {
+				return 0, nil, false
+			}
+			if nextDispatch >= dispatchLimit {
+				return 0, nil, false
+			}
+			if nextDispatch-prefixNext >= window || rateLimiting {
+				cond.Wait()
+				continue
+			}
+
+			idx := nextDispatch
+			if idx > 0 && h.batchItemRateLimiter != nil {
+				// Charge rate-limit permits strictly in dispatch order without holding
+				// mu across the callback; trailing items cut off by size limits never
+				// consume permits.
+				rateLimiting = true
+				rlCtx, rlCancel := context.WithCancel(subCtx)
+				itemCancels[idx] = rlCancel
+				mu.Unlock()
+
+				rlErr := h.batchItemRateLimiter(rlCtx)
+
+				mu.Lock()
+				rateLimiting = false
+				cond.Broadcast()
+
+				if rlErr != nil {
+					rlCancel()
+					itemCancels[idx] = nil
+					if !sizeExceeded && cp.ctx.Err() == nil && idx < dispatchLimit {
+						rateLimitErr = rlErr
+						shrinkDispatchLimitLocked(idx)
+						cond.Broadcast()
+					}
+					return 0, nil, false
+				}
+				if sizeExceeded || subCtx.Err() != nil || idx >= dispatchLimit {
+					rlCancel()
+					itemCancels[idx] = nil
+					return 0, nil, false
+				}
+				nextDispatch = idx + 1
+				return idx, rlCtx, true
+			}
+
+			itemCtx, itemCancel := context.WithCancel(subCtx)
+			itemCancels[idx] = itemCancel
+			nextDispatch = idx + 1
+			return idx, itemCtx, true
+		}
+	}
 
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for idx := range jobs {
-				if subCtx.Err() != nil {
+			for {
+				idx, itemCtx, ok := acquireNext()
+				if !ok {
 					return
 				}
-				workerCP := &callProc{ctx: subCtx, isBatch: true}
+				workerCP := &callProc{ctx: itemCtx, isBatch: true}
 				resp := h.handleCallMsg(workerCP, calls[idx])
 
+				sendSizeErr := false
 				mu.Lock()
-				results[idx] = resp
-				done[idx] = true
-				for prefixNext < admitted && done[prefixNext] && !sizeExceeded && cp.ctx.Err() == nil {
+				if cancel := itemCancels[idx]; cancel != nil {
+					cancel()
+					itemCancels[idx] = nil
+				}
+				if !sizeExceeded && cp.ctx.Err() == nil && idx < dispatchLimit {
+					results[idx] = resp
+					done[idx] = true
+				}
+
+				prefixAdvanced := false
+				for prefixNext < dispatchLimit && done[prefixNext] && !sizeExceeded && cp.ctx.Err() == nil {
 					r := results[prefixNext]
+					results[prefixNext] = nil
 					callBuffer.pushResponse(r)
 					prefixNext++
+					prefixAdvanced = true
 					if r != nil && h.batchResponseMaxSize != 0 {
 						prefixBytes += len(r.Result)
 						if prefixBytes > h.batchResponseMaxSize {
 							sizeExceeded = true
+							sendSizeErr = true
+							shrinkDispatchLimitLocked(prefixNext)
 							subCancel()
-							err := &internalServerError{errcodeResponseTooLarge, errMsgResponseTooLarge}
-							callBuffer.respondWithError(cp.ctx, h.conn, err)
 							break
 						}
 					}
 				}
+
+				limitShrank := false
+				if !sizeExceeded && cp.ctx.Err() == nil && h.batchResponseMaxSize != 0 && prefixNext < dispatchLimit {
+					// Monotonic lower bound over completed items in [prefixNext, scanEnd):
+					// every unfinished item contributes >= 0 bytes, so at the earliest c
+					// where prefixBytes + sum(completed <= c) > batchResponseMaxSize,
+					// no item > c can ever be returned in serial order.
+					acc := 0
+					scanEnd := nextDispatch
+					if scanEnd > dispatchLimit {
+						scanEnd = dispatchLimit
+					}
+					for j := prefixNext; j < scanEnd; j++ {
+						if done[j] && results[j] != nil {
+							acc += len(results[j].Result)
+							if prefixBytes+acc > h.batchResponseMaxSize {
+								if j+1 < dispatchLimit {
+									shrinkDispatchLimitLocked(j + 1)
+									limitShrank = true
+								}
+								break
+							}
+						}
+					}
+				}
+
+				if prefixAdvanced || limitShrank || sizeExceeded || cp.ctx.Err() != nil {
+					cond.Broadcast()
+				}
 				mu.Unlock()
+
+				if sendSizeErr {
+					err := &internalServerError{errcodeResponseTooLarge, errMsgResponseTooLarge}
+					callBuffer.respondWithError(cp.ctx, h.conn, err)
+				}
 			}
 		}()
 	}

@@ -4701,6 +4701,7 @@ func (bc *BlockChain) ValidateTransaction(tx *types.Transaction) error {
 	if err != nil {
 		return fmt.Errorf("open head state for tx validation: %w", err)
 	}
+	statedb.SetShortLivedReadView()
 	// VERSION_4_7_1 (value 27) swaps the multi-sig dedup key from raw
 	// signature bytes to recovered address. For pool admission we use the
 	// chain head's prev-block time + maintenance interval to evaluate it.

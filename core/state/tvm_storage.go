@@ -221,7 +221,10 @@ func (s *StateDB) ReadLegacyTVMStorageSlot(addr tcommon.Address, slot tcommon.Ha
 	if obj == nil || obj.deleted {
 		return javaStorageRowKey(addr, slot, nil), tcommon.Hash{}, nil, false, false, false, nil
 	}
-	key = s.storageRowKeyForObject(obj, slot)
+	key, okKey := s.resolveStorageRowKeyForObject(obj, slot)
+	if !okKey {
+		return tcommon.Hash{}, tcommon.Hash{}, nil, false, false, false, s.Error()
+	}
 	value, beforeNon32, hasBefore, before32, exists, err = s.readLegacyTVMStorageRowForObject(obj, addr, slot, key)
 	return key, value, beforeNon32, hasBefore, before32, exists, err
 }

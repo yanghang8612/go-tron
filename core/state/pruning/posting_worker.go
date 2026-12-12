@@ -57,6 +57,12 @@ const (
 	v4EpochDropRetryBackoff           = 10 * time.Second
 )
 
+const (
+	postingCompactFamilyV3 uint8 = 1 << iota
+	postingCompactFamilyV4
+	postingCompactFamilyDirectory
+)
+
 // ErrPostingCompactSliceEmpty may be returned by PostingPruneWorkerConfig.CompactSlice
 // to report that a slice had zero SST bytes on disk and required no compaction,
 // allowing the worker to advance within the same idle tick until at most one
@@ -98,39 +104,43 @@ type PostingPruneWorkerConfig struct {
 // PostingPruneWorker owns a single in-memory sweep. It never writes a manifest
 // or persistent cursor authority and must stop before the blockchain/database lifecycle.
 type PostingPruneWorker struct {
-	cfg                    PostingPruneWorkerConfig
-	ctx                    context.Context
-	cancel                 context.CancelFunc
-	done                   chan struct{}
-	mu                     sync.Mutex
-	started                bool
-	stopped                bool
-	target                 PostingPruneBoundary
-	rejected               PostingPruneBoundary
-	anchor                 common.Hash
-	cursor                 []byte
-	startCursor            []byte
-	pendingHintJump        bool
-	wrapped                bool
-	directoryPhase         bool
-	liveFilter             *rawdb.StateChangeLivePostingFilter
-	unregisterLiveFilter   func()
-	liveFilterReady        bool
-	sweepDeletedBytes      uint64
-	sweepV4RangeDeletes    uint64
-	v4EpochsDroppedThrough uint64
-	v4DropRetryEpoch       uint64
-	v4DropRetryAfter       time.Time
-	compactPending         bool
-	compactV4Only          bool
-	compactSliceIdx        int
-	compactSlices          []rawdb.PhysicalSpaceRange
-	chunksSinceHint        uint64
-	completed              uint64
-	gauges                 map[string]*metrics.Gauge
-	counts                 map[string]uint64
-	lastErrorLog           time.Time
-	nextDelay              time.Duration
+	cfg                        PostingPruneWorkerConfig
+	ctx                        context.Context
+	cancel                     context.CancelFunc
+	done                       chan struct{}
+	mu                         sync.Mutex
+	started                    bool
+	stopped                    bool
+	target                     PostingPruneBoundary
+	rejected                   PostingPruneBoundary
+	anchor                     common.Hash
+	cursor                     []byte
+	startCursor                []byte
+	pendingHintJump            bool
+	wrapped                    bool
+	directoryPhase             bool
+	liveFilter                 *rawdb.StateChangeLivePostingFilter
+	unregisterLiveFilter       func()
+	liveFilterReady            bool
+	sweepV3DeletedRows         uint64
+	sweepV3DeletedBytes        uint64
+	sweepDirectoryDeletedRows  uint64
+	sweepDirectoryDeletedBytes uint64
+	sweepV4RangeDeletes        uint64
+	v4EpochsDroppedThrough     uint64
+	v4DropRetryEpoch           uint64
+	v4DropRetryAfter           time.Time
+	compactPending             bool
+	compactFamilies            uint8
+	compactSlicesOwned         bool
+	compactSliceIdx            int
+	compactSlices              []rawdb.PhysicalSpaceRange
+	chunksSinceHint            uint64
+	completed                  uint64
+	gauges                     map[string]*metrics.Gauge
+	counts                     map[string]uint64
+	lastErrorLog               time.Time
+	nextDelay                  time.Duration
 }
 
 func NewPostingPruneWorker(cfg PostingPruneWorkerConfig) *PostingPruneWorker {
@@ -345,12 +355,46 @@ func (w *PostingPruneWorker) releaseLiveFilter() {
 	}
 }
 
+func postingCompactSlicesForFamilies(families uint8) []rawdb.PhysicalSpaceRange {
+	if families == 0 {
+		return nil
+	}
+	if families == postingCompactFamilyV4 {
+		v4Start, v4End := rawdb.StateHistoryPostingV4KeyspaceBounds()
+		return []rawdb.PhysicalSpaceRange{{
+			Name:  "state_change_posting_v4",
+			Start: v4Start,
+			End:   v4End,
+		}}
+	}
+	all := rawdb.StateHistoryPostingCompactSlices()
+	out := make([]rawdb.PhysicalSpaceRange, 0, len(all))
+	for _, s := range all {
+		switch s.Name {
+		case "state_change_posting":
+			if families&postingCompactFamilyV3 != 0 {
+				out = append(out, s)
+			}
+		case "state_change_posting_v4":
+			if families&postingCompactFamilyV4 != 0 {
+				out = append(out, s)
+			}
+		default:
+			if families&postingCompactFamilyDirectory != 0 {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
 func (w *PostingPruneWorker) clearCompaction() {
 	w.compactPending = false
 	w.compactSliceIdx = 0
-	if w.compactV4Only {
-		w.compactV4Only = false
+	w.compactFamilies = 0
+	if w.compactSlicesOwned {
 		w.compactSlices = nil
+		w.compactSlicesOwned = false
 	}
 	if g := w.gauges["compact/pending"]; g != nil {
 		g.Update(0)
@@ -365,7 +409,10 @@ func (w *PostingPruneWorker) clearSweep() {
 	w.pendingHintJump = false
 	w.wrapped = false
 	w.directoryPhase = false
-	w.sweepDeletedBytes = 0
+	w.sweepV3DeletedRows = 0
+	w.sweepV3DeletedBytes = 0
+	w.sweepDirectoryDeletedRows = 0
+	w.sweepDirectoryDeletedBytes = 0
 	w.sweepV4RangeDeletes = 0
 	w.chunksSinceHint = 0
 	w.releaseLiveFilter()
@@ -382,20 +429,32 @@ func (w *PostingPruneWorker) enterDirectoryPhase() {
 }
 
 func (w *PostingPruneWorker) finishSweep() {
-	deletedInSweep := w.sweepDeletedBytes
-	v4RangeDeletesInSweep := w.sweepV4RangeDeletes
+	var families uint8
+	if w.sweepV3DeletedRows > 0 || w.sweepV3DeletedBytes > 0 {
+		families |= postingCompactFamilyV3
+	}
+	if w.sweepV4RangeDeletes > 0 {
+		families |= postingCompactFamilyV4
+	}
+	if w.sweepDirectoryDeletedRows > 0 || w.sweepDirectoryDeletedBytes > 0 {
+		families |= postingCompactFamilyDirectory
+	}
 	w.completed = w.target.PrunedThrough
 	w.gauges["completed/block"].Update(prunerUintGauge(w.completed))
 	w.add("sweeps", 1)
 	log.Info("Bounded posting-only sweep completed", "prunedThrough", w.completed, "deletedLogicalBytes", w.counts["deleted/bytes"], "v4EpochsDropped", w.counts["v4/epochs_dropped"], "v4RangeDeletes", w.counts["v4/range_deletes"], "chunks", w.counts["chunks"], "directoryDeletedBytes", w.counts["directory/deleted_bytes"], "directoryChunks", w.counts["directory/chunks"])
 	w.clearSweep()
-	if w.cfg.CompactSlice != nil && (deletedInSweep > 0 || v4RangeDeletesInSweep > 0) {
+	if w.cfg.CompactSlice != nil && families != 0 {
+		if w.compactPending {
+			families |= w.compactFamilies
+		}
+		if len(w.compactSlices) == 0 || w.compactSlicesOwned {
+			w.compactSlices = postingCompactSlicesForFamilies(families)
+			w.compactSlicesOwned = true
+		}
+		w.compactFamilies = families
 		w.compactPending = true
 		w.compactSliceIdx = 0
-		if len(w.compactSlices) == 0 || w.compactV4Only {
-			w.compactV4Only = false
-			w.compactSlices = rawdb.StateHistoryPostingCompactSlices()
-		}
 		w.gauges["compact/pending"].Update(1)
 	}
 }
@@ -409,7 +468,12 @@ func (w *PostingPruneWorker) runCompactSlice(ctx context.Context) error {
 		return nil
 	}
 	if len(w.compactSlices) == 0 {
-		w.compactSlices = rawdb.StateHistoryPostingCompactSlices()
+		families := w.compactFamilies
+		if families == 0 {
+			families = postingCompactFamilyV3 | postingCompactFamilyV4 | postingCompactFamilyDirectory
+		}
+		w.compactSlices = postingCompactSlicesForFamilies(families)
+		w.compactSlicesOwned = true
 	}
 	for w.compactSliceIdx < len(w.compactSlices) {
 		if err := ctx.Err(); err != nil {
@@ -439,9 +503,10 @@ func (w *PostingPruneWorker) runCompactSlice(ctx context.Context) error {
 	if w.compactSliceIdx >= len(w.compactSlices) {
 		w.compactPending = false
 		w.compactSliceIdx = 0
-		if w.compactV4Only {
-			w.compactV4Only = false
+		w.compactFamilies = 0
+		if w.compactSlicesOwned {
 			w.compactSlices = nil
+			w.compactSlicesOwned = false
 		}
 		w.gauges["compact/pending"].Update(0)
 		w.add("compact/passes", 1)
@@ -507,7 +572,10 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 		w.startCursor = nil
 		w.pendingHintJump = false
 		w.cursor = nil
-		w.sweepDeletedBytes = 0
+		w.sweepV3DeletedRows = 0
+		w.sweepV3DeletedBytes = 0
+		w.sweepDirectoryDeletedRows = 0
+		w.sweepDirectoryDeletedBytes = 0
 		w.sweepV4RangeDeletes = 0
 		w.chunksSinceHint = 0
 		if w.cfg.LoadCursorHint != nil {
@@ -643,7 +711,8 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 		}
 		w.anchor = out.Anchor
 		w.cursor = append(w.cursor[:0], out.Result.NextCursor...)
-		w.sweepDeletedBytes += out.Result.BytesDeleted
+		w.sweepDirectoryDeletedRows += out.Result.RowsDeleted
+		w.sweepDirectoryDeletedBytes += out.Result.BytesDeleted
 		w.add("directory/chunks", 1)
 		w.add("directory/scanned_rows", out.Result.RowsScanned)
 		w.add("directory/scanned_bytes", out.Result.BytesScanned)
@@ -663,7 +732,8 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 	if w.pendingHintJump {
 		w.pendingHintJump = false
 		w.anchor = out.Anchor
-		w.sweepDeletedBytes += out.Result.BytesDeleted
+		w.sweepV3DeletedRows += out.Result.RowsDeleted
+		w.sweepV3DeletedBytes += out.Result.BytesDeleted
 		w.sweepV4RangeDeletes += out.Result.V4RangeDeletes
 		w.add("chunks", 1)
 		w.add("deleted/rows", out.Result.RowsDeleted)
@@ -699,7 +769,8 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 	}
 	w.anchor = out.Anchor
 	w.cursor = append(w.cursor[:0], out.Result.NextCursor...)
-	w.sweepDeletedBytes += out.Result.BytesDeleted
+	w.sweepV3DeletedRows += out.Result.RowsDeleted
+	w.sweepV3DeletedBytes += out.Result.BytesDeleted
 	w.sweepV4RangeDeletes += out.Result.V4RangeDeletes
 	w.add("chunks", 1)
 	w.add("deleted/rows", out.Result.RowsDeleted)
@@ -819,17 +890,18 @@ func (w *PostingPruneWorker) runDropV4Epochs(ctx context.Context, boundary Posti
 			"endEpoch", latestExpiredEndEpoch,
 			"epochsDropped", out.Result.V4EpochsDropped,
 			"elapsed", elapsed)
-		if w.cfg.CompactSlice != nil && w.target.PrunedThrough == 0 && !w.compactPending {
-			v4Start, v4End := rawdb.StateHistoryPostingV4KeyspaceBounds()
-			w.compactV4Only = true
-			w.compactSlices = []rawdb.PhysicalSpaceRange{{
-				Name:  "state_change_posting_v4",
-				Start: v4Start,
-				End:   v4End,
-			}}
-			w.compactPending = true
-			w.compactSliceIdx = 0
-			w.gauges["compact/pending"].Update(1)
+		if w.cfg.CompactSlice != nil && w.target.PrunedThrough == 0 {
+			if !w.compactPending {
+				w.compactFamilies = postingCompactFamilyV4
+				w.compactSlices = postingCompactSlicesForFamilies(postingCompactFamilyV4)
+				w.compactSlicesOwned = true
+				w.compactPending = true
+				w.compactSliceIdx = 0
+				w.gauges["compact/pending"].Update(1)
+			} else if w.compactSlicesOwned && w.compactFamilies&postingCompactFamilyV4 == 0 {
+				w.compactFamilies |= postingCompactFamilyV4
+				w.compactSlices = append(w.compactSlices, postingCompactSlicesForFamilies(postingCompactFamilyV4)...)
+			}
 		}
 	}
 	return nil

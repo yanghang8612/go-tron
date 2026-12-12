@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -939,4 +940,172 @@ func TestP4FastPathsConcurrentReadersRace(t *testing.T) {
 	if generic != 0 || len(unrouted) != 0 {
 		t.Fatalf("concurrent readers triggered unrouted cold scans: generic=%d unrouted=%+v", generic, unrouted)
 	}
+}
+
+func TestCorruptContractMetadataFallbackAndErrorIsolation(t *testing.T) {
+	t.Run("corrupt_head_falls_back_to_valid_history", func(t *testing.T) {
+		f := newHistoryFixture(t)
+		addr := testAddr(0xE4)
+		slot := tcommon.Hash{31: 2}
+		want := tcommon.Hash{31: 0x37}
+
+		f.applyBlock(tcommon.Hash{1}, func(s *StateDB) {
+			s.CreateAccount(addr, corepb.AccountType_Contract)
+			s.SetContract(addr, &contractpb.SmartContract{
+				ContractAddress: addr.Bytes(),
+				Version:         1,
+				TrxHash:         bytes.Repeat([]byte{0x44}, 32),
+			})
+			s.SetState(addr, slot, want)
+		})
+		f.applyBlock(tcommon.Hash{2}, func(s *StateDB) {
+			if err := s.SetAccountKV(addr, kvdomains.ContractMetadata, contractMetaKVKey, []byte{0xff, 0xff}); err != nil {
+				t.Fatal(err)
+			}
+		})
+
+		cold := newP4ColdHistoryFromFixture(t, f)
+		db, r := openHistoricalStateDB(t, f, cold, 1)
+
+		if gotR, errR := r.StorageAt(addr, slot, 1); errR != nil || gotR != want {
+			t.Fatalf("StorageAt(block 1) = %x, %v; want %x, nil", gotR, errR, want)
+		}
+		if got := db.GetState(addr, slot); got != want {
+			t.Fatalf("GetState(block 1) = %x, want %x (dbErr=%v)", got, want, db.Error())
+		}
+		if db.Error() != nil {
+			t.Fatalf("GetState(block 1) unexpected db.Error() = %v", db.Error())
+		}
+		if strict, err := db.GetStateStrict(addr, slot); err != nil || strict != want {
+			t.Fatalf("GetStateStrict(block 1) = %x, %v; want %x, nil", strict, err, want)
+		}
+		// Head itself (block 2) still surfaces the decode error.
+		if gotHead, errHead := r.StorageAt(addr, slot, 2); errHead == nil || gotHead != (tcommon.Hash{}) {
+			t.Fatalf("StorageAt(head block 2) = %x, %v; want zero + decode error", gotHead, errHead)
+		}
+	})
+
+	t.Run("corrupt_historical_metadata_surfaces_error_without_poisoning_storage_cache", func(t *testing.T) {
+		f := newHistoryFixture(t)
+		addr := testAddr(0xE5)
+		slot := tcommon.Hash{31: 3}
+		want := tcommon.Hash{31: 0x37}
+
+		f.applyBlock(tcommon.Hash{1}, func(s *StateDB) {
+			s.CreateAccount(addr, corepb.AccountType_Contract)
+			s.SetContract(addr, &contractpb.SmartContract{
+				ContractAddress: addr.Bytes(),
+				Version:         1,
+				TrxHash:         bytes.Repeat([]byte{0x55}, 32),
+			})
+			s.SetState(addr, slot, want)
+		})
+		f.applyBlock(tcommon.Hash{2}, func(s *StateDB) {
+			if err := s.SetAccountKV(addr, kvdomains.ContractMetadata, contractMetaKVKey, []byte{0xff, 0xff}); err != nil {
+				t.Fatal(err)
+			}
+		})
+		f.applyBlock(tcommon.Hash{3}, func(*StateDB) {})
+
+		cold := newP4ColdHistoryFromFixture(t, f)
+		// Block 2 (< head=3) has corrupt historical metadata itself.
+		db, r := openHistoricalStateDB(t, f, cold, 2)
+
+		gotR, errR := r.StorageAt(addr, slot, 2)
+		if errR == nil || !strings.Contains(errR.Error(), "decode contract metadata") {
+			t.Fatalf("StorageAt(corrupt block 2) = %x, %v; want decode contract metadata error", gotR, errR)
+		}
+
+		got := db.GetState(addr, slot)
+		if got != (tcommon.Hash{}) {
+			t.Fatalf("GetState(corrupt block 2) = %x, want zero", got)
+		}
+		if db.Error() == nil {
+			t.Fatal("GetState(corrupt block 2) swallowed metadata decode error; want db.Error() != nil")
+		}
+		obj := db.stateObjects[addr]
+		if obj == nil {
+			t.Fatal("expected stateObject loaded")
+		}
+		if obj.storageKeyLayoutCached {
+			t.Fatal("GetState poisoned obj.storageKeyLayoutCached = true on metadata decode error")
+		}
+		if _, poisoned := obj.storage[slot]; poisoned {
+			t.Fatal("GetState poisoned obj.storage[slot] on metadata decode error")
+		}
+
+		// Subsequent GetStateStrict on the same StateDB must still surface the decode
+		// error rather than returning a poisoned zero with err == nil.
+		strict, strictErr := db.GetStateStrict(addr, slot)
+		if strictErr == nil || strict != (tcommon.Hash{}) {
+			t.Fatalf("GetStateStrict after failed GetState = %x, %v; want zero + error", strict, strictErr)
+		}
+	})
+
+	t.Run("corrupt_live_metadata_records_error_without_poisoning", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			bad  []byte
+		}{
+			{name: "corrupt_bytes", bad: []byte{0xff, 0xff}},
+			{name: "empty_bytes", bad: []byte{}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sdb := newTestStateDB(t)
+				addr := testAddr(0xE6)
+				slot := tcommon.Hash{31: 4}
+				sdb.CreateAccount(addr, corepb.AccountType_Contract)
+				sdb.SetContract(addr, &contractpb.SmartContract{
+					ContractAddress: addr.Bytes(),
+					Version:         1,
+					TrxHash:         bytes.Repeat([]byte{0x66}, 32),
+				})
+				sdb.SetState(addr, slot, tcommon.Hash{31: 0x37})
+				if _, err := sdb.Commit(); err != nil {
+					t.Fatal(err)
+				}
+				if err := sdb.SetAccountKV(addr, kvdomains.ContractMetadata, contractMetaKVKey, tc.bad); err != nil {
+					t.Fatal(err)
+				}
+				root, err := sdb.Commit()
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				// GetContractVersion -> contractStorageLayout must record error.
+				viewVer, err := New(root, sdb.db)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ver, ok := viewVer.GetContractVersion(addr); ok || ver != 0 {
+					t.Fatalf("GetContractVersion on %s = (%d, %v), want (0, false)", tc.name, ver, ok)
+				}
+				if viewVer.Error() == nil {
+					t.Fatalf("GetContractVersion on %s swallowed metadata error", tc.name)
+				}
+
+				// GetState must record error and not poison obj.storageKeyLayoutCached or obj.storage.
+				viewState, err := New(root, sdb.db)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = viewState.GetState(addr, slot)
+				if viewState.Error() == nil {
+					t.Fatalf("GetState on %s swallowed metadata error", tc.name)
+				}
+				obj := viewState.stateObjects[addr]
+				if obj == nil || obj.storageKeyLayoutCached {
+					t.Fatalf("GetState on %s poisoned storageKeyLayoutCached", tc.name)
+				}
+				if _, poisoned := obj.storage[slot]; poisoned {
+					t.Fatalf("GetState on %s poisoned obj.storage[slot]", tc.name)
+				}
+				if len(tc.bad) > 0 {
+					if _, strictErr := viewState.GetStateStrict(addr, slot); strictErr == nil {
+						t.Fatalf("GetStateStrict on %s returned nil error after failed GetState", tc.name)
+					}
+				}
+			})
+		}
+	})
 }
