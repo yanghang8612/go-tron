@@ -446,8 +446,7 @@ func refreshSystemHistoryRoutingWithLimitsContext(ctx context.Context, dir strin
 	pendingScope := pendingOutputScopeFromContext(ctx)
 	defer releasePending()
 	cleanupCreated := func() {
-		created := pendingScope.CreatedCandidates()
-		releasePending()
+		created := pendingScope.ReleaseForCleanup()
 		failedCleanup.AddCandidates(manifest, created...)
 	}
 	stats, ref, built, err := buildAdaptiveSystemHistoryRouting(ctx, dir, manifest, old, limit, startTx, limits)

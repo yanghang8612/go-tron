@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 )
 
 var testBeforeRetiredPruneRemoveHook func(canonRoot, physPath string)
@@ -25,8 +24,10 @@ type PruneRetiredSegmentFilesResult struct {
 }
 
 type RetiredSegmentFile struct {
-	Path string
-	Size uint64
+	Path     string
+	Size     uint64
+	physPath string
+	fp       verifiedSnapshotFileFingerprint
 }
 
 type RetiredSegmentFileInspection struct {
@@ -127,6 +128,13 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 	if err != nil {
 		return nil, err
 	}
+	rootInfo, rootErr := os.Lstat(canonRoot)
+	if rootErr != nil {
+		return nil, rootErr
+	}
+	if !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("snapshots: snapshot root %q is not a physical directory", canonRoot)
+	}
 	// Read manifest.json ONCE into a single immutable byte snapshot and derive
 	// the digest, inspected manifest, and staging retirement identities from
 	// that exact snapshot (eliminating multi-read A -> B -> A mismatch).
@@ -151,6 +159,11 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 		FilesSkippedPublished: inspection.FilesSkippedPublished,
 	}
 	if len(inspection.PresentFiles) == 0 {
+		// Retry any previously failed nested-directory fsyncs even when all
+		// already-unlinked retired files now report ENOENT.
+		if syncErr := flushDeletedDirsWithSync(canonRoot, nil, syncDir); syncErr != nil {
+			return result, fmt.Errorf("snapshots: sync retired prune directory: %w", syncErr)
+		}
 		return result, nil
 	}
 
@@ -278,21 +291,47 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 		logParent := filepath.Clean(filepath.Dir(filepath.Join(canonRoot, filepath.FromSlash(normRel))))
 		deletedDirs[logParent] = struct{}{}
 	}
-	verifyBeforeRemove := func(relPath, wantPhys string) bool {
+	// verifyBeforeRemove runs AFTER beginEvictImmutableReadCachesForPath and
+	// immediately before os.Remove. Returns (ok, missing).
+	verifyBeforeRemove := func(relPath, normRel, wantPhys string, wantFP verifiedSnapshotFileFingerprint) (bool, bool) {
+		if hook := testAfterEvictBeforeRemoveHook; hook != nil {
+			hook(canonRoot, normRel, wantPhys)
+		}
 		if hook := testBeforeRetiredPruneRemoveHook; hook != nil {
 			hook(canonRoot, wantPhys)
 		}
+		if curCanon, rErr := resolveSnapshotRootStrict(dir); rErr != nil || curCanon != canonRoot {
+			return false, false
+		}
+		if curRoot, rErr := os.Lstat(canonRoot); rErr != nil || !curRoot.IsDir() || curRoot.Mode()&os.ModeSymlink != 0 || !os.SameFile(rootInfo, curRoot) {
+			return false, false
+		}
 		dirsOK, dirErr := verifySnapshotDirBindings(canonRoot, allBindings)
 		if dirErr != nil || !dirsOK {
-			return false
+			return false, false
 		}
 		_, _, curPhys, pathErr := resolveValidatedSnapshotPath(canonRoot, relPath)
-		return pathErr == nil && curPhys == wantPhys
+		if pathErr != nil || curPhys != wantPhys {
+			return false, false
+		}
+		curInfo, statErr := os.Lstat(wantPhys)
+		if os.IsNotExist(statErr) {
+			return false, true
+		}
+		if statErr != nil || !curInfo.Mode().IsRegular() {
+			return false, false
+		}
+		if wantFP.info != nil && !snapshotFileIdentityMatches(wantFP, snapshotFileFingerprint(curInfo)) {
+			return false, false
+		}
+		return true, false
 	}
 
+	var loopErr error
 	for _, file := range inspection.PresentFiles {
 		if err := ctx.Err(); err != nil {
-			return result, err
+			loopErr = err
+			break
 		}
 		if _, activeNow := liveActive[file.Path]; activeNow {
 			result.FilesSkippedActive++
@@ -304,7 +343,14 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 		}
 		normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, file.Path)
 		if pathErr != nil {
-			return result, fmt.Errorf("snapshots: validate retired segment %q before remove: %w", file.Path, pathErr)
+			loopErr = fmt.Errorf("snapshots: validate retired segment %q before remove: %w", file.Path, pathErr)
+			break
+		}
+		// Reject any tier-symlink substitution between inspection and deletion
+		// (e.g. tierB redirected to extC during syncDir or active verification).
+		if file.physPath != "" && physPath != file.physPath {
+			result.DeferredForReaders = true
+			continue
 		}
 		if _, activeNow := liveActivePhys[physPath]; activeNow {
 			result.FilesSkippedActive++
@@ -354,12 +400,17 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 					var missing bool
 					var bindingChanged bool
 					removed, err := withColdGCLeases(binding.manager, ids, func() error {
-						if !verifyBeforeRemove(file.Path, physPath) {
+						finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
+						defer finishEvict()
+						ok, gone := verifyBeforeRemove(file.Path, normRel, physPath, file.fp)
+						if gone {
+							missing = true
+							return nil
+						}
+						if !ok {
 							bindingChanged = true
 							return nil
 						}
-						finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
-						defer finishEvict()
 						if err := os.Remove(physPath); err != nil {
 							if os.IsNotExist(err) {
 								missing = true
@@ -391,12 +442,17 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 					return nil
 				}
 			}
-			if !verifyBeforeRemove(file.Path, physPath) {
+			finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
+			defer finishEvict()
+			ok, gone := verifyBeforeRemove(file.Path, normRel, physPath, file.fp)
+			if gone {
+				result.FilesMissing++
+				return nil
+			}
+			if !ok {
 				result.DeferredForReaders = true
 				return nil
 			}
-			finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
-			defer finishEvict()
 			if err := os.Remove(physPath); err != nil {
 				if os.IsNotExist(err) {
 					result.FilesMissing++
@@ -410,20 +466,19 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 			result.DeletedPaths = append(result.DeletedPaths, file.Path)
 			return nil
 		}(); err != nil {
-			return result, err
+			loopErr = err
+			break
 		}
 	}
-	if len(deletedDirs) > 0 {
-		dirs := make([]string, 0, len(deletedDirs))
-		for d := range deletedDirs {
-			dirs = append(dirs, d)
+	if syncErr := flushDeletedDirsWithSync(canonRoot, deletedDirs, syncDir); syncErr != nil {
+		wrappedSync := fmt.Errorf("snapshots: sync retired prune directory: %w", syncErr)
+		if loopErr != nil {
+			return result, errors.Join(loopErr, wrappedSync)
 		}
-		sort.Strings(dirs)
-		for _, d := range dirs {
-			if err := syncDir(d); err != nil {
-				return result, fmt.Errorf("snapshots: sync retired prune directory %q: %w", d, err)
-			}
-		}
+		return result, wrappedSync
+	}
+	if loopErr != nil {
+		return result, loopErr
 	}
 	return result, nil
 }
@@ -552,7 +607,12 @@ func inspectRetiredSegmentFilesFromManifest(ctx context.Context, dir string, man
 		result.FilesPresent++
 		size := uint64(stat.Size())
 		result.BytesPresent += size
-		result.PresentFiles = append(result.PresentFiles, RetiredSegmentFile{Path: ref.Path, Size: size})
+		result.PresentFiles = append(result.PresentFiles, RetiredSegmentFile{
+			Path:     ref.Path,
+			Size:     size,
+			physPath: physPath,
+			fp:       snapshotFileFingerprint(stat),
+		})
 	}
 	// Full companion verification is a deletion gate, not a periodic scrub.
 	// SnapshotLifecycle calls this after every bounded catch-up build, so doing

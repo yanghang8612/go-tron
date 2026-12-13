@@ -2462,8 +2462,7 @@ func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir stri
 		built bool
 	)
 	cleanupCreated := func() {
-		created := pendingScope.CreatedCandidates()
-		releasePending()
+		created := pendingScope.ReleaseForCleanup()
 		failedCleanup.AddCandidates(manifest, created...)
 	}
 	if canRunPriority1 {

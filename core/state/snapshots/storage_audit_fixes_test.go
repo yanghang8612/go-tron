@@ -8502,8 +8502,9 @@ func TestStorage11_12_Round10_ComprehensiveVerification(t *testing.T) {
 			t.Fatal("expected Runner A to hold pending latest cut 10")
 		}
 		runnerA.pendingLatestMu.Lock()
-		cutACreated := make([]SegmentRef, 0, len(runnerA.pendingLatest.created))
-		for _, cand := range runnerA.pendingLatest.created {
+		cutACands := runnerA.pendingLatest.pending.CreatedCandidates()
+		cutACreated := make([]SegmentRef, 0, len(cutACands))
+		for _, cand := range cutACands {
 			cutACreated = append(cutACreated, cand.ref)
 		}
 		runnerA.pendingLatestMu.Unlock()
@@ -9706,8 +9707,9 @@ func TestStorage11_12_Round10_ComprehensiveVerification(t *testing.T) {
 				t.Fatalf("prepare deferred latest cut: built=%v deferred=%v err=%v", built, deferred, err)
 			}
 			r.pendingLatestMu.Lock()
-			created := make([]SegmentRef, 0, len(r.pendingLatest.created))
-			for _, cand := range r.pendingLatest.created {
+			createdCands := r.pendingLatest.pending.CreatedCandidates()
+			created := make([]SegmentRef, 0, len(createdCands))
+			for _, cand := range createdCands {
 				created = append(created, cand.ref)
 			}
 			r.pendingLatestMu.Unlock()
@@ -11028,7 +11030,7 @@ func TestStorage11_12_Round11_ComprehensiveVerification(t *testing.T) {
 			t.Fatalf("prepare deferred cut A: built=%v deferred=%v err=%v", built, deferred, err)
 		}
 		runnerA.pendingLatestMu.Lock()
-		createdA := append([]builtOutputCleanupCandidate(nil), runnerA.pendingLatest.created...)
+		createdA := runnerA.pendingLatest.pending.CreatedCandidates()
 		runnerA.pendingLatestMu.Unlock()
 		if len(createdA) == 0 {
 			t.Fatal("expected createdA to be non-empty")
@@ -12743,21 +12745,6 @@ func TestStorage11_12_Round12_ComprehensiveVerification(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(cbDir, "history"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		for i := 0; i < 4; i++ {
-			rel := fmt.Sprintf("history/cb-fill-%d.seg", i)
-			data := []byte(fmt.Sprintf("cb-fill-%d", i))
-			tmp := filepath.Join(cbDir, fmt.Sprintf(".cb-fill-%d.tmp", i))
-			if err := os.WriteFile(tmp, data, 0o644); err != nil {
-				t.Fatal(err)
-			}
-			sz, cs, fp, stable, err := hashImmutableSnapshotFileWithFingerprint(tmp)
-			if err != nil || !stable {
-				t.Fatalf("cb fill %d: stable=%v err=%v", i, stable, err)
-			}
-			if _, err := installImmutableSnapshotFileWithAuth(cbDir, rel, tmp, sz, cs, nil, "", &fp); err != nil {
-				t.Fatal(err)
-			}
-		}
 		cbDB := rawdb.NewMemoryDatabase()
 		defer cbDB.Close()
 		cbOwner := coldBuilderOwner(0xD8)
@@ -12782,22 +12769,49 @@ func TestStorage11_12_Round12_ComprehensiveVerification(t *testing.T) {
 			HistoryDataset:     SegmentDatasetStateDomainChange,
 			HistoryCatchupMode: HistoryCatchupThroughput,
 		})
-		hashMu.Lock()
-		hashesByFile = make(map[string]int)
-		hashMu.Unlock()
-		beforeCBHashes := verifiedStatFallbackHashes.Load()
+		cbHistDirPhys := canonicalSnapshotPath(filepath.Join(cbDir, "history"))
+		cbRootPhys := canonicalSnapshotPath(cbDir)
+		var beforeCBHashes uint64
+		cbHookFired := false
+		prevCBHook := testBeforeColdPublicationHook
+		testBeforeColdPublicationHook = func(pubDir string) {
+			if canonicalSnapshotPath(pubDir) != cbRootPhys {
+				return
+			}
+			cbHookFired = true
+			// Force known fingerprint-cache misses immediately before cold publication
+			// so publication MUST execute exactly one fallback hash per built file and
+			// one output-directory sync (zero skipping AND zero duplicate hashing/syncing).
+			pendingSnapshotOutputs.mu.Lock()
+			delete(pendingSnapshotOutputs.verifiedStat, normalizeImmutableReadCacheDir(pubDir))
+			pendingSnapshotOutputs.mu.Unlock()
+			hashMu.Lock()
+			hashesByFile = make(map[string]int)
+			hashMu.Unlock()
+			syncMu.Lock()
+			dirSyncs = make(map[string]int)
+			syncMu.Unlock()
+			beforeCBHashes = verifiedStatFallbackHashes.Load()
+		}
 		cbRes, err := cbRunner.OnePass()
-		if err != nil || !cbRes.Built {
+		testBeforeColdPublicationHook = prevCBHook
+		if err != nil || !cbRes.Built || len(cbRes.Segments) == 0 {
 			t.Fatalf("cold builder OnePass: res=%+v err=%v", cbRes, err)
 		}
-		if got := verifiedStatFallbackHashes.Load() - beforeCBHashes; got > uint64(len(cbRes.Segments)) {
-			t.Fatalf("expected at most %d fallback publication hashes in cold builder (zero duplicate verify), got %d", len(cbRes.Segments), got)
+		if !cbHookFired {
+			t.Fatal("expected testBeforeColdPublicationHook to fire before cold publication")
+		}
+		if got := verifiedStatFallbackHashes.Load() - beforeCBHashes; got != uint64(len(cbRes.Segments)) {
+			t.Fatalf("expected exactly %d fallback publication hashes in cold builder, got %d", len(cbRes.Segments), got)
 		}
 		for _, seg := range cbRes.Segments {
 			phys := canonicalSnapshotPath(filepath.Join(cbDir, seg.Path))
-			if got := hashesByFile[phys]; got > 1 {
-				t.Fatalf("expected cold builder file %q hashed at most once, got %d", seg.Path, got)
+			if got := hashesByFile[phys]; got != 1 {
+				t.Fatalf("expected cold builder file %q hashed exactly once during publication, got %d", seg.Path, got)
 			}
+		}
+		if got := dirSyncs[cbHistDirPhys]; got != 1 {
+			t.Fatalf("expected exactly 1 history dir sync during cold builder publication (no duplicate sync), got %d", got)
 		}
 	})
 }
@@ -12842,23 +12856,23 @@ func TestStorage11_12_Round13_ComprehensiveVerification(t *testing.T) {
 		// Trio A is PRESENT on disk; Trio B has IDENTICAL bytes/range/checksums
 		// (same contentID!) at different paths and is UNLINKED on disk!
 		for name, b := range map[string][]byte{
-			"state-1-1.seg": segData,
-			"state-1-1.idx": idxData,
-			"state-1-1.kv":  accData,
+			"state-domain-change-1-1.seg": segData,
+			"state-domain-change-1-1.idx": idxData,
+			"state-domain-change-1-1.kv":  accData,
 		} {
 			if err := os.WriteFile(filepath.Join(dir, "history-a", name), b, 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}
 		trioA := []SegmentRef{
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 1, ToTxNum: 1, Path: "history-a/state-1-1.seg", Size: uint64(len(segData)), Checksum: checksumBytes(segData)},
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentInverted, FromTxNum: 1, ToTxNum: 1, Path: "history-a/state-1-1.idx", Size: uint64(len(idxData)), Checksum: checksumBytes(idxData)},
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccessor, FromTxNum: 1, ToTxNum: 1, Path: "history-a/state-1-1.kv", Size: uint64(len(accData)), Checksum: checksumBytes(accData)},
+			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 1, ToTxNum: 1, Path: "history-a/state-domain-change-1-1.seg", Size: uint64(len(segData)), Checksum: checksumBytes(segData)},
+			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentInverted, FromTxNum: 1, ToTxNum: 1, Path: "history-a/state-domain-change-1-1.idx", Size: uint64(len(idxData)), Checksum: checksumBytes(idxData)},
+			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccessor, FromTxNum: 1, ToTxNum: 1, Path: "history-a/state-domain-change-1-1.kv", Size: uint64(len(accData)), Checksum: checksumBytes(accData)},
 		}
 		trioB := []SegmentRef{
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 1, ToTxNum: 1, Path: "history-b/state-1-1.seg", Size: uint64(len(segData)), Checksum: checksumBytes(segData)},
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentInverted, FromTxNum: 1, ToTxNum: 1, Path: "history-b/state-1-1.idx", Size: uint64(len(idxData)), Checksum: checksumBytes(idxData)},
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccessor, FromTxNum: 1, ToTxNum: 1, Path: "history-b/state-1-1.kv", Size: uint64(len(accData)), Checksum: checksumBytes(accData)},
+			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 1, ToTxNum: 1, Path: "history-b/state-domain-change-1-1.seg", Size: uint64(len(segData)), Checksum: checksumBytes(segData)},
+			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentInverted, FromTxNum: 1, ToTxNum: 1, Path: "history-b/state-domain-change-1-1.idx", Size: uint64(len(idxData)), Checksum: checksumBytes(idxData)},
+			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccessor, FromTxNum: 1, ToTxNum: 1, Path: "history-b/state-domain-change-1-1.kv", Size: uint64(len(accData)), Checksum: checksumBytes(accData)},
 		}
 		idA, err := historyStagingTrioID([3]SegmentRef{trioA[0], trioA[1], trioA[2]})
 		if err != nil {
@@ -12936,7 +12950,7 @@ func TestStorage11_12_Round13_ComprehensiveVerification(t *testing.T) {
 		if err := PublishManifest(dir, m2); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Remove(filepath.Join(dir, "history-a", "state-1-1.kv")); err != nil {
+		if err := os.Remove(filepath.Join(dir, "history-a", "state-domain-change-1-1.kv")); err != nil {
 			t.Fatal(err)
 		}
 		partialDrop := NewManifestForChain(0, 0, nil, chain)
@@ -12979,9 +12993,15 @@ func TestStorage11_12_Round13_ComprehensiveVerification(t *testing.T) {
 			if err := PublishManifest(dir, m); err != nil {
 				t.Fatal(err)
 			}
+			var retargetErr error
 			retargetTierA := func() {
-				_ = os.Remove(filepath.Join(dir, "tierA"))
-				_ = os.Symlink(ext2, filepath.Join(dir, "tierA"))
+				if err := os.Remove(filepath.Join(dir, "tierA")); err != nil {
+					retargetErr = err
+					return
+				}
+				if err := os.Symlink(ext2, filepath.Join(dir, "tierA")); err != nil {
+					retargetErr = err
+				}
 			}
 			retargeted := false
 			syncFn := func(d string) error {
@@ -13006,6 +13026,9 @@ func TestStorage11_12_Round13_ComprehensiveVerification(t *testing.T) {
 			if err != nil {
 				t.Fatalf("pruneRetiredSegmentFiles (retargetInSync=%v): %v", retargetInSync, err)
 			}
+			if !retargeted || retargetErr != nil {
+				t.Fatalf("expected tierA retarget to succeed: retargeted=%v err=%v", retargeted, retargetErr)
+			}
 			if res.FilesDeleted != 0 {
 				t.Fatalf("retargetInSync=%v deleted newly-active file! res=%+v", retargetInSync, res)
 			}
@@ -13029,31 +13052,41 @@ func TestStorage11_12_Round13_ComprehensiveVerification(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(dir, "latest"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		// (a) Binary latest segment leaf symlink rejected by OpenLatestSegment AND checkSegmentFileMetadataContext!
+		// (a) Real binary latest segment (.seg, NOT .bin JSON!) leaf symlink rejected by
+		// OpenLatestSegment, checkLatestBinarySegmentContext, AND checkSegmentFileMetadataContext!
 		binRef, err := WriteLatestSegment(dir, SegmentRef{
-			Dataset: SegmentDatasetAccountLatest, Kind: SegmentLatest, FromTxNum: 1, ToTxNum: 1, Path: "latest/real.bin",
+			Dataset: SegmentDatasetAccountLatest, Kind: SegmentLatest, FromTxNum: 1, ToTxNum: 1, Path: "latest/real.seg",
 		}, []LatestEntry{{Key: owner.AccountID().Bytes(), Value: []byte("r13-binary-leaf")}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Symlink(filepath.Join(dir, binRef.Path), filepath.Join(dir, "latest", "link.bin")); err != nil {
+		if !isLatestBinarySegmentPath(binRef.Path) {
+			t.Fatalf("expected binary latest .seg path, got %q", binRef.Path)
+		}
+		realAbs := filepath.Join(dir, binRef.Path)
+		rawBin, err := os.ReadFile(realAbs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rawBin) < len(latestBinarySegmentMagic) || !bytes.Equal(rawBin[:len(latestBinarySegmentMagic)], latestBinarySegmentMagic[:]) {
+			t.Fatalf("expected real binary latest segment magic %x, got %x", latestBinarySegmentMagic, rawBin[:min(len(rawBin), 8)])
+		}
+		if err := os.Symlink(realAbs, filepath.Join(dir, "latest", "link.seg")); err != nil {
 			t.Skipf("symlink unsupported: %v", err)
 		}
 		symBinRef := binRef
-		symBinRef.Path = "latest/link.bin"
+		symBinRef.Path = "latest/link.seg"
 		if _, err := OpenLatestSegment(dir, symBinRef); err == nil || !strings.Contains(err.Error(), "symlink") {
-			t.Fatalf("expected OpenLatestSegment to reject binary leaf symlink, got: %v", err)
+			t.Fatalf("expected OpenLatestSegment to reject binary .seg leaf symlink, got: %v", err)
+		}
+		if err := checkLatestBinarySegmentContext(ctx, dir, symBinRef); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected checkLatestBinarySegmentContext to reject binary .seg leaf symlink, got: %v", err)
 		}
 		if err := checkSegmentFileMetadataContext(ctx, dir, symBinRef, true); err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Fatalf("expected checkSegmentFileMetadataContext to reject leaf symlink (not swallow error), got: %v", err)
 		}
 
 		// (b) Mid-hash replacement on latestBinaryFileMetadataContext / verifyLatestBinaryFileRefContext MUST return error!
-		realAbs := filepath.Join(dir, binRef.Path)
-		rawBin, err := os.ReadFile(realAbs)
-		if err != nil {
-			t.Fatal(err)
-		}
 		prevHook := testDuringImmutableFileHashHook
 		replaced := false
 		testDuringImmutableFileHashHook = func(abs string) {
@@ -13226,9 +13259,9 @@ func TestStorage11_12_Round13_ComprehensiveVerification(t *testing.T) {
 				Checksum: checksumBytes([]byte(fmt.Sprintf("ord-%d", i))),
 			})
 		}
-		// Plus 2 absent staged trios (6 refs) sorting after "a-ord/"!
+		// Plus 2 absent staged trios (6 refs) with registered binary history stems sorting after "a-ord/"!
 		for i := 1; i <= 2; i++ {
-			stem := fmt.Sprintf("history/st-%04d", i)
+			stem := fmt.Sprintf("history/state-domain-change-%04d-%04d", i, i)
 			retired = append(retired,
 				SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: uint64(i), ToTxNum: uint64(i), Path: stem + ".seg", Size: 8, Checksum: checksumBytes([]byte(stem + ".seg"))},
 				SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentInverted, FromTxNum: uint64(i), ToTxNum: uint64(i), Path: stem + ".idx", Size: 8, Checksum: checksumBytes([]byte(stem + ".idx"))},
@@ -13568,20 +13601,24 @@ func TestStorage11_12_Round13_ComprehensiveVerification(t *testing.T) {
 		owner := coldBuilderOwner(0xD6)
 		errSync := errors.New("injected standalone binary post-rename sync failure")
 
-		// (a) Standalone binary WriteLatestSegment (.bin) cleans up on post-rename sync error!
+		// (a) Standalone binary WriteLatestSegment (.seg -> writeLatestBinarySegmentInDir ->
+		// writeLatestBinaryFileInDir) cleans up on post-rename sync error, retains the
+		// failed dir-sync obligation until sync recovers, and drains cleanly on recovery!
 		prevSync := syncSnapshotOutputDirHook
+		sawBinaryWriteSync := false
 		syncSnapshotOutputDirHook = func(syncTarget string) error {
 			if strings.HasSuffix(filepath.ToSlash(syncTarget), "/latest") {
+				sawBinaryWriteSync = true
 				return errSync
 			}
 			return syncSnapshotDir(syncTarget)
 		}
 		_, err := WriteLatestSegment(dir, SegmentRef{
-			Dataset: SegmentDatasetAccountLatest, Kind: SegmentLatest, FromTxNum: 1, ToTxNum: 1, Path: "latest/bin-fail.bin",
+			Dataset: SegmentDatasetAccountLatest, Kind: SegmentLatest, FromTxNum: 1, ToTxNum: 1, Path: "latest/bin-fail.seg",
 		}, []LatestEntry{{Key: owner.AccountID().Bytes(), Value: []byte("r13-standalone-bin")}})
 		syncSnapshotOutputDirHook = prevSync
-		if !errors.Is(err, errSync) {
-			t.Fatalf("expected injected sync error on standalone .bin write, got: %v", err)
+		if !errors.Is(err, errSync) || !sawBinaryWriteSync {
+			t.Fatalf("expected injected sync error on standalone binary .seg write, sawSync=%v err=%v", sawBinaryWriteSync, err)
 		}
 		entries, err := os.ReadDir(filepath.Join(dir, "latest"))
 		if err != nil {
@@ -13589,6 +13626,15 @@ func TestStorage11_12_Round13_ComprehensiveVerification(t *testing.T) {
 		}
 		if len(entries) != 0 {
 			t.Fatalf("standalone binary latest writer leaked %d file(s) after post-rename sync failure", len(entries))
+		}
+		// R13-P2-03: Because cleanup dir-sync also failed while errSync was injected,
+		// the candidate stays queued until dir-sync recovers and drain completes!
+		if got := pendingAbandonedBuiltOutputCount(dir); got != 1 {
+			t.Fatalf("expected failed cleanup dir-sync to retain 1 pending dir-sync retry, got %d", got)
+		}
+		drainAbandonedBuiltOutputs(dir)
+		if got := pendingAbandonedBuiltOutputCount(dir); got != 0 {
+			t.Fatalf("expected drain after sync recovery to clear pending dir-sync retry, got %d", got)
 		}
 
 		// (b) Concurrent unrelated beginPendingSnapshotBuild MUST NOT suppress standalone
@@ -13682,7 +13728,7 @@ func TestStorage11_12_Round13_ComprehensiveVerification(t *testing.T) {
 				historyReadLeaseGate.RUnlock()
 			}
 		}()
-		cands := scope.CreatedCandidates()
+		cands := scope.ReleaseForCleanup()
 		releaseScope()
 		reclaimUnreferencedBuiltOutputs(dir1, nil, cands...)
 		if got := pendingAbandonedBuiltOutputCount(dir1); got != 3 {
@@ -13815,32 +13861,48 @@ func TestStorage11_12_Round13_ComprehensiveVerification(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(dir, "history"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		// Publish a real manifest with state history segments so routing refresh has work
-		// AND batch drain has a real manifest to verify against.
+		// Publish a real manifest with >= systemHistoryRoutingMaxNewSources (64)
+		// eligible binary state history sources containing real account changes so
+		// refreshAccountHistoryRoutingWithPolicyContext ACTUALLY builds, installs,
+		// and publishes a real routing shard under its own read lease after draining!
 		var segs []SegmentRef
-		for i := 1; i <= 4; i++ {
-			refs := writeStorageRoutingTestSegment(t, dir, uint64(i), uint64(i), storageRoutingTestChange(uint64(i), owner, storageRoutingTestSlot(uint64(i)), fmt.Sprintf("r13-b-%d", i)))
+		for i := 1; i <= systemHistoryRoutingMaxNewSources; i++ {
+			acctChange := &rawdb.StateDomainChange{
+				BlockNum:   uint64(i),
+				BlockHash:  common.Hash{byte(i), byte(i >> 8)},
+				TxNum:      uint64(i),
+				Seq:        1,
+				FlatDomain: rawdb.StateFlatDomainAccountLatest,
+				Owner:      owner,
+				Key:        owner.AccountID().Bytes(),
+				PrevExists: true,
+				Prev:       []byte(fmt.Sprintf("r14-acct-%d", i)),
+			}
+			refs := writeStorageRoutingTestSegment(t, dir, uint64(i), uint64(i), acctChange)
 			segs = append(segs, refs...)
 		}
-		if err := PublishManifest(dir, NewManifest(1, 4, segs)); err != nil {
+		if err := PublishManifest(dir, NewManifest(1, uint64(systemHistoryRoutingMaxNewSources), segs)); err != nil {
 			t.Fatal(err)
 		}
 
 		// Enqueue 8 abandoned files behind a reader lease (saturating maxAbandonedOutputsPerDir=8)!
 		historyReadLeaseGate.RLock()
+		abandonedPaths := make([]string, 0, 8)
 		for i := 0; i < 8; i++ {
+			rel := fmt.Sprintf("history/ba-%d.seg", i)
+			abandonedPaths = append(abandonedPaths, rel)
 			data := []byte(fmt.Sprintf("r13-batch-abandoned-%d", i))
 			tmp := filepath.Join(dir, fmt.Sprintf(".ba-%d.tmp", i))
 			if err := os.WriteFile(tmp, data, 0o644); err != nil {
 				historyReadLeaseGate.RUnlock()
 				t.Fatal(err)
 			}
-			out, err := installImmutableSnapshotFile(dir, fmt.Sprintf("history/ba-%d.seg", i), tmp, uint64(len(data)), checksumBytes(data), nil)
+			out, err := installImmutableSnapshotFile(dir, rel, tmp, uint64(len(data)), checksumBytes(data), nil)
 			if err != nil || !out.Created {
 				historyReadLeaseGate.RUnlock()
 				t.Fatalf("install ba-%d: out=%+v err=%v", i, out, err)
 			}
-			reclaimUnreferencedBuiltOutcome(dir, nil, SegmentRef{Path: fmt.Sprintf("history/ba-%d.seg", i), Size: uint64(len(data)), Checksum: checksumBytes(data)}, out)
+			reclaimUnreferencedBuiltOutcome(dir, nil, SegmentRef{Path: rel, Size: uint64(len(data)), Checksum: checksumBytes(data)}, out)
 		}
 		historyReadLeaseGate.RUnlock()
 		if got := pendingAbandonedBuiltOutputCount(dir); got != 8 {
@@ -13848,20 +13910,40 @@ func TestStorage11_12_Round13_ComprehensiveVerification(t *testing.T) {
 		}
 
 		// (a) Calling refreshAccountHistoryRoutingWithPolicyContext (which takes
-		// historyReadLeaseGate.TryRLock()) MUST drain the saturated queue cleanly
-		// rather than wedging forever, AND batch drain MUST perform only 1 manifest
-		// read across all 8 candidates (O(R+Q), NOT 8)!
+		// historyReadLeaseGate.TryRLock()) MUST drain the saturated queue cleanly,
+		// unlink all 8 abandoned files, actually build & publish a routing shard
+		// (built == true!), and perform bounded O(R+Q) manifest reads & dir resolutions!
 		beforeReads := protectedManifestCacheProdReads.Load()
-		_, err := refreshAccountHistoryRoutingWithPolicyContext(ctx, dir, false, nil, accountRoutingRefreshLimits{baseKeys: accountRoutingNewDictionaryKeys}, defaultAccountRoutingShardPolicy())
+		beforeDirRes := protectedManifestCacheDirResolutions.Load()
+		built, err := refreshAccountHistoryRoutingWithPolicyContext(ctx, dir, false, nil, accountRoutingRefreshLimits{baseKeys: accountRoutingNewDictionaryKeys}, defaultAccountRoutingShardPolicy())
 		if err != nil {
 			t.Fatalf("refreshAccountHistoryRoutingWithPolicyContext wedged/failed on saturated queue: %v", err)
+		}
+		if !built {
+			t.Fatal("expected refreshAccountHistoryRoutingWithPolicyContext to actually build and publish an account routing shard (built == true)")
 		}
 		if got := pendingAbandonedBuiltOutputCount(dir); got != 0 {
 			t.Fatalf("expected refresh to drain saturated queue, remaining=%d", got)
 		}
-		// At most 1 read for the 8-candidate batch drain (plus <=1 if routing install ran)!
-		if delta := protectedManifestCacheProdReads.Load() - beforeReads; delta > 2 {
-			t.Fatalf("expected O(R+Q) batched drain (<=2 manifest reads across 8 candidates, not 8+), got %d", delta)
+		for _, rel := range abandonedPaths {
+			if _, statErr := os.Stat(filepath.Join(dir, rel)); !os.IsNotExist(statErr) {
+				t.Fatalf("expected abandoned file %q to be unlinked, statErr=%v", rel, statErr)
+			}
+		}
+		afterM, err := LoadProductionManifest(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if shards := accountRoutingShards(afterM); len(shards) == 0 {
+			t.Fatal("expected published manifest to contain at least 1 account routing shard")
+		}
+		// At most 1 read for the 8-candidate batch drain + <=1 for routing install (NOT 8+!).
+		if delta := protectedManifestCacheProdReads.Load() - beforeReads; delta == 0 || delta > 2 {
+			t.Fatalf("expected 1..2 manifest reads across 8-candidate drain + routing install, got %d", delta)
+		}
+		// Dir resolutions must stay bounded by unique dirs (not 8*len(segs) = 1536)!
+		if dirDelta := protectedManifestCacheDirResolutions.Load() - beforeDirRes; dirDelta > 16 {
+			t.Fatalf("expected bounded dir resolutions across 8-candidate drain + routing install (<=16), got %d", dirDelta)
 		}
 	})
 
@@ -14034,6 +14116,1734 @@ func TestStorage11_12_Round13_ComprehensiveVerification(t *testing.T) {
 		}
 		if !foundHistSync {
 			t.Fatalf("expected compaction cleanup to sync containing nested dir %q after unlink, synced=%v", wantHistDir, syncedDirs)
+		}
+	})
+}
+
+func TestStorage11_12_Round14_ComprehensiveVerification(t *testing.T) {
+	ctx := context.Background()
+
+	// R13-P1-01: Batched abandoned-output reclamation MUST revalidate protected
+	// production and published manifest tier bindings AFTER hashing AND AFTER
+	// cache eviction immediately before os.Remove so a mid-hash or post-evict
+	// tier symlink retarget (active tierA -> extB) cannot unlink extB/shared.seg.
+	t.Run("r13_p1_01_abandoned_batch_revalidates_protected_tier_after_hash_and_evict", func(t *testing.T) {
+		runCase := func(t *testing.T, publishedOnly bool, phase string) {
+			dir := t.TempDir()
+			extA := t.TempDir()
+			extB := t.TempDir()
+			if err := os.Symlink(extA, filepath.Join(dir, "tierA")); err != nil {
+				t.Skipf("symlink unsupported: %v", err)
+			}
+			if err := os.Symlink(extB, filepath.Join(dir, "tierB")); err != nil {
+				t.Fatal(err)
+			}
+			payload := []byte("r14-p101-shared-immutable-payload")
+			cs := checksumBytes(payload)
+			sz := uint64(len(payload))
+			if err := os.WriteFile(filepath.Join(extA, "shared.json"), payload, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			activeRef := SegmentRef{
+				Dataset: SegmentDatasetAccountLatest, Kind: SegmentLatest,
+				FromTxNum: 1, ToTxNum: 1, Path: "tierA/shared.json",
+				Size: sz, Checksum: cs,
+			}
+			if publishedOnly {
+				mPub := NewManifest(1, 1, []SegmentRef{activeRef})
+				mPub.Generation = 1
+				raw, err := json.Marshal(mPub)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pubRel, err := publishedSnapshotManifestPath(1, checksumBytes(raw))
+				if err != nil {
+					t.Fatal(err)
+				}
+				pubAbs := filepath.Join(dir, filepath.FromSlash(pubRel))
+				if err := os.MkdirAll(filepath.Dir(pubAbs), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(pubAbs, raw, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := PublishManifest(dir, NewManifest(0, 0, nil)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := PublishManifest(dir, NewManifest(1, 1, []SegmentRef{activeRef})); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Install abandoned candidate at tierB/shared.json (extB/shared.json).
+			tmp := filepath.Join(dir, ".abandoned-p101.tmp")
+			if err := os.WriteFile(tmp, payload, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			out, err := installImmutableSnapshotFile(dir, "tierB/shared.json", tmp, sz, cs, nil)
+			if err != nil || !out.Created {
+				t.Fatalf("install abandoned candidate: out=%+v err=%v", out, err)
+			}
+			cand := out.cleanupCandidate(SegmentRef{Path: "tierB/shared.json", Size: sz, Checksum: cs})
+
+			retargeted := false
+			var retargetErr error
+			retargetTierA := func() {
+				if err := os.Remove(filepath.Join(dir, "tierA")); err != nil {
+					retargetErr = err
+					return
+				}
+				if err := os.Symlink(extB, filepath.Join(dir, "tierA")); err != nil {
+					retargetErr = err
+				}
+			}
+			if phase == "during_hash" {
+				prevHash := testDuringImmutableFileHashHook
+				testDuringImmutableFileHashHook = func(abs string) {
+					if !retargeted && canonicalSnapshotPath(abs) == canonicalSnapshotPath(filepath.Join(extB, "shared.json")) {
+						retargeted = true
+						retargetTierA()
+					}
+				}
+				defer func() { testDuringImmutableFileHashHook = prevHash }()
+			} else {
+				prevEvict := testAfterEvictBeforeRemoveHook
+				testAfterEvictBeforeRemoveHook = func(_, normRel, _ string) {
+					if !retargeted && normRel == "tierB/shared.json" {
+						retargeted = true
+						retargetTierA()
+					}
+				}
+				defer func() { testAfterEvictBeforeRemoveHook = prevEvict }()
+			}
+
+			outcomes := attemptRemoveUnreferencedBuiltOutputsBatch(dir, nil, []builtOutputCleanupCandidate{cand})
+			if !retargeted || retargetErr != nil {
+				t.Fatalf("expected tierA retarget to succeed: retargeted=%v err=%v", retargeted, retargetErr)
+			}
+			if len(outcomes) != 1 || outcomes[0] != builtOutputReclaimRetry {
+				t.Fatalf("expected builtOutputReclaimRetry on %s tierA->extB retarget, got %v", phase, outcomes)
+			}
+			if _, statErr := os.Stat(filepath.Join(extB, "shared.json")); statErr != nil {
+				t.Fatalf("newly active file extB/shared.json was unlinked during %s: %v", phase, statErr)
+			}
+		}
+		t.Run("prod_during_hash", func(t *testing.T) { runCase(t, false, "during_hash") })
+		t.Run("prod_after_evict", func(t *testing.T) { runCase(t, false, "after_evict") })
+		t.Run("published_during_hash", func(t *testing.T) { runCase(t, true, "during_hash") })
+		t.Run("published_after_evict", func(t *testing.T) { runCase(t, true, "after_evict") })
+	})
+
+	// R13-P1-02: Retired pruning must carry inspected physical path & identity
+	// across syncDir (preventing tierB -> extC substitution), and all deletion
+	// paths must revalidate binding & identity AFTER cache eviction right before os.Remove.
+	t.Run("r13_p1_02_retired_target_swap_during_sync_and_post_evict_retarget_across_delete_paths", func(t *testing.T) {
+		owner := coldBuilderOwner(0xE2)
+		entries := []LatestEntry{{Key: owner.AccountID().Bytes(), Value: []byte("r14-p102-target")}}
+
+		// (a) tierB -> extC redirect during syncDir in PruneRetiredSegmentFiles preserves extC/old.json!
+		t.Run("retired_prune_target_redirect_during_sync", func(t *testing.T) {
+			dir := t.TempDir()
+			extB := t.TempDir()
+			extC := t.TempDir()
+			if err := os.Symlink(extB, filepath.Join(dir, "tierB")); err != nil {
+				t.Skipf("symlink unsupported: %v", err)
+			}
+			retRef, err := WriteLatestSegment(dir, SegmentRef{
+				Dataset: SegmentDatasetAccountLatest, Kind: SegmentLatest,
+				FromTxNum: 1, ToTxNum: 1, Path: "tierB/old.json",
+			}, entries)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unrelatedPayload := []byte("UNRELATED-EXTC-DATA-DO-NOT-DELETE")
+			if err := os.WriteFile(filepath.Join(extC, "old.json"), unrelatedPayload, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			m := NewManifest(1, 1, nil)
+			m.Retired = []SegmentRef{retRef}
+			if err := PublishManifest(dir, m); err != nil {
+				t.Fatal(err)
+			}
+			retargeted := false
+			var retargetErr error
+			res, err := pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx, dir, nil, func(d string) error {
+				if !retargeted && canonicalSnapshotPath(d) == canonicalSnapshotPath(dir) {
+					retargeted = true
+					if e := os.Remove(filepath.Join(dir, "tierB")); e != nil {
+						retargetErr = e
+					} else if e := os.Symlink(extC, filepath.Join(dir, "tierB")); e != nil {
+						retargetErr = e
+					}
+				}
+				return syncSnapshotDir(d)
+			})
+			if err != nil {
+				t.Fatalf("pruneRetiredSegmentFiles: %v", err)
+			}
+			if !retargeted || retargetErr != nil {
+				t.Fatalf("expected tierB->extC retarget to succeed: retargeted=%v err=%v", retargeted, retargetErr)
+			}
+			if res.FilesDeleted != 0 || !res.DeferredForReaders {
+				t.Fatalf("expected deferred 0 deletions on tierB->extC redirect, got %+v", res)
+			}
+			got, readErr := os.ReadFile(filepath.Join(extC, "old.json"))
+			if readErr != nil || !bytes.Equal(got, unrelatedPayload) {
+				t.Fatalf("unrelated extC/old.json was damaged or deleted: err=%v got=%q", readErr, got)
+			}
+		})
+
+		// (b) Post-eviction (testAfterEvictBeforeRemoveHook) retarget/swap deferred across deletion paths!
+		t.Run("post_evict_retarget_retired_prune", func(t *testing.T) {
+			dir := t.TempDir()
+			extA := t.TempDir()
+			extB := t.TempDir()
+			if err := os.Symlink(extA, filepath.Join(dir, "tierA")); err != nil {
+				t.Skipf("symlink unsupported: %v", err)
+			}
+			if err := os.Symlink(extB, filepath.Join(dir, "tierB")); err != nil {
+				t.Fatal(err)
+			}
+			activeRef, err := WriteLatestSegment(dir, SegmentRef{
+				Dataset: SegmentDatasetAccountLatest, Kind: SegmentLatest,
+				FromTxNum: 1, ToTxNum: 1, Path: "tierA/shared.json",
+			}, entries)
+			if err != nil {
+				t.Fatal(err)
+			}
+			retiredRef, err := WriteLatestSegment(dir, SegmentRef{
+				Dataset: SegmentDatasetAccountLatest, Kind: SegmentLatest,
+				FromTxNum: 1, ToTxNum: 1, Path: "tierB/shared.json",
+			}, entries)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := NewManifest(1, 1, []SegmentRef{activeRef})
+			m.Retired = []SegmentRef{retiredRef}
+			if err := PublishManifest(dir, m); err != nil {
+				t.Fatal(err)
+			}
+			retargeted := false
+			var retargetErr error
+			prev := testAfterEvictBeforeRemoveHook
+			testAfterEvictBeforeRemoveHook = func(_, normRel, _ string) {
+				if !retargeted && normRel == "tierB/shared.json" {
+					retargeted = true
+					if e := os.Remove(filepath.Join(dir, "tierA")); e != nil {
+						retargetErr = e
+					} else if e := os.Symlink(extB, filepath.Join(dir, "tierA")); e != nil {
+						retargetErr = e
+					}
+				}
+			}
+			defer func() { testAfterEvictBeforeRemoveHook = prev }()
+			res, err := PruneRetiredSegmentFiles(dir)
+			if err != nil {
+				t.Fatalf("PruneRetiredSegmentFiles: %v", err)
+			}
+			if !retargeted || retargetErr != nil {
+				t.Fatalf("expected post-evict retarget: retargeted=%v err=%v", retargeted, retargetErr)
+			}
+			if res.FilesDeleted != 0 || !res.DeferredForReaders {
+				t.Fatalf("expected post-evict retarget to defer deletion, got %+v", res)
+			}
+			if _, statErr := os.Stat(filepath.Join(extB, "shared.json")); statErr != nil {
+				t.Fatalf("newly-active extB/shared.json was deleted after eviction: %v", statErr)
+			}
+		})
+
+		t.Run("post_evict_swap_compactor_and_event_compactor", func(t *testing.T) {
+			// History compactor deleteObsoleteHistoryCompactionFilesWithSync catches post-evict file swap!
+			dir := t.TempDir()
+			obsRefs := writeStorageRoutingTestSegment(t, dir, 1, 1, storageRoutingTestChange(1, owner, storageRoutingTestSlot(1), "r14-p102-comp"))
+			m := NewManifest(1, 1, nil)
+			m.Retired = obsRefs
+			if err := PublishManifest(dir, m); err != nil {
+				t.Fatal(err)
+			}
+			swapped := false
+			var swapErr error
+			sentinel := []byte("SWAPPED-COMPACTOR-SENTINEL")
+			prev := testAfterEvictBeforeRemoveHook
+			testAfterEvictBeforeRemoveHook = func(_, normRel, physPath string) {
+				if !swapped && normRel == obsRefs[0].Path {
+					swapped = true
+					tmp := filepath.Join(dir, ".swap-comp.tmp")
+					if e := os.WriteFile(tmp, sentinel, 0o644); e != nil {
+						swapErr = e
+					} else if e := os.Rename(tmp, physPath); e != nil {
+						swapErr = e
+					}
+				}
+			}
+			defer func() { testAfterEvictBeforeRemoveHook = prev }()
+			cand := historyCompactionCandidate{history: obsRefs[0], companions: obsRefs[1:]}
+			if err := deleteObsoleteHistoryCompactionFilesWithSync(dir, []historyCompactionCandidate{cand}, nil, syncSnapshotDir); err != nil {
+				t.Fatalf("deleteObsoleteHistoryCompactionFilesWithSync: %v", err)
+			}
+			if !swapped || swapErr != nil {
+				t.Fatalf("expected post-evict swap: swapped=%v err=%v", swapped, swapErr)
+			}
+			got, readErr := os.ReadFile(filepath.Join(dir, obsRefs[0].Path))
+			if readErr != nil || !bytes.Equal(got, sentinel) {
+				t.Fatalf("swapped file at %q was deleted after eviction: err=%v got=%q", obsRefs[0].Path, readErr, got)
+			}
+
+			// Event-log compactor deleteObsoleteEventLogCompactionFilesWithSync catches post-evict file swap!
+			evDir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(evDir, "log"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			evBytes := []byte("r14-p102-ev-obs")
+			evRel := "log/ev-1-1.seg"
+			if err := os.WriteFile(filepath.Join(evDir, evRel), evBytes, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			evRef := SegmentRef{
+				Dataset: SegmentDatasetEventLog, Kind: SegmentEventLog,
+				FromTxNum: 1, ToTxNum: 1, Path: evRel,
+				Size: uint64(len(evBytes)), Checksum: checksumBytes(evBytes),
+			}
+			mEv := NewManifest(1, 1, nil)
+			mEv.Retired = []SegmentRef{evRef}
+			if err := PublishManifest(evDir, mEv); err != nil {
+				t.Fatal(err)
+			}
+			evSwapped := false
+			var evSwapErr error
+			evSentinel := []byte("SWAPPED-EVENT-SENTINEL")
+			testAfterEvictBeforeRemoveHook = func(_, normRel, physPath string) {
+				if !evSwapped && normRel == evRel {
+					evSwapped = true
+					tmp := filepath.Join(evDir, ".swap-ev.tmp")
+					if e := os.WriteFile(tmp, evSentinel, 0o644); e != nil {
+						evSwapErr = e
+					} else if e := os.Rename(tmp, physPath); e != nil {
+						evSwapErr = e
+					}
+				}
+			}
+			unlinked, err := deleteObsoleteEventLogCompactionFilesWithSync(evDir, []SegmentRef{evRef}, nil, nil, syncSnapshotDir)
+			if err != nil {
+				t.Fatalf("deleteObsoleteEventLogCompactionFilesWithSync: %v", err)
+			}
+			if !evSwapped || evSwapErr != nil {
+				t.Fatalf("expected post-evict event swap: swapped=%v err=%v", evSwapped, evSwapErr)
+			}
+			if len(unlinked) != 0 {
+				t.Fatalf("expected swapped event file not reported unlinked, got %v", unlinked)
+			}
+			gotEv, readErr := os.ReadFile(filepath.Join(evDir, evRel))
+			if readErr != nil || !bytes.Equal(gotEv, evSentinel) {
+				t.Fatalf("swapped event file was deleted after eviction: err=%v got=%q", readErr, gotEv)
+			}
+		})
+	})
+
+	// R13-P1-03: Retargeting a supplied root symlink (rootLink: dirA -> dirB)
+	// during hashing, output sync, OR immediately before manifest rename MUST be
+	// rejected across Aggregator.Integrate, FetchRemoteSnapshot,
+	// PublishSignedSnapshotCatalog, and CompactEventLogs!
+	t.Run("r13_p1_03_supplied_root_symlink_retarget_rejected_across_publication_paths", func(t *testing.T) {
+		for _, phase := range []string{"during_hash", "during_sync", "before_rename"} {
+			t.Run("aggregator_"+phase, func(t *testing.T) {
+				base := t.TempDir()
+				dirA := filepath.Join(base, "dirA")
+				dirB := filepath.Join(base, "dirB")
+				rootLink := filepath.Join(base, "current")
+				if err := os.MkdirAll(filepath.Join(dirA, "latest"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(dirB, "latest"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(dirA, rootLink); err != nil {
+					t.Skipf("symlink unsupported: %v", err)
+				}
+				owner := coldBuilderOwner(0xE3)
+				ref, err := WriteLatestSegment(dirA, SegmentRef{
+					Dataset: SegmentDatasetAccountLatest, Kind: SegmentLatest,
+					FromTxNum: 1, ToTxNum: 1, Path: "latest/root-retarget.json",
+				}, []LatestEntry{{Key: owner.AccountID().Bytes(), Value: []byte("r14-p103-good")}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Force verifiedStat miss so Integrate hashes during publication!
+				invalidateVerifiedSnapshotFileStat(dirA, ref.Path)
+
+				retargeted := false
+				var retargetErr error
+				retargetRoot := func() {
+					if e := os.Remove(rootLink); e != nil {
+						retargetErr = e
+						return
+					}
+					if e := os.Symlink(dirB, rootLink); e != nil {
+						retargetErr = e
+					}
+				}
+				switch phase {
+				case "during_hash":
+					prev := testDuringImmutableFileHashHook
+					testDuringImmutableFileHashHook = func(abs string) {
+						if !retargeted && canonicalSnapshotPath(abs) == canonicalSnapshotPath(filepath.Join(dirA, ref.Path)) {
+							retargeted = true
+							retargetRoot()
+						}
+					}
+					defer func() { testDuringImmutableFileHashHook = prev }()
+				case "during_sync":
+					prev := syncSnapshotOutputDirHook
+					syncSnapshotOutputDirHook = func(target string) error {
+						if !retargeted && canonicalSnapshotPath(target) == canonicalSnapshotPath(filepath.Join(dirA, "latest")) {
+							retargeted = true
+							retargetRoot()
+						}
+						return syncSnapshotDir(target)
+					}
+					defer func() { syncSnapshotOutputDirHook = prev }()
+				case "before_rename":
+					prev := testBeforeManifestRenameHook
+					testBeforeManifestRenameHook = func(_, _ string) {
+						if !retargeted {
+							retargeted = true
+							retargetRoot()
+						}
+					}
+					defer func() { testBeforeManifestRenameHook = prev }()
+				}
+
+				if _, err := NewAggregator(rootLink).Integrate(1, 1, []SegmentRef{ref}); err == nil {
+					t.Fatalf("expected Aggregator.Integrate(%s) to fail when rootLink retargeted dirA -> dirB", phase)
+				}
+				if !retargeted || retargetErr != nil {
+					t.Fatalf("expected rootLink retarget (%s): retargeted=%v err=%v", phase, retargeted, retargetErr)
+				}
+				if _, statErr := os.Stat(filepath.Join(dirB, ManifestFile)); !os.IsNotExist(statErr) {
+					t.Fatalf("dirB unexpectedly received manifest.json after rootLink retarget (%s): statErr=%v", phase, statErr)
+				}
+				if _, statErr := os.Stat(filepath.Join(dirA, ManifestFile)); !os.IsNotExist(statErr) {
+					t.Fatalf("dirA unexpectedly received manifest.json after rootLink retarget (%s): statErr=%v", phase, statErr)
+				}
+			})
+		}
+
+		// PublishSignedSnapshotCatalog rejects rootLink retarget right before manifest/catalog commit!
+		t.Run("catalog_before_rename", func(t *testing.T) {
+			base := t.TempDir()
+			dirA := filepath.Join(base, "dirA")
+			dirB := filepath.Join(base, "dirB")
+			rootLink := filepath.Join(base, "current")
+			if err := os.MkdirAll(dirA, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(dirB, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(dirA, rootLink); err != nil {
+				t.Skipf("symlink unsupported: %v", err)
+			}
+			chain := ChainIdentity{ChainID: 1, NetworkID: 1, GenesisHash: (common.Hash{0xE3}).Hex()}
+			m := NewManifestForChain(0, 0, nil, chain)
+			if err := PublishManifest(dirA, m); err != nil {
+				t.Fatal(err)
+			}
+			_, priv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			retargeted := false
+			var retargetErr error
+			prev := testAfterPublishImmutableManifestHook
+			testAfterPublishImmutableManifestHook = func(_, _ string) {
+				if !retargeted {
+					retargeted = true
+					if e := os.Remove(rootLink); e != nil {
+						retargetErr = e
+					} else if e := os.Symlink(dirB, rootLink); e != nil {
+						retargetErr = e
+					}
+				}
+			}
+			defer func() { testAfterPublishImmutableManifestHook = prev }()
+			if _, err := PublishSignedSnapshotCatalog(rootLink, priv); err == nil {
+				t.Fatal("expected PublishSignedSnapshotCatalog to fail on rootLink retarget before rename")
+			}
+			if !retargeted || retargetErr != nil {
+				t.Fatalf("expected catalog rootLink retarget: retargeted=%v err=%v", retargeted, retargetErr)
+			}
+			if _, statErr := os.Stat(filepath.Join(dirB, SnapshotCatalogFile)); !os.IsNotExist(statErr) {
+				t.Fatalf("dirB unexpectedly received catalog.json: statErr=%v", statErr)
+			}
+		})
+
+		// FetchRemoteSnapshot rejects rootLink retarget right before manifest rename!
+		t.Run("fetch_before_rename", func(t *testing.T) {
+			srcDir := t.TempDir()
+			chain := ChainIdentity{ChainID: 1, NetworkID: 1, GenesisHash: (common.Hash{0xE4}).Hex()}
+			owner := coldBuilderOwner(0xE4)
+			refs := writeStorageRoutingTestSegment(t, srcDir, 1, 1, storageRoutingTestChange(1, owner, storageRoutingTestSlot(1), "r14-fetch-root"))
+			mSrc := NewManifestForChain(1, 1, refs, chain)
+			if err := PublishManifest(srcDir, mSrc); err != nil {
+				t.Fatal(err)
+			}
+			pub, priv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := PublishSignedSnapshotCatalog(srcDir, priv); err != nil {
+				t.Fatal(err)
+			}
+			srv := httptest.NewServer(http.FileServer(http.Dir(srcDir)))
+			defer srv.Close()
+
+			base := t.TempDir()
+			dirA := filepath.Join(base, "dirA")
+			dirB := filepath.Join(base, "dirB")
+			rootLink := filepath.Join(base, "current")
+			if err := os.MkdirAll(dirA, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(dirB, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(dirA, rootLink); err != nil {
+				t.Skipf("symlink unsupported: %v", err)
+			}
+			retargeted := false
+			var retargetErr error
+			prev := testBeforeManifestRenameHook
+			testBeforeManifestRenameHook = func(_, _ string) {
+				if !retargeted {
+					retargeted = true
+					if e := os.Remove(rootLink); e != nil {
+						retargetErr = e
+					} else if e := os.Symlink(dirB, rootLink); e != nil {
+						retargetErr = e
+					}
+				}
+			}
+			defer func() { testBeforeManifestRenameHook = prev }()
+
+			_, err = FetchRemoteSnapshot(ctx, FetchRemoteSnapshotOptions{
+				BaseURL:     srv.URL,
+				Dir:         rootLink,
+				Expected:    chain,
+				TrustedKeys: []ed25519.PublicKey{pub},
+				HTTPClient:  srv.Client(),
+			})
+			if err == nil {
+				t.Fatal("expected FetchRemoteSnapshot to fail on rootLink retarget before manifest rename")
+			}
+			if !retargeted || retargetErr != nil {
+				t.Fatalf("expected fetch rootLink retarget: retargeted=%v err=%v", retargeted, retargetErr)
+			}
+			if _, statErr := os.Stat(filepath.Join(dirB, ManifestFile)); !os.IsNotExist(statErr) {
+				t.Fatalf("dirB unexpectedly received manifest.json from FetchRemoteSnapshot: statErr=%v", statErr)
+			}
+		})
+	})
+
+	// R13-P1-04: Delegated binary state-history verification MUST reject leaf
+	// symlinks (with and without RequireChecksums), AND latest binary restore +
+	// checkers MUST consume the single authenticated file descriptor (no reopen
+	// TOCTOU allowing tampered entries into restoreLatestBinarySegmentToStore!).
+	t.Run("r13_p1_04_binary_history_strict_open_and_latest_single_descriptor_auth", func(t *testing.T) {
+		owner := coldBuilderOwner(0xE4)
+
+		// (a) Delegated binary state-history trio leaf symlink rejected even with valid bytes!
+		t.Run("binary_history_leaf_symlink_rejected", func(t *testing.T) {
+			dir := t.TempDir()
+			ext := t.TempDir()
+			refs := writeStorageRoutingTestSegment(t, dir, 1, 1, storageRoutingTestChange(1, owner, storageRoutingTestSlot(1), "r14-p104-hist"))
+			m := NewManifest(1, 1, refs)
+			if err := PublishManifest(dir, m); err != nil {
+				t.Fatal(err)
+			}
+			var histRef, idxRef, accRef SegmentRef
+			for _, r := range refs {
+				switch r.Kind {
+				case SegmentHistory:
+					histRef = r
+				case SegmentInverted:
+					idxRef = r
+				case SegmentAccessor:
+					accRef = r
+				}
+			}
+			// Replace .seg with a leaf symlink pointing to identical valid bytes in ext!
+			segAbs := filepath.Join(dir, histRef.Path)
+			rawSeg, err := os.ReadFile(segAbs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			extSeg := filepath.Join(ext, filepath.Base(segAbs))
+			if err := os.WriteFile(extSeg, rawSeg, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(segAbs); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(extSeg, segAbs); err != nil {
+				t.Skipf("symlink unsupported: %v", err)
+			}
+			if _, err := VerifyLoadedManifestFiles(dir, m, VerifyManifestOptions{RequireChecksums: true}); err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("expected VerifyLoadedManifestFiles(RequireChecksums=true) to reject binary history .seg leaf symlink, got: %v", err)
+			}
+			// Even with empty checksums on history & index and RequireChecksums=false!
+			noCSHist := histRef
+			noCSHist.Checksum = ""
+			noCSIdx := idxRef
+			noCSIdx.Checksum = ""
+			mNoCS := NewManifest(1, 1, []SegmentRef{noCSHist, noCSIdx, accRef})
+			if _, err := VerifyLoadedManifestFiles(dir, mNoCS, VerifyManifestOptions{RequireChecksums: false}); err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("expected VerifyLoadedManifestFiles(RequireChecksums=false) to reject binary history .seg leaf symlink, got: %v", err)
+			}
+			if err := checkStateDomainChangeBinarySegment(dir, noCSHist); err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("expected checkStateDomainChangeBinarySegment to reject leaf symlink, got: %v", err)
+			}
+		})
+
+		// (b) Latest binary restore & checkers consume the authenticated descriptor (immune to post-auth swap)!
+		t.Run("latest_binary_restore_and_checkers_consume_authenticated_fd", func(t *testing.T) {
+			dir := t.TempDir()
+			goodVal := []byte("AUTHENTIC-LATEST-VALUE-01")
+			tamperedVal := []byte("TAMPERED!-LATEST-VALUE-99")
+			if len(goodVal) != len(tamperedVal) {
+				t.Fatalf("test fixture values must be same length")
+			}
+			goodIter := latestEntryIterator(func(emit func(LatestEntry) error) error {
+				return emit(LatestEntry{Key: owner.AccountID().Bytes(), Value: goodVal})
+			})
+			segRef, accRef, btRef, err := writeLatestBinarySegmentWithCompanions(dir, SegmentRef{
+				Dataset: SegmentDatasetAccountLatest, Kind: SegmentLatest,
+				FromTxNum: 1, ToTxNum: 1, Path: "latest/account-1-1.seg",
+			}, goodIter, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Build a same-size structurally valid tampered .seg in a separate dir!
+			tamperDir := t.TempDir()
+			badIter := latestEntryIterator(func(emit func(LatestEntry) error) error {
+				return emit(LatestEntry{Key: owner.AccountID().Bytes(), Value: tamperedVal})
+			})
+			badSegRef, _, _, err := writeLatestBinarySegmentWithCompanions(tamperDir, SegmentRef{
+				Dataset: SegmentDatasetAccountLatest, Kind: SegmentLatest,
+				FromTxNum: 1, ToTxNum: 1, Path: "latest/account-1-1.seg",
+			}, badIter, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			goodBytes, err := os.ReadFile(filepath.Join(dir, segRef.Path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			badBytes, err := os.ReadFile(filepath.Join(tamperDir, badSegRef.Path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(goodBytes) != len(badBytes) {
+				t.Fatalf("expected identical physical size for swap test: good=%d bad=%d", len(goodBytes), len(badBytes))
+			}
+
+			segPhys := canonicalSnapshotPath(filepath.Join(dir, segRef.Path))
+			swapped := false
+			prevHook := testAfterLatestBinaryAuthHook
+			testAfterLatestBinaryAuthHook = func(physPath string) {
+				if !swapped && canonicalSnapshotPath(physPath) == segPhys {
+					swapped = true
+					tmp := filepath.Join(dir, ".tamper-swap.tmp")
+					_ = os.WriteFile(tmp, badBytes, 0o644)
+					_ = os.Rename(tmp, filepath.Join(dir, segRef.Path))
+				}
+			}
+			defer func() { testAfterLatestBinaryAuthHook = prevHook }()
+
+			restoreDB := rawdb.NewMemoryDatabase()
+			defer restoreDB.Close()
+			err = restoreLatestBinarySegmentToStore(dir, segRef, newRawDBLatestHotRestoreStore(restoreDB))
+			if !swapped {
+				t.Fatal("expected testAfterLatestBinaryAuthHook to swap file after checksum auth")
+			}
+			if err == nil {
+				t.Fatal("expected restoreLatestBinarySegmentToStore to fail closed on post-auth path swap")
+			}
+			// Crucial single-descriptor invariant: even for entries written before the final
+			// binding check, NOT A SINGLE tampered byte was ever read from the replacement file!
+			gotVal, gotOK, readErr := rawdb.ReadStateAccountLatest(restoreDB, owner)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if gotOK && bytes.Equal(gotVal, tamperedVal) {
+				t.Fatal("TAMPERED replacement bytes leaked into restoreLatestBinarySegmentToStore!")
+			}
+			if gotOK && !bytes.Equal(gotVal, goodVal) {
+				t.Fatalf("unexpected value in restoreDB: %q", gotVal)
+			}
+
+			// Restore authentic bytes and verify checkLatestBinarySegmentContext +
+			// verifyManifestLatestBinarySidecarSet ALSO fail closed on post-auth swap!
+			if err := os.WriteFile(filepath.Join(dir, segRef.Path), goodBytes, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			swapped = false
+			if err := checkLatestBinarySegmentContext(ctx, dir, segRef); err == nil || !swapped {
+				t.Fatalf("expected checkLatestBinarySegmentContext to fail on post-auth swap (swapped=%v), got: %v", swapped, err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, segRef.Path), goodBytes, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			mSide := NewManifest(1, 1, []SegmentRef{segRef, accRef, btRef})
+			cfg, ok := DefaultDomainRegistry().ConfigForRef(segRef)
+			if !ok {
+				t.Fatal("missing account latest domain config")
+			}
+			swapped = false
+			if err := verifyManifestLatestBinarySidecarSet(ctx, dir, mSide, cfg, segRef); err == nil || !swapped {
+				t.Fatalf("expected verifyManifestLatestBinarySidecarSet to fail on post-auth swap (swapped=%v), got: %v", swapped, err)
+			}
+		})
+	})
+
+	// R13-P1-05: Clipped-index event payload [1..20] paired with index [1..5]
+	// (joint frontier = 5) MUST be retained in both sameEventLogRefsUpTo and
+	// verifyManifestEventSourceRefsWithPolicy so a non-canonical [1..20] payload
+	// can NEVER persist StageSnapshotEventLogBuild at block 5!
+	t.Run("r13_p1_05_clipped_index_event_payload_authenticated_beyond_frontier", func(t *testing.T) {
+		dir := t.TempDir()
+		db := rawdb.NewMemoryChainDB()
+		defer db.Close()
+		hashes := make(map[uint64]common.Hash, 20)
+		for b := uint64(1); b <= 20; b++ {
+			hashes[b] = writeColdBuilderCanonicalBlock(t, db, b)
+		}
+		if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageFinish, 20, hashes[20]); err != nil {
+			t.Fatal(err)
+		}
+		badHash20 := common.Hash{0xBA, 0xD2, 0x00}
+		mGood := NewManifest(0, 0, []SegmentRef{
+			{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLog, FromTxNum: 1, ToTxNum: 20, Path: "log/ev-1-20-good.seg", SourceBlockHash: hashes[20].Hex()},
+			{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLogIndex, FromTxNum: 1, ToTxNum: 5, Path: "log/ev-1-5.idx"},
+		})
+		mBad := NewManifest(0, 0, []SegmentRef{
+			{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLog, FromTxNum: 1, ToTxNum: 20, Path: "log/ev-1-20-bad.seg", SourceBlockHash: badHash20.Hex()},
+			{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLogIndex, FromTxNum: 1, ToTxNum: 5, Path: "log/ev-1-5.idx"},
+		})
+		if sameEventLogRefsUpTo(mGood, mBad, 5) {
+			t.Fatal("expected sameEventLogRefsUpTo(..., 5) to detect differing intersecting [1..20] payloads!")
+		}
+		chain := &coldBuilderChain{db: db, solidified: 20, canonicalHashes: hashes}
+		policy := eventCanonicalScopePolicy{
+			verify:              canonicalEventLogTerminalVerifier(chain, 20),
+			legacyStateBoundary: newLazyLegacyEventStateBoundary(chain, 20),
+		}
+		okBad, err := verifyManifestEventSourceRefsWithPolicy(mBad, 1, 5, policy)
+		if err == nil && okBad {
+			t.Fatal("expected verifyManifestEventSourceRefsWithPolicy(mBad, 1, 5) to reject bad [1..20] payload intersecting [1..5]!")
+		}
+		if err != nil && !strings.Contains(err.Error(), "does not match canonical hash") {
+			t.Fatalf("unexpected error from verifyManifestEventSourceRefsWithPolicy(mBad): %v", err)
+		}
+		validateFn := func(live *Manifest, targetBlock uint64) (bool, error) {
+			return verifyManifestEventSourceRefsWithPolicy(live, 1, targetBlock, policy)
+		}
+		mCallerGood20 := NewManifest(0, 0, []SegmentRef{
+			{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLog, FromTxNum: 1, ToTxNum: 20, Path: "log/ev-1-20-good.seg", SourceBlockHash: hashes[20].Hex()},
+			{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLogIndex, FromTxNum: 1, ToTxNum: 20, Path: "log/ev-1-20.idx"},
+		})
+		if err := PublishManifest(dir, mBad); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeEventLogBuildStageUpToMonotonicForDirValidated(db, dir, mCallerGood20, 20, validateFn); err == nil {
+			t.Fatal("expected writeEventLogBuildStageUpToMonotonicForDirValidated(caller=mCallerGood20, live=mBad) to fail on bad [1..20] replacement payload")
+		}
+		if row, exists, err := rawdb.ReadStageProgressRow(db, rawdb.StageSnapshotEventLogBuild); err != nil || exists {
+			t.Fatalf("expected bad [1..20] payload with [1..5] index NOT to persist stage 5, got row=%+v exists=%v err=%v", row, exists, err)
+		}
+		// Positive control: valid terminal hash at block 20 DOES persist block 5!
+		mGood.Generation = 2
+		if err := PublishManifest(dir, mGood); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeEventLogBuildStageUpToMonotonicForDirValidated(db, dir, mCallerGood20, 20, validateFn); err != nil {
+			t.Fatalf("writeEventLogBuildStageUpToMonotonicForDirValidated(caller=mCallerGood20, live=mGood): %v", err)
+		}
+		if row, exists, err := rawdb.ReadStageProgressRow(db, rawdb.StageSnapshotEventLogBuild); err != nil || !exists || row.BlockNum != 5 {
+			t.Fatalf("expected valid [1..20] payload + [1..5] index to persist stage 5, got row=%+v exists=%v err=%v", row, exists, err)
+		}
+	})
+
+	// R13-P1-06: Verified-prefix optimization MUST be bound to exact supporting
+	// refs (invalidated when a replacement manifest swaps [1..5] to a bad prefix),
+	// AND same-generation manifest replacement in OnePass MUST still sync root dir!
+	t.Run("r13_p1_06_verified_prefix_invalidated_on_replacement_and_same_gen_dir_sync", func(t *testing.T) {
+		dir := t.TempDir()
+		db := rawdb.NewMemoryChainDB()
+		defer db.Close()
+		hashes := make(map[uint64]common.Hash, 10)
+		for b := uint64(1); b <= 10; b++ {
+			hashes[b] = writeColdBuilderCanonicalBlock(t, db, b)
+		}
+		if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageFinish, 10, hashes[10]); err != nil {
+			t.Fatal(err)
+		}
+		goodPrefix := []SegmentRef{
+			{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLog, FromTxNum: 1, ToTxNum: 5, Path: "log/ev-1-5-good.seg", SourceBlockHash: hashes[5].Hex()},
+			{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLogIndex, FromTxNum: 1, ToTxNum: 5, Path: "log/ev-1-5-good.idx"},
+		}
+		badPrefix := []SegmentRef{
+			{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLog, FromTxNum: 1, ToTxNum: 5, Path: "log/ev-1-5-bad.seg", SourceBlockHash: (common.Hash{0xFA, 0x05}).Hex()},
+			{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLogIndex, FromTxNum: 1, ToTxNum: 5, Path: "log/ev-1-5-bad.idx"},
+		}
+		tail6_10 := []SegmentRef{
+			{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLog, FromTxNum: 6, ToTxNum: 10, Path: "log/ev-6-10.seg", SourceBlockHash: hashes[10].Hex()},
+			{Dataset: SegmentDatasetEventLog, Kind: SegmentEventLogIndex, FromTxNum: 6, ToTxNum: 10, Path: "log/ev-6-10.idx"},
+		}
+		chain := &coldBuilderChain{db: db, solidified: 10, canonicalHashes: hashes}
+		runner := NewRunner(chain, Config{
+			Dir:                         dir,
+			Enabled:                     true,
+			BuildEventLogs:              true,
+			EventLogIndependentFrontier: true,
+		})
+		// Step 1: Authenticate & persist valid [1..5] -> records verified prefix refs for block 5.
+		m1 := NewManifest(0, 0, goodPrefix)
+		if err := PublishManifest(dir, m1); err != nil {
+			t.Fatal(err)
+		}
+		if err := runner.reconcileEventLogBuildStageWithHint(m1, false, 0); err != nil {
+			t.Fatalf("initial reconcile [1..5]: %v", err)
+		}
+		if row, exists, err := rawdb.ReadStageProgressRow(db, rawdb.StageSnapshotEventLogBuild); err != nil || !exists || row.BlockNum != 5 {
+			t.Fatalf("expected stage 5 after valid [1..5], got row=%+v exists=%v err=%v", row, exists, err)
+		}
+
+		// Step 2: Replacement manifest has badPrefix [1..5] + valid tail [6..10] (simulating
+		// reconcileIntegrateBaseManifest adopting a replaced [1..5] prefix!). Passing hint=5
+		// MUST NOT skip authenticating [1..5] because supporting refs changed!
+		mReplaced := NewManifest(0, 0, append(append([]SegmentRef(nil), badPrefix...), tail6_10...))
+		mReplaced.Generation = 2
+		if err := PublishManifest(dir, mReplaced); err != nil {
+			t.Fatal(err)
+		}
+		if err := runner.reconcileEventLogBuildStageWithHint(mReplaced, false, 5); err == nil {
+			t.Fatal("expected reconcileEventLogBuildStageWithHint to discard stale verifiedPrefix=5 and reject replaced bad [1..5] prefix!")
+		}
+		if row, exists, err := rawdb.ReadStageProgressRow(db, rawdb.StageSnapshotEventLogBuild); err != nil || !exists || row.BlockNum != 5 {
+			t.Fatalf("stage unexpectedly advanced past 5 on bad replaced prefix: row=%+v exists=%v err=%v", row, exists, err)
+		}
+
+		// Step 3: Positive control — UNCHANGED valid prefix [1..5] + valid tail [6..10]
+		// DOES reuse verifiedPrefix=5 and advances stage to 10!
+		mGood10 := NewManifest(0, 0, append(append([]SegmentRef(nil), goodPrefix...), tail6_10...))
+		mGood10.Generation = 3
+		if err := PublishManifest(dir, mGood10); err != nil {
+			t.Fatal(err)
+		}
+		if !runner.matchesVerifiedEventLogPrefix(mGood10, 5) {
+			t.Fatal("expected unchanged supporting prefix [1..5] to match cached verifiedEventLogPrefix")
+		}
+		if err := runner.reconcileEventLogBuildStageWithHint(mGood10, false, 5); err != nil {
+			t.Fatalf("reconcile valid [1..10] with matching prefix hint: %v", err)
+		}
+		if row, exists, err := rawdb.ReadStageProgressRow(db, rawdb.StageSnapshotEventLogBuild); err != nil || !exists || row.BlockNum != 10 {
+			t.Fatalf("expected stage 10 after valid [1..10], got row=%+v exists=%v err=%v", row, exists, err)
+		}
+	})
+
+	// R13-P2-01: Hard removal budget NEVER exceeded even on first selected
+	// oversized duplicate trio (1,023 .seg + 1 .idx + 1 .kv = 1,025 with limit=1024),
+	// on limit < 3, or on mixed 683 ordinary + 341 staged trios (plus probe bound)!
+	t.Run("r13_p2_01_hard_sweep_budget_oversized_duplicate_trio_and_683_341_probe_bound", func(t *testing.T) {
+		bindStaging := func(t *testing.T, dir string, genByte byte) {
+			stageRoot := t.TempDir()
+			hot, err := rawdb.NewPebbleDB(filepath.Join(stageRoot, "hot"), 16, 16)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = hot.Close() })
+			stage, err := rawdb.NewHistoryStagingPebbleDB(filepath.Join(stageRoot, "stage"), 16, 16, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = stage.Close() })
+			staging, err := rawdb.NewHistoryStagingManager(hot, stage, rawdb.HistoryStagingIdentity{
+				Version: rawdb.HistoryStagingFormatVersion, GenesisHash: common.Hash{genByte}, NetworkID: 1,
+				SourceID: [32]byte{genByte, 1}, TargetID: [32]byte{genByte, 2},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := staging.Initialize(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := BindHistoryStagingColdRetention(dir, staging); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { historyStagingRetention.Delete(historyStagingRetentionKey(dir)) })
+		}
+
+		// (a) 1,023 duplicate .seg + 1 .idx + 1 .kv = 1,025 rows with limit=1024!
+		t.Run("oversized_duplicate_1025_trio", func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(dir, "history"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			bindStaging(t, dir, 0xE5)
+			segRef := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 1, ToTxNum: 1, Path: "history/state-domain-change-1-1.seg", Size: 8, Checksum: checksumBytes([]byte("dup-seg"))}
+			idxRef := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentInverted, FromTxNum: 1, ToTxNum: 1, Path: "history/state-domain-change-1-1.idx", Size: 8, Checksum: checksumBytes([]byte("dup-idx"))}
+			accRef := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccessor, FromTxNum: 1, ToTxNum: 1, Path: "history/state-domain-change-1-1.kv", Size: 8, Checksum: checksumBytes([]byte("dup-kv"))}
+			retired := make([]SegmentRef, 0, 1025)
+			for i := 0; i < 1023; i++ {
+				retired = append(retired, segRef)
+			}
+			retired = append(retired, idxRef, accRef)
+			m := NewManifestForChain(0, 0, nil, ChainIdentity{ChainID: 1, NetworkID: 1, GenesisHash: (common.Hash{0xE5}).Hex()})
+			m.Retired = retired
+			sortSegments(m.Retired)
+
+			// Pass 1: sheds 1,022 duplicate .seg copies (<= 1024), preserving complete 3-leg trio!
+			s1, err := prepareRetiredMetadataSweepWithFS(ctx, dir, m, retiredMetadataSweepCursor{}, 1024, retiredMetadataOS)
+			if err != nil {
+				t.Fatalf("sweep 1: %v", err)
+			}
+			if s1.Removed > 1024 || s1.Removed != 1022 {
+				t.Fatalf("expected pass 1 to shed exactly 1022 duplicates (<= 1024), got removed=%d", s1.Removed)
+			}
+			if len(s1.Manifest.Retired) != 3 {
+				t.Fatalf("expected 1 complete 3-leg trio preserved after shedding, got %d refs", len(s1.Manifest.Retired))
+			}
+			triosLeft, err := retiredHistoryStagingConcreteTrios(s1.Manifest)
+			if err != nil || len(triosLeft) != 3 {
+				t.Fatalf("expected remaining 3 rows to form a complete atomic trio, len=%d err=%v", len(triosLeft), err)
+			}
+
+			// Pass 2: removes the complete 3-row trio atomically!
+			s2, err := prepareRetiredMetadataSweepWithFS(ctx, dir, s1.Manifest, s1.Next, 1024, retiredMetadataOS)
+			if err != nil {
+				t.Fatalf("sweep 2: %v", err)
+			}
+			if s2.Removed != 3 || len(s2.Manifest.Retired) != 0 {
+				t.Fatalf("expected pass 2 to remove final 3-row trio atomically, got removed=%d remaining=%d", s2.Removed, len(s2.Manifest.Retired))
+			}
+
+			// (b) Limit < 3 (limit=2) on an ordinary 3-row trio MUST NOT exceed limit or bisect trio!
+			sSmall, err := prepareRetiredMetadataSweepWithFS(ctx, dir, s1.Manifest, retiredMetadataSweepCursor{}, 2, retiredMetadataOS)
+			if err != nil {
+				t.Fatalf("sweep limit=2: %v", err)
+			}
+			if sSmall.Removed != 0 || len(sSmall.Manifest.Retired) != 3 {
+				t.Fatalf("expected limit=2 on 3-row trio to defer atomically (removed=0, remaining=3), got removed=%d remaining=%d", sSmall.Removed, len(sSmall.Manifest.Retired))
+			}
+		})
+
+		// (c) Mixed 683 ordinary + 341 staged trios with limit=1024 respects BOTH removal AND leaf-probe budgets!
+		t.Run("mixed_683_ordinary_and_341_staged_probe_bound", func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(dir, "a-ord"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(dir, "history"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			bindStaging(t, dir, 0xE6)
+			retired := make([]SegmentRef, 0, 683+341*3)
+			for i := 0; i < 683; i++ {
+				retired = append(retired, SegmentRef{
+					Dataset: SegmentDatasetAccountLatest, Kind: SegmentLatest,
+					FromTxNum: uint64(i + 1), ToTxNum: uint64(i + 1),
+					Path: fmt.Sprintf("a-ord/ord-%04d.json", i), Size: 8,
+					Checksum: checksumBytes([]byte(fmt.Sprintf("m-ord-%d", i))),
+				})
+			}
+			for i := 1; i <= 341; i++ {
+				stem := fmt.Sprintf("history/state-domain-change-%04d-%04d", i, i)
+				retired = append(retired,
+					SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: uint64(i), ToTxNum: uint64(i), Path: stem + ".seg", Size: 8, Checksum: checksumBytes([]byte(stem + ".seg"))},
+					SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentInverted, FromTxNum: uint64(i), ToTxNum: uint64(i), Path: stem + ".idx", Size: 8, Checksum: checksumBytes([]byte(stem + ".idx"))},
+					SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccessor, FromTxNum: uint64(i), ToTxNum: uint64(i), Path: stem + ".kv", Size: 8, Checksum: checksumBytes([]byte(stem + ".kv"))},
+				)
+			}
+			m := NewManifestForChain(0, 0, nil, ChainIdentity{ChainID: 1, NetworkID: 1, GenesisHash: (common.Hash{0xE6}).Hex()})
+			m.Retired = retired
+			sortSegments(m.Retired)
+
+			leafProbes := 0
+			fs := retiredMetadataOS
+			baseLstat := fs.lstat
+			fs.lstat = func(p string) (os.FileInfo, error) {
+				ext := filepath.Ext(p)
+				if ext == ".json" || ext == ".seg" || ext == ".idx" || ext == ".kv" {
+					if filepath.Base(p) != ManifestFile && filepath.Base(p) != SnapshotCatalogFile {
+						leafProbes++
+					}
+				}
+				return baseLstat(p)
+			}
+			res, err := prepareRetiredMetadataSweepWithFS(ctx, dir, m, retiredMetadataSweepCursor{}, 1024, fs)
+			if err != nil {
+				t.Fatalf("mixed 683/341 sweep: %v", err)
+			}
+			if res.Removed > 1024 {
+				t.Fatalf("mixed 683/341 sweep exceeded removal budget 1024: removed=%d", res.Removed)
+			}
+			if leafProbes > 1024 {
+				t.Fatalf("mixed 683/341 sweep exceeded leaf probe budget 1024: probes=%d", leafProbes)
+			}
+		})
+	})
+
+	// R13-P2-02: Concrete staging trio construction MUST use exact
+	// HistoryStagingColdProver.trio companion predicates (rejecting mismatched
+	// dataset, mismatched AggregationSteps, and non-binary history paths!).
+	t.Run("r13_p2_02_concrete_staging_trio_rejects_incompatible_companions", func(t *testing.T) {
+		hRef := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 1, ToTxNum: 10, AggregationSteps: 1, Path: "history/state-domain-change-1-10.seg", Size: 8, Checksum: checksumBytes([]byte("h"))}
+		iRef := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentInverted, FromTxNum: 1, ToTxNum: 10, AggregationSteps: 1, Path: "history/state-domain-change-1-10.idx", Size: 8, Checksum: checksumBytes([]byte("i"))}
+		// (a) Wrong dataset on accessor (AccountLatest instead of StateDomainChange)!
+		wrongDatasetAcc := SegmentRef{Dataset: SegmentDatasetAccountLatest, Kind: SegmentAccessor, FromTxNum: 1, ToTxNum: 10, AggregationSteps: 1, Path: "history/state-domain-change-1-10.kv", Size: 8, Checksum: checksumBytes([]byte("a"))}
+		if trios, err := historyStagingConcreteTriosFromSlice([]SegmentRef{hRef, iRef, wrongDatasetAcc}); err != nil || len(trios) != 0 {
+			t.Fatalf("expected incompatible AccountLatest .kv companion to be rejected, got len=%d err=%v", len(trios), err)
+		}
+		// (b) Mismatched AggregationSteps!
+		wrongStepsAcc := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccessor, FromTxNum: 1, ToTxNum: 10, AggregationSteps: 2, Path: "history/state-domain-change-1-10.kv", Size: 8, Checksum: checksumBytes([]byte("a"))}
+		if trios, err := historyStagingConcreteTriosFromSlice([]SegmentRef{hRef, iRef, wrongStepsAcc}); err != nil || len(trios) != 0 {
+			t.Fatalf("expected mismatched AggregationSteps companion to be rejected, got len=%d err=%v", len(trios), err)
+		}
+		// (c) Non-binary legacy history path!
+		legacyH := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 1, ToTxNum: 10, AggregationSteps: 1, Path: "history/state-domain-change-1-10.json", Size: 8, Checksum: checksumBytes([]byte("h"))}
+		goodAcc := SegmentRef{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccessor, FromTxNum: 1, ToTxNum: 10, AggregationSteps: 1, Path: "history/state-domain-change-1-10.kv", Size: 8, Checksum: checksumBytes([]byte("a"))}
+		if trios, err := historyStagingConcreteTriosFromSlice([]SegmentRef{legacyH, iRef, goodAcc}); err != nil || len(trios) != 0 {
+			t.Fatalf("expected non-binary .json history to be rejected, got len=%d err=%v", len(trios), err)
+		}
+		// (d) Positive control: matching binary trio IS accepted!
+		if trios, err := historyStagingConcreteTriosFromSlice([]SegmentRef{hRef, iRef, goodAcc}); err != nil || len(trios) != 3 {
+			t.Fatalf("expected matching binary trio to be accepted (len=3), got len=%d err=%v", len(trios), err)
+		}
+	})
+
+	// R13-P2-03: Nested-directory sync failures MUST persist across retries (even
+	// when the unlinked file is already ENOENT), MUST block metadata GC from
+	// forgetting the missing ref until sync succeeds, MUST still sync already-unlinked
+	// dirs on partial cleanup failure/cancel, and MUST keep abandoned outputs queued!
+	t.Run("r13_p2_03_nested_dir_sync_failure_preserved_across_retries_partial_cancel_and_gc", func(t *testing.T) {
+		dir := t.TempDir()
+		owner := coldBuilderOwner(0xE7)
+		retRef, err := WriteLatestSegment(dir, SegmentRef{
+			Dataset: SegmentDatasetAccountLatest, Kind: SegmentLatest,
+			FromTxNum: 1, ToTxNum: 1, Path: "latest/sync-fail-old.json",
+		}, []LatestEntry{{Key: owner.AccountID().Bytes(), Value: []byte("r14-p203")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := NewManifest(1, 1, nil)
+		m.Retired = []SegmentRef{retRef}
+		if err := PublishManifest(dir, m); err != nil {
+			t.Fatal(err)
+		}
+		latestDirPhys := canonicalSnapshotPath(filepath.Join(dir, "latest"))
+		errSyncFail := errors.New("injected nested latest/ dir sync failure")
+		failLatestSync := true
+		syncFn := func(target string) error {
+			if failLatestSync && canonicalSnapshotPath(target) == latestDirPhys {
+				return errSyncFail
+			}
+			return syncSnapshotDir(target)
+		}
+
+		// Step 1: Prune unlinks latest/sync-fail-old.json, then latest/ sync fails -> returns error!
+		if _, err := pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx, dir, nil, syncFn); !errors.Is(err, errSyncFail) {
+			t.Fatalf("expected initial prune to return errSyncFail, got: %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, retRef.Path)); !os.IsNotExist(statErr) {
+			t.Fatalf("expected file unlinked before dir sync error, statErr=%v", statErr)
+		}
+		// Step 2: Retry when file is ALREADY ENOENT MUST STILL return errSyncFail (not silent nil!)!
+		if _, err := pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx, dir, nil, syncFn); !errors.Is(err, errSyncFail) {
+			t.Fatalf("expected retry on ENOENT with outstanding dir-sync failure to STILL fail, got: %v", err)
+		}
+		// Step 3: Metadata GC sweep MUST defer (NOT drop retired ref) while latest/ dir sync fails!
+		fsFail := retiredMetadataOS
+		fsFail.syncDir = syncFn
+		loadedM, err := LoadProductionManifest(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sweepBlocked, err := prepareRetiredMetadataSweepWithFS(ctx, dir, loadedM, retiredMetadataSweepCursor{}, 64, fsFail)
+		if err != nil {
+			t.Fatalf("prepareRetiredMetadataSweepWithFS(fail): %v", err)
+		}
+		if sweepBlocked.Removed != 0 || sweepBlocked.Deferred == "" || len(sweepBlocked.Manifest.Retired) != 1 {
+			t.Fatalf("expected metadata GC to defer when containing-dir sync fails, got %+v", sweepBlocked)
+		}
+		// Step 4: Once latest/ dir sync recovers, BOTH prune retry AND metadata GC succeed cleanly!
+		failLatestSync = false
+		if _, err := pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx, dir, nil, syncFn); err != nil {
+			t.Fatalf("expected retry after dir-sync recovery to succeed, got: %v", err)
+		}
+		sweepOK, err := prepareRetiredMetadataSweepWithFS(ctx, dir, loadedM, retiredMetadataSweepCursor{}, 64, fsFail)
+		if err != nil {
+			t.Fatalf("prepareRetiredMetadataSweepWithFS(ok): %v", err)
+		}
+		if sweepOK.Removed != 1 || len(sweepOK.Manifest.Retired) != 0 {
+			t.Fatalf("expected metadata GC to drop ref after dir-sync recovery, got %+v", sweepOK)
+		}
+
+		// Step 5: Partial cleanup cancel/error still flushes already-unlinked dirs!
+		dirPart := t.TempDir()
+		ref1, err := WriteLatestSegment(dirPart, SegmentRef{
+			Dataset: SegmentDatasetAccountLatest, Kind: SegmentLatest,
+			FromTxNum: 1, ToTxNum: 1, Path: "dir1/f1.json",
+		}, []LatestEntry{{Key: owner.AccountID().Bytes(), Value: []byte("p1")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref2, err := WriteLatestSegment(dirPart, SegmentRef{
+			Dataset: SegmentDatasetAccountLatest, Kind: SegmentLatest,
+			FromTxNum: 2, ToTxNum: 2, Path: "dir2/f2.json",
+		}, []LatestEntry{{Key: owner.AccountID().Bytes(), Value: []byte("p2")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mPart := NewManifest(1, 2, nil)
+		mPart.Retired = []SegmentRef{ref1, ref2}
+		if err := PublishManifest(dirPart, mPart); err != nil {
+			t.Fatal(err)
+		}
+		cancelCtx, cancel := context.WithCancel(ctx)
+		dir1Phys := canonicalSnapshotPath(filepath.Join(dirPart, "dir1"))
+		dir1Synced := false
+		prevEvict := testAfterEvictBeforeRemoveHook
+		testAfterEvictBeforeRemoveHook = func(_, normRel, _ string) {
+			if normRel == "dir2/f2.json" {
+				cancel()
+			}
+		}
+		defer func() { testAfterEvictBeforeRemoveHook = prevEvict }()
+		_, _ = pruneRetiredSegmentFilesContextWithVerifierAndSync(cancelCtx, dirPart, nil, func(target string) error {
+			if canonicalSnapshotPath(target) == dir1Phys {
+				dir1Synced = true
+			}
+			return syncSnapshotDir(target)
+		})
+		if !dir1Synced {
+			t.Fatal("expected partial cleanup cancel on dir2/f2.json to STILL sync already-unlinked dir1!")
+		}
+	})
+
+	// R13-P2-04: WriteSnapshotInstallProgress and contiguousCoverageBoundForManifest
+	// MUST respect contiguous history coverage from tx 1 (never jumping across
+	// internal gaps [1..50]+[151..200] OR leading gaps [151..200]!).
+	t.Run("r13_p2_04_install_progress_and_leading_gap_consistency", func(t *testing.T) {
+		dir := t.TempDir()
+		ch1 := binaryStateDomainChange(1, 50, 1, "r14-gap-1")
+		h1, i1, a1, err := writeStateDomainChangeBinaryFilesWithAccessor(dir, SegmentRef{
+			Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 1, ToTxNum: 50,
+			Path: "history/state-domain-change-1-50.seg",
+		}, []*rawdb.StateDomainChange{ch1}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch2 := binaryStateDomainChange(2, 200, 1, "r14-gap-2")
+		h2, i2, a2, err := writeStateDomainChangeBinaryFilesWithAccessor(dir, SegmentRef{
+			Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 151, ToTxNum: 200,
+			Path: "history/state-domain-change-151-200.seg",
+		}, []*rawdb.StateDomainChange{ch2}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// (a) Internal gap [1..50] + [151..200]: WriteSnapshotInstallProgress MUST clamp all 3 stages to 50!
+		gappedM := NewManifest(1, 200, []SegmentRef{h1, i1, a1, h2, i2, a2})
+		gappedM.Progress = &Progress{HistoryBuildTxNum: 50, AccessorBuildTxNum: 50, HotPruneTxNum: 50}
+		installDB := rawdb.NewMemoryDatabase()
+		defer installDB.Close()
+		if _, err := WriteSnapshotInstallProgress(installDB, gappedM); err != nil {
+			t.Fatalf("WriteSnapshotInstallProgress(gapped): %v", err)
+		}
+		for _, tc := range []struct {
+			name  string
+			stage rawdb.StageID
+		}{
+			{"History", rawdb.StageSnapshotHistory},
+			{"Accessor", rawdb.StageSnapshotAccessor},
+			{"HotPrune", rawdb.StageSnapshotHotPrune},
+		} {
+			row, ok, err := rawdb.ReadStageProgressRow(installDB, tc.stage)
+			if err != nil || !ok || row.BlockNum != 50 {
+				t.Fatalf("WriteSnapshotInstallProgress(gapped) %s = %+v ok=%v err=%v, want 50", tc.name, row, ok, err)
+			}
+		}
+
+		// (b) Leading gap [151..200] inside VisibleTxStart=1: ALL derivation paths MUST yield 0!
+		leadingGapNoProg := NewManifest(1, 200, []SegmentRef{h2, i2, a2})
+		coldVis, err := coldSnapshotVisibleTxEndFromManifest(leadingGapNoProg, SegmentDatasetStateDomainChange)
+		if err != nil || coldVis != 0 {
+			t.Fatalf("expected coldSnapshotVisibleTxEndFromManifest(leadingGap VisibleTxStart=1) = 0, got %d err=%v", coldVis, err)
+		}
+		leadingGapM := NewManifest(1, 200, []SegmentRef{h2, i2, a2})
+		leadingGapM.Progress = &Progress{HistoryBuildTxNum: 200, AccessorBuildTxNum: 200, HotPruneTxNum: 200}
+		bound := contiguousCoverageBoundForManifest(leadingGapM)
+		if bound.HistoryBuildTxNum != 0 || bound.AccessorBuildTxNum != 0 || bound.HotPruneTxNum != 0 {
+			t.Fatalf("expected contiguousCoverageBoundForManifest(leadingGap) = 0, got %+v", bound)
+		}
+		clamped := clampProgressToManifest(leadingGapM.Progress, leadingGapM)
+		if clamped.HistoryBuildTxNum != 0 || clamped.AccessorBuildTxNum != 0 || clamped.HotPruneTxNum != 0 {
+			t.Fatalf("expected clampProgressToManifest(leadingGap) = 0, got %+v", clamped)
+		}
+		leadDB := rawdb.NewMemoryDatabase()
+		defer leadDB.Close()
+		if _, err := WriteSnapshotInstallProgress(leadDB, leadingGapM); err != nil {
+			t.Fatalf("WriteSnapshotInstallProgress(leadingGap): %v", err)
+		}
+		for _, stage := range []rawdb.StageID{rawdb.StageSnapshotHistory, rawdb.StageSnapshotAccessor, rawdb.StageSnapshotHotPrune} {
+			if row, ok, err := rawdb.ReadStageProgressRow(leadDB, stage); err != nil || (ok && row.BlockNum != 0) {
+				t.Fatalf("WriteSnapshotInstallProgress(leadingGap) %s = %+v ok=%v err=%v, want 0", stage, row, ok, err)
+			}
+		}
+
+		// (c) Unified origin for windowed [151..200] (VisibleTxStart=151): BOTH
+		// coldSnapshotVisibleTxEndFromManifest AND contiguousCoverageBoundForManifest
+		// agree on 200, while replacing a genesis-origin [1..200] manifest on disk
+		// with [151..200] clamps writeManifestProgressStagesForManifest to 0!
+		windowedM := NewManifest(151, 200, []SegmentRef{h2, i2, a2})
+		winColdVis, err := coldSnapshotVisibleTxEndFromManifest(windowedM, SegmentDatasetStateDomainChange)
+		if err != nil || winColdVis != 200 {
+			t.Fatalf("expected coldSnapshotVisibleTxEndFromManifest(windowed 151..200) = 200, got %d err=%v", winColdVis, err)
+		}
+		winBound := contiguousCoverageBoundForManifest(windowedM)
+		if winBound.HistoryBuildTxNum != 200 || winBound.AccessorBuildTxNum != 200 {
+			t.Fatalf("expected contiguousCoverageBoundForManifest(windowed 151..200) = 200, got %+v", winBound)
+		}
+		if err := PublishManifest(dir, windowedM); err != nil {
+			t.Fatal(err)
+		}
+		genesisProposed := NewManifest(1, 200, nil)
+		genesisProposed.Progress = &Progress{HistoryBuildTxNum: 200, AccessorBuildTxNum: 200, HotPruneTxNum: 200}
+		replDB := rawdb.NewMemoryDatabase()
+		defer replDB.Close()
+		if err := writeManifestProgressStagesForManifest(replDB, dir, genesisProposed); err != nil {
+			t.Fatalf("writeManifestProgressStagesForManifest(prefix-dropped replacement): %v", err)
+		}
+		for _, stage := range []rawdb.StageID{rawdb.StageSnapshotHistory, rawdb.StageSnapshotAccessor, rawdb.StageSnapshotHotPrune} {
+			if row, ok, err := rawdb.ReadStageProgressRow(replDB, stage); err != nil || (ok && row.BlockNum != 0) {
+				t.Fatalf("prefix-dropped replacement %s = %+v ok=%v err=%v, want 0", stage, row, ok, err)
+			}
+		}
+	})
+
+	// R13-P2-05: Concurrent pendingOutputScope abandonment under capacity=2 MUST
+	// transfer reserved slots atomically to queued capacity and NEVER overflow
+	// maxAbandonedOutputsPerDir or maxAbandonedOutputsTotal!
+	t.Run("r13_p2_05_concurrent_scope_abandonment_never_exceeds_abandoned_capacity", func(t *testing.T) {
+		prevDirCap := maxAbandonedOutputsPerDir
+		prevTotalCap := maxAbandonedOutputsTotal
+		maxAbandonedOutputsPerDir = 2
+		maxAbandonedOutputsTotal = 2
+		defer func() {
+			maxAbandonedOutputsPerDir = prevDirCap
+			maxAbandonedOutputsTotal = prevTotalCap
+		}()
+
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "history"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		historyReadLeaseGate.RLock()
+		readerHeld := true
+		defer func() {
+			if readerHeld {
+				historyReadLeaseGate.RUnlock()
+			}
+		}()
+
+		var overflowDetected atomic.Bool
+		stopObserver := make(chan struct{})
+		observerDone := make(chan struct{})
+		go func() {
+			defer close(observerDone)
+			for {
+				select {
+				case <-stopObserver:
+					return
+				default:
+					abandonedBuiltOutputs.mu.Lock()
+					tot := abandonedBuiltOutputs.total + abandonedBuiltOutputs.reservedTotal
+					if tot > maxAbandonedOutputsTotal {
+						overflowDetected.Store(true)
+					}
+					for d, items := range abandonedBuiltOutputs.byDir {
+						if len(items)+abandonedBuiltOutputs.reservedByDir[d] > maxAbandonedOutputsPerDir {
+							overflowDetected.Store(true)
+						}
+					}
+					abandonedBuiltOutputs.mu.Unlock()
+					runtime.Gosched()
+				}
+			}
+		}()
+
+		var wg sync.WaitGroup
+		for g := 0; g < 16; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				scope := newPendingOutputScope(dir)
+				for k := 0; k < 2; k++ {
+					data := []byte(fmt.Sprintf("r14-p205-g%d-k%d", id, k))
+					tmp := filepath.Join(dir, fmt.Sprintf(".p205-g%d-k%d.tmp", id, k))
+					if err := os.WriteFile(tmp, data, 0o644); err != nil {
+						continue
+					}
+					_, err := installImmutableSnapshotFile(dir, fmt.Sprintf("history/p205-g%d-k%d.seg", id, k), tmp, uint64(len(data)), checksumBytes(data), scope)
+					if err != nil {
+						_ = os.Remove(tmp)
+					}
+				}
+				cands := scope.ReleaseForCleanup()
+				reclaimUnreferencedBuiltOutputs(dir, nil, cands...)
+			}(g)
+		}
+		wg.Wait()
+		close(stopObserver)
+		<-observerDone
+
+		if overflowDetected.Load() {
+			t.Fatal("observed queued + reserved overflowing maxAbandonedOutputsPerDir/Total during concurrent abandonment!")
+		}
+		if got := pendingAbandonedBuiltOutputCount(dir); got > 2 {
+			t.Fatalf("expected queued abandoned count <= 2, got %d", got)
+		}
+		historyReadLeaseGate.RUnlock()
+		readerHeld = false
+		drainAbandonedBuiltOutputs(dir)
+		abandonedBuiltOutputs.mu.Lock()
+		remTotal, remReserved := abandonedBuiltOutputs.total, abandonedBuiltOutputs.reservedTotal
+		abandonedBuiltOutputs.mu.Unlock()
+		if remTotal != 0 || remReserved != 0 {
+			t.Fatalf("expected clean drain with total=0 reserved=0, got total=%d reserved=%d", remTotal, remReserved)
+		}
+	})
+
+	// R13-P2-06: unpinOutputOwnership MUST promote already-present entries to MRU
+	// front, AND concurrent enqueue/dequeue/scope handoff under -race MUST leave
+	// zero leaked pinnedOwnership entries!
+	t.Run("r13_p2_06_ownership_unpin_mru_promotion_and_concurrent_enqueue_dequeue_no_pin_leak", func(t *testing.T) {
+		prevOwnCap := maxOutputOwnershipPathsPerDir
+		maxOutputOwnershipPathsPerDir = 4
+		defer func() { maxOutputOwnershipPathsPerDir = prevOwnCap }()
+
+		dir := t.TempDir()
+		canonRoot, err := resolveSnapshotRootStrict(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// (a) Pin p0 (tail), insert p1, p2, p3 (so p0 is at LRU tail!), unpin p0 ->
+		// MUST promote p0 to MRU front so inserting p4 evicts p1 (NOT p0)!
+		p0 := filepath.Join(canonRoot, "history", "p0.seg")
+		p1 := filepath.Join(canonRoot, "history", "p1.seg")
+		p2 := filepath.Join(canonRoot, "history", "p2.seg")
+		p3 := filepath.Join(canonRoot, "history", "p3.seg")
+		p4 := filepath.Join(canonRoot, "history", "p4.seg")
+		ep0 := recordCreatedOutputOwnershipAndPin(canonRoot, p0)
+		ep1 := recordCreatedOutputOwnership(canonRoot, p1)
+		_ = recordCreatedOutputOwnership(canonRoot, p2)
+		_ = recordCreatedOutputOwnership(canonRoot, p3)
+		unpinOutputOwnership(canonRoot, p0)
+		_ = recordCreatedOutputOwnership(canonRoot, p4)
+		if !isOutputOwnershipReclaimable(canonRoot, p0, ep0) {
+			t.Fatal("expected unpinned p0 to be promoted to MRU front and survive eviction of 1 entry!")
+		}
+		if isOutputOwnershipReclaimable(canonRoot, p1, ep1) {
+			t.Fatal("expected oldest unpinned tail entry p1 to be evicted instead of recently unpinned p0")
+		}
+
+		// (b) Concurrent scope handoff + enqueue/dequeue stress leaves ZERO leaked pinnedOwnership entries!
+		dir2 := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir2, "history"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		for g := 0; g < 12; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for iter := 0; iter < 4; iter++ {
+					scope := newPendingOutputScope(dir2)
+					data := []byte(fmt.Sprintf("r14-p206-g%d-i%d", id, iter))
+					tmp := filepath.Join(dir2, fmt.Sprintf(".p206-g%d-i%d.tmp", id, iter))
+					if err := os.WriteFile(tmp, data, 0o644); err != nil {
+						continue
+					}
+					_, err := installImmutableSnapshotFile(dir2, fmt.Sprintf("history/p206-g%d-i%d.seg", id, iter), tmp, uint64(len(data)), checksumBytes(data), scope)
+					if err != nil {
+						_ = os.Remove(tmp)
+					}
+					cands := scope.ReleaseForCleanup()
+					reclaimUnreferencedBuiltOutputs(dir2, nil, cands...)
+					drainAbandonedBuiltOutputs(dir2)
+				}
+			}(g)
+		}
+		wg.Wait()
+		drainAbandonedBuiltOutputs(dir2)
+		norm2 := normalizeImmutableReadCacheDir(dir2)
+		pendingSnapshotOutputs.mu.Lock()
+		leakedPins := len(pendingSnapshotOutputs.pinnedOwnership[norm2])
+		pendingSnapshotOutputs.mu.Unlock()
+		if leakedPins != 0 {
+			t.Fatalf("expected 0 leaked pinnedOwnership entries after concurrent stress, got %d", leakedPins)
+		}
+	})
+
+	// R13-P2-07: Healthy large FetchRemoteSnapshot exceeding maxAbandonedOutputsPerDir
+	// MUST succeed without hitting errAbandonedOutputQueueFull or consuming abandoned slots!
+	t.Run("r13_p2_07_large_fetch_not_capped_by_abandoned_output_limit", func(t *testing.T) {
+		prevDirCap := maxAbandonedOutputsPerDir
+		prevTotalCap := maxAbandonedOutputsTotal
+		maxAbandonedOutputsPerDir = 4
+		maxAbandonedOutputsTotal = 4
+		defer func() {
+			maxAbandonedOutputsPerDir = prevDirCap
+			maxAbandonedOutputsTotal = prevTotalCap
+		}()
+
+		srcDir := t.TempDir()
+		chain := ChainIdentity{ChainID: 1, NetworkID: 1, GenesisHash: (common.Hash{0xE8}).Hex()}
+		// Build 4 valid registered binary history trios = 12 files (12 > maxAbandonedOutputsPerDir=4)!
+		owner := coldBuilderOwner(0xE8)
+		var segs []SegmentRef
+		for i := 1; i <= 4; i++ {
+			refs := writeStorageRoutingTestSegment(t, srcDir, uint64(i), uint64(i), storageRoutingTestChange(uint64(i), owner, storageRoutingTestSlot(uint64(i)), fmt.Sprintf("val-%02d", i)))
+			segs = append(segs, refs...)
+		}
+		mSrc := NewManifestForChain(1, 4, segs, chain)
+		if err := PublishManifest(srcDir, mSrc); err != nil {
+			t.Fatal(err)
+		}
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := PublishSignedSnapshotCatalog(srcDir, priv); err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.FileServer(http.Dir(srcDir)))
+		defer srv.Close()
+
+		dstDir := t.TempDir()
+		res, err := FetchRemoteSnapshot(ctx, FetchRemoteSnapshotOptions{
+			BaseURL:     srv.URL,
+			Dir:         dstDir,
+			Expected:    chain,
+			TrustedKeys: []ed25519.PublicKey{pub},
+			HTTPClient:  srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("FetchRemoteSnapshot(12 files with abandoned cap=4) failed: %v", err)
+		}
+		if res.FilesDownloaded != 14 {
+			t.Fatalf("expected 14 downloaded files (12 segments + catalog + published manifest), got %d", res.FilesDownloaded)
+		}
+		abandonedBuiltOutputs.mu.Lock()
+		remReserved := abandonedBuiltOutputs.reservedTotal
+		abandonedBuiltOutputs.mu.Unlock()
+		if remReserved != 0 {
+			t.Fatalf("expected 0 abandoned slots reserved by FetchRemoteSnapshot, got %d", remReserved)
+		}
+	})
+
+	// R13-P2-08: External-tier batched drain MUST be O(D+Q) (not O(Q*D)), batch-wide
+	// metadata errors MUST NOT rebuild the index Q times, and drain under a held
+	// reader lease MUST exit via fast probe with 0 manifest reads!
+	t.Run("r13_p2_08_external_tier_batch_drain_linear_and_shared_error_and_skip_redundant_drain", func(t *testing.T) {
+		const numTiers = 20
+		dir := t.TempDir()
+		owner := coldBuilderOwner(0xE9)
+		var activeRefs []SegmentRef
+		for i := 0; i < numTiers; i++ {
+			ext := t.TempDir()
+			tier := fmt.Sprintf("tier-%02d", i)
+			if err := os.Symlink(ext, filepath.Join(dir, tier)); err != nil {
+				t.Skipf("symlink unsupported: %v", err)
+			}
+			ref, err := WriteLatestSegment(dir, SegmentRef{
+				Dataset: SegmentDatasetAccountLatest, Kind: SegmentLatest,
+				FromTxNum: uint64(i + 1), ToTxNum: uint64(i + 1),
+				Path: fmt.Sprintf("%s/active-%02d.json", tier, i),
+			}, []LatestEntry{{Key: owner.AccountID().Bytes(), Value: []byte(fmt.Sprintf("act-%02d", i))}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			activeRefs = append(activeRefs, ref)
+		}
+		if err := PublishManifest(dir, NewManifest(1, numTiers, activeRefs)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Enqueue Q=20 external-tier abandoned files behind a held reader lease.
+		historyReadLeaseGate.RLock()
+		beforeBlockedReads := protectedManifestCacheProdReads.Load()
+		for i := 0; i < numTiers; i++ {
+			rel := fmt.Sprintf("tier-%02d/abandoned-%02d.seg", i, i)
+			data := []byte(fmt.Sprintf("r14-p208-ab-%02d", i))
+			tmp := filepath.Join(dir, fmt.Sprintf(".p208-%02d.tmp", i))
+			if err := os.WriteFile(tmp, data, 0o644); err != nil {
+				historyReadLeaseGate.RUnlock()
+				t.Fatal(err)
+			}
+			out, err := installImmutableSnapshotFile(dir, rel, tmp, uint64(len(data)), checksumBytes(data), nil)
+			if err != nil || !out.Created {
+				historyReadLeaseGate.RUnlock()
+				t.Fatalf("install %s: out=%+v err=%v", rel, out, err)
+			}
+			reclaimUnreferencedBuiltOutcome(dir, nil, SegmentRef{Path: rel, Size: uint64(len(data)), Checksum: checksumBytes(data)}, out)
+		}
+		// Calling drainAbandonedBuiltOutputs while reader lease is held MUST fast-exit with 0 manifest reads!
+		beforeFastDrainReads := protectedManifestCacheProdReads.Load()
+		drainAbandonedBuiltOutputs(dir)
+		if delta := protectedManifestCacheProdReads.Load() - beforeFastDrainReads; delta != 0 {
+			historyReadLeaseGate.RUnlock()
+			t.Fatalf("expected 0 manifest reads during reader-blocked drainAbandonedBuiltOutputs, got %d", delta)
+		}
+		_ = beforeBlockedReads
+		historyReadLeaseGate.RUnlock()
+
+		// (a) Batch-wide error: corrupt manifest.json temporarily and assert Q=20 batch builds index at most ONCE!
+		origManifest, err := os.ReadFile(filepath.Join(dir, ManifestFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ManifestFile), []byte("{corrupt"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		beforeErrReads := protectedManifestCacheProdReads.Load()
+		drainAbandonedBuiltOutputs(dir)
+		if delta := protectedManifestCacheProdReads.Load() - beforeErrReads; delta > 1 {
+			t.Fatalf("expected batch-wide error to read corrupt manifest at most once across 20 candidates (not 20!), got %d", delta)
+		}
+		if got := pendingAbandonedBuiltOutputCount(dir); got != numTiers {
+			t.Fatalf("expected all %d candidates deferred on corrupt manifest, got %d", numTiers, got)
+		}
+
+		// (b) Restore valid manifest and drain all 20 external candidates -> O(D+Q), NOT O(Q*D)=400!
+		if err := os.WriteFile(filepath.Join(dir, ManifestFile), origManifest, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		beforeDirRes := protectedManifestCacheDirResolutions.Load()
+		beforeReads := protectedManifestCacheProdReads.Load()
+		drainAbandonedBuiltOutputs(dir)
+		if got := pendingAbandonedBuiltOutputCount(dir); got != 0 {
+			t.Fatalf("expected all %d external candidates reclaimed, remaining=%d", numTiers, got)
+		}
+		if readDelta := protectedManifestCacheProdReads.Load() - beforeReads; readDelta > 1 {
+			t.Fatalf("expected <=1 manifest read for 20-candidate external batch drain, got %d", readDelta)
+		}
+		if dirDelta := protectedManifestCacheDirResolutions.Load() - beforeDirRes; dirDelta > numTiers*3 {
+			t.Fatalf("expected O(D+Q) dir resolutions (<=%d, not Q*D=%d), got %d", numTiers*3, numTiers*numTiers, dirDelta)
+		}
+	})
+
+	// R13-P2-09: pruneRetiredHistoryRoutingContext MUST do 0 dir resolutions and
+	// 0 leaf stats when there are 0 routing candidates, AND avoid O(R) leaf stats
+	// on nonempty batches while preserving routing leaf-symlink protection!
+	t.Run("r13_p2_09_routing_retirement_zero_work_when_empty_and_selective_stats_when_nonempty", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "latest"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		const numOrdinary = 200
+		segs := make([]SegmentRef, 0, numOrdinary+2)
+		for i := 0; i < numOrdinary; i++ {
+			rel := fmt.Sprintf("latest/ord-%04d.json", i)
+			if err := os.WriteFile(filepath.Join(dir, rel), []byte("ord"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			segs = append(segs, SegmentRef{
+				Dataset: SegmentDatasetAccountLatest, Kind: SegmentLatest,
+				FromTxNum: uint64(i + 1), ToTxNum: uint64(i + 1),
+				Path: rel, Size: 3, Checksum: checksumBytes([]byte("ord")),
+			})
+		}
+		if err := PublishManifest(dir, NewManifest(1, numOrdinary, segs)); err != nil {
+			t.Fatal(err)
+		}
+
+		// (a) 0 retired routing candidates -> ZERO dir resolutions and ZERO leaf stats!
+		beforeDir := protectedManifestCacheDirResolutions.Load()
+		beforeLeaf := protectedManifestCacheLeafStats.Load()
+		resEmpty, err := pruneRetiredHistoryRoutingContext(ctx, dir, retiredMetadataSweepCursor{})
+		if err != nil {
+			t.Fatalf("pruneRetiredHistoryRoutingContext(empty): %v", err)
+		}
+		if resEmpty.FilesDeleted != 0 {
+			t.Fatalf("expected 0 deletions on empty routing retired list, got %+v", resEmpty)
+		}
+		if got := protectedManifestCacheDirResolutions.Load() - beforeDir; got != 0 {
+			t.Fatalf("expected 0 dir resolutions when 0 routing candidates exist, got %d", got)
+		}
+		if got := protectedManifestCacheLeafStats.Load() - beforeLeaf; got != 0 {
+			t.Fatalf("expected 0 leaf stats when 0 routing candidates exist, got %d", got)
+		}
+
+		// (b) Nonempty routing batch with 200 ordinary active segments: leaf stats stay O(routing refs), NOT 200+!
+		if err := os.MkdirAll(filepath.Join(dir, "history"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		actRouteBytes := append(append([]byte(nil), storageRoutingMagic[:]...), []byte("-act-route")...)
+		retRouteBytes := append(append([]byte(nil), storageRoutingMagic[:]...), []byte("-ret-route")...)
+		actRouteCS := checksumBytes(actRouteBytes)
+		retRouteCS := checksumBytes(retRouteBytes)
+		actDigest, _ := snapshotChecksumDigest(actRouteCS)
+		retDigest, _ := snapshotChecksumDigest(retRouteCS)
+		actRouteRel := fmt.Sprintf("history/storage-routing-1-2-%s.route", actDigest)
+		retRouteRel := fmt.Sprintf("history/storage-routing-1-1-%s.route", retDigest)
+		if err := os.WriteFile(filepath.Join(dir, actRouteRel), actRouteBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, retRouteRel), retRouteBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mNonEmpty := NewManifest(1, numOrdinary, append(append([]SegmentRef(nil), segs...), SegmentRef{
+			Dataset: SegmentDatasetStateDomainChange, Kind: SegmentStorageHistoryRouting,
+			FromTxNum: 1, ToTxNum: 2, Path: actRouteRel, Size: uint64(len(actRouteBytes)), Checksum: actRouteCS,
+			LookupRoot: checksumBytes([]byte("act-route-meta")),
+		}))
+		mNonEmpty.Generation = 2
+		mNonEmpty.Retired = []SegmentRef{{
+			Dataset: SegmentDatasetStateDomainChange, Kind: SegmentStorageHistoryRouting,
+			FromTxNum: 1, ToTxNum: 1, Path: retRouteRel, Size: uint64(len(retRouteBytes)), Checksum: retRouteCS,
+			LookupRoot: checksumBytes([]byte("ret-route-meta")),
+		}}
+		if err := PublishManifest(dir, mNonEmpty); err != nil {
+			t.Fatal(err)
+		}
+		beforeLeaf = protectedManifestCacheLeafStats.Load()
+		resNonEmpty, err := pruneRetiredHistoryRoutingContext(ctx, dir, retiredMetadataSweepCursor{})
+		if err != nil {
+			t.Fatalf("pruneRetiredHistoryRoutingContext(nonempty): %v", err)
+		}
+		if resNonEmpty.FilesDeleted != 1 {
+			t.Fatalf("expected 1 retired routing file deleted, got %+v", resNonEmpty)
+		}
+		if got := protectedManifestCacheLeafStats.Load() - beforeLeaf; got > 16 {
+			t.Fatalf("expected selective leaf stats (<=16 across 200 ordinary refs, NOT 200+), got %d", got)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, actRouteRel)); statErr != nil {
+			t.Fatalf("active routing file unexpectedly deleted: %v", statErr)
+		}
+
+		// (c) Active StorageHistoryRouting leaf symlink still rejected (fail-closed across routing families)!
+		symRouteRel := fmt.Sprintf("history/storage-routing-2-3-%s.route", actDigest)
+		if err := os.Symlink(filepath.Join(dir, actRouteRel), filepath.Join(dir, symRouteRel)); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+		mSym := NewManifest(1, numOrdinary, append(append([]SegmentRef(nil), segs...), SegmentRef{
+			Dataset: SegmentDatasetStateDomainChange, Kind: SegmentStorageHistoryRouting,
+			FromTxNum: 2, ToTxNum: 3, Path: symRouteRel, Size: uint64(len(actRouteBytes)), Checksum: actRouteCS,
+			LookupRoot: checksumBytes([]byte("act-route-meta")),
+		}))
+		mSym.Generation = 3
+		mSym.Retired = []SegmentRef{{
+			Dataset: SegmentDatasetStateDomainChange, Kind: SegmentStorageHistoryRouting,
+			FromTxNum: 1, ToTxNum: 2, Path: actRouteRel, Size: uint64(len(actRouteBytes)), Checksum: actRouteCS,
+			LookupRoot: checksumBytes([]byte("act-route-meta")),
+		}}
+		if err := PublishManifest(dir, mSym); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pruneRetiredHistoryRoutingContext(ctx, dir, retiredMetadataSweepCursor{}); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected pruneRetiredHistoryRoutingContext to reject active StorageHistoryRouting leaf symlink, got: %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, actRouteRel)); statErr != nil {
+			t.Fatalf("active storage routing target was unlinked despite leaf symlink error: %v", statErr)
+		}
+	})
+
+	// R13-P2-10: Deferred event-retirement trim MUST recheck physical absence AND
+	// deletion identity, preserving retired metadata whenever the path was
+	// recreated on disk OR replaced by a different retired SegmentRef!
+	t.Run("r13_p2_10_deferred_event_retirement_trim_preserves_recreated_and_reretired_file", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "log"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		origBytes := []byte("r14-p210-event-orig")
+		rel := "log/event-log-1-2.seg"
+		if err := os.WriteFile(filepath.Join(dir, rel), origBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		origRef := SegmentRef{
+			Dataset: SegmentDatasetEventLog, Kind: SegmentEventLog,
+			FromTxNum: 1, ToTxNum: 2, Path: rel,
+			Size: uint64(len(origBytes)), Checksum: checksumBytes(origBytes),
+		}
+		m := NewManifest(1, 2, nil)
+		m.Retired = []SegmentRef{origRef}
+		if err := PublishManifest(dir, m); err != nil {
+			t.Fatal(err)
+		}
+		unlinkedRefs, err := deleteObsoleteEventLogCompactionFilesWithSync(dir, []SegmentRef{origRef}, nil, nil, syncSnapshotDir)
+		if err != nil || len(unlinkedRefs) != 1 {
+			t.Fatalf("deleteObsoleteEventLogCompactionFilesWithSync: refs=%v err=%v", unlinkedRefs, err)
+		}
+		unlinkedPaths := map[string]struct{}{rel: {}}
+
+		// (a) File recreated on disk before deferred trim runs -> MUST preserve retired metadata!
+		if err := os.WriteFile(filepath.Join(dir, rel), origBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := trimUnlinkedEventLogRetiredManifestWithRefs(dir, unlinkedPaths, unlinkedRefs); err != nil {
+			t.Fatalf("trimUnlinkedEventLogRetiredManifestWithRefs(recreated): %v", err)
+		}
+		afterRecreate, err := LoadProductionManifest(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(afterRecreate.Retired) != 1 || afterRecreate.Retired[0].Path != rel {
+			t.Fatalf("expected recreated event file to keep its retired metadata, got %+v", afterRecreate.Retired)
+		}
+
+		// (b) File is ENOENT on disk, but retired metadata changed identity (different checksum/size) -> MUST preserve!
+		if err := os.Remove(filepath.Join(dir, rel)); err != nil {
+			t.Fatal(err)
+		}
+		changedRef := origRef
+		changedRef.Checksum = checksumBytes([]byte("r14-p210-DIFFERENT-RETIREMENT"))
+		changedRef.Size = 29
+		mChanged := NewManifest(1, 2, nil)
+		mChanged.Generation = afterRecreate.Generation + 1
+		mChanged.Retired = []SegmentRef{changedRef}
+		if err := PublishManifest(dir, mChanged); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := trimUnlinkedEventLogRetiredManifestWithRefs(dir, unlinkedPaths, unlinkedRefs); err != nil {
+			t.Fatalf("trimUnlinkedEventLogRetiredManifestWithRefs(changedRef): %v", err)
+		}
+		afterChanged, err := LoadProductionManifest(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(afterChanged.Retired) != 1 || afterChanged.Retired[0].Checksum != changedRef.Checksum {
+			t.Fatalf("expected changed retired SegmentRef to be preserved by stale trim, got %+v", afterChanged.Retired)
+		}
+
+		// (c) Positive control: matching origRef + verified ENOENT on disk -> cleanly trimmed!
+		mMatch := NewManifest(1, 2, nil)
+		mMatch.Generation = afterChanged.Generation + 1
+		mMatch.Retired = []SegmentRef{origRef}
+		if err := PublishManifest(dir, mMatch); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := trimUnlinkedEventLogRetiredManifestWithRefs(dir, unlinkedPaths, unlinkedRefs); err != nil {
+			t.Fatalf("trimUnlinkedEventLogRetiredManifestWithRefs(match): %v", err)
+		}
+		afterTrim, err := LoadProductionManifest(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(afterTrim.Retired) != 0 {
+			t.Fatalf("expected matching verified-ENOENT retired ref to be trimmed, got %+v", afterTrim.Retired)
 		}
 	})
 }

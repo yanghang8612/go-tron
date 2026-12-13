@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -637,11 +636,7 @@ func verifyManifestLatestBinarySidecarSet(ctx context.Context, dir string, manif
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := checkLatestBinarySegmentContext(ctx, dir, ref); err != nil {
-		return err
-	}
-	path := filepath.Join(dir, ref.Path)
-	segFile, segHeader, err := openLatestBinaryReader(path, ref)
+	segFile, segHeader, segStat, segCanon, segNormRel, path, segFP, err := checkAndOpenAuthenticatedLatestBinarySegmentContext(ctx, dir, ref)
 	if err != nil {
 		return err
 	}
@@ -650,10 +645,7 @@ func verifyManifestLatestBinarySidecarSet(ctx context.Context, dir string, manif
 	if cfg.HasLatestAccessor {
 		accessorRef, ok := latestBinaryAccessorRef(manifest, ref)
 		if ok {
-			if err := checkLatestBinaryAccessorContext(ctx, dir, accessorRef); err != nil {
-				return err
-			}
-			accessorFile, accessorHeader, err := openLatestBinaryAccessorReader(dir, accessorRef)
+			accessorFile, accessorHeader, accStat, accCanon, accNormRel, accPhys, accFP, err := checkAndOpenAuthenticatedLatestBinaryAccessorContext(ctx, dir, accessorRef)
 			if err != nil {
 				return err
 			}
@@ -664,6 +656,12 @@ func verifyManifestLatestBinarySidecarSet(ctx context.Context, dir string, manif
 			if err := verifyLatestBinaryAccessorOffsetsAgainstSegmentContext(ctx, path, segFile, segHeader, accessorFile, accessorHeader); err != nil {
 				return err
 			}
+			if err := verifyAuthenticatedOpenFileUnchanged(accessorFile, accStat, accFP, accessorRef.Path); err != nil {
+				return err
+			}
+			if err := verifyAuthenticatedSnapshotPathStillBound(accCanon, accNormRel, accPhys, accStat, accessorRef.Path); err != nil {
+				return err
+			}
 		}
 	}
 	if cfg.HasLatestBTree {
@@ -671,10 +669,7 @@ func verifyManifestLatestBinarySidecarSet(ctx context.Context, dir string, manif
 		if !ok {
 			return fmt.Errorf("snapshots: binary latest %q missing required btree %q", ref.Path, latestBinaryBTreePath(ref.Path))
 		}
-		if err := checkLatestBTreeSegmentContext(ctx, dir, btreeRef); err != nil {
-			return err
-		}
-		btreeFile, btreeHeader, err := openLatestBinaryBTreeReader(dir, btreeRef)
+		btreeFile, btreeHeader, btStat, btCanon, btNormRel, btPhys, btFP, err := checkAndOpenAuthenticatedLatestBinaryBTreeContext(ctx, dir, btreeRef)
 		if err != nil {
 			return err
 		}
@@ -685,8 +680,17 @@ func verifyManifestLatestBinarySidecarSet(ctx context.Context, dir string, manif
 		if err := verifyLatestBinaryBTreeAgainstSegmentContext(ctx, path, segFile, segHeader, btreeFile, btreeHeader); err != nil {
 			return err
 		}
+		if err := verifyAuthenticatedOpenFileUnchanged(btreeFile, btStat, btFP, btreeRef.Path); err != nil {
+			return err
+		}
+		if err := verifyAuthenticatedSnapshotPathStillBound(btCanon, btNormRel, btPhys, btStat, btreeRef.Path); err != nil {
+			return err
+		}
 	}
-	return nil
+	if err := verifyAuthenticatedOpenFileUnchanged(segFile, segStat, segFP, ref.Path); err != nil {
+		return err
+	}
+	return verifyAuthenticatedSnapshotPathStillBound(segCanon, segNormRel, path, segStat, ref.Path)
 }
 
 func verifyManifestEventLogSidecarsContext(ctx context.Context, dir string, manifest *Manifest) error {

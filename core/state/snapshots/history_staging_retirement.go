@@ -81,13 +81,23 @@ func historyStagingConcreteTriosFromSlice(refs []SegmentRef) (map[string]*histor
 	}
 	seenKeys := make(map[historyStagingTrioKey]struct{})
 	for _, history := range refs {
-		if history.NormalizedDataset() != SegmentDatasetStateDomainChange || history.Kind != SegmentHistory {
+		if history.NormalizedDataset() != SegmentDatasetStateDomainChange || history.Kind != SegmentHistory || !cfg.IsHistoryBinarySegmentPath(history.Path) {
 			continue
 		}
 		idx, hasIdx := byPath[cfg.HistoryIndexPathFor(history.Path)]
 		accessor, hasAccessor := byPath[cfg.HistoryAccessorPathFor(history.Path)]
-		if !hasIdx || !hasAccessor || idx.Kind != SegmentInverted || accessor.Kind != SegmentAccessor || idx.FromTxNum != history.FromTxNum || idx.ToTxNum != history.ToTxNum || accessor.FromTxNum != history.FromTxNum || accessor.ToTxNum != history.ToTxNum {
-			continue // incomplete trio remains physically protected
+		if !hasIdx || !hasAccessor ||
+			idx.NormalizedDataset() != SegmentDatasetStateDomainChange ||
+			accessor.NormalizedDataset() != SegmentDatasetStateDomainChange ||
+			idx.Kind != SegmentInverted ||
+			accessor.Kind != SegmentAccessor ||
+			idx.FromTxNum != history.FromTxNum ||
+			idx.ToTxNum != history.ToTxNum ||
+			accessor.FromTxNum != history.FromTxNum ||
+			accessor.ToTxNum != history.ToTxNum ||
+			idx.effectiveAggregationSteps() != history.effectiveAggregationSteps() ||
+			accessor.effectiveAggregationSteps() != history.effectiveAggregationSteps() {
+			continue // incomplete or incompatible trio remains physically protected
 		}
 		key := historyStagingTrioKey{history.Path, idx.Path, accessor.Path}
 		if _, dup := seenKeys[key]; dup {

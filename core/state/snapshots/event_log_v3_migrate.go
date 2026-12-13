@@ -90,12 +90,14 @@ func MigrateEventLogsV4(dir string, opts EventLogV4MigrationOptions) (*EventLogV
 	pending := newPendingOutputScope(dir)
 	keepOutputs := false
 	defer func() {
-		created := pending.CreatedCandidates()
-		pending.Release()
-		releaseOnce()
-		if !keepOutputs {
-			reclaimUnreferencedBuiltOutputs(dir, manifest, created...)
+		if keepOutputs {
+			pending.Release()
+			releaseOnce()
+			return
 		}
+		created := pending.ReleaseForCleanup()
+		releaseOnce()
+		reclaimUnreferencedBuiltOutputs(dir, manifest, created...)
 	}()
 	v4Ref, err := buildAnchoredEventLogV4FromReaderWithScope(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, pending)
 	if err != nil {

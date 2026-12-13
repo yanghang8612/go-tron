@@ -78,8 +78,7 @@ func buildChainFreezerCompanionSegmentsFromAncientWithScope(reader rawdb.Ancient
 		activeScope = localScope
 		defer func() {
 			if err != nil {
-				created := localScope.CreatedCandidates()
-				localScope.Release()
+				created := localScope.ReleaseForCleanup()
 				reclaimUnreferencedBuiltOutputs(dir, nil, created...)
 				return
 			}

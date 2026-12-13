@@ -246,11 +246,15 @@ func publishManifestCoordinatedWithSync(dir string, manifest *Manifest, syncDir 
 }
 
 func publishManifestLocked(dir string, manifest *Manifest) error {
-	return publishManifestLockedWithSyncMode(dir, manifest, syncSnapshotDir, false)
+	return publishManifestLockedWithSyncModeAndGuard(dir, manifest, syncSnapshotDir, false, nil)
+}
+
+func publishManifestLockedWithGuard(dir string, manifest *Manifest, guard *verifiedManifestPublicationGuard) error {
+	return publishManifestLockedWithSyncModeAndGuard(dir, manifest, syncSnapshotDir, false, guard)
 }
 
 func publishManifestLockedWithSync(dir string, manifest *Manifest, syncDir func(string) error) error {
-	return publishManifestLockedWithSyncMode(dir, manifest, syncDir, false)
+	return publishManifestLockedWithSyncModeAndGuard(dir, manifest, syncDir, false, nil)
 }
 
 // manifestDisplacesActiveStagedHistory reports whether publishing next over
@@ -344,8 +348,31 @@ func checkStagedPublicationRetiredRetention(dir string, prior, next *Manifest, b
 		if !canGC {
 			return fmt.Errorf("snapshots: refusing uncoordinated publication that drops recovery-critical retired state-history segment %q still referenced by staging", ref.Path)
 		}
-		if _, statErr := os.Lstat(filepath.Join(dir, ref.Path)); !os.IsNotExist(statErr) {
+		canonRoot, rootErr := resolveSnapshotRootStrict(dir)
+		if rootErr != nil {
+			return fmt.Errorf("snapshots: resolve snapshot root before dropping retired state-history segment %q: %w", ref.Path, rootErr)
+		}
+		normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
+		if pathErr != nil {
+			return fmt.Errorf("snapshots: validate retired state-history segment %q before drop: %w", ref.Path, pathErr)
+		}
+		if _, statErr := os.Lstat(physPath); !os.IsNotExist(statErr) {
 			return fmt.Errorf("snapshots: refusing uncoordinated publication that drops retired state-history segment %q while file is still present on disk", ref.Path)
+		}
+		// Ensure containing nested directories are durably synced before
+		// forgetting retired metadata for an unlinked state-history file.
+		syncDirs := map[string]struct{}{
+			filepath.Clean(filepath.Dir(physPath)):                                              {},
+			filepath.Clean(filepath.Dir(filepath.Join(canonRoot, filepath.FromSlash(normRel)))): {},
+		}
+		for d := range syncDirs {
+			if err := syncSnapshotOutputDirHook(d); err != nil {
+				return fmt.Errorf("snapshots: sync containing directory %q before dropping retired state-history segment %q: %w", d, ref.Path, err)
+			}
+			clearPendingDeletedDirSync(canonRoot, d)
+		}
+		if _, statErr := os.Lstat(physPath); !os.IsNotExist(statErr) {
+			return fmt.Errorf("snapshots: refusing uncoordinated publication that drops retired state-history segment %q while file reappeared on disk", ref.Path)
 		}
 		if droppedTrios == nil {
 			droppedTrios = make(map[historyStagingTrioKey]*historyStagingConcreteTrio)
@@ -363,8 +390,16 @@ func checkStagedPublicationRetiredRetention(dir string, prior, next *Manifest, b
 }
 
 func publishManifestLockedWithSyncMode(dir string, manifest *Manifest, syncDir func(string) error, coordinatedStaging bool) error {
+	return publishManifestLockedWithSyncModeAndGuard(dir, manifest, syncDir, coordinatedStaging, nil)
+}
+
+func publishManifestLockedWithSyncModeAndGuard(dir string, manifest *Manifest, syncDir func(string) error, coordinatedStaging bool, guard *verifiedManifestPublicationGuard) error {
 	if manifest == nil {
 		return errors.New("snapshots: nil manifest")
+	}
+	targetDir := dir
+	if guard != nil && guard.canonRoot != "" {
+		targetDir = guard.canonRoot
 	}
 	normalizeManifest(manifest)
 	if manifest.Version == 0 {
@@ -382,8 +417,8 @@ func publishManifestLockedWithSyncMode(dir string, manifest *Manifest, syncDir f
 	if err := manifest.validate(true); err != nil {
 		return err
 	}
-	if binding, staged := historyStagingRetentionFor(dir); staged {
-		prior, err := LoadProductionManifest(dir)
+	if binding, staged := historyStagingRetentionFor(targetDir); staged {
+		prior, err := LoadProductionManifest(targetDir)
 		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -406,13 +441,13 @@ func publishManifestLockedWithSyncMode(dir string, manifest *Manifest, syncDir f
 				if manifestDisplacesActiveStagedHistory(prior, manifest) {
 					return errors.New("snapshots: refusing uncoordinated publication that displaces active staged state-history segments")
 				}
-				if err := checkStagedPublicationRetiredRetention(dir, prior, manifest, binding); err != nil {
+				if err := checkStagedPublicationRetiredRetention(targetDir, prior, manifest, binding); err != nil {
 					return err
 				}
 			}
 		}
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		return err
 	}
 	// Every publication is reread for byte-identity cache checks. Compact JSON
@@ -421,7 +456,7 @@ func publishManifestLockedWithSyncMode(dir string, manifest *Manifest, syncDir f
 	if err != nil {
 		return err
 	}
-	if err := writeManifestBytesWithSync(dir, data, syncDir); err != nil {
+	if err := writeManifestBytesWithSyncAndGuard(dir, data, syncDir, guard); err != nil {
 		return err
 	}
 	rememberPublishedManifest(data, manifest)
@@ -430,7 +465,7 @@ func publishManifestLockedWithSyncMode(dir string, manifest *Manifest, syncDir f
 
 // Keep the durability boundary identical for complete and progress-only writes.
 func writeManifestBytes(dir string, data []byte) error {
-	return writeManifestBytesWithSync(dir, data, syncSnapshotDir)
+	return writeManifestBytesWithSyncAndGuard(dir, data, syncSnapshotDir, nil)
 }
 
 // manifestPostRenameSyncError wraps a directory-sync failure that happened
@@ -451,12 +486,21 @@ func isManifestPostRenameSyncError(err error) bool {
 }
 
 var testWriteManifestPostRenameSyncHook func(string) error
+var testBeforeManifestRenameHook func(suppliedDir, targetDir string)
 
 func writeManifestBytesWithSync(dir string, data []byte, syncDir func(string) error) error {
+	return writeManifestBytesWithSyncAndGuard(dir, data, syncDir, nil)
+}
+
+func writeManifestBytesWithSyncAndGuard(dir string, data []byte, syncDir func(string) error, guard *verifiedManifestPublicationGuard) error {
 	if syncDir == nil {
 		syncDir = syncSnapshotDir
 	}
-	tmp, err := os.CreateTemp(dir, ".manifest-*.tmp")
+	targetDir := dir
+	if guard != nil && guard.canonRoot != "" {
+		targetDir = guard.canonRoot
+	}
+	tmp, err := os.CreateTemp(targetDir, ".manifest-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -473,7 +517,13 @@ func writeManifestBytesWithSync(dir string, data []byte, syncDir func(string) er
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, filepath.Join(dir, ManifestFile)); err != nil {
+	if hook := testBeforeManifestRenameHook; hook != nil {
+		hook(dir, targetDir)
+	}
+	if err := guard.revalidate(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, filepath.Join(targetDir, ManifestFile)); err != nil {
 		return err
 	}
 	bumpProductionManifestWriteEpoch()
@@ -481,10 +531,10 @@ func writeManifestBytesWithSync(dir string, data []byte, syncDir func(string) er
 	// directory entry after the atomic rename before a caller may use that
 	// coverage to delete duplicate hot rows.
 	if hook := testWriteManifestPostRenameSyncHook; hook != nil {
-		if err := hook(dir); err != nil {
+		if err := hook(targetDir); err != nil {
 			return &manifestPostRenameSyncError{err: err}
 		}
-	} else if err := syncDir(dir); err != nil {
+	} else if err := syncDir(targetDir); err != nil {
 		return &manifestPostRenameSyncError{err: err}
 	}
 	return nil

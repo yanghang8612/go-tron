@@ -64,7 +64,8 @@ type EventLogCompactionConfig struct {
 	DeferRetiredTrim bool
 	// PendingRetiredTrim carries previously unlinked event-log paths to prune
 	// from manifest.Retired inside this compaction's atomic manifest publish.
-	PendingRetiredTrim []string
+	PendingRetiredTrim     []string
+	pendingRetiredTrimRefs map[string]SegmentRef
 }
 
 func (c EventLogCompactionConfig) withDefaults() EventLogCompactionConfig {
@@ -88,22 +89,23 @@ func (c EventLogCompactionConfig) withDefaults() EventLogCompactionConfig {
 
 // EventLogCompactionResult summarizes one bounded event-log compaction pass.
 type EventLogCompactionResult struct {
-	Compacted           bool         `json:"compacted"`
-	DryRun              bool         `json:"dryRun"`
-	FromBlock           uint64       `json:"fromBlock"`
-	ToBlock             uint64       `json:"toBlock"`
-	SourceSegments      int          `json:"sourceSegments"`
-	SourceIndexSegments int          `json:"sourceIndexSegments"`
-	SourceMainBytes     uint64       `json:"sourceMainBytes"`
-	SourceIndexBytes    uint64       `json:"sourceIndexBytes"`
-	NewMainBytes        uint64       `json:"newMainBytes"`
-	NewIndexBytes       uint64       `json:"newIndexBytes"`
-	BytesSaved          int64        `json:"bytesSaved"`
-	DeletedFiles        int          `json:"deletedFiles"`
-	RetiredTrimmed      int          `json:"retiredTrimmed"`
-	UnlinkedPaths       []string     `json:"-"`
-	Generation          uint64       `json:"generation"`
-	Segments            []SegmentRef `json:"segments,omitempty"`
+	Compacted           bool                  `json:"compacted"`
+	DryRun              bool                  `json:"dryRun"`
+	FromBlock           uint64                `json:"fromBlock"`
+	ToBlock             uint64                `json:"toBlock"`
+	SourceSegments      int                   `json:"sourceSegments"`
+	SourceIndexSegments int                   `json:"sourceIndexSegments"`
+	SourceMainBytes     uint64                `json:"sourceMainBytes"`
+	SourceIndexBytes    uint64                `json:"sourceIndexBytes"`
+	NewMainBytes        uint64                `json:"newMainBytes"`
+	NewIndexBytes       uint64                `json:"newIndexBytes"`
+	BytesSaved          int64                 `json:"bytesSaved"`
+	DeletedFiles        int                   `json:"deletedFiles"`
+	RetiredTrimmed      int                   `json:"retiredTrimmed"`
+	UnlinkedPaths       []string              `json:"-"`
+	unlinkedRefs        map[string]SegmentRef `json:"-"`
+	Generation          uint64                `json:"generation"`
+	Segments            []SegmentRef          `json:"segments,omitempty"`
 }
 
 type eventLogCompactionSelection struct {
@@ -199,8 +201,7 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 			pending.Release()
 			return
 		}
-		created := pending.CreatedCandidates()
-		pending.Release()
+		created := pending.ReleaseForCleanup()
 		releaseReader()
 		reclaimUnreferencedBuiltOutputs(dir, manifest, created...)
 	}()
@@ -235,7 +236,7 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 	}
 
 	publishRefs := []SegmentRef{v5Ref, idxRef}
-	published, pendingTrimmed, err := publishEventLogCompactionManifestWithPendingTrim(dir, sel, publishRefs, cfg.PendingRetiredTrim)
+	published, pendingTrimmed, err := publishEventLogCompactionManifestWithPendingTrimRefs(dir, sel, publishRefs, cfg.PendingRetiredTrim, cfg.pendingRetiredTrimRefs)
 	if err != nil {
 		if isManifestPostRenameSyncError(err) {
 			postRenameUncertain = true
@@ -254,20 +255,27 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 	var deletedFiles int
 	retiredTrimmed := pendingTrimmed
 	var unlinkedPaths []string
+	var unlinkedRefs map[string]SegmentRef
 	if !cfg.RetainObsoleteSegments {
-		deletedPaths, derr := deleteObsoleteEventLogCompactionFiles(dir, sel.sources, sel.replacedIndexes, publishRefs)
+		deletedRefs, derr := deleteObsoleteEventLogCompactionFiles(dir, sel.sources, sel.replacedIndexes, publishRefs)
 		if derr != nil {
 			return EventLogCompactionResult{}, derr
 		}
-		deletedFiles = len(deletedPaths)
+		deletedFiles = len(deletedRefs)
 		if deletedFiles > 0 {
 			if cfg.DeferRetiredTrim {
-				unlinkedPaths = make([]string, 0, len(deletedPaths))
-				for p := range deletedPaths {
+				unlinkedPaths = make([]string, 0, len(deletedRefs))
+				for p := range deletedRefs {
 					unlinkedPaths = append(unlinkedPaths, p)
 				}
+				sort.Strings(unlinkedPaths)
+				unlinkedRefs = deletedRefs
 			} else {
-				trimmedNow, err := trimUnlinkedEventLogRetiredManifest(dir, deletedPaths)
+				deletedPaths := make(map[string]struct{}, len(deletedRefs))
+				for p := range deletedRefs {
+					deletedPaths[p] = struct{}{}
+				}
+				trimmedNow, err := trimUnlinkedEventLogRetiredManifestWithRefs(dir, deletedPaths, deletedRefs)
 				if err != nil {
 					return EventLogCompactionResult{}, err
 				}
@@ -293,6 +301,7 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 		DeletedFiles:        deletedFiles,
 		RetiredTrimmed:      retiredTrimmed,
 		UnlinkedPaths:       unlinkedPaths,
+		unlinkedRefs:        unlinkedRefs,
 		Generation:          published.Generation,
 		Segments:            publishRefs,
 	}
@@ -768,18 +777,161 @@ func eventLogIndexVersionFast(dir string, ref SegmentRef) (uint32, error) {
 }
 
 func publishEventLogCompactionManifest(dir string, sel eventLogCompactionSelection, publishRefs []SegmentRef) (*Manifest, error) {
-	m, _, err := publishEventLogCompactionManifestWithPendingTrim(dir, sel, publishRefs, nil)
+	m, _, err := publishEventLogCompactionManifestWithPendingTrimRefs(dir, sel, publishRefs, nil, nil)
 	return m, err
 }
 
 func publishEventLogCompactionManifestWithPendingTrim(dir string, sel eventLogCompactionSelection, publishRefs []SegmentRef, pendingRetiredTrim []string) (*Manifest, int, error) {
+	return publishEventLogCompactionManifestWithPendingTrimRefs(dir, sel, publishRefs, pendingRetiredTrim, nil)
+}
+
+type eventLogRetiredTrimVerifier struct {
+	canonRoot      string
+	allowTrim      bool
+	activePaths    map[string]struct{}
+	activePhys     map[string]struct{}
+	publishedPaths map[string]struct{}
+	publishedPhys  map[string]struct{}
+	expectedRefs   map[string]SegmentRef
+	syncedDirs     map[string]struct{}
+}
+
+// newEventLogRetiredTrimVerifier builds fail-closed protection sets under
+// manifestPublicationMu so postponed or immediate event-log retired trimming
+// verifies deletion identity, active/published non-membership, physical
+// absence (ENOENT), parent directory presence, and containing-directory fsync
+// before dropping any retired metadata row.
+func newEventLogRetiredTrimVerifier(canonRoot string, activeSegments []SegmentRef, expectedRefs map[string]SegmentRef) *eventLogRetiredTrimVerifier {
+	v := &eventLogRetiredTrimVerifier{
+		canonRoot:      canonRoot,
+		allowTrim:      true,
+		activePaths:    make(map[string]struct{}, len(activeSegments)),
+		activePhys:     make(map[string]struct{}, len(activeSegments)),
+		publishedPaths: make(map[string]struct{}),
+		publishedPhys:  make(map[string]struct{}),
+		expectedRefs:   expectedRefs,
+		syncedDirs:     make(map[string]struct{}, 4),
+	}
+	dirCache := make(map[string]string, 8)
+	for _, ref := range activeSegments {
+		if ref.Path == "" {
+			continue
+		}
+		v.activePaths[ref.Path] = struct{}{}
+		phys, err := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, dirCache, nil)
+		if err != nil {
+			v.allowTrim = false
+			return v
+		}
+		v.activePhys[phys] = struct{}{}
+	}
+	// Preserve retired refs whenever a legacy catalog exists or published
+	// manifest leases cannot be loaded cleanly.
+	if catInfo, catErr := os.Lstat(filepath.Join(canonRoot, SnapshotCatalogFile)); catErr == nil {
+		if !catInfo.Mode().IsRegular() {
+			v.allowTrim = false
+			return v
+		}
+		if cat, err := LoadSnapshotCatalog(canonRoot); err != nil || cat.ManifestPath == ManifestFile {
+			v.allowTrim = false
+			return v
+		}
+	} else if !os.IsNotExist(catErr) {
+		v.allowTrim = false
+		return v
+	}
+	published, err := LoadPublishedSnapshotManifests(canonRoot)
+	if err != nil {
+		v.allowTrim = false
+		return v
+	}
+	for _, gen := range published {
+		if gen.Manifest == nil {
+			continue
+		}
+		for _, ref := range gen.Manifest.Segments {
+			if ref.Path == "" {
+				continue
+			}
+			v.publishedPaths[ref.Path] = struct{}{}
+			phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, dirCache, nil)
+			if physErr != nil {
+				v.allowTrim = false
+				return v
+			}
+			v.publishedPhys[phys] = struct{}{}
+		}
+	}
+	return v
+}
+
+func (v *eventLogRetiredTrimVerifier) canTrim(ref SegmentRef) bool {
+	if v == nil || !v.allowTrim || ref.Path == "" {
+		return false
+	}
+	if _, isActive := v.activePaths[ref.Path]; isActive {
+		return false
+	}
+	if _, isPub := v.publishedPaths[ref.Path]; isPub {
+		return false
+	}
+	if v.expectedRefs != nil {
+		if expected, ok := v.expectedRefs[ref.Path]; ok && ref != expected {
+			return false
+		}
+	}
+	normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(v.canonRoot, ref.Path)
+	if pathErr != nil {
+		return false
+	}
+	if _, isActive := v.activePhys[physPath]; isActive {
+		return false
+	}
+	if _, isPub := v.publishedPhys[physPath]; isPub {
+		return false
+	}
+	if isPendingSnapshotOutput(v.canonRoot, normRel) {
+		return false
+	}
+	// Confirm the file is currently absent on disk (a recreated file that was
+	// subsequently retired again MUST keep its retired metadata).
+	if _, statErr := os.Lstat(physPath); !os.IsNotExist(statErr) {
+		return false
+	}
+	// Confirm containing directories exist (not a missing/unmounted tree
+	// causing false ENOENT) and are durably synced before forgetting metadata.
+	physDir := filepath.Clean(filepath.Dir(physPath))
+	logDir := filepath.Clean(filepath.Dir(filepath.Join(v.canonRoot, filepath.FromSlash(normRel))))
+	for _, d := range []string{physDir, logDir} {
+		dirInfo, dirErr := os.Lstat(d)
+		if dirErr != nil || !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+		if _, synced := v.syncedDirs[d]; !synced {
+			if err := syncSnapshotOutputDirHook(d); err != nil {
+				recordPendingDeletedDirSync(v.canonRoot, d)
+				return false
+			}
+			clearPendingDeletedDirSync(v.canonRoot, d)
+			v.syncedDirs[d] = struct{}{}
+		}
+	}
+	if _, postStatErr := os.Lstat(physPath); !os.IsNotExist(postStatErr) {
+		return false
+	}
+	return true
+}
+
+func publishEventLogCompactionManifestWithPendingTrimRefs(dir string, sel eventLogCompactionSelection, publishRefs []SegmentRef, pendingRetiredTrim []string, pendingRetiredTrimRefs map[string]SegmentRef) (*Manifest, int, error) {
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
 
-	if err := verifyAndSyncPhysicalSegmentRefs(dir, publishRefs); err != nil {
+	guard, err := verifyAndSyncPhysicalSegmentRefsWithGuard(dir, publishRefs, nil)
+	if err != nil {
 		return nil, 0, err
 	}
-	current, err := loadProductionManifestReadOnly(dir)
+	canonRoot := guard.canonRoot
+	current, err := loadProductionManifestReadOnly(canonRoot)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -807,7 +959,6 @@ func publishEventLogCompactionManifestWithPendingTrim(dir string, sel eventLogCo
 	}
 
 	segments := make([]SegmentRef, 0, len(current.Segments)+len(publishRefs))
-	activeSet := make(map[string]struct{}, len(current.Segments)+len(publishRefs))
 	var newlyRetired []SegmentRef
 	for _, ref := range current.Segments {
 		if _, remove := replacedSet[ref.Path]; remove {
@@ -815,19 +966,19 @@ func publishEventLogCompactionManifestWithPendingTrim(dir string, sel eventLogCo
 			continue
 		}
 		segments = append(segments, ref)
-		activeSet[ref.Path] = struct{}{}
 	}
-	for _, ref := range publishRefs {
-		segments = append(segments, ref)
-		activeSet[ref.Path] = struct{}{}
-	}
+	segments = append(segments, publishRefs...)
 
+	var trimVerifier *eventLogRetiredTrimVerifier
+	if pendingTrimSet != nil {
+		trimVerifier = newEventLogRetiredTrimVerifier(canonRoot, segments, pendingRetiredTrimRefs)
+	}
 	retired := make([]SegmentRef, 0, len(current.Retired)+len(newlyRetired))
 	pendingTrimmed := 0
 	for _, ref := range current.Retired {
 		if pendingTrimSet != nil {
 			if _, drop := pendingTrimSet[ref.Path]; drop {
-				if _, isActive := activeSet[ref.Path]; !isActive {
+				if trimVerifier.canTrim(ref) {
 					pendingTrimmed++
 					continue
 				}
@@ -854,7 +1005,7 @@ func publishEventLogCompactionManifestWithPendingTrim(dir string, sel eventLogCo
 		Segments:                 segments,
 		Retired:                  dedupeSegmentRefsInPlace(retired),
 	}
-	if err := publishManifestLocked(dir, next); err != nil {
+	if err := publishManifestLockedWithGuard(dir, next, guard); err != nil {
 		return nil, 0, err
 	}
 	return next, pendingTrimmed, nil
@@ -882,11 +1033,11 @@ func eventLogIndexRefsInRange(manifest *Manifest, fromBlock, toBlock uint64) []S
 	return out
 }
 
-func deleteObsoleteEventLogCompactionFiles(dir string, sources, replacedIndexes, newRefs []SegmentRef) (map[string]struct{}, error) {
+func deleteObsoleteEventLogCompactionFiles(dir string, sources, replacedIndexes, newRefs []SegmentRef) (map[string]SegmentRef, error) {
 	return deleteObsoleteEventLogCompactionFilesWithSync(dir, sources, replacedIndexes, newRefs, syncSnapshotDir)
 }
 
-func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replacedIndexes, newRefs []SegmentRef, syncDir func(string) error) (map[string]struct{}, error) {
+func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replacedIndexes, newRefs []SegmentRef, syncDir func(string) error) (map[string]SegmentRef, error) {
 	if syncDir == nil {
 		syncDir = syncSnapshotDir
 	}
@@ -901,6 +1052,13 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 	canonRoot, err := resolveSnapshotRootStrict(dir)
 	if err != nil {
 		return nil, err
+	}
+	rootInfo, rootErr := os.Lstat(canonRoot)
+	if rootErr != nil {
+		return nil, rootErr
+	}
+	if !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("snapshots: snapshot root %q is not a physical directory", canonRoot)
 	}
 	manifest, err := loadProductionManifestReadOnly(canonRoot)
 	if err != nil {
@@ -953,8 +1111,9 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 		}
 	}
 
-	deleted := make(map[string]struct{}, len(sources)+len(replacedIndexes))
+	deleted := make(map[string]SegmentRef, len(sources)+len(replacedIndexes))
 	deletedDirs := make(map[string]struct{})
+	var loopErr error
 	for _, ref := range append(append([]SegmentRef(nil), sources...), replacedIndexes...) {
 		if ref.Path == "" {
 			continue
@@ -964,73 +1123,102 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 		}
 		normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
 		if pathErr != nil {
-			return deleted, fmt.Errorf("snapshots: validate obsolete event-log file %q before remove: %w", ref.Path, pathErr)
+			loopErr = fmt.Errorf("snapshots: validate obsolete event-log file %q before remove: %w", ref.Path, pathErr)
+			break
 		}
 		if _, protected := keepPhys[physPath]; protected {
 			continue
 		}
+		beforeInfo, statErr := os.Lstat(physPath)
+		if os.IsNotExist(statErr) {
+			continue
+		}
+		if statErr != nil {
+			loopErr = fmt.Errorf("snapshots: stat obsolete event-log file %q before remove: %w", ref.Path, statErr)
+			break
+		}
+		if !beforeInfo.Mode().IsRegular() || (ref.Size > 0 && uint64(beforeInfo.Size()) != ref.Size) {
+			continue
+		}
+		beforeFP := snapshotFileFingerprint(beforeInfo)
 		if err := func() error {
 			endDelete, canDelete := beginPendingOutputDelete(canonRoot, normRel)
 			if !canDelete {
 				return nil
 			}
 			defer endDelete()
-			dirsOK, bindErr := verifySnapshotDirBindings(canonRoot, allBindings)
-			_, _, curPhys, curErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
-			if bindErr != nil || !dirsOK || curErr != nil || curPhys != physPath {
-				return nil
-			}
 			finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
 			defer finishEvict()
+			if hook := testAfterEvictBeforeRemoveHook; hook != nil {
+				hook(canonRoot, normRel, physPath)
+			}
+			if curCanon, rErr := resolveSnapshotRootStrict(dir); rErr != nil || curCanon != canonRoot {
+				return nil
+			}
+			if curRoot, rErr := os.Lstat(canonRoot); rErr != nil || !curRoot.IsDir() || curRoot.Mode()&os.ModeSymlink != 0 || !os.SameFile(rootInfo, curRoot) {
+				return nil
+			}
+			dirsOK, bindErr := verifySnapshotDirBindings(canonRoot, allBindings)
+			_, _, curPhys, curErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
+			curInfo, curStatErr := os.Lstat(physPath)
+			if bindErr != nil || !dirsOK || curErr != nil || curPhys != physPath || curStatErr != nil ||
+				!snapshotFileIdentityMatches(beforeFP, snapshotFileFingerprint(curInfo)) {
+				return nil
+			}
 			if err := os.Remove(physPath); err != nil {
 				if os.IsNotExist(err) {
 					return nil
 				}
 				return fmt.Errorf("snapshots: remove obsolete event-log file %q: %w", ref.Path, err)
 			}
-			deleted[ref.Path] = struct{}{}
+			deleted[ref.Path] = ref
 			deletedDirs[filepath.Clean(filepath.Dir(physPath))] = struct{}{}
 			deletedDirs[filepath.Clean(filepath.Dir(filepath.Join(canonRoot, filepath.FromSlash(normRel))))] = struct{}{}
 			return nil
 		}(); err != nil {
-			return deleted, err
+			loopErr = err
+			break
 		}
 	}
-	if len(deletedDirs) > 0 {
-		dirs := make([]string, 0, len(deletedDirs))
-		for d := range deletedDirs {
-			dirs = append(dirs, d)
+	if syncErr := flushDeletedDirsWithSync(canonRoot, deletedDirs, syncDir); syncErr != nil {
+		wrappedSync := fmt.Errorf("snapshots: sync event-log cleanup directory: %w", syncErr)
+		if loopErr != nil {
+			return deleted, errors.Join(loopErr, wrappedSync)
 		}
-		sort.Strings(dirs)
-		for _, d := range dirs {
-			if err := syncDir(d); err != nil {
-				return deleted, fmt.Errorf("snapshots: sync event-log cleanup directory %q: %w", d, err)
-			}
-		}
+		return deleted, wrappedSync
+	}
+	if loopErr != nil {
+		return deleted, loopErr
 	}
 	return deleted, nil
 }
 
 func trimUnlinkedEventLogRetiredManifest(dir string, deletedPaths map[string]struct{}) (int, error) {
+	return trimUnlinkedEventLogRetiredManifestWithRefs(dir, deletedPaths, nil)
+}
+
+func trimUnlinkedEventLogRetiredManifestWithRefs(dir string, deletedPaths map[string]struct{}, deletedRefs map[string]SegmentRef) (int, error) {
 	if len(deletedPaths) == 0 {
 		return 0, nil
 	}
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
 
-	current, err := loadProductionManifestReadOnly(dir)
+	guard, err := captureManifestRootBindingGuard(dir)
 	if err != nil {
 		return 0, err
 	}
-	active := make(map[string]struct{}, len(current.Segments))
-	for _, ref := range current.Segments {
-		active[ref.Path] = struct{}{}
+	canonRoot := guard.canonRoot
+	current, err := loadProductionManifestReadOnly(canonRoot)
+	if err != nil {
+		return 0, err
 	}
+	trimVerifier := newEventLogRetiredTrimVerifier(canonRoot, current.Segments, deletedRefs)
 	keptRetired := make([]SegmentRef, 0, len(current.Retired))
 	trimmed := 0
 	for _, ref := range current.Retired {
 		if _, wasDeleted := deletedPaths[ref.Path]; wasDeleted {
-			if _, isActive := active[ref.Path]; !isActive {
+			if trimVerifier.canTrim(ref) {
 				trimmed++
 				continue
 			}
@@ -1047,7 +1235,7 @@ func trimUnlinkedEventLogRetiredManifest(dir string, deletedPaths map[string]str
 	next.Generation = current.Generation + 1
 	next.PublishedUnix = time.Now().Unix()
 	next.Retired = dedupeSegmentRefsInPlace(keptRetired)
-	if err := publishManifestLocked(dir, next); err != nil {
+	if err := publishManifestLockedWithGuard(dir, next, guard); err != nil {
 		return 0, err
 	}
 	return trimmed, nil

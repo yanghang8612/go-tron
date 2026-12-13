@@ -41,24 +41,25 @@ const (
 // Protected by Runner.passMu. A merge recovery belongs to optional compaction,
 // independently of the deadline for publishing and pruning new cold history.
 type historyCompactionBudgetState struct {
-	notBefore                   time.Time
-	pending                     bool
-	pendingAt                   time.Time
-	inputCosts                  *historyCompactionCostCache
-	outerMetrics                *historyCompactionOuterMetrics
-	routingRetiredCursor        retiredMetadataSweepCursor
-	systemRouting               systemRoutingRefreshState
-	preferMetadata              bool
-	heavyRoutingTurn            int
-	lightRoutingSinceHeavy      int
-	nonEventCompactionTurns     int
-	routingCompactionTurns      int
-	heavyRoutingCompactionTurns int
-	eventLogCompactHintBlk      uint64
-	eventLogCompactMaxToHint    uint64
-	eventLogCompactIdleGen      uint64
-	eventLogCompactLastBusy     bool
-	pendingEventLogRetiredTrim  []string
+	notBefore                      time.Time
+	pending                        bool
+	pendingAt                      time.Time
+	inputCosts                     *historyCompactionCostCache
+	outerMetrics                   *historyCompactionOuterMetrics
+	routingRetiredCursor           retiredMetadataSweepCursor
+	systemRouting                  systemRoutingRefreshState
+	preferMetadata                 bool
+	heavyRoutingTurn               int
+	lightRoutingSinceHeavy         int
+	nonEventCompactionTurns        int
+	routingCompactionTurns         int
+	heavyRoutingCompactionTurns    int
+	eventLogCompactHintBlk         uint64
+	eventLogCompactMaxToHint       uint64
+	eventLogCompactIdleGen         uint64
+	eventLogCompactLastBusy        bool
+	pendingEventLogRetiredTrim     []string
+	pendingEventLogRetiredTrimRefs map[string]SegmentRef
 }
 
 // Consume one priority opportunity, never a history admission deadline. Without
@@ -623,12 +624,14 @@ func (r *Runner) tryCompactEventLogs(ctx context.Context, busy bool) (EventLogCo
 	evCfg := r.effectiveEventLogCompactionConfig(busy)
 	evCfg.DeferRetiredTrim = !busy
 	evCfg.PendingRetiredTrim = r.compactionBudget.pendingEventLogRetiredTrim
+	evCfg.pendingRetiredTrimRefs = r.compactionBudget.pendingEventLogRetiredTrimRefs
 	evRes, evErr := CompactEventLogsContext(ctx, r.cfg.Dir, evCfg)
 	if evErr != nil {
 		return EventLogCompactionResult{}, false, evErr
 	}
 	if evRes.Compacted {
 		r.compactionBudget.pendingEventLogRetiredTrim = evRes.UnlinkedPaths
+		r.compactionBudget.pendingEventLogRetiredTrimRefs = evRes.unlinkedRefs
 		r.compactionBudget.eventLogCompactIdleGen = 0
 		r.compactionBudget.nonEventCompactionTurns = 0
 		resolved := evCfg.withDefaults()
@@ -679,10 +682,11 @@ func (r *Runner) tryCompactEventLogs(ctx context.Context, busy bool) (EventLogCo
 				pending[p] = struct{}{}
 			}
 		}
-		if _, err := trimUnlinkedEventLogRetiredManifest(r.cfg.Dir, pending); err != nil {
+		if _, err := trimUnlinkedEventLogRetiredManifestWithRefs(r.cfg.Dir, pending, r.compactionBudget.pendingEventLogRetiredTrimRefs); err != nil {
 			return EventLogCompactionResult{}, false, err
 		}
 		r.compactionBudget.pendingEventLogRetiredTrim = nil
+		r.compactionBudget.pendingEventLogRetiredTrimRefs = nil
 		if m, err := loadProductionManifestReadOnly(r.cfg.Dir); err == nil {
 			evRes.Generation = m.Generation
 		}

@@ -272,7 +272,7 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 	if opts.CheckRetired && len(skippedRefs) == 0 {
 		refs = append(refs, manifest.Retired...)
 	}
-	pending := newPendingOutputScope(canonRoot)
+	pending := newFetchOutputProtectionScope(canonRoot)
 	defer pending.Release()
 	pending.PinRefs(refs...)
 	files, alreadyPresent, bytes, err := fetchSnapshotSegments(ctx, client, baseURL, canonRoot, refs, opts.MaxConcurrentDownloads, pending)
@@ -352,10 +352,17 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 				return err
 			}
 		}
-		if err := verifyAndSyncPhysicalSegmentRefs(canonRoot, refs); err != nil {
-			return err
+		guard, guardErr := verifyAndSyncPhysicalSegmentRefsWithGuard(opts.Dir, refs, nil)
+		if guardErr != nil {
+			return guardErr
+		}
+		if guard.canonRoot != canonRoot {
+			return fmt.Errorf("%w: snapshot root %q retargeted during fetch (%q -> %q)", errPendingOutputPhysicalCheck, opts.Dir, canonRoot, guard.canonRoot)
 		}
 		if catalog.ManifestPath != ManifestFile {
+			if err := guard.revalidate(); err != nil {
+				return err
+			}
 			if err := publishImmutableSnapshotManifest(canonRoot, catalog.ManifestPath, manifestBytes); err != nil {
 				return err
 			}
@@ -365,7 +372,7 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 			prevStagingReady = stagingBinding.ready
 			stagingBinding.setReadyLocked(false)
 		}
-		if err := writeManifestBytesWithSync(canonRoot, manifestBytes, syncSnapshotDir); err != nil {
+		if err := writeManifestBytesWithSyncAndGuard(opts.Dir, manifestBytes, syncSnapshotDir, guard); err != nil {
 			if stagingBinding != nil && prevStagingReady && !isManifestPostRenameSyncError(err) {
 				stagingBinding.setReadyLocked(prevStagingReady)
 			}
@@ -385,6 +392,9 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 				return errors.New("snapshots: remote manifest lost reset cold isolation")
 			}
 			stagingBinding.setReadyLocked(true)
+		}
+		if err := guard.revalidate(); err != nil {
+			return err
 		}
 		return writeSnapshotBytesAtomic(canonRoot, SnapshotCatalogFile, catalogBytes)
 	}()

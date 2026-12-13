@@ -33,7 +33,7 @@ func TestStateDomainHistoryRecordReadersUseCompressedOpeners(t *testing.T) {
 		"stateDomainChangeBinaryAccessorV5TxLowerBound":           nil,
 
 		// history_binary.go
-		"checkStateDomainChangeBinarySegment":                              {"openHistorySegmentForRead"},
+		"checkStateDomainChangeBinarySegment":                              {"openHistorySegmentFromFileContext"},
 		"collectStateDomainChangeBinarySegmentV6Keys":                      {"openStateDomainChangeBinaryAccessorReader", "openStateDomainChangeBinarySegmentSequentialReader"},
 		"copyStateDomainChangeBinarySegmentPayload":                        {"openStateDomainChangeBinarySegmentSequentialReader"},
 		"iterateStateDomainChangeBinarySegmentByAccessorKeysFileWithCache": {"acquireHistorySegmentReader", "openHistorySegmentForReadContext"},
@@ -254,6 +254,7 @@ func compressedHistoryOpeners(body *ast.BlockStmt) []string {
 		"openHistorySegmentForReadContext":                   {},
 		"openHistorySegmentForReadWithCacheLimitContext":     {},
 		"openHistorySegmentForSequentialRead":                {},
+		"openHistorySegmentFromFileContext":                  {},
 		"openStateDomainChangeBinaryAccessorReader":          {},
 		"openStateDomainChangeBinarySegmentReader":           {},
 		"openStateDomainChangeBinarySegmentSequentialReader": {},

@@ -2238,8 +2238,7 @@ func (f *hashedRoutingFamily) refreshContext(ctx context.Context, dir string, bu
 	pendingScope := pendingOutputScopeFromContext(ctx)
 	defer releasePending()
 	cleanupCreated := func() {
-		created := pendingScope.CreatedCandidates()
-		releasePending()
+		created := pendingScope.ReleaseForCleanup()
 		failedCleanup.AddCandidates(manifest, created...)
 	}
 	ref, built, err := f.buildWithPolicy(ctx, dir, manifest, maxNew, dictBudget, policy, !busy)

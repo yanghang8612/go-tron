@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -150,8 +151,7 @@ func buildStateDomainChangeHistorySegmentsFromDBContext(ctx context.Context, db 
 	segRef, err := writeStateDomainChangeSegmentContext(writeCtx, dir, ref, changes, txRanges)
 	if err != nil {
 		if localScope != nil {
-			created := localScope.CreatedCandidates()
-			localScope.Release()
+			created := localScope.ReleaseForCleanup()
 			queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, nil, created...)
 		}
 		return nil, err
@@ -256,7 +256,12 @@ func OpenStateDomainChangeSegment(dir string, ref SegmentRef) (*StateDomainChang
 			Changes:   changes,
 		}, nil
 	}
-	data, err := os.ReadFile(filepath.Join(dir, ref.Path))
+	f, _, _, _, _, err := openSnapshotRegularFileStrict(dir, ref.Path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return nil, err
 	}

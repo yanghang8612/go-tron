@@ -54,6 +54,7 @@ func PublishSignedSnapshotCatalog(dir string, privateKey ed25519.PrivateKey) (*S
 	if len(privateKey) != ed25519.PrivateKeySize {
 		return nil, fmt.Errorf("snapshots: ed25519 private key length %d, want %d", len(privateKey), ed25519.PrivateKeySize)
 	}
+	origDir := dir
 	canonRoot, err := resolveSnapshotRootStrict(dir)
 	if err != nil {
 		return nil, err
@@ -118,14 +119,21 @@ func PublishSignedSnapshotCatalog(dir string, privateKey ed25519.PrivateKey) (*S
 	err = func() error {
 		manifestPublicationMu.Lock()
 		defer manifestPublicationMu.Unlock()
-		if err := verifyAndSyncPhysicalSegmentRefs(dir, manifest.Segments); err != nil {
-			return err
+		guard, guardErr := verifyAndSyncPhysicalSegmentRefsWithGuard(origDir, manifest.Segments, nil)
+		if guardErr != nil {
+			return guardErr
+		}
+		if guard.canonRoot != dir {
+			return fmt.Errorf("%w: snapshot root %q retargeted before catalog publication (%q -> %q)", errPendingOutputPhysicalCheck, origDir, dir, guard.canonRoot)
 		}
 		if err := publishImmutableSnapshotManifest(dir, manifestPath, manifestData); err != nil {
 			return err
 		}
 		if hook := testAfterPublishImmutableManifestHook; hook != nil {
 			hook(dir, manifestPath)
+		}
+		if err := guard.revalidate(); err != nil {
+			return err
 		}
 		return writeSnapshotCatalog(dir, catalog)
 	}()

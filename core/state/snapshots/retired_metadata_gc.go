@@ -54,6 +54,7 @@ type retiredMetadataSweepResult struct {
 type retiredMetadataSweepFS struct {
 	lstat   func(string) (os.FileInfo, error)
 	readDir func(string) ([]os.DirEntry, error)
+	syncDir func(string) error
 }
 
 var retiredMetadataOS = retiredMetadataSweepFS{
@@ -201,6 +202,7 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 	}
 	stagedEvaluatedTrios := make(map[historyStagingTrioKey]bool)
 	stagedEligibleTrios := make(map[historyStagingTrioKey]*historyStagingConcreteTrio)
+	stagedShedDuplicateBudget := make(map[historyStagingTrioKey]int)
 	stagedPathToTrio := make(map[string]historyStagingTrioKey)
 	canGCColdCache := make(map[[32]byte]bool)
 	var firstDeferredKey retiredMetadataSortKey
@@ -227,7 +229,7 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 			}
 			trio, known := stagedTriosByPath[sampleRef.Path]
 			if !known {
-				// Incomplete retired trio remains protected; never bisect or drop.
+				// Incomplete or incompatible retired trio remains protected; never bisect or drop.
 				continue
 			}
 			if _, seen := stagedEvaluatedTrios[trio.key]; seen {
@@ -237,9 +239,34 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 			if trioRows < 3 {
 				trioRows = 3
 			}
-			if (plannedRemovals > 0 && plannedRemovals+trioRows > limit) || (probeCount > 0 && probeCount+3 > probeLimit) {
-				noteDeferred(chunk.key)
-				continue
+			// Hard removal budget & atomic trio policy:
+			// - When trioRows <= limit, the trio drops atomically only if it fits
+			//   within the remaining removal and leaf-probe budgets.
+			// - When trioRows > limit and trioRows > 3 (identical duplicate rows
+			//   exist across the trio's legs), shed at most min(trioRows-3,
+			//   limit-plannedRemovals) redundant duplicate copies while keeping
+			//   at least one complete copy of all 3 legs intact in Retired so the
+			//   next sweep removes the final 3-row trio atomically.
+			// - When trioRows == 3 and limit < 3, defer cleanly without bisecting
+			//   the 3-file trio or exceeding limit.
+			fullDrop := trioRows <= limit
+			shedBudget := 0
+			if fullDrop {
+				if plannedRemovals+trioRows > limit || probeCount+3 > probeLimit {
+					noteDeferred(chunk.key)
+					continue
+				}
+			} else {
+				if trioRows <= 3 {
+					noteDeferred(chunk.key)
+					continue
+				}
+				remainingBudget := limit - plannedRemovals
+				if remainingBudget <= 0 || probeCount+3 > probeLimit {
+					noteDeferred(chunk.key)
+					continue
+				}
+				shedBudget = min(trioRows-3, remainingBudget)
 			}
 			stagedEvaluatedTrios[trio.key] = true
 			canGC, cached := canGCColdCache[trio.contentID]
@@ -270,17 +297,23 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 			if !allAbsent {
 				continue
 			}
-			stagedEligibleTrios[trio.key] = trio
+			if fullDrop {
+				stagedEligibleTrios[trio.key] = trio
+				plannedRemovals += trioRows
+			} else {
+				stagedShedDuplicateBudget[trio.key] = shedBudget
+				plannedRemovals += shedBudget
+				noteDeferred(chunk.key)
+			}
 			for idx, leg := range trio.refs {
 				missingByPath[leg.Path] = true
 				parentsByPath[leg.Path] = legParents[idx]
 				stagedPathToTrio[leg.Path] = trio.key
 			}
-			plannedRemovals += trioRows
 			continue
 		}
 		chunkLen := chunk.end - chunk.start
-		if (plannedRemovals > 0 && plannedRemovals+chunkLen > limit) || (probeCount > 0 && probeCount+1 > probeLimit) {
+		if plannedRemovals+chunkLen > limit || probeCount+1 > probeLimit {
 			noteDeferred(chunk.key)
 			continue
 		}
@@ -295,7 +328,7 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 			plannedRemovals += chunkLen
 		}
 	}
-	if !hasNonStagedMissing && len(stagedEligibleTrios) == 0 {
+	if !hasNonStagedMissing && len(stagedEligibleTrios) == 0 && len(stagedShedDuplicateBudget) == 0 {
 		if hasDeferredKey {
 			result.Next = retiredMetadataSweepCursor{Key: firstDeferredKey, Valid: true}
 		}
@@ -312,11 +345,19 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 			delete(missingByPath, ref.Path)
 			delete(parentsByPath, ref.Path)
 			if trioKey, inTrio := stagedPathToTrio[ref.Path]; inTrio {
-				if trio, ok := stagedEligibleTrios[trioKey]; ok {
+				trio, hasFull := stagedEligibleTrios[trioKey]
+				_, hasShed := stagedShedDuplicateBudget[trioKey]
+				if hasFull || hasShed {
+					if trio == nil {
+						trio = stagedTriosByPath[ref.Path]
+					}
 					delete(stagedEligibleTrios, trioKey)
-					for _, leg := range trio.refs {
-						delete(missingByPath, leg.Path)
-						delete(parentsByPath, leg.Path)
+					delete(stagedShedDuplicateBudget, trioKey)
+					if trio != nil {
+						for _, leg := range trio.refs {
+							delete(missingByPath, leg.Path)
+							delete(parentsByPath, leg.Path)
+						}
 					}
 				}
 			}
@@ -333,6 +374,41 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 		for _, parent := range parents {
 			requiredParents[parent] = parentCache[parent]
 		}
+	}
+	// Persist unlinks in every containing directory BEFORE forgetting missing
+	// retired metadata so a crash cannot resurrect an un-synced nested entry
+	// after its retired tracking row has been dropped.
+	canonRoot, canonErr := resolveSnapshotRootStrict(dir)
+	if canonErr != nil {
+		canonRoot = filepath.Clean(dir)
+	}
+	syncDirFn := fs.syncDir
+	if syncDirFn == nil {
+		syncDirFn = syncSnapshotOutputDirHook
+	}
+	syncDirSet := make(map[string]string, len(missingByPath))
+	for relPath := range missingByPath {
+		containDir := filepath.Dir(filepath.Join(dir, filepath.FromSlash(relPath)))
+		canonContainDir := filepath.Dir(filepath.Join(canonRoot, filepath.FromSlash(relPath)))
+		syncDirSet[containDir] = canonContainDir
+	}
+	syncDirs := make([]string, 0, len(syncDirSet))
+	for syncDir := range syncDirSet {
+		syncDirs = append(syncDirs, syncDir)
+	}
+	sort.Strings(syncDirs)
+	for _, syncDir := range syncDirs {
+		if err := ctx.Err(); err != nil {
+			return retiredMetadataSweepResult{Manifest: old, Next: cursor, Scanned: result.Scanned}, err
+		}
+		canonContainDir := syncDirSet[syncDir]
+		if err := syncDirFn(syncDir); err != nil {
+			recordPendingDeletedDirSync(canonRoot, canonContainDir)
+			result.Next = cursor
+			result.Deferred = retiredMetadataDeferredSnapshotRoot
+			return result, nil
+		}
+		clearPendingDeletedDirSync(canonRoot, canonContainDir)
 	}
 	// Detect a root replacement/unmount between the leaf checks and forgetting
 	// metadata. ENOENT caused by a disappearing snapshot tree is not proof that
@@ -368,7 +444,8 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 			remove[i] = struct{}{}
 		}
 	}
-	if len(stagedEligibleTrios) > 0 {
+	if len(stagedEligibleTrios) > 0 || len(stagedShedDuplicateBudget) > 0 {
+		keptShedLeg := make(map[string]bool, len(stagedShedDuplicateBudget)*3)
 		for i, ref := range old.Retired {
 			if i%retiredMetadataSweepLimit == 0 {
 				if err := ctx.Err(); err != nil {
@@ -381,6 +458,16 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 			if trio, known := stagedTriosByPath[ref.Path]; known {
 				if _, drop := stagedEligibleTrios[trio.key]; drop {
 					remove[i] = struct{}{}
+					continue
+				}
+				if rem := stagedShedDuplicateBudget[trio.key]; rem > 0 {
+					if !keptShedLeg[ref.Path] {
+						// Always keep at least one complete copy of every leg in Retired.
+						keptShedLeg[ref.Path] = true
+						continue
+					}
+					remove[i] = struct{}{}
+					stagedShedDuplicateBudget[trio.key] = rem - 1
 				}
 			}
 		}

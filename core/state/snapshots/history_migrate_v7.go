@@ -231,10 +231,9 @@ func MigrateHistoryV7(dir string, opts HistoryV7MigrationOptions) (*HistoryV7Mig
 			if pubErr != nil {
 				if !manifestPublished && !isManifestPostRenameSyncError(pubErr) {
 					// Definitive pre-rename rejection: release this migration's
-					// pins and reclaim ONLY outputs newly created by this
-					// migration attempt (preserving pre-existing reused files).
-					created := pendingOutputScopeFromContext(mctx).CreatedCandidates()
-					releasePending()
+					// pins while atomically preserving slot/ownership handles
+					// and reclaim ONLY outputs newly created by this migration.
+					created := pendingOutputScopeFromContext(mctx).ReleaseForCleanup()
 					reclaimUnreferencedBuiltOutputs(dir, manifest, created...)
 				}
 				return fmt.Errorf("snapshots: publish rewritten history trio %q: %w", candidate.history.Path, pubErr)
