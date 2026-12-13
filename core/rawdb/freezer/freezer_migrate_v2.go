@@ -107,7 +107,7 @@ type V2MigrationOptions struct {
 	// (MigrateV2, RewriteV2TransactionInfos, TruncateHead, TruncateTail,
 	// Expire*, AdvanceExpiredV2Range, Close), and in direct mode must not invoke
 	// any blocking Freezer methods that acquire writeLock (including Stats,
-	// V1Tail, CanAppendV2Direct, AncientSize).
+	// V1Tail, CanAppendV2Direct, CanAdvanceExpiredV2Range, AncientSize).
 	BeforeTransactionIndexPublish func() error
 }
 
@@ -722,7 +722,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 				}
 				return result, fmt.Errorf("install ancient V2 after segment %d: %w", start, err)
 			}
-			f.v2PublishPending.Store(false)
+			f.clearPendingV2Publication()
 		} else if direct {
 			f.head.Store(end)
 		}
@@ -843,11 +843,11 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 				oldIndex = f.txIndex
 				f.txIndex = newIndex
 			}
-			f.v2Mu.Unlock()
 			f.v2PendingTailAdvance = false
 			f.v2PendingTailAdvanceFrom = 0
 			f.v2PendingTailAdvanceTo = 0
 			f.v2PublishPending.Store(false)
+			f.v2Mu.Unlock()
 			return nil
 		}); err != nil {
 			if newIndex != nil {
@@ -1270,12 +1270,19 @@ func (f *Freezer) syncLiveTransactionIndexDirs() error {
 // or V1 reclamation. The caller must hold v2BuildMu, tailMutation, and
 // v2Migrate.
 func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uint64, error) {
-	var durableCoverage uint64
+	var (
+		diskTail        uint64
+		durableCoverage uint64
+	)
+	installedTail := f.V2Tail()
 	if f.hasUnresolvedV2Publication() {
 		var err error
-		durableCoverage, err = durableV2CoverageOnDisk(f.datadir)
+		diskTail, durableCoverage, err = durableV2StateOnDisk(f.datadir)
 		if err != nil {
 			return start, fmt.Errorf("inspect durable ancient V2 coverage: %w", err)
+		}
+		if diskTail > installedTail {
+			return start, fmt.Errorf("ancient V2: %w tail %d exceeds installed tail %d", ErrUnresolvedV2Publication, diskTail, installedTail)
 		}
 	}
 	if durableCoverage <= start {
@@ -1306,8 +1313,8 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 				_ = diskIndex.Close()
 			}
 		}
-		if f.hasUnresolvedV2Publication() && !f.v2PendingTailAdvance && f.v2DurableCoverage.Load() <= start {
-			f.v2PublishPending.Store(false)
+		if f.hasUnresolvedV2Publication() && f.v2DurableCoverage.Load() <= start && diskTail <= installedTail {
+			f.clearPendingV2Publication()
 		}
 		return start, nil
 	}
@@ -1319,10 +1326,15 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 		_ = newStore.Close()
 		return start, err
 	}
+	if newStore.tail != installedTail {
+		gotTail := newStore.tail
+		_ = newStore.Close()
+		return start, fmt.Errorf("ancient V2: %w tail %d conflicts with installed tail %d", ErrUnresolvedV2Publication, gotTail, installedTail)
+	}
 	if newStore.coverage <= start {
 		_ = newStore.Close()
-		if !f.v2PendingTailAdvance && f.v2DurableCoverage.Load() <= start {
-			f.v2PublishPending.Store(false)
+		if f.v2DurableCoverage.Load() <= start && diskTail <= installedTail {
+			f.clearPendingV2Publication()
 		}
 		return start, nil
 	}
@@ -1355,11 +1367,11 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 		oldStore, oldIndex = f.v2, f.txIndex
 		f.v2, f.txIndex = newStore, newIndex
 		f.v2Tail.Store(newStore.tail)
-		f.v2Mu.Unlock()
 		f.v2PendingTailAdvance = false
 		f.v2PendingTailAdvanceFrom = 0
 		f.v2PendingTailAdvanceTo = 0
 		f.v2PublishPending.Store(false)
+		f.v2Mu.Unlock()
 		return nil
 	}); err != nil {
 		_ = newIndex.Close()
@@ -1388,21 +1400,22 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 	if !f.canAppendV2DirectLocked(start) {
 		return start, false, fmt.Errorf("ancient V2: direct append at %d requires a fully reclaimed V1 suffix", start)
 	}
-	// Discover any disk-ahead published V2 coverage independently of the
-	// caller's requested SegmentBlocks so retrying with a changed segment size
-	// cannot miss an already-durable manifest and publish an overlapping one.
-	durableCoverage, err := durableV2CoverageOnDisk(f.datadir)
+	installedTail := f.V2Tail()
+	// Discover any disk-ahead published V2 coverage AND tail independently of
+	// the caller's requested SegmentBlocks so retrying with a changed segment
+	// size cannot miss an already-durable manifest or clear an unresolved tail.
+	diskTail, durableCoverage, err := durableV2StateOnDisk(f.datadir)
 	if err != nil {
 		return start, false, fmt.Errorf("inspect durable ancient V2 coverage before direct publish: %w", err)
 	}
 	if recorded := f.v2DurableCoverage.Load(); recorded > durableCoverage {
 		durableCoverage = recorded
 	}
+	if diskTail > installedTail && durableCoverage <= start {
+		return start, false, fmt.Errorf("ancient V2: %w tail %d exceeds installed tail %d", ErrUnresolvedV2Publication, diskTail, installedTail)
+	}
 	if durableCoverage <= start {
-		f.v2PendingTailAdvance = false
-		f.v2PendingTailAdvanceFrom = 0
-		f.v2PendingTailAdvanceTo = 0
-		f.v2PublishPending.Store(false)
+		f.clearPendingV2Publication()
 		return start, false, nil
 	}
 	expectedEnd := start + options.SegmentBlocks
@@ -1422,6 +1435,11 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 	if err := validateV2StoreTableSet(newStore, f.configuredTableSet()); err != nil {
 		_ = newStore.Close()
 		return start, false, err
+	}
+	if newStore.tail != installedTail {
+		gotTail := newStore.tail
+		_ = newStore.Close()
+		return start, false, fmt.Errorf("recover published ancient V2 tail %d conflicts with installed tail %d", gotTail, installedTail)
 	}
 	if newStore.coverage != expectedEnd {
 		gotCov := newStore.coverage
@@ -1450,11 +1468,11 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 	f.v2, f.txIndex = newStore, newIndex
 	f.v2Tail.Store(newStore.tail)
 	f.head.Store(expectedEnd)
-	f.v2Mu.Unlock()
 	f.v2PendingTailAdvance = false
 	f.v2PendingTailAdvanceFrom = 0
 	f.v2PendingTailAdvanceTo = 0
 	f.v2PublishPending.Store(false)
+	f.v2Mu.Unlock()
 	if oldIndex != nil {
 		_ = oldIndex.Close()
 	}

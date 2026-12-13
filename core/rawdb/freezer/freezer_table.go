@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -221,21 +222,32 @@ func newTable(path string, name string, readMeter, writeMeter *metrics.Meter, si
 			index.Close()
 			return nil, fmt.Errorf("freezer table %s has invalid flushOffset %d for index size %d", name, metadata.flushOffset, indexStat.Size())
 		}
+	}
+	if indexStat.Size() >= indexEntrySize {
+		var hdr [indexEntrySize]byte
+		if _, readErr := index.ReadAt(hdr[:], 0); readErr != nil {
+			meta.Close()
+			index.Close()
+			return nil, fmt.Errorf("read freezer table %s index header: %w", name, readErr)
+		}
+		var first indexEntry
+		first.unmarshalBinary(hdr[:])
+		itemOffset := uint64(first.offset)
 		alignedIdxSize := indexStat.Size() - (indexStat.Size() % indexEntrySize)
-		if alignedIdxSize == indexEntrySize && metadata.flushOffset > indexEntrySize && metadata.virtualTail == 0 {
-			var hdr [indexEntrySize]byte
-			if _, readErr := index.ReadAt(hdr[:], 0); readErr != nil {
-				meta.Close()
-				index.Close()
-				return nil, fmt.Errorf("read freezer table %s index header: %w", name, readErr)
-			}
-			var first indexEntry
-			first.unmarshalBinary(hdr[:])
-			if first.offset == 0 {
-				meta.Close()
-				index.Close()
-				return nil, fmt.Errorf("freezer table %s has sentinel-only index while metadata flushOffset is %d", name, metadata.flushOffset)
-			}
+		if metadata.version == freezerTableV2 && alignedIdxSize == indexEntrySize && metadata.flushOffset > indexEntrySize && itemOffset == 0 {
+			meta.Close()
+			index.Close()
+			return nil, fmt.Errorf("freezer table %s has sentinel-only index while metadata flushOffset is %d", name, metadata.flushOffset)
+		}
+		effectiveSize := alignedIdxSize
+		if metadata.version == freezerTableV2 && metadata.flushOffset >= indexEntrySize && metadata.flushOffset < effectiveSize {
+			effectiveSize = metadata.flushOffset
+		}
+		durableItems := itemOffset + uint64(effectiveSize/indexEntrySize) - 1
+		if durableItems < metadata.virtualTail {
+			meta.Close()
+			index.Close()
+			return nil, fmt.Errorf("freezer table %s recoverable head %d is below persisted virtualTail %d", name, durableItems, metadata.virtualTail)
 		}
 	}
 	if indexStat.Size() == 0 && metaStat.Size() > 0 && (metadata.flushOffset > indexEntrySize || metadata.virtualTail > 0) {
@@ -406,7 +418,7 @@ func (t *freezerTable) repair() error {
 			if newOffset < indexEntrySize {
 				return fmt.Errorf("freezer table %s dangling index truncation would drop header sentinel", t.name)
 			}
-			if newOffset == indexEntrySize && t.metadata.flushOffset > newOffset {
+			if newOffset == indexEntrySize && (t.metadata.flushOffset > newOffset || t.metadata.flushOffsetDirty) {
 				if err := t.metadata.setFlushOffset(newOffset, true); err != nil {
 					return err
 				}
@@ -421,7 +433,7 @@ func (t *freezerTable) repair() error {
 			// offset is updated, leaving a dangling reference that points to a position
 			// outside the file. If so, the offset will be reset to the new end of the
 			// file during the next run.
-			if t.metadata.flushOffset > newOffset {
+			if t.metadata.flushOffset > newOffset || t.metadata.flushOffsetDirty {
 				if err := t.metadata.setFlushOffset(newOffset, true); err != nil {
 					return err
 				}
@@ -530,6 +542,28 @@ func (t *freezerTable) repairIndex() error {
 	if t.metadata.flushOffset < 0 || (t.metadata.flushOffset > 0 && (t.metadata.flushOffset < indexEntrySize || t.metadata.flushOffset%indexEntrySize != 0)) {
 		return fmt.Errorf("index file(path: %s, name: %s) has invalid flushOffset %d", t.path, t.name, t.metadata.flushOffset)
 	}
+	if size >= indexEntrySize && t.metadata.virtualTail > 0 {
+		var hdr [indexEntrySize]byte
+		if _, readErr := t.index.ReadAt(hdr[:], 0); readErr != nil {
+			return fmt.Errorf("read freezer table %s index header: %w", t.name, readErr)
+		}
+		var first indexEntry
+		first.unmarshalBinary(hdr[:])
+		effectiveSize := size
+		if t.metadata.flushOffset >= indexEntrySize && t.metadata.flushOffset < effectiveSize {
+			effectiveSize = t.metadata.flushOffset
+		}
+		durableItems := uint64(first.offset) + uint64(effectiveSize/indexEntrySize) - 1
+		if durableItems < t.metadata.virtualTail {
+			oppIdxName := fmt.Sprintf("%s.ridx", t.name)
+			if t.config.noSnappy {
+				oppIdxName = fmt.Sprintf("%s.cidx", t.name)
+			}
+			if _, oppErr := os.Stat(filepath.Join(t.path, oppIdxName)); errors.Is(oppErr, os.ErrNotExist) {
+				return fmt.Errorf("index file(path: %s, name: %s) recoverable head %d is below persisted virtualTail %d", t.path, t.name, durableItems, t.metadata.virtualTail)
+			}
+		}
+	}
 
 	switch {
 	case size == indexEntrySize && t.metadata.flushOffset == 0:
@@ -561,10 +595,10 @@ func (t *freezerTable) repairIndex() error {
 
 	default: // size < flushOffset
 		// Reject a sentinel-only 6-byte index when metadata records a larger
-		// synchronized flush boundary and there is no tail-truncation evidence
-		// (virtualTail == 0 and itemOffset == 0). Legitimate truncateHead(0)
-		// lowers flushOffset before shortening the index to 6 bytes.
-		if size == indexEntrySize && t.metadata.flushOffset > indexEntrySize && t.metadata.virtualTail == 0 {
+		// synchronized flush boundary and no physical tail compaction occurred
+		// (itemOffset == 0). Legitimate truncateHead(0) lowers flushOffset before
+		// shortening the index to 6 bytes.
+		if size == indexEntrySize && t.metadata.flushOffset > indexEntrySize {
 			var hdr [indexEntrySize]byte
 			if _, readErr := t.index.ReadAt(hdr[:], 0); readErr != nil {
 				return fmt.Errorf("read freezer table %s index header: %w", t.name, readErr)
@@ -615,6 +649,9 @@ func (t *freezerTable) repairIndex() error {
 // In such instances, the file will remain unchanged to prevent potential data
 // loss or misinterpretation.
 func (t *freezerTable) checkIndex(size int64) (int64, error) {
+	if t.metadata != nil && t.metadata.version == freezerTableV2 && t.metadata.flushOffset < 0 {
+		return 0, fmt.Errorf("index file(path: %s, name: %s) has negative metadata flushOffset %d", t.path, t.name, t.metadata.flushOffset)
+	}
 	// Move the read cursor to the beginning of the file
 	_, err := t.index.Seek(0, io.SeekStart)
 	if err != nil {
@@ -644,7 +681,10 @@ func (t *freezerTable) checkIndex(size int64) (int64, error) {
 			if t.readonly {
 				return 0, fmt.Errorf("index file is corrupted at %d, size: %d", offset, size)
 			}
-			if offset == indexEntrySize && t.metadata.version == freezerTableV2 && t.metadata.flushOffset > indexEntrySize && t.metadata.virtualTail == 0 && head.offset == 0 {
+			if offset >= indexEntrySize && uint64(head.offset)+uint64(offset/indexEntrySize)-1 < t.metadata.virtualTail {
+				return 0, fmt.Errorf("index file(path: %s, name: %s) corruption at offset %d falls below virtualTail %d", t.path, t.name, offset, t.metadata.virtualTail)
+			}
+			if offset == indexEntrySize && t.metadata.version == freezerTableV2 && t.metadata.flushOffset > indexEntrySize && head.offset == 0 {
 				return 0, fmt.Errorf("index file(path: %s, name: %s) is corrupted at synchronized boundary offset %d (flushOffset %d)", t.path, t.name, offset, t.metadata.flushOffset)
 			}
 			if err := truncateFreezerFile(t.index, offset); err != nil {
@@ -772,10 +812,12 @@ func (t *freezerTable) truncateHead(items uint64) error {
 	}
 	length := items - t.itemOffset.Load()
 	newOffset := (length + 1) * indexEntrySize
-	if newOffset == indexEntrySize && t.metadata.flushOffset > int64(newOffset) {
+	if newOffset == indexEntrySize && (t.metadata.flushOffset > int64(newOffset) || t.metadata.flushOffsetDirty) {
 		// Lower flushOffset to the 6-byte sentinel BEFORE truncating the index
-		// to 6 bytes so a legitimate interrupted truncateHead(0) can never look
-		// like historical corruption (6-byte sentinel with larger flushOffset).
+		// to 6 bytes whenever the persisted metadata offset may exceed 6 bytes
+		// (including flushOffsetDirty after a failed metadata fsync), so a
+		// legitimate interrupted truncateHead(0) can never look like historical
+		// corruption (6-byte sentinel with larger on-disk flushOffset).
 		if err := t.metadata.setFlushOffset(int64(newOffset), true); err != nil {
 			return err
 		}
@@ -786,12 +828,13 @@ func (t *freezerTable) truncateHead(items uint64) error {
 	if err := t.index.Sync(); err != nil {
 		return err
 	}
-	// If the index file is truncated beyond the flush offset, move the flush
+	// If the index file is truncated beyond the flush offset (or a prior
+	// metadata write/sync failed leaving flushOffsetDirty), move the flush
 	// offset back to the new end of the file. A crash may occur before the
 	// offset is updated, leaving a dangling reference that points to a position
 	// outside the file. If so, the offset will be reset to the new end of the
 	// file during the next run.
-	if t.metadata.flushOffset > int64(newOffset) {
+	if t.metadata.flushOffset > int64(newOffset) || t.metadata.flushOffsetDirty {
 		if err := t.metadata.setFlushOffset(int64(newOffset), true); err != nil {
 			return err
 		}
@@ -1517,6 +1560,9 @@ func (t *freezerTable) advanceHead() error {
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
+	if t.headId >= math.MaxUint16 {
+		return fmt.Errorf("freezer table %s shard file number %d exceeds 16-bit index encoding", t.name, uint64(t.headId)+1)
+	}
 	if err := t.doSync(); err != nil {
 		return err
 	}
@@ -1667,6 +1713,11 @@ func (t *freezerTable) restoreWritePositions() error {
 	}
 	length := items - offset
 	expectedIndexSize := int64((length + 1) * indexEntrySize)
+	if expectedIndexSize == indexEntrySize && (t.metadata.flushOffset > expectedIndexSize || t.metadata.flushOffsetDirty) {
+		if err := t.metadata.setFlushOffset(expectedIndexSize, true); err != nil {
+			return err
+		}
+	}
 	if err := truncateFreezerFile(t.index, expectedIndexSize); err != nil {
 		return err
 	}

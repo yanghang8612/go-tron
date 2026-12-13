@@ -1970,11 +1970,18 @@ func DurableV2CoverageOnDisk(ancientDir string) (uint64, error) {
 	return durableV2CoverageOnDisk(ancientDir)
 }
 
+// DurableV2StateOnDisk inspects durable V2 tail and coverage on disk without
+// mutating any freezer state.
+func DurableV2StateOnDisk(ancientDir string) (tail, coverage uint64, err error) {
+	return durableV2StateOnDisk(ancientDir)
+}
+
 // CheckDirectV2ExpiryOnDisk verifies on-disk V2 manifests and tail state do not
-// hold a conflicting unresolved publication ahead of installedCov for direct
-// expiry [from, to). An exact pending tail-only advance {Tail: to, Head: to}
-// with no manifests exceeding installedCov is permitted for retry.
-func CheckDirectV2ExpiryOnDisk(ancientDir string, installedCov, from, to uint64) error {
+// hold a conflicting unresolved publication ahead of installedCov/installedTail
+// for direct expiry [from, to). An exact pending tail-only advance
+// {Tail: to, Head: to} with no manifests exceeding installedCov is permitted
+// for retry.
+func CheckDirectV2ExpiryOnDisk(ancientDir string, installedCov, installedTail, from, to uint64) error {
 	maxManifestCov, err := maxV2ManifestCoverageOnDisk(ancientDir)
 	if err != nil {
 		return err
@@ -1986,9 +1993,15 @@ func CheckDirectV2ExpiryOnDisk(ancientDir string, installedCov, from, to uint64)
 	if err != nil {
 		return err
 	}
-	if hasTail && (tailState.Head > installedCov || tailState.Tail > installedCov) {
-		if !(from == installedCov && tailState.Tail == to && tailState.Head == to) {
-			return fmt.Errorf("ancient V2: %w tail state [%d,%d) conflicts with direct expiry [%d,%d)", ErrUnresolvedV2Publication, tailState.Tail, tailState.Head, from, to)
+	if hasTail {
+		exactRetry := from == installedCov && tailState.Tail == to && tailState.Head == to
+		if !exactRetry {
+			if tailState.Head > installedCov || tailState.Tail > installedCov {
+				return fmt.Errorf("ancient V2: %w tail state [%d,%d) conflicts with direct expiry [%d,%d)", ErrUnresolvedV2Publication, tailState.Tail, tailState.Head, from, to)
+			}
+			if tailState.Tail > installedTail {
+				return fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while %w tail %d exceeds installed tail %d", from, to, ErrUnresolvedV2Publication, tailState.Tail, installedTail)
+			}
 		}
 	}
 	return nil

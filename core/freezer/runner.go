@@ -2235,8 +2235,12 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 			r.blockExpiryErrors.Add(1)
 			return 0, preflightErr
 		}
+		var deferPendingExpiry func() bool
 		if store, ok := r.freezer.(BlockExpiryStore); ok {
-			if err := r.reconcilePendingV2Expiry(store); err != nil {
+			deferPendingExpiry = func() bool {
+				return r.canResolvePendingExpiryInThisPass(store, freezeFromN, uint64(solid), freezeTo, hasStage, stageTail)
+			}
+			if err := r.reconcilePendingV2ExpiryWithDefer(store, deferPendingExpiry); err != nil {
 				if !errors.Is(err, errRunnerStopping) {
 					r.blockExpiryErrors.Add(1)
 				}
@@ -2270,7 +2274,7 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 				}
 			}
 		}
-		if _, expErr := r.expireRetainedAncient(uint64(solid), freezeTo); expErr != nil {
+		if _, expErr := r.expireRetainedAncientWithDefer(uint64(solid), freezeTo, deferPendingExpiry); expErr != nil {
 			if errors.Is(expErr, rawdbfreezer.ErrUnresolvedV2Publication) && r.canDeferExpiryForDirectRecovery(freezeFromN, freezeTo) {
 				log.Warn("Deferring retained block expiry until unresolved direct V2 publication is recovered", "from", freezeFromN, "err", expErr)
 			} else {
@@ -2376,7 +2380,7 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 						return 0, eligErr
 					}
 				} else {
-					expired, expErr := r.expireDirectHotSegment(freezeFromN, capExclusive)
+					expired, expErr := r.expireDirectHotSegmentChecked(freezeFromN, capExclusive, true)
 					if expErr != nil && !errors.Is(expErr, errRunnerStopping) {
 						r.blockExpiryErrors.Add(1)
 					}
