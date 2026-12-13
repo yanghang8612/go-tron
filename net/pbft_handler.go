@@ -93,9 +93,11 @@ type PbftHandler struct {
 	completedSlots     map[string]pbftCompletedSlot // key = no → recently committed proposal digest
 
 	// Optional test hooks for deterministic concurrency/fault verification.
-	testBeforePersist    func(viewN int64)
-	testBeforeReplayPre  func(no string)
-	testBeforeReplayPrep func(no string)
+	testBeforePersist      func(viewN int64)
+	testBeforeReplayPre    func(no string)
+	testBeforeReplayPrep   func(no string)
+	testBeforeSelfDispatch atomic.Pointer[func(no string)]
+	testAfterSelfDispatch  atomic.Pointer[func(no string)]
 
 	dispatchMu sync.RWMutex
 	stopped    atomic.Bool
@@ -319,12 +321,18 @@ func (h *PbftHandler) enqueueSelfForSlot(payload []byte, no string, expectedGen 
 	h.dispatchMu.RUnlock()
 	go func() {
 		defer h.wg.Done()
+		if hook := h.testBeforeSelfDispatch.Load(); hook != nil && *hook != nil {
+			(*hook)(no)
+		}
 		select {
 		case <-h.quit:
 			return
 		default:
 		}
 		h.handleSelfPbftMsgForSlot(payload, no, expectedGen, expectedDataHash, checkDataHash)
+		if hook := h.testAfterSelfDispatch.Load(); hook != nil && *hook != nil {
+			(*hook)(no)
+		}
 	}()
 }
 

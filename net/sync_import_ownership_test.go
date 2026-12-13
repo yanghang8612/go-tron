@@ -343,28 +343,41 @@ func TestNET25_AsyncCommitFailurePreservesUncommittedStagedBlocks(t *testing.T) 
 	cases := []struct {
 		name               string
 		depth              int
+		numBlocks          int64
 		failAtBlock        uint64
 		wantHeadAfterFail  uint64
+		wantMinPauseBlock  uint64
+		wantMaxPauseBlock  uint64
 		expectFinishFail   bool
 		wantPreservedStart uint64
 	}{
 		{
-			// At depth=2 (unbuffered rendezvous queue, 1 in-flight), a fold error at #2
-			// surfaces during InsertBlock(#3) (PauseOnInsertFailure barrier) before sess.Finish().
+			// At depth=2 (unbuffered rendezvous queue, capacity depth-2=0) with 4 blocks
+			// and fold error at #2: job #2 MUST latch commitErr before the worker can
+			// receive job #3, so either InsertBlock(#3) or InsertBlock(#4) MUST fail
+			// via PauseOnInsertFailure (pauseBlock in [3,4], strictly > head+1=2).
+			// By contrast, applyImportDrainCommitBarrier always records head+1=2.
 			name:               "depth-2-insert-barrier",
 			depth:              2,
+			numBlocks:          4,
 			failAtBlock:        2,
 			wantHeadAfterFail:  1,
+			wantMinPauseBlock:  3,
+			wantMaxPauseBlock:  4,
 			expectFinishFail:   false,
 			wantPreservedStart: 2,
 		},
 		{
 			// At depth=4 with 3 blocks and fold error at the final block #3, all 3
-			// InsertBlock calls succeed and sess.Finish() surfaces wantErr (commit barrier).
+			// InsertBlock calls succeed and sess.Finish() surfaces wantErr (commit barrier
+			// -> pauseBlock=head+1=3 with canonical head=2 and block #3 fold executed).
 			name:               "depth-4-finish-barrier",
 			depth:              4,
+			numBlocks:          3,
 			failAtBlock:        3,
 			wantHeadAfterFail:  2,
+			wantMinPauseBlock:  3,
+			wantMaxPauseBlock:  3,
 			expectFinishFail:   true,
 			wantPreservedStart: 3,
 		},
@@ -391,10 +404,10 @@ func TestNET25_AsyncCommitFailurePreservesUncommittedStagedBlocks(t *testing.T) 
 			bc.SetAsyncCommit(true)
 			ss := NewSyncService(bc, nil)
 
-			// Stage blocks 1..3 through production WriteSyncStagedBlockRawAndProgress
+			// Stage blocks 1..tc.numBlocks through production WriteSyncStagedBlockRawAndProgress
 			// (no manual StageSyncBodies seeding) and restore them via initSessionLocked.
 			parent := bc.CurrentBlock().Hash()
-			for n := int64(1); n <= 3; n++ {
+			for n := int64(1); n <= tc.numBlocks; n++ {
 				blk := stubBlock(n, parent)
 				if res := rawdb.WriteSyncStagedBlockRawAndProgress(diskdb, blk, rawOf(t, blk)); res.StageError != nil {
 					_ = bc.Close()
@@ -428,8 +441,16 @@ func TestNET25_AsyncCommitFailurePreservesUncommittedStagedBlocks(t *testing.T) 
 			t.Cleanup(func() { core.SetCommitFoldHookForTest(nil) })
 
 			ss.drainBufferedBlocks()
-			if !ss.IsPaused() {
+			paused, pauseBlock, _, pauseErr := ss.pause.Status()
+			if !paused {
 				t.Fatal("expected sync to pause after async commit failure")
+			}
+			if !errors.Is(pauseErr, wantErr) {
+				t.Fatalf("pause error = %v, want wrapped %v", pauseErr, wantErr)
+			}
+			if pauseBlock < tc.wantMinPauseBlock || pauseBlock > tc.wantMaxPauseBlock {
+				t.Fatalf("pause block = %d, want in [%d,%d] (head=%d, expectFinishFail=%v)",
+					pauseBlock, tc.wantMinPauseBlock, tc.wantMaxPauseBlock, bc.CurrentBlock().Number(), tc.expectFinishFail)
 			}
 			if pausedWhenFailHookRan.Load() {
 				t.Fatal("sync was already paused before fail hook ran")
@@ -446,8 +467,8 @@ func TestNET25_AsyncCommitFailurePreservesUncommittedStagedBlocks(t *testing.T) 
 			if got := bc.CurrentBlock().Number(); got != tc.wantHeadAfterFail {
 				t.Fatalf("canonical head = %d, want %d", got, tc.wantHeadAfterFail)
 			}
-			// Verify pause block number proves which barrier fired.
-			for num := tc.wantPreservedStart; num <= 3; num++ {
+			// Verify pause block number proves which barrier fired, and uncommitted rows stay on disk.
+			for num := tc.wantPreservedStart; num <= uint64(tc.numBlocks); num++ {
 				if _, ok, err := rawdb.ReadSyncStagedBlock(diskdb, num); err != nil || !ok {
 					t.Fatalf("uncommitted block #%d staged ok=%v err=%v, want preserved in Pebble after async commit failure", num, ok, err)
 				}
@@ -456,17 +477,18 @@ func TestNET25_AsyncCommitFailurePreservesUncommittedStagedBlocks(t *testing.T) 
 			// Exercise production shutdown path (syncService.Stop() -> bc.Close() ->
 			// diskdb.Close()) and verify uncommitted staged rows + progress markers
 			// survive durable Pebble close & reopen!
+			wantTop := uint64(tc.numBlocks)
 			ss.Stop()
-			for num := tc.wantPreservedStart; num <= 3; num++ {
+			for num := tc.wantPreservedStart; num <= wantTop; num++ {
 				if _, ok, err := rawdb.ReadSyncStagedBlock(diskdb, num); err != nil || !ok {
 					t.Fatalf("uncommitted block #%d wiped by ss.Stop(): ok=%v err=%v", num, ok, err)
 				}
 			}
-			if row, ok, err := rawdb.ReadStageProgressRow(diskdb, rawdb.StageSyncBodies); err != nil || !ok || row.BlockNum < 3 {
-				t.Fatalf("StageSyncBodies after ss.Stop() = (%+v, ok=%v, err=%v), want >= 3", row, ok, err)
+			if row, ok, err := rawdb.ReadStageProgressRow(diskdb, rawdb.StageSyncBodies); err != nil || !ok || row.BlockNum < wantTop {
+				t.Fatalf("StageSyncBodies after ss.Stop() = (%+v, ok=%v, err=%v), want >= %d", row, ok, err, wantTop)
 			}
-			if row, ok, err := rawdb.ReadStageProgressRow(diskdb, rawdb.StageSyncBodiesReady); err != nil || !ok || row.BlockNum != 3 {
-				t.Fatalf("StageSyncBodiesReady after ss.Stop() = (%+v, ok=%v, err=%v), want 3", row, ok, err)
+			if row, ok, err := rawdb.ReadStageProgressRow(diskdb, rawdb.StageSyncBodiesReady); err != nil || !ok || row.BlockNum != wantTop {
+				t.Fatalf("StageSyncBodiesReady after ss.Stop() = (%+v, ok=%v, err=%v), want %d", row, ok, err, wantTop)
 			}
 
 			if err := bc.Close(); !errors.Is(err, wantErr) {
@@ -491,7 +513,7 @@ func TestNET25_AsyncCommitFailurePreservesUncommittedStagedBlocks(t *testing.T) 
 			defer func() { _ = bc2.Close() }()
 			bc2.SetAsyncCommit(true)
 			reopenHead := bc2.CurrentBlock().Number()
-			wantRestored := int(3 - reopenHead)
+			wantRestored := int(wantTop - reopenHead)
 			recovered := NewSyncService(bc2, nil)
 			defer recovered.Stop()
 			recovered.mu.Lock()
@@ -502,13 +524,13 @@ func TestNET25_AsyncCommitFailurePreservesUncommittedStagedBlocks(t *testing.T) 
 			restoredCount := len(recovered.blockBuffer)
 			recovered.mu.Unlock()
 			if restoredCount != wantRestored {
-				t.Fatalf("restored staged count = %d, want %d (from reopened head #%d to #3)", restoredCount, wantRestored, reopenHead)
+				t.Fatalf("restored staged count = %d, want %d (from reopened head #%d to #%d)", restoredCount, wantRestored, reopenHead, wantTop)
 			}
 			recovered.drainBufferedBlocks()
-			if got := bc2.CurrentBlock().Number(); got != 3 {
-				t.Fatalf("recovered canonical head = %d, want 3", got)
+			if got := bc2.CurrentBlock().Number(); got != wantTop {
+				t.Fatalf("recovered canonical head = %d, want %d", got, wantTop)
 			}
-			for _, num := range []uint64{1, 2, 3} {
+			for num := uint64(1); num <= wantTop; num++ {
 				if _, ok, err := rawdb.ReadSyncStagedBlock(diskdb2, num); err != nil || ok {
 					t.Fatalf("block #%d staged after full recovery ok=%v err=%v, want deleted", num, ok, err)
 				}

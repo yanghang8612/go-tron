@@ -576,6 +576,132 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 	if len(originPeersAfter) != 1 || originPeersAfter[0] != altPeer {
 		t.Fatalf("hedgedOriginPeers after failed primary rollback = %v, want only [altPeer]", originPeersAfter)
 	}
+
+	// (iv) R3-07: Concurrent primary + hedge send failures in BOTH orders must
+	// clear h.inFlightBlock (leaving zero phantom tracker) and restore offers.
+	// Order A: hedge reserves (attempts=2) -> primary fails FIRST -> hedge fails SECOND.
+	{
+		var hA tcommon.Hash
+		binary.BigEndian.PutUint64(hA[:8], 1)
+		hA[31] = 0x6a
+		altPS.recordAdvBlockOffer(hA, 1, now)
+		h.fetchBlockTimeout = 50 * time.Millisecond
+		hedgeStarted := make(chan struct{})
+		releaseHedgeSend := make(chan struct{})
+		hedgeDone := make(chan bool, 1)
+		primaryFailedFirst := make(chan struct{})
+		var hedgeHookOnce sync.Once
+		orderAHook := func(p *p2p.Peer, code byte, _ []byte) bool {
+			if code != p2p.MsgFetchInvData {
+				return false
+			}
+			if p == peer {
+				// Pause primary send until hedge has reserved attempts=2 and entered its TrySend.
+				h.fetchBlockMu.Lock()
+				if h.inFlightBlock != nil && h.inFlightBlock.hash == hA {
+					h.inFlightBlock.lastAttempt = now.Add(-200 * time.Millisecond)
+				}
+				h.fetchBlockMu.Unlock()
+				go func() {
+					hedgeDone <- h.checkHedgedBlockFetch(now)
+				}()
+				<-hedgeStarted
+				// Primary fails FIRST!
+				return false
+			}
+			if p == altPeer {
+				hedgeHookOnce.Do(func() {
+					close(hedgeStarted)
+					<-releaseHedgeSend
+				})
+				// Hedge fails SECOND!
+				return false
+			}
+			return false
+		}
+		testPeerTrySendHook.Store(&orderAHook)
+		invA, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{hA[:]}})
+		go func() {
+			h.handleInventory(peer, ps, invA)
+			close(primaryFailedFirst)
+		}()
+		select {
+		case <-primaryFailedFirst:
+		case <-time.After(2 * time.Second):
+			close(releaseHedgeSend)
+			t.Fatal("Order A: timed out waiting for primary rollback")
+		}
+		// After primary rolled back while hedge is still in-flight, tracker stays alive with attempts=1.
+		h.fetchBlockMu.Lock()
+		midFB := h.inFlightBlock
+		midAttempts := 0
+		if midFB != nil {
+			midAttempts = midFB.attempts
+		}
+		h.fetchBlockMu.Unlock()
+		if midFB == nil || midAttempts != 1 {
+			close(releaseHedgeSend)
+			t.Fatalf("Order A: expected tracker alive with attempts=1 while hedge in-flight, got fb=%v attempts=%d", midFB != nil, midAttempts)
+		}
+		// Now let hedge fail too -> tracker MUST be cleared to nil (zero phantom fetch!).
+		close(releaseHedgeSend)
+		keepWatching := <-hedgeDone
+		if keepWatching {
+			t.Fatal("Order A: checkHedgedBlockFetch returned keepWatching=true despite all attempts failing")
+		}
+		h.fetchBlockMu.Lock()
+		phantom := h.inFlightBlock
+		_, leftOrigins := h.hedgedOriginPeers[hA]
+		h.fetchBlockMu.Unlock()
+		if phantom != nil || leftOrigins {
+			t.Fatalf("Order A: concurrent primary+hedge failure left phantom inFlightBlock=%v origins=%v", phantom != nil, leftOrigins)
+		}
+		if !altPS.hasFreshAdvBlockOffer(hA, time.Now(), advReceiveTimeout) {
+			t.Fatal("Order A: altPS offer was not restored after both attempts failed")
+		}
+	}
+
+	// Order B: hedge reserves (attempts=2) -> hedge fails FIRST -> primary fails SECOND.
+	{
+		var hB tcommon.Hash
+		binary.BigEndian.PutUint64(hB[:8], 1)
+		hB[31] = 0x6b
+		altPS.recordAdvBlockOffer(hB, 1, now)
+		h.fetchBlockTimeout = 50 * time.Millisecond
+		hedgeDone := make(chan bool, 1)
+		orderBHook := func(p *p2p.Peer, code byte, _ []byte) bool {
+			if code != p2p.MsgFetchInvData {
+				return false
+			}
+			if p == peer {
+				h.fetchBlockMu.Lock()
+				if h.inFlightBlock != nil && h.inFlightBlock.hash == hB {
+					h.inFlightBlock.lastAttempt = now.Add(-200 * time.Millisecond)
+				}
+				h.fetchBlockMu.Unlock()
+				// Run hedge synchronously to fail FIRST while primary is still blocked in TrySend!
+				hedgeDone <- h.checkHedgedBlockFetch(now)
+				return false
+			}
+			return false
+		}
+		testPeerTrySendHook.Store(&orderBHook)
+		invB, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{hB[:]}})
+		h.handleInventory(peer, ps, invB)
+		if keepWatching := <-hedgeDone; !keepWatching {
+			t.Fatal("Order B: hedge failing while primary still in-flight should keep watching")
+		}
+		h.fetchBlockMu.Lock()
+		phantom := h.inFlightBlock
+		_, leftOrigins := h.hedgedOriginPeers[hB]
+		h.fetchBlockMu.Unlock()
+		if phantom != nil || leftOrigins {
+			t.Fatalf("Order B: hedge-then-primary failure left phantom inFlightBlock=%v origins=%v", phantom != nil, leftOrigins)
+		}
+		if !altPS.hasFreshAdvBlockOffer(hB, time.Now(), advReceiveTimeout) {
+			t.Fatal("Order B: altPS offer was not restored")
+		}
+	}
 	testPeerTrySendHook.Store(&dropAll)
 
 	// 2a) Default TronHandler wiring records advSpread before queueing (preventing

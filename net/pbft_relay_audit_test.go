@@ -269,6 +269,15 @@ func TestNET02_PbftCommitCacheProtectionDedupAndRateLimit(t *testing.T) {
 		floodPayloads[i] = payload
 	}
 
+	// Freeze handler PBFT rate-limiter clock and initialize the 1m summary
+	// timestamp so reportPeerRateLimited accumulates every drop directly in
+	// rateLimitDrops (instead of swap-flushing drop #1 into the Warn summary),
+	// making live burst/flood drop counts 100% exact and refill-proof.
+	fixedClock := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	th.testPbftNow = func() time.Time { return fixedClock }
+	defer func() { th.testPbftNow = nil }()
+	burstPS.lastRateLimitSummaryNanos.Store(fixedClock.UnixNano())
+
 	for _, payload := range burstPayloads {
 		th.handleProtocolMessage(burstPeer, p2p.MsgPbftCommitMsg, payload)
 	}
@@ -283,22 +292,39 @@ func TestNET02_PbftCommitCacheProtectionDedupAndRateLimit(t *testing.T) {
 		t.Fatalf("after 3x101 burst: blockCache=%d srlCache=%d, want %d and 3", gotBurstBlocks, gotBurstSRL, pbftCommitCacheMaxSize)
 	}
 
-	// Drain remaining permits past the 320 burst cap and flood -> must observe
-	// drops on the live handler path, and verify exact burst/drop counts
-	// deterministically on peerPbftLimiter without wall-clock refill drift.
+	// Drain remaining 17 permits to reach 320, then 103 more flood packets -> exact 103 drops
+	// under the frozen clock (unless p2p.RateLimiter owns 0x14 with a different rate).
 	for _, payload := range floodPayloads {
 		th.handleProtocolMessage(burstPeer, p2p.MsgPbftCommitMsg, payload)
 	}
-	if drops := burstPS.rateLimitDrops.Load(); drops == 0 {
-		t.Fatal("0x14 flood beyond 320 burst suffered 0 live handler drops, want > 0")
+	// Independently observe actual p2p.NewRateLimiter() behavior without calling
+	// probeP2PPbftLimiter(), then assert both capability detection and exact drops.
+	actualP2POwns := func(code byte) bool {
+		rl := p2p.NewRateLimiter()
+		for range 4096 {
+			if !rl.Allow(code) {
+				return true
+			}
+		}
+		return false
+	}
+	wantP2PMsg := actualP2POwns(p2p.MsgPbftMsg)
+	wantP2PCommit := actualP2POwns(p2p.MsgPbftCommitMsg)
+	if !wantP2PCommit {
+		if drops := burstPS.rateLimitDrops.Load(); drops != 103 {
+			t.Fatalf("0x14 flood under frozen clock dropped %d packets, want exact 103 (303+120-320)", drops)
+		}
+	} else if drops := burstPS.rateLimitDrops.Load(); drops == 0 {
+		t.Fatal("0x14 flood beyond p2p.RateLimiter burst suffered 0 drops, want > 0")
 	}
 
-	// 5c) 0x34 flood beyond 200 burst throttles cleanly on the live handler path.
+	// 5c) 0x34 flood beyond 200 burst throttles deterministically under frozen clock.
 	c1d, c2d := stdnet.Pipe()
 	defer c1d.Close()
 	defer c2d.Close()
 	msgFloodPeer := p2p.NewPeer(c1d, "198.51.100.58:18888", false, th)
 	msgFloodPS := &peerState{peer: msgFloodPeer, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+	msgFloodPS.lastRateLimitSummaryNanos.Store(fixedClock.UnixNano())
 	th.mu.Lock()
 	th.peers[msgFloodPeer.ID()] = msgFloodPS
 	th.mu.Unlock()
@@ -309,14 +335,17 @@ func TestNET02_PbftCommitCacheProtectionDedupAndRateLimit(t *testing.T) {
 	for _, p := range msgFloodPayloads {
 		th.handleProtocolMessage(msgFloodPeer, p2p.MsgPbftMsg, p)
 	}
-	if drops := msgFloodPS.rateLimitDrops.Load(); drops == 0 {
-		t.Fatal("0x34 flood beyond 200 burst suffered 0 live handler drops, want > 0")
+	if !wantP2PMsg {
+		if drops := msgFloodPS.rateLimitDrops.Load(); drops != 80 {
+			t.Fatalf("0x34 flood under frozen clock dropped %d packets, want exact 80 (280-200)", drops)
+		}
+	} else if drops := msgFloodPS.rateLimitDrops.Load(); drops == 0 {
+		t.Fatal("0x34 flood beyond p2p.RateLimiter burst suffered 0 drops, want > 0")
 	}
 
-	// 5d) Deterministic exact burst/drop counts (zero wall-clock refill sensitivity),
-	// sustained 303/s over 5 consecutive seconds, actual capability probe check,
+	// 5d) Deterministic exact burst/drop counts, sustained 303/s over 5 consecutive seconds,
+	// capability detection parity against independent p2p.NewRateLimiter() observation,
 	// and single-owner delegation check.
-	fixedClock := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	var exactLim peerPbftLimiter
 	var allowedCommit, droppedCommit int
 	for range 360 {
@@ -351,22 +380,24 @@ func TestNET02_PbftCommitCacheProtectionDedupAndRateLimit(t *testing.T) {
 		}
 		clock = clock.Add(time.Second)
 	}
-	// Verify real capability detection matches p2p.NewRateLimiter()'s actual registration
-	// and routes allowPbftMessage through the single effective owner.
 	handlesMsg, handlesCommit := probeP2PPbftLimiter()
+	if handlesMsg != wantP2PMsg || handlesCommit != wantP2PCommit {
+		t.Fatalf("probeP2PPbftLimiter() = (%v, %v), want independent p2p.RateLimiter behavior (%v, %v)",
+			handlesMsg, handlesCommit, wantP2PMsg, wantP2PCommit)
+	}
 	probePS := &peerState{rl: p2p.NewRateLimiter()}
 	for range 10 {
 		if !probePS.allowPbftMessage(p2p.MsgPbftCommitMsg, fixedClock) {
 			t.Fatal("allowPbftMessage unexpectedly denied within initial burst")
 		}
 	}
-	if handlesCommit && probePS.pbftRL.inited {
+	if wantP2PCommit && probePS.pbftRL.inited {
 		t.Fatal("fallback pbftRL initialized despite p2p.RateLimiter owning 0x14")
 	}
-	if !handlesCommit && !probePS.pbftRL.inited {
+	if !wantP2PCommit && !probePS.pbftRL.inited {
 		t.Fatal("fallback pbftRL was not engaged when p2p.RateLimiter does not own 0x14")
 	}
-	if handlesMsg {
+	if wantP2PMsg {
 		probeMsgPS := &peerState{rl: p2p.NewRateLimiter()}
 		if !probeMsgPS.allowPbftMessage(p2p.MsgPbftMsg, fixedClock) || probeMsgPS.pbftRL.inited {
 			t.Fatal("0x34 did not delegate solely to p2p.RateLimiter")
@@ -540,6 +571,14 @@ func TestNET27_PbftPersistOffLockAtomicAndErrorHandling(t *testing.T) {
 	// 1) Verify smMu is NOT held during the actual Pebble batch.Write() call.
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	defer func() {
+		fdb.onBatchWrite.Store(nil)
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
 	var batchHookOnce sync.Once
 	batchHook := func() {
 		batchHookOnce.Do(func() {
@@ -696,12 +735,22 @@ func TestNET27_PbftPersistOffLockAtomicAndErrorHandling(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for attempt 1 Batch.Write() barrier")
 	}
-	// Deliver SR 2's COMMIT while attempt 1 holds persistingSlots[no] and is about to fail retryably.
-	h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[2], 8, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id8.Hash[:]))
-	// Clear the DB fault BEFORE releasing attempt 1 (attempt 1 already read failBatch inside its wrapper,
-	// or wait: failBatch is checked after onBatchWrite — so let attempt 1 fail once via failBatchOnce!).
-	// Because faultInjectDB checks failBatch AFTER onBatchWrite, keep failBatch=true until attempt 1 returns,
-	// by switching onBatchWrite to clear failBatch on the 2nd attempt!
+	// Deliver SR 2's COMMIT in a bounded goroutine while attempt 1 holds
+	// persistingSlots[no] and is about to fail retryably (if a busy-marker
+	// regression serialized SR 2 onto pbftLatestBlockNumMu, fail cleanly by timeout).
+	sr2Done := make(chan struct{})
+	go func() {
+		defer close(sr2Done)
+		h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[2], 8, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id8.Hash[:]))
+	}()
+	select {
+	case <-sr2Done:
+	case <-time.After(2 * time.Second):
+		close(attempt1Release)
+		t.Fatal("concurrent SR 2 COMMIT blocked while attempt 1 held Batch.Write() (busy-marker regression)")
+	}
+	// Switch onBatchWrite to clear failBatch on the 2nd attempt so attempt 1 fails
+	// retryably and the automatic retry commits atomically.
 	attempt2Hook := func() {
 		writeAttempts.Add(1)
 		fdb.failBatch.Store(false)
@@ -919,9 +968,9 @@ func TestNET28_PostQuorumLateVotesAndForkSwitchStaleReplay(t *testing.T) {
 		t.Fatalf("superseded prepare replay polluted commit state: cache=%d votes=%d", commitCacheAfterSwitch, commitVotesAfterSwitch)
 	}
 
-	// 4) Already-queued self-dispatch after slotGen supersedes (exercising both
-	// enqueueSelfForSlot -> handleSelfPbftMsgForSlot AND direct onPrepareForSlot/
-	// onCommitForSlot revalidation under smMu) must drop without mutating state.
+	// 4) Already-queued self-dispatch enqueued BEFORE fork supersession while
+	// workers are parked, then superseded, released, and drained BEFORE Stop()
+	// must drop without emitting or mutating handler state.
 	rig3 := newPbftRig(t, 27, 1)
 	blk13 := insertCanonicalStubBlocks(t, rig3.bc, 13)
 	id13 := blk13.ID()
@@ -945,11 +994,57 @@ func TestNET28_PostQuorumLateVotesAndForkSwitchStaleReplay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build commit msg: %v", err)
 	}
-	// Supersede slot 13 with a fork switch AFTER the payloads were built.
-	rig3.h.OnBlockAppliedWithEpoch(blk13, 0, true)
-	outBefore := len(rig3.outboundFiltered(corepb.PBFTMessage_PREPARE)) + len(rig3.outboundFiltered(corepb.PBFTMessage_COMMIT))
+
+	selfEntered := make(chan struct{}, 2)
+	selfRelease := make(chan struct{})
+	selfDone := make(chan struct{}, 2)
+	beforeSelf := func(no string) {
+		if no == no13 {
+			selfEntered <- struct{}{}
+			<-selfRelease
+		}
+	}
+	afterSelf := func(no string) {
+		if no == no13 {
+			selfDone <- struct{}{}
+		}
+	}
+	rig3.h.testBeforeSelfDispatch.Store(&beforeSelf)
+	rig3.h.testAfterSelfDispatch.Store(&afterSelf)
+	defer func() {
+		rig3.h.testBeforeSelfDispatch.Store(nil)
+		rig3.h.testAfterSelfDispatch.Store(nil)
+		select {
+		case <-selfRelease:
+		default:
+			close(selfRelease)
+		}
+	}()
+
+	// Enqueue BOTH self-dispatch goroutines BEFORE fork supersession while staleGen is still active!
 	rig3.h.enqueueSelfForSlot(prepPayload13, no13, staleGen, sha256.Sum256(id13.Hash[:]), true)
 	rig3.h.enqueueSelfForSlot(commitPayload13, no13, staleGen, [32]byte{}, false)
+	for range 2 {
+		select {
+		case <-selfEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for queued self-dispatch workers to park before supersession")
+		}
+	}
+
+	// Supersede slot 13 AFTER workers were queued and parked, then release workers
+	// and wait for BOTH to execute handleSelfPbftMsgForSlot BEFORE Stop() is called!
+	rig3.h.OnBlockAppliedWithEpoch(blk13, 0, true)
+	outBefore := len(rig3.outboundFiltered(corepb.PBFTMessage_PREPARE)) + len(rig3.outboundFiltered(corepb.PBFTMessage_COMMIT))
+	close(selfRelease)
+	for range 2 {
+		select {
+		case <-selfDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for superseded self-dispatch workers to finish before Stop()")
+		}
+	}
+
 	// Also exercise direct under-smMu slotGen guard inside onPrepareForSlot / onCommitForSlot.
 	var prepMsg13, commitMsg13 corepb.PBFTMessage
 	_ = proto.Unmarshal(prepPayload13, &prepMsg13)
@@ -1263,19 +1358,26 @@ func TestNET42_DynamicRelayTrustRevokedOnDisconnectAndOfflineRotation(t *testing
 		cb2.Close()
 	}
 
-	// 4) Concurrent OnMaintenance vs OnRelayPeerAuthenticated on the same host
-	// must never strip dynamic trust of a newly authenticated active witness peer
-	// because of a stale connectedRelayPeers snapshot.
-	for round := range 20 {
+	// 4) Deterministic maintenance-snapshot vs authentication-sequence window test:
+	// force OnRelayPeerAuthenticated(freshP) strictly AFTER OnMaintenance releases
+	// r.handler.mu.RUnlock() (missing freshP in connectedRelayPeers) and BEFORE
+	// OnMaintenance acquires r.mu.Lock() for reconciliation. Without nextAuthSeq >
+	// snapAuthSeq, reconciliation would falsely revoke freshP's dynamic host trust!
+	{
 		ca1, ca2 := stdnet.Pipe()
 		cb1, cb2 := stdnet.Pipe()
+		defer ca1.Close()
+		defer ca2.Close()
+		defer cb1.Close()
+		defer cb2.Close()
 		offlineP := p2p.NewPeer(ca1, "198.51.100.73:41001", true, h)
 		freshP := p2p.NewPeer(cb1, "198.51.100.73:41002", true, h)
 		psOff := &peerState{peer: offlineP, connState: peerStateHandshaked, witnessAddr: w1}
 		psOff.isRelayPeer.Store(true)
 		psFresh := &peerState{peer: freshP, connState: peerStateHandshaked, witnessAddr: w2}
 		psFresh.isRelayPeer.Store(true)
-		// Seed offlineP in trustedByHost but NOT in h.peers so OnMaintenance tries to revoke host.
+		// Seed offlineP in trustedByHost then remove from h.peers so OnMaintenance's
+		// snapshot sees 0 connected relay peers on 198.51.100.73.
 		h.mu.Lock()
 		h.peers[offlineP.ID()] = psOff
 		h.mu.Unlock()
@@ -1284,32 +1386,26 @@ func TestNET42_DynamicRelayTrustRevokedOnDisconnectAndOfflineRotation(t *testing
 		delete(h.peers, offlineP.ID())
 		h.mu.Unlock()
 
-		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			relay.OnMaintenance(nil, []tcommon.Address{w1, w2})
-		}()
-		go func() {
-			defer wg.Done()
+		var hooked atomic.Bool
+		maintHook := func() {
+			hooked.Store(true)
 			h.mu.Lock()
 			h.peers[freshP.ID()] = psFresh
 			h.mu.Unlock()
 			relay.OnRelayPeerAuthenticated(freshP)
-		}()
-		wg.Wait()
+		}
+		relay.testAfterMaintenanceSnapshot.Store(&maintHook)
+		defer relay.testAfterMaintenanceSnapshot.Store(nil)
 
+		relay.OnMaintenance(nil, []tcommon.Address{w1, w2})
+		relay.testAfterMaintenanceSnapshot.Store(nil)
+
+		if !hooked.Load() {
+			t.Fatal("OnMaintenance snapshot hook did not fire")
+		}
 		if !srv.IsTrustedPeer(freshP) {
-			ca1.Close()
-			ca2.Close()
-			cb1.Close()
-			cb2.Close()
-			t.Fatalf("round %d: concurrent OnMaintenance revoked trust of newly authenticated active relay peer", round)
+			t.Fatal("OnMaintenance reconciliation revoked dynamic trust for freshP authenticated after handler.mu snapshot")
 		}
 		h.OnPeerDisconnected(freshP)
-		ca1.Close()
-		ca2.Close()
-		cb1.Close()
-		cb2.Close()
 	}
 }

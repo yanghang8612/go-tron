@@ -3,6 +3,7 @@ package downloader
 import (
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"testing"
 
@@ -1181,10 +1182,25 @@ func TestNET21_NET24_IsCorruptStagedBlockRowErrorAndDrainRestoreFailure(t *testi
 	// to direct Get decode errors, while transient I/O errors and joined corrupt+I/O
 	// errors must NOT be classified as pure row corruption.
 	directDecodeErr := errors.New("block raw header: missing block_header")
+	directNumErr := errors.New("block raw number: bad varint")
 	wrappedViewDecodeErr := fmt.Errorf("rawdb: read sync staged block metadata 7: %w", directDecodeErr)
 	wrappedKeyMismatchErr := fmt.Errorf("rawdb: read sync staged block metadata 7: %w", errors.New("rawdb: sync staged block key 7 contains block 9"))
 	wrappedIOErr := fmt.Errorf("rawdb: read sync staged block metadata 7: %w", errors.New("pebble: disk I/O failure"))
 	joinedCorruptAndIO := errors.Join(directDecodeErr, errors.New("disk I/O failure"))
+	wrappedJoinedMixed := fmt.Errorf("%w", errors.Join(directDecodeErr, io.ErrUnexpectedEOF))
+	nestedMixed := fmt.Errorf("outer: %w", errors.Join(directDecodeErr, fmt.Errorf("inner: %w", errors.Join(directNumErr, io.ErrUnexpectedEOF))))
+	joinedBothCorrupt := errors.Join(directDecodeErr, directNumErr)
+
+	// >64 nested wrappers around a corrupt error must fail closed at budget 0.
+	deepErr := directDecodeErr
+	for range 70 {
+		deepErr = fmt.Errorf("layer: %w", deepErr)
+	}
+	// Cyclic single-cause error (including non-comparable slice-backed error type)
+	// must fail closed without panicking or looping forever.
+	cyclic := &cyclicTestErr{msg: "block raw header: cyclic"}
+	cyclic.next = cyclic
+	nonComp := nonComparableErrSlice{errors.New("block raw header: slice"), io.ErrUnexpectedEOF}
 
 	if !IsCorruptStagedBlockRowError(directDecodeErr) {
 		t.Fatal("direct decode error not classified as corrupt")
@@ -1195,11 +1211,29 @@ func TestNET21_NET24_IsCorruptStagedBlockRowErrorAndDrainRestoreFailure(t *testi
 	if !IsCorruptStagedBlockRowError(wrappedKeyMismatchErr) {
 		t.Fatal("wrapped View-backend key-mismatch error not classified as corrupt")
 	}
+	if !IsCorruptStagedBlockRowError(joinedBothCorrupt) {
+		t.Fatal("joined pure-corrupt errors not classified as corrupt")
+	}
 	if IsCorruptStagedBlockRowError(wrappedIOErr) {
 		t.Fatal("wrapped I/O error falsely classified as corrupt")
 	}
 	if IsCorruptStagedBlockRowError(joinedCorruptAndIO) {
 		t.Fatal("joined corrupt+I/O error falsely classified as pure corruption")
+	}
+	if IsCorruptStagedBlockRowError(wrappedJoinedMixed) {
+		t.Fatal("single-cause wrapper around mixed errors.Join(corrupt, io.ErrUnexpectedEOF) bypassed multi-cause check (R3-05)")
+	}
+	if IsCorruptStagedBlockRowError(nestedMixed) {
+		t.Fatal("nested wrapped mixed errors.Join falsely classified as pure corruption")
+	}
+	if IsCorruptStagedBlockRowError(deepErr) {
+		t.Fatal(">64-layer wrapped error did not fail closed at budget limit")
+	}
+	if IsCorruptStagedBlockRowError(cyclic) {
+		t.Fatal("cyclic error did not fail closed at budget limit")
+	}
+	if IsCorruptStagedBlockRowError(nonComp) {
+		t.Fatal("non-comparable mixed slice error falsely classified as pure corruption")
 	}
 
 	// R2-12: ApplyStagedBodyDrainPlan stops before PopBufferedBatch and marks
@@ -1250,3 +1284,16 @@ func (a testDrainPlanApplier) PopBufferedBatch(next uint64, limit int) BufferedB
 	}
 	return BufferedBatch{}
 }
+
+type cyclicTestErr struct {
+	msg  string
+	next error
+}
+
+func (e *cyclicTestErr) Error() string { return e.msg }
+func (e *cyclicTestErr) Unwrap() error { return e.next }
+
+type nonComparableErrSlice []error
+
+func (e nonComparableErrSlice) Error() string   { return "block raw header: slice" }
+func (e nonComparableErrSlice) Unwrap() []error { return e }

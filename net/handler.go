@@ -384,6 +384,7 @@ type TronHandler struct {
 	testBeforeInsertAdvBlock  func(hash tcommon.Hash)
 	testBeforeSendSyncAck     func()
 	testAfterPeriodicSnapshot func()
+	testPbftNow               func() time.Time
 	testDisableGenesisCache   bool
 
 	stallMu             sync.Mutex
@@ -2688,6 +2689,25 @@ func (h *TronHandler) hedgeLoop() {
 	}
 }
 
+func appendUniquePeer(peers []*p2p.Peer, peer *p2p.Peer) []*p2p.Peer {
+	if peer == nil {
+		return peers
+	}
+	for _, existing := range peers {
+		if existing == peer {
+			return peers
+		}
+	}
+	return append(peers, peer)
+}
+
+func (h *TronHandler) pbftNowTime() time.Time {
+	if h != nil && h.testPbftNow != nil {
+		return h.testPbftNow()
+	}
+	return time.Now()
+}
+
 func (h *TronHandler) checkHedgedBlockFetch(now time.Time) bool {
 	if h == nil {
 		return false
@@ -2785,7 +2805,6 @@ func (h *TronHandler) checkHedgedBlockFetch(now time.Time) bool {
 	keepWatching := false
 	var savedInFlight *inFlightNextBlock
 	var prevLastAttempt time.Time
-	var prevAttempts int
 	h.fetchBlockMu.Lock()
 	if h.inFlightBlock == nil || h.inFlightBlock.hash != hash || h.inFlightBlock.completed || h.inFlightBlock.exhausted {
 		h.fetchBlockMu.Unlock()
@@ -2802,13 +2821,13 @@ func (h *TronHandler) checkHedgedBlockFetch(now time.Time) bool {
 	}
 	savedInFlight = h.inFlightBlock
 	prevLastAttempt = savedInFlight.lastAttempt
-	prevAttempts = savedInFlight.attempts
 	addedOrigin := false
 	if savedInFlight.attempts == 1 && savedInFlight.peer != nil {
-		h.hedgedOriginPeers[hash] = append(h.hedgedOriginPeers[hash], savedInFlight.peer)
-		addedOrigin = true
+		before := len(h.hedgedOriginPeers[hash])
+		h.hedgedOriginPeers[hash] = appendUniquePeer(h.hedgedOriginPeers[hash], savedInFlight.peer)
+		addedOrigin = len(h.hedgedOriginPeers[hash]) > before
 	}
-	h.hedgedOriginPeers[hash] = append(h.hedgedOriginPeers[hash], bestPeer)
+	h.hedgedOriginPeers[hash] = appendUniquePeer(h.hedgedOriginPeers[hash], bestPeer)
 	savedInFlight.triedPeers[bestPeer.ID()] = struct{}{}
 	savedInFlight.attempts++
 	savedInFlight.lastAttempt = now
@@ -2830,6 +2849,7 @@ func (h *TronHandler) checkHedgedBlockFetch(now time.Time) bool {
 		h.fetchBlockMu.Lock()
 		_, inserting := h.insertingAdvBlocks[hash]
 		stillOwned := h.inFlightBlock == savedInFlight && !savedInFlight.completed && !inserting && !alreadyHave
+		keepAfterRollback := false
 		if peers := h.hedgedOriginPeers[hash]; len(peers) > 0 {
 			filtered := peers[:0]
 			for _, p := range peers {
@@ -2837,7 +2857,7 @@ func (h *TronHandler) checkHedgedBlockFetch(now time.Time) bool {
 					filtered = append(filtered, p)
 				}
 			}
-			if len(filtered) == 0 || (stillOwned && addedOrigin && len(filtered) == 1 && filtered[0] == savedInFlight.peer) {
+			if len(filtered) == 0 {
 				delete(h.hedgedOriginPeers, hash)
 			} else {
 				h.hedgedOriginPeers[hash] = filtered
@@ -2850,10 +2870,23 @@ func (h *TronHandler) checkHedgedBlockFetch(now time.Time) bool {
 			}
 		}
 		if stillOwned {
-			savedInFlight.attempts = prevAttempts
+			savedInFlight.attempts--
 			savedInFlight.lastAttempt = prevLastAttempt
 			savedInFlight.exhausted = false
 			delete(savedInFlight.triedPeers, bestPeer.ID())
+			if savedInFlight.attempts <= 0 || len(savedInFlight.triedPeers) == 0 {
+				// All attempts (including a concurrently failed primary) rolled back:
+				// clear the tracker so no phantom inFlightBlock remains installed.
+				h.inFlightBlock = nil
+				delete(h.hedgedOriginPeers, hash)
+			} else {
+				if addedOrigin && savedInFlight.attempts == 1 {
+					if peers := h.hedgedOriginPeers[hash]; len(peers) == 1 && peers[0] == savedInFlight.peer {
+						delete(h.hedgedOriginPeers, hash)
+					}
+				}
+				keepAfterRollback = true
+			}
 		} else if h.inFlightBlock == savedInFlight && (savedInFlight.completed || inserting || alreadyHave) {
 			savedInFlight.completed = true
 			h.inFlightBlock = nil
@@ -2862,7 +2895,7 @@ func (h *TronHandler) checkHedgedBlockFetch(now time.Time) bool {
 		if stillOwned {
 			bestPS.restoreAdvBlockOffer(hash, offeredAt, time.Now())
 		}
-		return stillOwned
+		return keepAfterRollback
 	}
 	if exhaustedOnSend {
 		h.fetchBlockMu.Lock()
@@ -3663,15 +3696,17 @@ func (h *TronHandler) handleProtocolMessage(peer *p2p.Peer, code byte, payload [
 	case p2p.MsgInventory:
 		return h.handleInventory(peer, ps, payload)
 	case p2p.MsgPbftMsg:
-		if ps != nil && !ps.allowPbftMessage(code, time.Now()) {
-			h.reportPeerRateLimited(ps, code, time.Now())
+		now := h.pbftNowTime()
+		if ps != nil && !ps.allowPbftMessage(code, now) {
+			h.reportPeerRateLimited(ps, code, now)
 			return true
 		}
 		h.pbftHandler.HandlePbftMsg(peer, payload)
 		return true
 	case p2p.MsgPbftCommitMsg:
-		if ps != nil && !ps.allowPbftMessage(code, time.Now()) {
-			h.reportPeerRateLimited(ps, code, time.Now())
+		now := h.pbftNowTime()
+		if ps != nil && !ps.allowPbftMessage(code, now) {
+			h.reportPeerRateLimited(ps, code, now)
 			return true
 		}
 		h.pbftDataSync.HandleCommitMsg(peer, payload)
@@ -4619,26 +4654,27 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 			if trackedInFlight != nil {
 				h.fetchBlockMu.Lock()
 				if h.inFlightBlock == trackedInFlight && !trackedInFlight.completed {
-					if trackedInFlight.attempts <= 1 {
+					trackedInFlight.attempts--
+					delete(trackedInFlight.triedPeers, peer.ID())
+					if trackedInFlight.peer == peer {
+						trackedInFlight.peer = nil
+					}
+					if peers := h.hedgedOriginPeers[trackedInFlight.hash]; len(peers) > 0 {
+						filtered := peers[:0]
+						for _, p := range peers {
+							if p != peer {
+								filtered = append(filtered, p)
+							}
+						}
+						if len(filtered) == 0 {
+							delete(h.hedgedOriginPeers, trackedInFlight.hash)
+						} else {
+							h.hedgedOriginPeers[trackedInFlight.hash] = filtered
+						}
+					}
+					if trackedInFlight.attempts <= 0 || len(trackedInFlight.triedPeers) == 0 {
 						h.inFlightBlock = nil
-					} else {
-						delete(trackedInFlight.triedPeers, peer.ID())
-						if trackedInFlight.peer == peer {
-							trackedInFlight.peer = nil
-						}
-						if peers := h.hedgedOriginPeers[trackedInFlight.hash]; len(peers) > 0 {
-							filtered := peers[:0]
-							for _, p := range peers {
-								if p != peer {
-									filtered = append(filtered, p)
-								}
-							}
-							if len(filtered) == 0 {
-								delete(h.hedgedOriginPeers, trackedInFlight.hash)
-							} else {
-								h.hedgedOriginPeers[trackedInFlight.hash] = filtered
-							}
-						}
+						delete(h.hedgedOriginPeers, trackedInFlight.hash)
 					}
 				}
 				h.fetchBlockMu.Unlock()

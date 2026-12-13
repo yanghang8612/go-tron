@@ -814,13 +814,16 @@ func TestUnresponsiveSyncPeerDisconnectQuarantinesAndRateLimits(t *testing.T) {
 	defer e2.Close()
 	peer3 := p2p.NewPeer(e1, "198.51.100.33:18888", false, nil)
 	peer3.RecordDisconnectCause("local shutdown: PEER_QUITING")
-	ss.stopping.Store(true)
 	ss.lastPeerDisconnectSummary.Store(0)
 	ss.mu.Lock()
-	ss.initSessionLocked(time.Now())
+	if !ss.initSessionLocked(time.Now()) {
+		ss.mu.Unlock()
+		t.Fatal("initSessionLocked failed before teardown test")
+	}
 	ps3, _ := ss.addPeerStateLocked(peer3)
 	ps3.initialSyncRequested = true
 	ss.mu.Unlock()
+	ss.stopping.Store(true)
 	ss.peerDisconnectedWithEndpoint(peer3, nil)
 	if !strings.Contains(buf.String(), "quarantined=false") {
 		t.Fatalf("expected quarantined=false while stopping:\n%s", buf.String())

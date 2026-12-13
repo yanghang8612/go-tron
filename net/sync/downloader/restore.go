@@ -207,44 +207,46 @@ func RestoreStagedBodies(start uint64, limit int, targetHead uint64, buffer map[
 // backend) from transient storage/iterator I/O errors so only corrupt persisted
 // rows are pruned while transient I/O errors preserve valid staged rows.
 func IsCorruptStagedBlockRowError(err error) bool {
-	return isCorruptStagedBlockRowErrorDepth(err, 0)
+	budget := 64
+	return isCorruptStagedBlockRowErrorBudget(err, &budget)
 }
 
-func isCorruptStagedBlockRowErrorDepth(err error, depth int) bool {
-	const maxUnwrapDepth = 64
-	if err == nil || depth >= maxUnwrapDepth {
+func isCorruptStagedBlockRowErrorBudget(err error, budget *int) bool {
+	if err == nil || *budget <= 0 {
 		return false
 	}
-	if multi, ok := err.(interface{ Unwrap() []error }); ok {
-		errs := multi.Unwrap()
-		hasNonNil := false
-		for _, sub := range errs {
-			if sub == nil {
-				continue
-			}
-			hasNonNil = true
-			if !isCorruptStagedBlockRowErrorDepth(sub, depth+1) {
-				return false
-			}
-		}
-		return hasNonNil
-	}
+	matchedPrefix := false
 	cur := err
-	for steps := 0; cur != nil && depth+steps < maxUnwrapDepth; steps++ {
-		if steps > 0 {
-			if _, isMulti := cur.(interface{ Unwrap() []error }); isMulti {
-				return isCorruptStagedBlockRowErrorDepth(cur, depth+steps)
-			}
+	for cur != nil {
+		if *budget <= 0 {
+			return false
 		}
-		msg := cur.Error()
-		if strings.HasPrefix(msg, "rawdb: sync staged block key ") ||
-			strings.HasPrefix(msg, "block raw header") ||
-			strings.HasPrefix(msg, "block raw number") {
-			return true
+		*budget--
+		if multi, ok := cur.(interface{ Unwrap() []error }); ok {
+			errs := multi.Unwrap()
+			hasNonNil := false
+			for _, sub := range errs {
+				if sub == nil {
+					continue
+				}
+				hasNonNil = true
+				if !isCorruptStagedBlockRowErrorBudget(sub, budget) {
+					return false
+				}
+			}
+			return hasNonNil
+		}
+		if !matchedPrefix {
+			msg := cur.Error()
+			if strings.HasPrefix(msg, "rawdb: sync staged block key ") ||
+				strings.HasPrefix(msg, "block raw header") ||
+				strings.HasPrefix(msg, "block raw number") {
+				matchedPrefix = true
+			}
 		}
 		cur = errors.Unwrap(cur)
 	}
-	return false
+	return matchedPrefix
 }
 
 // PlanStagedBodyRestoreSettlement returns the restore-settlement side effects

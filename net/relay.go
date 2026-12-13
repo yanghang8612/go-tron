@@ -74,6 +74,10 @@ type RelayService struct {
 	nextAuthSeq         uint64
 	trustedByHost       map[string]map[*p2p.Peer]trustedRelayEntry
 	dynamicTrustedHosts map[string]struct{}
+
+	// Optional test hook fired between OnMaintenance's handler.mu snapshot and
+	// r.mu reconciliation for deterministic concurrency verification.
+	testAfterMaintenanceSnapshot atomic.Pointer[func()]
 }
 
 type trustedRelayEntry struct {
@@ -746,6 +750,10 @@ func (r *RelayService) OnMaintenance(_ *types.Block, activeWitnesses []tcommon.A
 			}
 		}
 		r.handler.mu.RUnlock()
+
+		if hook := r.testAfterMaintenanceSnapshot.Load(); hook != nil && *hook != nil {
+			(*hook)()
+		}
 
 		// Reconcile tracked dynamic trusted hosts against both active witnesses
 		// and currently connected relay peers so offline/rotated witnesses cannot
