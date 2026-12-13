@@ -372,26 +372,196 @@ func (f *Freezer) hasPendingManifestRewriteConflict() (bool, error) {
 	return false, nil
 }
 
-var v2ReclaimVerifyManifestCount atomic.Uint64
+var (
+	openWritableFreezersMu sync.RWMutex
+	openWritableFreezers   = make(map[string]*Freezer)
+)
+
+func canonicalFreezerDirKey(dir string) string {
+	clean := filepath.Clean(dir)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	return clean
+}
+
+func registerOpenWritableFreezer(f *Freezer) {
+	if f == nil || f.readonly {
+		return
+	}
+	key := canonicalFreezerDirKey(f.datadir)
+	openWritableFreezersMu.Lock()
+	openWritableFreezers[key] = f
+	openWritableFreezersMu.Unlock()
+}
+
+func unregisterOpenWritableFreezer(f *Freezer) {
+	if f == nil || f.readonly {
+		return
+	}
+	key := canonicalFreezerDirKey(f.datadir)
+	openWritableFreezersMu.Lock()
+	if openWritableFreezers[key] == f {
+		delete(openWritableFreezers, key)
+	}
+	openWritableFreezersMu.Unlock()
+}
+
+func lookupOpenWritableFreezer(dir string) *Freezer {
+	key := canonicalFreezerDirKey(dir)
+	openWritableFreezersMu.RLock()
+	f := openWritableFreezers[key]
+	openWritableFreezersMu.RUnlock()
+	if f != nil {
+		return f
+	}
+	clean := filepath.Clean(dir)
+	if clean != key {
+		openWritableFreezersMu.RLock()
+		f = openWritableFreezers[clean]
+		openWritableFreezersMu.RUnlock()
+	}
+	return f
+}
+
+// verifyLiveManifestStateAgainstDisk compares already-decoded on-disk active
+// manifests against this live freezer's installed V2 segments under leaf
+// v2Mu.RLock (zero extra filesystem scans), establishing authoritative
+// publication identity without relying on legacy-filename heuristics.
+func (f *Freezer) verifyLiveManifestStateAgainstDisk(activeManifests []v2Manifest, installedTail, installedCov uint64) error {
+	f.v2Mu.RLock()
+	defer f.v2Mu.RUnlock()
+	if f.closed.Load() || f.v2 == nil {
+		return errClosed
+	}
+	if f.v2.tail != installedTail || f.v2.coverage != installedCov {
+		return fmt.Errorf("ancient V2: live bounds [%d,%d) differ from adapter bounds [%d,%d): %w",
+			f.v2.tail, f.v2.coverage, installedTail, installedCov, ErrUnresolvedV2Publication)
+	}
+	if durableCov := f.v2DurableCoverage.Load(); durableCov > installedCov {
+		return fmt.Errorf("ancient V2: %w exists through %d (installed %d)", ErrUnresolvedV2Publication, durableCov, installedCov)
+	}
+	byStart := make(map[uint64]v2Manifest, len(activeManifests))
+	for _, m := range activeManifests {
+		if _, dup := byStart[m.Start]; dup {
+			return fmt.Errorf("ancient V2: duplicate active manifest at %d: %w", m.Start, ErrUnresolvedV2Publication)
+		}
+		byStart[m.Start] = m
+	}
+	expectedStarts := make(map[uint64]struct{}, len(activeManifests))
+	for kind, segs := range f.v2.segments {
+		for _, seg := range segs {
+			if seg.count > math.MaxUint64-seg.start {
+				return fmt.Errorf("ancient V2: live segment range overflow at %d", seg.start)
+			}
+			if seg.start+seg.count <= installedTail {
+				continue
+			}
+			m, ok := byStart[seg.start]
+			if !ok || m.Count != seg.count || m.FrameBlocks != seg.frameBlocks {
+				return fmt.Errorf("ancient V2: %w manifest at %d conflicts with live store", ErrUnresolvedV2Publication, seg.start)
+			}
+			if fileName, ok := m.Tables[kind]; !ok || fileName != filepath.Base(seg.path) {
+				return fmt.Errorf("ancient V2: %w manifest [%d,%d) table %s file %q conflicts with live %q",
+					ErrUnresolvedV2Publication, m.Start, m.Start+m.Count, kind, fileName, filepath.Base(seg.path))
+			}
+			expectedStarts[seg.start] = struct{}{}
+		}
+	}
+	if len(expectedStarts) != len(byStart) {
+		return fmt.Errorf("ancient V2: %w persisted active manifest count %d != installed %d",
+			ErrUnresolvedV2Publication, len(byStart), len(expectedStarts))
+	}
+	for _, m := range activeManifests {
+		if len(m.Tables) != len(f.tables) {
+			return fmt.Errorf("ancient V2: %w manifest [%d,%d) table count %d != configured %d",
+				ErrUnresolvedV2Publication, m.Start, m.Start+m.Count, len(m.Tables), len(f.tables))
+		}
+	}
+	if installedCov > installedTail {
+		sorted := append([]v2Manifest(nil), activeManifests...)
+		sort.Slice(sorted, func(i, j int) bool { return sorted[i].Start < sorted[j].Start })
+		expected := installedTail
+		for _, m := range sorted {
+			if m.Start != expected {
+				return fmt.Errorf("ancient V2: persisted V2 manifests have gap at %d (want %d): %w", m.Start, expected, ErrUnresolvedV2Publication)
+			}
+			expected = m.Start + m.Count
+		}
+		if expected != installedCov {
+			return fmt.Errorf("ancient V2: persisted V2 manifests cover %d (want installed %d): %w", expected, installedCov, ErrUnresolvedV2Publication)
+		}
+	}
+	return nil
+}
+
+var (
+	v2ReclaimVerifyManifestCount     atomic.Uint64
+	v2ReclaimVerifySegmentVisitCount atomic.Uint64
+)
 
 type v2ReclaimRange struct {
 	from uint64
 	to   uint64
 }
 
+func mergeReclaimRanges(ranges []v2ReclaimRange, minFrom uint64) []v2ReclaimRange {
+	eff := make([]v2ReclaimRange, 0, len(ranges))
+	for _, r := range ranges {
+		from := r.from
+		if from < minFrom {
+			from = minFrom
+		}
+		if r.to <= from {
+			continue
+		}
+		eff = append(eff, v2ReclaimRange{from: from, to: r.to})
+	}
+	if len(eff) <= 1 {
+		return eff
+	}
+	sort.Slice(eff, func(i, j int) bool {
+		if eff[i].from != eff[j].from {
+			return eff[i].from < eff[j].from
+		}
+		return eff[i].to < eff[j].to
+	})
+	merged := eff[:1]
+	for _, r := range eff[1:] {
+		last := &merged[len(merged)-1]
+		if r.from <= last.to {
+			if r.to > last.to {
+				last.to = r.to
+			}
+			continue
+		}
+		merged = append(merged, r)
+	}
+	return merged
+}
+
 // verifyPersistedV2RangeReclaimable confirms that the persisted on-disk V2
 // manifests and segment files covering [max(reclaimFrom, installedTail), reclaimTo)
 // match live geometry (start, count, frameBlocks, table filenames, regular
-// file sizes/identities) and pass full header/table/dictionary/frame CRC32C
-// integrity verification BEFORE reclaiming retained V1 history.
-// Reads only deterministic manifests overlapping the reclaimed range (O(1) per
-// newly reclaimed segment; zero full manifest directory scans).
-// Acquires only leaf v2Mu.RLock.
+// file sizes/identities) and pass full structural + frame-decode integrity
+// verification BEFORE reclaiming retained V1 history.
+// Seeks directly into sorted live segments via binary search (O(log N + K)
+// under leaf v2Mu.RLock; zero full manifest directory scans).
 func (f *Freezer) verifyPersistedV2RangeReclaimable(reclaimFrom, reclaimTo uint64) error {
 	return f.verifyPersistedV2RangesReclaimable([]v2ReclaimRange{{from: reclaimFrom, to: reclaimTo}})
 }
 
 func (f *Freezer) verifyPersistedV2RangesReclaimable(ranges []v2ReclaimRange) error {
+	return verifyV2StoreRangesReclaimable(f.datadir, f.configuredTableSet(), func() *v2Store { return f.v2 }, &f.v2Mu, ranges)
+}
+
+func verifyV2StoreRangesReclaimable(
+	ancientDir string,
+	expectedTables map[string]struct{},
+	getStore func() *v2Store,
+	v2Mu *sync.RWMutex,
+	ranges []v2ReclaimRange,
+) error {
 	type liveSegTableExpectation struct {
 		fileName string
 		size     uint64
@@ -403,73 +573,81 @@ func (f *Freezer) verifyPersistedV2RangesReclaimable(ranges []v2ReclaimRange) er
 		frameBlocks uint32
 		tables      map[string]liveSegTableExpectation
 	}
-	expectedTables := f.configuredTableSet()
 
-	f.v2Mu.RLock()
 	var (
 		installedTail uint64
 		installedCov  uint64
+		effRanges     []v2ReclaimRange
 		segMap        = make(map[uint64]*liveSegSnapshot)
 	)
-	if f.v2 != nil {
-		installedTail = f.v2.tail
-		installedCov = f.v2.coverage
-		overlapsAny := func(segStart, segEnd uint64) bool {
-			if segEnd <= installedTail {
-				return false
-			}
-			for _, r := range ranges {
-				effFrom := r.from
-				if effFrom < installedTail {
-					effFrom = installedTail
-				}
-				if r.to <= effFrom {
-					continue
-				}
-				if segEnd > effFrom && segStart < r.to {
-					return true
-				}
-			}
-			return false
-		}
-		for kind, segs := range f.v2.segments {
-			for _, seg := range segs {
-				if seg.count > math.MaxUint64-seg.start {
-					f.v2Mu.RUnlock()
-					return fmt.Errorf("verify persisted ancient V2 before V1 reclamation: live segment overflow start=%d count=%d", seg.start, seg.count)
-				}
-				segEnd := seg.start + seg.count
-				if !overlapsAny(seg.start, segEnd) {
-					continue
-				}
-				snap := segMap[seg.start]
-				if snap == nil {
-					snap = &liveSegSnapshot{
-						start:       seg.start,
-						count:       seg.count,
-						frameBlocks: seg.frameBlocks,
-						tables:      make(map[string]liveSegTableExpectation, len(expectedTables)),
+	if v2Mu != nil {
+		v2Mu.RLock()
+	}
+	store := getStore()
+	if store != nil {
+		installedTail = store.tail
+		installedCov = store.coverage
+		effRanges = mergeReclaimRanges(ranges, installedTail)
+		for kind, segs := range store.segments {
+			for _, r := range effRanges {
+				// Binary-search the first segment whose exclusive end exceeds r.from
+				// so sequential online reclamation visits only overlapping segments
+				// (O(log N + K)) instead of scanning all historical segments.
+				idx := sort.Search(len(segs), func(i int) bool {
+					s := segs[i]
+					if s.count > math.MaxUint64-s.start {
+						return true
 					}
-					segMap[seg.start] = snap
-				} else if snap.count != seg.count || snap.frameBlocks != seg.frameBlocks {
-					f.v2Mu.RUnlock()
-					return fmt.Errorf("verify persisted ancient V2 before V1 reclamation: live segment geometry mismatch at %d", seg.start)
-				}
-				var openInfo os.FileInfo
-				if seg.file != nil {
-					if st, err := seg.file.Stat(); err == nil {
-						openInfo = st
+					return s.start+s.count > r.from
+				})
+				for i := idx; i < len(segs); i++ {
+					seg := segs[i]
+					if seg.start >= r.to {
+						break
 					}
-				}
-				snap.tables[kind] = liveSegTableExpectation{
-					fileName: filepath.Base(seg.path),
-					size:     seg.size,
-					fileInfo: openInfo,
+					v2ReclaimVerifySegmentVisitCount.Add(1)
+					if seg.count > math.MaxUint64-seg.start {
+						if v2Mu != nil {
+							v2Mu.RUnlock()
+						}
+						return fmt.Errorf("verify persisted ancient V2 before V1 reclamation: live segment overflow start=%d count=%d", seg.start, seg.count)
+					}
+					snap := segMap[seg.start]
+					if snap == nil {
+						snap = &liveSegSnapshot{
+							start:       seg.start,
+							count:       seg.count,
+							frameBlocks: seg.frameBlocks,
+							tables:      make(map[string]liveSegTableExpectation, len(expectedTables)),
+						}
+						segMap[seg.start] = snap
+					} else if snap.count != seg.count || snap.frameBlocks != seg.frameBlocks {
+						if v2Mu != nil {
+							v2Mu.RUnlock()
+						}
+						return fmt.Errorf("verify persisted ancient V2 before V1 reclamation: live segment geometry mismatch at %d", seg.start)
+					}
+					if _, exists := snap.tables[kind]; exists {
+						continue
+					}
+					var openInfo os.FileInfo
+					if seg.file != nil {
+						if st, err := seg.file.Stat(); err == nil {
+							openInfo = st
+						}
+					}
+					snap.tables[kind] = liveSegTableExpectation{
+						fileName: filepath.Base(seg.path),
+						size:     seg.size,
+						fileInfo: openInfo,
+					}
 				}
 			}
 		}
 	}
-	f.v2Mu.RUnlock()
+	if v2Mu != nil {
+		v2Mu.RUnlock()
+	}
 
 	var maxTarget uint64
 	for _, r := range ranges {
@@ -483,7 +661,7 @@ func (f *Freezer) verifyPersistedV2RangesReclaimable(ranges []v2ReclaimRange) er
 	if installedCov == 0 {
 		return nil
 	}
-	base := filepath.Join(f.datadir, "v2")
+	base := filepath.Join(ancientDir, "v2")
 	tailState, hasTail, err := readV2TailState(base)
 	if err != nil {
 		return fmt.Errorf("verify persisted ancient V2 tail before V1 reclamation: %w", err)
@@ -501,15 +679,8 @@ func (f *Freezer) verifyPersistedV2RangesReclaimable(ranges []v2ReclaimRange) er
 	}
 	sort.Slice(snaps, func(i, j int) bool { return snaps[i].start < snaps[j].start })
 
-	for _, r := range ranges {
-		effFrom := r.from
-		if effFrom < installedTail {
-			effFrom = installedTail
-		}
-		if r.to <= effFrom {
-			continue
-		}
-		covered := effFrom
+	for _, r := range effRanges {
+		covered := r.from
 		for _, snap := range snaps {
 			segEnd := snap.start + snap.count
 			if segEnd <= covered {
@@ -529,7 +700,8 @@ func (f *Freezer) verifyPersistedV2RangesReclaimable(ranges []v2ReclaimRange) er
 	}
 
 	for _, snap := range snaps {
-		manifestPath := filepath.Join(base, "manifests", v2ManifestName(snap.start, snap.count))
+		manifestName := v2ManifestName(snap.start, snap.count)
+		manifestPath := filepath.Join(base, "manifests", manifestName)
 		v2ReclaimVerifyManifestCount.Add(1)
 		if err := rejectNonRegularPath(manifestPath); err != nil {
 			return fmt.Errorf("verify persisted ancient V2 manifest %s before V1 reclamation: %w", manifestPath, err)
@@ -542,7 +714,7 @@ func (f *Freezer) verifyPersistedV2RangesReclaimable(ranges []v2ReclaimRange) er
 		if err := json.Unmarshal(data, &m); err != nil {
 			return fmt.Errorf("verify persisted ancient V2 manifest %s before V1 reclamation: %w", manifestPath, err)
 		}
-		end, err := v2ManifestEnd(m)
+		end, err := validateV2ManifestIdentity(manifestName, m)
 		if err != nil {
 			return fmt.Errorf("verify persisted ancient V2 manifest %s before V1 reclamation: %w", manifestPath, err)
 		}
@@ -1125,7 +1297,7 @@ func parseV1TableShardName(fileName string) (tableName string, compressed bool, 
 // files, every referenced data shard, pending batch rollback markers, cross-
 // table head/tail bounds, pruning compatibility, and V2 coverage boundaries
 // under FLOCK BEFORE newTable() creates any files or repair() mutates any table.
-func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig, readonly bool, v2Store *v2Store) (hasFamilyMarker bool, err error) {
+func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig, readonly bool, persistedV2 *v2Store) (hasFamilyMarker bool, err error) {
 	fam, hasFam, err := readV1TableFamily(cleanDir)
 	if err != nil {
 		return false, err
@@ -1170,6 +1342,7 @@ func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig, r
 		simItems           uint64
 		simHidden          uint64
 		durableItems       uint64
+		restartPruneTo     uint64
 		live               bool // Any physical history evidence (used to reject unconfigured tables)
 		recoverable        bool // Positive recoverable logical head or tail (used for markerless family check)
 	}
@@ -1374,6 +1547,22 @@ func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig, r
 		rawItems := plan.itemOffset + uint64(alignedIdxSize/indexEntrySize) - 1
 		durableItems := plan.itemOffset + uint64(plan.effectiveSize/indexEntrySize) - 1
 		info.durableItems = durableItems
+		if !readonly && isConfigured && plan.itemOffset > 0 {
+			// Detect whether writable freezerTable.repair() will physically
+			// unlink superseded shards (< tailId) or truncate a surviving
+			// pre-prune head shard for an empty sentinel index (R22-P1-2).
+			hasSupersededShard := false
+			for fnum := range shards {
+				if fnum < plan.tailId {
+					hasSupersededShard = true
+					break
+				}
+			}
+			hasPrePruneHead := plan.simOffsetsSize == indexEntrySize && shards[plan.simLastIndex.filenum] > 0
+			if hasSupersededShard || hasPrePruneHead {
+				info.restartPruneTo = plan.itemOffset
+			}
+		}
 		if plan.simItems > 0 || plan.simHidden > 0 {
 			info.recoverable = true
 			anyRecoverable = true
@@ -1449,7 +1638,7 @@ func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig, r
 	if readonly {
 		if len(names) == 0 {
 			if hasPendingBatch {
-				if err := validatePendingBatchMarkerAgainstConfig(pendingBatch, tables, v2Store, 0); err != nil {
+				if err := validatePendingBatchMarkerAgainstConfig(pendingBatch, tables, persistedV2, 0); err != nil {
 					return false, err
 				}
 			}
@@ -1482,7 +1671,7 @@ func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig, r
 				prunedTail = &tmp
 			}
 			if hasPendingBatch {
-				if err := validatePendingBatchMarkerAgainstConfig(pendingBatch, tables, v2Store, *prunedTail); err != nil {
+				if err := validatePendingBatchMarkerAgainstConfig(pendingBatch, tables, persistedV2, *prunedTail); err != nil {
 					return false, err
 				}
 				if head > *pendingBatch.PrevItem {
@@ -1507,7 +1696,7 @@ func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig, r
 			head = 0
 		}
 		if hasPendingBatch {
-			if err := validatePendingBatchMarkerAgainstConfig(pendingBatch, tables, v2Store, prunedTail); err != nil {
+			if err := validatePendingBatchMarkerAgainstConfig(pendingBatch, tables, persistedV2, prunedTail); err != nil {
 				return false, err
 			}
 			if *pendingBatch.PrevItem < head {
@@ -1542,8 +1731,8 @@ func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig, r
 		finalTail = prunedTail
 	}
 
-	if v2Store != nil {
-		if coverage := v2Store.coverage; coverage > finalHead {
+	if persistedV2 != nil {
+		if coverage := persistedV2.coverage; coverage > finalHead {
 			// Direct-V2 eligibility requires EVERY original V1 table to have
 			// already been empty or fully reclaimed (tableHidden == tableItems)
 			// BEFORE any projected common-head truncation, as well as after
@@ -1560,6 +1749,27 @@ func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig, r
 			}
 		} else if coverage > 0 && finalTail > coverage {
 			return false, fmt.Errorf("ancient V2 coverage %d leaves a gap before V1 tail %d", coverage, finalTail)
+		}
+		// If writable startup repair() will unlink superseded V1 shards or
+		// truncate a surviving pre-prune head shard covering [0, itemOffset),
+		// verify full replacement V2 integrity BEFORE any table is opened or
+		// mutated (R22-P1-2).
+		if !readonly && persistedV2.coverage > 0 {
+			var restartPruneRanges []v2ReclaimRange
+			for _, kind := range names {
+				if info := persisted[kind]; info != nil && info.restartPruneTo > 0 {
+					restartPruneRanges = append(restartPruneRanges, v2ReclaimRange{from: 0, to: info.restartPruneTo})
+				}
+			}
+			if len(restartPruneRanges) > 0 {
+				expectedTables := make(map[string]struct{}, len(tables))
+				for name := range tables {
+					expectedTables[name] = struct{}{}
+				}
+				if err := verifyV2StoreRangesReclaimable(cleanDir, expectedTables, func() *v2Store { return persistedV2 }, nil, restartPruneRanges); err != nil {
+					return false, fmt.Errorf("verify persisted ancient V2 before restart V1 cleanup: %w", err)
+				}
+			}
 		}
 	}
 	return hasFam, nil
@@ -2092,6 +2302,15 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 				closeOnErr()
 				return nil, err
 			}
+			// Reconcile any unreferenced legacy tx_infos segment files left on
+			// disk by a crash between manifest replacement and legacy unlink
+			// (R22-P1-4).
+			if removed, cleanupErr := cleanupSupersededTxInfoFiles(freezer.v2.base, freezer.v2); cleanupErr != nil {
+				freezer.v2RewriteTxInfoSyncPending = true
+				freezerLog.Warn("Superseded ancient V2 tx_infos cleanup failed", "db", cleanDir, "err", cleanupErr)
+			} else if removed > 0 {
+				freezerLog.Info("Cleaned superseded ancient V2 tx_infos segments", "db", cleanDir, "segments", removed)
+			}
 		}
 		if freezer.txIndex != nil && (freezer.txIndex.Coverage() > 0 || freezer.txIndex.Tail() > 0) {
 			if err := syncPublishedTransactionIndexDirs(cleanDir, freezer.txIndex); err != nil {
@@ -2100,7 +2319,7 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 			}
 		}
 		if freezer.v2 != nil && freezer.v2.tail > 0 {
-			if removed, cleanupErr := cleanupExpiredV2FilesWithPending(freezer.v2.base, freezer.v2.tail, freezer.v2ExpiredSyncDirs); cleanupErr != nil {
+			if removed, cleanupErr := cleanupExpiredV2FilesWithPendingForTables(freezer.v2.base, freezer.v2.tail, freezer.v2ExpiredSyncDirs, configuredTables); cleanupErr != nil {
 				// Record pending retry even when cleanup fails before the first
 				// directory is touched (e.g. v2 base sync or first unlink error).
 				freezer.v2ExpiredSyncPending.Store(true)
@@ -2141,6 +2360,7 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 
 	// Create the write batch.
 	freezer.writeBatch = newFreezerBatch(freezer)
+	registerOpenWritableFreezer(freezer)
 
 	freezerLog.Info("Ancient database opened", "db", datadir, "readonly", readonly)
 	return freezer, nil
@@ -2169,6 +2389,7 @@ func (f *Freezer) Close() error {
 		}
 		f.v2Mu.Lock()
 		f.closed.Store(true)
+		unregisterOpenWritableFreezer(f)
 		oldV2 := f.v2
 		f.v2 = nil
 		oldTxIndex := f.txIndex
@@ -3529,22 +3750,21 @@ func (f *Freezer) TruncateHead(items uint64) (uint64, error) {
 	if oitems <= items {
 		return oitems, nil
 	}
-	for _, table := range f.tables {
-		if items < table.itemHidden.Load() {
-			return 0, errors.New("truncation below tail")
-		}
-		table.lock.Lock()
-		syncErr := table.ensureTailDirSynced()
-		table.lock.Unlock()
-		if syncErr != nil {
-			return 0, syncErr
+	// Pre-validate every table's hidden tail, pending tail dir sync, and target
+	// data shard BEFORE mutating any table so a damaged sibling can never leave
+	// healthy tables partially truncated depending on Go map iteration order
+	// (R22-P2-4).
+	tableNames := f.sortedTableNames()
+	for _, kind := range tableNames {
+		if err := f.tables[kind].prepareTruncateHead(items); err != nil {
+			return 0, err
 		}
 	}
 	f.mutationGeneration.Add(1)
 	f.v1TruncateGen.Add(1)
 	defer f.v1TruncateGen.Add(1)
-	for _, table := range f.tables {
-		if err := table.truncateHead(items); err != nil {
+	for _, kind := range tableNames {
+		if err := f.tables[kind].truncateHead(items); err != nil {
 			f.recordRecoveryErr(err)
 			return 0, err
 		}
@@ -3805,7 +4025,7 @@ func (f *Freezer) expireV2TailLocked(targetTail uint64) (uint64, uint64, int, er
 	}
 	if count == 0 || candidateTail <= oldTail {
 		if oldTail > 0 || len(f.v2ExpiredSyncDirs) > 0 || f.v2ExpiredSyncPending.Load() {
-			if _, err := cleanupExpiredV2FilesWithPending(store.base, oldTail, f.v2ExpiredSyncDirs); err != nil {
+			if _, err := cleanupExpiredV2FilesWithPendingForTables(store.base, oldTail, f.v2ExpiredSyncDirs, f.configuredTableSet()); err != nil {
 				f.v2ExpiredSyncPending.Store(true)
 				return oldTail, oldTail, 0, err
 			}
@@ -3850,7 +4070,7 @@ func (f *Freezer) expireV2TailLocked(targetTail uint64) (uint64, uint64, int, er
 	for _, reader := range removedReaders {
 		_ = reader.Close()
 	}
-	if _, err := cleanupExpiredV2FilesWithPending(store.base, candidateTail, f.v2ExpiredSyncDirs); err != nil {
+	if _, err := cleanupExpiredV2FilesWithPendingForTables(store.base, candidateTail, f.v2ExpiredSyncDirs, f.configuredTableSet()); err != nil {
 		f.v2ExpiredSyncPending.Store(true)
 		return oldTail, candidateTail, count, err
 	}

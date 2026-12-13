@@ -2,6 +2,7 @@ package freezer
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -4098,8 +4099,8 @@ func TestRound21_OpaqueAdapterV1NonPrunableFailClosedAndV2CoverageOnlyRouting(t 
 			Interval:          time.Hour,
 			SyncActive:        func() bool { return false },
 		})
-		if _, err := r.OnePass(); err == nil {
-			t.Fatal("opaqueAdapter non-prunable V1 OnePass unexpectedly succeeded")
+		if _, err := r.OnePass(); err == nil || !strings.Contains(err.Error(), "lacks V1 tail truncation eligibility inspection capability") {
+			t.Fatalf("opaqueAdapter non-prunable V1 OnePass err=%v, want lacks V1 tail truncation eligibility inspection capability", err)
 		}
 		if tail, hasStage, err := rawdb.ReadChainBlockExpiryTail(fc.db); err != nil || hasStage || tail != 0 {
 			t.Fatalf("opaqueAdapter non-prunable V1 mutated StageChainBlockExpiry: tail=%d has=%v err=%v", tail, hasStage, err)
@@ -4732,8 +4733,8 @@ func TestRound22_MandatoryInterfaceOnlyAdapterPreservesGenesisAfterExpiry(t *tes
 			})
 			_, err := r.OnePass()
 			if tc.expectErr {
-				if err == nil {
-					t.Fatalf("expected direct-V2 V1-append error after sweep")
+				if err == nil || !strings.Contains(err.Error(), "direct V2 mode") {
+					t.Fatalf("expected direct-V2 V1-append error after sweep, got: %v", err)
 				}
 			} else if err != nil {
 				t.Fatalf("OnePass on mandatory-only adapter: %v", err)
@@ -4754,6 +4755,85 @@ func TestRound22_MandatoryInterfaceOnlyAdapterPreservesGenesisAfterExpiry(t *tes
 			}
 		})
 	}
+
+	// §5.3 tightening: partial retained tail ([0,8) expired, [8,16) retained) behind
+	// mandatory-only adapter MUST find exact floor 8, sweep hot leftovers [1,15],
+	// preserve hot genesis #0, and keep retained V2 [8,15] readable!
+	t.Run("partialRetainedTailPreservesGenesisAndSweepsToFloor", func(t *testing.T) {
+		fz := newFreezer(t)
+		fc := newFakeChain()
+		t.Cleanup(func() { _ = fc.db.Close() })
+		hashes := make(map[uint64]common.Hash)
+		for n := uint64(0); n <= 24; n++ {
+			h, _ := plantMultiTxBlock(t, fc, n, 1)
+			hashes[n] = h
+		}
+		fc.setSolidified(24)
+		for _, stage := range []rawdb.StageID{rawdb.StageFinish, rawdb.StageTxLookup, rawdb.StageStateHistoryIndex} {
+			if err := rawdb.WriteStageProgressWithHash(fc.db, stage, 24, hashes[24]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := fz.AdvanceExpiredV2Range(0, 8); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fz.MigrateV2(rawdbfreezer.V2MigrationOptions{
+			Tables:        []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks: 8,
+			FrameBlocks:   4,
+			Online:        true,
+			SourceHead:    16,
+			Source: func(kind string, num uint64) ([]byte, error) {
+				switch kind {
+				case "bodies":
+					b, _, err := fc.ReadBlockRawStrict(num)
+					return b, err
+				case "tx_infos":
+					ti, _, err := fc.ReadTransactionInfosRawStrict(num)
+					return ti, err
+				default:
+					return fc.ReadBlockStateRootRaw(hashes[num])
+				}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		mandatoryOnly := struct {
+			rawdb.AncientReader
+			rawdb.AncientWriter
+		}{
+			AncientReader: rawdb.NewFreezerReader(fz),
+			AncientWriter: fz,
+		}
+		r := New(fc, mandatoryOnly, Config{
+			Enabled:           true,
+			MarginBlocks:      9,
+			BatchBlocks:       8,
+			V2Enabled:         false,
+			BlockExpiryWindow: 0,
+			Interval:          time.Hour,
+			SyncActive:        func() bool { return false },
+		})
+		if _, err := r.OnePass(); err != nil {
+			t.Fatalf("OnePass on partial-retained mandatory-only adapter: %v", err)
+		}
+		for n := uint64(1); n < 16; n++ {
+			hasB, hasTI, err := rawdb.HasHotFrozenBlockRows(fc.db, n)
+			if err != nil || hasB || hasTI {
+				t.Fatalf("crash-leftover block %d survived sweep: hasB=%v hasTI=%v err=%v", n, hasB, hasTI, err)
+			}
+		}
+		hasGenB, hasGenTI, err := rawdb.HasHotFrozenBlockRows(fc.db, 0)
+		if err != nil || !hasGenB || !hasGenTI {
+			t.Fatalf("genesis #0 deleted on partial retained tail! hasB=%v hasTI=%v err=%v", hasGenB, hasGenTI, err)
+		}
+		chainDB := rawdb.NewChainDB(fc.db, rawdb.NewFreezerReader(fz))
+		for n := uint64(8); n < 16; n++ {
+			if rawB, ok, err := rawdb.ReadBlockRawStrict(chainDB, n); err != nil || !ok || len(rawB) == 0 {
+				t.Fatalf("retained V2 block %d unreadable: ok=%v len=%d err=%v", n, ok, len(rawB), err)
+			}
+		}
+	})
 }
 
 func TestRound22_DirectoryOnlyAndReadOnlyAdaptersFailClosedBeforeHotCleanup(t *testing.T) {
@@ -5070,6 +5150,81 @@ func TestRound22_UnknownOrFailedV2CoverageFailsClosedWithoutUnderflow(t *testing
 			}
 		})
 	}
+
+	// §5.3 tightening: directly exercise the V1 returned oldTail > targetTail
+	// subtraction guard in expireV1Prefix so BlockExpiryBlocksExpired never underflows!
+	t.Run("v1ReturnedOldTailExceedingTargetDoesNotUnderflow", func(t *testing.T) {
+		fz := newFreezer(t)
+		fc := newFakeChain()
+		t.Cleanup(func() { _ = fc.db.Close() })
+		hashes := make(map[uint64]common.Hash)
+		for n := uint64(0); n <= 20; n++ {
+			h, _ := plantMultiTxBlock(t, fc, n, 1)
+			hashes[n] = h
+		}
+		if _, err := fz.ModifyAncients(func(op rawdb.AncientWriteOp) error {
+			for n := uint64(0); n < 16; n++ {
+				b, _, _ := fc.ReadBlockRawStrict(n)
+				ti, _, _ := fc.ReadTransactionInfosRawStrict(n)
+				sr, _ := fc.ReadBlockStateRootRaw(hashes[n])
+				if err := op.AppendRaw("bodies", n, b); err != nil {
+					return err
+				}
+				if err := op.AppendRaw("tx_infos", n, ti); err != nil {
+					return err
+				}
+				if err := op.AppendRaw("state_roots", n, sr); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := fz.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		fc.setSolidified(20)
+		for _, stage := range []rawdb.StageID{rawdb.StageFinish, rawdb.StageTxLookup, rawdb.StageStateHistoryIndex} {
+			if err := rawdb.WriteStageProgressWithHash(fc.db, stage, 20, hashes[20]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		store := &inflatedOldTailV1Store{
+			statsOnlyExpiryAdapter: &statsOnlyExpiryAdapter{
+				AncientReader: rawdb.NewFreezerReader(fz),
+				f:             fz,
+			},
+			inflatedOldTail: 15, // strictly greater than targetTail=12!
+		}
+		r := New(fc, store, Config{
+			Enabled:           true,
+			MarginBlocks:      1,
+			BatchBlocks:       16,
+			V2Enabled:         false,
+			BlockExpiryWindow: 8, // solid=20 -> target=12
+			Interval:          time.Hour,
+			SyncActive:        func() bool { return false },
+		})
+		if _, err := r.OnePass(); err != nil {
+			t.Fatalf("OnePass with inflatedOldTail V1 store: %v", err)
+		}
+		if snap := r.Snapshot(); snap.BlockExpiryBlocksExpired != 0 {
+			t.Fatalf("BlockExpiryBlocksExpired=%d (uint64 underflow from oldTail=15 > targetTail=12!), want 0", snap.BlockExpiryBlocksExpired)
+		}
+	})
+}
+
+type inflatedOldTailV1Store struct {
+	*statsOnlyExpiryAdapter
+	inflatedOldTail uint64
+}
+
+func (s *inflatedOldTailV1Store) TruncateTail(items uint64) (uint64, error) {
+	if _, err := s.f.TruncateTail(items); err != nil {
+		return 0, err
+	}
+	return s.inflatedOldTail, nil
 }
 
 func TestRound22_PreRenameDirectExpiryFailureRetriesCleanlyOnBoolAndDirAdapter(t *testing.T) {
@@ -5142,6 +5297,11 @@ func TestRound22_PreRenameDirectExpiryFailureRetriesCleanlyOnBoolAndDirAdapter(t
 	if fz.HasUnresolvedV2Publication() {
 		t.Fatal("pre-rename direct expiry failure left HasUnresolvedV2Publication()=true")
 	}
+	// §5.3 tightening: prove failure reached AdvanceExpiredV2Range publication
+	// (NOT preflight) by verifying StageChainBlockExpiry == 16 is already visible!
+	if stRow, ok, sErr := rawdb.ReadStageProgressRow(fc.db, rawdb.StageChainBlockExpiry); sErr != nil || !ok || stRow.BlockNum != 16 || !stRow.HasBlockHash || stRow.BlockHash != hashes[16] {
+		t.Fatalf("post-pre-rename-failure StageChainBlockExpiry=%+v ok=%v err=%v, want 16/%s", stRow, ok, sErr, hashes[16].Hex())
+	}
 
 	// Retry MUST succeed cleanly instead of permanently deadlocking!
 	if expired, err := r.OnePass(); err != nil || expired != 8 {
@@ -5150,46 +5310,85 @@ func TestRound22_PreRenameDirectExpiryFailureRetriesCleanlyOnBoolAndDirAdapter(t
 	if fz.V2Tail() != 16 || fz.V2Coverage() != 16 {
 		t.Fatalf("post-retry tail=%d cov=%d, want 16/16", fz.V2Tail(), fz.V2Coverage())
 	}
+	if stRow, ok, sErr := rawdb.ReadStageProgressRow(fc.db, rawdb.StageChainBlockExpiry); sErr != nil || !ok || stRow.BlockNum != 16 || !stRow.HasBlockHash || stRow.BlockHash != hashes[16] {
+		t.Fatalf("post-retry StageChainBlockExpiry=%+v ok=%v err=%v, want 16/%s", stRow, ok, sErr, hashes[16].Hex())
+	}
+}
+
+func isDerivedHotExpiryKey(key []byte) bool {
+	s := string(key)
+	for _, prefix := range []string{
+		"tx-", "ti-", "bh-", "bsr-", "at-", "btrace-", "psd-", "tbi-", "mti-", "sb-",
+	} {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 type syncBarrierTrackingKV struct {
 	ethdb.KeyValueStore
-	mu                    sync.Mutex
-	seq                   uint64
-	failNextSync          bool
-	syncErr               error
-	firstSyncSuccessSeq   uint64
-	firstDerivedDeleteSeq uint64
+	mu                             sync.Mutex
+	seq                            uint64
+	failNextSync                   bool
+	syncErr                        error
+	firstSyncSuccessSeq            uint64
+	firstAttemptedDerivedDeleteSeq uint64
+	firstCommittedDerivedDeleteSeq uint64
+	committedDerivedDeleteCount    uint64
 }
 
 func (db *syncBarrierTrackingKV) resetTracking() {
 	db.mu.Lock()
 	db.firstSyncSuccessSeq = 0
-	db.firstDerivedDeleteSeq = 0
+	db.firstAttemptedDerivedDeleteSeq = 0
+	db.firstCommittedDerivedDeleteSeq = 0
+	db.committedDerivedDeleteCount = 0
 	db.mu.Unlock()
 }
 
-func (db *syncBarrierTrackingKV) noteDerivedDeleteKey(key []byte) {
-	// Stage keys live under "stg-"; hot derived keys use "tx-", "ti-", "bh-", "bsr-", etc.
-	if strings.HasPrefix(string(key), "stg-") {
+func (db *syncBarrierTrackingKV) noteAttemptedDerivedDeleteKey(key []byte) {
+	if !isDerivedHotExpiryKey(key) {
 		return
 	}
 	db.mu.Lock()
 	db.seq++
-	if db.firstDerivedDeleteSeq == 0 {
-		db.firstDerivedDeleteSeq = db.seq
+	if db.firstAttemptedDerivedDeleteSeq == 0 {
+		db.firstAttemptedDerivedDeleteSeq = db.seq
 	}
 	db.mu.Unlock()
 }
 
+func (db *syncBarrierTrackingKV) noteCommittedDerivedDeleteKey(key []byte) {
+	if !isDerivedHotExpiryKey(key) {
+		return
+	}
+	db.mu.Lock()
+	db.seq++
+	if db.firstCommittedDerivedDeleteSeq == 0 {
+		db.firstCommittedDerivedDeleteSeq = db.seq
+	}
+	db.committedDerivedDeleteCount++
+	db.mu.Unlock()
+}
+
 func (db *syncBarrierTrackingKV) Delete(key []byte) error {
-	db.noteDerivedDeleteKey(key)
-	return db.KeyValueStore.Delete(key)
+	db.noteAttemptedDerivedDeleteKey(key)
+	if err := db.KeyValueStore.Delete(key); err != nil {
+		return err
+	}
+	db.noteCommittedDerivedDeleteKey(key)
+	return nil
 }
 
 func (db *syncBarrierTrackingKV) DeleteRange(start, end []byte) error {
-	db.noteDerivedDeleteKey(start)
-	return db.KeyValueStore.DeleteRange(start, end)
+	db.noteAttemptedDerivedDeleteKey(start)
+	if err := db.KeyValueStore.DeleteRange(start, end); err != nil {
+		return err
+	}
+	db.noteCommittedDerivedDeleteKey(start)
+	return nil
 }
 
 func (db *syncBarrierTrackingKV) NewBatch() ethdb.Batch {
@@ -5244,18 +5443,32 @@ func (b *syncBarrierTrackingBatch) Reset() {
 
 func (b *syncBarrierTrackingBatch) Write() error {
 	for _, k := range b.hasDelKeys {
-		b.db.noteDerivedDeleteKey(k)
+		b.db.noteAttemptedDerivedDeleteKey(k)
 	}
-	return b.Batch.Write()
+	if err := b.Batch.Write(); err != nil {
+		return err
+	}
+	for _, k := range b.hasDelKeys {
+		b.db.noteCommittedDerivedDeleteKey(k)
+	}
+	return nil
 }
 
 func TestRound22_AdvanceExpiryStageRetryEnforcesDurabilityBarrierBeforeHotDelete(t *testing.T) {
-	// Exact R21-P2-3 counterexample:
+	// Exact R21-P2-3 counterexample + §5.4 instrumentation tightening:
 	//   1. Complete direct expiry [0,8) cleanly.
 	//   2. During [8,16), allow StageChainBlockExpiry=16 write to succeed in memory,
 	//      but fail its first SyncKeyValue().
 	//   3. Retry [8,16) on the live DB & Runner: advanceExpiryStageOnly MUST re-sync
-	//      the already-visible stage 16 STRICTLY BEFORE deleting any derived hot rows!
+	//      the already-visible stage 16 STRICTLY BEFORE any attempted OR committed
+	//      derived hot deletion (`tx-`, `ti-`, `bh-`, `bsr-`, ...)!
+	if isDerivedHotExpiryKey([]byte("stage-progress-v1-chain-block-expiry")) {
+		t.Fatal("self-check: stage-progress-v1-* must not be classified as derived hot expiry key")
+	}
+	if !isDerivedHotExpiryKey([]byte("tx-abcd")) || !isDerivedHotExpiryKey([]byte("ti-abcd")) ||
+		!isDerivedHotExpiryKey([]byte("bh-abcd")) || !isDerivedHotExpiryKey([]byte("bsr-abcd")) {
+		t.Fatal("self-check: tx-/ti-/bh-/bsr- must be classified as derived hot expiry keys")
+	}
 	fz := newFreezer(t)
 	fc := newFakeChain()
 	rawMemDB := fc.db
@@ -5302,31 +5515,576 @@ func TestRound22_AdvanceExpiryStageRetryEnforcesDurabilityBarrierBeforeHotDelete
 	if _, err := r.OnePass(); !errors.Is(err, trackedDB.syncErr) {
 		t.Fatalf("Pass 2 [8,16) err=%v, want %v", err, trackedDB.syncErr)
 	}
-	// Stage 16 MUST be visible in memory, and ZERO derived hot deletes may have occurred.
+	// Stage 16 MUST be visible in memory, and ZERO attempted or committed derived hot deletes may have occurred.
 	if stRow, ok, err := rawdb.ReadStageProgressRow(fc.db, rawdb.StageChainBlockExpiry); err != nil || !ok || stRow.BlockNum != 16 || stRow.BlockHash != hashes[16] {
 		t.Fatalf("precondition stage-16 row=%+v ok=%v err=%v, want 16/%s", stRow, ok, err, hashes[16].Hex())
 	}
-	if trackedDB.firstDerivedDeleteSeq != 0 {
-		t.Fatalf("derived hot delete occurred despite failed stage SyncKeyValue (seq=%d)", trackedDB.firstDerivedDeleteSeq)
+	if trackedDB.firstAttemptedDerivedDeleteSeq != 0 || trackedDB.firstCommittedDerivedDeleteSeq != 0 {
+		t.Fatalf("derived hot delete occurred despite failed stage SyncKeyValue (attempted=%d committed=%d)",
+			trackedDB.firstAttemptedDerivedDeleteSeq, trackedDB.firstCommittedDerivedDeleteSeq)
 	}
 
 	// Retry on the SAME live Runner and DB: SyncKeyValue() MUST succeed strictly
-	// BEFORE the first derived hot deletion!
+	// BEFORE both the first attempted and first committed derived hot deletion!
 	trackedDB.resetTracking()
 	if expired, err := r.OnePass(); err != nil || expired != 8 {
 		t.Fatalf("Pass 3 [8,16) retry expired=%d err=%v, want 8/nil", expired, err)
 	}
 	trackedDB.mu.Lock()
 	syncSeq := trackedDB.firstSyncSuccessSeq
-	delSeq := trackedDB.firstDerivedDeleteSeq
+	attemptedDelSeq := trackedDB.firstAttemptedDerivedDeleteSeq
+	committedDelSeq := trackedDB.firstCommittedDerivedDeleteSeq
+	committedCount := trackedDB.committedDerivedDeleteCount
 	trackedDB.mu.Unlock()
-	if syncSeq == 0 || delSeq == 0 {
-		t.Fatalf("expected both stage SyncKeyValue and derived deletes on retry: syncSeq=%d delSeq=%d", syncSeq, delSeq)
+	if syncSeq == 0 || attemptedDelSeq == 0 || committedDelSeq == 0 || committedCount == 0 {
+		t.Fatalf("expected stage SyncKeyValue and committed derived deletes on retry: sync=%d attempted=%d committed=%d count=%d",
+			syncSeq, attemptedDelSeq, committedDelSeq, committedCount)
 	}
-	if syncSeq >= delSeq {
-		t.Fatalf("stage-16 durability barrier bypassed on retry: firstSyncSeq=%d >= firstDerivedDeleteSeq=%d!", syncSeq, delSeq)
+	if syncSeq >= attemptedDelSeq || syncSeq >= committedDelSeq {
+		t.Fatalf("stage-16 durability barrier bypassed on retry: sync=%d attemptedDel=%d committedDel=%d!",
+			syncSeq, attemptedDelSeq, committedDelSeq)
 	}
 	if fz.V2Tail() != 16 || fz.V2Coverage() != 16 {
 		t.Fatalf("post-retry tail=%d cov=%d, want 16/16", fz.V2Tail(), fz.V2Coverage())
+	}
+}
+
+// boolOnlyReadOnlyExpiryAdapter implements BlockExpiryStore + V2Coverage() +
+// HasUnresolvedV2Publication() ONLY (omitting Stats, AncientDatadir,
+// CanExpireV2Tail, CanAdvanceExpiredV2Range, CanTruncateTail) for R22-P1-3.
+type boolOnlyReadOnlyExpiryAdapter struct {
+	rawdb.AncientReader
+	f *rawdbfreezer.Freezer
+}
+
+func (s *boolOnlyReadOnlyExpiryAdapter) ModifyAncients(fn func(rawdb.AncientWriteOp) error) (int64, error) {
+	return s.f.ModifyAncients(fn)
+}
+func (s *boolOnlyReadOnlyExpiryAdapter) TruncateHead(items uint64) (uint64, error) {
+	return s.f.TruncateHead(items)
+}
+func (s *boolOnlyReadOnlyExpiryAdapter) Sync() error        { return s.f.Sync() }
+func (s *boolOnlyReadOnlyExpiryAdapter) V2Tail() uint64     { return s.f.V2Tail() }
+func (s *boolOnlyReadOnlyExpiryAdapter) V2Coverage() uint64 { return s.f.V2Coverage() }
+func (s *boolOnlyReadOnlyExpiryAdapter) ExpirableV2Tail(t uint64) uint64 {
+	return s.f.ExpirableV2Tail(t)
+}
+func (s *boolOnlyReadOnlyExpiryAdapter) Tail() (uint64, error) { return s.f.Tail() }
+func (s *boolOnlyReadOnlyExpiryAdapter) ExpireV2Tail(t uint64) (uint64, uint64, int, error) {
+	return s.f.ExpireV2Tail(t)
+}
+func (s *boolOnlyReadOnlyExpiryAdapter) AdvanceExpiredV2Range(from, to uint64) error {
+	return s.f.AdvanceExpiredV2Range(from, to)
+}
+func (s *boolOnlyReadOnlyExpiryAdapter) TruncateTail(items uint64) (uint64, error) {
+	return s.f.TruncateTail(items)
+}
+func (s *boolOnlyReadOnlyExpiryAdapter) PruneTailFiles() (uint64, error) { return s.f.PruneTailFiles() }
+func (s *boolOnlyReadOnlyExpiryAdapter) HasUnresolvedV2Publication() bool {
+	return s.f.HasUnresolvedV2Publication()
+}
+
+// boolOnlyDirectV2ReadOnlyAdapter adds V2DirectAppender (advertising direct
+// eligibility) while still omitting Stats/AncientDatadir/CanAdvanceExpiredV2Range
+// so OnePass routes directly into checkCanAdvanceExpiredV2Range (R22-P1-3).
+type boolOnlyDirectV2ReadOnlyAdapter struct {
+	*boolOnlyReadOnlyExpiryAdapter
+}
+
+func (s *boolOnlyDirectV2ReadOnlyAdapter) CanAppendV2Direct(start uint64) bool { return start == 0 }
+func (s *boolOnlyDirectV2ReadOnlyAdapter) V1Tail() uint64                      { return s.f.V1Tail() }
+func (s *boolOnlyDirectV2ReadOnlyAdapter) MigrateV2(opts rawdbfreezer.V2MigrationOptions) (rawdbfreezer.V2MigrationResult, error) {
+	return s.f.MigrateV2(opts)
+}
+
+func TestRound23_BooleanOnlyReadOnlyAdapterFailsClosedBeforeHotCleanup(t *testing.T) {
+	// Exact R22-P1-3 counterexample:
+	//   - Read-only Freezer wrapped in an adapter exposing BlockExpiryStore +
+	//     V2Coverage() + HasUnresolvedV2Publication() ONLY (NO Stats, NO AncientDatadir,
+	//     NO CanExpireV2Tail/CanAdvanceExpiredV2Range).
+	//   - Both retained V2 expiry (DirectV2: false) and direct V2 expiry (DirectV2: true)
+	//     MUST fail closed BEFORE mutating StageChainBlockExpiry or deleting tx-*/ti-*!
+	for _, directV2 := range []bool{false, true} {
+		name := "retainedV2"
+		if directV2 {
+			name = "directV2"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			tables := map[string]rawdbfreezer.TableConfig{
+				"bodies":      {NoSnappy: false, Prunable: true},
+				"tx_infos":    {NoSnappy: false, Prunable: true},
+				"state_roots": {NoSnappy: true, Prunable: true},
+			}
+			rw, err := rawdbfreezer.NewFreezer(dir, "", false, 1024*1024, tables)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fc := newFakeChain()
+			t.Cleanup(func() { _ = fc.db.Close() })
+			hashes := make(map[uint64]common.Hash)
+			txHashes := make(map[uint64][][32]byte)
+			for n := uint64(0); n <= 20; n++ {
+				h, ths := plantMultiTxBlock(t, fc, n, 2)
+				hashes[n] = h
+				txHashes[n] = ths
+			}
+			fc.setSolidified(20)
+			for _, stage := range []rawdb.StageID{rawdb.StageFinish, rawdb.StageTxLookup, rawdb.StageStateHistoryIndex} {
+				if err := rawdb.WriteStageProgressWithHash(fc.db, stage, 20, hashes[20]); err != nil {
+					_ = rw.Close()
+					t.Fatal(err)
+				}
+			}
+			if !directV2 {
+				if _, err := rw.MigrateV2(rawdbfreezer.V2MigrationOptions{
+					Tables:        []string{"bodies", "tx_infos", "state_roots"},
+					SegmentBlocks: 8,
+					FrameBlocks:   4,
+					Online:        true,
+					SourceHead:    8,
+					Source: func(kind string, num uint64) ([]byte, error) {
+						switch kind {
+						case "bodies":
+							b, _, err := fc.ReadBlockRawStrict(num)
+							return b, err
+						case "tx_infos":
+							ti, _, err := fc.ReadTransactionInfosRawStrict(num)
+							return ti, err
+						default:
+							return fc.ReadBlockStateRootRaw(hashes[num])
+						}
+					},
+				}); err != nil {
+					_ = rw.Close()
+					t.Fatal(err)
+				}
+			}
+			if err := rw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			ro, err := rawdbfreezer.NewFreezer(dir, "", true, 1024*1024, tables)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ro.Close()
+
+			baseStore := &boolOnlyReadOnlyExpiryAdapter{
+				AncientReader: rawdb.NewFreezerReader(ro),
+				f:             ro,
+			}
+			var store FreezerStore = baseStore
+			if directV2 {
+				store = &boolOnlyDirectV2ReadOnlyAdapter{boolOnlyReadOnlyExpiryAdapter: baseStore}
+			}
+			r := New(fc, store, Config{
+				Enabled:           true,
+				MarginBlocks:      1,
+				BatchBlocks:       8,
+				V2Enabled:         true,
+				DirectV2:          directV2,
+				V2SegmentBlocks:   8,
+				V2FrameBlocks:     4,
+				BlockExpiryWindow: 12, // solid=20 -> target=8
+				Interval:          time.Hour,
+				SyncActive:        func() bool { return false },
+			})
+			if _, err := r.OnePass(); err == nil || !strings.Contains(err.Error(), "lacks writable-state inspection capability") {
+				t.Fatalf("bool-only read-only (%s) err=%v, want lacks writable-state inspection capability", name, err)
+			}
+			if tail, hasStage, err := rawdb.ReadChainBlockExpiryTail(fc.db); err != nil || hasStage || tail != 0 {
+				t.Fatalf("bool-only read-only (%s) mutated StageChainBlockExpiry: tail=%d has=%v err=%v", name, tail, hasStage, err)
+			}
+			hot := rawdb.NewChainDB(fc.db, nil)
+			for n := uint64(1); n < 8; n++ {
+				for _, th := range txHashes[n] {
+					if num, ok, err := rawdb.ReadTransactionIndexStrict(hot, th[:]); err != nil || !ok || num != n {
+						t.Fatalf("bool-only read-only (%s) deleted tx-* for block %d", name, n)
+					}
+					if hasTI, err := rawdb.HasHotTransactionInfo(fc.db, th[:]); err != nil || !hasTI {
+						t.Fatalf("bool-only read-only (%s) deleted ti-* for block %d", name, n)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestRound23_RewriteIdentityFalseNegativeAndCrashRestartRecovery(t *testing.T) {
+	// Exact R22-P1-4 counterexamples (both directions of the old filename heuristic):
+	//   (a) False negative: fail changed-payload rewrite post-rename, DELETE the
+	//       superseded legacy .gtv2 file while live FD remains open, wrap in
+	//       directory-only opaqueAdapterFreezerStore -> MUST STILL fail closed with
+	//       ErrUnresolvedV2Publication BEFORE mutating stage or deleting tx-*/ti-*!
+	//   (b) False positive / crash restart: after rewrite (with legacy .gtv2 still
+	//       on disk), fresh writable NewFreezer cleans superseded legacy .gtv2, AND
+	//       even if a stray legacy file exists on disk while live & disk manifests
+	//       agree on -txidless.gtv2, opaqueAdapterFreezerStore retained expiry SUCCEEDS!
+	t.Run("falseNegativeAfterLegacyFileUnlinkedStillFailsClosed", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0300 post-rename syncDir(v2/manifests) EACCES fault requires non-root")
+		}
+		fz := newFreezer(t)
+		fc := newFakeChain()
+		t.Cleanup(func() { _ = fc.db.Close() })
+		hashes := make(map[uint64]common.Hash)
+		txHashes := make(map[uint64][][32]byte)
+		for n := uint64(0); n <= 20; n++ {
+			h, ths := plantMultiTxBlock(t, fc, n, 2)
+			hashes[n] = h
+			txHashes[n] = ths
+		}
+		fc.setSolidified(20)
+		for _, stage := range []rawdb.StageID{rawdb.StageFinish, rawdb.StageTxLookup, rawdb.StageStateHistoryIndex} {
+			if err := rawdb.WriteStageProgressWithHash(fc.db, stage, 20, hashes[20]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := fz.MigrateV2(rawdbfreezer.V2MigrationOptions{
+			Tables:        []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks: 8,
+			FrameBlocks:   4,
+			Online:        true,
+			SourceHead:    8,
+			Source: func(kind string, num uint64) ([]byte, error) {
+				switch kind {
+				case "bodies":
+					b, _, err := fc.ReadBlockRawStrict(num)
+					return b, err
+				case "tx_infos":
+					ti, _, err := fc.ReadTransactionInfosRawStrict(num)
+					return ti, err
+				default:
+					return fc.ReadBlockStateRootRaw(hashes[num])
+				}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ancientDir, err := fz.AncientDatadir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifestsDir := filepath.Join(ancientDir, "v2", "manifests")
+		t.Cleanup(func() { _ = os.Chmod(manifestsDir, 0755) })
+		if _, err := fz.RewriteV2TransactionInfos(rawdbfreezer.V2TxInfoRewriteOptions{
+			Transform: func(_ uint64, txInfo, _ []byte) ([]byte, uint64, error) {
+				return append([]byte("r23-fn-"), txInfo...), 0, nil
+			},
+			BeforePublish: func() error {
+				return os.Chmod(manifestsDir, 0300)
+			},
+		}); err == nil {
+			t.Fatal("expected RewriteV2TransactionInfos post-rename failure")
+		}
+		if err := os.Chmod(manifestsDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		// Delete the superseded legacy tx_infos .gtv2 file while live fz still holds it open!
+		legacyTxSeg := filepath.Join(ancientDir, "v2", "tx_infos", fmt.Sprintf("%020d-%020d.gtv2", 0, 8))
+		if err := os.Remove(legacyTxSeg); err != nil {
+			t.Fatalf("remove legacy tx_infos segment: %v", err)
+		}
+
+		store := &opaqueAdapterFreezerStore{AncientReader: rawdb.NewFreezerReader(fz), f: fz}
+		r := New(fc, store, Config{
+			Enabled:           true,
+			MarginBlocks:      1,
+			BatchBlocks:       8,
+			V2Enabled:         true,
+			DirectV2:          false,
+			V2SegmentBlocks:   8,
+			V2FrameBlocks:     4,
+			BlockExpiryWindow: 12, // solid=20 -> target=8
+			Interval:          time.Hour,
+			SyncActive:        func() bool { return false },
+		})
+		if _, err := r.OnePass(); !errors.Is(err, rawdbfreezer.ErrUnresolvedV2Publication) {
+			t.Fatalf("opaqueAdapter after unlinking superseded legacy tx_infos err=%v, want ErrUnresolvedV2Publication", err)
+		}
+		if tail, hasStage, err := rawdb.ReadChainBlockExpiryTail(fc.db); err != nil || hasStage || tail != 0 {
+			t.Fatalf("mutated StageChainBlockExpiry: tail=%d has=%v err=%v", tail, hasStage, err)
+		}
+		hot := rawdb.NewChainDB(fc.db, nil)
+		for n := uint64(1); n < 8; n++ {
+			for _, th := range txHashes[n] {
+				if num, ok, err := rawdb.ReadTransactionIndexStrict(hot, th[:]); err != nil || !ok || num != n {
+					t.Fatalf("deleted tx-* for block %d", n)
+				}
+				if hasTI, err := rawdb.HasHotTransactionInfo(fc.db, th[:]); err != nil || !hasTI {
+					t.Fatalf("deleted ti-* for block %d", n)
+				}
+			}
+		}
+	})
+
+	t.Run("crashRestartStartupCleanupAndStrayLegacyFileNoFalsePositive", func(t *testing.T) {
+		dir := t.TempDir()
+		tables := map[string]rawdbfreezer.TableConfig{
+			"bodies":      {NoSnappy: false, Prunable: true},
+			"tx_infos":    {NoSnappy: false, Prunable: true},
+			"state_roots": {NoSnappy: true, Prunable: true},
+		}
+		fz, err := rawdbfreezer.NewFreezer(dir, "", false, 1024*1024, tables)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fc := newFakeChain()
+		t.Cleanup(func() { _ = fc.db.Close() })
+		hashes := make(map[uint64]common.Hash)
+		for n := uint64(0); n <= 20; n++ {
+			h, _ := plantMultiTxBlock(t, fc, n, 2)
+			hashes[n] = h
+		}
+		fc.setSolidified(20)
+		for _, stage := range []rawdb.StageID{rawdb.StageFinish, rawdb.StageTxLookup, rawdb.StageStateHistoryIndex} {
+			if err := rawdb.WriteStageProgressWithHash(fc.db, stage, 20, hashes[20]); err != nil {
+				_ = fz.Close()
+				t.Fatal(err)
+			}
+		}
+		if _, err := fz.MigrateV2(rawdbfreezer.V2MigrationOptions{
+			Tables:        []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks: 8,
+			FrameBlocks:   4,
+			Online:        true,
+			SourceHead:    8,
+			Source: func(kind string, num uint64) ([]byte, error) {
+				switch kind {
+				case "bodies":
+					b, _, err := fc.ReadBlockRawStrict(num)
+					return b, err
+				case "tx_infos":
+					ti, _, err := fc.ReadTransactionInfosRawStrict(num)
+					return ti, err
+				default:
+					return fc.ReadBlockStateRootRaw(hashes[num])
+				}
+			},
+		}); err != nil {
+			_ = fz.Close()
+			t.Fatal(err)
+		}
+		if _, err := fz.RewriteV2TransactionInfos(rawdbfreezer.V2TxInfoRewriteOptions{
+			Transform: func(_ uint64, txInfo, _ []byte) ([]byte, uint64, error) {
+				return append([]byte("r23-fp-"), txInfo...), 0, nil
+			},
+		}); err != nil {
+			_ = fz.Close()
+			t.Fatal(err)
+		}
+		if err := fz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Plant a crash-leftover legacy tx_infos .gtv2 alongside the committed -txidless.gtv2.
+		legacyTxSeg := filepath.Join(dir, "v2", "tx_infos", fmt.Sprintf("%020d-%020d.gtv2", 0, 8))
+		if err := os.WriteFile(legacyTxSeg, []byte("superseded-legacy-txinfo"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		fz2, err := rawdbfreezer.NewFreezer(dir, "", false, 1024*1024, tables)
+		if err != nil {
+			t.Fatalf("reopen writable after rewrite crash leftover: %v", err)
+		}
+		defer fz2.Close()
+		// Writable startup MUST automatically clean up the superseded legacy tx_infos file!
+		if _, stErr := os.Stat(legacyTxSeg); !errors.Is(stErr, os.ErrNotExist) {
+			t.Fatalf("writable startup failed to clean superseded legacy tx_infos file: err=%v", stErr)
+		}
+		// Re-plant a stray legacy file while fz2 is cleanly open on -txidless.gtv2 to
+		// prove CheckRetainedV2ExpiryOnDisk uses exact live-vs-disk identity (never a
+		// legacy-filename heuristic false positive)!
+		if err := os.WriteFile(legacyTxSeg, []byte("stray-legacy-txinfo"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		store := &opaqueAdapterFreezerStore{AncientReader: rawdb.NewFreezerReader(fz2), f: fz2}
+		r := New(fc, store, Config{
+			Enabled:           true,
+			MarginBlocks:      1,
+			BatchBlocks:       8,
+			V2Enabled:         true,
+			DirectV2:          false,
+			V2SegmentBlocks:   8,
+			V2FrameBlocks:     4,
+			BlockExpiryWindow: 12, // solid=20 -> target=8
+			Interval:          time.Hour,
+			SyncActive:        func() bool { return false },
+		})
+		if _, err := r.OnePass(); err != nil {
+			t.Fatalf("opaqueAdapter retained expiry after rewrite restart err=%v, want nil", err)
+		}
+		if fz2.V2Tail() != 8 {
+			t.Fatalf("fz2.V2Tail()=%d, want 8", fz2.V2Tail())
+		}
+		if snap := r.Snapshot(); snap.BlockExpiryBlocksExpired != 8 {
+			t.Fatalf("BlockExpiryBlocksExpired=%d, want 8", snap.BlockExpiryBlocksExpired)
+		}
+		if tail, ok, err := rawdb.ReadChainBlockExpiryTail(fc.db); err != nil || !ok || tail != 8 {
+			t.Fatalf("StageChainBlockExpiry tail=%d ok=%v err=%v, want 8/true/nil", tail, ok, err)
+		}
+	})
+}
+
+func TestRound23_CrashLeftoverSweepPreservesHotGenesisOverCorruptAncientGenesis(t *testing.T) {
+	// Exact R22-P1-7 counterexample:
+	//   - Retained direct-V2 [0,8) segment with hot rows 0..7 left as crash leftovers
+	//     and NO V1 fallback.
+	//   - Flip 1 byte in block 0's compressed body payload frame (preserving valid
+	//     header/table/dict structure so HasAncient("bodies", 0) == true and Sync() succeeds).
+	//   - With BlockExpiryWindow=0, OnePass() MUST fail closed BEFORE deleting hot
+	//     genesis #0, leaving hot genesis #0 intact and readable!
+	fz := newFreezer(t)
+	fc := newFakeChain()
+	t.Cleanup(func() { _ = fc.db.Close() })
+	hashes := make(map[uint64]common.Hash)
+	for n := uint64(0); n <= 16; n++ {
+		h, _ := plantMultiTxBlock(t, fc, n, 1)
+		hashes[n] = h
+	}
+	fc.setSolidified(16)
+	for _, stage := range []rawdb.StageID{rawdb.StageFinish, rawdb.StageTxLookup, rawdb.StageStateHistoryIndex} {
+		if err := rawdb.WriteStageProgressWithHash(fc.db, stage, 16, hashes[16]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := fz.MigrateV2(rawdbfreezer.V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks: 8,
+		FrameBlocks:   4,
+		Online:        true,
+		SourceHead:    8,
+		Source: func(kind string, num uint64) ([]byte, error) {
+			switch kind {
+			case "bodies":
+				b, _, err := fc.ReadBlockRawStrict(num)
+				return b, err
+			case "tx_infos":
+				ti, _, err := fc.ReadTransactionInfosRawStrict(num)
+				return ti, err
+			default:
+				return fc.ReadBlockStateRootRaw(hashes[num])
+			}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ancientDir, err := fz.AncientDatadir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	segPath := filepath.Join(ancientDir, "v2", "bodies", fmt.Sprintf("%020d-%020d.gtv2", 0, 8))
+	segRaw, err := os.ReadFile(segPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataOffset := binary.BigEndian.Uint64(segRaw[40:48])
+	if int(dataOffset+2) >= len(segRaw) {
+		t.Fatalf("unexpected dataOffset %d for len %d", dataOffset, len(segRaw))
+	}
+	fh, err := os.OpenFile(segPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b [1]byte
+	if _, err := fh.ReadAt(b[:], int64(dataOffset+2)); err != nil {
+		_ = fh.Close()
+		t.Fatal(err)
+	}
+	b[0] ^= 0xff
+	if _, err := fh.WriteAt(b[:], int64(dataOffset+2)); err != nil {
+		_ = fh.Close()
+		t.Fatal(err)
+	}
+	if err := fh.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Precondition: HasAncient("bodies", 0) still reports true while Ancient("bodies", 0) fails CRC!
+	if has, err := fz.HasAncient("bodies", 0); err != nil || !has {
+		t.Fatalf("precondition HasAncient(bodies, 0) = (%v, %v), want (true, nil)", has, err)
+	}
+	if _, err := fz.Ancient("bodies", 0); err == nil {
+		t.Fatal("precondition Ancient(bodies, 0) unexpectedly succeeded after frame corruption")
+	}
+
+	r := New(fc, fz, Config{
+		Enabled:           true,
+		MarginBlocks:      9,
+		BatchBlocks:       8,
+		V2Enabled:         false,
+		BlockExpiryWindow: 0,
+		Interval:          time.Hour,
+		SyncActive:        func() bool { return false },
+	})
+	if _, err := r.OnePass(); err == nil || !strings.Contains(err.Error(), "verify ancient genesis block readability") {
+		t.Fatalf("OnePass over corrupt ancient genesis err=%v, want genesis readability error", err)
+	}
+	hasGenB, hasGenTI, err := rawdb.HasHotFrozenBlockRows(fc.db, 0)
+	if err != nil || !hasGenB || !hasGenTI {
+		t.Fatalf("hot genesis #0 deleted over corrupt ancient genesis! hasB=%v hasTI=%v err=%v", hasGenB, hasGenTI, err)
+	}
+	hotOnly := rawdb.NewChainDB(fc.db, nil)
+	if rawGen, ok, err := rawdb.ReadBlockRawStrict(hotOnly, 0); err != nil || !ok || len(rawGen) == 0 {
+		t.Fatalf("hot genesis #0 unreadable after failed sweep: ok=%v len=%d err=%v", ok, len(rawGen), err)
+	}
+}
+
+type failingProbeMandatoryStore struct {
+	rawdb.AncientReader
+	rawdb.AncientWriter
+	failNum uint64
+	failErr error
+}
+
+func (s *failingProbeMandatoryStore) HasAncient(kind string, number uint64) (bool, error) {
+	if kind == rawdbAncientBlocks && number == s.failNum {
+		return false, s.failErr
+	}
+	return s.AncientReader.HasAncient(kind, number)
+}
+
+func TestRound23_TailOpaqueBinarySearchPropagatesMidpointProbeError(t *testing.T) {
+	// Exact R22-P2-5 counterexample:
+	//   - Expired [0,8) store behind mandatory-only adapter (no Tail(), no V2Tail()).
+	//   - HasAncient("bodies", 4) (binary search midpoint!) fails with errMidProbe.
+	//   - OnePass() MUST propagate errMidProbe instead of consuming incomplete
+	//     floor 1 and failing later with "ancient state root 1 is missing"!
+	fz := newFreezer(t)
+	fc := newFakeChain()
+	t.Cleanup(func() { _ = fc.db.Close() })
+	hashes := make(map[uint64]common.Hash)
+	for n := uint64(0); n <= 16; n++ {
+		h, _ := plantMultiTxBlock(t, fc, n, 1)
+		hashes[n] = h
+	}
+	fc.setSolidified(16)
+	for _, stage := range []rawdb.StageID{rawdb.StageFinish, rawdb.StageTxLookup, rawdb.StageStateHistoryIndex} {
+		if err := rawdb.WriteStageProgressWithHash(fc.db, stage, 16, hashes[16]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := fz.AdvanceExpiredV2Range(0, 8); err != nil {
+		t.Fatal(err)
+	}
+	errMidProbe := errors.New("injected midpoint HasAncient probe I/O error")
+	store := &failingProbeMandatoryStore{
+		AncientReader: rawdb.NewFreezerReader(fz),
+		AncientWriter: fz,
+		failNum:       4,
+		failErr:       errMidProbe,
+	}
+	if _, hasTail := any(store).(rawdb.AncientTailReader); hasTail {
+		t.Fatal("precondition: store must not implement AncientTailReader")
+	}
+	r := New(fc, store, Config{
+		Enabled:           true,
+		MarginBlocks:      9,
+		BatchBlocks:       8,
+		V2Enabled:         false,
+		BlockExpiryWindow: 0,
+		Interval:          time.Hour,
+		SyncActive:        func() bool { return false },
+	})
+	_, err := r.OnePass()
+	if !errors.Is(err, errMidProbe) {
+		t.Fatalf("OnePass with midpoint HasAncient failure err=%v, want wrapped %v", err, errMidProbe)
 	}
 }

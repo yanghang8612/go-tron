@@ -1747,7 +1747,11 @@ func (r *Runner) transactionIndexPruneProgress(coverage uint64) (uint64, bool, e
 	if err != nil {
 		return progress, true, err
 	}
-	if floor := r.blockExpiryFloor(); floor > progress {
+	floor, err := r.resolveBlockExpiryFloor()
+	if err != nil {
+		return progress, true, err
+	}
+	if floor > progress {
 		progress = floor
 	}
 	if ok || coverage == 0 || progress > 0 {
@@ -2214,22 +2218,45 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 				return 0, err
 			}
 			if leftoverBlock || leftoverTxInfos {
-				if err := r.freezer.Sync(); err != nil {
-					return 0, err
+				if leftoverLo == 0 {
+					genBody, bodyErr := r.freezer.Ancient(rawdbAncientBlocks, 0)
+					if bodyErr != nil {
+						if errors.Is(bodyErr, rawdb.ErrNotInAncient) || errors.Is(bodyErr, rawdbfreezer.ErrOutOfBounds) {
+							leftoverLo = 1
+						} else {
+							return 0, fmt.Errorf("freezer: verify ancient genesis block readability before crash-leftover sweep: %w", bodyErr)
+						}
+					} else if len(genBody) == 0 {
+						return 0, errors.New("freezer: ancient genesis block payload is empty before crash-leftover sweep")
+					}
 				}
-				if err := rawdb.DeleteFrozenBlockRange(r.chain.DB(), leftoverLo, leftoverHi); err != nil {
-					return 0, err
+				if leftoverLo == 0 {
+					if _, txErr := r.freezer.Ancient(rawdbAncientTxInfos, 0); txErr != nil {
+						if errors.Is(txErr, rawdb.ErrNotInAncient) || errors.Is(txErr, rawdbfreezer.ErrOutOfBounds) {
+							leftoverLo = 1
+						} else {
+							return 0, fmt.Errorf("freezer: verify ancient genesis tx_infos readability before crash-leftover sweep: %w", txErr)
+						}
+					}
 				}
-				advanced, err := r.writeChainFreezerStage(leftoverHi)
-				if err != nil {
-					return 0, err
+				if leftoverHi >= leftoverLo {
+					if err := r.freezer.Sync(); err != nil {
+						return 0, err
+					}
+					if err := rawdb.DeleteFrozenBlockRange(r.chain.DB(), leftoverLo, leftoverHi); err != nil {
+						return 0, err
+					}
+					advanced, err := r.writeChainFreezerStage(leftoverHi)
+					if err != nil {
+						return 0, err
+					}
+					stageAdvanced = stageAdvanced || advanced
+					if err := r.checkStopping(); err != nil {
+						return 0, err
+					}
+					r.compactFrozenHotRanges(leftoverLo, leftoverHi, "crash-leftover")
+					log.Info("Swept crash-leftover hot rows", "upTo", leftoverHi)
 				}
-				stageAdvanced = stageAdvanced || advanced
-				if err := r.checkStopping(); err != nil {
-					return 0, err
-				}
-				r.compactFrozenHotRanges(leftoverLo, leftoverHi, "crash-leftover")
-				log.Info("Swept crash-leftover hot rows", "upTo", leftoverHi)
 			}
 		}
 	}
@@ -3089,7 +3116,10 @@ func (r *Runner) pruneFrozenBlockHashes(upTo uint64) error {
 	if err != nil {
 		return err
 	}
-	expiredFloor := r.blockExpiryFloor()
+	expiredFloor, err := r.resolveBlockExpiryFloor()
+	if err != nil {
+		return err
+	}
 	start := uint64(0)
 	if r.blockExpiryEnabled() {
 		start = 1
@@ -3212,7 +3242,11 @@ func (r *Runner) writeChainFreezerStateRootPruneStage(blockNum uint64) (bool, er
 
 func (r *Runner) writeHashBoundStage(stage rawdb.StageID, blockNum uint64) (bool, error) {
 	db := r.chain.DB()
-	if expiredFloor := r.blockExpiryFloor(); blockNum < expiredFloor {
+	expiredFloor, err := r.resolveBlockExpiryFloor()
+	if err != nil {
+		return false, err
+	}
+	if blockNum < expiredFloor {
 		if current, ok, err := rawdb.ReadStageProgressRow(db, stage); err != nil {
 			return false, err
 		} else if ok && current.BlockNum >= blockNum {
@@ -3259,7 +3293,10 @@ func (r *Runner) pruneFrozenStateRoots(upTo uint64) error {
 	if err != nil {
 		return err
 	}
-	expiredFloor := r.blockExpiryFloor()
+	expiredFloor, err := r.resolveBlockExpiryFloor()
+	if err != nil {
+		return err
+	}
 	start := uint64(0)
 	if r.blockExpiryEnabled() {
 		start = 1

@@ -125,6 +125,7 @@ type freezerTable struct {
 	tailId              uint32              // number of the earliest file
 	tailDirSyncPending  bool                // retry dir sync before persisting flushOffset or mutating shards
 	tailCleanupPending  bool                // retry dir sync + shard cleanup after post-rename index sync failure
+	tailCleanupFromID   uint32              // lowest superseded shard ID still needing unlink on pending cleanup retry
 	shardDirSyncPending bool                // retry dir sync after creating a new shard before advancing flushOffset
 
 	metadata    *freezerTableMeta // metadata of the table
@@ -893,9 +894,11 @@ func (t *freezerTable) repair() error {
 	if !t.readonly {
 		t.releaseFilesAfter(t.headId, true)
 		if _, err := t.releaseFilesBeforeWithError(t.tailId, true); err != nil {
+			t.tailCleanupFromID = 0
 			t.tailCleanupPending = true
 			return err
 		}
+		t.tailCleanupFromID = t.tailId
 	}
 
 	// Close opened files and preopen all files
@@ -1183,6 +1186,58 @@ func (t *freezerTable) preopen() (err error) {
 	return err
 }
 
+// prepareTruncateHead validates strictly without mutating index, metadata, or
+// data files that truncating this table back to items can reach a regular,
+// non-shortened target data shard (and settles any pending tail dir sync).
+// Called across every table before TruncateHead mutates any sibling.
+func (t *freezerTable) prepareTruncateHead(items uint64) error {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+
+	existing := t.items.Load()
+	if existing <= items {
+		return nil
+	}
+	if items < t.itemHidden.Load() {
+		return errors.New("truncation below tail")
+	}
+	if err := t.ensureTailDirSynced(); err != nil {
+		return err
+	}
+	length := items - t.itemOffset.Load()
+	var expected indexEntry
+	if length == 0 {
+		expected = indexEntry{filenum: t.tailId, offset: 0}
+	} else {
+		buffer := make([]byte, indexEntrySize)
+		if _, err := t.index.ReadAt(buffer, int64(length*indexEntrySize)); err != nil {
+			return err
+		}
+		expected.unmarshalBinary(buffer)
+	}
+	if expected.filenum != t.headId {
+		st, exists, statErr := lstatRegularFile(t.dataFilePath(expected.filenum))
+		if statErr != nil {
+			return statErr
+		}
+		if !exists {
+			return fmt.Errorf("freezer table %s data file %04d missing: %w", t.name, expected.filenum, os.ErrNotExist)
+		}
+		if st.Size() < int64(expected.offset) {
+			return fmt.Errorf("freezer table %s data file %04d is truncated (%d bytes < target offset %d)", t.name, expected.filenum, st.Size(), expected.offset)
+		}
+	} else {
+		st, statErr := t.head.Stat()
+		if statErr != nil {
+			return statErr
+		}
+		if st.Size() < int64(expected.offset) {
+			return fmt.Errorf("freezer table %s data file %04d is truncated (%d bytes < target offset %d)", t.name, expected.filenum, st.Size(), expected.offset)
+		}
+	}
+	return nil
+}
+
 // truncateHead discards any recent data above the provided threshold number.
 func (t *freezerTable) truncateHead(items uint64) error {
 	t.lock.Lock()
@@ -1460,7 +1515,11 @@ func (t *freezerTable) pruneTailFiles() (uint64, error) {
 		if err := t.ensureTailDirSynced(); err != nil {
 			return 0, err
 		}
-		removed, err := t.releaseFilesBeforeWithError(t.tailId, true)
+		fromID := t.tailCleanupFromID
+		if !t.tailCleanupPending {
+			fromID = t.tailId
+		}
+		removed, err := t.releaseFilesInRangeWithError(fromID, t.tailId, true, true)
 		pendingRemoved += removed
 		if err != nil {
 			return pendingRemoved, err
@@ -1475,6 +1534,7 @@ func (t *freezerTable) pruneTailFiles() (uint64, error) {
 			return pendingRemoved, err
 		}
 		t.tailCleanupPending = false
+		t.tailCleanupFromID = t.tailId
 		newSize, err := t.sizeNolock()
 		if err != nil {
 			return pendingRemoved, err
@@ -1552,7 +1612,7 @@ func (t *freezerTable) pruneTailFiles() (uint64, error) {
 		t.itemOffset.Store(uint64(reopenedHeader.offset))
 		if reopenedHeader.filenum == retainedFile && uint64(reopenedHeader.offset) == newPhysicalTail {
 			t.tailDirSyncPending = true
-			t.tailCleanupPending = true
+			t.recordPendingTailCleanupFrom(oldTailID)
 		}
 		if newSize, sizeErr := t.sizeNolock(); sizeErr == nil {
 			switch {
@@ -1570,24 +1630,25 @@ func (t *freezerTable) pruneTailFiles() (uint64, error) {
 
 	t.tailId = retainedFile
 	t.itemOffset.Store(newPhysicalTail)
-	removedFiles, err := t.releaseFilesBeforeWithError(retainedFile, true)
+	removedFiles, err := t.releaseFilesInRangeWithError(oldTailID, retainedFile, true, false)
 	removedFiles += pendingRemoved
 	if err != nil {
-		t.tailCleanupPending = true
+		t.recordPendingTailCleanupFrom(oldTailID)
 		return removedFiles, err
 	}
 	if hidden == items {
 		if err := truncateFreezerFile(t.head, 0); err != nil {
-			t.tailCleanupPending = true
+			t.recordPendingTailCleanupFrom(retainedFile)
 			return removedFiles, err
 		}
 		t.headBytes = 0
 	}
 	if err := t.doSync(); err != nil {
-		t.tailCleanupPending = true
+		t.recordPendingTailCleanupFrom(retainedFile)
 		return removedFiles, err
 	}
 	t.tailCleanupPending = false
+	t.tailCleanupFromID = retainedFile
 
 	newSize, err := t.sizeNolock()
 	if err != nil {
@@ -1811,18 +1872,34 @@ func (t *freezerTable) releaseFilesBefore(num uint32, remove bool) {
 	_, _ = t.releaseFilesBeforeWithError(num, remove)
 }
 
+var v1ShardRemoveCallCount atomic.Uint64
+
+func (t *freezerTable) recordPendingTailCleanupFrom(fromID uint32) {
+	if !t.tailCleanupPending || fromID < t.tailCleanupFromID {
+		t.tailCleanupFromID = fromID
+	}
+	t.tailCleanupPending = true
+}
+
 func (t *freezerTable) releaseFilesBeforeWithError(num uint32, remove bool) (uint64, error) {
+	return t.releaseFilesInRangeWithError(0, num, remove, true)
+}
+
+func (t *freezerTable) releaseFilesInRangeWithError(fromID, toID uint32, remove bool, scanDir bool) (uint64, error) {
 	var (
 		removed uint64
 		errs    []error
 	)
+	removedSet := make(map[uint32]struct{})
 	for fnum, f := range t.files {
-		if fnum < num {
+		if fnum < toID {
 			delete(t.files, fnum)
 			if err := f.Close(); err != nil {
 				errs = append(errs, err)
 			}
 			if remove {
+				v1ShardRemoveCallCount.Add(1)
+				removedSet[fnum] = struct{}{}
 				if err := os.Remove(f.Name()); err != nil {
 					if !os.IsNotExist(err) {
 						errs = append(errs, err)
@@ -1833,19 +1910,57 @@ func (t *freezerTable) releaseFilesBeforeWithError(num uint32, remove bool) (uin
 			}
 		}
 	}
-	if remove {
-		for fnum := uint32(0); fnum < num; fnum++ {
-			if _, open := t.files[fnum]; open {
-				continue
-			}
-			if err := os.Remove(t.dataFilePath(fnum)); err != nil {
-				if !os.IsNotExist(err) {
-					errs = append(errs, err)
-				}
+	if remove && toID > fromID {
+		if scanDir && toID-fromID > 16 {
+			entries, err := os.ReadDir(t.path)
+			if err != nil {
+				errs = append(errs, err)
 			} else {
-				removed++
+				for _, entry := range entries {
+					if entry.IsDir() {
+						continue
+					}
+					tbl, fnum, compressed, ok := parseV1TableShardNameWithNum(entry.Name())
+					if !ok || tbl != t.name || compressed == t.config.noSnappy {
+						continue
+					}
+					if fnum < fromID || fnum >= toID {
+						continue
+					}
+					if _, done := removedSet[fnum]; done {
+						continue
+					}
+					v1ShardRemoveCallCount.Add(1)
+					if rmErr := os.Remove(filepath.Join(t.path, entry.Name())); rmErr != nil {
+						if !os.IsNotExist(rmErr) {
+							errs = append(errs, rmErr)
+						}
+					} else {
+						removed++
+					}
+				}
+			}
+		} else {
+			for fnum := fromID; fnum < toID; fnum++ {
+				if _, done := removedSet[fnum]; done {
+					continue
+				}
+				v1ShardRemoveCallCount.Add(1)
+				if err := os.Remove(t.dataFilePath(fnum)); err != nil {
+					if !os.IsNotExist(err) {
+						errs = append(errs, err)
+					}
+				} else {
+					removed++
+				}
 			}
 		}
+	}
+	if remove && (toID > fromID || len(removedSet) > 0) {
+		if err := syncDir(t.path); err != nil {
+			errs = append(errs, err)
+		}
+	} else if remove && len(removedSet) > 0 {
 		if err := syncDir(t.path); err != nil {
 			errs = append(errs, err)
 		}
@@ -2339,20 +2454,25 @@ func (t *freezerTable) resetEmptyHeadForAppend() error {
 	if err != nil {
 		return err
 	}
-	if _, err := t.releaseFilesBeforeWithError(t.tailId, true); err != nil {
-		t.tailCleanupPending = true
+	fromID := t.tailCleanupFromID
+	if !t.tailCleanupPending {
+		fromID = t.tailId
+	}
+	if _, err := t.releaseFilesInRangeWithError(fromID, t.tailId, true, true); err != nil {
+		t.recordPendingTailCleanupFrom(fromID)
 		return err
 	}
 	if err := truncateFreezerFile(t.head, 0); err != nil {
-		t.tailCleanupPending = true
+		t.recordPendingTailCleanupFrom(t.tailId)
 		return err
 	}
 	t.headBytes = 0
 	if err := t.doSync(); err != nil {
-		t.tailCleanupPending = true
+		t.recordPendingTailCleanupFrom(t.tailId)
 		return err
 	}
 	t.tailCleanupPending = false
+	t.tailCleanupFromID = t.tailId
 	if newSize, sizeErr := t.sizeNolock(); sizeErr == nil {
 		switch {
 		case oldSize > newSize:

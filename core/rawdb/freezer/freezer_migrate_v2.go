@@ -202,6 +202,9 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 	if options.SegmentBlocks%uint64(options.FrameBlocks) != 0 {
 		return result, fmt.Errorf("ancient V2: segment blocks %d must be divisible by frame blocks %d", options.SegmentBlocks, options.FrameBlocks)
 	}
+	if _, err := v2ValidatedFrameCount(0, options.SegmentBlocks, options.FrameBlocks); err != nil {
+		return result, err
+	}
 	for _, kind := range options.Tables {
 		table := f.tables[kind]
 		if table == nil {
@@ -390,6 +393,9 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 		}
 		segmentStarted := time.Now()
 		count := options.SegmentBlocks
+		if _, err := v2ValidatedFrameCount(start, count, options.FrameBlocks); err != nil {
+			return result, err
+		}
 		manifest := v2Manifest{
 			Version:     v2Version,
 			Start:       start,
@@ -637,6 +643,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 				return result, v1SyncErr
 			}
 		}
+		manifestRenamed := false
 		if err := f.withRecoveryCheckReadLock(writeLocked, func() error {
 			if (options.Online || result.Segments == 0) && f.hasUnresolvedV2Publication() {
 				return errV2LayoutChanged
@@ -658,11 +665,25 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 					return fmt.Errorf("ancient V2 candidate manifest at %d is missing table %s", manifest.Start, kind)
 				}
 			}
+			wasPending := f.hasUnresolvedV2Publication()
 			f.v2PublishPending.Store(true)
-			return publishV2Manifest(base, manifest)
+			renamed, pubErr := publishV2ManifestWithRenamed(base, manifest)
+			manifestRenamed = renamed
+			if pubErr != nil {
+				f.v2OrphanTempsDirty.Store(true)
+				if !renamed && !wasPending && !f.hasPendingManifestRewrite() && f.v2DurableCoverage.Load() <= f.V2Coverage() {
+					if active, _, _ := f.getPendingTailAdvance(); !active {
+						f.clearPendingV2Publication()
+					}
+				}
+				return pubErr
+			}
+			return nil
 		}); err != nil {
-			if errors.Is(err, errV2LayoutChanged) {
+			if errors.Is(err, errV2LayoutChanged) || !manifestRenamed {
 				cleanupUnpublished()
+			}
+			if errors.Is(err, errV2LayoutChanged) {
 				return result, err
 			}
 			return result, fmt.Errorf("publish ancient V2 segment %d: %w", start, err)
@@ -848,10 +869,30 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 		}
 		var newIndex *TransactionIndexStore
 		if result.TransactionIndexRuns > 0 {
+			installedTxTail := f.TransactionIndexTail()
+			installedTxCov := f.TransactionIndexCoverage()
 			openedIndex, err := openTransactionIndexStoreForReload(f.datadir)
 			if err != nil {
 				_ = newStore.Close()
 				return result, fmt.Errorf("reload fused transaction index: %w", err)
+			}
+			if openedIndex.Tail() != installedTxTail {
+				gotTail := openedIndex.Tail()
+				_ = openedIndex.Close()
+				_ = newStore.Close()
+				return result, fmt.Errorf("reload fused transaction index tail %d != installed tail %d", gotTail, installedTxTail)
+			}
+			if openedIndex.Coverage() < installedTxCov {
+				idxCov := openedIndex.Coverage()
+				_ = openedIndex.Close()
+				_ = newStore.Close()
+				return result, fmt.Errorf("reload fused transaction index coverage %d regressed below installed coverage %d", idxCov, installedTxCov)
+			}
+			if openedIndex.Coverage() < transactionIndexCoverage {
+				idxCov := openedIndex.Coverage()
+				_ = openedIndex.Close()
+				_ = newStore.Close()
+				return result, fmt.Errorf("reload fused transaction index coverage %d is below published fused end %d", idxCov, transactionIndexCoverage)
 			}
 			if openedIndex.Coverage() > newStore.coverage {
 				idxCov, v2Cov := openedIndex.Coverage(), newStore.coverage
@@ -1328,9 +1369,20 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 	if durableCoverage <= start {
 		liveTxCoverage := f.TransactionIndexCoverage()
 		if liveTxCoverage < start {
+			liveTxTail := f.TransactionIndexTail()
 			diskIndex, err := openTransactionIndexStoreForReload(f.datadir)
 			if err != nil {
 				return start, fmt.Errorf("reconcile published transaction index: %w", err)
+			}
+			if diskIndex.Tail() != liveTxTail {
+				gotTail := diskIndex.Tail()
+				_ = diskIndex.Close()
+				return start, fmt.Errorf("reconcile transaction index tail %d != installed tail %d", gotTail, liveTxTail)
+			}
+			if diskIndex.Coverage() < liveTxCoverage {
+				idxCov := diskIndex.Coverage()
+				_ = diskIndex.Close()
+				return start, fmt.Errorf("reconcile transaction index coverage %d regressed below installed coverage %d", idxCov, liveTxCoverage)
 			}
 			if diskIndex.Coverage() > start {
 				idxCov := diskIndex.Coverage()
@@ -1383,10 +1435,24 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 		_ = newStore.Close()
 		return start, fmt.Errorf("reconcile published ancient V2 coverage %d exceeds freezer head %d", cov, head)
 	}
+	liveTxTail := f.TransactionIndexTail()
+	liveTxCov := f.TransactionIndexCoverage()
 	newIndex, err := openTransactionIndexStoreForReload(f.datadir)
 	if err != nil {
 		_ = newStore.Close()
 		return start, fmt.Errorf("reconcile published transaction index: %w", err)
+	}
+	if newIndex.Tail() != liveTxTail {
+		gotTail := newIndex.Tail()
+		_ = newIndex.Close()
+		_ = newStore.Close()
+		return start, fmt.Errorf("reconcile transaction index tail %d != installed tail %d", gotTail, liveTxTail)
+	}
+	if newIndex.Coverage() < liveTxCov {
+		idxCov := newIndex.Coverage()
+		_ = newIndex.Close()
+		_ = newStore.Close()
+		return start, fmt.Errorf("reconcile transaction index coverage %d regressed below installed coverage %d", idxCov, liveTxCov)
 	}
 	if newIndex.Coverage() > newStore.coverage {
 		idxCov, v2Cov := newIndex.Coverage(), newStore.coverage

@@ -279,23 +279,34 @@ func (r *Runner) blockExpiryEnabled() bool {
 }
 
 func (r *Runner) blockExpiryFloor() uint64 {
+	floor, _ := r.resolveBlockExpiryFloor()
+	return floor
+}
+
+func (r *Runner) resolveBlockExpiryFloor() (uint64, error) {
 	var floor uint64
 	if r == nil {
-		return 0
+		return 0, nil
 	}
 	if r.chain != nil && r.chain.DB() != nil {
-		if tail, ok, err := rawdb.ReadChainBlockExpiryTail(r.chain.DB()); err == nil && ok && tail > floor {
+		tail, ok, err := rawdb.ReadChainBlockExpiryTail(r.chain.DB())
+		if err != nil {
+			return 0, fmt.Errorf("freezer: read chain block expiry tail: %w", err)
+		}
+		if ok && tail > floor {
 			floor = tail
 		}
 	}
 	if r.freezer != nil {
 		gotExactTail := false
 		if tailer, ok := r.freezer.(rawdb.AncientTailReader); ok {
-			if tail, err := tailer.Tail(); err == nil {
-				gotExactTail = true
-				if tail > floor {
-					floor = tail
-				}
+			tail, err := tailer.Tail()
+			if err != nil {
+				return floor, fmt.Errorf("freezer: read ancient tail for expiry floor: %w", err)
+			}
+			gotExactTail = true
+			if tail > floor {
+				floor = tail
 			}
 		}
 		if v2Tailer, ok := r.freezer.(interface{ V2Tail() uint64 }); ok {
@@ -304,19 +315,25 @@ func (r *Runner) blockExpiryFloor() uint64 {
 			}
 		}
 		if !gotExactTail {
-			if count, err := r.freezer.AncientCount(rawdbAncientBlocks); err == nil && count > floor {
+			count, err := r.freezer.AncientCount(rawdbAncientBlocks)
+			if err != nil {
+				return floor, fmt.Errorf("freezer: read ancient block count for expiry floor: %w", err)
+			}
+			if count > floor {
 				hasAtFloor, err := r.freezer.HasAncient(rawdbAncientBlocks, floor)
 				if err != nil {
 					if floor == 0 {
 						floor = 1
 					}
-				} else if !hasAtFloor {
+					return floor, fmt.Errorf("freezer: probe ancient block %d for expiry floor: %w", floor, err)
+				}
+				if !hasAtFloor {
 					lo, hi := floor+1, count
 					for lo < hi {
 						mid := lo + (hi-lo)/2
 						hasMid, mErr := r.freezer.HasAncient(rawdbAncientBlocks, mid)
 						if mErr != nil {
-							break
+							return lo, fmt.Errorf("freezer: probe ancient block %d for expiry floor: %w", mid, mErr)
 						}
 						if hasMid {
 							hi = mid
@@ -329,7 +346,7 @@ func (r *Runner) blockExpiryFloor() uint64 {
 			}
 		}
 	}
-	return floor
+	return floor, nil
 }
 
 // computeBlockExpiryTarget computes the exclusive upper bound for rolling block
@@ -1216,6 +1233,9 @@ func (r *Runner) checkCanAdvanceExpiredV2Range(from, to uint64) error {
 		return nil
 	}
 	if checker, ok := r.freezer.(interface{ HasUnresolvedV2Publication() bool }); ok {
+		if !hasStats {
+			return fmt.Errorf("freezer: store lacks writable-state inspection capability for direct expiry [%d,%d)", from, to)
+		}
 		if !matchingPendingStats && checker.HasUnresolvedV2Publication() {
 			return fmt.Errorf("freezer: %w blocks direct expiry [%d,%d)", rawdbfreezer.ErrUnresolvedV2Publication, from, to)
 		}
@@ -1299,6 +1319,9 @@ func (r *Runner) checkCanExpireV2Tail(targetTail uint64) error {
 		return nil
 	}
 	if checker, ok := r.freezer.(interface{ HasUnresolvedV2Publication() bool }); ok {
+		if !hasStats {
+			return fmt.Errorf("freezer: store lacks writable-state inspection capability for tail expiry to %d", targetTail)
+		}
 		if checker.HasUnresolvedV2Publication() {
 			return fmt.Errorf("freezer: %w blocks V2 tail expiry to %d", rawdbfreezer.ErrUnresolvedV2Publication, targetTail)
 		}

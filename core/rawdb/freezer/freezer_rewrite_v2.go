@@ -134,13 +134,14 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 			return result, err
 		}
 	}
+	expectedTables := f.configuredTableSet()
 	manifests, err := readV2Manifests(base)
 	if err != nil {
 		return result, err
 	}
 	expectedStart := installedTail
 	for _, manifest := range manifests {
-		end, err := v2ManifestEnd(manifest)
+		end, err := validateV2ManifestIdentity("", manifest)
 		if err != nil {
 			return result, fmt.Errorf("ancient V2 tx_infos rewrite: %w", err)
 		}
@@ -152,6 +153,14 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 		}
 		if end > installedCov {
 			return result, fmt.Errorf("ancient V2 tx_infos rewrite: persisted manifest [%d,%d) exceeds installed V2 coverage %d", manifest.Start, end, installedCov)
+		}
+		if len(manifest.Tables) != len(expectedTables) {
+			return result, fmt.Errorf("ancient V2 tx_infos rewrite: persisted manifest [%d,%d) table count %d != configured %d", manifest.Start, end, len(manifest.Tables), len(expectedTables))
+		}
+		for kind := range expectedTables {
+			if _, ok := manifest.Tables[kind]; !ok {
+				return result, fmt.Errorf("ancient V2 tx_infos rewrite: persisted manifest [%d,%d) missing configured table %s", manifest.Start, end, kind)
+			}
 		}
 		expectedStart = end
 	}
@@ -178,6 +187,10 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 					}
 					newStore, err := openV2Store(f.datadir)
 					if err != nil {
+						return fmt.Errorf("reload rewritten ancient V2 segment %d: %w", manifest.Start, err)
+					}
+					if err := validateV2StoreTableSet(newStore, expectedTables); err != nil {
+						_ = newStore.Close()
 						return fmt.Errorf("reload rewritten ancient V2 segment %d: %w", manifest.Start, err)
 					}
 					if newStore.coverage != installedCov || newStore.tail != installedTail {
@@ -363,6 +376,8 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 			if err := checkPersistedTailConsistent(); err != nil {
 				return err
 			}
+			wasPending := f.hasUnresolvedV2Publication()
+			wasPendingRewrite := f.hasPendingManifestRewrite()
 			f.setPendingManifestRewrite()
 			f.v2RewriteManifestsSyncPending = true
 			renamed, err := publishV2ManifestWithRenamed(base, manifest)
@@ -371,8 +386,14 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 				if !renamed {
 					f.v2RewriteManifestsSyncPending = false
 					_ = os.Remove(newPath)
-					if active, _, _ := f.getPendingTailAdvance(); !active && f.v2DurableCoverage.Load() <= installedCov {
-						f.clearPendingV2Publication()
+					if !wasPending {
+						if active, _, _ := f.getPendingTailAdvance(); !active && f.v2DurableCoverage.Load() <= installedCov {
+							f.clearPendingV2Publication()
+						}
+					} else if !wasPendingRewrite {
+						f.v2Mu.Lock()
+						f.v2PendingManifestRewrite = false
+						f.v2Mu.Unlock()
 					}
 				}
 				return fmt.Errorf("publish rewritten ancient V2 manifest %d: %w", manifest.Start, err)
@@ -380,6 +401,10 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 			f.v2RewriteManifestsSyncPending = false
 			newStore, err := openV2Store(f.datadir)
 			if err != nil {
+				return fmt.Errorf("reload rewritten ancient V2 segment %d: %w", manifest.Start, err)
+			}
+			if err := validateV2StoreTableSet(newStore, expectedTables); err != nil {
+				_ = newStore.Close()
 				return fmt.Errorf("reload rewritten ancient V2 segment %d: %w", manifest.Start, err)
 			}
 			if newStore.coverage != installedCov || newStore.tail != installedTail {
@@ -446,7 +471,7 @@ func readV2Manifests(base string) ([]v2Manifest, error) {
 		if err := json.Unmarshal(data, &manifest); err != nil {
 			return nil, fmt.Errorf("decode ancient V2 manifest %s: %w", entry.Name(), err)
 		}
-		if _, err := v2ManifestEnd(manifest); err != nil {
+		if _, err := validateV2ManifestIdentity(entry.Name(), manifest); err != nil {
 			return nil, fmt.Errorf("invalid ancient V2 manifest %s: %w", entry.Name(), err)
 		}
 		manifests = append(manifests, manifest)
