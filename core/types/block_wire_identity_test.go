@@ -159,6 +159,45 @@ func TestExtractBlockWireIdentityAllCanonicalFieldsAndFallbacks(t *testing.T) {
 	if _, _, err := IterateBlockWireIdentity(context.Background(), canonicalBlock, nil); err == nil {
 		t.Fatal("expected error for nil yield")
 	}
+
+	// P3-R18-06: Mid-iteration cancellation MUST stop before the 2nd callback on BOTH
+	// canonical wire path AND unknown-field fallback path.
+	tx1Raw := append(hashWireBytes(1, []byte{1, 2}), hashWireVarint(14, 1)...)
+	tx2Raw := append(hashWireBytes(1, []byte{3, 4}), hashWireVarint(14, 2)...)
+	twoTxCanonical := append(hashWireBlock(tx1Raw), hashWireBlock(tx2Raw)...)
+	twoTxCanonical = append(twoTxCanonical, headerWithNum(777)...)
+	twoTxFallback := append(bytes.Clone(twoTxCanonical), protowire.AppendVarint(protowire.AppendTag(nil, 31, protowire.VarintType), 9)...)
+	for _, tc := range []struct {
+		name     string
+		wire     []byte
+		wantFast bool
+	}{
+		{"canonical", twoTxCanonical, true},
+		{"unknown-field-fallback", twoTxFallback, false},
+	} {
+		t.Run("mid-iteration-cancel/"+tc.name, func(t *testing.T) {
+			_, fast, err := canonicalBlockWire(context.Background(), tc.wire)
+			if err != nil || fast != tc.wantFast {
+				t.Fatalf("canonical=%v err=%v want %v", fast, err, tc.wantFast)
+			}
+			midCtx, midCancel := context.WithCancel(context.Background())
+			defer midCancel()
+			seen := 0
+			_, _, err = IterateBlockWireIdentity(midCtx, tc.wire, func(i int, _ common.Hash) error {
+				seen++
+				if i == 0 {
+					midCancel()
+				}
+				return nil
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("%s mid-iteration cancel err = %v, want context.Canceled", tc.name, err)
+			}
+			if seen != 1 {
+				t.Fatalf("%s mid-iteration cancel callbacks = %d, want 1 (must stop before 2nd tx)", tc.name, seen)
+			}
+		})
+	}
 }
 
 func BenchmarkExtractBlockWireIdentity(b *testing.B) {

@@ -7,7 +7,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"strconv"
+	"math"
+	"unicode"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/internal/tronapi"
@@ -80,55 +81,110 @@ func (s *SolidityServer) GetBlock(_ context.Context, in *apipb.BlockReq) (*apipb
 	if !ok || err != nil {
 		return nil, status.Error(codes.InvalidArgument, "id must be legal block hash.")
 	}
-	num, ok := blockNumberFromGRPCBlockIDBytes(hashBytes)
-	if !ok {
-		return nil, status.Error(codes.InvalidArgument, "id must be legal block hash.")
-	}
 	solidNum, err := s.solidNum()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	if num > solidNum {
-		return nil, status.Error(codes.NotFound, "block not yet solidified")
+	hashNum := int64(binary.BigEndian.Uint64(hashBytes[:8]))
+	if hashNum < 0 || uint64(hashNum) > solidNum {
+		return nil, status.Error(codes.InvalidArgument, "id must be legal block hash.")
 	}
 	block, err := s.backend.GetBlockByHash(hash)
 	if err != nil {
-		return nil, grpcBlockLookupError(err, "block not found")
+		if isPrunedHistoryError(err) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+		if blockLookupNotFound(err) {
+			return &apipb.BlockExtention{}, nil
+		}
+		return nil, status.Error(codes.Internal, err.Error())
 	}
-	if block == nil {
-		return nil, status.Error(codes.NotFound, "block not found")
-	}
-	if block.Number() > solidNum {
-		return nil, status.Error(codes.NotFound, "block not yet solidified")
+	if block == nil || block.Number() > solidNum {
+		return &apipb.BlockExtention{}, nil
 	}
 	return blockToExtentionWithDetail(block, in.GetDetail()), nil
 }
 
 func (s *SolidityServer) getSolidBlockByNumber(num, solidBound uint64, detail bool) (*apipb.BlockExtention, error) {
 	if num > solidBound {
-		return nil, status.Error(codes.NotFound, "block not yet solidified")
+		return &apipb.BlockExtention{}, nil
 	}
 	block, err := s.backend.GetBlockByNumber(num)
 	if err != nil {
-		return nil, grpcBlockLookupError(err, "block not found")
+		if isPrunedHistoryError(err) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+		if blockLookupNotFound(err) {
+			return &apipb.BlockExtention{}, nil
+		}
+		return nil, status.Error(codes.Internal, err.Error())
 	}
 	if block == nil {
-		return nil, status.Error(codes.NotFound, "block not found")
+		return &apipb.BlockExtention{}, nil
 	}
 	return blockToExtentionWithDetail(block, detail), nil
 }
 
+func grpcJavaDecimalDigit(r rune) (int64, bool) {
+	if r >= '0' && r <= '9' {
+		return int64(r - '0'), true
+	}
+	if r > 0xFFFF || !unicode.IsDigit(r) {
+		return 0, false
+	}
+	ru := uint16(r)
+	for _, rng := range unicode.Digit.R16 {
+		if ru < rng.Lo {
+			break
+		}
+		if ru <= rng.Hi && rng.Stride == 1 {
+			return int64((ru - rng.Lo) % 10), true
+		}
+	}
+	return 0, false
+}
+
 // parseJavaBlockLong mirrors java-tron WalletUtil.isLong (Java Long.parseLong):
-// optional leading '+' or '-' followed by ASCII decimal digits fitting in int64.
+// optional leading '+' or '-' followed by BMP Unicode decimal digits fitting in int64.
 func parseJavaBlockLong(value string) (int64, bool) {
 	if value == "" {
 		return 0, false
 	}
-	n, err := strconv.ParseInt(value, 10, 64)
-	if err != nil {
+	neg := false
+	i := 0
+	if value[0] == '-' {
+		neg = true
+		i = 1
+	} else if value[0] == '+' {
+		i = 1
+	}
+	if i >= len(value) {
 		return 0, false
 	}
-	return n, true
+	limit := int64(-math.MaxInt64)
+	if neg {
+		limit = math.MinInt64
+	}
+	multMin := limit / 10
+	var result int64
+	for _, r := range value[i:] {
+		d, ok := grpcJavaDecimalDigit(r)
+		if !ok {
+			return 0, false
+		}
+		if result < multMin {
+			return 0, false
+		}
+		result *= 10
+		if result < limit+d {
+			return 0, false
+		}
+		result -= d
+	}
+	if neg {
+		return result, true
+	}
+	return -result, true
 }
 
 func parseGRPCBlockID(value string) (common.Hash, []byte, bool, error) {
@@ -141,13 +197,6 @@ func parseGRPCBlockID(value string) (common.Hash, []byte, bool, error) {
 		return common.Hash{}, nil, true, err
 	}
 	return common.BytesToHash(hashBytes), hashBytes, true, nil
-}
-
-func blockNumberFromGRPCBlockIDBytes(hashBytes []byte) (uint64, bool) {
-	if len(hashBytes) < 8 {
-		return 0, false
-	}
-	return binary.BigEndian.Uint64(hashBytes[:8]), true
 }
 
 func (s *SolidityServer) GetNowBlock(_ context.Context, _ *apipb.EmptyMessage) (*corepb.Block, error) {

@@ -506,13 +506,27 @@ func TestWriteBlockListResetsAnyBudgetPerBlock(t *testing.T) {
 			}
 
 			// Verify every block in writeBlockList matches single-block writeBlock byte-for-byte
-			// and unpacks the last transaction's Any payload as an object.
+			// (modulo writeBlock's Java-compatible trailing LF) and unpacks the last transaction's Any payload as an object.
+			if gotCT := listRec.Header().Get("Content-Type"); gotCT != "application/json;charset=utf-8" {
+				t.Fatalf("%s (visible=%v): writeBlockList Content-Type = %q, want application/json;charset=utf-8", tc.name, visible, gotCT)
+			}
+			if !bytes.HasSuffix(listRec.Body.Bytes(), []byte("\n")) {
+				t.Fatalf("%s (visible=%v): writeBlockList missing trailing LF", tc.name, visible)
+			}
 			for i, blk := range blocks {
 				singleRec := httptest.NewRecorder()
 				opts.writeBlock(singleRec, blk.Proto())
-				if !bytes.Equal(parsed.Block[i], singleRec.Body.Bytes()) {
+				if gotCT := singleRec.Header().Get("Content-Type"); gotCT != "application/json;charset=utf-8" {
+					t.Fatalf("%s (visible=%v) block[%d]: writeBlock Content-Type = %q, want application/json;charset=utf-8", tc.name, visible, i, gotCT)
+				}
+				singleRaw := singleRec.Body.Bytes()
+				if !bytes.HasSuffix(singleRaw, []byte("\n")) {
+					t.Fatalf("%s (visible=%v) block[%d]: writeBlock missing trailing LF", tc.name, visible, i)
+				}
+				singleTrimmed := bytes.TrimSuffix(singleRaw, []byte("\n"))
+				if !bytes.Equal(parsed.Block[i], singleTrimmed) {
 					t.Fatalf("%s (visible=%v) block[%d]: writeBlockList output differs from single writeBlock (listLen=%d singleLen=%d)",
-						tc.name, visible, i, len(parsed.Block[i]), singleRec.Body.Len())
+						tc.name, visible, i, len(parsed.Block[i]), len(singleTrimmed))
 				}
 			}
 

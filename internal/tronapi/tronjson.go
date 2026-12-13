@@ -335,6 +335,15 @@ func addTxComputedFields(txMap map[string]any, txMsg protoreflect.Message) {
 	if rawFD == nil || !txMsg.Has(rawFD) {
 		return
 	}
+	// Mirror java-tron Util.printTransactionToJSON (Util.java:302,343):
+	// raw_data always includes "contract":[] even for zero-contract transactions.
+	if rawMap, ok := txMap["raw_data"].(map[string]any); ok {
+		if _, hasContract := rawMap["contract"]; !hasContract {
+			rawMap["contract"] = []any{}
+		}
+	} else {
+		txMap["raw_data"] = map[string]any{"contract": []any{}}
+	}
 	rawMsg := txMsg.Get(rawFD).Message().Interface()
 	rawBytes, err := proto.Marshal(rawMsg)
 	if err != nil {
@@ -483,16 +492,122 @@ func encodeOrderedProposalCreateContract(owner common.Address, params []orderedI
 }
 
 // MarshalBroadcastResult creates a java-tron compatible broadcast response.
-// Mirrors BroadcastServlet.java:58-61: successful broadcasts emit only
-// {"result":true,"txid":"..."} (proto3 omits default SUCCESS code and empty message).
+// Mirrors BroadcastServlet.java:58-61 (JsonFormat.printToString(Return, visible)
+// + txid): proto3 omits default result=false on failure and default code=SUCCESS
+// / empty message on success.
 func MarshalBroadcastResult(success bool, txID string, errMsg string) ([]byte, error) {
-	result := map[string]any{
-		"result": success,
-		"txid":   txID,
+	if success {
+		return marshalBroadcastResultVisible(true, txID, "", "", false)
 	}
-	if !success {
-		result["code"] = "OTHER_ERROR"
-		result["message"] = hex.EncodeToString([]byte(errMsg))
+	return marshalBroadcastResultVisible(false, txID, "OTHER_ERROR", errMsg, false)
+}
+
+func marshalBroadcastResultVisible(success bool, txID string, code string, errMsg string, visible bool) ([]byte, error) {
+	result := map[string]any{
+		"txid": txID,
+	}
+	if success {
+		result["result"] = true
+	} else {
+		if code != "" {
+			result["code"] = code
+		}
+		if errMsg != "" {
+			result["message"] = formatHTTPResultMessage(errMsg, visible)
+		}
 	}
 	return json.Marshal(result)
+}
+
+// marshalJavaJsonFormatString mirrors java-tron JsonFormat.printToString(msg, selfType)
+// (JsonFormat.java:171-463): fields sorted by proto field number, `": "` after
+// field names, `","` between fields, NO google.protobuf.Any unpacking (so Any.value
+// prints as hex, matching BroadcastHexServlet.java:54).
+func marshalJavaJsonFormatString(msg protoreflect.Message, selfType bool) string {
+	var buf []byte
+	buf = appendJavaJsonFormatMessage(buf, msg, selfType)
+	return string(buf)
+}
+
+func appendJavaJsonFormatMessage(buf []byte, msg protoreflect.Message, selfType bool) []byte {
+	type fieldEntry struct {
+		fd  protoreflect.FieldDescriptor
+		val protoreflect.Value
+	}
+	var entries []fieldEntry
+	msg.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		entries = append(entries, fieldEntry{fd: fd, val: v})
+		return true
+	})
+	// Sort by protobuf field number (matching Java TreeMap<FieldDescriptor, Object>).
+	for i := 1; i < len(entries); i++ {
+		for j := i; j > 0 && entries[j].fd.Number() < entries[j-1].fd.Number(); j-- {
+			entries[j], entries[j-1] = entries[j-1], entries[j]
+		}
+	}
+	buf = append(buf, '{')
+	for i, e := range entries {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = appendJSONString(buf, string(e.fd.Name()))
+		buf = append(buf, ':', ' ')
+		if e.fd.IsList() {
+			list := e.val.List()
+			buf = append(buf, '[')
+			for k := 0; k < list.Len(); k++ {
+				if k > 0 {
+					buf = append(buf, ',')
+				}
+				buf = appendJavaJsonFormatFieldValue(buf, e.fd, list.Get(k), selfType)
+			}
+			buf = append(buf, ']')
+		} else {
+			buf = appendJavaJsonFormatFieldValue(buf, e.fd, e.val, selfType)
+		}
+	}
+	buf = append(buf, '}')
+	return buf
+}
+
+func appendJavaJsonFormatFieldValue(buf []byte, fd protoreflect.FieldDescriptor, val protoreflect.Value, selfType bool) []byte {
+	switch fd.Kind() {
+	case protoreflect.BoolKind:
+		return strconv.AppendBool(buf, val.Bool())
+	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind,
+		protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
+		return strconv.AppendInt(buf, val.Int(), 10)
+	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind,
+		protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		return strconv.AppendUint(buf, val.Uint(), 10)
+	case protoreflect.FloatKind:
+		return strconv.AppendFloat(buf, val.Float(), 'g', -1, 32)
+	case protoreflect.DoubleKind:
+		return strconv.AppendFloat(buf, val.Float(), 'g', -1, 64)
+	case protoreflect.StringKind:
+		return appendJSONString(buf, val.String())
+	case protoreflect.BytesKind:
+		b := val.Bytes()
+		if selfType {
+			fullName := fd.FullName()
+			if isVisibleNameStringField(fullName) {
+				return appendJSONString(buf, string(b))
+			}
+			name := string(fd.Name())
+			if len(b) == 21 && b[0] == common.AddressPrefixMainnet &&
+				(name == "address" || strings.HasSuffix(name, "_address") || name == "vote_address" || name == "approved_list" || name == "approvals") {
+				return appendJSONString(buf, crypto.AddressToBase58(common.BytesToAddress(b)))
+			}
+		}
+		return appendHexJSONString(buf, b)
+	case protoreflect.EnumKind:
+		if ed := fd.Enum().Values().ByNumber(val.Enum()); ed != nil {
+			return appendJSONString(buf, string(ed.Name()))
+		}
+		return strconv.AppendInt(buf, int64(val.Enum()), 10)
+	case protoreflect.MessageKind, protoreflect.GroupKind:
+		return appendJavaJsonFormatMessage(buf, val.Message(), selfType)
+	default:
+		return appendJSONString(buf, fmt.Sprint(val.Interface()))
+	}
 }

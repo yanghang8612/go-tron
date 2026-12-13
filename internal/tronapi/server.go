@@ -37,9 +37,11 @@ type ServerOptions struct {
 }
 
 type Server struct {
+	mu         sync.Mutex
 	httpServer *http.Server
 	api        *API
 	listener   net.Listener
+	started    bool
 }
 
 func NewServer(backend Backend, port int) *Server {
@@ -74,11 +76,18 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 			return
 		}
 		if r.Body != nil {
-			var tracker *chunkBoundaryState
-			if r.ContentLength < 0 {
+			var (
+				tracker  *chunkBoundaryState
+				reqState *chunkedReqState
+			)
+			if r.ContentLength < 0 && len(r.TransferEncoding) > 0 && strings.EqualFold(r.TransferEncoding[0], "chunked") {
 				tracker, _ = r.Context().Value(chunkBoundaryCtxKey{}).(*chunkBoundaryState)
+				reqState = tracker.claimNextRequest()
+				if reqState != nil {
+					defer tracker.retireRequest(reqState)
+				}
 			}
-			r.Body = &requestSizeLimitReadCloser{rc: r.Body, limit: maxReqBytes, tracker: tracker}
+			r.Body = &requestSizeLimitReadCloser{rc: r.Body, limit: maxReqBytes, tracker: tracker, reqState: reqState}
 		}
 		inner.ServeHTTP(w, r)
 	})
@@ -110,25 +119,41 @@ func (s *Server) Handler() http.Handler {
 // ListenAddr returns the actual bind address after Start. It is useful for
 // tests that start the server on port 0.
 func (s *Server) ListenAddr() string {
-	if s == nil || s.listener == nil {
+	if s == nil {
 		return ""
 	}
-	return s.listener.Addr().String()
+	s.mu.Lock()
+	ln := s.listener
+	s.mu.Unlock()
+	if ln == nil {
+		return ""
+	}
+	return ln.Addr().String()
 }
 
 func (s *Server) Start() error {
+	s.mu.Lock()
+	if s.started {
+		s.mu.Unlock()
+		return errors.New("http server already started")
+	}
 	ln, err := net.Listen("tcp", s.httpServer.Addr)
 	if err != nil {
+		s.mu.Unlock()
 		return fmt.Errorf("http listen: %w", err)
 	}
-	s.listener = &chunkObservingListener{Listener: ln}
-	addr := ln.Addr().String()
+	wrapped := &chunkObservingListener{Listener: ln}
+	s.listener = wrapped
+	s.started = true
+	s.mu.Unlock()
+
+	addr := wrapped.Addr().String()
 	log.Info("HTTP API listening", "addr", addr)
-	go func() {
-		if err := s.httpServer.Serve(s.listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	go func(l net.Listener) {
+		if err := s.httpServer.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("HTTP API serve failed", "addr", addr, "err", err)
 		}
-	}()
+	}(wrapped)
 	return nil
 }
 
@@ -174,9 +199,24 @@ const (
 	chunkObsTrailers
 )
 
+const (
+	maxObservedChunksPerReq = 4096
+	maxPendingChunkedReqs   = 64
+)
+
+type chunkedReqState struct {
+	chunks     []int64 // wire chunk sizes observed for this request; 0 marks chunked EOF
+	head       int     // read cursor into chunks
+	complete   bool    // observer finished terminal 0-chunk + trailers for this request
+	retired    bool    // middleware finished this request; discard remaining wire chunks for it
+	overflowed bool    // unconsumed chunk queue exceeded bound; fall back for this request only
+}
+
 // chunkBoundaryState passively observes HTTP/1.1 chunk sizes on a TCP connection
-// without modifying or buffering bytes, so requestSizeLimitReadCloser can bound
-// each chunked Read to exact wire chunk boundaries (matching Jetty HttpInput).
+// without modifying or buffering bytes, associating observations per chunked
+// request so requestSizeLimitReadCloser can bound each chunked Read to exact
+// wire chunk boundaries across keep-alive, pipelining, early rejection, and
+// post-limit draining (matching Jetty HttpInput).
 type chunkBoundaryState struct {
 	mu           sync.Mutex
 	phase        int
@@ -184,10 +224,11 @@ type chunkBoundaryState struct {
 	reqChunked   bool
 	reqFixedCL   int64
 	bodyRem      int64
-	chunks       []int64 // wire chunk sizes for chunked bodies; 0 marks chunked EOF
 	desynced     bool
 	sawCR        bool
 	firstHdrLine bool
+	activeObs    *chunkedReqState
+	pendingReqs  []*chunkedReqState
 }
 
 func (s *chunkBoundaryState) observe(p []byte) {
@@ -209,7 +250,20 @@ func (s *chunkBoundaryState) observe(p []byte) {
 				}
 				if len(line) == 0 {
 					s.lineBuf = s.lineBuf[:0]
+					if !s.firstHdrLine {
+						// Ignore RFC 7230 §3.5 empty lines prior to the request-line.
+						continue
+					}
 					if s.reqChunked {
+						if len(s.pendingReqs) >= maxPendingChunkedReqs {
+							s.desynced = true
+							s.activeObs = nil
+							s.pendingReqs = nil
+							return
+						}
+						req := &chunkedReqState{}
+						s.activeObs = req
+						s.pendingReqs = append(s.pendingReqs, req)
 						s.phase = chunkObsChunkSize
 					} else if s.reqFixedCL > 0 {
 						s.bodyRem = s.reqFixedCL
@@ -240,6 +294,8 @@ func (s *chunkBoundaryState) observe(p []byte) {
 			} else {
 				if len(s.lineBuf) >= maxObsLine {
 					s.desynced = true
+					s.activeObs = nil
+					s.pendingReqs = nil
 					return
 				}
 				s.lineBuf = append(s.lineBuf, b)
@@ -265,9 +321,19 @@ func (s *chunkBoundaryState) observe(p []byte) {
 				sz, err := strconv.ParseInt(line, 16, 64)
 				if err != nil || sz < 0 {
 					s.desynced = true
+					s.activeObs = nil
+					s.pendingReqs = nil
 					return
 				}
-				s.chunks = append(s.chunks, sz)
+				if req := s.activeObs; req != nil && !req.retired && !req.overflowed {
+					if len(req.chunks)-req.head >= maxObservedChunksPerReq {
+						req.overflowed = true
+						req.chunks = nil
+						req.head = 0
+					} else {
+						req.chunks = append(req.chunks, sz)
+					}
+				}
 				if sz == 0 {
 					s.phase = chunkObsTrailers
 				} else {
@@ -277,6 +343,8 @@ func (s *chunkBoundaryState) observe(p []byte) {
 			} else {
 				if len(s.lineBuf) >= maxObsLine {
 					s.desynced = true
+					s.activeObs = nil
+					s.pendingReqs = nil
 					return
 				}
 				s.lineBuf = append(s.lineBuf, b)
@@ -294,9 +362,29 @@ func (s *chunkBoundaryState) observe(p []byte) {
 		case chunkObsChunkCRLF:
 			b := p[i]
 			i++
-			if b == '\n' {
-				s.phase = chunkObsChunkSize
+			if !s.sawCR {
+				if b == '\r' {
+					s.sawCR = true
+					continue
+				}
+				if b == '\n' {
+					s.phase = chunkObsChunkSize
+					continue
+				}
+				s.desynced = true
+				s.activeObs = nil
+				s.pendingReqs = nil
+				return
 			}
+			if b == '\n' {
+				s.sawCR = false
+				s.phase = chunkObsChunkSize
+				continue
+			}
+			s.desynced = true
+			s.activeObs = nil
+			s.pendingReqs = nil
+			return
 		case chunkObsTrailers:
 			b := p[i]
 			i++
@@ -307,11 +395,17 @@ func (s *chunkBoundaryState) observe(p []byte) {
 				}
 				s.lineBuf = s.lineBuf[:0]
 				if len(line) == 0 {
+					if s.activeObs != nil {
+						s.activeObs.complete = true
+						s.activeObs = nil
+					}
 					s.phase = chunkObsHeaders
 				}
 			} else {
 				if len(s.lineBuf) >= maxObsLine {
 					s.desynced = true
+					s.activeObs = nil
+					s.pendingReqs = nil
 					return
 				}
 				s.lineBuf = append(s.lineBuf, b)
@@ -320,31 +414,61 @@ func (s *chunkBoundaryState) observe(p []byte) {
 	}
 }
 
-func (s *chunkBoundaryState) popChunkSize() (int64, bool, bool) {
+func (s *chunkBoundaryState) claimNextRequest() *chunkedReqState {
 	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.desynced || len(s.pendingReqs) == 0 {
+		return nil
+	}
+	req := s.pendingReqs[0]
+	s.pendingReqs[0] = nil
+	s.pendingReqs = s.pendingReqs[1:]
+	if len(s.pendingReqs) == 0 {
+		s.pendingReqs = nil
+	}
+	return req
+}
+
+func (s *chunkBoundaryState) retireRequest(req *chunkedReqState) {
+	if s == nil || req == nil {
+		return
+	}
+	s.mu.Lock()
+	req.retired = true
+	req.chunks = nil
+	req.head = 0
+	s.mu.Unlock()
+}
+
+func (s *chunkBoundaryState) popChunkSize(req *chunkedReqState) (int64, bool, bool) {
+	if s == nil || req == nil {
 		return 0, false, true
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.desynced {
+	if s.desynced || req.overflowed || req.retired {
 		return 0, false, true
 	}
-	if len(s.chunks) == 0 {
+	if req.head >= len(req.chunks) {
+		if req.complete {
+			return 0, true, false
+		}
 		return 0, false, false
 	}
-	sz := s.chunks[0]
-	s.chunks = s.chunks[1:]
-	return sz, true, false
-}
-
-func (s *chunkBoundaryState) markDesynced() {
-	if s == nil {
-		return
+	sz := req.chunks[req.head]
+	req.head++
+	if req.head >= len(req.chunks) {
+		req.chunks = req.chunks[:0]
+		req.head = 0
+	} else if req.head >= 64 {
+		n := copy(req.chunks, req.chunks[req.head:])
+		req.chunks = req.chunks[:n]
+		req.head = 0
 	}
-	s.mu.Lock()
-	s.desynced = true
-	s.chunks = nil
-	s.mu.Unlock()
+	return sz, true, false
 }
 
 type chunkBoundaryConn struct {
@@ -366,6 +490,7 @@ type requestSizeLimitReadCloser struct {
 	read     int64
 	exceeded *jettyBadMessageError
 	tracker  *chunkBoundaryState
+	reqState *chunkedReqState
 	chunkRem int64
 	chunkEOF bool
 }
@@ -390,11 +515,11 @@ func (r *requestSizeLimitReadCloser) Read(p []byte) (int, error) {
 		n   int
 		err error
 	)
-	if r.tracker != nil && !r.chunkEOF && len(buf) > 0 {
+	if r.tracker != nil && r.reqState != nil && !r.chunkEOF && len(buf) > 0 {
 		if r.chunkRem == 0 {
-			sz, ok, desynced := r.tracker.popChunkSize()
-			if desynced {
-				r.tracker = nil
+			sz, ok, fallback := r.tracker.popChunkSize(r.reqState)
+			if fallback {
+				r.reqState = nil
 			} else if ok {
 				if sz == 0 {
 					r.chunkEOF = true
@@ -410,8 +535,8 @@ func (r *requestSizeLimitReadCloser) Read(p []byte) (int, error) {
 				n = n1
 				err = err1
 				if n1 > 0 {
-					if sz2, ok2, desynced2 := r.tracker.popChunkSize(); desynced2 {
-						r.tracker = nil
+					if sz2, ok2, fallback2 := r.tracker.popChunkSize(r.reqState); fallback2 {
+						r.reqState = nil
 					} else if ok2 {
 						if sz2 == 0 {
 							r.chunkEOF = true
@@ -433,7 +558,7 @@ func (r *requestSizeLimitReadCloser) Read(p []byte) (int, error) {
 							r.chunkRem = 0
 						}
 					}
-				} else if sz2, ok2, _ := r.tracker.popChunkSize(); ok2 && sz2 == 0 {
+				} else if sz2, ok2, _ := r.tracker.popChunkSize(r.reqState); ok2 && sz2 == 0 {
 					r.chunkEOF = true
 				}
 				goto accountBytes
@@ -461,7 +586,11 @@ accountBytes:
 				reason: fmt.Sprintf("Request body is too large: %d>%d", total, r.limit),
 				limit:  r.limit,
 			}
-			r.tracker.markDesynced()
+			// Retire only this request's chunk queue; keep connection observation
+			// intact so subsequent keep-alive requests after net/http drains the
+			// remainder of this body continue to track exact wire chunk boundaries.
+			r.tracker.retireRequest(r.reqState)
+			r.reqState = nil
 			return 0, r.exceeded
 		}
 		r.read += int64(n)

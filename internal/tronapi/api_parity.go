@@ -20,6 +20,7 @@ import (
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -121,7 +122,10 @@ func (api *API) handleGetBlockAtBound(w http.ResponseWriter, r *http.Request, bo
 				return
 			}
 			visible = jsonObj != nil && jsonObj.getJavaVisible()
-			if jsonObj != nil {
+			// Mirror java-tron GetBlockServlet.buildRequest (GetBlockServlet.java:68):
+			// !Strings.isNullOrEmpty(params) invokes JsonFormat.merge even on whitespace-only
+			// bodies like " " (yielding "1:2: Expected \"{\"."), while empty "" selects head.
+			if len(bodyJSON) > 0 {
 				merged, mergeErr := mergeBlockReqJSON(bodyJSON)
 				if mergeErr != nil {
 					writeHTTPProcessError(w, mergeErr)
@@ -154,9 +158,9 @@ func (api *API) handleGetBlockAtBound(w http.ResponseWriter, r *http.Request, bo
 		} else {
 			block = api.backend.CurrentBlock()
 		}
-	} else if num, numErr := strconv.ParseInt(idOrNum, 10, 64); numErr == nil {
-		// Mirror java-tron Wallet.java:4798-4808 (WalletUtil.isLong -> Long.parseLong):
-		// accepts "+11", "11", "2", "0"; rejects negative numbers.
+	} else if num, ok := parseJavaBlockLong(idOrNum); ok {
+		// Mirror java-tron Wallet.java:4798-4811 (WalletUtil.isLong -> Long.parseLong):
+		// accepts "+11", "11", "2", "0", and Unicode decimal digits (e.g. "２"); rejects negative numbers.
 		if num < 0 {
 			writeHTTPProcessError(w, newJavaHTTPException("java.lang.IllegalArgumentException", "num must be non-positive number.", true))
 			return
@@ -166,10 +170,16 @@ func (api *API) handleGetBlockAtBound(w http.ResponseWriter, r *http.Request, bo
 			writeJavaServletJSON(w, []byte("{}"))
 			return
 		}
+		if !hasBound {
+			if cur := api.backend.CurrentBlock(); cur != nil && uNum > cur.Number() {
+				writeJavaServletJSON(w, []byte("{}"))
+				return
+			}
+		}
 		block, err = api.backend.GetBlockByNumber(uNum)
 	} else {
-		// Mirror java-tron Wallet.java:4810-4829: non-numeric selector must be an
-		// exact 64-hex block hash (no "latest"/"earliest" aliases).
+		// Mirror java-tron Wallet.java:4812-4831: non-numeric selector must be an
+		// exact 64-hex block hash whose signed 64-bit height prefix satisfies 0 <= num <= head.
 		if len(idOrNum) != common.HashLength*2 {
 			writeHTTPProcessError(w, newJavaHTTPException("java.lang.IllegalArgumentException", "id must be legal block hash.", true))
 			return
@@ -179,10 +189,15 @@ func (api *API) handleGetBlockAtBound(w http.ResponseWriter, r *http.Request, bo
 			writeHTTPProcessError(w, newJavaHTTPException("java.lang.IllegalArgumentException", "id must be legal block hash.", true))
 			return
 		}
-		// TRON block hashes carry the big-endian block number in bytes [0:8],
-		// allowing an O(1) bound check before hitting storage.
-		if hasBound && binary.BigEndian.Uint64(hashBytes[:8]) > bound {
-			writeJavaServletJSON(w, []byte("{}"))
+		var headNum uint64
+		if hasBound {
+			headNum = bound
+		} else if cur := api.backend.CurrentBlock(); cur != nil {
+			headNum = cur.Number()
+		}
+		hashNum := int64(binary.BigEndian.Uint64(hashBytes[:8]))
+		if hashNum < 0 || uint64(hashNum) > headNum {
+			writeHTTPProcessError(w, newJavaHTTPException("java.lang.IllegalArgumentException", "id must be legal block hash.", true))
 			return
 		}
 		block, err = api.backend.GetBlockByHash(common.BytesToHash(hashBytes))
@@ -242,27 +257,40 @@ func (api *API) handleGetBlockByLatestNumAtBound(w http.ResponseWriter, r *http.
 			num = parsed
 		}
 	} else {
-		raw, readErr := api.readDecodedJavaServletBody(r)
-		if readErr != nil {
-			writeReadBodyError(w, readErr)
-			return
+		// Mirror java-tron GetBlockByLatestNumServlet.doPost (GetBlockByLatestNumServlet.java:34-43):
+		// read/decode POST body via PostParams (never inspecting query params on POST) and
+		// reject non-object JSON (e.g. "[]") with HTTP 200 INVALID JSON body.
+		if r.Body != nil && r.Body != http.NoBody {
+			raw, readErr := api.readDecodedJavaServletBody(r)
+			if readErr != nil {
+				writeReadBodyError(w, readErr)
+				return
+			}
+			bodyJSON, paramErr := decodeHTTPPostParams(r, raw)
+			if paramErr != nil {
+				writeHTTPProcessError(w, paramErr)
+				return
+			}
+			jsonObj, parseErr := parseJavaJSONObjectForVisiblePost(bodyJSON)
+			if parseErr != nil {
+				writeHTTPProcessError(w, parseErr)
+				return
+			}
+			if jsonObj != nil {
+				visible = jsonObj.getJavaVisible()
+				parsed, _, numErr := extractJavaJSONInt64Field(jsonObj, "num")
+				if numErr != nil {
+					writeHTTPProcessError(w, numErr)
+					return
+				}
+				num = parsed
+			}
 		}
-		var body struct {
-			Num     int64 `json:"num"`
-			Visible bool  `json:"visible"`
-		}
-		if err := json.Unmarshal(raw, &body); err != nil {
-			writeJSONError(w, http.StatusBadRequest, errors.New("invalid request"))
-			return
-		}
-		num = body.Num
-		visible = body.Visible
 	}
 
 	// java-tron GetBlockByLatestNumServlet: num > 0 && num < 100
 	if num <= 0 || num >= httpBlockLimitNum {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte("{}"))
+		writeJavaServletJSON(w, []byte("{}"))
 		return
 	}
 
@@ -390,6 +418,94 @@ func (api *API) handleGetCanDelegatedMaxSize(w http.ResponseWriter, r *http.Requ
 	w.Write(data)
 }
 
+// decodeJavaHexString mirrors java-tron ByteArray.fromHexString (ByteArray.java:46-57)
+// + BouncyCastle Hex.decode: strips ONLY lowercase "0x" (NOT "0X"), left-pads
+// odd-length raw string with "0", and ignores ASCII whitespace (' ', '\t', '\r', '\n').
+func decodeJavaHexString(data string) ([]byte, error) {
+	if data == "" {
+		return nil, nil
+	}
+	if strings.HasPrefix(data, "0x") {
+		data = data[2:]
+	}
+	if len(data)%2 != 0 {
+		data = "0" + data
+	}
+	// Strip BouncyCastle ignored whitespace bytes (' ', '\t', '\r', '\n').
+	cleaned := make([]byte, 0, len(data))
+	for i := 0; i < len(data); i++ {
+		switch data[i] {
+		case ' ', '\t', '\r', '\n':
+			continue
+		default:
+			cleaned = append(cleaned, data[i])
+		}
+	}
+	if len(cleaned)%2 != 0 {
+		return nil, errors.New("invalid hex string length")
+	}
+	out := make([]byte, hex.DecodedLen(len(cleaned)))
+	if _, err := hex.Decode(out, cleaned); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// checkJavaProtobufAdmission mirrors java-tron ProtobufAdmissionGuard.checkTransaction
+// (ProtobufAdmissionGuard.java:34-137): rejects malformed protobuf wire bytes (incl.
+// zero tag "00"), legacy group wire types, depth > 32, and > 50,000 field occurrences.
+func checkJavaProtobufAdmission(raw []byte) error {
+	const (
+		maxOccurrences = 50000
+		maxDepth       = 32
+	)
+	used := 0
+	var scan func(b []byte, desc protoreflect.MessageDescriptor, depth int) error
+	scan = func(b []byte, desc protoreflect.MessageDescriptor, depth int) error {
+		if depth > maxDepth {
+			return errors.New("too deep")
+		}
+		for len(b) > 0 {
+			num, wt, n := protowire.ConsumeTag(b)
+			if n < 0 {
+				return errors.New("malformed tag")
+			}
+			used++
+			if used > maxOccurrences {
+				return errors.New("over budget")
+			}
+			if wt == protowire.StartGroupType || wt == protowire.EndGroupType {
+				return errors.New("group wire type")
+			}
+			b = b[n:]
+			var childDesc protoreflect.MessageDescriptor
+			if wt == protowire.BytesType && desc != nil {
+				if fd := desc.Fields().ByNumber(num); fd != nil && fd.Kind() == protoreflect.MessageKind {
+					childDesc = fd.Message()
+				}
+			}
+			if childDesc != nil {
+				sub, m := protowire.ConsumeBytes(b)
+				if m < 0 {
+					return errors.New("malformed length-delimited field")
+				}
+				b = b[m:]
+				if err := scan(sub, childDesc, depth+1); err != nil {
+					return err
+				}
+				continue
+			}
+			m := protowire.ConsumeFieldValue(num, wt, b)
+			if m < 0 {
+				return errors.New("malformed field value")
+			}
+			b = b[m:]
+		}
+		return nil
+	}
+	return scan(raw, (&corepb.Transaction{}).ProtoReflect().Descriptor(), 1)
+}
+
 // ── /wallet/broadcasthex ─────────────────────────────────────────────────────
 
 func (api *API) broadcastHex(w http.ResponseWriter, r *http.Request) {
@@ -397,7 +513,7 @@ func (api *API) broadcastHex(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	// Mirror java-tron BroadcastHexServlet.java:30-49: validate Content-Type charset
+	// Mirror java-tron BroadcastHexServlet.java:30-60: validate Content-Type charset
 	// and read transport-bounded bytes directly WITHOUT Util.checkBodySize on decoded UTF-8.
 	cs, csErr := resolveJavaServletCharset(r)
 	if csErr != nil {
@@ -410,55 +526,51 @@ func (api *API) broadcastHex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rawBody := decodeJavaServletBodyWithCharset(cs, rawWire)
-	if _, err := parseJavaJSONObject(rawBody); err != nil {
-		writeHTTPProcessError(w, invalidJSONBodyErr())
-		return
-	}
-	var body struct {
-		Transaction string `json:"transaction"`
-	}
-	if err := json.Unmarshal(rawBody, &body); err != nil {
-		writeHTTPProcessError(w, invalidJSONBodyErr())
-		return
-	}
-	txHex := strings.TrimSpace(body.Transaction)
-	if txHex == "" {
-		writeJSONError(w, http.StatusBadRequest, errors.New("transaction hex required"))
-		return
-	}
-	// Mirror java-tron ByteArray.fromHexString (ByteArray.java:50-56):
-	// strip optional "0x" prefix and left-pad odd-length hex with "0".
-	txHex = strings.TrimPrefix(strings.TrimPrefix(txHex, "0x"), "0X")
-	if len(txHex)%2 != 0 {
-		txHex = "0" + txHex
-	}
-	raw, err := hex.DecodeString(txHex)
+	jsonObj, err := parseJavaJSONObject(rawBody)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, errors.New("invalid transaction hex"))
+		writeHTTPProcessError(w, invalidJSONBodyErr())
+		return
+	}
+	txHex, hasTx := jsonObj.getJavaString("transaction")
+	var raw []byte
+	if hasTx {
+		raw, err = decodeJavaHexString(txHex)
+		if err != nil {
+			writeHTTPProcessError(w, newJavaHTTPException("org.bouncycastle.util.encoders.DecoderException", err.Error(), false))
+			return
+		}
+	}
+	if err := checkJavaProtobufAdmission(raw); err != nil {
+		writeHTTPProcessError(w, newJavaHTTPException("org.tron.core.admission.ProtobufAdmissionException",
+			"transaction rejected by admission check", true))
 		return
 	}
 	var pbTx corepb.Transaction
-	if err := proto.Unmarshal(raw, &pbTx); err != nil || pbTx.RawData == nil {
-		writeJSONError(w, http.StatusBadRequest, errors.New("invalid transaction protobuf"))
+	if err := proto.Unmarshal(raw, &pbTx); err != nil {
+		writeHTTPProcessError(w, newJavaHTTPException("com.google.protobuf.InvalidProtocolBufferException", err.Error(), false))
 		return
 	}
-	rawDataBytes, err := proto.Marshal(pbTx.RawData)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err)
-		return
+	var rawDataBytes []byte
+	if pbTx.RawData != nil {
+		rawDataBytes, err = proto.Marshal(pbTx.RawData)
+		if err != nil {
+			writeHTTPProcessError(w, newJavaHTTPException("java.lang.RuntimeException", err.Error(), false))
+			return
+		}
 	}
 	h := sha256.Sum256(rawDataBytes)
 	txID := hex.EncodeToString(h[:])
 	tx := types.NewTransactionFromPB(&pbTx)
 
 	// Mirror java-tron BroadcastHexServlet.java:50-57:
-	//   - transaction uses JsonFormat.printToString(transaction, true) (structured raw_data,
-	//     no injected computed txID/raw_data_hex);
+	//   - transaction uses JsonFormat.printToString(transaction, true) verbatim (proto
+	//     field-number order, ": " spacing, raw hex Any.value without unpacking, no
+	//     computed txID/raw_data_hex);
 	//   - message is raw UTF-8 (result.getMessage().toStringUtf8()), NOT hex-encoded.
-	txJSONBytes, _ := json.Marshal(responseTronJSON(w).withVisible(true).marshalMessage(pbTx.ProtoReflect()))
+	txJSONStr := marshalJavaJsonFormatString(pbTx.ProtoReflect(), true)
 	resp := map[string]any{
 		"txid":        txID,
-		"transaction": string(txJSONBytes),
+		"transaction": txJSONStr,
 	}
 
 	if err := api.backend.ValidateTransaction(tx); err != nil {
@@ -724,6 +836,16 @@ func parsePQAuthSigsJSON(raw []json.RawMessage) ([]*corepb.PQAuthSig, error) {
 	return out, nil
 }
 
+// contractSizeNotEqualToOneError mirrors java-tron ContractSizeNotEqualToOneException
+// raised by Util.packTransaction when raw_data.contract has more than 1 entry.
+type contractSizeNotEqualToOneError struct {
+	count int
+}
+
+func (e *contractSizeNotEqualToOneError) Error() string {
+	return fmt.Sprintf("contract size should be exactly 1, this is extend feature ,actual :%d", e.count)
+}
+
 func (api *API) decodeHTTPTransactionBody(r *http.Request) (*corepb.Transaction, []byte, bool, error) {
 	raw, err := api.readDecodedJavaServletBody(r)
 	if err != nil {
@@ -733,17 +855,19 @@ func (api *API) decodeHTTPTransactionBody(r *http.Request) (*corepb.Transaction,
 	if err != nil {
 		return nil, nil, false, err
 	}
-	if _, err := parseJavaJSONObject(bodyJSON); err != nil {
+	jsonObj, err := parseJavaJSONObject(bodyJSON)
+	if err != nil {
 		return nil, nil, false, invalidJSONBodyErr()
 	}
+	visible := jsonObj.getJavaVisible()
 	var envelope struct {
 		RawData   json.RawMessage   `json:"raw_data"`
 		Signature []string          `json:"signature"`
+		Ret       []json.RawMessage `json:"ret"`
 		PqAuthSig []json.RawMessage `json:"pq_auth_sig"`
-		Visible   bool              `json:"visible"`
 	}
 	if err := json.Unmarshal(bodyJSON, &envelope); err != nil {
-		return nil, nil, false, invalidJSONBodyErr()
+		return nil, nil, visible, invalidJSONBodyErr()
 	}
 
 	// Mirror java-tron Util.packTransaction (Util.java:358-425):
@@ -751,35 +875,64 @@ func (api *API) decodeHTTPTransactionBody(r *http.Request) (*corepb.Transaction,
 	// protobuf transaction from raw_data, ignoring raw_data_hex.
 	trimmedRaw := bytes.TrimSpace(envelope.RawData)
 	if len(trimmedRaw) == 0 || bytes.Equal(trimmedRaw, []byte("null")) {
-		return nil, nil, envelope.Visible, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
+		return nil, nil, visible, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
 			"Field 'raw_data' is missing", true)
 	}
-	rawData, err := decodeStructuredTransactionRaw(trimmedRaw, envelope.Visible)
+	rawData, err := decodeStructuredTransactionRaw(trimmedRaw, visible)
 	if err != nil {
-		return nil, nil, envelope.Visible, err
+		return nil, nil, visible, err
 	}
 	rawBytes, err := (proto.MarshalOptions{Deterministic: true}).Marshal(rawData)
 	if err != nil {
-		return nil, nil, envelope.Visible, err
+		return nil, nil, visible, err
 	}
 
 	sigs := make([][]byte, 0, len(envelope.Signature))
 	for _, s := range envelope.Signature {
-		sigBytes, err := hex.DecodeString(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(s), "0x"), "0X"))
+		sigBytes, err := decodeJavaHexString(s)
 		if err != nil {
-			return nil, nil, envelope.Visible, errors.New("invalid signature hex")
+			return nil, nil, visible, errors.New("invalid signature hex")
 		}
 		sigs = append(sigs, sigBytes)
 	}
+
+	var rets []*corepb.Transaction_Result
+	if len(envelope.Ret) > 0 {
+		retDesc := (&corepb.Transaction_Result{}).ProtoReflect().Descriptor()
+		rets = make([]*corepb.Transaction_Result, 0, len(envelope.Ret))
+		for _, rj := range envelope.Ret {
+			dec := json.NewDecoder(bytes.NewReader(rj))
+			dec.UseNumber()
+			var rm map[string]any
+			if err := dec.Decode(&rm); err != nil || rm == nil {
+				return nil, nil, visible, invalidJSONBodyErr()
+			}
+			normRet, err := normalizeProtoJSONBytesFields(rm, retDesc, visible)
+			if err != nil {
+				return nil, nil, visible, err
+			}
+			rb, err := json.Marshal(normRet)
+			if err != nil {
+				return nil, nil, visible, err
+			}
+			var res corepb.Transaction_Result
+			if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(rb, &res); err != nil {
+				return nil, nil, visible, fmt.Errorf("invalid ret entry: %w", err)
+			}
+			rets = append(rets, &res)
+		}
+	}
+
 	pqSigs, err := parsePQAuthSigsJSON(envelope.PqAuthSig)
 	if err != nil {
-		return nil, nil, envelope.Visible, err
+		return nil, nil, visible, err
 	}
 	return &corepb.Transaction{
 		RawData:   rawData,
 		Signature: sigs,
+		Ret:       rets,
 		PqAuthSig: pqSigs,
-	}, rawBytes, envelope.Visible, nil
+	}, rawBytes, visible, nil
 }
 
 func decodeStructuredTransactionRaw(rawJSON []byte, visible bool) (*corepb.TransactionRaw, error) {
@@ -793,6 +946,15 @@ func decodeStructuredTransactionRaw(rawJSON []byte, visible bool) (*corepb.Trans
 	if !hasContracts || rawContracts == nil {
 		return nil, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
 			"Field 'contract' is missing", true)
+	}
+	arr, ok := rawContracts.([]any)
+	if !ok {
+		return nil, invalidJSONBodyErr()
+	}
+	// Mirror java-tron Util.packTransaction (Util.java:377-380): check contract
+	// count BEFORE processing individual contract entries.
+	if len(arr) > 1 {
+		return nil, &contractSizeNotEqualToOneError{count: len(arr)}
 	}
 	delete(m, "contract")
 
@@ -808,81 +970,99 @@ func decodeStructuredTransactionRaw(rawJSON []byte, visible bool) (*corepb.Trans
 	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(normBytes, &out); err != nil {
 		return nil, fmt.Errorf("invalid raw_data: %w", err)
 	}
-	if hasContracts {
-		arr, ok := rawContracts.([]any)
+	for _, item := range arr {
+		// Mirror java-tron Util.packTransaction (Util.java:383-420): skip malformed
+		// individual contract entries instead of failing the whole transaction.
+		cm, ok := item.(map[string]any)
+		if !ok || cm == nil {
+			continue
+		}
+		paramObj, ok := cm["parameter"].(map[string]any)
+		if !ok || paramObj == nil {
+			continue
+		}
+		ctName, _ := cm["type"].(string)
+		if ctName == "" {
+			continue
+		}
+		ctVal, ok := corepb.Transaction_Contract_ContractType_value[ctName]
 		if !ok {
-			return nil, errors.New("invalid raw_data.contract")
+			continue
 		}
-		for _, item := range arr {
-			cm, ok := item.(map[string]any)
-			if !ok {
-				return nil, errors.New("invalid raw_data.contract entry")
-			}
-			ctName, _ := cm["type"].(string)
-			ctVal, ok := corepb.Transaction_Contract_ContractType_value[ctName]
-			if !ok {
-				return nil, fmt.Errorf("invalid contract type %q", ctName)
-			}
-			ct := corepb.Transaction_Contract_ContractType(ctVal)
-			paramObj, _ := cm["parameter"].(map[string]any)
-			typeURL, _ := paramObj["type_url"].(string)
-			if typeURL == "" {
-				typeURL = "type.googleapis.com/protocol." + ctName
-			}
-			innerMsg, err := NewContractMessage(ct)
+		ct := corepb.Transaction_Contract_ContractType(ctVal)
+		// Do NOT synthesize absent type_url — mirrors Util.java:404-408 which
+		// replaces parameter.value with hex bytes while preserving supplied parameter fields.
+		typeURL, _ := paramObj["type_url"].(string)
+		innerMsg, err := NewContractMessage(ct)
+		if err != nil {
+			continue
+		}
+		var paramBytes []byte
+		switch val := paramObj["value"].(type) {
+		case map[string]any:
+			normVal, err := normalizeProtoJSONBytesFields(val, innerMsg.ProtoReflect().Descriptor(), visible)
 			if err != nil {
-				return nil, err
+				continue
 			}
-			var (
-				paramBytes []byte
-			)
-			switch val := paramObj["value"].(type) {
-			case map[string]any:
-				normVal, err := normalizeProtoJSONBytesFields(val, innerMsg.ProtoReflect().Descriptor(), visible)
-				if err != nil {
-					return nil, err
-				}
-				vb, err := json.Marshal(normVal)
-				if err != nil {
-					return nil, err
-				}
-				if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(vb, innerMsg); err != nil {
-					return nil, fmt.Errorf("invalid contract parameter: %w", err)
-				}
-				paramBytes, err = marshalStructuredContractProto(innerMsg, val, visible)
-				if err != nil {
-					return nil, err
-				}
-			case string:
-				rawParam, err := hex.DecodeString(strings.TrimPrefix(strings.TrimPrefix(val, "0x"), "0X"))
-				if err != nil {
-					return nil, errors.New("invalid contract parameter hex")
-				}
-				if err := proto.Unmarshal(rawParam, innerMsg); err != nil {
-					return nil, fmt.Errorf("invalid contract parameter proto: %w", err)
-				}
-				paramBytes = rawParam
-			default:
-				paramBytes, err = (proto.MarshalOptions{Deterministic: true}).Marshal(innerMsg)
-				if err != nil {
-					return nil, err
-				}
+			vb, err := json.Marshal(normVal)
+			if err != nil {
+				continue
 			}
-			var permID int32
-			if pid, hasPID, err := parseJSONInt64Field(cm, "Permission_id"); err != nil {
-				return nil, err
-			} else if hasPID {
-				permID = int32(pid)
+			if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(vb, innerMsg); err != nil {
+				continue
 			}
-			out.Contract = append(out.Contract, &corepb.Transaction_Contract{
-				Type: ct,
-				Parameter: &anypb.Any{
-					TypeUrl: typeURL,
-					Value:   paramBytes,
-				},
-				PermissionId: permID,
-			})
+			paramBytes, err = marshalStructuredContractProto(innerMsg, val, visible)
+			if err != nil {
+				continue
+			}
+		case string:
+			rawParam, err := decodeJavaHexString(val)
+			if err != nil {
+				continue
+			}
+			if err := proto.Unmarshal(rawParam, innerMsg); err != nil {
+				continue
+			}
+			paramBytes = rawParam
+		default:
+			continue
 		}
+		var permID int32
+		if pid, hasPID, err := parseJSONInt64Field(cm, "Permission_id"); err != nil {
+			return nil, err
+		} else if hasPID {
+			permID = int32(pid)
+		}
+		var providerBytes []byte
+		if provStr, ok := cm["provider"].(string); ok && provStr != "" {
+			pb, err := decodeJavaHexString(provStr)
+			if err != nil {
+				return nil, errors.New("invalid contract provider hex")
+			}
+			providerBytes = pb
+		}
+		var contractNameBytes []byte
+		if cnStr, ok := cm["ContractName"].(string); ok && cnStr != "" {
+			if visible {
+				contractNameBytes = []byte(cnStr)
+			} else {
+				cb, err := decodeJavaHexString(cnStr)
+				if err != nil {
+					return nil, errors.New("invalid ContractName hex")
+				}
+				contractNameBytes = cb
+			}
+		}
+		out.Contract = append(out.Contract, &corepb.Transaction_Contract{
+			Type: ct,
+			Parameter: &anypb.Any{
+				TypeUrl: typeURL,
+				Value:   paramBytes,
+			},
+			Provider:     providerBytes,
+			ContractName: contractNameBytes,
+			PermissionId: permID,
+		})
 	}
 	return &out, nil
 }
@@ -891,6 +1071,15 @@ func marshalSignReplyWithComputedTx(opts tronJSON, reply proto.Message, tx *core
 	out := opts.marshalMessage(reply.ProtoReflect())
 	if txExt, ok := out["transaction"].(map[string]any); ok && tx != nil {
 		if innerTx, ok := txExt["transaction"].(map[string]any); ok {
+			if tx.RawData != nil {
+				if rawMap, ok := innerTx["raw_data"].(map[string]any); ok {
+					if _, hasContract := rawMap["contract"]; !hasContract {
+						rawMap["contract"] = []any{}
+					}
+				} else {
+					innerTx["raw_data"] = map[string]any{"contract": []any{}}
+				}
+			}
 			if len(rawBytes) > 0 {
 				h := sha256.Sum256(rawBytes)
 				innerTx["txID"] = hex.EncodeToString(h[:])
@@ -908,12 +1097,22 @@ func marshalSignReplyWithComputedTx(opts tronJSON, reply proto.Message, tx *core
 
 func (api *API) getSignWeight(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte("{}"))
+		writeJavaServletJSON(w, []byte("{}"))
 		return
 	}
 	pbTx, rawBytes, visible, err := api.decodeHTTPTransactionBody(r)
 	if err != nil {
+		var csErr *contractSizeNotEqualToOneError
+		if errors.As(err, &csErr) {
+			data, _ := json.Marshal(map[string]any{
+				"result": map[string]any{
+					"code":    "OTHER_ERROR",
+					"message": "Invalid transaction: " + csErr.Error(),
+				},
+			})
+			writeJavaServletJSON(w, data)
+			return
+		}
 		if isJavaServletBodyError(err) || isMaxBytesError(err) {
 			writeReadBodyError(w, err)
 			return
@@ -927,18 +1126,27 @@ func (api *API) getSignWeight(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
+	writeJavaServletJSON(w, data)
 }
 
 func (api *API) getApprovedList(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte("{}"))
+		writeJavaServletJSON(w, []byte("{}"))
 		return
 	}
 	pbTx, rawBytes, visible, err := api.decodeHTTPTransactionBody(r)
 	if err != nil {
+		var csErr *contractSizeNotEqualToOneError
+		if errors.As(err, &csErr) {
+			data, _ := json.Marshal(map[string]any{
+				"result": map[string]any{
+					"code":    "OTHER_ERROR",
+					"message": "Invalid transaction: " + csErr.Error(),
+				},
+			})
+			writeJavaServletJSON(w, data)
+			return
+		}
 		if isJavaServletBodyError(err) || isMaxBytesError(err) {
 			writeReadBodyError(w, err)
 			return
@@ -952,8 +1160,7 @@ func (api *API) getApprovedList(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
+	writeJavaServletJSON(w, data)
 }
 
 // ── /wallet/createCommonTransaction ──────────────────────────────────────────
@@ -996,11 +1203,17 @@ func (api *API) createCommonTransaction(w http.ResponseWriter, r *http.Request) 
 		writeReadBodyError(w, err)
 		return
 	}
-	if _, err := parseJavaJSONObject(raw); err != nil {
+	bodyJSON, paramErr := decodeHTTPPostParams(r, raw)
+	if paramErr != nil {
+		writeHTTPProcessError(w, paramErr)
+		return
+	}
+	jsonObj, err := parseJavaJSONObject(bodyJSON)
+	if err != nil {
 		writeHTTPProcessError(w, invalidJSONBodyErr())
 		return
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec := json.NewDecoder(bytes.NewReader(bodyJSON))
 	dec.UseNumber()
 	var meta map[string]any
 	if err := dec.Decode(&meta); err != nil || meta == nil {
@@ -1012,24 +1225,32 @@ func (api *API) createCommonTransaction(w http.ResponseWriter, r *http.Request) 
 		writeHTTPProcessError(w, invalidJSONBodyErr())
 		return
 	}
-	ctName, _ := meta["contractType"].(string)
-	if strings.TrimSpace(ctName) == "" {
-		writeJSONError(w, http.StatusBadRequest, errors.New("Field 'contractType' is missing"))
+	ctRaw, hasCT := meta["contractType"]
+	if !hasCT || ctRaw == nil {
+		writeHTTPProcessError(w, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
+			"Field 'contractType' is missing", true))
+		return
+	}
+	ctName, ok := ctRaw.(string)
+	if !ok {
+		writeHTTPProcessError(w, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
+			"invalid contractType: expect a ContractType name", true))
 		return
 	}
 	ctVal, ok := corepb.Transaction_Contract_ContractType_value[ctName]
 	if !ok {
-		writeJSONError(w, http.StatusBadRequest, errors.New("invalid contractType: expect a ContractType name"))
+		writeHTTPProcessError(w, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
+			"invalid contractType: expect a ContractType name", true))
 		return
 	}
 	ct := corepb.Transaction_Contract_ContractType(ctVal)
 	msg, err := NewContractMessage(ct)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err)
+		writeHTTPProcessError(w, newJavaHTTPException("org.tron.core.exception.ContractValidateException", err.Error(), true))
 		return
 	}
 
-	visible, _ := meta["visible"].(bool)
+	visible := jsonObj.getJavaVisible()
 	permID64, hasPermID, err := parseJSONInt64Field(meta, "Permission_id")
 	if err != nil || (hasPermID && (permID64 < 0 || permID64 > math.MaxInt32)) {
 		writeJSONError(w, http.StatusBadRequest, errors.New("invalid Permission_id"))

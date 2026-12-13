@@ -86,6 +86,7 @@ type tronFieldPlan struct {
 	isVisibleAddr bool
 	isLogAddr     bool
 	isBlockTxs    bool
+	emitEmptyList bool
 	mapKeyPlan    *tronFieldPlan
 	mapValPlan    *tronFieldPlan
 }
@@ -127,6 +128,7 @@ func buildFieldPlan(fd protoreflect.FieldDescriptor, isBlock bool) tronFieldPlan
 	} else if kind == protoreflect.MessageKind || kind == protoreflect.GroupKind {
 		p.isAny = fd.Message().FullName() == "google.protobuf.Any"
 		p.isBlockTxs = isBlock && p.isList && name == "transactions"
+		p.emitEmptyList = p.isList && fullName == "protocol.Transaction.raw.contract"
 	}
 	if p.isMap {
 		kp := buildFieldPlan(fd.MapKey(), false)
@@ -265,14 +267,15 @@ func (opts tronJSON) marshalStream(msg proto.Message) ([]byte, error) {
 }
 
 func (opts tronJSON) writeMessage(w http.ResponseWriter, msg proto.Message) {
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "application/json;charset=utf-8")
 	if msg == nil {
-		_, _ = w.Write([]byte("{}"))
+		_, _ = w.Write([]byte("{}\n"))
 		return
 	}
 	enc := acquireTronEncoder(opts)
 	defer releaseTronEncoder(enc)
 	enc.appendMessage(msg.ProtoReflect(), nil, false)
+	enc.buf = append(enc.buf, '\n')
 	_, _ = w.Write(enc.buf)
 }
 
@@ -289,14 +292,15 @@ func (opts tronJSON) marshalBlockBytes(msg proto.Message) ([]byte, error) {
 }
 
 func (opts tronJSON) writeBlock(w http.ResponseWriter, msg proto.Message) {
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "application/json;charset=utf-8")
 	if msg == nil {
-		_, _ = w.Write([]byte("{}"))
+		_, _ = w.Write([]byte("{}\n"))
 		return
 	}
 	enc := acquireTronEncoder(opts)
 	defer releaseTronEncoder(enc)
 	enc.appendBlock(msg)
+	enc.buf = append(enc.buf, '\n')
 	_, _ = w.Write(enc.buf)
 }
 
@@ -381,7 +385,7 @@ func (opts tronJSON) writeWrappedMessageArray(w http.ResponseWriter, key string,
 }
 
 func (opts tronJSON) writeBlockList(w http.ResponseWriter, blocks []*types.Block) {
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "application/json;charset=utf-8")
 	enc := acquireTronEncoder(opts)
 	defer releaseTronEncoder(enc)
 	enc.buf = append(enc.buf, `{"block":[`...)
@@ -400,7 +404,7 @@ func (opts tronJSON) writeBlockList(w http.ResponseWriter, blocks []*types.Block
 			return
 		}
 	}
-	enc.buf = append(enc.buf, "]}"...)
+	enc.buf = append(enc.buf, "]}\n"...)
 	enc.flush(w)
 }
 
@@ -520,6 +524,21 @@ func (enc *tronEncoder) appendMessage(msg protoreflect.Message, extraFields []tr
 	for i := range plan.fields {
 		fp := &plan.fields[i]
 		if !msg.Has(fp.fd) {
+			// Mirror java-tron Util.printTransactionToJSON (Util.java:302,343):
+			// explicitly include "contract":[] on Transaction.raw_data even when empty.
+			if !fp.emitEmptyList {
+				continue
+			}
+			for extraIdx < len(extraFields) && extraFields[extraIdx].name < fp.name {
+				emitExtra(extraFields[extraIdx])
+				extraIdx++
+			}
+			if !first {
+				enc.buf = append(enc.buf, ',')
+			}
+			first = false
+			enc.buf = append(enc.buf, fp.keyPrefix...)
+			enc.buf = append(enc.buf, '[', ']')
 			continue
 		}
 		for extraIdx < len(extraFields) && extraFields[extraIdx].name < fp.name {

@@ -9317,6 +9317,46 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 				mixedCodeCalls.Load(), mixedRangeCalls.Load())
 		}
 
+		// P2-R18-01 (§5.1): Install a genuinely eligible dual-interface provider whose
+		// contextual range callback fails with errors.New("range offline"). With the hot
+		// StateCodeKey intact, ALL hot-only live-head reads (EOA, hot contract, absent
+		// account, EstimateGasAt) MUST succeed with ZERO range and ZERO code calls!
+		var errDualPlainRangeCalls, errDualCtxRangeCalls, errDualCodeCalls atomic.Int64
+		rangeOfflineErr := errors.New("range offline")
+		failingRangeDualProvider := &mockColdTxRangeAndCodeHistory{
+			plainRangeFn: func(blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+				errDualPlainRangeCalls.Add(1)
+				return nil, false, errors.New("plain range must not be called")
+			},
+			ctxRangeFn: func(ctx context.Context, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+				errDualCtxRangeCalls.Add(1)
+				return nil, false, rangeOfflineErr
+			},
+			codeFn: func(codeHash tcommon.Hash, txNum uint64) ([]byte, bool, error) {
+				errDualCodeCalls.Add(1)
+				return nil, false, errors.New("code must not be called when hot code present or range offline")
+			},
+		}
+		pb.SetStateColdHistory(failingRangeDualProvider)
+		if got, err := pb.GetCodeAtContext(context.Background(), witness, 2); err != nil || len(got) != 0 {
+			t.Fatalf("P2-R18-01 dual failing-range EOA GetCodeAtContext(2) = (%x, %v), want (nil, nil)", got, err)
+		}
+		if got, err := pb.GetCodeAtContext(context.Background(), codeAddr, 2); err != nil || !bytes.Equal(got, validCode) {
+			t.Fatalf("P2-R18-01 dual failing-range hot-code GetCodeAtContext(2) = (%x, %v), want (%x, nil)", got, err, validCode)
+		}
+		if got, err := pb.GetCodeAtContext(context.Background(), absentAddr, 2); err != nil || len(got) != 0 {
+			t.Fatalf("P2-R18-01 dual failing-range absent GetCodeAtContext(2) = (%x, %v), want (nil, nil)", got, err)
+		}
+		if gas, err := pb.EstimateGasAt(&owner, &witness, nil, 1, 2); err != nil || gas != 0 {
+			t.Fatalf("P2-R18-01 dual failing-range EOA EstimateGasAt(2) = (%d, %v), want (0, nil)", gas, err)
+		}
+		if errDualPlainRangeCalls.Load() != 0 || errDualCtxRangeCalls.Load() != 0 || errDualCodeCalls.Load() != 0 {
+			t.Fatalf("P2-R18-01 hot-only reads invoked dual provider: plain=%d ctx=%d code=%d, want 0/0/0",
+				errDualPlainRangeCalls.Load(), errDualCtxRangeCalls.Load(), errDualCodeCalls.Load())
+		}
+		// Restore mixedProvider for the HistoryEnabled=false and hot-miss tests below.
+		pb.SetStateColdHistory(mixedProvider)
+
 		// P2-R17-01 HistoryEnabled=false + mockColdGetCodeOnlyHistory live-head EOA & EstimateGasAt reproduction.
 		noHistKV := rawdb.NewMemoryDatabase()
 		noHistCfg := *params.MainnetChainConfig
@@ -9429,6 +9469,30 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		if dualPlainRangeCalls.Load() != 0 || dualCtxRangeCalls.Load() < 1 || dualCodeCalls.Load() != 1 || dualCodeCutoff.Load() != 7 {
 			t.Fatalf("P2-R16-01 dual-interface control plainCalls=%d ctxCalls=%d codeCalls=%d cutoff=%d, want 0/>=1/1/7",
 				dualPlainRangeCalls.Load(), dualCtxRangeCalls.Load(), dualCodeCalls.Load(), dualCodeCutoff.Load())
+		}
+
+		// P2-R18-01 cold-miss fail-closed controls (hot StateCodeKey is deleted; reset stateDB code cache from prior dual-interface control):
+		// 1) Dual failing-range provider MUST fail closed with ContractInfraError wrapping rangeOfflineErr and 0 code calls.
+		pbc.stateDB = state.NewDatabase(pDB)
+		pb.SetStateColdHistory(failingRangeDualProvider)
+		errDualPlainRangeCalls.Store(0)
+		errDualCtxRangeCalls.Store(0)
+		errDualCodeCalls.Store(0)
+		if got, err := pb.GetCodeAtContext(context.Background(), codeAddr, 2); !errors.As(err, &infraErr) || !errors.Is(err, rangeOfflineErr) {
+			t.Fatalf("P2-R18-01 cold-miss dual failing-range GetCodeAtContext(2) = (%x, %v), want *ContractInfraError wrapping range offline", got, err)
+		}
+		if errDualPlainRangeCalls.Load() != 0 || errDualCtxRangeCalls.Load() != 1 || errDualCodeCalls.Load() != 0 {
+			t.Fatalf("P2-R18-01 cold-miss dual failing-range counts plain=%d ctx=%d code=%d, want 0/1/0",
+				errDualPlainRangeCalls.Load(), errDualCtxRangeCalls.Load(), errDualCodeCalls.Load())
+		}
+		// 2) Cancelled context on cold-miss MUST preserve context.Canceled and invoke 0 code calls.
+		cancelCtx, cancelFn := context.WithCancel(context.Background())
+		cancelFn()
+		if got, err := pb.GetCodeAtContext(cancelCtx, codeAddr, 2); !errors.Is(err, context.Canceled) {
+			t.Fatalf("P2-R18-01 cold-miss cancelled ctx = (%x, %v), want context.Canceled", got, err)
+		}
+		if errDualCodeCalls.Load() != 0 {
+			t.Fatalf("P2-R18-01 cold-miss cancelled ctx invoked cold code %d times, want 0", errDualCodeCalls.Load())
 		}
 	})
 }

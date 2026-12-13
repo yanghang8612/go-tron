@@ -26,6 +26,7 @@ import (
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 	"github.com/tronprotocol/go-tron/vm"
+	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/encoding/japanese"
 	"golang.org/x/text/encoding/korean"
@@ -265,33 +266,119 @@ func parseRequestVisible(r *http.Request) bool {
 	return false
 }
 
+func parseJavaBlockLong(value string) (int64, bool) {
+	if value == "" {
+		return 0, false
+	}
+	neg := false
+	i := 0
+	if value[0] == '-' {
+		neg = true
+		i = 1
+	} else if value[0] == '+' {
+		i = 1
+	}
+	if i >= len(value) {
+		return 0, false
+	}
+	limit := int64(-math.MaxInt64)
+	if neg {
+		limit = math.MinInt64
+	}
+	multMin := limit / 10
+	var result int64
+	for _, r := range value[i:] {
+		d, ok := javaDecimalDigit(r)
+		if !ok {
+			return 0, false
+		}
+		if result < multMin {
+			return 0, false
+		}
+		result *= 10
+		if result < limit+int64(d) {
+			return 0, false
+		}
+		result -= int64(d)
+	}
+	if neg {
+		return result, true
+	}
+	return -result, true
+}
+
+func extractJavaJSONInt64Field(obj *javaJSONNode, key string) (int64, bool, error) {
+	if obj == nil || obj.kind != jObject {
+		return 0, false, nil
+	}
+	node, exists := obj.fields[key]
+	if !exists || node == nil || node.kind == jNull {
+		return 0, false, nil
+	}
+	switch node.kind {
+	case jNumber:
+		s := strings.TrimSpace(string(node.raw))
+		if v, ok := parseJavaBlockLong(s); ok {
+			return v, true, nil
+		}
+		return 0, true, jsonFormatParseErr("Couldn't parse integer: " + s)
+	case jString:
+		if v, ok := parseJavaBlockLong(node.str); ok {
+			return v, true, nil
+		}
+		return 0, true, jsonFormatParseErr("Couldn't parse integer: " + node.str)
+	default:
+		return 0, true, jsonFormatParseErr("Expected integer.")
+	}
+}
+
 func (api *API) parseBlockNumRequest(w http.ResponseWriter, r *http.Request) (uint64, bool, bool) {
+	if r != nil && r.Method == http.MethodPost {
+		// Mirror java-tron GetBlockByNumServlet.doPost (GetBlockByNumServlet.java:40-49):
+		// POST parses body via PostParams (supporting form-urlencoded, never reading query params,
+		// and rejecting non-object JSON like "[]" with HTTP 200 INVALID JSON body).
+		var (
+			numVal  int64
+			visible bool
+		)
+		if r.Body != nil && r.Body != http.NoBody {
+			raw, readErr := api.readDecodedJavaServletBody(r)
+			if readErr != nil {
+				writeReadBodyError(w, readErr)
+				return 0, false, false
+			}
+			bodyJSON, paramErr := decodeHTTPPostParams(r, raw)
+			if paramErr != nil {
+				writeHTTPProcessError(w, paramErr)
+				return 0, false, false
+			}
+			jsonObj, parseErr := parseJavaJSONObjectForVisiblePost(bodyJSON)
+			if parseErr != nil {
+				writeHTTPProcessError(w, parseErr)
+				return 0, false, false
+			}
+			if jsonObj != nil {
+				visible = jsonObj.getJavaVisible()
+				parsed, _, numErr := extractJavaJSONInt64Field(jsonObj, "num")
+				if numErr != nil {
+					writeHTTPProcessError(w, numErr)
+					return 0, false, false
+				}
+				numVal = parsed
+			}
+		}
+		if numVal < 0 {
+			http.Error(w, "invalid block number", http.StatusBadRequest)
+			return 0, false, false
+		}
+		return uint64(numVal), visible, true
+	}
+
 	numStr := ""
 	visible := false
 	if r != nil && r.URL != nil {
 		numStr = r.URL.Query().Get("num")
 		visible = strings.EqualFold(r.URL.Query().Get("visible"), "true")
-	}
-	if (r != nil && r.Method == http.MethodPost || numStr == "" || !visible) && hasRequestBody(r) {
-		raw, readErr := api.readDecodedJavaServletBody(r)
-		if readErr != nil {
-			writeReadBodyError(w, readErr)
-			return 0, false, false
-		}
-		if len(raw) > 0 {
-			var body struct {
-				Num     int64 `json:"num"`
-				Visible bool  `json:"visible"`
-			}
-			if err := json.Unmarshal(raw, &body); err == nil {
-				if numStr == "" {
-					numStr = strconv.FormatInt(body.Num, 10)
-				}
-				if body.Visible {
-					visible = true
-				}
-			}
-		}
 	}
 	num, err := strconv.ParseUint(numStr, 10, 64)
 	if err != nil {
@@ -368,8 +455,49 @@ func parsePaginatedRequest(w http.ResponseWriter, r *http.Request) (offset int, 
 }
 
 func (api *API) parseBlockRangeRequest(w http.ResponseWriter, r *http.Request) (startNum int64, endNum int64, visible bool, ok bool) {
-	hasQueryStart := false
-	hasQueryEnd := false
+	if r != nil && r.Method == http.MethodPost {
+		// Mirror java-tron GetBlockByLimitNextServlet.doPost (GetBlockByLimitNextServlet.java:35-44):
+		// read/decode POST body BEFORE validating fields (never inspecting query params on POST)
+		// and reject non-object JSON (e.g. "[]") with HTTP 200 INVALID JSON body.
+		if r.Body != nil && r.Body != http.NoBody {
+			raw, readErr := api.readDecodedJavaServletBody(r)
+			if readErr != nil {
+				writeReadBodyError(w, readErr)
+				return 0, 0, false, false
+			}
+			bodyJSON, paramErr := decodeHTTPPostParams(r, raw)
+			if paramErr != nil {
+				writeHTTPProcessError(w, paramErr)
+				return 0, 0, false, false
+			}
+			jsonObj, parseErr := parseJavaJSONObjectForVisiblePost(bodyJSON)
+			if parseErr != nil {
+				writeHTTPProcessError(w, parseErr)
+				return 0, 0, false, false
+			}
+			if jsonObj != nil {
+				visible = jsonObj.getJavaVisible()
+				if parsed, _, numErr := extractJavaJSONInt64Field(jsonObj, "startNum"); numErr != nil {
+					writeHTTPProcessError(w, numErr)
+					return 0, 0, false, false
+				} else {
+					startNum = parsed
+				}
+				if parsed, _, numErr := extractJavaJSONInt64Field(jsonObj, "endNum"); numErr != nil {
+					writeHTTPProcessError(w, numErr)
+					return 0, 0, false, false
+				} else {
+					endNum = parsed
+				}
+			}
+		}
+		if startNum < 0 || endNum < 0 || endNum <= startNum {
+			http.Error(w, "invalid block range", http.StatusBadRequest)
+			return 0, 0, false, false
+		}
+		return startNum, endNum, visible, true
+	}
+
 	if r != nil && r.URL != nil {
 		q := r.URL.Query()
 		if v := q.Get("startNum"); v != "" {
@@ -379,7 +507,6 @@ func (api *API) parseBlockRangeRequest(w http.ResponseWriter, r *http.Request) (
 				return 0, 0, false, false
 			}
 			startNum = parsed
-			hasQueryStart = true
 		}
 		if v := q.Get("endNum"); v != "" {
 			parsed, err := strconv.ParseInt(v, 10, 64)
@@ -388,36 +515,8 @@ func (api *API) parseBlockRangeRequest(w http.ResponseWriter, r *http.Request) (
 				return 0, 0, false, false
 			}
 			endNum = parsed
-			hasQueryEnd = true
 		}
 		visible = strings.EqualFold(q.Get("visible"), "true")
-	}
-	if hasRequestBody(r) {
-		raw, readErr := api.readDecodedJavaServletBody(r)
-		if readErr != nil {
-			writeReadBodyError(w, readErr)
-			return 0, 0, false, false
-		}
-		if len(bytes.TrimSpace(raw)) > 0 {
-			var body struct {
-				StartNum *int64 `json:"startNum"`
-				EndNum   *int64 `json:"endNum"`
-				Visible  bool   `json:"visible"`
-			}
-			if err := json.Unmarshal(raw, &body); err != nil {
-				http.Error(w, "invalid request", http.StatusBadRequest)
-				return 0, 0, false, false
-			}
-			if !hasQueryStart && body.StartNum != nil {
-				startNum = *body.StartNum
-			}
-			if !hasQueryEnd && body.EndNum != nil {
-				endNum = *body.EndNum
-			}
-			if body.Visible {
-				visible = true
-			}
-		}
 	}
 	if startNum < 0 || endNum < 0 || endNum <= startNum {
 		http.Error(w, "invalid block range", http.StatusBadRequest)
@@ -476,9 +575,9 @@ func (api *API) handleGetAccount(w http.ResponseWriter, r *http.Request, boundFn
 	visible := false
 	if r.Method == http.MethodPost {
 		// Mirror java-tron GetAccountServlet.doPost (GetAccountServlet.java:38-46)
-		// + PostParams.getPostParams (PostParams.java:24-31): POST uses decoded body
-		// (supporting form-urlencoded and overriding URL query params) and rejects
-		// non-object JSON (e.g. "[]") with HTTP 200 {"Error":"INVALID JSON body"}\n.
+		// + PostParams.getPostParams (PostParams.java:24-31): POST parses strictly from
+		// the decoded body (supporting form-urlencoded with string "visible", exact-case
+		// "address" matching, zero query fallback, and HTTP 200 INVALID JSON body on "[]").
 		if r.Body != nil && r.Body != http.NoBody {
 			raw, readErr := api.readDecodedJavaServletBody(r)
 			if readErr != nil {
@@ -497,23 +596,18 @@ func (api *API) handleGetAccount(w http.ResponseWriter, r *http.Request, boundFn
 			}
 			if jsonObj != nil {
 				visible = jsonObj.getJavaVisible()
-				var body struct {
-					Address string `json:"address"`
-					Visible bool   `json:"visible"`
-				}
-				if json.Unmarshal(bodyJSON, &body) == nil {
-					addrStr = body.Address
-					if body.Visible {
-						visible = true
+				if addrNode, exists := jsonObj.fields["address"]; exists && addrNode != nil && addrNode.kind != jNull {
+					if addrNode.kind != jString {
+						writeHTTPProcessError(w, jsonFormatParseErr("Expected string."))
+						return
 					}
+					addrStr = addrNode.str
 				}
 			}
 		}
-		if addrStr == "" && r.URL != nil {
-			addrStr = r.URL.Query().Get("address")
-			if !visible {
-				visible = r.URL.Query().Get("visible") == "true"
-			}
+		if addrStr == "" {
+			writeEmptyJSON(w)
+			return
 		}
 	} else {
 		addrStr = r.URL.Query().Get("address")
@@ -577,8 +671,14 @@ func (api *API) broadcastTransaction(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	pbTx, _, _, err := api.decodeHTTPTransactionBody(r)
+	pbTx, _, visible, err := api.decodeHTTPTransactionBody(r)
 	if err != nil {
+		var csErr *contractSizeNotEqualToOneError
+		if errors.As(err, &csErr) {
+			data, _ := marshalBroadcastResultVisible(false, "", "CONTRACT_VALIDATE_ERROR", "Contract validate error : "+csErr.Error(), visible)
+			writeJavaServletJSON(w, data)
+			return
+		}
 		if isJavaServletBodyError(err) || isMaxBytesError(err) {
 			writeReadBodyError(w, err)
 			return
@@ -593,30 +693,19 @@ func (api *API) broadcastTransaction(w http.ResponseWriter, r *http.Request) {
 	// Validate business logic synchronously (mirrors java-tron Wallet#broadcastTransaction).
 	// ValidateTransaction returns nil for unsupported contract types (no blocking).
 	if err := api.backend.ValidateTransaction(tx); err != nil {
-		data, _ := marshalValidateError(txID, err.Error())
+		data, _ := marshalBroadcastResultVisible(false, txID, "CONTRACT_VALIDATE_ERROR", err.Error(), visible)
 		writeJavaServletJSON(w, data)
 		return
 	}
 
 	if err := api.backend.BroadcastTransaction(tx); err != nil {
-		data, _ := MarshalBroadcastResult(false, txID, err.Error())
+		data, _ := marshalBroadcastResultVisible(false, txID, "OTHER_ERROR", err.Error(), visible)
 		writeJavaServletJSON(w, data)
 		return
 	}
 
-	data, _ := MarshalBroadcastResult(true, txID, "")
+	data, _ := marshalBroadcastResultVisible(true, txID, "", "", visible)
 	writeJavaServletJSON(w, data)
-}
-
-// marshalValidateError builds a java-tron-compatible CONTRACT_VALIDATE_ERROR response.
-func marshalValidateError(txID string, errMsg string) ([]byte, error) {
-	result := map[string]any{
-		"result":  false,
-		"txid":    txID,
-		"code":    "CONTRACT_VALIDATE_ERROR",
-		"message": hex.EncodeToString([]byte(errMsg)),
-	}
-	return json.Marshal(result)
 }
 
 func (api *API) getNodeInfo(w http.ResponseWriter, r *http.Request) {
@@ -658,8 +747,7 @@ func writeJSONError(w http.ResponseWriter, statusCode int, err error) {
 }
 
 func writeEmptyJSON(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Write([]byte("{}"))
+	writeJavaServletJSON(w, []byte("{}"))
 }
 
 func writeEmptyJSONArray(w http.ResponseWriter) {
@@ -1833,6 +1921,51 @@ type javaJacksonParser struct {
 	src    []byte
 	pos    int
 	tokens int
+
+	// Lazily computed UTF-16 code-unit metrics so Jackson >0x8000 / 4,000-char
+	// buffer-boundary checks run in O(N) total across any number of long decimals.
+	totalU16Computed bool
+	totalU16         int
+	u16ScanBytePos   int
+	u16ScanUnits     int
+}
+
+func utf16CodeUnitLenBytes(b []byte) int {
+	n := 0
+	for i := 0; i < len(b); {
+		if b[i] < utf8.RuneSelf {
+			n++
+			i++
+			continue
+		}
+		r, sz := utf8.DecodeRune(b[i:])
+		if r > 0xFFFF {
+			n += 2
+		} else {
+			n++
+		}
+		i += sz
+	}
+	return n
+}
+
+func (p *javaJacksonParser) totalUTF16Len() int {
+	if !p.totalU16Computed {
+		p.totalU16 = utf16CodeUnitLenBytes(p.src)
+		p.totalU16Computed = true
+	}
+	return p.totalU16
+}
+
+func (p *javaJacksonParser) utf16OffsetAt(bytePos int) int {
+	if bytePos < p.u16ScanBytePos {
+		return utf16CodeUnitLenBytes(p.src[:bytePos])
+	}
+	if bytePos > p.u16ScanBytePos {
+		p.u16ScanUnits += utf16CodeUnitLenBytes(p.src[p.u16ScanBytePos:bytePos])
+		p.u16ScanBytePos = bytePos
+	}
+	return p.u16ScanUnits
 }
 
 func invalidJSONBodyErr() error {
@@ -2286,17 +2419,20 @@ func (p *javaJacksonParser) parseNumber() (*javaJSONNode, error) {
 		// inputs longer than 0x8000 UTF-16 code units use StringReader with a fresh 4,000-char
 		// IOContext read buffer; when a numeric token spans a 4,000-char chunk boundary,
 		// _parseFloat falls back to _parseNumber2 where omitted fractLen/expLen default to -1.
+		// Compatibility note: Jackson's thread-local BufferRecycler may retain a larger buffer
+		// on a warmed worker thread; for deterministic request-independent validation we always
+		// model Jackson's fresh 4,000-char buffer using O(N) incremental UTF-16 offsets.
 		const (
 			jacksonStringCharBufMax = 0x8000
 			jacksonReaderChunkChars = 4000
 		)
 		if !usesParseNumber2 && intLen+effectiveFrac+effectiveExp > maxJacksonNumberLen && len(p.src) > jacksonStringCharBufMax {
-			startU16 := utf16CodeUnitLen(string(p.src[:start]))
-			tokU16 := utf16CodeUnitLen(string(p.src[start:p.pos]))
-			restU16 := utf16CodeUnitLen(string(p.src[p.pos:]))
-			if startU16+tokU16+restU16 > jacksonStringCharBufMax &&
-				startU16/jacksonReaderChunkChars != (startU16+tokU16)/jacksonReaderChunkChars {
-				usesParseNumber2 = true
+			if p.totalUTF16Len() > jacksonStringCharBufMax {
+				startU16 := p.utf16OffsetAt(start)
+				endU16 := p.utf16OffsetAt(p.pos)
+				if startU16/jacksonReaderChunkChars != endU16/jacksonReaderChunkChars {
+					usesParseNumber2 = true
+				}
 			}
 		}
 		if usesParseNumber2 {
@@ -2894,21 +3030,48 @@ func decodeJavaWindows1255(raw []byte) []byte {
 	return []byte(sb.String())
 }
 
+// decodeXTextSingleRune decodes a 2-, 3-, or 4-byte sequence via an x/text
+// Decoder into caller-supplied scratch dst (len >= 4) without per-character
+// heap allocations.
+func decodeXTextSingleRune(dec *encoding.Decoder, dst, src []byte) (rune, bool) {
+	dec.Reset()
+	nDst, nSrc, err := dec.Transform(dst, src, true)
+	if err != nil || nSrc != len(src) || nDst == 0 {
+		return 0, false
+	}
+	r, sz := utf8.DecodeRune(dst[:nDst])
+	if sz != nDst || r == utf8.RuneError {
+		return 0, false
+	}
+	return r, true
+}
+
+func isJavaShiftJISLead(b byte) bool {
+	return (b >= 0x81 && b <= 0x84) || (b >= 0x88 && b <= 0x9F) || (b >= 0xE0 && b <= 0xEA)
+}
+
+func isJavaShiftJISSingle(b byte) bool {
+	return b < utf8.RuneSelf || (b >= 0xA1 && b <= 0xDF)
+}
+
 // decodeJavaShiftJIS mirrors Java 17 Shift_JIS (JIS X 0208 + JIS X 0201),
 // preserving Java's exact 7 JIS X 0208 mappings (e.g. 0x8160 -> U+301C),
 // rejecting MS932/NEC/IBM extension lead bytes (0x80, 0x85..0x87, 0xEB..0xFF),
-// and matching DoubleByte.Decoder's malformed(2) consumption when b2 >= 0xEB
-// (e.g. 0x81FF -> single U+FFFD).
+// and matching DoubleByte.Decoder crMalformedOrUnmappable consumption lengths.
 func decodeJavaShiftJIS(raw []byte) []byte {
 	dec := japanese.ShiftJIS.NewDecoder()
 	var sb strings.Builder
 	sb.Grow(len(raw))
 	var pair [2]byte
+	var dstBuf [4]byte
 	for i := 0; i < len(raw); {
 		b := raw[i]
 		if b < utf8.RuneSelf {
-			sb.WriteByte(b)
-			i++
+			start := i
+			for i < len(raw) && raw[i] < utf8.RuneSelf {
+				i++
+			}
+			sb.Write(raw[start:i])
 			continue
 		}
 		if b >= 0xA1 && b <= 0xDF {
@@ -2916,8 +3079,7 @@ func decodeJavaShiftJIS(raw []byte) []byte {
 			i++
 			continue
 		}
-		isValidLead := (b >= 0x81 && b <= 0x84) || (b >= 0x88 && b <= 0x9F) || (b >= 0xE0 && b <= 0xEA)
-		if isValidLead && i+1 < len(raw) {
+		if isJavaShiftJISLead(b) && i+1 < len(raw) {
 			b2 := raw[i+1]
 			if (b2 >= 0x40 && b2 <= 0x7E) || (b2 >= 0x80 && b2 <= 0xFC) {
 				code := (uint16(b) << 8) | uint16(b2)
@@ -2952,19 +3114,13 @@ func decodeJavaShiftJIS(raw []byte) []byte {
 					continue
 				}
 				pair[0], pair[1] = b, b2
-				dec.Reset()
-				if out, err := dec.Bytes(pair[:]); err == nil {
-					r, sz := utf8.DecodeRune(out)
-					if sz == len(out) && r != utf8.RuneError {
-						sb.WriteRune(r)
-						i += 2
-						continue
-					}
+				if r, ok := decodeXTextSingleRune(dec, dstBuf[:], pair[:]); ok {
+					sb.WriteRune(r)
+					i += 2
+					continue
 				}
 			}
-			// Match Java 17 DoubleByte.Decoder: unmapped valid lead + non-single-byte b2
-			// consumes both bytes as a single U+FFFD (e.g. 0x81FF -> efbfbd).
-			if b2 >= utf8.RuneSelf && !(b2 >= 0xA1 && b2 <= 0xDF) {
+			if !isJavaShiftJISSingle(b2) && !isJavaShiftJISLead(b2) {
 				sb.WriteRune(utf8.RuneError)
 				i += 2
 				continue
@@ -3008,20 +3164,32 @@ func decodeShiftJISPUA(b1, b2 byte) (rune, bool) {
 	return 0, false
 }
 
+func isJavaCP932Lead(b byte) bool {
+	return (b >= 0x81 && b <= 0x84) || (b >= 0x88 && b <= 0x9F) || (b >= 0xE0 && b <= 0xEA) || (b >= 0xF0 && b <= 0xFC)
+}
+
+func isJavaCP932Single(b byte) bool {
+	return b < utf8.RuneSelf || b == 0x80 || (b >= 0xA0 && b <= 0xDF) || b >= 0xFD
+}
+
 // decodeJavaCP932 mirrors Java 17 x-IBM942C (cp932), including its 5 IBM single-byte
 // mappings (0x80 -> U+00A2, 0xA0 -> U+00A3, 0xFD -> U+00AC, 0xFE -> U+005C, 0xFF -> U+007E),
-// 61 exact 2-byte overrides (incl. 0x8160 -> U+301C), unmapped rows 0x87/0xED/0xEE,
-// and user-defined PUA rows 0xF0..0xF9.
+// 61 exact 2-byte overrides (incl. 0x8160 -> U+301C), unmapped rows 0x85..0x87/0xEB..0xEF,
+// user-defined PUA rows 0xF0..0xF9, and exact DoubleByte.Decoder error lengths.
 func decodeJavaCP932(raw []byte) []byte {
 	dec := japanese.ShiftJIS.NewDecoder()
 	var sb strings.Builder
 	sb.Grow(len(raw))
 	var pair [2]byte
+	var dstBuf [4]byte
 	for i := 0; i < len(raw); {
 		b := raw[i]
 		if b < utf8.RuneSelf {
-			sb.WriteByte(b)
-			i++
+			start := i
+			for i < len(raw) && raw[i] < utf8.RuneSelf {
+				i++
+			}
+			sb.Write(raw[start:i])
 			continue
 		}
 		switch b {
@@ -3051,8 +3219,7 @@ func decodeJavaCP932(raw []byte) []byte {
 			i++
 			continue
 		}
-		isValidLead := (b >= 0x81 && b <= 0x9F && b != 0x87) || (b >= 0xE0 && b <= 0xFC && b != 0xED && b != 0xEE)
-		if isValidLead && i+1 < len(raw) {
+		if isJavaCP932Lead(b) && i+1 < len(raw) {
 			b2 := raw[i+1]
 			if (b2 >= 0x40 && b2 <= 0x7E) || (b2 >= 0x80 && b2 <= 0xFC) {
 				code := (uint16(b) << 8) | uint16(b2)
@@ -3068,18 +3235,14 @@ func decodeJavaCP932(raw []byte) []byte {
 				}
 				if code != 0x81CA && code != 0x81E6 {
 					pair[0], pair[1] = b, b2
-					dec.Reset()
-					if out, err := dec.Bytes(pair[:]); err == nil {
-						r, sz := utf8.DecodeRune(out)
-						if sz == len(out) && r != utf8.RuneError {
-							sb.WriteRune(r)
-							i += 2
-							continue
-						}
+					if r, ok := decodeXTextSingleRune(dec, dstBuf[:], pair[:]); ok {
+						sb.WriteRune(r)
+						i += 2
+						continue
 					}
 				}
 			}
-			if (b2 >= 0x81 && b2 <= 0x9F) || (b2 >= 0xE0 && b2 <= 0xFC) {
+			if !isJavaCP932Single(b2) && !isJavaCP932Lead(b2) {
 				sb.WriteRune(utf8.RuneError)
 				i += 2
 				continue
@@ -3091,18 +3254,26 @@ func decodeJavaCP932(raw []byte) []byte {
 	return []byte(sb.String())
 }
 
-// decodeJavaWindows31J mirrors Java 17 windows-31j / MS932 (same as WHATWG
-// Shift_JIS except single byte 0x80 maps to U+FFFD and rows 0xF0..0xF9 map to PUA).
+func isJavaWindows31JLead(b byte) bool {
+	return (b >= 0x81 && b <= 0x84) || (b >= 0x87 && b <= 0x9F) || (b >= 0xE0 && b <= 0xEA) || b == 0xED || b == 0xEE || (b >= 0xF0 && b <= 0xFC)
+}
+
+// decodeJavaWindows31J mirrors Java 17 windows-31j / MS932 (exact lead table,
+// single byte 0x80 -> U+FFFD, rows 0xF0..0xF9 PUA, and DoubleByte error lengths).
 func decodeJavaWindows31J(raw []byte) []byte {
 	dec := japanese.ShiftJIS.NewDecoder()
 	var sb strings.Builder
 	sb.Grow(len(raw))
 	var pair [2]byte
+	var dstBuf [4]byte
 	for i := 0; i < len(raw); {
 		b := raw[i]
 		if b < utf8.RuneSelf {
-			sb.WriteByte(b)
-			i++
+			start := i
+			for i < len(raw) && raw[i] < utf8.RuneSelf {
+				i++
+			}
+			sb.Write(raw[start:i])
 			continue
 		}
 		if b >= 0xA1 && b <= 0xDF {
@@ -3110,8 +3281,7 @@ func decodeJavaWindows31J(raw []byte) []byte {
 			i++
 			continue
 		}
-		isValidLead := (b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC)
-		if isValidLead && i+1 < len(raw) {
+		if isJavaWindows31JLead(b) && i+1 < len(raw) {
 			b2 := raw[i+1]
 			if (b2 >= 0x40 && b2 <= 0x7E) || (b2 >= 0x80 && b2 <= 0xFC) {
 				if pua, ok := decodeShiftJISPUA(b, b2); ok {
@@ -3120,17 +3290,13 @@ func decodeJavaWindows31J(raw []byte) []byte {
 					continue
 				}
 				pair[0], pair[1] = b, b2
-				dec.Reset()
-				if out, err := dec.Bytes(pair[:]); err == nil {
-					r, sz := utf8.DecodeRune(out)
-					if sz == len(out) && r != utf8.RuneError {
-						sb.WriteRune(r)
-						i += 2
-						continue
-					}
+				if r, ok := decodeXTextSingleRune(dec, dstBuf[:], pair[:]); ok {
+					sb.WriteRune(r)
+					i += 2
+					continue
 				}
 			}
-			if b2 >= utf8.RuneSelf && !(b2 >= 0xA1 && b2 <= 0xDF) {
+			if !isJavaShiftJISSingle(b2) && !isJavaWindows31JLead(b2) {
 				sb.WriteRune(utf8.RuneError)
 				i += 2
 				continue
@@ -3142,8 +3308,8 @@ func decodeJavaWindows31J(raw []byte) []byte {
 	return []byte(sb.String())
 }
 
-// javaGBKPUARanges mirrors Java 17 GBK/CP936 PUA mappings (45 contiguous linear
-// blocks covering all 2,149 PUA entries, skipping b2 == 0x7F when crossed).
+// javaGBKPUARanges mirrors Java 17 GBK/CP936 PUA mappings (46 contiguous linear
+// blocks sorted by (b1, b2Lo), covering all 2,149 PUA entries, skipping b2 == 0x7F).
 var javaGBKPUARanges = [...]struct {
 	b1, b2Lo, b2Hi byte
 	base           rune
@@ -3200,8 +3366,15 @@ func lookupJavaGBKPUA(b1, b2 byte) (rune, bool) {
 	if b2 == 0x7F {
 		return 0, false
 	}
-	for _, rg := range javaGBKPUARanges {
-		if b1 == rg.b1 && b2 >= rg.b2Lo && b2 <= rg.b2Hi {
+	lo, hi := 0, len(javaGBKPUARanges)-1
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		rg := javaGBKPUARanges[mid]
+		if b1 < rg.b1 || (b1 == rg.b1 && b2 < rg.b2Lo) {
+			hi = mid - 1
+		} else if b1 > rg.b1 || (b1 == rg.b1 && b2 > rg.b2Hi) {
+			lo = mid + 1
+		} else {
 			off := int(b2 - rg.b2Lo)
 			if rg.b2Lo < 0x7F && b2 > 0x7F {
 				off--
@@ -3213,18 +3386,22 @@ func lookupJavaGBKPUA(b1, b2 byte) (rune, bool) {
 }
 
 // decodeJavaGBK mirrors Java 17 GBK / CP936 (euro80=false: 0x80 -> U+FFFD) and
-// x-mswin-936 / MS936 (euro80=true: 0x80 -> U+20AC), including Java's exact PUA table
-// and 0xA892 -> U+2641.
+// x-mswin-936 / MS936 (euro80=true: 0x80 -> U+20AC), including Java's exact PUA table,
+// 0xA892 -> U+2641 (GBK), 0xA2E3 -> U+E76C (MS936), and DoubleByte error lengths.
 func decodeJavaGBK(raw []byte, euro80 bool) []byte {
 	dec := simplifiedchinese.GBK.NewDecoder()
 	var sb strings.Builder
 	sb.Grow(len(raw))
 	var pair [2]byte
+	var dstBuf [4]byte
 	for i := 0; i < len(raw); {
 		b := raw[i]
 		if b < utf8.RuneSelf {
-			sb.WriteByte(b)
-			i++
+			start := i
+			for i < len(raw) && raw[i] < utf8.RuneSelf {
+				i++
+			}
+			sb.Write(raw[start:i])
 			continue
 		}
 		if b == 0x80 {
@@ -3255,17 +3432,14 @@ func decodeJavaGBK(raw []byte, euro80 bool) []byte {
 					continue
 				}
 				pair[0], pair[1] = b, b2
-				dec.Reset()
-				if out, err := dec.Bytes(pair[:]); err == nil {
-					r, sz := utf8.DecodeRune(out)
-					if sz == len(out) && r != utf8.RuneError {
-						sb.WriteRune(r)
-						i += 2
-						continue
-					}
+				if r, ok := decodeXTextSingleRune(dec, dstBuf[:], pair[:]); ok {
+					sb.WriteRune(r)
+					i += 2
+					continue
 				}
 			}
-			if b2 >= utf8.RuneSelf && !(euro80 && b2 == 0x80) {
+			b2IsSingleOrLead := b2 < utf8.RuneSelf || (euro80 && b2 == 0x80) || (b2 >= 0x81 && b2 <= 0xFE)
+			if !b2IsSingleOrLead {
 				sb.WriteRune(utf8.RuneError)
 				i += 2
 				continue
@@ -3295,11 +3469,15 @@ func decodeJavaGB2312(raw []byte) []byte {
 	var sb strings.Builder
 	sb.Grow(len(raw))
 	var pair [2]byte
+	var dstBuf [4]byte
 	for i := 0; i < len(raw); {
 		b := raw[i]
 		if b < utf8.RuneSelf {
-			sb.WriteByte(b)
-			i++
+			start := i
+			for i < len(raw) && raw[i] < utf8.RuneSelf {
+				i++
+			}
+			sb.Write(raw[start:i])
 			continue
 		}
 		if isJavaGB2312Lead(b) && i+1 < len(raw) {
@@ -3318,20 +3496,13 @@ func decodeJavaGB2312(raw []byte) []byte {
 				}
 				if !isJavaGB2312Unmapped(code) {
 					pair[0], pair[1] = b, b2
-					dec.Reset()
-					if out, err := dec.Bytes(pair[:]); err == nil {
-						r, sz := utf8.DecodeRune(out)
-						if sz == len(out) && r != utf8.RuneError {
-							sb.WriteRune(r)
-							i += 2
-							continue
-						}
+					if r, ok := decodeXTextSingleRune(dec, dstBuf[:], pair[:]); ok {
+						sb.WriteRune(r)
+						i += 2
+						continue
 					}
 				}
 			}
-			// Match Java DoubleByte.Decoder.crMalformedOrUnmappable: if b2 is not
-			// a single-byte char and not a valid lead byte, consume both bytes (UNMAPPABLE[2]);
-			// otherwise consume 1 byte (MALFORMED[1], e.g. 0xA2E3 -> efbfbdefbfbd).
 			if b2 >= utf8.RuneSelf && !isJavaGB2312Lead(b2) {
 				sb.WriteRune(utf8.RuneError)
 				i += 2
@@ -3354,20 +3525,39 @@ var javaGB18030Overrides = map[uint16]rune{
 	0xFE7E: 0x9FB9, 0xFE90: 0x9FBA, 0xFEA0: 0x9FBB,
 }
 
-// decodeJavaGB18030 mirrors Java 17 GB18030 (single byte 0x80 -> U+FFFD, strict
-// 4-byte bounds validation so malformed bytes like 81 30 80 30 never leak 0x80
-// as Euro, 19 exact 2-byte overrides including 0xA8BC -> U+1E3F, and PUA table).
+// javaGB18030QuadOverrides covers all 19 4-byte BMP differences between Java 17
+// GB18030 and WHATWG GB18030 (exact dual of javaGB18030Overrides, e.g. 8135F437 -> U+E7C7).
+var javaGB18030QuadOverrides = map[uint32]rune{
+	0x8135F437: 0xE7C7,
+	0x82359037: 0xE81E, 0x82359038: 0xE826, 0x82359039: 0xE82B,
+	0x82359130: 0xE82C, 0x82359131: 0xE832, 0x82359132: 0xE843,
+	0x82359133: 0xE854, 0x82359134: 0xE864,
+	0x84318236: 0xE78D, 0x84318237: 0xE78F, 0x84318238: 0xE78E,
+	0x84318239: 0xE790, 0x84318330: 0xE791, 0x84318331: 0xE792,
+	0x84318332: 0xE793, 0x84318333: 0xE794, 0x84318334: 0xE795,
+	0x84318335: 0xE796,
+}
+
+// decodeJavaGB18030 mirrors Java 17 GB18030: single byte 0x80 -> U+FFFD, strict
+// 4-byte bounds validation + 19 4-byte overrides (incl. 8135F437 -> U+E7C7),
+// 0xA3A0 -> U+E5E5 + 19 2-byte overrides, native WHATWG GB18030 2-byte decode
+// checked BEFORE GBK PUA fallback (preserving 0xA8BF -> U+01F9 and 0xFE50 -> U+2E81),
+// and exact Java 17 GB18030 malformed lengths (b2 < 0x30 -> len 1; 0x3A..0x3F/0x7F/0xFF -> len 2).
 func decodeJavaGB18030(raw []byte) []byte {
 	dec := simplifiedchinese.GB18030.NewDecoder()
 	var sb strings.Builder
 	sb.Grow(len(raw))
 	var quad [4]byte
 	var pair [2]byte
+	var dstBuf [4]byte
 	for i := 0; i < len(raw); {
 		b := raw[i]
 		if b < utf8.RuneSelf {
-			sb.WriteByte(b)
-			i++
+			start := i
+			for i < len(raw) && raw[i] < utf8.RuneSelf {
+				i++
+			}
+			sb.Write(raw[start:i])
 			continue
 		}
 		if b == 0x80 || b == 0xFF {
@@ -3382,15 +3572,20 @@ func decodeJavaGB18030(raw []byte) []byte {
 					b3, b4 := raw[i+2], raw[i+3]
 					if b3 >= 0x81 && b3 <= 0xFE {
 						if b4 >= 0x30 && b4 <= 0x39 {
+							qcode := (uint32(b) << 24) | (uint32(b2) << 16) | (uint32(b3) << 8) | uint32(b4)
+							if r, ok := javaGB18030QuadOverrides[qcode]; ok {
+								sb.WriteRune(r)
+								i += 4
+								continue
+							}
 							quad[0], quad[1], quad[2], quad[3] = b, b2, b3, b4
-							dec.Reset()
-							if out, err := dec.Bytes(quad[:]); err == nil {
-								sb.Write(out)
+							if r, ok := decodeXTextSingleRune(dec, dstBuf[:], quad[:]); ok {
+								sb.WriteRune(r)
 								i += 4
 								continue
 							}
 						}
-						// Java 17 GB18030.Decoder: valid b1,b2,b3 + invalid b4 -> malformed(4).
+						// Java 17 GB18030.Decoder: valid b1,b2,b3 + invalid/unmapped b4 -> malformed(4).
 						sb.WriteRune(utf8.RuneError)
 						i += 4
 						continue
@@ -3406,7 +3601,18 @@ func decodeJavaGB18030(raw []byte) []byte {
 			}
 			if b2 >= 0x40 && b2 <= 0xFE && b2 != 0x7F {
 				code := (uint16(b) << 8) | uint16(b2)
+				if code == 0xA3A0 {
+					sb.WriteRune(0xE5E5)
+					i += 2
+					continue
+				}
 				if r, ok := javaGB18030Overrides[code]; ok {
+					sb.WriteRune(r)
+					i += 2
+					continue
+				}
+				pair[0], pair[1] = b, b2
+				if r, ok := decodeXTextSingleRune(dec, dstBuf[:], pair[:]); ok {
 					sb.WriteRune(r)
 					i += 2
 					continue
@@ -3416,18 +3622,10 @@ func decodeJavaGB18030(raw []byte) []byte {
 					i += 2
 					continue
 				}
-				pair[0], pair[1] = b, b2
-				dec.Reset()
-				if out, err := dec.Bytes(pair[:]); err == nil {
-					r, sz := utf8.DecodeRune(out)
-					if sz == len(out) && r != utf8.RuneError {
-						sb.WriteRune(r)
-						i += 2
-						continue
-					}
-				}
 			}
-			if b2 >= utf8.RuneSelf {
+			if b2 >= 0x3A {
+				// Java 17 GB18030.Decoder: b2 in 0x3A..0x3F, 0x7F, 0xFF -> malformed(2);
+				// b2 < 0x30 -> malformed(1).
 				sb.WriteRune(utf8.RuneError)
 				i += 2
 				continue
@@ -3442,10 +3640,7 @@ func decodeJavaGB18030(raw []byte) []byte {
 // decodeJavaJIS0208Pair mirrors Java 17 strict JIS X 0208 (rows 0xA1..0xA8 and
 // 0xB0..0xF4, excluding NEC row 0xAD and IBM rows 0xF9..0xFC, with Java's 7 exact
 // JIS X 0208 overrides such as 0xA1C1 -> U+301C). Shared by EUC-JP and ISO-2022-JP.
-func decodeJavaJIS0208Pair(dec interface {
-	Reset()
-	Bytes([]byte) ([]byte, error)
-}, b, b2 byte) (rune, bool) {
+func decodeJavaJIS0208Pair(dec *encoding.Decoder, dst []byte, pair *[2]byte, b, b2 byte) (rune, bool) {
 	if !((b >= 0xA1 && b <= 0xA8) || (b >= 0xB0 && b <= 0xF4)) || b2 < 0xA1 || b2 > 0xFE {
 		return 0, false
 	}
@@ -3466,62 +3661,61 @@ func decodeJavaJIS0208Pair(dec interface {
 	case 0xA2CC:
 		return 0x00AC, true
 	}
-	var pair [2]byte
 	pair[0], pair[1] = b, b2
-	dec.Reset()
-	if out, err := dec.Bytes(pair[:]); err == nil {
-		r, sz := utf8.DecodeRune(out)
-		if sz == len(out) && r != utf8.RuneError {
-			return r, true
-		}
-	}
-	return 0, false
+	return decodeXTextSingleRune(dec, dst, pair[:])
 }
 
 // decodeJavaEUCJP mirrors Java 17 EUC-JP with exact JIS X 0208 table (rows
-// 0xA1..0xA8, 0xB0..0xF4, so NEC 0xADA1 -> U+FFFD and 0xA1C1 -> U+301C).
+// 0xA1..0xA8, 0xB0..0xF4), JIS X 0212 (0x8F 3-byte), and EUC_JP.Decoder
+// UNMAPPABLE[2]/UNMAPPABLE[3] consumption (e.g. a141 -> single U+FFFD).
 func decodeJavaEUCJP(raw []byte) []byte {
 	dec := japanese.EUCJP.NewDecoder()
 	var sb strings.Builder
 	sb.Grow(len(raw))
+	var dstBuf [4]byte
+	var pairBuf [2]byte
 	for i := 0; i < len(raw); {
 		b := raw[i]
 		if b < utf8.RuneSelf {
-			sb.WriteByte(b)
-			i++
+			start := i
+			for i < len(raw) && raw[i] < utf8.RuneSelf {
+				i++
+			}
+			sb.Write(raw[start:i])
 			continue
 		}
-		if b == 0x8E && i+1 < len(raw) {
-			b2 := raw[i+1]
-			if b2 >= 0xA1 && b2 <= 0xDF {
-				sb.WriteRune(rune(0xFF61 + int(b2-0xA1)))
-				i += 2
-				continue
-			}
-		}
-		if b == 0x8F && i+2 < len(raw) {
-			dec.Reset()
-			if out, err := dec.Bytes(raw[i : i+3]); err == nil {
-				r, sz := utf8.DecodeRune(out)
-				if sz == len(out) && r != utf8.RuneError {
+		if b == 0x8F {
+			if i+2 < len(raw) {
+				if r, ok := decodeXTextSingleRune(dec, dstBuf[:], raw[i:i+3]); ok {
 					sb.WriteRune(r)
 					i += 3
 					continue
 				}
+				sb.WriteRune(utf8.RuneError)
+				i += 3
+				continue
 			}
+			sb.WriteRune(utf8.RuneError)
+			i = len(raw)
+			continue
 		}
-		if b >= 0xA1 && b <= 0xFE && i+1 < len(raw) {
+		if i+1 < len(raw) {
 			b2 := raw[i+1]
-			if r, ok := decodeJavaJIS0208Pair(dec, b, b2); ok {
+			if b == 0x8E && b2 >= 0xA1 && b2 <= 0xDF {
+				sb.WriteRune(rune(0xFF61 + int(b2-0xA1)))
+				i += 2
+				continue
+			}
+			if r, ok := decodeJavaJIS0208Pair(dec, dstBuf[:], &pairBuf, b, b2); ok {
 				sb.WriteRune(r)
 				i += 2
 				continue
 			}
-			if b2 >= utf8.RuneSelf {
-				sb.WriteRune(utf8.RuneError)
-				i += 2
-				continue
-			}
+			// Java 17 EUC_JP.Decoder consumes 2 bytes (UNMAPPABLE[2]) for all invalid/unmapped
+			// 2-byte high-bit sequences (including a141 -> single U+FFFD).
+			sb.WriteRune(utf8.RuneError)
+			i += 2
+			continue
 		}
 		sb.WriteRune(utf8.RuneError)
 		i++
@@ -3530,7 +3724,8 @@ func decodeJavaEUCJP(raw []byte) []byte {
 }
 
 // decodeJavaISO2022JP mirrors Java 17 ISO-2022-JP, sharing the exact Java JIS X 0208
-// table with EUC-JP (e.g. 1b 24 42 21 41 1b 28 42 -> U+301C).
+// table with EUC-JP (e.g. 1b 24 42 21 41 1b 28 42 -> U+301C) and exact escape error
+// consumption (e.g. unsupported 1b 24 28 44 consumes 3-byte escape -> U+FFFD + 'D').
 func decodeJavaISO2022JP(raw []byte) []byte {
 	const (
 		isoModeASCII = iota
@@ -3542,34 +3737,57 @@ func decodeJavaISO2022JP(raw []byte) []byte {
 	mode := isoModeASCII
 	var sb strings.Builder
 	sb.Grow(len(raw))
+	var dstBuf [4]byte
+	var pairBuf [2]byte
 	for i := 0; i < len(raw); {
 		b := raw[i]
-		if b == 0x1B && i+2 < len(raw) {
-			b1, b2 := raw[i+1], raw[i+2]
-			if b1 == '(' {
-				switch b2 {
-				case 'B':
-					mode = isoModeASCII
-					i += 3
-					continue
-				case 'J':
-					mode = isoModeJIS0201Roman
-					i += 3
-					continue
-				case 'I':
-					mode = isoModeJIS0201Kana
-					i += 3
-					continue
-				}
-			} else if b1 == '$' && (b2 == '@' || b2 == 'B') {
-				mode = isoModeJIS0208
-				i += 3
-				continue
-			} else if b1 == '$' && b2 == '(' && i+3 < len(raw) && raw[i+3] == 'D' {
-				// JIS X 0212 not supported in standard ISO-2022-JP -> consume escape
-				i += 4
+		if b == 0x1B {
+			if i+1 >= len(raw) {
+				sb.WriteRune(utf8.RuneError)
+				i++
 				continue
 			}
+			b1 := raw[i+1]
+			if b1 == '(' {
+				if i+2 >= len(raw) {
+					sb.WriteRune(utf8.RuneError)
+					i += 2
+					continue
+				}
+				switch raw[i+2] {
+				case 'B':
+					mode = isoModeASCII
+				case 'J':
+					mode = isoModeJIS0201Roman
+				case 'I':
+					mode = isoModeJIS0201Kana
+				default:
+					sb.WriteRune(utf8.RuneError)
+				}
+				i += 3
+				continue
+			}
+			if b1 == '$' {
+				if i+2 >= len(raw) {
+					sb.WriteRune(utf8.RuneError)
+					i += 2
+					continue
+				}
+				b2 := raw[i+2]
+				if b2 == '@' || b2 == 'B' {
+					mode = isoModeJIS0208
+				} else {
+					// Unsupported ESC $ <x> (including ESC $ ( in 1b 24 28 44):
+					// consume 3 bytes as malformed escape -> U+FFFD (leaving 'D' intact).
+					sb.WriteRune(utf8.RuneError)
+				}
+				i += 3
+				continue
+			}
+			// Unsupported ESC <x> (e.g. 1b 41): consume 2 bytes as malformed escape.
+			sb.WriteRune(utf8.RuneError)
+			i += 2
+			continue
 		}
 		if b >= utf8.RuneSelf {
 			sb.WriteRune(utf8.RuneError)
@@ -3614,7 +3832,7 @@ func decodeJavaISO2022JP(raw []byte) []byte {
 				i += 2
 				continue
 			}
-			if r, ok := decodeJavaJIS0208Pair(dec, b|0x80, b2|0x80); ok {
+			if r, ok := decodeJavaJIS0208Pair(dec, dstBuf[:], &pairBuf, b|0x80, b2|0x80); ok {
 				sb.WriteRune(r)
 			} else {
 				sb.WriteRune(utf8.RuneError)
@@ -3625,21 +3843,29 @@ func decodeJavaISO2022JP(raw []byte) []byte {
 	return []byte(sb.String())
 }
 
-// decodeJavaEUCKR mirrors Java 17 strict EUC-KR (KS X 1001: 0xA1..0xFE x 0xA1..0xFE
-// + 0xA2E8 -> U+327E, excluding Windows-949 UHC lead bytes 0x81..0xA0).
+func isJavaEUCKRLead(b byte) bool {
+	return (b >= 0xA1 && b <= 0xAC) || (b >= 0xB0 && b <= 0xC8) || (b >= 0xCA && b <= 0xFD)
+}
+
+// decodeJavaEUCKR mirrors Java 17 strict EUC-KR (KS X 1001 leads A1..AC, B0..C8, CA..FD
+// + 0xA2E8 -> U+327E, excluding Windows-949 UHC and matching DoubleByte error lengths).
 func decodeJavaEUCKR(raw []byte) []byte {
 	dec := korean.EUCKR.NewDecoder()
 	var sb strings.Builder
 	sb.Grow(len(raw))
 	var pair [2]byte
+	var dstBuf [4]byte
 	for i := 0; i < len(raw); {
 		b := raw[i]
 		if b < utf8.RuneSelf {
-			sb.WriteByte(b)
-			i++
+			start := i
+			for i < len(raw) && raw[i] < utf8.RuneSelf {
+				i++
+			}
+			sb.Write(raw[start:i])
 			continue
 		}
-		if b >= 0xA1 && b <= 0xFE && i+1 < len(raw) {
+		if isJavaEUCKRLead(b) && i+1 < len(raw) {
 			b2 := raw[i+1]
 			if b2 >= 0xA1 && b2 <= 0xFE {
 				if b == 0xA2 && b2 == 0xE8 {
@@ -3648,17 +3874,13 @@ func decodeJavaEUCKR(raw []byte) []byte {
 					continue
 				}
 				pair[0], pair[1] = b, b2
-				dec.Reset()
-				if out, err := dec.Bytes(pair[:]); err == nil {
-					r, sz := utf8.DecodeRune(out)
-					if sz == len(out) && r != utf8.RuneError {
-						sb.WriteRune(r)
-						i += 2
-						continue
-					}
+				if r, ok := decodeXTextSingleRune(dec, dstBuf[:], pair[:]); ok {
+					sb.WriteRune(r)
+					i += 2
+					continue
 				}
 			}
-			if b2 >= utf8.RuneSelf {
+			if b2 >= utf8.RuneSelf && !isJavaEUCKRLead(b2) {
 				sb.WriteRune(utf8.RuneError)
 				i += 2
 				continue
@@ -3670,17 +3892,22 @@ func decodeJavaEUCKR(raw []byte) []byte {
 	return []byte(sb.String())
 }
 
-// decodeJavaWindows949 mirrors Java 17 x-windows-949 (UHC + 0xC9/0xFE PUA blocks).
+// decodeJavaWindows949 mirrors Java 17 x-windows-949 (UHC + 0xC9/0xFE PUA blocks,
+// without EUC-KR's 0xA2E8 mapping, and exact DoubleByte.Decoder error lengths).
 func decodeJavaWindows949(raw []byte) []byte {
 	dec := korean.EUCKR.NewDecoder()
 	var sb strings.Builder
 	sb.Grow(len(raw))
 	var pair [2]byte
+	var dstBuf [4]byte
 	for i := 0; i < len(raw); {
 		b := raw[i]
 		if b < utf8.RuneSelf {
-			sb.WriteByte(b)
-			i++
+			start := i
+			for i < len(raw) && raw[i] < utf8.RuneSelf {
+				i++
+			}
+			sb.Write(raw[start:i])
 			continue
 		}
 		if b >= 0x81 && b <= 0xFE && i+1 < len(raw) {
@@ -3695,24 +3922,15 @@ func decodeJavaWindows949(raw []byte) []byte {
 				i += 2
 				continue
 			}
-			if b == 0xA2 && b2 == 0xE8 {
-				sb.WriteRune(0x327E)
-				i += 2
-				continue
-			}
 			if (b2 >= 0x41 && b2 <= 0x5A) || (b2 >= 0x61 && b2 <= 0x7A) || (b2 >= 0x81 && b2 <= 0xFE) {
 				pair[0], pair[1] = b, b2
-				dec.Reset()
-				if out, err := dec.Bytes(pair[:]); err == nil {
-					r, sz := utf8.DecodeRune(out)
-					if sz == len(out) && r != utf8.RuneError {
-						sb.WriteRune(r)
-						i += 2
-						continue
-					}
+				if r, ok := decodeXTextSingleRune(dec, dstBuf[:], pair[:]); ok {
+					sb.WriteRune(r)
+					i += 2
+					continue
 				}
 			}
-			if b2 >= utf8.RuneSelf {
+			if b2 == 0x80 || b2 == 0xFF {
 				sb.WriteRune(utf8.RuneError)
 				i += 2
 				continue
@@ -3724,18 +3942,96 @@ func decodeJavaWindows949(raw []byte) []byte {
 	return []byte(sb.String())
 }
 
-// decodeJavaCP949 mirrors Java 17 x-IBM949 (cp949): IBM single bytes 0x80..0x84
-// and KS X 1001 overrides.
+// javaCP949ExtraTable covers Java 17 x-IBM949 (cp949) rows 0x9A(A6..FE)..0xA0(A1..FE).
+var javaCP949ExtraTable = [653]uint16{
+	0x01C2, 0x2266, 0x2267, 0x212A, 0xFFE4, 0x02BA, 0xF843, 0x64F1, 0x7FAF, 0x9163, 0xF844, 0x9ABC,
+	0x84B9, 0x54FD, 0x6243, 0x6AA0, 0x71B2, 0x754A, 0xF845, 0x96DE, 0x6772, 0x77BD, 0x8A41, 0x6831,
+	0x69D3, 0x7B9C, 0x874C, 0x970D, 0x76E5, 0x9E1B, 0x9278, 0x4F5D, 0x50B4, 0x5ABE, 0x5AD7, 0xF846,
+	0x750C, 0x89AF, 0x98B6, 0x63AC, 0x8DEA, 0x5DF9, 0x6F0C, 0x5C8C, 0x7B08, 0xF847, 0x9C2D, 0xF848,
+	0x7CEF, 0x5583, 0x66E9, 0x8FFA, 0x4F5E, 0xF849, 0x5B65, 0xF84A, 0x977C, 0x601B, 0x95E5, 0x97C3,
+	0x515A, 0x87F7, 0x7893, 0x83DF, 0x5484, 0x578C, 0x809A, 0x86AA, 0x6ED5, 0x706F, 0x9419, 0x7296,
+	0x5E71, 0x57D3, 0x6994, 0x6DBC, 0x9B4E, 0x7658, 0x8182, 0x8821, 0x9462, 0x6ADF, 0x9B23, 0x6624,
+	0x6CE0, 0x82D3, 0x86C9, 0x6F66, 0x826B, 0x8F64, 0x6F09, 0xF84B, 0x8F46, 0x7C5F, 0x857E, 0x8A84,
+	0xF84C, 0x50C2, 0x9ACF, 0x7ABF, 0x51DB, 0x5EE9, 0xF84D, 0x6F13, 0x79BB, 0x87AD, 0x9B51, 0x75F3,
+	0x5CA6, 0x5ABD, 0x87C7, 0x8B3E, 0x93DD, 0x9B18, 0x9B4D, 0x771B, 0x82FA, 0x8109, 0x4FDB, 0x8004,
+	0x927E, 0x6FDB, 0x77C7, 0x7030, 0x7CDC, 0x95A9, 0xF84E, 0x6B02, 0x7254, 0x80D6, 0x9AE3, 0x9B74,
+	0xF84F, 0x7FFB, 0x8F9F, 0x6C74, 0x8FAE, 0xF850, 0x99E2, 0x5F46, 0x8FF8, 0x9D07, 0x9EFC, 0x8760,
+	0x4E30, 0x8451, 0x4EC6, 0x7F58, 0x82FB, 0x8709, 0x982B, 0x9B92, 0xF851, 0x8561, 0xF852, 0x9AF4,
+	0x9EFB, 0x59A3, 0xF853, 0x6C98, 0x7765, 0x7BE6, 0x8153, 0x8F61, 0x9AC0, 0x64EF, 0x860B, 0xF854,
+	0x9870, 0x9B22, 0x59D2, 0xF855, 0x6942, 0x69CE, 0x7B25, 0x69CA, 0x9460, 0x6B43, 0x9364, 0x970E,
+	0x6BA4, 0x9C13, 0x566C, 0x5A7F, 0xF856, 0xF857, 0xF858, 0x5C20, 0x6103, 0xF859, 0x71F9, 0xF85A,
+	0x5070, 0xF85B, 0x6308, 0x8258, 0x9704, 0x87C0, 0x7463, 0x53DF, 0xF85C, 0x666C, 0x6EB2, 0x795F,
+	0xF85D, 0x9D89, 0x8671, 0x557B, 0xF85E, 0x7DE6, 0x77E7, 0xF85F, 0x843C, 0x8D0B, 0x9D08, 0x621E,
+	0x904F, 0x5D52, 0x8AF3, 0x9EEF, 0x9785, 0x6B38, 0x769A, 0x7919, 0x9749, 0x9628, 0xF860, 0x7BDB,
+	0x7C65, 0x7F98, 0x6554, 0x605A, 0xF861, 0xF862, 0x81D9, 0x8815, 0x8B8C, 0x5869, 0x995C, 0x5B30,
+	0x7768, 0x7FF3, 0x854B, 0x9068, 0x5ABC, 0x8580, 0x9C2E, 0x8558, 0x8202, 0x86F9, 0x5401, 0x71A8,
+	0x873F, 0x5E43, 0x885E, 0x56FF, 0x5E37, 0x8564, 0x9EDD, 0x9B3B, 0x6ABC, 0x73E2, 0x9F66, 0x6339,
+	0x682E, 0x9823, 0x4EDE, 0x7725, 0x7CA2, 0x8014, 0x89DC, 0x8D6D, 0x67DE, 0x6F5C, 0x8695, 0x5D82,
+	0x7634, 0x88C5, 0x7E94, 0x67E2, 0x86C6, 0x8C6C, 0x7CF4, 0x56C0, 0x5DD3, 0x78DA, 0x7FE6, 0x7A83,
+	0x6904, 0x6883, 0x6662, 0x7445, 0x8E36, 0xF863, 0x566A, 0x7681, 0x7AC8, 0x7B0A, 0x7CF6, 0x7D5B,
+	0x9BDB, 0x6A05, 0x8E64, 0x851F, 0x8098, 0x96BC, 0xF864, 0x8A3C, 0x75E3, 0xF865, 0x615A, 0x5231,
+	0x60B5, 0x6C05, 0x7C00, 0x8734, 0x8E91, 0x6FFA, 0x7C37, 0x873B, 0x780C, 0x9746, 0x5CED, 0x7D83,
+	0x9214, 0x9798, 0xF866, 0x8E85, 0x9AD1, 0x6031, 0x8471, 0x6467, 0xF867, 0x7503, 0x7B92, 0x97A6,
+	0x9E81, 0x9EA4, 0xF868, 0x8233, 0x51B2, 0x6A47, 0xF869, 0x5DF5, 0x5FB4, 0x9D44, 0x5FF1, 0x62C6,
+	0x6A50, 0x99C4, 0xF86A, 0x8759, 0x5E96, 0x70AE, 0x8216, 0x924B, 0x9784, 0xF86B, 0x84D6, 0x8E55,
+	0x7627, 0xF86C, 0x9DF3, 0x7095, 0x5EE8, 0xF86D, 0x7BCB, 0xF86E, 0x769E, 0x9190, 0x9DBB, 0x944A,
+	0x571C, 0x61FD, 0x9B1F, 0x5A93, 0x6033, 0x56C2, 0x7334, 0x7BCC, 0x5FFB, 0x8FC4, 0x9821, 0xAC02,
+	0xAC0B, 0xAC79, 0xAC87, 0xAC93, 0xACE9, 0xACFA, 0xAD19, 0xAD28, 0xAD2B, 0xAD9B, 0xADD5, 0xADEC,
+	0xAE02, 0xAE0F, 0xAE11, 0xAE27, 0xAE3C, 0xAE44, 0xAE49, 0xAE62, 0xAEA0, 0xAF04, 0xAF33, 0xAF4C,
+	0xAF58, 0xAF5B, 0xAF68, 0xAF93, 0xAFB2, 0xAFBF, 0xAFD8, 0xAFE7, 0xB00D, 0xB021, 0xB060, 0xB090,
+	0xB0BB, 0xB0EC, 0xB10F, 0xB11E, 0xB147, 0xB153, 0xB159, 0xB16F, 0xB17A, 0xB1A7, 0xB1B0, 0xB233,
+	0xB2A7, 0xB2C1, 0xB2D1, 0xB2E0, 0xB331, 0xB338, 0xB368, 0xB36A, 0xB39C, 0xB3D3, 0xB400, 0xB40F,
+	0xB42C, 0xB457, 0xB47F, 0xB4B4, 0xB4C1, 0xB4E7, 0xB52E, 0xB532, 0xB537, 0xB53F, 0xB568, 0xB584,
+	0xB5F4, 0xB680, 0xB6B8, 0xB70C, 0xB7D0, 0xB80F, 0xB894, 0xB8DC, 0xB917, 0xB990, 0xB9DF, 0xB9FB,
+	0xBA1C, 0xBA6B, 0xBA6D, 0xBA80, 0xBAAF, 0xBAC3, 0xBAE0, 0xBBC1, 0xBBD5, 0xBBDC, 0xBBE0, 0xBC0E,
+	0xBC28, 0xBC37, 0xBC5C, 0xBC68, 0xBC98, 0xBC9C, 0xBCB9, 0xBCCC, 0xBCD2, 0xBCD3, 0xBCD4, 0xBD23,
+	0xBD97, 0xBDB4, 0xBE18, 0xBE21, 0xBE28, 0xBE4B, 0xBE9C, 0xBEB4, 0xBEED, 0xBEF0, 0xBEF4, 0xBEFF,
+	0xBF24, 0xBF5C, 0xBF78, 0xBFC0, 0xBFD5, 0xBFDD, 0xBFE8, 0xC004, 0xC020, 0xC059, 0xC074, 0xC0AE,
+	0xC0B7, 0xC0BB, 0xC0C3, 0xC0C7, 0xC0CF, 0xC125, 0xC13F, 0xC151, 0xC157, 0xC193, 0xC1BB, 0xC28C,
+	0xC2B3, 0xC2C0, 0xC2E6, 0xC302, 0xC30B, 0xC327, 0xC330, 0xC343, 0xC34C, 0xC37B, 0xC385, 0xC399,
+	0xC3A0, 0xC3BC, 0xC3FC, 0xC43F, 0xC477, 0xC493, 0xC4D3, 0xC4D4, 0xC53C, 0xC53F, 0xC54F, 0xC55F,
+	0xC590, 0xC5AB, 0xC5B6, 0xC5F1, 0xC5F3, 0xC61D, 0xC62B, 0xC63A, 0xC6B7, 0xC6DF, 0xC70B, 0xC736,
+	0xC77B, 0xC7A7, 0xC7AA, 0xC807, 0xC814, 0xC81B, 0xC839, 0xC84B, 0xC890, 0xC89C, 0xC8A0, 0xC8AC,
+	0xC8B0, 0xC8B8, 0xC8E8, 0xC8F0, 0xC8F1, 0xC92B, 0xC96D, 0xC9A4, 0xC9D4, 0xCA30, 0xCA57, 0xCA70,
+	0xCA97, 0xCAA0, 0xCAD2, 0xCB2C, 0xCB80, 0xCBE5, 0xCBF0, 0xCC1F, 0xCC26, 0xCC2F, 0xCC3F, 0xCC42,
+	0xCC71, 0xCC7C, 0xCCE3, 0xCCE5, 0xCD40, 0xCDC3, 0xCE3C, 0xCE7B, 0xCE97, 0xCEA9, 0xCEC8, 0xCEFD,
+	0xCF19, 0xCF8D, 0xCF90, 0xCF9F, 0xCFAC, 0xCFBD, 0xD088, 0xD114, 0xD160, 0xD169, 0xD277, 0xD293,
+	0xD2CD, 0xD2E7, 0xD30A, 0xD326, 0xD359, 0xD360, 0xD3B2, 0xD3B5, 0xD3C7, 0xD424, 0xD4B0, 0xD4E9,
+	0xD505, 0xD510, 0xD519, 0xD520, 0xD524, 0xD55F, 0xD561, 0xD56C, 0xD571, 0xD5AC, 0xD5CF, 0xD62C,
+	0xD6A9, 0xD6B8, 0xD6D5, 0xD70C, 0xD76D,
+}
+
+func isJavaCP949Lead(b byte) bool {
+	return (b >= 0x8F && b <= 0xAC) || (b >= 0xB0 && b <= 0xFE)
+}
+
+func isJavaCP949Single(b byte) bool {
+	return b < utf8.RuneSelf || (b >= 0x80 && b <= 0x84)
+}
+
+// decodeJavaCP949 mirrors Java 17 x-IBM949 (cp949): IBM single bytes 0x80..0x84,
+// IBM PUA + extended Hanja/Hangul rows 0x8F..0xA0, KS X 1001 overrides, and exact
+// DoubleByte.Decoder error lengths.
 func decodeJavaCP949(raw []byte) []byte {
 	dec := korean.EUCKR.NewDecoder()
 	var sb strings.Builder
 	sb.Grow(len(raw))
 	var pair [2]byte
+	var dstBuf [4]byte
 	for i := 0; i < len(raw); {
 		b := raw[i]
 		if b < utf8.RuneSelf {
-			sb.WriteByte(b)
-			i++
+			if b == '\\' {
+				// Java 17 x-IBM949 (cp949) maps 0x5C -> U+20A9 (Won sign); 0x82 maps to '\'.
+				sb.WriteRune(0x20A9)
+				i++
+				continue
+			}
+			start := i
+			for i < len(raw) && raw[i] < utf8.RuneSelf && raw[i] != '\\' {
+				i++
+			}
+			sb.Write(raw[start:i])
 			continue
 		}
 		switch b {
@@ -3760,9 +4056,25 @@ func decodeJavaCP949(raw []byte) []byte {
 			i++
 			continue
 		}
-		if b >= 0xA1 && b <= 0xFE && i+1 < len(raw) {
+		if isJavaCP949Lead(b) && i+1 < len(raw) {
 			b2 := raw[i+1]
 			if b2 >= 0xA1 && b2 <= 0xFE {
+				if b >= 0x8F && b <= 0x99 {
+					sb.WriteRune(rune(0xE0BC + int(b-0x8F)*94 + int(b2-0xA1)))
+					i += 2
+					continue
+				}
+				if b == 0x9A && b2 <= 0xA5 {
+					sb.WriteRune(rune(0xE4C6 + int(b2-0xA1)))
+					i += 2
+					continue
+				}
+				if b >= 0x9A && b <= 0xA0 {
+					idx := int(b-0x9A)*94 + int(b2-0xA1) - 5
+					sb.WriteRune(rune(javaCP949ExtraTable[idx]))
+					i += 2
+					continue
+				}
 				if b == 0xC9 {
 					sb.WriteRune(rune(0xE000 + int(b2-0xA1)))
 					i += 2
@@ -3800,20 +4112,16 @@ func decodeJavaCP949(raw []byte) []byte {
 					i += 2
 					continue
 				}
-				if b != 0xAD && b != 0xAE && b != 0xAF && !(b == 0xA2 && b2 >= 0xE6) {
+				if code != 0xA2E6 && code != 0xA2E7 {
 					pair[0], pair[1] = b, b2
-					dec.Reset()
-					if out, err := dec.Bytes(pair[:]); err == nil {
-						r, sz := utf8.DecodeRune(out)
-						if sz == len(out) && r != utf8.RuneError {
-							sb.WriteRune(r)
-							i += 2
-							continue
-						}
+					if r, ok := decodeXTextSingleRune(dec, dstBuf[:], pair[:]); ok {
+						sb.WriteRune(r)
+						i += 2
+						continue
 					}
 				}
 			}
-			if b2 >= utf8.RuneSelf && b2 > 0x84 {
+			if !isJavaCP949Single(b2) && !isJavaCP949Lead(b2) {
 				sb.WriteRune(utf8.RuneError)
 				i += 2
 				continue
@@ -3866,22 +4174,30 @@ var javaBig5C7Table = [155]rune{
 	0x2479, 0x247A, 0x247B, 0x247C, 0x247D,
 }
 
+func isJavaBig5Lead(b byte) bool {
+	return (b >= 0xA1 && b <= 0xC7) || (b >= 0xC9 && b <= 0xF9)
+}
+
 // decodeJavaBig5 mirrors Java 17 standard Big5 (excluding HKSCS lead bytes
-// 0x81..0xA0, 0xC8, 0xFA..0xFE; applying Java's A1/A2 overrides and C6/C7 table).
+// 0x81..0xA0, 0xC8, 0xFA..0xFE; applying Java's A1/A2 overrides, C6/C7 table,
+// and exact DoubleByte.Decoder error lengths).
 func decodeJavaBig5(raw []byte) []byte {
 	dec := traditionalchinese.Big5.NewDecoder()
 	var sb strings.Builder
 	sb.Grow(len(raw))
 	var pair [2]byte
+	var dstBuf [4]byte
 	for i := 0; i < len(raw); {
 		b := raw[i]
 		if b < utf8.RuneSelf {
-			sb.WriteByte(b)
-			i++
+			start := i
+			for i < len(raw) && raw[i] < utf8.RuneSelf {
+				i++
+			}
+			sb.Write(raw[start:i])
 			continue
 		}
-		isValidLead := (b >= 0xA1 && b <= 0xC7) || (b >= 0xC9 && b <= 0xF9)
-		if isValidLead && i+1 < len(raw) {
+		if isJavaBig5Lead(b) && i+1 < len(raw) {
 			b2 := raw[i+1]
 			if (b2 >= 0x40 && b2 <= 0x7E) || (b2 >= 0xA1 && b2 <= 0xFE) {
 				code := (uint16(b) << 8) | uint16(b2)
@@ -3910,18 +4226,14 @@ func decodeJavaBig5(raw []byte) []byte {
 					(code >= 0xF9D6 && code <= 0xF9FE)
 				if !unmapped {
 					pair[0], pair[1] = b, b2
-					dec.Reset()
-					if out, err := dec.Bytes(pair[:]); err == nil {
-						r, sz := utf8.DecodeRune(out)
-						if sz == len(out) && r != utf8.RuneError {
-							sb.WriteRune(r)
-							i += 2
-							continue
-						}
+					if r, ok := decodeXTextSingleRune(dec, dstBuf[:], pair[:]); ok {
+						sb.WriteRune(r)
+						i += 2
+						continue
 					}
 				}
 			}
-			if b2 >= utf8.RuneSelf {
+			if b2 >= utf8.RuneSelf && !isJavaBig5Lead(b2) {
 				sb.WriteRune(utf8.RuneError)
 				i += 2
 				continue
@@ -3933,23 +4245,60 @@ func decodeJavaBig5(raw []byte) []byte {
 	return []byte(sb.String())
 }
 
-// decodeJavaBig5HKSCS mirrors Java 17 Big5-HKSCS (full 0x81..0xFE lead space
-// with Java's 20 exact overrides including 0xA145 -> U+2022).
+// javaBig5HKSCSExtraUnmapped lists the exact 86 non-range codes mapped by WHATWG
+// Big5 that Java 17 Big5-HKSCS leaves unmapped (sorted for binary search).
+var javaBig5HKSCSExtraUnmapped = [86]uint16{
+	0x8E69, 0x8E6F, 0x8E7E, 0x8EAB, 0x8EB4, 0x8ECD, 0x8ED0, 0x8F57, 0x8F69, 0x8F6E,
+	0x8FCB, 0x8FCC, 0x8FFE, 0x906D, 0x907A, 0x90DC, 0x90F1, 0x91BF, 0x9244, 0x92AF,
+	0x92B0, 0x92B1, 0x92B2, 0x92C8, 0x92D1, 0x9447, 0x94CA, 0x95D9, 0x9644, 0x96ED,
+	0x96FC, 0x9B76, 0x9B78, 0x9B7B, 0x9BC6, 0x9BDE, 0x9BEC, 0x9BF6, 0x9C42, 0x9C53,
+	0x9C62, 0x9C68, 0x9C6B, 0x9C77, 0x9CBC, 0x9CBD, 0x9CD0, 0x9D57, 0x9D5A, 0x9DC4,
+	0x9EA9, 0x9EEF, 0x9EFD, 0x9F60, 0x9F66, 0x9FCB, 0x9FD8, 0xA063, 0xA077, 0xA0D5,
+	0xA0DF, 0xA0E4, 0xA1C3, 0xA1C5, 0xFA5F, 0xFA66, 0xFABD, 0xFAC5, 0xFAD5, 0xFB48,
+	0xFBB8, 0xFBF3, 0xFBF9, 0xFC4F, 0xFC6C, 0xFCB9, 0xFCE2, 0xFCF1, 0xFDB7, 0xFDB8,
+	0xFDBB, 0xFDF1, 0xFE52, 0xFE6F, 0xFEAA, 0xFEDD,
+}
+
+func isJavaBig5HKSCSUnmapped(code uint16) bool {
+	if code >= 0xA3C0 && code <= 0xA3E1 {
+		return true
+	}
+	lo, hi := 0, len(javaBig5HKSCSExtraUnmapped)-1
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		v := javaBig5HKSCSExtraUnmapped[mid]
+		if code < v {
+			hi = mid - 1
+		} else if code > v {
+			lo = mid + 1
+		} else {
+			return true
+		}
+	}
+	return false
+}
+
+// decodeJavaBig5HKSCS mirrors Java 17 Big5-HKSCS (leads 0x87..0xFE, 20 exact
+// overrides, 120 unmapped exclusions, and HKSCS.Decoder UNMAPPABLE[2] consumption).
 func decodeJavaBig5HKSCS(raw []byte) []byte {
 	dec := traditionalchinese.Big5.NewDecoder()
 	var sb strings.Builder
 	sb.Grow(len(raw))
 	var pair [2]byte
+	var dstBuf [4]byte
 	for i := 0; i < len(raw); {
 		b := raw[i]
 		if b < utf8.RuneSelf {
-			sb.WriteByte(b)
-			i++
+			start := i
+			for i < len(raw) && raw[i] < utf8.RuneSelf {
+				i++
+			}
+			sb.Write(raw[start:i])
 			continue
 		}
-		if b >= 0x81 && b <= 0xFE && i+1 < len(raw) {
+		if i+1 < len(raw) {
 			b2 := raw[i+1]
-			if (b2 >= 0x40 && b2 <= 0x7E) || (b2 >= 0xA1 && b2 <= 0xFE) {
+			if b >= 0x87 && b <= 0xFE && ((b2 >= 0x40 && b2 <= 0x7E) || (b2 >= 0xA1 && b2 <= 0xFE)) {
 				code := (uint16(b) << 8) | uint16(b2)
 				if r, ok := javaBig5CommonOverrides[code]; ok {
 					sb.WriteRune(r)
@@ -3982,21 +4331,95 @@ func decodeJavaBig5HKSCS(raw []byte) []byte {
 					i += 2
 					continue
 				}
-				unmapped := code == 0xA1C3 || code == 0xA1C5 || (code >= 0xA3C0 && code <= 0xA3E1)
-				if !unmapped {
+				if !isJavaBig5HKSCSUnmapped(code) {
 					pair[0], pair[1] = b, b2
-					dec.Reset()
-					if out, err := dec.Bytes(pair[:]); err == nil {
-						r, sz := utf8.DecodeRune(out)
-						if sz == len(out) && r != utf8.RuneError {
-							sb.WriteRune(r)
-							i += 2
-							continue
-						}
+					if r, ok := decodeXTextSingleRune(dec, dstBuf[:], pair[:]); ok {
+						sb.WriteRune(r)
+						i += 2
+						continue
 					}
 				}
 			}
-			if b2 >= utf8.RuneSelf {
+			// Java 17 HKSCS.Decoder consumes 2 bytes (UNMAPPABLE[2]) for all invalid/unmapped
+			// high-bit pairs when at least 2 bytes remain.
+			sb.WriteRune(utf8.RuneError)
+			i += 2
+			continue
+		}
+		sb.WriteRune(utf8.RuneError)
+		i++
+	}
+	return []byte(sb.String())
+}
+
+// decodeJavaWindows950 mirrors Java 17 x-windows-950 (MS950 / windows-950):
+// Big5 base + exact Microsoft PUA rows (81..8D, 8E..A0, C6(A1..FE), C7..C8, FA..FE),
+// 0xF9FE -> U+2593, 0xA3C0..0xA3E0 unmapped, and DoubleByte.Decoder error lengths.
+func decodeJavaWindows950(raw []byte) []byte {
+	dec := traditionalchinese.Big5.NewDecoder()
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	var pair [2]byte
+	var dstBuf [4]byte
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b < utf8.RuneSelf {
+			start := i
+			for i < len(raw) && raw[i] < utf8.RuneSelf {
+				i++
+			}
+			sb.Write(raw[start:i])
+			continue
+		}
+		if b >= 0x81 && b <= 0xFE && i+1 < len(raw) {
+			b2 := raw[i+1]
+			if (b2 >= 0x40 && b2 <= 0x7E) || (b2 >= 0xA1 && b2 <= 0xFE) {
+				col := int(b2 - 0x40)
+				if b2 >= 0xA1 {
+					col = 63 + int(b2-0xA1)
+				}
+				switch {
+				case b >= 0x81 && b <= 0x8D:
+					sb.WriteRune(rune(0xEEB8 + int(b-0x81)*157 + col))
+					i += 2
+					continue
+				case b >= 0x8E && b <= 0xA0:
+					sb.WriteRune(rune(0xE311 + int(b-0x8E)*157 + col))
+					i += 2
+					continue
+				case b >= 0xFA && b <= 0xFE:
+					sb.WriteRune(rune(0xE000 + int(b-0xFA)*157 + col))
+					i += 2
+					continue
+				case b == 0xC6 && b2 >= 0xA1:
+					sb.WriteRune(rune(0xF6B1 + int(b2-0xA1)))
+					i += 2
+					continue
+				case b == 0xC7:
+					sb.WriteRune(rune(0xF70F + col))
+					i += 2
+					continue
+				case b == 0xC8:
+					sb.WriteRune(rune(0xF7AC + col))
+					i += 2
+					continue
+				}
+				code := (uint16(b) << 8) | uint16(b2)
+				if code == 0xF9FE {
+					sb.WriteRune(0x2593)
+					i += 2
+					continue
+				}
+				if !(code >= 0xA3C0 && code <= 0xA3E0) {
+					pair[0], pair[1] = b, b2
+					if r, ok := decodeXTextSingleRune(dec, dstBuf[:], pair[:]); ok {
+						sb.WriteRune(r)
+						i += 2
+						continue
+					}
+				}
+			}
+			if b2 == 0x80 || b2 == 0xFF {
 				sb.WriteRune(utf8.RuneError)
 				i += 2
 				continue
@@ -4009,7 +4432,8 @@ func decodeJavaBig5HKSCS(raw []byte) []byte {
 }
 
 // decodeJavaCESU8 mirrors Java 17 CESU-8 (UTF-8 without 4-byte sequences,
-// combining adjacent 3-byte UTF-16 surrogate pairs ED A0..AF 80..BF + ED B0..BF 80..BF).
+// combining adjacent 3-byte UTF-16 surrogate pairs ED A0..AF 80..BF + ED B0..BF 80..BF,
+// and accepting validly encoded 3-byte U+FFFD = EF BF BD).
 func decodeJavaCESU8(raw []byte) []byte {
 	var sb strings.Builder
 	sb.Grow(len(raw))
@@ -4026,13 +4450,16 @@ func decodeJavaCESU8(raw []byte) []byte {
 	for i := 0; i < len(raw); {
 		b := raw[i]
 		if b < utf8.RuneSelf {
-			sb.WriteByte(b)
-			i++
+			start := i
+			for i < len(raw) && raw[i] < utf8.RuneSelf {
+				i++
+			}
+			sb.Write(raw[start:i])
 			continue
 		}
 		if b >= 0xC2 && b <= 0xDF && i+1 < len(raw) && (raw[i+1]&0xC0) == 0x80 {
 			r, sz := utf8.DecodeRune(raw[i : i+2])
-			if sz == 2 && r != utf8.RuneError {
+			if sz == 2 {
 				sb.WriteRune(r)
 				i += 2
 				continue
@@ -4054,7 +4481,7 @@ func decodeJavaCESU8(raw []byte) []byte {
 		}
 		if b >= 0xE0 && b <= 0xEF && i+2 < len(raw) {
 			r, sz := utf8.DecodeRune(raw[i : i+3])
-			if sz == 3 && r != utf8.RuneError {
+			if sz == 3 {
 				sb.WriteRune(r)
 				i += 3
 				continue
@@ -4286,6 +4713,12 @@ func canonicalJava17Charset(lower string) string {
 		return "koi8-u"
 	case "ibm437", "437", "cp437", "cspc8codepage437", "ibm-437", "windows-437":
 		return "ibm437"
+	case "ibm850", "cp850", "cspc850multilingual", "850", "ibm-850":
+		return "ibm850"
+	case "ibm852", "cp852", "cspcp852", "852", "ibm-852":
+		return "ibm852"
+	case "ibm866", "cp866", "csibm866", "866", "ibm-866":
+		return "ibm866"
 	case "cesu-8", "cesu8", "cscesu-8":
 		return "cesu-8"
 	case "utf-16be", "utf_16be", "x-utf-16be", "iso-10646-ucs-2", "unicodebigunmarked":
@@ -4328,6 +4761,8 @@ func canonicalJava17Charset(lower string) string {
 		return "big5"
 	case "big5-hkscs", "big5_hkscs", "big5hk", "big5hkscs":
 		return "big5-hkscs"
+	case "x-windows-950", "ms950", "windows-950":
+		return "windows-950"
 	default:
 		return ""
 	}
@@ -4418,6 +4853,12 @@ func decodeJavaServletBodyWithCharset(cs javaServletCharset, raw []byte) []byte 
 		decoded = decodeJavaCharmap(raw, charmap.KOI8U)
 	case "ibm437":
 		decoded = decodeJavaCharmap(raw, charmap.CodePage437)
+	case "ibm850":
+		decoded = decodeJavaCharmap(raw, charmap.CodePage850)
+	case "ibm852":
+		decoded = decodeJavaCharmap(raw, charmap.CodePage852)
+	case "ibm866":
+		decoded = decodeJavaCharmap(raw, charmap.CodePage866)
 	case "cesu-8":
 		decoded = decodeJavaCESU8(raw)
 	case "utf-16be":
@@ -4471,6 +4912,8 @@ func decodeJavaServletBodyWithCharset(cs javaServletCharset, raw []byte) []byte 
 		decoded = decodeJavaBig5(raw)
 	case "big5-hkscs":
 		decoded = decodeJavaBig5HKSCS(raw)
+	case "windows-950":
+		decoded = decodeJavaWindows950(raw)
 	default:
 		decoded = decodeJavaUTF8(raw)
 	}
@@ -4713,6 +5156,10 @@ func jsonFormatParseErr(msg string) error {
 
 func (t *javaJsonFormatTokenizer) parseException(description string) error {
 	return jsonFormatParseErr(fmt.Sprintf("%d:%d: %s", t.line+1, t.col+1, description))
+}
+
+func (t *javaJsonFormatTokenizer) parseExceptionPreviousToken(description string) error {
+	return jsonFormatParseErr(fmt.Sprintf("%d:%d: %s", t.prevLine+1, t.prevCol+1, description))
 }
 
 func (t *javaJsonFormatTokenizer) skipWS() {
@@ -5167,11 +5614,38 @@ func (t *javaJsonFormatTokenizer) consumeStringValue() (string, error) {
 	}
 	raw := t.cur[1 : len(t.cur)-1]
 	val, err := unescapeJavaJsonFormatString(raw)
-	if err != nil {
+	if err != nil && !errors.Is(err, errUnpairedSurrogate) {
 		return "", t.parseException(err.Error())
 	}
-	if err := t.nextToken(); err != nil {
-		return "", err
+	if tokErr := t.nextToken(); tokErr != nil {
+		return "", tokErr
+	}
+	return val, nil
+}
+
+var errUnpairedSurrogate = errors.New("unpaired surrogate")
+
+func (t *javaJsonFormatTokenizer) consumeUtf8StringValue(fieldFullName string) (string, error) {
+	if len(t.cur) == 0 {
+		return "", t.parseException("Expected string.")
+	}
+	q := t.cur[0]
+	if q != '"' && q != '\'' {
+		return "", t.parseException("Expected string.")
+	}
+	if len(t.cur) < 2 || t.cur[len(t.cur)-1] != q {
+		return "", t.parseException("String missing ending quote.")
+	}
+	raw := t.cur[1 : len(t.cur)-1]
+	val, err := unescapeJavaJsonFormatString(raw)
+	if err != nil && !errors.Is(err, errUnpairedSurrogate) {
+		return "", t.parseException(err.Error())
+	}
+	if tokErr := t.nextToken(); tokErr != nil {
+		return "", tokErr
+	}
+	if errors.Is(err, errUnpairedSurrogate) {
+		return "", t.parseExceptionPreviousToken("String field " + fieldFullName + " contains an unpaired surrogate")
 	}
 	return val, nil
 }
@@ -5182,6 +5656,7 @@ func unescapeJavaJsonFormatString(raw string) (string, error) {
 	}
 	var sb strings.Builder
 	sb.Grow(len(raw))
+	hasUnpaired := false
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]
 		if c != '\\' {
@@ -5219,11 +5694,31 @@ func unescapeJavaJsonFormatString(raw string) (string, error) {
 			if err != nil {
 				return "", errors.New("Invalid escape sequence: '\\u'.")
 			}
-			sb.WriteRune(rune(v))
 			i += 4
+			r1 := rune(v)
+			if r1 >= 0xD800 && r1 <= 0xDBFF {
+				// Pair with immediately following low surrogate \uDC00..\uDFFF if present.
+				if i+6 < len(raw) && raw[i+1] == '\\' && raw[i+2] == 'u' {
+					if v2, err2 := strconv.ParseUint(raw[i+3:i+7], 16, 16); err2 == nil && v2 >= 0xDC00 && v2 <= 0xDFFF {
+						sb.WriteRune(utf16.DecodeRune(r1, rune(v2)))
+						i += 6
+						continue
+					}
+				}
+				hasUnpaired = true
+				continue
+			}
+			if r1 >= 0xDC00 && r1 <= 0xDFFF {
+				hasUnpaired = true
+				continue
+			}
+			sb.WriteRune(r1)
 		default:
 			sb.WriteByte(raw[i])
 		}
+	}
+	if hasUnpaired {
+		return "", errUnpairedSurrogate
 	}
 	return sb.String(), nil
 }
@@ -5235,7 +5730,8 @@ type mergedBlockReq struct {
 
 // mergeBlockReqJSON mirrors java-tron GetBlockServlet.buildRequest -> JsonFormat.merge
 // onto protocol.BlockReq (exact-case "id_or_num" string and "detail" bool; unknown fields
-// such as "ID_OR_NUM" are skipped, and non-string "id_or_num" fails with "1:14: Expected string.").
+// such as "ID_OR_NUM" are skipped, non-string "id_or_num" fails with "1:14: Expected string.",
+// and unpaired surrogates fail with "1:14: String field protocol.BlockReq.id_or_num contains an unpaired surrogate").
 func mergeBlockReqJSON(rawBody []byte) (mergedBlockReq, error) {
 	t, err := newJavaJsonFormatTokenizer(rawBody)
 	if err != nil {
@@ -5260,7 +5756,7 @@ func mergeBlockReqJSON(rawBody []byte) (mergedBlockReq, error) {
 		switch fieldName {
 		case "id_or_num":
 			err = t.mergeKnownField(true, func() error {
-				s, err := t.consumeStringValue()
+				s, err := t.consumeUtf8StringValue("protocol.BlockReq.id_or_num")
 				if err != nil {
 					return err
 				}

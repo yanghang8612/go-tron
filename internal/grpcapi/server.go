@@ -367,7 +367,7 @@ func (s *Server) GetBlockByNum2(_ context.Context, in *apipb.NumberMessage) (*ap
 	return blockToExtention(block), nil
 }
 
-// GetBlock returns a block extension by empty (head), signed decimal number (+N/N), or 64-hex BlockID.
+// GetBlock returns a block extension by empty (head), signed decimal number (+N/N/Unicode digits), or 64-hex BlockID.
 // Mirrors java-tron Wallet.java:4798-4840 & RpcApiService.java:2500-2513.
 func (s *Server) GetBlock(_ context.Context, in *apipb.BlockReq) (*apipb.BlockExtention, error) {
 	if in == nil {
@@ -377,7 +377,7 @@ func (s *Server) GetBlock(_ context.Context, in *apipb.BlockReq) (*apipb.BlockEx
 	if idOrNum == "" {
 		block := s.backend.CurrentBlock()
 		if block == nil {
-			return nil, status.Error(codes.NotFound, "no current block")
+			return &apipb.BlockExtention{}, nil
 		}
 		return blockToExtentionWithDetail(block, in.GetDetail()), nil
 	}
@@ -386,26 +386,49 @@ func (s *Server) GetBlock(_ context.Context, in *apipb.BlockReq) (*apipb.BlockEx
 		if num < 0 {
 			return nil, status.Error(codes.InvalidArgument, "num must be non-positive number.")
 		}
+		if cur := s.backend.CurrentBlock(); cur != nil && uint64(num) > cur.Number() {
+			return &apipb.BlockExtention{}, nil
+		}
 		block, err := s.backend.GetBlockByNumber(uint64(num))
 		if err != nil {
-			return nil, grpcBlockLookupError(err, "block not found")
+			if isPrunedHistoryError(err) {
+				return nil, status.Error(codes.FailedPrecondition, err.Error())
+			}
+			if blockLookupNotFound(err) {
+				return &apipb.BlockExtention{}, nil
+			}
+			return nil, status.Error(codes.Internal, err.Error())
 		}
 		if block == nil {
-			return nil, status.Error(codes.NotFound, "block not found")
+			return &apipb.BlockExtention{}, nil
 		}
 		return blockToExtentionWithDetail(block, in.GetDetail()), nil
 	}
 
-	hash, _, ok, err := parseGRPCBlockID(idOrNum)
+	hash, hashBytes, ok, err := parseGRPCBlockID(idOrNum)
 	if !ok || err != nil {
+		return nil, status.Error(codes.InvalidArgument, "id must be legal block hash.")
+	}
+	hashNum := int64(binary.BigEndian.Uint64(hashBytes[:8]))
+	var headNum uint64
+	if cur := s.backend.CurrentBlock(); cur != nil {
+		headNum = cur.Number()
+	}
+	if hashNum < 0 || uint64(hashNum) > headNum {
 		return nil, status.Error(codes.InvalidArgument, "id must be legal block hash.")
 	}
 	block, err := s.backend.GetBlockByHash(hash)
 	if err != nil {
-		return nil, grpcBlockLookupError(err, "block not found")
+		if isPrunedHistoryError(err) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+		if blockLookupNotFound(err) {
+			return &apipb.BlockExtention{}, nil
+		}
+		return nil, status.Error(codes.Internal, err.Error())
 	}
 	if block == nil {
-		return nil, status.Error(codes.NotFound, "block not found")
+		return &apipb.BlockExtention{}, nil
 	}
 	return blockToExtentionWithDetail(block, in.GetDetail()), nil
 }

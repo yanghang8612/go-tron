@@ -3,6 +3,7 @@ package grpcapi_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
 )
 
 // solidTestBackend wraps testBackend with controllable solid/pbft numbers.
@@ -778,9 +780,14 @@ func TestSolidity_GetBlockNumberRejectsAboveSolidBeforeBackend(t *testing.T) {
 	backend := &solidTestBackend{solidNum: 5}
 	client := newSolidityClient(t, backend)
 
-	_, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "10", Detail: true})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound for block above solid, got %v", err)
+	// P2-R18-07: Mirrors java-tron Wallet.java:4805-4807 & RpcApiService.java:2503:
+	// above-solid numeric height returns empty BlockExtention + OK without querying storage.
+	resp, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "10", Detail: true})
+	if err != nil {
+		t.Fatalf("want OK empty BlockExtention for numeric block above solid, got %v", err)
+	}
+	if len(resp.GetBlockid()) != 0 || resp.GetBlockHeader() != nil || len(resp.GetTransactions()) != 0 {
+		t.Fatalf("want empty BlockExtention{}, got %+v", resp)
 	}
 	if backend.blockNumCalls != 0 {
 		t.Fatalf("GetBlock queried backend %d times for unsolidified number, want 0", backend.blockNumCalls)
@@ -792,12 +799,17 @@ func TestSolidity_GetBlockIDRejectsAboveSolidBeforeBackend(t *testing.T) {
 	backend := &solidTestBackend{solidNum: 5}
 	client := newSolidityClient(t, backend)
 
-	_, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: hash.Hex(), Detail: true})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound for block id above solid, got %v", err)
+	// P2-R18-07: Mirrors java-tron Wallet.java:4820-4824: signed prefix num > solidBound
+	// or num < 0 (64*'f') rejects with InvalidArgument "id must be legal block hash."
+	// BEFORE querying backend hash storage.
+	for _, badID := range []string{hash.Hex(), strings.Repeat("f", 64)} {
+		_, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: badID, Detail: true})
+		if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "id must be legal block hash.") {
+			t.Fatalf("Solidity GetBlock(%q) = %v, want InvalidArgument 'id must be legal block hash.'", badID, err)
+		}
 	}
 	if backend.hashCalls != 0 {
-		t.Fatalf("GetBlock queried hash backend %d times for unsolidified id, want 0", backend.hashCalls)
+		t.Fatalf("GetBlock queried hash backend %d times for illegal/unsolidified id, want 0", backend.hashCalls)
 	}
 }
 
@@ -826,37 +838,94 @@ func TestSolidity_GetBlockIDWithinSolidUsesHashLookup(t *testing.T) {
 }
 
 func TestSolidity_GetBlockDetailFalseOmitsTransactionBody(t *testing.T) {
-	block := types.NewBlockFromPB(&corepb.Block{
+	// §5.3 + P2-R18-07: solid head (10) distinct from requested block (2/5),
+	// exact raw bytes & SHA-256 verification, multi-tx ordering, and Unicode digit "２".
+	solidHead := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 10},
+		},
+	})
+	block2 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 2},
+		},
+		Transactions: []*corepb.Transaction{
+			{RawData: &corepb.TransactionRaw{Timestamp: 99}},
+			{RawData: &corepb.TransactionRaw{Timestamp: 100}},
+		},
+	})
+	block5 := types.NewBlockFromPB(&corepb.Block{
 		BlockHeader: &corepb.BlockHeader{
 			RawData: &corepb.BlockHeaderRaw{Number: 5},
 		},
 		Transactions: []*corepb.Transaction{{
-			RawData: &corepb.TransactionRaw{Timestamp: 9},
+			RawData: &corepb.TransactionRaw{Timestamp: 99},
 		}},
 	})
 	backend := &solidTestBackend{
-		testBackend: testBackend{block: block},
-		solidNum:    5,
+		testBackend: testBackend{
+			block: solidHead,
+			blocksByNum: map[uint64]*types.Block{
+				2:  block2,
+				5:  block5,
+				10: solidHead,
+			},
+		},
+		solidNum: 10,
 	}
 	client := newSolidityClient(t, backend)
+
+	wantRaw99, _ := hex.DecodeString("7063")
+	wantHash99 := sha256.Sum256(wantRaw99)
+	wantRaw100, _ := hex.DecodeString("7064")
+	wantHash100 := sha256.Sum256(wantRaw100)
 
 	// P2-R17-07: detail=false clears transactions (Wallet.java:4836-4840).
 	resp, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "5"})
 	if err != nil {
-		t.Fatalf("GetBlock detail=false: %v", err)
+		t.Fatalf("GetBlock(5, detail=false): %v", err)
+	}
+	if resp.GetBlockHeader().GetRawData().GetNumber() != 5 || backend.lastNumQueried != 5 {
+		t.Fatalf("GetBlock(5) = num %d queried %d, want 5/5", resp.GetBlockHeader().GetRawData().GetNumber(), backend.lastNumQueried)
 	}
 	if len(resp.GetTransactions()) != 0 {
 		t.Fatalf("detail=false transaction count = %d, want 0", len(resp.GetTransactions()))
 	}
-	// detail=true and "+5" selector populate TransactionExtention.Result{true, SUCCESS}.
+	// detail=true and "+5" (distinct from solid head 10!) populate exact bytes, SHA-256, and Result{true, SUCCESS}.
 	respDetail, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "+5", Detail: true})
 	if err != nil {
 		t.Fatalf("GetBlock(+5, detail=true): %v", err)
 	}
+	if respDetail.GetBlockHeader().GetRawData().GetNumber() != 5 || backend.lastNumQueried != 5 {
+		t.Fatalf("GetBlock(+5) = num %d queried %d, want 5/5", respDetail.GetBlockHeader().GetRawData().GetNumber(), backend.lastNumQueried)
+	}
 	txs := respDetail.GetTransactions()
-	if len(txs) != 1 || txs[0].GetTransaction() == nil || len(txs[0].GetTxid()) != common.HashLength ||
-		txs[0].GetResult() == nil || !txs[0].GetResult().GetResult() || txs[0].GetResult().GetCode() != apipb.Return_SUCCESS {
+	if len(txs) != 1 || txs[0].GetResult() == nil || !txs[0].GetResult().GetResult() || txs[0].GetResult().GetCode() != apipb.Return_SUCCESS {
 		t.Fatalf("Solidity GetBlock(+5, detail=true) transactions = %+v, want 1 tx with Result{true, SUCCESS}", txs)
+	}
+	gotRaw, _ := proto.Marshal(txs[0].GetTransaction().GetRawData())
+	if !bytes.Equal(gotRaw, wantRaw99) || !bytes.Equal(txs[0].GetTxid(), wantHash99[:]) {
+		t.Fatalf("Solidity GetBlock(+5) raw=%x txid=%x, want %x/%x", gotRaw, txs[0].GetTxid(), wantRaw99, wantHash99)
+	}
+	// Full-width Unicode digit "２" resolves multi-tx block 2 in order with exact bytes & SHA-256.
+	respFW2, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "\uFF12", Detail: true})
+	if err != nil {
+		t.Fatalf("Solidity GetBlock(full-width 2, detail=true): %v", err)
+	}
+	if respFW2.GetBlockHeader().GetRawData().GetNumber() != 2 || backend.lastNumQueried != 2 || len(respFW2.GetTransactions()) != 2 {
+		t.Fatalf("Solidity GetBlock(full-width 2) = (num=%d, queried=%d, txs=%d), want (2, 2, 2)",
+			respFW2.GetBlockHeader().GetRawData().GetNumber(), backend.lastNumQueried, len(respFW2.GetTransactions()))
+	}
+	for i, want := range []struct {
+		raw  []byte
+		hash [32]byte
+	}{{wantRaw99, wantHash99}, {wantRaw100, wantHash100}} {
+		txExt := respFW2.GetTransactions()[i]
+		gotB, _ := proto.Marshal(txExt.GetTransaction().GetRawData())
+		if !bytes.Equal(gotB, want.raw) || !bytes.Equal(txExt.GetTxid(), want.hash[:]) ||
+			txExt.GetResult() == nil || !txExt.GetResult().GetResult() || txExt.GetResult().GetCode() != apipb.Return_SUCCESS {
+			t.Fatalf("Solidity multi-tx[%d] mismatch: raw=%x txid=%x res=%+v", i, gotB, txExt.GetTxid(), txExt.GetResult())
+		}
 	}
 }
 

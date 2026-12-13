@@ -510,12 +510,28 @@ func TestHTTPParityAuditHardening(t *testing.T) {
 		t.Fatalf("duplicate signer must fail with PERMISSION_ERROR, got %v (%s)", dupRes.Result.Code, dupRes.Result.Message)
 	}
 
-	// 4. Structured raw_data JSON accepted without raw_data_hex (API-M2).
+	// 4. Structured raw_data JSON accepted without raw_data_hex (API-M2) and preserves
+	//    omitted parameter.type_url without synthesizing it (P2-R18-05).
 	recStruct := httptest.NewRecorder()
 	structBody := `{"raw_data":{"contract":[{"type":"TransferContract","parameter":{"value":{"owner_address":"` + wantB58 + `","to_address":"` + crypto.AddressToBase58(toAddr) + `","amount":100}}}],"timestamp":1700000000000,"expiration":1700000060000},"visible":true}`
 	handler.ServeHTTP(recStruct, httptest.NewRequest(http.MethodPost, "/wallet/getapprovedlist", strings.NewReader(structBody)))
 	if recStruct.Code != http.StatusOK {
 		t.Fatalf("structured raw_data expected 200, got %d (%s)", recStruct.Code, recStruct.Body.String())
+	}
+	var structResp map[string]any
+	if err := json.Unmarshal(recStruct.Body.Bytes(), &structResp); err != nil {
+		t.Fatalf("unmarshal structured getapprovedlist: %v", err)
+	}
+	txWrap, ok := structResp["transaction"].(map[string]any)
+	if !ok {
+		t.Fatalf("structured getapprovedlist missing transaction wrapper: %+v", structResp)
+	}
+	innerStructTx, ok := txWrap["transaction"].(map[string]any)
+	if !ok {
+		t.Fatalf("structured getapprovedlist missing inner transaction: %+v", txWrap)
+	}
+	if rawHex, _ := innerStructTx["raw_data_hex"].(string); strings.Contains(rawHex, hex.EncodeToString([]byte("type.googleapis.com/protocol.TransferContract"))) {
+		t.Fatalf("structured getapprovedlist MUST NOT synthesize absent type_url in raw_data_hex: %s", rawHex)
 	}
 
 	// 5. createCommonTransaction preserves int64 > 2^53, rejects invalid address, and sets extra_data (API-H3).
@@ -569,8 +585,8 @@ func TestHTTPParityAuditHardening(t *testing.T) {
 	}
 	be.contractInfoErr = nil
 
-	// 7. broadcasthex encodes JsonFormat.printToString(tx, true) (without computed txID/raw_data_hex)
-	//    and raw UTF-8 error message (BroadcastHexServlet.java:53-54, P3-R17-04).
+	// 7. broadcasthex encodes JsonFormat.printToString(tx, true) (without computed txID/raw_data_hex
+	//    and with raw hex Any.value, NOT unpacked object) and raw UTF-8 error message (BroadcastHexServlet.java:53-54, P3-R18-03).
 	be.validateErr = errors.New("bad tx")
 	txBytes, _ := proto.Marshal(signedTx)
 	recBH := httptest.NewRecorder()
@@ -583,15 +599,33 @@ func TestHTTPParityAuditHardening(t *testing.T) {
 	if bhOut["message"] != "bad tx" {
 		t.Fatalf("broadcasthex message expected UTF-8 'bad tx', got %#v", bhOut["message"])
 	}
+	nestedTxStr, ok := bhOut["transaction"].(string)
+	if !ok {
+		t.Fatalf("broadcasthex transaction field not string: %T %+v", bhOut["transaction"], bhOut)
+	}
 	var nestedBH map[string]any
-	if err := json.Unmarshal([]byte(bhOut["transaction"].(string)), &nestedBH); err != nil {
+	if err := json.Unmarshal([]byte(nestedTxStr), &nestedBH); err != nil {
 		t.Fatalf("broadcasthex nested transaction json: %v", err)
 	}
 	if _, hasTxID := nestedBH["txID"]; hasTxID {
-		t.Fatalf("broadcasthex transaction should omit computed txID, got %s", bhOut["transaction"])
+		t.Fatalf("broadcasthex transaction should omit computed txID, got %s", nestedTxStr)
 	}
 	if _, hasRawHex := nestedBH["raw_data_hex"]; hasRawHex {
-		t.Fatalf("broadcasthex transaction should omit computed raw_data_hex, got %s", bhOut["transaction"])
+		t.Fatalf("broadcasthex transaction should omit computed raw_data_hex, got %s", nestedTxStr)
+	}
+	nestedRaw, ok := nestedBH["raw_data"].(map[string]any)
+	if !ok {
+		t.Fatalf("broadcasthex nested transaction missing raw_data: %+v", nestedBH)
+	}
+	nestedContracts, ok := nestedRaw["contract"].([]any)
+	if !ok || len(nestedContracts) != 1 {
+		t.Fatalf("broadcasthex nested contracts = %+v, want 1", nestedRaw["contract"])
+	}
+	c0, _ := nestedContracts[0].(map[string]any)
+	p0, _ := c0["parameter"].(map[string]any)
+	if valHex, ok := p0["value"].(string); !ok || valHex != hex.EncodeToString(signedTx.RawData.Contract[0].Parameter.Value) {
+		t.Fatalf("broadcasthex nested parameter.value = %T(%#v), want raw hex string %q",
+			p0["value"], p0["value"], hex.EncodeToString(signedTx.RawData.Contract[0].Parameter.Value))
 	}
 	be.validateErr = nil
 

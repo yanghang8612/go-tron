@@ -2395,8 +2395,10 @@ func TestBroadcastTransactionValidateError(t *testing.T) {
 	envelope := buildBroadcastEnvelope(t)
 	result := postJSON(t, srv.URL+"/wallet/broadcasttransaction", envelope)
 
-	if result["result"] != false {
-		t.Fatalf("expected result=false, got %v", result["result"])
+	// Mirror java-tron BroadcastServlet.java:58-61 (P3-R18-03): proto3 JsonFormat
+	// omits default false "result" on failure; message is hex when visible=false.
+	if _, hasResult := result["result"]; hasResult {
+		t.Fatalf("expected default false 'result' omitted on failure, got %+v", result)
 	}
 	if result["code"] != "CONTRACT_VALIDATE_ERROR" {
 		t.Fatalf("expected code=CONTRACT_VALIDATE_ERROR, got %v", result["code"])
@@ -2415,6 +2417,21 @@ func TestBroadcastTransactionValidateError(t *testing.T) {
 	}
 	if string(decoded) != "owner account not found" {
 		t.Fatalf("decoded message mismatch: got %q", string(decoded))
+	}
+
+	// visible=true emits raw UTF-8 message and also omits default false "result".
+	var visEnv map[string]any
+	if err := json.Unmarshal([]byte(envelope), &visEnv); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	visEnv["visible"] = true
+	visBytes, _ := json.Marshal(visEnv)
+	visResult := postJSON(t, srv.URL+"/wallet/broadcasttransaction", string(visBytes))
+	if _, hasResult := visResult["result"]; hasResult {
+		t.Fatalf("visible=true expected omitted 'result' on failure, got %+v", visResult)
+	}
+	if visResult["code"] != "CONTRACT_VALIDATE_ERROR" || visResult["message"] != "owner account not found" {
+		t.Fatalf("visible=true failure = %+v, want UTF-8 message 'owner account not found'", visResult)
 	}
 }
 

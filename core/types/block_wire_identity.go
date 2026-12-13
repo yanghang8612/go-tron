@@ -274,6 +274,9 @@ func IterateBlockWireIdentity(ctx context.Context, data []byte, yield func(int, 
 	}
 	number, blockHash := block.Number(), block.Hash()
 	for i, tx := range block.Transactions() {
+		if err := ctx.Err(); err != nil {
+			return 0, common.Hash{}, err
+		}
 		var txHash common.Hash
 		if tx != nil {
 			txHash = tx.Hash()

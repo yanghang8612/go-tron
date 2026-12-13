@@ -1501,16 +1501,46 @@ func (a stateCodeColdHistoryExactAdapter) GetCodeAtOrBefore(codeHash tcommon.Has
 	return a.base.GetCode(codeHash, txNum)
 }
 
-// errStateCodeColdHistory defers a missing-cutoff error until cold bytecode
-// lookup is actually required, so live-head EOA, absent-account, and valid
-// hot-code reads succeed without requiring historical tx-range metadata while
-// never invoking an underlying cold provider with a substituted block number.
-type errStateCodeColdHistory struct {
-	err error
+// lazyStateCodeColdHistory defers block-end state txNum cutoff resolution until
+// a hot state-code miss actually requires cold bytecode retrieval. Live-head
+// EOA, absent-account, and valid hot-code reads therefore perform zero cold
+// range lookups, while any cold code lookup resolves the cutoff lazily with
+// cancellation, exact-provider adaptation, and fail-closed ContractInfraError
+// classification preserved.
+type lazyStateCodeColdHistory struct {
+	b        *TronBackend
+	session  *archiveStateSession
+	blockNum uint64
+	base     state.StateCodeColdHistoryAtOrBefore
+
+	once       sync.Once
+	cutoff     uint64
+	resolveErr error
 }
 
-func (e errStateCodeColdHistory) GetCodeAtOrBefore(codeHash tcommon.Hash, txNum uint64) ([]byte, bool, error) {
-	return nil, false, e.err
+func (l *lazyStateCodeColdHistory) GetCodeAtOrBefore(codeHash tcommon.Hash, _ uint64) ([]byte, bool, error) {
+	if err := l.session.sessionContext().Err(); err != nil {
+		return nil, false, wrapContractInfraError(fmt.Errorf("resolve archive code txnum for block %d: %w", l.blockNum, err))
+	}
+	l.once.Do(func() {
+		txNum, found, txErr := l.session.txNumAtBlockEnd(l.b, l.blockNum)
+		if txErr != nil {
+			l.resolveErr = wrapContractInfraError(fmt.Errorf("resolve archive code txnum for block %d: %w", l.blockNum, txErr))
+			return
+		}
+		if !found && l.blockNum > 0 {
+			l.resolveErr = wrapContractInfraError(fmt.Errorf("resolve archive code txnum for block %d: state tx range unavailable", l.blockNum))
+			return
+		}
+		l.cutoff = txNum
+	})
+	if l.resolveErr != nil {
+		return nil, false, l.resolveErr
+	}
+	if err := l.session.sessionContext().Err(); err != nil {
+		return nil, false, wrapContractInfraError(fmt.Errorf("resolve archive code txnum for block %d: %w", l.blockNum, err))
+	}
+	return l.base.GetCodeAtOrBefore(codeHash, l.cutoff)
 }
 
 func resolveColdCodeProvider(ch state.StateDomainChangeColdHistory) (state.StateCodeColdHistoryAtOrBefore, bool) {
@@ -1534,19 +1564,13 @@ func (b *TronBackend) resolveStrictStateCodeSources(blockNum uint64, session *ar
 	)
 	if session != nil && session.reader != nil {
 		if ch, ok := resolveColdCodeProvider(session.effectiveColdHistory(b)); ok {
-			txNum, found, txErr := session.txNumAtBlockEnd(b, blockNum)
-			if txErr != nil {
-				return nil, nil, 0, wrapContractInfraError(fmt.Errorf("resolve archive code txnum for block %d: %w", blockNum, txErr))
+			baseColdCode = &lazyStateCodeColdHistory{
+				b:        b,
+				session:  session,
+				blockNum: blockNum,
+				base:     ch,
 			}
-			if !found && blockNum > 0 {
-				baseColdCode = errStateCodeColdHistory{
-					err: wrapContractInfraError(fmt.Errorf("resolve archive code txnum for block %d: state tx range unavailable", blockNum)),
-				}
-				coldCutoff = 0
-			} else {
-				baseColdCode = ch
-				coldCutoff = txNum
-			}
+			coldCutoff = 0
 		}
 	} else if b.chain != nil && b.chain.stateCodeColdHistory != nil {
 		baseColdCode = b.chain.stateCodeColdHistory
@@ -2757,17 +2781,12 @@ func (b *TronBackend) archiveExecutionStateInSession(root tcommon.Hash, blockNum
 
 	statedbCopy.SetHistoricalLatestView(history, historyBlock)
 	if codeColdHistory, ok := resolveColdCodeProvider(session.effectiveColdHistory(b)); ok {
-		txNum, found, err := session.txNumAtBlockEnd(b, historyBlock)
-		if err != nil {
-			return nil, fmt.Errorf("resolve archive code txnum for block %d: %w", historyBlock, err)
-		}
-		if !found && historyBlock > 0 {
-			statedbCopy.SetCodeColdHistory(errStateCodeColdHistory{
-				err: wrapContractInfraError(fmt.Errorf("resolve archive code txnum for block %d: state tx range unavailable", historyBlock)),
-			}, 0)
-		} else {
-			statedbCopy.SetCodeColdHistory(codeColdHistory, txNum)
-		}
+		statedbCopy.SetCodeColdHistory(&lazyStateCodeColdHistory{
+			b:        b,
+			session:  session,
+			blockNum: historyBlock,
+			base:     codeColdHistory,
+		}, 0)
 	} else {
 		statedbCopy.SetCodeColdHistory(nil, 0)
 	}

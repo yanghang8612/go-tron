@@ -3,6 +3,8 @@ package grpcapi_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net"
 	"strings"
@@ -28,6 +30,7 @@ const bufSize = 1 << 20
 // testBackend is a minimal stub implementation of tronapi.Backend for grpcapi tests.
 type testBackend struct {
 	block                   *types.Block
+	blocksByNum             map[uint64]*types.Block
 	blocks                  []*types.Block // for range queries
 	blockNumCalls           int
 	lastNumQueried          uint64
@@ -97,6 +100,9 @@ func (b *testBackend) GetBlockByNumber(n uint64) (*types.Block, error) {
 	b.lastNumQueried = n
 	if b.blockErr != nil {
 		return nil, b.blockErr
+	}
+	if b.blocksByNum != nil {
+		return b.blocksByNum[n], nil
 	}
 	return b.block, nil
 }
@@ -1029,53 +1035,140 @@ func TestGetBlockIDUsesHashLookup(t *testing.T) {
 }
 
 func TestGetBlockDetailFalseOmitsTransactionBody(t *testing.T) {
-	blk := types.NewBlockFromPB(&corepb.Block{
+	// §5.3 + P2-R18-07: distinct head (11) vs requested height (2), multi-tx ordering,
+	// exact raw bytes & independently computed SHA-256, signed hash-prefix bounds,
+	// missing numeric -> empty BlockExtention + OK, and Unicode decimal digit "２".
+	headBlk := types.NewBlockFromPB(&corepb.Block{
 		BlockHeader: &corepb.BlockHeader{
 			RawData: &corepb.BlockHeaderRaw{Number: 11},
 		},
 		Transactions: []*corepb.Transaction{{
-			RawData: &corepb.TransactionRaw{Timestamp: 99},
+			RawData: &corepb.TransactionRaw{Timestamp: 111},
 		}},
 	})
-	client := newTestClient(t, &testBackend{block: blk})
+	blk2 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 2},
+		},
+		Transactions: []*corepb.Transaction{
+			{RawData: &corepb.TransactionRaw{Timestamp: 99}},
+			{RawData: &corepb.TransactionRaw{Timestamp: 100}},
+		},
+	})
+	backend := &testBackend{
+		block:       headBlk,
+		blocksByNum: map[uint64]*types.Block{2: blk2, 11: headBlk},
+	}
+	client := newTestClient(t, backend)
+
+	// Independently verify exact raw bytes ("7063") and SHA-256 for timestamp=99.
+	wantRaw99, _ := hex.DecodeString("7063")
+	wantHash99 := sha256.Sum256(wantRaw99)
+	if hex.EncodeToString(wantHash99[:]) != "d8463bd3ba4b10e5916f65fa7b0c1f9f91f67ca40cc25b48810fb2f5a3340488" {
+		t.Fatalf("unexpected SHA-256 for 7063: %x", wantHash99)
+	}
+	wantRaw100, _ := hex.DecodeString("7064")
+	wantHash100 := sha256.Sum256(wantRaw100)
 
 	// P2-R17-07: detail=false clears transactions (Wallet.java:4836-4840).
-	resp, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "11"})
+	resp, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "2"})
 	if err != nil {
-		t.Fatalf("GetBlock detail=false: %v", err)
+		t.Fatalf("GetBlock(2, detail=false): %v", err)
+	}
+	if resp.GetBlockHeader().GetRawData().GetNumber() != 2 || backend.lastNumQueried != 2 {
+		t.Fatalf("GetBlock(2) returned num=%d queried=%d, want 2/2", resp.GetBlockHeader().GetRawData().GetNumber(), backend.lastNumQueried)
 	}
 	if len(resp.GetTransactions()) != 0 {
 		t.Fatalf("detail=false transaction count = %d, want 0", len(resp.GetTransactions()))
 	}
 
-	// P2-R17-07: "+11" is accepted by Java WalletUtil.isLong, and detail=true (as well as
-	// GetNowBlock2 / GetBlockByNum2) populates Result{Result: true, Code: SUCCESS} on every tx!
-	respDetail, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "+11", Detail: true})
-	if err != nil {
-		t.Fatalf("GetBlock(+11, detail=true): %v", err)
-	}
-	for label, ext := range map[string]*apipb.BlockExtention{
-		"GetBlock(+11, detail=true)": respDetail,
-	} {
+	assertMultiTxBlock2 := func(label string, ext *apipb.BlockExtention) {
+		t.Helper()
+		if ext.GetBlockHeader().GetRawData().GetNumber() != 2 {
+			t.Fatalf("%s block number = %d, want 2", label, ext.GetBlockHeader().GetRawData().GetNumber())
+		}
 		txs := ext.GetTransactions()
-		if len(txs) != 1 || txs[0].GetTransaction() == nil || len(txs[0].GetTxid()) != common.HashLength ||
-			txs[0].GetResult() == nil || !txs[0].GetResult().GetResult() || txs[0].GetResult().GetCode() != apipb.Return_SUCCESS {
-			t.Fatalf("%s transactions = %+v, want 1 tx with Transaction, 32B Txid, and Result{true, SUCCESS}", label, txs)
+		if len(txs) != 2 {
+			t.Fatalf("%s tx count = %d, want 2", label, len(txs))
+		}
+		wantRaws := [][]byte{wantRaw99, wantRaw100}
+		wantHashes := [][32]byte{wantHash99, wantHash100}
+		for i, txExt := range txs {
+			if txExt.GetResult() == nil || !txExt.GetResult().GetResult() || txExt.GetResult().GetCode() != apipb.Return_SUCCESS {
+				t.Fatalf("%s tx[%d] Result = %+v, want {true, SUCCESS}", label, i, txExt.GetResult())
+			}
+			gotRaw, mErr := proto.Marshal(txExt.GetTransaction().GetRawData())
+			if mErr != nil || !bytes.Equal(gotRaw, wantRaws[i]) {
+				t.Fatalf("%s tx[%d] raw bytes = (%x, %v), want %x", label, i, gotRaw, mErr, wantRaws[i])
+			}
+			if !bytes.Equal(txExt.GetTxid(), wantHashes[i][:]) {
+				t.Fatalf("%s tx[%d] txid = %x, want %x", label, i, txExt.GetTxid(), wantHashes[i][:])
+			}
 		}
 	}
+
+	// "+2" (distinct from head 11) and full-width Unicode digit "２" both resolve block 2.
+	respPlus2, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "+2", Detail: true})
+	if err != nil {
+		t.Fatalf("GetBlock(+2, detail=true): %v", err)
+	}
+	if backend.lastNumQueried != 2 {
+		t.Fatalf("GetBlock(+2) queried %d, want 2", backend.lastNumQueried)
+	}
+	assertMultiTxBlock2("GetBlock(+2, detail=true)", respPlus2)
+
+	respFW2, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "\uFF12", Detail: true})
+	if err != nil {
+		t.Fatalf("GetBlock(full-width 2, detail=true): %v", err)
+	}
+	if backend.lastNumQueried != 2 {
+		t.Fatalf("GetBlock(full-width 2) queried %d, want 2", backend.lastNumQueried)
+	}
+	assertMultiTxBlock2("GetBlock(full-width 2, detail=true)", respFW2)
+
 	now2, err := client.GetNowBlock2(context.Background(), &apipb.EmptyMessage{})
-	if err != nil || len(now2.GetTransactions()) != 1 || now2.GetTransactions()[0].GetResult() == nil ||
-		!now2.GetTransactions()[0].GetResult().GetResult() || now2.GetTransactions()[0].GetResult().GetCode() != apipb.Return_SUCCESS {
-		t.Fatalf("GetNowBlock2 = (%+v, %v), want tx Result{true, SUCCESS}", now2, err)
+	if err != nil || now2.GetBlockHeader().GetRawData().GetNumber() != 11 || len(now2.GetTransactions()) != 1 ||
+		now2.GetTransactions()[0].GetResult() == nil || !now2.GetTransactions()[0].GetResult().GetResult() ||
+		now2.GetTransactions()[0].GetResult().GetCode() != apipb.Return_SUCCESS {
+		t.Fatalf("GetNowBlock2 = (%+v, %v), want head block 11 with tx Result{true, SUCCESS}", now2, err)
 	}
-	byNum2, err := client.GetBlockByNum2(context.Background(), &apipb.NumberMessage{Num: 11})
-	if err != nil || len(byNum2.GetTransactions()) != 1 || byNum2.GetTransactions()[0].GetResult() == nil ||
-		!byNum2.GetTransactions()[0].GetResult().GetResult() || byNum2.GetTransactions()[0].GetResult().GetCode() != apipb.Return_SUCCESS {
-		t.Fatalf("GetBlockByNum2 = (%+v, %v), want tx Result{true, SUCCESS}", byNum2, err)
+	byNum2, err := client.GetBlockByNum2(context.Background(), &apipb.NumberMessage{Num: 2})
+	if err != nil {
+		t.Fatalf("GetBlockByNum2(2): %v", err)
 	}
+	assertMultiTxBlock2("GetBlockByNum2(2)", byNum2)
+
+	// Negative numeric selector rejected with InvalidArgument.
 	if _, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "-1"}); status.Code(err) != codes.InvalidArgument ||
 		!strings.Contains(err.Error(), "num must be non-positive number.") {
 		t.Fatalf("GetBlock(-1) = %v, want InvalidArgument 'num must be non-positive number.'", err)
+	}
+
+	// P2-R18-07: Missing / above-head numeric block ("999", missing "5") returns empty BlockExtention + OK.
+	for _, missNum := range []string{"999", "5"} {
+		emptyResp, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: missNum, Detail: true})
+		if err != nil {
+			t.Fatalf("GetBlock(%q) err = %v, want nil (OK empty BlockExtention)", missNum, err)
+		}
+		if len(emptyResp.GetBlockid()) != 0 || emptyResp.GetBlockHeader() != nil || len(emptyResp.GetTransactions()) != 0 {
+			t.Fatalf("GetBlock(%q) = %+v, want empty BlockExtention{}", missNum, emptyResp)
+		}
+	}
+
+	// P2-R18-07: Signed 64-bit hash prefix bounds reject height > head (12) and signed negative (-1 = 64*'f')
+	// with InvalidArgument "id must be legal block hash." BEFORE touching hash storage.
+	prevHashCalls := backend.hashCalls
+	for _, badHash := range []string{
+		"000000000000000c" + strings.Repeat("a", 48),
+		strings.Repeat("f", 64),
+	} {
+		_, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: badHash, Detail: true})
+		if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "id must be legal block hash.") {
+			t.Fatalf("GetBlock(%q) = %v, want InvalidArgument 'id must be legal block hash.'", badHash, err)
+		}
+	}
+	if backend.hashCalls != prevHashCalls {
+		t.Fatalf("illegal block hash prefixes triggered %d backend hash lookups, want 0", backend.hashCalls-prevHashCalls)
 	}
 }
 
