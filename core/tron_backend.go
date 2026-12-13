@@ -9914,10 +9914,14 @@ func (s *archiveStateSession) readColdTxRange(b *TronBackend, num uint64) (*rawd
 		return nil, false, nil
 	}
 	ch := s.effectiveColdHistory(b)
-	if contextual, ok := ch.(state.StateDomainChangeColdTxRangeContext); ok {
-		return contextual.StateTxRangeForBlockContext(s.sessionContext(), num)
-	}
+	// Match core/state/history.go:2346-2354: only dispatch cold tx-range
+	// lookups when StateDomainChangeColdTxRange is implemented (preferring
+	// StateDomainChangeColdTxRangeContext when also present) so availability
+	// checks stay 100% consistent with PersistentHistoryReader.
 	if cold, ok := ch.(state.StateDomainChangeColdTxRange); ok {
+		if contextual, ok := ch.(state.StateDomainChangeColdTxRangeContext); ok {
+			return contextual.StateTxRangeForBlockContext(s.sessionContext(), num)
+		}
 		return cold.StateTxRangeForBlock(num)
 	}
 	return nil, false, nil
@@ -9925,20 +9929,7 @@ func (s *archiveStateSession) readColdTxRange(b *TronBackend, num uint64) (*rawd
 
 func (s *archiveStateSession) txRangeForBlock(b *TronBackend, num uint64) (*rawdb.StateTxRange, bool, error) {
 	if s != nil && s.reader != nil {
-		row, ok, err := s.reader.StateTxRangeForBlock(num)
-		if err != nil || ok || num == 0 {
-			return row, ok, err
-		}
-		// PersistentHistoryReader only invokes StateDomainChangeColdTxRangeContext
-		// when StateDomainChangeColdTxRange is also implemented; support a
-		// context-only cold provider without repeating a non-contextual lookup.
-		ch := s.effectiveColdHistory(b)
-		if contextual, isCtx := ch.(state.StateDomainChangeColdTxRangeContext); isCtx {
-			if _, isPlain := ch.(state.StateDomainChangeColdTxRange); !isPlain {
-				return contextual.StateTxRangeForBlockContext(s.sessionContext(), num)
-			}
-		}
-		return nil, false, nil
+		return s.reader.StateTxRangeForBlock(num)
 	}
 	if kv := s.txRangeReader(b); kv != nil {
 		if row, ok, err := snapshots.StateDomainHistoryTxRangeForBlock(kv, num); err != nil {

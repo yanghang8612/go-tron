@@ -42,7 +42,11 @@ type ContractInfoBackend interface {
 
 func isMaxBytesError(err error) bool {
 	var maxErr *http.MaxBytesError
-	return errors.As(err, &maxErr)
+	if errors.As(err, &maxErr) {
+		return true
+	}
+	var bme *jettyBadMessageError
+	return errors.As(err, &bme) && bme.code == http.StatusRequestEntityTooLarge
 }
 
 func writeReadBodyError(w http.ResponseWriter, err error) {
@@ -521,6 +525,12 @@ func (api *API) unfreezeAsset(w http.ResponseWriter, r *http.Request) {
 	}
 	rawBody, err := io.ReadAll(r.Body)
 	if err != nil {
+		var bme *jettyBadMessageError
+		if errors.As(err, &bme) && bme.code == http.StatusRequestEntityTooLarge {
+			writeHTTPProcessError(w, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
+				fmt.Sprintf("body size is too big, the limit is %d", bme.limit), true))
+			return
+		}
 		writeReadBodyError(w, err)
 		return
 	}
@@ -1036,8 +1046,7 @@ func writeVisibleTransactionJSON(w http.ResponseWriter, tx *corepb.Transaction, 
 		result["visible"] = true
 	}
 	data, _ := json.Marshal(result)
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
+	writeJavaServletJSON(w, data)
 }
 
 // normalizeProtoJSONBytesFields converts hex/Base58 string values of protobuf

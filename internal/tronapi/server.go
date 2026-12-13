@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"time"
@@ -53,8 +54,18 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 	api.SetMaxRequestSize(int(maxReqBytes))
 
 	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Mirror java-tron RequestSizeLimitHandler (RequestSizeLimitHandler.java:29-53):
+		// reject known Content-Length > maxReqBytes before servlet dispatch with Jetty's
+		// HTTP 413 HTML response, and enforce streaming/chunked bodies via an input
+		// interceptor that surfaces Jetty's BadMessageException (413) to the servlet.
+		if r.ContentLength > maxReqBytes {
+			w.Header().Set("Content-Type", "text/html;charset=iso-8859-1")
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_, _ = io.WriteString(w, "<h1>Bad Message 413</h1><pre>reason: Payload Too Large</pre>")
+			return
+		}
 		if r.Body != nil {
-			r.Body = http.MaxBytesReader(w, r.Body, maxReqBytes)
+			r.Body = &requestSizeLimitReadCloser{rc: r.Body, limit: maxReqBytes}
 		}
 		mux.ServeHTTP(w, r)
 	})
@@ -109,4 +120,57 @@ func (s *Server) Stop() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return s.httpServer.Shutdown(ctx)
+}
+
+// jettyBadMessageError mirrors org.eclipse.jetty.http.BadMessageException raised
+// by RequestSizeLimitHandler when a chunked / unknown-length HTTP body exceeds
+// the configured transport limit during servlet reading.
+type jettyBadMessageError struct {
+	code   int
+	reason string
+	limit  int64
+}
+
+func (e *jettyBadMessageError) Error() string {
+	return fmt.Sprintf("%d: %s", e.code, e.reason)
+}
+
+type requestSizeLimitReadCloser struct {
+	rc       io.ReadCloser
+	limit    int64
+	read     int64
+	exceeded *jettyBadMessageError
+}
+
+func (r *requestSizeLimitReadCloser) Read(p []byte) (int, error) {
+	if r.exceeded != nil {
+		return 0, r.exceeded
+	}
+	buf := p
+	const maxOverreadWindow = 64 * 1024
+	if remaining := r.limit - r.read; remaining >= 0 {
+		capLen := remaining + maxOverreadWindow
+		if int64(len(buf)) > capLen {
+			buf = buf[:capLen]
+		}
+	} else if len(buf) > maxOverreadWindow {
+		buf = buf[:maxOverreadWindow]
+	}
+	n, err := r.rc.Read(buf)
+	if n > 0 {
+		r.read += int64(n)
+		if r.read > r.limit {
+			r.exceeded = &jettyBadMessageError{
+				code:   http.StatusRequestEntityTooLarge,
+				reason: fmt.Sprintf("Request body is too large: %d>%d", r.read, r.limit),
+				limit:  r.limit,
+			}
+			return 0, r.exceeded
+		}
+	}
+	return n, err
+}
+
+func (r *requestSizeLimitReadCloser) Close() error {
+	return r.rc.Close()
 }

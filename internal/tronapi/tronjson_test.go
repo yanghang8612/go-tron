@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 
@@ -642,5 +643,56 @@ func assertJSONSemanticEqual(t *testing.T, label string, got, want []byte) {
 	wb, _ := json.Marshal(w)
 	if !bytes.Equal(gb, wb) {
 		t.Fatalf("%s mismatch:\ngot:  %s\nwant: %s", label, gb, wb)
+	}
+}
+
+// TestDecodeHTTPPostParams_TruncatedUTF8Replacement directly verifies (Codex §5.2)
+// that truncated trailing UTF-8 form values (%C3, %E2%82, %F0%9F%98) convert to an
+// explicit U+FFFD replacement character rather than being silently dropped, while a
+// terminal valueless incomplete-UTF-8 key (&%C3) is discarded.
+func TestDecodeHTTPPostParams_TruncatedUTF8Replacement(t *testing.T) {
+	ownerHex := "411111111111111111111111111111111111111111"
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{
+			raw:  "owner_address=" + ownerHex + "&other=%C3",
+			want: `{"owner_address":"` + ownerHex + `","other":"\uFFFD"}`,
+		},
+		{
+			raw:  "owner_address=" + ownerHex + "&other=%E2%82",
+			want: `{"owner_address":"` + ownerHex + `","other":"\uFFFD"}`,
+		},
+		{
+			raw:  "owner_address=" + ownerHex + "&other=%F0%9F%98",
+			want: `{"owner_address":"` + ownerHex + `","other":"\uFFFD"}`,
+		},
+		{
+			raw:  "owner_address=" + ownerHex + "&%C3",
+			want: `{"owner_address":"` + ownerHex + `"}`,
+		},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/wallet/unfreezeasset", nil)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		got, err := decodeHTTPPostParams(req, []byte(tc.raw))
+		if err != nil {
+			t.Fatalf("decodeHTTPPostParams(%q) unexpected err: %v", tc.raw, err)
+		}
+		var gotMap, wantMap map[string]string
+		if err := json.Unmarshal(got, &gotMap); err != nil {
+			t.Fatalf("unmarshal got %q: %v", got, err)
+		}
+		if err := json.Unmarshal([]byte(tc.want), &wantMap); err != nil {
+			t.Fatalf("unmarshal want %q: %v", tc.want, err)
+		}
+		if len(gotMap) != len(wantMap) {
+			t.Fatalf("decodeHTTPPostParams(%q) = %s, want %s", tc.raw, got, tc.want)
+		}
+		for k, wv := range wantMap {
+			if gv, ok := gotMap[k]; !ok || gv != wv {
+				t.Fatalf("decodeHTTPPostParams(%q)[%q] = (%q, ok=%v), want %q", tc.raw, k, gv, ok, wv)
+			}
+		}
 	}
 }
