@@ -122,6 +122,12 @@ type SyncService struct {
 	chain   *core.BlockChain
 	handler *TronHandler
 
+	// Immutable snapshot of chain.PipelinedCommitDepth() captured at service
+	// construction (SetAsyncCommit must only be called before insertion starts).
+	// Avoids racing core.BlockChain.switchFork's temporary bc.asyncCommit toggle
+	// on concurrent drain passes.
+	pipelinedCommitDepth int
+
 	stopAtHeight     atomic.Uint64
 	stopAtConfigured atomic.Bool
 
@@ -196,8 +202,7 @@ type SyncService struct {
 	handoffReconcileNeeded             bool
 	handoffCommittedNum                uint64
 	handoffCommittedHash               tcommon.Hash
-	handoffFallbackNum                 uint64
-	handoffFallbackHash                tcommon.Hash
+	handoffProvenTargets               map[uint64]tcommon.Hash
 	handoffInconclusiveRetries         int
 	handoffBlockRetries                int
 	handoffRepairSyncRowsNeeded        bool
@@ -206,7 +211,10 @@ type SyncService struct {
 	oddGenDrainRetryArmed              atomic.Bool
 	oddGenDrainRetryMu                 sync.Mutex
 	oddGenDrainRetryTimer              *time.Timer
+	oddGenDrainRetrySeq                uint64
+	testDelayedDrainDelay              atomic.Int64
 	testLastSplitCombinedLen           atomic.Int64
+	testBeforeReleaseStageDiskLock     atomic.Pointer[func()]
 	pendingChainProbes                 map[*p2p.Peer]pendingChainProbe
 	nextChainProbeSeq                  uint64
 	peerRemoteSyncTip                  map[*p2p.Peer]uint64
@@ -444,6 +452,9 @@ func NewSyncService(chain *core.BlockChain, handler *TronHandler) *SyncService {
 		importBatchSize: maxSyncImportBatch,
 		drainWakeCh:     make(chan struct{}, 1),
 	}
+	if chain != nil {
+		ss.pipelinedCommitDepth = chain.PipelinedCommitDepth()
+	}
 	ss.drainCond = sync.NewCond(&ss.drainMu)
 	ss.watchdog = tsync.NewWatchdog(
 		chainStatusAdapter{chain: chain},
@@ -591,7 +602,7 @@ func (ss *SyncService) Stop() {
 	ss.stageDiskMu.Lock()
 	ss.stopping.Store(true)
 	ss.stageDiskMu.Unlock()
-	ss.stopOddGenDrainRetry()
+	ss.stopDelayedDrainRetry()
 	ss.drainStopMu.Lock()
 	stopCh := ss.drainStopCh
 	ss.drainStopCh = nil
@@ -638,6 +649,9 @@ func (ss *SyncService) Stop() {
 		(*hook)()
 	}
 	ss.timerWG.Wait()
+	ss.drainMu.Lock()
+	ss.drainAgain = false
+	ss.drainMu.Unlock()
 	ss.forkMu.Lock()
 	ss.forkMu.Unlock()
 	ss.forkDrainWG.Wait()
@@ -1269,12 +1283,12 @@ func (ss *SyncService) initSessionLockedWithOptions(now time.Time, deferClearPre
 	if !startupSeqStable {
 		// Canonical transition is in progress or drifted across CurrentBlock():
 		// abort startup cleanly WITHOUT advancing destructive cleanup or
-		// clearing pending handoff targets/fallback/repair obligations.
+		// clearing pending handoff targets/provenTargets/repair obligations.
 		ss.syncing.Store(false)
 		ss.markStagedDiskPreserved()
 		ss.stageDiskMu.Lock()
 		if (ss.handoffCommittedNum > 0 && ss.handoffCommittedHash != (tcommon.Hash{})) ||
-			(ss.handoffFallbackNum > 0 && ss.handoffFallbackHash != (tcommon.Hash{})) ||
+			len(ss.handoffProvenTargets) > 0 ||
 			len(ss.handoffUnresolvedDiag) > 0 || ss.handoffRepairSyncRowsNeeded {
 			ss.handoffReconcileNeeded = true
 		}
@@ -1285,13 +1299,13 @@ func (ss *SyncService) initSessionLockedWithOptions(now time.Time, deferClearPre
 	// Advance pendingAsyncDeleteEpoch at replacement-session startup before
 	// startup cleanup/restoration runs so any obsolete async delete flush from
 	// a prior session abandons its pre-reconciliation snapshot immediately.
-	// Defer handoffCommittedNum/Hash revalidation until headBlock is read below
-	// so a second replacement before handoff runs does not lose pending
-	// diagnostic reconciliation for blocks already committed at or below head.
+	// Defer mutating handoffReconcileNeeded, handoffCommittedNum/Hash,
+	// handoffProvenTargets, and handoffUnresolvedDiag until final startup
+	// activation succeeds under the pinned generation so any startup abort
+	// preserves every diagnostic obligation intact.
 	ss.stageDiskMu.Lock()
 	ss.pendingAsyncDeleteEpoch++
 	ss.clearPendingAsyncReservedLocked()
-	ss.handoffReconcileNeeded = false
 	ss.stageDiskMu.Unlock()
 	// Do not publish syncing=true or clear staged-disk preservation until
 	// startup reconciliation completes cleanly.
@@ -1313,21 +1327,19 @@ func (ss *SyncService) initSessionLockedWithOptions(now time.Time, deferClearPre
 	ss.blockPath = syncdl.NewBlockPath()
 	ss.bufferedBytes = 0
 	ss.fetchBackpressured = false
-	// Revalidate any pending diagnostic handoff target, lower fallback target,
+	// Revalidate any pending diagnostic handoff target, lower proven targets,
 	// AND unresolved superseded-import diagnostic identities against the pinned
-	// stable head so replacement startup preserves valid committed targets <= head
-	// and promotes newly-resolved superseded imports instead of dropping them.
+	// stable head. Apply any resulting retirements/promotions ONLY inside the
+	// final activation critical section once startup completes cleanly on the
+	// same startupHeadSeq so aborted startups never lose diagnostic evidence.
 	ss.stageDiskMu.Lock()
 	pendingHandoffNum := ss.handoffCommittedNum
 	pendingHandoffHash := ss.handoffCommittedHash
-	pendingFallbackNum := ss.handoffFallbackNum
-	pendingFallbackHash := ss.handoffFallbackHash
+	provenTargetsSnap := ss.snapshotHandoffProvenTargetsLocked()
 	unresolvedDiagSnap := ss.snapshotHandoffUnresolvedDiagLocked()
 	ss.stageDiskMu.Unlock()
 	keepHandoff := false
 	hasPendingHandoff := pendingHandoffNum > 0 && pendingHandoffHash != (tcommon.Hash{})
-	keepFallback := false
-	hasPendingFallback := pendingFallbackNum > 0 && pendingFallbackHash != (tcommon.Hash{})
 	startupDrifted := false
 	checkTargetStable := func(num uint64, hash tcommon.Hash) bool {
 		if ss.chain == nil {
@@ -1350,8 +1362,16 @@ func (ss *SyncService) initSessionLockedWithOptions(now time.Time, deferClearPre
 	if hasPendingHandoff {
 		keepHandoff = checkTargetStable(pendingHandoffNum, pendingHandoffHash)
 	}
-	if !startupDrifted && hasPendingFallback {
-		keepFallback = checkTargetStable(pendingFallbackNum, pendingFallbackHash)
+	var removeProvenTargets []rawdb.SyncStagedBlockDelete
+	if !startupDrifted {
+		for _, item := range provenTargetsSnap {
+			if !checkTargetStable(item.Number, item.Hash) {
+				removeProvenTargets = append(removeProvenTargets, item)
+			}
+			if startupDrifted {
+				break
+			}
+		}
 	}
 	var removeDiag []rawdb.SyncStagedBlockDelete
 	var promotedDiags []rawdb.SyncStagedBlockDelete
@@ -1383,13 +1403,13 @@ func (ss *SyncService) initSessionLockedWithOptions(now time.Time, deferClearPre
 			}
 		}
 	}
-	ss.stageDiskMu.Lock()
 	if startupDrifted || (ss.chain != nil && ss.chain.HeadStateSeq() != startupHeadSeq) {
 		// Head transitioned mid-startup validation: preserve all handoff targets,
-		// fallback, unresolved diagnostic identities, and staged rows without
-		// executing destructive startup cleanup against the stale head.
+		// proven lower targets, unresolved diagnostic identities, and staged rows
+		// without executing destructive startup cleanup against the stale head.
+		ss.stageDiskMu.Lock()
 		if (ss.handoffCommittedNum > 0 && ss.handoffCommittedHash != (tcommon.Hash{})) ||
-			(ss.handoffFallbackNum > 0 && ss.handoffFallbackHash != (tcommon.Hash{})) ||
+			len(ss.handoffProvenTargets) > 0 ||
 			len(ss.handoffUnresolvedDiag) > 0 || ss.handoffRepairSyncRowsNeeded {
 			ss.handoffReconcileNeeded = true
 		}
@@ -1398,32 +1418,6 @@ func (ss *SyncService) initSessionLockedWithOptions(now time.Time, deferClearPre
 		syncdl.ApplySessionResetPlan(syncdl.PlanSessionQuiesce(), syncSessionResetApplier{service: ss})
 		return false
 	}
-	if hasPendingFallback && !keepFallback && ss.handoffFallbackNum == pendingFallbackNum && ss.handoffFallbackHash == pendingFallbackHash {
-		ss.handoffFallbackNum = 0
-		ss.handoffFallbackHash = tcommon.Hash{}
-	}
-	if hasPendingHandoff && ss.handoffCommittedNum == pendingHandoffNum && ss.handoffCommittedHash == pendingHandoffHash {
-		if keepHandoff {
-			ss.handoffReconcileNeeded = true
-			ss.handoffInconclusiveRetries = 0
-			ss.handoffBlockRetries = 0
-		} else {
-			ss.retireHandoffTargetLocked(true, false, pendingHandoffNum, pendingHandoffHash)
-		}
-	}
-	for _, item := range removeDiag {
-		ss.takeHandoffUnresolvedDiagLocked(item.Number, item.Hash)
-	}
-	for _, item := range promotedDiags {
-		ss.recordHandoffTargetLocked(item.Number, item.Hash)
-	}
-	if (ss.handoffCommittedNum > 0 && ss.handoffCommittedHash != (tcommon.Hash{})) ||
-		(ss.handoffFallbackNum > 0 && ss.handoffFallbackHash != (tcommon.Hash{})) ||
-		len(ss.handoffUnresolvedDiag) > 0 || ss.handoffRepairSyncRowsNeeded {
-		ss.handoffReconcileNeeded = true
-		ss.handoffBlockRetries = 0
-	}
-	ss.stageDiskMu.Unlock()
 	restoreStart := head
 	if restoreStart != ^uint64(0) {
 		restoreStart++
@@ -1442,17 +1436,23 @@ func (ss *SyncService) initSessionLockedWithOptions(now time.Time, deferClearPre
 	}
 	if startupResult.Interrupted || startupResult.StagedBodyRestore.UnresolvedFailure(startup.PruneStaleTail) || ss.stopping.Load() || ss.pause.Paused() || stopReached {
 		// Abort session activation on unreconciled startup state or concurrent
-		// pause/stop/stop-height while preserving persisted staged rows across shutdown.
+		// pause/stop/stop-height while preserving persisted staged rows AND
+		// all unretired diagnostic handoff obligations across shutdown/retry.
 		ss.markStagedDiskPreserved()
 		if stopReached && !ss.pause.Paused() {
 			ss.pause.Enter(stopHeight, fmt.Errorf("%w: %d", ErrSyncStopHeightReached, stopHeight))
 		}
 		syncdl.ApplySessionResetPlan(syncdl.PlanSessionQuiesce(), syncSessionResetApplier{service: ss})
-		if stopReached {
-			ss.stageDiskMu.Lock()
-			ss.refreshPreservedSyncBodiesReadyProgressLocked()
-			ss.stageDiskMu.Unlock()
+		ss.stageDiskMu.Lock()
+		if (ss.handoffCommittedNum > 0 && ss.handoffCommittedHash != (tcommon.Hash{})) ||
+			len(ss.handoffProvenTargets) > 0 ||
+			len(ss.handoffUnresolvedDiag) > 0 || ss.handoffRepairSyncRowsNeeded {
+			ss.handoffReconcileNeeded = true
 		}
+		if stopReached && (ss.chain == nil || ss.chain.HeadStateSeq() == startupHeadSeq) {
+			ss.refreshPreservedSyncBodiesReadyProgressForHeadSeqLocked(startupHeadSeq, ss.chain != nil)
+		}
+		ss.stageDiskMu.Unlock()
 		return false
 	}
 	if hook := ss.testBeforeInitClearPreserve.Load(); hook != nil && *hook != nil {
@@ -1473,11 +1473,51 @@ func (ss *SyncService) initSessionLockedWithOptions(now time.Time, deferClearPre
 		(*hook)()
 	}
 	ss.stageDiskMu.Lock()
-	if ss.stopping.Load() || ss.pause.Paused() {
+	if ss.stopping.Load() || ss.pause.Paused() || (ss.chain != nil && ss.chain.HeadStateSeq() != startupHeadSeq) {
 		ss.markStagedDiskPreservedLocked()
+		if (ss.handoffCommittedNum > 0 && ss.handoffCommittedHash != (tcommon.Hash{})) ||
+			len(ss.handoffProvenTargets) > 0 ||
+			len(ss.handoffUnresolvedDiag) > 0 || ss.handoffRepairSyncRowsNeeded {
+			ss.handoffReconcileNeeded = true
+		}
 		ss.stageDiskMu.Unlock()
 		syncdl.ApplySessionResetPlan(syncdl.PlanSessionQuiesce(), syncSessionResetApplier{service: ss})
 		return false
+	}
+	// Startup succeeded on the pinned startupHeadSeq: now commit deferred
+	// diagnostic target, proven-lower-target, and unresolved-diag revalidation.
+	for _, item := range removeProvenTargets {
+		if curHash, ok := ss.handoffProvenTargets[item.Number]; ok && curHash == item.Hash {
+			delete(ss.handoffProvenTargets, item.Number)
+		}
+	}
+	if hasPendingHandoff && ss.handoffCommittedNum == pendingHandoffNum && ss.handoffCommittedHash == pendingHandoffHash {
+		if keepHandoff {
+			ss.handoffInconclusiveRetries = 0
+			ss.handoffBlockRetries = 0
+		} else {
+			ss.retireHandoffTargetLocked(true, false, pendingHandoffNum, pendingHandoffHash)
+		}
+	}
+	for _, item := range removeDiag {
+		ss.takeHandoffUnresolvedDiagLocked(item.Number, item.Hash)
+	}
+	for _, item := range promotedDiags {
+		ss.recordHandoffTargetLocked(item.Number, item.Hash)
+	}
+	if ss.handoffCommittedNum == 0 && len(ss.handoffProvenTargets) > 0 {
+		if nextNum, nextHash, ok := ss.popHighestHandoffProvenTargetLocked(); ok {
+			ss.handoffCommittedNum = nextNum
+			ss.handoffCommittedHash = nextHash
+		}
+	}
+	if (ss.handoffCommittedNum > 0 && ss.handoffCommittedHash != (tcommon.Hash{})) ||
+		len(ss.handoffProvenTargets) > 0 ||
+		len(ss.handoffUnresolvedDiag) > 0 || ss.handoffRepairSyncRowsNeeded {
+		ss.handoffReconcileNeeded = true
+		ss.handoffBlockRetries = 0
+	} else {
+		ss.handoffReconcileNeeded = false
 	}
 	if deferClearPreserve && (ss.preserveStagedOnStop.Load() || startupResult.StagedBodyRestore.Restored > 0) {
 		// Retain generation- and epoch-scoped recovery preservation until the
@@ -1622,12 +1662,36 @@ func (a syncSessionStartupApplier) CompleteCurrentHeadSyncPipeline(repair syncdl
 		}
 		plan = syncdl.PlanSyncPipelineProgressHeadCompletionWithEvidence(repair, a.headBlock.Number(), a.headBlock.Hash(), evidence)
 	}
+	// Stage all head-completion writes into ONE atomic batch guarded by expectedHeadSeq
+	// so canonical drift cannot leave a partially written startup pipeline.
+	batch := db.NewBatch()
+	defer batch.Reset()
+	stagedCount := 0
+	var lastStage rawdb.StageID
 	result = syncdl.ApplySyncPipelineProgressHeadCompletionPlan(plan, func(stage rawdb.StageID, blockNum uint64, blockHash tcommon.Hash) error {
 		if a.drifted() {
 			return errStartupHeadSeqDrifted
 		}
-		return rawdb.WriteStageProgressWithHash(db, stage, blockNum, blockHash)
+		lastStage = stage
+		stagedCount++
+		return rawdb.WriteStageProgressWithHash(batch, stage, blockNum, blockHash)
 	})
+	if result.WriteError == nil && stagedCount > 0 {
+		a.service.stageDiskMu.Lock()
+		if a.drifted() {
+			result.ErrorStage = lastStage
+			result.WriteError = errStartupHeadSeqDrifted
+		} else if err := batch.Write(); err != nil {
+			result.ErrorStage = lastStage
+			result.WriteError = err
+		} else if a.drifted() {
+			a.service.handoffRepairSyncRowsNeeded = true
+			a.service.handoffReconcileNeeded = true
+			result.ErrorStage = lastStage
+			result.WriteError = errStartupHeadSeqDrifted
+		}
+		a.service.stageDiskMu.Unlock()
+	}
 	if result.WriteError != nil {
 		syncLog.Warn("Complete sync pipeline current head failed", "stage", result.ErrorStage, "head", plan.Head, "hash", plan.HeadHash, "err", result.WriteError)
 	}
@@ -1667,7 +1731,7 @@ func (a syncSessionStartupApplier) RestoreStagedBodies(from uint64, limit int, p
 	if a.drifted() {
 		return syncdl.StagedBodyRestoreResult{ReadError: errStartupHeadSeqDrifted}
 	}
-	return a.service.restoreSyncStagedBodiesLocked(from, limit, pruneStaleTail)
+	return a.service.restoreSyncStagedBodiesForHeadSeqLocked(from, limit, pruneStaleTail, a.expectedHeadSeq, a.checkHeadSeq)
 }
 
 func (a syncSessionStartupApplier) RefreshBodiesReady() syncdl.StagedBodyReadyProgressRefresh {
@@ -1679,7 +1743,7 @@ func (a syncSessionStartupApplier) RefreshBodiesReady() syncdl.StagedBodyReadyPr
 	// Use uncapped non-destructive refresh during startup, pruning confirmed
 	// corrupt staged rows beyond a bounded restore window while keeping
 	// transient storage I/O errors strictly non-destructive and fail-closed.
-	return a.service.refreshStartupSyncBodiesReadyProgressLocked()
+	return a.service.refreshStartupSyncBodiesReadyProgressForHeadSeqLocked(a.expectedHeadSeq, a.checkHeadSeq)
 }
 
 func (a syncSessionStartupApplier) RepairSyncPipelineProgressOrder() syncdl.SyncPipelineProgressOrderRepairResult {
@@ -2144,6 +2208,10 @@ func syncStartupRepairSummaryContext(result syncdl.SessionStartupApplyResult) []
 }
 
 func (ss *SyncService) restoreSyncStagedBodiesLocked(start uint64, limit int, pruneStaleTail bool) syncdl.StagedBodyRestoreResult {
+	return ss.restoreSyncStagedBodiesForHeadSeqLocked(start, limit, pruneStaleTail, 0, false)
+}
+
+func (ss *SyncService) restoreSyncStagedBodiesForHeadSeqLocked(start uint64, limit int, pruneStaleTail bool, expectedHeadSeq uint64, checkHeadSeq bool) syncdl.StagedBodyRestoreResult {
 	if ss == nil || ss.chain == nil || limit <= 0 {
 		return syncdl.StagedBodyRestoreResult{NextExpected: start}
 	}
@@ -2156,7 +2224,13 @@ func (ss *SyncService) restoreSyncStagedBodiesLocked(start uint64, limit int, pr
 	}
 	ss.stageDiskMu.Lock()
 	defer ss.stageDiskMu.Unlock()
+	if checkHeadSeq && ss.chain.HeadStateSeq() != expectedHeadSeq {
+		return syncdl.StagedBodyRestoreResult{NextExpected: start, ReadError: errStartupHeadSeqDrifted}
+	}
 	result := syncdl.RestoreStagedBodies(start, limit, ss.targetHeadNum.Load(), ss.blockBuffer, ss.bufferedHash, &ss.blockPath, func(start uint64, fn func(rawdb.SyncStagedBlockRow) (bool, error)) error {
+		if checkHeadSeq && ss.chain.HeadStateSeq() != expectedHeadSeq {
+			return errStartupHeadSeqDrifted
+		}
 		return rawdb.IterateSyncStagedBlocksFrom(db, start, fn)
 	})
 	ss.bufferedBytes += result.RestoredBytes
@@ -2173,7 +2247,11 @@ func (ss *SyncService) restoreSyncStagedBodiesLocked(start uint64, limit int, pr
 			preserved:  keepPreserved,
 		}
 	}
-	settlementApplier := &syncStagedBodyRestoreSettlementApplier{service: ss}
+	settlementApplier := &syncStagedBodyRestoreSettlementApplier{
+		service:         ss,
+		expectedHeadSeq: expectedHeadSeq,
+		checkHeadSeq:    checkHeadSeq,
+	}
 	syncdl.ApplyStagedBodyRestoreSettlementPlan(
 		syncdl.PlanStagedBodyRestoreSettlement(result, pruneStaleTail),
 		settlementApplier,
@@ -2199,8 +2277,10 @@ func (ss *SyncService) restoreSyncStagedBodiesLocked(start uint64, limit int, pr
 }
 
 type syncStagedBodyRestoreSettlementApplier struct {
-	service     *SyncService
-	pruneResult syncdl.StagedBodyTailPrune
+	service         *SyncService
+	pruneResult     syncdl.StagedBodyTailPrune
+	expectedHeadSeq uint64
+	checkHeadSeq    bool
 }
 
 func (a *syncStagedBodyRestoreSettlementApplier) SetStagedBodyRestoreTargetHead(targetHead uint64) {
@@ -2208,7 +2288,7 @@ func (a *syncStagedBodyRestoreSettlementApplier) SetStagedBodyRestoreTargetHead(
 }
 
 func (a *syncStagedBodyRestoreSettlementApplier) PruneStaleStagedBodyTail(from uint64, lastRestoredNum uint64, lastRestoredHash tcommon.Hash, haveLastRestored bool) {
-	a.pruneResult = a.service.deleteStaleSyncBodiesFromDiskLocked(from, lastRestoredNum, lastRestoredHash, haveLastRestored)
+	a.pruneResult = a.service.deleteStaleSyncBodiesFromDiskForHeadSeqLocked(from, lastRestoredNum, lastRestoredHash, haveLastRestored, a.expectedHeadSeq, a.checkHeadSeq)
 }
 
 func (ss *SyncService) addPeerStateLocked(peer *p2p.Peer) (*syncPeerState, bool) {
@@ -4923,7 +5003,7 @@ func (ss *SyncService) drainBufferedBlocksOnce() {
 	// opening the eager deep session until after any top-of-loop handoff
 	// reconciliation passes (immediately before drain selection) so handoff
 	// runs with sess == nil while retaining the empty-drain settlement barrier.
-	depth := ss.chain.PipelinedCommitDepth()
+	depth := ss.pipelinedCommitDepth
 	var sess *core.InsertSession
 	deepSessOpened := false
 	var lastPeer *p2p.Peer
@@ -6062,8 +6142,6 @@ func (ss *SyncService) releaseImportingBlocksForDrain(drainGen uint64, drainEpoc
 
 	var committed []rawdb.SyncStagedBlockDelete
 	var unresolved []rawdb.SyncStagedBlockDelete
-	var maxCommittedNum uint64
-	var maxCommittedHash tcommon.Hash
 	var relHeadSeq uint64
 	relStable := false
 	if ss.chain != nil {
@@ -6101,17 +6179,11 @@ func (ss *SyncService) releaseImportingBlocksForDrain(drainGen uint64, drainEpoc
 						continue
 					}
 					committed = append(committed, item)
-					if item.Number > maxCommittedNum {
-						maxCommittedNum = item.Number
-						maxCommittedHash = item.Hash
-					}
 				}
 			}
 			if !relStable || ss.chain.HeadStateSeq() != relHeadSeq {
 				relStable = false
 				committed = nil
-				maxCommittedNum = 0
-				maxCommittedHash = tcommon.Hash{}
 				unresolved = append(unresolved[:0], snapshot...)
 			}
 		}
@@ -6124,21 +6196,7 @@ func (ss *SyncService) releaseImportingBlocksForDrain(drainGen uint64, drainEpoc
 		// promoting committed targets under stale proof.
 		relStable = false
 		committed = nil
-		maxCommittedNum = 0
-		maxCommittedHash = tcommon.Hash{}
 		unresolved = append(unresolved[:0], snapshot...)
-	}
-	for _, del := range committed {
-		if buffered, ok := ss.blockBuffer[del.Number]; ok && buffered.Hash == del.Hash {
-			delete(ss.blockBuffer, del.Number)
-			delete(ss.bufferedHash, del.Hash)
-			if ss.blockPath[del.Number] == del.Hash {
-				ss.blockPath.Release(del.Number)
-			}
-			ss.bufferedBytes -= int64(len(buffered.Raw))
-			ss.bufferWait.End(del.Number, time.Now())
-			importRestoredDuplicatesCounter.Inc(1)
-		}
 	}
 	reconcileNeeded := false
 	overflow := false
@@ -6147,12 +6205,13 @@ func (ss *SyncService) releaseImportingBlocksForDrain(drainGen uint64, drainEpoc
 	if !ss.stopping.Load() && !ss.pause.Paused() {
 		active := ss.syncing.Load()
 		curOwnerGen := ss.sessionGen
+		if hook := ss.testBeforeReleaseStageDiskLock.Load(); hook != nil && *hook != nil {
+			(*hook)()
+		}
 		ss.stageDiskMu.Lock()
 		if relStable && ss.chain != nil && ss.chain.HeadStateSeq() != relHeadSeq {
 			relStable = false
 			committed = nil
-			maxCommittedNum = 0
-			maxCommittedHash = tcommon.Hash{}
 			unresolved = append(unresolved[:0], snapshot...)
 		}
 		if active && (len(committed) > 0 || len(unresolved) > 0) {
@@ -6212,22 +6271,42 @@ func (ss *SyncService) releaseImportingBlocksForDrain(drainGen uint64, drainEpoc
 			enqueueCandidates(committed, true, false)
 			enqueueCandidates(unresolved, false, true)
 		}
-		// Retain proven canonical diagnostic targets AND unresolved superseded-import
-		// diagnostic identities even across an inactive failover interval (active==false)
-		// or staged-body resets so replacement startup H2 revalidates and reconciles them.
-		if maxCommittedNum > 0 {
-			ss.recordHandoffTargetLocked(maxCommittedNum, maxCommittedHash)
+		// Retain EVERY proven canonical diagnostic target AND unresolved superseded-import
+		// diagnostic identity even across an inactive failover interval (active==false)
+		// or staged-body resets so replacement startup H2 revalidates and reconciles them,
+		// and so lower proven targets survive if a higher target later retires inconclusively.
+		for _, item := range committed {
+			ss.recordHandoffTargetLocked(item.Number, item.Hash)
 		}
 		for _, item := range unresolved {
 			ss.recordHandoffUnresolvedDiagLocked(item.Number, item.Hash)
 		}
-		if active && !overflow && (maxCommittedNum > 0 || len(unresolved) > 0) {
-			if ss.handoffCommittedNum > 0 || len(ss.handoffUnresolvedDiag) > 0 || reconcileNeeded {
+		if active && !overflow && (len(committed) > 0 || len(unresolved) > 0) {
+			if ss.handoffCommittedNum > 0 || len(ss.handoffProvenTargets) > 0 || len(ss.handoffUnresolvedDiag) > 0 || reconcileNeeded {
 				ss.handoffReconcileNeeded = true
 				reconcileNeeded = true
 			}
 		}
 		ss.stageDiskMu.Unlock()
+	} else if relStable && ss.chain != nil && ss.chain.HeadStateSeq() != relHeadSeq {
+		relStable = false
+		committed = nil
+		unresolved = append(unresolved[:0], snapshot...)
+	}
+	// Evict matching replacement-session blockBuffer entries ONLY AFTER the final
+	// ss.mu -> stageDiskMu HeadStateSeq() verification confirmed relStable so a
+	// generation transition between ss.mu and stageDiskMu never discards live memory!
+	for _, del := range committed {
+		if buffered, ok := ss.blockBuffer[del.Number]; ok && buffered.Hash == del.Hash {
+			delete(ss.blockBuffer, del.Number)
+			delete(ss.bufferedHash, del.Hash)
+			if ss.blockPath[del.Number] == del.Hash {
+				ss.blockPath.Release(del.Number)
+			}
+			ss.bufferedBytes -= int64(len(buffered.Raw))
+			ss.bufferWait.End(del.Number, time.Now())
+			importRestoredDuplicatesCounter.Inc(1)
+		}
 	}
 	// Clear ss.importingHash ONLY AFTER unresolvedHandoffDeletes protection is installed.
 	ss.importingHash = nil
@@ -6271,6 +6350,12 @@ func (ss *SyncService) reconcileHandoffForEpoch(expectedEpoch uint64, checkEpoch
 	if checkEpoch && ss.pendingAsyncDeleteEpoch != expectedEpoch {
 		ss.stageDiskMu.Unlock()
 		return false, false
+	}
+	if ss.handoffCommittedNum == 0 && len(ss.handoffProvenTargets) > 0 {
+		if nextNum, nextHash, ok := ss.popHighestHandoffProvenTargetLocked(); ok {
+			ss.handoffCommittedNum = nextNum
+			ss.handoffCommittedHash = nextHash
+		}
 	}
 	targetNum := ss.handoffCommittedNum
 	targetHash := ss.handoffCommittedHash
@@ -6537,47 +6622,21 @@ func (ss *SyncService) reconcileHandoffForEpoch(expectedEpoch uint64, checkEpoch
 							if aheadUnverified || ss.chain.HeadStateSeq() != headSeq {
 								diagRetryPending = true
 							} else {
-								// Enforce ordered 4-stage pipeline invariant
-								// (SyncImport >= SyncExecution >= SyncCommitment >= SyncFinish):
-								// preserve legitimate higher downstream progress by promoting
-								// upstream prerequisites iff canonical stage evidence proves
-								// that height across all upstream stages; otherwise cap
-								// unsupported downstream stages to the proven upstream height.
-								for i := len(desired) - 2; i >= 0; i-- {
-									if desired[i].BlockNum >= desired[i+1].BlockNum {
-										continue
-									}
-									wantNum := desired[i+1].BlockNum
-									wantHash := desired[i+1].BlockHash
-									canPromote := true
-									for p := 0; p <= i; p++ {
-										if desired[p].BlockNum < wantNum && canonEvidence[p].BlockNum < wantNum {
-											canPromote = false
-											break
-										}
-									}
-									if canPromote {
-										desired[i] = rawdb.StageProgress{
-											Stage:        stagePairs[i].sync,
-											BlockNum:     wantNum,
-											BlockHash:    wantHash,
-											HasBlockHash: true,
-										}
-									} else {
-										capNum := desired[i].BlockNum
-										capHash := desired[i].BlockHash
-										for j := i + 1; j < len(desired); j++ {
-											if desired[j].BlockNum > capNum {
-												desired[j] = rawdb.StageProgress{
-													Stage:        stagePairs[j].sync,
-													BlockNum:     capNum,
-													BlockHash:    capHash,
-													HasBlockHash: true,
-												}
-											}
-										}
-									}
+								// Enforce ordered 4-stage pipeline invariant using shared
+								// highest-supportable prerequisite ceiling + reverse promotion.
+								syncStages := [4]rawdb.StageID{
+									stagePairs[0].sync,
+									stagePairs[1].sync,
+									stagePairs[2].sync,
+									stagePairs[3].sync,
 								}
+								desired, _ = resolveOrderedSyncPipeline(
+									syncStages,
+									desired,
+									[4]bool{true, true, true, true},
+									canonEvidence,
+									[4]bool{true, true, true, true},
+								)
 								// Explicitly reject any equal-height hash disagreement
 								// or height inversion before publication.
 								pipelineConsistent := ss.chain.HeadStateSeq() == headSeq
@@ -6665,14 +6724,16 @@ func (ss *SyncService) reconcileHandoffForEpoch(expectedEpoch uint64, checkEpoch
 		}
 	}
 
-	ss.repairOverlappedHandoffSyncRows(db, bufDB, expectedEpoch, checkEpoch, &diagRetryPending)
+	if !repairStillPending {
+		ss.repairOverlappedHandoffSyncRows(db, bufDB, expectedEpoch, checkEpoch, &diagRetryPending)
+	}
 
 	paused, staleEpoch := ss.flushPendingAsyncStagedDeletesForEpoch(nil, true, expectedEpoch, checkEpoch)
 	blockDrain := false
 	if !staleEpoch {
 		ss.stageDiskMu.Lock()
 		if !checkEpoch || ss.pendingAsyncDeleteEpoch == expectedEpoch {
-			if targetNum == 0 && ss.handoffCommittedNum == 0 && ss.handoffFallbackNum == 0 && len(ss.handoffUnresolvedDiag) == 0 && !ss.handoffRepairSyncRowsNeeded {
+			if targetNum == 0 && ss.handoffCommittedNum == 0 && len(ss.handoffProvenTargets) == 0 && len(ss.handoffUnresolvedDiag) == 0 && !ss.handoffRepairSyncRowsNeeded {
 				ss.handoffReconcileNeeded = false
 			}
 			if unresolvedDiagStillPending && len(ss.handoffUnresolvedDiag) > 0 && !diagRetryPending {
@@ -6695,9 +6756,9 @@ func (ss *SyncService) reconcileHandoffForEpoch(expectedEpoch uint64, checkEpoch
 	}
 	if !paused && !staleEpoch {
 		if promotedFallback && ss.syncing.Load() && !ss.stopping.Load() && !ss.pause.Paused() {
-			ss.requestDrainAgain()
-		} else if blockDrain && ss.chain.HeadStateSeq()&1 != 0 {
-			ss.scheduleOddGenDrainRetry()
+			ss.wakeDrainLoop()
+		} else if blockDrain {
+			ss.scheduleDelayedDrainRetry()
 		}
 	}
 	if hook := ss.testAfterHandoffReconcile.Load(); hook != nil && *hook != nil {
@@ -6839,53 +6900,17 @@ func (ss *SyncService) repairOverlappedHandoffSyncRows(db ethdb.KeyValueStore, b
 		}
 	}
 
-	// Reuse canonical prerequisite promotion and ordering: promote missing or
-	// lower upstream sync stages when canonical stage evidence supports the
-	// downstream height across all upstream prerequisites; otherwise cap or drop
-	// unsupported downstream stages to preserve a valid contiguous prefix.
-	for i := len(stagePairs) - 2; i >= 0; i-- {
-		if !keep[i+1] {
-			continue
-		}
-		if keep[i] && want[i].BlockNum >= want[i+1].BlockNum {
-			continue
-		}
-		wantNum := want[i+1].BlockNum
-		wantHash := want[i+1].BlockHash
-		canPromote := true
-		for p := 0; p <= i; p++ {
-			if (!keep[p] || want[p].BlockNum < wantNum) && (!canonValid[p] || canonEvidence[p].BlockNum < wantNum) {
-				canPromote = false
-				break
-			}
-		}
-		if canPromote {
-			want[i] = rawdb.StageProgress{
-				Stage:        stagePairs[i].sync,
-				BlockNum:     wantNum,
-				BlockHash:    wantHash,
-				HasBlockHash: true,
-			}
-			keep[i] = true
-		} else if keep[i] {
-			capNum := want[i].BlockNum
-			capHash := want[i].BlockHash
-			for j := i + 1; j < len(stagePairs); j++ {
-				if keep[j] && want[j].BlockNum > capNum {
-					want[j] = rawdb.StageProgress{
-						Stage:        stagePairs[j].sync,
-						BlockNum:     capNum,
-						BlockHash:    capHash,
-						HasBlockHash: true,
-					}
-				}
-			}
-		} else {
-			for j := i + 1; j < len(stagePairs); j++ {
-				keep[j] = false
-			}
-		}
+	// Enforce ordered 4-stage pipeline invariant using shared highest-supportable
+	// prerequisite ceiling + reverse promotion so unsupported higher intermediate
+	// candidates clamp to the supported canonical prefix without discarding valid
+	// lower downstream progress.
+	syncStages := [4]rawdb.StageID{
+		stagePairs[0].sync,
+		stagePairs[1].sync,
+		stagePairs[2].sync,
+		stagePairs[3].sync,
 	}
+	want, keep = resolveOrderedSyncPipeline(syncStages, want, keep, canonEvidence, canonValid)
 
 	// Verify contiguous ordered pipeline invariant before publication.
 	if ss.chain.HeadStateSeq() != repairSeq {
@@ -6975,49 +7000,178 @@ func (ss *SyncService) repairOverlappedHandoffSyncRows(db ethdb.KeyValueStore, b
 	ss.handoffRepairSyncRowsNeeded = false
 	ss.handoffPreOverlapRows = [4]observedSyncStageRow{}
 	ss.handoffPreOverlapValid = false
-	if ss.handoffCommittedNum == 0 && ss.handoffFallbackNum == 0 && len(ss.handoffUnresolvedDiag) == 0 {
+	if ss.handoffCommittedNum == 0 && len(ss.handoffProvenTargets) == 0 && len(ss.handoffUnresolvedDiag) == 0 {
 		ss.handoffReconcileNeeded = false
 	}
 }
 
+// resolveOrderedSyncPipeline computes the highest valid contiguous ordered
+// 4-stage sync pipeline (SyncImport >= SyncExecution >= SyncCommitment >= SyncFinish)
+// supported by validated per-stage candidates (want/keep) and validated canonical
+// stage evidence (canonEvidence/canonValid) under one pinned even generation.
+//
+// Pass 1 clamps each kept downstream stage j to the minimum supported canonical
+// prerequisite height prefixMin[j-1] = min_{0<=p<=j-1} max(want[p], canonEvidence[p]),
+// dropping downstream stages only when an upstream prerequisite has no support at all.
+// Pass 2 reverses i=2..0 to promote any missing or lower upstream stage up to
+// want[i+1], which Pass 1 guarantees is supported across all upstream stages 0..i.
+func resolveOrderedSyncPipeline(
+	syncStages [4]rawdb.StageID,
+	want [4]rawdb.StageProgress,
+	keep [4]bool,
+	canonEvidence [4]rawdb.StageProgress,
+	canonValid [4]bool,
+) ([4]rawdb.StageProgress, [4]bool) {
+	var upper [4]rawdb.StageProgress
+	var upperValid [4]bool
+	for p := range syncStages {
+		switch {
+		case keep[p] && canonValid[p]:
+			if canonEvidence[p].BlockNum > want[p].BlockNum {
+				upper[p] = canonEvidence[p]
+			} else {
+				upper[p] = want[p]
+			}
+			upperValid[p] = true
+		case keep[p]:
+			upper[p] = want[p]
+			upperValid[p] = true
+		case canonValid[p]:
+			upper[p] = canonEvidence[p]
+			upperValid[p] = true
+		}
+	}
+	var prefixMin [4]rawdb.StageProgress
+	var prefixMinValid [4]bool
+	for i := range syncStages {
+		if i == 0 {
+			prefixMin[0] = upper[0]
+			prefixMinValid[0] = upperValid[0]
+			continue
+		}
+		if !prefixMinValid[i-1] || !upperValid[i] {
+			prefixMinValid[i] = false
+			continue
+		}
+		prefixMinValid[i] = true
+		if upper[i].BlockNum < prefixMin[i-1].BlockNum {
+			prefixMin[i] = upper[i]
+		} else {
+			prefixMin[i] = prefixMin[i-1]
+		}
+	}
+	// Pass 1: clamp each kept downstream stage to its supported prerequisite ceiling.
+	for j := 1; j < len(syncStages); j++ {
+		if !keep[j] {
+			continue
+		}
+		if !prefixMinValid[j-1] {
+			keep[j] = false
+			continue
+		}
+		if want[j].BlockNum > prefixMin[j-1].BlockNum {
+			want[j] = rawdb.StageProgress{
+				Stage:        syncStages[j],
+				BlockNum:     prefixMin[j-1].BlockNum,
+				BlockHash:    prefixMin[j-1].BlockHash,
+				HasBlockHash: true,
+			}
+		}
+	}
+	// Pass 2: promote missing or lower upstream stages up to the clamped downstream height.
+	for i := len(syncStages) - 2; i >= 0; i-- {
+		if !keep[i+1] {
+			continue
+		}
+		if !keep[i] || want[i].BlockNum < want[i+1].BlockNum {
+			want[i] = rawdb.StageProgress{
+				Stage:        syncStages[i],
+				BlockNum:     want[i+1].BlockNum,
+				BlockHash:    want[i+1].BlockHash,
+				HasBlockHash: true,
+			}
+			keep[i] = true
+		}
+	}
+	return want, keep
+}
+
 const oddGenDrainRetryDelay = 10 * time.Millisecond
 
-func (ss *SyncService) scheduleOddGenDrainRetry() {
+func (ss *SyncService) wakeDrainLoop() {
+	if ss == nil || ss.stopping.Load() {
+		return
+	}
+	ss.drainMu.Lock()
+	if ss.stopping.Load() {
+		ss.drainMu.Unlock()
+		return
+	}
+	if ss.draining || !ss.started.Load() {
+		ss.drainAgain = true
+		ss.drainMu.Unlock()
+		return
+	}
+	ss.drainMu.Unlock()
+	if ss.drainWakeCh != nil {
+		select {
+		case ss.drainWakeCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (ss *SyncService) scheduleDelayedDrainRetry() {
 	if ss == nil || ss.stopping.Load() || ss.pause.Paused() || !ss.syncing.Load() {
 		return
 	}
-	if !ss.oddGenDrainRetryArmed.CompareAndSwap(false, true) {
-		return
+	delay := oddGenDrainRetryDelay
+	if d := ss.testDelayedDrainDelay.Load(); d > 0 {
+		delay = time.Duration(d)
 	}
 	ss.oddGenDrainRetryMu.Lock()
-	if ss.stopping.Load() {
+	if ss.stopping.Load() || ss.pause.Paused() || !ss.syncing.Load() {
 		ss.oddGenDrainRetryMu.Unlock()
-		ss.oddGenDrainRetryArmed.Store(false)
 		return
 	}
-	if ss.oddGenDrainRetryTimer != nil {
-		ss.oddGenDrainRetryTimer.Stop()
+	if ss.oddGenDrainRetryArmed.Load() {
+		ss.oddGenDrainRetryMu.Unlock()
+		return
 	}
-	ss.oddGenDrainRetryTimer = time.AfterFunc(oddGenDrainRetryDelay, func() {
-		ss.oddGenDrainRetryArmed.Store(false)
-		if !ss.stopping.Load() && !ss.pause.Paused() && ss.syncing.Load() {
-			ss.requestDrainAgain()
-		}
+	ss.oddGenDrainRetrySeq++
+	seq := ss.oddGenDrainRetrySeq
+	ss.oddGenDrainRetryArmed.Store(true)
+	ss.oddGenDrainRetryTimer = time.AfterFunc(delay, func() {
+		ss.runTimerCallback(func() {
+			ss.oddGenDrainRetryMu.Lock()
+			if ss.oddGenDrainRetrySeq != seq {
+				ss.oddGenDrainRetryMu.Unlock()
+				return
+			}
+			ss.oddGenDrainRetryTimer = nil
+			ss.oddGenDrainRetryArmed.Store(false)
+			ss.oddGenDrainRetryMu.Unlock()
+			if ss.stopping.Load() || ss.pause.Paused() || !ss.syncing.Load() {
+				return
+			}
+			ss.wakeDrainLoop()
+		})
 	})
 	ss.oddGenDrainRetryMu.Unlock()
 }
 
-func (ss *SyncService) stopOddGenDrainRetry() {
+func (ss *SyncService) stopDelayedDrainRetry() {
 	if ss == nil {
 		return
 	}
 	ss.oddGenDrainRetryMu.Lock()
+	ss.oddGenDrainRetrySeq++
 	if ss.oddGenDrainRetryTimer != nil {
 		ss.oddGenDrainRetryTimer.Stop()
 		ss.oddGenDrainRetryTimer = nil
 	}
-	ss.oddGenDrainRetryMu.Unlock()
 	ss.oddGenDrainRetryArmed.Store(false)
+	ss.oddGenDrainRetryMu.Unlock()
 }
 
 type syncIdleDrainApplier struct {
@@ -8184,7 +8338,7 @@ type syncImportResumePhasePublishApplier struct {
 }
 
 func (a syncImportedBatchProgressApplier) WriteImportedSyncProgress(deletes []rawdb.SyncStagedBlockDelete, rows []rawdb.StageProgress) rawdb.SyncImportProgressWriteResult {
-	if a.service != nil && a.service.chain != nil && a.service.chain.PipelinedCommitDepth() > 0 {
+	if a.service != nil && a.service.pipelinedCommitDepth > 0 {
 		res, _ := a.service.writeAsyncImportedSyncProgressForEpoch(deletes, rows, a.pendingAsyncDeletes, false, a.deleteEpoch, a.checkDeleteEpoch)
 		return res
 	}
@@ -8211,7 +8365,7 @@ func (a syncImportedBatchProgressApplier) WriteImportedSyncProgressAndReady(dele
 	if _, ok := any(db).(ethdb.Batcher); !ok {
 		return rawdb.SyncImportProgressWriteResult{}, syncdl.StagedBodyReadyProgressRefresh{}, false
 	}
-	if a.service.chain.PipelinedCommitDepth() > 0 {
+	if a.service.pipelinedCommitDepth > 0 {
 		res, ready := a.service.writeAsyncImportedSyncProgressForEpoch(deletes, rows, a.pendingAsyncDeletes, true, a.deleteEpoch, a.checkDeleteEpoch)
 		return res, ready, true
 	}
@@ -8601,7 +8755,9 @@ func (ss *SyncService) removePendingAsyncDeletesFromLocked(from uint64) {
 }
 
 func (ss *SyncService) markOrdinaryPruneRetryLocked(del rawdb.SyncStagedBlockDelete) {
-	if del.Number == 0 || !ss.hasPendingAsyncDeleteLocked(del.Number, del.Hash) {
+	if del.Number == 0 || !ss.hasPendingAsyncDeleteLocked(del.Number, del.Hash) ||
+		ss.hasSupersededUnresolvedHandoffDeleteLocked(del.Number, del.Hash) ||
+		ss.hasHandoffUnresolvedDiagLocked(del.Number, del.Hash) {
 		return
 	}
 	if ss.ordinaryPruneRetries == nil {
@@ -8641,32 +8797,95 @@ func (ss *SyncService) removeOrdinaryPruneRetryLocked(num uint64, hash tcommon.H
 	}
 }
 
+func (ss *SyncService) putHandoffProvenTargetLocked(num uint64, hash tcommon.Hash) {
+	if num == 0 || hash == (tcommon.Hash{}) {
+		return
+	}
+	if ss.handoffProvenTargets == nil {
+		ss.handoffProvenTargets = make(map[uint64]tcommon.Hash)
+	}
+	if _, exists := ss.handoffProvenTargets[num]; exists {
+		ss.handoffProvenTargets[num] = hash
+		return
+	}
+	if len(ss.handoffProvenTargets) >= maxPendingAsyncStagedDeletes {
+		var minNum uint64
+		for existingNum := range ss.handoffProvenTargets {
+			if minNum == 0 || existingNum < minNum {
+				minNum = existingNum
+			}
+		}
+		if minNum == 0 || num <= minNum {
+			return
+		}
+		delete(ss.handoffProvenTargets, minNum)
+	}
+	ss.handoffProvenTargets[num] = hash
+}
+
+func (ss *SyncService) popHighestHandoffProvenTargetLocked() (uint64, tcommon.Hash, bool) {
+	if len(ss.handoffProvenTargets) == 0 {
+		return 0, tcommon.Hash{}, false
+	}
+	var maxNum uint64
+	var maxHash tcommon.Hash
+	for num, hash := range ss.handoffProvenTargets {
+		if hash == (tcommon.Hash{}) {
+			delete(ss.handoffProvenTargets, num)
+			continue
+		}
+		if num > maxNum {
+			maxNum = num
+			maxHash = hash
+		}
+	}
+	if maxNum == 0 {
+		return 0, tcommon.Hash{}, false
+	}
+	delete(ss.handoffProvenTargets, maxNum)
+	return maxNum, maxHash, true
+}
+
+func (ss *SyncService) snapshotHandoffProvenTargetsLocked() []rawdb.SyncStagedBlockDelete {
+	if len(ss.handoffProvenTargets) == 0 {
+		return nil
+	}
+	snap := make([]rawdb.SyncStagedBlockDelete, 0, len(ss.handoffProvenTargets))
+	for num, hash := range ss.handoffProvenTargets {
+		if num > 0 && hash != (tcommon.Hash{}) {
+			snap = append(snap, rawdb.SyncStagedBlockDelete{Number: num, Hash: hash})
+		}
+	}
+	return snap
+}
+
 func (ss *SyncService) recordHandoffTargetLocked(num uint64, hash tcommon.Hash) {
 	if num == 0 || hash == (tcommon.Hash{}) {
 		return
 	}
-	if num > ss.handoffCommittedNum ||
-		(num == ss.handoffCommittedNum && ss.handoffCommittedHash == (tcommon.Hash{})) {
-		if ss.handoffCommittedNum > 0 && ss.handoffCommittedHash != (tcommon.Hash{}) && ss.handoffCommittedNum < num {
-			if ss.handoffCommittedNum > ss.handoffFallbackNum ||
-				(ss.handoffCommittedNum == ss.handoffFallbackNum && ss.handoffFallbackHash == (tcommon.Hash{})) {
-				ss.handoffFallbackNum = ss.handoffCommittedNum
-				ss.handoffFallbackHash = ss.handoffCommittedHash
-			}
+	switch {
+	case num > ss.handoffCommittedNum:
+		if ss.handoffCommittedNum > 0 && ss.handoffCommittedHash != (tcommon.Hash{}) {
+			ss.putHandoffProvenTargetLocked(ss.handoffCommittedNum, ss.handoffCommittedHash)
 		}
+		delete(ss.handoffProvenTargets, num)
 		ss.handoffCommittedNum = num
 		ss.handoffCommittedHash = hash
 		ss.handoffInconclusiveRetries = 0
 		ss.handoffBlockRetries = 0
-	} else if num < ss.handoffCommittedNum {
-		// Retain the highest proven superseded target strictly below an active
-		// higher target as an O(1) fallback in case the higher target retires
-		// inconclusively before reconciling.
-		if num > ss.handoffFallbackNum ||
-			(num == ss.handoffFallbackNum && ss.handoffFallbackHash == (tcommon.Hash{})) {
-			ss.handoffFallbackNum = num
-			ss.handoffFallbackHash = hash
+	case num == ss.handoffCommittedNum:
+		// Allow newly validated canonical evidence at the same height to replace
+		// a conflicting branch hash (resetting retry counters) instead of dropping it.
+		if ss.handoffCommittedHash != hash {
+			ss.handoffCommittedHash = hash
+			ss.handoffInconclusiveRetries = 0
+			ss.handoffBlockRetries = 0
 		}
+		delete(ss.handoffProvenTargets, num)
+	default:
+		// Retain proven superseded targets strictly below an active higher target
+		// in bounded handoffProvenTargets until higher reconciliation succeeds.
+		ss.putHandoffProvenTargetLocked(num, hash)
 	}
 }
 
@@ -8678,11 +8897,9 @@ func (ss *SyncService) retireHandoffTargetLocked(clearFlag bool, clearExact bool
 	if clearExact {
 		ss.clearSupersededDiagAttributionExactLocked(targetNum, targetHash)
 	}
-	if ss.handoffFallbackNum > 0 && ss.handoffFallbackHash != (tcommon.Hash{}) {
-		ss.handoffCommittedNum = ss.handoffFallbackNum
-		ss.handoffCommittedHash = ss.handoffFallbackHash
-		ss.handoffFallbackNum = 0
-		ss.handoffFallbackHash = tcommon.Hash{}
+	if nextNum, nextHash, ok := ss.popHighestHandoffProvenTargetLocked(); ok {
+		ss.handoffCommittedNum = nextNum
+		ss.handoffCommittedHash = nextHash
 		ss.handoffReconcileNeeded = true
 		return true
 	} else if clearFlag && len(ss.handoffUnresolvedDiag) == 0 && !ss.handoffRepairSyncRowsNeeded {
@@ -8696,25 +8913,41 @@ func (ss *SyncService) completeReconciledHandoffTargetLocked(targetNum uint64) {
 	ss.handoffCommittedHash = tcommon.Hash{}
 	ss.handoffInconclusiveRetries = 0
 	ss.handoffBlockRetries = 0
-	if ss.handoffFallbackNum <= targetNum {
-		ss.handoffFallbackNum = 0
-		ss.handoffFallbackHash = tcommon.Hash{}
-	} else if ss.handoffFallbackHash != (tcommon.Hash{}) {
-		ss.handoffCommittedNum = ss.handoffFallbackNum
-		ss.handoffCommittedHash = ss.handoffFallbackHash
-		ss.handoffFallbackNum = 0
-		ss.handoffFallbackHash = tcommon.Hash{}
+	for num := range ss.handoffProvenTargets {
+		if num <= targetNum {
+			delete(ss.handoffProvenTargets, num)
+		}
+	}
+	if nextNum, nextHash, ok := ss.popHighestHandoffProvenTargetLocked(); ok {
+		ss.handoffCommittedNum = nextNum
+		ss.handoffCommittedHash = nextHash
 	}
 	ss.pruneHandoffUnresolvedDiagThroughLocked(targetNum)
 	ss.clearSupersededDiagAttributionThroughLocked(targetNum)
-	if ss.handoffCommittedNum == 0 && len(ss.handoffUnresolvedDiag) == 0 && !ss.handoffRepairSyncRowsNeeded {
+	if ss.handoffCommittedNum == 0 && len(ss.handoffProvenTargets) == 0 && len(ss.handoffUnresolvedDiag) == 0 && !ss.handoffRepairSyncRowsNeeded {
 		ss.handoffReconcileNeeded = false
 	}
+}
+
+func (ss *SyncService) hasSupersededUnresolvedHandoffDeleteLocked(num uint64, hash tcommon.Hash) bool {
+	if len(ss.unresolvedHandoffDeletes) == 0 {
+		return false
+	}
+	if hashes := ss.unresolvedHandoffDeletes[num]; hashes != nil {
+		return hashes[hash]
+	}
+	return false
 }
 
 func (ss *SyncService) markUnresolvedHandoffDeleteLocked(del rawdb.SyncStagedBlockDelete, fromSupersededImport bool) {
 	if del.Number == 0 {
 		return
+	}
+	if fromSupersededImport {
+		// Superseded-import provenance takes strict precedence over ordinary-prune
+		// retry provenance so mixed-provenance identities never trigger noncanonical
+		// disk deletion.
+		ss.removeOrdinaryPruneRetryLocked(del.Number, del.Hash)
 	}
 	if ss.unresolvedHandoffDeletes == nil {
 		ss.unresolvedHandoffDeletes = make(map[uint64]map[tcommon.Hash]bool)
@@ -8830,10 +9063,21 @@ func (ss *SyncService) clearSupersededDiagAttributionThroughLocked(maxNum uint64
 	}
 }
 
+func (ss *SyncService) hasHandoffUnresolvedDiagLocked(num uint64, hash tcommon.Hash) bool {
+	if num == 0 || len(ss.handoffUnresolvedDiag) == 0 {
+		return false
+	}
+	existing, ok := ss.handoffUnresolvedDiag[num]
+	return ok && (hash == (tcommon.Hash{}) || existing == hash)
+}
+
 func (ss *SyncService) recordHandoffUnresolvedDiagLocked(num uint64, hash tcommon.Hash) {
-	if num == 0 || hash == (tcommon.Hash{}) ||
-		(num == ss.handoffCommittedNum && hash == ss.handoffCommittedHash) ||
-		(num == ss.handoffFallbackNum && hash == ss.handoffFallbackHash) {
+	if num == 0 || hash == (tcommon.Hash{}) {
+		return
+	}
+	ss.removeOrdinaryPruneRetryLocked(num, hash)
+	if (num == ss.handoffCommittedNum && hash == ss.handoffCommittedHash) ||
+		ss.handoffProvenTargets[num] == hash {
 		return
 	}
 	if ss.handoffUnresolvedDiag == nil {
@@ -9015,10 +9259,14 @@ func (ss *SyncService) flushPendingAsyncStagedDeletesForEpoch(pending *[]rawdb.S
 	}
 	var ordinaryNonCanonDeletes []rawdb.SyncStagedBlockDelete
 	for _, del := range nonCanonical {
-		if ss.hasOrdinaryPruneRetryLocked(del.Number, del.Hash) {
+		if ss.hasOrdinaryPruneRetryLocked(del.Number, del.Hash) &&
+			!ss.hasSupersededUnresolvedHandoffDeleteLocked(del.Number, del.Hash) &&
+			!ss.hasHandoffUnresolvedDiagLocked(del.Number, del.Hash) {
 			// Ordinary stale-prune retry for a competing hash at or below head:
 			// route through hash-verified staged-row deletion without promoting
 			// sync diagnostics (never dropping the stale disk cleanup obligation).
+			// Superseded-import provenance takes strict precedence and retires
+			// noncanonical candidates without touching disk.
 			ordinaryNonCanonDeletes = append(ordinaryNonCanonDeletes, del)
 			continue
 		}
@@ -9173,16 +9421,16 @@ func (ss *SyncService) flushPendingAsyncStagedDeletesForEpoch(pending *[]rawdb.S
 
 	if !overflow {
 		if rearmForHandoff {
-			ss.requestDrainAgain()
+			ss.wakeDrainLoop()
 		} else if rearmForUnstableGen {
 			curSeq := uint64(0)
 			if ss.chain != nil {
 				curSeq = ss.chain.HeadStateSeq()
 			}
 			if curSeq&1 == 0 && curSeq != splitHeadSeq {
-				ss.requestDrainAgain()
+				ss.wakeDrainLoop()
 			} else {
-				ss.scheduleOddGenDrainRetry()
+				ss.scheduleDelayedDrainRetry()
 			}
 		}
 	}
@@ -9211,7 +9459,7 @@ func (ss *SyncService) flushPendingAsyncStagedDeletesForEpoch(pending *[]rawdb.S
 					rearmAfterReadmit = true
 				}
 			}
-			stillOver = readmitCapHit || ss.pendingAsyncDeleteCount >= maxPendingAsyncStagedDeletes
+			stillOver = readmitCapHit || (!unstableSplit && ss.pendingAsyncDeleteCount >= maxPendingAsyncStagedDeletes)
 			if stillOver {
 				overflowCount = ss.pendingAsyncBudgetUsedLocked()
 				if sampleNum == 0 {
@@ -9231,7 +9479,11 @@ func (ss *SyncService) flushPendingAsyncStagedDeletesForEpoch(pending *[]rawdb.S
 		}
 		if rearmAfterReadmit && ss.syncing.Load() && !ss.stopping.Load() && !ss.pause.Paused() {
 			ss.mu.Unlock()
-			ss.requestDrainAgain()
+			if unstableSplit {
+				ss.scheduleDelayedDrainRetry()
+			} else {
+				ss.wakeDrainLoop()
+			}
 			return false, false
 		}
 		ss.mu.Unlock()
@@ -9556,19 +9808,31 @@ func (ss *SyncService) writeSyncBodiesReadyProgressWithTarget(target uint64) syn
 // frontier; transient non-corrupt storage I/O errors remain strictly
 // non-destructive and fail-closed.
 func (ss *SyncService) refreshStartupSyncBodiesReadyProgressLocked() syncdl.StagedBodyReadyProgressRefresh {
-	plan := ss.refreshPreservedSyncBodiesReadyProgressLocked()
-	if plan.Frontier.Error == nil || !syncdl.IsCorruptStagedBlockRowError(plan.Frontier.Error) {
+	return ss.refreshStartupSyncBodiesReadyProgressForHeadSeqLocked(0, false)
+}
+
+func (ss *SyncService) refreshStartupSyncBodiesReadyProgressForHeadSeqLocked(expectedHeadSeq uint64, checkHeadSeq bool) syncdl.StagedBodyReadyProgressRefresh {
+	plan := ss.refreshPreservedSyncBodiesReadyProgressForHeadSeqLocked(expectedHeadSeq, checkHeadSeq)
+	if plan.WriteError != nil || plan.DeleteError != nil || plan.Frontier.Error == nil || !syncdl.IsCorruptStagedBlockRowError(plan.Frontier.Error) {
 		return plan
 	}
 	if ss == nil || ss.chain == nil {
+		return plan
+	}
+	if checkHeadSeq && ss.chain.HeadStateSeq() != expectedHeadSeq {
+		plan.DeleteError = errStartupHeadSeqDrifted
 		return plan
 	}
 	db := ss.chain.DB()
 	if db == nil {
 		return plan
 	}
+	pruneDB := db
+	if checkHeadSeq {
+		pruneDB = &headSeqGuardDB{KeyValueStore: db, chain: ss.chain, expectedHeadSeq: expectedHeadSeq}
+	}
 	pruneRes, pruneErr := rawdb.PruneSyncStagedBlocksFrom(
-		db,
+		pruneDB,
 		plan.Frontier.ErrorAt,
 		plan.Frontier.Number,
 		plan.Frontier.Hash,
@@ -9588,7 +9852,11 @@ func (ss *SyncService) refreshStartupSyncBodiesReadyProgressLocked() syncdl.Stag
 	if pruneRes.Deleted > 0 {
 		ss.startupPruned += pruneRes.Deleted
 	}
-	return ss.refreshPreservedSyncBodiesReadyProgressLocked()
+	if checkHeadSeq && ss.chain.HeadStateSeq() != expectedHeadSeq {
+		plan.DeleteError = errStartupHeadSeqDrifted
+		return plan
+	}
+	return ss.refreshPreservedSyncBodiesReadyProgressForHeadSeqLocked(expectedHeadSeq, checkHeadSeq)
 }
 
 // refreshPreservedSyncBodiesReadyProgressLocked performs a single-scan,
@@ -9597,8 +9865,15 @@ func (ss *SyncService) refreshStartupSyncBodiesReadyProgressLocked() syncdl.Stag
 // read error, it never deletes or downgrades an existing valid hash-bound
 // frontier, and skips redundant writes when the existing row already matches.
 func (ss *SyncService) refreshPreservedSyncBodiesReadyProgressLocked() syncdl.StagedBodyReadyProgressRefresh {
+	return ss.refreshPreservedSyncBodiesReadyProgressForHeadSeqLocked(0, false)
+}
+
+func (ss *SyncService) refreshPreservedSyncBodiesReadyProgressForHeadSeqLocked(expectedHeadSeq uint64, checkHeadSeq bool) syncdl.StagedBodyReadyProgressRefresh {
 	if ss == nil || ss.chain == nil {
 		return syncdl.StagedBodyReadyProgressRefresh{}
+	}
+	if checkHeadSeq && ss.chain.HeadStateSeq() != expectedHeadSeq {
+		return syncdl.StagedBodyReadyProgressRefresh{WriteError: errStartupHeadSeqDrifted}
 	}
 	db := ss.chain.DB()
 	if db == nil {
@@ -9608,12 +9883,23 @@ func (ss *SyncService) refreshPreservedSyncBodiesReadyProgressLocked() syncdl.St
 	if head == nil {
 		return syncdl.StagedBodyReadyProgressRefresh{}
 	}
+	if checkHeadSeq && ss.chain.HeadStateSeq() != expectedHeadSeq {
+		return syncdl.StagedBodyReadyProgressRefresh{WriteError: errStartupHeadSeqDrifted}
+	}
+	writeDB := db
+	if checkHeadSeq {
+		writeDB = &headSeqGuardDB{KeyValueStore: db, chain: ss.chain, expectedHeadSeq: expectedHeadSeq}
+	}
 	plan := syncdl.PlanStagedBodyReadyProgress(db, head.Number()+1, 0)
 	existing, hasExisting, readExistingErr := rawdb.ReadStageProgressRow(db, rawdb.StageSyncBodiesReady)
 	existingValid := readExistingErr == nil && hasExisting && existing.HasBlockHash && existing.BlockNum > head.Number()
+	if checkHeadSeq && ss.chain.HeadStateSeq() != expectedHeadSeq {
+		plan.WriteError = errStartupHeadSeqDrifted
+		return plan
+	}
 	if plan.Frontier.Error != nil {
 		if plan.Frontier.Have && readExistingErr == nil && (!existingValid || plan.Frontier.Number > existing.BlockNum) {
-			plan.WriteError = rawdb.WriteStageProgressWithHash(db, rawdb.StageSyncBodiesReady, plan.Frontier.Number, plan.Frontier.Hash)
+			plan.WriteError = rawdb.WriteStageProgressWithHash(writeDB, rawdb.StageSyncBodiesReady, plan.Frontier.Number, plan.Frontier.Hash)
 		}
 		ss.logSyncBodiesReadyRefresh(plan)
 		return plan
@@ -9623,7 +9909,10 @@ func (ss *SyncService) refreshPreservedSyncBodiesReadyProgressLocked() syncdl.St
 			plan.Updated = false
 			return plan
 		}
-		plan.WriteError = rawdb.WriteStageProgressWithHash(db, rawdb.StageSyncBodiesReady, plan.Frontier.Number, plan.Frontier.Hash)
+		plan.WriteError = rawdb.WriteStageProgressWithHash(writeDB, rawdb.StageSyncBodiesReady, plan.Frontier.Number, plan.Frontier.Hash)
+		if plan.WriteError == nil && checkHeadSeq && ss.chain.HeadStateSeq() != expectedHeadSeq {
+			plan.WriteError = errStartupHeadSeqDrifted
+		}
 		ss.logSyncBodiesReadyRefresh(plan)
 		return plan
 	}
@@ -9632,7 +9921,10 @@ func (ss *SyncService) refreshPreservedSyncBodiesReadyProgressLocked() syncdl.St
 			plan.Deleted = false
 			return plan
 		}
-		plan.DeleteError = rawdb.DeleteStageProgress(db, rawdb.StageSyncBodiesReady)
+		plan.DeleteError = rawdb.DeleteStageProgress(writeDB, rawdb.StageSyncBodiesReady)
+		if plan.DeleteError == nil && checkHeadSeq && ss.chain.HeadStateSeq() != expectedHeadSeq {
+			plan.DeleteError = errStartupHeadSeqDrifted
+		}
 		ss.logSyncBodiesReadyRefresh(plan)
 	}
 	return plan
@@ -9669,11 +9961,15 @@ func (ss *SyncService) deleteImportedSyncBodiesThroughForHeadSeq(head uint64, ex
 	ss.stageDiskMu.Lock()
 	var result syncdl.ImportedStagedBodyCleanup
 	if checkHeadSeq && ss.chain.HeadStateSeq() != expectedHeadSeq {
-		result.DeleteError = errors.New("sync: canonical head transitioned during startup imported-body cleanup")
+		result.DeleteError = errStartupHeadSeqDrifted
 		ss.stageDiskMu.Unlock()
 		return result
 	}
-	result.Deleted, result.DeleteError = rawdb.DeleteSyncStagedBlocksThrough(db, head)
+	delDB := db
+	if checkHeadSeq {
+		delDB = &headSeqGuardDB{KeyValueStore: db, chain: ss.chain, expectedHeadSeq: expectedHeadSeq}
+	}
+	result.Deleted, result.DeleteError = rawdb.DeleteSyncStagedBlocksThrough(delDB, head)
 	if result.DeleteError == nil {
 		for num := range ss.stagedDiskOwner {
 			if num <= head {
@@ -9681,10 +9977,14 @@ func (ss *SyncService) deleteImportedSyncBodiesThroughForHeadSeq(head uint64, ex
 			}
 		}
 		ss.removePendingAsyncDeletesThroughLocked(head)
-		// DeleteImportedBodies runs BEFORE RestoreStagedBodies raises targetHeadNum
-		// above head; use uncapped non-destructive refresh so a stale targetHeadNum
-		// or transient metadata read error never wipes a valid persisted Ready row.
-		result.Ready = ss.refreshPreservedSyncBodiesReadyProgressLocked()
+		if checkHeadSeq && ss.chain.HeadStateSeq() != expectedHeadSeq {
+			result.DeleteError = errStartupHeadSeqDrifted
+		} else {
+			// DeleteImportedBodies runs BEFORE RestoreStagedBodies raises targetHeadNum
+			// above head; use uncapped non-destructive refresh so a stale targetHeadNum
+			// or transient metadata read error never wipes a valid persisted Ready row.
+			result.Ready = ss.refreshPreservedSyncBodiesReadyProgressForHeadSeqLocked(expectedHeadSeq, checkHeadSeq)
+		}
 	}
 	ss.stageDiskMu.Unlock()
 	if result.DeleteError != nil {
@@ -9695,6 +9995,10 @@ func (ss *SyncService) deleteImportedSyncBodiesThroughForHeadSeq(head uint64, ex
 }
 
 func (ss *SyncService) deleteStaleSyncBodiesFromDiskLocked(blockNum uint64, lastRestoredNum uint64, lastRestoredHash tcommon.Hash, haveLastRestored bool) syncdl.StagedBodyTailPrune {
+	return ss.deleteStaleSyncBodiesFromDiskForHeadSeqLocked(blockNum, lastRestoredNum, lastRestoredHash, haveLastRestored, 0, false)
+}
+
+func (ss *SyncService) deleteStaleSyncBodiesFromDiskForHeadSeqLocked(blockNum uint64, lastRestoredNum uint64, lastRestoredHash tcommon.Hash, haveLastRestored bool, expectedHeadSeq uint64, checkHeadSeq bool) syncdl.StagedBodyTailPrune {
 	if ss == nil || ss.chain == nil {
 		return syncdl.StagedBodyTailPrune{}
 	}
@@ -9706,9 +10010,17 @@ func (ss *SyncService) deleteStaleSyncBodiesFromDiskLocked(blockNum uint64, last
 	if head == nil {
 		return syncdl.StagedBodyTailPrune{}
 	}
-	// Caller (restoreSyncStagedBodiesLocked) already holds ss.mu and ss.stageDiskMu.
+	// Caller (restoreSyncStagedBodiesForHeadSeqLocked) already holds ss.mu and ss.stageDiskMu.
 	var result syncdl.StagedBodyTailPrune
-	result.Prune, result.PruneError = rawdb.PruneSyncStagedBlocksFrom(db, blockNum, lastRestoredNum, lastRestoredHash, haveLastRestored)
+	if checkHeadSeq && ss.chain.HeadStateSeq() != expectedHeadSeq {
+		result.PruneError = errStartupHeadSeqDrifted
+		return result
+	}
+	pruneDB := db
+	if checkHeadSeq {
+		pruneDB = &headSeqGuardDB{KeyValueStore: db, chain: ss.chain, expectedHeadSeq: expectedHeadSeq}
+	}
+	result.Prune, result.PruneError = rawdb.PruneSyncStagedBlocksFrom(pruneDB, blockNum, lastRestoredNum, lastRestoredHash, haveLastRestored)
 	if result.PruneError != nil {
 		syncLog.Warn("Prune stale sync staged blocks failed", "from", blockNum, "err", result.PruneError)
 		return result
@@ -9719,7 +10031,11 @@ func (ss *SyncService) deleteStaleSyncBodiesFromDiskLocked(blockNum uint64, last
 		}
 	}
 	ss.removePendingAsyncDeletesFromLocked(blockNum)
-	result.Ready = ss.refreshPreservedSyncBodiesReadyProgressLocked()
+	if checkHeadSeq && ss.chain.HeadStateSeq() != expectedHeadSeq {
+		result.PruneError = errStartupHeadSeqDrifted
+		return result
+	}
+	result.Ready = ss.refreshPreservedSyncBodiesReadyProgressForHeadSeqLocked(expectedHeadSeq, checkHeadSeq)
 	if result.Prune.Deleted > 0 {
 		ss.startupPruned += result.Prune.Deleted
 		if result.Prune.RewoundProgress {
@@ -9776,7 +10092,7 @@ func (ss *SyncService) deleteAllSyncBodiesForGen(expectedGen uint64) error {
 		ss.pendingAsyncDeleteEpoch++
 		// Staged-body resets do not advance the 4 sync diagnostic stages.
 		// Clear handoffReconcileNeeded while inactive, but retain
-		// handoffCommittedNum/Hash and handoffFallbackNum/Hash so replacement
+		// handoffCommittedNum/Hash and handoffProvenTargets so replacement
 		// startup revalidates any still-canonical diagnostic gap.
 		ss.handoffReconcileNeeded = false
 	}

@@ -204,22 +204,23 @@ type peerState struct {
 	recentSyncMu     sync.Mutex
 	recentSyncBlocks map[tcommon.Hash]time.Time
 
-	connectedAt        time.Time
-	lastBlockRecvAt    atomic.Int64
-	advOrderMu         sync.Mutex // leaf mutex strictly disjoint from advReqMu/advBlockMu/fetchBlockMu; serializes ingress token allocation with nonblocking peerTrySend + dispatchToken
-	advOrderClock      atomic.Uint64
-	advReqMu           sync.Mutex
-	advReqNextSeq      uint64
-	advReqBlkSettled   uint64
-	advBlkSettledToken map[tcommon.Hash]uint64
-	advRequestedBlk    map[tcommon.Hash]advReqEntry
-	advReqBlkOrder     []advReqOrderEntry
-	advReqBlkHead      int
-	advReqBlkMeta      advReqMeta
-	advRequested       map[tcommon.Hash]advReqEntry
-	advReqOrder        []advReqOrderEntry
-	advReqHead         int
-	advReqMeta         advReqMeta
+	connectedAt              time.Time
+	lastBlockRecvAt          atomic.Int64
+	advOrderMu               sync.Mutex // leaf mutex strictly disjoint from advReqMu/advBlockMu/fetchBlockMu; serializes ingress token allocation with nonblocking peerTrySend + dispatchToken
+	advOrderClock            atomic.Uint64
+	testOnAdvOrderContention atomic.Pointer[func()]
+	advReqMu                 sync.Mutex
+	advReqNextSeq            uint64
+	advReqBlkSettled         uint64
+	advBlkSettledToken       map[tcommon.Hash]uint64
+	advRequestedBlk          map[tcommon.Hash]advReqEntry
+	advReqBlkOrder           []advReqOrderEntry
+	advReqBlkHead            int
+	advReqBlkMeta            advReqMeta
+	advRequested             map[tcommon.Hash]advReqEntry
+	advReqOrder              []advReqOrderEntry
+	advReqHead               int
+	advReqMeta               advReqMeta
 
 	blockLatencyMu  sync.Mutex
 	blockFetchAvgMs int64
@@ -453,7 +454,6 @@ type TronHandler struct {
 	testAfterHedgeClearBeforeOfferRestore atomic.Pointer[func(tcommon.Hash)]
 	testBeforeHedgeSend                   atomic.Pointer[func(tcommon.Hash)]
 	testAfterHedgeSendBeforeSettle        atomic.Pointer[func(tcommon.Hash)]
-	testBeforeAdvIngressToken             atomic.Pointer[func(*p2p.Peer)]
 	testAfterCompleteCollectBeforeClear   atomic.Pointer[func(tcommon.Hash)]
 	testAfterPeriodicSnapshot             func()
 	testPbftNow                           func() time.Time
@@ -800,7 +800,12 @@ func (ps *peerState) nextAdvOrderToken() uint64 {
 	if ps == nil {
 		return 0
 	}
-	ps.advOrderMu.Lock()
+	if !ps.advOrderMu.TryLock() {
+		if hook := ps.testOnAdvOrderContention.Load(); hook != nil && *hook != nil {
+			(*hook)()
+		}
+		ps.advOrderMu.Lock()
+	}
 	tok := ps.advOrderClock.Add(1)
 	ps.advOrderMu.Unlock()
 	return tok
@@ -5514,9 +5519,6 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 	// (before decode, rate-limiting, validation, and receive bookkeeping) so a
 	// delayed pre-send INV can always be ordered accurately against concurrent
 	// hedge dispatch acceptance.
-	if hook := h.testBeforeAdvIngressToken.Load(); hook != nil && *hook != nil {
-		(*hook)(peer)
-	}
 	ingressToken := ps.nextAdvOrderToken()
 	inv, err := decodeInventory(payload)
 	if err != nil {
