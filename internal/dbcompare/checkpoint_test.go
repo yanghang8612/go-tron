@@ -405,6 +405,37 @@ func TestStoreCheckpointInvalidationAndReuse(t *testing.T) {
 		}
 	})
 
+	// Inserting an empty java.BlockIndex entry for genesis (height 0) after a
+	// passing "block" checkpoint must invalidate cache because compareBlock checks
+	// java.BlockIndex.Has(zero[:]) and will now report MissingJava=1.
+	t.Run("empty-java-genesis-block-index-invalidates-block-checkpoint", func(t *testing.T) {
+		blockOpts := baseOpts
+		blockOpts.OnlyStore = "block"
+		blockOpts.CheckpointDir = filepath.Join(t.TempDir(), "empty-genesis-cp")
+		repSeed, evSeed := runWithProgress(blockOpts)
+		if loadedFromCheckpoint(evSeed, "block") || len(repSeed.Stores) != 1 || repSeed.Stores[0].Mismatches() != 0 {
+			t.Fatalf("seed passing block checkpoint = %+v", repSeed.Stores)
+		}
+
+		altGtron, altJava, _ := seedCheckpointCompareFixture(t, 10, 1_700_000_000_000)
+		if err := altJava.BlockIndex.Put(make([]byte, 8), []byte{}); err != nil {
+			t.Fatal(err)
+		}
+		var events []ProgressEvent
+		opts := blockOpts
+		opts.Progress = func(ev ProgressEvent) { events = append(events, ev) }
+		repMissing, err := Compare(altGtron, altJava, opts)
+		if err != nil {
+			t.Fatalf("Compare(block) after inserting empty java genesis block-index: %v", err)
+		}
+		if loadedFromCheckpoint(events, "block") {
+			t.Fatal("stale passing block checkpoint was reused after inserting empty java genesis block-index entry")
+		}
+		if len(repMissing.Stores) != 1 || repMissing.Stores[0].MissingJava != 1 {
+			t.Fatalf("expected MissingJava=1 for empty java genesis block-index entry, got %+v", repMissing.Stores)
+		}
+	})
+
 	// Absent Java store skip progress snapshot must still contain the store once.
 	t.Run("absent-java-store-skip-snapshot-contains-store-once", func(t *testing.T) {
 		var events []ProgressEvent

@@ -762,11 +762,9 @@ func (c *comparer) buildCheckpointMetaBase(gtron ethdb.KeyValueStore, chainDB *r
 		} else if gtron != nil {
 			stateRootTarget = rawdb.ReadHeadBlockHash(gtron)
 		}
-		if gblock := rawdb.ReadBlock(chainDB, c.opts.Height); gblock != nil {
-			if raw, err := gblock.Marshal(); err == nil {
-				sum := sha256.Sum256(raw)
-				meta.GtronTargetBlockBodySHA256 = "present:" + hex.EncodeToString(sum[:])
-			}
+		if raw, ok, err := rawdb.ReadBlockRawStrict(chainDB, c.opts.Height); err == nil && ok {
+			sum := sha256.Sum256(raw)
+			meta.GtronTargetBlockBodySHA256 = "present:" + hex.EncodeToString(sum[:])
 		}
 		if stateRootTarget != (tcommon.Hash{}) {
 			if root := rawdb.ReadBlockStateRoot(chainDB, stateRootTarget); root != (tcommon.Hash{}) {
@@ -777,11 +775,9 @@ func (c *comparer) buildCheckpointMetaBase(gtron ethdb.KeyValueStore, chainDB *r
 			meta.GtronGenesisHash = g0.Hex()
 		}
 		if c.opts.Height > 0 {
-			if gblock0 := rawdb.ReadBlock(chainDB, 0); gblock0 != nil {
-				if raw, err := gblock0.Marshal(); err == nil {
-					sum := sha256.Sum256(raw)
-					meta.GtronGenesisBlockBodySHA256 = "present:" + hex.EncodeToString(sum[:])
-				}
+			if raw, ok, err := rawdb.ReadBlockRawStrict(chainDB, 0); err == nil && ok {
+				sum := sha256.Sum256(raw)
+				meta.GtronGenesisBlockBodySHA256 = "present:" + hex.EncodeToString(sum[:])
 			}
 		}
 	}
@@ -807,8 +803,8 @@ func (c *comparer) buildCheckpointMetaBase(gtron ethdb.KeyValueStore, chainDB *r
 		if java.BlockIndex != nil {
 			var num [8]byte
 			binary.BigEndian.PutUint64(num[:], c.opts.Height)
-			if id, err := java.BlockIndex.Get(num[:]); err == nil && len(id) > 0 {
-				meta.JavaBlockIndexTargetHash = hex.EncodeToString(id)
+			if id, err := java.BlockIndex.Get(num[:]); err == nil {
+				meta.JavaBlockIndexTargetHash = "present:" + hex.EncodeToString(id)
 				if java.Block != nil {
 					if raw, err := java.Block.Get(id); err == nil {
 						sum := sha256.Sum256(raw)
@@ -817,8 +813,8 @@ func (c *comparer) buildCheckpointMetaBase(gtron ethdb.KeyValueStore, chainDB *r
 				}
 			}
 			var zero [8]byte
-			if id, err := java.BlockIndex.Get(zero[:]); err == nil && len(id) > 0 {
-				meta.JavaGenesisHash = hex.EncodeToString(id)
+			if id, err := java.BlockIndex.Get(zero[:]); err == nil {
+				meta.JavaGenesisHash = "present:" + hex.EncodeToString(id)
 				if c.opts.Height > 0 && java.Block != nil {
 					if raw, err := java.Block.Get(id); err == nil {
 						sum := sha256.Sum256(raw)
@@ -830,8 +826,8 @@ func (c *comparer) buildCheckpointMetaBase(gtron ethdb.KeyValueStore, chainDB *r
 		if java.Properties != nil {
 			it := java.Properties.NewIterator(nil, nil)
 			for it.Next() {
-				if normalizePropertyKey(it.Key()) == "latest_block_header_hash" && len(it.Value()) > 0 {
-					meta.JavaHeaderPropertyHash = hex.EncodeToString(it.Value())
+				if normalizePropertyKey(it.Key()) == "latest_block_header_hash" {
+					meta.JavaHeaderPropertyHash = "present:" + hex.EncodeToString(it.Value())
 					break
 				}
 			}
