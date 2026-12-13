@@ -2669,7 +2669,13 @@ func RepairSyncPipelineProgressOrderFromDB(db ethdb.KeyValueStore, opts SyncPipe
 			continue
 		}
 		if issue.Downstream == rawdb.StageSyncBodiesReady && issue.Upstream == rawdb.StageSyncBodies {
-			if repair, ok := repairSyncBodiesProgressFromReady(db, rows[rawdb.StageSyncBodiesReady], issue); ok {
+			repair, ok, readErr := repairSyncBodiesProgressFromReady(db, rows[rawdb.StageSyncBodiesReady], issue)
+			if readErr != nil {
+				result.Interrupted = true
+				result.ErrorStage = rawdb.StageSyncBodiesReady
+				return result
+			}
+			if ok {
 				result.Repairs = append(result.Repairs, repair)
 				if repair.WriteError != nil {
 					result.Interrupted = true
@@ -2717,13 +2723,27 @@ func RepairSyncPipelineProgressOrderFromDB(db ethdb.KeyValueStore, opts SyncPipe
 	return result
 }
 
-func repairSyncBodiesProgressFromReady(db ethdb.KeyValueStore, ready rawdb.StageProgress, issue SyncPipelineProgressOrderIssue) (SyncPipelineProgressOrderRepair, bool) {
+func repairSyncBodiesProgressFromReady(db ethdb.KeyValueStore, ready rawdb.StageProgress, issue SyncPipelineProgressOrderIssue) (SyncPipelineProgressOrderRepair, bool, error) {
 	limit := ReadStagedBodyReadyDrainLimit(db, ready.BlockNum)
+	if limit.Status == StagedBodyReadyLimitProgressReadError {
+		err := limit.StageError
+		if err == nil {
+			err = fmt.Errorf("downloader: read sync bodies ready stage progress failed")
+		}
+		return SyncPipelineProgressOrderRepair{}, false, err
+	}
+	if limit.Status == StagedBodyReadyLimitReadError && !IsCorruptStagedBlockRowError(limit.ReadError) {
+		err := limit.ReadError
+		if err == nil {
+			err = fmt.Errorf("downloader: read staged block for sync bodies ready limit failed")
+		}
+		return SyncPipelineProgressOrderRepair{}, false, err
+	}
 	if !limit.Valid() {
-		return SyncPipelineProgressOrderRepair{}, false
+		return SyncPipelineProgressOrderRepair{}, false, nil
 	}
 	if limit.StageRow.BlockNum != ready.BlockNum || limit.StageRow.BlockHash != ready.BlockHash {
-		return SyncPipelineProgressOrderRepair{}, false
+		return SyncPipelineProgressOrderRepair{}, false, nil
 	}
 	repair := SyncPipelineProgressOrderRepair{
 		Stage:   rawdb.StageSyncBodies,
@@ -2734,7 +2754,7 @@ func repairSyncBodiesProgressFromReady(db ethdb.KeyValueStore, ready rawdb.Stage
 	if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageSyncBodies, limit.Limit, limit.StageRow.BlockHash); err != nil {
 		repair.WriteError = err
 	}
-	return repair, true
+	return repair, true, nil
 }
 
 func fullSyncPipelineStagesFrom(stage rawdb.StageID) []rawdb.StageID {

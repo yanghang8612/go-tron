@@ -1,6 +1,7 @@
 package downloader
 
 import (
+	"errors"
 	"strings"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -202,17 +203,48 @@ func RestoreStagedBodies(start uint64, limit int, targetHead uint64, buffer map[
 
 // IsCorruptStagedBlockRowError distinguishes positively observed corrupt staged
 // row decode errors returned by rawdb.IterateSyncStagedBlocksFrom /
-// rawdb.ReadSyncStagedBlockMetadata from transient storage/iterator I/O errors
-// so only corrupt persisted rows are pruned while transient I/O errors preserve
-// valid staged rows.
+// rawdb.ReadSyncStagedBlockMetadata (whether direct or wrapped by a View
+// backend) from transient storage/iterator I/O errors so only corrupt persisted
+// rows are pruned while transient I/O errors preserve valid staged rows.
 func IsCorruptStagedBlockRowError(err error) bool {
-	if err == nil {
+	return isCorruptStagedBlockRowErrorDepth(err, 0)
+}
+
+func isCorruptStagedBlockRowErrorDepth(err error, depth int) bool {
+	const maxUnwrapDepth = 64
+	if err == nil || depth >= maxUnwrapDepth {
 		return false
 	}
-	msg := err.Error()
-	return strings.HasPrefix(msg, "rawdb: sync staged block key ") ||
-		strings.HasPrefix(msg, "block raw header") ||
-		strings.HasPrefix(msg, "block raw number")
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		hasNonNil := false
+		for _, sub := range errs {
+			if sub == nil {
+				continue
+			}
+			hasNonNil = true
+			if !isCorruptStagedBlockRowErrorDepth(sub, depth+1) {
+				return false
+			}
+		}
+		return hasNonNil
+	}
+	cur := err
+	for steps := 0; cur != nil && depth+steps < maxUnwrapDepth; steps++ {
+		if steps > 0 {
+			if _, isMulti := cur.(interface{ Unwrap() []error }); isMulti {
+				return isCorruptStagedBlockRowErrorDepth(cur, depth+steps)
+			}
+		}
+		msg := cur.Error()
+		if strings.HasPrefix(msg, "rawdb: sync staged block key ") ||
+			strings.HasPrefix(msg, "block raw header") ||
+			strings.HasPrefix(msg, "block raw number") {
+			return true
+		}
+		cur = errors.Unwrap(cur)
+	}
+	return false
 }
 
 // PlanStagedBodyRestoreSettlement returns the restore-settlement side effects

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/rawdb/pebbledb"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/types"
 	syncdl "github.com/tronprotocol/go-tron/net/sync/downloader"
@@ -338,33 +340,87 @@ func TestDecodedImportOwnershipDoesNotTransferRejectedBatch(t *testing.T) {
 }
 
 func TestNET25_AsyncCommitFailurePreservesUncommittedStagedBlocks(t *testing.T) {
-	for _, depth := range []int{2, 4} {
-		t.Run(fmt.Sprintf("depth-%d", depth), func(t *testing.T) {
-			t.Setenv("GTRON_ASYNC_COMMIT_DEPTH", fmt.Sprint(depth))
-			diskdb := ethrawdb.NewMemoryDatabase()
+	cases := []struct {
+		name               string
+		depth              int
+		failAtBlock        uint64
+		wantHeadAfterFail  uint64
+		expectFinishFail   bool
+		wantPreservedStart uint64
+	}{
+		{
+			// At depth=2 (unbuffered rendezvous queue, 1 in-flight), a fold error at #2
+			// surfaces during InsertBlock(#3) (PauseOnInsertFailure barrier) before sess.Finish().
+			name:               "depth-2-insert-barrier",
+			depth:              2,
+			failAtBlock:        2,
+			wantHeadAfterFail:  1,
+			expectFinishFail:   false,
+			wantPreservedStart: 2,
+		},
+		{
+			// At depth=4 with 3 blocks and fold error at the final block #3, all 3
+			// InsertBlock calls succeed and sess.Finish() surfaces wantErr (commit barrier).
+			name:               "depth-4-finish-barrier",
+			depth:              4,
+			failAtBlock:        3,
+			wantHeadAfterFail:  2,
+			expectFinishFail:   true,
+			wantPreservedStart: 3,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GTRON_ASYNC_COMMIT_DEPTH", fmt.Sprint(tc.depth))
+			dbDir := t.TempDir()
+			kv1, err := pebbledb.New(dbDir, 16, 16, "", false, pebbledb.DefaultOptions())
+			if err != nil {
+				t.Fatalf("open pebble db: %v", err)
+			}
+			diskdb := ethrawdb.NewDatabase(kv1)
 			genesis := &params.Genesis{Config: params.MainnetChainConfig, Timestamp: 0}
 			if _, _, err := core.SetupGenesisBlock(diskdb, genesis); err != nil {
+				_ = diskdb.Close()
 				t.Fatalf("setup genesis: %v", err)
 			}
 			bc, err := core.NewBlockChain(diskdb, state.NewDatabase(diskdb), params.MainnetChainConfig)
 			if err != nil {
+				_ = diskdb.Close()
 				t.Fatalf("new blockchain: %v", err)
 			}
 			bc.SetAsyncCommit(true)
 			ss := NewSyncService(bc, nil)
-			ss.mu.Lock()
-			ss.initSessionLocked(time.Now())
-			seedBufferedSyncRange(t, ss, bc.CurrentBlock().Hash(), 1, 3)
-			blk3Hash := ss.blockBuffer[3].Hash
-			ss.targetHeadNum.Store(3)
-			ss.mu.Unlock()
-			if err := rawdb.WriteStageProgressWithHash(diskdb, rawdb.StageSyncBodies, 3, blk3Hash); err != nil {
-				t.Fatalf("write StageSyncBodies: %v", err)
-			}
 
-			wantErr := errors.New("injected async commitment failure at block 2")
+			// Stage blocks 1..3 through production WriteSyncStagedBlockRawAndProgress
+			// (no manual StageSyncBodies seeding) and restore them via initSessionLocked.
+			parent := bc.CurrentBlock().Hash()
+			for n := int64(1); n <= 3; n++ {
+				blk := stubBlock(n, parent)
+				if res := rawdb.WriteSyncStagedBlockRawAndProgress(diskdb, blk, rawOf(t, blk)); res.StageError != nil {
+					_ = bc.Close()
+					_ = diskdb.Close()
+					t.Fatalf("stage block %d: %v", n, res.StageError)
+				}
+				parent = blk.Hash()
+			}
+			ss.mu.Lock()
+			if !ss.initSessionLocked(time.Now()) {
+				ss.mu.Unlock()
+				_ = bc.Close()
+				_ = diskdb.Close()
+				t.Fatal("initSessionLocked failed")
+			}
+			ss.mu.Unlock()
+
+			wantErr := fmt.Errorf("injected async commitment failure at block %d", tc.failAtBlock)
+			var sawBlock3Fold atomic.Bool
+			var pausedWhenFailHookRan atomic.Bool
 			core.SetCommitFoldHookForTest(func(number uint64) error {
-				if number == 2 {
+				if number == 3 {
+					sawBlock3Fold.Store(true)
+				}
+				if number == tc.failAtBlock {
+					pausedWhenFailHookRan.Store(ss.IsPaused())
 					return wantErr
 				}
 				return nil
@@ -375,22 +431,33 @@ func TestNET25_AsyncCommitFailurePreservesUncommittedStagedBlocks(t *testing.T) 
 			if !ss.IsPaused() {
 				t.Fatal("expected sync to pause after async commit failure")
 			}
-			if got := bc.CurrentBlock().Number(); got != 1 {
-				t.Fatalf("canonical head = %d, want 1", got)
+			if pausedWhenFailHookRan.Load() {
+				t.Fatal("sync was already paused before fail hook ran")
 			}
-			// Uncommitted blocks #2 and #3 MUST remain staged in Pebble immediately
-			// after the failed commit barrier AND after orderly ss.Stop() shutdown!
-			for _, num := range []uint64{2, 3} {
+			if tc.expectFinishFail {
+				if !sawBlock3Fold.Load() {
+					t.Fatal("depth-4 finish-barrier case did not fold block #3")
+				}
+			} else {
+				if sawBlock3Fold.Load() {
+					t.Fatal("depth-2 insert-barrier case folded block #3 despite failing at block #2")
+				}
+			}
+			if got := bc.CurrentBlock().Number(); got != tc.wantHeadAfterFail {
+				t.Fatalf("canonical head = %d, want %d", got, tc.wantHeadAfterFail)
+			}
+			// Verify pause block number proves which barrier fired.
+			for num := tc.wantPreservedStart; num <= 3; num++ {
 				if _, ok, err := rawdb.ReadSyncStagedBlock(diskdb, num); err != nil || !ok {
 					t.Fatalf("uncommitted block #%d staged ok=%v err=%v, want preserved in Pebble after async commit failure", num, ok, err)
 				}
 			}
 
-			// Exercise production shutdown path (cmd/gtron/main.go calls syncService.Stop()
-			// before closing BlockChain): Stop() MUST preserve uncommitted staged rows
-			// and consistent SyncBodies / SyncBodiesReady progress markers!
+			// Exercise production shutdown path (syncService.Stop() -> bc.Close() ->
+			// diskdb.Close()) and verify uncommitted staged rows + progress markers
+			// survive durable Pebble close & reopen!
 			ss.Stop()
-			for _, num := range []uint64{2, 3} {
+			for num := tc.wantPreservedStart; num <= 3; num++ {
 				if _, ok, err := rawdb.ReadSyncStagedBlock(diskdb, num); err != nil || !ok {
 					t.Fatalf("uncommitted block #%d wiped by ss.Stop(): ok=%v err=%v", num, ok, err)
 				}
@@ -402,13 +469,22 @@ func TestNET25_AsyncCommitFailurePreservesUncommittedStagedBlocks(t *testing.T) 
 				t.Fatalf("StageSyncBodiesReady after ss.Stop() = (%+v, ok=%v, err=%v), want 3", row, ok, err)
 			}
 
-			// Close the failed BlockChain (whose async worker latched wantErr),
-			// clear the fault, and reopen on the same DB to verify clean recovery
-			// directly from preserved staged rows without losing any uncommitted block
-			// or refetching from peers.
-			_ = bc.Close()
+			if err := bc.Close(); !errors.Is(err, wantErr) {
+				t.Fatalf("close failed blockchain err = %v, want wrapped %v", err, wantErr)
+			}
+			if err := diskdb.Close(); err != nil {
+				t.Fatalf("close pebble db: %v", err)
+			}
 			core.SetCommitFoldHookForTest(nil)
-			bc2, err := core.NewBlockChain(diskdb, state.NewDatabase(diskdb), params.MainnetChainConfig)
+
+			// Reopen the SAME on-disk Pebble directory from scratch.
+			kv2, err := pebbledb.New(dbDir, 16, 16, "", false, pebbledb.DefaultOptions())
+			if err != nil {
+				t.Fatalf("reopen pebble db: %v", err)
+			}
+			diskdb2 := ethrawdb.NewDatabase(kv2)
+			defer func() { _ = diskdb2.Close() }()
+			bc2, err := core.NewBlockChain(diskdb2, state.NewDatabase(diskdb2), params.MainnetChainConfig)
 			if err != nil {
 				t.Fatalf("reopen blockchain: %v", err)
 			}
@@ -421,7 +497,7 @@ func TestNET25_AsyncCommitFailurePreservesUncommittedStagedBlocks(t *testing.T) 
 			recovered.mu.Lock()
 			if !recovered.initSessionLocked(time.Now()) {
 				recovered.mu.Unlock()
-				t.Fatal("recovery initSessionLocked failed after preserved async-failure Stop()")
+				t.Fatal("recovery initSessionLocked failed after durable Pebble reopen")
 			}
 			restoredCount := len(recovered.blockBuffer)
 			recovered.mu.Unlock()
@@ -433,7 +509,7 @@ func TestNET25_AsyncCommitFailurePreservesUncommittedStagedBlocks(t *testing.T) 
 				t.Fatalf("recovered canonical head = %d, want 3", got)
 			}
 			for _, num := range []uint64{1, 2, 3} {
-				if _, ok, err := rawdb.ReadSyncStagedBlock(diskdb, num); err != nil || ok {
+				if _, ok, err := rawdb.ReadSyncStagedBlock(diskdb2, num); err != nil || ok {
 					t.Fatalf("block #%d staged after full recovery ok=%v err=%v, want deleted", num, ok, err)
 				}
 			}

@@ -529,6 +529,53 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 	if altPS.hasFreshAdvBlockOffer(blkHash, time.Now(), advReceiveTimeout) {
 		t.Fatal("failed hedge restored advBlockOffer after primary already completed the block")
 	}
+
+	// (iii) handleInventory failed primary send AFTER a concurrent hedge already
+	// incremented trackedInFlight.attempts > 1 must keep h.inFlightBlock active
+	// and strip only the failed primary peer from hedgedOriginPeers and triedPeers.
+	var blkHashHedge tcommon.Hash
+	binary.BigEndian.PutUint64(blkHashHedge[:8], 1)
+	blkHashHedge[31] = 0x5d
+	hedgeDuringPrimaryDrop := func(p *p2p.Peer, code byte, _ []byte) bool {
+		if p == peer && code == p2p.MsgFetchInvData {
+			h.fetchBlockMu.Lock()
+			if h.inFlightBlock != nil && h.inFlightBlock.hash == blkHashHedge {
+				h.inFlightBlock.attempts = 2
+				h.inFlightBlock.triedPeers[altPeer.ID()] = struct{}{}
+				if h.hedgedOriginPeers == nil {
+					h.hedgedOriginPeers = make(map[tcommon.Hash][]*p2p.Peer)
+				}
+				h.hedgedOriginPeers[blkHashHedge] = []*p2p.Peer{peer, altPeer}
+			}
+			h.fetchBlockMu.Unlock()
+		}
+		return false
+	}
+	testPeerTrySendHook.Store(&hedgeDuringPrimaryDrop)
+	invPayloadHedge, _ := proto.Marshal(&corepb.Inventory{
+		Type: corepb.Inventory_BLOCK,
+		Ids:  [][]byte{blkHashHedge[:]},
+	})
+	h.handleInventory(peer, ps, invPayloadHedge)
+	h.fetchBlockMu.Lock()
+	keptFB := h.inFlightBlock
+	originPeersAfter := append([]*p2p.Peer(nil), h.hedgedOriginPeers[blkHashHedge]...)
+	_, primaryStillTried := map[string]struct{}{}[""]
+	if keptFB != nil {
+		_, primaryStillTried = keptFB.triedPeers[peer.ID()]
+	}
+	h.inFlightBlock = nil
+	delete(h.hedgedOriginPeers, blkHashHedge)
+	h.fetchBlockMu.Unlock()
+	if keptFB == nil || keptFB.hash != blkHashHedge {
+		t.Fatal("failed primary handleInventory cleared h.inFlightBlock despite active concurrent hedge (attempts > 1)")
+	}
+	if primaryStillTried {
+		t.Fatal("failed primary peer remained in triedPeers after rollback")
+	}
+	if len(originPeersAfter) != 1 || originPeersAfter[0] != altPeer {
+		t.Fatalf("hedgedOriginPeers after failed primary rollback = %v, want only [altPeer]", originPeersAfter)
+	}
 	testPeerTrySendHook.Store(&dropAll)
 
 	// 2a) Default TronHandler wiring records advSpread before queueing (preventing

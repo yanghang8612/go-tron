@@ -4619,7 +4619,27 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 			if trackedInFlight != nil {
 				h.fetchBlockMu.Lock()
 				if h.inFlightBlock == trackedInFlight && !trackedInFlight.completed {
-					h.inFlightBlock = nil
+					if trackedInFlight.attempts <= 1 {
+						h.inFlightBlock = nil
+					} else {
+						delete(trackedInFlight.triedPeers, peer.ID())
+						if trackedInFlight.peer == peer {
+							trackedInFlight.peer = nil
+						}
+						if peers := h.hedgedOriginPeers[trackedInFlight.hash]; len(peers) > 0 {
+							filtered := peers[:0]
+							for _, p := range peers {
+								if p != peer {
+									filtered = append(filtered, p)
+								}
+							}
+							if len(filtered) == 0 {
+								delete(h.hedgedOriginPeers, trackedInFlight.hash)
+							} else {
+								h.hedgedOriginPeers[trackedInFlight.hash] = filtered
+							}
+						}
+					}
 				}
 				h.fetchBlockMu.Unlock()
 			}

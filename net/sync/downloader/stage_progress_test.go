@@ -1,6 +1,7 @@
 package downloader
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"reflect"
@@ -1951,6 +1952,51 @@ func TestRepairSyncPipelineProgressOrderFromDBStopsOnReadError(t *testing.T) {
 	}
 	if row, ok, err := rawdb.ReadStageProgressRow(db, rawdb.StageSyncBodiesReady); err != nil || !ok || row.BlockNum != 8 {
 		t.Fatalf("ready progress after interrupted repair = %+v ok=%v err=%v, want retained", row, ok, err)
+	}
+}
+
+type failingStagedMetaGetDB struct {
+	ethdb.KeyValueStore
+	failErr error
+}
+
+func (d *failingStagedMetaGetDB) Get(key []byte) ([]byte, error) {
+	if bytes.HasPrefix(key, []byte("sync-staged-block-v1-")) {
+		return nil, d.failErr
+	}
+	return d.KeyValueStore.Get(key)
+}
+
+func (d *failingStagedMetaGetDB) Has(key []byte) (bool, error) {
+	if bytes.HasPrefix(key, []byte("sync-staged-block-v1-")) {
+		return true, nil
+	}
+	return d.KeyValueStore.Has(key)
+}
+
+func TestRepairSyncPipelineProgressOrderFromDBInterruptsOnTransientReadyMetadataReadError(t *testing.T) {
+	base := rawdb.NewMemoryDatabase()
+	blk8Hash := tcommon.Hash{0x08}
+	if err := rawdb.WriteStageProgressWithHash(base, rawdb.StageSyncBodies, 7, tcommon.Hash{0x07}); err != nil {
+		t.Fatalf("write bodies progress: %v", err)
+	}
+	if err := rawdb.WriteStageProgressWithHash(base, rawdb.StageSyncBodiesReady, 8, blk8Hash); err != nil {
+		t.Fatalf("write ready progress: %v", err)
+	}
+	if err := rawdb.WriteStageProgressWithHash(base, rawdb.StageSyncImport, 7, tcommon.Hash{0x07}); err != nil {
+		t.Fatalf("write import progress: %v", err)
+	}
+
+	fdb := &failingStagedMetaGetDB{KeyValueStore: base, failErr: errors.New("transient staged metadata read error")}
+	got := RepairSyncPipelineProgressOrderFromDB(fdb, SyncPipelineProgressOrderOptions{})
+	if !got.Interrupted || got.ErrorStage != rawdb.StageSyncBodiesReady || got.Complete || got.Deleted != 0 {
+		t.Fatalf("repair result = %+v, want Interrupted=true ErrorStage=StageSyncBodiesReady Deleted=0", got)
+	}
+	// Downstream stage progress rows MUST be preserved when metadata read fails transiently.
+	for _, stage := range []rawdb.StageID{rawdb.StageSyncBodies, rawdb.StageSyncBodiesReady, rawdb.StageSyncImport} {
+		if _, ok, err := rawdb.ReadStageProgressRow(base, stage); err != nil || !ok {
+			t.Fatalf("stage %s was destructively deleted on transient ready metadata read error: ok=%v err=%v", stage, ok, err)
+		}
 	}
 }
 

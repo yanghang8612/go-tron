@@ -74,22 +74,23 @@ type PbftHandler struct {
 	rawDedup   map[[32]byte]time.Time
 
 	// State machine (protected by smMu):
-	preVotes        map[string][]byte            // key = no (viewN_dataType) → data hash/payload
-	pareVoteMap     map[string]struct{}          // key = smKey (viewN_dataType_srAddrHex)
-	commitVoteMap   map[string]struct{}          // key = smKey
-	agreePare       map[string]int               // key = dataKey
-	agreeCommit     map[string]int               // key = dataKey
-	dataSignCache   map[string][][]byte          // key = dataKey → collected sigs
-	slotSMKeys      map[string][]string          // key = no → smKeys recorded in pareVoteMap/commitVoteMap (O(1) cleanup)
-	slotDataKeys    map[string][]string          // key = no → dataKeys recorded in agreePare/agreeCommit/dataSignCache
-	pareMsgCache    []pbftCachedMsg              // PREPARE msgs before PREPREPARE (cap + TTL)
-	commitMsgCache  []pbftCachedMsg              // COMMIT msgs before PREPARE (cap + TTL)
-	timeOuts        map[string]time.Time         // key = no → first PREPREPARE time
-	doneMsg         map[string]struct{}          // key = no → slot has entered commit phase
-	slotGen         map[string]uint64            // key = no → monotonic active slot incarnation
-	nextSlotGen     uint64                       // monotonic counter for slotGen
-	persistingSlots map[string]uint64            // key = no → slotGen currently persisting off-lock
-	completedSlots  map[string]pbftCompletedSlot // key = no → recently committed proposal digest
+	preVotes           map[string][]byte            // key = no (viewN_dataType) → data hash/payload
+	pareVoteMap        map[string]struct{}          // key = smKey (viewN_dataType_srAddrHex)
+	commitVoteMap      map[string]struct{}          // key = smKey
+	agreePare          map[string]int               // key = dataKey
+	agreeCommit        map[string]int               // key = dataKey
+	dataSignCache      map[string][][]byte          // key = dataKey → collected sigs
+	slotSMKeys         map[string][]string          // key = no → smKeys recorded in pareVoteMap/commitVoteMap (O(1) cleanup)
+	slotDataKeys       map[string][]string          // key = no → dataKeys recorded in agreePare/agreeCommit/dataSignCache
+	pareMsgCache       []pbftCachedMsg              // PREPARE msgs before PREPREPARE (cap + TTL)
+	commitMsgCache     []pbftCachedMsg              // COMMIT msgs before PREPARE (cap + TTL)
+	timeOuts           map[string]time.Time         // key = no → first PREPREPARE time
+	doneMsg            map[string]struct{}          // key = no → slot has entered commit phase
+	slotGen            map[string]uint64            // key = no → monotonic active slot incarnation
+	nextSlotGen        uint64                       // monotonic counter for slotGen
+	persistingSlots    map[string]uint64            // key = no → slotGen currently persisting off-lock
+	persistRetryNeeded map[string]uint64            // key = no → slotGen with concurrent commit needing retry if in-flight persist is retryable
+	completedSlots     map[string]pbftCompletedSlot // key = no → recently committed proposal digest
 
 	// Optional test hooks for deterministic concurrency/fault verification.
 	testBeforePersist    func(viewN int64)
@@ -1065,6 +1066,11 @@ func (h *PbftHandler) onCommitForSlot(raw *corepb.PBFTMessage_Raw, rawBytes, sig
 			sigs = make([][]byte, len(h.dataSignCache[dk]))
 			copy(sigs, h.dataSignCache[dk])
 			shouldPersist = true
+		} else {
+			if h.persistRetryNeeded == nil {
+				h.persistRetryNeeded = make(map[string]uint64)
+			}
+			h.persistRetryNeeded[no] = curGen
 		}
 	}
 	beforePersist := h.testBeforePersist
@@ -1074,17 +1080,38 @@ func (h *PbftHandler) onCommitForSlot(raw *corepb.PBFTMessage_Raw, rawBytes, sig
 		return
 	}
 
-	if beforePersist != nil {
-		beforePersist(viewN)
-	}
+	for {
+		if beforePersist != nil {
+			beforePersist(viewN)
+		}
 
-	outcome, _ := h.writeQuorumResult(raw, rawBytes, sigs)
+		outcome, _ := h.writeQuorumResult(raw, rawBytes, sigs)
 
-	h.smMu.Lock()
-	if h.persistingSlots[no] == curGen {
-		delete(h.persistingSlots, no)
-	}
-	if h.slotGen[no] == curGen {
+		h.smMu.Lock()
+		if h.slotGen[no] != curGen {
+			if h.persistingSlots[no] == curGen {
+				delete(h.persistingSlots, no)
+			}
+			if h.persistRetryNeeded[no] == curGen {
+				delete(h.persistRetryNeeded, no)
+			}
+			h.smMu.Unlock()
+			return
+		}
+		if outcome == pbftPersistRetryable && h.persistRetryNeeded[no] == curGen && h.agreeCommit[dk] >= h.agreeNodeCount() {
+			delete(h.persistRetryNeeded, no)
+			sigs = make([][]byte, len(h.dataSignCache[dk]))
+			copy(sigs, h.dataSignCache[dk])
+			beforePersist = h.testBeforePersist
+			h.smMu.Unlock()
+			continue
+		}
+		if h.persistingSlots[no] == curGen {
+			delete(h.persistingSlots, no)
+		}
+		if h.persistRetryNeeded[no] == curGen {
+			delete(h.persistRetryNeeded, no)
+		}
 		switch outcome {
 		case pbftPersistSuccess:
 			h.markCompletedNoLock(no, raw.GetData(), time.Now())
@@ -1095,8 +1122,9 @@ func (h *PbftHandler) onCommitForSlot(raw *corepb.PBFTMessage_Raw, rawBytes, sig
 			// Retain quorum state so a subsequent commit vote or retry can
 			// persist once canonical block data or storage becomes available.
 		}
+		h.smMu.Unlock()
+		return
 	}
-	h.smMu.Unlock()
 }
 
 func (h *PbftHandler) checkPrepareMsgCacheNoLock(no string) []pbftCachedMsg {
@@ -1151,6 +1179,7 @@ func (h *PbftHandler) removeNoLock(no string) {
 	delete(h.doneMsg, no)
 	delete(h.slotGen, no)
 	delete(h.persistingSlots, no)
+	delete(h.persistRetryNeeded, no)
 
 	var hadTracked bool
 	if smKeys, ok := h.slotSMKeys[no]; ok {

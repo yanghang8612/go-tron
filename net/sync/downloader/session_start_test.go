@@ -2,6 +2,7 @@ package downloader
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -1173,4 +1174,79 @@ func (a *startupRecoveryTestApplier) SetStagedBodyRestoreTargetHead(targetHead u
 
 func (a *startupRecoveryTestApplier) PruneStaleStagedBodyTail(from uint64, lastRestoredNum uint64, lastRestoredHash tcommon.Hash, haveLastRestored bool) {
 	PruneStaleStagedBodyTail(a.db, from, lastRestoredNum, lastRestoredHash, haveLastRestored, a.head+1, a.target)
+}
+
+func TestNET21_NET24_IsCorruptStagedBlockRowErrorAndDrainRestoreFailure(t *testing.T) {
+	// R2-11: Wrapped View-backend metadata decode errors must classify identically
+	// to direct Get decode errors, while transient I/O errors and joined corrupt+I/O
+	// errors must NOT be classified as pure row corruption.
+	directDecodeErr := errors.New("block raw header: missing block_header")
+	wrappedViewDecodeErr := fmt.Errorf("rawdb: read sync staged block metadata 7: %w", directDecodeErr)
+	wrappedKeyMismatchErr := fmt.Errorf("rawdb: read sync staged block metadata 7: %w", errors.New("rawdb: sync staged block key 7 contains block 9"))
+	wrappedIOErr := fmt.Errorf("rawdb: read sync staged block metadata 7: %w", errors.New("pebble: disk I/O failure"))
+	joinedCorruptAndIO := errors.Join(directDecodeErr, errors.New("disk I/O failure"))
+
+	if !IsCorruptStagedBlockRowError(directDecodeErr) {
+		t.Fatal("direct decode error not classified as corrupt")
+	}
+	if !IsCorruptStagedBlockRowError(wrappedViewDecodeErr) {
+		t.Fatal("wrapped View-backend decode error not classified as corrupt")
+	}
+	if !IsCorruptStagedBlockRowError(wrappedKeyMismatchErr) {
+		t.Fatal("wrapped View-backend key-mismatch error not classified as corrupt")
+	}
+	if IsCorruptStagedBlockRowError(wrappedIOErr) {
+		t.Fatal("wrapped I/O error falsely classified as corrupt")
+	}
+	if IsCorruptStagedBlockRowError(joinedCorruptAndIO) {
+		t.Fatal("joined corrupt+I/O error falsely classified as pure corruption")
+	}
+
+	// R2-12: ApplyStagedBodyDrainPlan stops before PopBufferedBatch and marks
+	// StagedBodyDrainApplyResult.Failed() on unresolved restore read errors.
+	popped := false
+	ioErr := errors.New("transient iterator error")
+	plan := PlanStagedBodyDrain(1, 8, StagedBodyReadyLimit{Status: StagedBodyReadyLimitMissing})
+	applyRes := ApplyStagedBodyDrainPlan(plan, testDrainPlanApplier{
+		restore: func(from uint64, limit int, prune bool) StagedBodyRestoreResult {
+			return StagedBodyRestoreResult{ReadError: ioErr}
+		},
+		pop: func(next uint64, limit int) BufferedBatch {
+			popped = true
+			return BufferedBatch{}
+		},
+	})
+	if popped {
+		t.Fatal("ApplyStagedBodyDrainPlan fell through to PopBufferedBatch after unresolved restore failure")
+	}
+	if !applyRes.Failed() || !errors.Is(applyRes.FailureError(), ioErr) {
+		t.Fatalf("drain apply result = %+v (err=%v), want Failed() with %v", applyRes, applyRes.FailureError(), ioErr)
+	}
+}
+
+type testDrainPlanApplier struct {
+	refresh func() StagedBodyReadyProgressRefresh
+	restore func(from uint64, limit int, prune bool) StagedBodyRestoreResult
+	pop     func(next uint64, limit int) BufferedBatch
+}
+
+func (a testDrainPlanApplier) RefreshSyncBodiesReady() StagedBodyReadyProgressRefresh {
+	if a.refresh != nil {
+		return a.refresh()
+	}
+	return StagedBodyReadyProgressRefresh{}
+}
+
+func (a testDrainPlanApplier) RestoreStagedBodies(from uint64, limit int, prune bool) StagedBodyRestoreResult {
+	if a.restore != nil {
+		return a.restore(from, limit, prune)
+	}
+	return StagedBodyRestoreResult{}
+}
+
+func (a testDrainPlanApplier) PopBufferedBatch(next uint64, limit int) BufferedBatch {
+	if a.pop != nil {
+		return a.pop(next, limit)
+	}
+	return BufferedBatch{}
 }
