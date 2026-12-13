@@ -5227,10 +5227,14 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 					startCh := make(chan struct{})
 					doneCh := make(chan struct{})
 					var once sync.Once
+					var cancelled atomic.Bool
 					var resErr error
 					go func() {
 						defer close(doneCh)
 						<-startCh
+						if cancelled.Load() {
+							return
+						}
 						if err := bc.InsertBlock(b6B); err != nil {
 							resErr = err
 							return
@@ -5247,11 +5251,11 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 						}
 					}
 					cleanup = func() {
-						once.Do(func() { close(startCh) })
-						select {
-						case <-doneCh:
-						case <-time.After(3 * time.Second):
-						}
+						once.Do(func() {
+							cancelled.Store(true)
+							close(startCh)
+						})
+						<-doneCh
 					}
 					return trigger, cleanup
 				}
@@ -5487,6 +5491,16 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 						!ovHasDef6 || ovDefHash6 != hOv6A {
 						t.Fatalf("P3-R23-1(2g-6h/1b): same-pass repair replenished #6A or failed immediate #5 promotion! p=%v blk=%v repairNeed=%v repairRetries=%d next=(%d,%x) br=%d hasDef6=%v defMatch=%v",
 							pOv3, blkOv3, ovRepairNeed, ovRepairRetries, ovNextNum, ovNextHash[:4], ovNextBR, ovHasDef6, ovDefHash6 == hOv6A)
+					}
+					// P3-R24-3: Prove attempt 3's immediate same-pass overlap repair actually
+					// persisted hash-bound canonical #4 across all 4 sync stages BEFORE
+					// attempt 4 advances those rows to #5!
+					for _, st := range syncdl.SyncPipelineProgressStages() {
+						row, okSt, errSt := rawdb.ReadStageProgressRow(baseDBOv, st)
+						if errSt != nil || !okSt || !row.HasBlockHash || row.BlockNum != 4 || row.BlockHash != hOv4 {
+							t.Fatalf("P3-R23-1(2g-6h/1b): attempt 3 same-pass overlap repair did not persist #4 on %s! got (%+v, ok=%v, err=%v)",
+								st, row, okSt, errSt)
+						}
 					}
 					// Attempt 4 reconciles promoted #5 cleanly across all 4 sync stages!
 					if pOv4, blkOv4 := ssOv.reconcileHandoffForEpoch(epOv, true); pOv4 || blkOv4 {
@@ -7287,11 +7301,15 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 									defer close(raceDrainDone)
 									ssRace.drainBufferedBlocks()
 								}()
+								var parkedDefDone chan struct{}
 								defer func() {
 									relRaceImpOnce.Do(func() { close(relRaceImp) })
 									ssRace.Stop()
 									<-raceDrainDone
 									ssRace.startOpWG.Wait()
+									if parkedDefDone != nil {
+										<-parkedDefDone
+									}
 								}()
 								select {
 								case <-atRaceImp:
@@ -7317,7 +7335,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 									defer parkedDefWG.Done()
 									ssRace.StartSyncWithReason(pRaceB, "r24-p21-b")
 								}()
-								parkedDefDone := make(chan struct{})
+								parkedDefDone = make(chan struct{})
 								go func() {
 									parkedDefWG.Wait()
 									close(parkedDefDone)
@@ -7768,6 +7786,142 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 								}
 							})
 						}
+
+						// P3-R24-1: Atomic two-drain transfer into a full 16-entry D2 queue containing
+						// 2 closed peers (C15, C16) MUST reclaim closed entries BEFORE prepending
+						// earlier viable candidate A, producing the exact 16-entry live queue
+						// [A, C1..C14, B] with A's original reason preserved and B newest!
+						t.Run("2e-two-drain-full-queue-reclaims-closed", func(t *testing.T) {
+							baseDBFull := ethrawdb.NewMemoryDatabase()
+							if _, _, err := core.SetupGenesisBlock(baseDBFull, genesis); err != nil {
+								t.Fatalf("P3-R24-1: setup genesis: %v", err)
+							}
+							bcFull, err := core.NewBlockChain(baseDBFull, state.NewDatabase(baseDBFull), params.MainnetChainConfig)
+							if err != nil {
+								t.Fatalf("P3-R24-1: new blockchain: %v", err)
+							}
+							defer func() { _ = bcFull.Close() }()
+							pCur := bcFull.CurrentBlock().Hash()
+							for n := int64(1); n <= 6; n++ {
+								blk := stubBlock(n, pCur)
+								if err := bcFull.InsertBlock(blk); err != nil {
+									t.Fatalf("P3-R24-1: insert #%d: %v", n, err)
+								}
+								pCur = blk.Hash()
+							}
+							hFull := NewTronHandler(bcFull, txpool.New(), nil)
+							defer hFull.Stop()
+							ssFull := NewSyncService(bcFull, hFull)
+							hFull.SetSyncService(ssFull)
+							defer ssFull.Stop()
+
+							pFullA, closeFullA := testPeer(t, "r25-full-a:18888")
+							pFullB, closeFullB := testPeer(t, "r25-full-b:18888")
+							defer func() {
+								closeFullA()
+								closeFullB()
+							}()
+							hFull.mu.Lock()
+							hFull.peers[pFullA.ID()] = &peerState{peer: pFullA, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 120}
+							hFull.peers[pFullB.ID()] = &peerState{peer: pFullB, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 150}
+							hFull.mu.Unlock()
+
+							cPeers := make([]*p2p.Peer, maxDeferredSyncStartups)
+							cClosers := make([]func(), maxDeferredSyncStartups)
+							for i := 0; i < maxDeferredSyncStartups; i++ {
+								pC, closeC := testPeer(t, fmt.Sprintf("r25-full-c%02d:18888", i+1))
+								cPeers[i] = pC
+								cClosers[i] = closeC
+								hFull.mu.Lock()
+								hFull.peers[pC.ID()] = &peerState{peer: pC, connState: peerStateHandshaked, rl: p2p.NewRateLimiter(), headNum: 130}
+								hFull.mu.Unlock()
+							}
+							defer func() {
+								for _, cl := range cClosers {
+									cl()
+								}
+							}()
+
+							// Populate D2's queue to exact capacity (16) with C1..C16, then close
+							// C15 & C16 without removing their queue entries yet!
+							ssFull.drainMu.Lock()
+							ssFull.draining = true
+							for i, pC := range cPeers {
+								ssFull.enqueueDeferredStartupLocked(pC, fmt.Sprintf("d2-c%02d", i+1))
+							}
+							ssFull.drainMu.Unlock()
+							defer func() {
+								ssFull.drainMu.Lock()
+								ssFull.draining = false
+								if ssFull.drainCond != nil {
+									ssFull.drainCond.Broadcast()
+								}
+								ssFull.drainMu.Unlock()
+							}()
+
+							cPeers[14].Close()
+							cPeers[15].Close()
+
+							var gotOut atomic.Uint32
+							retHook := func(p *p2p.Peer, out startSyncOutcome) {
+								if p == pFullB {
+									gotOut.Store(uint32(out))
+								}
+							}
+							ssFull.testAfterDeferredStartupReturn.Store(&retHook)
+							defer ssFull.testAfterDeferredStartupReturn.Store(nil)
+
+							ssFull.runDeferredStartups([]deferredSyncStartup{
+								{peer: pFullA, reason: "r25-defer-a"},
+								{peer: pFullB, reason: "peer-hello"},
+							})
+							if startSyncOutcome(gotOut.Load()) != startSyncDeferred {
+								t.Fatalf("P3-R24-1: expected startSyncDeferred, got %d", gotOut.Load())
+							}
+							ssFull.drainMu.Lock()
+							gotQ := append([]deferredSyncStartup(nil), ssFull.deferredStartups...)
+							ssFull.draining = false
+							ssFull.deferredStartups = nil
+							ssFull.deferredStartupFallbackNeeded = false
+							if ssFull.drainCond != nil {
+								ssFull.drainCond.Broadcast()
+							}
+							ssFull.drainMu.Unlock()
+
+							if len(gotQ) != maxDeferredSyncStartups {
+								t.Fatalf("P3-R24-1: expected exact %d-entry live queue, got %d: %+v", maxDeferredSyncStartups, len(gotQ), gotQ)
+							}
+							if gotQ[0].peer != pFullA || gotQ[0].reason != "r25-defer-a" {
+								t.Fatalf("P3-R24-1: earlier viable candidate A lost or reason corrupted! got[0]=(%v, %q)", gotQ[0].peer, gotQ[0].reason)
+							}
+							for i := 0; i < 14; i++ {
+								wantReason := fmt.Sprintf("d2-c%02d", i+1)
+								if gotQ[i+1].peer != cPeers[i] || gotQ[i+1].reason != wantReason {
+									t.Fatalf("P3-R24-1: live entry %d mismatch: got (%v, %q), want (%v, %q)",
+										i+1, gotQ[i+1].peer, gotQ[i+1].reason, cPeers[i], wantReason)
+								}
+							}
+							if gotQ[15].peer != pFullB || gotQ[15].reason != "peer-hello" {
+								t.Fatalf("P3-R24-1: newest candidate B misplaced! got[15]=(%v, %q)", gotQ[15].peer, gotQ[15].reason)
+							}
+
+							// Close B and C1..C14 and replay gotQ -> A MUST activate with its
+							// preserved original reason "r25-defer-a"!
+							pFullB.Close()
+							for i := 0; i < 14; i++ {
+								cPeers[i].Close()
+							}
+							ssFull.runDeferredStartups(gotQ)
+							ssFull.mu.Lock()
+							fullSyncing := ssFull.syncing.Load()
+							fullPeer := ssFull.syncPeer
+							fullReason := ssFull.sessionReason
+							ssFull.mu.Unlock()
+							if !fullSyncing || fullPeer != pFullA || fullReason != "r25-defer-a" {
+								t.Fatalf("P3-R24-1: replayed fallback did not activate preserved A with original reason! syncing=%v peerMatch=%v reason=%q",
+									fullSyncing, fullPeer == pFullA, fullReason)
+							}
+						})
 					}
 
 					// (2f) P3-3a.2 R21: Failed startup head-completion batch MUST report

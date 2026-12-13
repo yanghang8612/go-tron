@@ -1208,15 +1208,16 @@ func (ss *SyncService) startSyncWithReason(peer *p2p.Peer, reason string, remain
 			}
 			ss.drainMu.Lock()
 			if ss.draining {
-				// A superseded drain is still settling: atomically transfer any
-				// earlier untried replay candidates BEFORE enqueueing (peer, reason)
-				// as newest inside this SAME drainMu critical section so a
-				// concurrent drain exit can never detach the queue in between and
-				// cause the original replay worker to misclassify deferral.
+				// A superseded drain is still settling: first enqueue (peer, reason)
+				// as newest (compacting any closed entries in the queue to reclaim
+				// capacity), then prepend earlier untried replay candidates in
+				// reverse order inside this SAME drainMu critical section so closed
+				// entries never discard an eligible earlier candidate and a
+				// concurrent drain exit can never detach the queue in between.
+				ss.enqueueDeferredStartupLocked(peer, reason)
 				for j := len(remainingEarlier) - 1; j >= 0; j-- {
 					ss.enqueueDeferredStartupFrontLocked(remainingEarlier[j].peer, remainingEarlier[j].reason)
 				}
-				ss.enqueueDeferredStartupLocked(peer, reason)
 				ss.drainMu.Unlock()
 				ss.mu.Unlock()
 				return startSyncDeferred
@@ -5052,6 +5053,7 @@ func (ss *SyncService) enqueueDeferredStartupLocked(peer *p2p.Peer, reason strin
 		return
 	}
 	peerID := peer.ID()
+	oldLen := len(ss.deferredStartups)
 	kept := ss.deferredStartups[:0]
 	for _, cand := range ss.deferredStartups {
 		if cand.peer == nil || cand.peer.IsClosed() || cand.peer == peer || cand.peer.ID() == peerID {
@@ -5065,6 +5067,8 @@ func (ss *SyncService) enqueueDeferredStartupLocked(peer *p2p.Peer, reason strin
 		copy(kept, kept[drop:])
 		clear(kept[len(kept)-drop:])
 		kept = kept[:maxDeferredSyncStartups]
+	} else if len(kept) < oldLen {
+		clear(ss.deferredStartups[len(kept):oldLen])
 	}
 	ss.deferredStartups = kept
 }
@@ -5074,8 +5078,17 @@ func (ss *SyncService) enqueueDeferredStartupFrontLocked(peer *p2p.Peer, reason 
 		return
 	}
 	peerID := peer.ID()
+	kept := ss.deferredStartups[:0]
 	for _, cand := range ss.deferredStartups {
-		if cand.peer == peer || (cand.peer != nil && cand.peer.ID() == peerID) {
+		if cand.peer == nil || cand.peer.IsClosed() {
+			continue
+		}
+		kept = append(kept, cand)
+	}
+	clear(ss.deferredStartups[len(kept):])
+	ss.deferredStartups = kept
+	for _, cand := range ss.deferredStartups {
+		if cand.peer == peer || cand.peer.ID() == peerID {
 			return
 		}
 	}
