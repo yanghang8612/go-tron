@@ -642,6 +642,140 @@ func TestConformance_DiffCCatchesUnapprovedDPStrings(t *testing.T) {
 		if len(rep.FirstFailure.FieldDiffs) != 1 || rep.FirstFailure.FieldDiffs[0].Field != "dpStrings:raw_bitmap" {
 			t.Fatalf("expected sole unhandled dpStrings:raw_bitmap diff, got %+v", rep.FirstFailure.FieldDiffs)
 		}
+
+		// Cross-version fail-closed comparison (CHAIN-17 P2-1):
+		// An unversioned legacy oracle storing literal ASCII "hex:ff" (6865783a6666)
+		// serializes identically to reversible-hex-v1 encoding of raw byte 0xff
+		// ("hex:ff"). With dp:energy_fee allowlisted, diffC MUST detect the encoding
+		// version mismatch and fail closed on dpStrings:raw_bitmap (and likewise for
+		// cross-version U+FFFD or unknown encoding versions), while plain ASCII stays equal.
+		makeVersionedDiag := func(enc string, dpStrings map[string]string) json.RawMessage {
+			m := map[string]any{
+				"accounts":  map[string]any{},
+				"dp":        map[string]int64{"energy_fee": 100},
+				"dpStrings": dpStrings,
+			}
+			if enc != "" {
+				m["dpStringsEncoding"] = enc
+			}
+			raw, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return raw
+		}
+		if diffs := diffC(
+			makeVersionedDiag(dpStringsEncodingVersion, map[string]string{"raw_bitmap": "hex:ff", "plain": "ok"}),
+			makeVersionedDiag("", map[string]string{"raw_bitmap": "hex:ff", "plain": "ok"}),
+		); len(diffs) != 1 || diffs[0].Field != "dpStrings:raw_bitmap" {
+			t.Fatalf("cross-version hex:ff vs legacy literal hex:ff = %+v, want sole dpStrings:raw_bitmap diff", diffs)
+		}
+		if diffs := diffC(
+			makeVersionedDiag("", map[string]string{"raw_bitmap": "hex:ff", "plain": "ok"}),
+			makeVersionedDiag(dpStringsEncodingVersion, map[string]string{"raw_bitmap": "hex:ff", "plain": "ok"}),
+		); len(diffs) != 1 || diffs[0].Field != "dpStrings:raw_bitmap" {
+			t.Fatalf("cross-version legacy literal hex:ff vs hex:ff = %+v, want sole dpStrings:raw_bitmap diff", diffs)
+		}
+		if diffs := diffC(
+			makeVersionedDiag(dpStringsEncodingVersion, map[string]string{"raw_bitmap": "\ufffd", "plain": "ok"}),
+			makeVersionedDiag("", map[string]string{"raw_bitmap": "\ufffd", "plain": "ok"}),
+		); len(diffs) != 1 || diffs[0].Field != "dpStrings:raw_bitmap" {
+			t.Fatalf("cross-version valid U+FFFD vs legacy lossy U+FFFD = %+v, want sole dpStrings:raw_bitmap diff", diffs)
+		}
+		if diffs := diffC(
+			makeVersionedDiag(dpStringsEncodingVersion, map[string]string{"plain": "ok"}),
+			makeVersionedDiag("future-v2", map[string]string{"plain": "ok"}),
+		); len(diffs) != 1 || diffs[0].Field != "dpStrings:plain" {
+			t.Fatalf("unknown encoding version must fail closed on all keys, got %+v", diffs)
+		}
+
+		// End-to-end ReplayRange regression: unversioned legacy oracle storing
+		// literal ASCII "hex:ff" (bytes 6865783a6666) + energy_fee=100 replayed
+		// with raw byte 0xff + allowlisted energy_fee=420 MUST fail closed.
+		litDir := t.TempDir()
+		litSeed := Seed{
+			Schema:       SchemaVersion,
+			StartHeight:  100,
+			DynamicProps: map[string]int64{"witness_pay_per_block": 32_000_000, "energy_fee": 100},
+			DynamicPropsHex: map[string]string{
+				"active_default_operations": hex.EncodeToString([]byte("ops")),
+				"available_contract_type":   hex.EncodeToString([]byte("types")),
+				"raw_bitmap":                hex.EncodeToString([]byte("hex:ff")),
+			},
+			Accounts:         []SeedAccount{{Address: mixWitnessHex, Balance: 1000, AccountType: 0}},
+			ClosureAddresses: []string{mixWitnessHex},
+		}
+		litSeedPath := filepath.Join(litDir, "seed.json")
+		writeJSON(t, litSeedPath, litSeed)
+		litLoaded, err := LoadSeed(litSeedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := core.ProcessBlock(litLoaded.StateDB, litLoaded.DynProps, mixBlk, litLoaded.DiskDB,
+			[]tcommon.Address{mixWitness}, 0, false); err != nil {
+			t.Fatal(err)
+		}
+		litDigestB := DigestB(litLoaded.StateDB, litLoaded.DiskDB, litLoaded.Closure, litLoaded.DynProps)
+		litDiagC := DigestC(litLoaded.StateDB, litLoaded.DiskDB, litLoaded.Closure, litLoaded.DynProps)
+		var legacyLitObj map[string]json.RawMessage
+		if err := json.Unmarshal(litDiagC, &legacyLitObj); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate unversioned legacy oracle: omit dpStringsEncoding and store literal "hex:ff".
+		delete(legacyLitObj, "dpStringsEncoding")
+		var litDPStrs map[string]string
+		if err := json.Unmarshal(legacyLitObj["dpStrings"], &litDPStrs); err != nil {
+			t.Fatal(err)
+		}
+		litDPStrs["raw_bitmap"] = "hex:ff"
+		litDPStrsRaw, err := json.Marshal(litDPStrs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyLitObj["dpStrings"] = litDPStrsRaw
+		legacyLitDiag, err := json.Marshal(legacyLitObj)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Replay seed mutates energy_fee=420 (allowlisted) AND raw_bitmap=0xff
+		// (which reversible-hex-v1 serializes as "hex:ff").
+		litSeed.DynamicProps["energy_fee"] = 420
+		litSeed.DynamicPropsHex["raw_bitmap"] = "ff"
+		writeJSON(t, litSeedPath, litSeed)
+
+		litBlocksPath := filepath.Join(litDir, "blocks.bin")
+		if err := WriteBlocks(litBlocksPath, []*types.Block{mixBlk}); err != nil {
+			t.Fatal(err)
+		}
+		litOraclePath := filepath.Join(litDir, "oracle.ndjson")
+		if err := WriteOracle(litOraclePath, []OracleEntry{{
+			BlockNum: 100,
+			DigestB:  hex.EncodeToString(litDigestB[:]),
+			DiagC:    legacyLitDiag,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		litAllowPath := filepath.Join(litDir, "allowlist.json")
+		writeJSON(t, litAllowPath, []AllowlistEntry{{BlockNum: 100, Field: "dp:energy_fee", Reason: "allow int dp only"}})
+
+		litRep, err := ReplayRange(context.Background(), ReplayConfig{
+			RangeName:       "test-fail-closed-legacy-literal-hex-prefix",
+			SeedPath:        litSeedPath,
+			BlocksPath:      litBlocksPath,
+			OraclePath:      litOraclePath,
+			AllowlistPath:   litAllowPath,
+			ActiveWitnesses: []tcommon.Address{mixWitness},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if litRep.Passed {
+			t.Fatal("ReplayRange silently passed mixed allowlisted dp:energy_fee + legacy literal \"hex:ff\" vs raw 0xff")
+		}
+		if len(litRep.FirstFailure.FieldDiffs) != 1 || litRep.FirstFailure.FieldDiffs[0].Field != "dpStrings:raw_bitmap" {
+			t.Fatalf("expected sole unhandled dpStrings:raw_bitmap diff, got %+v", litRep.FirstFailure.FieldDiffs)
+		}
 	})
 }
 

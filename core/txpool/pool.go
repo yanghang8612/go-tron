@@ -196,7 +196,8 @@ func (pool *TxPool) Add(tx *types.Transaction) error {
 	}
 	evicted := 0
 	if pool.isFullForLocked(int64(txSize)) && (pool.lastSweepAt.IsZero() || now.Sub(pool.lastSweepAt) >= poolFullOnDemandSweepInterval) {
-		evicted = pool.evictExpiredLocked(pool.effectiveHeadTimeLocked(0), now)
+		cutoff, liveBounded := pool.effectiveHeadTimeLocked(0)
+		evicted = pool.evictExpiredLocked(cutoff, liveBounded, now)
 	}
 	if pool.isFullForLocked(int64(txSize)) {
 		pendingCount := len(pool.pending)
@@ -383,7 +384,7 @@ func (pool *TxPool) OnBlock(block *types.Block) {
 			pool.recordRecentMinedLocked(h)
 		}
 	}
-	pool.evictExpiredLocked(pool.lastHeadTimeMs, now)
+	pool.evictExpiredLocked(pool.lastHeadTimeMs, false, now)
 	pendingCount := len(pool.pending)
 	capacity := pool.maxSize
 	var dec gtronlog.DegradationDecision
@@ -414,14 +415,31 @@ func (pool *TxPool) ReorgRePush(dropped, applied []*types.Block, validateFn func
 	}
 	if newTip != nil {
 		pool.mu.Lock()
-		// Guard against a delayed async ReorgRePush goroutine regressing the
-		// clock after OnBlock has already advanced past newTip on the new branch.
-		shouldReset := pool.lastHeadNum == 0 || newTip.Number() >= pool.lastHeadNum
-		if !shouldReset && pool.lastHeadHash != (tcommon.Hash{}) {
-			for _, b := range dropped {
-				if b != nil && b.Hash() == pool.lastHeadHash {
-					shouldReset = true
-					break
+		// Make head updates idempotent when the pool already reflects newTip, and
+		// guard against a delayed async ReorgRePush goroutine clobbering an
+		// unrelated canonical branch or bumping headGen spuriously.
+		alreadyAtNewTip := newTip.Number() > 0 &&
+			pool.lastHeadNum == newTip.Number() &&
+			pool.lastHeadHash == newTip.Hash() &&
+			pool.lastHeadTimeMs == newTip.Timestamp()
+		shouldReset := false
+		if !alreadyAtNewTip {
+			if pool.lastHeadNum == 0 {
+				shouldReset = true
+			} else if pool.lastHeadHash != (tcommon.Hash{}) {
+				for _, b := range dropped {
+					if b != nil && b.Hash() == pool.lastHeadHash {
+						shouldReset = true
+						break
+					}
+				}
+				if !shouldReset {
+					for _, b := range applied {
+						if b != nil && b.ParentHash() == pool.lastHeadHash {
+							shouldReset = true
+							break
+						}
+					}
 				}
 			}
 		}
@@ -515,17 +533,20 @@ func (pool *TxPool) recordCanonicalHeadLocked(blockNum uint64, blockHash, parent
 	pool.headGen++
 }
 
-func (pool *TxPool) effectiveHeadTimeLocked(hintHeadTimeMs int64) int64 {
-	effective := pool.lastHeadTimeMs
+func (pool *TxPool) effectiveHeadTimeLocked(hintHeadTimeMs int64) (effective int64, liveBounded bool) {
+	effective = pool.lastHeadTimeMs
 	if hintHeadTimeMs > 0 && (effective == 0 || hintHeadTimeMs < effective) {
 		effective = hintHeadTimeMs
 	}
 	if pool.canonicalHeadTimeFn != nil {
-		if live := pool.canonicalHeadTimeFn(); live > 0 && (effective == 0 || live < effective) {
-			effective = live
+		if live := pool.canonicalHeadTimeFn(); live > 0 {
+			liveBounded = true
+			if effective == 0 || live < effective {
+				effective = live
+			}
 		}
 	}
-	return effective
+	return effective, liveBounded
 }
 
 // PruneExpired evicts pending transactions whose on-chain expiration has passed
@@ -545,7 +566,8 @@ func (pool *TxPool) PruneExpired(headBlockTimeMs int64) int {
 	if pool.lastHeadNum == 0 && headBlockTimeMs > pool.lastHeadTimeMs {
 		pool.lastHeadTimeMs = headBlockTimeMs
 	}
-	evicted := pool.evictExpiredLocked(pool.effectiveHeadTimeLocked(headBlockTimeMs), now)
+	cutoff, liveBounded := pool.effectiveHeadTimeLocked(headBlockTimeMs)
+	evicted := pool.evictExpiredLocked(cutoff, liveBounded, now)
 	pendingCount := len(pool.pending)
 	capacity := pool.maxSize
 	var dec gtronlog.DegradationDecision
@@ -557,7 +579,7 @@ func (pool *TxPool) PruneExpired(headBlockTimeMs int64) int {
 	return evicted
 }
 
-func (pool *TxPool) evictExpiredLocked(headBlockTimeMs int64, now time.Time) int {
+func (pool *TxPool) evictExpiredLocked(headBlockTimeMs int64, liveBounded bool, now time.Time) int {
 	pool.lastSweepAt = now
 	if len(pool.pending) == 0 {
 		return 0
@@ -565,13 +587,13 @@ func (pool *TxPool) evictExpiredLocked(headBlockTimeMs int64, now time.Time) int
 	evicted := 0
 	timeout := pool.pendingTimeout
 	for h, entry := range pool.pending {
-		// Without a live canonical-head reader, an entry admitted since the last
-		// authoritative head hook may have been validated against a newly
+		// Without a positive live canonical-head reading, an entry admitted since
+		// the last authoritative head hook may have been validated against a newly
 		// published replacement fork tip whose timestamp is earlier than the
 		// pool's stale lastHeadTimeMs (or a delayed PruneExpired hint). Defer
 		// on-chain expiration until the next authoritative head update advances
 		// headGen, while still enforcing wall-clock pendingTimeout unconditionally.
-		skipOnChainExp := pool.canonicalHeadTimeFn == nil &&
+		skipOnChainExp := !liveBounded &&
 			entry.admittedHeadGen == pool.headGen &&
 			(pool.lastHeadNum > 0 || headBlockTimeMs <= entry.admittedHeadTime)
 		if !skipOnChainExp && headBlockTimeMs > 0 {

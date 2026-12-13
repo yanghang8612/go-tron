@@ -163,15 +163,18 @@ func DigestC(sdb *state.StateDB, _ ethdb.KeyValueStore, addrs []tcommon.Address,
 	}
 
 	out, err := json.Marshal(map[string]any{
-		"accounts":  accounts,
-		"dp":        dpMap,
-		"dpStrings": dpStrings,
+		"accounts":          accounts,
+		"dp":                dpMap,
+		"dpStrings":         dpStrings,
+		"dpStringsEncoding": dpStringsEncodingVersion,
 	})
 	if err != nil {
 		return json.RawMessage(fmt.Sprintf(`{"error":%q}`, err.Error()))
 	}
 	return out
 }
+
+const dpStringsEncodingVersion = "reversible-hex-v1"
 
 func encodeDiagnosticDPString(k, v string) string {
 	// block_filled_slots is 128 raw bytes; keep unprefixed hex encoding for

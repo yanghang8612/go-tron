@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strings"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core"
@@ -320,9 +321,69 @@ func diffC(got, want json.RawMessage) []FieldDiff {
 	var out []FieldDiff
 	out = append(out, diffSubtree("account", gotM["accounts"], wantM["accounts"])...)
 	out = append(out, diffMap("dp", gotM["dp"], wantM["dp"])...)
-	out = append(out, diffMap("dpStrings", gotM["dpStrings"], wantM["dpStrings"])...)
+	out = append(out, diffDPStrings(gotM["dpStrings"], wantM["dpStrings"],
+		gotM["dpStringsEncoding"], wantM["dpStringsEncoding"])...)
 	sort.Slice(out, func(i, j int) bool { return out[i].Field < out[j].Field })
 	return out
+}
+
+// diffDPStrings compares dpStrings maps fail-closed across encoding versions.
+// When both payloads declare the same valid encoding version (including two
+// reversible-hex-v1 payloads or two unversioned legacy payloads), strict
+// equality applies. When encoding versions differ (for example comparing a
+// reversible-hex-v1 DigestC against an unversioned legacy oracle whose literal
+// "hex:ff" collides with reversible-hex-v1 raw 0xff, or whose lossy U+FFFD
+// collides with valid UTF-8 U+FFFD), any ambiguous entry fails closed.
+func diffDPStrings(got, want, gotEncRaw, wantEncRaw json.RawMessage) []FieldDiff {
+	gotVer, gotOK := decodeDPStringEncoding(gotEncRaw)
+	wantVer, wantOK := decodeDPStringEncoding(wantEncRaw)
+	if gotOK && wantOK && gotVer == wantVer {
+		return diffMap("dpStrings", got, want)
+	}
+	var gotM, wantM map[string]json.RawMessage
+	_ = json.Unmarshal(got, &gotM)
+	_ = json.Unmarshal(want, &wantM)
+	if gotM == nil {
+		gotM = map[string]json.RawMessage{}
+	}
+	if wantM == nil {
+		wantM = map[string]json.RawMessage{}
+	}
+	knownPair := gotOK && wantOK &&
+		(gotVer == "" || gotVer == dpStringsEncodingVersion) &&
+		(wantVer == "" || wantVer == dpStringsEncodingVersion)
+	keys := unionKeys(gotM, wantM)
+	var out []FieldDiff
+	for _, k := range keys {
+		g := string(gotM[k])
+		w := string(wantM[k])
+		if g != w || !knownPair || isCrossVersionAmbiguousDPString(gotM[k]) || isCrossVersionAmbiguousDPString(wantM[k]) {
+			out = append(out, FieldDiff{Field: "dpStrings:" + k, Got: g, Want: w})
+		}
+	}
+	return out
+}
+
+func decodeDPStringEncoding(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 {
+		return "", true
+	}
+	var ver string
+	if err := json.Unmarshal(raw, &ver); err != nil {
+		return "", false
+	}
+	return ver, true
+}
+
+func isCrossVersionAmbiguousDPString(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return true
+	}
+	return strings.HasPrefix(s, "hex:") || strings.ContainsRune(s, '\ufffd')
 }
 
 // diffSubtree compares a "accounts" subtree: { <hex>: { <field>: v } }.

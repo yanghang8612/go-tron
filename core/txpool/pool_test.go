@@ -978,6 +978,161 @@ func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
 			t.Fatal("delayed ReorgRePush regressed lastHeadTimeMs below b102 (T+9s): txExp8 survived b103")
 		}
 	})
+
+	// Two-switch delayed ReorgRePush (CHAIN-09 P1-1):
+	// 1. Switch A1 -> B1/B2 (T+18s); OnBlock records B2 at headGen=g; ReorgRePush([A1],[B1,B2]) is delayed.
+	// 2. Switch B -> C1/C2/C3 (T+9s) publishes C3 before deferred OnBlock; txValid (exp=T+15s) is admitted at gen g.
+	// 3. Delayed ReorgRePush([A1],[B1,B2]) resumes: MUST be idempotent on head/headGen (not bump headGen to g+1)
+	//    so stale PruneExpired(T+18s), full-pool maxSize Add, and full-pool maxBytes Add all retain txValid.
+	// 4. Stale equal-height ReorgRePush([A1],[B1,B2,B3 (T+18s)]) after OnBlock(C3 (T+9s)) must NOT clobber C3,
+	//    while still un-blacklisting and re-admitting dropped-only candidates independently.
+	t.Run("two_switch_delayed_reorg_repush_and_equal_height_stale_repush", func(t *testing.T) {
+		droppedTx := makeTxWithExpiration(21, 100, baseMs+30_000)
+		a1 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 1, Timestamp: baseMs + 15_000}},
+			Transactions: []*corepb.Transaction{droppedTx.Proto()},
+		})
+		b1 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 1, Timestamp: baseMs + 12_000}},
+		})
+		b2 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 2, Timestamp: baseMs + 18_000, ParentHash: b1.Hash().Bytes()}},
+		})
+		b3 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 3, Timestamp: baseMs + 18_000, ParentHash: b2.Hash().Bytes()}},
+		})
+
+		c1 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 1, Timestamp: baseMs + 3_000}},
+		})
+		c2 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 2, Timestamp: baseMs + 6_000, ParentHash: c1.Hash().Bytes()}},
+		})
+		c3 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 3, Timestamp: baseMs + 9_000, ParentHash: c2.Hash().Bytes()}},
+		})
+
+		txValid := makeTxWithExpiration(22, 200, baseMs+15_000)
+		txExtra := makeTxWithExpiration(23, 300, baseMs+30_000)
+		txValidSize := int64(proto.Size(txValid.Proto()))
+
+		for _, tc := range []struct {
+			name string
+			opt  Option
+		}{
+			{"default_stale_prune", nil},
+			{"maxSize", WithMaxSize(1)},
+			{"maxBytes", WithMaxBytes(txValidSize)},
+		} {
+			curNow := now
+			var opts []Option
+			if tc.opt != nil {
+				opts = append(opts, tc.opt)
+			}
+			opts = append(opts, WithNowFunc(func() time.Time { return curNow }))
+			pool := New(opts...)
+
+			// Switch 1 completed OnBlock hooks: pool is now at B2 (T+18s).
+			pool.OnBlock(a1)
+			pool.OnBlock(b1)
+			pool.OnBlock(b2)
+			genAtB2 := pool.headGen
+
+			// Switch 2 published C3 (T+9s), deferred hooks not run yet; admit txValid (exp=T+15s).
+			if err := pool.Add(txValid); err != nil {
+				t.Fatalf("%s: Add txValid: %v", tc.name, err)
+			}
+
+			// Delayed Switch 1 ReorgRePush([A1], [B1, B2]) with zero candidates resumes.
+			a1Empty := types.NewBlockFromPB(&corepb.Block{
+				BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 1, Timestamp: baseMs + 15_000}},
+			})
+			_ = pool.ReorgRePush([]*types.Block{a1Empty}, []*types.Block{b1, b2}, nil)
+			if pool.headGen != genAtB2 {
+				t.Fatalf("%s: idempotent delayed ReorgRePush bumped headGen from %d to %d", tc.name, genAtB2, pool.headGen)
+			}
+
+			// Stale PruneExpired(T+18s) must NOT evict txValid.
+			if evicted := pool.PruneExpired(baseMs + 18_000); evicted != 0 {
+				t.Fatalf("%s: stale PruneExpired(T+18s) after delayed ReorgRePush evicted %d, want 0", tc.name, evicted)
+			}
+			if pool.Get(txValid.Hash()) == nil {
+				t.Fatalf("%s: txValid evicted by stale PruneExpired(T+18s) after delayed ReorgRePush", tc.name)
+			}
+
+			// Full-pool on-demand sweep (for capped pools) must also NOT evict txValid.
+			if tc.opt != nil {
+				curNow = curNow.Add(poolFullOnDemandSweepInterval + time.Second)
+				if err := pool.Add(txExtra); err != ErrPoolFull {
+					t.Fatalf("%s: full-pool Add after delayed ReorgRePush = %v, want ErrPoolFull", tc.name, err)
+				}
+				if pool.Get(txValid.Hash()) == nil {
+					t.Fatalf("%s: full-pool Add falsely evicted txValid after delayed ReorgRePush", tc.name)
+				}
+			}
+
+			// Release Switch 2 deferred OnBlock(C1, C2, C3): txValid survives at T+9s.
+			pool.OnBlock(c1)
+			pool.OnBlock(c2)
+			pool.OnBlock(c3)
+			if pool.Get(txValid.Hash()) == nil {
+				t.Fatalf("%s: txValid missing after Switch 2 OnBlock(C1..C3)", tc.name)
+			}
+		}
+
+		// Equal-height stale ReorgRePush([A1], [B1, B2, B3 (T+18s)]) arriving after
+		// OnBlock(C3 (T+9s)) must NOT overwrite C3's head/clock/headGen, while still
+		// re-admitting dropped-only candidate droppedTx independently.
+		pool := New()
+		pool.nowFunc = func() time.Time { return now }
+		pool.OnBlock(a1)
+		pool.OnBlock(c1)
+		pool.OnBlock(c2)
+		pool.OnBlock(c3)
+		genAtC3 := pool.headGen
+
+		reAdded := pool.ReorgRePush([]*types.Block{a1}, []*types.Block{b1, b2, b3}, nil)
+		if reAdded != 1 {
+			t.Fatalf("stale equal-height ReorgRePush reAdded = %d, want 1", reAdded)
+		}
+		if pool.Get(droppedTx.Hash()) == nil {
+			t.Fatal("stale equal-height ReorgRePush did not re-admit dropped-only candidate")
+		}
+		if pool.lastHeadNum != 3 || pool.lastHeadHash != c3.Hash() || pool.lastHeadTimeMs != baseMs+9_000 || pool.headGen != genAtC3 {
+			t.Fatalf("stale equal-height ReorgRePush clobbered C3 head: got (num=%d hash=%x ts=%d gen=%d), want (3 %x %d %d)",
+				pool.lastHeadNum, pool.lastHeadHash, pool.lastHeadTimeMs, pool.headGen, c3.Hash(), baseMs+9_000, genAtC3)
+		}
+	})
+
+	// Unavailable live-head reader returning 0 must retain conservative
+	// same-generation protection (CHAIN-09 P3).
+	t.Run("unavailable_live_head_reader_preserves_protection", func(t *testing.T) {
+		curNow := now
+		pool := New(
+			WithCanonicalHeadTimeFunc(func() int64 { return 0 }),
+			WithMaxSize(1),
+			WithNowFunc(func() time.Time { return curNow }),
+		)
+		dropped := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 100, Timestamp: baseMs + 18_000}},
+		})
+		pool.OnBlock(dropped)
+		txValid := makeTxWithExpiration(24, 400, baseMs+15_000)
+		txExtra := makeTxWithExpiration(25, 500, baseMs+30_000)
+		if err := pool.Add(txValid); err != nil {
+			t.Fatal(err)
+		}
+		if evicted := pool.PruneExpired(baseMs + 18_000); evicted != 0 {
+			t.Fatalf("PruneExpired with unavailable reader (0) evicted %d, want 0", evicted)
+		}
+		curNow = curNow.Add(poolFullOnDemandSweepInterval + time.Second)
+		if err := pool.Add(txExtra); err != ErrPoolFull {
+			t.Fatalf("full-pool Add with unavailable reader (0) = %v, want ErrPoolFull", err)
+		}
+		if pool.Get(txValid.Hash()) == nil {
+			t.Fatal("unavailable reader (0) disabled same-generation protection and evicted txValid")
+		}
+	})
 }
 
 // TestTxPool_MaxBytesEnforcementAndAccounting verifies CHAIN-19:
