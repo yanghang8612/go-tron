@@ -2326,19 +2326,18 @@ func (s *StateDB) readDurableStateKVGeneration(owner tcommon.Address) (uint64, b
 	return s.accountKVPhysicalLatestStore().ReadKVGeneration(owner)
 }
 
-func (s *StateDB) nextAccountKVGeneration(owner tcommon.Address, prev *stateObject) uint64 {
+func (s *StateDB) nextAccountKVGeneration(owner tcommon.Address, prev *stateObject) (uint64, error) {
 	if prev != nil {
-		return prev.accountKVGeneration + 1
+		return prev.accountKVGeneration + 1, nil
 	}
 	gen, ok, err := s.readStateKVGeneration(owner)
 	if err != nil {
-		s.recordStateError(fmt.Sprintf("read account kv generation %s", owner.Hex()), err)
-		return 0
+		return 0, s.recordStateError(fmt.Sprintf("read account kv generation %s", owner.Hex()), err)
 	}
 	if ok {
-		return gen + 1
+		return gen + 1, nil
 	}
-	return 0
+	return 0, nil
 }
 
 // hasFreshAccountKVGeneration reports that the current physical KV namespace
@@ -2673,6 +2672,12 @@ func (s *StateDB) setAccountKVPrepared(owner tcommon.Address, domain kvdomains.K
 		return fmt.Errorf("account kv: unregistered domain %#04x", uint16(domain))
 	}
 	obj := s.getOrCreateAccountForField(owner, TransactionAccountFieldExistence)
+	if obj == nil {
+		if err := s.Error(); err != nil {
+			return err
+		}
+		return fmt.Errorf("account kv: create account %s failed", owner.Hex())
+	}
 	var (
 		prevValue  []byte
 		prevExists bool
@@ -2717,11 +2722,23 @@ func (s *StateDB) setAccountKVWithPrev(owner tcommon.Address, domain kvdomains.K
 		return fmt.Errorf("account kv: unregistered domain %#04x", uint16(domain))
 	}
 	obj := s.getOrCreateAccount(owner)
+	if obj == nil {
+		if err := s.Error(); err != nil {
+			return err
+		}
+		return fmt.Errorf("account kv: create account %s failed", owner.Hex())
+	}
 	prevDirty, dirty := lookupKVEntry(obj.kvDirty, domain, key)
 	return s.setAccountKVResolved(obj, domain, key, value, nil, journal, prevValue, prevExists, prevLoaded, prevDirty, dirty)
 }
 
 func (s *StateDB) setAccountKVForObjectWithPrev(obj *stateObject, domain kvdomains.KVDomain, key, value []byte, journal bool, prevValue []byte, prevExists, prevLoaded bool) (err error) {
+	if obj == nil {
+		if err := s.Error(); err != nil {
+			return err
+		}
+		return errors.New("account kv: nil state object")
+	}
 	defer func() {
 		if err != nil && s.Error() == nil {
 			err = s.recordStateError(fmt.Sprintf("write rooted account kv %s domain=%d key=%x", obj.address.Hex(), domain, key), err)
@@ -3107,12 +3124,26 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 	if obj == nil {
 		return nil
 	}
+	var (
+		historyPrevGen       uint64
+		historyPrevGenExists bool
+		hasHistoryPrevGen    bool
+	)
 	prevGenerationExists := obj.accountKVGenerationDirty
 	if !prevGenerationExists {
-		var err error
-		_, prevGenerationExists, err = s.readStateKVGeneration(owner)
+		durableGen, exists, err := s.readStateKVGeneration(owner)
 		if err != nil {
 			return s.recordStateError(fmt.Sprintf("read account kv generation %s", owner.Hex()), err)
+		}
+		prevGenerationExists = exists
+		if fg, ok := s.changeSet.flushedKVGenerations[owner]; ok {
+			historyPrevGen = fg.curGen
+			historyPrevGenExists = fg.curExists
+			hasHistoryPrevGen = true
+		} else {
+			historyPrevGen = durableGen
+			historyPrevGenExists = exists
+			hasHistoryPrevGen = true
 		}
 	}
 	obj.legacyDelegation = nil
@@ -3132,7 +3163,11 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 		prevGeneration:            obj.accountKVGeneration,
 		prevGenerationExists:      prevGenerationExists,
 		prevGenerationDirty:       obj.accountKVGenerationDirty,
+		historyPrevGen:            historyPrevGen,
+		historyPrevGenExists:      historyPrevGenExists,
+		hasHistoryPrevGen:         hasHistoryPrevGen,
 		prevDirty:                 prevDirty,
+		prevKVDirtyLiveCount:      obj.kvDirtyLiveCount,
 		prevContractMeta:          prevContractMeta,
 		prevContractMetaDirty:     obj.contractMetaDirty,
 		prevStorage:               obj.storage,

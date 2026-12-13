@@ -283,6 +283,7 @@ type stateObject struct {
 	legacyStorageRowsHighWater int
 	dirtyStorage               map[tcommon.Hash]storageOrigin // slots written this block and their pre-write values
 	dirtyStorageHighWater      int
+	dirtyStoragePhysIdx        *dirtyStoragePhysicalIndex
 	selfDestructed             bool
 
 	// Generic-KV generation is the Erigon-style incarnation number. AccountKVRoot
@@ -295,6 +296,7 @@ type stateObject struct {
 	// kvDirty holds pending generic-KV writes keyed by string(domainBE2||key).
 	kvDirty          map[string]kvEntry
 	kvDirtyHighWater int
+	kvDirtyLiveCount int
 	// Only the system account uses this bounded, private decoded index cache.
 	// It is derived from encoded KV, invalidated by mutations, and not copied.
 	legacyDelegation *legacyDelegationCache
@@ -651,11 +653,45 @@ func (s *stateObject) ensureDirtyStorage() {
 	}
 }
 
+type dirtyStoragePhysicalIndex struct {
+	addrHash    tcommon.Hash
+	prefix      [storageKeyPrefixBytes]byte
+	hashSlot    bool
+	optByHash   map[tcommon.Hash]tcommon.Hash   // Keccak256(addrHash || slot) -> logical slot
+	legacyByRow map[tcommon.Hash][]tcommon.Hash // storageRowKeyWithLayout(slot, prefix, hashSlot) -> logical slots
+}
+
+func optimizedStorageSlotHash(addrHash, key tcommon.Hash) tcommon.Hash {
+	var seed [2 * tcommon.HashLength]byte
+	copy(seed[:], addrHash[:])
+	copy(seed[tcommon.HashLength:], key[:])
+	return tcommon.Keccak256(seed[:])
+}
+
 func (s *stateObject) recordDirtyStorageOrigin(key tcommon.Hash, origin storageOrigin) {
 	s.ensureDirtyStorage()
 	s.dirtyStorage[key] = origin
 	if len(s.dirtyStorage) > s.dirtyStorageHighWater {
 		s.dirtyStorageHighWater = len(s.dirtyStorage)
+	}
+	if idx := s.dirtyStoragePhysIdx; idx != nil {
+		if idx.optByHash != nil {
+			idx.optByHash[optimizedStorageSlotHash(idx.addrHash, key)] = key
+		}
+		if idx.legacyByRow != nil {
+			rowKey := storageRowKeyWithLayout(key, idx.prefix, idx.hashSlot)
+			slots := idx.legacyByRow[rowKey]
+			found := false
+			for _, existing := range slots {
+				if existing == key {
+					found = true
+					break
+				}
+			}
+			if !found {
+				idx.legacyByRow[rowKey] = append(slots, key)
+			}
+		}
 	}
 }
 
@@ -667,6 +703,7 @@ func (s *stateObject) releaseDirtyStorage() {
 	highWater := s.dirtyStorageHighWater
 	s.dirtyStorage = nil
 	s.dirtyStorageHighWater = 0
+	s.dirtyStoragePhysIdx = nil
 	if dirty == nil {
 		return
 	}
@@ -692,10 +729,32 @@ func (s *stateObject) ensureKVDirty() {
 func (s *stateObject) setKVDirty(mapKey string, entry kvEntry) {
 	s.invalidateLegacyDelegation(mapKey)
 	s.ensureKVDirty()
+	if prev, existed := s.kvDirty[mapKey]; existed && !prev.deleted {
+		s.kvDirtyLiveCount--
+	}
+	if !entry.deleted {
+		s.kvDirtyLiveCount++
+	}
 	s.kvDirty[mapKey] = entry
 	if len(s.kvDirty) > s.kvDirtyHighWater {
 		s.kvDirtyHighWater = len(s.kvDirty)
 	}
+}
+
+func (s *stateObject) deleteKVDirty(mapKey string) {
+	if s == nil || len(s.kvDirty) == 0 {
+		return
+	}
+	if prev, existed := s.kvDirty[mapKey]; existed {
+		if !prev.deleted {
+			s.kvDirtyLiveCount--
+		}
+		delete(s.kvDirty, mapKey)
+	}
+}
+
+func (s *stateObject) hasLiveKVDirty() bool {
+	return s != nil && len(s.kvDirty) > 0 && s.kvDirtyLiveCount > 0
 }
 
 // releaseKVDirty detaches and clears the dirty map before making its buckets
@@ -708,6 +767,7 @@ func (s *stateObject) releaseKVDirty() {
 	highWater := s.kvDirtyHighWater
 	s.kvDirty = nil
 	s.kvDirtyHighWater = 0
+	s.kvDirtyLiveCount = 0
 	if dirty == nil {
 		return
 	}

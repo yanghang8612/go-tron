@@ -472,7 +472,7 @@ func (e contractMetadataKVChange) revert(stateObjects map[tcommon.Address]*state
 	if e.hadEntry {
 		obj.setKVDirty(e.mapKey, e.prevEntry)
 	} else {
-		delete(obj.kvDirty, e.mapKey)
+		obj.deleteKVDirty(e.mapKey)
 	}
 	// Physical KV undo owns the authoritative before-image (a caller may have
 	// mutated GetContract's returned protobuf pointer in place before calling
@@ -530,7 +530,7 @@ func (e kvChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tc
 		obj.setKVDirty(e.mapKey, e.prevEntry)
 	} else {
 		obj.invalidateLegacyDelegation(e.mapKey)
-		delete(obj.kvDirty, e.mapKey)
+		obj.deleteKVDirty(e.mapKey)
 	}
 	if domain, _, ok := splitKVCompositeKeyView([]byte(e.mapKey)); ok {
 		invalidateAccountKVMaterialization(obj, domain)
@@ -546,7 +546,12 @@ type kvResetChange struct {
 	prevGeneration            uint64
 	prevGenerationExists      bool
 	prevGenerationDirty       bool
+	historyPrevGen            uint64
+	historyPrevGenExists      bool
+	hasHistoryPrevGen         bool
+	fromAccountCreate         bool
 	prevDirty                 map[string]kvEntry
+	prevKVDirtyLiveCount      int
 	prevContractMeta          *contractpb.SmartContract
 	prevContractMetaDirty     bool
 	prevStorage               map[tcommon.Hash]storageSlot
@@ -558,7 +563,7 @@ type kvResetChange struct {
 func (e kvResetChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
 	obj := stateObjects[e.address]
 	if obj == nil {
-		if !hasLiveKVDirtyEntry(e.prevDirty) && !(e.prevContractMetaDirty && e.prevContractMeta != nil) && !e.prevGenerationDirty && len(e.prevDirtyStorage) == 0 {
+		if e.prevKVDirtyLiveCount <= 0 && !hasLiveKVDirtyEntry(e.prevDirty) && !(e.prevContractMetaDirty && e.prevContractMeta != nil) && !e.prevGenerationDirty && len(e.prevDirtyStorage) == 0 {
 			return
 		}
 		obj = newRestoredLocalStateObject(e.address)
@@ -571,6 +576,7 @@ func (e kvResetChange) revert(stateObjects map[tcommon.Address]*stateObject, _ m
 	obj.releaseKVDirty()
 	obj.kvDirty = e.prevDirty
 	obj.kvDirtyHighWater = len(e.prevDirty)
+	obj.kvDirtyLiveCount = e.prevKVDirtyLiveCount
 	obj.contractMeta = e.prevContractMeta
 	obj.contractMetaDirty = e.prevContractMetaDirty
 	obj.contractRuntime = ContractRuntimeMetadata{}
@@ -586,6 +592,7 @@ func (e kvResetChange) revert(stateObjects map[tcommon.Address]*stateObject, _ m
 	obj.storageHighWater = e.prevStorageHighWater
 	obj.dirtyStorage = e.prevDirtyStorage
 	obj.dirtyStorageHighWater = e.prevDirtyStorageHighWater
+	obj.dirtyStoragePhysIdx = nil
 	obj.accountMapsLoaded = false
 	obj.accountPermissionsLoaded = false
 	clearAccountPermissionCaches(obj)
@@ -597,6 +604,22 @@ func (e kvResetChange) revert(stateObjects map[tcommon.Address]*stateObject, _ m
 	clearAccountResourceRawCache(obj)
 	clearAccountFrozenBandwidthCache(obj)
 	obj.accountTronPowerLoaded = false
+}
+
+// hiddenObjectDisplaceChange records a local stateObject that was hidden by a
+// versioned account tombstone and displaced by a temporary account creation.
+// Reverting restores the hidden overlay into stateObjects (where versioned
+// rehydration re-hides it if the active reader still reports absence, or leaves
+// it active after unbind).
+type hiddenObjectDisplaceChange struct {
+	address    tcommon.Address
+	prevHidden *stateObject
+}
+
+func (e hiddenObjectDisplaceChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
+	if e.prevHidden != nil {
+		stateObjects[e.address] = e.prevHidden
+	}
 }
 
 // kvGenerationHistoryChange retains the physical before-image of the counter
@@ -766,7 +789,7 @@ func stateObjectHasMaterialLocalState(obj *stateObject) bool {
 	return obj.accountDirty || obj.created || obj.deleted ||
 		(obj.contractMetaDirty && obj.contractMeta != nil) || obj.codeDirty ||
 		obj.accountKVGenerationDirty || obj.selfDestructed ||
-		hasLiveKVDirtyEntry(obj.kvDirty) || hasLiveDirtyStorage(obj)
+		obj.hasLiveKVDirty() || hasLiveDirtyStorage(obj)
 }
 
 func needsDurableOwnerEnvelope(obj *stateObject) bool {
@@ -778,7 +801,7 @@ func needsDurableOwnerEnvelope(obj *stateObject) bool {
 	}
 	return (obj.contractMetaDirty && obj.contractMeta != nil) ||
 		obj.accountKVGenerationDirty ||
-		hasLiveKVDirtyEntry(obj.kvDirty) ||
+		obj.hasLiveKVDirty() ||
 		hasLiveDirtyStorage(obj)
 }
 
@@ -829,6 +852,8 @@ func journalEntryAddress(entry journalChange) (tcommon.Address, bool) {
 		return e.address, true
 	case kvResetChange:
 		return e.address, true
+	case hiddenObjectDisplaceChange:
+		return e.address, true
 	}
 	return tcommon.Address{}, false
 }
@@ -841,6 +866,7 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 		versionedRevertedAddrs     map[tcommon.Address]struct{}
 		clearAllStorageCheckedAddr map[tcommon.Address]struct{}
 		revertedDurableAbsentAddrs map[tcommon.Address]struct{}
+		revertedMetaAddrs          map[tcommon.Address]struct{}
 	)
 	for i := len(j.entries) - 1; i >= to; i-- {
 		entry := j.entries[i]
@@ -860,8 +886,8 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 		}
 		// R7-P2-01: Schedule deferred optimized-row reconciliation whenever
 		// rollback can restore any unreconciled dirtyStorage origin (reset,
-		// overlay-clear, reconciliation-marker revert, or recreated storage).
-		_, isContractMetaKV := entry.(contractMetadataKVChange)
+		// overlay-clear, reconciliation-marker revert, displaced hidden overlay,
+		// or recreated storage).
 		switch e := entry.(type) {
 		case storageOriginReconcileChange:
 			if !e.prevReconciledOpt {
@@ -876,6 +902,15 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 				if !origin.reconciledOpt {
 					s.needStorageOptReconcile = true
 					break
+				}
+			}
+		case hiddenObjectDisplaceChange:
+			if e.prevHidden != nil {
+				for _, origin := range e.prevHidden.dirtyStorage {
+					if !origin.reconciledOpt {
+						s.needStorageOptReconcile = true
+						break
+					}
 				}
 			}
 		case *storageChange:
@@ -897,7 +932,7 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 				}
 			case storageOverlayClearChange:
 				delete(s.transactionVersionedStorageChecked, transactionVersionedStorageKey{address: addr, key: e.key})
-			case kvResetChange, contractMetaChange, contractMetadataKVChange:
+			case kvResetChange, contractMetaChange, contractMetadataKVChange, hiddenObjectDisplaceChange:
 				if clearAllStorageCheckedAddr == nil {
 					clearAllStorageCheckedAddr = make(map[tcommon.Address]struct{}, 2)
 				}
@@ -920,20 +955,22 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 		}
 		entry.revert(s.stateObjects, s.witnesses)
 		if hasAddr {
+			s.markFlushedSyntheticOwnerDirty(addr)
 			if obj := s.stateObjects[addr]; obj == nil {
 				delete(s.dirtyObjects, addr)
 				delete(s.dirtyContractMeta, addr)
 			} else {
 				if obj.dirtySet == nil {
 					obj.dirtySet = s.dirtyObjects
-					if stateObjectHasLocalState(obj) || obj.dirty {
-						s.dirtyObjects[addr] = struct{}{}
-					}
 				}
-				if isContractMetaKV && obj.contractMetaDirty && !obj.deleted && !obj.selfDestructed {
-					if _, dirty := obj.kvDirty[contractMetaCompositeKey]; !dirty {
-						s.needContractMetaReconcile = true
+				if stateObjectHasLocalState(obj) || obj.dirty {
+					s.dirtyObjects[addr] = struct{}{}
+				}
+				if obj.contractMetaDirty && !obj.deleted && !obj.selfDestructed {
+					if revertedMetaAddrs == nil {
+						revertedMetaAddrs = make(map[tcommon.Address]struct{}, 2)
 					}
+					revertedMetaAddrs[addr] = struct{}{}
 				}
 				if obj.blockStartLatestLoaded && !obj.blockStartLatestExists {
 					if revertedDurableAbsentAddrs == nil {
@@ -995,6 +1032,19 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 			} else {
 				obj.accountKVGeneration = 0
 			}
+		}
+	}
+	// R9-P1-04: Restore dirtyContractMeta membership and schedule physical
+	// ContractMetadata reconciliation for every surviving reverted object that
+	// retains typed SetContract intent without a staged physical KV entry.
+	for addr := range revertedMetaAddrs {
+		obj := s.stateObjects[addr]
+		if obj == nil || !obj.contractMetaDirty || obj.deleted || obj.selfDestructed {
+			continue
+		}
+		s.markContractMetaDirty(addr)
+		if _, dirty := obj.kvDirty[contractMetaCompositeKey]; !dirty {
+			s.needContractMetaReconcile = true
 		}
 	}
 	for addr := range versionedRevertedAddrs {

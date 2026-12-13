@@ -799,6 +799,12 @@ func (s *StateDB) applyTransactionAccountCreate(key TransactionAccessKey, value 
 		return err
 	}
 	obj := s.getOrCreateAccountLoaded(key.Address, nil)
+	if obj == nil {
+		if err := s.Error(); err != nil {
+			return err
+		}
+		return fmt.Errorf("apply transaction account create %s: create account failed", key.Address.Hex())
+	}
 	obj.releaseLegacyStorageRows()
 	obj.account = account
 	obj.accountProto = envelope.AccountProto

@@ -22,7 +22,7 @@ func TestStateObjectCopyFieldPolicy(t *testing.T) {
 		"wrapperEscaped": "reset-private-wrapper", "cacheTouched": "reset-working-set",
 		"cacheGeneration": "reset-working-set", "accountProto": "deep-copy-or-reencode",
 		"accountProtoLoaded": "reset-owned-by-copy", "dirty": "copy", "accountDirty": "copy", "localAccountFields": "copy",
-		"blockStartLatest": "reset-cache", "blockStartLatestExists": "reset-cache", "blockStartLatestLoaded": "reset-cache", "blockStartLatestAliased": "reset-cache",
+		"blockStartLatest": "deep-copy", "blockStartLatestExists": "copy", "blockStartLatestLoaded": "copy", "blockStartLatestAliased": "reset-owned-clone",
 		"accountMapsLoaded": "copy", "accountPermissionsLoaded": "copy",
 		"overrideClearedStorage": "copy",
 		"accountPermissionPoint": "deep-copy", "accountPermissionPointID": "copy",
@@ -51,9 +51,10 @@ func TestStateObjectCopyFieldPolicy(t *testing.T) {
 		"storage": "deep-copy", "storageHighWater": "recompute",
 		"legacyStorageRows": "reset-private-derived-cache", "legacyStorageRowsHighWater": "reset-private-derived-cache",
 		"dirtyStorage": "deep-copy", "dirtyStorageHighWater": "recompute",
-		"selfDestructed": "copy", "accountKVRoot": "copy",
+		"dirtyStoragePhysIdx": "reset-private-derived-cache",
+		"selfDestructed":      "copy", "accountKVRoot": "copy",
 		"accountKVGeneration": "copy", "accountKVGenerationDirty": "copy",
-		"kvDirty": "deep-copy", "kvDirtyHighWater": "recompute", "dirtySet": "rebind",
+		"kvDirty": "deep-copy", "kvDirtyHighWater": "recompute", "kvDirtyLiveCount": "recompute", "dirtySet": "rebind",
 		"legacyDelegation": "reset-private-derived-cache",
 	}
 	typ := reflect.TypeOf(stateObject{})
@@ -84,6 +85,7 @@ func TestStateDBCopyTopLevelFieldPolicy(t *testing.T) {
 		"transactionVersionedStorageChecked": "deep-copy",
 		"versionedStorageCheckedFullScans":   "reset-metrics",
 		"versionedStorageCheckedVisits":      "reset-metrics",
+		"optConflictSlotVisits":              "reset-metrics",
 		"trc10TokenKeyScratch":               "reset-scratch", "assetIDKeyScratch": "reset-scratch",
 		"assetBytesKeyScratch": "reset-scratch", "assetBandwidthKeyScratch": "reset-scratch",
 		"accountUint32KeyScratch": "reset-scratch", "witnessCapsuleKeys": "reset-cache",
@@ -549,6 +551,104 @@ func TestStateDBCopiesRetainUnflushedWitnessView(t *testing.T) {
 			cp.SetWitnessURL(witnessAddr, "https://copy.example")
 			if got := sdb.GetWitness(witnessAddr).URL(); got != "https://new.example" {
 				t.Fatalf("copy mutation changed source witness URL to %q", got)
+			}
+		})
+	}
+}
+
+func TestStateDBCopiesIsolateHiddenOverlaysAndBlockStartLatest(t *testing.T) {
+	sdb := newTestStateDB(t)
+	addr := testAddr(0x88)
+	key := []byte("hidden-copy-key")
+	val := []byte("durable-val")
+	slot := tcommon.Hash{0x11}
+	slotVal := tcommon.Hash{0x22}
+
+	sdb.CreateAccount(addr, corepb.AccountType_Contract)
+	sdb.AddBalance(addr, 500)
+	if err := sdb.SetAccountKV(addr, kvdomains.AccountAsset, key, val); err != nil {
+		t.Fatal(err)
+	}
+	sdb.SetState(addr, slot, slotVal)
+	root, err := sdb.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	source := reopenStateDB(t, root, sdb.db)
+	// Hydrate blockStartLatest and stage local KV deletion + present-zero storage.
+	liveReader := testTransactionVersionedReader{}
+	source.SetTransactionVersionedValueReader(liveReader, 1)
+	if err := source.DeleteAccountKV(addr, kvdomains.AccountAsset, key); err != nil {
+		t.Fatal(err)
+	}
+	source.SetState(addr, slot, tcommon.Hash{})
+	// Ensure blockStartLatest is populated on a durable-present dirty object as well.
+	other := testAddr(0x89)
+	source.SetTransactionVersionedValueReader(nil, 0)
+	source.AddBalance(other, 10)
+	sourceObj := source.stateObjects[addr]
+	if sourceObj == nil || !sourceObj.blockStartLatestLoaded || !sourceObj.blockStartLatestExists || len(sourceObj.blockStartLatest) == 0 {
+		t.Fatalf("expected loaded durable blockStartLatest on %x", addr)
+	}
+	origBlockStart := bytes.Clone(sourceObj.blockStartLatest)
+
+	// Rebind to a tombstone reader and trigger hiding of addr into transactionVersionedHidden.
+	tombstone := testTransactionVersionedReader{
+		{Kind: TransactionAccessAccountField, Address: addr, AccountField: TransactionAccountFieldExistence}: {
+			{txIndex: 1, value: TransactionWriteValue{Exists: false}},
+		},
+	}
+	source.SetTransactionVersionedValueReader(tombstone, 2)
+	if source.AccountExists(addr) {
+		t.Fatal("expected tombstone reader to report absence")
+	}
+	if source.transactionVersionedHidden[addr] == nil {
+		t.Fatal("expected addr to be preserved in transactionVersionedHidden")
+	}
+
+	for name, copyFn := range map[string]func() (*StateDB, error){
+		"Copy":                   source.Copy,
+		"CopyBlockExecutionBase": source.CopyBlockExecutionBase,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cp, err := copyFn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Verify hidden overlay was cloned independently.
+			cpHidden := cp.transactionVersionedHidden[addr]
+			srcHidden := source.transactionVersionedHidden[addr]
+			if cpHidden == nil || cpHidden == srcHidden {
+				t.Fatalf("expected distinct cloned hidden overlay, got cp=%p src=%p", cpHidden, srcHidden)
+			}
+			if !cpHidden.blockStartLatestLoaded || !cpHidden.blockStartLatestExists || cpHidden.blockStartLatestAliased {
+				t.Fatalf("unexpected copied blockStartLatest metadata: loaded=%v exists=%v aliased=%v",
+					cpHidden.blockStartLatestLoaded, cpHidden.blockStartLatestExists, cpHidden.blockStartLatestAliased)
+			}
+			if !bytes.Equal(cpHidden.blockStartLatest, origBlockStart) {
+				t.Fatalf("copied blockStartLatest mismatch")
+			}
+			// Mutating copy's blockStartLatest backing slice must not affect source.
+			cpHidden.blockStartLatest[0] ^= 0xff
+			if !bytes.Equal(srcHidden.blockStartLatest, origBlockStart) {
+				t.Fatalf("mutating copy blockStartLatest mutated source slice")
+			}
+			// Finalizing and unbinding copy must not affect source's hidden overlay.
+			cp.FinalizeTransaction()
+			cp.SetTransactionVersionedValueReader(nil, 0)
+			if v, exists := cp.GetStateWithExist(addr, slot); v != (tcommon.Hash{}) || exists {
+				t.Fatalf("copy finalized hidden zero slot = (%x, %v), want (0, false)", v, exists)
+			}
+			if _, exists, err := cp.GetAccountKV(addr, kvdomains.AccountAsset, key); err != nil || exists {
+				t.Fatalf("copy hidden KV deletion lost: exists=%v err=%v", exists, err)
+			}
+			// Source's hidden overlay must remain untouched (still present-zero before source FinalizeTransaction).
+			if sl, ok := srcHidden.storage[slot]; !ok || sl.value != (tcommon.Hash{}) || !sl.exists {
+				t.Fatalf("copy FinalizeTransaction mutated source hidden storage slot: %+v ok=%v", sl, ok)
+			}
+			if source.transactionVersionedHidden[addr] == nil {
+				t.Fatalf("copy unbind cleared source transactionVersionedHidden")
 			}
 		})
 	}

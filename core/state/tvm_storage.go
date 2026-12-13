@@ -742,6 +742,12 @@ func (c *LegacyTVMStorageCommitter) writeRow(slot tcommon.Hash, recordSlot bool,
 	var err error
 	if obj == nil || obj.deleted {
 		obj = s.getOrCreateAccountForField(c.addr, TransactionAccountFieldExistence)
+		if obj == nil {
+			if err := s.Error(); err != nil {
+				return err
+			}
+			return fmt.Errorf("write legacy storage %s: create account failed", c.addr.Hex())
+		}
 		c.obj = obj
 		s.storageRowValScratch = value
 		err = s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, true)
@@ -833,9 +839,21 @@ func (s *StateDB) WriteLegacyTVMStorageRow(addr tcommon.Address, key, value tcom
 	var err error
 	if before != nil {
 		obj = s.getOrCreateAccountForField(addr, TransactionAccountFieldExistence)
+		if obj == nil {
+			if err := s.Error(); err != nil {
+				return err
+			}
+			return fmt.Errorf("write legacy storage %s: create account failed", addr.Hex())
+		}
 		err = s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, before, true, true)
 	} else if s.transactionVersionedReader == nil {
 		obj = s.getOrCreateAccountForField(addr, TransactionAccountFieldExistence)
+		if obj == nil {
+			if err := s.Error(); err != nil {
+				return err
+			}
+			return fmt.Errorf("write legacy storage %s: create account failed", addr.Hex())
+		}
 		if !hasFreshAccountKVGeneration(obj) {
 			if obj.overrideClearedStorage {
 				err = s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, true)
