@@ -525,6 +525,11 @@ func (r *TransactionAccessRecorder) recordJournalWrite(entry journalChange) {
 			r.markWriteUnsupported()
 		}
 		return
+	case storagePreimageChange, tvmStorageOwnerChange, tvmStorageSlotChange, storageOverlayClearChange:
+		// Auxiliary rollback bookkeeping: authoritative state mutations are
+		// already tracked by the surrounding SetAccountKV/DeleteAccountKV/SetState
+		// journal entries, and preimages are captured separately.
+		return
 	}
 	key, ok := transactionAccessFromWrite(transactionWriteFromJournal(entry))
 	if !ok {
@@ -969,10 +974,22 @@ func (s *StateDB) VisitTransactionWritesSince(mark int, visit func(TransactionWr
 		mark = s.journal.length()
 	}
 	for _, entry := range s.journal.entries[mark:] {
+		if isAuxiliaryJournalChange(entry) {
+			continue
+		}
 		write := transactionWriteFromJournal(entry)
 		if !visit(write) {
 			return
 		}
+	}
+}
+
+func isAuxiliaryJournalChange(entry journalChange) bool {
+	switch entry.(type) {
+	case storagePreimageChange, tvmStorageOwnerChange, tvmStorageSlotChange, storageOverlayClearChange:
+		return true
+	default:
+		return false
 	}
 }
 

@@ -187,7 +187,7 @@ func (s *StateDB) accountUnfrozenV2Rows(obj *stateObject) (_ []accountUnfrozenV2
 }
 
 func (s *StateDB) materializeAccountStakeV2(obj *stateObject) (err error) {
-	if obj == nil || obj.account == nil || obj.accountStakeV2Loaded {
+	if obj == nil || obj.account == nil || (obj.accountStakeV2Loaded && s.transactionVersionedReader == nil) {
 		return nil
 	}
 	defer func() {
@@ -214,11 +214,13 @@ func (s *StateDB) materializeAccountStakeV2(obj *stateObject) (err error) {
 		pb.UnfrozenV2 = append(pb.UnfrozenV2, row.entry)
 	}
 	clearAccountFrozenV2PointCache(obj)
-	obj.accountFrozenV2PointLoaded = accountFrozenV2PointCacheMask
-	for _, row := range frozen {
-		cacheAccountFrozenV2Point(obj, row.resource, row.amount, true)
+	if s.transactionVersionedReader == nil {
+		obj.accountFrozenV2PointLoaded = accountFrozenV2PointCacheMask
+		for _, row := range frozen {
+			cacheAccountFrozenV2Point(obj, row.resource, row.amount, true)
+		}
+		obj.accountStakeV2Loaded = true
 	}
-	obj.accountStakeV2Loaded = true
 	return nil
 }
 
@@ -244,12 +246,14 @@ func (s *StateDB) accountFrozenV2Amount(obj *stateObject, resource corepb.Resour
 	// Point caches survive transaction boundaries. Record the physical row
 	// before consulting them so a cache hit cannot hide a predecessor write.
 	s.recordAccountKVRead(obj.address, kvdomains.AccountFrozenV2Aux, key)
-	if amount, exists, loaded := cachedAccountFrozenV2Point(obj, resource); loaded {
-		return amount, exists, nil
+	if s.transactionVersionedReader == nil {
+		if amount, exists, loaded := cachedAccountFrozenV2Point(obj, resource); loaded {
+			return amount, exists, nil
+		}
 	}
 	value, exists, err := s.getAccountKVForDecodingFromObject(obj, obj.address, kvdomains.AccountFrozenV2Aux, key)
 	if err != nil || !exists {
-		if err == nil {
+		if err == nil && s.transactionVersionedReader == nil {
 			cacheAccountFrozenV2Point(obj, resource, 0, false)
 		}
 		return 0, exists, err
@@ -258,7 +262,9 @@ func (s *StateDB) accountFrozenV2Amount(obj *stateObject, resource corepb.Resour
 	if err != nil {
 		return 0, false, err
 	}
-	cacheAccountFrozenV2Point(obj, resource, row.amount, true)
+	if s.transactionVersionedReader == nil {
+		cacheAccountFrozenV2Point(obj, resource, row.amount, true)
+	}
 	return row.amount, true, nil
 }
 
@@ -295,7 +301,9 @@ func (s *StateDB) setAccountFrozenV2Amount(obj *stateObject, resource corepb.Res
 		return err
 	}
 	s.invalidateAccountStakeV2(obj)
-	cacheAccountFrozenV2Point(obj, resource, amount, true)
+	if s.transactionVersionedReader == nil {
+		cacheAccountFrozenV2Point(obj, resource, amount, true)
+	}
 	return nil
 }
 

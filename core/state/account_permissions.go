@@ -68,11 +68,13 @@ func (s *StateDB) WitnessPermissionAddress(addr common.Address) common.Address {
 	if obj == nil || obj.deleted {
 		return addr
 	}
-	if obj.accountPermissionsLoaded {
-		return obj.account.WitnessPermissionAddress()
-	}
-	if obj.witnessPermissionSignerLoaded {
-		return obj.witnessPermissionSigner
+	if s.transactionVersionedReader == nil {
+		if obj.accountPermissionsLoaded {
+			return obj.account.WitnessPermissionAddress()
+		}
+		if obj.witnessPermissionSignerLoaded {
+			return obj.witnessPermissionSigner
+		}
 	}
 	permission, err := s.AccountPermissionByID(addr, 1)
 	if err != nil {
@@ -82,8 +84,10 @@ func (s *StateDB) WitnessPermissionAddress(addr common.Address) common.Address {
 	if permission != nil && len(permission.GetKeys()) != 0 {
 		signer = common.BytesToAddress(permission.GetKeys()[0].GetAddress())
 	}
-	obj.witnessPermissionSigner = signer
-	obj.witnessPermissionSignerLoaded = true
+	if s.transactionVersionedReader == nil {
+		obj.witnessPermissionSigner = signer
+		obj.witnessPermissionSignerLoaded = true
+	}
 	return signer
 }
 
@@ -159,23 +163,25 @@ func (s *StateDB) accountPermissionByKeyFromObject(obj *stateObject, addr common
 	// Reuse an already-materialized permission set. This preserves the existing
 	// live-object semantics for callers that obtained and retained GetAccount's
 	// account pointer earlier in the same StateDB lifecycle.
-	if obj.accountPermissionsLoaded {
-		switch id {
-		case 0:
-			return obj.account.OwnerPermission(), nil
-		case 1:
-			return obj.account.WitnessPermission(), nil
-		default:
-			for _, permission := range obj.account.ActivePermission() {
-				if permission.GetId() == id {
-					return permission, nil
+	if s.transactionVersionedReader == nil {
+		if obj.accountPermissionsLoaded {
+			switch id {
+			case 0:
+				return obj.account.OwnerPermission(), nil
+			case 1:
+				return obj.account.WitnessPermission(), nil
+			default:
+				for _, permission := range obj.account.ActivePermission() {
+					if permission.GetId() == id {
+						return permission, nil
+					}
 				}
+				return nil, nil
 			}
-			return nil, nil
 		}
-	}
-	if obj.accountPermissionPointLoaded && obj.accountPermissionPointID == id {
-		return obj.accountPermissionPoint, nil
+		if obj.accountPermissionPointLoaded && obj.accountPermissionPointID == id {
+			return obj.accountPermissionPoint, nil
+		}
 	}
 
 	canUsePermCache := (id == 0 || id == 2) &&
@@ -209,9 +215,11 @@ func (s *StateDB) accountPermissionByKeyFromObject(obj *stateObject, addr common
 				perm:       nil,
 			})
 		}
-		obj.accountPermissionPoint = nil
-		obj.accountPermissionPointID = id
-		obj.accountPermissionPointLoaded = true
+		if s.transactionVersionedReader == nil {
+			obj.accountPermissionPoint = nil
+			obj.accountPermissionPointID = id
+			obj.accountPermissionPointLoaded = true
+		}
 		return nil, nil
 	}
 	permission, _, err := decodeAccountPermissionRow(key, value)
@@ -231,9 +239,11 @@ func (s *StateDB) accountPermissionByKeyFromObject(obj *stateObject, addr common
 			perm:       permission,
 		})
 	}
-	obj.accountPermissionPoint = permission
-	obj.accountPermissionPointID = id
-	obj.accountPermissionPointLoaded = true
+	if s.transactionVersionedReader == nil {
+		obj.accountPermissionPoint = permission
+		obj.accountPermissionPointID = id
+		obj.accountPermissionPointLoaded = true
+	}
 	return permission, nil
 }
 
@@ -274,7 +284,7 @@ func (s *StateDB) storePermissionCache(key accountPermissionMissKey, entry accou
 }
 
 func (s *StateDB) materializeAccountPermissions(obj *stateObject) (err error) {
-	if obj == nil || obj.account == nil || obj.accountPermissionsLoaded {
+	if obj == nil || obj.account == nil || (obj.accountPermissionsLoaded && s.transactionVersionedReader == nil) {
 		return nil
 	}
 	defer func() {
@@ -307,7 +317,9 @@ func (s *StateDB) materializeAccountPermissions(obj *stateObject) (err error) {
 	sort.Slice(pb.ActivePermission, func(i, j int) bool {
 		return pb.ActivePermission[i].GetId() < pb.ActivePermission[j].GetId()
 	})
-	obj.accountPermissionsLoaded = true
+	if s.transactionVersionedReader == nil {
+		obj.accountPermissionsLoaded = true
+	}
 	obj.accountPermissionPoint = nil
 	obj.accountPermissionPointID = 0
 	obj.accountPermissionPointLoaded = false

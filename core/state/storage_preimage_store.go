@@ -97,7 +97,7 @@ func (c *storagePreimageCache) close() {
 	c.mu.Unlock()
 }
 
-func computeStoragePreimageEntry(rec *StoragePreimageRecord) storagePreimageCacheEntry {
+func computeStoragePreimageKeyDigest(rec *StoragePreimageRecord) (uint64, uint64) {
 	var keyBuf [tcommon.AccountIDLength + 8 + 1 + rawdb.StateStoragePreimageOptimizedKeyLen]byte
 	id := rec.Owner.AccountID()
 	copy(keyBuf[:tcommon.AccountIDLength], id[:])
@@ -110,18 +110,28 @@ func computeStoragePreimageEntry(rec *StoragePreimageRecord) storagePreimageCach
 	off += int(rec.PhysicalKeyLen)
 
 	keyDigest := sha256.Sum256(keyBuf[:off])
-	valDigest := sha256.Sum256(rec.RawSlot[:])
 	kLo := binary.LittleEndian.Uint64(keyDigest[0:8])
 	kHi := binary.LittleEndian.Uint64(keyDigest[8:16])
 	if kLo == 0 && kHi == 0 {
 		// Reserve (0, 0) as the empty-slot sentinel.
 		kLo = 1
 	}
+	return kLo, kHi
+}
+
+func computeStoragePreimageValDigest(rec *StoragePreimageRecord) (uint64, uint64) {
+	valDigest := sha256.Sum256(rec.RawSlot[:])
+	return binary.LittleEndian.Uint64(valDigest[0:8]), binary.LittleEndian.Uint64(valDigest[8:16])
+}
+
+func computeStoragePreimageEntry(rec *StoragePreimageRecord) storagePreimageCacheEntry {
+	kLo, kHi := computeStoragePreimageKeyDigest(rec)
+	vLo, vHi := computeStoragePreimageValDigest(rec)
 	return storagePreimageCacheEntry{
 		kLo: kLo,
 		kHi: kHi,
-		vLo: binary.LittleEndian.Uint64(valDigest[0:8]),
-		vHi: binary.LittleEndian.Uint64(valDigest[8:16]),
+		vLo: vLo,
+		vHi: vHi,
 	}
 }
 
@@ -165,23 +175,29 @@ type pendingStoragePreimageWrite struct {
 	entry storagePreimageCacheEntry
 }
 
-func (c *storagePreimageCache) flushRecords(db ethdb.Database, records []StoragePreimageRecord) error {
-	if c == nil || db == nil || len(records) == 0 {
-		return nil
+func (c *storagePreimageCache) prepareFlush(records []StoragePreimageRecord, checkCache bool) (toWrite []pendingStoragePreimageWrite, dedupHits int) {
+	if c == nil || len(records) == 0 {
+		return nil, 0
 	}
 
 	var candidates []pendingStoragePreimageWrite
 	if len(records) == 1 {
 		rec := &records[0]
 		if !validStoragePreimageRecord(rec) {
-			return nil
+			return nil, 0
+		}
+		var entry storagePreimageCacheEntry
+		if checkCache {
+			entry = computeStoragePreimageEntry(rec)
 		}
 		candidates = []pendingStoragePreimageWrite{{
 			idx:   0,
-			entry: computeStoragePreimageEntry(rec),
+			entry: entry,
 		}}
 	} else {
 		// Coalesce within the block keeping the last writer per physical key.
+		// Deduplicate on the physical-key digest first so duplicate staged
+		// records skip computing raw-slot SHA-256 digests.
 		seen := make(map[[2]uint64]struct{}, len(records))
 		candidates = make([]pendingStoragePreimageWrite, 0, len(records))
 		for i := len(records) - 1; i >= 0; i-- {
@@ -189,12 +205,17 @@ func (c *storagePreimageCache) flushRecords(db ethdb.Database, records []Storage
 			if !validStoragePreimageRecord(rec) {
 				continue
 			}
-			entry := computeStoragePreimageEntry(rec)
-			k := [2]uint64{entry.kLo, entry.kHi}
+			kLo, kHi := computeStoragePreimageKeyDigest(rec)
+			k := [2]uint64{kLo, kHi}
 			if _, dup := seen[k]; dup {
 				continue
 			}
 			seen[k] = struct{}{}
+			var entry storagePreimageCacheEntry
+			if checkCache {
+				vLo, vHi := computeStoragePreimageValDigest(rec)
+				entry = storagePreimageCacheEntry{kLo: kLo, kHi: kHi, vLo: vLo, vHi: vHi}
+			}
 			candidates = append(candidates, pendingStoragePreimageWrite{
 				idx:   i,
 				entry: entry,
@@ -202,59 +223,90 @@ func (c *storagePreimageCache) flushRecords(db ethdb.Database, records []Storage
 		}
 	}
 	if len(candidates) == 0 {
-		return nil
+		return nil, 0
 	}
 
-	// Filter against the cross-block cache under a single lock acquisition.
-	toWrite := candidates[:0]
-	c.mu.Lock()
-	if !c.closed && len(c.table) > 0 {
-		for _, item := range candidates {
-			if !c.containsLocked(item.entry) {
-				toWrite = append(toWrite, item)
+	if checkCache {
+		// Filter against the cross-block cache under a single lock acquisition.
+		toWrite = candidates[:0]
+		c.mu.Lock()
+		if !c.closed && len(c.table) > 0 {
+			for _, item := range candidates {
+				if !c.containsLocked(item.entry) {
+					toWrite = append(toWrite, item)
+				}
 			}
+		} else {
+			toWrite = candidates
 		}
+		c.mu.Unlock()
 	} else {
 		toWrite = candidates
 	}
-	c.mu.Unlock()
+	dedupHits = len(records) - len(toWrite)
+	return toWrite, dedupHits
+}
 
-	dedupHits := len(records) - len(toWrite)
+func writeStoragePreimageRecords(target ethdb.KeyValueWriter, records []StoragePreimageRecord, toWrite []pendingStoragePreimageWrite) error {
+	if target == nil || len(toWrite) == 0 {
+		return nil
+	}
+	var keyBuf [4 + tcommon.AccountIDLength + 8 + rawdb.StateStoragePreimageOptimizedKeyLen]byte
+	if batcher, ok := target.(ethdb.Batcher); ok {
+		batch := batcher.NewBatch()
+		for _, item := range toWrite {
+			rec := &records[item.idx]
+			k := rawdb.AppendStateStoragePreimageKey(keyBuf[:0], rec.Owner, rec.Generation, rec.PhysicalKey[:rec.PhysicalKeyLen])
+			if err := batch.Put(k, rec.RawSlot[:]); err != nil {
+				return err
+			}
+		}
+		return batch.Write()
+	}
+	for _, item := range toWrite {
+		rec := &records[item.idx]
+		k := rawdb.AppendStateStoragePreimageKey(keyBuf[:0], rec.Owner, rec.Generation, rec.PhysicalKey[:rec.PhysicalKeyLen])
+		if err := target.Put(k, rec.RawSlot[:]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *storagePreimageCache) recordFlushed(toWrite []pendingStoragePreimageWrite, dedupHits int, admitCache bool) {
+	if admitCache && c != nil && len(toWrite) > 0 {
+		c.mu.Lock()
+		if !c.closed && len(c.table) > 0 {
+			for _, item := range toWrite {
+				c.insertLocked(item.entry)
+			}
+		}
+		c.mu.Unlock()
+	}
+	if len(toWrite) > 0 {
+		storagePreimageWritesCounter.Inc(int64(len(toWrite)))
+		storagePreimageBatchesCounter.Inc(1)
+	}
+	if dedupHits > 0 {
+		storagePreimageDedupHitsCounter.Inc(int64(dedupHits))
+	}
+}
+
+func (c *storagePreimageCache) flushRecords(db ethdb.KeyValueWriter, records []StoragePreimageRecord, useCache bool) error {
+	if c == nil || db == nil || len(records) == 0 {
+		return nil
+	}
+	toWrite, dedupHits := c.prepareFlush(records, useCache)
 	if len(toWrite) == 0 {
 		if dedupHits > 0 {
 			storagePreimageDedupHitsCounter.Inc(int64(dedupHits))
 		}
 		return nil
 	}
-
-	batch := db.NewBatch()
-	var keyBuf [4 + tcommon.AccountIDLength + 8 + rawdb.StateStoragePreimageOptimizedKeyLen]byte
-	for _, item := range toWrite {
-		rec := &records[item.idx]
-		k := rawdb.AppendStateStoragePreimageKey(keyBuf[:0], rec.Owner, rec.Generation, rec.PhysicalKey[:rec.PhysicalKeyLen])
-		if err := batch.Put(k, rec.RawSlot[:]); err != nil {
-			return err
-		}
-	}
-	if err := batch.Write(); err != nil {
+	if err := writeStoragePreimageRecords(db, records, toWrite); err != nil {
 		return err
 	}
-
-	// Only admit into the seen-cache after durable batch.Write() succeeds so a
-	// transient write error can never poison deduplication on retry.
-	c.mu.Lock()
-	if !c.closed && len(c.table) > 0 {
-		for _, item := range toWrite {
-			c.insertLocked(item.entry)
-		}
-	}
-	c.mu.Unlock()
-
-	storagePreimageWritesCounter.Inc(int64(len(toWrite)))
-	if dedupHits > 0 {
-		storagePreimageDedupHitsCounter.Inc(int64(dedupHits))
-	}
-	storagePreimageBatchesCounter.Inc(1)
+	c.recordFlushed(toWrite, dedupHits, useCache)
 	return nil
 }
 
@@ -377,13 +429,6 @@ func (s *StateDB) RecordStoragePreimages(records []StoragePreimageRecord) {
 	prevLen := len(s.storagePreimages)
 	s.storagePreimages = append(s.storagePreimages, records...)
 	s.journal.append(storagePreimageChange{state: s, prevLen: prevLen})
-}
-
-func (s *StateDB) flushStoragePreimages() error {
-	if s == nil || s.db == nil || s.db.storagePreimages == nil || len(s.storagePreimages) == 0 {
-		return nil
-	}
-	return s.db.storagePreimages.flushRecords(s.db.DiskDB(), s.storagePreimages)
 }
 
 func (s *StateDB) resetStoragePreimages() {

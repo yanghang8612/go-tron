@@ -28,6 +28,11 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 	}
 	s.clearLegacyDelegationCache()
 	s.clearLegacyStorageRowCache()
+	if reader != nil || s.transactionVersionedReader != nil {
+		for _, obj := range s.stateObjects {
+			clearCleanSplitDomainCaches(obj)
+		}
+	}
 	s.transactionVersionedReader = reader
 	s.transactionVersionedTxIndex = txIndex
 	if reader == nil {
@@ -105,6 +110,7 @@ func (s *StateDB) hydrateTransactionVersionedAccount(addr tcommon.Address, obj *
 			invalidateAccountKVMaterialization(obj, kvdomains.ContractMetadata)
 		}
 	}
+	clearCleanSplitDomainCaches(obj)
 
 	overlaid := false
 	for _, field := range [...]TransactionAccountField{

@@ -81,7 +81,7 @@ func (s *StateDB) JavaAccountStateRoot(parentRoot tcommon.Hash, mark int) (tcomm
 			return tcommon.Hash{}, err
 		}
 		obj := s.getStateObject(addr)
-		if obj == nil {
+		if obj == nil || obj.deleted || obj.selfDestructed {
 			if err := tr.Delete(key); err != nil {
 				return tcommon.Hash{}, err
 			}

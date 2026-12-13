@@ -935,6 +935,11 @@ func (s *StateDB) storageJournalDomainChange(touch storageDomainJournalTouch) (*
 	if obj == nil || obj.deleted || obj.selfDestructed {
 		return nil, nil
 	}
+	if _, dirty := obj.dirtyStorage[touch.slot]; !dirty {
+		// Superseded in the same transaction by a physical ContractStorage row
+		// write (kvDirty); kvJournalDomainChange emits the authoritative change.
+		return nil, nil
+	}
 	value := obj.storage[touch.slot].value
 	nextExist := value != (tcommon.Hash{})
 	if touch.prevExist == nextExist && (!nextExist || touch.prev == value) {

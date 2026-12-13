@@ -41,6 +41,10 @@ func (s *StateDB) GetStateStrict(addr tcommon.Address, key tcommon.Hash) (tcommo
 			if _, current := lookupKVEntry(obj.kvDirty, domain, row); current {
 				return s.getAccountKVForDecoding(addr, domain, row)
 			}
+			if _, dirty := obj.dirtyStorage[key]; dirty {
+				slot := obj.storage[key]
+				return bytes.Clone(slot.value[:]), true, nil
+			}
 			if len(row) == tcommon.HashLength {
 				if slot, ok := obj.storage[key]; ok {
 					return bytes.Clone(slot.value[:]), true, nil

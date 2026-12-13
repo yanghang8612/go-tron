@@ -4090,6 +4090,32 @@ func (s *StateDB) ReplaceContractStorageForOverride(addr tcommon.Address, slots 
 func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
 	s.recordContractMetadataRead(addr)
 	obj := s.getOrCreateAccountForField(addr, TransactionAccountFieldExistence)
+	if len(obj.kvDirty) > 0 {
+		if rowKey, okKey := s.resolveStorageRowKeyForObject(obj, key); okKey {
+			if entry, ok := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, rowKey[:]); ok {
+				s.storageRowKeyScratch = rowKey
+				var err error
+				if value == (tcommon.Hash{}) {
+					if !entry.deleted {
+						err = s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], nil, false, false)
+					}
+				} else if entry.deleted || len(entry.val) != tcommon.HashLength || !bytes.Equal(entry.val, value[:]) {
+					s.storageRowValScratch = value
+					err = s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, false)
+				}
+				if err != nil {
+					return
+				}
+				if len(obj.dirtyStorage) > 0 {
+					s.clearConflictingDirtyStorageSlot(obj, key)
+				}
+				if s.shouldCaptureStoragePreimages() {
+					s.recordStoragePreimage(addr, obj.accountKVGeneration, rowKey[:], key)
+				}
+				return
+			}
+		}
+	}
 	prev, prevExists, cached := obj.getStorageWithExist(key)
 	if !cached {
 		prev, prevExists = s.GetStateWithExist(addr, key)
@@ -4138,6 +4164,38 @@ func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
 	// flip to non-existent; record the address so the boundary scan can skip
 	// untouched objects. (Non-zero writes here are harmless no-ops there.)
 	s.txFinalizeDirty[addr] = struct{}{}
+}
+
+func (s *StateDB) clearConflictingDirtyStorageSlot(obj *stateObject, slot tcommon.Hash) {
+	if obj == nil || len(obj.dirtyStorage) == 0 {
+		return
+	}
+	prevOrigin, wasDirty := obj.dirtyStorage[slot]
+	if !wasDirty {
+		return
+	}
+	prevSlot, hadSlot := obj.storage[slot]
+	delete(obj.dirtyStorage, slot)
+	delete(obj.storage, slot)
+	s.journal.append(storageOverlayClearChange{
+		address:    obj.address,
+		key:        slot,
+		prevOrigin: prevOrigin,
+		prevSlot:   prevSlot,
+		hadSlot:    hadSlot,
+	})
+}
+
+func (s *StateDB) clearConflictingDirtyStorageByRowKey(obj *stateObject, rowKey tcommon.Hash) {
+	if obj == nil || len(obj.dirtyStorage) == 0 {
+		return
+	}
+	for slot := range obj.dirtyStorage {
+		resolved, ok := s.resolveStorageRowKeyForObject(obj, slot)
+		if ok && resolved == rowKey {
+			s.clearConflictingDirtyStorageSlot(obj, slot)
+		}
+	}
 }
 
 func (s *StateDB) storageRowKey(addr tcommon.Address, key tcommon.Hash) tcommon.Hash {
@@ -4269,11 +4327,7 @@ func (s *StateDB) GetContractMetadataBytes(addr tcommon.Address) ([]byte, bool, 
 		}
 		return data, true, nil
 	}
-	if hasFreshAccountKVGeneration(obj) {
-		recordFreshAccountKVPointReadsAvoided(1)
-		return nil, false, nil
-	}
-	data, ok, err := s.readAccountKVLatest(addr, obj.accountKVGeneration, kvdomains.ContractMetadata, contractMetaKVKey)
+	data, ok, err := s.getAccountKVForDecodingFromObject(obj, addr, kvdomains.ContractMetadata, contractMetaKVKey)
 	if err != nil || !ok {
 		return nil, ok, err
 	}
@@ -4294,6 +4348,7 @@ func (s *StateDB) SetContract(addr tcommon.Address, contract *contractpb.SmartCo
 	if obj.contractMeta != nil {
 		prevMeta = proto.Clone(obj.contractMeta).(*contractpb.SmartContract)
 	}
+	prevDirty := obj.contractMetaDirty
 	var encoded []byte
 	if contract != nil {
 		var err error
@@ -4308,8 +4363,9 @@ func (s *StateDB) SetContract(addr tcommon.Address, contract *contractpb.SmartCo
 		return
 	}
 	s.journal.append(contractMetaChange{
-		address:  addr,
-		prevMeta: prevMeta,
+		address:   addr,
+		prevMeta:  prevMeta,
+		prevDirty: prevDirty,
 	})
 	obj.contractMeta = nil
 	if contract != nil {
@@ -4496,6 +4552,7 @@ func (s *StateDB) SelfDestruct(addr tcommon.Address) {
 	if meta := s.GetContract(addr); meta != nil {
 		prevMeta = proto.Clone(meta).(*contractpb.SmartContract)
 	}
+	prevDirty := obj.contractMetaDirty
 	s.journalAccount(addr, obj)
 	s.journal.append(codeChange{
 		address:  addr,
@@ -4503,8 +4560,9 @@ func (s *StateDB) SelfDestruct(addr tcommon.Address) {
 		prevHash: obj.codeHash,
 	})
 	s.journal.append(contractMetaChange{
-		address:  addr,
-		prevMeta: prevMeta,
+		address:   addr,
+		prevMeta:  prevMeta,
+		prevDirty: prevDirty,
 	})
 	s.journal.append(selfDestructChange{
 		address: addr,
@@ -4543,6 +4601,7 @@ func (s *StateDB) DeleteAccount(addr tcommon.Address) {
 	if meta := s.GetContract(addr); meta != nil {
 		prevMeta = proto.Clone(meta).(*contractpb.SmartContract)
 	}
+	prevDirty := obj.contractMetaDirty
 	s.journalAccount(addr, obj)
 	s.journal.append(codeChange{
 		address:  addr,
@@ -4550,8 +4609,9 @@ func (s *StateDB) DeleteAccount(addr tcommon.Address) {
 		prevHash: obj.codeHash,
 	})
 	s.journal.append(contractMetaChange{
-		address:  addr,
-		prevMeta: prevMeta,
+		address:   addr,
+		prevMeta:  prevMeta,
+		prevDirty: prevDirty,
 	})
 	obj.code = nil
 	obj.codeHash = tcommon.Hash{}
@@ -5654,6 +5714,13 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 			s.changeSet = domainChangeSetCapture{scratch: s.changeSet.scratch}
 		}()
 	}
+	preCommitPreimageLen := len(s.storagePreimages)
+	defer func() {
+		if retErr != nil && len(s.storagePreimages) > preCommitPreimageLen {
+			clear(s.storagePreimages[preCommitPreimageLen:])
+			s.storagePreimages = s.storagePreimages[:preCommitPreimageLen]
+		}
+	}()
 	plans, err := s.dirtyAccountCommitPlans()
 	if err != nil {
 		return tcommon.Hash{}, stats, err
@@ -5800,14 +5867,6 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 			return tcommon.Hash{}, stats, err
 		}
 	}
-	if err := s.flushStoragePreimages(); err != nil {
-		if scope != nil {
-			scope.discard()
-		} else {
-			s.clearLegacyStorageRowCache()
-		}
-		return tcommon.Hash{}, stats, err
-	}
 	mark(&stats.FlatFlush)
 
 	for _, plan := range plans {
@@ -5854,7 +5913,21 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 		// deferFold would otherwise make it return a zero root instead of
 		// folding. Re-arming per block keeps the async path correct while making
 		// any accidental sync commit fold normally.
-		s.capturedFold = &CapturedCommit{batch: touchBatch, identity: statedomains.CommitmentIdentity{BlockNum: opts.BlockNumber, BlockHash: opts.BlockHash, ParentHash: opts.ParentHash, TxNum: opts.CommitmentTxNum}}
+		var capturedPreimages []StoragePreimageRecord
+		var preimageCache *storagePreimageCache
+		var canonicalDisk ethdb.KeyValueWriter
+		if s.db != nil && s.db.storagePreimages != nil && len(s.storagePreimages) > 0 {
+			capturedPreimages = slices.Clone(s.storagePreimages)
+			preimageCache = s.db.storagePreimages
+			canonicalDisk = s.db.DiskDB()
+		}
+		s.capturedFold = &CapturedCommit{
+			batch:            touchBatch,
+			identity:         statedomains.CommitmentIdentity{BlockNum: opts.BlockNumber, BlockHash: opts.BlockHash, ParentHash: opts.ParentHash, TxNum: opts.CommitmentTxNum},
+			storagePreimages: capturedPreimages,
+			preimageCache:    preimageCache,
+			canonicalDisk:    canonicalDisk,
+		}
 		if scope != nil && scope.atomicBuffer != nil {
 			scope.atomicPending = true
 			s.capturedFold.privateScope = scope
@@ -5873,7 +5946,8 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	if touchBatch != nil {
 		touchUpdates = touchBatch.updates
 	}
-	root, err := statedomains.ApplyMuHashCommitment(s.accountKVIndex(), touchUpdates, statedomains.CommitmentIdentity{BlockNum: opts.BlockNumber, BlockHash: opts.BlockHash, ParentHash: opts.ParentHash, TxNum: opts.CommitmentTxNum})
+	commitTarget := s.accountKVIndex()
+	root, err := statedomains.ApplyMuHashCommitment(commitTarget, touchUpdates, statedomains.CommitmentIdentity{BlockNum: opts.BlockNumber, BlockHash: opts.BlockHash, ParentHash: opts.ParentHash, TxNum: opts.CommitmentTxNum})
 	touchBatch.release()
 	if err != nil {
 		if scope != nil {
@@ -5883,6 +5957,27 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 		}
 		return tcommon.Hash{}, stats, err
 	}
+	var preimageToWrite []pendingStoragePreimageWrite
+	var preimageDedupHits int
+	usePreimageCache := false
+	hasPreimages := s.db != nil && s.db.storagePreimages != nil && len(s.storagePreimages) > 0
+	if hasPreimages {
+		immediateFlushToCanonicalDisk := scope != nil && scope.atomicBuffer != nil &&
+			(opts.FlushLatestDomain == nil || scope.flushRequested) &&
+			scope.atomicBase == s.db.DiskDB()
+		directCanonicalDisk := (scope == nil || scope.atomicBuffer == nil) &&
+			commitTarget == s.db.DiskDB()
+		usePreimageCache = immediateFlushToCanonicalDisk || directCanonicalDisk
+		preimageToWrite, preimageDedupHits = s.db.storagePreimages.prepareFlush(s.storagePreimages, usePreimageCache)
+		if err = writeStoragePreimageRecords(commitTarget, s.storagePreimages, preimageToWrite); err != nil {
+			if scope != nil {
+				scope.discard()
+			} else {
+				s.clearLegacyStorageRowCache()
+			}
+			return tcommon.Hash{}, stats, err
+		}
+	}
 	if scope != nil && scope.atomicBuffer != nil {
 		scope.atomicReady = true
 		if opts.FlushLatestDomain == nil || scope.flushRequested {
@@ -5891,6 +5986,9 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 				return tcommon.Hash{}, stats, err
 			}
 		}
+	}
+	if hasPreimages {
+		s.db.storagePreimages.recordFlushed(preimageToWrite, preimageDedupHits, usePreimageCache)
 	}
 	s.originRoot = ethcommon.Hash(root)
 	s.resetJournal()
@@ -5913,8 +6011,11 @@ type CapturedCommit struct {
 	batch    *commitmentUpdateBatch
 	// Only bare-store captures retain a scope. Their owner must join Fold
 	// before another Commit/Flush/Close; canonical captures are fully severed.
-	privateScope *CommitScope
-	privateLayer blockbuffer.InflightHandle
+	privateScope     *CommitScope
+	privateLayer     blockbuffer.InflightHandle
+	storagePreimages []StoragePreimageRecord
+	preimageCache    *storagePreimageCache
+	canonicalDisk    ethdb.KeyValueWriter
 }
 
 // Fold runs the captured commitment fold against index and returns the root.
@@ -5936,6 +6037,10 @@ func (c *CapturedCommit) Fold(index statedomains.CommitmentDB) (tcommon.Hash, er
 		}
 	}
 	root, err := statedomains.ApplyMuHashCommitment(index, c.batch.updates, c.identity)
+	if err == nil && len(c.storagePreimages) > 0 && c.preimageCache != nil {
+		useCache := c.canonicalDisk != nil && index == c.canonicalDisk
+		err = c.preimageCache.flushRecords(index, c.storagePreimages, useCache)
+	}
 	if err == nil && c.privateScope != nil {
 		c.privateScope.atomicPending = false
 		c.privateScope.atomicReady = true
@@ -5954,6 +6059,9 @@ func (c *CapturedCommit) Release() {
 	}
 	c.batch.release()
 	c.batch = nil
+	c.storagePreimages = nil
+	c.preimageCache = nil
+	c.canonicalDisk = nil
 	if c.privateScope != nil {
 		c.privateScope.discard()
 		c.privateScope = nil
@@ -6512,6 +6620,7 @@ func (s *StateDB) journalAccountScalars(addr tcommon.Address, obj *stateObject) 
 	change.address = addr
 	change.prevProto = obj.accountProto
 	change.prevProtoLoaded = obj.accountProtoLoaded
+	change.accountType = pb.Type
 	change.balance = pb.Balance
 	change.allowance = pb.Allowance
 	change.latestWithdrawTime = pb.LatestWithdrawTime

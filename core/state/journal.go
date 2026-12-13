@@ -117,6 +117,7 @@ type accountScalarChange struct {
 	// reverts back to the original durable envelope bytes.
 	prevProtoLoaded bool
 
+	accountType        corepb.AccountType
 	balance            int64
 	allowance          int64
 	latestWithdrawTime int64
@@ -140,6 +141,7 @@ func (e *accountScalarChange) revert(stateObjects map[tcommon.Address]*stateObje
 		return
 	}
 	pb := obj.account.Proto()
+	pb.Type = e.accountType
 	pb.Balance = e.balance
 	pb.Allowance = e.allowance
 	pb.LatestWithdrawTime = e.latestWithdrawTime
@@ -258,6 +260,31 @@ func (e *storageChange) revert(stateObjects map[tcommon.Address]*stateObject, _ 
 	}
 }
 
+// storageOverlayClearChange restores a logical dirtyStorage/storage slot that
+// was cleared when a physical ContractStorage row write superseded it in the
+// same block.
+type storageOverlayClearChange struct {
+	address    tcommon.Address
+	key        tcommon.Hash
+	prevOrigin storageOrigin
+	prevSlot   storageSlot
+	hadSlot    bool
+}
+
+func (e storageOverlayClearChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
+	obj := stateObjects[e.address]
+	if obj == nil {
+		return
+	}
+	obj.recordDirtyStorageOrigin(e.key, e.prevOrigin)
+	if e.hadSlot {
+		obj.cacheStorageSlot(e.key, e.prevSlot)
+	} else {
+		delete(obj.storage, e.key)
+	}
+	obj.markDirty()
+}
+
 // codeChange records a code change for revert.
 type codeChange struct {
 	address    tcommon.Address
@@ -284,21 +311,25 @@ func (e codeChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[
 
 // contractMetaChange records a contract metadata change for revert.
 type contractMetaChange struct {
-	address  tcommon.Address
-	prevMeta *contractpb.SmartContract
+	address   tcommon.Address
+	prevMeta  *contractpb.SmartContract
+	prevDirty bool
 }
 
 func (e contractMetaChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
 	obj := stateObjects[e.address]
 	if obj == nil {
-		if e.prevMeta == nil {
+		if e.prevMeta == nil && !e.prevDirty {
 			return
 		}
 		obj = newEmptyStateObject(e.address)
 		stateObjects[e.address] = obj
 	}
 	obj.contractMeta = e.prevMeta
-	obj.contractMetaDirty = e.prevMeta != nil
+	obj.contractMetaDirty = e.prevDirty
+	obj.contractRuntime = ContractRuntimeMetadata{}
+	obj.contractRuntimeLoaded = false
+	obj.contractRuntimeExists = false
 	obj.invalidateStorageKeyLayout()
 }
 
@@ -326,6 +357,27 @@ type kvChange struct {
 // contractMetadataKVChange keeps SetContract's physical undo/history bytes
 // under the same typed speculative write cell as its materialized protobuf.
 type contractMetadataKVChange struct{ kvChange }
+
+func (e contractMetadataKVChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
+	obj := stateObjects[e.address]
+	if obj == nil {
+		return
+	}
+	if e.hadEntry {
+		obj.setKVDirty(e.mapKey, e.prevEntry)
+	} else {
+		delete(obj.kvDirty, e.mapKey)
+	}
+	// Physical KV undo owns the authoritative before-image (a caller may have
+	// mutated GetContract's returned protobuf pointer in place before calling
+	// SetContract). Drop the cached protobuf so the next reader reloads from
+	// the restored kvDirty/durable state, while preserving contractMetaDirty
+	// when the reverted state is an uncommitted nil/delete tombstone.
+	invalidateAccountKVMaterialization(obj, kvdomains.ContractMetadata)
+	if e.hadEntry && e.prevEntry.deleted {
+		obj.contractMetaDirty = true
+	}
+}
 
 func (e *kvChange) release() {
 	*e = kvChange{}

@@ -107,8 +107,54 @@ func invalidateAccountKVMaterialization(obj *stateObject, domain kvdomains.KVDom
 	for _, candidate := range accountAuxDomains {
 		if domain == candidate {
 			obj.accountMapsLoaded = false
+			if isTRC10BalanceDomain(domain) {
+				clearTRC10PointCache(obj)
+			}
 			return
 		}
+	}
+}
+
+// clearCleanSplitDomainCaches resets every split-domain materialization flag,
+// point cache, raw pre-image cache, and derived sub-proto field on obj.
+// Authoritative local writes live in obj.kvDirty, so clearing derived caches
+// forces subsequent reads to re-merge obj.kvDirty -> transactionVersionedReader
+// -> durable latest state without losing any local dirty write.
+func clearCleanSplitDomainCaches(obj *stateObject) {
+	if obj == nil {
+		return
+	}
+	var pb *corepb.Account
+	if obj.account != nil {
+		pb = obj.account.Proto()
+	}
+	obj.accountMapsLoaded = false
+	clearAccountAuxProto(pb)
+	clearTRC10PointCache(obj)
+
+	obj.accountPermissionsLoaded = false
+	clearAccountPermissionProto(pb)
+	clearAccountPermissionCaches(obj)
+
+	obj.accountVotesLoaded = false
+	clearAccountVotesProto(pb)
+
+	obj.accountStakeV2Loaded = false
+	clearAccountStakeV2Proto(pb)
+	clearAccountFrozenV2PointCache(obj)
+
+	obj.accountFrozenSupplyLoaded = false
+	clearAccountFrozenSupplyProto(pb)
+
+	obj.accountResourceLoaded = false
+	clearAccountResourceProto(pb)
+	clearAccountResourceRawCache(obj)
+
+	clearAccountFrozenBandwidthCache(obj)
+
+	obj.accountTronPowerLoaded = false
+	if pb != nil {
+		pb.TronPower = nil
 	}
 }
 
@@ -219,12 +265,16 @@ func (s *StateDB) accountAuxValue(addr tcommon.Address, domain kvdomains.KVDomai
 			decoded, err := decodeAccountAuxInt64(entry.val)
 			return decoded, true, err
 		}
-		if value, exists, cached := trc10PointValue(obj, domain, key); cached {
-			return value, exists, nil
+		if s.transactionVersionedReader == nil {
+			if value, exists, cached := trc10PointValue(obj, domain, key); cached {
+				return value, exists, nil
+			}
 		}
 		if hasFreshAccountKVGeneration(obj) {
 			recordFreshAccountKVPointReadsAvoided(1)
-			cacheTRC10PointValue(obj, domain, key, 0, false)
+			if s.transactionVersionedReader == nil {
+				cacheTRC10PointValue(obj, domain, key, 0, false)
+			}
 			return 0, false, nil
 		}
 		value, exists, err := s.readAccountKVLatestForDecoding(addr, obj.accountKVGeneration, domain, key)
@@ -232,14 +282,18 @@ func (s *StateDB) accountAuxValue(addr tcommon.Address, domain kvdomains.KVDomai
 			return 0, false, err
 		}
 		if !exists {
-			cacheTRC10PointValue(obj, domain, key, 0, false)
+			if s.transactionVersionedReader == nil {
+				cacheTRC10PointValue(obj, domain, key, 0, false)
+			}
 			return 0, false, nil
 		}
 		decoded, err := decodeAccountAuxInt64(value)
 		if err != nil {
 			return 0, true, err
 		}
-		cacheTRC10PointValue(obj, domain, key, decoded, true)
+		if s.transactionVersionedReader == nil {
+			cacheTRC10PointValue(obj, domain, key, decoded, true)
+		}
 		return decoded, true, nil
 	}
 	raw, ok, err := s.getAccountKVForDecoding(addr, domain, key)
@@ -260,7 +314,7 @@ func (s *StateDB) setAccountAuxValue(addr tcommon.Address, domain kvdomains.KVDo
 		}
 	}()
 	encoded := encodeAccountAuxInt64(value)
-	if obj := s.stateObjects[addr]; isTRC10BalanceDomain(domain) && obj != nil {
+	if obj := s.stateObjects[addr]; s.transactionVersionedReader == nil && isTRC10BalanceDomain(domain) && obj != nil {
 		if previous, exists, cached := trc10PointValue(obj, domain, key); cached {
 			var previousEncoded []byte
 			if exists {
@@ -311,7 +365,7 @@ func (s *StateDB) setAccountAuxValueUnconditional(addr tcommon.Address, domain k
 }
 
 func (s *StateDB) materializeAccountAux(obj *stateObject) (err error) {
-	if obj == nil || obj.account == nil || obj.accountMapsLoaded {
+	if obj == nil || obj.account == nil || (obj.accountMapsLoaded && s.transactionVersionedReader == nil) {
 		return nil
 	}
 	defer func() {
@@ -335,7 +389,9 @@ func (s *StateDB) materializeAccountAux(obj *stateObject) (err error) {
 			return err
 		}
 	}
-	obj.accountMapsLoaded = true
+	if s.transactionVersionedReader == nil {
+		obj.accountMapsLoaded = true
+	}
 	return nil
 }
 

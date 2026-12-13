@@ -39,7 +39,7 @@ func (s *StateDB) materializeAccountResource(obj *stateObject) (err error) {
 	// dependency even when the protobuf row is already materialized so every
 	// transaction receives the same read set as a cold lookup.
 	s.recordAccountKVRead(obj.address, kvdomains.AccountResourceAux, accountResourceKey)
-	if obj.accountResourceLoaded {
+	if obj.accountResourceLoaded && s.transactionVersionedReader == nil {
 		return nil
 	}
 	pb := obj.account.Proto()
@@ -62,7 +62,9 @@ func (s *StateDB) materializeAccountResource(obj *stateObject) (err error) {
 			obj.accountResourceRawLoaded = true
 		}
 	}
-	obj.accountResourceLoaded = true
+	if s.transactionVersionedReader == nil {
+		obj.accountResourceLoaded = true
+	}
 	return nil
 }
 
@@ -70,22 +72,27 @@ func (s *StateDB) writeAccountResource(obj *stateObject) error {
 	if obj == nil || obj.account == nil {
 		return nil
 	}
+	prevLoaded := obj.accountResourceRawLoaded && s.transactionVersionedReader == nil
 	resource := obj.account.Proto().AccountResource
 	if resource == nil {
-		if err := s.deleteAccountKVForObjectWithPrev(obj, kvdomains.AccountResourceAux, accountResourceKey, obj.accountResourceRaw, obj.accountResourceRawExists, obj.accountResourceRawLoaded); err != nil {
+		if err := s.deleteAccountKVForObjectWithPrev(obj, kvdomains.AccountResourceAux, accountResourceKey, obj.accountResourceRaw, obj.accountResourceRawExists, prevLoaded); err != nil {
 			return err
 		}
-		obj.accountResourceLoaded = true
+		if s.transactionVersionedReader == nil {
+			obj.accountResourceLoaded = true
+		}
 		return nil
 	}
 	value, err := appendAccountResource(s.accountRowMarshalScratch[:0], resource)
 	if err != nil {
 		return err
 	}
-	if err := s.setAccountKVForObjectWithPrev(obj, kvdomains.AccountResourceAux, accountResourceKey, value, true, obj.accountResourceRaw, obj.accountResourceRawExists, obj.accountResourceRawLoaded); err != nil {
+	if err := s.setAccountKVForObjectWithPrev(obj, kvdomains.AccountResourceAux, accountResourceKey, value, true, obj.accountResourceRaw, obj.accountResourceRawExists, prevLoaded); err != nil {
 		return err
 	}
-	obj.accountResourceLoaded = true
+	if s.transactionVersionedReader == nil {
+		obj.accountResourceLoaded = true
+	}
 	return nil
 }
 
@@ -139,7 +146,7 @@ func (s *StateDB) accountFrozenBandwidthForLimit(obj *stateObject, includeV2 boo
 	var frozenV2, acquiredV2 int64
 	if includeV2 {
 		acquiredV2 = acct.AcquiredDelegatedFrozenV2BalanceForBandwidth()
-		if obj.accountStakeV2Loaded {
+		if obj.accountStakeV2Loaded && s.transactionVersionedReader == nil {
 			s.recordAccountKVRead(obj.address, kvdomains.AccountFrozenV2Aux, accountFrozenV2Key(corepb.ResourceCode_BANDWIDTH))
 			frozenV2 = acct.GetFrozenV2Amount(corepb.ResourceCode_BANDWIDTH)
 		} else {
@@ -188,7 +195,7 @@ func (s *StateDB) accountFrozenEnergyForLimit(obj *stateObject, includeV2 bool) 
 	var frozenV2Energy, acquiredV2Energy int64
 	if includeV2 {
 		acquiredV2Energy = acct.AcquiredDelegatedFrozenV2BalanceForEnergy()
-		if obj.accountStakeV2Loaded {
+		if obj.accountStakeV2Loaded && s.transactionVersionedReader == nil {
 			s.recordAccountKVRead(obj.address, kvdomains.AccountFrozenV2Aux, accountFrozenV2Key(corepb.ResourceCode_ENERGY))
 			frozenV2Energy = acct.GetFrozenV2Amount(corepb.ResourceCode_ENERGY)
 		} else {

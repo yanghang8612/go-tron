@@ -195,8 +195,14 @@ func writeOptimizedStorage(s *StateDB, addr tcommon.Address, slot tcommon.Hash, 
 			return err
 		}
 	}
-	if s.shouldCaptureStoragePreimages() {
-		if obj := s.stateObjects[addr]; obj != nil {
+	if obj := s.stateObjects[addr]; obj != nil {
+		if len(obj.dirtyStorage) > 0 {
+			s.clearConflictingDirtyStorageSlot(obj, slot)
+			if !preserveLegacy {
+				s.clearConflictingDirtyStorageByRowKey(obj, legacy)
+			}
+		}
+		if s.shouldCaptureStoragePreimages() {
 			s.recordStoragePreimage(addr, obj.accountKVGeneration, key, slot)
 			if !preserveLegacy {
 				s.recordStoragePreimage(addr, obj.accountKVGeneration, legacy[:], slot)
@@ -458,6 +464,12 @@ func (c *LegacyTVMStorageCommitter) writeRow(slot tcommon.Hash, recordSlot bool,
 		if err != nil {
 			return err
 		}
+		if len(obj.dirtyStorage) > 0 {
+			if recordSlot {
+				s.clearConflictingDirtyStorageSlot(obj, slot)
+			}
+			s.clearConflictingDirtyStorageByRowKey(obj, key)
+		}
 		if recordSlot && s.shouldCaptureStoragePreimages() {
 			s.recordStoragePreimage(c.addr, obj.accountKVGeneration, key[:], slot)
 		}
@@ -505,6 +517,12 @@ func (c *LegacyTVMStorageCommitter) writeRow(slot tcommon.Hash, recordSlot bool,
 	if err != nil {
 		return err
 	}
+	if len(obj.dirtyStorage) > 0 {
+		if recordSlot {
+			s.clearConflictingDirtyStorageSlot(obj, slot)
+		}
+		s.clearConflictingDirtyStorageByRowKey(obj, key)
+	}
 	if recordSlot && s.shouldCaptureStoragePreimages() {
 		s.recordStoragePreimage(c.addr, obj.accountKVGeneration, key[:], slot)
 	}
@@ -523,57 +541,78 @@ func (s *StateDB) WriteLegacyTVMStorageRow(addr tcommon.Address, key, value tcom
 		if obj == nil {
 			return s.Error()
 		}
+		var err error
 		if before != nil {
-			return s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], before, true, true)
-		}
-		if s.transactionVersionedReader == nil && !hasFreshAccountKVGeneration(obj) {
+			err = s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], before, true, true)
+		} else if s.transactionVersionedReader == nil && !hasFreshAccountKVGeneration(obj) {
 			if obj.overrideClearedStorage {
-				return s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], nil, false, true)
-			}
-			if cached, ok := obj.legacyStorageRows[key]; ok {
+				err = s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], nil, false, true)
+			} else if cached, ok := obj.legacyStorageRows[key]; ok {
 				if !cached.hot {
 					cached.hot = true
 					obj.legacyStorageRows[key] = cached
 				}
 				if !cached.exists {
-					return s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], nil, false, true)
-				}
-				if cached.before32 {
+					err = s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], nil, false, true)
+				} else if cached.before32 {
 					prev := cached.value
-					return s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], prev[:], true, true)
+					err = s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], prev[:], true, true)
+				} else {
+					err = s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], cached.beforeNon32, true, true)
 				}
-				return s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], cached.beforeNon32, true, true)
+			} else {
+				err = s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], nil, false, false)
 			}
+		} else {
+			err = s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], nil, false, false)
 		}
-		return s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], nil, false, false)
+		if err != nil {
+			return err
+		}
+		if len(obj.dirtyStorage) > 0 {
+			s.clearConflictingDirtyStorageByRowKey(obj, key)
+		}
+		return nil
 	}
 	s.storageRowValScratch = value
+	var obj *stateObject
+	var err error
 	if before != nil {
-		obj := s.getOrCreateAccountForField(addr, TransactionAccountFieldExistence)
-		return s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, before, true, true)
-	}
-	if s.transactionVersionedReader == nil {
-		obj := s.getOrCreateAccountForField(addr, TransactionAccountFieldExistence)
+		obj = s.getOrCreateAccountForField(addr, TransactionAccountFieldExistence)
+		err = s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, before, true, true)
+	} else if s.transactionVersionedReader == nil {
+		obj = s.getOrCreateAccountForField(addr, TransactionAccountFieldExistence)
 		if !hasFreshAccountKVGeneration(obj) {
 			if obj.overrideClearedStorage {
-				return s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, true)
-			}
-			if cached, ok := obj.legacyStorageRows[key]; ok {
+				err = s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, true)
+			} else if cached, ok := obj.legacyStorageRows[key]; ok {
 				if !cached.hot {
 					cached.hot = true
 					obj.legacyStorageRows[key] = cached
 				}
 				if !cached.exists {
-					return s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, true)
-				}
-				if cached.before32 {
+					err = s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, true)
+				} else if cached.before32 {
 					prev := cached.value
-					return s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, prev[:], true, true)
+					err = s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, prev[:], true, true)
+				} else {
+					err = s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, cached.beforeNon32, true, true)
 				}
-				return s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, cached.beforeNon32, true, true)
+			} else {
+				err = s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, false)
 			}
+		} else {
+			err = s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, false)
 		}
-		return s.setAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:], true, nil, false, false)
+	} else {
+		err = s.SetAccountKV(addr, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:])
+		obj = s.stateObjects[addr]
 	}
-	return s.SetAccountKV(addr, kvdomains.ContractStorage, s.storageRowKeyScratch[:], s.storageRowValScratch[:])
+	if err != nil {
+		return err
+	}
+	if obj != nil && len(obj.dirtyStorage) > 0 {
+		s.clearConflictingDirtyStorageByRowKey(obj, key)
+	}
+	return nil
 }
