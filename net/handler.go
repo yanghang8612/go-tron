@@ -1,6 +1,7 @@
 package net
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -1075,6 +1076,9 @@ func (h *TronHandler) OnPeerDisconnected(peer *p2p.Peer) {
 	if peerID != "" {
 		h.clearAdvFetchingForPeer(peerID)
 		h.failoverNextBlockFetchForPeer(peer)
+	}
+	if h.relay != nil {
+		h.relay.OnPeerDisconnected(peer)
 	}
 	// h.mu released before notifying syncService to avoid lock-order inversion
 	// (syncService.tryFindSyncPeer re-acquires h.mu via BestSyncCandidate).
@@ -2240,6 +2244,9 @@ func (h *TronHandler) Stop() {
 		close(h.quit)
 	})
 	h.lifecycleMu.Unlock()
+	if h.relay != nil {
+		h.relay.Stop()
+	}
 	h.wg.Wait()
 }
 
@@ -2821,9 +2828,17 @@ func (h *TronHandler) handleProtocolMessage(peer *p2p.Peer, code byte, payload [
 	case p2p.MsgInventory:
 		return h.handleInventory(peer, ps, payload)
 	case p2p.MsgPbftMsg:
+		if ps != nil && ps.rl != nil && !ps.rl.Allow(code) {
+			h.reportPeerRateLimited(ps, code, time.Now())
+			return true
+		}
 		h.pbftHandler.HandlePbftMsg(peer, payload)
 		return true
 	case p2p.MsgPbftCommitMsg:
+		if ps != nil && ps.rl != nil && !ps.rl.Allow(code) {
+			h.reportPeerRateLimited(ps, code, time.Now())
+			return true
+		}
 		h.pbftDataSync.HandleCommitMsg(peer, payload)
 		return true
 	default:
@@ -3100,55 +3115,74 @@ func (h *TronHandler) sendPbftCommitMessage(peer *p2p.Peer, ps *peerState, block
 	if db == nil {
 		return
 	}
+	blockNum := int64(block.Number())
+	blockHash := block.Hash()
 	var epoch int64
-	if commit := rawdb.ReadBlockSignData(db, int64(block.Number())); commit != nil {
+	if commit := rawdb.ReadBlockSignData(db, blockNum); commit != nil {
 		var raw corepb.PBFTMessage_Raw
-		if err := proto.Unmarshal(commit.GetData(), &raw); err == nil {
+		if err := proto.Unmarshal(commit.GetData(), &raw); err == nil &&
+			raw.GetDataType() == corepb.PBFTMessage_BLOCK &&
+			raw.GetViewN() == blockNum &&
+			bytes.Equal(raw.GetData(), blockHash[:]) {
 			epoch = raw.GetEpoch()
+			if data, err := proto.Marshal(commit); err == nil {
+				peerTrySend(peer, p2p.MsgPbftCommitMsg, data)
+			}
 		}
-		if data, err := proto.Marshal(commit); err == nil {
-			peer.Send(p2p.MsgPbftCommitMsg, data)
+	}
+	if epoch <= 0 {
+		if interval := h.chain.BufferedDPInt64("maintenance_time_interval"); interval > 0 {
+			epoch = (block.Timestamp()/interval + 1) * interval
 		}
-	} else if interval := h.chain.BufferedDPInt64("maintenance_time_interval"); interval > 0 {
-		epoch = (block.Timestamp()/interval + 1) * interval
 	}
 	if epoch <= 0 {
 		return
 	}
 	if ps != nil {
-		h.mu.Lock()
-		if epoch == ps.lastPbftEpochSent {
-			h.mu.Unlock()
+		h.mu.RLock()
+		alreadySent := epoch == ps.lastPbftEpochSent
+		if !alreadySent && ps.pbftEpochsSent != nil {
+			_, alreadySent = ps.pbftEpochsSent[epoch]
+		}
+		h.mu.RUnlock()
+		if alreadySent {
 			return
 		}
+	}
+	srl := rawdb.ReadSrSignData(db, epoch)
+	if srl == nil {
+		return
+	}
+	data, err := proto.Marshal(srl)
+	if err != nil {
+		return
+	}
+	if !peerTrySend(peer, p2p.MsgPbftCommitMsg, data) {
+		return
+	}
+	if ps != nil {
+		h.mu.Lock()
 		if ps.pbftEpochsSent == nil {
 			ps.pbftEpochsSent = make(map[int64]struct{})
 		}
-		if _, sent := ps.pbftEpochsSent[epoch]; sent {
-			h.mu.Unlock()
-			return
-		}
-		if len(ps.pbftEpochsSent) >= pbftEpochsSentMax {
-			var smallest int64
-			first := true
-			for k := range ps.pbftEpochsSent {
-				if first || k < smallest {
-					smallest = k
-					first = false
+		if _, sent := ps.pbftEpochsSent[epoch]; !sent {
+			if len(ps.pbftEpochsSent) >= pbftEpochsSentMax {
+				var smallest int64
+				first := true
+				for k := range ps.pbftEpochsSent {
+					if first || k < smallest {
+						smallest = k
+						first = false
+					}
+				}
+				if !first {
+					delete(ps.pbftEpochsSent, smallest)
 				}
 			}
-			if !first {
-				delete(ps.pbftEpochsSent, smallest)
-			}
+			ps.pbftEpochsSent[epoch] = struct{}{}
 		}
-		ps.pbftEpochsSent[epoch] = struct{}{}
 		ps.lastPbftEpochSent = epoch
 		h.mu.Unlock()
-	}
-	if srl := rawdb.ReadSrSignData(db, epoch); srl != nil {
-		if data, err := proto.Marshal(srl); err == nil {
-			peer.Send(p2p.MsgPbftCommitMsg, data)
-		}
 	}
 }
 

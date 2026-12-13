@@ -1,12 +1,14 @@
 package net
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/sha256"
 	"encoding/binary"
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -19,10 +21,12 @@ import (
 )
 
 const (
-	defaultMaxFastForwardNum      = 3
-	maxFastForwardPeersPerAddress = 5
-	fastForwardHelloWindow        = 5 * time.Minute
-	fastForwardReplayCacheMax     = 100
+	defaultMaxFastForwardNum       = 3
+	maxFastForwardPeersPerAddress  = 5
+	fastForwardHelloWindow         = 5 * time.Minute
+	fastForwardReplayCacheMax      = 100
+	defaultRelayDNSRefreshInterval = time.Minute
+	defaultRelayDNSTimeout         = 2 * time.Second
 )
 
 // RelayConfig configures java-tron SR Fast-Forward / RelayService behavior.
@@ -50,62 +54,191 @@ type RelayService struct {
 	fastForwardHosts     map[string]struct{}
 	fastForwardDomains   []string
 
-	mu            sync.Mutex
-	isMasterFn    func() bool
-	extraKeys     map[tcommon.Address]*ecdsa.PrivateKey
-	resolvedHosts map[string]struct{}
-	lastDNSLookup time.Time
-	replayCache   map[tcommon.Address]int64
+	ctx                context.Context
+	cancel             context.CancelFunc
+	lookupIPFn         func(ctx context.Context, host string) ([]net.IP, error)
+	dnsRefreshInterval time.Duration
+	dnsTimeout         time.Duration
+
+	mu                  sync.Mutex
+	isMasterFn          func() bool
+	extraKeys           map[tcommon.Address]*ecdsa.PrivateKey
+	resolvedByDomain    map[string][]string
+	resolvedSnapshot    atomic.Pointer[map[string]struct{}]
+	lastDNSLookupNanos  atomic.Int64
+	dnsRefreshing       atomic.Bool
+	stopped             atomic.Bool
+	stopOnce            sync.Once
+	dnsWG               sync.WaitGroup
+	replayCache         map[tcommon.Address]int64
+	trustedByHost       map[string]map[*p2p.Peer]tcommon.Address
+	dynamicTrustedHosts map[string]struct{}
+}
+
+func defaultRelayLookupIP(ctx context.Context, host string) ([]net.IP, error) {
+	return net.DefaultResolver.LookupIP(ctx, "ip", host)
 }
 
 // NewRelayService constructs a RelayService bound to chain and handler.
 func NewRelayService(chain *core.BlockChain, handler *TronHandler, cfg RelayConfig) *RelayService {
+	return newRelayServiceWithResolver(chain, handler, cfg, nil)
+}
+
+func newRelayServiceWithResolver(chain *core.BlockChain, handler *TronHandler, cfg RelayConfig, lookupFn func(ctx context.Context, host string) ([]net.IP, error)) *RelayService {
 	if cfg.MaxFastForwardNum <= 0 {
 		cfg.MaxFastForwardNum = defaultMaxFastForwardNum
 	}
 	if cfg.WitnessKey != nil && cfg.WitnessAddress == (tcommon.Address{}) {
 		cfg.WitnessAddress = crypto.PubkeyToAddress(&cfg.WitnessKey.PublicKey)
 	}
+	if lookupFn == nil {
+		lookupFn = defaultRelayLookupIP
+	}
 	endpoints := make(map[string]struct{}, len(cfg.FastForwardNodes))
 	hosts := make(map[string]struct{})
 	var domains []string
-	resolved := make(map[string]struct{})
 	for _, entry := range cfg.FastForwardNodes {
 		ep, hostOnly := normalizeRelayEndpoint(entry)
 		if ep != "" {
 			endpoints[ep] = struct{}{}
-			if h, p, err := net.SplitHostPort(ep); err == nil && net.ParseIP(h) == nil {
+			if h, _, err := net.SplitHostPort(ep); err == nil && net.ParseIP(h) == nil {
 				domains = append(domains, ep)
-				if ips, lerr := net.LookupIP(h); lerr == nil {
-					for _, ip := range ips {
-						resolved[net.JoinHostPort(ip.String(), p)] = struct{}{}
-					}
-				}
 			}
 		} else if hostOnly != "" {
 			hosts[hostOnly] = struct{}{}
 			if net.ParseIP(hostOnly) == nil {
 				domains = append(domains, hostOnly)
-				if ips, lerr := net.LookupIP(hostOnly); lerr == nil {
-					for _, ip := range ips {
-						resolved[ip.String()] = struct{}{}
-					}
-				}
 			}
 		}
 	}
-	return &RelayService{
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &RelayService{
 		chain:                chain,
 		handler:              handler,
 		cfg:                  cfg,
 		fastForwardEndpoints: endpoints,
 		fastForwardHosts:     hosts,
 		fastForwardDomains:   domains,
+		ctx:                  ctx,
+		cancel:               cancel,
+		lookupIPFn:           lookupFn,
+		dnsRefreshInterval:   defaultRelayDNSRefreshInterval,
+		dnsTimeout:           defaultRelayDNSTimeout,
 		isMasterFn:           cfg.IsMaster,
-		resolvedHosts:        resolved,
-		lastDNSLookup:        time.Now(),
+		resolvedByDomain:     make(map[string][]string, len(domains)),
 		replayCache:          make(map[tcommon.Address]int64),
+		trustedByHost:        make(map[string]map[*p2p.Peer]tcommon.Address),
+		dynamicTrustedHosts:  make(map[string]struct{}),
 	}
+	empty := make(map[string]struct{})
+	r.resolvedSnapshot.Store(&empty)
+	if len(domains) > 0 {
+		// Single bounded startup pre-warm; subsequent refreshes run asynchronously
+		// so handshake/readLoop goroutines never block on DNS.
+		r.refreshDNSOnce()
+	} else {
+		r.lastDNSLookupNanos.Store(time.Now().UnixNano())
+	}
+	return r
+}
+
+// Stop cancels any in-flight asynchronous DNS refreshes and waits for them to exit.
+func (r *RelayService) Stop() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.stopped.Store(true)
+	r.stopOnce.Do(func() {
+		if r.cancel != nil {
+			r.cancel()
+		}
+	})
+	r.mu.Unlock()
+	r.dnsWG.Wait()
+}
+
+func (r *RelayService) lookupDomainEntry(domainEntry string) ([]string, bool) {
+	timeout := r.dnsTimeout
+	if timeout <= 0 {
+		timeout = defaultRelayDNSTimeout
+	}
+	qctx, cancel := context.WithTimeout(r.ctx, timeout)
+	defer cancel()
+
+	lookup := r.lookupIPFn
+	if lookup == nil {
+		lookup = defaultRelayLookupIP
+	}
+	if h, p, err := net.SplitHostPort(domainEntry); err == nil && p != "" {
+		ips, lerr := lookup(qctx, h)
+		if lerr != nil || len(ips) == 0 {
+			return nil, false
+		}
+		out := make([]string, 0, len(ips))
+		for _, ip := range ips {
+			out = append(out, net.JoinHostPort(ip.String(), p))
+		}
+		return out, true
+	}
+	ips, lerr := lookup(qctx, domainEntry)
+	if lerr != nil || len(ips) == 0 {
+		return nil, false
+	}
+	out := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		out = append(out, ip.String())
+	}
+	return out, true
+}
+
+func (r *RelayService) refreshDNSOnce() {
+	updated := make(map[string][]string, len(r.fastForwardDomains))
+	for _, domainEntry := range r.fastForwardDomains {
+		if keys, ok := r.lookupDomainEntry(domainEntry); ok {
+			updated[domainEntry] = keys
+		}
+	}
+	r.mu.Lock()
+	if r.resolvedByDomain == nil {
+		r.resolvedByDomain = make(map[string][]string, len(r.fastForwardDomains))
+	}
+	for domainEntry, keys := range updated {
+		r.resolvedByDomain[domainEntry] = keys
+	}
+	// Rebuild immutable merged snapshot preserving last-known-good IPs for any
+	// domains that failed transiently in this refresh pass.
+	merged := make(map[string]struct{})
+	for _, keys := range r.resolvedByDomain {
+		for _, k := range keys {
+			merged[k] = struct{}{}
+		}
+	}
+	r.resolvedSnapshot.Store(&merged)
+	r.lastDNSLookupNanos.Store(time.Now().UnixNano())
+	r.mu.Unlock()
+}
+
+func (r *RelayService) triggerAsyncDNSRefresh() {
+	if r == nil || len(r.fastForwardDomains) == 0 {
+		return
+	}
+	if !r.dnsRefreshing.CompareAndSwap(false, true) {
+		return
+	}
+	r.mu.Lock()
+	if r.stopped.Load() {
+		r.mu.Unlock()
+		r.dnsRefreshing.Store(false)
+		return
+	}
+	r.dnsWG.Add(1)
+	r.mu.Unlock()
+	go func() {
+		defer r.dnsWG.Done()
+		defer r.dnsRefreshing.Store(false)
+		r.refreshDNSOnce()
+	}()
 }
 
 // SetMasterFunc wires a BackupManager.IsMaster predicate into RelayService so
@@ -261,64 +394,33 @@ func (r *RelayService) IsConfiguredRelayPeer(peer *p2p.Peer) bool {
 		}
 	}
 	if len(r.fastForwardDomains) > 0 {
-		matchResolved := func() bool {
+		refreshInterval := r.dnsRefreshInterval
+		if refreshInterval <= 0 {
+			refreshInterval = defaultRelayDNSRefreshInterval
+		}
+		last := r.lastDNSLookupNanos.Load()
+		if last == 0 || time.Since(time.Unix(0, last)) >= refreshInterval {
+			r.triggerAsyncDNSRefresh()
+		}
+		if snapPtr := r.resolvedSnapshot.Load(); snapPtr != nil {
+			resolved := *snapPtr
 			if ep != "" {
-				if _, ok := r.resolvedHosts[ep]; ok {
+				if _, ok := resolved[ep]; ok {
 					return true
 				}
 			}
 			if host != "" {
-				if _, ok := r.resolvedHosts[host]; ok {
+				if _, ok := resolved[host]; ok {
 					return true
 				}
 				if peer.Inbound() {
-					for resolvedKey := range r.resolvedHosts {
+					for resolvedKey := range resolved {
 						if normalizeRelayHost(resolvedKey) == host {
 							return true
 						}
 					}
 				}
 			}
-			return false
-		}
-		r.mu.Lock()
-		expired := time.Since(r.lastDNSLookup) >= time.Minute
-		if !expired && matchResolved() {
-			r.mu.Unlock()
-			return true
-		}
-		shouldRefresh := expired
-		if shouldRefresh {
-			r.lastDNSLookup = time.Now()
-		}
-		r.mu.Unlock()
-		if shouldRefresh {
-			fresh := make(map[string]struct{})
-			anySuccess := false
-			for _, domainEntry := range r.fastForwardDomains {
-				if h, p, err := net.SplitHostPort(domainEntry); err == nil && p != "" {
-					if ips, lerr := net.LookupIP(h); lerr == nil {
-						anySuccess = true
-						for _, ip := range ips {
-							fresh[net.JoinHostPort(ip.String(), p)] = struct{}{}
-						}
-					}
-				} else if ips, lerr := net.LookupIP(domainEntry); lerr == nil {
-					anySuccess = true
-					for _, ip := range ips {
-						fresh[ip.String()] = struct{}{}
-					}
-				}
-			}
-			r.mu.Lock()
-			if anySuccess {
-				// Replace superseded DNS answers so retired IPs do not keep
-				// relay classification indefinitely.
-				r.resolvedHosts = fresh
-			}
-			ok := matchResolved()
-			r.mu.Unlock()
-			return ok
 		}
 	}
 	return false
@@ -449,8 +551,71 @@ func (r *RelayService) OnRelayPeerAuthenticated(peer *p2p.Peer) {
 	if r == nil || !r.cfg.FastForward || peer == nil || r.handler == nil || r.handler.server == nil {
 		return
 	}
-	if host := normalizeRelayHost(peer.ID()); host != "" {
-		r.handler.server.AddTrustedHost(host)
+	host := normalizeRelayHost(peer.ID())
+	if host == "" {
+		return
+	}
+	var witnessAddr tcommon.Address
+	if ps := r.handler.lookupPeerState(peer); ps != nil {
+		r.handler.mu.RLock()
+		witnessAddr = ps.witnessAddr
+		r.handler.mu.RUnlock()
+	}
+	r.mu.Lock()
+	if r.trustedByHost == nil {
+		r.trustedByHost = make(map[string]map[*p2p.Peer]tcommon.Address)
+	}
+	if r.dynamicTrustedHosts == nil {
+		r.dynamicTrustedHosts = make(map[string]struct{})
+	}
+	if r.trustedByHost[host] == nil {
+		r.trustedByHost[host] = make(map[*p2p.Peer]tcommon.Address)
+	}
+	r.trustedByHost[host][peer] = witnessAddr
+	r.dynamicTrustedHosts[host] = struct{}{}
+	r.mu.Unlock()
+
+	r.handler.server.AddTrustedHost(host)
+}
+
+// OnPeerDisconnected revokes dynamic relay host trust when the last
+// authenticated relay peer on that host disconnects.
+func (r *RelayService) OnPeerDisconnected(peer *p2p.Peer) {
+	if r == nil || !r.cfg.FastForward || peer == nil || r.handler == nil || r.handler.server == nil {
+		return
+	}
+	host := normalizeRelayHost(peer.ID())
+	if host == "" {
+		return
+	}
+	shouldRevoke := false
+	r.mu.Lock()
+	if peers := r.trustedByHost[host]; peers != nil {
+		delete(peers, peer)
+		if len(peers) == 0 {
+			delete(r.trustedByHost, host)
+			delete(r.dynamicTrustedHosts, host)
+			shouldRevoke = true
+		}
+	}
+	r.mu.Unlock()
+	if !shouldRevoke {
+		return
+	}
+	// Defensive check against any other active relay peer sharing the host.
+	stillHasRelay := false
+	r.handler.mu.RLock()
+	for _, ps := range r.handler.peers {
+		if ps != nil && ps.peer != nil && ps.peer != peer && ps.isRelayPeer.Load() {
+			if normalizeRelayHost(ps.peer.ID()) == host {
+				stillHasRelay = true
+				break
+			}
+		}
+	}
+	r.handler.mu.RUnlock()
+	if !stillHasRelay {
+		r.handler.server.RemoveTrustedHost(host)
 	}
 }
 
@@ -512,8 +677,9 @@ func (r *RelayService) BroadcastBlock(block *types.Block) {
 		return
 	}
 	for _, ps := range dest {
-		ps.recordAdvSpread(corepb.Inventory_BLOCK, []tcommon.Hash{blockHash})
-		ps.peer.Send(p2p.MsgBlock, payload)
+		if peerTrySend(ps.peer, p2p.MsgBlock, payload) {
+			ps.recordAdvSpread(corepb.Inventory_BLOCK, []tcommon.Hash{blockHash})
+		}
 	}
 }
 
@@ -536,6 +702,8 @@ func (r *RelayService) OnMaintenance(_ *types.Block, activeWitnesses []tcommon.A
 
 	if r.cfg.FastForward {
 		var toDisconnect []*p2p.Peer
+		toDisconnectSet := make(map[*p2p.Peer]struct{})
+		connectedRelayPeers := make(map[*p2p.Peer]struct{})
 		revokedHosts := make(map[string]struct{})
 		stillTrustedHosts := make(map[string]bool)
 
@@ -544,6 +712,7 @@ func (r *RelayService) OnMaintenance(_ *types.Block, activeWitnesses []tcommon.A
 			if ps == nil || ps.peer == nil || !ps.isRelayPeer.Load() {
 				continue
 			}
+			connectedRelayPeers[ps.peer] = struct{}{}
 			host := normalizeRelayHost(ps.peer.ID())
 			if _, ok := activeSet[ps.witnessAddr]; ok {
 				if host != "" {
@@ -552,11 +721,39 @@ func (r *RelayService) OnMaintenance(_ *types.Block, activeWitnesses []tcommon.A
 				continue
 			}
 			toDisconnect = append(toDisconnect, ps.peer)
+			toDisconnectSet[ps.peer] = struct{}{}
 			if host != "" {
 				revokedHosts[host] = struct{}{}
 			}
 		}
 		r.handler.mu.RUnlock()
+
+		// Reconcile tracked dynamic trusted hosts against both active witnesses
+		// and currently connected relay peers so offline/rotated witnesses cannot
+		// retain permanent dynamic trust bypass.
+		r.mu.Lock()
+		for host := range r.dynamicTrustedHosts {
+			peers := r.trustedByHost[host]
+			for p, wAddr := range peers {
+				_, isConnected := connectedRelayPeers[p]
+				_, disconnecting := toDisconnectSet[p]
+				_, isActive := activeSet[wAddr]
+				if !isConnected || disconnecting || p.IsClosed() || (wAddr != (tcommon.Address{}) && !isActive) {
+					delete(peers, p)
+				}
+			}
+			if len(peers) == 0 {
+				delete(r.trustedByHost, host)
+				delete(r.dynamicTrustedHosts, host)
+				if !stillTrustedHosts[host] {
+					revokedHosts[host] = struct{}{}
+				}
+			} else if !stillTrustedHosts[host] {
+				// Any remaining tracked peer is connected and active.
+				stillTrustedHosts[host] = true
+			}
+		}
+		r.mu.Unlock()
 
 		for _, peer := range toDisconnect {
 			r.handler.disconnectPeer(peer, corepb.ReasonCode_NOT_WITNESS)

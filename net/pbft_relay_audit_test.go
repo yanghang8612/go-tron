@@ -1,0 +1,770 @@
+package net
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"errors"
+	stdnet "net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
+	ethcrypto "github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb"
+	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core"
+	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/state"
+	"github.com/tronprotocol/go-tron/core/txpool"
+	"github.com/tronprotocol/go-tron/crypto"
+	"github.com/tronprotocol/go-tron/p2p"
+	"github.com/tronprotocol/go-tron/params"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
+)
+
+// faultInjectDB wraps an ethdb.Database to inject failures on Put and/or Batch.Write.
+type faultInjectDB struct {
+	ethdb.Database
+	failPut   atomic.Bool
+	failBatch atomic.Bool
+}
+
+type faultInjectBatch struct {
+	ethdb.Batch
+	db *faultInjectDB
+}
+
+func (db *faultInjectDB) Put(key, value []byte) error {
+	if db.failPut.Load() {
+		return errors.New("injected put error")
+	}
+	return db.Database.Put(key, value)
+}
+
+func (db *faultInjectDB) NewBatch() ethdb.Batch {
+	return &faultInjectBatch{Batch: db.Database.NewBatch(), db: db}
+}
+
+func (db *faultInjectDB) NewBatchWithSize(size int) ethdb.Batch {
+	return &faultInjectBatch{Batch: db.Database.NewBatchWithSize(size), db: db}
+}
+
+func (b *faultInjectBatch) Write() error {
+	if b.db.failBatch.Load() {
+		return errors.New("injected batch write error")
+	}
+	return b.Batch.Write()
+}
+
+// NET-02: Forged !verified 0x14 packets must never evict verified cache entries,
+// out-of-window packets are dropped before ecrecover, and duplicate 0x14/0x34
+// payloads hit pre-ecrecover dedup while legitimate 27-SR bursts pass rate limits.
+func TestNET02_PbftCommitCacheProtectionDedupAndRateLimit(t *testing.T) {
+	h, bc := makeDataSyncHandler(t)
+	h.SetAgreeNodeCount(1)
+
+	validKey, _ := ethcrypto.GenerateKey()
+	validAddr := crypto.PubkeyToAddress(&validKey.PublicKey)
+	forgedKey, _ := ethcrypto.GenerateKey()
+	rawdb.WriteShuffledWitnesses(bc.DB(), []tcommon.Address{validAddr})
+
+	dp := bc.DynProps()
+	dp.Set("next_maintenance_time", 100_000_000)
+	dp.Set("maintenance_time_interval", 21_600_000)
+	bc.SetDynPropsCacheForTest(dp)
+
+	// 1) Insert 200 verified BLOCK entries and 50 verified SRL entries.
+	const verifiedBlocks = pbftCommitCacheMaxSize
+	for i := int64(1); i <= verifiedBlocks; i++ {
+		hash := bytes.Repeat([]byte{byte(i)}, 32)
+		payload, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{validKey}, i, 100_000_000, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, hash)
+		h.HandleCommitMsg(nil, payload)
+	}
+	for i := int64(1); i <= 50; i++ {
+		ep := int64(100_000_000) + i*1000
+		payload, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{validKey}, ep, ep, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_SRL, []byte("srl"))
+		h.HandleCommitMsg(nil, payload)
+	}
+
+	// Flood 300 forged (!verified) BLOCK entries and 300 forged SRL entries with distinct keys.
+	for i := int64(1); i <= 300; i++ {
+		hash := bytes.Repeat([]byte{byte(i)}, 32)
+		blkP, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{forgedKey}, verifiedBlocks+i, 100_000_000, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, hash)
+		h.HandleCommitMsg(nil, blkP)
+
+		ep := int64(100_000_000) + (100+i)*1000
+		srlP, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{forgedKey}, ep, ep, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_SRL, []byte("forged"))
+		h.HandleCommitMsg(nil, srlP)
+	}
+
+	h.mu.Lock()
+	for i := int64(1); i <= verifiedBlocks; i++ {
+		e := h.blockCache[i]
+		if e == nil || !e.verified {
+			h.mu.Unlock()
+			t.Fatalf("verified blockCache entry %d was evicted/corrupted by forged flood", i)
+		}
+	}
+	for i := int64(1); i <= 50; i++ {
+		ep := int64(100_000_000) + i*1000
+		e := h.srlCache[ep]
+		if e == nil || !e.verified {
+			h.mu.Unlock()
+			t.Fatalf("verified srlCache entry %d was evicted/corrupted by forged flood", ep)
+		}
+	}
+	unvSRL := 0
+	for _, e := range h.srlCache {
+		if !e.verified {
+			unvSRL++
+		}
+	}
+	h.mu.Unlock()
+	if unvSRL > pbftCommitUnverifiedMaxSize {
+		t.Fatalf("unverified srlCache count = %d, want <= %d", unvSRL, pbftCommitUnverifiedMaxSize)
+	}
+
+	// 2) Out-of-window viewN / epoch rejected BEFORE validPbftSign.
+	callsBefore := h.validSignCalls.Load()
+	farBlk, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{forgedKey}, 100_000, 100_000_000, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, make([]byte, 32))
+	h.HandleCommitMsg(nil, farBlk)
+	farSRL, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{forgedKey}, 1_000_000_000, 1_000_000_000, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_SRL, []byte("far"))
+	h.HandleCommitMsg(nil, farSRL)
+	if got := h.validSignCalls.Load(); got != callsBefore {
+		t.Fatalf("out-of-window 0x14 invoked validPbftSign: before=%d after=%d", callsBefore, got)
+	}
+
+	// 3) Repeated identical 0x14 payload hits pre-ecrecover raw dedup.
+	dupPayload, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{forgedKey}, 500, 100_000_000, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, make([]byte, 32))
+	callsBefore = h.validSignCalls.Load()
+	for range 10 {
+		h.HandleCommitMsg(nil, dupPayload)
+	}
+	if got := h.validSignCalls.Load() - callsBefore; got != 1 {
+		t.Fatalf("expected 1 validPbftSign call for 10 identical 0x14 replays, got %d", got)
+	}
+
+	// 4) Repeated identical 0x34 payload hits pre-ecrecover raw dedup in PbftHandler.
+	ph, pbc := makePbftHandlerForTest(t)
+	srKeys := generateSRKeys(t, ph, pbc, 27)
+	blk := insertCanonicalStubBlocks(t, pbc, 5)
+	blkID := blk.ID()
+
+	forged34 := makePbftPayloadWithData(t, forgedKey, 5, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, blkID.Hash[:])
+	recBefore := ph.sigRecoverCalls.Load()
+	for range 20 {
+		ph.HandlePbftMsg(nil, forged34)
+	}
+	if got := ph.sigRecoverCalls.Load() - recBefore; got != 1 {
+		t.Fatalf("expected 1 ecrecover call for 20 identical 0x34 replays, got %d", got)
+	}
+
+	// 5) Legitimate 27-SR PBFT burst + sync 0x14 pass handleProtocolMessage cleanly.
+	th := NewTronHandler(pbc, txpool.New(), nil)
+	th.pbftHandler = ph
+	th.pbftDataSync = NewPbftDataSyncHandler(pbc, pbc.DB())
+	th.pbftDataSync.SetAgreeNodeCount(19)
+
+	c1, c2 := stdnet.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	peer := p2p.NewPeer(c1, "198.51.100.55:18888", false, th)
+	th.mu.Lock()
+	th.peers[peer.ID()] = &peerState{peer: peer, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+	th.mu.Unlock()
+
+	ph.OnBlockApplied(blk)
+	for i := range 27 {
+		prep := makePbftPayloadWithData(t, srKeys[i], 5, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, blkID.Hash[:])
+		if !th.handleProtocolMessage(peer, p2p.MsgPbftMsg, prep) {
+			t.Fatalf("handleProtocolMessage rejected valid 0x34 PREPARE #%d", i)
+		}
+		comm := makePbftPayloadWithData(t, srKeys[i], 5, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, blkID.Hash[:])
+		if !th.handleProtocolMessage(peer, p2p.MsgPbftMsg, comm) {
+			t.Fatalf("handleProtocolMessage rejected valid 0x34 COMMIT #%d", i)
+		}
+	}
+	if rawdb.ReadBlockSignData(pbc.DB(), 5) == nil {
+		t.Fatal("expected 27-SR burst through handleProtocolMessage to persist BlockSignData")
+	}
+	commitSync, _ := buildCommitResultWithData(t, srKeys[:19], 6, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, blkID.Hash[:])
+	if !th.handleProtocolMessage(peer, p2p.MsgPbftCommitMsg, commitSync) {
+		t.Fatal("handleProtocolMessage rejected valid 0x14 commit message")
+	}
+}
+
+// NET-43: PbftDataSyncHandler.allowPBFT must not latch before solidification.
+func TestNET43_PbftDataSyncAllowPBFTOnlyLatchesWhenSolidified(t *testing.T) {
+	diskdb := ethrawdb.NewMemoryDatabase()
+	sdb := state.NewDatabase(diskdb)
+	genesis := &params.Genesis{Config: params.MainnetChainConfig, Timestamp: 0}
+	core.SetupGenesisBlock(diskdb, genesis)
+	bc, err := core.NewBlockChain(diskdb, sdb, params.MainnetChainConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = bc.Close() })
+
+	// Advance head to 5 while latest_solidified_block_num remains 0 (head > solid).
+	insertCanonicalStubBlocks(t, bc, 5)
+	ds := NewPbftDataSyncHandler(bc, bc.DB())
+
+	dp := bc.DynProps()
+	dp.Set("allow_pbft", 1)
+	dp.Set("latest_solidified_block_num", 0)
+	bc.SetDynPropsCacheForTest(dp)
+
+	if !ds.allowPBFT() {
+		t.Fatal("expected allowPBFT() == true when allow_pbft=1 unsolidified")
+	}
+	if ds.pbftActive.Load() {
+		t.Fatal("pbftActive must NOT latch permanently while head > solid")
+	}
+
+	// Simulate fork rollback reverting allow_pbft back to 0 before solidification.
+	dp = bc.DynProps()
+	dp.Set("allow_pbft", 0)
+	dp.Set("latest_solidified_block_num", 0)
+	bc.SetDynPropsCacheForTest(dp)
+	if ds.allowPBFT() {
+		t.Fatal("expected allowPBFT() to flip back to false after unsolidified rollback")
+	}
+
+	// Solidify allow_pbft=1 (solid >= head): must now latch permanently.
+	dp = bc.DynProps()
+	dp.Set("allow_pbft", 1)
+	dp.Set("latest_solidified_block_num", 5)
+	bc.SetDynPropsCacheForTest(dp)
+	if !ds.allowPBFT() {
+		t.Fatal("expected allowPBFT() == true once solidified")
+	}
+	if !ds.pbftActive.Load() {
+		t.Fatal("expected pbftActive to latch permanently once solid >= head")
+	}
+}
+
+// NET-44: PbftDataSyncHandler enforces 10m TTL on lookup/overwrite/consumption
+// and never evicts unrelated entries when updating an existing key in a full cache.
+func TestNET44_PbftCommitCacheTTLAndExistingKeyUpdate(t *testing.T) {
+	h, bc := makeDataSyncHandler(t)
+	h.SetAgreeNodeCount(1)
+
+	k, _ := ethcrypto.GenerateKey()
+	addr := crypto.PubkeyToAddress(&k.PublicKey)
+	rawdb.WriteShuffledWitnesses(bc.DB(), []tcommon.Address{addr})
+
+	curTime := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	var timeMu sync.Mutex
+	h.nowFunc = func() time.Time {
+		timeMu.Lock()
+		defer timeMu.Unlock()
+		return curTime
+	}
+	advanceTime := func(d time.Duration) {
+		timeMu.Lock()
+		curTime = curTime.Add(d)
+		timeMu.Unlock()
+	}
+
+	// 1) Expired entry must be ignored by ProcessOnBlock.
+	blk1 := insertCanonicalStubBlocks(t, bc, 1)
+	id1 := blk1.ID()
+	p1, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{k}, 1, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id1.Hash[:])
+	h.HandleCommitMsg(nil, p1)
+	advanceTime(pbftCommitCacheTTL + time.Second)
+	h.ProcessOnBlock(blk1)
+	if rawdb.ReadBlockSignData(bc.DB(), 1) != nil {
+		t.Fatal("expected expired cached commit entry to be ignored by ProcessOnBlock")
+	}
+
+	// 2) Expired verified entry must not block a fresh replacement.
+	blk2 := insertCanonicalStubBlocks(t, bc, 2)
+	id2 := blk2.ID()
+	p2Old, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{k}, 2, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, bytes.Repeat([]byte{0xaa}, 32))
+	h.HandleCommitMsg(nil, p2Old)
+	advanceTime(pbftCommitCacheTTL + time.Second)
+
+	forgedKey, _ := ethcrypto.GenerateKey()
+	p2FreshUnv, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{forgedKey}, 2, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id2.Hash[:])
+	h.HandleCommitMsg(nil, p2FreshUnv)
+	h.mu.Lock()
+	e2 := h.blockCache[2]
+	h.mu.Unlock()
+	if e2 == nil || !bytes.Equal(e2.raw.GetData(), id2.Hash[:]) {
+		t.Fatal("expected expired verified entry not to block replacement")
+	}
+
+	// 3) Updating an existing key in a full cache must NOT evict any unrelated key.
+	h.mu.Lock()
+	h.blockCache = make(map[int64]*commitCacheEntry, pbftCommitCacheMaxSize)
+	h.mu.Unlock()
+	for i := int64(10); i < 10+pbftCommitCacheMaxSize; i++ {
+		p, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{k}, i, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, bytes.Repeat([]byte{byte(i)}, 32))
+		h.HandleCommitMsg(nil, p)
+	}
+	// Update existing key 10 with a different payload (different raw hash to bypass rawDedup).
+	p10New, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{k}, 10, 1, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, bytes.Repeat([]byte{0xee}, 32))
+	h.HandleCommitMsg(nil, p10New)
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.blockCache) != pbftCommitCacheMaxSize {
+		t.Fatalf("blockCache size = %d, want %d", len(h.blockCache), pbftCommitCacheMaxSize)
+	}
+	for i := int64(10); i < 10+pbftCommitCacheMaxSize; i++ {
+		if h.blockCache[i] == nil {
+			t.Fatalf("unrelated key %d was evicted during existing-key update", i)
+		}
+	}
+}
+
+// NET-27: onCommit releases smMu before DB writes, does not advance
+// LATEST_PBFT_BLOCK_NUM on batch write error, retains slot on error, and
+// ProcessOnBlock handles write errors cleanly without losing cache entries.
+func TestNET27_PbftPersistOffLockAtomicAndErrorHandling(t *testing.T) {
+	baseDB := ethrawdb.NewMemoryDatabase()
+	fdb := &faultInjectDB{Database: baseDB}
+	sdb := state.NewDatabase(fdb)
+	genesis := &params.Genesis{Config: params.MainnetChainConfig, Timestamp: 0}
+	core.SetupGenesisBlock(fdb, genesis)
+	bc, err := core.NewBlockChain(fdb, sdb, params.MainnetChainConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = bc.Close() })
+
+	dp := bc.DynProps()
+	dp.Set("allow_pbft", 1)
+	bc.SetDynPropsCacheForTest(dp)
+
+	h := NewPbftHandler(bc, fdb, nil, nil)
+	h.SetAgreeNodeCount(2)
+	keys := generateSRKeys(t, h, bc, 3)
+
+	blk := insertCanonicalStubBlocks(t, bc, 7)
+	id := blk.ID()
+
+	// 1) Verify smMu is NOT held during DB write.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	h.testBeforePersist = func(viewN int64) {
+		close(entered)
+		<-release
+	}
+
+	h.OnBlockApplied(blk)
+	h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[0], 7, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, id.Hash[:]))
+	h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[1], 7, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, id.Hash[:]))
+	h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[0], 7, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id.Hash[:]))
+
+	// Inject batch write failure first so we also test atomic failure behavior.
+	fdb.failBatch.Store(true)
+	doneCommit := make(chan struct{})
+	go func() {
+		defer close(doneCommit)
+		h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[1], 7, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id.Hash[:]))
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for off-lock persist hook")
+	}
+
+	// Acquire smMu while writeQuorumResult is paused — would deadlock if smMu were held.
+	lockOK := make(chan struct{})
+	go func() {
+		h.smMu.Lock()
+		h.smMu.Unlock()
+		close(lockOK)
+	}()
+	select {
+	case <-lockOK:
+	case <-time.After(2 * time.Second):
+		t.Fatal("smMu remained held across DB persistence")
+	}
+	close(release)
+	<-doneCommit
+
+	// Batch failed: neither BlockSignData nor LATEST_PBFT_BLOCK_NUM may advance, and slot must remain for retry.
+	if rawdb.ReadBlockSignData(fdb, 7) != nil {
+		t.Fatal("BlockSignData written despite injected batch failure")
+	}
+	if got := rawdb.ReadLatestPbftBlockNum(fdb); got != -1 {
+		t.Fatalf("LATEST_PBFT_BLOCK_NUM advanced to %d despite batch failure", got)
+	}
+	h.smMu.Lock()
+	_, slotStillPresent := h.preVotes[pbftNo(7, corepb.PBFTMessage_BLOCK)]
+	h.smMu.Unlock()
+	if !slotStillPresent {
+		t.Fatal("slot was dropped before DB write succeeded")
+	}
+
+	// Clear fault; 3rd SR vote triggers retry and commits atomically.
+	h.testBeforePersist = nil
+	fdb.failBatch.Store(false)
+	h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[2], 7, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, id.Hash[:]))
+	h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[2], 7, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id.Hash[:]))
+	if rawdb.ReadBlockSignData(fdb, 7) == nil {
+		t.Fatal("expected BlockSignData to persist on retry after fault cleared")
+	}
+	if got := rawdb.ReadLatestPbftBlockNum(fdb); got != 7 {
+		t.Fatalf("LATEST_PBFT_BLOCK_NUM = %d, want 7 after atomic persist", got)
+	}
+
+	// 2) PbftDataSyncHandler.ProcessOnBlock retains cache entry on transient Put error and succeeds on retry.
+	ds := NewPbftDataSyncHandler(bc, fdb)
+	ds.SetAgreeNodeCount(1)
+	blk8 := insertCanonicalStubBlocks(t, bc, 8)
+	id8 := blk8.ID()
+	p8, _ := buildCommitResultWithData(t, keys[:1], 8, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id8.Hash[:])
+	ds.HandleCommitMsg(nil, p8)
+
+	fdb.failPut.Store(true)
+	ds.ProcessOnBlock(blk8)
+	if rawdb.ReadBlockSignData(fdb, 8) != nil {
+		t.Fatal("unexpected BlockSignData write while Put fault injected")
+	}
+	ds.mu.Lock()
+	_, restored := ds.blockCache[8]
+	ds.mu.Unlock()
+	if !restored {
+		t.Fatal("expected ProcessOnBlock to retain/restore cache entry after WriteBlockSignData failure")
+	}
+
+	fdb.failPut.Store(false)
+	ds.ProcessOnBlock(blk8)
+	if rawdb.ReadBlockSignData(fdb, 8) == nil {
+		t.Fatal("expected ProcessOnBlock retry to persist BlockSignData once Put fault cleared")
+	}
+}
+
+// NET-28: Late 20th..27th SR votes after quorum must not pollute pareMsgCache /
+// commitMsgCache, and delayed off-lock replay / self-dispatch after fork switch
+// must be ignored.
+func TestNET28_PostQuorumLateVotesAndForkSwitchStaleReplay(t *testing.T) {
+	// 1) 27-SR quorum + late 20th..27th votes leave caches empty.
+	h, bc := makePbftHandlerForTest(t)
+	keys := generateSRKeys(t, h, bc, 27)
+	blk := insertCanonicalStubBlocks(t, bc, 10)
+	id := blk.ID()
+
+	h.OnBlockApplied(blk)
+	for i := range 19 {
+		h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[i], 10, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, id.Hash[:]))
+		h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[i], 10, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id.Hash[:]))
+	}
+	if rawdb.ReadBlockSignData(bc.DB(), 10) == nil {
+		t.Fatal("expected quorum at 19 votes")
+	}
+	// Send remaining 20th..27th SR PREPAREs and COMMITs.
+	for i := 19; i < 27; i++ {
+		h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[i], 10, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, id.Hash[:]))
+		h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[i], 10, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id.Hash[:]))
+	}
+
+	h.smMu.Lock()
+	pareCacheLen := len(h.pareMsgCache)
+	commitCacheLen := len(h.commitMsgCache)
+	h.smMu.Unlock()
+	if pareCacheLen != 0 || commitCacheLen != 0 {
+		t.Fatalf("late 20th..27th SR votes polluted caches: pareMsgCache=%d commitMsgCache=%d", pareCacheLen, commitCacheLen)
+	}
+
+	// 2) Fork-switch interleaving during off-lock replay and producer emit.
+	rig := newPbftRig(t, 27, 1)
+	blk11 := insertCanonicalStubBlocks(t, rig.bc, 11)
+	id11 := blk11.ID()
+
+	// Seed a cached PREPARE before OnBlockApplied.
+	rig.h.HandlePbftMsg(nil, makePbftPayloadWithData(t, rig.srKeys[1], 11, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, id11.Hash[:]))
+
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	var once sync.Once
+	rig.h.testBeforeReplayPre = func(no string) {
+		once.Do(func() {
+			close(paused)
+			<-resume
+		})
+	}
+
+	donePre := make(chan struct{})
+	go func() {
+		defer close(donePre)
+		rig.h.OnBlockApplied(blk11)
+	}()
+
+	select {
+	case <-paused:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for testBeforeReplayPre")
+	}
+
+	// Trigger fork switch (isSwitch=true) while original onPrePrepare is paused off-lock.
+	rig.h.OnBlockAppliedWithEpoch(blk11, 0, true)
+	close(resume)
+	<-donePre
+
+	// Allow any queued self-dispatch (if any had been scheduled) to drain.
+	time.Sleep(50 * time.Millisecond)
+
+	if got := len(rig.outboundFiltered(corepb.PBFTMessage_PREPARE)); got != 0 {
+		t.Fatalf("superseded onPrePrepare emitted %d PREPARE(s) after fork switch, want 0", got)
+	}
+	rig.h.smMu.Lock()
+	pareAfterSwitch := len(rig.h.pareMsgCache)
+	pareVotesAfterSwitch := len(rig.h.pareVoteMap)
+	rig.h.smMu.Unlock()
+	if pareAfterSwitch != 0 || pareVotesAfterSwitch != 0 {
+		t.Fatalf("superseded replay polluted state after fork switch: pareMsgCache=%d pareVoteMap=%d", pareAfterSwitch, pareVotesAfterSwitch)
+	}
+}
+
+// NET-29: sendPbftCommitMessage rejects stale height-keyed fork proofs and does
+// not suppress SRL epoch on initial ReadSrSignData miss; ProcessOnBlock overwrites
+// stale fork proof with canonical proof.
+func TestNET29_SendPbftCommitMessageForkProofAndSRLMiss(t *testing.T) {
+	bc := makeTestChain(t)
+	dp := bc.DynProps()
+	dp.Set("allow_pbft", 1)
+	dp.Set("maintenance_time_interval", 6000)
+	dp.Set("next_maintenance_time", 12000)
+	bc.SetDynPropsCacheForTest(dp)
+
+	k, _ := ethcrypto.GenerateKey()
+	addr := crypto.PubkeyToAddress(&k.PublicKey)
+	rawdb.WriteShuffledWitnesses(bc.DB(), []tcommon.Address{addr})
+
+	blk := insertCanonicalStubBlocks(t, bc, 1) // timestamp = 3000 -> epoch = (3000/6000 + 1)*6000 = 6000
+	id := blk.ID()
+
+	// Seed a stale fork proof at height 1 with a mismatched block hash.
+	staleHash := bytes.Repeat([]byte{0xde}, 32)
+	_, staleCommit := buildCommitResultWithData(t, []*ecdsa.PrivateKey{k}, 1, 999999, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, staleHash)
+	if err := rawdb.WriteBlockSignData(bc.DB(), 1, staleCommit); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewTronHandler(bc, txpool.New(), nil)
+	var mu sync.Mutex
+	var sent [][]byte
+	prevHook := testPeerTrySendHook.Swap(func() *func(*p2p.Peer, byte, []byte) bool {
+		fn := func(_ *p2p.Peer, code byte, payload []byte) bool {
+			if code == p2p.MsgPbftCommitMsg {
+				mu.Lock()
+				sent = append(sent, append([]byte(nil), payload...))
+				mu.Unlock()
+			}
+			return true
+		}
+		return &fn
+	}())
+	t.Cleanup(func() { testPeerTrySendHook.Store(prevHook) })
+
+	c1, c2 := stdnet.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	peer := p2p.NewPeer(c1, "198.51.100.88:18888", false, h)
+	ps := &peerState{peer: peer, connState: peerStateHandshaked}
+
+	// 1) Stale fork proof must NOT be sent, and missing SRL at epoch 6000 must NOT suppress epoch 6000.
+	h.sendPbftCommitMessage(peer, ps, blk)
+	mu.Lock()
+	if len(sent) != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 commits sent for stale fork proof + missing SRL, got %d", len(sent))
+	}
+	mu.Unlock()
+
+	// 2) Now write the SRL proof for epoch 6000; calling sendPbftCommitMessage again MUST send it!
+	_, srlCommit := buildCommitResultWithData(t, []*ecdsa.PrivateKey{k}, 6000, 6000, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_SRL, []byte("srl6000"))
+	if err := rawdb.WriteSrSignData(bc.DB(), 6000, srlCommit); err != nil {
+		t.Fatal(err)
+	}
+	h.sendPbftCommitMessage(peer, ps, blk)
+	mu.Lock()
+	gotCount := len(sent)
+	mu.Unlock()
+	if gotCount != 1 {
+		t.Fatalf("expected SRL proof at epoch 6000 to be sent once available (not suppressed by prior miss), got %d frames", gotCount)
+	}
+
+	// 3) PbftDataSyncHandler.ProcessOnBlock overwrites stale fork proof at height 1 with canonical proof.
+	ds := NewPbftDataSyncHandler(bc, bc.DB())
+	ds.SetAgreeNodeCount(1)
+	canonPayload, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{k}, 1, 6000, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id.Hash[:])
+	ds.HandleCommitMsg(nil, canonPayload)
+	ds.ProcessOnBlock(blk)
+
+	stored := rawdb.ReadBlockSignData(bc.DB(), 1)
+	if !pbftBlockSignDataMatches(stored, 1, id.Hash) {
+		t.Fatal("expected ProcessOnBlock to overwrite stale fork proof with canonical block proof")
+	}
+}
+
+// NET-26: RelayService DNS lookups never block handshake/IsConfiguredRelayPeer
+// and partial DNS failure preserves last-known-good IPs of failing domains.
+func TestNET26_RelayAsyncDNSAndPartialFailurePreservesCache(t *testing.T) {
+	bc := makeTestChain(t)
+	h := NewTronHandler(bc, txpool.New(), nil)
+
+	var mu sync.Mutex
+	failDomain2 := false
+	blockCh := make(chan struct{})
+	blockEnabled := false
+
+	lookupFn := func(ctx context.Context, host string) ([]stdnet.IP, error) {
+		mu.Lock()
+		shouldBlock := blockEnabled
+		shouldFail2 := failDomain2
+		mu.Unlock()
+		if shouldBlock {
+			select {
+			case <-blockCh:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		switch host {
+		case "relay1.example.test":
+			return []stdnet.IP{stdnet.ParseIP("198.51.100.1")}, nil
+		case "relay2.example.test":
+			if shouldFail2 {
+				return nil, errors.New("temporary dns failure")
+			}
+			return []stdnet.IP{stdnet.ParseIP("198.51.100.2")}, nil
+		default:
+			return nil, errors.New("unknown host")
+		}
+	}
+
+	relay := newRelayServiceWithResolver(bc, h, RelayConfig{
+		FastForwardNodes: []string{"relay1.example.test:18888", "relay2.example.test:18888"},
+	}, lookupFn)
+	relay.dnsRefreshInterval = 5 * time.Millisecond
+	relay.dnsTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { relay.Stop() })
+
+	c1, c2 := stdnet.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	p1 := p2p.NewPeer(c1, "198.51.100.1:18888", false, h)
+	p2 := p2p.NewPeer(c2, "198.51.100.2:18888", false, h)
+
+	if !relay.IsConfiguredRelayPeer(p1) || !relay.IsConfiguredRelayPeer(p2) {
+		t.Fatal("expected initial pre-warmed domains to match both relay peers")
+	}
+
+	// 1) Partial DNS failure: domain2 fails, domain1 succeeds -> domain2's LKG IP must survive!
+	mu.Lock()
+	failDomain2 = true
+	mu.Unlock()
+	relay.refreshDNSOnce()
+	if !relay.IsConfiguredRelayPeer(p1) || !relay.IsConfiguredRelayPeer(p2) {
+		t.Fatal("partial DNS failure wiped valid cached IP for relay2.example.test")
+	}
+
+	// 2) Slow/hanging DNS must NOT block IsConfiguredRelayPeer on handshake/readLoop.
+	mu.Lock()
+	blockEnabled = true
+	mu.Unlock()
+	relay.lastDNSLookupNanos.Store(time.Now().Add(-time.Hour).UnixNano())
+
+	start := time.Now()
+	ok := relay.IsConfiguredRelayPeer(p1)
+	elapsed := time.Since(start)
+	close(blockCh)
+	if !ok {
+		t.Fatal("expected cached relay1 IP to match during async refresh")
+	}
+	if elapsed > 50*time.Millisecond {
+		t.Fatalf("IsConfiguredRelayPeer blocked on slow DNS for %v", elapsed)
+	}
+}
+
+// NET-42: Dynamic relay trusted hosts are revoked on peer disconnect and offline
+// witness rotation, while shared-IP active relays preserve trust until all leave.
+func TestNET42_DynamicRelayTrustRevokedOnDisconnectAndOfflineRotation(t *testing.T) {
+	bc := makeTestChain(t)
+	k1, _ := ethcrypto.GenerateKey()
+	w1 := crypto.PubkeyToAddress(&k1.PublicKey)
+	k2, _ := ethcrypto.GenerateKey()
+	w2 := crypto.PubkeyToAddress(&k2.PublicKey)
+	bc.SetActiveWitnessesForTest([]tcommon.Address{w1, w2})
+
+	h := NewTronHandler(bc, txpool.New(), nil)
+	srv := p2p.NewServer(p2p.ServerConfig{ListenAddr: "127.0.0.1:0"}, h)
+	h.SetServer(srv)
+	relay := NewRelayService(bc, h, RelayConfig{FastForward: true, MaxFastForwardNum: 2})
+	h.SetRelayService(relay)
+	t.Cleanup(func() { h.Stop() })
+
+	// 1) Two active relays sharing one IP keep trust until BOTH disconnect.
+	c1a, c1b := stdnet.Pipe()
+	defer c1a.Close()
+	defer c1b.Close()
+	p1 := p2p.NewPeer(c1a, "198.51.100.70:11111", true, h)
+
+	c2a, c2b := stdnet.Pipe()
+	defer c2a.Close()
+	defer c2b.Close()
+	p2 := p2p.NewPeer(c2a, "198.51.100.70:22222", true, h)
+
+	ps1 := &peerState{peer: p1, connState: peerStateHandshaked, witnessAddr: w1}
+	ps1.isRelayPeer.Store(true)
+	ps2 := &peerState{peer: p2, connState: peerStateHandshaked, witnessAddr: w2}
+	ps2.isRelayPeer.Store(true)
+
+	h.mu.Lock()
+	h.peers[p1.ID()] = ps1
+	h.peers[p2.ID()] = ps2
+	h.mu.Unlock()
+
+	relay.OnRelayPeerAuthenticated(p1)
+	relay.OnRelayPeerAuthenticated(p2)
+	if !srv.IsTrustedPeer(p1) || !srv.IsTrustedPeer(p2) {
+		t.Fatal("expected shared IP to be dynamically trusted")
+	}
+
+	// Disconnect p1: p2 still active on same IP -> host remains trusted.
+	h.OnPeerDisconnected(p1)
+	if !srv.IsTrustedPeer(p2) {
+		t.Fatal("expected shared IP trust to remain while p2 is still connected")
+	}
+
+	// Disconnect p2: last active relay on IP gone -> host trust revoked.
+	h.OnPeerDisconnected(p2)
+	if srv.IsTrustedPeer(p2) {
+		t.Fatal("expected dynamic trusted host to be revoked after last relay peer disconnects")
+	}
+
+	// 2) Witness rotating out while offline (even if disconnect cleanup hadn't run) is revoked on OnMaintenance.
+	c3a, c3b := stdnet.Pipe()
+	defer c3a.Close()
+	defer c3b.Close()
+	p3 := p2p.NewPeer(c3a, "198.51.100.71:33333", true, h)
+	ps3 := &peerState{peer: p3, connState: peerStateHandshaked, witnessAddr: w1}
+	ps3.isRelayPeer.Store(true)
+	h.mu.Lock()
+	h.peers[p3.ID()] = ps3
+	h.mu.Unlock()
+	relay.OnRelayPeerAuthenticated(p3)
+	if !srv.IsTrustedPeer(p3) {
+		t.Fatal("expected p3 host to be dynamically trusted")
+	}
+
+	// Remove p3 from h.peers without calling OnPeerDisconnected to simulate offline state before maintenance.
+	h.mu.Lock()
+	delete(h.peers, p3.ID())
+	h.mu.Unlock()
+
+	// Maintenance rotates out w1 (only w2 remains active).
+	relay.OnMaintenance(nil, []tcommon.Address{w2})
+	if srv.IsTrustedPeer(p3) {
+		t.Fatal("expected OnMaintenance to revoke dynamic trusted host for offline rotated-out witness")
+	}
+}

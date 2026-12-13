@@ -24,6 +24,9 @@ import (
 const (
 	pbftDedupTTL          = 10 * time.Minute
 	pbftDedupMaxSize      = 10000
+	pbftRawDedupTTL       = 30 * time.Second
+	pbftRawDedupMaxSize   = 10000
+	pbftCompletedMaxSize  = 1024
 	pbftBlockExpiry       = 20 // drop if headNum - viewN > this
 	pbftBlockFutureWindow = 20 // drop if viewN - headNum > this
 	maxPbftMsgSize        = 16 << 10
@@ -35,6 +38,11 @@ const (
 	pbftAgreeCount        = 19 // 27 * 2/3 + 1
 	pbftMaxAgreeCount     = 27
 )
+
+type pbftCompletedSlot struct {
+	dataHash [32]byte
+	at       time.Time
+}
 
 // pbftCachedMsg holds a PBFT message that arrived out of order.
 type pbftCachedMsg struct {
@@ -61,19 +69,32 @@ type PbftHandler struct {
 	// dedup: global per-message dedup (key = dedupKey including msgType)
 	dedup map[string]time.Time
 
+	// rawDedup: short-TTL pre-ecrecover SHA-256 dedup of raw wire payloads.
+	rawDedupMu sync.Mutex
+	rawDedup   map[[32]byte]time.Time
+
 	// State machine (protected by smMu):
-	preVotes       map[string][]byte     // key = no (viewN_dataType) → data hash/payload
-	pareVoteMap    map[string]struct{}   // key = smKey (viewN_dataType_srAddrHex)
-	commitVoteMap  map[string]struct{}   // key = smKey
-	agreePare      map[string]int        // key = dataKey
-	agreeCommit    map[string]int        // key = dataKey
-	dataSignCache  map[string][][]byte   // key = dataKey → collected sigs
-	slotSMKeys     map[string][]string   // key = no → smKeys recorded in pareVoteMap/commitVoteMap (O(1) cleanup)
-	slotDataKeys   map[string][]string   // key = no → dataKeys recorded in agreePare/agreeCommit/dataSignCache
-	pareMsgCache   []pbftCachedMsg       // PREPARE msgs before PREPREPARE (cap + TTL)
-	commitMsgCache []pbftCachedMsg       // COMMIT msgs before PREPARE (cap + TTL)
-	timeOuts       map[string]time.Time  // key = no → first PREPREPARE time
-	doneMsg        map[string]struct{}   // key = no → slot has entered commit phase
+	preVotes        map[string][]byte            // key = no (viewN_dataType) → data hash/payload
+	pareVoteMap     map[string]struct{}          // key = smKey (viewN_dataType_srAddrHex)
+	commitVoteMap   map[string]struct{}          // key = smKey
+	agreePare       map[string]int               // key = dataKey
+	agreeCommit     map[string]int               // key = dataKey
+	dataSignCache   map[string][][]byte          // key = dataKey → collected sigs
+	slotSMKeys      map[string][]string          // key = no → smKeys recorded in pareVoteMap/commitVoteMap (O(1) cleanup)
+	slotDataKeys    map[string][]string          // key = no → dataKeys recorded in agreePare/agreeCommit/dataSignCache
+	pareMsgCache    []pbftCachedMsg              // PREPARE msgs before PREPREPARE (cap + TTL)
+	commitMsgCache  []pbftCachedMsg              // COMMIT msgs before PREPARE (cap + TTL)
+	timeOuts        map[string]time.Time         // key = no → first PREPREPARE time
+	doneMsg         map[string]struct{}          // key = no → slot has entered commit phase
+	slotGen         map[string]uint64            // key = no → monotonic active slot incarnation
+	nextSlotGen     uint64                       // monotonic counter for slotGen
+	persistingSlots map[string]uint64            // key = no → slotGen currently persisting off-lock
+	completedSlots  map[string]pbftCompletedSlot // key = no → recently committed proposal digest
+
+	// Optional test hooks for deterministic concurrency/fault verification.
+	testBeforePersist     func(viewN int64)
+	testBeforeReplayPre   func(no string)
+	testBeforeReplayPrep  func(no string)
 
 	dispatchMu sync.RWMutex
 	stopped    atomic.Bool
@@ -81,15 +102,10 @@ type PbftHandler struct {
 	quit       chan struct{}
 	wg         sync.WaitGroup
 
-	// pbftActive sticks at true once AllowPbft flips on. The PBFT activation
-	// flag is monotonic — once a proposal sets allow_pbft=1 the chain cannot
-	// turn it off — so a one-shot atomic is sufficient and lets allowPBFT()
-	// skip the DB read on every inbound PBFT message. Pre-activation we fall
-	// through to a *single* buffered point read on the AllowPbft DP key
-	// rather than the previous state.LoadDynamicProperties full scan, which
-	// burned ~3.6% of CPU at h≈1.9M (per the inbound-PBFT-message profile).
-	pbftActive atomic.Bool
-	agreeCount atomic.Int32
+	// pbftActive sticks at true once AllowPbft is solidified (solid >= head).
+	pbftActive      atomic.Bool
+	agreeCount      atomic.Int32
+	sigRecoverCalls atomic.Uint64
 }
 
 // SetAgreeNodeCount configures the PBFT signature quorum count (0 → default 19,
@@ -239,20 +255,24 @@ func (h *PbftHandler) OnMaintenanceWithEpoch(block *types.Block, newWitnesses []
 // NewPbftHandler creates a PbftHandler. Call Start() to activate the GC loop.
 func NewPbftHandler(chain *core.BlockChain, db ethdb.KeyValueStore, server *p2p.Server, sync *SyncService) *PbftHandler {
 	h := &PbftHandler{
-		chain:         chain,
-		db:            db,
-		server:        server,
-		sync:          sync,
-		dedup:         make(map[string]time.Time),
-		preVotes:      make(map[string][]byte),
-		pareVoteMap:   make(map[string]struct{}),
-		commitVoteMap: make(map[string]struct{}),
-		agreePare:     make(map[string]int),
-		agreeCommit:   make(map[string]int),
-		dataSignCache: make(map[string][][]byte),
-		timeOuts:      make(map[string]time.Time),
-		doneMsg:       make(map[string]struct{}),
-		quit:          make(chan struct{}),
+		chain:           chain,
+		db:              db,
+		server:          server,
+		sync:            sync,
+		dedup:           make(map[string]time.Time),
+		rawDedup:        make(map[[32]byte]time.Time),
+		preVotes:        make(map[string][]byte),
+		pareVoteMap:     make(map[string]struct{}),
+		commitVoteMap:   make(map[string]struct{}),
+		agreePare:       make(map[string]int),
+		agreeCommit:     make(map[string]int),
+		dataSignCache:   make(map[string][][]byte),
+		timeOuts:        make(map[string]time.Time),
+		doneMsg:         make(map[string]struct{}),
+		slotGen:         make(map[string]uint64),
+		persistingSlots: make(map[string]uint64),
+		completedSlots:  make(map[string]pbftCompletedSlot),
+		quit:            make(chan struct{}),
 	}
 	h.agreeCount.Store(pbftAgreeCount)
 	return h
@@ -282,6 +302,10 @@ func (h *PbftHandler) Stop() error {
 }
 
 func (h *PbftHandler) enqueueSelf(payload []byte) {
+	h.enqueueSelfForSlot(payload, "", 0, [32]byte{}, false)
+}
+
+func (h *PbftHandler) enqueueSelfForSlot(payload []byte, no string, expectedGen uint64, expectedDataHash [32]byte, checkDataHash bool) {
 	if h == nil {
 		return
 	}
@@ -299,8 +323,26 @@ func (h *PbftHandler) enqueueSelf(payload []byte) {
 			return
 		default:
 		}
-		h.HandleSelfPbftMsg(payload)
+		h.handleSelfPbftMsgForSlot(payload, no, expectedGen, expectedDataHash, checkDataHash)
 	}()
+}
+
+func (h *PbftHandler) isSlotActive(no string, expectedGen uint64, expectedDataHash [32]byte, checkDataHash bool) bool {
+	if h == nil || expectedGen == 0 {
+		return true
+	}
+	h.smMu.Lock()
+	defer h.smMu.Unlock()
+	if h.slotGen[no] != expectedGen {
+		return false
+	}
+	if checkDataHash {
+		preData, ok := h.preVotes[no]
+		if !ok || sha256.Sum256(preData) != expectedDataHash {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *PbftHandler) gcLoop() {
@@ -321,12 +363,20 @@ func (h *PbftHandler) gcLoop() {
 func (h *PbftHandler) gcDedup() {
 	now := time.Now()
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	for k, expiry := range h.dedup {
 		if now.After(expiry) {
 			delete(h.dedup, k)
 		}
 	}
+	h.mu.Unlock()
+
+	h.rawDedupMu.Lock()
+	for k, expiry := range h.rawDedup {
+		if !now.Before(expiry) {
+			delete(h.rawDedup, k)
+		}
+	}
+	h.rawDedupMu.Unlock()
 }
 
 func (h *PbftHandler) gcSMTimeout() {
@@ -335,7 +385,15 @@ func (h *PbftHandler) gcSMTimeout() {
 	defer h.smMu.Unlock()
 	for no, start := range h.timeOuts {
 		if now.Sub(start) > pbftSMTimeout {
+			if _, persisting := h.persistingSlots[no]; persisting {
+				continue
+			}
 			h.removeNoLock(no)
+		}
+	}
+	for no, done := range h.completedSlots {
+		if now.Sub(done.at) > pbftSMTimeout {
+			delete(h.completedSlots, no)
 		}
 	}
 	// Evict stale msg cache entries
@@ -379,25 +437,74 @@ func (h *PbftHandler) evictDedupLocked(now time.Time) {
 	}
 }
 
-func (h *PbftHandler) allowPBFT() bool {
-	if h.pbftActive.Load() {
+func allowPBFTWithSticky(chain *core.BlockChain, sticky *atomic.Bool) bool {
+	if sticky != nil && sticky.Load() {
 		return true
 	}
-	if h.chain.BufferedDPInt64("allow_pbft") >= 1 {
+	if chain == nil {
+		return false
+	}
+	if chain.BufferedDPInt64("allow_pbft") >= 1 {
 		// Cache permanently only once allow_pbft is solidified (solid >= head,
 		// including genesis where solid==head==0); while head > solid, re-read
 		// dynamically so a fork removing the activating proposal cannot leave
 		// PBFT traffic permanently enabled.
-		solid := h.chain.BufferedDPInt64("latest_solidified_block_num")
+		solid := chain.BufferedDPInt64("latest_solidified_block_num")
 		if solid < 0 {
 			solid = 0
 		}
-		if head := h.chain.CurrentBlock(); head == nil || uint64(solid) >= head.Number() {
-			h.pbftActive.Store(true)
+		if head := chain.CurrentBlock(); head == nil || uint64(solid) >= head.Number() {
+			if sticky != nil {
+				sticky.Store(true)
+			}
 		}
 		return true
 	}
 	return false
+}
+
+func (h *PbftHandler) allowPBFT() bool {
+	return allowPBFTWithSticky(h.chain, &h.pbftActive)
+}
+
+func (h *PbftHandler) isRawDuplicate(payloadHash [32]byte, now time.Time) bool {
+	h.rawDedupMu.Lock()
+	defer h.rawDedupMu.Unlock()
+	if exp, ok := h.rawDedup[payloadHash]; ok && now.Before(exp) {
+		return true
+	}
+	return false
+}
+
+func (h *PbftHandler) recordRawDedup(payloadHash [32]byte, now time.Time) {
+	h.rawDedupMu.Lock()
+	defer h.rawDedupMu.Unlock()
+	if h.rawDedup == nil {
+		h.rawDedup = make(map[[32]byte]time.Time)
+	}
+	if _, exists := h.rawDedup[payloadHash]; !exists && len(h.rawDedup) >= pbftRawDedupMaxSize {
+		for k, exp := range h.rawDedup {
+			if !now.Before(exp) {
+				delete(h.rawDedup, k)
+			}
+		}
+		if len(h.rawDedup) >= pbftRawDedupMaxSize {
+			var oldestKey [32]byte
+			var oldestExp time.Time
+			first := true
+			for k, exp := range h.rawDedup {
+				if first || exp.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = exp
+					first = false
+				}
+			}
+			if !first {
+				delete(h.rawDedup, oldestKey)
+			}
+		}
+	}
+	h.rawDedup[payloadHash] = now.Add(pbftRawDedupTTL)
 }
 
 // pbftSigToAddress recovers the SR address from a PBFT signature.
@@ -509,7 +616,14 @@ func pbftNo(viewN int64, dt corepb.PBFTMessage_DataType) string {
 // broadcasted to peers, so all that remains is to feed the SM for self-vote
 // counting.
 func (h *PbftHandler) HandleSelfPbftMsg(payload []byte) {
+	h.handleSelfPbftMsgForSlot(payload, "", 0, [32]byte{}, false)
+}
+
+func (h *PbftHandler) handleSelfPbftMsgForSlot(payload []byte, expectedNo string, expectedGen uint64, expectedDataHash [32]byte, checkDataHash bool) {
 	if !h.allowPBFT() {
+		return
+	}
+	if expectedGen != 0 && !h.isSlotActive(expectedNo, expectedGen, expectedDataHash, checkDataHash) {
 		return
 	}
 	var msg corepb.PBFTMessage
@@ -542,9 +656,9 @@ func (h *PbftHandler) HandleSelfPbftMsg(payload []byte) {
 	case corepb.PBFTMessage_PREPREPARE:
 		h.onPrePrepare(raw, rawBytes, sig, srAddr, false)
 	case corepb.PBFTMessage_PREPARE:
-		h.onPrepare(raw, rawBytes, sig, srAddr)
+		h.onPrepareForSlot(raw, rawBytes, sig, srAddr, expectedGen, expectedDataHash, checkDataHash)
 	case corepb.PBFTMessage_COMMIT:
-		h.onCommit(raw, rawBytes, sig, srAddr)
+		h.onCommitForSlot(raw, rawBytes, sig, srAddr, expectedGen)
 	}
 }
 
@@ -560,8 +674,15 @@ func (h *PbftHandler) HandlePbftMsg(peer *p2p.Peer, payload []byte) {
 		return
 	}
 
+	now := time.Now()
+	payloadHash := sha256.Sum256(payload)
+	if h.isRawDuplicate(payloadHash, now) {
+		return
+	}
+
 	var msg corepb.PBFTMessage
 	if err := proto.Unmarshal(payload, &msg); err != nil {
+		h.recordRawDedup(payloadHash, now)
 		return
 	}
 	// Reject outer unknown fields or non-canonical wire encodings when
@@ -570,14 +691,17 @@ func (h *PbftHandler) HandlePbftMsg(peer *p2p.Peer, payload []byte) {
 	// outer fields and still counts valid signatures.
 	if isProtoFilterEnabled(h.chain) {
 		if messageHasUnknownFields(msg.ProtoReflect()) || proto.Size(&msg) != len(payload) {
+			h.recordRawDedup(payloadHash, now)
 			return
 		}
 	}
 	raw := msg.GetRawData()
 	if raw == nil || len(raw.GetData()) > maxPbftDataSize {
+		h.recordRawDedup(payloadHash, now)
 		return
 	}
 	if isProtoFilterEnabled(h.chain) && messageHasUnknownFields(raw.ProtoReflect()) {
+		h.recordRawDedup(payloadHash, now)
 		return
 	}
 
@@ -585,15 +709,18 @@ func (h *PbftHandler) HandlePbftMsg(peer *p2p.Peer, payload []byte) {
 	dt := raw.GetDataType()
 	if msgType != corepb.PBFTMessage_PREPARE && msgType != corepb.PBFTMessage_COMMIT {
 		// PREPREPARE is local-only; VIEW_CHANGE / REQUEST / unknown enums are ignored on wire.
+		h.recordRawDedup(payloadHash, now)
 		return
 	}
 	if dt != corepb.PBFTMessage_BLOCK && dt != corepb.PBFTMessage_SRL {
+		h.recordRawDedup(payloadHash, now)
 		return
 	}
 
 	viewN := raw.GetViewN()
 	if dt == corepb.PBFTMessage_BLOCK {
 		if viewN < 0 || len(raw.GetData()) != tcommon.HashLength {
+			h.recordRawDedup(payloadHash, now)
 			return
 		}
 		if h.chain != nil {
@@ -608,6 +735,7 @@ func (h *PbftHandler) HandlePbftMsg(peer *p2p.Peer, payload []byte) {
 	} else {
 		epoch := raw.GetEpoch()
 		if epoch <= 0 || viewN != epoch {
+			h.recordRawDedup(payloadHash, now)
 			return
 		}
 		if h.chain != nil {
@@ -631,14 +759,20 @@ func (h *PbftHandler) HandlePbftMsg(peer *p2p.Peer, payload []byte) {
 
 	sig := msg.GetSignature()
 	if len(sig) != 65 {
+		h.recordRawDedup(payloadHash, now)
 		return
 	}
+
+	// Record raw payload hash before running expensive protobuf re-marshal + ECDSA recovery
+	// so wire-rate replays/forgeries short-circuit in O(1) without CPU DoS.
+	h.recordRawDedup(payloadHash, now)
 
 	rawBytes, err := proto.Marshal(raw)
 	if err != nil {
 		return
 	}
 
+	h.sigRecoverCalls.Add(1)
 	srAddr, err := pbftSigToAddress(rawBytes, sig)
 	if err != nil {
 		return
@@ -651,7 +785,7 @@ func (h *PbftHandler) HandlePbftMsg(peer *p2p.Peer, payload []byte) {
 
 	// Global dedup check (includes msgType and payload data digest).
 	dk := pbftDedupKey(viewN, dt, srAddr, msgType, raw.GetData())
-	now := time.Now()
+	now = time.Now()
 	h.mu.Lock()
 	if exp, seen := h.dedup[dk]; seen && now.Before(exp) {
 		h.mu.Unlock()
@@ -664,7 +798,7 @@ func (h *PbftHandler) HandlePbftMsg(peer *p2p.Peer, payload []byte) {
 	// Forward original bytes to all other handshaked peers.
 	for _, p := range h.getPeers() {
 		if p != peer {
-			p.Send(p2p.MsgPbftMsg, payload)
+			peerTrySend(p, p2p.MsgPbftMsg, payload)
 		}
 	}
 
@@ -677,10 +811,64 @@ func (h *PbftHandler) HandlePbftMsg(peer *p2p.Peer, payload []byte) {
 	}
 }
 
+func (h *PbftHandler) openSlotGenNoLock(no string) uint64 {
+	if h.slotGen == nil {
+		h.slotGen = make(map[string]uint64)
+	}
+	h.nextSlotGen++
+	h.slotGen[no] = h.nextSlotGen
+	return h.nextSlotGen
+}
+
+func (h *PbftHandler) isSlotCompletedNoLock(no string, data []byte, now time.Time) bool {
+	done, ok := h.completedSlots[no]
+	if !ok {
+		return false
+	}
+	if now.Sub(done.at) > pbftSMTimeout {
+		delete(h.completedSlots, no)
+		return false
+	}
+	return done.dataHash == sha256.Sum256(data)
+}
+
+func (h *PbftHandler) markCompletedNoLock(no string, data []byte, now time.Time) {
+	if h.completedSlots == nil {
+		h.completedSlots = make(map[string]pbftCompletedSlot)
+	}
+	if _, exists := h.completedSlots[no]; !exists && len(h.completedSlots) >= pbftCompletedMaxSize {
+		for k, v := range h.completedSlots {
+			if now.Sub(v.at) > pbftSMTimeout {
+				delete(h.completedSlots, k)
+			}
+		}
+		if len(h.completedSlots) >= pbftCompletedMaxSize {
+			var oldestKey string
+			var oldestAt time.Time
+			first := true
+			for k, v := range h.completedSlots {
+				if first || v.at.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = v.at
+					first = false
+				}
+			}
+			if !first {
+				delete(h.completedSlots, oldestKey)
+			}
+		}
+	}
+	h.completedSlots[no] = pbftCompletedSlot{
+		dataHash: sha256.Sum256(data),
+		at:       now,
+	}
+}
+
 func (h *PbftHandler) onPrePrepare(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byte, srAddr tcommon.Address, isSwitch bool) {
 	viewN := raw.GetViewN()
 	dt := raw.GetDataType()
 	no := pbftNo(viewN, dt)
+	dataHash := sha256.Sum256(raw.GetData())
 
 	h.smMu.Lock()
 
@@ -688,37 +876,56 @@ func (h *PbftHandler) onPrePrepare(raw *corepb.PBFTMessage_Raw, rawBytes, sig []
 		// Match java-tron PbftMessageHandle.onPrePrepare (lines 108-113):
 		// when a block is applied during a fork switch, clear prior PBFT state
 		// for this slot and return without recording preVotes or emitting PREPARE.
+		delete(h.completedSlots, no)
 		h.removeNoLock(no)
 		h.smMu.Unlock()
 		return
 	}
 
+	now := time.Now()
 	if prevData, ok := h.preVotes[no]; ok {
 		if bytes.Equal(prevData, raw.GetData()) {
 			h.smMu.Unlock()
 			return // already seen PREPREPARE with same data for this slot
 		}
 		// Fork switch on the same slot: reset state before recording the new branch.
+		delete(h.completedSlots, no)
 		h.removeNoLock(no)
+	} else if done, completed := h.completedSlots[no]; completed {
+		if now.Sub(done.at) <= pbftSMTimeout && done.dataHash == dataHash {
+			h.smMu.Unlock()
+			return
+		}
+		delete(h.completedSlots, no)
 	}
 	h.preVotes[no] = append([]byte(nil), raw.GetData()...)
-	h.timeOuts[no] = time.Now()
+	h.timeOuts[no] = now
+	gen := h.openSlotGenNoLock(no)
 	replayed := h.checkPrepareMsgCacheNoLock(no)
+	beforeReplay := h.testBeforeReplayPre
 	h.smMu.Unlock()
 
+	if beforeReplay != nil {
+		beforeReplay(no)
+	}
+
 	for _, m := range replayed {
-		h.onPrepare(m.raw, m.rawBytes, m.sig, m.srAddr)
+		h.onPrepareForSlot(m.raw, m.rawBytes, m.sig, m.srAddr, gen, dataHash, true)
 	}
 
 	// SR-side: emit PREPARE for every local SR. Mirrors java-tron's
 	// PbftMessageHandle.onPrePrepare loop at line 128 which iterates
 	// `getSrMinerList(epoch)` and forwards a PREPARE per miner.
 	if h.producer != nil {
-		h.producer.EmitPrepare(raw)
+		h.producer.emitPrepareForSlot(raw, no, gen, dataHash)
 	}
 }
 
 func (h *PbftHandler) onPrepare(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byte, srAddr tcommon.Address) {
+	h.onPrepareForSlot(raw, rawBytes, sig, srAddr, 0, [32]byte{}, false)
+}
+
+func (h *PbftHandler) onPrepareForSlot(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byte, srAddr tcommon.Address, expectedGen uint64, expectedDataHash [32]byte, checkDataHash bool) {
 	viewN := raw.GetViewN()
 	epoch := raw.GetEpoch()
 	dt := raw.GetDataType()
@@ -728,10 +935,31 @@ func (h *PbftHandler) onPrepare(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byt
 
 	h.smMu.Lock()
 
+	if expectedGen != 0 {
+		if h.slotGen[no] != expectedGen {
+			h.smMu.Unlock()
+			return
+		}
+		if checkDataHash {
+			preData, ok := h.preVotes[no]
+			if !ok || sha256.Sum256(preData) != expectedDataHash {
+				h.smMu.Unlock()
+				return
+			}
+		}
+	}
+
+	now := time.Now()
 	if _, ok := h.preVotes[no]; !ok {
+		// Drop late post-quorum PREPAREs for an already committed proposal in O(1)
+		// without polluting pareMsgCache.
+		if h.isSlotCompletedNoLock(no, raw.GetData(), now) {
+			h.smMu.Unlock()
+			return
+		}
 		// PREPREPARE hasn't arrived yet; cache this PREPARE.
 		if len(h.pareMsgCache) < pbftCacheMaxSize {
-			h.pareMsgCache = append(h.pareMsgCache, pbftCachedMsg{raw: raw, rawBytes: rawBytes, sig: sig, srAddr: srAddr, added: time.Now()})
+			h.pareMsgCache = append(h.pareMsgCache, pbftCachedMsg{raw: raw, rawBytes: rawBytes, sig: sig, srAddr: srAddr, added: now})
 		}
 		h.smMu.Unlock()
 		return
@@ -742,6 +970,7 @@ func (h *PbftHandler) onPrepare(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byt
 	}
 	h.pareVoteMap[sk] = struct{}{}
 	h.recordSlotSMKeyLocked(no, sk)
+	gen := h.slotGen[no]
 	replayedCommits := h.checkCommitMsgCacheNoLock(sk)
 
 	// Track whether this PREPARE pushed us over the agreement threshold,
@@ -759,20 +988,29 @@ func (h *PbftHandler) onPrepare(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byt
 			emitCommit = true
 		}
 	}
+	beforeReplay := h.testBeforeReplayPrep
 	h.smMu.Unlock()
 
+	if beforeReplay != nil {
+		beforeReplay(no)
+	}
+
 	for _, m := range replayedCommits {
-		h.onCommit(m.raw, m.rawBytes, m.sig, m.srAddr)
+		h.onCommitForSlot(m.raw, m.rawBytes, m.sig, m.srAddr, gen)
 	}
 
 	// SR-side: on quorum-of-PREPARE, emit COMMIT for every local SR. Mirrors
 	// java-tron PbftMessageHandle.onPrepare's loop at line 173.
 	if emitCommit && h.producer != nil {
-		h.producer.EmitCommit(raw)
+		h.producer.emitCommitForSlot(raw, no, gen)
 	}
 }
 
 func (h *PbftHandler) onCommit(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byte, srAddr tcommon.Address) {
+	h.onCommitForSlot(raw, rawBytes, sig, srAddr, 0)
+}
+
+func (h *PbftHandler) onCommitForSlot(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byte, srAddr tcommon.Address, expectedGen uint64) {
 	viewN := raw.GetViewN()
 	epoch := raw.GetEpoch()
 	dt := raw.GetDataType()
@@ -781,16 +1019,29 @@ func (h *PbftHandler) onCommit(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byte
 	dk := pbftDataKey(viewN, epoch, dt, raw.GetData())
 
 	h.smMu.Lock()
-	defer h.smMu.Unlock()
 
+	if expectedGen != 0 && h.slotGen[no] != expectedGen {
+		h.smMu.Unlock()
+		return
+	}
+
+	now := time.Now()
 	if _, ok := h.pareVoteMap[sk]; !ok {
+		// Drop late 20th..27th SR COMMITs for an already committed proposal in O(1)
+		// without polluting commitMsgCache.
+		if h.isSlotCompletedNoLock(no, raw.GetData(), now) {
+			h.smMu.Unlock()
+			return
+		}
 		// PREPARE from this SR hasn't arrived yet; cache this COMMIT.
 		if len(h.commitMsgCache) < pbftCacheMaxSize {
-			h.commitMsgCache = append(h.commitMsgCache, pbftCachedMsg{raw: raw, rawBytes: rawBytes, sig: sig, srAddr: srAddr, added: time.Now()})
+			h.commitMsgCache = append(h.commitMsgCache, pbftCachedMsg{raw: raw, rawBytes: rawBytes, sig: sig, srAddr: srAddr, added: now})
 		}
+		h.smMu.Unlock()
 		return
 	}
 	if _, ok := h.commitVoteMap[sk]; ok {
+		h.smMu.Unlock()
 		return // already counted this SR's COMMIT
 	}
 	h.commitVoteMap[sk] = struct{}{}
@@ -802,12 +1053,42 @@ func (h *PbftHandler) onCommit(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byte
 	h.agreeCommit[dk]++
 	h.dataSignCache[dk] = append(h.dataSignCache[dk], sig)
 
+	var sigs [][]byte
+	curGen := h.slotGen[no]
+	shouldPersist := false
 	if h.agreeCommit[dk] >= h.agreeNodeCount() {
-		sigs := make([][]byte, len(h.dataSignCache[dk]))
-		copy(sigs, h.dataSignCache[dk])
-		h.removeNoLock(no)
-		h.writeQuorumResult(raw, rawBytes, sigs)
+		if h.persistingSlots == nil {
+			h.persistingSlots = make(map[string]uint64)
+		}
+		if existingGen, busy := h.persistingSlots[no]; !busy || existingGen != curGen {
+			h.persistingSlots[no] = curGen
+			sigs = make([][]byte, len(h.dataSignCache[dk]))
+			copy(sigs, h.dataSignCache[dk])
+			shouldPersist = true
+		}
 	}
+	beforePersist := h.testBeforePersist
+	h.smMu.Unlock()
+
+	if !shouldPersist {
+		return
+	}
+
+	if beforePersist != nil {
+		beforePersist(viewN)
+	}
+
+	err := h.writeQuorumResult(raw, rawBytes, sigs)
+
+	h.smMu.Lock()
+	if h.persistingSlots[no] == curGen {
+		delete(h.persistingSlots, no)
+	}
+	if err == nil && h.slotGen[no] == curGen {
+		h.markCompletedNoLock(no, raw.GetData(), time.Now())
+		h.removeNoLock(no)
+	}
+	h.smMu.Unlock()
 }
 
 func (h *PbftHandler) checkPrepareMsgCacheNoLock(no string) []pbftCachedMsg {
@@ -860,6 +1141,8 @@ func (h *PbftHandler) removeNoLock(no string) {
 	delete(h.preVotes, no)
 	delete(h.timeOuts, no)
 	delete(h.doneMsg, no)
+	delete(h.slotGen, no)
+	delete(h.persistingSlots, no)
 
 	var hadTracked bool
 	if smKeys, ok := h.slotSMKeys[no]; ok {
@@ -912,7 +1195,58 @@ func (h *PbftHandler) removeNoLock(no string) {
 	}
 }
 
-func (h *PbftHandler) writeQuorumResult(raw *corepb.PBFTMessage_Raw, rawBytes []byte, sigs [][]byte) {
+var pbftLatestBlockNumMu sync.Mutex
+
+// pbftLatestNumBatchAdapter routes Put calls from rawdb.WriteLatestPbftBlockNum
+// into an ethdb.Batch while reading current state from the backing store so
+// BlockSignData and LATEST_PBFT_BLOCK_NUM commit in one atomic batch without
+// duplicating schema keys outside core/rawdb.
+type pbftLatestNumBatchAdapter struct {
+	ethdb.KeyValueStore
+	batch  ethdb.Batch
+	putErr error
+}
+
+func (a *pbftLatestNumBatchAdapter) Put(key, value []byte) error {
+	if err := a.batch.Put(key, value); err != nil {
+		a.putErr = err
+		return err
+	}
+	return nil
+}
+
+func writeBlockSignDataAndLatestNum(db ethdb.KeyValueStore, blockNum int64, result *corepb.PBFTCommitResult) error {
+	if db == nil {
+		return fmt.Errorf("pbft sign data: nil db")
+	}
+	pbftLatestBlockNumMu.Lock()
+	defer pbftLatestBlockNumMu.Unlock()
+
+	cur, _, err := rawdb.ReadLatestPbftBlockNumStrict(db)
+	if err != nil {
+		return fmt.Errorf("pbft latest block num read: %w", err)
+	}
+
+	batch := db.NewBatch()
+	defer batch.Close()
+
+	if err := rawdb.WriteBlockSignData(batch, blockNum, result); err != nil {
+		return err
+	}
+	if blockNum > cur {
+		adapter := &pbftLatestNumBatchAdapter{
+			KeyValueStore: db,
+			batch:         batch,
+		}
+		rawdb.WriteLatestPbftBlockNum(adapter, blockNum)
+		if adapter.putErr != nil {
+			return adapter.putErr
+		}
+	}
+	return batch.Write()
+}
+
+func (h *PbftHandler) writeQuorumResult(raw *corepb.PBFTMessage_Raw, rawBytes []byte, sigs [][]byte) error {
 	result := &corepb.PBFTCommitResult{
 		Data:      rawBytes,
 		Signature: sigs,
@@ -921,21 +1255,29 @@ func (h *PbftHandler) writeQuorumResult(raw *corepb.PBFTMessage_Raw, rawBytes []
 	switch raw.GetDataType() {
 	case corepb.PBFTMessage_BLOCK:
 		if viewN < 0 || h.chain == nil {
-			return
+			return nil
 		}
 		head := h.chain.CurrentBlock()
 		if head == nil || uint64(viewN) > head.Number() {
-			return
+			return nil
 		}
 		bid, ok := h.chain.BlockIDByNumber(uint64(viewN))
 		if !ok || !bytes.Equal(bid.Hash[:], raw.GetData()) {
-			return
+			return nil
 		}
-		rawdb.WriteBlockSignData(h.db, viewN, result)
-		rawdb.WriteLatestPbftBlockNum(h.db, viewN)
+		if err := writeBlockSignDataAndLatestNum(h.db, viewN, result); err != nil {
+			pbftLog.Warn("PBFT quorum persist failed", "type", "BLOCK", "viewN", viewN, "sigs", len(sigs), "err", err)
+			return err
+		}
 		pbftLog.Debug("PBFT quorum persisted", "type", "BLOCK", "viewN", viewN, "sigs", len(sigs))
+		return nil
 	case corepb.PBFTMessage_SRL:
-		rawdb.WriteSrSignData(h.db, raw.GetEpoch(), result)
+		if err := rawdb.WriteSrSignData(h.db, raw.GetEpoch(), result); err != nil {
+			pbftLog.Warn("PBFT quorum persist failed", "type", "SRL", "epoch", raw.GetEpoch(), "sigs", len(sigs), "err", err)
+			return err
+		}
 		pbftLog.Debug("PBFT quorum persisted", "type", "SRL", "epoch", raw.GetEpoch(), "sigs", len(sigs))
+		return nil
 	}
+	return nil
 }
