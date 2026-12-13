@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	ethcrypto "github.com/ethereum/go-ethereum/crypto"
@@ -3195,142 +3196,123 @@ func TestDNSClientDeliveryMuCoordinatesPublicationAndReentrantCallback(t *testin
 		nodes49Hash := EntryHash(nodes49)
 		nodes50 := makeNodesRecord(t, &corepb.Endpoint{Address: []byte("198.51.210.50"), Port: 18888, NodeId: make([]byte, 64)})
 		nodes50Hash := EntryHash(nodes50)
+		root49 := makeSignedRootRecord(t, priv, nodes49Hash, emptyHash, 49)
+		root50 := makeSignedRootRecord(t, priv, nodes50Hash, emptyHash, 50)
 
-		res := &controlledOverlapResolver{
-			records: map[string][]string{
-				domain:                     {makeSignedRootRecord(t, priv, nodes49Hash, emptyHash, 49)},
-				nodes49Hash + "." + domain: {nodes49},
-				nodes50Hash + "." + domain: {nodes50},
-				emptyHash + "." + domain:   {emptyBranch},
-			},
-		}
-
-		inCallback := make(chan struct{})
-		releaseCallback := make(chan struct{})
-		sync50AtPublish := make(chan struct{})
-		var cbOnce, releaseOnce, pubOnce sync.Once
-		var sync50SawInactive atomic.Bool
-		unblockCallback := func() { releaseOnce.Do(func() { close(releaseCallback) }) }
-		defer unblockCallback()
-
-		var eventsMu sync.Mutex
-		var events []string
-		recordEvent := func(ev string) {
-			eventsMu.Lock()
-			events = append(events, ev)
-			eventsMu.Unlock()
-		}
-
-		var client *Client
-		client = NewClient([]string{url}, false, func(addrs []string) {
-			recordEvent("onNodes:start:" + strings.Join(addrs, ","))
-			// Confirm zero mutexes are held while onNodes executes.
-			client.mu.Lock()
-			client.mu.Unlock()
-			cbOnce.Do(func() {
-				close(inCallback)
-				<-releaseCallback
-			})
-			recordEvent("onNodes:end:" + strings.Join(addrs, ","))
-		})
-		client.resolver = res
-
-		syncOnceDone := make(chan struct{})
-		go func() {
-			defer close(syncOnceDone)
-			client.syncOnce()
-		}()
-
-		// 1. Hold onNodes(49) actively open with an explicit completion barrier.
-		select {
-		case <-inCallback:
-		case <-time.After(time.Second):
-			t.Fatal("syncOnce never entered onNodes(49)")
-		}
-
-		// 2. Advance root to seq=50, install beforePublishHook, and start concurrent SyncTree(50).
-		res.mu.Lock()
-		res.records[domain] = []string{makeSignedRootRecord(t, priv, nodes50Hash, emptyHash, 50)}
-		res.mu.Unlock()
-		client.beforePublishHook = func() {
-			pubOnce.Do(func() {
-				client.mu.Lock()
-				if !client.deliveryActive {
-					sync50SawInactive.Store(true)
-				}
-				client.mu.Unlock()
-				close(sync50AtPublish)
-			})
-		}
-
-		sync50Done := make(chan error, 1)
-		go func() {
-			nodes, err := client.SyncTree(context.Background(), url)
-			if err == nil && (len(nodes) != 1 || nodes[0].Addr(false) != "198.51.210.50:18888") {
-				err = fmt.Errorf("unexpected SyncTree(50) nodes: %+v", nodes)
+		synctest.Test(t, func(t *testing.T) {
+			res := &controlledOverlapResolver{
+				records: map[string][]string{
+					domain:                     {root49},
+					nodes49Hash + "." + domain: {nodes49},
+					nodes50Hash + "." + domain: {nodes50},
+					emptyHash + "." + domain:   {emptyBranch},
+				},
 			}
-			recordEvent("sync50Done")
-			sync50Done <- err
-		}()
 
-		// 3. Wait until SyncTree(50) finishes ALL DNS I/O and reaches waitDeliveryTurnLocked.
-		select {
-		case <-sync50AtPublish:
-		case <-time.After(time.Second):
-			t.Fatal("SyncTree(50) never reached fresh-publication deliveryCond barrier")
-		}
-		if sync50SawInactive.Load() {
-			t.Fatal("deliveryActive was false when SyncTree(50) arrived while onNodes(49) was open")
-		}
-		select {
-		case err := <-sync50Done:
-			t.Fatalf("SyncTree(50) returned while onNodes(49) was still open (err=%v)", err)
-		default:
-		}
-		client.mu.Lock()
-		seqWhileHeld := client.rootSeq[rootKey]
-		client.mu.Unlock()
-		if seqWhileHeld != 49 {
-			t.Fatalf("SyncTree(50) published seq=%d while onNodes(49) was still open", seqWhileHeld)
-		}
+			inCallback := make(chan struct{})
+			releaseCallback := make(chan struct{})
+			sync50Waiting := make(chan struct{})
+			var cbOnce, releaseOnce, waitOnce sync.Once
+			unblockCallback := func() { releaseOnce.Do(func() { close(releaseCallback) }) }
+			defer unblockCallback()
 
-		// 4. Release onNodes(49): callback MUST finish strictly BEFORE SyncTree(50) publishes & returns.
-		unblockCallback()
-		select {
-		case <-syncOnceDone:
-		case <-time.After(time.Second):
-			t.Fatal("syncOnce did not finish after releasing onNodes")
-		}
-		select {
-		case err := <-sync50Done:
-			if err != nil {
+			var eventsMu sync.Mutex
+			var events []string
+			recordEvent := func(ev string) {
+				eventsMu.Lock()
+				events = append(events, ev)
+				eventsMu.Unlock()
+			}
+
+			var client *Client
+			client = NewClient([]string{url}, false, func(addrs []string) {
+				recordEvent("onNodes:start:" + strings.Join(addrs, ","))
+				client.mu.Lock()
+				client.mu.Unlock()
+				cbOnce.Do(func() {
+					close(inCallback)
+					<-releaseCallback
+				})
+				recordEvent("onNodes:end:" + strings.Join(addrs, ","))
+			})
+			client.resolver = res
+
+			syncOnceDone := make(chan struct{})
+			go func() {
+				defer close(syncOnceDone)
+				client.syncOnce()
+			}()
+
+			// 1. Hold onNodes(49) actively open with an explicit completion barrier.
+			<-inCallback
+			synctest.Wait()
+
+			// 2. Advance root to seq=50, install onDeliveryWaitHook, and start concurrent SyncTree(50).
+			res.mu.Lock()
+			res.records[domain] = []string{root50}
+			res.mu.Unlock()
+			client.mu.Lock()
+			client.onDeliveryWaitHook = func() {
+				waitOnce.Do(func() { close(sync50Waiting) })
+			}
+			client.mu.Unlock()
+
+			sync50Done := make(chan error, 1)
+			go func() {
+				nodes, err := client.SyncTree(context.Background(), url)
+				if err == nil && (len(nodes) != 1 || nodes[0].Addr(false) != "198.51.210.50:18888") {
+					err = fmt.Errorf("unexpected SyncTree(50) nodes: %+v", nodes)
+				}
+				recordEvent("sync50Done")
+				sync50Done <- err
+			}()
+
+			// 3. Prove SyncTree(50) observed deliveryActive==true, captured deliveryDone,
+			// AND is durably parked inside select { case <-done: case <-ctx.Done(): }.
+			<-sync50Waiting
+			synctest.Wait()
+
+			select {
+			case err := <-sync50Done:
+				t.Fatalf("SyncTree(50) returned while onNodes(49) was still open (err=%v)", err)
+			default:
+			}
+			client.mu.Lock()
+			seqWhileHeld := client.rootSeq[rootKey]
+			client.mu.Unlock()
+			if seqWhileHeld != 49 {
+				t.Fatalf("SyncTree(50) published seq=%d while onNodes(49) was still open", seqWhileHeld)
+			}
+
+			// 4. Release onNodes(49): callback MUST finish strictly BEFORE SyncTree(50) publishes & returns.
+			unblockCallback()
+			<-syncOnceDone
+			if err := <-sync50Done; err != nil {
 				t.Fatalf("SyncTree(50) failed: %v", err)
 			}
-		case <-time.After(time.Second):
-			t.Fatal("SyncTree(50) did not finish after onNodes(49) completed")
-		}
 
-		eventsMu.Lock()
-		gotEvents := append([]string(nil), events...)
-		eventsMu.Unlock()
-		wantEvents := []string{
-			"onNodes:start:198.51.210.49:18888",
-			"onNodes:end:198.51.210.49:18888",
-			"sync50Done",
-		}
-		if strings.Join(gotEvents, "|") != strings.Join(wantEvents, "|") {
-			t.Fatalf("unexpected delivery/publish ordering: got %v, want %v", gotEvents, wantEvents)
-		}
-		client.mu.Lock()
-		finalSeq := client.rootSeq[rootKey]
-		active, depth, owner := client.deliveryActive, client.deliveryDepth, client.deliveryOwnerGID
-		client.mu.Unlock()
-		if finalSeq != 50 {
-			t.Fatalf("final rootSeq = %d, want 50", finalSeq)
-		}
-		if active || depth != 0 || owner != 0 {
-			t.Fatalf("delivery state not clean after completion: active=%v depth=%d owner=%d", active, depth, owner)
-		}
+			eventsMu.Lock()
+			gotEvents := append([]string(nil), events...)
+			eventsMu.Unlock()
+			wantEvents := []string{
+				"onNodes:start:198.51.210.49:18888",
+				"onNodes:end:198.51.210.49:18888",
+				"sync50Done",
+			}
+			if strings.Join(gotEvents, "|") != strings.Join(wantEvents, "|") {
+				t.Fatalf("unexpected delivery/publish ordering: got %v, want %v", gotEvents, wantEvents)
+			}
+			client.mu.Lock()
+			finalSeq := client.rootSeq[rootKey]
+			active, depth, owner, doneCh := client.deliveryActive, client.deliveryDepth, client.deliveryOwnerGID, client.deliveryDone
+			client.mu.Unlock()
+			if finalSeq != 50 {
+				t.Fatalf("final rootSeq = %d, want 50", finalSeq)
+			}
+			if active || depth != 0 || owner != 0 || doneCh != nil {
+				t.Fatalf("delivery state not clean after completion: active=%v depth=%d owner=%d done=%v", active, depth, owner, doneCh)
+			}
+		})
 	})
 
 	t.Run("reentrant_SyncTree50_plus_concurrent_cache_hit_SyncTree50", func(t *testing.T) {
@@ -3345,148 +3327,134 @@ func TestDNSClientDeliveryMuCoordinatesPublicationAndReentrantCallback(t *testin
 		nodes49Hash := EntryHash(nodes49)
 		nodes50 := makeNodesRecord(t, &corepb.Endpoint{Address: []byte("198.51.211.50"), Port: 18888, NodeId: make([]byte, 64)})
 		nodes50Hash := EntryHash(nodes50)
+		root49 := makeSignedRootRecord(t, priv, nodes49Hash, emptyHash, 49)
+		root50 := makeSignedRootRecord(t, priv, nodes50Hash, emptyHash, 50)
 
-		var client *Client
-		var nestedNodes []DNSNode
-		var nestedErr error
-		var nested50Lookups, goroutineB50Lookups atomic.Int32
-		var afterNested atomic.Bool
+		synctest.Test(t, func(t *testing.T) {
+			var client *Client
+			var nestedNodes []DNSNode
+			var nestedErr error
+			var nested50Lookups, goroutineB50Lookups atomic.Int32
+			var afterNested atomic.Bool
 
-		res := &controlledOverlapResolver{
-			records: map[string][]string{
-				domain:                     {makeSignedRootRecord(t, priv, nodes49Hash, emptyHash, 49)},
-				nodes49Hash + "." + domain: {nodes49},
-				nodes50Hash + "." + domain: {nodes50},
-				emptyHash + "." + domain:   {emptyBranch},
-			},
-			onQuery: func(name string) {
-				if name == nodes50Hash+"."+domain {
-					if !afterNested.Load() {
-						nested50Lookups.Add(1)
-						// Prove c.mu is NOT held during nested reentrant DNS I/O!
-						client.mu.Lock()
-						client.mu.Unlock()
-					} else {
-						goroutineB50Lookups.Add(1)
+			res := &controlledOverlapResolver{
+				records: map[string][]string{
+					domain:                     {root49},
+					nodes49Hash + "." + domain: {nodes49},
+					nodes50Hash + "." + domain: {nodes50},
+					emptyHash + "." + domain:   {emptyBranch},
+				},
+				onQuery: func(name string) {
+					if name == nodes50Hash+"."+domain {
+						if !afterNested.Load() {
+							nested50Lookups.Add(1)
+							// Prove c.mu is NOT held during nested reentrant DNS I/O!
+							client.mu.Lock()
+							client.mu.Unlock()
+						} else {
+							goroutineB50Lookups.Add(1)
+						}
 					}
-				}
-			},
-		}
-
-		pausedAfterNested := make(chan struct{})
-		releaseCallback := make(chan struct{})
-		goroutineBAtCommit := make(chan struct{})
-		var releaseOnce, commitOnce sync.Once
-		unblockCallback := func() { releaseOnce.Do(func() { close(releaseCallback) }) }
-		defer unblockCallback()
-
-		var eventsMu sync.Mutex
-		var events []string
-		recordEvent := func(ev string) {
-			eventsMu.Lock()
-			events = append(events, ev)
-			eventsMu.Unlock()
-		}
-
-		client = NewClient([]string{url}, false, func(addrs []string) {
-			// Step 1: synchronously publish seq=50 inside onNodes(49).
-			res.mu.Lock()
-			res.records[domain] = []string{makeSignedRootRecord(t, priv, nodes50Hash, emptyHash, 50)}
-			res.mu.Unlock()
-			nestedNodes, nestedErr = client.SyncTree(context.Background(), url)
-			afterNested.Store(true)
-			recordEvent("onNodes:nested50Done")
-			// Step 2: pause before returning from onNodes(49) while seq=50 is now cached.
-			close(pausedAfterNested)
-			<-releaseCallback
-			recordEvent("onNodes:end")
-		})
-		client.resolver = res
-
-		syncOnceDone := make(chan struct{})
-		go func() {
-			defer close(syncOnceDone)
-			client.syncOnce()
-		}()
-
-		select {
-		case <-pausedAfterNested:
-		case <-time.After(2 * time.Second):
-			t.Fatal("reentrant SyncTree(50) inside onNodes(49) did not complete")
-		}
-		if nestedErr != nil {
-			t.Fatalf("reentrant SyncTree(50) failed: %v", nestedErr)
-		}
-		if len(nestedNodes) != 1 || nestedNodes[0].Addr(false) != "198.51.211.50:18888" {
-			t.Fatalf("reentrant SyncTree(50) nodes = %+v, want 198.51.211.50:18888", nestedNodes)
-		}
-		if nested50Lookups.Load() == 0 {
-			t.Fatal("expected nested SyncTree(50) to perform DNS lookup")
-		}
-
-		// Clear low-level entry cache so Goroutine B taking zero nodes50Hash lookups
-		// proves it took the treeState cache-hit path.
-		client.mu.Lock()
-		client.cache = make(map[string]Entry)
-		client.mu.Unlock()
-		client.beforeCommitHook = func() {
-			commitOnce.Do(func() { close(goroutineBAtCommit) })
-		}
-
-		// Step 3: Goroutine B runs SyncTree(50) (cache-hit path) while onNodes(49) is paused.
-		syncBDone := make(chan error, 1)
-		go func() {
-			nodes, err := client.SyncTree(context.Background(), url)
-			if err == nil && (len(nodes) != 1 || nodes[0].Addr(false) != "198.51.211.50:18888") {
-				err = fmt.Errorf("unexpected Goroutine B nodes: %+v", nodes)
+				},
 			}
-			recordEvent("syncBReturned")
-			syncBDone <- err
-		}()
 
-		select {
-		case <-goroutineBAtCommit:
-		case <-time.After(time.Second):
-			t.Fatal("Goroutine B cache-hit SyncTree(50) never reached beforeCommitHook")
-		}
-		if goroutineB50Lookups.Load() != 0 {
-			t.Fatalf("expected Goroutine B to take cache-hit path (0 nodes50Hash lookups), got %d", goroutineB50Lookups.Load())
-		}
-		select {
-		case err := <-syncBDone:
-			t.Fatalf("Goroutine B cache-hit SyncTree(50) returned before onNodes(49) finished (err=%v)", err)
-		default:
-		}
+			pausedAfterNested := make(chan struct{})
+			releaseCallback := make(chan struct{})
+			goroutineBWaiting := make(chan struct{})
+			var releaseOnce, waitOnce sync.Once
+			unblockCallback := func() { releaseOnce.Do(func() { close(releaseCallback) }) }
+			defer unblockCallback()
 
-		// Step 4: Release onNodes(49) -> Goroutine B wakes and returns strictly AFTER onNodes(49).
-		unblockCallback()
-		select {
-		case <-syncOnceDone:
-		case <-time.After(time.Second):
-			t.Fatal("syncOnce did not complete")
-		}
-		select {
-		case err := <-syncBDone:
-			if err != nil {
+			var eventsMu sync.Mutex
+			var events []string
+			recordEvent := func(ev string) {
+				eventsMu.Lock()
+				events = append(events, ev)
+				eventsMu.Unlock()
+			}
+
+			client = NewClient([]string{url}, false, func(addrs []string) {
+				res.mu.Lock()
+				res.records[domain] = []string{root50}
+				res.mu.Unlock()
+				nestedNodes, nestedErr = client.SyncTree(context.Background(), url)
+				afterNested.Store(true)
+				recordEvent("onNodes:nested50Done")
+				close(pausedAfterNested)
+				<-releaseCallback
+				recordEvent("onNodes:end")
+			})
+			client.resolver = res
+
+			syncOnceDone := make(chan struct{})
+			go func() {
+				defer close(syncOnceDone)
+				client.syncOnce()
+			}()
+
+			<-pausedAfterNested
+			synctest.Wait()
+			if nestedErr != nil {
+				t.Fatalf("reentrant SyncTree(50) failed: %v", nestedErr)
+			}
+			if len(nestedNodes) != 1 || nestedNodes[0].Addr(false) != "198.51.211.50:18888" {
+				t.Fatalf("reentrant SyncTree(50) nodes = %+v, want 198.51.211.50:18888", nestedNodes)
+			}
+			if nested50Lookups.Load() == 0 {
+				t.Fatal("expected nested SyncTree(50) to perform DNS lookup")
+			}
+
+			// Clear low-level entry cache so Goroutine B taking zero nodes50Hash lookups
+			// proves it took the treeState cache-hit path.
+			client.mu.Lock()
+			client.cache = make(map[string]Entry)
+			client.onDeliveryWaitHook = func() {
+				waitOnce.Do(func() { close(goroutineBWaiting) })
+			}
+			client.mu.Unlock()
+
+			syncBDone := make(chan error, 1)
+			go func() {
+				nodes, err := client.SyncTree(context.Background(), url)
+				if err == nil && (len(nodes) != 1 || nodes[0].Addr(false) != "198.51.211.50:18888") {
+					err = fmt.Errorf("unexpected Goroutine B nodes: %+v", nodes)
+				}
+				recordEvent("syncBReturned")
+				syncBDone <- err
+			}()
+
+			// Deterministically prove Goroutine B captured deliveryDone and is durably parked.
+			<-goroutineBWaiting
+			synctest.Wait()
+			if goroutineB50Lookups.Load() != 0 {
+				t.Fatalf("expected Goroutine B to take cache-hit path (0 nodes50Hash lookups), got %d", goroutineB50Lookups.Load())
+			}
+			select {
+			case err := <-syncBDone:
+				t.Fatalf("Goroutine B cache-hit SyncTree(50) returned before onNodes(49) finished (err=%v)", err)
+			default:
+			}
+
+			unblockCallback()
+			<-syncOnceDone
+			if err := <-syncBDone; err != nil {
 				t.Fatalf("Goroutine B failed: %v", err)
 			}
-		case <-time.After(time.Second):
-			t.Fatal("Goroutine B did not wake after onNodes(49) finished")
-		}
 
-		eventsMu.Lock()
-		gotEvents := append([]string(nil), events...)
-		eventsMu.Unlock()
-		wantEvents := []string{"onNodes:nested50Done", "onNodes:end", "syncBReturned"}
-		if strings.Join(gotEvents, "|") != strings.Join(wantEvents, "|") {
-			t.Fatalf("unexpected reentrant/cache-hit order: got %v, want %v", gotEvents, wantEvents)
-		}
-		client.mu.Lock()
-		active, depth, owner := client.deliveryActive, client.deliveryDepth, client.deliveryOwnerGID
-		client.mu.Unlock()
-		if active || depth != 0 || owner != 0 {
-			t.Fatalf("delivery state leaked: active=%v depth=%d owner=%d", active, depth, owner)
-		}
+			eventsMu.Lock()
+			gotEvents := append([]string(nil), events...)
+			eventsMu.Unlock()
+			wantEvents := []string{"onNodes:nested50Done", "onNodes:end", "syncBReturned"}
+			if strings.Join(gotEvents, "|") != strings.Join(wantEvents, "|") {
+				t.Fatalf("unexpected reentrant/cache-hit order: got %v, want %v", gotEvents, wantEvents)
+			}
+			client.mu.Lock()
+			active, depth, owner, doneCh := client.deliveryActive, client.deliveryDepth, client.deliveryOwnerGID, client.deliveryDone
+			client.mu.Unlock()
+			if active || depth != 0 || owner != 0 || doneCh != nil {
+				t.Fatalf("delivery state leaked: active=%v depth=%d owner=%d done=%v", active, depth, owner, doneCh)
+			}
+		})
 	})
 
 	t.Run("reentrant_syncOnce_and_panic_recovery_wakes_waiter", func(t *testing.T) {
@@ -3501,138 +3469,379 @@ func TestDNSClientDeliveryMuCoordinatesPublicationAndReentrantCallback(t *testin
 		nodes49Hash := EntryHash(nodes49)
 		nodes50 := makeNodesRecord(t, &corepb.Endpoint{Address: []byte("198.51.212.50"), Port: 18888, NodeId: make([]byte, 64)})
 		nodes50Hash := EntryHash(nodes50)
-
-		res := &controlledOverlapResolver{
-			records: map[string][]string{
-				domain:                     {makeSignedRootRecord(t, priv, nodes49Hash, emptyHash, 49)},
-				nodes49Hash + "." + domain: {nodes49},
-				nodes50Hash + "." + domain: {nodes50},
-				emptyHash + "." + domain:   {emptyBranch},
-			},
-		}
-
-		// Part A: Guarded 1-level reentrant syncOnce inside onNodes.
-		var client *Client
-		var delivered [][]string
-		var depthCount atomic.Int32
-		client = NewClient([]string{url}, false, func(addrs []string) {
-			delivered = append(delivered, append([]string(nil), addrs...))
-			if depthCount.Add(1) == 1 {
-				res.mu.Lock()
-				res.records[domain] = []string{makeSignedRootRecord(t, priv, nodes50Hash, emptyHash, 50)}
-				res.mu.Unlock()
-				client.syncOnce()
-			}
-		})
-		client.resolver = res
-
-		reentDone := make(chan struct{})
-		go func() {
-			defer close(reentDone)
-			client.syncOnce()
-		}()
-		select {
-		case <-reentDone:
-		case <-time.After(2 * time.Second):
-			t.Fatal("guarded reentrant syncOnce inside onNodes deadlocked")
-		}
-		if len(delivered) != 2 || delivered[0][0] != "198.51.212.49:18888" || delivered[1][0] != "198.51.212.50:18888" {
-			t.Fatalf("unexpected reentrant syncOnce deliveries: %+v", delivered)
-		}
-		client.mu.Lock()
-		active, depth, owner := client.deliveryActive, client.deliveryDepth, client.deliveryOwnerGID
-		client.mu.Unlock()
-		if active || depth != 0 || owner != 0 {
-			t.Fatalf("delivery state leaked after reentrant syncOnce: active=%v depth=%d owner=%d", active, depth, owner)
-		}
-
-		// Part B: Panic inside onNodes clears deliveryActive and wakes blocked SyncTree(51).
 		nodes51 := makeNodesRecord(t, &corepb.Endpoint{Address: []byte("198.51.212.51"), Port: 18888, NodeId: make([]byte, 64)})
 		nodes51Hash := EntryHash(nodes51)
-		res.mu.Lock()
-		res.records[nodes51Hash+"."+domain] = []string{nodes51}
-		res.mu.Unlock()
+		root49 := makeSignedRootRecord(t, priv, nodes49Hash, emptyHash, 49)
+		root50 := makeSignedRootRecord(t, priv, nodes50Hash, emptyHash, 50)
+		root51 := makeSignedRootRecord(t, priv, nodes51Hash, emptyHash, 51)
 
-		inPanicCB := make(chan struct{})
-		triggerPanic := make(chan struct{})
-		sync51AtPublish := make(chan struct{})
-		var triggerOnce, pubOnce sync.Once
-		releasePanic := func() { triggerOnce.Do(func() { close(triggerPanic) }) }
-		defer releasePanic()
+		synctest.Test(t, func(t *testing.T) {
+			res := &controlledOverlapResolver{
+				records: map[string][]string{
+					domain:                     {root49},
+					nodes49Hash + "." + domain: {nodes49},
+					nodes50Hash + "." + domain: {nodes50},
+					nodes51Hash + "." + domain: {nodes51},
+					emptyHash + "." + domain:   {emptyBranch},
+				},
+			}
 
-		clientPanic := NewClient([]string{url}, false, func(addrs []string) {
-			close(inPanicCB)
-			<-triggerPanic
-			panic("simulated onNodes panic")
-		})
-		clientPanic.resolver = res
+			// Part A: Guarded 1-level reentrant syncOnce inside onNodes.
+			var client *Client
+			var delivered [][]string
+			var depthCount atomic.Int32
+			client = NewClient([]string{url}, false, func(addrs []string) {
+				delivered = append(delivered, append([]string(nil), addrs...))
+				if depthCount.Add(1) == 1 {
+					res.mu.Lock()
+					res.records[domain] = []string{root50}
+					res.mu.Unlock()
+					client.syncOnce()
+				}
+			})
+			client.resolver = res
+			client.syncOnce()
 
-		panicCaught := make(chan any, 1)
-		go func() {
-			defer func() { panicCaught <- recover() }()
-			clientPanic.syncOnce()
-		}()
-		select {
-		case <-inPanicCB:
-		case <-time.After(time.Second):
-			t.Fatal("panic test syncOnce never entered onNodes")
-		}
+			if len(delivered) != 2 || delivered[0][0] != "198.51.212.49:18888" || delivered[1][0] != "198.51.212.50:18888" {
+				t.Fatalf("unexpected reentrant syncOnce deliveries: %+v", delivered)
+			}
+			client.mu.Lock()
+			active, depth, owner, doneCh := client.deliveryActive, client.deliveryDepth, client.deliveryOwnerGID, client.deliveryDone
+			client.mu.Unlock()
+			if active || depth != 0 || owner != 0 || doneCh != nil {
+				t.Fatalf("delivery state leaked after reentrant syncOnce: active=%v depth=%d owner=%d done=%v", active, depth, owner, doneCh)
+			}
 
-		res.mu.Lock()
-		res.records[domain] = []string{makeSignedRootRecord(t, priv, nodes51Hash, emptyHash, 51)}
-		res.mu.Unlock()
-		clientPanic.beforePublishHook = func() {
-			pubOnce.Do(func() { close(sync51AtPublish) })
-		}
+			// Part B: Panic inside onNodes closes deliveryDone and wakes a durably parked SyncTree(51).
+			inPanicCB := make(chan struct{})
+			triggerPanic := make(chan struct{})
+			sync51Waiting := make(chan struct{})
+			var triggerOnce, waitOnce sync.Once
+			releasePanic := func() { triggerOnce.Do(func() { close(triggerPanic) }) }
+			defer releasePanic()
 
-		sync51Nodes := make(chan []DNSNode, 1)
-		sync51Err := make(chan error, 1)
-		go func() {
-			nodes, err := clientPanic.SyncTree(context.Background(), url)
-			sync51Nodes <- nodes
-			sync51Err <- err
-		}()
-		select {
-		case <-sync51AtPublish:
-		case <-time.After(time.Second):
-			t.Fatal("SyncTree(51) never reached beforePublishHook")
-		}
+			clientPanic := NewClient([]string{url}, false, func(addrs []string) {
+				close(inPanicCB)
+				<-triggerPanic
+				panic("simulated onNodes panic")
+			})
+			clientPanic.resolver = res
 
-		// Trigger panic inside onNodes -> defer must clear deliveryActive and wake SyncTree(51).
-		releasePanic()
-		select {
-		case r := <-panicCaught:
-			if r == nil {
+			panicCaught := make(chan any, 1)
+			go func() {
+				defer func() { panicCaught <- recover() }()
+				clientPanic.syncOnce()
+			}()
+			<-inPanicCB
+			synctest.Wait()
+
+			res.mu.Lock()
+			res.records[domain] = []string{root51}
+			res.mu.Unlock()
+			clientPanic.mu.Lock()
+			clientPanic.onDeliveryWaitHook = func() {
+				waitOnce.Do(func() { close(sync51Waiting) })
+			}
+			clientPanic.mu.Unlock()
+
+			sync51Nodes := make(chan []DNSNode, 1)
+			sync51Err := make(chan error, 1)
+			go func() {
+				nodes, err := clientPanic.SyncTree(context.Background(), url)
+				sync51Nodes <- nodes
+				sync51Err <- err
+			}()
+
+			// Prove SyncTree(51) captured deliveryDone AND is durably parked before panicking onNodes.
+			<-sync51Waiting
+			synctest.Wait()
+			select {
+			case err := <-sync51Err:
+				t.Fatalf("SyncTree(51) returned before onNodes panic unwound (err=%v)", err)
+			default:
+			}
+
+			releasePanic()
+			if r := <-panicCaught; r == nil {
 				t.Fatal("expected simulated panic from onNodes")
 			}
-		case <-time.After(time.Second):
-			t.Fatal("panicking syncOnce did not exit")
-		}
-		select {
-		case err := <-sync51Err:
-			if err != nil {
+			if err := <-sync51Err; err != nil {
 				t.Fatalf("SyncTree(51) failed after panic recovery: %v", err)
 			}
-		case <-time.After(time.Second):
-			t.Fatal("SyncTree(51) remained stuck after onNodes panicked")
+			got51 := <-sync51Nodes
+			if len(got51) != 1 || got51[0].Addr(false) != "198.51.212.51:18888" {
+				t.Fatalf("SyncTree(51) nodes = %+v, want 198.51.212.51:18888", got51)
+			}
+			clientPanic.mu.Lock()
+			active, depth, owner, doneCh = clientPanic.deliveryActive, clientPanic.deliveryDepth, clientPanic.deliveryOwnerGID, clientPanic.deliveryDone
+			clientPanic.mu.Unlock()
+			if active || depth != 0 || owner != 0 || doneCh != nil {
+				t.Fatalf("delivery state leaked after panic recovery: active=%v depth=%d owner=%d done=%v", active, depth, owner, doneCh)
+			}
+		})
+	})
+
+	t.Run("cache_hit_SyncTree_cancelled_while_waiting_behind_onNodes", func(t *testing.T) {
+		priv, err := ethcrypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
 		}
-		got51 := <-sync51Nodes
-		if len(got51) != 1 || got51[0].Addr(false) != "198.51.212.51:18888" {
-			t.Fatalf("SyncTree(51) nodes = %+v, want 198.51.212.51:18888", got51)
+		domain := "delivery-cancel-cachehit.trondisco.test"
+		url := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&priv.PublicKey)) + "@" + domain
+		l, _ := ParseLinkEntry(url)
+		rootKey := canonicalTreeKey(l)
+
+		nodes49 := makeNodesRecord(t, &corepb.Endpoint{Address: []byte("198.51.213.49"), Port: 18888, NodeId: make([]byte, 64)})
+		nodes49Hash := EntryHash(nodes49)
+		nodes50 := makeNodesRecord(t, &corepb.Endpoint{Address: []byte("198.51.213.50"), Port: 18888, NodeId: make([]byte, 64)})
+		nodes50Hash := EntryHash(nodes50)
+		root49 := makeSignedRootRecord(t, priv, nodes49Hash, emptyHash, 49)
+		root50 := makeSignedRootRecord(t, priv, nodes50Hash, emptyHash, 50)
+
+		synctest.Test(t, func(t *testing.T) {
+			var goroutineB50Lookups atomic.Int32
+			var afterNested atomic.Bool
+			res := &controlledOverlapResolver{
+				records: map[string][]string{
+					domain:                     {root49},
+					nodes49Hash + "." + domain: {nodes49},
+					nodes50Hash + "." + domain: {nodes50},
+					emptyHash + "." + domain:   {emptyBranch},
+				},
+				onQuery: func(name string) {
+					if name == nodes50Hash+"."+domain && afterNested.Load() {
+						goroutineB50Lookups.Add(1)
+					}
+				},
+			}
+
+			pausedAfterNested := make(chan struct{})
+			releaseCallback := make(chan struct{})
+			bWaiting := make(chan struct{})
+			var releaseOnce, waitOnce sync.Once
+			unblockCallback := func() { releaseOnce.Do(func() { close(releaseCallback) }) }
+			defer unblockCallback()
+
+			var client *Client
+			var nestedErr error
+			client = NewClient([]string{url}, false, func(addrs []string) {
+				res.mu.Lock()
+				res.records[domain] = []string{root50}
+				res.mu.Unlock()
+				_, nestedErr = client.SyncTree(context.Background(), url)
+				afterNested.Store(true)
+				close(pausedAfterNested)
+				<-releaseCallback
+			})
+			client.resolver = res
+
+			syncOnceDone := make(chan struct{})
+			go func() {
+				defer close(syncOnceDone)
+				client.syncOnce()
+			}()
+			<-pausedAfterNested
+			synctest.Wait()
+			if nestedErr != nil {
+				t.Fatalf("nested SyncTree(50) failed: %v", nestedErr)
+			}
+
+			// Clear low-level entry cache so Goroutine B uses the treeState cache-hit path.
+			client.mu.Lock()
+			client.cache = make(map[string]Entry)
+			client.onDeliveryWaitHook = func() {
+				waitOnce.Do(func() { close(bWaiting) })
+			}
+			client.mu.Unlock()
+
+			cancelCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			type syncRes struct {
+				nodes []DNSNode
+				err   error
+			}
+			bResCh := make(chan syncRes, 1)
+			go func() {
+				nodes, err := client.SyncTree(cancelCtx, url)
+				bResCh <- syncRes{nodes: nodes, err: err}
+			}()
+
+			// Prove Goroutine B is durably parked inside select waiting on deliveryDone.
+			<-bWaiting
+			synctest.Wait()
+			if goroutineB50Lookups.Load() != 0 {
+				t.Fatalf("expected cache-hit path (0 nodes50Hash lookups), got %d", goroutineB50Lookups.Load())
+			}
+			select {
+			case res := <-bResCh:
+				t.Fatalf("cache-hit SyncTree returned before cancel (nodes=%d err=%v)", len(res.nodes), res.err)
+			default:
+			}
+			client.mu.Lock()
+			pinRefsBeforeCancel := 0
+			if pe := client.pinnedSeq[rootKey]; pe != nil {
+				pinRefsBeforeCancel = pe.refs
+			}
+			client.mu.Unlock()
+			if pinRefsBeforeCancel != 2 {
+				t.Fatalf("expected 2 pinnedSeq refs while Goroutine B is parked, got %d", pinRefsBeforeCancel)
+			}
+
+			// Cancel Goroutine B while onNodes(49) is STILL paused: B must return
+			// context.Canceled with 0 nodes immediately and release its sequence pin.
+			cancel()
+			bRes := <-bResCh
+			if !errors.Is(bRes.err, context.Canceled) {
+				t.Fatalf("cancelled cache-hit SyncTree err = %v, want context.Canceled", bRes.err)
+			}
+			if len(bRes.nodes) != 0 {
+				t.Fatalf("cancelled cache-hit SyncTree returned %d nodes, want 0", len(bRes.nodes))
+			}
+			client.mu.Lock()
+			pinRefsWhileCBOpen := 0
+			if pe := client.pinnedSeq[rootKey]; pe != nil {
+				pinRefsWhileCBOpen = pe.refs
+			}
+			client.mu.Unlock()
+			if pinRefsWhileCBOpen != 1 {
+				t.Fatalf("cancelled cache-hit waiter retained pin: pinnedSeq refs = %d, want 1 (only syncOnce)", pinRefsWhileCBOpen)
+			}
+
+			unblockCallback()
+			<-syncOnceDone
+			client.mu.Lock()
+			pinsAfter := len(client.pinnedSeq)
+			client.mu.Unlock()
+			if pinsAfter != 0 {
+				t.Fatalf("pinnedSeq leaked %d entries", pinsAfter)
+			}
+		})
+	})
+
+	t.Run("fresh_publish_SyncTree_cancelled_while_waiting_behind_onNodes", func(t *testing.T) {
+		priv, err := ethcrypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
 		}
-		clientPanic.mu.Lock()
-		active, depth, owner = clientPanic.deliveryActive, clientPanic.deliveryDepth, clientPanic.deliveryOwnerGID
-		clientPanic.mu.Unlock()
-		if active || depth != 0 || owner != 0 {
-			t.Fatalf("delivery state leaked after panic recovery: active=%v depth=%d owner=%d", active, depth, owner)
-		}
+		domain := "delivery-cancel-fresh.trondisco.test"
+		url := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&priv.PublicKey)) + "@" + domain
+		l, _ := ParseLinkEntry(url)
+		rootKey := canonicalTreeKey(l)
+
+		nodes49 := makeNodesRecord(t, &corepb.Endpoint{Address: []byte("198.51.214.49"), Port: 18888, NodeId: make([]byte, 64)})
+		nodes49Hash := EntryHash(nodes49)
+		nodes51 := makeNodesRecord(t, &corepb.Endpoint{Address: []byte("198.51.214.51"), Port: 18888, NodeId: make([]byte, 64)})
+		nodes51Hash := EntryHash(nodes51)
+		root49 := makeSignedRootRecord(t, priv, nodes49Hash, emptyHash, 49)
+		root51 := makeSignedRootRecord(t, priv, nodes51Hash, emptyHash, 51)
+
+		synctest.Test(t, func(t *testing.T) {
+			res := &controlledOverlapResolver{
+				records: map[string][]string{
+					domain:                     {root49},
+					nodes49Hash + "." + domain: {nodes49},
+					nodes51Hash + "." + domain: {nodes51},
+					emptyHash + "." + domain:   {emptyBranch},
+				},
+			}
+
+			inCallback := make(chan struct{})
+			releaseCallback := make(chan struct{})
+			bWaiting := make(chan struct{})
+			var releaseOnce, waitOnce sync.Once
+			unblockCallback := func() { releaseOnce.Do(func() { close(releaseCallback) }) }
+			defer unblockCallback()
+
+			client := NewClient([]string{url}, false, func(addrs []string) {
+				close(inCallback)
+				<-releaseCallback
+			})
+			client.resolver = res
+
+			syncOnceDone := make(chan struct{})
+			go func() {
+				defer close(syncOnceDone)
+				client.syncOnce()
+			}()
+			<-inCallback
+			synctest.Wait()
+
+			res.mu.Lock()
+			res.records[domain] = []string{root51}
+			res.mu.Unlock()
+			client.mu.Lock()
+			client.onDeliveryWaitHook = func() {
+				waitOnce.Do(func() { close(bWaiting) })
+			}
+			client.mu.Unlock()
+
+			cancelCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			type syncRes struct {
+				nodes []DNSNode
+				err   error
+			}
+			bResCh := make(chan syncRes, 1)
+			go func() {
+				nodes, err := client.SyncTree(cancelCtx, url)
+				bResCh <- syncRes{nodes: nodes, err: err}
+			}()
+
+			<-bWaiting
+			synctest.Wait()
+			select {
+			case res := <-bResCh:
+				t.Fatalf("fresh SyncTree returned before cancel (nodes=%d err=%v)", len(res.nodes), res.err)
+			default:
+			}
+			client.mu.Lock()
+			pinRefsBeforeCancel := 0
+			if pe := client.pinnedSeq[rootKey]; pe != nil {
+				pinRefsBeforeCancel = pe.refs
+			}
+			client.mu.Unlock()
+			if pinRefsBeforeCancel != 2 {
+				t.Fatalf("expected 2 pinnedSeq refs while fresh waiter is parked, got %d", pinRefsBeforeCancel)
+			}
+
+			cancel()
+			bRes := <-bResCh
+			if !errors.Is(bRes.err, context.Canceled) {
+				t.Fatalf("cancelled fresh SyncTree err = %v, want context.Canceled", bRes.err)
+			}
+			if len(bRes.nodes) != 0 {
+				t.Fatalf("cancelled fresh SyncTree returned %d nodes, want 0", len(bRes.nodes))
+			}
+			client.mu.Lock()
+			pinRefsWhileCBOpen := 0
+			if pe := client.pinnedSeq[rootKey]; pe != nil {
+				pinRefsWhileCBOpen = pe.refs
+			}
+			client.mu.Unlock()
+			if pinRefsWhileCBOpen != 1 {
+				t.Fatalf("cancelled fresh waiter retained pin: pinnedSeq refs = %d, want 1 (only syncOnce)", pinRefsWhileCBOpen)
+			}
+
+			unblockCallback()
+			<-syncOnceDone
+
+			client.mu.Lock()
+			gotSeq := client.rootSeq[rootKey]
+			pinsAfter := len(client.pinnedSeq)
+			client.mu.Unlock()
+			if gotSeq != 49 {
+				t.Fatalf("cancelled fresh SyncTree still published seq=%d, want 49", gotSeq)
+			}
+			if pinsAfter != 0 {
+				t.Fatalf("pinnedSeq leaked %d entries after fresh cancel", pinsAfter)
+			}
+		})
 	})
 }
 
-// NET-36 (Round-7 Finding #2): Verify absolute in-lock seqWatermarks cap across
-// both ordinary missing-key inserts at capacity (128 -> 128, never 129) and
-// active-set contractions inside commitRootEdgesLocked (155 -> 128 before
-// publishing the contracted activeRootChildren).
+// NET-36 (Round-7/8 Finding #2 & #3): Verify absolute in-lock seqWatermarks cap
+// at EVERY mutation boundary (both insert and contraction) via onWatermarkMutationLocked,
+// plus exact final map length (128) and persisted value of brand-new-at-cap.
 func TestDNSClientWatermarkStrictInLockBoundOnInsertAndContraction(t *testing.T) {
 	c := NewClient(nil, false, nil)
 	c.configuredRoots = map[string]struct{}{
@@ -3641,6 +3850,20 @@ func TestDNSClientWatermarkStrictInLockBoundOnInsertAndContraction(t *testing.T)
 		"r2": {},
 	}
 	c.syncGen = 5
+
+	var insertEvents, contractionEvents int
+	var violations []string
+	c.onWatermarkMutationLocked = func(phase string, length, limit int) {
+		switch phase {
+		case "insert":
+			insertEvents++
+		case "contraction":
+			contractionEvents++
+		}
+		if length > limit {
+			violations = append(violations, fmt.Sprintf("%s: len=%d > limit=%d", phase, length, limit))
+		}
+	}
 
 	// Seed 124 active children (62 on r0, 31 on r1, 31 on r2) -> limit = 124 + 32 = 156.
 	c.activeRootChildren = map[string]map[string]struct{}{
@@ -3665,10 +3888,6 @@ func TestDNSClientWatermarkStrictInLockBoundOnInsertAndContraction(t *testing.T)
 	// Add 31 inactive historical entries -> total 155 <= 156.
 	for i := 0; i < 31; i++ {
 		c.recordWatermarkLocked(fmt.Sprintf("old-%02d", i), 50, 2)
-		if len(c.seqWatermarks) > c.seqWatermarkLimitLocked() {
-			c.mu.Unlock()
-			t.Fatalf("ordinary insert %d exceeded limit: len=%d limit=%d", i, len(c.seqWatermarks), c.seqWatermarkLimitLocked())
-		}
 	}
 	if len(c.seqWatermarks) != 155 || c.seqWatermarkLimitLocked() != 156 {
 		c.mu.Unlock()
@@ -3685,9 +3904,9 @@ func TestDNSClientWatermarkStrictInLockBoundOnInsertAndContraction(t *testing.T)
 	c.commitRootEdgesLocked("r0", emptyTracker)
 	afterContractLen := len(c.seqWatermarks)
 	afterContractLimit := c.seqWatermarkLimitLocked()
-	if afterContractLimit != maxSeqWatermarkEntries || afterContractLen > afterContractLimit {
+	if afterContractLimit != maxSeqWatermarkEntries || afterContractLen != maxSeqWatermarkEntries {
 		c.mu.Unlock()
-		t.Fatalf("post-contraction state: len=%d limit=%d, want <= %d", afterContractLen, afterContractLimit, maxSeqWatermarkEntries)
+		t.Fatalf("post-contraction state: len=%d limit=%d, want exact %d", afterContractLen, afterContractLimit, maxSeqWatermarkEntries)
 	}
 	// All 62 active children of r1 and r2 must remain intact.
 	for i := 0; i < 31; i++ {
@@ -3701,11 +3920,23 @@ func TestDNSClientWatermarkStrictInLockBoundOnInsertAndContraction(t *testing.T)
 		}
 	}
 
-	// Ordinary missing-key insert at full 128 capacity must never exceed 128.
+	// Ordinary missing-key insert at full 128 capacity must never momentarily reach 129,
+	// must keep exact length 128, and must persist brand-new-at-cap with seq=50.
 	c.recordWatermarkLocked("brand-new-at-cap", 50, 5)
-	if len(c.seqWatermarks) > maxSeqWatermarkEntries {
-		c.mu.Unlock()
-		t.Fatalf("ordinary insert at capacity exceeded 128: len=%d", len(c.seqWatermarks))
-	}
+	finalLen := len(c.seqWatermarks)
+	newWM, hasNew := c.seqWatermarks["brand-new-at-cap"]
 	c.mu.Unlock()
+
+	if len(violations) > 0 {
+		t.Fatalf("mutation-boundary in-lock bound violated: %v", violations)
+	}
+	if insertEvents != 32 || contractionEvents != 1 {
+		t.Fatalf("unexpected mutation hook counts: insert=%d contraction=%d, want (32, 1)", insertEvents, contractionEvents)
+	}
+	if finalLen != maxSeqWatermarkEntries {
+		t.Fatalf("final len(seqWatermarks) = %d, want exact %d", finalLen, maxSeqWatermarkEntries)
+	}
+	if !hasNew || newWM.seq != 50 {
+		t.Fatalf("brand-new-at-cap missing or wrong seq: has=%v seq=%d, want (true, 50)", hasNew, newWM.seq)
+	}
 }

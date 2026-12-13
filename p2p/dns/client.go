@@ -85,12 +85,11 @@ type Client struct {
 	syncDelay    time.Duration
 	syncInterval time.Duration
 
-	beforeOnNodesHook func() // optional test hook called with zero locks held during active syncOnce delivery before onNodes
-	beforePublishHook func() // optional test hook called right before waitDeliveryTurnLocked in fresh tree publication
-	beforeCommitHook  func() // optional test hook called right before waitDeliveryTurnLocked in syncTreeWithGen return/commit
+	onDeliveryWaitHook        func()                                // optional test hook called after capturing deliveryDone under c.mu while deliveryActive is true
+	onWatermarkMutationLocked func(phase string, length, limit int) // optional test hook called under c.mu immediately after seqWatermarks insert or activeRootChildren commit
 
 	mu                 sync.Mutex
-	deliveryCond       *sync.Cond // guarded by mu; coordinates syncOnce validate+onNodes against cross-goroutine publish/return without holding mu across onNodes or DNS I/O
+	deliveryDone       chan struct{} // closed when outermost syncOnce delivery completes (guarded by mu)
 	deliveryActive     bool
 	deliveryOwnerGID   uint64
 	deliveryDepth      int
@@ -335,19 +334,40 @@ func currentGoroutineID() uint64 {
 	return id
 }
 
-func (c *Client) deliveryCondLocked() *sync.Cond {
-	if c.deliveryCond == nil {
-		c.deliveryCond = sync.NewCond(&c.mu)
-	}
-	return c.deliveryCond
-}
-
-// waitDeliveryTurnLocked waits until no OTHER goroutine is in its syncOnce
-// validation-through-onNodes delivery window. Same-goroutine reentrant calls
-// proceed immediately without holding any mutex across onNodes or DNS I/O.
-func (c *Client) waitDeliveryTurnLocked(gid uint64) {
-	for c.deliveryActive && (gid == 0 || c.deliveryOwnerGID != gid) {
-		c.deliveryCondLocked().Wait()
+// lockWithDeliveryTurn acquires c.mu once no OTHER goroutine is in its syncOnce
+// validation-through-onNodes delivery window, returning nil with c.mu HELD.
+// Same-goroutine reentrant calls proceed immediately without holding any mutex
+// across onNodes or DNS I/O. If ctx is cancelled before the turn is acquired
+// (or is already cancelled on entry/wakeup), it returns ctx.Err() with c.mu
+// UNLOCKED.
+func (c *Client) lockWithDeliveryTurn(ctx context.Context, gid uint64) error {
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		c.mu.Lock()
+		if ctx != nil && ctx.Err() != nil {
+			c.mu.Unlock()
+			return ctx.Err()
+		}
+		if !c.deliveryActive || (gid != 0 && c.deliveryOwnerGID == gid) {
+			return nil
+		}
+		done := c.deliveryDone
+		hook := c.onDeliveryWaitHook
+		c.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
+		if ctx == nil {
+			<-done
+			continue
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 }
 
@@ -469,6 +489,9 @@ func (c *Client) setSeqWatermarkNoPruneLocked(canonKey string, seq int32, gen ui
 		}
 	}
 	c.seqWatermarks[canonKey] = wm
+	if hook := c.onWatermarkMutationLocked; hook != nil {
+		hook("insert", len(c.seqWatermarks), c.seqWatermarkLimitLocked())
+	}
 }
 
 func (c *Client) recordWatermarkLocked(canonKey string, seq int32, gen uint64) {
@@ -667,6 +690,9 @@ func (c *Client) commitRootEdgesLocked(rootKey string, edges *rootEdgeTracker) m
 	}
 	c.activeRootEdges[rootKey] = newEdges
 	c.activeRootChildren[rootKey] = newChildren
+	if hook := c.onWatermarkMutationLocked; hook != nil {
+		hook("contraction", len(c.seqWatermarks), c.seqWatermarkLimitLocked())
+	}
 	return newChildren
 }
 
@@ -755,23 +781,31 @@ func (c *Client) syncOnce() {
 		return
 	}
 	// Coordinate final provenance validation + onNodes delivery against cross-
-	// goroutine publication and SyncTree returns via deliveryCond under c.mu.
+	// goroutine publication and SyncTree returns via deliveryDone under c.mu.
 	// Zero mutexes are held while onNodes or nested reentrant DNS I/O runs;
-	// defer ensures deliveryActive is cleared and Broadcast runs even on panic.
+	// defer ensures deliveryDone is closed and state cleared even on panic.
 	gid := currentGoroutineID()
 	func() {
-		c.mu.Lock()
-		c.waitDeliveryTurnLocked(gid)
-		c.deliveryActive = true
-		c.deliveryOwnerGID = gid
+		if err := c.lockWithDeliveryTurn(baseCtx, gid); err != nil {
+			return
+		}
+		if c.deliveryDepth == 0 {
+			c.deliveryActive = true
+			c.deliveryOwnerGID = gid
+			c.deliveryDone = make(chan struct{})
+		}
 		c.deliveryDepth++
 		defer func() {
 			c.mu.Lock()
 			c.deliveryDepth--
 			if c.deliveryDepth == 0 {
+				done := c.deliveryDone
+				c.deliveryDone = nil
 				c.deliveryActive = false
 				c.deliveryOwnerGID = 0
-				c.deliveryCondLocked().Broadcast()
+				if done != nil {
+					close(done)
+				}
 			}
 			c.mu.Unlock()
 		}()
@@ -795,9 +829,6 @@ func (c *Client) syncOnce() {
 			}
 		}
 		c.mu.Unlock()
-		if hook := c.beforeOnNodesHook; hook != nil {
-			hook()
-		}
 		if baseCtx.Err() == nil && len(addrs) > 0 && c.onNodes != nil {
 			c.onNodes(addrs)
 		}
@@ -845,12 +876,10 @@ func (c *Client) syncTreeWithGen(ctx context.Context, treeURL string, gen uint64
 	if err := c.syncTreeRecursive(ctx, treeURL, 0, gen, seenTrees, seenAddr, edges, pins, &provenance, &out); err != nil {
 		return nil, nil, err
 	}
-	if hook := c.beforeCommitHook; hook != nil {
-		hook()
-	}
 	gid := currentGoroutineID()
-	c.mu.Lock()
-	c.waitDeliveryTurnLocked(gid)
+	if err := c.lockWithDeliveryTurn(ctx, gid); err != nil {
+		return nil, nil, err
+	}
 	if err := c.validateProvenanceLocked(provenance); err != nil {
 		c.mu.Unlock()
 		return nil, nil, err
@@ -986,13 +1015,12 @@ func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth in
 
 	var pubErr error
 	func() {
-		if hook := c.beforePublishHook; hook != nil {
-			hook()
-		}
 		gid := currentGoroutineID()
-		c.mu.Lock()
+		if err := c.lockWithDeliveryTurn(ctx, gid); err != nil {
+			pubErr = err
+			return
+		}
 		defer c.mu.Unlock()
-		c.waitDeliveryTurnLocked(gid)
 
 		if err := c.validateProvenanceLocked(*provenance); err != nil {
 			pubErr = err
