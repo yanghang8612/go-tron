@@ -525,7 +525,7 @@ func (r *TransactionAccessRecorder) recordJournalWrite(entry journalChange) {
 			r.markWriteUnsupported()
 		}
 		return
-	case storagePreimageChange, tvmStorageOwnerChange, tvmStorageSlotChange:
+	case storagePreimageChange, storageOriginReconcileChange, tvmStorageOwnerChange, tvmStorageSlotChange, tvmStorageTxWrittenChange:
 		// Auxiliary rollback bookkeeping: authoritative state mutations are
 		// already tracked by the surrounding SetAccountKV/DeleteAccountKV/SetState
 		// journal entries, and preimages are captured separately.
@@ -993,7 +993,7 @@ func (s *StateDB) VisitTransactionWritesSince(mark int, visit func(TransactionWr
 
 func isAuxiliaryJournalChange(entry journalChange) bool {
 	switch entry.(type) {
-	case storagePreimageChange, tvmStorageOwnerChange, tvmStorageSlotChange:
+	case storagePreimageChange, storageOriginReconcileChange, tvmStorageOwnerChange, tvmStorageSlotChange, tvmStorageTxWrittenChange:
 		return true
 	default:
 		return false
@@ -1045,7 +1045,10 @@ func transactionWriteFromJournal(entry journalChange) TransactionWrite {
 	case contractMetaChange:
 		return TransactionWrite{Kind: TransactionWriteContractMetadata, Address: change.address}
 	case contractMetadataKVChange:
-		return TransactionWrite{Kind: TransactionWriteContractMetadata, Address: change.address}
+		if change.fromTypedSetter {
+			return TransactionWrite{Kind: TransactionWriteContractMetadata, Address: change.address}
+		}
+		return transactionKVWrite(change.address, change.mapKey)
 	case selfDestructChange:
 		return TransactionWrite{Kind: TransactionWriteSelfDestruct, Address: change.address}
 	case kvChange:

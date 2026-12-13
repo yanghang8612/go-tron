@@ -21,7 +21,7 @@ func TestStateObjectCopyFieldPolicy(t *testing.T) {
 		"address": "copy", "account": "deep-copy",
 		"wrapperEscaped": "reset-private-wrapper", "cacheTouched": "reset-working-set",
 		"cacheGeneration": "reset-working-set", "accountProto": "deep-copy-or-reencode",
-		"accountProtoLoaded": "reset-owned-by-copy", "dirty": "copy", "accountDirty": "copy",
+		"accountProtoLoaded": "reset-owned-by-copy", "dirty": "copy", "accountDirty": "copy", "localAccountFields": "copy",
 		"blockStartLatest": "reset-cache", "blockStartLatestExists": "reset-cache", "blockStartLatestLoaded": "reset-cache", "blockStartLatestAliased": "reset-cache",
 		"accountMapsLoaded": "copy", "accountPermissionsLoaded": "copy",
 		"overrideClearedStorage": "copy",

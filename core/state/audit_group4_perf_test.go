@@ -311,10 +311,12 @@ func TestStoragePreimagePrepareFlushDeduplicatesKeyBeforeValDigest(t *testing.T)
 	}
 
 	disk := ethrawdb.NewMemoryDatabase()
+	seq := cache.beginWrite()
 	if err := writeStoragePreimageRecords(disk, records, toWrite); err != nil {
+		cache.abortWrite(toWrite)
 		t.Fatal(err)
 	}
-	cache.recordFlushed(toWrite, dedupHits, true)
+	cache.recordFlushed(toWrite, dedupHits, true, seq)
 
 	got, ok, err := rawdb.ReadStateStoragePreimage(disk, owner, 0, physKey[:32])
 	if err != nil || !ok || got != slotB {

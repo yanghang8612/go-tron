@@ -91,17 +91,18 @@ type recyclableJournalChange interface {
 
 // accountChange records the previous account state for revert.
 type accountChange struct {
-	address          tcommon.Address
-	prev             []byte // serialized Account protobuf before mutation, nil if account didn't exist
-	prevLatest       []byte // encoded flat account-latest envelope before mutation
-	prevProtoLoaded  bool   // prev came directly from this block's durable envelope load
-	prevArena        bool   // prev points into StateDB.journalLatestArena (do not retain past resetJournal)
-	prevDeleted      bool
-	prevCreated      bool
-	prevSelfDestruct bool
-	hasPrevDirty     bool
-	prevDirty        bool
-	prevAccountDirty bool
+	address                tcommon.Address
+	prev                   []byte // serialized Account protobuf before mutation, nil if account didn't exist
+	prevLatest             []byte // encoded flat account-latest envelope before mutation
+	prevProtoLoaded        bool   // prev came directly from this block's durable envelope load
+	prevArena              bool   // prev points into StateDB.journalLatestArena (do not retain past resetJournal)
+	prevDeleted            bool
+	prevCreated            bool
+	prevSelfDestruct       bool
+	hasPrevDirty           bool
+	prevDirty              bool
+	prevAccountDirty       bool
+	prevLocalAccountFields uint16
 }
 
 func (e *accountChange) release() {
@@ -127,16 +128,17 @@ type accountScalarChange struct {
 	allowance          int64
 	latestWithdrawTime int64
 
-	netUsage              int64
-	latestOperationTime   int64
-	latestConsumeTime     int64
-	freeNetUsage          int64
-	latestConsumeFreeTime int64
-	netWindowSize         int64
-	netWindowOptimized    bool
-	hasPrevDirty          bool
-	prevDirty             bool
-	prevAccountDirty      bool
+	netUsage               int64
+	latestOperationTime    int64
+	latestConsumeTime      int64
+	freeNetUsage           int64
+	latestConsumeFreeTime  int64
+	netWindowSize          int64
+	netWindowOptimized     bool
+	hasPrevDirty           bool
+	prevDirty              bool
+	prevAccountDirty       bool
+	prevLocalAccountFields uint16
 }
 
 func (e *accountScalarChange) release() {
@@ -168,9 +170,11 @@ func (e *accountScalarChange) revert(stateObjects map[tcommon.Address]*stateObje
 	if e.hasPrevDirty {
 		obj.dirty = e.prevDirty
 		obj.accountDirty = e.prevAccountDirty
+		obj.localAccountFields = e.prevLocalAccountFields
 	} else {
 		obj.dirty = true
 		obj.accountDirty = true
+		obj.localAccountFields = localAccFieldFull
 	}
 }
 
@@ -215,9 +219,11 @@ func (e accountChange) revert(stateObjects map[tcommon.Address]*stateObject, _ m
 		if e.hasPrevDirty {
 			obj.dirty = e.prevDirty
 			obj.accountDirty = e.prevAccountDirty
+			obj.localAccountFields = e.prevLocalAccountFields
 		} else {
 			obj.dirty = true
 			obj.accountDirty = true
+			obj.localAccountFields = localAccFieldFull
 		}
 		obj.deleted = e.prevDeleted
 		obj.created = e.prevCreated
@@ -252,6 +258,8 @@ type storageChange struct {
 	prevRaw                []byte
 	prevRawExists          bool
 	hasPrevRaw             bool
+	rowKey                 tcommon.Hash
+	hasRowKey              bool
 }
 
 func (e *storageChange) release() {
@@ -290,6 +298,30 @@ func (e *storageChange) revert(stateObjects map[tcommon.Address]*stateObject, _ 
 		}
 		obj.markDirty()
 	}
+}
+
+// storageOriginReconcileChange reverts layout-reconciliation metadata updates
+// on an existing dirtyStorage entry when a nested contract metadata change
+// rolls back.
+type storageOriginReconcileChange struct {
+	address            tcommon.Address
+	key                tcommon.Hash
+	prevReconciledOpt  bool
+	prevReconciledHash tcommon.Hash
+}
+
+func (e storageOriginReconcileChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
+	obj := stateObjects[e.address]
+	if obj == nil {
+		return
+	}
+	origin, ok := obj.dirtyStorage[e.key]
+	if !ok {
+		return
+	}
+	origin.reconciledOpt = e.prevReconciledOpt
+	origin.reconciledAddrHash = e.prevReconciledHash
+	obj.dirtyStorage[e.key] = origin
 }
 
 // storageOverlayClearChange restores a logical dirtyStorage/storage slot that
@@ -398,6 +430,7 @@ type kvChange struct {
 type contractMetadataKVChange struct {
 	kvChange
 	prevMetaDirty    bool
+	fromTypedSetter  bool
 	prevMetaBytes    []byte
 	prevMetaFallback *contractpb.SmartContract
 }

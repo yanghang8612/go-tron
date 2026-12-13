@@ -2844,7 +2844,8 @@ func (s *StateDB) stageStorageCommitWithPrevArena(obj *stateObject, rowKey, valu
 		if !physicalExists {
 			return false
 		}
-	} else if !dirty && origin.exists && origin.value == value {
+	} else if !dirty && origin.exists && origin.value == value &&
+		(origin.physical == nil || (origin.physical.exists && bytes.Equal(origin.physical.value, value[:]))) {
 		return false
 	}
 
@@ -2961,7 +2962,9 @@ func (s *StateDB) deleteAccountKVForObjectWithPrevOpts(obj *stateObject, domain 
 		}
 	} else {
 		if prevLoaded {
-			s.recordAccountKVRead(owner, domain, key)
+			if reconcileLogical {
+				s.recordAccountKVRead(owner, domain, key)
+			}
 			if !prevExists {
 				noopDelete = true
 			}

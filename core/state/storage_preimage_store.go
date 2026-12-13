@@ -24,10 +24,11 @@ const (
 	// deduplication while keeping preimage recording active.
 	DisableStoragePreimageCache = -1
 
-	storagePreimageCacheEntryBytes = 32 // 4 * uint64, pointer-free
-	storagePreimageCacheWays       = 2
-	storagePreimageMaxRetainedCap  = 4096
-	storagePreimageMaxBypassedKeys = 65536
+	storagePreimageCacheEntryBytes  = 32 // 4 * uint64, pointer-free
+	storagePreimageCacheWays        = 2
+	storagePreimageMaxRetainedCap   = 4096
+	storagePreimageMaxBypassedKeys  = 65536
+	storagePreimageMaxRetiredCoords = 256
 )
 
 var (
@@ -67,9 +68,26 @@ type storagePreimageDiskKey struct {
 	ptr uintptr
 }
 
+// storagePreimageDiskCoordinator synchronizes preimage cache invalidation,
+// delayed-buffer bypass state, and concurrent write ordering across all
+// Database wrappers sharing the same underlying ethdb.Database pointer.
+//
+// Strict lock hierarchy: storagePreimageCoordMu -> coord.mu -> cache.mu.
+// No lock is ever held across database I/O.
+type storagePreimageDiskCoordinator struct {
+	mu             sync.Mutex
+	writeSeq       uint64
+	inFlightWrites int
+	bypassedKeys   map[[2]uint64]struct{}
+	bypassAll      bool
+	peers          map[*storagePreimageCache]struct{}
+}
+
 var (
-	storagePreimagePeerMu sync.Mutex
-	storagePreimagePeers  = make(map[storagePreimageDiskKey]map[*storagePreimageCache]struct{})
+	storagePreimageCoordMu         sync.Mutex
+	storagePreimageCoords          = make(map[storagePreimageDiskKey]*storagePreimageDiskCoordinator)
+	storagePreimageRetiredBypassed []storagePreimageDiskKey
+	storagePreimageAfterWriteHook  func() // test-only hook invoked after writeStoragePreimageRecords, before recordFlushed
 )
 
 func storagePreimageDiskKeyOf(diskdb ethdb.Database) (storagePreimageDiskKey, bool) {
@@ -83,15 +101,71 @@ func storagePreimageDiskKeyOf(diskdb ethdb.Database) (storagePreimageDiskKey, bo
 	return storagePreimageDiskKey{typ: v.Type(), ptr: v.Pointer()}, true
 }
 
+func removeRetiredPreimageDiskKeyLocked(key storagePreimageDiskKey) {
+	for i, k := range storagePreimageRetiredBypassed {
+		if k == key {
+			storagePreimageRetiredBypassed = append(storagePreimageRetiredBypassed[:i], storagePreimageRetiredBypassed[i+1:]...)
+			return
+		}
+	}
+}
+
+func (coord *storagePreimageDiskCoordinator) markBypassedLocked(toWrite []pendingStoragePreimageWrite) {
+	if len(toWrite) == 0 {
+		return
+	}
+	if coord.bypassAll {
+		for peer := range coord.peers {
+			peer.evictKeys(toWrite)
+		}
+		return
+	}
+	if len(toWrite) > storagePreimageMaxBypassedKeys {
+		coord.bypassAll = true
+		coord.bypassedKeys = nil
+		for peer := range coord.peers {
+			peer.clearTable()
+		}
+		return
+	}
+	if coord.bypassedKeys == nil {
+		coord.bypassedKeys = make(map[[2]uint64]struct{}, len(toWrite))
+	}
+	overflow := false
+	for _, item := range toWrite {
+		k := [2]uint64{item.entry.kLo, item.entry.kHi}
+		if _, exists := coord.bypassedKeys[k]; exists {
+			continue
+		}
+		if len(coord.bypassedKeys) >= storagePreimageMaxBypassedKeys {
+			coord.bypassAll = true
+			coord.bypassedKeys = nil
+			overflow = true
+			break
+		}
+		coord.bypassedKeys[k] = struct{}{}
+	}
+	if overflow {
+		for peer := range coord.peers {
+			peer.clearTable()
+		}
+		return
+	}
+	for peer := range coord.peers {
+		peer.evictKeys(toWrite)
+	}
+}
+
 type storagePreimageCache struct {
 	mu           sync.Mutex
 	table        []storagePreimageCacheEntry
 	setMask      uint64
-	bypassedKeys map[[2]uint64]struct{}
-	bypassAll    bool
+	bypassedKeys map[[2]uint64]struct{} // local fallback only when coord == nil
+	bypassAll    bool                   // local fallback only when coord == nil
 	closed       bool
 	diskKey      storagePreimageDiskKey
 	hasDiskKey   bool
+	coord        *storagePreimageDiskCoordinator
 }
 
 func newStoragePreimageCache(sizeBytes int) *storagePreimageCache {
@@ -116,14 +190,21 @@ func newStoragePreimageCacheForDisk(diskdb ethdb.Database, sizeBytes int) *stora
 	if key, ok := storagePreimageDiskKeyOf(diskdb); ok {
 		c.diskKey = key
 		c.hasDiskKey = true
-		storagePreimagePeerMu.Lock()
-		peers := storagePreimagePeers[key]
-		if peers == nil {
-			peers = make(map[*storagePreimageCache]struct{})
-			storagePreimagePeers[key] = peers
+		storagePreimageCoordMu.Lock()
+		coord := storagePreimageCoords[key]
+		if coord == nil {
+			coord = &storagePreimageDiskCoordinator{
+				peers: make(map[*storagePreimageCache]struct{}),
+			}
+			storagePreimageCoords[key] = coord
+		} else {
+			removeRetiredPreimageDiskKeyLocked(key)
 		}
-		peers[c] = struct{}{}
-		storagePreimagePeerMu.Unlock()
+		coord.mu.Lock()
+		coord.peers[c] = struct{}{}
+		coord.mu.Unlock()
+		storagePreimageCoordMu.Unlock()
+		c.coord = coord
 	}
 	return c
 }
@@ -132,16 +213,6 @@ func (c *storagePreimageCache) close() {
 	if c == nil {
 		return
 	}
-	if c.hasDiskKey {
-		storagePreimagePeerMu.Lock()
-		if peers := storagePreimagePeers[c.diskKey]; peers != nil {
-			delete(peers, c)
-			if len(peers) == 0 {
-				delete(storagePreimagePeers, c.diskKey)
-			}
-		}
-		storagePreimagePeerMu.Unlock()
-	}
 	c.mu.Lock()
 	c.closed = true
 	c.table = nil
@@ -149,9 +220,66 @@ func (c *storagePreimageCache) close() {
 	c.bypassedKeys = nil
 	c.bypassAll = false
 	c.mu.Unlock()
+	if c.hasDiskKey && c.coord != nil {
+		storagePreimageCoordMu.Lock()
+		c.coord.mu.Lock()
+		delete(c.coord.peers, c)
+		empty := len(c.coord.peers) == 0 && c.coord.inFlightWrites == 0
+		hasBypass := c.coord.bypassAll || len(c.coord.bypassedKeys) > 0
+		c.coord.mu.Unlock()
+		if empty {
+			if !hasBypass {
+				if storagePreimageCoords[c.diskKey] == c.coord {
+					delete(storagePreimageCoords, c.diskKey)
+				}
+				removeRetiredPreimageDiskKeyLocked(c.diskKey)
+			} else {
+				removeRetiredPreimageDiskKeyLocked(c.diskKey)
+				storagePreimageRetiredBypassed = append(storagePreimageRetiredBypassed, c.diskKey)
+				for len(storagePreimageRetiredBypassed) > storagePreimageMaxRetiredCoords {
+					oldKey := storagePreimageRetiredBypassed[0]
+					storagePreimageRetiredBypassed = storagePreimageRetiredBypassed[1:]
+					if oldCoord := storagePreimageCoords[oldKey]; oldCoord != nil {
+						oldCoord.mu.Lock()
+						oldEmpty := len(oldCoord.peers) == 0 && oldCoord.inFlightWrites == 0
+						oldCoord.mu.Unlock()
+						if oldEmpty {
+							delete(storagePreimageCoords, oldKey)
+						}
+					}
+				}
+			}
+		}
+		storagePreimageCoordMu.Unlock()
+	}
+}
+
+func (c *storagePreimageCache) clearTable() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if !c.closed && len(c.table) > 0 {
+		clear(c.table)
+	}
+	c.mu.Unlock()
 }
 
 func (c *storagePreimageCache) markBypassed(toWrite []pendingStoragePreimageWrite) {
+	if c == nil || len(toWrite) == 0 {
+		return
+	}
+	if c.coord != nil {
+		c.coord.mu.Lock()
+		c.evictKeys(toWrite)
+		c.coord.markBypassedLocked(toWrite)
+		c.coord.mu.Unlock()
+		return
+	}
+	c.markBypassedLocal(toWrite)
+}
+
+func (c *storagePreimageCache) markBypassedLocal(toWrite []pendingStoragePreimageWrite) {
 	if c == nil || len(toWrite) == 0 {
 		return
 	}
@@ -168,11 +296,7 @@ func (c *storagePreimageCache) markBypassed(toWrite []pendingStoragePreimageWrit
 		return
 	}
 	if c.bypassedKeys == nil {
-		hint := len(toWrite)
-		if hint > storagePreimageMaxBypassedKeys {
-			hint = storagePreimageMaxBypassedKeys
-		}
-		c.bypassedKeys = make(map[[2]uint64]struct{}, hint)
+		c.bypassedKeys = make(map[[2]uint64]struct{}, len(toWrite))
 	}
 	for _, item := range toWrite {
 		c.evictKeyLocked(item.entry.kLo, item.entry.kHi)
@@ -349,23 +473,49 @@ func (c *storagePreimageCache) prepareFlush(records []StoragePreimageRecord, che
 	if checkCache {
 		// Filter against the cross-block cache under a single lock acquisition.
 		toWrite = candidates[:0]
-		c.mu.Lock()
-		if !c.closed && len(c.table) > 0 && !c.bypassAll {
-			for _, item := range candidates {
-				if c.bypassedKeys != nil {
-					if _, bypassed := c.bypassedKeys[[2]uint64{item.entry.kLo, item.entry.kHi}]; bypassed {
+		if c.coord != nil {
+			c.coord.mu.Lock()
+			if c.coord.inFlightWrites == 0 && !c.coord.bypassAll {
+				c.mu.Lock()
+				if !c.closed && len(c.table) > 0 {
+					for _, item := range candidates {
+						if c.coord.bypassedKeys != nil {
+							if _, bypassed := c.coord.bypassedKeys[[2]uint64{item.entry.kLo, item.entry.kHi}]; bypassed {
+								toWrite = append(toWrite, item)
+								continue
+							}
+						}
+						if !c.containsLocked(item.entry) {
+							toWrite = append(toWrite, item)
+						}
+					}
+				} else {
+					toWrite = candidates
+				}
+				c.mu.Unlock()
+			} else {
+				toWrite = candidates
+			}
+			c.coord.mu.Unlock()
+		} else {
+			c.mu.Lock()
+			if !c.closed && len(c.table) > 0 && !c.bypassAll {
+				for _, item := range candidates {
+					if c.bypassedKeys != nil {
+						if _, bypassed := c.bypassedKeys[[2]uint64{item.entry.kLo, item.entry.kHi}]; bypassed {
+							toWrite = append(toWrite, item)
+							continue
+						}
+					}
+					if !c.containsLocked(item.entry) {
 						toWrite = append(toWrite, item)
-						continue
 					}
 				}
-				if !c.containsLocked(item.entry) {
-					toWrite = append(toWrite, item)
-				}
+			} else {
+				toWrite = candidates
 			}
-		} else {
-			toWrite = candidates
+			c.mu.Unlock()
 		}
-		c.mu.Unlock()
 	} else {
 		toWrite = candidates
 	}
@@ -412,50 +562,140 @@ func (c *storagePreimageCache) evictKeys(toWrite []pendingStoragePreimageWrite) 
 	c.mu.Unlock()
 }
 
-func (c *storagePreimageCache) siblingCaches() []*storagePreimageCache {
-	if c == nil || !c.hasDiskKey {
-		return nil
+func (c *storagePreimageCache) beginWrite() uint64 {
+	if c == nil || c.coord == nil {
+		return 0
 	}
-	var siblings []*storagePreimageCache
-	storagePreimagePeerMu.Lock()
-	if peers := storagePreimagePeers[c.diskKey]; len(peers) > 1 {
-		siblings = make([]*storagePreimageCache, 0, len(peers)-1)
-		for peer := range peers {
-			if peer != c {
-				siblings = append(siblings, peer)
+	c.coord.mu.Lock()
+	c.coord.writeSeq++
+	c.coord.inFlightWrites++
+	seq := c.coord.writeSeq
+	c.coord.mu.Unlock()
+	return seq
+}
+
+func (c *storagePreimageCache) abortWrite(toWrite []pendingStoragePreimageWrite) {
+	if c == nil || c.coord == nil {
+		return
+	}
+	c.coord.mu.Lock()
+	if c.coord.inFlightWrites > 0 {
+		c.coord.inFlightWrites--
+	}
+	c.coord.writeSeq++
+	c.evictKeys(toWrite)
+	for peer := range c.coord.peers {
+		if peer != c {
+			peer.evictKeys(toWrite)
+		}
+	}
+	empty := len(c.coord.peers) == 0 && c.coord.inFlightWrites == 0
+	c.coord.mu.Unlock()
+	if empty {
+		c.cleanupEmptyCoordinator()
+	}
+}
+
+func (c *storagePreimageCache) cleanupEmptyCoordinator() {
+	if c == nil || !c.hasDiskKey || c.coord == nil {
+		return
+	}
+	storagePreimageCoordMu.Lock()
+	c.coord.mu.Lock()
+	empty := len(c.coord.peers) == 0 && c.coord.inFlightWrites == 0
+	hasBypass := c.coord.bypassAll || len(c.coord.bypassedKeys) > 0
+	c.coord.mu.Unlock()
+	if empty {
+		if !hasBypass {
+			if storagePreimageCoords[c.diskKey] == c.coord {
+				delete(storagePreimageCoords, c.diskKey)
+			}
+			removeRetiredPreimageDiskKeyLocked(c.diskKey)
+		} else {
+			removeRetiredPreimageDiskKeyLocked(c.diskKey)
+			storagePreimageRetiredBypassed = append(storagePreimageRetiredBypassed, c.diskKey)
+			for len(storagePreimageRetiredBypassed) > storagePreimageMaxRetiredCoords {
+				oldKey := storagePreimageRetiredBypassed[0]
+				storagePreimageRetiredBypassed = storagePreimageRetiredBypassed[1:]
+				if oldCoord := storagePreimageCoords[oldKey]; oldCoord != nil {
+					oldCoord.mu.Lock()
+					oldEmpty := len(oldCoord.peers) == 0 && oldCoord.inFlightWrites == 0
+					oldCoord.mu.Unlock()
+					if oldEmpty {
+						delete(storagePreimageCoords, oldKey)
+					}
+				}
 			}
 		}
 	}
-	storagePreimagePeerMu.Unlock()
-	return siblings
+	storagePreimageCoordMu.Unlock()
 }
 
-func (c *storagePreimageCache) recordFlushed(toWrite []pendingStoragePreimageWrite, dedupHits int, admitCache bool) {
+func (c *storagePreimageCache) recordFlushed(toWrite []pendingStoragePreimageWrite, dedupHits int, admitCache bool, writeSeq uint64) {
 	if c != nil && len(toWrite) > 0 {
-		if admitCache {
-			c.mu.Lock()
-			if !c.closed && len(c.table) > 0 && !c.bypassAll {
-				for _, item := range toWrite {
-					if c.bypassedKeys != nil {
-						if _, bypassed := c.bypassedKeys[[2]uint64{item.entry.kLo, item.entry.kHi}]; bypassed {
-							continue
+		if c.coord != nil {
+			c.coord.mu.Lock()
+			if c.coord.inFlightWrites > 0 {
+				c.coord.inFlightWrites--
+			}
+			if admitCache {
+				// Admit only when no concurrent write overlapped our DB write
+				// window; otherwise evict the affected keys across this cache
+				// and every active peer so stale values can never poison dedup.
+				if c.coord.writeSeq == writeSeq && c.coord.inFlightWrites == 0 && !c.coord.bypassAll {
+					c.mu.Lock()
+					if !c.closed && len(c.table) > 0 {
+						for _, item := range toWrite {
+							if c.coord.bypassedKeys != nil {
+								if _, bypassed := c.coord.bypassedKeys[[2]uint64{item.entry.kLo, item.entry.kHi}]; bypassed {
+									continue
+								}
+							}
+							c.insertLocked(item.entry)
 						}
 					}
-					c.insertLocked(item.entry)
+					c.mu.Unlock()
+					for peer := range c.coord.peers {
+						if peer != c {
+							peer.evictKeys(toWrite)
+						}
+					}
+				} else {
+					c.evictKeys(toWrite)
+					for peer := range c.coord.peers {
+						if peer != c {
+							peer.evictKeys(toWrite)
+						}
+					}
 				}
+			} else {
+				// A buffered/deferred flush may publish a colliding V0 raw slot
+				// to canonical DiskDB() at a later time (including across sibling
+				// or late-created Database wrappers sharing the same disk pointer).
+				c.evictKeys(toWrite)
+				c.coord.markBypassedLocked(toWrite)
 			}
-			c.mu.Unlock()
-			for _, peer := range c.siblingCaches() {
-				peer.evictKeys(toWrite)
+			empty := len(c.coord.peers) == 0 && c.coord.inFlightWrites == 0
+			c.coord.mu.Unlock()
+			if empty {
+				c.cleanupEmptyCoordinator()
 			}
 		} else {
-			// A buffered/deferred flush may publish a colliding V0 raw slot to
-			// canonical DiskDB() at a later time (including across sibling
-			// Database wrappers sharing the same disk pointer). Evict and mark
-			// keys unadmittable on this cache and every active sibling wrapper.
-			c.markBypassed(toWrite)
-			for _, peer := range c.siblingCaches() {
-				peer.markBypassed(toWrite)
+			if admitCache {
+				c.mu.Lock()
+				if !c.closed && len(c.table) > 0 && !c.bypassAll {
+					for _, item := range toWrite {
+						if c.bypassedKeys != nil {
+							if _, bypassed := c.bypassedKeys[[2]uint64{item.entry.kLo, item.entry.kHi}]; bypassed {
+								continue
+							}
+						}
+						c.insertLocked(item.entry)
+					}
+				}
+				c.mu.Unlock()
+			} else {
+				c.markBypassedLocal(toWrite)
 			}
 		}
 	}
@@ -479,10 +719,15 @@ func (c *storagePreimageCache) flushRecords(db ethdb.KeyValueWriter, records []S
 		}
 		return nil
 	}
+	seq := c.beginWrite()
 	if err := writeStoragePreimageRecords(db, records, toWrite); err != nil {
+		c.abortWrite(toWrite)
 		return err
 	}
-	c.recordFlushed(toWrite, dedupHits, useCache)
+	if storagePreimageAfterWriteHook != nil {
+		storagePreimageAfterWriteHook()
+	}
+	c.recordFlushed(toWrite, dedupHits, useCache, seq)
 	return nil
 }
 

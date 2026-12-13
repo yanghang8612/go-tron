@@ -1935,7 +1935,7 @@ func (s *StateDB) GetBalance(addr tcommon.Address) int64 {
 func (s *StateDB) AddBalance(addr tcommon.Address, amount int64) {
 	obj := s.getOrCreateAccountForField(addr, TransactionAccountFieldBalance)
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldBalance)
-	s.journalAccountScalars(addr, obj)
+	s.journalAccountScalarField(addr, obj, localAccFieldBalance)
 	obj.account.SetBalance(obj.account.Balance() + amount)
 	obj.markDirty()
 	s.recordBalanceTraceChange(addr, amount)
@@ -1971,7 +1971,7 @@ func (s *StateDB) SubBalance(addr tcommon.Address, amount int64) error {
 		return ErrInsufficientBalance
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldBalance)
-	s.journalAccountScalars(addr, obj)
+	s.journalAccountScalarField(addr, obj, localAccFieldBalance)
 	obj.account.SetBalance(obj.account.Balance() - amount)
 	obj.markDirty()
 	s.recordBalanceTraceChange(addr, -amount)
@@ -2818,7 +2818,7 @@ func (s *StateDB) SetAccountType(addr tcommon.Address, accountType corepb.Accoun
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldAccountType)
-	s.journalAccountScalars(addr, obj)
+	s.journalAccountScalarField(addr, obj, localAccFieldAccountType)
 	obj.account.SetAccountType(accountType)
 	obj.markDirty()
 }
@@ -3334,7 +3334,7 @@ func (s *StateDB) SetAllowance(addr tcommon.Address, allowance int64) {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldAllowance)
-	s.journalAccountScalars(addr, obj)
+	s.journalAccountScalarField(addr, obj, localAccFieldAllowance)
 	obj.account.SetAllowance(allowance)
 	obj.markDirty()
 }
@@ -3346,7 +3346,7 @@ func (s *StateDB) AddAllowance(addr tcommon.Address, amount int64) {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldAllowance)
-	s.journalAccountScalars(addr, obj)
+	s.journalAccountScalarField(addr, obj, localAccFieldAllowance)
 	obj.account.SetAllowance(obj.account.Allowance() + amount)
 	obj.markDirty()
 }
@@ -3379,6 +3379,7 @@ func (s *StateDB) AddAllowanceFinalReward(addr tcommon.Address, amount int64) {
 	obj.account.SetAllowance(obj.account.Allowance() + amount)
 	obj.invalidateAccountProto()
 	obj.accountDirty = true
+	obj.localAccountFields |= localAccFieldAllowance
 	obj.markDirty()
 }
 
@@ -3423,7 +3424,7 @@ func (s *StateDB) SetLatestWithdrawTime(addr tcommon.Address, t int64) {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldLatestWithdrawTime)
-	s.journalAccountScalars(addr, obj)
+	s.journalAccountScalarField(addr, obj, localAccFieldLatestWithdrawTime)
 	obj.account.SetLatestWithdrawTime(t)
 	obj.markDirty()
 }
@@ -3456,10 +3457,10 @@ func (s *StateDB) SetNetUsage(addr tcommon.Address, usage int64) {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldNetUsage)
-	if s.transactionAccess == nil && obj.account.NetUsage() == usage && s.hasJournaledAccount(addr) {
+	if s.transactionAccess == nil && s.transactionVersionedReader == nil && obj.account.NetUsage() == usage && s.hasJournaledAccount(addr) {
 		return
 	}
-	s.journalAccountScalars(addr, obj)
+	s.journalAccountScalarField(addr, obj, localAccFieldNetUsage)
 	obj.account.SetNetUsage(usage)
 	obj.markDirty()
 }
@@ -3480,10 +3481,10 @@ func (s *StateDB) SetLatestOperationTime(addr tcommon.Address, t int64) {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldLatestOperationTime)
-	if s.transactionAccess == nil && obj.account.LatestOperationTime() == t && s.hasJournaledAccount(addr) {
+	if s.transactionAccess == nil && s.transactionVersionedReader == nil && obj.account.LatestOperationTime() == t && s.hasJournaledAccount(addr) {
 		return
 	}
-	s.journalAccountScalars(addr, obj)
+	s.journalAccountScalarField(addr, obj, localAccFieldLatestOperationTime)
 	obj.account.SetLatestOperationTime(t)
 	obj.markDirty()
 }
@@ -3504,10 +3505,10 @@ func (s *StateDB) SetLatestConsumeTime(addr tcommon.Address, t int64) {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldLatestConsumeTime)
-	if s.transactionAccess == nil && obj.account.LatestConsumeTime() == t && s.hasJournaledAccount(addr) {
+	if s.transactionAccess == nil && s.transactionVersionedReader == nil && obj.account.LatestConsumeTime() == t && s.hasJournaledAccount(addr) {
 		return
 	}
-	s.journalAccountScalars(addr, obj)
+	s.journalAccountScalarField(addr, obj, localAccFieldLatestConsumeTime)
 	obj.account.SetLatestConsumeTime(t)
 	obj.markDirty()
 }
@@ -3528,10 +3529,10 @@ func (s *StateDB) SetFreeNetUsage(addr tcommon.Address, usage int64) {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldFreeNetUsage)
-	if s.transactionAccess == nil && obj.account.FreeNetUsage() == usage && s.hasJournaledAccount(addr) {
+	if s.transactionAccess == nil && s.transactionVersionedReader == nil && obj.account.FreeNetUsage() == usage && s.hasJournaledAccount(addr) {
 		return
 	}
-	s.journalAccountScalars(addr, obj)
+	s.journalAccountScalarField(addr, obj, localAccFieldFreeNetUsage)
 	obj.account.SetFreeNetUsage(usage)
 	obj.markDirty()
 }
@@ -3552,10 +3553,10 @@ func (s *StateDB) SetLatestConsumeFreeTime(addr tcommon.Address, t int64) {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldLatestConsumeFreeTime)
-	if s.transactionAccess == nil && obj.account.LatestConsumeFreeTime() == t && s.hasJournaledAccount(addr) {
+	if s.transactionAccess == nil && s.transactionVersionedReader == nil && obj.account.LatestConsumeFreeTime() == t && s.hasJournaledAccount(addr) {
 		return
 	}
-	s.journalAccountScalars(addr, obj)
+	s.journalAccountScalarField(addr, obj, localAccFieldLatestConsumeFreeTime)
 	obj.account.SetLatestConsumeFreeTime(t)
 	obj.markDirty()
 }
@@ -3728,10 +3729,10 @@ func (s *StateDB) SetNetWindow(addr tcommon.Address, raw int64, optimized bool) 
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldNetWindow)
-	if s.transactionAccess == nil && obj.account.RawNetWindowSize() == raw && obj.account.NetWindowOptimized() == optimized && s.hasJournaledAccount(addr) {
+	if s.transactionAccess == nil && s.transactionVersionedReader == nil && obj.account.RawNetWindowSize() == raw && obj.account.NetWindowOptimized() == optimized && s.hasJournaledAccount(addr) {
 		return
 	}
-	s.journalAccountScalars(addr, obj)
+	s.journalAccountScalarField(addr, obj, localAccFieldNetWindow)
 	obj.account.SetNetWindow(raw, optimized)
 	obj.markDirty()
 }
@@ -3976,8 +3977,15 @@ func (s *StateDB) GetStateWithExist(addr tcommon.Address, key tcommon.Hash) (tco
 			return tcommon.Hash{}, false
 		}
 		if entry, ok := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, row[:]); ok {
-			value := tcommon.BytesToHash(entry.val)
-			return value, !entry.deleted && value != (tcommon.Hash{})
+			if entry.deleted || len(entry.val) == 0 {
+				return tcommon.Hash{}, false
+			}
+			value, err := decodeStorageValueHash("read dirty legacy contract storage", entry.val)
+			if err != nil {
+				s.recordStateError("read dirty legacy contract storage", err)
+				return tcommon.Hash{}, false
+			}
+			return value, value != (tcommon.Hash{})
 		}
 	}
 	slot, cached := obj.storage[key]
@@ -4085,7 +4093,7 @@ func (s *StateDB) SetBalanceForOverride(addr tcommon.Address, amount int64) {
 		return
 	}
 	s.recordAccountFieldWrite(addr, TransactionAccountFieldBalance)
-	s.journalAccountScalars(addr, obj)
+	s.journalAccountScalarField(addr, obj, localAccFieldBalance)
 	obj.account.SetBalance(amount)
 	obj.markDirty()
 }
@@ -4162,7 +4170,26 @@ func (s *StateDB) reconcileOptimizedStorageSlotForSetState(obj *stateObject, add
 		return nil
 	}
 	optPrev := bytes.Clone(optRaw)
-	return s.deleteAccountKVForObjectWithPrevOpts(obj, kvdomains.ContractStorage, optRow, optPrev, true, s.transactionVersionedReader == nil, false)
+	return s.deleteAccountKVForObjectWithPrevOpts(obj, kvdomains.ContractStorage, optRow, optPrev, true, true, false)
+}
+
+func (s *StateDB) markDirtyStorageOriginReconciled(obj *stateObject, slot, addrHash tcommon.Hash) {
+	if obj == nil {
+		return
+	}
+	origin, ok := obj.dirtyStorage[slot]
+	if !ok || (origin.reconciledOpt && origin.reconciledAddrHash == addrHash) {
+		return
+	}
+	s.journal.append(storageOriginReconcileChange{
+		address:            obj.address,
+		key:                slot,
+		prevReconciledOpt:  origin.reconciledOpt,
+		prevReconciledHash: origin.reconciledAddrHash,
+	})
+	origin.reconciledOpt = true
+	origin.reconciledAddrHash = addrHash
+	obj.dirtyStorage[slot] = origin
 }
 
 // reconcileDirtyStorageOnLayoutChange reconciles every pending dirtyStorage
@@ -4194,9 +4221,7 @@ func (s *StateDB) reconcileDirtyStorageOnLayoutChange(obj *stateObject) {
 		if err := s.reconcileOptimizedStorageSlotForSetState(obj, obj.address, slot, addrHash, needDurable); err != nil {
 			return
 		}
-		origin.reconciledOpt = true
-		origin.reconciledAddrHash = addrHash
-		obj.dirtyStorage[slot] = origin
+		s.markDirtyStorageOriginReconciled(obj, slot, addrHash)
 	}
 }
 
@@ -4223,9 +4248,7 @@ func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
 					return
 				}
 				if prevDirty && (!prevOrigin.reconciledOpt || prevOrigin.reconciledAddrHash != layoutAddrHash) {
-					prevOrigin.reconciledOpt = true
-					prevOrigin.reconciledAddrHash = layoutAddrHash
-					obj.dirtyStorage[key] = prevOrigin
+					s.markDirtyStorageOriginReconciled(obj, key, layoutAddrHash)
 				}
 			}
 		}
@@ -4335,6 +4358,15 @@ func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
 		}
 		obj.recordDirtyStorageOrigin(key, origin)
 	}
+	if !hasResolvedRowKey && (s.changeSet.enabled || s.shouldCaptureStoragePreimages()) {
+		if !layoutResolved {
+			layoutAddrHash, layoutPrefix, layoutHashSlot, layoutResolved = s.resolveStorageLayoutForObject(obj)
+		}
+		if layoutResolved {
+			resolvedRowKey = storageRowKeyWithLayout(key, layoutPrefix, layoutHashSlot)
+			hasResolvedRowKey = true
+		}
+	}
 	sc := s.journal.allocStorageChange(addr, key, prev, prevExists, prevDirty)
 	sc.prevFromKV = hasDirtyLegacyKV
 	if !hasDirtyLegacyKV {
@@ -4344,19 +4376,12 @@ func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
 	sc.prevRaw = prevRaw
 	sc.prevRawExists = prevRawExists
 	sc.hasPrevRaw = hasPrevRaw
+	sc.rowKey = resolvedRowKey
+	sc.hasRowKey = hasResolvedRowKey
 	s.journal.append(sc)
 	obj.setStorageValue(key, value, true)
 	s.storageOverlayEpoch++
 	if s.shouldCaptureStoragePreimages() {
-		if !hasResolvedRowKey {
-			if !layoutResolved {
-				layoutAddrHash, layoutPrefix, layoutHashSlot, layoutResolved = s.resolveStorageLayoutForObject(obj)
-			}
-			if layoutResolved {
-				resolvedRowKey = storageRowKeyWithLayout(key, layoutPrefix, layoutHashSlot)
-				hasResolvedRowKey = true
-			}
-		}
 		if hasResolvedRowKey {
 			s.recordStoragePreimage(addr, obj.accountKVGeneration, resolvedRowKey[:], key)
 		}
@@ -4683,7 +4708,11 @@ func (s *StateDB) stageContractMetadataJournal(obj *stateObject, domain kvdomain
 	}
 	change := kvChange{address: obj.address, mapKey: mk, hadEntry: dirty, prevEntry: previous}
 	if domain == kvdomains.ContractMetadata {
-		metaChange := contractMetadataKVChange{kvChange: change, prevMetaDirty: prevMetaDirty}
+		metaChange := contractMetadataKVChange{
+			kvChange:        change,
+			prevMetaDirty:   prevMetaDirty,
+			fromTypedSetter: true,
+		}
 		if prevMetaDirty && !dirty && prevMeta != nil {
 			if cur, ok := obj.kvDirty[mk]; ok && cur.prevLoaded && cur.prevExists && len(cur.prev) > 0 {
 				metaChange.prevMetaBytes = bytes.Clone(cur.prev)
@@ -5146,6 +5175,7 @@ func (s *StateDB) copyStateObjectInto(cp *StateDB, addr tcommon.Address, obj *st
 		address:                        addr,
 		dirty:                          obj.dirty,
 		accountDirty:                   obj.accountDirty,
+		localAccountFields:             obj.localAccountFields,
 		accountMapsLoaded:              obj.accountMapsLoaded,
 		accountPermissionsLoaded:       obj.accountPermissionsLoaded,
 		overrideClearedStorage:         obj.overrideClearedStorage,
@@ -5923,6 +5953,7 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 		obj.codeReadOnly = nil
 		obj.codeReadOnlyHash = tcommon.Hash{}
 		obj.accountDirty = false
+		obj.localAccountFields = 0
 		obj.contractMeta = nil
 		obj.contractMetaDirty = false
 		obj.contractRuntime = ContractRuntimeMetadata{}
@@ -5990,6 +6021,7 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 		obj.blockStartLatestAliased = true
 	}
 	obj.accountDirty = false
+	obj.localAccountFields = 0
 	// Origins are only needed between the first SSTORE and this commit. Detach
 	// the map afterward so non-contract accounts stay allocation-free; bounded
 	// cleared buckets are available to a later storage-writing account.
@@ -6331,6 +6363,8 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	}
 	var preimageToWrite []pendingStoragePreimageWrite
 	var preimageDedupHits int
+	var preimageSeq uint64
+	var preimageWriteBegun bool
 	usePreimageCache := false
 	hasPreimages := s.db != nil && s.db.storagePreimages != nil && len(s.storagePreimages) > 0
 	if hasPreimages {
@@ -6341,26 +6375,34 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 			sameLatestStore(commitTarget, s.db.DiskDB())
 		usePreimageCache = immediateFlushToCanonicalDisk || directCanonicalDisk
 		preimageToWrite, preimageDedupHits = s.db.storagePreimages.prepareFlush(s.storagePreimages, usePreimageCache)
-		if err = writeStoragePreimageRecords(commitTarget, s.storagePreimages, preimageToWrite); err != nil {
-			if scope != nil {
-				scope.discard()
-			} else {
-				s.clearLegacyStorageRowCache()
+		if len(preimageToWrite) > 0 {
+			preimageSeq = s.db.storagePreimages.beginWrite()
+			preimageWriteBegun = true
+			if err = writeStoragePreimageRecords(commitTarget, s.storagePreimages, preimageToWrite); err != nil {
+				s.db.storagePreimages.abortWrite(preimageToWrite)
+				if scope != nil {
+					scope.discard()
+				} else {
+					s.clearLegacyStorageRowCache()
+				}
+				return tcommon.Hash{}, stats, err
 			}
-			return tcommon.Hash{}, stats, err
 		}
 	}
 	if scope != nil && scope.atomicBuffer != nil {
 		scope.atomicReady = true
 		if opts.FlushLatestDomain == nil || scope.flushRequested {
 			if err = scope.FlushLatest(); err != nil {
+				if preimageWriteBegun {
+					s.db.storagePreimages.abortWrite(preimageToWrite)
+				}
 				scope.discard()
 				return tcommon.Hash{}, stats, err
 			}
 		}
 	}
 	if hasPreimages {
-		s.db.storagePreimages.recordFlushed(preimageToWrite, preimageDedupHits, usePreimageCache)
+		s.db.storagePreimages.recordFlushed(preimageToWrite, preimageDedupHits, usePreimageCache, preimageSeq)
 	}
 	s.originRoot = ethcommon.Hash(root)
 	s.resetJournal()
@@ -6923,7 +6965,7 @@ func (s *StateDB) releaseUnusedLoadedAccountProtos() {
 // journalAccount records the current state of an account for revert.
 func (s *StateDB) journalAccount(addr tcommon.Address, obj *stateObject) {
 	s.recordAccountWrite(addr)
-	s.journalAccountPreimage(addr, obj)
+	s.journalAccountPreimageWithMask(addr, obj, localAccFieldFull)
 }
 
 // journalAccountPreimage performs the canonical undo/history work without
@@ -6931,14 +6973,21 @@ func (s *StateDB) journalAccount(addr tcommon.Address, obj *stateObject) {
 // path when temporal history requires accountChange bytes but their exact
 // transaction field writes have already been recorded inline.
 func (s *StateDB) journalAccountPreimage(addr tcommon.Address, obj *stateObject) {
+	s.journalAccountPreimageWithMask(addr, obj, localAccFieldFull)
+}
+
+func (s *StateDB) journalAccountPreimageWithMask(addr tcommon.Address, obj *stateObject, fieldMask uint16) {
 	prevDirty := false
 	prevAccountDirty := false
+	var prevLocalAccountFields uint16
 	if obj != nil {
 		prevDirty = obj.dirty
 		prevAccountDirty = obj.accountDirty
+		prevLocalAccountFields = obj.localAccountFields
 	}
 	if obj != nil && obj.account != nil {
 		obj.accountDirty = true
+		obj.localAccountFields |= fieldMask
 	}
 	if boundary, ok := s.accountJournalBoundary(); ok {
 		if pos, exists := s.accountJournalPos[addr]; exists && pos >= boundary && pos < s.journal.length() {
@@ -6998,6 +7047,7 @@ func (s *StateDB) journalAccountPreimage(addr tcommon.Address, obj *stateObject)
 	entry.hasPrevDirty = true
 	entry.prevDirty = prevDirty
 	entry.prevAccountDirty = prevAccountDirty
+	entry.prevLocalAccountFields = prevLocalAccountFields
 	s.journal.append(entry)
 	if len(s.snapshots) > 0 {
 		if s.accountJournalPos == nil {
@@ -7012,8 +7062,12 @@ func (s *StateDB) journalAccountPreimage(addr tcommon.Address, obj *stateObject)
 // complete deterministic Account and flat-envelope bytes for every tx, so it
 // intentionally falls back to journalAccount unchanged.
 func (s *StateDB) journalAccountScalars(addr tcommon.Address, obj *stateObject) {
+	s.journalAccountScalarField(addr, obj, localAccFieldFull)
+}
+
+func (s *StateDB) journalAccountScalarField(addr tcommon.Address, obj *stateObject, fieldMask uint16) {
 	if s.changeSet.enabled {
-		s.journalAccountPreimage(addr, obj)
+		s.journalAccountPreimageWithMask(addr, obj, fieldMask)
 		return
 	}
 	if obj == nil || obj.account == nil {
@@ -7021,7 +7075,9 @@ func (s *StateDB) journalAccountScalars(addr tcommon.Address, obj *stateObject) 
 	}
 	prevDirty := obj.dirty
 	prevAccountDirty := obj.accountDirty
+	prevLocalAccountFields := obj.localAccountFields
 	obj.accountDirty = true
+	obj.localAccountFields |= fieldMask
 	if boundary, ok := s.accountJournalBoundary(); ok {
 		if pos, exists := s.accountJournalPos[addr]; exists && pos >= boundary && pos < s.journal.length() {
 			switch change := s.journal.entries[pos].(type) {
@@ -7062,6 +7118,7 @@ func (s *StateDB) journalAccountScalars(addr tcommon.Address, obj *stateObject) 
 	change.hasPrevDirty = true
 	change.prevDirty = prevDirty
 	change.prevAccountDirty = prevAccountDirty
+	change.prevLocalAccountFields = prevLocalAccountFields
 	pos := s.journal.length()
 	s.journal.append(change)
 	if len(s.snapshots) > 0 {

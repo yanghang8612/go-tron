@@ -117,6 +117,24 @@ type storageSlot struct {
 	physicalNonZeroLen uint8
 }
 
+// Bitmask tracking which Account protobuf fields were modified locally on a
+// stateObject since load/commit. Allows versioned-reader unbind/rebind to
+// reload unrelated durable/versioned scalar fields without discarding surviving
+// local scalar writes.
+const (
+	localAccFieldAccountType uint16 = 1 << iota
+	localAccFieldBalance
+	localAccFieldAllowance
+	localAccFieldLatestWithdrawTime
+	localAccFieldNetUsage
+	localAccFieldLatestOperationTime
+	localAccFieldLatestConsumeTime
+	localAccFieldFreeNetUsage
+	localAccFieldLatestConsumeFreeTime
+	localAccFieldNetWindow
+	localAccFieldFull
+)
+
 // stateObject represents an in-memory account with dirty tracking.
 type stateObject struct {
 	address tcommon.Address
@@ -152,7 +170,8 @@ type stateObject struct {
 	// accountDirty tracks protobuf-account envelope changes separately from
 	// rooted KV/storage/code changes so net-zero KV overlays can skip account
 	// trie updates at commit.
-	accountDirty bool
+	accountDirty       bool
+	localAccountFields uint16
 	// blockStartLatest caches the pre-block flat AccountLatest envelope bytes
 	// when hydrated or committed on a reused StateDB so DomainCommitmentState can
 	// record account before-images without re-reading blockbuffer or Pebble.
@@ -312,12 +331,13 @@ func newStateObject(addr tcommon.Address, acc *types.Account) *stateObject {
 func newEmptyStateObject(addr tcommon.Address) *stateObject {
 	obj := acquireStateObject()
 	*obj = stateObject{
-		address:       addr,
-		account:       types.NewAccount(addr, corepb.AccountType_Normal),
-		dirty:         true,
-		accountDirty:  true,
-		created:       true,
-		accountKVRoot: EmptyKVRoot,
+		address:            addr,
+		account:            types.NewAccount(addr, corepb.AccountType_Normal),
+		dirty:              true,
+		accountDirty:       true,
+		localAccountFields: localAccFieldFull,
+		created:            true,
+		accountKVRoot:      EmptyKVRoot,
 	}
 	return obj
 }
@@ -374,12 +394,13 @@ func (db *StateDB) newStateObject(addr tcommon.Address, acc *types.Account) *sta
 func (db *StateDB) newEmptyStateObject(addr tcommon.Address) *stateObject {
 	obj := db.acquireStateObject()
 	*obj = stateObject{
-		address:       addr,
-		account:       types.NewAccount(addr, corepb.AccountType_Normal),
-		dirty:         true,
-		accountDirty:  true,
-		created:       true,
-		accountKVRoot: EmptyKVRoot,
+		address:            addr,
+		account:            types.NewAccount(addr, corepb.AccountType_Normal),
+		dirty:              true,
+		accountDirty:       true,
+		localAccountFields: localAccFieldFull,
+		created:            true,
+		accountKVRoot:      EmptyKVRoot,
 	}
 	return obj
 }
