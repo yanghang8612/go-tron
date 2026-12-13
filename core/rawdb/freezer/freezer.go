@@ -370,11 +370,13 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 				freezerLog.Info("Cleaned expired ancient V2 segments", "db", datadir, "segments", removed, "tail", freezer.v2.tail)
 			}
 			if freezer.txIndex != nil && freezer.txIndex.Tail() < freezer.v2.tail {
-				if _, _, expErr := ExpireTransactionIndexTail(datadir, freezer.v2.tail); expErr != nil {
+				if _, _, changed, expErr := expireTransactionIndexTail(datadir, freezer.v2.tail); expErr != nil {
 					freezerLog.Warn("Reconcile expired tx-index tail failed", "db", datadir, "tail", freezer.v2.tail, "err", expErr)
-				} else if refreshed, openErr := OpenTransactionIndexStore(datadir); openErr == nil {
-					_ = freezer.txIndex.Close()
-					freezer.txIndex = refreshed
+				} else if changed {
+					if refreshed, openErr := OpenTransactionIndexStore(datadir); openErr == nil {
+						_ = freezer.txIndex.Close()
+						freezer.txIndex = refreshed
+					}
 				}
 			}
 		}
@@ -407,19 +409,21 @@ func (f *Freezer) Close() error {
 	f.closeOnce.Do(func() {
 		f.v2Mu.Lock()
 		f.closed.Store(true)
-		if f.v2 != nil {
-			if err := f.v2.Close(); err != nil {
-				errs = append(errs, err)
-			}
-			f.v2 = nil
-		}
-		if f.txIndex != nil {
-			if err := f.txIndex.Close(); err != nil {
-				errs = append(errs, err)
-			}
-			f.txIndex = nil
-		}
+		oldV2 := f.v2
+		f.v2 = nil
+		oldTxIndex := f.txIndex
+		f.txIndex = nil
 		f.v2Mu.Unlock()
+		if oldV2 != nil {
+			if err := oldV2.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if oldTxIndex != nil {
+			if err := oldTxIndex.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
 		for _, table := range f.tables {
 			if err := table.Close(); err != nil {
 				errs = append(errs, err)
@@ -745,17 +749,28 @@ func (f *Freezer) ancientRead(kind string, number uint64, noCopy bool) ([]byte, 
 	if table == nil {
 		return nil, errUnknownTable
 	}
-	readV2 := func(store *v2Store) ([]byte, error) {
-		if noCopy {
-			return store.readNoCopy(kind, number)
+	tryReadV2 := func() ([]byte, bool, error) {
+		f.v2Mu.RLock()
+		store := f.v2
+		if store == nil {
+			f.v2Mu.RUnlock()
+			return nil, false, nil
 		}
-		return store.read(kind, number)
-	}
-	f.v2Mu.RLock()
-	store := f.v2
-	if store != nil && store.has(kind, number) {
-		data, err := readV2(store)
+		segment, ok := store.find(kind, number)
+		if !ok {
+			f.v2Mu.RUnlock()
+			return nil, false, nil
+		}
+		store.pin()
+		segment.pin()
 		f.v2Mu.RUnlock()
+
+		defer store.unpin()
+		defer segment.unpin()
+		data, err := store.readSegmentRecord(segment, number, noCopy)
+		return data, true, err
+	}
+	if data, ok, err := tryReadV2(); ok {
 		if err == nil {
 			return data, nil
 		}
@@ -764,8 +779,6 @@ func (f *Freezer) ancientRead(kind string, number uint64, noCopy bool) ([]byte, 
 		if !table.has(number) {
 			return nil, err
 		}
-	} else {
-		f.v2Mu.RUnlock()
 	}
 	data, err := table.Retrieve(number)
 	if err == nil || !errors.Is(err, errOutOfBounds) {
@@ -774,14 +787,9 @@ func (f *Freezer) ancientRead(kind string, number uint64, noCopy bool) ([]byte, 
 	// Online V2 migration installs a new V2 segment under v2Mu before
 	// reclaiming the migrated V1 tail. If that transition completed between
 	// our V2 miss and table.Retrieve, the row is now authoritative in V2.
-	f.v2Mu.RLock()
-	store = f.v2
-	if store != nil && store.has(kind, number) {
-		data, v2Err := readV2(store)
-		f.v2Mu.RUnlock()
+	if data, ok, v2Err := tryReadV2(); ok {
 		return data, v2Err
 	}
-	f.v2Mu.RUnlock()
 	return nil, err
 }
 
@@ -813,20 +821,37 @@ func (f *Freezer) AncientRange(kind string, start, count, maxBytes uint64) ([][]
 			}
 			remBytes = maxBytes - total
 		}
+		var (
+			v2Covered   bool
+			v2Coverage  uint64
+			v2Items     [][]byte
+			v2Err       error
+			leasedStore *v2Store
+			segBuf      [4]*v2SegmentReader
+			pinnedSegs  []*v2SegmentReader
+		)
 		f.v2Mu.RLock()
 		store := f.v2
-		var (
-			v2Covered  bool
-			v2Coverage uint64
-			v2Items    [][]byte
-			v2Err      error
-		)
 		if store != nil && len(store.segments[kind]) > 0 && next < store.coverage {
 			v2Covered = true
 			v2Coverage = store.coverage
-			v2Items, v2Err = store.readRange(kind, next, remaining, remBytes)
+			pinnedSegs = store.pinRangeSegmentsLocked(kind, next, remaining, segBuf[:0])
+			if len(pinnedSegs) > 0 {
+				store.pin()
+				leasedStore = store
+			} else {
+				v2Err = errOutOfBounds
+			}
 		}
 		f.v2Mu.RUnlock()
+
+		if leasedStore != nil {
+			v2Items, v2Err = leasedStore.readPinnedRange(pinnedSegs, next, remaining, remBytes, v2Coverage)
+			for _, seg := range pinnedSegs {
+				seg.unpin()
+			}
+			leasedStore.unpin()
+		}
 
 		if v2Covered {
 			if v2Err != nil {
@@ -1219,12 +1244,17 @@ func (f *Freezer) TruncateHead(items uint64) (uint64, error) {
 	if f.readonly {
 		return 0, errReadOnly
 	}
-	if coverage := f.V2Coverage(); items < coverage {
-		return 0, fmt.Errorf("head truncation %d is below immutable V2 coverage %d", items, coverage)
-	}
+	// Preserve the lock hierarchy (v2Migrate -> tailMutation -> writeLock -> v2Mu)
+	// so concurrent non-direct MigrateV2 cannot advance V2 coverage above items
+	// between the coverage check and V1 table truncation.
+	f.v2Migrate.Lock()
+	defer f.v2Migrate.Unlock()
 	f.writeLock.Lock()
 	defer f.writeLock.Unlock()
 
+	if coverage := f.V2Coverage(); items < coverage {
+		return 0, fmt.Errorf("head truncation %d is below immutable V2 coverage %d", items, coverage)
+	}
 	oitems := f.head.Load()
 	if oitems <= items {
 		return oitems, nil
@@ -1462,9 +1492,25 @@ func (f *Freezer) expireTransactionIndexTailLocked(targetTail uint64) (uint64, e
 	if targetTail == 0 {
 		return f.TransactionIndexTail(), nil
 	}
-	newTail, _, err := ExpireTransactionIndexTail(f.datadir, targetTail)
+	if coverage := f.V2Coverage(); targetTail > coverage {
+		return 0, fmt.Errorf("transaction index tail %d exceeds ancient V2 coverage %d", targetTail, coverage)
+	}
+	newTail, _, changed, err := expireTransactionIndexTail(f.datadir, targetTail)
 	if err != nil {
 		return 0, err
+	}
+	f.v2Mu.RLock()
+	hasLiveTxIndex := f.txIndex != nil
+	liveTxTail := uint64(0)
+	if hasLiveTxIndex {
+		liveTxTail = f.txIndex.Tail()
+	}
+	f.v2Mu.RUnlock()
+	if !changed && hasLiveTxIndex && liveTxTail == newTail {
+		// Manifest did not change (e.g. a compacted .gtxi run straddles
+		// targetTail) and the live store already reflects newTail; avoid
+		// reopening and CRC-validating every run on disk.
+		return newTail, nil
 	}
 	store, err := OpenTransactionIndexStore(f.datadir)
 	if err != nil {

@@ -442,29 +442,34 @@ func (s *TransactionIndexStore) CoversBlock(number uint64) bool {
 // was absent), TailBlock advances directly to targetTail so Coverage == targetTail.
 // A run that straddles targetTail is kept intact until targetTail reaches its EndBlock.
 func ExpireTransactionIndexTail(ancientDir string, targetTail uint64) (newTail uint64, removed int, err error) {
+	newTail, removed, _, err = expireTransactionIndexTail(ancientDir, targetTail)
+	return newTail, removed, err
+}
+
+func expireTransactionIndexTail(ancientDir string, targetTail uint64) (newTail uint64, removed int, changed bool, err error) {
 	base := filepath.Join(ancientDir, transactionIndexDirectoryName)
 	manifest, err := readTransactionIndexManifest(base)
 	if errors.Is(err, os.ErrNotExist) {
 		if targetTail == 0 {
-			return 0, 0, nil
+			return 0, 0, false, nil
 		}
 		manifest = transactionIndexManifest{
 			Version:   transactionIndexManifestVersion,
 			TailBlock: targetTail,
 		}
 		if err := writeTransactionIndexManifest(base, manifest); err != nil {
-			return 0, 0, err
+			return 0, 0, false, err
 		}
-		return targetTail, 0, nil
+		return targetTail, 0, true, nil
 	}
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
 	if err := validateTransactionIndexManifest(manifest); err != nil {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
 	if targetTail <= manifest.TailBlock {
-		return manifest.TailBlock, 0, nil
+		return manifest.TailBlock, 0, false, nil
 	}
 	drop := 0
 	for drop < len(manifest.Runs) && manifest.Runs[drop].EndBlock <= targetTail {
@@ -477,14 +482,14 @@ func ExpireTransactionIndexTail(ancientDir string, targetTail uint64) (newTail u
 		newTail = targetTail
 	}
 	if newTail == manifest.TailBlock && drop == 0 {
-		return manifest.TailBlock, 0, nil
+		return manifest.TailBlock, 0, false, nil
 	}
 	manifest.TailBlock = newTail
 	manifest.Runs = remaining
 	if err := writeTransactionIndexManifest(base, manifest); err != nil {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
-	return newTail, drop, nil
+	return newTail, drop, true, nil
 }
 
 func (s *TransactionIndexStore) Candidates(hash [32]byte) ([]uint64, error) {

@@ -2,7 +2,6 @@ package freezer
 
 import (
 	"bytes"
-	"container/list"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -507,7 +506,13 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 			return result, fmt.Errorf("publish ancient V2 segment %d: %w", start, err)
 		}
 		end := start + count
+		var canAppendTxIndex bool
+		var appendTxIndexTarget *TransactionIndexStore
 		if buildTransactionIndex {
+			if options.Online && f.txIndex != nil && f.txIndex.Coverage() == start && validateSelectedTransactionIndexStore(f.datadir, f.txIndex) == nil {
+				canAppendTxIndex = true
+				appendTxIndexTarget = f.txIndex
+			}
 			if options.BeforeTransactionIndexPublish != nil {
 				if err := options.BeforeTransactionIndexPublish(); err != nil {
 					return result, fmt.Errorf("publish fused transaction index [%d,%d): prerequisite: %w", start, end, err)
@@ -521,15 +526,31 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 			transactionIndexCoverage = end
 		}
 		if options.Online {
-			var newIndex *TransactionIndexStore
+			var (
+				newIndex   *TransactionIndexStore
+				appendRun  *TransactionIndexRun
+				appendDecl transactionIndexManifestRun
+			)
 			if buildTransactionIndex {
-				openedIndex, err := OpenTransactionIndexStore(f.datadir)
-				if err != nil {
-					return result, fmt.Errorf("prepare transaction index after segment %d: %w", start, err)
+				if canAppendTxIndex {
+					openedRun, err := OpenTransactionIndexRun(transactionIndexResult.Path)
+					if err != nil {
+						return result, fmt.Errorf("prepare transaction index run after segment %d: %w", start, err)
+					}
+					appendRun = openedRun
+					appendDecl = transactionIndexManifestRunForResult(transactionIndexResult)
+				} else {
+					openedIndex, err := OpenTransactionIndexStore(f.datadir)
+					if err != nil {
+						return result, fmt.Errorf("prepare transaction index after segment %d: %w", start, err)
+					}
+					newIndex = openedIndex
 				}
-				newIndex = openedIndex
 			}
-			if err := f.installV2ManifestState(manifest, newIndex, end, direct); err != nil {
+			if err := f.installV2ManifestStateIncremental(manifest, newIndex, appendTxIndexTarget, appendRun, appendDecl, end, direct); err != nil {
+				if appendRun != nil {
+					_ = appendRun.Close()
+				}
 				if newIndex != nil {
 					_ = newIndex.Close()
 				}
@@ -768,6 +789,18 @@ func (f *Freezer) installV2Manifest(manifest v2Manifest) error {
 // v2Mu critical section. When direct is true, readers therefore cannot observe
 // new V2 coverage with an old transaction-index store or logical head.
 func (f *Freezer) installV2ManifestState(manifest v2Manifest, index *TransactionIndexStore, logicalHead uint64, direct bool) error {
+	return f.installV2ManifestStateIncremental(manifest, index, nil, nil, transactionIndexManifestRun{}, logicalHead, direct)
+}
+
+func (f *Freezer) installV2ManifestStateIncremental(
+	manifest v2Manifest,
+	replaceIndex *TransactionIndexStore,
+	appendTarget *TransactionIndexStore,
+	appendRun *TransactionIndexRun,
+	appendDecl transactionIndexManifestRun,
+	logicalHead uint64,
+	direct bool,
+) error {
 	base := filepath.Join(f.datadir, "v2")
 	readers, err := openV2ManifestReaders(base, manifest)
 	if err != nil {
@@ -778,13 +811,21 @@ func (f *Freezer) installV2ManifestState(manifest v2Manifest, index *Transaction
 	store := f.v2
 	if store == nil {
 		err = errors.New("ancient V2 store is closed")
+	} else if appendRun != nil && (f.txIndex != appendTarget || appendTarget == nil || appendTarget.coverage != manifest.Start) {
+		err = errors.New("transaction index install: live store changed during installation")
 	} else {
 		err = store.installManifestReaders(manifest, readers)
-		if err == nil && index != nil {
-			oldIndex, f.txIndex = f.txIndex, index
-		}
-		if err == nil && direct {
-			f.head.Store(logicalHead)
+		if err == nil {
+			if appendRun != nil {
+				appendTarget.runs = append(appendTarget.runs, appendRun)
+				appendTarget.manifestRuns = append(appendTarget.manifestRuns, appendDecl)
+				appendTarget.coverage = appendDecl.EndBlock
+			} else if replaceIndex != nil {
+				oldIndex, f.txIndex = f.txIndex, replaceIndex
+			}
+			if direct {
+				f.head.Store(logicalHead)
+			}
 		}
 	}
 	f.v2Mu.Unlock()
@@ -807,20 +848,14 @@ func verifyV2SegmentWithCheckpoint(ctx context.Context, path, kind string, start
 	if err != nil {
 		return fmt.Errorf("open new ancient V2 segment %s: %w", path, err)
 	}
-	decoder, err := newV2DecoderForReaders(map[string]*v2SegmentReader{kind: reader})
+	decoder, err := newV2Decoder()
 	if err != nil {
 		reader.Close()
 		return err
 	}
-	store := &v2Store{
-		segments:          map[string][]*v2SegmentReader{kind: {reader}},
-		decoder:           decoder,
-		cacheList:         list.New(),
-		cacheItems:        make(map[v2FrameKey]*list.Element),
-		cacheLoads:        make(map[v2FrameKey]*v2FrameLoad),
-		cacheLimit:        v2DefaultCacheBytes,
-		compressedBuffers: make(chan *v2CompressedBuffer, v2DecoderConcurrency),
-	}
+	store := newV2Store("")
+	store.segments[kind] = []*v2SegmentReader{reader}
+	store.decoder = decoder
 	defer store.Close()
 	for frameIndex, frame := range reader.frames {
 		if checkpoint != nil && frameIndex%32 == 0 {

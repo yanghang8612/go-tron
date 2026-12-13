@@ -904,33 +904,43 @@ func (t *freezerTable) sizeHidden() (uint64, error) {
 
 // Close closes all opened files and finalizes the freezer table for use.
 // This operation must be completed before shutdown to prevent the loss of
-// recent writes.
+// recent writes. All open descriptors are closed even if doSync fails.
 func (t *freezerTable) Close() error {
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
-	if err := t.doSync(); err != nil {
-		return err
-	}
 	var errs []error
+	if err := t.doSync(); err != nil {
+		errs = append(errs, err)
+	}
 	doClose := func(f *os.File) {
+		if f == nil {
+			return
+		}
 		if err := f.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	doClose(t.index)
-	doClose(t.metadata.file)
-	for _, f := range t.files {
+	if t.metadata != nil {
+		doClose(t.metadata.file)
+		t.metadata.file = nil
+	}
+	closedHead := false
+	for id, f := range t.files {
+		if f == t.head {
+			closedHead = true
+		}
 		doClose(f)
+		delete(t.files, id)
+	}
+	if t.head != nil && !closedHead {
+		doClose(t.head)
 	}
 	t.index = nil
 	t.head = nil
-	t.metadata.file = nil
 
-	if errs != nil {
-		return fmt.Errorf("%v", errs)
-	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // openFile assumes that the write-lock is held by the caller

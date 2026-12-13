@@ -15,24 +15,26 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/klauspost/compress/zstd"
 )
 
 const (
-	v2Magic               = "gtanv201"
-	v2Version             = uint32(1)
-	v2TailVersion         = uint32(1)
-	v2TailFilename        = "tail.json"
-	v2HeaderSize          = 64
-	v2FrameEntrySize      = 48
-	v2DefaultFrames       = uint32(64)
-	v2DefaultSegments     = uint64(65_536)
-	v2DefaultCacheBytes   = uint64(64 << 20)
-	v2MaxFrameBytes       = uint64(512 << 20)
-	v2MaxCompressedBytes  = v2MaxFrameBytes + uint64(1<<20)
-	v2DecoderConcurrency  = 4
-	v2MaxPooledCompressed = 8 << 20
+	v2Magic                        = "gtanv201"
+	v2Version                      = uint32(1)
+	v2TailVersion                  = uint32(1)
+	v2TailFilename                 = "tail.json"
+	v2HeaderSize                   = 64
+	v2FrameEntrySize               = 48
+	v2DefaultFrames                = uint32(64)
+	v2DefaultSegments              = uint64(65_536)
+	v2DefaultCacheBytes            = uint64(64 << 20)
+	v2MaxFrameBytes                = uint64(512 << 20)
+	v2MaxCompressedBytes           = v2MaxFrameBytes + uint64(1<<20)
+	v2DecoderConcurrency           = 4
+	v2MaxPooledCompressed          = 8 << 20
+	v2DefaultDictDecoderCacheLimit = 32
 	// Reserved V2 header bytes [52:56] identify the table codec. Bodies codecs
 	// place a checksummed dictionary between the frame table and the first
 	// compressed frame; [60:64] stores its Castagnoli checksum. Codec 1 is the
@@ -50,7 +52,11 @@ const (
 
 var v2CRC = crc32.MakeTable(crc32.Castagnoli)
 
-var errV2BodiesDictionaryUnavailable = errors.New("ancient V2: trained bodies dictionary unavailable")
+var (
+	errV2BodiesDictionaryUnavailable = errors.New("ancient V2: trained bodies dictionary unavailable")
+	errV2FrameLoadPanicked           = errors.New("ancient V2: frame decode panicked")
+	errV2DictDecoderPanicked         = errors.New("ancient V2: dictionary decoder init panicked")
+)
 
 type v2FrameEntry struct {
 	firstRecord     uint64
@@ -62,16 +68,90 @@ type v2FrameEntry struct {
 }
 
 type v2SegmentReader struct {
-	kind         string
-	path         string
-	file         *os.File
-	start        uint64
-	count        uint64
-	frameBlocks  uint32
-	codec        uint32
-	dictionary   []byte
-	dictionaryID uint32
-	frames       []v2FrameEntry
+	kind          string
+	path          string
+	file          *os.File
+	start         uint64
+	count         uint64
+	frameBlocks   uint32
+	codec         uint32
+	dictionary    []byte
+	dictionaryID  uint32
+	frames        []v2FrameEntry
+	refs          atomic.Int32
+	ownerReleased atomic.Bool
+}
+
+func (r *v2SegmentReader) pin() {
+	if r != nil {
+		r.refs.Add(1)
+	}
+}
+
+func (r *v2SegmentReader) unpin() {
+	if r != nil {
+		_ = r.release()
+	}
+}
+
+func (r *v2SegmentReader) release() error {
+	if r == nil {
+		return nil
+	}
+	if r.refs.Add(-1) <= 0 {
+		return r.closeFile()
+	}
+	return nil
+}
+
+func (r *v2SegmentReader) closeFile() error {
+	if r == nil || r.file == nil {
+		return nil
+	}
+	err := r.file.Close()
+	r.file = nil
+	return err
+}
+
+type v2RegisteredDictionary struct {
+	codec uint32
+	data  []byte
+	refs  int
+}
+
+// v2DictDecoder ref-counts a single-segment dictionary Zstd decoder so LRU
+// eviction, segment expiry, and store Close never close a decoder while an
+// off-lock reader is still executing DecodeAll.
+type v2DictDecoder struct {
+	refs    atomic.Int32
+	decoder *zstd.Decoder
+}
+
+func (d *v2DictDecoder) ref() {
+	if d != nil {
+		d.refs.Add(1)
+	}
+}
+
+func (d *v2DictDecoder) unref() {
+	if d == nil {
+		return
+	}
+	if d.refs.Add(-1) == 0 && d.decoder != nil {
+		d.decoder.Close()
+	}
+}
+
+type v2DictCacheValue struct {
+	segment *v2SegmentReader
+	entry   *v2DictDecoder
+}
+
+type v2DictDecoderLoad struct {
+	done    chan struct{}
+	waiters int32
+	entry   *v2DictDecoder
+	err     error
 }
 
 type v2Manifest struct {
@@ -125,19 +205,71 @@ type v2CompressedBuffer struct {
 // v2Store is the immutable segment tier below the still-appendable V1 freezer
 // tail. A manifest is the commit marker: unreferenced segment files are ignored
 // after a crash, while every loaded manifest must describe a contiguous prefix.
+//
+// Dictionary-free tables share store.decoder without rebuilding on install or
+// expiry; dictionary-compressed bodies segments lazily instantiate bounded
+// ref-counted per-segment decoders in dictItems/dictList outside Freezer.v2Mu.
 type v2Store struct {
 	base              string
 	segments          map[string][]*v2SegmentReader
+	dictRegistry      map[uint32]v2RegisteredDictionary
 	tail              uint64
 	coverage          uint64
 	decoder           *zstd.Decoder
+	refs              atomic.Int32
+	ownerClosed       atomic.Bool
+	closeOnce         sync.Once
+	closeErr          error
+	dictMu            sync.Mutex
+	dictClosed        bool
+	dictEvictGen      uint64
+	dictLimit         int
+	dictList          *list.List
+	dictItems         map[*v2SegmentReader]*list.Element
+	dictLoads         map[*v2SegmentReader]*v2DictDecoderLoad
+	dictBuilds        atomic.Uint64
 	cacheMu           sync.Mutex
+	cacheEvictGen     uint64
 	cacheList         *list.List
 	cacheItems        map[v2FrameKey]*list.Element
 	cacheLoads        map[v2FrameKey]*v2FrameLoad
 	cacheBytes        uint64
 	cacheLimit        uint64
 	compressedBuffers chan *v2CompressedBuffer
+}
+
+func newV2Store(base string) *v2Store {
+	s := &v2Store{
+		base:              base,
+		segments:          make(map[string][]*v2SegmentReader),
+		dictRegistry:      make(map[uint32]v2RegisteredDictionary),
+		dictLimit:         v2DefaultDictDecoderCacheLimit,
+		dictList:          list.New(),
+		dictItems:         make(map[*v2SegmentReader]*list.Element),
+		dictLoads:         make(map[*v2SegmentReader]*v2DictDecoderLoad),
+		cacheList:         list.New(),
+		cacheItems:        make(map[v2FrameKey]*list.Element),
+		cacheLoads:        make(map[v2FrameKey]*v2FrameLoad),
+		cacheLimit:        v2DefaultCacheBytes,
+		compressedBuffers: make(chan *v2CompressedBuffer, v2DecoderConcurrency),
+	}
+	s.refs.Store(1)
+	return s
+}
+
+func (s *v2Store) pin() {
+	if s != nil {
+		s.refs.Add(1)
+	}
+}
+
+func (s *v2Store) unpin() {
+	if s == nil {
+		return
+	}
+	if s.refs.Add(-1) <= 0 {
+		_ = s.closeResources()
+	}
 }
 
 func readV2TailState(base string) (v2TailState, bool, error) {
@@ -184,15 +316,7 @@ func writeV2TailState(base string, state v2TailState) error {
 
 func openV2Store(ancientDir string) (*v2Store, error) {
 	base := filepath.Join(ancientDir, "v2")
-	store := &v2Store{
-		base:              base,
-		segments:          make(map[string][]*v2SegmentReader),
-		cacheList:         list.New(),
-		cacheItems:        make(map[v2FrameKey]*list.Element),
-		cacheLoads:        make(map[v2FrameKey]*v2FrameLoad),
-		cacheLimit:        v2DefaultCacheBytes,
-		compressedBuffers: make(chan *v2CompressedBuffer, v2DecoderConcurrency),
-	}
+	store := newV2Store(base)
 	tailState, hasTail, err := readV2TailState(base)
 	if err != nil {
 		store.Close()
@@ -268,7 +392,7 @@ func openV2Store(ancientDir string) (*v2Store, error) {
 		store.Close()
 		return nil, fmt.Errorf("ancient V2 manifests incomplete: coverage %d < persisted head %d", store.coverage, tailState.Head)
 	}
-	store.decoder, err = newV2DecoderForSegments(store.segments)
+	store.decoder, err = newV2Decoder()
 	if err != nil {
 		store.Close()
 		return nil, err
@@ -338,8 +462,77 @@ func (s *v2Store) validateManifestReaders(manifest v2Manifest, readers map[strin
 	return nil
 }
 
+func (s *v2Store) validateAndRegisterDictionariesLocked(readers map[string]*v2SegmentReader) error {
+	if s.dictRegistry == nil {
+		s.dictRegistry = make(map[uint32]v2RegisteredDictionary)
+	}
+	var batch map[uint32]v2RegisteredDictionary
+	for _, reader := range readers {
+		if reader == nil || len(reader.dictionary) == 0 {
+			continue
+		}
+		switch reader.codec {
+		case v2CodecBodiesRawDict, v2CodecBodiesTrainedDict:
+		default:
+			return fmt.Errorf("ancient V2 dictionary on unsupported codec %d", reader.codec)
+		}
+		if previous, ok := s.dictRegistry[reader.dictionaryID]; ok {
+			if previous.codec != reader.codec || !bytes.Equal(previous.data, reader.dictionary) {
+				return fmt.Errorf("ancient V2 dictionary id collision %08x", reader.dictionaryID)
+			}
+		}
+		if batch != nil {
+			if previous, ok := batch[reader.dictionaryID]; ok {
+				if previous.codec != reader.codec || !bytes.Equal(previous.data, reader.dictionary) {
+					return fmt.Errorf("ancient V2 dictionary id collision %08x", reader.dictionaryID)
+				}
+			}
+		} else {
+			batch = make(map[uint32]v2RegisteredDictionary, 1)
+		}
+		batch[reader.dictionaryID] = v2RegisteredDictionary{codec: reader.codec, data: reader.dictionary}
+	}
+	for _, reader := range readers {
+		if reader == nil || len(reader.dictionary) == 0 {
+			continue
+		}
+		entry := s.dictRegistry[reader.dictionaryID]
+		if entry.refs == 0 {
+			entry.codec = reader.codec
+			entry.data = reader.dictionary
+		}
+		entry.refs++
+		s.dictRegistry[reader.dictionaryID] = entry
+	}
+	return nil
+}
+
+func (s *v2Store) unregisterDictionariesLocked(removed []*v2SegmentReader) {
+	if s == nil || len(s.dictRegistry) == 0 {
+		return
+	}
+	for _, reader := range removed {
+		if reader == nil || len(reader.dictionary) == 0 {
+			continue
+		}
+		entry, ok := s.dictRegistry[reader.dictionaryID]
+		if !ok {
+			continue
+		}
+		entry.refs--
+		if entry.refs <= 0 {
+			delete(s.dictRegistry, reader.dictionaryID)
+		} else {
+			s.dictRegistry[reader.dictionaryID] = entry
+		}
+	}
+}
+
 func (s *v2Store) appendManifestReaders(manifest v2Manifest, readers map[string]*v2SegmentReader) error {
 	if err := s.validateManifestReaders(manifest, readers); err != nil {
+		return err
+	}
+	if err := s.validateAndRegisterDictionariesLocked(readers); err != nil {
 		return err
 	}
 	for kind, reader := range readers {
@@ -353,20 +546,207 @@ func (s *v2Store) installManifestReaders(manifest v2Manifest, readers map[string
 	if err := s.validateManifestReaders(manifest, readers); err != nil {
 		return err
 	}
-	decoder, err := newV2DecoderForSegmentSets(s.segments, readers)
-	if err != nil {
+	if err := s.validateAndRegisterDictionariesLocked(readers); err != nil {
 		return err
 	}
-	oldDecoder := s.decoder
 	for kind, reader := range readers {
 		s.segments[kind] = append(s.segments[kind], reader)
 	}
 	s.coverage += manifest.Count
-	s.decoder = decoder
-	if oldDecoder != nil {
-		oldDecoder.Close()
-	}
 	return nil
+}
+
+func newV2SegmentDictDecoder(segment *v2SegmentReader) (*zstd.Decoder, error) {
+	if segment == nil || len(segment.dictionary) == 0 {
+		return newV2Decoder()
+	}
+	concurrency := runtime.GOMAXPROCS(0)
+	if concurrency > v2DecoderConcurrency {
+		concurrency = v2DecoderConcurrency
+	}
+	options := []zstd.DOption{
+		zstd.WithDecoderConcurrency(concurrency),
+		zstd.WithDecoderMaxMemory(v2MaxFrameBytes),
+	}
+	switch segment.codec {
+	case v2CodecBodiesRawDict:
+		options = append(options, zstd.WithDecoderDictRaw(segment.dictionaryID, segment.dictionary))
+	case v2CodecBodiesTrainedDict:
+		options = append(options, zstd.WithDecoderDicts(segment.dictionary))
+	default:
+		return nil, fmt.Errorf("ancient V2 dictionary on unsupported codec %d", segment.codec)
+	}
+	return zstd.NewReader(nil, options...)
+}
+
+func (s *v2Store) acquireDictDecoder(segment *v2SegmentReader) (*v2DictDecoder, error) {
+	if segment == nil {
+		return nil, errOutOfBounds
+	}
+	s.dictMu.Lock()
+	if s.dictList == nil {
+		s.dictList = list.New()
+	}
+	if s.dictItems == nil {
+		s.dictItems = make(map[*v2SegmentReader]*list.Element)
+	}
+	if s.dictLoads == nil {
+		s.dictLoads = make(map[*v2SegmentReader]*v2DictDecoderLoad)
+	}
+	limit := s.dictLimit
+	if limit <= 0 {
+		limit = v2DefaultDictDecoderCacheLimit
+	}
+	if !s.dictClosed {
+		if el := s.dictItems[segment]; el != nil {
+			s.dictList.MoveToFront(el)
+			entry := el.Value.(v2DictCacheValue).entry
+			entry.ref()
+			s.dictMu.Unlock()
+			return entry, nil
+		}
+		if load := s.dictLoads[segment]; load != nil {
+			load.waiters++
+			s.dictMu.Unlock()
+			<-load.done
+			if load.err != nil {
+				return nil, load.err
+			}
+			return load.entry, nil
+		}
+		load := &v2DictDecoderLoad{done: make(chan struct{})}
+		s.dictLoads[segment] = load
+		evictGen := s.dictEvictGen
+		s.dictMu.Unlock()
+
+		completed := false
+		defer func() {
+			if completed {
+				return
+			}
+			s.dictMu.Lock()
+			load.err = errV2DictDecoderPanicked
+			delete(s.dictLoads, segment)
+			close(load.done)
+			s.dictMu.Unlock()
+		}()
+
+		dec, err := newV2SegmentDictDecoder(segment)
+		if err == nil {
+			s.dictBuilds.Add(1)
+		}
+
+		var evicted []*v2DictDecoder
+		s.dictMu.Lock()
+		if err != nil {
+			load.err = err
+		} else {
+			entry := &v2DictDecoder{decoder: dec}
+			// Grant 1 ref to the leader, 1 ref to each waiting goroutine, and
+			// 1 cache-resident ref only if neither store Close nor segment
+			// eviction raced with off-lock decoder construction.
+			shouldCache := !s.dictClosed && s.dictEvictGen == evictGen
+			totalRefs := int32(1) + load.waiters
+			if shouldCache {
+				totalRefs++
+			}
+			entry.refs.Store(totalRefs)
+			if shouldCache {
+				el := s.dictList.PushFront(v2DictCacheValue{segment: segment, entry: entry})
+				s.dictItems[segment] = el
+				for s.dictList.Len() > limit {
+					oldest := s.dictList.Back()
+					oldVal := oldest.Value.(v2DictCacheValue)
+					delete(s.dictItems, oldVal.segment)
+					s.dictList.Remove(oldest)
+					evicted = append(evicted, oldVal.entry)
+				}
+			}
+			load.entry = entry
+		}
+		delete(s.dictLoads, segment)
+		close(load.done)
+		completed = true
+		s.dictMu.Unlock()
+
+		for _, old := range evicted {
+			old.unref()
+		}
+		if err != nil {
+			return nil, err
+		}
+		return load.entry, nil
+	}
+	s.dictMu.Unlock()
+
+	// Store is draining/closed while a pinned reader finishes an in-flight read:
+	// build a one-shot decoder owned exclusively by this reader.
+	dec, err := newV2SegmentDictDecoder(segment)
+	if err != nil {
+		return nil, err
+	}
+	s.dictBuilds.Add(1)
+	entry := &v2DictDecoder{decoder: dec}
+	entry.refs.Store(1)
+	return entry, nil
+}
+
+func (s *v2Store) evictDictDecoders(removed map[*v2SegmentReader]struct{}) {
+	if s == nil || len(removed) == 0 {
+		return
+	}
+	var toUnref []*v2DictDecoder
+	s.dictMu.Lock()
+	s.dictEvictGen++
+	for seg := range removed {
+		if el, ok := s.dictItems[seg]; ok {
+			val := el.Value.(v2DictCacheValue)
+			delete(s.dictItems, seg)
+			s.dictList.Remove(el)
+			toUnref = append(toUnref, val.entry)
+		}
+	}
+	s.dictMu.Unlock()
+	for _, entry := range toUnref {
+		entry.unref()
+	}
+}
+
+func (s *v2Store) drainDictDecoders(markClosed bool) {
+	if s == nil {
+		return
+	}
+	var toUnref []*v2DictDecoder
+	s.dictMu.Lock()
+	if markClosed {
+		s.dictClosed = true
+	}
+	if s.dictList != nil {
+		for el := s.dictList.Front(); el != nil; {
+			next := el.Next()
+			val := el.Value.(v2DictCacheValue)
+			delete(s.dictItems, val.segment)
+			s.dictList.Remove(el)
+			toUnref = append(toUnref, val.entry)
+			el = next
+		}
+	}
+	s.dictMu.Unlock()
+	for _, entry := range toUnref {
+		entry.unref()
+	}
+}
+
+func (s *v2Store) dictDecoderCacheLen() int {
+	if s == nil {
+		return 0
+	}
+	s.dictMu.Lock()
+	defer s.dictMu.Unlock()
+	if s.dictList == nil {
+		return 0
+	}
+	return s.dictList.Len()
 }
 
 func newV2Decoder() (*zstd.Decoder, error) {
@@ -435,18 +815,33 @@ func (s *v2Store) Close() error {
 	if s == nil {
 		return nil
 	}
-	var errs []error
-	for _, segments := range s.segments {
-		for _, segment := range segments {
-			if err := segment.Close(); err != nil {
-				errs = append(errs, err)
+	if !s.ownerClosed.CompareAndSwap(false, true) {
+		return nil
+	}
+	s.drainDictDecoders(true)
+	if s.refs.Add(-1) <= 0 {
+		return s.closeResources()
+	}
+	return nil
+}
+
+func (s *v2Store) closeResources() error {
+	s.closeOnce.Do(func() {
+		s.drainDictDecoders(true)
+		var errs []error
+		for _, segments := range s.segments {
+			for _, segment := range segments {
+				if err := segment.Close(); err != nil {
+					errs = append(errs, err)
+				}
 			}
 		}
-	}
-	if s.decoder != nil {
-		s.decoder.Close()
-	}
-	return errors.Join(errs...)
+		if s.decoder != nil {
+			s.decoder.Close()
+		}
+		s.closeErr = errors.Join(errs...)
+	})
+	return s.closeErr
 }
 
 func (s *v2Store) has(kind string, number uint64) bool {
@@ -464,6 +859,28 @@ func (s *v2Store) find(kind string, number uint64) (*v2SegmentReader, bool) {
 		return nil, false
 	}
 	return segments[i], true
+}
+
+func (s *v2Store) readSegmentRecord(segment *v2SegmentReader, number uint64, noCopy bool) ([]byte, error) {
+	if segment == nil || number < segment.start || number-segment.start >= segment.count {
+		return nil, errOutOfBounds
+	}
+	relative := number - segment.start
+	frameIndex := int(relative / uint64(segment.frameBlocks))
+	frame, err := s.readFrame(segment, frameIndex)
+	if err != nil {
+		return nil, err
+	}
+	ordinal := relative - segment.frames[frameIndex].firstRecord
+	if ordinal >= uint64(len(frame.records)) {
+		return nil, errOutOfBounds
+	}
+	bounds := frame.records[ordinal]
+	view := frame.data[bounds.start:bounds.end:bounds.end]
+	if noCopy {
+		return view, nil
+	}
+	return append([]byte(nil), view...), nil
 }
 
 func (s *v2Store) read(kind string, number uint64) ([]byte, error) {
@@ -485,38 +902,64 @@ func (s *v2Store) readNoCopy(kind string, number uint64) ([]byte, error) {
 	if !ok {
 		return nil, errOutOfBounds
 	}
-	relative := number - segment.start
-	frameIndex := int(relative / uint64(segment.frameBlocks))
-	frame, err := s.readFrame(segment, frameIndex)
-	if err != nil {
-		return nil, err
-	}
-	ordinal := relative - segment.frames[frameIndex].firstRecord
-	if ordinal >= uint64(len(frame.records)) {
-		return nil, errOutOfBounds
-	}
-	bounds := frame.records[ordinal]
-	return frame.data[bounds.start:bounds.end:bounds.end], nil
+	return s.readSegmentRecord(segment, number, true)
 }
 
-func (s *v2Store) readRange(kind string, start, count, maxBytes uint64) ([][]byte, error) {
+func (s *v2Store) pinRangeSegmentsLocked(kind string, start, count uint64, dst []*v2SegmentReader) []*v2SegmentReader {
+	if s == nil || count == 0 {
+		return dst
+	}
+	segments := s.segments[kind]
+	i := sort.Search(len(segments), func(i int) bool { return segments[i].start+segments[i].count > start })
+	if i == len(segments) || start < segments[i].start {
+		return dst
+	}
+	endExclusive := s.coverage
+	if start <= ^uint64(0)-count && start+count < endExclusive {
+		endExclusive = start + count
+	}
+	for ; i < len(segments); i++ {
+		seg := segments[i]
+		if seg.start >= endExclusive {
+			break
+		}
+		if len(dst) > 0 {
+			prev := dst[len(dst)-1]
+			if seg.start != prev.start+prev.count {
+				break
+			}
+		}
+		seg.pin()
+		dst = append(dst, seg)
+		if seg.start+seg.count >= endExclusive {
+			break
+		}
+	}
+	return dst
+}
+
+func (s *v2Store) readPinnedRange(pinned []*v2SegmentReader, start, count, maxBytes, coverage uint64) ([][]byte, error) {
 	if count == 0 {
 		return nil, nil
 	}
-	if !s.has(kind, start) {
+	if len(pinned) == 0 || start >= coverage {
 		return nil, errOutOfBounds
 	}
 	capacity := count
-	if available := s.coverage - start; capacity > available {
+	if available := coverage - start; capacity > available {
 		capacity = available
 	}
 	items := make([][]byte, 0, int(capacity))
 	var total uint64
-	for number := start; uint64(len(items)) < count && number < s.coverage; {
-		segment, ok := s.find(kind, number)
-		if !ok {
+	segIdx := 0
+	for number := start; uint64(len(items)) < count && number < coverage; {
+		for segIdx < len(pinned) && number >= pinned[segIdx].start+pinned[segIdx].count {
+			segIdx++
+		}
+		if segIdx >= len(pinned) || number < pinned[segIdx].start {
 			break
 		}
+		segment := pinned[segIdx]
 		relative := number - segment.start
 		frameIndex := int(relative / uint64(segment.frameBlocks))
 		frame, err := s.readFrame(segment, frameIndex)
@@ -539,6 +982,23 @@ func (s *v2Store) readRange(kind string, start, count, maxBytes uint64) ([][]byt
 	return items, nil
 }
 
+func (s *v2Store) readRange(kind string, start, count, maxBytes uint64) ([][]byte, error) {
+	if count == 0 {
+		return nil, nil
+	}
+	var segBuf [4]*v2SegmentReader
+	pinned := s.pinRangeSegmentsLocked(kind, start, count, segBuf[:0])
+	if len(pinned) == 0 {
+		return nil, errOutOfBounds
+	}
+	defer func() {
+		for _, seg := range pinned {
+			seg.unpin()
+		}
+	}()
+	return s.readPinnedRange(pinned, start, count, maxBytes, s.coverage)
+}
+
 func (s *v2Store) readFrame(segment *v2SegmentReader, frameIndex int) (*v2DecodedFrame, error) {
 	key := v2FrameKey{segment: segment, frame: frameIndex}
 	s.cacheMu.Lock()
@@ -555,14 +1015,27 @@ func (s *v2Store) readFrame(segment *v2SegmentReader, frameIndex int) (*v2Decode
 	}
 	load := &v2FrameLoad{done: make(chan struct{})}
 	s.cacheLoads[key] = load
+	evictGen := s.cacheEvictGen
 	s.cacheMu.Unlock()
+
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		s.cacheMu.Lock()
+		load.err = errV2FrameLoadPanicked
+		delete(s.cacheLoads, key)
+		close(load.done)
+		s.cacheMu.Unlock()
+	}()
 
 	frame, err := s.loadFrame(segment, frameIndex)
 
 	s.cacheMu.Lock()
 	load.frame, load.err = frame, err
 	delete(s.cacheLoads, key)
-	if err == nil && uint64(len(frame.data)) <= s.cacheLimit {
+	if err == nil && s.cacheEvictGen == evictGen && uint64(len(frame.data)) <= s.cacheLimit {
 		value := v2CacheValue{key: key, frame: frame, size: uint64(len(frame.data))}
 		element := s.cacheList.PushFront(value)
 		s.cacheItems[key] = element
@@ -576,6 +1049,7 @@ func (s *v2Store) readFrame(segment *v2SegmentReader, frameIndex int) (*v2Decode
 		}
 	}
 	close(load.done)
+	completed = true
 	s.cacheMu.Unlock()
 	return frame, err
 }
@@ -590,6 +1064,14 @@ func (s *v2Store) loadFrame(segment *v2SegmentReader, frameIndex int) (*v2Decode
 	}
 	compressedBuffer := s.acquireCompressedBuffer(int(frame.compressedLen))
 	defer s.releaseCompressedBuffer(compressedBuffer)
+	if len(segment.dictionary) != 0 {
+		dictDec, err := s.acquireDictDecoder(segment)
+		if err != nil {
+			return nil, err
+		}
+		defer dictDec.unref()
+		return decodeV2Frame(segment, frameIndex, dictDec.decoder, compressedBuffer.data)
+	}
 	return decodeV2Frame(segment, frameIndex, s.decoder, compressedBuffer.data)
 }
 
@@ -770,6 +1252,7 @@ func openV2Segment(path, kind string) (*v2SegmentReader, error) {
 		codec: codec, dictionary: dictionary, dictionaryID: v2DictionaryID(start),
 		frames: make([]v2FrameEntry, frameCount),
 	}
+	reader.refs.Store(1)
 	var (
 		expectedRecord uint64
 		expectedData   = dataOffset
@@ -799,12 +1282,13 @@ func openV2Segment(path, kind string) (*v2SegmentReader, error) {
 }
 
 func (r *v2SegmentReader) Close() error {
-	if r == nil || r.file == nil {
+	if r == nil {
 		return nil
 	}
-	err := r.file.Close()
-	r.file = nil
-	return err
+	if !r.ownerReleased.CompareAndSwap(false, true) {
+		return nil
+	}
+	return r.release()
 }
 
 func writeV2Segment(path string, start, count uint64, frameBlocks uint32, read func(uint64) ([]byte, error)) error {
@@ -1243,7 +1727,7 @@ func (s *v2Store) evictSegmentCache(removed map[*v2SegmentReader]struct{}) {
 		return
 	}
 	s.cacheMu.Lock()
-	defer s.cacheMu.Unlock()
+	s.cacheEvictGen++
 	for el := s.cacheList.Front(); el != nil; {
 		next := el.Next()
 		val := el.Value.(v2CacheValue)
@@ -1258,6 +1742,8 @@ func (s *v2Store) evictSegmentCache(removed map[*v2SegmentReader]struct{}) {
 		}
 		el = next
 	}
+	s.cacheMu.Unlock()
+	s.evictDictDecoders(removed)
 }
 
 // expiredV2BoundaryLocked computes the largest complete-segment boundary
@@ -1316,20 +1802,12 @@ func (s *v2Store) dropExpiredSegmentsLocked(newTail uint64) ([]*v2SegmentReader,
 			nextSegments[kind] = append([]*v2SegmentReader(nil), segs[drop:]...)
 		}
 	}
-	decoder, err := newV2DecoderForSegments(nextSegments)
-	if err != nil {
-		return nil, nil, err
-	}
-	oldDecoder := s.decoder
 	s.segments = nextSegments
 	s.tail = newTail
 	if s.coverage < newTail {
 		s.coverage = newTail
 	}
-	s.decoder = decoder
-	if oldDecoder != nil {
-		oldDecoder.Close()
-	}
+	s.unregisterDictionariesLocked(removedReaders)
 	s.evictSegmentCache(removedSet)
 	return removedReaders, ranges, nil
 }
