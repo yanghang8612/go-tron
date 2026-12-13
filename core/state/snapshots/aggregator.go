@@ -58,7 +58,18 @@ func NewAggregator(dir string) *Aggregator {
 }
 
 func (a *Aggregator) Build(db AggregatorDB, opts AggregatorBuildOptions) (*AggregatorBuildResult, error) {
+	if a == nil || a.dir == "" {
+		return nil, errors.New("snapshots: nil aggregator or empty directory")
+	}
+	pending := newPendingOutputScope(a.dir)
+	defer pending.Release()
+	endBuild := beginPendingSnapshotBuild(a.dir)
+	defer endBuild()
 	refs, err := a.BuildSegments(db, opts)
+	if err == nil {
+		pending.PinRefs(refs...)
+	}
+	endBuild()
 	if err != nil {
 		return nil, err
 	}
@@ -66,7 +77,7 @@ func (a *Aggregator) Build(db AggregatorDB, opts AggregatorBuildOptions) (*Aggre
 	if certified, certErr := rawdb.ReadPagedDelegationLayout(db); certErr == nil {
 		pagedCertified = certified
 	}
-	manifest, err := a.integrateWithOptions(opts.FromTxNum, opts.ToTxNum, refs, &pagedCertified)
+	manifest, err := a.integrateWithOptionsPhysicalCheck(opts.FromTxNum, opts.ToTxNum, refs, &pagedCertified)
 	if err != nil {
 		return nil, err
 	}
@@ -192,7 +203,18 @@ func (a *Aggregator) BuildLatestContext(ctx context.Context, db AggregatorDB, op
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if a == nil || a.dir == "" {
+		return nil, errors.New("snapshots: nil aggregator or empty directory")
+	}
+	pending := newPendingOutputScope(a.dir)
+	defer pending.Release()
+	endBuild := beginPendingSnapshotBuild(a.dir)
+	defer endBuild()
 	refs, err := a.buildLatestSegmentsContext(ctx, db, opts)
+	if err == nil {
+		pending.PinRefs(refs...)
+	}
+	endBuild()
 	if err != nil {
 		return nil, err
 	}
@@ -207,7 +229,7 @@ func (a *Aggregator) BuildLatestContext(ctx context.Context, db AggregatorDB, op
 	if err != nil {
 		return nil, err
 	}
-	manifest, err := a.integrateWithOptions(opts.FromTxNum, opts.ToTxNum, refs, &pagedCertified)
+	manifest, err := a.integrateWithOptionsPhysicalCheck(opts.FromTxNum, opts.ToTxNum, refs, &pagedCertified)
 	if err != nil {
 		return nil, err
 	}
@@ -227,11 +249,19 @@ func (a *Aggregator) BuildChainFreezerWithOptions(reader rawdb.AncientReader, fr
 	if a == nil || a.dir == "" {
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
 	}
+	pending := newPendingOutputScope(a.dir)
+	defer pending.Release()
+	endBuild := beginPendingSnapshotBuild(a.dir)
+	defer endBuild()
 	refs, err := buildChainFreezerCompanionSegmentsFromAncient(reader, a.dir,
 		ChainFreezerSegmentPath(fromBlock, toBlock),
 		ChainFreezerAccessorSegmentPath(fromBlock, toBlock),
 		ChainIndexSegmentPath(fromBlock, toBlock),
 		fromBlock, toBlock, opts.ETL)
+	if err == nil {
+		pending.PinRefs(refs...)
+	}
+	endBuild()
 	if err != nil {
 		return nil, err
 	}
@@ -242,7 +272,7 @@ func (a *Aggregator) BuildChainFreezerWithOptions(reader rawdb.AncientReader, fr
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	manifest, err := a.Integrate(visibleStart, visibleEnd, refs)
+	manifest, err := a.integrateWithPhysicalCheck(visibleStart, visibleEnd, refs)
 	if err != nil {
 		return nil, err
 	}
@@ -265,7 +295,15 @@ func (a *Aggregator) BuildBalanceTracesFromReaderWithOptions(reader rawdb.Balanc
 	if a == nil || a.dir == "" {
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
 	}
+	pending := newPendingOutputScope(a.dir)
+	defer pending.Release()
+	endBuild := beginPendingSnapshotBuild(a.dir)
+	defer endBuild()
 	ref, err := BuildBalanceTraceSegmentFromReaderWithOptions(reader, a.dir, BalanceTraceSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts)
+	if err == nil {
+		pending.PinRefs(ref)
+	}
+	endBuild()
 	if err != nil {
 		return nil, err
 	}
@@ -276,7 +314,7 @@ func (a *Aggregator) BuildBalanceTracesFromReaderWithOptions(reader rawdb.Balanc
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	manifest, err := a.Integrate(visibleStart, visibleEnd, []SegmentRef{ref})
+	manifest, err := a.integrateWithPhysicalCheck(visibleStart, visibleEnd, []SegmentRef{ref})
 	if err != nil {
 		return nil, err
 	}
@@ -299,7 +337,15 @@ func (a *Aggregator) BuildSectionBloomsFromReaderWithOptions(reader rawdb.Sectio
 	if a == nil || a.dir == "" {
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
 	}
+	pending := newPendingOutputScope(a.dir)
+	defer pending.Release()
+	endBuild := beginPendingSnapshotBuild(a.dir)
+	defer endBuild()
 	ref, err := BuildSectionBloomSegmentFromReaderWithOptions(reader, a.dir, SectionBloomSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts)
+	if err == nil {
+		pending.PinRefs(ref)
+	}
+	endBuild()
 	if err != nil {
 		return nil, err
 	}
@@ -310,7 +356,7 @@ func (a *Aggregator) BuildSectionBloomsFromReaderWithOptions(reader rawdb.Sectio
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	manifest, err := a.Integrate(visibleStart, visibleEnd, []SegmentRef{ref})
+	manifest, err := a.integrateWithPhysicalCheck(visibleStart, visibleEnd, []SegmentRef{ref})
 	if err != nil {
 		return nil, err
 	}
@@ -624,24 +670,30 @@ func (a *Aggregator) BuildDerivedIndexes(db AggregatorDB, fromBlock, toBlock uin
 	defer pending.Release()
 	refs := make([]SegmentRef, 0, 3)
 	if opts.BalanceTraces {
-		endBuild := beginPendingSnapshotBuild(a.dir)
-		ref, err := BuildBalanceTraceSegmentFromDBWithOptions(db, a.dir, BalanceTraceSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts.ETL)
-		if err == nil {
-			pending.PinRefs(ref)
-		}
-		endBuild()
+		ref, err := func() (SegmentRef, error) {
+			endBuild := beginPendingSnapshotBuild(a.dir)
+			defer endBuild()
+			built, buildErr := BuildBalanceTraceSegmentFromDBWithOptions(db, a.dir, BalanceTraceSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts.ETL)
+			if buildErr == nil {
+				pending.PinRefs(built)
+			}
+			return built, buildErr
+		}()
 		if err != nil {
 			return nil, err
 		}
 		refs = append(refs, ref)
 	}
 	if opts.SectionBlooms {
-		endBuild := beginPendingSnapshotBuild(a.dir)
-		ref, err := BuildSectionBloomSegmentFromDBWithOptions(db, a.dir, SectionBloomSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts.ETL)
-		if err == nil {
-			pending.PinRefs(ref)
-		}
-		endBuild()
+		ref, err := func() (SegmentRef, error) {
+			endBuild := beginPendingSnapshotBuild(a.dir)
+			defer endBuild()
+			built, buildErr := BuildSectionBloomSegmentFromDBWithOptions(db, a.dir, SectionBloomSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts.ETL)
+			if buildErr == nil {
+				pending.PinRefs(built)
+			}
+			return built, buildErr
+		}()
 		if err != nil {
 			return nil, err
 		}
@@ -732,6 +784,18 @@ func (a *Aggregator) integrateWithSync(visibleStart, visibleEnd uint64, refs []S
 }
 
 func (a *Aggregator) integrateWithPhysicalCheckAndSync(visibleStart, visibleEnd uint64, refs []SegmentRef, syncDir func(string) error) (*Manifest, error) {
+	return a.integrateWithPhysicalCheckValidatedAndSync(visibleStart, visibleEnd, refs, syncDir, nil)
+}
+
+func (a *Aggregator) integrateWithPhysicalCheckValidatedAndSync(visibleStart, visibleEnd uint64, refs []SegmentRef, syncDir func(string) error, validate func(current *Manifest) error) (*Manifest, error) {
+	return a.integrateWithOptionsPhysicalCheckValidatedAndSync(visibleStart, visibleEnd, refs, nil, syncDir, validate)
+}
+
+func (a *Aggregator) integrateWithOptionsPhysicalCheck(visibleStart, visibleEnd uint64, refs []SegmentRef, pagedDelegationCertified *bool) (*Manifest, error) {
+	return a.integrateWithOptionsPhysicalCheckValidatedAndSync(visibleStart, visibleEnd, refs, pagedDelegationCertified, syncSnapshotDir, nil)
+}
+
+func (a *Aggregator) integrateWithOptionsPhysicalCheckValidatedAndSync(visibleStart, visibleEnd uint64, refs []SegmentRef, pagedDelegationCertified *bool, syncDir func(string) error, validate func(current *Manifest) error) (*Manifest, error) {
 	if a == nil || a.dir == "" {
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
 	}
@@ -746,7 +810,12 @@ func (a *Aggregator) integrateWithPhysicalCheckAndSync(visibleStart, visibleEnd 
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	return a.integrateWithManifestModeLockedWithSync(visibleStart, visibleEnd, refs, old, nil, syncDir)
+	if validate != nil {
+		if err := validate(old); err != nil {
+			return nil, err
+		}
+	}
+	return a.integrateWithManifestModeLockedWithSync(visibleStart, visibleEnd, refs, old, pagedDelegationCertified, syncDir)
 }
 
 func (a *Aggregator) integrateWithOptions(visibleStart, visibleEnd uint64, refs []SegmentRef, pagedDelegationCertified *bool) (*Manifest, error) {

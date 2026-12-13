@@ -174,9 +174,15 @@ func pruneRetiredHistoryRoutingContext(ctx context.Context, dir string, cursor r
 		if err := contextError(ctx); err != nil {
 			return result, err
 		}
+		endDelete, canDelete := beginPendingOutputDelete(dir, path)
+		if !canDelete {
+			result.Deferred = true
+			continue
+		}
 		finishEvict := beginEvictImmutableReadCachesForPath(dir, path)
 		e = os.Remove(full)
 		finishEvict()
+		endDelete()
 		if e != nil {
 			return result, e
 		}
@@ -361,9 +367,11 @@ func removeUnreferencedBuiltRoutingFile(dir string, manifest *Manifest, ref Segm
 			return
 		}
 	}
-	if isPendingSnapshotOutput(dir, ref.Path) {
+	endDelete, ok := beginPendingOutputDelete(dir, ref.Path)
+	if !ok {
 		return
 	}
+	defer endDelete()
 	finishEvict := beginEvictImmutableReadCachesForPath(dir, ref.Path)
 	defer finishEvict()
 	_ = os.Remove(filepath.Join(dir, ref.Path))
@@ -583,9 +591,14 @@ func CleanupOrphanRoutingFiles(ctx context.Context, dir string, olderThan time.D
 			!os.SameFile(manifestInfoBefore, manifestInfoAfter) || manifestInfoBefore.Size() != manifestInfoAfter.Size() || !manifestInfoBefore.ModTime().Equal(manifestInfoAfter.ModTime()) {
 			return result, nil
 		}
+		endDelete, canDelete := beginPendingOutputDelete(dir, rel)
+		if !canDelete {
+			continue
+		}
 		finishEvict := beginEvictImmutableReadCachesForPath(dir, rel)
 		e = os.Remove(full)
 		finishEvict()
+		endDelete()
 		if e != nil {
 			if os.IsNotExist(e) {
 				continue

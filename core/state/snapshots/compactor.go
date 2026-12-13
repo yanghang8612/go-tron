@@ -320,12 +320,15 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 			return HistoryCompactionResult{}, err
 		}
 	} else if historyCfg.CompactHistory != nil {
-		endDirBuild := beginPendingSnapshotBuild(dir)
-		refs, err = historyCfg.CompactHistory(dir, historyCfg, selection)
-		if err == nil {
-			pendingOutputScopeFromContext(ctx).PinRefs(refs...)
-		}
-		endDirBuild()
+		refs, err = func() ([]SegmentRef, error) {
+			endDirBuild := beginPendingSnapshotBuild(dir)
+			defer endDirBuild()
+			built, buildErr := historyCfg.CompactHistory(dir, historyCfg, selection)
+			if buildErr == nil {
+				pendingOutputScopeFromContext(ctx).PinRefs(built...)
+			}
+			return built, buildErr
+		}()
 		if err != nil {
 			return HistoryCompactionResult{}, err
 		}
@@ -343,20 +346,24 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 				changes = append(changes, cloneStateDomainChangeForSegment(change))
 			}
 		}
-		endDirBuild := beginPendingSnapshotBuild(dir)
-		segRef, idxRef, accessorRef, err := historyCfg.WriteHistory(dir, SegmentRef{
-			Dataset:          historyCfg.Dataset,
-			Kind:             SegmentHistory,
-			FromTxNum:        selection.fromTxNum,
-			ToTxNum:          selection.toTxNum,
-			AggregationSteps: selection.aggregationSteps,
-			Path:             historyCfg.HistoryPath(selection.fromTxNum, selection.toTxNum),
-		}, changes)
-		if err == nil {
-			refs = nonZeroSegmentRefs(segRef, accessorRef, idxRef)
-			pendingOutputScopeFromContext(ctx).PinRefs(refs...)
-		}
-		endDirBuild()
+		refs, err = func() ([]SegmentRef, error) {
+			endDirBuild := beginPendingSnapshotBuild(dir)
+			defer endDirBuild()
+			segRef, idxRef, accessorRef, buildErr := historyCfg.WriteHistory(dir, SegmentRef{
+				Dataset:          historyCfg.Dataset,
+				Kind:             SegmentHistory,
+				FromTxNum:        selection.fromTxNum,
+				ToTxNum:          selection.toTxNum,
+				AggregationSteps: selection.aggregationSteps,
+				Path:             historyCfg.HistoryPath(selection.fromTxNum, selection.toTxNum),
+			}, changes)
+			if buildErr != nil {
+				return nil, buildErr
+			}
+			built := nonZeroSegmentRefs(segRef, accessorRef, idxRef)
+			pendingOutputScopeFromContext(ctx).PinRefs(built...)
+			return built, nil
+		}()
 		if err != nil {
 			return HistoryCompactionResult{}, err
 		}
@@ -395,7 +402,15 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 				stagingBinding = bound
 			}
 		}
-		mergedManifest, err := NewAggregator(dir).integrateWithPhysicalCheckAndSync(selection.fromTxNum, selection.toTxNum, refs, syncDir)
+		mergedManifest, err := NewAggregator(dir).integrateWithPhysicalCheckValidatedAndSync(
+			selection.fromTxNum,
+			selection.toTxNum,
+			refs,
+			syncDir,
+			func(current *Manifest) error {
+				return validateHistoryCompactionTarget(manifest, current, historyCfg.Dataset, selection, refs)
+			},
+		)
 		if err != nil {
 			return err
 		}
@@ -414,6 +429,10 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 		}
 		return nil
 	}(); err != nil {
+		releasePending()
+		for _, ref := range refs {
+			removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+		}
 		return HistoryCompactionResult{}, err
 	}
 
@@ -892,6 +911,9 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 	defer release()
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
+	if !staging && historyStagingColdRetentionActive(dir) {
+		return nil
+	}
 
 	manifest, err := loadProductionManifestReadOnly(dir)
 	if err != nil {
@@ -939,12 +961,14 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 			if _, ok := keep[ref.Path]; ok {
 				continue
 			}
-			if isPendingSnapshotOutput(dir, ref.Path) {
+			endDelete, canDelete := beginPendingOutputDelete(dir, ref.Path)
+			if !canDelete {
 				continue
 			}
 			if staging && ref.NormalizedDataset() == SegmentDatasetStateDomainChange {
 				id, known := retiredIDs[ref.Path]
 				if !known {
+					endDelete()
 					continue
 				}
 				removed, err := binding.manager.WithColdGCLease(id, func() error {
@@ -955,6 +979,7 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 					}
 					return nil
 				})
+				endDelete()
 				if err != nil {
 					return fmt.Errorf("snapshots: remove obsolete segment %q: %w", ref.Path, err)
 				}
@@ -966,6 +991,7 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 			finishEvict := beginEvictImmutableReadCachesForPath(dir, ref.Path)
 			err := os.Remove(filepath.Join(dir, ref.Path))
 			finishEvict()
+			endDelete()
 			if err != nil && !os.IsNotExist(err) {
 				return fmt.Errorf("snapshots: remove obsolete segment %q: %w", ref.Path, err)
 			}
@@ -982,4 +1008,84 @@ func nonZeroSegmentRefs(refs ...SegmentRef) []SegmentRef {
 		}
 	}
 	return out
+}
+
+func normalizedCompactionSegmentKey(ref SegmentRef) SegmentRef {
+	ref.Dataset = ref.normalizedDataset()
+	return ref
+}
+
+// validateHistoryCompactionTarget verifies under manifestPublicationMu that
+// every selected history trio is still active in current, the staging reset
+// epoch and chain identity have not drifted, and no concurrent wider or
+// overlapping replacement of the target kinds exists in [fromTxNum, toTxNum].
+func validateHistoryCompactionTarget(baseManifest, current *Manifest, dataset SegmentDataset, selection historyCompactionSelection, replacementRefs []SegmentRef) error {
+	if current == nil {
+		return errors.New("snapshots: history compaction target manifest disappeared before publication")
+	}
+	if baseManifest != nil {
+		if current.HistoryStagingResetEpoch != baseManifest.HistoryStagingResetEpoch {
+			return fmt.Errorf("snapshots: history compaction staging reset epoch changed concurrently (%d -> %d)", baseManifest.HistoryStagingResetEpoch, current.HistoryStagingResetEpoch)
+		}
+		if baseManifest.Chain != nil {
+			if current.Chain == nil {
+				return errors.New("snapshots: history compaction chain identity cleared concurrently")
+			}
+			want := *baseManifest.Chain
+			got := *current.Chain
+			normalizeChainIdentity(&want)
+			normalizeChainIdentity(&got)
+			if want != got {
+				return fmt.Errorf("snapshots: history compaction chain identity changed concurrently at generation %d", current.Generation)
+			}
+		}
+	}
+	activeSet := make(map[SegmentRef]struct{}, len(current.Segments))
+	for _, ref := range current.Segments {
+		activeSet[normalizedCompactionSegmentKey(ref)] = struct{}{}
+	}
+	selectedSet := make(map[SegmentRef]struct{}, len(selection.candidates)*3)
+	replacedKinds := map[SegmentKind]struct{}{SegmentHistory: {}}
+	for _, ref := range replacementRefs {
+		if ref.Kind != "" {
+			replacedKinds[ref.Kind] = struct{}{}
+		}
+	}
+	for _, candidate := range selection.candidates {
+		hKey := normalizedCompactionSegmentKey(candidate.history)
+		if _, ok := activeSet[hKey]; !ok {
+			return fmt.Errorf("snapshots: history compaction source %q [%d,%d] no longer active at manifest generation %d",
+				candidate.history.Path, candidate.history.FromTxNum, candidate.history.ToTxNum, current.Generation)
+		}
+		selectedSet[hKey] = struct{}{}
+		replacedKinds[hKey.Kind] = struct{}{}
+		for _, comp := range candidate.companions {
+			cKey := normalizedCompactionSegmentKey(comp)
+			if _, ok := activeSet[cKey]; !ok {
+				return fmt.Errorf("snapshots: history compaction companion %q [%d,%d] no longer active at manifest generation %d",
+					comp.Path, comp.FromTxNum, comp.ToTxNum, current.Generation)
+			}
+			selectedSet[cKey] = struct{}{}
+			replacedKinds[cKey.Kind] = struct{}{}
+		}
+	}
+	targetDataset := dataset
+	if targetDataset == "" {
+		targetDataset = SegmentDatasetStateDomainChange
+	}
+	for _, ref := range current.Segments {
+		if ref.normalizedDataset() != targetDataset {
+			continue
+		}
+		if _, isTargetKind := replacedKinds[ref.Kind]; !isTargetKind {
+			continue
+		}
+		if ref.FromTxNum <= selection.toTxNum && ref.ToTxNum >= selection.fromTxNum {
+			if _, selected := selectedSet[normalizedCompactionSegmentKey(ref)]; !selected {
+				return fmt.Errorf("snapshots: active history segment %q [%d,%d] overlaps compaction range [%d,%d] concurrently at manifest generation %d",
+					ref.Path, ref.FromTxNum, ref.ToTxNum, selection.fromTxNum, selection.toTxNum, current.Generation)
+			}
+		}
+	}
+	return nil
 }

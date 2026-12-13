@@ -84,6 +84,7 @@ func MigrateEventLogsV4(dir string, opts EventLogV4MigrationOptions) (*EventLogV
 	pending := newPendingOutputScope(dir)
 	defer pending.Release()
 	endBuild := beginPendingSnapshotBuild(dir)
+	defer endBuild()
 	v4Ref, err := buildAnchoredEventLogV4FromReader(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock)
 	if err == nil {
 		pending.PinRefs(v4Ref)

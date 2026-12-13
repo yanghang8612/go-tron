@@ -194,6 +194,7 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 	pending := newPendingOutputScope(dir)
 	defer pending.Release()
 	endBuild := beginPendingSnapshotBuild(dir)
+	defer endBuild()
 	v5Ref, idxRef, err := buildAnchoredEventLogV6Pair(reader, dir, sel.fromBlock, sel.toBlock, sel.sources)
 	if err == nil {
 		pending.PinRefs(v5Ref, idxRef)
@@ -915,13 +916,15 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 		if _, protected := keep[ref.Path]; protected {
 			continue
 		}
-		if isPendingSnapshotOutput(dir, ref.Path) {
+		endDelete, canDelete := beginPendingOutputDelete(dir, ref.Path)
+		if !canDelete {
 			continue
 		}
 		finishEvict := beginEvictImmutableReadCachesForPath(dir, ref.Path)
 		abs := filepath.Join(dir, ref.Path)
 		err := os.Remove(abs)
 		finishEvict()
+		endDelete()
 		if err != nil && !os.IsNotExist(err) {
 			return deleted, fmt.Errorf("snapshots: remove obsolete event-log file %q: %w", ref.Path, err)
 		}

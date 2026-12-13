@@ -1006,9 +1006,18 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 		c.mu.Lock()
 		hasMeta := len(c.metaEntries) > 0
 		hasSys := len(c.sysEntries) > 0
-		hasAcc := len(c.accEntries) > 0
-		hasStor := len(c.storEntries) > 0
-		hasAux := len(c.auxEntries) > 0
+		c.accPageMu.Lock()
+		hasAccPages := len(c.accDirPages.items) > 0 || len(c.accLeafPages.items) > 0
+		c.accPageMu.Unlock()
+		c.storPageMu.Lock()
+		hasStorPages := len(c.storDirPages.items) > 0 || len(c.storLeafPages.items) > 0
+		c.storPageMu.Unlock()
+		c.auxPageMu.Lock()
+		hasAuxPages := len(c.auxDirPages.items) > 0 || len(c.auxLeafPages.items) > 0
+		c.auxPageMu.Unlock()
+		hasAcc := len(c.accEntries) > 0 || hasAccPages
+		hasStor := len(c.storEntries) > 0 || hasStorPages
+		hasAux := len(c.auxEntries) > 0 || hasAuxPages
 		hasKV := len(c.kvEntries) > 0
 		hasSeg := len(c.segEntries) > 0
 		hasEvLog := len(c.evLogEntries) > 0
@@ -1102,6 +1111,10 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 			}
 		}
 	}
+	c.accPageMu.Lock()
+	c.accDirPages.retainShards(activeAcc)
+	c.accLeafPages.retainShards(activeAcc)
+	c.accPageMu.Unlock()
 	for k, elem := range c.storEntries {
 		if _, ok := activeStor[k]; !ok {
 			if fn := c.removeStorElemLocked(elem); fn != nil {
@@ -1109,6 +1122,10 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 			}
 		}
 	}
+	c.storPageMu.Lock()
+	c.storDirPages.retainShards(activeStor)
+	c.storLeafPages.retainShards(activeStor)
+	c.storPageMu.Unlock()
 	for k, elem := range c.auxEntries {
 		if _, ok := activeAux[k]; !ok {
 			if fn := c.removeAuxElemLocked(elem); fn != nil {
@@ -1116,6 +1133,10 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 			}
 		}
 	}
+	c.auxPageMu.Lock()
+	c.auxDirPages.retainShards(activeAux)
+	c.auxLeafPages.retainShards(activeAux)
+	c.auxPageMu.Unlock()
 	for k, elem := range c.kvEntries {
 		if _, ok := activeKV[k]; !ok {
 			if fn := c.removeKVElemLocked(elem); fn != nil {
@@ -1635,6 +1656,25 @@ func (l *accountRoutingPageLRU) evictPath(relPath string) {
 		next := elem.Next()
 		entry := elem.Value.(*accountRoutingPageLRUEntry)
 		if entry.key.shard.path == relPath {
+			l.order.Remove(elem)
+			delete(l.items, entry.key)
+		}
+		elem = next
+	}
+}
+
+func (l *accountRoutingPageLRU) retainShards(active map[immutableAccountRoutingKey]struct{}) {
+	if l == nil || len(l.items) == 0 {
+		return
+	}
+	if len(active) == 0 {
+		l.reset()
+		return
+	}
+	for elem := l.order.Front(); elem != nil; {
+		next := elem.Next()
+		entry := elem.Value.(*accountRoutingPageLRUEntry)
+		if _, ok := active[entry.key.shard]; !ok {
 			l.order.Remove(elem)
 			delete(l.items, entry.key)
 		}

@@ -182,6 +182,8 @@ func BuildBalanceTraceSegmentFromReaderWithOptions(reader rawdb.BalanceTraceRead
 	return writeBalanceTraceSegmentFromReader(reader, dir, ref, blockCount, accountCount, collector)
 }
 
+var balanceTracePreRenameValidate = checkBalanceTraceSegmentFile
+
 func CheckBalanceTraceSegment(dir string, ref SegmentRef) error {
 	if err := validateBalanceTraceRef(ref); err != nil {
 		return err
@@ -189,7 +191,14 @@ func CheckBalanceTraceSegment(dir string, ref SegmentRef) error {
 	if err := checkSegmentFileMetadata(dir, ref, false); err != nil {
 		return err
 	}
-	file, err := os.Open(filepath.Join(dir, ref.Path))
+	return checkBalanceTraceSegmentFile(filepath.Join(dir, ref.Path), ref)
+}
+
+func checkBalanceTraceSegmentFile(absPath string, ref SegmentRef) error {
+	if err := validateBalanceTraceRef(ref); err != nil {
+		return err
+	}
+	file, err := os.Open(absPath)
 	if err != nil {
 		return err
 	}
@@ -197,6 +206,12 @@ func CheckBalanceTraceSegment(dir string, ref SegmentRef) error {
 	stat, err := file.Stat()
 	if err != nil {
 		return err
+	}
+	if !stat.Mode().IsRegular() {
+		return fmt.Errorf("snapshots: balance trace segment %q is not a regular file", ref.Path)
+	}
+	if uint64(stat.Size()) != ref.Size {
+		return fmt.Errorf("snapshots: balance trace segment %q size %d, want %d", ref.Path, stat.Size(), ref.Size)
 	}
 	header, err := readBalanceTraceHeader(file)
 	if err != nil {
@@ -569,18 +584,18 @@ func writeBalanceTraceSegment(dir string, ref SegmentRef, blockCount, accountCou
 	ref.Size = size
 	ref.Checksum = checksum
 	ref.Path = contentAddressedSnapshotPath(ref.Path, ref.Checksum)
+	// Validate the exclusively owned temporary file BEFORE renaming into the
+	// content-addressed destination so transient validation errors never remove
+	// or corrupt an already-active shared balance-trace file.
+	if err := balanceTracePreRenameValidate(tmpName, ref); err != nil {
+		return SegmentRef{}, fmt.Errorf("snapshots: validate balance trace segment %q: %w", ref.Path, err)
+	}
 	finalAbs := filepath.Join(dir, ref.Path)
 	if err := os.MkdirAll(filepath.Dir(finalAbs), 0o755); err != nil {
 		return SegmentRef{}, err
 	}
 	if err := os.Rename(tmpName, finalAbs); err != nil {
 		return SegmentRef{}, err
-	}
-	if err := CheckBalanceTraceSegment(dir, ref); err != nil {
-		if removeErr := os.Remove(finalAbs); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-			return SegmentRef{}, fmt.Errorf("snapshots: validate balance trace segment %q: %w (remove invalid file: %v)", ref.Path, err, removeErr)
-		}
-		return SegmentRef{}, fmt.Errorf("snapshots: validate balance trace segment %q: %w", ref.Path, err)
 	}
 	return ref, nil
 }

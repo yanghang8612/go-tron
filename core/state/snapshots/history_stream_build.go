@@ -235,10 +235,11 @@ func buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution(ctx 
 	if err := writeStateDomainChangeBinaryHeaderCount(indexTmp, recordWriter.indexWritten); err != nil {
 		return result, err
 	}
-	indexTmp, indexTmpName, err = rewriteStateDomainChangeBinaryIndexV7Context(ctx, indexTmp, indexTmpName)
+	rewritten, rewrittenName, err := rewriteStateDomainChangeBinaryIndexV7Context(ctx, indexTmp, indexTmpName)
 	if err != nil {
 		return result, err
 	}
+	indexTmp, indexTmpName = rewritten, rewrittenName
 
 	var segmentRef, indexRef, accessorRef SegmentRef
 	localPending := newPendingOutputScope(dir)
@@ -1939,9 +1940,16 @@ func finalizeStateDomainChangeBinaryCompanionsV6(dir string, historyRef SegmentR
 	return finalizeStateDomainChangeBinaryCompanionsV6Context(context.Background(), dir, historyRef, indexTmp, indexTmpName, build, recordCount)
 }
 
+var testAfterHistorySegmentFinalizeHook func(dir string, historyRef SegmentRef) error
+
 func finalizeStateDomainChangeBinaryCompanionsV6Context(ctx context.Context, dir string, historyRef SegmentRef, indexTmp *os.File, indexTmpName string, build *stateDomainChangeV6Build, recordCount uint64) (indexRef, accessorRef SegmentRef, accessorStats etl.Stats, err error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if hook := testAfterHistorySegmentFinalizeHook; hook != nil {
+		if err := hook(dir, historyRef); err != nil {
+			return SegmentRef{}, SegmentRef{}, etl.Stats{}, err
+		}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

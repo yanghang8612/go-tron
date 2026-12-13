@@ -47,6 +47,8 @@ type snapshotCatalogSignedPayload struct {
 	Signer           string         `json:"signer"`
 }
 
+var testBeforePublishImmutableCatalogHook func(dir string, manifest *Manifest)
+
 func PublishSignedSnapshotCatalog(dir string, privateKey ed25519.PrivateKey) (*SnapshotCatalog, error) {
 	if len(privateKey) != ed25519.PrivateKeySize {
 		return nil, fmt.Errorf("snapshots: ed25519 private key length %d, want %d", len(privateKey), ed25519.PrivateKeySize)
@@ -55,6 +57,10 @@ func PublishSignedSnapshotCatalog(dir string, privateKey ed25519.PrivateKey) (*S
 		return nil, ErrHistoryReadLeaseBusy
 	}
 	defer historyReadLeaseGate.RUnlock()
+	pending := newPendingOutputScope(dir)
+	defer pending.Release()
+	endBuild := beginPendingSnapshotBuild(dir)
+	defer endBuild()
 	manifestData, err := os.ReadFile(filepath.Join(dir, ManifestFile))
 	if err != nil {
 		return nil, err
@@ -63,6 +69,8 @@ func PublishSignedSnapshotCatalog(dir string, privateKey ed25519.PrivateKey) (*S
 	if err != nil {
 		return nil, err
 	}
+	pending.PinRefs(manifest.Segments...)
+	endBuild()
 	if manifest.Chain == nil {
 		return nil, errors.New("snapshots: manifest has no chain identity")
 	}
@@ -78,7 +86,16 @@ func PublishSignedSnapshotCatalog(dir string, privateKey ed25519.PrivateKey) (*S
 	if err != nil {
 		return nil, err
 	}
-	if err := publishImmutableSnapshotManifest(dir, manifestPath, manifestData); err != nil {
+	if hook := testBeforePublishImmutableCatalogHook; hook != nil {
+		hook(dir, manifest)
+	}
+	manifestPublicationMu.Lock()
+	err = verifyPhysicalSegmentRefsExist(dir, manifest.Segments)
+	if err == nil {
+		err = publishImmutableSnapshotManifest(dir, manifestPath, manifestData)
+	}
+	manifestPublicationMu.Unlock()
+	if err != nil {
 		return nil, err
 	}
 	catalog := &SnapshotCatalog{

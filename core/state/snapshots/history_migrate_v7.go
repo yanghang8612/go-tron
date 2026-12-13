@@ -114,15 +114,39 @@ func MigrateHistoryV7(dir string, opts HistoryV7MigrationOptions) (*HistoryV7Mig
 			toTxNum:          candidate.history.ToTxNum,
 			aggregationSteps: candidate.history.effectiveAggregationSteps(),
 		}
-		refs, err := cfg.CompactHistory(dir, cfg, selection)
+		var refs []SegmentRef
+		err = func() error {
+			pending := newPendingOutputScope(dir)
+			defer pending.Release()
+			endBuild := beginPendingSnapshotBuild(dir)
+			defer endBuild()
+			built, buildErr := cfg.CompactHistory(dir, cfg, selection)
+			if buildErr == nil {
+				pending.PinRefs(built...)
+			}
+			endBuild()
+			if buildErr != nil {
+				return fmt.Errorf("snapshots: rewrite history trio %q: %w", candidate.history.Path, buildErr)
+			}
+			refs = built
+			if _, pubErr := NewAggregator(dir).integrateWithPhysicalCheckValidatedAndSync(
+				selection.fromTxNum,
+				selection.toTxNum,
+				refs,
+				syncSnapshotDir,
+				func(current *Manifest) error {
+					return validateHistoryCompactionTarget(manifest, current, cfg.Dataset, selection, refs)
+				},
+			); pubErr != nil {
+				// Manifest rename may already have committed before a directory-sync
+				// error. Retain every immutable output on publication uncertainty;
+				// deleting it could delete an active (or identical source) artifact.
+				return fmt.Errorf("snapshots: publish rewritten history trio %q: %w", candidate.history.Path, pubErr)
+			}
+			return nil
+		}()
 		if err != nil {
-			return result, fmt.Errorf("snapshots: rewrite history trio %q: %w", candidate.history.Path, err)
-		}
-		if _, err := NewAggregator(dir).Integrate(selection.fromTxNum, selection.toTxNum, refs); err != nil {
-			// Manifest rename may already have committed before a directory-sync
-			// error. Retain every immutable output on publication uncertainty;
-			// deleting it could delete an active (or identical source) artifact.
-			return result, fmt.Errorf("snapshots: publish rewritten history trio %q: %w", candidate.history.Path, err)
+			return result, err
 		}
 		oldBytes := historyCandidateBytes(candidate)
 		newBytes := segmentRefsBytes(refs)

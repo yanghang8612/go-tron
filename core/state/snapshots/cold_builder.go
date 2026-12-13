@@ -1003,6 +1003,9 @@ func (r *Runner) Stop() error {
 	if r.done != nil {
 		<-r.done
 	}
+	r.passMu.Lock()
+	r.clearPendingLatest()
+	r.passMu.Unlock()
 	coldSnapshotLog.Info("History cold snapshot builder stopped",
 		"dataset", r.cfg.HistoryDataset,
 		"passes", r.passesCompleted.Load(),
@@ -1879,7 +1882,15 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	if buildDerivedSidecars && r.cfg.BuildBalanceTraces {
 		buildProgress.SetPhase("balance-trace")
 		balanceTraceStarted := time.Now()
-		traceRefs, err := r.balanceTracePass(chainDB, db, startBlock, cutoffBlock)
+		traceRefs, err := func() ([]SegmentRef, error) {
+			endBuild := beginPendingSnapshotBuild(r.cfg.Dir)
+			defer endBuild()
+			built, buildErr := r.balanceTracePass(chainDB, db, startBlock, cutoffBlock)
+			if buildErr == nil {
+				pendingScope.PinRefs(built...)
+			}
+			return built, buildErr
+		}()
 		if err != nil {
 			return result, err
 		}
@@ -1918,7 +1929,15 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	if buildDerivedSidecars && r.cfg.BuildSectionBlooms {
 		buildProgress.SetPhase("section-bloom")
 		sectionBloomStarted := time.Now()
-		sectionRefs, err := r.sectionBloomPassWithManifest(db, cutoffBlock, productionManifest)
+		sectionRefs, err := func() ([]SegmentRef, error) {
+			endBuild := beginPendingSnapshotBuild(r.cfg.Dir)
+			defer endBuild()
+			built, buildErr := r.sectionBloomPassWithManifest(db, cutoffBlock, productionManifest)
+			if buildErr == nil {
+				pendingScope.PinRefs(built...)
+			}
+			return built, buildErr
+		}()
 		if err != nil {
 			return result, err
 		}
@@ -2829,12 +2848,15 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 	defer sidecarPending.Release()
 	if plan.balance != nil {
 		phaseStarted := time.Now()
-		endBuild := beginPendingSnapshotBuild(r.cfg.Dir)
-		traceRefs, buildErr := r.balanceTracePass(chainDB, db, plan.balance.from, plan.balance.to)
-		if buildErr == nil {
-			sidecarPending.PinRefs(traceRefs...)
-		}
-		endBuild()
+		traceRefs, buildErr := func() ([]SegmentRef, error) {
+			endBuild := beginPendingSnapshotBuild(r.cfg.Dir)
+			defer endBuild()
+			built, err := r.balanceTracePass(chainDB, db, plan.balance.from, plan.balance.to)
+			if err == nil {
+				sidecarPending.PinRefs(built...)
+			}
+			return built, err
+		}()
 		if buildErr != nil {
 			return syncCriticalEventLog, buildErr
 		}
@@ -2864,13 +2886,16 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 	}
 	if plan.section != nil {
 		phaseStarted := time.Now()
-		endBuild := beginPendingSnapshotBuild(r.cfg.Dir)
-		ref, buildErr := BuildSectionBloomSegmentFromDBWithOptions(db, r.cfg.Dir,
-			SectionBloomSegmentPath(plan.section.from, plan.section.to), plan.section.from, plan.section.to, r.cfg.ETL)
-		if buildErr == nil {
-			sidecarPending.PinRefs(ref)
-		}
-		endBuild()
+		ref, buildErr := func() (SegmentRef, error) {
+			endBuild := beginPendingSnapshotBuild(r.cfg.Dir)
+			defer endBuild()
+			built, err := BuildSectionBloomSegmentFromDBWithOptions(db, r.cfg.Dir,
+				SectionBloomSegmentPath(plan.section.from, plan.section.to), plan.section.from, plan.section.to, r.cfg.ETL)
+			if err == nil {
+				sidecarPending.PinRefs(built)
+			}
+			return built, err
+		}()
 		if buildErr != nil {
 			return syncCriticalEventLog, buildErr
 		}
@@ -3920,8 +3945,20 @@ func stateDomainChangeHistorySegmentPath(fromTxNum, toTxNum uint64) string {
 }
 
 type preparedLatestCut struct {
-	head rawdb.StateCommitmentHead
-	refs []SegmentRef
+	head           rawdb.StateCommitmentHead
+	refs           []SegmentRef
+	releasePending func()
+}
+
+func (r *Runner) clearPendingLatest() {
+	if r == nil || r.pendingLatest == nil {
+		return
+	}
+	release := r.pendingLatest.releasePending
+	r.pendingLatest = nil
+	if release != nil {
+		release()
+	}
 }
 
 func (r *Runner) latestPassWithStatusContext(ctx context.Context) (built bool, deferred bool, err error) {
@@ -3965,14 +4002,29 @@ func (r *Runner) latestPassWithStatusContext(ctx context.Context) (built bool, d
 	}
 	// The bound is the actual pinned HEAD, never a solid tx label on newer rows.
 	agg := NewAggregator(r.cfg.Dir)
+	pending := newPendingOutputScope(r.cfg.Dir)
+	transferred := false
+	defer func() {
+		if !transferred {
+			pending.Release()
+		}
+	}()
+	endBuild := beginPendingSnapshotBuild(r.cfg.Dir)
+	defer endBuild()
 	refs, err := agg.buildLatestSegmentsContext(ctx, view, AggregatorBuildOptions{FromTxNum: 1, ToTxNum: head.TxNum})
+	if err == nil {
+		pending.PinRefs(refs...)
+	}
+	endBuild()
 	if err != nil {
 		return false, false, err
 	}
 	if err = ctx.Err(); err != nil {
 		return false, false, err
 	}
-	r.pendingLatest = &preparedLatestCut{head: head, refs: refs}
+	r.clearPendingLatest()
+	r.pendingLatest = &preparedLatestCut{head: head, refs: refs, releasePending: pending.Release}
+	transferred = true
 	return r.publishPreparedLatest(ctx)
 }
 
@@ -4001,10 +4053,11 @@ func (r *Runner) publishPreparedLatest(ctx context.Context) (bool, bool, error) 
 		return false, false, err
 	}
 	if !present || hash != head.BlockHash {
-		r.pendingLatest = nil
+		r.clearPendingLatest()
 		return false, false, errors.New("snapshots: latest source cut is no longer canonical")
 	}
 	if len(refs) == 0 {
+		r.clearPendingLatest()
 		return false, false, errors.New("snapshots: latest source cut built no segments")
 	}
 	pagedCertified := false
@@ -4013,7 +4066,7 @@ func (r *Runner) publishPreparedLatest(ctx context.Context) (bool, bool, error) 
 			pagedCertified = certified
 		}
 	}
-	manifest, err := agg.integrateWithOptions(1, head.TxNum, refs, &pagedCertified)
+	manifest, err := agg.integrateWithOptionsPhysicalCheck(1, head.TxNum, refs, &pagedCertified)
 	if err != nil {
 		return false, false, err
 	}
@@ -4026,6 +4079,6 @@ func (r *Runner) publishPreparedLatest(ctx context.Context) (bool, bool, error) 
 		}
 	}
 	r.lastLatestBuildBlock.Store(head.BlockNum)
-	r.pendingLatest = nil
+	r.clearPendingLatest()
 	return true, false, nil
 }

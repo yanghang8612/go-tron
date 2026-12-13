@@ -1351,9 +1351,22 @@ func coalesceMetadataHistoryRoutingContext(ctx context.Context, dir string, mani
 	}
 
 	started := time.Now()
+	localCtx, releaseLocal := withPendingOutputScope(ctx, dir)
+	localReleased := false
+	releaseLocalOnce := func() {
+		if !localReleased {
+			localReleased = true
+			releaseLocal()
+		}
+	}
+	defer releaseLocalOnce()
 	var builtRefs []SegmentRef
 	consumedPages := 0
 	cleanupBuilt := func() {
+		// Release only this coalescing pass's pins before coordinated cleanup
+		// so unreferenced shards built earlier in the same pass are removed
+		// while any manifest or concurrent peer holding the same path keeps it.
+		releaseLocalOnce()
 		for _, ref := range builtRefs {
 			removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
 		}
@@ -1363,7 +1376,7 @@ func coalesceMetadataHistoryRoutingContext(ctx context.Context, dir string, mani
 		if len(builtRefs) > 0 && maxDuration > 0 && time.Since(started) >= maxDuration {
 			break
 		}
-		if err := contextError(ctx); err != nil {
+		if err := contextError(localCtx); err != nil {
 			cleanupBuilt()
 			return nil, false, err
 		}
@@ -1391,7 +1404,7 @@ func coalesceMetadataHistoryRoutingContext(ctx context.Context, dir string, mani
 			if ref.Rows >= metadataRoutingMaxShardSources {
 				break
 			}
-			pageRows, err := readMetadataHistoryRouting(ctx, dir, ref)
+			pageRows, err := readMetadataHistoryRouting(localCtx, dir, ref)
 			if err != nil {
 				cleanupBuilt()
 				return nil, false, err
@@ -1429,7 +1442,7 @@ func coalesceMetadataHistoryRoutingContext(ctx context.Context, dir string, mani
 			}
 			continue
 		}
-		shardRef, ok, err := writeMetadataHistoryRoutingPage(ctx, dir, groupFrom, groupTo, merged)
+		shardRef, ok, err := writeMetadataHistoryRoutingPage(localCtx, dir, groupFrom, groupTo, merged)
 		if err != nil {
 			cleanupBuilt()
 			return nil, false, err
@@ -1442,6 +1455,11 @@ func coalesceMetadataHistoryRoutingContext(ctx context.Context, dir string, mani
 
 	if len(builtRefs) == 0 {
 		return nil, false, nil
+	}
+	// Hand off pins to any caller-owned pendingOutputScope BEFORE defer
+	// releases localCtx's scope so protection overlaps with zero gap.
+	if parentScope := pendingOutputScopeFromContext(ctx); parentScope != nil {
+		parentScope.PinRefs(builtRefs...)
 	}
 	return builtRefs, true, nil
 }

@@ -221,7 +221,12 @@ func bindHistoryStagingColdRetentionWithSync(dir string, manager *rawdb.HistoryS
 	}
 	key := filepath.Clean(abs)
 	candidate := &historyStagingRetentionBinding{manager: manager}
+	// Coordinate first-time staging registration with manifestPublicationMu so
+	// unstaged retirement paths cannot unlink files concurrently with binding.
+	// Released before acquiring binding.mu to keep lock ordering strictly acyclic.
+	manifestPublicationMu.Lock()
 	actual, loaded := historyStagingRetention.LoadOrStore(key, candidate)
+	manifestPublicationMu.Unlock()
 	binding := actual.(*historyStagingRetentionBinding)
 	if loaded && binding.manager != manager {
 		return errors.New("snapshots: cold directory bound to another staging manager")

@@ -441,35 +441,38 @@ func writeStateDomainChangeBinaryCompressedSegmentFiles(dir string, ref SegmentR
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
 
-	// Compress the seg payload to a temp file, then content-address by the
-	// compressed file's checksum.
+	// Compress the seg payload to an exclusively owned temporary file in a
+	// unique sibling directory, then content-address by the compressed file's
+	// checksum so concurrent writers for the same range never clobber scratch files.
 	segRef := ref
-	tmpAbs := filepath.Join(dir, ref.Path) + ".cbtmp"
-	if err := os.MkdirAll(filepath.Dir(tmpAbs), 0o755); err != nil {
+	baseAbs := filepath.Join(dir, ref.Path)
+	if err := os.MkdirAll(filepath.Dir(baseAbs), 0o755); err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
+	tmpDir, err := os.MkdirTemp(filepath.Dir(baseAbs), ".history-cbtmp-*")
+	if err != nil {
+		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
+	}
+	defer os.RemoveAll(tmpDir)
+	tmpAbs := filepath.Join(tmpDir, filepath.Base(baseAbs)+".cbtmp")
 	if err := compressHistoryBlobToFile(tmpAbs, segmentData); err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
 	size, checksum, err := stateDomainChangeBinaryFileMetadata(tmpAbs)
 	if err != nil {
-		_ = os.Remove(tmpAbs)
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
 	segRef.Size = size
 	segRef.Checksum = checksum
 	segRef.Path = contentAddressedSnapshotPath(ref.Path, checksum)
 	if err := validateSegment(segRef, segRef.FromTxNum, segRef.ToTxNum); err != nil {
-		_ = os.Remove(tmpAbs)
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
 	finalAbs := filepath.Join(dir, segRef.Path)
 	if err := os.MkdirAll(filepath.Dir(finalAbs), 0o755); err != nil {
-		_ = os.Remove(tmpAbs)
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
 	if err := os.Rename(tmpAbs, finalAbs); err != nil {
-		_ = os.Remove(tmpAbs)
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
 

@@ -260,10 +260,11 @@ func BuildStateHistoryReferenceTrioReadContext(ctx context.Context, view rawdb.S
 	if err := writeStateDomainChangeBinaryHeaderCount(index, rw.indexCount); err != nil {
 		return nil, stats, err
 	}
-	index, indexName, err = rewriteStateDomainChangeBinaryIndexV7Context(ctx, index, indexName)
+	rewritten, rewrittenName, err := rewriteStateDomainChangeBinaryIndexV7Context(ctx, index, indexName)
 	if err != nil {
 		return nil, stats, err
 	}
+	index, indexName = rewritten, rewrittenName
 	abs := filepath.Join(dir, relPath)
 	if err := os.MkdirAll(filepath.Dir(abs), 0755); err != nil {
 		return nil, stats, err
@@ -279,11 +280,33 @@ func BuildStateHistoryReferenceTrioReadContext(ctx context.Context, view rawdb.S
 		return nil, stats, err
 	}
 	stats.Container = container.Stats()
-	seg, err := publishStateDomainChangeBinaryFinal(dir, ref, name, size, checksum, true)
+
+	var seg, idx, accessor SegmentRef
+	localPending := newPendingOutputScope(dir)
+	endBuild := beginPendingSnapshotBuild(dir)
+	published := false
+	defer func() {
+		endBuild()
+		if published {
+			localPending.Release()
+			return
+		}
+		localPending.Release()
+		for _, output := range []SegmentRef{seg, idx, accessor} {
+			if output.Path != "" {
+				removeUnreferencedBuiltRoutingFile(dir, nil, output)
+			}
+		}
+	}()
+
+	seg, err = publishStateDomainChangeBinaryFinal(dir, ref, name, size, checksum, true)
 	if err != nil {
 		return nil, stats, err
 	}
-	idx, accessor, _, err := finalizeStateDomainChangeBinaryCompanionsV6Context(ctx, dir, seg, index, indexName, v6, stats.Rows)
+	localPending.PinRefs(seg)
+	idx, accessor, _, err = finalizeStateDomainChangeBinaryCompanionsV6Context(ctx, dir, seg, index, indexName, v6, stats.Rows)
+	localPending.PinRefs(idx, accessor)
+	endBuild()
 	if err != nil {
 		return nil, stats, err
 	}
@@ -293,6 +316,10 @@ func BuildStateHistoryReferenceTrioReadContext(ctx context.Context, view rawdb.S
 	if err := ctx.Err(); err != nil {
 		return nil, stats, err
 	}
+	pinPendingOutputFromContext(ctx, dir, seg.Path)
+	pinPendingOutputFromContext(ctx, dir, accessor.Path)
+	pinPendingOutputFromContext(ctx, dir, idx.Path)
+	published = true
 	return []SegmentRef{seg, accessor, idx}, stats, nil
 }
 

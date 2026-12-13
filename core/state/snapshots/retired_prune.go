@@ -162,6 +162,10 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 	defer release()
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
+	if !staging && historyStagingColdRetentionActive(dir) {
+		result.DeferredForStaging = true
+		return result, nil
+	}
 	currentRawManifest, err := os.ReadFile(filepath.Join(dir, ManifestFile))
 	if err != nil || sha256.Sum256(currentRawManifest) != manifestDigest {
 		result.DeferredForReaders = true
@@ -211,7 +215,8 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 			result.FilesSkippedPublished++
 			continue
 		}
-		if isPendingSnapshotOutput(dir, file.Path) {
+		endDelete, canDelete := beginPendingOutputDelete(dir, file.Path)
+		if !canDelete {
 			result.DeferredForReaders = true
 			continue
 		}
@@ -219,6 +224,7 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 			if _, isHistory := stateHistoryPaths[file.Path]; isHistory {
 				id, known := retiredIDs[file.Path]
 				if !known {
+					endDelete()
 					result.DeferredForStaging = true
 					continue
 				}
@@ -235,6 +241,7 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 					}
 					return nil
 				})
+				endDelete()
 				if err != nil {
 					return result, fmt.Errorf("snapshots: remove retired segment %q: %w", file.Path, err)
 				}
@@ -255,6 +262,7 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 		finishEvict := beginEvictImmutableReadCachesForPath(dir, file.Path)
 		err := os.Remove(filepath.Join(dir, file.Path))
 		finishEvict()
+		endDelete()
 		if err != nil {
 			if os.IsNotExist(err) {
 				result.FilesMissing++
