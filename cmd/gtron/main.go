@@ -1444,9 +1444,7 @@ func gtron(ctx *cli.Context) error {
 			// replayed blocks before closing Pebble, without calling bc.Close so
 			// no additional partial buffer state or head update is flushed; the
 			// operator re-runs the command.
-			bc.WaitForCommitSettled()
-			bc.WaitForFlushSettled()
-			closeStores()
+			drainAndCloseRestartFailure(bc.WaitForCommitSettled, bc.WaitForFlushSettled, closeStores)
 			return err
 		}
 		nodeLog.Info("Historical sync restart complete", "head", bc.CurrentBlock().Number(), "hash", bc.CurrentBlock().Hash())
@@ -2486,6 +2484,18 @@ type startupTeardownHooks struct {
 	stopJSONRPC        func() error
 	closeBlockchain    func() error
 	closeStores        func()
+}
+
+func drainAndCloseRestartFailure(waitCommit, waitFlush, closeStores func()) {
+	if waitCommit != nil {
+		waitCommit()
+	}
+	if waitFlush != nil {
+		waitFlush()
+	}
+	if closeStores != nil {
+		closeStores()
+	}
 }
 
 func runStartupFailureTeardown(h startupTeardownHooks) {

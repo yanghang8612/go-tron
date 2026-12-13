@@ -406,7 +406,7 @@ func (c *comparer) progressSnapshot(event ProgressEvent) *Report {
 		differenceLimit = *c.opts.ProgressMaxDifferences
 	}
 	snapshot.Differences = sampleDifferencesByStoreKind(c.report.Differences, differenceLimit)
-	if event.Result.Name != "" && event.Phase != "done" && event.Phase != "skip" {
+	if event.Result.Name != "" && event.Phase != "done" {
 		snapshot.Stores = append(snapshot.Stores, cloneStoreResult(event.Result))
 	}
 	snapshot.Progress = &ReportProgress{
@@ -762,6 +762,12 @@ func (c *comparer) buildCheckpointMetaBase(gtron ethdb.KeyValueStore, chainDB *r
 		} else if gtron != nil {
 			stateRootTarget = rawdb.ReadHeadBlockHash(gtron)
 		}
+		if gblock := rawdb.ReadBlock(chainDB, c.opts.Height); gblock != nil {
+			if raw, err := gblock.Marshal(); err == nil {
+				sum := sha256.Sum256(raw)
+				meta.GtronTargetBlockBodySHA256 = "present:" + hex.EncodeToString(sum[:])
+			}
+		}
 		if stateRootTarget != (tcommon.Hash{}) {
 			if root := rawdb.ReadBlockStateRoot(chainDB, stateRootTarget); root != (tcommon.Hash{}) {
 				meta.GtronStateRoot = root.Hex()
@@ -769,6 +775,14 @@ func (c *comparer) buildCheckpointMetaBase(gtron ethdb.KeyValueStore, chainDB *r
 		}
 		if g0, ok, err := chainDB.BlockHashByNumberStrict(0); err == nil && ok && g0 != (tcommon.Hash{}) {
 			meta.GtronGenesisHash = g0.Hex()
+		}
+		if c.opts.Height > 0 {
+			if gblock0 := rawdb.ReadBlock(chainDB, 0); gblock0 != nil {
+				if raw, err := gblock0.Marshal(); err == nil {
+					sum := sha256.Sum256(raw)
+					meta.GtronGenesisBlockBodySHA256 = "present:" + hex.EncodeToString(sum[:])
+				}
+			}
 		}
 	}
 	if gtron != nil {
@@ -795,10 +809,22 @@ func (c *comparer) buildCheckpointMetaBase(gtron ethdb.KeyValueStore, chainDB *r
 			binary.BigEndian.PutUint64(num[:], c.opts.Height)
 			if id, err := java.BlockIndex.Get(num[:]); err == nil && len(id) > 0 {
 				meta.JavaBlockIndexTargetHash = hex.EncodeToString(id)
+				if java.Block != nil {
+					if raw, err := java.Block.Get(id); err == nil {
+						sum := sha256.Sum256(raw)
+						meta.JavaTargetBlockBodySHA256 = "present:" + hex.EncodeToString(sum[:])
+					}
+				}
 			}
 			var zero [8]byte
 			if id, err := java.BlockIndex.Get(zero[:]); err == nil && len(id) > 0 {
 				meta.JavaGenesisHash = hex.EncodeToString(id)
+				if c.opts.Height > 0 && java.Block != nil {
+					if raw, err := java.Block.Get(id); err == nil {
+						sum := sha256.Sum256(raw)
+						meta.JavaGenesisBlockBodySHA256 = "present:" + hex.EncodeToString(sum[:])
+					}
+				}
 			}
 		}
 		if java.Properties != nil {
@@ -849,13 +875,15 @@ func (c *comparer) runStore(name string, fn func() error) error {
 		return err
 	} else if ok {
 		if !(cp.DifferencesTruncated && c.opts.MaxDifferencesPerStore <= 0 && len(c.report.Differences)+len(cp.Differences) < c.opts.MaxDifferences) {
-			c.report.Stores = append(c.report.Stores, cp.Result)
 			for _, d := range cp.Differences {
 				c.addCategorizedDiff(d.Store, d.Key, d.Kind, d.Category, d.Detail)
 			}
+			// Emit skip progress BEFORE appending cp.Result to c.report.Stores so
+			// progressSnapshot includes cp.Result once (matching beginStore's absent-store skip).
 			c.emitProgress(ProgressEvent{
 				Phase: "skip", Store: name, Detail: "loaded from checkpoint", Result: cp.Result,
 			})
+			c.report.Stores = append(c.report.Stores, cp.Result)
 			return nil
 		}
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"net"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -147,4 +148,17 @@ func TestGtronRestartFromMidReplayFailureDrainsAsyncWorkers(t *testing.T) {
 		t.Fatalf("reopen db after mid-replay failure: %v", err)
 	}
 	storedReplayTestClose(t, reopened)
+}
+
+func TestDrainAndCloseRestartFailureOrder(t *testing.T) {
+	var order []string
+	drainAndCloseRestartFailure(
+		func() { order = append(order, "commit") },
+		func() { order = append(order, "flush") },
+		func() { order = append(order, "closeStores") },
+	)
+	want := []string{"commit", "flush", "closeStores"}
+	if !slices.Equal(order, want) {
+		t.Fatalf("restart failure drain order = %v, want %v", order, want)
+	}
 }

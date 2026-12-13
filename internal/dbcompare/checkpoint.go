@@ -21,11 +21,15 @@ type storeCheckpointMeta struct {
 	JavaHead                      uint64           `json:"java_head"`
 	Network                       string           `json:"network"`
 	GtronCanonicalTargetBlockHash string           `json:"gtron_canonical_target_block_hash,omitempty"`
+	GtronTargetBlockBodySHA256    string           `json:"gtron_target_block_body_sha256,omitempty"`
 	GtronHeadBlockHash            string           `json:"gtron_head_block_hash,omitempty"`
 	JavaBlockIndexTargetHash      string           `json:"java_block_index_target_hash,omitempty"`
+	JavaTargetBlockBodySHA256     string           `json:"java_target_block_body_sha256,omitempty"`
 	JavaHeaderPropertyHash        string           `json:"java_header_property_hash,omitempty"`
 	GtronGenesisHash              string           `json:"gtron_genesis_hash,omitempty"`
+	GtronGenesisBlockBodySHA256   string           `json:"gtron_genesis_block_body_sha256,omitempty"`
 	JavaGenesisHash               string           `json:"java_genesis_hash,omitempty"`
+	JavaGenesisBlockBodySHA256    string           `json:"java_genesis_block_body_sha256,omitempty"`
 	GtronStateRoot                string           `json:"gtron_state_root,omitempty"`
 	GtronMuHashRoot               string           `json:"gtron_muhash_root,omitempty"`
 	JavaRoot                      string           `json:"java_root,omitempty"`

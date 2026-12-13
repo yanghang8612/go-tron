@@ -1,6 +1,7 @@
 package dbcompare
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"os"
@@ -8,16 +9,19 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/state/domains"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/state/statecodec"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/proto"
 )
 
 func seedCheckpointCompareFixture(t *testing.T, height uint64, blockTimestamp int64) (ethdb.KeyValueStore, *JavaStores, *types.Block) {
@@ -339,6 +343,96 @@ func TestStoreCheckpointInvalidationAndReuse(t *testing.T) {
 		}
 	})
 
+	// Deleting java.Block at target height while keeping java.BlockIndex intact
+	// must invalidate a passing "block" checkpoint and report MissingJava=1.
+	t.Run("missing-java-block-body-invalidates-block-checkpoint", func(t *testing.T) {
+		blockOpts := baseOpts
+		blockOpts.OnlyStore = "block"
+		_, _ = runWithProgress(blockOpts)
+
+		altGtron, altJava, blk := seedCheckpointCompareFixture(t, 10, 1_700_000_000_000)
+		if err := altJava.Block.Delete(blk.Hash().Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		var events []ProgressEvent
+		opts := blockOpts
+		opts.Progress = func(ev ProgressEvent) { events = append(events, ev) }
+		repMissing, err := Compare(altGtron, altJava, opts)
+		if err != nil {
+			t.Fatalf("Compare(block) after deleting java block body: %v", err)
+		}
+		if loadedFromCheckpoint(events, "block") {
+			t.Fatal("stale passing block checkpoint was reused after java.Block target body was deleted")
+		}
+		if len(repMissing.Stores) != 1 || repMissing.Stores[0].MissingJava != 1 {
+			t.Fatalf("expected MissingJava=1 for missing java block body, got %+v", repMissing.Stores)
+		}
+	})
+
+	// Mutating a java block body (e.g. WitnessSignature) while preserving its
+	// header-derived block ID and java.BlockIndex must invalidate "block" checkpoint.
+	t.Run("mutated-java-block-body-invalidates-block-checkpoint", func(t *testing.T) {
+		blockOpts := baseOpts
+		blockOpts.OnlyStore = "block"
+		_, _ = runWithProgress(blockOpts)
+
+		altGtron, altJava, blk := seedCheckpointCompareFixture(t, 10, 1_700_000_000_000)
+		mutatedPB := proto.Clone(blk.Proto()).(*corepb.Block)
+		mutatedPB.BlockHeader.WitnessSignature = []byte{0xde, 0xad, 0xbe, 0xef}
+		mutatedBlk := types.NewBlockFromPB(mutatedPB)
+		if mutatedBlk.Hash() != blk.Hash() {
+			t.Fatalf("mutated block hash changed: got %s want %s", mutatedBlk.Hash().Hex(), blk.Hash().Hex())
+		}
+		rawMutated, err := mutatedBlk.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := altJava.Block.Put(blk.Hash().Bytes(), rawMutated); err != nil {
+			t.Fatal(err)
+		}
+		var events []ProgressEvent
+		opts := blockOpts
+		opts.Progress = func(ev ProgressEvent) { events = append(events, ev) }
+		repDiff, err := Compare(altGtron, altJava, opts)
+		if err != nil {
+			t.Fatalf("Compare(block) after mutating java block body: %v", err)
+		}
+		if loadedFromCheckpoint(events, "block") {
+			t.Fatal("stale passing block checkpoint was reused after java.Block body mutation")
+		}
+		if len(repDiff.Stores) != 1 || repDiff.Stores[0].Different != 1 {
+			t.Fatalf("expected Different=1 for mutated java block body, got %+v", repDiff.Stores)
+		}
+	})
+
+	// Absent Java store skip progress snapshot must still contain the store once.
+	t.Run("absent-java-store-skip-snapshot-contains-store-once", func(t *testing.T) {
+		var events []ProgressEvent
+		opts := baseOpts
+		opts.OnlyStore = "abi"
+		opts.CheckpointDir = ""
+		opts.Progress = func(ev ProgressEvent) { events = append(events, ev) }
+		rep, err := Compare(gtron, java, opts)
+		if err != nil {
+			t.Fatalf("Compare(absent abi): %v", err)
+		}
+		if len(rep.Stores) != 1 || rep.Stores[0].Name != "abi" || rep.Stores[0].Present {
+			t.Fatalf("absent store final report = %+v", rep.Stores)
+		}
+		sawSkip := false
+		for _, ev := range events {
+			if ev.Phase == "skip" && ev.Store == "abi" && ev.Detail == "java store absent" {
+				sawSkip = true
+				if ev.Snapshot == nil || len(ev.Snapshot.Stores) != 1 || ev.Snapshot.Stores[0].Name != "abi" || ev.Snapshot.Stores[0].Present {
+					t.Fatalf("absent-store skip progress snapshot = %+v, want single absent abi entry", ev.Snapshot)
+				}
+			}
+		}
+		if !sawSkip {
+			t.Fatal("expected skip progress event for absent abi store")
+		}
+	})
+
 	// Legacy unversioned (v0) checkpoint file must be ignored and recomputed.
 	t.Run("legacy-unversioned-checkpoint", func(t *testing.T) {
 		legacy := map[string]any{
@@ -517,17 +611,65 @@ func TestNormalizeStorageModeConsistency(t *testing.T) {
 	if got := normalizeStorageMode(""); got != "bucket" {
 		t.Fatalf("normalizeStorageMode(empty) = %q, want bucket", got)
 	}
+
 	gtron := rawdb.NewMemoryDatabase()
 	javaRows := rawdb.NewMemoryDatabase()
 	javaContracts := rawdb.NewMemoryDatabase()
+	owner := tcommon.BytesToAddress(address(0x55))
+	meta := &contractpb.SmartContract{
+		ContractAddress: owner.Bytes(),
+		OriginAddress:   owner.Bytes(),
+		Version:         1,
+	}
+	writeJavaProto(t, javaContracts, owner.Bytes(), meta)
+	slot1 := tcommon.BytesToHash([]byte{1})
+	rowKey := state.OptimizedStorageRowKey(owner, slot1, meta)
+	rowVal := bytes.Repeat([]byte{0x22}, 32)
+	if err := javaRows.Put(rowKey, rowVal); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStateKVLatest(gtron, owner, 0, kvdomains.ContractStorage, rowKey, rowVal); err != nil {
+		t.Fatal(err)
+	}
+	slot2 := tcommon.BytesToHash([]byte{2})
+	rowKey2 := state.OptimizedStorageRowKey(owner, slot2, meta)
+	rowVal2 := bytes.Repeat([]byte{0x33}, 32)
+	if err := javaRows.Put(rowKey2, rowVal2); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStateKVLatest(gtron, owner, 0, kvdomains.ContractStorage, rowKey2, rowVal2); err != nil {
+		t.Fatal(err)
+	}
+
+	var stages []string
 	c := &comparer{
-		opts:   Options{MaxDifferences: 10, StorageMode: " full-index ", TmpDir: t.TempDir()},
+		opts: Options{
+			MaxDifferences:   10,
+			StorageMode:      " full-index ",
+			TmpDir:           t.TempDir(),
+			ProgressInterval: time.Nanosecond,
+			Progress: func(ev ProgressEvent) {
+				if ev.Phase == "progress" && ev.Detail != "" {
+					stages = append(stages, ev.Detail)
+				}
+			},
+		},
 		report: new(Report),
 	}
 	if err := c.compareStorageRows(gtron, javaRows, javaContracts); err != nil {
 		t.Fatalf("compareStorageRows with padded full-index: %v", err)
 	}
-	if len(c.report.Stores) != 1 || c.report.Stores[0].Name != "storage-row" {
+	if len(c.report.Stores) != 1 || c.report.Stores[0].Compared != 2 || c.report.Stores[0].Equal != 2 || c.report.Stores[0].Mismatches() != 0 {
 		t.Fatalf("unexpected storage-row result: %+v", c.report.Stores)
+	}
+	ranFullIndex := false
+	for _, stage := range stages {
+		if strings.Contains(stage, "building gtron storage index") {
+			ranFullIndex = true
+			break
+		}
+	}
+	if !ranFullIndex {
+		t.Fatalf("padded \" full-index \" did not execute full-index path; observed progress stages = %v", stages)
 	}
 }
