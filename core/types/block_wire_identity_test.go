@@ -24,10 +24,20 @@ func assertBlockWireIdentityOracles(t *testing.T, wire []byte) {
 		t.Fatalf("ExtractBlockWireHeader error mismatch: got=%v want=%v", gotErr, wantErr)
 	}
 
+	gotTSNum, gotTS, gotTSHash, gotTSErr := ExtractBlockWireHeaderWithTimestamp(context.Background(), wire)
+	if (gotTSErr == nil) != (wantErr == nil) {
+		t.Fatalf("ExtractBlockWireHeaderWithTimestamp error mismatch: got=%v want=%v", gotTSErr, wantErr)
+	}
+
 	scratch := make([]common.Hash, 0, 8)
 	idNum, idHash, gotTxs, idErr := ExtractBlockWireIdentity(context.Background(), wire, scratch)
 	if (idErr == nil) != (wantErr == nil) {
 		t.Fatalf("ExtractBlockWireIdentity error mismatch: got=%v want=%v", idErr, wantErr)
+	}
+
+	idTSNum, idTS, idTSHash, gotTSTxs, idTSErr := ExtractBlockWireIdentityWithTimestamp(context.Background(), wire, make([]common.Hash, 0, 8))
+	if (idTSErr == nil) != (wantErr == nil) {
+		t.Fatalf("ExtractBlockWireIdentityWithTimestamp error mismatch: got=%v want=%v", idTSErr, wantErr)
 	}
 
 	var iterTxs []common.Hash
@@ -46,12 +56,18 @@ func assertBlockWireIdentityOracles(t *testing.T, wire []byte) {
 		return
 	}
 
-	wantNum, wantHash := want.Number(), want.Hash()
+	wantNum, wantTS, wantHash := want.Number(), want.Timestamp(), want.Hash()
 	if gotNum != wantNum || gotHash != wantHash {
 		t.Fatalf("ExtractBlockWireHeader mismatch: got=(%d,%x) want=(%d,%x)", gotNum, gotHash, wantNum, wantHash)
 	}
+	if gotTSNum != wantNum || gotTS != wantTS || gotTSHash != wantHash {
+		t.Fatalf("ExtractBlockWireHeaderWithTimestamp mismatch: got=(%d,%d,%x) want=(%d,%d,%x)", gotTSNum, gotTS, gotTSHash, wantNum, wantTS, wantHash)
+	}
 	if idNum != wantNum || idHash != wantHash {
 		t.Fatalf("ExtractBlockWireIdentity header mismatch: got=(%d,%x) want=(%d,%x)", idNum, idHash, wantNum, wantHash)
+	}
+	if idTSNum != wantNum || idTS != wantTS || idTSHash != wantHash {
+		t.Fatalf("ExtractBlockWireIdentityWithTimestamp header mismatch: got=(%d,%d,%x) want=(%d,%d,%x)", idTSNum, idTS, idTSHash, wantNum, wantTS, wantHash)
 	}
 	if iterNum != wantNum || iterHash != wantHash {
 		t.Fatalf("IterateBlockWireIdentity header mismatch: got=(%d,%x) want=(%d,%x)", iterNum, iterHash, wantNum, wantHash)
@@ -63,6 +79,9 @@ func assertBlockWireIdentityOracles(t *testing.T, wire []byte) {
 	}
 	if len(gotTxs) != len(wantTxs) || (len(gotTxs) > 0 && !reflect.DeepEqual(gotTxs, wantTxs)) {
 		t.Fatalf("ExtractBlockWireIdentity txs mismatch: got=%x want=%x", gotTxs, wantTxs)
+	}
+	if len(gotTSTxs) != len(wantTxs) || (len(gotTSTxs) > 0 && !reflect.DeepEqual(gotTSTxs, wantTxs)) {
+		t.Fatalf("ExtractBlockWireIdentityWithTimestamp txs mismatch: got=%x want=%x", gotTSTxs, wantTxs)
 	}
 	if len(iterTxs) != len(wantTxs) || (len(iterTxs) > 0 && !reflect.DeepEqual(iterTxs, wantTxs)) {
 		t.Fatalf("IterateBlockWireIdentity txs mismatch: got=%x want=%x", iterTxs, wantTxs)
@@ -128,8 +147,14 @@ func TestExtractBlockWireIdentityAllCanonicalFieldsAndFallbacks(t *testing.T) {
 	if _, _, err := ExtractBlockWireHeader(ctx, canonicalBlock); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected canceled header error, got %v", err)
 	}
+	if _, _, _, err := ExtractBlockWireHeaderWithTimestamp(ctx, canonicalBlock); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled header-with-timestamp error, got %v", err)
+	}
 	if _, _, _, err := ExtractBlockWireIdentity(ctx, canonicalBlock, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected canceled identity error, got %v", err)
+	}
+	if _, _, _, _, err := ExtractBlockWireIdentityWithTimestamp(ctx, canonicalBlock, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled identity-with-timestamp error, got %v", err)
 	}
 	if _, _, err := IterateBlockWireIdentity(context.Background(), canonicalBlock, nil); err == nil {
 		t.Fatal("expected error for nil yield")

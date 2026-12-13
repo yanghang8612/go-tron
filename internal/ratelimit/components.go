@@ -3,6 +3,9 @@ package ratelimit
 import (
 	"path"
 	"strings"
+
+	apipb "github.com/tronprotocol/go-tron/proto/api"
+	"google.golang.org/grpc"
 )
 
 const (
@@ -241,6 +244,34 @@ func HTTPComponentName(pathOrComponent string) string {
 // ("protocol.Wallet/GetAccount", without a leading slash).
 func GRPCComponentName(fullMethod string) string {
 	return strings.TrimPrefix(strings.TrimSpace(fullMethod), "/")
+}
+
+var knownGRPCMethods = func() map[string]struct{} {
+	descs := []*grpc.ServiceDesc{
+		&apipb.Wallet_ServiceDesc,
+		&apipb.WalletSolidity_ServiceDesc,
+		&apipb.Database_ServiceDesc,
+		&apipb.WalletExtension_ServiceDesc,
+		&apipb.Monitor_ServiceDesc,
+		&apipb.Network_ServiceDesc,
+	}
+	m := make(map[string]struct{}, 256)
+	for _, desc := range descs {
+		for _, method := range desc.Methods {
+			m[desc.ServiceName+"/"+method.MethodName] = struct{}{}
+		}
+		for _, stream := range desc.Streams {
+			m[desc.ServiceName+"/"+stream.StreamName] = struct{}{}
+		}
+	}
+	return m
+}()
+
+// IsKnownGRPCMethod reports whether fullMethod is an exact recognized TRON gRPC
+// method defined in the TRON protobuf service descriptors.
+func IsKnownGRPCMethod(fullMethod string) bool {
+	_, ok := knownGRPCMethods[GRPCComponentName(fullMethod)]
+	return ok
 }
 
 // IsKnownGRPCService reports whether a normalized gRPC full method belongs to

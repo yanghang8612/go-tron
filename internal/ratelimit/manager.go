@@ -76,9 +76,11 @@ type Manager struct {
 
 	// Lock-free read-mostly per-endpoint limiter maps (string -> Limiter),
 	// avoiding RWMutex cache-line bouncing across multi-core API workers.
-	httpLimiters    sync.Map
-	rpcLimiters     sync.Map
-	rpcLimiterCount atomic.Int32
+	httpLimiters          sync.Map
+	rpcLimiters           sync.Map
+	rpcLimiterCount       atomic.Int32
+	registeredGRPCMu      sync.Mutex
+	registeredGRPCMethods atomic.Pointer[map[string]struct{}]
 
 	allowedTotal          atomic.Uint64
 	rejectedEndpointTotal atomic.Uint64
@@ -268,12 +270,54 @@ func (m *Manager) getHTTPLimiter(component string) Limiter {
 	return actual.(Limiter)
 }
 
+// RegisterKnownGRPCMethods registers the exact set of gRPC full method names
+// exposed by a running gRPC server (e.g. from grpc.Server.GetServiceInfo()).
+// Once registered, only methods in this exact allowlist (plus explicitly
+// configured RPCRules) may allocate dedicated per-method limiters; all other
+// methods — including arbitrary fake names under known service prefixes — route
+// directly to unknownRPCLimiter without consuming dynamic bucket capacity.
+func (m *Manager) RegisterKnownGRPCMethods(methods []string) {
+	if m == nil {
+		return
+	}
+	m.registeredGRPCMu.Lock()
+	defer m.registeredGRPCMu.Unlock()
+
+	var merged map[string]struct{}
+	if prev := m.registeredGRPCMethods.Load(); prev != nil {
+		merged = make(map[string]struct{}, len(*prev)+len(methods))
+		for k := range *prev {
+			merged[k] = struct{}{}
+		}
+	} else {
+		merged = make(map[string]struct{}, len(methods))
+	}
+	for _, method := range methods {
+		comp := GRPCComponentName(method)
+		svc, name, ok := strings.Cut(comp, "/")
+		if !ok || svc == "" || name == "" || strings.Contains(name, "/") {
+			continue
+		}
+		merged[comp] = struct{}{}
+	}
+	m.registeredGRPCMethods.Store(&merged)
+}
+
+func (m *Manager) isKnownGRPCMethod(comp string) bool {
+	if reg := m.registeredGRPCMethods.Load(); reg != nil {
+		_, ok := (*reg)[comp]
+		return ok
+	}
+	return IsKnownGRPCMethod(comp)
+}
+
 func (m *Manager) getRPCLimiter(fullMethod string) Limiter {
-	key := keyPrefixRPC + fullMethod
+	comp := GRPCComponentName(fullMethod)
+	key := keyPrefixRPC + comp
 	if v, ok := m.rpcLimiters.Load(key); ok {
 		return v.(Limiter)
 	}
-	if !IsKnownGRPCService(fullMethod) || m.rpcLimiterCount.Load() >= maxDynamicRPCLimiters {
+	if !m.isKnownGRPCMethod(comp) || m.rpcLimiterCount.Load() >= maxDynamicRPCLimiters {
 		return m.unknownRPCLimiter
 	}
 	lim, _ := newQpsAdapter(AdapterDefaultBaseQps, "", m.cfg.GlobalAPIQPS, m.cfg.MaxBlockingWait, m.cfg.NowFunc)
