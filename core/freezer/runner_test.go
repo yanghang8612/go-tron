@@ -547,6 +547,15 @@ func (w *freezerWriter) V2Coverage() uint64 {
 func (w *freezerWriter) CanAppendV2Direct(start uint64) bool {
 	return w.f.CanAppendV2Direct(start)
 }
+func (w *freezerWriter) HasUnresolvedV2Publication() bool {
+	return w.f.HasUnresolvedV2Publication()
+}
+func (w *freezerWriter) CanAdvanceExpiredV2Range(from, to uint64) error {
+	return w.f.CanAdvanceExpiredV2Range(from, to)
+}
+func (w *freezerWriter) CanExpireV2Tail(targetTail uint64) error {
+	return w.f.CanExpireV2Tail(targetTail)
+}
 func (w *freezerWriter) V1Tail() uint64 {
 	return w.f.V1Tail()
 }

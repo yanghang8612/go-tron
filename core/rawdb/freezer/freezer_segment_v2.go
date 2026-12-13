@@ -71,6 +71,7 @@ type v2SegmentReader struct {
 	kind          string
 	path          string
 	file          *os.File
+	size          uint64
 	start         uint64
 	count         uint64
 	frameBlocks   uint32
@@ -213,6 +214,7 @@ type v2CompressedBuffer struct {
 type v2Store struct {
 	base              string
 	segments          map[string][]*v2SegmentReader
+	kindBytes         map[string]uint64
 	dictRegistry      map[uint32]v2RegisteredDictionary
 	tail              uint64
 	coverage          uint64
@@ -243,6 +245,7 @@ func newV2Store(base string) *v2Store {
 	s := &v2Store{
 		base:              base,
 		segments:          make(map[string][]*v2SegmentReader),
+		kindBytes:         make(map[string]uint64),
 		dictRegistry:      make(map[uint32]v2RegisteredDictionary),
 		dictLimit:         v2DefaultDictDecoderCacheLimit,
 		dictList:          list.New(),
@@ -539,8 +542,12 @@ func (s *v2Store) appendManifestReaders(manifest v2Manifest, readers map[string]
 	if err := s.validateAndRegisterDictionariesLocked(readers); err != nil {
 		return err
 	}
+	if s.kindBytes == nil {
+		s.kindBytes = make(map[string]uint64, len(readers))
+	}
 	for kind, reader := range readers {
 		s.segments[kind] = append(s.segments[kind], reader)
+		s.kindBytes[kind] += reader.size
 	}
 	s.coverage += manifest.Count
 	return nil
@@ -553,8 +560,12 @@ func (s *v2Store) installManifestReaders(manifest v2Manifest, readers map[string
 	if err := s.validateAndRegisterDictionariesLocked(readers); err != nil {
 		return err
 	}
+	if s.kindBytes == nil {
+		s.kindBytes = make(map[string]uint64, len(readers))
+	}
 	for kind, reader := range readers {
 		s.segments[kind] = append(s.segments[kind], reader)
+		s.kindBytes[kind] += reader.size
 	}
 	s.coverage += manifest.Count
 	return nil
@@ -1157,9 +1168,25 @@ func (s *v2Store) releaseCompressedBuffer(buffer *v2CompressedBuffer) {
 	}
 }
 
+var (
+	v2OpenSegmentCount atomic.Uint64
+	v2SizeStatCount    atomic.Uint64
+)
+
 func (s *v2Store) size(kind string) uint64 {
+	if s == nil {
+		return 0
+	}
+	if s.kindBytes != nil {
+		return s.kindBytes[kind]
+	}
 	var total uint64
 	for _, segment := range s.segments[kind] {
+		if segment.size > 0 {
+			total += segment.size
+			continue
+		}
+		v2SizeStatCount.Add(1)
 		if info, err := segment.file.Stat(); err == nil {
 			total += uint64(info.Size())
 		}
@@ -1168,6 +1195,7 @@ func (s *v2Store) size(kind string) uint64 {
 }
 
 func openV2Segment(path, kind string) (*v2SegmentReader, error) {
+	v2OpenSegmentCount.Add(1)
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -1252,7 +1280,8 @@ func openV2Segment(path, kind string) (*v2SegmentReader, error) {
 		return fail(err)
 	}
 	reader := &v2SegmentReader{
-		kind: kind, path: path, file: file, start: start, count: count, frameBlocks: frameBlocks,
+		kind: kind, path: path, file: file, size: uint64(info.Size()),
+		start: start, count: count, frameBlocks: frameBlocks,
 		codec: codec, dictionary: dictionary, dictionaryID: v2DictionaryID(start),
 		frames: make([]v2FrameEntry, frameCount),
 	}
@@ -1802,8 +1831,10 @@ func (s *v2Store) dropExpiredSegmentsLocked(newTail uint64) ([]*v2SegmentReader,
 
 	for kind, segs := range s.segments {
 		drop := 0
+		var droppedBytes uint64
 		for drop < len(segs) && segs[drop].start+segs[drop].count <= newTail {
 			seg := segs[drop]
+			droppedBytes += seg.size
 			removedReaders = append(removedReaders, seg)
 			removedSet[seg] = struct{}{}
 			if !recordedRanges {
@@ -1814,6 +1845,15 @@ func (s *v2Store) dropExpiredSegmentsLocked(newTail uint64) ([]*v2SegmentReader,
 		recordedRanges = true
 		if drop < len(segs) {
 			nextSegments[kind] = append([]*v2SegmentReader(nil), segs[drop:]...)
+			if s.kindBytes != nil {
+				if s.kindBytes[kind] >= droppedBytes {
+					s.kindBytes[kind] -= droppedBytes
+				} else {
+					s.kindBytes[kind] = 0
+				}
+			}
+		} else if s.kindBytes != nil {
+			delete(s.kindBytes, kind)
 		}
 	}
 	s.segments = nextSegments
@@ -1837,24 +1877,67 @@ var durableV2CoverageScanCount atomic.Uint64
 // durably published a V2 manifest before failing a subsequent step (such as
 // tx-index publication) can never leave V1 truncated below durable V2 coverage.
 func durableV2CoverageOnDisk(ancientDir string) (uint64, error) {
+	_, cov, err := durableV2StateOnDisk(ancientDir)
+	return cov, err
+}
+
+func durableV2StateOnDisk(ancientDir string) (tail uint64, maxCoverage uint64, err error) {
 	durableV2CoverageScanCount.Add(1)
 	base := filepath.Join(ancientDir, "v2")
 	tailState, hasTail, err := readV2TailState(base)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	var maxCoverage uint64
 	if hasTail {
+		tail = tailState.Tail
 		maxCoverage = tailState.Head
 	}
 	manifestDir := filepath.Join(base, "manifests")
 	entries, err := os.ReadDir(manifestDir)
 	if errors.Is(err, os.ErrNotExist) {
-		return maxCoverage, nil
+		return tail, maxCoverage, nil
+	}
+	if err != nil {
+		return 0, 0, fmt.Errorf("read ancient V2 manifests: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(manifestDir, entry.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return 0, 0, fmt.Errorf("read ancient V2 manifest %s: %w", entry.Name(), err)
+		}
+		var manifest v2Manifest
+		if err := json.Unmarshal(data, &manifest); err != nil {
+			return 0, 0, fmt.Errorf("decode ancient V2 manifest %s: %w", entry.Name(), err)
+		}
+		if manifest.Version != v2Version || manifest.Count == 0 || len(manifest.Tables) == 0 {
+			return 0, 0, fmt.Errorf("invalid ancient V2 manifest %s", entry.Name())
+		}
+		if end := manifest.Start + manifest.Count; end > maxCoverage {
+			maxCoverage = end
+		}
+	}
+	return tail, maxCoverage, nil
+}
+
+// maxV2ManifestCoverageOnDisk inspects only v2/manifests/*.json (excluding
+// v2/tail.json) so pending tail-advance retries can verify that no unpublished
+// or un-installed segment manifest exists above installed coverage.
+func maxV2ManifestCoverageOnDisk(ancientDir string) (uint64, error) {
+	manifestDir := filepath.Join(ancientDir, "v2", "manifests")
+	entries, err := os.ReadDir(manifestDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
 	}
 	if err != nil {
 		return 0, fmt.Errorf("read ancient V2 manifests: %w", err)
 	}
+	var maxCoverage uint64
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
@@ -1878,6 +1961,37 @@ func durableV2CoverageOnDisk(ancientDir string) (uint64, error) {
 		}
 	}
 	return maxCoverage, nil
+}
+
+// DurableV2CoverageOnDisk inspects durable V2 metadata on disk without mutating
+// any freezer state. Callers wrapping *Freezer behind adapters that do not
+// forward CanExpireV2Tail can use this read-only check before mutating hot KV.
+func DurableV2CoverageOnDisk(ancientDir string) (uint64, error) {
+	return durableV2CoverageOnDisk(ancientDir)
+}
+
+// CheckDirectV2ExpiryOnDisk verifies on-disk V2 manifests and tail state do not
+// hold a conflicting unresolved publication ahead of installedCov for direct
+// expiry [from, to). An exact pending tail-only advance {Tail: to, Head: to}
+// with no manifests exceeding installedCov is permitted for retry.
+func CheckDirectV2ExpiryOnDisk(ancientDir string, installedCov, from, to uint64) error {
+	maxManifestCov, err := maxV2ManifestCoverageOnDisk(ancientDir)
+	if err != nil {
+		return err
+	}
+	if maxManifestCov > installedCov {
+		return fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while %w exists through %d (installed %d)", from, to, ErrUnresolvedV2Publication, maxManifestCov, installedCov)
+	}
+	tailState, hasTail, err := readV2TailState(filepath.Join(ancientDir, "v2"))
+	if err != nil {
+		return err
+	}
+	if hasTail && (tailState.Head > installedCov || tailState.Tail > installedCov) {
+		if !(from == installedCov && tailState.Tail == to && tailState.Head == to) {
+			return fmt.Errorf("ancient V2: %w tail state [%d,%d) conflicts with direct expiry [%d,%d)", ErrUnresolvedV2Publication, tailState.Tail, tailState.Head, from, to)
+		}
+	}
+	return nil
 }
 
 // durableV2ManifestSegmentPaths returns the cleaned paths of all segment files

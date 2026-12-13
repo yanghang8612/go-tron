@@ -85,6 +85,11 @@ var (
 	// advanced past the published V2 prefix. Cold snapshots may still serve the
 	// missing history, but an online V1-to-V2 migration cannot reconstruct it.
 	ErrV2SourcePruned = errors.New("ancient V2 source has been pruned")
+
+	// ErrUnresolvedV2Publication reports that an on-disk V2 manifest or tail
+	// publication exists ahead of live installed coverage and must be reconciled
+	// before conflicting expiry or append operations may proceed.
+	ErrUnresolvedV2Publication = errors.New("unresolved V2 publication")
 )
 
 // AncientWriteOp is implemented by the batch handed to `ModifyAncients`.
@@ -143,8 +148,13 @@ type Freezer struct {
 	tables                     map[string]*freezerTable // Data tables for storing everything
 	v2                         *v2Store                 // Immutable Zstd segment prefix, if present
 	txIndex                    *TransactionIndexStore   // Immutable transaction hash -> location runs
+	v2Tail                     atomic.Uint64            // Monotonic logical V2 tail preserved across Close()
 	v2DurableCoverage          atomic.Uint64            // Monotonic high-water durable V2 coverage published on disk
 	v2PublishPending           atomic.Bool              // Set before V2 manifest/tail publish; cleared only after durable install
+	v2OrphanTempsDirty         atomic.Bool              // True on open and after V2 build/publish errors; cleared after clean temp sweep
+	v2PendingTailAdvance       bool                     // True while AdvanceExpiredV2Range tail.json publish is unresolved (guarded by v2Migrate)
+	v2PendingTailAdvanceFrom   uint64                   // Expected installed coverage for retrying pending AdvanceExpiredV2Range (guarded by v2Migrate)
+	v2PendingTailAdvanceTo     uint64                   // Target tail/head for retrying pending AdvanceExpiredV2Range (guarded by v2Migrate)
 	v1TruncateGen              atomic.Uint64            // Seqlock counter (odd during TruncateHead/rollback) isolating V1 readers from reuse
 	txIndexCleanupPending      atomic.Bool              // Retry pending orphan .gtxi cleanup on next tail expire
 	v2ExpiredSyncPending       atomic.Bool              // Lock-free mirror of unresolved V2 expiry cleanup or dir syncs
@@ -259,6 +269,137 @@ func validateV2StoreTableSet(store *v2Store, expected map[string]struct{}) error
 
 func (f *Freezer) hasUnresolvedV2Publication() bool {
 	return f.v2PublishPending.Load() || f.v2DurableCoverage.Load() > f.V2Coverage()
+}
+
+// HasUnresolvedV2Publication reports whether an on-disk V2 manifest or tail
+// publication has not yet been durably installed into live freezer state.
+func (f *Freezer) HasUnresolvedV2Publication() bool {
+	if f == nil {
+		return false
+	}
+	return f.hasUnresolvedV2Publication()
+}
+
+// CanExpireV2Tail performs a strictly non-mutating eligibility check for
+// ExpireV2Tail so callers can fail closed before modifying hot state when an
+// unresolved V2 publication blocks tail expiry.
+func (f *Freezer) CanExpireV2Tail(targetTail uint64) error {
+	if f == nil {
+		return nil
+	}
+	f.v2Migrate.Lock()
+	defer f.v2Migrate.Unlock()
+	f.writeLock.RLock()
+	defer f.writeLock.RUnlock()
+	if f.closed.Load() {
+		return errClosed
+	}
+	if err := f.checkRecoveryErr(); err != nil {
+		return err
+	}
+	if f.readonly {
+		return errReadOnly
+	}
+	if f.hasUnresolvedV2Publication() {
+		installedCov := f.V2Coverage()
+		durableCov := f.v2DurableCoverage.Load()
+		diskCov, err := durableV2CoverageOnDisk(f.datadir)
+		if err != nil {
+			return fmt.Errorf("inspect unresolved ancient V2 publication before tail expiry: %w", err)
+		}
+		if diskCov > durableCov {
+			durableCov = diskCov
+		}
+		if durableCov > installedCov {
+			return fmt.Errorf("cannot expire V2 tail while %w exists through %d (installed %d)", ErrUnresolvedV2Publication, durableCov, installedCov)
+		}
+	}
+	return nil
+}
+
+// CanAdvanceExpiredV2Range performs a strictly non-mutating eligibility check
+// for AdvanceExpiredV2Range(from, to) so callers can fail closed or recover a
+// pending direct V2 manifest BEFORE advancing StageChainBlockExpiry or deleting
+// hot rows. Retrying an exact pending AdvanceExpiredV2Range(from, to) that
+// failed during post-rename directory sync returns nil.
+func (f *Freezer) CanAdvanceExpiredV2Range(from, to uint64) error {
+	if f == nil {
+		return errors.New("ancient freezer is nil")
+	}
+	f.v2Migrate.Lock()
+	defer f.v2Migrate.Unlock()
+	f.writeLock.RLock()
+	defer f.writeLock.RUnlock()
+	if f.closed.Load() {
+		return errClosed
+	}
+	if err := f.checkRecoveryErr(); err != nil {
+		return err
+	}
+	if f.readonly {
+		return errReadOnly
+	}
+	if to <= from {
+		return fmt.Errorf("ancient V2: expired range [%d,%d) must be non-empty", from, to)
+	}
+	installedCov := f.V2Coverage()
+	if f.hasUnresolvedV2Publication() {
+		if f.v2PendingTailAdvance && f.v2PendingTailAdvanceFrom == from && f.v2PendingTailAdvanceTo == to {
+			if !f.canAppendV2DirectLocked(from) {
+				return fmt.Errorf("ancient V2: direct expiry at %d requires a fully reclaimed V1 suffix at coverage %d", from, installedCov)
+			}
+			base := filepath.Join(f.datadir, "v2")
+			maxManifestCov, err := maxV2ManifestCoverageOnDisk(f.datadir)
+			if err != nil {
+				return fmt.Errorf("inspect ancient V2 manifests before direct expiry retry: %w", err)
+			}
+			if maxManifestCov > from {
+				return fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while %w exists through %d", from, to, ErrUnresolvedV2Publication, maxManifestCov)
+			}
+			tailState, hasTail, err := readV2TailState(base)
+			if err != nil {
+				return fmt.Errorf("inspect ancient V2 tail state before direct expiry retry: %w", err)
+			}
+			if hasTail && !(tailState.Tail == to && tailState.Head == to) && (tailState.Head > from || tailState.Tail > from) {
+				return fmt.Errorf("ancient V2: %w tail state [%d,%d) conflicts with direct expiry [%d,%d)", ErrUnresolvedV2Publication, tailState.Tail, tailState.Head, from, to)
+			}
+			return nil
+		}
+		durableCov := f.v2DurableCoverage.Load()
+		diskCov, err := durableV2CoverageOnDisk(f.datadir)
+		if err != nil {
+			return fmt.Errorf("inspect unresolved ancient V2 publication before direct expiry: %w", err)
+		}
+		if diskCov > durableCov {
+			durableCov = diskCov
+		}
+		if durableCov > installedCov {
+			return fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while %w exists through %d (installed %d)", from, to, ErrUnresolvedV2Publication, durableCov, installedCov)
+		}
+	}
+	if !f.canAppendV2DirectLocked(from) {
+		return fmt.Errorf("ancient V2: direct expiry at %d requires a fully reclaimed V1 suffix at coverage %d", from, installedCov)
+	}
+	f.v2Mu.RLock()
+	store := f.v2
+	var (
+		currentTail uint64
+		alignedTail uint64
+	)
+	if store != nil {
+		currentTail = store.tail
+		if currentTail < from {
+			alignedTail, _ = store.expiredV2BoundaryLocked(from)
+		}
+	}
+	f.v2Mu.RUnlock()
+	if store == nil {
+		return errors.New("ancient V2 store is closed")
+	}
+	if currentTail < from && alignedTail != from {
+		return fmt.Errorf("ancient V2: could not expire retained segments to %d (reached %d)", from, alignedTail)
+	}
+	return nil
 }
 
 func decodeStrictUint64Token(dec *json.Decoder, field string) (uint64, error) {
@@ -516,13 +657,26 @@ func parseV1TableShardName(fileName string) (tableName string, compressed bool, 
 		return "", false, false
 	}
 	dot := strings.LastIndexByte(stem, '.')
-	if dot <= 0 || len(stem)-dot-1 != 4 {
+	if dot <= 0 {
 		return "", false, false
 	}
-	for i := dot + 1; i < len(stem); i++ {
-		if stem[i] < '0' || stem[i] > '9' {
+	numStr := stem[dot+1:]
+	if len(numStr) < 4 {
+		return "", false, false
+	}
+	for i := 0; i < len(numStr); i++ {
+		if numStr[i] < '0' || numStr[i] > '9' {
 			return "", false, false
 		}
+	}
+	num, err := strconv.ParseUint(numStr, 10, 32)
+	if err != nil {
+		return "", false, false
+	}
+	// Verify canonical `%04d` formatting emitted by dataFilePath(): numbers
+	// < 10000 use 4 zero-padded digits; numbers >= 10000 carry no extra zeros.
+	if fmt.Sprintf("%04d", num) != numStr {
+		return "", false, false
 	}
 	return stem[:dot], compressed, true
 }
@@ -680,8 +834,13 @@ func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig) (
 		if info.hasMeta && info.metaCorrupt {
 			return false, fmt.Errorf("freezer table %s has corrupt metadata file", name)
 		}
-		if info.hasMeta && info.metaVersion == freezerTableV2 && hasIdx && info.idxSize > indexEntrySize && info.metaFlushOffset < indexEntrySize {
-			return false, fmt.Errorf("freezer table %s has invalid flushOffset %d for index size %d", name, info.metaFlushOffset, info.idxSize)
+		if info.hasMeta && info.metaVersion == freezerTableV2 {
+			if info.metaFlushOffset < 0 || (info.metaFlushOffset > 0 && (info.metaFlushOffset < indexEntrySize || info.metaFlushOffset%indexEntrySize != 0)) {
+				return false, fmt.Errorf("freezer table %s has invalid flushOffset %d", name, info.metaFlushOffset)
+			}
+			if hasIdx && info.idxSize > indexEntrySize && info.metaFlushOffset < indexEntrySize {
+				return false, fmt.Errorf("freezer table %s has invalid flushOffset %d for index size %d", name, info.metaFlushOffset, info.idxSize)
+			}
 		}
 		if !hasIdx || info.idxSize < indexEntrySize {
 			continue
@@ -699,16 +858,20 @@ func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig) (
 		var first indexEntry
 		first.unmarshalBinary(hdrBuf[:])
 		itemOffset := uint64(first.offset)
+		alignedIdxSize := info.idxSize - (info.idxSize % indexEntrySize)
+		if info.hasMeta && info.metaVersion == freezerTableV2 && alignedIdxSize == indexEntrySize && info.metaFlushOffset > indexEntrySize && itemOffset == 0 && info.metaVirtualTail == 0 {
+			return false, fmt.Errorf("freezer table %s has sentinel-only index while metadata flushOffset is %d", name, info.metaFlushOffset)
+		}
 		hidden := itemOffset
 		if info.hasMeta && info.metaVirtualTail > hidden {
 			hidden = info.metaVirtualTail
 		}
-		effectiveSize := info.idxSize - (info.idxSize % indexEntrySize)
+		effectiveSize := alignedIdxSize
 		if info.hasMeta && info.metaVersion == freezerTableV2 && info.metaFlushOffset >= indexEntrySize && info.metaFlushOffset < effectiveSize {
 			effectiveSize = info.metaFlushOffset - (info.metaFlushOffset % indexEntrySize)
 		}
 		durableItems := itemOffset + uint64(effectiveSize/indexEntrySize) - 1
-		rawItems := itemOffset + uint64((info.idxSize-(info.idxSize%indexEntrySize))/indexEntrySize) - 1
+		rawItems := itemOffset + uint64(alignedIdxSize/indexEntrySize) - 1
 		if durableItems > 0 || rawItems > 0 || hidden > 0 || info.maxShardSize > 0 {
 			info.live = true
 			anyLive = true
@@ -727,6 +890,9 @@ func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig) (
 		}
 		if (info == nil || (!info.hasCompressedIdx && !info.hasRawIdx)) && anyLive {
 			return false, fmt.Errorf("freezer table %s does not exist on disk while persisted V1 tables have non-empty history", name)
+		}
+		if !hasFam && anyLive && (info == nil || !info.live) {
+			return false, fmt.Errorf("markerless legacy freezer table %s is empty while sibling V1 tables have non-empty history", name)
 		}
 	}
 	if anyLive {
@@ -758,14 +924,10 @@ func syncExistingAncestors(fromDir string) error {
 		if err := atomicRenameSyncDir(dir); err != nil {
 			// A read-only filesystem ancestor above fromDir (i >= 1, e.g. a
 			// writable bind-mount under read-only "/") cannot contain an
-			// unsynced newly created child. Above immediate parent (i >= 2),
-			// unreachable OS permission boundaries are also skipped while
-			// failing closed on fromDir (i == 0), its parent (i == 1), and
-			// all other I/O errors.
+			// unsynced newly created child. All other errors — including
+			// permission failures at any ancestor depth — fail closed so an
+			// unverified directory chain is never accepted as durable.
 			if i >= 1 && isReadOnlyFSErr(err) {
-				continue
-			}
-			if i >= 2 && errors.Is(err, os.ErrPermission) {
 				continue
 			}
 			return err
@@ -1150,7 +1312,9 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 		repairMetrics:     newFreezerRepairMetrics(namespace),
 		instanceLock:      lock,
 	}
+	freezer.v2OrphanTempsDirty.Store(true)
 	if freezer.v2 != nil {
+		freezer.v2Tail.Store(freezer.v2.tail)
 		freezer.v2DurableCoverage.Store(freezer.v2.coverage)
 	}
 	closeOnErr := func() {
@@ -1705,6 +1869,9 @@ func (f *Freezer) AncientNoCopy(kind string, number uint64) ([]byte, error) {
 }
 
 func (f *Freezer) ancientRead(kind string, number uint64, noCopy bool) ([]byte, error) {
+	if f.closed.Load() {
+		return nil, errClosed
+	}
 	if err := f.checkRecoveryErr(); err != nil {
 		return nil, err
 	}
@@ -1714,6 +1881,10 @@ func (f *Freezer) ancientRead(kind string, number uint64, noCopy bool) ([]byte, 
 	}
 	tryReadV2 := func() ([]byte, bool, error) {
 		f.v2Mu.RLock()
+		if f.closed.Load() {
+			f.v2Mu.RUnlock()
+			return nil, true, errClosed
+		}
 		store := f.v2
 		if store == nil {
 			f.v2Mu.RUnlock()
@@ -1740,9 +1911,15 @@ func (f *Freezer) ancientRead(kind string, number uint64, noCopy bool) ([]byte, 
 		if err == nil {
 			return data, nil
 		}
+		if errors.Is(err, errClosed) {
+			return nil, errClosed
+		}
 		// A published segment can overlap V1 until reclamation. Keep the
 		// verified source as a fallback during that rollback window, bounded
 		// by committed head and logical V2 tail.
+		if f.closed.Load() {
+			return nil, errClosed
+		}
 		if number < f.V2Tail() || number >= f.head.Load() || !table.has(number) {
 			return nil, err
 		}
@@ -1751,6 +1928,9 @@ func (f *Freezer) ancientRead(kind string, number uint64, noCopy bool) ([]byte, 
 	// bracket V1 table reads with the v1TruncateGen seqlock, committed f.head,
 	// and logical V2 tail without acquiring blocking writeLock on reads.
 	for {
+		if f.closed.Load() {
+			return nil, errClosed
+		}
 		if err := f.checkRecoveryErr(); err != nil {
 			return nil, err
 		}
@@ -1766,12 +1946,21 @@ func (f *Freezer) ancientRead(kind string, number uint64, noCopy bool) ([]byte, 
 			if data, ok, v2Err := tryReadV2(); ok {
 				return data, v2Err
 			}
+			if f.closed.Load() {
+				return nil, errClosed
+			}
 			return nil, errOutOfBounds
 		}
 		if hook := f.testBeforeV1Retrieve; hook != nil {
 			hook()
 		}
+		if f.closed.Load() {
+			return nil, errClosed
+		}
 		data, err := table.Retrieve(number)
+		if f.closed.Load() {
+			return nil, errClosed
+		}
 		if f.v1TruncateGen.Load() != tGen {
 			if recErr := f.checkRecoveryErr(); recErr != nil {
 				return nil, recErr
@@ -1807,6 +1996,9 @@ func (f *Freezer) ancientRead(kind string, number uint64, noCopy bool) ([]byte, 
 //     but will otherwise return as many items as fit into maxByteSize.
 //   - if maxBytes is not specified, 'count' items will be returned if they are present.
 func (f *Freezer) AncientRange(kind string, start, count, maxBytes uint64) ([][]byte, error) {
+	if f.closed.Load() {
+		return nil, errClosed
+	}
 	if err := f.checkRecoveryErr(); err != nil {
 		return nil, err
 	}
@@ -1827,6 +2019,9 @@ func (f *Freezer) AncientRange(kind string, start, count, maxBytes uint64) ([][]
 		remaining = count
 	)
 	for remaining > 0 {
+		if f.closed.Load() {
+			return nil, errClosed
+		}
 		if err := f.checkRecoveryErr(); err != nil {
 			return nil, err
 		}
@@ -1853,6 +2048,10 @@ func (f *Freezer) AncientRange(kind string, start, count, maxBytes uint64) ([][]
 			pinnedSegs  []*v2SegmentReader
 		)
 		f.v2Mu.RLock()
+		if f.closed.Load() {
+			f.v2Mu.RUnlock()
+			return nil, errClosed
+		}
 		store := f.v2
 		if store != nil && len(store.segments[kind]) > 0 && next < store.coverage {
 			v2Covered = true
@@ -1883,6 +2082,9 @@ func (f *Freezer) AncientRange(kind string, start, count, maxBytes uint64) ([][]
 			if v2Err != nil {
 				if len(output) == 0 {
 					for {
+						if f.closed.Load() {
+							return nil, errClosed
+						}
 						if recErr := f.checkRecoveryErr(); recErr != nil {
 							return nil, recErr
 						}
@@ -1901,7 +2103,13 @@ func (f *Freezer) AncientRange(kind string, start, count, maxBytes uint64) ([][]
 						if hook := f.testBeforeV1Retrieve; hook != nil {
 							hook()
 						}
+						if f.closed.Load() {
+							return nil, errClosed
+						}
 						items, fbErr := table.RetrieveItems(start, min(count, committedHead-start), maxBytes)
+						if f.closed.Load() {
+							return nil, errClosed
+						}
 						if f.v1TruncateGen.Load() != tGen {
 							continue
 						}
@@ -1941,6 +2149,9 @@ func (f *Freezer) AncientRange(kind string, start, count, maxBytes uint64) ([][]
 			runtime.Gosched()
 			continue
 		}
+		if f.closed.Load() {
+			return nil, errClosed
+		}
 		if next < f.V2Tail() {
 			if len(output) > 0 {
 				return output, nil
@@ -1950,6 +2161,10 @@ func (f *Freezer) AncientRange(kind string, start, count, maxBytes uint64) ([][]
 		committedHead := f.head.Load()
 		if next >= committedHead {
 			f.v2Mu.RLock()
+			if f.closed.Load() {
+				f.v2Mu.RUnlock()
+				return nil, errClosed
+			}
 			migrated := f.v2 != nil && f.v2.has(kind, next)
 			f.v2Mu.RUnlock()
 			if migrated {
@@ -1963,8 +2178,14 @@ func (f *Freezer) AncientRange(kind string, start, count, maxBytes uint64) ([][]
 		if hook := f.testBeforeV1Retrieve; hook != nil {
 			hook()
 		}
+		if f.closed.Load() {
+			return nil, errClosed
+		}
 		v1Limit := min(remaining, committedHead-next)
 		suffix, err := table.RetrieveItems(next, v1Limit, remBytes)
+		if f.closed.Load() {
+			return nil, errClosed
+		}
 		if f.v1TruncateGen.Load() != tGen {
 			continue
 		}
@@ -1984,6 +2205,10 @@ func (f *Freezer) AncientRange(kind string, start, count, maxBytes uint64) ([][]
 				// V2 so concurrent range readers neither error nor silently
 				// truncate across the moving V2/V1 boundary.
 				f.v2Mu.RLock()
+				if f.closed.Load() {
+					f.v2Mu.RUnlock()
+					return nil, errClosed
+				}
 				migrated := f.v2 != nil && f.v2.has(kind, next)
 				f.v2Mu.RUnlock()
 				if migrated {
@@ -2056,6 +2281,9 @@ func (f *Freezer) AncientCount(kind string) (uint64, error) {
 // behind the public surface so callers don't have to compose
 // `Ancients()` + `Tail()` themselves.
 func (f *Freezer) HasAncient(kind string, number uint64) (bool, error) {
+	if f.closed.Load() {
+		return false, errClosed
+	}
 	if err := f.checkRecoveryErr(); err != nil {
 		return false, err
 	}
@@ -2069,6 +2297,9 @@ func (f *Freezer) HasAncient(kind string, number uint64) (bool, error) {
 	// false negatives across the transition while hiding expired V2 rows and
 	// uncommitted eager V1 appends.
 	for {
+		if f.closed.Load() {
+			return false, errClosed
+		}
 		if err := f.checkRecoveryErr(); err != nil {
 			return false, err
 		}
@@ -2081,6 +2312,9 @@ func (f *Freezer) HasAncient(kind string, number uint64) (bool, error) {
 			return false, nil
 		}
 		if number < f.head.Load() && table.has(number) {
+			if f.closed.Load() {
+				return false, errClosed
+			}
 			if f.v1TruncateGen.Load() != tGen {
 				continue
 			}
@@ -2094,6 +2328,10 @@ func (f *Freezer) HasAncient(kind string, number uint64) (bool, error) {
 		break
 	}
 	f.v2Mu.RLock()
+	if f.closed.Load() {
+		f.v2Mu.RUnlock()
+		return false, errClosed
+	}
 	hasV2 := f.v2 != nil && f.v2.has(kind, number)
 	f.v2Mu.RUnlock()
 	return hasV2, nil
@@ -2119,16 +2357,13 @@ func (f *Freezer) Tail() (uint64, error) {
 }
 
 // V2Tail is the first non-expired block in the immutable V2 store.
+// Monotonic and preserved across Close() so concurrent readers never observe
+// expired retained V1 copies if f.v2 is detached during shutdown.
 func (f *Freezer) V2Tail() uint64 {
 	if f == nil {
 		return 0
 	}
-	f.v2Mu.RLock()
-	defer f.v2Mu.RUnlock()
-	if f.v2 == nil {
-		return 0
-	}
-	return f.v2.tail
+	return f.v2Tail.Load()
 }
 
 // V1Tail returns the virtual tail of the mutable V1 tables even when an
@@ -2387,7 +2622,7 @@ func (f *Freezer) ModifyAncients(fn func(AncientWriteOp) error) (writeSize int64
 	}
 	if f.hasUnresolvedV2Publication() {
 		durableCov := f.v2DurableCoverage.Load()
-		diskCov, err := durableV2CoverageOnDisk(f.datadir)
+		diskTail, diskCov, err := durableV2StateOnDisk(f.datadir)
 		if err != nil {
 			return 0, fmt.Errorf("inspect unresolved ancient V2 publication before V1 append: %w", err)
 		}
@@ -2398,7 +2633,7 @@ func (f *Freezer) ModifyAncients(fn func(AncientWriteOp) error) (writeSize int64
 		if durableCov > curHead {
 			return 0, fmt.Errorf("unresolved ancient V2 publication through %d blocks V1 append at head %d", durableCov, curHead)
 		}
-		if durableCov <= f.V2Coverage() {
+		if durableCov <= f.V2Coverage() && diskTail <= f.V2Tail() {
 			f.v2PublishPending.Store(false)
 		}
 	}
@@ -2419,12 +2654,12 @@ func (f *Freezer) ModifyAncients(fn func(AncientWriteOp) error) (writeSize int64
 	// Roll back all tables to the starting position in case of error or panic.
 	prevItem := curHead
 	committed := false
+	commitPointPassed := false
 	eagerMarkerAttempted := false
 	eagerMarkerWritten := false
-	eagerMarkerRemoved := false
 	defer func() {
 		f.writeBatch.setBeforeEagerCommit(nil)
-		if !committed {
+		if !committed && !commitPointPassed {
 			// Bracket rollback truncation with v1TruncateGen so concurrent V1
 			// readers never observe partial rollback or reused slots.
 			f.v1TruncateGen.Add(1)
@@ -2446,9 +2681,12 @@ func (f *Freezer) ModifyAncients(fn func(AncientWriteOp) error) (writeSize int64
 			}
 			if eagerMarkerAttempted {
 				if rollbackFailed {
-					// Preserve a durable rollback boundary across restart so
-					// repair() truncates every table back to prevItem.
-					if eagerMarkerRemoved || !eagerMarkerWritten {
+					// When eagerMarkerWritten is true and commitPointPassed is
+					// false, the durable batch-pending.json marker was NEVER
+					// unlinked and remains on disk to drive complete rollback on
+					// reopen. Only write a replacement if the initial save
+					// itself did not complete.
+					if !eagerMarkerWritten {
 						if rewriteErr := f.writePendingBatchMarker(prevItem); rewriteErr != nil {
 							f.recordRecoveryErr(rewriteErr)
 							freezerLog.Error("Freezer pending batch marker restore failed after rollback failure", "index", prevItem, "err", rewriteErr)
@@ -2485,9 +2723,29 @@ func (f *Freezer) ModifyAncients(fn func(AncientWriteOp) error) (writeSize int64
 		return 0, err
 	}
 	if eagerMarkerAttempted {
+		// Two-phase commit barrier for eager batches: durably synchronize EVERY
+		// table through complete `item` BEFORE unlinking batch-pending.json.
+		// - If any table.Sync() or os.Remove(marker) fails, the original durable
+		//   marker stays intact on disk so rollback (or reopen repair) cleanly
+		//   restores complete `prevItem` even if shard rollover or periodic sync
+		//   advanced a table's flushOffset mid-batch.
+		// - Once os.Remove succeeds (removed == true), all tables are already
+		//   durably complete at `item`: if only post-unlink dir sync fails, do
+		//   NOT roll back — latch recoveryErr so live calls fail closed and
+		//   reopen observes either complete `item` or complete `prevItem`, never
+		//   a partially committed batch.
+		for _, table := range f.tables {
+			if syncErr := table.Sync(); syncErr != nil {
+				return 0, syncErr
+			}
+		}
 		removed, clearErr := f.clearPendingBatchMarker()
-		eagerMarkerRemoved = removed
 		if clearErr != nil {
+			if removed {
+				commitPointPassed = true
+				f.recordRecoveryErr(clearErr)
+				return 0, clearErr
+			}
 			return 0, clearErr
 		}
 	}
@@ -2521,14 +2779,17 @@ func (f *Freezer) TruncateHead(items uint64) (uint64, error) {
 		coverage = recorded
 	}
 	if f.hasUnresolvedV2Publication() {
-		durableCoverage, err := durableV2CoverageOnDisk(f.datadir)
+		diskTail, durableCoverage, err := durableV2StateOnDisk(f.datadir)
 		if err != nil {
 			return 0, fmt.Errorf("inspect durable ancient V2 coverage before head truncation: %w", err)
 		}
 		if durableCoverage > coverage {
 			coverage = durableCoverage
 			f.recordDurableV2Coverage(durableCoverage)
-		} else if durableCoverage <= f.V2Coverage() {
+		} else if durableCoverage <= f.V2Coverage() && diskTail <= f.V2Tail() {
+			f.v2PendingTailAdvance = false
+			f.v2PendingTailAdvanceFrom = 0
+			f.v2PendingTailAdvanceTo = 0
 			f.v2PublishPending.Store(false)
 		}
 	}
@@ -2608,7 +2869,7 @@ func (f *Freezer) truncateTailLocked(items uint64) (uint64, error) {
 	installedV2Cov := f.V2Coverage()
 	if f.hasUnresolvedV2Publication() {
 		durableV2Cov := f.v2DurableCoverage.Load()
-		diskV2Cov, err := durableV2CoverageOnDisk(f.datadir)
+		diskTail, diskV2Cov, err := durableV2StateOnDisk(f.datadir)
 		if err != nil {
 			return 0, fmt.Errorf("inspect durable ancient V2 coverage before tail truncation: %w", err)
 		}
@@ -2620,7 +2881,7 @@ func (f *Freezer) truncateTailLocked(items uint64) (uint64, error) {
 			if items > installedV2Cov {
 				return 0, fmt.Errorf("tail truncation %d exceeds installed V2 coverage %d while unresolved V2 publication exists through %d", items, installedV2Cov, durableV2Cov)
 			}
-		} else {
+		} else if diskTail <= f.V2Tail() {
 			f.v2PublishPending.Store(false)
 		}
 	}
@@ -2732,10 +2993,11 @@ func (f *Freezer) expireV2TailLocked(targetTail uint64) (uint64, uint64, int, er
 	if f.v2ExpiredSyncDirs == nil {
 		f.v2ExpiredSyncDirs = make(map[string]struct{})
 	}
+	var unresolvedDiskTail uint64
 	if f.hasUnresolvedV2Publication() {
 		installedCov := f.V2Coverage()
 		durableCov := f.v2DurableCoverage.Load()
-		diskCov, err := durableV2CoverageOnDisk(f.datadir)
+		diskTail, diskCov, err := durableV2StateOnDisk(f.datadir)
 		if err != nil {
 			return 0, 0, 0, fmt.Errorf("inspect unresolved ancient V2 publication before tail expiry: %w", err)
 		}
@@ -2746,7 +3008,13 @@ func (f *Freezer) expireV2TailLocked(targetTail uint64) (uint64, uint64, int, er
 		if durableCov > installedCov {
 			return 0, 0, 0, fmt.Errorf("cannot expire V2 tail while unresolved V2 publication exists through %d (installed %d)", durableCov, installedCov)
 		}
-		f.v2PublishPending.Store(false)
+		unresolvedDiskTail = diskTail
+		if diskTail <= f.V2Tail() {
+			f.v2PendingTailAdvance = false
+			f.v2PendingTailAdvanceFrom = 0
+			f.v2PendingTailAdvanceTo = 0
+			f.v2PublishPending.Store(false)
+		}
 	}
 	f.v2Mu.RLock()
 	store := f.v2
@@ -2759,6 +3027,9 @@ func (f *Freezer) expireV2TailLocked(targetTail uint64) (uint64, uint64, int, er
 	candidateTail, count := store.expiredV2BoundaryLocked(targetTail)
 	f.v2Mu.RUnlock()
 
+	if unresolvedDiskTail > oldTail && candidateTail < unresolvedDiskTail {
+		return oldTail, oldTail, 0, fmt.Errorf("cannot expire V2 tail to %d below unresolved on-disk tail %d", candidateTail, unresolvedDiskTail)
+	}
 	if count == 0 || candidateTail <= oldTail {
 		if oldTail > 0 || len(f.v2ExpiredSyncDirs) > 0 || f.v2ExpiredSyncPending.Load() {
 			if _, err := cleanupExpiredV2FilesWithPending(store.base, oldTail, f.v2ExpiredSyncDirs); err != nil {
@@ -2774,19 +3045,29 @@ func (f *Freezer) expireV2TailLocked(targetTail uint64) (uint64, uint64, int, er
 		}
 		return oldTail, oldTail, 0, nil
 	}
+	f.v2PublishPending.Store(true)
+	f.mutationGeneration.Add(1)
 	if err := writeV2TailState(store.base, v2TailState{
 		Version: v2TailVersion,
 		Tail:    candidateTail,
 		Head:    coverage,
 	}); err != nil {
+		f.v2OrphanTempsDirty.Store(true)
 		return oldTail, oldTail, 0, err
 	}
 	f.v2Mu.Lock()
 	removedReaders, _, err := store.dropExpiredSegmentsLocked(candidateTail)
+	if err == nil {
+		f.v2Tail.Store(store.tail)
+	}
 	f.v2Mu.Unlock()
 	if err != nil {
 		return oldTail, oldTail, 0, err
 	}
+	f.v2PendingTailAdvance = false
+	f.v2PendingTailAdvanceFrom = 0
+	f.v2PendingTailAdvanceTo = 0
+	f.v2PublishPending.Store(false)
 	f.mutationGeneration.Add(1)
 	for _, reader := range removedReaders {
 		_ = reader.Close()
@@ -2827,19 +3108,89 @@ func (f *Freezer) AdvanceExpiredV2Range(from, to uint64) error {
 	}
 	if f.hasUnresolvedV2Publication() {
 		installedCov := f.V2Coverage()
-		durableCov := f.v2DurableCoverage.Load()
-		diskCov, err := durableV2CoverageOnDisk(f.datadir)
-		if err != nil {
-			return fmt.Errorf("inspect unresolved ancient V2 publication before direct expiry: %w", err)
+		base := filepath.Join(f.datadir, "v2")
+		if f.v2PendingTailAdvance && f.v2PendingTailAdvanceFrom == from && f.v2PendingTailAdvanceTo == to {
+			if !f.canAppendV2DirectLocked(from) {
+				return fmt.Errorf("ancient V2: direct expiry at %d requires a fully reclaimed V1 suffix at coverage %d", from, installedCov)
+			}
+			maxManifestCov, err := maxV2ManifestCoverageOnDisk(f.datadir)
+			if err != nil {
+				return fmt.Errorf("inspect ancient V2 manifests before direct expiry retry: %w", err)
+			}
+			if maxManifestCov > from {
+				return fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while unresolved V2 publication exists through %d (installed %d)", from, to, maxManifestCov, installedCov)
+			}
+			tailState, hasTail, err := readV2TailState(base)
+			if err != nil {
+				return fmt.Errorf("inspect ancient V2 tail state before direct expiry retry: %w", err)
+			}
+			if hasTail && tailState.Tail == to && tailState.Head == to {
+				// Retry completing directory durability barriers for the exact
+				// tail.json rename that previously failed before installation.
+				f.v2Mu.RLock()
+				store := f.v2
+				var curTail, curCov uint64
+				if store != nil {
+					curTail, curCov = store.tail, store.coverage
+				}
+				f.v2Mu.RUnlock()
+				if store == nil {
+					return errors.New("ancient V2 store is closed")
+				}
+				if curTail != from || curCov != from {
+					return fmt.Errorf("ancient V2: pending direct expiry [%d,%d) conflicts with live store [%d,%d)", from, to, curTail, curCov)
+				}
+				if err := v2ReconcileSyncDir(base); err != nil {
+					return fmt.Errorf("sync ancient V2 directory for pending tail state: %w", err)
+				}
+				if err := v2ReconcileSyncDir(f.datadir); err != nil {
+					return fmt.Errorf("sync ancient root directory for pending V2 tail state: %w", err)
+				}
+				f.recordDurableV2Coverage(to)
+				f.v2Mu.Lock()
+				store.tail = to
+				store.coverage = to
+				f.v2Tail.Store(to)
+				f.v2Mu.Unlock()
+				f.head.Store(to)
+				f.v2PendingTailAdvance = false
+				f.v2PendingTailAdvanceFrom = 0
+				f.v2PendingTailAdvanceTo = 0
+				f.v2PublishPending.Store(false)
+				f.mutationGeneration.Add(1)
+				if _, err := f.expireTransactionIndexTailLocked(to); err != nil {
+					return err
+				}
+				return nil
+			}
+			if hasTail && (tailState.Head > from || tailState.Tail > from) {
+				f.recordDurableV2Coverage(tailState.Head)
+				return fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while unresolved V2 publication exists through %d (installed %d)", from, to, tailState.Head, installedCov)
+			}
+			// Prior writeV2TailState failed before renaming tail.json; fall
+			// through to execute the clean AdvanceExpiredV2Range path.
+			f.v2PendingTailAdvance = false
+			f.v2PendingTailAdvanceFrom = 0
+			f.v2PendingTailAdvanceTo = 0
+			f.v2PublishPending.Store(false)
+		} else {
+			durableCov := f.v2DurableCoverage.Load()
+			diskCov, err := durableV2CoverageOnDisk(f.datadir)
+			if err != nil {
+				return fmt.Errorf("inspect unresolved ancient V2 publication before direct expiry: %w", err)
+			}
+			if diskCov > durableCov {
+				durableCov = diskCov
+				f.recordDurableV2Coverage(diskCov)
+			}
+			if durableCov > installedCov {
+				return fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while unresolved V2 publication exists through %d (installed %d)", from, to, durableCov, installedCov)
+			}
+			f.v2PendingTailAdvance = false
+			f.v2PendingTailAdvanceFrom = 0
+			f.v2PendingTailAdvanceTo = 0
+			f.v2PublishPending.Store(false)
 		}
-		if diskCov > durableCov {
-			durableCov = diskCov
-			f.recordDurableV2Coverage(diskCov)
-		}
-		if durableCov > installedCov {
-			return fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while unresolved V2 publication exists through %d (installed %d)", from, to, durableCov, installedCov)
-		}
-		f.v2PublishPending.Store(false)
 	}
 	if !f.canAppendV2DirectLocked(from) {
 		return fmt.Errorf("ancient V2: direct expiry at %d requires a fully reclaimed V1 suffix at coverage %d", from, f.V2Coverage())
@@ -2861,20 +3212,29 @@ func (f *Freezer) AdvanceExpiredV2Range(from, to uint64) error {
 			return fmt.Errorf("ancient V2: could not expire retained segments to %d (reached %d)", from, newTail)
 		}
 	}
+	f.v2PendingTailAdvance = true
+	f.v2PendingTailAdvanceFrom = from
+	f.v2PendingTailAdvanceTo = to
 	f.v2PublishPending.Store(true)
+	f.mutationGeneration.Add(1)
 	if err := writeV2TailState(store.base, v2TailState{
 		Version: v2TailVersion,
 		Tail:    to,
 		Head:    to,
 	}); err != nil {
+		f.v2OrphanTempsDirty.Store(true)
 		return err
 	}
 	f.recordDurableV2Coverage(to)
 	f.v2Mu.Lock()
 	store.tail = to
 	store.coverage = to
+	f.v2Tail.Store(to)
 	f.v2Mu.Unlock()
 	f.head.Store(to)
+	f.v2PendingTailAdvance = false
+	f.v2PendingTailAdvanceFrom = 0
+	f.v2PendingTailAdvanceTo = 0
 	f.v2PublishPending.Store(false)
 	f.mutationGeneration.Add(1)
 	if _, err := f.expireTransactionIndexTailLocked(to); err != nil {

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/tronprotocol/go-tron/core/rawdb/etl"
@@ -139,8 +140,7 @@ type V2MigrationResult struct {
 	BudgetExhausted             bool
 }
 
-func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, error) {
-	var result V2MigrationResult
+func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResult, resultErr error) {
 	direct := options.Source != nil
 	f.v2BuildMu.Lock()
 	defer f.v2BuildMu.Unlock()
@@ -321,12 +321,21 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 		return result, fmt.Errorf("ancient V2 coverage %d is not aligned to target %d", start, target)
 	}
 	base := filepath.Join(f.datadir, "v2")
-	removeOrphanV2Temps(base)
+	if f.v2OrphanTempsDirty.Load() {
+		if removeOrphanV2Temps(base) {
+			f.v2OrphanTempsDirty.Store(false)
+		}
+	}
+	defer func() {
+		if resultErr != nil {
+			f.v2OrphanTempsDirty.Store(true)
+		}
+	}()
 	// Only v2BuildMu stays owned during a cooperative handoff so orphan temp
 	// files remain protected while cold readers/pruners/TruncateHead can acquire
 	// tailMutation, v2Migrate, and writeLock without deadlocking. Revalidate
-	// closed state and mutations (including ABA) before any further source I/O
-	// or publication.
+	// closed state and mutations (including ABA and unresolved V2 publications)
+	// before any further source I/O or publication.
 	generation := f.mutationGeneration.Load()
 	var checkpoint func() error
 	if options.CooperativeYield != nil {
@@ -359,7 +368,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 			if err := options.Context.Err(); err != nil {
 				return err
 			}
-			if f.mutationGeneration.Load() != generation || !f.canAppendV2DirectLocked(start) {
+			if f.mutationGeneration.Load() != generation || f.hasUnresolvedV2Publication() || !f.canAppendV2DirectLocked(start) {
 				return errV2LayoutChanged
 			}
 			return nil
@@ -628,6 +637,12 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 			}
 		}
 		if err := f.withRecoveryCheckReadLock(writeLocked, func() error {
+			if (options.Online || result.Segments == 0) && f.hasUnresolvedV2Publication() {
+				return errV2LayoutChanged
+			}
+			if direct && (f.mutationGeneration.Load() != generation || !f.canAppendV2DirectLocked(start)) {
+				return errV2LayoutChanged
+			}
 			f.v2Mu.RLock()
 			err := validateV2StoreTableSet(f.v2, tableSet)
 			f.v2Mu.RUnlock()
@@ -645,6 +660,10 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 			f.v2PublishPending.Store(true)
 			return publishV2Manifest(base, manifest)
 		}); err != nil {
+			if errors.Is(err, errV2LayoutChanged) {
+				cleanupUnpublished()
+				return result, err
+			}
 			return result, fmt.Errorf("publish ancient V2 segment %d: %w", start, err)
 		}
 		end := start + count
@@ -718,6 +737,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 		start = end
 		result.End = end
 		result.Segments++
+		generation = f.mutationGeneration.Load()
 		if options.Progress != nil {
 			progress := V2MigrationProgress{
 				Stage:         "complete",
@@ -750,6 +770,9 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 			}
 			if err := f.withRecoveryCheckReadLock(writeLocked, nil); err != nil {
 				return result, err
+			}
+			if options.Online && f.hasUnresolvedV2Publication() {
+				return result, errV2LayoutChanged
 			}
 			if direct {
 				if !f.canAppendV2DirectLocked(start) {
@@ -815,11 +838,15 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 			f.v2Mu.Lock()
 			oldStore = f.v2
 			f.v2 = newStore
+			f.v2Tail.Store(newStore.tail)
 			if newIndex != nil {
 				oldIndex = f.txIndex
 				f.txIndex = newIndex
 			}
 			f.v2Mu.Unlock()
+			f.v2PendingTailAdvance = false
+			f.v2PendingTailAdvanceFrom = 0
+			f.v2PendingTailAdvanceTo = 0
 			f.v2PublishPending.Store(false)
 			return nil
 		}); err != nil {
@@ -1279,7 +1306,7 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 				_ = diskIndex.Close()
 			}
 		}
-		if f.hasUnresolvedV2Publication() {
+		if f.hasUnresolvedV2Publication() && !f.v2PendingTailAdvance && f.v2DurableCoverage.Load() <= start {
 			f.v2PublishPending.Store(false)
 		}
 		return start, nil
@@ -1294,7 +1321,9 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 	}
 	if newStore.coverage <= start {
 		_ = newStore.Close()
-		f.v2PublishPending.Store(false)
+		if !f.v2PendingTailAdvance && f.v2DurableCoverage.Load() <= start {
+			f.v2PublishPending.Store(false)
+		}
 		return start, nil
 	}
 	if head := f.head.Load(); newStore.coverage > head {
@@ -1325,7 +1354,11 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 		f.v2Mu.Lock()
 		oldStore, oldIndex = f.v2, f.txIndex
 		f.v2, f.txIndex = newStore, newIndex
+		f.v2Tail.Store(newStore.tail)
 		f.v2Mu.Unlock()
+		f.v2PendingTailAdvance = false
+		f.v2PendingTailAdvanceFrom = 0
+		f.v2PendingTailAdvanceTo = 0
 		f.v2PublishPending.Store(false)
 		return nil
 	}); err != nil {
@@ -1366,6 +1399,9 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 		durableCoverage = recorded
 	}
 	if durableCoverage <= start {
+		f.v2PendingTailAdvance = false
+		f.v2PendingTailAdvanceFrom = 0
+		f.v2PendingTailAdvanceTo = 0
 		f.v2PublishPending.Store(false)
 		return start, false, nil
 	}
@@ -1412,8 +1448,12 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 	f.v2Mu.Lock()
 	oldStore, oldIndex := f.v2, f.txIndex
 	f.v2, f.txIndex = newStore, newIndex
+	f.v2Tail.Store(newStore.tail)
 	f.head.Store(expectedEnd)
 	f.v2Mu.Unlock()
+	f.v2PendingTailAdvance = false
+	f.v2PendingTailAdvanceFrom = 0
+	f.v2PendingTailAdvanceTo = 0
 	f.v2PublishPending.Store(false)
 	if oldIndex != nil {
 		_ = oldIndex.Close()
@@ -1485,6 +1525,9 @@ func (f *Freezer) replaceV2Store(store *v2Store) {
 	f.v2Mu.Lock()
 	oldStore := f.v2
 	f.v2 = store
+	if store != nil {
+		f.v2Tail.Store(store.tail)
+	}
 	f.v2Mu.Unlock()
 	if oldStore != nil {
 		_ = oldStore.Close()
@@ -1607,11 +1650,27 @@ func verifyV2SegmentWithCheckpoint(ctx context.Context, path, kind string, start
 	return nil
 }
 
-func removeOrphanV2Temps(base string) {
+var v2OrphanTempWalkCount atomic.Uint64
+
+func removeOrphanV2Temps(base string) bool {
+	v2OrphanTempWalkCount.Add(1)
+	if _, err := os.Stat(base); errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	clean := true
 	_ = filepath.WalkDir(base, func(path string, entry os.DirEntry, err error) error {
-		if err == nil && !entry.IsDir() && strings.HasSuffix(entry.Name(), ".tmp") {
-			_ = os.Remove(path)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				clean = false
+			}
+			return nil
+		}
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".tmp") {
+			if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				clean = false
+			}
 		}
 		return nil
 	})
+	return clean
 }

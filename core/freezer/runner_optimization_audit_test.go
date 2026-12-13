@@ -3,6 +3,7 @@ package freezer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -2620,5 +2621,213 @@ func TestStraddlingTxIndexRunDoesNotRepeatExpireV2TailScansAndPendingCleanupRetr
 	}
 	if fz.V2Tail() != 8 || fz.TransactionIndexTail() != 8 {
 		t.Fatalf("post-advance state: v2Tail=%d txTail=%d, want 8/8", fz.V2Tail(), fz.TransactionIndexTail())
+	}
+}
+
+// opaqueAdapterFreezerStore mimics cmd/gtron/freezer_adapter.go's *freezerStore:
+// it implements FreezerStore + V2DirectAppender + BlockExpiryStore + AncientDatadir
+// WITHOUT forwarding CanAdvanceExpiredV2Range / CanExpireV2Tail / HasUnresolvedV2Publication,
+// verifying that Runner's non-mutating on-disk fallback also protects production adapters.
+type opaqueAdapterFreezerStore struct {
+	rawdb.AncientReader
+	f *rawdbfreezer.Freezer
+}
+
+func (s *opaqueAdapterFreezerStore) ModifyAncients(fn func(rawdb.AncientWriteOp) error) (int64, error) {
+	return s.f.ModifyAncients(fn)
+}
+func (s *opaqueAdapterFreezerStore) TruncateHead(items uint64) (uint64, error) {
+	return s.f.TruncateHead(items)
+}
+func (s *opaqueAdapterFreezerStore) Sync() error                     { return s.f.Sync() }
+func (s *opaqueAdapterFreezerStore) V2Coverage() uint64              { return s.f.V2Coverage() }
+func (s *opaqueAdapterFreezerStore) V2Tail() uint64                  { return s.f.V2Tail() }
+func (s *opaqueAdapterFreezerStore) ExpirableV2Tail(t uint64) uint64 { return s.f.ExpirableV2Tail(t) }
+func (s *opaqueAdapterFreezerStore) Tail() (uint64, error)           { return s.f.Tail() }
+func (s *opaqueAdapterFreezerStore) ExpireV2Tail(t uint64) (uint64, uint64, int, error) {
+	return s.f.ExpireV2Tail(t)
+}
+func (s *opaqueAdapterFreezerStore) AdvanceExpiredV2Range(from, to uint64) error {
+	return s.f.AdvanceExpiredV2Range(from, to)
+}
+func (s *opaqueAdapterFreezerStore) TruncateTail(items uint64) (uint64, error) {
+	return s.f.TruncateTail(items)
+}
+func (s *opaqueAdapterFreezerStore) PruneTailFiles() (uint64, error) { return s.f.PruneTailFiles() }
+func (s *opaqueAdapterFreezerStore) CanAppendV2Direct(start uint64) bool {
+	return s.f.CanAppendV2Direct(start)
+}
+func (s *opaqueAdapterFreezerStore) V1Tail() uint64 { return s.f.V1Tail() }
+func (s *opaqueAdapterFreezerStore) MigrateV2(opts rawdbfreezer.V2MigrationOptions) (rawdbfreezer.V2MigrationResult, error) {
+	return s.f.MigrateV2(opts)
+}
+func (s *opaqueAdapterFreezerStore) AncientDatadir() (string, error) { return s.f.AncientDatadir() }
+func (s *opaqueAdapterFreezerStore) TransactionIndexCoverage() uint64 {
+	return s.f.TransactionIndexCoverage()
+}
+func (s *opaqueAdapterFreezerStore) PublishTransactionIndexRun(r rawdbfreezer.TransactionIndexBuildResult) error {
+	return s.f.PublishTransactionIndexRun(r)
+}
+func (s *opaqueAdapterFreezerStore) CompactTransactionIndexTail() (bool, error) {
+	return s.f.CompactTransactionIndexTail()
+}
+
+func TestRound18_RunnerExpiryFencedDuringUnresolvedDirectV2Publication(t *testing.T) {
+	// Exact P2-2 counterexample:
+	//   1. Direct V2 [0,16) manifest is published on disk, but installation fails
+	//      in BeforeTransactionIndexPublish (live V2Coverage=0, Ancients=0).
+	//   2. Before the next OnePass(), solidified advances so [0,16) becomes
+	//      eligible for direct hot expiry (expireTarget >= 16).
+	//   3. With incompatible V2SegmentBlocks=8 (so recovery fails), OnePass()
+	//      MUST fail closed WITHOUT advancing StageChainBlockExpiry or deleting
+	//      ANY hot derived rows (tx-*, bh-*, bsr-*) or b-*/tib-*!
+	//   4. With matching V2SegmentBlocks=16, OnePass() resolves the pending
+	//      [0,16) direct publication FIRST (V2Coverage=16, Ancients=16), and the
+	//      next OnePass() cleanly expires the retained [0,16) V2 segment!
+	for _, adapterMode := range []string{"directFreezer", "opaqueAdapter"} {
+		t.Run(adapterMode, func(t *testing.T) {
+			fz := newFreezer(t)
+			fc := newFakeChain()
+			t.Cleanup(func() { _ = fc.db.Close() })
+
+			hashes := make(map[uint64]common.Hash)
+			txHashes := make(map[uint64][][32]byte)
+			for n := uint64(0); n <= 32; n++ {
+				h, ths := plantMultiTxBlock(t, fc, n, 2)
+				hashes[n] = h
+				txHashes[n] = ths
+			}
+			// Publish direct [0,16) manifest on disk and fail before tx-index install.
+			injectedFail := errors.New("injected direct [0,16) tx-index prerequisite failure")
+			if _, err := fz.MigrateV2(rawdbfreezer.V2MigrationOptions{
+				Tables:        []string{"bodies", "tx_infos", "state_roots"},
+				SegmentBlocks: 16,
+				FrameBlocks:   4,
+				Online:        true,
+				SourceHead:    16,
+				Source: func(kind string, num uint64) ([]byte, error) {
+					switch kind {
+					case "bodies":
+						b, ok, err := fc.ReadBlockRawStrict(num)
+						if err != nil || !ok {
+							return nil, fmt.Errorf("missing hot body %d: ok=%v err=%v", num, ok, err)
+						}
+						return b, nil
+					case "tx_infos":
+						b, ok, err := fc.ReadTransactionInfosRawStrict(num)
+						if err != nil || !ok {
+							return nil, fmt.Errorf("missing hot tx_infos %d: ok=%v err=%v", num, ok, err)
+						}
+						return b, nil
+					default:
+						return fc.ReadBlockStateRootRaw(hashes[num])
+					}
+				},
+				TransactionIndexEntries: func(num uint64, body []byte) ([]rawdbfreezer.TransactionIndexEntry, error) {
+					out := make([]rawdbfreezer.TransactionIndexEntry, 0, len(txHashes[num]))
+					for idx, th := range txHashes[num] {
+						loc, err := rawdb.EncodeTransactionLocation(num, idx)
+						if err != nil {
+							return nil, err
+						}
+						out = append(out, rawdbfreezer.TransactionIndexEntry{
+							Hash:     th,
+							Location: loc,
+						})
+					}
+					return out, nil
+				},
+				BeforeTransactionIndexPublish: func() error { return injectedFail },
+			}); !errors.Is(err, injectedFail) {
+				t.Fatalf("seed unresolved direct [0,16) err=%v, want %v", err, injectedFail)
+			}
+			if fz.V2Coverage() != 0 || !fz.HasUnresolvedV2Publication() {
+				t.Fatalf("precondition: cov=%d unresolved=%v, want 0/true", fz.V2Coverage(), fz.HasUnresolvedV2Publication())
+			}
+
+			// Advance chain & stages so expireTarget = 32 - 12 = 20 >= 16!
+			fc.setSolidified(32)
+			for _, stage := range []rawdb.StageID{rawdb.StageFinish, rawdb.StageTxLookup, rawdb.StageStateHistoryIndex} {
+				if err := rawdb.WriteStageProgressWithHash(fc.db, stage, 32, hashes[32]); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var store FreezerStore = fz
+			if adapterMode == "opaqueAdapter" {
+				store = &opaqueAdapterFreezerStore{AncientReader: rawdb.NewFreezerReader(fz), f: fz}
+			}
+
+			// Phase 1: mismatched V2SegmentBlocks=8 cannot recover [0,16).
+			// OnePass() MUST fail closed with ZERO mutations to StageChainBlockExpiry
+			// or ANY hot rows in [1,16)!
+			rMismatch := New(fc, store, Config{
+				Enabled:                 true,
+				MarginBlocks:            1,
+				BatchBlocks:             16,
+				V2Enabled:               true,
+				DirectV2:                true,
+				V2SegmentBlocks:         8,
+				V2FrameBlocks:           4,
+				TransactionIndexEnabled: true,
+				BlockExpiryWindow:       12, // solid=32 -> expireTarget=20 >= 16
+				Interval:                time.Hour,
+				SyncActive:              func() bool { return false },
+			})
+			if _, err := rMismatch.OnePass(); err == nil {
+				t.Fatal("expected OnePass with mismatched V2SegmentBlocks=8 over pending [0,16) to fail")
+			}
+			if tail, hasStage, err := rawdb.ReadChainBlockExpiryTail(fc.db); err != nil || hasStage || tail != 0 {
+				t.Fatalf("unresolved direct manifest mutated StageChainBlockExpiry: tail=%d has=%v err=%v, want 0/false/nil", tail, hasStage, err)
+			}
+			hot := rawdb.NewChainDB(fc.db, nil)
+			for n := uint64(1); n < 16; n++ {
+				if _, ok, err := fc.ReadBlockRawStrict(n); err != nil || !ok {
+					t.Fatalf("hot body %d deleted before resolving pending V2 manifest: ok=%v err=%v", n, ok, err)
+				}
+				if num, ok, err := rawdb.ReadBlockNumberStrict(hot, hashes[n]); err != nil || !ok || num != n {
+					t.Fatalf("hot bh-* %d deleted before resolving pending V2 manifest: num=%d ok=%v err=%v", n, num, ok, err)
+				}
+				if _, ok, err := rawdb.ReadBlockStateRootStrict(hot, hashes[n]); err != nil || !ok {
+					t.Fatalf("hot bsr-* %d deleted before resolving pending V2 manifest: ok=%v err=%v", n, ok, err)
+				}
+				for _, th := range txHashes[n] {
+					if num, ok, err := rawdb.ReadTransactionIndexStrict(hot, th[:]); err != nil || !ok || num != n {
+						t.Fatalf("hot tx-* for block %d deleted before resolving pending V2 manifest: num=%d ok=%v err=%v", n, num, ok, err)
+					}
+				}
+			}
+
+			// Phase 2: matching V2SegmentBlocks=16 resolves pending [0,16) cleanly FIRST
+			// (before any expiry), and the post-freeze retained expiry at the end of the
+			// same OnePass then cleanly expires the newly installed [0,16) V2 segment!
+			rMatch := New(fc, store, Config{
+				Enabled:                 true,
+				MarginBlocks:            1,
+				BatchBlocks:             16,
+				V2Enabled:               true,
+				DirectV2:                true,
+				V2SegmentBlocks:         16,
+				V2FrameBlocks:           4,
+				TransactionIndexEnabled: true,
+				BlockExpiryWindow:       12,
+				Interval:                time.Hour,
+				SyncActive:              func() bool { return false },
+			})
+			if _, err := rMatch.OnePass(); err != nil {
+				t.Fatalf("Pass 1 (recover pending [0,16) then expire retained [0,16)): %v", err)
+			}
+			if fz.V2Coverage() != 16 || fz.V2Tail() != 16 || fz.HasUnresolvedV2Publication() {
+				t.Fatalf("post-recovery state: cov=%d tail=%d unresolved=%v, want 16/16/false",
+					fz.V2Coverage(), fz.V2Tail(), fz.HasUnresolvedV2Publication())
+			}
+			if tail, hasStage, err := rawdb.ReadChainBlockExpiryTail(fc.db); err != nil || !hasStage || tail != 16 {
+				t.Fatalf("post-recovery StageChainBlockExpiry tail=%d has=%v err=%v, want 16/true/nil", tail, hasStage, err)
+			}
+			// Retained block 16 must remain intact in hot KV.
+			if _, ok, err := fc.ReadBlockRawStrict(16); err != nil || !ok {
+				t.Fatalf("boundary block 16 missing after recovery+expiry: ok=%v err=%v", ok, err)
+			}
+		})
 	}
 }

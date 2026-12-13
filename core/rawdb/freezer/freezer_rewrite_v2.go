@@ -82,6 +82,27 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 	started := time.Now()
 	result.PhysicalBytesBefore = f.v2TableSize("tx_infos")
 	base := filepath.Join(f.datadir, "v2")
+	installedCov := f.V2Coverage()
+	installedTail := f.V2Tail()
+	if f.hasUnresolvedV2Publication() {
+		durableCov := f.v2DurableCoverage.Load()
+		diskCov, err := durableV2CoverageOnDisk(f.datadir)
+		if err != nil {
+			return result, fmt.Errorf("ancient V2 tx_infos rewrite: inspect unresolved V2 publication: %w", err)
+		}
+		if diskCov > durableCov {
+			durableCov = diskCov
+			f.recordDurableV2Coverage(diskCov)
+		}
+		if durableCov > installedCov {
+			return result, fmt.Errorf("ancient V2 tx_infos rewrite: cannot rewrite while unresolved V2 publication exists through %d (installed %d)", durableCov, installedCov)
+		}
+		if tailState, hasTail, err := readV2TailState(base); err != nil {
+			return result, fmt.Errorf("ancient V2 tx_infos rewrite: inspect V2 tail state: %w", err)
+		} else if hasTail && (tailState.Tail != installedTail || tailState.Head > installedCov) {
+			return result, fmt.Errorf("ancient V2 tx_infos rewrite: unresolved V2 tail state [%d,%d) conflicts with live [%d,%d)", tailState.Tail, tailState.Head, installedTail, installedCov)
+		}
+	}
 	if f.v2RewriteTxInfoSyncPending {
 		if err := f.withRecoveryCheckReadLock(false, func() error {
 			return f.flushPendingRewriteTxInfoDirSync(base)
@@ -94,6 +115,18 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 		return result, err
 	}
 	for _, manifest := range manifests {
+		end := manifest.Start + manifest.Count
+		if end <= installedTail {
+			continue
+		}
+		if end > installedCov {
+			return result, fmt.Errorf("ancient V2 tx_infos rewrite: persisted manifest [%d,%d) exceeds installed V2 coverage %d", manifest.Start, end, installedCov)
+		}
+	}
+	for _, manifest := range manifests {
+		if manifest.Start+manifest.Count <= installedTail {
+			continue
+		}
 		if err := options.Context.Err(); err != nil {
 			return result, err
 		}
@@ -112,7 +145,15 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 					if err != nil {
 						return fmt.Errorf("reload rewritten ancient V2 segment %d: %w", manifest.Start, err)
 					}
+					if newStore.coverage != installedCov || newStore.tail != installedTail {
+						gotTail, gotCov := newStore.tail, newStore.coverage
+						_ = newStore.Close()
+						return fmt.Errorf("reload rewritten ancient V2 segment %d: store bounds [%d,%d) differ from installed [%d,%d)", manifest.Start, gotTail, gotCov, installedTail, installedCov)
+					}
 					f.replaceV2Store(newStore)
+					if !f.v2PendingTailAdvance && f.v2DurableCoverage.Load() <= installedCov {
+						f.v2PublishPending.Store(false)
+					}
 				}
 				return f.removeSupersededTxInfoSegment(base, manifest, oldName)
 			}); err != nil {
@@ -185,7 +226,11 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 			}
 			manifest.TxInfoIDsCompacted = true
 			if err := f.withRecoveryCheckReadLock(false, func() error {
-				return publishV2Manifest(base, manifest)
+				if err := publishV2Manifest(base, manifest); err != nil {
+					f.v2OrphanTempsDirty.Store(true)
+					return err
+				}
+				return nil
 			}); err != nil {
 				return result, fmt.Errorf("publish audited V2 manifest %d: %w", manifest.Start, err)
 			}
@@ -254,6 +299,7 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 			})
 		}()
 		if err != nil {
+			f.v2OrphanTempsDirty.Store(true)
 			_ = os.Remove(newPath)
 			return result, fmt.Errorf("rewrite ancient V2 tx_infos segment %d: %w", manifest.Start, err)
 		}
@@ -267,16 +313,27 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 		manifest.Tables["tx_infos"] = newName
 		manifest.TxInfoIDsCompacted = true
 		if err := f.withRecoveryCheckReadLock(false, func() error {
+			if f.v2DurableCoverage.Load() > installedCov || f.v2PendingTailAdvance {
+				return fmt.Errorf("ancient V2 tx_infos rewrite: unresolved V2 publication blocks manifest commit at %d", manifest.Start)
+			}
 			f.v2PublishPending.Store(true)
 			if err := publishV2Manifest(base, manifest); err != nil {
+				f.v2OrphanTempsDirty.Store(true)
 				return fmt.Errorf("publish rewritten ancient V2 manifest %d: %w", manifest.Start, err)
 			}
 			newStore, err := openV2Store(f.datadir)
 			if err != nil {
 				return fmt.Errorf("reload rewritten ancient V2 segment %d: %w", manifest.Start, err)
 			}
+			if newStore.coverage != installedCov || newStore.tail != installedTail {
+				gotTail, gotCov := newStore.tail, newStore.coverage
+				_ = newStore.Close()
+				return fmt.Errorf("reload rewritten ancient V2 segment %d: store bounds [%d,%d) differ from installed [%d,%d)", manifest.Start, gotTail, gotCov, installedTail, installedCov)
+			}
 			f.replaceV2Store(newStore)
-			f.v2PublishPending.Store(false)
+			if !f.v2PendingTailAdvance && f.v2DurableCoverage.Load() <= installedCov {
+				f.v2PublishPending.Store(false)
+			}
 			if oldName != newName {
 				return f.removeSupersededTxInfoFile(base, oldName, newName)
 			}

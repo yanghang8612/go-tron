@@ -2271,10 +2271,14 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 			}
 		}
 		if _, expErr := r.expireRetainedAncient(uint64(solid), freezeTo); expErr != nil {
-			if !errors.Is(expErr, errRunnerStopping) {
-				r.blockExpiryErrors.Add(1)
+			if errors.Is(expErr, rawdbfreezer.ErrUnresolvedV2Publication) && r.canDeferExpiryForDirectRecovery(freezeFromN, freezeTo) {
+				log.Warn("Deferring retained block expiry until unresolved direct V2 publication is recovered", "from", freezeFromN, "err", expErr)
+			} else {
+				if !errors.Is(expErr, errRunnerStopping) {
+					r.blockExpiryErrors.Add(1)
+				}
+				return 0, expErr
 			}
-			return 0, expErr
 		}
 	}
 	if freezeFromN > 0 {
@@ -2364,11 +2368,20 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 				return 0, expTargetErr
 			}
 			if capExclusive <= expireTarget {
-				expired, expErr := r.expireDirectHotSegment(freezeFromN, capExclusive)
-				if expErr != nil && !errors.Is(expErr, errRunnerStopping) {
-					r.blockExpiryErrors.Add(1)
+				if eligErr := r.checkCanAdvanceExpiredV2Range(freezeFromN, capExclusive); eligErr != nil {
+					if errors.Is(eligErr, rawdbfreezer.ErrUnresolvedV2Publication) {
+						log.Warn("Deferring direct hot expiry until unresolved V2 publication is recovered", "from", freezeFromN, "to", capExclusive, "err", eligErr)
+					} else {
+						r.blockExpiryErrors.Add(1)
+						return 0, eligErr
+					}
+				} else {
+					expired, expErr := r.expireDirectHotSegment(freezeFromN, capExclusive)
+					if expErr != nil && !errors.Is(expErr, errRunnerStopping) {
+						r.blockExpiryErrors.Add(1)
+					}
+					return expired, expErr
 				}
-				return expired, expErr
 			}
 		}
 		if r.cfg.ExternalizeV2ReceiptLogs {
