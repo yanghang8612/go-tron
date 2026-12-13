@@ -2,9 +2,11 @@ package snapshots
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -255,6 +257,12 @@ func isPendingSnapshotOutput(dir, relPath string) bool {
 	return pinned
 }
 
+// errPendingOutputPhysicalCheck identifies a terminal physical-output mismatch
+// (missing file, non-regular entry, or size mismatch) during locked
+// pre-publication verification so waiting callers (such as prepared latest
+// cuts) can invalidate and rebuild instead of retrying a dead cut forever.
+var errPendingOutputPhysicalCheck = errors.New("snapshots: built output failed physical verification")
+
 // verifyPhysicalSegmentRefsExist confirms under manifestPublicationMu that
 // every non-empty output ref physically exists as a regular file of the
 // expected size on disk before manifest publication makes it active.
@@ -265,14 +273,110 @@ func verifyPhysicalSegmentRefsExist(dir string, refs []SegmentRef) error {
 		}
 		info, err := os.Lstat(filepath.Join(dir, ref.Path))
 		if err != nil {
-			return fmt.Errorf("snapshots: built output %q unavailable at publication: %w", ref.Path, err)
+			return fmt.Errorf("%w: %q unavailable at publication: %w", errPendingOutputPhysicalCheck, ref.Path, err)
 		}
 		if !info.Mode().IsRegular() {
-			return fmt.Errorf("snapshots: built output %q is not a regular file", ref.Path)
+			return fmt.Errorf("%w: %q is not a regular file", errPendingOutputPhysicalCheck, ref.Path)
 		}
 		if ref.Size > 0 && uint64(info.Size()) != ref.Size {
-			return fmt.Errorf("snapshots: built output %q size %d does not match expected %d", ref.Path, info.Size(), ref.Size)
+			return fmt.Errorf("%w: %q size %d does not match expected %d", errPendingOutputPhysicalCheck, ref.Path, info.Size(), ref.Size)
 		}
 	}
 	return nil
+}
+
+// syncSnapshotOutputDirHook is the directory-fsync function used for nested
+// segment output directories (trace/, log/, chain/, latest/, history/v8/,
+// epoch dirs). Production always uses syncSnapshotDir; tests may override it
+// to deterministically verify nested-directory durability barriers before
+// manifest publication.
+var syncSnapshotOutputDirHook = syncSnapshotDir
+
+// syncSnapshotOutputDirWithSync durably synchronizes finalAbs's parent
+// directory and any intermediate nested directories up to rootDir so renames
+// inside trace/, log/, chain/, latest/, history/v8/, or epoch subdirectories
+// are crash-durable before manifest publication.
+func syncSnapshotOutputDirWithSync(rootDir, finalAbs string, syncDir func(string) error) error {
+	if syncDir == nil {
+		syncDir = syncSnapshotOutputDirHook
+	}
+	cleanRoot := ""
+	if rootDir != "" {
+		cleanRoot = filepath.Clean(rootDir)
+	}
+	dir := filepath.Clean(filepath.Dir(finalAbs))
+	if dir == "" || dir == "." {
+		return nil
+	}
+	for {
+		if err := syncDir(dir); err != nil {
+			return err
+		}
+		if cleanRoot == "" || dir == cleanRoot {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		rel, err := filepath.Rel(cleanRoot, parent)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			break
+		}
+		dir = parent
+	}
+	return nil
+}
+
+// syncSegmentOutputDirsWithSync durably synchronizes every unique nested output
+// directory (and intermediate ancestors below rootDir) for refs before
+// manifest publication commits rootDir/manifest.json.
+func syncSegmentOutputDirsWithSync(rootDir string, refs []SegmentRef, syncDir func(string) error) error {
+	if syncDir == nil {
+		syncDir = syncSnapshotOutputDirHook
+	}
+	if rootDir == "" {
+		return nil
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	synced := make(map[string]struct{}, 4)
+	for _, ref := range refs {
+		if ref.Path == "" {
+			continue
+		}
+		dir := filepath.Clean(filepath.Dir(filepath.Join(cleanRoot, ref.Path)))
+		for {
+			if dir == "" || dir == "." || dir == cleanRoot {
+				break
+			}
+			if _, done := synced[dir]; done {
+				break
+			}
+			if err := syncDir(dir); err != nil {
+				return err
+			}
+			synced[dir] = struct{}{}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			rel, err := filepath.Rel(cleanRoot, parent)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				break
+			}
+			dir = parent
+		}
+	}
+	return nil
+}
+
+func verifyAndSyncPhysicalSegmentRefs(dir string, refs []SegmentRef) error {
+	return verifyAndSyncPhysicalSegmentRefsWithSync(dir, refs, nil)
+}
+
+func verifyAndSyncPhysicalSegmentRefsWithSync(dir string, refs []SegmentRef, syncDir func(string) error) error {
+	if err := verifyPhysicalSegmentRefsExist(dir, refs); err != nil {
+		return err
+	}
+	return syncSegmentOutputDirsWithSync(dir, refs, syncDir)
 }

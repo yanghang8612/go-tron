@@ -757,7 +757,7 @@ func publishEventLogCompactionManifestWithPendingTrim(dir string, sel eventLogCo
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
 
-	if err := verifyPhysicalSegmentRefsExist(dir, publishRefs); err != nil {
+	if err := verifyAndSyncPhysicalSegmentRefs(dir, publishRefs); err != nil {
 		return nil, 0, err
 	}
 	current, err := loadProductionManifestReadOnly(dir)
@@ -916,19 +916,23 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 		if _, protected := keep[ref.Path]; protected {
 			continue
 		}
-		endDelete, canDelete := beginPendingOutputDelete(dir, ref.Path)
-		if !canDelete {
-			continue
+		if err := func() error {
+			endDelete, canDelete := beginPendingOutputDelete(dir, ref.Path)
+			if !canDelete {
+				return nil
+			}
+			defer endDelete()
+			finishEvict := beginEvictImmutableReadCachesForPath(dir, ref.Path)
+			defer finishEvict()
+			abs := filepath.Join(dir, ref.Path)
+			if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("snapshots: remove obsolete event-log file %q: %w", ref.Path, err)
+			}
+			deleted[ref.Path] = struct{}{}
+			return nil
+		}(); err != nil {
+			return deleted, err
 		}
-		finishEvict := beginEvictImmutableReadCachesForPath(dir, ref.Path)
-		abs := filepath.Join(dir, ref.Path)
-		err := os.Remove(abs)
-		finishEvict()
-		endDelete()
-		if err != nil && !os.IsNotExist(err) {
-			return deleted, fmt.Errorf("snapshots: remove obsolete event-log file %q: %w", ref.Path, err)
-		}
-		deleted[ref.Path] = struct{}{}
 	}
 	return deleted, nil
 }

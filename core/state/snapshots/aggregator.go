@@ -63,14 +63,12 @@ func (a *Aggregator) Build(db AggregatorDB, opts AggregatorBuildOptions) (*Aggre
 	}
 	pending := newPendingOutputScope(a.dir)
 	defer pending.Release()
-	endBuild := beginPendingSnapshotBuild(a.dir)
-	defer endBuild()
-	refs, err := a.BuildSegments(db, opts)
-	if err == nil {
-		pending.PinRefs(refs...)
-	}
-	endBuild()
+	refs, err := a.buildSegmentsWithScope(db, opts, pending)
 	if err != nil {
+		pending.Release()
+		for _, ref := range refs {
+			removeUnreferencedBuiltRoutingFile(a.dir, nil, ref)
+		}
 		return nil, err
 	}
 	pagedCertified := false
@@ -79,6 +77,10 @@ func (a *Aggregator) Build(db AggregatorDB, opts AggregatorBuildOptions) (*Aggre
 	}
 	manifest, err := a.integrateWithOptionsPhysicalCheck(opts.FromTxNum, opts.ToTxNum, refs, &pagedCertified)
 	if err != nil {
+		pending.Release()
+		for _, ref := range refs {
+			removeUnreferencedBuiltRoutingFile(a.dir, nil, ref)
+		}
 		return nil, err
 	}
 	if writer, ok := db.(ethdb.KeyValueWriter); ok {
@@ -90,6 +92,42 @@ func (a *Aggregator) Build(db AggregatorDB, opts AggregatorBuildOptions) (*Aggre
 		Manifest: manifest,
 		Segments: append([]SegmentRef(nil), refs...),
 	}, nil
+}
+
+func (a *Aggregator) buildSegmentsWithScope(db AggregatorDB, opts AggregatorBuildOptions, pending *pendingOutputScope) ([]SegmentRef, error) {
+	refs, err := func() ([]SegmentRef, error) {
+		endBuild := beginPendingSnapshotBuild(a.dir)
+		defer endBuild()
+		built, buildErr := a.buildLatestSegments(db, opts)
+		if buildErr == nil {
+			pending.PinRefs(built...)
+		}
+		return built, buildErr
+	}()
+	if err != nil {
+		return nil, err
+	}
+	registry := DefaultDomainRegistry()
+	for _, cfg := range registry.HistoryConfigs() {
+		if cfg.BuildHistory == nil {
+			return refs, fmt.Errorf("snapshots: history domain %s has no builder", cfg.Dataset)
+		}
+		historyRefs, buildErr := func() ([]SegmentRef, error) {
+			endBuild := beginPendingSnapshotBuild(a.dir)
+			defer endBuild()
+			built, err := cfg.BuildHistory(db, a.dir, opts.FromTxNum, opts.ToTxNum, cfg.HistoryPath(opts.FromTxNum, opts.ToTxNum))
+			if err == nil {
+				pending.PinRefs(built...)
+			}
+			return built, err
+		}()
+		if buildErr != nil {
+			return refs, buildErr
+		}
+		refs = append(refs, historyRefs...)
+	}
+	sortSegments(refs)
+	return refs, nil
 }
 
 func (a *Aggregator) buildLatestSegments(db AggregatorDB, opts AggregatorBuildOptions) ([]SegmentRef, error) {
@@ -291,6 +329,8 @@ func (a *Aggregator) BuildBalanceTracesFromReader(reader rawdb.BalanceTraceReade
 	return a.BuildBalanceTracesFromReaderWithOptions(reader, fromBlock, toBlock, RestoreETLOptions{})
 }
 
+var testBeforeReaderSidecarIntegrateHook func(dir string, ref SegmentRef)
+
 func (a *Aggregator) BuildBalanceTracesFromReaderWithOptions(reader rawdb.BalanceTraceReader, fromBlock, toBlock uint64, opts RestoreETLOptions) (*AggregatorBuildResult, error) {
 	if a == nil || a.dir == "" {
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
@@ -306,6 +346,9 @@ func (a *Aggregator) BuildBalanceTracesFromReaderWithOptions(reader rawdb.Balanc
 	endBuild()
 	if err != nil {
 		return nil, err
+	}
+	if hook := testBeforeReaderSidecarIntegrateHook; hook != nil {
+		hook(a.dir, ref)
 	}
 	visibleStart, visibleEnd := uint64(0), uint64(0)
 	if old, err := LoadProductionManifest(a.dir); err == nil {
@@ -348,6 +391,9 @@ func (a *Aggregator) BuildSectionBloomsFromReaderWithOptions(reader rawdb.Sectio
 	endBuild()
 	if err != nil {
 		return nil, err
+	}
+	if hook := testBeforeReaderSidecarIntegrateHook; hook != nil {
+		hook(a.dir, ref)
 	}
 	visibleStart, visibleEnd := uint64(0), uint64(0)
 	if old, err := LoadProductionManifest(a.dir); err == nil {
@@ -398,7 +444,7 @@ func (a *Aggregator) BuildEventLogsWithBuildOptions(chain *rawdb.ChainDB, fromBl
 		if err := validateEventLogRewriteTarget(current, fromBlock, toBlock); err != nil {
 			return err
 		}
-		return verifyPhysicalSegmentRefsExist(a.dir, refs)
+		return verifyAndSyncPhysicalSegmentRefs(a.dir, refs)
 	})
 	if err != nil {
 		return nil, err
@@ -447,7 +493,7 @@ func (a *Aggregator) BuildEventLogsFromReaderWithBuildOptions(reader rawdb.Event
 		if err := validateEventLogRewriteTarget(current, fromBlock, toBlock); err != nil {
 			return err
 		}
-		return verifyPhysicalSegmentRefsExist(a.dir, refs)
+		return verifyAndSyncPhysicalSegmentRefs(a.dir, refs)
 	})
 	if err != nil {
 		return nil, err
@@ -714,7 +760,7 @@ func (a *Aggregator) BuildDerivedIndexes(db AggregatorDB, fromBlock, toBlock uin
 				return err
 			}
 		}
-		return verifyPhysicalSegmentRefsExist(a.dir, refs)
+		return verifyAndSyncPhysicalSegmentRefs(a.dir, refs)
 	})
 	if err != nil {
 		return nil, err
@@ -801,7 +847,7 @@ func (a *Aggregator) integrateWithOptionsPhysicalCheckValidatedAndSync(visibleSt
 	}
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
-	if err := verifyPhysicalSegmentRefsExist(a.dir, refs); err != nil {
+	if err := verifyAndSyncPhysicalSegmentRefs(a.dir, refs); err != nil {
 		return nil, err
 	}
 	var old *Manifest
@@ -1041,6 +1087,86 @@ func validateEventLogCoveragePreserved(old *Manifest, refs []SegmentRef) error {
 	return nil
 }
 
+// isHistoryCoverageFamilyRef reports whether ref belongs to a cold history
+// range family (history payload, inverted tx index, or history key accessor)
+// whose replacement must cover the full range of any intersected active ref.
+func isHistoryCoverageFamilyRef(ref SegmentRef) bool {
+	if ref.Kind != SegmentHistory && ref.Kind != SegmentInverted && ref.Kind != SegmentAccessor {
+		return false
+	}
+	if IsLatestAccessorRef(ref) {
+		return false
+	}
+	if cfg, ok := DefaultDomainRegistry().ConfigForRef(ref); ok {
+		return cfg.HasHistory
+	}
+	return ref.Kind == SegmentHistory || ref.Kind == SegmentInverted
+}
+
+// validateHistoryCoveragePreserved ensures integrating history refs never
+// retires a wider active history payload/index/accessor segment unless incoming
+// refs of the exact same (dataset, domain, kind) contiguously cover its full
+// [FromTxNum, ToTxNum] span.
+func validateHistoryCoveragePreserved(old *Manifest, refs []SegmentRef) error {
+	if old == nil || len(refs) == 0 {
+		return nil
+	}
+	hasHistory := false
+	for _, cand := range refs {
+		if isHistoryCoverageFamilyRef(cand) {
+			hasHistory = true
+			break
+		}
+	}
+	if !hasHistory {
+		return nil
+	}
+	for _, ref := range old.Segments {
+		if !isHistoryCoverageFamilyRef(ref) {
+			continue
+		}
+		if !segmentOverlapsAnyFamily(ref, refs) {
+			continue
+		}
+		var covering []SegmentRef
+		for _, cand := range refs {
+			if cand.normalizedDataset() == ref.normalizedDataset() &&
+				cand.Domain == ref.Domain &&
+				cand.Kind == ref.Kind &&
+				cand.FromTxNum <= ref.ToTxNum &&
+				ref.FromTxNum <= cand.ToTxNum {
+				covering = append(covering, cand)
+			}
+		}
+		sortSegments(covering)
+		coveredEnd := uint64(0)
+		started := false
+		for _, cand := range covering {
+			if !started {
+				if cand.FromTxNum > ref.FromTxNum {
+					return fmt.Errorf("snapshots: history integration would retire wider active %s/%s [%d,%d] without covering [%d,%d]",
+						ref.normalizedDataset(), ref.Kind, ref.FromTxNum, ref.ToTxNum, ref.FromTxNum, cand.FromTxNum-1)
+				}
+				coveredEnd = cand.ToTxNum
+				started = true
+				continue
+			}
+			if coveredEnd < ^uint64(0) && cand.FromTxNum > coveredEnd+1 {
+				return fmt.Errorf("snapshots: history integration would retire wider active %s/%s [%d,%d] with uncovered gap [%d,%d]",
+					ref.normalizedDataset(), ref.Kind, ref.FromTxNum, ref.ToTxNum, coveredEnd+1, cand.FromTxNum-1)
+			}
+			if cand.ToTxNum > coveredEnd {
+				coveredEnd = cand.ToTxNum
+			}
+		}
+		if !started || coveredEnd < ref.ToTxNum {
+			return fmt.Errorf("snapshots: history integration would retire wider active %s/%s [%d,%d] without covering suffix beyond %d",
+				ref.normalizedDataset(), ref.Kind, ref.FromTxNum, ref.ToTxNum, coveredEnd)
+		}
+	}
+	return nil
+}
+
 func (a *Aggregator) integrateWithManifestModeLocked(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest, pagedDelegationCertified *bool) (*Manifest, error) {
 	return a.integrateWithManifestModeLockedWithSync(visibleStart, visibleEnd, refs, old, pagedDelegationCertified, syncSnapshotDir)
 }
@@ -1056,6 +1182,9 @@ func (a *Aggregator) integrateWithManifestModeLockedWithSync(visibleStart, visib
 		return nil, fmt.Errorf("snapshots: aggregate range [%d,%d] is inverted", visibleStart, visibleEnd)
 	}
 	if err := validateEventLogCoveragePreserved(old, refs); err != nil {
+		return nil, err
+	}
+	if err := validateHistoryCoveragePreserved(old, refs); err != nil {
 		return nil, err
 	}
 	latestCut := uint64(0)

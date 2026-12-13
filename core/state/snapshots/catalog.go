@@ -48,6 +48,7 @@ type snapshotCatalogSignedPayload struct {
 }
 
 var testBeforePublishImmutableCatalogHook func(dir string, manifest *Manifest)
+var testAfterPublishImmutableManifestHook func(dir, manifestPath string)
 
 func PublishSignedSnapshotCatalog(dir string, privateKey ed25519.PrivateKey) (*SnapshotCatalog, error) {
 	if len(privateKey) != ed25519.PrivateKeySize {
@@ -86,18 +87,6 @@ func PublishSignedSnapshotCatalog(dir string, privateKey ed25519.PrivateKey) (*S
 	if err != nil {
 		return nil, err
 	}
-	if hook := testBeforePublishImmutableCatalogHook; hook != nil {
-		hook(dir, manifest)
-	}
-	manifestPublicationMu.Lock()
-	err = verifyPhysicalSegmentRefsExist(dir, manifest.Segments)
-	if err == nil {
-		err = publishImmutableSnapshotManifest(dir, manifestPath, manifestData)
-	}
-	manifestPublicationMu.Unlock()
-	if err != nil {
-		return nil, err
-	}
 	catalog := &SnapshotCatalog{
 		Version:          SnapshotCatalogVersion,
 		PublishedUnix:    time.Now().Unix(),
@@ -114,7 +103,26 @@ func PublishSignedSnapshotCatalog(dir string, privateKey ed25519.PrivateKey) (*S
 		return nil, err
 	}
 	catalog.Signature = hex.EncodeToString(ed25519.Sign(privateKey, payload))
-	if err := writeSnapshotCatalog(dir, catalog); err != nil {
+	if hook := testBeforePublishImmutableCatalogHook; hook != nil {
+		hook(dir, manifest)
+	}
+	// Atomically verify physical segment files, install the immutable published
+	// manifest, and write snapshot-catalog.json under manifestPublicationMu so
+	// concurrent PrunePublishedSnapshotManifests cannot expire manifestPath
+	// before snapshot-catalog.json points to it.
+	manifestPublicationMu.Lock()
+	err = verifyAndSyncPhysicalSegmentRefs(dir, manifest.Segments)
+	if err == nil {
+		err = publishImmutableSnapshotManifest(dir, manifestPath, manifestData)
+	}
+	if err == nil {
+		if hook := testAfterPublishImmutableManifestHook; hook != nil {
+			hook(dir, manifestPath)
+		}
+		err = writeSnapshotCatalog(dir, catalog)
+	}
+	manifestPublicationMu.Unlock()
+	if err != nil {
 		return nil, err
 	}
 	return catalog, nil

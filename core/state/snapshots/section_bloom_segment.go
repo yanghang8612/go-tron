@@ -620,6 +620,9 @@ func (w *sectionBloomSegmentETLWriter) finalize() (SegmentRef, error) {
 		return SegmentRef{}, err
 	}
 	w.tmpName = ""
+	if err := syncSnapshotOutputDirWithSync(w.dir, finalAbs, nil); err != nil {
+		return SegmentRef{}, err
+	}
 	return ref, nil
 }
 

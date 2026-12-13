@@ -88,6 +88,11 @@ func PrunePublishedSnapshotManifests(dir string, retain int, grace time.Duration
 	if grace <= 0 {
 		grace = DefaultPublishedSnapshotGrace
 	}
+	// Coordinate expiration with PublishSignedSnapshotCatalog and
+	// FetchRemoteSnapshot under manifestPublicationMu so an immutable published
+	// manifest can never be removed before snapshot-catalog.json points to it.
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
 	published, err := LoadPublishedSnapshotManifests(dir)
 	if err != nil {
 		return nil, err

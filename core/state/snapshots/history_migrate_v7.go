@@ -65,13 +65,18 @@ func MigrateHistoryV7(dir string, opts HistoryV7MigrationOptions) (*HistoryV7Mig
 		return nil, err
 	}
 	cfg, ok := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
-	if !ok || cfg.CompactHistory == nil {
+	if !ok || (cfg.CompactHistory == nil && cfg.CompactHistoryContext == nil) {
 		return nil, errors.New("snapshots: state-domain-change history compactor is unavailable")
 	}
 	candidates := historyCompactionCandidates(manifest, cfg)
 	historyCount := activeBinaryHistoryCount(manifest, cfg)
 	if len(candidates) != historyCount {
 		return nil, fmt.Errorf("snapshots: found %d active binary history segments but only %d complete history trios", historyCount, len(candidates))
+	}
+	if manifest.HistoryStagingResetEpoch != 0 {
+		// Match compactor.go and cold_builder.go reset-epoch path isolation so
+		// migrated outputs never collide with retired prior-epoch paths.
+		cfg.HistoryPathStem = filepath.Join(fmt.Sprintf("history-staging-epoch-%d", manifest.HistoryStagingResetEpoch), cfg.HistoryPathStem)
 	}
 	started := time.Now()
 	result := &HistoryV7MigrationResult{
@@ -114,33 +119,58 @@ func MigrateHistoryV7(dir string, opts HistoryV7MigrationOptions) (*HistoryV7Mig
 			toTxNum:          candidate.history.ToTxNum,
 			aggregationSteps: candidate.history.effectiveAggregationSteps(),
 		}
+		trioCfg := cfg
+		trioCfg.HistoryPathStem = historyV7MigrationPathStem(cfg.HistoryPathStem, candidate, manifest.Generation)
 		var refs []SegmentRef
 		err = func() error {
-			pending := newPendingOutputScope(dir)
-			defer pending.Release()
-			endBuild := beginPendingSnapshotBuild(dir)
-			defer endBuild()
-			built, buildErr := cfg.CompactHistory(dir, cfg, selection)
-			if buildErr == nil {
-				pending.PinRefs(built...)
+			mctx, releasePending := withPendingOutputScope(ctx, dir)
+			defer releasePending()
+			var built []SegmentRef
+			var buildErr error
+			if trioCfg.CompactHistoryContext != nil {
+				// CompactHistoryContext manages its own inner beginPendingSnapshotBuild
+				// and hands off per-path pins into mctx's scope, avoiding an outer
+				// active-build guard that would suppress inner failure cleanup.
+				built, buildErr = trioCfg.CompactHistoryContext(mctx, dir, trioCfg, selection)
+			} else {
+				built, buildErr = func() ([]SegmentRef, error) {
+					endBuild := beginPendingSnapshotBuild(dir)
+					defer endBuild()
+					out, err := trioCfg.CompactHistory(dir, trioCfg, selection)
+					if err == nil {
+						pendingOutputScopeFromContext(mctx).PinRefs(out...)
+					}
+					return out, err
+				}()
 			}
-			endBuild()
 			if buildErr != nil {
 				return fmt.Errorf("snapshots: rewrite history trio %q: %w", candidate.history.Path, buildErr)
 			}
 			refs = built
+			preCommitValidated := false
 			if _, pubErr := NewAggregator(dir).integrateWithPhysicalCheckValidatedAndSync(
 				selection.fromTxNum,
 				selection.toTxNum,
 				refs,
 				syncSnapshotDir,
 				func(current *Manifest) error {
-					return validateHistoryCompactionTarget(manifest, current, cfg.Dataset, selection, refs)
+					if err := validateHistoryCompactionTarget(manifest, current, trioCfg.Dataset, selection, refs); err != nil {
+						return err
+					}
+					preCommitValidated = true
+					return nil
 				},
 			); pubErr != nil {
-				// Manifest rename may already have committed before a directory-sync
-				// error. Retain every immutable output on publication uncertainty;
-				// deleting it could delete an active (or identical source) artifact.
+				if !preCommitValidated {
+					// Definitive pre-commit rejection (physical check, nested dir
+					// sync, or stale target): release this migration's pins and
+					// clean up unreferenced outputs. Retain outputs only when
+					// manifest publication itself may already have committed.
+					releasePending()
+					for _, ref := range refs {
+						removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+					}
+				}
 				return fmt.Errorf("snapshots: publish rewritten history trio %q: %w", candidate.history.Path, pubErr)
 			}
 			return nil
@@ -188,6 +218,18 @@ func MigrateHistoryV7(dir string, opts HistoryV7MigrationOptions) (*HistoryV7Mig
 	}
 	result.ElapsedSeconds = time.Since(started).Seconds()
 	return result, nil
+}
+
+func historyV7MigrationPathStem(baseStem string, candidate historyCompactionCandidate, generation uint64) string {
+	parent := filepath.Dir(baseStem)
+	base := filepath.Base(baseStem)
+	sourceDir := filepath.ToSlash(filepath.Dir(candidate.history.Path))
+	sub := fmt.Sprintf("v%d", stateDomainChangeBinaryIndexCurrentVersion)
+	stem := filepath.Join(parent, sub, base)
+	if filepath.ToSlash(filepath.Dir(stem)) == sourceDir {
+		stem = filepath.Join(parent, fmt.Sprintf("%s-gen%d", sub, generation+1), base)
+	}
+	return stem
 }
 
 func activeBinaryHistoryCount(manifest *Manifest, cfg DomainCfg) int {

@@ -367,6 +367,9 @@ func writeChainFreezerAccessorSegment(dir string, ref SegmentRef, offsets []uint
 	if err := os.Rename(tmpName, finalAbs); err != nil {
 		return SegmentRef{}, err
 	}
+	if err := syncSnapshotOutputDirWithSync(dir, finalAbs, nil); err != nil {
+		return SegmentRef{}, err
+	}
 	return ref, nil
 }
 

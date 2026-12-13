@@ -261,7 +261,13 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 	if opts.CheckRetired && len(skippedRefs) == 0 {
 		refs = append(refs, manifest.Retired...)
 	}
+	pending := newPendingOutputScope(opts.Dir)
+	defer pending.Release()
+	endBuild := beginPendingSnapshotBuild(opts.Dir)
+	defer endBuild()
+	pending.PinRefs(refs...)
 	files, alreadyPresent, bytes, err := fetchSnapshotSegments(ctx, client, baseURL, opts.Dir, refs, opts.MaxConcurrentDownloads)
+	endBuild()
 	if err != nil {
 		return nil, err
 	}
@@ -296,18 +302,25 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 	}
 
 	// Publish the immutable manifest object before the mutable root view, and
-	// publish the signed catalog last. A crash can leave harmless downloaded
-	// objects behind, but can never expose a local catalog whose manifest has
-	// not reached durable storage yet.
-	if catalog.ManifestPath != ManifestFile {
-		if err := writeSnapshotBytesAtomic(opts.Dir, catalog.ManifestPath, manifestBytes); err != nil {
-			return nil, err
+	// publish the signed catalog last under manifestPublicationMu after
+	// confirming every selected segment exists and its nested output dir is synced.
+	manifestPublicationMu.Lock()
+	err = func() error {
+		if err := verifyAndSyncPhysicalSegmentRefs(opts.Dir, refs); err != nil {
+			return err
 		}
-	}
-	if err := writeSnapshotBytesAtomic(opts.Dir, ManifestFile, manifestBytes); err != nil {
-		return nil, err
-	}
-	if err := writeSnapshotBytesAtomic(opts.Dir, SnapshotCatalogFile, catalogBytes); err != nil {
+		if catalog.ManifestPath != ManifestFile {
+			if err := writeSnapshotBytesAtomic(opts.Dir, catalog.ManifestPath, manifestBytes); err != nil {
+				return err
+			}
+		}
+		if err := writeSnapshotBytesAtomic(opts.Dir, ManifestFile, manifestBytes); err != nil {
+			return err
+		}
+		return writeSnapshotBytesAtomic(opts.Dir, SnapshotCatalogFile, catalogBytes)
+	}()
+	manifestPublicationMu.Unlock()
+	if err != nil {
 		return nil, err
 	}
 

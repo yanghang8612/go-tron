@@ -1007,13 +1007,13 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 		hasMeta := len(c.metaEntries) > 0
 		hasSys := len(c.sysEntries) > 0
 		c.accPageMu.Lock()
-		hasAccPages := len(c.accDirPages.items) > 0 || len(c.accLeafPages.items) > 0
+		hasAccPages := (c.accDirPages != nil && len(c.accDirPages.items) > 0) || (c.accLeafPages != nil && len(c.accLeafPages.items) > 0)
 		c.accPageMu.Unlock()
 		c.storPageMu.Lock()
-		hasStorPages := len(c.storDirPages.items) > 0 || len(c.storLeafPages.items) > 0
+		hasStorPages := (c.storDirPages != nil && len(c.storDirPages.items) > 0) || (c.storLeafPages != nil && len(c.storLeafPages.items) > 0)
 		c.storPageMu.Unlock()
 		c.auxPageMu.Lock()
-		hasAuxPages := len(c.auxDirPages.items) > 0 || len(c.auxLeafPages.items) > 0
+		hasAuxPages := (c.auxDirPages != nil && len(c.auxDirPages.items) > 0) || (c.auxLeafPages != nil && len(c.auxLeafPages.items) > 0)
 		c.auxPageMu.Unlock()
 		hasAcc := len(c.accEntries) > 0 || hasAccPages
 		hasStor := len(c.storEntries) > 0 || hasStorPages

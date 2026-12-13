@@ -656,6 +656,9 @@ func writeChainIndexSegment(dir string, ref SegmentRef, blocks []chainIndexBlock
 	if err := os.Rename(tmpName, finalAbs); err != nil {
 		return SegmentRef{}, err
 	}
+	if err := syncSnapshotOutputDirWithSync(dir, finalAbs, nil); err != nil {
+		return SegmentRef{}, err
+	}
 	return ref, nil
 }
 
@@ -731,6 +734,9 @@ func writeChainIndexSegmentFromETL(dir string, ref SegmentRef, collector *etl.Co
 		return SegmentRef{}, err
 	}
 	if err := os.Rename(tmpName, finalAbs); err != nil {
+		return SegmentRef{}, err
+	}
+	if err := syncSnapshotOutputDirWithSync(dir, finalAbs, nil); err != nil {
 		return SegmentRef{}, err
 	}
 	return ref, nil

@@ -179,13 +179,49 @@ type historyStagingManifestIndexKey struct {
 	generation uint64
 	published  int64
 	segments   int
+	digest     [32]byte
+}
+
+func historyStagingManifestActiveDigest(manifest *Manifest) [32]byte {
+	h := sha256.New()
+	var buf [8]byte
+	writeU64 := func(v uint64) {
+		binary.BigEndian.PutUint64(buf[:], v)
+		h.Write(buf[:])
+	}
+	writeStr := func(s string) {
+		writeU64(uint64(len(s)))
+		h.Write([]byte(s))
+	}
+	writeU64(manifest.HistoryStagingResetEpoch)
+	writeU64(uint64(len(manifest.Segments)))
+	for _, ref := range manifest.Segments {
+		writeStr(string(ref.normalizedDataset()))
+		writeU64(uint64(ref.Domain))
+		writeStr(string(ref.Kind))
+		writeU64(ref.FromTxNum)
+		writeU64(ref.ToTxNum)
+		writeU64(ref.effectiveAggregationSteps())
+		writeStr(ref.Path)
+		writeU64(ref.Size)
+		writeStr(ref.Checksum)
+	}
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return sum
 }
 
 func historyStagingManifestTrioIndex(dir string, manifest *Manifest) (map[[32]byte][3]SegmentRef, error) {
 	if manifest == nil {
 		return nil, errors.New("snapshots: missing staging manifest")
 	}
-	key := historyStagingManifestIndexKey{dir, manifest.Generation, manifest.PublishedUnix, len(manifest.Segments)}
+	key := historyStagingManifestIndexKey{
+		dir:        dir,
+		generation: manifest.Generation,
+		published:  manifest.PublishedUnix,
+		segments:   len(manifest.Segments),
+		digest:     historyStagingManifestActiveDigest(manifest),
+	}
 	historyStagingPinnedProofCache.Lock()
 	index := historyStagingPinnedProofCache.indexes[key]
 	historyStagingPinnedProofCache.Unlock()

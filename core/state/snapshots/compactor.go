@@ -108,6 +108,8 @@ const (
 	historyCompactionOutputStreaming
 )
 
+var testBeforeCompactionIntegrateHook func(dir string)
+
 // CompactHistoryDomain merges the frontmost continuous run of binary history
 // segments for a registered history domain and publishes the replacement refs.
 func CompactHistoryDomain(dir string, dataset SegmentDataset, cfg CompactionConfig) (HistoryCompactionResult, error) {
@@ -395,12 +397,11 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 				if !bound.ready {
 					return errors.New("snapshots: history staging cold dependencies not reconciled")
 				}
-				// Mark staging cold dependencies unready BEFORE attempting manifest
-				// publication so a post-rename syncDir failure cannot leave
-				// bound.ready == true alongside the newly visible merged manifest.
-				bound.ready = false
 				stagingBinding = bound
 			}
+		}
+		if hook := testBeforeCompactionIntegrateHook; hook != nil {
+			hook(dir)
 		}
 		mergedManifest, err := NewAggregator(dir).integrateWithPhysicalCheckValidatedAndSync(
 			selection.fromTxNum,
@@ -408,7 +409,23 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 			refs,
 			syncDir,
 			func(current *Manifest) error {
-				return validateHistoryCompactionTarget(manifest, current, historyCfg.Dataset, selection, refs)
+				// Reject if a first-time staging binding appeared after our
+				// pre-lock check so compaction never publishes unreconciled state.
+				if historyCfg.Dataset == SegmentDatasetStateDomainChange && stagingBinding == nil && historyStagingColdRetentionActive(dir) {
+					return errors.New("snapshots: history staging cold binding registered concurrently during compaction")
+				}
+				if err := validateHistoryCompactionTarget(manifest, current, historyCfg.Dataset, selection, refs); err != nil {
+					return err
+				}
+				// Mark staging cold dependencies unready ONLY AFTER every
+				// definitive pre-publication validation has succeeded (still
+				// holding bound.mu -> manifestPublicationMu, right before
+				// manifest commit) so a rejected stale compaction preserves
+				// staging readiness while uncertain post-rename failures fail closed.
+				if stagingBinding != nil {
+					stagingBinding.ready = false
+				}
+				return nil
 			},
 		)
 		if err != nil {
@@ -961,39 +978,41 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 			if _, ok := keep[ref.Path]; ok {
 				continue
 			}
-			endDelete, canDelete := beginPendingOutputDelete(dir, ref.Path)
-			if !canDelete {
-				continue
-			}
-			if staging && ref.NormalizedDataset() == SegmentDatasetStateDomainChange {
-				id, known := retiredIDs[ref.Path]
-				if !known {
-					endDelete()
-					continue
+			if err := func() error {
+				endDelete, canDelete := beginPendingOutputDelete(dir, ref.Path)
+				if !canDelete {
+					return nil
 				}
-				removed, err := binding.manager.WithColdGCLease(id, func() error {
-					finishEvict := beginEvictImmutableReadCachesForPath(dir, ref.Path)
-					defer finishEvict()
-					if err := os.Remove(filepath.Join(dir, ref.Path)); err != nil && !os.IsNotExist(err) {
-						return err
+				defer endDelete()
+				if staging && ref.NormalizedDataset() == SegmentDatasetStateDomainChange {
+					id, known := retiredIDs[ref.Path]
+					if !known {
+						return nil
+					}
+					removed, err := binding.manager.WithColdGCLease(id, func() error {
+						finishEvict := beginEvictImmutableReadCachesForPath(dir, ref.Path)
+						defer finishEvict()
+						if err := os.Remove(filepath.Join(dir, ref.Path)); err != nil && !os.IsNotExist(err) {
+							return err
+						}
+						return nil
+					})
+					if err != nil {
+						return fmt.Errorf("snapshots: remove obsolete segment %q: %w", ref.Path, err)
+					}
+					if !removed {
+						return nil
 					}
 					return nil
-				})
-				endDelete()
-				if err != nil {
+				}
+				finishEvict := beginEvictImmutableReadCachesForPath(dir, ref.Path)
+				defer finishEvict()
+				if err := os.Remove(filepath.Join(dir, ref.Path)); err != nil && !os.IsNotExist(err) {
 					return fmt.Errorf("snapshots: remove obsolete segment %q: %w", ref.Path, err)
 				}
-				if !removed {
-					continue
-				}
-				continue
-			}
-			finishEvict := beginEvictImmutableReadCachesForPath(dir, ref.Path)
-			err := os.Remove(filepath.Join(dir, ref.Path))
-			finishEvict()
-			endDelete()
-			if err != nil && !os.IsNotExist(err) {
-				return fmt.Errorf("snapshots: remove obsolete segment %q: %w", ref.Path, err)
+				return nil
+			}(); err != nil {
+				return err
 			}
 		}
 	}

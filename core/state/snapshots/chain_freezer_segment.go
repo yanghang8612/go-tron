@@ -233,6 +233,9 @@ func buildChainFreezerSegmentFromAncient(reader rawdb.AncientReader, dir, relPat
 	if err := os.Rename(tmpName, finalAbs); err != nil {
 		return SegmentRef{}, err
 	}
+	if err := syncSnapshotOutputDirWithSync(dir, finalAbs, nil); err != nil {
+		return SegmentRef{}, err
+	}
 	return ref, nil
 }
 

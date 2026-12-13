@@ -997,6 +997,9 @@ func finalizeStateDomainChangeHistoryFileWithMetadata(dir string, ref SegmentRef
 
 // publishStateDomainChangeBinaryFinal renames src into its final (optionally
 // content-addressed) path and stamps the ref's path/size/checksum.
+// For non-content-addressed companions (e.g. .idx / .kv), it refuses to
+// overwrite an existing destination whose bytes differ so live or published
+// immutable companions are never mutated in place before manifest publication.
 func publishStateDomainChangeBinaryFinal(dir string, ref SegmentRef, src string, size uint64, checksum string, contentAddress bool) (SegmentRef, error) {
 	finalRel := ref.Path
 	if contentAddress {
@@ -1007,13 +1010,86 @@ func publishStateDomainChangeBinaryFinal(dir string, ref SegmentRef, src string,
 		}
 		finalRel = filepath.ToSlash(rel)
 	}
-	if err := publishStateDomainChangeBinaryTemp(src, filepath.Join(dir, finalRel)); err != nil {
+	finalAbs := filepath.Join(dir, finalRel)
+	if !contentAddress {
+		if info, err := os.Lstat(finalAbs); err == nil {
+			if !info.Mode().IsRegular() {
+				return SegmentRef{}, fmt.Errorf("snapshots: refusing to overwrite non-regular companion destination %q", finalRel)
+			}
+			existingSize, existingChecksum, metaErr := stateDomainChangeBinaryFileMetadata(finalAbs)
+			if metaErr != nil {
+				return SegmentRef{}, fmt.Errorf("snapshots: inspect existing companion %q before finalize: %w", finalRel, metaErr)
+			}
+			if existingSize != size || existingChecksum != checksum {
+				if isProtectedImmutableCompanionPath(dir, finalRel) {
+					return SegmentRef{}, fmt.Errorf("snapshots: refusing to overwrite immutable companion %q with different bytes (existing size=%d checksum=%s, new size=%d checksum=%s)",
+						finalRel, existingSize, existingChecksum, size, checksum)
+				}
+			} else {
+				if err := syncSnapshotOutputDirWithSync(dir, finalAbs, nil); err != nil {
+					return SegmentRef{}, err
+				}
+				_ = os.Remove(src)
+				ref.Path = finalRel
+				ref.Size = size
+				ref.Checksum = checksum
+				return ref, nil
+			}
+		} else if !os.IsNotExist(err) {
+			return SegmentRef{}, err
+		}
+	}
+	if err := publishStateDomainChangeBinaryTemp(src, finalAbs); err != nil {
+		return SegmentRef{}, err
+	}
+	if err := syncSnapshotOutputDirWithSync(dir, finalAbs, nil); err != nil {
 		return SegmentRef{}, err
 	}
 	ref.Path = finalRel
 	ref.Size = size
 	ref.Checksum = checksum
 	return ref, nil
+}
+
+// isProtectedImmutableCompanionPath reports whether relPath is referenced by
+// the live production manifest, any retained published snapshot generation, or
+// any active build/pending reservation. Fails closed on metadata read errors.
+func isProtectedImmutableCompanionPath(dir, relPath string) bool {
+	manifestHasPath := func(m *Manifest) bool {
+		if m == nil {
+			return false
+		}
+		for _, existing := range m.Segments {
+			if existing.Path == relPath {
+				return true
+			}
+		}
+		for _, existing := range m.Retired {
+			if existing.Path == relPath {
+				return true
+			}
+		}
+		return false
+	}
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
+	if current, err := loadProductionManifestReadOnly(dir); err == nil {
+		if manifestHasPath(current) {
+			return true
+		}
+	} else if !os.IsNotExist(err) {
+		return true
+	}
+	published, err := LoadPublishedSnapshotManifests(dir)
+	if err != nil {
+		return true
+	}
+	for _, generation := range published {
+		if manifestHasPath(generation.Manifest) {
+			return true
+		}
+	}
+	return isPendingSnapshotOutput(dir, relPath)
 }
 
 func writeCompactedStateDomainChangeBinaryFiles(ctx context.Context, dir string, cfg DomainCfg, selection historyCompactionSelection, sources []stateDomainChangeBinaryCompactionSource, progress *historyCompactionProgress) (segRef SegmentRef, idxRef SegmentRef, accessorRef SegmentRef, err error) {

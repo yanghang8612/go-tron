@@ -375,6 +375,9 @@ func writeLatestBinarySegmentWithCompanionsContext(ctx context.Context, dir stri
 	if err := os.Rename(tmpName, finalAbs); err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
+	if err := syncSnapshotOutputDirWithSync(dir, finalAbs, nil); err != nil {
+		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
+	}
 	rel, err := filepath.Rel(dir, finalAbs)
 	if err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
@@ -1123,6 +1126,9 @@ func writeLatestBinaryAccessorFromOffsetsFileContext(ctx context.Context, dir st
 	if err := os.Rename(tmpName, abs); err != nil {
 		return SegmentRef{}, err
 	}
+	if err := syncSnapshotOutputDirWithSync(dir, abs, nil); err != nil {
+		return SegmentRef{}, err
+	}
 	return accessorRef, nil
 }
 
@@ -1258,6 +1264,9 @@ func writeLatestBinaryBTreeFromTempFilesContext(ctx context.Context, dir string,
 		return SegmentRef{}, err
 	}
 	if err := os.Rename(tmpName, abs); err != nil {
+		return SegmentRef{}, err
+	}
+	if err := syncSnapshotOutputDirWithSync(dir, abs, nil); err != nil {
 		return SegmentRef{}, err
 	}
 	return btreeRef, nil

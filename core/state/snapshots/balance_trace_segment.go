@@ -182,7 +182,9 @@ func BuildBalanceTraceSegmentFromReaderWithOptions(reader rawdb.BalanceTraceRead
 	return writeBalanceTraceSegmentFromReader(reader, dir, ref, blockCount, accountCount, collector)
 }
 
-var balanceTracePreRenameValidate = checkBalanceTraceSegmentFile
+var balanceTracePreRenameValidate = func(absPath string, ref SegmentRef) error {
+	return checkBalanceTraceSegmentFile(absPath, ref, true)
+}
 
 func CheckBalanceTraceSegment(dir string, ref SegmentRef) error {
 	if err := validateBalanceTraceRef(ref); err != nil {
@@ -191,10 +193,10 @@ func CheckBalanceTraceSegment(dir string, ref SegmentRef) error {
 	if err := checkSegmentFileMetadata(dir, ref, false); err != nil {
 		return err
 	}
-	return checkBalanceTraceSegmentFile(filepath.Join(dir, ref.Path), ref)
+	return checkBalanceTraceSegmentFile(filepath.Join(dir, ref.Path), ref, false)
 }
 
-func checkBalanceTraceSegmentFile(absPath string, ref SegmentRef) error {
+func checkBalanceTraceSegmentFile(absPath string, ref SegmentRef, requireSize bool) error {
 	if err := validateBalanceTraceRef(ref); err != nil {
 		return err
 	}
@@ -210,7 +212,7 @@ func checkBalanceTraceSegmentFile(absPath string, ref SegmentRef) error {
 	if !stat.Mode().IsRegular() {
 		return fmt.Errorf("snapshots: balance trace segment %q is not a regular file", ref.Path)
 	}
-	if uint64(stat.Size()) != ref.Size {
+	if (requireSize || ref.Size != 0) && uint64(stat.Size()) != ref.Size {
 		return fmt.Errorf("snapshots: balance trace segment %q size %d, want %d", ref.Path, stat.Size(), ref.Size)
 	}
 	header, err := readBalanceTraceHeader(file)
@@ -595,6 +597,9 @@ func writeBalanceTraceSegment(dir string, ref SegmentRef, blockCount, accountCou
 		return SegmentRef{}, err
 	}
 	if err := os.Rename(tmpName, finalAbs); err != nil {
+		return SegmentRef{}, err
+	}
+	if err := syncSnapshotOutputDirWithSync(dir, finalAbs, nil); err != nil {
 		return SegmentRef{}, err
 	}
 	return ref, nil

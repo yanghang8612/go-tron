@@ -174,17 +174,25 @@ func pruneRetiredHistoryRoutingContext(ctx context.Context, dir string, cursor r
 		if err := contextError(ctx); err != nil {
 			return result, err
 		}
-		endDelete, canDelete := beginPendingOutputDelete(dir, path)
-		if !canDelete {
-			result.Deferred = true
-			continue
-		}
-		finishEvict := beginEvictImmutableReadCachesForPath(dir, path)
-		e = os.Remove(full)
-		finishEvict()
-		endDelete()
+		deleted, e := func() (bool, error) {
+			endDelete, canDelete := beginPendingOutputDelete(dir, path)
+			if !canDelete {
+				return false, nil
+			}
+			defer endDelete()
+			finishEvict := beginEvictImmutableReadCachesForPath(dir, path)
+			defer finishEvict()
+			if err := os.Remove(full); err != nil {
+				return false, err
+			}
+			return true, nil
+		}()
 		if e != nil {
 			return result, e
+		}
+		if !deleted {
+			result.Deferred = true
+			continue
 		}
 		result.FilesDeleted++
 		result.BytesDeleted += ref.Size
@@ -349,8 +357,21 @@ func removeUnreferencedBuiltRoutingFile(dir string, manifest *Manifest, ref Segm
 	if manifestReferencesPath(manifest, ref.Path) {
 		return
 	}
+	// Require exclusive history retirement admission before inspecting/unlinking
+	// so pinned historical readers (PinHistoryReadView) cannot lose files after
+	// a complete-manifest replacement. Preserves historyRetirement -> manifestPublicationMu.
+	releaseRetirement, acquired := tryHistoryRetirement()
+	if !acquired {
+		return
+	}
+	defer releaseRetirement()
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
+	// Confirm root manifest directory durability before trusting a visible
+	// replacement manifest's absence of ref.Path.
+	if err := syncSnapshotDir(dir); err != nil {
+		return
+	}
 	if current, err := loadProductionManifestReadOnly(dir); err == nil {
 		if manifestReferencesPath(current, ref.Path) {
 			return
@@ -591,19 +612,27 @@ func CleanupOrphanRoutingFiles(ctx context.Context, dir string, olderThan time.D
 			!os.SameFile(manifestInfoBefore, manifestInfoAfter) || manifestInfoBefore.Size() != manifestInfoAfter.Size() || !manifestInfoBefore.ModTime().Equal(manifestInfoAfter.ModTime()) {
 			return result, nil
 		}
-		endDelete, canDelete := beginPendingOutputDelete(dir, rel)
-		if !canDelete {
-			continue
-		}
-		finishEvict := beginEvictImmutableReadCachesForPath(dir, rel)
-		e = os.Remove(full)
-		finishEvict()
-		endDelete()
-		if e != nil {
-			if os.IsNotExist(e) {
-				continue
+		deleted, e := func() (bool, error) {
+			endDelete, canDelete := beginPendingOutputDelete(dir, rel)
+			if !canDelete {
+				return false, nil
 			}
+			defer endDelete()
+			finishEvict := beginEvictImmutableReadCachesForPath(dir, rel)
+			defer finishEvict()
+			if err := os.Remove(full); err != nil {
+				if os.IsNotExist(err) {
+					return false, nil
+				}
+				return false, err
+			}
+			return true, nil
+		}()
+		if e != nil {
 			return result, e
+		}
+		if !deleted {
+			continue
 		}
 		result.Files++
 		result.Bytes += ref.Size

@@ -215,64 +215,66 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 			result.FilesSkippedPublished++
 			continue
 		}
-		endDelete, canDelete := beginPendingOutputDelete(dir, file.Path)
-		if !canDelete {
-			result.DeferredForReaders = true
-			continue
-		}
-		if staging {
-			if _, isHistory := stateHistoryPaths[file.Path]; isHistory {
-				id, known := retiredIDs[file.Path]
-				if !known {
-					endDelete()
-					result.DeferredForStaging = true
-					continue
-				}
-				var missing bool
-				removed, err := binding.manager.WithColdGCLease(id, func() error {
-					finishEvict := beginEvictImmutableReadCachesForPath(dir, file.Path)
-					defer finishEvict()
-					if err := os.Remove(filepath.Join(dir, file.Path)); err != nil {
-						if os.IsNotExist(err) {
-							missing = true
-							return nil
-						}
-						return err
+		if err := func() error {
+			endDelete, canDelete := beginPendingOutputDelete(dir, file.Path)
+			if !canDelete {
+				result.DeferredForReaders = true
+				return nil
+			}
+			defer endDelete()
+			if staging {
+				if _, isHistory := stateHistoryPaths[file.Path]; isHistory {
+					id, known := retiredIDs[file.Path]
+					if !known {
+						result.DeferredForStaging = true
+						return nil
 					}
+					var missing bool
+					removed, err := binding.manager.WithColdGCLease(id, func() error {
+						finishEvict := beginEvictImmutableReadCachesForPath(dir, file.Path)
+						defer finishEvict()
+						if err := os.Remove(filepath.Join(dir, file.Path)); err != nil {
+							if os.IsNotExist(err) {
+								missing = true
+								return nil
+							}
+							return err
+						}
+						return nil
+					})
+					if err != nil {
+						return fmt.Errorf("snapshots: remove retired segment %q: %w", file.Path, err)
+					}
+					if missing {
+						result.FilesMissing++
+						return nil
+					}
+					if !removed {
+						result.DeferredForStaging = true
+						return nil
+					}
+					result.FilesDeleted++
+					result.BytesDeleted += file.Size
+					result.DeletedPaths = append(result.DeletedPaths, file.Path)
 					return nil
-				})
-				endDelete()
-				if err != nil {
-					return result, fmt.Errorf("snapshots: remove retired segment %q: %w", file.Path, err)
 				}
-				if missing {
+			}
+			finishEvict := beginEvictImmutableReadCachesForPath(dir, file.Path)
+			defer finishEvict()
+			if err := os.Remove(filepath.Join(dir, file.Path)); err != nil {
+				if os.IsNotExist(err) {
 					result.FilesMissing++
-					continue
+					return nil
 				}
-				if !removed {
-					result.DeferredForStaging = true
-					continue
-				}
-				result.FilesDeleted++
-				result.BytesDeleted += file.Size
-				result.DeletedPaths = append(result.DeletedPaths, file.Path)
-				continue
+				return fmt.Errorf("snapshots: remove retired segment %q: %w", file.Path, err)
 			}
+			result.FilesDeleted++
+			result.BytesDeleted += file.Size
+			result.DeletedPaths = append(result.DeletedPaths, file.Path)
+			return nil
+		}(); err != nil {
+			return result, err
 		}
-		finishEvict := beginEvictImmutableReadCachesForPath(dir, file.Path)
-		err := os.Remove(filepath.Join(dir, file.Path))
-		finishEvict()
-		endDelete()
-		if err != nil {
-			if os.IsNotExist(err) {
-				result.FilesMissing++
-				continue
-			}
-			return result, fmt.Errorf("snapshots: remove retired segment %q: %w", file.Path, err)
-		}
-		result.FilesDeleted++
-		result.BytesDeleted += file.Size
-		result.DeletedPaths = append(result.DeletedPaths, file.Path)
 	}
 	return result, nil
 }
