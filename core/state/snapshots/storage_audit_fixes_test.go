@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -499,8 +500,21 @@ func TestStorage13_SingleflightPanicDoesNotDeadlockWaiters(t *testing.T) {
 			waiterErr <- err
 		}()
 
-		// Give waiter a moment to attach to r.inflight[0], then release leader to panic.
-		time.Sleep(15 * time.Millisecond)
+		// Wait deterministically until the waiter registers on r.inflight[0].
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			r.mu.Lock()
+			joined := r.inflight[0] != nil && r.inflight[0].shared
+			r.mu.Unlock()
+			if joined {
+				break
+			}
+			if time.Now().After(deadline) {
+				close(wrapper.release)
+				t.Fatal("waiter did not join compressed-block inflight decode")
+			}
+			runtime.Gosched()
+		}
 		close(wrapper.release)
 
 		select {
@@ -728,7 +742,7 @@ func TestStorage14_HTTPServer404RateLimitAndPromptCatalogRefresh(t *testing.T) {
 func buildTestEventLogV5SegmentWithData(t *testing.T, dir, relPath string, baseBlock uint64, rowCount int) SegmentRef {
 	t.Helper()
 	rows := make([]EventLog, 0, rowCount)
-	addr := common.BytesToAddress(eventLogTestAddress(byte(baseBlock % 200 + 1)))
+	addr := common.BytesToAddress(eventLogTestAddress(byte(baseBlock%200 + 1)))
 	rawAddr := eventLogV3PayloadAddress(addr)
 	for i := 0; i < rowCount; i++ {
 		block := baseBlock + uint64(i/10)
@@ -1406,4 +1420,417 @@ func BenchmarkHashedRoutingCanSkip(b *testing.B) {
 			}
 		}
 	})
+}
+
+// Re-review regression tests for P1 #1, #2, #3 and P2 #4, #5, #6, #7, #8.
+
+func TestStorage12_ReconcileRejectsConflictingRewriteEpochRollbackAndChain(t *testing.T) {
+	t.Run("conflicting_event_log_rewrite_rejected_under_lock", func(t *testing.T) {
+		dir := t.TempDir()
+		ref15 := buildTestEventLogV5SegmentWithData(t, dir, "event-logs/orig-1-5.evlog", 1, 40)
+		ref15.ToTxNum = 5
+		if err := PublishManifest(dir, NewManifest(0, 0, []SegmentRef{ref15})); err != nil {
+			t.Fatal(err)
+		}
+		old, err := LoadProductionManifest(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate concurrent compaction publishing a wider [1,10] event-log segment.
+		ref110 := buildTestEventLogV5SegmentWithData(t, dir, "event-logs/compacted-1-10.evlog", 1, 90)
+		ref110.ToTxNum = 10
+		if _, err := NewAggregator(dir).Integrate(0, 0, []SegmentRef{ref110}); err != nil {
+			t.Fatalf("concurrent wider publish: %v", err)
+		}
+
+		rewriteRef := buildTestEventLogV5SegmentWithData(t, dir, "event-logs/rewrite-1-5.evlog", 1, 40)
+		rewriteRef.ToTxNum = 5
+		if _, err := NewAggregator(dir).integrateWithManifestValidated(0, 0, []SegmentRef{rewriteRef}, old, func(current *Manifest) error {
+			return validateEventLogRewriteTarget(current, 1, 5)
+		}); err == nil {
+			t.Fatal("expected conflicting [1,5] rewrite over concurrent [1,10] segment to fail closed")
+		}
+
+		after, err := LoadProductionManifest(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(after.Segments) != 1 || after.Segments[0].Path != ref110.Path || after.Segments[0].ToTxNum != 10 {
+			t.Fatalf("wider [1,10] segment was overwritten: %+v", after.Segments)
+		}
+	})
+
+	t.Run("generation_regression_epoch_and_chain_conflicts_rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		owner := coldBuilderOwner(0x61)
+		refs1 := writeStorageRoutingTestSegment(t, dir, 1, 1, storageRoutingTestChange(1, owner, storageRoutingTestSlot(1), "v1"))
+		refs2 := writeStorageRoutingTestSegment(t, dir, 2, 2, storageRoutingTestChange(2, owner, storageRoutingTestSlot(2), "v2"))
+
+		idA := ChainIdentity{ChainID: 1, NetworkID: 1, GenesisHash: (common.Hash{0x11}).Hex(), ForkConfigHash: checksumBytes([]byte("fork-a"))}
+		idB := ChainIdentity{ChainID: 2, NetworkID: 2, GenesisHash: (common.Hash{0x22}).Hex(), ForkConfigHash: checksumBytes([]byte("fork-b"))}
+
+		base := NewManifest(1, 1, refs1)
+		base.Generation = 3
+		base.HistoryStagingResetEpoch = 5
+		base.Chain = &idA
+		base.PagedDelegationCertified = true
+		if err := PublishManifest(dir, base); err != nil {
+			t.Fatal(err)
+		}
+
+		// (a) Generation regression: caller base has higher Generation than disk -> reject.
+		higherOld := cloneManifest(base)
+		higherOld.Generation = 4
+		if _, err := NewAggregator(dir).integrateWithManifest(1, 2, refs2, higherOld); err == nil {
+			t.Fatal("expected generation regression to fail closed")
+		}
+
+		// (b) Reset epoch divergence: caller base prepared under epoch 4 vs disk epoch 5 -> reject.
+		oldEpoch := cloneManifest(base)
+		oldEpoch.HistoryStagingResetEpoch = 4
+		if _, err := NewAggregator(dir).integrateWithManifest(1, 2, refs2, oldEpoch); err == nil {
+			t.Fatal("expected staging reset epoch divergence to fail closed")
+		}
+
+		// (c) Conflicting non-nil ChainIdentity -> reject.
+		badChain := cloneManifest(base)
+		badChain.Chain = &idB
+		if _, err := NewAggregator(dir).integrateWithManifest(1, 2, refs2, badChain); err == nil {
+			t.Fatal("expected conflicting ChainIdentity to fail closed")
+		}
+
+		// (d) Equal-generation PagedDelegationCertified / Retired divergence adopts disk safely.
+		staleCert := cloneManifest(base)
+		staleCert.PagedDelegationCertified = false
+		updated, err := NewAggregator(dir).integrateWithManifest(1, 2, refs2, staleCert)
+		if err != nil {
+			t.Fatalf("integrateWithManifest(equal-gen PagedDelegationCertified): %v", err)
+		}
+		if !updated.PagedDelegationCertified {
+			t.Fatal("expected equal-generation disk PagedDelegationCertified=true to be preserved")
+		}
+	})
+}
+
+func TestStorage11_StagingReadyClearedBeforeIntegrateError(t *testing.T) {
+	dir := t.TempDir()
+	owner := coldBuilderOwner(0x62)
+	refs1 := writeStorageRoutingTestSegment(t, dir, 1, 1, storageRoutingTestChange(1, owner, storageRoutingTestSlot(1), "v1"))
+	refs2 := writeStorageRoutingTestSegment(t, dir, 2, 2, storageRoutingTestChange(2, owner, storageRoutingTestSlot(2), "v2"))
+	if err := PublishManifest(dir, NewManifest(1, 2, append(refs1, refs2...))); err != nil {
+		t.Fatal(err)
+	}
+
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Clean(abs)
+	binding := &historyStagingRetentionBinding{ready: true}
+	historyStagingRetention.Store(key, binding)
+	t.Cleanup(func() { historyStagingRetention.Delete(key) })
+
+	// Drive compactHistoryPass with a custom DomainCfg whose CompactHistory returns
+	// an invalid SegmentRef (FromTxNum > ToTxNum) so NewAggregator(dir).Integrate fails.
+	// stagingBinding.ready must already have been cleared to false before Integrate ran.
+	regCfg, ok := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
+	if !ok {
+		t.Fatal("missing state-domain-change domain cfg")
+	}
+	regCfg.CompactHistoryContext = func(ctx context.Context, d string, cfg DomainCfg, sel historyCompactionSelection) ([]SegmentRef, error) {
+		return []SegmentRef{{
+			Dataset:   SegmentDatasetStateDomainChange,
+			Kind:      SegmentHistory,
+			FromTxNum: 99,
+			ToTxNum:   1,
+			Path:      "history/invalid-range.seg",
+			Size:      1,
+			Checksum:  checksumBytes([]byte("x")),
+		}}, nil
+	}
+	if _, err := compactHistoryDomainContextWithOverride(context.Background(), dir, SegmentDatasetStateDomainChange, CompactionConfig{MinSteps: 2, MaxSteps: 2}, &regCfg); err == nil {
+		t.Fatal("expected compactHistoryDomainContextWithOverride to fail when Integrate rejects invalid refs")
+	}
+	if binding.isReady() {
+		t.Fatal("expected staging binding ready=false before Integrate attempt so post-rename sync errors fail closed")
+	}
+}
+
+func TestStorage11_EvictPathDuringEventLogOpenSkipsCaching(t *testing.T) {
+	dir := t.TempDir()
+	ref := buildTestEventLogV5SegmentWithData(t, dir, "event-logs/evict-race.evlog", 1, 20)
+	cache := newImmutableReadCache(dir, DefaultImmutableReadCacheConfig())
+	defer cache.Close()
+
+	cache.openEventLogFn = func(d string, r SegmentRef) (*EventLogSegment, error) {
+		seg, err := OpenEventLogSegment(d, r)
+		if err != nil {
+			return nil, err
+		}
+		// Simulate concurrent cleanup calling EvictPath + os.Remove while Open was off-lock.
+		evictImmutableReadCachesForPath(d, r.Path)
+		_ = os.Remove(filepath.Join(d, r.Path))
+		return seg, nil
+	}
+
+	seg, rel, err := cache.acquireEventLogSegment(dir, ref)
+	if err != nil {
+		t.Fatalf("acquireEventLogSegment: %v", err)
+	}
+	if st := cache.Stats(); st.EventLogOpenFDs != 0 || st.EventLogBytes != 0 {
+		_ = rel()
+		t.Fatalf("evicted-during-open segment was pinned in evLogLRU: stats=%+v", st)
+	}
+	// Caller can still read its private handle and cleanly close it on release.
+	var count int
+	if err := seg.IterateLogs(ref.FromTxNum, ref.ToTxNum, EventLogFilter{}, func(EventLog) (bool, error) {
+		count++
+		return true, nil
+	}); err != nil || count != 20 {
+		_ = rel()
+		t.Fatalf("in-flight reader failed: count=%d err=%v", count, err)
+	}
+	if err := rel(); err != nil {
+		t.Fatalf("release uncached handle: %v", err)
+	}
+}
+
+func TestStorage16_EventLogIteratePanicReleasesReadersAndWorkers(t *testing.T) {
+	for _, segCount := range []int{1, 3} {
+		t.Run(fmt.Sprintf("segments=%d", segCount), func(t *testing.T) {
+			dir := t.TempDir()
+			refs := make([]SegmentRef, segCount)
+			for i := 0; i < segCount; i++ {
+				base := uint64(i*100 + 1)
+				refs[i] = buildTestEventLogV5SegmentWithData(t, dir, fmt.Sprintf("event-logs/panic-%d.evlog", i), base, 40)
+			}
+			if err := PublishManifest(dir, NewManifest(0, 0, refs)); err != nil {
+				t.Fatal(err)
+			}
+			mgr, err := OpenManager(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mgr.Close()
+			cache := mgr.EnableImmutableReadCache(DefaultImmutableReadCacheConfig())
+
+			var panicked any
+			func() {
+				defer func() { panicked = recover() }()
+				_ = mgr.iterateEventLogRefs(refs, 1, uint64(segCount*100), EventLogFilter{}, true, func(EventLog) (bool, error) {
+					panic("injected callback panic")
+				})
+			}()
+			if panicked == nil {
+				t.Fatal("expected callback panic to propagate")
+			}
+
+			// Evicting every segment path must close all FDs immediately with zero
+			// pinned retired refs (proving deferred release + worker drain ran on panic).
+			for _, ref := range refs {
+				cache.EvictPath(ref.Path)
+			}
+			st := cache.Stats()
+			if st.EventLogOpenFDs != 0 || st.EventLogRetiredFDs != 0 || st.EventLogRetiredBytes != 0 {
+				t.Fatalf("callback panic leaked EventLog refs/FDs: stats=%+v", st)
+			}
+		})
+	}
+}
+
+func TestStorage16_RowFrameTopicSlabCapacityAccounting(t *testing.T) {
+	dir := t.TempDir()
+	// 512 rows with 1 topic each: decodeEventLogV3Rows allocates min(512*4, 4096)=2048
+	// uint64s (16,384 bytes) for topicSlab, which is retained in full by row.topicIDs.
+	rows := make([]EventLog, 512)
+	addr := common.BytesToAddress(eventLogTestAddress(0x44))
+	rawAddr := eventLogV3PayloadAddress(addr)
+	for i := range rows {
+		var txHash, blockHash, t0 common.Hash
+		binary.BigEndian.PutUint64(txHash[24:], uint64(i+1))
+		binary.BigEndian.PutUint64(blockHash[24:], 1)
+		binary.BigEndian.PutUint64(t0[24:], uint64(i+1))
+		rows[i] = EventLog{
+			BlockNum:  1,
+			TxIndex:   uint64(i),
+			LogIndex:  0,
+			TxHash:    txHash,
+			BlockHash: blockHash,
+			Address:   addr,
+			Log: &corepb.TransactionInfo_Log{
+				Address: rawAddr,
+				Topics:  [][]byte{t0[:]},
+				Data:    []byte{byte(i)},
+			},
+		}
+	}
+	ref, err := BuildEventLogV5SegmentFromReader(eventLogRowsReader{rows: rows}, dir, "event-logs/slab-1topic.evlog", 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seg, err := OpenEventLogSegment(dir, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seg.Close()
+
+	if _, err := seg.readEventLogV3Row(0); err != nil {
+		t.Fatal(err)
+	}
+	seg.cacheMu.Lock()
+	gotSlotBytes := seg.v3.cacheRowSlots[0].bytes
+	gotRowsCap := cap(seg.v3.cacheRowSlots[0].rows)
+	seg.cacheMu.Unlock()
+
+	wantMinBytes := gotRowsCap*int(unsafe.Sizeof(eventLogV3Row{})) + 2048*8
+	if gotSlotBytes < wantMinBytes {
+		t.Fatalf("row slot bytes = %d, want >= %d (full retained topicSlab capacity)", gotSlotBytes, wantMinBytes)
+	}
+
+	// Zero-topic frame must not charge unretained topicSlab capacity.
+	noTopicRows := make([]EventLog, 512)
+	for i := range noTopicRows {
+		noTopicRows[i] = rows[i]
+		noTopicRows[i].Log = &corepb.TransactionInfo_Log{Address: rawAddr, Data: []byte{byte(i)}}
+	}
+	refNoTopic, err := BuildEventLogV5SegmentFromReader(eventLogRowsReader{rows: noTopicRows}, dir, "event-logs/slab-0topic.evlog", 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	segNoTopic, err := OpenEventLogSegment(dir, refNoTopic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer segNoTopic.Close()
+	if _, err := segNoTopic.readEventLogV3Row(0); err != nil {
+		t.Fatal(err)
+	}
+	segNoTopic.cacheMu.Lock()
+	gotNoTopicBytes := segNoTopic.v3.cacheRowSlots[0].bytes
+	wantNoTopicBytes := cap(segNoTopic.v3.cacheRowSlots[0].rows) * int(unsafe.Sizeof(eventLogV3Row{}))
+	segNoTopic.cacheMu.Unlock()
+	if gotNoTopicBytes != wantNoTopicBytes {
+		t.Fatalf("0-topic row slot bytes = %d, want %d", gotNoTopicBytes, wantNoTopicBytes)
+	}
+}
+
+func TestStorage14_HTTPServerFailedRefreshCooldownAndImmediateRecovery(t *testing.T) {
+	dir, _, _ := writeVerifiableHistoryManifest(t)
+	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := PublishSignedSnapshotCatalog(dir, privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var nowMu sync.Mutex
+	fakeNow := time.Unix(1_700_000_000, 0)
+	var reloads atomic.Int64
+
+	server := NewHTTPServer(HTTPServerConfig{Addr: "127.0.0.1:0", Dir: dir})
+	server.nowFn = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return fakeNow
+	}
+	server.loadRegistryFn = func(d string, hasCatalog bool) (map[string]string, error) {
+		reloads.Add(1)
+		return loadPublishedHTTPRegistry(d, hasCatalog)
+	}
+
+	// Corrupt snapshot-catalog.json on disk so registry refresh fails with 503.
+	if err := os.WriteFile(filepath.Join(dir, SnapshotCatalogFile), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 25 rapid requests against unchanged corrupt catalog must all return 503
+	// with only 1 disk reload during the cooldown window.
+	for i := 0; i < 25; i++ {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/"+catalog.ManifestPath, nil)
+		server.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("corrupt catalog req #%d status = %d, want 503", i, rec.Code)
+		}
+	}
+	if got := reloads.Load(); got != 1 {
+		t.Fatalf("25 rapid 503 requests triggered %d disk reloads, want 1", got)
+	}
+
+	// Republish valid catalog on disk WITHOUT advancing clock: next request must
+	// detect the stat identity change, reload immediately, and return 200!
+	catalogFixed, err := PublishSignedSnapshotCatalog(dir, privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/"+catalogFixed.ManifestPath, nil)
+	server.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("post-repair GET status = %d, want 200", rec.Code)
+	}
+	if got := reloads.Load(); got != 2 {
+		t.Fatalf("reload count after repair = %d, want 2", got)
+	}
+}
+
+func TestStorage20_DuplicateTopicsDeduplicatedAndPreallocBounded(t *testing.T) {
+	tA := common.Hash{0xaa}
+	tB := common.Hash{0xbb}
+	dupTopics := make([]common.Hash, 0, 64)
+	for i := 0; i < 32; i++ {
+		dupTopics = append(dupTopics, tA, tB)
+	}
+	dedup := eventLogFilterLookupTopics(dupTopics)
+	if len(dedup) != 2 || dedup[0] != tA || dedup[1] != tB {
+		t.Fatalf("eventLogFilterLookupTopics = %v, want [tA, tB]", dedup)
+	}
+
+	// 64 identical overlapping lists of 1,000 rows bounded by window maxCap=1,000
+	// must preallocate at most 1,000 elements (not 64,000).
+	base := make([]uint64, 1000)
+	for i := range base {
+		base[i] = uint64(i * 3)
+	}
+	lists := make([][]uint64, 64)
+	for i := range lists {
+		lists[i] = base
+	}
+	merged := unionManySortedUint64Bounded(lists, 1000)
+	if !reflect.DeepEqual(merged, base) {
+		t.Fatalf("bounded union mismatch: len=%d want=%d", len(merged), len(base))
+	}
+	if cap(merged) > 1000 {
+		t.Fatalf("bounded union over-allocated cap=%d, want <= 1000", cap(merged))
+	}
+
+	// End-to-end duplicate-topic query on EventLog V5 segment.
+	dir := t.TempDir()
+	ref := buildTestEventLogV5SegmentWithData(t, dir, "event-logs/dup-topics.evlog", 1, 200)
+	seg, err := OpenEventLogSegment(dir, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seg.Close()
+
+	var target common.Hash
+	binary.BigEndian.PutUint64(target[24:], 1)
+	repeated := make([]common.Hash, 64)
+	for i := range repeated {
+		repeated[i] = target
+	}
+	rowsSingle, _, err := seg.lookupEventLogV3CandidateRowsInRange(EventLogFilter{Topics: [][]common.Hash{{target}}}, 0, seg.header.rowCount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowsDup, _, err := seg.lookupEventLogV3CandidateRowsInRange(EventLogFilter{Topics: [][]common.Hash{repeated}}, 0, seg.header.rowCount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(rowsDup, rowsSingle) || len(rowsDup) == 0 {
+		t.Fatalf("duplicate-topic lookup mismatch: got=%v want=%v", rowsDup, rowsSingle)
+	}
 }

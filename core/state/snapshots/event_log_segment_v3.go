@@ -1604,16 +1604,7 @@ func readEventLogV3FrameAt(file io.ReaderAt, dirOffset, index, count uint64) (ev
 	return eventLogV3Frame{firstRow: binary.BigEndian.Uint64(raw[0:8]), dataOff: binary.BigEndian.Uint64(raw[8:16]), dataLen: binary.BigEndian.Uint32(raw[16:20]), rowCount: binary.BigEndian.Uint32(raw[20:24]), checksum: binary.BigEndian.Uint32(raw[24:28]), rawLen: binary.BigEndian.Uint32(raw[28:32])}, nil
 }
 
-func eventLogV3RowSlotBytes(rows []eventLogV3Row) int {
-	n := cap(rows) * int(unsafe.Sizeof(eventLogV3Row{}))
-	topicIDs := 0
-	for i := range rows {
-		topicIDs += len(rows[i].topicIDs)
-	}
-	return n + topicIDs*8
-}
-
-func (s *EventLogSegment) insertEventLogV3RowSlotLocked(frameIndex uint64, rows []eventLogV3Row) {
+func (s *EventLogSegment) insertEventLogV3RowSlotLocked(frameIndex uint64, rows []eventLogV3Row, slotBytes int) {
 	if s.v3.cacheRowIndex == nil {
 		s.v3.cacheRowIndex = make(map[uint64]int, eventLogV3RowCacheSlots)
 	}
@@ -1621,7 +1612,6 @@ func (s *EventLogSegment) insertEventLogV3RowSlotLocked(frameIndex uint64, rows 
 		s.v3.cacheRowSlots[slotIdx].used = true
 		return
 	}
-	slotBytes := eventLogV3RowSlotBytes(rows)
 	if len(s.v3.cacheRowSlots) < eventLogV3RowCacheSlots {
 		slotIdx := len(s.v3.cacheRowSlots)
 		s.v3.cacheRowSlots = append(s.v3.cacheRowSlots, eventLogV3RowCacheSlot{
@@ -1655,60 +1645,61 @@ func (s *EventLogSegment) insertEventLogV3RowSlotLocked(frameIndex uint64, rows 
 	}
 }
 
-func (s *EventLogSegment) decodeEventLogV3RowFrameOffLock(frameIndex, frameRows uint64) ([]eventLogV3Row, error) {
+func (s *EventLogSegment) decodeEventLogV3RowFrameOffLock(frameIndex, frameRows uint64) ([]eventLogV3Row, int, error) {
 	frame, err := readEventLogV3FrameAt(s.file, s.v3.header.rowDirOffset, frameIndex, s.v3.rowFrameCount)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	expectedRows := uint32(frameRows)
 	if remaining := s.header.rowCount - frameIndex*frameRows; remaining < uint64(expectedRows) {
 		expectedRows = uint32(remaining)
 	}
 	if frame.firstRow != frameIndex*frameRows || frame.rowCount != expectedRows || frame.dataOff < s.v3.header.rowDataOffset {
-		return nil, fmt.Errorf("snapshots: V%d row frame %d metadata mismatch", s.v3.version, frameIndex)
+		return nil, 0, fmt.Errorf("snapshots: V%d row frame %d metadata mismatch", s.v3.version, frameIndex)
 	}
 	var raw []byte
 	if s.v3.version >= EventLogSegmentV5Version {
 		storedLen := frame.dataLen &^ eventLogV5FrameStoredRaw
 		isRaw := frame.dataLen&eventLogV5FrameStoredRaw != 0
 		if isRaw && storedLen != frame.rawLen {
-			return nil, fmt.Errorf("snapshots: V5 raw row frame %d length mismatch", frameIndex)
+			return nil, 0, fmt.Errorf("snapshots: V5 raw row frame %d length mismatch", frameIndex)
 		}
 		stored, err := readEventLogPayloadAt(s.file, frame.dataOff, uint64(storedLen), s.v3.header.rowDataOffset+s.v3.header.rowDataLength)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		raw = stored
 		if !isRaw {
 			_, dec, err := cbCodec()
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			raw, err = dec.DecodeAll(stored, make([]byte, 0, int(frame.rawLen)))
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 		}
 		if uint32(len(raw)) != frame.rawLen {
-			return nil, fmt.Errorf("snapshots: V5 row frame %d decoded length mismatch", frameIndex)
+			return nil, 0, fmt.Errorf("snapshots: V5 row frame %d decoded length mismatch", frameIndex)
 		}
 	} else {
 		if frame.rawLen != frame.dataLen {
-			return nil, fmt.Errorf("snapshots: V4 row frame %d metadata mismatch", frameIndex)
+			return nil, 0, fmt.Errorf("snapshots: V4 row frame %d metadata mismatch", frameIndex)
 		}
 		raw, err = readEventLogPayloadAt(s.file, frame.dataOff, uint64(frame.dataLen), s.v3.header.rowDataOffset+s.v3.header.rowDataLength)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	if crc32.ChecksumIEEE(raw) != frame.checksum {
-		return nil, fmt.Errorf("snapshots: V%d row frame %d checksum mismatch", s.v3.version, frameIndex)
+		return nil, 0, fmt.Errorf("snapshots: V%d row frame %d checksum mismatch", s.v3.version, frameIndex)
 	}
-	rows, err := decodeEventLogV3Rows(raw, int(frame.rowCount))
+	rows, topicSlabBytes, err := decodeEventLogV3Rows(raw, int(frame.rowCount))
 	if err != nil {
-		return nil, fmt.Errorf("snapshots: V%d row frame %d: %w", s.v3.version, frameIndex, err)
+		return nil, 0, fmt.Errorf("snapshots: V%d row frame %d: %w", s.v3.version, frameIndex, err)
 	}
-	return rows, nil
+	slotBytes := cap(rows)*int(unsafe.Sizeof(eventLogV3Row{})) + topicSlabBytes
+	return rows, slotBytes, nil
 }
 
 func (s *EventLogSegment) readEventLogV3Row(rowIndex uint64) (eventLogV3Row, error) {
@@ -1743,16 +1734,17 @@ func (s *EventLogSegment) readEventLogV3Row(rowIndex uint64) (eventLogV3Row, err
 	s.cacheMu.Unlock()
 
 	var (
-		rows     []eventLogV3Row
-		err      error
-		finished bool
+		rows      []eventLogV3Row
+		slotBytes int
+		err       error
+		finished  bool
 	)
 	func() {
 		defer func() {
 			s.cacheMu.Lock()
 			delete(s.v3.rowInflight, frameIndex)
 			if finished && err == nil {
-				s.insertEventLogV3RowSlotLocked(frameIndex, rows)
+				s.insertEventLogV3RowSlotLocked(frameIndex, rows, slotBytes)
 				call.rows = rows
 			} else if err != nil {
 				call.err = err
@@ -1762,7 +1754,7 @@ func (s *EventLogSegment) readEventLogV3Row(rowIndex uint64) (eventLogV3Row, err
 			close(call.done)
 			s.cacheMu.Unlock()
 		}()
-		rows, err = s.decodeEventLogV3RowFrameOffLock(frameIndex, frameRows)
+		rows, slotBytes, err = s.decodeEventLogV3RowFrameOffLock(frameIndex, frameRows)
 		finished = true
 	}()
 	if err != nil {
@@ -1846,12 +1838,14 @@ func (s *EventLogSegment) eventLogV4RowRange(fromBlock, toBlock uint64) (uint64,
 	return fromRow, toRow, nil
 }
 
-func decodeEventLogV3Rows(raw []byte, count int) ([]eventLogV3Row, error) {
+func decodeEventLogV3Rows(raw []byte, count int) ([]eventLogV3Row, int, error) {
 	rows := make([]eventLogV3Row, 0, count)
 	reader := bytes.NewReader(raw)
 	var (
-		prev      eventLogV3Row
-		topicSlab []uint64
+		prev           eventLogV3Row
+		topicSlab      []uint64
+		topicSlabBytes int
+		slabRetained   bool
 	)
 	if count > 0 {
 		topicSlab = make([]uint64, 0, min(count*4, 4096))
@@ -1861,22 +1855,27 @@ func decodeEventLogV3Rows(raw []byte, count int) ([]eventLogV3Row, error) {
 		for j := range values {
 			value, err := binary.ReadUvarint(reader)
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			values[j] = value
 		}
 		row := eventLogV3Row{blockID: values[0], txIndex: values[1], logIndex: values[2], txID: values[3], addressID: values[4], payloadFrame: values[5], payloadOffset: values[6], payloadLength: values[7]}
 		topicCount, err := binary.ReadUvarint(reader)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if topicCount > uint64(reader.Len()) || topicCount > uint64(math.MaxInt) {
-			return nil, errors.New("topic dictionary id count exceeds row frame")
+			return nil, 0, errors.New("topic dictionary id count exceeds row frame")
 		}
 		nTopics := int(topicCount)
 		if nTopics > 0 {
 			if cap(topicSlab)-len(topicSlab) < nTopics {
 				topicSlab = make([]uint64, 0, max(nTopics, 1024))
+				slabRetained = false
+			}
+			if !slabRetained {
+				topicSlabBytes += cap(topicSlab) * 8
+				slabRetained = true
 			}
 			start := len(topicSlab)
 			topicSlab = topicSlab[:start+nTopics]
@@ -1885,19 +1884,19 @@ func decodeEventLogV3Rows(raw []byte, count int) ([]eventLogV3Row, error) {
 		for j := range row.topicIDs {
 			encoded, err := binary.ReadUvarint(reader)
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			row.topicIDs[j] = encoded
 			if i > 0 && j < len(prev.topicIDs) {
 				delta := encoded >> 1
 				if encoded&1 != 0 {
 					if delta > prev.topicIDs[j] {
-						return nil, errors.New("topic dictionary id delta underflow")
+						return nil, 0, errors.New("topic dictionary id delta underflow")
 					}
 					row.topicIDs[j] = prev.topicIDs[j] - delta
 				} else {
 					if math.MaxUint64-prev.topicIDs[j] < delta {
-						return nil, errors.New("topic dictionary id delta overflow")
+						return nil, 0, errors.New("topic dictionary id delta overflow")
 					}
 					row.topicIDs[j] = prev.topicIDs[j] + delta
 				}
@@ -1916,15 +1915,15 @@ func decodeEventLogV3Rows(raw []byte, count int) ([]eventLogV3Row, error) {
 			}
 		}
 		if row.blockID < prev.blockID || row.txID < prev.txID || row.payloadFrame < prev.payloadFrame {
-			return nil, errors.New("dictionary id overflow")
+			return nil, 0, errors.New("dictionary id overflow")
 		}
 		rows = append(rows, row)
 		prev = row
 	}
 	if reader.Len() != 0 {
-		return nil, fmt.Errorf("%d trailing row bytes", reader.Len())
+		return nil, 0, fmt.Errorf("%d trailing row bytes", reader.Len())
 	}
-	return rows, nil
+	return rows, topicSlabBytes, nil
 }
 
 func (s *EventLogSegment) materializeEventLogV3(row eventLogV3Row) (EventLog, error) {
@@ -2955,6 +2954,10 @@ func (s *EventLogSegment) lookupEventLogV3CandidateRows(filter EventLogFilter) (
 }
 
 func (s *EventLogSegment) lookupEventLogV3CandidateRowsInRange(filter EventLogFilter, fromRow, toRow uint64) ([]uint64, bool, error) {
+	maxWindow := 0
+	if toRow > fromRow {
+		maxWindow = int(min(toRow-fromRow, uint64(math.MaxInt)))
+	}
 	var candidates []uint64
 	have := false
 	if len(filter.Addresses) > 0 {
@@ -2969,14 +2972,15 @@ func (s *EventLogSegment) lookupEventLogV3CandidateRowsInRange(filter EventLogFi
 				lists = append(lists, rows)
 			}
 		}
-		candidates, have = unionManySortedUint64(lists), true
+		candidates, have = unionManySortedUint64Bounded(lists, maxWindow), true
 	}
 	for position, required := range filter.Topics {
 		if len(required) == 0 {
 			continue
 		}
-		lists := make([][]uint64, 0, len(required))
-		for _, topic := range required {
+		topics := eventLogFilterLookupTopics(required)
+		lists := make([][]uint64, 0, len(topics))
+		for _, topic := range topics {
 			rows, err := readEventLogV3LookupRowsInRange(s.file, s.v3.header.topicIndexOffset, s.v3.header.topicIndexLength, s.size, eventLogTopicLookupKeySize, eventLogTopicLookupKey(uint64(position), topic), s.header.rowCount, fromRow, toRow)
 			if err != nil {
 				return nil, true, err
@@ -2985,7 +2989,7 @@ func (s *EventLogSegment) lookupEventLogV3CandidateRowsInRange(filter EventLogFi
 				lists = append(lists, rows)
 			}
 		}
-		union := unionManySortedUint64(lists)
+		union := unionManySortedUint64Bounded(lists, maxWindow)
 		if have {
 			candidates = intersectSortedUint64(candidates, union)
 		} else {

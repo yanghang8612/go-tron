@@ -132,14 +132,16 @@ func MigrateEventLogsV4(dir string, opts EventLogV4MigrationOptions) (*EventLogV
 	if !opts.Publish {
 		return result, nil
 	}
-	current, err := LoadProductionManifest(dir)
-	if err != nil {
-		return nil, err
-	}
-	if current.Generation != manifest.Generation || !reflect.DeepEqual(current.Segments, manifest.Segments) {
-		return nil, fmt.Errorf("snapshots: production manifest changed during V4 build (started generation %d, now %d); immutable outputs were left unreferenced and the migration is safe to rerun", manifest.Generation, current.Generation)
-	}
-	published, err := NewAggregator(dir).integrateWithManifest(fromBlock, toBlock, publishRefs, current)
+	published, err := NewAggregator(dir).integrateWithManifestValidated(fromBlock, toBlock, publishRefs, manifest, func(current *Manifest) error {
+		if current == nil || current.Generation != manifest.Generation || !reflect.DeepEqual(current.Segments, manifest.Segments) {
+			curGen := uint64(0)
+			if current != nil {
+				curGen = current.Generation
+			}
+			return fmt.Errorf("snapshots: production manifest changed during V4 build (started generation %d, now %d); immutable outputs were left unreferenced and the migration is safe to rerun", manifest.Generation, curGen)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}

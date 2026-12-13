@@ -517,9 +517,10 @@ type compressedBlockReader struct {
 }
 
 type cbInflight struct {
-	done chan struct{}
-	blk  []byte
-	err  error
+	done   chan struct{}
+	blk    []byte
+	err    error
+	shared bool
 }
 
 func (r *compressedBlockReader) attachSharedBlockCache(cache *compressedBlockSharedCache) {
@@ -932,6 +933,7 @@ func (r *compressedBlockReader) getBlockShared(i int) ([]byte, error) {
 		return blk, nil
 	}
 	if call := r.inflight[i]; call != nil {
+		call.shared = true
 		r.mu.Unlock()
 		<-call.done
 		return call.blk, call.err

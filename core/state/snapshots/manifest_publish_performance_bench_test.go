@@ -35,9 +35,10 @@ func BenchmarkManifestArchivePublication(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				base.Generation++
-				generation := base.Generation
+				var generation uint64
 				if mode == "publish-load" {
+					base.Generation++
+					generation = base.Generation
 					if err := PublishManifest(dir, base); err != nil {
 						b.Fatal(err)
 					}

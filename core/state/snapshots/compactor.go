@@ -118,6 +118,10 @@ func CompactHistoryDomain(dir string, dataset SegmentDataset, cfg CompactionConf
 // Once integration starts, finish that atomic publication and its bookkeeping;
 // cancellation must never remove files already referenced by the manifest.
 func CompactHistoryDomainContext(ctx context.Context, dir string, dataset SegmentDataset, cfg CompactionConfig) (HistoryCompactionResult, error) {
+	return compactHistoryDomainContextWithOverride(ctx, dir, dataset, cfg, nil)
+}
+
+func compactHistoryDomainContextWithOverride(ctx context.Context, dir string, dataset SegmentDataset, cfg CompactionConfig, overrideCfg *DomainCfg) (HistoryCompactionResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -159,7 +163,15 @@ func CompactHistoryDomainContext(ctx context.Context, dir string, dataset Segmen
 		}
 		return HistoryCompactionResult{}, err
 	}
-	historyCfg, ok := DefaultDomainRegistry().Dataset(dataset)
+	var (
+		historyCfg DomainCfg
+		ok         bool
+	)
+	if overrideCfg != nil {
+		historyCfg, ok = *overrideCfg, true
+	} else {
+		historyCfg, ok = DefaultDomainRegistry().Dataset(dataset)
+	}
 	if !ok || !historyCfg.HasHistory {
 		return HistoryCompactionResult{}, nil
 	}
@@ -356,6 +368,10 @@ func CompactHistoryDomainContext(ctx context.Context, dir string, dataset Segmen
 				if !bound.ready {
 					return errors.New("snapshots: history staging cold dependencies not reconciled")
 				}
+				// Mark staging cold dependencies unready BEFORE attempting manifest
+				// publication so a post-rename syncDir failure cannot leave
+				// bound.ready == true alongside the newly visible merged manifest.
+				bound.ready = false
 				stagingBinding = bound
 			}
 		}
@@ -368,7 +384,6 @@ func CompactHistoryDomainContext(ctx context.Context, dir string, dataset Segmen
 			sharedCosts.forgetRetired(selection.candidates)
 		}
 		if stagingBinding != nil {
-			stagingBinding.ready = false // publication is invisible until durable rebind
 			if err := reconcileHistoryStagingColdDependencies(ctx, dir, mergedManifest, stagingBinding.manager); err != nil {
 				return fmt.Errorf("snapshots: merged manifest published but staging cold rebind pending: %w", err)
 			}

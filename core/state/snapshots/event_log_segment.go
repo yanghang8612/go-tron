@@ -907,6 +907,13 @@ func (s *EventLogIndexSegment) CandidateSegmentStarts(filter EventLogFilter) ([]
 	if s.header.version == EventLogIndexV3Version {
 		return s.candidateSegmentStartsV3(filter)
 	}
+	maxWindow := 0
+	if s.header.toBlock >= s.header.fromBlock {
+		span := s.header.toBlock - s.header.fromBlock
+		if span < uint64(math.MaxInt) {
+			maxWindow = int(span) + 1
+		}
+	}
 	var candidates []uint64
 	haveCandidates := false
 	if len(filter.Addresses) > 0 {
@@ -921,15 +928,16 @@ func (s *EventLogIndexSegment) CandidateSegmentStarts(filter EventLogFilter) ([]
 				lists = append(lists, rows)
 			}
 		}
-		candidates = unionManySortedUint64(lists)
+		candidates = unionManySortedUint64Bounded(lists, maxWindow)
 		haveCandidates = true
 	}
 	for position, required := range filter.Topics {
 		if len(required) == 0 {
 			continue
 		}
-		lists := make([][]uint64, 0, len(required))
-		for _, topic := range required {
+		topics := eventLogFilterLookupTopics(required)
+		lists := make([][]uint64, 0, len(topics))
+		for _, topic := range topics {
 			rows, err := readEventLogIndexLookupRows(s, s.header.topicIndexOffset, s.header.topicIndexLength, eventLogTopicLookupKeySize, eventLogTopicLookupKey(uint64(position), topic))
 			if err != nil {
 				return nil, true, err
@@ -938,7 +946,7 @@ func (s *EventLogIndexSegment) CandidateSegmentStarts(filter EventLogFilter) ([]
 				lists = append(lists, rows)
 			}
 		}
-		union := unionManySortedUint64(lists)
+		union := unionManySortedUint64Bounded(lists, maxWindow)
 		if haveCandidates {
 			candidates = intersectSortedUint64(candidates, union)
 		} else {
@@ -980,7 +988,7 @@ func (s *EventLogIndexSegment) candidateSegmentStartsV3(filter EventLogFilter) (
 		}
 		hasConstraint = true
 		matched := false
-		for _, topic := range required {
+		for _, topic := range eventLogFilterLookupTopics(required) {
 			hit, err := eventLogTopicBloomContains(s.file, s.header.topicIndexOffset, s.header.topicIndexLength, s.size, s.bloomHeader, eventLogTopicLookupKey(uint64(position), topic))
 			if err != nil {
 				return nil, true, err
@@ -1052,6 +1060,7 @@ func (s *EventLogSegment) lookupEventLogCandidateRows(filter EventLogFilter) ([]
 	if s.header.addressIndexOffset == 0 && s.header.topicIndexOffset == 0 {
 		return nil, false, nil
 	}
+	maxWindow := int(min(s.header.rowCount, uint64(math.MaxInt)))
 	var candidates []uint64
 	haveCandidates := false
 	if len(filter.Addresses) > 0 {
@@ -1069,7 +1078,7 @@ func (s *EventLogSegment) lookupEventLogCandidateRows(filter EventLogFilter) ([]
 				lists = append(lists, rows)
 			}
 		}
-		candidates = unionManySortedUint64(lists)
+		candidates = unionManySortedUint64Bounded(lists, maxWindow)
 		haveCandidates = true
 	}
 	for position, required := range filter.Topics {
@@ -1079,8 +1088,9 @@ func (s *EventLogSegment) lookupEventLogCandidateRows(filter EventLogFilter) ([]
 		if s.header.topicIndexOffset == 0 {
 			return nil, false, nil
 		}
-		lists := make([][]uint64, 0, len(required))
-		for _, topic := range required {
+		topics := eventLogFilterLookupTopics(required)
+		lists := make([][]uint64, 0, len(topics))
+		for _, topic := range topics {
 			rows, err := readEventLogLookupRows(s.file, s.header.topicIndexOffset, s.header.topicIndexLength, s.size, eventLogTopicLookupKey(uint64(position), topic))
 			if err != nil {
 				return nil, true, err
@@ -1089,7 +1099,7 @@ func (s *EventLogSegment) lookupEventLogCandidateRows(filter EventLogFilter) ([]
 				lists = append(lists, rows)
 			}
 		}
-		union := unionManySortedUint64(lists)
+		union := unionManySortedUint64Bounded(lists, maxWindow)
 		if haveCandidates {
 			candidates = intersectSortedUint64(candidates, union)
 		} else {
@@ -1284,11 +1294,18 @@ func (m *Manager) iterateEventLogRefs(refs []SegmentRef, fromBlock, toBlock uint
 		if err != nil {
 			return err
 		}
+		released := false
+		defer func() {
+			if !released {
+				_ = release()
+			}
+		}()
 		iterate := seg.IterateLogs
 		if !useLookup {
 			iterate = seg.iterateLogsFullScan
 		}
 		err = iterate(span.iterFrom, span.iterTo, filter, fn)
+		released = true
 		relErr := release()
 		if err != nil {
 			return err
@@ -1316,67 +1333,79 @@ func (m *Manager) iterateEventLogRefs(refs []SegmentRef, fromBlock, toBlock uint
 	signalStop := func() { stopOnce.Do(func() { close(stopCh) }) }
 
 	var wg sync.WaitGroup
+	defer func() {
+		signalStop()
+		wg.Wait()
+	}()
+	runSpan := func(idx int) {
+		ch := streams[idx]
+		defer close(ch)
+		select {
+		case <-stopCh:
+			return
+		default:
+		}
+		span := spans[idx]
+		seg, release, openErr := m.openCachedEventLogSegment(span.ref)
+		if openErr != nil {
+			segErrs[idx] = openErr
+			return
+		}
+		released := false
+		defer func() {
+			if !released {
+				_ = release()
+			}
+		}()
+		iterate := seg.IterateLogs
+		if !useLookup {
+			iterate = seg.iterateLogsFullScan
+		}
+		batch := make([]EventLog, 0, eventLogParallelChunkSize)
+		flushBatch := func() bool {
+			if len(batch) == 0 {
+				return true
+			}
+			select {
+			case ch <- batch:
+				batch = make([]EventLog, 0, eventLogParallelChunkSize)
+				return true
+			case <-stopCh:
+				batch = nil
+				return false
+			}
+		}
+		iterErr := iterate(span.iterFrom, span.iterTo, filter, func(row EventLog) (bool, error) {
+			select {
+			case <-stopCh:
+				return false, nil
+			default:
+			}
+			batch = append(batch, row)
+			if len(batch) >= eventLogParallelChunkSize {
+				if !flushBatch() {
+					return false, nil
+				}
+			}
+			return true, nil
+		})
+		if iterErr == nil {
+			flushBatch()
+		}
+		released = true
+		relErr := release()
+		if iterErr != nil {
+			segErrs[idx] = iterErr
+		} else if relErr != nil {
+			segErrs[idx] = relErr
+		}
+	}
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for idx := range jobs {
-				select {
-				case <-stopCh:
-					close(streams[idx])
-					continue
-				default:
-				}
-				span := spans[idx]
-				ch := streams[idx]
-				seg, release, openErr := m.openCachedEventLogSegment(span.ref)
-				if openErr != nil {
-					segErrs[idx] = openErr
-					close(ch)
-					continue
-				}
-				iterate := seg.IterateLogs
-				if !useLookup {
-					iterate = seg.iterateLogsFullScan
-				}
-				batch := make([]EventLog, 0, eventLogParallelChunkSize)
-				flushBatch := func() bool {
-					if len(batch) == 0 {
-						return true
-					}
-					select {
-					case ch <- batch:
-						batch = make([]EventLog, 0, eventLogParallelChunkSize)
-						return true
-					case <-stopCh:
-						batch = nil
-						return false
-					}
-				}
-				iterErr := iterate(span.iterFrom, span.iterTo, filter, func(row EventLog) (bool, error) {
-					select {
-					case <-stopCh:
-						return false, nil
-					default:
-					}
-					batch = append(batch, row)
-					if len(batch) >= eventLogParallelChunkSize {
-						if !flushBatch() {
-							return false, nil
-						}
-					}
-					return true, nil
-				})
-				if iterErr == nil {
-					flushBatch()
-				}
-				relErr := release()
-				if iterErr != nil {
-					segErrs[idx] = iterErr
-				} else if relErr != nil {
-					segErrs[idx] = relErr
-				}
-				close(ch)
+				runSpan(idx)
 			}
 		}()
 	}
@@ -1410,8 +1439,6 @@ func (m *Manager) iterateEventLogRefs(refs []SegmentRef, fromBlock, toBlock uint
 			signalStop()
 		}
 	}
-	signalStop()
-	wg.Wait()
 	return retErr
 }
 
@@ -3431,6 +3458,10 @@ func siftDownUint64Cursors(h []uint64SliceCursor, i int) {
 // copy amplification. For a single non-empty list, the list is returned
 // directly without copying.
 func unionManySortedUint64(lists [][]uint64) []uint64 {
+	return unionManySortedUint64Bounded(lists, 0)
+}
+
+func unionManySortedUint64Bounded(lists [][]uint64, maxCap int) []uint64 {
 	var first, second []uint64
 	nonEmpty := 0
 	totalLen := 0
@@ -3472,7 +3503,11 @@ func unionManySortedUint64(lists [][]uint64) []uint64 {
 		siftDownUint64Cursors(h, i)
 	}
 
-	out := make([]uint64, 0, totalLen)
+	prealloc := totalLen
+	if maxCap > 0 && prealloc > maxCap {
+		prealloc = maxCap
+	}
+	out := make([]uint64, 0, prealloc)
 	for len(h) > 1 {
 		v := h[0].val
 		if len(out) == 0 || out[len(out)-1] != v {
@@ -4049,6 +4084,28 @@ func eventLogFilterLookupAddresses(addresses []common.Address) []common.Address 
 				seen[candidate] = true
 			}
 		}
+	}
+	return out
+}
+
+func eventLogFilterLookupTopics(topics []common.Hash) []common.Hash {
+	if len(topics) <= 1 {
+		return topics
+	}
+	if len(topics) == 2 {
+		if topics[0] == topics[1] {
+			return topics[:1]
+		}
+		return topics
+	}
+	out := make([]common.Hash, 0, len(topics))
+	seen := make(map[common.Hash]struct{}, len(topics))
+	for _, topic := range topics {
+		if _, dup := seen[topic]; dup {
+			continue
+		}
+		seen[topic] = struct{}{}
+		out = append(out, topic)
 	}
 	return out
 }

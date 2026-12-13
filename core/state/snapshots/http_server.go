@@ -93,6 +93,7 @@ type HTTPServer struct {
 
 	registryMu           sync.Mutex
 	registry             map[string]string
+	lastErr              error
 	catalogMod           fileModIdentity
 	publishMod           fileModIdentity
 	lastRefresh          time.Time
@@ -293,9 +294,16 @@ func (s *HTTPServer) refreshRegistryMode(force, onMiss bool) (map[string]string,
 		}
 
 		s.registryMu.Lock()
-		unchanged := s.registry != nil && fileModIdentityEqual(catalogMod, s.catalogMod) && fileModIdentityEqual(publishMod, s.publishMod)
+		hasState := s.registry != nil || s.lastErr != nil
+		unchanged := hasState && fileModIdentityEqual(catalogMod, s.catalogMod) && fileModIdentityEqual(publishMod, s.publishMod)
 		if unchanged && !force {
-			if !onMiss || (!s.lastRefresh.IsZero() && s.now().Sub(s.lastRefresh) < s.forceRefreshInterval()) {
+			if s.lastErr != nil {
+				if !s.lastRefresh.IsZero() && s.now().Sub(s.lastRefresh) < s.forceRefreshInterval() {
+					cachedErr := s.lastErr
+					s.registryMu.Unlock()
+					return nil, cachedErr
+				}
+			} else if !onMiss || (!s.lastRefresh.IsZero() && s.now().Sub(s.lastRefresh) < s.forceRefreshInterval()) {
 				reg := s.registry
 				s.registryMu.Unlock()
 				return reg, nil
@@ -304,10 +312,10 @@ func (s *HTTPServer) refreshRegistryMode(force, onMiss bool) (map[string]string,
 		if flight := s.refreshFlight; flight != nil {
 			s.registryMu.Unlock()
 			<-flight.done
-			if flight.err != nil {
-				return nil, flight.err
-			}
 			if !force && fileModIdentityEqual(catalogMod, flight.catalogMod) && fileModIdentityEqual(publishMod, flight.publishMod) {
+				if flight.err != nil {
+					return nil, flight.err
+				}
 				return flight.registry, nil
 			}
 			force = false
@@ -334,10 +342,14 @@ func (s *HTTPServer) refreshRegistryMode(force, onMiss bool) (map[string]string,
 					flight.err = loadErr
 					if loadErr == nil {
 						s.registry = registry
-						s.catalogMod = catalogMod
-						s.publishMod = publishMod
-						s.lastRefresh = s.now()
+						s.lastErr = nil
+					} else {
+						s.registry = nil
+						s.lastErr = loadErr
 					}
+					s.catalogMod = catalogMod
+					s.publishMod = publishMod
+					s.lastRefresh = s.now()
 				} else {
 					flight.err = errors.New("snapshots: HTTP registry refresh panicked")
 				}

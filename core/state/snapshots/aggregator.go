@@ -397,7 +397,9 @@ func (a *Aggregator) BuildEventLogsFromReaderWithBuildOptions(reader rawdb.Event
 	if old != nil {
 		visibleStart, visibleEnd = old.VisibleTxStart, old.VisibleTxEnd
 	}
-	manifest, err := a.integrateWithManifest(visibleStart, visibleEnd, refs, old)
+	manifest, err := a.integrateWithManifestValidated(visibleStart, visibleEnd, refs, old, func(current *Manifest) error {
+		return validateEventLogRewriteTarget(current, fromBlock, toBlock)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -696,8 +698,13 @@ func (a *Aggregator) integrateWithOptions(visibleStart, visibleEnd uint64, refs 
 // generic callers should continue to use Integrate so they observe the latest
 // on-disk generation themselves. Under manifestPublicationMu, any concurrent
 // on-disk advancement (generation, segments, Progress, or Chain) is reconciled
-// before publication so concurrent writers cannot be silently overwritten.
+// fail-closed before publication so concurrent writers cannot be silently
+// overwritten or violate epoch/identity/rollback invariants.
 func (a *Aggregator) integrateWithManifest(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest) (*Manifest, error) {
+	return a.integrateWithManifestValidated(visibleStart, visibleEnd, refs, old, nil)
+}
+
+func (a *Aggregator) integrateWithManifestValidated(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest, validate func(*Manifest) error) (*Manifest, error) {
 	if a == nil || a.dir == "" {
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
 	}
@@ -705,30 +712,61 @@ func (a *Aggregator) integrateWithManifest(visibleStart, visibleEnd uint64, refs
 	defer manifestPublicationMu.Unlock()
 	base := old
 	if disk, err := loadProductionManifestReadOnly(a.dir); err == nil {
-		base = reconcileIntegrateBaseManifest(old, disk)
+		reconciled, err := reconcileIntegrateBaseManifest(old, disk)
+		if err != nil {
+			return nil, err
+		}
+		base = reconciled
 	} else if !os.IsNotExist(err) {
 		return nil, err
+	}
+	if validate != nil {
+		if err := validate(base); err != nil {
+			return nil, err
+		}
 	}
 	return a.integrateWithManifestModeLocked(visibleStart, visibleEnd, refs, base, nil)
 }
 
-func reconcileIntegrateBaseManifest(old, disk *Manifest) *Manifest {
+func reconcileIntegrateBaseManifest(old, disk *Manifest) (*Manifest, error) {
 	if disk == nil {
-		return old
+		return old, nil
 	}
-	if old == nil || disk.Generation > old.Generation {
-		return disk
+	if old == nil {
+		return disk, nil
+	}
+	if disk.Generation < old.Generation {
+		return nil, fmt.Errorf("snapshots: on-disk manifest generation %d regressed below base generation %d", disk.Generation, old.Generation)
+	}
+	if disk.HistoryStagingResetEpoch != old.HistoryStagingResetEpoch {
+		return nil, fmt.Errorf("snapshots: on-disk history staging reset epoch %d diverged from base epoch %d", disk.HistoryStagingResetEpoch, old.HistoryStagingResetEpoch)
+	}
+	if old.Chain != nil && disk.Chain != nil {
+		oldChain, diskChain := *old.Chain, *disk.Chain
+		normalizeChainIdentity(&oldChain)
+		normalizeChainIdentity(&diskChain)
+		if oldChain != diskChain {
+			return nil, errors.New("snapshots: on-disk manifest chain identity conflicts with base manifest")
+		}
+	}
+	if disk.Generation > old.Generation {
+		return disk, nil
 	}
 	if old == disk {
-		return old
+		return old, nil
 	}
-	if disk.Generation == old.Generation &&
-		(disk.HistoryStagingResetEpoch != old.HistoryStagingResetEpoch ||
-			disk.LatestStateTxNum != old.LatestStateTxNum ||
-			disk.VisibleTxStart != old.VisibleTxStart ||
-			disk.VisibleTxEnd != old.VisibleTxEnd ||
-			!segmentRefSlicesEqual(disk.Segments, old.Segments)) {
-		return disk
+	// Equal generation: retired_metadata_gc intentionally trims already-unlinked
+	// entries from old.Retired (a strict subset of disk.Retired) without bumping
+	// Generation prior to integrateWithManifest. Any other divergence (Segments,
+	// LatestStateTxNum, VisibleTxStart/End, PagedDelegationCertified, or
+	// non-subset Retired) adopts disk as the authoritative base.
+	if disk.LatestStateTxNum != old.LatestStateTxNum ||
+		disk.VisibleTxStart != old.VisibleTxStart ||
+		disk.VisibleTxEnd != old.VisibleTxEnd ||
+		disk.PagedDelegationCertified != old.PagedDelegationCertified ||
+		!segmentRefSlicesEqual(disk.Segments, old.Segments) ||
+		!segmentRefSliceIsSubset(old.Retired, disk.Retired) {
+		return disk, nil
 	}
 	mergedProgress := mergeProgress(old.Progress, disk.Progress)
 	chain := old.Chain
@@ -736,12 +774,34 @@ func reconcileIntegrateBaseManifest(old, disk *Manifest) *Manifest {
 		chain = disk.Chain
 	}
 	if progressEqual(mergedProgress, old.Progress) && chain == old.Chain {
-		return old
+		return old, nil
 	}
 	merged := *old
 	merged.Progress = mergedProgress
 	merged.Chain = chain
-	return &merged
+	return &merged, nil
+}
+
+func segmentRefSliceIsSubset(sub, super []SegmentRef) bool {
+	if len(sub) > len(super) {
+		return false
+	}
+	if len(sub) == len(super) && segmentRefSlicesEqual(sub, super) {
+		return true
+	}
+	if len(sub) == 0 {
+		return true
+	}
+	superSet := make(map[SegmentRef]struct{}, len(super))
+	for _, ref := range super {
+		superSet[ref] = struct{}{}
+	}
+	for _, ref := range sub {
+		if _, ok := superSet[ref]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func progressEqual(a, b *Progress) bool {
