@@ -18,6 +18,11 @@ const (
 	errInvalidDelegatedV2BalanceTimeout = cpuTimeoutError("CPU timeout for invalid delegated V2 balance")
 )
 
+type precompileJVMOOMError struct{}
+
+func (precompileJVMOOMError) Error() string { return "Unknown Throwable" }
+func (precompileJVMOOMError) Unwrap() error { return ErrPrecompileUnknown }
+
 var (
 	ErrOutOfEnergy           = errors.New("out of energy")
 	ErrStackOverflow         = errors.New("stack overflow")
@@ -72,8 +77,9 @@ var (
 	// unguarded precompile array allocation (e.g. pre-#94 ValidateMultiSign
 	// extractBytesArray). Unlike RuntimeException (ErrPrecompileUnknown),
 	// java.lang.Error is not caught by VM.play's catch(RuntimeException) and
-	// escapes every nested call frame up to VMActuator (UNKNOWN + spendAllEnergy).
-	ErrPrecompileJVMOOM = fmt.Errorf("Unknown Throwable: %w", ErrPrecompileUnknown)
+	// escapes every nested call frame up to VMActuator (UNKNOWN + spendAllEnergy
+	// + exact resMessage "Unknown Throwable").
+	ErrPrecompileJVMOOM error = precompileJVMOOMError{}
 	// ErrSelfDestructTransferFailure mirrors java-tron's pre-Constantinople
 	// Program.suicide BytecodeExecutionException when the beneficiary transfer
 	// fails validation. VM.play spends all remaining energy and records UNKNOWN

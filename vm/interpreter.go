@@ -179,6 +179,7 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 		scratchStack    Stack
 		scratchScope    ScopeContext
 		smallStackBuf   [8]uint256.Int
+		largeStackBuf   []uint256.Int
 	)
 	if tracer != nil {
 		if ct, ok := tracer.(StepTraceCapability); ok {
@@ -352,8 +353,17 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 							scratchStack.data = smallStackBuf[:n]
 						}
 						preStack = &scratchStack
+					case preWords > 0:
+						start := 0
+						if len(stack.data) > preWords {
+							start = len(stack.data) - preWords
+						}
+						largeStackBuf = append(largeStackBuf[:0], stack.data[start:]...)
+						scratchStack.data = largeStackBuf
+						preStack = &scratchStack
 					default:
-						scratchStack.data = append(scratchStack.data[:0], stack.data...)
+						largeStackBuf = append(largeStackBuf[:0], stack.data...)
+						scratchStack.data = largeStackBuf
 						preStack = &scratchStack
 					}
 				}
@@ -372,11 +382,15 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 			ret, err = operation.execute(pc, in, contract, mem, stack)
 		}
 
+		// RPC trace cancellation (ErrTraceTimeout) is not a VM opcode fault;
+		// suppress CaptureFault across ancestor frames while still balancing
+		// CaptureStepEnd for two-phase tracers.
+		isFault := err != nil && !errors.Is(err, ErrTraceTimeout)
 		if wantStep {
 			cost := energyBefore - contract.Energy
 			if useTwoStep {
 				twoPhaseTracer.CaptureStepEnd(stepSlot, cost, err)
-				if err != nil {
+				if isFault {
 					depth := in.traceDepth()
 					if capTracer != nil {
 						scratchScope = ScopeContext{Memory: mem, Stack: nil, Contract: contract, tvm: in.tvm}
@@ -389,13 +403,13 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 				scratchScope = ScopeContext{Memory: mem, Stack: preStack, Contract: contract, tvm: in.tvm}
 				depth := in.traceDepth()
 				tracer.CaptureState(pcStart, op, energyBefore, cost, &scratchScope, in.returnData, depth, err)
-				if err != nil {
+				if isFault {
 					tracer.CaptureFault(pcStart, op, energyBefore, cost, &scratchScope, depth, err)
 				}
 			} else {
 				in.traceState(tracer, pcStart, op, energyBefore, cost, mem, preStack, contract, err)
 			}
-		} else if tracer != nil && err != nil {
+		} else if tracer != nil && isFault {
 			// StepTraceCapability skipped CaptureState for this opcode, but
 			// CaptureFault must still fire unconditionally on aborting opcodes.
 			cost := energyBefore - contract.Energy

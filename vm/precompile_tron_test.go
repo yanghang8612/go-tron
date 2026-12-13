@@ -655,13 +655,32 @@ func TestPre94SignaturePrecompiles_JavaWordIndexParity(t *testing.T) {
 	})
 
 	t.Run("nested_A_calls_B_calls_0x0a_OOM_escapes_vs_AIOOBE_caught", func(t *testing.T) {
-		// Build contract B: copies calldata to memory[0..calldatasize] and calls precompile 0x0a,
-		// then returns 1 byte (0x01) if the precompile call returned without propagating.
+		if got := ErrPrecompileJVMOOM.Error(); got != "Unknown Throwable" {
+			t.Fatalf("ErrPrecompileJVMOOM.Error() = %q, want %q", got, "Unknown Throwable")
+		}
+
+		// Build contract C (trivial leaf called by B to generate a child internalTx),
+		// contract B (factor 2.0x: emits LOG0, calls C, copies calldata and calls 0x0a),
+		// and contract A (factor 1.0x: emits LOG0, forwards calldata to B, returns [status, 0xaa]).
 		addrA := tcommon.Address{0x41, 0xa1}
 		addrB := tcommon.Address{0x41, 0xb1}
+		addrC := tcommon.Address{0x41, 0xc1}
 		caller := tcommon.Address{0x41, 0x01}
 
-		codeB := []byte{
+		codeC := []byte{byte(STOP)}
+
+		var codeB []byte
+		codeB = append(codeB,
+			// Emit child LOG0 (empty) so we can assert child logs are discarded on OOM.
+			byte(PUSH1), 0x00, byte(PUSH1), 0x00, byte(LOG0),
+			// Call leaf C so B accumulates a child internal transaction (B -> C).
+			byte(PUSH1), 0x00, byte(PUSH1), 0x00,
+			byte(PUSH1), 0x00, byte(PUSH1), 0x00,
+			byte(PUSH1), 0x00, byte(PUSH20),
+		)
+		codeB = append(codeB, addrC[1:]...)
+		codeB = append(codeB,
+			byte(PUSH2), 0x27, 0x10, byte(CALL), byte(POP),
 			// CALLDATACOPY(0, 0, CALLDATASIZE)
 			byte(CALLDATASIZE), byte(PUSH1), 0x00, byte(PUSH1), 0x00, byte(CALLDATACOPY),
 			// CALL(gas=50000, addr=0x0a, value=0, inOff=0, inSize=CALLDATASIZE, outOff=0, outSize=32)
@@ -673,11 +692,13 @@ func TestPre94SignaturePrecompiles_JavaWordIndexParity(t *testing.T) {
 			byte(CALL), byte(POP),
 			byte(PUSH1), 0x01, byte(PUSH1), 0x00, byte(MSTORE8),
 			byte(PUSH1), 0x01, byte(PUSH1), 0x00, byte(RETURN),
-		}
-		// Build contract A: forwards its calldata to B via CALL, stores CALL's
-		// status (0 or 1) at mem[0] and sentinel 0xaa at mem[1], and returns 2 bytes.
+		)
+
 		var codeA []byte
 		codeA = append(codeA,
+			// Emit entry-frame LOG0 (data byte 0xaa) to verify pre-Osaka retention vs Osaka clearing.
+			byte(PUSH1), 0xaa, byte(PUSH1), 0x00, byte(MSTORE8),
+			byte(PUSH1), 0x01, byte(PUSH1), 0x00, byte(LOG0),
 			byte(CALLDATASIZE), byte(PUSH1), 0x00, byte(PUSH1), 0x00, byte(CALLDATACOPY),
 			byte(PUSH1), 0x00, byte(PUSH1), 0x00,
 			byte(CALLDATASIZE), byte(PUSH1), 0x00,
@@ -693,31 +714,59 @@ func TestPre94SignaturePrecompiles_JavaWordIndexParity(t *testing.T) {
 			byte(PUSH1), 0x02, byte(PUSH1), 0x00, byte(RETURN),
 		)
 
-		runNested := func(precompileInput []byte) ([]byte, uint64, error) {
-			runTVM, sdb, _ := newTestTVMWithDB(t)
-			defer ReleaseTVM(runTVM)
+		runNested := func(precompileInput []byte, osaka bool) (*TVM, []byte, uint64, error) {
+			runTVM, sdb, dp := newTestTVMWithDB(t)
+			dp.SetAllowDynamicEnergy(true)
+			dp.SetCurrentCycleNumber(5)
+			dp.SetDynamicEnergyThreshold(1_000_000)
+			dp.SetDynamicEnergyIncreaseFactor(2_000)
+			dp.SetDynamicEnergyMaxFactor(34_000)
+
 			runTVM.cfg.Solidity059 = true
 			runTVM.cfg.SelfdestructRestrict = false
+			runTVM.cfg.DynamicEnergy = true
+			runTVM.cfg.Osaka = osaka
 			sdb.CreateAccount(caller, corepb.AccountType_Normal)
 			sdb.CreateAccount(addrA, corepb.AccountType_Contract)
 			sdb.CreateAccount(addrB, corepb.AccountType_Contract)
+			sdb.CreateAccount(addrC, corepb.AccountType_Contract)
 			sdb.SetCode(addrA, codeA)
 			sdb.SetCode(addrB, codeB)
-			return runTVM.Call(caller, addrA, precompileInput, 500_000, 0)
+			sdb.SetCode(addrC, codeC)
+
+			// A at 1.0x (stored factor 0), B at 2.0x (stored factor 10_000).
+			csA := coretypes.NewContractState(5)
+			csA.SetEnergyFactor(0)
+			_ = sdb.WriteContractState(addrA, csA)
+			csB := coretypes.NewContractState(5)
+			csB.SetEnergyFactor(10_000)
+			_ = sdb.WriteContractState(addrB, csB)
+
+			ret, left, err := runTVM.Call(caller, addrA, precompileInput, 500_000, 0)
+			return runTVM, ret, left, err
 		}
 
-		// 0. Sanity: valid pre-#94 0x0a call completes cleanly through B -> A returns [0x01, 0xaa].
+		// 0. Sanity: valid pre-#94 0x0a call completes cleanly through B -> A returns [0x01, 0xaa],
+		//    and B's 2.0x penalty, B->C internal tx, and both logs are merged normally.
 		validIn := buildPre94ValidateMultiSignInput(addr, 0, msgData, [][]byte{multiSig})
-		ret, left, err := runNested(validIn)
+		tvm0, ret, left, err := runNested(validIn, false)
 		if err != nil || len(ret) != 2 || ret[0] != 0x01 || ret[1] != 0xaa || left == 0 {
+			ReleaseTVM(tvm0)
 			t.Fatalf("nested valid 0x0a sanity failed: ret=%x left=%d err=%v", ret, left, err)
 		}
+		if tvm0.EnergyPenaltyTotal == 0 || len(tvm0.InternalTransactions) != 2 || len(tvm0.Logs) != 2 {
+			ReleaseTVM(tvm0)
+			t.Fatalf("nested valid sanity expected non-zero B penalty, 2 internal txs, 2 logs; got pen=%d itxs=%d logs=%d",
+				tvm0.EnergyPenaltyTotal, len(tvm0.InternalTransactions), len(tvm0.Logs))
+		}
+		ReleaseTVM(tvm0)
 
 		// 1. AIOOBE (RuntimeException): aborts B, but VM.play catches RuntimeException
 		//    so A observes CALL=0 and finishes normally returning [0x00, 0xaa].
 		aioobeIn := buildPre94ValidateMultiSignInput(addr, 0, msgData, [][]byte{multiSig, multiSig})
 		putUint64Word(aioobeIn, 192, 10_000) // sigs[1] relOff past EOF -> AIOOBE
-		ret, left, err = runNested(aioobeIn)
+		tvm1, ret, left, err := runNested(aioobeIn, false)
+		ReleaseTVM(tvm1)
 		if err != nil {
 			t.Fatalf("nested AIOOBE should be caught by caller A, got err=%v", err)
 		}
@@ -725,21 +774,63 @@ func TestPre94SignaturePrecompiles_JavaWordIndexParity(t *testing.T) {
 			t.Fatalf("nested AIOOBE expected A to observe CALL=0 and return [00 aa] with remaining energy, got ret=%x left=%d", ret, left)
 		}
 
-		// 2. Inner copyOfRange HotSpot VM-limit OOM (elemLen = MaxInt32): java.lang.Error
-		//    is NOT caught by VM.play, so it escapes B AND A -> ErrPrecompileJVMOOM + spendAllEnergy.
-		innerOOMIn := buildPre94ValidateMultiSignInput(addr, 0, msgData, [][]byte{multiSig})
-		putUint64Word(innerOOMIn, 192, math.MaxInt32)
-		_, left, err = runNested(innerOOMIn)
-		if !errors.Is(err, ErrPrecompileJVMOOM) || !errors.Is(err, ErrPrecompileUnknown) || left != 0 {
-			t.Fatalf("nested inner OOM must escape A with ErrPrecompileJVMOOM and left=0, got err=%v left=%d", err, left)
-		}
-
-		// 3. Outer `new byte[len][]` HotSpot VM-limit OOM (count = MaxInt32): also escapes A!
-		outerOOMIn := buildPre94ValidateMultiSignInput(addr, 0, msgData, [][]byte{multiSig})
-		putUint64Word(outerOOMIn, 128, math.MaxInt32) // sigs count = MaxInt32
-		_, left, err = runNested(outerOOMIn)
-		if !errors.Is(err, ErrPrecompileJVMOOM) || !errors.Is(err, ErrPrecompileUnknown) || left != 0 {
-			t.Fatalf("nested outer new byte[len][] OOM must escape A with ErrPrecompileJVMOOM and left=0, got err=%v left=%d", err, left)
+		// 2. Inner copyOfRange OOM & outer new byte[len][] OOM across pre-Osaka vs Osaka:
+		//    - escapes both B and A with exact message "Unknown Throwable" and left=0;
+		//    - unmerged child penalty from B (2.0x) is discarded -> EnergyPenaltyTotal == 0 (A is 1.0x);
+		//    - unmerged child internal tx (B -> C) is truncated -> only A -> B (Rejected=true) remains;
+		//    - pre-Osaka preserves A's entry-frame LOG0 (len=1, child log discarded); Osaka clears all logs (len=0).
+		for _, osaka := range []bool{false, true} {
+			for _, tc := range []struct {
+				name  string
+				build func() []byte
+			}{
+				{
+					name: "inner_copyOfRange_OOM",
+					build: func() []byte {
+						in := buildPre94ValidateMultiSignInput(addr, 0, msgData, [][]byte{multiSig})
+						putUint64Word(in, 192, math.MaxInt32)
+						return in
+					},
+				},
+				{
+					name: "outer_newArray_OOM",
+					build: func() []byte {
+						in := buildPre94ValidateMultiSignInput(addr, 0, msgData, [][]byte{multiSig})
+						putUint64Word(in, 128, math.MaxInt32)
+						return in
+					},
+				},
+			} {
+				// Note: Osaka ABI validation runs on 0x0a before extractBytesArray, and buildPre94ValidateMultiSignInput
+				// has 10 words = 5 header + 1*5 item words, so validAbiEncoding(in, 5, 5) == true!
+				tvmOOM, _, left, err := runNested(tc.build(), osaka)
+				if !errors.Is(err, ErrPrecompileJVMOOM) || !errors.Is(err, ErrPrecompileUnknown) || err.Error() != "Unknown Throwable" || left != 0 {
+					ReleaseTVM(tvmOOM)
+					t.Fatalf("osaka=%v %s: got err=%q left=%d, want ErrPrecompileJVMOOM(\"Unknown Throwable\") left=0", osaka, tc.name, err, left)
+				}
+				if tvmOOM.EnergyPenaltyTotal != 0 {
+					ReleaseTVM(tvmOOM)
+					t.Fatalf("osaka=%v %s: unmerged child B penalty leaked into EnergyPenaltyTotal=%d, want 0", osaka, tc.name, tvmOOM.EnergyPenaltyTotal)
+				}
+				if len(tvmOOM.InternalTransactions) != 1 || !tvmOOM.InternalTransactions[0].Rejected {
+					ReleaseTVM(tvmOOM)
+					t.Fatalf("osaka=%v %s: expected 1 rejected internal tx (A->B only, B->C truncated), got %d (%+v)",
+						osaka, tc.name, len(tvmOOM.InternalTransactions), tvmOOM.InternalTransactions)
+				}
+				wantLogs := 1
+				if osaka {
+					wantLogs = 0
+				}
+				if len(tvmOOM.Logs) != wantLogs {
+					ReleaseTVM(tvmOOM)
+					t.Fatalf("osaka=%v %s: entry-frame logs=%d, want %d", osaka, tc.name, len(tvmOOM.Logs), wantLogs)
+				}
+				if !osaka && (len(tvmOOM.Logs[0].Data) != 1 || tvmOOM.Logs[0].Data[0] != 0xaa) {
+					ReleaseTVM(tvmOOM)
+					t.Fatalf("pre-Osaka %s: retained wrong log data %x, want [aa]", tc.name, tvmOOM.Logs[0].Data)
+				}
+				ReleaseTVM(tvmOOM)
+			}
 		}
 	})
 }

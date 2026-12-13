@@ -1,6 +1,8 @@
 package vm
 
 import (
+	"errors"
+
 	"github.com/holiman/uint256"
 	tcommon "github.com/tronprotocol/go-tron/common"
 )
@@ -212,19 +214,20 @@ func (in *Interpreter) traceState(tracer Tracer, pc uint64, op OpCode, gas, cost
 	scope := in.newScope(mem, stack, contract)
 	depth := in.traceDepth()
 	tracer.CaptureState(pc, op, gas, cost, scope, in.returnData, depth, err)
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrTraceTimeout) {
 		tracer.CaptureFault(pc, op, gas, cost, scope, depth, err)
 	}
 }
 
 // tracePreExecuteFault dispatches pre-execute fault hooks (invalid opcode,
-// stack underflow/overflow, write protection, static out-of-energy).
+// stack underflow/overflow, write protection, static out-of-energy, CPU timeout).
 //
-// CaptureFault always fires whenever tracer != nil regardless of
-// NeedsStepTrace/NeedsOpStep, while CaptureState honors the step capability
-// filter. For non-capability tracers (capTracer == nil), stack is cloned so
-// retained *Stack pointers survive defer releaseExecutionStack(stack) after
-// Run returns; capability tracers reuse the frame-local scratchScope.
+// CaptureFault always fires whenever tracer != nil (except on RPC-side
+// ErrTraceTimeout cancellation) regardless of NeedsStepTrace/NeedsOpStep, while
+// CaptureState honors the step capability filter. For non-capability tracers
+// (capTracer == nil), stack is cloned so retained *Stack pointers survive
+// defer releaseExecutionStack(stack) after Run returns; capability tracers
+// reuse the frame-local scratchScope.
 func (in *Interpreter) tracePreExecuteFault(
 	tracer Tracer,
 	capTracer StepTraceCapability,
@@ -247,7 +250,9 @@ func (in *Interpreter) tracePreExecuteFault(
 		if needsStep && capTracer.NeedsOpStep(op) {
 			tracer.CaptureState(pc, op, gas, cost, scratchScope, in.returnData, depth, err)
 		}
-		tracer.CaptureFault(pc, op, gas, cost, scratchScope, depth, err)
+		if !errors.Is(err, ErrTraceTimeout) {
+			tracer.CaptureFault(pc, op, gas, cost, scratchScope, depth, err)
+		}
 		return
 	}
 	preStack := &Stack{data: append([]uint256.Int(nil), stack.data...)}

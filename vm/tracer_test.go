@@ -719,3 +719,199 @@ func TestCPUTimeoutDispatchesCaptureFaultAcrossTracerTypes(t *testing.T) {
 		}
 	})
 }
+
+type nestedTimeoutHookTracer struct {
+	Tracer
+	onEnter func()
+}
+
+func (h *nestedTimeoutHookTracer) CaptureEnter(typ OpCode, from, to tcommon.Address, input []byte, energy uint64, value int64) {
+	if h.onEnter != nil {
+		h.onEnter()
+	}
+	h.Tracer.CaptureEnter(typ, from, to, input, energy, value)
+}
+
+type nestedTimeoutCapHookTracer struct {
+	*filteredCapabilityTracer
+	onEnter func()
+}
+
+func (h *nestedTimeoutCapHookTracer) CaptureEnter(typ OpCode, from, to tcommon.Address, input []byte, energy uint64, value int64) {
+	if h.onEnter != nil {
+		h.onEnter()
+	}
+	h.filteredCapabilityTracer.CaptureEnter(typ, from, to, input, energy, value)
+}
+
+type nestedTimeoutTwoPhaseTracer struct {
+	twoPhaseRecorderTracer
+	begins  int
+	ends    int
+	onEnter func()
+}
+
+func (n *nestedTimeoutTwoPhaseTracer) CaptureEnter(typ OpCode, from, to tcommon.Address, input []byte, energy uint64, value int64) {
+	if n.onEnter != nil {
+		n.onEnter()
+	}
+	n.twoPhaseRecorderTracer.CaptureEnter(typ, from, to, input, energy, value)
+}
+
+func (n *nestedTimeoutTwoPhaseTracer) CaptureStepBegin(pc uint64, op OpCode, energy uint64, scope *ScopeContext, rData []byte, depth int) int {
+	n.begins++
+	return n.twoPhaseRecorderTracer.CaptureStepBegin(pc, op, energy, scope, rData, depth)
+}
+
+func (n *nestedTimeoutTwoPhaseTracer) CaptureStepEnd(slot int, cost uint64, err error) {
+	n.ends++
+	n.twoPhaseRecorderTracer.CaptureStepEnd(slot, cost, err)
+}
+
+// TestNestedTraceTimeoutSuppressesCaptureFaultAcrossTracers verifies EXEC-05/13:
+// when a child frame cancels with ErrTraceTimeout, parent CALL frames suppress
+// CaptureFault across ordinary, filtered capability, and two-phase tracers
+// (while still balancing CaptureStepEnd on two-phase tracers).
+func TestNestedTraceTimeoutSuppressesCaptureFaultAcrossTracers(t *testing.T) {
+	parent := tcommon.Address{0x41, 0x31}
+	child := tcommon.Address{0x41, 0x32}
+	childCode := []byte{byte(PUSH1), 0x01, byte(POP), byte(STOP)}
+	var parentCode []byte
+	parentCode = append(parentCode,
+		byte(PUSH1), 0x00, byte(PUSH1), 0x00,
+		byte(PUSH1), 0x00, byte(PUSH1), 0x00,
+		byte(PUSH1), 0x00, byte(PUSH20),
+	)
+	parentCode = append(parentCode, child[1:]...)
+	parentCode = append(parentCode, byte(PUSH3), 0x01, 0x86, 0xa0, byte(CALL), byte(STOP))
+
+	runNestedTimeout := func(buildTracer func(expireChild func()) Tracer) error {
+		var evm *TVM
+		expireChild := func() {
+			// Expire TraceDeadline right as child frame enters so child's Run
+			// immediately cancels with ErrTraceTimeout at step 0, deterministically
+			// propagating ErrTraceTimeout back through parent's CALL opcode.
+			evm.interpreter.tvmConfig.TraceDeadline = time.Now().Add(-time.Second)
+		}
+		evm = newTestEVMWithConfig(t, TVMConfig{
+			Tracer:        buildTracer(expireChild),
+			TraceDeadline: time.Now().Add(time.Hour),
+		})
+		evm.StateDB.CreateAccount(parent, corepb.AccountType_Contract)
+		evm.StateDB.CreateAccount(child, corepb.AccountType_Contract)
+		evm.StateDB.SetCode(parent, parentCode)
+		evm.StateDB.SetCode(child, childCode)
+		_, _, err := evm.Call(tcommon.Address{0x41, 0x01}, parent, nil, 10_000_000, 0)
+		return err
+	}
+
+	t.Run("ordinary_tracer", func(t *testing.T) {
+		rec := &recorderTracer{}
+		err := runNestedTimeout(func(expireChild func()) Tracer {
+			return &nestedTimeoutHookTracer{Tracer: rec, onEnter: expireChild}
+		})
+		if !errors.Is(err, ErrTraceTimeout) {
+			t.Fatalf("expected ErrTraceTimeout, got %v", err)
+		}
+		if len(rec.faults) != 0 {
+			t.Fatalf("nested ErrTraceTimeout must dispatch 0 CaptureFaults, got %+v", rec.faults)
+		}
+	})
+
+	t.Run("filtered_capability_tracer", func(t *testing.T) {
+		tr := &filteredCapabilityTracer{needsStep: false}
+		err := runNestedTimeout(func(expireChild func()) Tracer {
+			return &nestedTimeoutCapHookTracer{filteredCapabilityTracer: tr, onEnter: expireChild}
+		})
+		if !errors.Is(err, ErrTraceTimeout) {
+			t.Fatalf("expected ErrTraceTimeout, got %v", err)
+		}
+		if len(tr.faults) != 0 {
+			t.Fatalf("filtered tracer nested ErrTraceTimeout must dispatch 0 CaptureFaults, got %+v", tr.faults)
+		}
+	})
+
+	t.Run("two_phase_tracer_balanced_begin_end_no_fault", func(t *testing.T) {
+		tr := &nestedTimeoutTwoPhaseTracer{}
+		err := runNestedTimeout(func(expireChild func()) Tracer {
+			tr.onEnter = expireChild
+			return tr
+		})
+		if !errors.Is(err, ErrTraceTimeout) {
+			t.Fatalf("expected ErrTraceTimeout, got %v", err)
+		}
+		if len(tr.faults) != 0 {
+			t.Fatalf("two-phase tracer nested ErrTraceTimeout must dispatch 0 CaptureFaults, got %+v", tr.faults)
+		}
+		if tr.begins != 1 || tr.ends != 1 {
+			t.Fatalf("two-phase CaptureStepBegin/End unbalanced: begins=%d ends=%d", tr.begins, tr.ends)
+		}
+		// Verify parent CALL step received ErrTraceTimeout via CaptureStepEnd.
+		sawCallTimeout := false
+		for _, s := range tr.steps {
+			if s.op == CALL && errors.Is(s.err, ErrTraceTimeout) {
+				sawCallTimeout = true
+			}
+		}
+		if !sawCallTimeout {
+			t.Fatalf("parent CALL step was not patched with ErrTraceTimeout: %+v", tr.steps)
+		}
+	})
+}
+
+type topKStackCapTracer struct {
+	recorderTracer
+	k            int
+	stopStackLen int
+	stopWords    []uint64
+}
+
+var _ StepTraceCapability = (*topKStackCapTracer)(nil)
+
+func (t *topKStackCapTracer) NeedsStepTrace() bool       { return true }
+func (t *topKStackCapTracer) NeedsOpStep(op OpCode) bool { return op == STOP }
+func (t *topKStackCapTracer) PreStackWords(op OpCode) int {
+	if op == STOP {
+		return t.k
+	}
+	return 0
+}
+func (t *topKStackCapTracer) CaptureState(_ uint64, op OpCode, _, _ uint64, scope *ScopeContext, _ []byte, _ int, _ error) {
+	if op == STOP && scope != nil && scope.Stack != nil {
+		data := scope.Stack.Data()
+		t.stopStackLen = len(data)
+		t.stopWords = make([]uint64, len(data))
+		for i := range data {
+			t.stopWords[i] = data[i].Uint64()
+		}
+	}
+}
+
+// TestStepTraceCapabilityPreStackWordsGreaterThanSmallBuf verifies EXEC-05:
+// when PreStackWords(op) = k > len(smallStackBuf) (e.g. k=9 on a 20-word stack),
+// only the top k words are copied (not the entire stack).
+func TestStepTraceCapabilityPreStackWordsGreaterThanSmallBuf(t *testing.T) {
+	var code []byte
+	for i := byte(1); i <= 20; i++ {
+		code = append(code, byte(PUSH1), i)
+	}
+	code = append(code, byte(STOP))
+
+	tr := &topKStackCapTracer{k: 9}
+	evm := newTestEVMWithConfig(t, TVMConfig{Tracer: tr})
+	evm.Depth = 1
+	contract := NewContract(tcommon.Address{0x41, 0x01}, tcommon.Address{0x41, 0x02}, 0, 100_000)
+	contract.SetCode(tcommon.Address{0x41, 0x02}, code)
+	if _, err := evm.interpreter.Run(contract); err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if tr.stopStackLen != 9 {
+		t.Fatalf("PreStackWords(9) on 20-word stack delivered %d words, want 9 (%v)", tr.stopStackLen, tr.stopWords)
+	}
+	for i := 0; i < 9; i++ {
+		want := uint64(12 + i) // top 9 of 1..20 -> [12..20]
+		if tr.stopWords[i] != want {
+			t.Fatalf("stopWords[%d] = %d, want %d (all=%v)", i, tr.stopWords[i], want, tr.stopWords)
+		}
+	}
+}

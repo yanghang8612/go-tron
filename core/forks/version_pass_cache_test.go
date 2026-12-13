@@ -487,7 +487,10 @@ func TestVersionPassCache_PassResetNoABAPollution(t *testing.T) {
 	t.Run("concurrent_scope_resets_keep_passed_and_pending_atomic_and_aligned_with_root", func(t *testing.T) {
 		root := NewVersionPassCache()
 		scope := root.BlockScope()
-		passingStore := concurrentForkStore{35: statsWithUpvotes(27, 19)}
+		passingStore := concurrentForkStore{
+			27: statsWithUpvotes(27, 27), // meets v27's 80% quorum to exercise concurrent passed promotion
+			35: statsWithUpvotes(27, 19),
+		}
 		pendingStore := concurrentForkStore{35: statsWithUpvotes(27, 3)}
 
 		var wg sync.WaitGroup
