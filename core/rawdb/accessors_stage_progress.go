@@ -34,10 +34,15 @@ const (
 	// execution and receipts remain authoritative, so the stage may lag Finish
 	// and be rebuilt from canonical block bodies after interruption.
 	StageTxLookup StageID = "TxLookup"
-	// StageStateHistoryIndex records the highest canonical block whose derived
-	// hash -> block posting rows have been materialized. State changesets
-	// and tx ranges are authoritative; bulk sync may defer this index until the
-	// covered blocks are solidified, then rebuild it with ordered ETL writes.
+	// StageStateHistoryIndex records the highest canonical block covered by the
+	// derived history-index stage. Normally it tracks materialized hash -> block
+	// posting rows built via ordered ETL from authoritative state changesets and
+	// tx ranges. In finite non-cold history modes (minimal, full, blocks) during
+	// deep catch-up, expired-only fast-forward may advance this stage through
+	// already-expired blocks without writing postings; those skipped heights are
+	// recorded in stateHistoryIndexSkippedThroughKey (ReadStateHistoryIndexSkippedThrough),
+	// and historical readers fall back to direct changeset scans whenever a query
+	// overlaps unpruned blocks <= skippedThrough.
 	StageStateHistoryIndex StageID = "StateHistoryIndex"
 	// StageSnapshotBuild records the highest canonical source block whose
 	// state-domain history files have been published. It is hash-bound so

@@ -297,6 +297,7 @@ func (bc *BlockChain) commitAsync(
 	//    commit error never leaks partial mutations into those caches.
 	bc.pendingTxIndex.AddBlock(block.Number(), block.Transactions())
 	bc.permUpdatedOwners.RecordBlock(block.Number(), block.Transactions())
+	bc.invalidateReadAheadForBlock(block.Number(), block.Transactions(), plan.commit != nil)
 	bc.updateKhaosWindow(block.Number(), dynProps.LatestSolidifiedBlockNum())
 	plan.txInfoBatchHandedOff = true
 	capturedHandedOff = true

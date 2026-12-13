@@ -98,6 +98,7 @@ func DirectHistoryRanges() []PhysicalSpaceRange {
 		{"state_change_posting_v4", stateChangePostingV4Prefix},
 		{"state_change_directory", stateChangeKeyDirectoryPrefix},
 		{"state_change_owner_spans", stateChangeOwnerSpansPrefix},
+		{"state_history_index_meta", stateHistoryIndexMetaPrefix},
 	}
 	ranges := make([]PhysicalSpaceRange, 0, len(groups)+1)
 	for _, group := range groups {
@@ -120,6 +121,7 @@ func IsDirectHistoryKey(key []byte) bool {
 		bytes.HasPrefix(key, stateChangePostingV4Prefix) ||
 		bytes.HasPrefix(key, stateChangeKeyDirectoryPrefix) ||
 		bytes.HasPrefix(key, stateChangeOwnerSpansPrefix) ||
+		bytes.HasPrefix(key, stateHistoryIndexMetaPrefix) ||
 		bytes.Equal(key, []byte(stageProgressPrefixString+string(StageStateHistoryIndex)))
 }
 
@@ -129,7 +131,7 @@ func IsDirectHistoryKey(key []byte) bool {
 func directHistoryPrefixPartition(prefix []byte) (history, exclusive bool) {
 	for _, family := range [...][]byte{
 		stateChangeSetPrefix, stateTxRangePrefix, stateHistorySharedChunkPrefix,
-		stateHistorySharedBucketPrefix, stateChangePostingPrefix, stateChangePostingV4Prefix, stateChangeKeyDirectoryPrefix, stateChangeOwnerSpansPrefix,
+		stateHistorySharedBucketPrefix, stateChangePostingPrefix, stateChangePostingV4Prefix, stateChangeKeyDirectoryPrefix, stateChangeOwnerSpansPrefix, stateHistoryIndexMetaPrefix,
 	} {
 		if bytes.HasPrefix(prefix, family) {
 			return true, true
@@ -153,6 +155,7 @@ func isDirectHistoryKeyString(key string) bool {
 		strings.HasPrefix(key, string(stateChangePostingV4Prefix)) ||
 		strings.HasPrefix(key, string(stateChangeKeyDirectoryPrefix)) ||
 		strings.HasPrefix(key, string(stateChangeOwnerSpansPrefix)) ||
+		strings.HasPrefix(key, string(stateHistoryIndexMetaPrefix)) ||
 		key == stageProgressPrefixString+string(StageStateHistoryIndex)
 }
 
@@ -324,7 +327,8 @@ func ClassifyPhysicalKeyString(key string) PhysicalKeyFamily {
 	case strings.HasPrefix(key, "state-change-posting-v3-"),
 		strings.HasPrefix(key, "state-change-posting-v4-"),
 		strings.HasPrefix(key, "state-change-keys-v3-"),
-		strings.HasPrefix(key, string(stateChangeOwnerSpansPrefix)):
+		strings.HasPrefix(key, string(stateChangeOwnerSpansPrefix)),
+		strings.HasPrefix(key, string(stateHistoryIndexMetaPrefix)):
 		return PhysicalKeyFamilyStateChangeIndex
 	case strings.HasPrefix(key, "sync-staged-block-v1-"):
 		return PhysicalKeyFamilyStagedBody
@@ -627,6 +631,16 @@ var (
 	// exact encoded SHA256. Derived keys do not enter MuHash or history exports.
 	// Key: state-change-owner-spans-v1- || blockNum BE64
 	stateChangeOwnerSpansPrefix = []byte("state-change-owner-spans-v1-")
+
+	// stateHistoryIndexMetaPrefix stores derived history-index metadata in the
+	// direct history DB so it commits atomically in the same Pebble batch as
+	// StageStateHistoryIndex.
+	// stateHistoryIndexSkippedThroughKey records the highest canonical block
+	// fast-forwarded past without posting/directory ETL (finite non-cold modes).
+	// Any historical reader whose range overlaps <= skippedThrough bypasses the
+	// posting/directory index and scans authoritative changesets directly.
+	stateHistoryIndexMetaPrefix        = []byte("state-history-index-meta-v1-")
+	stateHistoryIndexSkippedThroughKey = []byte("state-history-index-meta-v1-skipped-through")
 
 	// stateChangePostingPrefix is the compact exact-key history index (v3). The
 	// SHA-256 digest narrows a lookup to candidate blocks; readers must still

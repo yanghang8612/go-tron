@@ -156,6 +156,12 @@ func TestSyncServiceSteadyDerivedStagesCatchUpStateHistoryIndexInLiveGossip(t *t
 	if err := bc.InsertBlock(b3); err != nil {
 		t.Fatalf("InsertBlock(3): %v", err)
 	}
+	// Ensure durable StageFinish has settled through solidified block 1 so
+	// StageTxLookup has a genuinely advanceable backlog (L10).
+	bc.WaitForFlushSettled()
+	if finishRow, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageFinish); err != nil || !ok || finishRow.BlockNum == 0 {
+		t.Fatalf("expected settled durable StageFinish > 0, got row=%+v ok=%v err=%v", finishRow, ok, err)
+	}
 	if got := bc.DynProps().LatestSolidifiedBlockNum(); got != 1 {
 		t.Fatalf("solidified after 3 distinct witnesses = %d, want 1", got)
 	}
@@ -261,6 +267,12 @@ func TestSyncServiceSteadyDerivedStagesSkipWhenPaused(t *testing.T) {
 	if err := bc.InsertBlock(b3); err != nil {
 		t.Fatalf("InsertBlock(3): %v", err)
 	}
+	// Ensure durable StageFinish has settled through solidified block 1 so
+	// StageTxLookup has a genuinely advanceable backlog (L10).
+	bc.WaitForFlushSettled()
+	if finishRow, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageFinish); err != nil || !ok || finishRow.BlockNum == 0 {
+		t.Fatalf("expected settled durable StageFinish > 0, got row=%+v ok=%v err=%v", finishRow, ok, err)
+	}
 
 	ss := NewSyncService(bc, nil)
 	ss.derivedStageInterval = 15 * time.Millisecond
@@ -271,5 +283,190 @@ func TestSyncServiceSteadyDerivedStagesSkipWhenPaused(t *testing.T) {
 	time.Sleep(80 * time.Millisecond)
 	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageStateHistoryIndex); err != nil || !ok || row.BlockNum != 0 {
 		t.Fatalf("paused sync unexpectedly advanced StageStateHistoryIndex: row=%+v ok=%v err=%v", row, ok, err)
+	}
+	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageTxLookup); err != nil || !ok || row.BlockNum != 0 {
+		t.Fatalf("paused sync unexpectedly advanced StageTxLookup: row=%+v ok=%v err=%v", row, ok, err)
+	}
+	// Direct bulk derived-stage wake and finishSyncInternal must also respect pause (M3).
+	ss.scheduleDerivedSyncStages()
+	ss.derivedWG.Wait()
+	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageTxLookup); err != nil || !ok || row.BlockNum != 0 {
+		t.Fatalf("bulk derived wake advanced StageTxLookup while paused: row=%+v ok=%v err=%v", row, ok, err)
+	}
+}
+
+func TestSyncServiceNearTipFiniteHistoryClassification(t *testing.T) {
+	makeChain := func(mode string, window uint64) *SyncService {
+		t.Helper()
+		db, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		cfg := *params.MainnetChainConfig
+		cfg.HistoryEnabled = true
+		cfg.HistoryMode = mode
+		cfg.HistoryPruneWindow = window
+		genesis := &params.Genesis{
+			Config:            &cfg,
+			DynamicProperties: map[string]int64{"next_maintenance_time": 1<<62 - 1},
+		}
+		if _, _, err := core.SetupGenesisBlock(db, genesis); err != nil {
+			t.Fatal(err)
+		}
+		bc, err := core.NewBlockChain(db, state.NewDatabase(rawdb.WrapKeyValueStore(db)), &cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { bc.Close() })
+		ss := NewSyncService(bc, nil)
+		ss.mu.Lock()
+		ss.initSessionLocked(time.Now())
+		ss.mu.Unlock()
+		return ss
+	}
+
+	// Cold modes (snap, archive) must NEVER enter near-tip finite-history acceleration (M2).
+	for _, mode := range []string{params.HistoryModeSnap, params.HistoryModeArchive} {
+		ss := makeChain(mode, 256)
+		ss.targetHeadNum.Store(100_000)
+		if ss.shouldFastForwardExpiredStateHistoryIndex() || ss.isNearTipFiniteHistorySync() {
+			t.Fatalf("mode %s deep sync: ff=%v nearTip=%v, want false/false", mode, ss.shouldFastForwardExpiredStateHistoryIndex(), ss.isNearTipFiniteHistorySync())
+		}
+		ss.targetHeadNum.Store(100)
+		if ss.shouldFastForwardExpiredStateHistoryIndex() || ss.isNearTipFiniteHistorySync() {
+			t.Fatalf("mode %s near tip: ff=%v nearTip=%v, want false/false", mode, ss.shouldFastForwardExpiredStateHistoryIndex(), ss.isNearTipFiniteHistorySync())
+		}
+	}
+
+	// Finite mode (minimal): deep sync fast-forwards (not near-tip); near-tip switches cleanly.
+	ssMin := makeChain(params.HistoryModeMinimal, 1024)
+	ssMin.targetHeadNum.Store(100_000)
+	if !ssMin.shouldFastForwardExpiredStateHistoryIndex() || ssMin.isNearTipFiniteHistorySync() {
+		t.Fatalf("minimal deep sync: ff=%v nearTip=%v, want true/false", ssMin.shouldFastForwardExpiredStateHistoryIndex(), ssMin.isNearTipFiniteHistorySync())
+	}
+	ssMin.targetHeadNum.Store(1024 + stateHistoryIndexExpiredFastForwardMargin)
+	if ssMin.shouldFastForwardExpiredStateHistoryIndex() || !ssMin.isNearTipFiniteHistorySync() {
+		t.Fatalf("minimal near tip: ff=%v nearTip=%v, want false/true", ssMin.shouldFastForwardExpiredStateHistoryIndex(), ssMin.isNearTipFiniteHistorySync())
+	}
+}
+
+func TestSyncServiceInFlightInterruptionAndFinishSyncPauseGuard(t *testing.T) {
+	bc, wits := newSteadyDerivedStageTestChain(t)
+	b1 := buildWitnessBlock(t, 1, bc.CurrentBlock().Hash(), wits[0], wits[0], wits[1])
+	if err := bc.InsertSyncBlocksWithStageHook([]*types.Block{b1}, nil); err != nil {
+		t.Fatalf("InsertSyncBlocksWithStageHook(1): %v", err)
+	}
+	b2 := buildWitnessBlock(t, 2, b1.Hash(), wits[1], wits[0], wits[1])
+	if err := bc.InsertBlock(b2); err != nil {
+		t.Fatalf("InsertBlock(2): %v", err)
+	}
+	b3 := buildWitnessBlock(t, 3, b2.Hash(), wits[2], wits[0], wits[1])
+	if err := bc.InsertBlock(b3); err != nil {
+		t.Fatalf("InsertBlock(3): %v", err)
+	}
+	// Ensure durable StageFinish has settled through solidified block 1 so
+	// StageTxLookup has a genuinely advanceable backlog (L10).
+	bc.WaitForFlushSettled()
+	if finishRow, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageFinish); err != nil || !ok || finishRow.BlockNum == 0 {
+		t.Fatalf("expected settled durable StageFinish > 0, got row=%+v ok=%v err=%v", finishRow, ok, err)
+	}
+
+	// 1. Interruptible fast-forward must abort before publishing when interrupted.
+	if res, err := bc.AdvanceStateHistoryIndexStageExpiredOnlyInterruptible(1, func() bool { return true }); !errors.Is(err, rawdb.ErrStateHistoryIndexRebuildInterrupted) || res.Advanced {
+		t.Fatalf("interrupted expired fast-forward: res=%+v err=%v", res, err)
+	}
+	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageStateHistoryIndex); err != nil || !ok || row.BlockNum != 0 {
+		t.Fatalf("interrupted fast-forward advanced StageStateHistoryIndex: row=%+v ok=%v err=%v", row, ok, err)
+	}
+
+	// 2. finishSyncInternal must skip derived drains AND completion hooks when paused (M7).
+	ss := NewSyncService(bc, nil)
+	completeFired := false
+	ss.AddSyncCompleteHook(func() { completeFired = true })
+	ss.mu.Lock()
+	ss.initSessionLocked(time.Now())
+	ss.mu.Unlock()
+	ss.stats.RecordSpeed(time.Now(), 3, time.Millisecond)
+	ss.pause.Enter(3, errors.New("paused mid-finish"))
+	ss.finishSyncInternal(false)
+
+	if completeFired {
+		t.Fatal("finishSyncInternal fired sync-complete hook while paused (M7)")
+	}
+	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageStateHistoryIndex); err != nil || !ok || row.BlockNum != 0 {
+		t.Fatalf("paused finishSyncInternal advanced StageStateHistoryIndex: row=%+v ok=%v err=%v", row, ok, err)
+	}
+	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageTxLookup); err != nil || !ok || row.BlockNum != 0 {
+		t.Fatalf("paused finishSyncInternal advanced StageTxLookup: row=%+v ok=%v err=%v", row, ok, err)
+	}
+
+	// 3. M7-R4: Pre-enqueue reset must reject bulk wake originating from staleGen
+	// BEFORE updating pending state or spawning the production worker (0 passes).
+	ss2 := NewSyncService(bc, nil)
+	preEnqueuePasses := 0
+	ss2.onDerivedWorkerPass = func() { preEnqueuePasses++ }
+	ss2.mu.Lock()
+	ss2.initSessionLocked(time.Now())
+	staleGen := ss2.sessionGen
+	ss2.bumpSessionGenLocked()
+	ss2.mu.Unlock()
+	ss2.scheduleDerivedSyncStagesForSession(staleGen)
+	ss2.derivedWG.Wait()
+	if preEnqueuePasses != 0 {
+		t.Fatalf("pre-enqueue stale bulk wake spawned %d worker passes, want 0", preEnqueuePasses)
+	}
+	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageStateHistoryIndex); err != nil || !ok || row.BlockNum != 0 {
+		t.Fatalf("pre-enqueue stale bulk wake advanced StageStateHistoryIndex: row=%+v ok=%v err=%v", row, ok, err)
+	}
+	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageTxLookup); err != nil || !ok || row.BlockNum != 0 {
+		t.Fatalf("pre-enqueue stale bulk wake advanced StageTxLookup: row=%+v ok=%v err=%v", row, ok, err)
+	}
+
+	// 4. L10 / M7-R3: Exercise the REAL production derived worker goroutine
+	// dequeuing a pending bulk wake whose session reset while the worker was busy.
+	ss3 := NewSyncService(bc, nil)
+	ss3.mu.Lock()
+	ss3.initSessionLocked(time.Now())
+	origGen := ss3.sessionGen
+	ss3.mu.Unlock()
+	passEntered := make(chan struct{})
+	passRelease := make(chan struct{})
+	passCount := 0
+	ss3.onDerivedWorkerPass = func() {
+		passCount++
+		if passCount == 1 {
+			close(passEntered)
+			<-passRelease
+		}
+	}
+	// Start the real worker with a steady wake (no-op while syncing=true), pause
+	// inside pass 1, enqueue a bulk wake for origGen, reset sessionGen, and release.
+	ss3.scheduleSteadyDerivedSyncStages()
+	<-passEntered
+	ss3.scheduleDerivedSyncStagesForSession(origGen)
+	ss3.mu.Lock()
+	ss3.bumpSessionGenLocked()
+	liveGen := ss3.sessionGen
+	ss3.mu.Unlock()
+	close(passRelease)
+	ss3.derivedWG.Wait()
+	if passCount != 2 {
+		t.Fatalf("expected real worker to execute pass 1 and dequeue pass 2, got %d passes", passCount)
+	}
+	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageStateHistoryIndex); err != nil || !ok || row.BlockNum != 0 {
+		t.Fatalf("real worker advanced StageStateHistoryIndex from stale pending wake: row=%+v ok=%v err=%v", row, ok, err)
+	}
+	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageTxLookup); err != nil || !ok || row.BlockNum != 0 {
+		t.Fatalf("real worker advanced StageTxLookup from stale pending wake: row=%+v ok=%v err=%v", row, ok, err)
+	}
+
+	// Positive control (L10): scheduling under the live generation MUST advance
+	// StageTxLookup across the settled durable Finish backlog.
+	ss3.onDerivedWorkerPass = nil
+	ss3.scheduleDerivedSyncStagesForSession(liveGen)
+	ss3.derivedWG.Wait()
+	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageTxLookup); err != nil || !ok || row.BlockNum == 0 {
+		t.Fatalf("positive control under liveGen failed to advance StageTxLookup: row=%+v ok=%v err=%v", row, ok, err)
 	}
 }

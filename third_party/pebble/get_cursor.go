@@ -7,6 +7,7 @@ package pebble
 import (
 	"context"
 	"errors"
+	"math/bits"
 
 	"github.com/cockroachdb/pebble/internal/keyspan"
 	"github.com/cockroachdb/pebble/internal/manifest"
@@ -14,7 +15,7 @@ import (
 
 const (
 	getCursorTableLimit    = 4
-	getCursorMaxTableLimit = 32
+	getCursorMaxTableLimit = 64
 )
 
 // GetCursorStats counts cursor-local table iterator construction and reuse.
@@ -33,7 +34,7 @@ type GetCursorStats struct {
 // Close every cursor before closing its Snapshot or DB. Like an Iterator, a
 // cursor pins a readState (including memtables and obsolete SSTs) for its short
 // lifetime. By default at most four point/range-deletion iterator pairs are retained.
-// An explicit immutable option can retain at most 32 pairs. This
+// An explicit immutable option can retain at most 64 pairs. This
 // bounds table handles, not their variable-size blocks or zombie bytes.
 // An operation error poisons subsequent Get calls. The failing operation
 // cleans up all table resources and joins their errors with the operation error.
@@ -57,8 +58,13 @@ type GetCursor struct {
 	// and overflow is never resized: wrappers and filters borrow both arrays.
 	extendedTables []getCursorTable
 	tableLimit     int
-	stats          GetCursorStats
-	useL6Filters   bool
+	// leasedMask tracks slots leased by the active Get (bits 0..3 = inline
+	// tables, bits 4..63 = extendedTables[0..59]) so ReleaseValue clears only
+	// leased slots instead of scanning all 64 slots on every memtable hit.
+	leasedMask   uint64
+	retained     uint64
+	stats        GetCursorStats
+	useL6Filters bool
 }
 
 type getCursorTable struct {
@@ -94,7 +100,7 @@ type GetCursorOptions struct {
 	// fall back to ordinary lookup. Range deletions remain independently read.
 	UseL6Filters bool
 	// MaxRetainedTables bounds retained point/range-deletion pairs. Zero uses
-	// the default four inline slots. Supported explicit bounds are 4, 8, 16, 32.
+	// the default four inline slots. Supported explicit bounds are 4, 8, 16, 32, 64.
 	// Overflow storage is allocated only when all four inline slots are occupied
 	// and a compatible lookup needs another retained table, never at scope creation.
 	MaxRetainedTables int
@@ -120,9 +126,9 @@ func (s *Snapshot) NewGetCursorWithOptions(opts GetCursorOptions) (*GetCursor, e
 		limit = getCursorTableLimit
 	}
 	switch limit {
-	case getCursorTableLimit, 8, 16, getCursorMaxTableLimit:
+	case getCursorTableLimit, 8, 16, 32, getCursorMaxTableLimit:
 	default:
-		return nil, errors.New("pebble: GetCursor MaxRetainedTables must be 0, 4, 8, 16 or 32")
+		return nil, errors.New("pebble: GetCursor MaxRetainedTables must be 0, 4, 8, 16, 32 or 64")
 	}
 	c := &GetCursor{db: s.db, seqNum: s.seqNum, readState: s.db.loadReadState(), useL6Filters: opts.UseL6Filters, tableLimit: limit}
 	c.tableIters = c.newIters
@@ -190,12 +196,15 @@ func (c *GetCursor) ReleaseValue() error {
 	// all borrowed state except the existing bounded key buffer. Do not access
 	// the allocation after Close: another independent cursor may already own it.
 	c.iter = nil
-	for i := range c.tables {
-		c.tables[i].leased = false
+	for m := c.leasedMask; m != 0; m &= m - 1 {
+		idx := bits.TrailingZeros64(m)
+		if idx < getCursorTableLimit {
+			c.tables[idx].leased = false
+		} else {
+			c.extendedTables[idx-getCursorTableLimit].leased = false
+		}
 	}
-	for i := range c.extendedTables {
-		c.extendedTables[i].leased = false
-	}
+	c.leasedMask = 0
 	if err != nil {
 		// Do all cleanup in the failing operation, so a speculative read error
 		// cannot reappear later as an unrelated session-close error.
@@ -230,35 +239,38 @@ func (c *GetCursor) Close() error {
 
 // reusableGetCursorTable and availableGetCursorTable never allocate or move a
 // slot. The ordinary four-slot path never scans unallocated overflow capacity.
-func reusableGetCursorTable(slots []getCursorTable, file *manifest.FileMetadata, level manifest.Level) *getCursorTable {
+func reusableGetCursorTable(slots []getCursorTable, file *manifest.FileMetadata, level manifest.Level) (*getCursorTable, int) {
 	for i := range slots {
 		t := &slots[i]
 		if t.file == file && t.level == level && !t.leased {
-			return t
+			return t, i
 		}
 	}
-	return nil
+	return nil, -1
 }
 
-func availableGetCursorTable(slots []getCursorTable) *getCursorTable {
+func availableGetCursorTable(slots []getCursorTable) (*getCursorTable, int) {
 	var slot *getCursorTable
+	slotIdx := -1
 	for i := range slots {
 		t := &slots[i]
 		if t.leased {
 			continue
 		}
 		if t.file == nil {
-			return t
+			return t, i
 		}
 		if slot == nil || t.lastUsed < slot.lastUsed {
 			slot = t
+			slotIdx = i
 		}
 	}
-	return slot
+	return slot, slotIdx
 }
 
 func (c *GetCursor) closeTable(t *getCursorTable) error {
 	var err error
+	wasOccupied := t.file != nil
 	if t.point.internalIterator != nil {
 		err = t.point.internalIterator.Close()
 	}
@@ -266,6 +278,9 @@ func (c *GetCursor) closeTable(t *getCursorTable) error {
 		err = errors.Join(err, t.rangeDel.FragmentIterator.Close())
 	}
 	*t = getCursorTable{}
+	if wasOccupied && c.retained > 0 {
+		c.retained--
+	}
 	return err
 }
 func (c *GetCursor) closeTables() error {
@@ -276,6 +291,8 @@ func (c *GetCursor) closeTables() error {
 	for i := range c.extendedTables {
 		err = errors.Join(err, c.closeTable(&c.extendedTables[i]))
 	}
+	c.leasedMask = 0
+	c.retained = 0
 	return err
 }
 
@@ -291,14 +308,18 @@ func (c *GetCursor) newIters(ctx context.Context, file *manifest.FileMetadata,
 		opts.KeyTypes == IterKeyTypePointsOnly && !opts.OnlyReadGuaranteedDurable && !opts.disableLazyCombinedIteration &&
 		internalOpts.bytesIterated == nil && internalOpts.bufferPool == nil && internalOpts.stats == nil && internalOpts.boundLimitedFilter == nil
 	if compatible {
-		t := reusableGetCursorTable(c.tables[:], file, opts.level)
+		t, slotIdx := reusableGetCursorTable(c.tables[:], file, opts.level)
 		if t == nil && c.extendedTables != nil {
-			t = reusableGetCursorTable(c.extendedTables, file, opts.level)
+			if et, eidx := reusableGetCursorTable(c.extendedTables, file, opts.level); et != nil {
+				t = et
+				slotIdx = getCursorTableLimit + eidx
+			}
 		}
 		if t != nil {
 			c.clock++
 			t.lastUsed = c.clock
 			t.leased = true
+			c.leasedMask |= uint64(1) << uint(slotIdx)
 			c.stats.TableReuses++
 			var rd keyspan.FragmentIterator
 			if t.rangeDel.FragmentIterator != nil {
@@ -308,8 +329,9 @@ func (c *GetCursor) newIters(ctx context.Context, file *manifest.FileMetadata,
 		}
 	}
 	var slot *getCursorTable
+	slotIdx := -1
 	if compatible {
-		slot = availableGetCursorTable(c.tables[:])
+		slot, slotIdx = availableGetCursorTable(c.tables[:])
 		if slot == nil || slot.file != nil {
 			// All inline slots contain tables. Allocate only the remaining
 			// capacity before lending its first address, without moving any
@@ -317,9 +339,10 @@ func (c *GetCursor) newIters(ctx context.Context, file *manifest.FileMetadata,
 			if c.extendedTables == nil && c.tableLimit > getCursorTableLimit {
 				c.extendedTables = make([]getCursorTable, c.tableLimit-getCursorTableLimit)
 			}
-			if extra := availableGetCursorTable(c.extendedTables); extra != nil &&
+			if extra, eidx := availableGetCursorTable(c.extendedTables); extra != nil &&
 				(extra.file == nil || slot == nil || extra.lastUsed < slot.lastUsed) {
 				slot = extra
+				slotIdx = getCursorTableLimit + eidx
 			}
 		}
 	}
@@ -355,19 +378,10 @@ func (c *GetCursor) newIters(ctx context.Context, file *manifest.FileMetadata,
 	c.clock++
 	*slot = getCursorTable{file: file, level: opts.level, lastUsed: c.clock, leased: true,
 		point: getCursorPointIter{point}, rangeDel: getCursorRangeDelIter{rd}, filtersBuf: slot.filtersBuf}
-	var retained uint64
-	for i := range c.tables {
-		if c.tables[i].file != nil {
-			retained++
-		}
-	}
-	for i := range c.extendedTables {
-		if c.extendedTables[i].file != nil {
-			retained++
-		}
-	}
-	if retained > c.stats.MaxRetained {
-		c.stats.MaxRetained = retained
+	c.leasedMask |= uint64(1) << uint(slotIdx)
+	c.retained++
+	if c.retained > c.stats.MaxRetained {
+		c.stats.MaxRetained = c.retained
 	}
 	var rangeDel keyspan.FragmentIterator
 	if rd != nil {

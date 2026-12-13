@@ -302,6 +302,9 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 	if bc.oldRewardVICache != nil {
 		bc.oldRewardVICache.Reset()
 	}
+	if bc.readAheadCaches != nil {
+		bc.readAheadCaches.Reset()
+	}
 	bc.WaitForFlushSettled()
 	if errPtr := bc.flushErr.Load(); errPtr != nil {
 		return fmt.Errorf("restart sync: pending async flush failed: %w", *errPtr)
@@ -462,6 +465,9 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 	if bc.config != nil && bc.config.HistoryEnabled {
 		if err := rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageStateHistoryIndex, height, final.Hash()); err != nil {
 			return fmt.Errorf("restart sync: write state history index stage progress: %w", err)
+		}
+		if err := rawdb.DeleteStateHistoryIndexSkippedThrough(bc.db); err != nil {
+			return fmt.Errorf("restart sync: clear state history index skipped-through: %w", err)
 		}
 	}
 	if err := bc.resetRuntimeStateLocked(final, bc.HeadStateRoot()); err != nil {
@@ -957,6 +963,19 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 			}
 		}
 	}
+	if skipped, hasSkipped, err := rawdb.ReadStateHistoryIndexSkippedThrough(bc.db); err != nil {
+		return err
+	} else if hasSkipped && skipped > height {
+		if height == 0 {
+			if err = rawdb.DeleteStateHistoryIndexSkippedThrough(transition); err != nil {
+				return err
+			}
+		} else {
+			if err = rawdb.WriteStateHistoryIndexSkippedThrough(transition, height); err != nil {
+				return err
+			}
+		}
+	}
 	if txPrune, present, err := rawdb.ReadStageProgress(bc.db, rawdb.StageFreezerTxIndexPrune); err != nil {
 		return err
 	} else if present && txPrune > height+1 {
@@ -1214,6 +1233,9 @@ func (bc *BlockChain) resetRuntimeStateLocked(head *types.Block, root tcommon.Ha
 	bc.clearForkStatsCache()
 	if bc.oldRewardVICache != nil {
 		bc.oldRewardVICache.Reset()
+	}
+	if bc.readAheadCaches != nil {
+		bc.readAheadCaches.Reset()
 	}
 	return nil
 }

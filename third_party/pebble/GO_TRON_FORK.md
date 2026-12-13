@@ -82,15 +82,16 @@ stage-read CPU hotspot; the microbenchmark does not predict online TPS.
 ## October 23: bounded canonical storage retention
 
 Default snapshot cursors retain four point/range-deletion iterator pairs.
-`GetCursorOptions.MaxRetainedTables` optionally selects 4, 8, 16 or 32 (zero
-means four); only the canonical storage adapter opts into 16. Commitment and
-prefetch cursors retain their existing default and L6 filter policies. Fixed
+`GetCursorOptions.MaxRetainedTables` optionally selects 4, 8, 16, 32 or 64 (zero
+means four); the canonical storage adapter opts into 64 (and unbounded prefetch
+point-get cursors opt into 32). Commitment cursors retain their existing default
+and L6 filter policies. Fixed
 overflow backing is allocated once only when a compatible miss needs a fifth
 retained table. Neither the first four inline slots nor the overflow array moves. Slots own their filter backing. Leases still last through
 ReleaseValue, including borrowed range tombstones and merge/lazy values.
 
 DirectHistory opens hot and history cursors on its already pinned two-engine
-cut. At 16 each, their total bound is 32 retained pairs / 64 point-plus-range
+cut. At 64 each, their total bound is 128 retained pairs / 256 point-plus-range
 component handles. This is a count bound, not a pinned-byte or block-cache
 budget. Unused cursors do not allocate expanded backing. Default four-entry
 cursors retain inline storage. Errors, poison state and close ownership are

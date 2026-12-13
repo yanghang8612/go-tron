@@ -9,8 +9,8 @@ import (
 	"github.com/ethereum/go-ethereum/metrics"
 )
 
-// Prefetch can traverse up to 32 overlapping L0/L-level tables across
-// chains of point reads, matching canonical storage retention.
+// Prefetch sorts keys ascending and retains up to 32 overlapping L0/L-level
+// tables across chains of point reads (canonical random storage retains 64).
 // Overflow backing remains lazy in Pebble and is allocated only on table five.
 func pointReadGetCursorOptions(unbounded bool) pebble.GetCursorOptions {
 	opts := pebble.GetCursorOptions{UseL6Filters: unbounded}

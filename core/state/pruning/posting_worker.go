@@ -126,6 +126,7 @@ type PostingPruneWorker struct {
 	sweepV3DeletedBytes        uint64
 	sweepDirectoryDeletedRows  uint64
 	sweepDirectoryDeletedBytes uint64
+	sweepDirectoryRangeDeletes uint64
 	sweepV4RangeDeletes        uint64
 	v4EpochsDroppedThrough     uint64
 	v4DropRetryEpoch           uint64
@@ -161,7 +162,7 @@ func NewPostingPruneWorker(cfg PostingPruneWorkerConfig) *PostingPruneWorker {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &PostingPruneWorker{cfg: cfg, ctx: ctx, cancel: cancel, done: make(chan struct{}), gauges: make(map[string]*metrics.Gauge), counts: make(map[string]uint64), nextDelay: cfg.Interval}
-	for _, name := range []string{"enabled", "chunks", "sweeps", "errors", "deferred/boundary", "deferred/pressure", "deferred/gate", "deferred/chain", "resets", "proof_refreshes", "scanned/rows", "scanned/bytes", "deleted/rows", "deleted/bytes", "v4/epochs_dropped", "v4/range_deletes", "directory/chunks", "directory/sweeps", "directory/scanned_rows", "directory/scanned_bytes", "directory/deleted_rows", "directory/deleted_bytes", "directory/unsupported", "directory/live_filter_entries", "compact/slices", "compact/skipped_slices", "compact/passes", "compact/last_ns", "compact/pending", "target/block", "completed/block", "last/duration_ns", "max/duration_ns", "last/scanned_rows", "last/deleted_bytes", "callbacks", "debt_relief/callbacks", "debt_relief/chunks", "debt_relief/deleted_bytes", "idle/chunks"} {
+	for _, name := range []string{"enabled", "chunks", "sweeps", "errors", "deferred/boundary", "deferred/pressure", "deferred/gate", "deferred/chain", "resets", "proof_refreshes", "scanned/rows", "scanned/bytes", "deleted/rows", "deleted/bytes", "v4/epochs_dropped", "v4/range_deletes", "directory/chunks", "directory/sweeps", "directory/scanned_rows", "directory/scanned_bytes", "directory/deleted_rows", "directory/deleted_bytes", "directory/range_deletes", "directory/unsupported", "directory/live_filter_entries", "compact/slices", "compact/skipped_slices", "compact/passes", "compact/last_ns", "compact/pending", "target/block", "completed/block", "last/duration_ns", "max/duration_ns", "last/scanned_rows", "last/deleted_bytes", "callbacks", "debt_relief/callbacks", "debt_relief/chunks", "debt_relief/deleted_bytes", "idle/chunks"} {
 		w.gauges[name] = metrics.GetOrRegisterGauge(normalizePrunerMetricNamespace(cfg.MetricsNamespace)+name, nil)
 		w.gauges[name].Update(0)
 	}
@@ -413,6 +414,7 @@ func (w *PostingPruneWorker) clearSweep() {
 	w.sweepV3DeletedBytes = 0
 	w.sweepDirectoryDeletedRows = 0
 	w.sweepDirectoryDeletedBytes = 0
+	w.sweepDirectoryRangeDeletes = 0
 	w.sweepV4RangeDeletes = 0
 	w.chunksSinceHint = 0
 	w.releaseLiveFilter()
@@ -436,13 +438,13 @@ func (w *PostingPruneWorker) finishSweep() {
 	if w.sweepV4RangeDeletes > 0 {
 		families |= postingCompactFamilyV4
 	}
-	if w.sweepDirectoryDeletedRows > 0 || w.sweepDirectoryDeletedBytes > 0 {
+	if w.sweepDirectoryDeletedRows > 0 || w.sweepDirectoryDeletedBytes > 0 || w.sweepDirectoryRangeDeletes > 0 {
 		families |= postingCompactFamilyDirectory
 	}
 	w.completed = w.target.PrunedThrough
 	w.gauges["completed/block"].Update(prunerUintGauge(w.completed))
 	w.add("sweeps", 1)
-	log.Info("Bounded posting-only sweep completed", "prunedThrough", w.completed, "deletedLogicalBytes", w.counts["deleted/bytes"], "v4EpochsDropped", w.counts["v4/epochs_dropped"], "v4RangeDeletes", w.counts["v4/range_deletes"], "chunks", w.counts["chunks"], "directoryDeletedBytes", w.counts["directory/deleted_bytes"], "directoryChunks", w.counts["directory/chunks"])
+	log.Info("Bounded posting-only sweep completed", "prunedThrough", w.completed, "deletedLogicalBytes", w.counts["deleted/bytes"], "v4EpochsDropped", w.counts["v4/epochs_dropped"], "v4RangeDeletes", w.counts["v4/range_deletes"], "chunks", w.counts["chunks"], "directoryDeletedBytes", w.counts["directory/deleted_bytes"], "directoryRangeDeletes", w.counts["directory/range_deletes"], "directoryChunks", w.counts["directory/chunks"])
 	w.clearSweep()
 	if w.cfg.CompactSlice != nil && families != 0 {
 		if w.compactPending {
@@ -576,6 +578,7 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 		w.sweepV3DeletedBytes = 0
 		w.sweepDirectoryDeletedRows = 0
 		w.sweepDirectoryDeletedBytes = 0
+		w.sweepDirectoryRangeDeletes = 0
 		w.sweepV4RangeDeletes = 0
 		w.chunksSinceHint = 0
 		if w.cfg.LoadCursorHint != nil {
@@ -625,7 +628,7 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 	}
 	out, err := chunkFn(chunkCtx, w.target, w.anchor, w.cursor, chunkLimits)
 	elapsed := time.Since(started)
-	productive := err == nil && !out.Deferred && !out.PressureDeferred && !out.GateDeferred && !out.BoundaryChanged && !out.ProofExpired && !out.DirectoryUnsupported && (out.Result.RowsScanned > 0 || out.Result.V4RangeDeletes > 0)
+	productive := err == nil && !out.Deferred && !out.PressureDeferred && !out.GateDeferred && !out.BoundaryChanged && !out.ProofExpired && !out.DirectoryUnsupported && (out.Result.RowsScanned > 0 || out.Result.V4RangeDeletes > 0 || out.Result.DirectoryRangeDeletes > 0)
 	w.nextDelay = postingPruneRecoveryForMode(w.cfg.Interval, out.Timings.ChainHeld, productive, idle, out.DebtRelief)
 	w.add("callbacks", 1)
 	if idle && productive {
@@ -713,11 +716,13 @@ func (w *PostingPruneWorker) runChunk(ctx context.Context) error {
 		w.cursor = append(w.cursor[:0], out.Result.NextCursor...)
 		w.sweepDirectoryDeletedRows += out.Result.RowsDeleted
 		w.sweepDirectoryDeletedBytes += out.Result.BytesDeleted
+		w.sweepDirectoryRangeDeletes += out.Result.DirectoryRangeDeletes
 		w.add("directory/chunks", 1)
 		w.add("directory/scanned_rows", out.Result.RowsScanned)
 		w.add("directory/scanned_bytes", out.Result.BytesScanned)
 		w.add("directory/deleted_rows", out.Result.RowsDeleted)
 		w.add("directory/deleted_bytes", out.Result.BytesDeleted)
+		w.add("directory/range_deletes", out.Result.DirectoryRangeDeletes)
 		if out.DebtRelief {
 			w.add("debt_relief/chunks", 1)
 			w.add("debt_relief/deleted_bytes", out.Result.BytesDeleted)

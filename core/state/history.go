@@ -1159,6 +1159,21 @@ func (r *PersistentHistoryReader) readStateAccountLatestAsOf(owner tcommon.Addre
 	if err != nil {
 		return nil, false, err
 	}
+	if r.coldHistory == nil && !r.hotHistoryBounded && targetBlock < headBlock && targetTxNum < headTxNum {
+		change, err := rawdb.ReadFirstStateDomainChangeByKeyBlockRangeContext(r.ctx, r.db, targetBlock, headBlock, targetTxNum, headTxNum, rawdb.StateFlatDomainAccountLatest, owner, 0, 0, nil)
+		if err != nil {
+			return nil, false, err
+		}
+		if change != nil {
+			value, exists := previousStateDomainValue(change)
+			return value, exists, nil
+		}
+		value, exists, err := r.latestAtTxNum(headTxNum).AccountLatest(owner)
+		if err != nil {
+			return nil, false, err
+		}
+		return append([]byte(nil), value...), exists, nil
+	}
 	return r.readStateAccountLatestAsOfTxNum(owner, targetTxNum, headTxNum)
 }
 
@@ -1385,6 +1400,30 @@ func (r *PersistentHistoryReader) readStateKVBatchAsOfUncachedTxNum(owner tcommo
 
 func (r *PersistentHistoryReader) readStateKVAsOfTxNumWithBlock(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, key []byte, targetBlock, headBlock, targetTxNum, headTxNum uint64) ([]byte, bool, error) {
 	if r.coldHistory == nil && !r.hotHistoryBounded {
+		if targetBlock < headBlock && targetTxNum < headTxNum {
+			// Only treat targetBlock as an exclusive lower bound when proven to
+			// end at or before targetTxNum; intra-block readers may pass a
+			// cycleBlockNum whose own block contains mutations after targetTxNum.
+			targetBlockEndTx, err := r.stateTxNumAtBlockEnd(targetBlock)
+			if err != nil {
+				return nil, false, err
+			}
+			if targetBlockEndTx <= targetTxNum {
+				change, err := rawdb.ReadFirstStateDomainChangeByKeyBlockRangeContext(r.ctx, r.db, targetBlock, headBlock, targetTxNum, headTxNum, rawdb.StateFlatDomainKVLatest, owner, generation, domain, key)
+				if err != nil {
+					return nil, false, err
+				}
+				if change != nil {
+					value, exists := previousStateDomainValue(change)
+					return value, exists, nil
+				}
+				value, exists, err := r.latestAtTxNum(headTxNum).KVLatest(owner, generation, domain, key)
+				if err != nil {
+					return nil, false, err
+				}
+				return append([]byte(nil), value...), exists, nil
+			}
+		}
 		cfg, err := stateDomainHistoryConfig()
 		if err != nil {
 			return nil, false, err

@@ -3,6 +3,7 @@ package sync
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tronprotocol/go-tron/core"
@@ -22,11 +23,12 @@ import (
 // are never co-held, and Paused/Status are short read-only calls that
 // keep the gate's lock duration minimal.
 type PauseGate struct {
-	mu     sync.Mutex
-	paused bool
-	atNum  uint64
-	atTime time.Time
-	err    error
+	mu           sync.Mutex
+	paused       bool
+	pausedAtomic atomic.Bool
+	atNum        uint64
+	atTime       time.Time
+	err          error
 }
 
 // NewPauseGate returns an unpaused gate.
@@ -34,11 +36,10 @@ func NewPauseGate() *PauseGate {
 	return &PauseGate{}
 }
 
-// Paused reports whether the gate is currently engaged.
+// Paused reports whether the gate is currently engaged without acquiring any
+// mutex, so it is safe to call from lock-sensitive or interruptible callbacks.
 func (p *PauseGate) Paused() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.paused
+	return p.pausedAtomic.Load()
 }
 
 // Enter latches the pause. Idempotent — subsequent calls keep the
@@ -51,6 +52,7 @@ func (p *PauseGate) Enter(blockNum uint64, err error) {
 		return
 	}
 	p.paused = true
+	p.pausedAtomic.Store(true)
 	p.atNum = blockNum
 	p.atTime = time.Now()
 	p.err = err

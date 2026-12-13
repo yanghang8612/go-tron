@@ -3,6 +3,7 @@ package snapshots
 import (
 	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/tronprotocol/go-tron/core/rawdb"
 )
@@ -30,6 +31,17 @@ type HotHistoryPruneOptions struct {
 	// the verified contiguous prefix length that may safely be deleted; any
 	// candidates at or after that prefix keep their hot tx-range intact.
 	VerifyTxRangeDeletes func([]rawdb.StateTxRange) (int, error)
+	// AtomicChunkBlocks, when > 0, groups non-guarded hot-history block and
+	// tx-range deletions into bounded chunks and calls FlushChunk after each
+	// chunk so changesets and their tx-ranges commit together in one batch.
+	AtomicChunkBlocks int
+	// FlushChunk commits the caller's pending batch after each atomic chunk.
+	FlushChunk func() error
+	// DeleteHotHistoryChunk, when set, replaces cfg.DeleteHotHistoryBlocks and
+	// receives a per-chunk deleteTxRanges callback so guarded range pruning can
+	// enqueue each chunk's changesets and matching tx-ranges into the same
+	// atomic batch before flushing.
+	DeleteHotHistoryChunk func(db rawdb.StateKVLatestStore, blocks []uint64, deleteTxRanges func(rawdb.StateKVLatestStore, []uint64) (int, error)) error
 }
 
 type HotHistoryPruneStats struct {
@@ -134,6 +146,176 @@ func (cfg DomainCfg) PruneHotHistory(db rawdb.StateKVLatestStore, opts HotHistor
 	}
 
 	var stats HotHistoryPruneStats
+	const minTxRangeDeleteRun = 64
+	deleteTxRangeNums := func(store rawdb.StateKVLatestStore, nums []uint64) (int, error) {
+		if len(nums) == 0 {
+			return 0, nil
+		}
+		_, storeSupportsRangeDelete := store.(interface{ DeleteRange(start, end []byte) error })
+		var (
+			deleted     int
+			txRunActive bool
+			txRunFirst  uint64
+			txRunLast   uint64
+		)
+		flushRun := func() error {
+			if !txRunActive {
+				return nil
+			}
+			runLen := txRunLast - txRunFirst + 1
+			if storeSupportsRangeDelete && cfg.DeleteHotHistoryTxRangeBlocks != nil && runLen >= minTxRangeDeleteRun {
+				if err := cfg.DeleteHotHistoryTxRangeBlocks(store, txRunFirst, txRunLast); err != nil {
+					return err
+				}
+				deleted += int(runLen)
+			} else {
+				for blockNum := txRunFirst; ; blockNum++ {
+					if err := cfg.DeleteHotHistoryTxRange(store, blockNum); err != nil {
+						return err
+					}
+					deleted++
+					if blockNum == txRunLast {
+						break
+					}
+				}
+			}
+			txRunActive = false
+			return nil
+		}
+		for _, blockNum := range nums {
+			if txRunActive && txRunLast != ^uint64(0) && blockNum == txRunLast+1 {
+				txRunLast = blockNum
+			} else {
+				if err := flushRun(); err != nil {
+					return deleted, err
+				}
+				txRunActive = true
+				txRunFirst = blockNum
+				txRunLast = blockNum
+			}
+		}
+		if err := flushRun(); err != nil {
+			return deleted, err
+		}
+		return deleted, nil
+	}
+
+	if opts.DeleteHotHistoryChunk != nil {
+		deleteBlocks := make([]uint64, 0, len(blocks))
+		for _, block := range blocks {
+			if block.deleteHistoryBlock {
+				deleteBlocks = append(deleteBlocks, block.blockNum)
+			}
+		}
+		handledTxRange := make([]bool, len(blocks))
+		deleteChunkTxRanges := func(store rawdb.StateKVLatestStore, part []uint64) (int, error) {
+			if len(part) == 0 {
+				return 0, nil
+			}
+			idx := sort.Search(len(blocks), func(i int) bool { return blocks[i].blockNum >= part[0] })
+			eligible := make([]uint64, 0, len(part))
+			eligibleIdx := make([]int, 0, len(part))
+			for _, b := range part {
+				for idx < len(blocks) && blocks[idx].blockNum < b {
+					idx++
+				}
+				if idx < len(blocks) && blocks[idx].blockNum == b && blocks[idx].deleteTxRange && !handledTxRange[idx] {
+					eligible = append(eligible, b)
+					eligibleIdx = append(eligibleIdx, idx)
+				}
+			}
+			n, err := deleteTxRangeNums(store, eligible)
+			if err != nil {
+				return 0, err
+			}
+			for _, i := range eligibleIdx {
+				handledTxRange[i] = true
+			}
+			stats.DeletedTxRanges += n
+			return n, nil
+		}
+		if len(deleteBlocks) > 0 {
+			if err := opts.DeleteHotHistoryChunk(db, deleteBlocks, deleteChunkTxRanges); err != nil {
+				return HotHistoryPruneStats{}, err
+			}
+		}
+		var remainingTx []uint64
+		for i, block := range blocks {
+			if block.deleteHistoryBlock {
+				stats.DeletedHistoryBlocks++
+				stats.MaxDeletedHistoryBlock = max(stats.MaxDeletedHistoryBlock, block.blockNum)
+				stats.MaxDeletedHistoryBlockTx = max(stats.MaxDeletedHistoryBlockTx, block.endTxNum)
+			}
+			if block.deleteTxRange && !handledTxRange[i] {
+				remainingTx = append(remainingTx, block.blockNum)
+			}
+		}
+		if len(remainingTx) > 0 {
+			n, err := deleteTxRangeNums(db, remainingTx)
+			if err != nil {
+				return HotHistoryPruneStats{}, err
+			}
+			stats.DeletedTxRanges += n
+			if opts.FlushChunk != nil {
+				if err := opts.FlushChunk(); err != nil {
+					return HotHistoryPruneStats{}, err
+				}
+			}
+		}
+		return stats, nil
+	}
+
+	if opts.AtomicChunkBlocks > 0 {
+		chunkSize := opts.AtomicChunkBlocks
+		for start := 0; start < len(blocks); start += chunkSize {
+			end := min(start+chunkSize, len(blocks))
+			chunk := blocks[start:end]
+			chunkHistory := make([]uint64, 0, len(chunk))
+			chunkTx := make([]uint64, 0, len(chunk))
+			for _, block := range chunk {
+				if block.deleteHistoryBlock {
+					chunkHistory = append(chunkHistory, block.blockNum)
+				}
+				if block.deleteTxRange {
+					chunkTx = append(chunkTx, block.blockNum)
+				}
+			}
+			if len(chunkHistory) > 0 {
+				if cfg.DeleteHotHistoryBlocks != nil {
+					if err := cfg.DeleteHotHistoryBlocks(db, chunkHistory); err != nil {
+						return HotHistoryPruneStats{}, err
+					}
+				} else {
+					for _, blockNum := range chunkHistory {
+						if err := cfg.DeleteHotHistoryBlock(db, blockNum); err != nil {
+							return HotHistoryPruneStats{}, err
+						}
+					}
+				}
+			}
+			if len(chunkTx) > 0 {
+				n, err := deleteTxRangeNums(db, chunkTx)
+				if err != nil {
+					return HotHistoryPruneStats{}, err
+				}
+				stats.DeletedTxRanges += n
+			}
+			if opts.FlushChunk != nil {
+				if err := opts.FlushChunk(); err != nil {
+					return HotHistoryPruneStats{}, err
+				}
+			}
+			for _, block := range chunk {
+				if block.deleteHistoryBlock {
+					stats.DeletedHistoryBlocks++
+					stats.MaxDeletedHistoryBlock = max(stats.MaxDeletedHistoryBlock, block.blockNum)
+					stats.MaxDeletedHistoryBlockTx = max(stats.MaxDeletedHistoryBlockTx, block.endTxNum)
+				}
+			}
+		}
+		return stats, nil
+	}
+
 	if cfg.DeleteHotHistoryBlocks != nil {
 		deleteBlocks := make([]uint64, 0, len(blocks))
 		for _, block := range blocks {
@@ -148,37 +330,7 @@ func (cfg DomainCfg) PruneHotHistory(db rawdb.StateKVLatestStore, opts HotHistor
 		}
 		stats.DeletedHistoryBlocks = len(deleteBlocks)
 	}
-	_, supportsRangeDelete := db.(interface{ DeleteRange(start, end []byte) error })
-	const minTxRangeDeleteRun = 64
-	var (
-		txRunActive bool
-		txRunFirst  uint64
-		txRunLast   uint64
-	)
-	flushTxRangeRun := func() error {
-		if !txRunActive {
-			return nil
-		}
-		runLen := txRunLast - txRunFirst + 1
-		if supportsRangeDelete && cfg.DeleteHotHistoryTxRangeBlocks != nil && runLen >= minTxRangeDeleteRun {
-			if err := cfg.DeleteHotHistoryTxRangeBlocks(db, txRunFirst, txRunLast); err != nil {
-				return err
-			}
-			stats.DeletedTxRanges += int(runLen)
-		} else {
-			for blockNum := txRunFirst; ; blockNum++ {
-				if err := cfg.DeleteHotHistoryTxRange(db, blockNum); err != nil {
-					return err
-				}
-				stats.DeletedTxRanges++
-				if blockNum == txRunLast {
-					break
-				}
-			}
-		}
-		txRunActive = false
-		return nil
-	}
+	var txNums []uint64
 	for _, block := range blocks {
 		if block.deleteHistoryBlock && cfg.DeleteHotHistoryBlocks == nil {
 			if err := cfg.DeleteHotHistoryBlock(db, block.blockNum); err != nil {
@@ -191,21 +343,14 @@ func (cfg DomainCfg) PruneHotHistory(db rawdb.StateKVLatestStore, opts HotHistor
 			stats.MaxDeletedHistoryBlockTx = max(stats.MaxDeletedHistoryBlockTx, block.endTxNum)
 		}
 		if block.deleteTxRange {
-			if txRunActive && txRunLast != ^uint64(0) && block.blockNum == txRunLast+1 {
-				txRunLast = block.blockNum
-			} else {
-				if err := flushTxRangeRun(); err != nil {
-					return HotHistoryPruneStats{}, err
-				}
-				txRunActive = true
-				txRunFirst = block.blockNum
-				txRunLast = block.blockNum
-			}
+			txNums = append(txNums, block.blockNum)
 		}
 	}
-	if err := flushTxRangeRun(); err != nil {
+	n, err := deleteTxRangeNums(db, txNums)
+	if err != nil {
 		return HotHistoryPruneStats{}, err
 	}
+	stats.DeletedTxRanges += n
 	return stats, nil
 }
 

@@ -174,3 +174,48 @@ func TestStagingIndexGCDirectoryExactPresenceAndSeekFailure(t *testing.T) {
 		t.Fatalf("seeks=%d want=4 including failed seek and v4 fallback probe", view.seeks)
 	}
 }
+
+type stagingGCCancelAfterRangeDeleteStore struct {
+	ethdb.KeyValueStore
+	rangeDeleter ethdb.KeyValueRangeDeleter
+	cancel       func()
+}
+
+func (s *stagingGCCancelAfterRangeDeleteStore) DeleteRange(start, end []byte) error {
+	err := s.rangeDeleter.DeleteRange(start, end)
+	if err == nil && s.cancel != nil {
+		s.cancel()
+	}
+	return err
+}
+
+func TestStagingIndexGCDirectoryRangeDeletePreservedOnLateCancel(t *testing.T) {
+	db := stagingGCTestPebble(t)
+	orphan := []byte("orphan-dir-key")
+	if err := db.Put(stateChangeKeyDirectoryKey(orphan), nil); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := db.(pointread.KeyValueSnapshotter).NewKeyValueSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wrapped := &stagingGCCancelAfterRangeDeleteStore{
+		KeyValueStore: db,
+		rangeDeleter:  db.(ethdb.KeyValueRangeDeleter),
+		cancel:        cancel,
+	}
+	limits := postingChunkTestLimits()
+	limits.AllowEmptyPostingRangeDelete = true
+	res, err := PruneStagingStateChangeDirectoryChunk(ctx, wrapped, snapshot.(StagingIndexReadView), nil, limits)
+	if err != nil {
+		t.Fatalf("late cancel after committed DeleteRange returned error: %v", err)
+	}
+	if !res.Complete || res.NextCursor != nil || res.DirectoryRangeDeletes != 1 {
+		t.Fatalf("committed DeleteRange result lost on late cancel (L3): %+v", res)
+	}
+	assertPostingChunkExists(t, db, stateChangeKeyDirectoryKey(orphan), false)
+}

@@ -79,79 +79,130 @@ func stagingIndexGCChunk(ctx context.Context, db ethdb.KeyValueStore, view Stagi
 	}
 	if directory {
 		prefix := stateChangeKeyDirectoryPrefix
-		err = func() error {
-			var start []byte
-			if len(after) != 0 {
-				start = after[len(prefix):]
-			}
-			it := db.NewIterator(prefix, start)
-			defer it.Release()
-			for {
-				if err := ctx.Err(); err != nil {
-					return err
+		usedRangeDelete := false
+		if limits.AllowEmptyPostingRangeDelete {
+			if deleter, ok := db.(ethdb.KeyValueRangeDeleter); ok {
+				_, _, hasV3, probeErr := view.SeekPrefix(stateChangePostingPrefix, nil)
+				var hasV4 bool
+				if probeErr == nil && !hasV3 {
+					_, _, hasV4, probeErr = view.SeekPrefix(stateChangePostingV4Prefix, nil)
 				}
-				if budgetReached() {
-					bounded = true
-					break
-				}
-				if !it.Next() {
-					complete = true
-					break
-				}
-				key, value := it.Key(), it.Value()
-				if bytes.Equal(key, after) {
-					continue
-				}
-				result.RowsScanned++
-				cost := uint64(len(key)) + uint64(len(value))
-				result.BytesScanned += cost
-				if !bytes.HasPrefix(key, prefix) || len(key) <= len(prefix) || len(key) > 16<<20 || bytes.Compare(key, after) <= 0 {
-					return errors.New("rawdb: malformed staging index GC key")
-				}
-				if len(value) != 0 {
-					return errors.New("rawdb: malformed staging directory value")
-				}
-				hash := stateChangePostingHash(key[len(prefix):])
-				remove := false
-				if limits.LiveFilter != nil {
-					remove = !limits.LiveFilter.MayContainHash(hash)
-				} else {
-					postingPrefix := stateChangePostingHashPrefix(hash)
-					postingKey, postingValue, present, seekErr := view.SeekPrefix(postingPrefix, nil)
-					if seekErr != nil {
-						return seekErr
-					}
-					if present {
-						result.BytesScanned += uint64(len(postingKey)) + uint64(len(postingValue))
-						if len(postingKey) != len(postingPrefix)+8 || !bytes.HasPrefix(postingKey, postingPrefix) || len(postingValue) > maxStateChangePostingEncodedBytes {
-							return errors.New("rawdb: malformed protected staging posting")
-						}
-						if _, _, err := stateChangePostingLastBlock(binary.BigEndian.Uint64(postingKey[len(postingPrefix):]), postingValue); err != nil {
-							return err
-						}
+				if probeErr != nil {
+					err = probeErr
+					usedRangeDelete = true
+				} else if !hasV3 && !hasV4 {
+					// Both v3 and v4 posting keyspaces are empty across durable
+					// storage and all overlays, so every directory key is an orphan.
+					probe := db.NewIterator(prefix, nil)
+					hasDir := probe.Next()
+					itErr := probe.Error()
+					probe.Release()
+					if itErr != nil {
+						err = itErr
+						usedRangeDelete = true
+					} else if !hasDir {
+						complete = true
+						next = nil
+						usedRangeDelete = true
+					} else if ctxErr := ctx.Err(); ctxErr != nil {
+						err = ctxErr
+						usedRangeDelete = true
 					} else {
-						v4Key, v4Val, v4Present, v4Err := hasStateChangePostingV4InPrefixSeeker(view, hash)
-						if v4Err != nil {
-							return v4Err
-						}
-						if v4Present {
-							result.BytesScanned += uint64(len(v4Key)) + uint64(len(v4Val))
-							present = true
+						scanElapsed := time.Since(started)
+						writeStarted := time.Now()
+						delErr := deleter.DeleteRange(bytes.Clone(prefix), prefixUpperBound(prefix))
+						result.WriteDuration = time.Since(writeStarted)
+						if delErr == nil {
+							result.ScanDuration = scanElapsed
+							result.NextCursor = nil
+							result.Complete = true
+							result.DirectoryRangeDeletes = 1
+							return result, nil
+						} else if errors.Is(delErr, ethdb.ErrTooManyKeys) {
+							result.WriteDuration = 0
+						} else {
+							err = delErr
+							usedRangeDelete = true
 						}
 					}
-					remove = !present
 				}
-				if remove {
-					if err := batch.Delete(key); err != nil {
+			}
+		}
+		if !usedRangeDelete {
+			err = func() error {
+				var start []byte
+				if len(after) != 0 {
+					start = after[len(prefix):]
+				}
+				it := db.NewIterator(prefix, start)
+				defer it.Release()
+				for {
+					if err := ctx.Err(); err != nil {
 						return err
 					}
-					deleted++
-					deletedBytes += cost
+					if budgetReached() {
+						bounded = true
+						break
+					}
+					if !it.Next() {
+						complete = true
+						break
+					}
+					key, value := it.Key(), it.Value()
+					if bytes.Equal(key, after) {
+						continue
+					}
+					result.RowsScanned++
+					cost := uint64(len(key)) + uint64(len(value))
+					result.BytesScanned += cost
+					if !bytes.HasPrefix(key, prefix) || len(key) <= len(prefix) || len(key) > 16<<20 || bytes.Compare(key, after) <= 0 {
+						return errors.New("rawdb: malformed staging index GC key")
+					}
+					if len(value) != 0 {
+						return errors.New("rawdb: malformed staging directory value")
+					}
+					hash := stateChangePostingHash(key[len(prefix):])
+					remove := false
+					if limits.LiveFilter != nil {
+						remove = !limits.LiveFilter.MayContainHash(hash)
+					} else {
+						postingPrefix := stateChangePostingHashPrefix(hash)
+						postingKey, postingValue, present, seekErr := view.SeekPrefix(postingPrefix, nil)
+						if seekErr != nil {
+							return seekErr
+						}
+						if present {
+							result.BytesScanned += uint64(len(postingKey)) + uint64(len(postingValue))
+							if len(postingKey) != len(postingPrefix)+8 || !bytes.HasPrefix(postingKey, postingPrefix) || len(postingValue) > maxStateChangePostingEncodedBytes {
+								return errors.New("rawdb: malformed protected staging posting")
+							}
+							if _, _, err := stateChangePostingLastBlock(binary.BigEndian.Uint64(postingKey[len(postingPrefix):]), postingValue); err != nil {
+								return err
+							}
+						} else {
+							v4Key, v4Val, v4Present, v4Err := hasStateChangePostingV4InPrefixSeeker(view, hash)
+							if v4Err != nil {
+								return v4Err
+							}
+							if v4Present {
+								result.BytesScanned += uint64(len(v4Key)) + uint64(len(v4Val))
+								present = true
+							}
+						}
+						remove = !present
+					}
+					if remove {
+						if err := batch.Delete(key); err != nil {
+							return err
+						}
+						deleted++
+						deletedBytes += cost
+					}
+					next = append(next[:0], key...)
 				}
-				next = append(next[:0], key...)
-			}
-			return it.Error()
-		}()
+				return it.Error()
+			}()
+		}
 	} else {
 		v3Done := afterIsV4
 		if !afterIsV4 {
@@ -300,8 +351,8 @@ func stagingIndexGCChunk(ctx context.Context, db ethdb.KeyValueStore, view Stagi
 			result.WriteDuration = time.Since(writeStarted)
 			return result, err
 		}
+		result.WriteDuration = time.Since(writeStarted)
 	}
-	result.WriteDuration = time.Since(writeStarted)
 	result.NextCursor, result.Complete, result.StoppedByBudget = next, complete, bounded
 	result.RowsDeleted, result.BytesDeleted = deleted, deletedBytes
 	result.V4EpochsDropped, result.V4RangeDeletes = v4EpochsDropped, v4RangeDeletes

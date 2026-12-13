@@ -8,6 +8,13 @@ import (
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/types"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
+)
+
+const (
+	readAheadDPFlagAllowSameTokenName uint32 = 1 << iota
+	readAheadDPFlagUseOptimizedStorage
+	readAheadDPFlagAllowStakeV2
 )
 
 type canonicalBlockExecution struct {
@@ -50,6 +57,7 @@ type canonicalBlockExecution struct {
 	txInfoBatchPool      *transactionInfoBatchPool
 	txInfoBatchHandedOff bool
 	readAhead            *state.StateReadAhead
+	readAheadCaches      *state.ReadAheadSharedCaches
 	blockHashMemo        *vmBlockHashMemo
 	taposRing            *vmTaposRing
 	txDupPrecheck        []txDupPrecheckSlot
@@ -184,7 +192,13 @@ func (p *canonicalBlockExecution) FlushLatestUpTo(cutoff int64) error {
 	if p == nil || p.commit == nil || cutoff <= 0 {
 		return nil
 	}
-	return p.commit.FlushLatestUpTo(uint64(cutoff))
+	if err := p.commit.FlushLatestUpTo(uint64(cutoff)); err != nil {
+		return err
+	}
+	if p.readAheadCaches != nil {
+		p.readAheadCaches.NoteAssetFlushedThrough(uint64(cutoff))
+	}
+	return nil
 }
 
 // AdvanceTransactionLookupStage records inline tx lookup completion only after
@@ -287,15 +301,36 @@ func (e *canonicalRangeExecutor) enableStateReadAhead() {
 	}
 	e.readAhead = state.NewStateReadAhead(e.bc.buffer, state.StateReadAheadConfig{
 		SkipLegacyAssetPrefetch: func() bool {
-			dp := e.bc.DynProps()
-			return dp != nil && dp.AllowSameTokenName()
+			return e.bc.readAheadDPFlags.Load()&readAheadDPFlagAllowSameTokenName != 0
 		},
 		UseOptimizedStorage: func() bool {
-			dp := e.bc.DynProps()
-			return dp != nil && (dp.AllowOptimizeTvmStorage() || dp.AllowOptimizeTvmStorageKey())
+			return e.bc.readAheadDPFlags.Load()&readAheadDPFlagUseOptimizedStorage != 0
 		},
+		AllowStakeV2: func() bool {
+			return e.bc.readAheadDPFlags.Load()&readAheadDPFlagAllowStakeV2 != 0
+		},
+		SharedCaches: e.bc.readAheadCaches,
 	})
 	e.readAhead.Start()
+}
+
+func (bc *BlockChain) invalidateReadAheadForBlock(blockNum uint64, txs []*types.Transaction, deferredLatestFlush bool) {
+	if bc == nil || bc.readAheadCaches == nil || len(txs) == 0 {
+		return
+	}
+	for _, tx := range txs {
+		if tx == nil {
+			continue
+		}
+		if c := tx.Contract(); c != nil && c.GetType() == corepb.Transaction_Contract_UpdateAssetContract {
+			if deferredLatestFlush {
+				bc.readAheadCaches.MarkPendingAssetUpdate(blockNum)
+			} else {
+				bc.readAheadCaches.InvalidateAssetFreeNet()
+			}
+			return
+		}
+	}
 }
 
 func (e *canonicalRangeExecutor) PrepareReadAhead(blocks []*types.Block) int {
@@ -397,6 +432,7 @@ func (e *canonicalRangeExecutor) Apply(block *types.Block) error {
 		txInfoBatch:            e.txInfoBatches.acquire(),
 		txInfoBatchPool:        e.txInfoBatches,
 		readAhead:              e.readAhead,
+		readAheadCaches:        bc.readAheadCaches,
 		blockHashMemo:          &e.blockHashMemo,
 		taposRing:              e.taposRing,
 		isForkSwitch:           e.isForkSwitch,
@@ -460,7 +496,13 @@ func (e *canonicalRangeExecutor) FlushLatest() error {
 	if e == nil || e.commit == nil {
 		return nil
 	}
-	return e.commit.FlushLatest()
+	if err := e.commit.FlushLatest(); err != nil {
+		return err
+	}
+	if e.bc != nil && e.bc.readAheadCaches != nil {
+		e.bc.readAheadCaches.NoteAllAssetsFlushed()
+	}
+	return nil
 }
 
 func (e *canonicalRangeExecutor) Abort() error {
@@ -504,5 +546,8 @@ func (e *canonicalRangeExecutor) Close() error {
 	}
 	err := e.commit.Close()
 	e.commit = nil
+	if err == nil && e.bc != nil && e.bc.readAheadCaches != nil {
+		e.bc.readAheadCaches.NoteAllAssetsFlushed()
+	}
 	return err
 }

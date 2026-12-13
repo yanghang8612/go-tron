@@ -397,12 +397,17 @@ func (bc *BlockChain) pruneStateChangePostingChunkMode(ctx context.Context, prun
 			return result, anchor, timing, snapErr
 		}
 		defer view.Close()
+		postingPrefix, _, dirPrefix, _ := rawdb.StateHistoryPostingKeyspaceBounds()
+		v4Prefix, _ := rawdb.StateHistoryPostingV4KeyspaceBounds()
 		if limits.LiveFilter != nil {
-			postingPrefix, _, _, _ := rawdb.StateHistoryPostingKeyspaceBounds()
-			v4Prefix, _ := rawdb.StateHistoryPostingV4KeyspaceBounds()
 			view.VisitOverlayKeysWithPrefix(postingPrefix, limits.LiveFilter.AddPostingKey)
 			view.VisitOverlayKeysWithPrefix(v4Prefix, limits.LiveFilter.AddPostingKey)
 		}
+		hasOverlayDir := false
+		view.VisitOverlayKeysWithPrefix(dirPrefix, func([]byte) {
+			hasOverlayDir = true
+		})
+		limits.AllowEmptyPostingRangeDelete = !hasOverlayDir
 		result, err = rawdb.PruneStagingStateChangeDirectoryChunk(ctx, bc.db, view, cursor, limits)
 		if err != nil {
 			return result, anchor, timing, err

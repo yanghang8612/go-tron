@@ -41,12 +41,20 @@ type Worker struct {
 	// deletion path. Proof failures must return an error, never busy admission.
 	HistoryRangeGuard func(context.Context, uint64, func() error) (bool, error)
 	// HistoryRangeQueuedGuard may wait for a chain-lock handoff before applying
-	// the same proof as HistoryRangeGuard. Each pass spends at most 256 selected
-	// blocks in 64-block attempts, including busy admission, across all calls to
-	// its hot-history deleter. Short tails and remaining blocks use the Try guard.
+	// the same proof as HistoryRangeGuard. Each pass spends at most
+	// HistoryRangeQueuedMaxBlocks (default 25,000) selected blocks in
+	// HistoryRangeQueuedChunkBlocks (default 256, capped at 256) attempts,
+	// including busy admission, across all calls to its hot-history deleter.
+	// HistoryRangeQueuedMaxDuration (default 2s) is a soft per-pass admission
+	// budget checked before starting each queued attempt: an already-admitted
+	// attempt may wait for or hold the writer lock past the remaining budget,
+	// after which remaining blocks in that pass fall back to the Try guard.
 	// Shared-chunk GC may separately spend one attempt on a fully covered bucket
 	// after the hot-history flush; the other GC candidates remain opportunistic.
-	HistoryRangeQueuedGuard func(context.Context, uint64, func() error) (bool, error)
+	HistoryRangeQueuedGuard       func(context.Context, uint64, func() error) (bool, error)
+	HistoryRangeQueuedChunkBlocks int
+	HistoryRangeQueuedMaxBlocks   int
+	HistoryRangeQueuedMaxDuration time.Duration
 	// HistorySharedChunkGC retires only empty, entirely cold-covered v3 buckets.
 	// It remains useful when shared writing is disabled on a reader bridge.
 	HistorySharedChunkGC bool
@@ -112,9 +120,11 @@ const maxPruneBatchValueSize = 32 << 20
 const maxHistoryRangeGuardBlocks = 256
 
 const (
-	historyRangeQueuedGuardBlocks       = 64
-	maxHistoryRangeQueuedBlocksPerPass  = 256
-	defaultLegacyTxRangePruneChunkBlock = uint64(65_536)
+	minHistoryRangeQueuedBlocks          = 64
+	historyRangeQueuedGuardBlocks        = 256
+	maxHistoryRangeQueuedBlocksPerPass   = 25_000
+	maxHistoryRangeQueuedDurationPerPass = 2 * time.Second
+	defaultLegacyTxRangePruneChunkBlock  = uint64(65_536)
 )
 
 // pruneBatchStore keeps scans on the committed store while directing writes to
@@ -182,9 +192,14 @@ func newPruneBatchStoreWithLimit(store Store, limit int) (Store, func() error) {
 }
 
 func newPruneBatchStoreWithRanges(store Store, limit int, ranges bool) (Store, func() error) {
+	wrapped, flush, _ := newPruneBatchStoreWithRangesControlled(store, limit, ranges)
+	return wrapped, flush
+}
+
+func newPruneBatchStoreWithRangesControlled(store Store, limit int, ranges bool) (Store, func() error, func()) {
 	batcher, ok := store.(ethdb.Batcher)
 	if !ok {
-		return store, func() error { return nil }
+		return store, func() error { return nil }, func() {}
 	}
 	writer := &boundedPruneBatchWriter{
 		batch: batcher.NewBatch(),
@@ -196,9 +211,9 @@ func newPruneBatchStoreWithRanges(store Store, limit int, ranges bool) (Store, f
 		Iteratee:       store,
 	}
 	if ranges {
-		return rangePruneBatchStore{pruneBatchStore: wrapped, deleteRange: writer.DeleteRange}, writer.Flush
+		return rangePruneBatchStore{pruneBatchStore: wrapped, deleteRange: writer.DeleteRange}, writer.Flush, writer.Discard
 	}
-	return wrapped, writer.Flush
+	return wrapped, writer.Flush, writer.Discard
 }
 
 type boundedPruneBatchWriter struct {
@@ -255,6 +270,13 @@ func (w *boundedPruneBatchWriter) Flush() error {
 	return w.flush()
 }
 
+func (w *boundedPruneBatchWriter) Discard() {
+	if w == nil || w.batch == nil {
+		return
+	}
+	w.batch.Reset()
+}
+
 func Run(db Store, policy Policy, headNum uint64) (Stats, error) {
 	return Worker{DB: db, Policy: policy}.PruneTo(headNum)
 }
@@ -288,6 +310,9 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 	}
 	var stats Stats
 	if w.HistoryStaging == nil {
+		if _, ok := w.DB.(ethdb.Batcher); !ok {
+			return Stats{}, errors.New("pruning: hot history pruning requires an atomic batch-capable store")
+		}
 		coverageCtx := ctx
 		if w.coverageVerificationContext != nil {
 			coverageCtx = w.coverageVerificationContext
@@ -313,7 +338,13 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 			return Stats{}, err
 		}
 		var historyDeletes rawdb.StateDomainChangeDeleteStats
-		historyStore, flushHistory := newPruneBatchStoreWithRanges(w.DB, maxPruneBatchValueSize, w.HistoryRangePrune)
+		// Disable intermediate auto-flushes (limit=0) on the hot-history batch
+		// store because PruneHotHistory commits bounded chunks of at most
+		// maxHistoryRangeGuardBlocks (256) blocks where each chunk's changesets
+		// and matching StateTxRange rows are written in one atomic batch.
+		historyStore, flushHistory, discardHistory := newPruneBatchStoreWithRangesControlled(w.DB, 0, w.HistoryRangePrune)
+		defer discardHistory()
+		var deleteHotHistoryChunk func(rawdb.StateKVLatestStore, []uint64, func(rawdb.StateKVLatestStore, []uint64) (int, error)) error
 		if w.HistoryRangePrune {
 			if (w.Policy.Mode == ModeSnap || w.Policy.Mode == ModeArchive) && w.SnapshotDir == "" {
 				return Stats{}, errors.New("pruning: history range pruning in cold modes requires cold snapshots")
@@ -321,7 +352,7 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 			if w.HistoryRangeGuard == nil {
 				return Stats{}, errors.New("pruning: history range pruning requires a writer guard")
 			}
-			historyCfg.DeleteHotHistoryBlocks = w.historyRangeBlockDeleter(ctx, flushHistory, &stats, &historyDeletes)
+			deleteHotHistoryChunk = w.historyRangeChunkDeleter(ctx, flushHistory, discardHistory, &stats, &historyDeletes)
 		}
 		metadataStarted = time.Now()
 		hotPruneStartBlock, err := w.hotHistoryPruneStartBlock()
@@ -331,9 +362,23 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 		}
 		stats.DomainChangeStartBlock = hotPruneStartBlock
 		var (
+			hasIndexedCeiling    bool
+			indexedCeiling       uint64
 			txRangeDeleteStopped bool
 			verifyTxRangeDeletes func([]rawdb.StateTxRange) (int, error)
 		)
+		// Apply StageStateHistoryIndex as a hot-history pruning ceiling across
+		// ALL non-staged modes (finite AND cold-backed snap/archive) whenever
+		// the stage row is present, so neither range-disabled point pruning nor
+		// busy-guard fallback nor legacy tx-range cleanup can delete hot source
+		// rows still required by an in-flight or lagging StateHistoryIndex ETL.
+		// Legacy stores that lack a StageStateHistoryIndex row keep existing behavior.
+		if idxRow, ok, idxErr := rawdb.ReadStageProgressRow(w.DB, rawdb.StageStateHistoryIndex); idxErr != nil {
+			return Stats{}, fmt.Errorf("pruning: read state history index ceiling: %w", idxErr)
+		} else if ok {
+			hasIndexedCeiling = true
+			indexedCeiling = idxRow.BlockNum
+		}
 		if w.Policy.Mode == ModeSnap || w.Policy.Mode == ModeArchive {
 			verifyTxRangeDeletes = func(candidates []rawdb.StateTxRange) (int, error) {
 				coldMgr, release, err := w.pinColdManager(coverage)
@@ -351,9 +396,12 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 			}
 		}
 		hotStats, err := historyCfg.PruneHotHistory(historyStore, snapshots.HotHistoryPruneOptions{
-			MaxBlocks:            w.MaxBlocks,
-			StartBlock:           hotPruneStartBlock,
-			VerifyTxRangeDeletes: verifyTxRangeDeletes,
+			MaxBlocks:             w.MaxBlocks,
+			StartBlock:            hotPruneStartBlock,
+			VerifyTxRangeDeletes:  verifyTxRangeDeletes,
+			AtomicChunkBlocks:     maxHistoryRangeGuardBlocks,
+			FlushChunk:            flushHistory,
+			DeleteHotHistoryChunk: deleteHotHistoryChunk,
 			Decide: func(row rawdb.StateTxRange) (snapshots.HotHistoryPruneDecision, error) {
 				if err := ctx.Err(); err != nil {
 					return snapshots.HotHistoryPruneDecision{}, err
@@ -363,8 +411,14 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 				}
 				switch w.Policy.Mode {
 				case ModeFull, ModeBlocks, ModeMinimal:
+					if hasIndexedCeiling && row.BlockNum > indexedCeiling {
+						return snapshots.HotHistoryPruneDecision{Stop: true}, nil
+					}
 					return snapshots.HotHistoryPruneDecision{DeleteTxRange: true, DeleteHistoryBlock: true}, nil
 				case ModeSnap, ModeArchive:
+					if hasIndexedCeiling && row.BlockNum > indexedCeiling {
+						return snapshots.HotHistoryPruneDecision{Stop: true}, nil
+					}
 					covered, err := coverage.covers(row.BeginTxNum, row.EndTxNum)
 					if err != nil {
 						return snapshots.HotHistoryPruneDecision{}, err
@@ -403,7 +457,7 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 				return Stats{}, err
 			}
 		}
-		legacyDeletedTxRanges, err := w.pruneLegacyColdCoveredTxRanges(ctx, coverage, headNum, hotPruneStartBlock)
+		legacyDeletedTxRanges, err := w.pruneLegacyColdCoveredTxRanges(ctx, coverage, headNum, hotPruneStartBlock, hasIndexedCeiling, indexedCeiling)
 		if err != nil {
 			return Stats{}, err
 		}
@@ -413,7 +467,8 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 				if w.SnapshotDir != "" && coverage.manifest != nil && coverage.manifest.Progress != nil {
 					prunedBlock := coverage.manifest.Progress.HotPruneBlockNum
 					prunedTx := coverage.manifest.Progress.HotPruneTxNum
-					if prunedBlock > 0 && prunedTx > 0 && !w.Policy.RetainHotHistory(prunedBlock, headNum) &&
+					if prunedBlock > 0 && prunedTx > 0 && (!hasIndexedCeiling || prunedBlock <= indexedCeiling) &&
+						!w.Policy.RetainHotHistory(prunedBlock, headNum) &&
 						coverage.manifest.VisibleTxStart > 0 && coverage.manifest.VisibleTxStart <= prunedTx {
 						stage, stagePresent, stageErr := newRawDBStageProgressStore(w.DB).Read(rawdb.StageSnapshotHotPrune)
 						if stageErr != nil {
@@ -434,6 +489,9 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 			case ModeFull, ModeBlocks, ModeMinimal:
 				if w.Policy.HistoryWindow > 0 && headNum >= w.Policy.HistoryWindow {
 					cutoff := headNum - w.Policy.HistoryWindow
+					if hasIndexedCeiling && cutoff > indexedCeiling {
+						cutoff = indexedCeiling
+					}
 					if cutoff > 0 {
 						stats.VerifiedHotPrunedThrough = cutoff
 					}
@@ -517,22 +575,57 @@ func (w Worker) PruneToContext(ctx context.Context, headNum uint64) (Stats, erro
 // historyRangeBlockDeleter is created once per pass. Its queue allowance must
 // outlive each callback invocation, since a domain may delete several plans.
 func (w Worker) historyRangeBlockDeleter(ctx context.Context, flushHistory func() error, stats *Stats, historyDeletes *rawdb.StateDomainChangeDeleteStats) func(rawdb.StateKVLatestStore, []uint64) error {
-	queuedBlocksLeft := maxHistoryRangeQueuedBlocksPerPass
+	chunkDeleter := w.historyRangeChunkDeleter(ctx, flushHistory, nil, stats, historyDeletes)
 	return func(store rawdb.StateKVLatestStore, blocks []uint64) error {
+		return chunkDeleter(store, blocks, nil)
+	}
+}
+
+// historyRangeChunkDeleter commits each bounded chunk's changeset deletes and
+// matching StateTxRange deletes in one atomic batch under the writer guard (or
+// point fallback on busy admission).
+func (w Worker) historyRangeChunkDeleter(ctx context.Context, flushHistory func() error, discardHistory func(), stats *Stats, historyDeletes *rawdb.StateDomainChangeDeleteStats) func(rawdb.StateKVLatestStore, []uint64, func(rawdb.StateKVLatestStore, []uint64) (int, error)) error {
+	queuedChunk := w.HistoryRangeQueuedChunkBlocks
+	if queuedChunk <= 0 {
+		queuedChunk = historyRangeQueuedGuardBlocks
+	}
+	if queuedChunk > maxHistoryRangeGuardBlocks {
+		queuedChunk = maxHistoryRangeGuardBlocks
+	}
+	queuedBlocksLeft := w.HistoryRangeQueuedMaxBlocks
+	if queuedBlocksLeft <= 0 {
+		queuedBlocksLeft = maxHistoryRangeQueuedBlocksPerPass
+	}
+	queuedMaxDuration := w.HistoryRangeQueuedMaxDuration
+	if queuedMaxDuration <= 0 {
+		queuedMaxDuration = maxHistoryRangeQueuedDurationPerPass
+	}
+	var queuedDurationUsed time.Duration
+	discard := func() {
+		if discardHistory != nil {
+			discardHistory()
+		}
+	}
+	return func(store rawdb.StateKVLatestStore, blocks []uint64, deleteTxRanges func(rawdb.StateKVLatestStore, []uint64) (int, error)) error {
 		for len(blocks) > 0 {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			n := min(len(blocks), maxHistoryRangeGuardBlocks)
 			guard := w.HistoryRangeGuard
-			if w.HistoryRangeQueuedGuard != nil && len(blocks) >= historyRangeQueuedGuardBlocks && queuedBlocksLeft >= historyRangeQueuedGuardBlocks {
-				n = historyRangeQueuedGuardBlocks
+			useQueued := w.HistoryRangeQueuedGuard != nil &&
+				len(blocks) >= minHistoryRangeQueuedBlocks &&
+				queuedBlocksLeft >= minHistoryRangeQueuedBlocks &&
+				queuedDurationUsed < queuedMaxDuration
+			if useQueued {
+				n = min(len(blocks), queuedChunk, queuedBlocksLeft)
 				guard = w.HistoryRangeQueuedGuard
 				// Charge attempts before admission so contention cannot renew the
 				// per-pass wait allowance. The closure owns this shared budget.
 				queuedBlocksLeft -= n
 			}
 			part := blocks[:n]
+			guardStarted := time.Now()
 			admitted, err := guard(ctx, part[n-1], func() error {
 				started := time.Now()
 				defer func() {
@@ -542,12 +635,21 @@ func (w Worker) historyRangeBlockDeleter(ctx context.Context, flushHistory func(
 				}()
 				deleted, err := rawdb.DeleteStateDomainChangeBlocksWithOptions(store, part, rawdb.StateDomainChangeDeleteOptions{EnableRangeDelete: true})
 				if err != nil {
+					discard()
 					return err
 				}
+				if deleteTxRanges != nil {
+					if _, err := deleteTxRanges(store, part); err != nil {
+						discard()
+						return err
+					}
+				}
 				if err := ctx.Err(); err != nil {
+					discard()
 					return err
 				}
 				if err := flushHistory(); err != nil {
+					discard()
 					return err
 				}
 				historyDeletes.RangeRuns += deleted.RangeRuns
@@ -557,19 +659,37 @@ func (w Worker) historyRangeBlockDeleter(ctx context.Context, flushHistory func(
 				historyDeletes.PointBytes += deleted.PointBytes
 				return nil
 			})
+			if useQueued {
+				queuedDurationUsed += time.Since(guardStarted)
+			}
 			if err != nil {
+				discard()
 				return err
 			}
 			if !admitted {
-				// Busy admission is not permission for a range. Preserve the
-				// pre-existing key-only point path without new value reads.
-				if err := rawdb.DeleteStateDomainChangeBlocks(store, part); err != nil {
+				// Busy admission is not permission for a range. Strip the
+				// DeleteRange capability so BOTH changeset and tx-range deletes
+				// use pure point deletes, preserving the guard contract.
+				pointStore := store
+				if rs, ok := store.(rangePruneBatchStore); ok {
+					pointStore = rs.pruneBatchStore
+				}
+				if err := rawdb.DeleteStateDomainChangeBlocks(pointStore, part); err != nil {
+					discard()
 					return err
 				}
+				if deleteTxRanges != nil {
+					if _, err := deleteTxRanges(pointStore, part); err != nil {
+						discard()
+						return err
+					}
+				}
 				if err := ctx.Err(); err != nil {
+					discard()
 					return err
 				}
 				if err := flushHistory(); err != nil {
+					discard()
 					return err
 				}
 				stats.HistoryRangeFallbackBlocks += uint64(n)
@@ -937,7 +1057,7 @@ func verifyColdStateTxRangesPrefix(ctx context.Context, coldMgr *snapshots.Manag
 // against streaming cold StateTxRange iteration plus single-segment coverage,
 // and deletes only the verified contiguous prefix. Once drained, subsequent
 // passes stop after a single Pebble seek.
-func (w Worker) pruneLegacyColdCoveredTxRanges(ctx context.Context, coverage *snapshotStateDomainCoverageGate, headNum, hotPruneStartBlock uint64) (int, error) {
+func (w Worker) pruneLegacyColdCoveredTxRanges(ctx context.Context, coverage *snapshotStateDomainCoverageGate, headNum, hotPruneStartBlock uint64, hasIndexedCeiling bool, indexedCeiling uint64) (int, error) {
 	if (w.Policy.Mode != ModeSnap && w.Policy.Mode != ModeArchive) || w.SnapshotDir == "" {
 		return 0, nil
 	}
@@ -966,6 +1086,9 @@ func (w Worker) pruneLegacyColdCoveredTxRanges(ctx context.Context, coverage *sn
 		return 0, nil
 	}
 	safeThrough := min(prunedBlock, headNum-w.Policy.HistoryWindow)
+	if hasIndexedCeiling && safeThrough > indexedCeiling {
+		safeThrough = indexedCeiling
+	}
 	if safeThrough == 0 {
 		return 0, nil
 	}

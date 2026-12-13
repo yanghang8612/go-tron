@@ -28,11 +28,16 @@ type StateChangePostingPruneLimits struct {
 	// retained posting key hash during a full posting sweep and consulted by
 	// PruneStagingStateChangeDirectoryChunk to skip per-row SeekPrefix reads.
 	LiveFilter *StateChangeLivePostingFilter
+	// AllowEmptyPostingRangeDelete authorizes PruneStagingStateChangeDirectoryChunk
+	// to drop the entire state-change key directory in O(1) via DeleteRange when
+	// both v3 and v4 posting keyspaces are provably empty in view and no overlay
+	// directory keys exist. Callers set this only under chainmu + settled commits.
+	AllowEmptyPostingRangeDelete bool
 }
 
 // IsZero reports whether all limit fields are zero.
 func (l StateChangePostingPruneLimits) IsZero() bool {
-	return l.MaxScannedRows == 0 && l.MaxScannedBytes == 0 && l.MaxDeleteBytes == 0 && l.MaxDuration == 0 && len(l.StopKeyInclusive) == 0 && l.LiveFilter == nil
+	return l.MaxScannedRows == 0 && l.MaxScannedBytes == 0 && l.MaxDeleteBytes == 0 && l.MaxDuration == 0 && len(l.StopKeyInclusive) == 0 && l.LiveFilter == nil && !l.AllowEmptyPostingRangeDelete
 }
 
 // IsValidStateChangePostingCursor reports whether cursor has the exact fixed
@@ -52,15 +57,16 @@ func IsValidStateChangePostingCursor(cursor []byte) bool {
 // cursor, and neither Complete nor StoppedByBudget is asserted; scan counters
 // may still describe work attempted before the failure.
 type StateChangePostingPruneChunkResult struct {
-	NextCursor      []byte
-	Complete        bool
-	StoppedByBudget bool
-	RowsScanned     uint64
-	BytesScanned    uint64
-	RowsDeleted     uint64
-	BytesDeleted    uint64
-	V4EpochsDropped uint64
-	V4RangeDeletes  uint64
+	NextCursor            []byte
+	Complete              bool
+	StoppedByBudget       bool
+	RowsScanned           uint64
+	BytesScanned          uint64
+	RowsDeleted           uint64
+	BytesDeleted          uint64
+	V4EpochsDropped       uint64
+	V4RangeDeletes        uint64
+	DirectoryRangeDeletes uint64
 	// Durations include attempted work on errors. Scan includes iterator
 	// creation/release and batch construction; Write measures batch.Write only.
 	// Neither is a latency bound or a count of device I/O.

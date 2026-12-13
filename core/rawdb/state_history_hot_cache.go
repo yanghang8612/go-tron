@@ -76,6 +76,7 @@ type hotTailRequestOwnerSummary struct {
 	from, to, targetTx, headTx uint64
 	byKey                      map[string]*StateDomainChange
 	blocks                     []hotTailBlockRef
+	bytes                      int
 }
 
 type solidPostingProof struct {
@@ -611,6 +612,21 @@ func readFirstStateHistoryTailOwnerKeys(
 
 	view.mu.Lock()
 	summary := view.ownerTailFirst[owner]
+	totalBudget := view.budget
+	if totalBudget <= 0 {
+		totalBudget = stateHistoryQueryTailBytes
+	}
+	totalMaxRows := view.maxRows
+	if totalMaxRows <= 0 {
+		totalMaxRows = stateHistoryQueryTailRows
+	}
+	oldBytes, oldRows := 0, 0
+	if summary != nil {
+		oldBytes, oldRows = summary.bytes, len(summary.byKey)
+	}
+	ownerLimitReached := summary == nil && len(view.ownerTailFirst)+len(view.entries) >= stateHistoryQueryTailOwners
+	reqSummaryBudget := totalBudget - (view.used - oldBytes)
+	reqSummaryMaxRows := totalMaxRows - (view.rows - oldRows)
 	view.mu.Unlock()
 	if summary != nil && summary.from == directFrom && summary.to == headBlock && summary.targetTx == targetTxNum && summary.headTx == headTxNum {
 		for kStr, callerKey := range wantedLatest {
@@ -634,6 +650,11 @@ func readFirstStateHistoryTailOwnerKeys(
 		entry *hotTailOwnerBlockEntry
 	}
 
+	const (
+		hotTailBlockRefCost = 48
+		compactSeedBaseCost = 64
+	)
+
 	var (
 		block     uint64
 		haveBlock bool
@@ -642,13 +663,14 @@ func readFirstStateHistoryTailOwnerKeys(
 		scratch   StateDomainChange
 		keyBuf    []byte
 
-		precedingCompact []compactSeed
-		sawLargeOwner    bool
-		stoppedEarly     bool
+		precedingCompact      []compactSeed
+		precedingCompactBytes int
+		sawLargeOwner         bool
+		stoppedEarly          bool
 
 		reqSummary          *hotTailRequestOwnerSummary
 		reqSummaryBytes     int
-		reqSummaryAbandoned bool
+		reqSummaryAbandoned = ownerLimitReached || reqSummaryBudget <= 128 || reqSummaryMaxRows <= 0
 	)
 
 	abandonReqSummary := func() {
@@ -659,6 +681,7 @@ func readFirstStateHistoryTailOwnerKeys(
 			reqSummary = nil
 		}
 		precedingCompact = nil
+		precedingCompactBytes = 0
 	}
 
 	recordSummaryRow := func(kStr string, row *StateDomainChange) {
@@ -670,7 +693,7 @@ func readFirstStateHistoryTailOwnerKeys(
 				return
 			}
 			delta := (len(row.Key) + len(row.Prev) + len(row.Next)) - (len(existing.Key) + len(existing.Prev) + len(existing.Next))
-			if reqSummaryBytes+delta > stateHistoryQueryTailBytes {
+			if reqSummaryBytes+delta > reqSummaryBudget {
 				abandonReqSummary()
 				return
 			}
@@ -679,7 +702,7 @@ func readFirstStateHistoryTailOwnerKeys(
 			return
 		}
 		sz := 256 + len(kStr) + len(row.Key) + len(row.Prev) + len(row.Next)
-		if reqSummaryBytes+sz > stateHistoryQueryTailBytes || len(reqSummary.byKey)+1 > stateHistoryQueryTailRows {
+		if reqSummaryBytes+sz > reqSummaryBudget || len(reqSummary.byKey)+1 > reqSummaryMaxRows {
 			abandonReqSummary()
 			return
 		}
@@ -712,9 +735,15 @@ func readFirstStateHistoryTailOwnerKeys(
 					}
 				}
 			}
+			if reqSummaryBytes+hotTailBlockRefCost > reqSummaryBudget {
+				abandonReqSummary()
+				return
+			}
 			reqSummary.blocks = append(reqSummary.blocks, seed.ref)
+			reqSummaryBytes += hotTailBlockRefCost
 		}
 		precedingCompact = nil
+		precedingCompactBytes = 0
 	}
 
 	recordCompactBlock := func(num uint64, digest [32]byte, digestOK bool, entry *hotTailOwnerBlockEntry) {
@@ -737,10 +766,25 @@ func readFirstStateHistoryTailOwnerKeys(
 					}
 				}
 			}
+			if reqSummaryBytes+hotTailBlockRefCost > reqSummaryBudget {
+				abandonReqSummary()
+				return
+			}
 			reqSummary.blocks = append(reqSummary.blocks, ref)
+			reqSummaryBytes += hotTailBlockRefCost
+			return
+		}
+		entryBytes := entry.bytes
+		if entryBytes < 0 {
+			entryBytes = 0
+		}
+		seedCost := compactSeedBaseCost + entryBytes
+		if precedingCompactBytes+seedCost > reqSummaryBudget {
+			abandonReqSummary()
 			return
 		}
 		precedingCompact = append(precedingCompact, compactSeed{ref: ref, entry: entry})
+		precedingCompactBytes += seedCost
 	}
 
 	recordRow := func(row *StateDomainChange) {
@@ -949,7 +993,12 @@ func readFirstStateHistoryTailOwnerKeys(
 						}
 						if !reqSummaryAbandoned && reqSummary != nil {
 							if ownerEmpty || (targetTxNum < ownerMinTx && ownerMaxTx <= headTxNum) {
-								reqSummary.blocks = append(reqSummary.blocks, hotTailBlockRef{blockNum: num, digest: digest})
+								if reqSummaryBytes+hotTailBlockRefCost > reqSummaryBudget {
+									abandonReqSummary()
+								} else {
+									reqSummary.blocks = append(reqSummary.blocks, hotTailBlockRef{blockNum: num, digest: digest})
+									reqSummaryBytes += hotTailBlockRefCost
+								}
 							} else {
 								abandonReqSummary()
 							}
@@ -1096,10 +1145,31 @@ func readFirstStateHistoryTailOwnerKeys(
 	}
 	if sawLargeOwner && !stoppedEarly && !reqSummaryAbandoned && reqSummary != nil && ctx.Err() == nil {
 		view.mu.Lock()
-		if view.ownerTailFirst == nil {
-			view.ownerTailFirst = make(map[common.Address]*hotTailRequestOwnerSummary)
+		totalBudget := view.budget
+		if totalBudget <= 0 {
+			totalBudget = stateHistoryQueryTailBytes
 		}
-		view.ownerTailFirst[owner] = reqSummary
+		totalMaxRows := view.maxRows
+		if totalMaxRows <= 0 {
+			totalMaxRows = stateHistoryQueryTailRows
+		}
+		existing := view.ownerTailFirst[owner]
+		oldBytes, oldRows := 0, 0
+		if existing != nil {
+			oldBytes, oldRows = existing.bytes, len(existing.byKey)
+		}
+		canPublish := (existing != nil || len(view.ownerTailFirst)+len(view.entries) < stateHistoryQueryTailOwners) &&
+			view.used-oldBytes+reqSummaryBytes <= totalBudget &&
+			view.rows-oldRows+len(reqSummary.byKey) <= totalMaxRows
+		if canPublish {
+			if view.ownerTailFirst == nil {
+				view.ownerTailFirst = make(map[common.Address]*hotTailRequestOwnerSummary)
+			}
+			reqSummary.bytes = reqSummaryBytes
+			view.used += reqSummaryBytes - oldBytes
+			view.rows += len(reqSummary.byKey) - oldRows
+			view.ownerTailFirst[owner] = reqSummary
+		}
 		view.mu.Unlock()
 	}
 	return nil

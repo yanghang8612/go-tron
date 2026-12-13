@@ -1133,3 +1133,214 @@ func TestStateHistoryHotTailCache_FullClockEvictionReusesSlotO1(t *testing.T) {
 		t.Fatalf("Reset left non-empty free lists: owner=%d key=%d posting=%d", len(c.ownerFree), len(c.keyFree), len(c.postingFree))
 	}
 }
+
+func TestStateHistoryHotTailPrecedingCompactRespectsRequestBudget(t *testing.T) {
+	f := &historyViewTestFactory{KeyValueStore: NewMemoryDatabase()}
+	defer f.KeyValueStore.Close()
+
+	owner1 := common.Address{0x41, 0x77}
+	owner2 := common.Address{0x41, 0x78}
+	const compactBlocks = 20
+	const largeBlock = uint64(compactBlocks + 2) // block 22
+	const largeKeys = 520                        // > stateHistoryHotOwnerBlockMaxKeys (512) -> sawLargeOwner=true
+	absentKey := makeSlotKey32(999_999)
+	presentLargeKey := makeSlotKey32(10_001)
+
+	for b := uint64(2); b <= compactBlocks+1; b++ {
+		rows := []*StateDomainChange{
+			{
+				BlockNum: b, Seq: 1, TxNum: b * 1000,
+				FlatDomain: StateFlatDomainKVLatest, Owner: owner1, Generation: 1, Domain: kvdomains.ContractStorage,
+				Key: makeSlotKey32(b), PrevExists: true, Prev: bytes.Repeat([]byte{byte(b)}, 64),
+			},
+			{
+				BlockNum: b, Seq: 2, TxNum: b*1000 + 1,
+				FlatDomain: StateFlatDomainKVLatest, Owner: owner2, Generation: 1, Domain: kvdomains.ContractStorage,
+				Key: makeSlotKey32(b), PrevExists: true, Prev: bytes.Repeat([]byte{byte(b)}, 64),
+			},
+		}
+		if err := WriteStateDomainChangeBlockRows(f, rows); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Block 22 makes BOTH owner1 and owner2 large owners (>512 keys), so querying
+	// absentKey reaches the end with sawLargeOwner=true and stoppedEarly=false.
+	var largeRows []*StateDomainChange
+	seq := uint64(1)
+	for _, owner := range []common.Address{owner1, owner2} {
+		for i := 1; i <= largeKeys; i++ {
+			k := makeSlotKey32(uint64(10_000 + i))
+			largeRows = append(largeRows, &StateDomainChange{
+				BlockNum: largeBlock, Seq: seq, TxNum: largeBlock*1000 + seq,
+				FlatDomain: StateFlatDomainKVLatest, Owner: owner, Generation: 1, Domain: kvdomains.ContractStorage,
+				Key: k, PrevExists: true, Prev: bytes.Repeat([]byte{byte(i)}, 32),
+			})
+			seq++
+		}
+	}
+	if err := WriteStateDomainChangeBlockRows(f, largeRows); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteStageProgressWithHash(f, StageStateHistoryIndex, 1, common.Hash{1}); err != nil {
+		t.Fatal(err)
+	}
+
+	headTx := largeBlock*1000 + seq + 10
+
+	// 1. Under-budget control case: summary IS published and view.used is charged.
+	raw1, rel1, err := AcquireStateHistoryReadView(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel1()
+	reqControl := WithStateHistoryQueryTailCacheWithHotCache(context.Background(), raw1, NewStateHistoryHotTailCache(), 0)
+	tvControl := reqControl.(*stateHistoryQueryTailView)
+	gotControl, err := ReadFirstStateKVChangesByKeysBlockRange(reqControl, 1, largeBlock, 1, headTx, owner1, 1, kvdomains.ContractStorage, [][]byte{absentKey})
+	if err != nil || len(gotControl) != 0 {
+		t.Fatalf("control absent lookup: got=%+v err=%v", gotControl, err)
+	}
+	tvControl.mu.Lock()
+	summaryControl := tvControl.ownerTailFirst[owner1]
+	usedControl := tvControl.used
+	tvControl.mu.Unlock()
+	if summaryControl == nil || usedControl <= 0 || summaryControl.bytes != usedControl {
+		t.Fatalf("control case failed to publish or charge summary: summary=%v used=%d", summaryControl, usedControl)
+	}
+
+	// 2. Tight budget case (1024 B): compact seeds exhaust budget before large block,
+	// abandoning summary while streaming lookup still resolves both absent & present keys.
+	raw2, rel2, err := AcquireStateHistoryReadView(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel2()
+	reqTight := WithStateHistoryQueryTailCacheWithHotCache(context.Background(), raw2, NewStateHistoryHotTailCache(), 0)
+	tvTight := reqTight.(*stateHistoryQueryTailView)
+	tvTight.budget = 1024
+	if got, err := ReadFirstStateKVChangesByKeysBlockRange(reqTight, 1, largeBlock, 1, headTx, owner1, 1, kvdomains.ContractStorage, [][]byte{absentKey}); err != nil || len(got) != 0 {
+		t.Fatalf("tight-budget absent lookup: got=%+v err=%v", got, err)
+	}
+	tvTight.mu.Lock()
+	summaryTight := tvTight.ownerTailFirst[owner1]
+	tvTight.mu.Unlock()
+	if summaryTight != nil {
+		t.Fatalf("expected summary abandoned under 1024B budget, got %+v", summaryTight)
+	}
+	gotPresent, err := ReadFirstStateKVChangesByKeysBlockRange(reqTight, 1, largeBlock, 1, headTx, owner1, 1, kvdomains.ContractStorage, [][]byte{presentLargeKey})
+	if err != nil || gotPresent[string(presentLargeKey)] == nil || gotPresent[string(presentLargeKey)].BlockNum != largeBlock {
+		t.Fatalf("tight-budget present lookup failed: got=%+v err=%v", gotPresent, err)
+	}
+
+	// 3. Multi-owner aggregate budget cap (M6): budget fits owner1's summary
+	// (~usedControl) but NOT owner1 + owner2 combined.
+	raw3, rel3, err := AcquireStateHistoryReadView(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel3()
+	reqMulti := WithStateHistoryQueryTailCacheWithHotCache(context.Background(), raw3, NewStateHistoryHotTailCache(), 0)
+	tvMulti := reqMulti.(*stateHistoryQueryTailView)
+	tvMulti.budget = usedControl + usedControl/2
+	if _, err := ReadFirstStateKVChangesByKeysBlockRange(reqMulti, 1, largeBlock, 1, headTx, owner1, 1, kvdomains.ContractStorage, [][]byte{absentKey}); err != nil {
+		t.Fatalf("multi-owner owner1 lookup: %v", err)
+	}
+	if _, err := ReadFirstStateKVChangesByKeysBlockRange(reqMulti, 1, largeBlock, 1, headTx, owner2, 1, kvdomains.ContractStorage, [][]byte{absentKey}); err != nil {
+		t.Fatalf("multi-owner owner2 lookup: %v", err)
+	}
+	tvMulti.mu.Lock()
+	s1 := tvMulti.ownerTailFirst[owner1]
+	s2 := tvMulti.ownerTailFirst[owner2]
+	usedMulti := tvMulti.used
+	budgetMulti := tvMulti.budget
+	tvMulti.mu.Unlock()
+	if s1 == nil {
+		t.Fatal("owner1 summary should fit within aggregate budget")
+	}
+	if s2 != nil {
+		t.Fatalf("owner2 summary bypassed aggregate request budget (M6): used=%d budget=%d", usedMulti, budgetMulti)
+	}
+	if usedMulti > budgetMulti {
+		t.Fatalf("aggregate request memory exceeded budget: used=%d > budget=%d", usedMulti, budgetMulti)
+	}
+}
+
+type laggingTailCountingView struct {
+	StateHistoryReadView
+	rangeScans   int
+	openedBlocks []uint64
+}
+
+func (v *laggingTailCountingView) NewIterator(prefix, start []byte) ethdb.Iterator {
+	if bytes.Equal(prefix, stateChangeSetPrefix) {
+		v.rangeScans++
+	} else if bytes.HasPrefix(prefix, stateChangeSetPrefix) && len(prefix) == len(stateChangeSetPrefix)+8 {
+		v.openedBlocks = append(v.openedBlocks, binary.BigEndian.Uint64(prefix[len(stateChangeSetPrefix):]))
+	}
+	return v.StateHistoryReadView.NewIterator(prefix, start)
+}
+
+func TestUnboundedTailReadersDecodeOnlyIntersectingBlocksUnderIndexLag(t *testing.T) {
+	// M11 regression: when StageStateHistoryIndex lags behind head by many blocks,
+	// an unbounded exact-key or prefix lookup covering only the last block must
+	// decode changesets ONLY for that intersecting block, not the entire tail.
+	f := &historyViewTestFactory{KeyValueStore: NewMemoryDatabase()}
+	defer f.KeyValueStore.Close()
+
+	owner := common.Address{0x41, 0x88}
+	const (
+		indexedHead = uint64(5)
+		headBlock   = uint64(25)
+	)
+	for b := uint64(1); b <= headBlock; b++ {
+		if err := WriteStateTxRange(f, b, common.Hash{byte(b)}, b*10, b*10+5); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteStateDomainChangeBlockRows(f, []*StateDomainChange{{
+			BlockNum: b, Seq: 1, TxNum: b*10 + 1,
+			FlatDomain: StateFlatDomainKVLatest, Owner: owner, Generation: 1, Domain: kvdomains.ContractStorage,
+			Key: makeSlotKey32(b), PrevExists: true, Prev: []byte{byte(b)},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := WriteStageProgressWithHash(f, StageStateHistoryIndex, indexedHead, common.Hash{byte(indexedHead)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteStateHistoryIndexSkippedThrough(f, indexedHead); err != nil {
+		t.Fatal(err)
+	}
+
+	rawView, rel, err := AcquireStateHistoryReadView(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel()
+
+	targetTx := (headBlock-1)*10 + 5 // end of block 24 -> only block 25 intersects!
+	headTx := headBlock*10 + 5
+
+	// 1. Exact-key absent lookup: must open changesets for ONLY block 25 (1 block), not blocks 6..25 (20 blocks).
+	counterKey := &laggingTailCountingView{StateHistoryReadView: rawView}
+	absentKey := makeSlotKey32(999_999)
+	if err := IterateStateDomainChangesByKey(counterKey, targetTx, headTx, StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, absentKey, func(*StateDomainChange) (bool, error) {
+		t.Fatal("unexpected callback for absent key")
+		return true, nil
+	}); err != nil {
+		t.Fatalf("IterateStateDomainChangesByKey: %v", err)
+	}
+	if counterKey.rangeScans != 0 || !reflect.DeepEqual(counterKey.openedBlocks, []uint64{headBlock}) {
+		t.Fatalf("exact-key lagging-tail scans=%d openedBlocks=%v, want scans=0 openedBlocks=[%d] (M11)", counterKey.rangeScans, counterKey.openedBlocks, headBlock)
+	}
+
+	// 2. Prefix absent lookup: must also open changesets for ONLY block 25 (1 block).
+	counterPfx := &laggingTailCountingView{StateHistoryReadView: rawView}
+	if err := IterateStateDomainChangesByPrefix(counterPfx, targetTx, headTx, owner, 1, kvdomains.ContractStorage, []byte{0xff, 0xfe}, func(*StateDomainChange) (bool, error) {
+		t.Fatal("unexpected callback for absent prefix")
+		return true, nil
+	}); err != nil {
+		t.Fatalf("IterateStateDomainChangesByPrefix: %v", err)
+	}
+	if counterPfx.rangeScans != 0 || !reflect.DeepEqual(counterPfx.openedBlocks, []uint64{headBlock}) {
+		t.Fatalf("prefix lagging-tail scans=%d openedBlocks=%v, want scans=0 openedBlocks=[%d] (M11)", counterPfx.rangeScans, counterPfx.openedBlocks, headBlock)
+	}
+}

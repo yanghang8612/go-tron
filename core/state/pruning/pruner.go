@@ -103,8 +103,9 @@ type PrunerConfig struct {
 	DeferStateCodePruneWhileSyncing bool
 	// HistoryRangePrune opts into bounded ranges for already cold-covered history.
 	HistoryRangePrune bool
-	// HistoryRangeQueue allows at most four 64-block queued guard attempts per
-	// pass. The caller must not own a heavy-work lease while invoking a pass.
+	// HistoryRangeQueue allows bounded-chunk queued chain-lock guard attempts
+	// per pass (up to the per-pass queued block cap). The caller must not own a
+	// heavy-work lease while invoking a pass.
 	HistoryRangeQueue bool
 	// HistorySharedChunkGC retires empty v3 buckets independently of writer mode.
 	HistorySharedChunkGC bool

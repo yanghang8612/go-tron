@@ -67,10 +67,11 @@ func (bc *BlockChain) TryStateDomainChangePruneGuardReady(ctx context.Context) (
 // WithStateDomainChangePruneGuard queues for the chain lock after opportunistic
 // index admission. Its caller must not hold a maintenance lease or either lock.
 // The live hot-pruner calls it synchronously after the cold-builder lease has
-// been released, with at most four 64-block hot-delete attempts and one shared
-// chunk-bucket retirement attempt per pass. Its coverage objects and lifecycle
-// serialization remain alive until work returns. Bucket coverage is checked
-// before admission; retirement still checks the fresh physical range under lock.
+// been released, in bounded hot-delete chunks (up to the per-pass queued cap)
+// and one shared chunk-bucket retirement attempt per pass. Its coverage objects
+// and lifecycle serialization remain alive until work returns. Bucket coverage
+// is checked before admission; retirement still checks the fresh physical range
+// under lock.
 //
 // Only index contention returns (false, nil). Proof and cancellation errors
 // retain the Try entry point's fail-closed behavior. Mutex waiting cannot be
@@ -119,6 +120,14 @@ func (bc *BlockChain) withStateDomainChangePruneGuard(ctx context.Context, throu
 		return false, nil
 	}
 	defer bc.stateHistoryIndexMu.Unlock()
+	if queue {
+		if bc.closed.Load() {
+			return false, errors.New("state domain change prune: blockchain closed or history disabled")
+		}
+		// Pre-warm canonical block bodies outside chainmu so Pebble block cache
+		// and ancient page faults do not extend chainmu hold time.
+		bc.warmPostingPruneProofCache(through, proofHead)
+	}
 	if queue {
 		started := time.Now()
 		if !bc.chainmu.TryLock() {

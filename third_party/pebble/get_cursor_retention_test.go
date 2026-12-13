@@ -19,13 +19,13 @@ func TestGetCursorRetentionOptionsLazyAndBounded(t *testing.T) {
 	defer db.Close()
 	snap := db.NewSnapshot()
 	defer snap.Close()
-	for _, n := range []int{-1, 1, 3, 5, 17, 33} {
+	for _, n := range []int{-1, 1, 3, 5, 17, 33, 65} {
 		if c, e := snap.NewGetCursorWithOptions(GetCursorOptions{MaxRetainedTables: n}); e == nil {
 			c.Close()
 			t.Fatalf("accepted unbounded/unsupported limit %d", n)
 		}
 	}
-	for _, n := range []int{0, 4, 8, 16, 32} {
+	for _, n := range []int{0, 4, 8, 16, 32, 64} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
 			c, e := snap.NewGetCursorWithOptions(GetCursorOptions{MaxRetainedTables: n})
 			if e != nil {
@@ -57,7 +57,7 @@ func TestGetCursorRetentionOptionsLazyAndBounded(t *testing.T) {
 }
 
 func TestGetCursorExpandedLeaseAndFallbackReasons(t *testing.T) {
-	for _, n := range []int{4, 8, 16, 32} {
+	for _, n := range []int{4, 8, 16, 32, 64} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
 			var points []*cursorFaultPoint
 			db := &DB{}

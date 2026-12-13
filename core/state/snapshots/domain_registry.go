@@ -73,6 +73,10 @@ type DomainCfg struct {
 	IterateHotHistoryTxRangeChanges   HotHistoryTxRangeChangeIterator
 	IterateHotHistoryBlockTxChanges   HotHistoryBlockTxRangeChangeIterator
 	IterateHotHistoryBlockTxBorrowed  HotHistoryBlockTxRangeChangeIterator
+	// IterateHotHistoryBlocks enumerates materialized posting-index candidate
+	// blocks only (omitting fast-forwarded <= skippedThrough and unindexed tail
+	// blocks). Complete historical queries must use IterateHotHistoryChanges /
+	// ReadHotHistoryFirst* / IterateHotHistoryBlockRange.
 	IterateHotHistoryBlocks           HotHistoryBlockIterator
 	IterateHotHistoryChanges          HotHistoryChangeIterator
 	ReadHotHistoryFirstBlockRange     HotHistoryFirstBlockRangeReader

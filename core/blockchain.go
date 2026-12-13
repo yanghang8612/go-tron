@@ -272,8 +272,8 @@ type BlockChain struct {
 	// (offline RestartSyncFromHeight or finality-fence-disabled tests).
 	reorgEpoch           atomic.Uint64
 	solidifiedReorgEpoch atomic.Uint64
-	lastInsertNano    atomic.Int64
-	closed            atomic.Bool
+	lastInsertNano       atomic.Int64
+	closed               atomic.Bool
 
 	// Fast-path cache for StageChainBlockExpiry so LowestBlockNum() avoids
 	// repeated uncached negative Pebble lookups on snap/archive/blocks nodes.
@@ -323,6 +323,8 @@ type BlockChain struct {
 	versionPassCache *forks.VersionPassCache
 	fc               *forks.ForkController
 	oldRewardVICache *state.OldRewardVICache
+	readAheadCaches  *state.ReadAheadSharedCaches
+	readAheadDPFlags atomic.Uint32
 
 	// engine validates block headers (signature, witness scheduling, timestamp
 	// alignment) when applyBlock runs. Wired post-construction via SetEngine
@@ -733,6 +735,7 @@ func NewBlockChainWithAncient(db ethdb.KeyValueStore, stateDB *state.Database, c
 		proposalCache:     newProposalScanCache(),
 		versionPassCache:  forks.NewVersionPassCache(),
 		oldRewardVICache:  state.NewOldRewardVICache(),
+		readAheadCaches:   state.NewReadAheadSharedCaches(),
 	}
 	persistedSafetyIncident, hasPersistedSafetyIncident, err := rawdb.ReadExecutionSafetyIncident(db)
 	if err != nil {
@@ -2571,6 +2574,7 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 		bc.pendingTxIndex.BumpPruneGeneration()
 	}
 	bc.permUpdatedOwners.RecordBlock(block.Number(), block.Transactions())
+	bc.invalidateReadAheadForBlock(block.Number(), block.Transactions(), plan.commit != nil)
 	// Publish the new head only after all metadata needed by readers
 	// (block body, out-of-band state root, TAPOS, and per-block tx infos) has
 	// landed in one durable batch.
@@ -3722,6 +3726,9 @@ func (bc *BlockChain) rewindToLCALocked(lcaTarget *types.Block, dropBlocks []*ty
 	if bc.oldRewardVICache != nil {
 		bc.oldRewardVICache.Reset()
 	}
+	if bc.readAheadCaches != nil {
+		bc.readAheadCaches.Reset()
+	}
 
 	// Rewind currentBlock to LCA so subsequent applies read the LCA root.
 	bc.currentBlock.Store(lcaBlock)
@@ -4463,6 +4470,17 @@ func (bc *BlockChain) storeDynPropsCacheWithReuse(dp *state.DynamicProperties, r
 	if dp == nil {
 		return
 	}
+	var flags uint32
+	if dp.AllowSameTokenName() {
+		flags |= readAheadDPFlagAllowSameTokenName
+	}
+	if dp.AllowOptimizeTvmStorage() || dp.AllowOptimizeTvmStorageKey() {
+		flags |= readAheadDPFlagUseOptimizedStorage
+	}
+	if dp.SupportUnfreezeDelay() {
+		flags |= readAheadDPFlagAllowStakeV2
+	}
+	bc.readAheadDPFlags.Store(flags)
 	bc.dynPropsCacheMu.Lock()
 	old := bc.dynPropsCache
 	oldReusable := bc.dynPropsCacheReusable

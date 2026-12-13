@@ -1296,7 +1296,7 @@ func IterateStateDomainChangesByBlockTxRange(db ethdb.Iteratee, fromBlock, toBlo
 		return nil
 	}
 	rangeIndex := 0
-	return IterateStateDomainChangesByBlockRange(db, fromBlock, toBlock, func(change *StateDomainChange) (bool, error) {
+	return IterateStateDomainChangesByBlockRange(db, ranges[0].blockNum, ranges[len(ranges)-1].blockNum, func(change *StateDomainChange) (bool, error) {
 		for rangeIndex < len(ranges) && ranges[rangeIndex].blockNum < change.BlockNum {
 			rangeIndex++
 		}
@@ -1308,17 +1308,42 @@ func IterateStateDomainChangesByBlockTxRange(db ethdb.Iteratee, fromBlock, toBlo
 	})
 }
 
+// iterateStateDomainChangesByTxRangeFromBlock streams StateDomainChange rows
+// in [fromTxNum, toTxNum] starting at fromBlock, opening changesets only for
+// blocks whose StateTxRange intersects [fromTxNum, toTxNum] and propagating
+// early callback termination immediately.
+func iterateStateDomainChangesByTxRangeFromBlock(db ethdb.Iteratee, fromBlock, fromTxNum, toTxNum uint64, fn func(*StateDomainChange) (bool, error)) error {
+	if toTxNum < fromTxNum {
+		return fmt.Errorf("rawdb: inverted state domain change tx range [%d,%d]", fromTxNum, toTxNum)
+	}
+	return IterateStateTxRangesByBlockRange(db, fromBlock, ^uint64(0), func(row *StateTxRange) (bool, error) {
+		if row.EndTxNum < fromTxNum || row.BeginTxNum > toTxNum {
+			return true, nil
+		}
+		return iterateStateDomainChangesForTxRange(db, row, fromTxNum, toTxNum, fn)
+	})
+}
+
 func iterateStateDomainChangesForTxRange(db ethdb.Iteratee, row *StateTxRange, fromTxNum, toTxNum uint64, fn func(*StateDomainChange) (bool, error)) (bool, error) {
+	stopped := false
 	if err := IterateStateDomainChanges(db, row.BlockNum, func(change *StateDomainChange) (bool, error) {
 		if change.TxNum < fromTxNum || change.TxNum > toTxNum {
 			return true, nil
 		}
 		change.BlockHash = row.BlockHash
-		return fn(change)
+		cont, err := fn(change)
+		if err != nil {
+			return false, err
+		}
+		if !cont {
+			stopped = true
+			return false, nil
+		}
+		return true, nil
 	}); err != nil {
 		return false, err
 	}
-	return true, nil
+	return !stopped, nil
 }
 
 func DeleteStateDomainChanges(db stateKVLatestStore, blockNum uint64) error {
@@ -1569,18 +1594,34 @@ func deleteStateDomainChangeBlocksScan(db stateKVLatestStore, blockNums []uint64
 	return nil
 }
 
+// IterateStateDomainChangeBlocks walks posting-index candidate blocks for one
+// KV-latest key. It is a posting-candidate enumerator only: blocks whose ETL
+// was fast-forwarded (<= skippedThrough) or not yet indexed (> indexedHead)
+// have no postings and are omitted. Callers needing complete history across
+// skipped or unindexed blocks must use IterateStateDomainChangesByKey* or
+// ReadFirstStateDomainChangeByKeyBlockRange*.
 func IterateStateDomainChangeBlocks(db ethdb.Iteratee, owner common.Address, generation uint64, domain kvdomains.KVDomain, key []byte, fn func(blockNum uint64) (bool, error)) error {
 	return iterateStateDomainChangePostingBlocks(db, StateKVLatestCommitmentKey(owner, generation, domain, key), 0, ^uint64(0), fn)
 }
 
+// IterateStateKVGenerationChangeBlocks walks posting-index candidate blocks for
+// one owner's KV generation key. Like IterateStateDomainChangeBlocks, it omits
+// fast-forwarded (<= skippedThrough) and unindexed tail blocks.
 func IterateStateKVGenerationChangeBlocks(db ethdb.Iteratee, owner common.Address, fn func(blockNum uint64) (bool, error)) error {
 	return iterateStateDomainChangePostingBlocks(db, StateKVGenerationCommitmentKey(owner), 0, ^uint64(0), fn)
 }
 
+// IterateStateAccountLatestChangeBlocks walks posting-index candidate blocks
+// for one account's latest-state key. Like IterateStateDomainChangeBlocks, it
+// omits fast-forwarded (<= skippedThrough) and unindexed tail blocks.
 func IterateStateAccountLatestChangeBlocks(db ethdb.Iteratee, owner common.Address, fn func(blockNum uint64) (bool, error)) error {
 	return iterateStateDomainChangePostingBlocks(db, StateAccountLatestCommitmentKey(owner), 0, ^uint64(0), fn)
 }
 
+// IterateStateDomainChangeBlocksByKey walks posting-index candidate blocks for
+// one flat-domain key. It is a posting-candidate enumerator only and omits
+// fast-forwarded (<= skippedThrough) and unindexed tail blocks; use
+// IterateStateDomainChangesByKey* for complete history.
 func IterateStateDomainChangeBlocksByKey(db ethdb.Iteratee, flatDomain StateFlatDomain, owner common.Address, generation uint64, domain kvdomains.KVDomain, key []byte, fn func(blockNum uint64) (bool, error)) error {
 	latestKey, ok := stateDomainChangeLatestKeyByKey(flatDomain, owner, generation, domain, key)
 	if !ok {
@@ -1590,7 +1631,8 @@ func IterateStateDomainChangeBlocksByKey(db ethdb.Iteratee, flatDomain StateFlat
 }
 
 // IterateStateDomainChangeBlocksByKeyRange walks exact-key posting candidates
-// inside the inclusive block range [fromBlock, toBlock].
+// inside the inclusive block range [fromBlock, toBlock]. It omits blocks whose
+// posting ETL was fast-forwarded (<= skippedThrough) or has not yet run.
 func IterateStateDomainChangeBlocksByKeyRange(db ethdb.Iteratee, fromBlock, toBlock uint64, flatDomain StateFlatDomain, owner common.Address, generation uint64, domain kvdomains.KVDomain, key []byte, fn func(blockNum uint64) (bool, error)) error {
 	if fromBlock > toBlock {
 		return nil
@@ -1635,14 +1677,13 @@ func ReadFirstStateDomainChangeByKeyBlockRangeContext(ctx context.Context, db St
 		return nil, nil
 	}
 	fromBlock := targetBlock + 1
-	indexedHead, staged, err := stateHistoryIndexedHead(db, headBlock)
+	indexedHead, staged, forceDirect, err := stateHistoryQueryIndexedHead(db, fromBlock, headBlock)
 	if err != nil {
 		return nil, err
 	}
 	if !staged {
 		indexedHead = headBlock
-	}
-	if staged && preferDirectStateHistoryWindow(db, targetBlock, headBlock) {
+	} else if forceDirect || preferDirectStateHistoryWindow(db, targetBlock, headBlock) {
 		indexedHead = targetBlock
 	}
 	origFrom := fromBlock
@@ -1796,14 +1837,13 @@ func ReadFirstStateKVChangesByKeysBlockRangeContext(ctx context.Context, db Stat
 	if targetBlock >= headBlock || targetTxNum >= headTxNum || len(keys) == 0 {
 		return first, nil
 	}
-	indexedHead, staged, err := stateHistoryIndexedHead(db, headBlock)
+	indexedHead, staged, forceDirect, err := stateHistoryQueryIndexedHead(db, targetBlock+1, headBlock)
 	if err != nil {
 		return nil, err
 	}
 	if !staged {
 		indexedHead = headBlock
-	}
-	if staged && preferDirectStateHistoryWindow(db, targetBlock, headBlock) {
+	} else if forceDirect || preferDirectStateHistoryWindow(db, targetBlock, headBlock) {
 		indexedHead = targetBlock
 	}
 	wanted := make(map[string][]byte, len(keys))
@@ -1880,6 +1920,99 @@ func stateHistoryIndexedHead(db ethdb.KeyValueReader, headBlock uint64) (uint64,
 		return row.BlockNum, true, nil
 	}
 	return headBlock, true, nil
+}
+
+// ReadStateHistoryIndexSkippedThrough returns the highest canonical block whose
+// posting/directory ETL was fast-forwarded in a finite non-cold history mode.
+func ReadStateHistoryIndexSkippedThrough(db ethdb.KeyValueReader) (uint64, bool, error) {
+	raw, present, err := readPresentValue(db, stateHistoryIndexSkippedThroughKey, "state history index skipped-through")
+	if err != nil || !present {
+		return 0, false, err
+	}
+	if len(raw) != 8 {
+		return 0, false, fmt.Errorf("rawdb: invalid state history index skipped-through length %d", len(raw))
+	}
+	return binary.BigEndian.Uint64(raw), true, nil
+}
+
+// WriteStateHistoryIndexSkippedThrough persists the high-water block through
+// which posting/directory ETL was skipped. Writes route to the direct history
+// DB so callers can commit it atomically with StageStateHistoryIndex.
+func WriteStateHistoryIndexSkippedThrough(w ethdb.KeyValueWriter, through uint64) error {
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], through)
+	return w.Put(stateHistoryIndexSkippedThroughKey, buf[:])
+}
+
+// DeleteStateHistoryIndexSkippedThrough removes the fast-forward marker.
+func DeleteStateHistoryIndexSkippedThrough(w ethdb.KeyValueWriter) error {
+	return w.Delete(stateHistoryIndexSkippedThroughKey)
+}
+
+// stateHistoryQueryIndexedHead returns the posting-index watermark for
+// historical state queries and sets forceDirect whenever fromBlock overlaps
+// blocks <= skippedThrough whose posting/directory rows were intentionally
+// skipped during finite-window catch-up. Direct changeset scans remain exact
+// for any unpruned blocks in that range (e.g., incremental unwind, retention
+// window growth, or crash before hot prune).
+func stateHistoryQueryIndexedHead(db ethdb.KeyValueReader, fromBlock, headBlock uint64) (uint64, bool, bool, error) {
+	indexedHead, staged, err := stateHistoryIndexedHead(db, headBlock)
+	if err != nil || !staged {
+		return indexedHead, staged, false, err
+	}
+	skippedThrough, hasSkipped, err := ReadStateHistoryIndexSkippedThrough(db)
+	if err != nil {
+		return 0, false, false, err
+	}
+	if hasSkipped && fromBlock <= skippedThrough {
+		return indexedHead, true, true, nil
+	}
+	return indexedHead, true, false, nil
+}
+
+// stateHistoryUnboundedIndexedHead resolves whether an unbounded txNum-only
+// query over (targetTxNum, headTxNum] actually overlaps any unpruned skipped
+// block <= skippedThrough. When skippedThrough is still present and
+// targetTxNum >= StateTxRange(skippedThrough).EndTxNum, or when every block
+// <= skippedThrough has already been physically pruned, the posting index
+// covers [minIndexedBlock, indexedHead] completely without a direct scan.
+func stateHistoryUnboundedIndexedHead(db StateKVHistoryReader, targetTxNum uint64) (indexedHead uint64, staged bool, forceDirect bool, minIndexedBlock uint64, err error) {
+	indexedHead, staged, err = stateHistoryIndexedHead(db, ^uint64(0))
+	if err != nil || !staged {
+		return indexedHead, staged, false, 0, err
+	}
+	skippedThrough, hasSkipped, err := ReadStateHistoryIndexSkippedThrough(db)
+	if err != nil {
+		return 0, false, false, 0, err
+	}
+	if !hasSkipped {
+		return indexedHead, true, false, 0, nil
+	}
+	nextAfterSkipped := skippedThrough + 1
+	if skippedThrough == ^uint64(0) {
+		nextAfterSkipped = ^uint64(0)
+	}
+	tr, ok, err := ReadStateTxRange(db, skippedThrough)
+	if err != nil {
+		return 0, false, false, 0, err
+	}
+	if ok {
+		if targetTxNum >= tr.EndTxNum {
+			return indexedHead, true, false, nextAfterSkipped, nil
+		}
+		return indexedHead, true, true, 0, nil
+	}
+	hasUnprunedSkipped := false
+	if err := IterateStateTxRangesByBlockRangeBorrowed(db, 1, skippedThrough, func(row *StateTxRange) (bool, error) {
+		hasUnprunedSkipped = true
+		return false, nil
+	}); err != nil {
+		return 0, false, false, 0, err
+	}
+	if !hasUnprunedSkipped {
+		return indexedHead, true, false, nextAfterSkipped, nil
+	}
+	return indexedHead, true, true, 0, nil
 }
 
 func firstStateDomainChangeBlockByKeyRangeContext(ctx context.Context, db ethdb.Iteratee, fromBlock, toBlock uint64, flatDomain StateFlatDomain, owner common.Address, generation uint64, domain kvdomains.KVDomain, key []byte) (uint64, bool, error) {
@@ -2022,12 +2155,21 @@ func iterateStateDomainChangesByKey(db StateKVHistoryReader, fromBlock, toBlock 
 		return !stop, nil
 	}
 	if bounded {
-		indexedHead, staged, err := stateHistoryIndexedHead(db, toBlock)
+		indexedHead, staged, forceDirect, err := stateHistoryQueryIndexedHead(db, fromBlock, toBlock)
 		if err != nil {
 			return err
 		}
 		if !staged {
 			return IterateStateDomainChangeBlocksByKeyRange(db, fromBlock, toBlock, flatDomain, owner, generation, domain, key, visitBlock)
+		}
+		if forceDirect {
+			return IterateStateDomainChangesByBlockRange(db, fromBlock, toBlock, func(change *StateDomainChange) (bool, error) {
+				if !stateDomainChangeInTxWindow(change, targetTxNum, headTxNum) ||
+					!stateDomainChangeMatchesKey(change, flatDomain, owner, generation, domain, key) {
+					return true, nil
+				}
+				return fn(change)
+			})
 		}
 		if fromBlock <= indexedHead {
 			if err := IterateStateDomainChangeBlocksByKeyRange(db, fromBlock, indexedHead, flatDomain, owner, generation, domain, key, visitBlock); err != nil || stop {
@@ -2049,18 +2191,31 @@ func iterateStateDomainChangesByKey(db StateKVHistoryReader, fromBlock, toBlock 
 			return fn(change)
 		})
 	}
-	indexedHead, staged, err := stateHistoryIndexedHead(db, ^uint64(0))
+	indexedHead, staged, forceDirect, minIndexedBlock, err := stateHistoryUnboundedIndexedHead(db, targetTxNum)
 	if err != nil {
 		return err
 	}
 	if !staged {
 		return IterateStateDomainChangeBlocksByKey(db, flatDomain, owner, generation, domain, key, visitBlock)
 	}
-	if err := IterateStateDomainChangeBlocksByKeyRange(db, 0, indexedHead, flatDomain, owner, generation, domain, key, visitBlock); err != nil || stop {
-		return err
+	if forceDirect {
+		return IterateStateDomainChangesByTxRange(db, targetTxNum+1, headTxNum, func(change *StateDomainChange) (bool, error) {
+			if !stateDomainChangeMatchesKey(change, flatDomain, owner, generation, domain, key) {
+				return true, nil
+			}
+			return fn(change)
+		})
 	}
-	return IterateStateDomainChangesByTxRange(db, targetTxNum+1, headTxNum, func(change *StateDomainChange) (bool, error) {
-		if change.BlockNum <= indexedHead || !stateDomainChangeMatchesKey(change, flatDomain, owner, generation, domain, key) {
+	if minIndexedBlock <= indexedHead {
+		if err := IterateStateDomainChangeBlocksByKeyRange(db, minIndexedBlock, indexedHead, flatDomain, owner, generation, domain, key, visitBlock); err != nil || stop {
+			return err
+		}
+	}
+	if indexedHead == ^uint64(0) {
+		return nil
+	}
+	return iterateStateDomainChangesByTxRangeFromBlock(db, indexedHead+1, targetTxNum+1, headTxNum, func(change *StateDomainChange) (bool, error) {
+		if !stateDomainChangeMatchesKey(change, flatDomain, owner, generation, domain, key) {
 			return true, nil
 		}
 		return fn(change)
@@ -2098,9 +2253,11 @@ func iterateStateDomainChangesByPrefix(db StateKVHistoryReader, fromBlock, toBlo
 	}
 	indexedHead := toBlock
 	staged := false
+	forceDirect := false
+	minIndexedBlock := fromBlock
 	if bounded {
 		var err error
-		indexedHead, staged, err = stateHistoryIndexedHead(db, toBlock)
+		indexedHead, staged, forceDirect, err = stateHistoryQueryIndexedHead(db, fromBlock, toBlock)
 		if err != nil {
 			return err
 		}
@@ -2109,14 +2266,31 @@ func iterateStateDomainChangesByPrefix(db StateKVHistoryReader, fromBlock, toBlo
 		}
 	} else {
 		var err error
-		indexedHead, staged, err = stateHistoryIndexedHead(db, ^uint64(0))
+		indexedHead, staged, forceDirect, minIndexedBlock, err = stateHistoryUnboundedIndexedHead(db, targetTxNum)
 		if err != nil {
 			return err
 		}
 	}
+	if staged && forceDirect {
+		if !bounded {
+			return IterateStateDomainChangesByTxRange(db, targetTxNum+1, headTxNum, func(change *StateDomainChange) (bool, error) {
+				if !stateDomainChangeMatchesKVLatestPrefix(change, owner, generation, domain, prefix) {
+					return true, nil
+				}
+				return fn(change)
+			})
+		}
+		return IterateStateDomainChangesByBlockRange(db, fromBlock, toBlock, func(change *StateDomainChange) (bool, error) {
+			if !stateDomainChangeInTxWindow(change, targetTxNum, headTxNum) ||
+				!stateDomainChangeMatchesKVLatestPrefix(change, owner, generation, domain, prefix) {
+				return true, nil
+			}
+			return fn(change)
+		})
+	}
 	blocks := make(map[uint64]struct{})
 	if err := IterateStateDomainChangeBlocksByPrefix(db, owner, generation, domain, prefix, func(blockNum uint64) (bool, error) {
-		if staged && (blockNum < fromBlock || blockNum > indexedHead) {
+		if staged && (blockNum < minIndexedBlock || blockNum > indexedHead) {
 			return true, nil
 		}
 		ok, err := stateBlockIntersectsTxWindow(db, blockNum, targetTxNum, headTxNum)
@@ -2135,6 +2309,7 @@ func iterateStateDomainChangesByPrefix(db StateKVHistoryReader, fromBlock, toBlo
 		ordered = append(ordered, blockNum)
 	}
 	sort.Slice(ordered, func(i, j int) bool { return ordered[i] < ordered[j] })
+	stop := false
 	for _, blockNum := range ordered {
 		if err := IterateStateDomainChanges(db, blockNum, func(change *StateDomainChange) (bool, error) {
 			if !stateDomainChangeInTxWindow(change, targetTxNum, headTxNum) {
@@ -2143,15 +2318,29 @@ func iterateStateDomainChangesByPrefix(db StateKVHistoryReader, fromBlock, toBlo
 			if !stateDomainChangeMatchesKVLatestPrefix(change, owner, generation, domain, prefix) {
 				return true, nil
 			}
-			return fn(change)
+			cont, err := fn(change)
+			if err != nil {
+				return false, err
+			}
+			if !cont {
+				stop = true
+				return false, nil
+			}
+			return true, nil
 		}); err != nil {
 			return err
+		}
+		if stop {
+			return nil
 		}
 	}
 	if staged {
 		if !bounded {
-			return IterateStateDomainChangesByTxRange(db, targetTxNum+1, headTxNum, func(change *StateDomainChange) (bool, error) {
-				if change.BlockNum <= indexedHead || !stateDomainChangeMatchesKVLatestPrefix(change, owner, generation, domain, prefix) {
+			if indexedHead == ^uint64(0) {
+				return nil
+			}
+			return iterateStateDomainChangesByTxRangeFromBlock(db, indexedHead+1, targetTxNum+1, headTxNum, func(change *StateDomainChange) (bool, error) {
+				if !stateDomainChangeMatchesKVLatestPrefix(change, owner, generation, domain, prefix) {
 					return true, nil
 				}
 				return fn(change)
@@ -2191,6 +2380,11 @@ func stateDomainChangeMatchesKey(change *StateDomainChange, flatDomain StateFlat
 	}
 }
 
+// IterateStateDomainChangeBlocksByPrefix walks posting/directory candidate
+// blocks matching one logical KV-latest prefix. Like the exact-key block
+// enumerators, it reads only materialized posting/directory rows and omits
+// fast-forwarded (<= skippedThrough) and unindexed tail blocks; callers needing
+// complete history must use IterateStateDomainChangesByPrefix*.
 func IterateStateDomainChangeBlocksByPrefix(db ethdb.Iteratee, owner common.Address, generation uint64, domain kvdomains.KVDomain, keyPrefix []byte, fn func(blockNum uint64) (bool, error)) error {
 	historyView, releaseHistoryView, viewErr := AcquireStateHistoryReadView(db)
 	if viewErr != nil {
@@ -2373,6 +2567,23 @@ func ReadStateKVAsOf(db stateKVHistoryReader, owner common.Address, generation u
 	if err != nil {
 		return nil, false, err
 	}
+	if targetBlock < headBlock && targetTxNum < headTxNum {
+		change, err := ReadFirstStateDomainChangeByKeyBlockRange(db, targetBlock, headBlock, targetTxNum, headTxNum, StateFlatDomainKVLatest, owner, generation, domain, key)
+		if err != nil {
+			return nil, false, err
+		}
+		if change != nil {
+			if !change.PrevExists {
+				return nil, false, nil
+			}
+			return append([]byte(nil), change.Prev...), true, nil
+		}
+		value, exists, err := ReadStateKVLatest(db, owner, generation, domain, key)
+		if err != nil {
+			return nil, false, err
+		}
+		return append([]byte(nil), value...), exists, nil
+	}
 	return ReadStateKVAsOfTxNum(db, owner, generation, domain, key, targetTxNum, headTxNum)
 }
 
@@ -2391,6 +2602,23 @@ func ReadStateAccountLatestAsOf(db stateKVHistoryReader, owner common.Address, t
 	headTxNum, err := StateTxNumAtBlockEnd(db, headBlock)
 	if err != nil {
 		return nil, false, err
+	}
+	if targetBlock < headBlock && targetTxNum < headTxNum {
+		change, err := ReadFirstStateDomainChangeByKeyBlockRange(db, targetBlock, headBlock, targetTxNum, headTxNum, StateFlatDomainAccountLatest, owner, 0, 0, nil)
+		if err != nil {
+			return nil, false, err
+		}
+		if change != nil {
+			if !change.PrevExists {
+				return nil, false, nil
+			}
+			return append([]byte(nil), change.Prev...), true, nil
+		}
+		value, exists, err := ReadStateAccountLatest(db, owner)
+		if err != nil {
+			return nil, false, err
+		}
+		return append([]byte(nil), value...), exists, nil
 	}
 	return ReadStateAccountLatestAsOfTxNum(db, owner, targetTxNum, headTxNum)
 }
@@ -2466,6 +2694,23 @@ func ReadStateKVGenerationAsOf(db stateKVHistoryReader, owner common.Address, ta
 	headTxNum, err := StateTxNumAtBlockEnd(db, headBlock)
 	if err != nil {
 		return 0, false, err
+	}
+	if targetBlock < headBlock && targetTxNum < headTxNum {
+		change, err := ReadFirstStateDomainChangeByKeyBlockRange(db, targetBlock, headBlock, targetTxNum, headTxNum, StateFlatDomainKVGeneration, owner, 0, 0, nil)
+		if err != nil {
+			return 0, false, err
+		}
+		if change != nil {
+			if !change.PrevExists {
+				return 0, false, nil
+			}
+			generation, err := DecodeStateKVGenerationValue(change.Prev)
+			if err != nil {
+				return 0, false, err
+			}
+			return generation, true, nil
+		}
+		return ReadStateKVGeneration(db, owner)
 	}
 	return ReadStateKVGenerationAsOfTxNum(db, owner, targetTxNum, headTxNum)
 }

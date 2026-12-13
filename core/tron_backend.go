@@ -6355,6 +6355,24 @@ func (b *TronBackend) requireArchiveInSession(blockNum uint64, session *archiveS
 		return ErrArchiveHistoryDisabled
 	}
 
+	lowestHotBlock := func() uint64 {
+		if session.effectiveColdHistory(b) != nil {
+			return 0
+		}
+		iter, ok := session.txRangeReader(b).(ethdb.Iteratee)
+		if !ok {
+			return 0
+		}
+		var firstHot uint64
+		if seekErr := rawdb.IterateStateTxRangesByBlockRangeBorrowed(iter, 1, headNum, func(row *rawdb.StateTxRange) (bool, error) {
+			firstHot = row.BlockNum
+			return false, nil
+		}); seekErr != nil {
+			return 0
+		}
+		return firstHot
+	}
+
 	lowestBlock := b.chain.LowestBlockNum()
 	if archiveModeUsesLocalHistoryWindow(cfg.EffectiveHistoryMode()) {
 		window := cfg.EffectiveHistoryPruneWindow()
@@ -6366,6 +6384,11 @@ func (b *TronBackend) requireArchiveInSession(blockNum uint64, session *archiveS
 			firstAvailable = lowestBlock
 		}
 		if firstAvailable > 0 && blockNum < firstAvailable {
+			if blockNum == 0 {
+				if firstHot := lowestHotBlock(); firstHot > firstAvailable {
+					firstAvailable = firstHot
+				}
+			}
 			return &ArchiveHistoryPrunedError{Requested: blockNum, FirstAvailable: firstAvailable}
 		}
 	}
@@ -6375,16 +6398,27 @@ func (b *TronBackend) requireArchiveInSession(blockNum uint64, session *archiveS
 	} else if !ok {
 		return ErrArchiveHistoryDisabled
 	}
-	if blockNum > 0 {
-		if ok, err := session.txRangeAvailable(b, blockNum); err != nil {
-			return fmt.Errorf("read flat history range: %w", err)
-		} else if !ok {
-			firstAvailable := blockNum + 1
-			if lowestBlock > firstAvailable {
-				firstAvailable = lowestBlock
+	checkBlock := blockNum
+	if checkBlock == 0 {
+		// Genesis block 0 has no StateTxRange row of its own; reconstructing
+		// genesis state from headNum > 0 requires block 1's history to be
+		// available (hot or cold). Increasing retention beyond headNum cannot
+		// restore already-pruned genesis-to-head history.
+		checkBlock = 1
+	}
+	if ok, err := session.txRangeAvailable(b, checkBlock); err != nil {
+		return fmt.Errorf("read flat history range: %w", err)
+	} else if !ok {
+		firstAvailable := checkBlock + 1
+		if blockNum == 0 {
+			if firstHot := lowestHotBlock(); firstHot > firstAvailable {
+				firstAvailable = firstHot
 			}
-			return &ArchiveHistoryPrunedError{Requested: blockNum, FirstAvailable: firstAvailable}
 		}
+		if lowestBlock > firstAvailable {
+			firstAvailable = lowestBlock
+		}
+		return &ArchiveHistoryPrunedError{Requested: blockNum, FirstAvailable: firstAvailable}
 	}
 	return nil
 }
@@ -7192,15 +7226,15 @@ type coldEventLogHexMemo struct {
 	txHashHex  string
 	txIndexHex string
 
-	hasAddr    bool
-	addrBytes  [21]byte
-	addrLen    int
-	addrHex    string
+	hasAddr   bool
+	addrBytes [21]byte
+	addrLen   int
+	addrHex   string
 
-	hasTopic0  bool
-	topic0Raw  [32]byte
-	topic0Len  int
-	topic0Hex  string
+	hasTopic0 bool
+	topic0Raw [32]byte
+	topic0Len int
+	topic0Hex string
 }
 
 func (m *coldEventLogHexMemo) toRPCLog(row rawdb.EventLog) *jsonrpc.RPCLog {

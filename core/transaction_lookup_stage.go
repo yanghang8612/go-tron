@@ -250,7 +250,11 @@ func (bc *BlockChain) AdvanceTransactionLookupStageInterruptible(maxBlocks uint6
 			bc.chainmu.Unlock()
 			return TransactionLookupStageResult{}, fmt.Errorf("tx lookup stage: rebuild [%d,%d]: %w", fromBlock, toBlock, rebuildErr)
 		}
-		result, publishErr := bc.publishTransactionLookupStageLocked(lookupRow, toBlock, rebuilt)
+		if interrupted != nil && interrupted() {
+			bc.chainmu.Unlock()
+			return TransactionLookupStageResult{}, rawdb.ErrTransactionLookupRebuildInterrupted
+		}
+		result, publishErr := bc.publishTransactionLookupStageLocked(lookupRow, toBlock, rebuilt, interrupted)
 		bc.chainmu.Unlock()
 		return result, publishErr
 	}
@@ -277,6 +281,9 @@ func (bc *BlockChain) AdvanceTransactionLookupStageInterruptible(maxBlocks uint6
 	if bc.closed.Load() {
 		return TransactionLookupStageResult{}, ErrBlockChainClosed
 	}
+	if interrupted != nil && interrupted() {
+		return TransactionLookupStageResult{}, rawdb.ErrTransactionLookupRebuildInterrupted
+	}
 	alreadyCovered, err := bc.validateTransactionLookupStagePublishLocked(lookupRow, toBlock, collected.Result.ToBlockHash)
 	if err != nil {
 		return TransactionLookupStageResult{}, err
@@ -287,7 +294,10 @@ func (bc *BlockChain) AdvanceTransactionLookupStageInterruptible(maxBlocks uint6
 	if err := collected.LoadInterruptible(bc.db, interrupted); err != nil {
 		return TransactionLookupStageResult{}, fmt.Errorf("tx lookup stage: load [%d,%d]: %w", fromBlock, toBlock, err)
 	}
-	return bc.publishTransactionLookupStageLocked(lookupRow, toBlock, collected.Result)
+	if interrupted != nil && interrupted() {
+		return TransactionLookupStageResult{}, rawdb.ErrTransactionLookupRebuildInterrupted
+	}
+	return bc.publishTransactionLookupStageLocked(lookupRow, toBlock, collected.Result, interrupted)
 }
 
 func (bc *BlockChain) validateTransactionLookupStagePublishLocked(lookupRow rawdb.StageProgress, toBlock uint64, expectedHash tcommon.Hash) (bool, error) {
@@ -326,7 +336,7 @@ func (bc *BlockChain) validateTransactionLookupStagePublishLocked(lookupRow rawd
 	return false, nil
 }
 
-func (bc *BlockChain) publishTransactionLookupStageLocked(lookupRow rawdb.StageProgress, toBlock uint64, rebuilt *rawdb.RebuildTransactionLookupResult) (TransactionLookupStageResult, error) {
+func (bc *BlockChain) publishTransactionLookupStageLocked(lookupRow rawdb.StageProgress, toBlock uint64, rebuilt *rawdb.RebuildTransactionLookupResult, interrupted func() bool) (TransactionLookupStageResult, error) {
 	currentRow, ok, err := rawdb.ReadStageProgressRow(bc.db, rawdb.StageTxLookup)
 	if err != nil {
 		return TransactionLookupStageResult{}, fmt.Errorf("tx lookup stage: re-read progress: %w", err)
@@ -358,6 +368,9 @@ func (bc *BlockChain) publishTransactionLookupStageLocked(lookupRow rawdb.StageP
 	}
 	if !ok {
 		return TransactionLookupStageResult{}, fmt.Errorf("tx lookup stage: canonical block %d disappeared", toBlock)
+	}
+	if interrupted != nil && interrupted() {
+		return TransactionLookupStageResult{}, rawdb.ErrTransactionLookupRebuildInterrupted
 	}
 	if err := rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageTxLookup, toBlock, hash); err != nil {
 		return TransactionLookupStageResult{}, fmt.Errorf("tx lookup stage: write progress: %w", err)

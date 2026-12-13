@@ -11,6 +11,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/rawdb/etl"
 	"github.com/tronprotocol/go-tron/core/state/snapshots"
+	"github.com/tronprotocol/go-tron/params"
 )
 
 // Keep posting runs compact so duplicate latest-key/block candidates collapse
@@ -25,8 +26,9 @@ var (
 
 // StateHistoryIndexStageResult reports one bounded posting-256 pass.
 type StateHistoryIndexStageResult struct {
-	Advanced bool
-	Rebuilt  *rawdb.RebuildStateHistoryIndexResult
+	Advanced                 bool
+	ExpiredFastForwardBlocks uint64
+	Rebuilt                  *rawdb.RebuildStateHistoryIndexResult
 }
 
 // SetStateHistoryIndexETLOptions configures the sorted collector before sync.
@@ -68,15 +70,42 @@ func (bc *BlockChain) ensureStateHistoryIndexStageLocked() error {
 	if err != nil {
 		return fmt.Errorf("state history index stage: read progress: %w", err)
 	}
+	skipped, hasSkipped, err := rawdb.ReadStateHistoryIndexSkippedThrough(bc.db)
+	if err != nil {
+		return fmt.Errorf("state history index stage: read skipped-through marker: %w", err)
+	}
 	if ok {
 		if row.BlockNum > ceilingNum {
-			if err := rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageStateHistoryIndex, ceilingNum, ceilingHash); err != nil {
+			batch := bc.db.NewBatch()
+			defer batch.Close()
+			if err := rawdb.WriteStageProgressWithHash(batch, rawdb.StageStateHistoryIndex, ceilingNum, ceilingHash); err != nil {
 				return fmt.Errorf("state history index stage: clamp progress to durable ceiling: %w", err)
+			}
+			if hasSkipped && skipped > ceilingNum {
+				if ceilingNum == 0 {
+					if err := rawdb.DeleteStateHistoryIndexSkippedThrough(batch); err != nil {
+						return fmt.Errorf("state history index stage: clear skipped-through marker: %w", err)
+					}
+				} else if err := rawdb.WriteStateHistoryIndexSkippedThrough(batch, ceilingNum); err != nil {
+					return fmt.Errorf("state history index stage: clamp skipped-through marker: %w", err)
+				}
+			}
+			if err := batch.Write(); err != nil {
+				return fmt.Errorf("state history index stage: commit clamped progress: %w", err)
 			}
 			return nil
 		}
 		if _, _, err := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(bc.db, rawdb.StageStateHistoryIndex, bc.readCanonicalHashStrict); err != nil {
 			return fmt.Errorf("state history index stage: verify progress: %w", err)
+		}
+		if hasSkipped && skipped > row.BlockNum {
+			if row.BlockNum == 0 {
+				if err := rawdb.DeleteStateHistoryIndexSkippedThrough(bc.db); err != nil {
+					return fmt.Errorf("state history index stage: clear oversized skipped-through marker: %w", err)
+				}
+			} else if err := rawdb.WriteStateHistoryIndexSkippedThrough(bc.db, row.BlockNum); err != nil {
+				return fmt.Errorf("state history index stage: clamp oversized skipped-through marker: %w", err)
+			}
 		}
 		return nil
 	}
@@ -89,8 +118,18 @@ func (bc *BlockChain) ensureStateHistoryIndexStageLocked() error {
 	if !found {
 		return fmt.Errorf("state history index stage: missing baseline block %d", baseline)
 	}
-	if err := rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageStateHistoryIndex, baseline, hash); err != nil {
+	batch := bc.db.NewBatch()
+	defer batch.Close()
+	if err := rawdb.WriteStageProgressWithHash(batch, rawdb.StageStateHistoryIndex, baseline, hash); err != nil {
 		return fmt.Errorf("state history index stage: write baseline: %w", err)
+	}
+	if hasSkipped {
+		if err := rawdb.DeleteStateHistoryIndexSkippedThrough(batch); err != nil {
+			return fmt.Errorf("state history index stage: clear stale skipped-through marker: %w", err)
+		}
+	}
+	if err := batch.Write(); err != nil {
+		return fmt.Errorf("state history index stage: commit baseline: %w", err)
 	}
 	return nil
 }
@@ -114,6 +153,140 @@ func (bc *BlockChain) AdvanceStateHistoryIndexStageInterruptible(maxBlocks uint6
 // the completion boundary calls the ordinary method to drain a final suffix.
 func (bc *BlockChain) AdvanceStateHistoryIndexStageBatchedInterruptible(minBlocks, maxBlocks uint64, interrupted func() bool) (StateHistoryIndexStageResult, error) {
 	return bc.advanceStateHistoryIndexStageInterruptible(minBlocks, maxBlocks, interrupted)
+}
+
+// AdvanceStateHistoryIndexStageExpiredOnly advances StageStateHistoryIndex in
+// O(1) without running ETL strictly over blocks that have already aged outside
+// the node's finite hot-history retention window (<= min(durableFinish,
+// solidified) - HistoryPruneWindow). It is restricted to non-cold finite modes
+// (minimal, full, blocks) with BlockPruneWindow == 0 or >= HistoryPruneWindow
+// and no mounted cold history staging so that:
+//   - No queryable retained block (> expiredCeiling) is ever skipped; historical
+//     readers still perform exact direct changeset + owner-span scans over the
+//     unindexed live window if sync stops or restarts mid-catchup.
+//   - StageStateHistoryIndex always points to a readable, hash-verified canonical
+//     block >= LowestBlockNum() and <= StageFinish, preserving startup checks,
+//     freezer block expiry, and hot-history DeleteRange guards.
+func (bc *BlockChain) AdvanceStateHistoryIndexStageExpiredOnly(minBlocks uint64) (StateHistoryIndexStageResult, error) {
+	return bc.AdvanceStateHistoryIndexStageExpiredOnlyInterruptible(minBlocks, nil)
+}
+
+// AdvanceStateHistoryIndexStageExpiredOnlyInterruptible is the interruptible
+// form of AdvanceStateHistoryIndexStageExpiredOnly. It rechecks interrupted
+// after acquiring locks and immediately before publishing the batch so sync
+// pause or session reset cannot publish after waiting on locks.
+func (bc *BlockChain) AdvanceStateHistoryIndexStageExpiredOnlyInterruptible(minBlocks uint64, interrupted func() bool) (StateHistoryIndexStageResult, error) {
+	if bc == nil {
+		return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: nil blockchain")
+	}
+	if interrupted != nil && interrupted() {
+		return StateHistoryIndexStageResult{}, rawdb.ErrStateHistoryIndexRebuildInterrupted
+	}
+	if bc.historyStaging.Load() != nil {
+		return StateHistoryIndexStageResult{}, nil
+	}
+	bc.stateHistoryIndexMu.Lock()
+	defer bc.stateHistoryIndexMu.Unlock()
+
+	bc.chainmu.Lock()
+	defer bc.chainmu.Unlock()
+	if bc.closed.Load() {
+		return StateHistoryIndexStageResult{}, ErrBlockChainClosed
+	}
+	if interrupted != nil && interrupted() {
+		return StateHistoryIndexStageResult{}, rawdb.ErrStateHistoryIndexRebuildInterrupted
+	}
+	if bc.config == nil || !bc.config.HistoryEnabled {
+		return StateHistoryIndexStageResult{}, nil
+	}
+	switch bc.config.EffectiveHistoryMode() {
+	case params.HistoryModeMinimal, params.HistoryModeFull, params.HistoryModeBlocks:
+	default:
+		return StateHistoryIndexStageResult{}, nil
+	}
+	histWindow := bc.config.EffectiveHistoryPruneWindow()
+	if histWindow == 0 {
+		return StateHistoryIndexStageResult{}, nil
+	}
+	if blockWindow := bc.config.EffectiveBlockPruneWindow(); blockWindow > 0 && blockWindow < histWindow {
+		return StateHistoryIndexStageResult{}, nil
+	}
+	if err := bc.ensureStateHistoryIndexStageLocked(); err != nil {
+		return StateHistoryIndexStageResult{}, err
+	}
+	finishBlock, finishOK, err := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(bc.db, rawdb.StageFinish, bc.readCanonicalHashStrict)
+	if err != nil {
+		return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: verify durable finish progress: %w", err)
+	}
+	if !finishOK {
+		return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: missing finish progress")
+	}
+	targetBlock := finishBlock
+	if dynProps := bc.cachedDynProps(); dynProps != nil {
+		solidified := dynProps.LatestSolidifiedBlockNum()
+		if solidified < 0 {
+			solidified = 0
+		}
+		if uint64(solidified) < targetBlock {
+			targetBlock = uint64(solidified)
+		}
+	}
+	indexedRow, indexedOK, err := rawdb.ReadStageProgressRow(bc.db, rawdb.StageStateHistoryIndex)
+	if err == nil && indexedOK {
+		_, _, err = rawdb.ReadVerifiedStageProgressBlockWithHashLookup(bc.db, rawdb.StageStateHistoryIndex, bc.readCanonicalHashStrict)
+	}
+	if err != nil {
+		return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: verify index progress: %w", err)
+	}
+	if !indexedOK {
+		return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: missing index progress")
+	}
+	indexedBlock := indexedRow.BlockNum
+	if targetBlock <= histWindow {
+		return StateHistoryIndexStageResult{}, bc.retireStateHistoryOwnerSpansLocked(indexedBlock, interrupted)
+	}
+	expiredCeiling := targetBlock - histWindow
+	if indexedBlock >= expiredCeiling {
+		return StateHistoryIndexStageResult{}, bc.retireStateHistoryOwnerSpansLocked(indexedBlock, interrupted)
+	}
+	span := expiredCeiling - indexedBlock
+	if minBlocks > 1 && span < minBlocks {
+		return StateHistoryIndexStageResult{}, bc.retireStateHistoryOwnerSpansLocked(indexedBlock, interrupted)
+	}
+	if lowest := bc.LowestBlockNum(); lowest > 0 && expiredCeiling < lowest {
+		return StateHistoryIndexStageResult{}, nil
+	}
+	hash, ok, err := bc.readCanonicalHashStrict(expiredCeiling)
+	if err != nil {
+		return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: read canonical hash at %d: %w", expiredCeiling, err)
+	}
+	if !ok {
+		return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: canonical block %d unavailable", expiredCeiling)
+	}
+	prevSkipped, hasSkipped, err := rawdb.ReadStateHistoryIndexSkippedThrough(bc.db)
+	if err != nil {
+		return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: read skipped-through marker: %w", err)
+	}
+	batch := bc.db.NewBatch()
+	defer batch.Close()
+	if err := rawdb.RetireStateHistoryOwnerSpans(bc.db, batch, expiredCeiling, span >= 64); err != nil {
+		return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: retire owner spans: %w", err)
+	}
+	if !hasSkipped || expiredCeiling > prevSkipped {
+		if err := rawdb.WriteStateHistoryIndexSkippedThrough(batch, expiredCeiling); err != nil {
+			return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: write skipped-through marker: %w", err)
+		}
+	}
+	if err := rawdb.WriteStageProgressWithHash(batch, rawdb.StageStateHistoryIndex, expiredCeiling, hash); err != nil {
+		return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: write fast-forward progress: %w", err)
+	}
+	if interrupted != nil && interrupted() {
+		return StateHistoryIndexStageResult{}, rawdb.ErrStateHistoryIndexRebuildInterrupted
+	}
+	if err := batch.Write(); err != nil {
+		return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: publish expired fast-forward: %w", err)
+	}
+	return StateHistoryIndexStageResult{Advanced: true, ExpiredFastForwardBlocks: span}, nil
 }
 
 func (bc *BlockChain) advanceStateHistoryIndexStageInterruptible(minBlocks, maxBlocks uint64, interrupted func() bool) (StateHistoryIndexStageResult, error) {
@@ -194,12 +367,12 @@ func (bc *BlockChain) advanceStateHistoryIndexStageInterruptible(minBlocks, maxB
 	}
 	indexedBlock := indexedRow.BlockNum
 	if indexedBlock >= targetBlock {
-		err := bc.retireStateHistoryOwnerSpansLocked(indexedBlock)
+		err := bc.retireStateHistoryOwnerSpansLocked(indexedBlock, interrupted)
 		bc.chainmu.Unlock()
 		return StateHistoryIndexStageResult{}, err
 	}
 	if available := targetBlock - indexedBlock; minBlocks > 1 && available < minBlocks {
-		err := bc.retireStateHistoryOwnerSpansLocked(indexedBlock)
+		err := bc.retireStateHistoryOwnerSpansLocked(indexedBlock, interrupted)
 		bc.chainmu.Unlock()
 		return StateHistoryIndexStageResult{}, err
 	}
@@ -257,7 +430,11 @@ func (bc *BlockChain) advanceStateHistoryIndexStageInterruptible(minBlocks, maxB
 			bc.chainmu.Unlock()
 			return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: rebuild [%d,%d]: %w", fromBlock, toBlock, rebuildErr)
 		}
-		result, publishErr := bc.publishStateHistoryIndexStageLocked(indexedRow, toBlock, rebuilt)
+		if interrupted != nil && interrupted() {
+			bc.chainmu.Unlock()
+			return StateHistoryIndexStageResult{}, rawdb.ErrStateHistoryIndexRebuildInterrupted
+		}
+		result, publishErr := bc.publishStateHistoryIndexStageLocked(indexedRow, toBlock, rebuilt, interrupted)
 		bc.chainmu.Unlock()
 		return result, publishErr
 	}
@@ -304,10 +481,13 @@ func (bc *BlockChain) advanceStateHistoryIndexStageInterruptible(minBlocks, maxB
 	if bc.closed.Load() {
 		return StateHistoryIndexStageResult{}, ErrBlockChainClosed
 	}
-	return bc.publishStateHistoryIndexStageLocked(indexedRow, toBlock, rebuilt)
+	if interrupted != nil && interrupted() {
+		return StateHistoryIndexStageResult{}, rawdb.ErrStateHistoryIndexRebuildInterrupted
+	}
+	return bc.publishStateHistoryIndexStageLocked(indexedRow, toBlock, rebuilt, interrupted)
 }
 
-func (bc *BlockChain) publishStateHistoryIndexStageLocked(indexedRow rawdb.StageProgress, toBlock uint64, rebuilt *rawdb.RebuildStateHistoryIndexResult) (StateHistoryIndexStageResult, error) {
+func (bc *BlockChain) publishStateHistoryIndexStageLocked(indexedRow rawdb.StageProgress, toBlock uint64, rebuilt *rawdb.RebuildStateHistoryIndexResult, interrupted func() bool) (StateHistoryIndexStageResult, error) {
 	currentRow, ok, err := rawdb.ReadStageProgressRow(bc.db, rawdb.StageStateHistoryIndex)
 	if err != nil {
 		return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: re-read progress: %w", err)
@@ -348,6 +528,9 @@ func (bc *BlockChain) publishStateHistoryIndexStageLocked(indexedRow rawdb.Stage
 	if err := rawdb.WriteStageProgressWithHash(batch, rawdb.StageStateHistoryIndex, toBlock, hash); err != nil {
 		return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: write progress: %w", err)
 	}
+	if interrupted != nil && interrupted() {
+		return StateHistoryIndexStageResult{}, rawdb.ErrStateHistoryIndexRebuildInterrupted
+	}
 	if err := batch.Write(); err != nil {
 		return StateHistoryIndexStageResult{}, fmt.Errorf("state history index stage: publish progress and owner retirement: %w", err)
 	}
@@ -356,7 +539,10 @@ func (bc *BlockChain) publishStateHistoryIndexStageLocked(indexedRow rawdb.Stage
 
 // Verified/no-work passes still drain late base flushes and partial retirement.
 // Only derived owner indexes are affected; canonical rows and progress stay put.
-func (bc *BlockChain) retireStateHistoryOwnerSpansLocked(through uint64) error {
+func (bc *BlockChain) retireStateHistoryOwnerSpansLocked(through uint64, interrupted func() bool) error {
+	if interrupted != nil && interrupted() {
+		return rawdb.ErrStateHistoryIndexRebuildInterrupted
+	}
 	batch := bc.db.NewBatch()
 	defer batch.Close()
 	if err := rawdb.RetireStateHistoryOwnerSpans(bc.db, batch, through, false); err != nil {
@@ -365,19 +551,51 @@ func (bc *BlockChain) retireStateHistoryOwnerSpansLocked(through uint64) error {
 	if batch.ValueSize() == 0 {
 		return nil
 	}
+	if interrupted != nil && interrupted() {
+		return rawdb.ErrStateHistoryIndexRebuildInterrupted
+	}
 	return batch.Write()
 }
 
 func (bc *BlockChain) rewindStateHistoryIndexStageLocked(blockNum uint64, hash tcommon.Hash) error {
 	row, ok, err := rawdb.ReadStageProgressRow(bc.db, rawdb.StageStateHistoryIndex)
-	if err != nil || !ok {
+	if err != nil {
 		return err
 	}
-	if row.BlockNum < blockNum {
+	skipped, hasSkipped, err := rawdb.ReadStateHistoryIndexSkippedThrough(bc.db)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		if hasSkipped {
+			return rawdb.DeleteStateHistoryIndexSkippedThrough(bc.db)
+		}
 		return nil
 	}
-	if row.BlockNum == blockNum && row.HasBlockHash && row.BlockHash == hash {
+	targetStage := blockNum
+	if row.BlockNum < targetStage {
+		targetStage = row.BlockNum
+	}
+	needStageWrite := row.BlockNum > blockNum || (row.BlockNum == blockNum && (!row.HasBlockHash || row.BlockHash != hash))
+	needSkippedClamp := hasSkipped && skipped > targetStage
+	if !needStageWrite && !needSkippedClamp {
 		return nil
 	}
-	return rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageStateHistoryIndex, blockNum, hash)
+	batch := bc.db.NewBatch()
+	defer batch.Close()
+	if needStageWrite {
+		if err := rawdb.WriteStageProgressWithHash(batch, rawdb.StageStateHistoryIndex, blockNum, hash); err != nil {
+			return err
+		}
+	}
+	if needSkippedClamp {
+		if targetStage == 0 {
+			if err := rawdb.DeleteStateHistoryIndexSkippedThrough(batch); err != nil {
+				return err
+			}
+		} else if err := rawdb.WriteStateHistoryIndexSkippedThrough(batch, targetStage); err != nil {
+			return err
+		}
+	}
+	return batch.Write()
 }

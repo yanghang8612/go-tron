@@ -18,11 +18,11 @@ func (s *keyValueSnapshot) NewPointReadCursor() (pointread.Cursor, error) {
 	}
 	// Exact foreground lookups use any existing L6 full-key Bloom filter.
 	// Legacy tables without a filter retain the ordinary data lookup.
-	// Canonical storage retains 32 pairs; other cursor roles keep their own limits.
+	// Canonical storage retains 64 pairs; other cursor roles keep their own limits.
 	// The first four pairs stay inline. A compatible miss needing a fifth
-	// distinct retained table allocates fixed overflow for the remaining 28.
+	// distinct retained table allocates fixed overflow for the remaining 60.
 	// Neither array moves, including while inline wrappers are leased.
-	c, err := s.snapshot.NewGetCursorWithOptions(pebble.GetCursorOptions{MaxRetainedTables: 32, UseL6Filters: true})
+	c, err := s.snapshot.NewGetCursorWithOptions(pebble.GetCursorOptions{MaxRetainedTables: 64, UseL6Filters: true})
 	if err != nil {
 		return nil, err
 	}

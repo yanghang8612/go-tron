@@ -2,6 +2,7 @@ package state
 
 import (
 	"hash"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -12,6 +13,7 @@ import (
 
 const (
 	maxContractLayoutCacheEntries = 4096
+	maxAssetFreeNetCacheEntries   = 4096
 	maxSlotLearnerLearnedEntries  = 4096
 	maxSlotLearnerTrackingBank    = 2048
 	maxStoragePrefetchRows        = 2048
@@ -48,8 +50,17 @@ type contractStorageLayout struct {
 }
 
 type contractStorageLayoutCache struct {
-	mu      sync.RWMutex
-	entries map[contractGenKey]contractStorageLayout
+	epoch       atomic.Uint64
+	mu          sync.RWMutex
+	entries     map[contractGenKey]contractStorageLayout
+	entriesPrev map[contractGenKey]contractStorageLayout
+}
+
+func (c *contractStorageLayoutCache) currentEpoch() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.epoch.Load()
 }
 
 func newContractStorageLayoutCache() *contractStorageLayoutCache {
@@ -62,44 +73,259 @@ func (c *contractStorageLayoutCache) get(addr tcommon.Address, generation uint64
 	if c == nil {
 		return contractStorageLayout{}, false
 	}
+	key := contractGenKey{address: addr, generation: generation}
 	c.mu.RLock()
-	layout, ok := c.entries[contractGenKey{address: addr, generation: generation}]
+	layout, ok := c.entries[key]
+	if !ok && c.entriesPrev != nil {
+		layout, ok = c.entriesPrev[key]
+	}
 	c.mu.RUnlock()
 	return layout, ok
 }
 
 func (c *contractStorageLayoutCache) setEncoded(addr tcommon.Address, generation uint64, encoded []byte) {
-	if c == nil || len(encoded) == 0 {
+	c.setEncodedWithEpoch(addr, generation, encoded, c.currentEpoch())
+}
+
+func (c *contractStorageLayoutCache) setEncodedWithEpoch(addr tcommon.Address, generation uint64, encoded []byte, expectedEpoch uint64) {
+	if c == nil || len(encoded) == 0 || c.epoch.Load() != expectedEpoch {
 		return
 	}
 	// Creation-time layout fields (TrxHash, Version) are immutable within a
 	// single AccountKVGeneration, so skip full native ABI validation when this
-	// (addr, generation) is already cached.
+	// (addr, generation) is already cached in the active bank. If it lives in
+	// entriesPrev, promote it into the active bank without re-decoding.
 	key := contractGenKey{address: addr, generation: generation}
 	c.mu.RLock()
+	if c.epoch.Load() != expectedEpoch {
+		c.mu.RUnlock()
+		return
+	}
 	_, exists := c.entries[key]
+	var prevLayout contractStorageLayout
+	var inPrev bool
+	if !exists && c.entriesPrev != nil {
+		prevLayout, inPrev = c.entriesPrev[key]
+	}
 	c.mu.RUnlock()
 	if exists {
 		return
 	}
-	fields, err := statecodec.ReadContractRuntime(encoded)
+	layout := prevLayout
+	if !inPrev {
+		fields, err := statecodec.ReadContractRuntime(encoded)
+		if err != nil {
+			return
+		}
+		addrHash := javaStorageAddressHash(addr, fields.TrxHash)
+		var prefix [storageKeyPrefixBytes]byte
+		copy(prefix[:], addrHash[:storageKeyPrefixBytes])
+		layout = contractStorageLayout{
+			prefix:   prefix,
+			addrHash: addrHash,
+			hashSlot: fields.Version == 1,
+		}
+	}
+	c.mu.Lock()
+	if c.epoch.Load() == expectedEpoch {
+		if len(c.entries) >= maxContractLayoutCacheEntries {
+			c.entriesPrev = c.entries
+			c.entries = make(map[contractGenKey]contractStorageLayout, 256)
+		}
+		c.entries[key] = layout
+	}
+	c.mu.Unlock()
+}
+
+func (c *contractStorageLayoutCache) reset() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.epoch.Add(1)
+	clear(c.entries)
+	c.entriesPrev = nil
+	c.mu.Unlock()
+}
+
+type assetPublicFreeNetCache struct {
+	epoch              atomic.Uint64
+	pendingUpdateBlock atomic.Uint64
+	mu                 sync.RWMutex
+	entries            map[int64]bool
+}
+
+func newAssetPublicFreeNetCache() *assetPublicFreeNetCache {
+	return &assetPublicFreeNetCache{
+		entries: make(map[int64]bool, 64),
+	}
+}
+
+func (c *assetPublicFreeNetCache) currentEpoch() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.epoch.Load()
+}
+
+func (c *assetPublicFreeNetCache) has(tokenID int64) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	_, ok := c.entries[tokenID]
+	c.mu.RUnlock()
+	return ok
+}
+
+func (c *assetPublicFreeNetCache) knownNoPublicFreeNet(tokenID int64) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	hasPublicFree, ok := c.entries[tokenID]
+	c.mu.RUnlock()
+	return ok && !hasPublicFree
+}
+
+func (c *assetPublicFreeNetCache) setEncoded(tokenID int64, encoded []byte, expectedEpoch uint64) {
+	if c == nil || len(encoded) == 0 || c.pendingUpdateBlock.Load() != 0 || c.epoch.Load() != expectedEpoch {
+		return
+	}
+	view, err := decodeAssetBandwidthView(encoded)
 	if err != nil {
 		return
 	}
-	addrHash := javaStorageAddressHash(addr, fields.TrxHash)
-	var prefix [storageKeyPrefixBytes]byte
-	copy(prefix[:], addrHash[:storageKeyPrefixBytes])
-	layout := contractStorageLayout{
-		prefix:   prefix,
-		addrHash: addrHash,
-		hashSlot: fields.Version == 1,
+	hasPublicFree := view.publicFreeAssetNetLimit > 0
+	c.mu.Lock()
+	if c.pendingUpdateBlock.Load() == 0 && c.epoch.Load() == expectedEpoch {
+		if len(c.entries) >= maxAssetFreeNetCacheEntries {
+			clear(c.entries)
+		}
+		c.entries[tokenID] = hasPublicFree
+	}
+	c.mu.Unlock()
+}
+
+func (c *assetPublicFreeNetCache) markPendingUpdate(blockNum uint64) {
+	if c == nil {
+		return
 	}
 	c.mu.Lock()
-	if len(c.entries) >= maxContractLayoutCacheEntries {
+	c.epoch.Add(1)
+	clear(c.entries)
+	if blockNum > c.pendingUpdateBlock.Load() {
+		c.pendingUpdateBlock.Store(blockNum)
+	}
+	c.mu.Unlock()
+}
+
+func (c *assetPublicFreeNetCache) noteFlushedThrough(flushedBlock uint64) {
+	if c == nil {
+		return
+	}
+	pending := c.pendingUpdateBlock.Load()
+	if pending == 0 || flushedBlock < pending {
+		return
+	}
+	c.mu.Lock()
+	if cur := c.pendingUpdateBlock.Load(); cur != 0 && flushedBlock >= cur {
+		c.pendingUpdateBlock.Store(0)
+		c.epoch.Add(1)
 		clear(c.entries)
 	}
-	c.entries[key] = layout
 	c.mu.Unlock()
+}
+
+func (c *assetPublicFreeNetCache) noteAllFlushed() {
+	if c == nil || c.pendingUpdateBlock.Load() == 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.pendingUpdateBlock.Load() != 0 {
+		c.pendingUpdateBlock.Store(0)
+		c.epoch.Add(1)
+		clear(c.entries)
+	}
+	c.mu.Unlock()
+}
+
+func (c *assetPublicFreeNetCache) reset() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.pendingUpdateBlock.Store(0)
+	c.epoch.Add(1)
+	clear(c.entries)
+	c.mu.Unlock()
+}
+
+// ReadAheadSharedCaches holds non-consensus read-ahead hint caches that survive
+// across bulk-sync InsertSession rotations (every 4,096 blocks) so learned
+// contract storage templates, creation-time layouts, and TRC10 asset free-net
+// flags are not wiped and re-learned every minute. Callers must call Reset on
+// reorgs/rewinds and InvalidateAssetFreeNet after UpdateAssetContract.
+type ReadAheadSharedCaches struct {
+	layoutCache  *contractStorageLayoutCache
+	slotLearner  *contractSlotLearner
+	assetFreeNet *assetPublicFreeNetCache
+}
+
+// NewReadAheadSharedCaches constructs empty persistent read-ahead hint caches.
+func NewReadAheadSharedCaches() *ReadAheadSharedCaches {
+	return &ReadAheadSharedCaches{
+		layoutCache:  newContractStorageLayoutCache(),
+		slotLearner:  newContractSlotLearner(),
+		assetFreeNet: newAssetPublicFreeNetCache(),
+	}
+}
+
+// Reset clears all learned hints. Safe for concurrent use; called on reorg/rewind.
+func (c *ReadAheadSharedCaches) Reset() {
+	if c == nil {
+		return
+	}
+	c.layoutCache.reset()
+	c.slotLearner.reset()
+	c.assetFreeNet.reset()
+}
+
+// InvalidateAssetFreeNet invalidates cached TRC10 public free-net flags after
+// an UpdateAssetContract mutation or fork switch.
+func (c *ReadAheadSharedCaches) InvalidateAssetFreeNet() {
+	if c == nil {
+		return
+	}
+	c.assetFreeNet.reset()
+}
+
+// MarkPendingAssetUpdate records an UpdateAssetContract whose latest-domain row
+// may remain buffered in CommitScope until solidification flush. While pending,
+// workers will not cache pre-flush SystemAsset metadata into assetFreeNet.
+func (c *ReadAheadSharedCaches) MarkPendingAssetUpdate(blockNum uint64) {
+	if c == nil {
+		return
+	}
+	c.assetFreeNet.markPendingUpdate(blockNum)
+}
+
+// NoteAssetFlushedThrough releases the pending UpdateAssetContract suppression
+// once latest-domain rows through flushedBlock have been published to bc.buffer.
+func (c *ReadAheadSharedCaches) NoteAssetFlushedThrough(flushedBlock uint64) {
+	if c == nil {
+		return
+	}
+	c.assetFreeNet.noteFlushedThrough(flushedBlock)
+}
+
+// NoteAllAssetsFlushed releases any pending UpdateAssetContract suppression
+// after a full CommitScope latest flush or close.
+func (c *ReadAheadSharedCaches) NoteAllAssetsFlushed() {
+	if c == nil {
+		return
+	}
+	c.assetFreeNet.noteAllFlushed()
 }
 
 func isABIAddressWord(word []byte) bool {
@@ -199,21 +425,29 @@ type slotLearnerEntry struct {
 	candConstMask   uint32
 }
 
+type learnedSlotEntry struct {
+	tpl      storageSlotTemplate
+	lastUsed atomic.Uint64
+}
+
 // contractSlotLearner maintains learned templates separately from learning /
 // unlearnable tracking banks (2-generation hot/warm rotation) so long-tail
 // unlearnable selectors at high heights can never evict learned hot templates
-// like USDT / USDC / WTRX / DEX pairs.
+// like USDT / USDC / WTRX / DEX pairs. When learned reaches capacity over
+// millions of blocks, coldest entries by lastUsed are evicted so newly deployed
+// high-height contracts are never permanently locked out.
 type contractSlotLearner struct {
 	mu           sync.RWMutex
 	learnedSize  atomic.Int32
-	learned      map[slotLearnerKey]storageSlotTemplate
+	useClock     atomic.Uint64
+	learned      map[slotLearnerKey]*learnedSlotEntry
 	tracking     map[slotLearnerKey]*slotLearnerEntry
 	trackingPrev map[slotLearnerKey]*slotLearnerEntry
 }
 
 func newContractSlotLearner() *contractSlotLearner {
 	return &contractSlotLearner{
-		learned:  make(map[slotLearnerKey]storageSlotTemplate, 128),
+		learned:  make(map[slotLearnerKey]*learnedSlotEntry, 128),
 		tracking: make(map[slotLearnerKey]*slotLearnerEntry, 256),
 	}
 }
@@ -248,9 +482,24 @@ func (l *contractSlotLearner) learnedTemplate(addr tcommon.Address, generation u
 	}
 	key := slotLearnerKey{address: addr, generation: generation, selector: selector}
 	l.mu.RLock()
-	tpl, ok := l.learned[key]
+	entry, ok := l.learned[key]
+	if ok {
+		clock := l.useClock.Add(1)
+		for {
+			prev := entry.lastUsed.Load()
+			if clock <= prev || clock-prev < 64 {
+				break
+			}
+			if entry.lastUsed.CompareAndSwap(prev, clock) {
+				break
+			}
+		}
+		tpl := entry.tpl
+		l.mu.RUnlock()
+		return tpl, true
+	}
 	l.mu.RUnlock()
-	return tpl, ok
+	return storageSlotTemplate{}, false
 }
 
 func (l *contractSlotLearner) learnedCountFast() int {
@@ -262,6 +511,18 @@ func (l *contractSlotLearner) learnedCountFast() int {
 
 func (l *contractSlotLearner) learnedCount() int {
 	return l.learnedCountFast()
+}
+
+func (l *contractSlotLearner) reset() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	clear(l.learned)
+	clear(l.tracking)
+	clear(l.trackingPrev)
+	l.learnedSize.Store(0)
+	l.mu.Unlock()
 }
 
 type pooledReadAheadKeccak struct {
@@ -452,18 +713,19 @@ func (l *contractSlotLearner) observe(addr tcommon.Address, generation uint64, s
 
 	if entry.candCallerMask != 0 || entry.candArg0Mask != 0 || entry.candArg1Mask != 0 || len(entry.candNested) != 0 {
 		if len(l.learned) >= maxSlotLearnerLearnedEntries {
-			// Preserve existing hot learned templates instead of clear-storming.
-			entry.candNested = nil
-			entry.state = slotLearnUnlearnable
-			return false
+			l.evictColdestLearnedLocked(maxSlotLearnerLearnedEntries / 4)
 		}
-		l.learned[key] = buildStorageSlotTemplate(
-			entry.candCallerMask,
-			entry.candArg0Mask,
-			entry.candArg1Mask,
-			entry.candNested,
-			entry.candConstMask,
-		)
+		le := &learnedSlotEntry{
+			tpl: buildStorageSlotTemplate(
+				entry.candCallerMask,
+				entry.candArg0Mask,
+				entry.candArg1Mask,
+				entry.candNested,
+				entry.candConstMask,
+			),
+		}
+		le.lastUsed.Store(l.useClock.Add(1))
+		l.learned[key] = le
 		delete(l.tracking, key)
 		l.learnedSize.Store(int32(len(l.learned)))
 		return true
@@ -473,6 +735,38 @@ func (l *contractSlotLearner) observe(addr tcommon.Address, generation uint64, s
 		entry.state = slotLearnUnlearnable
 	}
 	return false
+}
+
+func (l *contractSlotLearner) evictColdestLearnedLocked(count int) {
+	if count <= 0 || len(l.learned) == 0 {
+		return
+	}
+	if count >= len(l.learned) {
+		clear(l.learned)
+		l.learnedSize.Store(0)
+		return
+	}
+	type rankedKey struct {
+		key      slotLearnerKey
+		lastUsed uint64
+	}
+	ranked := make([]rankedKey, 0, len(l.learned))
+	for k, e := range l.learned {
+		ranked = append(ranked, rankedKey{key: k, lastUsed: e.lastUsed.Load()})
+	}
+	slices.SortFunc(ranked, func(a, b rankedKey) int {
+		if a.lastUsed < b.lastUsed {
+			return -1
+		}
+		if a.lastUsed > b.lastUsed {
+			return 1
+		}
+		return 0
+	})
+	for i := 0; i < count; i++ {
+		delete(l.learned, ranked[i].key)
+	}
+	l.learnedSize.Store(int32(len(l.learned)))
 }
 
 func isLowScalarSlot(slot tcommon.Hash) bool {

@@ -8,9 +8,9 @@ import (
 
 // Open both cursors on the already pinned dual-engine snapshot. Routing stays
 // identical to directHistorySnapshot.Get, including non-storage/history keys.
-// The canonical Pebble factories each retain at most 16 iterator pairs (32
-// across both engines / 64 retained point-plus-range component handles).
-// Each uses inline four pairs, allocating fixed overflow for the remaining 12
+// The canonical Pebble factories each retain at most 64 iterator pairs (128
+// across both engines / 256 retained point-plus-range component handles).
+// Each uses inline four pairs, allocating fixed overflow for the remaining 60
 // only on a compatible miss needing a fifth distinct retained SST. Neither
 // backing moves. These retained bounds exclude transient fallback resources
 // and do not bound pinned bytes.

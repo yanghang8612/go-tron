@@ -63,6 +63,8 @@ type StateReadAheadConfig struct {
 	QueueBytes              int64
 	SkipLegacyAssetPrefetch func() bool
 	UseOptimizedStorage     func() bool
+	AllowStakeV2            func() bool
+	SharedCaches            *ReadAheadSharedCaches
 }
 
 // StateReadAheadStats is a point-in-time view of one session's warmup work.
@@ -111,8 +113,10 @@ type StateReadAhead struct {
 	work                    chan stateReadAheadJob
 	skipLegacyAssetPrefetch func() bool
 	useOptimizedStorage     func() bool
+	allowStakeV2            func() bool
 	layoutCache             *contractStorageLayoutCache
 	slotLearner             *contractSlotLearner
+	assetFreeNet            *assetPublicFreeNetCache
 
 	mu        sync.RWMutex
 	stopped   bool
@@ -173,6 +177,25 @@ func NewStateReadAhead(db ethdb.KeyValueReader, cfg StateReadAheadConfig) *State
 	if queueBytes <= 0 {
 		queueBytes = defaultStateReadAheadQueueBytes
 	}
+	var (
+		layoutCache  *contractStorageLayoutCache
+		slotLearner  *contractSlotLearner
+		assetFreeNet *assetPublicFreeNetCache
+	)
+	if cfg.SharedCaches != nil {
+		layoutCache = cfg.SharedCaches.layoutCache
+		slotLearner = cfg.SharedCaches.slotLearner
+		assetFreeNet = cfg.SharedCaches.assetFreeNet
+	}
+	if layoutCache == nil {
+		layoutCache = newContractStorageLayoutCache()
+	}
+	if slotLearner == nil {
+		slotLearner = newContractSlotLearner()
+	}
+	if assetFreeNet == nil {
+		assetFreeNet = newAssetPublicFreeNetCache()
+	}
 	return &StateReadAhead{
 		db:                      db,
 		workers:                 workers,
@@ -180,8 +203,10 @@ func NewStateReadAhead(db ethdb.KeyValueReader, cfg StateReadAheadConfig) *State
 		work:                    make(chan stateReadAheadJob, queueBlocks),
 		skipLegacyAssetPrefetch: cfg.SkipLegacyAssetPrefetch,
 		useOptimizedStorage:     cfg.UseOptimizedStorage,
-		layoutCache:             newContractStorageLayoutCache(),
-		slotLearner:             newContractSlotLearner(),
+		allowStakeV2:            cfg.AllowStakeV2,
+		layoutCache:             layoutCache,
+		slotLearner:             slotLearner,
+		assetFreeNet:            assetFreeNet,
 	}
 }
 
@@ -472,6 +497,7 @@ type stateReadAheadPlanTargets struct {
 	legacyDelegations []stateReadAheadDelegation
 	rewardOwners      []stateReadAheadRewardOwner
 	storageTriggers   []stateReadAheadStorageTrigger
+	hasUpdateAsset    bool
 }
 
 type stateReadAheadKVTarget struct {
@@ -491,6 +517,9 @@ type stateReadAheadStorageTrigger struct {
 
 func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 	plan := stateReadAheadTargets(job.block)
+	layoutCacheEpoch := p.layoutCache.currentEpoch()
+	assetFreeNetEpoch := p.assetFreeNet.currentEpoch()
+	allowStakeV2 := p.allowStakeV2 == nil || p.allowStakeV2()
 	targets := plan.targets
 	assetTransfers := plan.assetTransfers
 	vmTokens := plan.vmTokens
@@ -531,6 +560,7 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 	rows := rawdb.AcquireStatePrefetchPlan(maxStateReadAheadPlanRows)
 	defer rows.Release()
 	var metaIDs map[int]tcommon.Address
+	var assetMetaIDs map[int]int64
 	stale := errors.New("state read-ahead epoch changed")
 	err := accounts.Execute(p.db, func(id int, encoded []byte, ok bool, err error) error {
 		if job.epoch != p.epoch.Load() || p.blockAlreadyPassed(job.block.Number()) {
@@ -580,10 +610,10 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 			if target.needsBandwidthV1 {
 				rows.AddKV(target.address, generation, kvdomains.AccountFrozenBandwidthAux, accountFrozenBandwidthKey(0))
 			}
-			if target.needsBandwidthV2 {
+			if allowStakeV2 && target.needsBandwidthV2 {
 				rows.AddKV(target.address, generation, kvdomains.AccountFrozenV2Aux, accountFrozenV2Key(corepb.ResourceCode_BANDWIDTH))
 			}
-			if target.needsEnergyV2 {
+			if allowStakeV2 && target.needsEnergyV2 {
 				rows.AddKV(target.address, generation, kvdomains.AccountFrozenV2Aux, accountFrozenV2Key(corepb.ResourceCode_ENERGY))
 			}
 		}
@@ -691,25 +721,26 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 	seenKV := make(map[stateReadAheadKVTarget]struct{}, seenCapacity)
 	var cappedAttempts uint64
 	var legacyRows, v2Rows, balanceRows, planFullRows uint64
-	prefetchKV := func(address tcommon.Address, domain kvdomains.KVDomain, key []byte, v2, balance bool) {
+	prefetchKV := func(address tcommon.Address, domain kvdomains.KVDomain, key []byte, v2, balance bool) int {
 		generation, ok := generations[address]
 		if !ok {
-			return
+			return -1
 		}
 		target := stateReadAheadKVTarget{address: address, generation: generation, domain: domain, key: string(key)}
 		if _, exists := seenKV[target]; exists {
-			return
+			return -1
 		}
 		if len(seenKV) >= maxTransferAssetPrefetchRows {
 			// Rejected hints are not retained; repeated rejected keys count
 			// again. This keeps the tracking set bounded at the asset-row limit.
 			cappedAttempts++
-			return
+			return -1
 		}
 		seenKV[target] = struct{}{}
-		if rows.AddKV(address, generation, domain, key) < 0 {
+		id := rows.AddKV(address, generation, domain, key)
+		if id < 0 {
 			planFullRows++
-			return
+			return -1
 		}
 		if v2 {
 			v2Rows++
@@ -719,6 +750,7 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 		if balance {
 			balanceRows++
 		}
+		return id
 	}
 	skipLegacyAsset := p.skipLegacyAssetPrefetch != nil && p.skipLegacyAssetPrefetch()
 	for _, transfer := range assetTransfers {
@@ -758,11 +790,22 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 			continue
 		}
 		v2Meta := assetIDKey(assetV2Tag, tokenID)
-		prefetchKV(tcommon.SystemAccountAddress, kvdomains.SystemAsset, v2Meta, true, false)
+		if id := prefetchKV(tcommon.SystemAccountAddress, kvdomains.SystemAsset, v2Meta, true, false); id >= 0 && !plan.hasUpdateAsset && p.assetFreeNet != nil && !p.assetFreeNet.has(tokenID) {
+			if assetMetaIDs == nil {
+				assetMetaIDs = make(map[int]int64, 4)
+			}
+			assetMetaIDs[id] = tokenID
+		}
 		prefetchKV(tcommon.SystemAccountAddress, kvdomains.SystemAsset, assetBandwidthKey(v2Meta), true, false)
-		tokenKey := []byte(strconv.FormatInt(tokenID, 10))
-		prefetchKV(transfer.owner, kvdomains.AccountFreeAssetNetUsageV2, tokenKey, true, false)
-		prefetchKV(transfer.owner, kvdomains.AccountAssetOperationTimeV2, tokenKey, true, false)
+		// core/bandwidth.go:useAssetAccountNet returns early before reading
+		// AccountFreeAssetNetUsageV2 / AccountAssetOperationTimeV2 whenever
+		// PublicFreeAssetNetLimit <= 0. Skip both per-sender rows for tokens
+		// already observed to have no public free-net budget.
+		if plan.hasUpdateAsset || p.assetFreeNet == nil || !p.assetFreeNet.knownNoPublicFreeNet(tokenID) {
+			tokenKey := []byte(strconv.FormatInt(tokenID, 10))
+			prefetchKV(transfer.owner, kvdomains.AccountFreeAssetNetUsageV2, tokenKey, true, false)
+			prefetchKV(transfer.owner, kvdomains.AccountAssetOperationTimeV2, tokenKey, true, false)
+		}
 	}
 	if cappedAttempts > 0 {
 		p.assetCapBlocks.Add(1)
@@ -794,8 +837,10 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 		if err == nil && present {
 			if addr, isMeta := metaIDs[id]; isMeta {
 				if gen, hasGen := generations[addr]; hasGen {
-					p.layoutCache.setEncoded(addr, gen, value)
+					p.layoutCache.setEncodedWithEpoch(addr, gen, value, layoutCacheEpoch)
 				}
+			} else if tokenID, isAssetMeta := assetMetaIDs[id]; isAssetMeta {
+				p.assetFreeNet.setEncoded(tokenID, value, assetFreeNetEpoch)
 			}
 		}
 		return nil
@@ -972,6 +1017,7 @@ func stateReadAheadTargetsForTxs(witness tcommon.Address, transactions []*types.
 	var legacyDelegations []stateReadAheadDelegation
 	var rewardOwners []stateReadAheadRewardOwner
 	var storageTriggers []stateReadAheadStorageTrigger
+	var hasUpdateAsset bool
 	var voteTargets []tcommon.Address
 	var voteTargetSeen map[tcommon.Address]struct{}
 	add := func(raw []byte, contract bool) int {
@@ -1212,6 +1258,8 @@ func stateReadAheadTargetsForTxs(witness tcommon.Address, transactions []*types.
 				targets[ownerIdx].needsEnergyV2 = true
 			}
 			addRewardOwner(c.GetOwnerAddress(), true, false)
+		case *contractpb.UpdateAssetContract:
+			hasUpdateAsset = true
 		case *contractpb.TransferAssetContract:
 			if toIdx := add(c.ToAddress, false); toIdx >= 0 {
 				targets[toIdx].mayCreate = true
@@ -1239,5 +1287,6 @@ func stateReadAheadTargetsForTxs(witness tcommon.Address, transactions []*types.
 		legacyDelegations: legacyDelegations,
 		rewardOwners:      rewardOwners,
 		storageTriggers:   storageTriggers,
+		hasUpdateAsset:    hasUpdateAsset,
 	}
 }

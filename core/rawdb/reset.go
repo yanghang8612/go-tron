@@ -86,6 +86,7 @@ var resetMutablePrefixes = [][]byte{
 	stateChangePostingPrefix,
 	stateChangePostingV4Prefix,
 	stateChangeKeyDirectoryPrefix,
+	stateHistoryIndexMetaPrefix,
 	stateCommitmentBranchPrefix,
 	stateCommitmentBranchDeltaPrefix,
 	stateCommitmentDomainPrefix,
