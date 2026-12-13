@@ -804,13 +804,13 @@ func buildEventLogCompactSegmentWithKeysAndScope(reader rawdb.EventLogReader, di
 	ref.Path, ref.Size, ref.Checksum = finalRel, size, checksum
 	if err != nil {
 		if ownerScope == nil && outcome.Created {
-			removeUnreferencedBuiltRoutingFile(dir, nil, ref)
+			reclaimUnreferencedBuiltOutcome(dir, nil, ref, outcome)
 		}
 		return SegmentRef{}, nil, nil, err
 	}
 	if err := CheckEventLogSegment(dir, ref); err != nil {
 		if ownerScope == nil && outcome.Created {
-			removeUnreferencedBuiltRoutingFile(dir, nil, ref)
+			reclaimUnreferencedBuiltOutcome(dir, nil, ref, outcome)
 		}
 		return SegmentRef{}, nil, nil, fmt.Errorf("snapshots: verify newly written V%d event log: %w", version, err)
 	}

@@ -15,29 +15,44 @@ import (
 // retired state-history trios. An incomplete/legacy trio has no deletion
 // authorization and remains on disk until it can be inspected explicitly.
 func retiredHistoryStagingTrios(manifest *Manifest) (map[string][32]byte, [][32]byte, error) {
-	return historyStagingTriosFromSlice(manifest.Retired)
+	paths, ids, _, err := historyStagingTrioMembersFromSlice(manifest.Retired)
+	return paths, ids, err
+}
+
+func retiredHistoryStagingTrioMembers(manifest *Manifest) (map[string][32]byte, map[[32]byte][3]SegmentRef, error) {
+	if manifest == nil {
+		return nil, nil, nil
+	}
+	paths, _, members, err := historyStagingTrioMembersFromSlice(manifest.Retired)
+	return paths, members, err
 }
 
 func activeHistoryStagingTrios(manifest *Manifest) (map[string][32]byte, [][32]byte, error) {
 	if manifest == nil {
 		return nil, nil, nil
 	}
-	return historyStagingTriosFromSlice(manifest.Segments)
+	paths, ids, _, err := historyStagingTrioMembersFromSlice(manifest.Segments)
+	return paths, ids, err
 }
 
 func historyStagingTriosFromSlice(refs []SegmentRef) (map[string][32]byte, [][32]byte, error) {
+	paths, ids, _, err := historyStagingTrioMembersFromSlice(refs)
+	return paths, ids, err
+}
+
+func historyStagingTrioMembersFromSlice(refs []SegmentRef) (map[string][32]byte, [][32]byte, map[[32]byte][3]SegmentRef, error) {
 	byPath := make(map[string]SegmentRef, len(refs))
 	for _, ref := range refs {
 		if prior, exists := byPath[ref.Path]; exists && prior != ref {
-			return nil, nil, fmt.Errorf("snapshots: path %q has conflicting metadata", ref.Path)
+			return nil, nil, nil, fmt.Errorf("snapshots: path %q has conflicting metadata", ref.Path)
 		}
 		byPath[ref.Path] = ref
 	}
 	paths := make(map[string][32]byte)
-	unique := make(map[[32]byte]struct{})
+	members := make(map[[32]byte][3]SegmentRef)
 	cfg, ok := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
 	if !ok {
-		return nil, nil, errors.New("snapshots: missing state history domain registry")
+		return nil, nil, nil, errors.New("snapshots: missing state history domain registry")
 	}
 	for _, history := range refs {
 		if history.NormalizedDataset() != SegmentDatasetStateDomainChange || history.Kind != SegmentHistory {
@@ -48,24 +63,25 @@ func historyStagingTriosFromSlice(refs []SegmentRef) (map[string][32]byte, [][32
 		if !hasIdx || !hasAccessor || idx.Kind != SegmentInverted || accessor.Kind != SegmentAccessor || idx.FromTxNum != history.FromTxNum || idx.ToTxNum != history.ToTxNum || accessor.FromTxNum != history.FromTxNum || accessor.ToTxNum != history.ToTxNum {
 			continue // incomplete trio remains physically protected
 		}
-		id, err := historyStagingTrioID([3]SegmentRef{history, idx, accessor})
+		trio := [3]SegmentRef{history, idx, accessor}
+		id, err := historyStagingTrioID(trio)
 		if err != nil {
 			continue
 		} // missing checksum is not a GC proof
-		for _, ref := range []SegmentRef{history, idx, accessor} {
+		for _, ref := range trio {
 			if prior, present := paths[ref.Path]; present && prior != id {
-				return nil, nil, fmt.Errorf("snapshots: path %q has conflicting content IDs", ref.Path)
+				return nil, nil, nil, fmt.Errorf("snapshots: path %q has conflicting content IDs", ref.Path)
 			}
 			paths[ref.Path] = id
 		}
-		unique[id] = struct{}{}
+		members[id] = trio
 	}
-	ids := make([][32]byte, 0, len(unique))
-	for id := range unique {
+	ids := make([][32]byte, 0, len(members))
+	for id := range members {
 		ids = append(ids, id)
 	}
 	sort.Slice(ids, func(i, j int) bool { return string(ids[i][:]) < string(ids[j][:]) })
-	return paths, ids, nil
+	return paths, ids, members, nil
 }
 
 // validateRemoteManifestStagingCompatibility verifies BEFORE replacing

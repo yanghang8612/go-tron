@@ -296,14 +296,18 @@ func checkStagedPublicationRetiredRetention(dir string, prior, next *Manifest, b
 		return nil
 	}
 	var nextPresent map[string]SegmentRef
+	var nextRetiredOnly map[string]SegmentRef
 	var retiredIDs map[string][32]byte
+	var retiredTrios map[[32]byte][3]SegmentRef
 	var retiredLoaded bool
+	var droppedTrios map[[32]byte]struct{}
 	for _, ref := range prior.Retired {
 		if ref.NormalizedDataset() != SegmentDatasetStateDomainChange || !isHistoryCoverageFamilyRef(ref) {
 			continue
 		}
 		if nextPresent == nil {
 			nextPresent = make(map[string]SegmentRef, len(next.Retired)+len(next.Segments))
+			nextRetiredOnly = make(map[string]SegmentRef, len(next.Retired))
 			for _, candidate := range next.Segments {
 				if candidate.NormalizedDataset() == SegmentDatasetStateDomainChange && isHistoryCoverageFamilyRef(candidate) {
 					nextPresent[candidate.Path] = candidate
@@ -312,6 +316,7 @@ func checkStagedPublicationRetiredRetention(dir string, prior, next *Manifest, b
 			for _, candidate := range next.Retired {
 				if candidate.NormalizedDataset() == SegmentDatasetStateDomainChange && isHistoryCoverageFamilyRef(candidate) {
 					nextPresent[candidate.Path] = candidate
+					nextRetiredOnly[candidate.Path] = candidate
 				}
 			}
 		}
@@ -323,7 +328,7 @@ func checkStagedPublicationRetiredRetention(dir string, prior, next *Manifest, b
 		}
 		if !retiredLoaded {
 			var err error
-			retiredIDs, _, err = retiredHistoryStagingTrios(prior)
+			retiredIDs, retiredTrios, err = retiredHistoryStagingTrioMembers(prior)
 			if err != nil {
 				return fmt.Errorf("snapshots: verify retired staged history trios before publication: %w", err)
 			}
@@ -342,6 +347,17 @@ func checkStagedPublicationRetiredRetention(dir string, prior, next *Manifest, b
 		}
 		if _, statErr := os.Lstat(filepath.Join(dir, ref.Path)); !os.IsNotExist(statErr) {
 			return fmt.Errorf("snapshots: refusing uncoordinated publication that drops retired state-history segment %q while file is still present on disk", ref.Path)
+		}
+		if droppedTrios == nil {
+			droppedTrios = make(map[[32]byte]struct{})
+		}
+		droppedTrios[id] = struct{}{}
+	}
+	for id := range droppedTrios {
+		for _, leg := range retiredTrios[id] {
+			if _, orphaned := nextRetiredOnly[leg.Path]; orphaned {
+				return fmt.Errorf("snapshots: refusing uncoordinated publication that partially drops retired state-history trio leaving orphaned segment %q", leg.Path)
+			}
 		}
 	}
 	return nil

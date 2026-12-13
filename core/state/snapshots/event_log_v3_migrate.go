@@ -166,7 +166,7 @@ func MigrateEventLogsV4(dir string, opts EventLogV4MigrationOptions) (*EventLogV
 			}
 			return fmt.Errorf("snapshots: production manifest changed during V4 build (started generation %d, now %d); immutable outputs were left unreferenced and the migration is safe to rerun", manifest.Generation, curGen)
 		}
-		return verifyAndSyncPhysicalSegmentRefs(dir, publishRefs)
+		return nil
 	})
 	if err != nil {
 		return nil, err

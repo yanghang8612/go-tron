@@ -518,10 +518,7 @@ func (a *Aggregator) BuildEventLogsWithBuildOptions(chain *rawdb.ChainDB, fromBl
 		return nil, err
 	}
 	manifest, err := a.integrateWithManifestValidated(0, 0, refs, initialOld, func(current *Manifest) error {
-		if err := validateEventLogRewriteTarget(current, fromBlock, toBlock); err != nil {
-			return err
-		}
-		return verifyAndSyncPhysicalSegmentRefs(a.dir, refs)
+		return validateEventLogRewriteTarget(current, fromBlock, toBlock)
 	})
 	if err != nil {
 		if isManifestPostRenameSyncError(err) {
@@ -581,10 +578,7 @@ func (a *Aggregator) BuildEventLogsFromReaderWithBuildOptions(reader rawdb.Event
 	// conflicts fail closed under manifestPublicationMu. Passing visibleStart=0,
 	// visibleEnd=0 adopts the reconciled base manifest's VisibleTxStart/End.
 	manifest, err := a.integrateWithManifestValidated(0, 0, refs, initialOld, func(current *Manifest) error {
-		if err := validateEventLogRewriteTarget(current, fromBlock, toBlock); err != nil {
-			return err
-		}
-		return verifyAndSyncPhysicalSegmentRefs(a.dir, refs)
+		return validateEventLogRewriteTarget(current, fromBlock, toBlock)
 	})
 	if err != nil {
 		if isManifestPostRenameSyncError(err) {
@@ -861,11 +855,9 @@ func (a *Aggregator) BuildDerivedIndexes(db AggregatorDB, fromBlock, toBlock uin
 
 	manifest, err := a.integrateWithManifestValidated(0, 0, refs, initialOld, func(current *Manifest) error {
 		if opts.EventLogs {
-			if err := validateEventLogRewriteTarget(current, fromBlock, toBlock); err != nil {
-				return err
-			}
+			return validateEventLogRewriteTarget(current, fromBlock, toBlock)
 		}
-		return verifyAndSyncPhysicalSegmentRefs(a.dir, refs)
+		return nil
 	})
 	if err != nil {
 		if isManifestPostRenameSyncError(err) {
@@ -921,29 +913,35 @@ func writeEventLogBuildStageUpToMonotonicForDir(db any, dir string, manifest *Ma
 	if !ok {
 		return errors.New("snapshots: monotonic event-log build stage write requires readable database")
 	}
-	row, ok, err := eventLogBuildStageProgressUpTo(db, manifest, maxBlock)
-	if err != nil || !ok {
-		return err
+	proposedBlock, hasProposed := eventLogBuildBlockFromManifestUpTo(manifest, maxBlock)
+	if !hasProposed {
+		return nil
 	}
+	effectiveMax := min(maxBlock, proposedBlock)
 	manifestProgressStageWriteMu.Lock()
 	defer manifestProgressStageWriteMu.Unlock()
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
-	if dir != "" && manifest != nil {
+	liveManifest := manifest
+	if dir != "" {
 		current, loadErr := loadProductionManifestReadOnly(dir)
-		if loadErr == nil && current != nil {
-			if current.HistoryStagingResetEpoch > manifest.HistoryStagingResetEpoch {
-				return nil
-			}
-			if current.HistoryStagingResetEpoch < manifest.HistoryStagingResetEpoch {
-				return fmt.Errorf("snapshots: on-disk history staging reset epoch %d regressed below committed epoch %d",
-					current.HistoryStagingResetEpoch, manifest.HistoryStagingResetEpoch)
-			}
-		} else if loadErr != nil && !os.IsNotExist(loadErr) {
+		if loadErr != nil {
 			return loadErr
 		}
+		if current.HistoryStagingResetEpoch > manifest.HistoryStagingResetEpoch {
+			return nil
+		}
+		if current.HistoryStagingResetEpoch < manifest.HistoryStagingResetEpoch {
+			return fmt.Errorf("snapshots: on-disk history staging reset epoch %d regressed below committed epoch %d",
+				current.HistoryStagingResetEpoch, manifest.HistoryStagingResetEpoch)
+		}
+		liveManifest = current
 	}
-	if err := checkDBHistoryStagingResetEpoch(reader, manifest); err != nil {
+	if err := checkDBHistoryStagingResetEpoch(reader, liveManifest); err != nil {
+		return err
+	}
+	row, ok, err := eventLogBuildStageProgressUpTo(db, liveManifest, effectiveMax)
+	if err != nil || !ok {
 		return err
 	}
 	return writeEventLogBuildStageRowMonotonicLocked(writer, row)
@@ -1605,10 +1603,40 @@ func checkDBHistoryStagingResetEpoch(reader ethdb.KeyValueReader, manifest *Mani
 		}
 		return nil
 	}
-	if currentEpoch, err := probe.CurrentEpoch(); err == nil && manifest.HistoryStagingResetEpoch > currentEpoch {
+	currentEpoch, err := probe.CurrentEpoch()
+	if err != nil {
+		return err
+	}
+	if manifest.HistoryStagingResetEpoch > currentEpoch {
 		return rawdb.ErrHistoryStagingConflict
 	}
 	return nil
+}
+
+// clampProgressToManifest bounds proposed progress fields to what live still
+// covers (its persisted Progress or active segments) so a same-epoch manifest
+// replacement with shorter coverage never allows a stale writer to persist
+// higher stage rows.
+func clampProgressToManifest(proposed *Progress, live *Manifest) *Progress {
+	if proposed == nil {
+		return nil
+	}
+	if live == nil {
+		return &Progress{}
+	}
+	liveBound := progressForInstalledManifest(live)
+	if liveBound == nil {
+		return &Progress{}
+	}
+	return &Progress{
+		LatestBuildTxNum:              min(proposed.LatestBuildTxNum, liveBound.LatestBuildTxNum),
+		HistoryBuildTxNum:             min(proposed.HistoryBuildTxNum, liveBound.HistoryBuildTxNum),
+		AccessorBuildTxNum:            min(proposed.AccessorBuildTxNum, liveBound.AccessorBuildTxNum),
+		CommitmentFlushTxNum:          min(proposed.CommitmentFlushTxNum, liveBound.CommitmentFlushTxNum),
+		HotPruneTxNum:                 min(proposed.HotPruneTxNum, liveBound.HotPruneTxNum),
+		HotPruneBlockNum:              min(proposed.HotPruneBlockNum, liveBound.HotPruneBlockNum),
+		StateChangeIndexPruneBlockNum: min(proposed.StateChangeIndexPruneBlockNum, liveBound.StateChangeIndexPruneBlockNum),
+	}
 }
 
 func WriteManifestProgressStages(db ethdb.KeyValueWriter, progress *Progress) error {
@@ -1649,22 +1677,23 @@ func writeManifestProgressStagesForManifest(db ethdb.KeyValueWriter, dir string,
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
 	progressToWrite := manifest.Progress
+	liveManifest := manifest
 	if dir != "" {
 		current, err := loadProductionManifestReadOnly(dir)
-		if err == nil && current != nil {
-			if current.HistoryStagingResetEpoch > manifest.HistoryStagingResetEpoch {
-				return nil
-			}
-			if current.HistoryStagingResetEpoch < manifest.HistoryStagingResetEpoch {
-				return fmt.Errorf("snapshots: on-disk history staging reset epoch %d regressed below committed epoch %d",
-					current.HistoryStagingResetEpoch, manifest.HistoryStagingResetEpoch)
-			}
-			progressToWrite = mergeProgress(manifest.Progress, current.Progress)
-		} else if err != nil && !os.IsNotExist(err) {
+		if err != nil {
 			return err
 		}
+		if current.HistoryStagingResetEpoch > manifest.HistoryStagingResetEpoch {
+			return nil
+		}
+		if current.HistoryStagingResetEpoch < manifest.HistoryStagingResetEpoch {
+			return fmt.Errorf("snapshots: on-disk history staging reset epoch %d regressed below committed epoch %d",
+				current.HistoryStagingResetEpoch, manifest.HistoryStagingResetEpoch)
+		}
+		liveManifest = current
+		progressToWrite = clampProgressToManifest(manifest.Progress, current)
 	}
-	if err := checkDBHistoryStagingResetEpoch(reader, manifest); err != nil {
+	if err := checkDBHistoryStagingResetEpoch(reader, liveManifest); err != nil {
 		return err
 	}
 	return writeManifestProgressStagesLocked(db, progressToWrite)
@@ -1708,16 +1737,16 @@ func WriteSnapshotInstallProgress(db ethdb.KeyValueWriter, manifest *Manifest) (
 	if !ok {
 		return nil, errors.New("snapshots: WriteSnapshotInstallProgress requires readable database")
 	}
-	progress := progressForInstalledManifest(manifest)
-	rows, err := snapshotInstallProgressRows(db, progress, manifest)
-	if err != nil {
-		return nil, err
-	}
 	manifestProgressStageWriteMu.Lock()
 	defer manifestProgressStageWriteMu.Unlock()
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
 	if err := checkDBHistoryStagingResetEpoch(reader, manifest); err != nil {
+		return nil, err
+	}
+	progress := progressForInstalledManifest(manifest)
+	rows, err := snapshotInstallProgressRows(db, progress, manifest)
+	if err != nil {
 		return nil, err
 	}
 	toWrite := rows

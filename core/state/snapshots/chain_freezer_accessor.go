@@ -367,7 +367,7 @@ func writeChainFreezerAccessorSegmentWithScope(dir string, ref SegmentRef, offse
 	outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, ownerScope)
 	if err != nil {
 		if ownerScope == nil && outcome.Created {
-			removeUnreferencedBuiltRoutingFile(dir, nil, ref)
+			reclaimUnreferencedBuiltOutcome(dir, nil, ref, outcome)
 		}
 		return SegmentRef{}, err
 	}

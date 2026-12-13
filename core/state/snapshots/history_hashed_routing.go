@@ -2033,7 +2033,7 @@ func (f *hashedRoutingFamily) buildShard(
 	ownerScope := pendingOutputScopeFromContext(ctx)
 	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, name, ref.Size, ref.Checksum, ownerScope); err != nil {
 		if ownerScope == nil && outcome.Created {
-			queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, ref)
+			queueOrReclaimUnreferencedBuiltOutcome(ctx, dir, nil, ref, outcome)
 		}
 		return ref, false, err
 	}

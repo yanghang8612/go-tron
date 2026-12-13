@@ -79,9 +79,29 @@ func (a verifiedSnapshotFileFingerprint) sameDir(b verifiedSnapshotFileFingerpri
 		a.changeTime == b.changeTime
 }
 
+var testDuringImmutableFileHashHook func(abs string)
+
+func snapshotFileIdentityMatches(a, b verifiedSnapshotFileFingerprint) bool {
+	if a.info == nil || b.info == nil ||
+		!a.info.Mode().IsRegular() || !b.info.Mode().IsRegular() ||
+		!os.SameFile(a.info, b.info) ||
+		a.size != b.size ||
+		!a.modTime.Equal(b.modTime) ||
+		a.mode != b.mode {
+		return false
+	}
+	if a.hasChangeTime || b.hasChangeTime {
+		return a.hasChangeTime && b.hasChangeTime && a.changeTime == b.changeTime
+	}
+	return true
+}
+
 // hashImmutableSnapshotFileWithFingerprint hashes a regular non-symlink file
-// and verifies pre-hash FD stat == post-hash FD stat == post-hash Lstat
-// (including OS change time) before marking the returned fingerprint stable.
+// and verifies pre-hash FD stat == post-hash FD stat == post-hash Lstat.
+// Any observed stat/lstat failure or identity/ctime change during hashing
+// returns an error (never a silent success). stable is false ONLY when the OS
+// does not expose change-time metadata (so verifiedStat caching is skipped
+// while the verified hash itself remains valid).
 func hashImmutableSnapshotFileWithFingerprint(abs string) (uint64, string, verifiedSnapshotFileFingerprint, bool, error) {
 	lstatPre, err := os.Lstat(abs)
 	if err != nil {
@@ -108,15 +128,21 @@ func hashImmutableSnapshotFileWithFingerprint(abs string) (uint64, string, verif
 	if err != nil {
 		return 0, "", verifiedSnapshotFileFingerprint{}, false, err
 	}
+	if hook := testDuringImmutableFileHashHook; hook != nil {
+		hook(abs)
+	}
 	checksum := "sha256:" + hex.EncodeToString(h.Sum(nil))
 	postStat, postErr := f.Stat()
 	lstatPost, lErr := os.Lstat(abs)
 	if postErr != nil || lErr != nil {
-		return uint64(n), checksum, verifiedSnapshotFileFingerprint{}, false, nil
+		return 0, "", verifiedSnapshotFileFingerprint{}, false, fmt.Errorf("snapshots: file %q changed or disappeared during hashing: %w", abs, errors.Join(postErr, lErr))
 	}
 	postFP := snapshotFileFingerprint(postStat)
 	lFP := snapshotFileFingerprint(lstatPost)
-	stable := preFP.same(postFP) && postFP.same(lFP)
+	if !snapshotFileIdentityMatches(preFP, postFP) || !snapshotFileIdentityMatches(postFP, lFP) {
+		return 0, "", verifiedSnapshotFileFingerprint{}, false, fmt.Errorf("snapshots: file %q changed identity during hashing", abs)
+	}
+	stable := preFP.hasChangeTime && postFP.hasChangeTime && lFP.hasChangeTime
 	return uint64(n), checksum, lFP, stable, nil
 }
 
@@ -804,6 +830,20 @@ func queueOrRemoveUnreferencedBuiltOutput(ctx context.Context, dir string, manif
 	queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, manifest, builtOutputCleanupCandidate{ref: ref})
 }
 
+func queueOrReclaimUnreferencedBuiltOutcome(ctx context.Context, dir string, manifest *Manifest, ref SegmentRef, outcome immutableInstallOutcome) {
+	if ref.Path == "" {
+		return
+	}
+	queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, manifest, outcome.cleanupCandidate(ref))
+}
+
+func reclaimUnreferencedBuiltOutcome(dir string, manifest *Manifest, ref SegmentRef, outcome immutableInstallOutcome) {
+	if ref.Path == "" {
+		return
+	}
+	reclaimUnreferencedBuiltOutputs(dir, manifest, outcome.cleanupCandidate(ref))
+}
+
 func queueOrReclaimUnreferencedBuiltOutputs(ctx context.Context, dir string, manifest *Manifest, candidates ...builtOutputCleanupCandidate) {
 	if len(candidates) == 0 {
 		return
@@ -817,16 +857,20 @@ func queueOrReclaimUnreferencedBuiltOutputs(ctx context.Context, dir string, man
 	reclaimUnreferencedBuiltOutputs(dir, manifest, candidates...)
 }
 
-const (
-	maxAbandonedOutputsPerDir = 4096
-	maxAbandonedOutputsTotal  = 16384
+var (
+	maxAbandonedOutputsPerDir   = 4096
+	maxAbandonedOutputsTotal    = 16384
+	errAbandonedOutputQueueFull = errors.New("snapshots: abandoned built-output reclamation queue is saturated; deferring new file installation until reader leases release")
 )
 
 // abandonedBuiltOutputs retains authenticated cleanup candidates that could not
 // be unlinked immediately (for example because a PinHistoryReadView reader held
 // historyReadLeaseGate, another build was active, or a transient I/O error
 // occurred). Subsequent cleanups and PruneRetiredSegmentFiles passes drain this
-// queue once retirement admission is available.
+// queue once retirement admission is available. New installations apply
+// explicit backpressure (eager drain + errAbandonedOutputQueueFull) once
+// maxAbandonedOutputsPerDir or maxAbandonedOutputsTotal is reached, so
+// already-created candidates are never silently dropped.
 var abandonedBuiltOutputs struct {
 	mu    sync.Mutex
 	byDir map[string]map[string]builtOutputCleanupCandidate
@@ -838,6 +882,50 @@ func abandonedCandidateQueueKey(canonRoot string, cand builtOutputCleanupCandida
 		return cand.physKey
 	}
 	return pendingOutputPathKey(canonRoot, cand.ref.Path)
+}
+
+func abandonedOutputQueueSaturated(canonRoot string) bool {
+	abandonedBuiltOutputs.mu.Lock()
+	defer abandonedBuiltOutputs.mu.Unlock()
+	if abandonedBuiltOutputs.total >= maxAbandonedOutputsTotal {
+		return true
+	}
+	if canonRoot != "" && len(abandonedBuiltOutputs.byDir[canonRoot]) >= maxAbandonedOutputsPerDir {
+		return true
+	}
+	return false
+}
+
+func ensureAbandonedOutputCapacity(canonRoot string) error {
+	if !abandonedOutputQueueSaturated(canonRoot) {
+		return nil
+	}
+	if canonRoot != "" {
+		drainAbandonedBuiltOutputs(canonRoot)
+	}
+	if !abandonedOutputQueueSaturated(canonRoot) {
+		return nil
+	}
+	// If global capacity is saturated by other directories, attempt a global drain.
+	abandonedBuiltOutputs.mu.Lock()
+	globalFull := abandonedBuiltOutputs.total >= maxAbandonedOutputsTotal
+	var dirs []string
+	if globalFull {
+		dirs = make([]string, 0, len(abandonedBuiltOutputs.byDir))
+		for d := range abandonedBuiltOutputs.byDir {
+			if d != canonRoot {
+				dirs = append(dirs, d)
+			}
+		}
+	}
+	abandonedBuiltOutputs.mu.Unlock()
+	for _, d := range dirs {
+		drainAbandonedBuiltOutputs(d)
+	}
+	if abandonedOutputQueueSaturated(canonRoot) {
+		return errAbandonedOutputQueueFull
+	}
+	return nil
 }
 
 func enqueueAbandonedBuiltOutput(canonRoot string, cand builtOutputCleanupCandidate) {
@@ -864,9 +952,10 @@ func enqueueAbandonedBuiltOutput(canonRoot string, cand builtOutputCleanupCandid
 		}
 		return
 	}
-	if len(dirMap) >= maxAbandonedOutputsPerDir || abandonedBuiltOutputs.total >= maxAbandonedOutputsTotal {
-		return
-	}
+	// Never silently drop an already-created output candidate: backpressure at
+	// ensureAbandonedOutputCapacity gates new file creation once capacity is
+	// reached, while in-flight creations that already renamed are retained here
+	// until drained.
 	dirMap[qKey] = cand
 	abandonedBuiltOutputs.total++
 }
@@ -1584,43 +1673,98 @@ type cachedPublishedManifestStamp struct {
 }
 
 type protectedManifestDirBinding struct {
-	relDir   string
-	resolved string
+	relDir            string
+	resolved          string
+	isExternalSymlink bool
 }
 
 type protectedManifestDirIndex struct {
-	prodValid       bool
-	prodExists      bool
-	prodWriteEpoch  uint64
-	prodFileFP      verifiedSnapshotFileFingerprint
-	prodManifest    *Manifest
-	prodByPath      map[string][]SegmentRef
-	prodByPhys      map[string][]SegmentRef
-	prodDirBindings []protectedManifestDirBinding
+	prodValid           bool
+	prodExists          bool
+	prodWriteEpoch      uint64
+	prodFileFP          verifiedSnapshotFileFingerprint
+	prodManifest        *Manifest
+	prodByPath          map[string][]SegmentRef
+	prodByPhys          map[string][]SegmentRef
+	prodDirBindings     []protectedManifestDirBinding
+	prodSymlinkBindings []protectedManifestDirBinding
 
-	pubValid       bool
-	pubStampsValid bool
-	pubDirExists   bool
-	pubEpoch       uint64
-	pubDirFP       verifiedSnapshotFileFingerprint
-	pubStamps      []cachedPublishedManifestStamp
-	pubByPath      map[string][]SegmentRef
-	pubByPhys      map[string][]SegmentRef
-	pubDirBindings []protectedManifestDirBinding
+	pubValid           bool
+	pubStampsValid     bool
+	pubDirExists       bool
+	pubEpoch           uint64
+	pubDirFP           verifiedSnapshotFileFingerprint
+	pubStamps          []cachedPublishedManifestStamp
+	pubByPath          map[string][]SegmentRef
+	pubByPhys          map[string][]SegmentRef
+	pubDirBindings     []protectedManifestDirBinding
+	pubSymlinkBindings []protectedManifestDirBinding
 }
 
 const maxProtectedManifestIndexDirs = 64
 
 var (
-	publishedManifestCacheEpoch        atomic.Uint64
-	protectedManifestCachePublishedOps atomic.Uint64
-	protectedManifestPathCache         = struct {
+	publishedManifestCacheEpoch          atomic.Uint64
+	protectedManifestCachePublishedOps   atomic.Uint64
+	protectedManifestCacheDirResolutions atomic.Uint64
+	protectedManifestPathCache           = struct {
 		byDir map[string]*protectedManifestDirIndex
 	}{}
 )
 
 func invalidatePublishedManifestPathCache() {
 	publishedManifestCacheEpoch.Add(1)
+}
+
+func resolveValidatedSnapshotDir(canonRoot, relDir string) (string, bool, error) {
+	if relDir == "" || relDir == "." {
+		return canonRoot, false, nil
+	}
+	parts := strings.Split(filepath.ToSlash(filepath.Clean(relDir)), "/")
+	cur := canonRoot
+	hasExternalSymlink := false
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return "", false, fmt.Errorf("snapshots: invalid snapshot directory %q", relDir)
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if os.IsNotExist(err) {
+			if i+1 < len(parts) {
+				cur = filepath.Join(append([]string{cur}, parts[i+1:]...)...)
+			}
+			break
+		}
+		if err != nil {
+			return "", false, fmt.Errorf("snapshots: inspect snapshot directory component %q: %w", filepath.ToSlash(strings.Join(parts[:i+1], "/")), err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			resolvedDir, evalErr := filepath.EvalSymlinks(cur)
+			if evalErr != nil {
+				return "", false, fmt.Errorf("snapshots: refusing dangling or unresolvable symlink directory %q: %w", filepath.ToSlash(strings.Join(parts[:i+1], "/")), evalErr)
+			}
+			resolvedDir = filepath.Clean(resolvedDir)
+			targetInfo, statErr := os.Stat(resolvedDir)
+			if statErr != nil || !targetInfo.IsDir() {
+				return "", false, fmt.Errorf("snapshots: symlink directory %q does not target a directory", filepath.ToSlash(strings.Join(parts[:i+1], "/")))
+			}
+			relToRoot, relErr := filepath.Rel(canonRoot, resolvedDir)
+			if relErr == nil && relToRoot != ".." && !strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) {
+				return "", false, fmt.Errorf("snapshots: refusing intra-root symlink alias directory %q", filepath.ToSlash(strings.Join(parts[:i+1], "/")))
+			}
+			hasExternalSymlink = true
+			cur = resolvedDir
+			continue
+		}
+		if !info.IsDir() {
+			return "", false, fmt.Errorf("snapshots: non-directory component %q in snapshot directory %q", filepath.ToSlash(strings.Join(parts[:i+1], "/")), relDir)
+		}
+	}
+	resolved := filepath.Clean(cur)
+	if !hasExternalSymlink && resolved != filepath.Clean(filepath.Join(canonRoot, filepath.FromSlash(relDir))) {
+		hasExternalSymlink = true
+	}
+	return resolved, hasExternalSymlink, nil
 }
 
 func resolveRefPhysicalPathStrictCached(canonRoot, relPath string, dirCache map[string]string, bindings *[]protectedManifestDirBinding) (string, error) {
@@ -1636,11 +1780,12 @@ func resolveRefPhysicalPathStrictCached(canonRoot, relPath string, dirCache map[
 	resolvedDir, ok := dirCache[dirPart]
 	if !ok {
 		var err error
+		var isExtSym bool
 		if dirPart == "." || dirPart == "" {
 			resolvedDir = canonRoot
 		} else {
-			absDir := filepath.Join(canonRoot, dirPart)
-			resolvedDir, err = resolveSnapshotPathStrict(absDir, false)
+			protectedManifestCacheDirResolutions.Add(1)
+			resolvedDir, isExtSym, err = resolveValidatedSnapshotDir(canonRoot, filepath.ToSlash(dirPart))
 			if err != nil {
 				return "", fmt.Errorf("snapshots: resolve manifest reference directory %q: %w", filepath.ToSlash(dirPart), err)
 			}
@@ -1648,25 +1793,45 @@ func resolveRefPhysicalPathStrictCached(canonRoot, relPath string, dirCache map[
 		dirCache[dirPart] = resolvedDir
 		if bindings != nil {
 			*bindings = append(*bindings, protectedManifestDirBinding{
-				relDir:   filepath.ToSlash(dirPart),
-				resolved: resolvedDir,
+				relDir:            filepath.ToSlash(dirPart),
+				resolved:          resolvedDir,
+				isExternalSymlink: isExtSym,
 			})
 		}
 	}
-	return filepath.Clean(filepath.Join(resolvedDir, basePart)), nil
+	leafPath := filepath.Clean(filepath.Join(resolvedDir, basePart))
+	if leafInfo, lErr := os.Lstat(leafPath); lErr == nil {
+		if leafInfo.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("snapshots: refusing symlink leaf component %q in snapshot path %q", normRel, relPath)
+		}
+	} else if !os.IsNotExist(lErr) {
+		return "", fmt.Errorf("snapshots: inspect manifest reference leaf %q: %w", normRel, lErr)
+	}
+	return leafPath, nil
+}
+
+func filterExternalSymlinkBindings(bindings []protectedManifestDirBinding) []protectedManifestDirBinding {
+	var out []protectedManifestDirBinding
+	for _, b := range bindings {
+		if b.isExternalSymlink {
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 func verifyProtectedDirBindings(canonRoot string, bindings []protectedManifestDirBinding) (bool, error) {
 	for _, b := range bindings {
-		var resolved string
-		var err error
 		if b.relDir == "." || b.relDir == "" {
-			resolved = canonRoot
-		} else {
-			resolved, err = resolveSnapshotPathStrict(filepath.Join(canonRoot, filepath.FromSlash(b.relDir)), false)
-			if err != nil {
-				return false, fmt.Errorf("snapshots: re-authenticate snapshot directory %q: %w", b.relDir, err)
+			if canonRoot != b.resolved {
+				return false, nil
 			}
+			continue
+		}
+		protectedManifestCacheDirResolutions.Add(1)
+		resolved, _, err := resolveValidatedSnapshotDir(canonRoot, b.relDir)
+		if err != nil {
+			return false, fmt.Errorf("snapshots: re-authenticate snapshot directory %q: %w", b.relDir, err)
 		}
 		if resolved != b.resolved {
 			return false, nil
@@ -1675,9 +1840,9 @@ func verifyProtectedDirBindings(canonRoot string, bindings []protectedManifestDi
 	return true, nil
 }
 
-func indexManifestRefsByPathStrict(canonRoot string, m *Manifest) (map[string][]SegmentRef, map[string][]SegmentRef, []protectedManifestDirBinding, error) {
+func indexManifestRefsByPathStrict(canonRoot string, m *Manifest) (map[string][]SegmentRef, map[string][]SegmentRef, []protectedManifestDirBinding, []protectedManifestDirBinding, error) {
 	if m == nil || (len(m.Segments) == 0 && len(m.Retired) == 0) {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, nil
 	}
 	byPath := make(map[string][]SegmentRef, len(m.Segments)+len(m.Retired))
 	byPhys := make(map[string][]SegmentRef, len(m.Segments)+len(m.Retired))
@@ -1697,15 +1862,15 @@ func indexManifestRefsByPathStrict(canonRoot string, m *Manifest) (map[string][]
 	}
 	for _, ref := range m.Segments {
 		if err := addRef(ref); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 	}
 	for _, ref := range m.Retired {
 		if err := addRef(ref); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 	}
-	return byPath, byPhys, bindings, nil
+	return byPath, byPhys, bindings, filterExternalSymlinkBindings(bindings), nil
 }
 
 func snapshotPublishedManifestStamps(dir string) ([]cachedPublishedManifestStamp, bool, error) {
@@ -1788,10 +1953,11 @@ func appendUniqueProtectedRefs(dst []SegmentRef, lists ...[]SegmentRef) []Segmen
 // Destructive / differing-replacement callers pass forceRefresh=true to
 // re-authenticate both production and published manifests directly from disk.
 func lookupProtectedPathRefsLocked(canonRoot, relPath string, forceRefresh bool) ([]SegmentRef, error) {
-	_, _, physKey, physErr := resolveValidatedSnapshotPath(canonRoot, relPath)
+	_, finalAbs, physKey, physErr := resolveValidatedSnapshotPath(canonRoot, relPath)
 	if physErr != nil {
 		return nil, physErr
 	}
+	isTargetExternal := physKey != finalAbs
 	if protectedManifestPathCache.byDir == nil {
 		protectedManifestPathCache.byDir = make(map[string]*protectedManifestDirIndex)
 	}
@@ -1807,9 +1973,10 @@ func lookupProtectedPathRefsLocked(canonRoot, relPath string, forceRefresh bool)
 		protectedManifestPathCache.byDir[canonRoot] = entry
 	}
 
-	// Production manifest index: authenticate stat+ctime+epoch+dirBindings on
-	// non-destructive lookups; re-read & re-index from disk on miss or
-	// forceRefresh.
+	// Production manifest index: authenticate stat+ctime+epoch+symlink bindings
+	// on non-destructive lookups (true O(1) with 0 dir resolutions on ordinary
+	// non-symlink snapshots); external-tier targets additionally validate all
+	// tracked dir bindings; forceRefresh re-reads and re-indexes from disk.
 	curProdEpoch := productionManifestWriteEpoch.Load()
 	manifestPath := filepath.Join(canonRoot, ManifestFile)
 	prodHit := false
@@ -1821,7 +1988,11 @@ func lookupProtectedPathRefsLocked(canonRoot, relPath string, forceRefresh bool)
 			}
 		} else if lErr == nil && entry.prodExists {
 			if entry.prodFileFP.same(snapshotFileFingerprint(info)) {
-				dirsOK, dirErr := verifyProtectedDirBindings(canonRoot, entry.prodDirBindings)
+				checkBindings := entry.prodSymlinkBindings
+				if isTargetExternal {
+					checkBindings = entry.prodDirBindings
+				}
+				dirsOK, dirErr := verifyProtectedDirBindings(canonRoot, checkBindings)
 				if dirErr != nil {
 					entry.prodValid = false
 					return nil, dirErr
@@ -1844,6 +2015,7 @@ func lookupProtectedPathRefsLocked(canonRoot, relPath string, forceRefresh bool)
 			entry.prodByPath = nil
 			entry.prodByPhys = nil
 			entry.prodDirBindings = nil
+			entry.prodSymlinkBindings = nil
 		} else if preErr != nil {
 			entry.prodValid = false
 			return nil, fmt.Errorf("snapshots: stat production manifest before inspecting %q: %w", relPath, preErr)
@@ -1859,12 +2031,13 @@ func lookupProtectedPathRefsLocked(canonRoot, relPath string, forceRefresh bool)
 					entry.prodByPath = nil
 					entry.prodByPhys = nil
 					entry.prodDirBindings = nil
+					entry.prodSymlinkBindings = nil
 				} else {
 					entry.prodValid = false
 					return nil, fmt.Errorf("snapshots: load production manifest before inspecting %q: %w", relPath, err)
 				}
 			} else {
-				byPath, byPhys, dirBindings, idxErr := indexManifestRefsByPathStrict(canonRoot, current)
+				byPath, byPhys, dirBindings, symBindings, idxErr := indexManifestRefsByPathStrict(canonRoot, current)
 				if idxErr != nil {
 					entry.prodValid = false
 					return nil, idxErr
@@ -1876,6 +2049,7 @@ func lookupProtectedPathRefsLocked(canonRoot, relPath string, forceRefresh bool)
 				entry.prodByPath = byPath
 				entry.prodByPhys = byPhys
 				entry.prodDirBindings = dirBindings
+				entry.prodSymlinkBindings = symBindings
 				entry.prodExists = true
 				entry.prodWriteEpoch = curProdEpoch
 				entry.prodFileFP = postFP
@@ -1885,9 +2059,9 @@ func lookupProtectedPathRefsLocked(canonRoot, relPath string, forceRefresh bool)
 	}
 
 	// Published manifests index: on non-destructive lookups, authenticate
-	// published/manifests directory stat+ctime + epoch + dirBindings with zero
-	// ReadDir/per-file Lstat/sort/JSON decode; on miss or forceRefresh, re-scan
-	// and re-authenticate from disk.
+	// published/manifests directory stat+ctime + epoch + symlink bindings with
+	// zero ReadDir/per-file Lstat/sort/JSON decode; on miss or forceRefresh,
+	// re-scan and re-authenticate from disk.
 	curPubEpoch := publishedManifestCacheEpoch.Load()
 	pubRoot := filepath.Join(canonRoot, SnapshotPublishedDir)
 	pubHit := false
@@ -1899,7 +2073,11 @@ func lookupProtectedPathRefsLocked(canonRoot, relPath string, forceRefresh bool)
 			}
 		} else if dirErr == nil && entry.pubDirExists {
 			if entry.pubDirFP.sameDir(snapshotFileFingerprint(dirInfo)) {
-				dirsOK, bindErr := verifyProtectedDirBindings(canonRoot, entry.pubDirBindings)
+				checkBindings := entry.pubSymlinkBindings
+				if isTargetExternal {
+					checkBindings = entry.pubDirBindings
+				}
+				dirsOK, bindErr := verifyProtectedDirBindings(canonRoot, checkBindings)
 				if bindErr != nil {
 					entry.pubValid = false
 					return nil, bindErr
@@ -1921,7 +2099,11 @@ func lookupProtectedPathRefsLocked(canonRoot, relPath string, forceRefresh bool)
 		}
 		needDecode := forceRefresh || !entry.pubStampsValid || entry.pubEpoch != curPubEpoch || !publishedManifestStampsMatch(entry.pubStamps, stamps)
 		if !needDecode {
-			dirsOK, bindErr := verifyProtectedDirBindings(canonRoot, entry.pubDirBindings)
+			checkBindings := entry.pubSymlinkBindings
+			if isTargetExternal {
+				checkBindings = entry.pubDirBindings
+			}
+			dirsOK, bindErr := verifyProtectedDirBindings(canonRoot, checkBindings)
 			if bindErr != nil {
 				entry.pubValid = false
 				return nil, bindErr
@@ -1981,6 +2163,7 @@ func lookupProtectedPathRefsLocked(canonRoot, relPath string, forceRefresh bool)
 			entry.pubByPath = pubByPath
 			entry.pubByPhys = pubByPhys
 			entry.pubDirBindings = pubDirBindings
+			entry.pubSymlinkBindings = filterExternalSymlinkBindings(pubDirBindings)
 			entry.pubStampsValid = true
 		}
 		entry.pubEpoch = curPubEpoch
@@ -2037,10 +2220,20 @@ type immutableInstallOutcome struct {
 	Created     bool
 	Reused      bool
 	SrcConsumed bool
+	OwnerEpoch  uint64
+	PhysPath    string
 }
 
 func (o immutableInstallOutcome) Installed() bool {
 	return o.Created || o.Reused
+}
+
+func (o immutableInstallOutcome) cleanupCandidate(ref SegmentRef) builtOutputCleanupCandidate {
+	return builtOutputCleanupCandidate{
+		ref:        ref,
+		physKey:    o.PhysPath,
+		ownerEpoch: o.OwnerEpoch,
+	}
 }
 
 // checkMissingReferencedPathLocked verifies under manifestPublicationMu that
@@ -2115,6 +2308,9 @@ func installImmutableSnapshotFileWithAuth(dir, relPath, srcTmp string, size uint
 	}
 	canonRoot, err := resolveSnapshotRootStrict(dir)
 	if err != nil {
+		return immutableInstallOutcome{}, err
+	}
+	if err := ensureAbandonedOutputCapacity(canonRoot); err != nil {
 		return immutableInstallOutcome{}, err
 	}
 	normRel, finalAbs, physPath, err := resolveValidatedSnapshotPath(canonRoot, relPath)
@@ -2227,9 +2423,9 @@ func installImmutableSnapshotFileWithAuth(dir, relPath, srcTmp string, size uint
 			ownerScope.RecordCreatedWithOwnership(normRel, size, checksum, ownerEpoch, physPath)
 		}
 		if err := syncSnapshotOutputDirWithSync(canonRoot, finalAbs, nil); err != nil {
-			return immutableInstallOutcome{Created: true, SrcConsumed: true}, err
+			return immutableInstallOutcome{Created: true, SrcConsumed: true, OwnerEpoch: ownerEpoch, PhysPath: physPath}, err
 		}
-		return immutableInstallOutcome{Created: true, SrcConsumed: true}, nil
+		return immutableInstallOutcome{Created: true, SrcConsumed: true, OwnerEpoch: ownerEpoch, PhysPath: physPath}, nil
 	}()
 	if !needsDifferingReplace {
 		return fastOutcome, fastErr
@@ -2328,9 +2524,9 @@ func installImmutableSnapshotFileWithAuth(dir, relPath, srcTmp string, size uint
 		ownerScope.RecordCreatedWithOwnership(normRel, size, checksum, ownerEpoch, physPath)
 	}
 	if err := syncSnapshotOutputDirWithSync(canonRoot, finalAbs, nil); err != nil {
-		return immutableInstallOutcome{Created: true, SrcConsumed: true}, err
+		return immutableInstallOutcome{Created: true, SrcConsumed: true, OwnerEpoch: ownerEpoch, PhysPath: physPath}, err
 	}
-	return immutableInstallOutcome{Created: true, SrcConsumed: true}, nil
+	return immutableInstallOutcome{Created: true, SrcConsumed: true, OwnerEpoch: ownerEpoch, PhysPath: physPath}, nil
 }
 
 // checkImmutableDestinationAvailable verifies under manifestPublicationMu that

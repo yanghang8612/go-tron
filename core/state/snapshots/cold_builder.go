@@ -2013,7 +2013,7 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 				}
 			}
 		}
-		return verifyAndSyncPhysicalSegmentRefs(r.cfg.Dir, refs)
+		return nil
 	}
 	manifest, retiredSweep, err := r.integrateWithRetiredMetadataSweepValidated(ctx, aggregator, fromTxNum, toTxNum, refs, productionManifest, validate)
 	result.RetiredMetadataScanned = retiredSweep.Scanned
@@ -2044,47 +2044,50 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		result.DerivedSidecarsPending = plan.pending()
 	}
 	if writer, ok := db.(ethdb.KeyValueWriter); ok {
-		var eventRow rawdb.StageProgress
-		var hasEventRow bool
-		if eventLogBuilt {
-			var evErr error
-			eventRow, hasEventRow, evErr = eventLogBuildStageProgress(chainDB, manifest)
-			if evErr != nil {
-				return result, evErr
-			}
-		}
 		if err := func() error {
 			manifestProgressStageWriteMu.Lock()
 			defer manifestProgressStageWriteMu.Unlock()
 			manifestPublicationMu.Lock()
 			defer manifestPublicationMu.Unlock()
-			progressToWrite := manifest.Progress
 			current, loadErr := loadProductionManifestReadOnly(r.cfg.Dir)
-			if loadErr == nil && current != nil {
-				if current.HistoryStagingResetEpoch > manifest.HistoryStagingResetEpoch {
-					// Superseded by a newer history-staging reset epoch: skip
-					// writing cleared pre-reset history/build progress rows.
-					return nil
-				}
-				if current.HistoryStagingResetEpoch < manifest.HistoryStagingResetEpoch {
-					return fmt.Errorf("snapshots: on-disk history staging reset epoch %d regressed below committed epoch %d",
-						current.HistoryStagingResetEpoch, manifest.HistoryStagingResetEpoch)
-				}
-				progressToWrite = mergeProgress(manifest.Progress, current.Progress)
-			} else if loadErr != nil && !os.IsNotExist(loadErr) {
+			if loadErr != nil {
 				return loadErr
 			}
-			if err := checkDBHistoryStagingResetEpoch(db, manifest); err != nil {
+			if current.HistoryStagingResetEpoch > manifest.HistoryStagingResetEpoch {
+				// Superseded by a newer history-staging reset epoch: skip
+				// writing cleared pre-reset history/build progress rows.
+				return nil
+			}
+			if current.HistoryStagingResetEpoch < manifest.HistoryStagingResetEpoch {
+				return fmt.Errorf("snapshots: on-disk history staging reset epoch %d regressed below committed epoch %d",
+					current.HistoryStagingResetEpoch, manifest.HistoryStagingResetEpoch)
+			}
+			if err := checkDBHistoryStagingResetEpoch(db, current); err != nil {
 				return err
 			}
-			if err := writeSnapshotBuildStageMonotonicLocked(writer, rawdb.StageSnapshotBuild, cutoffBlock, snapshotBuildHash); err != nil {
-				return err
+			liveVisibleEnd, visErr := coldSnapshotVisibleTxEndFromManifest(current, r.cfg.HistoryDataset)
+			if visErr != nil {
+				return visErr
 			}
-			if hasEventRow && chainDB != nil {
-				if err := writeEventLogBuildStageRowMonotonicLocked(chainDB, eventRow); err != nil {
+			if liveVisibleEnd >= toTxNum {
+				if err := writeSnapshotBuildStageMonotonicLocked(writer, rawdb.StageSnapshotBuild, cutoffBlock, snapshotBuildHash); err != nil {
 					return err
 				}
 			}
+			if eventLogBuilt && chainDB != nil {
+				if proposedEvBlock, ok := eventLogBuildBlockFromManifest(manifest); ok {
+					eventRow, hasEventRow, evErr := eventLogBuildStageProgressUpTo(chainDB, current, proposedEvBlock)
+					if evErr != nil {
+						return evErr
+					}
+					if hasEventRow {
+						if err := writeEventLogBuildStageRowMonotonicLocked(chainDB, eventRow); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			progressToWrite := clampProgressToManifest(manifest.Progress, current)
 			return writeManifestProgressStagesLocked(writer, progressToWrite)
 		}(); err != nil {
 			return result, err
@@ -2629,6 +2632,12 @@ func (r *Runner) reconcileSnapshotBuildStageBlock(cfg DomainCfg, historyDB, stag
 			if err := checkDBHistoryStagingResetEpoch(stageDB, current); err != nil {
 				return 0, false, err
 			}
+			// Reconfirm manifest root directory durability before committing
+			// recovered SnapshotBuild stage progress so a crash cannot restore
+			// an older manifest while retaining a newer DB stage boundary.
+			if err := syncSnapshotOutputDirWithSync(r.cfg.Dir, filepath.Join(r.cfg.Dir, ManifestFile), nil); err != nil {
+				return 0, false, err
+			}
 			existing, exists, readErr := rawdb.ReadStageProgressRow(stageDB, rawdb.StageSnapshotBuild)
 			if readErr != nil {
 				return 0, false, readErr
@@ -3085,11 +3094,9 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 	publishStarted := time.Now()
 	validate := func(current *Manifest) error {
 		if plan.event != nil {
-			if err := validateEventLogRewriteTarget(current, plan.event.from, plan.event.to); err != nil {
-				return err
-			}
+			return validateEventLogRewriteTarget(current, plan.event.from, plan.event.to)
 		}
-		return verifyAndSyncPhysicalSegmentRefs(r.cfg.Dir, refs)
+		return nil
 	}
 	updated, err := NewAggregator(r.cfg.Dir).integrateWithManifestValidated(manifest.VisibleTxStart, manifest.VisibleTxEnd, refs, baseManifest, validate)
 	if err != nil {
@@ -3781,7 +3788,7 @@ func (r *Runner) latestBuildStageSeed() (block uint64, ok bool, hadStage bool, e
 			return 0, false, true, rangeErr
 		}
 	}
-	if hasRange && txRange != nil && manifest.LatestStateTxNum < txRange.EndTxNum {
+	if !hasRange || txRange == nil || manifest.LatestStateTxNum < txRange.EndTxNum {
 		return 0, false, true, nil
 	}
 	return row.BlockNum, true, true, nil
@@ -4585,7 +4592,7 @@ func (r *Runner) publishPreparedLatest(ctx context.Context) (bool, bool, error) 
 			}
 			wrote := progressStagesWritten
 			if !wrote {
-				progressToWrite := mergeProgress(manifest.Progress, current.Progress)
+				progressToWrite := clampProgressToManifest(manifest.Progress, current)
 				if err := writeManifestProgressStagesLocked(writer, progressToWrite); err != nil {
 					return false, false, err
 				}

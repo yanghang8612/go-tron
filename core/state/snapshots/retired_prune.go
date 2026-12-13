@@ -68,35 +68,18 @@ func PruneRetiredSegmentFilesContextWithVerifier(ctx context.Context, dir string
 	return pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx, dir, verifyActive, syncSnapshotDir)
 }
 
+// withColdGCLeases acquires a single non-nested cold GC lease on manager.
+// Go's sync.RWMutex is non-reentrant, so nesting WithColdGCLease calls on the
+// same manager would self-deadlock if a writer queued between acquisitions.
+// When a physical file aliases multiple distinct retired staging content IDs,
+// fail closed by deferring deletion (returning false, nil) instead of nesting.
 func withColdGCLeases(manager interface {
 	WithColdGCLease([32]byte, func() error) (bool, error)
 }, ids [][32]byte, fn func() error) (bool, error) {
-	if len(ids) == 0 {
+	if len(ids) != 1 {
 		return false, nil
 	}
-	var run func(idx int) (bool, error)
-	run = func(idx int) (bool, error) {
-		if idx == len(ids) {
-			if err := fn(); err != nil {
-				return false, err
-			}
-			return true, nil
-		}
-		var innerRemoved bool
-		var innerErr error
-		granted, err := manager.WithColdGCLease(ids[idx], func() error {
-			innerRemoved, innerErr = run(idx + 1)
-			return innerErr
-		})
-		if err != nil {
-			return false, err
-		}
-		if !granted || !innerRemoved {
-			return false, nil
-		}
-		return true, nil
-	}
-	return run(0)
+	return manager.WithColdGCLease(ids[0], fn)
 }
 
 func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir string, verifyActive ActiveManifestVerifier, syncDir func(string) error) (res *PruneRetiredSegmentFilesResult, retErr error) {

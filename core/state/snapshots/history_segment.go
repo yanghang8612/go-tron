@@ -221,7 +221,7 @@ func writeStateDomainChangeSegmentContext(ctx context.Context, dir string, ref S
 	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, ownerScope); err != nil {
 		if outcome.Created {
 			if ownerScope == nil && !hasPendingSnapshotBuild(dir) {
-				queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, ref)
+				queueOrReclaimUnreferencedBuiltOutcome(ctx, dir, nil, ref, outcome)
 			}
 			return ref, err
 		}

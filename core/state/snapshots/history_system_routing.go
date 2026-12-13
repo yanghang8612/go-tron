@@ -922,7 +922,7 @@ func buildSystemHistoryRoutingCandidate(ctx context.Context, dir string, manifes
 	ownerScope := pendingOutputScopeFromContext(ctx)
 	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, name, ref.Size, ref.Checksum, ownerScope); err != nil {
 		if ownerScope == nil && outcome.Created {
-			queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, ref)
+			queueOrReclaimUnreferencedBuiltOutcome(ctx, dir, nil, ref, outcome)
 		}
 		return SegmentRef{}, false, err
 	}

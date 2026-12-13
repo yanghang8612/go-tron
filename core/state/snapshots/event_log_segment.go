@@ -2259,7 +2259,7 @@ func (w *eventLogSegmentETLWriter) finalize() (SegmentRef, error) {
 	}
 	if err != nil {
 		if w.ownerScope == nil && outcome.Created {
-			removeUnreferencedBuiltRoutingFile(w.dir, nil, ref)
+			reclaimUnreferencedBuiltOutcome(w.dir, nil, ref, outcome)
 		}
 		return SegmentRef{}, err
 	}
@@ -2684,7 +2684,7 @@ func writeEventLogIndexSegmentWithScope(dir string, ref SegmentRef, addressPosti
 	outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, ownerScope)
 	if err != nil {
 		if ownerScope == nil && outcome.Created {
-			removeUnreferencedBuiltRoutingFile(dir, nil, ref)
+			reclaimUnreferencedBuiltOutcome(dir, nil, ref, outcome)
 		}
 		return SegmentRef{}, err
 	}

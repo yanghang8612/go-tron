@@ -910,7 +910,7 @@ func WriteLatestSegment(dir string, ref SegmentRef, entries []LatestEntry) (Segm
 	}
 	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, nil); err != nil {
 		if outcome.Created {
-			removeUnreferencedBuiltRoutingFile(dir, nil, ref)
+			reclaimUnreferencedBuiltOutcome(dir, nil, ref, outcome)
 		}
 		return SegmentRef{}, err
 	}
@@ -1046,7 +1046,7 @@ func writeLatestJSONSegmentFromIteratorContext(ctx context.Context, dir string, 
 	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, ownerScope); err != nil {
 		if outcome.Created {
 			if ownerScope == nil && !hasPendingSnapshotBuild(dir) {
-				queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, ref)
+				queueOrReclaimUnreferencedBuiltOutcome(ctx, dir, nil, ref, outcome)
 			}
 			return ref, err
 		}
@@ -1087,7 +1087,11 @@ func OpenLatestSegment(dir string, ref SegmentRef) (*LatestSegment, error) {
 	if isLatestBinarySegmentPath(ref.Path) {
 		return readLatestBinarySegment(filepath.Join(dir, ref.Path), ref)
 	}
-	data, err := os.ReadFile(filepath.Join(dir, ref.Path))
+	fullPath := filepath.Join(dir, ref.Path)
+	if linfo, lerr := os.Lstat(fullPath); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("snapshots: refusing symlink leaf segment %q", ref.Path)
+	}
+	data, err := os.ReadFile(fullPath)
 	if err != nil {
 		return nil, err
 	}

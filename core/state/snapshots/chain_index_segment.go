@@ -671,7 +671,7 @@ func writeChainIndexSegment(dir string, ref SegmentRef, blocks []chainIndexBlock
 	outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, nil)
 	if err != nil {
 		if outcome.Created {
-			removeUnreferencedBuiltRoutingFile(dir, nil, ref)
+			reclaimUnreferencedBuiltOutcome(dir, nil, ref, outcome)
 		}
 		return SegmentRef{}, err
 	}
@@ -752,7 +752,7 @@ func writeChainIndexSegmentFromETLWithScope(dir string, ref SegmentRef, collecto
 	outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, ownerScope)
 	if err != nil {
 		if ownerScope == nil && outcome.Created {
-			removeUnreferencedBuiltRoutingFile(dir, nil, ref)
+			reclaimUnreferencedBuiltOutcome(dir, nil, ref, outcome)
 		}
 		return SegmentRef{}, err
 	}

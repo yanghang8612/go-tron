@@ -255,8 +255,22 @@ func MigrateHistoryV7(dir string, opts HistoryV7MigrationOptions) (*HistoryV7Mig
 	}
 	// Reconfirm snapshot root directory durability before returning success on
 	// an already-current retry following an earlier post-rename sync failure.
-	if err := syncSnapshotOutputDirWithSync(dir, filepath.Join(dir, ManifestFile), nil); err != nil {
+	rootSyncFn := func(d string) error {
+		return syncSnapshotOutputDirWithSync(d, filepath.Join(d, ManifestFile), nil)
+	}
+	if err := rootSyncFn(dir); err != nil {
 		return result, err
+	}
+	// If a prior post-rename sync failure left staging cold dependencies
+	// unreconciled (ready == false) while the migrated manifest is already
+	// current on disk, reconcile and verify readiness before reporting success.
+	if bound, present := historyStagingRetentionFor(dir); present && !bound.isReady() {
+		if err := reconcileHistoryStagingColdDependenciesWithSync(ctx, dir, rootSyncFn); err != nil {
+			return result, err
+		}
+		if !bound.isReady() {
+			return result, errors.New("snapshots: history staging cold dependencies not reconciled")
+		}
 	}
 	finalCandidates := historyCompactionCandidates(finalManifest, cfg)
 	result.ActiveBytesAfter = 0
