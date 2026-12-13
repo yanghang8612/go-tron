@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
+	"io"
+	"runtime"
 	"testing"
 
 	"github.com/golang/snappy"
@@ -404,4 +406,49 @@ func BenchmarkPreparedMsgFanout30Peers(b *testing.B) {
 			}
 		})
 	}
+}
+
+// BenchmarkMixedSizePoolUpgrade verifies that warming sync.Pool with small frames
+// under GOMAXPROCS=1 never poisons subsequent large WrapPostHandshake or
+// WriteFrameBody allocations.
+func BenchmarkMixedSizePoolUpgrade(b *testing.B) {
+	prev := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prev)
+
+	smallPayload := makePseudoRandomPayload(64)
+	largePayload := bytes.Repeat([]byte{0xab}, 512<<10)
+	medWritePayload := make([]byte, 32<<10)
+
+	b.Run("WrapPostHandshake_SmallWarmupThen512KiB", func(b *testing.B) {
+		for range 8 {
+			_, _ = WrapPostHandshake(MsgInventory, smallPayload)
+		}
+		// One large call upgrades the large pool slot; steady state must stay 1 alloc/op.
+		_, _ = WrapPostHandshake(MsgBlock, largePayload)
+		b.ReportAllocs()
+		b.SetBytes(int64(len(largePayload)))
+		b.ResetTimer()
+		for b.Loop() {
+			out, err := WrapPostHandshake(MsgBlock, largePayload)
+			if err != nil {
+				b.Fatal(err)
+			}
+			unwrapPayloadBenchmarkSink = out
+		}
+	})
+
+	b.Run("WriteFrameBody_SmallWarmupThen32KiB", func(b *testing.B) {
+		for range 8 {
+			_ = WriteFrameBody(io.Discard, smallPayload)
+		}
+		_ = WriteFrameBody(io.Discard, medWritePayload)
+		b.ReportAllocs()
+		b.SetBytes(int64(len(medWritePayload)))
+		b.ResetTimer()
+		for b.Loop() {
+			if err := WriteFrameBody(io.Discard, medWritePayload); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

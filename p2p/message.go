@@ -13,22 +13,35 @@ import (
 // Matches libp2p release-v2.3.0 Parameter.MAX_PRE_HANDSHAKE_LENGTH (1024 bytes).
 const MaxHandshakeMessageSize uint32 = 1024
 
-// maxCoalescedWriteSize bounds frames coalesced into a pooled contiguous write
-// buffer for single-syscall writes; larger frames use scatter/gather net.Buffers
-// (writev on TCP) to avoid copying multi-hundred-KiB payloads.
-const maxCoalescedWriteSize = 64 << 10
+const (
+	smallCoalescedWriteSize = 4 << 10
+	// maxCoalescedWriteSize bounds frames coalesced into a pooled contiguous write
+	// buffer for single-syscall writes; larger frames use scatter/gather net.Buffers
+	// (writev on TCP) to avoid copying multi-hundred-KiB payloads.
+	maxCoalescedWriteSize = 64 << 10
+)
 
-var writeCoalescePool = sync.Pool{}
+var (
+	smallWriteCoalescePool = sync.Pool{}
+	largeWriteCoalescePool = sync.Pool{}
+)
+
+func writeCoalescePoolForCap(c int) *sync.Pool {
+	if c <= smallCoalescedWriteSize+8 {
+		return &smallWriteCoalescePool
+	}
+	return &largeWriteCoalescePool
+}
 
 func borrowWriteCoalesceBuf(minCap int) *[]byte {
-	if v := writeCoalescePool.Get(); v != nil {
+	pool := writeCoalescePoolForCap(minCap)
+	if v := pool.Get(); v != nil {
 		bp := v.(*[]byte)
 		if cap(*bp) >= minCap {
 			return bp
 		}
-		if cap(*bp) <= maxCoalescedWriteSize+8 {
-			writeCoalescePool.Put(bp)
-		}
+		// Drop undersized buffers instead of putting them back so the P-local
+		// private slot upgrades cleanly to the larger working size.
 	}
 	size := minCap
 	if size < 256 {
@@ -43,7 +56,7 @@ func returnWriteCoalesceBuf(bp *[]byte) {
 		return
 	}
 	*bp = (*bp)[:0]
-	writeCoalescePool.Put(bp)
+	writeCoalescePoolForCap(cap(*bp)).Put(bp)
 }
 
 func writeAll(w io.Writer, data []byte) error {
@@ -67,20 +80,20 @@ func WriteMsg(w io.Writer, code byte, payload []byte) error {
 	if total >= MaxMessageSize {
 		return fmt.Errorf("message too large: %d bytes (max <%d)", total, MaxMessageSize)
 	}
-	var hdr [6]byte
-	hlen := binary.PutUvarint(hdr[:], uint64(total))
-	hdr[hlen] = code
-	hlen++
-
 	if len(payload) <= maxCoalescedWriteSize {
-		bp := borrowWriteCoalesceBuf(hlen + len(payload))
-		buf := append((*bp)[:0], hdr[:hlen]...)
+		bp := borrowWriteCoalesceBuf(6 + len(payload))
+		buf := binary.AppendUvarint((*bp)[:0], uint64(total))
+		buf = append(buf, code)
 		buf = append(buf, payload...)
 		err := writeAll(w, buf)
 		*bp = buf[:0]
 		returnWriteCoalesceBuf(bp)
 		return err
 	}
+	var hdr [6]byte
+	hlen := binary.PutUvarint(hdr[:], uint64(total))
+	hdr[hlen] = code
+	hlen++
 	bufs := net.Buffers{hdr[:hlen], payload}
 	_, err := bufs.WriteTo(w)
 	return err
@@ -193,18 +206,17 @@ func WriteFrameBody(w io.Writer, body []byte) error {
 	if uint32(len(body)) >= MaxMessageSize {
 		return fmt.Errorf("message too large: %d bytes (max <%d)", len(body), MaxMessageSize)
 	}
-	var hdr [5]byte
-	hlen := binary.PutUvarint(hdr[:], uint64(len(body)))
-
 	if len(body) <= maxCoalescedWriteSize {
-		bp := borrowWriteCoalesceBuf(hlen + len(body))
-		buf := append((*bp)[:0], hdr[:hlen]...)
+		bp := borrowWriteCoalesceBuf(5 + len(body))
+		buf := binary.AppendUvarint((*bp)[:0], uint64(len(body)))
 		buf = append(buf, body...)
 		err := writeAll(w, buf)
 		*bp = buf[:0]
 		returnWriteCoalesceBuf(bp)
 		return err
 	}
+	var hdr [5]byte
+	hlen := binary.PutUvarint(hdr[:], uint64(len(body)))
 	bufs := net.Buffers{hdr[:hlen], body}
 	_, err := bufs.WriteTo(w)
 	return err

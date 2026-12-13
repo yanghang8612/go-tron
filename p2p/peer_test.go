@@ -595,13 +595,15 @@ func TestPeerTrySendReturnValues(t *testing.T) {
 // 250ms deadline vs writeLoop's 10s defaultWriteTimeout.
 type stallingWriteConn struct {
 	net.Conn
-	mu            sync.Mutex
-	writeEntered  chan struct{}
-	enterOnce     sync.Once
-	deadline      time.Time
-	deadlineCh    chan struct{}
-	closed        chan struct{}
-	closeOnce     sync.Once
+	mu                sync.Mutex
+	writeEntered      chan struct{}
+	enterOnce         sync.Once
+	deadline          time.Time
+	deadlineCh        chan struct{}
+	closed            chan struct{}
+	closeOnce         sync.Once
+	sawShortDeadline  bool
+	longAfterShortErr bool
 }
 
 func newStallingWriteConn(inner net.Conn) *stallingWriteConn {
@@ -616,6 +618,14 @@ func newStallingWriteConn(inner net.Conn) *stallingWriteConn {
 func (s *stallingWriteConn) SetWriteDeadline(t time.Time) error {
 	s.mu.Lock()
 	s.deadline = t
+	if !t.IsZero() {
+		rem := time.Until(t)
+		if rem <= 500*time.Millisecond {
+			s.sawShortDeadline = true
+		} else if s.sawShortDeadline && rem > time.Second {
+			s.longAfterShortErr = true
+		}
+	}
 	s.mu.Unlock()
 	select {
 	case s.deadlineCh <- struct{}{}:
@@ -671,7 +681,11 @@ func TestPeerGoodbyeAndCloseStalledSocketAndNilConnGuards(t *testing.T) {
 	p := NewPeer(stall, "stall:1", false, &testHandler{})
 	p.Start()
 
-	p.Send(MsgBlock, []byte("stalled-payload"))
+	// Queue multiple frames so writeLoop immediately tries to proceed to a next
+	// write as soon as the first write wakes on GoodbyeAndClose's 250ms deadline.
+	for i := 0; i < 8; i++ {
+		p.Send(MsgBlock, []byte("stalled-payload"))
+	}
 	select {
 	case <-stall.writeEntered:
 	case <-time.After(time.Second):
@@ -685,6 +699,16 @@ func TestPeerGoodbyeAndCloseStalledSocketAndNilConnGuards(t *testing.T) {
 
 	if elapsed > 800*time.Millisecond {
 		t.Fatalf("GoodbyeAndClose took %v on stalled socket; deadline was overwritten past 250ms", elapsed)
+	}
+	stall.mu.Lock()
+	sawShort := stall.sawShortDeadline
+	longAfterShort := stall.longAfterShortErr
+	stall.mu.Unlock()
+	if !sawShort {
+		t.Fatal("expected GoodbyeAndClose to apply short 250ms write deadline")
+	}
+	if longAfterShort {
+		t.Fatal("writeLoop overwrote GoodbyeAndClose's 250ms deadline with defaultWriteTimeout (10s)")
 	}
 
 	// 2. Nil-conn Peer must not panic in Start/Stop or GoodbyeAndClose.
@@ -778,12 +802,17 @@ func TestPeerPreparedMsgFanoutAndIndependence(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 		}
 		handlers[i].mu.Lock()
-		if len(handlers[i].messages) != 1 ||
-			handlers[i].messages[0].code != MsgBlock ||
-			!bytes.Equal(handlers[i].messages[0].payload, payload) {
-			t.Fatalf("peer %d received unexpected message: count=%d", i, len(handlers[i].messages))
+		msgCount := len(handlers[i].messages)
+		var gotCode byte
+		var gotPayload []byte
+		if msgCount > 0 {
+			gotCode = handlers[i].messages[0].code
+			gotPayload = handlers[i].messages[0].payload
 		}
 		handlers[i].mu.Unlock()
+		if msgCount != 1 || gotCode != MsgBlock || !bytes.Equal(gotPayload, payload) {
+			t.Fatalf("peer %d received unexpected message: count=%d code=%#x", i, msgCount, gotCode)
+		}
 	}
 
 	// Verify PreparedMsg cached wire bytes match WrapPostHandshake + varint32 byte-for-byte.
@@ -892,5 +921,144 @@ func TestPeerBufferedReadLoopFewerReadsAndAlternatingFrames(t *testing.T) {
 	cr.reads.Unlock()
 	if readCalls >= 12 {
 		t.Fatalf("expected buffered readLoop to use far fewer Read calls than 12 frames, got %d", readCalls)
+	}
+}
+
+type closeOnFirstMsgHandler struct {
+	mu           sync.Mutex
+	messages     []byte
+	useGoodbye   bool
+	closedSignal chan struct{}
+	once         sync.Once
+}
+
+func (h *closeOnFirstMsgHandler) OnPeerConnected(*Peer)    {}
+func (h *closeOnFirstMsgHandler) OnPeerDisconnected(*Peer) {}
+func (h *closeOnFirstMsgHandler) OnMessage(p *Peer, code byte, _ []byte) {
+	h.mu.Lock()
+	h.messages = append(h.messages, code)
+	h.mu.Unlock()
+	h.once.Do(func() {
+		if h.useGoodbye {
+			p.GoodbyeAndClose(p2ppb.DisconnectReason_BAD_PROTOCOL)
+		} else {
+			p.Close()
+		}
+		close(h.closedSignal)
+	})
+}
+
+// NET-33: When bufio.Reader holds multiple coalesced frames and the handler
+// closes the peer on frame 1 (via Close or GoodbyeAndClose), frame 2 MUST NOT
+// be dispatched after closure.
+func TestPeerBufferedReadLoopStopsAfterHandlerClosesPeer(t *testing.T) {
+	for _, useGoodbye := range []bool{false, true} {
+		name := "Close"
+		if useGoodbye {
+			name = "GoodbyeAndClose"
+		}
+		t.Run(name, func(t *testing.T) {
+			c1, c2 := net.Pipe()
+			defer c2.Close()
+
+			h := &closeOnFirstMsgHandler{
+				useGoodbye:   useGoodbye,
+				closedSignal: make(chan struct{}),
+			}
+			p := NewPeer(c1, "coalesced-close", true, h)
+			p.Start()
+			defer p.Stop()
+
+			// Drain c2 asynchronously so GoodbyeAndClose's disconnect write doesn't block on net.Pipe.
+			go func() {
+				buf := make([]byte, 256)
+				for {
+					if _, err := c2.Read(buf); err != nil {
+						return
+					}
+				}
+			}()
+
+			// Coalesce two valid frames into a single Write so bufio.Reader buffers both.
+			var coalesced bytes.Buffer
+			for _, code := range []byte{MsgDisconnect, MsgInventory} {
+				body, err := WrapPostHandshake(code, []byte{0x01, 0x02})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := WriteFrameBody(&coalesced, body); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := c2.Write(coalesced.Bytes()); err != nil {
+				t.Fatal(err)
+			}
+
+			select {
+			case <-h.closedSignal:
+			case <-time.After(time.Second):
+				t.Fatal("handler did not receive first frame")
+			}
+			p.Stop()
+
+			h.mu.Lock()
+			got := append([]byte(nil), h.messages...)
+			h.mu.Unlock()
+			if len(got) != 1 || got[0] != MsgDisconnect {
+				t.Fatalf("dispatched frames = %#v, want only first frame [%#x]", got, MsgDisconnect)
+			}
+		})
+	}
+}
+
+// NET-14/37: Concurrent TrySend/TrySendPrepared racing with GoodbyeAndClose and
+// writeLoop exit must never leak per-peer or global writeBudget accounting.
+func TestPeerWriteBudgetZeroLeakOnConcurrentGoodbye(t *testing.T) {
+	sharedBudget := newWriteBudget(defaultMaxPeerWriteBytes, defaultMaxGlobalWriteBytes)
+	pm := NewPreparedMsg(MsgBlock, bytes.Repeat([]byte{0x33}, 512))
+
+	for round := 0; round < 32; round++ {
+		c1, c2 := net.Pipe()
+		// Drain c2 in background so writeLoop runs actively while GoodbyeAndClose races.
+		go func() {
+			buf := make([]byte, 4096)
+			for {
+				if _, err := c2.Read(buf); err != nil {
+					return
+				}
+			}
+		}()
+
+		p := NewPeer(c1, "budget-race", false, &testHandler{})
+		p.budget = sharedBudget
+		p.Start()
+
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 64 {
+					p.TrySend(MsgInventory, []byte{1, 2, 3, 4, 5, 6, 7, 8})
+					p.TrySendPrepared(pm)
+				}
+			}()
+		}
+		go p.GoodbyeAndClose(p2ppb.DisconnectReason_PEER_QUITING)
+		wg.Wait()
+		p.Stop()
+		_ = c2.Close()
+	}
+
+	sharedBudget.mu.Lock()
+	total := sharedBudget.total
+	perPeerLen := len(sharedBudget.perPeer)
+	closingLen := len(sharedBudget.closing)
+	evicting := sharedBudget.evicting
+	sharedBudget.mu.Unlock()
+
+	if total != 0 || perPeerLen != 0 || closingLen != 0 || evicting != nil {
+		t.Fatalf("writeBudget leaked after concurrent goodbye: total=%d perPeer=%d closing=%d evicting=%v",
+			total, perPeerLen, closingLen, evicting)
 	}
 }

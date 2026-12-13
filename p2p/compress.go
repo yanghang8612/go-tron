@@ -17,6 +17,10 @@ const (
 	// minimum, so len(inner) <= 5 can never shrink.
 	minSnappyInnerLen = 6
 
+	// smallPooledCompressBuf splits small control/INV scratch buffers from large
+	// block scratch buffers so small frames never poison the large-frame pool.
+	smallPooledCompressBuf = 4 << 10
+
 	// maxPooledCompressBuf caps scratch slices returned to compressScratchPool
 	// (2 MiB accommodates 1 MiB blocks plus snappy.MaxEncodedLen without pinning
 	// near-MaxMessageSize buffers).
@@ -24,21 +28,27 @@ const (
 )
 
 var (
-	compressScratchPool = sync.Pool{}
-	emptyUnwrapPayload  = []byte{}
+	smallCompressScratchPool = sync.Pool{}
+	largeCompressScratchPool = sync.Pool{}
+	emptyUnwrapPayload       = []byte{}
 )
 
+func compressPoolForCap(c int) *sync.Pool {
+	if c <= smallPooledCompressBuf {
+		return &smallCompressScratchPool
+	}
+	return &largeCompressScratchPool
+}
+
 func borrowCompressBuf(minCap int) *[]byte {
-	if v := compressScratchPool.Get(); v != nil {
+	pool := compressPoolForCap(minCap)
+	if v := pool.Get(); v != nil {
 		bp := v.(*[]byte)
 		if cap(*bp) >= minCap {
 			return bp
 		}
-		// Put undersized buffer back rather than discarding it when it is still useful,
-		// and allocate one large enough for this call.
-		if cap(*bp) <= maxPooledCompressBuf {
-			compressScratchPool.Put(bp)
-		}
+		// Drop undersized buffers instead of putting them back, which would refill
+		// the P-local private slot and force repeated reallocations on large frames.
 	}
 	b := make([]byte, 0, minCap)
 	return &b
@@ -49,7 +59,7 @@ func returnCompressBuf(bp *[]byte) {
 		return
 	}
 	*bp = (*bp)[:0]
-	compressScratchPool.Put(bp)
+	compressPoolForCap(cap(*bp)).Put(bp)
 }
 
 // WrapPostHandshake builds a CompressMessage wrapping [code || payload].

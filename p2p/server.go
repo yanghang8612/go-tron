@@ -211,6 +211,8 @@ type Server struct {
 	ctx           context.Context
 	cancel        context.CancelFunc
 	subsysMu      sync.Mutex     // serializes sub-component Start vs Stop
+	startWG       sync.WaitGroup // tracks Start bind-to-publish window so Stop never returns before ln closes
+	afterListen   func(net.Listener) // optional test hook invoked after Listen before publishing s.listener
 	wg            sync.WaitGroup
 	connWG        sync.WaitGroup // connection setup and OnPeerConnected; admission guarded by mu
 	peerWG        sync.WaitGroup // admitted peers through full exit including OnPeerDisconnected
@@ -439,9 +441,25 @@ func (s *Server) Start() error {
 		return ErrServerStopped
 	}
 	s.state = serverStarting
+	s.startWG.Add(1)
+	baseCtx := s.ctx
+	afterListen := s.afterListen
 	s.mu.Unlock()
 
-	ln, err := net.Listen(s.tcpListenNetwork(), s.config.ListenAddr)
+	startDone := false
+	finishStartBind := func() {
+		if !startDone {
+			startDone = true
+			s.startWG.Done()
+		}
+	}
+	defer finishStartBind()
+
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	var lc net.ListenConfig
+	ln, err := lc.Listen(baseCtx, s.tcpListenNetwork(), s.config.ListenAddr)
 	if err != nil {
 		s.mu.Lock()
 		if s.state == serverStarting {
@@ -449,6 +467,9 @@ func (s *Server) Start() error {
 		}
 		s.mu.Unlock()
 		return err
+	}
+	if afterListen != nil {
+		afterListen(ln)
 	}
 
 	s.mu.Lock()
@@ -466,6 +487,9 @@ func (s *Server) Start() error {
 	s.state = serverRunning
 	s.wg.Add(2)
 	s.mu.Unlock()
+	// Listener and core loop WaitGroup counts are now published; release startWG
+	// so Stop() can proceed to close s.listener and join s.wg.
+	finishStartBind()
 	log.Info("P2P listening", "addr", ln.Addr().String())
 
 	go s.acceptLoop(ln)
@@ -535,7 +559,6 @@ func (s *Server) Stop() error {
 	stopDone := s.stopDone
 	first := s.state != serverStopped
 	s.state = serverStopped
-	ln := s.listener
 	if first {
 		if s.quit != nil {
 			close(s.quit)
@@ -551,6 +574,10 @@ func (s *Server) Stop() error {
 	}
 	defer close(stopDone)
 
+	// Wait for any in-flight Start() bind/publish transition to either close its
+	// freshly bound listener or publish s.listener + s.wg before continuing.
+	s.startWG.Wait()
+
 	// Halt queued async dials immediately before closing listener and subsystems.
 	s.dialMu.Lock()
 	s.dialStopped = true
@@ -558,6 +585,9 @@ func (s *Server) Stop() error {
 	s.dialPending = nil
 	s.dialMu.Unlock()
 
+	s.mu.RLock()
+	ln := s.listener
+	s.mu.RUnlock()
 	if ln != nil {
 		_ = ln.Close()
 	}

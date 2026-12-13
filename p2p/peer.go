@@ -40,7 +40,7 @@ func (b *writeBudget) reserve(p *Peer, sz int64) (bool, *Peer) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closing[p] || p.closed.Load() {
+	if b.closing[p] || p.closed.Load() || p.goodbye.Load() || p.writerExited.Load() {
 		return false, nil
 	}
 	nextPeer := b.perPeer[p] + sz
@@ -53,7 +53,23 @@ func (b *writeBudget) reserve(p *Peer, sz int64) (bool, *Peer) {
 	}
 	b.perPeer[p] = nextPeer
 	b.total += sz
-	return true, b.selectVictimLocked()
+	victim := b.selectVictimLocked()
+	if victim == p {
+		// Self-eviction on global-budget exhaustion: roll back this frame's
+		// reservation atomically while keeping closing/evicting marked so
+		// TrySend/TrySendPrepared returns false instead of falsely reporting acceptance.
+		if prevPeer := nextPeer - sz; prevPeer <= 0 {
+			delete(b.perPeer, p)
+		} else {
+			b.perPeer[p] = prevPeer
+		}
+		b.total -= sz
+		if b.total < 0 {
+			b.total = 0
+		}
+		return false, p
+	}
+	return true, victim
 }
 
 func (b *writeBudget) release(p *Peer, sz int64) *Peer {
@@ -87,11 +103,18 @@ func (b *writeBudget) release(p *Peer, sz int64) *Peer {
 }
 
 func (b *writeBudget) releasePeer(p *Peer) *Peer {
-	if b == nil || p == nil {
+	if p == nil {
+		return nil
+	}
+	if b == nil {
+		p.writerExited.Store(true)
 		return nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	// Linearize writerExited under b.mu so no concurrent reserve can ever
+	// succeed after releasePeer clears this peer's budget accounting.
+	p.writerExited.Store(true)
 	if cur := b.perPeer[p]; cur > 0 {
 		b.total -= cur
 		if b.total < 0 {
@@ -157,6 +180,8 @@ type Peer struct {
 	deadlineMu      sync.Mutex // serializes goodbye flag + conn.SetWriteDeadline against writeLoop
 	goodbye         atomic.Bool
 	goodbyeDone     chan struct{}
+	started         atomic.Bool
+	writerExited    atomic.Bool
 	quit            chan struct{}
 	closed          atomic.Bool
 	disconnectCause atomic.Pointer[string]
@@ -346,6 +371,7 @@ func (p *Peer) DisconnectCause() string {
 
 // Start launches the read, write, and keepalive goroutines.
 func (p *Peer) Start() {
+	p.started.Store(true)
 	p.wg.Add(3)
 	if p.peerWG != nil {
 		p.peerWG.Add(3)
@@ -367,12 +393,7 @@ func (p *Peer) Stop() {
 	if p == nil {
 		return
 	}
-	if p.closed.CompareAndSwap(false, true) {
-		close(p.quit)
-		if p.conn != nil {
-			p.conn.Close()
-		}
-	}
+	p.Close()
 	p.wg.Wait()
 }
 
@@ -387,6 +408,12 @@ func (p *Peer) Close() {
 		close(p.quit)
 		if p.conn != nil {
 			p.conn.Close()
+		}
+		if !p.started.Load() {
+			p.writeQueueBytes.Store(0)
+			if victim := p.budget.releasePeer(p); victim != nil {
+				p.evictForWriteBudget(victim)
+			}
 		}
 	}
 }
@@ -416,7 +443,7 @@ func (p *Peer) evictForWriteBudget(victim *Peer) {
 }
 
 func (p *Peer) enqueueFrame(ch chan msgFrame, code byte, payload []byte) bool {
-	if p == nil || p.closed.Load() || p.goodbye.Load() {
+	if p == nil || p.closed.Load() || p.goodbye.Load() || p.writerExited.Load() {
 		return false
 	}
 	sz := frameBudgetBytes(payload)
@@ -485,7 +512,7 @@ func (p *Peer) channelForCode(code byte) chan msgFrame {
 }
 
 func (p *Peer) enqueuePreparedFrame(ch chan msgFrame, msg *PreparedMsg) bool {
-	if p == nil || msg == nil || p.closed.Load() || p.goodbye.Load() {
+	if p == nil || msg == nil || p.closed.Load() || p.goodbye.Load() || p.writerExited.Load() {
 		return false
 	}
 	sz := msg.queuedBytes
@@ -653,6 +680,11 @@ func (p *Peer) readLoop() {
 	pingTokens := inboundKeepAlivePingRate
 	lastPingRefill := time.Now()
 	for {
+		// Stop immediately if a prior handler or concurrent shutdown closed the
+		// peer, even if bufio.Reader still holds coalesced frames in memory.
+		if p.closed.Load() || p.goodbye.Load() {
+			return
+		}
 		if rt := time.Duration(p.readTimeoutNanos.Load()); rt > 0 {
 			_ = p.conn.SetReadDeadline(time.Now().Add(rt))
 		} else {
@@ -667,6 +699,9 @@ func (p *Peer) readLoop() {
 			return
 		}
 		TCPTraffic.AddIn(wireLen)
+		if p.closed.Load() || p.goodbye.Load() {
+			return
+		}
 		var code byte
 		var payload []byte
 		if p.compress.Load() {
@@ -748,6 +783,9 @@ func (p *Peer) readLoop() {
 			p.GoodbyeAndClose(p2ppb.DisconnectReason_DUP_HANDSHAKE)
 			return
 		default:
+			if p.closed.Load() || p.goodbye.Load() {
+				return
+			}
 			p.lastSeenNanos.Store(time.Now().UnixNano())
 			p.handler.OnMessage(p, code, payload)
 		}

@@ -2,10 +2,12 @@ package discover
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -295,15 +297,19 @@ func TestDiscoverAddBootstrapStopRaceAndPersistedTableStart(t *testing.T) {
 	}
 	svc.SetTablePath(tablePath)
 	svc.Start()
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(2 * time.Second)
+	var pingCount int
 	for time.Now().Before(deadline) {
 		svc.pendingPingsMu.Lock()
-		n := len(svc.pendingPings)
+		pingCount = len(svc.pendingPings)
 		svc.pendingPingsMu.Unlock()
-		if n >= 8 {
+		if pingCount >= 8 {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+	if pingCount < 8 {
+		t.Fatalf("persisted-table initial pingAll recorded %d pendingPings, want >= 8", pingCount)
 	}
 	svc.Stop()
 }
@@ -381,5 +387,231 @@ func TestDiscoverPendingReplacementNoOrphanAndSendErrorRollback(t *testing.T) {
 	svc.evictTimedOutPings()
 	if got := svc.table.Len(); got != BucketSize {
 		t.Fatalf("table len after send-error rollback + eviction = %d, want %d", got, BucketSize)
+	}
+}
+
+// NET-39 interleaving: If Ping A inserts pendingPings[key], concurrent Ping B
+// (addOrProbeBucket) attaches pendingReplacements[key] and succeeds, and then
+// Ping A fails locally, Ping A's rollback MUST NOT delete pendingPings[key] or
+// orphan Ping B's replacement probe.
+func TestDiscoverOverlappingSendRollbackPreservesConcurrentReplacement(t *testing.T) {
+	localID := make([]byte, NodeIDLen)
+	svc, err := NewServiceWithIPv6("127.0.0.1:0", localID, 11111, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Stop()
+
+	base := make([]byte, NodeIDLen)
+	base[0] = 0x80
+	var oldest *Node
+	for i := 0; i < BucketSize; i++ {
+		id := append([]byte(nil), base...)
+		id[63] = byte(i + 1)
+		n := &Node{ID: id, IP: net.IPv4(127, 0, 0, 1), Port: 49000 + i}
+		if i == 0 {
+			oldest = n
+		}
+		svc.table.Add(n)
+	}
+
+	pingAStarted := make(chan struct{})
+	releasePingA := make(chan struct{})
+	var callNum atomic.Int32
+	svc.sendPingFn = func(_ *net.UDPAddr, _, _ *corepb.Endpoint, _ int32) error {
+		if callNum.Add(1) == 1 {
+			// Ping A: pause until Ping B finishes successfully, then fail locally.
+			close(pingAStarted)
+			<-releasePingA
+			return errors.New("simulated local send error for Ping A")
+		}
+		// Ping B: succeeds immediately.
+		return nil
+	}
+
+	pingADone := make(chan error, 1)
+	go func() {
+		pingADone <- svc.sendPingAndTrack(&net.UDPAddr{IP: oldest.IP, Port: oldest.Port}, oldest.Endpoint())
+	}()
+
+	select {
+	case <-pingAStarted:
+	case <-time.After(time.Second):
+		t.Fatal("Ping A never started")
+	}
+
+	// While Ping A is in flight, addOrProbeBucket (Ping B) attaches a replacement
+	// to the same key and succeeds.
+	candID := append([]byte(nil), base...)
+	candID[63] = 0xFA
+	cand := &Node{ID: candID, IP: net.IPv4(127, 0, 0, 1), Port: 49999}
+	svc.addOrProbeBucket(cand)
+
+	// Now let Ping A fail locally.
+	close(releasePingA)
+	if err := <-pingADone; err == nil {
+		t.Fatal("expected Ping A to return simulated local send error")
+	}
+
+	key := addrKey(oldest.IP, oldest.Port)
+	svc.pendingPingsMu.Lock()
+	pp, hasPing := svc.pendingPings[key]
+	repl, hasRepl := svc.pendingReplacements[key]
+	svc.pendingPingsMu.Unlock()
+
+	if !hasPing || pp == nil || !pp.succeeded || pp.activeSends != 0 {
+		t.Fatalf("Ping A rollback broke Ping B pendingPing: has=%v pp=%+v", hasPing, pp)
+	}
+	if !hasRepl || repl != cand {
+		t.Fatalf("replacement missing after Ping A rollback: hasRepl=%v", hasRepl)
+	}
+}
+
+// NET-06: Verify out-of-order timestamps never move lastTick backwards and
+// random-IP floods under global saturation do not touch or prune perIP.
+func TestDiscoverInboundRateLimiterOutOfOrderAndGlobalSaturation(t *testing.T) {
+	svc, err := NewServiceWithIPv6("127.0.0.1:0", bytes.Repeat([]byte{0x77}, NodeIDLen), 11111, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Stop()
+
+	t0 := time.Now()
+	ip := net.IPv4(198, 51, 100, 10)
+	// Drain per-IP bond burst (4 tokens) at t0.
+	for i := 0; i < int(inboundBondPerIPBurst); i++ {
+		if !svc.allowInboundLimitAt(ip, t0, false) {
+			t.Fatalf("burst %d at t0 should succeed", i+1)
+		}
+	}
+	if svc.allowInboundLimitAt(ip, t0, false) {
+		t.Fatal("5th token at t0 should be throttled")
+	}
+
+	// Out-of-order earlier timestamp (t0 - 10s) must NOT rewind lastTick or refill.
+	if svc.allowInboundLimitAt(ip, t0.Add(-10*time.Second), false) {
+		t.Fatal("earlier timestamp must not allow")
+	}
+	// Advance only 100ms after t0 (0.2 tokens at 2/s -> still < 1.0); if lastTick
+	// had rewound to t0-10s this would have falsely refilled full burst.
+	if svc.allowInboundLimitAt(ip, t0.Add(100*time.Millisecond), false) {
+		t.Fatal("out-of-order timestamp caused false double-refill")
+	}
+	// Advance 600ms after t0 (1.2 tokens at 2/s) -> 1 token available.
+	if !svc.allowInboundLimitAt(ip, t0.Add(600*time.Millisecond), false) {
+		t.Fatal("expected 1 token after 600ms @ 2/s")
+	}
+
+	// Pre-fill perIP to maxInboundPingIPLimiters and exhaust global tokens.
+	tFlood := t0.Add(5 * time.Second)
+	svc.inboundLimitMu.Lock()
+	svc.inboundBondGlobal = pingRateBucket{tokens: 0, lastTick: tFlood}
+	svc.inboundBondPerIP = make(map[string]*pingRateBucket, maxInboundPingIPLimiters)
+	for i := 0; i < maxInboundPingIPLimiters; i++ {
+		k := fmt.Sprintf("10.9.%d.%d", i/250, i%250)
+		svc.inboundBondPerIP[k] = &pingRateBucket{tokens: 1, lastTick: tFlood}
+	}
+	svc.inboundLimitMu.Unlock()
+
+	// Flood 500 brand-new random IPs while global tokens == 0: must reject in O(1)
+	// without inserting any new IP or evicting existing perIP entries.
+	for i := 0; i < 500; i++ {
+		attackerIP := net.IPv4(203, 0, byte(i/250), byte(i%250))
+		if svc.allowInboundLimitAt(attackerIP, tFlood, false) {
+			t.Fatalf("random IP %s allowed while global tokens exhausted", attackerIP)
+		}
+	}
+	svc.inboundLimitMu.Lock()
+	_, insertedAttacker := svc.inboundBondPerIP["203.0.0.0"]
+	_, keptSentinel := svc.inboundBondPerIP["10.9.0.0"]
+	mapLen := len(svc.inboundBondPerIP)
+	svc.inboundLimitMu.Unlock()
+	if insertedAttacker || !keptSentinel || mapLen != maxInboundPingIPLimiters {
+		t.Fatalf("global flood mutated perIP: inserted=%v keptSentinel=%v len=%d",
+			insertedAttacker, keptSentinel, mapLen)
+	}
+}
+
+// Wire parity: UDP discovery enforces exclusive < MaxDiscoveryPacketSize (2048)
+// in DecodeMessage and in readLoop before worker admission.
+func TestDiscoverPacketSizeBoundary2047Vs2048(t *testing.T) {
+	// 1. DecodeMessage boundary: 2047 accepted, 2048 rejected.
+	okPkt := make([]byte, MaxDiscoveryPacketSize-1)
+	okPkt[0] = MsgPing
+	if msgType, payload, err := DecodeMessage(okPkt); err != nil || msgType != MsgPing || len(payload) != MaxDiscoveryPacketSize-2 {
+		t.Fatalf("DecodeMessage(2047) = (%#x, len=%d, err=%v), want ok", msgType, len(payload), err)
+	}
+	tooBigPkt := make([]byte, MaxDiscoveryPacketSize)
+	tooBigPkt[0] = MsgPing
+	if _, _, err := DecodeMessage(tooBigPkt); err == nil {
+		t.Fatal("DecodeMessage(2048) must reject packet >= MaxDiscoveryPacketSize")
+	}
+
+	// 2. Live UDP readLoop boundary: 2048-byte Ping is dropped, 2047-byte Ping gets Pong.
+	svc, err := NewServiceWithIPv6("127.0.0.1:0", bytes.Repeat([]byte{0x88}, NodeIDLen), 11111, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Start()
+	defer svc.Stop()
+
+	client, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	clientPort := client.LocalAddr().(*net.UDPAddr).Port
+	svcUDP := svc.LocalAddr().(*net.UDPAddr)
+
+	basePing, err := EncodeMessage(MsgPing, &corepb.PingMessage{
+		From: &corepb.Endpoint{
+			NodeId:  bytes.Repeat([]byte{0x99}, NodeIDLen),
+			Address: []byte("127.0.0.1"),
+			Port:    int32(clientPort),
+		},
+		Version:   11111,
+		Timestamp: time.Now().UnixMilli(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pad using valid unknown protobuf field 100 (length-delimited bytes) to hit exact lengths.
+	padTo := func(base []byte, targetLen int) []byte {
+		out := append([]byte(nil), base...)
+		// Tag for field 100, wire type 2: (100<<3)|2 = 802 = varint [0xa2, 0x06] (2 bytes).
+		// Length varint for ~1900 bytes takes 2 bytes -> 4 bytes overhead.
+		padBodyLen := targetLen - len(out) - 4
+		if padBodyLen < 128 {
+			t.Fatalf("unexpected padBodyLen=%d", padBodyLen)
+		}
+		out = append(out, 0xa2, 0x06, byte((padBodyLen&0x7f)|0x80), byte(padBodyLen>>7))
+		out = append(out, make([]byte, padBodyLen)...)
+		if len(out) != targetLen {
+			t.Fatalf("padded len=%d, want %d", len(out), targetLen)
+		}
+		return out
+	}
+
+	// Send 2048-byte packet -> must be dropped (no Pong).
+	if _, err := client.WriteToUDP(padTo(basePing, MaxDiscoveryPacketSize), svcUDP); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4096)
+	_ = client.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+	if n, _, err := client.ReadFromUDP(buf); err == nil {
+		t.Fatalf("expected 2048-byte Ping to be dropped, received %d-byte reply", n)
+	}
+
+	// Send 2047-byte packet -> must be accepted and answered with Pong.
+	if _, err := client.WriteToUDP(padTo(basePing, MaxDiscoveryPacketSize-1), svcUDP); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	n, _, err := client.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("expected Pong reply for 2047-byte Ping: %v", err)
+	}
+	if typ, _, err := DecodeMessage(buf[:n]); err != nil || (typ != MsgPong && typ != MsgPing) {
+		t.Fatalf("unexpected reply to 2047-byte Ping: type=%#x err=%v", typ, err)
 	}
 }

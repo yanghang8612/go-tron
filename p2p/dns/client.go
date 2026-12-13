@@ -51,10 +51,11 @@ type cachedTreeSnapshot struct {
 
 // Client synchronizes EIP-1459 TRON node discovery DNS trees.
 type Client struct {
-	treeURLs   []string
-	enableIPv6 bool
-	resolver   TXTResolver
-	onNodes    func([]string)
+	treeURLs        []string
+	configuredRoots map[string]struct{}
+	enableIPv6      bool
+	resolver        TXTResolver
+	onNodes         func([]string)
 
 	syncDelay    time.Duration
 	syncInterval time.Duration
@@ -74,24 +75,31 @@ type Client struct {
 // NewClient creates a DNS tree discovery client for treeURLs.
 func NewClient(treeURLs []string, enableIPv6 bool, onNodes func([]string)) *Client {
 	urls := make([]string, 0, len(treeURLs))
+	configuredRoots := make(map[string]struct{}, len(treeURLs))
 	for _, u := range treeURLs {
 		if trimmed := strings.TrimSpace(u); trimmed != "" {
 			urls = append(urls, trimmed)
+			if link, err := ParseLinkEntry(trimmed); err == nil {
+				if key := canonicalTreeKey(link); key != "" {
+					configuredRoots[key] = struct{}{}
+				}
+			}
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Client{
-		treeURLs:     urls,
-		enableIPv6:   enableIPv6,
-		resolver:     netTXTResolver{r: net.DefaultResolver},
-		onNodes:      onNodes,
-		syncDelay:    defaultSyncDelay,
-		syncInterval: defaultSyncInterval,
-		cache:        make(map[string]Entry),
-		treeState:    make(map[string]cachedTreeSnapshot),
-		ctx:          ctx,
-		cancel:       cancel,
-		quit:         make(chan struct{}),
+		treeURLs:        urls,
+		configuredRoots: configuredRoots,
+		enableIPv6:      enableIPv6,
+		resolver:        netTXTResolver{r: net.DefaultResolver},
+		onNodes:         onNodes,
+		syncDelay:       defaultSyncDelay,
+		syncInterval:    defaultSyncInterval,
+		cache:           make(map[string]Entry),
+		treeState:       make(map[string]cachedTreeSnapshot),
+		ctx:             ctx,
+		cancel:          cancel,
+		quit:            make(chan struct{}),
 	}
 }
 
@@ -172,24 +180,37 @@ func (c *Client) pruneTreeState(currentGen uint64) {
 		}
 	}
 	for len(c.treeState) > maxTreeStateEntries {
-		c.evictOldestTreeStateLocked()
+		if !c.evictOldestTreeStateLocked(currentGen) {
+			break
+		}
 	}
 }
 
-func (c *Client) evictOldestTreeStateLocked() {
+// evictOldestTreeStateLocked removes the oldest inactive, non-configured tree
+// entry from c.treeState. Configured root URLs and entries visited during
+// currentGen are never evicted so multi-root rollback protection stays intact.
+func (c *Client) evictOldestTreeStateLocked(currentGen uint64) bool {
 	var oldestKey string
 	var oldestGen uint64
-	first := true
+	found := false
 	for k, st := range c.treeState {
-		if first || st.lastSeen < oldestGen || (st.lastSeen == oldestGen && k < oldestKey) {
+		if _, isRoot := c.configuredRoots[k]; isRoot {
+			continue
+		}
+		if st.lastSeen == currentGen {
+			continue
+		}
+		if !found || st.lastSeen < oldestGen || (st.lastSeen == oldestGen && k < oldestKey) {
 			oldestKey = k
 			oldestGen = st.lastSeen
-			first = false
+			found = true
 		}
 	}
-	if !first {
-		delete(c.treeState, oldestKey)
+	if !found {
+		return false
 	}
+	delete(c.treeState, oldestKey)
+	return true
 }
 
 func (c *Client) syncOnce() {
@@ -355,9 +376,6 @@ func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth in
 		c.treeState = make(map[string]cachedTreeSnapshot)
 	}
 	existing, hadExisting := c.treeState[canonKey]
-	if !hadExisting && len(c.treeState) >= maxTreeStateEntries {
-		c.evictOldestTreeStateLocked()
-	}
 	switch {
 	case hadExisting && existing.seq > root.Seq:
 		existing.lastSeen = gen

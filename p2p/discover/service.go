@@ -45,6 +45,7 @@ const (
 	inboundBondPerIPRate          = 2.0
 	inboundBondPerIPBurst         = 4.0
 	maxInboundPingIPLimiters      = 4096
+	maxInboundPingEvictScan       = 32
 	inboundPingIPLimiterTTL       = 5 * time.Minute
 )
 
@@ -85,6 +86,9 @@ type Service struct {
 	inboundBondGlobal pingRateBucket
 	inboundPongPerIP  map[string]*pingRateBucket
 	inboundBondPerIP  map[string]*pingRateBucket
+
+	// sendPingFn is an optional test override for s.conn.SendPing.
+	sendPingFn func(target *net.UDPAddr, localEP, remoteEP *discoverpb.Endpoint, networkID int32) error
 }
 
 // pendingPing tracks an outbound ping waiting for a pong response.
@@ -93,6 +97,8 @@ type pendingPing struct {
 	ip          net.IP
 	port        int
 	inboundBond bool
+	activeSends int  // concurrent SendPing calls sharing this pending entry
+	succeeded   bool // true once at least one SendPing completed without local error
 }
 
 type pingRateBucket struct {
@@ -415,6 +421,9 @@ func (s *Service) readLoop() {
 				continue
 			}
 		}
+		if n < 2 || n >= MaxDiscoveryPacketSize {
+			continue
+		}
 		select {
 		case s.packetSem <- struct{}{}:
 		case <-s.quit:
@@ -540,8 +549,7 @@ func (s *Service) handlePacket(data []byte, from *net.UDPAddr) {
 		}
 
 		if !s.isBonded(from.IP, from.Port) {
-			now := time.Now()
-			if !s.allowUnbondedInboundPong(from.IP, now) {
+			if !s.allowUnbondedInboundPong(from.IP) {
 				return
 			}
 			// Reply with pong echoing our own networkID (java-tron Pong.Echo = networkId).
@@ -553,7 +561,7 @@ func (s *Service) handlePacket(data []byte, from *net.UDPAddr) {
 			// Verify source address reachability with a reverse Ping->Pong bond
 			// under dedicated inbound-bond rate and capacity budgets so spoofed
 			// inbound Pings cannot starve outbound discovery or amplify reflection.
-			if s.allowInboundBondPing(from.IP, now) {
+			if s.allowInboundBondPing(from.IP) {
 				_, _ = s.sendPingAndTrackOpts(from, endpointFromUDPAddr(from), true, nil)
 			}
 			return
@@ -815,6 +823,10 @@ func refillPingBucket(b *pingRateBucket, now time.Time, rate, burst float64) {
 		b.lastTick = now
 		return
 	}
+	if now.Before(b.lastTick) {
+		// Never move lastTick backwards on out-of-order timestamps.
+		return
+	}
 	if dt := now.Sub(b.lastTick).Seconds(); dt > 0 {
 		b.tokens += dt * rate
 		if b.tokens > burst {
@@ -824,44 +836,68 @@ func refillPingBucket(b *pingRateBucket, now time.Time, rate, burst float64) {
 	b.lastTick = now
 }
 
-func prunePingIPLimitersLocked(m map[string]*pingRateBucket, now time.Time) {
+// evictPingIPLimiterSampleLocked bounds per-admission eviction work to
+// maxInboundPingEvictScan entries so random-IP floods cannot trigger O(N) map scans.
+func evictPingIPLimiterSampleLocked(m map[string]*pingRateBucket, now time.Time) {
+	cutoff := now.Add(-inboundPingIPLimiterTTL)
+	scanned := 0
+	evicted := false
+	var oldestKey string
+	var oldestTick time.Time
+	for k, b := range m {
+		scanned++
+		if b.lastTick.Before(cutoff) {
+			delete(m, k)
+			evicted = true
+		} else if oldestKey == "" || b.lastTick.Before(oldestTick) {
+			oldestKey = k
+			oldestTick = b.lastTick
+		}
+		if scanned >= maxInboundPingEvictScan {
+			break
+		}
+	}
+	if !evicted && len(m) >= maxInboundPingIPLimiters && oldestKey != "" {
+		delete(m, oldestKey)
+	}
+}
+
+func pruneExpiredPingIPLimitersLocked(m map[string]*pingRateBucket, now time.Time) {
 	cutoff := now.Add(-inboundPingIPLimiterTTL)
 	for k, b := range m {
 		if b.lastTick.Before(cutoff) {
 			delete(m, k)
 		}
 	}
-	if len(m) >= maxInboundPingIPLimiters {
-		var oldestKey string
-		var oldestTick time.Time
-		for k, b := range m {
-			if oldestKey == "" || b.lastTick.Before(oldestTick) {
-				oldestKey = k
-				oldestTick = b.lastTick
-			}
-		}
-		if oldestKey != "" {
-			delete(m, oldestKey)
-		}
-	}
 }
 
-func (s *Service) allowUnbondedInboundPong(ip net.IP, now time.Time) bool {
-	return s.allowInboundLimit(ip, now, true)
+func (s *Service) allowUnbondedInboundPong(ip net.IP) bool {
+	return s.allowInboundLimit(ip, true)
 }
 
-func (s *Service) allowInboundBondPing(ip net.IP, now time.Time) bool {
-	return s.allowInboundLimit(ip, now, false)
+func (s *Service) allowInboundBondPing(ip net.IP) bool {
+	return s.allowInboundLimit(ip, false)
 }
 
-func (s *Service) allowInboundLimit(ip net.IP, now time.Time, isPong bool) bool {
+func (s *Service) allowInboundLimit(ip net.IP, isPong bool) bool {
 	if ip == nil {
 		return false
 	}
-	ipKey := ip.String()
 	s.inboundLimitMu.Lock()
 	defer s.inboundLimitMu.Unlock()
+	return s.allowInboundLimitLocked(ip, time.Now(), isPong)
+}
 
+func (s *Service) allowInboundLimitAt(ip net.IP, now time.Time, isPong bool) bool {
+	if ip == nil {
+		return false
+	}
+	s.inboundLimitMu.Lock()
+	defer s.inboundLimitMu.Unlock()
+	return s.allowInboundLimitLocked(ip, now, isPong)
+}
+
+func (s *Service) allowInboundLimitLocked(ip net.IP, now time.Time, isPong bool) bool {
 	var global *pingRateBucket
 	var perIP map[string]*pingRateBucket
 	var gRate, gBurst, ipRate, ipBurst float64
@@ -883,18 +919,25 @@ func (s *Service) allowInboundLimit(ip net.IP, now time.Time, isPong bool) bool 
 		ipRate, ipBurst = inboundBondPerIPRate, inboundBondPerIPBurst
 	}
 
+	// Check global budget FIRST before touching or pruning perIP so random-IP
+	// floods under global saturation are rejected in O(1) with zero map churn.
 	refillPingBucket(global, now, gRate, gBurst)
+	if global.tokens < 1.0 {
+		return false
+	}
+
+	ipKey := ip.String()
 	ipB := perIP[ipKey]
 	if ipB == nil {
 		if len(perIP) >= maxInboundPingIPLimiters {
-			prunePingIPLimitersLocked(perIP, now)
+			evictPingIPLimiterSampleLocked(perIP, now)
 		}
 		ipB = &pingRateBucket{tokens: ipBurst, lastTick: now}
 		perIP[ipKey] = ipB
 	} else {
 		refillPingBucket(ipB, now, ipRate, ipBurst)
 	}
-	if ipB.tokens < 1.0 || global.tokens < 1.0 {
+	if ipB.tokens < 1.0 {
 		return false
 	}
 	ipB.tokens -= 1.0
@@ -922,9 +965,10 @@ func (s *Service) sendPingAndTrack(target *net.UDPAddr, remoteEP *discoverpb.End
 
 // sendPingAndTrackOpts atomically admits pendingPings (and an optional bucket
 // replacement entry) under partitioned inbound-bond vs outbound budgets, sends
-// the UDP Ping, and rolls back newly inserted entries if the local send fails.
+// the UDP Ping, and rolls back newly inserted entries if the local send fails
+// without clobbering concurrent overlapping sends or replacement probes.
 func (s *Service) sendPingAndTrackOpts(target *net.UDPAddr, remoteEP *discoverpb.Endpoint, inboundBond bool, replacement *Node) (bool, error) {
-	if s.conn == nil || target == nil || target.IP == nil {
+	if (s.conn == nil && s.sendPingFn == nil) || target == nil || target.IP == nil {
 		return false, nil
 	}
 	key := addrKey(target.IP, target.Port)
@@ -932,14 +976,14 @@ func (s *Service) sendPingAndTrackOpts(target *net.UDPAddr, remoteEP *discoverpb
 		return false, nil
 	}
 	now := time.Now()
-	var insertedPing *pendingPing
+	var entry *pendingPing
 	var insertedRepl bool
 
 	s.pendingPingsMu.Lock()
 	if s.pendingPings == nil {
 		s.pendingPings = make(map[string]*pendingPing)
 	}
-	_, pingExists := s.pendingPings[key]
+	existingPing, pingExists := s.pendingPings[key]
 	if !pingExists {
 		if len(s.pendingPings) >= maxPendingPings {
 			s.pendingPingsMu.Unlock()
@@ -971,27 +1015,48 @@ func (s *Service) sendPingAndTrackOpts(target *net.UDPAddr, remoteEP *discoverpb
 	if !pingExists {
 		// Preserve the original sentAt for an already-pending ping so repeated
 		// pings cannot defer dead-node eviction or block bucket replacement.
-		insertedPing = &pendingPing{
+		entry = &pendingPing{
 			sentAt:      now,
 			ip:          target.IP,
 			port:        target.Port,
 			inboundBond: inboundBond,
+			activeSends: 1,
 		}
-		s.pendingPings[key] = insertedPing
+		s.pendingPings[key] = entry
+	} else {
+		entry = existingPing
+		if entry.activeSends == 0 {
+			// A pre-existing idle entry is already live (sent earlier or installed
+			// directly by a caller) and must not be rolled back by a failed re-ping.
+			entry.succeeded = true
+		}
+		entry.activeSends++
 	}
 	s.pendingPingsMu.Unlock()
 
-	if err := s.conn.SendPing(target, s.localEndpoint(), remoteEP, s.networkID); err != nil {
-		if insertedPing != nil || insertedRepl {
-			s.pendingPingsMu.Lock()
-			if insertedPing != nil && s.pendingPings[key] == insertedPing {
-				delete(s.pendingPings, key)
-			}
-			if insertedRepl && s.pendingReplacements[key] == replacement {
-				delete(s.pendingReplacements, key)
-			}
-			s.pendingPingsMu.Unlock()
+	var err error
+	if s.sendPingFn != nil {
+		err = s.sendPingFn(target, s.localEndpoint(), remoteEP, s.networkID)
+	} else {
+		err = s.conn.SendPing(target, s.localEndpoint(), remoteEP, s.networkID)
+	}
+
+	s.pendingPingsMu.Lock()
+	entry.activeSends--
+	if err == nil {
+		entry.succeeded = true
+	} else {
+		if insertedRepl && s.pendingReplacements[key] == replacement {
+			delete(s.pendingReplacements, key)
 		}
+		// Only remove pendingPings[key] if this entry was never successfully sent,
+		// no overlapping send is still in flight, and no replacement depends on it.
+		if s.pendingPings[key] == entry && !entry.succeeded && entry.activeSends == 0 && s.pendingReplacements[key] == nil {
+			delete(s.pendingPings, key)
+		}
+	}
+	s.pendingPingsMu.Unlock()
+	if err != nil {
 		return false, err
 	}
 	return true, nil
@@ -1054,10 +1119,10 @@ func (s *Service) evictTimedOutPings() {
 
 	s.inboundLimitMu.Lock()
 	if len(s.inboundPongPerIP) > 0 {
-		prunePingIPLimitersLocked(s.inboundPongPerIP, now)
+		pruneExpiredPingIPLimitersLocked(s.inboundPongPerIP, now)
 	}
 	if len(s.inboundBondPerIP) > 0 {
-		prunePingIPLimitersLocked(s.inboundBondPerIP, now)
+		pruneExpiredPingIPLimitersLocked(s.inboundBondPerIP, now)
 	}
 	s.inboundLimitMu.Unlock()
 

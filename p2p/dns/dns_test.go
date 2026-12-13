@@ -519,3 +519,101 @@ func TestWalkSubtreeTruncationDoesNotFreezeIncompleteSnapshot(t *testing.T) {
 		t.Fatal("expected rollback rejection after truncated seq=5")
 	}
 }
+
+// NET-36 multi-root: Traversing root 1 across > maxTreeStateEntries child trees
+// in syncOnce() must never evict a later-visited configured root (root 2) before
+// root 2's rollback check executes.
+func TestMultiRootSyncOnceProtectsLaterConfiguredRootFromEviction(t *testing.T) {
+	privRoot1, err := ethcrypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	privRoot2, err := ethcrypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root1Domain := "zzz-root1.trondisco.test"
+	root2Domain := "aaa-root2.trondisco.test" // lexically smaller than root1 to trigger worst-case tie-break
+	root1URL := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&privRoot1.PublicKey)) + "@" + root1Domain
+	root2URL := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&privRoot2.PublicKey)) + "@" + root2Domain
+
+	emptyBranch := BranchPrefix
+	emptyHash := EntryHash(emptyBranch)
+	ep1 := &corepb.Endpoint{Address: []byte("198.51.100.1"), Port: 18888, NodeId: make([]byte, 64)}
+	ep2 := &corepb.Endpoint{Address: []byte("198.51.100.2"), Port: 18888, NodeId: make([]byte, 64)}
+	r1Nodes := makeNodesRecord(t, ep1)
+	r1NodesHash := EntryHash(r1Nodes)
+	r2Nodes := makeNodesRecord(t, ep2)
+	r2NodesHash := EntryHash(r2Nodes)
+
+	res := mockTXTResolver{
+		r1NodesHash + "." + root1Domain: {r1Nodes},
+		emptyHash + "." + root1Domain:   {emptyBranch},
+		r2NodesHash + "." + root2Domain: {r2Nodes},
+		emptyHash + "." + root2Domain:   {emptyBranch},
+	}
+
+	client := NewClient([]string{root1URL, root2URL}, false, nil)
+	client.resolver = res
+
+	// Initial sync establishes root2 at seq=50.
+	res[root1Domain] = []string{makeSignedRootRecord(t, privRoot1, r1NodesHash, emptyHash, 1)}
+	res[root2Domain] = []string{makeSignedRootRecord(t, privRoot2, r2NodesHash, emptyHash, 50)}
+	client.syncOnce()
+
+	// Now run 4 syncOnce rounds where root1 links to 30 fresh child trees each round
+	// (120 distinct children total > maxTreeStateEntries=64), and in round 3 root2
+	// fails transiently while root1 continues rotating 30 more children.
+	childID := 0
+	for round := 2; round <= 5; round++ {
+		var linkHashes []string
+		for k := 0; k < 30; k++ {
+			childID++
+			privC, err := ethcrypto.GenerateKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cDomain := fmt.Sprintf("child-%03d.trondisco.test", childID)
+			cURL := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&privC.PublicKey)) + "@" + cDomain
+			epC := &corepb.Endpoint{
+				Address: []byte(fmt.Sprintf("198.51.%d.%d", (childID/250)+10, (childID%250)+1)),
+				Port:    18888,
+				NodeId:  make([]byte, 64),
+			}
+			cNodes := makeNodesRecord(t, epC)
+			cNodesHash := EntryHash(cNodes)
+			res[cDomain] = []string{makeSignedRootRecord(t, privC, cNodesHash, emptyHash, 1)}
+			res[cNodesHash+"."+cDomain] = []string{cNodes}
+			res[emptyHash+"."+cDomain] = []string{emptyBranch}
+			cLinkHash := EntryHash(cURL)
+			res[cLinkHash+"."+root1Domain] = []string{cURL}
+			linkHashes = append(linkHashes, cLinkHash)
+		}
+		lBranch := BranchPrefix + strings.Join(linkHashes, ",")
+		lBranchHash := EntryHash(lBranch)
+		res[lBranchHash+"."+root1Domain] = []string{lBranch}
+		res[root1Domain] = []string{makeSignedRootRecord(t, privRoot1, r1NodesHash, lBranchHash, int32(round))}
+
+		if round == 4 {
+			// Simulate transient root2 outage during round 4 so root2.lastSeen lags.
+			delete(res, root2Domain)
+		} else {
+			res[root2Domain] = []string{makeSignedRootRecord(t, privRoot2, r2NodesHash, emptyHash, 50)}
+		}
+		client.syncOnce()
+	}
+
+	// treeState must remain bounded at maxTreeStateEntries while preserving root2's seq=50 watermark.
+	client.mu.Lock()
+	totalLen := len(client.treeState)
+	client.mu.Unlock()
+	if totalLen > maxTreeStateEntries {
+		t.Fatalf("len(treeState) = %d, want <= %d", totalLen, maxTreeStateEntries)
+	}
+
+	// Attempt rollback on root2 (seq 49 < 50): must be rejected!
+	res[root2Domain] = []string{makeSignedRootRecord(t, privRoot2, r2NodesHash, emptyHash, 49)}
+	if _, err := client.SyncTree(context.Background(), root2URL); err == nil {
+		t.Fatal("expected rollback rejection on configured root2 after root1 rotated > maxTreeStateEntries children")
+	}
+}

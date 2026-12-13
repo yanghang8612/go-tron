@@ -46,8 +46,14 @@ func TestWriteBudgetPerPeerAndGlobalEviction(t *testing.T) {
 	defer pa.Stop()
 	defer pb.Stop()
 
-	pa.Send(MsgBlock, bytes.Repeat([]byte{'x'}, 400))
-	pb.Send(MsgBlock, bytes.Repeat([]byte{'y'}, 1200))
+	if !pa.TrySend(MsgBlock, bytes.Repeat([]byte{'x'}, 400)) {
+		t.Fatal("expected smaller-backlog peer-a TrySend to succeed")
+	}
+	// Self-eviction on global writeBudget exhaustion must return false from TrySend
+	// while still closing worst offender pb.
+	if pb.TrySend(MsgBlock, bytes.Repeat([]byte{'y'}, 1200)) {
+		t.Fatal("expected self-evicted peer-b TrySend to return false on global budget exhaustion")
+	}
 
 	deadline = time.Now().Add(time.Second)
 	for time.Now().Before(deadline) && !pb.IsClosed() {
@@ -58,6 +64,38 @@ func TestWriteBudgetPerPeerAndGlobalEviction(t *testing.T) {
 	}
 	if pa.IsClosed() {
 		t.Fatal("expected smaller-backlog peer-a to remain open after evicting worst offender")
+	}
+
+	// 3. Same self-eviction guarantee for TrySendPrepared on global writeBudget exhaustion.
+	budgetPrep := newWriteBudget(2000, 1500)
+	c1a, c2a := net.Pipe()
+	c1b, c2b := net.Pipe()
+	defer c2a.Close()
+	defer c2b.Close()
+	ppa := NewPeer(c1a, "prep-a", false, &testHandler{})
+	ppb := NewPeer(c1b, "prep-b", false, &testHandler{})
+	ppa.budget = budgetPrep
+	ppb.budget = budgetPrep
+	ppa.Start()
+	ppb.Start()
+	defer ppa.Stop()
+	defer ppb.Stop()
+
+	if !ppa.TrySendPrepared(NewPreparedMsg(MsgBlock, bytes.Repeat([]byte{'x'}, 400))) {
+		t.Fatal("expected smaller-backlog prep-a TrySendPrepared to succeed")
+	}
+	if ppb.TrySendPrepared(NewPreparedMsg(MsgBlock, bytes.Repeat([]byte{'y'}, 1200))) {
+		t.Fatal("expected self-evicted prep-b TrySendPrepared to return false on global budget exhaustion")
+	}
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && !ppb.IsClosed() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !ppb.IsClosed() {
+		t.Fatal("expected worst-offender prep-b exceeding global writeBudget to be closed")
+	}
+	if ppa.IsClosed() {
+		t.Fatal("expected smaller-backlog prep-a to remain open after evicting worst offender")
 	}
 }
 

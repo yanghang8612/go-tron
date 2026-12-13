@@ -81,6 +81,12 @@ func probeStatusCtx(
 		return nil, err
 	}
 	defer conn.Close()
+	// Abort post-connect STATUS WriteMsg/ReadMsgLimit immediately when ctx is
+	// cancelled (e.g. during Server.Stop) instead of waiting out the 2s deadline.
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+	defer stopCancel()
 	_ = conn.SetDeadline(deadline)
 
 	req := BuildStatusMessageWithVersion(localEP, networkID, version, maxConn, curConn)

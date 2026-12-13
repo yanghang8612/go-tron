@@ -366,13 +366,26 @@ func TestDiscoveryAddDiscoveredPeerNonBlockingAndPromptShutdown(t *testing.T) {
 	discSvc.AddBootstrap(addrs)
 	udpWG.Wait()
 
-	// Wait until all 72 MsgPong handlers have invoked onNewPeer -> AddDiscoveredPeer.
+	// Wait until all 72 MsgPong handlers have invoked onNewPeer -> AddDiscoveredPeer
+	// AND tarpitted TCP handshakes have actually been accepted on the tarpit listeners.
 	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && discoveredCount.Load() < tarpitCount {
+	for time.Now().Before(deadline) {
+		acceptedMu.Lock()
+		nAcc := len(acceptedConns)
+		acceptedMu.Unlock()
+		if discoveredCount.Load() >= tarpitCount && nAcc > 0 {
+			break
+		}
 		time.Sleep(5 * time.Millisecond)
 	}
 	if got := discoveredCount.Load(); got < tarpitCount {
 		t.Fatalf("discoveredCount = %d, want %d (packetSem workers blocked!)", got, tarpitCount)
+	}
+	acceptedMu.Lock()
+	acceptedNow := len(acceptedConns)
+	acceptedMu.Unlock()
+	if acceptedNow == 0 {
+		t.Fatal("expected tarpit listeners to have accepted outbound TCP handshakes before Stop")
 	}
 
 	// While tarpitted TCP handshakes are in flight, UDP Ping/Pong on discSvc must
@@ -476,7 +489,25 @@ func TestServerStopCancelsSeedCachedAndMaintainDials(t *testing.T) {
 	}
 	// Trigger maintainPeers as well so all 4 outbound dial sources are in flight.
 	srv.maintainPeers()
-	time.Sleep(50 * time.Millisecond)
+	waitDeadline := time.Now().Add(2 * time.Second)
+	var acceptedHang int
+	var activeWorkers int
+	for time.Now().Before(waitDeadline) {
+		hangMu.Lock()
+		acceptedHang = len(hangConns)
+		hangMu.Unlock()
+		srv.dialMu.Lock()
+		activeWorkers = srv.dialWorkers
+		srv.dialMu.Unlock()
+		if acceptedHang > 0 && activeWorkers > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if acceptedHang == 0 || activeWorkers == 0 {
+		t.Fatalf("expected active dial workers and accepted hang handshake before Stop (accepted=%d workers=%d)",
+			acceptedHang, activeWorkers)
+	}
 
 	stopStart := time.Now()
 	if err := srv.Stop(); err != nil {
@@ -492,5 +523,131 @@ func TestServerStopCancelsSeedCachedAndMaintainDials(t *testing.T) {
 	srv.dialMu.Unlock()
 	if remainingWorkers != 0 || remainingQueue != 0 {
 		t.Fatalf("lingering dial state after Stop: workers=%d queue=%d", remainingWorkers, remainingQueue)
+	}
+}
+
+// NET-35 barrier: Stopping Server after Listen binds the socket but before
+// Start publishes s.listener must wait until Start closes ln so an immediate
+// rebind on the exact bound address succeeds as soon as Stop returns.
+func TestServerStopBetweenListenBindAndPublishClosesListenerBeforeReturn(t *testing.T) {
+	bound := make(chan string, 1)
+	releaseListen := make(chan struct{})
+
+	srv := NewServer(ServerConfig{ListenAddr: "127.0.0.1:0"}, &testHandler{})
+	srv.afterListen = func(ln net.Listener) {
+		bound <- ln.Addr().String()
+		<-releaseListen
+	}
+
+	startErr := make(chan error, 1)
+	go func() {
+		startErr <- srv.Start()
+	}()
+
+	var boundAddr string
+	select {
+	case boundAddr = <-bound:
+	case <-time.After(time.Second):
+		t.Fatal("Start never bound listener")
+	}
+
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- srv.Stop()
+	}()
+
+	// Stop must wait for Start to exit the bind-to-publish window and close ln.
+	select {
+	case err := <-stopDone:
+		t.Fatalf("Stop returned prematurely before Start closed bound listener (err=%v)", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(releaseListen)
+	select {
+	case err := <-stopDone:
+		if err != nil {
+			t.Fatalf("Stop failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not finish after releasing Start")
+	}
+	select {
+	case err := <-startErr:
+		if !errors.Is(err, ErrServerStopped) {
+			t.Fatalf("Start = %v, want ErrServerStopped", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Start did not finish")
+	}
+
+	// Immediate rebind on the exact same address must succeed with zero address-in-use window.
+	rebind, err := net.Listen("tcp4", boundAddr)
+	if err != nil {
+		t.Fatalf("immediate rebind on %s failed after Stop returned: %v", boundAddr, err)
+	}
+	_ = rebind.Close()
+}
+
+// NET-05/38 + NodeDetector: When NodeDetectEnable is true and a STATUS (0xFC)
+// probe is accepted by a socket that never replies, Server.Stop() must cancel
+// the post-connect probe immediately (< 500ms) instead of waiting out the 2s deadline.
+func TestServerStopCancelsInFlightNodeDetectorStatusProbePromptly(t *testing.T) {
+	statusTarpit, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeAccepted := make(chan struct{})
+	var acceptOnce sync.Once
+	var tarpitMu sync.Mutex
+	var tarpitConns []net.Conn
+	defer func() {
+		_ = statusTarpit.Close()
+		tarpitMu.Lock()
+		for _, c := range tarpitConns {
+			_ = c.Close()
+		}
+		tarpitMu.Unlock()
+	}()
+	go func() {
+		for {
+			c, err := statusTarpit.Accept()
+			if err != nil {
+				return
+			}
+			tarpitMu.Lock()
+			tarpitConns = append(tarpitConns, c)
+			tarpitMu.Unlock()
+			acceptOnce.Do(func() { close(probeAccepted) })
+		}
+	}()
+
+	srv := NewServer(ServerConfig{
+		ListenAddr:           "127.0.0.1:0",
+		MaxPeers:             10,
+		NetworkID:            11111,
+		NodeDetectEnable:     true,
+		BootstrapNodes:       []string{statusTarpit.Addr().String()},
+		DialThrottleInterval: -1,
+	}, &testHandler{})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait until NodeDetector actually connected to statusTarpit and entered
+	// post-connect STATUS WriteMsg/ReadMsgLimit.
+	select {
+	case <-probeAccepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("NodeDetector never connected to statusTarpit")
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	stopStart := time.Now()
+	if err := srv.Stop(); err != nil {
+		t.Fatalf("Server.Stop failed: %v", err)
+	}
+	if elapsed := time.Since(stopStart); elapsed > 500*time.Millisecond {
+		t.Fatalf("Server.Stop took %v waiting on post-connect STATUS probe, want < 500ms", elapsed)
 	}
 }
