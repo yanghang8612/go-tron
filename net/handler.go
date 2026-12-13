@@ -453,6 +453,8 @@ type TronHandler struct {
 	testAfterHedgeClearBeforeOfferRestore atomic.Pointer[func(tcommon.Hash)]
 	testBeforeHedgeSend                   atomic.Pointer[func(tcommon.Hash)]
 	testAfterHedgeSendBeforeSettle        atomic.Pointer[func(tcommon.Hash)]
+	testBeforeAdvIngressToken             atomic.Pointer[func(*p2p.Peer)]
+	testAfterCompleteCollectBeforeClear   atomic.Pointer[func(tcommon.Hash)]
 	testAfterPeriodicSnapshot             func()
 	testPbftNow                           func() time.Time
 	testDisableGenesisCache               bool
@@ -3403,6 +3405,9 @@ func (h *TronHandler) completeNextBlockFetchWithAcquired(hash tcommon.Hash, acqu
 		}
 	}
 	h.fetchBlockMu.Unlock()
+	if hook := h.testAfterCompleteCollectBeforeClear.Load(); hook != nil && *hook != nil {
+		(*hook)(hash)
+	}
 	for p := range peerSet {
 		if seqs := peerSeqs[p]; len(seqs) > 0 {
 			h.clearPeerAdvRequestForSeqs(p, hash, seqs)
@@ -5509,6 +5514,9 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 	// (before decode, rate-limiting, validation, and receive bookkeeping) so a
 	// delayed pre-send INV can always be ordered accurately against concurrent
 	// hedge dispatch acceptance.
+	if hook := h.testBeforeAdvIngressToken.Load(); hook != nil && *hook != nil {
+		(*hook)(peer)
+	}
 	ingressToken := ps.nextAdvOrderToken()
 	inv, err := decodeInventory(payload)
 	if err != nil {
