@@ -562,10 +562,14 @@ func TestConformance_DiffCCatchesUnapprovedDPStrings(t *testing.T) {
 			t.Fatal(err)
 		}
 		mixSeed := Seed{
-			Schema:           SchemaVersion,
-			StartHeight:      100,
-			DynamicProps:     map[string]int64{"witness_pay_per_block": 32_000_000, "energy_fee": 100},
-			DynamicPropsHex:  map[string]string{"raw_bitmap": "ff"},
+			Schema:       SchemaVersion,
+			StartHeight:  100,
+			DynamicProps: map[string]int64{"witness_pay_per_block": 32_000_000, "energy_fee": 100},
+			DynamicPropsHex: map[string]string{
+				"active_default_operations": hex.EncodeToString([]byte("ops")),
+				"available_contract_type":   hex.EncodeToString([]byte("types")),
+				"raw_bitmap":                "ff",
+			},
 			Accounts:         []SeedAccount{{Address: mixWitnessHex, Balance: 1000, AccountType: 0}},
 			ClosureAddresses: []string{mixWitnessHex},
 		}
@@ -591,6 +595,8 @@ func TestConformance_DiffCCatchesUnapprovedDPStrings(t *testing.T) {
 		if err := json.Unmarshal(origDiagC, &diagObj); err != nil {
 			t.Fatal(err)
 		}
+		// Omit dpStringsEncoding so this fixture genuinely exercises an unversioned legacy oracle.
+		delete(diagObj, "dpStringsEncoding")
 		var dpStrs map[string]string
 		if err := json.Unmarshal(diagObj["dpStrings"], &dpStrs); err != nil {
 			t.Fatal(err)
@@ -685,8 +691,78 @@ func TestConformance_DiffCCatchesUnapprovedDPStrings(t *testing.T) {
 		if diffs := diffC(
 			makeVersionedDiag(dpStringsEncodingVersion, map[string]string{"plain": "ok"}),
 			makeVersionedDiag("future-v2", map[string]string{"plain": "ok"}),
-		); len(diffs) != 1 || diffs[0].Field != "dpStrings:plain" {
-			t.Fatalf("unknown encoding version must fail closed on all keys, got %+v", diffs)
+		); len(diffs) != 2 || diffs[0].Field != "dpStrings:plain" || diffs[1].Field != "dpStringsEncoding" {
+			t.Fatalf("unknown encoding version must fail closed with dpStringsEncoding + keys, got %+v", diffs)
+		}
+
+		// Malformed dpStringsEncoding (null, "", numbers, objects, arrays, booleans)
+		// and mismatched unknown versions MUST emit a top-level dpStringsEncoding
+		// diff even when dpStrings is completely empty; null dpStrings map values
+		// across versions must also fail closed.
+		makeRawEncodingDiag := func(encRaw json.RawMessage, dpStringsRaw json.RawMessage) json.RawMessage {
+			m := map[string]json.RawMessage{
+				"accounts":  json.RawMessage(`{}`),
+				"dp":        json.RawMessage(`{"energy_fee":100}`),
+				"dpStrings": dpStringsRaw,
+			}
+			if len(encRaw) > 0 {
+				m["dpStringsEncoding"] = encRaw
+			}
+			raw, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return raw
+		}
+		validEnc := json.RawMessage(`"` + dpStringsEncodingVersion + `"`)
+		for _, tc := range []struct {
+			name   string
+			badEnc json.RawMessage
+		}{
+			{"null_encoding", json.RawMessage(`null`)},
+			{"empty_string_encoding", json.RawMessage(`""`)},
+			{"number_encoding", json.RawMessage(`123`)},
+			{"object_encoding", json.RawMessage(`{}`)},
+			{"array_encoding", json.RawMessage(`[]`)},
+			{"bool_encoding", json.RawMessage(`true`)},
+			{"unknown_string_encoding", json.RawMessage(`"future-v2"`)},
+		} {
+			// Must emit dpStringsEncoding diff even with empty dpStrings `{}`!
+			diffs := diffC(
+				makeRawEncodingDiag(validEnc, json.RawMessage(`{}`)),
+				makeRawEncodingDiag(tc.badEnc, json.RawMessage(`{}`)),
+			)
+			if len(diffs) != 1 || diffs[0].Field != "dpStringsEncoding" {
+				t.Fatalf("%s (empty dpStrings): diffC = %+v, want sole dpStringsEncoding diff", tc.name, diffs)
+			}
+			// Reverse direction must also fail closed.
+			revDiffs := diffC(
+				makeRawEncodingDiag(tc.badEnc, json.RawMessage(`{}`)),
+				makeRawEncodingDiag(validEnc, json.RawMessage(`{}`)),
+			)
+			if len(revDiffs) != 1 || revDiffs[0].Field != "dpStringsEncoding" {
+				t.Fatalf("%s reverse (empty dpStrings): diffC = %+v, want sole dpStringsEncoding diff", tc.name, revDiffs)
+			}
+		}
+		// Both sides malformed ("dpStringsEncoding": null) must still fail closed.
+		if diffs := diffC(
+			makeRawEncodingDiag(json.RawMessage(`null`), json.RawMessage(`{}`)),
+			makeRawEncodingDiag(json.RawMessage(`null`), json.RawMessage(`{}`)),
+		); len(diffs) != 1 || diffs[0].Field != "dpStringsEncoding" {
+			t.Fatalf("both-null dpStringsEncoding = %+v, want sole dpStringsEncoding diff", diffs)
+		}
+		// Null value inside dpStrings across versions must fail closed (both directions).
+		for _, pair := range [][2]json.RawMessage{
+			{validEnc, nil},
+			{nil, validEnc},
+		} {
+			diffs := diffC(
+				makeRawEncodingDiag(pair[0], json.RawMessage(`{"k":null,"plain":"ok"}`)),
+				makeRawEncodingDiag(pair[1], json.RawMessage(`{"k":null,"plain":"ok"}`)),
+			)
+			if len(diffs) != 1 || diffs[0].Field != "dpStrings:k" {
+				t.Fatalf("cross-version null dpStrings value = %+v, want sole dpStrings:k diff", diffs)
+			}
 		}
 
 		// End-to-end ReplayRange regression: unversioned legacy oracle storing
@@ -775,6 +851,50 @@ func TestConformance_DiffCCatchesUnapprovedDPStrings(t *testing.T) {
 		}
 		if len(litRep.FirstFailure.FieldDiffs) != 1 || litRep.FirstFailure.FieldDiffs[0].Field != "dpStrings:raw_bitmap" {
 			t.Fatalf("expected sole unhandled dpStrings:raw_bitmap diff, got %+v", litRep.FirstFailure.FieldDiffs)
+		}
+
+		// End-to-end ReplayRange regression: malformed "dpStringsEncoding": null
+		// combined with allowlisted dp:energy_fee MUST fail closed with dpStringsEncoding
+		// even when dpStrings values themselves match.
+		nullEncObj := make(map[string]json.RawMessage, len(legacyLitObj)+1)
+		for k, v := range legacyLitObj {
+			nullEncObj[k] = v
+		}
+		nullEncObj["dpStringsEncoding"] = json.RawMessage(`null`)
+		nullEncDiag, err := json.Marshal(nullEncObj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nullOraclePath := filepath.Join(litDir, "oracle_null_enc.ndjson")
+		if err := WriteOracle(nullOraclePath, []OracleEntry{{
+			BlockNum: 100,
+			DigestB:  hex.EncodeToString(litDigestB[:]),
+			DiagC:    nullEncDiag,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		nullRep, err := ReplayRange(context.Background(), ReplayConfig{
+			RangeName:       "test-fail-closed-null-encoding",
+			SeedPath:        litSeedPath,
+			BlocksPath:      litBlocksPath,
+			OraclePath:      nullOraclePath,
+			AllowlistPath:   litAllowPath,
+			ActiveWitnesses: []tcommon.Address{mixWitness},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if nullRep.Passed {
+			t.Fatal("ReplayRange silently passed malformed \"dpStringsEncoding\": null with allowlisted dp:energy_fee")
+		}
+		var sawEncDiff bool
+		for _, fd := range nullRep.FirstFailure.FieldDiffs {
+			if fd.Field == "dpStringsEncoding" {
+				sawEncDiff = true
+			}
+		}
+		if !sawEncDiff {
+			t.Fatalf("expected unhandled dpStringsEncoding diff for null encoding, got %+v", nullRep.FirstFailure.FieldDiffs)
 		}
 	})
 }

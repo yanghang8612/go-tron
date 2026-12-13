@@ -566,6 +566,17 @@ func TestCrossReview_TxPoolForkPublicationWindowIntegration(t *testing.T) {
 		t.Fatalf("InsertBlock b1Fork: %v", err)
 	}
 
+	// Register release defer BEFORE launching switchFork so a barrier timeout
+	// or early error can never deadlock defer bc.Close().
+	released := false
+	releaseOnce := func() {
+		if !released {
+			released = true
+			close(releaseHooks)
+		}
+	}
+	defer releaseOnce()
+
 	// Trigger live switchFork on a goroutine; it will pause inside barrierHook
 	// right after publishing b2Fork (T+6s) and before pool.OnBlock runs.
 	switchErrCh := make(chan error, 1)
@@ -580,16 +591,6 @@ func TestCrossReview_TxPoolForkPublicationWindowIntegration(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for switchFork to reach fork-window barrier")
 	}
-
-	// Helper to ensure switchFork goroutine always unblocks on test failure.
-	released := false
-	releaseOnce := func() {
-		if !released {
-			released = true
-			close(releaseHooks)
-		}
-	}
-	defer releaseOnce()
 
 	if head := bc.CurrentBlock(); head.Hash() != b2Fork.Hash() || head.Timestamp() != baseMs+6_000 {
 		t.Fatalf("expected published replacement head b2Fork (T+6s), got #%d %x ts=%d",
@@ -978,6 +979,296 @@ func TestCrossReview_TxPoolTwoSwitchDelayedReorgRePushIntegration(t *testing.T) 
 	} {
 		if p.Get(txValid.Hash()) != nil {
 			t.Fatalf("%s: txValid not evicted after canonical C4 (T+15s)", name)
+		}
+	}
+}
+
+// TestCrossReview_TxPoolReusedDroppedBlockDelayedReorgRePushIntegration verifies
+// CHAIN-09 R5 P1-1 end-to-end on a real BlockChain + DPoS two-switch sequence
+// where Switch 2 reuses block A1 that was dropped in Switch 1:
+//  1. Insert A1 (#1, T+3s).
+//  2. Switch 1 (A1 -> B1, B2 at T+18s) delivers OnBlock(B1, B2) while pausing
+//     Switch 1's async ReorgRePush([A1], [B1, B2]).
+//  3. Switch 2 (B1, B2 -> A1, C2, C3 at T+9s) delivers OnBlock(A1) (setting
+//     lastHeadHash = A1) and pauses right BEFORE OnBlock(C2).
+//  4. Valid tx (exp=T+15s, ref=C3) is validated and admitted into default,
+//     maxSize, and maxBytes pools (NO WithCanonicalHeadTimeFunc).
+//  5. Delayed Switch-1 ReorgRePush([A1], [B1, B2]) resumes and finishes:
+//     seenHeadSet fences the stale B2 tip so head/headGen stay on A1, and
+//     txValid survives stale PruneExpired(T+18s), maxSize Add, and maxBytes Add.
+func TestCrossReview_TxPoolReusedDroppedBlockDelayedReorgRePushIntegration(t *testing.T) {
+	keys := make([]*ecdsa.PrivateKey, 3)
+	addrs := make([]tcommon.Address, 3)
+	witnesses := make([]params.GenesisWitness, 3)
+	accounts := make([]params.GenesisAccount, 3)
+	keyByAddr := make(map[tcommon.Address]*ecdsa.PrivateKey, 3)
+	for i := 0; i < 3; i++ {
+		k, err := crypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys[i] = k
+		addrs[i] = crypto.PubkeyToAddress(&k.PublicKey)
+		keyByAddr[addrs[i]] = k
+		witnesses[i] = params.GenesisWitness{Address: addrs[i], VoteCount: int64(100 - i), URL: "http://sr"}
+		accounts[i] = params.GenesisAccount{Address: addrs[i], Balance: 1_000_000_000}
+	}
+
+	interval := int64(params.BlockProducedInterval)
+	baseMs := (time.Now().UnixMilli()/interval)*interval - 30_000
+
+	diskdb := ethrawdb.NewMemoryDatabase()
+	genesis := &params.Genesis{
+		Config:    params.MainnetChainConfig,
+		Timestamp: baseMs,
+		Accounts:  accounts,
+		Witnesses: witnesses,
+		DynamicProperties: map[string]int64{
+			"maintenance_time_interval": 21_600_000,
+			"next_maintenance_time":     baseMs + 21_600_000,
+		},
+	}
+	if _, _, err := SetupGenesisBlock(diskdb, genesis); err != nil {
+		t.Fatal(err)
+	}
+	bc, err := NewBlockChain(diskdb, state.NewDatabase(diskdb), genesis.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Close()
+	bc.SetEngine(dpos.New(bc))
+
+	buildEmptySignedBlock := func(num int64, parent *types.Block, ts int64) *types.Block {
+		t.Helper()
+		slot := dpos.SlotForTime(ts, parent.Timestamp(), baseMs, false, 2)
+		if slot <= 0 {
+			t.Fatalf("invalid slot %d for block #%d ts=%d parentTs=%d", slot, num, ts, parent.Timestamp())
+		}
+		w := dpos.GetScheduledWitness(slot, parent.Timestamp(), baseMs, bc.ActiveWitnesses(), false, 2)
+		blk := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:         num,
+					Timestamp:      ts,
+					ParentHash:     parent.Hash().Bytes(),
+					WitnessAddress: w.Bytes(),
+					TxTrieRoot:     make([]byte, tcommon.HashLength),
+					Version:        params.BlockVersion,
+				},
+			},
+		})
+		if err := SignBlock(blk, keyByAddr[w]); err != nil {
+			t.Fatalf("SignBlock #%d: %v", num, err)
+		}
+		return blk
+	}
+
+	makeSignedTransfer := func(refBlock *types.Block, amount, ts, exp int64) *types.Transaction {
+		t.Helper()
+		param, err := anypb.New(&contractpb.TransferContract{
+			OwnerAddress: addrs[0].Bytes(),
+			ToAddress:    addrs[1].Bytes(),
+			Amount:       amount,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		refNum := refBlock.Number()
+		refHash := refBlock.Hash()
+		tx := types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				RefBlockBytes: []byte{byte(refNum >> 8), byte(refNum)},
+				RefBlockHash:  refHash[8:16],
+				Timestamp:     ts,
+				Expiration:    exp,
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_TransferContract,
+					Parameter: param,
+				}},
+			},
+		})
+		sig, err := crypto.Sign(tx.Hash().Bytes(), keys[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx.Proto().Signature = [][]byte{sig}
+		return tx
+	}
+
+	b0 := bc.CurrentBlock()
+	a1 := buildEmptySignedBlock(1, b0, baseMs+3_000)
+	b1 := buildEmptySignedBlock(1, b0, baseMs+12_000)
+	b2 := buildEmptySignedBlock(2, b1, baseMs+18_000)
+	c2 := buildEmptySignedBlock(2, a1, baseMs+6_000)
+	c3 := buildEmptySignedBlock(3, c2, baseMs+9_000)
+	c4 := buildEmptySignedBlock(4, c3, baseMs+15_000)
+
+	txValid := makeSignedTransfer(c3, 1_000, baseMs+9_000, baseMs+15_000)
+	txExtra := makeSignedTransfer(c3, 2_000, baseMs+9_000, baseMs+30_000)
+
+	var capClockNs atomic.Int64
+	capClockNs.Store(time.UnixMilli(baseMs + 20_000).UnixNano())
+	capNow := func() time.Time { return time.Unix(0, capClockNs.Load()) }
+
+	poolDefault := txpool.New()
+	poolMaxSize := txpool.New(txpool.WithMaxSize(1), txpool.WithNowFunc(capNow))
+	poolMaxBytes := txpool.New(txpool.WithMaxBytes(int64(proto.Size(txValid.Proto()))), txpool.WithNowFunc(capNow))
+	allPools := []*txpool.TxPool{poolDefault, poolMaxSize, poolMaxBytes}
+
+	// Barrier fires immediately BEFORE pool.OnBlock(c2) — AFTER pool.OnBlock(a1)
+	// has already run during Switch 2's flushDeferredForkHooks()!
+	inBeforeC2Window := make(chan struct{})
+	releaseBeforeC2 := make(chan struct{})
+	var c2BarrierOnce sync.Once
+	bc.AddBlockHook(func(blk *types.Block) {
+		if blk != nil && blk.Hash() == c2.Hash() {
+			c2BarrierOnce.Do(func() {
+				close(inBeforeC2Window)
+				<-releaseBeforeC2
+			})
+		}
+	})
+	for _, p := range allPools {
+		bc.AddBlockHook(p.OnBlock)
+	}
+
+	reorg1Captured := make(chan struct{})
+	releaseReorg1 := make(chan struct{})
+	reorg1Done := make(chan struct{})
+	var reorg1Once sync.Once
+	bc.AddReorgHook(func(dropped, applied []*types.Block) {
+		droppedCopy := append([]*types.Block(nil), dropped...)
+		appliedCopy := append([]*types.Block(nil), applied...)
+		if len(appliedCopy) > 0 && appliedCopy[len(appliedCopy)-1].Hash() == b2.Hash() {
+			reorg1Once.Do(func() {
+				close(reorg1Captured)
+				go func() {
+					defer close(reorg1Done)
+					<-releaseReorg1
+					for _, p := range allPools {
+						_ = p.ReorgRePush(droppedCopy, appliedCopy, bc.ValidateTransaction)
+					}
+				}()
+			})
+			return
+		}
+		go func() {
+			for _, p := range allPools {
+				_ = p.ReorgRePush(droppedCopy, appliedCopy, bc.ValidateTransaction)
+			}
+		}()
+	})
+
+	var releaseReorg1Once sync.Once
+	unblockReorg1 := func() { releaseReorg1Once.Do(func() { close(releaseReorg1) }) }
+	var releaseBeforeC2Once sync.Once
+	unblockBeforeC2 := func() { releaseBeforeC2Once.Do(func() { close(releaseBeforeC2) }) }
+	defer unblockBeforeC2()
+	defer unblockReorg1()
+
+	// 1. Insert A1 (T+3s).
+	if err := bc.InsertBlock(a1); err != nil {
+		t.Fatalf("InsertBlock a1: %v", err)
+	}
+	// 2. Switch 1: A1 -> B1, B2 (T+18s); capture and delay async ReorgRePush([A1], [B1, B2]).
+	if err := bc.InsertBlock(b1); err != nil {
+		t.Fatalf("InsertBlock b1: %v", err)
+	}
+	if err := bc.InsertBlock(b2); err != nil {
+		t.Fatalf("InsertBlock b2 (switch 1): %v", err)
+	}
+	select {
+	case <-reorg1Captured:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for switch-1 async ReorgRePush capture")
+	}
+
+	// 3. Stage C2 on reused A1 and trigger Switch 2 (B1, B2 -> A1, C2, C3 at T+9s),
+	//    pausing right BEFORE OnBlock(C2) (so OnBlock(A1) has already updated all pools to A1!).
+	if err := bc.InsertBlock(c2); err != nil {
+		t.Fatalf("InsertBlock c2: %v", err)
+	}
+	switch2ErrCh := make(chan error, 1)
+	go func() {
+		switch2ErrCh <- bc.InsertBlock(c3)
+	}()
+	select {
+	case <-inBeforeC2Window:
+	case err := <-switch2ErrCh:
+		t.Fatalf("InsertBlock c3 returned before C2 barrier: err=%v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for switch-2 pre-C2 barrier")
+	}
+
+	// 4. Validate and admit txValid (exp=T+15s) against published C3 (T+9s).
+	if err := bc.ValidateTransaction(txValid); err != nil {
+		t.Fatalf("ValidateTransaction(txValid) against C3: %v", err)
+	}
+	for _, p := range allPools {
+		if err := p.Add(txValid); err != nil {
+			t.Fatalf("pool.Add(txValid) before C2 hook: %v", err)
+		}
+	}
+
+	// 5. Resume delayed Switch-1 ReorgRePush([A1], [B1, B2]) while pools sit on reused A1!
+	unblockReorg1()
+	select {
+	case <-reorg1Done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for delayed switch-1 ReorgRePush")
+	}
+
+	// txValid MUST survive stale PruneExpired(T+18s), full maxSize Add, and full maxBytes Add.
+	for name, p := range map[string]*txpool.TxPool{
+		"default":  poolDefault,
+		"maxSize":  poolMaxSize,
+		"maxBytes": poolMaxBytes,
+	} {
+		if evicted := p.PruneExpired(baseMs + 18_000); evicted != 0 {
+			t.Fatalf("%s: stale PruneExpired(T+18s) evicted %d, want 0", name, evicted)
+		}
+		if p.Get(txValid.Hash()) == nil {
+			t.Fatalf("%s: txValid evicted by stale PruneExpired(T+18s)", name)
+		}
+	}
+	capClockNs.Store(time.UnixMilli(baseMs + 22_000).UnixNano())
+	if err := poolMaxSize.Add(txExtra); err != txpool.ErrPoolFull {
+		t.Fatalf("poolMaxSize.Add = %v, want ErrPoolFull", err)
+	}
+	if poolMaxSize.Get(txValid.Hash()) == nil {
+		t.Fatal("poolMaxSize sweep falsely evicted txValid")
+	}
+	if err := poolMaxBytes.Add(txExtra); err != txpool.ErrPoolFull {
+		t.Fatalf("poolMaxBytes.Add = %v, want ErrPoolFull", err)
+	}
+	if poolMaxBytes.Get(txValid.Hash()) == nil {
+		t.Fatal("poolMaxBytes sweep falsely evicted txValid")
+	}
+
+	// Finish Switch 2 hooks (C2, C3): txValid survives; C4 (T+15s) evicts it.
+	unblockBeforeC2()
+	if err := <-switch2ErrCh; err != nil {
+		t.Fatalf("InsertBlock c3 (switch 2): %v", err)
+	}
+	for name, p := range map[string]*txpool.TxPool{
+		"default":  poolDefault,
+		"maxSize":  poolMaxSize,
+		"maxBytes": poolMaxBytes,
+	} {
+		if p.Get(txValid.Hash()) == nil {
+			t.Fatalf("%s: txValid missing after OnBlock(C2, C3)", name)
+		}
+	}
+	if err := bc.InsertBlock(c4); err != nil {
+		t.Fatalf("InsertBlock c4: %v", err)
+	}
+	for name, p := range map[string]*txpool.TxPool{
+		"default":  poolDefault,
+		"maxSize":  poolMaxSize,
+		"maxBytes": poolMaxBytes,
+	} {
+		if p.Get(txValid.Hash()) != nil {
+			t.Fatalf("%s: txValid not evicted on C4 (T+15s)", name)
 		}
 	}
 }

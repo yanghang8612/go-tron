@@ -21,6 +21,7 @@ const (
 	poolFullOnDemandSweepInterval = time.Second
 	recentMinedGenSize            = 65536
 	recentMinedMaxBlockAge        = 10 * time.Minute
+	seenHeadHashCap               = 1024              // well above KhaosDB finality window; fences delayed ReorgRePush when forks reuse dropped blocks
 	minEpochTimestampMs           = 1_500_000_000_000 // ~2017-07-14; distinguishes real chain timestamps from synthetic test timestamps
 )
 
@@ -102,6 +103,9 @@ type TxPool struct {
 	lastHeadNum         uint64
 	lastHeadHash        tcommon.Hash
 	headGen             uint64
+	seenHeadRing        []tcommon.Hash
+	seenHeadPos         int
+	seenHeadSet         map[tcommon.Hash]struct{}
 	lastSweepAt         time.Time
 	nowFunc             func() time.Time
 	allowExchange       func() bool
@@ -415,15 +419,18 @@ func (pool *TxPool) ReorgRePush(dropped, applied []*types.Block, validateFn func
 	}
 	if newTip != nil {
 		pool.mu.Lock()
-		// Make head updates idempotent when the pool already reflects newTip, and
-		// guard against a delayed async ReorgRePush goroutine clobbering an
-		// unrelated canonical branch or bumping headGen spuriously.
+		// Fence delayed async ReorgRePush callbacks: once a tip hash has already
+		// been observed via OnBlock (or an earlier ReorgRePush), a late callback
+		// for that tip must NEVER reinstall it or bump headGen—even if a later
+		// fork temporarily reuses a block from dropped (e.g. A1 -> B1,B2 -> A1,C2,C3).
+		_, seenTip := pool.seenHeadSet[newTip.Hash()]
+		alreadySeenNewTip := newTip.Number() > 0 && newTip.Hash() != (tcommon.Hash{}) && seenTip
 		alreadyAtNewTip := newTip.Number() > 0 &&
 			pool.lastHeadNum == newTip.Number() &&
 			pool.lastHeadHash == newTip.Hash() &&
 			pool.lastHeadTimeMs == newTip.Timestamp()
 		shouldReset := false
-		if !alreadyAtNewTip {
+		if !alreadySeenNewTip && !alreadyAtNewTip {
 			if pool.lastHeadNum == 0 {
 				shouldReset = true
 			} else if pool.lastHeadHash != (tcommon.Hash{}) {
@@ -448,6 +455,12 @@ func (pool *TxPool) ReorgRePush(dropped, applied []*types.Block, validateFn func
 			if newTip.Number() > 0 {
 				pool.lastHeadNum = newTip.Number()
 				pool.lastHeadHash = newTip.Hash()
+				pool.recordSeenHeadHashLocked(newTip.Hash())
+			}
+			for _, b := range applied {
+				if b != nil && b.Number() > 0 {
+					pool.recordSeenHeadHashLocked(b.Hash())
+				}
 			}
 			pool.headGen++
 		}
@@ -529,8 +542,30 @@ func (pool *TxPool) recordCanonicalHeadLocked(blockNum uint64, blockHash, parent
 	if blockNum > 0 {
 		pool.lastHeadNum = blockNum
 		pool.lastHeadHash = blockHash
+		pool.recordSeenHeadHashLocked(blockHash)
 	}
 	pool.headGen++
+}
+
+func (pool *TxPool) recordSeenHeadHashLocked(h tcommon.Hash) {
+	if h == (tcommon.Hash{}) {
+		return
+	}
+	if pool.seenHeadSet == nil {
+		pool.seenHeadSet = make(map[tcommon.Hash]struct{})
+	}
+	if _, ok := pool.seenHeadSet[h]; ok {
+		return
+	}
+	if len(pool.seenHeadRing) < seenHeadHashCap {
+		pool.seenHeadRing = append(pool.seenHeadRing, h)
+	} else {
+		evict := pool.seenHeadRing[pool.seenHeadPos]
+		delete(pool.seenHeadSet, evict)
+		pool.seenHeadRing[pool.seenHeadPos] = h
+		pool.seenHeadPos = (pool.seenHeadPos + 1) % seenHeadHashCap
+	}
+	pool.seenHeadSet[h] = struct{}{}
 }
 
 func (pool *TxPool) effectiveHeadTimeLocked(hintHeadTimeMs int64) (effective int64, liveBounded bool) {

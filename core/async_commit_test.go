@@ -860,6 +860,11 @@ func TestAsyncCommit_DiscardCommitJobWaitsForReleaseAndDiscardInflight(t *testin
 
 	releaseEntered := make(chan struct{})
 	releaseProceed := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockRelease := func() {
+		releaseOnce.Do(func() { close(releaseProceed) })
+	}
+	defer unblockRelease()
 	var releaseCompleted atomic.Bool
 
 	job := &commitJob{
@@ -898,7 +903,7 @@ func TestAsyncCommit_DiscardCommitJobWaitsForReleaseAndDiscardInflight(t *testin
 	case <-time.After(40 * time.Millisecond):
 	}
 
-	close(releaseProceed)
+	unblockRelease()
 	select {
 	case <-settled:
 	case <-time.After(2 * time.Second):

@@ -1133,6 +1133,134 @@ func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
 			t.Fatal("unavailable reader (0) disabled same-generation protection and evicted txValid")
 		}
 	})
+
+	// Reused dropped block during delayed ReorgRePush (CHAIN-09 R5 P1-1):
+	// 1. Insert A1 (T+3s); Switch 1 (A1 -> B1, B2 at T+18s) delivers OnBlock(B1, B2),
+	//    delaying async ReorgRePush([A1], [B1, B2]).
+	// 2. Switch 2 reuses A1 (A1 -> C2 -> C3 at T+9s): OnBlock(A1) runs (setting
+	//    lastHeadHash = A1, headGen = g) and pauses right before OnBlock(C2).
+	// 3. Valid tx (exp T+15s) enters pool at admittedHeadGen = g.
+	// 4. Delayed Switch-1 ReorgRePush([A1], [B1, B2]) resumes: even though A1 is
+	//    in dropped, B2 was already observed in seenHeadSet, so head/headGen MUST
+	//    remain at (A1, T+3s, g) while candidate re-admission stays independent.
+	t.Run("reused_dropped_block_delayed_reorg_repush_does_not_reinstall_obsolete_head", func(t *testing.T) {
+		droppedCandidate := makeTxWithExpiration(26, 100, baseMs+30_000)
+		a1 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 1, Timestamp: baseMs + 3_000}},
+		})
+		a1WithTx := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 1, Timestamp: baseMs + 3_000}},
+			Transactions: []*corepb.Transaction{droppedCandidate.Proto()},
+		})
+		b1 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 1, Timestamp: baseMs + 12_000}},
+		})
+		b2 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 2, Timestamp: baseMs + 18_000, ParentHash: b1.Hash().Bytes()}},
+		})
+		c2 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 2, Timestamp: baseMs + 6_000, ParentHash: a1.Hash().Bytes()}},
+		})
+		c3 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 3, Timestamp: baseMs + 9_000, ParentHash: c2.Hash().Bytes()}},
+		})
+		c4 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 4, Timestamp: baseMs + 15_000, ParentHash: c3.Hash().Bytes()}},
+		})
+
+		txValid := makeTxWithExpiration(27, 200, baseMs+15_000)
+		txExtra := makeTxWithExpiration(28, 300, baseMs+30_000)
+		txValidSize := int64(proto.Size(txValid.Proto()))
+
+		for _, tc := range []struct {
+			name string
+			opt  Option
+		}{
+			{"default_stale_prune", nil},
+			{"maxSize", WithMaxSize(1)},
+			{"maxBytes", WithMaxBytes(txValidSize)},
+		} {
+			curNow := now
+			var opts []Option
+			if tc.opt != nil {
+				opts = append(opts, tc.opt)
+			}
+			opts = append(opts, WithNowFunc(func() time.Time { return curNow }))
+			pool := New(opts...)
+
+			// Initial A1, then Switch 1 (A1 -> B1, B2 at T+18s).
+			pool.OnBlock(a1)
+			pool.OnBlock(b1)
+			pool.OnBlock(b2)
+
+			// Switch 2 reuses A1: OnBlock(A1) runs and pauses right before OnBlock(C2).
+			pool.OnBlock(a1)
+			genAtA1 := pool.headGen
+
+			if err := pool.Add(txValid); err != nil {
+				t.Fatalf("%s: Add txValid: %v", tc.name, err)
+			}
+
+			// Delayed Switch-1 ReorgRePush([A1], [B1, B2]) resumes while lastHeadHash == A1.
+			_ = pool.ReorgRePush([]*types.Block{a1}, []*types.Block{b1, b2}, nil)
+			if pool.lastHeadHash != a1.Hash() || pool.lastHeadTimeMs != baseMs+3_000 || pool.headGen != genAtA1 {
+				t.Fatalf("%s: delayed ReorgRePush reinstalled obsolete B2 head: got (hash=%x ts=%d gen=%d), want (A1=%x ts=%d gen=%d)",
+					tc.name, pool.lastHeadHash, pool.lastHeadTimeMs, pool.headGen, a1.Hash(), baseMs+3_000, genAtA1)
+			}
+			if evicted := pool.PruneExpired(baseMs + 18_000); evicted != 0 {
+				t.Fatalf("%s: stale PruneExpired(T+18s) evicted %d, want 0", tc.name, evicted)
+			}
+			if pool.Get(txValid.Hash()) == nil {
+				t.Fatalf("%s: txValid evicted by stale PruneExpired(T+18s)", tc.name)
+			}
+			if tc.opt != nil {
+				curNow = curNow.Add(poolFullOnDemandSweepInterval + time.Second)
+				if err := pool.Add(txExtra); err != ErrPoolFull {
+					t.Fatalf("%s: full-pool Add = %v, want ErrPoolFull", tc.name, err)
+				}
+				if pool.Get(txValid.Hash()) == nil {
+					t.Fatalf("%s: full-pool Add falsely evicted txValid", tc.name)
+				}
+			}
+
+			// Finish Switch 2 OnBlock(C2, C3): txValid survives; C4 (T+15s) evicts it.
+			pool.OnBlock(c2)
+			pool.OnBlock(c3)
+			if pool.Get(txValid.Hash()) == nil {
+				t.Fatalf("%s: txValid missing after OnBlock(C2, C3)", tc.name)
+			}
+			pool.OnBlock(c4)
+			if pool.Get(txValid.Hash()) != nil {
+				t.Fatalf("%s: txValid not evicted on C4 (T+15s)", tc.name)
+			}
+		}
+
+		// Verify candidate re-admission remains independent when seenHeadSet fences head reset,
+		// and verify seenHeadSet stays bounded at seenHeadHashCap across >cap blocks.
+		poolCap := New()
+		poolCap.nowFunc = func() time.Time { return now }
+		poolCap.OnBlock(a1WithTx)
+		poolCap.OnBlock(b1)
+		poolCap.OnBlock(b2)
+		poolCap.OnBlock(a1)
+		genBefore := poolCap.headGen
+		if reAdded := poolCap.ReorgRePush([]*types.Block{a1WithTx}, []*types.Block{b1, b2}, nil); reAdded != 1 {
+			t.Fatalf("fenced ReorgRePush reAdded = %d, want 1", reAdded)
+		}
+		if poolCap.headGen != genBefore || poolCap.lastHeadHash != a1.Hash() {
+			t.Fatalf("fenced ReorgRePush mutated head/gen: hash=%x gen=%d", poolCap.lastHeadHash, poolCap.headGen)
+		}
+		for i := int64(10); i < int64(10+seenHeadHashCap+64); i++ {
+			blk := types.NewBlockFromPB(&corepb.Block{
+				BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: i, Timestamp: baseMs + i*3_000}},
+			})
+			poolCap.OnBlock(blk)
+		}
+		if len(poolCap.seenHeadSet) != seenHeadHashCap || len(poolCap.seenHeadRing) != seenHeadHashCap {
+			t.Fatalf("seenHeadSet/Ring size = (%d, %d), want (%d, %d)",
+				len(poolCap.seenHeadSet), len(poolCap.seenHeadRing), seenHeadHashCap, seenHeadHashCap)
+		}
+	})
 }
 
 // TestTxPool_MaxBytesEnforcementAndAccounting verifies CHAIN-19:

@@ -2,6 +2,7 @@ package conformance
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -328,16 +329,27 @@ func diffC(got, want json.RawMessage) []FieldDiff {
 }
 
 // diffDPStrings compares dpStrings maps fail-closed across encoding versions.
-// When both payloads declare the same valid encoding version (including two
-// reversible-hex-v1 payloads or two unversioned legacy payloads), strict
-// equality applies. When encoding versions differ (for example comparing a
-// reversible-hex-v1 DigestC against an unversioned legacy oracle whose literal
-// "hex:ff" collides with reversible-hex-v1 raw 0xff, or whose lossy U+FFFD
-// collides with valid UTF-8 U+FFFD), any ambiguous entry fails closed.
+// Legacy encoding is recognized ONLY when dpStringsEncoding is absent. When
+// present, it must be a non-empty JSON string; null, "", non-string JSON tokens,
+// and mismatched unknown versions emit a top-level "dpStringsEncoding" diff
+// even when dpStrings is empty. Across the known (legacy, reversible-hex-v1)
+// pair, any differing key or ambiguous value (non-string such as null, "hex:"
+// prefix, or U+FFFD) fails closed.
 func diffDPStrings(got, want, gotEncRaw, wantEncRaw json.RawMessage) []FieldDiff {
-	gotVer, gotOK := decodeDPStringEncoding(gotEncRaw)
-	wantVer, wantOK := decodeDPStringEncoding(wantEncRaw)
-	if gotOK && wantOK && gotVer == wantVer {
+	gotVer, gotPresent, gotOK := decodeDPStringEncoding(gotEncRaw)
+	wantVer, wantPresent, wantOK := decodeDPStringEncoding(wantEncRaw)
+	gotKnown := gotOK && (!gotPresent || gotVer == dpStringsEncodingVersion)
+	wantKnown := wantOK && (!wantPresent || wantVer == dpStringsEncodingVersion)
+	if !gotOK || !wantOK || (gotVer != wantVer && (!gotKnown || !wantKnown)) {
+		out := []FieldDiff{{
+			Field: "dpStringsEncoding",
+			Got:   string(gotEncRaw),
+			Want:  string(wantEncRaw),
+		}}
+		out = append(out, diffDPStringsFailClosedAll(got, want)...)
+		return out
+	}
+	if gotVer == wantVer {
 		return diffMap("dpStrings", got, want)
 	}
 	var gotM, wantM map[string]json.RawMessage
@@ -349,38 +361,60 @@ func diffDPStrings(got, want, gotEncRaw, wantEncRaw json.RawMessage) []FieldDiff
 	if wantM == nil {
 		wantM = map[string]json.RawMessage{}
 	}
-	knownPair := gotOK && wantOK &&
-		(gotVer == "" || gotVer == dpStringsEncodingVersion) &&
-		(wantVer == "" || wantVer == dpStringsEncodingVersion)
 	keys := unionKeys(gotM, wantM)
 	var out []FieldDiff
 	for _, k := range keys {
 		g := string(gotM[k])
 		w := string(wantM[k])
-		if g != w || !knownPair || isCrossVersionAmbiguousDPString(gotM[k]) || isCrossVersionAmbiguousDPString(wantM[k]) {
+		if g != w || isCrossVersionAmbiguousDPString(gotM[k]) || isCrossVersionAmbiguousDPString(wantM[k]) {
 			out = append(out, FieldDiff{Field: "dpStrings:" + k, Got: g, Want: w})
 		}
 	}
 	return out
 }
 
-func decodeDPStringEncoding(raw json.RawMessage) (string, bool) {
-	if len(raw) == 0 {
-		return "", true
+func diffDPStringsFailClosedAll(got, want json.RawMessage) []FieldDiff {
+	var gotM, wantM map[string]json.RawMessage
+	_ = json.Unmarshal(got, &gotM)
+	_ = json.Unmarshal(want, &wantM)
+	if gotM == nil {
+		gotM = map[string]json.RawMessage{}
 	}
-	var ver string
-	if err := json.Unmarshal(raw, &ver); err != nil {
-		return "", false
+	if wantM == nil {
+		wantM = map[string]json.RawMessage{}
 	}
-	return ver, true
+	keys := unionKeys(gotM, wantM)
+	out := make([]FieldDiff, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, FieldDiff{Field: "dpStrings:" + k, Got: string(gotM[k]), Want: string(wantM[k])})
+	}
+	return out
+}
+
+func decodeDPStringEncoding(raw json.RawMessage) (ver string, present bool, ok bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "", false, true
+	}
+	if trimmed[0] != '"' {
+		return "", true, false
+	}
+	if err := json.Unmarshal(trimmed, &ver); err != nil || ver == "" {
+		return "", true, false
+	}
+	return ver, true, true
 }
 
 func isCrossVersionAmbiguousDPString(raw json.RawMessage) bool {
-	if len(raw) == 0 {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
 		return false
 	}
+	if trimmed[0] != '"' {
+		return true
+	}
 	var s string
-	if err := json.Unmarshal(raw, &s); err != nil {
+	if err := json.Unmarshal(trimmed, &s); err != nil {
 		return true
 	}
 	return strings.HasPrefix(s, "hex:") || strings.ContainsRune(s, '\ufffd')
