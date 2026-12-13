@@ -970,6 +970,61 @@ func (ps *peerState) clearDeferredAdvBlockOfferForSeq(hash tcommon.Hash, reqSeq 
 	ps.advBlockMu.Unlock()
 }
 
+// claimAdvBlockOfferAndRecordRequest atomically verifies per-peer BLOCK request
+// deduplication and live capacity, consumes the peer's fresh adv block offer,
+// and registers the BLOCK request under the canonical lock order
+// ps.advReqMu -> ps.advBlockMu (leaf).
+// Keeps the offer unconsumed when a live request already exists or capacity is
+// full, and closes any inter-lock window where a concurrent INV could restore a
+// fresh offer before the hedge request is registered.
+func (ps *peerState) claimAdvBlockOfferAndRecordRequest(hash tcommon.Hash, now time.Time) (time.Time, uint64, uint64, bool) {
+	if ps == nil {
+		return time.Time{}, 0, 0, false
+	}
+	ps.advReqMu.Lock()
+	defer ps.advReqMu.Unlock()
+
+	if ps.advRequestedBlk == nil {
+		ps.advRequestedBlk = make(map[tcommon.Hash]advReqEntry)
+	}
+	if _, exists := ps.advRequestedBlk[hash]; exists {
+		return time.Time{}, 0, 0, false
+	}
+	if len(ps.advRequestedBlk) >= advRequestedBlockMaxSize {
+		pruneExpiredAdvReqLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize, now)
+		if len(ps.advRequestedBlk) >= advRequestedBlockMaxSize {
+			// Never evict a live accepted request for a provisional attempt,
+			// and keep the peer's adv block offer unconsumed.
+			return time.Time{}, 0, 0, false
+		}
+	} else {
+		trimAdvReqOrderLocked(ps.advRequestedBlk, &ps.advReqBlkOrder, &ps.advReqBlkHead, &ps.advReqBlkMeta, advRequestedBlockMaxSize)
+	}
+
+	ps.advBlockMu.Lock()
+	entry, hasOffer := ps.advBlockOffers[hash]
+	if !hasOffer || entry.consumed {
+		ps.advBlockMu.Unlock()
+		return time.Time{}, 0, 0, false
+	}
+	if now.Sub(entry.offeredAt) > advReceiveTimeout {
+		delete(ps.advBlockOffers, hash)
+		ps.advBlockMu.Unlock()
+		return time.Time{}, 0, 0, false
+	}
+	entry.consumed = true
+	entry.deferredByReqSeq = 0
+	ps.advBlockOffers[hash] = entry
+
+	ps.advReqNextSeq++
+	seq := ps.advReqNextSeq
+	ps.advRequestedBlk[hash] = advReqEntry{sentAt: now, seq: seq}
+	ps.advReqBlkOrder = append(ps.advReqBlkOrder, advReqOrderEntry{hash: hash, seq: seq})
+	ps.advReqBlkMeta.recordInsert(now)
+	ps.advBlockMu.Unlock()
+	return entry.offeredAt, entry.gen, seq, true
+}
+
 // maxRecentAdvBlockNum returns the highest advertised/delivered block number from
 // this peer within [requestedAt-advReceiveTimeout, requestedAt], matching java-tron
 // ChainInventoryMsgHandler's adv-head consistency check.
@@ -3122,15 +3177,11 @@ func (h *TronHandler) checkHedgedBlockFetch(now time.Time) bool {
 		return true
 	}
 	// Atomically consume the unconsumed adv offer and register the per-peer
-	// request BEFORE marshalling or mutating tracker state so duplicates and
-	// at-capacity peers are excluded upfront (java-tron AdvService.java:357-370).
-	offeredAt, offerGen, ok := bestPS.consumeAdvBlockOfferAt(hash)
+	// request under ps.advReqMu -> ps.advBlockMu BEFORE marshalling or mutating
+	// tracker state so duplicates, at-capacity peers, and concurrent INVs are
+	// serialized upfront (java-tron AdvService.java:357-370).
+	offeredAt, offerGen, reqSeq, ok := bestPS.claimAdvBlockOfferAndRecordRequest(hash, now)
 	if !ok {
-		return true
-	}
-	reqSeq, reqInserted := bestPS.recordAdvRequestForType(corepb.Inventory_BLOCK, hash, now)
-	if !reqInserted {
-		bestPS.restoreAdvBlockOfferIfGen(hash, offeredAt, offerGen, now)
 		return true
 	}
 

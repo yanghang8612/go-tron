@@ -2446,16 +2446,21 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 				}
 			}
 			h.testBeforeHedgeTrackRevalidate.Store(&reval23iHook)
+			hedge23iDone := make(chan struct{})
+			var hedge23iStarted atomic.Bool
 			defer func() {
-				h.testBeforeHedgeTrackRevalidate.Store(nil)
 				select {
 				case <-release23iReval:
 				default:
 					close(release23iReval)
 				}
+				if hedge23iStarted.Load() {
+					<-hedge23iDone
+				}
+				h.testBeforeHedgeTrackRevalidate.Store(nil)
 			}()
 
-			hedge23iDone := make(chan struct{})
+			hedge23iStarted.Store(true)
 			go func() {
 				defer close(hedge23iDone)
 				_ = h.checkHedgedBlockFetch(p23iHedgeAt)
@@ -2471,6 +2476,16 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 			// handleInventory consumes gen 2, primary reservation fails (A still owns X),
 			// and restoreAdvBlockOfferIfGen defers gen 2 under live seq N!
 			h.handleInventory(p23iB, ps23iB, invP23i)
+			ps23iB.advReqMu.Lock()
+			reqN23i, hasReqN23i := ps23iB.advRequestedBlk[hP23Inv]
+			ps23iB.advBlockMu.Lock()
+			offerBefore23i, hasOfferBefore23i := ps23iB.advBlockOffers[hP23Inv]
+			ps23iB.advBlockMu.Unlock()
+			ps23iB.advReqMu.Unlock()
+			if !hasReqN23i || reqN23i.seq == 0 || !hasOfferBefore23i || offerBefore23i.gen != 2 || !offerBefore23i.consumed || offerBefore23i.deferredByReqSeq != reqN23i.seq {
+				t.Fatalf("P2-3 inverse: expected gen 2 deferred under exact seq N=%d, got hasReq=%v hasOffer=%v entry=%+v",
+					reqN23i.seq, hasReqN23i, hasOfferBefore23i, offerBefore23i)
+			}
 			if ps23iB.hasFreshAdvBlockOffer(hP23Inv, p23iHedgeAt, advReceiveTimeout) {
 				t.Fatal("P2-3 inverse: gen 2 should remain deferred while provisional seq N is live")
 			}
@@ -2489,6 +2504,13 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 			if ps23iB.hasAdvRequestForType(corepb.Inventory_BLOCK, hP23Inv) {
 				t.Fatal("P2-3 inverse: provisional seq N was not cleared after failed peerTrySend")
 			}
+			ps23iB.advBlockMu.Lock()
+			offerAfter23i, hasOfferAfter23i := ps23iB.advBlockOffers[hP23Inv]
+			ps23iB.advBlockMu.Unlock()
+			if !hasOfferAfter23i || offerAfter23i.gen != 2 || offerAfter23i.consumed || offerAfter23i.deferredByReqSeq != 0 {
+				t.Fatalf("P2-3 inverse: expected unchanged gen 2 restored cleanly after rollback, got hasOffer=%v entry=%+v",
+					hasOfferAfter23i, offerAfter23i)
+			}
 			if !ps23iB.hasFreshAdvBlockOffer(hP23Inv, time.Now(), advReceiveTimeout) {
 				t.Fatal("P2-3 inverse: newer unused offer gen 2 was permanently lost when provisional seq N failed!")
 			}
@@ -2503,6 +2525,196 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 			}
 			h.completeNextBlockFetch(hP23Inv)
 			h.clearAdvFetching(hP23Inv)
+		}
+
+		// P2-3 Round-14: Atomic hedge claimAdvBlockOfferAndRecordRequest prevents an
+		// intervening INV from B from surviving as fresh after B's hedge sends
+		// successfully (including after a future-block discard + new primary peer C).
+		{
+			var hP23Atom tcommon.Hash
+			binary.BigEndian.PutUint64(hP23Atom[:8], 1)
+			hP23Atom[31] = 0xeb
+			pAtomA, closeAtomA := testPeer(t, "p23-atom-a:18888")
+			defer closeAtomA()
+			pAtomB, closeAtomB := testPeer(t, "p23-atom-b:18888")
+			defer closeAtomB()
+			pAtomC, closeAtomC := testPeer(t, "p23-atom-c:18888")
+			defer closeAtomC()
+			psAtomA := &peerState{peer: pAtomA, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+			psAtomB := &peerState{peer: pAtomB, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+			psAtomC := &peerState{peer: pAtomC, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+			h.mu.Lock()
+			h.peers[pAtomA.ID()] = psAtomA
+			h.peers[pAtomB.ID()] = psAtomB
+			h.peers[pAtomC.ID()] = psAtomC
+			h.mu.Unlock()
+			defer func() {
+				h.mu.Lock()
+				delete(h.peers, pAtomA.ID())
+				delete(h.peers, pAtomB.ID())
+				delete(h.peers, pAtomC.ID())
+				h.mu.Unlock()
+			}()
+
+			var atomBSends atomic.Int32
+			atomHook := func(p *p2p.Peer, code byte, _ []byte) bool {
+				if code == p2p.MsgFetchInvData {
+					if p == pAtomB {
+						atomBSends.Add(1)
+					}
+					return true
+				}
+				return false
+			}
+			testPeerTrySendHook.Store(&atomHook)
+
+			// (i) Deterministic interleaving: B's replacement INV arrives right after
+			// atomic claimAdvBlockOfferAndRecordRequest (at testBeforeHedgeTrackRevalidate),
+			// hedge succeeds, then future-block discard + new primary C MUST NOT re-fetch B.
+			invAtom, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{hP23Atom[:]}})
+			h.handleInventory(pAtomA, psAtomA, invAtom)
+			h.fetchBlockMu.Lock()
+			fbAtom := h.inFlightBlock
+			var atomHedgeAt time.Time
+			if fbAtom != nil {
+				atomHedgeAt = fbAtom.lastAttempt.Add(h.fetchBlockTimeout + time.Millisecond)
+			}
+			h.fetchBlockMu.Unlock()
+			if fbAtom == nil {
+				t.Fatal("P2-3 atomic: primary A did not establish tracker")
+			}
+			psAtomB.recordAdvBlockOffer(hP23Atom, 1, atomHedgeAt.Add(-time.Second))
+			atAtomReval := make(chan struct{})
+			releaseAtomReval := make(chan struct{})
+			var atomRevalOnce sync.Once
+			atomRevalHook := func(got tcommon.Hash) {
+				if got == hP23Atom {
+					atomRevalOnce.Do(func() {
+						close(atAtomReval)
+						<-releaseAtomReval
+					})
+				}
+			}
+			h.testBeforeHedgeTrackRevalidate.Store(&atomRevalHook)
+			atomHedgeDone := make(chan struct{})
+			var atomHedgeStarted atomic.Bool
+			defer func() {
+				select {
+				case <-releaseAtomReval:
+				default:
+					close(releaseAtomReval)
+				}
+				if atomHedgeStarted.Load() {
+					<-atomHedgeDone
+				}
+				h.testBeforeHedgeTrackRevalidate.Store(nil)
+			}()
+			atomHedgeStarted.Store(true)
+			go func() {
+				defer close(atomHedgeDone)
+				_ = h.checkHedgedBlockFetch(atomHedgeAt)
+			}()
+			select {
+			case <-atAtomReval:
+			case <-time.After(2 * time.Second):
+				t.Fatal("P2-3 atomic: timed out waiting for testBeforeHedgeTrackRevalidate")
+			}
+			h.testBeforeHedgeTrackRevalidate.Store(nil)
+
+			// B re-advertises X while A owns X and B's atomic claim already registered seq N.
+			h.handleInventory(pAtomB, psAtomB, invAtom)
+			psAtomB.advReqMu.Lock()
+			reqAtom, hasReqAtom := psAtomB.advRequestedBlk[hP23Atom]
+			psAtomB.advBlockMu.Lock()
+			offerMidAtom := psAtomB.advBlockOffers[hP23Atom]
+			psAtomB.advBlockMu.Unlock()
+			psAtomB.advReqMu.Unlock()
+			if !hasReqAtom || reqAtom.seq == 0 || offerMidAtom.gen != 2 || !offerMidAtom.consumed || offerMidAtom.deferredByReqSeq != reqAtom.seq {
+				t.Fatalf("P2-3 atomic: expected gen 2 deferred under seq=%d, got hasReq=%v entry=%+v", reqAtom.seq, hasReqAtom, offerMidAtom)
+			}
+			close(releaseAtomReval)
+			select {
+			case <-atomHedgeDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("P2-3 atomic: timed out waiting for hedge send completion")
+			}
+			if atomBSends.Load() != 1 {
+				t.Fatalf("P2-3 atomic: expected 1 B send, got %d", atomBSends.Load())
+			}
+			psAtomB.advBlockMu.Lock()
+			offerAfterAtom := psAtomB.advBlockOffers[hP23Atom]
+			psAtomB.advBlockMu.Unlock()
+			if offerAfterAtom.gen != 2 || !offerAfterAtom.consumed || offerAfterAtom.deferredByReqSeq != 0 {
+				t.Fatalf("P2-3 atomic: gen 2 must remain consumed with deferred=0 after hedge send, got %+v", offerAfterAtom)
+			}
+			// Simulate future-block discard (tracker & originating requests cleared without acquiring X),
+			// then new primary C claims X -> B MUST NOT be hedge-eligible without a new post-send INV!
+			h.completeNextBlockFetch(hP23Atom)
+			h.clearAdvFetching(hP23Atom)
+			psAtomA.clearAdvRequest(hP23Atom)
+			psAtomB.clearAdvRequest(hP23Atom)
+			h.handleInventory(pAtomC, psAtomC, invAtom)
+			h.fetchBlockMu.Lock()
+			fbAtomC := h.inFlightBlock
+			var atomCHedgeAt time.Time
+			if fbAtomC != nil {
+				atomCHedgeAt = fbAtomC.lastAttempt.Add(h.fetchBlockTimeout + time.Millisecond)
+			}
+			h.fetchBlockMu.Unlock()
+			if fbAtomC == nil {
+				t.Fatal("P2-3 atomic: primary C did not establish tracker")
+			}
+			_ = h.checkHedgedBlockFetch(atomCHedgeAt)
+			if atomBSends.Load() != 1 {
+				t.Fatalf("P2-3 atomic: B received duplicate hedge fetch (%d sends) after future-block discard without new INV!", atomBSends.Load())
+			}
+			h.completeNextBlockFetch(hP23Atom)
+			h.clearAdvFetching(hP23Atom)
+			psAtomC.clearAdvRequest(hP23Atom)
+
+			// (ii) Concurrent -race stress: race B's checkHedgedBlockFetch against B's
+			// handleInventory(INV(X)) across 30 rounds while A owns X; whenever B sends,
+			// B MUST NOT retain a fresh pre-send offer!
+			for round := 0; round < 30; round++ {
+				var hRace tcommon.Hash
+				binary.BigEndian.PutUint64(hRace[:8], 1)
+				hRace[30] = byte(round + 1)
+				hRace[31] = 0xec
+				invRace, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{hRace[:]}})
+				atomBSends.Store(0)
+				h.handleInventory(pAtomA, psAtomA, invRace)
+				h.fetchBlockMu.Lock()
+				fbR := h.inFlightBlock
+				var hedgeAtR time.Time
+				if fbR != nil {
+					hedgeAtR = fbR.lastAttempt.Add(h.fetchBlockTimeout + time.Millisecond)
+				}
+				h.fetchBlockMu.Unlock()
+				psAtomB.recordAdvBlockOffer(hRace, 1, hedgeAtR.Add(-time.Second))
+
+				var wg sync.WaitGroup
+				startCh := make(chan struct{})
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					<-startCh
+					_ = h.checkHedgedBlockFetch(hedgeAtR)
+				}()
+				go func() {
+					defer wg.Done()
+					<-startCh
+					h.handleInventory(pAtomB, psAtomB, invRace)
+				}()
+				close(startCh)
+				wg.Wait()
+				if atomBSends.Load() > 0 && psAtomB.hasFreshAdvBlockOffer(hRace, time.Now(), advReceiveTimeout) {
+					t.Fatalf("P2-3 atomic race round %d: intervening INV left fresh pre-send offer after B hedge send!", round)
+				}
+				h.completeNextBlockFetch(hRace)
+				h.clearAdvFetching(hRace)
+				psAtomA.clearAdvRequest(hRace)
+				psAtomB.clearAdvRequest(hRace)
+			}
 		}
 
 		// P3-1 & P3-2 R3-07: Repeated full-capacity live refusals stay strictly O(1),
@@ -2658,7 +2870,7 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 			// (c) P3-1: Post-disorder mixed head-clear / refill regression at full capacity N=2,000.
 			// After one transient out-of-order entry expires, clearing and refilling each successive
 			// head and attempting a refusal at the removed head's expiry MUST stay O(1) amortized:
-			// 1 total sweep (not 1,999!), 0 full order traversals, and O(1) order copies (not 1,999!).
+			// 1 total sweep (not 1,999!), 1 recovery order traversal, and O(1) order copies (not 1,999!).
 			pMixO1, closeMixO1 := testPeer(t, "advreq-post-disorder:18888")
 			defer closeMixO1()
 			psMixO1 := &peerState{peer: pMixO1, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
@@ -2773,10 +2985,34 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 			tailLen := len(psTailO1.advRequestedBlk)
 			_, has1998 := psTailO1.advRequestedBlk[hTail1998]
 			_, has1999 := psTailO1.advRequestedBlk[hTail1999]
+			var recoveredHead0, recoveredHead1 tcommon.Hash
+			if psTailO1.advReqBlkHead+1 < len(psTailO1.advReqBlkOrder) {
+				recoveredHead0 = psTailO1.advReqBlkOrder[psTailO1.advReqBlkHead].hash
+				recoveredHead1 = psTailO1.advReqBlkOrder[psTailO1.advReqBlkHead+1].hash
+			}
 			psTailO1.advReqMu.Unlock()
-			if tailSweeps != 1 || tailTraversals != 1 || tailCopies > 4 || tailOutOfOrder || tailLen != advRequestedBlockMaxSize || !has1998 || !has1999 {
-				t.Fatalf("P3-2 tail-invert: surviving tail inversion caused repeated scans: sweeps=%d traversals=%d copies=%d outOfOrder=%v len=%d has1998=%v has1999=%v",
-					tailSweeps, tailTraversals, tailCopies, tailOutOfOrder, tailLen, has1998, has1999)
+			if tailSweeps != 1 || tailTraversals != 1 || tailCopies > 4 || tailOutOfOrder || tailLen != advRequestedBlockMaxSize || !has1998 || !has1999 || recoveredHead0 != hTail1998 || recoveredHead1 != hTail1999 {
+				t.Fatalf("P3-2 tail-invert: surviving tail inversion caused repeated scans or unsorted head: sweeps=%d traversals=%d copies=%d outOfOrder=%v len=%d has1998=%v has1999=%v head0==1998:%v head1==1999:%v",
+					tailSweeps, tailTraversals, tailCopies, tailOutOfOrder, tailLen, has1998, has1999, recoveredHead0 == hTail1998, recoveredHead1 == hTail1999)
+			}
+			// Now expire hTail1998 (at +1998ms) while hTail1999 (at +1999ms) remains live:
+			// FIFO MUST evict sorted hTail1998 in O(1) with sweeps still == 1 and traversals == 1!
+			var hAfter1998 tcommon.Hash
+			hAfter1998[31] = 0xf6
+			expire1998At := tTail.Add(advReceiveTimeout + time.Duration(orderedPrefix)*time.Millisecond)
+			if _, ok := psTailO1.recordAdvRequestForType(corepb.Inventory_BLOCK, hAfter1998, expire1998At); !ok {
+				t.Fatal("P3-2 tail-invert: expired sorted head hTail1998 was not evicted in O(1) FIFO")
+			}
+			psTailO1.advReqMu.Lock()
+			postSweeps := psTailO1.advReqBlkMeta.sweeps
+			postTraversals := psTailO1.advReqBlkMeta.orderTraversals
+			_, has1998Post := psTailO1.advRequestedBlk[hTail1998]
+			_, has1999Post := psTailO1.advRequestedBlk[hTail1999]
+			_, hasAfter1998 := psTailO1.advRequestedBlk[hAfter1998]
+			psTailO1.advReqMu.Unlock()
+			if postSweeps != 1 || postTraversals != 1 || has1998Post || !has1999Post || !hasAfter1998 {
+				t.Fatalf("P3-2 tail-invert: expiring hTail1998 did not stay O(1) FIFO: sweeps=%d traversals=%d has1998=%v has1999=%v hasNew=%v",
+					postSweeps, postTraversals, has1998Post, has1999Post, hasAfter1998)
 			}
 		}
 
@@ -2804,6 +3040,9 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 			}
 		}
 		psHedgeCap.recordAdvBlockOffer(hCapHedge, 1, capHedgeNow)
+		psHedgeCap.advBlockMu.Lock()
+		capOfferBefore := psHedgeCap.advBlockOffers[hCapHedge]
+		psHedgeCap.advBlockMu.Unlock()
 		h.mu.Lock()
 		h.peers[pHedgeCap.ID()] = psHedgeCap
 		h.mu.Unlock()
@@ -2841,8 +3080,14 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 		if !psHedgeCap.hasAdvRequestForType(corepb.Inventory_BLOCK, oldestBlk) {
 			t.Fatal("R3-07 P3: hedge at full capacity evicted oldest live accepted block request")
 		}
+		psHedgeCap.advBlockMu.Lock()
+		capOfferAfter := psHedgeCap.advBlockOffers[hCapHedge]
+		psHedgeCap.advBlockMu.Unlock()
+		if capOfferAfter.gen != capOfferBefore.gen || capOfferAfter.consumed || capOfferAfter.deferredByReqSeq != 0 {
+			t.Fatalf("R3-07 P2-3: hedge refused at full capacity mutated peer offer: before=%+v after=%+v", capOfferBefore, capOfferAfter)
+		}
 		if !psHedgeCap.hasFreshAdvBlockOffer(hCapHedge, capHedgeNow, advReceiveTimeout) {
-			t.Fatal("R3-07 P3: hedge refused at full capacity did not restore peer offer")
+			t.Fatal("R3-07 P3: hedge refused at full capacity did not preserve peer offer")
 		}
 	}
 	testPeerTrySendHook.Store(&dropAll)
