@@ -56,14 +56,21 @@ type V2MigrationOptions struct {
 	// while external TruncateTail/ExpireV2Tail/AdvanceExpiredV2Range remain
 	// serialized; "complete" callbacks must not re-enter MigrateV2, RewriteV2*,
 	// TruncateTail, ExpireV2Tail, AdvanceExpiredV2Range, or Close. Mid-segment
-	// "writing" callbacks run under the migration locks and must not re-enter
-	// any mutating or closing Freezer methods.
+	// "writing" callbacks run under the migration locks (including writeLock in
+	// direct mode when Source != nil), so they must not invoke mutating or
+	// closing Freezer methods, and in direct mode must not invoke any blocking
+	// Freezer methods that acquire writeLock (including Stats, V1Tail,
+	// CanAppendV2Direct, AncientSize, mutating, or closing methods).
 	Progress func(V2MigrationProgress)
 	// Source and SourceHead enable fresh-sync direct V2 publication. Source
 	// reads canonical hot rows without first copying them into V1; SourceHead is
 	// the exclusive, complete-segment boundary available from that source.
 	// Direct publication is accepted only when V1 has no live suffix and V2 is
-	// already the complete logical ancient prefix.
+	// already the complete logical ancient prefix. Direct-mode migration holds
+	// writeLock while invoking Source, Transform, and TransactionIndexEntries,
+	// so those callbacks must not invoke any blocking Freezer methods that
+	// acquire writeLock (including Stats, V1Tail, CanAppendV2Direct,
+	// AncientSize, mutating, or closing methods).
 	Source     func(kind string, number uint64) ([]byte, error)
 	SourceHead uint64
 	// Transform optionally rewrites a row before compression. body is the
@@ -87,11 +94,14 @@ type V2MigrationOptions struct {
 	// BeforeTransactionIndexPublish is an optional prerequisite hook. It runs
 	// after the V2 manifest is durable but before the transaction-index manifest
 	// is published, inside the v2BuildMu/tailMutation/v2Migrate publication
-	// critical section. Returning an error leaves V1 data intact and is safe to
+	// critical section (and with writeLock held in direct mode when
+	// Source != nil). Returning an error leaves V1 data intact and is safe to
 	// resume; primarily useful for callers that need an external commit barrier.
 	// Callbacks must not re-enter mutating or closing Freezer methods
 	// (MigrateV2, RewriteV2TransactionInfos, TruncateHead, TruncateTail,
-	// Expire*, AdvanceExpiredV2Range, Close).
+	// Expire*, AdvanceExpiredV2Range, Close), and in direct mode must not invoke
+	// any blocking Freezer methods that acquire writeLock (including Stats,
+	// V1Tail, CanAppendV2Direct, AncientSize).
 	BeforeTransactionIndexPublish func() error
 }
 
@@ -221,19 +231,25 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 				Segments:             1,
 				FrameBlocks:          options.FrameBlocks,
 				SegmentBlocks:        options.SegmentBlocks,
-				PhysicalBytesBefore:  f.selectedPhysicalBytes(options.Tables),
-				PhysicalBytesAfter:   f.selectedPhysicalBytes(options.Tables),
+				PhysicalBytesBefore:  f.selectedPhysicalBytes(options.Tables, writeLocked),
+				PhysicalBytesAfter:   f.selectedPhysicalBytes(options.Tables, writeLocked),
 				Elapsed:              time.Since(started),
 				TransactionIndexRuns: indexRuns,
 				TransactionIndexRows: indexRows,
 			}, nil
 		}
+	} else {
+		reconciledStart, err := f.reconcilePublishedV2Locked(start)
+		if err != nil {
+			return result, err
+		}
+		start = reconciledStart
 	}
 	result.Start = start
 	result.FrameBlocks = options.FrameBlocks
 	result.SegmentBlocks = options.SegmentBlocks
 	result.KeptV1 = options.KeepV1
-	result.PhysicalBytesBefore = f.selectedPhysicalBytes(options.Tables)
+	result.PhysicalBytesBefore = f.selectedPhysicalBytes(options.Tables, writeLocked)
 
 	// A crash after publishing a manifest but before V1 tail reclamation leaves
 	// safe duplicate data. Reconcile it before writing the next segment.
@@ -366,7 +382,19 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 			}()
 		}
 		cleanupUnpublished := func() {
+			if len(unpublished) == 0 {
+				return
+			}
+			referenced, err := durableV2ManifestSegmentPaths(base)
+			if err != nil {
+				// Fail safe: if committed manifests cannot be inspected, do not
+				// risk unlinking a segment file referenced by a durable manifest.
+				return
+			}
 			for _, path := range unpublished {
+				if _, ok := referenced[filepath.Clean(path)]; ok {
+					continue
+				}
 				_ = os.Remove(path)
 			}
 		}
@@ -481,7 +509,6 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 				}
 				return f.transformV2MigrationRecord(options, kind, number, data, sourceReader)
 			}
-			unpublished = append(unpublished, path)
 			writeErr := func() error {
 				defer func() {
 					if prepared != nil {
@@ -494,6 +521,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 				cleanupUnpublished()
 				return result, fmt.Errorf("write ancient V2 %s segment %d: %w", kind, start, writeErr)
 			}
+			unpublished = append(unpublished, path)
 			if options.CooperativeYield != nil && options.CooperativeYield.Phase != nil {
 				options.CooperativeYield.Phase("verification")
 			}
@@ -608,7 +636,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 				End:           end,
 				Head:          head,
 				Elapsed:       time.Since(segmentStarted),
-				PhysicalBytes: f.selectedPhysicalBytes(options.Tables),
+				PhysicalBytes: f.selectedPhysicalBytes(options.Tables, writeLocked),
 			}
 			// Release writeLock/v2Migrate around the inter-segment "complete"
 			// callback while keeping v2BuildMu and tailMutation held so
@@ -680,7 +708,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 			f.replaceTransactionIndexStore(newIndex)
 		}
 	}
-	result.PhysicalBytesAfter = f.selectedPhysicalBytes(options.Tables)
+	result.PhysicalBytesAfter = f.selectedPhysicalBytes(options.Tables, writeLocked)
 	result.Elapsed = time.Since(started)
 	return result, nil
 }
@@ -743,6 +771,57 @@ func readSourceForKind(options V2MigrationOptions, f *Freezer, direct bool) func
 		}
 		return table.Retrieve(number)
 	}
+}
+
+// reconcilePublishedV2Locked aligns live V2 and transaction-index state with
+// any already-durable on-disk V2 manifests that are ahead of start (for example
+// after an interrupted offline migration or a failure between manifest
+// publication and live installation). The caller must hold v2BuildMu,
+// tailMutation, and v2Migrate.
+func (f *Freezer) reconcilePublishedV2Locked(start uint64) (uint64, error) {
+	durableCoverage, err := durableV2CoverageOnDisk(f.datadir)
+	if err != nil {
+		return start, fmt.Errorf("inspect durable ancient V2 coverage: %w", err)
+	}
+	if durableCoverage <= start {
+		return start, nil
+	}
+	newStore, err := openV2Store(f.datadir)
+	if err != nil {
+		return start, fmt.Errorf("reconcile published ancient V2: %w", err)
+	}
+	if newStore.coverage <= start {
+		_ = newStore.Close()
+		return start, nil
+	}
+	if head := f.head.Load(); newStore.coverage > head {
+		cov := newStore.coverage
+		_ = newStore.Close()
+		return start, fmt.Errorf("reconcile published ancient V2 coverage %d exceeds freezer head %d", cov, head)
+	}
+	newIndex, err := OpenTransactionIndexStore(f.datadir)
+	if err != nil {
+		_ = newStore.Close()
+		return start, fmt.Errorf("reconcile published transaction index: %w", err)
+	}
+	if newIndex.Coverage() > newStore.coverage {
+		idxCov, v2Cov := newIndex.Coverage(), newStore.coverage
+		_ = newIndex.Close()
+		_ = newStore.Close()
+		return start, fmt.Errorf("reconcile transaction index coverage %d exceeds V2 coverage %d", idxCov, v2Cov)
+	}
+	f.recordDurableV2Coverage(newStore.coverage)
+	f.v2Mu.Lock()
+	oldStore, oldIndex := f.v2, f.txIndex
+	f.v2, f.txIndex = newStore, newIndex
+	f.v2Mu.Unlock()
+	if oldIndex != nil {
+		_ = oldIndex.Close()
+	}
+	if oldStore != nil {
+		_ = oldStore.Close()
+	}
+	return newStore.coverage, nil
 }
 
 // recoverPublishedDirectV2 handles the narrow same-process crash window where
@@ -830,7 +909,11 @@ func (f *Freezer) transformV2MigrationRecord(options V2MigrationOptions, kind st
 	return options.Transform(kind, number, data, body)
 }
 
-func (f *Freezer) selectedPhysicalBytes(tables []string) uint64 {
+func (f *Freezer) selectedPhysicalBytes(tables []string, writeLocked bool) uint64 {
+	if !writeLocked {
+		f.writeLock.RLock()
+		defer f.writeLock.RUnlock()
+	}
 	var total uint64
 	for _, kind := range tables {
 		if table := f.tables[kind]; table != nil {

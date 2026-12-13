@@ -399,6 +399,12 @@ func TestFreezerMigrateV2CooperativeYieldTruncateHeadNoDeadlock(t *testing.T) {
 		}
 		auditSeedFreezerV1(t, f, 64)
 
+		pruneEntering := make(chan struct{})
+		var pruneHookOnce sync.Once
+		f.testBeforeTruncateTailLock = func() {
+			pruneHookOnce.Do(func() { close(pruneEntering) })
+		}
+
 		inComplete := make(chan struct{})
 		resumeComplete := make(chan struct{})
 		type migOut struct {
@@ -458,6 +464,20 @@ func TestFreezerMigrateV2CooperativeYieldTruncateHeadNoDeadlock(t *testing.T) {
 			_, err := f.TruncateTail(32)
 			pruneDone <- err
 		}()
+		select {
+		case <-pruneEntering:
+		case err := <-pruneDone:
+			close(resumeComplete)
+			<-migDone
+			_ = f.Close()
+			t.Fatalf("external TruncateTail(32) finished before lock-entry hook: err=%v", err)
+		case <-time.After(5 * time.Second):
+			close(resumeComplete)
+			<-migDone
+			_ = f.Close()
+			t.Fatal("timed out waiting for external TruncateTail(32) to enter tailMutation.Lock")
+		}
+		runtime.Gosched()
 		select {
 		case err := <-pruneDone:
 			close(resumeComplete)
@@ -1335,6 +1355,12 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 	f2.v2.dictLimit = 2
 	f2.v2Mu.Unlock()
 
+	closeEntering := make(chan struct{})
+	var closeHookOnce sync.Once
+	f2.testBeforeCloseLock = func() {
+		closeHookOnce.Do(func() { close(closeEntering) })
+	}
+
 	var stop atomic.Bool
 	var closing atomic.Bool
 	var wg sync.WaitGroup
@@ -1458,7 +1484,24 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 		go func() {
 			closeErrCh <- f2.Close()
 		}()
-		// Confirm Close() is blocked on v2BuildMu while seg 3 holds it.
+		// Wait until Close() has deterministically entered its v2BuildMu.Lock()
+		// acquisition path, then verify it stays blocked while seg 3 holds it.
+		select {
+		case <-closeEntering:
+		case err := <-closeErrCh:
+			close(resumeSeg3Callback)
+			close(closeCompleted)
+			stop.Store(true)
+			wg.Wait()
+			t.Fatalf("Close() returned before lock-entry hook while seg 3 MigrateV2 held v2BuildMu: %v", err)
+		case <-time.After(5 * time.Second):
+			close(resumeSeg3Callback)
+			close(closeCompleted)
+			stop.Store(true)
+			wg.Wait()
+			t.Fatal("timed out waiting for Close() to enter v2BuildMu.Lock")
+		}
+		runtime.Gosched()
 		select {
 		case err := <-closeErrCh:
 			close(resumeSeg3Callback)
@@ -1466,7 +1509,7 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 			stop.Store(true)
 			wg.Wait()
 			t.Fatalf("Close() returned prematurely while seg 3 MigrateV2 held v2BuildMu: %v", err)
-		case <-time.After(15 * time.Millisecond):
+		case <-time.After(25 * time.Millisecond):
 		}
 		close(resumeSeg3Callback)
 		closeErr = <-closeErrCh
@@ -1823,4 +1866,539 @@ func BenchmarkV2ConcurrentReadUnderMutations(b *testing.B) {
 		b.Fatalf("background V2 mutation failed: %v", errVal)
 	}
 	b.ReportMetric(float64(mutations.Load()), "v2-mutations")
+}
+
+func TestMigrateV2NonDirectOfflineCancelResume(t *testing.T) {
+	tables := []string{"bodies", "tx_infos", "state_roots"}
+	txEntries := func(number uint64, _ []byte) ([]TransactionIndexEntry, error) {
+		var hash [32]byte
+		binary.BigEndian.PutUint64(hash[24:], number+1)
+		return []TransactionIndexEntry{{
+			Hash:     hash,
+			Location: transactionLocationMarker | number<<transactionLocationOrdinalBits,
+		}}, nil
+	}
+
+	for _, withTxIndex := range []bool{false, true} {
+		name := "basic"
+		if withTxIndex {
+			name = "withFusedTransactionIndex"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+			if err != nil {
+				t.Fatalf("NewFreezer: %v", err)
+			}
+			auditSeedFreezerV1(t, f, 48)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			opts := V2MigrationOptions{
+				Tables:        tables,
+				SegmentBlocks: 16,
+				FrameBlocks:   8,
+				Online:        false,
+				KeepV1:        true,
+				Context:       ctx,
+				Progress: func(p V2MigrationProgress) {
+					if p.Stage == "complete" && p.Segment == 2 {
+						cancel()
+					}
+				},
+			}
+			if withTxIndex {
+				opts.TransactionIndexPrefixBits = 8
+				opts.TransactionIndexEntries = txEntries
+			}
+			firstRes, err := f.MigrateV2(opts)
+			if !errors.Is(err, context.Canceled) {
+				_ = f.Close()
+				t.Fatalf("first MigrateV2 err=%v, want context.Canceled (res=%+v)", err, firstRes)
+			}
+			if f.V2Coverage() != 0 {
+				_ = f.Close()
+				t.Fatalf("offline cancelled run unexpectedly updated live V2Coverage=%d, want 0", f.V2Coverage())
+			}
+			if got := f.v2DurableCoverage.Load(); got != 32 {
+				_ = f.Close()
+				t.Fatalf("v2DurableCoverage=%d after 2 committed segments, want 32", got)
+			}
+
+			// Retry on the SAME *Freezer with a fresh context: must reconcile
+			// durable [0,32) (and tx-index if enabled) and complete cleanly to 48.
+			var retryProgress []V2MigrationProgress
+			retryOpts := V2MigrationOptions{
+				Tables:        tables,
+				SegmentBlocks: 16,
+				FrameBlocks:   8,
+				Online:        false,
+				KeepV1:        true,
+				Context:       context.Background(),
+				Progress: func(p V2MigrationProgress) {
+					retryProgress = append(retryProgress, p)
+				},
+			}
+			if withTxIndex {
+				retryOpts.TransactionIndexPrefixBits = 8
+				retryOpts.TransactionIndexEntries = txEntries
+			}
+			retryRes, err := f.MigrateV2(retryOpts)
+			if err != nil {
+				_ = f.Close()
+				t.Fatalf("retry MigrateV2 failed: %v", err)
+			}
+			if retryRes.Start != 32 || retryRes.End != 48 || retryRes.Segments != 1 {
+				_ = f.Close()
+				t.Fatalf("retry MigrateV2 result=%+v, want Start=32 End=48 Segments=1", retryRes)
+			}
+			if f.V2Coverage() != 48 {
+				_ = f.Close()
+				t.Fatalf("live V2Coverage=%d after retry, want 48", f.V2Coverage())
+			}
+			if withTxIndex && f.TransactionIndexCoverage() != 48 {
+				_ = f.Close()
+				t.Fatalf("live TransactionIndexCoverage=%d after retry, want 48", f.TransactionIndexCoverage())
+			}
+			if len(retryProgress) != 1 || retryProgress[0].Start != 32 || retryProgress[0].End != 48 {
+				_ = f.Close()
+				t.Fatalf("unexpected retry progress: %+v", retryProgress)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			reopened, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+			if err != nil {
+				t.Fatalf("reopen NewFreezer: %v", err)
+			}
+			defer reopened.Close()
+			if reopened.V2Coverage() != 48 {
+				t.Fatalf("reopened V2Coverage=%d, want 48", reopened.V2Coverage())
+			}
+			if withTxIndex && reopened.TransactionIndexCoverage() != 48 {
+				t.Fatalf("reopened TransactionIndexCoverage=%d, want 48", reopened.TransactionIndexCoverage())
+			}
+			for n := uint64(0); n < 48; n++ {
+				got, err := reopened.Ancient("bodies", n)
+				if err != nil {
+					t.Fatalf("reopened Ancient(bodies, %d): %v", n, err)
+				}
+				if !bytes.Equal(got, auditBodyPayload(n)) {
+					t.Fatalf("reopened Ancient(bodies, %d) payload mismatch", n)
+				}
+			}
+		})
+	}
+}
+
+func TestMigrateV2NonDirectBeforeTxIndexPublishRetryPreservesDurableSegment(t *testing.T) {
+	tables := []string{"bodies", "tx_infos", "state_roots"}
+	txEntries := func(number uint64, _ []byte) ([]TransactionIndexEntry, error) {
+		var hash [32]byte
+		binary.BigEndian.PutUint64(hash[24:], number+1)
+		return []TransactionIndexEntry{{
+			Hash:     hash,
+			Location: transactionLocationMarker | number<<transactionLocationOrdinalBits,
+		}}, nil
+	}
+
+	t.Run("failingRetryPreservesDurableSegment0_16", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("NewFreezer: %v", err)
+		}
+		auditSeedFreezerV1(t, f, 32)
+
+		injected := errors.New("stop after durable V2 manifest [0,16)")
+		_, err = f.MigrateV2(V2MigrationOptions{
+			Tables:                     tables,
+			SegmentBlocks:              16,
+			FrameBlocks:                8,
+			Online:                     true,
+			KeepV1:                     true,
+			TransactionIndexPrefixBits: 8,
+			TransactionIndexEntries:    txEntries,
+			BeforeTransactionIndexPublish: func() error {
+				return injected
+			},
+		})
+		if !errors.Is(err, injected) {
+			_ = f.Close()
+			t.Fatalf("first MigrateV2 err=%v, want %v", err, injected)
+		}
+		if f.V2Coverage() != 0 {
+			_ = f.Close()
+			t.Fatalf("live V2Coverage=%d before retry, want 0", f.V2Coverage())
+		}
+
+		base := filepath.Join(dir, "v2")
+		seg0Name := v2SegmentName(0, 16)
+		seg1Name := v2SegmentName(16, 16)
+		referenced, err := durableV2ManifestSegmentPaths(base)
+		if err != nil {
+			_ = f.Close()
+			t.Fatalf("durableV2ManifestSegmentPaths: %v", err)
+		}
+		for _, kind := range tables {
+			p := filepath.Clean(filepath.Join(base, kind, seg0Name))
+			if _, ok := referenced[p]; !ok {
+				_ = f.Close()
+				t.Fatalf("durable manifest did not reference %s", p)
+			}
+		}
+
+		// Retry on the SAME *Freezer with a failing transform on tx_infos row 16
+		// (after bodies [16,32) is written), forcing cleanupUnpublished to run.
+		transformFail := errors.New("inject transform failure on segment [16,32)")
+		_, err = f.MigrateV2(V2MigrationOptions{
+			Tables:                     tables,
+			SegmentBlocks:              16,
+			FrameBlocks:                8,
+			Online:                     true,
+			KeepV1:                     true,
+			TransactionIndexPrefixBits: 8,
+			TransactionIndexEntries:    txEntries,
+			BeforeTransactionIndexPublish: func() error {
+				return injected
+			},
+			Transform: func(kind string, number uint64, data, _ []byte) ([]byte, error) {
+				if kind == "tx_infos" && number == 16 {
+					return nil, transformFail
+				}
+				return data, nil
+			},
+		})
+		if !errors.Is(err, transformFail) {
+			_ = f.Close()
+			t.Fatalf("retry MigrateV2 err=%v, want %v", err, transformFail)
+		}
+		if f.V2Coverage() != 16 {
+			_ = f.Close()
+			t.Fatalf("live V2Coverage=%d after reconciled retry, want 16", f.V2Coverage())
+		}
+		// Durable [0,16) segment files MUST remain intact on disk, while the
+		// newly created unpublished [16,32) bodies segment was cleaned up.
+		for _, kind := range tables {
+			if _, statErr := os.Stat(filepath.Join(base, kind, seg0Name)); statErr != nil {
+				_ = f.Close()
+				t.Fatalf("durable segment %s/%s missing after failing retry: %v", kind, seg0Name, statErr)
+			}
+		}
+		if _, statErr := os.Stat(filepath.Join(base, "bodies", seg1Name)); !errors.Is(statErr, os.ErrNotExist) {
+			_ = f.Close()
+			t.Fatalf("unpublished bodies/%s should have been cleaned up, stat err=%v", seg1Name, statErr)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		reopened, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("reopen NewFreezer after failing retry: %v", err)
+		}
+		defer reopened.Close()
+		if reopened.V2Coverage() != 16 || reopened.TransactionIndexCoverage() != 0 {
+			t.Fatalf("reopened coverage v2=%d txIndex=%d, want 16/0", reopened.V2Coverage(), reopened.TransactionIndexCoverage())
+		}
+		for n := uint64(0); n < 32; n++ {
+			got, err := reopened.Ancient("bodies", n)
+			if err != nil {
+				t.Fatalf("reopened Ancient(bodies, %d): %v", n, err)
+			}
+			if !bytes.Equal(got, auditBodyPayload(n)) {
+				t.Fatalf("reopened Ancient(bodies, %d) payload mismatch", n)
+			}
+		}
+	})
+
+	t.Run("singleSegmentRetryAdoptsDurableSegment", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("NewFreezer: %v", err)
+		}
+		auditSeedFreezerV1(t, f, 16)
+
+		injected := errors.New("stop after durable [0,16)")
+		_, err = f.MigrateV2(V2MigrationOptions{
+			Tables:                     tables,
+			SegmentBlocks:              16,
+			FrameBlocks:                8,
+			Online:                     true,
+			KeepV1:                     true,
+			TransactionIndexPrefixBits: 8,
+			TransactionIndexEntries:    txEntries,
+			BeforeTransactionIndexPublish: func() error {
+				return injected
+			},
+		})
+		if !errors.Is(err, injected) {
+			_ = f.Close()
+			t.Fatalf("first MigrateV2 err=%v, want %v", err, injected)
+		}
+		res, err := f.MigrateV2(V2MigrationOptions{
+			Tables:                     tables,
+			SegmentBlocks:              16,
+			FrameBlocks:                8,
+			Online:                     true,
+			KeepV1:                     true,
+			TransactionIndexPrefixBits: 8,
+			TransactionIndexEntries:    txEntries,
+			BeforeTransactionIndexPublish: func() error {
+				return injected
+			},
+		})
+		if err != nil {
+			_ = f.Close()
+			t.Fatalf("retry MigrateV2 on reconciled single segment failed: %v", err)
+		}
+		if res.Start != 16 || res.End != 16 || res.Segments != 0 || f.V2Coverage() != 16 {
+			_ = f.Close()
+			t.Fatalf("unexpected retry result=%+v coverage=%d", res, f.V2Coverage())
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		reopened, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("reopen NewFreezer: %v", err)
+		}
+		defer reopened.Close()
+		if reopened.V2Coverage() != 16 {
+			t.Fatalf("reopened V2Coverage=%d, want 16", reopened.V2Coverage())
+		}
+		for n := uint64(0); n < 16; n++ {
+			got, err := reopened.Ancient("bodies", n)
+			if err != nil || !bytes.Equal(got, auditBodyPayload(n)) {
+				t.Fatalf("reopened Ancient(bodies, %d): err=%v match=%v", n, err, bytes.Equal(got, auditBodyPayload(n)))
+			}
+		}
+	})
+}
+
+func TestMigrateV2NonDirectConcurrentModifyAncientsRace(t *testing.T) {
+	dir := t.TempDir()
+	f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+	if err != nil {
+		t.Fatalf("NewFreezer: %v", err)
+	}
+	defer f.Close()
+
+	const initialBlocks = uint64(64)
+	const totalBlocks = uint64(256)
+	auditSeedFreezerV1(t, f, initialBlocks)
+
+	appendDone := make(chan error, 1)
+	appendStarted := make(chan struct{})
+	go func() {
+		next := initialBlocks
+		firstBatch := true
+		for next < totalBlocks {
+			batchEnd := min(next+4, totalBlocks)
+			_, err := f.ModifyAncients(func(op AncientWriteOp) error {
+				for n := next; n < batchEnd; n++ {
+					if err := op.AppendRaw("bodies", n, auditBodyPayload(n)); err != nil {
+						return err
+					}
+					if err := op.AppendRaw("tx_infos", n, []byte(fmt.Sprintf("tx-info-%d", n))); err != nil {
+						return err
+					}
+					var root [32]byte
+					binary.BigEndian.PutUint64(root[:8], n)
+					if err := op.AppendRaw("state_roots", n, root[:]); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				appendDone <- err
+				return
+			}
+			if firstBatch {
+				close(appendStarted)
+				firstBatch = false
+			}
+			next = batchEnd
+			runtime.Gosched()
+		}
+		appendDone <- nil
+	}()
+
+	<-appendStarted
+	var progressBytes atomic.Uint64
+	var progressCount atomic.Uint64
+	for {
+		res, err := f.MigrateV2(V2MigrationOptions{
+			Tables:        []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks: 16,
+			FrameBlocks:   8,
+			Online:        true,
+			KeepV1:        false,
+			Progress: func(p V2MigrationProgress) {
+				progressBytes.Store(p.PhysicalBytes)
+				progressCount.Add(1)
+			},
+		})
+		if err != nil {
+			t.Fatalf("concurrent MigrateV2: %v", err)
+		}
+		if res.End >= totalBlocks {
+			break
+		}
+		select {
+		case err := <-appendDone:
+			if err != nil {
+				t.Fatalf("concurrent ModifyAncients: %v", err)
+			}
+			appendDone = nil
+		default:
+			runtime.Gosched()
+		}
+	}
+	if appendDone != nil {
+		if err := <-appendDone; err != nil {
+			t.Fatalf("concurrent ModifyAncients: %v", err)
+		}
+	}
+	if f.V2Coverage() != totalBlocks {
+		t.Fatalf("V2Coverage=%d, want %d", f.V2Coverage(), totalBlocks)
+	}
+	if progressCount.Load() == 0 || progressBytes.Load() == 0 {
+		t.Fatalf("expected non-zero progress count/bytes, got count=%d bytes=%d", progressCount.Load(), progressBytes.Load())
+	}
+}
+
+func TestRewriteV2TransactionInfosCallbackPanicReleasesV2Mu(t *testing.T) {
+	cases := []struct {
+		name      string
+		setupOpts func() V2TxInfoRewriteOptions
+	}{
+		{
+			name: "observePanic",
+			setupOpts: func() V2TxInfoRewriteOptions {
+				return V2TxInfoRewriteOptions{
+					Observe: func(number uint64, txInfo, body []byte) error {
+						panic("boom-observe")
+					},
+					Transform: func(number uint64, txInfo, body []byte) ([]byte, uint64, error) {
+						return txInfo, 0, nil
+					},
+				}
+			},
+		},
+		{
+			name: "auditTransformPanic",
+			setupOpts: func() V2TxInfoRewriteOptions {
+				return V2TxInfoRewriteOptions{
+					Transform: func(number uint64, txInfo, body []byte) ([]byte, uint64, error) {
+						panic("boom-audit-transform")
+					},
+				}
+			},
+		},
+		{
+			name: "auditProgressPanic",
+			setupOpts: func() V2TxInfoRewriteOptions {
+				return V2TxInfoRewriteOptions{
+					ProgressInterval: time.Nanosecond,
+					Transform: func(number uint64, txInfo, body []byte) ([]byte, uint64, error) {
+						time.Sleep(time.Microsecond)
+						return txInfo, 0, nil
+					},
+					Progress: func(p V2TxInfoRewriteProgress) {
+						if p.Stage == "auditing" {
+							panic("boom-audit-progress")
+						}
+					},
+				}
+			},
+		},
+		{
+			name: "rewriteTransformPanic",
+			setupOpts: func() V2TxInfoRewriteOptions {
+				var calls uint64
+				return V2TxInfoRewriteOptions{
+					Transform: func(number uint64, txInfo, body []byte) ([]byte, uint64, error) {
+						calls++
+						// Complete the 16-row audit pass with modified bytes so
+						// RewriteV2TransactionInfos enters the second v2Mu.RLock()
+						// rewrite section, then panic inside rewrite.
+						if calls > 16 {
+							panic("boom-rewrite-transform")
+						}
+						return append([]byte("compact:"), txInfo...), 1, nil
+					},
+				}
+			},
+		},
+		{
+			name: "rewriteProgressPanic",
+			setupOpts: func() V2TxInfoRewriteOptions {
+				return V2TxInfoRewriteOptions{
+					ProgressInterval: time.Nanosecond,
+					Transform: func(number uint64, txInfo, body []byte) ([]byte, uint64, error) {
+						time.Sleep(time.Microsecond)
+						return append([]byte("compact:"), txInfo...), 1, nil
+					},
+					Progress: func(p V2TxInfoRewriteProgress) {
+						if p.Stage == "rewriting" {
+							panic("boom-rewrite-progress")
+						}
+					},
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+			if err != nil {
+				t.Fatalf("NewFreezer: %v", err)
+			}
+			auditSeedFreezerV1(t, f, 16)
+			if _, err := f.MigrateV2(V2MigrationOptions{
+				Tables:        []string{"bodies", "tx_infos", "state_roots"},
+				SegmentBlocks: 16,
+				FrameBlocks:   8,
+				Online:        true,
+				KeepV1:        false,
+			}); err != nil {
+				_ = f.Close()
+				t.Fatalf("MigrateV2 setup: %v", err)
+			}
+
+			var recovered any
+			func() {
+				defer func() {
+					recovered = recover()
+				}()
+				_, _ = f.RewriteV2TransactionInfos(tc.setupOpts())
+			}()
+			if recovered == nil {
+				_ = f.Close()
+				t.Fatal("expected RewriteV2TransactionInfos callback panic, got nil")
+			}
+
+			// Close() acquires v2BuildMu -> v2Migrate -> writeLock -> v2Mu.Lock().
+			// If v2Mu.RLock() leaked during the panic, Close() will deadlock here.
+			closeDone := make(chan error, 1)
+			go func() {
+				closeDone <- f.Close()
+			}()
+			select {
+			case err := <-closeDone:
+				if err != nil {
+					t.Fatalf("Close after callback panic failed: %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("Close deadlocked after RewriteV2TransactionInfos %s (v2Mu.RLock leaked)", tc.name)
+			}
+		})
+	}
 }

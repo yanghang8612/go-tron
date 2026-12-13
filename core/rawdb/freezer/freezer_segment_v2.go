@@ -1864,6 +1864,43 @@ func durableV2CoverageOnDisk(ancientDir string) (uint64, error) {
 	return maxCoverage, nil
 }
 
+// durableV2ManifestSegmentPaths returns the cleaned paths of all segment files
+// referenced by committed V2 manifests under base/manifests.
+func durableV2ManifestSegmentPaths(base string) (map[string]struct{}, error) {
+	manifestDir := filepath.Join(base, "manifests")
+	entries, err := os.ReadDir(manifestDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read ancient V2 manifests: %w", err)
+	}
+	referenced := make(map[string]struct{}, len(entries)*3)
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(manifestDir, entry.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read ancient V2 manifest %s: %w", entry.Name(), err)
+		}
+		var manifest v2Manifest
+		if err := json.Unmarshal(data, &manifest); err != nil {
+			return nil, fmt.Errorf("decode ancient V2 manifest %s: %w", entry.Name(), err)
+		}
+		if manifest.Version != v2Version || manifest.Count == 0 || len(manifest.Tables) == 0 {
+			return nil, fmt.Errorf("invalid ancient V2 manifest %s", entry.Name())
+		}
+		for kind, name := range manifest.Tables {
+			referenced[filepath.Clean(filepath.Join(base, kind, name))] = struct{}{}
+		}
+	}
+	return referenced, nil
+}
+
 type v2ExpiredRange struct {
 	start uint64
 	count uint64

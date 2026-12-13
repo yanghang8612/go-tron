@@ -128,6 +128,12 @@ type Freezer struct {
 	instanceLock          *flock.Flock // File-system lock to prevent double opens
 	closeOnce             sync.Once
 	closed                atomic.Bool
+
+	// Test-only hooks invoked immediately before Close acquires v2BuildMu and
+	// TruncateTail acquires tailMutation so tests can deterministically verify
+	// lock-entry overlap.
+	testBeforeCloseLock        func()
+	testBeforeTruncateTailLock func()
 }
 
 func (f *Freezer) recordDurableV2Coverage(end uint64) {
@@ -427,6 +433,9 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 
 // Close terminates the chain freezer, closing all the data files.
 func (f *Freezer) Close() error {
+	if hook := f.testBeforeCloseLock; hook != nil {
+		hook()
+	}
 	f.v2BuildMu.Lock()
 	defer f.v2BuildMu.Unlock()
 	f.v2Migrate.Lock()
@@ -1342,6 +1351,9 @@ func (f *Freezer) TruncateHead(items uint64) (uint64, error) {
 // new tail in table metadata. Call PruneTailFiles to reclaim fully-hidden data
 // shards from disk.
 func (f *Freezer) TruncateTail(items uint64) (uint64, error) {
+	if hook := f.testBeforeTruncateTailLock; hook != nil {
+		hook()
+	}
 	f.tailMutation.Lock()
 	defer f.tailMutation.Unlock()
 	return f.truncateTailLocked(items)

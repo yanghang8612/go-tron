@@ -102,64 +102,57 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 		}
 		segmentStarted := time.Now()
 
-		f.v2Mu.RLock()
-		source := f.v2
-		if source == nil || source.coverage < manifest.Start+manifest.Count {
-			f.v2Mu.RUnlock()
-			return result, fmt.Errorf("ancient V2 store does not cover manifest [%d,%d)", manifest.Start, manifest.Start+manifest.Count)
-		}
 		var (
 			segmentRemoved uint64
 			segmentChanged bool
-			lastProgress   = time.Now()
 		)
-		readSource := func(number uint64) ([]byte, []byte, error) {
-			txInfo, err := source.read("tx_infos", number)
-			if err != nil {
-				return nil, nil, err
+		if err := func() error {
+			f.v2Mu.RLock()
+			defer f.v2Mu.RUnlock()
+			source := f.v2
+			if source == nil || source.coverage < manifest.Start+manifest.Count {
+				return fmt.Errorf("ancient V2 store does not cover manifest [%d,%d)", manifest.Start, manifest.Start+manifest.Count)
 			}
-			body, err := source.read("bodies", number)
-			if err != nil {
-				return nil, nil, err
-			}
-			return txInfo, body, nil
-		}
-		for number := manifest.Start; number < manifest.Start+manifest.Count; number++ {
-			if err := options.Context.Err(); err != nil {
-				f.v2Mu.RUnlock()
-				return result, err
-			}
-			txInfo, body, err := readSource(number)
-			if err != nil {
-				f.v2Mu.RUnlock()
-				return result, fmt.Errorf("audit ancient V2 tx_infos segment %d row %d: %w", manifest.Start, number, err)
-			}
-			if options.Observe != nil {
-				if err := options.Observe(number, txInfo, body); err != nil {
-					f.v2Mu.RUnlock()
-					return result, err
+			lastProgress := time.Now()
+			for number := manifest.Start; number < manifest.Start+manifest.Count; number++ {
+				if err := options.Context.Err(); err != nil {
+					return err
+				}
+				txInfo, err := source.read("tx_infos", number)
+				if err != nil {
+					return fmt.Errorf("audit ancient V2 tx_infos segment %d row %d: %w", manifest.Start, number, err)
+				}
+				body, err := source.read("bodies", number)
+				if err != nil {
+					return fmt.Errorf("audit ancient V2 tx_infos segment %d row %d: %w", manifest.Start, number, err)
+				}
+				if options.Observe != nil {
+					if err := options.Observe(number, txInfo, body); err != nil {
+						return err
+					}
+				}
+				data, removed, err := options.Transform(number, txInfo, body)
+				if err != nil {
+					return fmt.Errorf("audit ancient V2 tx_infos segment %d row %d: %w", manifest.Start, number, err)
+				}
+				segmentRemoved += removed
+				if !bytes.Equal(data, txInfo) {
+					segmentChanged = true
+				}
+				if options.Progress != nil && options.ProgressInterval > 0 && time.Since(lastProgress) >= options.ProgressInterval {
+					options.Progress(V2TxInfoRewriteProgress{
+						Stage: "auditing", Segment: result.Segments + 1,
+						Start: manifest.Start, End: manifest.Start + manifest.Count,
+						Rows: number - manifest.Start + 1, RemovedBytes: segmentRemoved,
+						Elapsed: time.Since(segmentStarted),
+					})
+					lastProgress = time.Now()
 				}
 			}
-			data, removed, err := options.Transform(number, txInfo, body)
-			if err != nil {
-				f.v2Mu.RUnlock()
-				return result, fmt.Errorf("audit ancient V2 tx_infos segment %d row %d: %w", manifest.Start, number, err)
-			}
-			segmentRemoved += removed
-			if !bytes.Equal(data, txInfo) {
-				segmentChanged = true
-			}
-			if options.Progress != nil && options.ProgressInterval > 0 && time.Since(lastProgress) >= options.ProgressInterval {
-				options.Progress(V2TxInfoRewriteProgress{
-					Stage: "auditing", Segment: result.Segments + 1,
-					Start: manifest.Start, End: manifest.Start + manifest.Count,
-					Rows: number - manifest.Start + 1, RemovedBytes: segmentRemoved,
-					Elapsed: time.Since(segmentStarted),
-				})
-				lastProgress = time.Now()
-			}
+			return nil
+		}(); err != nil {
+			return result, err
 		}
-		f.v2Mu.RUnlock()
 
 		if !segmentChanged {
 			if options.BeforePublish != nil {
@@ -185,38 +178,48 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 
 		newName := strings.TrimSuffix(v2SegmentName(manifest.Start, manifest.Count), ".gtv2") + "-txidless.gtv2"
 		newPath := filepath.Join(base, "tx_infos", newName)
-		lastProgress = time.Now()
-		var writeRows uint64
-		readTransformed := func(number uint64) ([]byte, error) {
-			txInfo, body, err := readSource(number)
-			if err != nil {
-				return nil, err
+		err = func() error {
+			f.v2Mu.RLock()
+			defer f.v2Mu.RUnlock()
+			source := f.v2
+			if source == nil || source.coverage < manifest.Start+manifest.Count {
+				return fmt.Errorf("ancient V2 store does not cover manifest [%d,%d)", manifest.Start, manifest.Start+manifest.Count)
 			}
-			data, _, err := options.Transform(number, txInfo, body)
-			writeRows++
-			if options.Progress != nil && options.ProgressInterval > 0 && time.Since(lastProgress) >= options.ProgressInterval {
-				options.Progress(V2TxInfoRewriteProgress{
-					Stage: "rewriting", Segment: result.Segments + 1,
-					Start: manifest.Start, End: manifest.Start + manifest.Count,
-					Rows: writeRows, RemovedBytes: segmentRemoved,
-					Elapsed: time.Since(segmentStarted),
-				})
-				lastProgress = time.Now()
+			readSource := func(number uint64) ([]byte, []byte, error) {
+				txInfo, err := source.read("tx_infos", number)
+				if err != nil {
+					return nil, nil, err
+				}
+				body, err := source.read("bodies", number)
+				if err != nil {
+					return nil, nil, err
+				}
+				return txInfo, body, nil
 			}
-			return data, err
-		}
-
-		f.v2Mu.RLock()
-		source = f.v2
-		if source == nil || source.coverage < manifest.Start+manifest.Count {
-			f.v2Mu.RUnlock()
-			return result, fmt.Errorf("ancient V2 store does not cover manifest [%d,%d)", manifest.Start, manifest.Start+manifest.Count)
-		}
-		err = writeV2Segment(newPath, manifest.Start, manifest.Count, manifest.FrameBlocks, func(number uint64) ([]byte, error) {
-			return readTransformed(number)
-		})
-		if err == nil {
-			err = verifyV2Segment(options.Context, newPath, "tx_infos", manifest.Start, manifest.Count, func(number uint64) ([]byte, error) {
+			lastProgress := time.Now()
+			var writeRows uint64
+			readTransformed := func(number uint64) ([]byte, error) {
+				txInfo, body, err := readSource(number)
+				if err != nil {
+					return nil, err
+				}
+				data, _, err := options.Transform(number, txInfo, body)
+				writeRows++
+				if options.Progress != nil && options.ProgressInterval > 0 && time.Since(lastProgress) >= options.ProgressInterval {
+					options.Progress(V2TxInfoRewriteProgress{
+						Stage: "rewriting", Segment: result.Segments + 1,
+						Start: manifest.Start, End: manifest.Start + manifest.Count,
+						Rows: writeRows, RemovedBytes: segmentRemoved,
+						Elapsed: time.Since(segmentStarted),
+					})
+					lastProgress = time.Now()
+				}
+				return data, err
+			}
+			if err := writeV2Segment(newPath, manifest.Start, manifest.Count, manifest.FrameBlocks, readTransformed); err != nil {
+				return err
+			}
+			return verifyV2Segment(options.Context, newPath, "tx_infos", manifest.Start, manifest.Count, func(number uint64) ([]byte, error) {
 				txInfo, body, readErr := readSource(number)
 				if readErr != nil {
 					return nil, readErr
@@ -224,8 +227,7 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 				data, _, transformErr := options.Transform(number, txInfo, body)
 				return data, transformErr
 			})
-		}
-		f.v2Mu.RUnlock()
+		}()
 		if err != nil {
 			_ = os.Remove(newPath)
 			return result, fmt.Errorf("rewrite ancient V2 tx_infos segment %d: %w", manifest.Start, err)
