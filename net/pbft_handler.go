@@ -97,6 +97,7 @@ type PbftHandler struct {
 	testBeforeReplayPre    func(no string)
 	testBeforeReplayPrep   func(no string)
 	testBeforeSelfDispatch atomic.Pointer[func(no string)]
+	testBeforeSelfDedup    atomic.Pointer[func(no string)]
 	testAfterSelfDispatch  atomic.Pointer[func(no string)]
 
 	dispatchMu sync.RWMutex
@@ -656,19 +657,31 @@ func (h *PbftHandler) handleSelfPbftMsgForSlot(payload []byte, expectedNo string
 		return
 	}
 	dk := pbftDedupKey(raw.GetViewN(), raw.GetDataType(), srAddr, raw.GetMsgType(), raw.GetData())
-	now := time.Now()
+	if hook := h.testBeforeSelfDedup.Load(); hook != nil && *hook != nil {
+		(*hook)(pbftNo(raw.GetViewN(), raw.GetDataType()))
+	}
+	// Publish self-dispatch dedup ONLY inside h.smMu after generation/admission
+	// validation succeeds so a concurrent fork switch during sig recovery never
+	// poisons h.dedup with a stale 10-minute entry.
+	switch raw.GetMsgType() {
+	case corepb.PBFTMessage_PREPREPARE:
+		h.onPrePrepareWithDedup(raw, rawBytes, sig, srAddr, false, dk)
+	case corepb.PBFTMessage_PREPARE:
+		h.onPrepareForSlotWithDedup(raw, rawBytes, sig, srAddr, expectedGen, expectedDataHash, checkDataHash, dk)
+	case corepb.PBFTMessage_COMMIT:
+		h.onCommitForSlotWithDedup(raw, rawBytes, sig, srAddr, expectedGen, dk)
+	}
+}
+
+func (h *PbftHandler) recordSelfDedupLocked(dk string, now time.Time) {
+	if dk == "" {
+		return
+	}
+	// Leaf lock order: h.smMu (already held) -> h.mu (leaf).
 	h.mu.Lock()
 	h.evictDedupLocked(now)
 	h.dedup[dk] = now.Add(pbftDedupTTL)
 	h.mu.Unlock()
-	switch raw.GetMsgType() {
-	case corepb.PBFTMessage_PREPREPARE:
-		h.onPrePrepare(raw, rawBytes, sig, srAddr, false)
-	case corepb.PBFTMessage_PREPARE:
-		h.onPrepareForSlot(raw, rawBytes, sig, srAddr, expectedGen, expectedDataHash, checkDataHash)
-	case corepb.PBFTMessage_COMMIT:
-		h.onCommitForSlot(raw, rawBytes, sig, srAddr, expectedGen)
-	}
 }
 
 // HandlePbftMsg is the entry point for PBFT_MSG (0x34) messages.
@@ -874,6 +887,10 @@ func (h *PbftHandler) markCompletedNoLock(no string, data []byte, now time.Time)
 }
 
 func (h *PbftHandler) onPrePrepare(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byte, srAddr tcommon.Address, isSwitch bool) {
+	h.onPrePrepareWithDedup(raw, rawBytes, sig, srAddr, isSwitch, "")
+}
+
+func (h *PbftHandler) onPrePrepareWithDedup(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byte, srAddr tcommon.Address, isSwitch bool, selfDedupKey string) {
 	viewN := raw.GetViewN()
 	dt := raw.GetDataType()
 	no := pbftNo(viewN, dt)
@@ -909,6 +926,7 @@ func (h *PbftHandler) onPrePrepare(raw *corepb.PBFTMessage_Raw, rawBytes, sig []
 	}
 	h.preVotes[no] = append([]byte(nil), raw.GetData()...)
 	h.timeOuts[no] = now
+	h.recordSelfDedupLocked(selfDedupKey, now)
 	gen := h.openSlotGenNoLock(no)
 	replayed := h.checkPrepareMsgCacheNoLock(no)
 	beforeReplay := h.testBeforeReplayPre
@@ -935,6 +953,10 @@ func (h *PbftHandler) onPrepare(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byt
 }
 
 func (h *PbftHandler) onPrepareForSlot(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byte, srAddr tcommon.Address, expectedGen uint64, expectedDataHash [32]byte, checkDataHash bool) {
+	h.onPrepareForSlotWithDedup(raw, rawBytes, sig, srAddr, expectedGen, expectedDataHash, checkDataHash, "")
+}
+
+func (h *PbftHandler) onPrepareForSlotWithDedup(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byte, srAddr tcommon.Address, expectedGen uint64, expectedDataHash [32]byte, checkDataHash bool, selfDedupKey string) {
 	viewN := raw.GetViewN()
 	epoch := raw.GetEpoch()
 	dt := raw.GetDataType()
@@ -969,6 +991,7 @@ func (h *PbftHandler) onPrepareForSlot(raw *corepb.PBFTMessage_Raw, rawBytes, si
 		// PREPREPARE hasn't arrived yet; cache this PREPARE.
 		if len(h.pareMsgCache) < pbftCacheMaxSize {
 			h.pareMsgCache = append(h.pareMsgCache, pbftCachedMsg{raw: raw, rawBytes: rawBytes, sig: sig, srAddr: srAddr, added: now})
+			h.recordSelfDedupLocked(selfDedupKey, now)
 		}
 		h.smMu.Unlock()
 		return
@@ -979,6 +1002,7 @@ func (h *PbftHandler) onPrepareForSlot(raw *corepb.PBFTMessage_Raw, rawBytes, si
 	}
 	h.pareVoteMap[sk] = struct{}{}
 	h.recordSlotSMKeyLocked(no, sk)
+	h.recordSelfDedupLocked(selfDedupKey, now)
 	gen := h.slotGen[no]
 	replayedCommits := h.checkCommitMsgCacheNoLock(sk)
 
@@ -1020,6 +1044,10 @@ func (h *PbftHandler) onCommit(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byte
 }
 
 func (h *PbftHandler) onCommitForSlot(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byte, srAddr tcommon.Address, expectedGen uint64) {
+	h.onCommitForSlotWithDedup(raw, rawBytes, sig, srAddr, expectedGen, "")
+}
+
+func (h *PbftHandler) onCommitForSlotWithDedup(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byte, srAddr tcommon.Address, expectedGen uint64, selfDedupKey string) {
 	viewN := raw.GetViewN()
 	epoch := raw.GetEpoch()
 	dt := raw.GetDataType()
@@ -1045,6 +1073,7 @@ func (h *PbftHandler) onCommitForSlot(raw *corepb.PBFTMessage_Raw, rawBytes, sig
 		// PREPARE from this SR hasn't arrived yet; cache this COMMIT.
 		if len(h.commitMsgCache) < pbftCacheMaxSize {
 			h.commitMsgCache = append(h.commitMsgCache, pbftCachedMsg{raw: raw, rawBytes: rawBytes, sig: sig, srAddr: srAddr, added: now})
+			h.recordSelfDedupLocked(selfDedupKey, now)
 		}
 		h.smMu.Unlock()
 		return
@@ -1055,6 +1084,7 @@ func (h *PbftHandler) onCommitForSlot(raw *corepb.PBFTMessage_Raw, rawBytes, sig
 	}
 	h.commitVoteMap[sk] = struct{}{}
 	h.recordSlotSMKeyLocked(no, sk)
+	h.recordSelfDedupLocked(selfDedupKey, now)
 
 	if h.agreeCommit[dk] == 0 {
 		h.recordSlotDataKeyLocked(no, dk)

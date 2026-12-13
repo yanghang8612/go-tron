@@ -805,7 +805,7 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 		cDone := make(chan bool, 1)
 		primaryDone := make(chan struct{})
 		var cOnce sync.Once
-		var bAttempted, cAttempted atomic.Bool
+		var bAttempted, cAttempted, cEnteredTimedOut atomic.Bool
 		orderCHook := func(p *p2p.Peer, code byte, _ []byte) bool {
 			if code != p2p.MsgFetchInvData {
 				return false
@@ -819,7 +819,7 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 				}
 				h.fetchBlockMu.Unlock()
 				_ = h.checkHedgedBlockFetch(now)
-				// 2. Register peerC's offer and trigger Hedge C (reserves attempts=3, exhausted=true), pausing C inside TrySend.
+				// 2. Register peerC's offer and trigger Hedge C (reserves attempts=3), pausing C inside TrySend.
 				psC.recordAdvBlockOffer(hC, 1, now)
 				h.fetchBlockMu.Lock()
 				if h.inFlightBlock != nil && h.inFlightBlock.hash == hC {
@@ -832,6 +832,7 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 				select {
 				case <-cEntered:
 				case <-time.After(2 * time.Second):
+					cEnteredTimedOut.Store(true)
 				}
 				// 3. Primary A fails while Hedge C is still in TrySend!
 				return false
@@ -858,6 +859,9 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 		case <-primaryDone:
 		case <-time.After(2 * time.Second):
 			t.Fatal("Order C: timed out waiting for primary rollback")
+		}
+		if cEnteredTimedOut.Load() {
+			t.Fatal("Order C: timed out waiting for Hedge C to enter TrySend")
 		}
 		close(releaseC)
 		var keepC bool
@@ -887,8 +891,132 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 		}
 	}
 
+	// Order C2 (R3-07 Reverse Settlement): Primary A remains provisional ->
+	// Hedge B succeeds (accepted=1) -> Hedge C succeeds BEFORE Primary A fails
+	// (accepted=2 < maxHedgedBlockAttempts, so tracker stays installed!) ->
+	// Primary A then fails -> tracker drops to attempts=2 (still alive!),
+	// advFetching transfers to surviving hedge (blocking untracked 4th-peer INV),
+	// and the unused 3rd attempt remains available for 4th peer!
+	{
+		peerC2, closeC2 := testPeer(t, "198.51.100.101:18888")
+		defer closeC2()
+		psC2 := &peerState{peer: peerC2, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+		peerD4, closeD4 := testPeer(t, "198.51.100.102:18888")
+		defer closeD4()
+		psD4 := &peerState{peer: peerD4, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+		h.mu.Lock()
+		h.peers[peerC2.ID()] = psC2
+		h.peers[peerD4.ID()] = psD4
+		h.mu.Unlock()
+		defer func() {
+			h.mu.Lock()
+			delete(h.peers, peerC2.ID())
+			delete(h.peers, peerD4.ID())
+			h.mu.Unlock()
+		}()
+
+		var hC2 tcommon.Hash
+		binary.BigEndian.PutUint64(hC2[:8], 1)
+		hC2[31] = 0x6e
+		altPS.recordAdvBlockOffer(hC2, 1, now)
+		h.fetchBlockTimeout = 50 * time.Millisecond
+		// Give congested primary A higher latency than peerD4 so the unused 3rd
+		// attempt deterministically selects peerD4 regardless of map iteration order.
+		ps.blockLatencyMu.Lock()
+		prevLatCnt, prevLatAvg := ps.blockFetchCount, ps.blockFetchAvgMs
+		ps.blockFetchCount = 1
+		ps.blockFetchAvgMs = 500
+		ps.blockLatencyMu.Unlock()
+		defer func() {
+			ps.blockLatencyMu.Lock()
+			ps.blockFetchCount = prevLatCnt
+			ps.blockFetchAvgMs = prevLatAvg
+			ps.blockLatencyMu.Unlock()
+		}()
+
+		var keepAfterC2 bool
+		var c2Succeeded atomic.Bool
+		var d4UntrackedSends atomic.Int32
+		var c2PrimaryOnce sync.Once
+		orderC2Hook := func(p *p2p.Peer, code byte, _ []byte) bool {
+			if code != p2p.MsgFetchInvData {
+				return false
+			}
+			switch p {
+			case peer:
+				c2PrimaryOnce.Do(func() {
+					// 1. Hedge B succeeds while primary A is still provisional.
+					h.fetchBlockMu.Lock()
+					if h.inFlightBlock != nil && h.inFlightBlock.hash == hC2 {
+						h.inFlightBlock.lastAttempt = now.Add(-200 * time.Millisecond)
+					}
+					h.fetchBlockMu.Unlock()
+					_ = h.checkHedgedBlockFetch(now)
+					// 2. Hedge C2 succeeds BEFORE Primary A fails!
+					psC2.recordAdvBlockOffer(hC2, 1, now)
+					h.fetchBlockMu.Lock()
+					if h.inFlightBlock != nil && h.inFlightBlock.hash == hC2 {
+						h.inFlightBlock.lastAttempt = now.Add(-200 * time.Millisecond)
+					}
+					h.fetchBlockMu.Unlock()
+					keepAfterC2 = h.checkHedgedBlockFetch(now)
+				})
+				// 3. Primary A now fails!
+				return false
+			case altPeer:
+				return true
+			case peerC2:
+				c2Succeeded.Store(true)
+				return true
+			case peerD4:
+				d4UntrackedSends.Add(1)
+				return true
+			}
+			return false
+		}
+		testPeerTrySendHook.Store(&orderC2Hook)
+		invC2, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{hC2[:]}})
+		h.handleInventory(peer, ps, invC2)
+
+		if !c2Succeeded.Load() || !keepAfterC2 {
+			t.Fatalf("R3-07 Order C2: reverse settlement detached tracker prematurely: c2Succeeded=%v keepAfterC2=%v", c2Succeeded.Load(), keepAfterC2)
+		}
+		h.fetchBlockMu.Lock()
+		fbC2 := h.inFlightBlock
+		attC2 := 0
+		exhC2 := false
+		if fbC2 != nil {
+			attC2 = fbC2.attempts
+			exhC2 = fbC2.exhausted
+		}
+		h.fetchBlockMu.Unlock()
+		if fbC2 == nil || attC2 != 2 || exhC2 {
+			t.Fatalf("R3-07 Order C2: tracker state after A failed behind B+C2 = (fb=%v attempts=%d exhausted=%v), want (true, 2, false)",
+				fbC2 != nil, attC2, exhC2)
+		}
+		// 4th peer INV must be blocked from untracked duplicate fetch by surviving-hedge advFetching!
+		h.handleInventory(peerD4, psD4, invC2)
+		if got := d4UntrackedSends.Load(); got != 0 {
+			t.Fatalf("R3-07 Order C2: 4th peer INV dispatched %d untracked fetch(es) despite surviving hedges B+C2", got)
+		}
+		if !psD4.hasFreshAdvBlockOffer(hC2, time.Now(), advReceiveTimeout) {
+			t.Fatal("R3-07 Order C2: 4th peer INV did not record adv offer")
+		}
+		// And the unused 3rd attempt CAN now be dispatched to peerD4 via checkHedgedBlockFetch!
+		h.fetchBlockMu.Lock()
+		h.inFlightBlock.lastAttempt = now.Add(-200 * time.Millisecond)
+		h.fetchBlockMu.Unlock()
+		keepAfterD4 := h.checkHedgedBlockFetch(now)
+		if got := d4UntrackedSends.Load(); got != 1 || keepAfterD4 {
+			t.Fatalf("R3-07 Order C2: unused 3rd attempt to peerD4 failed: sends=%d keepAfterD4=%v", got, keepAfterD4)
+		}
+		h.completeNextBlockFetch(hC2)
+		h.clearAdvFetching(hC2)
+	}
+
 	// Order D (R3-07): Delivery detaches/completes h.inFlightBlock BEFORE primary
-	// peerTrySend fails -> failed primary MUST still be pruned from hedgedOriginPeers!
+	// peerTrySend fails -> failed primary MUST still be pruned from BOTH
+	// hedgedOriginPeers AND recentHedgedBlocks (after completeNextBlockFetch).
 	{
 		var hD tcommon.Hash
 		binary.BigEndian.PutUint64(hD[:8], 1)
@@ -911,8 +1039,8 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 				}
 				h.fetchBlockMu.Unlock()
 				_ = h.checkHedgedBlockFetch(now)
-				// Simulate altPeer delivering hD and detaching h.inFlightBlock BEFORE primary TrySend returns false!
-				h.stopInFlightNextBlock(hD)
+				// Simulate altPeer delivering hD and moving origins into recentHedgedBlocks BEFORE primary TrySend returns false!
+				h.completeNextBlockFetch(hD)
 				return false
 			}
 			return false
@@ -925,13 +1053,82 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 		}
 		h.fetchBlockMu.Lock()
 		remOrigins := append([]*p2p.Peer(nil), h.hedgedOriginPeers[hD]...)
+		_, peerInRecent := h.recentHedgedBlocks[hD].peers[peer]
+		_, altInRecent := h.recentHedgedBlocks[hD].peers[altPeer]
 		delete(h.hedgedOriginPeers, hD)
+		delete(h.recentHedgedBlocks, hD)
 		h.fetchBlockMu.Unlock()
 		for _, p := range remOrigins {
 			if p == peer {
 				t.Fatalf("R3-07 Order D: failed primary peer remained in hedgedOriginPeers after detached tracker: %v", remOrigins)
 			}
 		}
+		if peerInRecent || !altInRecent {
+			t.Fatalf("R3-07 Order D: unexpected recentHedgedBlocks state after detached rollback: peerInRecent=%v altInRecent=%v (want false/true)",
+				peerInRecent, altInRecent)
+		}
+	}
+
+	// Order E (R3-07 Disconnect Transfer): Primary A accepts send -> Hedge B accepts ->
+	// Primary A disconnects via OnPeerDisconnected(peer) -> advFetching[hE] MUST transfer
+	// to surviving Hedge B (not be deleted!), blocking a 3rd peer INV from untracked fetch!
+	{
+		discPeer, closeDisc := testPeer(t, "198.51.100.103:18888")
+		defer closeDisc()
+		discPS := &peerState{peer: discPeer, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+		peerE3, closeE3 := testPeer(t, "198.51.100.104:18888")
+		defer closeE3()
+		psE3 := &peerState{peer: peerE3, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+		h.mu.Lock()
+		h.peers[discPeer.ID()] = discPS
+		h.peers[peerE3.ID()] = psE3
+		h.mu.Unlock()
+		defer func() {
+			h.mu.Lock()
+			delete(h.peers, discPeer.ID())
+			delete(h.peers, peerE3.ID())
+			h.mu.Unlock()
+		}()
+
+		var hE tcommon.Hash
+		binary.BigEndian.PutUint64(hE[:8], 1)
+		hE[31] = 0x6f
+		altPS.recordAdvBlockOffer(hE, 1, now)
+		h.fetchBlockTimeout = 50 * time.Millisecond
+		var e3Sends atomic.Int32
+		orderEHook := func(p *p2p.Peer, code byte, _ []byte) bool {
+			if code != p2p.MsgFetchInvData {
+				return false
+			}
+			if p == peerE3 {
+				e3Sends.Add(1)
+			}
+			return true
+		}
+		testPeerTrySendHook.Store(&orderEHook)
+		invE, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{hE[:]}})
+		h.handleInventory(discPeer, discPS, invE)
+		h.fetchBlockMu.Lock()
+		h.inFlightBlock.lastAttempt = now.Add(-200 * time.Millisecond)
+		h.fetchBlockMu.Unlock()
+		_ = h.checkHedgedBlockFetch(now)
+
+		// Disconnect primary discPeer while altPeer hedge survives!
+		h.OnPeerDisconnected(discPeer)
+
+		h.advFetchingMu.Lock()
+		entryE, hasAdvE := h.advFetchingA[hE]
+		h.advFetchingMu.Unlock()
+		if !hasAdvE || entryE.peer != altPeer {
+			t.Fatalf("R3-07 Order E: OnPeerDisconnected did not transfer advFetching to surviving altPeer: has=%v owner=%v want=%v",
+				hasAdvE, entryE.peer, altPeer)
+		}
+		h.handleInventory(peerE3, psE3, invE)
+		if got := e3Sends.Load(); got != 0 {
+			t.Fatalf("R3-07 Order E: 3rd peer INV dispatched %d untracked fetch(es) after primary disconnect despite surviving hedge", got)
+		}
+		h.completeNextBlockFetch(hE)
+		h.clearAdvFetching(hE)
 	}
 	testPeerTrySendHook.Store(&dropAll)
 

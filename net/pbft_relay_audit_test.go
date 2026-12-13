@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
@@ -237,18 +238,7 @@ func TestNET02_PbftCommitCacheProtectionDedupAndRateLimit(t *testing.T) {
 
 	// 5b) 3x101 (303-msg) burst on a fresh peer (200 blocks retained in blockCache + 3 SRL epochs)
 	// must pass without a single rate-limit drop, while flooding beyond 320 throttles cleanly.
-	// Prebuild all payloads before sending so signing latency does not refill the 320/s bucket mid-burst.
-	c1c, c2c := stdnet.Pipe()
-	defer c1c.Close()
-	defer c2c.Close()
-	burstPeer := p2p.NewPeer(c1c, "198.51.100.57:18888", false, th)
-	burstPS := &peerState{peer: burstPeer, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
-	th.mu.Lock()
-	th.peers[burstPeer.ID()] = burstPS
-	th.mu.Unlock()
-	th.pbftDataSync = NewPbftDataSyncHandler(pbc, pbc.DB())
-	th.pbftDataSync.SetAgreeNodeCount(1)
-
+	// Prebuild all payloads before entering the synctest bubble.
 	burstPayloads := make([][]byte, 0, 303)
 	for batch := int64(0); batch < 3; batch++ {
 		for i := int64(1); i <= 100; i++ {
@@ -269,36 +259,10 @@ func TestNET02_PbftCommitCacheProtectionDedupAndRateLimit(t *testing.T) {
 		floodPayloads[i] = payload
 	}
 
-	// Freeze handler PBFT rate-limiter clock and initialize the 1m summary
-	// timestamp so reportPeerRateLimited accumulates every drop directly in
-	// rateLimitDrops (instead of swap-flushing drop #1 into the Warn summary),
-	// making live burst/flood drop counts 100% exact and refill-proof.
-	fixedClock := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-	th.testPbftNow = func() time.Time { return fixedClock }
-	defer func() { th.testPbftNow = nil }()
-	burstPS.lastRateLimitSummaryNanos.Store(fixedClock.UnixNano())
-
-	for _, payload := range burstPayloads {
-		th.handleProtocolMessage(burstPeer, p2p.MsgPbftCommitMsg, payload)
-	}
-	if drops := burstPS.rateLimitDrops.Load(); drops != 0 {
-		t.Fatalf("3x101 (303-msg) PBFT commit burst suffered %d drops, want 0", drops)
-	}
-	th.pbftDataSync.mu.Lock()
-	gotBurstBlocks := len(th.pbftDataSync.blockCache)
-	gotBurstSRL := len(th.pbftDataSync.srlCache)
-	th.pbftDataSync.mu.Unlock()
-	if gotBurstBlocks != pbftCommitCacheMaxSize || gotBurstSRL != 3 {
-		t.Fatalf("after 3x101 burst: blockCache=%d srlCache=%d, want %d and 3", gotBurstBlocks, gotBurstSRL, pbftCommitCacheMaxSize)
-	}
-
-	// Drain remaining 17 permits to reach 320, then 103 more flood packets -> exact 103 drops
-	// under the frozen clock (unless p2p.RateLimiter owns 0x14 with a different rate).
-	for _, payload := range floodPayloads {
-		th.handleProtocolMessage(burstPeer, p2p.MsgPbftCommitMsg, payload)
-	}
-	// Independently observe actual p2p.NewRateLimiter() behavior without calling
-	// probeP2PPbftLimiter(), then assert both capability detection and exact drops.
+	// Run live handler burst and flood checks inside a synctest bubble so the
+	// virtual clock is frozen for BOTH TronHandler's fallback bucket AND sibling
+	// p2p.RateLimiter (which calls time.Now()), making drop assertions 100%
+	// refill-proof even under heavy scheduling pauses.
 	actualP2POwns := func(code byte) bool {
 		rl := p2p.NewRateLimiter()
 		for range 4096 {
@@ -310,57 +274,93 @@ func TestNET02_PbftCommitCacheProtectionDedupAndRateLimit(t *testing.T) {
 	}
 	wantP2PMsg := actualP2POwns(p2p.MsgPbftMsg)
 	wantP2PCommit := actualP2POwns(p2p.MsgPbftCommitMsg)
-	if !wantP2PCommit {
-		if drops := burstPS.rateLimitDrops.Load(); drops != 103 {
-			t.Fatalf("0x14 flood under frozen clock dropped %d packets, want exact 103 (303+120-320)", drops)
-		}
-	} else {
-		// Merged p2p.RateLimiter uses real time.Now(); push an extra 700 flood
-		// packets (total 1123 = >800 excess over 320 burst) so even a long GC or
-		// scheduler pause cannot replenish all drops.
-		for i := range 700 {
-			th.handleProtocolMessage(burstPeer, p2p.MsgPbftCommitMsg, floodPayloads[i%len(floodPayloads)])
-		}
-		if drops := burstPS.rateLimitDrops.Load(); drops == 0 {
-			t.Fatal("0x14 flood beyond p2p.RateLimiter burst suffered 0 drops, want > 0")
-		}
-	}
-
-	// 5c) 0x34 flood beyond 200 burst throttles deterministically under frozen clock.
-	c1d, c2d := stdnet.Pipe()
-	defer c1d.Close()
-	defer c2d.Close()
-	msgFloodPeer := p2p.NewPeer(c1d, "198.51.100.58:18888", false, th)
-	msgFloodPS := &peerState{peer: msgFloodPeer, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
-	msgFloodPS.lastRateLimitSummaryNanos.Store(fixedClock.UnixNano())
-	th.mu.Lock()
-	th.peers[msgFloodPeer.ID()] = msgFloodPS
-	th.mu.Unlock()
 	msgFloodPayloads := make([][]byte, 280)
 	for i := range msgFloodPayloads {
 		msgFloodPayloads[i] = makePbftPayloadWithData(t, forgedKey, int64(10+i), corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, blkID.Hash[:])
 	}
-	for _, p := range msgFloodPayloads {
-		th.handleProtocolMessage(msgFloodPeer, p2p.MsgPbftMsg, p)
+	bubbleSRAddrs := make([]tcommon.Address, len(srKeys))
+	for i, k := range srKeys {
+		bubbleSRAddrs[i] = crypto.PubkeyToAddress(&k.PublicKey)
 	}
-	if !wantP2PMsg {
-		if drops := msgFloodPS.rateLimitDrops.Load(); drops != 80 {
-			t.Fatalf("0x34 flood under frozen clock dropped %d packets, want exact 80 (280-200)", drops)
+
+	synctest.Test(t, func(t *testing.T) {
+		bubbleBC := makeTestChain(t)
+		bubbleDP := bubbleBC.DynProps()
+		bubbleDP.Set("allow_pbft", 1)
+		bubbleDP.Set("next_maintenance_time", 100_000_000)
+		bubbleDP.Set("maintenance_time_interval", 21_600_000)
+		bubbleBC.SetDynPropsCacheForTest(bubbleDP)
+		rawdb.WriteShuffledWitnesses(bubbleBC.DB(), bubbleSRAddrs)
+
+		bubbleTH := NewTronHandler(bubbleBC, txpool.New(), nil)
+		defer bubbleTH.Stop()
+		bubbleTH.pbftDataSync = NewPbftDataSyncHandler(bubbleBC, bubbleBC.DB())
+		bubbleTH.pbftDataSync.SetAgreeNodeCount(1)
+
+		nowBubble := time.Now()
+		c1c, c2c := stdnet.Pipe()
+		defer c1c.Close()
+		defer c2c.Close()
+		burstPeer := p2p.NewPeer(c1c, "198.51.100.57:18888", false, bubbleTH)
+		burstPS := &peerState{peer: burstPeer, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+		burstPS.lastRateLimitSummaryNanos.Store(nowBubble.UnixNano())
+		bubbleTH.mu.Lock()
+		bubbleTH.peers[burstPeer.ID()] = burstPS
+		bubbleTH.mu.Unlock()
+
+		for _, payload := range burstPayloads {
+			bubbleTH.handleProtocolMessage(burstPeer, p2p.MsgPbftCommitMsg, payload)
 		}
-	} else {
-		// Push an extra 500 packets (total 780 = 580 excess over 200 burst) when
-		// real-clock p2p.RateLimiter owns 0x34 so scheduling pauses cannot mask drops.
-		for i := range 500 {
-			th.handleProtocolMessage(msgFloodPeer, p2p.MsgPbftMsg, msgFloodPayloads[i%len(msgFloodPayloads)])
+		if drops := burstPS.rateLimitDrops.Load(); drops != 0 {
+			t.Fatalf("3x101 (303-msg) PBFT commit burst suffered %d drops, want 0", drops)
 		}
-		if drops := msgFloodPS.rateLimitDrops.Load(); drops == 0 {
-			t.Fatal("0x34 flood beyond p2p.RateLimiter burst suffered 0 drops, want > 0")
+		bubbleTH.pbftDataSync.mu.Lock()
+		gotBurstBlocks := len(bubbleTH.pbftDataSync.blockCache)
+		gotBurstSRL := len(bubbleTH.pbftDataSync.srlCache)
+		bubbleTH.pbftDataSync.mu.Unlock()
+		if gotBurstBlocks != pbftCommitCacheMaxSize || gotBurstSRL != 3 {
+			t.Fatalf("after 3x101 burst: blockCache=%d srlCache=%d, want %d and 3", gotBurstBlocks, gotBurstSRL, pbftCommitCacheMaxSize)
 		}
-	}
+
+		// Drain remaining 17 permits to reach 320, then 103 more flood packets -> exact 103 drops
+		// under the shared frozen virtual clock (or > 0 if p2p.RateLimiter owns 0x14 with a different rate).
+		for _, payload := range floodPayloads {
+			bubbleTH.handleProtocolMessage(burstPeer, p2p.MsgPbftCommitMsg, payload)
+		}
+		if !wantP2PCommit {
+			if drops := burstPS.rateLimitDrops.Load(); drops != 103 {
+				t.Fatalf("0x14 flood under synctest frozen clock dropped %d packets, want exact 103 (303+120-320)", drops)
+			}
+		} else if drops := burstPS.rateLimitDrops.Load(); drops == 0 {
+			t.Fatal("0x14 flood beyond p2p.RateLimiter burst under synctest suffered 0 drops, want > 0")
+		}
+
+		// 5c) 0x34 flood beyond 200 burst throttles deterministically under synctest frozen clock.
+		c1d, c2d := stdnet.Pipe()
+		defer c1d.Close()
+		defer c2d.Close()
+		msgFloodPeer := p2p.NewPeer(c1d, "198.51.100.58:18888", false, bubbleTH)
+		msgFloodPS := &peerState{peer: msgFloodPeer, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+		msgFloodPS.lastRateLimitSummaryNanos.Store(nowBubble.UnixNano())
+		bubbleTH.mu.Lock()
+		bubbleTH.peers[msgFloodPeer.ID()] = msgFloodPS
+		bubbleTH.mu.Unlock()
+		for _, p := range msgFloodPayloads {
+			bubbleTH.handleProtocolMessage(msgFloodPeer, p2p.MsgPbftMsg, p)
+		}
+		if !wantP2PMsg {
+			if drops := msgFloodPS.rateLimitDrops.Load(); drops != 80 {
+				t.Fatalf("0x34 flood under synctest frozen clock dropped %d packets, want exact 80 (280-200)", drops)
+			}
+		} else if drops := msgFloodPS.rateLimitDrops.Load(); drops == 0 {
+			t.Fatal("0x34 flood beyond p2p.RateLimiter burst under synctest suffered 0 drops, want > 0")
+		}
+	})
 
 	// 5d) Deterministic exact burst/drop counts, sustained 303/s over 5 consecutive seconds,
 	// capability detection parity against independent p2p.NewRateLimiter() observation,
 	// and single-owner delegation check.
+	fixedClock := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	var exactLim peerPbftLimiter
 	var allowedCommit, droppedCommit int
 	for range 360 {
@@ -910,10 +910,13 @@ func TestNET28_PostQuorumLateVotesAndForkSwitchStaleReplay(t *testing.T) {
 	// Trigger fork switch (isSwitch=true) while original onPrePrepare is paused off-lock.
 	rig.h.OnBlockAppliedWithEpoch(blk11, 0, true)
 	close(resume)
-	<-donePre
-
-	// Allow any queued self-dispatch (if any had been scheduled) to drain.
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-donePre:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for superseded onPrePrepare goroutine")
+	}
+	// Stop joins all self-dispatch goroutines deterministically (zero sleep).
+	rig.h.Stop()
 
 	if got := len(rig.outboundFiltered(corepb.PBFTMessage_PREPARE)); got != 0 {
 		t.Fatalf("superseded onPrePrepare emitted %d PREPARE(s) after fork switch, want 0", got)
@@ -969,8 +972,12 @@ func TestNET28_PostQuorumLateVotesAndForkSwitchStaleReplay(t *testing.T) {
 	// Fork switch supersedes slot 12 while quorum PREPARE is paused off-lock.
 	rig2.h.OnBlockAppliedWithEpoch(blk12, 0, true)
 	close(resumePrep)
-	<-donePrep
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-donePrep:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for superseded onPrepare goroutine")
+	}
+	rig2.h.Stop()
 
 	if got := len(rig2.outboundFiltered(corepb.PBFTMessage_COMMIT)); got != 0 {
 		t.Fatalf("superseded onPrepare emitted %d COMMIT(s) after fork switch, want 0", got)
@@ -1019,10 +1026,14 @@ func TestNET28_PostQuorumLateVotesAndForkSwitchStaleReplay(t *testing.T) {
 		t.Fatalf("build commit msg: %v", err)
 	}
 
+	// Park BOTH explicit self-dispatch workers strictly AFTER isSlotActive() and
+	// signature recovery (testBeforeSelfDedup), trigger fork supersession, then
+	// release and await completion BEFORE Stop() -> verifies NET-28 dedup cannot
+	// be poisoned in the post-isSlotActive/pre-smMu window either!
 	selfEntered := make(chan struct{}, 2)
 	selfRelease := make(chan struct{})
 	selfDone := make(chan struct{}, 2)
-	beforeSelf := func(no string) {
+	beforeDedup := func(no string) {
 		if no == no13 {
 			selfEntered <- struct{}{}
 			<-selfRelease
@@ -1033,10 +1044,10 @@ func TestNET28_PostQuorumLateVotesAndForkSwitchStaleReplay(t *testing.T) {
 			selfDone <- struct{}{}
 		}
 	}
-	rig3.h.testBeforeSelfDispatch.Store(&beforeSelf)
+	rig3.h.testBeforeSelfDedup.Store(&beforeDedup)
 	rig3.h.testAfterSelfDispatch.Store(&afterSelf)
 	defer func() {
-		rig3.h.testBeforeSelfDispatch.Store(nil)
+		rig3.h.testBeforeSelfDedup.Store(nil)
 		rig3.h.testAfterSelfDispatch.Store(nil)
 		select {
 		case <-selfRelease:
@@ -1045,19 +1056,19 @@ func TestNET28_PostQuorumLateVotesAndForkSwitchStaleReplay(t *testing.T) {
 		}
 	}()
 
-	// Enqueue BOTH self-dispatch goroutines BEFORE fork supersession while staleGen is still active!
+	// Enqueue BOTH self-dispatch goroutines BEFORE fork supersession while staleGen is active.
 	rig3.h.enqueueSelfForSlot(prepPayload13, no13, staleGen, sha256.Sum256(id13.Hash[:]), true)
 	rig3.h.enqueueSelfForSlot(commitPayload13, no13, staleGen, [32]byte{}, false)
 	for range 2 {
 		select {
 		case <-selfEntered:
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for queued self-dispatch workers to park before supersession")
+			t.Fatal("timed out waiting for self-dispatch workers to pass isSlotActive+sig recovery before supersession")
 		}
 	}
 
-	// Supersede slot 13 AFTER workers were queued and parked, then release workers
-	// and wait for BOTH to execute handleSelfPbftMsgForSlot BEFORE Stop() is called!
+	// Supersede slot 13 AFTER workers passed isSlotActive() + sig recovery, then
+	// release workers and wait for BOTH to finish BEFORE Stop() is called!
 	rig3.h.OnBlockAppliedWithEpoch(blk13, 0, true)
 	outBefore := len(rig3.outboundFiltered(corepb.PBFTMessage_PREPARE)) + len(rig3.outboundFiltered(corepb.PBFTMessage_COMMIT))
 	close(selfRelease)
