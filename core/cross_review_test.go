@@ -16,8 +16,10 @@ import (
 	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
-	"github.com/tronprotocol/go-tron/params"
+	params "github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 // TestCrossReview_DoubleShutdownSolidOnlyPreservesDurableHead verifies
@@ -182,7 +184,7 @@ func (db *failingKeyGetDB) Has(key []byte) (bool, error) {
 // error and a missing solidified cutoff block MUST return an error from Close()
 // and MUST NOT fall through to flushing unsolidified blocks above cut to disk.
 func TestCrossReview_SolidifiedCloseErrorNeverFlushesUnsolidified(t *testing.T) {
-	buildMultiSRChain := func(t *testing.T, base ethdb.Database) (*BlockChain, uint64, uint64) {
+	buildMultiSRChain := func(t *testing.T, base ethdb.Database) (*BlockChain, uint64, uint64, tcommon.Address, tcommon.Hash) {
 		t.Helper()
 		keys := make([]*ecdsa.PrivateKey, 3)
 		addrs := make([]tcommon.Address, 3)
@@ -196,7 +198,7 @@ func TestCrossReview_SolidifiedCloseErrorNeverFlushesUnsolidified(t *testing.T) 
 			keys[i] = k
 			addrs[i] = crypto.PubkeyToAddress(&k.PublicKey)
 			witnesses[i] = params.GenesisWitness{Address: addrs[i], VoteCount: int64(100 - i), URL: "http://sr"}
-			accounts[i] = params.GenesisAccount{Address: addrs[i], Balance: 100_000_000}
+			accounts[i] = params.GenesisAccount{Address: addrs[i], Balance: 1_000_000_000}
 		}
 		genesis := &params.Genesis{
 			Config:    params.MainnetChainConfig,
@@ -204,20 +206,77 @@ func TestCrossReview_SolidifiedCloseErrorNeverFlushesUnsolidified(t *testing.T) 
 			Accounts:  accounts,
 			Witnesses: witnesses,
 			DynamicProperties: map[string]int64{
-				"maintenance_time_interval": 21_600_000,
-				"next_maintenance_time":     21_600_000,
+				"maintenance_time_interval":   21_600_000,
+				"next_maintenance_time":       21_600_000,
+				"allow_creation_of_contracts": 1,
+				"allow_tvm_constantinople":    1,
+				"allow_tvm_solidity059":       1,
+				"energy_fee":                  100,
+				"total_energy_current_limit":  90_000_000_000,
+				"total_energy_limit":          90_000_000_000,
 			},
 		}
 		if _, _, err := SetupGenesisBlock(base, genesis); err != nil {
 			t.Fatal(err)
 		}
-		bc, err := NewBlockChain(base, state.NewDatabase(base), genesis.Config)
+		stateDB := state.NewDatabaseWithConfig(base, state.DatabaseConfig{
+			CleanTrieCacheSizeBytes: 1 << 20,
+			CodeCacheSizeBytes:      1 << 20,
+		})
+		bc, err := NewBlockChain(base, stateDB, genesis.Config)
 		if err != nil {
 			t.Fatal(err)
 		}
 		engine := dpos.New(bc)
 		bc.SetEngine(engine)
 		pool := txpool.New()
+		// Deploy a tiny contract in block 1 (solidified before Close) so we can
+		// warm and verify stateDB's codeCache cleanup on Close() error exits.
+		runtimeCode := []byte{0x60, 0x01, 0x60, 0x00, 0x55}
+		initCode := append([]byte{0x60, 0x05, 0x80, 0x60, 0x0b, 0x60, 0x00, 0x39, 0x60, 0x00, 0xf3}, runtimeCode...)
+		cParam, err := anypb.New(&contractpb.CreateSmartContract{
+			OwnerAddress: addrs[0].Bytes(),
+			NewContract: &contractpb.SmartContract{
+				OriginAddress:              addrs[0].Bytes(),
+				Bytecode:                   initCode,
+				ConsumeUserResourcePercent: 100,
+				OriginEnergyLimit:          10_000_000,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		genBlk := bc.CurrentBlock()
+		genNum := genBlk.Number()
+		genHash := genBlk.Hash()
+		deployTx := types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				RefBlockBytes: []byte{byte(genNum >> 8), byte(genNum)},
+				RefBlockHash:  genHash[8:16],
+				Timestamp:     3_000,
+				Expiration:    63_000,
+				FeeLimit:      100_000_000,
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_CreateSmartContract,
+					Parameter: cParam,
+				}},
+			},
+		})
+		sig, err := crypto.Sign(deployTx.Hash().Bytes(), keys[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		deployTx.Proto().Signature = [][]byte{sig}
+		if err := pool.Add(deployTx); err != nil {
+			t.Fatal(err)
+		}
+		dHash := deployTx.Hash()
+		addrHash := tcommon.Keccak256(append(append([]byte(nil), dHash[:]...), addrs[0][:]...))
+		var contractAddr tcommon.Address
+		contractAddr[0] = addrs[0][0]
+		copy(contractAddr[1:], addrHash[12:])
+		codeHash := tcommon.Keccak256(runtimeCode)
+
 		keyByAddr := map[tcommon.Address]*ecdsa.PrivateKey{
 			addrs[0]: keys[0], addrs[1]: keys[1], addrs[2]: keys[2],
 		}
@@ -239,6 +298,7 @@ func TestCrossReview_SolidifiedCloseErrorNeverFlushesUnsolidified(t *testing.T) 
 			if err := bc.InsertBlock(res.Block); err != nil {
 				t.Fatalf("insert %d: %v", i, err)
 			}
+			pool.OnBlock(res.Block)
 		}
 		bc.WaitForFlushSettled()
 		solid := uint64(bc.cachedDynProps().LatestSolidifiedBlockNum())
@@ -246,21 +306,55 @@ func TestCrossReview_SolidifiedCloseErrorNeverFlushesUnsolidified(t *testing.T) 
 		if solid == 0 || solid >= headNum {
 			t.Fatalf("precondition failed: solid=%d head=%d", solid, headNum)
 		}
-		return bc, solid, headNum
+		return bc, solid, headNum, contractAddr, codeHash
 	}
 
 	t.Run("read_commitment_head_error", func(t *testing.T) {
 		rawMem := ethrawdb.NewMemoryDatabase()
 		db := &failingKeyGetDB{Database: rawMem}
-		bc, solid, headNum := buildMultiSRChain(t, db)
+		bc, solid, headNum, contractAddr, codeHash := buildMultiSRChain(t, db)
 		bc.SetFlushSolidifiedOnClose(true)
+
+		// Warm stateDB's codeCache from disk, then delete the backing sc- key
+		// from rawMem so only codeCache holds it. After Close() fails on the
+		// cutoff read error, stateDB.Close() must STILL have released codeCache
+		// (and a second Close() must return the same terminal error).
+		warmState, err := state.New(bc.HeadStateRoot(), bc.stateDB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := warmState.GetCode(contractAddr); len(got) != 5 {
+			t.Fatalf("precondition: warm GetCode len = %d, want 5", len(got))
+		}
+		if err := rawdb.DeleteStateCode(rawMem, codeHash); err != nil {
+			t.Fatal(err)
+		}
+		checkCached, err := state.New(bc.HeadStateRoot(), bc.stateDB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := checkCached.GetCode(contractAddr); len(got) != 5 {
+			t.Fatalf("precondition: codeCache miss before Close(): got len %d", len(got))
+		}
 
 		db.failKey = rawdb.StateCommitmentHeadKey()
 		db.failErr = errors.New("injected commitment head read error")
 
-		err := bc.Close()
+		err = bc.Close()
 		if err == nil || !strings.Contains(err.Error(), "injected commitment head read error") {
 			t.Fatalf("Close() err = %v, want injected commitment head read error", err)
+		}
+		// Second Close() must remain idempotent and return the terminal error (not nil).
+		if err2 := bc.Close(); err2 == nil || !strings.Contains(err2.Error(), "injected commitment head read error") {
+			t.Fatalf("second Close() err = %v, want terminal cutoff error", err2)
+		}
+		// Verify stateDB.Close() actually ran and released codeCache!
+		afterCloseState, err := state.New(bc.HeadStateRoot(), bc.stateDB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := afterCloseState.GetCode(contractAddr); len(got) != 0 {
+			t.Fatalf("stateDB.Close() was skipped on cutoff error: codeCache still served %d bytes", len(got))
 		}
 
 		db.failErr = nil
@@ -275,7 +369,7 @@ func TestCrossReview_SolidifiedCloseErrorNeverFlushesUnsolidified(t *testing.T) 
 
 	t.Run("missing_cutoff_block", func(t *testing.T) {
 		rawMem := ethrawdb.NewMemoryDatabase()
-		bc, solid, headNum := buildMultiSRChain(t, rawMem)
+		bc, solid, headNum, _, _ := buildMultiSRChain(t, rawMem)
 		bc.SetFlushSolidifiedOnClose(true)
 
 		durableBefore, ok, err := rawdb.ReadStateCommitmentHead(rawMem)
@@ -293,6 +387,9 @@ func TestCrossReview_SolidifiedCloseErrorNeverFlushesUnsolidified(t *testing.T) 
 		err = bc.Close()
 		if err == nil || !strings.Contains(err.Error(), "solidified cutoff block") {
 			t.Fatalf("Close() err = %v, want missing solidified cutoff block error", err)
+		}
+		if err2 := bc.Close(); err2 == nil || !strings.Contains(err2.Error(), "solidified cutoff block") {
+			t.Fatalf("second Close() err = %v, want terminal missing cutoff block error", err2)
 		}
 
 		durableAfter, ok, rerr := rawdb.ReadStateCommitmentHead(rawMem)

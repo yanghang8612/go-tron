@@ -1044,31 +1044,22 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 	}
 	batch := bc.db.NewBatch()
 	defer batch.Close()
-	for _, b := range orphans {
-		// Delete orphaned per-account balance-trace rows (atrace-) BEFORE
-		// deleting btrace- so GetAccountBalanceTrace never observes stale
-		// orphan balances if a later fork does not touch those accounts.
-		if btrace, foundTrace, err := rawdb.ReadBlockBalanceTraceStrict(bc.db, int64(b.Number())); err != nil {
-			return fmt.Errorf("read balance trace %d: %w", b.Number(), err)
-		} else if foundTrace && btrace != nil {
-			seenTraceOwners := make(map[tcommon.Address]struct{})
-			for _, txTrace := range btrace.GetTransactionBalanceTrace() {
-				for _, op := range txTrace.GetOperation() {
-					addrBytes := op.GetAddress()
-					if len(addrBytes) != tcommon.AddressLength {
-						continue
-					}
-					addr := tcommon.BytesToAddress(addrBytes)
-					if _, dup := seenTraceOwners[addr]; dup {
-						continue
-					}
-					seenTraceOwners[addr] = struct{}{}
-					if err := rawdb.DeleteAccountTrace(batch, addr.Bytes(), int64(b.Number())); err != nil {
-						return fmt.Errorf("delete account trace %d owner %x: %w", b.Number(), addr, err)
-					}
-				}
+	// Delete ALL persisted hot per-account balance-trace rows (atrace-) in the
+	// unwound height range BEFORE deleting btrace-. Walking atrace- directly
+	// (rather than harvesting owners only from BlockBalanceTrace operations)
+	// also removes accounts touched without a non-zero balance operation (e.g.,
+	// zero-balance contract self-destruction via DeleteAccount).
+	if currentHead > height {
+		if err := rawdb.IterateAccountTraceRows(bc.db, int64(height+1), int64(currentHead), func(owner []byte, blockNum int64, _ int64) (bool, error) {
+			if err := rawdb.DeleteAccountTrace(batch, owner, blockNum); err != nil {
+				return false, fmt.Errorf("delete account trace %d owner %x: %w", blockNum, owner, err)
 			}
+			return true, nil
+		}); err != nil {
+			return fmt.Errorf("iterate orphan account traces [%d,%d]: %w", height+1, currentHead, err)
 		}
+	}
+	for _, b := range orphans {
 		// Hash -> number index (bh-) and number -> hash index (bnh-)
 		if err := rawdb.DeleteBlockNumber(batch, b.Hash()); err != nil {
 			return fmt.Errorf("delete block number %d (%x): %w", b.Number(), b.Hash(), err)

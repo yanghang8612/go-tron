@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,8 +40,11 @@ const (
 	DefaultBackupInitialDelay      time.Duration = 1000 * time.Millisecond
 	DefaultBackupDNSRefreshPeriod  time.Duration = 60 * time.Second
 	defaultBackupDNSLookupTimeout  time.Duration = 5 * time.Second
-	backupMaxStatusQueue                         = 1024
 )
+
+// ErrBackupManagerStopped is returned when Bind or Start is called after
+// terminal shutdown has begun.
+var ErrBackupManagerStopped = errors.New("backup manager stopped")
 
 // BackupStatus mirrors java-tron BackupManager.BackupStatusEnum.
 type BackupStatus int32
@@ -223,10 +227,12 @@ type BackupManager struct {
 	workersWG       sync.WaitGroup
 	dispatchWG      sync.WaitGroup
 
-	statusMu     sync.Mutex
-	statusCond   *sync.Cond
-	statusQueue  []statusChangeEvent
-	statusClosed bool
+	statusMu         sync.Mutex
+	statusCond       *sync.Cond
+	statusQueue      []statusChangeEvent
+	statusHead       int
+	statusClosed     bool
+	inStatusCallback atomic.Bool
 
 	dnsLookupTimeout time.Duration
 	lookupIPAddrFn   func(ctx context.Context, host string) ([]net.IPAddr, error)
@@ -277,6 +283,7 @@ func NewBackupManager(cfg BackupConfig) (*BackupManager, error) {
 		enableIPv6:        cfg.EnableIPv6,
 		nowMsFn:           cfg.NowFunc,
 		status:            BackupStatusMaster,
+		stopDone:          make(chan struct{}),
 		dnsLookupTimeout:  defaultBackupDNSLookupTimeout,
 	}
 	bm.statusCond = sync.NewCond(&bm.statusMu)
@@ -382,6 +389,9 @@ func (bm *BackupManager) Bind() error {
 }
 
 func (bm *BackupManager) bindLocked() error {
+	if bm.stopped {
+		return ErrBackupManagerStopped
+	}
 	if bm.conn != nil {
 		return nil
 	}
@@ -421,7 +431,11 @@ func (bm *BackupManager) bindLocked() error {
 // refresh worker. Implements node.Lifecycle.
 func (bm *BackupManager) Start() error {
 	bm.mu.Lock()
-	if bm.started || bm.stopped {
+	if bm.stopped {
+		bm.mu.Unlock()
+		return ErrBackupManagerStopped
+	}
+	if bm.started {
 		bm.mu.Unlock()
 		return nil
 	}
@@ -441,12 +455,11 @@ func (bm *BackupManager) Start() error {
 	bm.quit = quit
 	bm.stopCtx = stopCtx
 	bm.stopCancel = stopCancel
-	bm.stopDone = make(chan struct{})
 	bm.started = true
-	bm.stopped = false
 	bm.dispatchRunning = true
 	bm.statusMu.Lock()
 	bm.statusQueue = nil
+	bm.statusHead = 0
 	bm.statusClosed = false
 	bm.statusMu.Unlock()
 
@@ -492,18 +505,23 @@ func (bm *BackupManager) Start() error {
 	return nil
 }
 
-// Stop shuts down the UDP socket and background goroutines. Implements node.Lifecycle.
-// Concurrent Stop calls all wait until every background worker and status
-// change callback has completed.
-func (bm *BackupManager) Stop() error {
+// RequestStop initiates asynchronous shutdown without blocking on background
+// workers or in-flight status callbacks. Safe to call from inside a
+// SetStatusChangeHook callback. External callers that need to wait for full
+// shutdown should call Stop().
+func (bm *BackupManager) RequestStop() {
+	if bm == nil {
+		return
+	}
+	bm.initiateStop()
+}
+
+func (bm *BackupManager) initiateStop() <-chan struct{} {
 	bm.mu.Lock()
+	done := bm.stopDone
 	if bm.stopped {
-		done := bm.stopDone
 		bm.mu.Unlock()
-		if done != nil {
-			<-done
-		}
-		return nil
+		return done
 	}
 	bm.stopped = true
 	started := bm.started
@@ -511,7 +529,7 @@ func (bm *BackupManager) Stop() error {
 	quit := bm.quit
 	cancel := bm.stopCancel
 	conn := bm.conn
-	done := bm.stopDone
+	bm.conn = nil
 	bm.mu.Unlock()
 
 	if quit != nil {
@@ -523,24 +541,75 @@ func (bm *BackupManager) Stop() error {
 	if conn != nil {
 		_ = conn.Close()
 	}
-	if started {
-		bm.workersWG.Wait()
+
+	finalize := func() {
+		if started {
+			bm.workersWG.Wait()
+		}
+		if dispatchRunning {
+			bm.statusMu.Lock()
+			bm.statusClosed = true
+			bm.statusCond.Broadcast()
+			bm.statusMu.Unlock()
+			bm.dispatchWG.Wait()
+		}
+		if done != nil {
+			close(done)
+		}
 	}
-	if dispatchRunning {
-		bm.statusMu.Lock()
-		bm.statusClosed = true
-		bm.statusCond.Broadcast()
-		bm.statusMu.Unlock()
-		bm.dispatchWG.Wait()
+	if !started && !dispatchRunning {
+		finalize()
+		return done
+	}
+	go finalize()
+	return done
+}
+
+func (bm *BackupManager) isStatusDispatchGoroutine() bool {
+	if !bm.inStatusCallback.Load() {
+		return false
+	}
+	var pcs [64]uintptr
+	n := runtime.Callers(2, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		frame, more := frames.Next()
+		if strings.HasSuffix(frame.Function, "(*BackupManager).statusDispatchLoop") {
+			return true
+		}
+		if !more {
+			break
+		}
+	}
+	return false
+}
+
+// Stop shuts down the UDP socket and background goroutines. Implements node.Lifecycle.
+// Concurrent external Stop calls all wait until every background worker and
+// status change callback has completed. Callbacks that wish to initiate
+// shutdown should prefer RequestStop(); calling Stop() directly from inside a
+// status callback initiates shutdown asynchronously and returns immediately
+// rather than self-deadlocking on the dispatcher goroutine.
+func (bm *BackupManager) Stop() error {
+	if bm == nil {
+		return nil
+	}
+	done := bm.initiateStop()
+	if bm.isStatusDispatchGoroutine() {
+		return nil
 	}
 	if done != nil {
-		close(done)
+		<-done
 	}
 	return nil
 }
 
-// SetStatusChangeHook registers an optional callback invoked asynchronously
-// whenever the BackupManager transitions between INIT, SLAVER, and MASTER.
+// SetStatusChangeHook registers an optional callback invoked asynchronously on
+// a dedicated serialized FIFO dispatcher goroutine whenever BackupManager
+// transitions between INIT, SLAVER, and MASTER while running (between Start and
+// Stop). Transitions before Start or after Stop update Status() without
+// invoking the hook. Callbacks needing to trigger shutdown should call
+// RequestStop() (or avoid expecting Stop() to block until the callback returns).
 func (bm *BackupManager) SetStatusChangeHook(fn func(BackupStatus)) {
 	if bm == nil {
 		return
@@ -550,54 +619,59 @@ func (bm *BackupManager) SetStatusChangeHook(fn func(BackupStatus)) {
 	bm.mu.Unlock()
 }
 
+func (bm *BackupManager) invokeStatusCallback(ev statusChangeEvent) {
+	bm.inStatusCallback.Store(true)
+	defer bm.inStatusCallback.Store(false)
+	ev.cb(ev.status)
+}
+
 func (bm *BackupManager) statusDispatchLoop() {
 	defer bm.dispatchWG.Done()
 	for {
 		bm.statusMu.Lock()
-		for len(bm.statusQueue) == 0 && !bm.statusClosed {
+		for bm.statusHead == len(bm.statusQueue) && !bm.statusClosed {
 			bm.statusCond.Wait()
 		}
-		if len(bm.statusQueue) == 0 && bm.statusClosed {
+		if bm.statusHead == len(bm.statusQueue) && bm.statusClosed {
+			bm.statusQueue = nil
+			bm.statusHead = 0
 			bm.statusMu.Unlock()
 			return
 		}
-		ev := bm.statusQueue[0]
-		bm.statusQueue[0] = statusChangeEvent{}
-		bm.statusQueue = bm.statusQueue[1:]
-		if len(bm.statusQueue) == 0 {
+		ev := bm.statusQueue[bm.statusHead]
+		bm.statusQueue[bm.statusHead] = statusChangeEvent{}
+		bm.statusHead++
+		if bm.statusHead == len(bm.statusQueue) {
 			bm.statusQueue = bm.statusQueue[:0]
+			bm.statusHead = 0
+		} else if bm.statusHead >= 1024 && bm.statusHead*2 >= len(bm.statusQueue) {
+			n := copy(bm.statusQueue, bm.statusQueue[bm.statusHead:])
+			clear(bm.statusQueue[n:])
+			bm.statusQueue = bm.statusQueue[:n]
+			bm.statusHead = 0
 		}
 		bm.statusMu.Unlock()
-		ev.cb(ev.status)
+		bm.invokeStatusCallback(ev)
 	}
 }
 
-func (bm *BackupManager) setStatusLocked(next BackupStatus) *statusChangeEvent {
+func (bm *BackupManager) setStatusLocked(next BackupStatus) {
 	if bm.status == next {
-		return nil
+		return
 	}
 	prev := bm.status
 	bm.status = next
 	cb := bm.onStatusChange
 	log.Info("Backup status changed", "from", prev.String(), "to", next.String(), "priority", bm.priority)
-	if cb == nil || bm.stopped {
-		return nil
+	if cb == nil || bm.stopped || !bm.dispatchRunning {
+		return
 	}
-	if bm.dispatchRunning {
-		bm.statusMu.Lock()
-		if !bm.statusClosed {
-			if len(bm.statusQueue) >= backupMaxStatusQueue {
-				copy(bm.statusQueue, bm.statusQueue[1:])
-				bm.statusQueue[len(bm.statusQueue)-1] = statusChangeEvent{cb: cb, status: next}
-			} else {
-				bm.statusQueue = append(bm.statusQueue, statusChangeEvent{cb: cb, status: next})
-			}
-			bm.statusCond.Signal()
-		}
-		bm.statusMu.Unlock()
-		return nil
+	bm.statusMu.Lock()
+	if !bm.statusClosed {
+		bm.statusQueue = append(bm.statusQueue, statusChangeEvent{cb: cb, status: next})
+		bm.statusCond.Signal()
 	}
-	return &statusChangeEvent{cb: cb, status: next}
+	bm.statusMu.Unlock()
 }
 
 // HandleKeepAlive processes a single decoded keep-alive message from a peer,
@@ -608,7 +682,6 @@ func (bm *BackupManager) HandleKeepAlive(peerIP string, peerPort int, flag bool,
 		return false
 	}
 	peerIP = strings.TrimSpace(peerIP)
-	var inlineEvent *statusChangeEvent
 	bm.mu.Lock()
 
 	if !bm.isMemberLocked(peerIP, peerPort) {
@@ -622,25 +695,19 @@ func (bm *BackupManager) HandleKeepAlive(peerIP string, peerPort int, flag bool,
 	bm.lastKeepAliveMs = bm.nowMs()
 
 	if bm.status == BackupStatusInit && (flag || peerPriority > bm.priority) {
-		inlineEvent = bm.setStatusLocked(BackupStatusSlave)
+		bm.setStatusLocked(BackupStatusSlave)
 		bm.mu.Unlock()
-		if inlineEvent != nil {
-			inlineEvent.cb(inlineEvent.status)
-		}
 		return true
 	}
 
 	if bm.status == BackupStatusMaster && flag {
 		if peerPriority > bm.priority {
-			inlineEvent = bm.setStatusLocked(BackupStatusSlave)
+			bm.setStatusLocked(BackupStatusSlave)
 		} else if peerPriority == bm.priority && bm.localIP < peerIP {
-			inlineEvent = bm.setStatusLocked(BackupStatusSlave)
+			bm.setStatusLocked(BackupStatusSlave)
 		}
 	}
 	bm.mu.Unlock()
-	if inlineEvent != nil {
-		inlineEvent.cb(inlineEvent.status)
-	}
 	return true
 }
 
@@ -664,14 +731,13 @@ func (bm *BackupManager) Tick() {
 		return
 	}
 	now := bm.nowMs()
-	var inlineEvent *statusChangeEvent
 	bm.mu.Lock()
 	if bm.status != BackupStatusMaster && now-bm.lastKeepAliveMs > bm.keepAliveTimeout {
 		if bm.status == BackupStatusSlave {
-			inlineEvent = bm.setStatusLocked(BackupStatusInit)
+			bm.setStatusLocked(BackupStatusInit)
 			bm.lastKeepAliveMs = now
 		} else {
-			inlineEvent = bm.setStatusLocked(BackupStatusMaster)
+			bm.setStatusLocked(BackupStatusMaster)
 		}
 	}
 	status := bm.status
@@ -687,10 +753,6 @@ func (bm *BackupManager) Tick() {
 		}
 	}
 	bm.mu.Unlock()
-
-	if inlineEvent != nil {
-		inlineEvent.cb(inlineEvent.status)
-	}
 
 	if status == BackupStatusSlave || conn == nil || len(targets) == 0 {
 		return

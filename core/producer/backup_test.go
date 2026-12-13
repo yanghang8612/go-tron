@@ -2,6 +2,7 @@ package producer
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -238,5 +239,256 @@ func TestBackupManager_OrderedStatusCallbacksAndNoneAfterStop(t *testing.T) {
 		if got[i] != expected[i] {
 			t.Fatalf("callback[%d] = %s, want %s (full got=%v)", i, got[i], expected[i], got)
 		}
+	}
+}
+
+// TestBackupManager_CallbackInitiatedShutdownDoesNotDeadlock verifies CHAIN-10:
+// both RequestStop() and direct synchronous Stop() called from inside
+// SetStatusChangeHook (including when another goroutine has already entered
+// Stop()) complete promptly without self-deadlocking on dispatchWG/stopDone.
+func TestBackupManager_CallbackInitiatedShutdownDoesNotDeadlock(t *testing.T) {
+	for _, mode := range []string{"callback_request_stop", "callback_direct_stop", "callback_direct_stop_racing_external_stop"} {
+		t.Run(mode, func(t *testing.T) {
+			bm, err := NewBackupManager(BackupConfig{
+				Port:              10001,
+				ListenAddr:        "127.0.0.1:0",
+				Priority:          10,
+				KeepAliveInterval: 5 * time.Second,
+				InitialDelay:      5 * time.Second,
+				Members:           []string{"127.0.0.2:10001"},
+				LocalIP:           "127.0.0.1",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			entered := make(chan struct{})
+			proceed := make(chan struct{})
+			callbackReturned := make(chan struct{})
+			bm.SetStatusChangeHook(func(BackupStatus) {
+				close(entered)
+				<-proceed
+				switch mode {
+				case "callback_request_stop":
+					bm.RequestStop()
+				default:
+					if err := bm.Stop(); err != nil {
+						t.Errorf("callback Stop() err = %v", err)
+					}
+				}
+				close(callbackReturned)
+			})
+			if err := bm.Start(); err != nil {
+				t.Fatal(err)
+			}
+			bm.HandleKeepAlive("127.0.0.2", 10001, true, 20)
+			<-entered
+
+			extDone := make(chan struct{})
+			if mode == "callback_direct_stop_racing_external_stop" {
+				go func() {
+					_ = bm.Stop()
+					close(extDone)
+				}()
+				// Wait until external Stop() has transitioned bm.stopped = true.
+				deadline := time.Now().Add(time.Second)
+				for {
+					bm.mu.Lock()
+					st := bm.stopped
+					bm.mu.Unlock()
+					if st || time.Now().After(deadline) {
+						break
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
+
+			close(proceed)
+			select {
+			case <-callbackReturned:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s: callback deadlocked during shutdown", mode)
+			}
+
+			if mode == "callback_direct_stop_racing_external_stop" {
+				select {
+				case <-extDone:
+				case <-time.After(2 * time.Second):
+					t.Fatal("external Stop() did not complete after callback returned")
+				}
+			} else {
+				// External Stop() joins workers + dispatcher cleanly.
+				done := make(chan struct{})
+				go func() {
+					_ = bm.Stop()
+					close(done)
+				}()
+				select {
+				case <-done:
+				case <-time.After(2 * time.Second):
+					t.Fatal("external Stop() blocked after callback-initiated shutdown")
+				}
+			}
+		})
+	}
+}
+
+// TestBackupManager_LosslessStatusQueueOver1024Transitions verifies CHAIN-10:
+// saturating the status dispatcher with >1024 queued transitions while the
+// first callback is blocked delivers every single transition in exact FIFO
+// order with zero drops.
+func TestBackupManager_LosslessStatusQueueOver1024Transitions(t *testing.T) {
+	var nowMs atomic.Int64
+	nowMs.Store(10_000)
+
+	bm, err := NewBackupManager(BackupConfig{
+		Port:              10001,
+		ListenAddr:        "127.0.0.1:0",
+		Priority:          8,
+		KeepAliveInterval: 1000 * time.Millisecond, // timeout = 6000ms
+		InitialDelay:      10 * time.Second,
+		Members:           []string{"10.0.0.2"},
+		LocalIP:           "10.0.0.1",
+		NowFunc:           func() int64 { return nowMs.Load() },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var (
+		mu       sync.Mutex
+		observed []BackupStatus
+		first    atomic.Bool
+	)
+	bm.SetStatusChangeHook(func(s BackupStatus) {
+		if first.CompareAndSwap(false, true) {
+			close(firstEntered)
+			<-releaseFirst
+		}
+		mu.Lock()
+		observed = append(observed, s)
+		mu.Unlock()
+	})
+	if err := bm.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trigger transition #1 and wait until the dispatcher blocks inside it.
+	var expected []BackupStatus
+	nowMs.Add(6_001)
+	bm.Tick() // INIT -> MASTER
+	expected = append(expected, BackupStatusMaster)
+	<-firstEntered
+
+	// While transition #1 is blocked, enqueue 1,500 more transitions (> 1024).
+	for range 500 {
+		bm.HandleKeepAlive("10.0.0.2", 10001, true, 20) // MASTER -> SLAVER
+		expected = append(expected, BackupStatusSlave)
+
+		nowMs.Add(6_001)
+		bm.Tick() // SLAVER -> INIT
+		expected = append(expected, BackupStatusInit)
+
+		nowMs.Add(6_001)
+		bm.Tick() // INIT -> MASTER
+		expected = append(expected, BackupStatusMaster)
+	}
+
+	close(releaseFirst)
+	if err := bm.Stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	got := append([]BackupStatus(nil), observed...)
+	mu.Unlock()
+	if len(got) != len(expected) {
+		t.Fatalf("lossy status queue: observed %d transitions, want %d", len(got), len(expected))
+	}
+	for i := range expected {
+		if got[i] != expected[i] {
+			t.Fatalf("transition[%d] = %s, want %s", i, got[i], expected[i])
+		}
+	}
+}
+
+// TestBackupManager_PreStartNoUntrackedCallbacksAndBindAfterStopRejected verifies
+// CHAIN-10 lifecycle guards:
+//  1. Pre-start HandleKeepAlive/Tick update Status() without executing untracked
+//     inline callbacks outside dispatchWG.
+//  2. Bind() and Start() called after Stop() return ErrBackupManagerStopped
+//     without leaking a UDP socket; Bind() before Stop() closes its socket on Stop().
+func TestBackupManager_PreStartNoUntrackedCallbacksAndBindAfterStopRejected(t *testing.T) {
+	// 1. Pre-start transitions must not fire untracked inline callbacks.
+	var nowMs atomic.Int64
+	nowMs.Store(10_000)
+	bm, err := NewBackupManager(BackupConfig{
+		Port:              10001,
+		ListenAddr:        "127.0.0.1:0",
+		Priority:          8,
+		KeepAliveInterval: 1000 * time.Millisecond,
+		InitialDelay:      10 * time.Second,
+		Members:           []string{"10.0.0.2"},
+		LocalIP:           "10.0.0.1",
+		NowFunc:           func() int64 { return nowMs.Load() },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cbCalls atomic.Int32
+	bm.SetStatusChangeHook(func(BackupStatus) {
+		cbCalls.Add(1)
+	})
+	bm.HandleKeepAlive("10.0.0.2", 10001, true, 20)
+	if bm.Status() != BackupStatusSlave {
+		t.Fatalf("pre-start HandleKeepAlive status = %s, want SLAVER", bm.Status())
+	}
+	nowMs.Add(6_001)
+	bm.Tick()
+	if bm.Status() != BackupStatusInit {
+		t.Fatalf("pre-start Tick status = %s, want INIT", bm.Status())
+	}
+	if got := cbCalls.Load(); got != 0 {
+		t.Fatalf("pre-start transitions invoked untracked inline callbacks %d times, want 0", got)
+	}
+
+	// 2. Stop() before Start() rejects subsequent Bind() and Start() cleanly.
+	if err := bm.Stop(); err != nil {
+		t.Fatalf("Stop before Start: %v", err)
+	}
+	if err := bm.Bind(); !errors.Is(err, ErrBackupManagerStopped) {
+		t.Fatalf("Bind after Stop err = %v, want ErrBackupManagerStopped", err)
+	}
+	if addr := bm.LocalAddr(); addr != nil {
+		t.Fatalf("Bind after Stop leaked UDP socket at %v", addr)
+	}
+	if err := bm.Start(); !errors.Is(err, ErrBackupManagerStopped) {
+		t.Fatalf("Start after Stop err = %v, want ErrBackupManagerStopped", err)
+	}
+
+	// 3. Bind() before Stop() (without Start()) closes its bound socket on Stop().
+	bmBound, err := NewBackupManager(BackupConfig{
+		Port:       10001,
+		ListenAddr: "127.0.0.1:0",
+		Priority:   8,
+		Members:    []string{"10.0.0.2"},
+		LocalIP:    "10.0.0.1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bmBound.Bind(); err != nil {
+		t.Fatalf("Bind before Stop: %v", err)
+	}
+	if bmBound.LocalAddr() == nil {
+		t.Fatal("expected non-nil LocalAddr after Bind")
+	}
+	if err := bmBound.Stop(); err != nil {
+		t.Fatalf("Stop after Bind: %v", err)
+	}
+	if bmBound.LocalAddr() != nil {
+		t.Fatal("expected LocalAddr to be nil after Stop closed bound socket")
 	}
 }

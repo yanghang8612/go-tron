@@ -7,8 +7,6 @@ import (
 	"math/bits"
 )
 
-var bigOne = big.NewInt(1)
-
 // ArithmeticOverflowError mirrors java.math.BigInteger.longValueExact's
 // unchecked ArithmeticException. Consensus callers recover only this concrete
 // type at transaction/block boundaries; unrelated panics remain fatal.
@@ -171,10 +169,16 @@ func MulDivCeilInt64Exact(a, b, c int64, operation string) int64 {
 	}
 	num := new(big.Int).Mul(big.NewInt(a), big.NewInt(b))
 	q, r := new(big.Int).QuoRem(num, big.NewInt(c), new(big.Int))
+	// Match Java ResourceProcessor.divideCeil: check longValueExact() on the
+	// quotient BEFORE StrictMath.addExact(q, 1) when remainder > 0.
+	qv := BigInt64Exact(q, operation)
 	if r.Sign() > 0 {
-		q.Add(q, bigOne)
+		if qv == math.MaxInt64 {
+			panic(&ArithmeticOverflowError{Operation: operation})
+		}
+		return qv + 1
 	}
-	return BigInt64Exact(q, operation)
+	return qv
 }
 
 // MulDivMulInt64Exact computes truncating (a * b) / (c * d) or panics with
@@ -258,8 +262,14 @@ func MulAddMulDivCeilInt64Exact(a, b, c, d, denom int64, operation string) int64
 		new(big.Int).Mul(big.NewInt(c), big.NewInt(d)),
 	)
 	q, r := new(big.Int).QuoRem(num, big.NewInt(denom), new(big.Int))
+	// Match Java ResourceProcessor.divideCeil: check longValueExact() on the
+	// quotient BEFORE StrictMath.addExact(q, 1) when remainder > 0.
+	qv := BigInt64Exact(q, operation)
 	if r.Sign() > 0 {
-		q.Add(q, bigOne)
+		if qv == math.MaxInt64 {
+			panic(&ArithmeticOverflowError{Operation: operation})
+		}
+		return qv + 1
 	}
-	return BigInt64Exact(q, operation)
+	return qv
 }

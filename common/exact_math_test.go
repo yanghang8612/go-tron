@@ -107,13 +107,18 @@ func refMulDiv(a, b, c int64) (int64, bool) {
 func refMulDivCeil(a, b, c int64) (int64, bool) {
 	num := new(big.Int).Mul(big.NewInt(a), big.NewInt(b))
 	q, r := new(big.Int).QuoRem(num, big.NewInt(c), new(big.Int))
-	if r.Sign() > 0 {
-		q.Add(q, big.NewInt(1))
-	}
+	// Match Java ResourceProcessor.divideCeil: longValueExact() BEFORE addExact(q, 1).
 	if !q.IsInt64() {
 		return 0, false
 	}
-	return q.Int64(), true
+	qv := q.Int64()
+	if r.Sign() > 0 {
+		if qv == math.MaxInt64 {
+			return 0, false
+		}
+		qv++
+	}
+	return qv, true
 }
 
 func refMulDivMul(a, b, c, d int64) (int64, bool) {
@@ -131,16 +136,22 @@ func refMulAddMulDiv(a, b, c, d, denom int64, ceil bool) (int64, bool) {
 		new(big.Int).Mul(big.NewInt(a), big.NewInt(b)),
 		new(big.Int).Mul(big.NewInt(c), big.NewInt(d)),
 	)
-	var q *big.Int
 	if ceil {
-		var r *big.Int
-		q, r = new(big.Int).QuoRem(num, big.NewInt(denom), new(big.Int))
-		if r.Sign() > 0 {
-			q.Add(q, big.NewInt(1))
+		q, r := new(big.Int).QuoRem(num, big.NewInt(denom), new(big.Int))
+		// Match Java ResourceProcessor.divideCeil: longValueExact() BEFORE addExact(q, 1).
+		if !q.IsInt64() {
+			return 0, false
 		}
-	} else {
-		q = new(big.Int).Quo(num, big.NewInt(denom))
+		qv := q.Int64()
+		if r.Sign() > 0 {
+			if qv == math.MaxInt64 {
+				return 0, false
+			}
+			qv++
+		}
+		return qv, true
 	}
+	q := new(big.Int).Quo(num, big.NewInt(denom))
 	if !q.IsInt64() {
 		return 0, false
 	}
@@ -253,6 +264,25 @@ func TestExact128MathDifferential(t *testing.T) {
 		return MulAddMulDivCeilInt64Exact(math.MaxInt64, 2, 1, 1, 2, "ceil_overflow")
 	}); !ovf {
 		t.Fatal("MulAddMulDivCeilInt64Exact(MaxInt64*2 + 1 / 2) must overflow")
+	}
+
+	// Java ResourceProcessor.divideCeil checks q.longValueExact() BEFORE
+	// StrictMath.addExact(q, 1): q = MinInt64 - 1 with r = +1 MUST panic
+	// instead of incrementing to MinInt64 first.
+	if got, ovf := captureOverflowPanic(func() int64 {
+		return MulDivCeilInt64Exact(4, 6917529027641081857, -3, "java_order_muldiv")
+	}); !ovf {
+		t.Fatalf("MulDivCeilInt64Exact(4, 6917529027641081857, -3) = %d, want overflow panic", got)
+	}
+	if got, ovf := captureOverflowPanic(func() int64 {
+		return MulAddMulDivCeilInt64Exact(4, 6917529027641081857, 0, 0, -3, "java_order_muladd")
+	}); !ovf {
+		t.Fatalf("MulAddMulDivCeilInt64Exact(4, 6917529027641081857, 0, 0, -3) = %d, want overflow panic", got)
+	}
+	if got, ovf := captureOverflowPanic(func() int64 {
+		return MulDivCeilInt64Exact(6917529027641081857, 1_000_000, -750_000, "java_order_precision")
+	}); !ovf {
+		t.Fatalf("MulDivCeilInt64Exact(6917529027641081857, 1e6, -750e3) = %d, want overflow panic", got)
 	}
 }
 

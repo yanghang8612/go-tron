@@ -1,9 +1,13 @@
 package core
 
 import (
+	"math"
+	"math/big"
 	"testing"
 
+	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state"
+	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 )
 
@@ -203,70 +207,264 @@ func TestChargeStakedNet_NonV2_GlobalWindowUnchanged(t *testing.T) {
 	}
 }
 
+// refJavaResourceIncrease is an independent big.Int implementation of Java's
+// ResourceProcessor.increase / increaseV2 (never calling production
+// prepareResourceWindowDecay / finishResourceIncrease / computeResourceIncrease).
+func refJavaResourceIncrease(rawWindow int64, opt bool, lastUsage, usage, lastTime, now int64, harden, cancelAllV2 bool) (newUsage, newRaw int64, newOpt bool) {
+	const prec = int64(1_000_000)
+	const winSlots = int64(params.WindowSizeSlots)
+	const winPrec = int64(params.WindowSizePrecision)
+
+	oldWin := rawWindow
+	if rawWindow == 0 {
+		oldWin = winSlots
+	} else if opt {
+		if rawWindow < winPrec {
+			oldWin = winSlots
+		} else {
+			oldWin = rawWindow / winPrec
+		}
+	}
+	oldWinV2 := rawWindow
+	if rawWindow == 0 {
+		oldWinV2 = winSlots * winPrec
+	} else if !opt {
+		oldWinV2 = rawWindow * winPrec
+	}
+
+	divCeilBig := func(num *big.Int, den int64) int64 {
+		q, r := new(big.Int).QuoRem(num, big.NewInt(den), new(big.Int))
+		v := q.Int64()
+		if r.Sign() > 0 {
+			v++
+		}
+		return v
+	}
+	divCeilInt := func(n, d int64) int64 {
+		q, r := n/d, n%d
+		if r > 0 {
+			return q + 1
+		}
+		return q
+	}
+
+	var avgLast int64
+	if harden {
+		avgLast = divCeilBig(new(big.Int).Mul(big.NewInt(lastUsage), big.NewInt(prec)), oldWin)
+	} else {
+		avgLast = divCeilInt(lastUsage*prec, oldWin)
+	}
+	if lastTime != now {
+		if lastTime+oldWin > now {
+			delta := now - lastTime
+			decay := float64(oldWin-delta) / float64(oldWin)
+			avgLast = tcommon.JavaMathRoundToInt64(float64(avgLast) * decay)
+		} else {
+			avgLast = 0
+		}
+	}
+	var avgUsage int64
+	if harden {
+		avgUsage = divCeilBig(new(big.Int).Mul(big.NewInt(usage), big.NewInt(prec)), winSlots)
+	} else {
+		avgUsage = divCeilInt(usage*prec, winSlots)
+	}
+
+	var remainUsage int64
+	if harden {
+		remainUsage = new(big.Int).Quo(new(big.Int).Mul(big.NewInt(avgLast), big.NewInt(oldWin)), big.NewInt(prec)).Int64()
+		comb := new(big.Int).Add(
+			new(big.Int).Mul(big.NewInt(avgLast), big.NewInt(oldWin)),
+			new(big.Int).Mul(big.NewInt(avgUsage), big.NewInt(winSlots)),
+		)
+		newUsage = new(big.Int).Quo(comb, big.NewInt(prec)).Int64()
+	} else {
+		remainUsage = avgLast * oldWin / prec
+		newUsage = (avgLast*oldWin + avgUsage*winSlots) / prec
+	}
+
+	if cancelAllV2 {
+		if remainUsage == 0 {
+			return newUsage, winSlots * winPrec, true
+		}
+		remWinV2 := oldWinV2 - (now-lastTime)*winPrec
+		var nw int64
+		if harden {
+			num := new(big.Int).Add(
+				new(big.Int).Mul(big.NewInt(remainUsage), big.NewInt(remWinV2)),
+				new(big.Int).Mul(big.NewInt(usage), big.NewInt(winSlots*winPrec)),
+			)
+			nw = divCeilBig(num, newUsage)
+		} else {
+			nw = divCeilInt(remainUsage*remWinV2+usage*winSlots*winPrec, newUsage)
+		}
+		if maxW := winSlots * winPrec; nw > maxW {
+			nw = maxW
+		}
+		return newUsage, nw, true
+	}
+
+	if remainUsage == 0 {
+		return newUsage, winSlots, opt
+	}
+	remWin := oldWin - (now - lastTime)
+	var nw int64
+	if harden {
+		num := new(big.Int).Add(
+			new(big.Int).Mul(big.NewInt(remainUsage), big.NewInt(remWin)),
+			new(big.Int).Mul(big.NewInt(usage), big.NewInt(winSlots)),
+		)
+		nw = new(big.Int).Quo(num, big.NewInt(newUsage)).Int64()
+	} else {
+		nw = (remainUsage*remWin + usage*winSlots) / newUsage
+	}
+	return newUsage, nw, opt
+}
+
 // TestChargeStakedNet_SharedDecayDifferentialAndZeroAllocs verifies CHAIN-12:
-//  1. prepareResourceWindowDecay + finishResourceIncrease matches the two-pass
-//     computeResourceIncrease reference across V1/V2, harden on/off, cancelAllV2
-//     on/off, and exact limit-rejection boundaries.
-//  2. Hardened computeResourceIncrease and chargeStakedNet fast paths perform 0 allocs/op.
+//  1. prepareResourceWindowDecay + finishResourceIncrease matches an independent
+//     Java big.Int two-pass reference across V1/V2, harden on/off, cancelAllV2
+//     on/off, exact limit equality / ±1 rejection boundaries (asserting state
+//     is untouched on rejection), and the discriminating independent-rounding
+//     vector (recovered+cost = 269 vs combined = 270).
+//  2. Signed int64 overflow boundary in bandwidth eligibility (remainUsage =
+//     math.MaxInt64, cost > 0) rejects cleanly without panic or state mutation.
+//  3. Hardened computeResourceIncrease and chargeStakedNet fast paths perform 0 allocs/op.
 func TestChargeStakedNet_SharedDecayDifferentialAndZeroAllocs(t *testing.T) {
 	cases := []struct {
+		name      string
 		rawWindow int64
 		opt       bool
 		lastUsage int64
 		cost      int64
 		lastTime  int64
 		now       int64
-		frozen    int64
 	}{
-		{0, false, 0, 268, 1000, 1000, 10_000_000},
-		{28_800, false, 500_000, 268, 1_000_000, 1_000_001, 50_000_000},
-		{28_800_000, true, 999_999, 1_234, 1_000_000, 1_003_333, 50_000_000},
-		{15_000_123, true, 43_199_800, 300, 1_000_000, 1_000_000, 10_000_000}, // near limit boundary
-		{28_800, false, 1_234_567, 50_000, 1_000_000, 1_028_800, 50_000_000},  // full decay
-		{28_800_000, true, 123_456, 789, 1_000_000, 1_028_799, 50_000_000},    // 1 slot left
+		{"fresh_zero", 0, false, 0, 268, 1000, 1000},
+		{"v1_single_slot", 28_800, false, 500_000, 268, 1_000_000, 1_000_001},
+		{"v2_partial_decay", 28_800_000, true, 999_999, 1_234, 1_000_000, 1_003_333},
+		{"discriminating_rounding_269_vs_270", 28_800, false, 2, 268, 1_000_000, 1_000_206},
+		{"full_decay", 28_800, false, 1_234_567, 50_000, 1_000_000, 1_028_800},
+		{"one_slot_left", 28_800_000, true, 123_456, 789, 1_000_000, 1_028_799},
 	}
 
+	var acceptedCount, rejectedCount int
 	for _, harden := range []bool{false, true} {
 		for _, cancelAllV2 := range []bool{false, true} {
 			for idx, tc := range cases {
-				dp := newNetWindowDynProps(true, cancelAllV2)
-				if harden {
-					dp.Set("allow_harden_resource_calculation", 1)
-				}
-				// Reference two-pass evaluation.
-				refRec, _, _ := computeResourceIncrease(tc.rawWindow, tc.opt, tc.lastUsage, 0, tc.lastTime, tc.now, harden, cancelAllV2)
-				netLimit := availableAccountNetForFrozen(tc.frozen, dp)
-				refOK := refRec+tc.cost <= netLimit
-				var refUsage, refRaw int64
-				var refOpt bool
-				if refOK {
-					refUsage, refRaw, refOpt = computeResourceIncrease(tc.rawWindow, tc.opt, tc.lastUsage, tc.cost, tc.lastTime, tc.now, harden, cancelAllV2)
+				// Independent two-pass Java reference.
+				refRec, _, _ := refJavaResourceIncrease(tc.rawWindow, tc.opt, tc.lastUsage, 0, tc.lastTime, tc.now, harden, cancelAllV2)
+				refUsage, refRaw, refOpt := refJavaResourceIncrease(tc.rawWindow, tc.opt, tc.lastUsage, tc.cost, tc.lastTime, tc.now, harden, cancelAllV2)
+				if tc.name == "discriminating_rounding_269_vs_270" {
+					if refRec != 1 || refRec+tc.cost != 269 || refUsage != 270 {
+						t.Fatalf("discriminating vector precondition failed: refRec=%d refRec+cost=%d refUsage=%d, want 1/269/270",
+							refRec, refRec+tc.cost, refUsage)
+					}
 				}
 
-				// Production chargeStakedNet path.
-				sdb := newTestState(t)
-				addr := testProcessorAddr(byte(10 + idx))
-				sdb.CreateAccount(addr, corepb.AccountType_Normal)
-				sdb.AddFreezeV2(addr, corepb.ResourceCode_BANDWIDTH, tc.frozen)
-				sdb.SetNetUsage(addr, tc.lastUsage)
-				sdb.SetNetWindow(addr, tc.rawWindow, tc.opt)
-				sdb.SetLatestConsumeTime(addr, tc.lastTime)
+				// Exercise exact limit equality, -1 (reject), and +1 (accept).
+				// With total_net_weight=1 and frozen=1_000_000 (1 TRX),
+				// availableAccountNetForFrozen == total_net_limit exactly.
+				for _, delta := range []int64{-1, 0, 1} {
+					wantLimit := refRec + tc.cost + delta
+					if wantLimit < 0 {
+						continue
+					}
+					dp := newNetWindowDynProps(true, cancelAllV2)
+					dp.Set("total_net_limit", wantLimit)
+					dp.SetTotalNetWeight(1)
+					if harden {
+						dp.Set("allow_harden_resource_calculation", 1)
+					}
+					gotLimit := availableAccountNetForFrozen(1_000_000, dp)
+					if gotLimit != wantLimit {
+						t.Fatalf("limit setup mismatch: got %d want %d", gotLimit, wantLimit)
+					}
 
-				gotOK := chargeStakedNet(sdb, dp, addr, tc.cost, tc.now)
-				if gotOK != refOK {
-					t.Fatalf("case=%d harden=%v cancelAllV2=%v: ok=%v want=%v (refRec=%d cost=%d limit=%d)",
-						idx, harden, cancelAllV2, gotOK, refOK, refRec, tc.cost, netLimit)
-				}
-				if gotOK {
+					refOK := delta >= 0
+					sdb := newTestState(t)
+					addr := testProcessorAddr(byte(10 + idx))
+					sdb.CreateAccount(addr, corepb.AccountType_Normal)
+					sdb.AddFreezeV2(addr, corepb.ResourceCode_BANDWIDTH, 1_000_000)
+					sdb.SetNetUsage(addr, tc.lastUsage)
+					sdb.SetNetWindow(addr, tc.rawWindow, tc.opt)
+					sdb.SetLatestConsumeTime(addr, tc.lastTime)
+
+					gotOK := chargeStakedNet(sdb, dp, addr, tc.cost, tc.now)
+					if gotOK != refOK {
+						t.Fatalf("%s delta=%d harden=%v cancelAllV2=%v: ok=%v want=%v (refRec=%d cost=%d limit=%d)",
+							tc.name, delta, harden, cancelAllV2, gotOK, refOK, refRec, tc.cost, gotLimit)
+					}
 					gotUsage := sdb.GetNetUsage(addr)
 					gotRaw, gotOpt := sdb.GetNetWindow(addr)
-					if gotUsage != refUsage || gotRaw != refRaw || gotOpt != refOpt {
-						t.Fatalf("case=%d harden=%v cancelAllV2=%v: got=(%d,%d,%v) want=(%d,%d,%v)",
-							idx, harden, cancelAllV2, gotUsage, gotRaw, gotOpt, refUsage, refRaw, refOpt)
+					gotTime := sdb.GetLatestConsumeTime(addr)
+					if refOK {
+						acceptedCount++
+						if gotUsage != refUsage || gotRaw != refRaw || gotOpt != refOpt || gotTime != tc.now {
+							t.Fatalf("%s delta=%d harden=%v cancelAllV2=%v: got=(%d,%d,%v,%d) want=(%d,%d,%v,%d)",
+								tc.name, delta, harden, cancelAllV2, gotUsage, gotRaw, gotOpt, gotTime, refUsage, refRaw, refOpt, tc.now)
+						}
+					} else {
+						rejectedCount++
+						if gotUsage != tc.lastUsage || gotRaw != tc.rawWindow || gotOpt != tc.opt || gotTime != tc.lastTime {
+							t.Fatalf("%s delta=%d rejection mutated state: got=(%d,%d,%v,%d) want=(%d,%d,%v,%d)",
+								tc.name, delta, gotUsage, gotRaw, gotOpt, gotTime, tc.lastUsage, tc.rawWindow, tc.opt, tc.lastTime)
+						}
 					}
 				}
 			}
 		}
+	}
+	if acceptedCount == 0 || rejectedCount == 0 {
+		t.Fatalf("expected both accepted (%d) and rejected (%d) boundary cases", acceptedCount, rejectedCount)
+	}
+
+	// Overflow-boundary rejection test (CHAIN-12):
+	// remainUsage == math.MaxInt64 and cost > 0 must NOT wrap negative in eligibility
+	// checks or panic in finishResourceIncrease; must reject and leave state untouched.
+	for _, tc := range []struct {
+		name          string
+		unfreezeDelay bool
+		limit         int64
+	}{
+		{"v2_hardened_normal_limit", true, 100_000},
+		{"v2_hardened_max_limit", true, math.MaxInt64},
+		{"v1_global_window_normal_limit", false, 100_000},
+		{"v1_global_window_max_limit", false, math.MaxInt64},
+	} {
+		t.Run("overflow_reject/"+tc.name, func(t *testing.T) {
+			dp := newNetWindowDynProps(tc.unfreezeDelay, true)
+			dp.Set("allow_harden_resource_calculation", 1)
+			dp.Set("total_net_limit", tc.limit)
+			dp.SetTotalNetWeight(1)
+
+			sdb := newTestState(t)
+			addr := testProcessorAddr(88)
+			sdb.CreateAccount(addr, corepb.AccountType_Normal)
+			if tc.unfreezeDelay {
+				sdb.AddFreezeV2(addr, corepb.ResourceCode_BANDWIDTH, 1_000_000)
+			} else {
+				sdb.FreezeV1Bandwidth(addr, 1_000_000, 2_000_000)
+			}
+			const initRawWin = int64(1_000_000)
+			const initTime = int64(1_000_000)
+			sdb.SetNetUsage(addr, math.MaxInt64)
+			sdb.SetNetWindow(addr, initRawWin, false)
+			sdb.SetLatestConsumeTime(addr, initTime)
+
+			if ok := chargeStakedNet(sdb, dp, addr, 268, initTime); ok {
+				t.Fatalf("%s: expected rejection at math.MaxInt64 usage + 268 cost, got accepted", tc.name)
+			}
+			if got := sdb.GetNetUsage(addr); got != math.MaxInt64 {
+				t.Fatalf("%s: net_usage mutated on overflow reject: got %d", tc.name, got)
+			}
+			if gotRaw, gotOpt := sdb.GetNetWindow(addr); gotRaw != initRawWin || gotOpt {
+				t.Fatalf("%s: net_window mutated on overflow reject: got (%d, %v)", tc.name, gotRaw, gotOpt)
+			}
+			if gotTime := sdb.GetLatestConsumeTime(addr); gotTime != initTime {
+				t.Fatalf("%s: latest_consume_time mutated on overflow reject: got %d", tc.name, gotTime)
+			}
+		})
 	}
 
 	// Assert 0 allocs/op on hardened computeResourceIncrease fast path.

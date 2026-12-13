@@ -291,10 +291,23 @@ func (pool *TxPool) OnBlock(block *types.Block) {
 	}
 	now := pool.now()
 	blockTimeMs := block.Timestamp()
+	blockNum := block.Number()
+	blockHash := block.Hash()
+	parentHash := block.ParentHash()
 	historicalBlock := blockTimeMs > minEpochTimestampMs &&
 		now.UnixMilli()-blockTimeMs > int64(recentMinedMaxBlockAge/time.Millisecond)
-	if historicalBlock && pool.Count() == 0 {
-		return
+	if historicalBlock {
+		// Fast path during historical sync with empty pool: skip tx hashing and
+		// recentMined tracking, while still recording authoritative canonical
+		// head identity and timestamp so later reorgs and periodic PruneExpired
+		// never see stale or uninitialized head state.
+		pool.mu.Lock()
+		if len(pool.pending) == 0 {
+			pool.recordCanonicalHeadLocked(blockNum, blockHash, parentHash, blockTimeMs)
+			pool.mu.Unlock()
+			return
+		}
+		pool.mu.Unlock()
 	}
 
 	txs := block.Transactions()
@@ -308,23 +321,8 @@ func (pool *TxPool) OnBlock(block *types.Block) {
 		}
 	}
 
-	blockNum := block.Number()
-	blockHash := block.Hash()
-	parentHash := block.ParentHash()
-
 	pool.mu.Lock()
-	isForkStep := blockNum > 0 && pool.lastHeadNum > 0 &&
-		(blockNum <= pool.lastHeadNum ||
-			(parentHash != (tcommon.Hash{}) && pool.lastHeadHash != (tcommon.Hash{}) && parentHash != pool.lastHeadHash))
-	if isForkStep {
-		pool.lastHeadTimeMs = blockTimeMs
-	} else if blockTimeMs > pool.lastHeadTimeMs {
-		pool.lastHeadTimeMs = blockTimeMs
-	}
-	if blockNum > 0 {
-		pool.lastHeadNum = blockNum
-		pool.lastHeadHash = blockHash
-	}
+	pool.recordCanonicalHeadLocked(blockNum, blockHash, parentHash, blockTimeMs)
 	for _, h := range hashes {
 		pool.deletePendingLocked(h)
 		if !historicalBlock {
@@ -446,15 +444,34 @@ func (pool *TxPool) ReorgRePush(dropped, applied []*types.Block, validateFn func
 	return reAdded
 }
 
+func (pool *TxPool) recordCanonicalHeadLocked(blockNum uint64, blockHash, parentHash tcommon.Hash, blockTimeMs int64) {
+	isForkStep := blockNum > 0 && pool.lastHeadNum > 0 &&
+		(blockNum <= pool.lastHeadNum ||
+			(parentHash != (tcommon.Hash{}) && pool.lastHeadHash != (tcommon.Hash{}) && parentHash != pool.lastHeadHash))
+	if isForkStep {
+		pool.lastHeadTimeMs = blockTimeMs
+	} else if blockTimeMs > pool.lastHeadTimeMs {
+		pool.lastHeadTimeMs = blockTimeMs
+	}
+	if blockNum > 0 {
+		pool.lastHeadNum = blockNum
+		pool.lastHeadHash = blockHash
+	}
+}
+
 // PruneExpired evicts pending transactions whose on-chain expiration has passed
-// headBlockTimeMs or whose pool residence time exceeds pendingTimeout.
+// the canonical head timestamp or whose pool residence time exceeds
+// pendingTimeout. Once canonical block hooks have established a numbered head
+// (lastHeadNum > 0), headBlockTimeMs does not overwrite lastHeadTimeMs so a
+// delayed periodic prune or transitional failed-reorg head sample can never
+// advance the pool's expiration clock past the active canonical tip.
 func (pool *TxPool) PruneExpired(headBlockTimeMs int64) int {
 	if pool == nil {
 		return 0
 	}
 	now := pool.now()
 	pool.mu.Lock()
-	if headBlockTimeMs > pool.lastHeadTimeMs {
+	if pool.lastHeadNum == 0 && headBlockTimeMs > pool.lastHeadTimeMs {
 		pool.lastHeadTimeMs = headBlockTimeMs
 	}
 	evicted := pool.evictExpiredLocked(pool.lastHeadTimeMs, now)

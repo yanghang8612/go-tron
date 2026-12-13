@@ -2,6 +2,7 @@ package txpool
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -410,6 +411,8 @@ func TestTxPool_StripRetNoStaleSizeCacheAndRaceFree(t *testing.T) {
 	}
 
 	// Also exercise ReorgRePush strip path concurrently with orig sizing/marshaling.
+	// Pass a real validateFn so missing pre-validation stripping at ReorgRePush
+	// cannot be masked by pool.Add's subsequent strip.
 	droppedBlock := types.NewBlockFromPB(&corepb.Block{
 		BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 10, Timestamp: 10_000}},
 		Transactions: []*corepb.Transaction{pb},
@@ -418,10 +421,46 @@ func TestTxPool_StripRetNoStaleSizeCacheAndRaceFree(t *testing.T) {
 		BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 10, Timestamp: 10_000}},
 	})
 	pool.OnBlock(droppedBlock)
-	if reAdded := pool.ReorgRePush([]*types.Block{droppedBlock}, []*types.Block{appliedBlock}, nil); reAdded != 1 {
+	var validateCalled bool
+	var validateErr error
+	reAdded := pool.ReorgRePush([]*types.Block{droppedBlock}, []*types.Block{appliedBlock}, func(candidate *types.Transaction) error {
+		validateCalled = true
+		cpb := candidate.Proto()
+		if len(cpb.Ret) != 0 {
+			validateErr = fmt.Errorf("validateFn received unstripped Ret (len=%d)", len(cpb.Ret))
+			return validateErr
+		}
+		if len(cpb.Signature) != 1 || !bytes.Equal(cpb.Signature[0], bytes.Repeat([]byte{0xaa}, 65)) {
+			validateErr = fmt.Errorf("validateFn saw corrupted Signature")
+			return validateErr
+		}
+		if len(cpb.PqAuthSig) != 1 || cpb.PqAuthSig[0].Scheme != corepb.PQScheme_FN_DSA_512 || !bytes.Equal(cpb.PqAuthSig[0].Signature, bytes.Repeat([]byte{0xbb}, 32)) {
+			validateErr = fmt.Errorf("validateFn saw corrupted PqAuthSig")
+			return validateErr
+		}
+		if !bytes.Equal(cpb.ProtoReflect().GetUnknown(), unk) {
+			validateErr = fmt.Errorf("validateFn saw corrupted unknown fields")
+			return validateErr
+		}
+		candBytes, merr := proto.Marshal(cpb)
+		if merr != nil {
+			validateErr = merr
+			return merr
+		}
+		if sz := proto.Size(cpb); sz != len(candBytes) {
+			validateErr = fmt.Errorf("validateFn saw stale sizeCache: proto.Size=%d != len(Marshal)=%d", sz, len(candBytes))
+			return validateErr
+		}
+		if len(pb.Ret) != 1 {
+			validateErr = fmt.Errorf("orig.Ret mutated before admission: len=%d", len(pb.Ret))
+			return validateErr
+		}
+		return nil
+	})
+	if !validateCalled || validateErr != nil || reAdded != 1 {
 		close(stop)
 		wg.Wait()
-		t.Fatalf("ReorgRePush reAdded = %d, want 1", reAdded)
+		t.Fatalf("ReorgRePush validateCalled=%v validateErr=%v reAdded=%d (want true, nil, 1)", validateCalled, validateErr, reAdded)
 	}
 	reStored := pool.Get(tx.Hash())
 	reBytes, err := proto.Marshal(reStored.Proto())
@@ -434,6 +473,11 @@ func TestTxPool_StripRetNoStaleSizeCacheAndRaceFree(t *testing.T) {
 		close(stop)
 		wg.Wait()
 		t.Fatalf("stale sizeCache after ReorgRePush strip: proto.Size=%d != len(Marshal)=%d", gotSize, len(reBytes))
+	}
+	if len(pb.Ret) != 1 {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("orig.Ret mutated after ReorgRePush: len=%d", len(pb.Ret))
 	}
 
 	close(stop)
@@ -546,8 +590,14 @@ func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
 		if pool.Get(tx.Hash()) == nil {
 			t.Fatal("tx evicted despite ReorgRePush resetting head time")
 		}
-		// Explicit ResetHeadTime also lowers clock cleanly.
-		pool.PruneExpired(baseMs + 25_000) // advances lastHeadTimeMs, evicts tx
+		// Explicit ResetHeadTime also lowers clock cleanly after canonical advancement.
+		higherBlock := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 51, Timestamp: baseMs + 25_000, ParentHash: applied.Hash().Bytes()}},
+		})
+		pool.OnBlock(higherBlock) // advances lastHeadTimeMs to T+25s, evicts tx
+		if pool.Get(tx.Hash()) != nil {
+			t.Fatal("tx should be evicted at T+25s")
+		}
 		tx2 := makeTxWithExpiration(13, 400, baseMs+15_000)
 		if err := pool.Add(tx2); err != nil {
 			t.Fatal(err)
@@ -558,6 +608,90 @@ func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
 		}
 		if pool.Get(tx2.Hash()) == nil {
 			t.Fatal("tx2 missing after ResetHeadTime")
+		}
+	})
+
+	// Delayed stale PruneExpired(T+18s) after reorg to T+6s (and after an
+	// empty-pool historical OnBlock) must NEVER restore the discarded T+18s clock.
+	t.Run("delayed_stale_prune_after_reorg_and_historical_empty_pool", func(t *testing.T) {
+		pool := New()
+		// Start with wall clock far ahead so droppedBlock triggers historicalBlock && Count()==0!
+		wall := time.UnixMilli(baseMs + 2*int64(recentMinedMaxBlockAge/time.Millisecond))
+		pool.nowFunc = func() time.Time { return wall }
+
+		dropped := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 100, Timestamp: baseMs + 18_000}},
+		})
+		pool.OnBlock(dropped) // historicalBlock && pool.Count()==0 MUST still record head #100!
+
+		// Switch to live wall clock and apply replacement canonical branch at T+6s.
+		wall = time.UnixMilli(baseMs + 20_000)
+		b100 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 100, Timestamp: baseMs + 3_000}},
+		})
+		b101 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 101, Timestamp: baseMs + 6_000, ParentHash: b100.Hash().Bytes()}},
+		})
+		pool.OnBlock(b100)
+		pool.OnBlock(b101)
+		_ = pool.ReorgRePush([]*types.Block{dropped}, []*types.Block{b100, b101}, nil)
+
+		txValid := makeTxWithExpiration(15, 600, baseMs+15_000)
+		if err := pool.Add(txValid); err != nil {
+			t.Fatal(err)
+		}
+
+		// Delayed periodic PruneExpired sampled old head T+18s before the reorg.
+		// Synchronize via barrier to mirror concurrent net/handler periodic prune.
+		pruneDone := make(chan int, 1)
+		go func() {
+			pruneDone <- pool.PruneExpired(baseMs + 18_000)
+		}()
+		if evicted := <-pruneDone; evicted != 0 {
+			t.Fatalf("delayed stale PruneExpired(T+18s) falsely evicted %d txs after reorg to T+6s", evicted)
+		}
+		if pool.Get(txValid.Hash()) == nil {
+			t.Fatal("txValid (exp T+15s) evicted by delayed stale PruneExpired(T+18s)")
+		}
+		// Subsequent ordinary block at T+9s must ALSO keep txValid alive (clock wasn't poisoned).
+		b102 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 102, Timestamp: baseMs + 9_000, ParentHash: b101.Hash().Bytes()}},
+		})
+		pool.OnBlock(b102)
+		if pool.Get(txValid.Hash()) == nil {
+			t.Fatal("txValid (exp T+15s) evicted on next canonical block b102 (T+9s) due to poisoned clock")
+		}
+	})
+
+	// Failed fork switch restoration (hooks suppressed): a concurrent PruneExpired
+	// sampling a transitional higher replacement head (T+30s) must not poison the
+	// restored canonical tip's T+6s clock.
+	t.Run("failed_switch_transitional_prune_does_not_poison_clock", func(t *testing.T) {
+		pool := New()
+		pool.nowFunc = func() time.Time { return now }
+		oldTip := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 200, Timestamp: baseMs + 6_000}},
+		})
+		pool.OnBlock(oldTip)
+
+		txValid := makeTxWithExpiration(16, 700, baseMs+15_000)
+		if err := pool.Add(txValid); err != nil {
+			t.Fatal(err)
+		}
+		// Periodic prune samples transitional replacement block at T+30s while
+		// switchFork fails and restores oldTip with block hooks suppressed.
+		if evicted := pool.PruneExpired(baseMs + 30_000); evicted != 0 {
+			t.Fatalf("transitional PruneExpired(T+30s) falsely evicted %d txs", evicted)
+		}
+		if pool.Get(txValid.Hash()) == nil {
+			t.Fatal("txValid evicted by transitional failed-switch head sample")
+		}
+		nextOld := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 201, Timestamp: baseMs + 9_000, ParentHash: oldTip.Hash().Bytes()}},
+		})
+		pool.OnBlock(nextOld)
+		if pool.Get(txValid.Hash()) == nil {
+			t.Fatal("txValid evicted on restored branch block #201 (T+9s)")
 		}
 	})
 

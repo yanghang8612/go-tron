@@ -12,8 +12,8 @@ import (
 // TestMarkWritesDurablePreservesMVCCSnapshotIsolation verifies CHAIN-07 part 1:
 // a version-pinned ReadSnapshot / StorageReadScope opened BEFORE
 // MarkActiveWritesDurable or MarkInflightWritesDurable must keep observing its
-// pinned durable value (or miss) instead of seeing the newer value promoted
-// into baseReadCache.
+// pinned durable value (or miss) via baseReadCache.getAtVersion instead of
+// seeing the newer value promoted into baseReadCache.
 func TestMarkWritesDurablePreservesMVCCSnapshotIsolation(t *testing.T) {
 	base, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
 	if err != nil {
@@ -28,15 +28,18 @@ func TestMarkWritesDurablePreservesMVCCSnapshotIsolation(t *testing.T) {
 	}
 
 	buf := New(base)
-	buf.SetMaxInflight(2)
+	buf.SetMaxInflight(3)
 	buf.SetBaseReadCacheSize(1 << 20)
 
-	// Populate baseReadCache (two-hit admission) with oldVal at version V0.
-	for range 3 {
-		got, err := buf.Get(key)
-		if err != nil || !bytes.Equal(got, oldVal) {
-			t.Fatalf("warm Get = %q, %v; want %q", got, err, oldVal)
-		}
+	// Warm baseReadCache directly via Prefetch (Buffer.Get bypasses baseReadCache)
+	// and assert oldVal is resident at version V0.
+	gotWarm, err := buf.Prefetch(key)
+	if err != nil || !bytes.Equal(gotWarm, oldVal) {
+		t.Fatalf("Prefetch(%q) = %q, %v; want %q", key, gotWarm, err, oldVal)
+	}
+	v0 := buf.baseReadCache.version.Load()
+	if cached, found, _, _ := buf.baseReadCache.getAtVersion(key, v0); !found || !bytes.Equal(cached, oldVal) {
+		t.Fatalf("precondition: key not resident in baseReadCache: found=%v val=%q", found, cached)
 	}
 
 	// Open a version-pinned snapshot BEFORE the out-of-band durable write.
@@ -59,32 +62,48 @@ func TestMarkWritesDurablePreservesMVCCSnapshotIsolation(t *testing.T) {
 	if err := buf.MarkActiveWritesDurable(key); err != nil {
 		t.Fatalf("MarkActiveWritesDurable: %v", err)
 	}
-	if gotVer := buf.baseReadCache.version.Load(); gotVer <= snapVersion {
-		t.Fatalf("baseReadCache version did not advance on MarkActiveWritesDurable: got %d, snap %d", gotVer, snapVersion)
+	v1 := buf.baseReadCache.version.Load()
+	if v1 <= snapVersion {
+		t.Fatalf("baseReadCache version did not advance on MarkActiveWritesDurable: got %d, snap %d", v1, snapVersion)
 	}
 
-	// Version-pinned snapshot MUST still see oldVal (not newVal!).
+	// Pin-versioned cache lookup MUST bypass the newer promoted entry
+	// (found=false, cacheable=false) rather than serving newVal to snapVersion!
+	if cached, found, _, cacheable := buf.baseReadCache.getAtVersion(key, snapVersion); found || cached != nil || cacheable {
+		t.Fatalf("MVCC cache isolation violated at snapVersion=%d: getAtVersion=(%q, found=%v, cacheable=%v), want (nil, false, false)",
+			snapVersion, cached, found, cacheable)
+	}
+	// Current version lookup MUST observe the promoted newVal in baseReadCache.
+	if cached, found, _, _ := buf.baseReadCache.getAtVersion(key, v1); !found || !bytes.Equal(cached, newVal) {
+		t.Fatalf("promoted value missing at new version %d: found=%v val=%q want=%q", v1, found, cached, newVal)
+	}
+	// End-to-end snapshot read falls back to pinned Pebble snapshot and sees oldVal.
 	gotSnap, err := snap.Get(key)
-	if err != nil {
-		t.Fatalf("snap.Get: %v", err)
-	}
-	if !bytes.Equal(gotSnap, oldVal) {
-		t.Fatalf("MVCC isolation violated after MarkActiveWritesDurable: snap saw %q, want %q", gotSnap, oldVal)
+	if err != nil || !bytes.Equal(gotSnap, oldVal) {
+		t.Fatalf("snap.Get = %q, %v; want %q", gotSnap, err, oldVal)
 	}
 
-	// Verify the same invariant for MarkInflightWritesDurable on a cached miss sentinel.
+	// Verify the exact same invariant for MarkInflightWritesDurable on a cached
+	// miss sentinel AND verify StorageReadScope reads at its pinned version.
 	missKey := []byte("tapos-0001")
-	for range 3 {
-		if _, err := buf.Get(missKey); err == nil {
-			t.Fatalf("expected miss for %q", missKey)
-		}
+	if _, err := buf.Prefetch(missKey); err != ErrNotFound {
+		t.Fatalf("Prefetch(%q) err = %v, want ErrNotFound", missKey, err)
 	}
+	if cached, found, _, _ := buf.baseReadCache.getAtVersion(missKey, buf.baseReadCache.version.Load()); !found || cached != nil {
+		t.Fatalf("precondition: miss sentinel not resident in baseReadCache: found=%v val=%q", found, cached)
+	}
+
+	// Snapshot opened BEFORE block 2 writes missKey.
 	snap2, err := buf.NewReadSnapshot()
 	if err != nil {
 		t.Fatalf("NewReadSnapshot 2: %v", err)
 	}
 	defer snap2.Close()
+	snap2Version := snap2.cacheVersion
 
+	// Open block 2 (becomes inflight[1]), write missKey, then open block 3 as active
+	// with a StorageReadScope pinned to pre-promotion durable base? Here snap2
+	// already pins pre-promotion base; also verify getAtVersion on snap2Version.
 	buf.BeginBlock(common.BytesToHash([]byte{2}), 2)
 	h, ok := buf.NewestInflight()
 	if !ok {
@@ -99,6 +118,19 @@ func TestMarkWritesDurablePreservesMVCCSnapshotIsolation(t *testing.T) {
 	if err := buf.MarkInflightWritesDurable(h, missKey); err != nil {
 		t.Fatalf("MarkInflightWritesDurable: %v", err)
 	}
+	v2 := buf.baseReadCache.version.Load()
+	if v2 <= snap2Version {
+		t.Fatalf("baseReadCache version did not advance on MarkInflightWritesDurable: got %d, snap2 %d", v2, snap2Version)
+	}
+	// Pinned snap2Version MUST bypass the newly promoted missKey entry.
+	if cached, found, _, cacheable := buf.baseReadCache.getAtVersion(missKey, snap2Version); found || cached != nil || cacheable {
+		t.Fatalf("MVCC cache isolation violated for missKey at snap2Version=%d: getAtVersion=(%q, found=%v, cacheable=%v), want (nil, false, false)",
+			snap2Version, cached, found, cacheable)
+	}
+	// Current version MUST observe the promoted "tapos-val".
+	if cached, found, _, _ := buf.baseReadCache.getAtVersion(missKey, v2); !found || !bytes.Equal(cached, []byte("tapos-val")) {
+		t.Fatalf("promoted missKey missing at new version %d: found=%v val=%q", v2, found, cached)
+	}
 	if got, err := snap2.Get(missKey); err == nil {
 		t.Fatalf("MVCC isolation violated for cached-miss key: snap2 saw %q, want not-found", got)
 	}
@@ -106,7 +138,8 @@ func TestMarkWritesDurablePreservesMVCCSnapshotIsolation(t *testing.T) {
 
 // TestDiscardActiveInvalidatesDurableWrites verifies CHAIN-07 part 2:
 // promoting keys with MarkActiveWritesDurable and then aborting the block via
-// DiscardActive must invalidate those promoted entries from baseReadCache.
+// DiscardActive must evict those promoted entries from baseReadCache so
+// cached readers (GetNoCopyCached / getAtVersion) observe durableVal from base.
 func TestDiscardActiveInvalidatesDurableWrites(t *testing.T) {
 	base := ethrawdb.NewMemoryDatabase()
 	key := []byte("b-00000042")
@@ -119,33 +152,42 @@ func TestDiscardActiveInvalidatesDurableWrites(t *testing.T) {
 	buf := New(base)
 	buf.SetBaseReadCacheSize(1 << 20)
 
-	// Admit durableVal into baseReadCache.
-	for range 3 {
-		got, err := buf.Get(key)
-		if err != nil || !bytes.Equal(got, durableVal) {
-			t.Fatalf("warm Get = %q, %v; want %q", got, err, durableVal)
-		}
+	// Admit durableVal into baseReadCache via Prefetch and assert residency.
+	gotWarm, err := buf.Prefetch(key)
+	if err != nil || !bytes.Equal(gotWarm, durableVal) {
+		t.Fatalf("Prefetch = %q, %v; want %q", gotWarm, err, durableVal)
+	}
+	if cached, found, _, _ := buf.baseReadCache.getAtVersion(key, buf.baseReadCache.version.Load()); !found || !bytes.Equal(cached, durableVal) {
+		t.Fatalf("precondition: durableVal not resident in baseReadCache: found=%v val=%q", found, cached)
 	}
 
 	buf.BeginBlock(common.BytesToHash([]byte{42}), 42)
 	if err := buf.Put(key, abortedVal); err != nil {
 		t.Fatal(err)
 	}
-	// Mark durable in baseReadCache (without mutating base, simulating rolled-back/aborted state).
+	// Promote abortedVal into baseReadCache (without mutating base, simulating rolled-back state).
 	if err := buf.MarkActiveWritesDurable(key); err != nil {
 		t.Fatalf("MarkActiveWritesDurable: %v", err)
 	}
+	// Verify abortedVal IS actually resident in baseReadCache before DiscardActive.
+	if cached, found, _, _ := buf.baseReadCache.getAtVersion(key, buf.baseReadCache.version.Load()); !found || !bytes.Equal(cached, abortedVal) {
+		t.Fatalf("precondition: abortedVal not promoted into baseReadCache: found=%v val=%q", found, cached)
+	}
 
-	// Abort the active layer.
+	// Abort the active layer: MUST evict the promoted key from baseReadCache.
 	buf.DiscardActive()
 
-	// Next read must miss the invalidated cache and read durableVal from base.
-	got, err := buf.Get(key)
+	if cached, found, _, _ := buf.baseReadCache.getAtVersion(key, buf.baseReadCache.version.Load()); found {
+		t.Fatalf("stale promoted entry survived DiscardActive in baseReadCache: val=%q", cached)
+	}
+
+	// Cached read path (GetNoCopyCached) must miss cache and read durableVal from base.
+	got, err := buf.GetNoCopyCached(key)
 	if err != nil {
-		t.Fatalf("Get after DiscardActive: %v", err)
+		t.Fatalf("GetNoCopyCached after DiscardActive: %v", err)
 	}
 	if !bytes.Equal(got, durableVal) {
-		t.Fatalf("stale promoted cache entry survived DiscardActive: got %q, want %q", got, durableVal)
+		t.Fatalf("stale promoted cache entry survived DiscardActive via GetNoCopyCached: got %q, want %q", got, durableVal)
 	}
 }
 

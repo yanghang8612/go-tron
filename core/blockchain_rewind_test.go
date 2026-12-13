@@ -1127,7 +1127,15 @@ func TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash(t *te
 			{Address: witness, VoteCount: 1000, URL: "http://w"},
 		},
 		DynamicProperties: map[string]int64{
-			"next_maintenance_time": 1<<62 - 1,
+			"next_maintenance_time":              1<<62 - 1,
+			"allow_creation_of_contracts":        1,
+			"allow_tvm_constantinople":           1,
+			"allow_tvm_solidity059":              1,
+			"allow_tvm_cancun":                   0,
+			"allow_tvm_selfdestruct_restriction": 0, // pre-TIP-6780 SELFDESTRUCT deletes account
+			"energy_fee":                         100,
+			"total_energy_current_limit":         90_000_000_000,
+			"total_energy_limit":                 90_000_000_000,
 		},
 	}
 	if _, _, err := SetupGenesisBlock(diskdb, genesis); err != nil {
@@ -1180,6 +1188,65 @@ func TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash(t *te
 		})
 	}
 
+	// Deploy a zero-balance contract in block 1 whose runtime bytecode executes
+	// PUSH20 <owner[1:21]> SELFDESTRUCT. Triggering it in block 2 deletes the
+	// zero-balance contract: statedb.DeleteAccount records an atrace- row for
+	// contractAddr with ZERO non-zero operation in BlockBalanceTrace!
+	runtimeCode := make([]byte, 0, 22)
+	runtimeCode = append(runtimeCode, 0x73) // PUSH20
+	runtimeCode = append(runtimeCode, owner[1:]...)
+	runtimeCode = append(runtimeCode, 0xff) // SELFDESTRUCT
+	initCode := append([]byte{0x60, 0x16, 0x80, 0x60, 0x0b, 0x60, 0x00, 0x39, 0x60, 0x00, 0xf3}, runtimeCode...)
+	createParam, err := anypb.New(&contractpb.CreateSmartContract{
+		OwnerAddress: owner.Bytes(),
+		NewContract: &contractpb.SmartContract{
+			OriginAddress:              owner.Bytes(),
+			Bytecode:                   initCode,
+			ConsumeUserResourcePercent: 100,
+			OriginEnergyLimit:          10_000_000,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	createTx := types.NewTransactionFromPB(&corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Timestamp:  3_000,
+			Expiration: 63_000,
+			FeeLimit:   100_000_000,
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_CreateSmartContract,
+				Parameter: createParam,
+			}},
+		},
+		Ret: []*corepb.Transaction_Result{{ContractRet: corepb.Transaction_Result_SUCCESS}},
+	})
+	createHash := createTx.Hash()
+	addrHash := tcommon.Keccak256(append(append([]byte(nil), createHash[:]...), owner[:]...))
+	var contractAddr tcommon.Address
+	contractAddr[0] = owner[0]
+	copy(contractAddr[1:], addrHash[12:])
+
+	triggerParam, err := anypb.New(&contractpb.TriggerSmartContract{
+		OwnerAddress:    owner.Bytes(),
+		ContractAddress: contractAddr.Bytes(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	selfDestructTx := types.NewTransactionFromPB(&corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Timestamp:  6_000,
+			Expiration: 66_000,
+			FeeLimit:   100_000_000,
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_TriggerSmartContract,
+				Parameter: triggerParam,
+			}},
+		},
+		Ret: []*corepb.Transaction_Result{{ContractRet: corepb.Transaction_Result_SUCCESS}},
+	})
+
 	b0 := bc.CurrentBlock()
 	b1 := types.NewBlockFromPB(&corepb.Block{
 		BlockHeader: &corepb.BlockHeader{
@@ -1190,7 +1257,7 @@ func TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash(t *te
 				WitnessAddress: witness.Bytes(),
 			},
 		},
-		Transactions: []*corepb.Transaction{makeTransfer(1_000, 3_000).Proto()},
+		Transactions: []*corepb.Transaction{makeTransfer(1_000, 3_000).Proto(), createTx.Proto()},
 	})
 	b2Orphan := types.NewBlockFromPB(&corepb.Block{
 		BlockHeader: &corepb.BlockHeader{
@@ -1201,7 +1268,7 @@ func TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash(t *te
 				WitnessAddress: witness.Bytes(),
 			},
 		},
-		Transactions: []*corepb.Transaction{makeTransfer(2_000, 6_000).Proto()},
+		Transactions: []*corepb.Transaction{makeTransfer(2_000, 6_000).Proto(), selfDestructTx.Proto()},
 	})
 	if err := bc.InsertBlock(b1); err != nil {
 		t.Fatal(err)
@@ -1211,7 +1278,8 @@ func TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash(t *te
 	}
 	bc.WaitForFlushSettled()
 
-	// Ensure orphan metadata families exist before unwind.
+	// Ensure orphan metadata families exist before unwind, INCLUDING the
+	// zero-balance touched-without-operation contractAddr atrace- row!
 	bnhKey2 := binary.BigEndian.AppendUint64([]byte("bnh-"), 2)
 	if rawdb.ReadBlockNumber(bc.chaindb, b2Orphan.Hash()) == nil {
 		t.Fatal("precondition: bh- missing for b2Orphan")
@@ -1222,6 +1290,27 @@ func TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash(t *te
 	if _, ok := rawdb.ReadAccountTrace(bc.db, owner.Bytes(), 2); !ok {
 		t.Fatal("precondition: atrace- missing for owner at block 2")
 	}
+	// Precondition: zero-balance self-destruct wrote an atrace- row at block 2
+	// for contractAddr (marshaled as 0-byte proto3 AccountTrace{Balance:0},
+	// visible via ReadAccountTraceAtOrBefore and IterateAccountTraceRows) while
+	// BlockBalanceTrace contains NO operation referencing contractAddr!
+	if atBlock, bal, ok, err := rawdb.ReadAccountTraceAtOrBefore(bc.db, contractAddr.Bytes(), 2); err != nil || !ok || atBlock != 2 || bal != 0 {
+		t.Fatalf("precondition: zero-balance self-destruct atrace- missing for contractAddr at block 2: atBlock=%d bal=%d ok=%v err=%v",
+			atBlock, bal, ok, err)
+	}
+	// Confirm contractAddr has NO operation in BlockBalanceTrace (so operation-only
+	// owner harvesting would miss it!).
+	if btrace, ok, err := rawdb.ReadBlockBalanceTraceStrict(bc.db, 2); err != nil || !ok {
+		t.Fatalf("precondition: ReadBlockBalanceTraceStrict(2) ok=%v err=%v", ok, err)
+	} else {
+		for _, txTrace := range btrace.GetTransactionBalanceTrace() {
+			for _, op := range txTrace.GetOperation() {
+				if string(op.GetAddress()) == string(contractAddr.Bytes()) {
+					t.Fatalf("precondition violated: zero-balance contractAddr unexpectedly appeared in BlockBalanceTrace operation %+v", op)
+				}
+			}
+		}
+	}
 	if _, ok, err := rawdb.ReadHistoryStagingBlockComplete(bc.db, epoch, 2); err != nil || !ok {
 		t.Fatalf("precondition: hsc- missing for block 2: ok=%v err=%v", ok, err)
 	}
@@ -1231,7 +1320,8 @@ func TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash(t *te
 		t.Fatalf("RestartSyncFromHeightWithOptions(1): %v", err)
 	}
 
-	// Assert ALL four orphan metadata families were cleaned!
+	// Assert ALL four orphan metadata families were cleaned, INCLUDING the
+	// zero-balance touched-without-operation contractAddr atrace- row!
 	if got := rawdb.ReadBlockNumber(bc.chaindb, b2Orphan.Hash()); got != nil {
 		t.Fatalf("leaked bh- for unwound orphan: got num=%d", *got)
 	}
@@ -1241,11 +1331,27 @@ func TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash(t *te
 	if bal, ok := rawdb.ReadAccountTrace(bc.db, owner.Bytes(), 2); ok {
 		t.Fatalf("leaked atrace- for owner at unwound block 2: balance=%d", bal)
 	}
+	if atBlock, bal, ok, err := rawdb.ReadAccountTraceAtOrBefore(bc.db, contractAddr.Bytes(), 2); err != nil {
+		t.Fatalf("ReadAccountTraceAtOrBefore after unwind: %v", err)
+	} else if ok && atBlock == 2 {
+		t.Fatalf("leaked zero-balance atrace- for touched-without-operation contractAddr at unwound block 2: balance=%d", bal)
+	}
+	var remainingAt2 int
+	if err := rawdb.IterateAccountTraceRows(bc.db, 2, 2, func(_ []byte, _ int64, _ int64) (bool, error) {
+		remainingAt2++
+		return true, nil
+	}); err != nil {
+		t.Fatalf("IterateAccountTraceRows(2,2): %v", err)
+	}
+	if remainingAt2 != 0 {
+		t.Fatalf("leaked %d atrace- rows at unwound block 2", remainingAt2)
+	}
 	if _, ok, err := rawdb.ReadHistoryStagingBlockComplete(bc.db, epoch, 2); err != nil || ok {
 		t.Fatalf("leaked hsc- for unwound block 2: ok=%v err=%v", ok, err)
 	}
 
-	// Sync an alternate block at height 2 and verify GetBlockByHash(oldOrphanHash) returns nil.
+	// Sync an alternate block at height 2 that does NOT touch contractAddr, and
+	// verify neither GetBlockByHash nor ReadAccountTraceAtOrBefore leaks orphan state.
 	b2Alt := types.NewBlockFromPB(&corepb.Block{
 		BlockHeader: &corepb.BlockHeader{
 			RawData: &corepb.BlockHeaderRaw{
@@ -1262,6 +1368,11 @@ func TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash(t *te
 	}
 	if err := bc.InsertBlock(b2Alt); err != nil {
 		t.Fatalf("InsertBlock b2Alt: %v", err)
+	}
+	if atBlock, _, ok, err := rawdb.ReadAccountTraceAtOrBefore(bc.db, contractAddr.Bytes(), 2); err != nil {
+		t.Fatalf("ReadAccountTraceAtOrBefore(contractAddr, 2): %v", err)
+	} else if ok && atBlock == 2 {
+		t.Fatalf("ReadAccountTraceAtOrBefore(contractAddr, 2) leaked unwound orphan trace at block 2")
 	}
 	if got := bc.GetBlockByHash(b2Orphan.Hash()); got != nil {
 		t.Fatalf("GetBlockByHash(oldOrphanHash) returned %x, want nil", got.Hash())

@@ -1011,19 +1011,58 @@ func TestAsyncCommit_SwitchForkRollbackAndReplayNoDataRace(t *testing.T) {
 	}
 }
 
+type delayedMetadataBatchDB struct {
+	ethdb.Database
+	delay atomic.Int64 // nanoseconds
+}
+
+type delayedMetadataBatch struct {
+	ethdb.Batch
+	delay      *atomic.Int64
+	hasMetaKey bool
+}
+
+func (db *delayedMetadataBatchDB) NewBatch() ethdb.Batch {
+	return &delayedMetadataBatch{Batch: db.Database.NewBatch(), delay: &db.delay}
+}
+
+func (db *delayedMetadataBatchDB) NewBatchWithSize(size int) ethdb.Batch {
+	return &delayedMetadataBatch{Batch: db.Database.NewBatchWithSize(size), delay: &db.delay}
+}
+
+func (b *delayedMetadataBatch) Put(key, value []byte) error {
+	if len(key) >= 4 && string(key[:4]) == "bsr-" {
+		b.hasMetaKey = true
+	}
+	return b.Batch.Put(key, value)
+}
+
+func (b *delayedMetadataBatch) Write() error {
+	if b.hasMetaKey {
+		if d := time.Duration(b.delay.Load()); d > 0 {
+			time.Sleep(d)
+		}
+	}
+	return b.Batch.Write()
+}
+
 // TestAsyncCommit_HooksLatencyNotDoubleCountedInPersist verifies CHAIN-20:
-// block hook duration is recorded in ApplyStats.Hooks and NOT double-counted
-// into ApplyStats.Persist.
+//  1. writeBlockMetadataBatch latency IS accumulated into ApplyStats.Persist.
+//  2. block hook duration is recorded in ApplyStats.Hooks and NOT double-counted
+//     into ApplyStats.Persist.
 func TestAsyncCommit_HooksLatencyNotDoubleCountedInPersist(t *testing.T) {
 	witnessAddr := testInsertAddr(1)
-	blocks, _ := buildSyncBlockSequence(t, witnessAddr, 2)
-	bc := newAsyncFlushChainOn(t, ethrawdb.NewMemoryDatabase(), witnessAddr)
+	blocks, _ := buildSyncBlockSequence(t, witnessAddr, 3)
+	delayDB := &delayedMetadataBatchDB{Database: ethrawdb.NewMemoryDatabase()}
+	bc := newAsyncFlushChainOn(t, delayDB, witnessAddr)
 	bc.SetAsyncCommit(true)
 	defer bc.Close()
 
-	const hookSleep = 25 * time.Millisecond
+	var hookDelay atomic.Int64
 	bc.AddBlockHook(func(*types.Block) {
-		time.Sleep(hookSleep)
+		if d := time.Duration(hookDelay.Load()); d > 0 {
+			time.Sleep(d)
+		}
 	})
 
 	var mu sync.Mutex
@@ -1034,27 +1073,57 @@ func TestAsyncCommit_HooksLatencyNotDoubleCountedInPersist(t *testing.T) {
 		mu.Unlock()
 	})
 
-	// Insert blocks individually with WaitForCommitSettled between them so we
-	// measure each block's own deferred Persist vs Hooks without cross-block
-	// unbuffered-channel backpressure from an earlier block's hook sleep.
-	for _, blk := range blocks {
-		if err := bc.InsertBlocks([]*types.Block{blk}); err != nil {
-			t.Fatalf("InsertBlocks(%d): %v", blk.Number(), err)
-		}
-		bc.WaitForCommitSettled()
+	// Block 1: controlled 25ms metadata batch write delay, 0 hook delay ->
+	// Persist must capture the metadata write latency; Hooks stays near zero.
+	delayDB.delay.Store(int64(25 * time.Millisecond))
+	hookDelay.Store(0)
+	if err := bc.InsertBlocks([]*types.Block{blocks[0]}); err != nil {
+		t.Fatalf("InsertBlocks(1): %v", err)
 	}
+	bc.WaitForCommitSettled()
+
+	// Block 2: 0 metadata write delay, 25ms hook delay ->
+	// Hooks captures 25ms; Persist must NOT double-count hook sleep.
+	delayDB.delay.Store(0)
+	hookDelay.Store(int64(25 * time.Millisecond))
+	if err := bc.InsertBlocks([]*types.Block{blocks[1]}); err != nil {
+		t.Fatalf("InsertBlocks(2): %v", err)
+	}
+	bc.WaitForCommitSettled()
+
+	// Block 3: 25ms metadata write delay + 60ms hook delay ->
+	// Persist includes metadata write (>=20ms) without hook sleep (<55ms); Hooks >=55ms.
+	delayDB.delay.Store(int64(25 * time.Millisecond))
+	hookDelay.Store(int64(60 * time.Millisecond))
+	if err := bc.InsertBlocks([]*types.Block{blocks[2]}); err != nil {
+		t.Fatalf("InsertBlocks(3): %v", err)
+	}
+	bc.WaitForCommitSettled()
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(gotStats) != len(blocks) {
-		t.Fatalf("got %d ApplyStats, want %d", len(gotStats), len(blocks))
+	if len(gotStats) != 3 {
+		t.Fatalf("got %d ApplyStats, want 3", len(gotStats))
 	}
-	for i, s := range gotStats {
-		if s.Hooks < 20*time.Millisecond {
-			t.Fatalf("block %d ApplyStats.Hooks = %s, want >= 20ms", i+1, s.Hooks)
-		}
-		if s.Persist >= 20*time.Millisecond {
-			t.Fatalf("block %d ApplyStats.Persist = %s double-counted hook sleep (%s)", i+1, s.Persist, s.Hooks)
-		}
+	// Block 1 assertions: metadata delay included in Persist.
+	if gotStats[0].Persist < 20*time.Millisecond {
+		t.Fatalf("block 1 ApplyStats.Persist = %s omitted 25ms metadata write delay", gotStats[0].Persist)
+	}
+	if gotStats[0].Hooks >= 15*time.Millisecond {
+		t.Fatalf("block 1 ApplyStats.Hooks = %s unexpectedly large with 0 hook delay", gotStats[0].Hooks)
+	}
+	// Block 2 assertions: hook delay excluded from Persist.
+	if gotStats[1].Hooks < 20*time.Millisecond {
+		t.Fatalf("block 2 ApplyStats.Hooks = %s, want >= 20ms", gotStats[1].Hooks)
+	}
+	if gotStats[1].Persist >= 20*time.Millisecond {
+		t.Fatalf("block 2 ApplyStats.Persist = %s double-counted hook sleep (%s)", gotStats[1].Persist, gotStats[1].Hooks)
+	}
+	// Block 3 assertions: Persist captures metadata write (~25ms) without 60ms hook sleep.
+	if gotStats[2].Persist < 20*time.Millisecond || gotStats[2].Persist >= 55*time.Millisecond {
+		t.Fatalf("block 3 ApplyStats.Persist = %s, want in [20ms, 55ms) (meta=25ms, hook=60ms)", gotStats[2].Persist)
+	}
+	if gotStats[2].Hooks < 55*time.Millisecond {
+		t.Fatalf("block 3 ApplyStats.Hooks = %s, want >= 55ms", gotStats[2].Hooks)
 	}
 }

@@ -14,8 +14,12 @@ import (
 	"testing"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/params"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 // buildRangeFixture delegates to BuildSyntheticRange so tests and the smoke-
@@ -406,6 +410,97 @@ func TestConformance_DiffCCatchesUnapprovedDPStrings(t *testing.T) {
 	if !found {
 		t.Fatalf("expected dpStrings:custom_str_dp in FieldDiffs, got %+v", rep.FirstFailure.FieldDiffs)
 	}
+
+	// Binary non-UTF-8 DPs (0xff vs 0xfe) must NEVER collapse to \ufffd in DigestC
+	// and be masked by an allowlisted integer DP.
+	t.Run("binary_non_utf8_dp_not_masked_by_allowlist", func(t *testing.T) {
+		bDir := t.TempDir()
+		bWitnessHex := "41" + strings.Repeat("b", 40)
+		bWitness, err := ParseAddress(bWitnessHex)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origSeed := Seed{
+			Schema:       SchemaVersion,
+			StartHeight:  100,
+			DynamicProps: map[string]int64{"witness_pay_per_block": 32_000_000, "energy_fee": 100},
+			DynamicPropsHex: map[string]string{
+				"raw_bitmap": "ff",
+			},
+			Accounts:         []SeedAccount{{Address: bWitnessHex, Balance: 1000, AccountType: 0}},
+			ClosureAddresses: []string{bWitnessHex},
+		}
+		origSeedPath := filepath.Join(bDir, "seed.json")
+		writeJSON(t, origSeedPath, origSeed)
+		blk := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:         100,
+					Timestamp:      300_000,
+					WitnessAddress: bWitness[:],
+				},
+			},
+		})
+		blocksPath := filepath.Join(bDir, "blocks.bin")
+		if err := WriteBlocks(blocksPath, []*types.Block{blk}); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := LoadSeed(origSeedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := core.ProcessBlock(loaded.StateDB, loaded.DynProps, blk, loaded.DiskDB,
+			[]tcommon.Address{bWitness}, 0, false); err != nil {
+			t.Fatal(err)
+		}
+		d := DigestB(loaded.StateDB, loaded.DiskDB, loaded.Closure, loaded.DynProps)
+		oraclePath := filepath.Join(bDir, "oracle.ndjson")
+		if err := WriteOracle(oraclePath, []OracleEntry{{
+			BlockNum: 100,
+			DigestB:  hex.EncodeToString(d[:]),
+			DiagC:    DigestC(loaded.StateDB, loaded.DiskDB, loaded.Closure, loaded.DynProps),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Replay seed mutates BOTH allowlisted int DP (energy_fee) AND binary raw_bitmap (0xff -> 0xfe).
+		origSeed.DynamicProps["energy_fee"] = 420
+		origSeed.DynamicPropsHex["raw_bitmap"] = "fe"
+		writeJSON(t, origSeedPath, origSeed)
+		allowPath := filepath.Join(bDir, "allowlist.json")
+		writeJSON(t, allowPath, []AllowlistEntry{{BlockNum: 100, Field: "dp:energy_fee", Reason: "allow int dp only"}})
+
+		rep, err := ReplayRange(context.Background(), ReplayConfig{
+			RangeName:       "test-binary-dp",
+			SeedPath:        origSeedPath,
+			BlocksPath:      blocksPath,
+			OraclePath:      oraclePath,
+			AllowlistPath:   allowPath,
+			ActiveWitnesses: []tcommon.Address{bWitness},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Passed {
+			t.Fatal("allowlisted int DP masked binary 0xff->0xfe dpStrings divergence")
+		}
+		var sawBitmap bool
+		for _, fd := range rep.FirstFailure.FieldDiffs {
+			if fd.Field == "dpStrings:raw_bitmap" {
+				sawBitmap = true
+				if fd.Got != `"hex:fe"` || fd.Want != `"hex:ff"` {
+					t.Fatalf("dpStrings:raw_bitmap diff = (got=%s want=%s), want (\"hex:fe\", \"hex:ff\")", fd.Got, fd.Want)
+				}
+			}
+		}
+		if !sawBitmap {
+			t.Fatalf("expected dpStrings:raw_bitmap in FieldDiffs, got %+v", rep.FirstFailure.FieldDiffs)
+		}
+		// Injectivity check: raw byte 0xff vs literal ASCII "hex:ff" must produce distinct encodings.
+		if a, b := encodeDiagnosticDPString("k", "\xff"), encodeDiagnosticDPString("k", "hex:ff"); a == b {
+			t.Fatalf("encodeDiagnosticDPString collision between raw 0xff and literal \"hex:ff\": both %q", a)
+		}
+	})
 }
 
 func TestConformance_MultiAssetDigestBDeterministic(t *testing.T) {
@@ -450,26 +545,177 @@ func TestConformance_MultiAssetDigestBDeterministic(t *testing.T) {
 	}
 }
 
+// TestReplayRange_ForwardsNileGenesisHash verifies CHAIN-17: ReplayConfig.GenesisHash
+// actually drives genesis-dependent protocol behavior inside ProcessBlock (here TVM
+// CHAINID deployed as runtime bytecode). Replaying a Nile-generated oracle with
+// NileGenesisHash passes, while MainnetGenesisHash and empty GenesisHash (negative
+// controls) diverge on the deployed contract's codeHash.
 func TestReplayRange_ForwardsNileGenesisHash(t *testing.T) {
 	dir := t.TempDir()
-	witness := buildRangeFixture(t, dir, 1000)
+	witnessHex := "41" + strings.Repeat("a", 40)
+	callerHex := "41" + strings.Repeat("c", 40)
+	witness, err := ParseAddress(witnessHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caller, err := ParseAddress(callerHex)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	rep, err := ReplayRange(context.Background(), ReplayConfig{
+	// Constructor initcode: CHAINID (0x46); PUSH1 0; MSTORE; PUSH1 32; PUSH1 0; RETURN.
+	// Stores CHAINID (derived from evm.GenesisHash) as the 32-byte deployed runtime bytecode!
+	initCode := []byte{0x46, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3}
+	createContract := &contractpb.CreateSmartContract{
+		OwnerAddress: caller[:],
+		NewContract: &contractpb.SmartContract{
+			OriginAddress:              caller[:],
+			Bytecode:                   initCode,
+			ConsumeUserResourcePercent: 100,
+		},
+	}
+	param, err := anypb.New(createContract)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := types.NewTransactionFromPB(&corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Timestamp:  300_000,
+			Expiration: 360_000,
+			FeeLimit:   100_000_000,
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_CreateSmartContract,
+				Parameter: param,
+			}},
+		},
+		Ret: []*corepb.Transaction_Result{{ContractRet: corepb.Transaction_Result_SUCCESS}},
+	})
+	// Deterministic TRON CreateSmartContract address: Keccak256(txHash || caller)[12:].
+	txHash := tx.Hash()
+	addrIn := append(append([]byte(nil), txHash[:]...), caller[:]...)
+	addrHash := tcommon.Keccak256(addrIn)
+	var contractAddr tcommon.Address
+	contractAddr[0] = caller[0]
+	copy(contractAddr[1:], addrHash[12:])
+	contractHex := hex.EncodeToString(contractAddr[:])
+
+	seed := Seed{
+		Schema:      SchemaVersion,
+		StartHeight: 100,
+		DynamicProps: map[string]int64{
+			"witness_pay_per_block":       32_000_000,
+			"allow_creation_of_contracts": 1,
+			"allow_tvm_constantinople":    1,
+			"allow_tvm_solidity059":       1,
+			"allow_tvm_istanbul":          1,
+			"allow_tvm_compatible_evm":    1,
+			"energy_fee":                  100,
+			"transaction_fee":             1000,
+			"total_energy_current_limit":  90_000_000_000,
+			"total_energy_limit":          90_000_000_000,
+			"total_net_limit":             43_200_000_000,
+			"free_net_limit":              1_000_000,
+			"next_maintenance_time":       1<<62 - 1,
+		},
+		Accounts: []SeedAccount{
+			{Address: witnessHex, Balance: 100_000_000, AccountType: 0},
+			{Address: callerHex, Balance: 1_000_000_000, AccountType: 0},
+		},
+		ClosureAddresses: []string{witnessHex, callerHex, contractHex},
+	}
+	seedPath := filepath.Join(dir, "seed.json")
+	writeJSON(t, seedPath, seed)
+
+	blk := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         100,
+				Timestamp:      300_000,
+				WitnessAddress: witness[:],
+			},
+		},
+		Transactions: []*corepb.Transaction{tx.Proto()},
+	})
+	blocksPath := filepath.Join(dir, "blocks.bin")
+	if err := WriteBlocks(blocksPath, []*types.Block{blk}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Capture oracle with NileGenesisHash.
+	loaded, err := LoadSeed(seedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := core.ProcessBlock(loaded.StateDB, loaded.DynProps, blk, loaded.DiskDB,
+		[]tcommon.Address{witness}, 0, false, params.NileGenesisHash); err != nil {
+		t.Fatalf("ProcessBlock(Nile): %v", err)
+	}
+	nileCode := loaded.StateDB.GetCode(contractAddr)
+	if len(nileCode) != 32 || !bytes.Equal(nileCode[28:], params.NileGenesisHash[28:]) {
+		t.Fatalf("expected Nile CHAINID runtime code ending with %x, got %x", params.NileGenesisHash[28:], nileCode)
+	}
+	d := DigestB(loaded.StateDB, loaded.DiskDB, loaded.Closure, loaded.DynProps)
+	oraclePath := filepath.Join(dir, "oracle.ndjson")
+	if err := WriteOracle(oraclePath, []OracleEntry{{
+		BlockNum: 100,
+		DigestB:  hex.EncodeToString(d[:]),
+		DiagC:    DigestC(loaded.StateDB, loaded.DiskDB, loaded.Closure, loaded.DynProps),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Positive case: ReplayRange with NileGenesisHash passes.
+	repNile, err := ReplayRange(context.Background(), ReplayConfig{
 		RangeName:       "test-nile-genesis",
-		SeedPath:        filepath.Join(dir, "seed.json"),
-		BlocksPath:      filepath.Join(dir, "blocks.bin"),
-		OraclePath:      filepath.Join(dir, "oracle.ndjson"),
+		SeedPath:        seedPath,
+		BlocksPath:      blocksPath,
+		OraclePath:      oraclePath,
 		AllowlistPath:   filepath.Join(dir, "does-not-exist.json"),
 		GenesisHash:     params.NileGenesisHash,
 		ActiveWitnesses: []tcommon.Address{witness},
 	})
 	if err != nil {
-		t.Fatalf("ReplayRange with NileGenesisHash: %v", err)
+		t.Fatalf("ReplayRange(Nile): %v", err)
 	}
-	if !rep.Passed {
-		t.Fatalf("expected NileGenesisHash replay pass, got:\n%s", rep.String())
+	if !repNile.Passed {
+		t.Fatalf("expected NileGenesisHash replay pass, got:\n%s", repNile.String())
 	}
-	if len(rep.BlockResults) != 2 {
-		t.Fatalf("want 2 blocks replayed, got %d", len(rep.BlockResults))
+
+	// Negative controls: MainnetGenesisHash and empty GenesisHash MUST diverge on codeHash.
+	for _, tc := range []struct {
+		name string
+		hash tcommon.Hash
+	}{
+		{"mainnet_negative_control", params.MainnetGenesisHash},
+		{"omitted_genesis_negative_control", tcommon.Hash{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rep, err := ReplayRange(context.Background(), ReplayConfig{
+				RangeName:       tc.name,
+				SeedPath:        seedPath,
+				BlocksPath:      blocksPath,
+				OraclePath:      oraclePath,
+				AllowlistPath:   filepath.Join(dir, "does-not-exist.json"),
+				GenesisHash:     tc.hash,
+				ActiveWitnesses: []tcommon.Address{witness},
+			})
+			if err != nil {
+				t.Fatalf("ReplayRange(%s): %v", tc.name, err)
+			}
+			if rep.Passed {
+				t.Fatalf("%s unexpectedly matched Nile CHAINID oracle (GenesisHash forwarding not exercised)", tc.name)
+			}
+			wantField := "account:" + contractHex + ":codeHash"
+			found := false
+			for _, fd := range rep.FirstFailure.FieldDiffs {
+				if fd.Field == wantField {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("%s expected divergence on %s, got %+v", tc.name, wantField, rep.FirstFailure.FieldDiffs)
+			}
+		})
 	}
 }

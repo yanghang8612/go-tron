@@ -536,7 +536,6 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 	}
 	rawdb.WriteHeadBlockHash(index, job.block.Hash())
 
-	phaseStarted = time.Now()
 	if bc.commitTailTestHook != nil {
 		if err := bc.commitTailTestHook("finish", job); err != nil {
 			bc.failCommit(job, err)

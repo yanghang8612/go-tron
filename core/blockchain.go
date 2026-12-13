@@ -274,6 +274,7 @@ type BlockChain struct {
 	solidifiedReorgEpoch atomic.Uint64
 	lastInsertNano       atomic.Int64
 	closed               atomic.Bool
+	closeErr             error
 
 	// Fast-path cache for StageChainBlockExpiry so LowestBlockNum() avoids
 	// repeated uncached negative Pebble lookups on snap/archive/blocks nodes.
@@ -3139,85 +3140,98 @@ func (bc *BlockChain) Close() error {
 	bc.archiveSnapshotMu.Lock()
 	defer bc.archiveSnapshotMu.Unlock()
 	if bc.closed.Swap(true) {
-		return nil
+		return bc.closeErr
 	}
+	var closeErr error
+	defer func() {
+		bc.closeErr = closeErr
+	}()
 	// Drain the commit worker first: each completed commit posts a solidified
 	// flush, so commits must settle before we wait on the flush queue.
 	bc.WaitForCommitSettled()
 	bc.WaitForFlushSettled()
 	bc.stopCommitWorkerLocked()
 	bc.stopFlushWorkerLocked()
-	if errPtr := bc.commitErr.Load(); errPtr != nil {
-		return fmt.Errorf("close: async commit failed: %w", *errPtr)
-	}
-	if errPtr := bc.flushErr.Load(); errPtr != nil {
-		return fmt.Errorf("close: async buffer flush failed: %w", *errPtr)
-	}
+
 	head := bc.CurrentBlock()
 	persistedHead := head
 	allowFullFlush := true
-	// On live multi-SR nodes, flush only up to max(latest_solidified_block_num,
-	// durable StateCommitmentHead) so graceful restart never cements
-	// unsolidified blocks into durable storage while ALSO never deleting
-	// metadata at or below an already-durable commitment head (e.g. a second
-	// shutdown right after restart before solid advances past the stored head).
-	if bc.flushSolidifiedOnClose.Load() && head != nil && len(bc.ActiveWitnesses()) > 1 {
+	if errPtr := bc.commitErr.Load(); errPtr != nil {
+		closeErr = fmt.Errorf("close: async commit failed: %w", *errPtr)
+		allowFullFlush = false
+	} else if errPtr := bc.flushErr.Load(); errPtr != nil {
+		closeErr = fmt.Errorf("close: async buffer flush failed: %w", *errPtr)
+		allowFullFlush = false
+	} else if bc.flushSolidifiedOnClose.Load() && head != nil && len(bc.ActiveWitnesses()) > 1 {
+		// On live multi-SR nodes, flush only up to max(latest_solidified_block_num,
+		// durable StateCommitmentHead) so graceful restart never cements
+		// unsolidified blocks into durable storage while ALSO never deleting
+		// metadata at or below an already-durable commitment head (e.g. a second
+		// shutdown right after restart before solid advances past the stored head).
 		allowFullFlush = false
 		dp := bc.cachedDynProps()
 		if dp == nil {
-			return errors.New("close: dynamic properties unavailable for solidified-only shutdown")
-		}
-		durableHead, hasDurable, durableErr := rawdb.ReadStateCommitmentHead(bc.db)
-		if durableErr != nil {
-			return fmt.Errorf("close: read durable state commitment head: %w", durableErr)
-		}
-		var cut uint64
-		if solid := dp.LatestSolidifiedBlockNum(); solid > 0 {
-			cut = uint64(solid)
-		}
-		if hasDurable && durableHead.BlockNum > cut {
-			cut = durableHead.BlockNum
-		}
-		if cut >= head.Number() {
-			allowFullFlush = true
+			closeErr = errors.New("close: dynamic properties unavailable for solidified-only shutdown")
+		} else if durableHead, hasDurable, durableErr := rawdb.ReadStateCommitmentHead(bc.db); durableErr != nil {
+			closeErr = fmt.Errorf("close: read durable state commitment head: %w", durableErr)
 		} else {
-			cutBlock, ok, err := rawdb.ReadBlockStrict(bc.chaindb, cut)
-			if err != nil {
-				return fmt.Errorf("close: read solidified cutoff block %d: %w", cut, err)
+			var cut uint64
+			if solid := dp.LatestSolidifiedBlockNum(); solid > 0 {
+				cut = uint64(solid)
 			}
-			if !ok || cutBlock == nil {
-				return fmt.Errorf("close: solidified cutoff block %d missing", cut)
+			if hasDurable && durableHead.BlockNum > cut {
+				cut = durableHead.BlockNum
 			}
-			if cut > 0 {
-				if err := bc.buffer.FlushUpTo(cut, bc.db); err != nil {
-					return fmt.Errorf("close: flush solidified buffer up to %d: %w", cut, err)
+			if cut >= head.Number() {
+				allowFullFlush = true
+			} else if cutBlock, ok, err := rawdb.ReadBlockStrict(bc.chaindb, cut); err != nil {
+				closeErr = fmt.Errorf("close: read solidified cutoff block %d: %w", cut, err)
+			} else if !ok || cutBlock == nil {
+				closeErr = fmt.Errorf("close: solidified cutoff block %d missing", cut)
+			} else {
+				if cut > 0 {
+					if err := bc.buffer.FlushUpTo(cut, bc.db); err != nil {
+						closeErr = fmt.Errorf("close: flush solidified buffer up to %d: %w", cut, err)
+					}
+				}
+				if closeErr == nil {
+					bc.beginHeadStateTransition()
+					bc.buffer.Discard()
+					if err := bc.cleanupOrphanedMetadataAboveHead(cut); err != nil {
+						bc.endHeadStateTransition()
+						closeErr = fmt.Errorf("close: cleanup unsolidified metadata above %d: %w", cut, err)
+					} else {
+						bc.currentBlock.Store(cutBlock)
+						bc.archiveHead.Store(cutBlock)
+						bc.endHeadStateTransition()
+						persistedHead = cutBlock
+					}
 				}
 			}
-			bc.beginHeadStateTransition()
-			bc.buffer.Discard()
-			if err := bc.cleanupOrphanedMetadataAboveHead(cut); err != nil {
-				bc.endHeadStateTransition()
-				return fmt.Errorf("close: cleanup unsolidified metadata above %d: %w", cut, err)
-			}
-			bc.currentBlock.Store(cutBlock)
-			bc.archiveHead.Store(cutBlock)
-			bc.endHeadStateTransition()
-			persistedHead = cutBlock
 		}
 	}
-	if allowFullFlush {
+	if closeErr == nil && allowFullFlush {
 		if err := bc.buffer.Flush(bc.db); err != nil {
-			return fmt.Errorf("close: flush pending buffer: %w", err)
+			closeErr = fmt.Errorf("close: flush pending buffer: %w", err)
+		} else {
+			bc.buffer.Discard()
 		}
-		bc.buffer.Discard()
 	}
-	if err := bc.stateDB.Close(); err != nil {
-		return fmt.Errorf("close: state trie database: %w", err)
+	// Always release state-database caches/mmap resources after worker shutdown,
+	// even if solidified cutoff validation or buffer flushing failed.
+	if bc.stateDB != nil {
+		if err := bc.stateDB.Close(); err != nil {
+			closeErr = errors.Join(closeErr, fmt.Errorf("close: state trie database: %w", err))
+		}
+	}
+	if closeErr != nil {
+		return closeErr
 	}
 	if persistedHead != nil {
 		rawdb.WriteHeadBlockHash(bc.db, persistedHead.Hash())
 		if err := syncKeyValueStore(bc.db); err != nil {
-			return fmt.Errorf("close: sync head: %w", err)
+			closeErr = fmt.Errorf("close: sync head: %w", err)
+			return closeErr
 		}
 		log.Info("Clean shutdown",
 			"head", persistedHead.Number(), "root", rawdb.ReadBlockStateRoot(bc.chaindb, persistedHead.Hash()))
