@@ -189,14 +189,15 @@ func TestServerBatchResponseSizeLimit(t *testing.T) {
 		t.Fatal("error sending batch:", err)
 	}
 	for i := range batch {
-		// We expect the first two queries to be ok, but after that the size limit takes effect.
-		if i < 2 {
+		// Each echoResult is 34 bytes; with max 60 bytes only item 0 fits (34 <= 60),
+		// while item 1 (34+34=68 > 60) and all subsequent items must fail with -32003.
+		if i < 1 {
 			if batch[i].Error != nil {
 				t.Fatalf("batch elem %d has unexpected error: %v", i, batch[i].Error)
 			}
 			continue
 		}
-		// After two, we expect an error.
+		// Item 1 and onward exceed the limit and must return -32003.
 		re, ok := batch[i].Error.(Error)
 		if !ok {
 			t.Fatalf("batch elem %d has wrong error: %v", i, batch[i].Error)
