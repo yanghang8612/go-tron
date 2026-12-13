@@ -7,11 +7,14 @@ import (
 	"testing"
 	"time"
 
+	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/types"
 	syncdl "github.com/tronprotocol/go-tron/net/sync/downloader"
+	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/proto"
 )
@@ -331,5 +334,86 @@ func TestDecodedImportOwnershipDoesNotTransferRejectedBatch(t *testing.T) {
 	defer ss.mu.Unlock()
 	if len(ss.importingHash) != 0 || len(ss.blockBuffer) != 2 || ss.syncedTipNum != 0 {
 		t.Fatal("rejected decode commit transferred a partial prefix")
+	}
+}
+
+func TestNET25_AsyncCommitFailurePreservesUncommittedStagedBlocks(t *testing.T) {
+	for _, depth := range []int{2, 4} {
+		t.Run(fmt.Sprintf("depth-%d", depth), func(t *testing.T) {
+			t.Setenv("GTRON_ASYNC_COMMIT_DEPTH", fmt.Sprint(depth))
+			diskdb := ethrawdb.NewMemoryDatabase()
+			genesis := &params.Genesis{Config: params.MainnetChainConfig, Timestamp: 0}
+			if _, _, err := core.SetupGenesisBlock(diskdb, genesis); err != nil {
+				t.Fatalf("setup genesis: %v", err)
+			}
+			bc, err := core.NewBlockChain(diskdb, state.NewDatabase(diskdb), params.MainnetChainConfig)
+			if err != nil {
+				t.Fatalf("new blockchain: %v", err)
+			}
+			bc.SetAsyncCommit(true)
+			ss := NewSyncService(bc, nil)
+			ss.mu.Lock()
+			ss.initSessionLocked(time.Now())
+			seedBufferedSyncRange(t, ss, bc.CurrentBlock().Hash(), 1, 3)
+			ss.targetHeadNum.Store(3)
+			ss.mu.Unlock()
+
+			wantErr := errors.New("injected async commitment failure at block 2")
+			core.SetCommitFoldHookForTest(func(number uint64) error {
+				if number == 2 {
+					return wantErr
+				}
+				return nil
+			})
+			t.Cleanup(func() { core.SetCommitFoldHookForTest(nil) })
+
+			ss.drainBufferedBlocks()
+			if !ss.IsPaused() {
+				t.Fatal("expected sync to pause after async commit failure")
+			}
+			if got := bc.CurrentBlock().Number(); got != 1 {
+				t.Fatalf("canonical head = %d, want 1", got)
+			}
+			// Uncommitted blocks #2 and #3 (and any unflushed #1) MUST remain staged in Pebble!
+			for _, num := range []uint64{2, 3} {
+				if _, ok, err := rawdb.ReadSyncStagedBlock(diskdb, num); err != nil || !ok {
+					t.Fatalf("uncommitted block #%d staged ok=%v err=%v, want preserved in Pebble after async commit failure", num, ok, err)
+				}
+			}
+
+			// Close the failed BlockChain (whose async worker latched wantErr),
+			// clear the fault, and reopen on the same DB to verify clean recovery
+			// directly from preserved staged rows without losing any uncommitted block.
+			_ = bc.Close()
+			core.SetCommitFoldHookForTest(nil)
+			bc2, err := core.NewBlockChain(diskdb, state.NewDatabase(diskdb), params.MainnetChainConfig)
+			if err != nil {
+				t.Fatalf("reopen blockchain: %v", err)
+			}
+			defer func() { _ = bc2.Close() }()
+			bc2.SetAsyncCommit(true)
+			reopenHead := bc2.CurrentBlock().Number()
+			wantRestored := int(3 - reopenHead)
+			recovered := NewSyncService(bc2, nil)
+			recovered.mu.Lock()
+			if !recovered.initSessionLocked(time.Now()) {
+				recovered.mu.Unlock()
+				t.Fatal("recovery initSessionLocked failed")
+			}
+			restoredCount := len(recovered.blockBuffer)
+			recovered.mu.Unlock()
+			if restoredCount != wantRestored {
+				t.Fatalf("restored staged count = %d, want %d (from reopened head #%d to #3)", restoredCount, wantRestored, reopenHead)
+			}
+			recovered.drainBufferedBlocks()
+			if got := bc2.CurrentBlock().Number(); got != 3 {
+				t.Fatalf("recovered canonical head = %d, want 3", got)
+			}
+			for _, num := range []uint64{1, 2, 3} {
+				if _, ok, err := rawdb.ReadSyncStagedBlock(diskdb, num); err != nil || ok {
+					t.Fatalf("block #%d staged after full recovery ok=%v err=%v, want deleted", num, ok, err)
+				}
+			}
+		})
 	}
 }

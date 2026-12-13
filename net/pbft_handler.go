@@ -92,9 +92,9 @@ type PbftHandler struct {
 	completedSlots  map[string]pbftCompletedSlot // key = no → recently committed proposal digest
 
 	// Optional test hooks for deterministic concurrency/fault verification.
-	testBeforePersist     func(viewN int64)
-	testBeforeReplayPre   func(no string)
-	testBeforeReplayPrep  func(no string)
+	testBeforePersist    func(viewN int64)
+	testBeforeReplayPre  func(no string)
+	testBeforeReplayPrep func(no string)
 
 	dispatchMu sync.RWMutex
 	stopped    atomic.Bool

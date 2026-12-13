@@ -19,14 +19,14 @@ import (
 )
 
 const (
-	pbftCommitCacheTTL           = 10 * time.Minute
-	pbftCommitCacheMaxSize       = 200
-	pbftCommitUnverifiedMaxSize  = 32
-	pbftCommitRawDedupTTL        = 30 * time.Second
-	pbftCommitRawDedupMaxSize    = 4096
-	pbftCommitBlockPastWindow    = 128
-	pbftCommitBlockFutureWindow  = 2500
-	pbftCommitSRLMinSpanMs       = int64(pbftCommitBlockFutureWindow) * 3000
+	pbftCommitCacheTTL          = 10 * time.Minute
+	pbftCommitCacheMaxSize      = 200
+	pbftCommitUnverifiedMaxSize = 32
+	pbftCommitRawDedupTTL       = 30 * time.Second
+	pbftCommitRawDedupMaxSize   = 4096
+	pbftCommitBlockPastWindow   = 128
+	pbftCommitBlockFutureWindow = 2500
+	pbftCommitSRLMinSpanMs      = int64(pbftCommitBlockFutureWindow) * 3000
 )
 
 type commitCacheEntry struct {

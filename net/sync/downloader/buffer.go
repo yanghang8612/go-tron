@@ -1344,19 +1344,24 @@ func ValidateBufferedBlockMetadata(buffered BufferedBlock, block *types.Block) e
 	if block == nil {
 		return errors.New("sync buffered block decoded to nil")
 	}
-	gotNum := block.Number()
-	gotHash := block.Hash()
+	return ValidateBufferedBlockIDMetadata(buffered, block.ID())
+}
+
+// ValidateBufferedBlockIDMetadata verifies that a lightweight BlockID decoded
+// from raw staged bytes matches the scheduled number/hash without unmarshaling
+// transaction bodies.
+func ValidateBufferedBlockIDMetadata(buffered BufferedBlock, got types.BlockID) error {
 	var zeroHash tcommon.Hash
-	numMismatch := buffered.Num != 0 && buffered.Num != gotNum
-	hashMismatch := buffered.Hash != zeroHash && buffered.Hash != gotHash
+	numMismatch := buffered.Num != 0 && buffered.Num != got.Num
+	hashMismatch := buffered.Hash != zeroHash && buffered.Hash != got.Hash
 	if !numMismatch && !hashMismatch {
 		return nil
 	}
 	return &BufferedBlockMetadataMismatchError{
 		ExpectedNum:  buffered.Num,
 		ExpectedHash: buffered.Hash,
-		GotNum:       gotNum,
-		GotHash:      gotHash,
+		GotNum:       got.Num,
+		GotHash:      got.Hash,
 	}
 }
 

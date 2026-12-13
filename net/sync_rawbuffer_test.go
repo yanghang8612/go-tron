@@ -192,7 +192,7 @@ func TestDecodedBufferCommitIsolatesMalformedBodyWithoutSkippingSuffix(t *testin
 
 	ss.mu.Lock()
 	ss.ensureSessionMapsLocked()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ss.targetHeadNum.Store(3)
 	for _, entry := range []syncdl.BufferedBlock{
 		{Raw: raw1, Num: 1, Hash: block1.Hash()},

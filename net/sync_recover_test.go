@@ -35,7 +35,7 @@ func TestRecoverStalledFetchReRequestsInventory(t *testing.T) {
 	// the state the depth>2 lost wakeup leaves behind once the committed head
 	// catches up but no event re-evaluates the scheduler.
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ps, added := ss.addPeerStateLocked(peer)
 	ss.mu.Unlock()
 	if !added || ps == nil {
@@ -75,7 +75,7 @@ func TestRecoverStalledFetchFinishesDrainedCompletedSession(t *testing.T) {
 	peer := p2p.NewPeer(c1, "completed-peer", false, nil)
 
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ss.targetHeadNum.Store(bc.CurrentBlock().Number())
 	ps, added := ss.addPeerStateLocked(peer)
 	if !added || ps == nil {
@@ -107,7 +107,7 @@ func TestFillFetchSlotsRearmsOnWaitingForLocalHead(t *testing.T) {
 	peer := p2p.NewPeer(c1, "waiting-peer", false, nil)
 
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ps, _ := ss.addPeerStateLocked(peer)
 	// Drained fetch list, last inventory tip ahead of our head: the peer must
 	// wait for the local head to catch up before re-requesting.
@@ -116,7 +116,7 @@ func TestFillFetchSlotsRearmsOnWaitingForLocalHead(t *testing.T) {
 	rearmed := ps.fetchDelayTimer != nil
 	requested := ps.chainRequested
 	// Stop the timer so it can't fire after the test.
-	ss.syncing = false
+	ss.syncing.Store(false)
 	if ps.fetchDelayTimer != nil {
 		ps.fetchDelayTimer.Stop()
 	}
@@ -382,6 +382,7 @@ func TestConcurrentFinishSyncEmitsSingleCompletion(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	ss.waitForFinish()
 
 	if got := completions.Load(); got != 1 {
 		t.Fatalf("sync complete hook calls = %d, want 1", got)

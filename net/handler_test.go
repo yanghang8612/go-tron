@@ -1686,7 +1686,7 @@ func TestCheckBlockStallBreaksSyncingLaggingFullOutboundDeadlock(t *testing.T) {
 
 	// Put sync into active syncing=true state.
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ss.mu.Unlock()
 
 	t0 := time.Now()
@@ -1824,11 +1824,11 @@ func TestCheckBlockStallNotStarvedByZeroBlockWatchdogSync(t *testing.T) {
 
 	// Simulate a 0-block watchdog sync probe at t0+30ms that finishes at t0+40ms without advancing head.
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ss.mu.Unlock()
 	h.checkBlockStall(t0.Add(35 * time.Millisecond))
 	ss.mu.Lock()
-	ss.syncing = false
+	ss.syncing.Store(false)
 	ss.mu.Unlock()
 	h.checkBlockStall(t0.Add(45 * time.Millisecond))
 
@@ -1867,7 +1867,7 @@ func TestHandleInventoryUpdatesPeerHeadWhileSyncingWithoutFetching(t *testing.T)
 	h.mu.Unlock()
 
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ss.mu.Unlock()
 
 	var blkID tcommon.Hash

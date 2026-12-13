@@ -49,7 +49,7 @@ func TestSync_BatchSummaryReportedOnInterval(t *testing.T) {
 	now := time.Now()
 	ss.stats.InitSession(now)
 	ss.mu.Lock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	ss.syncPeer = peer
 	ss.inflight = 1
 	ss.armFetchTimer()
@@ -512,9 +512,9 @@ func TestReportCalendarProgressEmitsDueWindows(t *testing.T) {
 	ss := &SyncService{
 		stats:        stats,
 		pause:        tsync.NewPauseGate(),
-		syncing:      true,
 		syncedTipNum: 90,
 	}
+	ss.syncing.Store(true)
 	ss.targetHeadNum.Store(100)
 	ss.reportCalendarProgress(boundary)
 
@@ -549,9 +549,9 @@ func TestReportCalendarProgressSuppressesWarmupETA(t *testing.T) {
 	ss := &SyncService{
 		stats:        stats,
 		pause:        tsync.NewPauseGate(),
-		syncing:      true,
 		syncedTipNum: 90,
 	}
+	ss.syncing.Store(true)
 	ss.targetHeadNum.Store(100)
 	ss.reportCalendarProgress(boundary)
 
@@ -952,6 +952,12 @@ func TestStartSyncWithReasonAndFinishSyncLogsContext(t *testing.T) {
 	h.mu.Unlock()
 
 	ss.StartSyncWithReason(peer, "hello")
+	ss.mu.Lock()
+	if ps := ss.peers[peer.ID()]; ps != nil {
+		ps.chainRequested = false
+		ps.done = true
+	}
+	ss.mu.Unlock()
 	ss.finishSyncInternal(false)
 
 	out := buf.String()

@@ -256,6 +256,9 @@ func ApplySessionStartupPlan(plan SessionStartupPlan, applier SessionStartupPlan
 			result.StagedBodyRestore = applier.RestoreStagedBodies(step.RestoreStagedBodiesFrom, step.RestoreLimit, step.PruneStaleTail)
 			result.HasStagedBodyRestore = true
 			result.AppliedSteps = append(result.AppliedSteps, step.Action)
+			if result.StagedBodyRestore.ReadError != nil && !result.StagedBodyRestore.NeedPruneTail {
+				return interrupt(step.Action)
+			}
 		case SessionStartupRefreshBodiesReady:
 			result.BodiesReadyRefresh = applier.RefreshBodiesReady()
 			result.HasBodiesReadyRefresh = true

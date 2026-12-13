@@ -68,6 +68,8 @@ type peerState struct {
 	hasLastSync         bool
 	lastRemoteSyncTip   uint64
 	lastSyncChainSentAt time.Time
+	syncTimeouts        int
+	syncCooldownUntil   time.Time
 	lastPbftEpochSent   int64
 	pbftEpochsSent      map[int64]struct{}
 
@@ -169,6 +171,10 @@ const (
 	syncBlockCacheMaxSize          = 10_000 // java-tron #6966
 	syncBlockRangeWindow           = uint64(2 * maxChainInventorySize)
 	minSyncChainRequestInterval    = 400 * time.Millisecond // stay below java-tron's 3/s SYNC_BLOCK_CHAIN limiter
+	syncTimeoutCooldown1           = 30 * time.Second
+	syncTimeoutCooldown2           = 2 * time.Minute
+	syncTimeoutCooldownMax         = 10 * time.Minute
+	syncTimeoutDisconnectThreshold = 2
 	liveTipHelloSyncGrace          = 15 * time.Second
 	inFlightNextBlockSyncGrace     = 1500 * time.Millisecond
 	laggingTimeoutQuarantineBlocks = 1000
@@ -247,17 +253,17 @@ type TronHandler struct {
 	// only — no consensus or witness state is mutated.
 	cheatDetector *dpos.CheatDetector
 
-	statusCheckInterval     time.Duration
-	appHandshakeTimeout     time.Duration
-	advRequestTimeout       time.Duration
-	lifecycleMu             sync.Mutex
-	stopped                 atomic.Bool
-	syncAckInFlight         atomic.Bool
-	statusCheckStarted      bool
-	txWorkersStarted        bool
-	stopOnce                sync.Once
-	wg                      sync.WaitGroup
-	quit                    chan struct{}
+	statusCheckInterval time.Duration
+	appHandshakeTimeout time.Duration
+	advRequestTimeout   time.Duration
+	lifecycleMu         sync.Mutex
+	stopped             atomic.Bool
+	syncAckInFlight     atomic.Bool
+	statusCheckStarted  bool
+	txWorkersStarted    bool
+	stopOnce            sync.Once
+	wg                  sync.WaitGroup
+	quit                chan struct{}
 
 	txWorkCh                chan txWorkItem
 	txWorkersActive         atomic.Bool
@@ -1308,23 +1314,26 @@ func (h *TronHandler) OnPeerConnected(peer *p2p.Peer) {
 func (h *TronHandler) OnPeerDisconnected(peer *p2p.Peer) {
 	var from *corepb.Endpoint
 	var peerID string
-	var removed bool
+	var hasReplacement bool
 	h.mu.Lock()
 	if peer != nil {
 		peerID = peer.ID()
-		if ps := h.peers[peerID]; ps != nil && ps.peer == peer {
-			from = ps.advertisedFrom
-			if ps.peerSawUsBehind {
-				ps.peerSawUsBehind = false
-				h.pendingSyncAckCount.Add(-1)
+		if ps := h.peers[peerID]; ps != nil {
+			if ps.peer == peer {
+				from = ps.advertisedFrom
+				if ps.peerSawUsBehind {
+					ps.peerSawUsBehind = false
+					h.pendingSyncAckCount.Add(-1)
+				}
+				delete(h.peers, peerID)
+			} else {
+				hasReplacement = true
 			}
-			delete(h.peers, peerID)
-			removed = true
 		}
 	}
 	h.mu.Unlock()
 	if peer != nil {
-		h.clearAdvFetchingForPeerInstance(peer, removed)
+		h.clearAdvFetchingForPeerInstance(peer, !hasReplacement)
 		h.failoverNextBlockFetchForPeer(peer)
 	}
 	if h.relay != nil {
@@ -1413,6 +1422,9 @@ func (ps *peerState) canSendFreshSyncChainLocked(localHead uint64, now time.Time
 	if ps == nil {
 		return true
 	}
+	if !ps.syncCooldownUntil.IsZero() && now.Before(ps.syncCooldownUntil) {
+		return false
+	}
 	if ps.lastRemoteSyncTip != 0 && localHead < ps.lastRemoteSyncTip {
 		return false
 	}
@@ -1420,6 +1432,53 @@ func (ps *peerState) canSendFreshSyncChainLocked(localHead uint64, now time.Time
 		return false
 	}
 	return true
+}
+
+func syncTimeoutCooldownDuration(timeouts int) time.Duration {
+	switch {
+	case timeouts <= 1:
+		return syncTimeoutCooldown1
+	case timeouts == 2:
+		return syncTimeoutCooldown2
+	default:
+		return syncTimeoutCooldownMax
+	}
+}
+
+// recordSyncTimeout tracks consecutive sync timeouts on a peer connection,
+// sets an exponential cooldown (30s -> 2m -> 10m), and reports whether the
+// connection should be disconnected with TIME_OUT (immediately if
+// lastRemoteSyncTip > localHead prevents a legal fresh SYNC_BLOCK_CHAIN on the
+// same connection, or on repeated consecutive timeouts).
+func (h *TronHandler) recordSyncTimeout(peer *p2p.Peer, localHead uint64, now time.Time) (shouldDisconnect bool, timeouts int, cooldown time.Duration) {
+	if h == nil || peer == nil {
+		return false, 0, 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	ps := h.peers[peer.ID()]
+	if ps == nil || ps.peer != peer {
+		return false, 0, 0
+	}
+	ps.syncTimeouts++
+	timeouts = ps.syncTimeouts
+	cooldown = syncTimeoutCooldownDuration(timeouts)
+	ps.syncCooldownUntil = now.Add(cooldown)
+	mustRecycle := ps.lastRemoteSyncTip != 0 && localHead < ps.lastRemoteSyncTip
+	shouldDisconnect = mustRecycle || timeouts >= syncTimeoutDisconnectThreshold
+	return shouldDisconnect, timeouts, cooldown
+}
+
+func (h *TronHandler) resetSyncTimeout(peer *p2p.Peer) {
+	if h == nil || peer == nil {
+		return
+	}
+	h.mu.Lock()
+	if ps := h.peers[peer.ID()]; ps != nil && ps.peer == peer {
+		ps.syncTimeouts = 0
+		ps.syncCooldownUntil = time.Time{}
+	}
+	h.mu.Unlock()
 }
 
 func (h *TronHandler) canSendFreshSyncChain(peer *p2p.Peer, localHead uint64) bool {
@@ -3992,7 +4051,7 @@ func (h *TronHandler) handleTrxs(peer *p2p.Peer, payload []byte) bool {
 	if err := precheckTrxsRaw(payload); err != nil {
 		h.rejectBadProtocol(peer, p2p.MsgTrxs, err)
 		if peer != nil {
-			h.clearAdvFetchingForPeerInstance(peer, false)
+			h.clearAdvFetchingForPeerOwned(peer)
 		}
 		return false
 	}
@@ -4000,7 +4059,7 @@ func (h *TronHandler) handleTrxs(peer *p2p.Peer, payload []byte) bool {
 	if err := proto.Unmarshal(payload, &batch); err != nil {
 		h.rejectBadProtocol(peer, p2p.MsgTrxs, err)
 		if peer != nil {
-			h.clearAdvFetchingForPeerInstance(peer, false)
+			h.clearAdvFetchingForPeerOwned(peer)
 		}
 		return false
 	}
@@ -4011,7 +4070,7 @@ func (h *TronHandler) handleTrxs(peer *p2p.Peer, payload []byte) bool {
 	if err := checkProtoFilterTrxs(h.chain, payload, &batch); err != nil {
 		h.rejectBadProtocol(peer, p2p.MsgTrxs, err)
 		if peer != nil {
-			h.clearAdvFetchingForPeerInstance(peer, false)
+			h.clearAdvFetchingForPeerOwned(peer)
 		}
 		return false
 	}
@@ -4033,7 +4092,7 @@ func (h *TronHandler) handleTrxs(peer *p2p.Peer, payload []byte) bool {
 			}
 		}
 		if peer != nil {
-			h.clearAdvFetchingForPeerInstance(peer, false)
+			h.clearAdvFetchingForPeerOwned(peer)
 		}
 		h.rejectBadProtocol(peer, p2p.MsgTrxs, err)
 		return false
@@ -4361,7 +4420,23 @@ func (h *TronHandler) clearAdvFetchingForPeer(peerID string) {
 	h.advFetchingMu.Unlock()
 }
 
-func (h *TronHandler) clearAdvFetchingForPeerInstance(peer *p2p.Peer, removedFromPeers bool) {
+func (h *TronHandler) clearAdvFetchingForPeerOwned(peer *p2p.Peer) {
+	if peer == nil {
+		return
+	}
+	peerID := peer.ID()
+	allowFallback := true
+	if peerID != "" {
+		h.mu.RLock()
+		if cur := h.peers[peerID]; cur != nil && cur.peer != peer {
+			allowFallback = false
+		}
+		h.mu.RUnlock()
+	}
+	h.clearAdvFetchingForPeerInstance(peer, allowFallback)
+}
+
+func (h *TronHandler) clearAdvFetchingForPeerInstance(peer *p2p.Peer, allowPeerIDFallback bool) {
 	if peer == nil {
 		return
 	}
@@ -4372,7 +4447,7 @@ func (h *TronHandler) clearAdvFetchingForPeerInstance(peer *p2p.Peer, removedFro
 			if entry.peer == peer {
 				delete(h.advFetchingA, hash)
 			}
-		} else if removedFromPeers && peerID != "" && entry.peerID == peerID {
+		} else if allowPeerIDFallback && peerID != "" && entry.peerID == peerID {
 			delete(h.advFetchingA, hash)
 		}
 	}
@@ -4381,7 +4456,7 @@ func (h *TronHandler) clearAdvFetchingForPeerInstance(peer *p2p.Peer, removedFro
 			if entry.peer == peer {
 				delete(h.advFetchingB, hash)
 			}
-		} else if removedFromPeers && peerID != "" && entry.peerID == peerID {
+		} else if allowPeerIDFallback && peerID != "" && entry.peerID == peerID {
 			delete(h.advFetchingB, hash)
 		}
 	}

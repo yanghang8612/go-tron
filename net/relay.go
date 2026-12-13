@@ -684,10 +684,10 @@ func (r *RelayService) BroadcastBlock(block *types.Block) {
 }
 
 // OnMaintenance enforces SR witness rotation for fast-forward links:
-// - In FastForward relay mode: disconnects relay peers that dropped out of activeWitnesses
-//   with NOT_WITNESS and revokes their dynamic trusted host if no active relay peer remains on that host.
-// - In SR mode (with FastForwardNodes): disconnects outbound relay peers with NOT_WITNESS if this
-//   node is no longer in activeWitnesses.
+//   - In FastForward relay mode: disconnects relay peers that dropped out of activeWitnesses
+//     with NOT_WITNESS and revokes their dynamic trusted host if no active relay peer remains on that host.
+//   - In SR mode (with FastForwardNodes): disconnects outbound relay peers with NOT_WITNESS if this
+//     node is no longer in activeWitnesses.
 func (r *RelayService) OnMaintenance(_ *types.Block, activeWitnesses []tcommon.Address) {
 	if r == nil || r.handler == nil {
 		return

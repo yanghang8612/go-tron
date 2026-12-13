@@ -769,7 +769,7 @@ func TestShouldJoinAvailablePeersThrottle(t *testing.T) {
 
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
-	ss.syncing = true
+	ss.syncing.Store(true)
 	progress := ss.sessionProgressLocked()
 	if !ss.shouldJoinAvailablePeersLocked(now, progress) {
 		t.Fatal("first join attempt should be allowed")

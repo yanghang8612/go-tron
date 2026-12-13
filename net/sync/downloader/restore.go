@@ -1,6 +1,8 @@
 package downloader
 
 import (
+	"strings"
+
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/types"
@@ -73,8 +75,9 @@ type StagedBodyRestoreSettlementApplyResult struct {
 
 // RestoreStagedBodies restores a contiguous run of persisted downloader body
 // rows into buffer, honoring any already-buffered contiguous entries first. A
-// gap, path conflict, or read error asks the caller to prune the stale persisted
-// tail from PruneFrom; the caller decides whether startup repair is enabled.
+// gap, invalid row, or path conflict asks the caller to prune the stale
+// persisted tail from PruneFrom; a transient read error sets ReadError without
+// requesting destructive tail pruning.
 func RestoreStagedBodies(start uint64, limit int, targetHead uint64, buffer map[uint64]BufferedBlock, bufferedHashes map[tcommon.Hash]struct{}, path *BlockPath, iterate StagedBodyIterator) StagedBodyRestoreResult {
 	result := StagedBodyRestoreResult{
 		TargetHead:   targetHead,
@@ -129,14 +132,14 @@ func RestoreStagedBodies(start uint64, limit int, targetHead uint64, buffer map[
 		if row.Number < expected {
 			return true, nil
 		}
-		block, err := types.UnmarshalBlock(row.Raw)
+		gotID, err := types.BlockIDFromRaw(row.Raw)
 		if err != nil {
 			result.InvalidRow = row
 			result.InvalidError = err
 			requestPrune(row.Number)
 			return false, nil
 		}
-		if err := ValidateBufferedBlockMetadata(BufferedBlock{Raw: row.Raw, Hash: row.Hash, Num: row.Number}, block); err != nil {
+		if err := ValidateBufferedBlockIDMetadata(BufferedBlock{Raw: row.Raw, Hash: row.Hash, Num: row.Number}, gotID); err != nil {
 			result.InvalidRow = row
 			result.InvalidError = err
 			requestPrune(row.Number)
@@ -165,13 +168,29 @@ func RestoreStagedBodies(start uint64, limit int, targetHead uint64, buffer map[
 	})
 	if err != nil {
 		result.ReadError = err
-		requestPrune(expected)
+		if isCorruptStagedBlockRowError(err) {
+			requestPrune(expected)
+		}
 		return result
 	}
 	if result.Restored < limit && consumeBuffered() {
 		requestPrune(expected)
 	}
 	return result
+}
+
+// isCorruptStagedBlockRowError distinguishes positively observed corrupt staged
+// row decode errors returned by rawdb.IterateSyncStagedBlocksFrom from
+// transient storage/iterator I/O errors so only corrupt persisted tails are
+// pruned while transient read errors preserve valid staged rows.
+func isCorruptStagedBlockRowError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.HasPrefix(msg, "rawdb: sync staged block key ") ||
+		strings.HasPrefix(msg, "block raw header") ||
+		strings.HasPrefix(msg, "block raw number")
 }
 
 // PlanStagedBodyRestoreSettlement returns the restore-settlement side effects

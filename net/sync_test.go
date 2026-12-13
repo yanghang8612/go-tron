@@ -5,6 +5,7 @@ import (
 	stdnet "net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -75,7 +76,7 @@ func TestSyncServiceStopDefersStagedBodyCleanupUntilDrainStops(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		ss.mu.Lock()
-		quiesced := !ss.syncing
+		quiesced := !ss.syncing.Load()
 		ss.mu.Unlock()
 		if quiesced {
 			break
@@ -245,21 +246,26 @@ func TestSyncImportedBatchProgressApplierClearsReadyWithAsyncProgress(t *testing
 		t.Fatal("async commit fold hook was not reached")
 	}
 
-	result, ready, used := (syncImportedBatchProgressApplier{service: ss}).WriteImportedSyncProgressAndReady(
+	var pendingDeletes []rawdb.SyncStagedBlockDelete
+	result, ready, used := (syncImportedBatchProgressApplier{
+		service:             ss,
+		pendingAsyncDeletes: &pendingDeletes,
+	}).WriteImportedSyncProgressAndReady(
 		[]rawdb.SyncStagedBlockDelete{{Number: block1.Number(), Hash: block1.Hash()}},
 		[]rawdb.StageProgress{{Stage: rawdb.StageSyncImport, BlockNum: block1.Number(), BlockHash: block1.Hash(), HasBlockHash: true}},
 	)
 	if !used {
 		t.Fatal("async import did not coalesce ready deletion with stage progress")
 	}
-	if result.ProgressError != nil || len(result.DeleteErrors) != 0 || result.Deleted != 1 || result.ProgressRows != 1 {
-		t.Fatalf("write result = %+v, want one successful imported body/progress write", result)
+	if result.ProgressError != nil || len(result.DeleteErrors) != 0 || result.Deleted != 0 || result.ProgressRows != 1 {
+		t.Fatalf("write result = %+v, want deferred delete and one stage progress write before commit settles", result)
 	}
 	if !ready.Deleted || ready.Failed() {
 		t.Fatalf("ready refresh = %+v, want successful cleared frontier", ready)
 	}
-	if _, ok, err := rawdb.ReadSyncStagedBlock(bc.DB(), block1.Number()); err != nil || ok {
-		t.Fatalf("imported staged block1 ok=%v err=%v, want deleted", ok, err)
+	// Uncommitted block1 must remain staged in Pebble until session.Finish() confirms commit (NET-25).
+	if _, ok, err := rawdb.ReadSyncStagedBlock(bc.DB(), block1.Number()); err != nil || !ok {
+		t.Fatalf("uncommitted staged block1 ok=%v err=%v, want retained until commit barrier", ok, err)
 	}
 	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageSyncBodiesReady); err != nil || ok {
 		t.Fatalf("ready progress after async import = %+v ok=%v err=%v, want absent", row, ok, err)
@@ -267,6 +273,10 @@ func TestSyncImportedBatchProgressApplierClearsReadyWithAsyncProgress(t *testing
 	close(release)
 	if err := session.Finish(); err != nil {
 		t.Fatalf("finish async insert session: %v", err)
+	}
+	ss.flushPendingAsyncStagedDeletes(&pendingDeletes, false)
+	if _, ok, err := rawdb.ReadSyncStagedBlock(bc.DB(), block1.Number()); err != nil || ok {
+		t.Fatalf("committed staged block1 after flush ok=%v err=%v, want deleted", ok, err)
 	}
 }
 
@@ -371,7 +381,7 @@ func TestSyncServiceRestoresHalfDownloadedSessionOnStart(t *testing.T) {
 	ss.mu.Lock()
 	target = ss.targetHeadNum.Load()
 	remain = ss.estimatedRemainLocked()
-	syncing := ss.syncing
+	syncing := ss.syncing.Load()
 	buffered = len(ss.blockBuffer)
 	ss.mu.Unlock()
 	if !syncing || target != 5 || remain != 3 || buffered != 0 {
@@ -944,7 +954,7 @@ func TestSyncServiceRestartsHalfExecutedPipelineWithNextStagedBody(t *testing.T)
 	ss := NewSyncService(bc, nil)
 	ss.mu.Lock()
 	ss.initSessionLocked(time.Now())
-	ss.syncing = true
+	ss.syncing.Store(true)
 	buffered := len(ss.blockBuffer)
 	target := ss.targetHeadNum.Load()
 	path2 := ss.blockPath[block2.Number()]
@@ -999,7 +1009,7 @@ func TestSyncServiceRestartsHalfCommittedPipelineWithNextStagedBody(t *testing.T
 	ss := NewSyncService(bc, nil)
 	ss.mu.Lock()
 	ss.initSessionLocked(time.Now())
-	ss.syncing = true
+	ss.syncing.Store(true)
 	buffered := len(ss.blockBuffer)
 	target := ss.targetHeadNum.Load()
 	path2 := ss.blockPath[block2.Number()]
@@ -1642,26 +1652,27 @@ func TestSyncServiceCompleteHookRunsAfterSessionReset(t *testing.T) {
 		t.Fatalf("write sync staged block: %v", err)
 	}
 	ss := NewSyncService(bc, nil)
-	called := false
+	var called atomic.Bool
 	ss.AddSyncCompleteHook(func() {
-		ss.mu.Lock()
-		syncing := ss.syncing
-		ss.mu.Unlock()
-		if syncing {
+		if ss.IsSyncing() {
 			t.Error("sync complete hook ran before the session reset")
 		}
 		if _, ok, err := rawdb.ReadSyncStagedBlock(bc.DB(), block.Number()); err != nil || ok {
 			t.Errorf("staged block during complete hook ok=%v err=%v, want deleted", ok, err)
 		}
-		called = true
+		called.Store(true)
 	})
 
 	ss.mu.Lock()
 	ss.initSessionLocked(time.Now())
+	ss.blockBuffer = nil
+	ss.bufferedHash = nil
+	ss.targetHeadNum.Store(0)
 	ss.mu.Unlock()
 	ss.finishSync()
+	ss.waitForFinish()
 
-	if !called {
+	if !called.Load() {
 		t.Fatal("sync complete hook was not called")
 	}
 }
