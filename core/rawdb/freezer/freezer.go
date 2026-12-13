@@ -150,6 +150,7 @@ type Freezer struct {
 	txIndex                       *TransactionIndexStore   // Immutable transaction hash -> location runs
 	v2Tail                        atomic.Uint64            // Monotonic logical V2 tail preserved across Close()
 	v2DurableCoverage             atomic.Uint64            // Monotonic high-water durable V2 coverage published on disk
+	v2DurableTxIndexCoverage      atomic.Uint64            // Monotonic high-water durable tx-index coverage published on disk
 	v2PublishPending              atomic.Bool              // Set before V2 manifest/tail publish; cleared only after durable install
 	v2OrphanTempsDirty            atomic.Bool              // True on open and after V2 build/publish errors; cleared after clean temp sweep
 	v2PendingTailAdvance          bool                     // True while AdvanceExpiredV2Range tail.json publish is unresolved (guarded by v2Mu)
@@ -573,6 +574,17 @@ func (f *Freezer) verifyLiveManifestStateAgainstDisk(activeManifests []v2Manifes
 			return fmt.Errorf("ancient V2: %w exists through %d (installed %d)", ErrUnresolvedV2Publication, durableCov, installedCov)
 		}
 	}
+	if retryCtx.allowExactDirectRetry && retryCtx.hasDiskTail && (retryCtx.diskTail > installedTail || retryCtx.diskHead > installedCov) {
+		matchingRetainedPrefix := !f.v2PendingTailAdvance &&
+			retryCtx.retryFrom == installedCov &&
+			retryCtx.diskHead <= installedCov &&
+			retryCtx.diskTail <= retryCtx.retryFrom
+		if !exactDirectRetryAuthorized && !matchingRetainedPrefix {
+			return fmt.Errorf("ancient V2: %w tail state [%d,%d) conflicts with live pending direct expiry [%d,%d) for requested [%d,%d)",
+				ErrUnresolvedV2Publication, retryCtx.diskTail, retryCtx.diskHead,
+				f.v2PendingTailAdvanceFrom, f.v2PendingTailAdvanceTo, retryCtx.retryFrom, retryCtx.retryTo)
+		}
+	}
 	byStart := make(map[uint64]v2Manifest, len(activeManifests))
 	for _, m := range activeManifests {
 		if _, dup := byStart[m.Start]; dup {
@@ -628,54 +640,89 @@ func (f *Freezer) verifyLiveManifestStateAgainstDisk(activeManifests []v2Manifes
 }
 
 // VerifyPersistentRange verifies uncached on-disk readability for every
-// retained block in [from, to) across the requested tables (V2 segments via
-// full uncached frame decompression + CRC32C; V1 rows via regular-file shard
-// identity + uncached payload read). Blocks already expired below tail are
-// skipped; if from == 0 and "bodies" is retained at 0, record 0 must be
-// non-empty (R23-P1-3).
+// retained block in [from, to) across the requested tables.
 func (f *Freezer) VerifyPersistentRange(from, to uint64, tables ...string) error {
+	return f.VerifyPersistentRangeContext(context.Background(), from, to, tables...)
+}
+
+// VerifyPersistentRangeContext verifies durable manifest selection, persisted
+// tail agreement, installed descriptor identity (os.SameFile), and uncached
+// intersecting-frame decompression + CRC32C for V2 segments, plus regular-file
+// index/meta/shard identity and bounded streaming payload verification for V1
+// rows covering [from, to) across tables (R23-P1-3, R24-P1-1, R24-P1-3,
+// R24-P2-6, R24-P2-9).
+func (f *Freezer) VerifyPersistentRangeContext(ctx context.Context, from, to uint64, tables ...string) error {
 	if f == nil {
 		return errClosed
 	}
 	if to <= from || len(tables) == 0 {
 		return nil
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
+	type liveSegTableExpectation struct {
+		fileName string
+		size     uint64
+		fileInfo os.FileInfo
+	}
+	type liveSegSnapshot struct {
+		start       uint64
+		count       uint64
+		frameBlocks uint32
+		tables      map[string]liveSegTableExpectation
+	}
+
+	var (
+		v2Tail         uint64
+		v2Cov          uint64
+		v1Tail         uint64
+		effFrom        uint64
+		effTo          uint64
+		expectedTables map[string]struct{}
+		datadir        string
+		segMap         = make(map[uint64]*liveSegSnapshot)
+		v1Tables       = make(map[string]*freezerTable, len(tables))
+	)
 	f.writeLock.RLock()
-	defer f.writeLock.RUnlock()
 	if f.closed.Load() {
+		f.writeLock.RUnlock()
 		return errClosed
 	}
 	if err := f.checkRecoveryErr(); err != nil {
+		f.writeLock.RUnlock()
 		return err
 	}
 	head := f.head.Load()
 	if to > head {
+		f.writeLock.RUnlock()
 		return fmt.Errorf("verify persistent ancient range [%d,%d) exceeds head %d", from, to, head)
 	}
-
-	type segCheck struct {
-		kind        string
-		path        string
-		start       uint64
-		count       uint64
-		frameBlocks uint32
-		nonEmpty0   bool
+	expectedTables = f.configuredTableSet()
+	v1Tail = f.tail.Load()
+	datadir = f.datadir
+	for _, kind := range tables {
+		table := f.tables[kind]
+		if table == nil {
+			f.writeLock.RUnlock()
+			return fmt.Errorf("verify persistent ancient table %s: %w", kind, errUnknownTable)
+		}
+		v1Tables[kind] = table
 	}
-	var (
-		v2Tail uint64
-		v2Cov  uint64
-		checks []segCheck
-	)
+
 	f.v2Mu.RLock()
 	store := f.v2
 	if store != nil {
 		v2Tail = store.tail
 		v2Cov = store.coverage
-		effFrom := from
+		effFrom = from
 		if effFrom < v2Tail {
 			effFrom = v2Tail
 		}
-		effTo := to
+		effTo = to
 		if effTo > v2Cov {
 			effTo = v2Cov
 		}
@@ -697,32 +744,140 @@ func (f *Freezer) VerifyPersistentRange(from, to uint64, tables ...string) error
 					}
 					if seg.start > covered {
 						f.v2Mu.RUnlock()
+						f.writeLock.RUnlock()
 						return fmt.Errorf("verify persistent ancient V2 table %s: missing segment covering [%d,%d)", kind, covered, seg.start)
 					}
-					checks = append(checks, segCheck{
-						kind:        kind,
-						path:        seg.path,
-						start:       seg.start,
-						count:       seg.count,
-						frameBlocks: seg.frameBlocks,
-						nonEmpty0:   kind == "bodies" && from == 0 && seg.start == 0,
-					})
+					snap := segMap[seg.start]
+					if snap == nil {
+						snap = &liveSegSnapshot{
+							start:       seg.start,
+							count:       seg.count,
+							frameBlocks: seg.frameBlocks,
+							tables:      make(map[string]liveSegTableExpectation, len(tables)),
+						}
+						segMap[seg.start] = snap
+					} else if snap.count != seg.count || snap.frameBlocks != seg.frameBlocks {
+						f.v2Mu.RUnlock()
+						f.writeLock.RUnlock()
+						return fmt.Errorf("verify persistent ancient V2 segment %d: mismatched live geometry across tables", seg.start)
+					}
+					var fi os.FileInfo
+					if seg.file != nil {
+						var statErr error
+						fi, statErr = seg.file.Stat()
+						if statErr != nil {
+							f.v2Mu.RUnlock()
+							f.writeLock.RUnlock()
+							return fmt.Errorf("verify persistent ancient V2 %s[%d,%d) stat open descriptor: %w", kind, seg.start, seg.start+seg.count, statErr)
+						}
+					}
+					snap.tables[kind] = liveSegTableExpectation{
+						fileName: filepath.Base(seg.path),
+						size:     seg.size,
+						fileInfo: fi,
+					}
 					if seg.start+seg.count > covered {
 						covered = seg.start + seg.count
 					}
 				}
 				if covered < effTo {
 					f.v2Mu.RUnlock()
+					f.writeLock.RUnlock()
 					return fmt.Errorf("verify persistent ancient V2 table %s: coverage %d falls short of %d", kind, covered, effTo)
 				}
 			}
 		}
 	}
 	f.v2Mu.RUnlock()
+	f.writeLock.RUnlock()
 
-	for _, c := range checks {
-		if err := verifyV2SegmentFileIntegrityChecked(c.path, c.kind, c.start, c.count, c.frameBlocks, c.nonEmpty0); err != nil {
-			return fmt.Errorf("verify persistent ancient V2 %s[%d,%d): %w", c.kind, c.start, c.start+c.count, err)
+	if effTo > effFrom {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		base := filepath.Join(datadir, "v2")
+		tailState, hasTail, err := readV2TailState(base)
+		if err != nil {
+			return fmt.Errorf("verify persistent ancient V2 tail: %w", err)
+		}
+		if v2Tail > 0 && !hasTail {
+			return fmt.Errorf("verify persistent ancient V2: missing persisted tail record for installed tail %d", v2Tail)
+		}
+		if hasTail && (tailState.Tail != v2Tail || tailState.Head > v2Cov) {
+			return fmt.Errorf("verify persistent ancient V2: %w tail state [%d,%d) conflicts with live [%d,%d)", ErrUnresolvedV2Publication, tailState.Tail, tailState.Head, v2Tail, v2Cov)
+		}
+		snaps := make([]*liveSegSnapshot, 0, len(segMap))
+		for _, snap := range segMap {
+			snaps = append(snaps, snap)
+		}
+		sort.Slice(snaps, func(i, j int) bool { return snaps[i].start < snaps[j].start })
+
+		for _, snap := range snaps {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			manifestName := v2ManifestName(snap.start, snap.count)
+			manifestPath := filepath.Join(base, "manifests", manifestName)
+			if err := rejectNonRegularPath(manifestPath); err != nil {
+				return fmt.Errorf("verify persistent ancient V2 manifest %s: %w", manifestPath, err)
+			}
+			data, err := os.ReadFile(manifestPath)
+			if err != nil {
+				return fmt.Errorf("verify persistent ancient V2 manifest %s: %w", manifestPath, err)
+			}
+			var m v2Manifest
+			if err := json.Unmarshal(data, &m); err != nil {
+				return fmt.Errorf("verify persistent ancient V2 manifest %s: %w", manifestPath, err)
+			}
+			end, err := validateV2ManifestIdentity(manifestName, m)
+			if err != nil {
+				return fmt.Errorf("verify persistent ancient V2 manifest %s: %w", manifestPath, err)
+			}
+			if m.Start != snap.start || m.Count != snap.count || m.FrameBlocks != snap.frameBlocks {
+				return fmt.Errorf("verify persistent ancient V2 manifest %s: geometry (start=%d count=%d frameBlocks=%d) != live (start=%d count=%d frameBlocks=%d)",
+					manifestPath, m.Start, m.Count, m.FrameBlocks, snap.start, snap.count, snap.frameBlocks)
+			}
+			if len(m.Tables) != len(expectedTables) {
+				return fmt.Errorf("verify persistent ancient V2 manifest [%d,%d): table count %d != configured %d", m.Start, end, len(m.Tables), len(expectedTables))
+			}
+			for cfgKind := range expectedTables {
+				if fn, ok := m.Tables[cfgKind]; !ok || fn == "" {
+					return fmt.Errorf("verify persistent ancient V2 manifest [%d,%d): missing table %s", m.Start, end, cfgKind)
+				}
+			}
+			for _, kind := range tables {
+				expSeg, hasLive := snap.tables[kind]
+				if !hasLive {
+					continue
+				}
+				fileName := m.Tables[kind]
+				if expSeg.fileName != fileName {
+					return fmt.Errorf("verify persistent ancient V2: %w manifest [%d,%d) table %s file %q conflicts with live %q", ErrUnresolvedV2Publication, m.Start, end, kind, fileName, expSeg.fileName)
+				}
+				segPath := filepath.Join(base, kind, fileName)
+				st, exists, statErr := lstatRegularFile(segPath)
+				if statErr != nil {
+					return fmt.Errorf("verify persistent ancient V2 segment %s: %w", segPath, statErr)
+				}
+				if !exists {
+					return fmt.Errorf("verify persistent ancient V2 segment %s: %w", segPath, os.ErrNotExist)
+				}
+				if st.Size() < v2HeaderSize || uint64(st.Size()) != expSeg.size {
+					return fmt.Errorf("verify persistent ancient V2 segment %s: invalid file size %d (want %d)", segPath, st.Size(), expSeg.size)
+				}
+				if expSeg.fileInfo != nil && !os.SameFile(st, expSeg.fileInfo) {
+					return fmt.Errorf("verify persistent ancient V2 segment %s: on-disk file identity changed", segPath)
+				}
+				reqNonEmptyZero := kind == "bodies" && from == 0 && m.Start == 0
+				reqStateRoot := kind == "state_roots"
+				if err := verifyV2SegmentFileRangeIntegrity(ctx, segPath, kind, m.Start, m.Count, m.FrameBlocks, effFrom, effTo, reqNonEmptyZero, reqStateRoot); err != nil {
+					return fmt.Errorf("verify persistent ancient V2 %s[%d,%d): %w", kind, m.Start, end, err)
+				}
+			}
 		}
 	}
 
@@ -730,17 +885,18 @@ func (f *Freezer) VerifyPersistentRange(from, to uint64, tables ...string) error
 	if v1From < v2Cov {
 		v1From = v2Cov
 	}
-	v1Tail := f.tail.Load()
 	if v1From < v1Tail {
 		v1From = v1Tail
 	}
 	if to > v1From {
 		for _, kind := range tables {
-			table := f.tables[kind]
-			if table == nil {
-				return fmt.Errorf("verify persistent ancient V1 table %s: %w", kind, errUnknownTable)
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 			}
-			if err := table.verifyPersistentRows(v1From, to, kind == "bodies" && from == 0); err != nil {
+			table := v1Tables[kind]
+			if err := table.verifyPersistentRows(ctx, v1From, to, kind == "bodies" && from == 0, kind == "state_roots"); err != nil {
 				return err
 			}
 		}
@@ -2420,7 +2576,8 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 		sizeGauge  = metrics.NewRegisteredGauge(namespace+"ancient/size", nil)
 	)
 	// Normalize datadir before Lstat so trailing slashes or "/." cannot
-	// bypass symlink rejection.
+	// bypass symlink rejection, then anchor to an absolute path so later
+	// os.Chdir calls cannot redirect operational paths (§6).
 	cleanDir := filepath.Clean(datadir)
 	if info, err := os.Lstat(cleanDir); !os.IsNotExist(err) {
 		if info == nil {
@@ -2431,6 +2588,11 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 			freezerLog.Warn("Symlink ancient database unsupported", "path", datadir)
 			return nil, errSymlinkDatadir
 		}
+	}
+	if absDir, absErr := filepath.Abs(cleanDir); absErr != nil {
+		return nil, fmt.Errorf("resolve absolute ancient datadir %q: %w", datadir, absErr)
+	} else {
+		cleanDir = absDir
 	}
 	// Leveldb/Pebble uses LOCK as the filelock filename. To prevent the
 	// name collision, we use FLOCK as the lock name.
@@ -2503,6 +2665,9 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 	if freezer.v2 != nil {
 		freezer.v2Tail.Store(freezer.v2.tail)
 		freezer.v2DurableCoverage.Store(freezer.v2.coverage)
+	}
+	if freezer.txIndex != nil {
+		freezer.v2DurableTxIndexCoverage.Store(freezer.txIndex.Coverage())
 	}
 	closeOnErr := func() {
 		if freezer.txIndex != nil {
@@ -2610,33 +2775,29 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 			if freezer.txIndex != nil && freezer.txIndex.Tail() < freezer.v2.tail {
 				liveTxTail := freezer.txIndex.Tail()
 				liveTxCov := freezer.txIndex.Coverage()
-				manifestOK := true
-				if liveTxCov > liveTxTail {
-					manifestPath := filepath.Join(cleanDir, transactionIndexDirectoryName, transactionIndexManifestName)
-					if _, statErr := os.Stat(manifestPath); statErr != nil {
-						manifestOK = false
-						freezerLog.Warn("Reconcile expired tx-index tail skipped: manifest missing", "db", cleanDir, "tail", freezer.v2.tail, "err", statErr)
-					}
-				}
-				if manifestOK {
-					if newTxTail, _, changed, expErr := expireTransactionIndexTail(cleanDir, freezer.v2.tail); expErr != nil {
-						freezerLog.Warn("Reconcile expired tx-index tail failed", "db", cleanDir, "tail", freezer.v2.tail, "err", expErr)
-					} else if changed {
-						if refreshed, openErr := OpenTransactionIndexStore(cleanDir); openErr == nil {
-							minCov := liveTxCov
-							if newTxTail > minCov {
-								minCov = newTxTail
-							}
-							if valErr := validateReplacementTxIndex("reconcile startup expired transaction index", refreshed, newTxTail, minCov, freezer.v2.coverage); valErr != nil {
-								_ = refreshed.Close()
-								freezerLog.Warn("Reconciled tx-index rejected", "db", cleanDir, "tail", freezer.v2.tail, "err", valErr)
-							} else if syncErr := syncPublishedTransactionIndexDirs(cleanDir, refreshed); syncErr != nil {
-								_ = refreshed.Close()
-								freezerLog.Warn("Sync reconciled tx-index dirs failed", "db", cleanDir, "tail", freezer.v2.tail, "err", syncErr)
-							} else {
-								_ = freezer.txIndex.Close()
-								freezer.txIndex = refreshed
-							}
+				authorizedTail, authErr := authorizeTransactionIndexTailExpiry(cleanDir, liveTxTail, liveTxCov, freezer.v2.tail, freezer.v2.coverage)
+				if authErr != nil {
+					freezerLog.Warn("Reconcile expired tx-index tail rejected", "db", cleanDir, "tail", freezer.v2.tail, "err", authErr)
+				} else if newTxTail, _, changed, expErr := expireTransactionIndexTail(cleanDir, freezer.v2.tail); expErr != nil {
+					freezerLog.Warn("Reconcile expired tx-index tail failed", "db", cleanDir, "tail", freezer.v2.tail, "err", expErr)
+				} else if newTxTail != authorizedTail {
+					freezerLog.Warn("Reconciled tx-index tail diverged from authorized tail", "db", cleanDir, "got", newTxTail, "want", authorizedTail)
+				} else if changed {
+					if refreshed, openErr := OpenTransactionIndexStore(cleanDir); openErr == nil {
+						minCov := liveTxCov
+						if authorizedTail > minCov {
+							minCov = authorizedTail
+						}
+						if valErr := validateReplacementTxIndex("reconcile startup expired transaction index", refreshed, authorizedTail, minCov, freezer.v2.coverage); valErr != nil {
+							_ = refreshed.Close()
+							freezerLog.Warn("Reconciled tx-index rejected", "db", cleanDir, "tail", freezer.v2.tail, "err", valErr)
+						} else if syncErr := syncPublishedTransactionIndexDirs(cleanDir, refreshed); syncErr != nil {
+							_ = refreshed.Close()
+							freezerLog.Warn("Sync reconciled tx-index dirs failed", "db", cleanDir, "tail", freezer.v2.tail, "err", syncErr)
+						} else {
+							_ = freezer.txIndex.Close()
+							freezer.txIndex = refreshed
+							freezer.recordDurableTxIndexCoverage(refreshed.Coverage())
 						}
 					}
 				}
@@ -2840,6 +3001,7 @@ func (f *Freezer) PublishTransactionIndexRun(result TransactionIndexBuildResult)
 	if err := PublishTransactionIndexRun(f.datadir, result); err != nil {
 		return err
 	}
+	f.recordDurableTxIndexCoverage(result.EndBlock)
 	run, err := OpenTransactionIndexRun(result.Path)
 	if err != nil {
 		return err
@@ -4599,6 +4761,84 @@ func (f *Freezer) ExpireTransactionIndexTail(targetTail uint64) (uint64, error) 
 	return f.expireTransactionIndexTailLocked(targetTail)
 }
 
+// authorizeTransactionIndexTailExpiry independently validates the persisted
+// transaction-index manifest against installed live bounds and derives the
+// exact authorized resulting tail BEFORE mutating tx-index/manifest.json or
+// unlinking any run files (R24-P1-4). Preserves straddling compacted runs while
+// rejecting manifests that artificially jump TailBlock past targetTail or drop
+// retained coverage.
+func authorizeTransactionIndexTailExpiry(ancientDir string, liveTxTail, liveTxCov, targetTail, v2Coverage uint64) (uint64, error) {
+	base := filepath.Join(ancientDir, transactionIndexDirectoryName)
+	manifest, err := readTransactionIndexManifest(base)
+	if errors.Is(err, os.ErrNotExist) {
+		if liveTxCov > liveTxTail {
+			return liveTxTail, fmt.Errorf("expire transaction index tail to %d: persisted manifest missing for installed coverage [%d,%d): %w", targetTail, liveTxTail, liveTxCov, err)
+		}
+		if targetTail > liveTxTail {
+			return targetTail, nil
+		}
+		return liveTxTail, nil
+	}
+	if err != nil {
+		return liveTxTail, err
+	}
+	if err := validateTransactionIndexManifest(manifest); err != nil {
+		return liveTxTail, err
+	}
+	diskTail := manifest.TailBlock
+	diskCov := diskTail
+	if len(manifest.Runs) > 0 {
+		diskCov = manifest.Runs[len(manifest.Runs)-1].EndBlock
+	}
+	if diskTail < liveTxTail {
+		return liveTxTail, fmt.Errorf("expire transaction index tail to %d: persisted tail %d regressed below installed tail %d", targetTail, diskTail, liveTxTail)
+	}
+	maxPermittedTail := targetTail
+	if liveTxTail > maxPermittedTail {
+		maxPermittedTail = liveTxTail
+	}
+	if diskTail > maxPermittedTail {
+		return liveTxTail, fmt.Errorf("expire transaction index tail to %d: persisted tail %d exceeds authorized bound %d (installed [%d,%d))", targetTail, diskTail, maxPermittedTail, liveTxTail, liveTxCov)
+	}
+	if diskCov < liveTxCov {
+		return liveTxTail, fmt.Errorf("expire transaction index tail to %d: persisted coverage %d regressed below installed coverage %d", targetTail, diskCov, liveTxCov)
+	}
+	if diskCov > v2Coverage {
+		return liveTxTail, fmt.Errorf("expire transaction index tail to %d: persisted coverage %d exceeds ancient V2 coverage %d", targetTail, diskCov, v2Coverage)
+	}
+	if targetTail <= diskTail {
+		return diskTail, nil
+	}
+	drop := 0
+	for drop < len(manifest.Runs) && manifest.Runs[drop].EndBlock <= targetTail {
+		drop++
+	}
+	remaining := manifest.Runs[drop:]
+	if len(remaining) > 0 {
+		authorized := remaining[0].StartBlock
+		if authorized < liveTxTail || authorized > targetTail {
+			return liveTxTail, fmt.Errorf("expire transaction index tail to %d: derived tail %d outside [%d,%d]", targetTail, authorized, liveTxTail, targetTail)
+		}
+		return authorized, nil
+	}
+	if liveTxCov > targetTail {
+		return liveTxTail, fmt.Errorf("expire transaction index tail to %d: no retained runs cover installed coverage %d", targetTail, liveTxCov)
+	}
+	return targetTail, nil
+}
+
+func (f *Freezer) recordDurableTxIndexCoverage(cov uint64) {
+	for {
+		prev := f.v2DurableTxIndexCoverage.Load()
+		if cov <= prev {
+			return
+		}
+		if f.v2DurableTxIndexCoverage.CompareAndSwap(prev, cov) {
+			return
+		}
+	}
+}
+
 func (f *Freezer) expireTransactionIndexTailLocked(targetTail uint64) (uint64, error) {
 	if targetTail == 0 {
 		return f.TransactionIndexTail(), nil
@@ -4616,52 +4856,57 @@ func (f *Freezer) expireTransactionIndexTailLocked(targetTail uint64) (uint64, e
 		liveTxCov = liveStore.Coverage()
 	}
 	f.v2Mu.RUnlock()
-	if liveTxCov > liveTxTail {
-		manifestPath := filepath.Join(f.datadir, transactionIndexDirectoryName, transactionIndexManifestName)
-		if _, statErr := os.Stat(manifestPath); statErr != nil {
-			return liveTxTail, fmt.Errorf("expire transaction index tail to %d: persisted manifest missing for installed coverage [%d,%d): %w", targetTail, liveTxTail, liveTxCov, statErr)
-		}
+	if durTx := f.v2DurableTxIndexCoverage.Load(); durTx > liveTxCov {
+		liveTxCov = durTx
+	}
+	authorizedTail, authErr := authorizeTransactionIndexTailExpiry(f.datadir, liveTxTail, liveTxCov, targetTail, v2Coverage)
+	if authErr != nil {
+		return liveTxTail, authErr
 	}
 	newTail, _, changed, err := expireTransactionIndexTail(f.datadir, targetTail)
 	if err != nil {
 		return 0, err
 	}
-	if !changed && hasLiveTxIndex && liveTxTail == newTail {
+	if newTail != authorizedTail {
+		return liveTxTail, fmt.Errorf("expire transaction index tail to %d: resulting tail %d != authorized tail %d", targetTail, newTail, authorizedTail)
+	}
+	if !changed && hasLiveTxIndex && liveTxTail == authorizedTail {
 		// Manifest did not change (e.g. a compacted .gtxi run straddles
-		// targetTail) and the live store already reflects newTail; avoid
+		// targetTail) and the live store already reflects authorizedTail; avoid
 		// reopening and CRC-validating every run on disk, while still retrying
 		// any pending orphan-run unlink or directory sync from an earlier failure.
 		if f.txIndexCleanupPending.Load() {
 			if _, err := cleanupUnreferencedTransactionIndexRunsWithSyncContext(context.Background(), f.datadir, liveStore, true); err != nil {
-				return newTail, err
+				return authorizedTail, err
 			}
 			f.txIndexCleanupPending.Store(false)
 		}
-		return newTail, nil
+		return authorizedTail, nil
 	}
 	store, err := OpenTransactionIndexStore(f.datadir)
 	if err != nil {
-		return newTail, err
+		return authorizedTail, err
 	}
 	minCov := liveTxCov
-	if newTail > minCov {
-		minCov = newTail
+	if authorizedTail > minCov {
+		minCov = authorizedTail
 	}
-	if err := validateReplacementTxIndex("expire transaction index", store, newTail, minCov, v2Coverage); err != nil {
+	if err := validateReplacementTxIndex("expire transaction index", store, authorizedTail, minCov, v2Coverage); err != nil {
 		_ = store.Close()
-		return newTail, err
+		return authorizedTail, err
 	}
 	if err := syncPublishedTransactionIndexDirs(f.datadir, store); err != nil {
 		_ = store.Close()
-		return newTail, err
+		return authorizedTail, err
 	}
 	f.replaceTransactionIndexStore(store)
+	f.recordDurableTxIndexCoverage(store.Coverage())
 	hadPending := f.txIndexCleanupPending.Swap(true)
 	if _, err := cleanupUnreferencedTransactionIndexRunsWithSyncContext(context.Background(), f.datadir, store, hadPending); err != nil {
-		return newTail, err
+		return authorizedTail, err
 	}
 	f.txIndexCleanupPending.Store(false)
-	return newTail, nil
+	return authorizedTail, nil
 }
 
 // Sync flushes all data tables to disk.

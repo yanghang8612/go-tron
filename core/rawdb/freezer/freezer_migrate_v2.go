@@ -719,8 +719,12 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 				result.TransactionIndexRuns++
 				result.TransactionIndexRows += transactionIndexResult.Rows
 				transactionIndexCoverage = end
+				f.recordDurableTxIndexCoverage(end)
 			}
 			if options.Online {
+				if err := verifyV2PublishedManifestAndPayloads(base, manifest, direct || options.BeforeTransactionIndexPublish != nil); err != nil {
+					return fmt.Errorf("verify published ancient V2 after segment %d: %w", start, err)
+				}
 				var (
 					newIndex   *TransactionIndexStore
 					appendRun  *TransactionIndexRun
@@ -896,6 +900,9 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 			minCov := installedTxCov
 			if transactionIndexCoverage > minCov {
 				minCov = transactionIndexCoverage
+			}
+			if durTx := f.v2DurableTxIndexCoverage.Load(); durTx > minCov {
+				minCov = durTx
 			}
 			if err := validateReplacementTxIndex("reload fused transaction index", openedIndex, installedTxTail, minCov, newStore.coverage); err != nil {
 				_ = openedIndex.Close()
@@ -1375,13 +1382,18 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 	}
 	if durableCoverage <= start {
 		liveTxCoverage := f.TransactionIndexCoverage()
-		if liveTxCoverage < start {
+		durTxCoverage := f.v2DurableTxIndexCoverage.Load()
+		if liveTxCoverage < start || durTxCoverage > liveTxCoverage {
 			liveTxTail := f.TransactionIndexTail()
 			diskIndex, err := openTransactionIndexStoreForReload(f.datadir)
 			if err != nil {
 				return start, fmt.Errorf("reconcile published transaction index: %w", err)
 			}
-			if err := validateReplacementTxIndex("reconcile transaction index", diskIndex, liveTxTail, liveTxCoverage, start); err != nil {
+			minTxCov := liveTxCoverage
+			if durTxCoverage > minTxCov {
+				minTxCov = durTxCoverage
+			}
+			if err := validateReplacementTxIndex("reconcile transaction index", diskIndex, liveTxTail, minTxCov, start); err != nil {
 				_ = diskIndex.Close()
 				return start, err
 			}
@@ -1392,6 +1404,7 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 				}
 				if err := f.withRecoveryCheckReadLock(false, func() error {
 					f.replaceTransactionIndexStore(diskIndex)
+					f.recordDurableTxIndexCoverage(diskIndex.Coverage())
 					return nil
 				}); err != nil {
 					_ = diskIndex.Close()
@@ -1437,6 +1450,9 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 	}
 	liveTxTail := f.TransactionIndexTail()
 	liveTxCov := f.TransactionIndexCoverage()
+	if durTx := f.v2DurableTxIndexCoverage.Load(); durTx > liveTxCov {
+		liveTxCov = durTx
+	}
 	newIndex, err := openTransactionIndexStoreForReload(f.datadir)
 	if err != nil {
 		_ = newStore.Close()
@@ -1559,6 +1575,9 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 	}
 	liveTxTail := f.TransactionIndexTail()
 	liveTxCov := f.TransactionIndexCoverage()
+	if durTx := f.v2DurableTxIndexCoverage.Load(); durTx > liveTxCov {
+		liveTxCov = durTx
+	}
 	newIndex, err := OpenTransactionIndexStore(f.datadir)
 	if err != nil {
 		_ = newStore.Close()
@@ -1756,6 +1775,9 @@ func (f *Freezer) installV2ManifestStateIncremental(
 			var liveTail, liveCov uint64
 			if f.txIndex != nil {
 				liveTail, liveCov = f.txIndex.Tail(), f.txIndex.Coverage()
+			}
+			if durTx := f.v2DurableTxIndexCoverage.Load(); durTx > liveCov {
+				liveCov = durTx
 			}
 			err = validateReplacementTxIndex("install manifest transaction index", replaceIndex, liveTail, liveCov, manifest.Start+manifest.Count)
 		}

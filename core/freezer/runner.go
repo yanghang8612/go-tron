@@ -2218,39 +2218,95 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 				return 0, err
 			}
 			if leftoverBlock || leftoverTxInfos {
-				verifiedUncached, verifyErr := r.verifyPersistentAncientRange(leftoverLo, leftoverHi+1, rawdbAncientBlocks, rawdbAncientTxInfos)
-				if verifyErr != nil {
-					return 0, fmt.Errorf("freezer: verify persistent ancient rows [%d,%d] before crash-leftover sweep: %w", leftoverLo, leftoverHi, verifyErr)
+				type sweepSpan struct {
+					lo uint64
+					hi uint64
 				}
-				if !verifiedUncached {
-					if leftoverLo == 0 {
-						leftoverLo = 1
+				var spans []sweepSpan
+				if leftoverLo == 0 {
+					hasGenB, hasGenTI, genErr := rawdb.HasHotFrozenBlockRows(r.chain.DB(), 0)
+					if genErr != nil {
+						return 0, genErr
 					}
-					for n := leftoverLo; n <= leftoverHi; n++ {
-						body, bodyErr := r.freezer.Ancient(rawdbAncientBlocks, n)
-						if bodyErr != nil {
-							if errors.Is(bodyErr, rawdb.ErrNotInAncient) || errors.Is(bodyErr, rawdbfreezer.ErrOutOfBounds) {
-								continue
-							}
-							return 0, fmt.Errorf("freezer: verify ancient block %d readability before crash-leftover sweep: %w", n, bodyErr)
-						}
-						if len(body) == 0 {
-							return 0, fmt.Errorf("freezer: ancient block %d payload is empty before crash-leftover sweep", n)
-						}
-						if _, txErr := r.freezer.Ancient(rawdbAncientTxInfos, n); txErr != nil {
-							if errors.Is(txErr, rawdb.ErrNotInAncient) || errors.Is(txErr, rawdbfreezer.ErrOutOfBounds) {
-								continue
-							}
-							return 0, fmt.Errorf("freezer: verify ancient tx_infos %d readability before crash-leftover sweep: %w", n, txErr)
+					var nextHot uint64
+					var foundNext bool
+					if leftoverHi >= 1 {
+						nextHot, foundNext, err = rawdb.FirstHotFrozenBlockInRange(r.chain.DB(), 1, leftoverHi)
+						if err != nil {
+							return 0, err
 						}
 					}
+					switch {
+					case (hasGenB || hasGenTI) && foundNext && nextHot == 1:
+						spans = append(spans, sweepSpan{lo: 0, hi: leftoverHi})
+					case (hasGenB || hasGenTI) && foundNext:
+						spans = append(spans, sweepSpan{lo: 0, hi: 0}, sweepSpan{lo: nextHot, hi: leftoverHi})
+					case hasGenB || hasGenTI:
+						spans = append(spans, sweepSpan{lo: 0, hi: 0})
+					case foundNext:
+						spans = append(spans, sweepSpan{lo: nextHot, hi: leftoverHi})
+					}
+				} else {
+					firstHot, foundHot, scanErr := rawdb.FirstHotFrozenBlockInRange(r.chain.DB(), leftoverLo, leftoverHi)
+					if scanErr != nil {
+						return 0, scanErr
+					}
+					if foundHot {
+						spans = append(spans, sweepSpan{lo: firstHot, hi: leftoverHi})
+					}
 				}
-				if leftoverHi >= leftoverLo {
+				var activeSpans []sweepSpan
+				var expiredFloor uint64
+				var expiredFloorResolved bool
+				for _, sp := range spans {
+					verifiedUncached, verifyErr := r.verifyPersistentAncientRange(sp.lo, sp.hi+1, rawdbAncientBlocks, rawdbAncientTxInfos)
+					if verifyErr != nil {
+						return 0, fmt.Errorf("freezer: verify persistent ancient rows [%d,%d] before crash-leftover sweep: %w", sp.lo, sp.hi, verifyErr)
+					}
+					if !verifiedUncached {
+						if sp.lo == 0 {
+							sp.lo = 1
+						}
+						if sp.hi < sp.lo {
+							continue
+						}
+						if !expiredFloorResolved {
+							expiredFloor, err = r.resolveBlockExpiryFloor()
+							if err != nil {
+								return 0, fmt.Errorf("freezer: resolve ancient expiry floor before crash-leftover sweep: %w", err)
+							}
+							expiredFloorResolved = true
+						}
+						checkFrom := sp.lo
+						if expiredFloor > checkFrom {
+							checkFrom = expiredFloor
+						}
+						for n := checkFrom; n <= sp.hi; n++ {
+							if err := r.checkStopping(); err != nil {
+								return 0, err
+							}
+							body, bodyErr := r.freezer.Ancient(rawdbAncientBlocks, n)
+							if bodyErr != nil {
+								return 0, fmt.Errorf("freezer: verify ancient block %d readability before crash-leftover sweep: %w", n, bodyErr)
+							}
+							if len(body) == 0 {
+								return 0, fmt.Errorf("freezer: ancient block %d payload is empty before crash-leftover sweep", n)
+							}
+							if _, txErr := r.freezer.Ancient(rawdbAncientTxInfos, n); txErr != nil {
+								return 0, fmt.Errorf("freezer: verify ancient tx_infos %d readability before crash-leftover sweep: %w", n, txErr)
+							}
+						}
+					}
+					activeSpans = append(activeSpans, sp)
+				}
+				if len(activeSpans) > 0 {
 					if err := r.freezer.Sync(); err != nil {
 						return 0, err
 					}
-					if err := rawdb.DeleteFrozenBlockRange(r.chain.DB(), leftoverLo, leftoverHi); err != nil {
-						return 0, err
+					for _, sp := range activeSpans {
+						if err := rawdb.DeleteFrozenBlockRange(r.chain.DB(), sp.lo, sp.hi); err != nil {
+							return 0, err
+						}
 					}
 					advanced, err := r.writeChainFreezerStage(leftoverHi)
 					if err != nil {
@@ -2260,7 +2316,9 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 					if err := r.checkStopping(); err != nil {
 						return 0, err
 					}
-					r.compactFrozenHotRanges(leftoverLo, leftoverHi, "crash-leftover")
+					for _, sp := range activeSpans {
+						r.compactFrozenHotRanges(sp.lo, sp.hi, "crash-leftover")
+					}
 					log.Info("Swept crash-leftover hot rows", "upTo", leftoverHi)
 				}
 			}
@@ -2464,7 +2522,7 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 	}
 	var directLease *directV2Lease
 	if directV2 {
-		if err := rawdbfreezer.ValidateV2SegmentDimensions(freezeFromN, r.cfg.V2SegmentBlocks, r.cfg.V2FrameBlocks); err != nil {
+		if err := rawdbfreezer.ValidateV2DirectSegmentDimensions(freezeFromN, r.cfg.V2SegmentBlocks, r.cfg.V2FrameBlocks); err != nil {
 			return 0, fmt.Errorf("freezer: invalid direct V2 segment dimensions: %w", err)
 		}
 		if freezeFromN%r.cfg.V2SegmentBlocks != 0 {
@@ -2820,12 +2878,13 @@ func (r *Runner) appendDirectV2SegmentWithWorkers(ctx context.Context, appender 
 	if appender == nil || end <= start {
 		return nil, errors.New("freezer: invalid direct V2 segment")
 	}
-	if err := rawdbfreezer.ValidateV2SegmentDimensions(start, end-start, r.cfg.V2FrameBlocks); err != nil {
+	if err := rawdbfreezer.ValidateV2DirectSegmentDimensions(start, end-start, r.cfg.V2FrameBlocks); err != nil {
 		return nil, fmt.Errorf("freezer: invalid direct V2 segment dimensions: %w", err)
 	}
 	if ctx == nil {
 		ctx = r.pauseCtx
 	}
+	directV2HashSliceAllocCount.Add(1)
 	hashes := make([]tcommon.Hash, end-start)
 	readSource := func(kind string, number uint64) ([]byte, error) {
 		if number < start || number >= end {
@@ -3385,6 +3444,26 @@ func (r *Runner) pruneFrozenStateRoots(upTo uint64) error {
 		if err := r.checkStopping(); err != nil {
 			return err
 		}
+		blockHash, ok, err := r.chain.ReadBlockHashByNumberStrict(number)
+		if err != nil {
+			return fmt.Errorf("freezer: read canonical hash for frozen block %d while pruning state roots: %w", number, err)
+		}
+		if !ok || blockHash == (tcommon.Hash{}) {
+			return fmt.Errorf("freezer: cannot resolve canonical hash for frozen block %d while pruning state roots", number)
+		}
+		if !verifiedUncached && number == 0 {
+			// Preserve hot genesis bsr-* unconditionally when uncached
+			// persistent verification is unavailable (R24-P1-2).
+			if number == end {
+				break
+			}
+			continue
+		}
+		hasHotRoot, hotErr := rawdb.HasHotBlockStateRoot(r.chain.DB(), blockHash)
+		if hotErr != nil {
+			return fmt.Errorf("freezer: check hot state root for frozen block %d: %w", number, hotErr)
+		}
+		deleteHotRoot := false
 		if verifiedUncached {
 			hasRoot, err := r.freezer.HasAncient(rawdb.AncientStateRootsTable, number)
 			if err != nil {
@@ -3393,28 +3472,42 @@ func (r *Runner) pruneFrozenStateRoots(upTo uint64) error {
 			if !hasRoot {
 				return fmt.Errorf("freezer: ancient state root %d is missing below ChainFreezer stage", number)
 			}
+			if hasHotRoot {
+				ancientRoot, err := r.freezer.Ancient(rawdb.AncientStateRootsTable, number)
+				if err != nil {
+					return fmt.Errorf("freezer: read ancient state root %d before prune: %w", number, err)
+				}
+				if err := validateFreezerStateRootRaw(number, ancientRoot); err != nil {
+					return err
+				}
+				// Only delete hot bsr-* when ancient holds a valid 32-byte
+				// replacement; empty (0-byte) placeholders preserve hot bsr-*.
+				deleteHotRoot = len(ancientRoot) == tcommon.HashLength
+			}
 		} else {
-			if _, err := r.freezer.Ancient(rawdb.AncientStateRootsTable, number); err != nil {
+			ancientRoot, err := r.freezer.Ancient(rawdb.AncientStateRootsTable, number)
+			if err != nil {
 				if errors.Is(err, rawdb.ErrNotInAncient) || errors.Is(err, rawdbfreezer.ErrOutOfBounds) {
 					return fmt.Errorf("freezer: ancient state root %d is missing below ChainFreezer stage", number)
 				}
 				return fmt.Errorf("freezer: read ancient state root %d before prune: %w", number, err)
 			}
+			if err := validateFreezerStateRootRaw(number, ancientRoot); err != nil {
+				return err
+			}
+			deleteHotRoot = hasHotRoot && len(ancientRoot) == tcommon.HashLength
 		}
-		blockHash, ok, err := r.chain.ReadBlockHashByNumberStrict(number)
-		if err != nil {
-			return fmt.Errorf("freezer: read canonical hash for frozen block %d while pruning state roots: %w", number, err)
+		if deleteHotRoot {
+			hashes = append(hashes, blockHash)
 		}
-		if !ok || blockHash == (tcommon.Hash{}) {
-			return fmt.Errorf("freezer: cannot resolve canonical hash for frozen block %d while pruning state roots", number)
-		}
-		hashes = append(hashes, blockHash)
 		if number == end {
 			break
 		}
 	}
-	if err := rawdb.DeleteFrozenBlockStateRoots(r.chain.DB(), hashes); err != nil {
-		return fmt.Errorf("freezer: delete frozen state roots [%d,%d]: %w", start, end, err)
+	if len(hashes) > 0 {
+		if err := rawdb.DeleteFrozenBlockStateRoots(r.chain.DB(), hashes); err != nil {
+			return fmt.Errorf("freezer: delete frozen state roots [%d,%d]: %w", start, end, err)
+		}
 	}
 	_, err = r.writeChainFreezerStateRootPruneStage(end)
 	return err

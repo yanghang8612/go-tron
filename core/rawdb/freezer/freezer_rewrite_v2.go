@@ -206,12 +206,15 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 						_ = newStore.Close()
 						return fmt.Errorf("reload rewritten ancient V2 segment %d: reopened store did not select expected tx_infos file %q", manifest.Start, oldName)
 					}
-					if oldName != v2SegmentName(manifest.Start, manifest.Count) {
-						replacementPath := filepath.Join(base, "tx_infos", oldName)
-						if err := verifyV2SegmentFileIntegrity(replacementPath, "tx_infos", manifest.Start, manifest.Count, manifest.FrameBlocks); err != nil {
-							_ = newStore.Close()
-							return fmt.Errorf("verify rewritten ancient V2 tx_infos segment %d before install: %w", manifest.Start, err)
-						}
+					legacyName := v2SegmentName(manifest.Start, manifest.Count)
+					replInfo, err := verifyRewrittenTxInfoReplacement(base, manifest.Start, manifest.Count, manifest.FrameBlocks, legacyName, oldName)
+					if err != nil {
+						_ = newStore.Close()
+						return fmt.Errorf("verify rewritten ancient V2 tx_infos segment %d before install: %w", manifest.Start, err)
+					}
+					if !v2StoreSegmentMatchesFileInfo(newStore, "tx_infos", manifest.Start, replInfo) {
+						_ = newStore.Close()
+						return fmt.Errorf("reload rewritten ancient V2 segment %d: reopened tx_infos descriptor identity changed", manifest.Start)
 					}
 					f.replaceV2Store(newStore)
 					if active, _, _ := f.getPendingTailAdvance(); !active && f.v2DurableCoverage.Load() <= installedCov {
@@ -440,9 +443,14 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 				_ = newStore.Close()
 				return fmt.Errorf("reload rewritten ancient V2 segment %d: reopened store did not select expected tx_infos file %q", manifest.Start, newName)
 			}
-			if err := verifyV2SegmentFileIntegrity(newPath, "tx_infos", manifest.Start, manifest.Count, manifest.FrameBlocks); err != nil {
+			replInfo, err := verifyRewrittenTxInfoReplacement(base, manifest.Start, manifest.Count, manifest.FrameBlocks, oldName, newName)
+			if err != nil {
 				_ = newStore.Close()
 				return fmt.Errorf("verify rewritten ancient V2 tx_infos segment %d before install: %w", manifest.Start, err)
+			}
+			if !v2StoreSegmentMatchesFileInfo(newStore, "tx_infos", manifest.Start, replInfo) {
+				_ = newStore.Close()
+				return fmt.Errorf("reload rewritten ancient V2 segment %d: reopened tx_infos descriptor identity changed", manifest.Start)
 			}
 			f.replaceV2Store(newStore)
 			if active, _, _ := f.getPendingTailAdvance(); !active && f.v2DurableCoverage.Load() <= installedCov {
@@ -541,6 +549,22 @@ func v2StoreSegmentMatchesFile(store *v2Store, kind string, start, count uint64,
 	for _, seg := range store.segments[kind] {
 		if seg.start == start {
 			return seg.count == count && seg.frameBlocks == frameBlocks && filepath.Base(seg.path) == fileName
+		}
+	}
+	return false
+}
+
+func v2StoreSegmentMatchesFileInfo(store *v2Store, kind string, start uint64, want os.FileInfo) bool {
+	if store == nil || want == nil {
+		return false
+	}
+	for _, seg := range store.segments[kind] {
+		if seg.start == start {
+			if seg.file == nil {
+				return false
+			}
+			openInfo, err := seg.file.Stat()
+			return err == nil && os.SameFile(openInfo, want)
 		}
 	}
 	return false

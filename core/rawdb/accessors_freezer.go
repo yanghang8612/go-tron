@@ -505,6 +505,58 @@ func HasHotFrozenBlockRows(db ethdb.KeyValueReader, number uint64) (block, txInf
 	return block, txInfos, nil
 }
 
+// HasHotBlockStateRoot probes only the canonical Pebble `bsr-<hash>` row for a
+// frozen block without consulting ancient fallbacks.
+func HasHotBlockStateRoot(db ethdb.KeyValueReader, hash common.Hash) (bool, error) {
+	if db == nil {
+		return false, errors.New("rawdb: nil database while probing hot block state root")
+	}
+	return db.Has(blockStateRootKey(hash.Bytes()))
+}
+
+// FirstHotFrozenBlockInRange returns the lowest block number in [lo, hi] that
+// still has a hot `b-<num>` or `tib-<num>` row in db using two single-step
+// iterator seeks (O(log N)), allowing crash-leftover reconciliation to avoid
+// re-verifying already-swept historical prefixes (R24-P2-6).
+func FirstHotFrozenBlockInRange(db ethdb.Iteratee, lo, hi uint64) (uint64, bool, error) {
+	if db == nil {
+		return 0, false, errors.New("rawdb: nil database while scanning frozen hot range")
+	}
+	if lo > hi {
+		return 0, false, nil
+	}
+	var startBuf [8]byte
+	binary.BigEndian.PutUint64(startBuf[:], lo)
+	var (
+		best  uint64
+		found bool
+	)
+	for _, prefix := range [][]byte{blockPrefix, txInfoBlockPrefix} {
+		wantLen := len(prefix) + 8
+		it := db.NewIterator(prefix, startBuf[:])
+		for it.Next() {
+			k := it.Key()
+			if len(k) != wantLen || !bytes.HasPrefix(k, prefix) {
+				continue
+			}
+			num := binary.BigEndian.Uint64(k[len(prefix):])
+			if num >= lo && num <= hi {
+				if !found || num < best {
+					best = num
+					found = true
+				}
+			}
+			break
+		}
+		err := it.Error()
+		it.Release()
+		if err != nil {
+			return 0, false, err
+		}
+	}
+	return best, found, nil
+}
+
 func deleteFrozenBlockRanges(db ethdb.KeyValueRangeDeleter, lo, hi uint64) error {
 	endBlock := hi + 1
 	// When hi == MaxUint64 the +1 overflows; that's only reachable via a

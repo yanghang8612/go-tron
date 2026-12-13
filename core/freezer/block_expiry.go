@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -22,6 +23,8 @@ import (
 // expiryDeleteBatchBytes bounds each Pebble delete batch during rolling block
 // expiry so background cleanup avoids multi-ten-MiB L0 write bursts while
 // syncing.
+var directV2HashSliceAllocCount atomic.Uint64
+
 const (
 	expiryDeleteBatchBytes           = 2 << 20
 	defaultExpiryTxHashSpoolMemBytes = 4 << 20 // 4 MiB (~131k tx hashes) before spilling to temp file
@@ -890,6 +893,13 @@ func (r *Runner) expireDirectHotSegmentChecked(freezeFromN, capExclusive uint64,
 	if !ok || capExclusive <= freezeFromN {
 		return 0, nil
 	}
+	frameBlocks := r.cfg.V2FrameBlocks
+	if frameBlocks == 0 {
+		frameBlocks = defaultV2FrameBlocks
+	}
+	if err := rawdbfreezer.ValidateV2DirectSegmentDimensions(freezeFromN, capExclusive-freezeFromN, frameBlocks); err != nil {
+		return 0, fmt.Errorf("freezer: invalid direct expiry segment dimensions [%d,%d): %w", freezeFromN, capExclusive, err)
+	}
 	if !prechecked {
 		releaseExpiryLease, err := r.checkCanAdvanceExpiredV2RangeWithLease(freezeFromN, capExclusive)
 		if err != nil {
@@ -923,6 +933,7 @@ func (r *Runner) expireDirectHotSegmentChecked(freezeFromN, capExclusive uint64,
 	spool := newExpiryTxHashSpool(spoolDir, expiryTxHashSpoolMemBytes)
 	defer spool.close()
 
+	directV2HashSliceAllocCount.Add(1)
 	blockHashes := make([]tcommon.Hash, 0, capExclusive-freezeFromN)
 	var validateTxScratch []tcommon.Hash
 	for num := freezeFromN; num < capExclusive; num++ {
@@ -1170,21 +1181,77 @@ func (r *Runner) acquireV2ExpiryLeaseForDir(dir string) (func(), error) {
 	if dir != "" {
 		return rawdbfreezer.AcquireV2ExpiryLeaseOnDisk(dir)
 	}
-	return func() {}, nil
+	return nil, errors.New("freezer: store lacks publication-fence capability for destructive block expiry")
+}
+
+func (r *Runner) resolveExpiryLeaseDir() (string, error) {
+	if _, hasDirectLease := r.freezer.(interface{ AcquireV2ExpiryLease() (func(), error) }); hasDirectLease {
+		return "", nil
+	}
+	if dirProvider, ok := r.freezer.(interface{ AncientDatadir() (string, error) }); ok {
+		d, err := dirProvider.AncientDatadir()
+		if err != nil {
+			return "", fmt.Errorf("freezer: resolve ancient datadir for publication fence: %w", err)
+		}
+		if d == "" {
+			return "", errors.New("freezer: empty ancient datadir blocks publication fence")
+		}
+		return d, nil
+	}
+	if statsReader, ok := r.freezer.(rawdb.AncientStatsReader); ok {
+		s, err := statsReader.Stats()
+		if err != nil {
+			return "", fmt.Errorf("freezer: inspect store stats for publication fence: %w", err)
+		}
+		if s.ReadOnly {
+			return "", errors.New("freezer: cannot acquire publication fence on read-only store")
+		}
+		if s.Datadir != "" {
+			return s.Datadir, nil
+		}
+	}
+	return "", errors.New("freezer: store lacks publication-fence capability for destructive block expiry")
 }
 
 // verifyPersistentAncientRange verifies uncached persistent readability for
 // every retained block in [from, to) across tables when the store exposes
-// VerifyPersistentRange or AncientDatadir. Returns verifiedUncached=false when
-// the store only exposes mandatory AncientReader/AncientWriter interfaces.
+// VerifyPersistentRange or AncientDatadir/Stats. Returns verifiedUncached=true
+// ONLY when the entire requested retained range [from, to) was persistently
+// verified without cache; returns verifiedUncached=false when uncached
+// verification cannot cover the full range (e.g. mandatory-only adapter or
+// read-only/unregistered directory adapter with a V1 suffix, R24-P1-2).
 func (r *Runner) verifyPersistentAncientRange(from, to uint64, tables ...string) (bool, error) {
 	if to <= from || len(tables) == 0 || r == nil || r.freezer == nil {
+		return true, nil
+	}
+	if err := r.checkStopping(); err != nil {
+		return false, err
+	}
+	ctx := r.pauseCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	mapStopErr := func(err error) error {
+		if err != nil && errors.Is(err, context.Canceled) && r.checkStopping() != nil {
+			return errRunnerStopping
+		}
+		return err
+	}
+	if verifier, ok := r.freezer.(interface {
+		VerifyPersistentRangeContext(ctx context.Context, from, to uint64, tables ...string) error
+	}); ok {
+		if err := mapStopErr(verifier.VerifyPersistentRangeContext(ctx, from, to, tables...)); err != nil {
+			return false, err
+		}
 		return true, nil
 	}
 	if verifier, ok := r.freezer.(interface {
 		VerifyPersistentRange(from, to uint64, tables ...string) error
 	}); ok {
-		return true, verifier.VerifyPersistentRange(from, to, tables...)
+		if err := verifier.VerifyPersistentRange(from, to, tables...); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 	if dirProvider, ok := r.freezer.(interface{ AncientDatadir() (string, error) }); ok {
 		dir, err := dirProvider.AncientDatadir()
@@ -1192,12 +1259,18 @@ func (r *Runner) verifyPersistentAncientRange(from, to uint64, tables ...string)
 			return false, fmt.Errorf("freezer: resolve ancient datadir for persistent verification: %w", err)
 		}
 		if dir != "" {
-			return true, rawdbfreezer.VerifyPersistentRangeOnDisk(dir, from, to, tables...)
+			verified, vErr := rawdbfreezer.VerifyPersistentRangeOnDiskContext(ctx, dir, from, to, tables...)
+			return verified, mapStopErr(vErr)
 		}
 	}
 	if statsReader, ok := r.freezer.(rawdb.AncientStatsReader); ok {
-		if st, err := statsReader.Stats(); err == nil && st.Datadir != "" {
-			return true, rawdbfreezer.VerifyPersistentRangeOnDisk(st.Datadir, from, to, tables...)
+		st, err := statsReader.Stats()
+		if err != nil {
+			return false, fmt.Errorf("freezer: read ancient stats for persistent verification: %w", err)
+		}
+		if st.Datadir != "" {
+			verified, vErr := rawdbfreezer.VerifyPersistentRangeOnDiskContext(ctx, st.Datadir, from, to, tables...)
+			return verified, mapStopErr(vErr)
 		}
 	}
 	return false, nil
@@ -1214,22 +1287,24 @@ func (r *Runner) checkCanAdvanceExpiredV2Range(from, to uint64) error {
 
 func (r *Runner) checkCanAdvanceExpiredV2RangeWithLease(from, to uint64) (func(), error) {
 	if checker, ok := r.freezer.(interface{ CanAdvanceExpiredV2Range(from, to uint64) error }); ok {
-		leaseDir := ""
-		if _, hasDirectLease := r.freezer.(interface{ AcquireV2ExpiryLease() (func(), error) }); !hasDirectLease {
-			if dirProvider, ok := r.freezer.(interface{ AncientDatadir() (string, error) }); ok {
-				if d, err := dirProvider.AncientDatadir(); err == nil && d != "" {
-					leaseDir = d
-				}
-			}
+		leaseDir, dirErr := r.resolveExpiryLeaseDir()
+		if dirErr != nil {
+			return nil, dirErr
 		}
 		release, leaseErr := r.acquireV2ExpiryLeaseForDir(leaseDir)
 		if leaseErr != nil {
 			return nil, leaseErr
 		}
+		held := release
+		defer func() {
+			if held != nil {
+				held()
+			}
+		}()
 		if err := checker.CanAdvanceExpiredV2Range(from, to); err != nil {
-			release()
 			return nil, err
 		}
+		held = nil
 		return release, nil
 	}
 	var (
@@ -1289,28 +1364,44 @@ func (r *Runner) checkCanAdvanceExpiredV2RangeWithLease(from, to uint64) (func()
 		if leaseErr != nil {
 			return nil, leaseErr
 		}
+		held := release
+		defer func() {
+			if held != nil {
+				held()
+			}
+		}()
 		if store, ok := r.freezer.(BlockExpiryStore); ok {
 			installedTail = store.V2Tail()
 		}
 		matchingRetryAhead, err := rawdbfreezer.CheckDirectV2ExpiryOnDiskState(dir, installedCov, installedTail, from, to)
 		if err != nil {
-			release()
 			return nil, err
 		}
 		if !matchingRetryAhead && !matchingPendingStats && r.hasUnresolvedV2Publication() {
-			release()
 			return nil, fmt.Errorf("freezer: %w blocks direct expiry [%d,%d)", rawdbfreezer.ErrUnresolvedV2Publication, from, to)
 		}
+		held = nil
 		return release, nil
 	}
 	if checker, ok := r.freezer.(interface{ HasUnresolvedV2Publication() bool }); ok {
 		if !hasStats {
 			return nil, fmt.Errorf("freezer: store lacks writable-state inspection capability for direct expiry [%d,%d)", from, to)
 		}
+		release, leaseErr := r.acquireV2ExpiryLeaseForDir("")
+		if leaseErr != nil {
+			return nil, leaseErr
+		}
+		held := release
+		defer func() {
+			if held != nil {
+				held()
+			}
+		}()
 		if !matchingPendingStats && checker.HasUnresolvedV2Publication() {
 			return nil, fmt.Errorf("freezer: %w blocks direct expiry [%d,%d)", rawdbfreezer.ErrUnresolvedV2Publication, from, to)
 		}
-		return func() {}, nil
+		held = nil
+		return release, nil
 	}
 	return nil, fmt.Errorf("freezer: store lacks publication-safety inspection capability for direct expiry [%d,%d)", from, to)
 }
@@ -1326,22 +1417,24 @@ func (r *Runner) checkCanExpireV2Tail(targetTail uint64) error {
 
 func (r *Runner) checkCanExpireV2TailWithLease(targetTail uint64) (func(), error) {
 	if checker, ok := r.freezer.(interface{ CanExpireV2Tail(targetTail uint64) error }); ok {
-		leaseDir := ""
-		if _, hasDirectLease := r.freezer.(interface{ AcquireV2ExpiryLease() (func(), error) }); !hasDirectLease {
-			if dirProvider, ok := r.freezer.(interface{ AncientDatadir() (string, error) }); ok {
-				if d, err := dirProvider.AncientDatadir(); err == nil && d != "" {
-					leaseDir = d
-				}
-			}
+		leaseDir, dirErr := r.resolveExpiryLeaseDir()
+		if dirErr != nil {
+			return nil, dirErr
 		}
 		release, leaseErr := r.acquireV2ExpiryLeaseForDir(leaseDir)
 		if leaseErr != nil {
 			return nil, leaseErr
 		}
+		held := release
+		defer func() {
+			if held != nil {
+				held()
+			}
+		}()
 		if err := checker.CanExpireV2Tail(targetTail); err != nil {
-			release()
 			return nil, err
 		}
+		held = nil
 		return release, nil
 	}
 	var (
@@ -1400,6 +1493,12 @@ func (r *Runner) checkCanExpireV2TailWithLease(targetTail uint64) (func(), error
 		if leaseErr != nil {
 			return nil, leaseErr
 		}
+		held := release
+		defer func() {
+			if held != nil {
+				held()
+			}
+		}()
 		if store, ok := r.freezer.(BlockExpiryStore); ok {
 			installedTail = store.V2Tail()
 			if installedCov > 0 {
@@ -1411,63 +1510,108 @@ func (r *Runner) checkCanExpireV2TailWithLease(targetTail uint64) (func(), error
 		}
 		diskTailAhead, err := rawdbfreezer.CheckRetainedV2ExpiryOnDisk(dir, installedCov, installedTail, candidateTail)
 		if err != nil {
-			release()
 			return nil, fmt.Errorf("freezer: inspect unresolved V2 publication before tail expiry: %w", err)
 		}
 		if !diskTailAhead && r.hasUnresolvedV2Publication() {
-			release()
 			return nil, fmt.Errorf("freezer: %w blocks V2 tail expiry to %d", rawdbfreezer.ErrUnresolvedV2Publication, targetTail)
 		}
+		held = nil
 		return release, nil
 	}
 	if checker, ok := r.freezer.(interface{ HasUnresolvedV2Publication() bool }); ok {
 		if !hasStats {
 			return nil, fmt.Errorf("freezer: store lacks writable-state inspection capability for tail expiry to %d", targetTail)
 		}
+		release, leaseErr := r.acquireV2ExpiryLeaseForDir("")
+		if leaseErr != nil {
+			return nil, leaseErr
+		}
+		held := release
+		defer func() {
+			if held != nil {
+				held()
+			}
+		}()
 		if checker.HasUnresolvedV2Publication() {
 			return nil, fmt.Errorf("freezer: %w blocks V2 tail expiry to %d", rawdbfreezer.ErrUnresolvedV2Publication, targetTail)
 		}
-		return func() {}, nil
+		held = nil
+		return release, nil
 	}
 	return nil, fmt.Errorf("freezer: store lacks publication-safety inspection capability for tail expiry to %d", targetTail)
 }
 
 func (r *Runner) checkCanTruncateV1Tail(targetTail uint64) error {
-	if checker, ok := r.freezer.(interface{ CanTruncateTail(uint64) error }); ok {
-		return checker.CanTruncateTail(targetTail)
-	}
-	if err := r.checkCanExpireV2Tail(targetTail); err != nil {
+	release, err := r.checkCanTruncateV1TailWithLease(targetTail)
+	if err != nil {
 		return err
 	}
+	release()
+	return nil
+}
+
+func (r *Runner) checkCanTruncateV1TailWithLease(targetTail uint64) (func(), error) {
+	if checker, ok := r.freezer.(interface{ CanTruncateTail(uint64) error }); ok {
+		leaseDir, dirErr := r.resolveExpiryLeaseDir()
+		if dirErr != nil {
+			return nil, dirErr
+		}
+		release, leaseErr := r.acquireV2ExpiryLeaseForDir(leaseDir)
+		if leaseErr != nil {
+			return nil, leaseErr
+		}
+		held := release
+		defer func() {
+			if held != nil {
+				held()
+			}
+		}()
+		if err := checker.CanTruncateTail(targetTail); err != nil {
+			return nil, err
+		}
+		held = nil
+		return release, nil
+	}
+	release, err := r.checkCanExpireV2TailWithLease(targetTail)
+	if err != nil {
+		return nil, err
+	}
+	held := release
+	defer func() {
+		if held != nil {
+			held()
+		}
+	}()
 	statsReader, ok := r.freezer.(rawdb.AncientStatsReader)
 	if !ok {
-		return fmt.Errorf("freezer: store lacks V1 tail truncation eligibility inspection capability for tail %d", targetTail)
+		return nil, fmt.Errorf("freezer: store lacks V1 tail truncation eligibility inspection capability for tail %d", targetTail)
 	}
 	stats, err := statsReader.Stats()
 	if err != nil {
-		return fmt.Errorf("freezer: inspect V1 table stats before tail truncation to %d: %w", targetTail, err)
+		return nil, fmt.Errorf("freezer: inspect V1 table stats before tail truncation to %d: %w", targetTail, err)
 	}
 	if stats.ReadOnly {
-		return errors.New("freezer: cannot truncate V1 tail on read-only store")
+		return nil, errors.New("freezer: cannot truncate V1 tail on read-only store")
 	}
 	if len(stats.Tables) == 0 {
-		return fmt.Errorf("freezer: store lacks V1 table prunability inspection capability for tail truncation to %d", targetTail)
+		return nil, fmt.Errorf("freezer: store lacks V1 table prunability inspection capability for tail truncation to %d", targetTail)
 	}
 	if targetTail > stats.Head {
-		return errors.New("tail truncation above head")
+		return nil, errors.New("tail truncation above head")
 	}
 	if stats.V2Coverage > 0 && targetTail > stats.V2Coverage {
-		return fmt.Errorf("tail truncation %d exceeds immutable V2 coverage %d", targetTail, stats.V2Coverage)
+		return nil, fmt.Errorf("tail truncation %d exceeds immutable V2 coverage %d", targetTail, stats.V2Coverage)
 	}
 	for _, table := range stats.Tables {
 		if !table.Prunable {
-			return fmt.Errorf("freezer table %s is not prunable", table.Name)
+			return nil, fmt.Errorf("freezer table %s is not prunable", table.Name)
 		}
 		if targetTail > table.Head {
-			return errors.New("tail truncation above head")
+			return nil, errors.New("tail truncation above head")
 		}
 	}
-	return nil
+	held = nil
+	return release, nil
 }
 
 // canResolvePendingExpiryInThisPass reports whether a subsequent step in the
@@ -1572,6 +1716,13 @@ func (r *Runner) validateStageAheadDirectExpiryBounds(freezeFromN, verifiedTail,
 		return fmt.Errorf("freezer: stage-ahead direct expiry boundary %d exceeds verified finish stage %d", verifiedTail, finishStage)
 	}
 	if r.cfg.V2SegmentBlocks > 0 {
+		frameBlocks := r.cfg.V2FrameBlocks
+		if frameBlocks == 0 {
+			frameBlocks = defaultV2FrameBlocks
+		}
+		if err := rawdbfreezer.ValidateV2DirectSegmentDimensions(freezeFromN, r.cfg.V2SegmentBlocks, frameBlocks); err != nil {
+			return fmt.Errorf("freezer: invalid direct V2 segment dimensions: %w", err)
+		}
 		if freezeFromN%r.cfg.V2SegmentBlocks != 0 {
 			return fmt.Errorf("freezer: direct ancient head %d is not aligned to configured V2SegmentBlocks %d", freezeFromN, r.cfg.V2SegmentBlocks)
 		}
@@ -1685,9 +1836,11 @@ func (r *Runner) reconcileStageAheadDirectExpiryWithPrecheck(freezeFromN, solid,
 		capExclusive = freezeFromN + r.cfg.V2SegmentBlocks
 	}
 	if !(hasPrechecked && capExclusive == precheckedCap) {
-		if err := r.checkCanAdvanceExpiredV2Range(freezeFromN, capExclusive); err != nil {
+		releaseLease, err := r.checkCanAdvanceExpiredV2RangeWithLease(freezeFromN, capExclusive)
+		if err != nil {
 			return 0, false, err
 		}
+		defer releaseLease()
 	}
 	if curV2Tail := store.V2Tail(); curV2Tail < freezeFromN {
 		if curV2Tail == 0 {
@@ -1939,9 +2092,11 @@ func (r *Runner) expireRetainedAncientWithDefer(solid, freezeTo uint64, canDefer
 	if targetTail <= currentTail {
 		return 0, nil
 	}
-	if err := r.checkCanTruncateV1Tail(targetTail); err != nil {
+	releaseV1Lease, err := r.checkCanTruncateV1TailWithLease(targetTail)
+	if err != nil {
 		return 0, err
 	}
+	defer releaseV1Lease()
 	boundaryHash, hasBoundary, err := r.chain.ReadBlockHashByNumberStrict(targetTail)
 	if err != nil {
 		return 0, fmt.Errorf("freezer: read canonical boundary block %d before V1 expiry: %w", targetTail, err)

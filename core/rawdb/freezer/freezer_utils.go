@@ -63,10 +63,13 @@ func copyFrom(srcPath, destPath string, offset uint64, before func(f *os.File) e
 		return err
 	}
 	// io.Copy uses 32K buffer internally.
-	_, err = io.Copy(f, src)
+	copied, err := io.Copy(f, src)
 	if err != nil {
 		src.Close()
 		return err
+	}
+	if copied > 0 {
+		v1IndexCopyBytesTotal.Add(uint64(copied))
 	}
 	// Rename the temporary file to the specified dest name.
 	// src may be same as dest, so needs to be closed before
