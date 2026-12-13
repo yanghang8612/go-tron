@@ -1,6 +1,9 @@
 package forks
 
-import "testing"
+import (
+	"sync"
+	"testing"
+)
 
 // statsWithUpvotes returns a witness bitmap of `total` slots with the first
 // `up` voting VoteUpgrade and the remainder VoteDowngrade.
@@ -257,6 +260,112 @@ func BenchmarkVersionPassCachePending(b *testing.B) {
 		for range b.N {
 			if cache.Pass(store, 35, blockTimeAfterFork(35), maintenanceInterval) {
 				b.Fatal("pending version passed")
+			}
+		}
+	})
+}
+
+type concurrentForkStore map[int32][]byte
+
+func (s concurrentForkStore) ReadForkStats(version int32) []byte { return s[version] }
+
+// TestVersionPassCacheOutOfRangeAndConcurrentRace verifies EXEC-20:
+// (a) out-of-range versions (-1, 64, 999) use the lazy map fallback cleanly,
+// (b) concurrent Pass/IsPassed/Reset across goroutines is race-free under -race.
+func TestVersionPassCacheOutOfRangeAndConcurrentRace(t *testing.T) {
+	root := NewVersionPassCache()
+	store := newCountingForkStore()
+
+	// Out-of-range versions (-1, 64, 999) fall back to lazy maps without panicking.
+	scope := root.BlockScope()
+	for _, v := range []int32{-1, 64, 999} {
+		if scope.Pass(store, v, blockTimeAfterFork(35), maintenanceInterval) {
+			t.Fatalf("unknown out-of-range version %d should return false", v)
+		}
+		if scope.IsPassed(v) {
+			t.Fatalf("out-of-range version %d should not be marked passed", v)
+		}
+		// Second call hits pending fallback map.
+		if scope.Pass(store, v, blockTimeAfterFork(35), maintenanceInterval) {
+			t.Fatalf("pending out-of-range version %d should stay false", v)
+		}
+		// Inject directly into root.passed to exercise out-of-range passed hit + IsPassed + Reset.
+		root.mu.Lock()
+		if root.passed == nil {
+			root.passed = make(map[int32]struct{})
+		}
+		root.passed[v] = struct{}{}
+		root.mu.Unlock()
+
+		if !root.IsPassed(v) || !scope.IsPassed(v) {
+			t.Fatalf("out-of-range version %d should report IsPassed=true", v)
+		}
+		if !scope.Pass(store, v, blockTimeAfterFork(35), maintenanceInterval) {
+			t.Fatalf("out-of-range version %d cached as passed should return true", v)
+		}
+	}
+	scope.Reset()
+	for _, v := range []int32{-1, 64, 999} {
+		if root.IsPassed(v) {
+			t.Fatalf("Reset must clear out-of-range version %d", v)
+		}
+	}
+
+	// Concurrent Pass / IsPassed / Reset stress under -race (in-range + out-of-range).
+	raceStore := concurrentForkStore{
+		35: statsWithUpvotes(27, 19),
+		27: statsWithUpvotes(27, 27),
+	}
+	ts := blockTimeAfterFork(35)
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				sc := root.BlockScope()
+				_ = sc.Pass(raceStore, 35, ts, maintenanceInterval)
+				_ = sc.Pass(raceStore, 27, ts, maintenanceInterval)
+				_ = sc.Pass(raceStore, 64, ts, maintenanceInterval)
+				_ = sc.Pass(raceStore, -1, ts, maintenanceInterval)
+				_ = root.IsPassed(35)
+				_ = root.IsPassed(999)
+				if i%50 == 0 && id == 0 {
+					root.Reset()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func BenchmarkVersionPassCacheBlockScopeAndPassEXEC20(b *testing.B) {
+	root := NewVersionPassCache()
+	store := newCountingForkStore()
+	store.data[35] = statsWithUpvotes(27, 19)
+	ts := blockTimeAfterFork(35)
+	if !root.Pass(store, 35, ts, maintenanceInterval) {
+		b.Fatal("v35 should pass")
+	}
+
+	b.Run("BlockScope_plus_Pass_hit", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			sc := root.BlockScope()
+			if !sc.Pass(store, 35, ts, maintenanceInterval) {
+				b.Fatal("expected hit")
+			}
+		}
+	})
+
+	b.Run("Pass_hot_hit", func(b *testing.B) {
+		sc := root.BlockScope()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if !sc.Pass(store, 35, ts, maintenanceInterval) {
+				b.Fatal("expected hit")
 			}
 		}
 	})

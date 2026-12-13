@@ -169,3 +169,144 @@ func addrsHex(a []tcommon.Address) string {
 	}
 	return sb.String()
 }
+
+// TestJavaHashMapTreeSplitResize verifies EXEC-01: splitting a treeified bin
+// during capacity doubling (64 -> 128) uses newTab rather than the stale/cleared
+// old m.tab in treeify/moveRootToFront, across all three split regimes:
+// (a) lc > 6, hc >= 1; (b) lc >= 1, hc > 6; (c) lc > 6, hc > 6.
+// Expected bin orders are golden-verified against OpenJDK 17 java.util.HashMap.
+func TestJavaHashMapTreeSplitResize(t *testing.T) {
+	type hashKey struct {
+		id   int
+		hash int32
+	}
+	cases := []struct {
+		name       string
+		bin0Hashes []int32
+		wantBin0   []int32
+		wantBin64  []int32
+	}{
+		{
+			name:       "lo_tree_hi_list",
+			bin0Hashes: []int32{128, 64, 512, 256, 1024, 192, 384, 768, 640, 896},
+			wantBin0:   []int32{512, 128, 256, 1024, 896, 384, 768, 640},
+			wantBin64:  []int32{64, 192},
+		},
+		{
+			name:       "lo_list_hi_tree",
+			bin0Hashes: []int32{64, 128, 448, 192, 960, 256, 320, 704, 576, 832},
+			wantBin0:   []int32{128, 256},
+			wantBin64:  []int32{448, 64, 192, 960, 832, 320, 704, 576},
+		},
+		{
+			name: "both_tree",
+			bin0Hashes: []int32{
+				128, 64, 512, 448, 256, 192, 1024, 960,
+				384, 320, 768, 704, 640, 576, 896, 832,
+			},
+			wantBin0:  []int32{256, 128, 512, 640, 768, 896, 1024, 384},
+			wantBin64: []int32{576, 64, 832, 704, 448, 192, 960, 320},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hm := newJavaHashMap(
+				func(k hashKey) int32 { return k.hash },
+				nil,
+				func(a, b hashKey) int { return a.id - b.id },
+			)
+			inserted := make(map[hashKey]struct{})
+			nextID := 1
+			put := func(h int32) {
+				k := hashKey{id: nextID, hash: h}
+				nextID++
+				inserted[k] = struct{}{}
+				hm.put(k)
+			}
+
+			// 25 fillers in bins 1..25 bring cap from 16 -> 32 -> 64 (threshold 48).
+			for b := int32(1); b <= 25; b++ {
+				put(b)
+			}
+			if hm.cap != 64 {
+				t.Fatalf("expected cap=64 before bin0 treeify, got %d", hm.cap)
+			}
+			for _, h := range tc.bin0Hashes {
+				put(h)
+			}
+			if hm.tab[0] == nil || !hm.tab[0].tree {
+				t.Fatalf("expected bin 0 to be treeified at cap=64")
+			}
+
+			// Add fillers in bins 26..63 until size == 49, triggering resize 64 -> 128.
+			for b := int32(26); hm.size < 49; b++ {
+				put(b)
+			}
+			if hm.cap != 128 {
+				t.Fatalf("expected cap=128 after resize, got %d", hm.cap)
+			}
+
+			// Validate doubly-linked prev/next and tree-root-at-head invariants on every bin.
+			for idx, head := range hm.tab {
+				if head == nil {
+					continue
+				}
+				if head.prev != nil {
+					t.Fatalf("bin %d head has non-nil prev", idx)
+				}
+				if head.tree && head.parent != nil {
+					t.Fatalf("tree bin %d head is not tree root (parent != nil)", idx)
+				}
+				var prev *jhmNode[hashKey]
+				for cur := head; cur != nil; cur = cur.next {
+					if cur.prev != prev {
+						t.Fatalf("bin %d broken prev link at key %+v", idx, cur.key)
+					}
+					if int(cur.hash)&(hm.cap-1) != idx {
+						t.Fatalf("bin %d misplaced key %+v (hash=%d)", idx, cur.key, cur.hash)
+					}
+					prev = cur
+				}
+			}
+
+			// Verify 100% key retention and exact OpenJDK bin iteration order.
+			order := hm.iterationOrder()
+			if len(order) != len(inserted) {
+				t.Fatalf("key count after split: got %d, want %d", len(order), len(inserted))
+			}
+			seen := make(map[hashKey]struct{}, len(order))
+			var gotBin0, gotBin64 []int32
+			for _, k := range order {
+				if _, ok := inserted[k]; !ok {
+					t.Fatalf("unexpected key in iterationOrder: %+v", k)
+				}
+				if _, dup := seen[k]; dup {
+					t.Fatalf("duplicate key in iterationOrder: %+v", k)
+				}
+				seen[k] = struct{}{}
+				if k.hash&127 == 0 {
+					gotBin0 = append(gotBin0, k.hash)
+				} else if k.hash&127 == 64 {
+					gotBin64 = append(gotBin64, k.hash)
+				}
+			}
+			if len(gotBin0) != len(tc.wantBin0) {
+				t.Fatalf("bin0 len: got %v, want %v", gotBin0, tc.wantBin0)
+			}
+			for i := range tc.wantBin0 {
+				if gotBin0[i] != tc.wantBin0[i] {
+					t.Fatalf("bin0 order mismatch: got %v, want %v", gotBin0, tc.wantBin0)
+				}
+			}
+			if len(gotBin64) != len(tc.wantBin64) {
+				t.Fatalf("bin64 len: got %v, want %v", gotBin64, tc.wantBin64)
+			}
+			for i := range tc.wantBin64 {
+				if gotBin64[i] != tc.wantBin64[i] {
+					t.Fatalf("bin64 order mismatch: got %v, want %v", gotBin64, tc.wantBin64)
+				}
+			}
+		})
+	}
+}

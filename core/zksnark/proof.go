@@ -2,6 +2,7 @@ package zksnark
 
 import (
 	"errors"
+	"fmt"
 
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
@@ -47,4 +48,64 @@ func VerifyShieldedTRC20Transfer(spends []ShieldedTRC20Spend, receives []Shielde
 
 func VerifyShieldedTRC20Burn(spend ShieldedTRC20Spend, bindingSig, sighash []byte, value int64) error {
 	return verifyShieldedTRC20Burn(spend, bindingSig, sighash, value)
+}
+
+func validateShieldedTransferProofInputs(c *contractpb.ShieldedTransferContract, sighash []byte) error {
+	if c == nil {
+		return errors.New("shielded transfer contract is nil")
+	}
+	if err := fixedLen(sighash, 32, "sighash"); err != nil {
+		return err
+	}
+	if err := fixedLen(c.BindingSignature, 64, "binding signature"); err != nil {
+		return err
+	}
+	for i, spend := range c.SpendDescription {
+		if spend == nil {
+			return fmt.Errorf("spend description[%d] is nil", i)
+		}
+		if err := fixedLen(spend.ValueCommitment, 32, "spend value commitment"); err != nil {
+			return err
+		}
+		if err := fixedLen(spend.Anchor, 32, "spend anchor"); err != nil {
+			return err
+		}
+		if err := fixedLen(spend.Nullifier, 32, "spend nullifier"); err != nil {
+			return err
+		}
+		if err := fixedLen(spend.Rk, 32, "spend rk"); err != nil {
+			return err
+		}
+		if err := fixedLen(spend.Zkproof, 192, "spend zkproof"); err != nil {
+			return err
+		}
+		if err := fixedLen(spend.SpendAuthoritySignature, 64, "spend authority signature"); err != nil {
+			return err
+		}
+	}
+	for i, recv := range c.ReceiveDescription {
+		if recv == nil {
+			return fmt.Errorf("receive description[%d] is nil", i)
+		}
+		if err := fixedLen(recv.ValueCommitment, 32, "receive value commitment"); err != nil {
+			return err
+		}
+		if err := fixedLen(recv.NoteCommitment, 32, "receive note commitment"); err != nil {
+			return err
+		}
+		if err := fixedLen(recv.Epk, 32, "receive epk"); err != nil {
+			return err
+		}
+		if err := fixedLen(recv.Zkproof, 192, "receive zkproof"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func fixedLen(b []byte, n int, name string) error {
+	if len(b) != n {
+		return fmt.Errorf("%s must be %d bytes", name, n)
+	}
+	return nil
 }

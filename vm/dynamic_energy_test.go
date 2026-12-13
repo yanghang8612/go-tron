@@ -12,7 +12,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/types"
 )
 
-func newTestTVMWithDB(t *testing.T) (*TVM, *state.StateDB, *state.DynamicProperties) {
+func newTestTVMWithDB(t testing.TB) (*TVM, *state.StateDB, *state.DynamicProperties) {
 	t.Helper()
 	diskdb := ethrawdb.NewMemoryDatabase()
 	sdb := state.NewDatabase(diskdb)
@@ -529,7 +529,7 @@ func (noopParityTracer) CaptureStart(tcommon.Address, tcommon.Address, bool, []b
 func (noopParityTracer) CaptureEnd([]byte, uint64, error)                                           {}
 func (noopParityTracer) CaptureEnter(OpCode, tcommon.Address, tcommon.Address, []byte, uint64, int64) {
 }
-func (noopParityTracer) CaptureExit([]byte, uint64, error)                                          {}
+func (noopParityTracer) CaptureExit([]byte, uint64, error) {}
 func (noopParityTracer) CaptureState(uint64, OpCode, uint64, uint64, *ScopeContext, []byte, int, error) {
 }
 func (noopParityTracer) CaptureFault(uint64, OpCode, uint64, uint64, *ScopeContext, int, error) {}
@@ -670,5 +670,395 @@ func TestRunBaseEnergyDynamicEnergy1xParityWithGeneralLoop(t *testing.T) {
 				t.Fatalf("1.0x fast-loop parity mismatch:\nfast=%+v\nref =%+v", fast, ref)
 			}
 		})
+	}
+}
+
+// TestRunDynamicEnergyFastLoopParityWithGeneralLoop verifies EXEC-06:
+// runDynamicEnergy (factor > 10_000) matches the generic interpreter loop
+// bit-for-bit across factors {10_000, 10_001, 12_345, 18_000, 34_000} for
+// arithmetic, pushes, jumps, memory expansion, nested calls, mid-op OOE,
+// multi-part OOE, REVERT, STOP, and RETURN.
+func TestRunDynamicEnergyFastLoopParityWithGeneralLoop(t *testing.T) {
+	parentAddr := tcommon.Address{0x41, 0xc1}
+	childAddr := tcommon.Address{0x41, 0xc2}
+
+	childCode := []byte{
+		byte(PUSH1), 0x05, byte(PUSH1), 0x07, byte(ADD),
+		byte(PUSH1), 0x00, byte(MSTORE),
+		byte(PUSH1), 0x20, byte(PUSH1), 0x00, byte(RETURN),
+	}
+
+	// Rich arithmetic + shifts (incl. SAR) + comparisons + JUMPI loop + memory + RETURN.
+	// Computes sum of 1..5 in a loop, exercises SAR on negative word, returns 32B result.
+	loopAndArithCode := []byte{
+		byte(PUSH0),       // sum = 0
+		byte(PUSH1), 0x05, // i = 5
+		// pc=3: JUMPDEST
+		byte(JUMPDEST),
+		byte(DUP1), byte(ISZERO), byte(PUSH1), 0x17, byte(JUMPI), // if i == 0 -> done (pc=23)
+		byte(SWAP1), byte(DUP2), byte(ADD), byte(SWAP1), // sum += i
+		byte(PUSH1), 0x01, byte(SWAP1), byte(SUB), // i--
+		byte(PUSH1), 0x03, byte(JUMP),
+		// pc=23: JUMPDEST
+		byte(JUMPDEST),
+		byte(POP), // drop i
+		// Exercise MUL, DIV, MOD, SLT, SGT, LT, GT, EQ, AND, OR, XOR, NOT, SHL, SHR, SAR, CALLDATALOAD, GAS
+		byte(PUSH1), 0x03, byte(MUL),
+		byte(PUSH1), 0x02, byte(DIV),
+		byte(PUSH1), 0x07, byte(MOD),
+		byte(PUSH1), 0x00, byte(NOT), // -1
+		byte(PUSH1), 0x04, byte(SAR), // -1 >> 4 = -1
+		byte(AND),
+		byte(PUSH1), 0x00, byte(CALLDATALOAD), byte(XOR),
+		byte(PUSH1), 0x00, byte(MSTORE),
+		byte(PUSH1), 0x00, byte(MLOAD), // hit memBaseCost with memExpansionCost==0
+		byte(PUSH1), 0x20, byte(MSTORE), // trigger memExpansionCost > 0 via slowPath
+		byte(PUSH1), 0x20, byte(MLOAD), // inline MLOAD on already-expanded slot
+		byte(PUSH1), 0x00, byte(MSTORE), // inline MSTORE on already-expanded slot
+		byte(GAS), byte(XOR),
+		byte(PUSH1), 0x00, byte(MSTORE),
+		byte(PUSH1), 0x20, byte(PUSH1), 0x00, byte(RETURN),
+	}
+
+	// Nested CALL from penalized parent into penalized child.
+	nestedCode := []byte{
+		byte(PUSH1), 0x10, byte(PUSH1), 0x20, byte(ADD),
+		byte(PUSH1), 0x00, byte(MSTORE),
+		byte(PUSH1), 0x20, byte(PUSH1), 0x00, byte(PUSH1), 0x00, byte(PUSH1), 0x00,
+		byte(PUSH1), 0x00, byte(PUSH20),
+	}
+	nestedCode = append(nestedCode, childAddr[1:]...)
+	nestedCode = append(nestedCode,
+		byte(PUSH2), 0x4e, 0x20,
+		byte(CALL), byte(POP),
+		byte(PUSH1), 0x20, byte(PUSH1), 0x00, byte(RETURN),
+	)
+
+	// Multi-part OOE: MSTORE at offset 0x4000 triggers memBaseCost + large memExpansionCost.
+	multiPartOOECode := []byte{
+		byte(PUSH1), 0x01, byte(PUSH2), 0x40, 0x00, byte(MSTORE), byte(STOP),
+	}
+
+	// Revert with return payload.
+	revertCode := []byte{
+		byte(PUSH1), 0xde, byte(PUSH1), 0x00, byte(MSTORE),
+		byte(PUSH1), 0x20, byte(PUSH1), 0x00, byte(REVERT),
+	}
+
+	// Dynamic inline MLOAD OOE (after memory is expanded by MSTORE, MLOAD at 0 has memExpansionCost==0).
+	inlineMloadOOECode := []byte{
+		byte(PUSH1), 0x01, byte(PUSH1), 0x00, byte(MSTORE),
+		byte(PUSH1), 0x00, byte(MLOAD), byte(STOP),
+	}
+
+	cases := []struct {
+		name      string
+		code      []byte
+		energy    uint64
+		higherMem bool
+	}{
+		{name: "loop_arith_sar_mem_return", code: loopAndArithCode, energy: 200_000, higherMem: true},
+		{name: "nested_penalized_call", code: nestedCode, energy: 200_000, higherMem: true},
+		{name: "mid_op_static_ooe", code: loopAndArithCode, energy: 45, higherMem: true},
+		{name: "multi_part_mstore_ooe", code: multiPartOOECode, energy: 40, higherMem: true},
+		{name: "inline_mload_ooe_tight", code: inlineMloadOOECode, energy: 26, higherMem: true},
+		{name: "revert_with_payload", code: revertCode, energy: 50_000, higherMem: true},
+		{name: "stop_simple", code: []byte{byte(PUSH1), 0x09, byte(PUSH1), 0x03, byte(SUB), byte(POP), byte(STOP)}, energy: 10_000, higherMem: true},
+		{name: "bad_jump", code: []byte{byte(PUSH1), 0x7f, byte(JUMP)}, energy: 10_000, higherMem: true},
+		{name: "underflow", code: []byte{byte(PUSH1), 0x01, byte(ADD)}, energy: 10_000, higherMem: true},
+		{name: "falloff_end", code: []byte{byte(PUSH1), 0x01, byte(PUSH1), 0x02, byte(MUL), byte(POP)}, energy: 10_000, higherMem: false},
+	}
+
+	factors := []int64{10_000, 10_001, 12_345, 18_000, 34_000}
+
+	type runResult struct {
+		ret           []byte
+		errStr        string
+		energyErrStr  string
+		energyLeft    uint64
+		penalty       uint64
+		rawTotal      uint64
+		parentCSUsage int64
+		childCSUsage  int64
+	}
+
+	execCase := func(code []byte, energy uint64, effectiveFactor int64, higherMem, forceGeneral bool) runResult {
+		tvm, sdb, dp := newTestTVMWithDB(t)
+		defer ReleaseTVM(tvm)
+		dp.SetAllowDynamicEnergy(true)
+		dp.SetCurrentCycleNumber(5)
+		dp.SetDynamicEnergyThreshold(1_000_000)
+		dp.SetDynamicEnergyIncreaseFactor(2_000)
+		dp.SetDynamicEnergyMaxFactor(34_000)
+
+		sdb.CreateAccount(parentAddr, 2)
+		sdb.CreateAccount(childAddr, 2)
+		sdb.SetCode(parentAddr, code)
+		sdb.SetCode(childAddr, childCode)
+
+		storedFactor := effectiveFactor - types.DynamicEnergyFactorDecimal
+		pcs := types.NewContractState(5)
+		pcs.SetEnergyFactor(storedFactor)
+		_ = sdb.WriteContractState(parentAddr, pcs)
+
+		ccs := types.NewContractState(5)
+		ccs.SetEnergyFactor(storedFactor)
+		_ = sdb.WriteContractState(childAddr, ccs)
+
+		cfg := TVMConfig{
+			DynamicEnergy:                   true,
+			Shanghai:                        true,
+			Constantinople:                  true,
+			HigherLimitForMaxCpuTimeOfOneTx: higherMem,
+		}
+		if forceGeneral {
+			cfg.Tracer = noopParityTracer{}
+		}
+		runTVM := NewTVM(sdb, dp, tcommon.Address{0x41, 0x01}, 60_000_000, 1_700_000_000_000, tcommon.Address{}, 1, cfg)
+		defer ReleaseTVM(runTVM)
+		ret, left, err := runTVM.Call(tcommon.Address{0x41, 0x01}, parentAddr, []byte{0x12, 0x34, 0x56, 0x78}, energy, 0)
+		errStr := ""
+		if err != nil {
+			errStr = err.Error()
+		}
+		energyErrStr := ""
+		if runTVM.interpreter != nil && runTVM.interpreter.energyErr != nil {
+			energyErrStr = runTVM.interpreter.energyErr.Error()
+		}
+		var pUsage, cUsage int64
+		if cs := sdb.ReadContractState(parentAddr); cs != nil {
+			pUsage = cs.EnergyUsage()
+		}
+		if cs := sdb.ReadContractState(childAddr); cs != nil {
+			cUsage = cs.EnergyUsage()
+		}
+		return runResult{
+			ret:           ret,
+			errStr:        errStr,
+			energyErrStr:  energyErrStr,
+			energyLeft:    left,
+			penalty:       runTVM.EnergyPenaltyTotal,
+			rawTotal:      runTVM.rawEnergyUsage,
+			parentCSUsage: pUsage,
+			childCSUsage:  cUsage,
+		}
+	}
+
+	for _, factor := range factors {
+		for _, tc := range cases {
+			fast := execCase(tc.code, tc.energy, factor, tc.higherMem, false)
+			ref := execCase(tc.code, tc.energy, factor, tc.higherMem, true)
+			if !bytes.Equal(fast.ret, ref.ret) || fast.errStr != ref.errStr ||
+				fast.energyErrStr != ref.energyErrStr ||
+				fast.energyLeft != ref.energyLeft || fast.penalty != ref.penalty ||
+				fast.rawTotal != ref.rawTotal || fast.parentCSUsage != ref.parentCSUsage ||
+				fast.childCSUsage != ref.childCSUsage {
+				t.Fatalf("factor=%d case=%s parity mismatch:\nfast=%+v\nref =%+v", factor, tc.name, fast, ref)
+			}
+		}
+	}
+}
+
+// TestContractStateReuseLeafReentrantAndRevert verifies EXEC-16 across:
+// (a) leaf frame ContractState reuse,
+// (b) reentrant A -> A call accumulating both parent and child usage,
+// (c) A -> DELEGATECALL B where B reverts (rolling back B's usage on A),
+// (d) A -> CALL B where B succeeds.
+func TestContractStateReuseLeafReentrantAndRevert(t *testing.T) {
+	newEnv := func(t *testing.T, forceGeneral bool) (*TVM, *state.StateDB) {
+		t.Helper()
+		baseTVM, sdb, dp := newTestTVMWithDB(t)
+		ReleaseTVM(baseTVM)
+		dp.SetAllowDynamicEnergy(true)
+		dp.SetCurrentCycleNumber(7)
+		dp.SetDynamicEnergyThreshold(1_000_000)
+		dp.SetDynamicEnergyIncreaseFactor(2_000)
+		dp.SetDynamicEnergyMaxFactor(34_000)
+		cfg := TVMConfig{DynamicEnergy: true, Constantinople: true, Shanghai: true}
+		if forceGeneral {
+			cfg.Tracer = noopParityTracer{}
+		}
+		tvm := NewTVM(sdb, dp, tcommon.Address{0x41, 0x01}, 60_000_000, 1_700_000_000_000, tcommon.Address{}, 1, cfg)
+		t.Cleanup(func() { ReleaseTVM(tvm) })
+		return tvm, sdb
+	}
+
+	addrA := tcommon.Address{0x41, 0xd1}
+	addrB := tcommon.Address{0x41, 0xd2}
+
+	t.Run("leaf_frame_reuse", func(t *testing.T) {
+		tvm, sdb := newEnv(t, false)
+		sdb.CreateAccount(addrA, 2)
+		sdb.SetCode(addrA, []byte{byte(PUSH1), 0x01, byte(PUSH1), 0x02, byte(ADD), byte(POP), byte(STOP)})
+		cs := types.NewContractState(7)
+		cs.SetEnergyFactor(5_000)
+		_ = sdb.WriteContractState(addrA, cs)
+
+		if _, _, err := tvm.Call(tcommon.Address{0x41, 0x01}, addrA, nil, 100_000, 0); err != nil {
+			t.Fatalf("leaf call failed: %v", err)
+		}
+		// PUSH1(3) + PUSH1(3) + ADD(3) + POP(2) = 11 raw energy.
+		if got := sdb.ReadContractState(addrA).EnergyUsage(); got != 11 {
+			t.Fatalf("leaf EnergyUsage = %d, want 11", got)
+		}
+	})
+
+	t.Run("reentrant_A_calls_A", func(t *testing.T) {
+		// If CALLDATASIZE == 0: CALL self with 1 byte calldata, then STOP.
+		// Else: PUSH1 1, PUSH1 2, ADD, POP, STOP.
+		var reentrantCode []byte
+		reentrantCode = append(reentrantCode,
+			byte(CALLDATASIZE), byte(PUSH1), 0x29, byte(JUMPI), // if calldata > 0 -> pc=41
+			byte(PUSH1), 0x00, byte(PUSH1), 0x00, // retSize, retOff
+			byte(PUSH1), 0x01, byte(PUSH1), 0x00, // argSize=1, argOff=0
+			byte(PUSH1), 0x00, // value
+			byte(PUSH20),
+		)
+		reentrantCode = append(reentrantCode, addrA[1:]...)
+		reentrantCode = append(reentrantCode,
+			byte(PUSH2), 0x4e, 0x20, // 20_000 gas
+			byte(CALL), byte(POP), byte(STOP),
+		)
+		if len(reentrantCode) != 0x29 {
+			t.Fatalf("unexpected reentrant JUMPDEST pc=%d, want %d", len(reentrantCode), 0x29)
+		}
+		reentrantCode = append(reentrantCode,
+			byte(JUMPDEST), byte(PUSH1), 0x01, byte(PUSH1), 0x02, byte(ADD), byte(POP), byte(STOP),
+		)
+
+		run := func(forceGeneral bool) (int64, uint64, uint64) {
+			tvm, sdb := newEnv(t, forceGeneral)
+			sdb.CreateAccount(addrA, 2)
+			sdb.SetCode(addrA, reentrantCode)
+			cs := types.NewContractState(7)
+			cs.SetEnergyFactor(8_000)
+			_ = sdb.WriteContractState(addrA, cs)
+			_, left, err := tvm.Call(tcommon.Address{0x41, 0x01}, addrA, nil, 200_000, 0)
+			if err != nil {
+				t.Fatalf("reentrant call failed: %v", err)
+			}
+			return sdb.ReadContractState(addrA).EnergyUsage(), left, tvm.EnergyPenaltyTotal
+		}
+		fastUsage, fastLeft, fastPen := run(false)
+		refUsage, refLeft, refPen := run(true)
+		if fastUsage != refUsage || fastLeft != refLeft || fastPen != refPen {
+			t.Fatalf("reentrant A->A mismatch: fast=(%d,%d,%d) ref=(%d,%d,%d)",
+				fastUsage, fastLeft, fastPen, refUsage, refLeft, refPen)
+		}
+		// Parent raw (81, EnergyCall=40 on TRON) + child raw (27) = 108.
+		if fastUsage != 108 {
+			t.Fatalf("reentrant A->A EnergyUsage = %d, want 108 (parent 81 + child 27)", fastUsage)
+		}
+	})
+
+	t.Run("delegatecall_B_reverts_rolls_back_B_usage", func(t *testing.T) {
+		// B executes several ops then REVERTs (in A's address context).
+		codeB := []byte{
+			byte(PUSH1), 0x01, byte(PUSH1), 0x02, byte(ADD), byte(POP),
+			byte(PUSH1), 0x00, byte(PUSH1), 0x00, byte(REVERT),
+		}
+		var codeA []byte
+		codeA = append(codeA,
+			byte(PUSH1), 0x00, byte(PUSH1), 0x00,
+			byte(PUSH1), 0x00, byte(PUSH1), 0x00,
+			byte(PUSH20),
+		)
+		codeA = append(codeA, addrB[1:]...)
+		codeA = append(codeA, byte(PUSH2), 0x4e, 0x20, byte(DELEGATECALL), byte(POP), byte(STOP))
+
+		run := func(forceGeneral bool) (int64, uint64, uint64) {
+			tvm, sdb := newEnv(t, forceGeneral)
+			sdb.CreateAccount(addrA, 2)
+			sdb.CreateAccount(addrB, 2)
+			sdb.SetCode(addrA, codeA)
+			sdb.SetCode(addrB, codeB)
+			csA := types.NewContractState(7)
+			csA.SetEnergyFactor(6_000)
+			_ = sdb.WriteContractState(addrA, csA)
+			_, left, err := tvm.Call(tcommon.Address{0x41, 0x01}, addrA, nil, 200_000, 0)
+			if err != nil {
+				t.Fatalf("A->DELEGATECALL B failed: %v", err)
+			}
+			return sdb.ReadContractState(addrA).EnergyUsage(), left, tvm.EnergyPenaltyTotal
+		}
+		fastUsage, fastLeft, fastPen := run(false)
+		refUsage, refLeft, refPen := run(true)
+		if fastUsage != refUsage || fastLeft != refLeft || fastPen != refPen {
+			t.Fatalf("delegatecall revert mismatch: fast=(%d,%d,%d) ref=(%d,%d,%d)",
+				fastUsage, fastLeft, fastPen, refUsage, refLeft, refPen)
+		}
+	})
+
+	t.Run("call_B_succeeds", func(t *testing.T) {
+		codeB := []byte{byte(PUSH1), 0x01, byte(PUSH1), 0x02, byte(ADD), byte(POP), byte(STOP)}
+		var codeA []byte
+		codeA = append(codeA,
+			byte(PUSH1), 0x00, byte(PUSH1), 0x00,
+			byte(PUSH1), 0x00, byte(PUSH1), 0x00,
+			byte(PUSH1), 0x00, byte(PUSH20),
+		)
+		codeA = append(codeA, addrB[1:]...)
+		codeA = append(codeA, byte(PUSH2), 0x4e, 0x20, byte(CALL), byte(POP), byte(STOP))
+
+		run := func(forceGeneral bool) (int64, int64, uint64) {
+			tvm, sdb := newEnv(t, forceGeneral)
+			sdb.CreateAccount(addrA, 2)
+			sdb.CreateAccount(addrB, 2)
+			sdb.SetCode(addrA, codeA)
+			sdb.SetCode(addrB, codeB)
+			csA := types.NewContractState(7)
+			csA.SetEnergyFactor(5_000)
+			_ = sdb.WriteContractState(addrA, csA)
+			csB := types.NewContractState(7)
+			csB.SetEnergyFactor(12_000)
+			_ = sdb.WriteContractState(addrB, csB)
+			_, left, err := tvm.Call(tcommon.Address{0x41, 0x01}, addrA, nil, 200_000, 0)
+			if err != nil {
+				t.Fatalf("A->CALL B failed: %v", err)
+			}
+			return sdb.ReadContractState(addrA).EnergyUsage(), sdb.ReadContractState(addrB).EnergyUsage(), left
+		}
+		fa, fb, fl := run(false)
+		ra, rb, rl := run(true)
+		if fa != ra || fb != rb || fl != rl {
+			t.Fatalf("A->CALL B mismatch: fast=(%d,%d,%d) ref=(%d,%d,%d)", fa, fb, fl, ra, rb, rl)
+		}
+		if fb != 11 {
+			t.Fatalf("B EnergyUsage = %d, want 11", fb)
+		}
+	})
+}
+
+// BenchmarkLeafDynamicEnergyFrameEXEC16 benchmarks leaf frame dynamic-energy
+// ContractState reuse (EXEC-16).
+func BenchmarkLeafDynamicEnergyFrameEXEC16(b *testing.B) {
+	tvmBase, sdb, dp := newTestTVMWithDB(b)
+	ReleaseTVM(tvmBase)
+	dp.SetAllowDynamicEnergy(true)
+	dp.SetCurrentCycleNumber(5)
+	dp.SetDynamicEnergyThreshold(1_000_000_000)
+	dp.SetDynamicEnergyIncreaseFactor(2_000)
+	dp.SetDynamicEnergyMaxFactor(34_000)
+
+	addr := tcommon.Address{0x41, 0xe1}
+	sdb.CreateAccount(addr, 2)
+	sdb.SetCode(addr, []byte{byte(PUSH1), 0x05, byte(PUSH1), 0x07, byte(ADD), byte(POP), byte(STOP)})
+	cs := types.NewContractState(5)
+	cs.SetEnergyFactor(12_000)
+	_ = sdb.WriteContractState(addr, cs)
+
+	cfg := TVMConfig{DynamicEnergy: true, Constantinople: true, Shanghai: true}
+	caller := tcommon.Address{0x41, 0x01}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		snap := sdb.Snapshot()
+		tvm := NewTVM(sdb, dp, caller, 60_000_000, 1_700_000_000_000, tcommon.Address{}, 1, cfg)
+		if _, _, err := tvm.Call(caller, addr, nil, 100_000, 0); err != nil {
+			b.Fatal(err)
+		}
+		ReleaseTVM(tvm)
+		sdb.RevertToSnapshot(snap)
 	}
 }

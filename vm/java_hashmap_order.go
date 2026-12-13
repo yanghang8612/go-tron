@@ -249,13 +249,13 @@ func (m *javaHashMap[K]) treeifyBin(index int) {
 		cur.tree = true
 		cur.left, cur.right, cur.parent = nil, nil, nil
 	}
-	m.treeify(e, index)
+	m.treeify(m.tab, e, index)
 }
 
 // treeify mirrors TreeNode.treeify: insert each bin node (in next-chain order)
 // into a red-black tree comparing by hash (with the checked identity-hash
 // boundary on an exact collision), then moveRootToFront.
-func (m *javaHashMap[K]) treeify(head *jhmNode[K], index int) {
+func (m *javaHashMap[K]) treeify(tab []*jhmNode[K], head *jhmNode[K], index int) {
 	var root *jhmNode[K]
 	x := head
 	for x != nil {
@@ -299,7 +299,7 @@ func (m *javaHashMap[K]) treeify(head *jhmNode[K], index int) {
 		}
 		x = nxt
 	}
-	m.moveRootToFront(index, root)
+	m.moveRootToFront(tab, index, root)
 }
 
 // putTreeVal mirrors TreeNode.putTreeVal: locate-or-insert into the tree, and on
@@ -346,7 +346,7 @@ func (m *javaHashMap[K]) putTreeVal(index int, head *jhmNode[K], h int32, key K)
 				xp.right = x
 			}
 			root = m.balanceInsertion(root, x)
-			m.moveRootToFront(index, root)
+			m.moveRootToFront(m.tab, index, root)
 			return nil
 		}
 	}
@@ -389,7 +389,7 @@ func (m *javaHashMap[K]) split(b *jhmNode[K], newTab []*jhmNode[K], index, oldCa
 		} else {
 			newTab[index] = loHead
 			if hiHead != nil {
-				m.treeify(loHead, index)
+				m.treeify(newTab, loHead, index)
 			}
 		}
 	}
@@ -399,7 +399,7 @@ func (m *javaHashMap[K]) split(b *jhmNode[K], newTab []*jhmNode[K], index, oldCa
 		} else {
 			newTab[index+oldCap] = hiHead
 			if loHead != nil {
-				m.treeify(hiHead, index+oldCap)
+				m.treeify(newTab, hiHead, index+oldCap)
 			}
 		}
 	}
@@ -440,11 +440,11 @@ func (m *javaHashMap[K]) jhmTieBreak(a, b K) int {
 	return 1
 }
 
-func (m *javaHashMap[K]) moveRootToFront(index int, root *jhmNode[K]) {
-	if root == nil {
+func (m *javaHashMap[K]) moveRootToFront(tab []*jhmNode[K], index int, root *jhmNode[K]) {
+	if root == nil || len(tab) == 0 {
 		return
 	}
-	first := m.tab[index]
+	first := tab[index]
 	if root != first {
 		rn := root.next
 		rp := root.prev
@@ -459,7 +459,7 @@ func (m *javaHashMap[K]) moveRootToFront(index int, root *jhmNode[K]) {
 		}
 		root.next = first
 		root.prev = nil
-		m.tab[index] = root
+		tab[index] = root
 	}
 }
 

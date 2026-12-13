@@ -100,7 +100,12 @@ var (
 	_ vm.StateAwareTracer      = (*flatCallTracer)(nil)
 	_ vm.PreSelfDestructTracer = (*flatCallTracer)(nil)
 	_ vm.PrecompileTracer      = (*flatCallTracer)(nil)
+	_ vm.StepTraceCapability   = (*flatCallTracer)(nil)
 )
+
+func (t *flatCallTracer) NeedsStepTrace() bool          { return true }
+func (t *flatCallTracer) NeedsOpStep(op vm.OpCode) bool { return op == vm.SELFDESTRUCT }
+func (t *flatCallTracer) PreStackWords(vm.OpCode) int   { return 0 }
 
 func newFlatCallTracerWithConfig(raw json.RawMessage) (*flatCallTracer, error) {
 	var cfg flatCallTracerConfig
@@ -179,6 +184,11 @@ func (t *flatCallTracer) CaptureEnd(output []byte, energyUsed uint64, err error)
 
 func (t *flatCallTracer) CaptureEnter(typ vm.OpCode, from, to tcommon.Address, input []byte, energy uint64, value int64) {
 	t.pendingSuicide = nil
+	if typ == vm.DELEGATECALL && len(t.stack) > 0 {
+		// Parity/Erigon flatCallTracer reports the parent frame's value on
+		// delegatecall actions while callTracer omits value.
+		value = t.stack[len(t.stack)-1].value
+	}
 	node := &flatCallNode{
 		op:       typ,
 		isCreate: typ == vm.CREATE || typ == vm.CREATE2,

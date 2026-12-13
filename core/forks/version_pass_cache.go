@@ -1,6 +1,9 @@
 package forks
 
-import "sync"
+import (
+	"sync"
+	"sync/atomic"
+)
 
 // VersionPassCache memoizes the set of SR software-fork versions already
 // observed to PASS (ceil-aligned HardForkTime gate + vote-rate quorum met) on
@@ -32,24 +35,27 @@ import "sync"
 // quorum transition to become visible at the exact same boundary as the
 // uncached implementation.
 //
-// All access happens on the serial block-execution thread (processBlock via
-// the actuator Context, switchFork, the applyBlockWithPlan error path); the
-// async commit worker never touches it. The mutex only guards against an
-// incidental diagnostic reader and mirrors proposalScanCache.
+// Real TRON protocol versions (versions.go) lie in [0, 64), so passed/pending
+// hits run lock-free via atomic 64-bit bitmasks with zero map allocation in
+// BlockScope(). Out-of-range synthetic test versions (v < 0 || v >= 64) fall
+// back lazily to mutex-guarded maps.
 type VersionPassCache struct {
-	mu     sync.Mutex
-	passed map[int32]struct{}
+	passedMask  atomic.Uint64
+	pendingMask atomic.Uint64
+
+	mu      sync.Mutex
+	passed  map[int32]struct{}
+	pending map[int32]struct{}
 
 	// parent is non-nil only for a block-scoped view. Cross-block TRUE results
 	// live in the root cache; pending contains FALSE results observed by this
 	// block only and is discarded with the view after processBlock returns.
-	parent  *VersionPassCache
-	pending map[int32]struct{}
+	parent *VersionPassCache
 }
 
 // NewVersionPassCache returns an empty cache ready for the block-execution path.
 func NewVersionPassCache() *VersionPassCache {
-	return &VersionPassCache{passed: make(map[int32]struct{})}
+	return &VersionPassCache{}
 }
 
 // BlockScope returns an isolated per-block view of c. The view shares c's
@@ -62,8 +68,7 @@ func (c *VersionPassCache) BlockScope() *VersionPassCache {
 		return nil
 	}
 	return &VersionPassCache{
-		parent:  c.root(),
-		pending: make(map[int32]struct{}),
+		parent: c.root(),
 	}
 }
 
@@ -78,6 +83,23 @@ func (c *VersionPassCache) Pass(store ForkStatsReader, version int32, latestBloc
 		return PassVersionFromStore(store, version, latestBlockTime, maintenanceIntervalMs, nile...)
 	}
 	root := c.root()
+	if uint32(version) < 64 {
+		bit := uint64(1) << uint(version)
+		if root.passedMask.Load()&bit != 0 {
+			return true
+		}
+		if c != root && c.pendingMask.Load()&bit != 0 {
+			return false
+		}
+		passed := PassVersionFromStore(store, version, latestBlockTime, maintenanceIntervalMs, nile...)
+		if passed {
+			root.passedMask.Or(bit)
+		} else if c != root {
+			c.pendingMask.Or(bit)
+		}
+		return passed
+	}
+
 	root.mu.Lock()
 	_, ok := root.passed[version]
 	root.mu.Unlock()
@@ -102,6 +124,9 @@ func (c *VersionPassCache) Pass(store ForkStatsReader, version int32, latestBloc
 		root.mu.Unlock()
 	} else if c != root {
 		c.mu.Lock()
+		if c.pending == nil {
+			c.pending = make(map[int32]struct{})
+		}
 		c.pending[version] = struct{}{}
 		c.mu.Unlock()
 	}
@@ -115,6 +140,9 @@ func (c *VersionPassCache) IsPassed(version int32) bool {
 		return false
 	}
 	root := c.root()
+	if uint32(version) < 64 {
+		return root.passedMask.Load()&(uint64(1)<<uint(version)) != 0
+	}
 	root.mu.Lock()
 	defer root.mu.Unlock()
 	_, ok := root.passed[version]
@@ -129,12 +157,14 @@ func (c *VersionPassCache) Reset() {
 		return
 	}
 	root := c.root()
+	root.passedMask.Store(0)
 	root.mu.Lock()
 	root.passed = nil
 	root.mu.Unlock()
 	if c != root {
+		c.pendingMask.Store(0)
 		c.mu.Lock()
-		clear(c.pending)
+		c.pending = nil
 		c.mu.Unlock()
 	}
 }

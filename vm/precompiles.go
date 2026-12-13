@@ -108,6 +108,88 @@ func precompileDiscriminant(addr tcommon.Address) (uint64, bool) {
 	return binary.BigEndian.Uint64(addr[13:21]), true
 }
 
+var (
+	// Pre-allocated immutable PrecompiledContract singletons (0 allocs per getPrecompile).
+	precompileEcRecover               PrecompiledContract = &ecRecover{}
+	precompileSha256Hash              PrecompiledContract = &sha256hash{}
+	precompileTronRipemd160           PrecompiledContract = &tronRipemd160{}
+	precompileDataCopy                PrecompiledContract = &dataCopy{}
+	precompileBatchValidateSign       PrecompiledContract = &batchValidateSign{}
+	precompileValidateMultiSign       PrecompiledContract = &validateMultiSign{}
+	precompileVerifyMintProof         PrecompiledContract = &verifyMintProof{}
+	precompileVerifyTransferProof     PrecompiledContract = &verifyTransferProof{}
+	precompileVerifyBurnProof         PrecompiledContract = &verifyBurnProof{}
+	precompileShieldedMerkleHash      PrecompiledContract = &shieldedMerkleHash{}
+	precompileRewardBalance           PrecompiledContract = &rewardBalance{}
+	precompileIsSrCandidate           PrecompiledContract = &isSrCandidate{}
+	precompileVoteCount               PrecompiledContract = &voteCount{}
+	precompileUsedVoteCount           PrecompiledContract = &usedVoteCount{}
+	precompileReceivedVoteCount       PrecompiledContract = &receivedVoteCount{}
+	precompileTotalVoteCount          PrecompiledContract = &totalVoteCount{}
+	precompileGetChainParameter       PrecompiledContract = &getChainParameter{}
+	precompileAvailableUnfreezeV2Size PrecompiledContract = &availableUnfreezeV2Size{}
+	precompileUnfreezableBalanceV2    PrecompiledContract = &unfreezableBalanceV2{}
+	precompileExpireUnfreezeBalanceV2 PrecompiledContract = &expireUnfreezeBalanceV2{}
+	precompileDelegatableResource     PrecompiledContract = &delegatableResource{}
+	precompileResourceV2              PrecompiledContract = &resourceV2{}
+	precompileCheckUnDelegateResource PrecompiledContract = &checkUnDelegateResource{}
+	precompileResourceUsage           PrecompiledContract = &resourceUsage{}
+	precompileTotalResource           PrecompiledContract = &totalResource{}
+	precompileTotalDelegatedResource  PrecompiledContract = &totalDelegatedResource{}
+	precompileTotalAcquiredResource   PrecompiledContract = &totalAcquiredResource{}
+	precompileEthRipemd160            PrecompiledContract = &ethRipemd160{}
+	precompileBlake2F                 PrecompiledContract = &blake2F{}
+	precompileKzgPointEvaluation      PrecompiledContract = &kzgPointEvaluation{}
+	precompileP256Verify              PrecompiledContract = &p256Verify{}
+	precompileVerifyFnDsa512          PrecompiledContract = &verifyFnDsa512{}
+	precompileBatchValidatePQFnDsa512 PrecompiledContract = &batchValidatePQ{scheme: corepb.PQScheme_FN_DSA_512}
+	precompileVerifyMlDsa44           PrecompiledContract = &verifyMlDsa44{}
+	precompileBatchValidatePQMlDsa44  PrecompiledContract = &batchValidatePQ{scheme: corepb.PQScheme_ML_DSA_44}
+	precompileValidateMultiPQSig      PrecompiledContract = &validateMultiPQSig{}
+
+	bigModExpTable = [2][2][2]PrecompiledContract{
+		{
+			{
+				&bigModExp{istanbul: false, osaka: false, cpuTimeGuard: false},
+				&bigModExp{istanbul: false, osaka: false, cpuTimeGuard: true},
+			},
+			{
+				&bigModExp{istanbul: false, osaka: true, cpuTimeGuard: false},
+				&bigModExp{istanbul: false, osaka: true, cpuTimeGuard: true},
+			},
+		},
+		{
+			{
+				&bigModExp{istanbul: true, osaka: false, cpuTimeGuard: false},
+				&bigModExp{istanbul: true, osaka: false, cpuTimeGuard: true},
+			},
+			{
+				&bigModExp{istanbul: true, osaka: true, cpuTimeGuard: false},
+				&bigModExp{istanbul: true, osaka: true, cpuTimeGuard: true},
+			},
+		},
+	}
+	bn128AddTable = [2]PrecompiledContract{
+		&bn128Add{istanbul: false},
+		&bn128Add{istanbul: true},
+	}
+	bn128MulTable = [2]PrecompiledContract{
+		&bn128Mul{istanbul: false},
+		&bn128Mul{istanbul: true},
+	}
+	bn128PairingTable = [2]PrecompiledContract{
+		&bn128Pairing{istanbul: false},
+		&bn128Pairing{istanbul: true},
+	}
+)
+
+func boolIndex(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 // getPrecompile returns the precompiled contract for addr given the current fork
 // configuration and chain identity, or nil if addr is not a precompile (or its
 // fork gate is inactive).
@@ -119,130 +201,130 @@ func getPrecompile(addr tcommon.Address, cfg TVMConfig, genesisHash tcommon.Hash
 	switch discriminant {
 	// ── Standard TVM precompiles (always active) ─────────────────────────
 	case 0x01:
-		return &ecRecover{}
+		return precompileEcRecover
 	case 0x02:
-		return &sha256hash{}
+		return precompileSha256Hash
 	case 0x03:
-		return &tronRipemd160{}
+		return precompileTronRipemd160
 	case 0x04:
-		return &dataCopy{}
+		return precompileDataCopy
 	case 0x05:
-		return &bigModExp{istanbul: cfg.Istanbul, osaka: cfg.Osaka, cpuTimeGuard: cfg.CpuTimeGuard}
+		return bigModExpTable[boolIndex(cfg.Istanbul)][boolIndex(cfg.Osaka)][boolIndex(cfg.CpuTimeGuard)]
 	case 0x06:
-		return &bn128Add{istanbul: cfg.Istanbul}
+		return bn128AddTable[boolIndex(cfg.Istanbul)]
 	case 0x07:
-		return &bn128Mul{istanbul: cfg.Istanbul}
+		return bn128MulTable[boolIndex(cfg.Istanbul)]
 	case 0x08:
-		return &bn128Pairing{istanbul: cfg.Istanbul}
+		return bn128PairingTable[boolIndex(cfg.Istanbul)]
 
 	// ── TRON signature precompiles (AllowTvmSolidity059) ─────────────────
 	case 0x09:
 		if cfg.Solidity059 {
-			return &batchValidateSign{}
+			return precompileBatchValidateSign
 		}
 	case 0x0a:
 		if cfg.Solidity059 {
-			return &validateMultiSign{}
+			return precompileValidateMultiSign
 		}
 
 	// ── Shielded token precompiles (AllowTvmShieldedToken) ───────────────
 	case 0x01000001:
 		if cfg.ShieldedToken {
-			return &verifyMintProof{}
+			return precompileVerifyMintProof
 		}
 	case 0x01000002:
 		if cfg.ShieldedToken {
-			return &verifyTransferProof{}
+			return precompileVerifyTransferProof
 		}
 	case 0x01000003:
 		if cfg.ShieldedToken {
-			return &verifyBurnProof{}
+			return precompileVerifyBurnProof
 		}
 	case 0x01000004:
 		if cfg.ShieldedToken {
-			return &shieldedMerkleHash{}
+			return precompileShieldedMerkleHash
 		}
 
 	// ── Voting precompiles (AllowTvmVote) ────────────────────────────────
 	case 0x01000005:
 		if cfg.Vote {
-			return &rewardBalance{}
+			return precompileRewardBalance
 		}
 	case 0x01000006:
 		if cfg.Vote {
-			return &isSrCandidate{}
+			return precompileIsSrCandidate
 		}
 	case 0x01000007:
 		if cfg.Vote {
-			return &voteCount{}
+			return precompileVoteCount
 		}
 	case 0x01000008:
 		if cfg.Vote {
-			return &usedVoteCount{}
+			return precompileUsedVoteCount
 		}
 	case 0x01000009:
 		if cfg.Vote {
-			return &receivedVoteCount{}
+			return precompileReceivedVoteCount
 		}
 	case 0x0100000a:
 		if cfg.Vote {
-			return &totalVoteCount{}
+			return precompileTotalVoteCount
 		}
 
 	// ── StakingV2 precompiles (AllowStakingV2) ───────────────────────────
 	case 0x0100000b:
 		if cfg.StakingV2 {
-			return &getChainParameter{}
+			return precompileGetChainParameter
 		}
 	case 0x0100000c:
 		if cfg.StakingV2 {
-			return &availableUnfreezeV2Size{}
+			return precompileAvailableUnfreezeV2Size
 		}
 	case 0x0100000d:
 		if cfg.StakingV2 {
-			return &unfreezableBalanceV2{}
+			return precompileUnfreezableBalanceV2
 		}
 	case 0x0100000e:
 		if cfg.StakingV2 {
-			return &expireUnfreezeBalanceV2{}
+			return precompileExpireUnfreezeBalanceV2
 		}
 	case 0x0100000f:
 		if cfg.StakingV2 {
-			return &delegatableResource{}
+			return precompileDelegatableResource
 		}
 	case 0x01000010:
 		if cfg.StakingV2 {
-			return &resourceV2{}
+			return precompileResourceV2
 		}
 	case 0x01000011:
 		if cfg.StakingV2 {
-			return &checkUnDelegateResource{}
+			return precompileCheckUnDelegateResource
 		}
 	case 0x01000012:
 		if cfg.StakingV2 {
-			return &resourceUsage{}
+			return precompileResourceUsage
 		}
 	case 0x01000013:
 		if cfg.StakingV2 {
-			return &totalResource{}
+			return precompileTotalResource
 		}
 	case 0x01000014:
 		if cfg.StakingV2 {
-			return &totalDelegatedResource{}
+			return precompileTotalDelegatedResource
 		}
 	case 0x01000015:
 		if cfg.StakingV2 {
-			return &totalAcquiredResource{}
+			return precompileTotalAcquiredResource
 		}
 
 	// ── TVM compatibility precompiles (AllowTvmCompatibleEvm) ────────────
 	case 0x020003:
 		if cfg.Compatibility {
-			return &ethRipemd160{}
+			return precompileEthRipemd160
 		}
 	case 0x020009:
 		if cfg.Compatibility {
-			return &blake2F{}
+			return precompileBlake2F
 		}
 
 	// ── EIP-4844 point-evaluation precompile (AllowTvmBlob) ──────────────
@@ -252,35 +334,35 @@ func getPrecompile(addr tcommon.Address, cfg TVMConfig, genesisHash tcommon.Hash
 		// This remapping was deployed only on Nile. On mainnet, 0x02000a
 		// remains an ordinary account even if allow_tvm_blob is active.
 		if cfg.Blob && genesisHash == params.NileGenesisHash {
-			return &kzgPointEvaluation{}
+			return precompileKzgPointEvaluation
 		}
 
 	// ── Osaka precompile (AllowTvmOsaka) ─────────────────────────────────
 	case 0x0100:
 		if cfg.Osaka {
-			return &p256Verify{}
+			return precompileP256Verify
 		}
 
 	// ── PQ1 precompiles ───────────────────────────────────────────────────
 	case 0x02000016:
 		if cfg.FnDsa512 {
-			return &verifyFnDsa512{}
+			return precompileVerifyFnDsa512
 		}
 	case 0x02000017:
 		if cfg.FnDsa512 {
-			return &batchValidatePQ{scheme: corepb.PQScheme_FN_DSA_512}
+			return precompileBatchValidatePQFnDsa512
 		}
 	case 0x02000018:
 		if cfg.MlDsa44 {
-			return &verifyMlDsa44{}
+			return precompileVerifyMlDsa44
 		}
 	case 0x02000019:
 		if cfg.MlDsa44 {
-			return &batchValidatePQ{scheme: corepb.PQScheme_ML_DSA_44}
+			return precompileBatchValidatePQMlDsa44
 		}
 	case 0x0200001a:
 		if cfg.FnDsa512 || cfg.MlDsa44 {
-			return &validateMultiPQSig{}
+			return precompileValidateMultiPQSig
 		}
 	}
 	return nil

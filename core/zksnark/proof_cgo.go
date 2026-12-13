@@ -13,7 +13,6 @@ import "C"
 
 import (
 	"errors"
-	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -37,8 +36,8 @@ func verifyShieldedTransfer(c *contractpb.ShieldedTransferContract, valueBalance
 	if err := ensureProofParams(); err != nil {
 		return err
 	}
-	if len(sighash) != 32 {
-		return errors.New("sighash must be 32 bytes")
+	if err := validateShieldedTransferProofInputs(c, sighash); err != nil {
+		return err
 	}
 
 	ctx := C.librustzcash_sapling_verification_ctx_init()
@@ -347,13 +346,9 @@ func validateShieldedTRC20Receive(recv ShieldedTRC20Receive) error {
 	return fixedLen(recv.Proof, 192, "proof")
 }
 
-func fixedLen(b []byte, n int, name string) error {
-	if len(b) != n {
-		return fmt.Errorf("%s must be %d bytes", name, n)
-	}
-	return nil
-}
-
 func cuchar(b []byte) *C.uchar {
+	if len(b) == 0 {
+		return nil
+	}
 	return (*C.uchar)(unsafe.Pointer(&b[0]))
 }

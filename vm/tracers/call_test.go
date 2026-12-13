@@ -1,7 +1,9 @@
 package tracers_test
 
 import (
+	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -533,5 +535,429 @@ func TestPrestateTracerSelfDestructStaticCallAndNestedTimeout(t *testing.T) {
 	diffStatic := resStatic.(tracers.PrestateDiffResult)
 	if len(diffStatic.Pre) != 0 || len(diffStatic.Post) != 0 {
 		t.Fatalf("STATICCALL SSTORE rejection fabricated phantom diff: pre=%+v post=%+v", diffStatic.Pre, diffStatic.Post)
+	}
+}
+
+// buildDelegateCallProxyFixture builds User A -> Proxy P -> (DELEGATECALL / CALLCODE) Impl I.
+// Impl I returns abi.encode(msg.sender, msg.value) (64 bytes).
+func buildDelegateCallProxyFixture(t testing.TB, op vm.OpCode, callCodeVal byte) (*state.StateDB, *state.DynamicProperties, tcommon.Address, tcommon.Address, tcommon.Address) {
+	t.Helper()
+	sdb, err := state.New(tcommon.Hash{}, state.NewDatabase(ethrawdb.NewMemoryDatabase()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dp := state.NewDynamicProperties()
+	userA := tcommon.Address{0x41, 0x0a}
+	proxyP := tcommon.Address{0x41, 0x0b}
+	implI := tcommon.Address{0x41, 0x0c}
+
+	sdb.CreateAccount(userA, corepb.AccountType_Normal)
+	sdb.AddBalance(userA, 10_000)
+	sdb.CreateAccount(proxyP, corepb.AccountType_Contract)
+	sdb.AddBalance(proxyP, 1_000)
+	sdb.SetContract(proxyP, &contractpb.SmartContract{ContractAddress: proxyP[:]})
+	sdb.CreateAccount(implI, corepb.AccountType_Contract)
+	sdb.SetContract(implI, &contractpb.SmartContract{ContractAddress: implI[:]})
+
+	// Impl I: MSTORE(0, CALLER); MSTORE(32, CALLVALUE); RETURN(0, 64)
+	implCode := []byte{
+		byte(vm.CALLER), byte(vm.PUSH1), 0x00, byte(vm.MSTORE),
+		byte(vm.CALLVALUE), byte(vm.PUSH1), 0x20, byte(vm.MSTORE),
+		byte(vm.PUSH1), 0x40, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+	}
+	sdb.SetCode(implI, implCode)
+
+	var proxyCode []byte
+	if op == vm.DELEGATECALL {
+		// DELEGATECALL(gas=100000, addr=implI, 0, 0, 0, 64), POP, RETURN(0, 64)
+		proxyCode = append(proxyCode,
+			byte(vm.PUSH1), 0x40, // retSize
+			byte(vm.PUSH1), 0x00, // retOff
+			byte(vm.PUSH1), 0x00, // argSize
+			byte(vm.PUSH1), 0x00, // argOff
+			byte(vm.PUSH20),
+		)
+		proxyCode = append(proxyCode, implI[1:]...)
+		proxyCode = append(proxyCode,
+			byte(vm.PUSH3), 0x01, 0x86, 0xa0,
+			byte(vm.DELEGATECALL),
+			byte(vm.POP),
+			byte(vm.PUSH1), 0x40, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+		)
+	} else {
+		// CALLCODE(gas=100000, addr=implI, value=callCodeVal, 0, 0, 0, 64), POP, RETURN(0, 64)
+		proxyCode = append(proxyCode,
+			byte(vm.PUSH1), 0x40,
+			byte(vm.PUSH1), 0x00,
+			byte(vm.PUSH1), 0x00,
+			byte(vm.PUSH1), 0x00,
+			byte(vm.PUSH1), callCodeVal,
+			byte(vm.PUSH20),
+		)
+		proxyCode = append(proxyCode, implI[1:]...)
+		proxyCode = append(proxyCode,
+			byte(vm.PUSH3), 0x01, 0x86, 0xa0,
+			byte(vm.CALLCODE),
+			byte(vm.POP),
+			byte(vm.PUSH1), 0x40, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+		)
+	}
+	sdb.SetCode(proxyP, proxyCode)
+	return sdb, dp, userA, proxyP, implI
+}
+
+// TestCallTracerDelegateCallAndCallCodeFromAndValue verifies EXEC-04:
+// User A --(value=100)--> Proxy P --(DELEGATECALL)--> Impl I preserves canonical
+// CALLER==A and CALLVALUE==100 while callTracer reports From==P, To==I, Value=="".
+// CALLCODE with value=50 reports From==P, To==I, Value=="0x32".
+func TestCallTracerDelegateCallAndCallCodeFromAndValue(t *testing.T) {
+	t.Run("DELEGATECALL", func(t *testing.T) {
+		sdb, dp, userA, proxyP, implI := buildDelegateCallProxyFixture(t, vm.DELEGATECALL, 0)
+		name := "callTracer"
+		tr, err := tracers.New(&tracers.TraceConfig{Tracer: &name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := vm.NewTVMConfig(1, dp)
+		cfg.Tracer = tr
+		evm := vm.NewTVM(sdb, dp, userA, 1, 1000, tcommon.Address{}, 1, cfg)
+		ret, _, err := evm.Call(userA, proxyP, []byte{0x12, 0x34}, 1_000_000, 100)
+		if err != nil {
+			t.Fatalf("proxy DELEGATECALL failed: %v", err)
+		}
+		if len(ret) != 64 {
+			t.Fatalf("return length = %d, want 64", len(ret))
+		}
+		// Canonical parity: Impl I observed CALLER == userA and CALLVALUE == 100.
+		if !bytes.Equal(ret[12:32], userA[1:]) {
+			t.Fatalf("Impl I CALLER = %x, want userA %x", ret[12:32], userA[1:])
+		}
+		if ret[63] != 100 {
+			t.Fatalf("Impl I CALLVALUE = %d, want 100", ret[63])
+		}
+
+		res, err := tr.GetResult()
+		if err != nil {
+			t.Fatal(err)
+		}
+		root := res.(*tracers.CallFrame)
+		if root.From != "0x"+hex.EncodeToString(userA[:]) || root.To != "0x"+hex.EncodeToString(proxyP[:]) || root.Value != "0x64" {
+			t.Fatalf("unexpected root call frame: %+v", root)
+		}
+		if len(root.Calls) != 1 {
+			t.Fatalf("expected 1 nested call, got %d", len(root.Calls))
+		}
+		dc := root.Calls[0]
+		if dc.Type != "DELEGATECALL" {
+			t.Fatalf("nested type = %q, want DELEGATECALL", dc.Type)
+		}
+		if dc.From != "0x"+hex.EncodeToString(proxyP[:]) {
+			t.Fatalf("DELEGATECALL From = %q, want Proxy P %q", dc.From, "0x"+hex.EncodeToString(proxyP[:]))
+		}
+		if dc.To != "0x"+hex.EncodeToString(implI[:]) {
+			t.Fatalf("DELEGATECALL To = %q, want Impl I %q", dc.To, "0x"+hex.EncodeToString(implI[:]))
+		}
+		if dc.Value != "" {
+			t.Fatalf("DELEGATECALL Value = %q, want empty (omitted in JSON)", dc.Value)
+		}
+		rawJSON, err := json.Marshal(dc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(rawJSON, &m); err != nil {
+			t.Fatal(err)
+		}
+		if _, hasVal := m["value"]; hasVal {
+			t.Fatalf("DELEGATECALL JSON must omit value field, got %s", rawJSON)
+		}
+	})
+
+	t.Run("CALLCODE", func(t *testing.T) {
+		sdb, dp, userA, proxyP, implI := buildDelegateCallProxyFixture(t, vm.CALLCODE, 50)
+		name := "callTracer"
+		tr, err := tracers.New(&tracers.TraceConfig{Tracer: &name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := vm.NewTVMConfig(1, dp)
+		cfg.Tracer = tr
+		evm := vm.NewTVM(sdb, dp, userA, 1, 1000, tcommon.Address{}, 1, cfg)
+		ret, _, err := evm.Call(userA, proxyP, nil, 1_000_000, 100)
+		if err != nil {
+			t.Fatalf("proxy CALLCODE failed: %v", err)
+		}
+		if len(ret) != 64 || !bytes.Equal(ret[12:32], proxyP[1:]) || ret[63] != 50 {
+			t.Fatalf("Impl I CALLCODE observed wrong CALLER/CALLVALUE: %x", ret)
+		}
+		res, err := tr.GetResult()
+		if err != nil {
+			t.Fatal(err)
+		}
+		root := res.(*tracers.CallFrame)
+		if len(root.Calls) != 1 {
+			t.Fatalf("expected 1 nested call, got %d", len(root.Calls))
+		}
+		cc := root.Calls[0]
+		if cc.Type != "CALLCODE" || cc.From != "0x"+hex.EncodeToString(proxyP[:]) || cc.To != "0x"+hex.EncodeToString(implI[:]) || cc.Value != "0x32" {
+			t.Fatalf("CALLCODE frame mismatch: %+v", cc)
+		}
+	})
+}
+
+// opaqueTracerWrapper strips StepTraceCapability (while preserving all other
+// optional tracer interfaces) so EXEC-05 differential tests compare fast
+// capability-aware tracing against the legacy full-step path byte-for-byte.
+type opaqueTracerWrapper struct {
+	inner tracers.Tracer
+}
+
+func (w *opaqueTracerWrapper) CaptureStart(from, to tcommon.Address, create bool, input []byte, energy uint64, value int64) {
+	w.inner.CaptureStart(from, to, create, input, energy, value)
+}
+func (w *opaqueTracerWrapper) CaptureEnd(output []byte, energyUsed uint64, err error) {
+	w.inner.CaptureEnd(output, energyUsed, err)
+}
+func (w *opaqueTracerWrapper) CaptureEnter(typ vm.OpCode, from, to tcommon.Address, input []byte, energy uint64, value int64) {
+	w.inner.CaptureEnter(typ, from, to, input, energy, value)
+}
+func (w *opaqueTracerWrapper) CaptureExit(output []byte, energyUsed uint64, err error) {
+	w.inner.CaptureExit(output, energyUsed, err)
+}
+func (w *opaqueTracerWrapper) CaptureState(pc uint64, op vm.OpCode, energy, cost uint64, scope *vm.ScopeContext, rData []byte, depth int, err error) {
+	w.inner.CaptureState(pc, op, energy, cost, scope, rData, depth, err)
+}
+func (w *opaqueTracerWrapper) CaptureFault(pc uint64, op vm.OpCode, energy, cost uint64, scope *vm.ScopeContext, depth int, err error) {
+	w.inner.CaptureFault(pc, op, energy, cost, scope, depth, err)
+}
+func (w *opaqueTracerWrapper) CaptureLog(addr tcommon.Address, topics []tcommon.Hash, data []byte) {
+	if lt, ok := w.inner.(vm.LogTracer); ok {
+		lt.CaptureLog(addr, topics, data)
+	}
+}
+func (w *opaqueTracerWrapper) SetStateReader(r vm.TraceStateReader) {
+	if sat, ok := w.inner.(vm.StateAwareTracer); ok {
+		sat.SetStateReader(r)
+	}
+}
+func (w *opaqueTracerWrapper) CapturePreSStore(addr tcommon.Address, slot, prevVal tcommon.Hash) {
+	if ps, ok := w.inner.(vm.PreSStoreTracer); ok {
+		ps.CapturePreSStore(addr, slot, prevVal)
+	}
+}
+func (w *opaqueTracerWrapper) CapturePreSelfDestruct(contractAddr, beneficiary tcommon.Address) {
+	if psd, ok := w.inner.(vm.PreSelfDestructTracer); ok {
+		psd.CapturePreSelfDestruct(contractAddr, beneficiary)
+	}
+}
+func (w *opaqueTracerWrapper) MarkPrecompileFrame() {
+	if pt, ok := w.inner.(vm.PrecompileTracer); ok {
+		pt.MarkPrecompileFrame()
+	}
+}
+func (w *opaqueTracerWrapper) CaptureStepBegin(pc uint64, op vm.OpCode, energy uint64, scope *vm.ScopeContext, rData []byte, depth int) int {
+	if tp, ok := w.inner.(vm.TwoPhaseStepTracer); ok {
+		return tp.CaptureStepBegin(pc, op, energy, scope, rData, depth)
+	}
+	return -1
+}
+func (w *opaqueTracerWrapper) CaptureStepEnd(slot int, cost uint64, err error) {
+	if tp, ok := w.inner.(vm.TwoPhaseStepTracer); ok {
+		tp.CaptureStepEnd(slot, cost, err)
+	}
+}
+func (w *opaqueTracerWrapper) GetResult() (interface{}, error) {
+	return w.inner.GetResult()
+}
+
+// buildTracerWorkloadFixture builds a multi-frame contract workload exercising
+// arithmetic, memory, SLOAD/SSTORE, LOG1, DELEGATECALL, BALANCE, and SELFDESTRUCT.
+func buildTracerWorkloadFixture(t testing.TB, arithLoops int) (*state.StateDB, *state.DynamicProperties, tcommon.Address, tcommon.Address) {
+	t.Helper()
+	sdb, err := state.New(tcommon.Hash{}, state.NewDatabase(ethrawdb.NewMemoryDatabase()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dp := state.NewDynamicProperties()
+	owner := tcommon.Address{0x41, 0x10}
+	root := tcommon.Address{0x41, 0x20}
+	helper := tcommon.Address{0x41, 0x30}
+	suicider := tcommon.Address{0x41, 0x40}
+	beneficiary := tcommon.Address{0x41, 0x50}
+
+	sdb.CreateAccount(owner, corepb.AccountType_Normal)
+	sdb.AddBalance(owner, 100_000)
+	for _, a := range []tcommon.Address{root, helper, suicider} {
+		sdb.CreateAccount(a, corepb.AccountType_Contract)
+		sdb.AddBalance(a, 500)
+		sdb.SetContract(a, &contractpb.SmartContract{ContractAddress: a[:]})
+	}
+	sdb.CreateAccount(beneficiary, corepb.AccountType_Normal)
+
+	// Helper: SLOAD(0), ADD 1, SSTORE(0), BALANCE(owner), POP, LOG1, RETURN(0, 32)
+	var helperCode []byte
+	helperCode = append(helperCode,
+		byte(vm.PUSH1), 0x00, byte(vm.SLOAD),
+		byte(vm.PUSH1), 0x01, byte(vm.ADD),
+		byte(vm.DUP1), byte(vm.PUSH1), 0x00, byte(vm.SSTORE),
+		byte(vm.PUSH1), 0x00, byte(vm.MSTORE),
+		byte(vm.PUSH20),
+	)
+	helperCode = append(helperCode, owner[1:]...)
+	helperCode = append(helperCode,
+		byte(vm.BALANCE), byte(vm.POP),
+		byte(vm.PUSH1), 0xab, byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.LOG1),
+		byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+	)
+	sdb.SetCode(helper, helperCode)
+
+	// Suicider: SELFDESTRUCT(beneficiary)
+	var suicideCode []byte
+	suicideCode = append(suicideCode, byte(vm.PUSH20))
+	suicideCode = append(suicideCode, beneficiary[1:]...)
+	suicideCode = append(suicideCode, byte(vm.SELFDESTRUCT))
+	sdb.SetCode(suicider, suicideCode)
+
+	// Root: arithmetic loop, DELEGATECALL helper, CALL suicider, RETURN(0, 32)
+	var rootCode []byte
+	rootCode = append(rootCode, byte(vm.PUSH1), 0x01)
+	for i := 0; i < arithLoops; i++ {
+		rootCode = append(rootCode, byte(vm.PUSH1), 0x03, byte(vm.ADD), byte(vm.PUSH1), 0x01, byte(vm.XOR))
+	}
+	rootCode = append(rootCode, byte(vm.PUSH1), 0x00, byte(vm.MSTORE))
+	// DELEGATECALL(gas=200000, helper, 0, 4, 0, 32)
+	rootCode = append(rootCode,
+		byte(vm.PUSH1), 0x20,
+		byte(vm.PUSH1), 0x00,
+		byte(vm.PUSH1), 0x04,
+		byte(vm.PUSH1), 0x00,
+		byte(vm.PUSH20),
+	)
+	rootCode = append(rootCode, helper[1:]...)
+	rootCode = append(rootCode,
+		byte(vm.PUSH3), 0x03, 0x0d, 0x40,
+		byte(vm.DELEGATECALL), byte(vm.POP),
+	)
+	// CALL(gas=200000, suicider, 0, 0, 0, 0, 0)
+	rootCode = append(rootCode,
+		byte(vm.PUSH1), 0x00,
+		byte(vm.PUSH1), 0x00,
+		byte(vm.PUSH1), 0x00,
+		byte(vm.PUSH1), 0x00,
+		byte(vm.PUSH1), 0x00,
+		byte(vm.PUSH20),
+	)
+	rootCode = append(rootCode, suicider[1:]...)
+	rootCode = append(rootCode,
+		byte(vm.PUSH3), 0x03, 0x0d, 0x40,
+		byte(vm.CALL), byte(vm.POP),
+		byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+	)
+	sdb.SetCode(root, rootCode)
+	return sdb, dp, owner, root
+}
+
+// TestTracerStepCapabilityDifferentialParity verifies EXEC-05: capability-aware
+// built-in tracers produce byte-identical JSON compared to running the exact
+// same tracer through an opaque wrapper that forces full per-opcode snapshots.
+func TestTracerStepCapabilityDifferentialParity(t *testing.T) {
+	strPtr := func(s string) *string { return &s }
+	cases := []struct {
+		name string
+		cfg  *tracers.TraceConfig
+	}{
+		{"callTracer_default", &tracers.TraceConfig{Tracer: strPtr("callTracer")}},
+		{"callTracer_withLog", &tracers.TraceConfig{Tracer: strPtr("callTracer"), TracerConfig: json.RawMessage(`{"withLog":true}`)}},
+		{"4byteTracer", &tracers.TraceConfig{Tracer: strPtr("4byteTracer")}},
+		{"flatCallTracer_default", &tracers.TraceConfig{Tracer: strPtr("flatCallTracer")}},
+		{"prestateTracer_default", &tracers.TraceConfig{Tracer: strPtr("prestateTracer")}},
+		{"prestateTracer_diffMode", &tracers.TraceConfig{Tracer: strPtr("prestateTracer"), TracerConfig: json.RawMessage(`{"diffMode":true}`)}},
+		{"structLogger_allOn", &tracers.TraceConfig{EnableReturnData: true}},
+		{"structLogger_noStack", &tracers.TraceConfig{DisableStack: true}},
+		{"structLogger_noStorage", &tracers.TraceConfig{DisableStorage: true}},
+		{"structLogger_noStackNoStorage", &tracers.TraceConfig{DisableStack: true, DisableStorage: true}},
+		{"structLogger_allOff", &tracers.TraceConfig{DisableStack: true, DisableMemory: true, DisableStorage: true}},
+	}
+
+	input := []byte{0xa9, 0x05, 0x9c, 0xbb, 0x01, 0x02, 0x03, 0x04}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runOne := func(wrap bool) []byte {
+				sdb, dp, owner, root := buildTracerWorkloadFixture(t, 20)
+				tr, err := tracers.New(tc.cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var vmTracer vm.Tracer = tr
+				if wrap {
+					vmTracer = &opaqueTracerWrapper{inner: tr}
+				}
+				cfg := vm.NewTVMConfig(1, dp)
+				cfg.Tracer = vmTracer
+				evm := vm.NewTVM(sdb, dp, owner, 1, 1000, tcommon.Address{}, 1, cfg)
+				if _, _, err := evm.Call(owner, root, input, 5_000_000, 10); err != nil {
+					t.Fatalf("call failed: %v", err)
+				}
+				res, err := tr.GetResult()
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, err := json.Marshal(res)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return raw
+			}
+
+			fastJSON := runOne(false)
+			fullJSON := runOne(true)
+			if !bytes.Equal(fastJSON, fullJSON) {
+				t.Fatalf("JSON mismatch between capability-aware and full-step tracer:\nfast=%s\nfull=%s", fastJSON, fullJSON)
+			}
+		})
+	}
+}
+
+// BenchmarkTracersEXEC05 benchmarks callTracer, flatCallTracer, prestateTracer,
+// and StructLogger (default and disableStack+disableStorage) on a multi-frame
+// arithmetic + proxy + storage workload.
+func BenchmarkTracersEXEC05(b *testing.B) {
+	strPtr := func(s string) *string { return &s }
+	cases := []struct {
+		name string
+		cfg  *tracers.TraceConfig
+	}{
+		{"callTracer", &tracers.TraceConfig{Tracer: strPtr("callTracer")}},
+		{"flatCallTracer", &tracers.TraceConfig{Tracer: strPtr("flatCallTracer")}},
+		{"prestateTracer", &tracers.TraceConfig{Tracer: strPtr("prestateTracer")}},
+		{"structLogger_default", &tracers.TraceConfig{}},
+		{"structLogger_noStackNoStorage", &tracers.TraceConfig{DisableStack: true, DisableStorage: true, DisableMemory: true}},
+	}
+	input := []byte{0xa9, 0x05, 0x9c, 0xbb, 0x01, 0x02, 0x03, 0x04}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			sdb, dp, owner, root := buildTracerWorkloadFixture(b, 150)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				snap := sdb.Snapshot()
+				tr, err := tracers.New(tc.cfg)
+				if err != nil {
+					b.Fatal(err)
+				}
+				cfg := vm.NewTVMConfig(1, dp)
+				cfg.Tracer = tr
+				evm := vm.NewTVM(sdb, dp, owner, 1, 1000, tcommon.Address{}, 1, cfg)
+				if _, _, err := evm.Call(owner, root, input, 5_000_000, 10); err != nil {
+					b.Fatalf("call failed: %v", err)
+				}
+				if _, err := tr.GetResult(); err != nil {
+					b.Fatal(err)
+				}
+				vm.ReleaseTVM(evm)
+				sdb.RevertToSnapshot(snap)
+			}
+		})
 	}
 }

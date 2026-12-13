@@ -79,7 +79,11 @@ type TVM struct {
 	// spent outside the interpreter (precompiles and code deposit) is added at
 	// its charge site. It never participates in consensus or receipt building.
 	rawEnergyUsage uint64
-	pooled         bool
+	// contractStateSeq is incremented on every frame entry and ContractState
+	// mutation so leaf frames can safely reuse the ContractState loaded by
+	// updateContractEnergyFactor without a redundant StateDB read/unmarshal.
+	contractStateSeq uint64
+	pooled           bool
 }
 
 // tvmPool keeps the per-contract control plane (TVM + Interpreter) separate
@@ -141,6 +145,7 @@ func (tvm *TVM) rejectInternalTransactionsFrom(snapshot int) {
 }
 
 func (tvm *TVM) runContract(contract *Contract) ([]byte, error) {
+	tvm.contractStateSeq++
 	if !tvm.cfg.SkipInternalTransactions {
 		if contract.InternalTxHash.IsEmpty() {
 			contract.InternalTxHash = tvm.RootTxID
@@ -595,7 +600,7 @@ func (tvm *TVM) addBalanceLikeJava(addr tcommon.Address, value int64) error {
 // The caller checks its own balance first, matching Program.callToAddress's
 // early soft-failure path. Any account creation here is protected by the CALL
 // snapshot and is reverted by the caller on a later error.
-func (tvm *TVM) validateAndPrepareTRXEndowment(caller, addr tcommon.Address, value int64) error {
+func (tvm *TVM) validateAndPrepareTRXEndowment(caller, addr tcommon.Address, value int64, isPrecompile bool) error {
 	if caller == addr {
 		// Program.callToAddress catches the self-transfer validation failure as
 		// a BytecodeExecutionException before ALLOW_TVM_CONSTANTINOPLE. Only
@@ -606,7 +611,7 @@ func (tvm *TVM) validateAndPrepareTRXEndowment(caller, addr tcommon.Address, val
 		return ErrTransferFailed
 	}
 
-	if getPrecompile(addr, tvm.cfg, tvm.GenesisHash) != nil {
+	if isPrecompile {
 		return tvm.validatePrecompileEndowment(addr, value)
 	}
 
@@ -641,9 +646,6 @@ func (tvm *TVM) validateAndPrepareTRXEndowment(caller, addr tcommon.Address, val
 // handled separately by validateAndPrepareTRXEndowment, including the
 // Solidity059 account-creation gate.
 func (tvm *TVM) validatePrecompileEndowment(addr tcommon.Address, value int64) error {
-	if getPrecompile(addr, tvm.cfg, tvm.GenesisHash) == nil {
-		return nil
-	}
 	if !tvm.StateDB.AccountExists(addr) {
 		return ErrPrecompileTransferFailure
 	}
@@ -1197,13 +1199,14 @@ func (tvm *TVM) Call(caller, addr tcommon.Address, input []byte, energy uint64, 
 	logSnap := tvm.LogSnapshot()
 	internalTxSnap := tvm.InternalTransactionSnapshot()
 
+	p := getPrecompile(addr, tvm.cfg, tvm.GenesisHash)
 	if value > 0 {
 		if tvm.StateDB.GetBalance(caller) < value {
 			tvm.RevertLogs(logSnap)
 			tvm.StateDB.RevertToSnapshot(snap)
 			return nil, energy, ErrInsufficientBalance
 		}
-		if err := tvm.validateAndPrepareTRXEndowment(caller, addr, value); err != nil {
+		if err := tvm.validateAndPrepareTRXEndowment(caller, addr, value, p != nil); err != nil {
 			tvm.RevertLogs(logSnap)
 			tvm.StateDB.RevertToSnapshot(snap)
 			if errors.Is(err, ErrValidateForSmartContract) || errors.Is(err, ErrPrecompileTransferFailure) {
@@ -1219,7 +1222,7 @@ func (tvm *TVM) Call(caller, addr tcommon.Address, input []byte, energy uint64, 
 	}
 
 	// Check for precompiled contract
-	if p := getPrecompile(addr, tvm.cfg, tvm.GenesisHash); p != nil {
+	if p != nil {
 		ret, energyUsed, success, err := runPrecompile(tvm, CALL, p, caller, addr, input, energy)
 		if err != nil {
 			tvm.RevertLogs(logSnap)
@@ -1325,13 +1328,15 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 	logSnap := tvm.LogSnapshot()
 	internalTxSnap := tvm.InternalTransactionSnapshot()
 
+	p := getPrecompile(addr, tvm.cfg, tvm.GenesisHash)
+	isPrecompile := p != nil
 	if value > 0 {
 		if tvm.StateDB.GetBalance(caller) < value {
 			tvm.RevertLogs(logSnap)
 			tvm.StateDB.RevertToSnapshot(snap)
 			return nil, energy, ErrInsufficientBalance
 		}
-		if err := tvm.validateAndPrepareTRXEndowment(caller, addr, value); err != nil {
+		if err := tvm.validateAndPrepareTRXEndowment(caller, addr, value, isPrecompile); err != nil {
 			tvm.RevertLogs(logSnap)
 			tvm.StateDB.RevertToSnapshot(snap)
 			if errors.Is(err, ErrValidateForSmartContract) || errors.Is(err, ErrPrecompileTransferFailure) {
@@ -1346,7 +1351,7 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 		tvm.StateDB.AddBalance(addr, value)
 	}
 	if tokenValue > 0 && tokenID > 0 {
-		if getPrecompile(addr, tvm.cfg, tvm.GenesisHash) == nil {
+		if !isPrecompile {
 			tvm.maybeCreateNormalAccountForValueTransfer(addr)
 		}
 		if tvm.StateDB.GetTRC10Balance(caller, tokenID) < tokenValue {
@@ -1378,7 +1383,7 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 			// → spend-all) instead of the swallowed ErrInsufficientBalance.
 			// Plain-contract/plain-address targets are pre-created above only
 			// after Solidity059. Legacy calls can therefore reach this branch.
-			if getPrecompile(addr, tvm.cfg, tvm.GenesisHash) != nil {
+			if isPrecompile {
 				tvm.RevertLogs(logSnap)
 				tvm.StateDB.RevertToSnapshot(snap)
 				return nil, 0, ErrPrecompileTransferFailure
@@ -1398,7 +1403,7 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 				reason: "Validate InternalTransfer error, no ToAccount. And not allowed to create account in smart contract.",
 			}
 		}
-		if getPrecompile(addr, tvm.cfg, tvm.GenesisHash) == nil && tvm.StateDB.GetTRC10Balance(addr, tokenID) > math.MaxInt64-tokenValue {
+		if !isPrecompile && tvm.StateDB.GetTRC10Balance(addr, tokenID) > math.MaxInt64-tokenValue {
 			tvm.RevertLogs(logSnap)
 			tvm.StateDB.RevertToSnapshot(snap)
 			if !tvm.cfg.Constantinople {
@@ -1414,7 +1419,7 @@ func (tvm *TVM) CallToken(caller, addr tcommon.Address, input []byte, energy uin
 	}
 
 	// Check for precompiled contract
-	if p := getPrecompile(addr, tvm.cfg, tvm.GenesisHash); p != nil {
+	if p != nil {
 		ret, energyUsed, success, err := runPrecompile(tvm, CALLTOKEN, p, caller, addr, input, energy)
 		if err != nil {
 			tvm.RevertLogs(logSnap)
@@ -1606,7 +1611,7 @@ func (tvm *TVM) CallCode(caller, context, addr tcommon.Address, input []byte, en
 
 func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, input []byte, energy uint64, value int64, internalValue int64) (data []byte, leftover uint64, outErr error) {
 	if tracer := tvm.cfg.Tracer; tracer != nil {
-		tvm.captureFrameStart(tracer, op, caller, addr, false, input, energy, value)
+		tvm.captureFrameStart(tracer, op, context, addr, false, input, energy, internalValue)
 		defer func() { tvm.captureFrameEnd(tracer, data, energy-leftover, outErr) }()
 	}
 	if tvm.Depth > maxCallDepth {

@@ -355,7 +355,7 @@ func TestBaseEnergyInlineDispatchExhaustiveParity(t *testing.T) {
 		byte(PUSH1), 0, byte(PUSH1), 0xff, byte(JUMPI), // not taken, invalid dest 0xff ignored
 		byte(PUSH1), 1, byte(PUSH1), 11, byte(JUMPI), // taken -> pc=11
 		0xfe,
-		byte(JUMPDEST), // pc=11
+		byte(JUMPDEST),              // pc=11
 		byte(PUSH1), 16, byte(JUMP), // -> pc=16
 		0xfe,
 		byte(JUMPDEST), // pc=16
@@ -1933,4 +1933,66 @@ func TestTopLevelTransferFailedViaCallTokenKeepsRemainingEnergy(t *testing.T) {
 	if used := energyLimit - left; used >= 20_000 {
 		t.Fatalf("transfer failure energy used = %d, want actual execution cost only", used)
 	}
+}
+
+// BenchmarkInterpreterDynamicEnergyPenalizedEXEC06 benchmarks an arithmetic
+// loop executing under a 2.2x dynamic-energy penalty (factor = 22_000),
+// comparing the inline runDynamicEnergy fast loop against the generic loop.
+func BenchmarkInterpreterDynamicEnergyPenalizedEXEC06(b *testing.B) {
+	// Sum 1..500 in a tight TVM loop (~6,000 inline opcodes).
+	code := []byte{
+		byte(PUSH0),             // sum = 0
+		byte(PUSH2), 0x01, 0xf4, // i = 500
+		// pc=4: JUMPDEST
+		byte(JUMPDEST),
+		byte(DUP1), byte(ISZERO), byte(PUSH1), 0x15, byte(JUMPI),
+		byte(SWAP1), byte(DUP2), byte(ADD), byte(SWAP1),
+		byte(PUSH1), 0x01, byte(SWAP1), byte(SUB),
+		byte(PUSH1), 0x04, byte(JUMP),
+		// pc=21: JUMPDEST
+		byte(JUMPDEST),
+		byte(POP), byte(POP), byte(STOP),
+	}
+
+	runBench := func(b *testing.B, forceGeneral bool) {
+		tvmBase, sdb, dp := newTestTVMWithDB(b)
+		ReleaseTVM(tvmBase)
+		dp.SetAllowDynamicEnergy(true)
+		dp.SetCurrentCycleNumber(5)
+		dp.SetDynamicEnergyThreshold(1_000_000_000)
+		dp.SetDynamicEnergyIncreaseFactor(2_000)
+		dp.SetDynamicEnergyMaxFactor(34_000)
+
+		addr := tcommon.Address{0x41, 0xf1}
+		sdb.CreateAccount(addr, 2)
+		sdb.SetCode(addr, code)
+		cs := types.NewContractState(5)
+		cs.SetEnergyFactor(12_000) // effective factor = 22_000 (2.2x)
+		_ = sdb.WriteContractState(addr, cs)
+
+		cfg := TVMConfig{
+			DynamicEnergy:  true,
+			Shanghai:       true,
+			Constantinople: true,
+		}
+		if forceGeneral {
+			cfg.Tracer = noopParityTracer{}
+		}
+		caller := tcommon.Address{0x41, 0x01}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			snap := sdb.Snapshot()
+			tvm := NewTVM(sdb, dp, caller, 60_000_000, 1_700_000_000_000, tcommon.Address{}, 1, cfg)
+			if _, _, err := tvm.Call(caller, addr, nil, 1_000_000, 0); err != nil {
+				b.Fatal(err)
+			}
+			ReleaseTVM(tvm)
+			sdb.RevertToSnapshot(snap)
+		}
+	}
+
+	b.Run("fast_runDynamicEnergy", func(b *testing.B) { runBench(b, false) })
+	b.Run("generic_loop_ref", func(b *testing.B) { runBench(b, true) })
 }

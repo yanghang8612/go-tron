@@ -16,8 +16,16 @@ import (
 //
 // Mirrors java-tron Program.updateContextContractFactor.
 func updateContractEnergyFactor(tvm *TVM, addr tcommon.Address) int64 {
-	if tvm.StateDB == nil {
-		return types.DynamicEnergyFactorDecimal
+	factor, _ := updateContractEnergyFactorWithState(tvm, addr)
+	return factor
+}
+
+func updateContractEnergyFactorWithState(tvm *TVM, addr tcommon.Address) (int64, *types.ContractState) {
+	if tvm != nil {
+		tvm.contractStateSeq++
+	}
+	if tvm == nil || tvm.StateDB == nil {
+		return types.DynamicEnergyFactorDecimal, nil
 	}
 	// Read the dynamic properties from the wired tvm.DynProps, NOT from
 	// tvm.StateDB.DynamicProperties(): the production block-execution path
@@ -30,15 +38,17 @@ func updateContractEnergyFactor(tvm *TVM, addr tcommon.Address) int64 {
 	// Every other VM site already uses tvm.DynProps.
 	dp := tvm.DynProps
 	if dp == nil {
-		return types.DynamicEnergyFactorDecimal
+		return types.DynamicEnergyFactorDecimal, nil
 	}
 	currentCycle := dp.CurrentCycleNumber()
 
 	cs := tvm.StateDB.ReadContractState(addr)
 	if cs == nil {
 		cs = types.NewContractState(currentCycle)
-		_ = tvm.StateDB.WriteContractState(addr, cs)
-		return types.DynamicEnergyFactorDecimal
+		if err := tvm.StateDB.WriteContractState(addr, cs); err != nil {
+			return types.DynamicEnergyFactorDecimal, nil
+		}
+		return types.DynamicEnergyFactorDecimal, cs
 	}
 
 	threshold := dp.DynamicEnergyThreshold()
@@ -48,7 +58,7 @@ func updateContractEnergyFactor(tvm *TVM, addr tcommon.Address) int64 {
 	if cs.CatchUpToCycle(currentCycle, threshold, increaseFactor, maxFactor, dp.AllowStrictMath()) {
 		_ = tvm.StateDB.WriteContractState(addr, cs)
 	}
-	return cs.EnergyFactor() + types.DynamicEnergyFactorDecimal
+	return cs.EnergyFactor() + types.DynamicEnergyFactorDecimal, cs
 }
 
 // recordContractEnergyUsage adds rawUsage (the pre-factor base energy
@@ -56,22 +66,36 @@ func updateContractEnergyFactor(tvm *TVM, addr tcommon.Address) int64 {
 // counter compared against DynamicEnergyThreshold at the next catch-up
 // call; the scaled (post-factor) usage is not what drives the feedback.
 func recordContractEnergyUsage(tvm *TVM, addr tcommon.Address, rawUsage int64) {
-	if tvm.StateDB == nil || rawUsage <= 0 {
+	recordContractEnergyUsageCached(tvm, addr, rawUsage, nil, 0)
+}
+
+// recordContractEnergyUsageCached reuses the ContractState loaded by
+// updateContractEnergyFactor for leaf frames where no nested frame or
+// contract-state write intervened (tvm.contractStateSeq == entrySeq), avoiding
+// a second StateDB read and protobuf unmarshal.
+func recordContractEnergyUsageCached(tvm *TVM, addr tcommon.Address, rawUsage int64, cached *types.ContractState, entrySeq uint64) {
+	if tvm == nil || tvm.StateDB == nil || rawUsage <= 0 {
 		return
 	}
-	cs := tvm.StateDB.ReadContractState(addr)
-	if cs == nil {
-		// Same dp source as updateContractEnergyFactor: the wired tvm.DynProps,
-		// not the production-nil StateDB.DynamicProperties().
-		dp := tvm.DynProps
-		var cycle int64
-		if dp != nil {
-			cycle = dp.CurrentCycleNumber()
+	var cs *types.ContractState
+	if cached != nil && tvm.contractStateSeq == entrySeq {
+		cs = cached
+	} else {
+		cs = tvm.StateDB.ReadContractState(addr)
+		if cs == nil {
+			// Same dp source as updateContractEnergyFactor: the wired tvm.DynProps,
+			// not the production-nil StateDB.DynamicProperties().
+			dp := tvm.DynProps
+			var cycle int64
+			if dp != nil {
+				cycle = dp.CurrentCycleNumber()
+			}
+			cs = types.NewContractState(cycle)
 		}
-		cs = types.NewContractState(cycle)
 	}
 	cs.AddEnergyUsage(rawUsage)
 	_ = tvm.StateDB.WriteContractState(addr, cs)
+	tvm.contractStateSeq++
 }
 
 // applyDynamicEnergyPenalty returns the penalty (additional cost) to

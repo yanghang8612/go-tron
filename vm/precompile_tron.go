@@ -58,31 +58,59 @@ func recoverTronAddr(sig, hash []byte) (tcommon.Address, bool) {
 
 // ── ABI decoding helpers ──────────────────────────────────────────────────────
 
+// parseByteOffset reads a uint64 ABI byte offset word and returns -1 if it
+// exceeds len(data), preventing signed-int truncation/overflow on untrusted input.
+func parseByteOffset(data []byte, wordPos int) int {
+	raw := parseUint64FromWord(data, wordPos)
+	if raw > uint64(len(data)) {
+		return -1
+	}
+	return int(raw)
+}
+
 // parseBytesArray decodes a `bytes[]` ABI-encoded at byteOffset within data.
 // The encoding follows standard Solidity ABI: length word, then per-element
 // relative offsets, then element (length, data) pairs.
-func parseBytesArray(data []byte, byteOffset int) [][]byte {
-	if byteOffset+32 > len(data) {
+func parseBytesArray(data []byte, byteOffset, maxCount int) [][]byte {
+	if maxCount <= 0 || byteOffset < 0 || byteOffset > len(data)-32 {
 		return nil
 	}
-	count := int(parseUint64FromWord(data, byteOffset))
-	if count <= 0 || count > 256 {
+	countRaw := parseUint64FromWord(data, byteOffset)
+	if countRaw == 0 || countRaw > uint64(maxCount) {
 		return nil
 	}
+	count := int(countRaw)
 	result := make([][]byte, count)
+	basePos := byteOffset + 32
+	rem := len(data) - basePos
+	maxElemLen := uint64(len(data)) + 65
 	for i := 0; i < count; i++ {
-		// relative offset (in bytes) to element i, from position byteOffset+32
-		relOff := int(parseUint64FromWord(data, byteOffset+32*(1+i)))
-		// absolute position of element's length word
-		lenPos := byteOffset + 32 + relOff
-		if lenPos+32 > len(data) {
+		if i >= rem/32 {
 			result[i] = nil
 			continue
 		}
-		elemLen := int(parseUint64FromWord(data, lenPos))
+		offsetPos := basePos + 32*i
+		// relative offset (in bytes) to element i, from position byteOffset+32
+		relOffRaw := parseUint64FromWord(data, offsetPos)
+		if relOffRaw > uint64(rem) {
+			result[i] = nil
+			continue
+		}
+		// absolute position of element's length word
+		lenPos := basePos + int(relOffRaw)
+		if lenPos < 0 || lenPos > len(data)-32 {
+			result[i] = nil
+			continue
+		}
+		elemLenRaw := parseUint64FromWord(data, lenPos)
+		if elemLenRaw > maxElemLen {
+			result[i] = nil
+			continue
+		}
+		elemLen := int(elemLenRaw)
 		dataPos := lenPos + 32
 		elem := make([]byte, elemLen)
-		if dataPos < len(data) {
+		if dataPos >= 0 && dataPos < len(data) {
 			copy(elem, data[dataPos:])
 		}
 		result[i] = elem
@@ -92,17 +120,23 @@ func parseBytesArray(data []byte, byteOffset int) [][]byte {
 
 // parseAddressArray decodes an `address[]` ABI-encoded at byteOffset within data.
 // Each address is a 32-byte word with the last 20 bytes containing the address body.
-func parseAddressArray(data []byte, byteOffset int) []tcommon.Address {
-	if byteOffset+32 > len(data) {
+func parseAddressArray(data []byte, byteOffset, maxCount int) []tcommon.Address {
+	if maxCount <= 0 || byteOffset < 0 || byteOffset > len(data)-32 {
 		return nil
 	}
-	count := int(parseUint64FromWord(data, byteOffset))
-	if count <= 0 || count > 256 {
+	countRaw := parseUint64FromWord(data, byteOffset)
+	if countRaw == 0 || countRaw > uint64(maxCount) {
+		return nil
+	}
+	count := int(countRaw)
+	basePos := byteOffset + 32
+	rem := len(data) - basePos
+	if count > rem/32 {
 		return nil
 	}
 	result := make([]tcommon.Address, count)
 	for i := 0; i < count; i++ {
-		word := parseWord32(data, byteOffset+32*(1+i))
+		word := parseWord32(data, basePos+32*i)
 		result[i] = tronAddrFromWord(word)
 	}
 	return result
@@ -290,11 +324,6 @@ func (c *batchValidateSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 	// word[0]: hash
 	hash := parseWord32(input, 0)
 
-	// word[1]: byte offset to sigs array
-	sigsOffset := int(parseUint64FromWord(input, 32))
-	// word[2]: byte offset to addrs array
-	addrsOffset := int(parseUint64FromWord(input, 64))
-
 	var sigs, addrs [][]byte
 	if tvm != nil && tvm.cfg.SelfdestructRestrict {
 		// java reads the size by WORD INDEX (words[words[1|2].intValueSafe()/32]).
@@ -326,8 +355,11 @@ func (c *batchValidateSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 			return make([]byte, 32), true, nil
 		}
 	} else {
-		sigs = parseBytesArray(input, sigsOffset)
-		addrs = addrWordsToBytes(parseAddressArray(input, addrsOffset))
+		// word[1]: byte offset to sigs array; word[2]: byte offset to addrs array
+		sigsOffset := parseByteOffset(input, 32)
+		addrsOffset := parseByteOffset(input, 64)
+		sigs = parseBytesArray(input, sigsOffset, maxBatchSignSize)
+		addrs = addrWordsToBytes(parseAddressArray(input, addrsOffset, maxBatchSignSize))
 	}
 
 	if len(sigs) == 0 || len(sigs) > maxBatchSignSize || len(sigs) != len(addrs) {
@@ -455,8 +487,6 @@ func (c *validateMultiSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 	permID, _ := wordIntValueSafe(input, 1) // word[1] in bounds (len >= 128 above)
 	// word[2]: 32-byte message data (to be included in the signed hash)
 	msgData := parseWord32(input, 64)
-	// word[3]: byte offset to sigs array
-	sigsOffset := int(parseUint64FromWord(input, 96))
 
 	// Compute what was signed: SHA256(ownerAddr(21) || permID(4 BE) || msgData(32))
 	var combine [21 + 4 + 32]byte
@@ -494,7 +524,9 @@ func (c *validateMultiSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 			return nil, false, ErrPrecompileUnknown
 		}
 	} else {
-		sigs = parseBytesArray(input, sigsOffset)
+		// word[3]: byte offset to sigs array
+		sigsOffset := parseByteOffset(input, 96)
+		sigs = parseBytesArray(input, sigsOffset, maxMultiSignSize)
 	}
 	if len(sigs) == 0 || len(sigs) > maxMultiSignSize {
 		return falseResult, true, nil
@@ -597,8 +629,8 @@ func permissionWeight(perm *corepb.Permission, addr tcommon.Address) int64 {
 // ── 0x01000001–0x01000004 Shielded token precompiles ─────────────────────────
 
 const (
-	shieldedTreeWidth                        = uint64(1) << 32
-	shieldedTRC20NileActivationBlock         = 6_360_101
+	shieldedTreeWidth                         = uint64(1) << 32
+	shieldedTRC20NileActivationBlock          = 6_360_101
 	shieldedTRC20NileValueBalanceCutoverBlock = 7_000_000
 )
 
