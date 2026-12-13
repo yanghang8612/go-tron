@@ -9524,3 +9524,197 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		}
 	})
 }
+
+// P2-R21-02 + P2-R21-03 + P2-R21-06:
+//   - Pending AND durable tx/info/receipt lookups resolve non-canonical unknown-field
+//     transactions under their canonical Java hash, return normalized protobuf bytes,
+//     and populate canonical info.Id (including GetTransactionInfoByBlockNum).
+//   - balanceTraceBlock & blockBalanceIdentifier use CanonicalJavaBlockHash on
+//     nonminimal/reordered BlockHeaders (GetBlockBalanceTrace + GetAccountBalance).
+//   - GetLogsContext with Filter.BlockHash uses typed isNotFoundError (NOT string matching),
+//     propagating untyped storage errors whose text happens to contain "block not found".
+func TestTronBackend_Round22CanonicalTxHeaderAndGetLogsNotFound(t *testing.T) {
+	const (
+		ncTxHex          = "0a087002f80101f00102"
+		wantNormTxRawHex = "7002f00102f80101"
+		wantNCTxIDHex    = "957d1274e792606da4d0b4fae3cae18fadff6dc379e24532d9618c722d608103"
+		ncHdrHex         = "0a093805f80101f0018200"
+		wantCanonBlkID   = "0000000000000005767e6585c9f4bc432c5e33fcf4e454cb385bbc3dc4da25b3"
+	)
+
+	mem := ethrawdb.NewMemoryDatabase()
+	intercept := &auditInterceptKV{Database: mem}
+	sdb := state.NewDatabase(intercept)
+	owner := testProcessorAddr(1)
+	witness := testProcessorAddr(2)
+	_, _, err := SetupGenesisBlock(intercept, &params.Genesis{
+		Config:    params.MainnetChainConfig,
+		Timestamp: 0,
+		Accounts:  []params.GenesisAccount{{Address: owner, Balance: 50_000_000}},
+		Witnesses: []params.GenesisWitness{{Address: witness, VoteCount: 100}},
+	})
+	if err != nil {
+		t.Fatalf("SetupGenesisBlock: %v", err)
+	}
+	bc, err := NewBlockChain(intercept, sdb, params.MainnetChainConfig)
+	if err != nil {
+		t.Fatalf("NewBlockChain: %v", err)
+	}
+	defer bc.Close()
+	for n := int64(1); n <= 5; n++ {
+		blk := makeSignedBlockForAuditTest(t, n, n*3000, bc.CurrentBlock().Hash(), witness)
+		if err := bc.InsertBlock(blk); err != nil {
+			t.Fatalf("InsertBlock(%d): %v", n, err)
+		}
+	}
+
+	// Replace block 5's stored body with a block carrying nonminimal/reordered BlockHeader
+	// (0a093805f80101f0018200) AND non-canonical tx (0a087002f80101f00102) + compact TransactionInfo
+	// (empty Id so canonical ID population is exercised!).
+	ncHdrBytes, _ := hex.DecodeString(ncHdrHex)
+	var ncHdr corepb.BlockHeader
+	if err := proto.Unmarshal(ncHdrBytes, &ncHdr); err != nil {
+		t.Fatalf("unmarshal ncHdr: %v", err)
+	}
+	ncTxBytes, _ := hex.DecodeString(ncTxHex)
+	var ncTx corepb.Transaction
+	if err := proto.Unmarshal(ncTxBytes, &ncTx); err != nil {
+		t.Fatalf("unmarshal ncTx: %v", err)
+	}
+	ncBlock := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader:  &ncHdr,
+		Transactions: []*corepb.Transaction{&ncTx},
+	})
+	canonBlkHash := tcommon.HexToHash(wantCanonBlkID)
+	canonTxHash := tcommon.HexToHash(wantNCTxIDHex)
+	if types.CanonicalJavaBlockHash(ncBlock) != canonBlkHash {
+		t.Fatalf("CanonicalJavaBlockHash = %x, want %s", types.CanonicalJavaBlockHash(ncBlock), wantCanonBlkID)
+	}
+	if ncBlock.Hash() == canonBlkHash {
+		t.Fatal("expected nonminimal BlockHeader to have distinct Go vs Java hash")
+	}
+
+	if err := rawdb.WriteBlock(mem, ncBlock); err != nil {
+		t.Fatalf("WriteBlock(ncBlock): %v", err)
+	}
+	if err := rawdb.WriteTransactionInfosByBlock(mem, 5, []*corepb.TransactionInfo{{
+		BlockNumber: 5,
+		Fee:         42,
+	}}); err != nil {
+		t.Fatalf("WriteTransactionInfosByBlock(5): %v", err)
+	}
+	if err := rawdb.WriteBlockBalanceTrace(mem, 5, &contractpb.BlockBalanceTrace{
+		BlockIdentifier: &contractpb.BlockBalanceTrace_BlockIdentifier{
+			Number: 5,
+			Hash:   canonBlkHash[:],
+		},
+	}); err != nil {
+		t.Fatalf("WriteBlockBalanceTrace(5): %v", err)
+	}
+
+	backend := NewTronBackend(bc, nil)
+
+	assertResolvedTx := func(label string) {
+		t.Helper()
+		gotTx, err := backend.GetTransactionByID(canonTxHash)
+		if err != nil || gotTx == nil {
+			t.Fatalf("P2-R21-02 %s GetTransactionByID = (%v, %v)", label, gotTx, err)
+		}
+		gotRaw, _ := proto.Marshal(gotTx.GetRawData())
+		if hex.EncodeToString(gotRaw) != wantNormTxRawHex {
+			t.Fatalf("P2-R21-02 %s GetTransactionByID raw = %x, want %s", label, gotRaw, wantNormTxRawHex)
+		}
+		gotInfo, err := backend.GetTransactionInfoByID(canonTxHash)
+		if err != nil || gotInfo == nil || !bytes.Equal(gotInfo.GetId(), canonTxHash[:]) || gotInfo.GetFee() != 42 {
+			t.Fatalf("P2-R21-02 %s GetTransactionInfoByID = (%+v, %v), want id=%s fee=42", label, gotInfo, err, wantNCTxIDHex)
+		}
+		rcptInfo, rcptTx, rcptBlk, rcptIdx, _, err := backend.GetTransactionReceiptData(canonTxHash)
+		if err != nil || rcptInfo == nil || rcptTx == nil || rcptBlk == nil || rcptIdx != 0 || !bytes.Equal(rcptInfo.GetId(), canonTxHash[:]) {
+			t.Fatalf("P2-R21-02 %s GetTransactionReceiptData = (%+v, %+v, idx=%d, err=%v)", label, rcptInfo, rcptTx, rcptIdx, err)
+		}
+		rcptRaw, _ := proto.Marshal(rcptTx.GetRawData())
+		if hex.EncodeToString(rcptRaw) != wantNormTxRawHex {
+			t.Fatalf("P2-R21-02 %s GetTransactionReceiptData tx raw = %x, want %s", label, rcptRaw, wantNormTxRawHex)
+		}
+	}
+
+	// 1a. P2-R21-02 pending tx index path (no durable tx index yet).
+	bc.pendingTxIndex.mu.Lock()
+	if bc.pendingTxIndex.txBlock == nil {
+		bc.pendingTxIndex.txBlock = make(map[tcommon.Hash]uint64)
+	}
+	bc.pendingTxIndex.txBlock[canonTxHash] = 5
+	bc.pendingTxIndex.mu.Unlock()
+	assertResolvedTx("pending")
+
+	// 1b. P2-R21-02 durable hot tx index path (removed from pendingTxIndex).
+	bc.pendingTxIndex.mu.Lock()
+	delete(bc.pendingTxIndex.txBlock, canonTxHash)
+	bc.pendingTxIndex.mu.Unlock()
+	if err := rawdb.WriteTransactionIndex(mem, canonTxHash[:], 5); err != nil {
+		t.Fatalf("WriteTransactionIndex: %v", err)
+	}
+	assertResolvedTx("durable")
+
+	infosByBlk, err := backend.GetTransactionInfoByBlockNum(5)
+	if err != nil || len(infosByBlk) != 1 || !bytes.Equal(infosByBlk[0].GetId(), canonTxHash[:]) {
+		t.Fatalf("P2-R21-02 GetTransactionInfoByBlockNum(5) = (%+v, %v), want canonical id %s", infosByBlk, err, wantNCTxIDHex)
+	}
+
+	// 2. P2-R21-03: GetBlockBalanceTrace + blockBalanceIdentifier accept canonical Java BlockID
+	// (whether stored trace carries canonical Java hash OR rawdb's Go block.Hash()), normalize
+	// returned BlockIdentifier.Hash to canonical Java BlockID, and reject non-canonical Go input.
+	traceResp, err := backend.GetBlockBalanceTrace(&contractpb.BlockBalanceTrace_BlockIdentifier{
+		Number: 5,
+		Hash:   canonBlkHash[:],
+	})
+	if err != nil || traceResp == nil || !bytes.Equal(traceResp.GetBlockIdentifier().GetHash(), canonBlkHash[:]) {
+		t.Fatalf("P2-R21-03 GetBlockBalanceTrace(stored canon) = (%+v, %v), want hash %s", traceResp, err, wantCanonBlkID)
+	}
+	// Also test when rawdb stored Go's ncBlock.Hash() (as produced by BlockChain.InsertBlock):
+	// GetBlockBalanceTrace MUST still return canonical Java BlockID in BlockIdentifier.Hash!
+	if err := rawdb.WriteBlockBalanceTrace(mem, 5, &contractpb.BlockBalanceTrace{
+		BlockIdentifier: &contractpb.BlockBalanceTrace_BlockIdentifier{
+			Number: 5,
+			Hash:   ncBlock.Hash().Bytes(),
+		},
+	}); err != nil {
+		t.Fatalf("WriteBlockBalanceTrace(5, go hash): %v", err)
+	}
+	traceRespGoStored, err := backend.GetBlockBalanceTrace(&contractpb.BlockBalanceTrace_BlockIdentifier{
+		Number: 5,
+		Hash:   canonBlkHash[:],
+	})
+	if err != nil || traceRespGoStored == nil || !bytes.Equal(traceRespGoStored.GetBlockIdentifier().GetHash(), canonBlkHash[:]) {
+		t.Fatalf("P2-R21-03 GetBlockBalanceTrace(stored go hash) = (%+v, %v), want canonical hash %s", traceRespGoStored, err, wantCanonBlkID)
+	}
+	if _, err := backend.GetBlockBalanceTrace(&contractpb.BlockBalanceTrace_BlockIdentifier{
+		Number: 5,
+		Hash:   ncBlock.Hash().Bytes(),
+	}); err == nil || !strings.Contains(err.Error(), "number and hash do not match") {
+		t.Fatalf("P2-R21-03 GetBlockBalanceTrace(non-canon Go hash) = %v, want mismatch error", err)
+	}
+	if gotID := blockBalanceIdentifier(ncBlock); gotID == nil || !bytes.Equal(gotID.GetHash(), canonBlkHash[:]) {
+		t.Fatalf("P2-R21-03 blockBalanceIdentifier = %+v, want hash %s", gotID, wantCanonBlkID)
+	}
+
+	// 3. P2-R21-06: GetLogsContext with Filter.BlockHash returns empty logs ONLY on typed notFoundError,
+	// and propagates untyped storage errors whose text happens to contain "block not found".
+	missingHash := tcommon.HexToHash("0000000000000099aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	if logs, err := backend.GetLogsContext(context.Background(), jsonrpc.LogFilter{BlockHash: &missingHash}); err != nil || len(logs) != 0 {
+		t.Fatalf("P2-R21-06 GetLogsContext(missing hash) = (%+v, %v), want ([], nil)", logs, err)
+	}
+	blk4, err := backend.GetBlockByNumber(4)
+	if err != nil || blk4 == nil {
+		t.Fatalf("GetBlockByNumber(4): (%v, %v)", blk4, err)
+	}
+	blk4Hash := blk4.Hash()
+	untypedStorageErr := errors.New("storage: block not found in corrupt segment")
+	intercept.onGet = func(_ []byte, _ rawdb.PhysicalKeyFamily) error {
+		return untypedStorageErr
+	}
+	defer func() { intercept.onGet = nil }()
+	if logs, err := backend.GetLogsContext(context.Background(), jsonrpc.LogFilter{BlockHash: &blk4Hash}); !errors.Is(err, untypedStorageErr) {
+		t.Fatalf("P2-R21-06 GetLogsContext(untyped 'block not found' storage err) = (%+v, %v), want %v", logs, err, untypedStorageErr)
+	}
+}

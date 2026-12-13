@@ -714,8 +714,8 @@ func (api *API) broadcastTransaction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tx := types.NewTransactionFromPB(pbTx)
-	txID := tx.Hash().Hex()
+	tx := types.NormalizeJavaTransaction(types.NewTransactionFromPB(pbTx))
+	txID := types.CanonicalJavaTransactionHash(tx).Hex()
 
 	// Validate business logic synchronously (mirrors java-tron Wallet#broadcastTransaction).
 	// ValidateTransaction returns nil for unsupported contract types (no blocking).
@@ -1898,6 +1898,74 @@ func decodeWTF8ObjectKey(k string) string {
 	return sb.String()
 }
 
+func writeCompactJSONUTF16String(sb *strings.Builder, units []uint16) {
+	sb.WriteByte('"')
+	for i := 0; i < len(units); i++ {
+		u := units[i]
+		if u < utf8.RuneSelf {
+			switch u {
+			case '"':
+				sb.WriteString(`\"`)
+			case '\\':
+				sb.WriteString(`\\`)
+			case '\b':
+				sb.WriteString(`\b`)
+			case '\f':
+				sb.WriteString(`\f`)
+			case '\n':
+				sb.WriteString(`\n`)
+			case '\r':
+				sb.WriteString(`\r`)
+			case '\t':
+				sb.WriteString(`\t`)
+			default:
+				if u < 0x20 {
+					fmt.Fprintf(sb, `\u%04X`, u)
+				} else {
+					sb.WriteByte(byte(u))
+				}
+			}
+			continue
+		}
+		if u >= 0xD800 && u <= 0xDBFF && i+1 < len(units) && units[i+1] >= 0xDC00 && units[i+1] <= 0xDFFF {
+			sb.WriteRune(utf16.DecodeRune(rune(u), rune(units[i+1])))
+			i++
+			continue
+		}
+		if u >= 0xD800 && u <= 0xDFFF {
+			fmt.Fprintf(sb, `\u%04X`, u)
+			continue
+		}
+		sb.WriteRune(rune(u))
+	}
+	sb.WriteByte('"')
+}
+
+// stringifiedJSONBytes returns a jString node's text as UTF-8 bytes while
+// preserving any unpaired UTF-16 surrogates as JSON \uXXXX escapes so nested
+// stringified-container parsing retains original surrogate code units (P2-R21-04).
+func (n *javaJSONNode) stringifiedJSONBytes() []byte {
+	if n.utf16Units == nil {
+		return []byte(n.str)
+	}
+	var sb strings.Builder
+	sb.Grow(len(n.str) + 8)
+	for i := 0; i < len(n.utf16Units); i++ {
+		u := n.utf16Units[i]
+		if u >= 0xD800 && u <= 0xDBFF && i+1 < len(n.utf16Units) && n.utf16Units[i+1] >= 0xDC00 && n.utf16Units[i+1] <= 0xDFFF {
+			sb.WriteRune(utf16.DecodeRune(rune(u), rune(n.utf16Units[i+1])))
+			i++
+			continue
+		}
+		if u >= 0xD800 && u <= 0xDFFF {
+			fmt.Fprintf(&sb, `\u%04X`, u)
+			continue
+		}
+		sb.WriteRune(rune(u))
+	}
+	return []byte(sb.String())
+}
+
 func (n *javaJSONNode) writeCompactJSON(sb *strings.Builder) {
 	if n == nil {
 		sb.WriteString("null")
@@ -1915,7 +1983,11 @@ func (n *javaJSONNode) writeCompactJSON(sb *strings.Builder) {
 	case jNumber:
 		sb.WriteString(n.canonicalNumberText())
 	case jString:
-		writeCompactJSONString(sb, n.str)
+		if n.utf16Units != nil {
+			writeCompactJSONUTF16String(sb, n.utf16Units)
+		} else {
+			writeCompactJSONString(sb, n.str)
+		}
 	case jArray:
 		sb.WriteByte('[')
 		for i, el := range n.elems {
@@ -5465,17 +5537,18 @@ type orderedProtoMapEntry struct {
 }
 
 type javaJsonFormatTokenizer struct {
-	src         string
-	pos         int
-	linePos     int
-	line        int
-	col         int
-	prevLine    int
-	prevCol     int
-	cur         string
-	depth       int
-	tokenCount  int
-	orderedMaps map[protoreflect.FullName][]orderedProtoMapEntry
+	src           string
+	pos           int
+	linePos       int
+	line          int
+	col           int
+	prevLine      int
+	prevCol       int
+	cur           string
+	depth         int
+	tokenCount    int
+	orderedMaps   map[protoreflect.FullName][]orderedProtoMapEntry
+	orderedMapIdx map[protoreflect.FullName]map[any]int
 }
 
 func newJavaJsonFormatTokenizer(raw []byte) (*javaJsonFormatTokenizer, error) {
@@ -6100,6 +6173,7 @@ func mergeJavaJsonFormatMessageWithOrderedMaps(rawBody []byte, msg proto.Message
 		return nil, err
 	}
 	t.orderedMaps = make(map[protoreflect.FullName][]orderedProtoMapEntry)
+	t.orderedMapIdx = make(map[protoreflect.FullName]map[any]int)
 	if err := t.mergeMessageObject(msg.ProtoReflect(), visible); err != nil {
 		return nil, err
 	}
@@ -6234,18 +6308,17 @@ func (t *javaJsonFormatTokenizer) mergeMapEntry(mp protoreflect.Map, fd protoref
 	mp.Set(mk, valVal)
 	if t.orderedMaps != nil {
 		fullName := fd.FullName()
-		entries := t.orderedMaps[fullName]
-		mkIface := mk.Interface()
-		updated := false
-		for i := range entries {
-			if entries[i].key.Interface() == mkIface {
-				entries[i].val = valVal
-				updated = true
-				break
-			}
+		idxMap := t.orderedMapIdx[fullName]
+		if idxMap == nil {
+			idxMap = make(map[any]int)
+			t.orderedMapIdx[fullName] = idxMap
 		}
-		if !updated {
-			t.orderedMaps[fullName] = append(entries, orderedProtoMapEntry{key: mk, val: valVal})
+		mkIface := mk.Interface()
+		if pos, exists := idxMap[mkIface]; exists {
+			t.orderedMaps[fullName][pos].val = valVal
+		} else {
+			idxMap[mkIface] = len(t.orderedMaps[fullName])
+			t.orderedMaps[fullName] = append(t.orderedMaps[fullName], orderedProtoMapEntry{key: mk, val: valVal})
 		}
 	}
 	return nil

@@ -3,6 +3,8 @@ package grpcapi_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -15,6 +17,7 @@ import (
 	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
+	"github.com/tronprotocol/go-tron/crypto"
 	"github.com/tronprotocol/go-tron/internal/grpcapi"
 	"github.com/tronprotocol/go-tron/internal/ratelimit"
 	"github.com/tronprotocol/go-tron/internal/tronapi"
@@ -27,6 +30,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 type panicBackend struct {
@@ -1197,5 +1201,274 @@ func TestGRPC_Round9MalformedAddressesAndStrictSolidBound(t *testing.T) {
 	}
 	if _, err := solidClient.GetTransactionInfoById(context.Background(), &apipb.BytesMessage{Value: absentHash}); status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "injected sticky commit failure") {
 		t.Fatalf("Solidity.GetTransactionInfoById(absent + strict solid err) = %v, want Internal with sticky commit error", err)
+	}
+}
+
+// P2-R21-01 + P2-R21-02 + P2-R21-03: Canonical Java tx/header normalization across gRPC
+// signweight/approvedlist, GetTransactionListFromPending, GetTransactionById (Wallet + Solidity),
+// and block/reference endpoints across Wallet, WalletSolidity, and Database.
+func TestGRPC_Round22CanonicalTxAndBlockHeaderNormalization(t *testing.T) {
+	const (
+		ncTxHex          = "0a087002f80101f00102"
+		wantNormTxRawHex = "7002f00102f80101"
+		wantNCTxIDHex    = "957d1274e792606da4d0b4fae3cae18fadff6dc379e24532d9618c722d608103"
+		absentRawTxHex   = "2a10e201050a015a1001e201050a01411002"
+		wantEmptyTxIDHex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+		ncHdrHex         = "0a093805f80101f0018200"
+		wantNormHdrHex   = "3805f00102f80101"
+		wantCanonBlkID   = "0000000000000005767e6585c9f4bc432c5e33fcf4e454cb385bbc3dc4da25b3"
+	)
+
+	ncTxBytes, _ := hex.DecodeString(ncTxHex)
+	var ncTx corepb.Transaction
+	if err := proto.Unmarshal(ncTxBytes, &ncTx); err != nil {
+		t.Fatalf("unmarshal ncTx: %v", err)
+	}
+	absentBytes, _ := hex.DecodeString(absentRawTxHex)
+	var absentTx corepb.Transaction
+	if err := proto.Unmarshal(absentBytes, &absentTx); err != nil {
+		t.Fatalf("unmarshal absentTx: %v", err)
+	}
+	ncHdrBytes, _ := hex.DecodeString(ncHdrHex)
+	var ncHdr corepb.BlockHeader
+	if err := proto.Unmarshal(ncHdrBytes, &ncHdr); err != nil {
+		t.Fatalf("unmarshal ncHdr: %v", err)
+	}
+	ncBlock := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader:  &ncHdr,
+		Transactions: []*corepb.Transaction{&ncTx},
+	})
+
+	// Build a signed TransferContract carrying reordered unknown fields (f80101f00102) on RawData
+	// where the signature signs the CANONICAL Java raw_data SHA-256 digest!
+	privKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	ownerAddr := crypto.PubkeyToAddress(&privKey.PublicKey)
+	toAddr := common.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x33}, 20)...))
+	paramAny, err := anypb.New(&contractpb.TransferContract{
+		OwnerAddress: ownerAddr.Bytes(),
+		ToAddress:    toAddr.Bytes(),
+		Amount:       100,
+	})
+	if err != nil {
+		t.Fatalf("anypb.New: %v", err)
+	}
+	signedRaw := &corepb.TransactionRaw{
+		Timestamp:  777,
+		Expiration: 888,
+		Contract: []*corepb.Transaction_Contract{{
+			Type:      corepb.Transaction_Contract_TransferContract,
+			Parameter: paramAny,
+		}},
+	}
+	unknownReordered, _ := hex.DecodeString("f80101f00102")
+	signedRaw.ProtoReflect().SetUnknown(unknownReordered)
+	canonSignedRaw, err := types.CanonicalJavaTransactionRawBytes(signedRaw)
+	if err != nil {
+		t.Fatalf("CanonicalJavaTransactionRawBytes: %v", err)
+	}
+	canonSignedHash := sha256.Sum256(canonSignedRaw)
+	sig, err := crypto.Sign(canonSignedHash[:], privKey)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	signedNCTx := &corepb.Transaction{
+		RawData:   signedRaw,
+		Signature: [][]byte{sig},
+	}
+
+	canonBlkHash := common.HexToHash(wantCanonBlkID)
+	canonTxHash := common.HexToHash(wantNCTxIDHex)
+	backend := &solidTestBackend{
+		solidNum:   5,
+		txBlockNum: 5,
+		txBlockOK:  true,
+		txAt:       proto.Clone(&ncTx).(*corepb.Transaction),
+		testBackend: testBackend{
+			block:       ncBlock,
+			blocksByNum: map[uint64]*types.Block{5: ncBlock},
+			blocks:      []*types.Block{ncBlock},
+			tx:          proto.Clone(&ncTx).(*corepb.Transaction),
+			pendingTxs:  []*corepb.Transaction{proto.Clone(&ncTx).(*corepb.Transaction), &absentTx},
+			account:     types.NewAccountFromPB(&corepb.Account{Address: ownerAddr.Bytes(), Balance: 1_000_000}),
+		},
+	}
+
+	conn, _ := startLiveGRPCServer(t, backend, grpcapi.ServerOptions{})
+	wallet := apipb.NewWalletClient(conn)
+	solid := apipb.NewWalletSolidityClient(conn)
+	dbClient := apipb.NewDatabaseClient(conn)
+
+	// 1. P2-R21-01: GetTransactionListFromPending hashes non-canonical AND absent-RawData txs canonically.
+	pendingResp, err := wallet.GetTransactionListFromPending(context.Background(), &apipb.EmptyMessage{})
+	if err != nil {
+		t.Fatalf("GetTransactionListFromPending: %v", err)
+	}
+	if len(pendingResp.GetTxId()) != 2 || pendingResp.GetTxId()[0] != wantNCTxIDHex || pendingResp.GetTxId()[1] != wantEmptyTxIDHex {
+		t.Fatalf("P2-R21-01 GetTransactionListFromPending = %v, want [%s, %s]", pendingResp.GetTxId(), wantNCTxIDHex, wantEmptyTxIDHex)
+	}
+
+	// 2. P2-R21-01: GetTransactionSignWeight & GetTransactionApprovedList recover signer against
+	// canonical digest, emit canonical Txid, and normalize returned Transaction.RawData.
+	swSigned, err := wallet.GetTransactionSignWeight(context.Background(), signedNCTx)
+	if err != nil {
+		t.Fatalf("GetTransactionSignWeight(signed): %v", err)
+	}
+	if swSigned.GetResult().GetCode() != apipb.TransactionSignWeight_Result_ENOUGH_PERMISSION ||
+		swSigned.GetCurrentWeight() != 1 ||
+		len(swSigned.GetApprovedList()) != 1 || !bytes.Equal(swSigned.GetApprovedList()[0], ownerAddr.Bytes()) ||
+		!bytes.Equal(swSigned.GetTransaction().GetTxid(), canonSignedHash[:]) {
+		t.Fatalf("P2-R21-01 GetTransactionSignWeight(signed) = %+v, want ENOUGH_PERMISSION + owner + canonical txid", swSigned)
+	}
+	gotSWRaw, _ := proto.Marshal(swSigned.GetTransaction().GetTransaction().GetRawData())
+	if !bytes.Equal(gotSWRaw, canonSignedRaw) {
+		t.Fatalf("P2-R21-01 GetTransactionSignWeight returned un-normalized RawData %x, want %x", gotSWRaw, canonSignedRaw)
+	}
+
+	alSigned, err := wallet.GetTransactionApprovedList(context.Background(), signedNCTx)
+	if err != nil {
+		t.Fatalf("GetTransactionApprovedList(signed): %v", err)
+	}
+	if alSigned.GetResult().GetCode() != apipb.TransactionApprovedList_Result_SUCCESS ||
+		len(alSigned.GetApprovedList()) != 1 || !bytes.Equal(alSigned.GetApprovedList()[0], ownerAddr.Bytes()) ||
+		!bytes.Equal(alSigned.GetTransaction().GetTxid(), canonSignedHash[:]) {
+		t.Fatalf("P2-R21-01 GetTransactionApprovedList(signed) = %+v, want SUCCESS + owner + canonical txid", alSigned)
+	}
+	gotALRaw, _ := proto.Marshal(alSigned.GetTransaction().GetTransaction().GetRawData())
+	if !bytes.Equal(gotALRaw, canonSignedRaw) {
+		t.Fatalf("P2-R21-01 GetTransactionApprovedList returned un-normalized RawData %x, want %x", gotALRaw, canonSignedRaw)
+	}
+
+	// Bare 0a087002f80101f00102 also emits canonical Txid 957d1274... & normalized 7002f00102f80101.
+	swBare, err := wallet.GetTransactionSignWeight(context.Background(), &ncTx)
+	if err != nil {
+		t.Fatalf("GetTransactionSignWeight(bare): %v", err)
+	}
+	if hex.EncodeToString(swBare.GetTransaction().GetTxid()) != wantNCTxIDHex {
+		t.Fatalf("P2-R21-01 GetTransactionSignWeight(bare) txid = %x, want %s", swBare.GetTransaction().GetTxid(), wantNCTxIDHex)
+	}
+	gotBareRaw, _ := proto.Marshal(swBare.GetTransaction().GetTransaction().GetRawData())
+	if hex.EncodeToString(gotBareRaw) != wantNormTxRawHex {
+		t.Fatalf("P2-R21-01 GetTransactionSignWeight(bare) raw = %x, want %s", gotBareRaw, wantNormTxRawHex)
+	}
+
+	// 3. P2-R21-02: Wallet & Solidity GetTransactionById normalize returned tx bytes.
+	wTx, err := wallet.GetTransactionById(context.Background(), &apipb.BytesMessage{Value: canonTxHash[:]})
+	if err != nil {
+		t.Fatalf("Wallet.GetTransactionById: %v", err)
+	}
+	gotWTxRaw, _ := proto.Marshal(wTx.GetRawData())
+	if hex.EncodeToString(gotWTxRaw) != wantNormTxRawHex {
+		t.Fatalf("P2-R21-02 Wallet.GetTransactionById raw = %x, want %s", gotWTxRaw, wantNormTxRawHex)
+	}
+	sTx, err := solid.GetTransactionById(context.Background(), &apipb.BytesMessage{Value: canonTxHash[:]})
+	if err != nil {
+		t.Fatalf("Solidity.GetTransactionById: %v", err)
+	}
+	gotSTxRaw, _ := proto.Marshal(sTx.GetRawData())
+	if hex.EncodeToString(gotSTxRaw) != wantNormTxRawHex {
+		t.Fatalf("P2-R21-02 Solidity.GetTransactionById raw = %x, want %s", gotSTxRaw, wantNormTxRawHex)
+	}
+
+	// 4. P2-R21-03: BlockHeader + BlockID + Transaction normalization across Wallet, Solidity, and Database.
+	assertNormBlockProto := func(label string, b *corepb.Block) {
+		t.Helper()
+		hdrRaw, _ := proto.Marshal(b.GetBlockHeader().GetRawData())
+		if hex.EncodeToString(hdrRaw) != wantNormHdrHex {
+			t.Fatalf("P2-R21-03 %s header raw = %x, want %s", label, hdrRaw, wantNormHdrHex)
+		}
+		if len(b.GetTransactions()) != 1 {
+			t.Fatalf("P2-R21-03 %s tx count = %d, want 1", label, len(b.GetTransactions()))
+		}
+		txRaw, _ := proto.Marshal(b.GetTransactions()[0].GetRawData())
+		if hex.EncodeToString(txRaw) != wantNormTxRawHex {
+			t.Fatalf("P2-R21-03 %s tx raw = %x, want %s", label, txRaw, wantNormTxRawHex)
+		}
+	}
+	assertNormBlockExt := func(label string, ext *apipb.BlockExtention) {
+		t.Helper()
+		if hex.EncodeToString(ext.GetBlockid()) != wantCanonBlkID {
+			t.Fatalf("P2-R21-03 %s blockid = %x, want %s", label, ext.GetBlockid(), wantCanonBlkID)
+		}
+		hdrRaw, _ := proto.Marshal(ext.GetBlockHeader().GetRawData())
+		if hex.EncodeToString(hdrRaw) != wantNormHdrHex {
+			t.Fatalf("P2-R21-03 %s header raw = %x, want %s", label, hdrRaw, wantNormHdrHex)
+		}
+		if len(ext.GetTransactions()) != 1 || hex.EncodeToString(ext.GetTransactions()[0].GetTxid()) != wantNCTxIDHex {
+			t.Fatalf("P2-R21-03 %s txs = %+v, want 1 tx with id %s", label, ext.GetTransactions(), wantNCTxIDHex)
+		}
+	}
+
+	if b, err := wallet.GetNowBlock(context.Background(), &apipb.EmptyMessage{}); err != nil {
+		t.Fatalf("Wallet.GetNowBlock: %v", err)
+	} else {
+		assertNormBlockProto("Wallet.GetNowBlock", b)
+	}
+	if b, err := wallet.GetBlockByNum(context.Background(), &apipb.NumberMessage{Num: 5}); err != nil {
+		t.Fatalf("Wallet.GetBlockByNum: %v", err)
+	} else {
+		assertNormBlockProto("Wallet.GetBlockByNum", b)
+	}
+	if b, err := wallet.GetBlockById(context.Background(), &apipb.BytesMessage{Value: canonBlkHash[:]}); err != nil {
+		t.Fatalf("Wallet.GetBlockById: %v", err)
+	} else {
+		assertNormBlockProto("Wallet.GetBlockById", b)
+	}
+	if ext, err := wallet.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "5", Detail: true}); err != nil {
+		t.Fatalf("Wallet.GetBlock: %v", err)
+	} else {
+		assertNormBlockExt("Wallet.GetBlock", ext)
+	}
+	if list, err := wallet.GetBlockByLimitNext(context.Background(), &apipb.BlockLimit{StartNum: 5, EndNum: 6}); err != nil || len(list.GetBlock()) != 1 {
+		t.Fatalf("Wallet.GetBlockByLimitNext = (%+v, %v)", list, err)
+	} else {
+		assertNormBlockProto("Wallet.GetBlockByLimitNext", list.GetBlock()[0])
+	}
+	if list2, err := wallet.GetBlockByLimitNext2(context.Background(), &apipb.BlockLimit{StartNum: 5, EndNum: 6}); err != nil || len(list2.GetBlock()) != 1 {
+		t.Fatalf("Wallet.GetBlockByLimitNext2 = (%+v, %v)", list2, err)
+	} else {
+		assertNormBlockExt("Wallet.GetBlockByLimitNext2", list2.GetBlock()[0])
+	}
+	if list, err := wallet.GetBlockByLatestNum(context.Background(), &apipb.NumberMessage{Num: 1}); err != nil || len(list.GetBlock()) != 1 {
+		t.Fatalf("Wallet.GetBlockByLatestNum = (%+v, %v)", list, err)
+	} else {
+		assertNormBlockProto("Wallet.GetBlockByLatestNum", list.GetBlock()[0])
+	}
+	if list2, err := wallet.GetBlockByLatestNum2(context.Background(), &apipb.NumberMessage{Num: 1}); err != nil || len(list2.GetBlock()) != 1 {
+		t.Fatalf("Wallet.GetBlockByLatestNum2 = (%+v, %v)", list2, err)
+	} else {
+		assertNormBlockExt("Wallet.GetBlockByLatestNum2", list2.GetBlock()[0])
+	}
+	if b, err := solid.GetNowBlock(context.Background(), &apipb.EmptyMessage{}); err != nil {
+		t.Fatalf("Solidity.GetNowBlock: %v", err)
+	} else {
+		assertNormBlockProto("Solidity.GetNowBlock", b)
+	}
+	if b, err := solid.GetBlockByNum(context.Background(), &apipb.NumberMessage{Num: 5}); err != nil {
+		t.Fatalf("Solidity.GetBlockByNum: %v", err)
+	} else {
+		assertNormBlockProto("Solidity.GetBlockByNum", b)
+	}
+	if ext, err := solid.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "5", Detail: true}); err != nil {
+		t.Fatalf("Solidity.GetBlock: %v", err)
+	} else {
+		assertNormBlockExt("Solidity.GetBlock", ext)
+	}
+	if ref, err := dbClient.GetBlockReference(context.Background(), &apipb.EmptyMessage{}); err != nil {
+		t.Fatalf("Database.GetBlockReference: %v", err)
+	} else if ref.GetBlockNum() != 5 || hex.EncodeToString(ref.GetBlockHash()) != wantCanonBlkID {
+		t.Fatalf("P2-R21-03 Database.GetBlockReference = (num=%d, hash=%x), want (5, %s)", ref.GetBlockNum(), ref.GetBlockHash(), wantCanonBlkID)
+	}
+	if b, err := dbClient.GetNowBlock(context.Background(), &apipb.EmptyMessage{}); err != nil {
+		t.Fatalf("Database.GetNowBlock: %v", err)
+	} else {
+		assertNormBlockProto("Database.GetNowBlock", b)
+	}
+	if b, err := dbClient.GetBlockByNum(context.Background(), &apipb.NumberMessage{Num: 5}); err != nil {
+		t.Fatalf("Database.GetBlockByNum: %v", err)
+	} else {
+		assertNormBlockProto("Database.GetBlockByNum", b)
 	}
 }

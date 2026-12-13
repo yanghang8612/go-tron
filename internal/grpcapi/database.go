@@ -3,6 +3,7 @@ package grpcapi
 import (
 	"context"
 
+	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/internal/tronapi"
 	apipb "github.com/tronprotocol/go-tron/proto/api"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
@@ -30,7 +31,7 @@ func (d *DatabaseServer) GetBlockReference(_ context.Context, _ *apipb.EmptyMess
 	}
 	return &apipb.BlockReference{
 		BlockNum:  int64(block.Number()),
-		BlockHash: block.Hash().Bytes(),
+		BlockHash: types.CanonicalJavaBlockHash(block).Bytes(),
 	}, nil
 }
 
@@ -58,7 +59,7 @@ func (d *DatabaseServer) GetNowBlock(_ context.Context, _ *apipb.EmptyMessage) (
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "no current block")
 	}
-	return block.Proto(), nil
+	return types.NormalizeJavaBlockProto(block.Proto()), nil
 }
 
 func (d *DatabaseServer) GetBlockByNum(_ context.Context, in *apipb.NumberMessage) (*corepb.Block, error) {
@@ -75,5 +76,5 @@ func (d *DatabaseServer) GetBlockByNum(_ context.Context, in *apipb.NumberMessag
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "block not found")
 	}
-	return block.Proto(), nil
+	return types.NormalizeJavaBlockProto(block.Proto()), nil
 }

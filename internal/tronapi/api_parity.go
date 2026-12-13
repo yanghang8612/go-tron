@@ -886,7 +886,7 @@ func extractJavaJSONNodeObject(obj *javaJSONNode, key string) (*javaJSONNode, er
 		if isJavaJSONNullLiteral(child.str) {
 			return nil, nil
 		}
-		parsed, err := parseJavaJSONValueNode([]byte(child.str))
+		parsed, err := parseJavaJSONValueNode(child.stringifiedJSONBytes())
 		if err != nil {
 			return nil, invalidJSONBodyErr()
 		}
@@ -921,7 +921,7 @@ func extractJavaJSONNodeArray(obj *javaJSONNode, key string) (*javaJSONNode, err
 		if isJavaJSONNullLiteral(child.str) {
 			return nil, nil
 		}
-		parsed, err := parseJavaJSONValueNode([]byte(child.str))
+		parsed, err := parseJavaJSONValueNode(child.stringifiedJSONBytes())
 		if err != nil {
 			return nil, invalidJSONBodyErr()
 		}
@@ -1010,7 +1010,7 @@ func (api *API) decodeHTTPTransactionBody(r *http.Request) (*corepb.Transaction,
 			if isJavaJSONNullLiteral(item.str) {
 				continue
 			}
-			parsed, pErr := parseJavaJSONValueNode([]byte(item.str))
+			parsed, pErr := parseJavaJSONValueNode(item.stringifiedJSONBytes())
 			if pErr != nil || parsed == nil || parsed.kind != jObject {
 				continue
 			}
@@ -1223,11 +1223,12 @@ func (api *API) createCommonTransaction(w http.ResponseWriter, r *http.Request) 
 
 	visible := jsonObj.getJavaVisible()
 	// Mirror java-tron CreateCommonTransactionServlet.doPost (lines 43-47):
-	// merge contract fields via Java JsonFormat.merge FIRST (rejecting quoted integers
-	// from form-urlencoded such as "amount":"1" BEFORE building), construct the transaction
-	// (without applying request-level fee_limit or extra_data), and apply Permission_id
-	// AFTER construction via Util.setTransactionPermissionId.
-	if err := mergeJavaJsonFormatMessage(bodyJSON, msg, visible); err != nil {
+	// merge contract fields via Java JsonFormat.merge FIRST (preserving ordered map
+	// entries such as ProposalCreateContract.parameters matching Java LinkedHashMap,
+	// P2-R21-08), construct the transaction (without applying request-level fee_limit
+	// or extra_data), and apply Permission_id AFTER construction via Util.setTransactionPermissionId.
+	orderedMaps, err := mergeJavaJsonFormatMessageWithOrderedMaps(bodyJSON, msg, visible)
+	if err != nil {
 		writeHTTPProcessError(w, err)
 		return
 	}
@@ -1236,6 +1237,15 @@ func (api *API) createCommonTransaction(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err)
 		return
+	}
+	if len(orderedMaps) > 0 && tx != nil && tx.RawData != nil && len(tx.RawData.Contract) > 0 &&
+		tx.RawData.Contract[0] != nil && tx.RawData.Contract[0].Parameter != nil {
+		orderedBytes, mErr := marshalStructuredContractProtoOrdered(msg, orderedMaps)
+		if mErr != nil {
+			writeJSONError(w, http.StatusInternalServerError, mErr)
+			return
+		}
+		tx.RawData.Contract[0].Parameter.Value = orderedBytes
 	}
 	permID, permErr := parseJavaPermissionIDNode(jsonObj)
 	if permErr != nil {

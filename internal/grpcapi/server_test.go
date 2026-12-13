@@ -195,11 +195,11 @@ func (b *testBackend) GetBlockByHash(h common.Hash) (*types.Block, error) {
 	if b.hashErr != nil {
 		return nil, b.hashErr
 	}
-	if b.block != nil && b.block.Hash() == h {
+	if b.block != nil && (b.block.Hash() == h || types.CanonicalJavaBlockHash(b.block) == h) {
 		return b.block, nil
 	}
 	for _, blk := range b.blocks {
-		if blk.Hash() == h {
+		if blk.Hash() == h || types.CanonicalJavaBlockHash(blk) == h {
 			return blk, nil
 		}
 	}
@@ -1350,30 +1350,46 @@ func TestGetBlockByLimitNextRejectsInvalidRangeBeforeBackend(t *testing.T) {
 	}
 }
 
-func TestGetBlockByLimitNextBackendErrorReturnsEmpty(t *testing.T) {
-	backend := &testBackend{rangeErr: errors.New("rawdb: block 2 decode: corrupt")}
-	client := newTestClient(t, backend)
+func TestGetBlockByLimitNextBackendErrorHandling(t *testing.T) {
+	// P2-R21-06: Only typed NotFound()==true returns empty OK; pruned maps to FailedPrecondition;
+	// storage corruption, untyped "not found" text, and NotFound()==false surface as codes.Internal.
+	for _, internalErr := range []error{
+		errors.New("rawdb: block 2 decode: corrupt"),
+		errors.New("block index segment not found"),
+		errors.New("block not found"),
+		&stubGRPCNotFoundErr{msg: "block 2 not found", notFound: false},
+	} {
+		backend := &testBackend{rangeErr: internalErr}
+		client := newTestClient(t, backend)
+		if _, err := client.GetBlockByLimitNext(context.Background(), &apipb.BlockLimit{StartNum: 1, EndNum: 3}); status.Code(err) != codes.Internal {
+			t.Fatalf("GetBlockByLimitNext(%v) = %v, want Internal", internalErr, err)
+		}
+		if _, err := client.GetBlockByLimitNext2(context.Background(), &apipb.BlockLimit{StartNum: 1, EndNum: 3}); status.Code(err) != codes.Internal {
+			t.Fatalf("GetBlockByLimitNext2(%v) = %v, want Internal", internalErr, err)
+		}
+		if backend.rangeCalls != 2 || backend.lastRangeStart != 1 || backend.lastRangeEnd != 3 {
+			t.Fatalf("range calls = %d [%d,%d), want 2 [1,3)", backend.rangeCalls, backend.lastRangeStart, backend.lastRangeEnd)
+		}
+	}
 
-	resp, err := client.GetBlockByLimitNext(context.Background(), &apipb.BlockLimit{StartNum: 1, EndNum: 3})
-	if err != nil {
-		t.Fatalf("GetBlockByLimitNext: %v", err)
+	prunedBackend := &testBackend{rangeErr: &stubPrunedErr{msg: "block 2 pruned"}}
+	prunedClient := newTestClient(t, prunedBackend)
+	if _, err := prunedClient.GetBlockByLimitNext(context.Background(), &apipb.BlockLimit{StartNum: 1, EndNum: 3}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("GetBlockByLimitNext(pruned) = %v, want FailedPrecondition", err)
 	}
-	if len(resp.GetBlock()) != 0 {
-		t.Fatalf("GetBlockByLimitNext returned %d blocks, want 0", len(resp.GetBlock()))
-	}
-	if backend.rangeCalls != 1 || backend.lastRangeStart != 1 || backend.lastRangeEnd != 3 {
-		t.Fatalf("range call = %d [%d,%d), want 1 [1,3)", backend.rangeCalls, backend.lastRangeStart, backend.lastRangeEnd)
+	if _, err := prunedClient.GetBlockByLimitNext2(context.Background(), &apipb.BlockLimit{StartNum: 1, EndNum: 3}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("GetBlockByLimitNext2(pruned) = %v, want FailedPrecondition", err)
 	}
 
-	resp2, err := client.GetBlockByLimitNext2(context.Background(), &apipb.BlockLimit{StartNum: 1, EndNum: 3})
-	if err != nil {
-		t.Fatalf("GetBlockByLimitNext2: %v", err)
+	notFoundBackend := &testBackend{rangeErr: &stubGRPCNotFoundErr{msg: "block 2 not found", notFound: true}}
+	notFoundClient := newTestClient(t, notFoundBackend)
+	resp, err := notFoundClient.GetBlockByLimitNext(context.Background(), &apipb.BlockLimit{StartNum: 1, EndNum: 3})
+	if err != nil || len(resp.GetBlock()) != 0 {
+		t.Fatalf("GetBlockByLimitNext(typed notFound) = (%+v, %v), want empty OK", resp, err)
 	}
-	if len(resp2.GetBlock()) != 0 {
-		t.Fatalf("GetBlockByLimitNext2 returned %d blocks, want 0", len(resp2.GetBlock()))
-	}
-	if backend.rangeCalls != 2 {
-		t.Fatalf("range calls = %d, want 2", backend.rangeCalls)
+	resp2, err := notFoundClient.GetBlockByLimitNext2(context.Background(), &apipb.BlockLimit{StartNum: 1, EndNum: 3})
+	if err != nil || len(resp2.GetBlock()) != 0 {
+		t.Fatalf("GetBlockByLimitNext2(typed notFound) = (%+v, %v), want empty OK", resp2, err)
 	}
 }
 
@@ -1389,27 +1405,46 @@ func TestGetBlockByLatestNum(t *testing.T) {
 	}
 }
 
-func TestGetBlockByLatestNumBackendErrorReturnsEmpty(t *testing.T) {
-	backend := &testBackend{block: makeBlock(10), rangeErr: errors.New("rawdb: block 10 decode: corrupt")}
-	client := newTestClient(t, backend)
+func TestGetBlockByLatestNumBackendErrorHandling(t *testing.T) {
+	// P2-R21-06: Only typed NotFound()==true returns empty OK; pruned maps to FailedPrecondition;
+	// storage corruption, untyped "not found" text, and NotFound()==false surface as codes.Internal.
+	for _, internalErr := range []error{
+		errors.New("rawdb: block 10 decode: corrupt"),
+		errors.New("block index segment not found"),
+		errors.New("block not found"),
+		&stubGRPCNotFoundErr{msg: "block 10 not found", notFound: false},
+	} {
+		backend := &testBackend{block: makeBlock(10), rangeErr: internalErr}
+		client := newTestClient(t, backend)
+		if _, err := client.GetBlockByLatestNum(context.Background(), &apipb.NumberMessage{Num: 1}); status.Code(err) != codes.Internal {
+			t.Fatalf("GetBlockByLatestNum(%v) = %v, want Internal", internalErr, err)
+		}
+		if _, err := client.GetBlockByLatestNum2(context.Background(), &apipb.NumberMessage{Num: 1}); status.Code(err) != codes.Internal {
+			t.Fatalf("GetBlockByLatestNum2(%v) = %v, want Internal", internalErr, err)
+		}
+		if backend.rangeCalls != 2 {
+			t.Fatalf("range calls = %d, want 2", backend.rangeCalls)
+		}
+	}
 
-	resp, err := client.GetBlockByLatestNum(context.Background(), &apipb.NumberMessage{Num: 1})
-	if err != nil {
-		t.Fatalf("GetBlockByLatestNum: %v", err)
+	prunedBackend := &testBackend{block: makeBlock(10), rangeErr: &stubPrunedErr{msg: "block 10 pruned"}}
+	prunedClient := newTestClient(t, prunedBackend)
+	if _, err := prunedClient.GetBlockByLatestNum(context.Background(), &apipb.NumberMessage{Num: 1}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("GetBlockByLatestNum(pruned) = %v, want FailedPrecondition", err)
 	}
-	if len(resp.GetBlock()) != 0 {
-		t.Fatalf("GetBlockByLatestNum returned %d blocks, want 0", len(resp.GetBlock()))
+	if _, err := prunedClient.GetBlockByLatestNum2(context.Background(), &apipb.NumberMessage{Num: 1}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("GetBlockByLatestNum2(pruned) = %v, want FailedPrecondition", err)
 	}
 
-	resp2, err := client.GetBlockByLatestNum2(context.Background(), &apipb.NumberMessage{Num: 1})
-	if err != nil {
-		t.Fatalf("GetBlockByLatestNum2: %v", err)
+	notFoundBackend := &testBackend{block: makeBlock(10), rangeErr: &stubGRPCNotFoundErr{msg: "block 10 not found", notFound: true}}
+	notFoundClient := newTestClient(t, notFoundBackend)
+	resp, err := notFoundClient.GetBlockByLatestNum(context.Background(), &apipb.NumberMessage{Num: 1})
+	if err != nil || len(resp.GetBlock()) != 0 {
+		t.Fatalf("GetBlockByLatestNum(typed notFound) = (%+v, %v), want empty OK", resp, err)
 	}
-	if len(resp2.GetBlock()) != 0 {
-		t.Fatalf("GetBlockByLatestNum2 returned %d blocks, want 0", len(resp2.GetBlock()))
-	}
-	if backend.rangeCalls != 2 {
-		t.Fatalf("range calls = %d, want 2", backend.rangeCalls)
+	resp2, err := notFoundClient.GetBlockByLatestNum2(context.Background(), &apipb.NumberMessage{Num: 1})
+	if err != nil || len(resp2.GetBlock()) != 0 {
+		t.Fatalf("GetBlockByLatestNum2(typed notFound) = (%+v, %v), want empty OK", resp2, err)
 	}
 }
 

@@ -376,15 +376,62 @@ func CanonicalJavaTransactionRawBytes(raw *corepb.TransactionRaw) ([]byte, error
 	return (proto.MarshalOptions{Deterministic: true}).Marshal(target)
 }
 
+var emptySHA256Hash = common.Hash(sha256.Sum256(nil))
+
+// NormalizeJavaTransactionProtoCopy returns a canonicalized copy of pbTx when
+// pbTx (or any nested submessage) contains non-canonical unknown fields, or pbTx
+// unchanged with zero allocations on standard transactions.
+func NormalizeJavaTransactionProtoCopy(pbTx *corepb.Transaction) *corepb.Transaction {
+	if pbTx == nil || !protoHasUnknownFields(pbTx.ProtoReflect()) {
+		return pbTx
+	}
+	cloned := proto.Clone(pbTx).(*corepb.Transaction)
+	if !canonicalizeProtoUnknownFields(cloned.ProtoReflect()) {
+		return pbTx
+	}
+	return cloned
+}
+
+// NormalizeJavaBlockHeaderProto returns a canonicalized copy of hdr when hdr
+// contains non-canonical unknown fields, or hdr unchanged with zero allocations.
+func NormalizeJavaBlockHeaderProto(hdr *corepb.BlockHeader) *corepb.BlockHeader {
+	if hdr == nil || !protoHasUnknownFields(hdr.ProtoReflect()) {
+		return hdr
+	}
+	cloned := proto.Clone(hdr).(*corepb.BlockHeader)
+	if !canonicalizeProtoUnknownFields(cloned.ProtoReflect()) {
+		return hdr
+	}
+	return cloned
+}
+
+// NormalizeJavaBlockProto returns a canonicalized copy of blk when its header or
+// transactions contain non-canonical unknown fields, or blk unchanged with zero
+// allocations on standard blocks.
+func NormalizeJavaBlockProto(blk *corepb.Block) *corepb.Block {
+	if blk == nil || !protoHasUnknownFields(blk.ProtoReflect()) {
+		return blk
+	}
+	cloned := proto.Clone(blk).(*corepb.Block)
+	if !canonicalizeProtoUnknownFields(cloned.ProtoReflect()) {
+		return blk
+	}
+	return cloned
+}
+
 // CanonicalJavaTransactionHash returns the Java-compatible SHA-256 hash of tx's
 // raw_data, matching protobuf-java UnknownFieldSet canonical ordering on non-canonical
-// transactions while reusing tx.Hash() with zero overhead on standard transactions.
+// transactions and SHA-256("") when raw_data is absent, while reusing tx.Hash() with
+// zero overhead on standard transactions.
 func CanonicalJavaTransactionHash(tx *Transaction) common.Hash {
 	if tx == nil {
 		return common.Hash{}
 	}
 	raw := tx.Proto().GetRawData()
-	if raw == nil || !protoHasUnknownFields(raw.ProtoReflect()) {
+	if raw == nil {
+		return emptySHA256Hash
+	}
+	if !protoHasUnknownFields(raw.ProtoReflect()) {
 		return tx.Hash()
 	}
 	rawBytes, err := CanonicalJavaTransactionRawBytes(raw)
@@ -510,7 +557,7 @@ func transactionHashFromCanonicalWire(txBytes []byte) (common.Hash, error) {
 		return common.Hash{}, err
 	}
 	if !hasRaw {
-		return common.Hash{}, nil
+		return emptySHA256Hash, nil
 	}
 	return common.Hash(sha256.Sum256(raw)), nil
 }

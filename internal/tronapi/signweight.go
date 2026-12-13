@@ -11,7 +11,6 @@ import (
 	"github.com/tronprotocol/go-tron/crypto/pq"
 	apipb "github.com/tronprotocol/go-tron/proto/api"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
-	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -51,7 +50,7 @@ func resolveTxRawHash(tx *corepb.Transaction, rawBytes []byte) ([32]byte, error)
 	if len(rawBytes) > 0 {
 		return sha256.Sum256(rawBytes), nil
 	}
-	marshaled, err := proto.Marshal(tx.RawData)
+	marshaled, err := types.CanonicalJavaTransactionRawBytes(tx.GetRawData())
 	if err != nil {
 		return [32]byte{}, err
 	}
@@ -100,14 +99,15 @@ func EvaluateTransactionSignWeightWithRawBytes(backend Backend, tx *corepb.Trans
 		}
 	}
 
-	txHash, err := resolveTxRawHash(tx, rawBytes)
+	normTx := types.NormalizeJavaTransactionProtoCopy(tx)
+	txHash, err := resolveTxRawHash(normTx, rawBytes)
 	if err != nil {
 		res.Result.Code = apipb.TransactionSignWeight_Result_OTHER_ERROR
 		res.Result.Message = err.Error()
 		return res
 	}
 	res.Transaction = &apipb.TransactionExtention{
-		Transaction: tx,
+		Transaction: normTx,
 		Txid:        txHash[:],
 		Result:      &apipb.Return{Result: true, Code: apipb.Return_SUCCESS},
 	}
@@ -118,7 +118,7 @@ func EvaluateTransactionSignWeightWithRawBytes(backend Backend, tx *corepb.Trans
 		return res
 	}
 
-	wrapped := types.NewTransactionFromPB(tx)
+	wrapped := types.NewTransactionFromPB(normTx)
 	ownerBytes, _, err := wrapped.ContractOwnerAddress()
 	if err != nil || len(ownerBytes) == 0 {
 		res.Result.Code = apipb.TransactionSignWeight_Result_OTHER_ERROR
@@ -254,14 +254,15 @@ func EvaluateTransactionApprovedListWithRawBytes(backend Backend, tx *corepb.Tra
 		}
 	}
 
-	txHash, err := resolveTxRawHash(tx, rawBytes)
+	normTx := types.NormalizeJavaTransactionProtoCopy(tx)
+	txHash, err := resolveTxRawHash(normTx, rawBytes)
 	if err != nil {
 		res.Result.Code = apipb.TransactionApprovedList_Result_OTHER_ERROR
 		res.Result.Message = err.Error()
 		return res
 	}
 	res.Transaction = &apipb.TransactionExtention{
-		Transaction: tx,
+		Transaction: normTx,
 		Txid:        txHash[:],
 		Result:      &apipb.Return{Result: true, Code: apipb.Return_SUCCESS},
 	}
@@ -272,7 +273,7 @@ func EvaluateTransactionApprovedListWithRawBytes(backend Backend, tx *corepb.Tra
 		return res
 	}
 
-	wrapped := types.NewTransactionFromPB(tx)
+	wrapped := types.NewTransactionFromPB(normTx)
 	ownerBytes, _, err := wrapped.ContractOwnerAddress()
 	if err != nil || len(ownerBytes) == 0 {
 		res.Result.Code = apipb.TransactionApprovedList_Result_OTHER_ERROR

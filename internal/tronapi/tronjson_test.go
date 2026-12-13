@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/tronprotocol/go-tron/common"
@@ -760,5 +761,75 @@ func TestRound21_ISO2022JPAndJsonFormatUnescape(t *testing.T) {
 	errBad := mergeJavaJsonFormatMessage([]byte(`{"raw_data":{"auths":[{"account":{"name":"hello\aworld"}}]}}`), &txBad, true)
 	if errBad == nil || errBad.Error() != `1:42: Invalid escape sequence: '\a'` {
 		t.Fatalf("unknown escape \\a = %v, want `1:42: Invalid escape sequence: '\\a'`", errBad)
+	}
+}
+
+func buildLargeProposalMapJSON(nDistinct, nUpdates int) []byte {
+	var sb strings.Builder
+	sb.Grow(32 + (nDistinct+nUpdates)*28)
+	sb.WriteString(`{"parameters":[`)
+	idx := 0
+	for i := nDistinct; i >= 1; i-- {
+		if idx > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, `{"key":%d,"value":%d}`, i, i*10)
+		idx++
+	}
+	for i := 1; i <= nUpdates; i++ {
+		if idx > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, `{"key":%d,"value":%d}`, i, i*100+7)
+		idx++
+	}
+	sb.WriteString(`]}`)
+	return []byte(sb.String())
+}
+
+// P2-R21-07: O(1) indexed deduplication in mergeMapEntry preserves exact first-position,
+// last-value LinkedHashMap order across 10,000+ entries without quadratic scanning.
+func TestRound22_OrderedMapDeduplicationLinear(t *testing.T) {
+	const (
+		nDistinct = 10000
+		nUpdates  = 2000
+	)
+	raw := buildLargeProposalMapJSON(nDistinct, nUpdates)
+	var msg contractpb.ProposalCreateContract
+	ordered, err := mergeJavaJsonFormatMessageWithOrderedMaps(raw, &msg, false)
+	if err != nil {
+		t.Fatalf("mergeJavaJsonFormatMessageWithOrderedMaps: %v", err)
+	}
+	fd := msg.ProtoReflect().Descriptor().Fields().ByName("parameters")
+	entries := ordered[fd.FullName()]
+	if len(entries) != nDistinct {
+		t.Fatalf("ordered entry count = %d, want %d", len(entries), nDistinct)
+	}
+	for pos, e := range entries {
+		wantKey := int64(nDistinct - pos)
+		wantVal := wantKey * 10
+		if wantKey <= nUpdates {
+			wantVal = wantKey*100 + 7
+		}
+		if e.key.Int() != wantKey || e.val.Int() != wantVal {
+			t.Fatalf("entry[%d] = (%d, %d), want (%d, %d)", pos, e.key.Int(), e.val.Int(), wantKey, wantVal)
+		}
+	}
+}
+
+func BenchmarkMergeOrderedProposalMap(b *testing.B) {
+	for _, n := range []int{1000, 10000} {
+		raw := buildLargeProposalMapJSON(n, n/5)
+		b.Run(fmt.Sprintf("entries=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(raw)))
+			for b.Loop() {
+				var msg contractpb.ProposalCreateContract
+				ordered, err := mergeJavaJsonFormatMessageWithOrderedMaps(raw, &msg, false)
+				if err != nil || len(ordered) != 1 {
+					b.Fatalf("merge failed: err=%v len=%d", err, len(ordered))
+				}
+			}
+		})
 	}
 }

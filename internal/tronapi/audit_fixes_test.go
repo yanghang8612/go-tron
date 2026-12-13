@@ -6477,4 +6477,111 @@ func TestHTTP_Round21CodexAuditParity(t *testing.T) {
 			t.Fatalf("P3-R20-08 257-unit enum token = (%d, %+v), want %q", rec257.Code, out257, want257)
 		}
 	})
+
+	// P2-R21-04: Unpaired UTF-16 surrogates survive writeCompactJSON & stringified-container
+	// extraction so JsonFormat.merge rejects them on protobuf STRING fields (e.g. Any.type_url)
+	// while still converting them to '?' on visible BYTES name fields.
+	t.Run("P2-R21-04_unpaired_surrogate_rejection_and_bytes_name_control", func(t *testing.T) {
+		const (
+			directBad      = `{"raw_data":{"timestamp":2,"contract":[{"type":"TransferContract","parameter":{"type_url":"abc\uD800","value":{"amount":1}}}]}}`
+			stringifiedBad = `{"raw_data":"{\"timestamp\":2,\"contract\":[{\"type\":\"TransferContract\",\"parameter\":{\"type_url\":\"abc\uD800\",\"value\":{\"amount\":1}}}]}"}`
+			wantSubstr     = `String field google.protobuf.Any.type_url contains an unpaired surrogate`
+		)
+		for _, body := range []struct {
+			name string
+			raw  string
+		}{
+			{"direct", directBad},
+			{"stringified_raw_data", stringifiedBad},
+		} {
+			for _, ep := range []string{"/wallet/getsignweight", "/wallet/getapprovedlist", "/wallet/broadcasttransaction"} {
+				rec, out := postJSON(ep, body.raw)
+				errMsg, _ := out["Error"].(string)
+				if rec.Code != 200 || !strings.Contains(errMsg, wantSubstr) {
+					t.Fatalf("P2-R21-04 %s %s = (%d, %+v), want Error containing %q", ep, body.name, rec.Code, out, wantSubstr)
+				}
+			}
+		}
+
+		// Control: visible BYTES name field STILL converts lone surrogate to '?' (both direct & stringified).
+		for _, body := range []struct {
+			name string
+			raw  string
+		}{
+			{"direct_bytes_name", `{"raw_data":{"contract":[],"auths":[{"account":{"name":"hello\uD800world"}}]},"visible":true}`},
+			{"stringified_bytes_name", `{"raw_data":"{\"contract\":[],\"auths\":[{\"account\":{\"name\":\"hello\uD800world\"}}]}","visible":true}`},
+		} {
+			rec, out := postJSON("/wallet/getsignweight", body.raw)
+			if rec.Code != 200 {
+				t.Fatalf("P2-R21-04 control %s status = %d body=%s", body.name, rec.Code, rec.Body.String())
+			}
+			txExt, _ := out["transaction"].(map[string]any)
+			innerTx, _ := txExt["transaction"].(map[string]any)
+			rawData, _ := innerTx["raw_data"].(map[string]any)
+			auths, _ := rawData["auths"].([]any)
+			if len(auths) != 1 {
+				t.Fatalf("P2-R21-04 control %s auths = %+v", body.name, out)
+			}
+			acct, _ := auths[0].(map[string]any)["account"].(map[string]any)
+			if acct["name"] != "hello?world" {
+				t.Fatalf("P2-R21-04 control %s account.name = %#v, want %q", body.name, acct["name"], "hello?world")
+			}
+		}
+	})
+
+	// P2-R21-08: /wallet/createCommonTransaction preserves Java LinkedHashMap insertion order
+	// (first-seen position, last-wins value, explicit key+value varints) for ProposalCreateContract.parameters.
+	t.Run("P2-R21-08_createCommonTransaction_ordered_proposal_parameters", func(t *testing.T) {
+		propAny, _ := anypb.New(&contractpb.ProposalCreateContract{})
+		propAny.TypeUrl = "type.googleapis.com/protocol.ProposalCreateContract"
+		stub.contractTxByBuilder = &corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_ProposalCreateContract,
+					Parameter: propAny,
+				}},
+				Timestamp:  1700000000000,
+				Expiration: 1700000060000,
+			},
+		}
+		t.Cleanup(func() { stub.contractTxByBuilder = nil })
+
+		extractAnyValHex := func(body string) (string, string) {
+			t.Helper()
+			rec, out := postJSON("/wallet/createCommonTransaction", body)
+			if rec.Code != 200 || out["Error"] != nil {
+				t.Fatalf("createCommonTransaction(%s) = (%d, %+v)", body, rec.Code, out)
+			}
+			rawHex, _ := out["raw_data_hex"].(string)
+			txID, _ := out["txID"].(string)
+			rawBytes, err := hex.DecodeString(rawHex)
+			if err != nil {
+				t.Fatalf("decode raw_data_hex %q: %v", rawHex, err)
+			}
+			var rawPB corepb.TransactionRaw
+			if err := proto.Unmarshal(rawBytes, &rawPB); err != nil {
+				t.Fatalf("unmarshal TransactionRaw: %v", err)
+			}
+			if len(rawPB.GetContract()) != 1 {
+				t.Fatalf("expected 1 contract, got %d", len(rawPB.GetContract()))
+			}
+			return hex.EncodeToString(rawPB.GetContract()[0].GetParameter().GetValue()), txID
+		}
+
+		// Duplicate key 2 keeps first-seen position (before 1) with last-wins value (9).
+		valHex1, txID1 := extractAnyValHex(`{"contractType":"ProposalCreateContract","parameters":[{"key":2,"value":7},{"key":1,"value":5},{"key":2,"value":9}]}`)
+		if valHex1 != "120408021009120408011005" {
+			t.Fatalf("P2-R21-08 dup-override Any.value = %s, want 120408021009120408011005", valHex1)
+		}
+		// Reverse order (1 then 2) produces distinct wire bytes and distinct txID.
+		valHex2, txID2 := extractAnyValHex(`{"contractType":"ProposalCreateContract","parameters":[{"key":1,"value":5},{"key":2,"value":9}]}`)
+		if valHex2 != "120408011005120408021009" || txID1 == txID2 {
+			t.Fatalf("P2-R21-08 reverse order = (val=%s, txID1=%s, txID2=%s), want 120408011005120408021009 with distinct txIDs", valHex2, txID1, txID2)
+		}
+		// Defaulted key (0) and defaulted value (0) both emit explicit field 1 & field 2 varints.
+		valHex3, _ := extractAnyValHex(`{"contractType":"ProposalCreateContract","parameters":[{"value":1},{"key":5}]}`)
+		if valHex3 != "120408001001120408051000" {
+			t.Fatalf("P2-R21-08 defaulted key/val Any.value = %s, want 120408001001120408051000", valHex3)
+		}
+	})
 }

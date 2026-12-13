@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/internal/tronapi"
 	apipb "github.com/tronprotocol/go-tron/proto/api"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
@@ -213,7 +214,7 @@ func (s *SolidityServer) GetNowBlock(_ context.Context, _ *apipb.EmptyMessage) (
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "solid block not found")
 	}
-	return block.Proto(), nil
+	return types.NormalizeJavaBlockProto(block.Proto()), nil
 }
 
 func (s *SolidityServer) GetNowBlock2(_ context.Context, _ *apipb.EmptyMessage) (*apipb.BlockExtention, error) {
@@ -252,7 +253,7 @@ func (s *SolidityServer) GetBlockByNum(_ context.Context, in *apipb.NumberMessag
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "block not found")
 	}
-	return block.Proto(), nil
+	return types.NormalizeJavaBlockProto(block.Proto()), nil
 }
 
 func (s *SolidityServer) GetBlockByNum2(_ context.Context, in *apipb.NumberMessage) (*apipb.BlockExtention, error) {
@@ -721,7 +722,7 @@ func (s *SolidityServer) GetTransactionById(_ context.Context, in *apipb.BytesMe
 	if tx == nil {
 		return nil, status.Error(codes.NotFound, "transaction not found")
 	}
-	return tx, nil
+	return types.NormalizeJavaTransactionProtoCopy(tx), nil
 }
 
 func (s *SolidityServer) GetTransactionInfoById(_ context.Context, in *apipb.BytesMessage) (*corepb.TransactionInfo, error) {

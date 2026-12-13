@@ -211,7 +211,7 @@ func (s *Server) GetNowBlock(_ context.Context, _ *apipb.EmptyMessage) (*corepb.
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "no current block")
 	}
-	return block.Proto(), nil
+	return types.NormalizeJavaBlockProto(block.Proto()), nil
 }
 
 // GetBlockByNum returns the block at the given number.
@@ -229,7 +229,7 @@ func (s *Server) GetBlockByNum(_ context.Context, in *apipb.NumberMessage) (*cor
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "block not found")
 	}
-	return block.Proto(), nil
+	return types.NormalizeJavaBlockProto(block.Proto()), nil
 }
 
 // GetAccount returns the account state for the address carried in in.Address.
@@ -289,7 +289,7 @@ func (s *Server) GetTransactionById(_ context.Context, in *apipb.BytesMessage) (
 	if tx == nil {
 		return nil, status.Error(codes.NotFound, "transaction not found")
 	}
-	return tx, nil
+	return types.NormalizeJavaTransactionProtoCopy(tx), nil
 }
 
 // GetChainParameters returns the current chain governance parameters.
@@ -336,7 +336,7 @@ func blockToExtentionWithDetail(block *types.Block, detail bool) *apipb.BlockExt
 	}
 	return &apipb.BlockExtention{
 		Transactions: txExts,
-		BlockHeader:  block.Proto().BlockHeader,
+		BlockHeader:  types.NormalizeJavaBlockHeaderProto(block.Proto().BlockHeader),
 		Blockid:      blockHash[:],
 	}
 }
@@ -447,7 +447,7 @@ func (s *Server) GetBlockById(_ context.Context, in *apipb.BytesMessage) (*corep
 	if block == nil {
 		return nil, status.Error(codes.NotFound, "block not found")
 	}
-	return block.Proto(), nil
+	return types.NormalizeJavaBlockProto(block.Proto()), nil
 }
 
 // GetBlockByLimitNext returns all blocks in [startNum, endNum).
@@ -464,11 +464,14 @@ func (s *Server) GetBlockByLimitNext(_ context.Context, in *apipb.BlockLimit) (*
 		if isPrunedHistoryError(err) {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
-		return &apipb.BlockList{}, nil
+		if blockLookupNotFound(err) {
+			return &apipb.BlockList{}, nil
+		}
+		return nil, status.Error(codes.Internal, err.Error())
 	}
 	result := make([]*corepb.Block, len(blocks))
 	for i, b := range blocks {
-		result[i] = b.Proto()
+		result[i] = types.NormalizeJavaBlockProto(b.Proto())
 	}
 	return &apipb.BlockList{Block: result}, nil
 }
@@ -487,7 +490,10 @@ func (s *Server) GetBlockByLimitNext2(_ context.Context, in *apipb.BlockLimit) (
 		if isPrunedHistoryError(err) {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
-		return &apipb.BlockListExtention{}, nil
+		if blockLookupNotFound(err) {
+			return &apipb.BlockListExtention{}, nil
+		}
+		return nil, status.Error(codes.Internal, err.Error())
 	}
 	result := make([]*apipb.BlockExtention, len(blocks))
 	for i, b := range blocks {
@@ -526,11 +532,14 @@ func (s *Server) GetBlockByLatestNum(_ context.Context, in *apipb.NumberMessage)
 		if isPrunedHistoryError(err) {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
-		return &apipb.BlockList{}, nil
+		if blockLookupNotFound(err) {
+			return &apipb.BlockList{}, nil
+		}
+		return nil, status.Error(codes.Internal, err.Error())
 	}
 	result := make([]*corepb.Block, len(blocks))
 	for i, b := range blocks {
-		result[i] = b.Proto()
+		result[i] = types.NormalizeJavaBlockProto(b.Proto())
 	}
 	return &apipb.BlockList{Block: result}, nil
 }
@@ -558,7 +567,10 @@ func (s *Server) GetBlockByLatestNum2(_ context.Context, in *apipb.NumberMessage
 		if isPrunedHistoryError(err) {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
-		return &apipb.BlockListExtention{}, nil
+		if blockLookupNotFound(err) {
+			return &apipb.BlockListExtention{}, nil
+		}
+		return nil, status.Error(codes.Internal, err.Error())
 	}
 	result := make([]*apipb.BlockExtention, len(blocks))
 	for i, b := range blocks {
@@ -1290,10 +1302,10 @@ func (s *Server) GetTransactionListFromPending(_ context.Context, _ *apipb.Empty
 	}
 	ids := make([]string, 0, len(txs))
 	for _, tx := range txs {
-		if tx == nil || tx.RawData == nil {
+		if tx == nil {
 			continue
 		}
-		ids = append(ids, types.NewTransactionFromPB(tx).Hash().Hex())
+		ids = append(ids, types.CanonicalJavaTransactionHash(types.NewTransactionFromPB(tx)).Hex())
 	}
 	return &apipb.TransactionIdList{TxId: ids}, nil
 }
@@ -1323,10 +1335,11 @@ func txToExtention(tx *corepb.Transaction) *apipb.TransactionExtention {
 	if tx == nil {
 		return nil
 	}
-	rawBytes, _ := types.CanonicalJavaTransactionRawBytes(tx.RawData)
+	normTx := types.NormalizeJavaTransactionProtoCopy(tx)
+	rawBytes, _ := types.CanonicalJavaTransactionRawBytes(normTx.GetRawData())
 	txid := common.Sha256(rawBytes)
 	return &apipb.TransactionExtention{
-		Transaction: tx,
+		Transaction: normTx,
 		Txid:        txid[:],
 		Result:      &apipb.Return{Result: true},
 	}
@@ -1776,7 +1789,7 @@ func transactionHashBytes(tx *corepb.Transaction) []byte {
 	if tx == nil || tx.RawData == nil {
 		return nil
 	}
-	rawBytes, err := proto.Marshal(tx.RawData)
+	rawBytes, err := types.CanonicalJavaTransactionRawBytes(tx.RawData)
 	if err != nil {
 		return nil
 	}
@@ -1841,7 +1854,7 @@ func buildSimulatedTriggerTransaction(in *contractpb.TriggerSmartContract, headB
 
 	var tx *corepb.Transaction
 	if headBlock != nil {
-		tx, _ = tronapi.BuildTransaction(headBlock.Number(), headBlock.Hash().Bytes(), headBlock.Timestamp(), ct, msg, 0)
+		tx, _ = tronapi.BuildTransaction(headBlock.Number(), types.CanonicalJavaBlockHash(headBlock).Bytes(), headBlock.Timestamp(), ct, msg, 0)
 	}
 	if tx == nil {
 		paramAny, err := anypb.New(msg)
@@ -1884,7 +1897,7 @@ func buildOriginalTriggerCapsuleTxID(in *contractpb.TriggerSmartContract, refBlo
 	if refBlock == nil {
 		return buildOriginalTriggerCapsuleTxIDFromRef(in, 0, nil, 0, false)
 	}
-	return buildOriginalTriggerCapsuleTxIDFromRef(in, refBlock.Number(), refBlock.Hash().Bytes(), refBlock.Timestamp(), true)
+	return buildOriginalTriggerCapsuleTxIDFromRef(in, refBlock.Number(), types.CanonicalJavaBlockHash(refBlock).Bytes(), refBlock.Timestamp(), true)
 }
 
 func buildOriginalTriggerCapsuleTxIDFromRef(in *contractpb.TriggerSmartContract, refNum uint64, refHash []byte, refTs int64, hasRef bool) []byte {

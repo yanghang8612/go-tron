@@ -562,6 +562,88 @@ func TestBlockWireIdentityJavaGoldenVectors(t *testing.T) {
 			t.Fatalf("IterateBlockWireIdentity canonical final-yield cancel = %v, want context.Canceled", err)
 		}
 	})
+
+	// P2-R21-01 + P2-R21-03: Absent raw_data hashes to SHA-256("") consistently across
+	// CanonicalJavaTransactionHash, ExtractBlockWireIdentity, and IterateBlockWireIdentity,
+	// and NormalizeJava{TransactionProtoCopy,BlockHeaderProto,BlockProto} normalize without
+	// mutating inputs or allocating on clean protobufs.
+	t.Run("P2-R21-01_03_absent_raw_data_and_normalize_helpers", func(t *testing.T) {
+		const (
+			absentRawTxHex = "2a10e201050a015a1001e201050a01411002"
+			wantEmptySHA   = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+		)
+		absentBytes, err := hex.DecodeString(absentRawTxHex)
+		if err != nil {
+			t.Fatalf("decode absent raw tx: %v", err)
+		}
+		var absentPB corepb.Transaction
+		if err := proto.Unmarshal(absentBytes, &absentPB); err != nil {
+			t.Fatalf("unmarshal absent raw tx: %v", err)
+		}
+		if got := CanonicalJavaTransactionHash(NewTransactionFromPB(&absentPB)).Hex(); got != wantEmptySHA {
+			t.Fatalf("CanonicalJavaTransactionHash(absent raw_data) = %s, want %s", got, wantEmptySHA)
+		}
+		blkWire := wrapBlockWithTxWire(absentRawTxHex, 55)
+		_, _, txHashes, err := ExtractBlockWireIdentity(context.Background(), blkWire, nil)
+		if err != nil || len(txHashes) != 1 || txHashes[0].Hex() != wantEmptySHA {
+			t.Fatalf("ExtractBlockWireIdentity(absent raw_data) = (%v, %v), want [%s]", txHashes, err, wantEmptySHA)
+		}
+		var iterHashes []string
+		if _, _, err := IterateBlockWireIdentity(context.Background(), blkWire, func(_ int, h common.Hash) error {
+			iterHashes = append(iterHashes, h.Hex())
+			return nil
+		}); err != nil || len(iterHashes) != 1 || iterHashes[0] != wantEmptySHA {
+			t.Fatalf("IterateBlockWireIdentity(absent raw_data) = (%v, %v), want [%s]", iterHashes, err, wantEmptySHA)
+		}
+
+		// Clean protobufs return identical pointer (zero-copy fast path).
+		cleanTx := &corepb.Transaction{RawData: &corepb.TransactionRaw{Timestamp: 123}}
+		if NormalizeJavaTransactionProtoCopy(cleanTx) != cleanTx {
+			t.Fatal("NormalizeJavaTransactionProtoCopy allocated on clean tx")
+		}
+		cleanHdr := &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 5}}
+		if NormalizeJavaBlockHeaderProto(cleanHdr) != cleanHdr {
+			t.Fatal("NormalizeJavaBlockHeaderProto allocated on clean header")
+		}
+		cleanBlk := &corepb.Block{BlockHeader: cleanHdr, Transactions: []*corepb.Transaction{cleanTx}}
+		if NormalizeJavaBlockProto(cleanBlk) != cleanBlk {
+			t.Fatal("NormalizeJavaBlockProto allocated on clean block")
+		}
+
+		// Non-canonical protobufs normalize cleanly without mutating the caller's input.
+		ncTxBytes, _ := hex.DecodeString("0a087002f80101f00102")
+		var ncTx corepb.Transaction
+		if err := proto.Unmarshal(ncTxBytes, &ncTx); err != nil {
+			t.Fatalf("unmarshal nc tx: %v", err)
+		}
+		normTx := NormalizeJavaTransactionProtoCopy(&ncTx)
+		gotNormTxRaw, _ := proto.Marshal(normTx.GetRawData())
+		if hex.EncodeToString(gotNormTxRaw) != "7002f00102f80101" {
+			t.Fatalf("NormalizeJavaTransactionProtoCopy raw = %x, want 7002f00102f80101", gotNormTxRaw)
+		}
+		origTxRaw, _ := proto.Marshal(ncTx.GetRawData())
+		if hex.EncodeToString(origTxRaw) != "7002f80101f00102" {
+			t.Fatalf("NormalizeJavaTransactionProtoCopy mutated input raw to %x", origTxRaw)
+		}
+
+		ncHdrBytes, _ := hex.DecodeString("0a093805f80101f0018200")
+		var ncHdr corepb.BlockHeader
+		if err := proto.Unmarshal(ncHdrBytes, &ncHdr); err != nil {
+			t.Fatalf("unmarshal nc hdr: %v", err)
+		}
+		normHdr := NormalizeJavaBlockHeaderProto(&ncHdr)
+		gotNormHdrRaw, _ := proto.Marshal(normHdr.GetRawData())
+		if hex.EncodeToString(gotNormHdrRaw) != "3805f00102f80101" {
+			t.Fatalf("NormalizeJavaBlockHeaderProto raw = %x, want 3805f00102f80101", gotNormHdrRaw)
+		}
+		ncBlk := &corepb.Block{BlockHeader: &ncHdr, Transactions: []*corepb.Transaction{&ncTx}}
+		normBlk := NormalizeJavaBlockProto(ncBlk)
+		gotNormBlkHdrRaw, _ := proto.Marshal(normBlk.GetBlockHeader().GetRawData())
+		gotNormBlkTxRaw, _ := proto.Marshal(normBlk.GetTransactions()[0].GetRawData())
+		if hex.EncodeToString(gotNormBlkHdrRaw) != "3805f00102f80101" || hex.EncodeToString(gotNormBlkTxRaw) != "7002f00102f80101" {
+			t.Fatalf("NormalizeJavaBlockProto = (hdr=%x, tx=%x), want (3805f00102f80101, 7002f00102f80101)", gotNormBlkHdrRaw, gotNormBlkTxRaw)
+		}
+	})
 }
 
 func BenchmarkExtractBlockWireIdentity(b *testing.B) {
