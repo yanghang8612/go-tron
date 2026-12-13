@@ -243,6 +243,11 @@ func (s *DomainChangeStage) FlushFinal() error {
 	if len(s.pending) == 0 && !needPackedTransfer {
 		deltas := s.pendingDeltas
 		s.pendingDeltas = nil
+		// R23-P2-02: Advance and sync authoritative stage revision whenever
+		// publication consumes pending state/deltas so an earlier saved copy
+		// (*stage = saved) cannot pass checkActive() after FlushFinal().
+		s.state.domainCaptureActiveStageRev++
+		s.stageRev = s.state.domainCaptureActiveStageRev
 		s.state.domainCaptureHasUnpublishedStage = false
 		s.state.domainCaptureUnpublishedStageStartMark = 0
 		s.state.domainCaptureUnpublishedStageEpoch = 0
@@ -312,6 +317,11 @@ func (s *DomainChangeStage) FlushFinal() error {
 	deltas := s.pendingDeltas
 	s.pending = nil
 	s.pendingDeltas = nil
+	// R23-P2-02: Advance and sync authoritative stage revision whenever
+	// publication consumes pending rows/deltas so restoring a pre-FlushFinal
+	// saved handle (*stage = saved) cannot replay duplicate pending sequences.
+	s.state.domainCaptureActiveStageRev++
+	s.stageRev = s.state.domainCaptureActiveStageRev
 	s.state.domainCaptureHasUnpublishedStage = false
 	s.state.domainCaptureUnpublishedStageStartMark = 0
 	s.state.domainCaptureUnpublishedStageEpoch = 0

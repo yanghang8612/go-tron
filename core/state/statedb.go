@@ -662,9 +662,12 @@ type CommitScope struct {
 	originalIndex      accountKVIndexStore
 	atomicReady        bool
 	atomicPending      bool
+	atomicCommitted    bool
+	atomicUnflushed    bool
 	atomicClosed       bool
 	atomicParent       rawdb.StateCommitmentHead
 	atomicParentErr    error
+	atomicFlushErr     error
 	pendingHistory     []pendingScopeHistory
 	state              *StateDB
 	generationResolver statedomains.GenerationResolver
@@ -769,6 +772,9 @@ func (scope *CommitScope) checkAtomicParent() error {
 	if scope == nil || scope.atomicBuffer == nil {
 		return nil
 	}
+	if scope.atomicFlushErr != nil {
+		return scope.atomicFlushErr
+	}
 	if scope.atomicParentErr != nil {
 		return scope.atomicParentErr
 	}
@@ -824,14 +830,29 @@ func (scope *CommitScope) FlushLatest() error {
 			scope.markPendingHistoryStale()
 			return rawdb.ErrStateCommitmentHead
 		}
-		scope.atomicBuffer.CommitBlock()
+		if !scope.atomicCommitted {
+			scope.atomicBuffer.CommitBlock()
+			scope.atomicCommitted = true
+		}
 		writer, ok := scope.atomicBase.(ethdb.KeyValueStore)
 		if !ok {
+			scope.atomicFlushErr = errors.New("standalone scope requires atomic backend batch")
 			scope.markPendingHistoryStale()
-			return errors.New("standalone scope requires atomic backend batch")
+			if scope.atomicUnflushed && scope.state != nil {
+				scope.state.recordStateError("standalone commit scope flush failed", scope.atomicFlushErr)
+			}
+			return scope.atomicFlushErr
 		}
 		if err := scope.atomicBuffer.Flush(writer); err != nil {
+			// R23-P2-01 / R23-P1-02: Latch terminal flush error so a subsequent
+			// FlushLatest()/Close() never panics calling CommitBlock() a second
+			// time without an in-flight layer, and invalidate StateDB whenever
+			// finalized objects were already exposed against the unchanged parent.
+			scope.atomicFlushErr = err
 			scope.markPendingHistoryStale()
+			if scope.atomicUnflushed && scope.state != nil {
+				scope.state.recordStateError("standalone commit scope flush failed", err)
+			}
 			return err
 		}
 		if len(scope.pendingHistory) > 0 {
@@ -842,6 +863,8 @@ func (scope *CommitScope) FlushLatest() error {
 		scope.state.originRoot = ethcommon.Hash(head.Root)
 		scope.atomicBuffer.BeginBlock(tcommon.Hash{}, 0)
 		scope.atomicReady = false
+		scope.atomicCommitted = false
+		scope.atomicUnflushed = false
 		scope.flushRequested = false
 	}
 	return nil
@@ -919,9 +942,17 @@ func (scope *CommitScope) discardWithCachePolicy(preserveAtomicCaches bool) {
 			clear(scope.pendingHistory)
 			scope.pendingHistory = nil
 		}
+		// R23-P1-02: Abandoning a bare-store scope with finalized uncommitted
+		// commits leaves clean objects and blockStartLatest diverged from the
+		// durable parent; invalidate StateDB so callers must reopen from parent.
+		if (scope.atomicUnflushed || scope.atomicPending) && scope.state != nil {
+			scope.state.recordStateError("abandoned uncommitted standalone commit scope", errors.New("standalone commit scope discarded with uncommitted finalized state; reopen StateDB from durable parent"))
+		}
 		scope.atomicClosed = true
 		scope.atomicPending = false
 		scope.atomicReady = false
+		scope.atomicCommitted = false
+		scope.atomicUnflushed = false
 		scope.atomicBuffer.Discard()
 		scope.state.accountKVIndexStore = scope.originalIndex
 	}
@@ -3002,7 +3033,26 @@ func (s *StateDB) mustRecordReplayableTemporalHistory() bool {
 		s.domainCaptureRevertedPastAccepted ||
 		s.domainCaptureReconstructPending ||
 		s.domainCaptureHasUnpublishedStage ||
-		s.domainPublishCheckpoint.valid
+		s.domainPublishCheckpoint.valid ||
+		len(s.domainChangeNoJournalAccounts) > 0 ||
+		len(s.domainChangeNoJournalKVs) > 0 ||
+		len(s.domainStageRetainedNoJournalAccounts) > 0 ||
+		len(s.domainStageRetainedNoJournalKVs) > 0
+}
+
+func (s *StateDB) checkReconstructionReplayableFromMark(startMark int) error {
+	if s.hasDisabledCaptureUnreplayableMark && startMark <= s.disabledCaptureUnreplayableMark {
+		return fmt.Errorf("state domain change capture: cannot reconstruct across unreplayable disabled-capture deletion at journal mark %d", s.disabledCaptureUnreplayableMark)
+	}
+	if s.disabledCaptureUnreplayableNoJournal {
+		return fmt.Errorf("state domain change capture: cannot reconstruct after unreplayable disabled-capture no-journal mutation")
+	}
+	for i := startMark; i < s.journal.length(); i++ {
+		if _, isScalar := s.journal.entries[i].(*accountScalarChange); isScalar {
+			return fmt.Errorf("state domain change capture: cannot reconstruct across unreplayable disabled-capture scalar entry at journal mark %d", i)
+		}
+	}
+	return nil
 }
 
 func (s *StateDB) recordDisabledCaptureUnreplayableMark() {
@@ -3621,19 +3671,32 @@ func (s *StateDB) setDomainChangeSetWriterRangeInternal(writer ethdb.KeyValueWri
 		s.domainCaptureReconstructPending = false
 		s.domainCaptureReconstructStartMark = 0
 	}
-	// R22-P2-05(A): Validate stale writer identity and sticky finalized
-	// no-journal replay protection BEFORE displacing s.domainPublishCheckpoint
-	// so a rejected implicit init (e.g. height H+1 after finalized no-journal
-	// work) never destroys the only recoverable checkpoint.
+	// R22-P2-05(A) / R23-P2-04 / R23-P1-01: Validate stale writer identity,
+	// same-height different-hash writer reuse, sticky finalized no-journal
+	// replay protection, and unreplayable implicit reconstruction BEFORE
+	// displacing s.domainPublishCheckpoint so a rejected implicit init never
+	// destroys the only recoverable checkpoint.
 	var implicitInitErr error
 	if !keepNoJournal && writer != nil {
 		if s.hasStalePublishedWriter(blockNum, writer) {
 			implicitInitErr = fmt.Errorf("state domain change capture: cannot reuse writer containing stale published history for block %d; supply a fresh writer", blockNum)
 		}
+		if implicitInitErr == nil {
+			cp := s.domainPublishCheckpoint
+			if cp.valid && cp.hasWrittenRows && cp.blockNum == blockNum && cp.blockHash != blockHash &&
+				cp.writer != nil && compareKVWriters(writer, cp.writer) != kvWriterDifferent {
+				implicitInitErr = fmt.Errorf("state domain change capture: cannot reuse writer containing published history for block %d under a different block hash; supply a fresh writer", blockNum)
+			}
+		}
 		sameBlockForCheck := s.domainPublishCheckpoint.hasAcceptedState() &&
 			s.domainPublishCheckpoint.blockNum == blockNum && s.domainPublishCheckpoint.blockHash == blockHash
 		if s.domainCapturePublishedNoJournal && !sameBlockForCheck && implicitInitErr == nil {
 			implicitInitErr = fmt.Errorf("state domain change capture: cannot restart block %d implicitly across previously finalized no-journal mutations", blockNum)
+		}
+		if implicitInitErr == nil && !sameBlockForCheck && hasSurvivingNoJournal && s.journal.length() > 0 {
+			if err := s.checkReconstructionReplayableFromMark(0); err != nil {
+				implicitInitErr = err
+			}
 		}
 	}
 	// R21-P1-03: Whenever any written checkpoint is displaced by an accepted
@@ -3699,6 +3762,13 @@ func (s *StateDB) setDomainChangeSetWriterRangeInternal(writer ethdb.KeyValueWri
 		// journaled prefix.
 		s.domainCaptureReconstructPending = true
 		s.domainCaptureReconstructStartMark = 0
+	}
+	// R23-P1-01: Apply the same replayability validation as explicit FromMark
+	// whenever an implicit re-enablement requires reconstructing a journal prefix.
+	if !keepNoJournal && implicitInitErr == nil && s.domainCaptureReconstructPending {
+		if err := s.checkReconstructionReplayableFromMark(s.domainCaptureReconstructStartMark); err != nil {
+			implicitInitErr = err
+		}
 	}
 	s.changeSet = domainChangeSetCapture{
 		writer:                   writer,
@@ -3780,19 +3850,11 @@ func (s *StateDB) beginDomainChangeJournalCaptureFromMarkInternal(writer ethdb.K
 	if s.domainCaptureReconstructPending && startMark > s.domainCaptureReconstructStartMark {
 		return fmt.Errorf("state domain change capture: reconstruction startMark %d skips pending reconstructed journal prefix starting at mark %d", startMark, s.domainCaptureReconstructStartMark)
 	}
-	// R18-P2-05 / R19-P2-05: Reject explicit reconstruction over any
+	// R18-P2-05 / R19-P2-05 / R23-P1-01: Reject explicit reconstruction over any
 	// unreplayable disabled-capture mutations (scalar entries, skipped
 	// deletion-generation entries, or disabled-capture no-journal writes).
-	if s.hasDisabledCaptureUnreplayableMark && startMark <= s.disabledCaptureUnreplayableMark {
-		return fmt.Errorf("state domain change capture: cannot reconstruct across unreplayable disabled-capture deletion at journal mark %d", s.disabledCaptureUnreplayableMark)
-	}
-	if s.disabledCaptureUnreplayableNoJournal {
-		return fmt.Errorf("state domain change capture: cannot reconstruct after unreplayable disabled-capture no-journal mutation")
-	}
-	for i := startMark; i < s.journal.length(); i++ {
-		if _, isScalar := s.journal.entries[i].(*accountScalarChange); isScalar {
-			return fmt.Errorf("state domain change capture: cannot reconstruct across unreplayable disabled-capture scalar entry at journal mark %d", i)
-		}
+	if err := s.checkReconstructionReplayableFromMark(startMark); err != nil {
+		return err
 	}
 	// R19-P1-04 / R20-P1-02 / R20-P2-01: Reject reusing ANY writer recorded
 	// stale for this block height (keyed by blockNum only, matching rawdb
@@ -7569,7 +7631,30 @@ func (s *StateDB) reconcileDirtyContractMetadata() error {
 	return nil
 }
 
+func (s *StateDB) journalHasKVChangeSince(mark int, addr tcommon.Address, mapKey string) bool {
+	if mark < 0 {
+		mark = 0
+	}
+	for i := mark; i < s.journal.length(); i++ {
+		switch ch := s.journal.entries[i].(type) {
+		case kvChange:
+			if ch.address == addr && ch.mapKey == mapKey {
+				return true
+			}
+		case *kvChange:
+			if ch != nil && ch.address == addr && ch.mapKey == mapKey {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *StateDB) stageFinalContractABIHistory() error {
+	return s.stageFinalContractABIHistoryFromMark(s.changeSet.journalMark, nil)
+}
+
+func (s *StateDB) stageFinalContractABIHistoryFromMark(mark int, ov *domainChangeCollectedOverlay) error {
 	// Preserve the existing deferred ABI cleanup: nil followed by non-nil
 	// metadata must leave ABI untouched. Only block-final nil deletes it.
 	if len(s.dirtyContractMeta) == 0 {
@@ -7583,11 +7668,24 @@ func (s *StateDB) stageFinalContractABIHistory() error {
 		if obj == nil || obj.deleted || obj.selfDestructed || !obj.contractMetaDirty || obj.contractMeta != nil {
 			continue
 		}
-		// R22-P2-03: Idempotently skip addresses whose ABI deletion tombstone is
-		// already staged in kvDirty so transient FlushFinal retries never append
-		// duplicate kvChange entries.
+		// R22-P2-03 / R23-P2-03: Only skip an already-dirty ABI tombstone when
+		// the deletion is already represented in the published/flushed baseline
+		// or the current capture interval [mark, journalLen). A Copy() that
+		// inherited a published ABI alongside an unflushed dirty tombstone and
+		// empty journal must still restage it so B -> absent is emitted.
 		if cur, dirty := obj.kvDirty[contractABICompositeKey]; dirty && cur.deleted {
-			continue
+			fk := flushedPhysicalKVKey{
+				addr:   addr,
+				gen:    obj.accountKVGeneration,
+				domain: kvdomains.ContractABI,
+				key:    string(contractABIKVKey),
+			}
+			if flushed, hasFlushed := s.effectiveFlushedPhysicalKV(ov, fk); hasFlushed && !flushed.curExists {
+				continue
+			}
+			if s.journalHasKVChangeSince(mark, addr, contractABICompositeKey) {
+				continue
+			}
 		}
 		if hasFreshAccountKVGeneration(obj) {
 			if _, dirty := obj.kvDirty[contractABICompositeKey]; !dirty {
@@ -9775,21 +9873,23 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	}
 	mark(&stats.FlatFlush)
 
-	for _, plan := range plans {
-		s.finalizeAccountCommitPlan(plan)
+	finalizePlans := func() {
+		for _, plan := range plans {
+			s.finalizeAccountCommitPlan(plan)
+		}
+		// Every dirty object has now been finalized (obj.dirty cleared); drop the
+		// per-block dirty-address set in one shot, mirroring dirtyWitnesses /
+		// txFinalizeDirty. clear() (not reassignment) keeps every cached object's
+		// dirtySet back-pointer valid for the next block. No object is marked dirty
+		// between dirtyAccountCommitPlans and here, so nothing is lost.
+		clear(s.dirtyObjects)
+		if len(s.dirtyContractMeta) > 0 {
+			clear(s.dirtyContractMeta)
+		}
+		s.needStorageOptReconcile = false
+		s.systemRewardCycleDataDirty = false
+		mark(&stats.Finalize)
 	}
-	// Every dirty object has now been finalized (obj.dirty cleared); drop the
-	// per-block dirty-address set in one shot, mirroring dirtyWitnesses /
-	// txFinalizeDirty. clear() (not reassignment) keeps every cached object's
-	// dirtySet back-pointer valid for the next block. No object is marked dirty
-	// between dirtyAccountCommitPlans and here, so nothing is lost.
-	clear(s.dirtyObjects)
-	if len(s.dirtyContractMeta) > 0 {
-		clear(s.dirtyContractMeta)
-	}
-	s.needStorageOptReconcile = false
-	s.systemRewardCycleDataDirty = false
-	mark(&stats.Finalize)
 
 	touchBatch, err := commitmentState.latestUpdateBatchFromTouchesSorted(false)
 	if err != nil {
@@ -9805,6 +9905,7 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	}
 	preMaterialized := flushedLatest && sameLatestStore(accountKVLatestWriter.index, accountKVIndex)
 	if s.deferFold {
+		finalizePlans()
 		// Async commit: capture the fold inputs and hand the fold to the commit
 		// worker. Reset the journal/snapshots now (the fold reads neither, so
 		// this is byte-identical to resetting after the fold) so the reused
@@ -9852,6 +9953,7 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 		s.capturedFold = captured
 		if scope != nil && scope.atomicBuffer != nil {
 			scope.atomicPending = true
+			scope.atomicUnflushed = true
 			s.capturedFold.privateScope = scope
 			s.capturedFold.privateLayer, _ = scope.atomicBuffer.NewestInflight()
 			if deferHistoryWritten && deferHistoryWriter != nil {
@@ -9938,8 +10040,13 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 				scope.discard()
 				return tcommon.Hash{}, stats, err
 			}
+		} else {
+			// R23-P1-02: Finalized account objects below will outlive this
+			// commit while latest rows remain buffered in scope.atomicBuffer.
+			scope.atomicUnflushed = true
 		}
 	}
+	finalizePlans()
 	if hasPreimages {
 		preimageWriteBegun = false
 		s.db.storagePreimages.recordFlushed(preimageToWrite, preimageDedupHits, usePreimageCache, preimageCoord, preimageSeq)
