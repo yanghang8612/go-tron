@@ -382,14 +382,15 @@ func TestSenderChainPreexecutionSingletonAndMultiTxParity(t *testing.T) {
 	//   - default worker pool (discardShadowWorkerCount=4)
 	// and in BOTH retainRetryState=false and retainRetryState=true modes!
 	for _, tc := range []struct {
-		name        string
-		maxWorkers  int
-		retainRetry bool
+		name            string
+		maxWorkers      int
+		retainRetry     bool
+		wantRetryStates int
 	}{
-		{"single_worker_retainRetry_false", 1, false},
-		{"single_worker_retainRetry_true", 1, true},
-		{"pool_retainRetry_false", discardShadowWorkerCount, false},
-		{"pool_retainRetry_true", discardShadowWorkerCount, true},
+		{"single_worker_retainRetry_false", 1, false, 0},
+		{"single_worker_retainRetry_true", 1, true, 1},
+		{"pool_retainRetry_false", discardShadowWorkerCount, false, 0},
+		{"pool_retainRetry_true", discardShadowWorkerCount, true, discardShadowWorkerCount},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			baseCopy, err := sdb.Copy()
@@ -407,8 +408,8 @@ func TestSenderChainPreexecutionSingletonAndMultiTxParity(t *testing.T) {
 			if pre == nil {
 				t.Fatal("sender-chain preexecution returned nil")
 			}
-			if tc.retainRetry && len(pre.retryStates) == 0 {
-				t.Fatal("expected retained retryStates when retainRetryState=true")
+			if len(pre.retryStates) != tc.wantRetryStates {
+				t.Fatalf("len(pre.retryStates) = %d, want %d", len(pre.retryStates), tc.wantRetryStates)
 			}
 			var nonzeroPredVerified int
 			for i := range txs {

@@ -178,7 +178,7 @@ func chargeStakedNet(statedb *state.StateDB, dynProps *state.DynamicProperties, 
 		if cost > netLimit-recovered {
 			return false
 		}
-		statedb.SetNetUsage(addr, recovered+cost)
+		statedb.SetNetUsage(addr, increaseGlobalUsageForDP(recovered, cost, dynProps))
 		statedb.SetLatestConsumeTime(addr, now)
 		return true
 	}
@@ -268,31 +268,33 @@ func consumeBandwidthWithResourceTimeAndSizes(statedb *state.StateDB, dynProps *
 		return BandwidthResult{NetUsage: txSize}, nil
 	}
 
-	// Try free bandwidth
+	// Try free bandwidth (mirrors java-tron BandwidthProcessor.useFreeNet:
+	// evaluate account free eligibility BEFORE reading/recovering public net so
+	// an exhausted account free quota falls through to TRX burn without running
+	// public net recovery).
 	freeLimit := dynProps.FreeNetLimit()
 	recoveredFreeUsage := recoverUsageForDP(statedb.GetFreeNetUsage(sender), statedb.GetLatestConsumeFreeTime(sender), resourceTime, dynProps)
-	publicLimit := dynProps.PublicNetLimit()
-	publicUsage := dynProps.PublicNetUsage()
-	publicTime := dynProps.PublicNetTime()
-	recoveredPublicUsage := recoverUsageForDP(publicUsage, publicTime, resourceTime, dynProps)
-	// Match java-tron's bytes <= limit-recovered form. Besides preserving the
-	// exact admission order, this avoids overflowing recovered+txSize at the
-	// boundary of an int64 configuration.
-	if txSize <= freeLimit-recoveredFreeUsage && txSize <= publicLimit-recoveredPublicUsage {
-		statedb.SetFreeNetUsage(sender, recoveredFreeUsage+txSize)
-		statedb.SetLatestConsumeFreeTime(sender, resourceTime)
-		statedb.SetLatestOperationTime(sender, prevBlockTime)
-		dynProps.RecordPublicNetReservation(state.PublicNetReservation{
-			StartUsage:     publicUsage,
-			StartTime:      publicTime,
-			RecoveredUsage: recoveredPublicUsage,
-			ResourceTime:   resourceTime,
-			Delta:          txSize,
-			Limit:          publicLimit,
-		})
-		dynProps.SetPublicNetUsage(recoveredPublicUsage + txSize)
-		dynProps.SetPublicNetTime(resourceTime)
-		return BandwidthResult{NetUsage: txSize}, nil
+	if txSize <= freeLimit-recoveredFreeUsage {
+		publicLimit := dynProps.PublicNetLimit()
+		publicUsage := dynProps.PublicNetUsage()
+		publicTime := dynProps.PublicNetTime()
+		recoveredPublicUsage := recoverUsageForDP(publicUsage, publicTime, resourceTime, dynProps)
+		if txSize <= publicLimit-recoveredPublicUsage {
+			statedb.SetFreeNetUsage(sender, increaseGlobalUsageForDP(recoveredFreeUsage, txSize, dynProps))
+			statedb.SetLatestConsumeFreeTime(sender, resourceTime)
+			statedb.SetLatestOperationTime(sender, prevBlockTime)
+			dynProps.RecordPublicNetReservation(state.PublicNetReservation{
+				StartUsage:     publicUsage,
+				StartTime:      publicTime,
+				RecoveredUsage: recoveredPublicUsage,
+				ResourceTime:   resourceTime,
+				Delta:          txSize,
+				Limit:          publicLimit,
+			})
+			dynProps.SetPublicNetUsage(increaseGlobalUsageForDP(recoveredPublicUsage, txSize, dynProps))
+			dynProps.SetPublicNetTime(resourceTime)
+			return BandwidthResult{NetUsage: txSize}, nil
+		}
 	}
 
 	// Burn TRX
@@ -415,7 +417,7 @@ func useAssetAccountNet(statedb *state.StateDB, dynProps *state.DynamicPropertie
 	if sender != issuer {
 		statedb.SetLatestOperationTime(sender, prevBlockTime)
 
-		newFreeAssetUsage := recoveredFreeAssetUsage + txSize
+		newFreeAssetUsage := increaseGlobalUsageForDP(recoveredFreeAssetUsage, txSize, dynProps)
 		if dynProps.AllowSameTokenName() {
 			statedb.SetFreeAssetNetUsageV2(sender, tokenIDStr, newFreeAssetUsage)
 			statedb.SetLatestAssetOperationTimeV2(sender, tokenIDStr, resourceTime)
@@ -428,7 +430,7 @@ func useAssetAccountNet(statedb *state.StateDB, dynProps *state.DynamicPropertie
 		}
 	}
 
-	newPublicUsage := recoveredPublicUsage + txSize
+	newPublicUsage := increaseGlobalUsageForDP(recoveredPublicUsage, txSize, dynProps)
 	if dynProps.AllowSameTokenName() {
 		if err := statedb.WriteAssetIssueBandwidth(asset.TokenID, newPublicUsage, resourceTime); err != nil {
 			return false, err

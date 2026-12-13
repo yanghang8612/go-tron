@@ -38,19 +38,41 @@ var (
 )
 
 type poolEntry struct {
-	tx        *types.Transaction
-	addedAt   time.Time
-	sizeBytes int
+	tx               *types.Transaction
+	addedAt          time.Time
+	sizeBytes        int
+	admittedHeadGen  uint64
+	admittedHeadTime int64
 }
 
 // Option configures a TxPool constructed via New or NewWithExchangePolicy.
 type Option func(*TxPool)
+
+// WithMaxSize overrides the maximum number of pending transactions allowed by Add.
+// Non-positive values keep the default cap.
+func WithMaxSize(maxSize int) Option {
+	return func(pool *TxPool) {
+		if maxSize > 0 {
+			pool.maxSize = maxSize
+		}
+	}
+}
 
 // WithMaxBytes overrides the aggregate serialized byte cap enforced by Add.
 // Non-positive values disable the byte cap.
 func WithMaxBytes(maxBytes int64) Option {
 	return func(pool *TxPool) {
 		pool.maxBytes = maxBytes
+	}
+}
+
+// WithNowFunc overrides the wall-clock source used for residence timeouts and
+// sweep throttling. Intended for deterministic testing.
+func WithNowFunc(fn func() time.Time) Option {
+	return func(pool *TxPool) {
+		if fn != nil {
+			pool.nowFunc = fn
+		}
 	}
 }
 
@@ -79,6 +101,7 @@ type TxPool struct {
 	lastHeadTimeMs      int64
 	lastHeadNum         uint64
 	lastHeadHash        tcommon.Hash
+	headGen             uint64
 	lastSweepAt         time.Time
 	nowFunc             func() time.Time
 	allowExchange       func() bool
@@ -203,7 +226,13 @@ func (pool *TxPool) Add(tx *types.Transaction) error {
 		return ErrPoolFull
 	}
 
-	pool.pending[hash] = poolEntry{tx: tx, addedAt: now, sizeBytes: txSize}
+	pool.pending[hash] = poolEntry{
+		tx:               tx,
+		addedAt:          now,
+		sizeBytes:        txSize,
+		admittedHeadGen:  pool.headGen,
+		admittedHeadTime: pool.lastHeadTimeMs,
+	}
 	pool.totalBytes += int64(txSize)
 	pendingCount := len(pool.pending)
 	capacity := pool.maxSize
@@ -270,6 +299,7 @@ func (pool *TxPool) ResetHeadTime(headBlockTimeMs int64) {
 	}
 	pool.mu.Lock()
 	pool.lastHeadTimeMs = headBlockTimeMs
+	pool.headGen++
 	pool.mu.Unlock()
 }
 
@@ -401,6 +431,7 @@ func (pool *TxPool) ReorgRePush(dropped, applied []*types.Block, validateFn func
 				pool.lastHeadNum = newTip.Number()
 				pool.lastHeadHash = newTip.Hash()
 			}
+			pool.headGen++
 		}
 		pool.mu.Unlock()
 	}
@@ -472,7 +503,7 @@ func (pool *TxPool) recordCanonicalHeadLocked(blockNum uint64, blockHash, parent
 	isForkStep := blockNum > 0 && pool.lastHeadNum > 0 &&
 		(blockNum <= pool.lastHeadNum ||
 			(parentHash != (tcommon.Hash{}) && pool.lastHeadHash != (tcommon.Hash{}) && parentHash != pool.lastHeadHash))
-	if isForkStep {
+	if isForkStep || (blockNum > 0 && pool.lastHeadNum == 0) {
 		pool.lastHeadTimeMs = blockTimeMs
 	} else if blockTimeMs > pool.lastHeadTimeMs {
 		pool.lastHeadTimeMs = blockTimeMs
@@ -481,6 +512,7 @@ func (pool *TxPool) recordCanonicalHeadLocked(blockNum uint64, blockHash, parent
 		pool.lastHeadNum = blockNum
 		pool.lastHeadHash = blockHash
 	}
+	pool.headGen++
 }
 
 func (pool *TxPool) effectiveHeadTimeLocked(hintHeadTimeMs int64) int64 {
@@ -533,7 +565,16 @@ func (pool *TxPool) evictExpiredLocked(headBlockTimeMs int64, now time.Time) int
 	evicted := 0
 	timeout := pool.pendingTimeout
 	for h, entry := range pool.pending {
-		if headBlockTimeMs > 0 {
+		// Without a live canonical-head reader, an entry admitted since the last
+		// authoritative head hook may have been validated against a newly
+		// published replacement fork tip whose timestamp is earlier than the
+		// pool's stale lastHeadTimeMs (or a delayed PruneExpired hint). Defer
+		// on-chain expiration until the next authoritative head update advances
+		// headGen, while still enforcing wall-clock pendingTimeout unconditionally.
+		skipOnChainExp := pool.canonicalHeadTimeFn == nil &&
+			entry.admittedHeadGen == pool.headGen &&
+			(pool.lastHeadNum > 0 || headBlockTimeMs <= entry.admittedHeadTime)
+		if !skipOnChainExp && headBlockTimeMs > 0 {
 			if exp := entry.tx.Expiration(); exp > 0 && exp <= headBlockTimeMs {
 				pool.deletePendingLocked(h)
 				evicted++

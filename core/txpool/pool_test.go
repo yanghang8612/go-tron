@@ -579,17 +579,34 @@ func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
 		})
 		pool.OnBlock(dropped)
 		tx := makeTxWithExpiration(12, 300, baseMs+15_000)
+		txAlreadyOld := makeTxWithExpiration(12, 301, baseMs+5_000)
 		if err := pool.Add(tx); err != nil {
 			t.Fatal(err)
 		}
-		// Zero candidates in dropped; ReorgRePush must STILL reset head time to T+6s.
+		if err := pool.Add(txAlreadyOld); err != nil {
+			t.Fatal(err)
+		}
+		// Zero candidates in dropped; ReorgRePush must STILL reset head time to T+6s
+		// and advance headGen so pre-reorg entries are evaluated against T+6s.
 		_ = pool.ReorgRePush([]*types.Block{dropped}, []*types.Block{applied}, nil)
-		if evicted := pool.PruneExpired(baseMs + 6_000); evicted != 0 {
-			t.Fatalf("PruneExpired evicted %d after direct ReorgRePush, want 0", evicted)
+		if pool.lastHeadTimeMs != baseMs+6_000 || pool.lastHeadNum != 50 || pool.lastHeadHash != applied.Hash() {
+			t.Fatalf("after ReorgRePush head=(%d, %d, %x), want (%d, 50, %x)",
+				pool.lastHeadTimeMs, pool.lastHeadNum, pool.lastHeadHash, baseMs+6_000, applied.Hash())
+		}
+		// Use PruneExpired(0) (NOT T+6s) so no lower hint masks the recorded clock.
+		if evicted := pool.PruneExpired(0); evicted != 1 {
+			t.Fatalf("PruneExpired(0) evicted %d after direct ReorgRePush, want 1 (txAlreadyOld only)", evicted)
+		}
+		if pool.Get(txAlreadyOld.Hash()) != nil {
+			t.Fatal("txAlreadyOld (exp T+5s) should be evicted at reset head T+6s")
 		}
 		if pool.Get(tx.Hash()) == nil {
-			t.Fatal("tx evicted despite ReorgRePush resetting head time")
+			t.Fatal("tx (exp T+15s) evicted despite ReorgRePush resetting head time to T+6s")
 		}
+		if evicted := pool.PruneExpired(baseMs + 18_000); evicted != 0 {
+			t.Fatalf("stale PruneExpired(T+18s) after direct ReorgRePush evicted %d, want 0", evicted)
+		}
+
 		// Explicit ResetHeadTime also lowers clock cleanly after canonical advancement.
 		higherBlock := types.NewBlockFromPB(&corepb.Block{
 			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 51, Timestamp: baseMs + 25_000, ParentHash: applied.Hash().Bytes()}},
@@ -599,15 +616,80 @@ func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
 			t.Fatal("tx should be evicted at T+25s")
 		}
 		tx2 := makeTxWithExpiration(13, 400, baseMs+15_000)
+		tx2Old := makeTxWithExpiration(13, 401, baseMs+5_000)
 		if err := pool.Add(tx2); err != nil {
 			t.Fatal(err)
 		}
+		if err := pool.Add(tx2Old); err != nil {
+			t.Fatal(err)
+		}
 		pool.ResetHeadTime(baseMs + 6_000)
-		if evicted := pool.PruneExpired(baseMs + 6_000); evicted != 0 {
-			t.Fatalf("PruneExpired after ResetHeadTime evicted %d, want 0", evicted)
+		if pool.lastHeadTimeMs != baseMs+6_000 {
+			t.Fatalf("lastHeadTimeMs after ResetHeadTime = %d, want %d", pool.lastHeadTimeMs, baseMs+6_000)
+		}
+		if evicted := pool.PruneExpired(0); evicted != 1 {
+			t.Fatalf("PruneExpired(0) after ResetHeadTime evicted %d, want 1 (tx2Old only)", evicted)
+		}
+		if pool.Get(tx2Old.Hash()) != nil {
+			t.Fatal("tx2Old (exp T+5s) should be evicted at ResetHeadTime T+6s")
 		}
 		if pool.Get(tx2.Hash()) == nil {
-			t.Fatal("tx2 missing after ResetHeadTime")
+			t.Fatal("tx2 (exp T+15s) missing after ResetHeadTime")
+		}
+		if evicted := pool.PruneExpired(baseMs + 25_000); evicted != 0 {
+			t.Fatalf("stale PruneExpired(T+25s) after ResetHeadTime evicted %d, want 0", evicted)
+		}
+	})
+
+	// Preliminary unnumbered PruneExpired(T+18s) before any OnBlock must be
+	// overridden by the first numbered OnBlock(#1, T+6s) rather than pinning
+	// lastHeadTimeMs at T+18s.
+	t.Run("unnumbered_prune_overridden_by_first_numbered_onblock", func(t *testing.T) {
+		pool := New()
+		pool.nowFunc = func() time.Time { return now }
+
+		// Preliminary unnumbered hint establishes lastHeadTimeMs=T+18s while lastHeadNum==0.
+		if evicted := pool.PruneExpired(baseMs + 18_000); evicted != 0 {
+			t.Fatalf("preliminary PruneExpired evicted %d, want 0", evicted)
+		}
+		if pool.lastHeadTimeMs != baseMs+18_000 || pool.lastHeadNum != 0 {
+			t.Fatalf("after preliminary prune head=(%d, %d), want (%d, 0)",
+				pool.lastHeadTimeMs, pool.lastHeadNum, baseMs+18_000)
+		}
+		txValid := makeTxWithExpiration(19, 100, baseMs+15_000)
+		if err := pool.Add(txValid); err != nil {
+			t.Fatal(err)
+		}
+		// Repeated unnumbered PruneExpired(T+18s) must not evict same-generation entry.
+		if evicted := pool.PruneExpired(baseMs + 18_000); evicted != 0 {
+			t.Fatalf("repeated preliminary PruneExpired(T+18s) evicted %d, want 0", evicted)
+		}
+		// First numbered OnBlock(#1, T+6s) MUST override the unnumbered hint.
+		b1 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 1, Timestamp: baseMs + 6_000}},
+		})
+		pool.OnBlock(b1)
+		if pool.lastHeadTimeMs != baseMs+6_000 || pool.lastHeadNum != 1 || pool.lastHeadHash != b1.Hash() {
+			t.Fatalf("after first numbered OnBlock head=(%d, %d, %x), want (%d, 1, %x)",
+				pool.lastHeadTimeMs, pool.lastHeadNum, pool.lastHeadHash, baseMs+6_000, b1.Hash())
+		}
+		if pool.Get(txValid.Hash()) == nil {
+			t.Fatal("txValid (exp T+15s) falsely evicted on first numbered OnBlock(#1, T+6s)")
+		}
+		// Subsequent stale PruneExpired(T+18s) must neither evict txValid nor raise lastHeadTimeMs.
+		if evicted := pool.PruneExpired(baseMs + 18_000); evicted != 0 {
+			t.Fatalf("stale PruneExpired(T+18s) after first numbered OnBlock evicted %d, want 0", evicted)
+		}
+		if pool.lastHeadTimeMs != baseMs+6_000 {
+			t.Fatalf("stale PruneExpired raised lastHeadTimeMs to %d, want %d", pool.lastHeadTimeMs, baseMs+6_000)
+		}
+		// Advancing canonical head to T+15s MUST evict txValid.
+		b2 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 2, Timestamp: baseMs + 15_000, ParentHash: b1.Hash().Bytes()}},
+		})
+		pool.OnBlock(b2)
+		if pool.Get(txValid.Hash()) != nil {
+			t.Fatal("txValid (exp T+15s) should be evicted once canonical head reaches T+15s")
 		}
 	})
 
@@ -626,26 +708,18 @@ func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
 
 		// Directly assert that the empty-pool historical OnBlock recorded BOTH
 		// lastHeadTimeMs (T+18s) AND lastHeadNum (100) BEFORE any live OnBlock runs!
-		txAlreadyExpired := makeTxWithExpiration(14, 599, baseMs+17_000)
-		txStillValid := makeTxWithExpiration(14, 598, baseMs+20_000)
-		if err := pool.Add(txAlreadyExpired); err != nil {
-			t.Fatal(err)
+		if pool.lastHeadTimeMs != baseMs+18_000 || pool.lastHeadNum != 100 || pool.lastHeadHash != dropped.Hash() {
+			t.Fatalf("after historical empty-pool OnBlock head=(%d, %d, %x), want (%d, 100, %x)",
+				pool.lastHeadTimeMs, pool.lastHeadNum, pool.lastHeadHash, baseMs+18_000, dropped.Hash())
 		}
-		if err := pool.Add(txStillValid); err != nil {
-			t.Fatal(err)
+		// PruneExpired(T+25s) must NOT overwrite lastHeadTimeMs (proving lastHeadNum > 0).
+		if evicted := pool.PruneExpired(baseMs + 25_000); evicted != 0 {
+			t.Fatalf("empty pool PruneExpired(T+25s) evicted %d, want 0", evicted)
 		}
-		// PruneExpired(T+25s) must NOT overwrite lastHeadTimeMs (proving lastHeadNum > 0),
-		// and must evict txAlreadyExpired (<= T+18s) while keeping txStillValid (> T+18s).
-		if evicted := pool.PruneExpired(baseMs + 25_000); evicted != 1 {
-			t.Fatalf("after historical empty-pool OnBlock(T+18s), PruneExpired(T+25s) evicted %d, want 1", evicted)
+		if pool.lastHeadTimeMs != baseMs+18_000 || pool.lastHeadNum != 100 {
+			t.Fatalf("PruneExpired(T+25s) poisoned historical head to (%d, %d), want (%d, 100)",
+				pool.lastHeadTimeMs, pool.lastHeadNum, baseMs+18_000)
 		}
-		if pool.Get(txAlreadyExpired.Hash()) != nil {
-			t.Fatal("historical empty-pool OnBlock did not record lastHeadTimeMs=T+18s")
-		}
-		if pool.Get(txStillValid.Hash()) == nil {
-			t.Fatal("historical empty-pool OnBlock did not record lastHeadNum=100 (PruneExpired overwrote clock to T+25s)")
-		}
-		pool.Remove(txStillValid.Hash())
 
 		// Switch to live wall clock and apply replacement canonical branch at T+6s.
 		wall = time.UnixMilli(baseMs + 20_000)
@@ -737,8 +811,11 @@ func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
 			liveHeadMu.Unlock()
 		}
 
-		// 1. Standalone pool (no canonicalHeadTimeFn): PruneExpired(T+6s) MUST
-		//    bound eviction by headBlockTimeMs=T+6s during the pre-hook window.
+		// 1. Default production pool (NO canonicalHeadTimeFn): during the
+		//    pre-hook window, txAdmitted (exp T+15s) MUST survive both stale
+		//    PruneExpired(T+18s) AND fresh PruneExpired(T+6s), as well as
+		//    full-pool maxSize and maxBytes on-demand Add() sweeps, while still
+		//    honoring wall-clock pendingTimeout and post-hook expiration.
 		poolPrune := New()
 		poolPrune.nowFunc = func() time.Time { return now }
 		dropped := types.NewBlockFromPB(&corepb.Block{
@@ -749,6 +826,9 @@ func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
 		})
 		b101 := types.NewBlockFromPB(&corepb.Block{
 			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 101, Timestamp: baseMs + 6_000, ParentHash: b100.Hash().Bytes()}},
+		})
+		b102 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 102, Timestamp: baseMs + 15_000, ParentHash: b101.Hash().Bytes()}},
 		})
 		poolPrune.OnBlock(dropped)
 
@@ -773,6 +853,13 @@ func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
 			<-hooksDone
 			t.Fatal(err)
 		}
+		// Stale PruneExpired(T+18s) sampled just before replacement head publication.
+		if evicted := poolPrune.PruneExpired(baseMs + 18_000); evicted != 0 {
+			close(releaseHooks)
+			<-hooksDone
+			t.Fatalf("stale PruneExpired(T+18s) during fork publication window falsely evicted %d txs", evicted)
+		}
+		// Fresh PruneExpired(T+6s) sampled after replacement head publication.
 		if evicted := poolPrune.PruneExpired(readLiveHeadTime()); evicted != 0 {
 			close(releaseHooks)
 			<-hooksDone
@@ -787,6 +874,46 @@ func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
 		<-hooksDone
 		if poolPrune.Get(txAdmitted.Hash()) == nil {
 			t.Fatal("txAdmitted missing after deferred OnBlock ran")
+		}
+		// Once canonical head advances to T+15s, txAdmitted MUST be evicted.
+		poolPrune.OnBlock(b102)
+		if poolPrune.Get(txAdmitted.Hash()) != nil {
+			t.Fatal("txAdmitted should be evicted once canonical head reaches T+15s")
+		}
+
+		// 1b. Production default pools (NO canonicalHeadTimeFn) under full-pool
+		//     count (maxSize) and byte (maxBytes) exhaustion during the fork window.
+		txExtra := makeTxWithExpiration(18, 900, baseMs+30_000)
+		for _, tc := range []struct {
+			name string
+			opt  Option
+		}{
+			{"maxSize", WithMaxSize(1)},
+			{"maxBytes", WithMaxBytes(int64(proto.Size(txAdmitted.Proto())))},
+		} {
+			curNow := now
+			poolDefault := New(tc.opt, WithNowFunc(func() time.Time { return curNow }))
+			poolDefault.OnBlock(dropped)
+			if err := poolDefault.Add(txAdmitted); err != nil {
+				t.Fatalf("%s: Add txAdmitted: %v", tc.name, err)
+			}
+			// Advance past poolFullOnDemandSweepInterval (< pendingTimeout) so Add
+			// executes evictExpiredLocked with canonicalHeadTimeFn == nil.
+			curNow = curNow.Add(poolFullOnDemandSweepInterval + time.Second)
+			if err := poolDefault.Add(txExtra); err != ErrPoolFull {
+				t.Fatalf("%s: full-pool Add during fork window = %v, want ErrPoolFull", tc.name, err)
+			}
+			if poolDefault.Get(txAdmitted.Hash()) == nil {
+				t.Fatalf("%s: full-pool Add sweep falsely evicted txAdmitted during fork window", tc.name)
+			}
+			// Wall-clock pendingTimeout MUST still evict even before deferred hooks run.
+			curNow = now.Add(defaultPendingTimeout + 2*time.Second)
+			if err := poolDefault.Add(txExtra); err != nil {
+				t.Fatalf("%s: Add after pendingTimeout = %v, want nil", tc.name, err)
+			}
+			if poolDefault.Get(txAdmitted.Hash()) != nil {
+				t.Fatalf("%s: txAdmitted was not evicted after pendingTimeout", tc.name)
+			}
 		}
 
 		// 2. Full-pool on-demand Add() sweep with WithCanonicalHeadTimeFunc:
@@ -804,7 +931,6 @@ func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
 		// Advance wall clock past poolFullOnDemandSweepInterval (but < pendingTimeout)
 		// so the next Add triggers the full-pool on-demand expiration sweep.
 		poolFull.nowFunc = func() time.Time { return now.Add(poolFullOnDemandSweepInterval + time.Second) }
-		txExtra := makeTxWithExpiration(18, 900, baseMs+30_000)
 		if err := poolFull.Add(txExtra); err != ErrPoolFull {
 			t.Fatalf("full-pool Add during fork publication window = %v, want ErrPoolFull (txAdmitted must NOT be evicted)", err)
 		}
@@ -834,13 +960,22 @@ func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
 		pool.OnBlock(b101)
 		pool.OnBlock(b102) // newer canonical block arrived before async ReorgRePush ran
 		_ = pool.ReorgRePush([]*types.Block{dropped}, []*types.Block{b100, b101}, nil)
-		// Tx expiring at T+8s must still be evicted since canonical head is at T+9s (b102).
+		if pool.lastHeadTimeMs != baseMs+9_000 || pool.lastHeadNum != 102 || pool.lastHeadHash != b102.Hash() {
+			t.Fatalf("delayed ReorgRePush regressed head to (%d, %d, %x), want (%d, 102, %x)",
+				pool.lastHeadTimeMs, pool.lastHeadNum, pool.lastHeadHash, baseMs+9_000, b102.Hash())
+		}
+		// Tx expiring at T+8s must still be evicted on the next canonical block even if
+		// b103 carries timestamp T+9s (proving lastHeadTimeMs stayed at T+9s, not T+6s).
 		txExp8 := makeTxWithExpiration(14, 500, baseMs+8_000)
 		if err := pool.Add(txExp8); err != nil {
 			t.Fatal(err)
 		}
-		if evicted := pool.PruneExpired(0); evicted != 1 {
-			t.Fatalf("delayed ReorgRePush regressed lastHeadTimeMs below b102 (T+9s): evicted=%d, want 1", evicted)
+		b103 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 103, Timestamp: baseMs + 9_000, ParentHash: b102.Hash().Bytes()}},
+		})
+		pool.OnBlock(b103)
+		if pool.Get(txExp8.Hash()) != nil {
+			t.Fatal("delayed ReorgRePush regressed lastHeadTimeMs below b102 (T+9s): txExp8 survived b103")
 		}
 	})
 }

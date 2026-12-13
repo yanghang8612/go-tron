@@ -10,7 +10,6 @@ import (
 	"io"
 	"os"
 	"sort"
-	"strings"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core"
@@ -321,71 +320,9 @@ func diffC(got, want json.RawMessage) []FieldDiff {
 	var out []FieldDiff
 	out = append(out, diffSubtree("account", gotM["accounts"], wantM["accounts"])...)
 	out = append(out, diffMap("dp", gotM["dp"], wantM["dp"])...)
-	out = append(out, diffDPStrings("dpStrings", gotM["dpStrings"], wantM["dpStrings"])...)
+	out = append(out, diffMap("dpStrings", gotM["dpStrings"], wantM["dpStrings"])...)
 	sort.Slice(out, func(i, j int) bool { return out[i].Field < out[j].Field })
 	return out
-}
-
-// diffDPStrings compares dpStrings maps while maintaining backwards compatibility
-// with legacy pre-reversible oracle files whose binary properties (such as
-// active_default_operations / available_contract_type) were serialized as lossy
-// UTF-8 strings containing U+FFFD. When both sides use the reversible "hex:"
-// encoding, strict byte equality is enforced.
-func diffDPStrings(prefix string, got, want json.RawMessage) []FieldDiff {
-	var gotM, wantM map[string]json.RawMessage
-	_ = json.Unmarshal(got, &gotM)
-	_ = json.Unmarshal(want, &wantM)
-	if gotM == nil {
-		gotM = map[string]json.RawMessage{}
-	}
-	if wantM == nil {
-		wantM = map[string]json.RawMessage{}
-	}
-	keys := unionKeys(gotM, wantM)
-	var out []FieldDiff
-	for _, k := range keys {
-		g := string(gotM[k])
-		w := string(wantM[k])
-		if g == w {
-			continue
-		}
-		if legacyBinaryDPStringMatches(gotM[k], wantM[k]) {
-			continue
-		}
-		out = append(out, FieldDiff{Field: prefix + ":" + k, Got: g, Want: w})
-	}
-	return out
-}
-
-func legacyBinaryDPStringMatches(gotRaw, wantRaw json.RawMessage) bool {
-	if len(gotRaw) == 0 || len(wantRaw) == 0 {
-		return false
-	}
-	var gotStr, wantStr string
-	if err := json.Unmarshal(gotRaw, &gotStr); err != nil {
-		return false
-	}
-	if err := json.Unmarshal(wantRaw, &wantStr); err != nil {
-		return false
-	}
-	// Only apply legacy fallback when got uses reversible "hex:<hex>" and want is
-	// a legacy lossy JSON string (no "hex:" prefix, contains U+FFFD replacement).
-	if !strings.HasPrefix(gotStr, "hex:") || strings.HasPrefix(wantStr, "hex:") || !strings.ContainsRune(wantStr, '\ufffd') {
-		return false
-	}
-	raw, err := hex.DecodeString(strings.TrimPrefix(gotStr, "hex:"))
-	if err != nil {
-		return false
-	}
-	legacyJSON, err := json.Marshal(string(raw))
-	if err != nil {
-		return false
-	}
-	var legacyStr string
-	if err := json.Unmarshal(legacyJSON, &legacyStr); err != nil {
-		return false
-	}
-	return legacyStr == wantStr
 }
 
 // diffSubtree compares a "accounts" subtree: { <hex>: { <field>: v } }.

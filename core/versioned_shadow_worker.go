@@ -3684,7 +3684,7 @@ func validatePublicNetReservation(reservation state.PublicNetReservation, writes
 		// timestamp already equals this block's resource time.
 		timeOK = reservation.StartTime == reservation.ResourceTime
 	}
-	return usageOK && timeOK && usage == reservation.RecoveredUsage+reservation.Delta
+	return usageOK && timeOK && usage == increaseGlobalUsageForDP(reservation.RecoveredUsage, reservation.Delta, dynProps)
 }
 
 type publicNetWriteOverride struct {
@@ -3717,7 +3717,7 @@ func overridePublicNetReservation(result *discardShadowTaskResult, dynProps *sta
 	currentUsage := dynProps.PublicNetUsage()
 	currentTime := dynProps.PublicNetTime()
 	recoveredUsage := recoverUsageForDP(currentUsage, currentTime, reservation.ResourceTime, dynProps)
-	if publicLimit != reservation.Limit || recoveredUsage > publicLimit || reservation.Delta > publicLimit-recoveredUsage {
+	if publicLimit != reservation.Limit || recoveredUsage < 0 || recoveredUsage > publicLimit || reservation.Delta > publicLimit-recoveredUsage {
 		return publicNetWriteOverride{reservation: true}, false
 	}
 	usageKey := state.TransactionAccessKey{Kind: state.TransactionAccessDynamicInt, LogicalKey: "public_net_usage"}
@@ -3735,7 +3735,7 @@ func overridePublicNetReservation(result *discardShadowTaskResult, dynProps *sta
 	}
 	orderedUsage := usageValue
 	orderedUsage.Value = append([]byte(nil), usageValue.Value...)
-	binary.BigEndian.PutUint64(orderedUsage.Value, uint64(recoveredUsage+reservation.Delta))
+	binary.BigEndian.PutUint64(orderedUsage.Value, uint64(increaseGlobalUsageForDP(recoveredUsage, reservation.Delta, dynProps)))
 	result.writes[usageKey] = orderedUsage
 	if !currentTimeStored || currentTime != reservation.ResourceTime {
 		orderedTime := state.TransactionWriteValue{Exists: true, Value: make([]byte, 8)}
@@ -3805,7 +3805,7 @@ func (pre *discardShadowPreexecution) projectPublicNetBoundary(txIndex int, dynP
 	}
 	projection.admitted = true
 	projection.rebased = currentUsage != reservation.StartUsage || currentTime != reservation.StartTime
-	projection.expectedUsage = recoveredUsage + reservation.Delta
+	projection.expectedUsage = increaseGlobalUsageForDP(recoveredUsage, reservation.Delta, dynProps)
 	projection.expectedTime = reservation.ResourceTime
 	projection.expectedTimeSet = !currentTimeStored || currentTime != reservation.ResourceTime
 }

@@ -7,8 +7,11 @@ import (
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state"
+	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 // newNetWindowDynProps builds a DynamicProperties for the bandwidth-window tests:
@@ -426,9 +429,9 @@ func TestChargeStakedNet_SharedDecayDifferentialAndZeroAllocs(t *testing.T) {
 	//  2. V1 hardened (global 28800-slot window, usage=MaxInt64, elapsed=0):
 	//     Java ResourceProcessor.increase computes divideCeilExact(MaxInt64*1e6, 28800)
 	//     BEFORE checking lastTime != now, so it MUST panic with ArithmeticOverflowError.
-	//  3. V1 hardened large non-overflowing usage (265_633_114_661_417_547, elapsed=0):
+	//  3. V1 hardened large non-overflowing usage (265_633_114_661_417_543, elapsed=0):
 	//     cost > netLimit - recovered rejects cleanly without state mutation.
-	//  4. Pre-hardening V1 negative recovery (usage=1e13, elapsed=1 -> recovered=-8446744073709)
+	//  4. Pre-hardening V1 negative recovery (usage=1e13, elapsed=1 -> recovered=-8446450783984)
 	//     with netLimit=9223372036854774784, cost=268: Java signed subtraction
 	//     (netLimit - recovered) wraps negative and rejects cleanly.
 	for _, tc := range []struct {
@@ -532,7 +535,7 @@ func TestChargeStakedNet_SharedDecayDifferentialAndZeroAllocs(t *testing.T) {
 
 	t.Run("overflow_parity/v1_pre_harden_negative_recovery_signed_wrap_rejects", func(t *testing.T) {
 		const (
-			usage    = int64(10_000_000_000_000)  // 10^13: pre-harden recovery wraps to -8446744073709
+			usage    = int64(10_000_000_000_000)  // 10^13: pre-harden elapsed=1 recovery wraps to -8446450783984
 			netLimit = int64(9223372036854774784) // MaxInt64 - 1023
 			initTime = int64(1_000_000)
 		)
@@ -542,8 +545,8 @@ func TestChargeStakedNet_SharedDecayDifferentialAndZeroAllocs(t *testing.T) {
 		if gotLimit := availableAccountNetForFrozen(1_000_000, dp); gotLimit != netLimit {
 			t.Fatalf("precondition limit=%d want %d", gotLimit, netLimit)
 		}
-		if rec := recoverUsageForDP(usage, initTime, initTime+1, dp); rec >= 0 {
-			t.Fatalf("precondition: expected negative pre-harden recovery, got %d", rec)
+		if rec := recoverUsageForDP(usage, initTime, initTime+1, dp); rec != -8_446_450_783_984 {
+			t.Fatalf("precondition: elapsed=1 pre-harden recovery = %d, want -8446450783984", rec)
 		}
 
 		sdb := newTestState(t)
@@ -561,6 +564,322 @@ func TestChargeStakedNet_SharedDecayDifferentialAndZeroAllocs(t *testing.T) {
 		}
 		if gotTime := sdb.GetLatestConsumeTime(addr); gotTime != initTime {
 			t.Fatalf("latest_consume_time mutated on pre-harden signed-wrap reject: got %d", gotTime)
+		}
+	})
+
+	// Java parity for negative elapsed time, negative usage, and negative hardened overflow (CHAIN-12 P2-1).
+	t.Run("java_parity/negative_elapsed_and_negative_usage", func(t *testing.T) {
+		const initTime = int64(1_000_000)
+
+		// 1. (usage=28800, elapsed=-1, !harden, limit=29068, cost=268) -> recovers 28801, rejects.
+		dp1 := newNetWindowDynProps(false, false)
+		dp1.Set("total_net_limit", 29_068)
+		dp1.SetTotalNetWeight(1)
+		if rec := recoverUsageForDP(28_800, initTime, initTime-1, dp1); rec != 28_801 {
+			t.Fatalf("recover(28800, elapsed=-1, !harden) = %d, want 28801", rec)
+		}
+		sdb1 := newTestState(t)
+		addr1 := testProcessorAddr(92)
+		sdb1.CreateAccount(addr1, corepb.AccountType_Normal)
+		sdb1.FreezeV1Bandwidth(addr1, 1_000_000, 2_000_000)
+		sdb1.SetNetUsage(addr1, 28_800)
+		sdb1.SetLatestConsumeTime(addr1, initTime)
+		if ok := chargeStakedNet(sdb1, dp1, addr1, 268, initTime-1); ok {
+			t.Fatal("elapsed=-1 with limit=29068 and recovered=28801 must reject cost=268")
+		}
+		if got := sdb1.GetNetUsage(addr1); got != 28_800 {
+			t.Fatalf("net_usage mutated on elapsed=-1 reject: got %d", got)
+		}
+
+		// 2. (usage=-28800, elapsed=0, !harden, limit=100, cost=268) -> recovers -28800, accepts, persists -28531.
+		dp2 := newNetWindowDynProps(false, false)
+		dp2.Set("total_net_limit", 100)
+		dp2.SetTotalNetWeight(1)
+		if rec := recoverUsageForDP(-28_800, initTime, initTime, dp2); rec != -28_800 {
+			t.Fatalf("recover(-28800, elapsed=0, !harden) = %d, want -28800", rec)
+		}
+		sdb2 := newTestState(t)
+		addr2 := testProcessorAddr(93)
+		sdb2.CreateAccount(addr2, corepb.AccountType_Normal)
+		sdb2.FreezeV1Bandwidth(addr2, 1_000_000, 2_000_000)
+		sdb2.SetNetUsage(addr2, -28_800)
+		sdb2.SetLatestConsumeTime(addr2, initTime)
+		if ok := chargeStakedNet(sdb2, dp2, addr2, 268, initTime); !ok {
+			t.Fatal("usage=-28800, limit=100, cost=268 must accept")
+		}
+		if got := sdb2.GetNetUsage(addr2); got != -28_531 {
+			t.Fatalf("persisted net_usage for (-28800, 268, !harden) = %d, want -28531", got)
+		}
+
+		// 3. (usage=-MaxInt64, elapsed=28800, harden=true) -> panics with ArithmeticOverflowError.
+		dp3 := newNetWindowDynProps(false, false)
+		dp3.Set("allow_harden_resource_calculation", 1)
+		dp3.Set("total_net_limit", 100_000)
+		dp3.SetTotalNetWeight(1)
+		sdb3 := newTestState(t)
+		addr3 := testProcessorAddr(94)
+		sdb3.CreateAccount(addr3, corepb.AccountType_Normal)
+		sdb3.FreezeV1Bandwidth(addr3, 1_000_000, 2_000_000)
+		sdb3.SetNetUsage(addr3, -math.MaxInt64)
+		sdb3.SetLatestConsumeTime(addr3, initTime)
+		var panicked bool
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					if _, ok := tcommon.ArithmeticOverflowFromPanic(r); ok {
+						panicked = true
+						return
+					}
+					panic(r)
+				}
+			}()
+			_ = chargeStakedNet(sdb3, dp3, addr3, 268, initTime+int64(params.WindowSizeSlots))
+		}()
+		if !panicked {
+			t.Fatal("(-MaxInt64, elapsed=28800, harden=true) must panic with ArithmeticOverflowError")
+		}
+	})
+
+	// Java parity for second equal-time increase() persistence on accepted V1/global charges (CHAIN-12 P2-2).
+	t.Run("java_parity/v1_second_increase_persisted_usage", func(t *testing.T) {
+		const initTime = int64(1_000_000)
+		for _, tc := range []struct {
+			name        string
+			initUsage   int64
+			elapsed     int64
+			harden      bool
+			limit       int64
+			wantRecover int64
+			wantPersist int64
+		}{
+			{
+				name:        "pre_harden_1e13_elapsed_0",
+				initUsage:   10_000_000_000_000,
+				elapsed:     0,
+				harden:      false,
+				limit:       100_000,
+				wantRecover: -8_446_744_073_709,
+				wantPersist: -8_446_744_073_440,
+			},
+			{
+				name:        "pre_harden_1e13_elapsed_1",
+				initUsage:   10_000_000_000_000,
+				elapsed:     1,
+				harden:      false,
+				limit:       100_000,
+				wantRecover: -8_446_450_783_984,
+				wantPersist: -8_446_450_783_715,
+			},
+			{
+				name:        "hardened_max_safe_elapsed_0_wraps_on_second_increase",
+				initUsage:   265_633_114_661_417_543,
+				elapsed:     0,
+				harden:      true,
+				limit:       math.MaxInt64,
+				wantRecover: 265_633_114_661_417_543,
+				wantPersist: -265_633_114_661_417_275,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dp := newNetWindowDynProps(false, false)
+				if tc.harden {
+					dp.Set("allow_harden_resource_calculation", 1)
+				}
+				dp.Set("total_net_limit", tc.limit)
+				dp.SetTotalNetWeight(1)
+
+				if gotRec := recoverUsageForDP(tc.initUsage, initTime, initTime+tc.elapsed, dp); gotRec != tc.wantRecover {
+					t.Fatalf("recoverUsageForDP = %d, want %d", gotRec, tc.wantRecover)
+				}
+
+				sdb := newTestState(t)
+				addr := testProcessorAddr(95)
+				sdb.CreateAccount(addr, corepb.AccountType_Normal)
+				sdb.FreezeV1Bandwidth(addr, 1_000_000, 2_000_000)
+				sdb.SetNetUsage(addr, tc.initUsage)
+				sdb.SetLatestConsumeTime(addr, initTime)
+
+				if ok := chargeStakedNet(sdb, dp, addr, 268, initTime+tc.elapsed); !ok {
+					t.Fatalf("chargeStakedNet unexpectedly rejected")
+				}
+				if got := sdb.GetNetUsage(addr); got != tc.wantPersist {
+					t.Fatalf("persisted net_usage = %d, want %d", got, tc.wantPersist)
+				}
+				if gotTime := sdb.GetLatestConsumeTime(addr); gotTime != initTime+tc.elapsed {
+					t.Fatalf("latest_consume_time = %d, want %d", gotTime, initTime+tc.elapsed)
+				}
+			})
+		}
+
+		// Also verify free/public net path persists second equal-time increase (not recovered+txSize).
+		dpFree := newNetWindowDynProps(false, false)
+		dpFree.Set("allow_harden_resource_calculation", 1)
+		dpFree.Set("free_net_limit", math.MaxInt64)
+		dpFree.Set("public_net_limit", math.MaxInt64)
+		dpFree.Set("public_net_usage", 265_633_114_661_417_543)
+		dpFree.Set("public_net_time", initTime)
+
+		sdbFree := newTestState(t)
+		sender := testProcessorAddr(96)
+		recip := testProcessorAddr(97)
+		sdbFree.CreateAccount(sender, corepb.AccountType_Normal)
+		sdbFree.CreateAccount(recip, corepb.AccountType_Normal)
+		sdbFree.SetFreeNetUsage(sender, 265_633_114_661_417_543)
+		sdbFree.SetLatestConsumeFreeTime(sender, initTime)
+		param, err := anypb.New(&contractpb.TransferContract{
+			OwnerAddress: sender.Bytes(),
+			ToAddress:    recip.Bytes(),
+			Amount:       100,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_TransferContract,
+					Parameter: param,
+				}},
+			},
+		})
+		res, err := consumeBandwidthWithResourceTime(sdbFree, dpFree, tx, initTime*3000, initTime)
+		if err != nil {
+			t.Fatalf("consumeBandwidthWithResourceTime free/public net: %v", err)
+		}
+		wantFreePersist := increaseHardened(265_633_114_661_417_543, res.NetUsage, 0, 0, int64(params.WindowSizeSlots))
+		if got := sdbFree.GetFreeNetUsage(sender); got != wantFreePersist || got >= 0 {
+			t.Fatalf("free_net_usage = %d, want wrapped Java value %d", got, wantFreePersist)
+		}
+		if got := dpFree.PublicNetUsage(); got != wantFreePersist || got >= 0 {
+			t.Fatalf("public_net_usage = %d, want wrapped Java value %d", got, wantFreePersist)
+		}
+
+		// Also verify useAssetAccountNet persists second equal-time increase on
+		// both sender free asset net and asset public free net counters.
+		dpAsset := newNetWindowDynProps(false, false)
+		dpAsset.Set("allow_harden_resource_calculation", 1)
+		dpAsset.SetAllowSameTokenName(true)
+		dpAsset.Set("total_net_limit", 100_000)
+		dpAsset.SetTotalNetWeight(1)
+
+		sdbAsset := newTestState(t)
+		assetIssuer := testProcessorAddr(101)
+		assetSender := testProcessorAddr(102)
+		assetRecip := testProcessorAddr(103)
+		sdbAsset.CreateAccount(assetIssuer, corepb.AccountType_Normal)
+		sdbAsset.CreateAccount(assetSender, corepb.AccountType_Normal)
+		sdbAsset.CreateAccount(assetRecip, corepb.AccountType_Normal)
+		sdbAsset.FreezeV1Bandwidth(assetIssuer, 1_000_000, 2_000_000)
+
+		const tokenID = int64(1_000_777)
+		const tokenIDStr = "1000777"
+		assetPB := &contractpb.AssetIssueContract{
+			Id:                      tokenIDStr,
+			Name:                    []byte("TOK"),
+			OwnerAddress:            assetIssuer.Bytes(),
+			FreeAssetNetLimit:       math.MaxInt64,
+			PublicFreeAssetNetLimit: math.MaxInt64,
+		}
+		if err := sdbAsset.WriteAssetIssue(tokenID, assetPB); err != nil {
+			t.Fatal(err)
+		}
+		if err := sdbAsset.WriteAssetIssueBandwidth(tokenID, 265_633_114_661_417_543, initTime); err != nil {
+			t.Fatal(err)
+		}
+		sdbAsset.SetFreeAssetNetUsageV2(assetSender, tokenIDStr, 265_633_114_661_417_543)
+		sdbAsset.SetLatestAssetOperationTimeV2(assetSender, tokenIDStr, initTime)
+
+		assetParam, err := anypb.New(&contractpb.TransferAssetContract{
+			AssetName:    []byte(tokenIDStr),
+			OwnerAddress: assetSender.Bytes(),
+			ToAddress:    assetRecip.Bytes(),
+			Amount:       10,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assetTx := types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_TransferAssetContract,
+					Parameter: assetParam,
+				}},
+			},
+		})
+		assetRes, err := consumeBandwidthWithResourceTime(sdbAsset, dpAsset, assetTx, initTime*3000, initTime)
+		if err != nil {
+			t.Fatalf("consumeBandwidthWithResourceTime asset net: %v", err)
+		}
+		wantAssetPersist := increaseHardened(265_633_114_661_417_543, assetRes.NetUsage, 0, 0, int64(params.WindowSizeSlots))
+		if got := sdbAsset.GetFreeAssetNetUsageV2(assetSender, tokenIDStr); got != wantAssetPersist || got >= 0 {
+			t.Fatalf("free_asset_net_usage_v2 = %d, want wrapped Java value %d", got, wantAssetPersist)
+		}
+		assetView, ok, err := sdbAsset.ReadAssetBandwidthView(tokenID)
+		if err != nil || !ok {
+			t.Fatalf("ReadAssetBandwidthView: ok=%v err=%v", ok, err)
+		}
+		if assetView.PublicFreeAssetNetUsage != wantAssetPersist || assetView.PublicFreeAssetNetUsage >= 0 {
+			t.Fatalf("public_free_asset_net_usage = %d, want wrapped Java value %d", assetView.PublicFreeAssetNetUsage, wantAssetPersist)
+		}
+	})
+
+	// Java evaluation-order parity in free bandwidth (CHAIN-12 P2-3):
+	// when account free bandwidth is exhausted, skip public recovery so an
+	// overflowing public_net_usage == MaxInt64 does NOT panic and falls through
+	// cleanly to TRX fee burn.
+	t.Run("java_parity/free_net_exhausted_skips_public_recovery_and_burns_trx", func(t *testing.T) {
+		const resourceTime = int64(1_000_000)
+		const prevBlockTime = resourceTime * 3000
+
+		dp := newNetWindowDynProps(true, true)
+		dp.Set("allow_harden_resource_calculation", 1)
+		dp.Set("free_net_limit", 5_000)
+		dp.Set("public_net_limit", 100_000)
+		dp.Set("public_net_usage", math.MaxInt64)
+		dp.Set("public_net_time", resourceTime)
+		dp.Set("transaction_fee", 1_000)
+
+		sdb := newTestState(t)
+		sender := testProcessorAddr(98)
+		recip := testProcessorAddr(100)
+		sdb.CreateAccount(sender, corepb.AccountType_Normal)
+		sdb.CreateAccount(recip, corepb.AccountType_Normal)
+		sdb.AddBalance(sender, 10_000_000)
+		// Exhaust account free bandwidth at the current resource slot.
+		sdb.SetFreeNetUsage(sender, 5_000)
+		sdb.SetLatestConsumeFreeTime(sender, resourceTime)
+
+		param, err := anypb.New(&contractpb.TransferContract{
+			OwnerAddress: sender.Bytes(),
+			ToAddress:    recip.Bytes(),
+			Amount:       100,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := types.NewTransactionFromPB(&corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_TransferContract,
+					Parameter: param,
+				}},
+			},
+		})
+		wantSize := txBandwidthSize(tx, dp.AllowCreationOfContracts())
+		wantFee := wantSize * 1_000
+
+		res, err := consumeBandwidthWithResourceTime(sdb, dp, tx, prevBlockTime, resourceTime)
+		if err != nil {
+			t.Fatalf("consumeBandwidthWithResourceTime failed instead of burning TRX: %v", err)
+		}
+		if !res.NetFeeForBandwidth || res.NetFee != wantFee || res.NetUsage != 0 {
+			t.Fatalf("BandwidthResult = %+v, want NetFee=%d NetFeeForBandwidth=true NetUsage=0", res, wantFee)
+		}
+		if gotBal := sdb.GetBalance(sender); gotBal != 10_000_000-wantFee {
+			t.Fatalf("sender balance = %d, want %d", gotBal, 10_000_000-wantFee)
+		}
+		if gotPub := dp.PublicNetUsage(); gotPub != math.MaxInt64 {
+			t.Fatalf("public_net_usage mutated on fallback: got %d", gotPub)
 		}
 	})
 

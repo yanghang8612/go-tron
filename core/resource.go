@@ -109,21 +109,29 @@ func recoverUsageForDP(oldUsage, lastTime, now int64, dp *state.DynamicPropertie
 }
 
 func recoverUsageWithHarden(oldUsage, lastTime, now int64, harden bool) int64 {
-	if oldUsage <= 0 {
+	if oldUsage == 0 {
 		return 0
 	}
 	windowSize := int64(params.WindowSizeSlots)
 	// java ResourceProcessor.increase(oldUsage, 0, lastTime, now, windowSize):
 	// computes divideCeil(oldUsage * precision, windowSize) BEFORE checking
-	// lastTime != now (so under harden out-of-range usages panic with
-	// ArithmeticOverflowError even at elapsed == 0 or elapsed >= windowSize).
+	// lastTime != now, and routes negative usage and negative elapsed time
+	// through the exact same precision-averaging formula (no early shortcuts).
 	if harden {
 		return increaseHardened(oldUsage, 0, lastTime, now, windowSize)
 	}
-	if now < lastTime {
-		return oldUsage
-	}
 	return increase(oldUsage, 0, lastTime, now, windowSize)
+}
+
+// increaseGlobalUsageForDP mirrors java-tron's second equal-time
+// ResourceProcessor.increase(recovered, cost, now, now, windowSize) performed
+// when persisting successful global-window bandwidth charges.
+func increaseGlobalUsageForDP(lastUsage, cost int64, dp *state.DynamicProperties) int64 {
+	windowSize := int64(params.WindowSizeSlots)
+	if dp != nil && dp.AllowHardenResourceCalculation() {
+		return increaseHardened(lastUsage, cost, 0, 0, windowSize)
+	}
+	return increase(lastUsage, cost, 0, 0, windowSize)
 }
 
 func calculateGlobalResourceLimitV1(frozen, totalLimit, totalWeight int64, harden bool) int64 {

@@ -502,46 +502,145 @@ func TestConformance_DiffCCatchesUnapprovedDPStrings(t *testing.T) {
 		}
 	})
 
-	// Legacy smoke-oracle compatibility: unchanged binary DPs serialized as lossy
-	// U+FFFD JSON strings in older oracles must not emit spurious diffs when an
-	// allowlisted integer DP triggers diffC, while genuine byte changes still diff.
-	t.Run("legacy_lossy_oracle_binary_dp_compatibility", func(t *testing.T) {
-		rawOps := []byte{0x7f, 0xff, 0x1f, 0xfe, 0x03, 0x3e}
-		legacyJSON, err := json.Marshal(string(rawOps))
+	// Strict fail-closed dpStrings comparison (CHAIN-17): diffC must NEVER
+	// heuristically equate "hex:<...>" reversible encodings with U+FFFD strings
+	// (valid UTF-8 replacement characters or legacy lossy oracle strings).
+	t.Run("dpStrings_fail_closed_strict_comparison", func(t *testing.T) {
+		legacyFFJSON, err := json.Marshal(string([]byte{0xff}))
 		if err != nil {
 			t.Fatal(err)
 		}
-		gotC, _ := json.Marshal(map[string]any{
-			"accounts": map[string]any{},
-			"dp":       map[string]int64{"energy_fee": 420},
-			"dpStrings": map[string]string{
-				"active_default_operations": encodeDiagnosticDPString("active_default_operations", string(rawOps)),
-			},
-		})
-		wantLegacyC, _ := json.Marshal(map[string]any{
-			"accounts": map[string]any{},
-			"dp":       map[string]int64{"energy_fee": 100},
-			"dpStrings": map[string]json.RawMessage{
-				"active_default_operations": legacyJSON,
-			},
-		})
-		diffs := diffC(gotC, wantLegacyC)
-		if len(diffs) != 1 || diffs[0].Field != "dp:energy_fee" {
-			t.Fatalf("legacy lossy oracle produced spurious dpStrings diff: %+v", diffs)
+		var legacyFFStr string
+		if err := json.Unmarshal(legacyFFJSON, &legacyFFStr); err != nil {
+			t.Fatal(err)
+		}
+		if legacyFFStr != "\ufffd" {
+			t.Fatalf("precondition: expected lossy 0xff string to be U+FFFD, got %q", legacyFFStr)
 		}
 
-		// If the non-U+FFFD bytes actually changed (0x3e -> 0x7e), legacy diff MUST report it.
-		mutatedOps := []byte{0x7f, 0xff, 0x1f, 0xfe, 0x03, 0x7e}
-		gotMutC, _ := json.Marshal(map[string]any{
-			"accounts": map[string]any{},
-			"dp":       map[string]int64{"energy_fee": 100},
-			"dpStrings": map[string]string{
-				"active_default_operations": encodeDiagnosticDPString("active_default_operations", string(mutatedOps)),
+		makeDiag := func(dpEnergy int64, dpVal string) json.RawMessage {
+			raw, err := json.Marshal(map[string]any{
+				"accounts":  map[string]any{},
+				"dp":        map[string]int64{"energy_fee": dpEnergy},
+				"dpStrings": map[string]string{"raw_bitmap": dpVal},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return raw
+		}
+
+		cases := []struct {
+			name string
+			got  string
+			want string
+		}{
+			{"hex_ff_vs_valid_utf8_fffd", "hex:ff", "\ufffd"},
+			{"valid_utf8_fffd_vs_hex_ff", "\ufffd", "hex:ff"},
+			{"hex_fe_vs_legacy_lossy_ff", "hex:fe", legacyFFStr},
+			{"hex_ff_vs_hex_fe", "hex:ff", "hex:fe"},
+			{"malformed_hex_zz_vs_fffd", "hex:zz", "\ufffd"},
+			{"literal_hex_prefix_vs_raw_ff", encodeDiagnosticDPString("raw_bitmap", "hex:ff"), encodeDiagnosticDPString("raw_bitmap", "\xff")},
+			{"raw_ff_vs_literal_hex_prefix", encodeDiagnosticDPString("raw_bitmap", "\xff"), encodeDiagnosticDPString("raw_bitmap", "hex:ff")},
+		}
+		for _, tc := range cases {
+			diffs := diffC(makeDiag(100, tc.got), makeDiag(100, tc.want))
+			if len(diffs) != 1 || diffs[0].Field != "dpStrings:raw_bitmap" {
+				t.Fatalf("%s: diffC(%q, %q) = %+v, want single dpStrings:raw_bitmap diff", tc.name, tc.got, tc.want, diffs)
+			}
+		}
+
+		// End-to-end ReplayRange: build an exact oracle for energy_fee=100 and
+		// raw_bitmap=0xff serialized as legacy lossy U+FFFD, then replay with
+		// energy_fee=420 (allowlisted) and raw_bitmap=0xfe. Only those two
+		// fields differ, so any U+FFFD fallback would silently report Passed=true;
+		// fail-closed diffC MUST fail with unhandled dpStrings:raw_bitmap.
+		mixDir := t.TempDir()
+		mixWitnessHex := "41" + strings.Repeat("d", 40)
+		mixWitness, err := ParseAddress(mixWitnessHex)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mixSeed := Seed{
+			Schema:           SchemaVersion,
+			StartHeight:      100,
+			DynamicProps:     map[string]int64{"witness_pay_per_block": 32_000_000, "energy_fee": 100},
+			DynamicPropsHex:  map[string]string{"raw_bitmap": "ff"},
+			Accounts:         []SeedAccount{{Address: mixWitnessHex, Balance: 1000, AccountType: 0}},
+			ClosureAddresses: []string{mixWitnessHex},
+		}
+		mixSeedPath := filepath.Join(mixDir, "seed.json")
+		writeJSON(t, mixSeedPath, mixSeed)
+
+		mixBlk := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{Number: 100, Timestamp: 300_000, WitnessAddress: mixWitness[:]},
 			},
 		})
-		mutDiffs := diffC(gotMutC, wantLegacyC)
-		if len(mutDiffs) != 1 || mutDiffs[0].Field != "dpStrings:active_default_operations" {
-			t.Fatalf("expected genuine binary change against legacy oracle to diff, got %+v", mutDiffs)
+		mixLoaded, err := LoadSeed(mixSeedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := core.ProcessBlock(mixLoaded.StateDB, mixLoaded.DynProps, mixBlk, mixLoaded.DiskDB,
+			[]tcommon.Address{mixWitness}, 0, false); err != nil {
+			t.Fatal(err)
+		}
+		origDigestB := DigestB(mixLoaded.StateDB, mixLoaded.DiskDB, mixLoaded.Closure, mixLoaded.DynProps)
+		origDiagC := DigestC(mixLoaded.StateDB, mixLoaded.DiskDB, mixLoaded.Closure, mixLoaded.DynProps)
+		var diagObj map[string]json.RawMessage
+		if err := json.Unmarshal(origDiagC, &diagObj); err != nil {
+			t.Fatal(err)
+		}
+		var dpStrs map[string]string
+		if err := json.Unmarshal(diagObj["dpStrings"], &dpStrs); err != nil {
+			t.Fatal(err)
+		}
+		dpStrs["raw_bitmap"] = legacyFFStr // legacy lossy oracle encoding of 0xff
+		dpStrsRaw, err := json.Marshal(dpStrs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		diagObj["dpStrings"] = dpStrsRaw
+		legacyDiag, err := json.Marshal(diagObj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Now mutate replay seed: energy_fee=420 (allowlisted) + raw_bitmap=0xfe.
+		mixSeed.DynamicProps["energy_fee"] = 420
+		mixSeed.DynamicPropsHex["raw_bitmap"] = "fe"
+		writeJSON(t, mixSeedPath, mixSeed)
+
+		mixBlocksPath := filepath.Join(mixDir, "blocks.bin")
+		if err := WriteBlocks(mixBlocksPath, []*types.Block{mixBlk}); err != nil {
+			t.Fatal(err)
+		}
+		mixOraclePath := filepath.Join(mixDir, "oracle.ndjson")
+		if err := WriteOracle(mixOraclePath, []OracleEntry{{
+			BlockNum: 100,
+			DigestB:  hex.EncodeToString(origDigestB[:]),
+			DiagC:    legacyDiag,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		mixAllowPath := filepath.Join(mixDir, "allowlist.json")
+		writeJSON(t, mixAllowPath, []AllowlistEntry{{BlockNum: 100, Field: "dp:energy_fee", Reason: "allow int dp only"}})
+
+		rep, err := ReplayRange(context.Background(), ReplayConfig{
+			RangeName:       "test-fail-closed-mixed-legacy-dp",
+			SeedPath:        mixSeedPath,
+			BlocksPath:      mixBlocksPath,
+			OraclePath:      mixOraclePath,
+			AllowlistPath:   mixAllowPath,
+			ActiveWitnesses: []tcommon.Address{mixWitness},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Passed {
+			t.Fatal("ReplayRange silently passed mixed allowlisted dp:energy_fee + legacy U+FFFD binary DP mismatch")
+		}
+		if len(rep.FirstFailure.FieldDiffs) != 1 || rep.FirstFailure.FieldDiffs[0].Field != "dpStrings:raw_bitmap" {
+			t.Fatalf("expected sole unhandled dpStrings:raw_bitmap diff, got %+v", rep.FirstFailure.FieldDiffs)
 		}
 	})
 }
