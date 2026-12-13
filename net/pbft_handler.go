@@ -73,6 +73,11 @@ type PbftHandler struct {
 	rawDedupMu sync.Mutex
 	rawDedup   map[[32]byte]time.Time
 
+	// slotPersistMu serializes generation-bound quorum DB writes against
+	// fork-switch / replacement slot supersession per slot without holding
+	// smMu across Pebble I/O. Lock order: slotPersistMu[stripe] -> smMu -> mu (leaf).
+	slotPersistMu [64]sync.Mutex
+
 	// State machine (protected by smMu):
 	preVotes           map[string][]byte            // key = no (viewN_dataType) → data hash/payload
 	pareVoteMap        map[string]struct{}          // key = smKey (viewN_dataType_srAddrHex)
@@ -886,6 +891,15 @@ func (h *PbftHandler) markCompletedNoLock(no string, data []byte, now time.Time)
 	}
 }
 
+func (h *PbftHandler) slotPersistLock(no string) *sync.Mutex {
+	var hash uint32 = 2166136261
+	for i := 0; i < len(no); i++ {
+		hash ^= uint32(no[i])
+		hash *= 16777619
+	}
+	return &h.slotPersistMu[hash%uint32(len(h.slotPersistMu))]
+}
+
 func (h *PbftHandler) onPrePrepare(raw *corepb.PBFTMessage_Raw, rawBytes, sig []byte, srAddr tcommon.Address, isSwitch bool) {
 	h.onPrePrepareWithDedup(raw, rawBytes, sig, srAddr, isSwitch, "")
 }
@@ -896,6 +910,10 @@ func (h *PbftHandler) onPrePrepareWithDedup(raw *corepb.PBFTMessage_Raw, rawByte
 	no := pbftNo(viewN, dt)
 	dataHash := sha256.Sum256(raw.GetData())
 
+	// Lock order: slotPersistMu[stripe] (outer) -> h.smMu (inner) -> h.mu (leaf).
+	// Release stripe BEFORE replaying PREPAREs to avoid any reentrancy into persist.
+	stripe := h.slotPersistLock(no)
+	stripe.Lock()
 	h.smMu.Lock()
 
 	if isSwitch {
@@ -905,6 +923,7 @@ func (h *PbftHandler) onPrePrepareWithDedup(raw *corepb.PBFTMessage_Raw, rawByte
 		delete(h.completedSlots, no)
 		h.removeNoLock(no)
 		h.smMu.Unlock()
+		stripe.Unlock()
 		return
 	}
 
@@ -912,6 +931,7 @@ func (h *PbftHandler) onPrePrepareWithDedup(raw *corepb.PBFTMessage_Raw, rawByte
 	if prevData, ok := h.preVotes[no]; ok {
 		if bytes.Equal(prevData, raw.GetData()) {
 			h.smMu.Unlock()
+			stripe.Unlock()
 			return // already seen PREPREPARE with same data for this slot
 		}
 		// Fork switch on the same slot: reset state before recording the new branch.
@@ -920,6 +940,7 @@ func (h *PbftHandler) onPrePrepareWithDedup(raw *corepb.PBFTMessage_Raw, rawByte
 	} else if done, completed := h.completedSlots[no]; completed {
 		if now.Sub(done.at) <= pbftSMTimeout && done.dataHash == dataHash {
 			h.smMu.Unlock()
+			stripe.Unlock()
 			return
 		}
 		delete(h.completedSlots, no)
@@ -931,6 +952,7 @@ func (h *PbftHandler) onPrePrepareWithDedup(raw *corepb.PBFTMessage_Raw, rawByte
 	replayed := h.checkPrepareMsgCacheNoLock(no)
 	beforeReplay := h.testBeforeReplayPre
 	h.smMu.Unlock()
+	stripe.Unlock()
 
 	if beforeReplay != nil {
 		beforeReplay(no)
@@ -1118,10 +1140,29 @@ func (h *PbftHandler) onCommitForSlotWithDedup(raw *corepb.PBFTMessage_Raw, rawB
 		return
 	}
 
+	stripe := h.slotPersistLock(no)
 	for {
 		if beforePersist != nil {
 			beforePersist(viewN)
 		}
+
+		// Serialize generation revalidation + durable write against concurrent
+		// fork-switch supersession using per-slot stripe lock while keeping
+		// h.smMu unlocked across Pebble I/O (lock order: stripe -> smMu).
+		stripe.Lock()
+		h.smMu.Lock()
+		if h.slotGen[no] != curGen {
+			if h.persistingSlots[no] == curGen {
+				delete(h.persistingSlots, no)
+			}
+			if h.persistRetryNeeded[no] == curGen {
+				delete(h.persistRetryNeeded, no)
+			}
+			h.smMu.Unlock()
+			stripe.Unlock()
+			return
+		}
+		h.smMu.Unlock()
 
 		outcome, _ := h.writeQuorumResult(raw, rawBytes, sigs)
 
@@ -1134,6 +1175,7 @@ func (h *PbftHandler) onCommitForSlotWithDedup(raw *corepb.PBFTMessage_Raw, rawB
 				delete(h.persistRetryNeeded, no)
 			}
 			h.smMu.Unlock()
+			stripe.Unlock()
 			return
 		}
 		if outcome == pbftPersistRetryable && h.persistRetryNeeded[no] == curGen && h.agreeCommit[dk] >= h.agreeNodeCount() {
@@ -1142,6 +1184,7 @@ func (h *PbftHandler) onCommitForSlotWithDedup(raw *corepb.PBFTMessage_Raw, rawB
 			copy(sigs, h.dataSignCache[dk])
 			beforePersist = h.testBeforePersist
 			h.smMu.Unlock()
+			stripe.Unlock()
 			continue
 		}
 		if h.persistingSlots[no] == curGen {
@@ -1161,6 +1204,7 @@ func (h *PbftHandler) onCommitForSlotWithDedup(raw *corepb.PBFTMessage_Raw, rawB
 			// persist once canonical block data or storage becomes available.
 		}
 		h.smMu.Unlock()
+		stripe.Unlock()
 		return
 	}
 }

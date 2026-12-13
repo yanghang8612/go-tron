@@ -818,6 +818,106 @@ func TestNET27_PbftPersistOffLockAtomicAndErrorHandling(t *testing.T) {
 		t.Fatalf("LATEST_PBFT_BLOCK_NUM = %d, want 9", got)
 	}
 
+	// 1e) NET-27 SRL fork-switch supersession at testBeforePersist: when a
+	// maintenance SRL quorum releases smMu and parks before acquiring the per-slot
+	// persist stripe, a concurrent fork switch (OnMaintenanceWithEpoch isSwitch=true)
+	// removes its slot generation and the old worker MUST skip rawdb.WriteSrSignData
+	// and leave Pebble clean!
+	const srlEpoch int64 = 1700000000000
+	dp.Set("maintenance_time_interval", 21600000)
+	dp.Set("next_maintenance_time", srlEpoch)
+	bc.SetDynPropsCacheForTest(dp)
+	oldSRs := make([]tcommon.Address, 0, len(keys))
+	for _, k := range keys {
+		oldSRs = append(oldSRs, crypto.PubkeyToAddress(&k.PublicKey))
+	}
+	srlProto := &corepb.SRL{}
+	for _, a := range oldSRs {
+		addr := a
+		srlProto.SrAddress = append(srlProto.SrAddress, addr[:])
+	}
+	srlData, err := proto.Marshal(srlProto)
+	if err != nil {
+		t.Fatalf("marshal SRL: %v", err)
+	}
+	makeEpochPayload := func(key *ecdsa.PrivateKey, msgType corepb.PBFTMessage_MsgType) []byte {
+		raw := &corepb.PBFTMessage_Raw{
+			MsgType:  msgType,
+			DataType: corepb.PBFTMessage_SRL,
+			ViewN:    srlEpoch,
+			Epoch:    srlEpoch,
+			Data:     srlData,
+		}
+		rawBytes, err := proto.Marshal(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(rawBytes)
+		sig, err := crypto.Sign(sum[:], key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, err := proto.Marshal(&corepb.PBFTMessage{RawData: raw, Signature: sig})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return payload
+	}
+	h.OnMaintenanceWithEpoch(blk9, oldSRs, srlEpoch, false)
+	h.HandlePbftMsg(nil, makeEpochPayload(keys[0], corepb.PBFTMessage_PREPARE))
+	h.HandlePbftMsg(nil, makeEpochPayload(keys[1], corepb.PBFTMessage_PREPARE))
+	h.HandlePbftMsg(nil, makeEpochPayload(keys[0], corepb.PBFTMessage_COMMIT))
+
+	srlPersistEntered := make(chan struct{})
+	srlPersistRelease := make(chan struct{})
+	var srlPersistOnce sync.Once
+	h.smMu.Lock()
+	h.testBeforePersist = func(viewN int64) {
+		if viewN == srlEpoch {
+			srlPersistOnce.Do(func() {
+				close(srlPersistEntered)
+				<-srlPersistRelease
+			})
+		}
+	}
+	h.smMu.Unlock()
+	defer func() {
+		h.smMu.Lock()
+		h.testBeforePersist = nil
+		h.smMu.Unlock()
+		select {
+		case <-srlPersistRelease:
+		default:
+			close(srlPersistRelease)
+		}
+	}()
+
+	srlCommitDone := make(chan struct{})
+	go func() {
+		defer close(srlCommitDone)
+		h.HandlePbftMsg(nil, makeEpochPayload(keys[1], corepb.PBFTMessage_COMMIT))
+	}()
+	select {
+	case <-srlPersistEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("NET-27 SRL: timed out waiting for testBeforePersist barrier")
+	}
+
+	// Fork switch supersedes the SRL slot while the old worker is parked off-lock!
+	h.OnMaintenanceWithEpoch(blk9, oldSRs[:1], srlEpoch, true)
+	close(srlPersistRelease)
+	select {
+	case <-srlCommitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("NET-27 SRL: timed out waiting for superseded SRL commit goroutine")
+	}
+	h.smMu.Lock()
+	h.testBeforePersist = nil
+	h.smMu.Unlock()
+	if got := rawdb.ReadSrSignData(fdb, srlEpoch); got != nil {
+		t.Fatalf("NET-27 SRL: superseded maintenance quorum persisted stale SrSignData after fork switch: %+v", got)
+	}
+
 	// 2) PbftDataSyncHandler.ProcessOnBlock retains cache entry on transient Put error and succeeds on retry.
 	ds := NewPbftDataSyncHandler(bc, fdb)
 	ds.SetAgreeNodeCount(1)
