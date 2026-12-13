@@ -750,17 +750,16 @@ func (api *API) handleGetBlockByLimitNextAtBound(w http.ResponseWriter, r *http.
 }
 
 func (api *API) transactionWithinBound(w http.ResponseWriter, hash common.Hash, boundFn blockBoundFunc) bool {
-	blockNum, ok, err := api.backend.GetTransactionBlockNumByID(hash)
-	if err != nil || !ok {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte("{}"))
-		return false
-	}
 	boundNum, resolved := resolveBound(w, boundFn)
 	if !resolved {
 		return false
 	}
-	if blockNum > boundNum {
+	blockNum, ok, err := api.backend.GetTransactionBlockNumByID(hash)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return false
+	}
+	if !ok || blockNum > boundNum {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte("{}"))
 		return false

@@ -710,16 +710,16 @@ func (s *SolidityServer) GetTransactionInfoById(_ context.Context, in *apipb.Byt
 }
 
 func (s *SolidityServer) transactionWithinSolid(hash common.Hash) (bool, error) {
+	solidNum, err := s.solidNum()
+	if err != nil {
+		return false, err
+	}
 	blockNum, ok, err := s.backend.GetTransactionBlockNumByID(hash)
 	if err != nil {
 		return false, err
 	}
 	if !ok {
 		return false, nil
-	}
-	solidNum, err := s.solidNum()
-	if err != nil {
-		return false, err
 	}
 	return blockNum <= solidNum, nil
 }
@@ -773,15 +773,6 @@ func (s *SolidityServer) TriggerConstantContract(ctx context.Context, in *contra
 			},
 		}, nil
 	}
-	if len(in.ContractAddress) > 0 && !isValidRawTronAddress(in.ContractAddress) {
-		return &apipb.TransactionExtention{
-			Result: &apipb.Return{
-				Result:  false,
-				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
-				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("Smart contract is not exist.")),
-			},
-		}, nil
-	}
 	solidNum, err := s.solidNum()
 	if err != nil {
 		return &apipb.TransactionExtention{
@@ -789,6 +780,15 @@ func (s *SolidityServer) TriggerConstantContract(ctx context.Context, in *contra
 				Result:  false,
 				Code:    apipb.Return_OTHER_ERROR,
 				Message: []byte(err.Error()),
+			},
+		}, nil
+	}
+	if len(in.ContractAddress) > 0 && !isValidRawTronAddress(in.ContractAddress) {
+		return &apipb.TransactionExtention{
+			Result: &apipb.Return{
+				Result:  false,
+				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
+				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("Smart contract is not exist.")),
 			},
 		}, nil
 	}
@@ -832,15 +832,6 @@ func (s *SolidityServer) EstimateEnergy(ctx context.Context, in *contractpb.Trig
 			},
 		}, nil
 	}
-	if len(in.ContractAddress) > 0 && !isValidRawTronAddress(in.ContractAddress) {
-		return &apipb.EstimateEnergyMessage{
-			Result: &apipb.Return{
-				Result:  false,
-				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
-				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("Smart contract is not exist.")),
-			},
-		}, nil
-	}
 	solidNum, err := s.solidNum()
 	if err != nil {
 		return &apipb.EstimateEnergyMessage{
@@ -848,6 +839,15 @@ func (s *SolidityServer) EstimateEnergy(ctx context.Context, in *contractpb.Trig
 				Result:  false,
 				Code:    apipb.Return_OTHER_ERROR,
 				Message: []byte(err.Error()),
+			},
+		}, nil
+	}
+	if len(in.ContractAddress) > 0 && !isValidRawTronAddress(in.ContractAddress) {
+		return &apipb.EstimateEnergyMessage{
+			Result: &apipb.Return{
+				Result:  false,
+				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
+				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("Smart contract is not exist.")),
 			},
 		}, nil
 	}

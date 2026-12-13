@@ -609,7 +609,8 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 			{"ErrOutOfEnergy", &tronapi.ContractExeError{Err: vm.ErrOutOfEnergy, Msg: "Not enough energy for 'PUSH1' operation executing"}, apipb.Return_CONTRACT_EXE_ERROR, "class org.tron.core.vm.program.Program$OutOfEnergyException : Not enough energy for 'PUSH1' operation executing", "Not enough energy for 'PUSH1' operation executing"},
 			{"ErrInvalidOpCode", &tronapi.ContractExeError{Err: vm.ErrInvalidOpCode, Msg: "Invalid operation code: opCode[fe];"}, apipb.Return_CONTRACT_EXE_ERROR, "class org.tron.core.vm.program.Program$IllegalOperationException : Invalid operation code: opCode[fe];", "Invalid operation code: opCode[fe];"},
 			{"ErrAlreadyTimeOut", &tronapi.ContractExeError{Err: vm.ErrAlreadyTimeOut, Msg: vm.ErrAlreadyTimeOut.Error()}, apipb.Return_CONTRACT_EXE_ERROR, "class org.tron.core.vm.program.Program$OutOfTimeException : Already Time Out", "class org.tron.core.vm.program.Program$OutOfTimeException : Already Time Out"},
-			{"ErrInvalidTokenIDTransfer", &tronapi.ContractExeError{Err: vm.ErrInvalidTokenIDTransfer, Msg: vm.ErrInvalidTokenIDTransfer.Error()}, apipb.Return_CONTRACT_EXE_ERROR, "class org.tron.core.vm.program.Program$TransferException : " + vm.ErrInvalidTokenIDTransfer.Error(), vm.ErrInvalidTokenIDTransfer.Error()},
+			{"ErrInvalidTokenIDTransfer", &tronapi.ContractExeError{Err: vm.ErrInvalidTokenIDTransfer, Msg: "validateForSmartContract failure:not valid token id"}, apipb.Return_CONTRACT_EXE_ERROR, "class org.tron.core.vm.program.Program$TransferException : validateForSmartContract failure:not valid token id", "validateForSmartContract failure:not valid token id"},
+			{"ErrInvalidTokenIDTransferBare", vm.ErrInvalidTokenIDTransfer, apipb.Return_CONTRACT_EXE_ERROR, "class org.tron.core.vm.program.Program$TransferException : validateForSmartContract failure:not valid token id", "validateForSmartContract failure:not valid token id"},
 			{"ErrContractAlreadyExists", vm.ErrContractAlreadyExists, apipb.Return_CONTRACT_EXE_ERROR, "", ""},
 			{"ErrLegacyEndowmentOutOfRange", vm.ErrLegacyEndowmentOutOfRange, apipb.Return_CONTRACT_EXE_ERROR, "", ""},
 			{"ErrLegacyCreateEmptyCode", vm.ErrLegacyCreateEmptyCode, apipb.Return_CONTRACT_EXE_ERROR, "", ""},
@@ -1063,8 +1064,8 @@ func TestGRPC_Round9MalformedAddressesAndStrictSolidBound(t *testing.T) {
 		if _, err := wallet.TriggerConstantContract(context.Background(), req); err != nil {
 			t.Fatalf("TriggerConstantContract malformed owner: %v", err)
 		}
-		if !backend.lastCallOpts.InvalidOwnerAddress || !backend.lastCallOpts.NonEmptyContractAddress {
-			t.Fatalf("malformed owner %x opts = %+v, want InvalidOwnerAddress=true NonEmptyContractAddress=true", badOwner, backend.lastCallOpts)
+		if !backend.lastCallOpts.InvalidOwnerAddress || !backend.lastCallOpts.NonEmptyContractAddress || !bytes.Equal(backend.lastCallOpts.RawOwnerAddress, badOwner) {
+			t.Fatalf("malformed owner %x opts = %+v, want InvalidOwnerAddress=true NonEmptyContractAddress=true RawOwnerAddress=%x", badOwner, backend.lastCallOpts, badOwner)
 		}
 	}
 
@@ -1102,5 +1103,13 @@ func TestGRPC_Round9MalformedAddressesAndStrictSolidBound(t *testing.T) {
 	}
 	if est, err := solidClient.EstimateEnergy(context.Background(), validReq); err != nil || est.GetResult().GetResult() || est.GetResult().GetCode() != apipb.Return_OTHER_ERROR {
 		t.Fatalf("Solidity.EstimateEnergy(strict solid err) = (%+v, %v), want OTHER_ERROR", est, err)
+	}
+	// P2-R9-03(b): Absent tx lookup on Solidity MUST resolve strict solid bound FIRST (returning codes.Internal, NOT codes.NotFound!).
+	absentHash := bytes.Repeat([]byte{0xab}, 32)
+	if _, err := solidClient.GetTransactionById(context.Background(), &apipb.BytesMessage{Value: absentHash}); status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "injected sticky commit failure") {
+		t.Fatalf("Solidity.GetTransactionById(absent + strict solid err) = %v, want Internal with sticky commit error", err)
+	}
+	if _, err := solidClient.GetTransactionInfoById(context.Background(), &apipb.BytesMessage{Value: absentHash}); status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "injected sticky commit failure") {
+		t.Fatalf("Solidity.GetTransactionInfoById(absent + strict solid err) = %v, want Internal with sticky commit error", err)
 	}
 }

@@ -181,8 +181,9 @@ type ContractCallOptions struct {
 	FeeLimit                int64
 	EnergyLimit             int64
 	PermissionID            int32
-	InvalidOwnerAddress     bool // caller supplied raw owner_address bytes failing DecodeUtil.addressValid
-	NonEmptyContractAddress bool // caller supplied non-empty raw contract_address bytes (never treat zero as creation)
+	InvalidOwnerAddress     bool   // caller supplied raw owner_address bytes failing DecodeUtil.addressValid
+	NonEmptyContractAddress bool   // caller supplied non-empty raw contract_address bytes (never treat zero as creation)
+	RawOwnerAddress         []byte // optional raw owner_address bytes preserved in unsigned/zero-value tx serialization
 }
 
 // DeployContractOptions carries CreateSmartContract parameters including ABI

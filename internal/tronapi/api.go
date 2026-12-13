@@ -633,59 +633,51 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	// Match java-tron TriggerConstantContractServlet.java:41-72: JSON fee_limit
-	// is ignored on /wallet/triggerconstantcontract (FeeLimit stays 0),
-	// Permission_id is matched by exact case-sensitive key ("Permission_id"),
-	// and extra_data is applied to raw_data.data AFTER simulation (Util.java:571-594).
-	var body struct {
-		OwnerAddress     string `json:"owner_address"`
-		ContractAddress  string `json:"contract_address"`
-		FunctionSelector string `json:"function_selector"`
-		Parameter        string `json:"parameter"`
-		Data             string `json:"data"`
-		ExtraData        string `json:"extra_data"`
-		CallValue        int64  `json:"call_value"`
-		CallTokenValue   int64  `json:"call_token_value"`
-		TokenID          int64  `json:"token_id"`
-		Visible          bool   `json:"visible"`
+	rawBody, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeReadBodyError(w, err)
+		return
 	}
-	permID, ok := decodeJSONWithExactPermissionID(w, r, &body)
-	if !ok {
+	// Match java-tron TriggerConstantContractServlet.java:41-86:
+	//   - Run Java JsonFormat first-pass scanner BEFORE decoding exact-case fields.
+	//   - Ignore JSON fee_limit (FeeLimit stays 0).
+	//   - Defer Permission_id & extra_data conversion until AFTER simulation so
+	//     missing-contract / simulation failures take precedence over invalid
+	//     Permission_id or extra_data, and return Java's HTTP 200 OTHER_ERROR
+	//     envelope on JSON parse or post-simulation conversion failures.
+	req, parseErr := decodeHTTPTriggerRequest(rawBody, false)
+	if parseErr != nil {
+		writeHTTPTriggerOtherError(w, detectVisibleFlagBestEffort(rawBody), parseErr)
 		return
 	}
 
-	var extraDataBytes []byte
-	if len(body.ExtraData) > 0 {
-		if body.Visible {
-			extraDataBytes = []byte(body.ExtraData)
-		} else {
-			var edErr error
-			extraDataBytes, edErr = parseBytes(body.ExtraData, false)
-			if edErr != nil {
-				httpFieldErr(w, "extra_data", edErr)
-				return
-			}
-		}
-	}
-
-	owner, err := parseAddress(body.OwnerAddress, body.Visible)
+	owner, rawOwner, ownerValid, err := parseHTTPTriggerAddress(req.ownerAddress, req.visible)
 	if err != nil {
 		httpFieldErr(w, "owner_address", err)
 		return
 	}
-	var contract common.Address
-	if strings.TrimSpace(body.ContractAddress) != "" {
-		contract, err = parseAddress(body.ContractAddress, body.Visible)
-		if err != nil {
-			httpFieldErr(w, "contract_address", err)
+	var (
+		contract         common.Address
+		nonEmptyContract bool
+	)
+	if strings.TrimSpace(req.contractAddress) != "" {
+		cAddr, rawContract, cValid, cErr := parseHTTPTriggerAddress(req.contractAddress, req.visible)
+		if cErr != nil {
+			httpFieldErr(w, "contract_address", cErr)
 			return
 		}
+		if len(rawContract) > 0 {
+			nonEmptyContract = true
+			if cValid {
+				contract = cAddr
+			}
+		}
 	} else {
-		if strings.TrimSpace(body.Data) == "" {
+		if strings.TrimSpace(req.data) == "" {
 			httpFieldErr(w, "contract_address", errors.New("At least one of contract_address and data must be set."))
 			return
 		}
-		if strings.TrimSpace(body.FunctionSelector) != "" {
+		if strings.TrimSpace(req.functionSelector) != "" {
 			httpFieldErr(w, "function_selector", errors.New("While trying to deploy, function_selector and data can not be both set."))
 			return
 		}
@@ -694,19 +686,19 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 	// Build calldata matching java-tron TriggerConstantContractServlet.java:54-61:
 	// parse explicit hex data first, then apply function_selector + parameter if set.
 	var data []byte
-	if body.Data != "" {
-		data, err = parseBytes(body.Data, false)
+	if req.data != "" {
+		data, err = parseBytes(req.data, false)
 		if err != nil {
 			httpFieldErr(w, "data", err)
 			return
 		}
 	}
-	if body.FunctionSelector != "" {
+	if req.functionSelector != "" {
 		// Hash the function selector to get the 4-byte selector
-		selectorHash := common.Keccak256([]byte(body.FunctionSelector))
+		selectorHash := common.Keccak256([]byte(req.functionSelector))
 		data = selectorHash[:4]
-		if body.Parameter != "" {
-			paramBytes, err := parseBytes(body.Parameter, false)
+		if req.parameter != "" {
+			paramBytes, err := parseBytes(req.parameter, false)
 			if err != nil {
 				httpFieldErr(w, "parameter", err)
 				return
@@ -715,11 +707,23 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		}
 	}
 
+	var (
+		permID  int32
+		permErr error
+	)
+	if req.hasPermissionID {
+		permID, permErr = parsePermissionIDRaw(req.rawPermissionID)
+	}
 	callOpts := ContractCallOptions{
-		CallValue:      body.CallValue,
-		TokenID:        body.TokenID,
-		CallTokenValue: body.CallTokenValue,
-		PermissionID:   permID,
+		CallValue:               req.callValue,
+		TokenID:                 req.tokenID,
+		CallTokenValue:          req.callTokenValue,
+		InvalidOwnerAddress:     !ownerValid,
+		NonEmptyContractAddress: nonEmptyContract,
+		RawOwnerAddress:         rawOwner,
+	}
+	if permErr == nil {
+		callOpts.PermissionID = permID
 	}
 
 	start := time.Now()
@@ -736,64 +740,94 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 
 	var infraErr *ContractInfraError
 	isRevert := !errors.As(err, &infraErr) && ((result != nil && result.Reverted) || errors.Is(err, vm.ErrExecutionReverted))
-	resultField := map[string]interface{}{
-		"result": err == nil || isRevert,
-	}
-	if isRevert {
-		msg := "REVERT opcode executed"
-		if result != nil && result.RuntimeError != "" {
-			msg = result.RuntimeError
+	if err == nil || isRevert {
+		// Match java-tron TriggerConstantContractServlet.java:70-71: apply
+		// Permission_id and extra_data strictly AFTER simulation succeeds/reverts.
+		if req.hasPermissionID && permErr != nil {
+			writeHTTPTriggerOtherError(w, req.visible, permErr)
+			return
 		}
-		resultField["message"] = formatHTTPResultMessage(msg, body.Visible)
-	} else if err != nil {
-		resultField["code"] = httpConstantCallErrorCode(err)
-		resultField["message"] = formatHTTPResultMessage(formatHTTPTriggerErrorMessage(err), body.Visible)
+		var extraDataBytes []byte
+		if req.hasExtraData {
+			var edErr error
+			extraDataBytes, edErr = parseJavaExtraDataBytes(req.rawExtraData, req.visible)
+			if edErr != nil {
+				writeHTTPTriggerOtherError(w, req.visible, edErr)
+				return
+			}
+		}
+		resultField := map[string]interface{}{
+			"result": true,
+		}
+		if isRevert {
+			msg := "REVERT opcode executed"
+			if result != nil && result.RuntimeError != "" {
+				msg = result.RuntimeError
+			}
+			resultField["message"] = formatHTTPResultMessage(msg, req.visible)
+		}
+		resp := map[string]interface{}{
+			"result":            resultField,
+			"execution_time_us": time.Since(start).Microseconds(),
+		}
+		if result != nil {
+			resp["energy_used"] = result.EnergyUsed
+			if result.EnergyPenalty != 0 {
+				resp["energy_penalty"] = result.EnergyPenalty
+			}
+			resp["constant_result"] = []string{hex.EncodeToString(result.Result)}
+			if result.Transaction != nil {
+				txOut := result.Transaction
+				needClone := len(extraDataBytes) > 0 || (permID > 0 && txOut.GetRawData() != nil && len(txOut.RawData.Contract) > 0 && txOut.RawData.Contract[0].PermissionId == 0)
+				if needClone {
+					txOut = proto.Clone(txOut).(*corepb.Transaction)
+					if txOut.RawData == nil {
+						txOut.RawData = &corepb.TransactionRaw{}
+					}
+					if permID > 0 && len(txOut.RawData.Contract) > 0 && txOut.RawData.Contract[0].PermissionId == 0 {
+						txOut.RawData.Contract[0].PermissionId = permID
+					}
+					if len(extraDataBytes) > 0 {
+						txOut.RawData.Data = extraDataBytes
+					}
+				}
+				txResult := responseTronJSON(w).withVisible(req.visible).marshalMessage(txOut.ProtoReflect())
+				addTxComputedFields(txResult, txOut.ProtoReflect())
+				// Match java-tron Util.java:241-250: always include visible flag.
+				txResult["visible"] = req.visible
+				resp["transaction"] = txResult
+			}
+			if len(result.Logs) > 0 {
+				logs := make([]map[string]interface{}, len(result.Logs))
+				opts := responseTronJSON(w).withVisible(req.visible)
+				for i, l := range result.Logs {
+					logs[i] = opts.marshalMessage(l.ProtoReflect())
+				}
+				resp["logs"] = logs
+			}
+			if len(result.InternalTransactions) > 0 {
+				itxs := make([]map[string]interface{}, len(result.InternalTransactions))
+				opts := responseTronJSON(w).withVisible(req.visible)
+				for i, it := range result.InternalTransactions {
+					itxs[i] = opts.marshalMessage(it.ProtoReflect())
+				}
+				resp["internal_transactions"] = itxs
+			}
+		}
+		jsonData, _ := json.Marshal(resp)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(jsonData)
+		return
+	}
+
+	resultField := map[string]interface{}{
+		"result":  false,
+		"code":    httpConstantCallErrorCode(err),
+		"message": formatHTTPResultMessage(formatHTTPTriggerErrorMessage(err), req.visible),
 	}
 	resp := map[string]interface{}{
 		"result":            resultField,
 		"execution_time_us": time.Since(start).Microseconds(),
-	}
-	// Match java-tron Wallet.java:3367-3382 & TriggerConstantContractServlet.java:74-86:
-	// populate energy/constant_result/transaction/logs/internal_transactions only on
-	// success or REVERT (never on non-REVERT validation/execution/infrastructure failure).
-	if (err == nil || isRevert) && result != nil {
-		resp["energy_used"] = result.EnergyUsed
-		if result.EnergyPenalty != 0 {
-			resp["energy_penalty"] = result.EnergyPenalty
-		}
-		resp["constant_result"] = []string{hex.EncodeToString(result.Result)}
-		if result.Transaction != nil {
-			txOut := result.Transaction
-			if len(extraDataBytes) > 0 {
-				txOut = proto.Clone(txOut).(*corepb.Transaction)
-				if txOut.RawData == nil {
-					txOut.RawData = &corepb.TransactionRaw{}
-				}
-				txOut.RawData.Data = extraDataBytes
-			}
-			txResult := responseTronJSON(w).withVisible(body.Visible).marshalMessage(txOut.ProtoReflect())
-			addTxComputedFields(txResult, txOut.ProtoReflect())
-			if body.Visible {
-				txResult["visible"] = true
-			}
-			resp["transaction"] = txResult
-		}
-		if len(result.Logs) > 0 {
-			logs := make([]map[string]interface{}, len(result.Logs))
-			opts := responseTronJSON(w).withVisible(body.Visible)
-			for i, l := range result.Logs {
-				logs[i] = opts.marshalMessage(l.ProtoReflect())
-			}
-			resp["logs"] = logs
-		}
-		if len(result.InternalTransactions) > 0 {
-			itxs := make([]map[string]interface{}, len(result.InternalTransactions))
-			opts := responseTronJSON(w).withVisible(body.Visible)
-			for i, it := range result.InternalTransactions {
-				itxs[i] = opts.marshalMessage(it.ProtoReflect())
-			}
-			resp["internal_transactions"] = itxs
-		}
 	}
 
 	jsonData, _ := json.Marshal(resp)
@@ -903,46 +937,43 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	var body struct {
-		OwnerAddress     string    `json:"owner_address"`
-		ContractAddress  string    `json:"contract_address"`
-		FunctionSelector string    `json:"function_selector"`
-		Parameter        string    `json:"parameter"`
-		Data             string    `json:"data"`
-		FeeLimit         jsonInt64 `json:"fee_limit"`
-		CallValue        int64     `json:"call_value"`
-		CallTokenValue   int64     `json:"call_token_value"`
-		TokenID          int64     `json:"token_id"`
-		Visible          bool      `json:"visible"`
-	}
-	permID, ok := decodeJSONWithExactPermissionID(w, r, &body)
-	if !ok {
+	rawBody, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeReadBodyError(w, err)
 		return
 	}
-	owner, err := parseAddress(body.OwnerAddress, body.Visible)
+	req, parseErr := decodeHTTPTriggerRequest(rawBody, true)
+	if parseErr != nil {
+		writeHTTPTriggerOtherError(w, detectVisibleFlagBestEffort(rawBody), parseErr)
+		return
+	}
+	owner, rawOwner, ownerValid, err := parseHTTPTriggerAddress(req.ownerAddress, req.visible)
 	if err != nil {
 		httpFieldErr(w, "owner_address", err)
 		return
 	}
-	contract, err := parseAddress(body.ContractAddress, body.Visible)
+	contract, rawContract, contractValid, err := parseHTTPTriggerAddress(req.contractAddress, req.visible)
 	if err != nil {
 		httpFieldErr(w, "contract_address", err)
 		return
 	}
+	if !contractValid {
+		contract = common.Address{}
+	}
 
 	var data []byte
-	if body.Data != "" {
-		data, err = parseBytes(body.Data, false)
+	if req.data != "" {
+		data, err = parseBytes(req.data, false)
 		if err != nil {
 			httpFieldErr(w, "data", err)
 			return
 		}
 	}
-	if body.FunctionSelector != "" {
-		selectorHash := common.Keccak256([]byte(body.FunctionSelector))
+	if req.functionSelector != "" {
+		selectorHash := common.Keccak256([]byte(req.functionSelector))
 		data = selectorHash[:4]
-		if body.Parameter != "" {
-			paramBytes, err := parseBytes(body.Parameter, false)
+		if req.parameter != "" {
+			paramBytes, err := parseBytes(req.parameter, false)
 			if err != nil {
 				httpFieldErr(w, "parameter", err)
 				return
@@ -951,45 +982,57 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var (
+		permID  int32
+		permErr error
+	)
+	if req.hasPermissionID {
+		permID, permErr = parsePermissionIDRaw(req.rawPermissionID)
+	}
 	callOpts := ContractCallOptions{
-		CallValue:      body.CallValue,
-		TokenID:        body.TokenID,
-		CallTokenValue: body.CallTokenValue,
-		FeeLimit:       int64(body.FeeLimit),
-		PermissionID:   permID,
+		CallValue:               req.callValue,
+		TokenID:                 req.tokenID,
+		CallTokenValue:          req.callTokenValue,
+		FeeLimit:                req.feeLimit,
+		InvalidOwnerAddress:     !ownerValid,
+		NonEmptyContractAddress: len(rawContract) > 0,
+		RawOwnerAddress:         rawOwner,
 	}
-	tx, triggerResult, err := api.backend.BuildTriggerContractTransactionWithOptionsContext(r.Context(), owner, contract, data, int64(body.FeeLimit), callOpts)
-	if tx != nil && permID > 0 && tx.GetRawData() != nil && len(tx.RawData.Contract) > 0 && tx.RawData.Contract[0].PermissionId == 0 {
-		tx.RawData.Contract[0].PermissionId = permID
+	if permErr == nil {
+		callOpts.PermissionID = permID
 	}
+	tx, triggerResult, err := api.backend.BuildTriggerContractTransactionWithOptionsContext(r.Context(), owner, contract, data, req.feeLimit, callOpts)
 
 	var infraErr *ContractInfraError
 	isRevert := !errors.As(err, &infraErr) && ((triggerResult != nil && triggerResult.Reverted) || errors.Is(err, vm.ErrExecutionReverted))
-	resultField := map[string]interface{}{
-		"result": err == nil || isRevert,
-	}
-	if isRevert {
-		msg := "REVERT opcode executed"
-		if triggerResult != nil && triggerResult.RuntimeError != "" {
-			msg = triggerResult.RuntimeError
-		}
-		resultField["message"] = formatHTTPResultMessage(msg, body.Visible)
-	} else if err != nil {
-		resultField["code"] = httpConstantCallErrorCode(err)
-		resultField["message"] = formatHTTPResultMessage(formatHTTPTriggerErrorMessage(err), body.Visible)
-	}
-	resp := map[string]interface{}{
-		"result": resultField,
-	}
-	// Match java-tron TriggerSmartContractServlet.java:86-104: populate transaction
-	// and simulation outputs only on success or REVERT, not on non-REVERT failure.
 	if err == nil || isRevert {
-		if tx != nil {
-			txResult := responseTronJSON(w).withVisible(body.Visible).marshalMessage(tx.ProtoReflect())
-			addTxComputedFields(txResult, tx.ProtoReflect())
-			if body.Visible {
-				txResult["visible"] = true
+		if req.hasPermissionID && permErr != nil {
+			writeHTTPTriggerOtherError(w, req.visible, permErr)
+			return
+		}
+		resultField := map[string]interface{}{
+			"result": true,
+		}
+		if isRevert {
+			msg := "REVERT opcode executed"
+			if triggerResult != nil && triggerResult.RuntimeError != "" {
+				msg = triggerResult.RuntimeError
 			}
+			resultField["message"] = formatHTTPResultMessage(msg, req.visible)
+		}
+		resp := map[string]interface{}{
+			"result": resultField,
+		}
+		if tx != nil {
+			txOut := tx
+			if permID > 0 && txOut.GetRawData() != nil && len(txOut.RawData.Contract) > 0 && txOut.RawData.Contract[0].PermissionId == 0 {
+				txOut = proto.Clone(txOut).(*corepb.Transaction)
+				txOut.RawData.Contract[0].PermissionId = permID
+			}
+			txResult := responseTronJSON(w).withVisible(req.visible).marshalMessage(txOut.ProtoReflect())
+			addTxComputedFields(txResult, txOut.ProtoReflect())
+			// Match java-tron Util.java:241-250: always include visible flag.
+			txResult["visible"] = req.visible
 			resp["transaction"] = txResult
 		}
 		if triggerResult != nil {
@@ -1000,7 +1043,7 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 			resp["constant_result"] = []string{hex.EncodeToString(triggerResult.Result)}
 			if len(triggerResult.Logs) > 0 {
 				logs := make([]map[string]interface{}, len(triggerResult.Logs))
-				opts := responseTronJSON(w).withVisible(body.Visible)
+				opts := responseTronJSON(w).withVisible(req.visible)
 				for i, l := range triggerResult.Logs {
 					logs[i] = opts.marshalMessage(l.ProtoReflect())
 				}
@@ -1008,13 +1051,26 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 			}
 			if len(triggerResult.InternalTransactions) > 0 {
 				itxs := make([]map[string]interface{}, len(triggerResult.InternalTransactions))
-				opts := responseTronJSON(w).withVisible(body.Visible)
+				opts := responseTronJSON(w).withVisible(req.visible)
 				for i, it := range triggerResult.InternalTransactions {
 					itxs[i] = opts.marshalMessage(it.ProtoReflect())
 				}
 				resp["internal_transactions"] = itxs
 			}
 		}
+		jsonData, _ := json.Marshal(resp)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(jsonData)
+		return
+	}
+
+	resultField := map[string]interface{}{
+		"result":  false,
+		"code":    httpConstantCallErrorCode(err),
+		"message": formatHTTPResultMessage(formatHTTPTriggerErrorMessage(err), req.visible),
+	}
+	resp := map[string]interface{}{
+		"result": resultField,
 	}
 
 	jsonData, _ := json.Marshal(resp)
@@ -1031,59 +1087,66 @@ func (api *API) handleEstimateEnergy(w http.ResponseWriter, r *http.Request, bou
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	// Match java-tron EstimateEnergyServlet.java:40-67: JSON fee_limit and
-	// Permission_id are ignored on /wallet/estimateenergy.
-	var body struct {
-		OwnerAddress     string `json:"owner_address"`
-		ContractAddress  string `json:"contract_address"`
-		FunctionSelector string `json:"function_selector"`
-		Parameter        string `json:"parameter"`
-		Data             string `json:"data"`
-		CallValue        int64  `json:"call_value"`
-		CallTokenValue   int64  `json:"call_token_value"`
-		TokenID          int64  `json:"token_id"`
-		Visible          bool   `json:"visible"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	rawBody, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeReadBodyError(w, err)
 		return
 	}
-	owner, err := parseAddress(body.OwnerAddress, body.Visible)
+	// Match java-tron EstimateEnergyServlet.java:40-82: run Java JsonFormat
+	// first-pass scanner (rejecting bare floats like "fee_limit":420.0, escaped
+	// keys, non-identifier keys, empty unknown collections, depth > 20, trailing
+	// tokens), ignore fee_limit & Permission_id values, and emit HTTP 200
+	// OTHER_ERROR envelope on parse failures.
+	req, parseErr := decodeHTTPTriggerRequest(rawBody, false)
+	if parseErr != nil {
+		writeHTTPTriggerOtherError(w, detectVisibleFlagBestEffort(rawBody), parseErr)
+		return
+	}
+	owner, rawOwner, ownerValid, err := parseHTTPTriggerAddress(req.ownerAddress, req.visible)
 	if err != nil {
 		httpFieldErr(w, "owner_address", err)
 		return
 	}
-	var contract common.Address
-	if strings.TrimSpace(body.ContractAddress) != "" {
-		contract, err = parseAddress(body.ContractAddress, body.Visible)
-		if err != nil {
-			httpFieldErr(w, "contract_address", err)
+	var (
+		contract         common.Address
+		nonEmptyContract bool
+	)
+	if strings.TrimSpace(req.contractAddress) != "" {
+		cAddr, rawContract, cValid, cErr := parseHTTPTriggerAddress(req.contractAddress, req.visible)
+		if cErr != nil {
+			httpFieldErr(w, "contract_address", cErr)
 			return
 		}
+		if len(rawContract) > 0 {
+			nonEmptyContract = true
+			if cValid {
+				contract = cAddr
+			}
+		}
 	} else {
-		if strings.TrimSpace(body.Data) == "" {
+		if strings.TrimSpace(req.data) == "" {
 			httpFieldErr(w, "contract_address", errors.New("At least one of contract_address and data must be set."))
 			return
 		}
-		if strings.TrimSpace(body.FunctionSelector) != "" {
+		if strings.TrimSpace(req.functionSelector) != "" {
 			httpFieldErr(w, "function_selector", errors.New("While trying to deploy, function_selector and data can not be both set."))
 			return
 		}
 	}
 
 	var data []byte
-	if body.Data != "" {
-		data, err = parseBytes(body.Data, false)
+	if req.data != "" {
+		data, err = parseBytes(req.data, false)
 		if err != nil {
 			httpFieldErr(w, "data", err)
 			return
 		}
 	}
-	if body.FunctionSelector != "" {
-		selectorHash := common.Keccak256([]byte(body.FunctionSelector))
+	if req.functionSelector != "" {
+		selectorHash := common.Keccak256([]byte(req.functionSelector))
 		data = selectorHash[:4]
-		if body.Parameter != "" {
-			paramBytes, err := parseBytes(body.Parameter, false)
+		if req.parameter != "" {
+			paramBytes, err := parseBytes(req.parameter, false)
 			if err != nil {
 				httpFieldErr(w, "parameter", err)
 				return
@@ -1093,9 +1156,12 @@ func (api *API) handleEstimateEnergy(w http.ResponseWriter, r *http.Request, bou
 	}
 
 	callOpts := ContractCallOptions{
-		CallValue:      body.CallValue,
-		TokenID:        body.TokenID,
-		CallTokenValue: body.CallTokenValue,
+		CallValue:               req.callValue,
+		TokenID:                 req.tokenID,
+		CallTokenValue:          req.callTokenValue,
+		InvalidOwnerAddress:     !ownerValid,
+		NonEmptyContractAddress: nonEmptyContract,
+		RawOwnerAddress:         rawOwner,
 	}
 	var energy int64
 	if boundFn == nil {
@@ -1117,7 +1183,7 @@ func (api *API) handleEstimateEnergy(w http.ResponseWriter, r *http.Request, bou
 	} else {
 		resultMap := resp["result"].(map[string]interface{})
 		resultMap["code"] = httpEstimateEnergyErrorCode(err)
-		resultMap["message"] = formatHTTPResultMessage(FormatEstimateEnergyErrorMessage(err), body.Visible)
+		resultMap["message"] = formatHTTPResultMessage(FormatEstimateEnergyErrorMessage(err), req.visible)
 	}
 
 	jsonData, _ := json.Marshal(resp)
@@ -1162,7 +1228,7 @@ func parseJavaFeeLimitString(s string) (int64, error) {
 	if utf16CodeUnitLen(s) > maxJavaJSONIntValueLen {
 		return 0, errors.New("invalid integer field")
 	}
-	if s == "" || s == "null" {
+	if s == "" || strings.EqualFold(s, "null") {
 		return 0, nil
 	}
 	if strings.ContainsRune(s, ',') {
@@ -1366,9 +1432,23 @@ func parseJavaInt32(s string) (int32, error) {
 	return int32(-acc), nil
 }
 
+const (
+	maxJavaJSONDepth  = 20      // java-tron Constant.MAX_NESTING_DEPTH
+	maxJavaJSONTokens = 100_000 // java-tron Constant.MAX_JSON_TOKEN_COUNT
+)
+
 type javaJSONFirstPassScanner struct {
-	src []byte
-	pos int
+	src    []byte
+	pos    int
+	tokens int
+}
+
+func (s *javaJSONFirstPassScanner) addToken() error {
+	s.tokens++
+	if s.tokens > maxJavaJSONTokens {
+		return errors.New("invalid request")
+	}
+	return nil
 }
 
 func (s *javaJSONFirstPassScanner) skipWS() {
@@ -1386,7 +1466,44 @@ func isHexByte(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
-func (s *javaJSONFirstPassScanner) parseString(allowEscapes bool) ([]byte, error) {
+// isJavaIdentifierChar mirrors java-tron JsonFormat.Tokenizer.consumeIdentifier()
+// (JsonFormat.java:1585-1600): only ASCII letters, digits, '_', and '.' are allowed
+// inside unescaped JSON field names (rejecting escapes, '-', spaces, etc.).
+func isJavaIdentifierChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
+}
+
+func (s *javaJSONFirstPassScanner) parseIdentifierKey() (string, error) {
+	if err := s.addToken(); err != nil {
+		return "", err
+	}
+	if s.pos >= len(s.src) || s.src[s.pos] != '"' {
+		return "", errors.New("invalid request")
+	}
+	s.pos++
+	start := s.pos
+	for s.pos < len(s.src) {
+		c := s.src[s.pos]
+		if c == '"' {
+			if s.pos == start {
+				return "", errors.New("invalid request")
+			}
+			key := string(s.src[start:s.pos])
+			s.pos++
+			return key, nil
+		}
+		if !isJavaIdentifierChar(c) {
+			return "", errors.New("invalid request")
+		}
+		s.pos++
+	}
+	return "", errors.New("invalid request")
+}
+
+func (s *javaJSONFirstPassScanner) parseString() ([]byte, error) {
+	if err := s.addToken(); err != nil {
+		return nil, err
+	}
 	if s.pos >= len(s.src) || s.src[s.pos] != '"' {
 		return nil, errors.New("invalid request")
 	}
@@ -1402,11 +1519,6 @@ func (s *javaJSONFirstPassScanner) parseString(allowEscapes bool) ([]byte, error
 			return nil, errors.New("invalid request")
 		}
 		if c == '\\' {
-			if !allowEscapes {
-				// Java JsonFormat.consumeIdentifier reads raw unescaped field
-				// names and rejects \uXXXX escapes such as "Permiss\u0069on_id".
-				return nil, errors.New("invalid request")
-			}
 			s.pos++
 			if s.pos >= len(s.src) {
 				return nil, errors.New("invalid request")
@@ -1436,6 +1548,9 @@ func (s *javaJSONFirstPassScanner) parseString(allowEscapes bool) ([]byte, error
 }
 
 func (s *javaJSONFirstPassScanner) parseBareInt64() ([]byte, error) {
+	if err := s.addToken(); err != nil {
+		return nil, err
+	}
 	start := s.pos
 	if s.pos < len(s.src) && s.src[s.pos] == '-' {
 		s.pos++
@@ -1453,15 +1568,9 @@ func (s *javaJSONFirstPassScanner) parseBareInt64() ([]byte, error) {
 		return nil, errors.New("invalid request")
 	}
 	if s.pos < len(s.src) && s.src[s.pos] == '.' {
-		// Decimal token -> consume and reject per JsonFormat.consumeInt64().
-		s.pos++
-		for s.pos < len(s.src) && s.src[s.pos] >= '0' && s.src[s.pos] <= '9' {
-			s.pos++
-		}
 		return nil, errors.New("invalid request")
 	}
 	if s.pos < len(s.src) && (s.src[s.pos] == 'e' || s.src[s.pos] == 'E') {
-		// Exponent token -> reject per JsonFormat.consumeInt64().
 		return nil, errors.New("invalid request")
 	}
 	tok := s.src[start:s.pos]
@@ -1471,10 +1580,7 @@ func (s *javaJSONFirstPassScanner) parseBareInt64() ([]byte, error) {
 	return tok, nil
 }
 
-func (s *javaJSONFirstPassScanner) parseValue(depth int) ([]byte, error) {
-	if depth > 64 {
-		return nil, errors.New("invalid request")
-	}
+func (s *javaJSONFirstPassScanner) parseValue(depth int, allowEmptyArray bool) ([]byte, error) {
 	s.skipWS()
 	if s.pos >= len(s.src) {
 		return nil, errors.New("invalid request")
@@ -1482,23 +1588,34 @@ func (s *javaJSONFirstPassScanner) parseValue(depth int) ([]byte, error) {
 	start := s.pos
 	switch s.src[s.pos] {
 	case '{':
+		if err := s.addToken(); err != nil {
+			return nil, err
+		}
+		// Match JsonFormat.Tokenizer.enterRecursion(): depth >= MAX_NESTING_DEPTH (20).
+		if depth >= maxJavaJSONDepth {
+			return nil, errors.New("Hit recursion limit.")
+		}
 		s.pos++
 		s.skipWS()
+		// Unknown nested JSON objects in JsonFormat.handleMissingField use do/while
+		// and reject empty `{}` collections.
 		if s.pos < len(s.src) && s.src[s.pos] == '}' {
-			s.pos++
-			return s.src[start:s.pos], nil
+			return nil, errors.New("invalid request")
 		}
 		for {
 			s.skipWS()
-			if _, err := s.parseString(false); err != nil {
+			if _, err := s.parseIdentifierKey(); err != nil {
 				return nil, err
 			}
 			s.skipWS()
 			if s.pos >= len(s.src) || s.src[s.pos] != ':' {
 				return nil, errors.New("invalid request")
 			}
+			if err := s.addToken(); err != nil {
+				return nil, err
+			}
 			s.pos++
-			if _, err := s.parseValue(depth + 1); err != nil {
+			if _, err := s.parseValue(depth+1, false); err != nil {
 				return nil, err
 			}
 			s.skipWS()
@@ -1506,23 +1623,43 @@ func (s *javaJSONFirstPassScanner) parseValue(depth int) ([]byte, error) {
 				return nil, errors.New("invalid request")
 			}
 			if s.src[s.pos] == '}' {
+				if err := s.addToken(); err != nil {
+					return nil, err
+				}
 				s.pos++
 				return s.src[start:s.pos], nil
 			}
 			if s.src[s.pos] != ',' {
 				return nil, errors.New("invalid request")
 			}
+			if err := s.addToken(); err != nil {
+				return nil, err
+			}
 			s.pos++
 		}
 	case '[':
+		if err := s.addToken(); err != nil {
+			return nil, err
+		}
+		if depth >= maxJavaJSONDepth {
+			return nil, errors.New("Hit recursion limit.")
+		}
 		s.pos++
 		s.skipWS()
 		if s.pos < len(s.src) && s.src[s.pos] == ']' {
+			if !allowEmptyArray {
+				// Unknown JSON arrays in JsonFormat.handleMissingField use do/while
+				// and reject empty `[]` collections.
+				return nil, errors.New("invalid request")
+			}
+			if err := s.addToken(); err != nil {
+				return nil, err
+			}
 			s.pos++
 			return s.src[start:s.pos], nil
 		}
 		for {
-			if _, err := s.parseValue(depth + 1); err != nil {
+			if _, err := s.parseValue(depth+1, false); err != nil {
 				return nil, err
 			}
 			s.skipWS()
@@ -1530,29 +1667,44 @@ func (s *javaJSONFirstPassScanner) parseValue(depth int) ([]byte, error) {
 				return nil, errors.New("invalid request")
 			}
 			if s.src[s.pos] == ']' {
+				if err := s.addToken(); err != nil {
+					return nil, err
+				}
 				s.pos++
 				return s.src[start:s.pos], nil
 			}
 			if s.src[s.pos] != ',' {
 				return nil, errors.New("invalid request")
 			}
+			if err := s.addToken(); err != nil {
+				return nil, err
+			}
 			s.pos++
 		}
 	case '"':
-		return s.parseString(true)
+		return s.parseString()
 	case 't':
+		if err := s.addToken(); err != nil {
+			return nil, err
+		}
 		if s.pos+4 <= len(s.src) && string(s.src[s.pos:s.pos+4]) == "true" {
 			s.pos += 4
 			return s.src[start:s.pos], nil
 		}
 		return nil, errors.New("invalid request")
 	case 'f':
+		if err := s.addToken(); err != nil {
+			return nil, err
+		}
 		if s.pos+5 <= len(s.src) && string(s.src[s.pos:s.pos+5]) == "false" {
 			s.pos += 5
 			return s.src[start:s.pos], nil
 		}
 		return nil, errors.New("invalid request")
 	case 'n':
+		if err := s.addToken(); err != nil {
+			return nil, err
+		}
 		if s.pos+4 <= len(s.src) && string(s.src[s.pos:s.pos+4]) == "null" {
 			s.pos += 4
 			return s.src[start:s.pos], nil
@@ -1565,72 +1717,95 @@ func (s *javaJSONFirstPassScanner) parseValue(depth int) ([]byte, error) {
 	}
 }
 
-// extractExactPermissionID mirrors java-tron JsonFormat.merge / handleMissingField
-// (JsonFormat.java:591-605, 685-701) and Util.setTransactionPermissionId
-// (Util.java:108, 537-569):
+// scanJavaJSONFirstPass mirrors java-tron JsonFormat.merge / handleMissingField
+// (JsonFormat.java:591-605, 661-701, 1411-1415, 1585-1600, Constant.java:67-68):
+//   - Enforces max nesting depth 20 and max token count 100,000.
 //   - Rejects trailing non-whitespace bytes after the root JSON object.
-//   - Rejects escaped JSON object keys (e.g. "Permiss\u0069on_id") per consumeIdentifier.
-//   - Recursively validates bare numeric tokens at any depth as exact int64
-//     (rejecting e.g. "permission_id":2.5, "meta":{"Permission_id":2.5}, 2e0, 420.0).
-//   - Extracts the final top-level exact-case "Permission_id" as JSON int32 or
-//     quoted BMP Java Integer.parseInt string.
-func extractExactPermissionID(rawBody []byte) (int32, error) {
+//   - Enforces Java consumeIdentifier() on every object key (rejecting escapes
+//     such as "Permiss\u0069on_id" and non-identifier keys such as "meta-data").
+//   - Rejects empty unknown `{}` / `[]` collections (except explicit known
+//     repeated fields in allowEmptyArrayKeys).
+//   - Recursively validates bare numeric tokens at any depth as exact int64.
+//   - Enforces bare int64 (or null) on every occurrence of keys in strictInt64Keys.
+//   - Returns the final exact-case raw JSON value for every top-level key.
+func scanJavaJSONFirstPass(rawBody []byte, allowEmptyArrayKeys, strictInt64Keys map[string]bool) (map[string][]byte, error) {
 	sc := javaJSONFirstPassScanner{src: rawBody}
 	sc.skipWS()
 	if sc.pos >= len(sc.src) || sc.src[sc.pos] != '{' {
-		return 0, errors.New("invalid request")
+		return nil, errors.New("invalid request")
+	}
+	if err := sc.addToken(); err != nil {
+		return nil, err
 	}
 	sc.pos++
 	sc.skipWS()
-	var (
-		lastRaw []byte
-		found   bool
-	)
+	fields := make(map[string][]byte)
 	if sc.pos < len(sc.src) && sc.src[sc.pos] == '}' {
+		if err := sc.addToken(); err != nil {
+			return nil, err
+		}
 		sc.pos++
 	} else {
 		for {
 			sc.skipWS()
-			rawKey, err := sc.parseString(false)
+			key, err := sc.parseIdentifierKey()
 			if err != nil {
-				return 0, err
+				return nil, err
 			}
-			key := string(rawKey[1 : len(rawKey)-1])
 			sc.skipWS()
 			if sc.pos >= len(sc.src) || sc.src[sc.pos] != ':' {
-				return 0, errors.New("invalid request")
+				return nil, errors.New("invalid request")
+			}
+			if err := sc.addToken(); err != nil {
+				return nil, err
 			}
 			sc.pos++
-			rawVal, err := sc.parseValue(1)
+			allowEmpty := allowEmptyArrayKeys != nil && allowEmptyArrayKeys[key]
+			rawVal, err := sc.parseValue(0, allowEmpty)
 			if err != nil {
-				return 0, err
+				return nil, err
 			}
-			if key == "Permission_id" {
-				lastRaw = rawVal
-				found = true
+			if strictInt64Keys != nil && strictInt64Keys[key] {
+				tr := bytes.TrimSpace(rawVal)
+				if !bytes.Equal(tr, []byte("null")) {
+					if len(tr) == 0 || tr[0] == '"' || tr[0] == '{' || tr[0] == '[' || tr[0] == 't' || tr[0] == 'f' {
+						return nil, errors.New("invalid integer field")
+					}
+					if _, err := strconv.ParseInt(string(tr), 10, 64); err != nil {
+						return nil, errors.New("invalid integer field")
+					}
+				}
 			}
+			fields[key] = rawVal
 			sc.skipWS()
 			if sc.pos >= len(sc.src) {
-				return 0, errors.New("invalid request")
+				return nil, errors.New("invalid request")
 			}
 			if sc.src[sc.pos] == '}' {
+				if err := sc.addToken(); err != nil {
+					return nil, err
+				}
 				sc.pos++
 				break
 			}
 			if sc.src[sc.pos] != ',' {
-				return 0, errors.New("invalid request")
+				return nil, errors.New("invalid request")
+			}
+			if err := sc.addToken(); err != nil {
+				return nil, err
 			}
 			sc.pos++
 		}
 	}
 	sc.skipWS()
 	if sc.pos != len(sc.src) {
-		return 0, errors.New("invalid request")
+		return nil, errors.New("invalid request")
 	}
-	if !found {
-		return 0, nil
-	}
-	trimmed := bytes.TrimSpace(lastRaw)
+	return fields, nil
+}
+
+func parsePermissionIDRaw(raw []byte) (int32, error) {
+	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return 0, errors.New("invalid Permission_id")
 	}
@@ -1648,22 +1823,273 @@ func extractExactPermissionID(rawBody []byte) (int32, error) {
 	return int32(v), nil
 }
 
+func extractExactPermissionID(rawBody []byte) (int32, error) {
+	fields, err := scanJavaJSONFirstPass(rawBody, map[string]bool{"parameters": true}, nil)
+	if err != nil {
+		return 0, err
+	}
+	raw, ok := fields["Permission_id"]
+	if !ok {
+		return 0, nil
+	}
+	return parsePermissionIDRaw(raw)
+}
+
 func decodeJSONWithExactPermissionID(w http.ResponseWriter, r *http.Request, dst any) (int32, bool) {
 	rawBody, err := io.ReadAll(r.Body)
 	if err != nil {
 		writeReadBodyError(w, err)
 		return 0, false
 	}
-	if err := json.Unmarshal(rawBody, dst); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
-		return 0, false
-	}
+	// Run Java first-pass scanner BEFORE Go json.Unmarshal so identifier,
+	// depth, token, unknown-collection, and bare-number rules execute first.
 	permID, err := extractExactPermissionID(rawBody)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return 0, false
 	}
+	if err := json.Unmarshal(rawBody, dst); err != nil {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return 0, false
+	}
 	return permID, true
+}
+
+var triggerStrictInt64Keys = map[string]bool{
+	"call_value":       true,
+	"call_token_value": true,
+	"token_id":         true,
+}
+
+type httpTriggerRequest struct {
+	ownerAddress     string
+	contractAddress  string
+	functionSelector string
+	parameter        string
+	data             string
+	callValue        int64
+	callTokenValue   int64
+	tokenID          int64
+	feeLimit         int64
+	visible          bool
+	hasPermissionID  bool
+	rawPermissionID  []byte
+	hasExtraData     bool
+	rawExtraData     []byte
+}
+
+func decodeExactJSONString(raw []byte) (string, error) {
+	tr := bytes.TrimSpace(raw)
+	if len(tr) == 0 || bytes.Equal(tr, []byte("null")) {
+		return "", nil
+	}
+	var s string
+	if err := json.Unmarshal(tr, &s); err != nil {
+		return "", errors.New("invalid string field")
+	}
+	return s, nil
+}
+
+func decodeExactJSONInt64(raw []byte) (int64, error) {
+	tr := bytes.TrimSpace(raw)
+	if len(tr) == 0 || bytes.Equal(tr, []byte("null")) {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(string(tr), 10, 64)
+	if err != nil {
+		return 0, errors.New("invalid integer field")
+	}
+	return n, nil
+}
+
+func decodeExactJSONBool(raw []byte) (bool, error) {
+	tr := bytes.TrimSpace(raw)
+	if len(tr) == 0 || bytes.Equal(tr, []byte("null")) {
+		return false, nil
+	}
+	if bytes.Equal(tr, []byte("true")) {
+		return true, nil
+	}
+	if bytes.Equal(tr, []byte("false")) {
+		return false, nil
+	}
+	return false, errors.New("invalid boolean field")
+}
+
+func parseJavaFeeLimitRaw(raw []byte) (int64, error) {
+	var v jsonInt64
+	if err := v.UnmarshalJSON(raw); err != nil {
+		return 0, err
+	}
+	return int64(v), nil
+}
+
+func parseJavaExtraDataBytes(raw []byte, visible bool) ([]byte, error) {
+	tr := bytes.TrimSpace(raw)
+	if len(tr) == 0 || bytes.Equal(tr, []byte("null")) {
+		return nil, nil
+	}
+	var s string
+	if tr[0] == '"' {
+		if err := json.Unmarshal(tr, &s); err != nil {
+			return nil, errors.New("invalid extra_data")
+		}
+	} else {
+		// FastJSON JSONObject.getString converts primitive values to string.
+		s = string(tr)
+	}
+	if len(s) == 0 {
+		return nil, nil
+	}
+	if visible {
+		return []byte(s), nil
+	}
+	return parseBytes(s, false)
+}
+
+func decodeHTTPTriggerRequest(rawBody []byte, parseFeeLimit bool) (*httpTriggerRequest, error) {
+	fields, err := scanJavaJSONFirstPass(rawBody, nil, triggerStrictInt64Keys)
+	if err != nil {
+		return nil, err
+	}
+	req := &httpTriggerRequest{}
+	if raw, ok := fields["visible"]; ok {
+		v, err := decodeExactJSONBool(raw)
+		if err != nil {
+			return nil, err
+		}
+		req.visible = v
+	}
+	if raw, ok := fields["owner_address"]; ok {
+		s, err := decodeExactJSONString(raw)
+		if err != nil {
+			return nil, err
+		}
+		req.ownerAddress = s
+	}
+	if raw, ok := fields["contract_address"]; ok {
+		s, err := decodeExactJSONString(raw)
+		if err != nil {
+			return nil, err
+		}
+		req.contractAddress = s
+	}
+	if raw, ok := fields["function_selector"]; ok {
+		s, err := decodeExactJSONString(raw)
+		if err != nil {
+			return nil, err
+		}
+		req.functionSelector = s
+	}
+	if raw, ok := fields["parameter"]; ok {
+		s, err := decodeExactJSONString(raw)
+		if err != nil {
+			return nil, err
+		}
+		req.parameter = s
+	}
+	if raw, ok := fields["data"]; ok {
+		s, err := decodeExactJSONString(raw)
+		if err != nil {
+			return nil, err
+		}
+		req.data = s
+	}
+	if raw, ok := fields["call_value"]; ok {
+		n, err := decodeExactJSONInt64(raw)
+		if err != nil {
+			return nil, err
+		}
+		req.callValue = n
+	}
+	if raw, ok := fields["call_token_value"]; ok {
+		n, err := decodeExactJSONInt64(raw)
+		if err != nil {
+			return nil, err
+		}
+		req.callTokenValue = n
+	}
+	if raw, ok := fields["token_id"]; ok {
+		n, err := decodeExactJSONInt64(raw)
+		if err != nil {
+			return nil, err
+		}
+		req.tokenID = n
+	}
+	if parseFeeLimit {
+		if raw, ok := fields["fee_limit"]; ok {
+			// Convert ONLY the final exact-case "fee_limit" token after pass-1
+			// succeeds (so {"fee_limit":"bad","fee_limit":420} -> 420 while
+			// {"fee_limit":420.0,"fee_limit":420} already failed pass-1).
+			n, err := parseJavaFeeLimitRaw(raw)
+			if err != nil {
+				return nil, err
+			}
+			req.feeLimit = n
+		}
+	}
+	if raw, ok := fields["Permission_id"]; ok {
+		req.hasPermissionID = true
+		req.rawPermissionID = raw
+	}
+	if raw, ok := fields["extra_data"]; ok {
+		req.hasExtraData = true
+		req.rawExtraData = raw
+	}
+	return req, nil
+}
+
+func detectVisibleFlagBestEffort(rawBody []byte) bool {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(rawBody, &m); err != nil {
+		return false
+	}
+	raw, ok := m["visible"]
+	return ok && bytes.Equal(bytes.TrimSpace(raw), []byte("true"))
+}
+
+func writeHTTPTriggerOtherError(w http.ResponseWriter, visible bool, err error) {
+	msg := "invalid request"
+	if err != nil && err.Error() != "" {
+		msg = err.Error()
+	}
+	resp := map[string]interface{}{
+		"result": map[string]interface{}{
+			"result":  false,
+			"code":    "OTHER_ERROR",
+			"message": formatHTTPResultMessage(msg, visible),
+		},
+	}
+	jsonData, _ := json.Marshal(resp)
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(jsonData)
+}
+
+// parseHTTPTriggerAddress preserves raw hex address bytes when visible=false so
+// non-empty short/zero contract addresses (e.g. "00") never convert into
+// contract deployment and oversized hex owners are neither truncated nor
+// accepted as valid 21-byte 0x41 TRON addresses.
+func parseHTTPTriggerAddress(s string, visible bool) (addr common.Address, raw []byte, valid bool, err error) {
+	if s == "" {
+		return common.Address{}, nil, false, errors.New("empty address")
+	}
+	if visible {
+		a, err := crypto.Base58ToAddress(s)
+		if err != nil {
+			return common.Address{}, nil, false, err
+		}
+		return a, append([]byte(nil), a[:]...), true, nil
+	}
+	trimmed := strings.TrimPrefix(strings.TrimPrefix(s, "0X"), "0x")
+	if len(trimmed)%2 == 1 {
+		trimmed = "0" + trimmed
+	}
+	raw, err = hex.DecodeString(trimmed)
+	if err != nil {
+		return common.Address{}, nil, false, fmt.Errorf("decode hex address: %w", err)
+	}
+	valid = len(raw) == common.AddressLength && raw[0] == 0x41
+	return common.BytesToAddress(raw), raw, valid, nil
 }
 
 func javaVMExceptionClass(err error, msg string) string {
@@ -1718,6 +2144,8 @@ func javaVMExceptionClass(err error, msg string) string {
 	return ""
 }
 
+const javaInvalidTokenIDTransferMsg = "validateForSmartContract failure:not valid token id"
+
 // FormatTriggerVMErrorMessage formats escaped TVM runtime exceptions with their
 // Java exception class prefix ("class <JavaClass> : <message>"), mirroring
 // java-tron VM.java:39-42,110-125, Program.java:2603-2797,
@@ -1744,6 +2172,9 @@ func FormatTriggerVMErrorMessage(err error) string {
 		errors.Is(err, vm.ErrUnreproducibleJavaHashMapOrder) {
 		return msg
 	}
+	if errors.Is(err, vm.ErrInvalidTokenIDTransfer) {
+		msg = javaInvalidTokenIDTransferMsg
+	}
 	if cls := javaVMExceptionClass(err, msg); cls != "" {
 		return cls + " : " + msg
 	}
@@ -1765,6 +2196,10 @@ func FormatEstimateEnergyErrorMessage(err error) string {
 	}
 	if errors.Is(err, vm.ErrAlreadyTimeOut) {
 		return FormatTriggerVMErrorMessage(err)
+	}
+	var ie *ContractInfraError
+	if !errors.As(err, &ie) && errors.Is(err, vm.ErrInvalidTokenIDTransfer) {
+		return javaInvalidTokenIDTransferMsg
 	}
 	return err.Error()
 }

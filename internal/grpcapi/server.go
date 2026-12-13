@@ -1646,13 +1646,14 @@ func formatGRPCTriggerErrorMessage(code apipb.ReturnResponseCode, err error) []b
 
 // formatGRPCEstimateEnergyErrorMessage mirrors java-tron Wallet.java:3208-3222,
 // 3367-3389 and RpcApiService.java:1489-1492: ordinary failed probes keep bare
-// runtime messages, while escaped OutOfTimeException includes its Java class.
+// runtime messages (normalizing ErrInvalidTokenIDTransfer to Java's message),
+// while escaped OutOfTimeException includes its Java class.
 func formatGRPCEstimateEnergyErrorMessage(code apipb.ReturnResponseCode, err error) []byte {
 	if err == nil {
 		return nil
 	}
-	if code == apipb.Return_CONTRACT_EXE_ERROR && errors.Is(err, vm.ErrAlreadyTimeOut) {
-		return []byte(tronapi.FormatTriggerVMErrorMessage(err))
+	if code == apipb.Return_CONTRACT_EXE_ERROR {
+		return []byte(tronapi.FormatEstimateEnergyErrorMessage(err))
 	}
 	return formatGRPCConstantCallErrorMessage(code, err)
 }
@@ -1664,8 +1665,11 @@ func isValidRawTronAddress(raw []byte) bool {
 func triggerCallOptionsWithRawAddresses(in *contractpb.TriggerSmartContract, feeLimit int64) tronapi.ContractCallOptions {
 	opts := triggerCallOptionsFromPB(in, feeLimit)
 	if in != nil {
-		if len(in.OwnerAddress) > 0 && !isValidRawTronAddress(in.OwnerAddress) {
-			opts.InvalidOwnerAddress = true
+		if len(in.OwnerAddress) > 0 {
+			opts.RawOwnerAddress = append([]byte(nil), in.OwnerAddress...)
+			if !isValidRawTronAddress(in.OwnerAddress) {
+				opts.InvalidOwnerAddress = true
+			}
 		}
 		if len(in.ContractAddress) > 0 {
 			opts.NonEmptyContractAddress = true
