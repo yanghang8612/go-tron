@@ -447,6 +447,7 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 	dropAll := func(_ *p2p.Peer, _ byte, _ []byte) bool { return false }
 	prevHook := testPeerTrySendHook.Swap(&dropAll)
 	t.Cleanup(func() { testPeerTrySendHook.Store(prevHook) })
+	t.Cleanup(func() { bs.Stop() })
 
 	c1, c2 := stdnet.Pipe()
 	defer c1.Close()
@@ -2371,6 +2372,139 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 			h.clearAdvFetching(hP23)
 		}
 
+		// P2-3 (Round-12 inverse ordering): Peer B re-advertises X (gen 2) WHILE B's
+		// earlier hedge provisional request seq N STILL EXISTS (before N clears). Primary
+		// reservation fails (A still owns X), recording deferredByReqSeq=N on gen 2; then
+		// B's hedge peerTrySend fails and clears N -> deferred gen 2 MUST be restored so
+		// hasFreshAdvBlockOffer(X)==true and the next hedge selection succeeds on B!
+		{
+			var hP23Inv tcommon.Hash
+			binary.BigEndian.PutUint64(hP23Inv[:8], 1)
+			hP23Inv[31] = 0xe2
+			p23iA, close23iA := testPeer(t, "p23inv-primary-a:18888")
+			defer close23iA()
+			p23iB, close23iB := testPeer(t, "p23inv-hedge-b:18888")
+			defer close23iB()
+			ps23iA := &peerState{peer: p23iA, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+			ps23iB := &peerState{peer: p23iB, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+			h.mu.Lock()
+			h.peers[p23iA.ID()] = ps23iA
+			h.peers[p23iB.ID()] = ps23iB
+			h.mu.Unlock()
+			defer func() {
+				h.mu.Lock()
+				delete(h.peers, p23iA.ID())
+				delete(h.peers, p23iB.ID())
+				h.mu.Unlock()
+			}()
+
+			var allowBSend atomic.Bool
+			var bSendAttempts atomic.Int32
+			var bSendAccepted atomic.Int32
+			p23iHook := func(p *p2p.Peer, code byte, _ []byte) bool {
+				if p == p23iA && code == p2p.MsgFetchInvData {
+					return true // Primary A succeeds and stays active!
+				}
+				if p == p23iB && code == p2p.MsgFetchInvData {
+					bSendAttempts.Add(1)
+					if allowBSend.Load() {
+						bSendAccepted.Add(1)
+						return true
+					}
+					return false // First hedge attempt on B fails peerTrySend!
+				}
+				return false
+			}
+			testPeerTrySendHook.Store(&p23iHook)
+
+			invP23i, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{hP23Inv[:]}})
+			// Primary A claims and accepts hP23Inv.
+			h.handleInventory(p23iA, ps23iA, invP23i)
+			h.fetchBlockMu.Lock()
+			fb23i := h.inFlightBlock
+			var p23iHedgeAt time.Time
+			if fb23i != nil {
+				p23iHedgeAt = fb23i.lastAttempt.Add(h.fetchBlockTimeout + time.Millisecond)
+			}
+			h.fetchBlockMu.Unlock()
+			if fb23i == nil {
+				t.Fatal("P2-3 inverse: primary A did not establish active tracker")
+			}
+
+			// Peer B advertises gen 1; park B's hedge at testBeforeHedgeTrackRevalidate
+			// (AFTER gen 1 is consumed and provisional seq N is registered, BEFORE send!).
+			ps23iB.recordAdvBlockOffer(hP23Inv, 1, p23iHedgeAt.Add(-time.Second))
+			at23iReval := make(chan struct{})
+			release23iReval := make(chan struct{})
+			var p23iRevalOnce sync.Once
+			reval23iHook := func(got tcommon.Hash) {
+				if got == hP23Inv {
+					p23iRevalOnce.Do(func() {
+						close(at23iReval)
+						<-release23iReval
+					})
+				}
+			}
+			h.testBeforeHedgeTrackRevalidate.Store(&reval23iHook)
+			defer func() {
+				h.testBeforeHedgeTrackRevalidate.Store(nil)
+				select {
+				case <-release23iReval:
+				default:
+					close(release23iReval)
+				}
+			}()
+
+			hedge23iDone := make(chan struct{})
+			go func() {
+				defer close(hedge23iDone)
+				_ = h.checkHedgedBlockFetch(p23iHedgeAt)
+			}()
+			select {
+			case <-at23iReval:
+			case <-time.After(2 * time.Second):
+				t.Fatal("P2-3 inverse: timed out waiting for testBeforeHedgeTrackRevalidate")
+			}
+			h.testBeforeHedgeTrackRevalidate.Store(nil)
+
+			// BEFORE N clears: B re-advertises X -> recordAdvBlockOffer writes gen 2,
+			// handleInventory consumes gen 2, primary reservation fails (A still owns X),
+			// and restoreAdvBlockOfferIfGen defers gen 2 under live seq N!
+			h.handleInventory(p23iB, ps23iB, invP23i)
+			if ps23iB.hasFreshAdvBlockOffer(hP23Inv, p23iHedgeAt, advReceiveTimeout) {
+				t.Fatal("P2-3 inverse: gen 2 should remain deferred while provisional seq N is live")
+			}
+
+			// Resume B's hedge -> peerTrySend returns false -> clears N and restores deferred gen 2!
+			close(release23iReval)
+			select {
+			case <-hedge23iDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("P2-3 inverse: timed out waiting for failed hedge exit")
+			}
+			if bSendAttempts.Load() != 1 || bSendAccepted.Load() != 0 {
+				t.Fatalf("P2-3 inverse: expected 1 failed B send, got attempts=%d accepted=%d",
+					bSendAttempts.Load(), bSendAccepted.Load())
+			}
+			if ps23iB.hasAdvRequestForType(corepb.Inventory_BLOCK, hP23Inv) {
+				t.Fatal("P2-3 inverse: provisional seq N was not cleared after failed peerTrySend")
+			}
+			if !ps23iB.hasFreshAdvBlockOffer(hP23Inv, time.Now(), advReceiveTimeout) {
+				t.Fatal("P2-3 inverse: newer unused offer gen 2 was permanently lost when provisional seq N failed!")
+			}
+			// Subsequent hedge selection on B MUST succeed now!
+			allowBSend.Store(true)
+			h.fetchBlockMu.Lock()
+			nextHedgeAt := fb23i.lastAttempt.Add(h.fetchBlockTimeout + time.Millisecond)
+			h.fetchBlockMu.Unlock()
+			_ = h.checkHedgedBlockFetch(nextHedgeAt)
+			if bSendAccepted.Load() != 1 {
+				t.Fatalf("P2-3 inverse: subsequent hedge selection did not send on B, accepted=%d", bSendAccepted.Load())
+			}
+			h.completeNextBlockFetch(hP23Inv)
+			h.clearAdvFetching(hP23Inv)
+		}
+
 		// P3-1 & P3-2 R3-07: Repeated full-capacity live refusals stay strictly O(1),
 		// stale interior order entries survive and are safely skipped under disorder,
 		// and a single out-of-order timestamp recovers the O(1) FIFO fast path on sweep
@@ -2582,9 +2716,67 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 			finalOutOfOrder := psMixO1.advReqBlkMeta.outOfOrder
 			finalLen := len(psMixO1.advRequestedBlk)
 			psMixO1.advReqMu.Unlock()
-			if finalSweeps != 1 || finalTraversals != 0 || finalCopies > 4 || finalOutOfOrder || finalLen != advRequestedBlockMaxSize {
+			if finalSweeps != 1 || finalTraversals != 1 || finalCopies > 4 || finalOutOfOrder || finalLen != advRequestedBlockMaxSize {
 				t.Fatalf("P3-1: post-disorder head-clear/refill degraded to linear scans/copies: sweeps=%d traversals=%d copies=%d outOfOrder=%v len=%d",
 					finalSweeps, finalTraversals, finalCopies, finalOutOfOrder, finalLen)
+			}
+
+			// (d) P3-2: Surviving adjacent tail inversion (offsets 0, 1, ..., 1997, 1999, 1998)
+			// across 1,998 head-clear + refill + full-capacity refusal cycles MUST sort once
+			// on the single due recovery sweep (sweeps==1, orderTraversals==1, outOfOrder==false)
+			// instead of repeating 1,998 full-map sweeps!
+			pTailO1, closeTailO1 := testPeer(t, "advreq-tail-invert:18888")
+			defer closeTailO1()
+			psTailO1 := &peerState{peer: pTailO1, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+			tTail := time.Unix(1_700_200_000, 0)
+			const orderedPrefix = advRequestedBlockMaxSize - 2 // 1998 entries: 0..1997
+			tailHeads := make([]tcommon.Hash, orderedPrefix)
+			for i := 0; i < orderedPrefix; i++ {
+				var fh tcommon.Hash
+				binary.BigEndian.PutUint64(fh[:8], uint64(i+1))
+				fh[31] = 0xf1
+				tailHeads[i] = fh
+				if _, ok := psTailO1.recordAdvRequestForType(corepb.Inventory_BLOCK, fh, tTail.Add(time.Duration(i)*time.Millisecond)); !ok {
+					t.Fatalf("P3-2 tail-invert: fill %d failed", i)
+				}
+			}
+			var hTail1999, hTail1998 tcommon.Hash
+			hTail1999[31] = 0xf2
+			hTail1998[31] = 0xf3
+			if _, ok := psTailO1.recordAdvRequestForType(corepb.Inventory_BLOCK, hTail1999, tTail.Add(time.Duration(orderedPrefix+1)*time.Millisecond)); !ok {
+				t.Fatal("P3-2 tail-invert: insert 1999 failed")
+			}
+			if _, ok := psTailO1.recordAdvRequestForType(corepb.Inventory_BLOCK, hTail1998, tTail.Add(time.Duration(orderedPrefix)*time.Millisecond)); !ok {
+				t.Fatal("P3-2 tail-invert: insert 1998 failed")
+			}
+			for i, headHash := range tailHeads {
+				psTailO1.clearAdvRequest(headHash)
+				var refill tcommon.Hash
+				binary.BigEndian.PutUint64(refill[:8], uint64(60_000+i))
+				refill[31] = 0xf4
+				headExpiry := tTail.Add(advReceiveTimeout + time.Duration(i)*time.Millisecond)
+				if _, ok := psTailO1.recordAdvRequestForType(corepb.Inventory_BLOCK, refill, headExpiry); !ok {
+					t.Fatalf("P3-2 tail-invert: refill %d failed", i)
+				}
+				var refuse tcommon.Hash
+				binary.BigEndian.PutUint64(refuse[:8], uint64(95_000+i))
+				refuse[31] = 0xf5
+				if _, ok := psTailO1.recordAdvRequestForType(corepb.Inventory_BLOCK, refuse, headExpiry); ok {
+					t.Fatalf("P3-2 tail-invert: unexpected acceptance on cycle %d", i)
+				}
+			}
+			psTailO1.advReqMu.Lock()
+			tailSweeps := psTailO1.advReqBlkMeta.sweeps
+			tailTraversals := psTailO1.advReqBlkMeta.orderTraversals
+			tailCopies := psTailO1.advReqBlkMeta.orderCopies
+			tailOutOfOrder := psTailO1.advReqBlkMeta.outOfOrder
+			tailLen := len(psTailO1.advRequestedBlk)
+			_, has1998 := psTailO1.advRequestedBlk[hTail1998]
+			_, has1999 := psTailO1.advRequestedBlk[hTail1999]
+			psTailO1.advReqMu.Unlock()
+			if tailSweeps != 1 || tailTraversals != 1 || tailCopies > 4 || tailOutOfOrder || tailLen != advRequestedBlockMaxSize || !has1998 || !has1999 {
+				t.Fatalf("P3-2 tail-invert: surviving tail inversion caused repeated scans: sweeps=%d traversals=%d copies=%d outOfOrder=%v len=%d has1998=%v has1999=%v",
+					tailSweeps, tailTraversals, tailCopies, tailOutOfOrder, tailLen, has1998, has1999)
 			}
 		}
 
@@ -2668,6 +2860,7 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 	}
 	testPeerTrySendHook.Store(&hookCheck)
 	bs.BroadcastBlock(blk1)
+	bs.wg.Wait()
 	bs.flush()
 	if !sawSpreadDuringSend.Load() {
 		t.Fatal("default handler wiring did not record advSpread before TrySend")
@@ -2685,6 +2878,7 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 	})
 	blk2 := stubBlock(2, blk1.Hash())
 	bs.BroadcastBlock(blk2)
+	bs.wg.Wait()
 	bs.flush()
 	if spreadCalls.Load() != 0 {
 		t.Fatalf("dropped INV invoked onSpread %d times, want 0", spreadCalls.Load())

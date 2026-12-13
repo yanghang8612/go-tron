@@ -3121,16 +3121,21 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			}
 		}
 
-		// R3-04b(2f) — P2-1: Late async commitment of #5 after failover + replacement H
-		// restores #5 against head #4 MUST NOT strand durable #5 or stagedDiskOwner[5]
-		// when releaseImportingBlocks() removes #5 from H's blockBuffer:
-		// (a) Verify releaseImportingBlocks() hands #5 to H's pendingAsyncDeletes,
-		//     retains it on delete failure, and deletes #5 + clears stagedDiskOwner[5]
-		//     while preserving unrelated staged #6 and StageSyncBodiesReady #6!
-		// (b) Verify full drainBufferedBlocks() end-to-end auto-converges with a gap
-		//     (#5 + #7) without touching durable #7!
+		// R3-04b(2f) — P2-1 + P3-3: Late async commitment of #5 after failover +
+		// replacement H restores #5 against head #4 MUST NOT sticky-pause H on stale
+		// resumePhases, MUST NOT strand durable #5 or stagedDiskOwner[5], and MUST
+		// reconcile all 4 sync diagnostic stages + delete #5 BEFORE selecting #6:
+		// (a) Stage ONLY #5 initially; park G at BOTH commit fold AND foreground
+		//     testBeforeEmptyDrainFinish before staging #6 + Ready #6; drive the REAL
+		//     drainBufferedBlocks() wrapper through H's reconcileHandoffForEpoch and
+		//     observe via testAfterHandoffReconcile BEFORE H selects #6!
+		// (b) Seed durable head-recovery evidence at #4 (net/sync_test.go:792-825) so
+		//     H rewinds G's ahead-of-head SyncImport/SyncExecution #5 back to #4, inject
+		//     a transient delete fault on #5 (verifying retry retention), and assert H
+		//     remains active & unpaused with all 4 sync stages at #5, #5 cleaned up,
+		//     and unrelated #7 intact!
 		{
-			// (a) Exact overlap + delete retry + unrelated #6 / Ready #6 preservation.
+			// (a) Deterministic #5 isolation + real drainBufferedBlocks() handoff before #6.
 			baseDB2f := ethrawdb.NewMemoryDatabase()
 			fdb2f := newFailingBatchDeleteDB(baseDB2f)
 			sdb2f := state.NewDatabase(fdb2f)
@@ -3156,20 +3161,12 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			ss2f := NewSyncService(bc2f, h2f)
 			h2f.SetSyncService(ss2f)
 			defer ss2f.Stop()
-			if err := ss2f.SetImportBatchSize(1); err != nil {
-				t.Fatalf("R3-04b(2f-a): SetImportBatchSize(1): %v", err)
-			}
 
+			// Initially stage ONLY #5 (no #6 on disk yet!) so G cannot restore/acquire #6.
 			blk2f5 := stubBlock(5, parent2f)
 			blk2f6 := stubBlock(6, blk2f5.Hash())
 			if res := rawdb.WriteSyncStagedBlockRawAndProgress(baseDB2f, blk2f5, rawOf(t, blk2f5)); res.StageError != nil {
 				t.Fatalf("R3-04b(2f-a): stage #5: %v", res.StageError)
-			}
-			if res := rawdb.WriteSyncStagedBlockRawAndProgress(baseDB2f, blk2f6, rawOf(t, blk2f6)); res.StageError != nil {
-				t.Fatalf("R3-04b(2f-a): stage #6: %v", res.StageError)
-			}
-			if err := rawdb.WriteStageProgressWithHash(baseDB2f, rawdb.StageSyncBodiesReady, 6, blk2f6.Hash()); err != nil {
-				t.Fatalf("R3-04b(2f-a): write Ready #6: %v", err)
 			}
 
 			p2fOld, close2fOld := testPeer(t, "r304b-late-old:18888")
@@ -3183,10 +3180,6 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				t.Fatal("R3-04b(2f-a): initial session G init failed")
 			}
 			ss2f.addPeerStateLocked(p2fOld)
-			// Keep only #5 in session G's initial buffer so G imports only #5.
-			delete(ss2f.blockBuffer, 6)
-			delete(ss2f.bufferedHash, blk2f6.Hash())
-			ss2f.blockPath.Release(6)
 			ss2f.mu.Unlock()
 
 			atFold2f := make(chan struct{})
@@ -3201,46 +3194,68 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				}
 				return nil
 			})
+			atEmptyFinish2f := make(chan struct{})
+			releaseEmptyFinish2f := make(chan struct{})
+			var emptyFinish2fOnce sync.Once
+			emptyFinish2fHook := func() {
+				emptyFinish2fOnce.Do(func() {
+					close(atEmptyFinish2f)
+					<-releaseEmptyFinish2f
+				})
+			}
+			ss2f.testBeforeEmptyDrainFinish.Store(&emptyFinish2fHook)
+			atAfterHandoff2f := make(chan struct{})
+			releaseAfterHandoff2f := make(chan struct{})
+			var afterHandoff2fOnce sync.Once
+			afterHandoff2fHook := func() {
+				afterHandoff2fOnce.Do(func() {
+					close(atAfterHandoff2f)
+					<-releaseAfterHandoff2f
+				})
+			}
+			ss2f.testAfterHandoffReconcile.Store(&afterHandoff2fHook)
 			defer func() {
 				core.SetCommitFoldHookForTest(nil)
-				select {
-				case <-releaseFold2f:
-				default:
-					close(releaseFold2f)
+				ss2f.testBeforeEmptyDrainFinish.Store(nil)
+				ss2f.testAfterHandoffReconcile.Store(nil)
+				for _, ch := range []chan struct{}{releaseFold2f, releaseEmptyFinish2f, releaseAfterHandoff2f} {
+					select {
+					case <-ch:
+					default:
+						close(ch)
+					}
 				}
 			}()
 
-			// Mark draining=true to mirror drainBufferedBlocks() while running a single
-			// pass so we can inspect H's queued pendingAsyncDeletes + flush BEFORE H
-			// imports unrelated #6!
-			ss2f.drainMu.Lock()
-			ss2f.draining = true
-			ss2f.drainMu.Unlock()
-			drainOnceDone := make(chan struct{})
+			drain2fDone := make(chan struct{})
 			go func() {
-				defer func() {
-					ss2f.drainMu.Lock()
-					ss2f.draining = false
-					if ss2f.drainCond != nil {
-						ss2f.drainCond.Broadcast()
-					}
-					ss2f.drainMu.Unlock()
-					close(drainOnceDone)
-				}()
-				ss2f.drainBufferedBlocksOnce()
+				defer close(drain2fDone)
+				ss2f.drainBufferedBlocks()
 			}()
 			select {
 			case <-atFold2f:
 			case <-time.After(3 * time.Second):
 				t.Fatal("R3-04b(2f-a): timed out waiting for commit fold hook on #5")
 			}
+			select {
+			case <-atEmptyFinish2f:
+			case <-time.After(3 * time.Second):
+				t.Fatal("R3-04b(2f-a): timed out waiting for testBeforeEmptyDrainFinish")
+			}
 			core.SetCommitFoldHookForTest(nil)
+			ss2f.testBeforeEmptyDrainFinish.Store(nil)
 			if gotHead := bc2f.CurrentBlock().Number(); gotHead != 4 {
 				t.Fatalf("R3-04b(2f-a): expected canonical head=4 before fold release, got %d", gotHead)
 			}
 
-			// Failover skips durable cleanup while draining; replacement H starts at head #4,
-			// deletes <= #4, restores #5 & #6 into blockBuffer/stagedDiskOwner, and activates!
+			// Now that G is parked in EmptyDrain right before sess.Finish(), stage #6 +
+			// Ready #6, fail over p2fOld, and activate replacement H against head #4!
+			if res := rawdb.WriteSyncStagedBlockRawAndProgress(baseDB2f, blk2f6, rawOf(t, blk2f6)); res.StageError != nil {
+				t.Fatalf("R3-04b(2f-a): stage #6: %v", res.StageError)
+			}
+			if err := rawdb.WriteStageProgressWithHash(baseDB2f, rawdb.StageSyncBodiesReady, 6, blk2f6.Hash()); err != nil {
+				t.Fatalf("R3-04b(2f-a): write Ready #6: %v", err)
+			}
 			ss2f.PeerDisconnected(p2fOld)
 			ss2f.mu.Lock()
 			okH := ss2f.initSessionLockedWithOptions(time.Now(), true)
@@ -3253,93 +3268,97 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			if !okH || !ss2f.IsSyncing() {
 				t.Fatalf("R3-04b(2f-a): replacement session H failed to activate: ok=%v syncing=%v", okH, ss2f.IsSyncing())
 			}
-			ss2f.stageDiskMu.Lock()
-			hEpoch2f := ss2f.pendingAsyncDeleteEpoch
-			_, hasOwn5Before := ss2f.stagedDiskOwner[5]
-			_, hasOwn6Before := ss2f.stagedDiskOwner[6]
-			ss2f.stageDiskMu.Unlock()
-			if !hasOwn5Before || !hasOwn6Before {
-				t.Fatalf("R3-04b(2f-a): replacement H missing stagedDiskOwner: own5=%v own6=%v", hasOwn5Before, hasOwn6Before)
-			}
 
-			// Now release G's async commit of #5 -> G publishes canonical #5, stale flush drops
-			// G's local #5, and releaseImportingBlocks() hands #5 to H's pendingAsyncDeletes!
+			// Release G's commit fold & EmptyDrain Finish(); H's real drainBufferedBlocks()
+			// pass runs reconcileHandoffForEpoch BEFORE selecting #6 and parks at testAfterHandoffReconcile!
 			close(releaseFold2f)
+			close(releaseEmptyFinish2f)
 			select {
-			case <-drainOnceDone:
+			case <-atAfterHandoff2f:
 			case <-time.After(3 * time.Second):
-				t.Fatal("R3-04b(2f-a): timed out waiting for G drainOnce exit")
+				t.Fatal("R3-04b(2f-a): timed out waiting for H reconcileHandoffForEpoch before #6")
 			}
+			ss2f.testAfterHandoffReconcile.Store(nil)
+
+			// Observe H's state AFTER handoff reconciliation and BEFORE H selects #6!
 			if gotHead := bc2f.CurrentBlock().Number(); gotHead != 5 {
-				t.Fatalf("R3-04b(2f-a): expected head=5 after late commit, got %d", gotHead)
+				t.Fatalf("R3-04b(2f-a): expected head=5 before #6 selection, got %d", gotHead)
 			}
-			ss2f.mu.Lock()
-			_, buf5After := ss2f.blockBuffer[5]
-			_, buf6After := ss2f.blockBuffer[6]
-			ss2f.mu.Unlock()
-			ss2f.drainMu.Lock()
-			wantDrainAgain := ss2f.drainAgain
-			ss2f.drainAgain = false
-			ss2f.drainMu.Unlock()
-			if buf5After || !buf6After || !wantDrainAgain || ss2f.pendingAsyncDeletesCount() != 1 {
-				t.Fatalf("R3-04b(2f-a): unexpected post-releaseImportingBlocks state: buf5=%v buf6=%v drainAgain=%v pending=%d",
-					buf5After, buf6After, wantDrainAgain, ss2f.pendingAsyncDeletesCount())
-			}
-
-			// First H flush with delete failure MUST retain #5 in pendingAsyncDeletes & stagedDiskOwner!
-			fdb2f.failStagedDeleteOnly.Store(true)
-			ss2f.flushPendingAsyncStagedDeletesForEpoch(nil, true, hEpoch2f, true)
-			fdb2f.failStagedDeleteOnly.Store(false)
-			ss2f.stageDiskMu.Lock()
-			_, own5Retry := ss2f.stagedDiskOwner[5]
-			ss2f.stageDiskMu.Unlock()
-			if ss2f.pendingAsyncDeletesCount() != 1 || !own5Retry {
-				t.Fatalf("R3-04b(2f-a): failed H delete lost retry/owner: pending=%d own5=%v", ss2f.pendingAsyncDeletesCount(), own5Retry)
-			}
-
-			// Second H flush after fault clears MUST delete #5, clear stagedDiskOwner[5] & pending,
-			// AND preserve unrelated staged #6, stagedDiskOwner[6], and Ready #6!
-			ss2f.flushPendingAsyncStagedDeletesForEpoch(nil, true, hEpoch2f, true)
 			if _, ok5, err5 := rawdb.ReadSyncStagedBlockMetadata(baseDB2f, 5); err5 != nil || ok5 {
-				t.Fatalf("R3-04b(2f-a): durable #5 remained stranded on disk: ok=%v err=%v", ok5, err5)
+				t.Fatalf("R3-04b(2f-a): durable #5 remained stranded before #6: ok=%v err=%v", ok5, err5)
 			}
 			if _, ok6, err6 := rawdb.ReadSyncStagedBlockMetadata(baseDB2f, 6); err6 != nil || !ok6 {
-				t.Fatalf("R3-04b(2f-a): unrelated durable #6 was lost: ok=%v err=%v", ok6, err6)
+				t.Fatalf("R3-04b(2f-a): unrelated durable #6 was lost/consumed before selection: ok=%v err=%v", ok6, err6)
 			}
 			ss2f.stageDiskMu.Lock()
-			_, own5Final := ss2f.stagedDiskOwner[5]
-			_, own6Final := ss2f.stagedDiskOwner[6]
+			_, own5Mid := ss2f.stagedDiskOwner[5]
+			_, own6Mid := ss2f.stagedDiskOwner[6]
 			ss2f.stageDiskMu.Unlock()
-			if own5Final || !own6Final || ss2f.pendingAsyncDeletesCount() != 0 {
-				t.Fatalf("R3-04b(2f-a): ownership/retry did not converge: own5=%v own6=%v pending=%d",
-					own5Final, own6Final, ss2f.pendingAsyncDeletesCount())
+			if own5Mid || !own6Mid || ss2f.pendingAsyncDeletesCount() != 0 {
+				t.Fatalf("R3-04b(2f-a): handoff reconciliation did not converge: own5=%v own6=%v pending=%d",
+					own5Mid, own6Mid, ss2f.pendingAsyncDeletesCount())
 			}
-			ready2f, okReady2f, errReady2f := rawdb.ReadStageProgressRow(baseDB2f, rawdb.StageSyncBodiesReady)
-			if errReady2f != nil || !okReady2f || ready2f.BlockNum != 6 || ready2f.BlockHash != blk2f6.Hash() {
-				t.Fatalf("R3-04b(2f-a): Ready #6 corrupted after #5 reconciliation: row=%+v ok=%v err=%v",
-					ready2f, okReady2f, errReady2f)
+			readyMid, okReadyMid, errReadyMid := rawdb.ReadStageProgressRow(baseDB2f, rawdb.StageSyncBodiesReady)
+			if errReadyMid != nil || !okReadyMid || readyMid.BlockNum != 6 || readyMid.BlockHash != blk2f6.Hash() {
+				t.Fatalf("R3-04b(2f-a): Ready #6 corrupted before #6 selection: row=%+v ok=%v err=%v",
+					readyMid, okReadyMid, errReadyMid)
+			}
+			for _, st := range syncdl.SyncPipelineProgressStages() {
+				row, okSt, errSt := rawdb.ReadStageProgressRow(baseDB2f, st)
+				if errSt != nil || !okSt || !row.HasBlockHash || row.BlockNum != 5 || row.BlockHash != blk2f5.Hash() {
+					t.Fatalf("R3-04b(2f-a): sync stage %s before #6 = (%+v, ok=%v, err=%v), want #5", st, row, okSt, errSt)
+				}
 			}
 
-			// (b) Full drainBufferedBlocks() wrapper end-to-end with gap (#5 + #7):
-			// auto-runs H's follow-up pass via drainAgain, deletes durable #5, clears
-			// stagedDiskOwner[5] & pendingAsyncDeletes, and leaves unrelated #7 untouched!
+			// Release H -> real drainBufferedBlocks() proceeds to import #6 cleanly!
+			close(releaseAfterHandoff2f)
+			select {
+			case <-drain2fDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("R3-04b(2f-a): timed out waiting for H drainBufferedBlocks() exit")
+			}
+			if bc2f.CurrentBlock().Number() != 6 || !ss2f.IsSyncing() || ss2f.IsPaused() || ss2f.pendingAsyncDeletesCount() != 0 {
+				t.Fatalf("R3-04b(2f-a): post-#6 state invalid: head=%d syncing=%v paused=%v pending=%d",
+					bc2f.CurrentBlock().Number(), ss2f.IsSyncing(), ss2f.IsPaused(), ss2f.pendingAsyncDeletesCount())
+			}
+
+			// (b) P2-1 regression + delete-retry retention: seed durable head-recovery
+			// evidence at #4 (matching net/sync_test.go:792-825) so H rewinds G's
+			// ahead-of-head SyncImport/SyncExecution #5 to #4, inject delete fault on
+			// H's first handoff pass, and assert H stays active & unpaused (NEVER sticky-
+			// paused by G's stale resumePhases!), retains & retries #5 delete, reconciles
+			// all 4 hash-bound sync stages to #5, and leaves unrelated #7 untouched!
 			baseDB2fb := ethrawdb.NewMemoryDatabase()
-			sdb2fb := state.NewDatabase(baseDB2fb)
-			if _, _, err := core.SetupGenesisBlock(baseDB2fb, genesis); err != nil {
+			fdb2fb := newFailingBatchDeleteDB(baseDB2fb)
+			sdb2fb := state.NewDatabase(fdb2fb)
+			if _, _, err := core.SetupGenesisBlock(fdb2fb, genesis); err != nil {
 				t.Fatalf("R3-04b(2f-b): setup genesis: %v", err)
 			}
-			bc2fb, err := core.NewBlockChain(baseDB2fb, sdb2fb, params.MainnetChainConfig)
+			bc2fb, err := core.NewBlockChain(fdb2fb, sdb2fb, params.MainnetChainConfig)
 			if err != nil {
 				t.Fatalf("R3-04b(2f-b): new blockchain: %v", err)
 			}
 			defer func() { _ = bc2fb.Close() }()
 			parent2fb := bc2fb.CurrentBlock().Hash()
+			var blk2fb4 *types.Block
 			for n := int64(1); n <= 4; n++ {
 				blk := stubBlock(n, parent2fb)
 				if err := bc2fb.InsertBlock(blk); err != nil {
 					t.Fatalf("R3-04b(2f-b): insert #%d: %v", n, err)
 				}
+				blk2fb4 = blk
 				parent2fb = blk.Hash()
+			}
+			// Seed durable head-recovery evidence at #4 (net/sync_test.go:792-825) so H's
+			// startup deletes G's ahead-of-head #5 sync stages and reconstructs all 4 at #4!
+			if err := rawdb.WriteCanonicalStageProgressWithHash(baseDB2fb, blk2fb4.Number(), blk2fb4.Hash()); err != nil {
+				t.Fatalf("R3-04b(2f-b): write canonical stage #4: %v", err)
+			}
+			if err := rawdb.WriteStageProgressWithHash(baseDB2fb, rawdb.StageTxLookup, blk2fb4.Number(), blk2fb4.Hash()); err != nil {
+				t.Fatalf("R3-04b(2f-b): write tx lookup #4: %v", err)
+			}
+			if err := rawdb.WriteStageProgress(baseDB2fb, rawdb.StageSyncInventory, blk2fb4.Number()+100); err != nil {
+				t.Fatalf("R3-04b(2f-b): write sync inventory: %v", err)
 			}
 			bc2fb.SetAsyncCommit(true)
 			h2fb := NewTronHandler(bc2fb, txpool.New(), nil)
@@ -3377,12 +3396,25 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				}
 				return nil
 			})
+			atEmpty2fb := make(chan struct{})
+			releaseEmpty2fb := make(chan struct{})
+			var empty2fbOnce sync.Once
+			empty2fbHook := func() {
+				empty2fbOnce.Do(func() {
+					close(atEmpty2fb)
+					<-releaseEmpty2fb
+				})
+			}
+			ss2fb.testBeforeEmptyDrainFinish.Store(&empty2fbHook)
 			defer func() {
 				core.SetCommitFoldHookForTest(nil)
-				select {
-				case <-releaseFold2fb:
-				default:
-					close(releaseFold2fb)
+				ss2fb.testBeforeEmptyDrainFinish.Store(nil)
+				for _, ch := range []chan struct{}{releaseFold2fb, releaseEmpty2fb} {
+					select {
+					case <-ch:
+					default:
+						close(ch)
+					}
 				}
 			}()
 			drain2fbDone := make(chan struct{})
@@ -3395,7 +3427,18 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("R3-04b(2f-b): timed out waiting for fold hook on #5")
 			}
+			select {
+			case <-atEmpty2fb:
+			case <-time.After(3 * time.Second):
+				t.Fatal("R3-04b(2f-b): timed out waiting for testBeforeEmptyDrainFinish")
+			}
 			core.SetCommitFoldHookForTest(nil)
+			ss2fb.testBeforeEmptyDrainFinish.Store(nil)
+
+			// Verify G wrote SyncExecution #5 (and yielded resumePhases) before H replaces G!
+			if execRow, okExec, errExec := rawdb.ReadStageProgressRow(baseDB2fb, rawdb.StageSyncExecution); errExec != nil || !okExec || execRow.BlockNum != 5 {
+				t.Fatalf("R3-04b(2f-b): expected G SyncExecution #5 before failover, got (%+v, ok=%v, err=%v)", execRow, okExec, errExec)
+			}
 			ss2fb.PeerDisconnected(p2fbOld)
 			ss2fb.mu.Lock()
 			ok2fbH := ss2fb.initSessionLockedWithOptions(time.Now(), true)
@@ -3408,22 +3451,49 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			if !ok2fbH {
 				t.Fatal("R3-04b(2f-b): replacement H init failed")
 			}
-			// Stage out-of-order block #7 (gap at #6) during active session H so H's
-			// follow-up drain pass reconciles #5 without touching #7!
+			// Verify H reconstructed SyncExecution back to #4 (the exact P2-1 trigger!).
+			if execRowH, okExecH, errExecH := rawdb.ReadStageProgressRow(baseDB2fb, rawdb.StageSyncExecution); errExecH != nil || !okExecH || execRowH.BlockNum != 4 {
+				t.Fatalf("R3-04b(2f-b): expected H startup to reconstruct SyncExecution #4, got (%+v, ok=%v, err=%v)", execRowH, okExecH, errExecH)
+			}
+			// Stage out-of-order block #7 (gap at #6) and inject transient delete fault on
+			// pass 1 so we prove BOTH P2-1 non-pause AND failed-delete retry retention!
 			if err := rawdb.WriteSyncStagedBlockRaw(baseDB2fb, blk2fb7, rawOf(t, blk2fb7)); err != nil {
 				t.Fatalf("R3-04b(2f-b): stage #7: %v", err)
 			}
+			fdb2fb.failStagedDeleteOnly.Store(true)
 			close(releaseFold2fb)
+			close(releaseEmpty2fb)
 			select {
 			case <-drain2fbDone:
 			case <-time.After(3 * time.Second):
-				t.Fatal("R3-04b(2f-b): timed out waiting for drainBufferedBlocks convergence")
+				t.Fatal("R3-04b(2f-b): timed out waiting for drainBufferedBlocks pass 1")
+			}
+			fdb2fb.failStagedDeleteOnly.Store(false)
+
+			// P2-1 assertion: healthy replacement H MUST NOT be sticky-paused by G's stale resumePhases!
+			if ss2fb.IsPaused() || !ss2fb.IsSyncing() {
+				_, pBlk, _, pErr := ss2fb.pause.Status()
+				t.Fatalf("P2-1 R3-04b(2f-b): stale async resumePhases sticky-paused healthy H! paused=%v syncing=%v pauseBlk=%d err=%v",
+					ss2fb.IsPaused(), ss2fb.IsSyncing(), pBlk, pErr)
 			}
 			if bc2fb.CurrentBlock().Number() != 5 {
 				t.Fatalf("R3-04b(2f-b): head=%d want 5", bc2fb.CurrentBlock().Number())
 			}
+			// Failed delete on pass 1 retained #5 in pendingAsyncDeletes & stagedDiskOwner[5].
+			ss2fb.stageDiskMu.Lock()
+			_, own5Retained := ss2fb.stagedDiskOwner[5]
+			ss2fb.stageDiskMu.Unlock()
+			if ss2fb.pendingAsyncDeletesCount() != 1 || !own5Retained {
+				t.Fatalf("R3-04b(2f-b): failed delete did not retain retry/owner: pending=%d own5=%v",
+					ss2fb.pendingAsyncDeletesCount(), own5Retained)
+			}
+			// Pass 2 (fault cleared) through real drainBufferedBlocks() cleans up #5 cleanly!
+			ss2fb.drainBufferedBlocks()
+			if ss2fb.IsPaused() || !ss2fb.IsSyncing() {
+				t.Fatalf("R3-04b(2f-b): H paused/inactive after pass 2: paused=%v syncing=%v", ss2fb.IsPaused(), ss2fb.IsSyncing())
+			}
 			if _, ok5, err5 := rawdb.ReadSyncStagedBlockMetadata(baseDB2fb, 5); err5 != nil || ok5 {
-				t.Fatalf("R3-04b(2f-b): durable #5 stranded after drainBufferedBlocks: ok=%v err=%v", ok5, err5)
+				t.Fatalf("R3-04b(2f-b): durable #5 stranded after pass 2: ok=%v err=%v", ok5, err5)
 			}
 			if _, ok7, err7 := rawdb.ReadSyncStagedBlockMetadata(baseDB2fb, 7); err7 != nil || !ok7 {
 				t.Fatalf("R3-04b(2f-b): unrelated #7 lost: ok=%v err=%v", ok7, err7)
@@ -3433,6 +3503,12 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			ss2fb.stageDiskMu.Unlock()
 			if own5b || ss2fb.pendingAsyncDeletesCount() != 0 {
 				t.Fatalf("R3-04b(2f-b): residual owner/pending: own5=%v pending=%d", own5b, ss2fb.pendingAsyncDeletesCount())
+			}
+			for _, st := range syncdl.SyncPipelineProgressStages() {
+				row, okSt, errSt := rawdb.ReadStageProgressRow(baseDB2fb, st)
+				if errSt != nil || !okSt || !row.HasBlockHash || row.BlockNum != 5 || row.BlockHash != blk2fb5.Hash() {
+					t.Fatalf("P2-1 R3-04b(2f-b): sync stage %s = (%+v, ok=%v, err=%v), want #5", st, row, okSt, errSt)
+				}
 			}
 		}
 
@@ -3568,6 +3644,323 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			ss2g.stageDiskMu.Unlock()
 			if own5Final {
 				t.Fatal("R3-04b(2g-3): current-epoch synchronous delete left stagedDiskOwner[5]")
+			}
+
+			// (4) P3-1 end-to-end synchronous replacement ending at #5: NO manual
+			// #5 progress seeding! G parks after acquiring #5 into importingHash and
+			// before InsertBlocks, H replaces G at #4, G finishes synchronous import
+			// (stale atomic writer declines), and H's follow-up drain MUST reconcile
+			// all 4 hash-bound sync stages to #5 and clean up durable #5!
+			baseDB2g4 := ethrawdb.NewMemoryDatabase()
+			sdb2g4 := state.NewDatabase(baseDB2g4)
+			if _, _, err := core.SetupGenesisBlock(baseDB2g4, genesis); err != nil {
+				t.Fatalf("R3-04b(2g-4): setup genesis: %v", err)
+			}
+			bc2g4, err := core.NewBlockChain(baseDB2g4, sdb2g4, params.MainnetChainConfig)
+			if err != nil {
+				t.Fatalf("R3-04b(2g-4): new blockchain: %v", err)
+			}
+			defer func() { _ = bc2g4.Close() }()
+			if bc2g4.PipelinedCommitDepth() != 0 {
+				t.Fatalf("R3-04b(2g-4): expected sync depth=0, got %d", bc2g4.PipelinedCommitDepth())
+			}
+			parent2g4 := bc2g4.CurrentBlock().Hash()
+			var blk2g4Four *types.Block
+			for n := int64(1); n <= 4; n++ {
+				blk := stubBlock(n, parent2g4)
+				if err := bc2g4.InsertBlock(blk); err != nil {
+					t.Fatalf("R3-04b(2g-4): insert #%d: %v", n, err)
+				}
+				blk2g4Four = blk
+				parent2g4 = blk.Hash()
+			}
+			if err := rawdb.WriteCanonicalStageProgressWithHash(baseDB2g4, blk2g4Four.Number(), blk2g4Four.Hash()); err != nil {
+				t.Fatalf("R3-04b(2g-4): write canonical stage #4: %v", err)
+			}
+			if err := rawdb.WriteStageProgressWithHash(baseDB2g4, rawdb.StageTxLookup, blk2g4Four.Number(), blk2g4Four.Hash()); err != nil {
+				t.Fatalf("R3-04b(2g-4): write tx lookup #4: %v", err)
+			}
+			if err := rawdb.WriteStageProgress(baseDB2g4, rawdb.StageSyncInventory, blk2g4Four.Number()+100); err != nil {
+				t.Fatalf("R3-04b(2g-4): write sync inventory: %v", err)
+			}
+			blk2g4Five := stubBlock(5, parent2g4)
+			if res := rawdb.WriteSyncStagedBlockRawAndProgress(baseDB2g4, blk2g4Five, rawOf(t, blk2g4Five)); res.StageError != nil {
+				t.Fatalf("R3-04b(2g-4): stage #5: %v", res.StageError)
+			}
+			h2g4 := NewTronHandler(bc2g4, txpool.New(), nil)
+			defer h2g4.Stop()
+			ss2g4 := NewSyncService(bc2g4, h2g4)
+			h2g4.SetSyncService(ss2g4)
+			defer ss2g4.Stop()
+			p2g4Old, close2g4Old := testPeer(t, "r304b-sync-e2e-old:18888")
+			defer close2g4Old()
+			p2g4New, close2g4New := testPeer(t, "r304b-sync-e2e-new:18888")
+			defer close2g4New()
+			ss2g4.mu.Lock()
+			if !ss2g4.initSessionLocked(time.Now()) {
+				ss2g4.mu.Unlock()
+				t.Fatal("R3-04b(2g-4): init G failed")
+			}
+			ss2g4.addPeerStateLocked(p2g4Old)
+			ss2g4.mu.Unlock()
+
+			atBeforeImport := make(chan struct{})
+			releaseBeforeImport := make(chan struct{})
+			var beforeImportOnce sync.Once
+			beforeImportHook := func() {
+				beforeImportOnce.Do(func() {
+					close(atBeforeImport)
+					<-releaseBeforeImport
+				})
+			}
+			ss2g4.testBeforeImportBatch.Store(&beforeImportHook)
+			defer func() {
+				ss2g4.testBeforeImportBatch.Store(nil)
+				select {
+				case <-releaseBeforeImport:
+				default:
+					close(releaseBeforeImport)
+				}
+			}()
+			drain2g4Done := make(chan struct{})
+			go func() {
+				defer close(drain2g4Done)
+				ss2g4.drainBufferedBlocks()
+			}()
+			select {
+			case <-atBeforeImport:
+			case <-time.After(3 * time.Second):
+				t.Fatal("R3-04b(2g-4): timed out waiting for testBeforeImportBatch")
+			}
+			ss2g4.testBeforeImportBatch.Store(nil)
+
+			// Failover & start H at head #4 (all 4 sync stages at #4, #5 restored on H).
+			ss2g4.PeerDisconnected(p2g4Old)
+			ss2g4.mu.Lock()
+			ok2g4H := ss2g4.initSessionLockedWithOptions(time.Now(), true)
+			if ok2g4H {
+				if psH, _ := ss2g4.addPeerStateLocked(p2g4New); psH != nil {
+					psH.chainRequested = true
+				}
+			}
+			ss2g4.mu.Unlock()
+			if !ok2g4H {
+				t.Fatal("R3-04b(2g-4): init H failed")
+			}
+			close(releaseBeforeImport)
+			select {
+			case <-drain2g4Done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("R3-04b(2g-4): timed out waiting for synchronous replacement convergence")
+			}
+			if bc2g4.CurrentBlock().Number() != 5 || !ss2g4.IsSyncing() || ss2g4.IsPaused() {
+				t.Fatalf("P3-1 R3-04b(2g-4): head=%d syncing=%v paused=%v",
+					bc2g4.CurrentBlock().Number(), ss2g4.IsSyncing(), ss2g4.IsPaused())
+			}
+			if _, ok5, err5 := rawdb.ReadSyncStagedBlockMetadata(baseDB2g4, 5); err5 != nil || ok5 {
+				t.Fatalf("P3-1 R3-04b(2g-4): durable #5 left on disk: ok=%v err=%v", ok5, err5)
+			}
+			ss2g4.stageDiskMu.Lock()
+			_, own5g4 := ss2g4.stagedDiskOwner[5]
+			ss2g4.stageDiskMu.Unlock()
+			if own5g4 || ss2g4.pendingAsyncDeletesCount() != 0 {
+				t.Fatalf("P3-1 R3-04b(2g-4): residual owner/pending: own5=%v pending=%d", own5g4, ss2g4.pendingAsyncDeletesCount())
+			}
+			for _, st := range syncdl.SyncPipelineProgressStages() {
+				row, okSt, errSt := rawdb.ReadStageProgressRow(baseDB2g4, st)
+				if errSt != nil || !okSt || !row.HasBlockHash || row.BlockNum != 5 || row.BlockHash != blk2g4Five.Hash() {
+					t.Fatalf("P3-1 R3-04b(2g-4): sync stage %s = (%+v, ok=%v, err=%v), want #5 (no manual seeding!)", st, row, okSt, errSt)
+				}
+			}
+		}
+
+		// R3-04b(2h) — P2-2: 101-block beyond-startup-window replacement regression!
+		// With SetImportBatchSize(101), G acquires #5..#105 into importingHash while H
+		// starts at head #4 and restores ONLY #5..#104 (maxFetchBatch=100), leaving #105
+		// absent from H's blockBuffer and stagedDiskOwner. When G commits #5..#105,
+		// releaseImportingBlocksForDrain + H's reconcileHandoffForEpoch MUST clean up
+		// durable #105 while preserving unrelated #106 and Ready #106!
+		{
+			baseDB2h := ethrawdb.NewMemoryDatabase()
+			sdb2h := state.NewDatabase(baseDB2h)
+			if _, _, err := core.SetupGenesisBlock(baseDB2h, genesis); err != nil {
+				t.Fatalf("R3-04b(2h): setup genesis: %v", err)
+			}
+			bc2h, err := core.NewBlockChain(baseDB2h, sdb2h, params.MainnetChainConfig)
+			if err != nil {
+				t.Fatalf("R3-04b(2h): new blockchain: %v", err)
+			}
+			defer func() { _ = bc2h.Close() }()
+			parent2h := bc2h.CurrentBlock().Hash()
+			for n := int64(1); n <= 4; n++ {
+				blk := stubBlock(n, parent2h)
+				if err := bc2h.InsertBlock(blk); err != nil {
+					t.Fatalf("R3-04b(2h): insert #%d: %v", n, err)
+				}
+				parent2h = blk.Hash()
+			}
+			var blk105, blk106 *types.Block
+			for n := int64(5); n <= 105; n++ {
+				blk := stubBlock(n, parent2h)
+				if res := rawdb.WriteSyncStagedBlockRawAndProgress(baseDB2h, blk, rawOf(t, blk)); res.StageError != nil {
+					t.Fatalf("R3-04b(2h): stage #%d: %v", n, res.StageError)
+				}
+				parent2h = blk.Hash()
+				if n == 105 {
+					blk105 = blk
+				}
+			}
+			blk106 = stubBlock(106, blk105.Hash())
+
+			h2h := NewTronHandler(bc2h, txpool.New(), nil)
+			defer h2h.Stop()
+			ss2h := NewSyncService(bc2h, h2h)
+			h2h.SetSyncService(ss2h)
+			defer ss2h.Stop()
+			if err := ss2h.SetImportBatchSize(101); err != nil {
+				t.Fatalf("R3-04b(2h): SetImportBatchSize(101): %v", err)
+			}
+			p2hOld, close2hOld := testPeer(t, "r304b-101-old:18888")
+			defer close2hOld()
+			p2hNew, close2hNew := testPeer(t, "r304b-101-new:18888")
+			defer close2hNew()
+
+			ss2h.mu.Lock()
+			if !ss2h.initSessionLocked(time.Now()) {
+				ss2h.mu.Unlock()
+				t.Fatal("R3-04b(2h): init G failed")
+			}
+			ss2h.addPeerStateLocked(p2hOld)
+			ss2h.mu.Unlock()
+
+			// Pause G AFTER it acquires all 101 blocks (#5..#105) into importingHash and
+			// BEFORE synchronous InsertBlocks runs!
+			atImport2h := make(chan struct{})
+			releaseImport2h := make(chan struct{})
+			var import2hOnce sync.Once
+			import2hHook := func() {
+				import2hOnce.Do(func() {
+					close(atImport2h)
+					<-releaseImport2h
+				})
+			}
+			ss2h.testBeforeImportBatch.Store(&import2hHook)
+			atAfterHandoff2h := make(chan struct{})
+			releaseAfterHandoff2h := make(chan struct{})
+			var afterHandoff2hOnce sync.Once
+			afterHandoff2hHook := func() {
+				afterHandoff2hOnce.Do(func() {
+					close(atAfterHandoff2h)
+					<-releaseAfterHandoff2h
+				})
+			}
+			ss2h.testAfterHandoffReconcile.Store(&afterHandoff2hHook)
+			defer func() {
+				ss2h.testBeforeImportBatch.Store(nil)
+				ss2h.testAfterHandoffReconcile.Store(nil)
+				for _, ch := range []chan struct{}{releaseImport2h, releaseAfterHandoff2h} {
+					select {
+					case <-ch:
+					default:
+						close(ch)
+					}
+				}
+			}()
+
+			drain2hDone := make(chan struct{})
+			go func() {
+				defer close(drain2hDone)
+				ss2h.drainBufferedBlocks()
+			}()
+			select {
+			case <-atImport2h:
+			case <-time.After(3 * time.Second):
+				t.Fatal("R3-04b(2h): timed out waiting for G to acquire 101-block batch")
+			}
+			ss2h.testBeforeImportBatch.Store(nil)
+			ss2h.mu.Lock()
+			impLen := len(ss2h.importingHash)
+			ss2h.mu.Unlock()
+			if impLen != 101 {
+				t.Fatalf("R3-04b(2h): expected G to own 101 importingHash entries, got %d", impLen)
+			}
+
+			// Stage #106 + Ready #106, fail over p2hOld, and activate H against head #4:
+			// H restores ONLY #5..#104 (maxFetchBatch=100), so #105 is beyond H's window!
+			if res := rawdb.WriteSyncStagedBlockRawAndProgress(baseDB2h, blk106, rawOf(t, blk106)); res.StageError != nil {
+				t.Fatalf("R3-04b(2h): stage #106: %v", res.StageError)
+			}
+			if err := rawdb.WriteStageProgressWithHash(baseDB2h, rawdb.StageSyncBodiesReady, 106, blk106.Hash()); err != nil {
+				t.Fatalf("R3-04b(2h): write Ready #106: %v", err)
+			}
+			ss2h.PeerDisconnected(p2hOld)
+			ss2h.mu.Lock()
+			ok2hH := ss2h.initSessionLockedWithOptions(time.Now(), true)
+			if ok2hH {
+				if psH, _ := ss2h.addPeerStateLocked(p2hNew); psH != nil {
+					psH.chainRequested = true
+				}
+			}
+			bufLenH := len(ss2h.blockBuffer)
+			_, hasBuf105 := ss2h.blockBuffer[105]
+			hGen2h := ss2h.sessionGen
+			ss2h.stageDiskMu.Lock()
+			own105, hasOwn105 := ss2h.stagedDiskOwner[105]
+			ss2h.stageDiskMu.Unlock()
+			ss2h.mu.Unlock()
+			if !ok2hH || bufLenH != maxFetchBatch || hasBuf105 || (hasOwn105 && own105.sessionGen == hGen2h) {
+				t.Fatalf("R3-04b(2h): expected H to restore 100 blocks without owning #105: ok=%v bufLen=%d hasBuf105=%v hasOwn105=%v ownGen=%d hGen=%d",
+					ok2hH, bufLenH, hasBuf105, hasOwn105, own105.sessionGen, hGen2h)
+			}
+
+			// Release G -> commits #5..#105, hands off ALL 101 blocks (incl. beyond-window #105)
+			// to H, and H reconciles before selecting #106!
+			close(releaseImport2h)
+			select {
+			case <-atAfterHandoff2h:
+			case <-time.After(5 * time.Second):
+				t.Fatal("R3-04b(2h): timed out waiting for H handoff reconciliation")
+			}
+			ss2h.testAfterHandoffReconcile.Store(nil)
+			if bc2h.CurrentBlock().Number() != 105 {
+				t.Fatalf("R3-04b(2h): head=%d want 105 before #106 selection", bc2h.CurrentBlock().Number())
+			}
+			if _, ok105, err105 := rawdb.ReadSyncStagedBlockMetadata(baseDB2h, 105); err105 != nil || ok105 {
+				t.Fatalf("P2-2 R3-04b(2h): beyond-window durable #105 remained stranded! ok=%v err=%v", ok105, err105)
+			}
+			ss2h.stageDiskMu.Lock()
+			_, own105After := ss2h.stagedDiskOwner[105]
+			ss2h.stageDiskMu.Unlock()
+			if own105After || ss2h.pendingAsyncDeletesCount() != 0 {
+				t.Fatalf("P2-2 R3-04b(2h): beyond-window #105 left residual owner/pending: own105=%v pending=%d",
+					own105After, ss2h.pendingAsyncDeletesCount())
+			}
+			if _, ok5, err5 := rawdb.ReadSyncStagedBlockMetadata(baseDB2h, 5); err5 != nil || ok5 {
+				t.Fatalf("P2-2 R3-04b(2h): durable #5 remained stranded: ok=%v err=%v", ok5, err5)
+			}
+			if _, ok106, err106 := rawdb.ReadSyncStagedBlockMetadata(baseDB2h, 106); err106 != nil || !ok106 {
+				t.Fatalf("P2-2 R3-04b(2h): unrelated #106 lost: ok=%v err=%v", ok106, err106)
+			}
+			ready106, okR106, errR106 := rawdb.ReadStageProgressRow(baseDB2h, rawdb.StageSyncBodiesReady)
+			if errR106 != nil || !okR106 || ready106.BlockNum != 106 || ready106.BlockHash != blk106.Hash() {
+				t.Fatalf("P2-2 R3-04b(2h): Ready #106 corrupted: (%+v, ok=%v, err=%v)", ready106, okR106, errR106)
+			}
+			for _, st := range syncdl.SyncPipelineProgressStages() {
+				row, okSt, errSt := rawdb.ReadStageProgressRow(baseDB2h, st)
+				if errSt != nil || !okSt || !row.HasBlockHash || row.BlockNum != 105 || row.BlockHash != blk105.Hash() {
+					t.Fatalf("P2-2 R3-04b(2h): sync stage %s = (%+v, ok=%v, err=%v), want #105", st, row, okSt, errSt)
+				}
+			}
+
+			// Release H -> imports #106 cleanly!
+			close(releaseAfterHandoff2h)
+			select {
+			case <-drain2hDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("R3-04b(2h): timed out waiting for H post-#106 drain exit")
+			}
+			if bc2h.CurrentBlock().Number() != 106 || ss2h.pendingAsyncDeletesCount() != 0 {
+				t.Fatalf("R3-04b(2h): final state head=%d pending=%d", bc2h.CurrentBlock().Number(), ss2h.pendingAsyncDeletesCount())
 			}
 		}
 

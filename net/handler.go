@@ -2,11 +2,13 @@ package net
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -252,9 +254,10 @@ type advReqMeta struct {
 }
 
 type advBlockOffer struct {
-	offeredAt time.Time
-	gen       uint64
-	consumed  bool
+	offeredAt        time.Time
+	gen              uint64
+	consumed         bool
+	deferredByReqSeq uint64
 }
 
 type consumedAdvBlockOffer struct {
@@ -885,6 +888,7 @@ func (ps *peerState) consumeAdvBlockOfferAt(hash tcommon.Hash) (time.Time, uint6
 		return time.Time{}, 0, false
 	}
 	entry.consumed = true
+	entry.deferredByReqSeq = 0
 	ps.advBlockOffers[hash] = entry
 	ps.advBlockMu.Unlock()
 	return entry.offeredAt, entry.gen, true
@@ -893,21 +897,77 @@ func (ps *peerState) consumeAdvBlockOfferAt(hash tcommon.Hash) (time.Time, uint6
 // restoreAdvBlockOfferIfGen atomically un-consumes a previously consumed adv
 // block offer ONLY if no live BLOCK request currently exists for hash on this
 // peer AND the stored offer entry still matches the exact consumed generation.
+// If restoration is blocked solely by a live provisional BLOCK request req.seq,
+// records deferredByReqSeq so a failed dispatch of that exact request releases
+// this unused newer offer without resurrecting accepted or superseded claims.
 // Lock order: ps.advReqMu -> ps.advBlockMu (leaf).
 func (ps *peerState) restoreAdvBlockOfferIfGen(hash tcommon.Hash, offeredAt time.Time, offerGen uint64, now time.Time) {
 	if ps == nil || offerGen == 0 || offeredAt.IsZero() || now.Sub(offeredAt) > advReceiveTimeout {
 		return
 	}
 	ps.advReqMu.Lock()
+	req, hasLiveReq := ps.advRequestedBlk[hash]
 	ps.advBlockMu.Lock()
-	if _, hasLiveReq := ps.advRequestedBlk[hash]; !hasLiveReq {
-		if entry, ok := ps.advBlockOffers[hash]; ok && entry.consumed && entry.gen == offerGen {
+	if entry, ok := ps.advBlockOffers[hash]; ok && entry.consumed && entry.gen == offerGen {
+		if !hasLiveReq {
 			entry.consumed = false
+			entry.deferredByReqSeq = 0
+			ps.advBlockOffers[hash] = entry
+		} else if req.seq != 0 {
+			entry.deferredByReqSeq = req.seq
 			ps.advBlockOffers[hash] = entry
 		}
 	}
 	ps.advBlockMu.Unlock()
 	ps.advReqMu.Unlock()
+}
+
+// restoreAdvBlockOfferForSeq restores a consumed adv block offer after a
+// provisional request reqSeq fails before being sent on the wire: under
+// ps.advReqMu -> ps.advBlockMu (leaf), un-consumes the offer iff no live BLOCK
+// request exists and the stored consumed offer matches either the exact
+// consumed offerGen or a newer unexpired offer deferred solely by reqSeq.
+func (ps *peerState) restoreAdvBlockOfferForSeq(hash tcommon.Hash, offeredAt time.Time, offerGen uint64, reqSeq uint64, now time.Time) {
+	if ps == nil || (offerGen == 0 && reqSeq == 0) {
+		return
+	}
+	ps.advReqMu.Lock()
+	_, hasLiveReq := ps.advRequestedBlk[hash]
+	ps.advBlockMu.Lock()
+	if !hasLiveReq {
+		if entry, ok := ps.advBlockOffers[hash]; ok && entry.consumed {
+			if offerGen != 0 && entry.gen == offerGen {
+				if !offeredAt.IsZero() && now.Sub(offeredAt) <= advReceiveTimeout {
+					entry.consumed = false
+					entry.deferredByReqSeq = 0
+					ps.advBlockOffers[hash] = entry
+				}
+			} else if reqSeq != 0 && entry.deferredByReqSeq == reqSeq {
+				if !entry.offeredAt.IsZero() && now.Sub(entry.offeredAt) <= advReceiveTimeout {
+					entry.consumed = false
+				}
+				entry.deferredByReqSeq = 0
+				ps.advBlockOffers[hash] = entry
+			}
+		}
+	}
+	ps.advBlockMu.Unlock()
+	ps.advReqMu.Unlock()
+}
+
+// clearDeferredAdvBlockOfferForSeq clears any deferred-offer marker bound to
+// reqSeq without restoring the offer (used when reqSeq settles successfully or
+// aborts with restoreOffer == false).
+func (ps *peerState) clearDeferredAdvBlockOfferForSeq(hash tcommon.Hash, reqSeq uint64) {
+	if ps == nil || reqSeq == 0 {
+		return
+	}
+	ps.advBlockMu.Lock()
+	if entry, ok := ps.advBlockOffers[hash]; ok && entry.deferredByReqSeq == reqSeq {
+		entry.deferredByReqSeq = 0
+		ps.advBlockOffers[hash] = entry
+	}
+	ps.advBlockMu.Unlock()
 }
 
 // maxRecentAdvBlockNum returns the highest advertised/delivered block number from
@@ -3078,7 +3138,7 @@ func (h *TronHandler) checkHedgedBlockFetch(now time.Time) bool {
 	data, err := proto.Marshal(fetch)
 	if err != nil {
 		bestPS.clearAdvRequestIfSeq(corepb.Inventory_BLOCK, hash, reqSeq)
-		bestPS.restoreAdvBlockOfferIfGen(hash, offeredAt, offerGen, now)
+		bestPS.restoreAdvBlockOfferForSeq(hash, offeredAt, offerGen, reqSeq, now)
 		return true
 	}
 
@@ -3106,7 +3166,9 @@ func (h *TronHandler) checkHedgedBlockFetch(now time.Time) bool {
 			(*hook)(hash)
 		}
 		if restore && !(h.chain != nil && (h.chain.GetBlockByHash(hash) != nil || h.chain.HasBlockInKhaosDB(hash))) {
-			bestPS.restoreAdvBlockOfferIfGen(hash, offeredAt, offerGen, now)
+			bestPS.restoreAdvBlockOfferForSeq(hash, offeredAt, offerGen, reqSeq, now)
+		} else {
+			bestPS.clearDeferredAdvBlockOfferForSeq(hash, reqSeq)
 		}
 		return false
 	}
@@ -3115,7 +3177,9 @@ func (h *TronHandler) checkHedgedBlockFetch(now time.Time) bool {
 		h.fetchBlockMu.Unlock()
 		bestPS.clearAdvRequestIfSeq(corepb.Inventory_BLOCK, hash, reqSeq)
 		if keep {
-			bestPS.restoreAdvBlockOfferIfGen(hash, offeredAt, offerGen, now)
+			bestPS.restoreAdvBlockOfferForSeq(hash, offeredAt, offerGen, reqSeq, now)
+		} else {
+			bestPS.clearDeferredAdvBlockOfferForSeq(hash, reqSeq)
 		}
 		return keep
 	}
@@ -3236,10 +3300,13 @@ func (h *TronHandler) checkHedgedBlockFetch(now time.Time) bool {
 		restoreOffer := !savedInFlight.completed && !inserting && !alreadyHave && !bestAlreadyClaimed
 		h.fetchBlockMu.Unlock()
 		if restoreOffer {
-			bestPS.restoreAdvBlockOfferIfGen(hash, offeredAt, offerGen, time.Now())
+			bestPS.restoreAdvBlockOfferForSeq(hash, offeredAt, offerGen, reqSeq, time.Now())
+		} else {
+			bestPS.clearDeferredAdvBlockOfferForSeq(hash, reqSeq)
 		}
 		return keepAfterRollback
 	}
+	bestPS.clearDeferredAdvBlockOfferForSeq(hash, reqSeq)
 	// Promote this hedge from provisional to accepted and detach h.inFlightBlock
 	// ONLY when settled accepted attempts reach maxHedgedBlockAttempts so reverse
 	// settlement (hedges succeeding before a provisional primary fails) never
@@ -3320,11 +3387,11 @@ func pruneExpiredAdvReqLocked(m map[tcommon.Hash]advReqEntry, order *[]advReqOrd
 		if meta != nil {
 			meta.minSentAt = nextMin
 			if meta.outOfOrder && len(m) > 0 {
-				// Compact surviving sequence-valid entries in *order and verify
-				// whether their timestamps are now non-decreasing. When ordered
-				// and covering every live map entry, restore the O(1) FIFO fast
-				// path so a single transient timestamp inversion cannot cause
-				// repeated linear sweeps on later head pops.
+				// Compact surviving sequence-valid entries in *order (or rebuild
+				// from m if counts diverge) and restore chronological ordering
+				// once so even a surviving tail timestamp inversion cannot cause
+				// repeated full-map sweeps on subsequent head pops.
+				meta.orderTraversals++
 				ord := *order
 				dst := ord[:0]
 				ordered := true
@@ -3340,15 +3407,32 @@ func pruneExpiredAdvReqLocked(m map[tcommon.Hash]advReqEntry, order *[]advReqOrd
 					prevSent = live.sentAt
 					dst = append(dst, e)
 				}
-				clear(ord[len(dst):])
+				if len(dst) != len(m) {
+					dst = dst[:0]
+					for h, entry := range m {
+						dst = append(dst, advReqOrderEntry{hash: h, seq: entry.seq})
+					}
+					ordered = false
+				}
+				if !ordered {
+					slices.SortFunc(dst, func(a, b advReqOrderEntry) int {
+						ea := m[a.hash]
+						eb := m[b.hash]
+						if c := ea.sentAt.Compare(eb.sentAt); c != 0 {
+							return c
+						}
+						return cmp.Compare(a.seq, b.seq)
+					})
+				}
+				if len(dst) < len(ord) {
+					clear(ord[len(dst):])
+				}
 				*order = dst
 				*head = 0
-				if ordered && len(dst) == len(m) {
-					meta.outOfOrder = false
-					meta.lastSentAt = prevSent
-					if len(dst) > 0 {
-						meta.minSentAt = m[dst[0].hash].sentAt
-					}
+				meta.outOfOrder = false
+				if len(dst) > 0 {
+					meta.minSentAt = m[dst[0].hash].sentAt
+					meta.lastSentAt = m[dst[len(dst)-1].hash].sentAt
 				}
 			}
 		}
@@ -5146,14 +5230,17 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 				if trackedInFlight == nil || hash != trackedInFlight.hash {
 					h.clearAdvFetchingIfOwner(hash, peer)
 				}
-				ps.clearAdvRequestIfSeq(inv.Type, hash, recordedReqSeqs[hash])
+				reqSeq := recordedReqSeqs[hash]
+				ps.clearAdvRequestIfSeq(inv.Type, hash, reqSeq)
 				if offer, ok := consumedOffers[hash]; ok {
 					alreadyHave := h.chain != nil && (h.chain.GetBlockByHash(hash) != nil || h.chain.HasBlockInKhaosDB(hash))
 					h.fetchBlockMu.Lock()
 					_, inserting := h.insertingAdvBlocks[hash]
 					h.fetchBlockMu.Unlock()
 					if !alreadyHave && !inserting {
-						ps.restoreAdvBlockOfferIfGen(hash, offer.offeredAt, offer.gen, restoreAt)
+						ps.restoreAdvBlockOfferForSeq(hash, offer.offeredAt, offer.gen, reqSeq, restoreAt)
+					} else {
+						ps.clearDeferredAdvBlockOfferForSeq(hash, reqSeq)
 					}
 				}
 			}
@@ -5165,6 +5252,11 @@ func (h *TronHandler) handleInventory(peer *p2p.Peer, ps *peerState, payload []b
 			return true
 		}
 		if peerTrySend(peer, p2p.MsgFetchInvData, data) {
+			if inv.Type == corepb.Inventory_BLOCK {
+				for hash, reqSeq := range recordedReqSeqs {
+					ps.clearDeferredAdvBlockOfferForSeq(hash, reqSeq)
+				}
+			}
 			if trackedInFlight != nil {
 				h.fetchBlockMu.Lock()
 				_, wasProv := trackedInFlight.provisionalPeers[peer]
