@@ -901,6 +901,7 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 	}
 	testPeerTrySendHook.Store(&countStaleSends)
 	ss.mu.Lock()
+	ss.doReset()
 	ss.initSessionLocked(time.Now())
 	gen1 := ss.sessionGen
 	ps1, _ := ss.addPeerStateLocked(peer)
@@ -1169,7 +1170,9 @@ func TestNET14_SyncTrySendDropRollsBackFetchAndChainState(t *testing.T) {
 	// still consume pendingChainProbes[pProbe] and leave an active session's
 	// chainRequested, chainRequestSummary, and fetchTimer completely intact!
 	ss.mu.Lock()
-	ss.pendingChainProbes[pProbe] = pendingChainProbe{count: 1, expiresAt: time.Now().Add(-time.Minute)}
+	probeEntry := ss.pendingChainProbes[pProbe]
+	probeEntry.expiresAt = time.Now().Add(-time.Minute)
+	ss.pendingChainProbes[pProbe] = probeEntry
 	psProbe.chainRequested = true
 	psProbe.chainSeq = 1
 	probeSummary := map[tcommon.Hash]struct{}{bid.Hash: {}}
