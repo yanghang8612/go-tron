@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/metrics"
+	"github.com/ethereum/go-ethereum/rlp"
 )
 
 func auditTableConfigs() map[string]TableConfig {
@@ -8289,11 +8290,11 @@ func TestEagerBatchMarkerFailureMatrixAndBounds(t *testing.T) {
 
 	t.Run("failedRollbackBeforeCommitPointPreservesDurableMarker", func(t *testing.T) {
 		// Under 2PC, pre-unlink table.Sync() runs BEFORE clearPendingBatchMarker.
-		// Use a 2 MiB shard limit so rows 0..3 of bigBody (4 x 512 KiB) roll over
-		// shard 0 -> shard 1 and advance bodies.meta flushOffset to 30B (> 6B)
+		// Use a 2 MiB shard limit and 512 KiB payloads across ALL 3 tables so ALL 3
+		// tables roll over shard 0 -> shard 1 and persist flushOffset=30B (> 6B)
 		// BEFORE pre-unlink Sync fails and all 3 tables fail rollback!
-		// Reopening at 0 therefore independently proves the preserved durable
-		// batch-pending.json (not a 6B flushOffset) forced rollback!
+		// A marker-removed copy MUST reopen at >= 4 while the marked dir reopens at 0,
+		// independently proving rollback to 0 is strictly marker-driven!
 		dir := t.TempDir()
 		f, err := NewFreezer(dir, "", false, 2*1024*1024, uncompressedTables)
 		if err != nil {
@@ -8312,31 +8313,29 @@ func TestEagerBatchMarkerFailureMatrixAndBounds(t *testing.T) {
 						sawInitialMarker = true
 						return origSync(name)
 					}
-					// Fail pre-unlink table.Sync() and all 3 tables' rollback
-					// truncateHead(0) on tailDirSyncPending while marker stays intact!
 					return preUnlinkErr
 				}
 			}
 			return origSync(name)
 		}
 		bigBody := bytes.Repeat([]byte{0xEF}, 512*1024)
+		bigTx := bytes.Repeat([]byte{0xCD}, 512*1024)
+		bigRoot := bytes.Repeat([]byte{0xAB}, 512*1024)
 		_, err = f.ModifyAncients(func(op AncientWriteOp) error {
 			for n := uint64(0); n < 5; n++ {
 				if err := op.AppendRaw("bodies", n, bigBody); err != nil {
 					return err
 				}
-				if err := op.AppendRaw("tx_infos", n, payload('T', n)); err != nil {
+				if err := op.AppendRaw("tx_infos", n, bigTx); err != nil {
 					return err
 				}
-				if err := op.AppendRaw("state_roots", n, payload('S', n)); err != nil {
+				if err := op.AppendRaw("state_roots", n, bigRoot); err != nil {
 					return err
 				}
 			}
 			for _, tbl := range f.tables {
 				tbl.tailDirSyncPending = true
 			}
-			// Even if writing a replacement marker would fail, the original
-			// durable marker was never unlinked and requires no rewrite.
 			f.testBeforePendingBatchMarkerSave = func() error {
 				return errors.New("replacement marker write must not be needed")
 			}
@@ -8351,21 +8350,20 @@ func TestEagerBatchMarkerFailureMatrixAndBounds(t *testing.T) {
 			_ = f.Close()
 			t.Fatalf("recoveryErr=%v, want %v", f.checkRecoveryErr(), preUnlinkErr)
 		}
-		// Verify bodies.meta already persisted a non-empty flushOffset (30B for 4 rows)
-		// BEFORE closing/reopening, so reopen rollback to 0 is strictly marker-driven.
-		mf, openErr := os.Open(filepath.Join(dir, "bodies.meta"))
-		if openErr != nil {
-			_ = f.Close()
-			t.Fatalf("open bodies.meta: %v", openErr)
+		// Verify ALL 3 tables persisted flushOffset > 6B from shard rollover!
+		for _, kind := range []string{"bodies", "tx_infos", "state_roots"} {
+			mf, openErr := os.Open(filepath.Join(dir, kind+".meta"))
+			if openErr != nil {
+				_ = f.Close()
+				t.Fatalf("open %s.meta: %v", kind, openErr)
+			}
+			meta := decodeV2(mf)
+			_ = mf.Close()
+			if meta == nil || meta.flushOffset <= indexEntrySize {
+				_ = f.Close()
+				t.Fatalf("expected %s.meta persisted flushOffset > %d from shard rollover, got %+v", kind, indexEntrySize, meta)
+			}
 		}
-		bodiesMeta := decodeV2(mf)
-		_ = mf.Close()
-		if bodiesMeta == nil || bodiesMeta.flushOffset <= indexEntrySize {
-			_ = f.Close()
-			t.Fatalf("expected bodies.meta persisted flushOffset > %d from shard rollover, got %+v", indexEntrySize, bodiesMeta)
-		}
-		// Every table must still hold all 5 items so reopen repair is genuinely
-		// driven by the preserved durable batch-pending.json.
 		for name, tbl := range f.tables {
 			if got := tbl.items.Load(); got != 5 {
 				_ = f.Close()
@@ -8381,6 +8379,37 @@ func TestEagerBatchMarkerFailureMatrixAndBounds(t *testing.T) {
 		if err := f.Close(); !errors.Is(err, preUnlinkErr) {
 			t.Fatalf("poisoned Close err=%v, want %v", err, preUnlinkErr)
 		}
+
+		// Marker-free control: removing batch-pending.json from a copy MUST reopen
+		// with positive durable head (>= 4), proving rollback to 0 is strictly marker-driven!
+		controlDir := t.TempDir()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if e.IsDir() || e.Name() == "FLOCK" || e.Name() == batchPendingFilename {
+				continue
+			}
+			data, rErr := os.ReadFile(filepath.Join(dir, e.Name()))
+			if rErr != nil {
+				t.Fatal(rErr)
+			}
+			if wErr := os.WriteFile(filepath.Join(controlDir, e.Name()), data, 0644); wErr != nil {
+				t.Fatal(wErr)
+			}
+		}
+		ctrl, err := NewFreezer(controlDir, "", false, 2*1024*1024, uncompressedTables)
+		if err != nil {
+			t.Fatalf("control reopen without marker: %v", err)
+		}
+		ctrlHead, ctrlErr := ctrl.Ancients()
+		_ = ctrl.Close()
+		if ctrlErr != nil || ctrlHead < 4 {
+			t.Fatalf("marker-free control reopened head=%d err=%v, want >= 4/nil", ctrlHead, ctrlErr)
+		}
+
+		// Marked reopen MUST roll back all 3 tables cleanly to 0!
 		re, err := NewFreezer(dir, "", false, 2*1024*1024, uncompressedTables)
 		if err != nil {
 			t.Fatalf("reopen after preserved marker: %v", err)
@@ -8392,19 +8421,19 @@ func TestEagerBatchMarkerFailureMatrixAndBounds(t *testing.T) {
 	})
 
 	t.Run("failedRollbackPeriodicSyncBeforeCommitPointPreservesDurableMarker", func(t *testing.T) {
-		// Periodic-sync variant (no shard rollover): age bodies.lastSync > 30s and
-		// append 513 items so periodic sync writes initial batch-pending.json and
-		// advances bodies.meta flushOffset to 514*6 (> 6B) during ModifyAncients,
-		// then arm tailDirSyncPending so pre-unlink Sync and all-table rollback fail
-		// while the original durable marker stays on disk untouched.
+		// Periodic-sync variant (no shard rollover): age lastSync > 30s on ALL 3
+		// tables and append 513 items so ALL 3 tables persist flushOffset > 6B
+		// during ModifyAncients BEFORE arming tailDirSyncPending to fail pre-unlink
+		// Sync and all-table rollback!
+		// Marker-free control MUST reopen at 513 while marked dir rolls back to 0!
 		dir := t.TempDir()
 		f, err := NewFreezer(dir, "", false, 8*1024*1024, uncompressedTables)
 		if err != nil {
 			t.Fatalf("NewFreezer: %v", err)
 		}
-		// Age only bodies.lastSync so periodic sync fires deterministically on bodies
-		// once committed items exceed the 512-row check threshold.
-		f.tables["bodies"].lastSync = time.Now().Add(-2 * time.Minute)
+		for _, tbl := range f.tables {
+			tbl.lastSync = time.Now().Add(-2 * time.Minute)
+		}
 		origSync := atomicRenameSyncDir
 		origMetaSync := freezerMetaSyncHook
 		defer func() {
@@ -8420,8 +8449,6 @@ func TestEagerBatchMarkerFailureMatrixAndBounds(t *testing.T) {
 				if _, statErr := os.Stat(markerPath); statErr == nil {
 					if !sawInitialMarker {
 						sawInitialMarker = true
-						// Once the initial durable marker is persisted, no replacement
-						// marker write should ever be needed on pre-unlink failure.
 						f.testBeforePendingBatchMarkerSave = func() error {
 							return errors.New("replacement marker write must not be needed")
 						}
@@ -8432,14 +8459,16 @@ func TestEagerBatchMarkerFailureMatrixAndBounds(t *testing.T) {
 			}
 			return origSync(name)
 		}
+		syncedMeta := make(map[string]bool)
 		var armPendingOnce sync.Once
 		freezerMetaSyncHook = func(file *os.File) error {
 			if err := file.Sync(); err != nil {
 				return err
 			}
-			// Right after bodies.meta persists flushOffset > 6B, arm tailDirSyncPending
-			// on all 3 tables so pre-unlink Sync and all-table rollback fail!
-			if filepath.Base(file.Name()) == "bodies.meta" {
+			syncedMeta[filepath.Base(file.Name())] = true
+			// Arm tailDirSyncPending on all 3 tables ONLY after ALL 3 tables have
+			// persisted flushOffset > 6B!
+			if syncedMeta["bodies.meta"] && syncedMeta["tx_infos.meta"] && syncedMeta["state_roots.meta"] {
 				armPendingOnce.Do(func() {
 					for _, tbl := range f.tables {
 						tbl.tailDirSyncPending = true
@@ -8468,16 +8497,18 @@ func TestEagerBatchMarkerFailureMatrixAndBounds(t *testing.T) {
 			_ = f.Close()
 			t.Fatalf("ModifyAncients periodic-sync err=%v, want %v", err, preUnlinkErr)
 		}
-		mf, openErr := os.Open(filepath.Join(dir, "bodies.meta"))
-		if openErr != nil {
-			_ = f.Close()
-			t.Fatalf("open bodies.meta: %v", openErr)
-		}
-		bodiesMeta := decodeV2(mf)
-		_ = mf.Close()
-		if bodiesMeta == nil || bodiesMeta.flushOffset <= indexEntrySize {
-			_ = f.Close()
-			t.Fatalf("expected bodies.meta persisted flushOffset > %d from periodic sync, got %+v", indexEntrySize, bodiesMeta)
+		for _, kind := range []string{"bodies", "tx_infos", "state_roots"} {
+			mf, openErr := os.Open(filepath.Join(dir, kind+".meta"))
+			if openErr != nil {
+				_ = f.Close()
+				t.Fatalf("open %s.meta: %v", kind, openErr)
+			}
+			meta := decodeV2(mf)
+			_ = mf.Close()
+			if meta == nil || meta.flushOffset <= indexEntrySize {
+				_ = f.Close()
+				t.Fatalf("expected %s.meta persisted flushOffset > %d from periodic sync, got %+v", kind, indexEntrySize, meta)
+			}
 		}
 		m, ok, readErr := f.readPendingBatchMarker()
 		if readErr != nil || !ok || m.PrevItem == nil || *m.PrevItem != 0 || len(m.Tables) != 3 {
@@ -8488,6 +8519,35 @@ func TestEagerBatchMarkerFailureMatrixAndBounds(t *testing.T) {
 		if err := f.Close(); !errors.Is(err, preUnlinkErr) {
 			t.Fatalf("poisoned Close err=%v, want %v", err, preUnlinkErr)
 		}
+
+		// Marker-free control MUST reopen at 513, proving rollback to 0 is strictly marker-driven!
+		controlDir := t.TempDir()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if e.IsDir() || e.Name() == "FLOCK" || e.Name() == batchPendingFilename {
+				continue
+			}
+			data, rErr := os.ReadFile(filepath.Join(dir, e.Name()))
+			if rErr != nil {
+				t.Fatal(rErr)
+			}
+			if wErr := os.WriteFile(filepath.Join(controlDir, e.Name()), data, 0644); wErr != nil {
+				t.Fatal(wErr)
+			}
+		}
+		ctrl, err := NewFreezer(controlDir, "", false, 8*1024*1024, uncompressedTables)
+		if err != nil {
+			t.Fatalf("periodic control reopen without marker: %v", err)
+		}
+		ctrlHead, ctrlErr := ctrl.Ancients()
+		_ = ctrl.Close()
+		if ctrlErr != nil || ctrlHead != 513 {
+			t.Fatalf("periodic marker-free control reopened head=%d err=%v, want 513/nil", ctrlHead, ctrlErr)
+		}
+
 		re, err := NewFreezer(dir, "", false, 8*1024*1024, uncompressedTables)
 		if err != nil {
 			t.Fatalf("reopen after periodic-sync preserved marker: %v", err)
@@ -11245,11 +11305,12 @@ func TestRound18_MalformedFlushOffsetAndSentinelOnlyCorruptionNonDestructive(t *
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := (&freezerTableMeta{file: mf, version: freezerTableV2}).writeValues(0, 7, true); err != nil {
-			_ = mf.Close()
+		mMis := &freezerTableMeta{file: mf, version: freezerTableV2}
+		if _, err := mMis.writeValues(0, 7, true); err != nil {
+			_ = mMis.file.Close()
 			t.Fatal(err)
 		}
-		_ = mf.Close()
+		_ = mMis.file.Close()
 
 		// Two consecutive writable opens + readonly open + direct newTable MUST
 		// all reject misaligned flushOffset=7 WITHOUT ever truncating the 54B index!
@@ -11932,7 +11993,11 @@ func TestRound19_MarkerlessRejectsStalePhysicalBytesAndUnsyncedIndex(t *testing.
 		"tx_infos":    {NoSnappy: true, Prunable: true},
 	}
 
-	for _, mode := range []string{"staleShardBytesWithSentinelIndex", "unsyncedIndexEntryBeyondFlushOffset"} {
+	for _, mode := range []string{
+		"staleShardBytesWithSentinelIndex",
+		"unsyncedIndexEntryBeyondFlushOffset",
+		"syncedIndexEntryWithShortDataShard",
+	} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			f, err := NewFreezer(dir, "", false, 2049, twoTables)
@@ -11963,17 +12028,26 @@ func TestRound19_MarkerlessRejectsStalePhysicalBytesAndUnsyncedIndex(t *testing.
 				t.Fatalf("remove %s: %v", v1TableFamilyFilename, err)
 			}
 
-			// Plant stale tx_infos files with zero recoverable head (flushOffset=6).
+			// Plant stale tx_infos files with zero payload-backed recoverable head.
 			var sentinel [indexEntrySize]byte
 			idxBytes := sentinel[:]
-			if mode == "unsyncedIndexEntryBeyondFlushOffset" {
+			shardBytes := []byte("stale")
+			metaFlush := int64(indexEntrySize)
+			switch mode {
+			case "unsyncedIndexEntryBeyondFlushOffset":
 				entry := indexEntry{filenum: 0, offset: 4}
 				idxBytes = append(append([]byte{}, sentinel[:]...), entry.append(nil)...)
+			case "syncedIndexEntryWithShortDataShard":
+				// Exact R19-P1-1 counterexample: flushOffset=12, index=(0,4), 1-byte shard!
+				entry := indexEntry{filenum: 0, offset: 4}
+				idxBytes = append(append([]byte{}, sentinel[:]...), entry.append(nil)...)
+				shardBytes = []byte{0x42}
+				metaFlush = 2 * indexEntrySize
 			}
 			if err := os.WriteFile(filepath.Join(dir, "tx_infos.ridx"), idxBytes, 0644); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(dir, "tx_infos.0000.rdat"), []byte("stale"), 0644); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, "tx_infos.0000.rdat"), shardBytes, 0644); err != nil {
 				t.Fatal(err)
 			}
 			metaFile, err := os.Create(filepath.Join(dir, "tx_infos.meta"))
@@ -11981,13 +12055,13 @@ func TestRound19_MarkerlessRejectsStalePhysicalBytesAndUnsyncedIndex(t *testing.
 				t.Fatal(err)
 			}
 			mObj := &freezerTableMeta{file: metaFile, version: freezerTableV2}
-			if err := mObj.writeValues(0, indexEntrySize, true); err != nil {
-				_ = metaFile.Close()
+			if _, err := mObj.writeValues(0, metaFlush, true); err != nil {
+				_ = mObj.file.Close()
 				t.Fatal(err)
 			}
-			_ = metaFile.Close()
+			_ = mObj.file.Close()
 
-			// 3-table open MUST fail closed without truncating bodies/state_roots!
+			// 3-table open MUST fail closed without truncating bodies or state_roots!
 			if bad, err := NewFreezer(dir, "", false, 2049, threeTables); err == nil {
 				_ = bad.Close()
 				t.Fatalf("%s: expected 3-table markerless open to fail closed", mode)
@@ -11995,7 +12069,8 @@ func TestRound19_MarkerlessRejectsStalePhysicalBytesAndUnsyncedIndex(t *testing.
 				t.Fatalf("%s: unexpected error %v, want zero recoverable head rejection", mode, err)
 			}
 
-			// Remove stale tx_infos files and reopen with original 2 tables: ALL 32 rows intact!
+			// Remove stale tx_infos files and reopen with original 2 tables:
+			// ALL 32 bodies AND ALL 32 state_roots must remain byte-for-byte intact!
 			for _, name := range []string{"tx_infos.ridx", "tx_infos.0000.rdat", "tx_infos.meta"} {
 				_ = os.Remove(filepath.Join(dir, name))
 			}
@@ -12008,9 +12083,15 @@ func TestRound19_MarkerlessRejectsStalePhysicalBytesAndUnsyncedIndex(t *testing.
 				t.Fatalf("%s: reopened 2-table head=%d err=%v, want 32/nil", mode, head, err)
 			}
 			for n := uint64(0); n < 32; n++ {
-				got, err := re.Ancient("bodies", n)
-				if err != nil || !bytes.Equal(got, auditBodyPayload(n)) {
+				gotBody, err := re.Ancient("bodies", n)
+				if err != nil || !bytes.Equal(gotBody, auditBodyPayload(n)) {
 					t.Fatalf("%s: bodies[%d] corrupted after rejected 3-table open: err=%v", mode, n, err)
+				}
+				var wantRoot [32]byte
+				binary.BigEndian.PutUint64(wantRoot[:8], n)
+				gotRoot, err := re.Ancient("state_roots", n)
+				if err != nil || !bytes.Equal(gotRoot, wantRoot[:]) {
+					t.Fatalf("%s: state_roots[%d] corrupted after rejected 3-table open: err=%v", mode, n, err)
 				}
 			}
 		})
@@ -12066,6 +12147,10 @@ func TestRound19_PositiveVirtualTailTruncatedIndexRejectedNonDestructively(t *te
 			if err := os.Truncate(idxPath, truncSize); err != nil {
 				t.Fatal(err)
 			}
+			idxBefore, err := os.ReadFile(idxPath)
+			if err != nil {
+				t.Fatal(err)
+			}
 
 			for _, ro := range []bool{false, true} {
 				if bad, err := NewFreezer(dir, "", ro, 1024*1024, rawCfg); err == nil {
@@ -12088,19 +12173,72 @@ func TestRound19_PositiveVirtualTailTruncatedIndexRejectedNonDestructively(t *te
 			if err != nil {
 				t.Fatal(err)
 			}
+			idxAfter, err := os.ReadFile(idxPath)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if !bytes.Equal(metaBefore, metaAfter) {
 				t.Fatalf("bodies.meta mutated on rejected open (idxBytes=%d)", truncSize)
 			}
 			if !bytes.Equal(dataBefore, dataAfter) {
 				t.Fatalf("bodies.0000.rdat mutated on rejected open (idxBytes=%d)", truncSize)
 			}
+			if !bytes.Equal(idxBefore, idxAfter) {
+				t.Fatalf("bodies.ridx mutated on rejected open (idxBytes=%d)", truncSize)
+			}
 		})
 	}
 
-	// Explicit negative flushOffset rejection inside checkIndex/repairIndex.
+	// Explicit negative/overflowing flushOffset rejection both on disk (RLP uint64 > MaxInt64)
+	// and inside checkIndex/repairIndex.
 	t.Run("negativeFlushOffsetRejected", func(t *testing.T) {
 		dir := t.TempDir()
-		tbl, err := newTable(dir, "bodies", metrics.NewMeter(), metrics.NewMeter(), metrics.NewGauge(), 1024*1024, freezerTableConfig{noSnappy: true, prunable: true}, false)
+		f, err := NewFreezer(dir, "", false, 1024*1024, rawCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
+			return op.AppendRaw("bodies", 0, auditBodyPayload(0))
+		}); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Write an on-disk RLP V2 metadata whose Offset overflows int64 (MaxUint64).
+		type metaObj struct {
+			Version uint16
+			Tail    uint64
+			Offset  uint64
+		}
+		enc, err := rlp.EncodeToBytes(metaObj{Version: freezerTableV2, Tail: 0, Offset: math.MaxUint64})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "bodies.meta"), enc, 0644); err != nil {
+			t.Fatal(err)
+		}
+		idxBefore, err := os.ReadFile(filepath.Join(dir, "bodies.ridx"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ro := range []bool{false, true} {
+			if bad, err := NewFreezer(dir, "", ro, 1024*1024, rawCfg); err == nil {
+				_ = bad.Close()
+				t.Fatalf("NewFreezer(ro=%v) accepted int64-overflowing flushOffset on disk", ro)
+			}
+		}
+		idxAfter, err := os.ReadFile(filepath.Join(dir, "bodies.ridx"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(idxBefore, idxAfter) {
+			t.Fatal("bodies.ridx mutated on rejected overflowing flushOffset")
+		}
+
+		dir2 := t.TempDir()
+		tbl, err := newTable(dir2, "bodies", metrics.NewMeter(), metrics.NewMeter(), metrics.NewGauge(), 1024*1024, freezerTableConfig{noSnappy: true, prunable: true}, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -12136,16 +12274,31 @@ func TestRound19_EagerRollbackAfterUncertainMetaSyncWritesConservativeFlushOffse
 				t.Fatalf("NewFreezer: %v", err)
 			}
 			origMetaSync := freezerMetaSyncHook
-			defer func() { freezerMetaSyncHook = origMetaSync }()
+			origMetaWrite := freezerMetaWriteHook
+			defer func() {
+				freezerMetaSyncHook = origMetaSync
+				freezerMetaWriteHook = origMetaWrite
+			}()
 
 			injectedSyncErr := errors.New("injected uncertain metadata fsync error after bytes reached disk")
+			rollbackWriteErr := errors.New("injected rollback metadata pre-rename write failure")
 			syncCalls := 0
 			freezerMetaSyncHook = func(file *os.File) error {
 				syncCalls++
-				// Persist bytes to disk first (modeling fsync returning EIO/uncertain
-				// error after dirty metadata pages already reached storage!).
-				_ = file.Sync()
-				if syncCalls == 1 || failRollbackMeta {
+				if err := file.Sync(); err != nil {
+					return err
+				}
+				if syncCalls == 1 {
+					if failRollbackMeta {
+						// Fail rollback metadata rewind BEFORE rename so persisted
+						// bodies.meta genuinely stays at flushOffset=36!
+						freezerMetaWriteHook = func(_ *os.File, _ uint64, offset int64, _ bool) error {
+							if offset == indexEntrySize {
+								return rollbackWriteErr
+							}
+							return nil
+						}
+					}
 					return injectedSyncErr
 				}
 				return nil
@@ -12160,20 +12313,39 @@ func TestRound19_EagerRollbackAfterUncertainMetaSyncWritesConservativeFlushOffse
 				return nil
 			})
 			freezerMetaSyncHook = origMetaSync
+			freezerMetaWriteHook = origMetaWrite
 			if !errors.Is(err, injectedSyncErr) {
 				_ = f.Close()
 				t.Fatalf("ModifyAncients err=%v, want %v", err, injectedSyncErr)
 			}
 			if failRollbackMeta {
-				// Rollback failed -> index must NOT be 6B while persisted flushOffset=36!
+				// Rollback metadata rewind failed pre-rename: persisted bodies.meta
+				// MUST still have flushOffset=36, index MUST still be 36B, AND
+				// durable batch-pending.json MUST remain intact with PrevItem=0!
+				mf, openErr := os.Open(filepath.Join(dir, "bodies.meta"))
+				if openErr != nil {
+					_ = f.Close()
+					t.Fatal(openErr)
+				}
+				meta := decodeV2(mf)
+				_ = mf.Close()
+				if meta == nil || meta.flushOffset != 6*indexEntrySize {
+					_ = f.Close()
+					t.Fatalf("failed rollback bodies.meta flushOffset=%+v, want %d", meta, 6*indexEntrySize)
+				}
 				idxStat, statErr := os.Stat(filepath.Join(dir, "bodies.ridx"))
 				if statErr != nil {
 					_ = f.Close()
 					t.Fatal(statErr)
 				}
-				if idxStat.Size() <= indexEntrySize {
+				if idxStat.Size() != 6*indexEntrySize {
 					_ = f.Close()
-					t.Fatalf("rollback shortened index to %dB despite failed metadata flushOffset rewind!", idxStat.Size())
+					t.Fatalf("rollback altered index to %dB despite failed metadata rewind, want %dB", idxStat.Size(), 6*indexEntrySize)
+				}
+				m, ok, readErr := f.readPendingBatchMarker()
+				if readErr != nil || !ok || m.PrevItem == nil || *m.PrevItem != 0 || len(m.Tables) != 1 || m.Tables[0] != "bodies" {
+					_ = f.Close()
+					t.Fatalf("preserved marker after failed rollback = %+v ok=%v err=%v", m, ok, readErr)
 				}
 				_ = f.Close()
 			} else {
@@ -12308,11 +12480,15 @@ func TestRound19_UnresolvedRetainedTailPreservedAcrossMigrateAndDirectExpiry(t *
 	}
 
 	// (d) BOTH unchanged-payload and changed-payload RewriteV2TransactionInfos MUST
-	//     fail closed at entry WITHOUT mutating the [16,24) manifest!
-	manifestPath := filepath.Join(v2Base, "manifests", v2ManifestName(16, 8))
-	manifestBefore, err := os.ReadFile(manifestPath)
-	if err != nil {
-		t.Fatal(err)
+	//     fail closed at entry WITHOUT mutating ANY manifest ([0,8), [8,16), [16,24))!
+	manifestStarts := []uint64{0, 8, 16}
+	manifestsBefore := make(map[uint64][]byte, len(manifestStarts))
+	for _, start := range manifestStarts {
+		data, readErr := os.ReadFile(filepath.Join(v2Base, "manifests", v2ManifestName(start, 8)))
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		manifestsBefore[start] = data
 	}
 	for _, changed := range []bool{false, true} {
 		_, err := f.RewriteV2TransactionInfos(V2TxInfoRewriteOptions{
@@ -12327,12 +12503,14 @@ func TestRound19_UnresolvedRetainedTailPreservedAcrossMigrateAndDirectExpiry(t *
 		if !errors.Is(err, ErrUnresolvedV2Publication) {
 			t.Fatalf("RewriteV2TransactionInfos(changed=%v) err=%v, want ErrUnresolvedV2Publication", changed, err)
 		}
-		manifestAfter, readErr := os.ReadFile(manifestPath)
-		if readErr != nil {
-			t.Fatal(readErr)
-		}
-		if !bytes.Equal(manifestBefore, manifestAfter) {
-			t.Fatalf("RewriteV2TransactionInfos(changed=%v) mutated manifest despite unresolved tail!", changed)
+		for _, start := range manifestStarts {
+			after, readErr := os.ReadFile(filepath.Join(v2Base, "manifests", v2ManifestName(start, 8)))
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if !bytes.Equal(manifestsBefore[start], after) {
+				t.Fatalf("RewriteV2TransactionInfos(changed=%v) mutated manifest [%d,%d) despite unresolved tail!", changed, start, start+8)
+			}
 		}
 	}
 
@@ -12347,6 +12525,60 @@ func TestRound19_UnresolvedRetainedTailPreservedAcrossMigrateAndDirectExpiry(t *
 		t.Fatalf("post-recovery state tail=%d cov=%d unresolved=%v, want 16/24/false",
 			f.V2Tail(), f.V2Coverage(), f.HasUnresolvedV2Publication())
 	}
+
+	// Non-direct V2 reconciliation variant: V1 [0,24) -> MigrateV2 [0,16) ->
+	// failed post-rename ExpireV2Tail(8) -> non-direct MigrateV2([16,24)) MUST
+	// reject with ErrUnresolvedV2Publication WITHOUT clearing pending state!
+	t.Run("nonDirectMigrateRejectsAndPreservesUnresolvedRetainedTail", func(t *testing.T) {
+		dirND := t.TempDir()
+		fND, err := NewFreezer(dirND, "", false, 1024*1024, auditTableConfigs())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fND.Close()
+		auditSeedFreezerV1(t, fND, 24)
+		if _, err := fND.MigrateV2(V2MigrationOptions{
+			Tables:        []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks: 8,
+			FrameBlocks:   4,
+			MaxSegments:   2,
+			Online:        true,
+		}); err != nil {
+			t.Fatalf("non-direct seed [0,16): %v", err)
+		}
+		origAtomicND := atomicRenameSyncDir
+		defer func() { atomicRenameSyncDir = origAtomicND }()
+		v2BaseND := filepath.Clean(filepath.Join(dirND, "v2"))
+		tailPathND := filepath.Join(v2BaseND, v2TailFilename)
+		dirFailND := errors.New("injected non-direct ExpireV2Tail(8) post-rename dir sync failure")
+		atomicRenameSyncDir = func(name string) error {
+			if filepath.Clean(name) == v2BaseND {
+				if _, statErr := os.Stat(tailPathND); statErr == nil {
+					return dirFailND
+				}
+			}
+			return origAtomicND(name)
+		}
+		if _, _, _, err := fND.ExpireV2Tail(8); !errors.Is(err, dirFailND) {
+			t.Fatalf("ExpireV2Tail(8) err=%v, want %v", err, dirFailND)
+		}
+		atomicRenameSyncDir = origAtomicND
+		if _, err := fND.MigrateV2(V2MigrationOptions{
+			Tables:        []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks: 8,
+			FrameBlocks:   4,
+			MaxSegments:   1,
+			Online:        true,
+		}); !errors.Is(err, ErrUnresolvedV2Publication) {
+			t.Fatalf("non-direct MigrateV2([16,24)) err=%v, want ErrUnresolvedV2Publication", err)
+		}
+		if !fND.HasUnresolvedV2Publication() {
+			t.Fatal("rejected non-direct MigrateV2 cleared HasUnresolvedV2Publication()")
+		}
+		if _, newTail, _, err := fND.ExpireV2Tail(8); err != nil || newTail != 8 {
+			t.Fatalf("recovery ExpireV2Tail(8) newTail=%d err=%v, want 8/nil", newTail, err)
+		}
+	})
 
 	// Also verify P2-4: failed pre-rename AdvanceExpiredV2Range followed by V1 append
 	// + online non-direct MigrateV2 clears stale v2PendingTailAdvance cleanly so
@@ -12374,8 +12606,12 @@ func TestRound19_UnresolvedRetainedTailPreservedAcrossMigrateAndDirectExpiry(t *
 		v2ReconcileSyncDir = origReconcile
 
 		// V1 append reconciles disk == live and must clear BOTH v2PublishPending
-		// AND v2PendingTailAdvance tuple!
+		// AND v2PendingTailAdvance tuple immediately (before MigrateV2 runs)!
 		auditSeedFreezerV1(t, f2, 16)
+		if active, _, _ := f2.getPendingTailAdvance(); active || f2.HasUnresolvedV2Publication() {
+			t.Fatalf("expected V1 append alone to clear stale pending tail tuple and flag: active=%v unresolved=%v",
+				active, f2.HasUnresolvedV2Publication())
+		}
 		if _, err := f2.MigrateV2(V2MigrationOptions{
 			Tables:        []string{"bodies", "tx_infos", "state_roots"},
 			SegmentBlocks: 8,
@@ -12543,6 +12779,813 @@ func TestRound19_CallbackSafeEligibilityAndAtomicDirectTailHeadAndShardCap(t *te
 		}
 		if _, statErr := os.Stat(filepath.Join(dir, "bodies.65536.rdat")); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("rejected rollover should not create bodies.65536.rdat: statErr=%v", statErr)
+		}
+	})
+}
+
+func TestRound20_PayloadReconciliationVirtualTailAndCrossTableHeadBelowTailNonDestructive(t *testing.T) {
+	// Exact R19-P1-2 counterexample 1: raw table with 8 x 4-byte rows,
+	// virtualTail=4 (32B shard, 54B index). Corrupt the 8 index end offsets to
+	// monotonically increasing 4, 8, 12, 36, 40, 44, 48, 52. Both NewFreezer and
+	// direct newTable MUST reject non-destructively without truncating the 32B
+	// data shard, index, or metadata!
+	t.Run("danglingIndexReconciliationBelowVirtualTailNonDestructive", func(t *testing.T) {
+		rawCfg := map[string]TableConfig{
+			"bodies": {NoSnappy: true, Prunable: true},
+		}
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 1024*1024, rawCfg)
+		if err != nil {
+			t.Fatalf("NewFreezer: %v", err)
+		}
+		if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
+			for n := uint64(0); n < 8; n++ {
+				var row [4]byte
+				binary.BigEndian.PutUint32(row[:], uint32(n+1))
+				if err := op.AppendRaw("bodies", n, row[:]); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if _, err := f.TruncateTail(4); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		idxPath := filepath.Join(dir, "bodies.ridx")
+		dataPath := filepath.Join(dir, "bodies.0000.rdat")
+		metaPath := filepath.Join(dir, "bodies.meta")
+
+		// Rewrite index end offsets to 4, 8, 12, 36, 40, 44, 48, 52 (header unchanged).
+		var idxBuf []byte
+		var hdr indexEntry
+		idxBuf = hdr.append(idxBuf)
+		for _, off := range []uint32{4, 8, 12, 36, 40, 44, 48, 52} {
+			e := indexEntry{filenum: 0, offset: off}
+			idxBuf = e.append(idxBuf)
+		}
+		if err := os.WriteFile(idxPath, idxBuf, 0644); err != nil {
+			t.Fatal(err)
+		}
+		idxBefore, err := os.ReadFile(idxPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dataBefore, err := os.ReadFile(dataPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		metaBefore, err := os.ReadFile(metaPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(dataBefore) != 32 {
+			t.Fatalf("precondition shard len=%d, want 32", len(dataBefore))
+		}
+
+		for _, ro := range []bool{false, true} {
+			if bad, err := NewFreezer(dir, "", ro, 1024*1024, rawCfg); err == nil {
+				_ = bad.Close()
+				t.Fatalf("NewFreezer(ro=%v) accepted dangling index crossing virtualTail=4", ro)
+			}
+			if badTbl, err := newTable(dir, "bodies", metrics.NewMeter(), metrics.NewMeter(), metrics.NewGauge(), 1024*1024, freezerTableConfig{noSnappy: true, prunable: true}, ro); err == nil {
+				_ = badTbl.Close()
+				t.Fatalf("newTable(ro=%v) accepted dangling index crossing virtualTail=4", ro)
+			}
+		}
+		dataAfter, _ := os.ReadFile(dataPath)
+		idxAfter, _ := os.ReadFile(idxPath)
+		metaAfter, _ := os.ReadFile(metaPath)
+		if !bytes.Equal(dataBefore, dataAfter) {
+			t.Fatalf("bodies.0000.rdat mutated on rejected virtualTail open (before=%d after=%d)", len(dataBefore), len(dataAfter))
+		}
+		if !bytes.Equal(idxBefore, idxAfter) {
+			t.Fatal("bodies.ridx mutated on rejected virtualTail open")
+		}
+		if !bytes.Equal(metaBefore, metaAfter) {
+			t.Fatal("bodies.meta mutated on rejected virtualTail open")
+		}
+	})
+
+	// Exact R19-P1-2 counterexample 2: cross-table repair with bodies(head=8, tail=0),
+	// state_roots(head=8, tail=4), tx_infos(head=2, tail=0). Global f.repair()
+	// MUST reject head(2) < prunedTail(4) BEFORE truncating bodies!
+	t.Run("crossTableRepairHeadBelowPrunedTailNonDestructive", func(t *testing.T) {
+		cfgs := map[string]TableConfig{
+			"bodies":      {NoSnappy: true, Prunable: true},
+			"state_roots": {NoSnappy: true, Prunable: true},
+			"tx_infos":    {NoSnappy: true, Prunable: true},
+		}
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 1024*1024, cfgs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
+			for n := uint64(0); n < 8; n++ {
+				if err := op.AppendRaw("bodies", n, auditBodyPayload(n)); err != nil {
+					return err
+				}
+				var root [32]byte
+				binary.BigEndian.PutUint64(root[:8], n)
+				if err := op.AppendRaw("state_roots", n, root[:]); err != nil {
+					return err
+				}
+				if err := op.AppendRaw("tx_infos", n, []byte(fmt.Sprintf("tx-%d", n))); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		// Advance ONLY state_roots virtualTail to 4 and truncate ONLY tx_infos head to 2.
+		if err := f.tables["state_roots"].truncateTail(4); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.tables["tx_infos"].truncateHead(2); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		bodiesIdxBefore, err := os.ReadFile(filepath.Join(dir, "bodies.ridx"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		bodiesDataBefore, err := os.ReadFile(filepath.Join(dir, "bodies.0000.rdat"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bad, err := NewFreezer(dir, "", false, 1024*1024, cfgs); err == nil {
+			_ = bad.Close()
+			t.Fatal("NewFreezer accepted impossible cross-table head(2) < prunedTail(4)")
+		} else if !strings.Contains(err.Error(), "below maximum hidden tail") {
+			t.Fatalf("unexpected error: %v, want below maximum hidden tail", err)
+		}
+		bodiesIdxAfter, _ := os.ReadFile(filepath.Join(dir, "bodies.ridx"))
+		bodiesDataAfter, _ := os.ReadFile(filepath.Join(dir, "bodies.0000.rdat"))
+		if !bytes.Equal(bodiesIdxBefore, bodiesIdxAfter) || !bytes.Equal(bodiesDataBefore, bodiesDataAfter) {
+			t.Fatal("global f.repair() mutated healthy bodies table before rejecting head < prunedTail!")
+		}
+	})
+}
+
+func TestRound20_SameBoundsTxInfoManifestReplacementPreservesUnresolvedState(t *testing.T) {
+	// Exact R19-P1-3 counterexample:
+	//   1. Directly publish uncompacted [0,8).
+	//   2. Rewrite tx_infos payloads; allow replacement manifest rename to succeed
+	//      and fail post-rename syncDir(manifests).
+	//   3. Restore filesystem.
+	//   4. Direct MigrateV2([8,16)), ExpireV2Tail(8), CanExpireV2Tail(8),
+	//      AdvanceExpiredV2Range(8,16), CanAdvanceExpiredV2Range(8,16) MUST ALL
+	//      reject with ErrUnresolvedV2Publication WITHOUT clearing pending state!
+	//   5. Retrying RewriteV2TransactionInfos reconciles and installs the rewritten
+	//      [0,8) segment; THEN MigrateV2([8,16)) succeeds and BOTH live and reopened
+	//      instances read identical rewritten tx_infos[0]!
+	dir := t.TempDir()
+	f, err := NewFreezer(dir, "", false, 1024*1024, auditTableConfigs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	directSource := func(kind string, num uint64) ([]byte, error) {
+		switch kind {
+		case "bodies":
+			return auditBodyPayload(num), nil
+		case "tx_infos":
+			return []byte(fmt.Sprintf("orig-tx-%d", num)), nil
+		default:
+			var r [32]byte
+			binary.BigEndian.PutUint64(r[:8], num)
+			return r[:], nil
+		}
+	}
+	if _, err := f.MigrateV2(V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks: 8,
+		FrameBlocks:   4,
+		Online:        true,
+		SourceHead:    8,
+		Source:        directSource,
+	}); err != nil {
+		_ = f.Close()
+		t.Fatalf("seed direct [0,8): %v", err)
+	}
+
+	origAtomic := atomicRenameSyncDir
+	defer func() { atomicRenameSyncDir = origAtomic }()
+	manifestsDir := filepath.Clean(filepath.Join(dir, "v2", "manifests"))
+	postRenameErr := errors.New("injected post-rename manifests dir sync failure on rewrite")
+	atomicRenameSyncDir = func(name string) error {
+		if filepath.Clean(name) == manifestsDir {
+			return postRenameErr
+		}
+		return origAtomic(name)
+	}
+	transform := func(number uint64, txInfo []byte, body []byte) ([]byte, uint64, error) {
+		return append([]byte("rewritten:"), txInfo...), 1, nil
+	}
+	if _, err := f.RewriteV2TransactionInfos(V2TxInfoRewriteOptions{Transform: transform}); !errors.Is(err, postRenameErr) {
+		_ = f.Close()
+		t.Fatalf("RewriteV2TransactionInfos err=%v, want %v", err, postRenameErr)
+	}
+	atomicRenameSyncDir = origAtomic
+
+	if !f.HasUnresolvedV2Publication() {
+		_ = f.Close()
+		t.Fatal("expected HasUnresolvedV2Publication() == true after post-rename rewrite sync failure")
+	}
+
+	// Direct MigrateV2([8,16)) MUST reject with ErrUnresolvedV2Publication and
+	// MUST NOT clear pending state!
+	if _, err := f.MigrateV2(V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks: 8,
+		FrameBlocks:   4,
+		Online:        true,
+		SourceHead:    16,
+		Source:        directSource,
+	}); !errors.Is(err, ErrUnresolvedV2Publication) {
+		_ = f.Close()
+		t.Fatalf("direct MigrateV2([8,16)) over unresolved rewrite err=%v, want ErrUnresolvedV2Publication", err)
+	}
+	if !f.HasUnresolvedV2Publication() {
+		_ = f.Close()
+		t.Fatal("rejected direct MigrateV2 cleared pending manifest rewrite state")
+	}
+	if err := f.CanExpireV2Tail(8); !errors.Is(err, ErrUnresolvedV2Publication) {
+		_ = f.Close()
+		t.Fatalf("CanExpireV2Tail(8) over unresolved rewrite err=%v, want ErrUnresolvedV2Publication", err)
+	}
+	if _, _, _, err := f.ExpireV2Tail(8); !errors.Is(err, ErrUnresolvedV2Publication) {
+		_ = f.Close()
+		t.Fatalf("ExpireV2Tail(8) over unresolved rewrite err=%v, want ErrUnresolvedV2Publication", err)
+	}
+	if err := f.CanAdvanceExpiredV2Range(8, 16); !errors.Is(err, ErrUnresolvedV2Publication) {
+		_ = f.Close()
+		t.Fatalf("CanAdvanceExpiredV2Range(8,16) over unresolved rewrite err=%v, want ErrUnresolvedV2Publication", err)
+	}
+	if err := f.AdvanceExpiredV2Range(8, 16); !errors.Is(err, ErrUnresolvedV2Publication) {
+		_ = f.Close()
+		t.Fatalf("AdvanceExpiredV2Range(8,16) over unresolved rewrite err=%v, want ErrUnresolvedV2Publication", err)
+	}
+	if !f.HasUnresolvedV2Publication() {
+		_ = f.Close()
+		t.Fatal("rejected operations cleared pending manifest rewrite state")
+	}
+
+	// Retry RewriteV2TransactionInfos -> reconciles [0,8) cleanly!
+	if _, err := f.RewriteV2TransactionInfos(V2TxInfoRewriteOptions{Transform: transform}); err != nil {
+		_ = f.Close()
+		t.Fatalf("retry RewriteV2TransactionInfos: %v", err)
+	}
+	if f.HasUnresolvedV2Publication() {
+		_ = f.Close()
+		t.Fatal("expected HasUnresolvedV2Publication() == false after rewrite retry")
+	}
+	// Now MigrateV2([8,16)) succeeds cleanly and BOTH live and reopened read rewritten tx_infos[0]!
+	if _, err := f.MigrateV2(V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks: 8,
+		FrameBlocks:   4,
+		Online:        true,
+		SourceHead:    16,
+		Source:        directSource,
+	}); err != nil {
+		_ = f.Close()
+		t.Fatalf("post-reconcile MigrateV2([8,16)): %v", err)
+	}
+	liveGot, err := f.Ancient("tx_infos", 0)
+	if err != nil || string(liveGot) != "rewritten:orig-tx-0" {
+		_ = f.Close()
+		t.Fatalf("live tx_infos[0]=%q err=%v, want rewritten:orig-tx-0", liveGot, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	re, err := NewFreezer(dir, "", false, 1024*1024, auditTableConfigs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer re.Close()
+	reGot, err := re.Ancient("tx_infos", 0)
+	if err != nil || !bytes.Equal(liveGot, reGot) {
+		t.Fatalf("reopened tx_infos[0]=%q err=%v != live %q", reGot, err, liveGot)
+	}
+}
+
+func TestRound20_OversizedFirstRawRowFollowedByEmptyRowReopensCleanly(t *testing.T) {
+	// Exact R19-P1-4 counterexample: raw prunable table with maxTableSize=16,
+	// append 32B row 0, 0B row 1, 5B row 2, 0B row 3, 7B row 4 -> Sync, Close,
+	// reopen writable AND read-only -> head MUST stay 5 with exact payloads!
+	cfgs := map[string]TableConfig{
+		"bodies": {NoSnappy: true, Prunable: true},
+	}
+	rows := [][]byte{
+		bytes.Repeat([]byte{0xAA}, 32),
+		{},
+		[]byte("hello"),
+		{},
+		[]byte("world!!"),
+	}
+	dir := t.TempDir()
+	f, err := NewFreezer(dir, "", false, 16, cfgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
+		for i, r := range rows {
+			if err := op.AppendRaw("bodies", uint64(i), r); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		_ = f.Close()
+		t.Fatalf("ModifyAncients: %v", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, ro := range []bool{false, true} {
+		re, err := NewFreezer(dir, "", ro, 16, cfgs)
+		if err != nil {
+			t.Fatalf("reopen(ro=%v): %v", ro, err)
+		}
+		head, err := re.Ancients()
+		if err != nil || head != uint64(len(rows)) {
+			_ = re.Close()
+			t.Fatalf("reopen(ro=%v) head=%d err=%v, want %d/nil", ro, head, err, len(rows))
+		}
+		for i, want := range rows {
+			got, err := re.Ancient("bodies", uint64(i))
+			if err != nil || !bytes.Equal(got, want) {
+				_ = re.Close()
+				t.Fatalf("reopen(ro=%v) row %d = %x err=%v, want %x", ro, i, got, err, want)
+			}
+		}
+		if err := re.Close(); err != nil {
+			t.Fatalf("Close(ro=%v): %v", ro, err)
+		}
+	}
+}
+
+func TestRound20_CrashAtomicMetadataPreservesPreviousValidGenerationAndCleansOrphans(t *testing.T) {
+	// Exact R19-P1-5 verification:
+	//   1. Metadata updates use temp file + Sync + atomic Rename + parent dir sync,
+	//      so any pre-rename failure leaves the previous valid <tableName>.meta
+	//      100% decodable on disk (never torn RLP!).
+	//   2. Writable open cleans orphan .<tableName>.meta.tmp.* files cleanly and
+	//      batch-pending.json drives full rollback to 0!
+	rawCfg := map[string]TableConfig{
+		"bodies": {NoSnappy: true, Prunable: true},
+	}
+	dir := t.TempDir()
+	f, err := NewFreezer(dir, "", false, 8*1024*1024, rawCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	metaBefore, err := os.ReadFile(filepath.Join(dir, "bodies.meta"))
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	// Plant an orphan torn temp metadata file as if a crash occurred mid-write
+	// before atomic os.Rename.
+	orphanTmp := filepath.Join(dir, ".bodies.meta.tmp.torn123")
+	if err := os.WriteFile(orphanTmp, []byte{0xc4, 0x02, 0x80, 0x81}, 0644); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	// Fail eager metadata write before rename while appending 21 x 128 KiB rows (> 2 MiB).
+	origMetaWrite := freezerMetaWriteHook
+	defer func() { freezerMetaWriteHook = origMetaWrite }()
+	preRenameFail := errors.New("injected pre-rename metadata write failure")
+	freezerMetaWriteHook = func(_ *os.File, _ uint64, offset int64, _ bool) error {
+		if offset > indexEntrySize {
+			return preRenameFail
+		}
+		return nil
+	}
+	row128K := bytes.Repeat([]byte{0x55}, 128*1024)
+	if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
+		for n := uint64(0); n < 21; n++ {
+			if err := op.AppendRaw("bodies", n, row128K); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); !errors.Is(err, preRenameFail) {
+		_ = f.Close()
+		t.Fatalf("ModifyAncients err=%v, want %v", err, preRenameFail)
+	}
+	freezerMetaWriteHook = origMetaWrite
+	metaAfterFail, err := os.ReadFile(filepath.Join(dir, "bodies.meta"))
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if !bytes.Equal(metaBefore, metaAfterFail) {
+		_ = f.Close()
+		t.Fatal("bodies.meta changed despite pre-rename failure; previous valid generation was not preserved")
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	re, err := NewFreezer(dir, "", false, 8*1024*1024, rawCfg)
+	if err != nil {
+		t.Fatalf("reopen after torn temp metadata: %v", err)
+	}
+	defer re.Close()
+	if head, err := re.Ancients(); err != nil || head != 0 {
+		t.Fatalf("reopened head=%d err=%v, want 0/nil", head, err)
+	}
+	if _, statErr := os.Stat(orphanTmp); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("orphan meta temp file %s was not cleaned on open: statErr=%v", orphanTmp, statErr)
+	}
+}
+
+func TestRound20_MixedRetainedDirectAdvanceAndCallbacksAndHeadTailOrderAndMissingTail(t *testing.T) {
+	// R19-P2-1: AdvanceExpiredV2Range(16, 24) over retained [0,16) fails post-rename
+	// during its internal expireV2TailLocked(16) step (disk {16,16}, live tail=0 cov=16,
+	// no v2PendingTailAdvance). CanAdvanceExpiredV2Range(16,24) and retry
+	// AdvanceExpiredV2Range(16,24) MUST complete cleanly to tail=24, cov=24, head=24!
+	t.Run("mixedRetainedDirectAdvanceRecovery", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 1024*1024, auditTableConfigs())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		directSource := func(kind string, num uint64) ([]byte, error) {
+			switch kind {
+			case "bodies":
+				return auditBodyPayload(num), nil
+			case "tx_infos":
+				return []byte(fmt.Sprintf("tx-%d", num)), nil
+			default:
+				var r [32]byte
+				binary.BigEndian.PutUint64(r[:8], num)
+				return r[:], nil
+			}
+		}
+		for seg := uint64(0); seg < 2; seg++ {
+			if _, err := f.MigrateV2(V2MigrationOptions{
+				Tables:        []string{"bodies", "tx_infos", "state_roots"},
+				SegmentBlocks: 8,
+				FrameBlocks:   4,
+				Online:        true,
+				SourceHead:    (seg + 1) * 8,
+				Source:        directSource,
+			}); err != nil {
+				t.Fatalf("seed direct seg %d: %v", seg, err)
+			}
+		}
+
+		origAtomic := atomicRenameSyncDir
+		defer func() { atomicRenameSyncDir = origAtomic }()
+		v2Base := filepath.Clean(filepath.Join(dir, "v2"))
+		tailPath := filepath.Join(v2Base, v2TailFilename)
+		dirFail := errors.New("injected step-1 retained expireV2TailLocked(16) post-rename dir sync failure")
+		atomicRenameSyncDir = func(name string) error {
+			if filepath.Clean(name) == v2Base {
+				if _, statErr := os.Stat(tailPath); statErr == nil {
+					return dirFail
+				}
+			}
+			return origAtomic(name)
+		}
+		if err := f.AdvanceExpiredV2Range(16, 24); !errors.Is(err, dirFail) {
+			t.Fatalf("AdvanceExpiredV2Range(16,24) step-1 fail err=%v, want %v", err, dirFail)
+		}
+		atomicRenameSyncDir = origAtomic
+
+		if f.V2Tail() != 0 || f.V2Coverage() != 16 || !f.HasUnresolvedV2Publication() {
+			t.Fatalf("intermediate state tail=%d cov=%d unresolved=%v, want 0/16/true",
+				f.V2Tail(), f.V2Coverage(), f.HasUnresolvedV2Publication())
+		}
+		if pendActive, _, _ := f.getPendingTailAdvance(); pendActive {
+			t.Fatal("precondition: expected pending direct tuple absent after step-1 retained tail failure")
+		}
+		if err := f.CanAdvanceExpiredV2Range(16, 24); err != nil {
+			t.Fatalf("CanAdvanceExpiredV2Range(16,24) err=%v, want nil", err)
+		}
+		if err := f.AdvanceExpiredV2Range(16, 24); err != nil {
+			t.Fatalf("retry AdvanceExpiredV2Range(16,24): %v", err)
+		}
+		head, headErr := f.Ancients()
+		if headErr != nil || head != 24 || f.V2Tail() != 24 || f.V2Coverage() != 24 || f.HasUnresolvedV2Publication() {
+			t.Fatalf("post-retry head=%d err=%v tail=%d cov=%d unresolved=%v, want 24/nil/24/24/false",
+				head, headErr, f.V2Tail(), f.V2Coverage(), f.HasUnresolvedV2Publication())
+		}
+	})
+
+	// R19-P2-3: Exact Codex 6-step lock-inversion regression: KeepV1 [0,16),
+	// fail ExpireV2Tail(8) before rename, pause RewriteV2TransactionInfos in its
+	// auditing Progress callback, concurrently enter ModifyAncients (writeLock ->
+	// v2Mu.Lock), and invoke CanAdvanceExpiredV2Range + CanExpireV2Tail inside
+	// Progress -> MUST complete with ZERO deadlock!
+	t.Run("rewriteProgressCallbackNoLockInversionWithConcurrentModifyAncients", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 1024*1024, auditTableConfigs())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		auditSeedFreezerV1(t, f, 16)
+		if _, err := f.MigrateV2(V2MigrationOptions{
+			Tables:        []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks: 8,
+			FrameBlocks:   4,
+			Online:        true,
+			KeepV1:        true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		origReconcile := v2ReconcileSyncDir
+		defer func() { v2ReconcileSyncDir = origReconcile }()
+		preRenameErr := errors.New("injected pre-rename ExpireV2Tail(8) root dir sync failure")
+		v2ReconcileSyncDir = func(name string) error {
+			if filepath.Clean(name) == filepath.Clean(dir) {
+				return preRenameErr
+			}
+			return origReconcile(name)
+		}
+		if _, _, _, err := f.ExpireV2Tail(8); !errors.Is(err, preRenameErr) {
+			t.Fatalf("pre-rename ExpireV2Tail(8) err=%v, want %v", err, preRenameErr)
+		}
+		v2ReconcileSyncDir = origReconcile
+
+		progressEntered := make(chan struct{})
+		releaseProgress := make(chan struct{})
+		var progressOnce sync.Once
+		rewriteDone := make(chan error, 1)
+		go func() {
+			_, rwErr := f.RewriteV2TransactionInfos(V2TxInfoRewriteOptions{
+				MaxSegments:      1,
+				ProgressInterval: time.Nanosecond,
+				Progress: func(p V2TxInfoRewriteProgress) {
+					if p.Stage != "auditing" {
+						return
+					}
+					progressOnce.Do(func() {
+						close(progressEntered)
+						<-releaseProgress
+						_ = f.CanAdvanceExpiredV2Range(16, 24)
+						_ = f.CanExpireV2Tail(8)
+					})
+				},
+				Transform: func(number uint64, txInfo []byte, body []byte) ([]byte, uint64, error) {
+					return append([]byte("noli:"), txInfo...), 1, nil
+				},
+			})
+			rewriteDone <- rwErr
+		}()
+
+		select {
+		case <-progressEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for auditing Progress callback")
+		}
+
+		// Concurrently run ModifyAncients (acquires writeLock -> v2Mu.Lock to clear
+		// pending publication!) while Rewrite is paused in auditing Progress!
+		appendDone := make(chan error, 1)
+		go func() {
+			_, appErr := f.ModifyAncients(func(op AncientWriteOp) error {
+				if err := op.AppendRaw("bodies", 16, auditBodyPayload(16)); err != nil {
+					return err
+				}
+				if err := op.AppendRaw("tx_infos", 16, []byte("tx-16")); err != nil {
+					return err
+				}
+				var r [32]byte
+				binary.BigEndian.PutUint64(r[:8], 16)
+				return op.AppendRaw("state_roots", 16, r[:])
+			})
+			appendDone <- appErr
+		}()
+
+		// Give ModifyAncients a moment to contend (or finish immediately since
+		// Progress does NOT hold v2Mu.RLock!), then release Progress.
+		select {
+		case err := <-appendDone:
+			if err != nil {
+				close(releaseProgress)
+				t.Fatalf("concurrent ModifyAncients failed: %v", err)
+			}
+			close(releaseProgress)
+		case <-time.After(200 * time.Millisecond):
+			close(releaseProgress)
+			select {
+			case err := <-appendDone:
+				if err != nil {
+					t.Fatalf("concurrent ModifyAncients failed: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("DEADLOCK: concurrent ModifyAncients blocked against Rewrite Progress callback!")
+			}
+		}
+
+		select {
+		case err := <-rewriteDone:
+			if err != nil {
+				t.Fatalf("RewriteV2TransactionInfos failed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("DEADLOCK: RewriteV2TransactionInfos blocked!")
+		}
+	})
+
+	// R19-P2-4: Lock-free V2Tail() MUST NEVER exceed Ancients() across BOTH clean
+	// and exact-retry AdvanceExpiredV2Range installations!
+	t.Run("lockFreeV2TailNeverExceedsAncientsAcrossDirectAndExactRetry", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 1024*1024, auditTableConfigs())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+
+		stop := make(chan struct{})
+		invErr := make(chan error, 1)
+		var wg sync.WaitGroup
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						tail := f.V2Tail()
+						head, err := f.Ancients()
+						if err != nil {
+							select {
+							case invErr <- err:
+							default:
+							}
+							return
+						}
+						if tail > head {
+							select {
+							case invErr <- fmt.Errorf("lock-free inversion: V2Tail()=%d > Ancients()=%d", tail, head):
+							default:
+							}
+							return
+						}
+					}
+				}
+			}()
+		}
+
+		origAtomic := atomicRenameSyncDir
+		defer func() { atomicRenameSyncDir = origAtomic }()
+		v2Base := filepath.Clean(filepath.Join(dir, "v2"))
+		tailPath := filepath.Join(v2Base, v2TailFilename)
+		dirFail := errors.New("injected post-rename dir sync failure for exact retry")
+
+		for seg := uint64(0); seg < 10; seg++ {
+			from, to := seg*8, (seg+1)*8
+			if seg%2 == 1 {
+				// Exercise the exact-retry installation path on odd segments!
+				atomicRenameSyncDir = func(name string) error {
+					if filepath.Clean(name) == v2Base {
+						if _, statErr := os.Stat(tailPath); statErr == nil {
+							return dirFail
+						}
+					}
+					return origAtomic(name)
+				}
+				if err := f.AdvanceExpiredV2Range(from, to); !errors.Is(err, dirFail) {
+					close(stop)
+					wg.Wait()
+					t.Fatalf("fail AdvanceExpiredV2Range(%d,%d) err=%v, want %v", from, to, err, dirFail)
+				}
+				atomicRenameSyncDir = origAtomic
+			}
+			if err := f.AdvanceExpiredV2Range(from, to); err != nil {
+				close(stop)
+				wg.Wait()
+				t.Fatalf("AdvanceExpiredV2Range(%d,%d): %v", from, to, err)
+			}
+		}
+		close(stop)
+		wg.Wait()
+		select {
+		case err := <-invErr:
+			t.Fatal(err)
+		default:
+		}
+	})
+
+	// R19-P2-5: Missing persisted v2/tail.json when installedTail > 0 MUST reject
+	// BOTH unchanged-payload and changed-payload RewriteV2TransactionInfos without
+	// mutating the surviving [8,16) manifest!
+	t.Run("rewriteRejectsMissingPersistedTailWhenInstalledTailNonZero", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 1024*1024, auditTableConfigs())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		auditSeedFreezerV1(t, f, 16)
+		if _, err := f.MigrateV2(V2MigrationOptions{
+			Tables:        []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks: 8,
+			FrameBlocks:   4,
+			Online:        true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, newTail, _, err := f.ExpireV2Tail(8); err != nil || newTail != 8 {
+			t.Fatalf("ExpireV2Tail(8)=%d err=%v, want 8/nil", newTail, err)
+		}
+		// Remove v2/tail.json while freezer remains open with installedTail=8!
+		if err := os.Remove(filepath.Join(dir, "v2", v2TailFilename)); err != nil {
+			t.Fatal(err)
+		}
+		manifestPath := filepath.Join(dir, "v2", "manifests", v2ManifestName(8, 8))
+		manifestBefore, err := os.ReadFile(manifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, changed := range []bool{false, true} {
+			_, err := f.RewriteV2TransactionInfos(V2TxInfoRewriteOptions{
+				MaxSegments: 1,
+				Transform: func(number uint64, txInfo []byte, body []byte) ([]byte, uint64, error) {
+					if !changed {
+						return txInfo, 0, nil
+					}
+					return append([]byte("x:"), txInfo...), 1, nil
+				},
+			})
+			if err == nil || !strings.Contains(err.Error(), "missing persisted V2 tail state") {
+				t.Fatalf("RewriteV2TransactionInfos(changed=%v) err=%v, want missing persisted V2 tail state", changed, err)
+			}
+			manifestAfter, readErr := os.ReadFile(manifestPath)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if !bytes.Equal(manifestBefore, manifestAfter) {
+				t.Fatalf("RewriteV2TransactionInfos(changed=%v) mutated manifest [8,16) despite missing tail.json!", changed)
+			}
+		}
+	})
+
+	// R19-P2-2c: CanTruncateTail rejects non-prunable tables non-destructively.
+	t.Run("canTruncateTailRejectsNonPrunableTable", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 1024*1024, map[string]TableConfig{
+			"bodies":      {NoSnappy: true, Prunable: true},
+			"state_roots": {NoSnappy: true, Prunable: false},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
+			for n := uint64(0); n < 8; n++ {
+				if err := op.AppendRaw("bodies", n, auditBodyPayload(n)); err != nil {
+					return err
+				}
+				var r [32]byte
+				binary.BigEndian.PutUint64(r[:8], n)
+				if err := op.AppendRaw("state_roots", n, r[:]); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.CanTruncateTail(4); err == nil || !strings.Contains(err.Error(), "not prunable") {
+			t.Fatalf("CanTruncateTail(4) err=%v, want not prunable", err)
 		}
 	})
 }

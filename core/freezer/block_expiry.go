@@ -1057,9 +1057,6 @@ func (r *Runner) checkCanAdvanceExpiredV2Range(from, to uint64) error {
 	if checker, ok := r.freezer.(interface{ CanAdvanceExpiredV2Range(from, to uint64) error }); ok {
 		return checker.CanAdvanceExpiredV2Range(from, to)
 	}
-	if r.hasUnresolvedV2Publication() {
-		return fmt.Errorf("freezer: %w blocks direct expiry [%d,%d)", rawdbfreezer.ErrUnresolvedV2Publication, from, to)
-	}
 	if dirProvider, ok := r.freezer.(interface{ AncientDatadir() (string, error) }); ok {
 		dir, err := dirProvider.AncientDatadir()
 		if err != nil {
@@ -1077,15 +1074,18 @@ func (r *Runner) checkCanAdvanceExpiredV2Range(from, to uint64) error {
 		}
 		return rawdbfreezer.CheckDirectV2ExpiryOnDisk(dir, installedCov, installedTail, from, to)
 	}
-	return nil
+	if checker, ok := r.freezer.(interface{ HasUnresolvedV2Publication() bool }); ok {
+		if checker.HasUnresolvedV2Publication() {
+			return fmt.Errorf("freezer: %w blocks direct expiry [%d,%d)", rawdbfreezer.ErrUnresolvedV2Publication, from, to)
+		}
+		return nil
+	}
+	return fmt.Errorf("freezer: store lacks publication-safety inspection capability for direct expiry [%d,%d)", from, to)
 }
 
 func (r *Runner) checkCanExpireV2Tail(targetTail uint64) error {
 	if checker, ok := r.freezer.(interface{ CanExpireV2Tail(targetTail uint64) error }); ok {
 		return checker.CanExpireV2Tail(targetTail)
-	}
-	if r.hasUnresolvedV2Publication() {
-		return fmt.Errorf("freezer: %w blocks V2 tail expiry to %d", rawdbfreezer.ErrUnresolvedV2Publication, targetTail)
 	}
 	if dirProvider, ok := r.freezer.(interface{ AncientDatadir() (string, error) }); ok {
 		dir, err := dirProvider.AncientDatadir()
@@ -1122,8 +1122,22 @@ func (r *Runner) checkCanExpireV2Tail(targetTail uint64) error {
 		if diskTail > installedTail && (installedCov == 0 || candidateTail < diskTail) {
 			return fmt.Errorf("freezer: cannot expire V2 tail to %d below %w tail %d", candidateTail, rawdbfreezer.ErrUnresolvedV2Publication, diskTail)
 		}
+		return nil
 	}
-	return nil
+	if checker, ok := r.freezer.(interface{ HasUnresolvedV2Publication() bool }); ok {
+		if checker.HasUnresolvedV2Publication() {
+			return fmt.Errorf("freezer: %w blocks V2 tail expiry to %d", rawdbfreezer.ErrUnresolvedV2Publication, targetTail)
+		}
+		return nil
+	}
+	return fmt.Errorf("freezer: store lacks publication-safety inspection capability for tail expiry to %d", targetTail)
+}
+
+func (r *Runner) checkCanTruncateV1Tail(targetTail uint64) error {
+	if checker, ok := r.freezer.(interface{ CanTruncateTail(uint64) error }); ok {
+		return checker.CanTruncateTail(targetTail)
+	}
+	return r.checkCanExpireV2Tail(targetTail)
 }
 
 // canResolvePendingExpiryInThisPass reports whether a subsequent step in the
@@ -1258,40 +1272,46 @@ func (r *Runner) validateStageAheadDirectExpiryBounds(freezeFromN, verifiedTail,
 
 // preflightDirectExpiryState validates direct-V2 head alignment and any
 // stage-ahead direct-expiry prerequisites BEFORE expireRetainedAncient can
-// delete derived hot rows or mutate ancient tail state.
-func (r *Runner) preflightDirectExpiryState(freezeFromN, solid, finishStage uint64, hasFinishStage bool) error {
+// delete derived hot rows or mutate ancient tail state. Returns the
+// pre-validated stage-ahead capExclusive when stage-ahead eligibility passed so
+// reconcileStageAheadDirectExpiry can avoid repeating opaque manifest scans
+// unless intervening retained expiry changed the layout.
+func (r *Runner) preflightDirectExpiryState(freezeFromN, solid, finishStage uint64, hasFinishStage bool) (uint64, bool, error) {
 	if !r.blockExpiryEnabled() || !r.cfg.V2Enabled || !r.cfg.DirectV2 {
-		return nil
+		return 0, false, nil
 	}
 	directAppender, ok := r.freezer.(V2DirectAppender)
 	if !ok || !directAppender.CanAppendV2Direct(freezeFromN) {
-		return nil
+		return 0, false, nil
 	}
 	if r.cfg.V2SegmentBlocks > 0 && freezeFromN%r.cfg.V2SegmentBlocks != 0 {
-		return fmt.Errorf("freezer: direct ancient head %d is not aligned to configured V2SegmentBlocks %d", freezeFromN, r.cfg.V2SegmentBlocks)
+		return 0, false, fmt.Errorf("freezer: direct ancient head %d is not aligned to configured V2SegmentBlocks %d", freezeFromN, r.cfg.V2SegmentBlocks)
 	}
 	stageTail, hasStage, err := rawdb.ReadChainBlockExpiryTail(r.chain.DB())
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	if !hasStage || stageTail <= freezeFromN {
-		return nil
+		return 0, false, nil
 	}
 	verifiedTail, ok, err := r.verifiedStageBlock(rawdb.StageChainBlockExpiry)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	if !ok || verifiedTail <= freezeFromN {
-		return nil
+		return 0, false, nil
 	}
 	if err := r.validateStageAheadDirectExpiryBounds(freezeFromN, verifiedTail, solid, finishStage, hasFinishStage); err != nil {
-		return err
+		return 0, false, err
 	}
 	capExclusive := verifiedTail
 	if r.cfg.V2SegmentBlocks > 0 && capExclusive-freezeFromN > r.cfg.V2SegmentBlocks {
 		capExclusive = freezeFromN + r.cfg.V2SegmentBlocks
 	}
-	return r.checkCanAdvanceExpiredV2Range(freezeFromN, capExclusive)
+	if err := r.checkCanAdvanceExpiredV2Range(freezeFromN, capExclusive); err != nil {
+		return 0, false, err
+	}
+	return capExclusive, true, nil
 }
 
 // reconcileStageAheadDirectExpiry completes an interrupted direct hot-expiry
@@ -1301,6 +1321,10 @@ func (r *Runner) preflightDirectExpiryState(freezeFromN, solid, finishStage uint
 // on transaction-index prune/coverage checks, while preserving canonical
 // boundary verification, derived-stage guards, and hot deletion durability.
 func (r *Runner) reconcileStageAheadDirectExpiry(freezeFromN, solid, finishStage uint64, hasFinishStage bool) (uint64, bool, error) {
+	return r.reconcileStageAheadDirectExpiryWithPrecheck(freezeFromN, solid, finishStage, hasFinishStage, 0, false)
+}
+
+func (r *Runner) reconcileStageAheadDirectExpiryWithPrecheck(freezeFromN, solid, finishStage uint64, hasFinishStage bool, precheckedCap uint64, hasPrechecked bool) (uint64, bool, error) {
 	if !r.blockExpiryEnabled() || !r.cfg.V2Enabled || !r.cfg.DirectV2 {
 		return 0, false, nil
 	}
@@ -1331,8 +1355,10 @@ func (r *Runner) reconcileStageAheadDirectExpiry(freezeFromN, solid, finishStage
 	if r.cfg.V2SegmentBlocks > 0 && capExclusive-freezeFromN > r.cfg.V2SegmentBlocks {
 		capExclusive = freezeFromN + r.cfg.V2SegmentBlocks
 	}
-	if err := r.checkCanAdvanceExpiredV2Range(freezeFromN, capExclusive); err != nil {
-		return 0, false, err
+	if !(hasPrechecked && capExclusive == precheckedCap) {
+		if err := r.checkCanAdvanceExpiredV2Range(freezeFromN, capExclusive); err != nil {
+			return 0, false, err
+		}
 	}
 	if curV2Tail := store.V2Tail(); curV2Tail < freezeFromN {
 		if curV2Tail == 0 {
@@ -1574,7 +1600,7 @@ func (r *Runner) expireRetainedAncientWithDefer(solid, freezeTo uint64, canDefer
 	if targetTail <= currentTail {
 		return 0, nil
 	}
-	if err := r.checkCanExpireV2Tail(targetTail); err != nil {
+	if err := r.checkCanTruncateV1Tail(targetTail); err != nil {
 		return 0, err
 	}
 	boundaryHash, hasBoundary, err := r.chain.ReadBlockHashByNumberStrict(targetTail)

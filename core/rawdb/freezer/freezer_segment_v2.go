@@ -1995,11 +1995,12 @@ func CheckDirectV2ExpiryOnDisk(ancientDir string, installedCov, installedTail, f
 	}
 	if hasTail {
 		exactRetry := from == installedCov && tailState.Tail == to && tailState.Head == to
+		matchingRetainedPrefix := from == installedCov && tailState.Head <= installedCov && tailState.Tail <= from
 		if !exactRetry {
 			if tailState.Head > installedCov || tailState.Tail > installedCov {
 				return fmt.Errorf("ancient V2: %w tail state [%d,%d) conflicts with direct expiry [%d,%d)", ErrUnresolvedV2Publication, tailState.Tail, tailState.Head, from, to)
 			}
-			if tailState.Tail > installedTail {
+			if tailState.Tail > installedTail && !matchingRetainedPrefix {
 				return fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while %w tail %d exceeds installed tail %d", from, to, ErrUnresolvedV2Publication, tailState.Tail, installedTail)
 			}
 		}

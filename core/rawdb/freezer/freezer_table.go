@@ -171,6 +171,7 @@ func newTable(path string, name string, readMeter, writeMeter *metrics.Meter, si
 			return nil, err
 		}
 	} else {
+		cleanupOrphanMetaTemps(path, name)
 		index, err = openFreezerFileForAppend(filepath.Join(path, idxName))
 		if err != nil {
 			return nil, err
@@ -211,6 +212,7 @@ func newTable(path string, name string, readMeter, writeMeter *metrics.Meter, si
 		index.Close()
 		return nil, err
 	}
+	meta = metadata.file
 	if metadata.version == freezerTableV2 {
 		if metadata.flushOffset < 0 || (metadata.flushOffset > 0 && (metadata.flushOffset < indexEntrySize || metadata.flushOffset%indexEntrySize != 0)) {
 			meta.Close()
@@ -394,77 +396,94 @@ func (t *freezerTable) repair() error {
 	}
 	contentSize = stat.Size()
 
-	// Keep truncating both files until they come in sync
+	// Precompute the final payload-consistent (targetOffsetsSize, targetLastIndex)
+	// strictly in memory BEFORE modifying index, metadata, or data files so any
+	// reconciliation that would violate virtualTail, drop the sentinel, or fail on
+	// missing shards fails closed non-destructively!
 	contentExp = int64(lastIndex.offset)
-	for contentExp != contentSize {
+	if contentExp != contentSize {
 		if t.readonly {
 			return fmt.Errorf("freezer table(path: %s, name: %s, num: %d) is corrupted", t.path, t.name, lastIndex.filenum)
 		}
-		verbose = true
+		simOffsetsSize := offsetsSize
+		simLastIndex := lastIndex
+		simContentSize := contentSize
+		shardSizeCache := map[uint32]int64{lastIndex.filenum: contentSize}
+		for int64(simLastIndex.offset) != simContentSize {
+			if int64(simLastIndex.offset) < simContentSize {
+				simContentSize = int64(simLastIndex.offset)
+				break
+			}
+			newOffset := simOffsetsSize - indexEntrySize
+			if newOffset < indexEntrySize {
+				return fmt.Errorf("freezer table %s dangling index truncation would drop header sentinel", t.name)
+			}
+			simOffsetsSize = newOffset
+			var nextLast indexEntry
+			if simOffsetsSize == indexEntrySize {
+				nextLast = indexEntry{filenum: t.tailId, offset: 0}
+			} else {
+				var entryBuf [indexEntrySize]byte
+				if _, err := t.index.ReadAt(entryBuf[:], simOffsetsSize-indexEntrySize); err != nil {
+					return fmt.Errorf("read freezer table %s rewound index entry: %w", t.name, err)
+				}
+				nextLast.unmarshalBinary(entryBuf[:])
+			}
+			if nextLast.filenum != simLastIndex.filenum {
+				sz, ok := shardSizeCache[nextLast.filenum]
+				if !ok {
+					st, stErr := os.Stat(t.dataFilePath(nextLast.filenum))
+					if stErr != nil {
+						return stErr
+					}
+					sz = st.Size()
+					shardSizeCache[nextLast.filenum] = sz
+				}
+				simContentSize = sz
+			}
+			simLastIndex = nextLast
+		}
+		simItems := t.itemOffset.Load() + uint64(simOffsetsSize/indexEntrySize-1)
+		if simItems < t.metadata.virtualTail {
+			return fmt.Errorf("freezer table %s payload reconciliation head %d falls below persisted virtualTail %d", t.name, simItems, t.metadata.virtualTail)
+		}
 
-		// Truncate the head file to the last offset pointer
+		verbose = true
+		if simOffsetsSize < offsetsSize {
+			t.logger.Warn("Truncating dangling indexes", "indexes", offsetsSize/indexEntrySize, "indexed", contentExp, "stored", contentSize)
+			if simOffsetsSize == indexEntrySize && (t.metadata.flushOffset > simOffsetsSize || t.metadata.flushOffsetRenamedDirty) {
+				if err := t.metadata.setFlushOffset(simOffsetsSize, true); err != nil {
+					return err
+				}
+			}
+			if err := truncateFreezerFile(t.index, simOffsetsSize); err != nil {
+				return err
+			}
+			offsetsSize = simOffsetsSize
+			if t.metadata.flushOffset > offsetsSize || t.metadata.flushOffsetRenamedDirty {
+				if err := t.metadata.setFlushOffset(offsetsSize, true); err != nil {
+					return err
+				}
+			}
+		}
+		if simLastIndex.filenum != lastIndex.filenum {
+			t.releaseFile(lastIndex.filenum)
+			if t.head, err = t.openFile(simLastIndex.filenum, openFreezerFileForAppend); err != nil {
+				return err
+			}
+			if stat, err = t.head.Stat(); err != nil {
+				return err
+			}
+			contentSize = stat.Size()
+		}
+		lastIndex = simLastIndex
+		contentExp = int64(lastIndex.offset)
 		if contentExp < contentSize {
 			t.logger.Warn("Truncating dangling head", "indexed", contentExp, "stored", contentSize)
 			if err := truncateFreezerFile(t.head, contentExp); err != nil {
 				return err
 			}
 			contentSize = contentExp
-		}
-		// Truncate the index to point within the head file
-		if contentExp > contentSize {
-			t.logger.Warn("Truncating dangling indexes", "indexes", offsetsSize/indexEntrySize, "indexed", contentExp, "stored", contentSize)
-
-			newOffset := offsetsSize - indexEntrySize
-			if newOffset < indexEntrySize {
-				return fmt.Errorf("freezer table %s dangling index truncation would drop header sentinel", t.name)
-			}
-			if newOffset == indexEntrySize && (t.metadata.flushOffset > newOffset || t.metadata.flushOffsetDirty) {
-				if err := t.metadata.setFlushOffset(newOffset, true); err != nil {
-					return err
-				}
-			}
-			if err := truncateFreezerFile(t.index, newOffset); err != nil {
-				return err
-			}
-			offsetsSize -= indexEntrySize
-
-			// If the index file is truncated beyond the flush offset, move the flush
-			// offset back to the new end of the file. A crash may occur before the
-			// offset is updated, leaving a dangling reference that points to a position
-			// outside the file. If so, the offset will be reset to the new end of the
-			// file during the next run.
-			if t.metadata.flushOffset > newOffset || t.metadata.flushOffsetDirty {
-				if err := t.metadata.setFlushOffset(newOffset, true); err != nil {
-					return err
-				}
-			}
-			// Read the new head index, use the default value in case
-			// the freezer is already empty.
-			var newLastIndex indexEntry
-			if offsetsSize == indexEntrySize {
-				newLastIndex = indexEntry{filenum: t.tailId, offset: 0}
-			} else {
-				if _, err := t.index.ReadAt(buffer, offsetsSize-indexEntrySize); err != nil {
-					return fmt.Errorf("read freezer table %s rewound index entry: %w", t.name, err)
-				}
-				newLastIndex.unmarshalBinary(buffer)
-			}
-			// We might have slipped back into an earlier head-file here
-			if newLastIndex.filenum != lastIndex.filenum {
-				// Release earlier opened file
-				t.releaseFile(lastIndex.filenum)
-				if t.head, err = t.openFile(newLastIndex.filenum, openFreezerFileForAppend); err != nil {
-					return err
-				}
-				if stat, err = t.head.Stat(); err != nil {
-					// TODO, anything more we can do here?
-					// A data file has gone missing...
-					return err
-				}
-				contentSize = stat.Size()
-			}
-			lastIndex = newLastIndex
-			contentExp = int64(lastIndex.offset)
 		}
 	}
 	// Sync() fails for read-only files on windows.
@@ -812,12 +831,12 @@ func (t *freezerTable) truncateHead(items uint64) error {
 	}
 	length := items - t.itemOffset.Load()
 	newOffset := (length + 1) * indexEntrySize
-	if newOffset == indexEntrySize && (t.metadata.flushOffset > int64(newOffset) || t.metadata.flushOffsetDirty) {
+	if newOffset == indexEntrySize && (t.metadata.flushOffset > int64(newOffset) || t.metadata.flushOffsetRenamedDirty) {
 		// Lower flushOffset to the 6-byte sentinel BEFORE truncating the index
 		// to 6 bytes whenever the persisted metadata offset may exceed 6 bytes
-		// (including flushOffsetDirty after a failed metadata fsync), so a
-		// legitimate interrupted truncateHead(0) can never look like historical
-		// corruption (6-byte sentinel with larger on-disk flushOffset).
+		// (including flushOffsetRenamedDirty after a post-rename metadata fsync
+		// error), so a legitimate interrupted truncateHead(0) can never look
+		// like historical corruption (6-byte sentinel with larger flushOffset).
 		if err := t.metadata.setFlushOffset(int64(newOffset), true); err != nil {
 			return err
 		}
@@ -829,12 +848,12 @@ func (t *freezerTable) truncateHead(items uint64) error {
 		return err
 	}
 	// If the index file is truncated beyond the flush offset (or a prior
-	// metadata write/sync failed leaving flushOffsetDirty), move the flush
-	// offset back to the new end of the file. A crash may occur before the
-	// offset is updated, leaving a dangling reference that points to a position
-	// outside the file. If so, the offset will be reset to the new end of the
-	// file during the next run.
-	if t.metadata.flushOffset > int64(newOffset) || t.metadata.flushOffsetDirty {
+	// post-rename metadata sync failed leaving flushOffsetRenamedDirty), move
+	// the flush offset back to the new end of the file. A crash may occur
+	// before the offset is updated, leaving a dangling reference that points
+	// to a position outside the file. If so, the offset will be reset to the
+	// new end of the file during the next run.
+	if t.metadata.flushOffset > int64(newOffset) || t.metadata.flushOffsetRenamedDirty {
 		if err := t.metadata.setFlushOffset(int64(newOffset), true); err != nil {
 			return err
 		}
@@ -1713,7 +1732,7 @@ func (t *freezerTable) restoreWritePositions() error {
 	}
 	length := items - offset
 	expectedIndexSize := int64((length + 1) * indexEntrySize)
-	if expectedIndexSize == indexEntrySize && (t.metadata.flushOffset > expectedIndexSize || t.metadata.flushOffsetDirty) {
+	if expectedIndexSize == indexEntrySize && (t.metadata.flushOffset > expectedIndexSize || t.metadata.flushOffsetRenamedDirty) {
 		if err := t.metadata.setFlushOffset(expectedIndexSize, true); err != nil {
 			return err
 		}

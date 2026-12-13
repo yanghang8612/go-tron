@@ -16,10 +16,13 @@
 package freezer
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"math"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/ethereum/go-ethereum/rlp"
 )
@@ -33,6 +36,7 @@ const (
 var (
 	freezerMetaWriteHook func(file *os.File, tail uint64, offset int64, sync bool) error
 	freezerMetaSyncHook  func(file *os.File) error
+	freezerMetaSyncDir   = syncDir
 )
 
 // freezerTableMeta is a collection of additional properties that describe the
@@ -67,8 +71,9 @@ type freezerTableMeta struct {
 	//
 	// The offset could be moved forward by applying sync operation, or be moved
 	// backward in cases of head/tail truncation, etc.
-	flushOffset      int64
-	flushOffsetDirty bool // set whenever flushOffset persistence fails so preflight retries doSync
+	flushOffset             int64
+	flushOffsetDirty        bool // set whenever flushOffset persistence fails so preflight retries doSync
+	flushOffsetRenamedDirty bool // set only when atomic rename replaced <tableName>.meta before sync/reopen failed
 }
 
 // decodeV1 attempts to decode the metadata structure in v1 format. If fails or
@@ -141,7 +146,7 @@ func newMetadata(file *os.File) (*freezerTableMeta, error) {
 			virtualTail: 0,
 			flushOffset: 0,
 		}
-		if err := m.writeValues(0, 0, true); err != nil {
+		if _, err := m.writeValues(0, 0, true); err != nil {
 			return nil, err
 		}
 		return m, nil
@@ -159,7 +164,7 @@ func newMetadata(file *os.File) (*freezerTableMeta, error) {
 // Cached state advances only after persistence succeeds so a failed write/sync
 // never poisons subsequent durability checks.
 func (m *freezerTableMeta) setVirtualTail(tail uint64, sync bool) error {
-	if err := m.writeValues(tail, m.flushOffset, sync); err != nil {
+	if _, err := m.writeValues(tail, m.flushOffset, sync); err != nil {
 		return err
 	}
 	m.virtualTail = tail
@@ -167,24 +172,51 @@ func (m *freezerTableMeta) setVirtualTail(tail uint64, sync bool) error {
 }
 
 // setFlushOffset sets the flush offset and flushes the metadata if sync is true.
-// Cached state advances and flushOffsetDirty clears only after persistence
-// (including fsync when sync is true) succeeds.
+// Cached state advances and dirty flags clear only after persistence
+// (including fsync when sync is true) succeeds. flushOffsetRenamedDirty is set
+// only if atomic os.Rename actually replaced <tableName>.meta on disk before a
+// subsequent reopen or sync error.
 func (m *freezerTableMeta) setFlushOffset(offset int64, sync bool) error {
 	m.flushOffsetDirty = true
-	if err := m.writeValues(m.virtualTail, offset, sync); err != nil {
+	renamed, err := m.writeValues(m.virtualTail, offset, sync)
+	if err != nil {
+		if renamed {
+			m.flushOffsetRenamedDirty = true
+		}
 		return err
 	}
 	m.flushOffset = offset
 	m.flushOffsetDirty = false
+	m.flushOffsetRenamedDirty = false
 	return nil
 }
 
-// writeValues flushes the provided metadata values into file and performs an
-// fsync if required without mutating cached metadata fields before persistence.
-func (m *freezerTableMeta) writeValues(tail uint64, offset int64, sync bool) error {
+// cleanupOrphanMetaTemps removes leftover crash-atomic metadata temporary
+// files (".<name>.meta.tmp.*") for a table during writable startup.
+func cleanupOrphanMetaTemps(dir, tableName string) {
+	prefix := "." + tableName + ".meta.tmp."
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if strings.HasPrefix(entry.Name(), prefix) {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		}
+	}
+}
+
+// writeValues persists the provided metadata values crash-atomically via a
+// temporary file, fsync (when sync is true), atomic rename over <tableName>.meta,
+// handle re-open, and parent-directory fsync without mutating cached metadata
+// fields before persistence succeeds.
+func (m *freezerTableMeta) writeValues(tail uint64, offset int64, sync bool) (bool, error) {
 	if freezerMetaWriteHook != nil {
 		if err := freezerMetaWriteHook(m.file, tail, offset, sync); err != nil {
-			return err
+			return false, err
 		}
 	}
 	type obj struct {
@@ -197,20 +229,53 @@ func (m *freezerTableMeta) writeValues(tail uint64, offset int64, sync bool) err
 	o.Tail = tail
 	o.Offset = uint64(offset)
 
-	_, err := m.file.Seek(0, io.SeekStart)
+	var buf bytes.Buffer
+	if err := rlp.Encode(&buf, &o); err != nil {
+		return false, err
+	}
+	metaPath := m.file.Name()
+	dir := filepath.Dir(metaPath)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(metaPath)+".tmp.*")
 	if err != nil {
-		return err
+		return false, err
 	}
-	if err := rlp.Encode(m.file, &o); err != nil {
-		return err
+	tmpPath := tmp.Name()
+	cleanupTmp := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
 	}
+	if _, err := tmp.Write(buf.Bytes()); err != nil {
+		cleanupTmp()
+		return false, err
+	}
+	if sync {
+		if err := tmp.Sync(); err != nil {
+			cleanupTmp()
+			return false, err
+		}
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return false, err
+	}
+	if err := os.Rename(tmpPath, metaPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return false, err
+	}
+	newFile, err := os.OpenFile(metaPath, os.O_RDWR, 0644)
+	if err != nil {
+		return true, err
+	}
+	oldFile := m.file
+	m.file = newFile
+	_ = oldFile.Close()
 	if !sync {
-		return nil
+		return true, nil
 	}
 	if freezerMetaSyncHook != nil {
 		if err := freezerMetaSyncHook(m.file); err != nil {
-			return err
+			return true, err
 		}
 	}
-	return m.file.Sync()
+	return true, freezerMetaSyncDir(dir)
 }

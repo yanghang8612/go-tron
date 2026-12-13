@@ -155,6 +155,7 @@ type Freezer struct {
 	v2PendingTailAdvance       bool                     // True while AdvanceExpiredV2Range tail.json publish is unresolved (guarded by v2Mu)
 	v2PendingTailAdvanceFrom   uint64                   // Expected installed coverage for retrying pending AdvanceExpiredV2Range (guarded by v2Mu)
 	v2PendingTailAdvanceTo     uint64                   // Target tail/head for retrying pending AdvanceExpiredV2Range (guarded by v2Mu)
+	v2PendingManifestRewrite   bool                     // True while a same-bounds tx_infos manifest replacement is unresolved (guarded by v2Mu)
 	v1TruncateGen              atomic.Uint64            // Seqlock counter (odd during TruncateHead/rollback) isolating V1 readers from reuse
 	txIndexCleanupPending      atomic.Bool              // Retry pending orphan .gtxi cleanup on next tail expire
 	v2ExpiredSyncPending       atomic.Bool              // Lock-free mirror of unresolved V2 expiry cleanup or dir syncs
@@ -288,11 +289,56 @@ func (f *Freezer) getPendingTailAdvance() (active bool, from, to uint64) {
 	return active, from, to
 }
 
+func (f *Freezer) setPendingManifestRewrite() {
+	f.v2Mu.Lock()
+	f.v2PendingManifestRewrite = true
+	f.v2PublishPending.Store(true)
+	f.v2Mu.Unlock()
+}
+
+func (f *Freezer) hasPendingManifestRewrite() bool {
+	f.v2Mu.RLock()
+	active := f.v2PendingManifestRewrite
+	f.v2Mu.RUnlock()
+	return active
+}
+
+// hasPendingManifestRewriteConflict reports whether an unresolved same-bounds
+// tx_infos manifest replacement on disk diverges from the live installed V2
+// store. Acquires only leaf v2Mu.RLock (callback-safe).
+func (f *Freezer) hasPendingManifestRewriteConflict() (bool, error) {
+	if !f.hasPendingManifestRewrite() {
+		return false, nil
+	}
+	manifests, err := readV2Manifests(filepath.Join(f.datadir, "v2"))
+	if err != nil {
+		return false, fmt.Errorf("inspect ancient V2 manifests for pending rewrite: %w", err)
+	}
+	installedTail := f.V2Tail()
+	installedCov := f.V2Coverage()
+	for _, m := range manifests {
+		end := m.Start + m.Count
+		if end <= installedTail {
+			continue
+		}
+		if end > installedCov {
+			return true, nil
+		}
+		for kind, fileName := range m.Tables {
+			if !f.v2SegmentMatchesFile(kind, m.Start, fileName) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 func (f *Freezer) clearPendingV2Publication() {
 	f.v2Mu.Lock()
 	f.v2PendingTailAdvance = false
 	f.v2PendingTailAdvanceFrom = 0
 	f.v2PendingTailAdvanceTo = 0
+	f.v2PendingManifestRewrite = false
 	f.v2PublishPending.Store(false)
 	f.v2Mu.Unlock()
 }
@@ -339,6 +385,11 @@ func (f *Freezer) CanExpireV2Tail(targetTail uint64) error {
 		}
 		f.v2Mu.RUnlock()
 
+		if conflict, err := f.hasPendingManifestRewriteConflict(); err != nil {
+			return err
+		} else if conflict {
+			return fmt.Errorf("cannot expire V2 tail while %w manifest replacement conflicts with live V2 store", ErrUnresolvedV2Publication)
+		}
 		durableCov := f.v2DurableCoverage.Load()
 		diskTail, diskCov, err := durableV2StateOnDisk(f.datadir)
 		if err != nil {
@@ -386,6 +437,11 @@ func (f *Freezer) CanAdvanceExpiredV2Range(from, to uint64) error {
 	installedCov := f.V2Coverage()
 	installedTail := f.V2Tail()
 	if f.hasUnresolvedV2Publication() {
+		if conflict, err := f.hasPendingManifestRewriteConflict(); err != nil {
+			return err
+		} else if conflict {
+			return fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while %w manifest replacement conflicts with live V2 store", from, to, ErrUnresolvedV2Publication)
+		}
 		pendActive, pendFrom, pendTo := f.getPendingTailAdvance()
 		if pendActive && pendFrom == from && pendTo == to {
 			if !f.canAppendV2DirectLocked(from) {
@@ -420,7 +476,12 @@ func (f *Freezer) CanAdvanceExpiredV2Range(from, to uint64) error {
 			return fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while %w exists through %d (installed %d)", from, to, ErrUnresolvedV2Publication, durableCov, installedCov)
 		}
 		if diskTail > installedTail {
-			return fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while %w tail %d exceeds installed tail %d", from, to, ErrUnresolvedV2Publication, diskTail, installedTail)
+			// Permit completing a matching retained-prefix tail advance
+			// (e.g. AdvanceExpiredV2Range or ExpireV2Tail failed post-rename
+			// while expiring retained segments ending at from == installedCov).
+			if !(from == installedCov && diskTail <= from) {
+				return fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while %w tail %d exceeds installed tail %d", from, to, ErrUnresolvedV2Publication, diskTail, installedTail)
+			}
 		}
 	}
 	if !f.canAppendV2DirectLocked(from) {
@@ -444,6 +505,72 @@ func (f *Freezer) CanAdvanceExpiredV2Range(from, to uint64) error {
 	}
 	if currentTail < from && alignedTail != from {
 		return fmt.Errorf("ancient V2: could not expire retained segments to %d (reached %d)", from, alignedTail)
+	}
+	return nil
+}
+
+// CanTruncateTail performs a strictly non-mutating eligibility check for
+// TruncateTail(items) so callers can fail closed before mutating hot KV or
+// StageChainBlockExpiry when an unresolved V2 publication or non-prunable V1
+// table blocks tail truncation. Acquires writeLock.RLock and v2Mu.RLock
+// (never v2Migrate), so callers holding writeLock must not invoke it.
+func (f *Freezer) CanTruncateTail(items uint64) error {
+	if f == nil {
+		return nil
+	}
+	f.writeLock.RLock()
+	defer f.writeLock.RUnlock()
+	if f.closed.Load() {
+		return errClosed
+	}
+	if err := f.checkRecoveryErr(); err != nil {
+		return err
+	}
+	if f.readonly {
+		return errReadOnly
+	}
+	head := f.head.Load()
+	if items > head {
+		return errors.New("tail truncation above head")
+	}
+	if items <= f.tail.Load() {
+		return nil
+	}
+	installedV2Cov := f.V2Coverage()
+	installedV2Tail := f.V2Tail()
+	if f.hasUnresolvedV2Publication() {
+		if conflict, err := f.hasPendingManifestRewriteConflict(); err != nil {
+			return err
+		} else if conflict {
+			return fmt.Errorf("cannot truncate V1 tail while %w manifest replacement conflicts with live V2 store", ErrUnresolvedV2Publication)
+		}
+		durableV2Cov := f.v2DurableCoverage.Load()
+		diskTail, diskV2Cov, err := durableV2StateOnDisk(f.datadir)
+		if err != nil {
+			return fmt.Errorf("inspect durable ancient V2 coverage before tail truncation: %w", err)
+		}
+		if diskV2Cov > durableV2Cov {
+			durableV2Cov = diskV2Cov
+		}
+		if durableV2Cov > installedV2Cov && items > installedV2Cov {
+			return fmt.Errorf("tail truncation %d exceeds installed V2 coverage %d while %w exists through %d", items, installedV2Cov, ErrUnresolvedV2Publication, durableV2Cov)
+		}
+		if diskTail > installedV2Tail {
+			return fmt.Errorf("cannot truncate V1 tail while %w tail %d exceeds installed tail %d", ErrUnresolvedV2Publication, diskTail, installedV2Tail)
+		}
+	}
+	if installedV2Cov > 0 && items > installedV2Cov {
+		return fmt.Errorf("tail truncation %d exceeds immutable V2 coverage %d", items, installedV2Cov)
+	}
+	names := f.sortedTableNames()
+	for _, kind := range names {
+		table := f.tables[kind]
+		if !table.config.prunable {
+			return fmt.Errorf("freezer table %s is not prunable", kind)
+		}
+		if items > table.items.Load() {
+			return errors.New("tail truncation above head")
+		}
 	}
 	return nil
 }
@@ -899,8 +1026,8 @@ func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig) (
 		}
 		var hdrBuf [indexEntrySize]byte
 		_, readErr := f.ReadAt(hdrBuf[:], 0)
-		_ = f.Close()
 		if readErr != nil {
+			_ = f.Close()
 			return false, readErr
 		}
 		var first indexEntry
@@ -908,22 +1035,64 @@ func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig) (
 		itemOffset := uint64(first.offset)
 		alignedIdxSize := info.idxSize - (info.idxSize % indexEntrySize)
 		if info.hasMeta && info.metaVersion == freezerTableV2 && alignedIdxSize == indexEntrySize && info.metaFlushOffset > indexEntrySize && itemOffset == 0 {
+			_ = f.Close()
 			return false, fmt.Errorf("freezer table %s has sentinel-only index while metadata flushOffset is %d", name, info.metaFlushOffset)
 		}
 		effectiveSize := alignedIdxSize
 		if info.hasMeta && info.metaVersion == freezerTableV2 && info.metaFlushOffset >= indexEntrySize && info.metaFlushOffset < effectiveSize {
 			effectiveSize = info.metaFlushOffset - (info.metaFlushOffset % indexEntrySize)
 		}
+		// Verify actual payload-backed recoverable head (walking back any dangling
+		// index entries whose target shard lacks the indexed end offset) BEFORE
+		// opening or mutating any table.
+		backedSize := effectiveSize
+		shardExt := "rdat"
+		if info.hasCompressedIdx {
+			shardExt = "cdat"
+		}
+		shardSizes := make(map[uint32]int64)
+		for backedSize > indexEntrySize {
+			var entryBuf [indexEntrySize]byte
+			if _, rErr := f.ReadAt(entryBuf[:], backedSize-indexEntrySize); rErr != nil {
+				_ = f.Close()
+				return false, rErr
+			}
+			var entry indexEntry
+			entry.unmarshalBinary(entryBuf[:])
+			shardSize, cached := shardSizes[entry.filenum]
+			if !cached {
+				shardName := fmt.Sprintf("%s.%04d.%s", name, entry.filenum, shardExt)
+				st, stErr := os.Stat(filepath.Join(cleanDir, shardName))
+				if errors.Is(stErr, os.ErrNotExist) {
+					shardSize = 0
+				} else if stErr != nil {
+					_ = f.Close()
+					return false, stErr
+				} else {
+					shardSize = st.Size()
+				}
+				shardSizes[entry.filenum] = shardSize
+			}
+			if int64(entry.offset) <= shardSize {
+				break
+			}
+			backedSize -= indexEntrySize
+		}
+		_ = f.Close()
 		durableItems := itemOffset + uint64(effectiveSize/indexEntrySize) - 1
+		backedItems := itemOffset + uint64(backedSize/indexEntrySize) - 1
 		if info.hasMeta && durableItems < info.metaVirtualTail {
 			return false, fmt.Errorf("freezer table %s recoverable head %d is below persisted virtualTail %d", name, durableItems, info.metaVirtualTail)
+		}
+		if info.hasMeta && backedItems < info.metaVirtualTail {
+			return false, fmt.Errorf("freezer table %s payload-backed recoverable head %d is below persisted virtualTail %d", name, backedItems, info.metaVirtualTail)
 		}
 		hidden := itemOffset
 		if info.hasMeta && info.metaVirtualTail > hidden {
 			hidden = info.metaVirtualTail
 		}
 		rawItems := itemOffset + uint64(alignedIdxSize/indexEntrySize) - 1
-		if durableItems > 0 || hidden > 0 {
+		if backedItems > 0 || hidden > 0 {
 			info.recoverable = true
 			anyRecoverable = true
 		}
@@ -2645,8 +2814,8 @@ func (f *Freezer) persistRepairStats(repair RepairStats) error {
 //
 // Callbacks execute while holding the freezer's exclusive writeLock, so fn must
 // not re-enter blocking or mutating Freezer methods (including Sync, Stats,
-// AncientSize, CanAppendV2Direct, CanAdvanceExpiredV2Range, TruncateHead,
-// TruncateTail, PruneTailFiles, Expire*, AdvanceExpiredV2Range,
+// AncientSize, CanAppendV2Direct, CanAdvanceExpiredV2Range, CanTruncateTail,
+// TruncateHead, TruncateTail, PruneTailFiles, Expire*, AdvanceExpiredV2Range,
 // PublishTransactionIndexRun, CompactTransactionIndex*, MigrateV2,
 // RewriteV2TransactionInfos, or Close).
 func (f *Freezer) ModifyAncients(fn func(AncientWriteOp) error) (writeSize int64, err error) {
@@ -2680,6 +2849,11 @@ func (f *Freezer) ModifyAncients(fn func(AncientWriteOp) error) (writeSize int64
 		}
 	}
 	if f.hasUnresolvedV2Publication() {
+		if conflict, err := f.hasPendingManifestRewriteConflict(); err != nil {
+			return 0, err
+		} else if conflict {
+			return 0, fmt.Errorf("%w manifest replacement blocks V1 append at head %d", ErrUnresolvedV2Publication, curHead)
+		}
 		durableCov := f.v2DurableCoverage.Load()
 		diskTail, diskCov, err := durableV2StateOnDisk(f.datadir)
 		if err != nil {
@@ -2838,6 +3012,11 @@ func (f *Freezer) TruncateHead(items uint64) (uint64, error) {
 		coverage = recorded
 	}
 	if f.hasUnresolvedV2Publication() {
+		if conflict, err := f.hasPendingManifestRewriteConflict(); err != nil {
+			return 0, err
+		} else if conflict {
+			return 0, fmt.Errorf("%w manifest replacement blocks head truncation at %d", ErrUnresolvedV2Publication, items)
+		}
 		diskTail, durableCoverage, err := durableV2StateOnDisk(f.datadir)
 		if err != nil {
 			return 0, fmt.Errorf("inspect durable ancient V2 coverage before head truncation: %w", err)
@@ -2924,6 +3103,11 @@ func (f *Freezer) truncateTailLocked(items uint64) (uint64, error) {
 	// and never let V1 virtual tail exceed nonzero installed V2 coverage.
 	installedV2Cov := f.V2Coverage()
 	if f.hasUnresolvedV2Publication() {
+		if conflict, err := f.hasPendingManifestRewriteConflict(); err != nil {
+			return 0, err
+		} else if conflict {
+			return 0, fmt.Errorf("cannot truncate V1 tail while %w manifest replacement conflicts with live V2 store", ErrUnresolvedV2Publication)
+		}
 		durableV2Cov := f.v2DurableCoverage.Load()
 		diskTail, diskV2Cov, err := durableV2StateOnDisk(f.datadir)
 		if err != nil {
@@ -2935,7 +3119,7 @@ func (f *Freezer) truncateTailLocked(items uint64) (uint64, error) {
 		}
 		if durableV2Cov > installedV2Cov {
 			if items > installedV2Cov {
-				return 0, fmt.Errorf("tail truncation %d exceeds installed V2 coverage %d while unresolved V2 publication exists through %d", items, installedV2Cov, durableV2Cov)
+				return 0, fmt.Errorf("tail truncation %d exceeds installed V2 coverage %d while %w exists through %d", items, installedV2Cov, ErrUnresolvedV2Publication, durableV2Cov)
 			}
 		} else if diskTail <= f.V2Tail() {
 			f.clearPendingV2Publication()
@@ -3051,6 +3235,11 @@ func (f *Freezer) expireV2TailLocked(targetTail uint64) (uint64, uint64, int, er
 	}
 	var unresolvedDiskTail uint64
 	if f.hasUnresolvedV2Publication() {
+		if conflict, err := f.hasPendingManifestRewriteConflict(); err != nil {
+			return 0, 0, 0, err
+		} else if conflict {
+			return 0, 0, 0, fmt.Errorf("cannot expire V2 tail while %w manifest replacement conflicts with live V2 store", ErrUnresolvedV2Publication)
+		}
 		installedCov := f.V2Coverage()
 		durableCov := f.v2DurableCoverage.Load()
 		diskTail, diskCov, err := durableV2StateOnDisk(f.datadir)
@@ -3062,7 +3251,7 @@ func (f *Freezer) expireV2TailLocked(targetTail uint64) (uint64, uint64, int, er
 			f.recordDurableV2Coverage(diskCov)
 		}
 		if durableCov > installedCov {
-			return 0, 0, 0, fmt.Errorf("cannot expire V2 tail while unresolved V2 publication exists through %d (installed %d)", durableCov, installedCov)
+			return 0, 0, 0, fmt.Errorf("cannot expire V2 tail while %w exists through %d (installed %d)", ErrUnresolvedV2Publication, durableCov, installedCov)
 		}
 		unresolvedDiskTail = diskTail
 		if diskTail <= f.V2Tail() {
@@ -3115,6 +3304,7 @@ func (f *Freezer) expireV2TailLocked(targetTail uint64) (uint64, uint64, int, er
 		f.v2PendingTailAdvance = false
 		f.v2PendingTailAdvanceFrom = 0
 		f.v2PendingTailAdvanceTo = 0
+		f.v2PendingManifestRewrite = false
 		f.v2PublishPending.Store(false)
 	}
 	f.v2Mu.Unlock()
@@ -3160,6 +3350,11 @@ func (f *Freezer) AdvanceExpiredV2Range(from, to uint64) error {
 		return fmt.Errorf("ancient V2: expired range [%d,%d) must be non-empty", from, to)
 	}
 	if f.hasUnresolvedV2Publication() {
+		if conflict, err := f.hasPendingManifestRewriteConflict(); err != nil {
+			return err
+		} else if conflict {
+			return fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while %w manifest replacement conflicts with live V2 store", from, to, ErrUnresolvedV2Publication)
+		}
 		installedCov := f.V2Coverage()
 		installedTail := f.V2Tail()
 		base := filepath.Join(f.datadir, "v2")
@@ -3205,11 +3400,14 @@ func (f *Freezer) AdvanceExpiredV2Range(from, to uint64) error {
 				f.v2Mu.Lock()
 				store.tail = to
 				store.coverage = to
-				f.v2Tail.Store(to)
+				// Publish head strictly before v2Tail so lock-free readers
+				// never observe V2Tail() > Ancients().
 				f.head.Store(to)
+				f.v2Tail.Store(to)
 				f.v2PendingTailAdvance = false
 				f.v2PendingTailAdvanceFrom = 0
 				f.v2PendingTailAdvanceTo = 0
+				f.v2PendingManifestRewrite = false
 				f.v2PublishPending.Store(false)
 				f.v2Mu.Unlock()
 				f.mutationGeneration.Add(1)
@@ -3242,12 +3440,19 @@ func (f *Freezer) AdvanceExpiredV2Range(from, to uint64) error {
 				return fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while %w exists through %d (installed %d)", from, to, ErrUnresolvedV2Publication, durableCov, installedCov)
 			}
 			if diskTail > installedTail {
-				return fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while %w tail %d exceeds installed tail %d", from, to, ErrUnresolvedV2Publication, diskTail, installedTail)
+				// If a prior retained-prefix expiry ending at from == installedCov
+				// failed post-rename (diskTail <= from), keep v2PublishPending
+				// armed so expireV2TailLocked(from) below finishes installing it
+				// before advancing [from, to).
+				if !(from == installedCov && diskTail <= from) {
+					return fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while %w tail %d exceeds installed tail %d", from, to, ErrUnresolvedV2Publication, diskTail, installedTail)
+				}
+			} else {
+				if !f.canAppendV2DirectLocked(from) {
+					return fmt.Errorf("ancient V2: direct expiry at %d requires a fully reclaimed V1 suffix at coverage %d", from, installedCov)
+				}
+				f.clearPendingV2Publication()
 			}
-			if !f.canAppendV2DirectLocked(from) {
-				return fmt.Errorf("ancient V2: direct expiry at %d requires a fully reclaimed V1 suffix at coverage %d", from, installedCov)
-			}
-			f.clearPendingV2Publication()
 		}
 	}
 	if !f.canAppendV2DirectLocked(from) {
@@ -3285,11 +3490,14 @@ func (f *Freezer) AdvanceExpiredV2Range(from, to uint64) error {
 	f.v2Mu.Lock()
 	store.tail = to
 	store.coverage = to
-	f.v2Tail.Store(to)
+	// Publish head strictly before v2Tail so lock-free readers never observe
+	// V2Tail() > Ancients().
 	f.head.Store(to)
+	f.v2Tail.Store(to)
 	f.v2PendingTailAdvance = false
 	f.v2PendingTailAdvanceFrom = 0
 	f.v2PendingTailAdvanceTo = 0
+	f.v2PendingManifestRewrite = false
 	f.v2PublishPending.Store(false)
 	f.v2Mu.Unlock()
 	f.mutationGeneration.Add(1)
@@ -3495,6 +3703,18 @@ func (f *Freezer) repair() error {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	// Reject impossible cross-table head/tail bounds and destructive markerless
+	// truncation to 0 BEFORE mutating any table.
+	if head < prunedTail {
+		return fmt.Errorf("freezer repair impossible: minimum table head %d is below maximum hidden tail %d", head, prunedTail)
+	}
+	if !f.v1FamilyPersisted && !hasPendingBatch && head == 0 {
+		for _, kind := range names {
+			if n := f.tables[kind].items.Load(); n > 0 {
+				return fmt.Errorf("markerless legacy freezer repair refuses to truncate non-empty table %s (%d items) to 0", kind, n)
+			}
+		}
+	}
 	// Reject incompatible pruning configuration BEFORE mutating any table so
 	// writable reopen returns an ordinary error instead of panicking mid-repair.
 	for _, kind := range names {

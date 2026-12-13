@@ -107,7 +107,8 @@ type V2MigrationOptions struct {
 	// (MigrateV2, RewriteV2TransactionInfos, TruncateHead, TruncateTail,
 	// Expire*, AdvanceExpiredV2Range, Close), and in direct mode must not invoke
 	// any blocking Freezer methods that acquire writeLock (including Stats,
-	// V1Tail, CanAppendV2Direct, CanAdvanceExpiredV2Range, AncientSize).
+	// V1Tail, CanAppendV2Direct, CanAdvanceExpiredV2Range, CanTruncateTail,
+	// AncientSize).
 	BeforeTransactionIndexPublish func() error
 }
 
@@ -846,6 +847,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 			f.v2PendingTailAdvance = false
 			f.v2PendingTailAdvanceFrom = 0
 			f.v2PendingTailAdvanceTo = 0
+			f.v2PendingManifestRewrite = false
 			f.v2PublishPending.Store(false)
 			f.v2Mu.Unlock()
 			return nil
@@ -1276,6 +1278,11 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 	)
 	installedTail := f.V2Tail()
 	if f.hasUnresolvedV2Publication() {
+		if conflict, err := f.hasPendingManifestRewriteConflict(); err != nil {
+			return start, err
+		} else if conflict {
+			return start, fmt.Errorf("ancient V2: %w tx_infos manifest replacement must be reconciled before migration", ErrUnresolvedV2Publication)
+		}
 		var err error
 		diskTail, durableCoverage, err = durableV2StateOnDisk(f.datadir)
 		if err != nil {
@@ -1370,6 +1377,7 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 		f.v2PendingTailAdvance = false
 		f.v2PendingTailAdvanceFrom = 0
 		f.v2PendingTailAdvanceTo = 0
+		f.v2PendingManifestRewrite = false
 		f.v2PublishPending.Store(false)
 		f.v2Mu.Unlock()
 		return nil
@@ -1400,6 +1408,11 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 	if !f.canAppendV2DirectLocked(start) {
 		return start, false, fmt.Errorf("ancient V2: direct append at %d requires a fully reclaimed V1 suffix", start)
 	}
+	if conflict, err := f.hasPendingManifestRewriteConflict(); err != nil {
+		return start, false, err
+	} else if conflict {
+		return start, false, fmt.Errorf("ancient V2: %w tx_infos manifest replacement must be reconciled before direct migration", ErrUnresolvedV2Publication)
+	}
 	installedTail := f.V2Tail()
 	// Discover any disk-ahead published V2 coverage AND tail independently of
 	// the caller's requested SegmentBlocks so retrying with a changed segment
@@ -1420,10 +1433,10 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 	}
 	expectedEnd := start + options.SegmentBlocks
 	if expectedEnd < start || options.SourceHead < expectedEnd {
-		return start, false, fmt.Errorf("ancient V2: disk-ahead direct coverage %d conflicts with requested direct segment [%d,%d) (source head %d)", durableCoverage, start, expectedEnd, options.SourceHead)
+		return start, false, fmt.Errorf("ancient V2: %w coverage %d conflicts with requested direct segment [%d,%d) (source head %d)", ErrUnresolvedV2Publication, durableCoverage, start, expectedEnd, options.SourceHead)
 	}
 	if durableCoverage != expectedEnd {
-		return start, false, fmt.Errorf("ancient V2: disk-ahead direct coverage %d conflicts with requested direct segment [%d,%d)", durableCoverage, start, expectedEnd)
+		return start, false, fmt.Errorf("ancient V2: %w coverage %d conflicts with requested direct segment [%d,%d)", ErrUnresolvedV2Publication, durableCoverage, start, expectedEnd)
 	}
 	if _, statErr := os.Stat(filepath.Join(f.datadir, "v2", "manifests", v2ManifestName(start, options.SegmentBlocks))); statErr != nil {
 		return start, false, fmt.Errorf("recover published ancient V2 manifest [%d,%d): %w", start, expectedEnd, statErr)
@@ -1439,7 +1452,7 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 	if newStore.tail != installedTail {
 		gotTail := newStore.tail
 		_ = newStore.Close()
-		return start, false, fmt.Errorf("recover published ancient V2 tail %d conflicts with installed tail %d", gotTail, installedTail)
+		return start, false, fmt.Errorf("ancient V2: %w tail %d conflicts with installed tail %d", ErrUnresolvedV2Publication, gotTail, installedTail)
 	}
 	if newStore.coverage != expectedEnd {
 		gotCov := newStore.coverage
@@ -1466,11 +1479,14 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 	f.v2Mu.Lock()
 	oldStore, oldIndex := f.v2, f.txIndex
 	f.v2, f.txIndex = newStore, newIndex
-	f.v2Tail.Store(newStore.tail)
+	// Publish head strictly before v2Tail so lock-free readers never observe
+	// V2Tail() > Ancients().
 	f.head.Store(expectedEnd)
+	f.v2Tail.Store(newStore.tail)
 	f.v2PendingTailAdvance = false
 	f.v2PendingTailAdvanceFrom = 0
 	f.v2PendingTailAdvanceTo = 0
+	f.v2PendingManifestRewrite = false
 	f.v2PublishPending.Store(false)
 	f.v2Mu.Unlock()
 	if oldIndex != nil {

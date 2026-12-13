@@ -92,6 +92,9 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 		if err != nil {
 			return fmt.Errorf("ancient V2 tx_infos rewrite: inspect V2 tail state: %w", err)
 		}
+		if installedTail > 0 && !hasTail {
+			return fmt.Errorf("ancient V2 tx_infos rewrite: missing persisted V2 tail state for installed tail %d", installedTail)
+		}
 		if hasTail && (tailState.Tail != installedTail || tailState.Head > installedCov) {
 			return fmt.Errorf("ancient V2 tx_infos rewrite: %w tail state [%d,%d) conflicts with live [%d,%d)", ErrUnresolvedV2Publication, tailState.Tail, tailState.Head, installedTail, installedCov)
 		}
@@ -184,23 +187,36 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 			segmentRemoved uint64
 			segmentChanged bool
 		)
-		if err := func() error {
+		// Acquire leaf v2Mu.RLock ONLY around source reads (never across
+		// externally supplied Observe, Transform, or Progress callbacks) so
+		// callbacks calling read-only Freezer queries cannot participate in a
+		// v2Mu.RLock <-> writeLock lock-order inversion.
+		readSourcePair := func(number uint64) ([]byte, []byte, error) {
 			f.v2Mu.RLock()
-			defer f.v2Mu.RUnlock()
 			source := f.v2
 			if source == nil || source.coverage < manifest.Start+manifest.Count {
-				return fmt.Errorf("ancient V2 store does not cover manifest [%d,%d)", manifest.Start, manifest.Start+manifest.Count)
+				f.v2Mu.RUnlock()
+				return nil, nil, fmt.Errorf("ancient V2 store does not cover manifest [%d,%d)", manifest.Start, manifest.Start+manifest.Count)
 			}
+			txInfo, err := source.read("tx_infos", number)
+			if err != nil {
+				f.v2Mu.RUnlock()
+				return nil, nil, err
+			}
+			body, err := source.read("bodies", number)
+			f.v2Mu.RUnlock()
+			if err != nil {
+				return nil, nil, err
+			}
+			return txInfo, body, nil
+		}
+		if err := func() error {
 			lastProgress := time.Now()
 			for number := manifest.Start; number < manifest.Start+manifest.Count; number++ {
 				if err := options.Context.Err(); err != nil {
 					return err
 				}
-				txInfo, err := source.read("tx_infos", number)
-				if err != nil {
-					return fmt.Errorf("audit ancient V2 tx_infos segment %d row %d: %w", manifest.Start, number, err)
-				}
-				body, err := source.read("bodies", number)
+				txInfo, body, err := readSourcePair(number)
 				if err != nil {
 					return fmt.Errorf("audit ancient V2 tx_infos segment %d row %d: %w", manifest.Start, number, err)
 				}
@@ -269,27 +285,10 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 		newName := strings.TrimSuffix(v2SegmentName(manifest.Start, manifest.Count), ".gtv2") + "-txidless.gtv2"
 		newPath := filepath.Join(base, "tx_infos", newName)
 		err = func() error {
-			f.v2Mu.RLock()
-			defer f.v2Mu.RUnlock()
-			source := f.v2
-			if source == nil || source.coverage < manifest.Start+manifest.Count {
-				return fmt.Errorf("ancient V2 store does not cover manifest [%d,%d)", manifest.Start, manifest.Start+manifest.Count)
-			}
-			readSource := func(number uint64) ([]byte, []byte, error) {
-				txInfo, err := source.read("tx_infos", number)
-				if err != nil {
-					return nil, nil, err
-				}
-				body, err := source.read("bodies", number)
-				if err != nil {
-					return nil, nil, err
-				}
-				return txInfo, body, nil
-			}
 			lastProgress := time.Now()
 			var writeRows uint64
 			readTransformed := func(number uint64) ([]byte, error) {
-				txInfo, body, err := readSource(number)
+				txInfo, body, err := readSourcePair(number)
 				if err != nil {
 					return nil, err
 				}
@@ -310,7 +309,7 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 				return err
 			}
 			return verifyV2Segment(options.Context, newPath, "tx_infos", manifest.Start, manifest.Count, func(number uint64) ([]byte, error) {
-				txInfo, body, readErr := readSource(number)
+				txInfo, body, readErr := readSourcePair(number)
 				if readErr != nil {
 					return nil, readErr
 				}
@@ -339,7 +338,7 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 			if err := checkPersistedTailConsistent(); err != nil {
 				return err
 			}
-			f.v2PublishPending.Store(true)
+			f.setPendingManifestRewrite()
 			if err := publishV2Manifest(base, manifest); err != nil {
 				f.v2OrphanTempsDirty.Store(true)
 				return fmt.Errorf("publish rewritten ancient V2 manifest %d: %w", manifest.Start, err)

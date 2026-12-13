@@ -2202,6 +2202,10 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 			}
 		}
 	}
+	var (
+		stageAheadPrecheckedCap uint64
+		hasStageAheadPrechecked bool
+	)
 	if r.blockExpiryEnabled() {
 		var freezerTail uint64
 		if store, ok := r.freezer.(BlockExpiryStore); ok {
@@ -2231,12 +2235,15 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 		// Validate direct-V2 head alignment and any stage-ahead direct-expiry
 		// prerequisites BEFORE reconcilePendingV2Expiry / expireRetainedAncient
 		// can mutate hot rows or ancient segments.
-		if preflightErr := r.preflightDirectExpiryState(freezeFromN, uint64(solid), finishStage, hasFinishStage); preflightErr != nil {
+		var preflightErr error
+		stageAheadPrecheckedCap, hasStageAheadPrechecked, preflightErr = r.preflightDirectExpiryState(freezeFromN, uint64(solid), finishStage, hasFinishStage)
+		if preflightErr != nil {
 			r.blockExpiryErrors.Add(1)
 			return 0, preflightErr
 		}
 		var deferPendingExpiry func() bool
 		if store, ok := r.freezer.(BlockExpiryStore); ok {
+			tailBeforeReconcile := store.V2Tail()
 			deferPendingExpiry = func() bool {
 				return r.canResolvePendingExpiryInThisPass(store, freezeFromN, uint64(solid), freezeTo, hasStage, stageTail)
 			}
@@ -2245,6 +2252,9 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 					r.blockExpiryErrors.Add(1)
 				}
 				return 0, err
+			}
+			if store.V2Tail() != tailBeforeReconcile {
+				hasStageAheadPrechecked = false
 			}
 			if freezerTail > 0 {
 				if !hasStage || stageTail < freezerTail {
@@ -2274,7 +2284,8 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 				}
 			}
 		}
-		if _, expErr := r.expireRetainedAncientWithDefer(uint64(solid), freezeTo, deferPendingExpiry); expErr != nil {
+		if expiredRetained, expErr := r.expireRetainedAncientWithDefer(uint64(solid), freezeTo, deferPendingExpiry); expErr != nil {
+			hasStageAheadPrechecked = false
 			if errors.Is(expErr, rawdbfreezer.ErrUnresolvedV2Publication) && r.canDeferExpiryForDirectRecovery(freezeFromN, freezeTo) {
 				log.Warn("Deferring retained block expiry until unresolved direct V2 publication is recovered", "from", freezeFromN, "err", expErr)
 			} else {
@@ -2283,6 +2294,8 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 				}
 				return 0, expErr
 			}
+		} else if expiredRetained > 0 {
+			hasStageAheadPrechecked = false
 		}
 	}
 	if freezeFromN > 0 {
@@ -2311,7 +2324,7 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 	directAppender, directLayout := r.freezer.(V2DirectAppender)
 	directLayout = directLayout && directAppender.CanAppendV2Direct(freezeFromN)
 	if directLayout {
-		expired, handled, expErr := r.reconcileStageAheadDirectExpiry(freezeFromN, uint64(solid), finishStage, hasFinishStage)
+		expired, handled, expErr := r.reconcileStageAheadDirectExpiryWithPrecheck(freezeFromN, uint64(solid), finishStage, hasFinishStage, stageAheadPrecheckedCap, hasStageAheadPrechecked)
 		if expErr != nil {
 			if !errors.Is(expErr, errRunnerStopping) {
 				r.blockExpiryErrors.Add(1)

@@ -166,7 +166,7 @@ func (batch *freezerTableBatch) appendItem(data []byte) error {
 		}
 		itemOffset = batch.t.headBytes + int64(len(batch.dataBuffer))
 	}
-	if itemOffset > 0 && itemOffset+itemSize > int64(batch.t.maxFileSize) {
+	if itemSize > 0 && itemOffset > 0 && itemOffset+itemSize > int64(batch.t.maxFileSize) {
 		// It doesn't fit in the non-empty head shard, go to next file first.
 		if (len(batch.dataBuffer) > 0 || len(batch.indexBuffer) > 0) && batch.beforeEagerCommit != nil {
 			if err := batch.beforeEagerCommit(); err != nil {
