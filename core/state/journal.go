@@ -957,11 +957,22 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 	revertedShielded := false
 	checkShielded := s.shieldedBest.valid
 	hasVersioned := s.transactionVersionedReader != nil
+	type noJournalKVKey struct {
+		addr   tcommon.Address
+		mapKey string
+	}
+	trackNoJournalAcc := (len(s.domainChangeNoJournalAccounts) > 0 && s.domainChangeNoJournalAccounts[len(s.domainChangeNoJournalAccounts)-1].journalPos > to) ||
+		(len(s.domainStageRetainedNoJournalAccounts) > 0 && s.domainStageRetainedNoJournalAccounts[len(s.domainStageRetainedNoJournalAccounts)-1].journalPos > to)
+	trackNoJournalKV := (len(s.domainChangeNoJournalKVs) > 0 && s.domainChangeNoJournalKVs[len(s.domainChangeNoJournalKVs)-1].journalPos > to) ||
+		(len(s.domainStageRetainedNoJournalKVs) > 0 && s.domainStageRetainedNoJournalKVs[len(s.domainStageRetainedNoJournalKVs)-1].journalPos > to)
 	var (
 		versionedRevertedAddrs     map[tcommon.Address]struct{}
 		clearAllStorageCheckedAddr map[tcommon.Address]struct{}
 		revertedDurableAbsentAddrs map[tcommon.Address]struct{}
 		revertedMetaAddrs          map[tcommon.Address]struct{}
+		minAccUndoIdx              map[tcommon.Address]int
+		minKVUndoIdx               map[noJournalKVKey]int
+		minKVResetUndoIdx          map[tcommon.Address]int
 	)
 	for i := len(j.entries) - 1; i >= to; i-- {
 		entry := j.entries[i]
@@ -1073,6 +1084,89 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 				}
 			}
 		}
+		// R18-P2-03 / R18-P3-04: Track the earliest undone journal index per
+		// account / KV key ONLY when at least one no-journal touch lies past
+		// the rollback target `to` (strict O(1) fast path otherwise).
+		if trackNoJournalAcc || trackNoJournalKV {
+			switch e := entry.(type) {
+			case accountChange:
+				if trackNoJournalAcc {
+					if minAccUndoIdx == nil {
+						minAccUndoIdx = make(map[tcommon.Address]int, 2)
+					}
+					minAccUndoIdx[e.address] = i
+				}
+				if trackNoJournalKV && e.prev == nil {
+					if minKVResetUndoIdx == nil {
+						minKVResetUndoIdx = make(map[tcommon.Address]int, 2)
+					}
+					minKVResetUndoIdx[e.address] = i
+				}
+			case *accountChange:
+				if e != nil {
+					if trackNoJournalAcc {
+						if minAccUndoIdx == nil {
+							minAccUndoIdx = make(map[tcommon.Address]int, 2)
+						}
+						minAccUndoIdx[e.address] = i
+					}
+					if trackNoJournalKV && e.prev == nil {
+						if minKVResetUndoIdx == nil {
+							minKVResetUndoIdx = make(map[tcommon.Address]int, 2)
+						}
+						minKVResetUndoIdx[e.address] = i
+					}
+				}
+			case *accountScalarChange:
+				if e != nil && trackNoJournalAcc {
+					if minAccUndoIdx == nil {
+						minAccUndoIdx = make(map[tcommon.Address]int, 2)
+					}
+					minAccUndoIdx[e.address] = i
+				}
+			case hiddenObjectDisplaceChange:
+				if trackNoJournalAcc {
+					if minAccUndoIdx == nil {
+						minAccUndoIdx = make(map[tcommon.Address]int, 2)
+					}
+					minAccUndoIdx[e.address] = i
+				}
+				if trackNoJournalKV {
+					if minKVResetUndoIdx == nil {
+						minKVResetUndoIdx = make(map[tcommon.Address]int, 2)
+					}
+					minKVResetUndoIdx[e.address] = i
+				}
+			case kvChange:
+				if trackNoJournalKV {
+					if minKVUndoIdx == nil {
+						minKVUndoIdx = make(map[noJournalKVKey]int, 2)
+					}
+					minKVUndoIdx[noJournalKVKey{addr: e.address, mapKey: e.mapKey}] = i
+				}
+			case *kvChange:
+				if e != nil && trackNoJournalKV {
+					if minKVUndoIdx == nil {
+						minKVUndoIdx = make(map[noJournalKVKey]int, 2)
+					}
+					minKVUndoIdx[noJournalKVKey{addr: e.address, mapKey: e.mapKey}] = i
+				}
+			case contractMetadataKVChange:
+				if trackNoJournalKV {
+					if minKVUndoIdx == nil {
+						minKVUndoIdx = make(map[noJournalKVKey]int, 2)
+					}
+					minKVUndoIdx[noJournalKVKey{addr: e.address, mapKey: e.mapKey}] = i
+				}
+			case kvResetChange:
+				if trackNoJournalKV {
+					if minKVResetUndoIdx == nil {
+						minKVResetUndoIdx = make(map[tcommon.Address]int, 2)
+					}
+					minKVResetUndoIdx[e.address] = i
+				}
+			}
+		}
 		entry.revert(s.stateObjects, s.witnesses)
 		switch e := entry.(type) {
 		case codeChange:
@@ -1126,6 +1220,67 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 		j.entries[i] = nil
 	}
 	j.entries = j.entries[:to]
+	if trackNoJournalAcc {
+		compactAcc := func(src []accountFinalDomainTouch) []accountFinalDomainTouch {
+			n := len(src)
+			if n == 0 || src[n-1].journalPos <= to {
+				return src
+			}
+			start := n
+			for start > 0 && src[start-1].journalPos > to {
+				s.noJournalRevertVisits++
+				start--
+			}
+			dst := start
+			for i := start; i < n; i++ {
+				item := src[i]
+				if minIdx, undone := minAccUndoIdx[item.address]; undone && minIdx < item.journalPos {
+					continue
+				}
+				item.journalPos = to
+				src[dst] = item
+				dst++
+			}
+			if dst < n {
+				clear(src[dst:n])
+			}
+			return src[:dst]
+		}
+		s.domainChangeNoJournalAccounts = compactAcc(s.domainChangeNoJournalAccounts)
+		s.domainStageRetainedNoJournalAccounts = compactAcc(s.domainStageRetainedNoJournalAccounts)
+	}
+	if trackNoJournalKV {
+		compactKV := func(src []kvFinalDomainTouch) []kvFinalDomainTouch {
+			n := len(src)
+			if n == 0 || src[n-1].journalPos <= to {
+				return src
+			}
+			start := n
+			for start > 0 && src[start-1].journalPos > to {
+				s.noJournalRevertVisits++
+				start--
+			}
+			dst := start
+			for i := start; i < n; i++ {
+				item := src[i]
+				if minIdx, undone := minKVResetUndoIdx[item.change.address]; undone && minIdx < item.journalPos {
+					continue
+				}
+				if minIdx, undone := minKVUndoIdx[noJournalKVKey{addr: item.change.address, mapKey: item.change.mapKey}]; undone && minIdx < item.journalPos {
+					continue
+				}
+				item.journalPos = to
+				src[dst] = item
+				dst++
+			}
+			if dst < n {
+				clear(src[dst:n])
+			}
+			return src[:dst]
+		}
+		s.domainChangeNoJournalKVs = compactKV(s.domainChangeNoJournalKVs)
+		s.domainStageRetainedNoJournalKVs = compactKV(s.domainStageRetainedNoJournalKVs)
+	}
 	if len(clearAllStorageCheckedAddr) > 0 && len(s.transactionVersionedStorageChecked) > 0 {
 		s.versionedStorageCheckedFullScans++
 		for k := range s.transactionVersionedStorageChecked {

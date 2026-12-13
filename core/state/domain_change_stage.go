@@ -36,12 +36,16 @@ func (s *StateDB) BeginDomainChangeStageWithConfig(writer ethdb.KeyValueWriter, 
 	if txRange.EndTxNum < txRange.BeginTxNum {
 		return nil, fmt.Errorf("state domain change stage: invalid tx range for block %d: [%d,%d]", txRange.BlockNum, txRange.BeginTxNum, txRange.EndTxNum)
 	}
-	hasSurvivingWork := s.journal.length() > 0 || len(s.domainChangeNoJournalAccounts) > 0 || len(s.domainChangeNoJournalKVs) > 0
+	hasSurvivingWork := s.journal.length() > 0 || len(s.domainChangeNoJournalAccounts) > 0 || len(s.domainChangeNoJournalKVs) > 0 ||
+		len(s.domainStageRetainedNoJournalAccounts) > 0 || len(s.domainStageRetainedNoJournalKVs) > 0
 	if (s.domainCaptureRevertedPastAccepted || s.changeSet.revertedPastAccepted) && hasSurvivingWork {
 		return nil, fmt.Errorf("state domain change stage: cannot start implicit stage after snapshot revert below accepted mark %d with surviving work; use BeginDomainChangeStageFromMark", s.domainCaptureRevertedAcceptedMark)
 	}
 	if s.domainCaptureReconstructPending || s.changeSet.reconstructPrefixPending {
 		return nil, fmt.Errorf("state domain change stage: cannot start implicit stage while reconstructed journal prefix starting at mark %d remains un-flushed; flush existing capture or use BeginDomainChangeStageFromMark", s.domainCaptureReconstructStartMark)
+	}
+	if s.domainCaptureHasUnpublishedStage && hasSurvivingWork {
+		return nil, fmt.Errorf("state domain change stage: cannot start implicit stage while unpublished buffered changes starting at mark %d remain un-flushed; publish existing stage or use BeginDomainChangeStageFromMark", s.domainCaptureUnpublishedStageStartMark)
 	}
 	s.BeginDomainChangeJournalCapture(writer, txRange.BlockNum, tcommon.Hash(txRange.BlockHash), txRange.BeginTxNum, txRange.EndTxNum)
 	return &DomainChangeStage{
@@ -66,7 +70,7 @@ func (s *StateDB) BeginDomainChangeStageFromMarkWithConfig(writer ethdb.KeyValue
 	if txRange.EndTxNum < txRange.BeginTxNum {
 		return nil, fmt.Errorf("state domain change stage: invalid tx range for block %d: [%d,%d]", txRange.BlockNum, txRange.BeginTxNum, txRange.EndTxNum)
 	}
-	if err := s.BeginDomainChangeJournalCaptureFromMark(writer, txRange.BlockNum, tcommon.Hash(txRange.BlockHash), txRange.BeginTxNum, txRange.EndTxNum, startMark); err != nil {
+	if err := s.beginDomainChangeJournalCaptureFromMarkInternal(writer, txRange.BlockNum, tcommon.Hash(txRange.BlockHash), txRange.BeginTxNum, txRange.EndTxNum, startMark, true, cfg.WriteBlock != nil); err != nil {
 		return nil, err
 	}
 	return &DomainChangeStage{
@@ -125,24 +129,46 @@ func (s *DomainChangeStage) FlushFinal() error {
 	if err := s.collectPending(s.state.changeSet.journalMark, s.tx.EndTxNum); err != nil {
 		return err
 	}
+	isPacked := false
+	if runner, ok := s.publisher.(StateDomainChangeRunner); ok {
+		isPacked = runner.cfg.WriteBlock != nil
+	} else if _, ok := s.publisher.(StateDomainChangeBlockPublisher); ok {
+		isPacked = true
+	}
 	if len(s.pending) == 0 {
 		s.state.domainCaptureHasUnpublishedStage = false
 		s.state.domainCaptureUnpublishedStageStartMark = 0
+		s.state.domainCaptureUnpublishedStageEpoch = 0
+		s.state.clearStageRetainedNoJournalTouches()
+		s.state.recordDomainPublishCheckpoint(isPacked, false, nil)
 		return nil
 	}
 	if s.publisher == nil {
 		return fmt.Errorf("state domain change stage: nil publisher")
 	}
+	rowsToPublish := s.pending
+	if isPacked && s.state.domainPublishCheckpoint.valid && s.state.domainPublishCheckpoint.packedBlock &&
+		s.state.domainPublishCheckpoint.blockNum == s.tx.BlockNum &&
+		s.state.domainPublishCheckpoint.blockHash == tcommon.Hash(s.tx.BlockHash) &&
+		len(s.state.domainPublishCheckpoint.packedRows) > 0 {
+		combined := make([]*rawdb.StateDomainChange, 0, len(s.state.domainPublishCheckpoint.packedRows)+len(s.pending))
+		combined = append(combined, s.state.domainPublishCheckpoint.packedRows...)
+		combined = append(combined, s.pending...)
+		rowsToPublish = combined
+	}
 	if publisher, ok := s.publisher.(StateDomainChangeBlockPublisher); ok {
-		if err := publisher.PublishStateDomainChangeBlock(s.pending); err != nil {
+		if err := publisher.PublishStateDomainChangeBlock(rowsToPublish); err != nil {
 			return err
 		}
-	} else if err := s.publisher.PublishStateDomainChanges(s.pending); err != nil {
+	} else if err := s.publisher.PublishStateDomainChanges(rowsToPublish); err != nil {
 		return err
 	}
 	s.pending = nil
 	s.state.domainCaptureHasUnpublishedStage = false
 	s.state.domainCaptureUnpublishedStageStartMark = 0
+	s.state.domainCaptureUnpublishedStageEpoch = 0
+	s.state.clearStageRetainedNoJournalTouches()
+	s.state.recordDomainPublishCheckpoint(isPacked, true, rowsToPublish)
 	return nil
 }
 
@@ -165,9 +191,22 @@ func (s *DomainChangeStage) CollectFinal() ([]*rawdb.StateDomainChange, StateDom
 		return nil, StateDomainChangePublicationConfig{}, nil, false, nil
 	}
 	changes := s.pending
+	if runner.cfg.WriteBlock != nil && len(changes) > 0 &&
+		s.state.domainPublishCheckpoint.valid && s.state.domainPublishCheckpoint.packedBlock &&
+		s.state.domainPublishCheckpoint.blockNum == s.tx.BlockNum &&
+		s.state.domainPublishCheckpoint.blockHash == tcommon.Hash(s.tx.BlockHash) &&
+		len(s.state.domainPublishCheckpoint.packedRows) > 0 {
+		combined := make([]*rawdb.StateDomainChange, 0, len(s.state.domainPublishCheckpoint.packedRows)+len(changes))
+		combined = append(combined, s.state.domainPublishCheckpoint.packedRows...)
+		combined = append(combined, changes...)
+		changes = combined
+	}
 	s.pending = nil
 	s.state.domainCaptureHasUnpublishedStage = false
 	s.state.domainCaptureUnpublishedStageStartMark = 0
+	s.state.domainCaptureUnpublishedStageEpoch = 0
+	s.state.clearStageRetainedNoJournalTouches()
+	s.state.domainPublishCheckpoint = domainCapturePublishCheckpoint{}
 	arena := s.state.detachDomainChangeArena()
 	var release func()
 	if arena != nil {
@@ -193,12 +232,21 @@ func (s *DomainChangeStage) collectPending(mark int, txNum uint64) error {
 		return err
 	}
 	s.pending = pending
+	if len(s.pending) > origLen {
+		if len(s.state.domainChangeNoJournalAccounts) > 0 {
+			s.state.domainStageRetainedNoJournalAccounts = append(s.state.domainStageRetainedNoJournalAccounts, s.state.domainChangeNoJournalAccounts...)
+		}
+		if len(s.state.domainChangeNoJournalKVs) > 0 {
+			s.state.domainStageRetainedNoJournalKVs = append(s.state.domainStageRetainedNoJournalKVs, s.state.domainChangeNoJournalKVs...)
+		}
+	}
 	s.state.finishDomainChangeFlush()
-	if len(s.pending) > 0 {
+	if len(s.pending) > origLen {
 		if !s.state.domainCaptureHasUnpublishedStage || mark < s.state.domainCaptureUnpublishedStageStartMark {
 			s.state.domainCaptureHasUnpublishedStage = true
 			s.state.domainCaptureUnpublishedStageStartMark = mark
 		}
+		s.state.domainCaptureUnpublishedStageEpoch = s.captureEpoch
 	}
 	return nil
 }

@@ -2832,7 +2832,7 @@ func (s *StateDB) setAccountKVResolved(obj *stateObject, domain kvdomains.KVDoma
 	s.recordAccountKVWrite(obj.address, domain, key)
 	if journal {
 		s.appendAccountKVJournalChange(obj, domain, key, mk, dirty, prevDirty, prevValue, prevExists, prevLoaded)
-	} else if (s.changeSet.enabled && !s.changeSet.captureAtCommit) || s.domainCaptureRevertedPastAccepted || s.domainCaptureReconstructPending {
+	} else if s.mustRecordReplayableTemporalHistory() {
 		s.domainChangeNoJournalKVs = append(s.domainChangeNoJournalKVs, kvFinalDomainTouch{
 			journalPos: s.journal.length(),
 			change:     kvChange{address: obj.address, mapKey: mk, hadEntry: dirty, prevEntry: prevDirty},

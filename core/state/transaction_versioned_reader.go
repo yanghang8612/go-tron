@@ -1137,20 +1137,51 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 	type pendingRollbackPreimage struct {
 		idx                 int
 		shiftedByExplicitRB bool
+		hadExplicitBefore   bool
 	}
-	var rollbackTaggedPreimages map[tcommon.Address][]pendingRollbackPreimage
+	var (
+		rollbackTaggedPreimages  map[tcommon.Address][]pendingRollbackPreimage
+		sawExplicitCreateOrReset map[tcommon.Address]bool
+		firstPreJournalExplicit  map[tcommon.Address]bool
+	)
+	recordFirstPreJournalExplicit := func(addr tcommon.Address, explicit bool) {
+		if firstPreJournalExplicit == nil {
+			firstPreJournalExplicit = make(map[tcommon.Address]bool, 4)
+		}
+		if _, exists := firstPreJournalExplicit[addr]; !exists {
+			firstPreJournalExplicit[addr] = explicit
+		}
+	}
+	markExplicitIncarnation := func(addr tcommon.Address) {
+		if sawExplicitCreateOrReset == nil {
+			sawExplicitCreateOrReset = make(map[tcommon.Address]bool, 4)
+		}
+		sawExplicitCreateOrReset[addr] = true
+	}
 	bindRollbackPreimagesToDeletion := func(addr tcommon.Address, dst *[]int) bool {
 		items := rollbackTaggedPreimages[addr]
 		if len(items) == 0 {
 			return false
 		}
 		rb, hasRB := rebasedGens[addr]
+		preJournalExplicit := false
+		if known, hasKnown := firstPreJournalExplicit[addr]; hasKnown {
+			preJournalExplicit = known
+		} else if obj := s.stateObjects[addr]; obj != nil {
+			preJournalExplicit = obj.created || obj.accountKVGenerationDirty
+		}
 		matGenLoaded := false
 		var matGen uint64
 		hasMatGen := false
 		for _, item := range items {
 			s.storagePreimages[item.idx].terminalDeleteRollbackOnly = true
-			if !item.shiftedByExplicitRB && !(hasRB && rb.implicitOnly) {
+			// R18-P3-02: Preserve the resolved generation of preimages belonging
+			// to an explicit CreateAccount or ResetAccountKV incarnation (even
+			// when no durable collision required a nonzero rebase delta); only
+			// unresolved implicit incarnations recompute against the address
+			// durable-absent baseline.
+			isExplicit := item.shiftedByExplicitRB || item.hadExplicitBefore || preJournalExplicit
+			if !isExplicit && !(hasRB && rb.implicitOnly) {
 				if !matGenLoaded {
 					matGenLoaded = true
 					matGen, hasMatGen = s.recomputeDurableAbsentGenerationWithOptions(addr, true)
@@ -1167,9 +1198,19 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 	for i, entry := range s.journal.entries {
 		switch e := entry.(type) {
 		case accountChange:
+			recordFirstPreJournalExplicit(e.address, e.prevCreated || e.prevGenDirty)
+			if e.prev == nil || e.prevDeleted || e.prevSelfDestruct {
+				markExplicitIncarnation(e.address)
+			}
 			rebaseAccountChangeEntry(&e, i)
 			s.journal.entries[i] = e
 		case *accountChange:
+			if e != nil {
+				recordFirstPreJournalExplicit(e.address, e.prevCreated || e.prevGenDirty)
+				if e.prev == nil || e.prevDeleted || e.prevSelfDestruct {
+					markExplicitIncarnation(e.address)
+				}
+			}
 			rebaseAccountChangeEntry(e, i)
 		case *accountScalarChange:
 			if e == nil {
@@ -1402,11 +1443,11 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 					end = len(s.storagePreimages)
 				}
 				for k := e.prevLen; k < end; k++ {
+					s.versionedUnbindPreimageVisits++
 					owner := s.storagePreimages[k].Owner
 					shiftedExplicit := false
 					rb, hasRB := rebasedGens[owner]
 					if hasRB {
-						s.versionedUnbindPreimageVisits++
 						if !rb.implicitOnly && rb.startJournalIdx >= 0 && rb.delta > 0 && i > rb.startJournalIdx {
 							s.storagePreimages[k].Generation += rb.delta
 							shiftedExplicit = true
@@ -1420,12 +1461,12 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 							s.storagePreimages[k].Generation = rb.toGen
 						}
 					}
-					// R16-P3-02 / R17-P3-02: Track every unpublished durable-absent
-					// preimage recorded within the active non-detached versioned
-					// session (across direct R1->R2 rebinds and Delete+CreateAccount
-					// cycles) so any subsequent deletion entry in the same session
-					// tags it terminalDeleteRollbackOnly and binds its promotion to
-					// that exact deletion's rollback.
+					// R16-P3-02 / R17-P3-02 / R18-P3-02: Track every unpublished
+					// durable-absent preimage recorded within the active non-detached
+					// versioned session (across direct R1->R2 rebinds and
+					// Delete+CreateAccount cycles) so any subsequent deletion entry
+					// in the same session tags it terminalDeleteRollbackOnly and
+					// binds its promotion to that exact deletion's rollback.
 					if i >= sessionJournalMark && k >= sessionPreimageMark && !s.storagePreimages[k].terminalDeleteRollbackOnly {
 						if info, ok := loadDurable(owner); ok && !info.exists {
 							if rollbackTaggedPreimages == nil {
@@ -1434,6 +1475,7 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 							rollbackTaggedPreimages[owner] = append(rollbackTaggedPreimages[owner], pendingRollbackPreimage{
 								idx:                 k,
 								shiftedByExplicitRB: shiftedExplicit,
+								hadExplicitBefore:   sawExplicitCreateOrReset[owner],
 							})
 						}
 					}
@@ -1511,6 +1553,8 @@ func (s *StateDB) scrubJournalForVersionedUnbind(rebasedGens map[tcommon.Address
 				s.journal.entries[i] = e
 			}
 		case kvResetChange:
+			recordFirstPreJournalExplicit(e.address, e.prevGenerationDirty)
+			markExplicitIncarnation(e.address)
 			if i < bindJournalMark {
 				// R13-P1-03: Final detach must still clear any saved speculative
 				// provenance on earlier-window kvResetChange checkpoints (e.g.
