@@ -1924,7 +1924,13 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	buildProgress.SetPhase("publish")
 	publishStarted := time.Now()
 	metadataStarted = time.Now()
-	manifest, retiredSweep, err := r.integrateWithRetiredMetadataSweep(ctx, aggregator, fromTxNum, toTxNum, refs, productionManifest)
+	var validate func(*Manifest) error
+	if eventLogBuilt {
+		validate = func(current *Manifest) error {
+			return validateEventLogRewriteTarget(current, startBlock, cutoffBlock)
+		}
+	}
+	manifest, retiredSweep, err := r.integrateWithRetiredMetadataSweepValidated(ctx, aggregator, fromTxNum, toTxNum, refs, productionManifest, validate)
 	result.RetiredMetadataScanned = retiredSweep.Scanned
 	result.RetiredMetadataRemoved = retiredSweep.Removed
 	result.RetiredMetadataDeferred = retiredSweep.Deferred

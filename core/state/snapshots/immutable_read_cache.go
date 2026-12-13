@@ -458,11 +458,21 @@ var immutableReadCacheRegistry struct {
 	retiring map[string]map[string]int
 }
 
+func normalizeImmutableReadCacheDir(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(dir)
+}
+
 func registerImmutableReadCache(dir string, c *ImmutableReadCache) {
 	if dir == "" || c == nil {
 		return
 	}
-	clean := filepath.Clean(dir)
+	clean := normalizeImmutableReadCacheDir(dir)
 	immutableReadCacheRegistry.mu.Lock()
 	defer immutableReadCacheRegistry.mu.Unlock()
 	if active := immutableReadCacheRegistry.retiring[clean]; len(active) > 0 {
@@ -485,7 +495,7 @@ func unregisterImmutableReadCache(dir string, c *ImmutableReadCache) {
 	if dir == "" || c == nil {
 		return
 	}
-	clean := filepath.Clean(dir)
+	clean := normalizeImmutableReadCacheDir(dir)
 	immutableReadCacheRegistry.mu.Lock()
 	defer immutableReadCacheRegistry.mu.Unlock()
 	set := immutableReadCacheRegistry.byDir[clean]
@@ -502,7 +512,7 @@ func evictImmutableReadCachesForPath(dir, relPath string) {
 	if dir == "" || relPath == "" {
 		return
 	}
-	clean := filepath.Clean(dir)
+	clean := normalizeImmutableReadCacheDir(dir)
 	immutableReadCacheRegistry.mu.Lock()
 	set := immutableReadCacheRegistry.byDir[clean]
 	if len(set) == 0 {
@@ -527,7 +537,7 @@ func beginEvictImmutableReadCachesForPath(dir, relPath string) func() {
 	if dir == "" || relPath == "" {
 		return func() {}
 	}
-	clean := filepath.Clean(dir)
+	clean := normalizeImmutableReadCacheDir(dir)
 	immutableReadCacheRegistry.mu.Lock()
 	if immutableReadCacheRegistry.retiring == nil {
 		immutableReadCacheRegistry.retiring = make(map[string]map[string]int)
@@ -597,7 +607,7 @@ func newImmutableReadCache(dir string, cfg ImmutableReadCacheConfig) *ImmutableR
 		auxDirCap = min(immutableAuxKVRoutingDirPageMax, max(immutableAccountRoutingDirPageMin, auxLeafCap/2))
 	}
 	c := &ImmutableReadCache{
-		dir:           filepath.Clean(dir),
+		dir:           normalizeImmutableReadCacheDir(dir),
 		cfg:           norm,
 		retiringPaths: make(map[string]int),
 		metaEntries:   make(map[immutableMetadataRoutingKey]*list.Element),
@@ -848,6 +858,10 @@ func (c *ImmutableReadCache) beginEvictPath(relPath string) {
 		return
 	}
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
 	if c.retiringPaths == nil {
 		c.retiringPaths = make(map[string]int)
 	}
@@ -866,6 +880,10 @@ func (c *ImmutableReadCache) endEvictPath(relPath string) {
 		return
 	}
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
 	c.evictEpoch++
 	if n := c.retiringPaths[relPath]; n <= 1 {
 		delete(c.retiringPaths, relPath)
@@ -1167,12 +1185,23 @@ func (c *ImmutableReadCache) hasMetadataRouting(ref SegmentRef) bool {
 	return ok
 }
 
-func (c *ImmutableReadCache) getMetadataRouting(ref SegmentRef) (map[[32]byte]metadataSourceFilter, bool) {
+func (c *ImmutableReadCache) currentEvictEpoch() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	epoch := c.evictEpoch
+	c.mu.Unlock()
+	return epoch
+}
+
+func (c *ImmutableReadCache) getMetadataRouting(ref SegmentRef) (map[[32]byte]metadataSourceFilter, uint64, bool) {
 	if c == nil || c.cfg.MetadataRoutingMaxBytes <= 0 {
-		return nil, false
+		return nil, 0, false
 	}
 	key := makeImmutableMetadataRoutingKey(ref)
 	c.mu.Lock()
+	openEpoch := c.evictEpoch
 	if !c.closed && c.retiringPaths[key.path] == 0 {
 		if elem, ok := c.metaEntries[key]; ok {
 			c.metaLRU.MoveToFront(elem)
@@ -1180,16 +1209,16 @@ func (c *ImmutableReadCache) getMetadataRouting(ref SegmentRef) (map[[32]byte]me
 			c.mu.Unlock()
 			c.statsMetaHits.Add(1)
 			immutableCacheMetaHits.Inc(1)
-			return rows, true
+			return rows, openEpoch, true
 		}
 	}
 	c.mu.Unlock()
 	c.statsMetaMisses.Add(1)
 	immutableCacheMetaMisses.Inc(1)
-	return nil, false
+	return nil, openEpoch, false
 }
 
-func (c *ImmutableReadCache) putMetadataRouting(ref SegmentRef, rows map[[32]byte]metadataSourceFilter) {
+func (c *ImmutableReadCache) putMetadataRouting(ref SegmentRef, rows map[[32]byte]metadataSourceFilter, openEpoch uint64) {
 	if c == nil || c.cfg.MetadataRoutingMaxBytes <= 0 || rows == nil {
 		return
 	}
@@ -1200,7 +1229,7 @@ func (c *ImmutableReadCache) putMetadataRouting(ref SegmentRef, rows map[[32]byt
 	key := makeImmutableMetadataRoutingKey(ref)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed || c.retiringPaths[key.path] > 0 {
+	if c.closed || c.evictEpoch != openEpoch || c.retiringPaths[key.path] > 0 {
 		return
 	}
 	if elem, exists := c.metaEntries[key]; exists {

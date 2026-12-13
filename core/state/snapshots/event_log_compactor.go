@@ -852,14 +852,26 @@ func eventLogIndexRefsInRange(manifest *Manifest, fromBlock, toBlock uint64) []S
 }
 
 func deleteObsoleteEventLogCompactionFiles(dir string, sources, replacedIndexes, newRefs []SegmentRef) (map[string]struct{}, error) {
+	return deleteObsoleteEventLogCompactionFilesWithSync(dir, sources, replacedIndexes, newRefs, syncSnapshotDir)
+}
+
+func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replacedIndexes, newRefs []SegmentRef, syncDir func(string) error) (map[string]struct{}, error) {
+	if syncDir == nil {
+		syncDir = syncSnapshotDir
+	}
 	release, ok := tryHistoryRetirement()
 	if !ok {
 		return nil, nil
 	}
 	defer release()
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
 
 	manifest, err := loadProductionManifestReadOnly(dir)
 	if err != nil {
+		return nil, err
+	}
+	if err := syncDir(dir); err != nil {
 		return nil, err
 	}
 	keep := make(map[string]struct{}, len(manifest.Segments)+len(newRefs))

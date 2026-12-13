@@ -132,7 +132,10 @@ func MigrateEventLogsV4(dir string, opts EventLogV4MigrationOptions) (*EventLogV
 	if !opts.Publish {
 		return result, nil
 	}
-	published, err := NewAggregator(dir).integrateWithManifestValidated(fromBlock, toBlock, publishRefs, manifest, func(current *Manifest) error {
+	// Pass (0, 0) for state-history visibility so migration preserves the
+	// reconciled manifest's VisibleTxStart/VisibleTxEnd instead of fabricating
+	// state coverage on event-only manifests.
+	published, err := NewAggregator(dir).integrateWithManifestValidated(0, 0, publishRefs, manifest, func(current *Manifest) error {
 		if current == nil || current.Generation != manifest.Generation || !reflect.DeepEqual(current.Segments, manifest.Segments) {
 			curGen := uint64(0)
 			if current != nil {

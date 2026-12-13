@@ -918,17 +918,15 @@ func (s *EventLogIndexSegment) CandidateSegmentStarts(filter EventLogFilter) ([]
 	haveCandidates := false
 	if len(filter.Addresses) > 0 {
 		addrs := eventLogFilterLookupAddresses(filter.Addresses)
-		lists := make([][]uint64, 0, len(addrs))
+		acc := eventLogPostingUnionAccumulator{maxCap: maxWindow}
 		for _, address := range addrs {
 			rows, err := readEventLogIndexLookupRows(s, s.header.addressIndexOffset, s.header.addressIndexLength, eventLogAddressLookupKeySize, eventLogAddressLookupKey(address))
 			if err != nil {
 				return nil, true, err
 			}
-			if len(rows) > 0 {
-				lists = append(lists, rows)
-			}
+			acc.add(rows)
 		}
-		candidates = unionManySortedUint64Bounded(lists, maxWindow)
+		candidates = acc.finish()
 		haveCandidates = true
 	}
 	for position, required := range filter.Topics {
@@ -936,17 +934,15 @@ func (s *EventLogIndexSegment) CandidateSegmentStarts(filter EventLogFilter) ([]
 			continue
 		}
 		topics := eventLogFilterLookupTopics(required)
-		lists := make([][]uint64, 0, len(topics))
+		acc := eventLogPostingUnionAccumulator{maxCap: maxWindow}
 		for _, topic := range topics {
 			rows, err := readEventLogIndexLookupRows(s, s.header.topicIndexOffset, s.header.topicIndexLength, eventLogTopicLookupKeySize, eventLogTopicLookupKey(uint64(position), topic))
 			if err != nil {
 				return nil, true, err
 			}
-			if len(rows) > 0 {
-				lists = append(lists, rows)
-			}
+			acc.add(rows)
 		}
-		union := unionManySortedUint64Bounded(lists, maxWindow)
+		union := acc.finish()
 		if haveCandidates {
 			candidates = intersectSortedUint64(candidates, union)
 		} else {
@@ -1068,17 +1064,15 @@ func (s *EventLogSegment) lookupEventLogCandidateRows(filter EventLogFilter) ([]
 			return nil, false, nil
 		}
 		addrs := eventLogFilterLookupAddresses(filter.Addresses)
-		lists := make([][]uint64, 0, len(addrs))
+		acc := eventLogPostingUnionAccumulator{maxCap: maxWindow}
 		for _, address := range addrs {
 			rows, err := readEventLogLookupRows(s.file, s.header.addressIndexOffset, s.header.addressIndexLength, s.size, eventLogAddressLookupKey(address))
 			if err != nil {
 				return nil, true, err
 			}
-			if len(rows) > 0 {
-				lists = append(lists, rows)
-			}
+			acc.add(rows)
 		}
-		candidates = unionManySortedUint64Bounded(lists, maxWindow)
+		candidates = acc.finish()
 		haveCandidates = true
 	}
 	for position, required := range filter.Topics {
@@ -1089,17 +1083,15 @@ func (s *EventLogSegment) lookupEventLogCandidateRows(filter EventLogFilter) ([]
 			return nil, false, nil
 		}
 		topics := eventLogFilterLookupTopics(required)
-		lists := make([][]uint64, 0, len(topics))
+		acc := eventLogPostingUnionAccumulator{maxCap: maxWindow}
 		for _, topic := range topics {
 			rows, err := readEventLogLookupRows(s.file, s.header.topicIndexOffset, s.header.topicIndexLength, s.size, eventLogTopicLookupKey(uint64(position), topic))
 			if err != nil {
 				return nil, true, err
 			}
-			if len(rows) > 0 {
-				lists = append(lists, rows)
-			}
+			acc.add(rows)
 		}
-		union := unionManySortedUint64Bounded(lists, maxWindow)
+		union := acc.finish()
 		if haveCandidates {
 			candidates = intersectSortedUint64(candidates, union)
 		} else {
@@ -3542,6 +3534,53 @@ func unionManySortedUint64Bounded(lists [][]uint64, maxCap int) []uint64 {
 		}
 	}
 	return out
+}
+
+const (
+	// eventLogUnionBatchMaxLists and eventLogUnionBatchMaxElems cap the number
+	// of posting lists and raw uint64 elements retained simultaneously before
+	// folding into the running bounded k-way union. This preserves O(N log K)
+	// throughput on multi-key queries while preventing peak-memory blowup when
+	// dozens of distinct keys all match dense overlapping postings (e.g. V2
+	// global indexes with 64 topics × 100k identical segment starts).
+	eventLogUnionBatchMaxLists = 15
+	eventLogUnionBatchMaxElems = 65536
+)
+
+type eventLogPostingUnionAccumulator struct {
+	maxCap     int
+	merged     []uint64
+	pending    [][]uint64
+	pendingLen int
+}
+
+func (u *eventLogPostingUnionAccumulator) add(rows []uint64) {
+	if len(rows) == 0 {
+		return
+	}
+	u.pending = append(u.pending, rows)
+	u.pendingLen += len(rows)
+	if len(u.pending) >= eventLogUnionBatchMaxLists || u.pendingLen >= eventLogUnionBatchMaxElems {
+		u.flush()
+	}
+}
+
+func (u *eventLogPostingUnionAccumulator) flush() {
+	if len(u.pending) == 0 {
+		return
+	}
+	if len(u.merged) > 0 {
+		u.pending = append(u.pending, u.merged)
+	}
+	u.merged = unionManySortedUint64Bounded(u.pending, u.maxCap)
+	clear(u.pending)
+	u.pending = u.pending[:0]
+	u.pendingLen = 0
+}
+
+func (u *eventLogPostingUnionAccumulator) finish() []uint64 {
+	u.flush()
+	return u.merged
 }
 
 func intersectSortedUint64(a, b []uint64) []uint64 {

@@ -2962,34 +2962,30 @@ func (s *EventLogSegment) lookupEventLogV3CandidateRowsInRange(filter EventLogFi
 	have := false
 	if len(filter.Addresses) > 0 {
 		addrs := eventLogFilterLookupAddresses(filter.Addresses)
-		lists := make([][]uint64, 0, len(addrs))
+		acc := eventLogPostingUnionAccumulator{maxCap: maxWindow}
 		for _, address := range addrs {
 			rows, err := readEventLogV3LookupRowsInRange(s.file, s.v3.header.addressIndexOffset, s.v3.header.addressIndexLength, s.size, eventLogAddressLookupKeySize, eventLogAddressLookupKey(address), s.header.rowCount, fromRow, toRow)
 			if err != nil {
 				return nil, true, err
 			}
-			if len(rows) > 0 {
-				lists = append(lists, rows)
-			}
+			acc.add(rows)
 		}
-		candidates, have = unionManySortedUint64Bounded(lists, maxWindow), true
+		candidates, have = acc.finish(), true
 	}
 	for position, required := range filter.Topics {
 		if len(required) == 0 {
 			continue
 		}
 		topics := eventLogFilterLookupTopics(required)
-		lists := make([][]uint64, 0, len(topics))
+		acc := eventLogPostingUnionAccumulator{maxCap: maxWindow}
 		for _, topic := range topics {
 			rows, err := readEventLogV3LookupRowsInRange(s.file, s.v3.header.topicIndexOffset, s.v3.header.topicIndexLength, s.size, eventLogTopicLookupKeySize, eventLogTopicLookupKey(uint64(position), topic), s.header.rowCount, fromRow, toRow)
 			if err != nil {
 				return nil, true, err
 			}
-			if len(rows) > 0 {
-				lists = append(lists, rows)
-			}
+			acc.add(rows)
 		}
-		union := unionManySortedUint64Bounded(lists, maxWindow)
+		union := acc.finish()
 		if have {
 			candidates = intersectSortedUint64(candidates, union)
 		} else {

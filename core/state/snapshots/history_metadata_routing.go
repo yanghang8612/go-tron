@@ -790,13 +790,17 @@ func (r *metadataHistoryRoutingReader) prefetchRange(ctx context.Context, dir st
 					return
 				}
 				ref := missing[idx]
+				var openEpoch uint64
+				if r.immutableCache != nil {
+					openEpoch = r.immutableCache.currentEvictEpoch()
+				}
 				rows, err := readMetadataHistoryRouting(ctx, dir, ref)
 				if err != nil {
 					// Defer unreadable pages to demand order.
 					continue
 				}
 				if r.immutableCache != nil {
-					r.immutableCache.putMetadataRouting(ref, rows)
+					r.immutableCache.putMetadataRouting(ref, rows, openEpoch)
 				}
 				if scope != nil {
 					scope.putMetadataPage(historyRoutingReadKey{dir: dir, ref: ref}, rows)
@@ -826,14 +830,15 @@ func (r *metadataHistoryRoutingReader) loadPageRows(ctx context.Context, dir str
 		if err := contextError(ctx); err != nil {
 			return nil, err
 		}
-		if rows, ok := r.immutableCache.getMetadataRouting(ref); ok {
+		rows, openEpoch, ok := r.immutableCache.getMetadataRouting(ref)
+		if ok {
 			return rows, nil
 		}
 		rows, err := readMetadataHistoryRouting(ctx, dir, ref)
 		if err != nil {
 			return nil, err
 		}
-		r.immutableCache.putMetadataRouting(ref, rows)
+		r.immutableCache.putMetadataRouting(ref, rows, openEpoch)
 		return rows, nil
 	}
 	rows, ok := r.pages[ref.Path]

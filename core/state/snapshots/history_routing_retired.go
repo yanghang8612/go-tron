@@ -125,6 +125,12 @@ func pruneRetiredHistoryRoutingContext(ctx context.Context, dir string, cursor r
 		result.Deferred = true
 		return result, e
 	}
+	if len(candidates) > 0 {
+		if err := syncSnapshotDir(dir); err != nil {
+			result.Deferred = true
+			return result, err
+		}
+	}
 	for path, ref := range candidates {
 		if result.FilesDeleted >= historyRoutingRetiredFileLimit {
 			break
@@ -303,25 +309,56 @@ func readRoutingRetiredMetadata(ctx context.Context, path string, limit int64) (
 	return data, int64(len(data)) <= limit, err
 }
 
-// removeUnreferencedBuiltRoutingFile unlinks a freshly built auxiliary routing
-// file after context cancellation or Integrate failure, only if it was not
-// already referenced in the pre-build manifest.
+// removeUnreferencedBuiltRoutingFile unlinks a freshly built segment or routing
+// file after context cancellation or Integrate failure ONLY after proving under
+// manifestPublicationMu that neither the pre-build manifest, the live on-disk
+// production manifest, nor any retained published snapshot manifest references
+// ref.Path. If reloading the live manifest or published catalogs fails with a
+// non-ENOENT error (or if a post-rename syncDir failure already made ref.Path
+// visible on disk), fail closed and retain the file.
 func removeUnreferencedBuiltRoutingFile(dir string, manifest *Manifest, ref SegmentRef) {
 	if ref.Path == "" {
 		return
 	}
-	if manifest != nil {
-		for _, existing := range manifest.Segments {
-			if existing.Path == ref.Path {
-				return
+	manifestReferencesPath := func(m *Manifest, relPath string) bool {
+		if m == nil {
+			return false
+		}
+		for _, existing := range m.Segments {
+			if existing.Path == relPath {
+				return true
 			}
 		}
-		for _, existing := range manifest.Retired {
-			if existing.Path == ref.Path {
-				return
+		for _, existing := range m.Retired {
+			if existing.Path == relPath {
+				return true
 			}
+		}
+		return false
+	}
+	if manifestReferencesPath(manifest, ref.Path) {
+		return
+	}
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
+	if current, err := loadProductionManifestReadOnly(dir); err == nil {
+		if manifestReferencesPath(current, ref.Path) {
+			return
+		}
+	} else if !os.IsNotExist(err) {
+		return
+	}
+	published, err := LoadPublishedSnapshotManifests(dir)
+	if err != nil {
+		return
+	}
+	for _, generation := range published {
+		if manifestReferencesPath(generation.Manifest, ref.Path) {
+			return
 		}
 	}
+	finishEvict := beginEvictImmutableReadCachesForPath(dir, ref.Path)
+	defer finishEvict()
 	_ = os.Remove(filepath.Join(dir, ref.Path))
 }
 
@@ -492,6 +529,11 @@ func CleanupOrphanRoutingFiles(ctx context.Context, dir string, olderThan time.D
 	}
 	if ok, e := protectPublishedRoutingObjects(ctx, dir, candidates); e != nil || !ok {
 		return result, e
+	}
+	if len(candidates) > 0 {
+		if err := syncSnapshotDir(dir); err != nil {
+			return result, err
+		}
 	}
 	for rel, ref := range candidates {
 		if err := contextError(ctx); err != nil {

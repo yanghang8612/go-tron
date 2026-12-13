@@ -70,10 +70,18 @@ func prepareRetiredMetadataSweep(ctx context.Context, dir string, old *Manifest,
 }
 
 func (r *Runner) integrateWithRetiredMetadataSweep(ctx context.Context, aggregator *Aggregator, visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest) (*Manifest, retiredMetadataSweepResult, error) {
-	return r.integrateWithRetiredMetadataSweepFS(ctx, aggregator, visibleStart, visibleEnd, refs, old, retiredMetadataOS)
+	return r.integrateWithRetiredMetadataSweepOptions(ctx, aggregator, visibleStart, visibleEnd, refs, old, retiredMetadataOS, false, nil)
+}
+
+func (r *Runner) integrateWithRetiredMetadataSweepValidated(ctx context.Context, aggregator *Aggregator, visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest, validate func(*Manifest) error) (*Manifest, retiredMetadataSweepResult, error) {
+	return r.integrateWithRetiredMetadataSweepOptions(ctx, aggregator, visibleStart, visibleEnd, refs, old, retiredMetadataOS, old != nil, validate)
 }
 
 func (r *Runner) integrateWithRetiredMetadataSweepFS(ctx context.Context, aggregator *Aggregator, visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest, fs retiredMetadataSweepFS) (*Manifest, retiredMetadataSweepResult, error) {
+	return r.integrateWithRetiredMetadataSweepOptions(ctx, aggregator, visibleStart, visibleEnd, refs, old, fs, false, nil)
+}
+
+func (r *Runner) integrateWithRetiredMetadataSweepOptions(ctx context.Context, aggregator *Aggregator, visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest, fs retiredMetadataSweepFS, requireExisting bool, validate func(*Manifest) error) (*Manifest, retiredMetadataSweepResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -104,7 +112,7 @@ func (r *Runner) integrateWithRetiredMetadataSweepFS(ctx context.Context, aggreg
 	if err := ctx.Err(); err != nil {
 		return nil, sweep, err
 	}
-	manifest, err := aggregator.integrateWithManifest(visibleStart, visibleEnd, refs, sweep.Manifest)
+	manifest, err := aggregator.integrateWithManifestInternal(visibleStart, visibleEnd, refs, sweep.Manifest, requireExisting, validate)
 	if err != nil {
 		return nil, sweep, err
 	}

@@ -140,14 +140,19 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 		}
 	}
 
-	// Acquire the exclusive retirement gate only for the brief manifest-identity
-	// recheck and physical unlinks, never across active-view verification.
+	// Acquire the exclusive retirement gate and manifest publication lock only
+	// for durability confirmation, final manifest-identity recheck, and physical
+	// unlinks (obeying binding.mu -> historyRetirement -> manifestPublicationMu
+	// -> immutableReadCacheRegistry.mu -> cache.mu), never across active-view
+	// verification.
 	release, ok := tryHistoryRetirement()
 	if !ok {
 		result.DeferredForReaders = true
 		return result, nil
 	}
 	defer release()
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
 	if !hasDigest {
 		result.DeferredForReaders = true
 		return result, nil
@@ -156,6 +161,12 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 	if err != nil || sha256.Sum256(currentRawManifest) != manifestDigest {
 		result.DeferredForReaders = true
 		return result, nil
+	}
+	// Confirm the authoritative on-disk manifest is durably synced before
+	// unlinking any retired inputs, covering both staged and non-staged dirs
+	// after a prior post-rename syncDir failure.
+	if err := syncDir(dir); err != nil {
+		return result, err
 	}
 	publishedActive := make(map[string]struct{})
 	published, err := LoadPublishedSnapshotManifests(dir)

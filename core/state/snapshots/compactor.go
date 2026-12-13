@@ -354,7 +354,7 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 		// The new immutable objects are not visible yet. Leave the original
 		// generation and all of its inputs intact for the next attempt.
 		for _, ref := range refs {
-			_ = os.Remove(filepath.Join(dir, ref.Path))
+			removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
 		}
 		return HistoryCompactionResult{}, err
 	}
@@ -420,7 +420,7 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 	}
 	outer.setPhase(historyCompactionOuterCleanup)
 	if cfg.DeleteObsolete {
-		if err := deleteObsoleteHistoryCompactionFiles(dir, selection.candidates, refs); err != nil {
+		if err := deleteObsoleteHistoryCompactionFilesWithSync(dir, selection.candidates, refs, syncDir); err != nil {
 			return result, err
 		}
 	}
@@ -857,6 +857,13 @@ func historySegmentsAreContiguous(prev, next SegmentRef) bool {
 }
 
 func deleteObsoleteHistoryCompactionFiles(dir string, candidates []historyCompactionCandidate, newRefs []SegmentRef) error {
+	return deleteObsoleteHistoryCompactionFilesWithSync(dir, candidates, newRefs, syncSnapshotDir)
+}
+
+func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []historyCompactionCandidate, newRefs []SegmentRef, syncDir func(string) error) error {
+	if syncDir == nil {
+		syncDir = syncSnapshotDir
+	}
 	binding, staging := historyStagingRetentionFor(dir)
 	if staging {
 		binding.mu.Lock()
@@ -870,7 +877,22 @@ func deleteObsoleteHistoryCompactionFiles(dir string, candidates []historyCompac
 		return nil // retired metadata retains the files for a later GC pass
 	}
 	defer release()
-	keep := make(map[string]struct{}, len(newRefs))
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
+
+	manifest, err := loadProductionManifestReadOnly(dir)
+	if err != nil {
+		return err
+	}
+	if err := syncDir(dir); err != nil {
+		return err
+	}
+	keep := make(map[string]struct{}, len(manifest.Segments)+len(newRefs))
+	for _, ref := range manifest.Segments {
+		if ref.Path != "" {
+			keep[ref.Path] = struct{}{}
+		}
+	}
 	for _, ref := range newRefs {
 		if ref.Path != "" {
 			keep[ref.Path] = struct{}{}
@@ -891,10 +913,6 @@ func deleteObsoleteHistoryCompactionFiles(dir string, candidates []historyCompac
 	}
 	var retiredIDs map[string][32]byte
 	if staging {
-		manifest, err := LoadProductionManifest(dir)
-		if err != nil {
-			return err
-		}
 		retiredIDs, _, err = retiredHistoryStagingTrios(manifest)
 		if err != nil {
 			return err
