@@ -1539,8 +1539,8 @@ func TestDirectBlockExpiryStageAheadCrashRecoversWithTransactionIndexEnabled(t *
 		hot := rawdb.NewChainDB(fc.db, nil)
 		for n := uint64(1); n < segBlocks; n++ {
 			for _, th := range txHashes[n] {
-				if rawdb.ReadTransactionIndex(hot, th[:]) != nil {
-					t.Fatalf("block %d tx %x survived stage-ahead direct expiry", n, th)
+				if _, ok, err := rawdb.ReadTransactionIndexStrict(hot, th[:]); err != nil || ok {
+					t.Fatalf("block %d tx %x survived stage-ahead direct expiry: ok=%v err=%v", n, th, ok, err)
 				}
 			}
 		}
@@ -1566,9 +1566,11 @@ func TestDirectBlockExpiryStageAheadCrashRecoversWithTransactionIndexEnabled(t *
 
 		const segBlocks = uint64(8)
 		hashes := make(map[uint64]common.Hash)
+		txHashes := make(map[uint64][][32]byte)
 		for n := uint64(0); n <= 16; n++ {
-			h, _ := plantMultiTxBlock(t, fc, n, 1)
+			h, ths := plantMultiTxBlock(t, fc, n, 2)
 			hashes[n] = h
+			txHashes[n] = ths
 		}
 		badHash := hashes[segBlocks]
 		badHash[31] ^= 0xff
@@ -1576,6 +1578,12 @@ func TestDirectBlockExpiryStageAheadCrashRecoversWithTransactionIndexEnabled(t *
 			t.Fatal(err)
 		}
 		if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageFinish, 16, hashes[16]); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageTxLookup, 16, hashes[16]); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageStateHistoryIndex, 16, hashes[16]); err != nil {
 			t.Fatal(err)
 		}
 		fc.setSolidified(16)
@@ -1593,14 +1601,454 @@ func TestDirectBlockExpiryStageAheadCrashRecoversWithTransactionIndexEnabled(t *
 			Interval:                time.Hour,
 			SyncActive:              func() bool { return false },
 		})
-		if _, err := r.OnePass(); err == nil {
-			t.Fatal("expected OnePass() to fail closed on mismatched StageChainBlockExpiry hash")
+		_, err := r.OnePass()
+		wantStage := strings.ToLower(string(rawdb.StageChainBlockExpiry))
+		if err == nil || !strings.Contains(err.Error(), wantStage) || !strings.Contains(err.Error(), "does not match canonical hash") {
+			t.Fatalf("OnePass() err=%v, want canonical hash mismatch on %s", err, wantStage)
 		}
 		if fz.V2Tail() != 0 || fz.V2Coverage() != 0 || fz.TransactionIndexCoverage() != 0 {
 			t.Fatalf("corrupt stage-ahead marker mutated store: v2Tail=%d v2Cov=%d txCov=%d",
 				fz.V2Tail(), fz.V2Coverage(), fz.TransactionIndexCoverage())
 		}
+		// Derived hot rows must remain completely intact when StageChainBlockExpiry fails verification.
+		hot := rawdb.NewChainDB(fc.db, nil)
+		for n := uint64(1); n < segBlocks; n++ {
+			for _, th := range txHashes[n] {
+				if num, ok, readErr := rawdb.ReadTransactionIndexStrict(hot, th[:]); readErr != nil || !ok || num != n {
+					t.Fatalf("corrupt stage marker deleted hot tx-* for block %d: num=%d ok=%v err=%v", n, num, ok, readErr)
+				}
+			}
+			if num, ok, readErr := rawdb.ReadBlockNumberStrict(hot, hashes[n]); readErr != nil || !ok || num != n {
+				t.Fatalf("corrupt stage marker deleted hot bh-* for block %d: num=%d ok=%v err=%v", n, num, ok, readErr)
+			}
+			if _, ok, readErr := rawdb.ReadBlockStateRootStrict(hot, hashes[n]); readErr != nil || !ok {
+				t.Fatalf("corrupt stage marker deleted hot bsr-* for block %d: ok=%v err=%v", n, ok, readErr)
+			}
+		}
 	})
+
+	t.Run("rejectsCorruptStageMarkerBeforeRetainedExpiry", func(t *testing.T) {
+		fz := newFreezer(t)
+		fc := newFakeChain()
+		t.Cleanup(func() { _ = fc.db.Close() })
+
+		hashes := make(map[uint64]common.Hash)
+		txHashes := make(map[uint64][][32]byte)
+		for n := uint64(0); n < 10; n++ {
+			h, ths := plantMultiTxBlock(t, fc, n, 2)
+			hashes[n] = h
+			txHashes[n] = ths
+		}
+		// Publish retained V2 segment [0,4) which would otherwise be independently
+		// eligible for retained expiry at solid=9, window=4 -> alignedTarget=4.
+		if _, err := fz.MigrateV2(rawdbfreezer.V2MigrationOptions{
+			Tables:        []string{rawdbAncientBlocks, rawdbAncientTxInfos, rawdbAncientStateRoots},
+			SegmentBlocks: 4,
+			FrameBlocks:   2,
+			Online:        true,
+			SourceHead:    4,
+			Source: func(kind string, number uint64) ([]byte, error) {
+				switch kind {
+				case rawdbAncientBlocks:
+					return fc.blockRaw[number], nil
+				case rawdbAncientTxInfos:
+					return fc.txInfosRaw[number], nil
+				default:
+					return fc.stateRootRaw[number], nil
+				}
+			},
+		}); err != nil {
+			t.Fatalf("seed retained V2 [0,4): %v", err)
+		}
+		if err := rawdb.DeleteFrozenBlockRange(fc.db, 1, 3); err != nil {
+			t.Fatal(err)
+		}
+		fc.setSolidified(9)
+		if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageFinish, 9, hashes[9]); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageTxLookup, 9, hashes[9]); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageStateHistoryIndex, 9, hashes[9]); err != nil {
+			t.Fatal(err)
+		}
+		badHash := hashes[8]
+		badHash[0] ^= 0xff
+		if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageChainBlockExpiry, 8, badHash); err != nil {
+			t.Fatal(err)
+		}
+
+		r := New(fc, fz, Config{
+			Enabled:                 true,
+			MarginBlocks:            1,
+			BatchBlocks:             16,
+			V2Enabled:               true,
+			DirectV2:                true,
+			V2SegmentBlocks:         4,
+			V2FrameBlocks:           2,
+			TransactionIndexEnabled: true,
+			BlockExpiryWindow:       4,
+			Interval:                time.Hour,
+			SyncActive:              func() bool { return false },
+		})
+		_, err := r.OnePass()
+		wantStage := strings.ToLower(string(rawdb.StageChainBlockExpiry))
+		if err == nil || !strings.Contains(err.Error(), wantStage) || !strings.Contains(err.Error(), "does not match canonical hash") {
+			t.Fatalf("retained expiry OnePass() err=%v, want canonical hash mismatch on %s", err, wantStage)
+		}
+		if fz.V2Tail() != 0 {
+			t.Fatalf("corrupt higher StageChainBlockExpiry allowed retained expiry to mutate V2Tail=%d, want 0", fz.V2Tail())
+		}
+		hot := rawdb.NewChainDB(fc.db, nil)
+		for n := uint64(1); n < 4; n++ {
+			for _, th := range txHashes[n] {
+				if num, ok, readErr := rawdb.ReadTransactionIndexStrict(hot, th[:]); readErr != nil || !ok || num != n {
+					t.Fatalf("corrupt stage marker deleted retained hot tx-* for block %d: num=%d ok=%v err=%v", n, num, ok, readErr)
+				}
+			}
+		}
+	})
+
+	t.Run("rejectsMisalignedStageAheadGeometryAndDirectV2Head", func(t *testing.T) {
+		// 1. StageChainBlockExpiry=8 with changed V2SegmentBlocks=16 must fail closed
+		// without advancing V2Tail or falling back into the V1 batch branch.
+		fz := newFreezer(t)
+		fc := newFakeChain()
+		t.Cleanup(func() { _ = fc.db.Close() })
+		hashes := make(map[uint64]common.Hash)
+		for n := uint64(0); n <= 24; n++ {
+			h, _ := plantMultiTxBlock(t, fc, n, 1)
+			hashes[n] = h
+		}
+		if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageChainBlockExpiry, 8, hashes[8]); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageFinish, 24, hashes[24]); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageTxLookup, 24, hashes[24]); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageStateHistoryIndex, 24, hashes[24]); err != nil {
+			t.Fatal(err)
+		}
+		fc.setSolidified(24)
+
+		r := New(fc, fz, Config{
+			Enabled:                 true,
+			MarginBlocks:            1,
+			BatchBlocks:             4,
+			V2Enabled:               true,
+			DirectV2:                true,
+			V2SegmentBlocks:         16,
+			V2FrameBlocks:           4,
+			TransactionIndexEnabled: true,
+			BlockExpiryWindow:       8,
+			Interval:                time.Hour,
+			SyncActive:              func() bool { return false },
+		})
+		if _, err := r.OnePass(); err == nil || !strings.Contains(err.Error(), "not aligned") {
+			t.Fatalf("misaligned stage-ahead OnePass() err=%v, want alignment error", err)
+		}
+		if fz.V2Tail() != 0 || fz.V2Coverage() != 0 {
+			t.Fatalf("misaligned stage-ahead mutated V2 bounds: tail=%d cov=%d, want 0/0", fz.V2Tail(), fz.V2Coverage())
+		}
+
+		// 2. Existing misaligned direct V2 head (8) with V2SegmentBlocks=16 and
+		// BatchBlocks=4 must fail closed instead of falling into V1 batch append.
+		fz2 := newFreezer(t)
+		if err := fz2.AdvanceExpiredV2Range(0, 8); err != nil {
+			t.Fatalf("AdvanceExpiredV2Range(0,8): %v", err)
+		}
+		fc2 := newFakeChain()
+		t.Cleanup(func() { _ = fc2.db.Close() })
+		hashes2 := make(map[uint64]common.Hash)
+		for n := uint64(0); n <= 24; n++ {
+			h, _ := plantMultiTxBlock(t, fc2, n, 1)
+			hashes2[n] = h
+		}
+		if err := rawdb.WriteStageProgressWithHash(fc2.db, rawdb.StageChainBlockExpiry, 8, hashes2[8]); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStageProgressWithHash(fc2.db, rawdb.StageFinish, 24, hashes2[24]); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStageProgressWithHash(fc2.db, rawdb.StageTxLookup, 24, hashes2[24]); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStageProgressWithHash(fc2.db, rawdb.StageStateHistoryIndex, 24, hashes2[24]); err != nil {
+			t.Fatal(err)
+		}
+		fc2.setSolidified(24)
+
+		r2 := New(fc2, fz2, Config{
+			Enabled:                 true,
+			MarginBlocks:            1,
+			BatchBlocks:             4,
+			V2Enabled:               true,
+			DirectV2:                true,
+			V2SegmentBlocks:         16,
+			V2FrameBlocks:           4,
+			TransactionIndexEnabled: true,
+			BlockExpiryWindow:       20, // solid=24 -> expireTarget=4 <= 8 so OnePass reaches directV2 freeze path
+			Interval:                time.Hour,
+			SyncActive:              func() bool { return false },
+		})
+		if _, err := r2.OnePass(); err == nil || !strings.Contains(err.Error(), "not aligned") {
+			t.Fatalf("misaligned directV2 head OnePass() err=%v, want alignment error", err)
+		}
+		if head, err := fz2.Ancients(); err != nil || head != 8 {
+			t.Fatalf("misaligned directV2 head mutated Ancients()=%d err=%v, want 8/nil", head, err)
+		}
+		stats, statsErr := fz2.Stats()
+		if statsErr != nil {
+			t.Fatalf("Stats(): %v", statsErr)
+		}
+		for _, tbl := range stats.Tables {
+			if tbl.Head != 0 {
+				t.Fatalf("misaligned directV2 head fell back to V1 append: table %s V1 head=%d, want 0", tbl.Name, tbl.Head)
+			}
+		}
+	})
+
+	t.Run("stageAheadRecoveryPermutations", func(t *testing.T) {
+		runPerm := func(t *testing.T, syncActive, txIdxEnabled bool, txLookup, stateHist uint64, wantErr bool) {
+			t.Helper()
+			fz := newFreezer(t)
+			fc := newFakeChain()
+			t.Cleanup(func() { _ = fc.db.Close() })
+
+			const segBlocks = uint64(8)
+			hashes := make(map[uint64]common.Hash)
+			for n := uint64(0); n <= 16; n++ {
+				h, _ := plantMultiTxBlock(t, fc, n, 2)
+				hashes[n] = h
+			}
+			if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageChainBlockExpiry, segBlocks, hashes[segBlocks]); err != nil {
+				t.Fatal(err)
+			}
+			if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageFinish, 16, hashes[16]); err != nil {
+				t.Fatal(err)
+			}
+			if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageTxLookup, txLookup, hashes[txLookup]); err != nil {
+				t.Fatal(err)
+			}
+			if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageStateHistoryIndex, stateHist, hashes[stateHist]); err != nil {
+				t.Fatal(err)
+			}
+			fc.setSolidified(16)
+
+			r := New(fc, fz, Config{
+				Enabled:                 true,
+				MarginBlocks:            1,
+				BatchBlocks:             16,
+				V2Enabled:               true,
+				DirectV2:                true,
+				V2SegmentBlocks:         segBlocks,
+				V2FrameBlocks:           4,
+				TransactionIndexEnabled: txIdxEnabled,
+				BlockExpiryWindow:       6,
+				Interval:                time.Hour,
+				SyncActive:              func() bool { return syncActive },
+			})
+			_, err := r.OnePass()
+			if wantErr {
+				if err == nil {
+					t.Fatal("expected lagging stage to fail closed during stage-ahead recovery")
+				}
+				if fz.V2Tail() != 0 || fz.V2Coverage() != 0 {
+					t.Fatalf("lagging stage mutated store: tail=%d cov=%d, want 0/0", fz.V2Tail(), fz.V2Coverage())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("OnePass #1: %v", err)
+			}
+			if fz.V2Tail() != segBlocks || fz.V2Coverage() != segBlocks {
+				t.Fatalf("post-Pass-1 bounds: tail=%d cov=%d, want %d/%d", fz.V2Tail(), fz.V2Coverage(), segBlocks, segBlocks)
+			}
+			if _, err := r.OnePass(); err != nil {
+				t.Fatalf("OnePass #2: %v", err)
+			}
+			if fz.V2Coverage() != 16 {
+				t.Fatalf("post-Pass-2 V2Coverage=%d, want 16", fz.V2Coverage())
+			}
+		}
+
+		t.Run("syncActiveTrue", func(t *testing.T) { runPerm(t, true, true, 16, 16, false) })
+		t.Run("txIndexDisabled", func(t *testing.T) { runPerm(t, false, false, 16, 16, false) })
+		t.Run("laggingTxLookupFailsClosed", func(t *testing.T) { runPerm(t, false, true, 4, 16, true) })
+		t.Run("laggingStateHistoryFailsClosed", func(t *testing.T) { runPerm(t, false, true, 16, 4, true) })
+	})
+}
+
+func TestRetainedExpiryDeletesLegacyTxInfoWhenTxIndexPruneAlreadyAdvanced(t *testing.T) {
+	fz := newFreezer(t)
+	fc := newFakeChain()
+	t.Cleanup(func() { _ = fc.db.Close() })
+
+	orderLog := &expiryOrderLog{}
+	syncFail := errors.New("injected legacy ti-* SyncKeyValue failure")
+	ordDB := &orderingExpiryDB{
+		KeyValueStore: fc.db,
+		log:           orderLog,
+		failSyncAfter: 1,
+		syncErr:       syncFail,
+	}
+	fc.db = ordDB
+	store := &retainedOrderingExpiryStore{Freezer: fz, log: orderLog}
+
+	hashes := make(map[uint64]common.Hash)
+	txHashes := make(map[uint64][][32]byte)
+	for n := uint64(0); n < 10; n++ {
+		h, ths := plantMultiTxBlock(t, fc, n, 2)
+		hashes[n] = h
+		txHashes[n] = ths
+	}
+	// Plant legacy per-tx ti-* rows for blocks 1..3, remove tx-* rows, and
+	// advance StageFreezerTxIndexPrune to 4 so needTx == false while ti-* still exists.
+	for n := uint64(1); n < 4; n++ {
+		for _, th := range txHashes[n] {
+			if err := rawdb.WriteTransactionInfo(fc.db, th[:], &corepb.TransactionInfo{
+				Id:          th[:],
+				BlockNumber: int64(n),
+			}); err != nil {
+				t.Fatalf("WriteTransactionInfo(%d): %v", n, err)
+			}
+			if err := rawdb.DeleteTransactionIndex(fc.db, th[:]); err != nil {
+				t.Fatalf("DeleteTransactionIndex(%d): %v", n, err)
+			}
+		}
+	}
+	if hasLegacy, err := rawdb.HasAnyTransactionInfo(fc.db); err != nil || !hasLegacy {
+		t.Fatalf("expected legacy ti-* rows present: has=%v err=%v", hasLegacy, err)
+	}
+	if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageFreezerTxIndexPrune, 4, hashes[4]); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageChainFreezerStateRootPrune, 3, hashes[3]); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageChainFreezerBlockHashPrune, 3, hashes[3]); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageTxLookup, 9, hashes[9]); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStageProgressWithHash(fc.db, rawdb.StageStateHistoryIndex, 9, hashes[9]); err != nil {
+		t.Fatal(err)
+	}
+	fc.setSolidified(9)
+
+	// Publish retained V2 [0,4) + fused tx-index so txIndexCoverage == 4.
+	if _, err := fz.MigrateV2(rawdbfreezer.V2MigrationOptions{
+		Tables:                  []string{rawdbAncientBlocks, rawdbAncientTxInfos, rawdbAncientStateRoots},
+		SegmentBlocks:           4,
+		FrameBlocks:             2,
+		Online:                  true,
+		SourceHead:              4,
+		TransactionIndexEntries: rawdb.AncientTransactionIndexEntries,
+		Source: func(kind string, number uint64) ([]byte, error) {
+			switch kind {
+			case rawdbAncientBlocks:
+				return fc.blockRaw[number], nil
+			case rawdbAncientTxInfos:
+				return fc.txInfosRaw[number], nil
+			default:
+				return fc.stateRootRaw[number], nil
+			}
+		},
+	}); err != nil {
+		t.Fatalf("seed retained V2 [0,4): %v", err)
+	}
+	if err := rawdb.DeleteFrozenBlockRange(fc.db, 1, 3); err != nil {
+		t.Fatal(err)
+	}
+
+	ordDB.derivedSeen.Store(false)
+	ordDB.postDelSyncs.Store(0)
+	orderLog.mu.Lock()
+	orderLog.events = nil
+	orderLog.mu.Unlock()
+
+	r := New(fc, store, Config{
+		Enabled:                 true,
+		MarginBlocks:            1,
+		BatchBlocks:             16,
+		V2Enabled:               true,
+		DirectV2:                true,
+		V2SegmentBlocks:         4,
+		V2FrameBlocks:           2,
+		TransactionIndexEnabled: true,
+		BlockExpiryWindow:       4, // solid=9 -> expireTarget=5 -> alignedTarget=4
+		Interval:                time.Hour,
+		SyncActive:              func() bool { return false },
+	})
+
+	// Pass 1: legacy ti-* deletion runs even though StageFreezerTxIndexPrune=4
+	// (needTx=false), and SyncKeyValue failure MUST block ExpireV2Tail(4)!
+	if _, err := r.OnePass(); !errors.Is(err, syncFail) {
+		t.Fatalf("Pass 1 OnePass() err=%v, want %v", err, syncFail)
+	}
+	if store.expireV2Calls.Load() != 0 || fz.V2Tail() != 0 {
+		t.Fatalf("ExpireV2Tail ran despite legacy ti-* SyncKeyValue failure: calls=%d v2Tail=%d",
+			store.expireV2Calls.Load(), fz.V2Tail())
+	}
+
+	// Re-plant one legacy ti-* row and clear SyncKeyValue failure: Pass 2 must
+	// delete all legacy ti-* rows and sync strictly BEFORE ExpireV2Tail(4).
+	if err := rawdb.WriteTransactionInfo(fc.db, txHashes[1][0][:], &corepb.TransactionInfo{
+		Id:          txHashes[1][0][:],
+		BlockNumber: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ordDB.failSyncAfter = 0
+	ordDB.derivedSeen.Store(false)
+	ordDB.postDelSyncs.Store(0)
+	orderLog.mu.Lock()
+	orderLog.events = nil
+	orderLog.mu.Unlock()
+
+	if _, err := r.OnePass(); err != nil {
+		t.Fatalf("Pass 2 OnePass(): %v", err)
+	}
+	if fz.V2Tail() != 4 {
+		t.Fatalf("post-Pass-2 V2Tail=%d, want 4", fz.V2Tail())
+	}
+	hot := rawdb.NewChainDB(fc.db, nil)
+	for n := uint64(1); n < 4; n++ {
+		for _, th := range txHashes[n] {
+			if _, ok, err := rawdb.ReadTransactionInfoStrict(hot, th[:]); err != nil || ok {
+				t.Fatalf("legacy ti-* row survived retained expiry for block %d tx %x: ok=%v err=%v", n, th, ok, err)
+			}
+		}
+	}
+	events := orderLog.snapshot()
+	expireIdx, lastDel, syncAfterDel := -1, -1, -1
+	for i, ev := range events {
+		if ev == "expire-v2-tail" {
+			expireIdx = i
+			break
+		}
+	}
+	if expireIdx >= 0 {
+		for i := 0; i < expireIdx; i++ {
+			if events[i] == "derived-delete" {
+				lastDel = i
+			}
+		}
+		for i := lastDel + 1; i < expireIdx; i++ {
+			if events[i] == "sync" {
+				syncAfterDel = i
+				break
+			}
+		}
+	}
+	if expireIdx < 0 || lastDel < 0 || syncAfterDel <= lastDel {
+		t.Fatalf("invalid legacy ti-* expiry ordering (need derived-delete < sync < expire-v2-tail): %v", events)
+	}
 }
 
 func TestRetainedExpirySyncsDerivedHotDeletionsBeforeAncientTailAdvance(t *testing.T) {

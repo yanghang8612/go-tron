@@ -956,6 +956,9 @@ func (r *Runner) advanceExpiryStageOnly(db ethdb.KeyValueStore, newTail uint64, 
 		return err
 	}
 	if ok && cur.BlockNum > newTail {
+		if _, _, verifyErr := r.verifiedStageBlock(rawdb.StageChainBlockExpiry); verifyErr != nil {
+			return verifyErr
+		}
 		return nil
 	}
 	if ok && cur.BlockNum == newTail && cur.HasBlockHash && cur.BlockHash == newTailHash {
@@ -1094,6 +1097,14 @@ func (r *Runner) reconcileStageAheadDirectExpiry(freezeFromN, solid, finishStage
 	}
 	if hasFinishStage && verifiedTail > finishStage+1 {
 		return 0, false, fmt.Errorf("freezer: stage-ahead direct expiry boundary %d exceeds verified finish stage %d", verifiedTail, finishStage)
+	}
+	if r.cfg.V2SegmentBlocks > 0 {
+		if freezeFromN%r.cfg.V2SegmentBlocks != 0 {
+			return 0, false, fmt.Errorf("freezer: direct ancient head %d is not aligned to configured V2SegmentBlocks %d", freezeFromN, r.cfg.V2SegmentBlocks)
+		}
+		if verifiedTail%r.cfg.V2SegmentBlocks != 0 {
+			return 0, false, fmt.Errorf("freezer: stage-ahead direct expiry boundary %d is not aligned to configured V2SegmentBlocks %d", verifiedTail, r.cfg.V2SegmentBlocks)
+		}
 	}
 	txLookupBlock, hasTxLookup, err := r.verifiedStageBlock(rawdb.StageTxLookup)
 	if err != nil {
@@ -1391,14 +1402,15 @@ func (r *Runner) cleanupHotRowsBeforeAncientExpiry(from, to uint64) error {
 	}
 	needBH := !bhCovered
 
-	if needTx || needSR || needBH {
-		hasLegacyTxInfo := false
-		if needTx {
-			hasLegacyTxInfo, err = rawdb.HasAnyTransactionInfo(db)
-			if err != nil {
-				return err
-			}
-		}
+	// Check legacy per-tx receipt presence unconditionally (O(1) prefix seek):
+	// StageFreezerTxIndexPrune only deletes tx-* rows, so legacy ti-* rows must
+	// still be removed before expiring ancient bodies even when needTx is false.
+	hasLegacyTxInfo, err := rawdb.HasAnyTransactionInfo(db)
+	if err != nil {
+		return err
+	}
+
+	if needTx || hasLegacyTxInfo || needSR || needBH {
 		syncActive := r.cfg.SyncActive != nil && r.cfg.SyncActive()
 
 		var (
@@ -1408,7 +1420,7 @@ func (r *Runner) cleanupHotRowsBeforeAncientExpiry(from, to uint64) error {
 			txScratch   []tcommon.Hash
 			blockHashes []tcommon.Hash
 		)
-		if needTx {
+		if needTx || hasLegacyTxInfo {
 			txBatch = newHotExpiryBatch(db, expiryDeleteBatchBytes)
 			defer txBatch.Close()
 		}
@@ -1436,7 +1448,8 @@ func (r *Runner) cleanupHotRowsBeforeAncientExpiry(from, to uint64) error {
 				return err
 			}
 			wantTx := needTx && num >= needTxDeleteFrom
-			if !wantTx && !needSR && !needBH {
+			needTxHashes := wantTx || hasLegacyTxInfo
+			if !needTxHashes && !needSR && !needBH {
 				continue
 			}
 			var rawBody []byte
@@ -1452,15 +1465,17 @@ func (r *Runner) cleanupHotRowsBeforeAncientExpiry(from, to uint64) error {
 				}
 				return fmt.Errorf("freezer: read ancient block %d before expiry: %w", num, err)
 			}
-			hash, txHashes, err := extractExpiryBlockIdentity(r.pauseCtx, num, rawBody, wantTx, txScratch)
+			hash, txHashes, err := extractExpiryBlockIdentity(r.pauseCtx, num, rawBody, needTxHashes, txScratch)
 			if err != nil {
 				return fmt.Errorf("freezer: decode ancient block %d before expiry: %w", num, err)
 			}
-			if wantTx {
+			if needTxHashes {
 				txScratch = txHashes
 				for _, h := range txHashes {
-					if err := rawdb.DeleteTransactionIndexInto(txBatch, txKeyBuf[:], h[:]); err != nil {
-						return err
+					if wantTx {
+						if err := rawdb.DeleteTransactionIndexInto(txBatch, txKeyBuf[:], h[:]); err != nil {
+							return err
+						}
 					}
 					if hasLegacyTxInfo {
 						if err := rawdb.DeleteTransactionInfoInto(txBatch, tiKeyBuf[:], h[:]); err != nil {

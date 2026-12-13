@@ -2203,6 +2203,13 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 		}
 	}
 	if r.blockExpiryEnabled() {
+		// Verify any persisted StageChainBlockExpiry hash binding BEFORE
+		// expiry reconciliation or retained expiry mutates ancient tail state
+		// so corrupt or unbound markers fail closed without partial mutation.
+		if _, _, stageVerifyErr := r.verifiedStageBlock(rawdb.StageChainBlockExpiry); stageVerifyErr != nil {
+			r.blockExpiryErrors.Add(1)
+			return 0, stageVerifyErr
+		}
 		if store, ok := r.freezer.(BlockExpiryStore); ok {
 			if err := r.reconcilePendingV2Expiry(store); err != nil {
 				if !errors.Is(err, errRunnerStopping) {
@@ -2324,7 +2331,10 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 		return 0, nil
 	}
 	var directLease *directV2Lease
-	if directV2 && freezeFromN%r.cfg.V2SegmentBlocks == 0 {
+	if directV2 {
+		if freezeFromN%r.cfg.V2SegmentBlocks != 0 {
+			return 0, fmt.Errorf("freezer: direct V2 head %d is not aligned to V2SegmentBlocks %d", freezeFromN, r.cfg.V2SegmentBlocks)
+		}
 		if capExclusive-freezeFromN < r.cfg.V2SegmentBlocks {
 			return 0, nil
 		}

@@ -461,7 +461,20 @@ func (s *TransactionIndexStore) CoversBlock(number uint64) bool {
 // was absent), TailBlock advances directly to targetTail so Coverage == targetTail.
 // A run that straddles targetTail is kept intact until targetTail reaches its EndBlock.
 func ExpireTransactionIndexTail(ancientDir string, targetTail uint64) (newTail uint64, removed int, err error) {
-	newTail, removed, _, err = expireTransactionIndexTail(ancientDir, targetTail)
+	var changed bool
+	newTail, removed, changed, err = expireTransactionIndexTail(ancientDir, targetTail)
+	if err == nil && !changed && newTail > 0 {
+		// Retry after a post-rename directory sync failure sees targetTail <=
+		// manifest.TailBlock (changed == false). Complete the manifest and
+		// ancient-root directory sync barriers before reporting success.
+		base := filepath.Join(ancientDir, transactionIndexDirectoryName)
+		if syncErr := atomicRenameSyncDir(base); syncErr != nil {
+			return newTail, removed, syncErr
+		}
+		if syncErr := v2ReconcileSyncDir(filepath.Clean(ancientDir)); syncErr != nil {
+			return newTail, removed, syncErr
+		}
+	}
 	return newTail, removed, err
 }
 

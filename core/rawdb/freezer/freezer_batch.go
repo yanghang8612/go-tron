@@ -212,7 +212,8 @@ func (batch *freezerTableBatch) commit() error {
 		return nil
 	}
 	items := batch.curItem - batch.t.items.Load()
-	if batch.beforeEagerCommit != nil && batch.t.uncommitted+items > freezerTableFlushThreshold && time.Since(batch.t.lastSync) > 30*time.Second {
+	shouldPeriodicSync := batch.t.uncommitted+items > freezerTableFlushThreshold && time.Since(batch.t.lastSync) > 30*time.Second
+	if shouldPeriodicSync && batch.beforeEagerCommit != nil {
 		if err := batch.beforeEagerCommit(); err != nil {
 			return err
 		}
@@ -248,9 +249,10 @@ func (batch *freezerTableBatch) commit() error {
 	batch.t.sizeGauge.Inc(dataSize + indexSize)
 	batch.t.writeMeter.Mark(dataSize + indexSize)
 
-	// Periodically sync the table.
+	// Periodically sync the table using the exact pre-write decision so
+	// crossing the 30s threshold mid-write can never sync without a marker.
 	batch.t.uncommitted += items
-	if batch.t.uncommitted > freezerTableFlushThreshold && time.Since(batch.t.lastSync) > 30*time.Second {
+	if shouldPeriodicSync {
 		batch.t.uncommitted = 0
 		batch.t.lastSync = time.Now()
 		return batch.t.Sync()

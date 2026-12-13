@@ -176,6 +176,9 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 	if len(options.Tables) == 0 {
 		return result, fmt.Errorf("ancient V2: no tables selected")
 	}
+	// Copy caller-owned table selection at entry so concurrent or callback
+	// mutations cannot alter later segments' table families after validation.
+	options.Tables = append([]string(nil), options.Tables...)
 	// The current freezer persists one virtual tail for the complete table set.
 	// Reclaiming only a subset would hide an unconverted table (notably
 	// state_roots) at the same boundary. Require a complete segment family so
@@ -580,12 +583,47 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 		if options.CooperativeYield != nil && options.CooperativeYield.Phase != nil {
 			options.CooperativeYield.Phase("commit")
 		}
+		if !direct {
+			// Establish a durable V1 source flushOffset covering [0, start+count)
+			// BEFORE making the immutable V2 manifest durable so a crash before
+			// V1 reclamation cannot rewind V1 head below published V2 coverage
+			// (for both KeepV1=false and KeepV1=true).
+			// Lock order: v2BuildMu -> tailMutation -> v2Migrate -> writeLock -> table.lock.
+			f.writeLock.Lock()
+			var v1SyncErr error
+			if f.closed.Load() {
+				v1SyncErr = errClosed
+			} else if err := f.checkRecoveryErr(); err != nil {
+				v1SyncErr = err
+			} else {
+				segEnd := start + count
+				for _, kind := range options.Tables {
+					if err := f.tables[kind].prepareForTailTruncation(segEnd); err != nil {
+						v1SyncErr = fmt.Errorf("sync V1 table %s through %d before V2 publication: %w", kind, segEnd, err)
+						break
+					}
+				}
+			}
+			f.writeLock.Unlock()
+			if v1SyncErr != nil {
+				cleanupUnpublished()
+				return result, v1SyncErr
+			}
+		}
 		if err := f.withRecoveryCheckReadLock(writeLocked, func() error {
 			f.v2Mu.RLock()
 			err := validateV2StoreTableSet(f.v2, tableSet)
 			f.v2Mu.RUnlock()
 			if err != nil {
 				return err
+			}
+			if len(manifest.Tables) != len(tableSet) {
+				return fmt.Errorf("ancient V2 candidate manifest at %d has %d tables, want %d", manifest.Start, len(manifest.Tables), len(tableSet))
+			}
+			for kind := range tableSet {
+				if name, ok := manifest.Tables[kind]; !ok || name == "" {
+					return fmt.Errorf("ancient V2 candidate manifest at %d is missing table %s", manifest.Start, kind)
+				}
 			}
 			return publishV2Manifest(base, manifest)
 		}); err != nil {
@@ -1280,15 +1318,28 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 // A manifest is the commit marker, so retrying must adopt it instead of
 // rewriting or deleting any of its referenced segment files.
 func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uint64) (uint64, bool, error) {
-	manifestPath := filepath.Join(f.datadir, "v2", "manifests", v2ManifestName(start, options.SegmentBlocks))
-	if _, err := os.Stat(manifestPath); errors.Is(err, os.ErrNotExist) {
+	// Discover any disk-ahead published V2 coverage independently of the
+	// caller's requested SegmentBlocks so retrying with a changed segment size
+	// cannot miss an already-durable manifest and publish an overlapping one.
+	durableCoverage, err := durableV2CoverageOnDisk(f.datadir)
+	if err != nil {
+		return start, false, fmt.Errorf("inspect durable ancient V2 coverage before direct publish: %w", err)
+	}
+	if recorded := f.v2DurableCoverage.Load(); recorded > durableCoverage {
+		durableCoverage = recorded
+	}
+	if durableCoverage <= start {
 		return start, false, nil
-	} else if err != nil {
-		return start, false, fmt.Errorf("stat published ancient V2 manifest %d: %w", start, err)
 	}
 	expectedEnd := start + options.SegmentBlocks
 	if expectedEnd < start || options.SourceHead != expectedEnd {
-		return start, false, fmt.Errorf("ancient V2: published direct segment [%d,%d) does not match source head %d", start, expectedEnd, options.SourceHead)
+		return start, false, fmt.Errorf("ancient V2: disk-ahead direct coverage %d conflicts with requested direct segment [%d,%d) (source head %d)", durableCoverage, start, expectedEnd, options.SourceHead)
+	}
+	if durableCoverage != expectedEnd {
+		return start, false, fmt.Errorf("ancient V2: disk-ahead direct coverage %d conflicts with requested direct segment [%d,%d)", durableCoverage, start, expectedEnd)
+	}
+	if _, statErr := os.Stat(filepath.Join(f.datadir, "v2", "manifests", v2ManifestName(start, options.SegmentBlocks))); statErr != nil {
+		return start, false, fmt.Errorf("recover published ancient V2 manifest [%d,%d): %w", start, expectedEnd, statErr)
 	}
 	newStore, err := openV2Store(f.datadir)
 	if err != nil {
@@ -1299,8 +1350,9 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 		return start, false, err
 	}
 	if newStore.coverage != expectedEnd {
+		gotCov := newStore.coverage
 		_ = newStore.Close()
-		return start, false, fmt.Errorf("recover published ancient V2 coverage %d, want %d", newStore.coverage, expectedEnd)
+		return start, false, fmt.Errorf("recover published ancient V2 coverage %d, want %d", gotCov, expectedEnd)
 	}
 	newIndex, err := OpenTransactionIndexStore(f.datadir)
 	if err != nil {

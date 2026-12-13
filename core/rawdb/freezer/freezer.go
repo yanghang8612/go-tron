@@ -20,14 +20,17 @@
 package freezer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -54,8 +57,9 @@ const (
 )
 
 type freezerPendingBatch struct {
-	Version  uint16 `json:"version"`
-	PrevItem uint64 `json:"prevItem"`
+	Version  uint16   `json:"version"`
+	PrevItem *uint64  `json:"prevItem"`
+	Tables   []string `json:"tables"`
 }
 
 var (
@@ -132,9 +136,10 @@ type Freezer struct {
 	txIndex                    *TransactionIndexStore   // Immutable transaction hash -> location runs
 	v2DurableCoverage          atomic.Uint64            // Monotonic high-water durable V2 coverage published on disk
 	txIndexCleanupPending      atomic.Bool              // Retry pending orphan .gtxi cleanup on next tail expire
-	v2ExpiredSyncPending       atomic.Bool              // Lock-free mirror of len(v2ExpiredSyncDirs) > 0
+	v2ExpiredSyncPending       atomic.Bool              // Lock-free mirror of unresolved V2 expiry cleanup or dir syncs
 	v2ExpiredSyncDirs          map[string]struct{}      // Post-unlink V2 dirs still awaiting syncDir (guarded by v2Migrate)
 	v2RewriteTxInfoSyncPending bool                     // Post-unlink v2/tx_infos dir still awaiting syncDir (guarded by v2Migrate)
+	pendingBatchDirSync        bool                     // Post-unlink batch-pending.json dir sync still pending (guarded by writeLock)
 	repairStats                RepairStats
 	repairMetrics              freezerRepairMetrics
 	instanceLock               *flock.Flock // File-system lock to prevent double opens
@@ -238,31 +243,228 @@ func validateV2StoreTableSet(store *v2Store, expected map[string]struct{}) error
 	return nil
 }
 
-// ensureFreezerDir creates cleanDir (and any missing ancestors) and, for
-// writable opens, durably synchronizes every newly created directory through
-// its existing parent before FLOCK or table files are created. If any sync
-// fails, newly created empty directories are removed so retry re-establishes
-// the complete parent chain cleanly.
+// validatePersistedV1Tables performs a strictly read-only inspection of
+// top-level persisted V1 index/metadata files under FLOCK BEFORE newTable()
+// creates any files or repair() truncates any table:
+//   - Rejects NoSnappy compression mismatches where the opposite index
+//     extension (.cidx vs .ridx) already exists on disk.
+//   - Rejects incompatible table-family changes (adding a missing table or
+//     omitting an unconfigured live table) whenever any persisted V1 table
+//     still holds live rows (items > hidden), preserving the fully-expired
+//     direct-V2 exception where all persisted V1 tables have zero live rows as
+//     well as crash-divergence repair when all configured tables already exist.
+func validatePersistedV1Tables(cleanDir string, tables map[string]TableConfig) error {
+	entries, err := os.ReadDir(cleanDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	type persistedV1Table struct {
+		hasCompressed bool
+		hasRaw        bool
+		live          bool
+	}
+	persisted := make(map[string]*persistedV1Table)
+	inspectLive := func(name, idxFile string) (bool, error) {
+		idxPath := filepath.Join(cleanDir, idxFile)
+		f, err := os.Open(idxPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return false, nil
+			}
+			return false, err
+		}
+		defer f.Close()
+		st, err := f.Stat()
+		if err != nil {
+			return false, err
+		}
+		if st.Size() < indexEntrySize {
+			return false, nil
+		}
+		var hdrBuf [indexEntrySize]byte
+		if _, err := f.ReadAt(hdrBuf[:], 0); err != nil {
+			return false, err
+		}
+		var first indexEntry
+		first.unmarshalBinary(hdrBuf[:])
+		itemOffset := uint64(first.offset)
+
+		hidden := itemOffset
+		effectiveSize := st.Size() - (st.Size() % indexEntrySize)
+		metaPath := filepath.Join(cleanDir, fmt.Sprintf("%s.meta", name))
+		if mf, mErr := os.Open(metaPath); mErr == nil {
+			meta := decodeV2(mf)
+			if meta == nil {
+				meta = decodeV1(mf)
+			}
+			_ = mf.Close()
+			if meta != nil {
+				if meta.virtualTail > hidden {
+					hidden = meta.virtualTail
+				}
+				if meta.version == freezerTableV2 && meta.flushOffset >= indexEntrySize && meta.flushOffset < effectiveSize {
+					effectiveSize = meta.flushOffset - (meta.flushOffset % indexEntrySize)
+				}
+			}
+		} else if !errors.Is(mErr, os.ErrNotExist) {
+			return false, mErr
+		}
+		if effectiveSize < indexEntrySize {
+			return false, nil
+		}
+		durableItems := itemOffset + uint64(effectiveSize/indexEntrySize) - 1
+		rawItems := itemOffset + uint64((st.Size()-(st.Size()%indexEntrySize))/indexEntrySize) - 1
+		return durableItems > 0 || rawItems > 0 || hidden > 0, nil
+	}
+
+	anyLive := false
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		fileName := entry.Name()
+		var (
+			tableName  string
+			compressed bool
+		)
+		switch {
+		case strings.HasSuffix(fileName, ".cidx"):
+			tableName = strings.TrimSuffix(fileName, ".cidx")
+			compressed = true
+		case strings.HasSuffix(fileName, ".ridx"):
+			tableName = strings.TrimSuffix(fileName, ".ridx")
+			compressed = false
+		default:
+			continue
+		}
+		if tableName == "" {
+			continue
+		}
+		info := persisted[tableName]
+		if info == nil {
+			info = &persistedV1Table{}
+			persisted[tableName] = info
+		}
+		if compressed {
+			info.hasCompressed = true
+		} else {
+			info.hasRaw = true
+		}
+		live, err := inspectLive(tableName, fileName)
+		if err != nil {
+			return err
+		}
+		if live {
+			info.live = true
+			anyLive = true
+		}
+	}
+
+	for name, cfg := range tables {
+		info := persisted[name]
+		if info != nil {
+			if info.hasCompressed && info.hasRaw {
+				return fmt.Errorf("freezer table %s has conflicting .cidx and .ridx index files on disk", name)
+			}
+			if cfg.NoSnappy && info.hasCompressed {
+				return fmt.Errorf("freezer table %s compression mismatch: persisted snappy (.cidx), requested NoSnappy=true", name)
+			}
+			if !cfg.NoSnappy && info.hasRaw {
+				return fmt.Errorf("freezer table %s compression mismatch: persisted raw (.ridx), requested NoSnappy=false", name)
+			}
+		} else if anyLive {
+			return fmt.Errorf("freezer table %s does not exist on disk while persisted V1 tables have non-empty history", name)
+		}
+	}
+	if anyLive {
+		for name, info := range persisted {
+			if !info.live {
+				continue
+			}
+			if _, ok := tables[name]; !ok {
+				return fmt.Errorf("persisted non-empty V1 freezer table %s is missing from configured tables", name)
+			}
+		}
+	}
+	return nil
+}
+
+func syncExistingAncestors(fromDir string) error {
+	var chain []string
+	cur := filepath.Clean(fromDir)
+	for {
+		chain = append(chain, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	for i := len(chain) - 1; i >= 0; i-- {
+		dir := chain[i]
+		if err := atomicRenameSyncDir(dir); err != nil {
+			// Above fromDir and its immediate parent, an OS-level permission or
+			// read-only-mount boundary cannot have been mutated by freezer dir
+			// creation; skip only those unreachable high-level ancestors while
+			// failing closed on all other errors and on fromDir / its parent.
+			if i >= 2 && (errors.Is(err, os.ErrPermission) || isReadOnlyFSErr(err)) {
+				continue
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// ensureFreezerDir verifies cleanDir exists for readonly opens (without ever
+// creating directories) and, for writable opens, creates any missing ancestors
+// while durably synchronizing the full existing ancestor chain and every newly
+// created directory through its parent before FLOCK or table files are created.
 func ensureFreezerDir(cleanDir, flockFile string, readonly bool) error {
 	if readonly {
-		return os.MkdirAll(cleanDir, 0755)
+		info, err := os.Stat(cleanDir)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("ancient datadir %q is not a directory", cleanDir)
+		}
+		return nil
 	}
-	var createdAncestors []string
-	probe := cleanDir
+	absDir, err := filepath.Abs(cleanDir)
+	if err != nil {
+		return err
+	}
+	absDir = filepath.Clean(absDir)
+	var (
+		createdAncestors []string
+		existingAncestor string
+	)
+	probe := absDir
 	for {
 		if _, err := os.Stat(probe); err == nil {
+			existingAncestor = probe
 			break
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		parent := filepath.Dir(probe)
 		if parent == probe {
+			existingAncestor = probe
 			break
 		}
 		createdAncestors = append(createdAncestors, probe)
 		probe = parent
 	}
 	if len(createdAncestors) > 0 {
+		if existingAncestor != "" {
+			if err := syncExistingAncestors(existingAncestor); err != nil {
+				return err
+			}
+		}
 		created := make([]string, 0, len(createdAncestors))
 		cleanupCreated := func() {
 			for i := len(created) - 1; i >= 0; i-- {
@@ -274,6 +476,12 @@ func ensureFreezerDir(cleanDir, flockFile string, readonly bool) error {
 			if err := os.Mkdir(dir, 0755); err != nil {
 				if errors.Is(err, os.ErrExist) {
 					if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
+						if parent := filepath.Dir(dir); parent != dir {
+							if syncErr := atomicRenameSyncDir(parent); syncErr != nil {
+								cleanupCreated()
+								return syncErr
+							}
+						}
 						continue
 					}
 				}
@@ -288,22 +496,21 @@ func ensureFreezerDir(cleanDir, flockFile string, readonly bool) error {
 				}
 			}
 		}
-		if err := atomicRenameSyncDir(cleanDir); err != nil {
+		if err := atomicRenameSyncDir(absDir); err != nil {
 			cleanupCreated()
 			return err
 		}
 		return nil
 	}
-	if err := os.MkdirAll(cleanDir, 0755); err != nil {
+	info, err := os.Stat(absDir)
+	if err != nil {
 		return err
 	}
+	if !info.IsDir() {
+		return fmt.Errorf("ancient datadir %q is not a directory", cleanDir)
+	}
 	if _, err := os.Stat(flockFile); errors.Is(err, os.ErrNotExist) {
-		if parent := filepath.Dir(cleanDir); parent != cleanDir {
-			if err := atomicRenameSyncDir(parent); err != nil {
-				return err
-			}
-		}
-		if err := atomicRenameSyncDir(cleanDir); err != nil {
+		if err := syncExistingAncestors(absDir); err != nil {
 			return err
 		}
 	}
@@ -314,6 +521,15 @@ func (f *Freezer) batchPendingPath() string {
 	return filepath.Join(f.datadir, batchPendingFilename)
 }
 
+func (f *Freezer) sortedTableNames() []string {
+	names := make([]string, 0, len(f.tables))
+	for name := range f.tables {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
 func (f *Freezer) readPendingBatchMarker() (freezerPendingBatch, bool, error) {
 	data, err := os.ReadFile(f.batchPendingPath())
 	if errors.Is(err, os.ErrNotExist) {
@@ -322,67 +538,92 @@ func (f *Freezer) readPendingBatchMarker() (freezerPendingBatch, bool, error) {
 	if err != nil {
 		return freezerPendingBatch{}, false, fmt.Errorf("read pending batch marker: %w", err)
 	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
 	var marker freezerPendingBatch
-	if err := json.Unmarshal(data, &marker); err != nil {
+	if err := dec.Decode(&marker); err != nil {
 		return freezerPendingBatch{}, false, fmt.Errorf("decode pending batch marker: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return freezerPendingBatch{}, false, errors.New("decode pending batch marker: trailing data")
 	}
 	if marker.Version != batchPendingVersion {
 		return freezerPendingBatch{}, false, fmt.Errorf("unsupported pending batch marker version %d", marker.Version)
 	}
+	if marker.PrevItem == nil {
+		return freezerPendingBatch{}, false, errors.New("pending batch marker missing prevItem")
+	}
+	if len(marker.Tables) == 0 {
+		return freezerPendingBatch{}, false, errors.New("pending batch marker missing tables")
+	}
+	seen := make(map[string]struct{}, len(marker.Tables))
+	for _, name := range marker.Tables {
+		if name == "" {
+			return freezerPendingBatch{}, false, errors.New("pending batch marker contains empty table name")
+		}
+		if _, dup := seen[name]; dup {
+			return freezerPendingBatch{}, false, fmt.Errorf("pending batch marker contains duplicate table %q", name)
+		}
+		seen[name] = struct{}{}
+	}
 	return marker, true, nil
 }
 
+func (f *Freezer) validatePendingBatchMarker(marker freezerPendingBatch, prunedTail uint64) error {
+	if len(marker.Tables) != len(f.tables) {
+		return fmt.Errorf("pending batch marker table set %v does not match configured tables (%d)", marker.Tables, len(f.tables))
+	}
+	for _, name := range marker.Tables {
+		if _, ok := f.tables[name]; !ok {
+			return fmt.Errorf("pending batch marker references unconfigured table %s", name)
+		}
+	}
+	prevItem := *marker.PrevItem
+	if prevItem < prunedTail {
+		return fmt.Errorf("pending batch rollback target %d is below tail %d", prevItem, prunedTail)
+	}
+	if f.v2 != nil && prevItem < f.v2.coverage {
+		return fmt.Errorf("pending batch rollback target %d is below immutable V2 coverage %d", prevItem, f.v2.coverage)
+	}
+	return nil
+}
+
 func (f *Freezer) writePendingBatchMarker(prevItem uint64) error {
+	target := prevItem
 	data, err := json.Marshal(freezerPendingBatch{
 		Version:  batchPendingVersion,
-		PrevItem: prevItem,
+		PrevItem: &target,
+		Tables:   f.sortedTableNames(),
 	})
 	if err != nil {
 		return err
 	}
-	return reset(f.batchPendingPath(), data)
-}
-
-func (f *Freezer) writePendingBatchMarkerBestEffort(prevItem uint64) {
-	if _, err := os.Stat(f.batchPendingPath()); err == nil {
-		return
+	if err := reset(f.batchPendingPath(), data); err != nil {
+		return err
 	}
-	data, err := json.Marshal(freezerPendingBatch{
-		Version:  batchPendingVersion,
-		PrevItem: prevItem,
-	})
-	if err != nil {
-		return
-	}
-	tmp, err := os.CreateTemp(f.datadir, "."+batchPendingFilename+".tmp-")
-	if err != nil {
-		return
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return
-	}
-	_ = tmp.Sync()
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return
-	}
-	if err := os.Rename(tmpName, f.batchPendingPath()); err != nil {
-		_ = os.Remove(tmpName)
-	}
+	f.pendingBatchDirSync = false
+	return nil
 }
 
 func (f *Freezer) clearPendingBatchMarker() (removed bool, err error) {
 	path := f.batchPendingPath()
 	if err := os.Remove(path); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+		if !f.pendingBatchDirSync {
 			return false, nil
 		}
-		return false, err
+	} else {
+		removed = true
+		f.pendingBatchDirSync = true
 	}
-	return true, atomicRenameSyncDir(f.datadir)
+	if err := atomicRenameSyncDir(f.datadir); err != nil {
+		return removed, err
+	}
+	f.pendingBatchDirSync = false
+	return removed, nil
 }
 
 // Stats is a stable, read-only snapshot of freezer-wide and per-table bounds.
@@ -511,8 +752,10 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 		writeMeter = metrics.NewRegisteredMeter(namespace+"ancient/write", nil)
 		sizeGauge  = metrics.NewRegisteredGauge(namespace+"ancient/size", nil)
 	)
-	// Ensure the datadir is not a symbolic link if it exists.
-	if info, err := os.Lstat(datadir); !os.IsNotExist(err) {
+	// Normalize datadir before Lstat so trailing slashes or "/." cannot
+	// bypass symlink rejection.
+	cleanDir := filepath.Clean(datadir)
+	if info, err := os.Lstat(cleanDir); !os.IsNotExist(err) {
 		if info == nil {
 			freezerLog.Warn("Could not Lstat ancient database", "path", datadir)
 			return nil, errors.New("lstat failed")
@@ -524,7 +767,6 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 	}
 	// Leveldb/Pebble uses LOCK as the filelock filename. To prevent the
 	// name collision, we use FLOCK as the lock name.
-	cleanDir := filepath.Clean(datadir)
 	flockFile := filepath.Join(cleanDir, "FLOCK")
 	if err := ensureFreezerDir(cleanDir, flockFile, readonly); err != nil {
 		return nil, err
@@ -540,14 +782,14 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 		return nil, errors.New("locking failed")
 	}
 
-	// Open and validate any retained immutable V2 store BEFORE creating or
-	// repairing V1 tables so an incompatible table configuration is rejected
-	// non-destructively (never truncating a valid V1 suffix).
+	// Open and validate any retained immutable V2 store and persisted V1 layout
+	// BEFORE creating or repairing V1 tables so incompatible table families or
+	// compression settings are rejected non-destructively.
 	configuredTables := make(map[string]struct{}, len(tables))
 	for name := range tables {
 		configuredTables[name] = struct{}{}
 	}
-	v2Store, err := openV2Store(datadir)
+	v2Store, err := openV2Store(cleanDir)
 	if err != nil {
 		lock.Unlock()
 		return nil, fmt.Errorf("open ancient V2: %w", err)
@@ -557,10 +799,15 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 		lock.Unlock()
 		return nil, err
 	}
+	if err := validatePersistedV1Tables(cleanDir, tables); err != nil {
+		_ = v2Store.Close()
+		lock.Unlock()
+		return nil, err
+	}
 
 	// Open all the supported data tables
 	freezer := &Freezer{
-		datadir:           datadir,
+		datadir:           cleanDir,
 		readonly:          readonly,
 		tables:            make(map[string]*freezerTable),
 		v2:                v2Store,
@@ -586,7 +833,7 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 
 	// Create the tables.
 	for name, config := range tables {
-		table, err := newTable(datadir, name, readMeter, writeMeter, sizeGauge, maxTableSize, config.toInternal(), readonly)
+		table, err := newTable(cleanDir, name, readMeter, writeMeter, sizeGauge, maxTableSize, config.toInternal(), readonly)
 		if err != nil {
 			closeOnErr()
 			return nil, err
@@ -624,7 +871,7 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 		closeOnErr()
 		return nil, fmt.Errorf("ancient V2 coverage %d leaves a gap before V1 tail %d", coverage, freezer.tail.Load())
 	}
-	freezer.txIndex, err = OpenTransactionIndexStore(datadir)
+	freezer.txIndex, err = OpenTransactionIndexStore(cleanDir)
 	if err != nil {
 		closeOnErr()
 		return nil, fmt.Errorf("open ancient transaction index: %w", err)
@@ -640,32 +887,37 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 				tableNames = append(tableNames, name)
 			}
 			sort.Strings(tableNames)
-			if err := syncPublishedV2Dirs(datadir, tableNames, freezer.v2, nil); err != nil {
+			if err := syncPublishedV2Dirs(cleanDir, tableNames, freezer.v2, nil); err != nil {
 				closeOnErr()
 				return nil, err
 			}
 		}
 		if freezer.txIndex != nil && (freezer.txIndex.Coverage() > 0 || freezer.txIndex.Tail() > 0) {
-			if err := syncPublishedTransactionIndexDirs(datadir, freezer.txIndex); err != nil {
+			if err := syncPublishedTransactionIndexDirs(cleanDir, freezer.txIndex); err != nil {
 				closeOnErr()
 				return nil, err
 			}
 		}
 		if freezer.v2 != nil && freezer.v2.tail > 0 {
 			if removed, cleanupErr := cleanupExpiredV2FilesWithPending(freezer.v2.base, freezer.v2.tail, freezer.v2ExpiredSyncDirs); cleanupErr != nil {
-				freezerLog.Warn("Expired ancient V2 cleanup failed", "db", datadir, "err", cleanupErr)
-			} else if removed > 0 {
-				freezerLog.Info("Cleaned expired ancient V2 segments", "db", datadir, "segments", removed, "tail", freezer.v2.tail)
+				// Record pending retry even when cleanup fails before the first
+				// directory is touched (e.g. v2 base sync or first unlink error).
+				freezer.v2ExpiredSyncPending.Store(true)
+				freezerLog.Warn("Expired ancient V2 cleanup failed", "db", cleanDir, "err", cleanupErr)
+			} else {
+				freezer.v2ExpiredSyncPending.Store(len(freezer.v2ExpiredSyncDirs) > 0)
+				if removed > 0 {
+					freezerLog.Info("Cleaned expired ancient V2 segments", "db", cleanDir, "segments", removed, "tail", freezer.v2.tail)
+				}
 			}
-			freezer.v2ExpiredSyncPending.Store(len(freezer.v2ExpiredSyncDirs) > 0)
 			if freezer.txIndex != nil && freezer.txIndex.Tail() < freezer.v2.tail {
-				if _, _, changed, expErr := expireTransactionIndexTail(datadir, freezer.v2.tail); expErr != nil {
-					freezerLog.Warn("Reconcile expired tx-index tail failed", "db", datadir, "tail", freezer.v2.tail, "err", expErr)
+				if _, _, changed, expErr := expireTransactionIndexTail(cleanDir, freezer.v2.tail); expErr != nil {
+					freezerLog.Warn("Reconcile expired tx-index tail failed", "db", cleanDir, "tail", freezer.v2.tail, "err", expErr)
 				} else if changed {
-					if refreshed, openErr := OpenTransactionIndexStore(datadir); openErr == nil {
-						if syncErr := syncPublishedTransactionIndexDirs(datadir, refreshed); syncErr != nil {
+					if refreshed, openErr := OpenTransactionIndexStore(cleanDir); openErr == nil {
+						if syncErr := syncPublishedTransactionIndexDirs(cleanDir, refreshed); syncErr != nil {
 							_ = refreshed.Close()
-							freezerLog.Warn("Sync reconciled tx-index dirs failed", "db", datadir, "tail", freezer.v2.tail, "err", syncErr)
+							freezerLog.Warn("Sync reconciled tx-index dirs failed", "db", cleanDir, "tail", freezer.v2.tail, "err", syncErr)
 						} else {
 							_ = freezer.txIndex.Close()
 							freezer.txIndex = refreshed
@@ -674,7 +926,7 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 				}
 			}
 		}
-		cleanup, cleanupErr := cleanupUnreferencedTransactionIndexRuns(datadir, freezer.txIndex)
+		cleanup, cleanupErr := cleanupUnreferencedTransactionIndexRuns(cleanDir, freezer.txIndex)
 		if cleanupErr != nil {
 			// Orphan cleanup is a space-reclamation repair. A transient unlink or
 			// directory-sync error must not make an otherwise valid index unusable;
@@ -1131,9 +1383,16 @@ func (f *Freezer) ancientRead(kind string, number uint64, noCopy bool) ([]byte, 
 		}
 		// A published segment can overlap V1 until reclamation. Keep the
 		// verified source as a fallback during that rollback window.
-		if !table.has(number) {
+		if number >= f.head.Load() || !table.has(number) {
 			return nil, err
 		}
+	}
+	// Never expose uncommitted eager V1 appends above the committed freezer head.
+	if number >= f.head.Load() {
+		if data, ok, v2Err := tryReadV2(); ok {
+			return data, v2Err
+		}
+		return nil, errOutOfBounds
 	}
 	data, err := table.Retrieve(number)
 	if err == nil || !errors.Is(err, errOutOfBounds) {
@@ -1217,8 +1476,8 @@ func (f *Freezer) AncientRange(kind string, start, count, maxBytes uint64) ([][]
 
 		if v2Covered {
 			if v2Err != nil {
-				if len(output) == 0 && table.has(next) {
-					return table.RetrieveItems(start, count, maxBytes)
+				if committedHead := f.head.Load(); len(output) == 0 && next < committedHead && table.has(next) {
+					return table.RetrieveItems(start, min(count, committedHead-start), maxBytes)
 				}
 				if len(output) > 0 && errors.Is(v2Err, errOutOfBounds) {
 					return output, nil
@@ -1242,7 +1501,23 @@ func (f *Freezer) AncientRange(kind string, start, count, maxBytes uint64) ([][]
 			}
 		}
 
-		suffix, err := table.RetrieveItems(next, remaining, remBytes)
+		// Bound V1 range reads by committed f.head so concurrent readers cannot
+		// observe uncommitted eager appends before ModifyAncients commits.
+		committedHead := f.head.Load()
+		if next >= committedHead {
+			f.v2Mu.RLock()
+			migrated := f.v2 != nil && f.v2.has(kind, next)
+			f.v2Mu.RUnlock()
+			if migrated {
+				continue
+			}
+			if len(output) > 0 {
+				return output, nil
+			}
+			return nil, errOutOfBounds
+		}
+		v1Limit := min(remaining, committedHead-next)
+		suffix, err := table.RetrieveItems(next, v1Limit, remBytes)
 		if err != nil {
 			if errors.Is(err, errOutOfBounds) {
 				// Online V2 migration may have installed the segment covering
@@ -1300,7 +1575,10 @@ func (f *Freezer) AncientCount(kind string) (uint64, error) {
 	if !ok {
 		return 0, errUnknownTable
 	}
-	count := table.items.Load()
+	// Clamp V1 count by committed f.head so concurrent readers never observe
+	// uncommitted eager appends, while keeping min(table.items, f.head) below
+	// f.head during partial TruncateHead.
+	count := min(table.items.Load(), f.head.Load())
 	f.v2Mu.RLock()
 	var coverage uint64
 	if f.v2 != nil && (f.v2.coverage == f.v2.tail || len(f.v2.segments[kind]) > 0) {
@@ -1326,10 +1604,11 @@ func (f *Freezer) HasAncient(kind string, number uint64) (bool, error) {
 	if table == nil {
 		return false, errUnknownTable
 	}
-	// Check V1 before V2: online V2 migration installs the V2 segment under
-	// v2Mu strictly before advancing the V1 virtual tail, so checking V1 then
-	// V2 eliminates false negatives across the transition.
-	if table.has(number) {
+	// Check V1 (bounded by committed f.head) before V2: online V2 migration
+	// installs the V2 segment under v2Mu strictly before advancing the V1
+	// virtual tail, so checking V1 then V2 eliminates false negatives across
+	// the transition while hiding uncommitted eager V1 appends.
+	if number < f.head.Load() && table.has(number) {
 		return true, nil
 	}
 	f.v2Mu.RLock()
@@ -1606,6 +1885,11 @@ func (f *Freezer) ModifyAncients(fn func(AncientWriteOp) error) (writeSize int64
 	if err := f.checkRecoveryErr(); err != nil {
 		return 0, err
 	}
+	if f.pendingBatchDirSync {
+		if _, err := f.clearPendingBatchMarker(); err != nil {
+			return 0, err
+		}
+	}
 	for _, table := range f.tables {
 		if f.head.Load() > table.items.Load() {
 			return 0, errors.New("ancient freezer is in direct V2 mode; V1 append is disabled")
@@ -1646,10 +1930,13 @@ func (f *Freezer) ModifyAncients(fn func(AncientWriteOp) error) (writeSize int64
 			}
 			if eagerMarkerAttempted {
 				if rollbackFailed {
-					// Preserve the durable rollback boundary across restart so
+					// Preserve a durable rollback boundary across restart so
 					// repair() truncates every table back to prevItem.
 					if eagerMarkerRemoved || !eagerMarkerWritten {
-						f.writePendingBatchMarkerBestEffort(prevItem)
+						if rewriteErr := f.writePendingBatchMarker(prevItem); rewriteErr != nil {
+							f.recordRecoveryErr(rewriteErr)
+							freezerLog.Error("Freezer pending batch marker restore failed after rollback failure", "index", prevItem, "err", rewriteErr)
+						}
 					}
 				} else {
 					if _, clearErr := f.clearPendingBatchMarker(); clearErr != nil {
@@ -1681,7 +1968,7 @@ func (f *Freezer) ModifyAncients(fn func(AncientWriteOp) error) (writeSize int64
 	if err != nil {
 		return 0, err
 	}
-	if eagerMarkerWritten {
+	if eagerMarkerAttempted {
 		removed, clearErr := f.clearPendingBatchMarker()
 		eagerMarkerRemoved = removed
 		if clearErr != nil {
@@ -1792,6 +2079,23 @@ func (f *Freezer) truncateTailLocked(items uint64) (uint64, error) {
 	if items <= otail {
 		return otail, nil
 	}
+	// Never let V1 virtual tail advance past nonzero immutable V2 coverage,
+	// which would persist a gap [V2Coverage, V1Tail) that startup permanently rejects.
+	v2Cov := f.V2Coverage()
+	if recorded := f.v2DurableCoverage.Load(); recorded > v2Cov {
+		v2Cov = recorded
+	}
+	durableV2Cov, err := durableV2CoverageOnDisk(f.datadir)
+	if err != nil {
+		return 0, fmt.Errorf("inspect durable ancient V2 coverage before tail truncation: %w", err)
+	}
+	if durableV2Cov > v2Cov {
+		v2Cov = durableV2Cov
+		f.recordDurableV2Coverage(durableV2Cov)
+	}
+	if v2Cov > 0 && items > v2Cov {
+		return 0, fmt.Errorf("tail truncation %d exceeds immutable V2 coverage %d", items, v2Cov)
+	}
 	for kind, table := range f.tables {
 		if !table.config.prunable {
 			return 0, fmt.Errorf("freezer table %s is not prunable", kind)
@@ -1897,9 +2201,6 @@ func (f *Freezer) expireV2TailLocked(targetTail uint64) (uint64, uint64, int, er
 	if f.v2ExpiredSyncDirs == nil {
 		f.v2ExpiredSyncDirs = make(map[string]struct{})
 	}
-	defer func() {
-		f.v2ExpiredSyncPending.Store(len(f.v2ExpiredSyncDirs) > 0)
-	}()
 	f.v2Mu.RLock()
 	store := f.v2
 	if store == nil {
@@ -1912,10 +2213,12 @@ func (f *Freezer) expireV2TailLocked(targetTail uint64) (uint64, uint64, int, er
 	f.v2Mu.RUnlock()
 
 	if count == 0 || candidateTail <= oldTail {
-		if oldTail > 0 || len(f.v2ExpiredSyncDirs) > 0 {
+		if oldTail > 0 || len(f.v2ExpiredSyncDirs) > 0 || f.v2ExpiredSyncPending.Load() {
 			if _, err := cleanupExpiredV2FilesWithPending(store.base, oldTail, f.v2ExpiredSyncDirs); err != nil {
+				f.v2ExpiredSyncPending.Store(true)
 				return oldTail, oldTail, 0, err
 			}
+			f.v2ExpiredSyncPending.Store(len(f.v2ExpiredSyncDirs) > 0)
 			if oldTail > 0 && (f.TransactionIndexTail() < oldTail || f.txIndexCleanupPending.Load()) {
 				if _, err := f.expireTransactionIndexTailLocked(oldTail); err != nil {
 					return oldTail, oldTail, 0, err
@@ -1942,8 +2245,10 @@ func (f *Freezer) expireV2TailLocked(targetTail uint64) (uint64, uint64, int, er
 		_ = reader.Close()
 	}
 	if _, err := cleanupExpiredV2FilesWithPending(store.base, candidateTail, f.v2ExpiredSyncDirs); err != nil {
+		f.v2ExpiredSyncPending.Store(true)
 		return oldTail, candidateTail, count, err
 	}
+	f.v2ExpiredSyncPending.Store(len(f.v2ExpiredSyncDirs) > 0)
 	if _, err := f.expireTransactionIndexTailLocked(candidateTail); err != nil {
 		return oldTail, candidateTail, count, err
 	}
@@ -2091,6 +2396,11 @@ func (f *Freezer) Sync() error {
 	if err := f.checkRecoveryErr(); err != nil {
 		return err
 	}
+	if f.pendingBatchDirSync {
+		if _, err := f.clearPendingBatchMarker(); err != nil {
+			return err
+		}
+	}
 	if hook := f.testBeforeSyncTables; hook != nil {
 		hook()
 	}
@@ -2110,7 +2420,14 @@ func (f *Freezer) Sync() error {
 // validate checks that every table has the same boundary.
 // Used instead of `repair` in readonly mode.
 func (f *Freezer) validate() error {
+	pending, hasPending, err := f.readPendingBatchMarker()
+	if err != nil {
+		return err
+	}
 	if len(f.tables) == 0 {
+		if hasPending {
+			return f.validatePendingBatchMarker(pending, 0)
+		}
 		return nil
 	}
 	var (
@@ -2148,10 +2465,13 @@ func (f *Freezer) validate() error {
 		tmp := uint64(0)
 		prunedTail = &tmp
 	}
-	if pending, hasPending, err := f.readPendingBatchMarker(); err != nil {
-		return err
-	} else if hasPending && head > pending.PrevItem {
-		return fmt.Errorf("freezer has uncommitted eager batch pending rollback to %d (head %d)", pending.PrevItem, head)
+	if hasPending {
+		if err := f.validatePendingBatchMarker(pending, *prunedTail); err != nil {
+			return err
+		}
+		if head > *pending.PrevItem {
+			return fmt.Errorf("freezer has uncommitted eager batch pending rollback to %d (head %d)", *pending.PrevItem, head)
+		}
 	}
 
 	f.head.Store(head)
@@ -2161,6 +2481,10 @@ func (f *Freezer) validate() error {
 
 // repair truncates all data tables to the same length.
 func (f *Freezer) repair() error {
+	pendingBatch, hasPendingBatch, err := f.readPendingBatchMarker()
+	if err != nil {
+		return err
+	}
 	var (
 		head       = uint64(math.MaxUint64)
 		prunedTail = uint64(0)
@@ -2173,19 +2497,12 @@ func (f *Freezer) repair() error {
 	if len(f.tables) == 0 {
 		head = 0
 	}
-	pendingBatch, hasPendingBatch, err := f.readPendingBatchMarker()
-	if err != nil {
-		return err
-	}
 	if hasPendingBatch {
-		if pendingBatch.PrevItem < prunedTail {
-			return fmt.Errorf("pending batch rollback target %d is below tail %d", pendingBatch.PrevItem, prunedTail)
+		if err := f.validatePendingBatchMarker(pendingBatch, prunedTail); err != nil {
+			return err
 		}
-		if f.v2 != nil && pendingBatch.PrevItem < f.v2.coverage {
-			return fmt.Errorf("pending batch rollback target %d is below immutable V2 coverage %d", pendingBatch.PrevItem, f.v2.coverage)
-		}
-		if pendingBatch.PrevItem < head {
-			head = pendingBatch.PrevItem
+		if *pendingBatch.PrevItem < head {
+			head = *pendingBatch.PrevItem
 		}
 	}
 	repair := RepairStats{

@@ -949,7 +949,11 @@ func TestCompactV2OnceStopsWhenV1SourceWasPruned(t *testing.T) {
 	namespace := "test/freezer/v2-source-pruned/"
 	unregisterRunnerMetricNamespace(namespace)
 	t.Cleanup(func() { unregisterRunnerMetricNamespace(namespace) })
-	f := newFreezer(t)
+	dir := t.TempDir()
+	f, err := rawdbfreezer.NewFreezer(dir, "", false, 2049, FreezerTableSet())
+	if err != nil {
+		t.Fatal(err)
+	}
 	for number := uint64(0); number < 128; number++ {
 		if _, err := f.ModifyAncients(func(op rawdb.AncientWriteOp) error {
 			if err := op.AppendRaw(rawdbAncientBlocks, number, blockBytes(number)); err != nil {
@@ -960,21 +964,27 @@ func TestCompactV2OnceStopsWhenV1SourceWasPruned(t *testing.T) {
 			}
 			return op.AppendRaw(rawdbAncientStateRoots, number, stateRootBytes(number))
 		}); err != nil {
+			_ = f.Close()
 			t.Fatal(err)
 		}
 	}
-	if result, err := f.MigrateV2(rawdbfreezer.V2MigrationOptions{
-		Tables:        []string{rawdbAncientBlocks, rawdbAncientTxInfos, rawdbAncientStateRoots},
-		SegmentBlocks: 64,
-		FrameBlocks:   8,
-		MaxSegments:   1,
-		Online:        true,
-	}); err != nil || result.End != 64 {
-		t.Fatalf("seed V2 coverage = %+v/%v, want end 64", result, err)
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
 	}
+	// Valid reopenable pruned-source state: V2Coverage == 0 while V1Tail == 80.
 	if _, err := f.TruncateTail(80); err != nil {
-		t.Fatalf("advance V1 tail beyond V2: %v", err)
+		_ = f.Close()
+		t.Fatalf("advance V1 tail without V2 coverage: %v", err)
 	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close pruned-source freezer: %v", err)
+	}
+	f, err = rawdbfreezer.NewFreezer(dir, "", false, 2049, FreezerTableSet())
+	if err != nil {
+		t.Fatalf("reopen pruned-source freezer: %v", err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
 	store := &failingV2Freezer{
 		freezerWriter: &freezerWriter{AncientReader: rawdb.NewFreezerReader(f), f: f},
 		err:           errors.New("migration must not run"),

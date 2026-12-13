@@ -38,3 +38,7 @@ func syncDir(name string) error {
 	}
 	return nil
 }
+
+func isReadOnlyFSErr(err error) bool {
+	return errors.Is(err, syscall.EROFS)
+}

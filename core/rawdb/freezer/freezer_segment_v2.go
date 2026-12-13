@@ -1929,19 +1929,37 @@ func cleanupExpiredV2FilesWithPending(base string, tail uint64, pendingDirs map[
 	if tail == 0 && len(pendingDirs) == 0 {
 		return 0, nil
 	}
-	removed := 0
-	touchedDirs := make(map[string]struct{}, len(pendingDirs)+4)
+	manifestDir := filepath.Clean(filepath.Join(base, "manifests"))
+	var expiredManifestPaths []string
+	touchedSegDirs := make(map[string]struct{}, len(pendingDirs)+4)
+	pendingManifestDir := false
 	for dir := range pendingDirs {
-		touchedDirs[dir] = struct{}{}
-	}
-	recordTouched := func(dir string) {
-		touchedDirs[dir] = struct{}{}
-		if pendingDirs != nil {
-			pendingDirs[dir] = struct{}{}
+		clean := filepath.Clean(dir)
+		if clean == manifestDir {
+			pendingManifestDir = true
+		} else {
+			touchedSegDirs[clean] = struct{}{}
 		}
 	}
+	recordSegDir := func(dir string) {
+		clean := filepath.Clean(dir)
+		touchedSegDirs[clean] = struct{}{}
+		if pendingDirs != nil {
+			pendingDirs[clean] = struct{}{}
+		}
+	}
+	recordManifestDir := func() {
+		pendingManifestDir = true
+		if pendingDirs != nil {
+			pendingDirs[manifestDir] = struct{}{}
+		}
+	}
+
+	// Phase 1: discover expired manifests, sync v2 base (tail.json durability),
+	// unlink expired segment files, and sync EVERY touched segment directory
+	// BEFORE unlinking any expired manifest. That way a crash before segment
+	// deletions are durable leaves the manifest on disk for restart discovery.
 	if tail > 0 {
-		manifestDir := filepath.Join(base, "manifests")
 		entries, err := os.ReadDir(manifestDir)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return 0, fmt.Errorf("read ancient V2 manifests for cleanup: %w", err)
@@ -1957,7 +1975,7 @@ func cleanupExpiredV2FilesWithPending(base string, tail uint64, pendingDirs map[
 				continue
 			}
 			if err != nil {
-				return removed, fmt.Errorf("read expired ancient V2 manifest %s: %w", entry.Name(), err)
+				return 0, fmt.Errorf("read expired ancient V2 manifest %s: %w", entry.Name(), err)
 			}
 			var manifest v2Manifest
 			if err := json.Unmarshal(data, &manifest); err != nil {
@@ -1970,7 +1988,7 @@ func cleanupExpiredV2FilesWithPending(base string, tail uint64, pendingDirs map[
 				// Ensure v2/tail.json's parent directory is durably synced before
 				// unlinking any expired segment or manifest it superseded.
 				if err := v2ReconcileSyncDir(base); err != nil {
-					return removed, fmt.Errorf("sync ancient V2 directory before expired cleanup: %w", err)
+					return 0, fmt.Errorf("sync ancient V2 directory before expired cleanup: %w", err)
 				}
 				tailDirSynced = true
 			}
@@ -1981,28 +1999,43 @@ func cleanupExpiredV2FilesWithPending(base string, tail uint64, pendingDirs map[
 				segDir := filepath.Join(base, kind)
 				segPath := filepath.Join(segDir, name)
 				if err := os.Remove(segPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-					return removed, fmt.Errorf("remove expired ancient V2 segment %s: %w", segPath, err)
+					return 0, fmt.Errorf("remove expired ancient V2 segment %s: %w", segPath, err)
 				}
-				recordTouched(segDir)
+				recordSegDir(segDir)
 			}
-			if err := os.Remove(manifestPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return removed, fmt.Errorf("remove expired ancient V2 manifest %s: %w", manifestPath, err)
-			}
-			recordTouched(manifestDir)
-			removed++
+			expiredManifestPaths = append(expiredManifestPaths, manifestPath)
 		}
 	}
-	dirs := make([]string, 0, len(touchedDirs))
-	for dir := range touchedDirs {
-		dirs = append(dirs, dir)
+	segDirs := make([]string, 0, len(touchedSegDirs))
+	for dir := range touchedSegDirs {
+		segDirs = append(segDirs, dir)
 	}
-	sort.Strings(dirs)
-	for _, dir := range dirs {
+	sort.Strings(segDirs)
+	for _, dir := range segDirs {
 		if err := v2ReconcileSyncDir(dir); err != nil {
-			return removed, fmt.Errorf("sync ancient V2 dir %s: %w", dir, err)
+			return 0, fmt.Errorf("sync ancient V2 dir %s: %w", dir, err)
 		}
 		if pendingDirs != nil {
 			delete(pendingDirs, dir)
+		}
+	}
+
+	// Phase 2: all expired segment unlinks are now durable on disk; unlink the
+	// expired manifests and sync v2/manifests last.
+	removed := 0
+	for _, manifestPath := range expiredManifestPaths {
+		if err := os.Remove(manifestPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return removed, fmt.Errorf("remove expired ancient V2 manifest %s: %w", manifestPath, err)
+		}
+		recordManifestDir()
+		removed++
+	}
+	if pendingManifestDir {
+		if err := v2ReconcileSyncDir(manifestDir); err != nil {
+			return removed, fmt.Errorf("sync ancient V2 dir %s: %w", manifestDir, err)
+		}
+		if pendingDirs != nil {
+			delete(pendingDirs, manifestDir)
 		}
 	}
 	return removed, nil
