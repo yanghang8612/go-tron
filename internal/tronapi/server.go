@@ -50,6 +50,7 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 	if maxReqBytes <= 0 {
 		maxReqBytes = DefaultMaxRequestSize
 	}
+	api.SetMaxRequestSize(int(maxReqBytes))
 
 	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Body != nil {

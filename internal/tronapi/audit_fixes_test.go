@@ -2014,10 +2014,12 @@ func TestHTTP_Round6PermissionIDErrorCodesAndNonCanonicalDeploy(t *testing.T) {
 		stub.lastCallOpts = tronapi.ContractCallOptions{}
 		stub.txByBuilder = proto.Clone(fixedTriggerTx).(*corepb.Transaction)
 		recFee := httptest.NewRecorder()
-		mux.ServeHTTP(recFee, httptest.NewRequest(http.MethodPost, "/wallet/triggersmartcontract", strings.NewReader(fmt.Sprintf(
+		reqFee := httptest.NewRequest(http.MethodPost, "/wallet/triggersmartcontract", strings.NewReader(fmt.Sprintf(
 			`{"owner_address":"%s","contract_address":"%s","data":"6000","fee_limit":%s,"call_value":100,"token_id":1000001,"call_token_value":50,"visible":true}`,
 			ownerB58, contractB58, tc.rawFee,
-		))))
+		)))
+		reqFee.Header.Set("Content-Type", "application/json; charset=UTF-8")
+		mux.ServeHTTP(recFee, reqFee)
 		if recFee.Code != http.StatusOK {
 			t.Fatalf("triggersmartcontract fee_limit=%s status=%d body=%s", tc.rawFee, recFee.Code, recFee.Body.String())
 		}
@@ -2085,7 +2087,9 @@ func TestHTTP_Round6PermissionIDErrorCodesAndNonCanonicalDeploy(t *testing.T) {
 			wantMsg = fmt.Sprintf(wantMsg, strings.Index(badFeeBody, tc.rawFee)+1)
 		}
 		recBadFee := httptest.NewRecorder()
-		mux.ServeHTTP(recBadFee, httptest.NewRequest(http.MethodPost, "/wallet/triggersmartcontract", strings.NewReader(badFeeBody)))
+		reqBadFee := httptest.NewRequest(http.MethodPost, "/wallet/triggersmartcontract", strings.NewReader(badFeeBody))
+		reqBadFee.Header.Set("Content-Type", "application/json; charset=UTF-8")
+		mux.ServeHTTP(recBadFee, reqBadFee)
 		assertHTTPTriggerOtherError(t, "triggersmartcontract bad fee_limit="+tc.rawFee, recBadFee, true, wantMsg)
 	}
 	for _, tc := range []struct {
@@ -3228,11 +3232,11 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 		{"α", "α"},
 	} {
 		body := fmt.Sprintf(`{"owner_address":"%s","data":"00",%s:7,"visible":true}`, ownerB58, unq.key)
-		recU, outU := post("/wallet/triggerconstantcontract", body)
+		recU, outU := postWithCT("/wallet/triggerconstantcontract", "application/json; charset=UTF-8", body)
 		assertOtherErrExact("P2-R12-01 unquoted "+unq.key, recU, outU, true,
 			fmt.Sprintf("class org.tron.core.services.http.servlets.JsonFormat$ParseException : 1:%d: Expected identifier. -%s", strings.Index(body, unq.key)+1, unq.wantChar))
 	}
-	recCopyKey, outCopyKey := post("/wallet/triggerconstantcontract", fmt.Sprintf(
+	recCopyKey, outCopyKey := postWithCT("/wallet/triggerconstantcontract", "application/json; charset=UTF-8", fmt.Sprintf(
 		`{"owner_address":"%s","data":"00",©:7,"visible":true}`, ownerB58,
 	))
 	assertOtherErrExact("P2-R12-01 non-Java-identifier © rejected in Pass-1 (visible=false)", recCopyKey, outCopyKey, false,
@@ -3277,14 +3281,14 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 			strings.Index(quotedOneBody, `"1"`)+1))
 	cjk129 := strings.Repeat("中", 129)
 	cjk129Body := fmt.Sprintf(`{"owner_address":"%s","contract_address":"%s","data":"6000","call_value":"%s","visible":true}`, ownerB58, contractB58, cjk129)
-	recCJK129, outCJK129 := post("/wallet/triggerconstantcontract", cjk129Body)
+	recCJK129, outCJK129 := postWithCT("/wallet/triggerconstantcontract", "application/json; charset=UTF-8", cjk129Body)
 	// 131 UTF-16 units (quotes + 129 CJK) <= 256 -> BigInteger firstGroupLen = 131 % 9 = 5 (" + 4 CJK).
 	assertOtherErrExact("P2-R12-03 129 CJK chars (131 UTF-16 units) -> BigInteger first-group error", recCJK129, outCJK129, true,
 		fmt.Sprintf("class org.tron.core.services.http.servlets.JsonFormat$ParseException : 1:%d: Couldn't parse integer: For input string: ''中中中中'",
 			strings.Index(cjk129Body, `"`+cjk129+`"`)+1))
 	emoji128 := strings.Repeat("😀", 128)
 	emoji128Body := fmt.Sprintf(`{"owner_address":"%s","contract_address":"%s","data":"6000","call_value":"%s","visible":true}`, ownerB58, contractB58, emoji128)
-	recEmoji128, outEmoji128 := post("/wallet/triggerconstantcontract", emoji128Body)
+	recEmoji128, outEmoji128 := postWithCT("/wallet/triggerconstantcontract", "application/json; charset=UTF-8", emoji128Body)
 	// 2 quotes + 128*2 UTF-16 code units = 258 > 256.
 	assertOtherErrExact("P2-R12-03 128 emojis (258 UTF-16 units) -> length 258, max 256", recEmoji128, outEmoji128, true,
 		fmt.Sprintf("class org.tron.core.services.http.servlets.JsonFormat$ParseException : 1:%d: Couldn't parse integer: Integer token is too long: length 258, max 256",
@@ -3428,7 +3432,7 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 	// P2-R13-08: Supplementary unquoted field name (𐐀) and >50,000-UTF16-unit field names
 	// (quoted or unquoted) MUST fail in Pass 1 with visible=false INVALID JSON body, while
 	// exact 50,000-unit names succeed!
-	recSuppUnq, outSuppUnq := post("/wallet/triggerconstantcontract", fmt.Sprintf(
+	recSuppUnq, outSuppUnq := postWithCT("/wallet/triggerconstantcontract", "application/json; charset=UTF-8", fmt.Sprintf(
 		`{"owner_address":"%s","data":"00",𐐀:7,"visible":true}`, ownerB58,
 	))
 	assertOtherErrExact("P2-R13-08 supplementary unquoted key 𐐀 rejected in Pass 1", recSuppUnq, outSuppUnq, false,
@@ -3446,7 +3450,7 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 		{"unquoted_50001", fmt.Sprintf(`%s:7`, key50001), false},
 		{"quoted_25001_emoji", fmt.Sprintf(`"%s":7`, strings.Repeat("😀", 25001)), false},
 	} {
-		recN, outN := post("/wallet/triggerconstantcontract", fmt.Sprintf(
+		recN, outN := postWithCT("/wallet/triggerconstantcontract", "application/json; charset=UTF-8", fmt.Sprintf(
 			`{"owner_address":"%s","data":"00",%s,"visible":true}`, ownerB58, nc.frag,
 		))
 		if nc.ok {
@@ -3479,29 +3483,29 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 	// P2-R13-10: UTF-16 code-unit slicing for BigInteger super-radix groups & identifier errors
 	// splits supplementary characters cleanly and maps lone split surrogates to '?'.
 	emoji9Body := fmt.Sprintf(`{"owner_address":"%s","data":"00","call_value":"😀😀😀😀😀😀😀😀😀"}`, owner.Hex())
-	recE9, outE9 := post("/wallet/triggerconstantcontract", emoji9Body)
+	recE9, outE9 := postWithCT("/wallet/triggerconstantcontract", "application/json; charset=UTF-8", emoji9Body)
 	assertOtherErrExact("P2-R13-10 9 emojis BigInteger UTF-16 split group", recE9, outE9, false,
 		fmt.Sprintf("class org.tron.core.services.http.servlets.JsonFormat$ParseException : 1:%d: Couldn't parse integer: For input string: ''?'",
 			strings.Index(emoji9Body, `"😀`)+1))
 	emojiKeyBody := fmt.Sprintf(`{"owner_address":"%s","data":"00","😀":7}`, owner.Hex())
-	recEK, outEK := post("/wallet/triggerconstantcontract", emojiKeyBody)
+	recEK, outEK := postWithCT("/wallet/triggerconstantcontract", "application/json; charset=UTF-8", emojiKeyBody)
 	assertOtherErrExact("P2-R13-10 quoted emoji identifier error", recEK, outEK, false,
 		fmt.Sprintf("class org.tron.core.services.http.servlets.JsonFormat$ParseException : 1:%d: Expected identifier. -?",
 			strings.Index(emojiKeyBody, `"😀"`)+1))
 
 	// P2-R13-11: NBSP U+00A0 is NOT blank under Java Util.getVisiblePost / Jetty StringUtil.isBlank,
 	// and JsonFormat # comments stop at Unicode line terminator U+2028.
-	recNBSPTrig, outNBSPTrig := post("/wallet/triggerconstantcontract", "\u00a0")
+	recNBSPTrig, outNBSPTrig := postWithCT("/wallet/triggerconstantcontract", "application/json; charset=UTF-8", "\u00a0")
 	assertOtherErrExact("P2-R13-11 NBSP trigger -> INVALID JSON body", recNBSPTrig, outNBSPTrig, false,
 		"class org.tron.core.exception.InvalidHttpParameterException : INVALID JSON body")
 	for _, ep := range []string{"/wallet/proposalcreate", "/wallet/unfreezeasset"} {
-		recNBSP, outNBSP := post(ep, "\u00a0")
+		recNBSP, outNBSP := postWithCT(ep, "application/json; charset=UTF-8", "\u00a0")
 		if recNBSP.Code != 200 || outNBSP["Error"] != "INVALID JSON body" {
 			t.Fatalf("P2-R13-11 NBSP %s = (%d, %+v), want Error=\"INVALID JSON body\"", ep, recNBSP.Code, outNBSP)
 		}
 	}
 	lsCommentBody := fmt.Sprintf("{\"owner_address\":\"%s\",\"data\":\"00\",#x:\"a\u2028b\"\n}", owner.Hex())
-	recLS, outLS := post("/wallet/triggerconstantcontract", lsCommentBody)
+	recLS, outLS := postWithCT("/wallet/triggerconstantcontract", "application/json; charset=UTF-8", lsCommentBody)
 	wantLSCol := len([]rune(lsCommentBody[:strings.Index(lsCommentBody, "\u2028")])) + 1
 	assertOtherErrExact("P2-R13-11 # comment stopped by U+2028", recLS, outLS, false,
 		fmt.Sprintf("class org.tron.core.services.http.servlets.JsonFormat$ParseException : 1:%d: Expected identifier. -\u2028", wantLSCol))
@@ -3531,6 +3535,266 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 		if recBadF.Code != 200 || outBadF["Error"] != "INVALID form body" || stub.contractBuildCalls != 0 {
 			t.Fatalf("P2-R13-12 malformed UTF-8 form %q = (%d, %+v, calls=%d), want INVALID form body with 0 calls",
 				badForm, recBadF.Code, outBadF, stub.contractBuildCalls)
+		}
+	}
+
+	// 7l. Round-15 (P2-R14-04..08, P3-R14-02..05): Jetty MIME default charset, Java 17 charsets
+	//     and maximal-subpart UTF-8/UTF-16/Cp1252 replacement + empty-body charset validation,
+	//     WTF-8 object-key identity for lone surrogates, Jackson 500-char BigDecimalParser &
+	//     stripTrailingZeros underflow fallback, decoded UTF-8 body-size check (Util.checkBodySize),
+	//     Java 17 BMP identifier exclusion table, Unicode-only blank JSONException, comment EOF /
+	//     control-char parity, and Jetty terminal valueless truncated UTF-8 form key discard.
+	assertExtraDataBytes := func(label, ct, body string, wantData []byte) {
+		t.Helper()
+		rec, out := postWithCT("/wallet/triggerconstantcontract", ct, body)
+		if ro, _ := out["result"].(map[string]any); rec.Code != 200 || ro["result"] != true {
+			t.Fatalf("%s: status=%d body=%+v, want success", label, rec.Code, out)
+		}
+		txMap := out["transaction"].(map[string]any)
+		rawBytes, err := hex.DecodeString(txMap["raw_data_hex"].(string))
+		if err != nil {
+			t.Fatalf("%s: decode raw_data_hex: %v", label, err)
+		}
+		var raw corepb.TransactionRaw
+		if err := proto.Unmarshal(rawBytes, &raw); err != nil {
+			t.Fatalf("%s: unmarshal TransactionRaw: %v", label, err)
+		}
+		if !bytes.Equal(raw.GetData(), wantData) {
+			t.Fatalf("%s: raw_data.data = %x (%q), want %x (%q)", label, raw.GetData(), raw.GetData(), wantData, wantData)
+		}
+		sum := sha256.Sum256(rawBytes)
+		if txMap["txID"] != hex.EncodeToString(sum[:]) {
+			t.Fatalf("%s: txID = %v, want independent sha256 %x", label, txMap["txID"], sum)
+		}
+	}
+
+	// P2-R14-04: Jetty MIME-dependent default charset (application/json -> UTF-8;
+	// absent Content-Type & text/plain -> ISO-8859-1).
+	for _, dc := range []struct {
+		name     string
+		ct       string
+		rawExtra string
+		wantHex  string
+	}{
+		{"absent_utf8_c3a9", "", "\xc3\xa9", "c383c2a9"},
+		{"absent_latin1_e9", "", "\xe9", "c3a9"},
+		{"text_plain_latin1_e9", "text/plain", "\xe9", "c3a9"},
+		{"app_json_utf8_c3a9", "application/json", "\xc3\xa9", "c3a9"},
+		{"app_json_iso8859_1_e9", "application/json; charset=ISO-8859-1", "\xe9", "c3a9"},
+	} {
+		want, _ := hex.DecodeString(dc.wantHex)
+		body := fmt.Sprintf(`{"owner_address":"%s","data":"00","visible":true,"extra_data":"%s"}`, ownerB58, dc.rawExtra)
+		assertExtraDataBytes("P2-R14-04 "+dc.name, dc.ct, body, want)
+	}
+
+	// P2-R14-05: GBK, Shift_JIS, ISO-8859-15, windows-1252 undefined C1 (0x81),
+	// Java 17 UTF-8 maximal-subpart / 3-byte surrogate replacement, UTF-16LE high-surrogate
+	// pair consumption, and empty-body case-preserving UnsupportedEncodingException.
+	for _, cs := range []struct {
+		name     string
+		ct       string
+		rawExtra string
+		wantHex  string
+	}{
+		{"GBK_d6d0", "application/json; charset=GBK", "\xd6\xd0", "e4b8ad"},
+		{"Shift_JIS_9286", "application/json; charset=Shift_JIS", "\x92\x86", "e4b8ad"},
+		{"ISO-8859-15_a4", "application/json; charset=ISO-8859-15", "\xa4", "e282ac"},
+		{"windows-1252_81", "application/json; charset=windows-1252", "\x81", "efbfbd"},
+		{"UTF-8_e282", "application/json; charset=UTF-8", "\xe2\x82", "efbfbd"},
+		{"UTF-8_eda080", "application/json; charset=UTF-8", "\xed\xa0\x80", "efbfbd"},
+	} {
+		want, _ := hex.DecodeString(cs.wantHex)
+		body := fmt.Sprintf(`{"owner_address":"%s","data":"00","visible":true,"extra_data":"%s"}`, ownerB58, cs.rawExtra)
+		assertExtraDataBytes("P2-R14-05 "+cs.name, cs.ct, body, want)
+	}
+	// Encode entire body as UTF-16LE with raw bytes 00d84100 (U+D800 + 'A') inside extra_data:
+	// Java UTF_16LE consumes both code units as a single U+FFFD (efbfbd, NO trailing 0x41).
+	utf16LEPrefix := fmt.Sprintf(`{"owner_address":"%s","data":"00","visible":true,"extra_data":"`, ownerB58)
+	utf16LESuffix := `"}`
+	encodeUTF16LEASCII := func(s string) []byte {
+		out := make([]byte, 0, len(s)*2)
+		for i := 0; i < len(s); i++ {
+			out = append(out, s[i], 0x00)
+		}
+		return out
+	}
+	var utf16LEBuf bytes.Buffer
+	utf16LEBuf.Write(encodeUTF16LEASCII(utf16LEPrefix))
+	utf16LEBuf.Write([]byte{0x00, 0xd8, 0x41, 0x00})
+	utf16LEBuf.Write(encodeUTF16LEASCII(utf16LESuffix))
+	wantFFFD, _ := hex.DecodeString("efbfbd")
+	assertExtraDataBytes("P2-R14-05 UTF-16LE_00d84100", "application/json; charset=UTF-16LE", utf16LEBuf.String(), wantFFFD)
+
+	// Empty body MUST still validate explicit charset and preserve original case!
+	recBadCS, outBadCS := postWithCT("/wallet/triggerconstantcontract", "application/json; charset=X-BadCharset", "")
+	assertOtherErrExact("P2-R14-05 empty body preserves X-BadCharset case", recBadCS, outBadCS, false,
+		"class java.io.UnsupportedEncodingException : X-BadCharset")
+	for _, ep := range []string{"/wallet/proposalcreate", "/wallet/unfreezeasset"} {
+		recCSProc, outCSProc := postWithCT(ep, "application/json; charset=X-BadCharset", "")
+		if recCSProc.Code != 200 || outCSProc["Error"] != "unsupported charset in Content-Type" {
+			t.Fatalf("P2-R14-05 %s bad charset = (%d, %+v), want Error=\"unsupported charset in Content-Type\"", ep, recCSProc.Code, outCSProc)
+		}
+	}
+
+	// P2-R14-06: Distinct lone surrogate object keys vs '?' remain distinct in Jackson
+	// LinkedHashMap and serialize as '{"?":1,"?":2}', while identical '\uD800' keys collapse.
+	for _, kc := range []struct {
+		name     string
+		extraObj string
+		wantStr  string
+	}{
+		{"surrogate_and_qmark", `{"\uD800":1,"?":2}`, `{"?":1,"?":2}`},
+		{"distinct_surrogates", `{"\uD800":1,"\uD801":2}`, `{"?":1,"?":2}`},
+		{"duplicate_surrogate", `{"\uD800":1,"\uD800":2}`, `{"?":2}`},
+	} {
+		body := fmt.Sprintf("{\"owner_address\":\"%s\",\"data\":\"00\",\"visible\":true,#x:7,\"extra_data\":%s\n}", ownerB58, kc.extraObj)
+		assertExtraDataBytes("P2-R14-06 "+kc.name, "application/json; charset=UTF-8", body, []byte(kc.wantStr))
+	}
+
+	// P2-R14-07: Jackson BaseNodeDeserializer._fromBigDecimal stripTrailingZeros scale-underflow
+	// fallback (100e2147483647 -> 1.00E+2147483649) and 500-char BigDecimalParser switch.
+	bd500 := "0." + strings.Repeat("0", 486) + "1e2147483648"
+	if len(bd500) != 500 {
+		t.Fatalf("P2-R14-07 fixture len(bd500) = %d, want 500", len(bd500))
+	}
+	bd499 := "0." + strings.Repeat("0", 485) + "1e2147483648"
+	if len(bd499) != 499 {
+		t.Fatalf("P2-R14-07 fixture len(bd499) = %d, want 499", len(bd499))
+	}
+	for _, bdc := range []struct {
+		name    string
+		rawNum  string
+		wantStr string
+	}{
+		{"10e2147483647", "10e2147483647", "1E+2147483648"},
+		{"100e2147483647", "100e2147483647", "1.00E+2147483649"},
+		{"500char_fast_parser", bd500, "1E+2147483161"},
+	} {
+		body := fmt.Sprintf("{\"owner_address\":\"%s\",\"data\":\"00\",\"visible\":true,#x:7,\"extra_data\":%s\n}", ownerB58, bdc.rawNum)
+		assertExtraDataBytes("P2-R14-07 "+bdc.name, "application/json; charset=UTF-8", body, []byte(bdc.wantStr))
+	}
+	recBD499, outBD499 := postWithCT("/wallet/triggerconstantcontract", "application/json; charset=UTF-8",
+		fmt.Sprintf("{\"owner_address\":\"%s\",\"data\":\"00\",\"visible\":true,#x:7,\"extra_data\":%s\n}", ownerB58, bd499))
+	assertOtherErrExact("P2-R14-07 499-char control rejected in Pass-1 (visible=false)", recBD499, outBD499, false,
+		"class org.tron.core.exception.InvalidHttpParameterException : INVALID JSON body")
+
+	// P2-R14-08: Decoded UTF-8 body-size check (Util.checkBodySize) on ServerOptions{MaxRequestSize: 128}
+	// catches ISO-8859-1 bodies whose raw wire length <= 128 but decoded UTF-8 length > 128.
+	srv128 := tronapi.NewServerWithOptions(stub, 0, tronapi.ServerOptions{MaxRequestSize: 128})
+	isoBigTrigger := fmt.Sprintf(`{"owner_address":"%s","data":"00","visible":true,"extra_data":"%s"}`, ownerB58, strings.Repeat("\xe9", 23))
+	if len(isoBigTrigger) != 120 {
+		t.Fatalf("P2-R14-08 fixture len(isoBigTrigger) = %d, want 120 raw ISO-8859-1 bytes", len(isoBigTrigger))
+	}
+	recBigTrig := httptest.NewRecorder()
+	reqBigTrig := httptest.NewRequest(http.MethodPost, "/wallet/triggerconstantcontract", strings.NewReader(isoBigTrigger))
+	reqBigTrig.Header.Set("Content-Type", "application/json; charset=ISO-8859-1")
+	srv128.Handler().ServeHTTP(recBigTrig, reqBigTrig)
+	var outBigTrig map[string]any
+	_ = json.Unmarshal(recBigTrig.Body.Bytes(), &outBigTrig)
+	assertOtherErrExact("P2-R14-08 ISO-8859-1 120->143B trigger exceeds limit 128", recBigTrig, outBigTrig, false,
+		"class org.tron.core.exception.InvalidHttpParameterException : body size is too big, the limit is 128")
+	for _, ep := range []string{"/wallet/proposalcreate", "/wallet/unfreezeasset"} {
+		isoBigOther := fmt.Sprintf(`{"owner_address":"%s","extra":"%s"}`, ownerB58, strings.Repeat("\xe9", 60))
+		if len(isoBigOther) > 128 {
+			t.Fatalf("P2-R14-08 fixture len(isoBigOther) = %d, want <= 128 raw bytes", len(isoBigOther))
+		}
+		recBigO := httptest.NewRecorder()
+		reqBigO := httptest.NewRequest(http.MethodPost, ep, strings.NewReader(isoBigOther))
+		reqBigO.Header.Set("Content-Type", "application/json; charset=ISO-8859-1")
+		srv128.Handler().ServeHTTP(recBigO, reqBigO)
+		var outBigO map[string]any
+		_ = json.Unmarshal(recBigO.Body.Bytes(), &outBigO)
+		if recBigO.Code != 200 || outBigO["Error"] != "body size is too big, the limit is 128" {
+			t.Fatalf("P2-R14-08 %s ISO-8859-1 >128 decoded = (%d, %+v), want body size is too big, the limit is 128",
+				ep, recBigO.Code, outBigO)
+		}
+	}
+
+	// P3-R14-02: Java 17 BMP identifier exclusion table rejects Unicode 14..17 additions
+	// (e.g. U+0870 'ࡰ' and U+20C0 '⃀') during Pass-1 with visible=false INVALID JSON body.
+	for _, u17 := range []struct {
+		name string
+		ch   string
+	}{
+		{"U+0870", "\u0870"},
+		{"U+20C0", "\u20c0"},
+	} {
+		recU17, outU17 := postWithCT("/wallet/triggerconstantcontract", "application/json; charset=UTF-8",
+			fmt.Sprintf(`{"owner_address":"%s","data":"00",%s:7,"visible":true}`, ownerB58, u17.ch))
+		assertOtherErrExact("P3-R14-02 Java 17 rejects unquoted "+u17.name, recU17, outU17, false,
+			"class org.tron.core.exception.InvalidHttpParameterException : INVALID JSON body")
+	}
+
+	// P3-R14-03: Unicode-only blank bodies (U+2003, U+2028, U+2029, U+3000) skip getVisiblePost
+	// but trigger org.tron.json.JSONException (NOT NPE) in trigger servlets, and 1:1 Expected "{"
+	// in proposalcreate/unfreezeasset.
+	for _, uws := range []struct {
+		name string
+		ch   rune
+	}{
+		{"U+2003", '\u2003'},
+		{"U+2028", '\u2028'},
+		{"U+2029", '\u2029'},
+		{"U+3000", '\u3000'},
+	} {
+		raw := string(uws.ch)
+		recTrigUWS, outTrigUWS := postWithCT("/wallet/triggerconstantcontract", "application/json; charset=UTF-8", raw)
+		assertOtherErrExact("P3-R14-03 Unicode blank trigger "+uws.name, recTrigUWS, outTrigUWS, false,
+			fmt.Sprintf("class org.tron.json.JSONException : Unexpected character ('%c' (code %d / 0x%x)): expected a valid value (JSON String, Number, Array, Object or token 'null', 'true' or 'false')",
+				uws.ch, uws.ch, uws.ch))
+		for _, ep := range []string{"/wallet/proposalcreate", "/wallet/unfreezeasset"} {
+			recUWS, outUWS := postWithCT(ep, "application/json; charset=UTF-8", raw)
+			if recUWS.Code != 200 || outUWS["Error"] != `1:1: Expected "{".` {
+				t.Fatalf("P3-R14-03 Unicode blank %s(%s) = (%d, %+v), want 1:1: Expected \"{\".", ep, uws.name, recUWS.Code, outUWS)
+			}
+		}
+	}
+
+	// P3-R14-04: '#' comment reaching EOF proceeds to handleMissingField -> '1:80: Expected string.';
+	// ASCII control char 0x01 inside /*...*/ or //... comments fails Pass-1 with INVALID JSON body.
+	eofHashBody := fmt.Sprintf(`{"owner_address":"%s","data":"00",#x:7}`, owner.Hex())
+	recEOFHash, outEOFHash := postWithCT("/wallet/triggerconstantcontract", "application/json; charset=UTF-8", eofHashBody)
+	assertOtherErrExact("P3-R14-04 # comment reaching EOF -> Expected string.", recEOFHash, outEOFHash, false,
+		fmt.Sprintf("class org.tron.core.services.http.servlets.JsonFormat$ParseException : 1:%d: Expected string.", len(eofHashBody)+1))
+	for _, cc := range []struct {
+		name string
+		frag string
+	}{
+		{"block_comment_ctrl01", "/*x\x01*/\"z\":1"},
+		{"line_comment_ctrl01", "//x\x01\n\"z\":1"},
+	} {
+		recCC, outCC := postWithCT("/wallet/triggerconstantcontract", "application/json; charset=UTF-8",
+			fmt.Sprintf(`{"owner_address":"%s","data":"00",%s,"visible":true}`, ownerB58, cc.frag))
+		assertOtherErrExact("P3-R14-04 "+cc.name+" rejected in Pass-1", recCC, outCC, false,
+			"class org.tron.core.exception.InvalidHttpParameterException : INVALID JSON body")
+	}
+
+	// P3-R14-05: Terminal valueless truncated UTF-8 form component (&%C3, &%E2%82, &%F0%9F%98)
+	// is discarded by Jetty UrlEncoded.decodeUtf8To, whereas &%C3= and &%C3&x=1 produce a U+FFFD
+	// key that fails Pass-2 identifier parsing!
+	for _, okTerm := range []string{
+		fmt.Sprintf("owner_address=%s&%%C3", owner.Hex()),
+		fmt.Sprintf("owner_address=%s&%%E2%%82", owner.Hex()),
+		fmt.Sprintf("owner_address=%s&%%F0%%9F%%98", owner.Hex()),
+	} {
+		stub.txByBuilder = proto.Clone(fixedUnfreezeTx).(*corepb.Transaction)
+		stub.contractBuildCalls = 0
+		recTerm, outTerm := postWithCT("/wallet/unfreezeasset", "application/x-www-form-urlencoded", okTerm)
+		if recTerm.Code != 200 || outTerm["Error"] != nil || stub.contractBuildCalls != 1 {
+			t.Fatalf("P3-R14-05 terminal valueless form %q = (%d, %+v, calls=%d), want success with 1 buildCall",
+				okTerm, recTerm.Code, outTerm, stub.contractBuildCalls)
+		}
+	}
+	for _, badKeyForm := range []string{
+		fmt.Sprintf("owner_address=%s&%%C3=", owner.Hex()),
+		fmt.Sprintf("owner_address=%s&%%C3&x=1", owner.Hex()),
+	} {
+		stub.contractBuildCalls = 0
+		recBK, outBK := postWithCT("/wallet/unfreezeasset", "application/x-www-form-urlencoded", badKeyForm)
+		errStr, _ := outBK["Error"].(string)
+		if recBK.Code != 200 || !strings.Contains(errStr, "Expected identifier. -\uFFFD") || stub.contractBuildCalls != 0 {
+			t.Fatalf("P3-R14-05 non-discarded truncated form key %q = (%d, %+v, calls=%d), want Expected identifier. -\\uFFFD with 0 calls",
+				badKeyForm, recBK.Code, outBK, stub.contractBuildCalls)
 		}
 	}
 }

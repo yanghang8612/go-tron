@@ -26,12 +26,30 @@ import (
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 	"github.com/tronprotocol/go-tron/vm"
+	htmlcharset "golang.org/x/net/html/charset"
 	"google.golang.org/protobuf/proto"
 )
 
 type API struct {
 	backend          Backend
 	strictSolidified strictSolidifiedBlockBackend
+	maxRequestSize   int
+}
+
+// SetMaxRequestSize configures the decoded UTF-8 body size limit enforced by
+// Java-compatible servlets (mirroring java-tron Util.checkBodySize).
+func (api *API) SetMaxRequestSize(limit int) {
+	if api == nil {
+		return
+	}
+	api.maxRequestSize = limit
+}
+
+func (api *API) effectiveMaxBodySize() int {
+	if api != nil && api.maxRequestSize > 0 {
+		return api.maxRequestSize
+	}
+	return DefaultMaxRequestSize
 }
 
 func resolveBound(w http.ResponseWriter, boundFn blockBoundFunc) (uint64, bool) {
@@ -650,7 +668,7 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 	//     Permission_id or extra_data, and return Java's HTTP 200 OTHER_ERROR
 	//     envelope on JSON parse or post-simulation conversion failures.
 	start := time.Now()
-	req, visible, parseErr := decodeHTTPTriggerRequest(r, rawBody, false)
+	req, visible, parseErr := decodeHTTPTriggerRequest(r, rawBody, false, api.effectiveMaxBodySize())
 	if parseErr != nil {
 		writeHTTPTriggerOtherErrorWithResult(w, visible, parseErr, nil, time.Since(start).Microseconds(), true)
 		return
@@ -879,7 +897,7 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 		writeReadBodyError(w, err)
 		return
 	}
-	req, visible, parseErr := decodeHTTPTriggerRequest(r, rawBody, true)
+	req, visible, parseErr := decodeHTTPTriggerRequest(r, rawBody, true, api.effectiveMaxBodySize())
 	if parseErr != nil {
 		writeHTTPTriggerOtherError(w, visible, parseErr)
 		return
@@ -984,7 +1002,7 @@ func (api *API) handleEstimateEnergy(w http.ResponseWriter, r *http.Request, bou
 	// Util.getVisiblePost + Util.validateParameter + JsonFormat.merge +
 	// Util.parseMethod, ignoring fee_limit & Permission_id values, and emitting
 	// HTTP 200 OTHER_ERROR envelope (without default "result":false) on errors.
-	req, visible, parseErr := decodeHTTPTriggerRequest(r, rawBody, false)
+	req, visible, parseErr := decodeHTTPTriggerRequest(r, rawBody, false, api.effectiveMaxBodySize())
 	if parseErr != nil {
 		writeHTTPTriggerOtherError(w, visible, parseErr)
 		return
@@ -1293,7 +1311,9 @@ func writeHTTPProcessError(w http.ResponseWriter, err error) {
 		var cee *ContractExeError
 		switch {
 		case errors.As(err, &jhe):
-			if jhe.business && strings.TrimSpace(jhe.msg) != "" {
+			if jhe.className == "java.io.UnsupportedEncodingException" {
+				msg = "unsupported charset in Content-Type"
+			} else if jhe.business && strings.TrimSpace(jhe.msg) != "" {
 				msg = jhe.msg
 			}
 		case errors.As(err, &cve):
@@ -1578,6 +1598,52 @@ func writeCompactJSONString(sb *strings.Builder, s string) {
 	sb.WriteByte('"')
 }
 
+// encodeJavaObjectKey encodes a parsed field name into a map key that preserves
+// exact Java UTF-16 identity: valid UTF-8 strings pass through unchanged, while
+// lone UTF-16 surrogates are stored as 3-byte WTF-8 sequences (0xED 0xA0..0xBF
+// 0x80..0xBF) that can never collide with '?' or with each other.
+func encodeJavaObjectKey(s string, u16 []uint16) string {
+	if u16 == nil {
+		return s
+	}
+	var buf []byte
+	for i := 0; i < len(u16); i++ {
+		u := u16[i]
+		if u >= 0xD800 && u <= 0xDBFF && i+1 < len(u16) && u16[i+1] >= 0xDC00 && u16[i+1] <= 0xDFFF {
+			buf = utf8.AppendRune(buf, utf16.DecodeRune(rune(u), rune(u16[i+1])))
+			i++
+			continue
+		}
+		if u >= 0xD800 && u <= 0xDFFF {
+			buf = append(buf, 0xED, byte(0xA0|((u>>6)&0x3F)), byte(0x80|(u&0x3F)))
+			continue
+		}
+		buf = utf8.AppendRune(buf, rune(u))
+	}
+	return string(buf)
+}
+
+// decodeWTF8ObjectKey converts an encodeJavaObjectKey key into Java's UTF-8
+// output representation, turning any preserved 3-byte lone surrogate into '?'.
+func decodeWTF8ObjectKey(k string) string {
+	if utf8.ValidString(k) {
+		return k
+	}
+	var sb strings.Builder
+	sb.Grow(len(k))
+	for i := 0; i < len(k); {
+		if k[i] == 0xED && i+2 < len(k) && k[i+1] >= 0xA0 && k[i+1] <= 0xBF && k[i+2] >= 0x80 && k[i+2] <= 0xBF {
+			sb.WriteByte('?')
+			i += 3
+			continue
+		}
+		r, sz := utf8.DecodeRuneInString(k[i:])
+		sb.WriteRune(r)
+		i += sz
+	}
+	return sb.String()
+}
+
 func (n *javaJSONNode) writeCompactJSON(sb *strings.Builder) {
 	if n == nil {
 		sb.WriteString("null")
@@ -1611,7 +1677,7 @@ func (n *javaJSONNode) writeCompactJSON(sb *strings.Builder) {
 			if i > 0 {
 				sb.WriteByte(',')
 			}
-			writeCompactJSONString(sb, k)
+			writeCompactJSONString(sb, decodeWTF8ObjectKey(k))
 			sb.WriteByte(':')
 			n.fields[k].writeCompactJSON(sb)
 		}
@@ -1654,6 +1720,10 @@ func (p *javaJacksonParser) skipWSAndComments() error {
 			if p.src[p.pos+1] == '/' {
 				p.pos += 2
 				for p.pos < len(p.src) && p.src[p.pos] != '\n' {
+					c := p.src[p.pos]
+					if c < 0x20 && c != '\t' && c != '\r' {
+						return invalidJSONBodyErr()
+					}
 					p.pos++
 				}
 			} else if p.src[p.pos+1] == '*' {
@@ -1664,6 +1734,10 @@ func (p *javaJacksonParser) skipWSAndComments() error {
 						p.pos += 2
 						closed = true
 						break
+					}
+					c := p.src[p.pos]
+					if c < 0x20 && c != '\t' && c != '\n' && c != '\r' {
+						return invalidJSONBodyErr()
 					}
 					p.pos++
 				}
@@ -1794,11 +1868,40 @@ func isJacksonUnquotedASCIIByte(c byte) bool {
 		c == '_' || c == '$' || c == '@' || c == '#' || c == '*' || c == '-' || c == '+' || c == 0x7f
 }
 
-// isJavaIdentifierPartNonASCII mirrors Java Character.isJavaIdentifierPart(char)
+// java17ExcludedBMPIdentifierRanges lists the exact 141 BMP code points
+// added to Unicode after Unicode 13.0 (Java 17) that Go's newer Unicode table
+// classifies as identifier characters (L/Sc/Pc/Nd/Nl/Mn/Mc/Cf).
+var java17ExcludedBMPIdentifierRanges = [][2]uint16{
+	{0x0870, 0x0887}, {0x0889, 0x0891}, {0x0897, 0x089F}, {0x08B5, 0x08B5},
+	{0x08C8, 0x08D2}, {0x0C3C, 0x0C3C}, {0x0C5C, 0x0C5D}, {0x0CDC, 0x0CDD},
+	{0x0CF3, 0x0CF3}, {0x0ECE, 0x0ECE}, {0x170D, 0x170D}, {0x1715, 0x1715},
+	{0x171F, 0x171F}, {0x180F, 0x180F}, {0x1AC1, 0x1ADD}, {0x1AE0, 0x1AEB},
+	{0x1B4C, 0x1B4C}, {0x1C89, 0x1C8A}, {0x1DFA, 0x1DFA}, {0x20C0, 0x20C1},
+	{0x2C2F, 0x2C2F}, {0x2C5F, 0x2C5F}, {0x9FFD, 0x9FFF}, {0xA7C0, 0xA7C1},
+	{0xA7CB, 0xA7DC}, {0xA7F1, 0xA7F4},
+}
+
+func isExcludedByJava17BMP(u uint16) bool {
+	lo, hi := 0, len(java17ExcludedBMPIdentifierRanges)-1
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		rg := java17ExcludedBMPIdentifierRanges[mid]
+		if u < rg[0] {
+			hi = mid - 1
+		} else if u > rg[1] {
+			lo = mid + 1
+		} else {
+			return true
+		}
+	}
+	return false
+}
+
+// isJavaIdentifierPartNonASCII mirrors Java 17 Character.isJavaIdentifierPart(char)
 // for non-ASCII BMP code points (Jackson ReaderBasedJsonParser.java:1912-1935
 // scans UTF-16 chars, so supplementary runes r > 0xFFFF are rejected).
 func isJavaIdentifierPartNonASCII(r rune) bool {
-	if r > 0xFFFF {
+	if r > 0xFFFF || isExcludedByJava17BMP(uint16(r)) {
 		return false
 	}
 	return (r >= 0x0080 && r <= 0x009F) ||
@@ -1851,7 +1954,7 @@ func (p *javaJacksonParser) parseFieldName() (string, error) {
 		if nameUnits > maxJacksonNameLen {
 			return "", invalidJSONBodyErr()
 		}
-		return s, nil
+		return encodeJavaObjectKey(s, u16), nil
 	}
 	// Jackson ALLOW_UNQUOTED_FIELD_NAMES (JSON.java:31, ReaderBasedJsonParser.java:1912-1935,
 	// CharTypes.java:76-95).
@@ -1875,15 +1978,16 @@ func (p *javaJacksonParser) parseFieldName() (string, error) {
 	return "", invalidJSONBodyErr()
 }
 
-// formatJavaNormalizedBigDecimal mirrors Jackson JsonNodeFactory.numberNode(BigDecimal)
-// (USE_BIG_DECIMAL_FOR_FLOATS -> BigDecimal.stripTrailingZeros().toString()),
-// validating int32 exponent and scale bounds identically to Java 17 BigDecimal.
-func formatJavaNormalizedBigDecimal(neg bool, intPart, fracPart []byte, hasExp, expNeg bool, expPart []byte) (string, error) {
+// formatJavaNormalizedBigDecimal mirrors Jackson BigDecimalParser (switching to
+// FastBigDecimalParser at length >= 500) + BaseNodeDeserializer._fromBigDecimal
+// (calling BigDecimal.stripTrailingZeros() and falling back to the unstripped
+// BigDecimal on ArithmeticException scale underflow, then BigDecimal.toString()).
+func formatJavaNormalizedBigDecimal(rawLen int, neg bool, intPart, fracPart []byte, hasExp, expNeg bool, expPart []byte) (string, error) {
 	var exp int64
 	if hasExp {
 		trimmedExp := strings.TrimLeft(string(expPart), "0")
 		if trimmedExp != "" {
-			if len(trimmedExp) > 10 {
+			if len(trimmedExp) > 18 {
 				return "", invalidJSONBodyErr()
 			}
 			v, err := strconv.ParseInt(trimmedExp, 10, 64)
@@ -1893,7 +1997,9 @@ func formatJavaNormalizedBigDecimal(neg bool, intPart, fracPart []byte, hasExp, 
 			if expNeg {
 				v = -v
 			}
-			if v < math.MinInt32 || v > math.MaxInt32 {
+			// Below Jackson's 500-char FastBigDecimalParser threshold, Java
+			// BigDecimal(char[]) enforces int32 raw exponent bounds upfront.
+			if rawLen < 500 && (v < math.MinInt32 || v > math.MaxInt32) {
 				return "", invalidJSONBodyErr()
 			}
 			exp = v
@@ -1916,10 +2022,11 @@ func formatJavaNormalizedBigDecimal(neg bool, intPart, fracPart []byte, hasExp, 
 		end--
 	}
 	stripped := int64(len(unscaled) - end)
-	unscaled = unscaled[:end]
-	scale -= stripped
-	if scale < math.MinInt32 || scale > math.MaxInt32 {
-		return "", invalidJSONBodyErr()
+	// Mirror Jackson BaseNodeDeserializer._fromBigDecimal: catch ArithmeticException
+	// when stripTrailingZeros() underflows int32 scale and retain the original BigDecimal.
+	if scale-stripped >= math.MinInt32 {
+		unscaled = unscaled[:end]
+		scale -= stripped
 	}
 	sign := ""
 	if neg {
@@ -2018,7 +2125,7 @@ func (p *javaJacksonParser) parseNumber() (*javaJSONNode, error) {
 	}
 	node := &javaJSONNode{kind: jNumber, raw: raw}
 	if hasDot || hasExp {
-		decStr, err := formatJavaNormalizedBigDecimal(neg, p.src[intStart:intEnd], p.src[fracStart:fracEnd], hasExp, expNeg, p.src[expStart:expEnd])
+		decStr, err := formatJavaNormalizedBigDecimal(len(raw), neg, p.src[intStart:intEnd], p.src[fracStart:fracEnd], hasExp, expNeg, p.src[expStart:expEnd])
 		if err != nil {
 			return nil, err
 		}
@@ -2305,14 +2412,87 @@ func isValidJavaJSON(rawBody []byte) bool {
 
 const defaultMaxJavaFormKeys = 1000 // Jetty ContextHandler.DEFAULT_MAX_FORM_KEYS
 
-// windows1252C1 maps 0x80..0x9F in Windows-1252 (cp1252) to Unicode code points.
+// windows1252C1 maps 0x80..0x9F in Java Cp1252 to Unicode code points
+// (undefined slots 0x81, 0x8D, 0x8F, 0x90, 0x9D map to U+FFFD).
 var windows1252C1 = [32]rune{
-	0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
-	0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
-	0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
-	0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+	0x20AC, utf8.RuneError, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+	0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, utf8.RuneError, 0x017D, utf8.RuneError,
+	utf8.RuneError, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+	0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, utf8.RuneError, 0x017E, 0x0178,
 }
 
+// decodeJavaUTF8 mirrors Java 17 sun.nio.cs.UTF_8.Decoder replacement semantics
+// (maximal valid subpart + single U+FFFD for 3-byte surrogate sequences ed a0 80..ed bf bf).
+func decodeJavaUTF8(raw []byte) []byte {
+	if utf8.Valid(raw) {
+		return raw
+	}
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	n := len(raw)
+	for i := 0; i < n; {
+		b0 := raw[i]
+		if b0 < utf8.RuneSelf {
+			sb.WriteByte(b0)
+			i++
+			continue
+		}
+		r, sz := utf8.DecodeRune(raw[i:])
+		if r != utf8.RuneError || sz != 1 {
+			sb.WriteRune(r)
+			i += sz
+			continue
+		}
+		// Compute exact Java 17 UTF_8.Decoder malformed sequence length.
+		skip := 1
+		switch {
+		case b0 >= 0xE0 && b0 <= 0xEF:
+			if i+1 < n {
+				b1 := raw[i+1]
+				b1OK := false
+				if b0 == 0xE0 {
+					b1OK = b1 >= 0xA0 && b1 <= 0xBF
+				} else {
+					b1OK = b1 >= 0x80 && b1 <= 0xBF
+				}
+				if b1OK {
+					if b0 == 0xED && b1 >= 0xA0 && i+2 < n && raw[i+2] >= 0x80 && raw[i+2] <= 0xBF {
+						// Java UTF_8 consumes full 3-byte UTF-8 surrogate (ed a0 80..ed bf bf) as one U+FFFD.
+						skip = 3
+					} else {
+						skip = 2
+					}
+				}
+			}
+		case b0 >= 0xF0 && b0 <= 0xF4:
+			if i+1 < n {
+				b1 := raw[i+1]
+				var b1OK bool
+				switch b0 {
+				case 0xF0:
+					b1OK = b1 >= 0x90 && b1 <= 0xBF
+				case 0xF4:
+					b1OK = b1 >= 0x80 && b1 <= 0x8F
+				default:
+					b1OK = b1 >= 0x80 && b1 <= 0xBF
+				}
+				if b1OK {
+					skip = 2
+					if i+2 < n && raw[i+2] >= 0x80 && raw[i+2] <= 0xBF {
+						skip = 3
+					}
+				}
+			}
+		}
+		sb.WriteRune(utf8.RuneError)
+		i += skip
+	}
+	return []byte(sb.String())
+}
+
+// decodeUTF16Bytes mirrors Java 17 UnicodeDecoder (UTF-16BE / UTF-16LE / UTF-16):
+// an unpaired high surrogate followed by any 2-byte code unit consumes the 4-byte
+// pair as a single U+FFFD; an unpaired low surrogate consumes only its own 2 bytes.
 func decodeUTF16Bytes(raw []byte, bigEndian bool) []byte {
 	var sb strings.Builder
 	sb.Grow(len(raw))
@@ -2329,22 +2509,26 @@ func decodeUTF16Bytes(raw []byte, bigEndian bool) []byte {
 			u = (uint16(raw[i+1]) << 8) | uint16(raw[i])
 		}
 		i += 2
-		if u >= 0xD800 && u <= 0xDBFF && i+1 < n {
-			var u2 uint16
-			if bigEndian {
-				u2 = (uint16(raw[i]) << 8) | uint16(raw[i+1])
-			} else {
-				u2 = (uint16(raw[i+1]) << 8) | uint16(raw[i])
-			}
-			if u2 >= 0xDC00 && u2 <= 0xDFFF {
-				sb.WriteRune(utf16.DecodeRune(rune(u), rune(u2)))
+		if u >= 0xD800 && u <= 0xDBFF {
+			if i+1 < n {
+				var u2 uint16
+				if bigEndian {
+					u2 = (uint16(raw[i]) << 8) | uint16(raw[i+1])
+				} else {
+					u2 = (uint16(raw[i+1]) << 8) | uint16(raw[i])
+				}
 				i += 2
-				continue
+				if u2 >= 0xDC00 && u2 <= 0xDFFF {
+					sb.WriteRune(utf16.DecodeRune(rune(u), rune(u2)))
+					continue
+				}
+			} else if i < n {
+				i = n
 			}
 			sb.WriteRune(utf8.RuneError)
 			continue
 		}
-		if u >= 0xD800 && u <= 0xDFFF {
+		if u >= 0xDC00 && u <= 0xDFFF {
 			sb.WriteRune(utf8.RuneError)
 			continue
 		}
@@ -2353,44 +2537,63 @@ func decodeUTF16Bytes(raw []byte, bigEndian bool) []byte {
 	return []byte(sb.String())
 }
 
-// decodeJavaServletBody mirrors Jetty Request.getReader().lines().collect(joining("\n")):
-// decodes raw HTTP body bytes using the Content-Type charset parameter when supplied
-// (defaulting to UTF-8), then normalizes CRLF/CR to LF and strips a single trailing LF.
-func decodeJavaServletBody(r *http.Request, raw []byte) ([]byte, error) {
-	if len(raw) == 0 {
-		return raw, nil
+// checkJavaBodySize mirrors java-tron Util.checkBodySize (Util.java:429-437),
+// enforcing the configured limit against the decoded UTF-8 byte length.
+func checkJavaBodySize(decoded []byte, limit int) error {
+	if limit > 0 && len(decoded) > limit {
+		return newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
+			fmt.Sprintf("body size is too big, the limit is %d", limit), true)
 	}
-	charset := ""
+	return nil
+}
+
+// decodeJavaServletBody mirrors Jetty Request.getCharacterEncoding() +
+// Request.getReader().lines().collect(joining("\n")):
+//   - Validates any explicit Content-Type charset parameter BEFORE empty-body short-circuit,
+//     preserving original casing in java.io.UnsupportedEncodingException.
+//   - Uses Jetty's MIME-dependent default charset when charset is absent:
+//     application/json and text/json infer UTF-8; absent Content-Type, text/plain,
+//     application/x-www-form-urlencoded, etc. default to ISO-8859-1.
+//   - Normalizes CRLF/CR to LF and strips a single trailing LF.
+func decodeJavaServletBody(r *http.Request, raw []byte) ([]byte, error) {
+	rawCharset := ""
+	mediaType := ""
 	if r != nil {
 		if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
-			if _, params, err := mime.ParseMediaType(ct); err == nil {
-				charset = strings.ToLower(strings.TrimSpace(params["charset"]))
+			if mt, params, err := mime.ParseMediaType(ct); err == nil {
+				mediaType = mt
+				rawCharset = strings.TrimSpace(params["charset"])
 			}
 		}
 	}
-	var decoded []byte
-	switch charset {
-	case "", "utf-8", "utf8":
-		if utf8.Valid(raw) {
-			decoded = raw
+	effective := strings.ToLower(rawCharset)
+	if effective == "" {
+		if strings.EqualFold(mediaType, "application/json") || strings.EqualFold(mediaType, "text/json") {
+			effective = "utf-8"
 		} else {
-			var sb strings.Builder
-			sb.Grow(len(raw))
-			for len(raw) > 0 {
-				rn, sz := utf8.DecodeRune(raw)
-				sb.WriteRune(rn)
-				raw = raw[sz:]
-			}
-			decoded = []byte(sb.String())
+			effective = "iso-8859-1"
 		}
+	}
+	switch effective {
+	case "utf-8", "utf8":
+		if len(raw) == 0 {
+			return raw, nil
+		}
+		return normalizeJavaServletBody(decodeJavaUTF8(raw)), nil
 	case "iso-8859-1", "iso_8859-1", "iso8859-1", "iso8859_1", "latin1", "l1", "ibm819", "cp819", "csisolatin1", "8859_1":
+		if len(raw) == 0 {
+			return raw, nil
+		}
 		var sb strings.Builder
 		sb.Grow(len(raw))
 		for _, b := range raw {
 			sb.WriteRune(rune(b))
 		}
-		decoded = []byte(sb.String())
+		return normalizeJavaServletBody([]byte(sb.String())), nil
 	case "us-ascii", "ascii", "ansi_x3.4-1968", "iso646-us", "cp367", "ibm367":
+		if len(raw) == 0 {
+			return raw, nil
+		}
 		var sb strings.Builder
 		sb.Grow(len(raw))
 		for _, b := range raw {
@@ -2400,8 +2603,11 @@ func decodeJavaServletBody(r *http.Request, raw []byte) ([]byte, error) {
 				sb.WriteRune(utf8.RuneError)
 			}
 		}
-		decoded = []byte(sb.String())
-	case "windows-1252", "cp1252":
+		return normalizeJavaServletBody([]byte(sb.String())), nil
+	case "windows-1252", "cp1252", "ibm1252", "ms1252":
+		if len(raw) == 0 {
+			return raw, nil
+		}
 		var sb strings.Builder
 		sb.Grow(len(raw))
 		for _, b := range raw {
@@ -2411,12 +2617,21 @@ func decodeJavaServletBody(r *http.Request, raw []byte) ([]byte, error) {
 				sb.WriteRune(rune(b))
 			}
 		}
-		decoded = []byte(sb.String())
+		return normalizeJavaServletBody([]byte(sb.String())), nil
 	case "utf-16be", "unicodebigunmarked":
-		decoded = decodeUTF16Bytes(raw, true)
+		if len(raw) == 0 {
+			return raw, nil
+		}
+		return normalizeJavaServletBody(decodeUTF16Bytes(raw, true)), nil
 	case "utf-16le", "unicodelittleunmarked":
-		decoded = decodeUTF16Bytes(raw, false)
+		if len(raw) == 0 {
+			return raw, nil
+		}
+		return normalizeJavaServletBody(decodeUTF16Bytes(raw, false)), nil
 	case "utf-16":
+		if len(raw) == 0 {
+			return raw, nil
+		}
 		bigEndian := true
 		body := raw
 		if len(body) >= 2 {
@@ -2428,11 +2643,30 @@ func decodeJavaServletBody(r *http.Request, raw []byte) ([]byte, error) {
 				body = body[2:]
 			}
 		}
-		decoded = decodeUTF16Bytes(body, bigEndian)
+		return normalizeJavaServletBody(decodeUTF16Bytes(body, bigEndian)), nil
 	default:
-		return nil, newJavaHTTPException("java.io.UnsupportedEncodingException", charset, false)
+		lookupName := effective
+		switch lookupName {
+		case "ms932", "cp932":
+			lookupName = "shift_jis"
+		case "ms936", "cp936":
+			lookupName = "gbk"
+		case "latin9", "ibm923", "cp923":
+			lookupName = "iso-8859-15"
+		}
+		enc, canonicalName := htmlcharset.Lookup(lookupName)
+		if enc == nil || canonicalName == "replacement" || canonicalName == "x-user-defined" {
+			return nil, newJavaHTTPException("java.io.UnsupportedEncodingException", rawCharset, false)
+		}
+		if len(raw) == 0 {
+			return raw, nil
+		}
+		decoded, err := enc.NewDecoder().Bytes(raw)
+		if err != nil {
+			return nil, newJavaHTTPException("java.io.UnsupportedEncodingException", rawCharset, false)
+		}
+		return normalizeJavaServletBody(decoded), nil
 	}
-	return normalizeJavaServletBody(decoded), nil
 }
 
 // normalizeJavaServletBody mirrors java-tron servlet body reading:
@@ -2560,15 +2794,24 @@ func decodeHTTPPostParams(r *http.Request, rawBody []byte) ([]byte, error) {
 	// UTF-8 byte prefixes (e.g. %C3, %E2%82) with U+FFFD.
 	order := make([]string, 0, pairs)
 	values := make(map[string][]string, pairs)
-	for _, seg := range strings.Split(string(rawBody), "&") {
+	segs := strings.Split(string(rawBody), "&")
+	for idx, seg := range segs {
 		if seg == "" {
 			continue
 		}
 		rawKey := seg
 		rawVal := ""
-		if eq := strings.IndexByte(seg, '='); eq >= 0 {
+		eq := strings.IndexByte(seg, '=')
+		if eq >= 0 {
 			rawKey = seg[:eq]
 			rawVal = seg[eq+1:]
+		} else if idx == len(segs)-1 {
+			// Match Jetty UrlEncoded.decodeUtf8To: a terminal valueless component whose
+			// entire body is an incomplete UTF-8 prefix (e.g. &%C3, &%E2%82, &%F0%9F%98)
+			// is discarded rather than emitted as a U+FFFD key.
+			if unescaped, uErr := url.QueryUnescape(rawKey); uErr == nil && !utf8.ValidString(unescaped) && isValidIncompleteUTF8Prefix([]byte(unescaped)) {
+				continue
+			}
 		}
 		k, err := decodeJettyFormComponent(rawKey)
 		if err != nil {
@@ -2823,11 +3066,9 @@ func (t *javaJsonFormatTokenizer) lookingAtBoolean() bool {
 
 // consumeIdentifier mirrors JsonFormat.Tokenizer.consumeIdentifier (JsonFormat.java:1585-1601)
 // + parseException's replaceMalformedSurrogates (JsonFormat.java:1080,1807): iterates UTF-16
-// code units so supplementary characters report a single split surrogate replaced with '?'.
+// code units so supplementary characters report a single split surrogate replaced with '?',
+// and permits the empty EOF token (matching Java's 0-iteration loop -> handleMissingField -> Expected string.).
 func (t *javaJsonFormatTokenizer) consumeIdentifier() (string, error) {
-	if len(t.cur) == 0 {
-		return "", t.parseException("Expected identifier.")
-	}
 	for _, u := range utf16.Encode([]rune(t.cur)) {
 		if (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') || u == '_' || u == '.' || u == '"' {
 			continue
@@ -3657,20 +3898,34 @@ type httpTriggerRequest struct {
 //  4. Util.parseMethod(selector, parameter) + single ByteArray.fromHexString
 //  5. On triggersmartcontract only: Util.getJsonLongValue for call_token_value,
 //     token_id, call_value, fee_limit.
-func decodeHTTPTriggerRequest(r *http.Request, rawBody []byte, isSmartContract bool) (*httpTriggerRequest, bool, error) {
+func decodeHTTPTriggerRequest(r *http.Request, rawBody []byte, isSmartContract bool, maxBodySize int) (*httpTriggerRequest, bool, error) {
 	rawBody, err := decodeJavaServletBody(r, rawBody)
 	if err != nil {
 		return nil, false, err
 	}
+	if err := checkJavaBodySize(rawBody, maxBodySize); err != nil {
+		return nil, false, err
+	}
 	// Stage 1: Jackson JSON.parseObject + Util.getVisiblePost (visible stays false if this fails;
-	// blank input skips getVisiblePost so Stage 2 validateParameter throws NullPointerException).
+	// blank input skips getVisiblePost so Stage 2 validateParameter calls JSON.parseObject).
 	jsonObj, err := parseJavaJSONObjectForVisiblePost(rawBody)
 	if err != nil {
 		return nil, false, err
 	}
 	if jsonObj == nil {
-		return nil, false, newJavaHTTPException("java.lang.NullPointerException",
-			`Cannot invoke "org.tron.json.JSONObject.getString(String)" because "jsonObject" is null`, false)
+		// Distinguish ASCII-trim-empty input (JSON.isNullLiteral -> null -> NPE) from
+		// Unicode-only Java whitespace (e.g. U+2003, U+2028, U+2029, U+3000) where
+		// Util.getVisiblePost skipped parsing but Util.validateParameter -> JSON.parseObject
+		// fails inside Jackson with org.tron.json.JSONException!
+		trimmed := trimJavaASCII(rawBody)
+		if len(trimmed) == 0 {
+			return nil, false, newJavaHTTPException("java.lang.NullPointerException",
+				`Cannot invoke "org.tron.json.JSONObject.getString(String)" because "jsonObject" is null`, false)
+		}
+		firstRune, _ := utf8.DecodeRune(trimmed)
+		return nil, false, newJavaHTTPException("org.tron.json.JSONException",
+			fmt.Sprintf("Unexpected character ('%c' (code %d / 0x%x)): expected a valid value (JSON String, Number, Array, Object or token 'null', 'true' or 'false')",
+				firstRune, firstRune, firstRune), false)
 	}
 	visible := jsonObj.getJavaVisible()
 
@@ -4803,6 +5058,10 @@ func (api *API) proposalCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	rawBody, err = decodeJavaServletBody(r, rawBody)
 	if err != nil {
+		writeHTTPProcessError(w, err)
+		return
+	}
+	if err := checkJavaBodySize(rawBody, api.effectiveMaxBodySize()); err != nil {
 		writeHTTPProcessError(w, err)
 		return
 	}

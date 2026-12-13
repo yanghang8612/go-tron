@@ -1490,6 +1490,30 @@ func (r *strictStateCodeKVReader) Check(cold *strictStateCodeColdHistory) error 
 	return nil
 }
 
+// stateCodeColdHistoryExactAdapter adapts providers that implement only
+// state.StateCodeColdHistory (GetCode) to StateCodeColdHistoryAtOrBefore so
+// strict Keccak-256 verification and StateDB cold lookup preserve both provider shapes.
+type stateCodeColdHistoryExactAdapter struct {
+	base state.StateCodeColdHistory
+}
+
+func (a stateCodeColdHistoryExactAdapter) GetCodeAtOrBefore(codeHash tcommon.Hash, txNum uint64) ([]byte, bool, error) {
+	return a.base.GetCode(codeHash, txNum)
+}
+
+func resolveColdCodeProvider(ch state.StateDomainChangeColdHistory) (state.StateCodeColdHistoryAtOrBefore, bool) {
+	if ch == nil {
+		return nil, false
+	}
+	if atOrBefore, ok := ch.(state.StateCodeColdHistoryAtOrBefore); ok {
+		return atOrBefore, true
+	}
+	if exact, ok := ch.(state.StateCodeColdHistory); ok {
+		return stateCodeColdHistoryExactAdapter{base: exact}, true
+	}
+	return nil, false
+}
+
 func (b *TronBackend) resolveStrictStateCodeSources(blockNum uint64, session *archiveStateSession) (ethdb.KeyValueReader, state.StateCodeColdHistoryAtOrBefore, uint64, error) {
 	baseCodeKV := session.kvReader(b)
 	var (
@@ -1497,7 +1521,7 @@ func (b *TronBackend) resolveStrictStateCodeSources(blockNum uint64, session *ar
 		coldCutoff   uint64
 	)
 	if session != nil && session.reader != nil {
-		if ch, ok := session.effectiveColdHistory(b).(state.StateCodeColdHistoryAtOrBefore); ok {
+		if ch, ok := resolveColdCodeProvider(session.effectiveColdHistory(b)); ok {
 			txNum, _, txErr := session.txNumAtBlockEnd(b, blockNum)
 			if txErr != nil {
 				return nil, nil, 0, wrapContractInfraError(fmt.Errorf("resolve archive code txnum for block %d: %w", blockNum, txErr))
@@ -2713,7 +2737,7 @@ func (b *TronBackend) archiveExecutionStateInSession(root tcommon.Hash, blockNum
 	}
 
 	statedbCopy.SetHistoricalLatestView(history, historyBlock)
-	if codeColdHistory, ok := session.effectiveColdHistory(b).(state.StateCodeColdHistoryAtOrBefore); ok {
+	if codeColdHistory, ok := resolveColdCodeProvider(session.effectiveColdHistory(b)); ok {
 		txNum, _, err := session.txNumAtBlockEnd(b, historyBlock)
 		if err != nil {
 			return nil, fmt.Errorf("resolve archive code txnum for block %d: %w", historyBlock, err)
@@ -2753,7 +2777,7 @@ func (b *TronBackend) archiveExecutionStateAtTxNumInSession(root tcommon.Hash, b
 		return statedbCopy, nil
 	}
 	statedbCopy.SetHistoricalLatestViewAtTxNum(history, cycleBlockNum, targetTxNum)
-	if codeColdHistory, ok := session.effectiveColdHistory(b).(state.StateCodeColdHistoryAtOrBefore); ok {
+	if codeColdHistory, ok := resolveColdCodeProvider(session.effectiveColdHistory(b)); ok {
 		statedbCopy.SetCodeColdHistory(codeColdHistory, targetTxNum)
 	} else {
 		statedbCopy.SetCodeColdHistory(nil, 0)
@@ -9876,37 +9900,68 @@ func (s *archiveStateSession) vmKV(bc *BlockChain) vmKVStore {
 	return bc.vmKV(bc.buffer)
 }
 
-func (s *archiveStateSession) txRangeAvailable(b *TronBackend, num uint64) (bool, error) {
+func (s *archiveStateSession) sessionContext() context.Context {
+	if s != nil && s.ctx != nil {
+		return s.ctx
+	}
+	return context.Background()
+}
+
+func (s *archiveStateSession) readColdTxRange(b *TronBackend, num uint64) (*rawdb.StateTxRange, bool, error) {
+	// Genesis allocation is materialized at txNum zero, before the first
+	// post-genesis StateTxRange (matching core/state/history.go:2339-2345).
+	if num == 0 {
+		return nil, false, nil
+	}
+	ch := s.effectiveColdHistory(b)
+	if contextual, ok := ch.(state.StateDomainChangeColdTxRangeContext); ok {
+		return contextual.StateTxRangeForBlockContext(s.sessionContext(), num)
+	}
+	if cold, ok := ch.(state.StateDomainChangeColdTxRange); ok {
+		return cold.StateTxRangeForBlock(num)
+	}
+	return nil, false, nil
+}
+
+func (s *archiveStateSession) txRangeForBlock(b *TronBackend, num uint64) (*rawdb.StateTxRange, bool, error) {
+	if s != nil && s.reader != nil {
+		row, ok, err := s.reader.StateTxRangeForBlock(num)
+		if err != nil || ok || num == 0 {
+			return row, ok, err
+		}
+		// PersistentHistoryReader only invokes StateDomainChangeColdTxRangeContext
+		// when StateDomainChangeColdTxRange is also implemented; support a
+		// context-only cold provider without repeating a non-contextual lookup.
+		ch := s.effectiveColdHistory(b)
+		if contextual, isCtx := ch.(state.StateDomainChangeColdTxRangeContext); isCtx {
+			if _, isPlain := ch.(state.StateDomainChangeColdTxRange); !isPlain {
+				return contextual.StateTxRangeForBlockContext(s.sessionContext(), num)
+			}
+		}
+		return nil, false, nil
+	}
 	if kv := s.txRangeReader(b); kv != nil {
-		if _, ok, err := snapshots.StateDomainHistoryTxRangeForBlock(kv, num); err != nil {
-			return false, err
+		if row, ok, err := snapshots.StateDomainHistoryTxRangeForBlock(kv, num); err != nil {
+			return nil, false, err
 		} else if ok {
-			return true, nil
+			return row, true, nil
 		}
 	}
-	if cold, ok := s.effectiveColdHistory(b).(state.StateDomainChangeColdTxRange); ok {
-		_, ok, err := cold.StateTxRangeForBlock(num)
-		return ok, err
-	}
-	return false, nil
+	return s.readColdTxRange(b, num)
+}
+
+func (s *archiveStateSession) txRangeAvailable(b *TronBackend, num uint64) (bool, error) {
+	_, ok, err := s.txRangeForBlock(b, num)
+	return ok, err
 }
 
 func (s *archiveStateSession) txNumAtBlockEnd(b *TronBackend, num uint64) (uint64, bool, error) {
-	if kv := s.txRangeReader(b); kv != nil {
-		if row, ok, err := snapshots.StateDomainHistoryTxRangeForBlock(kv, num); err != nil {
-			return 0, false, err
-		} else if ok {
-			return row.EndTxNum, true, nil
-		}
+	row, ok, err := s.txRangeForBlock(b, num)
+	if err != nil {
+		return 0, false, err
 	}
-	if cold, ok := s.effectiveColdHistory(b).(state.StateDomainChangeColdTxRange); ok {
-		row, ok, err := cold.StateTxRangeForBlock(num)
-		if err != nil {
-			return 0, false, err
-		}
-		if ok {
-			return row.EndTxNum, true, nil
-		}
+	if ok && row != nil {
+		return row.EndTxNum, true, nil
 	}
 	return num, false, nil
 }
@@ -9960,6 +10015,9 @@ func (b *TronBackend) archiveStateAt(blockNum uint64, contexts ...context.Contex
 	ctx := context.Background()
 	if len(contexts) > 0 && contexts[0] != nil {
 		ctx = contexts[0]
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	expected := archiveExpectedHashesFromContext(ctx)
 	if batch := archiveBatchFromContext(ctx); batch != nil {
@@ -10119,16 +10177,31 @@ func (b *TronBackend) GetCodeAt(addr tcommon.Address, blockNum uint64) ([]byte, 
 // as (nil, nil), failing closed on missing or corrupted non-empty runtime, and
 // returning an owned defensive copy.
 func (b *TronBackend) readHistoricalCodeAt(session *archiveStateSession, addr tcommon.Address, blockNum uint64) ([]byte, error) {
-	statedb, err := b.archiveExecutionStateInSession(session.headRoot, blockNum, session.reader, blockNum, session)
-	if err != nil {
-		return nil, err
+	if session.headRoot == (tcommon.Hash{}) {
+		return nil, fmt.Errorf("state root for block %d not available", blockNum)
 	}
 	baseCodeKV, baseColdCode, coldCutoff, srcErr := b.resolveStrictStateCodeSources(blockNum, session)
 	if srcErr != nil {
 		return nil, srcErr
 	}
-	codeReader, coldCode := attachStrictStateCodeReaders(statedb, baseCodeKV, baseColdCode, coldCutoff)
-	code, codeErr := readContractCodeChecked(statedb, addr, false)
+	statedb, err := b.chain.openState(session.headRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open state: %w", err)
+	}
+	if session.kv != nil {
+		statedb.SetStateCodeReader(session.kv)
+		statedb.SetAccountKVIndexStore(session.kv)
+	}
+	statedbCopy, err := statedb.Copy()
+	if err != nil {
+		return nil, fmt.Errorf("copy state: %w", err)
+	}
+	if session.kv != nil {
+		statedbCopy.SetAccountKVIndexStore(session.kv)
+	}
+	statedbCopy.SetHistoricalLatestView(session.reader, blockNum)
+	codeReader, coldCode := attachStrictStateCodeReaders(statedbCopy, baseCodeKV, baseColdCode, coldCutoff)
+	code, codeErr := readContractCodeChecked(statedbCopy, addr, false)
 	if checkErr := codeReader.Check(coldCode); checkErr != nil {
 		return nil, fmt.Errorf("read contract code %s at block %d: %w", addr.Hex(), blockNum, wrapContractInfraError(checkErr))
 	}

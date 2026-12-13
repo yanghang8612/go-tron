@@ -6578,6 +6578,50 @@ func (m *mockColdStateAndCodeHistory) GetCodeAtOrBefore(codeHash tcommon.Hash, t
 	return nil, false, nil
 }
 
+// mockColdGetCodeOnlyHistory implements state.StateDomainChangeColdHistory and
+// state.StateCodeColdHistory (GetCode) ONLY — intentionally omitting
+// state.StateCodeColdHistoryAtOrBefore to verify P2-R14-02 fallback parity.
+type mockColdGetCodeOnlyHistory struct {
+	codeFn func(codeHash tcommon.Hash, txNum uint64) ([]byte, bool, error)
+}
+
+func (m *mockColdGetCodeOnlyHistory) IterateStateDomainChanges(fromTxNum, toTxNum uint64, fn func(*rawdb.StateDomainChange) (bool, error)) error {
+	return nil
+}
+
+func (m *mockColdGetCodeOnlyHistory) GetCode(codeHash tcommon.Hash, txNum uint64) ([]byte, bool, error) {
+	if m.codeFn != nil {
+		return m.codeFn(codeHash, txNum)
+	}
+	return nil, false, nil
+}
+
+// mockColdTxRangeContextHistory implements both non-contextual and contextual
+// cold tx-range lookups so P2-R14-01 and P2-R14-03 tests can verify zero
+// genesis scans and strict context propagation on cold range resolution.
+type mockColdTxRangeContextHistory struct {
+	plainFn func(blockNum uint64) (*rawdb.StateTxRange, bool, error)
+	ctxFn   func(ctx context.Context, blockNum uint64) (*rawdb.StateTxRange, bool, error)
+}
+
+func (m *mockColdTxRangeContextHistory) IterateStateDomainChanges(fromTxNum, toTxNum uint64, fn func(*rawdb.StateDomainChange) (bool, error)) error {
+	return nil
+}
+
+func (m *mockColdTxRangeContextHistory) StateTxRangeForBlock(blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+	if m.plainFn != nil {
+		return m.plainFn(blockNum)
+	}
+	return nil, false, nil
+}
+
+func (m *mockColdTxRangeContextHistory) StateTxRangeForBlockContext(ctx context.Context, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+	if m.ctxFn != nil {
+		return m.ctxFn(ctx, blockNum)
+	}
+	return nil, false, nil
+}
+
 // TestTronBackend_Round10AuditFixes covers Round-9->Round-11 Dual Re-Review items:
 //   - P2-R9-01: 2-CALL cold clean-miss-then-hit & empty-bytes-then-hit fail closed;
 //     hot DB error in strictStateCodeKVReader fails closed even with valid cold fallback;
@@ -6988,7 +7032,7 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		}
 		defer bcHist3.Close()
 		var blk1MultiTxs []*corepb.Transaction
-		for _, amt := range []int64{500, 300, 100} {
+		for _, amt := range []int64{500, 300, 100, 50} {
 			txPB, err := tronapi.BuildTransaction(0, bcHist3.CurrentBlock().Hash().Bytes(), 0, corepb.Transaction_Contract_TransferContract, &contractpb.TransferContract{
 				OwnerAddress: owner[:],
 				ToAddress:    witness[:],
@@ -7042,8 +7086,8 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		wantNonZeroTargetTxNum := txRange1Multi.EndTxNum // strictly > 2, so blockNum(2), cycleBlockNum(1), targetTxNum(>=3) are all distinct & nonzero!
 		bcHist3.stateCodeColdHistory = countedLiveCold
 		bHist3 := NewTronBackend(bcHist3, nil)
-		if headBal3, err := bHist3.GetBalance(owner); err != nil || headBal3 != 100_000_000_000-1100 {
-			t.Fatalf("bcHist3 head owner balance = (%d, %v), want %d", headBal3, err, int64(100_000_000_000-1100))
+		if headBal3, err := bHist3.GetBalance(owner); err != nil || headBal3 != 100_000_000_000-1150 {
+			t.Fatalf("bcHist3 head owner balance = (%d, %v), want %d", headBal3, err, int64(100_000_000_000-1150))
 		}
 		histColdCalls.Store(0)
 		histColdCutoff.Store(math.MaxUint64)
@@ -7069,13 +7113,46 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		gotCode3, err := txNumState3.GetCodeStrict(childAddr)
 		gotBalAt1 := txNumState3.GetBalance(owner)
 		sess3.Close()
-		if err != nil || !bytes.Equal(gotCode3, childCode) || gotBalAt1 != 100_000_000_000-900 {
+		if err != nil || !bytes.Equal(gotCode3, childCode) || gotBalAt1 != 100_000_000_000-950 {
 			t.Fatalf("nonzero distinct-coord archiveExecutionStateAtTxNumInSession = (code=%x, bal=%d, err=%v), want (%x, %d, nil)",
-				gotCode3, gotBalAt1, err, childCode, int64(100_000_000_000-900))
+				gotCode3, gotBalAt1, err, childCode, int64(100_000_000_000-950))
 		}
 		if liveColdCalls.Load() != 0 || histColdCalls.Load() != 1 || histColdCutoff.Load() != wantNonZeroTargetTxNum {
 			t.Fatalf("nonzero distinct-coord isolation: liveCalls=%d histCalls=%d cutoff=%d, want 0/1/%d (blockNum=2, cycle=1)",
 				liveColdCalls.Load(), histColdCalls.Load(), histColdCutoff.Load(), wantNonZeroTargetTxNum)
+		}
+		// Intra-block targetTxNum discrimination (Codex §5.1): open session at parent block 0
+		// (covering block 1's intra-block domain changes) and target txRange1Multi.BeginTxNum+2 (3),
+		// strictly < EndTxNum (5) and distinct from blockNum (2) and cycleBlockNum (1):
+		// right after block 1's first 3 transfers (500+300+100 = 900 SUN), before the 4th (50 SUN).
+		// Recomputing block 1's EndTxNum would yield balance -950 SUN and cutoff=5 instead of -900 SUN and cutoff=3!
+		intraTxNum := txRange1Multi.BeginTxNum + 2
+		if intraTxNum >= txRange1Multi.EndTxNum || intraTxNum == 1 || intraTxNum == 2 {
+			t.Fatalf("expected distinct intra-block txNum=%d < EndTxNum=%d", intraTxNum, txRange1Multi.EndTxNum)
+		}
+		histColdCalls.Store(0)
+		histColdCutoff.Store(math.MaxUint64)
+		// Reset bcHist3.stateDB code cache so intra-block GetCodeStrict genuinely queries cold history!
+		bcHist3.stateDB = state.NewDatabase(intercept)
+		sess3Intra, err := bHist3.archiveStateAt(0)
+		if err != nil {
+			t.Fatalf("bcHist3 archiveStateAt(0) intra: %v", err)
+		}
+		txNumStateIntra, err := bHist3.archiveExecutionStateAtTxNumInSession(sess3Intra.headRoot, 2, sess3Intra.reader, 1, intraTxNum, sess3Intra)
+		if err != nil {
+			sess3Intra.Close()
+			t.Fatalf("bcHist3 archiveExecutionStateAtTxNumInSession(intra txNum=%d): %v", intraTxNum, err)
+		}
+		gotCodeIntra, err := txNumStateIntra.GetCodeStrict(childAddr)
+		gotBalIntra := txNumStateIntra.GetBalance(owner)
+		sess3Intra.Close()
+		if err != nil || !bytes.Equal(gotCodeIntra, childCode) || gotBalIntra != 100_000_000_000-900 {
+			t.Fatalf("intra-block targetTxNum(%d) = (code=%x, bal=%d, err=%v), want (%x, %d, nil)",
+				intraTxNum, gotCodeIntra, gotBalIntra, err, childCode, int64(100_000_000_000-900))
+		}
+		if liveColdCalls.Load() != 0 || histColdCalls.Load() != 1 || histColdCutoff.Load() != intraTxNum {
+			t.Fatalf("intra-block isolation: liveCalls=%d histCalls=%d cutoff=%d, want 0/1/%d (EndTxNum=%d)",
+				liveColdCalls.Load(), histColdCalls.Load(), histColdCutoff.Load(), intraTxNum, txRange1Multi.EndTxNum)
 		}
 	})
 
@@ -8334,34 +8411,65 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		}
 		b := NewTronBackend(bc, nil)
 
-		// P2-R13-02 checks: historical (0), numeric-head (1), live GetCode, and historical EstimateGasAtContext
-		// MUST all reject the corrupted bytecode hash mismatch!
+		// P2-R13-02 checks (Codex §5.1): historical (0), numeric-head (1), live GetCode, and
+		// historical EstimateGasAtContext MUST all reject the corrupted bytecode hash mismatch
+		// as *tronapi.ContractInfraError naming "state code hash mismatch" and expectedCodeHash!
+		assertCodeHashMismatch := func(label string, err error) {
+			t.Helper()
+			var ie *tronapi.ContractInfraError
+			if !errors.As(err, &ie) || !strings.Contains(err.Error(), "state code hash mismatch") || !strings.Contains(err.Error(), expectedCodeHash.Hex()) {
+				t.Fatalf("%s = %v, want *tronapi.ContractInfraError naming state code hash mismatch for %s", label, err, expectedCodeHash.Hex())
+			}
+		}
 		if code0, err := b.GetCodeAtContext(context.Background(), corruptCodeAddr, 0); err == nil {
 			t.Fatalf("P2-R13-02 historical GetCodeAtContext(corrupt, 0) = (%x, nil), want Keccak-256 hash mismatch error", code0)
+		} else {
+			assertCodeHashMismatch("P2-R13-02 historical GetCodeAtContext(corrupt, 0)", err)
 		}
 		if code1, err := b.GetCodeAtContext(context.Background(), corruptCodeAddr, 1); err == nil {
 			t.Fatalf("P2-R13-02 numeric-head GetCodeAtContext(corrupt, 1) = (%x, nil), want Keccak-256 hash mismatch error", code1)
+		} else {
+			assertCodeHashMismatch("P2-R13-02 numeric-head GetCodeAtContext(corrupt, 1)", err)
 		}
 		if codeLive, err := b.GetCode(corruptCodeAddr); err == nil {
 			t.Fatalf("P2-R13-02 live GetCode(corrupt) = (%x, nil), want Keccak-256 hash mismatch error", codeLive)
+		} else {
+			assertCodeHashMismatch("P2-R13-02 live GetCode(corrupt)", err)
 		}
 		if _, err := b.EstimateGasAtContext(context.Background(), &owner, &corruptCodeAddr, nil, 0, 0); err == nil {
 			t.Fatalf("P2-R13-02 historical EstimateGasAtContext(corrupt, 0) = nil, want Keccak-256 hash mismatch error")
+		} else {
+			assertCodeHashMismatch("P2-R13-02 historical EstimateGasAtContext(corrupt, 0)", err)
 		}
 
-		// P2-R13-03 checks: live AND numeric-head (1) GetBalance / GetStorageAt MUST propagate decoding errors!
+		// P2-R13-03 checks (Codex §5.1): live AND numeric-head (1) GetBalance / GetStorageAt
+		// MUST propagate the specific account-envelope decoding error (not a generic error)!
+		assertAccountEnvelopeDecodeErr := func(label string, err error) {
+			t.Helper()
+			if err == nil || (!strings.Contains(err.Error(), "account envelope") && !strings.Contains(err.Error(), "state account")) {
+				t.Fatalf("%s = %v, want account-envelope decode error", label, err)
+			}
+		}
 		slot0 := tcommon.Hash{0x01}
 		if _, err := b.GetBalance(corruptAccAddr); err == nil {
 			t.Fatalf("P2-R13-03 live GetBalance(corrupt) = nil, want envelope decoding error")
+		} else {
+			assertAccountEnvelopeDecodeErr("P2-R13-03 live GetBalance(corrupt)", err)
 		}
 		if bal1, err := b.GetBalanceAtContext(context.Background(), corruptAccAddr, 1); err == nil {
 			t.Fatalf("P2-R13-03 numeric-head GetBalanceAtContext(corrupt, 1) = (%d, nil), want envelope decoding error", bal1)
+		} else {
+			assertAccountEnvelopeDecodeErr("P2-R13-03 numeric-head GetBalanceAtContext(corrupt, 1)", err)
 		}
 		if _, err := b.GetStorageAt(corruptAccAddr, slot0); err == nil {
 			t.Fatalf("P2-R13-03 live GetStorageAt(corrupt) = nil, want envelope decoding error")
+		} else {
+			assertAccountEnvelopeDecodeErr("P2-R13-03 live GetStorageAt(corrupt)", err)
 		}
 		if val1, err := b.GetStorageAtBlockContext(context.Background(), corruptAccAddr, slot0, 1); err == nil {
 			t.Fatalf("P2-R13-03 numeric-head GetStorageAtBlockContext(corrupt, 1) = (%x, nil), want envelope decoding error", val1)
+		} else {
+			assertAccountEnvelopeDecodeErr("P2-R13-03 numeric-head GetStorageAtBlockContext(corrupt, 1)", err)
 		}
 
 		// 2. P2-R13-04: Batched MVCC historical empty-runtime fallback MUST preserve request ctx cancellation!
@@ -8475,6 +8583,257 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		}
 		if estMisses.Load() == 0 {
 			t.Fatalf("P2-R13-04 cold-history cancel hook never triggered on canonical empty-code miss")
+		}
+
+		// 3. P3-R14-01: After priming a batched MVCC snapshot at head 1 and canceling its parent
+		//    request context, numeric-head GetBalanceAtContext, GetStorageAtBlockContext, and
+		//    GetCodeAtContext MUST all fail promptly with context.Canceled (never serving cached head)!
+		reqCtx3, cancelReq3 := context.WithCancel(context.Background())
+		batchCtx3, releaseBatch3 := mb.BeginBatchContext(reqCtx3)
+		defer releaseBatch3()
+		if bal, err := mb.GetBalanceAtContext(batchCtx3, owner, 1); err != nil || bal != 100_000_000_000 {
+			t.Fatalf("P3-R14-01 prime batch3 GetBalanceAtContext(1) = (%d, %v), want 100_000_000_000", bal, err)
+		}
+		cancelReq3()
+		if bal, err := mb.GetBalanceAtContext(batchCtx3, owner, 1); !errors.Is(err, context.Canceled) {
+			t.Fatalf("P3-R14-01 cancelled numeric-head GetBalanceAtContext(1) = (%d, %v), want context.Canceled", bal, err)
+		}
+		if val, err := mb.GetStorageAtBlockContext(batchCtx3, owner, slot0, 1); !errors.Is(err, context.Canceled) {
+			t.Fatalf("P3-R14-01 cancelled numeric-head GetStorageAtBlockContext(1) = (%x, %v), want context.Canceled", val, err)
+		}
+		if code, err := mb.GetCodeAtContext(batchCtx3, owner, 1); !errors.Is(err, context.Canceled) {
+			t.Fatalf("P3-R14-01 cancelled numeric-head GetCodeAtContext(1) = (%x, %v), want context.Canceled", code, err)
+		}
+	})
+
+	t.Run("P2-R14-01-02-03-genesis-code-fallback-and-contextual-cold-txrange", func(t *testing.T) {
+		baseDB := ethrawdb.NewMemoryDatabase()
+		witness := testProcessorAddr(0x01)
+		owner := testProcessorAddr(0x10)
+		codeAddr := testProcessorAddr(0xe1)
+		validCode := []byte{0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3}
+		validCodeHash := tcommon.Keccak256(validCode)
+		genesis := &params.Genesis{
+			Config:    params.MainnetChainConfig,
+			Timestamp: 0,
+			Accounts: []params.GenesisAccount{
+				{Address: witness, Balance: 1_000_000_000},
+				{Address: owner, Balance: 100_000_000_000},
+			},
+			Witnesses: []params.GenesisWitness{{Address: witness, VoteCount: 100}},
+		}
+		_, gHash, err := SetupGenesisBlock(baseDB, genesis)
+		if err != nil {
+			t.Fatalf("SetupGenesisBlock: %v", err)
+		}
+		gRoot := rawdb.ReadGenesisStateRoot(baseDB)
+		st, err := state.New(gRoot, state.NewDatabase(baseDB))
+		if err != nil {
+			t.Fatalf("state.New: %v", err)
+		}
+		st.CreateAccount(codeAddr, corepb.AccountType_Contract)
+		st.SetContract(codeAddr, &contractpb.SmartContract{OriginAddress: owner[:], ContractAddress: codeAddr[:]})
+		st.SetCode(codeAddr, validCode)
+		newRoot, err := commitGenesisFixture(t, baseDB, st)
+		if err != nil {
+			t.Fatalf("commitGenesisFixture: %v", err)
+		}
+		rawdb.WriteGenesisStateRoot(baseDB, newRoot)
+		rawdb.WriteBlockStateRoot(baseDB, gHash, newRoot)
+
+		histCfg := *params.MainnetChainConfig
+		histCfg.HistoryEnabled = true
+		bc, err := NewBlockChain(baseDB, state.NewDatabase(baseDB), &histCfg)
+		if err != nil {
+			t.Fatalf("NewBlockChain: %v", err)
+		}
+		defer bc.Close()
+		for n := uint64(1); n <= 2; n++ {
+			txPB, err := tronapi.BuildTransaction(n-1, bc.CurrentBlock().Hash().Bytes(), 0, corepb.Transaction_Contract_TransferContract, &contractpb.TransferContract{
+				OwnerAddress: owner[:],
+				ToAddress:    witness[:],
+				Amount:       100,
+			}, 0)
+			if err != nil {
+				t.Fatalf("BuildTransaction(%d): %v", n, err)
+			}
+			blk := types.NewBlockFromPB(&corepb.Block{
+				BlockHeader: &corepb.BlockHeader{
+					RawData: &corepb.BlockHeaderRaw{
+						Number:         int64(n),
+						Timestamp:      int64(n * 3000),
+						ParentHash:     bc.CurrentBlock().Hash().Bytes(),
+						WitnessAddress: witness[:],
+					},
+				},
+				Transactions: []*corepb.Transaction{txPB},
+			})
+			if err := bc.InsertBlock(blk); err != nil {
+				t.Fatalf("InsertBlock(%d): %v", n, err)
+			}
+		}
+		b := NewTronBackend(bc, nil)
+
+		// 1. P2-R14-01: Genesis GetCodeAtContext(ctx, codeAddr, 0) MUST NOT invoke cold
+		//    StateTxRangeForBlock / StateTxRangeForBlockContext for block 0!
+		var genesisRangeCalls atomic.Int64
+		genesisRangeErr := errors.New("cold genesis range scan forbidden")
+		b.SetStateColdHistory(&mockColdTxRangeContextHistory{
+			plainFn: func(blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+				if blockNum == 0 {
+					genesisRangeCalls.Add(1)
+					return nil, false, genesisRangeErr
+				}
+				return nil, false, nil
+			},
+			ctxFn: func(ctx context.Context, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+				if blockNum == 0 {
+					genesisRangeCalls.Add(1)
+					return nil, false, genesisRangeErr
+				}
+				return nil, false, nil
+			},
+		})
+		if got0, err := b.GetCodeAtContext(context.Background(), codeAddr, 0); err != nil || !bytes.Equal(got0, validCode) {
+			t.Fatalf("P2-R14-01 GetCodeAtContext(codeAddr, 0) = (%x, %v), want (%x, nil)", got0, err, validCode)
+		}
+		if genesisRangeCalls.Load() != 0 {
+			t.Fatalf("P2-R14-01 genesis cold tx-range calls = %d, want 0", genesisRangeCalls.Load())
+		}
+
+		// 2. P2-R14-03: Target block 1 tx range absent from hot DB -> cold lookup MUST use
+		//    StateTxRangeForBlockContext(ctx, 1) (NEVER non-contextual StateTxRangeForBlock)
+		//    and abort promptly when ctx is canceled!
+		txRange1, ok1, err := rawdb.ReadStateTxRange(bc.BufferedDB(), 1)
+		if err != nil || !ok1 {
+			t.Fatalf("ReadStateTxRange(1) = (%+v, %v, %v)", txRange1, ok1, err)
+		}
+		// Flush buffered blocks to baseDB, delete StateTxRange(1), and reopen so hot lookup misses!
+		bc.Close()
+		if err := rawdb.DeleteStateTxRange(baseDB, 1); err != nil {
+			t.Fatalf("delete hot StateTxRange(1): %v", err)
+		}
+		bcReopen, err := NewBlockChain(baseDB, state.NewDatabase(baseDB), &histCfg)
+		if err != nil {
+			t.Fatalf("NewBlockChain reopen(P2-R14-03): %v", err)
+		}
+		defer bcReopen.Close()
+		b = NewTronBackend(bcReopen, nil)
+		var plainRangeCalls atomic.Int64
+		enteredCtx := make(chan struct{}, 1)
+		b.SetStateColdHistory(&mockColdTxRangeContextHistory{
+			plainFn: func(blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+				plainRangeCalls.Add(1)
+				return nil, false, errors.New("non-contextual StateTxRangeForBlock called unexpectedly")
+			},
+			ctxFn: func(ctx context.Context, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+				if blockNum == 1 {
+					select {
+					case enteredCtx <- struct{}{}:
+					default:
+					}
+					<-ctx.Done()
+					return nil, false, ctx.Err()
+				}
+				return nil, false, nil
+			},
+		})
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, callErr := b.GetCodeAtContext(cancelCtx, codeAddr, 1)
+			errCh <- callErr
+		}()
+		select {
+		case <-enteredCtx:
+		case <-time.After(3 * time.Second):
+			cancel()
+			t.Fatal("P2-R14-03 timed out waiting for contextual StateTxRangeForBlockContext(1)")
+		}
+		cancel()
+		select {
+		case gotErr := <-errCh:
+			if !errors.Is(gotErr, context.Canceled) {
+				t.Fatalf("P2-R14-03 GetCodeAtContext after cancel = %v, want context.Canceled", gotErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("P2-R14-03 GetCodeAtContext hung after context cancel")
+		}
+		if plainRangeCalls.Load() != 0 {
+			t.Fatalf("P2-R14-03 non-contextual StateTxRangeForBlock calls = %d, want 0", plainRangeCalls.Load())
+		}
+		// (b) When StateTxRangeForBlockContext(ctx, 1) succeeds with txRange1, GetCodeAtContext(ctx, codeAddr, 1)
+		//     MUST complete end-to-end returning validCode using ONLY contextual cold range lookup (plainCalls == 0)!
+		var okCtxRangeCalls atomic.Int64
+		b.SetStateColdHistory(&mockColdTxRangeContextHistory{
+			plainFn: func(blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+				plainRangeCalls.Add(1)
+				return nil, false, errors.New("non-contextual StateTxRangeForBlock called unexpectedly")
+			},
+			ctxFn: func(ctx context.Context, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+				if blockNum == 1 {
+					okCtxRangeCalls.Add(1)
+					copyRow := *txRange1
+					return &copyRow, true, nil
+				}
+				return nil, false, nil
+			},
+		})
+		bcReopen.stateDB = state.NewDatabase(baseDB)
+		if got1, err := b.GetCodeAtContext(context.Background(), codeAddr, 1); err != nil || !bytes.Equal(got1, validCode) {
+			t.Fatalf("P2-R14-03 contextual GetCodeAtContext(codeAddr, 1) = (%x, %v), want (%x, nil)", got1, err, validCode)
+		}
+		if plainRangeCalls.Load() != 0 || okCtxRangeCalls.Load() != 1 {
+			t.Fatalf("P2-R14-03 contextual range calls: plain=%d ctx=%d, want 0/1", plainRangeCalls.Load(), okCtxRangeCalls.Load())
+		}
+		// Restore hot StateTxRange(1) for P2-R14-02 checks below.
+		if err := rawdb.WriteStateTxRange(baseDB, txRange1.BlockNum, txRange1.BlockHash, txRange1.BeginTxNum, txRange1.EndTxNum); err != nil {
+			t.Fatalf("restore StateTxRange(1): %v", err)
+		}
+
+		// 3. P2-R14-02: Cold provider implementing ONLY state.StateCodeColdHistory (GetCode)
+		//    and NOT state.StateCodeColdHistoryAtOrBefore MUST serve missing hot code AND
+		//    still fail closed on corrupted cold bytecode!
+		if err := baseDB.Delete(rawdb.StateCodeKey(validCodeHash)); err != nil {
+			t.Fatalf("delete hot StateCodeKey: %v", err)
+		}
+		var getCodeCalls atomic.Int64
+		var returnCorrupt atomic.Bool
+		coldOnly := &mockColdGetCodeOnlyHistory{
+			codeFn: func(hash tcommon.Hash, txNum uint64) ([]byte, bool, error) {
+				if hash == validCodeHash {
+					getCodeCalls.Add(1)
+					if returnCorrupt.Load() {
+						return []byte{0x00}, true, nil
+					}
+					return append([]byte(nil), validCode...), true, nil
+				}
+				return nil, false, nil
+			},
+		}
+		if _, hasAtOrBefore := any(coldOnly).(state.StateCodeColdHistoryAtOrBefore); hasAtOrBefore {
+			t.Fatal("P2-R14-02 test double must NOT implement StateCodeColdHistoryAtOrBefore")
+		}
+		b.SetStateColdHistory(coldOnly)
+		bcReopen.stateDB = state.NewDatabase(baseDB)
+		if got0, err := b.GetCodeAtContext(context.Background(), codeAddr, 0); err != nil || !bytes.Equal(got0, validCode) {
+			t.Fatalf("P2-R14-02 historical GetCodeAtContext(GetCode-only, 0) = (%x, %v), want (%x, nil)", got0, err, validCode)
+		}
+		bcReopen.stateDB = state.NewDatabase(baseDB)
+		if got2, err := b.GetCodeAtContext(context.Background(), codeAddr, 2); err != nil || !bytes.Equal(got2, validCode) {
+			t.Fatalf("P2-R14-02 numeric-head GetCodeAtContext(GetCode-only, 2) = (%x, %v), want (%x, nil)", got2, err, validCode)
+		}
+		if getCodeCalls.Load() != 2 {
+			t.Fatalf("P2-R14-02 GetCode-only provider calls = %d, want 2", getCodeCalls.Load())
+		}
+		returnCorrupt.Store(true)
+		bcReopen.stateDB = state.NewDatabase(baseDB)
+		var ie *tronapi.ContractInfraError
+		if badCode, err := b.GetCodeAtContext(context.Background(), codeAddr, 0); !errors.As(err, &ie) || !strings.Contains(err.Error(), "cold state code hash mismatch") || !strings.Contains(err.Error(), validCodeHash.Hex()) {
+			t.Fatalf("P2-R14-02 corrupt GetCode-only = (%x, %v), want *tronapi.ContractInfraError naming cold state code hash mismatch for %s", badCode, err, validCodeHash.Hex())
+		}
+		if getCodeCalls.Load() != 3 {
+			t.Fatalf("P2-R14-02 GetCode-only provider calls after corrupt check = %d, want 3", getCodeCalls.Load())
 		}
 	})
 }
