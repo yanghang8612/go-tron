@@ -599,13 +599,15 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 			{"TypedContractValidateError", &tronapi.ContractValidateError{Err: errors.New("custom validate")}, apipb.Return_CONTRACT_VALIDATE_ERROR, "Contract validate error : custom validate", "Contract validate error : custom validate"},
 			{"AlreadyPrefixedValidateError", &tronapi.ContractValidateError{Err: errors.New("Contract validate error : already prefixed")}, apipb.Return_CONTRACT_VALIDATE_ERROR, "Contract validate error : already prefixed", "Contract validate error : already prefixed"},
 			{"TypedContractInfraError", &tronapi.ContractInfraError{Err: errors.New("decode contract metadata 4100: statecodec: field count: invalid uvarint")}, apipb.Return_OTHER_ERROR, "", ""},
+			{"SyntheticInfraNoSubstring", &tronapi.ContractInfraError{Err: errors.New("invalid custom")}, apipb.Return_OTHER_ERROR, "invalid custom", "invalid custom"},
+			{"SyntheticInfraWrapRevert", &tronapi.ContractInfraError{Err: fmt.Errorf("storage: %w", vm.ErrExecutionReverted)}, apipb.Return_OTHER_ERROR, "", ""},
 			{"CorruptMaxFeeLimitDP", errors.New(`load constant-call dynamic properties: dynamic property "max_fee_limit" has length 7, want 8`), apipb.Return_OTHER_ERROR, "", ""},
 			{"RevertReplayDiverged", errors.New("revert replay diverged: primary reverted but replay succeeded"), apipb.Return_OTHER_ERROR, "", ""},
 			{"ErrTraceTimeout", vm.ErrTraceTimeout, apipb.Return_OTHER_ERROR, "", ""},
 			{"ErrUnreproducibleJavaHashMapOrder", vm.ErrUnreproducibleJavaHashMapOrder, apipb.Return_OTHER_ERROR, "", ""},
 			{"TypedUnexportedVMExeError", &tronapi.ContractExeError{Err: errors.New("Unknown Exception"), Msg: "Unknown Exception"}, apipb.Return_CONTRACT_EXE_ERROR, "class java.lang.RuntimeException : Unknown Exception", "Unknown Exception"},
-			{"ErrOutOfEnergy", fmt.Errorf("Not enough energy for 'PUSH1' operation executing: %w", vm.ErrOutOfEnergy), apipb.Return_CONTRACT_EXE_ERROR, "", ""},
-			{"ErrInvalidOpCode", fmt.Errorf("Invalid operation code: opCode[fe]: %w", vm.ErrInvalidOpCode), apipb.Return_CONTRACT_EXE_ERROR, "", ""},
+			{"ErrOutOfEnergy", &tronapi.ContractExeError{Err: vm.ErrOutOfEnergy, Msg: "Not enough energy for 'PUSH1' operation executing"}, apipb.Return_CONTRACT_EXE_ERROR, "class org.tron.core.vm.program.Program$OutOfEnergyException : Not enough energy for 'PUSH1' operation executing", "Not enough energy for 'PUSH1' operation executing"},
+			{"ErrInvalidOpCode", &tronapi.ContractExeError{Err: vm.ErrInvalidOpCode, Msg: "Invalid operation code: opCode[fe];"}, apipb.Return_CONTRACT_EXE_ERROR, "class org.tron.core.vm.program.Program$IllegalOperationException : Invalid operation code: opCode[fe];", "Invalid operation code: opCode[fe];"},
 			{"ErrContractAlreadyExists", vm.ErrContractAlreadyExists, apipb.Return_CONTRACT_EXE_ERROR, "", ""},
 			{"ErrLegacyEndowmentOutOfRange", vm.ErrLegacyEndowmentOutOfRange, apipb.Return_CONTRACT_EXE_ERROR, "", ""},
 			{"ErrLegacyCreateEmptyCode", vm.ErrLegacyCreateEmptyCode, apipb.Return_CONTRACT_EXE_ERROR, "", ""},
@@ -620,7 +622,7 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 			if err != nil || ext.GetResult().GetResult() || ext.GetResult().GetCode() != wantCode {
 				t.Fatalf("%s = (%+v, %v), want code=%v", label, ext, err, wantCode)
 			}
-			if ext.GetTransaction() != nil || len(ext.GetTxid()) != 0 || ext.GetEnergyUsed() != 0 ||
+			if ext.GetTransaction() != nil || len(ext.GetTxid()) != 0 || ext.GetEnergyUsed() != 0 || ext.GetEnergyPenalty() != 0 ||
 				len(ext.GetConstantResult()) != 0 || len(ext.GetLogs()) != 0 || len(ext.GetInternalTransactions()) != 0 {
 				t.Fatalf("%s leaked execution payload on non-REVERT failure: %+v", label, ext)
 			}
@@ -756,7 +758,7 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 		}
 		assertMatchesExpectedTriggerHash("Solidity", solidDeployExt.GetTxid(), refBlock, tBeforeS, tAfterS)
 
-		// P3-R5-01: Solidity.GetBlock("latest") MUST also sample SolidifiedBlockNum() EXACTLY ONCE!
+		// P3-R5-01: Solidity.GetBlock("latest") and Solidity.GetBlock(hash) MUST sample SolidifiedBlockNum() EXACTLY ONCE!
 		backend.solidNumCalls.Store(0)
 		latestBlkExt, err := solid.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "latest"})
 		if err != nil || latestBlkExt.GetBlockHeader().GetRawData().GetNumber() != 42 {
@@ -764,6 +766,14 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 		}
 		if gotCalls := backend.solidNumCalls.Load(); gotCalls != 1 {
 			t.Fatalf("Solidity.GetBlock(latest) called SolidifiedBlockNum() %d times, want 1", gotCalls)
+		}
+		backend.solidNumCalls.Store(0)
+		hashBlkExt, err := solid.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: refBlock.Hash().Hex()})
+		if err != nil || hashBlkExt.GetBlockHeader().GetRawData().GetNumber() != 42 {
+			t.Fatalf("Solidity.GetBlock(hash) = (%+v, %v), want block 42", hashBlkExt, err)
+		}
+		if gotCalls := backend.solidNumCalls.Load(); gotCalls != 1 {
+			t.Fatalf("Solidity.GetBlock(hash) called SolidifiedBlockNum() %d times, want 1", gotCalls)
 		}
 
 		// P2-R4-07 + P3-R5-01: Solidity deployment when solidified ref block errors, is nil,

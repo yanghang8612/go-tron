@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
@@ -715,7 +716,8 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		result, err = api.backend.TriggerConstantContractWithOptionsAtContext(r.Context(), owner, contract, data, callOpts, blockNum)
 	}
 
-	isRevert := (result != nil && result.Reverted) || errors.Is(err, vm.ErrExecutionReverted)
+	var infraErr *ContractInfraError
+	isRevert := !errors.As(err, &infraErr) && ((result != nil && result.Reverted) || errors.Is(err, vm.ErrExecutionReverted))
 	resultField := map[string]interface{}{
 		"result": err == nil || isRevert,
 	}
@@ -882,9 +884,9 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 		Parameter        string    `json:"parameter"`
 		Data             string    `json:"data"`
 		FeeLimit         jsonInt64 `json:"fee_limit"`
-		CallValue        jsonInt64 `json:"call_value"`
-		CallTokenValue   jsonInt64 `json:"call_token_value"`
-		TokenID          jsonInt64 `json:"token_id"`
+		CallValue        int64     `json:"call_value"`
+		CallTokenValue   int64     `json:"call_token_value"`
+		TokenID          int64     `json:"token_id"`
 		Visible          bool      `json:"visible"`
 	}
 	permID, ok := decodeJSONWithExactPermissionID(w, r, &body)
@@ -924,9 +926,9 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 	}
 
 	callOpts := ContractCallOptions{
-		CallValue:      int64(body.CallValue),
-		TokenID:        int64(body.TokenID),
-		CallTokenValue: int64(body.CallTokenValue),
+		CallValue:      body.CallValue,
+		TokenID:        body.TokenID,
+		CallTokenValue: body.CallTokenValue,
 		FeeLimit:       int64(body.FeeLimit),
 		PermissionID:   permID,
 	}
@@ -935,7 +937,8 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 		tx.RawData.Contract[0].PermissionId = permID
 	}
 
-	isRevert := (triggerResult != nil && triggerResult.Reverted) || errors.Is(err, vm.ErrExecutionReverted)
+	var infraErr *ContractInfraError
+	isRevert := !errors.As(err, &infraErr) && ((triggerResult != nil && triggerResult.Reverted) || errors.Is(err, vm.ErrExecutionReverted))
 	resultField := map[string]interface{}{
 		"result": err == nil || isRevert,
 	}
@@ -1103,10 +1106,95 @@ func formatHTTPResultMessage(msg string, visible bool) string {
 	return hex.EncodeToString([]byte(msg))
 }
 
-// jsonInt64 mirrors java-tron Util.getJsonLongValue (Util.java:621-633):
-// accepts JSON int64 numbers, exact base-10 integer strings (e.g. "420"), or
-// explicit null (-> 0); rejects floats, booleans, whitespace, and overflow.
+// jsonInt64 mirrors java-tron Util.getJsonLongValue (Util.java:527-535, 621-633):
+// accepts JSON numbers or decimal/exponent strings up to 64 characters whose
+// exact BigDecimal value fits in int64 (e.g. 420, "420", "420.0", "4.2e2"), or
+// explicit null (-> 0); rejects fractional values, booleans, whitespace,
+// length > 64, and int64 overflow.
 type jsonInt64 int64
+
+const maxJavaJSONIntValueLen = 64
+
+func parseJavaBigDecimalLongExact(s string) (int64, error) {
+	if len(s) == 0 || len(s) > maxJavaJSONIntValueLen {
+		return 0, errors.New("invalid integer field")
+	}
+	// Strict Java BigDecimal(String) lexical grammar:
+	// [+-]? (digits ('.' digits?)? | '.' digits) ([eE] [+-]? digits)?
+	i := 0
+	if s[i] == '+' || s[i] == '-' {
+		i++
+	}
+	intDigits := 0
+	fracDigits := 0
+	nonZero := false
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		if s[i] != '0' {
+			nonZero = true
+		}
+		intDigits++
+		i++
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			if s[i] != '0' {
+				nonZero = true
+			}
+			fracDigits++
+			i++
+		}
+	}
+	if intDigits == 0 && fracDigits == 0 {
+		return 0, errors.New("invalid integer field")
+	}
+	expVal := 0
+	expOverflow := false
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		expNeg := false
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			expNeg = s[i] == '-'
+			i++
+		}
+		expDigits := 0
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			expDigits++
+			if expVal < 1000 {
+				expVal = expVal*10 + int(s[i]-'0')
+			} else {
+				expOverflow = true
+			}
+			i++
+		}
+		if expDigits == 0 {
+			return 0, errors.New("invalid integer field")
+		}
+		if expNeg {
+			expVal = -expVal
+		}
+	}
+	if i != len(s) {
+		return 0, errors.New("invalid integer field")
+	}
+	if !nonZero {
+		return 0, nil
+	}
+	// With len(s) <= 64, any non-zero decimal with |exp| > 100 either overflows
+	// int64 or has magnitude < 1 (cannot be an exact int64).
+	if expOverflow || expVal < -100 || expVal > 100 {
+		return 0, errors.New("invalid integer field")
+	}
+	rat, ok := new(big.Rat).SetString(s)
+	if !ok || !rat.IsInt() {
+		return 0, errors.New("invalid integer field")
+	}
+	num := rat.Num()
+	if !num.IsInt64() {
+		return 0, errors.New("invalid integer field")
+	}
+	return num.Int64(), nil
+}
 
 func (v *jsonInt64) UnmarshalJSON(b []byte) error {
 	trimmed := bytes.TrimSpace(b)
@@ -1119,44 +1207,33 @@ func (v *jsonInt64) UnmarshalJSON(b []byte) error {
 		if err := json.Unmarshal(trimmed, &s); err != nil {
 			return errors.New("invalid integer field")
 		}
-		n, err := strconv.ParseInt(s, 10, 64)
+		n, err := parseJavaBigDecimalLongExact(s)
 		if err != nil {
-			return errors.New("invalid integer field")
+			return err
 		}
 		*v = jsonInt64(n)
 		return nil
 	}
-	n, err := strconv.ParseInt(string(trimmed), 10, 64)
+	n, err := parseJavaBigDecimalLongExact(string(trimmed))
 	if err != nil {
-		return errors.New("invalid integer field")
+		return err
 	}
 	*v = jsonInt64(n)
 	return nil
 }
 
-// javaDecimalDigit returns the base-10 value of any ASCII or Unicode Nd digit
-// (matching Java Character.digit(ch, 10) used by Integer.parseInt).
+// javaDecimalDigit returns the base-10 value of any BMP ASCII or Unicode Nd
+// digit (matching Java Character.digit(char, 10) used by Integer.parseInt,
+// which iterates UTF-16 char values and rejects supplementary-plane digits).
 func javaDecimalDigit(r rune) (int, bool) {
 	if r >= '0' && r <= '9' {
 		return int(r - '0'), true
 	}
-	if !unicode.IsDigit(r) {
+	if r > 0xFFFF || !unicode.IsDigit(r) {
 		return 0, false
 	}
-	if r <= 0xFFFF {
-		ru := uint16(r)
-		for _, rng := range unicode.Digit.R16 {
-			if ru < rng.Lo {
-				break
-			}
-			if ru <= rng.Hi && rng.Stride == 1 {
-				return int((ru - rng.Lo) % 10), true
-			}
-		}
-		return 0, false
-	}
-	ru := uint32(r)
-	for _, rng := range unicode.Digit.R32 {
+	ru := uint16(r)
+	for _, rng := range unicode.Digit.R16 {
 		if ru < rng.Lo {
 			break
 		}
@@ -1169,7 +1246,8 @@ func javaDecimalDigit(r rune) (int, bool) {
 
 // parseJavaInt32 mirrors java.lang.Integer.parseInt(s, 10): supports optional
 // leading '+' or '-', leading zeros, "-0", full int32 range [-2147483648, 2147483647],
-// and Unicode Nd decimal digits; rejects empty strings, whitespace, floats, and overflow.
+// and BMP Unicode Nd decimal digits; rejects empty strings, whitespace, floats,
+// supplementary-plane digits, and overflow.
 func parseJavaInt32(s string) (int32, error) {
 	if s == "" {
 		return 0, errors.New("invalid Permission_id")
@@ -1206,21 +1284,61 @@ func parseJavaInt32(s string) (int32, error) {
 	return int32(-acc), nil
 }
 
-// extractExactPermissionID mirrors java-tron Util.setTransactionPermissionId
-// (Util.java:108, 537-569): looks up ONLY the exact case-sensitive JSON key
-// "Permission_id" (ignoring lowercase "permission_id"), accepting JSON int32
-// numbers or quoted Java Integer.parseInt strings, and rejecting null, floats,
-// booleans, whitespace/non-integer strings, and int32 overflow.
+// extractExactPermissionID mirrors java-tron JsonFormat.handleMissingField
+// (JsonFormat.java:685-699) and Util.setTransactionPermissionId
+// (Util.java:108, 537-569): inspects top-level occurrences of the exact
+// case-sensitive key "Permission_id" in wire order (rejecting non-int64 bare
+// numeric tokens even on earlier duplicates), then parses the final value as a
+// JSON int32 number or quoted Java Integer.parseInt string (rejecting null,
+// floats, booleans, whitespace, supplementary digits, and int32 overflow).
 func extractExactPermissionID(rawBody []byte) (int32, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(rawBody, &fields); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(rawBody))
+	tok, err := dec.Token()
+	if err != nil {
 		return 0, errors.New("invalid request")
 	}
-	raw, ok := fields["Permission_id"]
-	if !ok {
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return 0, errors.New("invalid request")
+	}
+	var (
+		lastRaw json.RawMessage
+		found   bool
+	)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return 0, errors.New("invalid request")
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return 0, errors.New("invalid request")
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return 0, errors.New("invalid request")
+		}
+		if key == "Permission_id" {
+			trimmed := bytes.TrimSpace(raw)
+			// Match JsonFormat.handleMissingField first-pass validation: a bare
+			// numeric unknown field must parse as int64 (so e.g. 2.5 fails even
+			// if followed by a later duplicate "Permission_id": 2).
+			if len(trimmed) > 0 && (trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9')) {
+				if _, err := strconv.ParseInt(string(trimmed), 10, 64); err != nil {
+					return 0, errors.New("invalid Permission_id")
+				}
+			}
+			lastRaw = raw
+			found = true
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return 0, errors.New("invalid request")
+	}
+	if !found {
 		return 0, nil
 	}
-	trimmed := bytes.TrimSpace(raw)
+	trimmed := bytes.TrimSpace(lastRaw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return 0, errors.New("invalid Permission_id")
 	}
@@ -1256,19 +1374,91 @@ func decodeJSONWithExactPermissionID(w http.ResponseWriter, r *http.Request, dst
 	return permID, true
 }
 
-// formatHTTPTriggerErrorMessage distinguishes escaped trigger runtime exceptions
-// (TriggerConstantContractServlet.java:77-83 -> "class java.lang.RuntimeException : Unknown Exception"
-// for normalized unknown VM exceptions) from failed EstimateEnergy probes
-// (Wallet.java:3216-3222, 3384-3389 -> bare "Unknown Exception").
-func formatHTTPTriggerErrorMessage(err error) string {
+func javaVMExceptionClass(err error, msg string) string {
+	switch {
+	case errors.Is(err, vm.ErrInvalidOpCode):
+		return "class org.tron.core.vm.program.Program$IllegalOperationException"
+	case errors.Is(err, vm.ErrOutOfEnergy):
+		return "class org.tron.core.vm.program.Program$OutOfEnergyException"
+	case errors.Is(err, vm.ErrAlreadyTimeOut):
+		return "class org.tron.core.vm.program.Program$OutOfTimeException"
+	case errors.Is(err, vm.ErrOutOfMemory):
+		return "class org.tron.core.vm.program.Program$OutOfMemoryException"
+	case errors.Is(err, vm.ErrInvalidJump):
+		return "class org.tron.core.vm.program.Program$BadJumpDestinationException"
+	case errors.Is(err, vm.ErrStackUnderflow):
+		return "class org.tron.core.vm.program.Program$StackTooSmallException"
+	case errors.Is(err, vm.ErrStackOverflow):
+		return "class org.tron.core.vm.program.Program$StackTooLargeException"
+	case errors.Is(err, vm.ErrJVMStackOverflow):
+		return "class org.tron.core.vm.program.Program$JVMStackOverFlowException"
+	case errors.Is(err, vm.ErrWriteProtection):
+		return "class org.tron.core.vm.program.Program$StaticCallModificationException"
+	case errors.Is(err, vm.ErrReturnDataOutOfBounds):
+		return "class org.tron.core.vm.program.Program$ReturnDataCopyIllegalBoundsException"
+	case errors.Is(err, vm.ErrInvalidCode):
+		return "class org.tron.core.vm.program.Program$InvalidCodeException"
+	case errors.Is(err, vm.ErrPrecompiledContract):
+		return "class org.tron.core.vm.program.Program$PrecompiledContractException"
+	case errors.Is(err, vm.ErrTransferFailed),
+		errors.Is(err, vm.ErrTokenTransferFailed),
+		errors.Is(err, vm.ErrEndowmentOutOfRange):
+		return "class org.tron.core.vm.program.Program$TransferException"
+	case errors.Is(err, vm.ErrLegacyEndowmentOutOfRange):
+		return "class java.lang.ArithmeticException"
+	case errors.Is(err, vm.ErrLegacyCreateEmptyCode),
+		errors.Is(err, vm.ErrPrecompileUnknown):
+		return "class java.lang.RuntimeException"
+	case errors.Is(err, vm.ErrValidateForSmartContract),
+		errors.Is(err, vm.ErrSelfDestructTransferFailure),
+		errors.Is(err, vm.ErrSelfDestructBalanceAllowanceOverflow),
+		errors.Is(err, vm.ErrPrecompileTransferFailure):
+		return "class org.tron.core.vm.program.Program$BytecodeExecutionException"
+	}
+	var ce *ContractExeError
+	if errors.As(err, &ce) {
+		if msg == "Unknown Exception" {
+			return "class java.lang.RuntimeException"
+		}
+		return "class org.tron.core.vm.program.Program$BytecodeExecutionException"
+	}
+	return ""
+}
+
+// FormatTriggerVMErrorMessage formats escaped TVM runtime exceptions with their
+// Java exception class prefix ("class <JavaClass> : <message>"), mirroring
+// java-tron VM.java:39-42,110-125, Program.java:2603-2797,
+// TriggerConstantContractServlet.java:77-83, and RpcApiService.java:1528-1536.
+// Failed EstimateEnergy probes keep bare runtime messages per Wallet.java:3216-3222.
+func FormatTriggerVMErrorMessage(err error) string {
 	if err == nil {
 		return ""
 	}
-	var ce *ContractExeError
-	if errors.As(err, &ce) && ce.Error() == "Unknown Exception" {
-		return "class java.lang.RuntimeException : Unknown Exception"
+	msg := err.Error()
+	if strings.HasPrefix(msg, "class ") {
+		return msg
 	}
-	return err.Error()
+	var ie *ContractInfraError
+	if errors.As(err, &ie) {
+		return msg
+	}
+	var ve *ContractValidateError
+	if errors.As(err, &ve) || errors.Is(err, vm.ErrInsufficientBalance) {
+		return msg
+	}
+	if errors.Is(err, vm.ErrExecutionReverted) ||
+		errors.Is(err, vm.ErrTraceTimeout) ||
+		errors.Is(err, vm.ErrUnreproducibleJavaHashMapOrder) {
+		return msg
+	}
+	if cls := javaVMExceptionClass(err, msg); cls != "" {
+		return cls + " : " + msg
+	}
+	return msg
+}
+
+func formatHTTPTriggerErrorMessage(err error) string {
+	return FormatTriggerVMErrorMessage(err)
 }
 
 // httpConstantCallErrorCode mirrors java-tron TriggerConstantContractServlet.java:74-84

@@ -1630,17 +1630,15 @@ func formatGRPCConstantCallErrorMessage(code apipb.ReturnResponseCode, err error
 }
 
 // formatGRPCTriggerErrorMessage mirrors java-tron RpcApiService.java:1528-1536:
-// escaped normalized unknown VM runtime exceptions on TriggerContract /
-// TriggerConstantContract format as "class java.lang.RuntimeException : Unknown Exception"
-// (unlike failed EstimateEnergy probes in Wallet.java:3216-3222, 3384-3389 which
-// preserve the bare "Unknown Exception" runtime message).
+// escaped VM runtime exceptions on TriggerContract / TriggerConstantContract
+// format as "class <JavaClass> : <message>" (unlike failed EstimateEnergy
+// probes in Wallet.java:3216-3222, 3384-3389 which preserve bare messages).
 func formatGRPCTriggerErrorMessage(code apipb.ReturnResponseCode, err error) []byte {
 	if err == nil {
 		return nil
 	}
-	var ce *tronapi.ContractExeError
-	if code == apipb.Return_CONTRACT_EXE_ERROR && errors.As(err, &ce) && ce.Error() == "Unknown Exception" {
-		return []byte("class java.lang.RuntimeException : Unknown Exception")
+	if code == apipb.Return_CONTRACT_EXE_ERROR {
+		return []byte(tronapi.FormatTriggerVMErrorMessage(err))
 	}
 	return formatGRPCConstantCallErrorMessage(code, err)
 }
@@ -1714,6 +1712,10 @@ func constantCallErrorCode(err error) apipb.ReturnResponseCode {
 }
 
 func isTriggerRevert(result *tronapi.TriggerResult, err error) bool {
+	var ie *tronapi.ContractInfraError
+	if errors.As(err, &ie) {
+		return false
+	}
 	return (result != nil && result.Reverted) || errors.Is(err, vm.ErrExecutionReverted)
 }
 

@@ -34,7 +34,20 @@ func (d *DatabaseServer) GetBlockReference(_ context.Context, _ *apipb.EmptyMess
 	}, nil
 }
 
+type strictSolidifiedBlockBackend interface {
+	SolidifiedBlockNumStrict() (uint64, error)
+}
+
 func (d *DatabaseServer) GetDynamicProperties(_ context.Context, _ *apipb.EmptyMessage) (*corepb.DynamicProperties, error) {
+	if sb, ok := d.backend.(strictSolidifiedBlockBackend); ok {
+		n, err := sb.SolidifiedBlockNumStrict()
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		return &corepb.DynamicProperties{
+			LastSolidityBlockNum: int64(n),
+		}, nil
+	}
 	return &corepb.DynamicProperties{
 		LastSolidityBlockNum: int64(d.backend.SolidifiedBlockNum()),
 	}, nil

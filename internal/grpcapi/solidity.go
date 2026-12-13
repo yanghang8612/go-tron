@@ -68,7 +68,8 @@ func (s *SolidityServer) GetBlock(_ context.Context, in *apipb.BlockReq) (*apipb
 		if !ok {
 			return nil, status.Error(codes.InvalidArgument, "invalid block id")
 		}
-		if num > s.solidNum() {
+		solidNum := s.solidNum()
+		if num > solidNum {
 			return nil, status.Error(codes.NotFound, "block not yet solidified")
 		}
 		block, err := s.backend.GetBlockByHash(hash)
@@ -78,7 +79,7 @@ func (s *SolidityServer) GetBlock(_ context.Context, in *apipb.BlockReq) (*apipb
 		if block == nil {
 			return nil, status.Error(codes.NotFound, "block not found")
 		}
-		if block.Number() > s.solidNum() {
+		if block.Number() > solidNum {
 			return nil, status.Error(codes.NotFound, "block not yet solidified")
 		}
 		return blockToExtentionWithDetail(block, in.GetDetail()), nil

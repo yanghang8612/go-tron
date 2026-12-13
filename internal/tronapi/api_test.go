@@ -158,7 +158,17 @@ func (s *stubBackend) TriggerConstantContract(owner, contract common.Address, da
 }
 func (s *stubBackend) TriggerConstantContractWithOptions(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (*tronapi.TriggerResult, error) {
 	s.lastCallOpts = opts
-	return s.TriggerConstantContract(owner, contract, data, opts.EnergyLimit)
+	res, err := s.TriggerConstantContract(owner, contract, data, opts.EnergyLimit)
+	if res == nil || res.Transaction == nil || opts.PermissionID <= 0 {
+		return res, err
+	}
+	cloned := *res
+	txCopy := proto.Clone(res.Transaction).(*corepb.Transaction)
+	if txCopy.GetRawData() != nil && len(txCopy.RawData.Contract) > 0 && txCopy.RawData.Contract[0].PermissionId == 0 {
+		txCopy.RawData.Contract[0].PermissionId = opts.PermissionID
+	}
+	cloned.Transaction = txCopy
+	return &cloned, err
 }
 func (s *stubBackend) TriggerConstantContractWithOptionsContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (*tronapi.TriggerResult, error) {
 	if ctx != nil && ctx.Err() != nil {
