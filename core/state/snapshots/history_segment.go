@@ -86,6 +86,13 @@ func BuildStateDomainChangeHistorySegmentsFromDBByBlockRangeReadContext(ctx cont
 }
 
 func buildStateDomainChangeHistorySegmentsFromDB(db ethdb.Iteratee, dir string, fromTxNum, toTxNum uint64, relPath string, blockRange *stateDomainChangeHistoryBlockRange) ([]SegmentRef, error) {
+	return buildStateDomainChangeHistorySegmentsFromDBContext(context.Background(), db, dir, fromTxNum, toTxNum, relPath, blockRange)
+}
+
+func buildStateDomainChangeHistorySegmentsFromDBContext(ctx context.Context, db ethdb.Iteratee, dir string, fromTxNum, toTxNum uint64, relPath string, blockRange *stateDomainChangeHistoryBlockRange) ([]SegmentRef, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	historyView, releaseHistoryView, viewErr := rawdb.AcquireStateHistoryReadView(db)
 	if viewErr != nil {
 		return nil, viewErr
@@ -110,7 +117,7 @@ func buildStateDomainChangeHistorySegmentsFromDB(db ethdb.Iteratee, dir string, 
 		Path:      relPath,
 	}
 	if isStateDomainChangeBinarySegmentPath(relPath) {
-		result, err := buildStateDomainChangeHistoryBinarySegmentsFromDBRange(db, dir, ref, cfg, etl.Options{}, blockRange)
+		result, err := buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContext(ctx, db, dir, ref, cfg, etl.Options{}, blockRange)
 		if err != nil {
 			return nil, err
 		}
@@ -134,7 +141,13 @@ func buildStateDomainChangeHistorySegmentsFromDB(db ethdb.Iteratee, dir string, 
 	}); err != nil {
 		return nil, err
 	}
+	endBuild := beginPendingSnapshotBuild(dir)
+	defer endBuild()
 	segRef, err := WriteStateDomainChangeSegment(dir, ref, changes, txRanges)
+	if err == nil {
+		pinPendingOutputFromContext(ctx, dir, segRef.Path)
+	}
+	endBuild()
 	if err != nil {
 		return nil, err
 	}

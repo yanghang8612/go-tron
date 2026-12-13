@@ -290,7 +290,27 @@ func writeManifestBytes(dir string, data []byte) error {
 	return writeManifestBytesWithSync(dir, data, syncSnapshotDir)
 }
 
+// manifestPostRenameSyncError wraps a directory-sync failure that happened
+// AFTER os.Rename already replaced manifest.json on disk. Because on-disk
+// publication durability is uncertain, callers MUST fail closed (keep staging
+// closed and retain newly written segment files). Any error not matching this
+// type is a definitive pre-rename failure where the prior manifest is intact.
+type manifestPostRenameSyncError struct {
+	err error
+}
+
+func (e *manifestPostRenameSyncError) Error() string { return e.err.Error() }
+func (e *manifestPostRenameSyncError) Unwrap() error { return e.err }
+
+func isManifestPostRenameSyncError(err error) bool {
+	var postRename *manifestPostRenameSyncError
+	return errors.As(err, &postRename)
+}
+
 func writeManifestBytesWithSync(dir string, data []byte, syncDir func(string) error) error {
+	if syncDir == nil {
+		syncDir = syncSnapshotDir
+	}
 	tmp, err := os.CreateTemp(dir, ".manifest-*.tmp")
 	if err != nil {
 		return err
@@ -315,7 +335,7 @@ func writeManifestBytesWithSync(dir string, data []byte, syncDir func(string) er
 	// directory entry after the atomic rename before a caller may use that
 	// coverage to delete duplicate hot rows.
 	if err := syncDir(dir); err != nil {
-		return err
+		return &manifestPostRenameSyncError{err: err}
 	}
 	return nil
 }

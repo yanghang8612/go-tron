@@ -35,7 +35,14 @@ func rewriteStateDomainChangeBinaryIndexV7(file *os.File, name string) (*os.File
 	return rewriteStateDomainChangeBinaryIndexV7Context(context.Background(), file, name)
 }
 
+var testBeforeHistoryIndexV7RewriteHook func(ctx context.Context, name string) error
+
 func rewriteStateDomainChangeBinaryIndexV7Context(ctx context.Context, file *os.File, name string) (*os.File, string, error) {
+	if hook := testBeforeHistoryIndexV7RewriteHook; hook != nil {
+		if err := hook(ctx, name); err != nil {
+			return nil, "", err
+		}
+	}
 	inner, innerName, err := rewriteStateDomainChangeBinaryIndexV7UnpagedContext(ctx, file, name)
 	if err != nil {
 		return nil, "", err

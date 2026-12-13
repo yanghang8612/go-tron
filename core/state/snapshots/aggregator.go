@@ -78,8 +78,10 @@ func (a *Aggregator) Build(db AggregatorDB, opts AggregatorBuildOptions) (*Aggre
 	manifest, err := a.integrateWithOptionsPhysicalCheck(opts.FromTxNum, opts.ToTxNum, refs, &pagedCertified)
 	if err != nil {
 		pending.Release()
-		for _, ref := range refs {
-			removeUnreferencedBuiltRoutingFile(a.dir, nil, ref)
+		if !isManifestPostRenameSyncError(err) {
+			for _, ref := range refs {
+				removeUnreferencedBuiltRoutingFile(a.dir, nil, ref)
+			}
 		}
 		return nil, err
 	}
@@ -95,10 +97,11 @@ func (a *Aggregator) Build(db AggregatorDB, opts AggregatorBuildOptions) (*Aggre
 }
 
 func (a *Aggregator) buildSegmentsWithScope(db AggregatorDB, opts AggregatorBuildOptions, pending *pendingOutputScope) ([]SegmentRef, error) {
+	buildCtx := withExistingPendingOutputScope(context.Background(), pending)
 	refs, err := func() ([]SegmentRef, error) {
 		endBuild := beginPendingSnapshotBuild(a.dir)
 		defer endBuild()
-		built, buildErr := a.buildLatestSegments(db, opts)
+		built, buildErr := a.buildLatestSegmentsContext(buildCtx, db, opts)
 		if buildErr == nil {
 			pending.PinRefs(built...)
 		}
@@ -109,18 +112,29 @@ func (a *Aggregator) buildSegmentsWithScope(db AggregatorDB, opts AggregatorBuil
 	}
 	registry := DefaultDomainRegistry()
 	for _, cfg := range registry.HistoryConfigs() {
-		if cfg.BuildHistory == nil {
+		if cfg.BuildHistoryContext == nil && cfg.BuildHistory == nil {
 			return refs, fmt.Errorf("snapshots: history domain %s has no builder", cfg.Dataset)
 		}
-		historyRefs, buildErr := func() ([]SegmentRef, error) {
-			endBuild := beginPendingSnapshotBuild(a.dir)
-			defer endBuild()
-			built, err := cfg.BuildHistory(db, a.dir, opts.FromTxNum, opts.ToTxNum, cfg.HistoryPath(opts.FromTxNum, opts.ToTxNum))
-			if err == nil {
-				pending.PinRefs(built...)
-			}
-			return built, err
-		}()
+		var historyRefs []SegmentRef
+		var buildErr error
+		if cfg.BuildHistoryContext != nil {
+			// Context-aware streaming history builders manage their own short
+			// inner beginPendingSnapshotBuild and hand off pins directly into
+			// buildCtx's scope, avoiding an outer active-build guard that would
+			// suppress inner cleanup if companion construction fails after .seg
+			// finalization.
+			historyRefs, buildErr = cfg.BuildHistoryContext(buildCtx, db, a.dir, opts.FromTxNum, opts.ToTxNum, cfg.HistoryPath(opts.FromTxNum, opts.ToTxNum))
+		} else {
+			historyRefs, buildErr = func() ([]SegmentRef, error) {
+				endBuild := beginPendingSnapshotBuild(a.dir)
+				defer endBuild()
+				built, err := cfg.BuildHistory(db, a.dir, opts.FromTxNum, opts.ToTxNum, cfg.HistoryPath(opts.FromTxNum, opts.ToTxNum))
+				if err == nil {
+					pending.PinRefs(built...)
+				}
+				return built, err
+			}()
+		}
 		if buildErr != nil {
 			return refs, buildErr
 		}
@@ -345,6 +359,10 @@ func (a *Aggregator) BuildBalanceTracesFromReaderWithOptions(reader rawdb.Balanc
 	}
 	endBuild()
 	if err != nil {
+		if ref.Path != "" {
+			pending.Release()
+			removeUnreferencedBuiltRoutingFile(a.dir, nil, ref)
+		}
 		return nil, err
 	}
 	if hook := testBeforeReaderSidecarIntegrateHook; hook != nil {
@@ -726,6 +744,10 @@ func (a *Aggregator) BuildDerivedIndexes(db AggregatorDB, fromBlock, toBlock uin
 			return built, buildErr
 		}()
 		if err != nil {
+			if ref.Path != "" {
+				pending.Release()
+				removeUnreferencedBuiltRoutingFile(a.dir, nil, ref)
+			}
 			return nil, err
 		}
 		refs = append(refs, ref)

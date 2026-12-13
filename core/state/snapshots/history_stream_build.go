@@ -257,17 +257,18 @@ func buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution(ctx 
 		localPending.Release()
 		for _, output := range []SegmentRef{segmentRef, indexRef, accessorRef} {
 			if output.Path != "" {
-				removeUnreferencedBuiltRoutingFile(dir, nil, output)
+				queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, output)
 			}
 		}
 	}()
 
-	segmentRef, err = segmentTmp.FinalizeContext(ctx, ref, true)
+	localCtx := withExistingPendingOutputScope(ctx, localPending)
+	segmentRef, err = segmentTmp.FinalizeContext(localCtx, ref, true)
+	localPending.PinRefs(segmentRef)
 	if err != nil {
 		return result, err
 	}
-	localPending.PinRefs(segmentRef)
-	indexRef, accessorRef, result.accessorETL, err = finalizeStateDomainChangeBinaryCompanionsV6Context(ctx, dir, segmentRef, indexTmp, indexTmpName, v6Build, recordCount)
+	indexRef, accessorRef, result.accessorETL, err = finalizeStateDomainChangeBinaryCompanionsV6Context(localCtx, dir, segmentRef, indexTmp, indexTmpName, v6Build, recordCount)
 	localPending.PinRefs(indexRef, accessorRef)
 	endBuild()
 	if err != nil {
@@ -1886,9 +1887,9 @@ func (c *stateDomainChangeBinaryAccessorV4Collectors) build(ctx context.Context,
 		accessorRef.Checksum = "sha256:" + hex.EncodeToString(metadata.checksum[:])
 		return accessorRef, metadata, exactStats, nil
 	}
-	resultRef, err := finalizeStateDomainChangeHistoryFileWithMetadata(dir, accessorRef, accessorTmp, accessorTmpName, metadata, false)
+	resultRef, err := finalizeStateDomainChangeHistoryFileWithMetadataContext(ctx, dir, accessorRef, accessorTmp, accessorTmpName, metadata, false)
 	if err != nil {
-		return SegmentRef{}, snapshotFileMetadata{}, etl.Stats{}, err
+		return resultRef, snapshotFileMetadata{}, etl.Stats{}, err
 	}
 	return resultRef, metadata, exactStats, nil
 }

@@ -110,18 +110,20 @@ func PublishSignedSnapshotCatalog(dir string, privateKey ed25519.PrivateKey) (*S
 	// manifest, and write snapshot-catalog.json under manifestPublicationMu so
 	// concurrent PrunePublishedSnapshotManifests cannot expire manifestPath
 	// before snapshot-catalog.json points to it.
-	manifestPublicationMu.Lock()
-	err = verifyAndSyncPhysicalSegmentRefs(dir, manifest.Segments)
-	if err == nil {
-		err = publishImmutableSnapshotManifest(dir, manifestPath, manifestData)
-	}
-	if err == nil {
+	err = func() error {
+		manifestPublicationMu.Lock()
+		defer manifestPublicationMu.Unlock()
+		if err := verifyAndSyncPhysicalSegmentRefs(dir, manifest.Segments); err != nil {
+			return err
+		}
+		if err := publishImmutableSnapshotManifest(dir, manifestPath, manifestData); err != nil {
+			return err
+		}
 		if hook := testAfterPublishImmutableManifestHook; hook != nil {
 			hook(dir, manifestPath)
 		}
-		err = writeSnapshotCatalog(dir, catalog)
-	}
-	manifestPublicationMu.Unlock()
+		return writeSnapshotCatalog(dir, catalog)
+	}()
 	if err != nil {
 		return nil, err
 	}
@@ -303,7 +305,10 @@ func publishImmutableSnapshotManifest(dir, relPath string, data []byte) error {
 		if string(existing) != string(data) {
 			return fmt.Errorf("snapshots: immutable published manifest %q already contains different bytes", relPath)
 		}
-		return nil
+		// Re-sync the full published-manifest directory ancestry even on
+		// identical-bytes reuse so a retry after an earlier directory-sync
+		// failure establishes crash durability before catalog publication.
+		return syncSnapshotOutputDirWithSync(dir, abs, nil)
 	} else if !os.IsNotExist(err) {
 		return err
 	}

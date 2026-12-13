@@ -710,15 +710,20 @@ type Runner struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	startOnce       sync.Once
-	stopOnce        sync.Once
-	prepareOnce     sync.Once
-	started         atomic.Bool
-	passMu          sync.Mutex
-	pendingLatestMu sync.Mutex
-	pendingLatest   *preparedLatestCut
-	startErr        error
-	prepareErr      error
+	startOnce              sync.Once
+	stopOnce               sync.Once
+	prepareOnce            sync.Once
+	started                atomic.Bool
+	lifecycleMu            sync.Mutex // guards quit/done/started on zero-value Runner
+	passMu                 sync.Mutex
+	pendingLatestMu        sync.Mutex
+	pendingLatestCond      *sync.Cond
+	pendingLatest          *preparedLatestCut
+	pendingLatestStopped   bool
+	pendingLatestResetGen  uint64
+	pendingLatestDisposing int
+	startErr               error
+	prepareErr             error
 
 	passesCompleted          atomic.Uint64
 	passErrors               atomic.Uint64
@@ -916,13 +921,21 @@ func (r *Runner) Start() error {
 		return nil
 	}
 	r.startOnce.Do(func() {
+		r.lifecycleMu.Lock()
 		if r.quit == nil {
 			r.quit = make(chan struct{})
 		}
 		if r.done == nil {
 			r.done = make(chan struct{})
 		}
+		alreadyStopped := r.isPendingLatestStopped()
 		r.started.Store(true)
+		if alreadyStopped {
+			close(r.done)
+			r.lifecycleMu.Unlock()
+			return
+		}
+		r.lifecycleMu.Unlock()
 		if err := r.Prepare(); err != nil {
 			close(r.done)
 			r.startErr = err
@@ -994,17 +1007,27 @@ func (r *Runner) Stop() error {
 	if r == nil {
 		return nil
 	}
+	// Latch shutdown before tearing down so a concurrent OnePass(Background)
+	// on a Prepare()-only runner cannot install a new prepared latest cut after
+	// Stop() returns.
+	r.markPendingLatestStopped()
 	r.CancelBusyHistoryObservation()
+	r.lifecycleMu.Lock()
+	quit := r.quit
+	done := r.done
+	started := r.started.Load()
+	cancel := r.cancel
+	r.lifecycleMu.Unlock()
 	r.stopOnce.Do(func() {
-		if r.cancel != nil {
-			r.cancel()
+		if cancel != nil {
+			cancel()
 		}
-		if r.quit != nil {
-			close(r.quit)
+		if quit != nil {
+			close(quit)
 		}
 	})
-	if r.done != nil && r.started.Load() {
-		<-r.done
+	if done != nil && started {
+		<-done
 	}
 	r.ClearPendingLatest()
 	coldSnapshotLog.Info("History cold snapshot builder stopped",
@@ -1425,6 +1448,13 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		CutoffBlock:         cutoffBlock,
 		EligibleCutoffBlock: cutoffBlock,
 	}
+	// Defer failed-output cleanup BEFORE acquiring the history source view so
+	// cleanup executes AFTER both pending pins and any pinned history read lease
+	// held by historyDB have been released.
+	failedCleanup := &deferredFailedOutputCleanup{dir: r.cfg.Dir}
+	defer failedCleanup.Run()
+	ctx = withDeferredFailedOutputCleanup(ctx, failedCleanup)
+
 	historyDB := AggregatorDB(db)
 	if source, ok := r.chain.(historySourceViewSource); ok {
 		view, release, openErr := source.AcquireStateHistorySourceView(ctx)
@@ -1893,6 +1923,7 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 			return built, buildErr
 		}()
 		if err != nil {
+			failedCleanup.Add(productionManifest, traceRefs...)
 			return result, err
 		}
 		if len(traceRefs) > 0 {
@@ -1960,6 +1991,14 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		if eventLogBuilt {
 			if err := validateEventLogRewriteTarget(current, startBlock, cutoffBlock); err != nil {
 				return err
+			}
+		}
+		if current != nil && historyCfg.Dataset == SegmentDatasetStateDomainChange && historyStagingColdRetentionActive(r.cfg.Dir) {
+			for _, existing := range current.Segments {
+				if isHistoryCoverageFamilyRef(existing) && existing.normalizedDataset() == SegmentDatasetStateDomainChange && segmentOverlapsAnyFamily(existing, refs) {
+					return fmt.Errorf("snapshots: cold history build [%d,%d] overlaps active staged segment %s [%d,%d]",
+						fromTxNum, toTxNum, existing.Kind, existing.FromTxNum, existing.ToTxNum)
+				}
 			}
 		}
 		return verifyAndSyncPhysicalSegmentRefs(r.cfg.Dir, refs)
@@ -2570,6 +2609,9 @@ func (r *Runner) balanceTracePass(chain *rawdb.ChainDB, db AggregatorDB, fromBlo
 	}
 	ref, err := BuildBalanceTraceSegmentFromDBWithOptions(db, r.cfg.Dir, BalanceTraceSegmentPath(fromBlock, toBlock), fromBlock, toBlock, r.cfg.ETL)
 	if err != nil {
+		if ref.Path != "" {
+			return []SegmentRef{ref}, err
+		}
 		return nil, err
 	}
 	return []SegmentRef{ref}, nil
@@ -3946,15 +3988,21 @@ func stateDomainChangeHistorySegmentPath(fromTxNum, toTxNum uint64) string {
 }
 
 type preparedLatestCut struct {
-	head           rawdb.StateCommitmentHead
-	refs           []SegmentRef
-	ctx            context.Context
-	releasePending func()
-	stopCtxWatch   func() bool
-	published      *Manifest
-	inUse          bool
-	clearWhenIdle  bool
+	head                  rawdb.StateCommitmentHead
+	refs                  []SegmentRef
+	ctx                   context.Context
+	releasePending        func()
+	stopCtxWatch          func() bool
+	published             *Manifest
+	progressStagesWritten bool
+	inUse                 bool
+	clearWhenIdle         bool
 }
+
+var (
+	testBeforeSetPendingLatestHook     func(dir string)
+	testBeforeDisposePendingLatestHook func(dir string)
+)
 
 func disposePreparedLatestCut(cut *preparedLatestCut) {
 	if cut == nil {
@@ -3968,6 +4016,62 @@ func disposePreparedLatestCut(cut *preparedLatestCut) {
 		cut.releasePending()
 		cut.releasePending = nil
 	}
+}
+
+func (r *Runner) pendingLatestCondLocked() *sync.Cond {
+	if r.pendingLatestCond == nil {
+		r.pendingLatestCond = sync.NewCond(&r.pendingLatestMu)
+	}
+	return r.pendingLatestCond
+}
+
+func (r *Runner) waitPendingLatestDisposalsLocked() {
+	for r.pendingLatestDisposing > 0 {
+		r.pendingLatestCondLocked().Wait()
+	}
+}
+
+func (r *Runner) finishDisposePreparedLatestCut(cut *preparedLatestCut) {
+	if hook := testBeforeDisposePendingLatestHook; hook != nil {
+		hook(r.cfg.Dir)
+	}
+	defer func() {
+		r.pendingLatestMu.Lock()
+		r.pendingLatestDisposing--
+		if r.pendingLatestDisposing == 0 && r.pendingLatestCond != nil {
+			r.pendingLatestCond.Broadcast()
+		}
+		r.pendingLatestMu.Unlock()
+	}()
+	disposePreparedLatestCut(cut)
+}
+
+func (r *Runner) markPendingLatestStopped() {
+	if r == nil {
+		return
+	}
+	r.pendingLatestMu.Lock()
+	r.pendingLatestStopped = true
+	r.pendingLatestResetGen++
+	r.pendingLatestMu.Unlock()
+}
+
+func (r *Runner) isPendingLatestStopped() bool {
+	if r == nil {
+		return false
+	}
+	r.pendingLatestMu.Lock()
+	stopped := r.pendingLatestStopped
+	r.pendingLatestMu.Unlock()
+	return stopped
+}
+
+func (r *Runner) currentPendingLatestBuildGen() (uint64, bool) {
+	r.pendingLatestMu.Lock()
+	gen := r.pendingLatestResetGen
+	stopped := r.pendingLatestStopped
+	r.pendingLatestMu.Unlock()
+	return gen, stopped
 }
 
 // ClearPendingLatest releases any waiting prepared latest-snapshot cut and its
@@ -3994,15 +4098,25 @@ func (r *Runner) clearPendingLatest() {
 		return
 	}
 	r.pendingLatestMu.Lock()
+	r.pendingLatestResetGen++
 	cut := r.pendingLatest
-	if cut != nil && cut.inUse {
-		cut.clearWhenIdle = true
-		r.pendingLatestMu.Unlock()
-		return
+	var toDispose *preparedLatestCut
+	if cut != nil {
+		if cut.inUse {
+			cut.clearWhenIdle = true
+		} else {
+			r.pendingLatest = nil
+			r.pendingLatestDisposing++
+			toDispose = cut
+		}
 	}
-	r.pendingLatest = nil
 	r.pendingLatestMu.Unlock()
-	disposePreparedLatestCut(cut)
+	if toDispose != nil {
+		r.finishDisposePreparedLatestCut(toDispose)
+	}
+	r.pendingLatestMu.Lock()
+	r.waitPendingLatestDisposalsLocked()
+	r.pendingLatestMu.Unlock()
 }
 
 func (r *Runner) clearPendingLatestIf(target *preparedLatestCut) {
@@ -4020,8 +4134,9 @@ func (r *Runner) clearPendingLatestIf(target *preparedLatestCut) {
 		return
 	}
 	r.pendingLatest = nil
+	r.pendingLatestDisposing++
 	r.pendingLatestMu.Unlock()
-	disposePreparedLatestCut(target)
+	r.finishDisposePreparedLatestCut(target)
 }
 
 func (r *Runner) clearCancelledPendingLatest() {
@@ -4030,38 +4145,66 @@ func (r *Runner) clearCancelledPendingLatest() {
 	}
 	r.pendingLatestMu.Lock()
 	cut := r.pendingLatest
-	if cut == nil || cut.ctx == nil || cut.ctx.Err() == nil {
-		r.pendingLatestMu.Unlock()
-		return
+	var toDispose *preparedLatestCut
+	if cut != nil && (r.pendingLatestStopped || (cut.ctx != nil && cut.ctx.Err() != nil)) {
+		if cut.inUse {
+			cut.clearWhenIdle = true
+		} else {
+			r.pendingLatest = nil
+			r.pendingLatestDisposing++
+			toDispose = cut
+		}
 	}
-	if cut.inUse {
-		cut.clearWhenIdle = true
-		r.pendingLatestMu.Unlock()
-		return
-	}
-	r.pendingLatest = nil
 	r.pendingLatestMu.Unlock()
-	disposePreparedLatestCut(cut)
+	if toDispose != nil {
+		r.finishDisposePreparedLatestCut(toDispose)
+	}
+	r.pendingLatestMu.Lock()
+	r.waitPendingLatestDisposalsLocked()
+	r.pendingLatestMu.Unlock()
 }
 
-func (r *Runner) setPendingLatest(cut *preparedLatestCut) {
+func (r *Runner) setPendingLatest(cut *preparedLatestCut, buildGen uint64) bool {
 	r.pendingLatestMu.Lock()
+	if r.pendingLatestStopped || r.pendingLatestResetGen != buildGen || (cut != nil && cut.ctx != nil && cut.ctx.Err() != nil) {
+		r.pendingLatestDisposing++
+		r.pendingLatestMu.Unlock()
+		r.finishDisposePreparedLatestCut(cut)
+		return false
+	}
 	prev := r.pendingLatest
 	r.pendingLatest = cut
-	r.pendingLatestMu.Unlock()
-	if prev != cut {
-		disposePreparedLatestCut(prev)
+	if prev != nil && prev != cut {
+		r.pendingLatestDisposing++
 	}
+	r.pendingLatestMu.Unlock()
+	if prev != nil && prev != cut {
+		r.finishDisposePreparedLatestCut(prev)
+	}
+	return true
 }
 
 func (r *Runner) acquirePendingLatestForPublish() *preparedLatestCut {
 	r.pendingLatestMu.Lock()
+	if r.pendingLatestStopped {
+		r.pendingLatestMu.Unlock()
+		return nil
+	}
 	cut := r.pendingLatest
 	if cut != nil {
 		cut.inUse = true
 	}
 	r.pendingLatestMu.Unlock()
 	return cut
+}
+
+func (r *Runner) pendingLatestPublishState(cut *preparedLatestCut) (*Manifest, bool) {
+	r.pendingLatestMu.Lock()
+	defer r.pendingLatestMu.Unlock()
+	if cut == nil {
+		return nil, false
+	}
+	return cut.published, cut.progressStagesWritten
 }
 
 func (r *Runner) markPendingLatestPublished(cut *preparedLatestCut, manifest *Manifest) {
@@ -4078,6 +4221,14 @@ func (r *Runner) markPendingLatestPublished(cut *preparedLatestCut, manifest *Ma
 	}
 }
 
+func (r *Runner) markPendingLatestProgressStagesWritten(cut *preparedLatestCut) {
+	r.pendingLatestMu.Lock()
+	if cut != nil {
+		cut.progressStagesWritten = true
+	}
+	r.pendingLatestMu.Unlock()
+}
+
 func (r *Runner) finishPendingLatestUse(cut *preparedLatestCut) {
 	if cut == nil {
 		return
@@ -4085,12 +4236,15 @@ func (r *Runner) finishPendingLatestUse(cut *preparedLatestCut) {
 	var dispose *preparedLatestCut
 	r.pendingLatestMu.Lock()
 	cut.inUse = false
-	if r.pendingLatest == cut && (cut.clearWhenIdle || (cut.ctx != nil && cut.ctx.Err() != nil)) {
+	if r.pendingLatest == cut && (cut.clearWhenIdle || r.pendingLatestStopped || (cut.ctx != nil && cut.ctx.Err() != nil)) {
 		r.pendingLatest = nil
+		r.pendingLatestDisposing++
 		dispose = cut
 	}
 	r.pendingLatestMu.Unlock()
-	disposePreparedLatestCut(dispose)
+	if dispose != nil {
+		r.finishDisposePreparedLatestCut(dispose)
+	}
 }
 
 func (r *Runner) latestPassWithStatusContext(ctx context.Context) (built bool, deferred bool, err error) {
@@ -4103,6 +4257,10 @@ func (r *Runner) latestPassWithStatusContext(ctx context.Context) (built bool, d
 	if err = ctx.Err(); err != nil {
 		r.clearPendingLatest()
 		return
+	}
+	buildGen, stopped := r.currentPendingLatestBuildGen()
+	if stopped {
+		return false, false, context.Canceled
 	}
 	if r.hasPendingLatest() {
 		return r.publishPreparedLatest(ctx)
@@ -4142,9 +4300,10 @@ func (r *Runner) latestPassWithStatusContext(ctx context.Context) (built bool, d
 			pending.Release()
 		}
 	}()
+	buildCtx := withExistingPendingOutputScope(ctx, pending)
 	endBuild := beginPendingSnapshotBuild(r.cfg.Dir)
 	defer endBuild()
-	refs, err := agg.buildLatestSegmentsContext(ctx, view, AggregatorBuildOptions{FromTxNum: 1, ToTxNum: head.TxNum})
+	refs, err := agg.buildLatestSegmentsContext(buildCtx, view, AggregatorBuildOptions{FromTxNum: 1, ToTxNum: head.TxNum})
 	if err == nil {
 		pending.PinRefs(refs...)
 	}
@@ -4166,8 +4325,16 @@ func (r *Runner) latestPassWithStatusContext(ctx context.Context) (built bool, d
 			r.clearPendingLatestIf(cut)
 		})
 	}
-	r.setPendingLatest(cut)
+	if hook := testBeforeSetPendingLatestHook; hook != nil {
+		hook(r.cfg.Dir)
+	}
 	transferred = true
+	if !r.setPendingLatest(cut, buildGen) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, false, ctxErr
+		}
+		return false, false, context.Canceled
+	}
 	return r.publishPreparedLatest(ctx)
 }
 
@@ -4205,7 +4372,8 @@ func (r *Runner) publishPreparedLatest(ctx context.Context) (bool, bool, error) 
 		r.clearPendingLatestIf(prepared)
 		return false, false, errors.New("snapshots: latest source cut built no segments")
 	}
-	manifest := prepared.published
+	manifest, progressStagesWritten := r.pendingLatestPublishState(prepared)
+	retryingCommitted := manifest != nil
 	if manifest == nil {
 		pagedCertified := false
 		if reader, ok := r.chain.DB().(ethdb.KeyValueReader); ok {
@@ -4228,8 +4396,25 @@ func (r *Runner) publishPreparedLatest(ctx context.Context) (bool, bool, error) 
 		r.markPendingLatestPublished(prepared, manifest)
 	}
 	if writer, ok := r.chain.DB().(ethdb.KeyValueWriter); ok {
-		if err = WriteManifestProgressStages(writer, manifest.Progress); err != nil {
-			return false, false, err
+		if !progressStagesWritten {
+			progressToWrite := manifest.Progress
+			if retryingCommitted {
+				// A later pass may have advanced history/accessor/prune progress
+				// in manifest.json since this latest cut committed. Reload and
+				// merge monotonically so retrying never regresses unrelated stages.
+				current, loadErr := LoadProductionManifest(r.cfg.Dir)
+				if loadErr != nil {
+					return false, false, loadErr
+				}
+				if current.Generation < manifest.Generation {
+					return false, false, fmt.Errorf("snapshots: production manifest generation %d regressed below committed latest generation %d", current.Generation, manifest.Generation)
+				}
+				progressToWrite = mergeProgress(manifest.Progress, current.Progress)
+			}
+			if err = WriteManifestProgressStages(writer, progressToWrite); err != nil {
+				return false, false, err
+			}
+			r.markPendingLatestProgressStagesWritten(prepared)
 		}
 		if err = writeSnapshotBuildStage(writer, rawdb.StageSnapshotLatestBuild, head.BlockNum, head.BlockHash); err != nil {
 			return false, false, err

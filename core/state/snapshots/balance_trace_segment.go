@@ -592,14 +592,10 @@ func writeBalanceTraceSegment(dir string, ref SegmentRef, blockCount, accountCou
 	if err := balanceTracePreRenameValidate(tmpName, ref); err != nil {
 		return SegmentRef{}, fmt.Errorf("snapshots: validate balance trace segment %q: %w", ref.Path, err)
 	}
-	finalAbs := filepath.Join(dir, ref.Path)
-	if err := os.MkdirAll(filepath.Dir(finalAbs), 0o755); err != nil {
-		return SegmentRef{}, err
-	}
-	if err := os.Rename(tmpName, finalAbs); err != nil {
-		return SegmentRef{}, err
-	}
-	if err := syncSnapshotOutputDirWithSync(dir, finalAbs, nil); err != nil {
+	if installed, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, nil); err != nil {
+		if installed {
+			return ref, err
+		}
 		return SegmentRef{}, err
 	}
 	return ref, nil

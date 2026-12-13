@@ -324,10 +324,14 @@ func refreshSystemHistoryRoutingWithLimitsContext(ctx context.Context, dir strin
 	if err := contextError(ctx); err != nil {
 		return false, err
 	}
+	failedCleanup := &deferredFailedOutputCleanup{dir: dir}
+	defer failedCleanup.Run()
+
 	if !historyReadLeaseGate.TryRLock() {
 		return false, nil
 	}
 	defer historyReadLeaseGate.RUnlock()
+	ctx = withDeferredFailedOutputCleanup(ctx, failedCleanup)
 	manifest, err := loadProductionManifestReadOnly(dir)
 	if os.IsNotExist(err) {
 		return false, nil
@@ -451,14 +455,16 @@ func refreshSystemHistoryRoutingWithLimitsContext(ctx context.Context, dir strin
 	if err := contextError(ctx); err != nil {
 		releasePending()
 		if built {
-			removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+			failedCleanup.Add(manifest, ref)
 		}
 		return false, err
 	}
 	if built {
 		if _, err := NewAggregator(dir).integrateWithPhysicalCheck(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
 			releasePending()
-			removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+			if !isManifestPostRenameSyncError(err) {
+				failedCleanup.Add(manifest, ref)
+			}
 			return false, err
 		}
 		if state != nil {

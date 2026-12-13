@@ -365,13 +365,13 @@ func writeStateDomainChangeBinaryFilesWithAccessor(dir string, ref SegmentRef, c
 	}
 	setStateDomainChangeBinaryRefMetadata(&accessorRef, accessorData)
 
-	if err := writeStateDomainChangeBinaryFile(filepath.Join(dir, segRef.Path), segmentData); err != nil {
+	if err := writeStateDomainChangeBinaryFileInDir(dir, segRef.Path, segmentData, nil); err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
-	if err := writeStateDomainChangeBinaryFile(filepath.Join(dir, idxRef.Path), indexData); err != nil {
+	if err := writeStateDomainChangeBinaryFileInDir(dir, idxRef.Path, indexData, nil); err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
-	if err := writeStateDomainChangeBinaryFile(filepath.Join(dir, accessorRef.Path), accessorData); err != nil {
+	if err := writeStateDomainChangeBinaryFileInDir(dir, accessorRef.Path, accessorData, nil); err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
 	return segRef, idxRef, accessorRef, nil
@@ -468,11 +468,7 @@ func writeStateDomainChangeBinaryCompressedSegmentFiles(dir string, ref SegmentR
 	if err := validateSegment(segRef, segRef.FromTxNum, segRef.ToTxNum); err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
-	finalAbs := filepath.Join(dir, segRef.Path)
-	if err := os.MkdirAll(filepath.Dir(finalAbs), 0o755); err != nil {
-		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
-	}
-	if err := os.Rename(tmpAbs, finalAbs); err != nil {
+	if _, err := installImmutableSnapshotFile(dir, segRef.Path, tmpAbs, segRef.Size, segRef.Checksum, nil); err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
 
@@ -497,16 +493,13 @@ func writeStateDomainChangeBinaryCompressedSegmentFiles(dir string, ref SegmentR
 	// .idx and the v3/v4 exact/group accessor stay uncompressed. The accessor is a
 	// random-read index rather than bulk payload; raw fixed-width hash probes
 	// avoid repeated zstd block expansion during archive point lookups.
-	if err := writeStateDomainChangeBinaryFile(filepath.Join(dir, idxRef.Path), indexData); err != nil {
+	if err := writeStateDomainChangeBinaryFileInDir(dir, idxRef.Path, indexData, nil); err != nil {
+		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
+	}
+	if err := writeStateDomainChangeBinaryFileInDir(dir, accessorRef.Path, accessorData, nil); err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
 	accessorAbs := filepath.Join(dir, accessorRef.Path)
-	if err := os.MkdirAll(filepath.Dir(accessorAbs), 0o755); err != nil {
-		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
-	}
-	if err := writeStateDomainChangeBinaryFile(accessorAbs, accessorData); err != nil {
-		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
-	}
 	accSize, accChecksum, err := stateDomainChangeBinaryFileMetadata(accessorAbs)
 	if err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
@@ -931,8 +924,8 @@ func (w *stateDomainChangeHistoryTemp) FinalizeContext(ctx context.Context, ref 
 			return SegmentRef{}, err
 		}
 		w.raw = nil
-		result, err := publishStateDomainChangeBinaryFinal(w.dir, ref, w.tmpName, size, checksum, contentAddress)
-		if err == nil {
+		result, err := publishStateDomainChangeBinaryFinalContext(ctx, w.dir, ref, w.tmpName, size, checksum, contentAddress)
+		if result.Path != "" {
 			w.finalized = true
 		}
 		return result, err
@@ -950,8 +943,8 @@ func (w *stateDomainChangeHistoryTemp) FinalizeContext(ctx context.Context, ref 
 		return SegmentRef{}, err
 	}
 	checksum := "sha256:" + hex.EncodeToString(metadata.checksum[:])
-	result, err := publishStateDomainChangeBinaryFinal(w.dir, ref, w.tmpName, metadata.size, checksum, contentAddress)
-	if err == nil {
+	result, err := publishStateDomainChangeBinaryFinalContext(ctx, w.dir, ref, w.tmpName, metadata.size, checksum, contentAddress)
+	if result.Path != "" {
 		w.finalized = true
 	}
 	return result, err
@@ -984,23 +977,29 @@ func finalizeStateDomainChangeHistoryFileContext(ctx context.Context, dir string
 	if err != nil {
 		return SegmentRef{}, err
 	}
-	return publishStateDomainChangeBinaryFinal(dir, ref, tmpName, size, checksum, contentAddress)
+	return publishStateDomainChangeBinaryFinalContext(ctx, dir, ref, tmpName, size, checksum, contentAddress)
 }
 
 func finalizeStateDomainChangeHistoryFileWithMetadata(dir string, ref SegmentRef, tmp *os.File, tmpName string, metadata snapshotFileMetadata, contentAddress bool) (SegmentRef, error) {
+	return finalizeStateDomainChangeHistoryFileWithMetadataContext(context.Background(), dir, ref, tmp, tmpName, metadata, contentAddress)
+}
+
+func finalizeStateDomainChangeHistoryFileWithMetadataContext(ctx context.Context, dir string, ref SegmentRef, tmp *os.File, tmpName string, metadata snapshotFileMetadata, contentAddress bool) (SegmentRef, error) {
 	if err := syncAndCloseStateDomainChangeBinaryTemp(tmp); err != nil {
 		return SegmentRef{}, err
 	}
 	checksum := "sha256:" + hex.EncodeToString(metadata.checksum[:])
-	return publishStateDomainChangeBinaryFinal(dir, ref, tmpName, metadata.size, checksum, contentAddress)
+	return publishStateDomainChangeBinaryFinalContext(ctx, dir, ref, tmpName, metadata.size, checksum, contentAddress)
 }
 
-// publishStateDomainChangeBinaryFinal renames src into its final (optionally
-// content-addressed) path and stamps the ref's path/size/checksum.
-// For non-content-addressed companions (e.g. .idx / .kv), it refuses to
-// overwrite an existing destination whose bytes differ so live or published
-// immutable companions are never mutated in place before manifest publication.
+// publishStateDomainChangeBinaryFinal atomically installs src into its final
+// (optionally content-addressed) path under manifestPublicationMu without ever
+// overwriting a protected live, retired, published, or peer-pending file.
 func publishStateDomainChangeBinaryFinal(dir string, ref SegmentRef, src string, size uint64, checksum string, contentAddress bool) (SegmentRef, error) {
+	return publishStateDomainChangeBinaryFinalContext(context.Background(), dir, ref, src, size, checksum, contentAddress)
+}
+
+func publishStateDomainChangeBinaryFinalContext(ctx context.Context, dir string, ref SegmentRef, src string, size uint64, checksum string, contentAddress bool) (SegmentRef, error) {
 	finalRel := ref.Path
 	if contentAddress {
 		finalAbs := contentAddressedSnapshotPath(filepath.Join(dir, ref.Path), checksum)
@@ -1010,86 +1009,14 @@ func publishStateDomainChangeBinaryFinal(dir string, ref SegmentRef, src string,
 		}
 		finalRel = filepath.ToSlash(rel)
 	}
-	finalAbs := filepath.Join(dir, finalRel)
-	if !contentAddress {
-		if info, err := os.Lstat(finalAbs); err == nil {
-			if !info.Mode().IsRegular() {
-				return SegmentRef{}, fmt.Errorf("snapshots: refusing to overwrite non-regular companion destination %q", finalRel)
-			}
-			existingSize, existingChecksum, metaErr := stateDomainChangeBinaryFileMetadata(finalAbs)
-			if metaErr != nil {
-				return SegmentRef{}, fmt.Errorf("snapshots: inspect existing companion %q before finalize: %w", finalRel, metaErr)
-			}
-			if existingSize != size || existingChecksum != checksum {
-				if isProtectedImmutableCompanionPath(dir, finalRel) {
-					return SegmentRef{}, fmt.Errorf("snapshots: refusing to overwrite immutable companion %q with different bytes (existing size=%d checksum=%s, new size=%d checksum=%s)",
-						finalRel, existingSize, existingChecksum, size, checksum)
-				}
-			} else {
-				if err := syncSnapshotOutputDirWithSync(dir, finalAbs, nil); err != nil {
-					return SegmentRef{}, err
-				}
-				_ = os.Remove(src)
-				ref.Path = finalRel
-				ref.Size = size
-				ref.Checksum = checksum
-				return ref, nil
-			}
-		} else if !os.IsNotExist(err) {
-			return SegmentRef{}, err
-		}
+	installed, err := installImmutableSnapshotFile(dir, finalRel, src, size, checksum, pendingOutputScopeFromContext(ctx))
+	if installed {
+		ref.Path = finalRel
+		ref.Size = size
+		ref.Checksum = checksum
+		return ref, err
 	}
-	if err := publishStateDomainChangeBinaryTemp(src, finalAbs); err != nil {
-		return SegmentRef{}, err
-	}
-	if err := syncSnapshotOutputDirWithSync(dir, finalAbs, nil); err != nil {
-		return SegmentRef{}, err
-	}
-	ref.Path = finalRel
-	ref.Size = size
-	ref.Checksum = checksum
-	return ref, nil
-}
-
-// isProtectedImmutableCompanionPath reports whether relPath is referenced by
-// the live production manifest, any retained published snapshot generation, or
-// any active build/pending reservation. Fails closed on metadata read errors.
-func isProtectedImmutableCompanionPath(dir, relPath string) bool {
-	manifestHasPath := func(m *Manifest) bool {
-		if m == nil {
-			return false
-		}
-		for _, existing := range m.Segments {
-			if existing.Path == relPath {
-				return true
-			}
-		}
-		for _, existing := range m.Retired {
-			if existing.Path == relPath {
-				return true
-			}
-		}
-		return false
-	}
-	manifestPublicationMu.Lock()
-	defer manifestPublicationMu.Unlock()
-	if current, err := loadProductionManifestReadOnly(dir); err == nil {
-		if manifestHasPath(current) {
-			return true
-		}
-	} else if !os.IsNotExist(err) {
-		return true
-	}
-	published, err := LoadPublishedSnapshotManifests(dir)
-	if err != nil {
-		return true
-	}
-	for _, generation := range published {
-		if manifestHasPath(generation.Manifest) {
-			return true
-		}
-	}
-	return isPendingSnapshotOutput(dir, relPath)
+	return SegmentRef{}, err
 }
 
 func writeCompactedStateDomainChangeBinaryFiles(ctx context.Context, dir string, cfg DomainCfg, selection historyCompactionSelection, sources []stateDomainChangeBinaryCompactionSource, progress *historyCompactionProgress) (segRef SegmentRef, idxRef SegmentRef, accessorRef SegmentRef, err error) {
@@ -1166,7 +1093,7 @@ func writeCompactedStateDomainChangeBinaryFiles(ctx context.Context, dir string,
 				}
 			}
 			if !activeInput {
-				removeUnreferencedBuiltRoutingFile(dir, nil, output)
+				queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, output)
 			}
 		}
 	}()
@@ -1222,8 +1149,9 @@ func writeCompactedStateDomainChangeBinaryFiles(ctx context.Context, dir string,
 	}
 	indexTmp, indexTmpName = rewritten, rewrittenName
 	progress.setPhase(historyCompactionPhaseFinalizeHistory)
+	localCtx := withExistingPendingOutputScope(ctx, localPending)
 	endBuild = beginPendingSnapshotBuild(dir)
-	segRef, err = tmp.FinalizeContext(ctx, ref, true)
+	segRef, err = tmp.FinalizeContext(localCtx, ref, true)
 	outputs = append(outputs, segRef)
 	localPending.PinRefs(segRef)
 	if err != nil {
@@ -1234,7 +1162,7 @@ func writeCompactedStateDomainChangeBinaryFiles(ctx context.Context, dir string,
 		return segRef, SegmentRef{}, SegmentRef{}, fmt.Errorf("snapshots: compacted history self-check failed: %w", err)
 	}
 	progress.setPhase(historyCompactionPhaseBuildAccessor)
-	idxRef, accessorRef, _, err = finalizeStateDomainChangeBinaryCompanionsV6Context(ctx, dir, segRef, indexTmp, indexTmpName, v6Build, totalRecords)
+	idxRef, accessorRef, _, err = finalizeStateDomainChangeBinaryCompanionsV6Context(localCtx, dir, segRef, indexTmp, indexTmpName, v6Build, totalRecords)
 	outputs = append(outputs, idxRef, accessorRef)
 	localPending.PinRefs(idxRef, accessorRef)
 	endBuild()
@@ -5286,7 +5214,38 @@ func writeStateDomainChangeBinaryFile(abs string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, abs)
+	if err := os.Rename(tmpName, abs); err != nil {
+		return err
+	}
+	return syncSnapshotOutputDirWithSync(filepath.Dir(abs), abs, nil)
+}
+
+func writeStateDomainChangeBinaryFileInDir(dir, relPath string, data []byte, ownerScope *pendingOutputScope) error {
+	abs := filepath.Join(dir, relPath)
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(abs), "."+filepath.Base(abs)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	sum := sha256.Sum256(data)
+	checksum := "sha256:" + hex.EncodeToString(sum[:])
+	_, err = installImmutableSnapshotFile(dir, relPath, tmpName, uint64(len(data)), checksum, ownerScope)
+	return err
 }
 
 func stateDomainChangeBinaryIndexPath(segmentPath string) string {

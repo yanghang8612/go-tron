@@ -381,6 +381,7 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 		return HistoryCompactionResult{}, err
 	}
 	outer.setPhase(historyCompactionOuterIntegrate)
+	manifestPublished := false
 	if err := func() error {
 		var stagingBinding *historyStagingRetentionBinding
 		if historyCfg.Dataset == SegmentDatasetStateDomainChange {
@@ -403,6 +404,7 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 		if hook := testBeforeCompactionIntegrateHook; hook != nil {
 			hook(dir)
 		}
+		prevStagingReady := false
 		mergedManifest, err := NewAggregator(dir).integrateWithPhysicalCheckValidatedAndSync(
 			selection.fromTxNum,
 			selection.toTxNum,
@@ -417,20 +419,24 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 				if err := validateHistoryCompactionTarget(manifest, current, historyCfg.Dataset, selection, refs); err != nil {
 					return err
 				}
-				// Mark staging cold dependencies unready ONLY AFTER every
-				// definitive pre-publication validation has succeeded (still
-				// holding bound.mu -> manifestPublicationMu, right before
-				// manifest commit) so a rejected stale compaction preserves
-				// staging readiness while uncertain post-rename failures fail closed.
+				// Mark staging cold dependencies unready while holding
+				// bound.mu -> manifestPublicationMu before manifest rename so
+				// uncertain post-rename failures (or panics) fail closed;
+				// definitive pre-rename failures restore prevStagingReady below.
 				if stagingBinding != nil {
+					prevStagingReady = stagingBinding.ready
 					stagingBinding.ready = false
 				}
 				return nil
 			},
 		)
 		if err != nil {
+			if stagingBinding != nil && prevStagingReady && !isManifestPostRenameSyncError(err) {
+				stagingBinding.ready = prevStagingReady
+			}
 			return err
 		}
+		manifestPublished = true
 		// Drop only performance hints after publication, independently of GC/rebind.
 		if sharedCosts != nil {
 			sharedCosts.forgetRetired(selection.candidates)
@@ -447,8 +453,10 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 		return nil
 	}(); err != nil {
 		releasePending()
-		for _, ref := range refs {
-			removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+		if !manifestPublished && !isManifestPostRenameSyncError(err) {
+			for _, ref := range refs {
+				removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+			}
 		}
 		return HistoryCompactionResult{}, err
 	}

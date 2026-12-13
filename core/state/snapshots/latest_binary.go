@@ -168,6 +168,15 @@ var CompressLatestSegments = true
 type latestEntryIterator func(func(LatestEntry) error) error
 
 func writeLatestBinarySegment(path string, seg *LatestSegment) (string, uint64, string, error) {
+	dir := filepath.Dir(path)
+	rel, size, checksum, err := writeLatestBinarySegmentInDir(dir, filepath.Base(path), seg)
+	if err != nil {
+		return "", 0, "", err
+	}
+	return filepath.Join(dir, rel), size, checksum, nil
+}
+
+func writeLatestBinarySegmentInDir(dir, relPath string, seg *LatestSegment) (string, uint64, string, error) {
 	if seg == nil {
 		return "", 0, "", errors.New("snapshots: nil latest segment")
 	}
@@ -187,11 +196,11 @@ func writeLatestBinarySegment(path string, seg *LatestSegment) (string, uint64, 
 		return "", 0, "", err
 	}
 	size, checksum := latestBinaryMetadata(data)
-	path = contentAddressedSnapshotPath(path, checksum)
-	if err := writeLatestBinaryFile(path, data); err != nil {
+	finalRel := filepath.ToSlash(contentAddressedSnapshotPath(relPath, checksum))
+	if err := writeLatestBinaryFileInDir(dir, finalRel, data, nil); err != nil {
 		return "", 0, "", err
 	}
-	return path, size, checksum, nil
+	return finalRel, size, checksum, nil
 }
 
 func writeLatestBinarySegmentAndAccessor(dir string, ref SegmentRef, iter latestEntryIterator) (SegmentRef, SegmentRef, SegmentRef, error) {
@@ -372,12 +381,6 @@ func writeLatestBinarySegmentWithCompanionsContext(ctx context.Context, dir stri
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
 	finalAbs := contentAddressedSnapshotPath(abs, checksum)
-	if err := os.Rename(tmpName, finalAbs); err != nil {
-		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
-	}
-	if err := syncSnapshotOutputDirWithSync(dir, finalAbs, nil); err != nil {
-		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
-	}
 	rel, err := filepath.Rel(dir, finalAbs)
 	if err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
@@ -387,17 +390,23 @@ func writeLatestBinarySegmentWithCompanionsContext(ctx context.Context, dir stri
 	segRef.Size = size
 	segRef.Rows = count
 	segRef.Checksum = checksum
+	if installed, err := installImmutableSnapshotFile(dir, segRef.Path, tmpName, size, checksum, pendingOutputScopeFromContext(ctx)); err != nil {
+		if installed {
+			return segRef, SegmentRef{}, SegmentRef{}, err
+		}
+		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
+	}
 
 	var accessorRef SegmentRef
 	if writeAccessor {
 		accessorRef, err = writeLatestBinaryAccessorFromOffsetsFileContext(ctx, dir, segRef, checksumBytes, offsetsName, count)
 		if err != nil {
-			return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
+			return segRef, accessorRef, SegmentRef{}, err
 		}
 	}
 	btreeRef, err := writeLatestBinaryBTreeFromTempFilesContext(ctx, dir, segRef, checksumBytes, btreePayloadName, btreeOffsetsName, btreeCount)
 	if err != nil {
-		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
+		return segRef, accessorRef, btreeRef, err
 	}
 	return segRef, accessorRef, btreeRef, nil
 }
@@ -1035,7 +1044,7 @@ func writeLatestBinaryAccessorForSegment(dir string, ref SegmentRef) (SegmentRef
 	size, checksumText := latestBinaryMetadata(data)
 	accessorRef.Size = size
 	accessorRef.Checksum = checksumText
-	if err := writeLatestBinaryFile(filepath.Join(dir, accessorRef.Path), data); err != nil {
+	if err := writeLatestBinaryFileInDir(dir, accessorRef.Path, data, nil); err != nil {
 		return SegmentRef{}, err
 	}
 	return accessorRef, nil
@@ -1123,10 +1132,10 @@ func writeLatestBinaryAccessorFromOffsetsFileContext(ctx context.Context, dir st
 	if err := contextError(ctx); err != nil {
 		return SegmentRef{}, err
 	}
-	if err := os.Rename(tmpName, abs); err != nil {
-		return SegmentRef{}, err
-	}
-	if err := syncSnapshotOutputDirWithSync(dir, abs, nil); err != nil {
+	if installed, err := installImmutableSnapshotFile(dir, accessorRef.Path, tmpName, size, checksum, pendingOutputScopeFromContext(ctx)); err != nil {
+		if installed {
+			return accessorRef, err
+		}
 		return SegmentRef{}, err
 	}
 	return accessorRef, nil
@@ -1263,10 +1272,10 @@ func writeLatestBinaryBTreeFromTempFilesContext(ctx context.Context, dir string,
 	if err := contextError(ctx); err != nil {
 		return SegmentRef{}, err
 	}
-	if err := os.Rename(tmpName, abs); err != nil {
-		return SegmentRef{}, err
-	}
-	if err := syncSnapshotOutputDirWithSync(dir, abs, nil); err != nil {
+	if installed, err := installImmutableSnapshotFile(dir, btreeRef.Path, tmpName, size, checksum, pendingOutputScopeFromContext(ctx)); err != nil {
+		if installed {
+			return btreeRef, err
+		}
 		return SegmentRef{}, err
 	}
 	return btreeRef, nil
@@ -2600,11 +2609,12 @@ func latestBinaryFileMetadataContext(ctx context.Context, path string) (uint64, 
 	return uint64(size), "sha256:" + hex.EncodeToString(sum), checksum, nil
 }
 
-func writeLatestBinaryFile(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+func writeLatestBinaryFileInDir(dir, relPath string, data []byte, ownerScope *pendingOutputScope) error {
+	abs := filepath.Join(dir, relPath)
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
+	tmp, err := os.CreateTemp(filepath.Dir(abs), "."+filepath.Base(abs)+".*.tmp")
 	if err != nil {
 		return err
 	}
@@ -2621,7 +2631,13 @@ func writeLatestBinaryFile(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, path)
+	size, checksum := latestBinaryMetadata(data)
+	_, err = installImmutableSnapshotFile(dir, relPath, tmpName, size, checksum, ownerScope)
+	return err
+}
+
+func writeLatestBinaryFile(path string, data []byte) error {
+	return writeLatestBinaryFileInDir(filepath.Dir(path), filepath.Base(path), data, nil)
 }
 
 func latestBinaryDatasetCode(dataset SegmentDataset) (uint16, error) {

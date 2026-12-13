@@ -550,17 +550,16 @@ func beginEvictImmutableReadCachesForPath(dir, relPath string) func() {
 	dirRetiring[relPath]++
 	set := immutableReadCacheRegistry.byDir[clean]
 	caches := make([]*ImmutableReadCache, 0, len(set))
+	initialSet := make(map[*ImmutableReadCache]struct{}, len(set))
 	for c := range set {
 		caches = append(caches, c)
+		initialSet[c] = struct{}{}
 	}
 	immutableReadCacheRegistry.mu.Unlock()
 
-	for _, c := range caches {
-		c.beginEvictPath(relPath)
-	}
-
+	entered := make(map[*ImmutableReadCache]bool, len(caches))
 	var once sync.Once
-	return func() {
+	finish := func() {
 		once.Do(func() {
 			immutableReadCacheRegistry.mu.Lock()
 			if dirRetiring := immutableReadCacheRegistry.retiring[clean]; dirRetiring != nil {
@@ -576,7 +575,12 @@ func beginEvictImmutableReadCachesForPath(dir, relPath string) func() {
 			currentSet := immutableReadCacheRegistry.byDir[clean]
 			toEnd := make([]*ImmutableReadCache, 0, len(currentSet))
 			for c := range currentSet {
-				toEnd = append(toEnd, c)
+				// End eviction on caches from the initial snapshot only if
+				// they actually entered beginEvictPath, plus any cache newly
+				// registered after dirRetiring[relPath]++ (which inherited it).
+				if _, wasInitial := initialSet[c]; !wasInitial || entered[c] {
+					toEnd = append(toEnd, c)
+				}
 			}
 			immutableReadCacheRegistry.mu.Unlock()
 			for _, c := range toEnd {
@@ -584,6 +588,20 @@ func beginEvictImmutableReadCachesForPath(dir, relPath string) func() {
 			}
 		})
 	}
+	completed := false
+	defer func() {
+		if !completed {
+			finish()
+		}
+	}()
+
+	for _, c := range caches {
+		if c.beginEvictPath(relPath) {
+			entered[c] = true
+		}
+	}
+	completed = true
+	return finish
 }
 
 func newImmutableReadCache(dir string, cfg ImmutableReadCacheConfig) *ImmutableReadCache {
@@ -853,26 +871,40 @@ func (c *ImmutableReadCache) BeginEvictPath(relPath string) func() {
 	}
 }
 
-func (c *ImmutableReadCache) beginEvictPath(relPath string) {
+func (c *ImmutableReadCache) beginEvictPath(relPath string) (entered bool) {
 	if c == nil || relPath == "" {
-		return
+		return false
 	}
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return
+	completed := false
+	defer func() {
+		if entered && !completed {
+			c.endEvictPath(relPath)
+		}
+	}()
+	var closers []func() error
+	func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.closed {
+			return
+		}
+		if c.retiringPaths == nil {
+			c.retiringPaths = make(map[string]int)
+		}
+		c.retiringPaths[relPath]++
+		c.evictEpoch++
+		entered = true
+		closers = c.evictPathLocked(relPath)
+		c.updateGaugesLocked()
+	}()
+	if !entered {
+		return false
 	}
-	if c.retiringPaths == nil {
-		c.retiringPaths = make(map[string]int)
-	}
-	c.retiringPaths[relPath]++
-	c.evictEpoch++
-	closers := c.evictPathLocked(relPath)
-	c.updateGaugesLocked()
-	c.mu.Unlock()
 	for _, fn := range closers {
 		_ = fn()
 	}
+	completed = true
+	return true
 }
 
 func (c *ImmutableReadCache) endEvictPath(relPath string) {

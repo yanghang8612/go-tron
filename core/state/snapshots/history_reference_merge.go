@@ -592,18 +592,19 @@ func compactStateDomainChangeReferenceHistoryProjectionContext(ctx context.Conte
 		localPending.Release()
 		for _, outRef := range []SegmentRef{seg, idx, accessor} {
 			if outRef.Path != "" {
-				removeUnreferencedBuiltRoutingFile(dir, nil, outRef)
+				queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, outRef)
 			}
 		}
 	}()
 
-	seg, err = publishStateDomainChangeBinaryFinal(dir, ref, output, size, checksum, true)
+	localCtx := withExistingPendingOutputScope(ctx, localPending)
+	seg, err = publishStateDomainChangeBinaryFinalContext(localCtx, dir, ref, output, size, checksum, true)
+	localPending.PinRefs(seg)
 	if err != nil {
 		return nil, err
 	}
-	localPending.PinRefs(seg)
 	progress.setPhase(historyCompactionPhaseBuildAccessor)
-	idx, accessor, _, err = finalizeStateDomainChangeBinaryCompanionsV6Context(ctx, dir, seg, index, indexName, v6, total)
+	idx, accessor, _, err = finalizeStateDomainChangeBinaryCompanionsV6Context(localCtx, dir, seg, index, indexName, v6, total)
 	localPending.PinRefs(idx, accessor)
 	endBuild()
 	if err != nil {

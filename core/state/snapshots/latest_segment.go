@@ -870,12 +870,7 @@ func WriteLatestSegment(dir string, ref SegmentRef, entries []LatestEntry) (Segm
 		return SegmentRef{}, err
 	}
 	if isLatestBinarySegmentPath(ref.Path) {
-		abs := filepath.Join(dir, ref.Path)
-		abs, size, checksum, err := writeLatestBinarySegment(abs, seg)
-		if err != nil {
-			return SegmentRef{}, err
-		}
-		rel, err := filepath.Rel(dir, abs)
+		rel, size, checksum, err := writeLatestBinarySegmentInDir(dir, ref.Path, seg)
 		if err != nil {
 			return SegmentRef{}, err
 		}

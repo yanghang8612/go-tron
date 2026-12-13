@@ -1368,7 +1368,7 @@ func coalesceMetadataHistoryRoutingContext(ctx context.Context, dir string, mani
 		// while any manifest or concurrent peer holding the same path keeps it.
 		releaseLocalOnce()
 		for _, ref := range builtRefs {
-			removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+			queueOrRemoveUnreferencedBuiltOutput(ctx, dir, manifest, ref)
 		}
 	}
 
@@ -1465,10 +1465,17 @@ func coalesceMetadataHistoryRoutingContext(ctx context.Context, dir string, mani
 }
 
 func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy bool) (bool, error) {
+	// Defer failed-output reclamation BEFORE taking historyReadLeaseGate.TryRLock
+	// so cleanup executes AFTER both pending pins and our own shared read lease
+	// have been released (avoiding self-blocking tryHistoryRetirement).
+	failedCleanup := &deferredFailedOutputCleanup{dir: dir}
+	defer failedCleanup.Run()
+
 	if !historyReadLeaseGate.TryRLock() {
 		return false, nil
 	}
 	defer historyReadLeaseGate.RUnlock()
+	ctx = withDeferredFailedOutputCleanup(ctx, failedCleanup)
 	m, err := loadProductionManifestReadOnly(dir)
 	if os.IsNotExist(err) {
 		return false, nil
@@ -1515,15 +1522,13 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 		}
 		if err := contextError(cctx); err != nil {
 			releaseCoalesce()
-			for _, ref := range coalesced {
-				removeUnreferencedBuiltRoutingFile(dir, m, ref)
-			}
+			failedCleanup.Add(m, coalesced...)
 			return false, err
 		}
 		if _, err := NewAggregator(dir).integrateWithPhysicalCheck(m.VisibleTxStart, m.VisibleTxEnd, coalesced); err != nil {
 			releaseCoalesce()
-			for _, ref := range coalesced {
-				removeUnreferencedBuiltRoutingFile(dir, m, ref)
+			if !isManifestPostRenameSyncError(err) {
+				failedCleanup.Add(m, coalesced...)
 			}
 			return false, err
 		}
@@ -1581,12 +1586,14 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 	}
 	if err := contextError(ctx); err != nil {
 		releasePending()
-		removeUnreferencedBuiltRoutingFile(dir, m, ref)
+		failedCleanup.Add(m, ref)
 		return false, err
 	}
 	if _, err = NewAggregator(dir).integrateWithPhysicalCheck(m.VisibleTxStart, m.VisibleTxEnd, []SegmentRef{ref}); err != nil {
 		releasePending()
-		removeUnreferencedBuiltRoutingFile(dir, m, ref)
+		if !isManifestPostRenameSyncError(err) {
+			failedCleanup.Add(m, ref)
+		}
 		return false, err
 	}
 	return true, nil

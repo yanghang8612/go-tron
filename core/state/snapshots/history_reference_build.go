@@ -294,17 +294,18 @@ func BuildStateHistoryReferenceTrioReadContext(ctx context.Context, view rawdb.S
 		localPending.Release()
 		for _, output := range []SegmentRef{seg, idx, accessor} {
 			if output.Path != "" {
-				removeUnreferencedBuiltRoutingFile(dir, nil, output)
+				queueOrRemoveUnreferencedBuiltOutput(ctx, dir, nil, output)
 			}
 		}
 	}()
 
-	seg, err = publishStateDomainChangeBinaryFinal(dir, ref, name, size, checksum, true)
+	localCtx := withExistingPendingOutputScope(ctx, localPending)
+	seg, err = publishStateDomainChangeBinaryFinalContext(localCtx, dir, ref, name, size, checksum, true)
+	localPending.PinRefs(seg)
 	if err != nil {
 		return nil, stats, err
 	}
-	localPending.PinRefs(seg)
-	idx, accessor, _, err = finalizeStateDomainChangeBinaryCompanionsV6Context(ctx, dir, seg, index, indexName, v6, stats.Rows)
+	idx, accessor, _, err = finalizeStateDomainChangeBinaryCompanionsV6Context(localCtx, dir, seg, index, indexName, v6, stats.Rows)
 	localPending.PinRefs(idx, accessor)
 	endBuild()
 	if err != nil {

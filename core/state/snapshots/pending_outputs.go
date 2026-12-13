@@ -55,12 +55,111 @@ func withPendingOutputScope(ctx context.Context, dir string) (context.Context, f
 	return context.WithValue(ctx, pendingOutputScopeKey{}, scope), scope.Release
 }
 
+func withExistingPendingOutputScope(ctx context.Context, scope *pendingOutputScope) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if scope == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, pendingOutputScopeKey{}, scope)
+}
+
 func pendingOutputScopeFromContext(ctx context.Context) *pendingOutputScope {
 	if ctx == nil {
 		return nil
 	}
 	scope, _ := ctx.Value(pendingOutputScopeKey{}).(*pendingOutputScope)
 	return scope
+}
+
+type deferredFailedOutputCleanupKey struct{}
+
+// deferredFailedOutputCleanup collects failed freshly built outputs so callers
+// holding a shared history read lease (historyReadLeaseGate.RLock or a pinned
+// history source view) can reclaim them AFTER releasing both their pending
+// output scope and their own shared read lease.
+type deferredFailedOutputCleanup struct {
+	mu       sync.Mutex
+	dir      string
+	manifest *Manifest
+	refs     []SegmentRef
+}
+
+func withDeferredFailedOutputCleanup(ctx context.Context, cleanup *deferredFailedOutputCleanup) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cleanup == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, deferredFailedOutputCleanupKey{}, cleanup)
+}
+
+func deferredFailedOutputCleanupFromContext(ctx context.Context) *deferredFailedOutputCleanup {
+	if ctx == nil {
+		return nil
+	}
+	cleanup, _ := ctx.Value(deferredFailedOutputCleanupKey{}).(*deferredFailedOutputCleanup)
+	return cleanup
+}
+
+func (c *deferredFailedOutputCleanup) Add(manifest *Manifest, refs ...SegmentRef) {
+	if c == nil || len(refs) == 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.manifest == nil && manifest != nil {
+		c.manifest = manifest
+	}
+	for _, ref := range refs {
+		if ref.Path != "" {
+			c.refs = append(c.refs, ref)
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *deferredFailedOutputCleanup) Run() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	dir := c.dir
+	manifest := c.manifest
+	refs := c.refs
+	c.refs = nil
+	c.mu.Unlock()
+	if dir == "" || len(refs) == 0 {
+		return
+	}
+	seen := make(map[string]struct{}, len(refs))
+	for _, ref := range refs {
+		if ref.Path == "" {
+			continue
+		}
+		if _, dup := seen[ref.Path]; dup {
+			continue
+		}
+		seen[ref.Path] = struct{}{}
+		removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+	}
+}
+
+// queueOrRemoveUnreferencedBuiltOutput defers reclamation to an enclosing
+// read-lease-holding caller when ctx carries a deferredFailedOutputCleanup for
+// dir, or executes coordinated removal immediately otherwise.
+func queueOrRemoveUnreferencedBuiltOutput(ctx context.Context, dir string, manifest *Manifest, ref SegmentRef) {
+	if ref.Path == "" {
+		return
+	}
+	if cleanup := deferredFailedOutputCleanupFromContext(ctx); cleanup != nil {
+		if cleanup.dir == "" || normalizeImmutableReadCacheDir(cleanup.dir) == normalizeImmutableReadCacheDir(dir) {
+			cleanup.Add(manifest, ref)
+			return
+		}
+	}
+	removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
 }
 
 func pinPendingOutputFromContext(ctx context.Context, dir, relPath string) {
@@ -103,6 +202,51 @@ func (s *pendingOutputScope) Pin(relPath string) {
 		// Release s.mu before waiting on cond so concurrent Release() cannot
 		// block behind an in-flight unlink; lock order stays strictly
 		// s.mu -> pendingSnapshotOutputs.mu.
+		s.mu.Unlock()
+		pendingSnapshotOutputsCondLocked().Wait()
+		pendingSnapshotOutputs.mu.Unlock()
+	}
+}
+
+func (s *pendingOutputScope) pinCountLocked(relPath string) int {
+	if s == nil || relPath == "" {
+		return 0
+	}
+	count := 0
+	for _, p := range s.paths {
+		if p == relPath {
+			count++
+		}
+	}
+	return count
+}
+
+func (s *pendingOutputScope) EnsurePinned(relPath string) {
+	if s == nil || s.dir == "" || relPath == "" {
+		return
+	}
+	for {
+		s.mu.Lock()
+		if s.released || s.pinCountLocked(relPath) > 0 {
+			s.mu.Unlock()
+			return
+		}
+		pendingSnapshotOutputs.mu.Lock()
+		if pendingSnapshotOutputs.deleting[s.dir][relPath] == 0 {
+			if pendingSnapshotOutputs.byDir == nil {
+				pendingSnapshotOutputs.byDir = make(map[string]map[string]int)
+			}
+			set := pendingSnapshotOutputs.byDir[s.dir]
+			if set == nil {
+				set = make(map[string]int)
+				pendingSnapshotOutputs.byDir[s.dir] = set
+			}
+			set[relPath]++
+			s.paths = append(s.paths, relPath)
+			pendingSnapshotOutputs.mu.Unlock()
+			s.mu.Unlock()
+			return
+		}
 		s.mu.Unlock()
 		pendingSnapshotOutputsCondLocked().Wait()
 		pendingSnapshotOutputs.mu.Unlock()
@@ -255,6 +399,239 @@ func isPendingSnapshotOutput(dir, relPath string) bool {
 	pinned := pendingSnapshotOutputs.activeBuild[norm] > 0 || pendingSnapshotOutputs.byDir[norm][relPath] > 0
 	pendingSnapshotOutputs.mu.Unlock()
 	return pinned
+}
+
+// beginPendingOutputInstall waits for any active unlink of relPath to finish
+// and registers a short-lived install pin in byDir so no concurrent deleter can
+// unlink relPath between inspection, rename/reuse, and ownerScope pinning.
+func beginPendingOutputInstall(dir, relPath string) func() {
+	norm := normalizeImmutableReadCacheDir(dir)
+	if norm == "" || relPath == "" {
+		return func() {}
+	}
+	pendingSnapshotOutputs.mu.Lock()
+	for pendingSnapshotOutputs.deleting[norm][relPath] > 0 {
+		pendingSnapshotOutputsCondLocked().Wait()
+	}
+	if pendingSnapshotOutputs.byDir == nil {
+		pendingSnapshotOutputs.byDir = make(map[string]map[string]int)
+	}
+	set := pendingSnapshotOutputs.byDir[norm]
+	if set == nil {
+		set = make(map[string]int)
+		pendingSnapshotOutputs.byDir[norm] = set
+	}
+	set[relPath]++
+	pendingSnapshotOutputs.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			pendingSnapshotOutputs.mu.Lock()
+			if set := pendingSnapshotOutputs.byDir[norm]; set != nil {
+				if n := set[relPath]; n <= 1 {
+					delete(set, relPath)
+				} else {
+					set[relPath] = n - 1
+				}
+				if len(set) == 0 {
+					delete(pendingSnapshotOutputs.byDir, norm)
+				}
+			}
+			pendingSnapshotOutputs.mu.Unlock()
+		})
+	}
+}
+
+// hasCompetingPendingPin reports whether any pendingOutputScope other than
+// ownerScope currently pins relPath in dir. Unlike isPendingSnapshotOutput, it
+// deliberately excludes directory-wide activeBuild counts so a builder never
+// self-obstructs replacing an unreferenced orphan file during retries.
+func hasCompetingPendingPin(dir, relPath string, ownerScope *pendingOutputScope, extraOwnPins int) bool {
+	norm := normalizeImmutableReadCacheDir(dir)
+	if norm == "" || relPath == "" {
+		return false
+	}
+	ownPins := extraOwnPins
+	if ownerScope != nil && (ownerScope.dir == "" || ownerScope.dir == norm) {
+		ownerScope.mu.Lock()
+		if !ownerScope.released {
+			ownPins += ownerScope.pinCountLocked(relPath)
+		}
+		pendingSnapshotOutputs.mu.Lock()
+		total := pendingSnapshotOutputs.byDir[norm][relPath]
+		pendingSnapshotOutputs.mu.Unlock()
+		ownerScope.mu.Unlock()
+		return total > ownPins
+	}
+	pendingSnapshotOutputs.mu.Lock()
+	total := pendingSnapshotOutputs.byDir[norm][relPath]
+	pendingSnapshotOutputs.mu.Unlock()
+	return total > ownPins
+}
+
+// isProtectedImmutablePathLocked reports (under manifestPublicationMu) whether
+// relPath is referenced by the live production manifest (Segments or Retired),
+// any retained published snapshot generation, or a competing pendingOutputScope.
+// Fails closed on metadata read errors.
+func isProtectedImmutablePathLocked(dir, relPath string, ownerScope *pendingOutputScope, extraOwnPins int) bool {
+	manifestHasPath := func(m *Manifest) bool {
+		if m == nil {
+			return false
+		}
+		for _, existing := range m.Segments {
+			if existing.Path == relPath {
+				return true
+			}
+		}
+		for _, existing := range m.Retired {
+			if existing.Path == relPath {
+				return true
+			}
+		}
+		return false
+	}
+	if current, err := loadProductionManifestReadOnly(dir); err == nil {
+		if manifestHasPath(current) {
+			return true
+		}
+	} else if !os.IsNotExist(err) {
+		return true
+	}
+	published, err := LoadPublishedSnapshotManifests(dir)
+	if err != nil {
+		return true
+	}
+	for _, generation := range published {
+		if manifestHasPath(generation.Manifest) {
+			return true
+		}
+	}
+	return hasCompetingPendingPin(dir, relPath, ownerScope, extraOwnPins)
+}
+
+// testBeforeImmutableCompanionRenameHook is a test-only seam invoked under
+// manifestPublicationMu inside installImmutableSnapshotFile immediately before
+// os.Rename so tests can deterministically prove atomic check-and-rename
+// serialization.
+var testBeforeImmutableCompanionRenameHook func(dir, relPath string)
+
+// installImmutableSnapshotFile atomically installs srcTmp at dir/relPath under
+// manifestPublicationMu without overwriting an existing immutable file owned by
+// the live production manifest (active or retired), any published generation,
+// or a competing pendingOutputScope. Identical-byte existing files are reused
+// after re-syncing their directory ancestry. When installed, ownerScope (if
+// non-nil) is pinned before releasing manifestPublicationMu so ownership holds
+// with zero gap. Returns installed=true whenever dir/relPath holds the target
+// file on disk (even if post-rename directory sync fails, so callers can track
+// and clean up the finalized path).
+func installImmutableSnapshotFile(dir, relPath, srcTmp string, size uint64, checksum string, ownerScope *pendingOutputScope) (bool, error) {
+	if dir == "" || relPath == "" {
+		return false, errors.New("snapshots: empty snapshot output directory or relative path")
+	}
+	relPath = filepath.ToSlash(filepath.Clean(relPath))
+	if filepath.IsAbs(relPath) || relPath == "." || hasParentDir(relPath) {
+		return false, fmt.Errorf("snapshots: invalid relative snapshot output path %q", relPath)
+	}
+	finalAbs := filepath.Join(dir, relPath)
+	if err := os.MkdirAll(filepath.Dir(finalAbs), 0o755); err != nil {
+		return false, err
+	}
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
+
+	endInstall := beginPendingOutputInstall(dir, relPath)
+	defer endInstall()
+
+	if info, err := os.Lstat(finalAbs); err == nil {
+		if !info.Mode().IsRegular() {
+			return false, fmt.Errorf("snapshots: refusing to overwrite non-regular snapshot destination %q", relPath)
+		}
+		existingSize, existingChecksum, metaErr := stateDomainChangeBinaryFileMetadata(finalAbs)
+		if metaErr != nil {
+			return false, fmt.Errorf("snapshots: inspect existing snapshot file %q before install: %w", relPath, metaErr)
+		}
+		if checksum != "" && existingSize == size && strings.EqualFold(existingChecksum, checksum) {
+			if ownerScope != nil {
+				ownerScope.EnsurePinned(relPath)
+			}
+			if err := syncSnapshotOutputDirWithSync(dir, finalAbs, nil); err != nil {
+				return true, err
+			}
+			_ = os.Remove(srcTmp)
+			return true, nil
+		}
+		if isProtectedImmutablePathLocked(dir, relPath, ownerScope, 1) {
+			return false, fmt.Errorf("snapshots: refusing to overwrite immutable snapshot file %q with different bytes (existing size=%d checksum=%s, new size=%d checksum=%s)",
+				relPath, existingSize, existingChecksum, size, checksum)
+		}
+	} else if !os.IsNotExist(err) {
+		return false, err
+	}
+	if hook := testBeforeImmutableCompanionRenameHook; hook != nil {
+		hook(dir, relPath)
+	}
+	if err := os.Rename(srcTmp, finalAbs); err != nil {
+		return false, err
+	}
+	if ownerScope != nil {
+		ownerScope.EnsurePinned(relPath)
+	}
+	if err := syncSnapshotOutputDirWithSync(dir, finalAbs, nil); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+// checkImmutableDestinationAvailable verifies under manifestPublicationMu that
+// an existing file at dir/relPath does not conflict with a protected live,
+// retired, published, or peer-pending immutable file before starting expensive
+// remote download work. Returns alreadyPresent=true when an identical-byte file
+// is already on disk and its directory ancestry is durably synced.
+func checkImmutableDestinationAvailable(dir, relPath string, size uint64, checksum string, ownerScope *pendingOutputScope) (alreadyPresent bool, err error) {
+	if dir == "" || relPath == "" {
+		return false, errors.New("snapshots: empty snapshot destination")
+	}
+	relPath = filepath.ToSlash(filepath.Clean(relPath))
+	if filepath.IsAbs(relPath) || relPath == "." || hasParentDir(relPath) {
+		return false, fmt.Errorf("snapshots: invalid relative snapshot path %q", relPath)
+	}
+	finalAbs := filepath.Join(dir, relPath)
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
+
+	endInstall := beginPendingOutputInstall(dir, relPath)
+	defer endInstall()
+
+	info, statErr := os.Lstat(finalAbs)
+	if os.IsNotExist(statErr) {
+		return false, nil
+	}
+	if statErr != nil {
+		return false, statErr
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("snapshots: refusing to overwrite non-regular snapshot destination %q", relPath)
+	}
+	existingSize, existingChecksum, metaErr := stateDomainChangeBinaryFileMetadata(finalAbs)
+	if metaErr != nil {
+		return false, fmt.Errorf("snapshots: inspect existing snapshot file %q: %w", relPath, metaErr)
+	}
+	sizeMatches := size == 0 || existingSize == size
+	if checksum != "" && sizeMatches && strings.EqualFold(existingChecksum, checksum) {
+		if ownerScope != nil {
+			ownerScope.EnsurePinned(relPath)
+		}
+		if err := syncSnapshotOutputDirWithSync(dir, finalAbs, nil); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if isProtectedImmutablePathLocked(dir, relPath, ownerScope, 1) {
+		return false, fmt.Errorf("snapshots: refusing to overwrite immutable snapshot file %q with different bytes (existing size=%d checksum=%s, want size=%d checksum=%s)",
+			relPath, existingSize, existingChecksum, size, checksum)
+	}
+	return false, nil
 }
 
 // errPendingOutputPhysicalCheck identifies a terminal physical-output mismatch

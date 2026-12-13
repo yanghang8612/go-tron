@@ -147,25 +147,22 @@ func MigrateHistoryV7(dir string, opts HistoryV7MigrationOptions) (*HistoryV7Mig
 				return fmt.Errorf("snapshots: rewrite history trio %q: %w", candidate.history.Path, buildErr)
 			}
 			refs = built
-			preCommitValidated := false
 			if _, pubErr := NewAggregator(dir).integrateWithPhysicalCheckValidatedAndSync(
 				selection.fromTxNum,
 				selection.toTxNum,
 				refs,
 				syncSnapshotDir,
 				func(current *Manifest) error {
-					if err := validateHistoryCompactionTarget(manifest, current, trioCfg.Dataset, selection, refs); err != nil {
-						return err
-					}
-					preCommitValidated = true
-					return nil
+					return validateHistoryCompactionTarget(manifest, current, trioCfg.Dataset, selection, refs)
 				},
 			); pubErr != nil {
-				if !preCommitValidated {
-					// Definitive pre-commit rejection (physical check, nested dir
-					// sync, or stale target): release this migration's pins and
+				if !isManifestPostRenameSyncError(pubErr) {
+					// Definitive pre-rename rejection (physical check, nested dir
+					// sync, stale target, coverage/manifest validation, or temp
+					// manifest write failure): release this migration's pins and
 					// clean up unreferenced outputs. Retain outputs only when
-					// manifest publication itself may already have committed.
+					// manifest rename already succeeded and post-rename dir sync
+					// failed.
 					releasePending()
 					for _, ref := range refs {
 						removeUnreferencedBuiltRoutingFile(dir, manifest, ref)

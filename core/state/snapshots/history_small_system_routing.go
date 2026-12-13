@@ -532,10 +532,14 @@ func refreshSmallSystemHistoryRoutingContext(ctx context.Context, dir string, bu
 }
 
 func refreshSmallSystemHistoryRoutingWithMinTipContext(ctx context.Context, dir string, busy bool, minTipSources int) (bool, error) {
+	failedCleanup := &deferredFailedOutputCleanup{dir: dir}
+	defer failedCleanup.Run()
+
 	if !historyReadLeaseGate.TryRLock() {
 		return false, nil
 	}
 	defer historyReadLeaseGate.RUnlock()
+	ctx = withDeferredFailedOutputCleanup(ctx, failedCleanup)
 	manifest, err := loadProductionManifestReadOnly(dir)
 	if os.IsNotExist(err) {
 		return false, nil
@@ -616,12 +620,14 @@ func refreshSmallSystemHistoryRoutingWithMinTipContext(ctx context.Context, dir 
 	}
 	if err := contextError(ctx); err != nil {
 		releasePending()
-		removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+		failedCleanup.Add(manifest, ref)
 		return false, err
 	}
 	if _, err = NewAggregator(dir).integrateWithPhysicalCheck(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
 		releasePending()
-		removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
+		if !isManifestPostRenameSyncError(err) {
+			failedCleanup.Add(manifest, ref)
+		}
 		return false, err
 	}
 	return true, nil

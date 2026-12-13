@@ -263,11 +263,8 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 	}
 	pending := newPendingOutputScope(opts.Dir)
 	defer pending.Release()
-	endBuild := beginPendingSnapshotBuild(opts.Dir)
-	defer endBuild()
 	pending.PinRefs(refs...)
-	files, alreadyPresent, bytes, err := fetchSnapshotSegments(ctx, client, baseURL, opts.Dir, refs, opts.MaxConcurrentDownloads)
-	endBuild()
+	files, alreadyPresent, bytes, err := fetchSnapshotSegments(ctx, client, baseURL, opts.Dir, refs, opts.MaxConcurrentDownloads, pending)
 	if err != nil {
 		return nil, err
 	}
@@ -301,27 +298,75 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 		}
 	}
 
+	// Coordinate with any active history staging binding before touching the
+	// mutable production manifest, preserving staging publication -> bound.mu ->
+	// manifestPublicationMu lock ordering.
+	var stagingBinding *historyStagingRetentionBinding
+	if bound, present := historyStagingRetentionFor(opts.Dir); present {
+		releasePublication, err := bound.publication.acquireWrite(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer releasePublication()
+		bound.mu.Lock()
+		defer bound.mu.Unlock()
+		if !bound.ready {
+			return nil, errors.New("snapshots: history staging cold dependencies not reconciled")
+		}
+		stagingBinding = bound
+	}
+
 	// Publish the immutable manifest object before the mutable root view, and
 	// publish the signed catalog last under manifestPublicationMu after
 	// confirming every selected segment exists and its nested output dir is synced.
-	manifestPublicationMu.Lock()
 	err = func() error {
+		manifestPublicationMu.Lock()
+		defer manifestPublicationMu.Unlock()
+		if stagingBinding == nil && historyStagingColdRetentionActive(opts.Dir) {
+			return errors.New("snapshots: history staging cold binding registered concurrently during remote fetch")
+		}
+		if historyStagingColdRetentionActive(opts.Dir) {
+			prior, err := loadProductionManifestReadOnly(opts.Dir)
+			if err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			if err == nil && manifest.HistoryStagingResetEpoch < prior.HistoryStagingResetEpoch {
+				return errors.New("snapshots: cold publication dropped durable history staging reset epoch")
+			}
+		}
 		if err := verifyAndSyncPhysicalSegmentRefs(opts.Dir, refs); err != nil {
 			return err
 		}
 		if catalog.ManifestPath != ManifestFile {
-			if err := writeSnapshotBytesAtomic(opts.Dir, catalog.ManifestPath, manifestBytes); err != nil {
+			if err := publishImmutableSnapshotManifest(opts.Dir, catalog.ManifestPath, manifestBytes); err != nil {
 				return err
 			}
 		}
-		if err := writeSnapshotBytesAtomic(opts.Dir, ManifestFile, manifestBytes); err != nil {
+		prevStagingReady := false
+		if stagingBinding != nil {
+			prevStagingReady = stagingBinding.ready
+			stagingBinding.ready = false
+		}
+		if err := writeManifestBytesWithSync(opts.Dir, manifestBytes, syncSnapshotDir); err != nil {
+			if stagingBinding != nil && prevStagingReady && !isManifestPostRenameSyncError(err) {
+				stagingBinding.ready = prevStagingReady
+			}
 			return err
 		}
+		rememberPublishedManifest(manifestBytes, manifest)
 		return writeSnapshotBytesAtomic(opts.Dir, SnapshotCatalogFile, catalogBytes)
 	}()
-	manifestPublicationMu.Unlock()
 	if err != nil {
 		return nil, err
+	}
+	if stagingBinding != nil {
+		if err := reconcileHistoryStagingColdDependencies(ctx, opts.Dir, manifest, stagingBinding.manager); err != nil {
+			return nil, fmt.Errorf("snapshots: remote manifest published but staging cold rebind pending: %w", err)
+		}
+		stagingBinding.ready, err = stagingBinding.resetColdIsolated(manifest)
+		if err != nil || !stagingBinding.ready {
+			return nil, errors.New("snapshots: remote manifest lost reset cold isolation")
+		}
 	}
 
 	result.Catalog = catalog
@@ -472,7 +517,7 @@ type fetchSnapshotSegmentResult struct {
 	err        error
 }
 
-func fetchSnapshotSegments(ctx context.Context, client *http.Client, baseURL, dir string, refs []SegmentRef, concurrency int) (int, int, uint64, error) {
+func fetchSnapshotSegments(ctx context.Context, client *http.Client, baseURL, dir string, refs []SegmentRef, concurrency int, ownerScope *pendingOutputScope) (int, int, uint64, error) {
 	workers, err := normaliseSnapshotFetchConcurrency(concurrency)
 	if err != nil {
 		return 0, 0, 0, err
@@ -495,7 +540,7 @@ func fetchSnapshotSegments(ctx context.Context, client *http.Client, baseURL, di
 		go func() {
 			defer wg.Done()
 			for ref := range jobs {
-				downloaded, bytes, err := fetchSnapshotSegment(ctx, client, baseURL, dir, ref)
+				downloaded, bytes, err := fetchSnapshotSegmentWithScope(ctx, client, baseURL, dir, ref, ownerScope)
 				results <- fetchSnapshotSegmentResult{downloaded: downloaded, bytes: bytes, err: err}
 				if err != nil {
 					cancel()
@@ -570,34 +615,118 @@ func normaliseSnapshotFetchConcurrency(concurrency int) (int, error) {
 	return concurrency, nil
 }
 
+var snapshotFetchDestLocks struct {
+	mu    sync.Mutex
+	locks map[string]*snapshotFetchDestLock
+}
+
+type snapshotFetchDestLock struct {
+	sem  chan struct{}
+	refs int
+}
+
+var testBeforeFetchDestLockWaitHook func(abs string)
+
+// acquireSnapshotFetchDestLock serializes concurrent downloads and resumable
+// .part file ownership for a single destination path so two fetches cannot open
+// the same .part inode and truncate an already-promoted immutable file.
+// Strictly ordered BEFORE manifestPublicationMu.
+func acquireSnapshotFetchDestLock(ctx context.Context, abs string) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	key := filepath.Clean(abs)
+	if absPath, err := filepath.Abs(key); err == nil {
+		key = absPath
+	}
+	snapshotFetchDestLocks.mu.Lock()
+	if snapshotFetchDestLocks.locks == nil {
+		snapshotFetchDestLocks.locks = make(map[string]*snapshotFetchDestLock)
+	}
+	entry := snapshotFetchDestLocks.locks[key]
+	if entry == nil {
+		entry = &snapshotFetchDestLock{sem: make(chan struct{}, 1)}
+		snapshotFetchDestLocks.locks[key] = entry
+	}
+	entry.refs++
+	snapshotFetchDestLocks.mu.Unlock()
+
+	releaseRef := func() {
+		snapshotFetchDestLocks.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 && snapshotFetchDestLocks.locks[key] == entry {
+			delete(snapshotFetchDestLocks.locks, key)
+		}
+		snapshotFetchDestLocks.mu.Unlock()
+	}
+
+	if hook := testBeforeFetchDestLockWaitHook; hook != nil {
+		hook(key)
+	}
+	select {
+	case entry.sem <- struct{}{}:
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			<-entry.sem
+			releaseRef()
+		})
+	}, nil
+}
+
 func fetchSnapshotSegment(ctx context.Context, client *http.Client, baseURL, dir string, ref SegmentRef) (bool, uint64, error) {
+	return fetchSnapshotSegmentWithScope(ctx, client, baseURL, dir, ref, nil)
+}
+
+func fetchSnapshotSegmentWithScope(ctx context.Context, client *http.Client, baseURL, dir string, ref SegmentRef, ownerScope *pendingOutputScope) (bool, uint64, error) {
 	if err := validateSegmentRef(ref); err != nil {
 		return false, 0, err
 	}
 	if strings.TrimSpace(ref.Checksum) == "" {
 		return false, 0, fmt.Errorf("snapshots: segment %q missing required checksum", ref.Path)
 	}
-	if err := checkSegmentFileMetadata(dir, ref, true); err == nil {
-		return false, 0, nil
-	}
 	fileURL, err := snapshotRemoteURL(baseURL, ref.Path)
 	if err != nil {
 		return false, 0, err
 	}
 	abs := filepath.Join(dir, ref.Path)
+	releaseDest, err := acquireSnapshotFetchDestLock(ctx, abs)
+	if err != nil {
+		return false, 0, err
+	}
+	defer releaseDest()
+
+	// Recheck destination after acquiring exclusive per-destination ownership:
+	// reuse identical-byte files (re-syncing ancestry), or reject conflicting
+	// protected immutable files BEFORE issuing HTTP requests or touching .part.
+	alreadyPresent, err := checkImmutableDestinationAvailable(dir, ref.Path, ref.Size, ref.Checksum, ownerScope)
+	if err != nil {
+		return false, 0, err
+	}
+	if alreadyPresent {
+		return false, 0, nil
+	}
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return false, 0, err
 	}
 	if ref.Size == 0 {
-		return fetchSnapshotSegmentFresh(ctx, client, fileURL, abs, ref)
+		return fetchSnapshotSegmentFresh(ctx, client, fileURL, dir, abs, ref, ownerScope)
 	}
-	return fetchSnapshotSegmentResumable(ctx, client, fileURL, abs, ref)
+	return fetchSnapshotSegmentResumable(ctx, client, fileURL, dir, abs, ref, ownerScope)
 }
 
 // fetchSnapshotSegmentFresh keeps the legacy full-download flow for the rare
 // manifest entries without a known size. Production manifests carry a size and
 // use the resumable path below.
-func fetchSnapshotSegmentFresh(ctx context.Context, client *http.Client, fileURL, abs string, ref SegmentRef) (bool, uint64, error) {
+func fetchSnapshotSegmentFresh(ctx context.Context, client *http.Client, fileURL, dir, abs string, ref SegmentRef, ownerScope *pendingOutputScope) (bool, uint64, error) {
 	tmp, err := os.CreateTemp(filepath.Dir(abs), "."+filepath.Base(abs)+".*.tmp")
 	if err != nil {
 		return false, 0, err
@@ -652,10 +781,7 @@ func fetchSnapshotSegmentFresh(ctx context.Context, client *http.Client, fileURL
 	if err := tmp.Close(); err != nil {
 		return false, 0, err
 	}
-	if err := os.Rename(tmpName, abs); err != nil {
-		return false, 0, err
-	}
-	if err := syncSnapshotDirectory(filepath.Dir(abs)); err != nil {
+	if _, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, uint64(n), gotChecksum, ownerScope); err != nil {
 		return false, 0, err
 	}
 	cleanup = false
@@ -665,7 +791,7 @@ func fetchSnapshotSegmentFresh(ctx context.Context, client *http.Client, fileURL
 // fetchSnapshotSegmentResumable persists incomplete bytes in a checksum-bound
 // partial file. A changed remote catalog receives a distinct partial path, so
 // stale bytes can never be appended to a different signed segment revision.
-func fetchSnapshotSegmentResumable(ctx context.Context, client *http.Client, fileURL, abs string, ref SegmentRef) (bool, uint64, error) {
+func fetchSnapshotSegmentResumable(ctx context.Context, client *http.Client, fileURL, dir, abs string, ref SegmentRef, ownerScope *pendingOutputScope) (bool, uint64, error) {
 	partialPath := snapshotSegmentPartialPath(abs, ref.Checksum)
 	partial, offset, checksum, err := openSnapshotSegmentPartial(partialPath, ref.Size)
 	if err != nil {
@@ -680,7 +806,7 @@ func fetchSnapshotSegmentResumable(ctx context.Context, client *http.Client, fil
 
 	if offset == ref.Size {
 		if snapshotSegmentChecksumMatches(checksum, ref.Checksum) {
-			if err := promoteSnapshotSegmentPartial(partial, partialPath, abs); err != nil {
+			if err := promoteSnapshotSegmentPartial(partial, dir, ref.Path, partialPath, ref.Size, ref.Checksum, ownerScope); err != nil {
 				return false, 0, err
 			}
 			closed = true
@@ -746,7 +872,7 @@ func fetchSnapshotSegmentResumable(ctx context.Context, client *http.Client, fil
 		_ = os.Remove(partialPath)
 		return false, 0, fmt.Errorf("snapshots: segment %q checksum %s, want %s", ref.Path, snapshotSegmentChecksum(checksum), ref.Checksum)
 	}
-	if err := promoteSnapshotSegmentPartial(partial, partialPath, abs); err != nil {
+	if err := promoteSnapshotSegmentPartial(partial, dir, ref.Path, partialPath, ref.Size, ref.Checksum, ownerScope); err != nil {
 		return false, 0, err
 	}
 	closed = true
@@ -846,17 +972,15 @@ func resetSnapshotSegmentPartial(file *os.File) error {
 	return err
 }
 
-func promoteSnapshotSegmentPartial(file *os.File, partialPath, abs string) error {
+func promoteSnapshotSegmentPartial(file *os.File, dir, relPath, partialPath string, size uint64, checksum string, ownerScope *pendingOutputScope) error {
 	if err := file.Sync(); err != nil {
 		return err
 	}
 	if err := file.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(partialPath, abs); err != nil {
-		return err
-	}
-	return syncSnapshotDirectory(filepath.Dir(abs))
+	_, err := installImmutableSnapshotFile(dir, relPath, partialPath, size, checksum, ownerScope)
+	return err
 }
 
 func snapshotSegmentChecksum(checksum hash.Hash) string {
@@ -930,16 +1054,7 @@ func writeSnapshotBytesAtomic(dir, relPath string, data []byte) error {
 	if err := os.Rename(tmpName, abs); err != nil {
 		return err
 	}
-	return syncSnapshotDirectory(filepath.Dir(abs))
-}
-
-func syncSnapshotDirectory(dir string) error {
-	handle, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer handle.Close()
-	return handle.Sync()
+	return syncSnapshotOutputDirWithSync(dir, abs, nil)
 }
 
 func snapshotRemoteURL(baseURL, relPath string) (string, error) {
