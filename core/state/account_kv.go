@@ -3088,7 +3088,7 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 		return nil
 	}
 	obj.legacyDelegation = nil
-	s.journalAccount(owner, obj)
+	s.journalAccountWithMask(owner, obj, localAccFieldKVReset)
 	s.recordAccountKVGenerationWrite(owner)
 	prevDirty := make(map[string]kvEntry, len(obj.kvDirty))
 	for k, v := range obj.kvDirty {

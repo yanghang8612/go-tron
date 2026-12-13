@@ -95,7 +95,7 @@ func TestStateDBCopyTopLevelFieldPolicy(t *testing.T) {
 		"storageObservability":         "reset-metrics", "oversizedStorageSamples": "reset-metrics",
 		"loadedAccountProtoObjects": "reset-owned-copy-protos",
 		"dirtyWitnesses":            "deep-copy", "standbyWitnessVersion": "copy",
-		"txFinalizeDirty": "deep-copy", "txZeroStorageSlots": "deep-copy", "storageOverlayEpoch": "reset-cache", "storageTxEpoch": "reset-cache", "dirtyObjects": "rebuild",
+		"txFinalizeDirty": "deep-copy", "txZeroStorageSlots": "deep-copy", "storageOverlayEpoch": "reset-cache", "storageTxEpoch": "reset-cache", "needStorageOptReconcile": "copy", "dirtyObjects": "rebuild",
 		"dirtyContractMeta": "rebuild", "systemRewardCycleDataDirty": "copy",
 		"accountCommitPlans": "reset-workspace", "kvEntryArena": "reset-owned-copy-values",
 		"journalLatestArena": "reset-owned-copy-values",

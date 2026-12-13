@@ -200,10 +200,11 @@ type StateDB struct {
 	// a reverted object. It is therefore deliberately NOT cleared by
 	// RevertToSnapshot, matching dirtyWitnesses. It IS cleared at the end of
 	// every FinalizeTransaction (per-transaction scope).
-	txFinalizeDirty     map[tcommon.Address]struct{}
-	txZeroStorageSlots  []txZeroStorageSlot
-	storageOverlayEpoch uint64
-	storageTxEpoch      uint64
+	txFinalizeDirty         map[tcommon.Address]struct{}
+	txZeroStorageSlots      []txZeroStorageSlot
+	storageOverlayEpoch     uint64
+	storageTxEpoch          uint64
+	needStorageOptReconcile bool
 
 	// dirtyObjects tracks the addresses of every stateObject marked dirty since
 	// the last commit. dirtyAccountCommitPlans iterates this set instead of
@@ -2677,7 +2678,7 @@ func (s *StateDB) RevertToSnapshot(id int) {
 		return
 	}
 	journalLen := s.snapshots[id]
-	if s.journal.revert(s.stateObjects, s.witnesses, journalLen, s.shieldedBest.valid) {
+	if s.journal.revertForState(s, journalLen) {
 		s.shieldedBest = shieldedBestCache{}
 	}
 	// accountChange/codeChange/contractMetaChange may delete or replace an
@@ -4235,6 +4236,35 @@ func (s *StateDB) reconcileDirtyStorageOnLayoutChange(obj *stateObject) {
 	}
 }
 
+func (s *StateDB) reconcileUnreconciledDirtyStorage() {
+	if s == nil || len(s.dirtyObjects) == 0 {
+		return
+	}
+	var addrs []tcommon.Address
+	for addr := range s.dirtyObjects {
+		obj := s.stateObjects[addr]
+		if obj == nil || obj.deleted || obj.selfDestructed || obj.overrideClearedStorage || hasFreshAccountKVGeneration(obj) || len(obj.dirtyStorage) == 0 {
+			continue
+		}
+		for _, origin := range obj.dirtyStorage {
+			if !origin.reconciledOpt {
+				addrs = append(addrs, addr)
+				break
+			}
+		}
+	}
+	if len(addrs) > 1 {
+		slices.SortFunc(addrs, func(a, b tcommon.Address) int {
+			return bytes.Compare(a[:], b[:])
+		})
+	}
+	for _, addr := range addrs {
+		if obj := s.stateObjects[addr]; obj != nil {
+			s.reconcileDirtyStorageOnLayoutChange(obj)
+		}
+	}
+}
+
 // SetState sets a storage value on a contract.
 func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
 	s.recordContractMetadataRead(addr)
@@ -5111,6 +5141,7 @@ func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 		// and account deletion semantics remain identical on the copy.
 		txFinalizeDirty:            txFinalizeDirty,
 		txZeroStorageSlots:         slices.Clone(s.txZeroStorageSlots),
+		needStorageOptReconcile:    s.needStorageOptReconcile,
 		dirtyObjects:               make(map[tcommon.Address]struct{}, accountHint),
 		systemRewardCycleDataDirty: s.systemRewardCycleDataDirty,
 		journal:                    newJournal(),
@@ -6285,6 +6316,7 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	if len(s.dirtyContractMeta) > 0 {
 		clear(s.dirtyContractMeta)
 	}
+	s.needStorageOptReconcile = false
 	s.systemRewardCycleDataDirty = false
 	mark(&stats.Finalize)
 
@@ -7022,11 +7054,22 @@ func (s *StateDB) journalAccountPreimageWithMask(addr tcommon.Address, obj *stat
 			switch change := s.journal.entries[pos].(type) {
 			case accountChange:
 				if change.address == addr {
+					if obj != nil {
+						change.newLocalAccountFields = obj.localAccountFields
+					} else {
+						change.newLocalAccountFields |= fieldMask
+					}
+					s.journal.entries[pos] = change
 					obj.invalidateAccountProto()
 					return
 				}
 			case *accountChange:
 				if change != nil && change.address == addr {
+					if obj != nil {
+						change.newLocalAccountFields = obj.localAccountFields
+					} else {
+						change.newLocalAccountFields |= fieldMask
+					}
 					obj.invalidateAccountProto()
 					return
 				}
@@ -7076,6 +7119,11 @@ func (s *StateDB) journalAccountPreimageWithMask(addr tcommon.Address, obj *stat
 	entry.prevDirty = prevDirty
 	entry.prevAccountDirty = prevAccountDirty
 	entry.prevLocalAccountFields = prevLocalAccountFields
+	if obj != nil {
+		entry.newLocalAccountFields = obj.localAccountFields
+	} else {
+		entry.newLocalAccountFields = fieldMask
+	}
 	s.journal.append(entry)
 	if len(s.snapshots) > 0 {
 		if s.accountJournalPos == nil {
@@ -7111,16 +7159,20 @@ func (s *StateDB) journalAccountScalarField(addr tcommon.Address, obj *stateObje
 			switch change := s.journal.entries[pos].(type) {
 			case accountChange:
 				if change.address == addr {
+					change.newLocalAccountFields = obj.localAccountFields
+					s.journal.entries[pos] = change
 					obj.invalidateAccountProto()
 					return
 				}
 			case *accountChange:
 				if change != nil && change.address == addr {
+					change.newLocalAccountFields = obj.localAccountFields
 					obj.invalidateAccountProto()
 					return
 				}
 			case *accountScalarChange:
 				if change.address == addr {
+					change.newLocalAccountFields = obj.localAccountFields
 					obj.invalidateAccountProto()
 					return
 				}
@@ -7147,6 +7199,7 @@ func (s *StateDB) journalAccountScalarField(addr tcommon.Address, obj *stateObje
 	change.prevDirty = prevDirty
 	change.prevAccountDirty = prevAccountDirty
 	change.prevLocalAccountFields = prevLocalAccountFields
+	change.newLocalAccountFields = obj.localAccountFields
 	pos := s.journal.length()
 	s.journal.append(change)
 	if len(s.snapshots) > 0 {

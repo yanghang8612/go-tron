@@ -142,6 +142,7 @@ const (
 	localAccFieldAcquiredDelegatedV1Bandwidth
 	localAccFieldDelegatedV2Bandwidth
 	localAccFieldAcquiredDelegatedV2Bandwidth
+	localAccFieldKVReset
 	localAccFieldFull
 )
 
@@ -348,6 +349,21 @@ func newEmptyStateObject(addr tcommon.Address) *stateObject {
 		localAccountFields: localAccFieldFull,
 		created:            true,
 		accountKVRoot:      EmptyKVRoot,
+	}
+	return obj
+}
+
+// newRestoredLocalStateObject recreates a minimal local overlay wrapper during
+// journal rollback after a durable-absent object was evicted on versioned
+// reader unbind, without fabricating created/accountDirty flags.
+func newRestoredLocalStateObject(addr tcommon.Address) *stateObject {
+	obj := acquireStateObject()
+	*obj = stateObject{
+		address:                addr,
+		account:                types.NewAccount(addr, corepb.AccountType_Normal),
+		dirty:                  true,
+		blockStartLatestLoaded: true,
+		accountKVRoot:          EmptyKVRoot,
 	}
 	return obj
 }
