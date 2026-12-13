@@ -2854,12 +2854,17 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 					relP21Send := make(chan struct{})
 					var p21SendOnce sync.Once
 					var p21BSends atomic.Int32
-					p21SendHook := func(p *p2p.Peer, code byte, data []byte) bool {
-						if p == pAtomB && code == p2p.MsgFetchInvData {
+					p21BeforeSendHook := func(got tcommon.Hash) {
+						if got == hP21Comp {
 							p21SendOnce.Do(func() {
 								close(atP21Send)
 								<-relP21Send
 							})
+						}
+					}
+					h.testBeforeHedgeSend.Store(&p21BeforeSendHook)
+					p21SendHook := func(p *p2p.Peer, code byte, data []byte) bool {
+						if p == pAtomB && code == p2p.MsgFetchInvData {
 							p21BSends.Add(1)
 						}
 						return true
@@ -2887,6 +2892,7 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 						if p21InvStarted.Load() {
 							<-p21InvDone
 						}
+						h.testBeforeHedgeSend.Store(nil)
 						h.testBeforeBlockOfferClaim.Store(nil)
 					}()
 					go func() {
@@ -2896,14 +2902,15 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 					select {
 					case <-atP21Send:
 					case <-time.After(2 * time.Second):
-						t.Fatal("P2-1 completion-before-send: timed out waiting for B peerTrySend pause")
+						t.Fatal("P2-1 completion-before-send: timed out waiting for B testBeforeHedgeSend pause")
 					}
+					h.testBeforeHedgeSend.Store(nil)
 
-					// A returns future block -> discard & completeNextBlockFetch WHILE B
-					// is still suspended pre-send inside peerTrySend!
+					// A returns future block -> discardNextBlockFetch WHILE B
+					// is still suspended pre-send before trySendAdvFetchOrdered!
 					h.clearAdvFetching(hP21Comp)
 					psAtomA.clearAdvRequest(hP21Comp)
-					h.completeNextBlockFetch(hP21Comp)
+					h.discardNextBlockFetch(hP21Comp)
 
 					// Verify B's provisional request was NOT deleted by completion, only
 					// marked completedWhileProv=true!
@@ -3018,13 +3025,18 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 					var p31FailFirst atomic.Bool
 					p31FailFirst.Store(true)
 					var p31BSends atomic.Int32
+					p31BeforeSendHook := func(got tcommon.Hash) {
+						if got == hP31Fail {
+							p31SendOnce.Do(func() {
+								close(atP31Send)
+								<-relP31Send
+							})
+						}
+					}
+					h.testBeforeHedgeSend.Store(&p31BeforeSendHook)
 					p31SendHook := func(p *p2p.Peer, code byte, data []byte) bool {
 						if p == pAtomB && code == p2p.MsgFetchInvData {
 							if p31FailFirst.Swap(false) {
-								p31SendOnce.Do(func() {
-									close(atP31Send)
-									<-relP31Send
-								})
 								return false
 							}
 							p31BSends.Add(1)
@@ -3054,6 +3066,7 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 						if p31InvStarted.Load() {
 							<-p31InvDone
 						}
+						h.testBeforeHedgeSend.Store(nil)
 						h.testBeforeBlockOfferClaim.Store(nil)
 					}()
 					go func() {
@@ -3063,8 +3076,9 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 					select {
 					case <-atP31Send:
 					case <-time.After(2 * time.Second):
-						t.Fatal("P3-1 failed-dispatch: timed out waiting for B peerTrySend pause")
+						t.Fatal("P3-1 failed-dispatch: timed out waiting for B testBeforeHedgeSend pause")
 					}
+					h.testBeforeHedgeSend.Store(nil)
 
 					// A returns future block -> discardNextBlockFetch (not acquired)!
 					h.clearAdvFetching(hP31Fail)
@@ -3177,6 +3191,9 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 					}
 					hedgeAtPre := fbPre.lastAttempt.Add(h.fetchBlockTimeout + time.Millisecond)
 					psAtomB.recordAdvBlockOffer(hP22Pre, 1, hedgeAtPre.Add(-time.Second))
+					psAtomB.advBlockMu.Lock()
+					gen1Pre22 := psAtomB.advBlockOffers[hP22Pre].gen
+					psAtomB.advBlockMu.Unlock()
 
 					atBeforeRec := make(chan struct{})
 					relBeforeRec := make(chan struct{})
@@ -3216,18 +3233,25 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 					if !h.checkHedgedBlockFetch(hedgeAtPre) || atomBSends.Load() != 1 {
 						t.Fatalf("P2-2(a): expected 1st B hedge send, got sends=%d", atomBSends.Load())
 					}
-					// Resume delayed pre-send INV -> MUST install gen 2 as consumed!
+					// Resume delayed pre-send INV -> MUST install exact gen1Pre22+1 as consumed!
 					close(relBeforeRec)
 					select {
 					case <-preInvDone:
 					case <-time.After(2 * time.Second):
 						t.Fatal("P2-2(a): timed out waiting for delayed handleInventory exit")
 					}
+					psAtomB.advBlockMu.Lock()
+					offPre22, hasOffPre22 := psAtomB.advBlockOffers[hP22Pre]
+					psAtomB.advBlockMu.Unlock()
+					if !hasOffPre22 || offPre22.gen != gen1Pre22+1 || !offPre22.consumed || offPre22.deferredByReqSeq != 0 {
+						t.Fatalf("P2-2(a): expected exact consumed replacement gen %d before discard, got has=%v offer=%+v",
+							gen1Pre22+1, hasOffPre22, offPre22)
+					}
 					// A discards future block -> C becomes primary and stalls -> B MUST NOT
 					// send a 2nd fetch!
 					h.clearAdvFetching(hP22Pre)
 					psAtomA.clearAdvRequest(hP22Pre)
-					h.completeNextBlockFetch(hP22Pre)
+					h.discardNextBlockFetch(hP22Pre)
 					h.handleInventory(pAtomC22, psAtomC22, invPre)
 					h.fetchBlockMu.Lock()
 					fbPreC := h.inFlightBlock
@@ -3313,7 +3337,7 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 					// A discards -> C becomes primary and stalls -> B hedges on gen 2!
 					h.clearAdvFetching(hP22Post)
 					psAtomA.clearAdvRequest(hP22Post)
-					h.completeNextBlockFetch(hP22Post)
+					h.discardNextBlockFetch(hP22Post)
 					h.handleInventory(pAtomC22, psAtomC22, invPost22)
 					h.fetchBlockMu.Lock()
 					fbPost22C := h.inFlightBlock
@@ -3329,6 +3353,97 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 					h.clearAdvFetching(hP22Post)
 					psAtomC22.clearAdvRequest(hP22Post)
 					psAtomB.clearAdvRequest(hP22Post)
+
+					// Direction (c) R18 P2-1: Atomic peerTrySend + dispatchToken ordering
+					// boundary via leaf advOrderMu! Launch a post-send handleInventory
+					// immediately after peerTrySend accepts the frame (while advOrderMu
+					// is still held in trySendAdvFetchOrdered), proving ingressToken is
+					// strictly > dispatchToken and B stays hedge-eligible under C!
+					var hP21Ord tcommon.Hash
+					binary.BigEndian.PutUint64(hP21Ord[:8], 1)
+					hP21Ord[31] = 0xe6
+					invP21Ord, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{hP21Ord[:]}})
+					var ordBSends atomic.Int32
+					invLaunchCh := make(chan struct{})
+					invDoneOrd := make(chan struct{})
+					var ordLaunchOnce sync.Once
+					ordSendHook := func(p *p2p.Peer, code byte, _ []byte) bool {
+						if code == p2p.MsgFetchInvData {
+							if p == pAtomB {
+								if ordBSends.Add(1) == 1 {
+									// Signal concurrent post-send INV right as send 1 accepts,
+									// BEFORE advOrderMu is released & BEFORE dispatchToken is
+									// allocated! advOrderMu MUST serialize ingressToken > dispatchToken.
+									ordLaunchOnce.Do(func() {
+										close(invLaunchCh)
+										// Give the concurrent INV goroutine a real scheduling slice
+										// to contend on advOrderMu right behind send acceptance.
+										time.Sleep(5 * time.Millisecond)
+									})
+								}
+							}
+							return true
+						}
+						return false
+					}
+					prevOrdHook := testPeerTrySendHook.Swap(&ordSendHook)
+					defer testPeerTrySendHook.Store(prevOrdHook)
+
+					h.handleInventory(pAtomA, psAtomA, invP21Ord)
+					h.fetchBlockMu.Lock()
+					fbOrd := h.inFlightBlock
+					h.fetchBlockMu.Unlock()
+					if fbOrd == nil || fbOrd.hash != hP21Ord {
+						t.Fatal("P2-1(c): primary A did not establish tracker")
+					}
+					hedgeAtOrd := fbOrd.lastAttempt.Add(h.fetchBlockTimeout + time.Millisecond)
+					psAtomB.recordAdvBlockOffer(hP21Ord, 1, hedgeAtOrd.Add(-time.Second))
+					psAtomB.advBlockMu.Lock()
+					gen1Ord := psAtomB.advBlockOffers[hP21Ord].gen
+					psAtomB.advBlockMu.Unlock()
+
+					go func() {
+						defer close(invDoneOrd)
+						<-invLaunchCh
+						h.handleInventory(pAtomB, psAtomB, invP21Ord)
+					}()
+					if !h.checkHedgedBlockFetch(hedgeAtOrd) {
+						t.Fatal("P2-1(c): expected hedge to succeed")
+					}
+					select {
+					case <-invDoneOrd:
+					case <-time.After(2 * time.Second):
+						t.Fatal("P2-1(c): timed out waiting for post-send INV")
+					}
+					psAtomB.advReqMu.Lock()
+					settledTokOrd, hasSettledOrd := psAtomB.advBlkSettledToken[hP21Ord]
+					psAtomB.advBlockMu.Lock()
+					offOrd, hasOffOrd := psAtomB.advBlockOffers[hP21Ord]
+					psAtomB.advBlockMu.Unlock()
+					psAtomB.advReqMu.Unlock()
+					if !hasSettledOrd || !hasOffOrd || offOrd.gen != gen1Ord+1 || offOrd.ingressToken <= settledTokOrd || offOrd.consumed {
+						t.Fatalf("P2-1(c): post-send INV across send-acceptance boundary misclassified! hasSettled=%v settledTok=%d hasOff=%v offer=%+v want gen=%d ingressToken>%d fresh",
+							hasSettledOrd, settledTokOrd, hasOffOrd, offOrd, gen1Ord+1, settledTokOrd)
+					}
+					// Discard A -> C primary stalls -> B MUST hedge on gen 2!
+					h.clearAdvFetching(hP21Ord)
+					psAtomA.clearAdvRequest(hP21Ord)
+					h.discardNextBlockFetch(hP21Ord)
+					h.handleInventory(pAtomC22, psAtomC22, invP21Ord)
+					h.fetchBlockMu.Lock()
+					fbOrdC := h.inFlightBlock
+					h.fetchBlockMu.Unlock()
+					if fbOrdC == nil || fbOrdC.peer != pAtomC22 {
+						t.Fatalf("P2-1(c): primary C did not establish tracker: fb=%+v", fbOrdC)
+					}
+					_ = h.checkHedgedBlockFetch(fbOrdC.lastAttempt.Add(h.fetchBlockTimeout + time.Millisecond))
+					if ordBSends.Load() != 2 {
+						t.Fatalf("P2-1(c): B was not hedge-eligible under C after send-acceptance post-send INV! sends=%d want 2", ordBSends.Load())
+					}
+					h.completeNextBlockFetch(hP21Ord)
+					h.clearAdvFetching(hP21Ord)
+					psAtomC22.clearAdvRequest(hP21Ord)
+					psAtomB.clearAdvRequest(hP21Ord)
 				}()
 
 				// P3-2 R16: Deduplicated originPeers + exact per-peer reqSeq matching in
@@ -3415,6 +3530,104 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 					}
 					h.clearAdvFetching(hP32Det)
 					psAtomA.clearAdvRequestIfSeq(corepb.Inventory_BLOCK, hP32Det, newDetSeqA)
+
+					// P3-1 + P3-2 R18: Late primary registration (primary A pauses at
+					// testAfterBlockReserveBeforeReq BEFORE recordProvisionalAdvBlockRequest;
+					// B hedges & discards; A resumes, registers N, self-clears N via
+					// alreadyCompleted, settles N, then registers N+1).
+					// Verify: (a) discard skips unguarded clearAdvRequest for unbound A,
+					// so N+1 stays untouched; (b) hedgedOriginSeqs has ZERO leaked entries!
+					var hP31Late tcommon.Hash
+					binary.BigEndian.PutUint64(hP31Late[:8], 1)
+					hP31Late[31] = 0xe5
+					invP31Late, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{hP31Late[:]}})
+					atLateRes := make(chan struct{})
+					relLateRes := make(chan struct{})
+					var lateResOnce sync.Once
+					lateResHook := func(got tcommon.Hash) {
+						if got == hP31Late {
+							lateResOnce.Do(func() {
+								close(atLateRes)
+								<-relLateRes
+							})
+						}
+					}
+					h.testAfterBlockReserveBeforeReq.Store(&lateResHook)
+					lateInvDone := make(chan struct{})
+					defer func() {
+						select {
+						case <-relLateRes:
+						default:
+							close(relLateRes)
+						}
+						<-lateInvDone
+						h.testAfterBlockReserveBeforeReq.Store(nil)
+					}()
+					go func() {
+						defer close(lateInvDone)
+						h.handleInventory(pAtomA, psAtomA, invP31Late)
+					}()
+					select {
+					case <-atLateRes:
+					case <-time.After(2 * time.Second):
+						t.Fatal("P3-1/P3-2 late-primary: timed out waiting for testAfterBlockReserveBeforeReq")
+					}
+					h.testAfterBlockReserveBeforeReq.Store(nil)
+
+					// Primary A published fb (with pendingSeqPeers[A]) but has NOT registered reqSeq yet.
+					// B hedges and immediately discards!
+					h.fetchBlockMu.Lock()
+					fbLate := h.inFlightBlock
+					h.fetchBlockMu.Unlock()
+					if fbLate == nil || fbLate.hash != hP31Late {
+						t.Fatalf("P3-1/P3-2 late-primary: expected primary tracker for %s, got %+v", hP31Late, fbLate)
+					}
+					psAtomB.recordAdvBlockOffer(hP31Late, 1, fbLate.lastAttempt)
+					if !h.checkHedgedBlockFetch(fbLate.lastAttempt.Add(h.fetchBlockTimeout + time.Millisecond)) {
+						t.Fatal("P3-1/P3-2 late-primary: expected B hedge to succeed")
+					}
+					// Discard tracker while A is STILL paused before recordProvisionalAdvBlockRequest.
+					h.discardNextBlockFetch(hP31Late)
+					h.clearAdvFetching(hP31Late)
+
+					// Resume A: registers N, sees fb.completed, marks N completedWhileProv,
+					// sends & settles (removing N), and MUST NOT leak hedgedOriginSeqs[hP31Late]!
+					close(relLateRes)
+					select {
+					case <-lateInvDone:
+					case <-time.After(2 * time.Second):
+						t.Fatal("P3-1/P3-2 late-primary: timed out waiting for primary A exit")
+					}
+					// Register newer request N+1 on A and verify NO orphaned hedgedOriginSeqs
+					// and NO stale discard corruption!
+					psAtomA.advReqMu.Lock()
+					_, stillHasOldLateA := psAtomA.advRequestedBlk[hP31Late]
+					psAtomA.advReqMu.Unlock()
+					if stillHasOldLateA {
+						t.Fatal("P3-1/P3-2 late-primary: primary A's old completedWhileProv request N was not retired on settlement")
+					}
+					seqLateN1, okLateN1 := psAtomA.recordProvisionalAdvBlockRequest(hP31Late, time.Now())
+					if !okLateN1 || seqLateN1 == 0 {
+						t.Fatal("P3-1/P3-2 late-primary: failed to register N+1 on A")
+					}
+					// Re-running discardNextBlockFetch on any remaining detached tracker MUST NOT
+					// touch N+1, and hedgedOriginSeqs must have ZERO leaked entries!
+					h.discardNextBlockFetch(hP31Late)
+					h.fetchBlockMu.Lock()
+					leakedSeqs := len(h.hedgedOriginSeqs)
+					h.fetchBlockMu.Unlock()
+					if leakedSeqs != 0 {
+						t.Fatalf("P3-2 late-primary: hedgedOriginSeqs leaked %d entry(ies) after final completion!", leakedSeqs)
+					}
+					psAtomA.advReqMu.Lock()
+					reqLateN1, hasLateN1 := psAtomA.advRequestedBlk[hP31Late]
+					psAtomA.advReqMu.Unlock()
+					if !hasLateN1 || reqLateN1.seq != seqLateN1 || reqLateN1.completedWhileProv {
+						t.Fatalf("P3-1 late-primary: completion corrupted newer N+1! has=%v req=%+v want seq=%d",
+							hasLateN1, reqLateN1, seqLateN1)
+					}
+					psAtomA.clearAdvRequestIfSeq(corepb.Inventory_BLOCK, hP31Late, seqLateN1)
+					h.clearAdvFetching(hP31Late)
 				}()
 
 				// P3-3 R16: Provisional dispatch lifetime is isolated from peer response
@@ -3457,15 +3670,24 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 					if !okProv2 || provSeq2 == 0 {
 						t.Fatal("P3-3 prov-lifetime: failed to register 2nd provisional entry")
 					}
-					// Fill remaining slots with expired accepted requests (including disorder)
-					// and insert one more at tLate to trigger pruneExpiredAdvReqLocked!
-					for i := 0; i < advRequestedBlockMaxSize-1; i++ {
+					// Seed a LIVE (unexpired) head entry + expired interior accepted entries
+					// (forcing outOfOrder full-map sweep rather than head-only FIFO prune!)
+					// plus the provisional survivor hProv filling all advRequestedBlockMaxSize slots!
+					var hLiveHead tcommon.Hash
+					binary.BigEndian.PutUint64(hLiveHead[:8], 9)
+					hLiveHead[31] = 0x98
+					tLiveHead := tLate.Add(-time.Second) // strictly unexpired at tLate!
+					if _, okLive := psProv.recordAdvRequestForType(corepb.Inventory_BLOCK, hLiveHead, tLiveHead); !okLive {
+						t.Fatal("P3-3 prov-lifetime: failed to seed live head entry")
+					}
+					var hExpiredInterior tcommon.Hash
+					for i := 0; i < advRequestedBlockMaxSize-2; i++ {
 						var hk tcommon.Hash
 						binary.BigEndian.PutUint64(hk[:8], uint64(i+10))
 						hk[31] = 0x99
-						ts := t0.Add(time.Duration(i) * time.Millisecond)
-						if i == advRequestedBlockMaxSize-2 {
-							ts = t0.Add(-time.Second) // induce outOfOrder sweep too
+						ts := t0.Add(time.Duration(i) * time.Millisecond) // strictly expired at tLate (< tLiveHead -> outOfOrder=true!)
+						if i == 0 {
+							hExpiredInterior = hk
 						}
 						if _, okFill := psProv.recordAdvRequestForType(corepb.Inventory_BLOCK, hk, ts); !okFill {
 							t.Fatalf("P3-3 prov-lifetime: failed to fill slot %d", i)
@@ -3474,15 +3696,28 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 					var hTrigger tcommon.Hash
 					hTrigger[31] = 0xaa
 					if _, okTrig := psProv.recordAdvRequestForType(corepb.Inventory_BLOCK, hTrigger, tLate); !okTrig {
-						t.Fatal("P3-3 prov-lifetime: expected expired accepted entries pruned to admit new req")
+						t.Fatal("P3-3 prov-lifetime: expected full-map sweep to evict expired interior entries while preserving live head & provisional survivor")
 					}
 					psProv.advReqMu.Lock()
 					survProv, hasSurvProv := psProv.advRequestedBlk[hProv]
+					_, hasLiveHead := psProv.advRequestedBlk[hLiveHead]
+					_, hasExpiredInt := psProv.advRequestedBlk[hExpiredInterior]
+					sweepsCount := psProv.advReqBlkMeta.sweeps
+					outOfOrderAfter := psProv.advReqBlkMeta.outOfOrder
 					psProv.advReqMu.Unlock()
 					if !hasSurvProv || survProv.seq != provSeq2 || !survProv.provisional {
-						t.Fatalf("P3-3 prov-lifetime: provisional entry was evicted by capacity pruning! has=%v entry=%+v",
+						t.Fatalf("P3-3 prov-lifetime: provisional entry was evicted by capacity sweep! has=%v entry=%+v",
 							hasSurvProv, survProv)
 					}
+					if !hasLiveHead || hasExpiredInt {
+						t.Fatalf("P3-3 prov-lifetime: unexpected accepted survival after sweep: hasLiveHead=%v hasExpiredInt=%v",
+							hasLiveHead, hasExpiredInt)
+					}
+					if sweepsCount == 0 || outOfOrderAfter {
+						t.Fatalf("P3-3 prov-lifetime: expected full-map sweep & clean rebuild: sweeps=%d outOfOrder=%v",
+							sweepsCount, outOfOrderAfter)
+					}
+					psProv.clearAdvRequest(hLiveHead)
 					// 3. Settle accepted at tAccept -> response timeout starts at tAccept!
 					tAccept := tLate.Add(5 * time.Second)
 					psProv.clearAdvRequest(hTrigger)
@@ -3566,7 +3801,7 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 					// offer gen1Post+1 stays fresh for a later hedge!
 					h.clearAdvFetching(hPostSend)
 					psAtomA.clearAdvRequest(hPostSend)
-					h.completeNextBlockFetch(hPostSend)
+					h.discardNextBlockFetch(hPostSend)
 					psAtomB.advReqMu.Lock()
 					_, stillReqPost := psAtomB.advRequestedBlk[hPostSend]
 					psAtomB.advReqMu.Unlock()
@@ -3595,12 +3830,13 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 			}
 
 			// (iii) Concurrent -race stress: race B's checkHedgedBlockFetch, B's
-			// handleInventory(INV(X)), and UNGATED concurrent A completion/discard
-			// across 30 rounds (genuinely racing completion-before-recording,
-			// completion-before-send, and post-send arrivals!). Classify pre-send
-			// vs post-send relative to the exact settleAdvRequestAccepted
-			// linearization point (settledAtOffer > baseSettled) across ALL 30 rounds!
+			// handleInventory(INV(X)), and UNGATED concurrent A discard
+			// (discardNextBlockFetch, NOT acquisition!) across 30 rounds.
+			// Validates 0-send, 1-send, and 2-send outcomes plus independent
+			// test-side dispatch-vs-ingress ordering assertions!
 			var totalAcceptedBSends int32
+			var roundsWithBSend int
+			var extClock atomic.Uint64
 			for round := 0; round < 30; round++ {
 				var hRace tcommon.Hash
 				binary.BigEndian.PutUint64(hRace[:8], 1)
@@ -3609,6 +3845,27 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 				invRace, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{hRace[:]}})
 				atomBSends.Store(0)
 				atomBFirstSendPreTok.Store(0)
+				var send1PreExt, send1PostExt, invPreExt, invPostExt atomic.Uint64
+				raceSendHook := func(p *p2p.Peer, code byte, _ []byte) bool {
+					if code == p2p.MsgFetchInvData {
+						if p == pAtomB {
+							if atomBSends.Add(1) == 1 {
+								atomBFirstSendPreTok.Store(psAtomB.advOrderClock.Load())
+								send1PreExt.Store(extClock.Add(1))
+							}
+						}
+						return true
+					}
+					return false
+				}
+				prevRaceSend := testPeerTrySendHook.Swap(&raceSendHook)
+				afterSendExtHook := func(got tcommon.Hash) {
+					if got == hRace {
+						send1PostExt.CompareAndSwap(0, extClock.Add(1))
+					}
+				}
+				h.testAfterHedgeSendBeforeSettle.Store(&afterSendExtHook)
+
 				h.handleInventory(pAtomA, psAtomA, invRace)
 				h.fetchBlockMu.Lock()
 				fbR := h.inFlightBlock
@@ -3618,6 +3875,8 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 				}
 				h.fetchBlockMu.Unlock()
 				if fbR == nil {
+					h.testAfterHedgeSendBeforeSettle.Store(nil)
+					testPeerTrySendHook.Store(prevRaceSend)
 					t.Fatalf("P2-3 atomic race round %d: primary A did not establish tracker", round)
 				}
 				psAtomB.advReqMu.Lock()
@@ -3631,7 +3890,7 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 				var wg sync.WaitGroup
 				startCh := make(chan struct{})
 				// Run first 15 rounds without concurrent discard (guaranteeing B hedge sends)
-				// and last 15 rounds WITH UNGATED concurrent A completion/discard racing both!
+				// and last 15 rounds WITH UNGATED concurrent A future-block discard racing both!
 				withConcurrentDiscard := round >= 15
 				if withConcurrentDiscard {
 					wg.Add(3)
@@ -3646,19 +3905,23 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 				go func() {
 					defer wg.Done()
 					<-startCh
+					invPreExt.Store(extClock.Add(1))
 					h.handleInventory(pAtomB, psAtomB, invRace)
+					invPostExt.Store(extClock.Add(1))
 				}()
 				if withConcurrentDiscard {
 					go func() {
 						defer wg.Done()
 						<-startCh
-						h.completeNextBlockFetch(hRace)
+						h.discardNextBlockFetch(hRace)
 						h.clearAdvFetchingIfOwner(hRace, pAtomA)
 						psAtomA.clearAdvRequest(hRace)
 					}()
 				}
 				close(startCh)
 				wg.Wait()
+				h.testAfterHedgeSendBeforeSettle.Store(nil)
+				testPeerTrySendHook.Store(prevRaceSend)
 
 				psAtomB.advReqMu.Lock()
 				finalSettledR := psAtomB.advReqBlkSettled
@@ -3670,31 +3933,82 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 
 				sendsR := atomBSends.Load()
 				totalAcceptedBSends += sendsR
-				// P3-10: require exact gen1+1 offer existence, exact settlement-counter
-				// delta match, at most 2 sends for a 2-generation fixture, and exact
-				// ingressToken vs dispatchToken post-send classification!
+				if sendsR > 0 {
+					roundsWithBSend++
+				}
+				// P3-8/P3-10: require exact gen1+1 offer existence, exact settlement-counter
+				// delta match, at most 2 sends for a 2-generation fixture, independent
+				// send-vs-ingress ordering assertions, and explicit 0/1/2-send checks!
 				if !hasFinalOfferR || finalOfferR.gen != gen1Race+1 {
-					t.Fatalf("P3-10 atomic race round %d: missing or wrong replacement offer gen: has=%v offer=%+v want gen=%d",
+					t.Fatalf("P3-8 atomic race round %d: missing or wrong replacement offer gen: has=%v offer=%+v want gen=%d",
 						round, hasFinalOfferR, finalOfferR, gen1Race+1)
 				}
 				if finalSettledR-baseSettled != uint64(sendsR) {
-					t.Fatalf("P3-10 atomic race round %d: settlement counter delta=%d != accepted B sends=%d",
+					t.Fatalf("P3-8 atomic race round %d: settlement counter delta=%d != accepted B sends=%d",
 						round, finalSettledR-baseSettled, sendsR)
 				}
 				if sendsR > 2 {
-					t.Fatalf("P3-10 atomic race round %d: 2-generation fixture authorized %d sends (max 2)!", round, sendsR)
+					t.Fatalf("P3-8 atomic race round %d: 2-generation fixture authorized %d sends (max 2)!", round, sendsR)
+				}
+				// Independent external-clock checks (do NOT depend on implementation's dispatchToken):
+				s1Pre, s1Post := send1PreExt.Load(), send1PostExt.Load()
+				iPre, iPost := invPreExt.Load(), invPostExt.Load()
+				if s1Pre > 0 && iPost < s1Pre {
+					if sendsR > 1 || psAtomB.hasFreshAdvBlockOffer(hRace, time.Now(), advReceiveTimeout) {
+						t.Fatalf("P2-1/P3-8 atomic race round %d: INV finished strictly before send 1 started (iPost=%d < s1Pre=%d) yet sends=%d or offer fresh!",
+							round, iPost, s1Pre, sendsR)
+					}
+				}
+				if s1Post > 0 && iPre > s1Post && sendsR == 1 {
+					if !psAtomB.hasFreshAdvBlockOffer(hRace, time.Now(), advReceiveTimeout) {
+						t.Fatalf("P2-1/P3-8 atomic race round %d: INV started strictly after send 1 returned (iPre=%d > s1Post=%d) yet offer was consumed!",
+							round, iPre, s1Post)
+					}
 				}
 				switch sendsR {
+				case 0:
+					// 0 B sends (either concurrent discard won before B dispatched, or
+					// handleInventory temporarily held gen 2 across claimAdvBlockFetchForPeer
+					// while checkHedgedBlockFetch checked eligibility): gen 2 MUST remain
+					// fresh and immediately usable for a subsequent eligible hedge retry!
+					if finalOfferR.consumed || finalOfferR.deferredByReqSeq != 0 || !psAtomB.hasFreshAdvBlockOffer(hRace, time.Now(), advReceiveTimeout) {
+						t.Fatalf("P3-8 atomic race round %d: 0-send round lost fresh offer: offer=%+v", round, finalOfferR)
+					}
+					prevRetrySend := testPeerTrySendHook.Swap(&raceSendHook)
+					if !withConcurrentDiscard {
+						_ = h.checkHedgedBlockFetch(hedgeAtR)
+					} else {
+						h.discardNextBlockFetch(hRace)
+						h.clearAdvFetching(hRace)
+						psAtomA.clearAdvRequest(hRace)
+						psAtomB.clearAdvRequest(hRace)
+						h.handleInventory(pAtomC, psAtomC, invRace)
+						h.fetchBlockMu.Lock()
+						fbRetryC := h.inFlightBlock
+						h.fetchBlockMu.Unlock()
+						if fbRetryC == nil || fbRetryC.peer != pAtomC {
+							testPeerTrySendHook.Store(prevRetrySend)
+							t.Fatalf("P3-8 atomic race round %d: 0-send follow-up primary C failed: fb=%+v", round, fbRetryC)
+						}
+						_ = h.checkHedgedBlockFetch(fbRetryC.lastAttempt.Add(h.fetchBlockTimeout + time.Millisecond))
+						psAtomC.clearAdvRequest(hRace)
+					}
+					testPeerTrySendHook.Store(prevRetrySend)
+					if atomBSends.Load() != 1 {
+						t.Fatalf("P3-8 atomic race round %d: 0-send round follow-up eligible hedge sent %d, want 1", round, atomBSends.Load())
+					}
+					roundsWithBSend++
+					totalAcceptedBSends++
 				case 1:
 					// Exactly 1 B send: settledTokR is that send's dispatchToken, so
 					// finalOfferR.ingressToken > settledTokR is the exact post-send predicate.
 					gen2WasPostSend := hasSettledTokR && finalOfferR.ingressToken > settledTokR
 					if !gen2WasPostSend && psAtomB.hasFreshAdvBlockOffer(hRace, time.Now(), advReceiveTimeout) {
-						t.Fatalf("P2-1/P2-2/P3-10 atomic race round %d: intervening pre-send INV left fresh offer after 1 B send (settledTok=%d offer=%+v)!",
+						t.Fatalf("P2-1/P2-2/P3-8 atomic race round %d: intervening pre-send INV left fresh offer after 1 B send (settledTok=%d offer=%+v)!",
 							round, settledTokR, finalOfferR)
 					}
 					if gen2WasPostSend && !psAtomB.hasFreshAdvBlockOffer(hRace, time.Now(), advReceiveTimeout) {
-						t.Fatalf("P3-10 atomic race round %d: unused post-settlement gen 2 offer was wrongly consumed (settledTok=%d offer=%+v)!",
+						t.Fatalf("P3-8 atomic race round %d: unused post-settlement gen 2 offer was wrongly consumed (settledTok=%d offer=%+v)!",
 							round, settledTokR, finalOfferR)
 					}
 				case 2:
@@ -3704,11 +4018,11 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 					// and both offers must now be consumed.
 					firstPreTok := atomBFirstSendPreTok.Load()
 					if !hasSettledTokR || firstPreTok == 0 || finalOfferR.ingressToken <= firstPreTok || finalOfferR.ingressToken >= settledTokR {
-						t.Fatalf("P2-1/P2-2/P3-10 atomic race round %d: pre-send INV authorized 2 B fetches (firstPreTok=%d settledTok=%d offer=%+v)!",
+						t.Fatalf("P2-1/P2-2/P3-8 atomic race round %d: pre-send INV authorized 2 B fetches (firstPreTok=%d settledTok=%d offer=%+v)!",
 							round, firstPreTok, settledTokR, finalOfferR)
 					}
 					if psAtomB.hasFreshAdvBlockOffer(hRace, time.Now(), advReceiveTimeout) {
-						t.Fatalf("P3-10 atomic race round %d: offer still fresh after 2 sends (offer=%+v)!", round, finalOfferR)
+						t.Fatalf("P3-8 atomic race round %d: offer still fresh after 2 sends (offer=%+v)!", round, finalOfferR)
 					}
 				}
 				h.completeNextBlockFetch(hRace)
@@ -3716,8 +4030,9 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 				psAtomA.clearAdvRequest(hRace)
 				psAtomB.clearAdvRequest(hRace)
 			}
-			if totalAcceptedBSends == 0 {
-				t.Fatal("P2-1/P2-2/P3-10 atomic race: expected >0 accepted B sends across 30 rounds, got 0")
+			if roundsWithBSend < 15 || totalAcceptedBSends < 15 {
+				t.Fatalf("P2-1/P3-8 atomic race: insufficient per-round send coverage: roundsWithSend=%d totalSends=%d (want >=15)",
+					roundsWithBSend, totalAcceptedBSends)
 			}
 		}
 
