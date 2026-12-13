@@ -45,6 +45,7 @@ type testBackend struct {
 	accountIDAtErr          error
 	assetErr                error
 	assetByName             *contractpb.AssetIssueContract
+	assets                  []*contractpb.AssetIssueContract
 	marketErr               error
 	proposalErr             error
 	exchange                *corepb.Exchange
@@ -83,6 +84,9 @@ type testBackend struct {
 	lastCallOpts            tronapi.ContractCallOptions
 	deployTx                *corepb.Transaction
 	triggerTx               *corepb.Transaction
+	triggerErr              error
+	lastConstantContract    common.Address
+	lastEstimateContract    common.Address
 }
 
 func (b *testBackend) CurrentBlock() *types.Block { return b.block }
@@ -126,6 +130,7 @@ func (b *testBackend) TriggerConstantContract(owner, contract common.Address, da
 }
 func (b *testBackend) TriggerConstantContractWithOptions(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (*tronapi.TriggerResult, error) {
 	b.lastCallOpts = opts
+	b.lastConstantContract = contract
 	return b.TriggerConstantContract(owner, contract, data, opts.EnergyLimit)
 }
 func (b *testBackend) TriggerConstantContractAt(owner, contract common.Address, data []byte, energyLimit int64, blockNum uint64) (*tronapi.TriggerResult, error) {
@@ -211,13 +216,14 @@ func (b *testBackend) BuildDeployContractTransactionWithOptions(owner common.Add
 	return b.BuildDeployContractTransaction(owner, opts.ABIJSON, opts.Bytecode, opts.FeeLimit, opts.CallValue, opts.Name, opts.ConsumeUserResourcePercent, opts.OriginEnergyLimit)
 }
 func (b *testBackend) BuildTriggerContractTransaction(owner, contract common.Address, data []byte, feeLimit, callValue int64) (*corepb.Transaction, *tronapi.TriggerResult, error) {
-	return b.triggerTx, b.constantResult, nil
+	return b.triggerTx, b.constantResult, b.triggerErr
 }
 func (b *testBackend) BuildTriggerContractTransactionWithOptions(owner, contract common.Address, data []byte, feeLimit int64, opts tronapi.ContractCallOptions) (*corepb.Transaction, *tronapi.TriggerResult, error) {
 	b.lastCallOpts = opts
 	return b.BuildTriggerContractTransaction(owner, contract, data, feeLimit, opts.CallValue)
 }
 func (b *testBackend) EstimateEnergy(owner, contract common.Address, data []byte) (int64, error) {
+	b.lastEstimateContract = contract
 	if b.estimateErr != nil {
 		return 0, b.estimateErr
 	}
@@ -348,7 +354,7 @@ func (b *testBackend) GetTransactionFromPending(txID string) (*corepb.Transactio
 func (b *testBackend) GetTransactionListFromPending() ([]*corepb.Transaction, error) {
 	return b.pendingTxs, nil
 }
-func (b *testBackend) ListNodes() ([]*tronapi.PeerInfo, error)                       { return nil, nil }
+func (b *testBackend) ListNodes() ([]*tronapi.PeerInfo, error) { return nil, nil }
 func (b *testBackend) GetAssetIssueByID(id int64) (*contractpb.AssetIssueContract, error) {
 	return nil, b.assetErr
 }
@@ -368,10 +374,16 @@ func (b *testBackend) GetAssetIssueByNameAt(name []byte, blockNum uint64) (*cont
 	return b.assetByName, nil
 }
 func (b *testBackend) GetAssetIssueList() ([]*contractpb.AssetIssueContract, error) {
-	return nil, b.assetErr
+	if b.assetErr != nil {
+		return nil, b.assetErr
+	}
+	return b.assets, nil
 }
 func (b *testBackend) GetAssetIssueListAt(blockNum uint64) ([]*contractpb.AssetIssueContract, error) {
-	return nil, b.assetErr
+	if b.assetErr != nil {
+		return nil, b.assetErr
+	}
+	return b.assets, nil
 }
 func (b *testBackend) GetAssetIssueListPaginated(offset, limit int) ([]*contractpb.AssetIssueContract, error) {
 	return nil, b.assetErr
@@ -1737,7 +1749,10 @@ func TestGetAssetIssueByNameAndListByName(t *testing.T) {
 		Name:        []byte("TOKEN"),
 		TotalSupply: 99,
 	}
-	client := newTestClient(t, &testBackend{assetByName: asset})
+	client := newTestClient(t, &testBackend{
+		assetByName: asset,
+		assets:      []*contractpb.AssetIssueContract{asset},
+	})
 
 	byName, err := client.GetAssetIssueByName(context.Background(), &apipb.BytesMessage{Value: []byte("TOKEN")})
 	if err != nil {

@@ -130,8 +130,8 @@ func (s *stubBackend) BroadcastTransaction(tx *types.Transaction) error {
 	s.lastBroadcastTx = tx
 	return s.broadcastErr
 }
-func (s *stubBackend) GetNodeInfo() *tronapi.NodeInfo                   { return &tronapi.NodeInfo{} }
-func (s *stubBackend) PendingTransactionCount() int                     { return s.pendingSize }
+func (s *stubBackend) GetNodeInfo() *tronapi.NodeInfo { return &tronapi.NodeInfo{} }
+func (s *stubBackend) PendingTransactionCount() int   { return s.pendingSize }
 func (s *stubBackend) GetContract(addr common.Address) (*contractpb.SmartContract, error) {
 	if s.contractErr != nil {
 		return nil, s.contractErr
@@ -149,7 +149,7 @@ func (s *stubBackend) GetContractAt(addr common.Address, blockNum uint64) (*cont
 }
 func (s *stubBackend) TriggerConstantContract(owner, contract common.Address, data []byte, energyLimit int64) (*tronapi.TriggerResult, error) {
 	if s.triggerErr != nil {
-		return nil, s.triggerErr
+		return s.triggerResult, s.triggerErr
 	}
 	return s.triggerResult, nil
 }

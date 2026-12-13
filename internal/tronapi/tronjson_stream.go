@@ -192,6 +192,7 @@ type tronEncoder struct {
 	rawScratch []byte
 	anyDepth   int
 	anyUnpacks int
+	writeErr   error
 }
 
 var tronEncoderPool = sync.Pool{
@@ -210,10 +211,12 @@ func acquireTronEncoder(opts tronJSON) *tronEncoder {
 	enc.rawScratch = enc.rawScratch[:0]
 	enc.anyDepth = 0
 	enc.anyUnpacks = 0
+	enc.writeErr = nil
 	return enc
 }
 
 func releaseTronEncoder(enc *tronEncoder) {
+	enc.writeErr = nil
 	if cap(enc.buf) > tronEncoderMaxPooledBufCap {
 		enc.buf = make([]byte, 0, 4096)
 	} else {
@@ -291,11 +294,32 @@ func (opts tronJSON) writeBlock(w http.ResponseWriter, msg proto.Message) {
 	_, _ = w.Write(enc.buf)
 }
 
-func (enc *tronEncoder) flushIfNeeded(w http.ResponseWriter) {
-	if len(enc.buf) >= tronEncoderFlushThreshold {
-		_, _ = w.Write(enc.buf)
+func (enc *tronEncoder) flush(w http.ResponseWriter) bool {
+	if enc.writeErr != nil {
 		enc.buf = enc.buf[:0]
+		return false
 	}
+	if len(enc.buf) == 0 {
+		return true
+	}
+	_, err := w.Write(enc.buf)
+	enc.buf = enc.buf[:0]
+	if err != nil {
+		enc.writeErr = err
+		return false
+	}
+	return true
+}
+
+func (enc *tronEncoder) flushIfNeeded(w http.ResponseWriter) bool {
+	if enc.writeErr != nil {
+		enc.buf = enc.buf[:0]
+		return false
+	}
+	if len(enc.buf) >= tronEncoderFlushThreshold {
+		return enc.flush(w)
+	}
+	return true
 }
 
 func (opts tronJSON) writeMessageArray(w http.ResponseWriter, count int, at func(int) proto.Message) {
@@ -315,12 +339,12 @@ func (opts tronJSON) writeMessageArray(w http.ResponseWriter, count int, at func
 			enc.anyDepth = 0
 			enc.appendMessage(msg.ProtoReflect(), nil, false)
 		}
-		enc.flushIfNeeded(w)
+		if !enc.flushIfNeeded(w) {
+			return
+		}
 	}
 	enc.buf = append(enc.buf, ']')
-	if len(enc.buf) > 0 {
-		_, _ = w.Write(enc.buf)
-	}
+	enc.flush(w)
 }
 
 func (opts tronJSON) writeWrappedMessageArray(w http.ResponseWriter, key string, count int, at func(int) proto.Message) {
@@ -342,12 +366,12 @@ func (opts tronJSON) writeWrappedMessageArray(w http.ResponseWriter, key string,
 			enc.anyDepth = 0
 			enc.appendMessage(msg.ProtoReflect(), nil, false)
 		}
-		enc.flushIfNeeded(w)
+		if !enc.flushIfNeeded(w) {
+			return
+		}
 	}
 	enc.buf = append(enc.buf, ']', '}')
-	if len(enc.buf) > 0 {
-		_, _ = w.Write(enc.buf)
-	}
+	enc.flush(w)
 }
 
 func (opts tronJSON) writeBlockList(w http.ResponseWriter, blocks []*types.Block) {
@@ -366,12 +390,12 @@ func (opts tronJSON) writeBlockList(w http.ResponseWriter, blocks []*types.Block
 			enc.anyDepth = 0
 			enc.appendBlock(b.Proto())
 		}
-		enc.flushIfNeeded(w)
+		if !enc.flushIfNeeded(w) {
+			return
+		}
 	}
 	enc.buf = append(enc.buf, "]}"...)
-	if len(enc.buf) > 0 {
-		_, _ = w.Write(enc.buf)
-	}
+	enc.flush(w)
 }
 
 func (enc *tronEncoder) appendBlock(msg proto.Message) {

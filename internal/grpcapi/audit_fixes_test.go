@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/internal/grpcapi"
@@ -24,6 +25,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 type panicBackend struct {
@@ -288,7 +290,10 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 		}{
 			{txpool.ErrAlreadyKnown, apipb.Return_DUP_TRANSACTION_ERROR},
 			{txpool.ErrPoolFull, apipb.Return_SERVER_BUSY},
-			{errors.New("tapos check failed"), apipb.Return_TAPOS_ERROR},
+			{core.ErrTaposBadLength, apipb.Return_TAPOS_ERROR},
+			{core.ErrTaposUnknownRef, apipb.Return_TAPOS_ERROR},
+			{core.ErrTaposHashMismatch, apipb.Return_TAPOS_ERROR},
+			{fmt.Errorf("tx 0: duplicate signer 411111"), apipb.Return_SIGERROR},
 			{errors.New("transaction expired"), apipb.Return_TRANSACTION_EXPIRATION_ERROR},
 			{errors.New("invalid signature"), apipb.Return_SIGERROR},
 			{errors.New("insufficient bandwidth"), apipb.Return_BANDWITH_ERROR},
@@ -312,14 +317,55 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 	})
 
 	t.Run("TriggerConstantContract-and-EstimateEnergy-options-tx-codes", func(t *testing.T) {
+		headBlk := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:    1234,
+					Timestamp: 1700000000000,
+				},
+			},
+		})
+		simTx, err := tronapi.BuildTransaction(
+			headBlk.Number(), headBlk.Hash().Bytes(), headBlk.Timestamp(),
+			corepb.Transaction_Contract_TriggerSmartContract,
+			&contractpb.TriggerSmartContract{
+				OwnerAddress:    owner,
+				ContractAddress: contractAddr,
+				Data:            []byte{0x12, 0x34, 0x56, 0x78},
+				CallValue:       1234,
+				TokenId:         1000007,
+				CallTokenValue:  5678,
+			}, 0)
+		if err != nil {
+			t.Fatalf("BuildTransaction: %v", err)
+		}
+		simTx.Ret = []*corepb.Transaction_Result{{Ret: corepb.Transaction_Result_SUCESS, ContractRet: corepb.Transaction_Result_SUCCESS}}
+		simLogs := []*corepb.TransactionInfo_Log{{Address: contractAddr[1:], Data: []byte{0xaa}}}
+		simITxs := []*corepb.InternalTransaction{{CallerAddress: owner, TransferToAddress: contractAddr, Note: []byte("call")}}
+
 		backend := &solidTestBackend{
 			solidNum: 88,
 			testBackend: testBackend{
-				constantResult: &tronapi.TriggerResult{Result: []byte{}, EnergyUsed: 111, EnergyPenalty: 7},
-				triggerTx:      &corepb.Transaction{RawData: &corepb.TransactionRaw{Timestamp: 77}},
+				block: headBlk,
+				constantResult: &tronapi.TriggerResult{
+					Result:               []byte{},
+					EnergyUsed:           111,
+					EnergyPenalty:        7,
+					Transaction:          simTx,
+					Logs:                 simLogs,
+					InternalTransactions: simITxs,
+				},
+				triggerTx:      proto.Clone(simTx).(*corepb.Transaction),
 				estimateEnergy: 42000,
 			},
-			constantAt: &tronapi.TriggerResult{Result: []byte{}, EnergyUsed: 222, EnergyPenalty: 9},
+			constantAt: &tronapi.TriggerResult{
+				Result:               []byte{},
+				EnergyUsed:           222,
+				EnergyPenalty:        9,
+				Transaction:          proto.Clone(simTx).(*corepb.Transaction),
+				Logs:                 simLogs,
+				InternalTransactions: simITxs,
+			},
 			estimateAt: 43000,
 		}
 		conn, _ := startLiveGRPCServer(t, backend, grpcapi.ServerOptions{})
@@ -335,14 +381,20 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 			CallTokenValue:  5678,
 		}
 
-		// FullNode TriggerConstantContract: populates Transaction, Txid, ConstantResult, and forwards options.
+		// FullNode TriggerConstantContract: full Transaction (RefBlockBytes/RefBlockHash/Expiration), exact Txid, Logs, InternalTransactions, ConstantResult.
 		wResp, err := wallet.TriggerConstantContract(context.Background(), req)
 		if err != nil {
 			t.Fatalf("Wallet.TriggerConstantContract: %v", err)
 		}
+		wantRaw, _ := proto.Marshal(wResp.GetTransaction().GetRawData())
+		wantTxID := common.Sha256(wantRaw)
 		if !wResp.GetResult().GetResult() || wResp.GetResult().GetCode() != apipb.Return_SUCCESS ||
-			wResp.GetTransaction() == nil || len(wResp.GetTxid()) != 32 || len(wResp.GetConstantResult()) != 1 {
-			t.Fatalf("Wallet.TriggerConstantContract = %+v", wResp)
+			wResp.GetTransaction() == nil || !bytes.Equal(wResp.GetTxid(), wantTxID[:]) ||
+			len(wResp.GetTransaction().GetRawData().GetRefBlockBytes()) != 2 ||
+			len(wResp.GetTransaction().GetRawData().GetRefBlockHash()) != 8 ||
+			wResp.GetTransaction().GetRawData().GetExpiration() <= 0 ||
+			len(wResp.GetConstantResult()) != 1 || len(wResp.GetLogs()) != 1 || len(wResp.GetInternalTransactions()) != 1 {
+			t.Fatalf("Wallet.TriggerConstantContract incomplete: %+v", wResp)
 		}
 		if backend.lastCallOpts.CallValue != 1234 || backend.lastCallOpts.TokenID != 1000007 || backend.lastCallOpts.CallTokenValue != 5678 {
 			t.Fatalf("Wallet.TriggerConstantContract opts = %+v", backend.lastCallOpts)
@@ -355,11 +407,28 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 			t.Fatalf("Solidity.TriggerConstantContract: %v", err)
 		}
 		if !sResp.GetResult().GetResult() || sResp.GetResult().GetCode() != apipb.Return_SUCCESS ||
-			sResp.GetTransaction() == nil || len(sResp.GetTxid()) != 32 || len(sResp.GetConstantResult()) != 1 {
+			sResp.GetTransaction() == nil || len(sResp.GetTxid()) != 32 ||
+			len(sResp.GetTransaction().GetRawData().GetRefBlockBytes()) != 2 ||
+			len(sResp.GetConstantResult()) != 1 || len(sResp.GetLogs()) != 1 || len(sResp.GetInternalTransactions()) != 1 {
 			t.Fatalf("Solidity.TriggerConstantContract = %+v", sResp)
 		}
 		if backend.lastCallOpts.CallValue != 1234 || backend.lastCallOpts.TokenID != 1000007 || backend.lastCallOpts.CallTokenValue != 5678 {
 			t.Fatalf("Solidity.TriggerConstantContract opts = %+v", backend.lastCallOpts)
+		}
+
+		// Deployment simulation (empty ContractAddress, non-empty Data) routes zero address.
+		deployReq := &contractpb.TriggerSmartContract{OwnerAddress: owner, Data: []byte{0x60, 0x00, 0x60, 0x00, 0xf3}}
+		if _, err := wallet.TriggerConstantContract(context.Background(), deployReq); err != nil {
+			t.Fatalf("deploy TriggerConstantContract: %v", err)
+		}
+		if backend.lastConstantContract != (common.Address{}) {
+			t.Fatalf("deploy TriggerConstantContract contract = %x, want zero", backend.lastConstantContract)
+		}
+		if est, err := wallet.EstimateEnergy(context.Background(), deployReq); err != nil || est.GetEnergyRequired() != 42000 {
+			t.Fatalf("deploy EstimateEnergy = %+v, %v", est, err)
+		}
+		if backend.lastEstimateContract != (common.Address{}) {
+			t.Fatalf("deploy EstimateEnergy contract = %x, want zero", backend.lastEstimateContract)
 		}
 
 		// TriggerContract + EstimateEnergy (Full & Solidity) also forward options.
@@ -385,21 +454,111 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 			t.Fatalf("Solidity.EstimateEnergy opts = %+v", backend.lastCallOpts)
 		}
 
-		// Error mapping: validation vs VM execution vs other (never SIGERROR!).
-		backend.constantErr = errors.New("No contract or not a valid smart contract")
-		wValErr, _ := wallet.TriggerConstantContract(context.Background(), req)
-		if wValErr.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR {
-			t.Fatalf("validation error code = %v, want CONTRACT_VALIDATE_ERROR", wValErr.GetResult().GetCode())
+		// Java-tron REVERT semantics: retains Transaction (Ret: FAILED/REVERT), Txid, ConstantResult,
+		// EnergyUsed, Logs, InternalTransactions, and outer Result{true, SUCCESS, "REVERT opcode executed"}.
+		revertPayload := []byte{0xde, 0xad, 0xbe, 0xef}
+		backend.constantResult = &tronapi.TriggerResult{
+			Result:               revertPayload,
+			EnergyUsed:           333,
+			EnergyPenalty:        11,
+			Reverted:             true,
+			RuntimeError:         "REVERT opcode executed",
+			Transaction:          proto.Clone(simTx).(*corepb.Transaction),
+			Logs:                 simLogs,
+			InternalTransactions: simITxs,
+		}
+		backend.constantAt = &tronapi.TriggerResult{
+			Result:               revertPayload,
+			EnergyUsed:           444,
+			EnergyPenalty:        12,
+			Reverted:             true,
+			RuntimeError:         "REVERT opcode executed",
+			Transaction:          proto.Clone(simTx).(*corepb.Transaction),
+			Logs:                 simLogs,
+			InternalTransactions: simITxs,
 		}
 		backend.constantErr = fmt.Errorf("tvm: %w", vm.ErrExecutionReverted)
-		wExeErr, _ := wallet.TriggerConstantContract(context.Background(), req)
-		if wExeErr.GetResult().GetCode() != apipb.Return_CONTRACT_EXE_ERROR {
-			t.Fatalf("vm revert code = %v, want CONTRACT_EXE_ERROR", wExeErr.GetResult().GetCode())
-		}
 		backend.constantAtErr = vm.ErrExecutionReverted
-		sExeErr, _ := solid.TriggerConstantContract(context.Background(), req)
-		if sExeErr.GetResult().GetCode() != apipb.Return_CONTRACT_EXE_ERROR {
-			t.Fatalf("solidity vm revert code = %v, want CONTRACT_EXE_ERROR", sExeErr.GetResult().GetCode())
+		backend.triggerErr = vm.ErrExecutionReverted
+
+		for _, tc := range []struct {
+			name string
+			call func() (*apipb.TransactionExtention, error)
+		}{
+			{"Wallet.TriggerConstantContract", func() (*apipb.TransactionExtention, error) {
+				return wallet.TriggerConstantContract(context.Background(), req)
+			}},
+			{"Solidity.TriggerConstantContract", func() (*apipb.TransactionExtention, error) {
+				return solid.TriggerConstantContract(context.Background(), req)
+			}},
+			{"Wallet.TriggerContract", func() (*apipb.TransactionExtention, error) { return wallet.TriggerContract(context.Background(), req) }},
+		} {
+			resp, err := tc.call()
+			if err != nil {
+				t.Fatalf("%s revert returned gRPC error %v, want TransactionExtention", tc.name, err)
+			}
+			if !resp.GetResult().GetResult() || resp.GetResult().GetCode() != apipb.Return_SUCCESS ||
+				string(resp.GetResult().GetMessage()) != "REVERT opcode executed" {
+				t.Fatalf("%s revert result = %+v, want {true, SUCCESS, 'REVERT opcode executed'}", tc.name, resp.GetResult())
+			}
+			if resp.GetTransaction() == nil || len(resp.GetTxid()) != 32 ||
+				len(resp.GetTransaction().GetRet()) == 0 ||
+				resp.GetTransaction().GetRet()[0].GetRet() != corepb.Transaction_Result_FAILED ||
+				resp.GetTransaction().GetRet()[0].GetContractRet() != corepb.Transaction_Result_REVERT {
+				t.Fatalf("%s revert tx/ret = %+v, txid=%x", tc.name, resp.GetTransaction(), resp.GetTxid())
+			}
+			if len(resp.GetConstantResult()) != 1 || !bytes.Equal(resp.GetConstantResult()[0], revertPayload) {
+				t.Fatalf("%s revert constant_result = %x, want %x", tc.name, resp.GetConstantResult(), revertPayload)
+			}
+		}
+
+		// Non-REVERT errors: validation -> CONTRACT_VALIDATE_ERROR, VM error -> CONTRACT_EXE_ERROR,
+		// and TriggerContract returns TransactionExtention (NEVER transport codes.Internal).
+		backend.constantResult = nil
+		backend.constantAt = nil
+		backend.constantErr = errors.New("No contract or not a valid smart contract")
+		wValErr, err := wallet.TriggerConstantContract(context.Background(), req)
+		if err != nil || wValErr.GetResult().GetResult() || wValErr.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR {
+			t.Fatalf("validation error = (%+v, %v), want CONTRACT_VALIDATE_ERROR", wValErr, err)
+		}
+		backend.triggerErr = errors.New("No contract or not a valid smart contract")
+		tValErr, err := wallet.TriggerContract(context.Background(), req)
+		if err != nil || tValErr.GetResult().GetResult() || tValErr.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR {
+			t.Fatalf("TriggerContract validation error = (%+v, %v), want TransactionExtention(CONTRACT_VALIDATE_ERROR)", tValErr, err)
+		}
+		backend.constantErr = vm.ErrOutOfEnergy
+		wExeErr, err := wallet.TriggerConstantContract(context.Background(), req)
+		if err != nil || wExeErr.GetResult().GetResult() || wExeErr.GetResult().GetCode() != apipb.Return_CONTRACT_EXE_ERROR {
+			t.Fatalf("out-of-energy = (%+v, %v), want CONTRACT_EXE_ERROR", wExeErr, err)
+		}
+		backend.constantAtErr = vm.ErrOutOfEnergy
+		sExeErr, err := solid.TriggerConstantContract(context.Background(), req)
+		if err != nil || sExeErr.GetResult().GetResult() || sExeErr.GetResult().GetCode() != apipb.Return_CONTRACT_EXE_ERROR {
+			t.Fatalf("solidity out-of-energy = (%+v, %v), want CONTRACT_EXE_ERROR", sExeErr, err)
+		}
+		backend.triggerErr = vm.ErrOutOfEnergy
+		tExeErr, err := wallet.TriggerContract(context.Background(), req)
+		if err != nil || tExeErr.GetResult().GetResult() || tExeErr.GetResult().GetCode() != apipb.Return_CONTRACT_EXE_ERROR {
+			t.Fatalf("TriggerContract out-of-energy = (%+v, %v), want TransactionExtention(CONTRACT_EXE_ERROR)", tExeErr, err)
+		}
+	})
+
+	t.Run("GetAssetIssueListByName-duplicate-names", func(t *testing.T) {
+		backend := &testBackend{
+			assets: []*contractpb.AssetIssueContract{
+				{Id: "1000001", Name: []byte("DUP"), TotalSupply: 10},
+				{Id: "1000002", Name: []byte("OTHER"), TotalSupply: 20},
+				{Id: "1000003", Name: []byte("DUP"), TotalSupply: 30},
+			},
+		}
+		conn, _ := startLiveGRPCServer(t, backend, grpcapi.ServerOptions{})
+		wallet := apipb.NewWalletClient(conn)
+		list, err := wallet.GetAssetIssueListByName(context.Background(), &apipb.BytesMessage{Value: []byte("DUP")})
+		if err != nil {
+			t.Fatalf("GetAssetIssueListByName: %v", err)
+		}
+		if len(list.GetAssetIssue()) != 2 || list.GetAssetIssue()[0].GetId() != "1000001" || list.GetAssetIssue()[1].GetId() != "1000003" {
+			t.Fatalf("GetAssetIssueListByName(DUP) = %+v, want both 1000001 and 1000003", list.GetAssetIssue())
 		}
 	})
 

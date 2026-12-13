@@ -1,9 +1,7 @@
 package tronapi
 
 import (
-	"encoding/json"
 	"net/http"
-	"strconv"
 
 	"github.com/tronprotocol/go-tron/common"
 )
@@ -590,18 +588,8 @@ func (api *API) getSolidTransactionReceiptByID(w http.ResponseWriter, r *http.Re
 }
 
 func (api *API) getSolidTxInfoByBlockNum(w http.ResponseWriter, r *http.Request) {
-	numStr := r.URL.Query().Get("num")
-	if numStr == "" {
-		var body struct {
-			Num int64 `json:"num"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
-			numStr = strconv.FormatInt(body.Num, 10)
-		}
-	}
-	num, err := strconv.ParseUint(numStr, 10, 64)
-	if err != nil {
-		http.Error(w, "invalid block number", http.StatusBadRequest)
+	num, visible, ok := parseBlockNumRequest(w, r)
+	if !ok {
 		return
 	}
 	boundNum, ok := resolveBound(w, api.solidBoundNum)
@@ -613,7 +601,7 @@ func (api *API) getSolidTxInfoByBlockNum(w http.ResponseWriter, r *http.Request)
 		w.Write([]byte("[]"))
 		return
 	}
-	api.writeTransactionInfoByBlockNum(w, num)
+	api.writeTransactionInfoByBlockNumVisible(w, num, visible)
 }
 
 // --- PBFT-block variants ---
@@ -690,18 +678,8 @@ func (api *API) getPbftTransactionReceiptByID(w http.ResponseWriter, r *http.Req
 }
 
 func (api *API) getPbftTxInfoByBlockNum(w http.ResponseWriter, r *http.Request) {
-	numStr := r.URL.Query().Get("num")
-	if numStr == "" {
-		var body struct {
-			Num int64 `json:"num"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
-			numStr = strconv.FormatInt(body.Num, 10)
-		}
-	}
-	num, err := strconv.ParseUint(numStr, 10, 64)
-	if err != nil {
-		http.Error(w, "invalid block number", http.StatusBadRequest)
+	num, visible, ok := parseBlockNumRequest(w, r)
+	if !ok {
 		return
 	}
 	boundNum, ok := resolveBound(w, api.pbftBoundNum)
@@ -713,7 +691,7 @@ func (api *API) getPbftTxInfoByBlockNum(w http.ResponseWriter, r *http.Request) 
 		w.Write([]byte("[]"))
 		return
 	}
-	api.writeTransactionInfoByBlockNum(w, num)
+	api.writeTransactionInfoByBlockNumVisible(w, num, visible)
 }
 
 func (api *API) handleGetBlockByIDAtBound(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc, _ string) {
@@ -738,34 +716,20 @@ func (api *API) handleGetBlockByIDAtBound(w http.ResponseWriter, r *http.Request
 }
 
 func (api *API) handleGetBlockByLimitNextAtBound(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc, _ string) {
-	var body struct {
-		StartNum int64 `json:"startNum"`
-		EndNum   int64 `json:"endNum"`
-		Visible  bool  `json:"visible"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
-		return
-	}
-	visible := body.Visible || r.URL.Query().Get("visible") == "true"
-	if body.StartNum < 0 || body.EndNum < 0 {
-		http.Error(w, "invalid block range", http.StatusBadRequest)
-		return
-	}
-	if body.EndNum <= body.StartNum {
-		http.Error(w, "invalid block range", http.StatusBadRequest)
+	rawStart, rawEnd, visible, ok := parseBlockRangeRequest(w, r)
+	if !ok {
 		return
 	}
 	boundNum, ok := resolveBound(w, boundFn)
 	if !ok {
 		return
 	}
-	startNum := uint64(body.StartNum)
+	startNum := uint64(rawStart)
 	if startNum > boundNum {
 		writeBlockListJSONVisible(w, nil, visible)
 		return
 	}
-	endNum := uint64(body.EndNum)
+	endNum := uint64(rawEnd)
 	if boundNum < ^uint64(0) && endNum > boundNum+1 {
 		endNum = boundNum + 1
 	}

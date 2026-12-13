@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -19,6 +20,7 @@ import (
 	apipb "github.com/tronprotocol/go-tron/proto/api"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"github.com/tronprotocol/go-tron/vm"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 )
@@ -320,6 +322,82 @@ func TestHTTP_BroadcastTransactionStructuredRawDataAndPQAndMaxBytes(t *testing.T
 		t.Fatalf("pq_auth_sig not preserved on broadcast: %+v", stub.lastBroadcastTx)
 	}
 
+	// (a3) Structured SetAccountIdContract with visible=true (UTF-8 account_id, no raw_data_hex).
+	setAcctAny, _ := anypb.New(&contractpb.SetAccountIdContract{
+		OwnerAddress: owner.Bytes(),
+		AccountId:    []byte("alice_acct_id"),
+	})
+	setAcctTx := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Contract:   []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_SetAccountIdContract, Parameter: setAcctAny}},
+			Timestamp:  1700000000000,
+			Expiration: 1700000060000,
+		},
+	}
+	wantSetAcctHash := types.NewTransactionFromPB(setAcctTx).Hash().Hex()
+	structuredSetAcct := fmt.Sprintf(`{
+		"raw_data": {
+			"contract": [{
+				"type": "SetAccountIdContract",
+				"parameter": {
+					"type_url": "type.googleapis.com/protocol.SetAccountIdContract",
+					"value": {"owner_address": "%s", "account_id": "alice_acct_id"}
+				}
+			}],
+			"timestamp": 1700000000000,
+			"expiration": 1700000060000
+		},
+		"visible": true
+	}`, crypto.AddressToBase58(owner))
+	resSetAcct := postJSON(t, srv.URL+"/wallet/broadcasttransaction", structuredSetAcct)
+	if resSetAcct["result"] != true || resSetAcct["txid"] != wantSetAcctHash {
+		t.Fatalf("structured SetAccountIdContract visible=true = %+v, want txid=%s", resSetAcct, wantSetAcctHash)
+	}
+
+	// (a4) Structured ProposalCreateContract with TRON map array parameters (no raw_data_hex).
+	propAny, _ := anypb.New(&contractpb.ProposalCreateContract{
+		OwnerAddress: owner.Bytes(),
+		Parameters:   map[int64]int64{19: 259200000, 0: 100000},
+	})
+	propTx := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Contract:   []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_ProposalCreateContract, Parameter: propAny}},
+			Timestamp:  1700000000000,
+			Expiration: 1700000060000,
+		},
+	}
+	structuredProp := fmt.Sprintf(`{
+		"raw_data": {
+			"contract": [{
+				"type": "ProposalCreateContract",
+				"parameter": {
+					"type_url": "type.googleapis.com/protocol.ProposalCreateContract",
+					"value": {
+						"owner_address": "%s",
+						"parameters": [{"key": 19, "value": 259200000}, {"key": 0, "value": 100000}]
+					}
+				}
+			}],
+			"timestamp": 1700000000000,
+			"expiration": 1700000060000
+		},
+		"visible": true
+	}`, crypto.AddressToBase58(owner))
+	resProp := postJSON(t, srv.URL+"/wallet/broadcasttransaction", structuredProp)
+	if resProp["result"] != true {
+		t.Fatalf("structured ProposalCreateContract broadcast = %+v", resProp)
+	}
+	if stub.lastBroadcastTx == nil || len(stub.lastBroadcastTx.Proto().GetRawData().GetContract()) != 1 {
+		t.Fatalf("ProposalCreateContract not decoded into tx")
+	}
+	var decodedProp contractpb.ProposalCreateContract
+	if err := stub.lastBroadcastTx.Proto().GetRawData().GetContract()[0].GetParameter().UnmarshalTo(&decodedProp); err != nil {
+		t.Fatalf("unmarshal decoded ProposalCreateContract: %v", err)
+	}
+	if !bytes.Equal(decodedProp.OwnerAddress, owner.Bytes()) || decodedProp.Parameters[19] != 259200000 || decodedProp.Parameters[0] != 100000 {
+		t.Fatalf("decoded ProposalCreateContract = %+v, want %+v", &decodedProp, propTx)
+	}
+
 	// (b) raw_data_hex only.
 	resHexOnly := postJSON(t, srv.URL+"/wallet/broadcasttransaction", fmt.Sprintf(`{"raw_data_hex":"%s","signature":["%s"]}`, rawHex, sigHex))
 	if resHexOnly["result"] != true || resHexOnly["txid"] != wantHash {
@@ -485,32 +563,54 @@ func TestHTTP_AccountNetAndResourceTRONJSONAndAbsent(t *testing.T) {
 	}
 }
 
-// API-13: /wallet/getassetissuelistbyname streams TRON JSON (hex/Base58 + UTF-8 + int64_as_string, zero Base64).
+// API-13: /wallet/getassetissuelistbyname returns all duplicate-name matches in TRON JSON (hex/Base58 + UTF-8 + int64_as_string).
 func TestHTTP_GetAssetIssueListByNameTRONJSON(t *testing.T) {
-	owner := common.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x55}, 20)...))
+	owner1 := common.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x55}, 20)...))
+	owner2 := common.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x66}, 20)...))
 	stub := &auditHTTPStub{
-		assetByName: &contractpb.AssetIssueContract{
-			Id:           "1000009",
-			OwnerAddress: owner.Bytes(),
-			Name:         []byte("SunToken"),
-			Abbr:         []byte("SUN"),
-			TotalSupply:  1000000000,
+		assets: []*contractpb.AssetIssueContract{
+			{
+				Id:           "1000009",
+				OwnerAddress: owner1.Bytes(),
+				Name:         []byte("SunToken"),
+				Abbr:         []byte("SUN"),
+				TotalSupply:  1000000000,
+			},
+			{
+				Id:           "1000010",
+				OwnerAddress: owner2.Bytes(),
+				Name:         []byte("OtherToken"),
+				Abbr:         []byte("OTH"),
+				TotalSupply:  500,
+			},
+			{
+				Id:           "1000011",
+				OwnerAddress: owner2.Bytes(),
+				Name:         []byte("SunToken"),
+				Abbr:         []byte("SUN2"),
+				TotalSupply:  2000000000,
+			},
 		},
 	}
 	srv := newSolidTestServer(t, stub)
 	defer srv.Close()
 
-	// visible=false: hex owner_address and hex name, numeric total_supply.
+	// visible=false: hex owner_address and hex name, numeric total_supply, BOTH duplicate-name matches returned.
 	resFalse := postJSON(t, srv.URL+"/wallet/getassetissuelistbyname", `{"value":"53756e546f6b656e","visible":false}`)
 	arrFalse := resFalse["assetIssue"].([]any)
+	if len(arrFalse) != 2 {
+		t.Fatalf("visible=false assetIssue len = %d, want 2: %+v", len(arrFalse), arrFalse)
+	}
 	itemFalse := arrFalse[0].(map[string]any)
-	if itemFalse["owner_address"] != hex.EncodeToString(owner.Bytes()) ||
+	itemFalse2 := arrFalse[1].(map[string]any)
+	if itemFalse["owner_address"] != hex.EncodeToString(owner1.Bytes()) ||
 		itemFalse["name"] != hex.EncodeToString([]byte("SunToken")) ||
-		itemFalse["total_supply"] != float64(1000000000) {
-		t.Fatalf("visible=false assetIssue = %+v", itemFalse)
+		itemFalse["total_supply"] != float64(1000000000) ||
+		itemFalse2["id"] != "1000011" {
+		t.Fatalf("visible=false assetIssue = %+v", arrFalse)
 	}
 
-	// GET visible=true + int64_as_string=true: Base58Check owner_address, UTF-8 name, quoted int64.
+	// GET visible=true + int64_as_string=true: Base58Check owner_address, UTF-8 name, quoted int64, BOTH matches returned.
 	getResp, err := http.Get(srv.URL + "/wallet/getassetissuelistbyname?value=SunToken&visible=true&int64_as_string=true")
 	if err != nil {
 		t.Fatalf("GET getassetissuelistbyname: %v", err)
@@ -521,11 +621,17 @@ func TestHTTP_GetAssetIssueListByNameTRONJSON(t *testing.T) {
 	}
 	getResp.Body.Close()
 	arrTrue := resTrue["assetIssue"].([]any)
+	if len(arrTrue) != 2 {
+		t.Fatalf("visible=true assetIssue len = %d, want 2: %+v", len(arrTrue), arrTrue)
+	}
 	itemTrue := arrTrue[0].(map[string]any)
-	if itemTrue["owner_address"] != crypto.AddressToBase58(owner) ||
+	itemTrue2 := arrTrue[1].(map[string]any)
+	if itemTrue["owner_address"] != crypto.AddressToBase58(owner1) ||
 		itemTrue["name"] != "SunToken" ||
-		itemTrue["total_supply"] != "1000000000" {
-		t.Fatalf("visible=true assetIssue = %+v", itemTrue)
+		itemTrue["total_supply"] != "1000000000" ||
+		itemTrue2["owner_address"] != crypto.AddressToBase58(owner2) ||
+		itemTrue2["total_supply"] != "2000000000" {
+		t.Fatalf("visible=true assetIssue = %+v", arrTrue)
 	}
 }
 
@@ -610,6 +716,88 @@ func TestHTTP_VisiblePropagationTxBuildersAndBlockReads(t *testing.T) {
 			}
 		}
 	}
+
+	// Direct httptest.NewRequest with nil Body on GET query-param handlers must NOT panic and must return 200.
+	api := tronapi.NewAPI(stub)
+	mux := http.NewServeMux()
+	api.RegisterRoutes(mux)
+	getPaths := []string{
+		"/wallet/getblockbynum?num=10",
+		"/wallet/getblockbynum?num=10&visible=true",
+		"/wallet/getblockbyid?value=" + blk.Hash().Hex() + "&visible=true",
+		"/wallet/getblockbylimitnext?startNum=10&endNum=11&visible=true",
+		"/walletsolidity/getblockbylimitnext?startNum=10&endNum=11&visible=true",
+		"/walletpbft/getblockbylimitnext?startNum=10&endNum=11&visible=true",
+		"/wallet/getpaginatedproposallist?offset=0&limit=5",
+		"/wallet/getpaginatedassetissuelist?offset=0&limit=5&visible=true",
+		"/wallet/getpaginatedexchangelist?offset=0&limit=5&visible=true",
+		"/wallet/gettransactioninfobyblocknum?num=10&visible=true",
+	}
+	for _, p := range getPaths {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		req.Body = nil
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s (nil body) status = %d, body = %s", p, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// API-04 / API-16 / API-28: HTTP triggerconstantcontract & triggersmartcontract preserve empty constant_result [""],
+// simulated transaction, REVERT result semantics, and empty contract_address deployment simulation.
+func TestHTTP_TriggerConstantAndSmartContractParity(t *testing.T) {
+	owner := common.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x11}, 20)...))
+	contract := common.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x22}, 20)...))
+	simTx := sampleTransferTx(owner, contract, 0)
+	simTx.Ret = []*corepb.Transaction_Result{{Ret: corepb.Transaction_Result_FAILED, ContractRet: corepb.Transaction_Result_REVERT}}
+	stub := &stubBackend{
+		triggerResult: &tronapi.TriggerResult{
+			Result:        []byte{}, // 0-byte result must serialize as [""]
+			EnergyUsed:    777,
+			EnergyPenalty: 12,
+			Transaction:   simTx,
+			Reverted:      true,
+			RuntimeError:  "REVERT opcode executed",
+		},
+		triggerErr: vm.ErrExecutionReverted,
+	}
+	srv := newTestServer(t, stub)
+	defer srv.Close()
+
+	// triggerconstantcontract on REVERT with empty output: result.result=true, constant_result=[""], transaction present with visible=true.
+	res := postJSON(t, srv.URL+"/wallet/triggerconstantcontract", fmt.Sprintf(
+		`{"owner_address":"%s","contract_address":"%s","data":"6000","visible":true}`,
+		crypto.AddressToBase58(owner), crypto.AddressToBase58(contract),
+	))
+	resObj := res["result"].(map[string]any)
+	if resObj["result"] != true || resObj["message"] != hex.EncodeToString([]byte("REVERT opcode executed")) {
+		t.Fatalf("REVERT triggerconstantcontract result = %+v", resObj)
+	}
+	cr, ok := res["constant_result"].([]any)
+	if !ok || len(cr) != 1 || cr[0] != "" {
+		t.Fatalf("REVERT constant_result = %#v, want [\"\"]", res["constant_result"])
+	}
+	txObj, ok := res["transaction"].(map[string]any)
+	if !ok || txObj["visible"] != true {
+		t.Fatalf("REVERT transaction missing/not visible: %+v", res["transaction"])
+	}
+
+	// Empty contract_address with non-empty data succeeds on both triggerconstantcontract and estimateenergy (deployment simulation).
+	stub.triggerErr = nil
+	stub.triggerResult.Reverted = false
+	deployConst := postJSON(t, srv.URL+"/wallet/triggerconstantcontract", fmt.Sprintf(
+		`{"owner_address":"%x","data":"60006000f3"}`, owner.Bytes(),
+	))
+	if deployConst["result"].(map[string]any)["result"] != true {
+		t.Fatalf("deploy triggerconstantcontract = %+v", deployConst)
+	}
+	deployEst := postJSON(t, srv.URL+"/wallet/estimateenergy", fmt.Sprintf(
+		`{"owner_address":"%x","data":"60006000f3"}`, owner.Bytes(),
+	))
+	if deployEst["result"].(map[string]any)["result"] != true {
+		t.Fatalf("deploy estimateenergy = %+v", deployEst)
+	}
 }
 
 // API-44: Streaming TRON JSON equivalence across TransactionInfo, AssetIssue, Exchange, and Block lists.
@@ -619,10 +807,10 @@ func TestHTTP_StreamingListEndpointsGoldenEquivalence(t *testing.T) {
 	witness := common.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x33}, 20)...))
 
 	txInfo := &corepb.TransactionInfo{
-		Id:             bytes.Repeat([]byte{0xaa}, 32),
-		Fee:            12345,
-		BlockNumber:    99,
-		BlockTimeStamp: 1700000000000,
+		Id:              bytes.Repeat([]byte{0xaa}, 32),
+		Fee:             12345,
+		BlockNumber:     99,
+		BlockTimeStamp:  1700000000000,
 		ContractAddress: owner.Bytes(),
 		Receipt: &corepb.ResourceReceipt{
 			EnergyUsage:      500,
@@ -689,6 +877,37 @@ func TestHTTP_StreamingListEndpointsGoldenEquivalence(t *testing.T) {
 		t.Fatalf("listexchanges unexpected output: %+v", exItem)
 	}
 
+	// Verify visible=true propagates on ALL migrated streaming list endpoints.
+	ownerB58 := crypto.AddressToBase58(owner)
+	visInfoResp, err := http.Get(srv.URL + "/wallet/gettransactioninfobyblocknum?num=99&visible=true")
+	if err != nil {
+		t.Fatalf("GET gettransactioninfobyblocknum visible=true: %v", err)
+	}
+	visInfoRaw, _ := io.ReadAll(visInfoResp.Body)
+	visInfoResp.Body.Close()
+	if !strings.Contains(string(visInfoRaw), ownerB58) {
+		t.Fatalf("gettransactioninfobyblocknum visible=true missing Base58 %s: %s", ownerB58, visInfoRaw)
+	}
+	for _, tc := range []struct {
+		url      string
+		wantText string
+	}{
+		{"/wallet/getassetissuelist?visible=true", `"Gold"`},
+		{"/wallet/getpaginatedassetissuelist?offset=0&limit=10&visible=true", `"Gold"`},
+		{"/wallet/listexchanges?visible=true", ownerB58},
+		{"/wallet/getpaginatedexchangelist?offset=0&limit=10&visible=true", ownerB58},
+	} {
+		r, err := http.Get(srv.URL + tc.url)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.url, err)
+		}
+		b, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		if r.StatusCode != http.StatusOK || !strings.Contains(string(b), ownerB58) || !strings.Contains(string(b), tc.wantText) {
+			t.Fatalf("GET %s status=%d missing %s/%s: %s", tc.url, r.StatusCode, ownerB58, tc.wantText, b)
+		}
+	}
+
 	// Verify multi-block writeBlockList streaming produces valid JSON with 2 blocks.
 	resp, err = http.Post(srv.URL+"/wallet/getblockbylimitnext", "application/json", strings.NewReader(`{"startNum":10,"endNum":12}`))
 	if err != nil {
@@ -701,6 +920,95 @@ func TestHTTP_StreamingListEndpointsGoldenEquivalence(t *testing.T) {
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Block) != 2 {
 		t.Fatalf("writeBlockList decoded %d blocks (err=%v): %s", len(parsed.Block), err, raw)
+	}
+}
+
+type chunkRecordingWriter struct {
+	header      http.Header
+	status      int
+	writeCalls  int
+	maxChunk    int
+	totalBytes  int
+	failOnWrite int // 1-indexed write call to fail; 0 = never fail
+	buf         bytes.Buffer
+	captureBody bool
+}
+
+func (w *chunkRecordingWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *chunkRecordingWriter) WriteHeader(code int) { w.status = code }
+
+func (w *chunkRecordingWriter) Write(p []byte) (int, error) {
+	w.writeCalls++
+	if w.failOnWrite > 0 && w.writeCalls == w.failOnWrite {
+		return 0, errors.New("simulated client disconnect")
+	}
+	if len(p) > w.maxChunk {
+		w.maxChunk = len(p)
+	}
+	w.totalBytes += len(p)
+	if w.captureBody {
+		w.buf.Write(p)
+	}
+	return len(p), nil
+}
+
+// API-44: Streaming chunk-bounded flushes and immediate early abort on write failure.
+func TestHTTP_StreamingChunkBoundedFlushAndEarlyAbortOnWriteError(t *testing.T) {
+	owner := common.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x11}, 20)...))
+	to := common.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x22}, 20)...))
+	witness := common.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x33}, 20)...))
+
+	blocks := make([]*types.Block, 100)
+	for i := range blocks {
+		txs := make([]*corepb.Transaction, 20)
+		for j := range txs {
+			txs[j] = sampleTransferTx(owner, to, int64(1000+j))
+		}
+		blocks[i] = types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:         int64(1000 + i),
+					Timestamp:      1700000000000 + int64(i)*3000,
+					WitnessAddress: witness.Bytes(),
+				},
+			},
+			Transactions: txs,
+		})
+	}
+	stub := &auditHTTPStub{rangeBlocks: blocks}
+	api := tronapi.NewAPI(stub)
+	mux := http.NewServeMux()
+	api.RegisterRoutes(mux)
+
+	// (a) Healthy stream emits multiple bounded chunks with maxChunk << totalBytes and valid JSON.
+	rec := &chunkRecordingWriter{captureBody: true}
+	req := httptest.NewRequest(http.MethodPost, "/wallet/getblockbylimitnext", strings.NewReader(`{"startNum":1000,"endNum":1100}`))
+	mux.ServeHTTP(rec, req)
+	if rec.writeCalls < 4 {
+		t.Fatalf("writeBlockList writeCalls = %d, want >= 4 bounded streaming flushes", rec.writeCalls)
+	}
+	if rec.maxChunk*3 >= rec.totalBytes {
+		t.Fatalf("writeBlockList maxChunk=%d not bounded well below totalBytes=%d", rec.maxChunk, rec.totalBytes)
+	}
+	var decoded struct {
+		Block []map[string]any `json:"block"`
+	}
+	if err := json.Unmarshal(rec.buf.Bytes(), &decoded); err != nil || len(decoded.Block) != 100 {
+		t.Fatalf("streamed JSON decode failed: err=%v blocks=%d", err, len(decoded.Block))
+	}
+
+	// (b) Write error on chunk #2 must immediately stop encoding/writing remaining blocks.
+	failRec := &chunkRecordingWriter{failOnWrite: 2}
+	req2 := httptest.NewRequest(http.MethodPost, "/wallet/getblockbylimitnext", strings.NewReader(`{"startNum":1000,"endNum":1100}`))
+	mux.ServeHTTP(failRec, req2)
+	if failRec.writeCalls != 2 {
+		t.Fatalf("writeBlockList continued writing after error: writeCalls = %d, want 2", failRec.writeCalls)
 	}
 }
 
@@ -737,10 +1045,10 @@ func BenchmarkWriteTransactionInfoByBlockNum(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		req := httptest.NewRequest(http.MethodGet, "/wallet/gettransactioninfobyblocknum?num=50000000", nil)
-		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			b.Fatalf("status=%d", rec.Code)
+		w := &chunkRecordingWriter{}
+		mux.ServeHTTP(w, req)
+		if w.totalBytes == 0 {
+			b.Fatalf("empty streaming response")
 		}
 	}
 }
@@ -776,10 +1084,10 @@ func BenchmarkWriteBlockList(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		req := httptest.NewRequest(http.MethodPost, "/wallet/getblockbylimitnext", bytes.NewReader(body))
-		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			b.Fatalf("status=%d", rec.Code)
+		w := &chunkRecordingWriter{}
+		mux.ServeHTTP(w, req)
+		if w.writeCalls < 4 || w.totalBytes == 0 {
+			b.Fatalf("expected chunked stream, got writes=%d bytes=%d", w.writeCalls, w.totalBytes)
 		}
 	}
 }

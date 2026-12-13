@@ -1,6 +1,7 @@
 package grpcapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -356,14 +357,17 @@ func (s *SolidityServer) GetAssetIssueListByName(_ context.Context, in *apipb.By
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "asset name required")
 	}
-	ac, err := s.backend.GetAssetIssueByNameAt(in.Value, s.solidNum())
+	all, err := s.backend.GetAssetIssueListAt(s.solidNum())
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	if ac == nil {
-		return &apipb.AssetIssueList{}, nil
+	var matches []*contractpb.AssetIssueContract
+	for _, asset := range all {
+		if asset != nil && bytes.Equal(asset.GetName(), in.Value) {
+			matches = append(matches, asset)
+		}
 	}
-	return &apipb.AssetIssueList{AssetIssue: []*contractpb.AssetIssueContract{ac}}, nil
+	return &apipb.AssetIssueList{AssetIssue: matches}, nil
 }
 
 func (s *SolidityServer) GetAssetIssueById(_ context.Context, in *apipb.BytesMessage) (*contractpb.AssetIssueContract, error) {
@@ -632,8 +636,8 @@ func (s *SolidityServer) TriggerConstantContract(_ context.Context, in *contract
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	contract := common.BytesToAddress(in.ContractAddress)
-	result, err := s.backend.TriggerConstantContractWithOptionsAt(owner, contract, in.Data, triggerCallOptionsFromPB(in, 30_000_000), s.solidNum())
-	return buildTriggerConstantExtention(in, result, err), nil
+	result, err := s.backend.TriggerConstantContractWithOptionsAt(owner, contract, in.Data, triggerCallOptionsFromPB(in, 0), s.solidNum())
+	return buildTriggerConstantExtention(in, nil, result, err), nil
 }
 
 func (s *SolidityServer) EstimateEnergy(_ context.Context, in *contractpb.TriggerSmartContract) (*apipb.EstimateEnergyMessage, error) {

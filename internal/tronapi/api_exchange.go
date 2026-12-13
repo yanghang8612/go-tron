@@ -23,6 +23,7 @@ func (api *API) getExchangeByID(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) handleListExchanges(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
+	visible := parseRequestVisible(r)
 	var (
 		exchanges []*corepb.Exchange
 		err       error
@@ -40,17 +41,20 @@ func (api *API) handleListExchanges(w http.ResponseWriter, r *http.Request, boun
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	responseTronJSON(w).writeWrappedMessageArray(w, "exchanges", len(exchanges), func(i int) proto.Message {
+	responseTronJSON(w).withVisible(visible).writeWrappedMessageArray(w, "exchanges", len(exchanges), func(i int) proto.Message {
 		return exchanges[i]
 	})
 }
 
 func (api *API) handleGetExchangeByID(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	idStr := r.URL.Query().Get("id")
-	if idStr == "" {
-		idStr = r.URL.Query().Get("value")
+	idStr := ""
+	if r != nil && r.URL != nil {
+		idStr = r.URL.Query().Get("id")
+		if idStr == "" {
+			idStr = r.URL.Query().Get("value")
+		}
 	}
-	if idStr == "" {
+	if idStr == "" && hasRequestBody(r) {
 		var body struct {
 			ID    int64  `json:"id"`
 			Value string `json:"value"`
@@ -91,62 +95,28 @@ func (api *API) handleGetExchangeByID(w http.ResponseWriter, r *http.Request, bo
 }
 
 func (api *API) handleGetPaginatedExchangeList(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	var body struct {
-		Offset int `json:"offset"`
-		Limit  int `json:"limit"`
-	}
-	if r.Method == http.MethodGet {
-		if v := r.URL.Query().Get("offset"); v != "" {
-			offset, err := strconv.Atoi(v)
-			if err != nil {
-				http.Error(w, "invalid offset", http.StatusBadRequest)
-				return
-			}
-			body.Offset = offset
-		}
-		if v := r.URL.Query().Get("limit"); v != "" {
-			limit, err := strconv.Atoi(v)
-			if err != nil {
-				http.Error(w, "invalid limit", http.StatusBadRequest)
-				return
-			}
-			body.Limit = limit
-		}
-	} else {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			http.Error(w, "invalid request", http.StatusBadRequest)
-			return
-		}
-	}
-	if body.Offset < 0 {
-		http.Error(w, "invalid offset", http.StatusBadRequest)
+	offset, limit, visible, ok := parsePaginatedRequest(w, r)
+	if !ok {
 		return
-	}
-	if body.Limit < 0 {
-		http.Error(w, "invalid limit", http.StatusBadRequest)
-		return
-	}
-	if body.Limit == 0 {
-		body.Limit = 20
 	}
 	var (
 		exchanges []*corepb.Exchange
 		err       error
 	)
 	if boundFn == nil {
-		exchanges, err = api.backend.ListExchangesPaginated(body.Offset, body.Limit)
+		exchanges, err = api.backend.ListExchangesPaginated(offset, limit)
 	} else {
 		blockNum, ok := resolveBound(w, boundFn)
 		if !ok {
 			return
 		}
-		exchanges, err = api.backend.ListExchangesPaginatedAt(body.Offset, body.Limit, blockNum)
+		exchanges, err = api.backend.ListExchangesPaginatedAt(offset, limit, blockNum)
 	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	responseTronJSON(w).writeWrappedMessageArray(w, "exchanges", len(exchanges), func(i int) proto.Message {
+	responseTronJSON(w).withVisible(visible).writeWrappedMessageArray(w, "exchanges", len(exchanges), func(i int) proto.Message {
 		return exchanges[i]
 	})
 }

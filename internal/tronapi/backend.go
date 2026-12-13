@@ -85,9 +85,14 @@ type HistoryBacklogInfo struct {
 }
 
 type TriggerResult struct {
-	Result        []byte `json:"result"`
-	EnergyUsed    int64  `json:"energy_used"`
-	EnergyPenalty int64  `json:"energy_penalty"`
+	Result               []byte                        `json:"result"`
+	EnergyUsed           int64                         `json:"energy_used"`
+	EnergyPenalty        int64                         `json:"energy_penalty"`
+	Transaction          *corepb.Transaction           `json:"transaction,omitempty"`
+	Reverted             bool                          `json:"-"`
+	RuntimeError         string                        `json:"-"`
+	Logs                 []*corepb.TransactionInfo_Log `json:"logs,omitempty"`
+	InternalTransactions []*corepb.InternalTransaction `json:"internal_transactions,omitempty"`
 }
 
 // ContractCallOptions carries optional TRX value, TRC10 token transfer, and

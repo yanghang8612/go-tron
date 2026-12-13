@@ -24,7 +24,7 @@ func TestTronAPIBoundHandlersUseArchiveBackends(t *testing.T) {
 		"handleGetAssetIssueByAccount":             {"GetAssetIssueByAccount", "GetAssetIssueByAccountAt"},
 		"handleGetAssetIssueByID":                  {"GetAssetIssueByID", "GetAssetIssueByIDAt"},
 		"handleGetAssetIssueByName":                {"GetAssetIssueByName", "GetAssetIssueByNameAt"},
-		"handleGetAssetIssueListByName":            {"GetAssetIssueByName", "GetAssetIssueByNameAt"},
+		"handleGetAssetIssueListByName":            {"GetAssetIssueList", "GetAssetIssueListAt"},
 		"handleGetAssetIssueList":                  {"GetAssetIssueList", "GetAssetIssueListAt"},
 		"handleGetBandwidthPrices":                 {"GetBandwidthPrices", "GetBandwidthPricesAt"},
 		"handleGetBrokerage":                       {"GetBrokerageInfo", "GetBrokerageInfoAt"},

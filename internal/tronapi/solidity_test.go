@@ -1345,7 +1345,11 @@ func (s *isolationStubBackend) GetAssetIssueListAt(blockNum uint64) ([]*contract
 	if s.assetAtErr != nil {
 		return nil, s.assetAtErr
 	}
-	return []*contractpb.AssetIssueContract{assetSentinel("bound-list", 11)}, nil
+	tok1 := assetSentinel("bound-tok-1", 50)
+	tok1.Name = []byte("TOKEN")
+	tok2 := assetSentinel("bound-tok-2", 60)
+	tok2.Name = []byte("TOKEN")
+	return []*contractpb.AssetIssueContract{assetSentinel("bound-list", 11), tok1, tok2}, nil
 }
 
 func (s *isolationStubBackend) GetAssetIssueListPaginated(offset, limit int) ([]*contractpb.AssetIssueContract, error) {
@@ -2862,14 +2866,14 @@ func assertAssetRoutesUseBound(t *testing.T, prefix string, stub *isolationStubB
 	if err := json.NewDecoder(resp.Body).Decode(&listByName); err != nil {
 		t.Fatal(err)
 	}
-	if len(listByName.AssetIssue) != 1 || listByName.AssetIssue[0].ID != "bound-name" || listByName.AssetIssue[0].TotalSupply != 99 {
-		t.Fatalf("asset list by name = %+v, want bound name sentinel", listByName.AssetIssue)
+	if len(listByName.AssetIssue) != 2 || listByName.AssetIssue[0].ID != "bound-tok-1" || listByName.AssetIssue[1].ID != "bound-tok-2" {
+		t.Fatalf("asset list by name = %+v, want both bound TOKEN assets", listByName.AssetIssue)
 	}
-	if stub.assetNameAtBlock != wantBlock {
-		t.Fatalf("GetAssetIssueByNameAt block after list-by-name = %d, want %d", stub.assetNameAtBlock, wantBlock)
+	if stub.assetListAtBlock != wantBlock {
+		t.Fatalf("GetAssetIssueListAt block after list-by-name = %d, want %d", stub.assetListAtBlock, wantBlock)
 	}
-	if stub.liveAssetNameCalls != 0 {
-		t.Fatalf("live GetAssetIssueByName called %d times after list-by-name, want 0", stub.liveAssetNameCalls)
+	if stub.liveAssetListCalls != 0 {
+		t.Fatalf("live GetAssetIssueList called %d times after list-by-name, want 0", stub.liveAssetListCalls)
 	}
 
 	resp, err = http.Get(prefix + "/getassetissuelist")
@@ -2889,7 +2893,7 @@ func assertAssetRoutesUseBound(t *testing.T, prefix string, stub *isolationStubB
 	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
 		t.Fatal(err)
 	}
-	if len(list.AssetIssue) != 1 || list.AssetIssue[0].ID != "bound-list" || list.AssetIssue[0].TotalSupply != 11 {
+	if len(list.AssetIssue) != 3 || list.AssetIssue[0].ID != "bound-list" || list.AssetIssue[0].TotalSupply != 11 {
 		t.Fatalf("asset list = %+v, want bound sentinel", list.AssetIssue)
 	}
 	if stub.assetListAtBlock != wantBlock {

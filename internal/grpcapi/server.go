@@ -1,6 +1,7 @@
 package grpcapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -963,14 +964,17 @@ func (s *Server) GetAssetIssueListByName(_ context.Context, in *apipb.BytesMessa
 	if in == nil || len(in.Value) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "asset name required")
 	}
-	ac, err := s.backend.GetAssetIssueByName(in.Value)
+	all, err := s.backend.GetAssetIssueList()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	if ac == nil {
-		return &apipb.AssetIssueList{}, nil
+	var matches []*contractpb.AssetIssueContract
+	for _, asset := range all {
+		if asset != nil && bytes.Equal(asset.GetName(), in.Value) {
+			matches = append(matches, asset)
+		}
 	}
-	return &apipb.AssetIssueList{AssetIssue: []*contractpb.AssetIssueContract{ac}}, nil
+	return &apipb.AssetIssueList{AssetIssue: matches}, nil
 }
 
 // GetAssetIssueByAccount returns the TRC10 token created by the given account.
@@ -1355,18 +1359,24 @@ func broadcastErrorCode(err error) apipb.ReturnResponseCode {
 	}
 	msg := strings.ToLower(err.Error())
 	switch {
-	case strings.Contains(msg, "already in pool") || strings.Contains(msg, "already exists") ||
-		strings.Contains(msg, "dup transaction") || strings.Contains(msg, "duplicate"):
-		return apipb.Return_DUP_TRANSACTION_ERROR
-	case strings.Contains(msg, "tapos"):
+	case strings.Contains(msg, "duplicate signer") || strings.Contains(msg, "signature") ||
+		strings.Contains(msg, "sigerror") || strings.Contains(msg, "permission") ||
+		strings.Contains(msg, "weight") || strings.Contains(msg, "recover signer") ||
+		strings.Contains(msg, "multi-sig"):
+		return apipb.Return_SIGERROR
+	case strings.Contains(msg, "tapos") ||
+		strings.Contains(msg, "ref_block_bytes/ref_block_hash") ||
+		strings.Contains(msg, "references unknown recent block") ||
+		strings.Contains(msg, "ref_block_hash diverges"):
 		return apipb.Return_TAPOS_ERROR
+	case strings.Contains(msg, "already in pool") || strings.Contains(msg, "already exists") ||
+		strings.Contains(msg, "dup transaction") || strings.Contains(msg, "duplicate transaction") ||
+		strings.Contains(msg, "duplicate tx"):
+		return apipb.Return_DUP_TRANSACTION_ERROR
 	case strings.Contains(msg, "expir"):
 		return apipb.Return_TRANSACTION_EXPIRATION_ERROR
 	case strings.Contains(msg, "too big") || strings.Contains(msg, "size exceed") || strings.Contains(msg, "max transaction size"):
 		return apipb.Return_TOO_BIG_TRANSACTION_ERROR
-	case strings.Contains(msg, "signature") || strings.Contains(msg, "sigerror") ||
-		strings.Contains(msg, "permission") || strings.Contains(msg, "weight"):
-		return apipb.Return_SIGERROR
 	case strings.Contains(msg, "bandwidth") || strings.Contains(msg, "net insufficient") || strings.Contains(msg, "resource insufficient"):
 		return apipb.Return_BANDWITH_ERROR
 	case strings.Contains(msg, "pool is full") || strings.Contains(msg, "server busy") || strings.Contains(msg, "too many pending"):
@@ -1585,6 +1595,7 @@ func constantCallErrorCode(err error) apipb.ReturnResponseCode {
 	switch {
 	case strings.Contains(msg, "no contract") || strings.Contains(msg, "contract not found") ||
 		strings.Contains(msg, "not a valid smart contract") || strings.Contains(msg, "smart contract is not exist") ||
+		strings.Contains(msg, "at least one of") ||
 		strings.Contains(msg, "validate") || strings.Contains(msg, "must be non-negative") ||
 		strings.Contains(msg, "invalid") || strings.Contains(msg, "token_id") ||
 		strings.Contains(msg, "call_value") || strings.Contains(msg, "call_token_value") ||
@@ -1601,33 +1612,84 @@ func constantCallErrorCode(err error) apipb.ReturnResponseCode {
 	}
 }
 
-func buildSimulatedTriggerTransaction(in *contractpb.TriggerSmartContract) (*corepb.Transaction, []byte) {
-	paramBytes, err := proto.Marshal(in)
-	if err != nil {
-		return nil, nil
-	}
-	tx := &corepb.Transaction{
-		RawData: &corepb.TransactionRaw{
-			Contract: []*corepb.Transaction_Contract{{
-				Type: corepb.Transaction_Contract_TriggerSmartContract,
-				Parameter: &anypb.Any{
-					TypeUrl: "type.googleapis.com/protocol.TriggerSmartContract",
-					Value:   paramBytes,
-				},
-			}},
-			Timestamp: time.Now().UnixMilli(),
-		},
-		Ret: []*corepb.Transaction_Result{{
-			ContractRet: corepb.Transaction_Result_SUCCESS,
-		}},
-	}
-	rawBytes, _ := proto.Marshal(tx.RawData)
-	txid := common.Sha256(rawBytes)
-	return tx, txid[:]
+func isTriggerRevert(result *tronapi.TriggerResult, err error) bool {
+	return (result != nil && result.Reverted) || errors.Is(err, vm.ErrExecutionReverted)
 }
 
-func buildTriggerConstantExtention(in *contractpb.TriggerSmartContract, result *tronapi.TriggerResult, err error) *apipb.TransactionExtention {
+func transactionHashBytes(tx *corepb.Transaction) []byte {
+	if tx == nil || tx.RawData == nil {
+		return nil
+	}
+	rawBytes, err := proto.Marshal(tx.RawData)
 	if err != nil {
+		return nil
+	}
+	h := common.Sha256(rawBytes)
+	return h[:]
+}
+
+func buildSimulatedTriggerTransaction(in *contractpb.TriggerSmartContract, headBlock *types.Block, isRevert bool) (*corepb.Transaction, []byte) {
+	var (
+		ct  corepb.Transaction_Contract_ContractType
+		msg proto.Message
+	)
+	if len(in.GetContractAddress()) == 0 {
+		ct = corepb.Transaction_Contract_CreateSmartContract
+		msg = &contractpb.CreateSmartContract{
+			OwnerAddress: in.GetOwnerAddress(),
+			NewContract: &contractpb.SmartContract{
+				OriginAddress:              in.GetOwnerAddress(),
+				Bytecode:                   in.GetData(),
+				CallValue:                  in.GetCallValue(),
+				ConsumeUserResourcePercent: 100,
+				OriginEnergyLimit:          1,
+			},
+			CallTokenValue: in.GetCallTokenValue(),
+			TokenId:        in.GetTokenId(),
+		}
+	} else {
+		ct = corepb.Transaction_Contract_TriggerSmartContract
+		msg = in
+	}
+
+	var tx *corepb.Transaction
+	if headBlock != nil {
+		tx, _ = tronapi.BuildTransaction(headBlock.Number(), headBlock.Hash().Bytes(), headBlock.Timestamp(), ct, msg, 0)
+	}
+	if tx == nil {
+		paramAny, err := anypb.New(msg)
+		if err != nil {
+			return nil, nil
+		}
+		now := time.Now().UnixMilli()
+		tx = &corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				Expiration: now + 60*1000,
+				Timestamp:  now,
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      ct,
+					Parameter: paramAny,
+				}},
+			},
+		}
+	}
+	if isRevert {
+		tx.Ret = []*corepb.Transaction_Result{{
+			Ret:         corepb.Transaction_Result_FAILED,
+			ContractRet: corepb.Transaction_Result_REVERT,
+		}}
+	} else {
+		tx.Ret = []*corepb.Transaction_Result{{
+			Ret:         corepb.Transaction_Result_SUCESS,
+			ContractRet: corepb.Transaction_Result_SUCCESS,
+		}}
+	}
+	return tx, transactionHashBytes(tx)
+}
+
+func buildTriggerConstantExtention(in *contractpb.TriggerSmartContract, headBlock *types.Block, result *tronapi.TriggerResult, err error) *apipb.TransactionExtention {
+	isRevert := isTriggerRevert(result, err)
+	if err != nil && !isRevert {
 		ext := &apipb.TransactionExtention{
 			Result: &apipb.Return{
 				Result:  false,
@@ -1639,19 +1701,47 @@ func buildTriggerConstantExtention(in *contractpb.TriggerSmartContract, result *
 			ext.EnergyUsed = result.EnergyUsed
 			ext.EnergyPenalty = result.EnergyPenalty
 			ext.ConstantResult = [][]byte{result.Result}
+			ext.Logs = result.Logs
+			ext.InternalTransactions = result.InternalTransactions
 		}
 		return ext
 	}
-	simTx, txid := buildSimulatedTriggerTransaction(in)
+
+	var (
+		simTx *corepb.Transaction
+		txid  []byte
+	)
+	if result != nil && result.Transaction != nil {
+		simTx = result.Transaction
+		txid = transactionHashBytes(simTx)
+	} else {
+		simTx, txid = buildSimulatedTriggerTransaction(in, headBlock, isRevert)
+	}
+	ret := &apipb.Return{Result: true, Code: apipb.Return_SUCCESS}
+	if isRevert {
+		if simTx != nil {
+			simTx.Ret = []*corepb.Transaction_Result{{
+				Ret:         corepb.Transaction_Result_FAILED,
+				ContractRet: corepb.Transaction_Result_REVERT,
+			}}
+		}
+		msg := "REVERT opcode executed"
+		if result != nil && result.RuntimeError != "" {
+			msg = result.RuntimeError
+		}
+		ret.Message = []byte(msg)
+	}
 	ext := &apipb.TransactionExtention{
 		Transaction: simTx,
 		Txid:        txid,
-		Result:      &apipb.Return{Result: true, Code: apipb.Return_SUCCESS},
+		Result:      ret,
 	}
 	if result != nil {
 		ext.EnergyUsed = result.EnergyUsed
 		ext.EnergyPenalty = result.EnergyPenalty
 		ext.ConstantResult = [][]byte{result.Result}
+		ext.Logs = result.Logs
+		ext.InternalTransactions = result.InternalTransactions
 	}
 	return ext
 }
@@ -1664,14 +1754,55 @@ func (s *Server) TriggerContract(_ context.Context, in *contractpb.TriggerSmartC
 	owner := common.BytesToAddress(in.OwnerAddress)
 	contract := common.BytesToAddress(in.ContractAddress)
 	tx, result, err := s.backend.BuildTriggerContractTransactionWithOptions(owner, contract, in.Data, 0, triggerCallOptionsFromPB(in, 0))
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+	isRevert := isTriggerRevert(result, err)
+	if err != nil && !isRevert {
+		ext := &apipb.TransactionExtention{
+			Result: &apipb.Return{
+				Result:  false,
+				Code:    constantCallErrorCode(err),
+				Message: []byte(err.Error()),
+			},
+		}
+		if tx != nil {
+			ext.Transaction = tx
+			ext.Txid = transactionHashBytes(tx)
+		}
+		if result != nil {
+			ext.EnergyUsed = result.EnergyUsed
+			ext.EnergyPenalty = result.EnergyPenalty
+			ext.ConstantResult = [][]byte{result.Result}
+			ext.Logs = result.Logs
+			ext.InternalTransactions = result.InternalTransactions
+		}
+		return ext, nil
+	}
+	if tx == nil && result != nil {
+		tx = result.Transaction
 	}
 	ext := txToExtention(tx)
+	if isRevert {
+		if ext.Transaction != nil {
+			ext.Transaction.Ret = []*corepb.Transaction_Result{{
+				Ret:         corepb.Transaction_Result_FAILED,
+				ContractRet: corepb.Transaction_Result_REVERT,
+			}}
+		}
+		msg := "REVERT opcode executed"
+		if result != nil && result.RuntimeError != "" {
+			msg = result.RuntimeError
+		}
+		ext.Result = &apipb.Return{
+			Result:  true,
+			Code:    apipb.Return_SUCCESS,
+			Message: []byte(msg),
+		}
+	}
 	if result != nil {
 		ext.EnergyUsed = result.EnergyUsed
 		ext.EnergyPenalty = result.EnergyPenalty
 		ext.ConstantResult = [][]byte{result.Result}
+		ext.Logs = result.Logs
+		ext.InternalTransactions = result.InternalTransactions
 	}
 	return ext, nil
 }
@@ -1684,7 +1815,11 @@ func (s *Server) TriggerConstantContract(_ context.Context, in *contractpb.Trigg
 	owner := common.BytesToAddress(in.OwnerAddress)
 	contract := common.BytesToAddress(in.ContractAddress)
 	result, err := s.backend.TriggerConstantContractWithOptions(owner, contract, in.Data, triggerCallOptionsFromPB(in, 0))
-	return buildTriggerConstantExtention(in, result, err), nil
+	var headBlock *types.Block
+	if result == nil || result.Transaction == nil {
+		headBlock = s.backend.CurrentBlock()
+	}
+	return buildTriggerConstantExtention(in, headBlock, result, err), nil
 }
 
 // EstimateEnergy estimates the energy required for a smart-contract call.

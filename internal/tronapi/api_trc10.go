@@ -1,8 +1,10 @@
 package tronapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
@@ -154,15 +156,21 @@ func (api *API) getAssetIssueListByName(w http.ResponseWriter, r *http.Request) 
 }
 
 func (api *API) handleGetAssetIssueListByName(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	name := r.URL.Query().Get("value")
-	visible := r.URL.Query().Get("visible") == "true"
-	if name == "" {
+	name := ""
+	visible := false
+	if r != nil && r.URL != nil {
+		name = r.URL.Query().Get("value")
+		visible = strings.EqualFold(r.URL.Query().Get("visible"), "true")
+	}
+	if (name == "" || !visible) && hasRequestBody(r) {
 		var body struct {
 			Value   string `json:"value"`
 			Visible bool   `json:"visible"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
-			name = body.Value
+			if name == "" {
+				name = body.Value
+			}
 			if body.Visible {
 				visible = true
 			}
@@ -173,23 +181,25 @@ func (api *API) handleGetAssetIssueListByName(w http.ResponseWriter, r *http.Req
 		httpFieldErr(w, "value", err)
 		return
 	}
-	var asset *contractpb.AssetIssueContract
+	var all []*contractpb.AssetIssueContract
 	if boundFn == nil {
-		asset, err = api.backend.GetAssetIssueByName(nameBytes)
+		all, err = api.backend.GetAssetIssueList()
 	} else {
 		blockNum, ok := resolveBound(w, boundFn)
 		if !ok {
 			return
 		}
-		asset, err = api.backend.GetAssetIssueByNameAt(nameBytes, blockNum)
+		all, err = api.backend.GetAssetIssueListAt(blockNum)
 	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	var items []*contractpb.AssetIssueContract
-	if asset != nil {
-		items = []*contractpb.AssetIssueContract{asset}
+	for _, asset := range all {
+		if asset != nil && bytes.Equal(asset.GetName(), nameBytes) {
+			items = append(items, asset)
+		}
 	}
 	writeAssetIssueList(w, items, visible)
 }

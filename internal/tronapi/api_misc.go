@@ -13,8 +13,11 @@ func (api *API) getProposalById(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) handleGetProposalById(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	idStr := r.URL.Query().Get("id")
-	if idStr == "" {
+	idStr := ""
+	if r != nil && r.URL != nil {
+		idStr = r.URL.Query().Get("id")
+	}
+	if idStr == "" && hasRequestBody(r) {
 		var body struct {
 			ID int64 `json:"id"`
 		}
@@ -71,37 +74,22 @@ func (api *API) getPaginatedProposalList(w http.ResponseWriter, r *http.Request)
 }
 
 func (api *API) handleGetPaginatedProposalList(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	var body struct {
-		Offset int `json:"offset"`
-		Limit  int `json:"limit"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	offset, limit, _, ok := parsePaginatedRequest(w, r)
+	if !ok {
 		return
-	}
-	if body.Offset < 0 {
-		http.Error(w, "invalid offset", http.StatusBadRequest)
-		return
-	}
-	if body.Limit < 0 {
-		http.Error(w, "invalid limit", http.StatusBadRequest)
-		return
-	}
-	if body.Limit == 0 {
-		body.Limit = 20
 	}
 	var (
 		proposals []*ProposalInfo
 		err       error
 	)
 	if boundFn == nil {
-		proposals, err = api.backend.ListProposalsPaginated(body.Offset, body.Limit)
+		proposals, err = api.backend.ListProposalsPaginated(offset, limit)
 	} else {
 		blockNum, ok := resolveBound(w, boundFn)
 		if !ok {
 			return
 		}
-		proposals, err = api.backend.ListProposalsPaginatedAt(body.Offset, body.Limit, blockNum)
+		proposals, err = api.backend.ListProposalsPaginatedAt(offset, limit, blockNum)
 	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)

@@ -996,8 +996,9 @@ func writeVisibleTransactionJSON(w http.ResponseWriter, tx *corepb.Transaction, 
 }
 
 // normalizeProtoJSONBytesFields converts hex/Base58 string values of protobuf
-// `bytes` and `repeated bytes` fields into standard JSON base64 strings so
-// protojson can unmarshal TRON HTTP JSON payloads cleanly without precision loss.
+// `bytes` and `repeated bytes` fields into standard JSON base64 strings and
+// converts TRON map-entry arrays (`[{"key": k, "value": v}]`) into JSON objects
+// so protojson can unmarshal TRON HTTP JSON payloads cleanly without precision loss.
 func normalizeProtoJSONBytesFields(src map[string]any, desc protoreflect.MessageDescriptor, visible bool) (map[string]any, error) {
 	out := make(map[string]any, len(src))
 	for k, v := range src {
@@ -1010,9 +1011,63 @@ func normalizeProtoJSONBytesFields(src map[string]any, desc protoreflect.Message
 			continue
 		}
 		switch {
-		case fd.Kind() == protoreflect.BytesKind && !fd.IsList() && !fd.IsMap():
+		case fd.IsMap():
+			valDesc := fd.MapValue()
+			normalizeMapVal := func(val any) (any, error) {
+				if val == nil {
+					return proto3ZeroJSONValue(valDesc), nil
+				}
+				switch valDesc.Kind() {
+				case protoreflect.BytesKind:
+					if s, ok := val.(string); ok {
+						return decodeTronBytesField(valDesc, s, visible)
+					}
+				case protoreflect.MessageKind:
+					if m, ok := val.(map[string]any); ok {
+						return normalizeProtoJSONBytesFields(m, valDesc.Message(), visible)
+					}
+				}
+				return val, nil
+			}
+			switch mv := v.(type) {
+			case []any:
+				obj := make(map[string]any, len(mv))
+				for _, entry := range mv {
+					em, ok := entry.(map[string]any)
+					if !ok {
+						return nil, fmt.Errorf("invalid map entry for %s", k)
+					}
+					rawKey, hasKey := em["key"]
+					if !hasKey {
+						return nil, fmt.Errorf("missing map key for %s", k)
+					}
+					keyStr, err := formatProtoJSONMapKey(rawKey)
+					if err != nil {
+						return nil, fmt.Errorf("invalid map key for %s: %w", k, err)
+					}
+					nv, err := normalizeMapVal(em["value"])
+					if err != nil {
+						return nil, err
+					}
+					obj[keyStr] = nv
+				}
+				out[k] = obj
+			case map[string]any:
+				obj := make(map[string]any, len(mv))
+				for mk, mvVal := range mv {
+					nv, err := normalizeMapVal(mvVal)
+					if err != nil {
+						return nil, err
+					}
+					obj[mk] = nv
+				}
+				out[k] = obj
+			default:
+				out[k] = v
+			}
+		case fd.Kind() == protoreflect.BytesKind && !fd.IsList():
 			if s, ok := v.(string); ok {
-				decoded, err := decodeTronBytesField(string(fd.Name()), s, visible)
+				decoded, err := decodeTronBytesField(fd, s, visible)
 				if err != nil {
 					return nil, err
 				}
@@ -1025,7 +1080,7 @@ func normalizeProtoJSONBytesFields(src map[string]any, desc protoreflect.Message
 				res := make([]any, len(arr))
 				for i, item := range arr {
 					if s, ok := item.(string); ok {
-						decoded, err := decodeTronBytesField(string(fd.Name()), s, visible)
+						decoded, err := decodeTronBytesField(fd, s, visible)
 						if err != nil {
 							return nil, err
 						}
@@ -1038,7 +1093,7 @@ func normalizeProtoJSONBytesFields(src map[string]any, desc protoreflect.Message
 			} else {
 				out[k] = v
 			}
-		case fd.Kind() == protoreflect.MessageKind && !fd.IsList() && !fd.IsMap():
+		case fd.Kind() == protoreflect.MessageKind && !fd.IsList():
 			if m, ok := v.(map[string]any); ok {
 				sub, err := normalizeProtoJSONBytesFields(m, fd.Message(), visible)
 				if err != nil {
@@ -1073,19 +1128,48 @@ func normalizeProtoJSONBytesFields(src map[string]any, desc protoreflect.Message
 	return out, nil
 }
 
-func decodeTronBytesField(fieldName, val string, visible bool) ([]byte, error) {
+func formatProtoJSONMapKey(rawKey any) (string, error) {
+	switch kv := rawKey.(type) {
+	case string:
+		return kv, nil
+	case json.Number:
+		return kv.String(), nil
+	case bool:
+		return strconv.FormatBool(kv), nil
+	case float64:
+		return strconv.FormatInt(int64(kv), 10), nil
+	default:
+		return "", fmt.Errorf("unsupported map key type %T", rawKey)
+	}
+}
+
+func proto3ZeroJSONValue(fd protoreflect.FieldDescriptor) any {
+	switch fd.Kind() {
+	case protoreflect.BoolKind:
+		return false
+	case protoreflect.StringKind, protoreflect.BytesKind:
+		return ""
+	case protoreflect.MessageKind, protoreflect.GroupKind:
+		return map[string]any{}
+	default:
+		return 0
+	}
+}
+
+func decodeTronBytesField(fd protoreflect.FieldDescriptor, val string, visible bool) ([]byte, error) {
 	if val == "" {
 		return nil, nil
 	}
+	fieldName := string(fd.Name())
 	lower := strings.ToLower(fieldName)
-	if strings.Contains(lower, "address") {
+	if strings.Contains(lower, "address") || fieldName == "approved_list" {
 		addr, err := parseAddress(val, visible)
 		if err != nil {
 			return nil, fmt.Errorf("invalid %s: %w", fieldName, err)
 		}
 		return append([]byte(nil), addr[:]...), nil
 	}
-	if visible && (strings.Contains(lower, "name") || strings.Contains(lower, "url") || strings.Contains(lower, "description") || strings.Contains(lower, "abbr") || strings.Contains(lower, "token_id")) {
+	if visible && isVisibleNameStringField(fd.FullName()) {
 		return []byte(val), nil
 	}
 	dec, err := hex.DecodeString(strings.TrimPrefix(strings.TrimPrefix(val, "0x"), "0X"))

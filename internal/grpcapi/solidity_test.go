@@ -567,7 +567,7 @@ func (b *solidTestBackend) TriggerConstantContractWithOptions(owner, contract co
 func (b *solidTestBackend) TriggerConstantContractAt(owner, contract common.Address, data []byte, energyLimit int64, blockNum uint64) (*tronapi.TriggerResult, error) {
 	b.lastConstantAt = blockNum
 	if b.constantAtErr != nil {
-		return nil, b.constantAtErr
+		return b.constantAt, b.constantAtErr
 	}
 	if b.constantAt != nil {
 		return b.constantAt, nil
@@ -1570,6 +1570,18 @@ func TestSolidity_AssetQueriesUseSolidBoundArchivePath(t *testing.T) {
 		assetNameAt: asset("bound-name", 99),
 		assetListAt: []*contractpb.AssetIssueContract{
 			asset("bound-list", 11),
+			{
+				Id:           "bound-dup-1",
+				OwnerAddress: solidityTestAddress(0x81),
+				Name:         []byte("TOKEN"),
+				TotalSupply:  50,
+			},
+			{
+				Id:           "bound-dup-2",
+				OwnerAddress: solidityTestAddress(0x82),
+				Name:         []byte("TOKEN"),
+				TotalSupply:  60,
+			},
 		},
 		assetPageAt: []*contractpb.AssetIssueContract{
 			asset("bound-page", 12),
@@ -1609,21 +1621,21 @@ func TestSolidity_AssetQueriesUseSolidBoundArchivePath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetAssetIssueListByName: %v", err)
 	}
-	if len(listByName.GetAssetIssue()) != 1 || listByName.GetAssetIssue()[0].GetId() != "bound-name" {
-		t.Fatalf("GetAssetIssueListByName = %+v, want solid-bound name sentinel", listByName.GetAssetIssue())
+	if len(listByName.GetAssetIssue()) != 2 || listByName.GetAssetIssue()[0].GetId() != "bound-dup-1" || listByName.GetAssetIssue()[1].GetId() != "bound-dup-2" {
+		t.Fatalf("GetAssetIssueListByName = %+v, want both solid-bound TOKEN assets", listByName.GetAssetIssue())
 	}
-	if backend.lastAssetNameAt != 89 {
-		t.Fatalf("GetAssetIssueByNameAt block after list-by-name = %d, want solid block 89", backend.lastAssetNameAt)
+	if backend.lastAssetListAt != 89 {
+		t.Fatalf("GetAssetIssueListAt block after list-by-name = %d, want solid block 89", backend.lastAssetListAt)
 	}
-	if backend.liveAssetName != 0 {
-		t.Fatalf("live GetAssetIssueByName called %d times after list-by-name, want 0", backend.liveAssetName)
+	if backend.liveAssetList != 0 {
+		t.Fatalf("live GetAssetIssueList called %d times after list-by-name, want 0", backend.liveAssetList)
 	}
 
 	list, err := client.GetAssetIssueList(context.Background(), &apipb.EmptyMessage{})
 	if err != nil {
 		t.Fatalf("GetAssetIssueList: %v", err)
 	}
-	if len(list.GetAssetIssue()) != 1 || list.GetAssetIssue()[0].GetId() != "bound-list" {
+	if len(list.GetAssetIssue()) != 3 || list.GetAssetIssue()[0].GetId() != "bound-list" {
 		t.Fatalf("GetAssetIssueList = %+v, want solid-bound sentinel", list.GetAssetIssue())
 	}
 	if backend.lastAssetListAt != 89 {
