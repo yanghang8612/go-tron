@@ -26,7 +26,7 @@ type KhaosBlock struct {
 	num   uint64
 }
 
-func (kb *KhaosBlock) Block() *types.Block    { return kb.block }
+func (kb *KhaosBlock) Block() *types.Block      { return kb.block }
 func (kb *KhaosBlock) ParentHash() tcommon.Hash { return kb.block.ParentHash() }
 
 // khaosStore is a dual-indexed in-memory block store with capacity-based eviction.

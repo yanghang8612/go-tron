@@ -126,11 +126,11 @@ func TestCycleRewardAccumulatorRollbackScopeReusesJournal(t *testing.T) {
 }
 
 // TestCycleRewardAccumulator_SliceUniqueAndRollbackParity verifies CHAIN-24:
-// 1. AddCycleRewardSliceUnique matches AddCycleRewards bit-for-bit, including
-//    when the block producer already appeared in payBlockReward before the
-//    127-witness standby batch.
-// 2. Rollback restores exact pre-block balances with zero duplicate journal entries.
-// 3. payStandbyWitnessWithSetAndSink performs 0 heap map allocations per block.
+//  1. AddCycleRewardSliceUnique matches AddCycleRewards bit-for-bit, including
+//     when the block producer already appeared in payBlockReward before the
+//     127-witness standby batch.
+//  2. Rollback restores exact pre-block balances with zero duplicate journal entries.
+//  3. payStandbyWitnessWithSetAndSink performs 0 heap map allocations per block.
 func TestCycleRewardAccumulator_SliceUniqueAndRollbackParity(t *testing.T) {
 	const standbyN = params.WitnessStandbyLength
 	addrs := make([]tcommon.Address, standbyN)

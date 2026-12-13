@@ -26,12 +26,12 @@ import (
 //   - BackupAuthKeepAliveMsgType (0x06): authenticated go-tron extension
 //     [0x06][timestamp_ms_be8][hmac_sha256_32][proto(BackupMessage)] (Zellic 3.4).
 const (
-	BackupKeepAliveMsgType     byte = 0x05
-	BackupAuthKeepAliveMsgType byte = 0x06
-	backupMaxPacketSize             = 2048
-	backupAuthHeaderSize            = 1 + 8 + sha256.Size
-	backupAuthTimestampWindowMs     = int64(30_000)
-	backupWarnLogInterval           = time.Minute
+	BackupKeepAliveMsgType      byte = 0x05
+	BackupAuthKeepAliveMsgType  byte = 0x06
+	backupMaxPacketSize              = 2048
+	backupAuthHeaderSize             = 1 + 8 + sha256.Size
+	backupAuthTimestampWindowMs      = int64(30_000)
+	backupWarnLogInterval            = time.Minute
 
 	DefaultBackupPriority          int32         = 8
 	DefaultBackupPort              int           = 10001
@@ -201,10 +201,10 @@ type BackupManager struct {
 	enableIPv6        bool
 	nowMsFn           func() int64
 
-	badPacketWarnDrops  atomic.Uint64
-	lastBadWarnNanos    atomic.Int64
-	nonMemberWarnDrops  atomic.Uint64
-	lastNonMemberNanos  atomic.Int64
+	badPacketWarnDrops atomic.Uint64
+	lastBadWarnNanos   atomic.Int64
+	nonMemberWarnDrops atomic.Uint64
+	lastNonMemberNanos atomic.Int64
 
 	mu              sync.Mutex
 	members         []backupMember
@@ -274,10 +274,10 @@ func NewBackupManager(cfg BackupConfig) (*BackupManager, error) {
 		listenAddr:        strings.TrimSpace(cfg.ListenAddr),
 		localIP:           localIP,
 		authKey:           authKeyCopy,
-		enableIPv6:       cfg.EnableIPv6,
-		nowMsFn:          cfg.NowFunc,
-		status:           BackupStatusMaster,
-		dnsLookupTimeout: defaultBackupDNSLookupTimeout,
+		enableIPv6:        cfg.EnableIPv6,
+		nowMsFn:           cfg.NowFunc,
+		status:            BackupStatusMaster,
+		dnsLookupTimeout:  defaultBackupDNSLookupTimeout,
 	}
 	bm.statusCond = sync.NewCond(&bm.statusMu)
 	bm.lastKeepAliveMs = bm.nowMs()

@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ethereum/go-ethereum/ethdb"
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
@@ -630,8 +630,8 @@ func (s *stubRewindAncientWriter) TruncateHead(items uint64) (uint64, error) {
 	}
 	return items, nil
 }
-func (s *stubRewindAncientWriter) Sync() error          { return nil }
-func (s *stubRewindAncientWriter) V2Coverage() uint64   { return s.v2Coverage }
+func (s *stubRewindAncientWriter) Sync() error           { return nil }
+func (s *stubRewindAncientWriter) V2Coverage() uint64    { return s.v2Coverage }
 func (s *stubRewindAncientWriter) Tail() (uint64, error) { return s.tail, nil }
 
 func setupTestRewindChain(t *testing.T, historyEnabled bool, blocksCount uint64) (ethdb.Database, *BlockChain, *params.Genesis, []*types.Block) {
@@ -928,8 +928,8 @@ func TestRewindResetsProposalAndVersionPassCaches(t *testing.T) {
 	}
 	makeProposalApproveTx := func(ts int64, id int64) *types.Transaction {
 		pa := &contractpb.ProposalApproveContract{
-			OwnerAddress: witness.Bytes(),
-			ProposalId:   id,
+			OwnerAddress:  witness.Bytes(),
+			ProposalId:    id,
 			IsAddApproval: true,
 		}
 		param, err := anypb.New(pa)

@@ -272,8 +272,8 @@ type BlockChain struct {
 	// (offline RestartSyncFromHeight or finality-fence-disabled tests).
 	reorgEpoch           atomic.Uint64
 	solidifiedReorgEpoch atomic.Uint64
-	lastInsertNano    atomic.Int64
-	closed            atomic.Bool
+	lastInsertNano       atomic.Int64
+	closed               atomic.Bool
 
 	// Fast-path cache for StageChainBlockExpiry so LowestBlockNum() avoids
 	// repeated uncached negative Pebble lookups on snap/archive/blocks nodes.

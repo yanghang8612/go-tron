@@ -204,10 +204,10 @@ func TestChargeStakedNet_NonV2_GlobalWindowUnchanged(t *testing.T) {
 }
 
 // TestChargeStakedNet_SharedDecayDifferentialAndZeroAllocs verifies CHAIN-12:
-// 1. prepareResourceWindowDecay + finishResourceIncrease matches the two-pass
-//    computeResourceIncrease reference across V1/V2, harden on/off, cancelAllV2
-//    on/off, and exact limit-rejection boundaries.
-// 2. Hardened computeResourceIncrease and chargeStakedNet fast paths perform 0 allocs/op.
+//  1. prepareResourceWindowDecay + finishResourceIncrease matches the two-pass
+//     computeResourceIncrease reference across V1/V2, harden on/off, cancelAllV2
+//     on/off, and exact limit-rejection boundaries.
+//  2. Hardened computeResourceIncrease and chargeStakedNet fast paths perform 0 allocs/op.
 func TestChargeStakedNet_SharedDecayDifferentialAndZeroAllocs(t *testing.T) {
 	cases := []struct {
 		rawWindow int64
