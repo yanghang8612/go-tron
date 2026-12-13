@@ -660,6 +660,31 @@ func TestReadTransactionInfosAndStateRootRawStrictPresence(t *testing.T) {
 			}
 		})
 	}
+
+	// Deeply nested multi-cause errors (>64 shared unwrap steps) MUST fail
+	// closed even when every leaf is pebble.ErrNotFound (no unbounded recursion).
+	t.Run("deepNestedJoinExceedingSharedBudgetFailsClosed", func(t *testing.T) {
+		deepErr := error(pebble.ErrNotFound)
+		for i := 0; i < 70; i++ {
+			deepErr = errors.Join(deepErr)
+		}
+		deepAncient := newFakeAncient()
+		deepHot := &genericStrictFallbackKV{
+			KeyValueStore:   NewMemoryDatabase(),
+			getErr:          deepErr,
+			deleteBeforeGet: true,
+			onGet: func() {
+				deepAncient.put(ancientTxInfos, 9, ancientTx9)
+			},
+		}
+		if err := deepHot.Put(txInfoBlockKey(9), txBlob); err != nil {
+			t.Fatal(err)
+		}
+		cdbDeep := NewChainDB(deepHot, deepAncient)
+		if got, ok, err := ReadTransactionInfosRawStrict(cdbDeep, 9); err == nil || ok || got != nil {
+			t.Fatalf("70-deep nested Join should fail closed: got=%q ok=%v err=%v", got, ok, err)
+		}
+	})
 }
 
 type classifiedStrictFallbackKV struct {

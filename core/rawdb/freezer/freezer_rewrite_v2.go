@@ -24,9 +24,17 @@ type V2TxInfoRewriteOptions struct {
 	// intended for safe prerequisite work such as upgrading hot reverse indexes.
 	Observe func(number uint64, txInfo, body []byte) error
 	// BeforePublish runs after the replacement segment verifies and before its
-	// manifest is committed. Returning an error leaves the old segment active.
+	// manifest is committed, inside the v2BuildMu/v2Migrate rewrite critical
+	// section. Returning an error leaves the old segment active. Callbacks must
+	// not re-enter mutating or closing Freezer methods (MigrateV2,
+	// RewriteV2TransactionInfos, TruncateHead, TruncateTail, Expire*,
+	// AdvanceExpiredV2Range, Close).
 	BeforePublish func() error
-	Progress      func(V2TxInfoRewriteProgress)
+	// Progress reports rewrite checkpoints inside the v2BuildMu/v2Migrate
+	// critical section. Callbacks must not re-enter mutating or closing Freezer
+	// methods (MigrateV2, RewriteV2TransactionInfos, TruncateHead, TruncateTail,
+	// Expire*, AdvanceExpiredV2Range, Close).
+	Progress func(V2TxInfoRewriteProgress)
 }
 
 type V2TxInfoRewriteProgress struct {

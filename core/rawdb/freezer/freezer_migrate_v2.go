@@ -51,10 +51,13 @@ type V2MigrationOptions struct {
 	Online     bool
 	Context    context.Context
 	// Progress reports migration checkpoints. "complete" callbacks run after
-	// releasing v2Migrate, tailMutation, and writeLock (with only v2BuildMu
-	// held), so callers may invoke TruncateHead without deadlocking. Mid-segment
+	// releasing v2Migrate and writeLock while keeping v2BuildMu and
+	// tailMutation held, so callers may invoke TruncateHead without deadlocking
+	// while external TruncateTail/ExpireV2Tail/AdvanceExpiredV2Range remain
+	// serialized; "complete" callbacks must not re-enter MigrateV2, RewriteV2*,
+	// TruncateTail, ExpireV2Tail, AdvanceExpiredV2Range, or Close. Mid-segment
 	// "writing" callbacks run under the migration locks and must not re-enter
-	// mutating or closing Freezer methods.
+	// any mutating or closing Freezer methods.
 	Progress func(V2MigrationProgress)
 	// Source and SourceHead enable fresh-sync direct V2 publication. Source
 	// reads canonical hot rows without first copying them into V1; SourceHead is
@@ -83,8 +86,12 @@ type V2MigrationOptions struct {
 	TransactionIndexETLBufferBytes int
 	// BeforeTransactionIndexPublish is an optional prerequisite hook. It runs
 	// after the V2 manifest is durable but before the transaction-index manifest
-	// is published. Returning an error leaves V1 data intact and is safe to
+	// is published, inside the v2BuildMu/tailMutation/v2Migrate publication
+	// critical section. Returning an error leaves V1 data intact and is safe to
 	// resume; primarily useful for callers that need an external commit barrier.
+	// Callbacks must not re-enter mutating or closing Freezer methods
+	// (MigrateV2, RewriteV2TransactionInfos, TruncateHead, TruncateTail,
+	// Expire*, AdvanceExpiredV2Range, Close).
 	BeforeTransactionIndexPublish func() error
 }
 
@@ -122,25 +129,25 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 	direct := options.Source != nil
 	f.v2BuildMu.Lock()
 	defer f.v2BuildMu.Unlock()
-	f.v2Migrate.Lock()
-	v2MigrateLocked := true
-	tailLocked, writeLocked := false, false
+	f.tailMutation.Lock()
+	tailLocked := true
+	v2MigrateLocked, writeLocked := false, false
 	defer func() {
 		if writeLocked {
 			f.writeLock.Unlock()
 		}
-		if tailLocked {
-			f.tailMutation.Unlock()
-		}
 		if v2MigrateLocked {
 			f.v2Migrate.Unlock()
 		}
+		if tailLocked {
+			f.tailMutation.Unlock()
+		}
 	}()
+	f.v2Migrate.Lock()
+	v2MigrateLocked = true
 	if f.closed.Load() {
 		return result, errClosed
 	}
-	f.tailMutation.Lock()
-	tailLocked = true
 	if direct {
 		f.writeLock.Lock()
 		writeLocked = true
@@ -266,7 +273,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 	removeOrphanV2Temps(base)
 	// Only v2BuildMu stays owned during a cooperative handoff so orphan temp
 	// files remain protected while cold readers/pruners/TruncateHead can acquire
-	// v2Migrate, tailMutation, and writeLock without deadlocking. Revalidate
+	// tailMutation, v2Migrate, and writeLock without deadlocking. Revalidate
 	// closed state and mutations (including ABA) before any further source I/O
 	// or publication.
 	generation := f.mutationGeneration.Load()
@@ -278,15 +285,15 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 			}
 			f.writeLock.Unlock()
 			writeLocked = false
-			f.tailMutation.Unlock()
-			tailLocked = false
 			f.v2Migrate.Unlock()
 			v2MigrateLocked = false
+			f.tailMutation.Unlock()
+			tailLocked = false
 			yieldErr := options.CooperativeYield.Yield(options.Context)
-			f.v2Migrate.Lock()
-			v2MigrateLocked = true
 			f.tailMutation.Lock()
 			tailLocked = true
+			f.v2Migrate.Lock()
+			v2MigrateLocked = true
 			f.writeLock.Lock()
 			writeLocked = true
 			if yieldErr != nil {
@@ -603,17 +610,14 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 				Elapsed:       time.Since(segmentStarted),
 				PhysicalBytes: f.selectedPhysicalBytes(options.Tables),
 			}
-			// Release v2Migrate/tailMutation/writeLock around the inter-segment
-			// "complete" callback (keeping v2BuildMu held) so callbacks invoking
-			// TruncateHead cannot self-deadlock, then re-acquire and revalidate
-			// closed/layout state before any next segment.
+			// Release writeLock/v2Migrate around the inter-segment "complete"
+			// callback while keeping v2BuildMu and tailMutation held so
+			// TruncateHead cannot self-deadlock while external TruncateTail,
+			// ExpireV2Tail, and AdvanceExpiredV2Range stay serialized against
+			// this migration. Re-acquire and revalidate layout before continuing.
 			if writeLocked {
 				f.writeLock.Unlock()
 				writeLocked = false
-			}
-			if tailLocked {
-				f.tailMutation.Unlock()
-				tailLocked = false
 			}
 			if v2MigrateLocked {
 				f.v2Migrate.Unlock()
@@ -622,8 +626,6 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 			options.Progress(progress)
 			f.v2Migrate.Lock()
 			v2MigrateLocked = true
-			f.tailMutation.Lock()
-			tailLocked = true
 			if direct {
 				f.writeLock.Lock()
 				writeLocked = true
@@ -637,9 +639,27 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 				}
 				generation = f.mutationGeneration.Load()
 			} else {
-				head = f.head.Load()
+				if f.tail.Load() > start {
+					return result, fmt.Errorf("%w: coverage %d is behind V1 tail %d", ErrV2SourcePruned, start, f.tail.Load())
+				}
+				cov := f.V2Coverage()
+				if recorded := f.v2DurableCoverage.Load(); recorded > cov {
+					cov = recorded
+				}
+				if cov != start {
+					return result, errV2LayoutChanged
+				}
+				curHead := f.head.Load()
+				for _, kind := range options.Tables {
+					if count := f.tables[kind].items.Load(); count < curHead {
+						curHead = count
+					}
+				}
+				head = curHead
 				result.Head = head
-				target = head / options.SegmentBlocks * options.SegmentBlocks
+				if newTarget := head / options.SegmentBlocks * options.SegmentBlocks; newTarget < target {
+					target = newTarget
+				}
 			}
 		}
 	}

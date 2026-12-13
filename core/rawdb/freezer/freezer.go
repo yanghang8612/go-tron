@@ -102,13 +102,14 @@ type Freezer struct {
 	// mutationGeneration detects layout ABA while a direct build yields.
 	mutationGeneration atomic.Uint64
 	v2Mu               sync.RWMutex
-	// Lock hierarchy: v2BuildMu -> v2Migrate -> tailMutation -> writeLock -> v2Mu.
+	// Lock hierarchy: v2BuildMu -> tailMutation -> v2Migrate -> writeLock -> v2Mu.
 	// v2BuildMu serializes long-running V2 segment builds/rewrites and Close()
 	// (including across cooperative Yield handoffs so orphan temp cleanup stays
-	// exclusive). v2Migrate serializes V2/tx-index metadata mutations and
-	// TruncateHead, and is released alongside tailMutation/writeLock during
-	// cooperative Yield so Yield callbacks can invoke TruncateHead without
-	// deadlocking.
+	// exclusive). tailMutation prevents external V1 tail pruning or V2 tail
+	// expiry from racing an active non-direct migration (including across its
+	// Progress("complete") callback). v2Migrate serializes V2/tx-index metadata
+	// mutations and TruncateHead, and is released alongside writeLock during
+	// Progress("complete") and CooperativeYield so TruncateHead cannot deadlock.
 	v2BuildMu sync.Mutex
 	v2Migrate sync.Mutex
 	// tailMutation prevents an external snapshot tail-prune from advancing the
@@ -1295,7 +1296,7 @@ func (f *Freezer) TruncateHead(items uint64) (uint64, error) {
 	if f.readonly {
 		return 0, errReadOnly
 	}
-	// Preserve the lock hierarchy (v2Migrate -> tailMutation -> writeLock -> v2Mu)
+	// Preserve the lock hierarchy (v2BuildMu -> tailMutation -> v2Migrate -> writeLock -> v2Mu)
 	// so concurrent non-direct MigrateV2 cannot advance V2 coverage above items
 	// between the coverage check and V1 table truncation.
 	f.v2Migrate.Lock()
@@ -1355,6 +1356,9 @@ func (f *Freezer) truncateTailLocked(items uint64) (uint64, error) {
 	}
 	f.writeLock.Lock()
 	defer f.writeLock.Unlock()
+	if f.closed.Load() {
+		return 0, errClosed
+	}
 
 	head := f.head.Load()
 	if items > head {
@@ -1426,13 +1430,13 @@ func (f *Freezer) ExpirableV2Tail(targetTail uint64) uint64 {
 // unlinks the expired segment and manifest files, and expires matching
 // transaction-index runs. Returns (oldTail, newTail, removedSegments, err).
 func (f *Freezer) ExpireV2Tail(targetTail uint64) (uint64, uint64, int, error) {
+	f.tailMutation.Lock()
+	defer f.tailMutation.Unlock()
 	f.v2Migrate.Lock()
 	defer f.v2Migrate.Unlock()
 	if f.closed.Load() {
 		return 0, 0, 0, errClosed
 	}
-	f.tailMutation.Lock()
-	defer f.tailMutation.Unlock()
 	f.writeLock.Lock()
 	defer f.writeLock.Unlock()
 	return f.expireV2TailLocked(targetTail)
@@ -1495,13 +1499,13 @@ func (f *Freezer) expireV2TailLocked(targetTail uint64) (uint64, uint64, int, er
 // runs for blocks that are already outside the retention window. Any retained
 // V2 segments ending at or before from are expired first so there is no gap.
 func (f *Freezer) AdvanceExpiredV2Range(from, to uint64) error {
+	f.tailMutation.Lock()
+	defer f.tailMutation.Unlock()
 	f.v2Migrate.Lock()
 	defer f.v2Migrate.Unlock()
 	if f.closed.Load() {
 		return errClosed
 	}
-	f.tailMutation.Lock()
-	defer f.tailMutation.Unlock()
 	f.writeLock.Lock()
 	defer f.writeLock.Unlock()
 	if f.readonly {

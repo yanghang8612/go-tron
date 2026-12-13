@@ -203,11 +203,16 @@ func ReadTransactionInfosRawStrict(db ethdb.KeyValueReader, number uint64) ([]by
 	return data, true, nil
 }
 
-func inspectSingleCauseErrorChain(err error) (multi []error, hasMulti bool, leaf error, truncated bool) {
-	const maxUnwrapDepth = 64
+const maxHotKeyNotFoundUnwrapSteps = 64
+
+func inspectSingleCauseErrorChain(err error, budget *int) (multi []error, hasMulti bool, leaf error, truncated bool) {
 	leaf = err
 	cur := err
-	for depth := 0; cur != nil && depth < maxUnwrapDepth; depth++ {
+	for cur != nil {
+		if *budget <= 0 {
+			return nil, false, leaf, true
+		}
+		*budget--
 		if m, ok := cur.(interface{ Unwrap() []error }); ok {
 			return m.Unwrap(), true, leaf, false
 		}
@@ -222,7 +227,7 @@ func inspectSingleCauseErrorChain(err error) (multi []error, hasMulti bool, leaf
 		}
 		cur = next
 	}
-	return nil, false, leaf, cur != nil
+	return nil, false, leaf, false
 }
 
 func isGenericNotFoundMessage(msg string) bool {
@@ -230,13 +235,19 @@ func isGenericNotFoundMessage(msg string) bool {
 }
 
 func isHotKeyNotFoundError(kv ethdb.KeyValueReader, getErr error) bool {
-	if getErr == nil {
+	budget := maxHotKeyNotFoundUnwrapSteps
+	return isHotKeyNotFoundErrorBounded(kv, getErr, &budget)
+}
+
+func isHotKeyNotFoundErrorBounded(kv ethdb.KeyValueReader, getErr error, budget *int) bool {
+	if getErr == nil || *budget <= 0 {
 		return false
 	}
 	// Reject multi-cause joined errors (e.g. errors.Join(pebble.ErrNotFound, ioErr),
 	// raw or wrapped) unless at least one non-nil cause is present and EVERY
-	// non-nil cause independently establishes key absence.
-	errs, hasMulti, leaf, truncated := inspectSingleCauseErrorChain(getErr)
+	// non-nil cause independently establishes key absence within the shared
+	// traversal budget.
+	errs, hasMulti, leaf, truncated := inspectSingleCauseErrorChain(getErr, budget)
 	if truncated {
 		return false
 	}
@@ -247,7 +258,7 @@ func isHotKeyNotFoundError(kv ethdb.KeyValueReader, getErr error) bool {
 				continue
 			}
 			hasNonNil = true
-			if !isHotKeyNotFoundError(kv, sub) {
+			if !isHotKeyNotFoundErrorBounded(kv, sub, budget) {
 				return false
 			}
 		}

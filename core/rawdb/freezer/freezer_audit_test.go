@@ -390,6 +390,124 @@ func TestFreezerMigrateV2CooperativeYieldTruncateHeadNoDeadlock(t *testing.T) {
 			t.Fatalf("reopened V2Coverage = %d, want 32", reopened.V2Coverage())
 		}
 	})
+
+	t.Run("progressCompleteSerializesExternalTruncateTailAndCapsTargetOnAppend", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("open freezer: %v", err)
+		}
+		auditSeedFreezerV1(t, f, 64)
+
+		inComplete := make(chan struct{})
+		resumeComplete := make(chan struct{})
+		type migOut struct {
+			res V2MigrationResult
+			err error
+		}
+		migDone := make(chan migOut, 1)
+		go func() {
+			res, err := f.MigrateV2(V2MigrationOptions{
+				Tables:        []string{"bodies", "tx_infos", "state_roots"},
+				SegmentBlocks: 16,
+				FrameBlocks:   8,
+				Online:        true,
+				KeepV1:        false,
+				Progress: func(p V2MigrationProgress) {
+					if p.Stage == "complete" && p.Segment == 1 {
+						// Append 32 more V1 rows during Progress("complete") to
+						// verify target stays capped at the original 64-block bound.
+						if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
+							for n := uint64(64); n < 96; n++ {
+								if err := op.AppendRaw("bodies", n, auditBodyPayload(n)); err != nil {
+									return err
+								}
+								if err := op.AppendRaw("tx_infos", n, []byte("tx")); err != nil {
+									return err
+								}
+								if err := op.AppendRaw("state_roots", n, make([]byte, 32)); err != nil {
+									return err
+								}
+							}
+							return nil
+						}); err != nil {
+							t.Errorf("append during Progress(complete): %v", err)
+						}
+						close(inComplete)
+						<-resumeComplete
+					}
+				},
+			})
+			migDone <- migOut{res: res, err: err}
+		}()
+
+		select {
+		case <-inComplete:
+		case out := <-migDone:
+			_ = f.Close()
+			t.Fatalf("MigrateV2 exited before Progress(complete): %+v", out)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Progress(complete)")
+		}
+
+		// Launch concurrent external TruncateTail(32) while Progress("complete")
+		// is paused at V2Coverage == 16: tailMutation MUST stay held across
+		// Progress("complete") so TruncateTail(32) cannot create a [16,32) gap.
+		pruneDone := make(chan error, 1)
+		go func() {
+			_, err := f.TruncateTail(32)
+			pruneDone <- err
+		}()
+		select {
+		case err := <-pruneDone:
+			close(resumeComplete)
+			<-migDone
+			_ = f.Close()
+			t.Fatalf("external TruncateTail(32) bypassed tailMutation during Progress(complete): err=%v", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		close(resumeComplete)
+		var out migOut
+		select {
+		case out = <-migDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("MigrateV2 did not finish after resuming Progress(complete)")
+		}
+		if out.err != nil {
+			_ = f.Close()
+			t.Fatalf("MigrateV2 failed: %v", out.err)
+		}
+		if out.res.End != 64 || f.V2Coverage() != 64 {
+			_ = f.Close()
+			t.Fatalf("expected bounded migration to finish at original target 64 (not 96), got End=%d V2Coverage=%d",
+				out.res.End, f.V2Coverage())
+		}
+		select {
+		case err := <-pruneDone:
+			if err != nil {
+				_ = f.Close()
+				t.Fatalf("serialized TruncateTail(32) after migration failed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("serialized TruncateTail(32) did not unblock after MigrateV2 finished")
+		}
+		if f.V1Tail() != 64 {
+			_ = f.Close()
+			t.Fatalf("V1Tail = %d, want 64", f.V1Tail())
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		reopened, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("reopen after concurrent TruncateTail during Progress(complete): %v", err)
+		}
+		defer reopened.Close()
+		if reopened.V2Coverage() != 64 || reopened.V1Tail() != 64 {
+			t.Fatalf("reopened coverage/tail = %d/%d, want 64/64", reopened.V2Coverage(), reopened.V1Tail())
+		}
+	})
 }
 
 // TestFreezerExpireTransactionIndexTailBoundsAndStraddlingNoOp covers STORAGE-05:
@@ -1271,10 +1389,12 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 	// Concurrently migrate segments online and expire leading segments while
 	// readers hammer Ancient & AncientRange. Signal from inside seg 3's active
 	// Progress("complete") callback (while MigrateV2 still holds v2BuildMu) so
-	// Close() deterministically queues behind the active MigrateV2 and forces
-	// subsequent mutations to observe errClosed.
+	// Close() overlaps seg 3's active MigrateV2, and synchronize seg 3's
+	// subsequent ExpireV2Tail/seg 4 MigrateV2 strictly after Close() completes
+	// so errClosed is observed deterministically without timing guesses.
 	inSeg3Callback := make(chan struct{})
 	resumeSeg3Callback := make(chan struct{})
+	closeCompleted := make(chan struct{})
 	var sawClosedMutation atomic.Bool
 	mutDone := make(chan error, 1)
 	go func() {
@@ -1304,6 +1424,9 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 				mutDone <- fmt.Errorf("stress MigrateV2 seg %d: %w", seg, err)
 				return
 			}
+			if seg == 3 {
+				<-closeCompleted
+			}
 			if seg >= 2 {
 				if _, _, _, err := f2.ExpireV2Tail((seg - 1) * 16); err != nil {
 					if errors.Is(err, errClosed) {
@@ -1320,8 +1443,9 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 	}()
 
 	// Wait until seg 2 has migrated + expired and seg 3 is actively inside
-	// MigrateV2 holding v2BuildMu; launch Close() so it queues on v2BuildMu,
-	// then resume seg 3 so Close() takes v2BuildMu before remaining segments.
+	// MigrateV2 holding v2BuildMu; launch Close() while seg 3 is paused in its
+	// callback, resume seg 3 so Close() completes, then unblock post-close
+	// mutation attempts so errClosed is deterministically verified.
 	var (
 		mutatorJoined bool
 		mErr          error
@@ -1330,23 +1454,28 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 	select {
 	case <-inSeg3Callback:
 		closing.Store(true)
-		closeStarted := make(chan struct{})
 		closeErrCh := make(chan error, 1)
 		go func() {
-			close(closeStarted)
 			closeErrCh <- f2.Close()
 		}()
-		<-closeStarted
-		// Yield briefly so Close() enters v2BuildMu.Lock() while seg 3 holds it.
-		for i := 0; i < 8; i++ {
-			runtime.Gosched()
+		// Confirm Close() is blocked on v2BuildMu while seg 3 holds it.
+		select {
+		case err := <-closeErrCh:
+			close(resumeSeg3Callback)
+			close(closeCompleted)
+			stop.Store(true)
+			wg.Wait()
+			t.Fatalf("Close() returned prematurely while seg 3 MigrateV2 held v2BuildMu: %v", err)
+		case <-time.After(15 * time.Millisecond):
 		}
 		close(resumeSeg3Callback)
 		closeErr = <-closeErrCh
+		close(closeCompleted)
 	case mErr = <-mutDone:
 		mutatorJoined = true
 		closing.Store(true)
 		close(resumeSeg3Callback)
+		close(closeCompleted)
 		closeErr = f2.Close()
 		if mErr != nil {
 			stop.Store(true)
