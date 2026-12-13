@@ -170,26 +170,29 @@ type Peer struct {
 	// remoteListenAddr is the peer's advertised host:port derived from the
 	// remote TCP IP and Hello.From.Port, used to avoid dialing seeds/candidates
 	// already connected inbound.
-	remoteListenAddr string
-	handler         Handler
-	writeCh         chan msgFrame
-	pbftWriteCh     chan msgFrame
-	ctrlWriteCh     chan msgFrame
-	writeQueueBytes atomic.Int64
-	budget          *writeBudget
-	sendMu          sync.Mutex // serializes enqueue publication + writeQueueBytes against terminal writer cleanup (lock order: sendMu -> budget.mu)
-	writeMu         sync.Mutex
-	deadlineMu      sync.Mutex // serializes goodbye flag + goodbyeDone + conn.SetWriteDeadline against writeLoop
-	goodbye         atomic.Bool
-	goodbyeDone     chan struct{}
-	started         atomic.Bool
-	writerExited    atomic.Bool
-	quit            chan struct{}
-	closed          atomic.Bool
-	disconnectCause atomic.Pointer[string]
-	wg              sync.WaitGroup
-	peerWG          *sync.WaitGroup // optional server-level WaitGroup tracking loops through OnPeerDisconnected
-	preDeadlineHook func()          // optional test hook called under writeMu just before deadlineMu.Lock in writeLoop
+	remoteListenAddr        string
+	handler                 Handler
+	writeCh                 chan msgFrame
+	pbftWriteCh             chan msgFrame
+	ctrlWriteCh             chan msgFrame
+	writeQueueBytes         atomic.Int64
+	budget                  *writeBudget
+	sendMu                  sync.Mutex // serializes enqueue publication + writeQueueBytes against terminal writer cleanup (lock order: sendMu -> budget.mu)
+	writeMu                 sync.Mutex
+	deadlineMu              sync.Mutex // serializes goodbye flag + goodbyeDone + conn.SetWriteDeadline + auto-cleanup close ownership
+	goodbye                 atomic.Bool
+	goodbyeDone             chan struct{}
+	started                 atomic.Bool
+	writerExited            atomic.Bool
+	quit                    chan struct{}
+	closed                  atomic.Bool
+	disconnectCause         atomic.Pointer[string]
+	wg                      sync.WaitGroup
+	peerWG                  *sync.WaitGroup // optional server-level WaitGroup tracking loops through OnPeerDisconnected
+	preDeadlineHook         func()          // optional test hook called under writeMu just before deadlineMu.Lock in writeLoop
+	afterReserveHook        func()          // optional test hook called under sendMu immediately after budget.reserve succeeds in enqueue
+	beforeWriterCleanupHook func()          // optional test hook called right before sendMu.Lock in finishWriterCleanup
+	onGoodbyeWaitHook       func()          // optional test hook called right before <-done in closeForAutoCleanup(true)
 
 	// lastSeenNanos holds the UnixNano timestamp of the most recent valid
 	// inbound post-handshake frame (or the handshake completion time if no
@@ -204,10 +207,10 @@ type Peer struct {
 	pingSentNanos atomic.Int64
 	waitForPong   atomic.Bool
 	// latencyMu guards cumulative moving average RTT state (libp2p Channel.updateAvgLatency).
-	latencyMu    sync.Mutex
+	latencyMu      sync.Mutex
 	totalLatencyMs int64
-	avgLatencyMs int64
-	latencyCount int64
+	avgLatencyMs   int64
+	latencyCount   int64
 	// compress toggles CompressMessage framing (UpgradeController.supportCompress).
 	// Defaults to true for backwards compatibility; SetCompress updates it from
 	// negotiated libp2p handshake versions.
@@ -404,6 +407,9 @@ func (p *Peer) finishWriterCleanup() {
 	if p == nil {
 		return
 	}
+	if hook := p.beforeWriterCleanupHook; hook != nil {
+		hook()
+	}
 	p.sendMu.Lock()
 	p.writerExited.Store(true)
 	p.writeQueueBytes.Store(0)
@@ -414,7 +420,45 @@ func (p *Peer) finishWriterCleanup() {
 	}
 }
 
-// Close closes the connection without waiting for goroutines.
+// closeConnNow finalizes peer closure after the caller has won the p.closed CAS.
+// Must NOT be called while holding p.deadlineMu or p.writeMu.
+func (p *Peer) closeConnNow() {
+	close(p.quit)
+	if p.conn != nil {
+		p.conn.Close()
+	}
+	if !p.started.Load() {
+		p.finishWriterCleanup()
+	}
+}
+
+// closeForAutoCleanup atomically coordinates automatic loop teardown (readLoop
+// disconnect and writeLoop exit) with GoodbyeAndClose under p.deadlineMu so
+// automatic cleanup cannot close p.conn after goodbye has claimed ownership.
+func (p *Peer) closeForAutoCleanup(waitForGoodbye bool) {
+	if p == nil {
+		return
+	}
+	p.deadlineMu.Lock()
+	if p.goodbye.Load() {
+		done := p.goodbyeDone
+		p.deadlineMu.Unlock()
+		if waitForGoodbye && done != nil {
+			if hook := p.onGoodbyeWaitHook; hook != nil {
+				hook()
+			}
+			<-done
+		}
+		return
+	}
+	wonClose := p.closed.CompareAndSwap(false, true)
+	p.deadlineMu.Unlock()
+	if wonClose {
+		p.closeConnNow()
+	}
+}
+
+// Close closes the connection without waiting for goroutines or goodbye.
 // Safe to call from within readLoop or keepaliveLoop (unlike Stop which would
 // deadlock).
 func (p *Peer) Close() {
@@ -422,13 +466,7 @@ func (p *Peer) Close() {
 		return
 	}
 	if p.closed.CompareAndSwap(false, true) {
-		close(p.quit)
-		if p.conn != nil {
-			p.conn.Close()
-		}
-		if !p.started.Load() {
-			p.finishWriterCleanup()
-		}
+		p.closeConnNow()
 	}
 }
 
@@ -471,6 +509,9 @@ func (p *Peer) enqueue(ch chan msgFrame, frame msgFrame) bool {
 		p.sendMu.Unlock()
 		p.evictForWriteBudget(victim)
 		return false
+	}
+	if hook := p.afterReserveHook; hook != nil {
+		hook()
 	}
 	p.writeQueueBytes.Add(sz)
 	select {
@@ -616,13 +657,16 @@ func (p *Peer) GoodbyeAndClose(reason p2ppb.DisconnectReason) {
 	}
 	p.RecordDisconnectCause("local shutdown: " + reason.String())
 	if p.conn == nil {
-		p.goodbye.Store(true)
 		p.Close()
 		return
 	}
 
 	deadline := time.Now().Add(250 * time.Millisecond)
 	p.deadlineMu.Lock()
+	if p.closed.Load() && !p.goodbye.Load() {
+		p.deadlineMu.Unlock()
+		return
+	}
 	if p.goodbyeDone == nil {
 		p.goodbyeDone = make(chan struct{})
 	}
@@ -806,11 +850,10 @@ func (p *Peer) readLoop() {
 func (p *Peer) writeLoop() {
 	defer p.doneLoop()
 	defer func() {
-		// If GoodbyeAndClose initiated shutdown, let it write the DISCONNECT
-		// frame and close the socket rather than closing p.conn underneath it.
-		if !p.goodbye.Load() {
-			p.Close()
-		}
+		// Coordinate automatic socket closure with GoodbyeAndClose under
+		// deadlineMu so writeLoop exit never closes p.conn underneath an active
+		// DISCONNECT write (and never waits on goodbyeDone).
+		p.closeForAutoCleanup(false)
 		p.finishWriterCleanup()
 	}()
 	if p.conn == nil {
@@ -975,18 +1018,10 @@ func (p *Peer) keepaliveLoop() {
 }
 
 func (p *Peer) disconnect() {
-	// If GoodbyeAndClose initiated graceful shutdown concurrently, wait for it
-	// to finish writing DISCONNECT and calling p.Close() before closing the
-	// socket or invoking OnPeerDisconnected.
-	if p.goodbye.Load() {
-		p.deadlineMu.Lock()
-		done := p.goodbyeDone
-		p.deadlineMu.Unlock()
-		if done != nil {
-			<-done
-		}
-	}
-	p.Close()
+	// Atomically coordinate closure ownership with GoodbyeAndClose under
+	// deadlineMu; if GoodbyeAndClose owns shutdown, wait for it to finish
+	// writing DISCONNECT and closing p.conn before invoking OnPeerDisconnected.
+	p.closeForAutoCleanup(true)
 	if p.handler != nil {
 		p.handler.OnPeerDisconnected(p)
 	}

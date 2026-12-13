@@ -24,8 +24,9 @@ const (
 	subtreeConcurrency     = 8
 	maxTreeDepth           = 4
 	maxTreesPerSync        = 32
-	maxTreeStateEntries    = 64 // bounds retained treeState keys across linked-tree rotations
-	treeSnapshotRetainGens = 2  // drop cached node/link payloads for trees unseen for >= 2 syncs
+	maxTreeStateEntries    = 64  // bounds retained treeState snapshot keys across linked-tree rotations
+	maxSeqWatermarkEntries = 128 // bounds retained inactive linked-tree rollback watermarks
+	treeSnapshotRetainGens = 2   // drop cached node/link payloads for trees unseen for >= 2 syncs
 )
 
 // TXTResolver abstracts DNS TXT lookups for hermetic unit testing.
@@ -49,6 +50,11 @@ type cachedTreeSnapshot struct {
 	lastSeen   uint64
 }
 
+type treeSeqWatermark struct {
+	seq      int32
+	lastSeen uint64
+}
+
 // Client synchronizes EIP-1459 TRON node discovery DNS trees.
 type Client struct {
 	treeURLs        []string
@@ -60,11 +66,12 @@ type Client struct {
 	syncDelay    time.Duration
 	syncInterval time.Duration
 
-	mu        sync.Mutex
-	cache     map[string]Entry
-	treeState map[string]cachedTreeSnapshot
-	rootSeq   map[string]int32 // permanent rollback watermarks for configured root URLs
-	syncGen   uint64
+	mu            sync.Mutex
+	cache         map[string]Entry
+	treeState     map[string]cachedTreeSnapshot
+	rootSeq       map[string]int32            // permanent rollback watermarks for configured root URLs
+	seqWatermarks map[string]treeSeqWatermark // compact rollback watermarks for linked trees
+	syncGen       uint64
 
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -99,6 +106,7 @@ func NewClient(treeURLs []string, enableIPv6 bool, onNodes func([]string)) *Clie
 		cache:           make(map[string]Entry),
 		treeState:       make(map[string]cachedTreeSnapshot),
 		rootSeq:         make(map[string]int32, len(configuredRoots)),
+		seqWatermarks:   make(map[string]treeSeqWatermark),
 		ctx:             ctx,
 		cancel:          cancel,
 		quit:            make(chan struct{}),
@@ -168,32 +176,112 @@ func (c *Client) nextSyncGen() uint64 {
 func (c *Client) pruneTreeState(currentGen uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.treeState) == 0 {
-		return
-	}
-	for k, st := range c.treeState {
-		if currentGen > st.lastSeen && currentGen-st.lastSeen >= treeSnapshotRetainGens {
-			if len(st.nodes) > 0 || len(st.links) > 0 || !st.incomplete {
-				st.nodes = nil
-				st.links = nil
-				st.incomplete = true
-				c.treeState[k] = st
+	if len(c.treeState) > 0 {
+		for k, st := range c.treeState {
+			if currentGen > st.lastSeen && currentGen-st.lastSeen >= treeSnapshotRetainGens {
+				if len(st.nodes) > 0 || len(st.links) > 0 || !st.incomplete {
+					st.nodes = nil
+					st.links = nil
+					st.incomplete = true
+					c.treeState[k] = st
+				}
+			}
+		}
+		for len(c.treeState) > maxTreeStateEntries {
+			if !c.evictOneTreeStateLocked(currentGen) {
+				break
 			}
 		}
 	}
-	for len(c.treeState) > maxTreeStateEntries {
-		if !c.evictOneTreeStateLocked(currentGen) {
+	c.pruneSeqWatermarksLocked(currentGen)
+}
+
+func (c *Client) seqWatermarkLimitLocked() int {
+	limit := maxSeqWatermarkEntries
+	if rootCap := len(c.configuredRoots) * maxTreesPerSync; rootCap > limit {
+		limit = rootCap
+	}
+	return limit
+}
+
+// pruneSeqWatermarksLocked bounds retained historical linked-tree rollback
+// watermarks while never evicting any active current/newer-generation tree.
+func (c *Client) pruneSeqWatermarksLocked(currentGen uint64) {
+	limit := c.seqWatermarkLimitLocked()
+	for len(c.seqWatermarks) > limit {
+		var oldestKey string
+		var oldestGen uint64
+		found := false
+		for k, wm := range c.seqWatermarks {
+			if wm.lastSeen >= currentGen {
+				continue
+			}
+			if !found || wm.lastSeen < oldestGen || (wm.lastSeen == oldestGen && k < oldestKey) {
+				oldestKey = k
+				oldestGen = wm.lastSeen
+				found = true
+			}
+		}
+		if !found {
 			break
 		}
+		delete(c.seqWatermarks, oldestKey)
 	}
+}
+
+func (c *Client) minSeqLocked(canonKey string) (int32, bool) {
+	var minSeq int32
+	have := false
+	if st, ok := c.treeState[canonKey]; ok {
+		minSeq = st.seq
+		have = true
+	}
+	if rootSeq, ok := c.rootSeq[canonKey]; ok && (!have || rootSeq > minSeq) {
+		minSeq = rootSeq
+		have = true
+	}
+	if wm, ok := c.seqWatermarks[canonKey]; ok && (!have || wm.seq > minSeq) {
+		minSeq = wm.seq
+		have = true
+	}
+	return minSeq, have
+}
+
+func (c *Client) recordWatermarkLocked(canonKey string, seq int32, gen uint64) {
+	if _, isRoot := c.configuredRoots[canonKey]; isRoot {
+		if c.rootSeq == nil {
+			c.rootSeq = make(map[string]int32)
+		}
+		if cur, ok := c.rootSeq[canonKey]; !ok || seq > cur {
+			c.rootSeq[canonKey] = seq
+		}
+		return
+	}
+	if c.seqWatermarks == nil {
+		c.seqWatermarks = make(map[string]treeSeqWatermark)
+	}
+	wm, ok := c.seqWatermarks[canonKey]
+	if !ok {
+		wm = treeSeqWatermark{seq: seq, lastSeen: gen}
+	} else {
+		if seq > wm.seq {
+			wm.seq = seq
+		}
+		if gen > wm.lastSeen {
+			wm.lastSeen = gen
+		}
+	}
+	c.seqWatermarks[canonKey] = wm
+	c.pruneSeqWatermarksLocked(gen)
 }
 
 // evictOneTreeStateLocked enforces the strict maxTreeStateEntries cap on
 // c.treeState while prioritizing retention of configured roots and active
 // current-generation snapshots:
 //  1. Oldest inactive non-configured entry (lastSeen < currentGen)
-//  2. Oldest non-configured entry (even if lastSeen == currentGen, e.g. >2 roots × 32 trees)
-//  3. Oldest entry overall (configured roots still retain rollback watermarks in c.rootSeq)
+//  2. Oldest non-configured entry (active linked trees still keep rollback watermarks in c.seqWatermarks)
+//  3. Oldest inactive configured root (permanent rollback watermarks remain in c.rootSeq)
+//  4. Oldest entry overall (permanent rollback watermarks remain in c.rootSeq)
 func (c *Client) evictOneTreeStateLocked(currentGen uint64) bool {
 	if len(c.treeState) == 0 {
 		return false
@@ -208,7 +296,7 @@ func (c *Client) evictOneTreeStateLocked(currentGen uint64) bool {
 					continue
 				}
 			}
-			if !allowCurrentGen && st.lastSeen == currentGen {
+			if !allowCurrentGen && st.lastSeen >= currentGen {
 				continue
 			}
 			if !found || st.lastSeen < oldestGen || (st.lastSeen == oldestGen && k < oldestKey) {
@@ -224,6 +312,10 @@ func (c *Client) evictOneTreeStateLocked(currentGen uint64) bool {
 		return true
 	}
 	if key, ok := pick(false, true); ok {
+		delete(c.treeState, key)
+		return true
+	}
+	if key, ok := pick(true, false); ok {
 		delete(c.treeState, key)
 		return true
 	}
@@ -329,24 +421,27 @@ func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth in
 	}
 
 	c.mu.Lock()
-	prev, havePrev := c.treeState[canonKey]
-	lastRootSeq, haveRootSeq := c.rootSeq[canonKey]
-	minSeq := prev.seq
-	haveMinSeq := havePrev
-	if haveRootSeq && (!haveMinSeq || lastRootSeq > minSeq) {
-		minSeq = lastRootSeq
-		haveMinSeq = true
-	}
-	if havePrev && root.Seq == prev.seq && !prev.incomplete && (!haveRootSeq || root.Seq >= lastRootSeq) {
-		prev.lastSeen = gen
-		c.treeState[canonKey] = prev
-	}
-	c.mu.Unlock()
+	minSeq, haveMinSeq := c.minSeqLocked(canonKey)
 	if haveMinSeq && root.Seq < minSeq {
+		c.mu.Unlock()
 		return fmt.Errorf("dns: root seq rollback at %q: got %d < last %d", link.Domain, root.Seq, minSeq)
 	}
-	if havePrev && root.Seq == prev.seq && !prev.incomplete {
-		for _, n := range prev.nodes {
+	prev, havePrev := c.treeState[canonKey]
+	var cachedNodes []DNSNode
+	var cachedLinks []*LinkEntry
+	cacheHit := havePrev && root.Seq == prev.seq && !prev.incomplete
+	if cacheHit {
+		if gen > prev.lastSeen {
+			prev.lastSeen = gen
+			c.treeState[canonKey] = prev
+		}
+		c.recordWatermarkLocked(canonKey, root.Seq, gen)
+		cachedNodes = prev.nodes
+		cachedLinks = prev.links
+	}
+	c.mu.Unlock()
+	if cacheHit {
+		for _, n := range cachedNodes {
 			addr := n.Addr(c.enableIPv6)
 			if addr == "" {
 				continue
@@ -356,11 +451,13 @@ func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth in
 				*out = append(*out, n)
 			}
 		}
-		for _, linked := range prev.links {
+		for _, linked := range cachedLinks {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			_ = c.syncTreeRecursive(ctx, linked.URL, depth+1, gen, seenTrees, seenAddr, out)
+			if err := c.syncTreeRecursive(ctx, linked.URL, depth+1, gen, seenTrees, seenAddr, out); err != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
 		}
 		return nil
 	}
@@ -368,16 +465,6 @@ func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth in
 	nodes, _, nodesTruncated, err := c.walkSubtree(ctx, link.Domain, root.ERoot, false)
 	if err != nil {
 		return err
-	}
-	for _, n := range nodes {
-		addr := n.Addr(c.enableIPv6)
-		if addr == "" {
-			continue
-		}
-		if _, ok := seenAddr[addr]; !ok {
-			seenAddr[addr] = struct{}{}
-			*out = append(*out, n)
-		}
 	}
 
 	_, links, linksTruncated, err := c.walkSubtree(ctx, link.Domain, root.LRoot, true)
@@ -389,18 +476,21 @@ func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth in
 		log.Warn("DNS subtree walk truncated at visit limit",
 			"domain", link.Domain, "seq", root.Seq, "limit", maxSubtreeVisits)
 	}
+
+	publishNodes := nodes
+	publishLinks := links
+
 	c.mu.Lock()
+	minSeq, haveMinSeq = c.minSeqLocked(canonKey)
+	if haveMinSeq && root.Seq < minSeq {
+		c.mu.Unlock()
+		return fmt.Errorf("dns: root seq rollback at %q: got %d < last %d", link.Domain, root.Seq, minSeq)
+	}
 	if c.treeState == nil {
 		c.treeState = make(map[string]cachedTreeSnapshot)
 	}
-	if _, isRoot := c.configuredRoots[canonKey]; isRoot {
-		if c.rootSeq == nil {
-			c.rootSeq = make(map[string]int32)
-		}
-		if cur, ok := c.rootSeq[canonKey]; !ok || root.Seq > cur {
-			c.rootSeq[canonKey] = root.Seq
-		}
-	}
+	c.recordWatermarkLocked(canonKey, root.Seq, gen)
+
 	existing, hadExisting := c.treeState[canonKey]
 	if !hadExisting {
 		for len(c.treeState) >= maxTreeStateEntries {
@@ -409,20 +499,23 @@ func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth in
 			}
 		}
 	}
+	lastSeen := gen
+	if hadExisting && existing.lastSeen > lastSeen {
+		lastSeen = existing.lastSeen
+	}
 	switch {
-	case hadExisting && existing.seq > root.Seq:
-		existing.lastSeen = gen
-		c.treeState[canonKey] = existing
 	case hadExisting && existing.seq == root.Seq && !existing.incomplete && truncated:
-		existing.lastSeen = gen
+		existing.lastSeen = lastSeen
 		c.treeState[canonKey] = existing
+		publishNodes = existing.nodes
+		publishLinks = existing.links
 	case truncated:
 		// Track root.Seq for rollback protection without freezing a truncated
 		// snapshot as complete on subsequent refreshes.
 		c.treeState[canonKey] = cachedTreeSnapshot{
 			seq:        root.Seq,
 			incomplete: true,
-			lastSeen:   gen,
+			lastSeen:   lastSeen,
 		}
 	default:
 		c.treeState[canonKey] = cachedTreeSnapshot{
@@ -430,16 +523,28 @@ func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth in
 			nodes:      append([]DNSNode(nil), nodes...),
 			links:      append([]*LinkEntry(nil), links...),
 			incomplete: false,
-			lastSeen:   gen,
+			lastSeen:   lastSeen,
 		}
 	}
 	c.mu.Unlock()
 
-	for _, linked := range links {
+	for _, n := range publishNodes {
+		addr := n.Addr(c.enableIPv6)
+		if addr == "" {
+			continue
+		}
+		if _, ok := seenAddr[addr]; !ok {
+			seenAddr[addr] = struct{}{}
+			*out = append(*out, n)
+		}
+	}
+	for _, linked := range publishLinks {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		_ = c.syncTreeRecursive(ctx, linked.URL, depth+1, gen, seenTrees, seenAddr, out)
+		if err := c.syncTreeRecursive(ctx, linked.URL, depth+1, gen, seenTrees, seenAddr, out); err != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 	}
 	return nil
 }

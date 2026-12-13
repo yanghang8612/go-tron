@@ -18,14 +18,14 @@ import (
 var log = gtronlog.NewModule("p2p/discover")
 
 const (
-	discoverCycle        = 7200 * time.Millisecond // libp2p KademliaOptions.DISCOVER_CYCLE
-	pingInterval         = 60 * time.Second        // how often we re-ping table nodes to refresh liveness
-	pingTimeout          = 15 * time.Second        // libp2p KadService.pingTimeout
-	findNodeTTL          = 30 * time.Second        // window during which Neighbours replies are accepted
-	kademliaAlpha        = 3                       // libp2p KademliaOptions.ALPHA
-	kademliaMaxLoop      = 5                       // libp2p KademliaOptions.MAX_LOOP_NUM
-	kademliaWait         = 100 * time.Millisecond  // libp2p KademliaOptions.WAIT_TIME
-	maxUDPPacket         = 4096                    // fits dual-stack 16-entry Neighbours frames
+	discoverCycle           = 7200 * time.Millisecond // libp2p KademliaOptions.DISCOVER_CYCLE
+	pingInterval            = 60 * time.Second        // how often we re-ping table nodes to refresh liveness
+	pingTimeout             = 15 * time.Second        // libp2p KadService.pingTimeout
+	findNodeTTL             = 30 * time.Second        // window during which Neighbours replies are accepted
+	kademliaAlpha           = 3                       // libp2p KademliaOptions.ALPHA
+	kademliaMaxLoop         = 5                       // libp2p KademliaOptions.MAX_LOOP_NUM
+	kademliaWait            = 100 * time.Millisecond  // libp2p KademliaOptions.WAIT_TIME
+	maxUDPPacket            = 4096                    // fits dual-stack 16-entry Neighbours frames
 	maxBootstrapSeeds       = 128
 	maxPacketWorkers        = 64
 	maxPendingPings         = 1024
@@ -599,7 +599,9 @@ func (s *Service) handlePacket(data []byte, from *net.UDPAddr) {
 		key := addrKey(from.IP, from.Port)
 		s.pendingPingsMu.Lock()
 		pp, solicited := s.pendingPings[key]
+		var sentAt time.Time
 		if solicited {
+			sentAt = pp.sentAt
 			delete(s.pendingPings, key)
 			delete(s.pendingReplacements, key)
 		}
@@ -607,7 +609,7 @@ func (s *Service) handlePacket(data []byte, from *net.UDPAddr) {
 		if !solicited {
 			return
 		}
-		if rtt := time.Since(pp.sentAt); rtt >= 0 {
+		if rtt := time.Since(sentAt); rtt >= 0 {
 			sender.RTT = rtt
 		}
 
@@ -1044,7 +1046,7 @@ func (s *Service) sendPingAndTrackOpts(target *net.UDPAddr, remoteEP *discoverpb
 	s.pendingPingsMu.Lock()
 	entry.activeSends--
 	if err == nil {
-		if !entry.succeeded {
+		if s.pendingPings[key] == entry && !entry.succeeded {
 			entry.succeeded = true
 			entry.sentAt = time.Now()
 		}

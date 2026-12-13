@@ -4,16 +4,18 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	ethcrypto "github.com/ethereum/go-ethereum/crypto"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
-	"sync/atomic"
-	"time"
 )
 
 type mockTXTResolver map[string][]string
@@ -147,14 +149,14 @@ func TestSyncTreeMultiLevelLinkedAndSecurityRejects(t *testing.T) {
 	rootB := makeSignedRootRecord(t, privB, nodesBHash, linkEmptyHash, 3)
 
 	res := mockTXTResolver{
-		"a.trondisco.test":                  {rootA},
-		branchAHash + ".a.trondisco.test":   {branchA},
-		nodesAHash + ".a.trondisco.test":    {nodesA},
-		lRootAHash + ".a.trondisco.test":    {lRootA},
+		"a.trondisco.test":                     {rootA},
+		branchAHash + ".a.trondisco.test":      {branchA},
+		nodesAHash + ".a.trondisco.test":       {nodesA},
+		lRootAHash + ".a.trondisco.test":       {lRootA},
 		EntryHash(treeB) + ".a.trondisco.test": {treeB},
-		"b.trondisco.test":                  {rootB},
-		nodesBHash + ".b.trondisco.test":    {nodesB},
-		linkEmptyHash + ".b.trondisco.test": {linkEmpty},
+		"b.trondisco.test":                     {rootB},
+		nodesBHash + ".b.trondisco.test":       {nodesB},
+		linkEmptyHash + ".b.trondisco.test":    {linkEmpty},
 	}
 
 	client := NewClient([]string{treeA}, false, nil)
@@ -267,11 +269,11 @@ func TestDNSValidationAndSecurityHardening(t *testing.T) {
 
 	var lookups atomic.Int32
 	resMap := mockTXTResolver{
-		"example.test":                      {"tree-root-v1:bogus", rootSeq10},
-		nodesHash + ".example.test":         {"nodes:invalid", nodesRec},
-		lRootHash + ".example.test":         {lRootBranch},
+		"example.test":                        {"tree-root-v1:bogus", rootSeq10},
+		nodesHash + ".example.test":           {"nodes:invalid", nodesRec},
+		lRootHash + ".example.test":           {lRootBranch},
 		EntryHash(lowerURL) + ".example.test": {lowerURL},
-		"EXAMPLE.TEST.":                     {rootSeq10},
+		"EXAMPLE.TEST.":                       {rootSeq10},
 	}
 	res := countingTXTResolver{inner: resMap, calls: &lookups}
 
@@ -632,21 +634,23 @@ func TestMultiRootSyncOnceProtectsLaterConfiguredRootFromEviction(t *testing.T) 
 
 // NET-36 (Item #2): Three fully populated disjoint configured roots (3 × 32 = 96
 // active trees in a single syncOnce round) must strictly respect maxTreeStateEntries (64)
-// while preserving rollback watermarks for all 3 roots.
+// while preserving rollback watermarks for all 3 configured roots AND all 93 active
+// linked child trees (including children evicted from treeState).
 func TestDNSClientThreeDisjointPopulatedRootsStrictlyBounded(t *testing.T) {
 	emptyBranch := BranchPrefix
 	emptyHash := EntryHash(emptyBranch)
 	res := make(mockTXTResolver)
 
-	type rootInfo struct {
+	type treeInfo struct {
 		priv      *ecdsa.PrivateKey
 		domain    string
 		url       string
+		key       string
 		nodesHash string
 	}
-	var roots []rootInfo
+	var roots []treeInfo
+	var children []treeInfo
 	var urls []string
-	childCounter := 0
 
 	for r := 0; r < 3; r++ {
 		priv, err := ethcrypto.GenerateKey()
@@ -655,6 +659,7 @@ func TestDNSClientThreeDisjointPopulatedRootsStrictlyBounded(t *testing.T) {
 		}
 		domain := fmt.Sprintf("disjoint-root-%d.trondisco.test", r)
 		url := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&priv.PublicKey)) + "@" + domain
+		lRoot, _ := ParseLinkEntry(url)
 		ep := &corepb.Endpoint{Address: []byte(fmt.Sprintf("198.51.10.%d", r+1)), Port: 18888, NodeId: make([]byte, 64)}
 		nodesRec := makeNodesRecord(t, ep)
 		nodesHash := EntryHash(nodesRec)
@@ -663,13 +668,13 @@ func TestDNSClientThreeDisjointPopulatedRootsStrictlyBounded(t *testing.T) {
 
 		var linkHashes []string
 		for k := 0; k < 31; k++ {
-			childCounter++
 			privC, err := ethcrypto.GenerateKey()
 			if err != nil {
 				t.Fatal(err)
 			}
 			cDomain := fmt.Sprintf("disjoint-r%d-c%02d.trondisco.test", r, k)
 			cURL := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&privC.PublicKey)) + "@" + cDomain
+			lChild, _ := ParseLinkEntry(cURL)
 			epC := &corepb.Endpoint{
 				Address: []byte(fmt.Sprintf("198.51.%d.%d", 20+r, k+1)),
 				Port:    18888,
@@ -677,19 +682,32 @@ func TestDNSClientThreeDisjointPopulatedRootsStrictlyBounded(t *testing.T) {
 			}
 			cNodes := makeNodesRecord(t, epC)
 			cNodesHash := EntryHash(cNodes)
-			res[cDomain] = []string{makeSignedRootRecord(t, privC, cNodesHash, emptyHash, 1)}
+			res[cDomain] = []string{makeSignedRootRecord(t, privC, cNodesHash, emptyHash, 50)}
 			res[cNodesHash+"."+cDomain] = []string{cNodes}
 			res[emptyHash+"."+cDomain] = []string{emptyBranch}
 			cLinkHash := EntryHash(cURL)
 			res[cLinkHash+"."+domain] = []string{cURL}
 			linkHashes = append(linkHashes, cLinkHash)
+			children = append(children, treeInfo{
+				priv:      privC,
+				domain:    cDomain,
+				url:       cURL,
+				key:       canonicalTreeKey(lChild),
+				nodesHash: cNodesHash,
+			})
 		}
 		lBranch := BranchPrefix + strings.Join(linkHashes, ",")
 		lBranchHash := EntryHash(lBranch)
 		res[lBranchHash+"."+domain] = []string{lBranch}
 		res[domain] = []string{makeSignedRootRecord(t, priv, nodesHash, lBranchHash, 10)}
 
-		roots = append(roots, rootInfo{priv: priv, domain: domain, url: url, nodesHash: nodesHash})
+		roots = append(roots, treeInfo{
+			priv:      priv,
+			domain:    domain,
+			url:       url,
+			key:       canonicalTreeKey(lRoot),
+			nodesHash: nodesHash,
+		})
 		urls = append(urls, url)
 	}
 
@@ -700,6 +718,13 @@ func TestDNSClientThreeDisjointPopulatedRootsStrictlyBounded(t *testing.T) {
 	client.mu.Lock()
 	stateLen := len(client.treeState)
 	rootSeqLen := len(client.rootSeq)
+	watermarkLen := len(client.seqWatermarks)
+	var evictedChildren []treeInfo
+	for _, ch := range children {
+		if _, inState := client.treeState[ch.key]; !inState {
+			evictedChildren = append(evictedChildren, ch)
+		}
+	}
 	client.mu.Unlock()
 	if stateLen > maxTreeStateEntries {
 		t.Fatalf("3×32 disjoint roots retained %d treeState entries, want <= %d", stateLen, maxTreeStateEntries)
@@ -707,14 +732,359 @@ func TestDNSClientThreeDisjointPopulatedRootsStrictlyBounded(t *testing.T) {
 	if rootSeqLen != 3 {
 		t.Fatalf("rootSeq tracked %d configured roots, want 3", rootSeqLen)
 	}
+	if watermarkLen != len(children) {
+		t.Fatalf("seqWatermarks tracked %d active linked children, want %d", watermarkLen, len(children))
+	}
+	if len(evictedChildren) < 32 {
+		t.Fatalf("expected at least 32 active linked children evicted from treeState, got %d", len(evictedChildren))
+	}
 
-	// All 3 configured roots must reject rollback to seq=9 < 10.
+	// Immediately revisit EVERY evicted active linked child with rolled-back seq=49 < 50:
+	// even though its heavy snapshot was evicted from treeState, its active watermark in
+	// seqWatermarks must reject the rollback.
+	for i, ch := range evictedChildren {
+		client.mu.Lock()
+		_, inState := client.treeState[ch.key]
+		client.mu.Unlock()
+		if inState {
+			t.Fatalf("evicted child %d unexpectedly present in treeState before rollback check", i)
+		}
+		res[ch.domain] = []string{makeSignedRootRecord(t, ch.priv, ch.nodesHash, emptyHash, 49)}
+		if _, err := client.SyncTree(context.Background(), ch.url); err == nil {
+			t.Fatalf("evicted active linked child %d (%s) accepted rollback seq=49 < 50", i, ch.domain)
+		}
+	}
+
+	// All 3 configured roots must also reject rollback to seq=9 < 10.
 	for i, ri := range roots {
 		res[ri.domain] = []string{makeSignedRootRecord(t, ri.priv, ri.nodesHash, emptyHash, 9)}
 		if _, err := client.SyncTree(context.Background(), ri.url); err == nil {
 			t.Fatalf("root %d failed to reject rollback seq=9 < 10", i)
 		}
 	}
+}
+
+// NET-36 (Item #11): Independently verify that c.rootSeq rejects rollback even
+// AFTER a configured root's snapshot has actually been evicted from c.treeState
+// (and is absent from c.seqWatermarks).
+func TestConfiguredRootWatermarkRejectsRollbackAfterTreeStateEviction(t *testing.T) {
+	emptyBranch := BranchPrefix
+	emptyHash := EntryHash(emptyBranch)
+	res := make(mockTXTResolver)
+
+	type rootInfo struct {
+		priv      *ecdsa.PrivateKey
+		domain    string
+		url       string
+		key       string
+		nodesHash string
+	}
+	totalRoots := maxTreeStateEntries + 1 // 65 configured roots forces eviction of >= 1 configured root
+	roots := make([]rootInfo, 0, totalRoots)
+	urls := make([]string, 0, totalRoots)
+	for i := 0; i < totalRoots; i++ {
+		priv, err := ethcrypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		domain := fmt.Sprintf("cfg-root-%03d.trondisco.test", i)
+		url := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&priv.PublicKey)) + "@" + domain
+		l, _ := ParseLinkEntry(url)
+		ep := &corepb.Endpoint{
+			Address: []byte(fmt.Sprintf("198.51.%d.%d", (i/250)+100, (i%250)+1)),
+			Port:    18888,
+			NodeId:  make([]byte, 64),
+		}
+		nodesRec := makeNodesRecord(t, ep)
+		nodesHash := EntryHash(nodesRec)
+		res[nodesHash+"."+domain] = []string{nodesRec}
+		res[emptyHash+"."+domain] = []string{emptyBranch}
+		res[domain] = []string{makeSignedRootRecord(t, priv, nodesHash, emptyHash, 50)}
+		roots = append(roots, rootInfo{
+			priv:      priv,
+			domain:    domain,
+			url:       url,
+			key:       canonicalTreeKey(l),
+			nodesHash: nodesHash,
+		})
+		urls = append(urls, url)
+	}
+
+	client := NewClient(urls, false, nil)
+	client.resolver = res
+
+	// Round 1: all 65 configured roots sync at seq=50.
+	client.syncOnce()
+	// Round 2: take roots[0] offline while the other 64 roots refresh at gen=2,
+	// forcing tier-3 eviction of offline roots[0] out of treeState.
+	delete(res, roots[0].domain)
+	client.syncOnce()
+
+	client.mu.Lock()
+	stateLen := len(client.treeState)
+	_, inTreeState := client.treeState[roots[0].key]
+	_, inSeqWM := client.seqWatermarks[roots[0].key]
+	savedRootSeq, hasRootSeq := client.rootSeq[roots[0].key]
+	client.mu.Unlock()
+
+	if stateLen > maxTreeStateEntries {
+		t.Fatalf("len(treeState) = %d, want <= %d", stateLen, maxTreeStateEntries)
+	}
+	if inTreeState {
+		t.Fatal("expected offline configured root[0] to be evicted from treeState")
+	}
+	if inSeqWM {
+		t.Fatal("configured root[0] should be tracked in rootSeq, not seqWatermarks")
+	}
+	if !hasRootSeq || savedRootSeq != 50 {
+		t.Fatalf("rootSeq[root0] = (%d, %v), want (50, true)", savedRootSeq, hasRootSeq)
+	}
+
+	// Revisit roots[0] with seq=49 < 50: must be rejected solely via c.rootSeq!
+	res[roots[0].domain] = []string{makeSignedRootRecord(t, roots[0].priv, roots[0].nodesHash, emptyHash, 49)}
+	if _, err := client.SyncTree(context.Background(), roots[0].url); err == nil {
+		t.Fatal("expected evicted configured root[0] to reject seq=49 < 50 via c.rootSeq")
+	}
+}
+
+type controlledOverlapResolver struct {
+	mu      sync.Mutex
+	records map[string][]string
+	onQuery func(name string)
+}
+
+func (r *controlledOverlapResolver) LookupTXT(ctx context.Context, name string) ([]string, error) {
+	if r.onQuery != nil {
+		r.onQuery(name)
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	r.mu.Lock()
+	vals, ok := r.records[name]
+	r.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("nxdomain: %s", name)
+	}
+	return vals, nil
+}
+
+// NET-36 (Item #4): Overlapping concurrent refreshes where seq=50 completes
+// while an older seq=49 walk is paused inside walkSubtree must reject seq=49 on
+// publication (returning rollback error, zero stale nodes, zero stale link
+// recursion, and never moving lastSeen backward or reinstalling seq=49 after eviction).
+func TestDNSClientOverlappingRefreshRejectsObsoleteSequence(t *testing.T) {
+	runCase := func(t *testing.T, evictNewerBeforeResume bool) {
+		privRoot, err := ethcrypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		privChild, err := ethcrypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rootDomain := "overlap-root.trondisco.test"
+		rootURL := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&privRoot.PublicKey)) + "@" + rootDomain
+		lRoot, _ := ParseLinkEntry(rootURL)
+		rootKey := canonicalTreeKey(lRoot)
+
+		staleChildDomain := "stale-child.trondisco.test"
+		staleChildURL := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&privChild.PublicKey)) + "@" + staleChildDomain
+
+		emptyBranch := BranchPrefix
+		emptyHash := EntryHash(emptyBranch)
+
+		nodes49 := makeNodesRecord(t, &corepb.Endpoint{Address: []byte("198.51.49.1"), Port: 18888, NodeId: make([]byte, 64)})
+		nodes49Hash := EntryHash(nodes49)
+		nodes50 := makeNodesRecord(t, &corepb.Endpoint{Address: []byte("198.51.50.1"), Port: 18888, NodeId: make([]byte, 64)})
+		nodes50Hash := EntryHash(nodes50)
+
+		staleLinkHash := EntryHash(staleChildURL)
+		staleLBranch := BranchPrefix + staleLinkHash
+		staleLBranchHash := EntryHash(staleLBranch)
+
+		res := &controlledOverlapResolver{
+			records: map[string][]string{
+				rootDomain:                          {makeSignedRootRecord(t, privRoot, nodes49Hash, staleLBranchHash, 49)},
+				nodes49Hash + "." + rootDomain:      {nodes49},
+				nodes50Hash + "." + rootDomain:      {nodes50},
+				staleLBranchHash + "." + rootDomain: {staleLBranch},
+				staleLinkHash + "." + rootDomain:    {staleChildURL},
+				emptyHash + "." + rootDomain:        {emptyBranch},
+				staleChildDomain:                    {makeSignedRootRecord(t, privChild, emptyHash, emptyHash, 1)},
+				emptyHash + "." + staleChildDomain:  {emptyBranch},
+			},
+		}
+
+		walk49Entered := make(chan struct{})
+		releaseWalk49 := make(chan struct{})
+		var paused atomic.Bool
+		var releaseOnce sync.Once
+		unblockWalk49 := func() {
+			releaseOnce.Do(func() { close(releaseWalk49) })
+		}
+		defer unblockWalk49()
+
+		var staleChildLookups atomic.Int32
+		res.onQuery = func(name string) {
+			if name == staleChildDomain {
+				staleChildLookups.Add(1)
+			}
+			if name == nodes49Hash+"."+rootDomain && paused.CompareAndSwap(false, true) {
+				close(walk49Entered)
+				<-releaseWalk49
+			}
+		}
+
+		client := NewClient([]string{rootURL}, false, nil)
+		client.resolver = res
+
+		type syncResult struct {
+			nodes []DNSNode
+			err   error
+		}
+		res49Ch := make(chan syncResult, 1)
+		go func() {
+			nodes, err := client.SyncTree(context.Background(), rootURL)
+			res49Ch <- syncResult{nodes: nodes, err: err}
+		}()
+
+		select {
+		case <-walk49Entered:
+		case <-time.After(time.Second):
+			t.Fatal("seq=49 walk never paused on nodes49Hash lookup")
+		}
+
+		// Advance root to seq=50 and complete a concurrent SyncTree while seq=49 is paused.
+		res.mu.Lock()
+		res.records[rootDomain] = []string{makeSignedRootRecord(t, privRoot, nodes50Hash, emptyHash, 50)}
+		res.mu.Unlock()
+
+		nodes50Out, err := client.SyncTree(context.Background(), rootURL)
+		if err != nil {
+			t.Fatalf("seq=50 concurrent SyncTree failed: %v", err)
+		}
+		if len(nodes50Out) != 1 || nodes50Out[0].Addr(false) != "198.51.50.1:18888" {
+			t.Fatalf("seq=50 nodes = %+v, want 198.51.50.1:18888", nodes50Out)
+		}
+
+		client.mu.Lock()
+		gen50 := client.treeState[rootKey].lastSeen
+		if evictNewerBeforeResume {
+			delete(client.treeState, rootKey)
+		}
+		client.mu.Unlock()
+
+		// Release older seq=49 traversal: must fail rollback check on publication.
+		unblockWalk49()
+		r49 := <-res49Ch
+		if r49.err == nil {
+			t.Fatalf("expected obsolete seq=49 SyncTree to return rollback error, got nodes=%+v", r49.nodes)
+		}
+		if len(r49.nodes) != 0 {
+			t.Fatalf("obsolete seq=49 returned %d stale nodes, want 0", len(r49.nodes))
+		}
+		if got := staleChildLookups.Load(); got != 0 {
+			t.Fatalf("obsolete seq=49 recursed into stale linked child (%d lookups), want 0", got)
+		}
+
+		client.mu.Lock()
+		st, hasState := client.treeState[rootKey]
+		savedRootSeq := client.rootSeq[rootKey]
+		client.mu.Unlock()
+
+		if savedRootSeq != 50 {
+			t.Fatalf("rootSeq = %d, want 50", savedRootSeq)
+		}
+		if evictNewerBeforeResume {
+			if hasState {
+				t.Fatalf("obsolete seq=49 reinstalled evicted treeState entry: %+v", st)
+			}
+		} else {
+			if !hasState || st.seq != 50 {
+				t.Fatalf("treeState after obsolete seq=49: has=%v seq=%d, want seq=50", hasState, st.seq)
+			}
+			if st.lastSeen < gen50 {
+				t.Fatalf("older seq=49 moved lastSeen backward: got %d < %d", st.lastSeen, gen50)
+			}
+		}
+	}
+
+	t.Run("retains_newer_snapshot", func(t *testing.T) { runCase(t, false) })
+	t.Run("evicted_newer_snapshot_not_reinstalled", func(t *testing.T) { runCase(t, true) })
+
+	// Also verify equal-sequence overlapping refreshes never move lastSeen backward.
+	t.Run("equal_seq_monotonic_lastSeen", func(t *testing.T) {
+		privRoot, err := ethcrypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rootDomain := "overlap-same-seq.trondisco.test"
+		rootURL := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&privRoot.PublicKey)) + "@" + rootDomain
+		lRoot, _ := ParseLinkEntry(rootURL)
+		rootKey := canonicalTreeKey(lRoot)
+
+		emptyBranch := BranchPrefix
+		emptyHash := EntryHash(emptyBranch)
+		nodes50 := makeNodesRecord(t, &corepb.Endpoint{Address: []byte("198.51.50.2"), Port: 18888, NodeId: make([]byte, 64)})
+		nodes50Hash := EntryHash(nodes50)
+
+		walkAEntered := make(chan struct{})
+		releaseWalkA := make(chan struct{})
+		var pausedA atomic.Bool
+		var releaseOnce sync.Once
+		unblockWalkA := func() {
+			releaseOnce.Do(func() { close(releaseWalkA) })
+		}
+		defer unblockWalkA()
+
+		res := &controlledOverlapResolver{
+			records: map[string][]string{
+				rootDomain:                     {makeSignedRootRecord(t, privRoot, nodes50Hash, emptyHash, 50)},
+				nodes50Hash + "." + rootDomain: {nodes50},
+				emptyHash + "." + rootDomain:   {emptyBranch},
+			},
+			onQuery: func(name string) {
+				if name == nodes50Hash+"."+rootDomain && pausedA.CompareAndSwap(false, true) {
+					close(walkAEntered)
+					<-releaseWalkA
+				}
+			},
+		}
+
+		client := NewClient([]string{rootURL}, false, nil)
+		client.resolver = res
+
+		errACh := make(chan error, 1)
+		go func() {
+			_, err := client.SyncTree(context.Background(), rootURL)
+			errACh <- err
+		}()
+		select {
+		case <-walkAEntered:
+		case <-time.After(time.Second):
+			t.Fatal("first equal-seq walk never paused")
+		}
+
+		// Second concurrent SyncTree has higher gen (gen=2) and completes first.
+		if _, err := client.SyncTree(context.Background(), rootURL); err != nil {
+			t.Fatalf("second equal-seq SyncTree failed: %v", err)
+		}
+		client.mu.Lock()
+		genB := client.treeState[rootKey].lastSeen
+		client.mu.Unlock()
+
+		unblockWalkA()
+		if err := <-errACh; err != nil {
+			t.Fatalf("first equal-seq SyncTree failed: %v", err)
+		}
+		client.mu.Lock()
+		gotLastSeen := client.treeState[rootKey].lastSeen
+		client.mu.Unlock()
+		if gotLastSeen < genB {
+			t.Fatalf("older equal-seq walk moved lastSeen backward: got %d < %d", gotLastSeen, genB)
+		}
+	})
 }
 
 type cancelAfterNResolver struct {
@@ -732,43 +1102,236 @@ func (r *cancelAfterNResolver) LookupTXT(ctx context.Context, name string) ([]st
 	return r.inner.LookupTXT(ctx, name)
 }
 
-// NET-36 (Item #3): Repeated partially completed / cancelled SyncTree and
-// failing syncOnce rounds must still enforce len(treeState) <= maxTreeStateEntries.
+// NET-36 (Items #3 & #11): Repeated partially completed / cancelled SyncTree AND
+// failing/cancelled periodic syncOnce rounds must verify context.Canceled identity,
+// partial snapshot progress, strict <= 64 treeState & bounded seqWatermarks caps,
+// and stale payload pruning on retained entries.
 func TestDNSClientFailedAndCancelledPartialSyncsRemainBounded(t *testing.T) {
-	privRoot, err := ethcrypto.GenerateKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	rootDomain := "partial-root.trondisco.test"
-	rootURL := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&privRoot.PublicKey)) + "@" + rootDomain
-	emptyBranch := BranchPrefix
-	emptyHash := EntryHash(emptyBranch)
-	epRoot := &corepb.Endpoint{Address: []byte("198.51.100.1"), Port: 18888, NodeId: make([]byte, 64)}
-	rootNodes := makeNodesRecord(t, epRoot)
-	rootNodesHash := EntryHash(rootNodes)
+	t.Run("cancelled_SyncTree_partial_progress_and_bounds", func(t *testing.T) {
+		privRoot, err := ethcrypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rootDomain := "partial-root.trondisco.test"
+		rootURL := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&privRoot.PublicKey)) + "@" + rootDomain
+		emptyBranch := BranchPrefix
+		emptyHash := EntryHash(emptyBranch)
+		epRoot := &corepb.Endpoint{Address: []byte("198.51.100.1"), Port: 18888, NodeId: make([]byte, 64)}
+		rootNodes := makeNodesRecord(t, epRoot)
+		rootNodesHash := EntryHash(rootNodes)
 
-	res := mockTXTResolver{
-		rootNodesHash + "." + rootDomain: {rootNodes},
-		emptyHash + "." + rootDomain:     {emptyBranch},
-	}
+		res := mockTXTResolver{
+			rootNodesHash + "." + rootDomain: {rootNodes},
+			emptyHash + "." + rootDomain:     {emptyBranch},
+		}
 
-	client := NewClient([]string{rootURL}, false, nil)
-	childID := 0
+		client := NewClient([]string{rootURL}, false, nil)
+		childID := 0
 
-	// Run 10 rounds of 20 fresh linked children where each SyncTree cancels mid-traversal
-	// (after ~12 child trees have already been stored in treeState), returning context.Canceled.
-	for round := 1; round <= 10; round++ {
+		// Run 10 rounds of 20 fresh linked children where each SyncTree cancels mid-traversal
+		// (after several child trees have already been stored in treeState).
+		for round := 1; round <= 10; round++ {
+			var linkHashes []string
+			var roundChildKeys []string
+			for k := 0; k < 20; k++ {
+				childID++
+				privC, err := ethcrypto.GenerateKey()
+				if err != nil {
+					t.Fatal(err)
+				}
+				cDomain := fmt.Sprintf("cancel-child-%03d.trondisco.test", childID)
+				cURL := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&privC.PublicKey)) + "@" + cDomain
+				lChild, _ := ParseLinkEntry(cURL)
+				roundChildKeys = append(roundChildKeys, canonicalTreeKey(lChild))
+				epC := &corepb.Endpoint{
+					Address: []byte(fmt.Sprintf("198.51.%d.%d", (childID/250)+50, (childID%250)+1)),
+					Port:    18888,
+					NodeId:  make([]byte, 64),
+				}
+				cNodes := makeNodesRecord(t, epC)
+				cNodesHash := EntryHash(cNodes)
+				res[cDomain] = []string{makeSignedRootRecord(t, privC, cNodesHash, emptyHash, 1)}
+				res[cNodesHash+"."+cDomain] = []string{cNodes}
+				res[emptyHash+"."+cDomain] = []string{emptyBranch}
+				cLinkHash := EntryHash(cURL)
+				res[cLinkHash+"."+rootDomain] = []string{cURL}
+				linkHashes = append(linkHashes, cLinkHash)
+			}
+			lBranch := BranchPrefix + strings.Join(linkHashes, ",")
+			lBranchHash := EntryHash(lBranch)
+			res[lBranchHash+"."+rootDomain] = []string{lBranch}
+			res[rootDomain] = []string{makeSignedRootRecord(t, privRoot, rootNodesHash, lBranchHash, int32(round))}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			client.resolver = &cancelAfterNResolver{
+				inner:     res,
+				cancelAt:  50, // root + 20 link entries + ~9 child trees succeed, then cancel mid-walk
+				cancelCtx: cancel,
+			}
+			_, err := client.SyncTree(ctx, rootURL)
+			cancel()
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("round %d: expected context.Canceled, got %v", round, err)
+			}
+
+			client.mu.Lock()
+			n := len(client.treeState)
+			wmLen := len(client.seqWatermarks)
+			partialStored := 0
+			for _, ck := range roundChildKeys {
+				if _, ok := client.treeState[ck]; ok {
+					partialStored++
+				}
+			}
+			stalePayloads := 0
+			curGen := client.syncGen
+			for _, st := range client.treeState {
+				if curGen > st.lastSeen && curGen-st.lastSeen >= treeSnapshotRetainGens {
+					if len(st.nodes) > 0 || len(st.links) > 0 || !st.incomplete {
+						stalePayloads++
+					}
+				}
+			}
+			client.mu.Unlock()
+			if partialStored == 0 {
+				t.Fatalf("round %d: expected partial child snapshots to be stored before cancellation", round)
+			}
+			if n > maxTreeStateEntries {
+				t.Fatalf("round %d after cancelled SyncTree: len(treeState) = %d, want <= %d", round, n, maxTreeStateEntries)
+			}
+			if wmLen > maxSeqWatermarkEntries {
+				t.Fatalf("round %d after cancelled SyncTree: len(seqWatermarks) = %d, want <= %d", round, wmLen, maxSeqWatermarkEntries)
+			}
+			if stalePayloads != 0 {
+				t.Fatalf("round %d: found %d stale retained entries with unpruned payloads", round, stalePayloads)
+			}
+		}
+	})
+
+	t.Run("periodic_syncOnce_failures_and_cancel_prune_stale_payloads", func(t *testing.T) {
+		privRoot1, err := ethcrypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		privRoot2, err := ethcrypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		r1Domain := "periodic-ok.trondisco.test"
+		r2Domain := "periodic-fail.trondisco.test"
+		r1URL := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&privRoot1.PublicKey)) + "@" + r1Domain
+		r2URL := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&privRoot2.PublicKey)) + "@" + r2Domain
+		emptyBranch := BranchPrefix
+		emptyHash := EntryHash(emptyBranch)
+		r1Nodes := makeNodesRecord(t, &corepb.Endpoint{Address: []byte("198.51.110.1"), Port: 18888, NodeId: make([]byte, 64)})
+		r1NodesHash := EntryHash(r1Nodes)
+
+		res := mockTXTResolver{
+			r1NodesHash + "." + r1Domain: {r1Nodes},
+			emptyHash + "." + r1Domain:   {emptyBranch},
+			// r2Domain intentionally missing -> every syncOnce round fails on root 2.
+		}
+
+		var delivered atomic.Int32
+		client := NewClient([]string{r1URL, r2URL}, false, func(addrs []string) {
+			if len(addrs) > 0 {
+				delivered.Add(1)
+			}
+		})
+		client.resolver = res
+
+		// Run 6 periodic syncOnce rounds where root 1 publishes 18 fresh children
+		// each round (108 total > 64) and root 2 fails lookup every round.
+		childID := 0
+		var round1ChildKeys []string
+		for round := 1; round <= 6; round++ {
+			var linkHashes []string
+			for k := 0; k < 18; k++ {
+				childID++
+				privC, err := ethcrypto.GenerateKey()
+				if err != nil {
+					t.Fatal(err)
+				}
+				cDomain := fmt.Sprintf("periodic-child-%03d.trondisco.test", childID)
+				cURL := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&privC.PublicKey)) + "@" + cDomain
+				lChild, _ := ParseLinkEntry(cURL)
+				if round == 1 {
+					round1ChildKeys = append(round1ChildKeys, canonicalTreeKey(lChild))
+				}
+				epC := &corepb.Endpoint{
+					Address: []byte(fmt.Sprintf("198.51.%d.%d", (childID/250)+70, (childID%250)+1)),
+					Port:    18888,
+					NodeId:  make([]byte, 64),
+				}
+				cNodes := makeNodesRecord(t, epC)
+				cNodesHash := EntryHash(cNodes)
+				res[cDomain] = []string{makeSignedRootRecord(t, privC, cNodesHash, emptyHash, 1)}
+				res[cNodesHash+"."+cDomain] = []string{cNodes}
+				res[emptyHash+"."+cDomain] = []string{emptyBranch}
+				cLinkHash := EntryHash(cURL)
+				res[cLinkHash+"."+r1Domain] = []string{cURL}
+				linkHashes = append(linkHashes, cLinkHash)
+			}
+			lBranch := BranchPrefix + strings.Join(linkHashes, ",")
+			lBranchHash := EntryHash(lBranch)
+			res[lBranchHash+"."+r1Domain] = []string{lBranch}
+			res[r1Domain] = []string{makeSignedRootRecord(t, privRoot1, r1NodesHash, lBranchHash, int32(round))}
+
+			client.syncOnce()
+
+			client.mu.Lock()
+			stateLen := len(client.treeState)
+			wmLen := len(client.seqWatermarks)
+			curGen := client.syncGen
+			stalePayloads := 0
+			for _, st := range client.treeState {
+				if curGen > st.lastSeen && curGen-st.lastSeen >= treeSnapshotRetainGens {
+					if len(st.nodes) > 0 || len(st.links) > 0 || !st.incomplete {
+						stalePayloads++
+					}
+				}
+			}
+			client.mu.Unlock()
+			if stateLen > maxTreeStateEntries {
+				t.Fatalf("periodic round %d: len(treeState) = %d, want <= %d", round, stateLen, maxTreeStateEntries)
+			}
+			if wmLen > maxSeqWatermarkEntries {
+				t.Fatalf("periodic round %d: len(seqWatermarks) = %d, want <= %d", round, wmLen, maxSeqWatermarkEntries)
+			}
+			if stalePayloads != 0 {
+				t.Fatalf("periodic round %d: found %d stale retained snapshots with unpruned payloads", round, stalePayloads)
+			}
+		}
+		if delivered.Load() != 6 {
+			t.Fatalf("expected root1 partial progress delivered across 6 failing-root2 syncOnce rounds, got %d", delivered.Load())
+		}
+		// Verify round-1 entries still retained (if any) have had their payloads pruned.
+		client.mu.Lock()
+		for _, ck := range round1ChildKeys {
+			if st, ok := client.treeState[ck]; ok && (len(st.nodes) > 0 || len(st.links) > 0 || !st.incomplete) {
+				client.mu.Unlock()
+				t.Fatalf("round-1 child %s still retains unpruned payload after 6 syncOnce rounds", ck)
+			}
+		}
+		client.mu.Unlock()
+
+		// Now exercise a mid-walk cancellation of periodic syncOnce (cancelling client.ctx):
+		// partial snapshots are written before cancel, onNodes is skipped, defer pruneTreeState
+		// still bounds treeState <= 64 and prunes stale payloads, and client.ctx.Err() is context.Canceled.
 		var linkHashes []string
-		for k := 0; k < 20; k++ {
+		var round7ChildKeys []string
+		for k := 0; k < 18; k++ {
 			childID++
 			privC, err := ethcrypto.GenerateKey()
 			if err != nil {
 				t.Fatal(err)
 			}
-			cDomain := fmt.Sprintf("cancel-child-%03d.trondisco.test", childID)
+			cDomain := fmt.Sprintf("periodic-child-%03d.trondisco.test", childID)
 			cURL := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&privC.PublicKey)) + "@" + cDomain
+			lChild, _ := ParseLinkEntry(cURL)
+			round7ChildKeys = append(round7ChildKeys, canonicalTreeKey(lChild))
 			epC := &corepb.Endpoint{
-				Address: []byte(fmt.Sprintf("198.51.%d.%d", (childID/250)+50, (childID%250)+1)),
+				Address: []byte(fmt.Sprintf("198.51.%d.%d", (childID/250)+90, (childID%250)+1)),
 				Port:    18888,
 				NodeId:  make([]byte, 64),
 			}
@@ -778,31 +1341,58 @@ func TestDNSClientFailedAndCancelledPartialSyncsRemainBounded(t *testing.T) {
 			res[cNodesHash+"."+cDomain] = []string{cNodes}
 			res[emptyHash+"."+cDomain] = []string{emptyBranch}
 			cLinkHash := EntryHash(cURL)
-			res[cLinkHash+"."+rootDomain] = []string{cURL}
+			res[cLinkHash+"."+r1Domain] = []string{cURL}
 			linkHashes = append(linkHashes, cLinkHash)
 		}
 		lBranch := BranchPrefix + strings.Join(linkHashes, ",")
 		lBranchHash := EntryHash(lBranch)
-		res[lBranchHash+"."+rootDomain] = []string{lBranch}
-		res[rootDomain] = []string{makeSignedRootRecord(t, privRoot, rootNodesHash, lBranchHash, int32(round))}
+		res[lBranchHash+"."+r1Domain] = []string{lBranch}
+		res[r1Domain] = []string{makeSignedRootRecord(t, privRoot1, r1NodesHash, lBranchHash, 7)}
 
-		ctx, cancel := context.WithCancel(context.Background())
+		beforeDelivered := delivered.Load()
 		client.resolver = &cancelAfterNResolver{
 			inner:     res,
-			cancelAt:  50, // root + 20 link entries + ~10 child trees succeed, then cancel mid-walk
-			cancelCtx: cancel,
+			cancelAt:  45, // root1 + link entries + partial round-7 children succeed, then cancel client.ctx
+			cancelCtx: client.cancel,
 		}
-		_, err := client.SyncTree(ctx, rootURL)
-		cancel()
-		if err == nil {
-			t.Fatalf("round %d: expected cancelled SyncTree to return error", round)
-		}
+		client.syncOnce()
 
-		client.mu.Lock()
-		n := len(client.treeState)
-		client.mu.Unlock()
-		if n > maxTreeStateEntries {
-			t.Fatalf("round %d after cancelled SyncTree: len(treeState) = %d, want <= %d", round, n, maxTreeStateEntries)
+		if !errors.Is(client.ctx.Err(), context.Canceled) {
+			t.Fatalf("expected client.ctx.Err() == context.Canceled, got %v", client.ctx.Err())
 		}
-	}
+		if delivered.Load() != beforeDelivered {
+			t.Fatal("cancelled syncOnce should not deliver partial addresses to onNodes")
+		}
+		client.mu.Lock()
+		finalStateLen := len(client.treeState)
+		finalWMLen := len(client.seqWatermarks)
+		partialRound7 := 0
+		for _, ck := range round7ChildKeys {
+			if _, ok := client.treeState[ck]; ok {
+				partialRound7++
+			}
+		}
+		finalStale := 0
+		curGen := client.syncGen
+		for _, st := range client.treeState {
+			if curGen > st.lastSeen && curGen-st.lastSeen >= treeSnapshotRetainGens {
+				if len(st.nodes) > 0 || len(st.links) > 0 || !st.incomplete {
+					finalStale++
+				}
+			}
+		}
+		client.mu.Unlock()
+		if partialRound7 == 0 {
+			t.Fatal("expected partial round-7 child snapshots before syncOnce cancellation")
+		}
+		if finalStateLen > maxTreeStateEntries {
+			t.Fatalf("after cancelled syncOnce: len(treeState) = %d, want <= %d", finalStateLen, maxTreeStateEntries)
+		}
+		if finalWMLen > maxSeqWatermarkEntries {
+			t.Fatalf("after cancelled syncOnce: len(seqWatermarks) = %d, want <= %d", finalWMLen, maxSeqWatermarkEntries)
+		}
+		if finalStale != 0 {
+			t.Fatalf("after cancelled syncOnce: found %d stale retained entries with unpruned payloads", finalStale)
+		}
+	})
 }

@@ -560,6 +560,110 @@ func TestDiscoverEvictTimedOutPingsSkipsInFlightUnconfirmedSend(t *testing.T) {
 	}
 }
 
+// NET-39 (P1): A fast Pong arriving concurrently with sendPingAndTrackOpts's
+// post-send success bookkeeping must never race on pendingPing.sentAt, and
+// sendPingAndTrackOpts must not mutate sentAt after the entry was already
+// consumed from s.pendingPings.
+func TestDiscoverFastPongConcurrentWithSendPingNoRace(t *testing.T) {
+	localID := make([]byte, NodeIDLen)
+	localID[0] = 0x11
+	svc, err := NewServiceWithIPv6("127.0.0.1:0", localID, 11111, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Stop()
+
+	makePong := func(idByte byte, port int) (*net.UDPAddr, *corepb.Endpoint, []byte) {
+		nodeID := make([]byte, NodeIDLen)
+		nodeID[0] = 0x42
+		nodeID[63] = idByte
+		target := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}
+		ep := &corepb.Endpoint{
+			NodeId:  nodeID,
+			Address: []byte("127.0.0.1"),
+			Port:    int32(port),
+		}
+		pkt, err := EncodeMessage(MsgPong, &corepb.PongMessage{
+			From:      ep,
+			Echo:      11111,
+			Timestamp: time.Now().UnixMilli(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return target, ep, pkt
+	}
+
+	// Sub-check 1 (deterministic): Pong consumes pendingPings[key] while
+	// sendPingFn is still executing; when sendPingFn returns nil, the already
+	// removed pendingPing entry must NOT have its sentAt overwritten.
+	{
+		target, ep, pongPkt := makePong(1, 52001)
+		key := addrKey(target.IP, target.Port)
+		var capturedEntry *pendingPing
+		var initialSentAt time.Time
+
+		svc.sendPingFn = func(_ *net.UDPAddr, _, _ *corepb.Endpoint, _ int32) error {
+			svc.pendingPingsMu.Lock()
+			capturedEntry = svc.pendingPings[key]
+			if capturedEntry != nil {
+				initialSentAt = capturedEntry.sentAt
+			}
+			svc.pendingPingsMu.Unlock()
+			// Fast Pong arrives and completes while SendPing is still returning.
+			svc.handlePacket(pongPkt, target)
+			return nil
+		}
+
+		if ok, err := svc.sendPingAndTrackOpts(target, ep, false, nil); !ok || err != nil {
+			t.Fatalf("sendPingAndTrackOpts failed: ok=%v err=%v", ok, err)
+		}
+		if capturedEntry == nil {
+			t.Fatal("expected provisional pendingPing entry during sendPingFn")
+		}
+		svc.pendingPingsMu.Lock()
+		gotSentAt := capturedEntry.sentAt
+		stillPresent := svc.pendingPings[key] != nil
+		svc.pendingPingsMu.Unlock()
+		if stillPresent {
+			t.Fatal("pendingPing should remain deleted after fast Pong")
+		}
+		if !gotSentAt.Equal(initialSentAt) {
+			t.Fatalf("consumed pendingPing.sentAt mutated after Pong: got %v, want %v", gotSentAt, initialSentAt)
+		}
+	}
+
+	// Sub-check 2 (-race stress): Spawn handlePacket(Pong) concurrently right
+	// as sendPingFn returns nil across 64 rounds so both sides race directly on
+	// pendingPingsMu and RTT computation.
+	for i := 0; i < 64; i++ {
+		target, ep, pongPkt := makePong(byte(i+2), 52100+i)
+		pongDone := make(chan struct{})
+		pongStarted := make(chan struct{})
+		var fireOnce sync.Once
+		svc.sendPingFn = func(dst *net.UDPAddr, _, _ *corepb.Endpoint, _ int32) error {
+			if dst != nil && dst.Port == target.Port {
+				fireOnce.Do(func() {
+					go func() {
+						defer close(pongDone)
+						close(pongStarted)
+						svc.handlePacket(pongPkt, target)
+					}()
+					<-pongStarted
+				})
+			}
+			return nil
+		}
+		if ok, err := svc.sendPingAndTrackOpts(target, ep, false, nil); !ok || err != nil {
+			t.Fatalf("round %d: sendPingAndTrackOpts failed: ok=%v err=%v", i, ok, err)
+		}
+		<-pongDone
+		if !svc.isBonded(target.IP, target.Port) {
+			t.Fatalf("round %d: expected peer to be bonded after concurrent fast Pong", i)
+		}
+	}
+}
+
 // NET-06: Verify out-of-order timestamps never move lastTick backwards and
 // random-IP floods under global saturation do not touch or prune perIP.
 func TestDiscoverInboundRateLimiterOutOfOrderAndGlobalSaturation(t *testing.T) {

@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -319,8 +321,8 @@ func TestDiscoveryAddDiscoveredPeerNonBlockingAndPromptShutdown(t *testing.T) {
 		DialThrottleInterval: -1,
 	}, &testHandler{})
 	discSvc.SetOnNewPeer(func(addr string) {
-		discoveredCount.Add(1)
 		srv.AddDiscoveredPeer(addr)
+		discoveredCount.Add(1)
 	})
 
 	if err := srv.Start(); err != nil {
@@ -366,15 +368,25 @@ func TestDiscoveryAddDiscoveredPeerNonBlockingAndPromptShutdown(t *testing.T) {
 	discSvc.AddBootstrap(addrs)
 	udpWG.Wait()
 
-	// Wait until all 72 MsgPong handlers have invoked onNewPeer -> AddDiscoveredPeer
-	// AND outbound handshakes are actively outstanding in srv.handshakeConns.
-	deadline := time.Now().Add(2 * time.Second)
-	var liveHandshakes int
+	// Wait until all 72 MsgPong callbacks have submitted AddDiscoveredPeer,
+	// all 32 dial workers are saturated in live handshakes, and the remaining
+	// distinct targets are queued in srv.dialQueue / srv.dialPending.
+	deadline := time.Now().Add(3 * time.Second)
+	var liveHandshakes, activeWorkers, queuedDials, pendingDials int
 	for time.Now().Before(deadline) {
 		srv.mu.RLock()
 		liveHandshakes = len(srv.handshakeConns)
 		srv.mu.RUnlock()
-		if discoveredCount.Load() >= tarpitCount && liveHandshakes > 0 {
+		srv.dialMu.Lock()
+		activeWorkers = srv.dialWorkers
+		queuedDials = len(srv.dialQueue)
+		pendingDials = len(srv.dialPending)
+		srv.dialMu.Unlock()
+		if discoveredCount.Load() >= tarpitCount &&
+			activeWorkers == maxDialWorkers &&
+			liveHandshakes == maxDialWorkers &&
+			queuedDials >= tarpitCount-maxDialWorkers &&
+			pendingDials == tarpitCount {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -382,8 +394,13 @@ func TestDiscoveryAddDiscoveredPeerNonBlockingAndPromptShutdown(t *testing.T) {
 	if got := discoveredCount.Load(); got < tarpitCount {
 		t.Fatalf("discoveredCount = %d, want %d (packetSem workers blocked!)", got, tarpitCount)
 	}
-	if liveHandshakes == 0 {
-		t.Fatal("expected outstanding tarpitted TCP handshakes in srv.handshakeConns before Stop")
+	if activeWorkers != maxDialWorkers || liveHandshakes != maxDialWorkers {
+		t.Fatalf("expected full 32-worker handshake saturation before Stop: workers=%d handshakes=%d want %d",
+			activeWorkers, liveHandshakes, maxDialWorkers)
+	}
+	if queuedDials < tarpitCount-maxDialWorkers || pendingDials != tarpitCount {
+		t.Fatalf("expected queued dial backlog before Stop: queued=%d pending=%d (want queued>=%d pending=%d)",
+			queuedDials, pendingDials, tarpitCount-maxDialWorkers, tarpitCount)
 	}
 
 	// While tarpitted TCP handshakes are actively outstanding, UDP Ping/Pong on
@@ -424,21 +441,40 @@ func TestDiscoveryAddDiscoveredPeerNonBlockingAndPromptShutdown(t *testing.T) {
 		t.Fatalf("unexpected UDP reply: type=%#x err=%v", msgType, err)
 	}
 
-	// Verify handshakes are STILL outstanding right before Stop.
+	// Verify worker saturation, handshakes, and queued backlog are STILL active right before Stop.
 	srv.mu.RLock()
 	stillOutstanding := len(srv.handshakeConns)
 	srv.mu.RUnlock()
-	if stillOutstanding == 0 {
-		t.Fatal("tarpitted TCP handshakes already exited before Server.Stop")
+	srv.dialMu.Lock()
+	stillWorkers := srv.dialWorkers
+	stillQueued := len(srv.dialQueue)
+	stillPending := len(srv.dialPending)
+	srv.dialMu.Unlock()
+	if stillWorkers != maxDialWorkers || stillOutstanding != maxDialWorkers || stillQueued == 0 || stillPending <= maxDialWorkers {
+		t.Fatalf("dial pool no longer saturated right before Stop: workers=%d handshakes=%d queued=%d pending=%d",
+			stillWorkers, stillOutstanding, stillQueued, stillPending)
 	}
 
-	// Server.Stop() must cancel all in-flight dials and stalled handshakes promptly (< 1s).
+	// Server.Stop() must cancel all in-flight dials, queued tasks, and stalled handshakes promptly (< 1s).
 	stopStart := time.Now()
 	if err := srv.Stop(); err != nil {
 		t.Fatalf("Server.Stop failed: %v", err)
 	}
 	if elapsed := time.Since(stopStart); elapsed > time.Second {
 		t.Fatalf("Server.Stop took %v with tarpitted discovery dials, want < 1s", elapsed)
+	}
+
+	srv.mu.RLock()
+	remHandshakes := len(srv.handshakeConns)
+	srv.mu.RUnlock()
+	srv.dialMu.Lock()
+	remWorkers := srv.dialWorkers
+	remQueued := len(srv.dialQueue)
+	remPending := len(srv.dialPending)
+	srv.dialMu.Unlock()
+	if remWorkers != 0 || remQueued != 0 || remPending != 0 || remHandshakes != 0 {
+		t.Fatalf("lingering dial/handshake state after Stop: workers=%d queued=%d pending=%d handshakes=%d",
+			remWorkers, remQueued, remPending, remHandshakes)
 	}
 }
 
@@ -515,38 +551,96 @@ func TestServerStopCancelsSeedCachedAndMaintainDials(t *testing.T) {
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
-	// Trigger maintainPeers so BootstrapNodes is also dialed immediately.
-	srv.maintainPeers()
 
-	// Verify EVERY ONE of the 4 distinct outbound dial sources connected and is
-	// actively stalling in performLibp2pHandshake before Server.Stop().
+	hasHandshakeRemotes := func(wantAddrs ...string) bool {
+		srv.mu.RLock()
+		defer srv.mu.RUnlock()
+		remotes := make(map[string]struct{}, len(srv.handshakeConns))
+		for c := range srv.handshakeConns {
+			if c != nil && c.RemoteAddr() != nil {
+				remotes[c.RemoteAddr().String()] = struct{}{}
+			}
+		}
+		for _, want := range wantAddrs {
+			if _, ok := remotes[want]; !ok {
+				return false
+			}
+		}
+		return true
+	}
+
+	// Phase 1: BEFORE calling maintainPeers(), verify all 3 startup dial sources
+	// (seed, active, cached) independently establish TCP connections and stall in
+	// srv.handshakeConns matched to their exact remote endpoints, while
+	// maintain-bootstrap (sources[3]) has NOT been dialed yet.
 	acceptedPerSource := make([]net.Conn, len(sources))
-	for i, src := range sources {
+	for i := 0; i < 3; i++ {
 		select {
-		case c := <-src.accepted:
+		case c := <-sources[i].accepted:
 			acceptedPerSource[i] = c
 		case <-time.After(2 * time.Second):
-			t.Fatalf("dial source %q never established TCP connection before Stop", src.name)
+			t.Fatalf("startup dial source %q never established TCP connection before maintainPeers", sources[i].name)
 		}
+	}
+	startupDeadline := time.Now().Add(time.Second)
+	for time.Now().Before(startupDeadline) {
+		if hasHandshakeRemotes(
+			sources[0].ln.Addr().String(),
+			sources[1].ln.Addr().String(),
+			sources[2].ln.Addr().String(),
+		) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !hasHandshakeRemotes(
+		sources[0].ln.Addr().String(),
+		sources[1].ln.Addr().String(),
+		sources[2].ln.Addr().String(),
+	) {
+		t.Fatal("expected seed, active, and cached handshakes outstanding in srv.handshakeConns before maintainPeers")
+	}
+	select {
+	case c := <-sources[3].accepted:
+		_ = c.Close()
+		t.Fatal("maintain-bootstrap source was dialed before maintainPeers was invoked")
+	default:
+	}
+
+	// Phase 2: Trigger maintainPeers() and independently confirm the 4th
+	// maintain-bootstrap handshake enters srv.handshakeConns alongside the 3 startup ones.
+	srv.maintainPeers()
+	select {
+	case c := <-sources[3].accepted:
+		acceptedPerSource[3] = c
+	case <-time.After(2 * time.Second):
+		t.Fatalf("dial source %q never established TCP connection after maintainPeers", sources[3].name)
 	}
 
 	waitDeadline := time.Now().Add(time.Second)
 	var liveHandshakes, activeWorkers int
+	allFourMatched := false
 	for time.Now().Before(waitDeadline) {
+		allFourMatched = hasHandshakeRemotes(
+			sources[0].ln.Addr().String(),
+			sources[1].ln.Addr().String(),
+			sources[2].ln.Addr().String(),
+			sources[3].ln.Addr().String(),
+		)
 		srv.mu.RLock()
 		liveHandshakes = len(srv.handshakeConns)
 		srv.mu.RUnlock()
 		srv.dialMu.Lock()
 		activeWorkers = srv.dialWorkers
 		srv.dialMu.Unlock()
-		if liveHandshakes >= 4 && activeWorkers > 0 {
+		if allFourMatched && liveHandshakes >= 4 && activeWorkers >= 4 {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if liveHandshakes < 4 || activeWorkers == 0 {
-		t.Fatalf("expected all 4 dial sources outstanding before Stop (handshakes=%d workers=%d)",
-			liveHandshakes, activeWorkers)
+	if !allFourMatched || liveHandshakes < 4 || activeWorkers < 4 {
+		t.Fatalf("expected all 4 dial sources matched and outstanding before Stop (matched=%v handshakes=%d workers=%d)",
+			allFourMatched, liveHandshakes, activeWorkers)
 	}
 
 	stopStart := time.Now()
@@ -557,25 +651,42 @@ func TestServerStopCancelsSeedCachedAndMaintainDials(t *testing.T) {
 		t.Fatalf("Server.Stop took %v with stalled seed/active/cached/maintain dials, want < 1s", elapsed)
 	}
 
+	srv.mu.RLock()
+	remainingHandshakes := len(srv.handshakeConns)
+	srv.mu.RUnlock()
 	srv.dialMu.Lock()
 	remainingWorkers := srv.dialWorkers
 	remainingQueue := len(srv.dialQueue)
+	remainingPending := len(srv.dialPending)
 	srv.dialMu.Unlock()
-	if remainingWorkers != 0 || remainingQueue != 0 {
-		t.Fatalf("lingering dial state after Stop: workers=%d queue=%d", remainingWorkers, remainingQueue)
+	if remainingWorkers != 0 || remainingQueue != 0 || remainingPending != 0 || remainingHandshakes != 0 {
+		t.Fatalf("lingering dial/handshake state after Stop: workers=%d queue=%d pending=%d handshakes=%d",
+			remainingWorkers, remainingQueue, remainingPending, remainingHandshakes)
 	}
 
-	// Verify all 4 server-side tarpit connections observe closure promptly after Stop.
+	// Verify all 4 server-side tarpit connections observe real terminal closure
+	// (io.EOF or connection reset) promptly after Stop — NEVER treat a read
+	// timeout as closure.
 	buf := make([]byte, 256)
 	for i, c := range acceptedPerSource {
 		_ = c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		var terminalErr error
 		for {
-			if _, err := c.Read(buf); err != nil {
+			_, err := c.Read(buf)
+			if err != nil {
+				terminalErr = err
 				break
 			}
 		}
-		if _, err := c.Read(buf); err == nil {
-			t.Fatalf("dial source %q connection remained open after Server.Stop", sources[i].name)
+		var netErr net.Error
+		if errors.As(terminalErr, &netErr) && netErr.Timeout() {
+			t.Fatalf("dial source %q connection remained open (timed out instead of closing): %v", sources[i].name, terminalErr)
+		}
+		if !errors.Is(terminalErr, io.EOF) &&
+			!errors.Is(terminalErr, syscall.ECONNRESET) &&
+			!errors.Is(terminalErr, syscall.EPIPE) &&
+			!errors.Is(terminalErr, net.ErrClosed) {
+			t.Fatalf("dial source %q unexpected non-closure read error: %v", sources[i].name, terminalErr)
 		}
 	}
 }

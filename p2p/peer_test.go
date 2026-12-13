@@ -3,9 +3,11 @@ package p2p
 import (
 	"bytes"
 	"errors"
+	"io"
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1081,94 +1083,495 @@ func TestPeerWriteBudgetZeroLeakOnConcurrentGoodbye(t *testing.T) {
 	}
 }
 
-// NET-33/37 (P1): Concurrent inbound traffic hammering readLoop during
-// GoodbyeAndClose must NEVER cause readLoop/disconnect to close p.conn before
-// GoodbyeAndClose finishes writing the outbound DISCONNECT frame.
+// NET-14/37: Deterministic admission barrier immediately after successful
+// budget.reserve forces finishWriterCleanup to contend directly on sendMu
+// against a paused enqueue (for both ordinary TrySend and TrySendPrepared).
+func TestPeerEnqueueReservationBarrierAgainstWriterCleanup(t *testing.T) {
+	payload := bytes.Repeat([]byte{0x44}, 512)
+	pm := NewPreparedMsg(MsgBlock, payload)
+
+	for _, tc := range []struct {
+		name     string
+		prepared bool
+		wantSz   int64
+	}{
+		{name: "ordinary", prepared: false, wantSz: frameBudgetBytes(payload)},
+		{name: "prepared", prepared: true, wantSz: pm.queuedBytes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sharedBudget := newWriteBudget(defaultMaxPeerWriteBytes, defaultMaxGlobalWriteBytes)
+			c1, c2 := net.Pipe()
+			defer c2.Close()
+
+			reserved := make(chan struct{})
+			releaseEnqueue := make(chan struct{})
+			cleanupReached := make(chan struct{})
+			var reserveOnce, releaseOnce, cleanupOnce sync.Once
+			unblockEnqueue := func() {
+				releaseOnce.Do(func() { close(releaseEnqueue) })
+			}
+
+			p := NewPeer(c1, "enqueue-barrier-"+tc.name, false, &testHandler{})
+			p.budget = sharedBudget
+			p.afterReserveHook = func() {
+				reserveOnce.Do(func() {
+					close(reserved)
+					<-releaseEnqueue
+				})
+			}
+			p.beforeWriterCleanupHook = func() {
+				cleanupOnce.Do(func() { close(cleanupReached) })
+			}
+			p.Start()
+			// LIFO defer order: unblockEnqueue runs before p.Stop() so a fatal
+			// assertion can never deadlock Stop().
+			defer p.Stop()
+			defer unblockEnqueue()
+
+			sendRes := make(chan bool, 1)
+			go func() {
+				if tc.prepared {
+					sendRes <- p.TrySendPrepared(pm)
+				} else {
+					sendRes <- p.TrySend(MsgInventory, payload)
+				}
+			}()
+
+			select {
+			case <-reserved:
+			case <-time.After(time.Second):
+				t.Fatal("enqueue never reached post-reservation barrier")
+			}
+
+			// Verify reservation is live while writeQueueBytes has not been updated yet.
+			sharedBudget.mu.Lock()
+			gotTotal := sharedBudget.total
+			gotPeer := sharedBudget.perPeer[p]
+			sharedBudget.mu.Unlock()
+			if gotTotal != tc.wantSz || gotPeer != tc.wantSz {
+				t.Fatalf("budget at reservation barrier: total=%d perPeer=%d, want %d", gotTotal, gotPeer, tc.wantSz)
+			}
+			if qb := p.writeQueueBytes.Load(); qb != 0 {
+				t.Fatalf("writeQueueBytes = %d before publication, want 0", qb)
+			}
+
+			// Trigger writeLoop exit -> finishWriterCleanup must contend on sendMu.
+			p.Close()
+			select {
+			case <-cleanupReached:
+			case <-time.After(time.Second):
+				t.Fatal("finishWriterCleanup never reached sendMu contention boundary")
+			}
+
+			// Give finishWriterCleanup a chance to race past if sendMu were absent.
+			time.Sleep(10 * time.Millisecond)
+			if p.writerExited.Load() {
+				t.Fatal("finishWriterCleanup completed while enqueue still held post-reservation barrier")
+			}
+
+			unblockEnqueue()
+			select {
+			case ok := <-sendRes:
+				if !ok {
+					t.Fatal("paused enqueue failed to publish before terminal writer cleanup")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("paused enqueue did not return after release")
+			}
+
+			p.Stop()
+
+			if !p.writerExited.Load() {
+				t.Fatal("expected writerExited=true after Stop")
+			}
+			if qb := p.writeQueueBytes.Load(); qb != 0 {
+				t.Fatalf("writeQueueBytes = %d after Stop, want 0", qb)
+			}
+			sharedBudget.mu.Lock()
+			total := sharedBudget.total
+			perPeerLen := len(sharedBudget.perPeer)
+			closingLen := len(sharedBudget.closing)
+			evicting := sharedBudget.evicting
+			sharedBudget.mu.Unlock()
+			if total != 0 || perPeerLen != 0 || closingLen != 0 || evicting != nil {
+				t.Fatalf("writeBudget leaked after barrier contention: total=%d perPeer=%d closing=%d evicting=%v",
+					total, perPeerLen, closingLen, evicting)
+			}
+
+			// Post-cleanup sends must be rejected cleanly with zero accounting mutation.
+			if p.TrySend(MsgInventory, payload) || p.TrySendPrepared(pm) {
+				t.Fatal("TrySend/TrySendPrepared succeeded after terminal writer cleanup")
+			}
+			if qb := p.writeQueueBytes.Load(); qb != 0 {
+				t.Fatalf("post-cleanup TrySend mutated writeQueueBytes to %d", qb)
+			}
+			sharedBudget.mu.Lock()
+			postTotal := sharedBudget.total
+			sharedBudget.mu.Unlock()
+			if postTotal != 0 {
+				t.Fatalf("post-cleanup TrySend mutated writeBudget total to %d", postTotal)
+			}
+		})
+	}
+}
+
+type goodbyeBarrierConn struct {
+	net.Conn
+	onReadEnter         func()
+	onReadByte          func()
+	onWriteEnter        func()
+	releaseWrite        <-chan struct{}
+	writeReleased       *atomic.Bool
+	closedBeforeRelease *atomic.Bool
+	injectReadErr       <-chan error
+	writeOnce           sync.Once
+}
+
+func (c *goodbyeBarrierConn) Read(b []byte) (int, error) {
+	if c.onReadEnter != nil {
+		c.onReadEnter()
+	}
+	if c.injectReadErr != nil {
+		err, ok := <-c.injectReadErr
+		if !ok {
+			return 0, io.EOF
+		}
+		return 0, err
+	}
+	n, err := c.Conn.Read(b)
+	if n > 0 && c.onReadByte != nil {
+		c.onReadByte()
+	}
+	return n, err
+}
+
+func (c *goodbyeBarrierConn) Write(b []byte) (int, error) {
+	c.writeOnce.Do(func() {
+		if c.onWriteEnter != nil {
+			c.onWriteEnter()
+		}
+		if c.releaseWrite != nil {
+			<-c.releaseWrite
+		}
+	})
+	return c.Conn.Write(b)
+}
+
+func (c *goodbyeBarrierConn) Close() error {
+	if c.writeReleased != nil && !c.writeReleased.Load() && c.closedBeforeRelease != nil {
+		c.closedBeforeRelease.Store(true)
+	}
+	return c.Conn.Close()
+}
+
+type timeoutNetErr struct{}
+
+func (timeoutNetErr) Error() string   { return "simulated read timeout" }
+func (timeoutNetErr) Timeout() bool   { return true }
+func (timeoutNetErr) Temporary() bool { return true }
+
+// NET-33/37 (P1/P2): Deterministic barrier tests proving readLoop cleanup
+// (both on inbound traffic observing goodbye AND on independent read error
+// while goodbye holds ownership) waits for GoodbyeAndClose to finish writing
+// DISCONNECT instead of closing p.conn underneath it.
 func TestPeerGoodbyeAndCloseDeliversDisconnectUnderInboundTraffic(t *testing.T) {
-	for round := 0; round < 20; round++ {
+	newTCPPair := func(t *testing.T) (net.Conn, net.Conn) {
+		t.Helper()
 		ln, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		serverConnCh := make(chan net.Conn, 1)
+		defer ln.Close()
+		acceptCh := make(chan net.Conn, 1)
+		acceptErr := make(chan error, 1)
 		go func() {
 			c, err := ln.Accept()
-			if err == nil {
-				serverConnCh <- c
+			if err != nil {
+				acceptErr <- err
+				return
 			}
+			acceptCh <- c
 		}()
 		cRemote, err := net.Dial("tcp4", ln.Addr().String())
 		if err != nil {
-			_ = ln.Close()
 			t.Fatal(err)
 		}
-		cLocal := <-serverConnCh
-		_ = ln.Close()
+		select {
+		case cLocal := <-acceptCh:
+			return cLocal, cRemote
+		case err := <-acceptErr:
+			_ = cRemote.Close()
+			t.Fatal(err)
+			return nil, nil
+		}
+	}
 
-		p := NewPeer(cLocal, "duplex-goodbye", true, &testHandler{})
+	t.Run("inbound_frame_reaches_readLoop_while_goodbye_write_held", func(t *testing.T) {
+		cLocal, cRemote := newTCPPair(t)
+		defer cRemote.Close()
+
+		readEntered := make(chan struct{})
+		inboundRead := make(chan struct{})
+		writeEntered := make(chan struct{})
+		releaseWrite := make(chan struct{})
+		disconnectWaiting := make(chan struct{})
+		var readEnterOnce, readOnce, writeEnterOnce, releaseOnce, waitOnce sync.Once
+		var writeReleased, closedBeforeRelease atomic.Bool
+
+		unblockWrite := func() {
+			releaseOnce.Do(func() {
+				writeReleased.Store(true)
+				close(releaseWrite)
+			})
+		}
+
+		bc := &goodbyeBarrierConn{
+			Conn: cLocal,
+			onReadEnter: func() {
+				readEnterOnce.Do(func() { close(readEntered) })
+			},
+			onReadByte: func() {
+				readOnce.Do(func() { close(inboundRead) })
+			},
+			onWriteEnter: func() {
+				writeEnterOnce.Do(func() { close(writeEntered) })
+			},
+			releaseWrite:        releaseWrite,
+			writeReleased:       &writeReleased,
+			closedBeforeRelease: &closedBeforeRelease,
+		}
+
+		h := &testHandler{}
+		p := NewPeer(bc, "duplex-goodbye-barrier", true, h)
+		p.onGoodbyeWaitHook = func() {
+			waitOnce.Do(func() { close(disconnectWaiting) })
+		}
 		p.Start()
+		defer p.Stop()
+		defer unblockWrite()
 
-		// Continuously send inbound frames from remote -> local so readLoop is
-		// actively reading and observing p.goodbye concurrently with GoodbyeAndClose.
-		stopFlood := make(chan struct{})
-		floodDone := make(chan struct{})
-		go func() {
-			defer close(floodDone)
-			body, _ := WrapPostHandshake(MsgInventory, []byte{0x01, 0x02, 0x03, 0x04})
-			for {
-				select {
-				case <-stopFlood:
-					return
-				default:
-					if err := WriteFrameBody(cRemote, body); err != nil {
-						return
-					}
-				}
-			}
-		}()
+		// Ensure readLoop is actively parked in conn.Read BEFORE initiating goodbye.
+		select {
+		case <-readEntered:
+		case <-time.After(time.Second):
+			t.Fatal("readLoop never entered conn.Read")
+		}
 
-		// Remote reads outbound frames until it sees DISCONNECT.
+		// Start remote reader expecting the outbound DISCONNECT frame.
 		gotDisconnect := make(chan p2ppb.DisconnectReason, 1)
 		readErrCh := make(chan error, 1)
+		remoteReaderDone := make(chan struct{})
 		go func() {
+			defer close(remoteReaderDone)
 			_ = cRemote.SetReadDeadline(time.Now().Add(2 * time.Second))
-			for {
-				code, payload, err := readWrappedFrameForPeerTest(cRemote)
-				if err != nil {
-					readErrCh <- err
-					return
-				}
-				if code == MsgLibp2pDisconnect {
-					dm, err := ParseDisconnect(payload)
-					if err != nil {
-						readErrCh <- err
-						return
-					}
-					gotDisconnect <- dm.Reason
-					return
-				}
+			code, payload, err := readWrappedFrameForPeerTest(cRemote)
+			if err != nil {
+				readErrCh <- err
+				return
 			}
+			if code != MsgLibp2pDisconnect {
+				readErrCh <- errors.New("expected MsgLibp2pDisconnect")
+				return
+			}
+			dm, err := ParseDisconnect(payload)
+			if err != nil {
+				readErrCh <- err
+				return
+			}
+			gotDisconnect <- dm.Reason
 		}()
 
-		time.Sleep(time.Millisecond)
-		p.GoodbyeAndClose(p2ppb.DisconnectReason_RANDOM_ELIMINATION)
+		goodbyeDone := make(chan struct{})
+		go func() {
+			defer close(goodbyeDone)
+			p.GoodbyeAndClose(p2ppb.DisconnectReason_RANDOM_ELIMINATION)
+		}()
 
+		// 1. Hold GoodbyeAndClose right inside conn.Write for DISCONNECT.
+		select {
+		case <-writeEntered:
+		case <-time.After(time.Second):
+			t.Fatal("GoodbyeAndClose never entered conn.Write")
+		}
+
+		// 2. Deliver an inbound frame from remote while goodbye write is held.
+		body, err := WrapPostHandshake(MsgInventory, []byte{0x01, 0x02, 0x03, 0x04})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteFrameBody(cRemote, body); err != nil {
+			t.Fatalf("remote WriteFrameBody: %v", err)
+		}
+
+		// 3. Establish that readLoop read the inbound frame AND reader cleanup
+		// reached the goodbye-wait boundary while goodbye write is still held.
+		select {
+		case <-inboundRead:
+		case <-time.After(time.Second):
+			t.Fatal("inbound frame never reached readLoop")
+		}
+		select {
+		case <-disconnectWaiting:
+		case <-time.After(time.Second):
+			t.Fatal("readLoop disconnect never reached goodbye-wait boundary while write held")
+		}
+
+		// 4. Verify the connection remained open throughout the held goodbye interval.
+		if closedBeforeRelease.Load() || p.IsClosed() {
+			t.Fatal("reader cleanup closed p.conn while GoodbyeAndClose write was still outstanding")
+		}
+
+		// 5. Release the goodbye write and assert decoded DISCONNECT + clean join.
+		unblockWrite()
+		select {
+		case <-goodbyeDone:
+		case <-time.After(time.Second):
+			t.Fatal("GoodbyeAndClose did not complete after releasing write")
+		}
 		select {
 		case reason := <-gotDisconnect:
 			if reason != p2ppb.DisconnectReason_RANDOM_ELIMINATION {
-				t.Fatalf("round %d: disconnect reason = %v, want RANDOM_ELIMINATION", round, reason)
+				t.Fatalf("disconnect reason = %v, want RANDOM_ELIMINATION", reason)
 			}
 		case err := <-readErrCh:
-			t.Fatalf("round %d: remote got %v before outbound DISCONNECT (readLoop closed socket prematurely)", round, err)
-		case <-time.After(2 * time.Second):
-			t.Fatalf("round %d: timed out waiting for outbound DISCONNECT", round)
+			t.Fatalf("remote got %v before outbound DISCONNECT", err)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for outbound DISCONNECT")
 		}
 
-		close(stopFlood)
-		_ = cRemote.Close()
-		<-floodDone
+		<-remoteReaderDone
 		p.Stop()
-	}
+		h.mu.Lock()
+		gotDiscCount := len(h.disconnected)
+		h.mu.Unlock()
+		if gotDiscCount != 1 {
+			t.Fatalf("OnPeerDisconnected count = %d, want 1", gotDiscCount)
+		}
+	})
+
+	t.Run("read_error_during_held_goodbye_write_preserves_disconnect", func(t *testing.T) {
+		cLocal, cRemote := newTCPPair(t)
+		defer cRemote.Close()
+
+		readEntered := make(chan struct{})
+		writeEntered := make(chan struct{})
+		releaseWrite := make(chan struct{})
+		disconnectWaiting := make(chan struct{})
+		injectReadErr := make(chan error)
+		var readEnterOnce, writeEnterOnce, releaseOnce, waitOnce, closeErrOnce sync.Once
+		var writeReleased, closedBeforeRelease atomic.Bool
+
+		unblockWrite := func() {
+			releaseOnce.Do(func() {
+				writeReleased.Store(true)
+				close(releaseWrite)
+			})
+		}
+		unblockRead := func() {
+			closeErrOnce.Do(func() { close(injectReadErr) })
+		}
+
+		bc := &goodbyeBarrierConn{
+			Conn: cLocal,
+			onReadEnter: func() {
+				readEnterOnce.Do(func() { close(readEntered) })
+			},
+			onWriteEnter: func() {
+				writeEnterOnce.Do(func() { close(writeEntered) })
+			},
+			releaseWrite:        releaseWrite,
+			writeReleased:       &writeReleased,
+			closedBeforeRelease: &closedBeforeRelease,
+			injectReadErr:       injectReadErr,
+		}
+
+		p := NewPeer(bc, "read-err-goodbye-barrier", true, &testHandler{})
+		p.onGoodbyeWaitHook = func() {
+			waitOnce.Do(func() { close(disconnectWaiting) })
+		}
+		p.Start()
+		defer p.Stop()
+		defer unblockWrite()
+		defer unblockRead()
+
+		// Ensure readLoop is actively parked inside conn.Read BEFORE initiating goodbye.
+		select {
+		case <-readEntered:
+		case <-time.After(time.Second):
+			t.Fatal("readLoop never entered conn.Read")
+		}
+
+		gotDisconnect := make(chan p2ppb.DisconnectReason, 1)
+		readErrCh := make(chan error, 1)
+		remoteReaderDone := make(chan struct{})
+		go func() {
+			defer close(remoteReaderDone)
+			_ = cRemote.SetReadDeadline(time.Now().Add(2 * time.Second))
+			code, payload, err := readWrappedFrameForPeerTest(cRemote)
+			if err != nil {
+				readErrCh <- err
+				return
+			}
+			if code != MsgLibp2pDisconnect {
+				readErrCh <- errors.New("expected MsgLibp2pDisconnect")
+				return
+			}
+			dm, err := ParseDisconnect(payload)
+			if err != nil {
+				readErrCh <- err
+				return
+			}
+			gotDisconnect <- dm.Reason
+		}()
+
+		goodbyeDone := make(chan struct{})
+		go func() {
+			defer close(goodbyeDone)
+			p.GoodbyeAndClose(p2ppb.DisconnectReason_RANDOM_ELIMINATION)
+		}()
+
+		select {
+		case <-writeEntered:
+		case <-time.After(time.Second):
+			t.Fatal("GoodbyeAndClose never entered conn.Write")
+		}
+
+		// Force readLoop to exit on an independent read timeout while goodbye
+		// owns the socket and is blocked writing DISCONNECT.
+		select {
+		case injectReadErr <- timeoutNetErr{}:
+		case <-time.After(time.Second):
+			t.Fatal("readLoop did not consume injected read timeout")
+		}
+
+		select {
+		case <-disconnectWaiting:
+		case <-time.After(time.Second):
+			t.Fatal("readLoop error cleanup never reached goodbye-wait boundary")
+		}
+		if closedBeforeRelease.Load() || p.IsClosed() {
+			t.Fatal("read-error cleanup closed p.conn while GoodbyeAndClose write was outstanding")
+		}
+
+		unblockWrite()
+		select {
+		case <-goodbyeDone:
+		case <-time.After(time.Second):
+			t.Fatal("GoodbyeAndClose did not complete")
+		}
+		select {
+		case reason := <-gotDisconnect:
+			if reason != p2ppb.DisconnectReason_RANDOM_ELIMINATION {
+				t.Fatalf("disconnect reason = %v, want RANDOM_ELIMINATION", reason)
+			}
+		case err := <-readErrCh:
+			t.Fatalf("remote got %v before outbound DISCONNECT", err)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for outbound DISCONNECT")
+		}
+		<-remoteReaderDone
+		p.Stop()
+	})
 }
 
 // NET-37 deterministic pre-deadline barrier: pause writeLoop while it ALREADY
@@ -1208,7 +1611,10 @@ func TestPeerGoodbyeAndClosePreDeadlineBarrier(t *testing.T) {
 
 	inWriteMu := make(chan struct{})
 	releaseWriteLoop := make(chan struct{})
-	var hookOnce sync.Once
+	var hookOnce, releaseOnce sync.Once
+	unblockWriteLoop := func() {
+		releaseOnce.Do(func() { close(releaseWriteLoop) })
+	}
 
 	p := NewPeer(recConn, "pre-deadline-barrier", false, &testHandler{})
 	p.preDeadlineHook = func() {
@@ -1218,7 +1624,10 @@ func TestPeerGoodbyeAndClosePreDeadlineBarrier(t *testing.T) {
 		})
 	}
 	p.Start()
+	// LIFO defer order: unblockWriteLoop executes BEFORE p.Stop() so a fatal
+	// timeout on shortSeen can never deadlock p.Stop().
 	defer p.Stop()
+	defer unblockWriteLoop()
 
 	p.Send(MsgBlock, []byte("queued-before-goodbye"))
 	select {
@@ -1264,7 +1673,7 @@ func TestPeerGoodbyeAndClosePreDeadlineBarrier(t *testing.T) {
 
 	// Release writeLoop: it must see p.goodbye under deadlineMu and exit without
 	// setting defaultWriteTimeout (10s) or writing the queued MsgBlock.
-	close(releaseWriteLoop)
+	unblockWriteLoop()
 
 	select {
 	case <-goodbyeDone:
