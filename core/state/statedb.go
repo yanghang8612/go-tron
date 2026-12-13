@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"reflect"
 	"slices"
 	"sync"
@@ -129,8 +130,13 @@ type StateDB struct {
 	domainCaptureHasUnpublishedStage       bool
 	domainCaptureUnpublishedStageStartMark int
 	domainCaptureUnpublishedStageEpoch     uint64
+	domainCaptureActiveStage               *DomainChangeStage
+	domainCaptureActiveStageRev            uint64
+	domainCapturePendingPackedTransfer     bool
 	domainPublishCheckpoint                domainCapturePublishCheckpoint
-	domainCaptureStaleWriters              []stalePublishedWriterInfo
+	domainCaptureStaleFast                 map[uint64]map[kvWriterFastKey]stalePublishedWriterInfo
+	domainCaptureStaleFallback             map[uint64][]stalePublishedWriterInfo
+	domainCaptureStaleWorkVisits           uint64
 	domainCapturePublishedNoJournal        bool
 	hasDisabledCaptureUnreplayableMark     bool
 	disabledCaptureUnreplayableMark        int
@@ -1200,10 +1206,104 @@ const (
 	kvWriterUnknown
 )
 
+var kvWriterInterfaceType = reflect.TypeOf((*ethdb.KeyValueWriter)(nil)).Elem()
+
+// kvWriterFastKey identifies concrete leaf pointer/map writers in O(1) for the
+// per-blockNum stale-writer index (R21-P3-02).
+type kvWriterFastKey struct {
+	typ reflect.Type
+	ptr uintptr
+}
+
+// collectDelegatedKVWriters extracts nested leaf writers referenced through
+// interface-typed or anonymous/embedded ethdb.KeyValueWriter fields so two
+// metadata-distinct wrappers delegating to the same physical batch are caught
+// without conflating independent concrete batches (such as *memorydb.batch
+// instances sharing a *memorydb.Database field) (R21-P1-04).
+func collectDelegatedKVWriters(v reflect.Value, out *[]reflect.Value, ambiguous *bool, depth int) {
+	if !v.IsValid() {
+		return
+	}
+	if depth > 8 {
+		*ambiguous = true
+		return
+	}
+	for v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			return
+		}
+		v = v.Elem()
+	}
+	if v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return
+		}
+		elem := v.Elem()
+		if elem.Kind() != reflect.Struct {
+			return
+		}
+		v = elem
+	}
+	if v.Kind() != reflect.Struct {
+		return
+	}
+	t := v.Type()
+	for i := 0; i < t.NumField(); i++ {
+		sf := t.Field(i)
+		if !sf.Type.Implements(kvWriterInterfaceType) {
+			continue
+		}
+		if sf.Type.Kind() != reflect.Interface && !sf.Anonymous {
+			continue
+		}
+		fv := v.Field(i)
+		for fv.Kind() == reflect.Interface {
+			if fv.IsNil() {
+				fv = reflect.Value{}
+				break
+			}
+			fv = fv.Elem()
+		}
+		if !fv.IsValid() {
+			continue
+		}
+		before := len(*out)
+		collectDelegatedKVWriters(fv, out, ambiguous, depth+1)
+		if len(*out) == before {
+			*out = append(*out, fv)
+		}
+	}
+}
+
+func extractLeafKVWriterFastKey(v reflect.Value) (kvWriterFastKey, bool) {
+	if !v.IsValid() {
+		return kvWriterFastKey{}, false
+	}
+	for v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			return kvWriterFastKey{}, false
+		}
+		v = v.Elem()
+	}
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.UnsafePointer, reflect.Chan:
+		var delegated []reflect.Value
+		ambiguous := false
+		collectDelegatedKVWriters(v, &delegated, &ambiguous, 0)
+		if ambiguous || len(delegated) > 0 {
+			return kvWriterFastKey{}, false
+		}
+		return kvWriterFastKey{typ: v.Type(), ptr: v.Pointer()}, true
+	default:
+		return kvWriterFastKey{}, false
+	}
+}
+
 // compareReflectValues performs a panic-free value-level identity comparison so
 // comparable structs holding uncomparable dynamic interface values (e.g. slices)
-// never panic and direct uncomparable writers (maps, funcs, slices) produce an
-// explicit same / different / unknown relation (R20-P2-01).
+// never panic, non-reflexive NaN floats/complexes return kvWriterUnknown, and
+// direct uncomparable writers (maps, funcs, slices) produce an explicit
+// same / different / unknown relation (R20-P2-01, R21-P1-04).
 func compareReflectValues(va, vb reflect.Value) kvWriterRelation {
 	if !va.IsValid() && !vb.IsValid() {
 		return kvWriterSame
@@ -1231,12 +1331,20 @@ func compareReflectValues(va, vb reflect.Value) kvWriterRelation {
 		}
 		return kvWriterDifferent
 	case reflect.Float32, reflect.Float64:
-		if va.Float() == vb.Float() {
+		fa, fb := va.Float(), vb.Float()
+		if math.IsNaN(fa) || math.IsNaN(fb) {
+			return kvWriterUnknown
+		}
+		if fa == fb {
 			return kvWriterSame
 		}
 		return kvWriterDifferent
 	case reflect.Complex64, reflect.Complex128:
-		if va.Complex() == vb.Complex() {
+		ca, cb := va.Complex(), vb.Complex()
+		if math.IsNaN(real(ca)) || math.IsNaN(imag(ca)) || math.IsNaN(real(cb)) || math.IsNaN(imag(cb)) {
+			return kvWriterUnknown
+		}
+		if ca == cb {
 			return kvWriterSame
 		}
 		return kvWriterDifferent
@@ -1313,7 +1421,47 @@ func compareKVWriters(a, b ethdb.KeyValueWriter) kvWriterRelation {
 	if a == nil || b == nil {
 		return kvWriterDifferent
 	}
-	return compareReflectValues(reflect.ValueOf(a), reflect.ValueOf(b))
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	direct := compareReflectValues(va, vb)
+	if direct != kvWriterDifferent {
+		return direct
+	}
+	// R21-P1-04: Even when outer wrapper values or types differ (e.g. two
+	// wrappers carrying different metadata over the same batch, or a wrapper
+	// vs its underlying batch), check delegated ethdb.KeyValueWriter leaves and
+	// fail closed (kvWriterUnknown) whenever any underlying writer matches or
+	// cannot be proven distinct.
+	var da, db []reflect.Value
+	ambA, ambB := false, false
+	collectDelegatedKVWriters(va, &da, &ambA, 0)
+	collectDelegatedKVWriters(vb, &db, &ambB, 0)
+	if ambA || ambB {
+		return kvWriterUnknown
+	}
+	if len(da) == 0 && len(db) == 0 {
+		return kvWriterDifferent
+	}
+	if len(da) == 0 {
+		da = []reflect.Value{va}
+	}
+	if len(db) == 0 {
+		db = []reflect.Value{vb}
+	}
+	for _, xa := range da {
+		for _, xb := range db {
+			if compareReflectValues(xa, xb) != kvWriterDifferent {
+				return kvWriterUnknown
+			}
+		}
+	}
+	return kvWriterDifferent
+}
+
+func (s *StateDB) hasAnyStalePublishedWriters() bool {
+	if s == nil {
+		return false
+	}
+	return len(s.domainCaptureStaleFast) > 0 || len(s.domainCaptureStaleFallback) > 0
 }
 
 func (s *StateDB) recordStalePublishedWriter(blockNum uint64, writer ethdb.KeyValueWriter) {
@@ -1324,16 +1472,45 @@ func (s *StateDB) recordStalePublishedWriterWithEpoch(blockNum uint64, writer et
 	if s == nil || writer == nil {
 		return
 	}
-	for i := range s.domainCaptureStaleWriters {
-		entry := &s.domainCaptureStaleWriters[i]
-		if entry.blockNum == blockNum && compareKVWriters(entry.writer, writer) == kvWriterSame {
+	if key, ok := extractLeafKVWriterFastKey(reflect.ValueOf(writer)); ok {
+		s.domainCaptureStaleWorkVisits++
+		if s.domainCaptureStaleFast == nil {
+			s.domainCaptureStaleFast = make(map[uint64]map[kvWriterFastKey]stalePublishedWriterInfo, 2)
+		}
+		perBlock := s.domainCaptureStaleFast[blockNum]
+		if perBlock == nil {
+			perBlock = make(map[kvWriterFastKey]stalePublishedWriterInfo, 4)
+			s.domainCaptureStaleFast[blockNum] = perBlock
+		}
+		if existing, exists := perBlock[key]; exists {
 			if retryStageEpoch == 0 {
-				entry.retryStageEpoch = 0
+				existing.retryStageEpoch = 0
+				perBlock[key] = existing
+			}
+			return
+		}
+		perBlock[key] = stalePublishedWriterInfo{
+			blockNum:        blockNum,
+			writer:          writer,
+			retryStageEpoch: retryStageEpoch,
+		}
+		return
+	}
+	if s.domainCaptureStaleFallback == nil {
+		s.domainCaptureStaleFallback = make(map[uint64][]stalePublishedWriterInfo, 2)
+	}
+	list := s.domainCaptureStaleFallback[blockNum]
+	for i := range list {
+		s.domainCaptureStaleWorkVisits++
+		if compareKVWriters(list[i].writer, writer) == kvWriterSame {
+			if retryStageEpoch == 0 {
+				list[i].retryStageEpoch = 0
 			}
 			return
 		}
 	}
-	s.domainCaptureStaleWriters = append(s.domainCaptureStaleWriters, stalePublishedWriterInfo{
+	s.domainCaptureStaleWorkVisits++
+	s.domainCaptureStaleFallback[blockNum] = append(list, stalePublishedWriterInfo{
 		blockNum:        blockNum,
 		writer:          writer,
 		retryStageEpoch: retryStageEpoch,
@@ -1341,19 +1518,40 @@ func (s *StateDB) recordStalePublishedWriterWithEpoch(blockNum uint64, writer et
 }
 
 func (s *StateDB) clearRetryableStalePublishedWriter(blockNum uint64, writer ethdb.KeyValueWriter, retryStageEpoch uint64) {
-	if s == nil || writer == nil || retryStageEpoch == 0 || len(s.domainCaptureStaleWriters) == 0 {
+	if s == nil || writer == nil || retryStageEpoch == 0 {
+		return
+	}
+	if key, ok := extractLeafKVWriterFastKey(reflect.ValueOf(writer)); ok {
+		if perBlock := s.domainCaptureStaleFast[blockNum]; len(perBlock) > 0 {
+			s.domainCaptureStaleWorkVisits++
+			if existing, exists := perBlock[key]; exists && existing.retryStageEpoch == retryStageEpoch {
+				delete(perBlock, key)
+				if len(perBlock) == 0 {
+					delete(s.domainCaptureStaleFast, blockNum)
+				}
+			}
+		}
+		return
+	}
+	list := s.domainCaptureStaleFallback[blockNum]
+	if len(list) == 0 {
 		return
 	}
 	dst := 0
-	for _, entry := range s.domainCaptureStaleWriters {
-		if entry.blockNum == blockNum && entry.retryStageEpoch == retryStageEpoch && compareKVWriters(entry.writer, writer) == kvWriterSame {
+	for _, entry := range list {
+		s.domainCaptureStaleWorkVisits++
+		if entry.retryStageEpoch == retryStageEpoch && compareKVWriters(entry.writer, writer) == kvWriterSame {
 			continue
 		}
-		s.domainCaptureStaleWriters[dst] = entry
+		list[dst] = entry
 		dst++
 	}
-	clear(s.domainCaptureStaleWriters[dst:])
-	s.domainCaptureStaleWriters = s.domainCaptureStaleWriters[:dst]
+	clear(list[dst:])
+	if dst == 0 {
+		delete(s.domainCaptureStaleFallback, blockNum)
+	} else {
+		s.domainCaptureStaleFallback[blockNum] = list[:dst]
+	}
 }
 
 func (s *StateDB) hasStalePublishedWriter(blockNum uint64, writer ethdb.KeyValueWriter) bool {
@@ -1361,13 +1559,51 @@ func (s *StateDB) hasStalePublishedWriter(blockNum uint64, writer ethdb.KeyValue
 }
 
 func (s *StateDB) hasStalePublishedWriterExceptRetryEpoch(blockNum uint64, writer ethdb.KeyValueWriter, allowRetryEpoch uint64) bool {
-	if s == nil || writer == nil || len(s.domainCaptureStaleWriters) == 0 {
+	if s == nil || writer == nil {
 		return false
 	}
-	for _, entry := range s.domainCaptureStaleWriters {
-		if entry.blockNum != blockNum {
-			continue
+	perBlockFast := s.domainCaptureStaleFast[blockNum]
+	fallback := s.domainCaptureStaleFallback[blockNum]
+	if len(perBlockFast) == 0 && len(fallback) == 0 {
+		return false
+	}
+	rv := reflect.ValueOf(writer)
+	if len(perBlockFast) > 0 {
+		if key, ok := extractLeafKVWriterFastKey(rv); ok {
+			s.domainCaptureStaleWorkVisits++
+			if entry, exists := perBlockFast[key]; exists {
+				if !(allowRetryEpoch != 0 && entry.retryStageEpoch == allowRetryEpoch) {
+					return true
+				}
+			}
+		} else {
+			// Wrapper or non-leaf writer: check every delegated leaf writer
+			// against the O(1) fast table (fail closed if delegation is cyclic).
+			var delegated []reflect.Value
+			ambiguous := false
+			collectDelegatedKVWriters(rv, &delegated, &ambiguous, 0)
+			if ambiguous {
+				return true
+			}
+			for _, leaf := range delegated {
+				if key, ok := extractLeafKVWriterFastKey(leaf); ok {
+					s.domainCaptureStaleWorkVisits++
+					if _, exists := perBlockFast[key]; exists {
+						return true
+					}
+				} else {
+					for _, entry := range perBlockFast {
+						s.domainCaptureStaleWorkVisits++
+						if compareReflectValues(reflect.ValueOf(entry.writer), leaf) != kvWriterDifferent {
+							return true
+						}
+					}
+				}
+			}
 		}
+	}
+	for _, entry := range fallback {
+		s.domainCaptureStaleWorkVisits++
 		rel := compareKVWriters(entry.writer, writer)
 		if rel == kvWriterDifferent {
 			continue
@@ -1401,6 +1637,16 @@ type domainCapturePublishCheckpoint struct {
 	packedBlock        bool
 	publishedBaseline  *domainPublishedBaseline
 	packedRows         []*rawdb.StateDomainChange
+}
+
+func (cp domainCapturePublishCheckpoint) hasAcceptedState() bool {
+	if !cp.valid {
+		return false
+	}
+	if cp.hasWrittenRows || cp.publishedMark > 0 || cp.publishedNoJournal {
+		return true
+	}
+	return cp.publishedBaseline != nil && !cp.publishedBaseline.isEmpty()
 }
 
 func cloneStateDomainChangesWithVisits(src []*rawdb.StateDomainChange, visits *uint64) []*rawdb.StateDomainChange {
@@ -2146,6 +2392,7 @@ type domainChangeSetCapture struct {
 	enabled                        bool
 	implicitInitErr                error
 	invalidTxNumErr                error
+	attemptedCommitWrite           bool
 	scratch                        *domainChangeCollectScratch
 	arena                          *domainChangeBlockArena
 	flushedPhysicalKV              map[flushedPhysicalKVKey]flushedPhysicalKVState
@@ -2881,16 +3128,23 @@ func (s *StateDB) finalizeCapturedFlushDeltaEvictions(d *domainPublishedDelta) {
 	}
 }
 
-func (b *domainPublishedBaseline) snapshotToCopiedPublishedState(fallbackCopied *copiedPublishedState) (*copiedPublishedState, uint64) {
+func (b *domainPublishedBaseline) isEmpty() bool {
+	if b == nil {
+		return true
+	}
+	return len(b.gens) == 0 && len(b.syntheticOwners) == 0 && len(b.syntheticOwnersDel) == 0 &&
+		len(b.liveOwners) == 0 && len(b.physicalKV) == 0 && len(b.kvCleared) == 0 &&
+		len(b.storageSlots) == 0 && len(b.storageSlotsDel) == 0 && len(b.storageSlotsCleared) == 0
+}
+
+func (b *domainPublishedBaseline) snapshotToCopiedPublishedState(fallbackCopied *copiedPublishedState, isLocallyDeleted func(tcommon.Address) bool) (*copiedPublishedState, uint64) {
 	var work uint64
 	base := fallbackCopied
 	if b != nil {
 		base = b.baseCopied
 	}
 	hasBase := base != nil && (len(base.gens) > 0 || len(base.physicalKV) > 0 || len(base.storageSlots) > 0)
-	hasB := b != nil && (len(b.gens) > 0 || len(b.syntheticOwners) > 0 || len(b.syntheticOwnersDel) > 0 ||
-		len(b.liveOwners) > 0 || len(b.physicalKV) > 0 || len(b.kvCleared) > 0 ||
-		len(b.storageSlots) > 0 || len(b.storageSlotsDel) > 0 || len(b.storageSlotsCleared) > 0)
+	hasB := !b.isEmpty()
 	if !hasBase && !hasB {
 		return nil, 0
 	}
@@ -2935,7 +3189,10 @@ func (b *domainPublishedBaseline) snapshotToCopiedPublishedState(fallbackCopied 
 				info.hasSynthetic = true
 				out.syntheticCount++
 			}
-			if gen, live := b.liveOwner(addr, fallbackCopied); live {
+			// R21-P2-02: Apply the exact same local-deletion / self-destruct
+			// live-owner masking as snapshotCopiedPublishedState so enabled and
+			// writer-disabled copies produce identical ownership state.
+			if gen, live := b.liveOwner(addr, fallbackCopied); live && (isLocallyDeleted == nil || !isLocallyDeleted(addr)) {
 				info.liveOwnerGen = gen
 				info.liveOwner = true
 			}
@@ -3126,11 +3383,15 @@ func (s *StateDB) recordDomainPublishCheckpoint(packed bool, wroteRows bool, new
 				}
 			}
 		}
-		// R20-P1-02 / R20-P2-06: When packed ownership transfers to a new
-		// writer for the same block height, mark the superseded old writer stale.
+		// R20-P1-02 / R20-P2-06 / R21-P2-03: When packed ownership transfers to
+		// a proven different writer for the same block height, mark the
+		// superseded old writer stale (never self-staling on kvWriterUnknown).
 		if sameBlock && prev.hasWrittenRows && prev.writer != nil && cp.writer != nil &&
-			compareKVWriters(cp.writer, prev.writer) != kvWriterSame {
+			compareKVWriters(cp.writer, prev.writer) == kvWriterDifferent {
 			s.recordStalePublishedWriter(prev.blockNum, prev.writer)
+		}
+		if packed {
+			s.domainCapturePendingPackedTransfer = false
 		}
 	} else if sameBlock {
 		cp.hasWrittenRows = prev.hasWrittenRows
@@ -3298,15 +3559,18 @@ func (s *StateDB) clearStageRetainedNoJournalTouches() {
 func (s *StateDB) setDomainChangeSetWriterRangeInternal(writer ethdb.KeyValueWriter, blockNum uint64, blockHash tcommon.Hash, beginTxNum, endTxNum uint64, keepNoJournal bool) {
 	scratch := s.changeSet.scratch
 	s.captureEpoch++
+	s.domainCaptureActiveStage = nil
+	s.domainCaptureActiveStageRev = 0
 	hasSurvivingNoJournal := len(s.domainChangeNoJournalAccounts) > 0 || len(s.domainChangeNoJournalKVs) > 0 ||
 		len(s.domainStageRetainedNoJournalAccounts) > 0 || len(s.domainStageRetainedNoJournalKVs) > 0
 	hasSurvivingWork := s.journal.length() > 0 || hasSurvivingNoJournal
-	// R16-P2-02 / R17-P2-02 / R17-P2-04 / R18-P2-01 / R18-P2-04 / R19-P2-05:
-	// Preserve rollback invalidation, pending reconstruction, unpublished stage
-	// ownership, valid publish checkpoints, and surviving no-journal touches
-	// across implicit capture reinitialization or nil-writer resets.
+	// R16-P2-02 / R17-P2-02 / R17-P2-04 / R18-P2-01 / R18-P2-04 / R19-P2-05 /
+	// R21-P1-02: Preserve rollback invalidation, pending reconstruction,
+	// unpublished stage ownership, valid publish checkpoints, and unconsumed
+	// no-journal touches across implicit capture reinitialization or nil-writer
+	// resets (no-journal touches are only cleared by flush, revert, or resetJournal).
 	if !hasSurvivingWork {
-		if s.domainCaptureRevertedPastAccepted && len(s.domainCaptureStaleWriters) == 0 && !s.domainCapturePublishedNoJournal {
+		if s.domainCaptureRevertedPastAccepted && !s.hasAnyStalePublishedWriters() && !s.domainCapturePublishedNoJournal {
 			s.domainCaptureRevertedPastAccepted = false
 			s.domainCaptureRevertedAcceptedMark = 0
 			s.domainCaptureRevertedToMark = 0
@@ -3321,25 +3585,17 @@ func (s *StateDB) setDomainChangeSetWriterRangeInternal(writer ethdb.KeyValueWri
 		s.domainCaptureReconstructPending = false
 		s.domainCaptureReconstructStartMark = 0
 	}
-	// R20-P2-02(A): Never drop active no-journal touches on writer == nil
-	// resets so pre-checkpoint recorded final mutations stay replayable.
-	if !keepNoJournal && writer != nil && !s.domainCaptureRevertedPastAccepted && !s.domainCaptureReconstructPending && !s.domainCaptureHasUnpublishedStage && !s.domainPublishCheckpoint.valid {
-		if len(s.domainChangeNoJournalAccounts) > 0 {
-			clear(s.domainChangeNoJournalAccounts)
-			s.domainChangeNoJournalAccounts = s.domainChangeNoJournalAccounts[:0]
-		}
-		if len(s.domainChangeNoJournalKVs) > 0 {
-			clear(s.domainChangeNoJournalKVs)
-			s.domainChangeNoJournalKVs = s.domainChangeNoJournalKVs[:0]
-		}
-		s.clearStageRetainedNoJournalTouches()
-	}
+	// R21-P1-03: Whenever any written checkpoint is displaced by a different
+	// blockNum or blockHash without continuation, unconditionally record its
+	// writer stale under its OWN cp.blockNum so switching H -> H+1 -> H cannot
+	// forget stale higher-sequence rows on the height-H writer.
 	if writer != nil && s.domainPublishCheckpoint.valid &&
 		(s.domainPublishCheckpoint.blockNum != blockNum || s.domainPublishCheckpoint.blockHash != blockHash) {
-		if s.domainPublishCheckpoint.hasWrittenRows && s.domainPublishCheckpoint.blockNum == blockNum {
+		if s.domainPublishCheckpoint.hasWrittenRows && s.domainPublishCheckpoint.writer != nil {
 			s.recordStalePublishedWriter(s.domainPublishCheckpoint.blockNum, s.domainPublishCheckpoint.writer)
 		}
 		s.domainPublishCheckpoint = domainCapturePublishCheckpoint{}
+		s.domainCapturePendingPackedTransfer = false
 	}
 	if writer == nil {
 		s.changeSet = domainChangeSetCapture{
@@ -3352,30 +3608,43 @@ func (s *StateDB) setDomainChangeSetWriterRangeInternal(writer ethdb.KeyValueWri
 		}
 		return
 	}
-	// R19-P2-01 / R20-P2-04: Validate stale writer identity and implicit
-	// same-block checkpoint continuations so implicit initialization enforces
-	// the same writer and monotonicity invariants as explicit FromMark.
+	// R19-P2-01 / R20-P2-04 / R21-P1-01 / R21-P2-03 / R21-P2-05: Validate stale
+	// writer identity, sticky finalized no-journal replay protection, and
+	// implicit same-block checkpoint continuations (including zero-row
+	// checkpoints with positive publishedMark, publishedNoJournal, or non-empty
+	// publishedBaseline).
 	var implicitInitErr error
 	if !keepNoJournal && s.hasStalePublishedWriter(blockNum, writer) {
 		implicitInitErr = fmt.Errorf("state domain change capture: cannot reuse writer containing stale published history for block %d; supply a fresh writer", blockNum)
 	}
-	implicitSameBlockCP := !keepNoJournal && s.domainPublishCheckpoint.valid && s.domainPublishCheckpoint.hasWrittenRows &&
+	implicitSameBlockCP := !keepNoJournal && s.domainPublishCheckpoint.hasAcceptedState() &&
 		s.domainPublishCheckpoint.blockNum == blockNum && s.domainPublishCheckpoint.blockHash == blockHash
+	if !keepNoJournal && s.domainCapturePublishedNoJournal && !implicitSameBlockCP && implicitInitErr == nil {
+		implicitInitErr = fmt.Errorf("state domain change capture: cannot restart block %d implicitly across previously finalized no-journal mutations", blockNum)
+	}
 	if implicitSameBlockCP {
 		cp := s.domainPublishCheckpoint
-		if !cp.packedBlock && cp.writer != nil && compareKVWriters(writer, cp.writer) != kvWriterSame {
-			implicitInitErr = fmt.Errorf("state domain change capture: cannot continue row-based block %d publication onto a different or unidentifiable writer", blockNum)
+		if cp.hasWrittenRows {
+			if !cp.packedBlock && cp.writer != nil && compareKVWriters(writer, cp.writer) != kvWriterSame {
+				implicitInitErr = fmt.Errorf("state domain change capture: cannot continue row-based block %d publication onto a different or unidentifiable writer", blockNum)
+			}
+			if cp.packedBlock && cp.writer != nil && compareKVWriters(writer, cp.writer) == kvWriterUnknown {
+				implicitInitErr = fmt.Errorf("state domain change capture: cannot continue packed block %d publication onto a writer with unidentifiable relationship to previous writer", blockNum)
+			}
+			if cp.packedBlock && len(cp.packedRows) > 0 && (cp.writer == nil || compareKVWriters(writer, cp.writer) == kvWriterDifferent) {
+				s.domainCapturePendingPackedTransfer = true
+			}
+			if cp.beginTxNum < beginTxNum {
+				beginTxNum = cp.beginTxNum
+			}
+			if cp.hasLastTxNum && cp.lastTxNum > endTxNum {
+				endTxNum = cp.lastTxNum
+			}
+			if cp.endTxNum > endTxNum {
+				endTxNum = cp.endTxNum
+			}
 		}
-		if cp.beginTxNum < beginTxNum {
-			beginTxNum = cp.beginTxNum
-		}
-		if cp.hasLastTxNum && cp.lastTxNum > endTxNum {
-			endTxNum = cp.lastTxNum
-		}
-		if cp.endTxNum > endTxNum {
-			endTxNum = cp.endTxNum
-		}
-		if cp.packedBlock || cp.publishedMark < s.journal.length() || hasSurvivingNoJournal {
+		if (cp.hasWrittenRows && cp.packedBlock) || cp.publishedMark < s.journal.length() || hasSurvivingNoJournal {
 			s.domainCaptureReconstructPending = true
 			s.domainCaptureReconstructStartMark = cp.publishedMark
 		}
@@ -3531,6 +3800,12 @@ func (s *StateDB) beginDomainChangeJournalCaptureFromMarkInternal(writer ethdb.K
 		if !continueCP.packedBlock && continueCP.writer != nil && compareKVWriters(writer, continueCP.writer) != kvWriterSame {
 			return fmt.Errorf("state domain change capture: cannot continue row-based block %d publication from mark %d onto a different or unidentifiable writer", blockNum, startMark)
 		}
+		// R21-P2-03: Reject packed continuation when destination writer
+		// identity cannot be distinguished from the previous checkpoint writer
+		// (matching row-based fail-closed semantics without self-staling).
+		if continueCP.packedBlock && continueCP.writer != nil && compareKVWriters(writer, continueCP.writer) == kvWriterUnknown {
+			return fmt.Errorf("state domain change capture: cannot continue packed block %d publication from mark %d onto a writer with unidentifiable relationship to previous writer", blockNum, startMark)
+		}
 		if beginTxNum > continueCP.beginTxNum {
 			return fmt.Errorf("state domain change capture: continuation beginTxNum %d excludes previously published beginTxNum %d", beginTxNum, continueCP.beginTxNum)
 		}
@@ -3545,10 +3820,13 @@ func (s *StateDB) beginDomainChangeJournalCaptureFromMarkInternal(writer ethdb.K
 	s.domainCaptureUnpublishedStageStartMark = 0
 	s.domainCaptureUnpublishedStageEpoch = 0
 	if !continueCP.valid {
-		if cp.valid && cp.hasWrittenRows && cp.blockNum == blockNum {
+		// R21-P1-03: Always record any displaced written checkpoint's writer
+		// stale under its own cp.blockNum, even across height switches.
+		if cp.valid && cp.hasWrittenRows && cp.writer != nil {
 			s.recordStalePublishedWriter(cp.blockNum, cp.writer)
 		}
 		s.domainPublishCheckpoint = domainCapturePublishCheckpoint{}
+		s.domainCapturePendingPackedTransfer = false
 	}
 	s.restoreAndRetainNoJournalTouchesFromMark(startMark)
 	s.setDomainChangeSetWriterRangeInternal(writer, blockNum, blockHash, beginTxNum, endTxNum, true)
@@ -3566,6 +3844,15 @@ func (s *StateDB) beginDomainChangeJournalCaptureFromMarkInternal(writer ethdb.K
 			}
 		}
 		s.restoreFlushedFromPublishedBaseline(continueCP.publishedBaseline)
+		// R21-P2-05: Latch pending packed-prefix transfer obligation whenever
+		// continuing a written packed checkpoint onto a proven fresh writer so
+		// Commit cannot write TxRange before FlushFinal/CollectFinal transfers
+		// the packed prefix.
+		s.domainCapturePendingPackedTransfer = continueCP.hasWrittenRows && continueCP.packedBlock &&
+			len(continueCP.packedRows) > 0 &&
+			(continueCP.writer == nil || compareKVWriters(writer, continueCP.writer) == kvWriterDifferent)
+	} else {
+		s.domainCapturePendingPackedTransfer = false
 	}
 	if startMark < s.journal.length() || len(s.domainChangeNoJournalAccounts) > 0 || len(s.domainChangeNoJournalKVs) > 0 {
 		s.domainCaptureReconstructPending = true
@@ -4840,6 +5127,21 @@ func (s *StateDB) RevertToSnapshot(id int) {
 		if s.domainPublishCheckpoint.hasWrittenRows && s.domainPublishCheckpoint.writer != nil {
 			s.recordStalePublishedWriter(s.domainPublishCheckpoint.blockNum, s.domainPublishCheckpoint.writer)
 		}
+		// R21-P1-01(B): Crossing a surviving publish checkpoint's publishedMark
+		// MUST latch domainCaptureRevertedPastAccepted even while the writer is
+		// temporarily disabled (!s.changeSet.enabled), and clears any pending
+		// packed transfer against the invalidated checkpoint.
+		s.domainCaptureRevertedPastAccepted = true
+		if s.domainPublishCheckpoint.publishedMark > s.domainCaptureRevertedAcceptedMark {
+			s.domainCaptureRevertedAcceptedMark = s.domainPublishCheckpoint.publishedMark
+		}
+		s.domainCaptureRevertedToMark = journalLen
+		if s.changeSet.enabled && !s.changeSet.captureAtCommit {
+			s.changeSet.revertedPastAccepted = true
+			s.changeSet.revertedAcceptedMark = s.domainCaptureRevertedAcceptedMark
+			s.changeSet.revertedToMark = s.domainCaptureRevertedToMark
+		}
+		s.domainCapturePendingPackedTransfer = false
 		s.domainPublishCheckpoint = domainCapturePublishCheckpoint{}
 	}
 	if s.hasDisabledCaptureUnreplayableMark && journalLen <= s.disabledCaptureUnreplayableMark {
@@ -7735,14 +8037,26 @@ func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 // objects into published ownership (R13-P1-01, R14-P1-02, R14-P2-01, R14-P2-02,
 // R15-P1-01, R15-P2-01, R15-P3-02, R16-P1-01..03). Returns nil with zero
 // allocations when empty.
+func (s *StateDB) isLocallyDeletedOrSelfDestructed(addr tcommon.Address) bool {
+	if s == nil {
+		return false
+	}
+	obj := s.stateObjects[addr]
+	if obj == nil && len(s.transactionVersionedHidden) > 0 {
+		obj = s.transactionVersionedHidden[addr]
+	}
+	return obj != nil && (obj.deleted || obj.selfDestructed)
+}
+
 func (s *StateDB) snapshotCopiedPublishedState() (*copiedPublishedState, uint64) {
 	if s == nil {
 		return nil, 0
 	}
-	// R20-P2-02(B): Preserve surviving published checkpoint occupancy across
-	// writer-disabled intervals when constructing execution/read copies.
+	// R20-P2-02(B) / R21-P2-02: Preserve surviving published checkpoint
+	// occupancy across writer-disabled intervals with identical local-deletion
+	// live-owner masking when constructing execution/read copies.
 	if s.domainPublishCheckpoint.valid && !s.changeSet.enabled {
-		return s.domainPublishCheckpoint.publishedBaseline.snapshotToCopiedPublishedState(s.copiedPublished)
+		return s.domainPublishCheckpoint.publishedBaseline.snapshotToCopiedPublishedState(s.copiedPublished, s.isLocallyDeletedOrSelfDestructed)
 	}
 	var work uint64
 	ov := s.changeSet.collectedOverlay
@@ -7930,15 +8244,9 @@ func (s *StateDB) snapshotCopiedPublishedState() (*copiedPublishedState, uint64)
 				// current mutable object materiality (e.g., an unpublished KV write
 				// over a deleted counter). Only clear liveOwner when a previously
 				// live published owner has been locally deleted/self-destructed.
-				if liveOwner {
-					obj := s.stateObjects[addr]
-					if obj == nil && len(s.transactionVersionedHidden) > 0 {
-						obj = s.transactionVersionedHidden[addr]
-					}
-					if obj != nil && (obj.deleted || obj.selfDestructed) {
-						liveOwner = false
-						liveOwnerGen = 0
-					}
+				if liveOwner && s.isLocallyDeletedOrSelfDestructed(addr) {
+					liveOwner = false
+					liveOwnerGen = 0
 				}
 				if !hasGen && !hasSynthetic && !liveOwner {
 					continue
@@ -9173,6 +9481,9 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	if s.domainCaptureHasUnpublishedStage {
 		return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked: domain change stage still has unpublished buffered changes starting at journal mark %d; publish via FlushFinal/CollectFinal or reconstruct before commit", s.domainCaptureUnpublishedStageStartMark)
 	}
+	if s.domainCapturePendingPackedTransfer {
+		return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked: packed history prefix has not been transferred to the new writer yet; call FlushFinal or CollectFinal before commit")
+	}
 	if s.changeSet.enabled {
 		if s.changeSet.implicitInitErr != nil {
 			return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked: %w", s.changeSet.implicitInitErr)
@@ -9183,7 +9494,7 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 		if s.hasStalePublishedWriter(s.changeSet.blockNum, s.changeSet.writer) {
 			return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked: writer contains stale published history for block %d; reconstruct onto a fresh writer", s.changeSet.blockNum)
 		}
-		if s.changeSet.captureAtCommit && s.domainPublishCheckpoint.valid && s.domainPublishCheckpoint.hasWrittenRows &&
+		if s.changeSet.captureAtCommit && s.domainPublishCheckpoint.hasAcceptedState() &&
 			s.domainPublishCheckpoint.blockNum == s.changeSet.blockNum && s.domainPublishCheckpoint.blockHash == s.changeSet.blockHash {
 			return tcommon.Hash{}, stats, fmt.Errorf("state commit blocked: compatibility commit capture cannot run over an already-published journal checkpoint for block %d; use BeginDomainChangeJournalCaptureFromMark or BeginDomainChangeStageFromMark", s.changeSet.blockNum)
 		}
@@ -9199,11 +9510,26 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	}
 
 	if s.changeSet.enabled {
-		if err := defaultStateDomainChangeRunner(s.changeSet.writer).PublishStateTxRange(s.changeSet.blockNum, s.changeSet.blockHash, s.changeSet.beginTxNum, s.changeSet.endTxNum); err != nil {
+		commitBlockNum := s.changeSet.blockNum
+		commitWriter := s.changeSet.writer
+		if err := defaultStateDomainChangeRunner(commitWriter).PublishStateTxRange(commitBlockNum, s.changeSet.blockHash, s.changeSet.beginTxNum, s.changeSet.endTxNum); err != nil {
+			if commitWriter != nil {
+				s.recordStalePublishedWriter(commitBlockNum, commitWriter)
+			}
 			return tcommon.Hash{}, stats, err
 		}
+		s.changeSet.attemptedCommitWrite = true
 		defer func() {
+			// R21-P1-05: If Commit fails after writing TxRange or any
+			// compatibility history row to commitWriter, record commitWriter
+			// stale before clearing s.changeSet so later reconstruction cannot
+			// mix new packed history with stale positive-seq rows.
+			if retErr != nil && s.changeSet.attemptedCommitWrite && commitWriter != nil {
+				s.recordStalePublishedWriter(commitBlockNum, commitWriter)
+			}
 			s.captureEpoch++
+			s.domainCaptureActiveStage = nil
+			s.domainCaptureActiveStageRev = 0
 			s.changeSet = domainChangeSetCapture{scratch: s.changeSet.scratch}
 		}()
 	}
@@ -10425,8 +10751,13 @@ func (s *StateDB) resetJournal() {
 	s.domainCaptureHasUnpublishedStage = false
 	s.domainCaptureUnpublishedStageStartMark = 0
 	s.domainCaptureUnpublishedStageEpoch = 0
+	s.domainCaptureActiveStage = nil
+	s.domainCaptureActiveStageRev = 0
+	s.domainCapturePendingPackedTransfer = false
 	s.domainPublishCheckpoint = domainCapturePublishCheckpoint{}
-	s.domainCaptureStaleWriters = nil
+	s.domainCaptureStaleFast = nil
+	s.domainCaptureStaleFallback = nil
+	s.domainCaptureStaleWorkVisits = 0
 	s.domainCapturePublishedNoJournal = false
 	s.hasDisabledCaptureUnreplayableMark = false
 	s.disabledCaptureUnreplayableMark = 0

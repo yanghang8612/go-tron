@@ -22,6 +22,7 @@ type DomainChangeStage struct {
 	captureEpoch            uint64
 	finalized               bool
 	failedPublishRetryReady bool
+	failedPublishStageRev   uint64
 	failedPublishPendingLen int
 	failedPublishJournalLen int
 	failedPublishWriter     ethdb.KeyValueWriter
@@ -58,25 +59,34 @@ func (s *StateDB) BeginDomainChangeStageWithConfig(writer ethdb.KeyValueWriter, 
 	if s.hasStalePublishedWriter(txRange.BlockNum, writer) {
 		return nil, fmt.Errorf("state domain change stage: cannot reuse writer containing stale published history for block %d; supply a fresh writer", txRange.BlockNum)
 	}
-	// R19-P2-01 / R20-P1-02: Reject implicit same-block restarts when a
-	// genuinely written checkpoint already exists for this block, and reject
-	// reusing the checkpoint writer under a different block hash at the same height.
-	if s.domainPublishCheckpoint.valid && s.domainPublishCheckpoint.hasWrittenRows &&
+	// R21-P1-01: Reject implicit stage restart whenever no-journal work was
+	// already finalized in this journal (even with zero written rows) or when
+	// any accepted checkpoint state exists for this block.
+	if s.domainCapturePublishedNoJournal {
+		return nil, fmt.Errorf("state domain change stage: block %d already finalized no-journal mutations; use BeginDomainChangeStageFromMark to continue", txRange.BlockNum)
+	}
+	// R19-P2-01 / R20-P1-02 / R21-P1-01: Reject implicit same-block restarts
+	// when any accepted checkpoint exists for this block, and reject reusing a
+	// written checkpoint writer under a different block hash at the same height.
+	if s.domainPublishCheckpoint.hasAcceptedState() &&
 		s.domainPublishCheckpoint.blockNum == txRange.BlockNum {
 		if s.domainPublishCheckpoint.blockHash == tcommon.Hash(txRange.BlockHash) {
 			return nil, fmt.Errorf("state domain change stage: block %d already has a published prefix at journal mark %d; use BeginDomainChangeStageFromMark to continue", txRange.BlockNum, s.domainPublishCheckpoint.publishedMark)
 		}
-		if s.domainPublishCheckpoint.writer != nil && compareKVWriters(writer, s.domainPublishCheckpoint.writer) != kvWriterDifferent {
+		if s.domainPublishCheckpoint.hasWrittenRows && s.domainPublishCheckpoint.writer != nil && compareKVWriters(writer, s.domainPublishCheckpoint.writer) != kvWriterDifferent {
 			return nil, fmt.Errorf("state domain change stage: cannot reuse writer containing published history for block %d under a different block hash; supply a fresh writer", txRange.BlockNum)
 		}
 	}
 	s.BeginDomainChangeJournalCapture(writer, txRange.BlockNum, tcommon.Hash(txRange.BlockHash), txRange.BeginTxNum, txRange.EndTxNum)
-	return &DomainChangeStage{
+	st := &DomainChangeStage{
 		state:        s,
 		publisher:    NewStateDomainChangeRunner(writer, cfg),
 		tx:           *txRange,
 		captureEpoch: s.captureEpoch,
-	}, nil
+	}
+	s.domainCaptureActiveStage = st
+	s.domainCaptureActiveStageRev = 0
+	return st, nil
 }
 
 // BeginDomainChangeStageFromMark reconstructs temporal journal capture starting
@@ -96,12 +106,15 @@ func (s *StateDB) BeginDomainChangeStageFromMarkWithConfig(writer ethdb.KeyValue
 	if err := s.beginDomainChangeJournalCaptureFromMarkInternal(writer, txRange.BlockNum, tcommon.Hash(txRange.BlockHash), txRange.BeginTxNum, txRange.EndTxNum, startMark, true, cfg.WriteBlock != nil); err != nil {
 		return nil, err
 	}
-	return &DomainChangeStage{
+	st := &DomainChangeStage{
 		state:        s,
 		publisher:    NewStateDomainChangeRunner(writer, cfg),
 		tx:           *txRange,
 		captureEpoch: s.captureEpoch,
-	}, nil
+	}
+	s.domainCaptureActiveStage = st
+	s.domainCaptureActiveStageRev = 0
+	return st, nil
 }
 
 func (s *DomainChangeStage) checkActive() error {
@@ -110,6 +123,12 @@ func (s *DomainChangeStage) checkActive() error {
 	}
 	if s.finalized {
 		return fmt.Errorf("state domain change stage: handle already finalized by CollectFinal")
+	}
+	// R21-P2-01: Enforce unique active pointer ownership on StateDB so a
+	// value-copied handle (retry := *stage) can never steal retry authorization
+	// or finalize over another handle's buffered changes.
+	if s.state.domainCaptureActiveStage != s {
+		return fmt.Errorf("state domain change stage: handle is not the active stage owner (copied or superseded handle)")
 	}
 	if s.state.captureEpoch != s.captureEpoch {
 		return fmt.Errorf("state domain change stage: invalidated by capture reset or commit (stage epoch %d != state epoch %d)", s.captureEpoch, s.state.captureEpoch)
@@ -176,6 +195,7 @@ func (s *DomainChangeStage) FlushFinal() error {
 	}
 	allowRetryEpoch := uint64(0)
 	if s.failedPublishRetryReady &&
+		s.failedPublishStageRev == s.state.domainCaptureActiveStageRev &&
 		len(s.pending) == s.failedPublishPendingLen &&
 		s.state.journal.length() == s.failedPublishJournalLen &&
 		compareKVWriters(destWriter, s.failedPublishWriter) == kvWriterSame {
@@ -189,12 +209,17 @@ func (s *DomainChangeStage) FlushFinal() error {
 	if sameBlockCP && cp.packedBlock != isPacked {
 		return fmt.Errorf("state domain change stage: publisher format mismatch for block %d (checkpoint packed=%v, stage packed=%v)", s.tx.BlockNum, cp.packedBlock, isPacked)
 	}
-	// R20-P2-06: When continuing a packed checkpoint onto a different (or
-	// unidentifiable) writer with an empty suffix, republish cp.packedRows so
-	// the destination writer actually owns the block history before checkpoint
+	// R21-P2-03: Fail closed before publishing when packed destination writer
+	// identity cannot be distinguished from the checkpoint writer.
+	if isPacked && sameBlockCP && cp.packedBlock && cp.writer != nil && compareKVWriters(destWriter, cp.writer) == kvWriterUnknown {
+		return fmt.Errorf("state domain change stage: cannot publish packed block %d onto a writer with unidentifiable relationship to previous writer", s.tx.BlockNum)
+	}
+	// R20-P2-06 / R21-P2-03: When continuing a packed checkpoint onto a proven
+	// different writer with an empty suffix, republish cp.packedRows so the
+	// destination writer actually owns the block history before checkpoint
 	// ownership transfers.
 	needPackedTransfer := isPacked && sameBlockCP && cp.packedBlock && len(cp.packedRows) > 0 &&
-		(cp.writer == nil || compareKVWriters(destWriter, cp.writer) != kvWriterSame)
+		(cp.writer == nil || compareKVWriters(destWriter, cp.writer) == kvWriterDifferent)
 	if len(s.pending) == 0 && !needPackedTransfer {
 		deltas := s.pendingDeltas
 		s.pendingDeltas = nil
@@ -234,6 +259,7 @@ func (s *DomainChangeStage) FlushFinal() error {
 			if attemptedWrite {
 				s.state.recordStalePublishedWriterWithEpoch(s.tx.BlockNum, runner.writer, s.captureEpoch)
 				s.failedPublishRetryReady = true
+				s.failedPublishStageRev = s.state.domainCaptureActiveStageRev
 				s.failedPublishPendingLen = len(s.pending)
 				s.failedPublishJournalLen = s.state.journal.length()
 				s.failedPublishWriter = runner.writer
@@ -244,6 +270,7 @@ func (s *DomainChangeStage) FlushFinal() error {
 			s.state.clearRetryableStalePublishedWriter(s.tx.BlockNum, runner.writer, allowRetryEpoch)
 		}
 		s.failedPublishRetryReady = false
+		s.failedPublishStageRev = 0
 		s.failedPublishPendingLen = 0
 		s.failedPublishJournalLen = 0
 		s.failedPublishWriter = nil
@@ -300,9 +327,12 @@ func (s *DomainChangeStage) CollectFinal() ([]*rawdb.StateDomainChange, StateDom
 	if sameBlockCP && cp.packedBlock != isPacked {
 		return nil, StateDomainChangePublicationConfig{}, nil, false, fmt.Errorf("state domain change stage: CollectFinal format mismatch for block %d (checkpoint packed=%v, stage packed=%v)", s.tx.BlockNum, cp.packedBlock, isPacked)
 	}
+	if isPacked && sameBlockCP && cp.packedBlock && cp.writer != nil && compareKVWriters(runner.writer, cp.writer) == kvWriterUnknown {
+		return nil, StateDomainChangePublicationConfig{}, nil, false, fmt.Errorf("state domain change stage: CollectFinal cannot transfer packed block %d onto a writer with unidentifiable relationship to previous writer", s.tx.BlockNum)
+	}
 	newSuffix := s.pending
 	needPackedTransfer := isPacked && sameBlockCP && cp.packedBlock && len(cp.packedRows) > 0 &&
-		(cp.writer == nil || compareKVWriters(runner.writer, cp.writer) != kvWriterSame)
+		(cp.writer == nil || compareKVWriters(runner.writer, cp.writer) == kvWriterDifferent)
 	changes := s.pending
 	if isPacked && sameBlockCP && cp.packedBlock && len(cp.packedRows) > 0 {
 		if len(changes) > 0 {
@@ -327,6 +357,8 @@ func (s *DomainChangeStage) CollectFinal() ([]*rawdb.StateDomainChange, StateDom
 	s.pendingDeltas = nil
 	s.finalized = true
 	s.state.captureEpoch++
+	s.state.domainCaptureActiveStage = nil
+	s.state.domainCaptureActiveStageRev = 0
 	s.state.domainCaptureHasUnpublishedStage = false
 	s.state.domainCaptureUnpublishedStageStartMark = 0
 	s.state.domainCaptureUnpublishedStageEpoch = 0
@@ -388,6 +420,7 @@ func (s *DomainChangeStage) collectPending(mark int, txNum uint64) error {
 	// publication from racing ahead of a zero-row stage's pendingDeltas).
 	hasMeaningfulDelta := delta != nil && !isEmptyPublishedDeltas([]*domainPublishedDelta{delta})
 	if len(s.pending) > origLen || hadNoJournal || hasMeaningfulDelta {
+		s.state.domainCaptureActiveStageRev++
 		if !s.state.domainCaptureHasUnpublishedStage || mark < s.state.domainCaptureUnpublishedStageStartMark {
 			s.state.domainCaptureHasUnpublishedStage = true
 			s.state.domainCaptureUnpublishedStageStartMark = mark

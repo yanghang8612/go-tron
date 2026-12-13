@@ -843,6 +843,9 @@ func (s *StateDB) publishDomainChangesSince(publisher StateDomainChangePublisher
 	if s.domainCaptureHasUnpublishedStage {
 		return fmt.Errorf("state domain change capture: cannot publish directly while an unpublished stage holds buffered history starting at journal mark %d; publish through the stage or reconstruct capture first", s.domainCaptureUnpublishedStageStartMark)
 	}
+	if s.domainCapturePendingPackedTransfer {
+		return fmt.Errorf("state domain change capture: cannot publish directly while a packed history prefix transfer is pending for block %d", s.changeSet.blockNum)
+	}
 	if cp := s.domainPublishCheckpoint; cp.valid && cp.hasWrittenRows &&
 		cp.blockNum == s.changeSet.blockNum && cp.blockHash == s.changeSet.blockHash {
 		if cp.packedBlock {
@@ -1689,10 +1692,10 @@ func (s *StateDB) promotePendingCollectedIfAtOrBefore(mark int) {
 	if !s.changeSet.hasPendingCollected {
 		return
 	}
-	// R14-P2-04: Never promote an overlapping earlier-mark throwaway preview
-	// onto collectedOverlay (doing so would rewind and destroy surviving
-	// checkpoint frames and regress ov.seq).
-	if s.changeSet.pendingIsEarlierPreview {
+	// R14-P2-04 / R21-P2-04(B): Never promote an overlapping earlier-mark
+	// throwaway preview (whether overlapping collectedOverlay OR starting below
+	// the accepted flushedJournalMark) onto collectedOverlay.
+	if s.changeSet.pendingIsEarlierPreview || s.changeSet.pendingCollectStart < s.changeSet.flushedJournalMark {
 		s.changeSet.hasPendingCollected = false
 		s.changeSet.pendingIsEarlierPreview = false
 		return
@@ -2813,11 +2816,13 @@ func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChang
 		isEarlierPreview  bool
 	)
 	if forPreview {
-		// R13-P2-02 / R14-P2-04: Before an earlier-mark throwaway preview clears
-		// pending state, promote any completed non-earlier pending interval into
-		// the reversible overlay so surviving checkpoint frames are preserved,
-		// while never promoting an overlapping earlier-mark throwaway preview.
+		// R13-P2-02 / R14-P2-04 / R21-P2-04(B): Before an earlier-mark
+		// throwaway preview clears pending state, promote any completed
+		// non-earlier pending interval at or after flushedJournalMark into the
+		// reversible overlay so surviving checkpoint frames are preserved,
+		// while never promoting an overlapping or pre-flushed throwaway preview.
 		if s.changeSet.hasPendingCollected && !s.changeSet.pendingIsEarlierPreview &&
+			s.changeSet.pendingCollectStart >= s.changeSet.flushedJournalMark &&
 			s.changeSet.pendingCollectEnd > s.changeSet.pendingCollectStart &&
 			s.changeSet.pendingCollectEnd <= s.journal.length() &&
 			mark < s.changeSet.pendingCollectEnd &&
@@ -2828,6 +2833,9 @@ func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChang
 		}
 		s.clearPendingDomainChangeFlushState()
 		s.changeSet.lastCollectedStartMark = mark
+		if mark < s.changeSet.flushedJournalMark {
+			isEarlierPreview = true
+		}
 		if curOv := s.changeSet.collectedOverlay; curOv != nil && mark < curOv.validAtMark {
 			// R14-P2-04 / R14-P3-01: Temporarily rewind ONLY the K superseded
 			// tail frames in place in O(K) time, run the read-only preview scan,
@@ -2859,10 +2867,27 @@ func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChang
 	savedTxNum := s.changeSet.txNum
 	savedBeginTxNum := s.changeSet.beginTxNum
 	savedEndTxNum := s.changeSet.endTxNum
+	savedInvalidTxNumErr := s.changeSet.invalidTxNumErr
 	if importOverlaySeq && ov != nil && ov.seq > s.changeSet.seq {
 		s.changeSet.seq = ov.seq
 	}
-	s.SetDomainChangeTxNum(txNum)
+	// R21-P2-04(A): Isolate preview txNum assignment from SetDomainChangeTxNum
+	// so earlier-txNum previews stamp their requested txNum without latching
+	// invalidTxNumErr and valid-txNum previews never clear a latched error.
+	if forPreview {
+		s.changeSet.txNum = txNum
+	} else {
+		s.SetDomainChangeTxNum(txNum)
+		if s.changeSet.invalidTxNumErr != nil {
+			err := s.changeSet.invalidTxNumErr
+			s.changeSet.seq = savedSeq
+			s.changeSet.txNum = savedTxNum
+			s.changeSet.beginTxNum = savedBeginTxNum
+			s.changeSet.endTxNum = savedEndTxNum
+			s.clearPendingDomainChangeFlushState()
+			return nil, err
+		}
+	}
 	hasJournal := mark < s.journal.length()
 	hasNoJournal := len(s.domainChangeNoJournalAccounts) > 0 || len(s.domainChangeNoJournalKVs) > 0
 	var err error
@@ -2900,6 +2925,9 @@ func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChang
 		s.changeSet.txNum = savedTxNum
 		s.changeSet.beginTxNum = savedBeginTxNum
 		s.changeSet.endTxNum = savedEndTxNum
+		if forPreview {
+			s.changeSet.invalidTxNumErr = savedInvalidTxNumErr
+		}
 		s.clearPendingDomainChangeFlushState()
 		return nil, err
 	}
@@ -2908,19 +2936,24 @@ func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChang
 		s.changeSet.txNum = savedTxNum
 		s.changeSet.beginTxNum = savedBeginTxNum
 		s.changeSet.endTxNum = savedEndTxNum
+		if forPreview {
+			s.changeSet.invalidTxNumErr = savedInvalidTxNumErr
+		}
 		s.clearPendingDomainChangeFlushState()
 		return nil, err
 	}
 	if forPreview {
-		// R12-P2-05 / R14-P2-04: Keep standalone preview sequencing and txNum
-		// bookkeeping isolated from accepted publication seq, and stamp whether
-		// this preview overlapped an earlier mark of collectedOverlay.
+		// R12-P2-05 / R14-P2-04 / R21-P2-04: Keep standalone preview sequencing,
+		// txNum bookkeeping, and invalidTxNumErr isolated from accepted state,
+		// and stamp whether this preview started before collectedOverlay or
+		// flushedJournalMark.
 		s.changeSet.pendingIsEarlierPreview = isEarlierPreview
 		s.changeSet.pendingCollectEndSeq = s.changeSet.seq
 		s.changeSet.seq = savedSeq
 		s.changeSet.txNum = savedTxNum
 		s.changeSet.beginTxNum = savedBeginTxNum
 		s.changeSet.endTxNum = savedEndTxNum
+		s.changeSet.invalidTxNumErr = savedInvalidTxNumErr
 	}
 	return dst, nil
 }
@@ -5266,7 +5299,11 @@ func (c *domainChangeSetCapture) publishCommitDomainChange(change *rawdb.StateDo
 		return c.invalidTxNumErr
 	}
 	prepared := c.prepareDomainChange(change)
-	return defaultStateDomainChangeRunner(c.writer).PublishStateDomainChanges([]*rawdb.StateDomainChange{prepared})
+	attemptedWrite, err := defaultStateDomainChangeRunner(c.writer).publishChanges([]*rawdb.StateDomainChange{prepared})
+	if attemptedWrite {
+		c.attemptedCommitWrite = true
+	}
+	return err
 }
 
 func (c *domainChangeSetCapture) prepareDomainChange(change *rawdb.StateDomainChange) *rawdb.StateDomainChange {

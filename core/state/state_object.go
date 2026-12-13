@@ -749,11 +749,11 @@ func (idx *dirtyStoragePhysicalIndex) maxLegacySlot(rowKey tcommon.Hash, visits 
 		}
 	}
 	h := idx.legacyMaxHeap[rowKey]
-	if len(h) == 0 || (len(h) > len(bucket)*4 && len(h) >= 32) {
+	if len(h) == 0 || (len(h) > len(bucket)*4 && len(h) >= 32) || (cap(h) > len(bucket)*4 && cap(h) >= 32) {
 		if idx.legacyMaxHeap == nil {
 			idx.legacyMaxHeap = make(map[tcommon.Hash][]tcommon.Hash, 2)
 		}
-		if cap(h) < len(bucket) {
+		if cap(h) < len(bucket) || (cap(h) > len(bucket)*4 && cap(h) >= 32) {
 			h = make([]tcommon.Hash, 0, len(bucket))
 		} else {
 			h = h[:0]
@@ -775,6 +775,14 @@ func (idx *dirtyStoragePhysicalIndex) maxLegacySlot(rowKey tcommon.Hash, visits 
 			*visits++
 		}
 		if _, alive := bucket[top]; alive {
+			// R21-P3-01: Shrink oversized backing capacity after repeated
+			// max-pops so a shrinking multi-alias bucket never retains an
+			// Ω(N) backing slice indefinitely.
+			if cap(h) > len(bucket)*4 && cap(h) >= 32 {
+				compact := make([]tcommon.Hash, len(h))
+				copy(compact, h)
+				h = compact
+			}
 			idx.legacyMaxHeap[rowKey] = h
 			return top, true
 		}
@@ -902,10 +910,11 @@ func (s *stateObject) deleteDirtyStorageOrigin(key tcommon.Hash) {
 						idx.legacyByRow[rowKey] = compact
 						idx.legacyByRowCap[rowKey] = len(compact)
 					}
-					// R20-P3-03(B): Enforce lazy-heap retention bound during
-					// deletion/revert so repeated insert+revert loops without
-					// querying maxLegacySlot cannot grow legacyMaxHeap unboundedly.
-					if h := idx.legacyMaxHeap[rowKey]; len(h) > len(bucket)*4 && len(h) >= 32 {
+					// R20-P3-03(B) / R21-P3-01: Enforce lazy-heap length AND
+					// backing-capacity bounds during deletion/revert so neither
+					// insert+revert loops nor descending max-pops retain Ω(N)
+					// heap storage for small live buckets.
+					if h := idx.legacyMaxHeap[rowKey]; (len(h) > len(bucket)*4 && len(h) >= 32) || (cap(h) > len(bucket)*4 && cap(h) >= 32) {
 						delete(idx.legacyMaxHeap, rowKey)
 					}
 				}
