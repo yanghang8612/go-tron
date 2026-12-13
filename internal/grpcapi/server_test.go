@@ -1760,6 +1760,17 @@ func TestDeployContract_InvalidArgument(t *testing.T) {
 
 func TestEstimateEnergy_InvalidArgument(t *testing.T) {
 	client := newTestClient(t, &testBackend{})
+	// Transport-level empty TriggerSmartContract (P2-R12-09): reaches backend constant
+	// deployment (no premature servlet-style CONTRACT_VALIDATE_ERROR).
+	emptyResp, err := client.EstimateEnergy(context.Background(), &contractpb.TriggerSmartContract{})
+	if err != nil {
+		t.Fatalf("EstimateEnergy empty request returned transport error %v, want RPC response envelope", err)
+	}
+	if !emptyResp.GetResult().GetResult() || emptyResp.GetResult().GetCode() != apipb.Return_SUCCESS {
+		t.Fatalf("EstimateEnergy empty request = %+v, want SUCCESS envelope forwarded to backend", emptyResp)
+	}
+
+	// Malformed non-empty contract address is rejected with CONTRACT_VALIDATE_ERROR.
 	resp, err := client.EstimateEnergy(context.Background(), &contractpb.TriggerSmartContract{
 		ContractAddress: []byte{0x01, 0x02},
 	})

@@ -178,8 +178,9 @@ var ErrDataWordOverflow = errors.New("Data word can't exceed 32 bytes")
 
 // ErrEmptyContractRuntime mirrors java-tron VMActuator.java:526-570 when
 // calling an existing contract whose runtime bytecode is legitimately empty
-// (throwing NullPointerException -> CONTRACT_EXE_ERROR on gRPC, OTHER_ERROR on HTTP).
-var ErrEmptyContractRuntime = errors.New("contract runtime code is empty")
+// (throwing Java 17 NullPointerException on program.getResult() ->
+// CONTRACT_EXE_ERROR on gRPC, OTHER_ERROR on HTTP).
+var ErrEmptyContractRuntime = errors.New(`Cannot invoke "org.tron.core.vm.program.Program.getResult()" because "this.program" is null`)
 
 // ContractCallOptions carries optional TRX value, TRC10 token transfer, and
 // fee/energy-limit overrides for smart-contract simulation and transaction

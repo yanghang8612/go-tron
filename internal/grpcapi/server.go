@@ -1713,7 +1713,7 @@ func constantCallErrorCode(err error) apipb.ReturnResponseCode {
 		return apipb.Return_OTHER_ERROR
 	}
 	var ce *tronapi.ContractExeError
-	if errors.As(err, &ce) || isVMExecutionError(err) {
+	if errors.As(err, &ce) || errors.Is(err, tronapi.ErrEmptyContractRuntime) || isVMExecutionError(err) {
 		return apipb.Return_CONTRACT_EXE_ERROR
 	}
 	var coded interface{ ErrorCode() int }

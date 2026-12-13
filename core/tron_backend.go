@@ -1715,7 +1715,7 @@ func readContractCodeChecked(statedb *state.StateDB, addr tcommon.Address, requi
 		// OTHER_ERROR on HTTP), distinct from genuinely missing non-empty runtime above.
 		return nil, &tronapi.ContractExeError{
 			Err: tronapi.ErrEmptyContractRuntime,
-			Msg: fmt.Sprintf("contract runtime code is empty for %s", addr.Hex()),
+			Msg: tronapi.ErrEmptyContractRuntime.Error(),
 		}
 	}
 	return code, nil
@@ -9966,6 +9966,7 @@ func (b *TronBackend) archiveStateAt(blockNum uint64, contexts ...context.Contex
 		if session, handled, err := b.archiveStateFromBatch(ctx, batch, blockNum); err != nil {
 			return nil, err
 		} else if handled {
+			session.ctx = ctx
 			if expected == nil {
 				return session, nil
 			}
@@ -10091,6 +10092,17 @@ func (b *TronBackend) GetBalanceAtContext(ctx context.Context, addr tcommon.Addr
 		return 0, err
 	}
 	defer session.Close()
+	if blockNum == session.headNum {
+		statedb, openErr := b.openStateInSession(session.headRoot, session)
+		if openErr != nil {
+			return 0, fmt.Errorf("open state: %w", openErr)
+		}
+		bal := statedb.GetBalance(addr)
+		if stateErr := statedb.Error(); stateErr != nil {
+			return 0, fmt.Errorf("read balance: %w", stateErr)
+		}
+		return bal, nil
+	}
 	return session.reader.BalanceAt(addr, blockNum)
 }
 
@@ -10101,19 +10113,32 @@ func (b *TronBackend) GetCodeAt(addr tcommon.Address, blockNum uint64) ([]byte, 
 	return b.GetCodeAtContext(context.Background(), addr, blockNum)
 }
 
-// readHistoricalCodeAt resolves addr's runtime bytecode at blockNum via the
-// archive reader while treating canonical empty-runtime code hash absence
-// (Keccak256(nil), which StateDB.Commit intentionally skips persisting) as empty
-// bytecode instead of missing state code, preserving all other errors.
-func readHistoricalCodeAt(session *archiveStateSession, addr tcommon.Address, blockNum uint64) ([]byte, error) {
-	code, err := session.reader.CodeAt(addr, blockNum)
+// readHistoricalCodeAt resolves and Keccak-256 verifies addr's runtime bytecode
+// at blockNum via a pinned historical execution state with strict hot/cold code
+// readers, treating canonical empty-runtime code hash absence (Keccak256(nil))
+// as (nil, nil), failing closed on missing or corrupted non-empty runtime, and
+// returning an owned defensive copy.
+func (b *TronBackend) readHistoricalCodeAt(session *archiveStateSession, addr tcommon.Address, blockNum uint64) ([]byte, error) {
+	statedb, err := b.archiveExecutionStateInSession(session.headRoot, blockNum, session.reader, blockNum, session)
 	if err != nil {
-		if err.Error() == fmt.Sprintf("state code %x at block %d is missing", backendEmptyCodeHash, blockNum) {
-			return nil, nil
-		}
 		return nil, err
 	}
-	return code, nil
+	baseCodeKV, baseColdCode, coldCutoff, srcErr := b.resolveStrictStateCodeSources(blockNum, session)
+	if srcErr != nil {
+		return nil, srcErr
+	}
+	codeReader, coldCode := attachStrictStateCodeReaders(statedb, baseCodeKV, baseColdCode, coldCutoff)
+	code, codeErr := readContractCodeChecked(statedb, addr, false)
+	if checkErr := codeReader.Check(coldCode); checkErr != nil {
+		return nil, fmt.Errorf("read contract code %s at block %d: %w", addr.Hex(), blockNum, wrapContractInfraError(checkErr))
+	}
+	if codeErr != nil {
+		return nil, codeErr
+	}
+	if len(code) == 0 {
+		return nil, nil
+	}
+	return append([]byte(nil), code...), nil
 }
 
 func (b *TronBackend) GetCodeAtContext(ctx context.Context, addr tcommon.Address, blockNum uint64) ([]byte, error) {
@@ -10139,9 +10164,12 @@ func (b *TronBackend) GetCodeAtContext(ctx context.Context, addr tcommon.Address
 		if codeErr != nil {
 			return nil, codeErr
 		}
-		return code, nil
+		if len(code) == 0 {
+			return nil, nil
+		}
+		return append([]byte(nil), code...), nil
 	}
-	return readHistoricalCodeAt(session, addr, blockNum)
+	return b.readHistoricalCodeAt(session, addr, blockNum)
 }
 
 // GetStorageAtBlock returns the value of (addr, slot) as of the end of
@@ -10158,6 +10186,20 @@ func (b *TronBackend) GetStorageAtBlockContext(ctx context.Context, addr tcommon
 		return tcommon.Hash{}, err
 	}
 	defer session.Close()
+	if blockNum == session.headNum {
+		statedb, openErr := b.openStateInSession(session.headRoot, session)
+		if openErr != nil {
+			return tcommon.Hash{}, fmt.Errorf("open state: %w", openErr)
+		}
+		val, readErr := statedb.GetStateStrict(addr, slot)
+		if readErr != nil {
+			return tcommon.Hash{}, readErr
+		}
+		if stateErr := statedb.Error(); stateErr != nil {
+			return tcommon.Hash{}, stateErr
+		}
+		return val, nil
+	}
 	return session.reader.StorageAt(addr, slot, blockNum)
 }
 
@@ -10482,7 +10524,7 @@ func (b *TronBackend) EstimateGasAtContext(ctx context.Context, from, to *tcommo
 			}
 			isContract = sc != nil || len(code) > 0
 		} else {
-			code, codeErr := readHistoricalCodeAt(session, *to, blockNum)
+			code, codeErr := b.readHistoricalCodeAt(session, *to, blockNum)
 			if codeErr != nil {
 				return 0, fmt.Errorf("read code at block %d: %w", blockNum, codeErr)
 			}

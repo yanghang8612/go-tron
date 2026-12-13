@@ -24,6 +24,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/rawdb/pebbledb"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/types"
@@ -3271,14 +3272,14 @@ func TestTronBackend_Round3HistoricalEOACreateFeeAndStateErrors(t *testing.T) {
 	if gotCode, err := bEmptyCode.GetCode(emptyCodeAddr); err != nil || len(gotCode) != 0 {
 		t.Fatalf("GetCode(emptyCodeAddr) = (%x, %v), want (nil, nil)", gotCode, err)
 	}
-	if _, err := bEmptyCode.TriggerConstantContract(ecOwner, emptyCodeAddr, nil, 100_000); err == nil || !strings.Contains(err.Error(), "runtime code is empty") {
-		t.Fatalf("TriggerConstantContract(empty runtime code) err = %v, want 'runtime code is empty'", err)
+	if _, err := bEmptyCode.TriggerConstantContract(ecOwner, emptyCodeAddr, nil, 100_000); !errors.Is(err, tronapi.ErrEmptyContractRuntime) {
+		t.Fatalf("TriggerConstantContract(empty runtime code) err = %v, want ErrEmptyContractRuntime", err)
 	}
-	if _, err := bEmptyCode.EstimateEnergy(ecOwner, emptyCodeAddr, nil); err == nil || !strings.Contains(err.Error(), "runtime code is empty") {
-		t.Fatalf("EstimateEnergy(empty runtime code) err = %v, want 'runtime code is empty'", err)
+	if _, err := bEmptyCode.EstimateEnergy(ecOwner, emptyCodeAddr, nil); !errors.Is(err, tronapi.ErrEmptyContractRuntime) {
+		t.Fatalf("EstimateEnergy(empty runtime code) err = %v, want ErrEmptyContractRuntime", err)
 	}
-	if _, err := bEmptyCode.EstimateGasContext(context.Background(), &ecOwner, &emptyCodeAddr, nil, 0); err == nil || !strings.Contains(err.Error(), "runtime code is empty") {
-		t.Fatalf("EstimateGasContext(empty runtime code) err = %v, want 'runtime code is empty'", err)
+	if _, err := bEmptyCode.EstimateGasContext(context.Background(), &ecOwner, &emptyCodeAddr, nil, 0); !errors.Is(err, tronapi.ErrEmptyContractRuntime) {
+		t.Fatalf("EstimateGasContext(empty runtime code) err = %v, want ErrEmptyContractRuntime", err)
 	}
 }
 
@@ -6566,6 +6567,10 @@ func (m *mockColdStateAndCodeHistory) IterateStateDomainChanges(fromTxNum, toTxN
 	return nil
 }
 
+func (m *mockColdStateAndCodeHistory) GetCode(codeHash tcommon.Hash, txNum uint64) ([]byte, bool, error) {
+	return m.GetCodeAtOrBefore(codeHash, txNum)
+}
+
 func (m *mockColdStateAndCodeHistory) GetCodeAtOrBefore(codeHash tcommon.Hash, txNum uint64) ([]byte, bool, error) {
 	if m.codeFn != nil {
 		return m.codeFn(codeHash, txNum)
@@ -6971,6 +6976,106 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		if liveColdCalls.Load() != 0 || histColdCalls.Load() != 1 || histColdCutoff.Load() != wantBlock0Cutoff {
 			t.Fatalf("archiveExecutionStateAtTxNumInSession isolation: liveCalls=%d histCalls=%d cutoff=%d, want 0/1/%d",
 				liveColdCalls.Load(), histColdCalls.Load(), histColdCutoff.Load(), wantBlock0Cutoff)
+		}
+
+		// Nonzero distinct-coordinate boundary check (Codex §5.1):
+		// Insert block 1 with 3 transfers (total 900 SUN -> EndTxNum >= 3) and block 2 with 1 transfer
+		// (200 SUN -> head balance = 100_000_000_000 - 1100), then call archiveExecutionStateAtTxNumInSession
+		// with blockNum=2, cycleBlockNum=1, targetTxNum=txRange1.EndTxNum where ALL THREE coordinates differ!
+		bcHist3, err := NewBlockChain(intercept, state.NewDatabase(intercept), &histCfg)
+		if err != nil {
+			t.Fatalf("NewBlockChain hist3: %v", err)
+		}
+		defer bcHist3.Close()
+		var blk1MultiTxs []*corepb.Transaction
+		for _, amt := range []int64{500, 300, 100} {
+			txPB, err := tronapi.BuildTransaction(0, bcHist3.CurrentBlock().Hash().Bytes(), 0, corepb.Transaction_Contract_TransferContract, &contractpb.TransferContract{
+				OwnerAddress: owner[:],
+				ToAddress:    witness[:],
+				Amount:       amt,
+			}, 0)
+			if err != nil {
+				t.Fatalf("BuildTransaction blk1(%d): %v", amt, err)
+			}
+			blk1MultiTxs = append(blk1MultiTxs, txPB)
+		}
+		blk1Multi := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:         1,
+					Timestamp:      3000,
+					ParentHash:     bcHist3.CurrentBlock().Hash().Bytes(),
+					WitnessAddress: witness[:],
+				},
+			},
+			Transactions: blk1MultiTxs,
+		})
+		if err := bcHist3.InsertBlock(blk1Multi); err != nil {
+			t.Fatalf("bcHist3.InsertBlock(1): %v", err)
+		}
+		txBlk2, err := tronapi.BuildTransaction(1, bcHist3.CurrentBlock().Hash().Bytes(), 0, corepb.Transaction_Contract_TransferContract, &contractpb.TransferContract{
+			OwnerAddress: owner[:],
+			ToAddress:    witness[:],
+			Amount:       200,
+		}, 0)
+		if err != nil {
+			t.Fatalf("BuildTransaction blk2: %v", err)
+		}
+		blk2 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:         2,
+					Timestamp:      6000,
+					ParentHash:     bcHist3.CurrentBlock().Hash().Bytes(),
+					WitnessAddress: witness[:],
+				},
+			},
+			Transactions: []*corepb.Transaction{txBlk2},
+		})
+		if err := bcHist3.InsertBlock(blk2); err != nil {
+			t.Fatalf("bcHist3.InsertBlock(2): %v", err)
+		}
+		txRange1Multi, ok1m, err := rawdb.ReadStateTxRange(bcHist3.BufferedDB(), 1)
+		if err != nil || !ok1m || txRange1Multi.EndTxNum <= 2 {
+			t.Fatalf("bcHist3 ReadStateTxRange(1) = (%+v, ok=%v, err=%v), want EndTxNum > 2", txRange1Multi, ok1m, err)
+		}
+		wantNonZeroTargetTxNum := txRange1Multi.EndTxNum // strictly > 2, so blockNum(2), cycleBlockNum(1), targetTxNum(>=3) are all distinct & nonzero!
+		bcHist3.stateCodeColdHistory = countedLiveCold
+		bHist3 := NewTronBackend(bcHist3, nil)
+		if headBal3, err := bHist3.GetBalance(owner); err != nil || headBal3 != 100_000_000_000-1100 {
+			t.Fatalf("bcHist3 head owner balance = (%d, %v), want %d", headBal3, err, int64(100_000_000_000-1100))
+		}
+		histColdCalls.Store(0)
+		histColdCutoff.Store(math.MaxUint64)
+		bHist3.SetStateColdHistory(&mockColdStateAndCodeHistory{
+			codeFn: func(hash tcommon.Hash, txNum uint64) ([]byte, bool, error) {
+				if hash == childCodeHash {
+					histColdCalls.Add(1)
+					histColdCutoff.Store(txNum)
+					return append([]byte(nil), childCode...), true, nil
+				}
+				return nil, false, nil
+			},
+		})
+		sess3, err := bHist3.archiveStateAt(1)
+		if err != nil {
+			t.Fatalf("bcHist3 archiveStateAt(1): %v", err)
+		}
+		txNumState3, err := bHist3.archiveExecutionStateAtTxNumInSession(sess3.headRoot, 2, sess3.reader, 1, wantNonZeroTargetTxNum, sess3)
+		if err != nil {
+			sess3.Close()
+			t.Fatalf("bcHist3 archiveExecutionStateAtTxNumInSession(blockNum=2, cycle=1, txNum=%d): %v", wantNonZeroTargetTxNum, err)
+		}
+		gotCode3, err := txNumState3.GetCodeStrict(childAddr)
+		gotBalAt1 := txNumState3.GetBalance(owner)
+		sess3.Close()
+		if err != nil || !bytes.Equal(gotCode3, childCode) || gotBalAt1 != 100_000_000_000-900 {
+			t.Fatalf("nonzero distinct-coord archiveExecutionStateAtTxNumInSession = (code=%x, bal=%d, err=%v), want (%x, %d, nil)",
+				gotCode3, gotBalAt1, err, childCode, int64(100_000_000_000-900))
+		}
+		if liveColdCalls.Load() != 0 || histColdCalls.Load() != 1 || histColdCutoff.Load() != wantNonZeroTargetTxNum {
+			t.Fatalf("nonzero distinct-coord isolation: liveCalls=%d histCalls=%d cutoff=%d, want 0/1/%d (blockNum=2, cycle=1)",
+				liveColdCalls.Load(), histColdCalls.Load(), histColdCutoff.Load(), wantNonZeroTargetTxNum)
 		}
 	})
 
@@ -7608,29 +7713,49 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		}
 
 		// P2-R12-09: Decoded empty initcode ("data":"0x" over HTTP; ContractAddress==nil, Data==nil over gRPC)
-		// MUST succeed executing STOP on constant deployment and EstimateEnergy!
-		for _, ep := range []string{"/wallet/triggerconstantcontract", "/wallet/estimateenergy"} {
-			rec0xDeploy := httptest.NewRecorder()
-			mux.ServeHTTP(rec0xDeploy, httptest.NewRequest(http.MethodPost, ep, strings.NewReader(fmt.Sprintf(
-				`{"owner_address":"%s","data":"0x","visible":false}`, owner.Hex(),
-			))))
-			var out0x map[string]any
-			if err := json.Unmarshal(rec0xDeploy.Body.Bytes(), &out0x); err != nil {
-				t.Fatalf("P2-R12-09 HTTP %s data=0x invalid JSON: %v", ep, err)
-			}
-			if ro, _ := out0x["result"].(map[string]any); rec0xDeploy.Code != 200 || ro["result"] != true {
-				t.Fatalf("P2-R12-09 HTTP %s data=0x = (%d, %+v), want success (STOP)", ep, rec0xDeploy.Code, out0x)
-			}
+		// MUST succeed executing STOP on constant deployment and EstimateEnergy with exact empty output & 0 energy!
+		rec0xConst := httptest.NewRecorder()
+		mux.ServeHTTP(rec0xConst, httptest.NewRequest(http.MethodPost, "/wallet/triggerconstantcontract", strings.NewReader(fmt.Sprintf(
+			`{"owner_address":"%s","data":"0x","visible":false}`, owner.Hex(),
+		))))
+		var out0xConst map[string]any
+		if err := json.Unmarshal(rec0xConst.Body.Bytes(), &out0xConst); err != nil {
+			t.Fatalf("P2-R12-09 HTTP /wallet/triggerconstantcontract data=0x invalid JSON: %v", err)
+		}
+		if ro, _ := out0xConst["result"].(map[string]any); rec0xConst.Code != 200 || ro["result"] != true {
+			t.Fatalf("P2-R12-09 HTTP triggerconstantcontract data=0x = (%d, %+v), want success (STOP)", rec0xConst.Code, out0xConst)
+		}
+		if cr, ok := out0xConst["constant_result"].([]any); !ok || len(cr) != 1 || cr[0] != "" {
+			t.Fatalf("P2-R12-09 HTTP triggerconstantcontract data=0x constant_result = %+v, want [\"\"] (empty STOP output)", out0xConst["constant_result"])
+		}
+		if _, hasEU := out0xConst["energy_used"]; hasEU {
+			t.Fatalf("P2-R12-09 HTTP triggerconstantcontract data=0x energy_used = %v, want omitted (0 STOP energy)", out0xConst["energy_used"])
+		}
+		rec0xEst := httptest.NewRecorder()
+		mux.ServeHTTP(rec0xEst, httptest.NewRequest(http.MethodPost, "/wallet/estimateenergy", strings.NewReader(fmt.Sprintf(
+			`{"owner_address":"%s","data":"0x","visible":false}`, owner.Hex(),
+		))))
+		var out0xEst map[string]any
+		if err := json.Unmarshal(rec0xEst.Body.Bytes(), &out0xEst); err != nil {
+			t.Fatalf("P2-R12-09 HTTP /wallet/estimateenergy data=0x invalid JSON: %v", err)
+		}
+		if ro, _ := out0xEst["result"].(map[string]any); rec0xEst.Code != 200 || ro["result"] != true {
+			t.Fatalf("P2-R12-09 HTTP estimateenergy data=0x = (%d, %+v), want success (STOP)", rec0xEst.Code, out0xEst)
+		}
+		if _, hasER := out0xEst["energy_required"]; hasER {
+			t.Fatalf("P2-R12-09 HTTP estimateenergy data=0x energy_required = %v, want omitted (0 STOP energy)", out0xEst["energy_required"])
 		}
 		if gEmptyInitConst, err := grpcSrv.TriggerConstantContract(context.Background(), &contractpb.TriggerSmartContract{
 			OwnerAddress: owner[:],
-		}); err != nil || !gEmptyInitConst.GetResult().GetResult() {
-			t.Fatalf("P2-R12-09 gRPC empty-initcode TriggerConstantContract = (%+v, %v), want success (STOP)", gEmptyInitConst, err)
+		}); err != nil || !gEmptyInitConst.GetResult().GetResult() ||
+			len(gEmptyInitConst.GetConstantResult()) != 1 || len(gEmptyInitConst.GetConstantResult()[0]) != 0 ||
+			gEmptyInitConst.GetEnergyUsed() != 0 {
+			t.Fatalf("P2-R12-09 gRPC empty-initcode TriggerConstantContract = (%+v, %v), want success with empty STOP output & 0 energy", gEmptyInitConst, err)
 		}
 		if gEmptyInitEst, err := grpcSrv.EstimateEnergy(context.Background(), &contractpb.TriggerSmartContract{
 			OwnerAddress: owner[:],
-		}); err != nil || !gEmptyInitEst.GetResult().GetResult() {
-			t.Fatalf("P2-R12-09 gRPC empty-initcode EstimateEnergy = (%+v, %v), want success (STOP)", gEmptyInitEst, err)
+		}); err != nil || !gEmptyInitEst.GetResult().GetResult() || gEmptyInitEst.GetEnergyRequired() != 0 {
+			t.Fatalf("P2-R12-09 gRPC empty-initcode EstimateEnergy = (%+v, %v), want success with 0 STOP energy", gEmptyInitEst, err)
 		}
 		// Verify gRPC creation with 22B owner also matches ADDRESS & NewContract.OriginAddress == raw22Owner!
 		gDepExt, err := grpcSrv.TriggerConstantContract(context.Background(), &contractpb.TriggerSmartContract{
@@ -7911,6 +8036,16 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 			t.Fatalf("NewBlockChain: %v", err)
 		}
 		defer bc.Close()
+		// Mutate emptyRuntimeAddr balance in block 1 (+777 SUN) so genesis balance (123456)
+		// is strictly distinct from head balance (124233) for P2-R12-08 discrimination.
+		emptyRtXfer, err := tronapi.BuildTransaction(0, bc.CurrentBlock().Hash().Bytes(), 0, corepb.Transaction_Contract_TransferContract, &contractpb.TransferContract{
+			OwnerAddress: owner[:],
+			ToAddress:    emptyRuntimeAddr[:],
+			Amount:       777,
+		}, 0)
+		if err != nil {
+			t.Fatalf("BuildTransaction emptyRuntimeAddr xfer: %v", err)
+		}
 		blk1 := types.NewBlockFromPB(&corepb.Block{
 			BlockHeader: &corepb.BlockHeader{
 				RawData: &corepb.BlockHeaderRaw{
@@ -7920,6 +8055,7 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 					WitnessAddress: witness[:],
 				},
 			},
+			Transactions: []*corepb.Transaction{emptyRtXfer},
 		})
 		if err := bc.InsertBlock(blk1); err != nil {
 			t.Fatalf("InsertBlock(1): %v", err)
@@ -7959,12 +8095,12 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 			t.Fatalf("P2-R11-04 historical GetCodeAtContext(emptyNoMetaAddr, 0) = (%x, %v), want (empty, nil)", gotHistCode, err)
 		}
 		// Historical EstimateGasAtContext on empty-runtime contract (sc != nil) must NOT fail
-		// with missing-code error; it must match head EstimateGasAtContext ("contract runtime code is empty").
+		// with missing-code error; it must match head EstimateGasAtContext (Java 17 NPE).
 		_, headEmptyEstErr := b.EstimateGasAtContext(context.Background(), &owner, &emptyRuntimeAddr, nil, 0, 1)
 		_, histEmptyEstErr := b.EstimateGasAtContext(context.Background(), &owner, &emptyRuntimeAddr, nil, 0, histBlock0)
 		if headEmptyEstErr == nil || histEmptyEstErr == nil ||
 			histEmptyEstErr.Error() != headEmptyEstErr.Error() ||
-			!strings.Contains(histEmptyEstErr.Error(), "contract runtime code is empty") ||
+			!errors.Is(histEmptyEstErr, tronapi.ErrEmptyContractRuntime) ||
 			strings.Contains(histEmptyEstErr.Error(), "is missing") {
 			t.Fatalf("P2-R11-04 historical EstimateGasAtContext(emptyRuntimeAddr, 0) err = %v (head=%v), want exact empty-runtime parity without missing-code error", histEmptyEstErr, headEmptyEstErr)
 		}
@@ -7972,45 +8108,84 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		if gotGas, err := b.EstimateGasAtContext(context.Background(), &owner, &emptyNoMetaAddr, nil, 100, histBlock0); err != nil || gotGas != 0 {
 			t.Fatalf("P2-R11-04 historical EstimateGasAtContext(emptyNoMetaAddr, 0) = (%d, %v), want (0, nil)", gotGas, err)
 		}
-		// P2-R12-07: Numeric-head GetCodeAtContext(childMissingAddr, 1) MUST fail closed
-		// just like GetCode and historical GetCodeAtContext(..., 0), while emptyRuntimeAddr succeeds!
+		// P2-R12-07 + P2-R13-01: Numeric-head GetCodeAtContext(childMissingAddr, 1) MUST fail closed
+		// just like GetCode and historical GetCodeAtContext(..., 0), emptyRuntimeAddr returns (nil, nil),
+		// and bhAddr MUST return an owned defensive copy isolated from shared code-cache mutation!
 		if gotHeadEmpty, err := b.GetCodeAtContext(context.Background(), emptyRuntimeAddr, 1); err != nil || len(gotHeadEmpty) != 0 {
 			t.Fatalf("P2-R12-07 numeric-head GetCodeAtContext(emptyRuntimeAddr, 1) = (%x, %v), want (empty, nil)", gotHeadEmpty, err)
 		}
 		if _, err := b.GetCodeAtContext(context.Background(), childMissingAddr, 1); err == nil || !strings.Contains(err.Error(), childCodeHash.Hex()) {
 			t.Fatalf("P2-R12-07 numeric-head GetCodeAtContext(missing non-empty childMissingAddr, 1) err = %v, want missing-code err mentioning %s", err, childCodeHash.Hex())
 		}
-		// P2-R12-08: Historical GetAccountAt(emptyRuntimeAddr, 0) MUST succeed with complete
-		// materialized account fields without poisoning session.reader's code cache!
+		bhCopyA, err := b.GetCodeAtContext(context.Background(), bhAddr, 1)
+		if err != nil || !bytes.Equal(bhCopyA, bhCode) {
+			t.Fatalf("P2-R13-01 GetCodeAtContext(bhAddr, 1) #1 = (%x, %v), want %x", bhCopyA, err, bhCode)
+		}
+		bhCopyB, err := b.GetCodeAtContext(context.Background(), bhAddr, 1)
+		if err != nil || !bytes.Equal(bhCopyB, bhCode) {
+			t.Fatalf("P2-R13-01 GetCodeAtContext(bhAddr, 1) #2 = (%x, %v), want %x", bhCopyB, err, bhCode)
+		}
+		if &bhCopyA[0] == &bhCopyB[0] {
+			t.Fatalf("P2-R13-01 numeric-head GetCodeAtContext returned aliased backing storage from shared code cache")
+		}
+		bhCopyA[0] ^= 0xff
+		bhCopyAfter, err := b.GetCodeAtContext(context.Background(), bhAddr, 1)
+		if err != nil || !bytes.Equal(bhCopyAfter, bhCode) {
+			t.Fatalf("P2-R13-01 mutating returned slice corrupted cache: got %x (err=%v), want %x", bhCopyAfter, err, bhCode)
+		}
+		// P2-R12-08 (Codex §5.1): Verify head balance (123456+777) differs from genesis (123456),
+		// reconstruct complete historical account AND check same-session code-cache non-contamination!
+		if headEmptyBal, err := b.GetBalance(emptyRuntimeAddr); err != nil || headEmptyBal != 123456+777 {
+			t.Fatalf("P2-R12-08 head GetBalance(emptyRuntimeAddr) = (%d, %v), want %d", headEmptyBal, err, 123456+777)
+		}
 		gotHistEmptyAcc, err := b.GetAccountAt(emptyRuntimeAddr, histBlock0)
 		if err != nil || gotHistEmptyAcc == nil || gotHistEmptyAcc.Address() != emptyRuntimeAddr ||
 			gotHistEmptyAcc.Balance() != 123456 || gotHistEmptyAcc.Type() != corepb.AccountType_Contract ||
 			string(gotHistEmptyAcc.Proto().GetAccountName()) != "empty-rt" {
-			t.Fatalf("P2-R12-08 GetAccountAt(emptyRuntimeAddr, 0) = (%+v, %v), want complete Contract account (bal=123456, name=empty-rt)", gotHistEmptyAcc, err)
+			t.Fatalf("P2-R12-08 GetAccountAt(emptyRuntimeAddr, 0) = (%+v, %v), want genesis Contract account (bal=123456, name=empty-rt)", gotHistEmptyAcc, err)
 		}
-		if gotHistCodeAfter, err := b.GetCodeAtContext(context.Background(), emptyRuntimeAddr, histBlock0); err != nil || len(gotHistCodeAfter) != 0 {
-			t.Fatalf("P2-R12-08 post-AccountAt GetCodeAtContext(emptyRuntimeAddr, 0) = (%x, %v), want (empty, nil)", gotHistCodeAfter, err)
+		sameSess, err := b.archiveStateAt(histBlock0)
+		if err != nil {
+			t.Fatalf("P2-R12-08 archiveStateAt(0): %v", err)
 		}
-		// P2-R12-10: Calling legitimate empty-runtime contract returns CONTRACT_EXE_ERROR
-		// with NullPointerException on gRPC (matching VMActuator.java:526-570 & RpcApiService.java:1489-1538)
-		// and OTHER_ERROR with NullPointerException on HTTP, distinct from missing non-empty runtime -> OTHER_ERROR!
+		gotSameAcc, err := b.readHistoricalAccountAt(sameSess, emptyRuntimeAddr, histBlock0)
+		if err != nil || gotSameAcc == nil || gotSameAcc.Balance() != 123456 ||
+			gotSameAcc.Type() != corepb.AccountType_Contract || string(gotSameAcc.Proto().GetAccountName()) != "empty-rt" {
+			sameSess.Close()
+			t.Fatalf("P2-R12-08 same-session readHistoricalAccountAt = (%+v, %v), want genesis bal=123456", gotSameAcc, err)
+		}
+		// On the EXACT SAME session, session.reader.CodeAt must NOT have been poisoned with the 1-byte sentinel!
+		wantMissingEmptyErr := fmt.Sprintf("state code %x at block %d is missing", backendEmptyCodeHash, histBlock0)
+		if rawCodeSame, rawErrSame := sameSess.reader.CodeAt(emptyRuntimeAddr, histBlock0); rawErrSame == nil || rawErrSame.Error() != wantMissingEmptyErr {
+			sameSess.Close()
+			t.Fatalf("P2-R12-08 same-session reader.CodeAt = (%x, %v), want unpoisoned missing error %q", rawCodeSame, rawErrSame, wantMissingEmptyErr)
+		}
+		if verifiedCodeSame, verErrSame := b.readHistoricalCodeAt(sameSess, emptyRuntimeAddr, histBlock0); verErrSame != nil || len(verifiedCodeSame) != 0 {
+			sameSess.Close()
+			t.Fatalf("P2-R12-08 same-session readHistoricalCodeAt = (%x, %v), want (nil, nil)", verifiedCodeSame, verErrSame)
+		}
+		sameSess.Close()
+		// P2-R12-10 + P2-R13-07: Calling legitimate empty-runtime contract returns CONTRACT_EXE_ERROR
+		// with exact Java 17 VMActuator.java:570 NullPointerException on gRPC and OTHER_ERROR with
+		// single-quoted Java 17 NullPointerException on HTTP, distinct from missing non-empty runtime -> OTHER_ERROR!
 		grpcTraceSrv := grpcapi.NewServer(b, "")
 		httpTraceMux := http.NewServeMux()
 		tronapi.NewAPI(b).RegisterRoutes(httpTraceMux)
-		wantEmptyNPE := "class java.lang.NullPointerException : contract runtime code is empty for " + emptyRuntimeAddr.Hex()
+		const wantEmptyNPEGRPC = `class java.lang.NullPointerException : Cannot invoke "org.tron.core.vm.program.Program.getResult()" because "this.program" is null`
+		const wantEmptyNPEHTTP = `class java.lang.NullPointerException : Cannot invoke 'org.tron.core.vm.program.Program.getResult()' because 'this.program' is null`
 		if gEmptyConst, err := grpcTraceSrv.TriggerConstantContract(context.Background(), &contractpb.TriggerSmartContract{
 			OwnerAddress:    owner[:],
 			ContractAddress: emptyRuntimeAddr[:],
 		}); err != nil || gEmptyConst.GetResult().GetCode() != apipb.Return_CONTRACT_EXE_ERROR ||
-			string(gEmptyConst.GetResult().GetMessage()) != wantEmptyNPE {
-			t.Fatalf("P2-R12-10 gRPC empty-runtime TriggerConstantContract = (%+v, %v), want CONTRACT_EXE_ERROR %q", gEmptyConst, err, wantEmptyNPE)
+			string(gEmptyConst.GetResult().GetMessage()) != wantEmptyNPEGRPC {
+			t.Fatalf("P2-R13-07 gRPC empty-runtime TriggerConstantContract = (%+v, %v), want CONTRACT_EXE_ERROR %q", gEmptyConst, err, wantEmptyNPEGRPC)
 		}
 		if gEmptyEst, err := grpcTraceSrv.EstimateEnergy(context.Background(), &contractpb.TriggerSmartContract{
 			OwnerAddress:    owner[:],
 			ContractAddress: emptyRuntimeAddr[:],
 		}); err != nil || gEmptyEst.GetResult().GetCode() != apipb.Return_CONTRACT_EXE_ERROR ||
-			string(gEmptyEst.GetResult().GetMessage()) != wantEmptyNPE {
-			t.Fatalf("P2-R12-10 gRPC empty-runtime EstimateEnergy = (%+v, %v), want CONTRACT_EXE_ERROR %q", gEmptyEst, err, wantEmptyNPE)
+			string(gEmptyEst.GetResult().GetMessage()) != wantEmptyNPEGRPC {
+			t.Fatalf("P2-R13-07 gRPC empty-runtime EstimateEnergy = (%+v, %v), want CONTRACT_EXE_ERROR %q", gEmptyEst, err, wantEmptyNPEGRPC)
 		}
 		for _, ep := range []string{"/wallet/triggerconstantcontract", "/wallet/estimateenergy"} {
 			recH := httptest.NewRecorder()
@@ -8019,11 +8194,11 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 			))))
 			var outH map[string]any
 			if err := json.Unmarshal(recH.Body.Bytes(), &outH); err != nil {
-				t.Fatalf("P2-R12-10 HTTP %s invalid JSON: %v", ep, err)
+				t.Fatalf("P2-R13-07 HTTP %s invalid JSON: %v", ep, err)
 			}
 			ro, _ := outH["result"].(map[string]any)
-			if recH.Code != 200 || ro["code"] != "OTHER_ERROR" || ro["message"] != wantEmptyNPE {
-				t.Fatalf("P2-R12-10 HTTP %s empty-runtime = (%d, %+v), want OTHER_ERROR %q", ep, recH.Code, outH, wantEmptyNPE)
+			if recH.Code != 200 || ro["code"] != "OTHER_ERROR" || ro["message"] != wantEmptyNPEHTTP {
+				t.Fatalf("P2-R13-07 HTTP %s empty-runtime = (%d, %+v), want OTHER_ERROR %q", ep, recH.Code, outH, wantEmptyNPEHTTP)
 			}
 		}
 		// Genuinely missing non-empty runtime MUST stay OTHER_ERROR on gRPC!
@@ -8086,6 +8261,220 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		}
 		if _, _, _, err := b.TraceCallMultiContext(context.Background(), &owner, &bhAddr, nil, 0, nil, true, false, nil); !errors.As(err, &ie) || !errors.Is(err, dbErr) {
 			t.Fatalf("TraceCallMultiContext(BLOCKHASH DB err) = %v, want *tronapi.ContractInfraError wrapping dbErr", err)
+		}
+	})
+
+	t.Run("P2-R13-02-03-04-historical-code-hash-numeric-head-errors-and-batched-cancel", func(t *testing.T) {
+		// 1. P2-R13-02 + P2-R13-03: Corrupted runtime row (hash mismatch) MUST fail closed on
+		//    historical GetCodeAtContext(..., 0), numeric-head GetCodeAtContext(..., 1), GetCode,
+		//    and historical EstimateGasAtContext(..., 0); malformed account envelope MUST fail
+		//    on BOTH live GetBalance/GetStorageAt AND numeric-head GetBalanceAtContext/GetStorageAtBlockContext!
+		baseDB := ethrawdb.NewMemoryDatabase()
+		witness := testProcessorAddr(0x01)
+		owner := testProcessorAddr(0x10)
+		corruptCodeAddr := testProcessorAddr(0xdd)
+		corruptAccAddr := testProcessorAddr(0xde)
+		expectedCode := []byte{0x60, 0x42, 0x50, 0x00}
+		expectedCodeHash := tcommon.Keccak256(expectedCode)
+		genesis := &params.Genesis{
+			Config:    params.MainnetChainConfig,
+			Timestamp: 0,
+			Accounts: []params.GenesisAccount{
+				{Address: witness, Balance: 1_000_000_000},
+				{Address: owner, Balance: 100_000_000_000},
+				{Address: corruptAccAddr, Balance: 555_555},
+			},
+			Witnesses: []params.GenesisWitness{{Address: witness, VoteCount: 100}},
+		}
+		_, gHash, err := SetupGenesisBlock(baseDB, genesis)
+		if err != nil {
+			t.Fatalf("SetupGenesisBlock: %v", err)
+		}
+		gRoot := rawdb.ReadGenesisStateRoot(baseDB)
+		st, err := state.New(gRoot, state.NewDatabase(baseDB))
+		if err != nil {
+			t.Fatalf("state.New: %v", err)
+		}
+		st.CreateAccount(corruptCodeAddr, corepb.AccountType_Contract)
+		st.SetContract(corruptCodeAddr, &contractpb.SmartContract{OriginAddress: owner[:], ContractAddress: corruptCodeAddr[:]})
+		st.SetCode(corruptCodeAddr, expectedCode)
+		newRoot, err := commitGenesisFixture(t, baseDB, st)
+		if err != nil {
+			t.Fatalf("commitGenesisFixture: %v", err)
+		}
+		rawdb.WriteGenesisStateRoot(baseDB, newRoot)
+		rawdb.WriteBlockStateRoot(baseDB, gHash, newRoot)
+		// Corrupt the runtime row with wrong bytes (0x00 instead of 60425000) & corrupt corruptAccAddr envelope.
+		if err := baseDB.Put(rawdb.StateCodeKey(expectedCodeHash), []byte{0x00}); err != nil {
+			t.Fatalf("corrupt StateCodeKey: %v", err)
+		}
+		if err := rawdb.WriteStateAccountLatest(baseDB, corruptAccAddr, []byte{0x01}); err != nil {
+			t.Fatalf("corrupt StateAccountLatest: %v", err)
+		}
+
+		histCfg := *params.MainnetChainConfig
+		histCfg.HistoryEnabled = true
+		bc, err := NewBlockChain(baseDB, state.NewDatabase(baseDB), &histCfg)
+		if err != nil {
+			t.Fatalf("NewBlockChain: %v", err)
+		}
+		defer bc.Close()
+		blk1 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:         1,
+					Timestamp:      3000,
+					ParentHash:     bc.CurrentBlock().Hash().Bytes(),
+					WitnessAddress: witness[:],
+				},
+			},
+		})
+		if err := bc.InsertBlock(blk1); err != nil {
+			t.Fatalf("InsertBlock(1): %v", err)
+		}
+		b := NewTronBackend(bc, nil)
+
+		// P2-R13-02 checks: historical (0), numeric-head (1), live GetCode, and historical EstimateGasAtContext
+		// MUST all reject the corrupted bytecode hash mismatch!
+		if code0, err := b.GetCodeAtContext(context.Background(), corruptCodeAddr, 0); err == nil {
+			t.Fatalf("P2-R13-02 historical GetCodeAtContext(corrupt, 0) = (%x, nil), want Keccak-256 hash mismatch error", code0)
+		}
+		if code1, err := b.GetCodeAtContext(context.Background(), corruptCodeAddr, 1); err == nil {
+			t.Fatalf("P2-R13-02 numeric-head GetCodeAtContext(corrupt, 1) = (%x, nil), want Keccak-256 hash mismatch error", code1)
+		}
+		if codeLive, err := b.GetCode(corruptCodeAddr); err == nil {
+			t.Fatalf("P2-R13-02 live GetCode(corrupt) = (%x, nil), want Keccak-256 hash mismatch error", codeLive)
+		}
+		if _, err := b.EstimateGasAtContext(context.Background(), &owner, &corruptCodeAddr, nil, 0, 0); err == nil {
+			t.Fatalf("P2-R13-02 historical EstimateGasAtContext(corrupt, 0) = nil, want Keccak-256 hash mismatch error")
+		}
+
+		// P2-R13-03 checks: live AND numeric-head (1) GetBalance / GetStorageAt MUST propagate decoding errors!
+		slot0 := tcommon.Hash{0x01}
+		if _, err := b.GetBalance(corruptAccAddr); err == nil {
+			t.Fatalf("P2-R13-03 live GetBalance(corrupt) = nil, want envelope decoding error")
+		}
+		if bal1, err := b.GetBalanceAtContext(context.Background(), corruptAccAddr, 1); err == nil {
+			t.Fatalf("P2-R13-03 numeric-head GetBalanceAtContext(corrupt, 1) = (%d, nil), want envelope decoding error", bal1)
+		}
+		if _, err := b.GetStorageAt(corruptAccAddr, slot0); err == nil {
+			t.Fatalf("P2-R13-03 live GetStorageAt(corrupt) = nil, want envelope decoding error")
+		}
+		if val1, err := b.GetStorageAtBlockContext(context.Background(), corruptAccAddr, slot0, 1); err == nil {
+			t.Fatalf("P2-R13-03 numeric-head GetStorageAtBlockContext(corrupt, 1) = (%x, nil), want envelope decoding error", val1)
+		}
+
+		// 2. P2-R13-04: Batched MVCC historical empty-runtime fallback MUST preserve request ctx cancellation!
+		kv, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.DefaultOptions())
+		if err != nil {
+			t.Fatalf("pebbledb.New: %v", err)
+		}
+		defer kv.Close()
+		mvccCfg := *params.MainnetChainConfig
+		mvccCfg.HistoryEnabled = true
+		emptyNoMetaAddr := testProcessorAddr(0xdf)
+		mvccGenesis := &params.Genesis{
+			Config:    &mvccCfg,
+			Timestamp: 0,
+			Accounts: []params.GenesisAccount{
+				{Address: witness, Balance: 1_000_000_000},
+				{Address: owner, Balance: 100_000_000_000},
+			},
+			Witnesses: []params.GenesisWitness{{Address: witness, VoteCount: 100}},
+		}
+		_, mgHash, err := SetupGenesisBlock(kv, mvccGenesis)
+		if err != nil {
+			t.Fatalf("SetupGenesisBlock mvcc: %v", err)
+		}
+		mvccDB := rawdb.WrapKeyValueStore(kv)
+		mgRoot := rawdb.ReadGenesisStateRoot(mvccDB)
+		mst, err := state.New(mgRoot, state.NewDatabase(mvccDB))
+		if err != nil {
+			t.Fatalf("state.New mvcc: %v", err)
+		}
+		mst.CreateAccount(emptyNoMetaAddr, corepb.AccountType_Contract)
+		mst.SetCode(emptyNoMetaAddr, []byte{})
+		mNewRoot, err := commitGenesisFixture(t, mvccDB, mst)
+		if err != nil {
+			t.Fatalf("commitGenesisFixture mvcc: %v", err)
+		}
+		rawdb.WriteGenesisStateRoot(mvccDB, mNewRoot)
+		rawdb.WriteBlockStateRoot(mvccDB, mgHash, mNewRoot)
+		mbc, err := NewBlockChain(mvccDB, state.NewDatabase(mvccDB), &mvccCfg)
+		if err != nil {
+			t.Fatalf("NewBlockChain mvcc: %v", err)
+		}
+		defer mbc.Close()
+		mBlk1 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:         1,
+					Timestamp:      3000,
+					ParentHash:     mbc.CurrentBlock().Hash().Bytes(),
+					WitnessAddress: witness[:],
+				},
+			},
+		})
+		if err := mbc.InsertBlock(mBlk1); err != nil {
+			t.Fatalf("mbc.InsertBlock(1): %v", err)
+		}
+		mb := NewTronBackend(mbc, nil)
+		// (a) Direct batched-session readHistoricalAccountAt ephemeral retry cancellation:
+		//     proves archiveStateAt populates session.ctx on handled batch sessions so the
+		//     ephemeral sentinel retry itself observes ctx.Err() == context.Canceled!
+		reqCtx1, cancelReq1 := context.WithCancel(context.Background())
+		defer cancelReq1()
+		var directCanceled atomic.Bool
+		mb.SetStateColdHistory(&mockColdStateAndCodeHistory{
+			codeFn: func(hash tcommon.Hash, txNum uint64) ([]byte, bool, error) {
+				if hash == backendEmptyCodeHash && directCanceled.CompareAndSwap(false, true) {
+					cancelReq1()
+				}
+				return nil, false, nil
+			},
+		})
+		batchCtx1, releaseBatch1 := mb.BeginBatchContext(reqCtx1)
+		defer releaseBatch1()
+		if bal, err := mb.GetBalanceAtContext(batchCtx1, owner, 1); err != nil || bal != 100_000_000_000 {
+			t.Fatalf("P2-R13-04 prime batch1 GetBalanceAtContext(1) = (%d, %v), want 100_000_000_000", bal, err)
+		}
+		batchSess, err := mb.archiveStateAt(0, batchCtx1)
+		if err != nil {
+			t.Fatalf("P2-R13-04 archiveStateAt(0, batchCtx1): %v", err)
+		}
+		if batchSess.ctx != batchCtx1 {
+			batchSess.Close()
+			t.Fatalf("P2-R13-04 batched archiveStateSession.ctx = %v, want batchCtx1", batchSess.ctx)
+		}
+		_, retryErr := mb.readHistoricalAccountAt(batchSess, emptyNoMetaAddr, 0)
+		batchSess.Close()
+		if !directCanceled.Load() || !errors.Is(retryErr, context.Canceled) {
+			t.Fatalf("P2-R13-04 batched readHistoricalAccountAt ephemeral retry = %v (canceled=%v), want context.Canceled", retryErr, directCanceled.Load())
+		}
+		// (b) End-to-end batched EstimateGasAtContext cancellation when empty-code miss triggers during AccountAt:
+		reqCtx2, cancelReq2 := context.WithCancel(context.Background())
+		defer cancelReq2()
+		var estMisses atomic.Int64
+		mb.SetStateColdHistory(&mockColdStateAndCodeHistory{
+			codeFn: func(hash tcommon.Hash, txNum uint64) ([]byte, bool, error) {
+				if hash == backendEmptyCodeHash {
+					estMisses.Add(1)
+					cancelReq2()
+				}
+				return nil, false, nil
+			},
+		})
+		batchCtx2, releaseBatch2 := mb.BeginBatchContext(reqCtx2)
+		defer releaseBatch2()
+		if bal, err := mb.GetBalanceAtContext(batchCtx2, owner, 1); err != nil || bal != 100_000_000_000 {
+			t.Fatalf("P2-R13-04 prime batch2 GetBalanceAtContext(1) = (%d, %v), want 100_000_000_000", bal, err)
+		}
+		if _, err := mb.EstimateGasAtContext(batchCtx2, &owner, &emptyNoMetaAddr, nil, 100, 0); !errors.Is(err, context.Canceled) {
+			t.Fatalf("P2-R13-04 batched EstimateGasAtContext after cancel on empty-code miss = %v (misses=%d), want context.Canceled",
+				err, estMisses.Load())
+		}
+		if estMisses.Load() == 0 {
+			t.Fatalf("P2-R13-04 cold-history cancel hook never triggered on canonical empty-code miss")
 		}
 	})
 }
