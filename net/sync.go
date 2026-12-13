@@ -1,9 +1,11 @@
 package net
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -164,21 +166,28 @@ type SyncService struct {
 	nextStageOp uint64
 	// stageDiskMu is a strict leaf mutex (never acquires ss.mu) serializing all
 	// staged-body Pebble mutations and disk ownership tracking across sessions.
-	stageDiskMu                sync.Mutex
-	preserveStagedOnStop       atomic.Bool
-	stagedDiskOwner            map[uint64]stagedDiskEntry
-	pendingAsyncDeletes        []rawdb.SyncStagedBlockDelete
-	testStageBodyHook          atomic.Pointer[func(uint64)]
-	testAfterStageBodyHook     atomic.Pointer[func(uint64)]
-	testInStartupRestore       atomic.Pointer[func()]
-	testAfterForkDrainScan     atomic.Pointer[func()]
-	testBeforeFinishWait       atomic.Pointer[func()]
-	testBeforeDecodeCommit     atomic.Pointer[func()]
-	testAfterDecodeCommitErr   atomic.Pointer[func()]
-	testAfterDrainCommitFinish atomic.Pointer[func()]
-	testBeforeStartSyncLock    atomic.Pointer[func()]
-	testAfterStartSyncUnlock   atomic.Pointer[func()]
-	testBeforePauseSyncLock    atomic.Pointer[func()]
+	stageDiskMu                 sync.Mutex
+	preserveStagedOnStop        atomic.Bool
+	stagedDiskOwner             map[uint64]stagedDiskEntry
+	pendingAsyncDeletes         map[uint64]map[tcommon.Hash]struct{}
+	pendingAsyncDeleteCount     int
+	pendingChainProbes          map[*p2p.Peer]pendingChainProbe
+	testStageBodyHook           atomic.Pointer[func(uint64)]
+	testAfterStageBodyHook      atomic.Pointer[func(uint64)]
+	testInStartupRestore        atomic.Pointer[func()]
+	testBeforeInitClearPreserve atomic.Pointer[func()]
+	testBeforeSetStopHeightLock atomic.Pointer[func()]
+	testAfterForkDrainScan      atomic.Pointer[func()]
+	testBeforeFinishWait        atomic.Pointer[func()]
+	testBeforeDecodeCommit      atomic.Pointer[func()]
+	testAfterDecodeCommitErr    atomic.Pointer[func()]
+	testAfterDrainCommitFinish  atomic.Pointer[func()]
+	testBeforeStartSyncLock     atomic.Pointer[func()]
+	testAfterStartSyncUnlock    atomic.Pointer[func()]
+	testBeforeStartOpWait       atomic.Pointer[func()]
+	testBeforeTimerWait         atomic.Pointer[func()]
+	testBeforeStagePauseLocked  atomic.Pointer[func()]
+	testNow                     atomic.Pointer[func() time.Time]
 	// importingHash belongs to the sole local drain, not to a peer session.
 	// A decoded batch releases its raw buffer before execution; retain exact
 	// hash ownership until the insertion session's final commit barrier. Peer
@@ -315,7 +324,15 @@ const (
 	// downloader continuously supplied. This still reuses one executor across
 	// dozens of 100-block chunks and matches the maximum ETL pass size.
 	syncDerivedStageBarrierBlocks = 4096
+	// Bound retained async staged-block delete retries across rotations so
+	// persistent storage failures pause sync instead of growing RAM unboundedly.
+	maxPendingAsyncStagedDeletes = syncDerivedStageBarrierBlocks * 2
 )
+
+type pendingChainProbe struct {
+	count     int
+	expiresAt time.Time
+}
 
 var (
 	transactionLookupStagePassesCounter       = metrics.NewRegisteredCounter("sync/stage/tx_lookup/passes", nil)
@@ -531,6 +548,7 @@ func (ss *SyncService) Stop() {
 	ss.mu.Lock()
 	ss.sessionGen++
 	ss.sessionGenAtomic.Store(ss.sessionGen)
+	clear(ss.pendingChainProbes)
 	// Quiesce the session before joining the drain, but retain staged bodies.
 	// The active drain may already own an off-lock batch and still needs those
 	// rows to atomically publish its imported progress. Deleting them here races
@@ -549,9 +567,15 @@ func (ss *SyncService) Stop() {
 	// off-lock staging disk I/O) before final cleanup so no goroutine outlives Stop().
 	ss.startOpMu.Lock()
 	ss.startOpMu.Unlock()
+	if hook := ss.testBeforeStartOpWait.Load(); hook != nil && *hook != nil {
+		(*hook)()
+	}
 	ss.startOpWG.Wait()
 	ss.timerMu.Lock()
 	ss.timerMu.Unlock()
+	if hook := ss.testBeforeTimerWait.Load(); hook != nil && *hook != nil {
+		(*hook)()
+	}
 	ss.timerWG.Wait()
 	ss.forkMu.Lock()
 	ss.forkMu.Unlock()
@@ -562,12 +586,22 @@ func (ss *SyncService) Stop() {
 	ss.derivedWG.Wait()
 	ss.stageDiskMu.Lock()
 	ss.stageDiskMu.Unlock()
-	// Preserve uncommitted staged recovery rows and consistent progress markers
-	// when stopping from an async-commit-failure or --sync.stop-at pause so the
-	// next restart imports them without refetching.
-	if !ss.preserveStagedOnStop.Load() {
+	// Serialize the final preservation decision and staged-body cleanup under
+	// ss.mu against concurrent SetStopAtHeight / pauseAtStopHeight / initSessionLocked
+	// so recovery rows from async-commit failures or --sync.stop-at pauses are
+	// never deleted before shutdown completes.
+	ss.mu.Lock()
+	preserve := ss.preserveStagedOnStop.Load() || ss.pause.Paused()
+	if !preserve {
+		if stopHeight, configured := ss.configuredStopHeight(); configured && ss.chain != nil && ss.chain.CurrentBlock() != nil && ss.chain.CurrentBlock().Number() >= stopHeight {
+			preserve = true
+			ss.markStagedDiskPreserved()
+		}
+	}
+	if !preserve {
 		ss.deleteAllSyncBodies()
 	}
+	ss.mu.Unlock()
 }
 
 type syncProgressWindow struct {
@@ -817,9 +851,20 @@ var ErrSyncStopHeightReached = errors.New("configured sync stop height reached")
 // is committed, blocks above it are left staged/buffered, and sync then enters
 // the sticky pause state for inspection.
 func (ss *SyncService) SetStopAtHeight(height uint64) {
+	if hook := ss.testBeforeSetStopHeightLock.Load(); hook != nil && *hook != nil {
+		(*hook)()
+	}
+	ss.mu.Lock()
 	ss.stopAtHeight.Store(height)
 	ss.stopAtConfigured.Store(true)
-	ss.pauseIfStopHeightReached()
+	reached := ss.chain != nil && ss.chain.CurrentBlock() != nil && ss.chain.CurrentBlock().Number() >= height
+	if reached {
+		ss.pauseAtStopHeightLocked(height)
+	}
+	ss.mu.Unlock()
+	if reached {
+		ss.refreshStopHeightReadyProgress(height)
+	}
 }
 
 func (ss *SyncService) configuredStopHeight() (uint64, bool) {
@@ -959,12 +1004,12 @@ func (ss *SyncService) StartSyncWithReason(peer *p2p.Peer, reason string) {
 		}
 		return
 	}
-	now := time.Now()
+	now := ss.nowTime()
 	if hook := ss.testBeforeStartSyncLock.Load(); hook != nil && *hook != nil {
 		(*hook)()
 	}
 	ss.mu.Lock()
-	if ss.stopping.Load() || ss.pause.Paused() || peer.IsClosed() || (ss.handler != nil && !ss.handler.isCurrentHandshakedPeer(peer)) {
+	if ss.stopping.Load() || ss.pause.Paused() || peer.IsClosed() || ss.hasActiveChainProbeLocked(peer, now) || (ss.handler != nil && !ss.handler.isCurrentHandshakedPeer(peer)) {
 		ss.mu.Unlock()
 		return
 	}
@@ -1133,12 +1178,24 @@ func (ss *SyncService) initSessionLocked(now time.Time) bool {
 		RestoreLimit: restoreLimit,
 	})
 	startupResult := ss.applySessionStartupPlan(headBlock, startup)
-	if startupResult.Interrupted || startupResult.StagedBodyRestore.UnresolvedFailure(startup.PruneStaleTail) || ss.stopping.Load() || ss.pause.Paused() {
+	stopReached := false
+	var stopHeight uint64
+	if h, configured := ss.configuredStopHeight(); configured && head >= h {
+		stopReached = true
+		stopHeight = h
+	}
+	if startupResult.Interrupted || startupResult.StagedBodyRestore.UnresolvedFailure(startup.PruneStaleTail) || ss.stopping.Load() || ss.pause.Paused() || stopReached {
 		// Abort session activation on unreconciled startup state or concurrent
-		// pause/stop while preserving persisted staged rows across shutdown.
+		// pause/stop/stop-height while preserving persisted staged rows across shutdown.
 		ss.markStagedDiskPreserved()
+		if stopReached && !ss.pause.Paused() {
+			ss.pause.Enter(stopHeight, fmt.Errorf("%w: %d", ErrSyncStopHeightReached, stopHeight))
+		}
 		syncdl.ApplySessionResetPlan(syncdl.PlanSessionQuiesce(), syncSessionResetApplier{service: ss})
 		return false
+	}
+	if hook := ss.testBeforeInitClearPreserve.Load(); hook != nil && *hook != nil {
+		(*hook)()
 	}
 	ss.preserveStagedOnStop.Store(false)
 	ss.stageDiskMu.Lock()
@@ -1982,6 +2039,22 @@ func (ss *SyncService) sendSyncBlockChainWithSummaryForReq(req outboundSyncReque
 	}
 }
 
+func (ss *SyncService) hasActiveChainProbeLocked(peer *p2p.Peer, now time.Time) bool {
+	if peer == nil || len(ss.pendingChainProbes) == 0 {
+		return false
+	}
+	p, ok := ss.pendingChainProbes[peer]
+	if !ok || p.count <= 0 {
+		delete(ss.pendingChainProbes, peer)
+		return false
+	}
+	if !p.expiresAt.IsZero() && !now.Before(p.expiresAt) {
+		delete(ss.pendingChainProbes, peer)
+		return false
+	}
+	return true
+}
+
 func (ss *SyncService) sendSyncChainProbeWithSummary(peer *p2p.Peer, summary []types.BlockID) {
 	if ss == nil || peer == nil || ss.stopping.Load() || ss.pause.Paused() {
 		return
@@ -1999,9 +2072,11 @@ func (ss *SyncService) sendSyncChainProbeWithSummary(peer *p2p.Peer, summary []t
 	}
 	data, _ := proto.Marshal(msg)
 
-	// Atomically check that no active session chain request is in flight for
-	// peer and enqueue the probe under ss.mu so StartSyncWithReason cannot race
-	// between check and send and have the probe consume its CHAIN_INVENTORY.
+	// Atomically check that no active session chain request or unexpired probe
+	// is in flight for peer, enqueue the probe, and record probe ownership under
+	// ss.mu so StartSyncWithReason / HandleChainInventory never let a probe's
+	// CHAIN_INVENTORY reply consume a real session request.
+	now := ss.nowTime()
 	ss.mu.Lock()
 	if ss.stopping.Load() || ss.pause.Paused() {
 		ss.mu.Unlock()
@@ -2013,13 +2088,32 @@ func (ss *SyncService) sendSyncChainProbeWithSummary(peer *p2p.Peer, summary []t
 			return
 		}
 	}
+	if ss.hasActiveChainProbeLocked(peer, now) {
+		ss.mu.Unlock()
+		return
+	}
 	sent := peerTrySend(peer, p2p.MsgSyncBlockChain, data)
+	if sent {
+		if ss.pendingChainProbes == nil {
+			ss.pendingChainProbes = make(map[*p2p.Peer]pendingChainProbe)
+		} else if len(ss.pendingChainProbes) > 64 {
+			for pKey, entry := range ss.pendingChainProbes {
+				if entry.count <= 0 || (!entry.expiresAt.IsZero() && !now.Before(entry.expiresAt)) {
+					delete(ss.pendingChainProbes, pKey)
+				}
+			}
+		}
+		entry := ss.pendingChainProbes[peer]
+		entry.count++
+		entry.expiresAt = now.Add(syncChainRequestTimeout)
+		ss.pendingChainProbes[peer] = entry
+	}
 	ss.mu.Unlock()
 	if !sent {
 		return
 	}
 	if ss.handler != nil {
-		ss.handler.recordSyncChainSent(peer, time.Now())
+		ss.handler.recordSyncChainSent(peer, now)
 	}
 }
 
@@ -2263,6 +2357,17 @@ func (ss *SyncService) HandleChainInventory(peer *p2p.Peer, payload []byte) {
 	// concurrent refill cannot send a duplicate SYNC_BLOCK_CHAIN while we
 	// inspect the chain outside the lock).
 	ss.mu.Lock()
+	if ss.hasActiveChainProbeLocked(peer, ss.nowTime()) {
+		entry := ss.pendingChainProbes[peer]
+		entry.count--
+		if entry.count <= 0 {
+			delete(ss.pendingChainProbes, peer)
+		} else {
+			ss.pendingChainProbes[peer] = entry
+		}
+		ss.mu.Unlock()
+		return
+	}
 	if !ss.syncing.Load() {
 		ss.mu.Unlock()
 		return
@@ -2905,7 +3010,7 @@ func (ss *SyncService) sendFetchBlocksReq(req outboundSyncRequest) {
 	})
 
 	ss.mu.Lock()
-	if ss.stopping.Load() || !ss.syncing.Load() || ss.sessionGen != req.sessionGen {
+	if ss.stopping.Load() || ss.pause.Paused() || !ss.syncing.Load() || ss.sessionGen != req.sessionGen {
 		ss.mu.Unlock()
 		return
 	}
@@ -3250,6 +3355,9 @@ func (ss *SyncService) handleFetchedBlock(peer *p2p.Peer, id types.BlockID, bloc
 	if stageResult.Failed() {
 		if ss.blockPath[id.Num] == id.Hash {
 			ss.blockPath.Release(id.Num)
+		}
+		if hook := ss.testBeforeStagePauseLocked.Load(); hook != nil && *hook != nil {
+			(*hook)()
 		}
 		// Pause and reset under the already-held ss.mu (ss.mu -> pause.mu) so
 		// a replacement session cannot be admitted between unlock and pause.
@@ -3899,7 +4007,9 @@ drainLoop:
 				ss.mu.Unlock()
 				ferr := sess.Finish()
 				if ferr == nil {
-					ss.flushPendingAsyncStagedDeletes(&pendingAsyncDeletes, !paused)
+					if ss.flushPendingAsyncStagedDeletes(&pendingAsyncDeletes, !paused) {
+						paused = true
+					}
 				}
 				commitBarrier := ss.applyImportDrainCommitBarrier(ferr, paused, lastPeer)
 				paused = commitBarrier.Paused
@@ -4102,7 +4212,9 @@ drainLoop:
 	if sess != nil {
 		ferr := sess.Finish()
 		if ferr == nil {
-			ss.flushPendingAsyncStagedDeletes(&pendingAsyncDeletes, !paused && !deferredRejection.active)
+			if ss.flushPendingAsyncStagedDeletes(&pendingAsyncDeletes, !paused && !deferredRejection.active) {
+				paused = true
+			}
 		}
 		commitBarrier = ss.applyImportDrainCommitBarrier(ferr, paused, lastPeer)
 		paused = commitBarrier.Paused
@@ -4120,7 +4232,9 @@ drainLoop:
 		}
 	} else {
 		if (len(pendingAsyncDeletes) > 0 || ss.hasPendingAsyncDeletes()) && !paused {
-			ss.flushPendingAsyncStagedDeletes(&pendingAsyncDeletes, !deferredRejection.active)
+			if ss.flushPendingAsyncStagedDeletes(&pendingAsyncDeletes, !deferredRejection.active) {
+				paused = true
+			}
 		}
 		if paused {
 			ss.markStagedDiskPreserved()
@@ -4529,6 +4643,7 @@ func (ss *SyncService) commitDecodedBufferedBatchGen(batch *syncdl.BufferedBatch
 	}
 	for i := 0; i < prefix; i++ {
 		if err := verifyOwned(batch.Buffered[i]); err != nil {
+			ss.markStagedDiskPreserved()
 			return nil, false, err
 		}
 	}
@@ -4536,12 +4651,15 @@ func (ss *SyncService) commitDecodedBufferedBatchGen(batch *syncdl.BufferedBatch
 	var badPeer *p2p.Peer
 	if decode.Err != nil {
 		if prefix >= len(batch.Buffered) || batch.Buffered[prefix].Num != decode.Dropped.Num || batch.Buffered[prefix].Hash != decode.Dropped.Hash {
+			ss.markStagedDiskPreserved()
 			return nil, false, fmt.Errorf("sync: decoded failure is not the buffered prefix boundary: %w", decode.Err)
 		}
 		if err := verifyOwned(decode.Dropped); err != nil {
+			ss.markStagedDiskPreserved()
 			return nil, false, err
 		}
 		if ss.chain == nil || ss.chain.DB() == nil {
+			ss.markStagedDiskPreserved()
 			return decode.Dropped.Peer, false, fmt.Errorf("sync: cannot delete malformed staged body #%d without database", decode.Dropped.Num)
 		}
 		ss.stageDiskMu.Lock()
@@ -4552,6 +4670,10 @@ func (ss *SyncService) commitDecodedBufferedBatchGen(batch *syncdl.BufferedBatch
 		}
 		ss.stageDiskMu.Unlock()
 		if delErr != nil {
+			// Latch preservation immediately under ss.mu (already validated
+			// ss.sessionGen == batchGen) so concurrent Stop() during prewarm.Wait()
+			// cannot drop unresolved staged rows.
+			ss.markStagedDiskPreserved()
 			return decode.Dropped.Peer, false, fmt.Errorf("sync: delete malformed staged body #%d: %w", decode.Dropped.Num, delErr)
 		}
 		if refresh.Failed() {
@@ -4562,6 +4684,7 @@ func (ss *SyncService) commitDecodedBufferedBatchGen(batch *syncdl.BufferedBatch
 			if refreshErr == nil {
 				refreshErr = refresh.DeleteError
 			}
+			ss.markStagedDiskPreserved()
 			return decode.Dropped.Peer, false, fmt.Errorf("sync: refresh bodies-ready after malformed staged body #%d: %w", decode.Dropped.Num, refreshErr)
 		}
 		badPeer = decode.Dropped.Peer
@@ -4933,7 +5056,7 @@ func (a *syncFetchReceiptSettlementApplier) RearmFetchTimer() {
 	// the existing timer fires early, onFetchTimeoutBound re-arms for the
 	// remaining duration.
 	if a.peerState.fetchTimer != nil {
-		a.peerState.fetchDeadline = time.Now().Add(a.service.fetchTimeout)
+		a.peerState.fetchDeadline = a.service.nowTime().Add(a.service.fetchTimeout)
 		return
 	}
 	a.service.armPeerFetchTimerLocked(a.peerState)
@@ -5605,8 +5728,10 @@ func (ss *SyncService) deleteOneStagedBlockCheckedLocked(db ethdb.KeyValueStore,
 			// Confirmed malformed/corrupt staged row: safe to delete.
 		} else if !ok {
 			delete(ss.stagedDiskOwner, num)
+			ss.removePendingAsyncDeleteByNumLocked(num)
 			return nil
 		} else if row.Hash != expectedHash {
+			ss.removePendingAsyncDeleteLocked(num, expectedHash)
 			return nil
 		}
 	}
@@ -5614,6 +5739,7 @@ func (ss *SyncService) deleteOneStagedBlockCheckedLocked(db ethdb.KeyValueStore,
 		return fmt.Errorf("delete staged block #%d: %w", num, err)
 	}
 	delete(ss.stagedDiskOwner, num)
+	ss.removePendingAsyncDeleteByNumLocked(num)
 	return nil
 }
 
@@ -5826,8 +5952,12 @@ func (ss *SyncService) splitCommittedSyncDeletes(candidates []rawdb.SyncStagedBl
 	headNum := head.Number()
 	for _, del := range candidates {
 		if del.Number <= headNum {
-			if canonical, ok := ss.chain.BlockIDByNumber(del.Number); ok && canonical.Hash == del.Hash {
-				committed = append(committed, del)
+			if canonical, ok := ss.chain.BlockIDByNumber(del.Number); ok {
+				if canonical.Hash == del.Hash {
+					committed = append(committed, del)
+				}
+				// Non-canonical (replaced/reorged) entries at or below head are
+				// permanently obsolete and retired instead of retained forever.
 				continue
 			}
 		}
@@ -5874,70 +6004,203 @@ func (ss *SyncService) hasPendingAsyncDeletes() bool {
 		return false
 	}
 	ss.stageDiskMu.Lock()
-	has := len(ss.pendingAsyncDeletes) > 0
+	has := ss.pendingAsyncDeleteCount > 0
 	ss.stageDiskMu.Unlock()
 	return has
 }
 
+func (ss *SyncService) pendingAsyncDeletesCount() int {
+	if ss == nil {
+		return 0
+	}
+	ss.stageDiskMu.Lock()
+	n := ss.pendingAsyncDeleteCount
+	ss.stageDiskMu.Unlock()
+	return n
+}
+
 func (ss *SyncService) mergePendingAsyncDeletesLocked(items []rawdb.SyncStagedBlockDelete) {
+	if len(items) == 0 {
+		return
+	}
+	if ss.pendingAsyncDeletes == nil {
+		ss.pendingAsyncDeletes = make(map[uint64]map[tcommon.Hash]struct{}, len(items))
+	}
 	for _, item := range items {
-		exists := false
-		for _, existing := range ss.pendingAsyncDeletes {
-			if existing.Number == item.Number && existing.Hash == item.Hash {
-				exists = true
-				break
-			}
+		hashes := ss.pendingAsyncDeletes[item.Number]
+		if hashes == nil {
+			hashes = make(map[tcommon.Hash]struct{}, 1)
+			ss.pendingAsyncDeletes[item.Number] = hashes
 		}
-		if !exists {
-			ss.pendingAsyncDeletes = append(ss.pendingAsyncDeletes, item)
+		if _, exists := hashes[item.Hash]; !exists {
+			hashes[item.Hash] = struct{}{}
+			ss.pendingAsyncDeleteCount++
 		}
 	}
 }
 
-func (ss *SyncService) flushPendingAsyncStagedDeletes(pending *[]rawdb.SyncStagedBlockDelete, refreshReady bool) {
-	if ss == nil || ss.chain == nil {
+func (ss *SyncService) removePendingAsyncDeleteLocked(num uint64, hash tcommon.Hash) {
+	if len(ss.pendingAsyncDeletes) == 0 {
 		return
+	}
+	hashes, ok := ss.pendingAsyncDeletes[num]
+	if !ok {
+		return
+	}
+	if hash == (tcommon.Hash{}) {
+		ss.pendingAsyncDeleteCount -= len(hashes)
+		delete(ss.pendingAsyncDeletes, num)
+		return
+	}
+	if _, exists := hashes[hash]; exists {
+		delete(hashes, hash)
+		ss.pendingAsyncDeleteCount--
+		if len(hashes) == 0 {
+			delete(ss.pendingAsyncDeletes, num)
+		}
+	}
+}
+
+func (ss *SyncService) removePendingAsyncDeleteByNumLocked(num uint64) {
+	if len(ss.pendingAsyncDeletes) == 0 {
+		return
+	}
+	if hashes, ok := ss.pendingAsyncDeletes[num]; ok {
+		ss.pendingAsyncDeleteCount -= len(hashes)
+		delete(ss.pendingAsyncDeletes, num)
+	}
+}
+
+func (ss *SyncService) removePendingAsyncDeletesThroughLocked(head uint64) {
+	if len(ss.pendingAsyncDeletes) == 0 {
+		return
+	}
+	for num, hashes := range ss.pendingAsyncDeletes {
+		if num <= head {
+			ss.pendingAsyncDeleteCount -= len(hashes)
+			delete(ss.pendingAsyncDeletes, num)
+		}
+	}
+}
+
+func (ss *SyncService) removePendingAsyncDeletesFromLocked(from uint64) {
+	if len(ss.pendingAsyncDeletes) == 0 {
+		return
+	}
+	for num, hashes := range ss.pendingAsyncDeletes {
+		if num >= from {
+			ss.pendingAsyncDeleteCount -= len(hashes)
+			delete(ss.pendingAsyncDeletes, num)
+		}
+	}
+}
+
+func (ss *SyncService) snapshotPendingAsyncDeletesLocked() []rawdb.SyncStagedBlockDelete {
+	if ss.pendingAsyncDeleteCount <= 0 {
+		return nil
+	}
+	out := make([]rawdb.SyncStagedBlockDelete, 0, ss.pendingAsyncDeleteCount)
+	for num, hashes := range ss.pendingAsyncDeletes {
+		for hash := range hashes {
+			out = append(out, rawdb.SyncStagedBlockDelete{Number: num, Hash: hash})
+		}
+	}
+	slices.SortFunc(out, func(a, b rawdb.SyncStagedBlockDelete) int {
+		if c := cmp.Compare(a.Number, b.Number); c != 0 {
+			return c
+		}
+		for i := range a.Hash {
+			if c := cmp.Compare(a.Hash[i], b.Hash[i]); c != 0 {
+				return c
+			}
+		}
+		return 0
+	})
+	return out
+}
+
+func (ss *SyncService) flushPendingAsyncStagedDeletes(pending *[]rawdb.SyncStagedBlockDelete, refreshReady bool) bool {
+	if ss == nil || ss.chain == nil {
+		return false
 	}
 	db := ss.chain.ChainDB()
 	if db == nil {
-		return
+		return false
 	}
 	ss.stageDiskMu.Lock()
 	if pending != nil && len(*pending) > 0 {
 		ss.mergePendingAsyncDeletesLocked(*pending)
 		*pending = nil
 	}
-	if len(ss.pendingAsyncDeletes) == 0 {
+	if ss.pendingAsyncDeleteCount == 0 {
 		if refreshReady {
 			ss.writeSyncBodiesReadyProgress()
 		}
 		ss.stageDiskMu.Unlock()
-		return
+		return false
 	}
-	combined := ss.pendingAsyncDeletes
-	ss.pendingAsyncDeletes = nil
+	combined := ss.snapshotPendingAsyncDeletesLocked()
+	clear(ss.pendingAsyncDeletes)
+	ss.pendingAsyncDeleteCount = 0
 	ss.stageDiskMu.Unlock()
 
 	committed, uncommitted := ss.splitCommittedSyncDeletes(combined)
+
+	var (
+		overflow      bool
+		overflowCount int
+		sampleNum     uint64
+	)
 	ss.stageDiskMu.Lock()
-	defer ss.stageDiskMu.Unlock()
+	var verifiedDeletes []rawdb.SyncStagedBlockDelete
+	var retryLater []rawdb.SyncStagedBlockDelete
 	if len(committed) > 0 {
-		delRes := rawdb.DeleteSyncStagedBlockBatch(db, committed)
-		ss.clearPartialDeletedStagedDiskOwnersLocked(committed, delRes.Deleted, delRes.Errors)
+		verifiedDeletes = make([]rawdb.SyncStagedBlockDelete, 0, len(committed))
+		for _, del := range committed {
+			owner, hasOwner := ss.stagedDiskOwner[del.Number]
+			if hasOwner && owner.hash != del.Hash {
+				// Another block hash now owns this height: retire stale candidate
+				// without touching disk or the replacement's ownership.
+				continue
+			}
+			row, ok, readErr := rawdb.ReadSyncStagedBlockMetadata(db, del.Number)
+			if readErr != nil {
+				// Unresolved metadata read error: keep candidate for retry without deleting.
+				retryLater = append(retryLater, del)
+				continue
+			}
+			if !ok {
+				// Already absent on disk: retire candidate and clear matching owner.
+				if hasOwner && owner.hash == del.Hash {
+					delete(ss.stagedDiskOwner, del.Number)
+				}
+				continue
+			}
+			if row.Hash != del.Hash {
+				// Disk holds a conflicting staged block at this height: retire stale
+				// candidate without deleting the replacement row!
+				continue
+			}
+			verifiedDeletes = append(verifiedDeletes, del)
+		}
+	}
+	if len(verifiedDeletes) > 0 {
+		delRes := rawdb.DeleteSyncStagedBlockBatch(db, verifiedDeletes)
+		ss.clearPartialDeletedStagedDiskOwnersLocked(verifiedDeletes, delRes.Deleted, delRes.Errors)
 		if len(delRes.Errors) > 0 {
 			for _, deleteErr := range delRes.Errors {
 				syncLog.Warn("Delete committed async sync staged block failed", "number", deleteErr.Number, "hash", deleteErr.Hash, "err", deleteErr.Err)
 			}
 			if delRes.Deleted == 0 {
-				uncommitted = append(uncommitted, committed...)
+				retryLater = append(retryLater, verifiedDeletes...)
 			} else {
 				failedNums := make(map[uint64]struct{}, len(delRes.Errors))
 				for _, deleteErr := range delRes.Errors {
 					failedNums[deleteErr.Number] = struct{}{}
 				}
-				for _, del := range committed {
+				for _, del := range verifiedDeletes {
 					if _, failed := failedNums[del.Number]; failed {
-						uncommitted = append(uncommitted, del)
+						retryLater = append(retryLater, del)
 					}
 				}
 			}
@@ -5945,13 +6208,32 @@ func (ss *SyncService) flushPendingAsyncStagedDeletes(pending *[]rawdb.SyncStage
 	}
 	if len(uncommitted) > 0 {
 		ss.mergePendingAsyncDeletesLocked(uncommitted)
-		if pending != nil {
-			*pending = append((*pending)[:0], ss.pendingAsyncDeletes...)
+	}
+	if len(retryLater) > 0 {
+		ss.mergePendingAsyncDeletesLocked(retryLater)
+	}
+	if pending != nil && ss.pendingAsyncDeleteCount > 0 {
+		*pending = ss.snapshotPendingAsyncDeletesLocked()
+	}
+	if ss.pendingAsyncDeleteCount > maxPendingAsyncStagedDeletes {
+		overflow = true
+		overflowCount = ss.pendingAsyncDeleteCount
+		for num := range ss.pendingAsyncDeletes {
+			if sampleNum == 0 || num < sampleNum {
+				sampleNum = num
+			}
 		}
 	}
-	if refreshReady {
+	if refreshReady && !overflow {
 		ss.writeSyncBodiesReadyProgress()
 	}
+	ss.stageDiskMu.Unlock()
+
+	if overflow {
+		ss.pauseSyncPreservingStaged(nil, sampleNum, fmt.Errorf("sync: pending async staged-block delete backlog exceeded cap (%d > %d)", overflowCount, maxPendingAsyncStagedDeletes))
+		return true
+	}
+	return false
 }
 
 func (a syncImportedBatchProgressApplier) RefreshSyncBodiesReady() syncdl.StagedBodyReadyProgressRefresh {
@@ -6029,13 +6311,14 @@ func (ss *SyncService) canonicalSyncDeletesCovered(deletes []rawdb.SyncStagedBlo
 // only when an atomic import batch committed every requested delete without error.
 // Must be called with stageDiskMu held.
 func (ss *SyncService) clearAtomicImportedStagedDiskOwnersLocked(deletes []rawdb.SyncStagedBlockDelete, deleted int, deleteErrors []rawdb.SyncStagedBlockDeleteError, progressErr error) {
-	if progressErr != nil || len(deleteErrors) > 0 || deleted != len(deletes) || len(deletes) == 0 || len(ss.stagedDiskOwner) == 0 {
+	if progressErr != nil || len(deleteErrors) > 0 || deleted != len(deletes) || len(deletes) == 0 {
 		return
 	}
 	for _, del := range deletes {
 		if owner, ok := ss.stagedDiskOwner[del.Number]; ok && (del.Hash == (tcommon.Hash{}) || owner.hash == del.Hash) {
 			delete(ss.stagedDiskOwner, del.Number)
 		}
+		ss.removePendingAsyncDeleteLocked(del.Number, del.Hash)
 	}
 }
 
@@ -6043,7 +6326,7 @@ func (ss *SyncService) clearAtomicImportedStagedDiskOwnersLocked(deletes []rawdb
 // only for deletes that actually succeeded in a partial-success delete path.
 // Must be called with stageDiskMu held.
 func (ss *SyncService) clearPartialDeletedStagedDiskOwnersLocked(deletes []rawdb.SyncStagedBlockDelete, deleted int, deleteErrors []rawdb.SyncStagedBlockDeleteError) {
-	if deleted == 0 || len(deletes) == 0 || len(ss.stagedDiskOwner) == 0 {
+	if deleted == 0 || len(deletes) == 0 {
 		return
 	}
 	var failed map[uint64]struct{}
@@ -6060,6 +6343,7 @@ func (ss *SyncService) clearPartialDeletedStagedDiskOwnersLocked(deletes []rawdb
 		if owner, ok := ss.stagedDiskOwner[del.Number]; ok && (del.Hash == (tcommon.Hash{}) || owner.hash == del.Hash) {
 			delete(ss.stagedDiskOwner, del.Number)
 		}
+		ss.removePendingAsyncDeleteLocked(del.Number, del.Hash)
 	}
 }
 
@@ -6224,6 +6508,7 @@ func (ss *SyncService) deleteImportedSyncBodiesThrough(head uint64) syncdl.Impor
 				delete(ss.stagedDiskOwner, num)
 			}
 		}
+		ss.removePendingAsyncDeletesThroughLocked(head)
 	}
 	ss.stageDiskMu.Unlock()
 	if result.DeleteError != nil {
@@ -6246,6 +6531,7 @@ func (ss *SyncService) deleteStaleSyncBodiesFromDiskLocked(blockNum uint64, last
 	if head == nil {
 		return syncdl.StagedBodyTailPrune{}
 	}
+	// Caller (restoreSyncStagedBodiesLocked) already holds ss.mu and ss.stageDiskMu.
 	result := syncdl.PruneStaleStagedBodyTail(db, blockNum, lastRestoredNum, lastRestoredHash, haveLastRestored, head.Number()+1, ss.targetHeadNum.Load())
 	if result.PruneError != nil {
 		syncLog.Warn("Prune stale sync staged blocks failed", "from", blockNum, "err", result.PruneError)
@@ -6256,6 +6542,7 @@ func (ss *SyncService) deleteStaleSyncBodiesFromDiskLocked(blockNum uint64, last
 			delete(ss.stagedDiskOwner, num)
 		}
 	}
+	ss.removePendingAsyncDeletesFromLocked(blockNum)
 	ss.logSyncBodiesReadyRefresh(result.Ready)
 	if result.Prune.Deleted > 0 {
 		ss.startupPruned += result.Prune.Deleted
@@ -6305,7 +6592,8 @@ func (ss *SyncService) deleteAllSyncBodiesForGen(expectedGen uint64) error {
 	}
 	if firstErr == nil {
 		clear(ss.stagedDiskOwner)
-		ss.pendingAsyncDeletes = nil
+		clear(ss.pendingAsyncDeletes)
+		ss.pendingAsyncDeleteCount = 0
 	}
 	return firstErr
 }
@@ -6321,26 +6609,8 @@ func (ss *SyncService) markStagedDiskPreserved() {
 }
 
 func (ss *SyncService) pauseSyncPreservingStaged(peer *p2p.Peer, num uint64, err error) {
-	peerID := "<nil>"
-	if peer != nil {
-		peerID = peer.ID()
-	}
-	syncLog.Error("Sync paused",
-		"number", num,
-		"peer", peerID,
-		"err", err,
-		"hint", tsync.PauseHint(err))
-	// Publish preservation BEFORE entering pause so concurrent handleFetchedBlock
-	// completions never delete staged rows via cleanupOwnedOrphan(), then re-assert
-	// preservation under ss.mu so a concurrent initSessionLocked cannot clear it.
-	ss.markStagedDiskPreserved()
-	ss.pause.Enter(num, err)
-	if hook := ss.testBeforePauseSyncLock.Load(); hook != nil && *hook != nil {
-		(*hook)()
-	}
 	ss.mu.Lock()
-	ss.markStagedDiskPreserved()
-	ss.doReset()
+	ss.pauseSyncPreservingStagedLocked(peer, num, err)
 	ss.mu.Unlock()
 }
 
@@ -6407,24 +6677,33 @@ func (ss *SyncService) pauseSync(peer *p2p.Peer, num uint64, err error) {
 }
 
 func (ss *SyncService) pauseAtStopHeight(height uint64) {
+	ss.mu.Lock()
+	ss.pauseAtStopHeightLocked(height)
+	ss.mu.Unlock()
+	ss.refreshStopHeightReadyProgress(height)
+}
+
+func (ss *SyncService) pauseAtStopHeightLocked(height uint64) {
 	err := fmt.Errorf("%w: %d", ErrSyncStopHeightReached, height)
-	// Publish preservation BEFORE entering pause or quiescing so concurrent
-	// off-lock staging completions never delete preserved bodies above height,
-	// and re-assert preservation under ss.mu so concurrent initSessionLocked
-	// cannot clear preservation before Stop().
+	// Publish preservation, enter pause, and quiesce atomically under ss.mu
+	// (ss.mu -> stageDiskMu / pause.mu) so concurrent initSessionLocked or Stop()
+	// can never clear preservation or wipe staged rows above stopHeight.
 	ss.markStagedDiskPreserved()
 	ss.pause.Enter(height, err)
-	ss.mu.Lock()
-	ss.markStagedDiskPreserved()
-	// Quiesce without deleting staged bodies above stopHeight so they remain
-	// preserved on disk for inspection as documented by SetStopAtHeight.
 	syncdl.ApplySessionResetPlan(syncdl.PlanSessionQuiesce(), syncSessionResetApplier{service: ss})
-	ss.mu.Unlock()
+}
+
+func (ss *SyncService) refreshStopHeightReadyProgress(height uint64) {
+	if ss.stopping.Load() {
+		return
+	}
 	// Rebuild StageSyncBodiesReady uncapped (target=0) across all preserved
 	// staged bodies above stopHeight so shutdown/restart retains an accurate
 	// ready frontier.
 	ss.stageDiskMu.Lock()
-	ss.writeSyncBodiesReadyProgressWithTarget(0)
+	if !ss.stopping.Load() {
+		ss.writeSyncBodiesReadyProgressWithTarget(0)
+	}
 	ss.stageDiskMu.Unlock()
 	syncLog.Info("Sync stopped at configured height", "height", height)
 }
@@ -6876,6 +7155,15 @@ func (ss *SyncService) armFetchTimer() {
 	ss.mirrorLegacyLocked()
 }
 
+func (ss *SyncService) nowTime() time.Time {
+	if ss != nil {
+		if fn := ss.testNow.Load(); fn != nil && *fn != nil {
+			return (*fn)()
+		}
+	}
+	return time.Now()
+}
+
 func (ss *SyncService) armPeerFetchTimerLocked(ps *syncPeerState) {
 	if ps == nil || ps.peer == nil || ss.stopping.Load() {
 		return
@@ -6888,7 +7176,7 @@ func (ss *SyncService) armPeerFetchTimerLocked(ps *syncPeerState) {
 	gen := ss.sessionGen
 	targetPS := ps
 	peerID := ps.peer.ID()
-	ps.fetchDeadline = time.Now().Add(ss.fetchTimeout)
+	ps.fetchDeadline = ss.nowTime().Add(ss.fetchTimeout)
 	ps.fetchTimer = time.AfterFunc(ss.fetchTimeout, func() {
 		ss.runTimerCallback(func() {
 			ss.onFetchTimeoutBound(gen, targetPS, seq, peerID)
@@ -6918,7 +7206,7 @@ func (ss *SyncService) armPeerChainTimerLocked(ps *syncPeerState) {
 	gen := ss.sessionGen
 	targetPS := ps
 	peerID := ps.peer.ID()
-	ps.fetchDeadline = time.Now().Add(timeout)
+	ps.fetchDeadline = ss.nowTime().Add(timeout)
 	ps.fetchTimer = time.AfterFunc(timeout, func() {
 		ss.runTimerCallback(func() {
 			ss.onFetchTimeoutBound(gen, targetPS, seq, peerID)
@@ -6956,7 +7244,7 @@ func (ss *SyncService) onFetchTimeoutBound(gen uint64, targetPS *syncPeerState, 
 	// If partial receipts advanced fetchDeadline past now, re-arm once for the
 	// remaining duration instead of timing out an actively streaming peer.
 	if ps.inflight > 0 && !ps.fetchDeadline.IsZero() {
-		if remaining := time.Until(ps.fetchDeadline); remaining > 0 {
+		if remaining := ps.fetchDeadline.Sub(ss.nowTime()); remaining > 0 {
 			ps.fetchSeq++
 			nextSeq := ps.fetchSeq
 			ps.fetchTimer = time.AfterFunc(remaining, func() {
@@ -7034,6 +7322,7 @@ func (ss *SyncService) peerDisconnectedWithEndpoint(peer *p2p.Peer, from *corepb
 		return
 	}
 	ss.mu.Lock()
+	delete(ss.pendingChainProbes, peer)
 	if !ss.syncing.Load() {
 		ss.mu.Unlock()
 		return

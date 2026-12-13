@@ -314,8 +314,16 @@ func TestNET02_PbftCommitCacheProtectionDedupAndRateLimit(t *testing.T) {
 		if drops := burstPS.rateLimitDrops.Load(); drops != 103 {
 			t.Fatalf("0x14 flood under frozen clock dropped %d packets, want exact 103 (303+120-320)", drops)
 		}
-	} else if drops := burstPS.rateLimitDrops.Load(); drops == 0 {
-		t.Fatal("0x14 flood beyond p2p.RateLimiter burst suffered 0 drops, want > 0")
+	} else {
+		// Merged p2p.RateLimiter uses real time.Now(); push an extra 700 flood
+		// packets (total 1123 = >800 excess over 320 burst) so even a long GC or
+		// scheduler pause cannot replenish all drops.
+		for i := range 700 {
+			th.handleProtocolMessage(burstPeer, p2p.MsgPbftCommitMsg, floodPayloads[i%len(floodPayloads)])
+		}
+		if drops := burstPS.rateLimitDrops.Load(); drops == 0 {
+			t.Fatal("0x14 flood beyond p2p.RateLimiter burst suffered 0 drops, want > 0")
+		}
 	}
 
 	// 5c) 0x34 flood beyond 200 burst throttles deterministically under frozen clock.
@@ -339,8 +347,15 @@ func TestNET02_PbftCommitCacheProtectionDedupAndRateLimit(t *testing.T) {
 		if drops := msgFloodPS.rateLimitDrops.Load(); drops != 80 {
 			t.Fatalf("0x34 flood under frozen clock dropped %d packets, want exact 80 (280-200)", drops)
 		}
-	} else if drops := msgFloodPS.rateLimitDrops.Load(); drops == 0 {
-		t.Fatal("0x34 flood beyond p2p.RateLimiter burst suffered 0 drops, want > 0")
+	} else {
+		// Push an extra 500 packets (total 780 = 580 excess over 200 burst) when
+		// real-clock p2p.RateLimiter owns 0x34 so scheduling pauses cannot mask drops.
+		for i := range 500 {
+			th.handleProtocolMessage(msgFloodPeer, p2p.MsgPbftMsg, msgFloodPayloads[i%len(msgFloodPayloads)])
+		}
+		if drops := msgFloodPS.rateLimitDrops.Load(); drops == 0 {
+			t.Fatal("0x34 flood beyond p2p.RateLimiter burst suffered 0 drops, want > 0")
+		}
 	}
 
 	// 5d) Deterministic exact burst/drop counts, sustained 303/s over 5 consecutive seconds,
@@ -975,7 +990,16 @@ func TestNET28_PostQuorumLateVotesAndForkSwitchStaleReplay(t *testing.T) {
 	blk13 := insertCanonicalStubBlocks(t, rig3.bc, 13)
 	id13 := blk13.ID()
 	no13 := pbftNo(13, corepb.PBFTMessage_BLOCK)
+	// Temporarily detach producer while seeding slot 13 via OnBlockApplied so no
+	// automatic producer PREPARE worker can spawn and satisfy one of the two
+	// explicit self-dispatch hook barriers below, then reattach producer before
+	// enqueueing the two explicit test workers.
+	rig3.h.SetProducer(nil)
 	rig3.h.OnBlockApplied(blk13)
+	rig3.h.SetProducer(rig3.p)
+	rig3.h.mu.Lock()
+	clear(rig3.h.dedup)
+	rig3.h.mu.Unlock()
 	rig3.h.smMu.Lock()
 	staleGen := rig3.h.slotGen[no13]
 	rig3.h.smMu.Unlock()
@@ -1059,6 +1083,15 @@ func TestNET28_PostQuorumLateVotesAndForkSwitchStaleReplay(t *testing.T) {
 	outAfter := len(rig3.outboundFiltered(corepb.PBFTMessage_PREPARE)) + len(rig3.outboundFiltered(corepb.PBFTMessage_COMMIT))
 	if outAfter != outBefore {
 		t.Fatalf("superseded already-queued self-dispatch emitted %d message(s), want 0", outAfter-outBefore)
+	}
+	rig3.h.mu.Lock()
+	prepDK := pbftDedupKey(prepMsg13.GetRawData().GetViewN(), prepMsg13.GetRawData().GetDataType(), sr0Addr, prepMsg13.GetRawData().GetMsgType(), prepMsg13.GetRawData().GetData())
+	commitDK := pbftDedupKey(commitMsg13.GetRawData().GetViewN(), commitMsg13.GetRawData().GetDataType(), sr0Addr, commitMsg13.GetRawData().GetMsgType(), commitMsg13.GetRawData().GetData())
+	_, prepDedupSet := rig3.h.dedup[prepDK]
+	_, commitDedupSet := rig3.h.dedup[commitDK]
+	rig3.h.mu.Unlock()
+	if prepDedupSet || commitDedupSet {
+		t.Fatalf("superseded self-dispatch polluted h.dedup: prep=%v commit=%v", prepDedupSet, commitDedupSet)
 	}
 	rig3.h.smMu.Lock()
 	staleVotes := len(rig3.h.pareVoteMap) + len(rig3.h.commitVoteMap) + len(rig3.h.pareMsgCache) + len(rig3.h.commitMsgCache)
