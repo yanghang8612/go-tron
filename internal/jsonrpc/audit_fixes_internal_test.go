@@ -623,10 +623,13 @@ func TestParseLogFilterJSONValidatesInvalidShapes(t *testing.T) {
 		{"topic_subarray_number", `{"topics":[[123]]}`},
 		{"topic_subarray_null", `{"topics":[[null]]}`},
 		{"topic_short_hex", `{"topics":["0x1234"]}`},
+		{"topic_62_hex", `{"topics":["0x` + strings.Repeat("a", 62) + `"]}`},
+		{"topic_65_hex", `{"topics":["0x` + strings.Repeat("a", 65) + `"]}`},
 		{"topic_bad_hex", `{"topics":["0xzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"]}`},
 		{"topic_too_long", `{"topics":["0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00"]}`},
 		{"blockhash_empty", `{"blockHash":""}`},
 		{"blockhash_short", `{"blockHash":"0x1234"}`},
+		{"blockhash_63_hex", `{"blockHash":"0x` + strings.Repeat("a", 63) + `"}`},
 		{"blockhash_bad_hex", `{"blockHash":"0xzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"}`},
 	}
 	for _, tc := range badCases {
@@ -640,6 +643,23 @@ func TestParseLogFilterJSONValidatesInvalidShapes(t *testing.T) {
 				t.Fatalf("%s: expected -32602 error, got %T: %v", tc.name, err, err)
 			}
 		})
+	}
+
+	// Java parity (JsonRpcApiUtil.TOPIC_REGEX): 63-hex-digit topics (with or without
+	// "0x", single or sub-array) must be accepted and left-padded with a leading '0'.
+	want63 := common.BytesToHash(common.FromHex("0x0" + strings.Repeat("a", 63)))
+	for _, raw := range []string{
+		`{"topics":["0x` + strings.Repeat("a", 63) + `"]}`,
+		`{"topics":["` + strings.Repeat("a", 63) + `"]}`,
+		`{"topics":[["0x` + strings.Repeat("a", 63) + `"]]}`,
+	} {
+		f, err := parseLogFilterJSON(json.RawMessage(raw), func() uint64 { return 10 })
+		if err != nil {
+			t.Fatalf("63-hex-digit topic %s unexpectedly failed: %v", raw, err)
+		}
+		if len(f.Topics) != 1 || len(f.Topics[0]) != 1 || f.Topics[0][0] != want63 {
+			t.Fatalf("63-hex-digit topic %s parsed as %+v, want %s", raw, f.Topics, want63.Hex())
+		}
 	}
 
 	// 1001 addresses must fail with -32602; 1000 addresses must succeed.
@@ -691,6 +711,7 @@ func TestAPI20_WSHandshakeRateLimitCancelledOnStopDeterministic(t *testing.T) {
 		hsSrv := NewServerWithOptions(&noopWSInternalBackend{}, 0, ServerOptions{
 			RateLimiter: rlMgr,
 		})
+		defer func() { _ = hsSrv.Stop() }()
 
 		// Hold the sole GlobalPreemptible permit BEFORE the WS handshake begins.
 		holdRelease, _, ok := rlMgr.AcquireJSONRPC(context.Background(), "198.51.100.1")

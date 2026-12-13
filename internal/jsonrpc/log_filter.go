@@ -155,7 +155,7 @@ func logFilterFromArgsWithLimits(obj logFilterArgs, resolveLatest, resolveFinali
 				if err := json.Unmarshal(trimmed, &single); err != nil {
 					return filter, &invalidParamsError{message: fmt.Sprintf("invalid topic at index %d", i)}
 				}
-				h, err := parseHash32Param(single, fmt.Sprintf("topic at index %d", i))
+				h, err := parseTopicParam(single, fmt.Sprintf("topic at index %d", i))
 				if err != nil {
 					return filter, err
 				}
@@ -175,7 +175,7 @@ func logFilterFromArgsWithLimits(obj logFilterArgs, resolveLatest, resolveFinali
 					if len(elemTrim) == 0 || elemTrim[0] != '"' || json.Unmarshal(elemTrim, &s) != nil {
 						return filter, &invalidParamsError{message: fmt.Sprintf("invalid topic at index %d", i)}
 					}
-					h, err := parseHash32Param(s, fmt.Sprintf("topic at index %d", i))
+					h, err := parseTopicParam(s, fmt.Sprintf("topic at index %d", i))
 					if err != nil {
 						return filter, err
 					}

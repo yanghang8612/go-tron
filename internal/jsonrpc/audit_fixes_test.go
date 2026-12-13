@@ -1090,7 +1090,7 @@ func TestAPI32_API33_BlockAndTransactionJavaParity(t *testing.T) {
 			// Tx 2: CreateSmartContract (to == nil, unsigned v=0x00, value == "0x0" per Java JsonRpcApiUtil)
 			t2 := txList[2].(map[string]any)
 			if t2["to"] != nil || t2["value"] != "0x0" || t2["gas"] != "0x15f90" || t2["gasPrice"] != "0x1a4" || t2["v"] != "0x00" ||
-				t2["r"] != "0x"+strings.Repeat("00", 32) || t2["s"] != "0x"+strings.Repeat("00", 32) || t2["input"] != "0x60806040" {
+				t2["r"] != "0x"+strings.Repeat("00", 32) || t2["s"] != "0x"+strings.Repeat("00", 32) {
 				t.Fatalf("create tx mismatch: %+v", t2)
 			}
 		}

@@ -99,6 +99,24 @@ func parseHash32Param(input, name string) (common.Hash, error) {
 	return h, nil
 }
 
+// parseTopicParam validates a log topic matching java-tron's TOPIC_REGEX
+// ("^(0x)?[0-9a-fA-F]{63,64}$"): optional lowercase "0x" prefix and 63 or 64
+// hex characters, left-padding a 63-char topic with one leading '0' to 32 bytes.
+func parseTopicParam(input, name string) (common.Hash, error) {
+	hexInput := strings.TrimPrefix(input, "0x")
+	if len(hexInput) == common.HashLength*2-1 {
+		hexInput = "0" + hexInput
+	}
+	if len(hexInput) != common.HashLength*2 {
+		return common.Hash{}, &invalidParamsError{message: fmt.Sprintf("invalid %s: %s", name, input)}
+	}
+	var h common.Hash
+	if _, err := hex.Decode(h[:], []byte(hexInput)); err != nil {
+		return common.Hash{}, &invalidParamsError{message: fmt.Sprintf("invalid %s: %s", name, input)}
+	}
+	return h, nil
+}
+
 // parseFilterAddresses handles the string-or-array address field shared by
 // eth_getLogs, eth_newFilter, and WebSocket log subscriptions.
 func parseFilterAddresses(raw []byte) ([]common.Address, error) {
