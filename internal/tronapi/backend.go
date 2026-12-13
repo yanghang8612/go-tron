@@ -20,6 +20,53 @@ type NodeConfigInfo struct {
 	CodeVersion string `json:"codeVersion"`
 }
 
+// ContractValidateError classifies a contract validation failure
+// (java-tron ContractValidateException / VMIllegalException -> CONTRACT_VALIDATE_ERROR).
+type ContractValidateError struct {
+	Err error
+}
+
+func (e *ContractValidateError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+func (e *ContractValidateError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// ContractExeError classifies a TVM execution failure
+// (java-tron RuntimeException / failed estimate probe -> CONTRACT_EXE_ERROR).
+type ContractExeError struct {
+	Err error
+	Msg string // optional Java-compatible runtime message (e.g. "REVERT opcode executed")
+}
+
+func (e *ContractExeError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Msg != "" {
+		return e.Msg
+	}
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return ""
+}
+
+func (e *ContractExeError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
 type NodeInfo struct {
 	Client          string          `json:"client"`
 	Version         string          `json:"version"`

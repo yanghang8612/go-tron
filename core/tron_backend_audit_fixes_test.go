@@ -43,9 +43,10 @@ import (
 
 type auditInterceptKV struct {
 	ethdb.Database
-	mu     sync.Mutex
-	onGet  func(key []byte, family rawdb.PhysicalKeyFamily) error
-	counts [rawdb.PhysicalKeyFamilyCount]atomic.Int64
+	mu         sync.Mutex
+	onGet      func(key []byte, family rawdb.PhysicalKeyFamily) error
+	onGetValue func(key []byte, family rawdb.PhysicalKeyFamily) ([]byte, bool, error)
+	counts     [rawdb.PhysicalKeyFamilyCount]atomic.Int64
 }
 
 func (k *auditInterceptKV) Get(key []byte) ([]byte, error) {
@@ -55,10 +56,16 @@ func (k *auditInterceptKV) Get(key []byte) ([]byte, error) {
 	}
 	k.mu.Lock()
 	hook := k.onGet
+	valHook := k.onGetValue
 	k.mu.Unlock()
 	if hook != nil {
 		if err := hook(key, fam); err != nil {
 			return nil, err
+		}
+	}
+	if valHook != nil {
+		if val, handled, err := valHook(key, fam); handled {
+			return val, err
 		}
 	}
 	return k.Database.Get(key)
@@ -3554,46 +3561,47 @@ func TestTronBackend_Round4EndToEndGRPCAndHTTPParity(t *testing.T) {
 	// - gRPC TriggerConstantContract & EstimateEnergy -> CONTRACT_EXE_ERROR (empty non-REVERT envelope)
 	// - HTTP /wallet/triggerconstantcontract -> OTHER_ERROR (empty non-REVERT envelope)
 	// - HTTP /wallet/estimateenergy -> CONTRACT_EXE_ERROR (P2-R4-03!)
+	// - REVERT on BOTH gRPC & HTTP EstimateEnergy returns exact "REVERT opcode executed" (P2-R5-05!)
 	for _, tc := range []struct {
 		name       string
 		contract   tcommon.Address
-		feeLimit   int64
 		skipTrigHT bool
+		wantEstMsg string
 	}{
-		{"invalidOpCodeError", invalidOpAddr, 0, false},
-		{"invalidJumpError", badJumpAddr, 0, false},
-		{"stackUnderflowError", underflowAddr, 0, false},
-		{"outOfEnergyError", sstoreAddr, 420, false}, // 1 energy < SSTORE cost
-		{"revertError", revertAddr, 0, true},         // REVERT is special on triggerconstantcontract, CONTRACT_EXE_ERROR on estimateenergy
+		{"invalidOpCodeError", invalidOpAddr, false, ""},
+		{"invalidJumpError", badJumpAddr, false, ""},
+		{"stackUnderflowError", underflowAddr, false, ""},
+		{"revertError", revertAddr, true, "REVERT opcode executed"},
 	} {
-		if tc.feeLimit == 0 {
-			if !tc.skipTrigHT {
-				gExt, err := grpcSrv.TriggerConstantContract(context.Background(), &contractpb.TriggerSmartContract{
-					OwnerAddress:    owner[:],
-					ContractAddress: tc.contract[:],
-				})
-				if err != nil {
-					t.Fatalf("%s gRPC TriggerConstantContract transport err: %v", tc.name, err)
-				}
-				if gExt.GetResult().GetResult() || gExt.GetResult().GetCode() != apipb.Return_CONTRACT_EXE_ERROR ||
-					gExt.GetTransaction() != nil || len(gExt.GetTxid()) != 0 || len(gExt.GetConstantResult()) != 0 || gExt.GetEnergyUsed() != 0 {
-					t.Fatalf("%s gRPC TriggerConstantContract = %+v, want CONTRACT_EXE_ERROR with empty non-REVERT envelope", tc.name, gExt)
-				}
-			}
-			gEst, err := grpcSrv.EstimateEnergy(context.Background(), &contractpb.TriggerSmartContract{
+		if !tc.skipTrigHT {
+			gExt, err := grpcSrv.TriggerConstantContract(context.Background(), &contractpb.TriggerSmartContract{
 				OwnerAddress:    owner[:],
 				ContractAddress: tc.contract[:],
 			})
 			if err != nil {
-				t.Fatalf("%s gRPC EstimateEnergy transport err: %v", tc.name, err)
+				t.Fatalf("%s gRPC TriggerConstantContract transport err: %v", tc.name, err)
 			}
-			if gEst.GetResult().GetResult() || gEst.GetResult().GetCode() != apipb.Return_CONTRACT_EXE_ERROR || gEst.GetEnergyRequired() != 0 {
-				t.Fatalf("%s gRPC EstimateEnergy = %+v, want CONTRACT_EXE_ERROR", tc.name, gEst)
+			if gExt.GetResult().GetResult() || gExt.GetResult().GetCode() != apipb.Return_CONTRACT_EXE_ERROR ||
+				gExt.GetTransaction() != nil || len(gExt.GetTxid()) != 0 || len(gExt.GetConstantResult()) != 0 || gExt.GetEnergyUsed() != 0 {
+				t.Fatalf("%s gRPC TriggerConstantContract = %+v, want CONTRACT_EXE_ERROR with empty non-REVERT envelope", tc.name, gExt)
 			}
 		}
+		gEst, err := grpcSrv.EstimateEnergy(context.Background(), &contractpb.TriggerSmartContract{
+			OwnerAddress:    owner[:],
+			ContractAddress: tc.contract[:],
+		})
+		if err != nil {
+			t.Fatalf("%s gRPC EstimateEnergy transport err: %v", tc.name, err)
+		}
+		if gEst.GetResult().GetResult() || gEst.GetResult().GetCode() != apipb.Return_CONTRACT_EXE_ERROR || gEst.GetEnergyRequired() != 0 {
+			t.Fatalf("%s gRPC EstimateEnergy = %+v, want CONTRACT_EXE_ERROR", tc.name, gEst)
+		}
+		if tc.wantEstMsg != "" && string(gEst.GetResult().GetMessage()) != tc.wantEstMsg {
+			t.Fatalf("%s gRPC EstimateEnergy message = %q, want %q", tc.name, string(gEst.GetResult().GetMessage()), tc.wantEstMsg)
+		}
 
-		payload := fmt.Sprintf(`{"owner_address":"%s","contract_address":"%s","fee_limit":%d}`,
-			hex.EncodeToString(owner[:]), hex.EncodeToString(tc.contract[:]), tc.feeLimit)
+		payload := fmt.Sprintf(`{"owner_address":"%s","contract_address":"%s","visible":true}`,
+			tcrypto.AddressToBase58(owner), tcrypto.AddressToBase58(tc.contract))
 		if !tc.skipTrigHT {
 			resp, err := http.Post(httpSrv.URL+"/wallet/triggerconstantcontract", "application/json", strings.NewReader(payload))
 			if err != nil {
@@ -3613,7 +3621,8 @@ func TestTronBackend_Round4EndToEndGRPCAndHTTPParity(t *testing.T) {
 			}
 		}
 
-		// P2-R4-03: HTTP /wallet/estimateenergy MUST return CONTRACT_EXE_ERROR on non-timeout VM failures!
+		// P2-R4-03 + P2-R5-05: HTTP /wallet/estimateenergy MUST return CONTRACT_EXE_ERROR
+		// (and exact "REVERT opcode executed" on REVERT) for non-timeout VM failures!
 		estResp, err := http.Post(httpSrv.URL+"/wallet/estimateenergy", "application/json", strings.NewReader(payload))
 		if err != nil {
 			t.Fatalf("%s HTTP estimateenergy: %v", tc.name, err)
@@ -3625,6 +3634,66 @@ func TestTronBackend_Round4EndToEndGRPCAndHTTPParity(t *testing.T) {
 		if estResObj["result"] != false || estResObj["code"] != "CONTRACT_EXE_ERROR" {
 			t.Fatalf("%s HTTP estimateenergy result = %+v, want code=CONTRACT_EXE_ERROR", tc.name, estBody)
 		}
+		if tc.wantEstMsg != "" && estResObj["message"] != tc.wantEstMsg {
+			t.Fatalf("%s HTTP estimateenergy message = %v, want %q", tc.name, estResObj["message"], tc.wantEstMsg)
+		}
+	}
+
+	// 1a. P2-R5-04: HTTP /wallet/triggerconstantcontract & /wallet/estimateenergy MUST ignore JSON fee_limit
+	// (succeeding via chain max_fee_limit / 100M budget), while a low chain max_fee_limit=420 produces OOE
+	// CONTRACT_EXE_ERROR on HTTP & gRPC EstimateEnergy!
+	lowFeeJSON := fmt.Sprintf(`{"owner_address":"%s","contract_address":"%s","fee_limit":420}`,
+		hex.EncodeToString(owner[:]), hex.EncodeToString(sstoreAddr[:]))
+	if resp, err := http.Post(httpSrv.URL+"/wallet/triggerconstantcontract", "application/json", strings.NewReader(lowFeeJSON)); err != nil {
+		t.Fatalf("HTTP triggerconstantcontract low fee_limit: %v", err)
+	} else {
+		var body map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		resp.Body.Close()
+		if ro, _ := body["result"].(map[string]any); ro["result"] != true {
+			t.Fatalf("HTTP triggerconstantcontract must ignore JSON fee_limit=420, got %+v", body)
+		}
+	}
+	if resp, err := http.Post(httpSrv.URL+"/wallet/estimateenergy", "application/json", strings.NewReader(lowFeeJSON)); err != nil {
+		t.Fatalf("HTTP estimateenergy low fee_limit: %v", err)
+	} else {
+		var body map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		resp.Body.Close()
+		if ro, _ := body["result"].(map[string]any); ro["result"] != true {
+			t.Fatalf("HTTP estimateenergy must ignore JSON fee_limit=420, got %+v", body)
+		}
+	}
+	sstoreCode := []byte{byte(vm.PUSH1), 0x01, byte(vm.PUSH1), 0x00, byte(vm.SSTORE), byte(vm.STOP)}
+	bLowCap, lowCapOwner := newContractAuditChain(t, params.MainnetChainConfig, map[string]int64{
+		"energy_fee":    420,
+		"max_fee_limit": 420, // 1 energy < SSTORE cost
+	}, func(owner tcommon.Address, sdb *state.StateDB, dp *state.DynamicProperties) {
+		sdb.CreateAccount(sstoreAddr, corepb.AccountType_Contract)
+		sdb.SetContract(sstoreAddr, &contractpb.SmartContract{OriginAddress: owner[:], ContractAddress: sstoreAddr[:]})
+		sdb.SetCode(sstoreAddr, sstoreCode)
+	})
+	lowCapMux := http.NewServeMux()
+	tronapi.NewAPI(bLowCap).RegisterRoutes(lowCapMux)
+	lowCapHTTPSrv := httptest.NewServer(lowCapMux)
+	defer lowCapHTTPSrv.Close()
+	lowCapPayload := fmt.Sprintf(`{"owner_address":"%s","contract_address":"%s"}`,
+		hex.EncodeToString(lowCapOwner[:]), hex.EncodeToString(sstoreAddr[:]))
+	if resp, err := http.Post(lowCapHTTPSrv.URL+"/wallet/estimateenergy", "application/json", strings.NewReader(lowCapPayload)); err != nil {
+		t.Fatalf("low max_fee_limit HTTP estimateenergy: %v", err)
+	} else {
+		var body map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		resp.Body.Close()
+		if ro, _ := body["result"].(map[string]any); ro["result"] != false || ro["code"] != "CONTRACT_EXE_ERROR" {
+			t.Fatalf("low max_fee_limit HTTP estimateenergy = %+v, want CONTRACT_EXE_ERROR", body)
+		}
+	}
+	if gEst, err := grpcapi.NewServer(bLowCap, "").EstimateEnergy(context.Background(), &contractpb.TriggerSmartContract{
+		OwnerAddress:    lowCapOwner[:],
+		ContractAddress: sstoreAddr[:],
+	}); err != nil || gEst.GetResult().GetCode() != apipb.Return_CONTRACT_EXE_ERROR {
+		t.Fatalf("low max_fee_limit gRPC EstimateEnergy = (%+v, %v), want CONTRACT_EXE_ERROR", gEst, err)
 	}
 
 	// 1b. P2-R4-03: Escaping CPU timeout on HTTP /wallet/estimateenergy MUST map to OTHER_ERROR!
@@ -3676,13 +3745,14 @@ func TestTronBackend_Round4EndToEndGRPCAndHTTPParity(t *testing.T) {
 			wantMsg: "Cannot transfer asset to yourself.",
 		},
 	} {
+		wantGRPCMsg := "Contract validate error : " + stc.wantMsg
 		gExt, err := grpcSrv.TriggerConstantContract(context.Background(), stc.req)
-		if err != nil || gExt.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR || string(gExt.GetResult().GetMessage()) != stc.wantMsg {
-			t.Fatalf("%s gRPC TriggerConstantContract = (%+v, %v), want CONTRACT_VALIDATE_ERROR %q", stc.name, gExt, err, stc.wantMsg)
+		if err != nil || gExt.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR || string(gExt.GetResult().GetMessage()) != wantGRPCMsg {
+			t.Fatalf("%s gRPC TriggerConstantContract = (%+v, %v), want CONTRACT_VALIDATE_ERROR %q", stc.name, gExt, err, wantGRPCMsg)
 		}
 		gEst, err := grpcSrv.EstimateEnergy(context.Background(), stc.req)
-		if err != nil || gEst.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR || string(gEst.GetResult().GetMessage()) != stc.wantMsg {
-			t.Fatalf("%s gRPC EstimateEnergy = (%+v, %v), want CONTRACT_VALIDATE_ERROR %q", stc.name, gEst, err, stc.wantMsg)
+		if err != nil || gEst.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR || string(gEst.GetResult().GetMessage()) != wantGRPCMsg {
+			t.Fatalf("%s gRPC EstimateEnergy = (%+v, %v), want CONTRACT_VALIDATE_ERROR %q", stc.name, gEst, err, wantGRPCMsg)
 		}
 		for _, ep := range []string{"/wallet/triggerconstantcontract", "/wallet/estimateenergy"} {
 			hResp, err := http.Post(httpSrv.URL+ep, "application/json", strings.NewReader(stc.httpBody))
@@ -3693,8 +3763,9 @@ func TestTronBackend_Round4EndToEndGRPCAndHTTPParity(t *testing.T) {
 			_ = json.NewDecoder(hResp.Body).Decode(&hb)
 			hResp.Body.Close()
 			ro, _ := hb["result"].(map[string]any)
-			if ro["result"] != false || ro["code"] != "CONTRACT_VALIDATE_ERROR" {
-				t.Fatalf("%s HTTP %s = %+v, want CONTRACT_VALIDATE_ERROR", stc.name, ep, hb)
+			wantHexMsg := hex.EncodeToString([]byte(stc.wantMsg))
+			if ro["result"] != false || ro["code"] != "CONTRACT_VALIDATE_ERROR" || ro["message"] != wantHexMsg {
+				t.Fatalf("%s HTTP %s = %+v, want CONTRACT_VALIDATE_ERROR msg=%s", stc.name, ep, hb, wantHexMsg)
 			}
 		}
 	}
@@ -3758,6 +3829,684 @@ func TestTronBackend_Round4EndToEndGRPCAndHTTPParity(t *testing.T) {
 	if gotContractAddr, _ := txObj["contract_address"].(string); gotContractAddr != wantContractAddr {
 		t.Fatalf("HTTP deploy transaction.contract_address = %q, want %q matching constructor ADDRESS", gotContractAddr, wantContractAddr)
 	}
+}
+
+// P1-R5-01: Non-MVCC async-commit head isolation for loadCommittedHeadDynamicPropertiesStrict
+// and openPinnedHeadSession. Verifies both successful promotion and failed promotion:
+//   - While block 1 is staged in-flight at commitTailTestHook("promotion") (head is still block 0),
+//     headDynamicPropertiesStrict() and GetAccount / GetAccountById / GetAccountResource / GetAccountNet
+//     with a cold headDPCache settle against the async commit instead of reading uncommitted block-1
+//     DPs under block-0's hash.
+//   - On promotion failure (commitErr != nil), all readers fail closed and headDPCache stays unpoisoned.
+func TestTronBackend_Round6NonMVCCAsyncCommitHeadIsolation(t *testing.T) {
+	setupChain := func(t *testing.T) (*BlockChain, *TronBackend, tcommon.Address, []byte, *types.Block) {
+		t.Helper()
+		diskdb := ethrawdb.NewMemoryDatabase()
+		sdb := state.NewDatabase(diskdb)
+		owner := testProcessorAddr(1)
+		witness := testProcessorAddr(2)
+		acctID := []byte("async-iso-user")
+		genesis := &params.Genesis{
+			Config:    params.MainnetChainConfig,
+			Timestamp: 0,
+			Accounts:  []params.GenesisAccount{{Address: owner, Balance: 100_000_000_000}},
+			Witnesses: []params.GenesisWitness{{Address: witness, VoteCount: 100}},
+			DynamicProperties: map[string]int64{
+				"maintenance_time_interval": 3000,
+				"next_maintenance_time":     6000,
+				"allow_same_token_name":     0,
+				"max_fee_limit":             1_000_000_000,
+				"total_net_limit":           43_200_000_000,
+				"total_net_weight":          1000,
+				"free_net_limit":            1500,
+			},
+		}
+		_, gHash, err := SetupGenesisBlock(diskdb, genesis)
+		if err != nil {
+			t.Fatalf("SetupGenesisBlock: %v", err)
+		}
+		gRoot := rawdb.ReadGenesisStateRoot(diskdb)
+		st, err := state.New(gRoot, sdb)
+		if err != nil {
+			t.Fatalf("state.New: %v", err)
+		}
+		acc := st.GetAccount(owner)
+		acc.Proto().NetUsage = 600
+		acc.Proto().LatestOprationTime = 0
+		acc.Proto().FreeNetUsage = 400
+		acc.Proto().LatestConsumeFreeTime = 0
+		acc.Proto().Asset = map[string]int64{"TOK": 1000}
+		acc.Proto().AssetV2 = map[string]int64{"1000001": 1000}
+		acc.Proto().FreeAssetNetUsage = map[string]int64{"TOK": 200}
+		acc.Proto().FreeAssetNetUsageV2 = map[string]int64{"1000001": 200}
+		acc.Proto().LatestAssetOperationTime = map[string]int64{"TOK": 0}
+		acc.Proto().LatestAssetOperationTimeV2 = map[string]int64{"1000001": 0}
+		st.SetAccountId(owner, string(acctID))
+		if err := st.WriteAccountIdIndex(acctID, owner); err != nil {
+			t.Fatalf("WriteAccountIdIndex: %v", err)
+		}
+		// Seed a pending approved governance proposal that activates at maintenance (block 2, ts=6000;
+		// block 1 skips maintenance per java-tron Manager.processBlock) flipping allow_same_token_name=1
+		// (param #15) and max_fee_limit=5_000_000_000 (param #47).
+		if err := st.WriteProposal(1, &rawdb.Proposal{
+			ID:       1,
+			Proposer: witness,
+			Parameters: map[int64]int64{
+				15: 1,             // ALLOW_SAME_TOKEN_NAME -> 1
+				47: 5_000_000_000, // MAX_FEE_LIMIT -> 5_000_000_000
+			},
+			ExpirationTime: 6000,
+			CreateTime:     0,
+			Approvals:      []tcommon.Address{witness},
+			State:          int32(corepb.Proposal_PENDING),
+		}); err != nil {
+			t.Fatalf("WriteProposal: %v", err)
+		}
+		if err := st.WriteProposalIndex([]int64{1}); err != nil {
+			t.Fatalf("WriteProposalIndex: %v", err)
+		}
+		dp := state.LoadDynamicProperties(diskdb, st)
+		dp.SetLatestProposalNum(1)
+		dp.FlushRooted(st)
+		dp.Flush(diskdb)
+		newRoot, err := commitGenesisFixture(t, diskdb, st)
+		if err != nil {
+			t.Fatalf("commitGenesisFixture: %v", err)
+		}
+		rawdb.WriteGenesisStateRoot(diskdb, newRoot)
+		rawdb.WriteBlockStateRoot(diskdb, gHash, newRoot)
+
+		bc, err := NewBlockChain(diskdb, sdb, params.MainnetChainConfig)
+		if err != nil {
+			t.Fatalf("NewBlockChain: %v", err)
+		}
+		t.Cleanup(func() { bc.Close() })
+
+		// Commit block 1 synchronously so block 2 is the maintenance/proposal-activation block.
+		blk1 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:         1,
+					Timestamp:      3000,
+					ParentHash:     bc.CurrentBlock().Hash().Bytes(),
+					WitnessAddress: witness[:],
+				},
+			},
+		})
+		if err := bc.InsertBlock(blk1); err != nil {
+			t.Fatalf("InsertBlock(1): %v", err)
+		}
+		bc.SetAsyncCommit(true)
+
+		blk2 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:         2,
+					Timestamp:      6000,
+					ParentHash:     blk1.Hash().Bytes(),
+					WitnessAddress: witness[:],
+				},
+			},
+		})
+		return bc, NewTronBackend(bc, nil), owner, acctID, blk2
+	}
+
+	t.Run("promotion-succeeds", func(t *testing.T) {
+		bc, backend, owner, acctID, blk2 := setupChain(t)
+		entered := make(chan struct{})
+		release := make(chan error, 1)
+		bc.commitTailTestHook = func(stage string, job *commitJob) error {
+			if stage == "promotion" && job.block.Number() == 2 {
+				close(entered)
+				return <-release
+			}
+			return nil
+		}
+		defer func() { bc.commitTailTestHook = nil }()
+
+		sess := bc.BeginInsertSession()
+		if err := sess.Insert([]*types.Block{blk2}); err != nil {
+			release <- nil
+			_ = sess.Finish()
+			t.Fatalf("InsertSession.Insert: %v", err)
+		}
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			release <- nil
+			_ = sess.Finish()
+			t.Fatal("async commit worker did not reach promotion hook")
+		}
+
+		// Clear headDPCache while chainmu is free, block 2 is staged in-flight, and head is still block 1.
+		backend.headDPCache.Store(nil)
+		if got := bc.CurrentBlock().Number(); got != 1 {
+			release <- nil
+			_ = sess.Finish()
+			t.Fatalf("expected head=1 while paused at promotion, got %d", got)
+		}
+
+		type dpResult struct {
+			dp  *state.DynamicProperties
+			err error
+		}
+		dpCh := make(chan dpResult, 1)
+		go func() {
+			dp, err := backend.headDynamicPropertiesStrict()
+			dpCh <- dpResult{dp, err}
+		}()
+		acctCh := make(chan error, 4)
+		go func() {
+			_, err := backend.GetAccount(owner)
+			acctCh <- err
+		}()
+		go func() {
+			_, err := backend.GetAccountById(acctID)
+			acctCh <- err
+		}()
+		go func() {
+			_, err := backend.GetAccountResource(owner)
+			acctCh <- err
+		}()
+		go func() {
+			_, err := backend.GetAccountNet(owner)
+			acctCh <- err
+		}()
+
+		// Readers must block waiting for async settlement rather than returning uncommitted block-2 DPs under block 1.
+		select {
+		case res := <-dpCh:
+			release <- nil
+			_ = sess.Finish()
+			t.Fatalf("headDynamicPropertiesStrict returned prematurely before promotion: dp=%v err=%v", res.dp, res.err)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		// Allow block 2 promotion to succeed.
+		release <- nil
+		if err := sess.Finish(); err != nil {
+			t.Fatalf("InsertSession.Finish: %v", err)
+		}
+
+		dpRes := <-dpCh
+		if dpRes.err != nil {
+			t.Fatalf("headDynamicPropertiesStrict after promotion: %v", dpRes.err)
+		}
+		if dpRes.dp.LatestBlockHeaderNumber() != 2 || !dpRes.dp.AllowSameTokenName() || dpRes.dp.MaxFeeLimit() != 5_000_000_000 {
+			t.Fatalf("committed block-2 DP mismatch: num=%d allowSame=%v maxFee=%d",
+				dpRes.dp.LatestBlockHeaderNumber(), dpRes.dp.AllowSameTokenName(), dpRes.dp.MaxFeeLimit())
+		}
+		for i := 0; i < 4; i++ {
+			if err := <-acctCh; err != nil {
+				t.Fatalf("account reader #%d after promotion: %v", i, err)
+			}
+		}
+		// Cache must NEVER hold block 1's hash with block 2's DPs.
+		if cached := backend.headDPCache.Load(); cached != nil && cached.headNum == 1 {
+			t.Fatalf("headDPCache was poisoned with block-1 entry %+v", cached)
+		}
+	})
+
+	t.Run("promotion-fails-closes-readers", func(t *testing.T) {
+		bc, backend, owner, acctID, blk2 := setupChain(t)
+		entered := make(chan struct{})
+		release := make(chan error, 1)
+		bc.commitTailTestHook = func(stage string, job *commitJob) error {
+			if stage == "promotion" && job.block.Number() == 2 {
+				close(entered)
+				return <-release
+			}
+			return nil
+		}
+		defer func() { bc.commitTailTestHook = nil }()
+
+		sess := bc.BeginInsertSession()
+		if err := sess.Insert([]*types.Block{blk2}); err != nil {
+			release <- nil
+			_ = sess.Finish()
+			t.Fatalf("InsertSession.Insert: %v", err)
+		}
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			release <- nil
+			_ = sess.Finish()
+			t.Fatal("async commit worker did not reach promotion hook")
+		}
+
+		backend.headDPCache.Store(nil)
+		dpErrCh := make(chan error, 1)
+		go func() {
+			_, err := backend.headDynamicPropertiesStrict()
+			dpErrCh <- err
+		}()
+		select {
+		case err := <-dpErrCh:
+			release <- nil
+			_ = sess.Finish()
+			t.Fatalf("headDynamicPropertiesStrict returned prematurely before promotion failure: %v", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		// Fail block-1 promotion: commitErr must propagate fail-closed to in-flight and subsequent readers.
+		release <- errors.New("injected promotion failure")
+		bc.WaitForCommitSettled()
+		defer func() { _ = sess.Finish() }()
+
+		if err := <-dpErrCh; err == nil || !strings.Contains(err.Error(), "injected promotion failure") {
+			t.Fatalf("in-flight headDynamicPropertiesStrict err = %v, want injected promotion failure", err)
+		}
+		if backend.headDPCache.Load() != nil {
+			t.Fatalf("headDPCache must stay empty after failed promotion, got %+v", backend.headDPCache.Load())
+		}
+		// Subsequent calls with commitPending idle (pending == 0) must STILL observe commitErr fail-closed!
+		if _, err := backend.headDynamicPropertiesStrict(); err == nil || !strings.Contains(err.Error(), "injected promotion failure") {
+			t.Fatalf("post-failure headDynamicPropertiesStrict err = %v, want injected promotion failure", err)
+		}
+		if _, err := backend.GetAccount(owner); err == nil || !strings.Contains(err.Error(), "injected promotion failure") {
+			t.Fatalf("post-failure GetAccount err = %v, want injected promotion failure", err)
+		}
+		if _, err := backend.GetAccountById(acctID); err == nil || !strings.Contains(err.Error(), "injected promotion failure") {
+			t.Fatalf("post-failure GetAccountById err = %v, want injected promotion failure", err)
+		}
+		if _, err := backend.GetAccountResource(owner); err == nil || !strings.Contains(err.Error(), "injected promotion failure") {
+			t.Fatalf("post-failure GetAccountResource err = %v, want injected promotion failure", err)
+		}
+		if _, err := backend.GetAccountNet(owner); err == nil || !strings.Contains(err.Error(), "injected promotion failure") {
+			t.Fatalf("post-failure GetAccountNet err = %v, want injected promotion failure", err)
+		}
+	})
+}
+
+// P2-R5-01: Failed native TRON feature opcodes (FREEZEBALANCEV2) inside both a succeeded child
+// frame AND the outer frame before outer REVERT must keep Rejected==true while the succeeded
+// child CALL internal transaction stays Rejected==false — on BOTH untraced REVERT replay and
+// GTRON_TVM_TRACE fanout. Also verifies fail-closed rejection when REVERT replay diverges.
+func TestTronBackend_Round6RevertFailedNativeOpcodeAndReplayDivergence(t *testing.T) {
+	childAddr := testProcessorAddr(0xc1)
+	outerAddr := testProcessorAddr(0xc2)
+
+	// Child executes a failing FREEZEBALANCEV2 (amount=0 < 1 TRX -> pushes 0 and marks internalTx Rejected=true)
+	// then returns cleanly via STOP (so child CALL succeeds!).
+	// Stack for FREEZEBALANCEV2 (0xDA): pops resourceType (top), then amount.
+	childCode := []byte{
+		byte(vm.PUSH1), 0x00, // amount = 0 (< 1 TRX -> rejected)
+		byte(vm.PUSH1), 0x00, // resourceType = BANDWIDTH (0)
+		byte(vm.FREEZEBALANCEV2),
+		byte(vm.POP),
+		byte(vm.STOP),
+	}
+
+	// Outer:
+	//   1. CALL childAddr (succeeds -> itx[0] "call" Rejected=false; child's itx[1] "freezeBalanceV2ForBANDWIDTH" Rejected=true)
+	//   2. Failing FREEZEBALANCEV2 in outer frame (itx[2] "freezeBalanceV2ForBANDWIDTH" Rejected=true)
+	//   3. LOG0 (emits 1 outer log that must be preserved on REVERT)
+	//   4. REVERT (outer frame reverts)
+	var outerCode []byte
+	outerCode = append(outerCode,
+		byte(vm.PUSH1), 0x00, // retSize
+		byte(vm.PUSH1), 0x00, // retOffset
+		byte(vm.PUSH1), 0x00, // argsSize
+		byte(vm.PUSH1), 0x00, // argsOffset
+		byte(vm.PUSH1), 0x00, // value
+		byte(vm.PUSH20),
+	)
+	outerCode = append(outerCode, childAddr[1:]...)
+	outerCode = append(outerCode,
+		byte(vm.PUSH3), 0x05, 0x00, 0x00, // gas
+		byte(vm.CALL),
+		byte(vm.POP),
+		// Outer failing FREEZEBALANCEV2:
+		byte(vm.PUSH1), 0x00, // amount = 0 (< 1 TRX -> rejected)
+		byte(vm.PUSH1), 0x00, // resourceType = BANDWIDTH (0)
+		byte(vm.FREEZEBALANCEV2),
+		byte(vm.POP),
+		// Emit outer LOG0:
+		byte(vm.PUSH1), 0x00,
+		byte(vm.PUSH1), 0x00,
+		byte(vm.LOG0),
+		// Outer REVERT:
+		byte(vm.PUSH1), 0x00,
+		byte(vm.PUSH1), 0x00,
+		byte(vm.REVERT),
+	)
+
+	b, owner := newContractAuditChain(t, params.MainnetChainConfig, map[string]int64{
+		"unfreeze_delay_days": 14, // enables StakingV2 (FREEZEBALANCEV2)
+	}, func(owner tcommon.Address, sdb *state.StateDB, dp *state.DynamicProperties) {
+		for _, pair := range []struct {
+			addr tcommon.Address
+			code []byte
+		}{
+			{childAddr, childCode},
+			{outerAddr, outerCode},
+		} {
+			sdb.CreateAccount(pair.addr, corepb.AccountType_Contract)
+			sdb.SetContract(pair.addr, &contractpb.SmartContract{OriginAddress: owner[:], ContractAddress: pair.addr[:]})
+			sdb.SetCode(pair.addr, pair.code)
+		}
+	})
+
+	verifyResult := func(t *testing.T, mode string) {
+		t.Helper()
+		res, err := b.TriggerConstantContractWithOptionsContext(context.Background(), owner, outerAddr, nil, tronapi.ContractCallOptions{})
+		if !errors.Is(err, vm.ErrExecutionReverted) || res == nil || !res.Reverted {
+			t.Fatalf("%s: expected REVERT, got res=%+v err=%v", mode, res, err)
+		}
+		if len(res.Logs) != 1 {
+			t.Fatalf("%s: logs count = %d, want 1", mode, len(res.Logs))
+		}
+		if len(res.InternalTransactions) != 3 {
+			t.Fatalf("%s: internal transactions count = %d, want 3: %+v", mode, len(res.InternalTransactions), res.InternalTransactions)
+		}
+		// itx[0]: succeeded child CALL -> Rejected=false
+		// itx[1]: failed FREEZEBALANCEV2 inside succeeded child -> Rejected=true
+		// itx[2]: failed FREEZEBALANCEV2 in outer frame before REVERT -> Rejected=true
+		wantRejected := []bool{false, true, true}
+		for i, want := range wantRejected {
+			it := res.InternalTransactions[i]
+			if it.GetRejected() != want {
+				t.Fatalf("%s: itx[%d] (note=%q) Rejected=%v, want %v (all=%+v)",
+					mode, i, string(it.GetNote()), it.GetRejected(), want, res.InternalTransactions)
+			}
+		}
+	}
+
+	t.Run("untraced-revert-replay", func(t *testing.T) {
+		t.Setenv("GTRON_TVM_TRACE", "")
+		verifyResult(t, "untraced")
+	})
+	t.Run("traced-fanout", func(t *testing.T) {
+		t.Setenv("GTRON_TVM_TRACE", filepath.Join(t.TempDir(), "tvm-trace.log"))
+		verifyResult(t, "traced")
+	})
+
+	// Fail-closed replay divergence checks:
+	// Use BLOCKHASH(0) on a 1-block chain backed by auditInterceptKV so primary reads real
+	// non-zero genesis hash while REVERT replay reads a zero hash!
+	t.Run("replay-divergence-fails-closed", func(t *testing.T) {
+		t.Setenv("GTRON_TVM_TRACE", "")
+		memDB := ethrawdb.NewMemoryDatabase()
+		intercept := &auditInterceptKV{Database: memDB}
+		sdb := state.NewDatabase(intercept)
+		divOwner := testProcessorAddr(1)
+		witness := testProcessorAddr(2)
+		divErrAddr := testProcessorAddr(0xc5)
+		divCntAddr := testProcessorAddr(0xc6)
+		noopAddr := testProcessorAddr(0xc7)
+
+		genesis := &params.Genesis{
+			Config:    params.MainnetChainConfig,
+			Timestamp: 0,
+			Accounts:  []params.GenesisAccount{{Address: divOwner, Balance: 100_000_000_000}},
+			Witnesses: []params.GenesisWitness{{Address: witness, VoteCount: 100}},
+			DynamicProperties: map[string]int64{
+				"allow_creation_of_contracts": 1,
+				"energy_fee":                  420,
+				"max_fee_limit":               15_000_000_000,
+			},
+		}
+		_, gHash, err := SetupGenesisBlock(intercept, genesis)
+		if err != nil {
+			t.Fatalf("SetupGenesisBlock: %v", err)
+		}
+
+		// Contract A (replayErr == nil divergence):
+		//   if BLOCKHASH(0) != gHash -> STOP (succeeds on replay!)
+		//   else -> LOG0 + REVERT (reverts on primary!)
+		// Offsets:
+		//   0: PUSH1 0x00 (2)
+		//   2: BLOCKHASH (1)
+		//   3: PUSH32 <gHash> (33) -> pc 36
+		//  36: EQ (1)
+		//  37: ISZERO (1)
+		//  38: PUSH1 51 (2)
+		//  40: JUMPI (1) -> pc 41
+		//  41: PUSH1 0, PUSH1 0, LOG0 (5) -> pc 46
+		//  46: PUSH1 0, PUSH1 0, REVERT (5) -> pc 51
+		//  51: JUMPDEST (1), STOP (1)
+		var divErrCode []byte
+		divErrCode = append(divErrCode, byte(vm.PUSH1), 0x00, byte(vm.BLOCKHASH), byte(vm.PUSH32))
+		divErrCode = append(divErrCode, gHash[:]...)
+		divErrCode = append(divErrCode,
+			byte(vm.EQ), byte(vm.ISZERO), byte(vm.PUSH1), 51, byte(vm.JUMPI),
+			byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.LOG0),
+			byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.REVERT),
+			byte(vm.JUMPDEST), byte(vm.STOP),
+		)
+
+		// Contract B (replayITXCount divergence):
+		//   if BLOCKHASH(0) != gHash -> skip CALL, then REVERT (0 itxs on replay!)
+		//   else -> CALL noopAddr (1 itx on primary!), then REVERT!
+		var callSeq []byte
+		callSeq = append(callSeq,
+			byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00,
+			byte(vm.PUSH20),
+		)
+		callSeq = append(callSeq, noopAddr[1:]...)
+		callSeq = append(callSeq, byte(vm.PUSH2), 0x20, 0x00, byte(vm.CALL), byte(vm.POP))
+		jumpDest := byte(41 + len(callSeq))
+		var divCntCode []byte
+		divCntCode = append(divCntCode, byte(vm.PUSH1), 0x00, byte(vm.BLOCKHASH), byte(vm.PUSH32))
+		divCntCode = append(divCntCode, gHash[:]...)
+		divCntCode = append(divCntCode, byte(vm.EQ), byte(vm.ISZERO), byte(vm.PUSH1), jumpDest, byte(vm.JUMPI))
+		divCntCode = append(divCntCode, callSeq...)
+		divCntCode = append(divCntCode,
+			byte(vm.JUMPDEST),
+			byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.REVERT),
+		)
+
+		gRoot := rawdb.ReadGenesisStateRoot(intercept)
+		st, err := state.New(gRoot, sdb)
+		if err != nil {
+			t.Fatalf("state.New: %v", err)
+		}
+		for _, pair := range []struct {
+			addr tcommon.Address
+			code []byte
+		}{
+			{noopAddr, []byte{byte(vm.STOP)}},
+			{divErrAddr, divErrCode},
+			{divCntAddr, divCntCode},
+		} {
+			st.CreateAccount(pair.addr, corepb.AccountType_Contract)
+			st.SetContract(pair.addr, &contractpb.SmartContract{OriginAddress: divOwner[:], ContractAddress: pair.addr[:]})
+			st.SetCode(pair.addr, pair.code)
+		}
+		newRoot, err := commitGenesisFixture(t, intercept, st)
+		if err != nil {
+			t.Fatalf("commitGenesisFixture: %v", err)
+		}
+		rawdb.WriteGenesisStateRoot(intercept, newRoot)
+		rawdb.WriteBlockStateRoot(intercept, gHash, newRoot)
+
+		bc, err := NewBlockChain(intercept, sdb, params.MainnetChainConfig)
+		if err != nil {
+			t.Fatalf("NewBlockChain: %v", err)
+		}
+		defer bc.Close()
+		blk1 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:         1,
+					Timestamp:      3000,
+					ParentHash:     bc.CurrentBlock().Hash().Bytes(),
+					WitnessAddress: witness[:],
+				},
+			},
+		})
+		if err := bc.InsertBlock(blk1); err != nil {
+			t.Fatalf("InsertBlock: %v", err)
+		}
+		divBackend := NewTronBackend(bc, nil)
+
+		// Install hook returning an alternate valid block 0 on the 2nd lookup (the REVERT replay),
+		// causing BLOCKHASH(0) to return a different valid hash without triggering a DB error.
+		altBlk0 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{Number: 0, Timestamp: 999},
+			},
+		})
+		altBlk0Bytes, _ := proto.Marshal(altBlk0.Proto())
+		altBlk0Hash := altBlk0.Hash()
+		var hashReads atomic.Int64
+		block0Key := append([]byte("b-"), make([]byte, 8)...)
+		bnh0Key := append([]byte("bnh-"), make([]byte, 8)...)
+		intercept.mu.Lock()
+		intercept.onGetValue = func(key []byte, fam rawdb.PhysicalKeyFamily) ([]byte, bool, error) {
+			if bytes.Equal(key, block0Key) {
+				if hashReads.Add(1) >= 2 {
+					return altBlk0Bytes, true, nil
+				}
+			}
+			if bytes.Equal(key, bnh0Key) {
+				if hashReads.Add(1) >= 2 {
+					return altBlk0Hash[:], true, nil
+				}
+			}
+			return nil, false, nil
+		}
+		intercept.mu.Unlock()
+
+		// Case 1: primary reverts, replay succeeds -> must fail closed!
+		hashReads.Store(0)
+		_, err = divBackend.TriggerConstantContractWithOptionsContext(context.Background(), divOwner, divErrAddr, nil, tronapi.ContractCallOptions{})
+		if err == nil || !strings.Contains(err.Error(), "revert replay diverged") {
+			t.Fatalf("divergent replay (primary revert / replay succeed) err = %v, want revert replay diverged", err)
+		}
+
+		// Case 2: primary emits 1 itx + reverts, replay emits 0 itxs + reverts -> must fail closed!
+		hashReads.Store(0)
+		_, err = divBackend.TriggerConstantContractWithOptionsContext(context.Background(), divOwner, divCntAddr, nil, tronapi.ContractCallOptions{})
+		if err == nil || !strings.Contains(err.Error(), "revert replay diverged: internal transaction count") {
+			t.Fatalf("divergent replay (itx count mismatch) err = %v, want internal transaction count divergence", err)
+		}
+	})
+}
+
+// P2-R5-02 + P2-R5-05: End-to-end real TronBackend -> HTTP & gRPC classification for:
+//  1. Corrupt 7-byte "max_fee_limit" dynamic property -> OTHER_ERROR across ALL HTTP & gRPC endpoints
+//     (never misclassified as CONTRACT_VALIDATE_ERROR despite "max_fee_limit" containing "fee_limit").
+//  2. Unexported VM error (errSelfDestructMissingTokenBeneficiary -> "Unknown Exception") ->
+//     CONTRACT_EXE_ERROR on gRPC TriggerConstantContract, gRPC EstimateEnergy, and HTTP /wallet/estimateenergy,
+//     and OTHER_ERROR on HTTP /wallet/triggerconstantcontract.
+func TestTronBackend_Round6CorruptDPAndUnexportedVMErrorEndToEnd(t *testing.T) {
+	t.Run("corrupt-max-fee-limit-dp-returns-OTHER_ERROR", func(t *testing.T) {
+		targetAddr := testProcessorAddr(0xd1)
+		b, owner := newContractAuditChain(t, params.MainnetChainConfig, nil, func(owner tcommon.Address, sdb *state.StateDB, dp *state.DynamicProperties) {
+			sdb.CreateAccount(targetAddr, corepb.AccountType_Contract)
+			sdb.SetContract(targetAddr, &contractpb.SmartContract{OriginAddress: owner[:], ContractAddress: targetAddr[:]})
+			sdb.SetCode(targetAddr, []byte{byte(vm.STOP)})
+			// Corrupt rooted max_fee_limit to 7 bytes (invalid int64 length).
+			if err := sdb.SetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemDynamicProperty, []byte("max_fee_limit"), []byte{1, 2, 3, 4, 5, 6, 7}); err != nil {
+				t.Fatalf("SetAccountKV corrupt max_fee_limit: %v", err)
+			}
+		})
+		// Clear head DP cache so constant-call / estimate-energy loads the corrupt rooted DP directly.
+		b.headDPCache.Store(nil)
+
+		grpcSrv := grpcapi.NewServer(b, "")
+		mux := http.NewServeMux()
+		tronapi.NewAPI(b).RegisterRoutes(mux)
+		httpSrv := httptest.NewServer(mux)
+		defer httpSrv.Close()
+
+		reqPB := &contractpb.TriggerSmartContract{
+			OwnerAddress:    owner[:],
+			ContractAddress: targetAddr[:],
+		}
+		if gExt, err := grpcSrv.TriggerConstantContract(context.Background(), reqPB); err != nil || gExt.GetResult().GetResult() || gExt.GetResult().GetCode() != apipb.Return_OTHER_ERROR {
+			t.Fatalf("corrupt max_fee_limit gRPC TriggerConstantContract = (%+v, %v), want OTHER_ERROR", gExt, err)
+		}
+		if gEst, err := grpcSrv.EstimateEnergy(context.Background(), reqPB); err != nil || gEst.GetResult().GetResult() || gEst.GetResult().GetCode() != apipb.Return_OTHER_ERROR {
+			t.Fatalf("corrupt max_fee_limit gRPC EstimateEnergy = (%+v, %v), want OTHER_ERROR", gEst, err)
+		}
+
+		payload := fmt.Sprintf(`{"owner_address":"%s","contract_address":"%s","visible":true}`,
+			tcrypto.AddressToBase58(owner), tcrypto.AddressToBase58(targetAddr))
+		for _, ep := range []string{"/wallet/triggerconstantcontract", "/wallet/estimateenergy"} {
+			resp, err := http.Post(httpSrv.URL+ep, "application/json", strings.NewReader(payload))
+			if err != nil {
+				t.Fatalf("corrupt max_fee_limit HTTP %s: %v", ep, err)
+			}
+			var body map[string]any
+			_ = json.NewDecoder(resp.Body).Decode(&body)
+			resp.Body.Close()
+			if ro, _ := body["result"].(map[string]any); ro["result"] != false || ro["code"] != "OTHER_ERROR" {
+				t.Fatalf("corrupt max_fee_limit HTTP %s = %+v, want OTHER_ERROR", ep, body)
+			}
+		}
+	})
+
+	t.Run("unexported-vm-error-Unknown-Exception", func(t *testing.T) {
+		// Use addresses differing in byte 1 (not only byte 20) because pre-EnergyAdjustment
+		// sameSelfDestructAddress compares bytes [0..19] matching legacy java-tron!
+		sdAddr := tcommon.Address{0x41, 0xd2}
+		missingBeneficiary := tcommon.Address{0x41, 0xd3}
+		sdCode := append([]byte{byte(vm.PUSH20)}, missingBeneficiary[1:]...)
+		sdCode = append(sdCode, byte(vm.SELFDESTRUCT))
+
+		b, owner := newContractAuditChain(t, params.MainnetChainConfig, map[string]int64{
+			"allow_tvm_transfer_trc10": 1,
+			"allow_tvm_constantinople": 0,
+			"allow_tvm_solidity059":    0,
+			"allow_tvm_istanbul":       0,
+			"allow_tvm_freeze":         0,
+			"allow_tvm_vote":           0,
+			"allow_tvm_london":         0,
+			"allow_tvm_compatible_evm": 0,
+			"allow_tvm_shanghai":       0,
+			"allow_tvm_cancun":         0,
+		}, func(owner tcommon.Address, sdb *state.StateDB, dp *state.DynamicProperties) {
+			sdb.CreateAccount(sdAddr, corepb.AccountType_Contract)
+			sdb.SetContract(sdAddr, &contractpb.SmartContract{OriginAddress: owner[:], ContractAddress: sdAddr[:]})
+			sdb.SetCode(sdAddr, sdCode)
+		})
+
+		grpcSrv := grpcapi.NewServer(b, "")
+		mux := http.NewServeMux()
+		tronapi.NewAPI(b).RegisterRoutes(mux)
+		httpSrv := httptest.NewServer(mux)
+		defer httpSrv.Close()
+
+		reqPB := &contractpb.TriggerSmartContract{
+			OwnerAddress:    owner[:],
+			ContractAddress: sdAddr[:],
+		}
+		if gExt, err := grpcSrv.TriggerConstantContract(context.Background(), reqPB); err != nil ||
+			gExt.GetResult().GetCode() != apipb.Return_CONTRACT_EXE_ERROR ||
+			string(gExt.GetResult().GetMessage()) != "Unknown Exception" {
+			t.Fatalf("unexported VM error gRPC TriggerConstantContract = (%+v, %v), want CONTRACT_EXE_ERROR 'Unknown Exception'", gExt, err)
+		}
+		if gEst, err := grpcSrv.EstimateEnergy(context.Background(), reqPB); err != nil ||
+			gEst.GetResult().GetCode() != apipb.Return_CONTRACT_EXE_ERROR ||
+			string(gEst.GetResult().GetMessage()) != "Unknown Exception" {
+			t.Fatalf("unexported VM error gRPC EstimateEnergy = (%+v, %v), want CONTRACT_EXE_ERROR 'Unknown Exception'", gEst, err)
+		}
+
+		payload := fmt.Sprintf(`{"owner_address":"%s","contract_address":"%s","visible":true}`,
+			tcrypto.AddressToBase58(owner), tcrypto.AddressToBase58(sdAddr))
+		if resp, err := http.Post(httpSrv.URL+"/wallet/triggerconstantcontract", "application/json", strings.NewReader(payload)); err != nil {
+			t.Fatalf("unexported VM error HTTP triggerconstantcontract: %v", err)
+		} else {
+			var body map[string]any
+			_ = json.NewDecoder(resp.Body).Decode(&body)
+			resp.Body.Close()
+			if ro, _ := body["result"].(map[string]any); ro["result"] != false || ro["code"] != "OTHER_ERROR" || ro["message"] != "Unknown Exception" {
+				t.Fatalf("unexported VM error HTTP triggerconstantcontract = %+v, want OTHER_ERROR 'Unknown Exception'", body)
+			}
+		}
+		if resp, err := http.Post(httpSrv.URL+"/wallet/estimateenergy", "application/json", strings.NewReader(payload)); err != nil {
+			t.Fatalf("unexported VM error HTTP estimateenergy: %v", err)
+		} else {
+			var body map[string]any
+			_ = json.NewDecoder(resp.Body).Decode(&body)
+			resp.Body.Close()
+			if ro, _ := body["result"].(map[string]any); ro["result"] != false || ro["code"] != "CONTRACT_EXE_ERROR" || ro["message"] != "Unknown Exception" {
+				t.Fatalf("unexported VM error HTTP estimateenergy = %+v, want CONTRACT_EXE_ERROR 'Unknown Exception'", body)
+			}
+		}
+	})
 }
 
 // API-42 Comparative Benchmark: TraceTransactionContext (lookup + full block decode) vs

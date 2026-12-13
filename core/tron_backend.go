@@ -470,10 +470,10 @@ func (b *TronBackend) openPinnedHeadSession(ctx context.Context) (*archiveStateS
 		}
 		if b.chain.commitPending != nil {
 			b.chain.WaitForCommitSettled()
-			if errPtr := b.chain.commitErr.Load(); errPtr != nil {
-				b.chain.chainmu.Unlock()
-				return nil, fmt.Errorf("settle head state snapshot: %w", *errPtr)
-			}
+		}
+		if errPtr := b.chain.commitErr.Load(); errPtr != nil {
+			b.chain.chainmu.Unlock()
+			return nil, fmt.Errorf("settle head state snapshot: %w", *errPtr)
 		}
 		head := b.chain.archiveReadableHead()
 		if head == nil {
@@ -908,24 +908,62 @@ const (
 	maxConstantCallEnergyLimit        = int64(100_000_000) // java-tron CommonParameter.maxEnergyLimitForConstant
 )
 
+func wrapContractValidateError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ve *tronapi.ContractValidateError
+	if errors.As(err, &ve) {
+		return err
+	}
+	return &tronapi.ContractValidateError{Err: err}
+}
+
+func wrapEstimateProbeError(res *tronapi.TriggerResult, err error) error {
+	if err == nil {
+		return nil
+	}
+	var ve *tronapi.ContractValidateError
+	if errors.As(err, &ve) {
+		return err
+	}
+	if errors.Is(err, vm.ErrInsufficientBalance) {
+		return &tronapi.ContractValidateError{Err: err}
+	}
+	if errors.Is(err, vm.ErrAlreadyTimeOut) || errors.Is(err, vm.ErrTraceTimeout) || errors.Is(err, vm.ErrUnreproducibleJavaHashMapOrder) {
+		return err
+	}
+	if res != nil {
+		if res.Reverted || errors.Is(err, vm.ErrExecutionReverted) {
+			return &tronapi.ContractExeError{Err: err, Msg: "REVERT opcode executed"}
+		}
+		var ce *tronapi.ContractExeError
+		if errors.As(err, &ce) {
+			return err
+		}
+		return &tronapi.ContractExeError{Err: err, Msg: res.RuntimeError}
+	}
+	return err
+}
+
 func validateContractCallOptions(opts tronapi.ContractCallOptions) error {
 	if opts.CallValue < 0 {
-		return errors.New("call_value must be non-negative")
+		return wrapContractValidateError(errors.New("call_value must be non-negative"))
 	}
 	if opts.CallTokenValue < 0 {
-		return errors.New("call_token_value must be non-negative")
+		return wrapContractValidateError(errors.New("call_token_value must be non-negative"))
 	}
 	if opts.TokenID < 0 {
-		return errors.New("token_id must be non-negative")
+		return wrapContractValidateError(errors.New("token_id must be non-negative"))
 	}
 	if opts.FeeLimit < 0 {
-		return errors.New("fee_limit must be non-negative")
+		return wrapContractValidateError(errors.New("fee_limit must be non-negative"))
 	}
 	if opts.CallTokenValue > 0 && opts.TokenID <= 0 {
-		return errors.New("token_id must be positive when call_token_value > 0")
+		return wrapContractValidateError(errors.New("token_id must be positive when call_token_value > 0"))
 	}
 	if opts.TokenID > 0 && opts.TokenID < firstAssetTokenID {
-		return errors.New("invalid token_id")
+		return wrapContractValidateError(errors.New("invalid token_id"))
 	}
 	return nil
 }
@@ -943,7 +981,7 @@ func resolveConstantCallEnergyLimit(opts tronapi.ContractCallOptions, dp *state.
 		// Match java-tron ProposalUtil.java:405-421 & VMActuator.java:379-383,528-532:
 		// a configured max_fee_limit of 0 is valid and rejects any explicit fee_limit > 0.
 		if opts.FeeLimit > 0 && opts.FeeLimit > maxFeeLimit {
-			return 0, fmt.Errorf("fee_limit %d exceeds max_fee_limit %d", opts.FeeLimit, maxFeeLimit)
+			return 0, wrapContractValidateError(fmt.Errorf("fee_limit %d exceeds max_fee_limit %d", opts.FeeLimit, maxFeeLimit))
 		}
 	}
 	// Match java-tron VMActuator.java:104,129-134,528-537:
@@ -994,7 +1032,7 @@ func readContractCodeChecked(statedb *state.StateDB, addr tcommon.Address, requi
 func validateConstantCallTargetForContext(statedb *state.StateDB, owner tcommon.Address, contractAddr *tcommon.Address, data []byte, opts tronapi.ContractCallOptions, dp *state.DynamicProperties) error {
 	if contractAddr == nil {
 		if len(data) == 0 {
-			return errors.New("At least one of contract_address and data must be set.")
+			return wrapContractValidateError(errors.New("At least one of contract_address and data must be set."))
 		}
 		return nil
 	}
@@ -1003,17 +1041,17 @@ func validateConstantCallTargetForContext(statedb *state.StateDB, owner tcommon.
 		return err
 	}
 	if sc == nil {
-		return errors.New("Smart contract is not exist.")
+		return wrapContractValidateError(errors.New("Smart contract is not exist."))
 	}
 	if _, codeErr := readContractCodeChecked(statedb, *contractAddr, true); codeErr != nil {
 		return codeErr
 	}
 	if owner == *contractAddr {
 		if opts.CallValue > 0 {
-			return errors.New("Cannot transfer TRX to yourself.")
+			return wrapContractValidateError(errors.New("Cannot transfer TRX to yourself."))
 		}
 		if opts.CallTokenValue > 0 && (dp == nil || dp.AllowTvmTransferTrc10()) {
-			return errors.New("Cannot transfer asset to yourself.")
+			return wrapContractValidateError(errors.New("Cannot transfer asset to yourself."))
 		}
 	}
 	return nil
@@ -1112,15 +1150,26 @@ type constantRevertLogTracer struct {
 	itxRejected []bool
 }
 
-func (t *constantRevertLogTracer) syncInternalTxLen() int {
+func (t *constantRevertLogTracer) syncInternalTxLen(observeExisting bool) int {
 	if t.evm == nil {
 		return len(t.itxRejected)
 	}
-	n := len(t.evm.InternalTransactions)
+	itxs := t.evm.InternalTransactions
+	n := len(itxs)
 	if n < len(t.itxRejected) {
 		t.itxRejected = t.itxRejected[:n]
 	} else if n > len(t.itxRejected) {
-		t.itxRejected = append(t.itxRejected, make([]bool, n-len(t.itxRejected))...)
+		for i := len(t.itxRejected); i < n; i++ {
+			rej := observeExisting && itxs[i] != nil && itxs[i].Rejected
+			t.itxRejected = append(t.itxRejected, rej)
+		}
+	}
+	if observeExisting {
+		for i := 0; i < n; i++ {
+			if itxs[i] != nil && itxs[i].Rejected && !t.itxRejected[i] {
+				t.itxRejected[i] = true
+			}
+		}
 	}
 	return n
 }
@@ -1131,7 +1180,7 @@ func (t *constantRevertLogTracer) CaptureStart(tcommon.Address, tcommon.Address,
 }
 
 func (t *constantRevertLogTracer) CaptureEnter(vm.OpCode, tcommon.Address, tcommon.Address, []byte, uint64, int64) {
-	startIdx := t.syncInternalTxLen()
+	startIdx := t.syncInternalTxLen(true)
 	t.frames = append(t.frames, constantRevertFrame{itxStart: startIdx})
 }
 
@@ -1168,7 +1217,7 @@ func (t *constantRevertLogTracer) CaptureExit(_ []byte, _ uint64, err error) {
 	}
 	child := t.frames[n-1]
 	t.frames = t.frames[:n-1]
-	curLen := t.syncInternalTxLen()
+	curLen := t.syncInternalTxLen(true)
 	if err != nil {
 		for i := child.itxStart; i < curLen; i++ {
 			t.itxRejected[i] = true
@@ -1179,18 +1228,30 @@ func (t *constantRevertLogTracer) CaptureExit(_ []byte, _ uint64, err error) {
 }
 
 func (t *constantRevertLogTracer) CaptureEnd(_ []byte, _ uint64, err error) {
-	curLen := t.syncInternalTxLen()
-	if err != nil && !errors.Is(err, vm.ErrExecutionReverted) {
-		if len(t.frames) > 0 {
-			t.frames[0].logs = nil
-		}
-		for i := 0; i < curLen; i++ {
-			t.itxRejected[i] = true
-		}
+	// On outer REVERT, vm/tvm.go has already called rejectInternalTransactionsFrom(0)
+	// before invoking CaptureEnd, so do NOT copy post-rejection flags from t.evm;
+	// every native opcode prior to REVERT was already observed in CaptureState/CaptureExit.
+	if err == nil {
+		t.syncInternalTxLen(true)
+		return
+	}
+	if errors.Is(err, vm.ErrExecutionReverted) {
+		t.syncInternalTxLen(false)
+		return
+	}
+	curLen := t.syncInternalTxLen(false)
+	if len(t.frames) > 0 {
+		t.frames[0].logs = nil
+	}
+	for i := 0; i < curLen; i++ {
+		t.itxRejected[i] = true
 	}
 }
 
 func (t *constantRevertLogTracer) CaptureState(uint64, vm.OpCode, uint64, uint64, *vm.ScopeContext, []byte, int, error) {
+	// Capture independently rejected native TRON feature opcodes (e.g. FREEZEBALANCEV2,
+	// FREEZE, VOTEWITNESS) that mark internalTx.Rejected=true without entering a child frame.
+	t.syncInternalTxLen(true)
 }
 
 func (t *constantRevertLogTracer) CaptureFault(uint64, vm.OpCode, uint64, uint64, *vm.ScopeContext, int, error) {
@@ -1250,6 +1311,7 @@ func (f *constantTraceFanout) CaptureState(pc uint64, op vm.OpCode, energy, cost
 	if f.primary != nil {
 		f.primary.CaptureState(pc, op, energy, cost, scope, rData, depth, err)
 	}
+	f.logs.CaptureState(pc, op, energy, cost, scope, rData, depth, err)
 }
 
 func (f *constantTraceFanout) CaptureFault(pc uint64, op vm.OpCode, energy, cost uint64, scope *vm.ScopeContext, depth int, err error) {
@@ -1594,6 +1656,7 @@ func (b *TronBackend) executeConstantCallPrepared(ctx context.Context, statedbCo
 			} else {
 				_, _, replayErr = replayEVM.Call(owner, *contractAddr, data, uint64(energyLimit), opts.CallValue)
 			}
+			replayITXCount := len(replayEVM.InternalTransactions)
 			replayITXRejected := logTracer.rejectedFlags(len(evm.InternalTransactions))
 			vm.ReleaseTVM(replayEVM)
 			if ctx != nil {
@@ -1610,8 +1673,14 @@ func (b *TronBackend) executeConstantCallPrepared(ctx context.Context, statedbCo
 			if stateErr := replayState.Error(); stateErr != nil {
 				return nil, stateErr
 			}
-			if replayErr != nil && !errors.Is(replayErr, vm.ErrExecutionReverted) {
+			if replayErr == nil {
+				return nil, fmt.Errorf("revert replay diverged: primary reverted but replay succeeded")
+			}
+			if !errors.Is(replayErr, vm.ErrExecutionReverted) {
 				return nil, replayErr
+			}
+			if replayITXCount != len(evm.InternalTransactions) {
+				return nil, fmt.Errorf("revert replay diverged: internal transaction count %d != %d", replayITXCount, len(evm.InternalTransactions))
 			}
 			logs = logTracer.logs()
 			itxRejected = replayITXRejected
@@ -1645,10 +1714,16 @@ func (b *TronBackend) executeConstantCallPrepared(ctx context.Context, statedbCo
 		if errors.Is(vmErr, vm.ErrExecutionReverted) {
 			res.Reverted = true
 			res.RuntimeError = "REVERT opcode executed"
-		} else {
-			res.RuntimeError = vmErr.Error()
+			return res, vmErr
 		}
-		return res, vmErr
+		res.RuntimeError = vmErr.Error()
+		if errors.Is(vmErr, vm.ErrInsufficientBalance) {
+			return res, &tronapi.ContractValidateError{Err: vmErr}
+		}
+		if errors.Is(vmErr, vm.ErrTraceTimeout) || errors.Is(vmErr, vm.ErrUnreproducibleJavaHashMapOrder) {
+			return res, vmErr
+		}
+		return res, &tronapi.ContractExeError{Err: vmErr, Msg: vmErr.Error()}
 	}
 	return res, nil
 }
@@ -3559,6 +3634,9 @@ func (b *TronBackend) BuildTriggerContractTransactionWithOptionsContext(ctx cont
 			return nil, nil, err
 		}
 	}
+	if feeLimit < 0 {
+		return nil, nil, wrapContractValidateError(errors.New("fee_limit must be non-negative"))
+	}
 	if err := validateContractCallOptions(opts); err != nil {
 		return nil, nil, err
 	}
@@ -3578,7 +3656,7 @@ func (b *TronBackend) BuildTriggerContractTransactionWithOptionsContext(ctx cont
 		return nil, nil, fmt.Errorf("read contract %s: %w", contract.Hex(), err)
 	}
 	if sc == nil {
-		return nil, nil, errors.New("No contract or not a valid smart contract")
+		return nil, nil, wrapContractValidateError(errors.New("No contract or not a valid smart contract"))
 	}
 	// Match java-tron Wallet.java:3165-3171: read ABI strictly from the dedicated
 	// AbiStore (default empty ABI if absent; never swallow decode/read errors).
@@ -3742,7 +3820,7 @@ func (b *TronBackend) estimateEnergyAtRoot(ctx context.Context, owner tcommon.Ad
 	}
 	if opts.FeeLimit > 0 {
 		if hasMaxFeeLimit && opts.FeeLimit > maxFeeLimit {
-			return 0, nil, fmt.Errorf("fee_limit %d exceeds max_fee_limit %d", opts.FeeLimit, maxFeeLimit)
+			return 0, nil, wrapContractValidateError(fmt.Errorf("fee_limit %d exceeds max_fee_limit %d", opts.FeeLimit, maxFeeLimit))
 		}
 		if opts.FeeLimit < high {
 			high = opts.FeeLimit
@@ -3842,7 +3920,7 @@ func (b *TronBackend) estimateEnergyAtRoot(ctx context.Context, owner tcommon.Ad
 
 	firstRes, firstErr := runProbeWithTimeoutRetry(high)
 	if firstErr != nil {
-		return 0, firstRes, firstErr
+		return 0, firstRes, wrapEstimateProbeError(firstRes, firstErr)
 	}
 	used := firstRes.EnergyUsed
 	if used < 0 {
@@ -3895,7 +3973,7 @@ func (b *TronBackend) estimateEnergyAtRoot(ctx context.Context, owner tcommon.Ad
 	// Retry at the converged upper bound (java-tron Wallet.java:3272-3280).
 	finalRes, finalErr := runProbe(high)
 	if finalErr != nil {
-		return 0, finalRes, finalErr
+		return 0, finalRes, wrapEstimateProbeError(finalRes, finalErr)
 	}
 	return int64(math.Ceil(float64(high) / float64(energyFee))), finalRes, nil
 }
@@ -4459,13 +4537,19 @@ func (b *TronBackend) loadCommittedHeadDynamicPropertiesStrict(headHash tcommon.
 			defer snap.Close()
 			matchedHead := capturedHead != nil && capturedHead.Hash() == headHash && capturedHead.Number() == headNum
 			useRoot := root
-			if !matchedHead && capturedHead != nil {
-				chainView := b.newPinnedChainView(snap, nil)
-				if r, ok, rErr := stateRootForKnownBlockStrictInView(chainView, snap, capturedHead); rErr != nil {
-					return nil, false, rErr
-				} else if ok {
-					useRoot = r
+			if !matchedHead {
+				if capturedHead == nil {
+					return nil, false, errors.New("head state root: no current block")
 				}
+				chainView := b.newPinnedChainView(snap, nil)
+				r, ok, rErr := stateRootForKnownBlockStrictInView(chainView, snap, capturedHead)
+				if rErr != nil {
+					return nil, false, rErr
+				}
+				if !ok {
+					return nil, false, fmt.Errorf("state root for head block %d not available", capturedHead.Number())
+				}
+				useRoot = r
 			}
 			statedb, err := b.chain.openState(useRoot)
 			if err != nil {
@@ -4483,20 +4567,35 @@ func (b *TronBackend) loadCommittedHeadDynamicPropertiesStrict(headHash tcommon.
 		if !errors.Is(snapErr, blockbuffer.ErrReadSnapshotUnsupported) {
 			return nil, false, fmt.Errorf("snapshot head dynamic properties: %w", snapErr)
 		}
-		// Non-MVCC fallback (in-memory test DBs): serialize with InsertBlock via
-		// chainmu so uncommitted in-flight mutations cannot leak into head reads.
+		// Non-MVCC fallback (in-memory test DBs): hold chainmu and settle any
+		// pending async commit before reading head/DPs so an in-flight worker
+		// cannot materialize N+1 DPs while head is still N (mirroring openPinnedHeadSession).
 		b.chain.chainmu.Lock()
 		defer b.chain.chainmu.Unlock()
 		if b.chain.closed.Load() {
 			return nil, false, ErrBlockChainClosed
 		}
-		cur := b.chain.CurrentBlock()
-		matchedHead := cur != nil && cur.Hash() == headHash && cur.Number() == headNum
+		if b.chain.commitPending != nil {
+			b.chain.WaitForCommitSettled()
+		}
+		if errPtr := b.chain.commitErr.Load(); errPtr != nil {
+			return nil, false, fmt.Errorf("settle head state snapshot: %w", *errPtr)
+		}
+		cur := b.chain.archiveReadableHead()
+		if cur == nil {
+			return nil, false, errors.New("head state root: no current block")
+		}
+		matchedHead := cur.Hash() == headHash && cur.Number() == headNum
 		useRoot := root
-		if !matchedHead && cur != nil {
-			if r, ok, rErr := b.chain.stateRootForKnownBlockStrict(cur); rErr == nil && ok {
-				useRoot = r
+		if !matchedHead {
+			r, ok, rErr := b.chain.stateRootForKnownBlockStrict(cur)
+			if rErr != nil {
+				return nil, false, rErr
 			}
+			if !ok {
+				return nil, false, fmt.Errorf("state root for head block %d not available", cur.Number())
+			}
+			useRoot = r
 		}
 		dp, err := b.dynamicPropertiesAtRootStrict(useRoot)
 		if err != nil {

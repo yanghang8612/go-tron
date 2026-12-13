@@ -1616,17 +1616,48 @@ func isVMExecutionError(err error) bool {
 		errors.Is(err, vm.ErrValidateForSmartContract)
 }
 
+const grpcContractValidateErrorPrefix = "Contract validate error : "
+
+func formatGRPCConstantCallErrorMessage(code apipb.ReturnResponseCode, err error) []byte {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if code == apipb.Return_CONTRACT_VALIDATE_ERROR && !strings.HasPrefix(msg, grpcContractValidateErrorPrefix) {
+		return []byte(grpcContractValidateErrorPrefix + msg)
+	}
+	return []byte(msg)
+}
+
+func isGRPCInfraErrorMessage(msg string) bool {
+	return strings.Contains(msg, "dynamic property") ||
+		strings.Contains(msg, "corrupt") ||
+		strings.Contains(msg, "state root") ||
+		strings.Contains(msg, "open state") ||
+		strings.Contains(msg, "runtime code unavailable") ||
+		strings.Contains(msg, "read contract") ||
+		strings.Contains(msg, "snapshot") ||
+		strings.Contains(msg, "context canceled") ||
+		strings.Contains(msg, "context deadline exceeded") ||
+		strings.Contains(msg, "revert replay diverged") ||
+		strings.Contains(msg, "settle head state") ||
+		strings.Contains(msg, "archive history") ||
+		strings.Contains(msg, "pruned")
+}
+
 func constantCallErrorCode(err error) apipb.ReturnResponseCode {
 	if err == nil {
 		return apipb.Return_SUCCESS
 	}
-	if errors.Is(err, vm.ErrInsufficientBalance) {
+	var ve *tronapi.ContractValidateError
+	if errors.As(err, &ve) || errors.Is(err, vm.ErrInsufficientBalance) {
 		return apipb.Return_CONTRACT_VALIDATE_ERROR
 	}
 	if isVMInfrastructureError(err) {
 		return apipb.Return_OTHER_ERROR
 	}
-	if isVMExecutionError(err) {
+	var ce *tronapi.ContractExeError
+	if errors.As(err, &ce) || isVMExecutionError(err) {
 		return apipb.Return_CONTRACT_EXE_ERROR
 	}
 	var coded interface{ ErrorCode() int }
@@ -1634,6 +1665,9 @@ func constantCallErrorCode(err error) apipb.ReturnResponseCode {
 		return apipb.Return_CONTRACT_EXE_ERROR
 	}
 	msg := strings.ToLower(err.Error())
+	if isGRPCInfraErrorMessage(msg) {
+		return apipb.Return_OTHER_ERROR
+	}
 	switch {
 	case strings.Contains(msg, "no contract") || strings.Contains(msg, "contract not found") ||
 		strings.Contains(msg, "not a valid smart contract") || strings.Contains(msg, "smart contract is not exist") ||
@@ -1810,11 +1844,12 @@ func buildTriggerConstantExtention(in *contractpb.TriggerSmartContract, headBloc
 	if err != nil && !isRevert {
 		// Match java-tron Wallet.java:3367-3382 & RpcApiService.java:1528-1546:
 		// on non-REVERT failure do not populate constant_result/energy/logs/itxs/transaction.
+		code := constantCallErrorCode(err)
 		return &apipb.TransactionExtention{
 			Result: &apipb.Return{
 				Result:  false,
-				Code:    constantCallErrorCode(err),
-				Message: []byte(err.Error()),
+				Code:    code,
+				Message: formatGRPCConstantCallErrorMessage(code, err),
 			},
 		}
 	}
@@ -1876,7 +1911,7 @@ func (s *Server) TriggerContract(ctx context.Context, in *contractpb.TriggerSmar
 			Result: &apipb.Return{
 				Result:  false,
 				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
-				Message: []byte("owner_address is required"),
+				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("owner_address is required")),
 			},
 		}, nil
 	}
@@ -1887,11 +1922,12 @@ func (s *Server) TriggerContract(ctx context.Context, in *contractpb.TriggerSmar
 	if err != nil && !isRevert {
 		// Match java-tron Wallet.java:3367-3382 & RpcApiService.java:1528-1546:
 		// on non-REVERT failure do not populate transaction/constant_result/energy/logs/itxs.
+		code := constantCallErrorCode(err)
 		return &apipb.TransactionExtention{
 			Result: &apipb.Return{
 				Result:  false,
-				Code:    constantCallErrorCode(err),
-				Message: []byte(err.Error()),
+				Code:    code,
+				Message: formatGRPCConstantCallErrorMessage(code, err),
 			},
 		}, nil
 	}
@@ -1933,7 +1969,7 @@ func (s *Server) TriggerConstantContract(ctx context.Context, in *contractpb.Tri
 			Result: &apipb.Return{
 				Result:  false,
 				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
-				Message: []byte("owner_address is required"),
+				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("owner_address is required")),
 			},
 		}, nil
 	}
@@ -1961,7 +1997,7 @@ func (s *Server) EstimateEnergy(ctx context.Context, in *contractpb.TriggerSmart
 			Result: &apipb.Return{
 				Result:  false,
 				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
-				Message: []byte("owner_address is required"),
+				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("owner_address is required")),
 			},
 		}, nil
 	}
@@ -1969,8 +2005,9 @@ func (s *Server) EstimateEnergy(ctx context.Context, in *contractpb.TriggerSmart
 	contract := common.BytesToAddress(in.ContractAddress)
 	energy, err := s.backend.EstimateEnergyWithOptionsContext(ctx, owner, contract, in.Data, triggerCallOptionsFromPB(in, 0))
 	if err != nil {
+		code := constantCallErrorCode(err)
 		return &apipb.EstimateEnergyMessage{
-			Result:         &apipb.Return{Result: false, Code: constantCallErrorCode(err), Message: []byte(err.Error())},
+			Result:         &apipb.Return{Result: false, Code: code, Message: formatGRPCConstantCallErrorMessage(code, err)},
 			EnergyRequired: 0,
 		}, nil
 	}

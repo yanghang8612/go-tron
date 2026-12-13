@@ -247,7 +247,8 @@ func TestHTTP_PaginatedNegativeAndOverflowBounds(t *testing.T) {
 	}
 }
 
-// API-04: HTTP contract endpoints forward call_value, token_id, call_token_value, fee_limit.
+// API-04 + P2-R5-04: HTTP contract endpoints forward call_value, token_id, call_token_value;
+// only /wallet/triggersmartcontract forwards JSON fee_limit (matching java-tron servlets).
 func TestHTTP_ContractCallOptionsForwarding(t *testing.T) {
 	owner := common.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x11}, 20)...))
 	contract := common.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x22}, 20)...))
@@ -272,18 +273,29 @@ func TestHTTP_ContractCallOptionsForwarding(t *testing.T) {
 		"fee_limit":50000000
 	}`, owner.Bytes(), contract.Bytes())
 
-	for _, ep := range []string{"/wallet/triggerconstantcontract", "/wallet/triggersmartcontract", "/wallet/estimateenergy"} {
+	for _, tc := range []struct {
+		ep           string
+		wantFeeLimit int64
+	}{
+		{"/wallet/triggersmartcontract", 50000000},
+		{"/wallet/triggerconstantcontract", 0},
+		{"/wallet/estimateenergy", 0},
+		{"/walletsolidity/triggerconstantcontract", 0},
+		{"/walletsolidity/estimateenergy", 0},
+		{"/walletpbft/triggerconstantcontract", 0},
+		{"/walletpbft/estimateenergy", 0},
+	} {
 		stub.lastCallOpts = tronapi.ContractCallOptions{}
-		resp, err := http.Post(srv.URL+ep, "application/json", strings.NewReader(callBody))
+		resp, err := http.Post(srv.URL+tc.ep, "application/json", strings.NewReader(callBody))
 		if err != nil {
-			t.Fatalf("POST %s: %v", ep, err)
+			t.Fatalf("POST %s: %v", tc.ep, err)
 		}
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("POST %s status = %d, want 200", ep, resp.StatusCode)
+			t.Fatalf("POST %s status = %d, want 200", tc.ep, resp.StatusCode)
 		}
-		if stub.lastCallOpts.CallValue != 1000 || stub.lastCallOpts.TokenID != 1000001 || stub.lastCallOpts.CallTokenValue != 2000 || stub.lastCallOpts.FeeLimit != 50000000 {
-			t.Fatalf("%s forwarded opts = %+v, want call_value=1000 token_id=1000001 call_token_value=2000 fee_limit=50000000", ep, stub.lastCallOpts)
+		if stub.lastCallOpts.CallValue != 1000 || stub.lastCallOpts.TokenID != 1000001 || stub.lastCallOpts.CallTokenValue != 2000 || stub.lastCallOpts.FeeLimit != tc.wantFeeLimit {
+			t.Fatalf("%s forwarded opts = %+v, want call_value=1000 token_id=1000001 call_token_value=2000 fee_limit=%d", tc.ep, stub.lastCallOpts, tc.wantFeeLimit)
 		}
 	}
 
@@ -1512,6 +1524,243 @@ func TestHTTP_Round3ParityVisibleStreamingPaginationAndContext(t *testing.T) {
 	cancelRes := cancelResp["result"].(map[string]any)
 	if cancelRes["result"] != false || !strings.Contains(fmt.Sprint(cancelRes["message"]), "context canceled") {
 		t.Fatalf("canceled estimateenergy = %+v, want context canceled", cancelRes)
+	}
+}
+
+// Round-6 HTTP regressions:
+//   - P2-R5-03: Permission_id accepts int32 and quoted int32 strings (ignoring <=0),
+//     and rejects null, floats, bools, non-integer/whitespace strings, and int32 overflow.
+//   - P2-R5-02: Corrupt DP ("max_fee_limit") maps to OTHER_ERROR (never CONTRACT_VALIDATE_ERROR);
+//     typed ContractValidateError / ContractExeError classify cleanly across trigger & estimate.
+//   - P2-R4-08: Non-canonical protobuf field order in raw_data_hex hashes the raw wire bytes
+//     for BOTH txID and CreateSmartContract contract_address in /wallet/getsignweight & /wallet/getapprovedlist.
+func TestHTTP_Round6PermissionIDErrorCodesAndNonCanonicalDeploy(t *testing.T) {
+	owner := common.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x11}, 20)...))
+	contract := common.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x22}, 20)...))
+	ownerB58 := crypto.AddressToBase58(owner)
+	contractB58 := crypto.AddressToBase58(contract)
+
+	stub := &auditHTTPStub{
+		solidStubBackend: solidStubBackend{
+			stubBackend: stubBackend{
+				triggerResult: &tronapi.TriggerResult{
+					Result:     []byte{0x01},
+					EnergyUsed: 100,
+				},
+			},
+		},
+		curBlock: types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{Number: 10, Timestamp: 1700000000000},
+			},
+		}),
+	}
+	api := tronapi.NewAPI(stub)
+	mux := http.NewServeMux()
+	api.RegisterRoutes(mux)
+
+	// 1. P2-R5-03: Permission_id parsing across proposalcreate, triggerconstantcontract, triggersmartcontract.
+	for _, tc := range []struct {
+		name     string
+		rawVal   string
+		wantCode int
+		wantPerm int32
+	}{
+		{"string_positive", `"2"`, http.StatusOK, 2},
+		{"int_positive", `3`, http.StatusOK, 3},
+		{"string_negative_ignored", `"-1"`, http.StatusOK, 0},
+		{"string_zero_ignored", `"0"`, http.StatusOK, 0},
+		{"null_rejected", `null`, http.StatusBadRequest, 0},
+		{"string_overflow_rejected", `"2147483648"`, http.StatusBadRequest, 0},
+		{"int_overflow_rejected", `2147483648`, http.StatusBadRequest, 0},
+		{"string_underflow_rejected", `"-2147483649"`, http.StatusBadRequest, 0},
+		{"non_numeric_string_rejected", `"abc"`, http.StatusBadRequest, 0},
+		{"empty_string_rejected", `""`, http.StatusBadRequest, 0},
+		{"whitespace_string_rejected", `" 2"`, http.StatusBadRequest, 0},
+		{"float_rejected", `1.5`, http.StatusBadRequest, 0},
+		{"float_whole_rejected", `1.0`, http.StatusBadRequest, 0},
+		{"bool_rejected", `true`, http.StatusBadRequest, 0},
+	} {
+		// 1a. /wallet/proposalcreate
+		stub.txByBuilder, _ = tronapi.BuildTransaction(10, bytes.Repeat([]byte{0x55}, 32), 1700000000000,
+			corepb.Transaction_Contract_ProposalCreateContract,
+			&contractpb.ProposalCreateContract{OwnerAddress: owner[:], Parameters: map[int64]int64{19: 100000}}, 0)
+		recProp := httptest.NewRecorder()
+		mux.ServeHTTP(recProp, httptest.NewRequest(http.MethodPost, "/wallet/proposalcreate", strings.NewReader(fmt.Sprintf(
+			`{"owner_address":"%s","parameters":[{"key":19,"value":100000}],"Permission_id":%s,"visible":true}`,
+			ownerB58, tc.rawVal,
+		))))
+		if recProp.Code != tc.wantCode {
+			t.Fatalf("proposalcreate Permission_id=%s status=%d, want %d (body=%s)", tc.name, recProp.Code, tc.wantCode, recProp.Body.String())
+		}
+		if tc.wantCode == http.StatusOK {
+			var resp map[string]any
+			_ = json.Unmarshal(recProp.Body.Bytes(), &resp)
+			c0 := resp["raw_data"].(map[string]any)["contract"].([]any)[0].(map[string]any)
+			gotPerm, hasPerm := c0["Permission_id"]
+			if tc.wantPerm > 0 {
+				if !hasPerm || int32(gotPerm.(float64)) != tc.wantPerm {
+					t.Fatalf("proposalcreate Permission_id=%s got=%v, want %d", tc.name, gotPerm, tc.wantPerm)
+				}
+			} else if hasPerm {
+				t.Fatalf("proposalcreate Permission_id=%s expected omitted Permission_id, got %v", tc.name, gotPerm)
+			}
+		}
+
+		// 1b. /wallet/triggerconstantcontract
+		stub.lastCallOpts = tronapi.ContractCallOptions{}
+		stub.triggerErr = nil
+		stub.triggerResult = &tronapi.TriggerResult{Result: []byte{0x01}, EnergyUsed: 50, Transaction: sampleTransferTx(owner, contract, 1)}
+		recConst := httptest.NewRecorder()
+		mux.ServeHTTP(recConst, httptest.NewRequest(http.MethodPost, "/wallet/triggerconstantcontract", strings.NewReader(fmt.Sprintf(
+			`{"owner_address":"%s","contract_address":"%s","data":"6000","Permission_id":%s,"visible":true}`,
+			ownerB58, contractB58, tc.rawVal,
+		))))
+		if recConst.Code != tc.wantCode {
+			t.Fatalf("triggerconstantcontract Permission_id=%s status=%d, want %d (body=%s)", tc.name, recConst.Code, tc.wantCode, recConst.Body.String())
+		}
+		if tc.wantCode == http.StatusOK && tc.wantPerm > 0 && stub.lastCallOpts.PermissionID != tc.wantPerm {
+			t.Fatalf("triggerconstantcontract Permission_id=%s forwarded=%d, want %d", tc.name, stub.lastCallOpts.PermissionID, tc.wantPerm)
+		}
+
+		// 1c. /wallet/triggersmartcontract
+		stub.lastCallOpts = tronapi.ContractCallOptions{}
+		stub.txByBuilder = sampleTransferTx(owner, contract, 1)
+		recSmart := httptest.NewRecorder()
+		mux.ServeHTTP(recSmart, httptest.NewRequest(http.MethodPost, "/wallet/triggersmartcontract", strings.NewReader(fmt.Sprintf(
+			`{"owner_address":"%s","contract_address":"%s","data":"6000","Permission_id":%s,"visible":true}`,
+			ownerB58, contractB58, tc.rawVal,
+		))))
+		if recSmart.Code != tc.wantCode {
+			t.Fatalf("triggersmartcontract Permission_id=%s status=%d, want %d (body=%s)", tc.name, recSmart.Code, tc.wantCode, recSmart.Body.String())
+		}
+		if tc.wantCode == http.StatusOK {
+			var resp map[string]any
+			_ = json.Unmarshal(recSmart.Body.Bytes(), &resp)
+			c0 := resp["transaction"].(map[string]any)["raw_data"].(map[string]any)["contract"].([]any)[0].(map[string]any)
+			gotPerm, hasPerm := c0["Permission_id"]
+			if tc.wantPerm > 0 {
+				if !hasPerm || int32(gotPerm.(float64)) != tc.wantPerm {
+					t.Fatalf("triggersmartcontract Permission_id=%s got=%v, want %d", tc.name, gotPerm, tc.wantPerm)
+				}
+			} else if hasPerm {
+				t.Fatalf("triggersmartcontract Permission_id=%s expected omitted Permission_id, got %v", tc.name, gotPerm)
+			}
+		}
+
+		// 1d. /wallet/unfreezeasset
+		stub.txByBuilder = sampleTransferTx(owner, contract, 1)
+		recUnf := httptest.NewRecorder()
+		mux.ServeHTTP(recUnf, httptest.NewRequest(http.MethodPost, "/wallet/unfreezeasset", strings.NewReader(fmt.Sprintf(
+			`{"owner_address":"%s","Permission_id":%s,"visible":true}`, ownerB58, tc.rawVal,
+		))))
+		if recUnf.Code != tc.wantCode {
+			t.Fatalf("unfreezeasset Permission_id=%s status=%d, want %d (body=%s)", tc.name, recUnf.Code, tc.wantCode, recUnf.Body.String())
+		}
+	}
+
+	// 2. P2-R5-02: Corrupt DP ("max_fee_limit") and typed backend errors on HTTP trigger & estimate.
+	corruptDPErr := errors.New(`load constant-call dynamic properties: dynamic property "max_fee_limit" has length 7, want 8`)
+	for _, tc := range []struct {
+		name             string
+		err              error
+		wantTriggerCode  string
+		wantEstimateCode string
+	}{
+		{"corrupt_max_fee_limit_dp", corruptDPErr, "OTHER_ERROR", "OTHER_ERROR"},
+		{"typed_validate", &tronapi.ContractValidateError{Err: errors.New("custom validate fail")}, "CONTRACT_VALIDATE_ERROR", "CONTRACT_VALIDATE_ERROR"},
+		{"typed_unexported_vm_exe", &tronapi.ContractExeError{Err: errors.New("Unknown Exception"), Msg: "Unknown Exception"}, "OTHER_ERROR", "CONTRACT_EXE_ERROR"},
+		{"typed_timeout_exe", &tronapi.ContractExeError{Err: vm.ErrAlreadyTimeOut, Msg: vm.ErrAlreadyTimeOut.Error()}, "OTHER_ERROR", "OTHER_ERROR"},
+		{"typed_revert_estimate", &tronapi.ContractExeError{Err: vm.ErrExecutionReverted, Msg: "REVERT opcode executed"}, "OTHER_ERROR", "CONTRACT_EXE_ERROR"},
+		{"replay_diverged_infra", errors.New("revert replay diverged: primary reverted but replay succeeded"), "OTHER_ERROR", "OTHER_ERROR"},
+	} {
+		if tc.name != "typed_revert_estimate" {
+			stub.triggerErr = tc.err
+			recT := httptest.NewRecorder()
+			mux.ServeHTTP(recT, httptest.NewRequest(http.MethodPost, "/wallet/triggerconstantcontract", strings.NewReader(fmt.Sprintf(
+				`{"owner_address":"%s","contract_address":"%s","data":"6000","visible":true}`, ownerB58, contractB58,
+			))))
+			var respT map[string]any
+			_ = json.Unmarshal(recT.Body.Bytes(), &respT)
+			resT := respT["result"].(map[string]any)
+			if resT["result"] != false || resT["code"] != tc.wantTriggerCode {
+				t.Fatalf("triggerconstantcontract/%s = %+v, want code=%s", tc.name, resT, tc.wantTriggerCode)
+			}
+		}
+		stub.estimateErr = tc.err
+		recE := httptest.NewRecorder()
+		mux.ServeHTTP(recE, httptest.NewRequest(http.MethodPost, "/wallet/estimateenergy", strings.NewReader(fmt.Sprintf(
+			`{"owner_address":"%s","contract_address":"%s","data":"6000","visible":true}`, ownerB58, contractB58,
+		))))
+		var respE map[string]any
+		_ = json.Unmarshal(recE.Body.Bytes(), &respE)
+		resE := respE["result"].(map[string]any)
+		if resE["result"] != false || resE["code"] != tc.wantEstimateCode {
+			t.Fatalf("estimateenergy/%s = %+v, want code=%s", tc.name, resE, tc.wantEstimateCode)
+		}
+	}
+	stub.triggerErr = nil
+	stub.estimateErr = nil
+
+	// 3. P2-R4-08: Non-canonical protobuf field order in raw_data_hex on /wallet/getsignweight & /wallet/getapprovedlist.
+	createContract := &contractpb.CreateSmartContract{
+		OwnerAddress: owner[:],
+		NewContract:  &contractpb.SmartContract{OriginAddress: owner[:], Bytecode: []byte{0x60, 0x00, 0x60, 0x00, 0xf3}},
+	}
+	paramAny, err := anypb.New(createContract)
+	if err != nil {
+		t.Fatalf("anypb.New: %v", err)
+	}
+	tcContractBytes, err := proto.Marshal(&corepb.Transaction_Contract{
+		Type:      corepb.Transaction_Contract_CreateSmartContract,
+		Parameter: paramAny,
+	})
+	if err != nil {
+		t.Fatalf("marshal Transaction_Contract: %v", err)
+	}
+	// Deliberately encode field 11 (contract) BEFORE field 1 (ref_block_bytes), field 8 (expiration), field 10 (timestamp).
+	var nonCanonicalRaw []byte
+	nonCanonicalRaw = protowire.AppendTag(nonCanonicalRaw, 11, protowire.BytesType)
+	nonCanonicalRaw = protowire.AppendBytes(nonCanonicalRaw, tcContractBytes)
+	nonCanonicalRaw = protowire.AppendTag(nonCanonicalRaw, 10, protowire.VarintType)
+	nonCanonicalRaw = protowire.AppendVarint(nonCanonicalRaw, 1700000000000)
+	nonCanonicalRaw = protowire.AppendTag(nonCanonicalRaw, 8, protowire.VarintType)
+	nonCanonicalRaw = protowire.AppendVarint(nonCanonicalRaw, 1700000060000)
+	nonCanonicalRaw = protowire.AppendTag(nonCanonicalRaw, 1, protowire.BytesType)
+	nonCanonicalRaw = protowire.AppendBytes(nonCanonicalRaw, []byte{0x00, 0x2a})
+
+	var decodedRaw corepb.TransactionRaw
+	if err := proto.Unmarshal(nonCanonicalRaw, &decodedRaw); err != nil {
+		t.Fatalf("unmarshal nonCanonicalRaw: %v", err)
+	}
+	canonicalRaw, _ := proto.Marshal(&decodedRaw)
+	nonCanonHash := sha256.Sum256(nonCanonicalRaw)
+	canonHash := sha256.Sum256(canonicalRaw)
+	if bytes.Equal(nonCanonHash[:], canonHash[:]) {
+		t.Fatalf("test setup error: non-canonical and canonical raw_data hashes unexpectedly matched")
+	}
+	wantAddrHash := common.Keccak256(append(nonCanonHash[:], owner[:]...))
+	wantContractAddr := hex.EncodeToString(append([]byte{0x41}, wantAddrHash[12:32]...))
+	wantTxID := hex.EncodeToString(nonCanonHash[:])
+	nonCanonHex := hex.EncodeToString(nonCanonicalRaw)
+
+	for _, ep := range []string{"/wallet/getsignweight", "/wallet/getapprovedlist"} {
+		for _, vis := range []bool{false, true} {
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, ep, strings.NewReader(fmt.Sprintf(
+				`{"raw_data_hex":"%s","visible":%v}`, nonCanonHex, vis,
+			))))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s non-canonical raw_data_hex status=%d body=%s", ep, rec.Code, rec.Body.String())
+			}
+			var out map[string]any
+			_ = json.Unmarshal(rec.Body.Bytes(), &out)
+			innerTx := out["transaction"].(map[string]any)["transaction"].(map[string]any)
+			if innerTx["txID"] != wantTxID || innerTx["raw_data_hex"] != nonCanonHex || innerTx["contract_address"] != wantContractAddr {
+				t.Fatalf("%s (visible=%v) non-canonical raw_data_hex = %+v, want txID=%s contract_address=%s",
+					ep, vis, innerTx, wantTxID, wantContractAddr)
+			}
+		}
 	}
 }
 

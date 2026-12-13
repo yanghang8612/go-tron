@@ -520,9 +520,9 @@ func (api *API) unfreezeAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		OwnerAddress string `json:"owner_address"`
-		PermissionID int32  `json:"Permission_id"`
-		Visible      bool   `json:"visible"`
+		OwnerAddress string               `json:"owner_address"`
+		PermissionID optionalPermissionID `json:"Permission_id"`
+		Visible      bool                 `json:"visible"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.OwnerAddress == "" {
 		http.Error(w, "owner_address required", http.StatusBadRequest)
@@ -541,8 +541,8 @@ func (api *API) unfreezeAsset(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if body.PermissionID > 0 && tx.RawData != nil && len(tx.RawData.Contract) > 0 {
-		tx.RawData.Contract[0].PermissionId = body.PermissionID
+	if permID := int32(body.PermissionID); permID > 0 && tx.RawData != nil && len(tx.RawData.Contract) > 0 {
+		tx.RawData.Contract[0].PermissionId = permID
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
 }

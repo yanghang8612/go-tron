@@ -1,6 +1,7 @@
 package tronapi
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -627,18 +628,19 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
+	// Match java-tron TriggerConstantContractServlet.java:41-72: JSON fee_limit
+	// is ignored on /wallet/triggerconstantcontract (FeeLimit stays 0).
 	var body struct {
-		OwnerAddress     string `json:"owner_address"`
-		ContractAddress  string `json:"contract_address"`
-		FunctionSelector string `json:"function_selector"`
-		Parameter        string `json:"parameter"`
-		Data             string `json:"data"`
-		CallValue        int64  `json:"call_value"`
-		CallTokenValue   int64  `json:"call_token_value"`
-		TokenID          int64  `json:"token_id"`
-		FeeLimit         int64  `json:"fee_limit"`
-		PermissionID     int32  `json:"Permission_id"`
-		Visible          bool   `json:"visible"`
+		OwnerAddress     string               `json:"owner_address"`
+		ContractAddress  string               `json:"contract_address"`
+		FunctionSelector string               `json:"function_selector"`
+		Parameter        string               `json:"parameter"`
+		Data             string               `json:"data"`
+		CallValue        int64                `json:"call_value"`
+		CallTokenValue   int64                `json:"call_token_value"`
+		TokenID          int64                `json:"token_id"`
+		PermissionID     optionalPermissionID `json:"Permission_id"`
+		Visible          bool                 `json:"visible"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "invalid request", http.StatusBadRequest)
@@ -696,8 +698,7 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		CallValue:      body.CallValue,
 		TokenID:        body.TokenID,
 		CallTokenValue: body.CallTokenValue,
-		FeeLimit:       body.FeeLimit,
-		PermissionID:   body.PermissionID,
+		PermissionID:   int32(body.PermissionID),
 	}
 
 	start := time.Now()
@@ -873,17 +874,17 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		OwnerAddress     string `json:"owner_address"`
-		ContractAddress  string `json:"contract_address"`
-		FunctionSelector string `json:"function_selector"`
-		Parameter        string `json:"parameter"`
-		Data             string `json:"data"`
-		FeeLimit         int64  `json:"fee_limit"`
-		CallValue        int64  `json:"call_value"`
-		CallTokenValue   int64  `json:"call_token_value"`
-		TokenID          int64  `json:"token_id"`
-		PermissionID     int32  `json:"Permission_id"`
-		Visible          bool   `json:"visible"`
+		OwnerAddress     string               `json:"owner_address"`
+		ContractAddress  string               `json:"contract_address"`
+		FunctionSelector string               `json:"function_selector"`
+		Parameter        string               `json:"parameter"`
+		Data             string               `json:"data"`
+		FeeLimit         int64                `json:"fee_limit"`
+		CallValue        int64                `json:"call_value"`
+		CallTokenValue   int64                `json:"call_token_value"`
+		TokenID          int64                `json:"token_id"`
+		PermissionID     optionalPermissionID `json:"Permission_id"`
+		Visible          bool                 `json:"visible"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "invalid request", http.StatusBadRequest)
@@ -921,16 +922,17 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	permID := int32(body.PermissionID)
 	callOpts := ContractCallOptions{
 		CallValue:      body.CallValue,
 		TokenID:        body.TokenID,
 		CallTokenValue: body.CallTokenValue,
 		FeeLimit:       body.FeeLimit,
-		PermissionID:   body.PermissionID,
+		PermissionID:   permID,
 	}
 	tx, triggerResult, err := api.backend.BuildTriggerContractTransactionWithOptionsContext(r.Context(), owner, contract, data, body.FeeLimit, callOpts)
-	if tx != nil && body.PermissionID > 0 && tx.GetRawData() != nil && len(tx.RawData.Contract) > 0 && tx.RawData.Contract[0].PermissionId == 0 {
-		tx.RawData.Contract[0].PermissionId = body.PermissionID
+	if tx != nil && permID > 0 && tx.GetRawData() != nil && len(tx.RawData.Contract) > 0 && tx.RawData.Contract[0].PermissionId == 0 {
+		tx.RawData.Contract[0].PermissionId = permID
 	}
 
 	isRevert := (triggerResult != nil && triggerResult.Reverted) || errors.Is(err, vm.ErrExecutionReverted)
@@ -1000,6 +1002,8 @@ func (api *API) handleEstimateEnergy(w http.ResponseWriter, r *http.Request, bou
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
+	// Match java-tron EstimateEnergyServlet.java:40-67: JSON fee_limit and
+	// Permission_id are ignored on /wallet/estimateenergy.
 	var body struct {
 		OwnerAddress     string `json:"owner_address"`
 		ContractAddress  string `json:"contract_address"`
@@ -1009,8 +1013,6 @@ func (api *API) handleEstimateEnergy(w http.ResponseWriter, r *http.Request, bou
 		CallValue        int64  `json:"call_value"`
 		CallTokenValue   int64  `json:"call_token_value"`
 		TokenID          int64  `json:"token_id"`
-		FeeLimit         int64  `json:"fee_limit"`
-		PermissionID     int32  `json:"Permission_id"`
 		Visible          bool   `json:"visible"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -1065,8 +1067,6 @@ func (api *API) handleEstimateEnergy(w http.ResponseWriter, r *http.Request, bou
 		CallValue:      body.CallValue,
 		TokenID:        body.TokenID,
 		CallTokenValue: body.CallTokenValue,
-		FeeLimit:       body.FeeLimit,
-		PermissionID:   body.PermissionID,
 	}
 	var energy int64
 	if boundFn == nil {
@@ -1103,6 +1103,37 @@ func formatHTTPResultMessage(msg string, visible bool) string {
 	return hex.EncodeToString([]byte(msg))
 }
 
+// optionalPermissionID mirrors java-tron Util.setTransactionPermissionId
+// (Util.java:537-569): accepts a JSON int32 integer or quoted int32 decimal
+// string, rejects null, floats, booleans, whitespace/non-integer strings, and
+// int32 overflow. Values <= 0 are accepted and ignored by callers.
+type optionalPermissionID int32
+
+func (p *optionalPermissionID) UnmarshalJSON(b []byte) error {
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return errors.New("invalid Permission_id")
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return errors.New("invalid Permission_id")
+		}
+		v, err := strconv.ParseInt(s, 10, 32)
+		if err != nil {
+			return errors.New("invalid Permission_id")
+		}
+		*p = optionalPermissionID(v)
+		return nil
+	}
+	v, err := strconv.ParseInt(string(trimmed), 10, 32)
+	if err != nil {
+		return errors.New("invalid Permission_id")
+	}
+	*p = optionalPermissionID(v)
+	return nil
+}
+
 // httpConstantCallErrorCode mirrors java-tron TriggerConstantContractServlet.java:74-84
 // and TriggerSmartContractServlet.java:92-102:
 // ContractValidateException (including VMActuator balance/self-transfer validation)
@@ -1112,10 +1143,12 @@ func httpConstantCallErrorCode(err error) string {
 	if err == nil {
 		return "SUCCESS"
 	}
-	if errors.Is(err, vm.ErrInsufficientBalance) {
+	var ve *ContractValidateError
+	if errors.As(err, &ve) || errors.Is(err, vm.ErrInsufficientBalance) {
 		return "CONTRACT_VALIDATE_ERROR"
 	}
-	if isVMExecutionSentinel(err) || isVMInfrastructureSentinel(err) {
+	var ce *ContractExeError
+	if errors.As(err, &ce) || isVMExecutionSentinel(err) || isVMInfrastructureSentinel(err) {
 		return "OTHER_ERROR"
 	}
 	var coded interface{ ErrorCode() int }
@@ -1137,13 +1170,15 @@ func httpEstimateEnergyErrorCode(err error) string {
 	if err == nil {
 		return "SUCCESS"
 	}
-	if errors.Is(err, vm.ErrInsufficientBalance) {
+	var ve *ContractValidateError
+	if errors.As(err, &ve) || errors.Is(err, vm.ErrInsufficientBalance) {
 		return "CONTRACT_VALIDATE_ERROR"
 	}
 	if errors.Is(err, vm.ErrAlreadyTimeOut) || isVMInfrastructureSentinel(err) {
 		return "OTHER_ERROR"
 	}
-	if isVMExecutionSentinel(err) {
+	var ce *ContractExeError
+	if errors.As(err, &ce) || isVMExecutionSentinel(err) {
 		return "CONTRACT_EXE_ERROR"
 	}
 	var coded interface{ ErrorCode() int }
@@ -1156,8 +1191,27 @@ func httpEstimateEnergyErrorCode(err error) string {
 	return "OTHER_ERROR"
 }
 
+func isInfraErrorMessage(msg string) bool {
+	return strings.Contains(msg, "dynamic property") ||
+		strings.Contains(msg, "corrupt") ||
+		strings.Contains(msg, "state root") ||
+		strings.Contains(msg, "open state") ||
+		strings.Contains(msg, "runtime code unavailable") ||
+		strings.Contains(msg, "read contract") ||
+		strings.Contains(msg, "snapshot") ||
+		strings.Contains(msg, "context canceled") ||
+		strings.Contains(msg, "context deadline exceeded") ||
+		strings.Contains(msg, "revert replay diverged") ||
+		strings.Contains(msg, "settle head state") ||
+		strings.Contains(msg, "archive history") ||
+		strings.Contains(msg, "pruned")
+}
+
 func isContractValidationErrorMessage(raw string) bool {
 	msg := strings.ToLower(raw)
+	if isInfraErrorMessage(msg) {
+		return false
+	}
 	return strings.Contains(msg, "no contract") || strings.Contains(msg, "contract not found") ||
 		strings.Contains(msg, "not a valid smart contract") || strings.Contains(msg, "smart contract is not exist") ||
 		strings.Contains(msg, "at least one of") || strings.Contains(msg, "owner_address") ||
@@ -1934,8 +1988,8 @@ func (api *API) proposalCreate(w http.ResponseWriter, r *http.Request) {
 			Key   int64 `json:"key"`
 			Value int64 `json:"value"`
 		} `json:"parameters"`
-		PermissionID int32 `json:"Permission_id"`
-		Visible      bool  `json:"visible"`
+		PermissionID optionalPermissionID `json:"Permission_id"`
+		Visible      bool                 `json:"visible"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "invalid request", http.StatusBadRequest)
@@ -1963,8 +2017,8 @@ func (api *API) proposalCreate(w http.ResponseWriter, r *http.Request) {
 		if len(orderedParams) > 0 && tx.RawData.Contract[0].Parameter != nil {
 			tx.RawData.Contract[0].Parameter.Value = encodeOrderedProposalCreateContract(owner, orderedParams)
 		}
-		if body.PermissionID > 0 {
-			tx.RawData.Contract[0].PermissionId = body.PermissionID
+		if permID := int32(body.PermissionID); permID > 0 {
+			tx.RawData.Contract[0].PermissionId = permID
 		}
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)

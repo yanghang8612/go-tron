@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -52,10 +53,11 @@ func (s *SolidityServer) GetBlock(_ context.Context, in *apipb.BlockReq) (*apipb
 	}
 	idOrNum := strings.TrimSpace(in.GetIdOrNum())
 	if idOrNum == "" || strings.EqualFold(idOrNum, "latest") {
-		return s.getSolidBlockByNumber(s.solidNum(), in.GetDetail())
+		solidNum := s.solidNum()
+		return s.getSolidBlockByNumber(solidNum, solidNum, in.GetDetail())
 	}
 	if strings.EqualFold(idOrNum, "earliest") {
-		return s.getSolidBlockByNumber(0, in.GetDetail())
+		return s.getSolidBlockByNumber(0, s.solidNum(), in.GetDetail())
 	}
 
 	if hash, hashBytes, ok, err := parseGRPCBlockID(idOrNum); ok || err != nil {
@@ -86,11 +88,11 @@ func (s *SolidityServer) GetBlock(_ context.Context, in *apipb.BlockReq) (*apipb
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "invalid block number")
 	}
-	return s.getSolidBlockByNumber(num, in.GetDetail())
+	return s.getSolidBlockByNumber(num, s.solidNum(), in.GetDetail())
 }
 
-func (s *SolidityServer) getSolidBlockByNumber(num uint64, detail bool) (*apipb.BlockExtention, error) {
-	if num > s.solidNum() {
+func (s *SolidityServer) getSolidBlockByNumber(num, solidBound uint64, detail bool) (*apipb.BlockExtention, error) {
+	if num > solidBound {
 		return nil, status.Error(codes.NotFound, "block not yet solidified")
 	}
 	block, err := s.backend.GetBlockByNumber(num)
@@ -637,14 +639,14 @@ func (s *SolidityServer) TriggerConstantContract(ctx context.Context, in *contra
 			Result: &apipb.Return{
 				Result:  false,
 				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
-				Message: []byte("owner_address is required"),
+				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("owner_address is required")),
 			},
 		}, nil
 	}
 	solidNum := s.solidNum()
 	var origDeployTxID []byte
 	if len(in.GetContractAddress()) == 0 {
-		refExt, refErr := s.getSolidBlockByNumber(solidNum, false)
+		refExt, refErr := s.getSolidBlockByNumber(solidNum, solidNum, false)
 		if refErr != nil {
 			return &apipb.TransactionExtention{
 				Result: &apipb.Return{
@@ -678,7 +680,7 @@ func (s *SolidityServer) EstimateEnergy(ctx context.Context, in *contractpb.Trig
 			Result: &apipb.Return{
 				Result:  false,
 				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
-				Message: []byte("owner_address is required"),
+				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("owner_address is required")),
 			},
 		}, nil
 	}
@@ -686,8 +688,9 @@ func (s *SolidityServer) EstimateEnergy(ctx context.Context, in *contractpb.Trig
 	contract := common.BytesToAddress(in.ContractAddress)
 	energy, err := s.backend.EstimateEnergyWithOptionsAtContext(ctx, owner, contract, in.Data, triggerCallOptionsFromPB(in, 0), s.solidNum())
 	if err != nil {
+		code := constantCallErrorCode(err)
 		return &apipb.EstimateEnergyMessage{
-			Result: &apipb.Return{Result: false, Code: constantCallErrorCode(err), Message: []byte(err.Error())},
+			Result: &apipb.Return{Result: false, Code: code, Message: formatGRPCConstantCallErrorMessage(code, err)},
 		}, nil
 	}
 	return &apipb.EstimateEnergyMessage{

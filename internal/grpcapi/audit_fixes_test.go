@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,6 +39,16 @@ func (b *panicBackend) CurrentBlock() *types.Block {
 		panic("boom from backend")
 	}
 	return b.block
+}
+
+type countingSolidTestBackend struct {
+	*solidTestBackend
+	solidNumCalls atomic.Int64
+}
+
+func (b *countingSolidTestBackend) SolidifiedBlockNum() uint64 {
+	b.solidNumCalls.Add(1)
+	return b.solidTestBackend.SolidifiedBlockNum()
 }
 
 type pqSolidityTestBackend struct {
@@ -343,30 +354,32 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 		simLogs := []*corepb.TransactionInfo_Log{{Address: contractAddr[1:], Data: []byte{0xaa}}}
 		simITxs := []*corepb.InternalTransaction{{CallerAddress: owner, TransferToAddress: contractAddr, Note: []byte("call")}}
 
-		backend := &solidTestBackend{
-			solidNum: 88,
-			testBackend: testBackend{
-				block: headBlk,
-				constantResult: &tronapi.TriggerResult{
+		backend := &countingSolidTestBackend{
+			solidTestBackend: &solidTestBackend{
+				solidNum: 88,
+				testBackend: testBackend{
+					block: headBlk,
+					constantResult: &tronapi.TriggerResult{
+						Result:               []byte{},
+						EnergyUsed:           111,
+						EnergyPenalty:        7,
+						Transaction:          simTx,
+						Logs:                 simLogs,
+						InternalTransactions: simITxs,
+					},
+					triggerTx:      proto.Clone(simTx).(*corepb.Transaction),
+					estimateEnergy: 42000,
+				},
+				constantAt: &tronapi.TriggerResult{
 					Result:               []byte{},
-					EnergyUsed:           111,
-					EnergyPenalty:        7,
-					Transaction:          simTx,
+					EnergyUsed:           222,
+					EnergyPenalty:        9,
+					Transaction:          proto.Clone(simTx).(*corepb.Transaction),
 					Logs:                 simLogs,
 					InternalTransactions: simITxs,
 				},
-				triggerTx:      proto.Clone(simTx).(*corepb.Transaction),
-				estimateEnergy: 42000,
+				estimateAt: 43000,
 			},
-			constantAt: &tronapi.TriggerResult{
-				Result:               []byte{},
-				EnergyUsed:           222,
-				EnergyPenalty:        9,
-				Transaction:          proto.Clone(simTx).(*corepb.Transaction),
-				Logs:                 simLogs,
-				InternalTransactions: simITxs,
-			},
-			estimateAt: 43000,
 		}
 		conn, _ := startLiveGRPCServer(t, backend, grpcapi.ServerOptions{})
 		wallet := apipb.NewWalletClient(conn)
@@ -512,16 +525,18 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 			}
 		}
 
-		// Non-REVERT errors: validation -> CONTRACT_VALIDATE_ERROR, real formatted VM errors -> CONTRACT_EXE_ERROR,
+		// Non-REVERT errors: validation -> CONTRACT_VALIDATE_ERROR with Java "Contract validate error : " prefix,
+		// real formatted VM errors -> CONTRACT_EXE_ERROR,
 		// and TriggerContract returns TransactionExtention (NEVER transport codes.Internal or InvalidArgument on missing owner).
 		backend.constantResult = nil
 		backend.constantAt = nil
-		backend.constantErr = errors.New("No contract or not a valid smart contract")
+		backend.constantErr = &tronapi.ContractValidateError{Err: errors.New("No contract or not a valid smart contract")}
 		wValErr, err := wallet.TriggerConstantContract(context.Background(), req)
-		if err != nil || wValErr.GetResult().GetResult() || wValErr.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR {
-			t.Fatalf("validation error = (%+v, %v), want CONTRACT_VALIDATE_ERROR", wValErr, err)
+		if err != nil || wValErr.GetResult().GetResult() || wValErr.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR ||
+			string(wValErr.GetResult().GetMessage()) != "Contract validate error : No contract or not a valid smart contract" {
+			t.Fatalf("validation error = (%+v, %v), want CONTRACT_VALIDATE_ERROR with Java prefix", wValErr, err)
 		}
-		// Missing owner returns CONTRACT_VALIDATE_ERROR envelope consistently across all 5 RPCs
+		// Missing owner returns CONTRACT_VALIDATE_ERROR envelope with Java prefix consistently across all 5 RPCs
 		// (Wallet TriggerContract/TriggerConstantContract/EstimateEnergy + Solidity TriggerConstantContract/EstimateEnergy).
 		missingOwnerReq := &contractpb.TriggerSmartContract{ContractAddress: contractAddr}
 		for _, tc := range []struct {
@@ -550,8 +565,9 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 			}},
 		} {
 			ret, err := tc.call()
-			if err != nil || ret.GetResult() || ret.GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR {
-				t.Fatalf("%s missing owner = (%+v, %v), want CONTRACT_VALIDATE_ERROR envelope", tc.name, ret, err)
+			if err != nil || ret.GetResult() || ret.GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR ||
+				!strings.HasPrefix(string(ret.GetMessage()), "Contract validate error : ") {
+				t.Fatalf("%s missing owner = (%+v, %v), want CONTRACT_VALIDATE_ERROR envelope with Java prefix", tc.name, ret, err)
 			}
 		}
 
@@ -578,8 +594,12 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 			wantCode apipb.ReturnResponseCode
 		}{
 			{"ErrInsufficientBalance", fmt.Errorf("transfer: %w", vm.ErrInsufficientBalance), apipb.Return_CONTRACT_VALIDATE_ERROR},
+			{"TypedContractValidateError", &tronapi.ContractValidateError{Err: errors.New("custom validate")}, apipb.Return_CONTRACT_VALIDATE_ERROR},
+			{"CorruptMaxFeeLimitDP", errors.New(`load constant-call dynamic properties: dynamic property "max_fee_limit" has length 7, want 8`), apipb.Return_OTHER_ERROR},
+			{"RevertReplayDiverged", errors.New("revert replay diverged: primary reverted but replay succeeded"), apipb.Return_OTHER_ERROR},
 			{"ErrTraceTimeout", vm.ErrTraceTimeout, apipb.Return_OTHER_ERROR},
 			{"ErrUnreproducibleJavaHashMapOrder", vm.ErrUnreproducibleJavaHashMapOrder, apipb.Return_OTHER_ERROR},
+			{"TypedUnexportedVMExeError", &tronapi.ContractExeError{Err: errors.New("Unknown Exception"), Msg: "Unknown Exception"}, apipb.Return_CONTRACT_EXE_ERROR},
 			{"ErrOutOfEnergy", fmt.Errorf("Not enough energy for 'PUSH1' operation executing: %w", vm.ErrOutOfEnergy), apipb.Return_CONTRACT_EXE_ERROR},
 			{"ErrInvalidOpCode", fmt.Errorf("Invalid operation code: opCode[fe]: %w", vm.ErrInvalidOpCode), apipb.Return_CONTRACT_EXE_ERROR},
 			{"ErrContractAlreadyExists", vm.ErrContractAlreadyExists, apipb.Return_CONTRACT_EXE_ERROR},
@@ -697,16 +717,21 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 		}
 		assertMatchesExpectedTriggerHash("Wallet", deployExt.GetTxid(), refBlock, tBeforeW, tAfterW)
 
+		// P3-R5-01: Solidity deployment MUST sample SolidifiedBlockNum() EXACTLY ONCE!
+		backend.solidNumCalls.Store(0)
 		tBeforeS := time.Now().UnixMilli()
 		solidDeployExt, err := solid.TriggerConstantContract(context.Background(), deployTrigReq)
 		tAfterS := time.Now().UnixMilli()
 		if err != nil || !solidDeployExt.GetResult().GetResult() {
 			t.Fatalf("Solidity deploy TriggerConstantContract = (%+v, %v)", solidDeployExt, err)
 		}
+		if gotCalls := backend.solidNumCalls.Load(); gotCalls != 1 {
+			t.Fatalf("Solidity deploy TriggerConstantContract called SolidifiedBlockNum() %d times, want 1", gotCalls)
+		}
 		assertMatchesExpectedTriggerHash("Solidity", solidDeployExt.GetTxid(), refBlock, tBeforeS, tAfterS)
 
-		// P2-R4-07: Solidity deployment when solidified ref block errors or is nil MUST fail cleanly
-		// (NEVER silently fall back to a synthetic reference-free Trigger Txid!).
+		// P2-R4-07 + P3-R5-01: Solidity deployment when solidified ref block errors, is nil, OR
+		// has nil BlockHeader/RawData MUST fail cleanly without panicking!
 		backend.blockErr = errors.New("solidified header lookup failed")
 		solidErrExt, err := solid.TriggerConstantContract(context.Background(), deployTrigReq)
 		assertEmptyFailureExt(t, "Solidity.TriggerConstantContract/ref-err", solidErrExt, err, apipb.Return_OTHER_ERROR)
@@ -714,6 +739,9 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 		backend.block = nil
 		solidNilExt, err := solid.TriggerConstantContract(context.Background(), deployTrigReq)
 		assertEmptyFailureExt(t, "Solidity.TriggerConstantContract/ref-nil", solidNilExt, err, apipb.Return_OTHER_ERROR)
+		backend.block = types.NewBlockFromPB(&corepb.Block{})
+		solidNilHdrExt, err := solid.TriggerConstantContract(context.Background(), deployTrigReq)
+		assertEmptyFailureExt(t, "Solidity.TriggerConstantContract/ref-nil-header", solidNilHdrExt, err, apipb.Return_OTHER_ERROR)
 		backend.block = refBlock
 
 		// Server-side in-flight cancellation test (Section 6): verify the gRPC server ACTUALLY
