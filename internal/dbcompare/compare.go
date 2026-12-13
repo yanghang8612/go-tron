@@ -638,7 +638,10 @@ func Compare(gtron ethdb.KeyValueStore, java *JavaStores, opts Options) (*Report
 	if err != nil {
 		return nil, fmt.Errorf("open gtron head state: %w", err)
 	}
-	dp := state.LoadDynamicProperties(gtron, statedb)
+	dp, err := state.LoadDynamicPropertiesStrict(gtron, statedb)
+	if err != nil {
+		return nil, fmt.Errorf("load gtron dynamic properties: %w", err)
+	}
 	statedb.SetDynamicProperties(dp)
 
 	if err := c.runStore("block", func() error { return c.compareBlock(gtron, java) }); err != nil {
@@ -946,7 +949,10 @@ func (c *comparer) runStore(name string, fn func() error) error {
 	if !c.storeSelected(name) {
 		return nil
 	}
-	checkpointsEnabled := c.opts.CheckpointDir != "" && !c.checkpointDisabled
+	// "properties" compares ~80 tiny keys (<0.2ms) including derived flat DB
+	// properties outside rooted state; always recompute it fresh rather than
+	// loading or saving a checkpoint.
+	checkpointsEnabled := c.opts.CheckpointDir != "" && !c.checkpointDisabled && !equalStoreName(name, "properties")
 	meta := c.checkpointMetaForStore(name)
 	if checkpointsEnabled {
 		if cp, ok, err := loadStoreCheckpoint(c.opts.CheckpointDir, name, meta); err != nil {
@@ -1253,9 +1259,12 @@ func (c *comparer) compareProperties(gtron ethdb.KeyValueStore, sdb *state.State
 		}); err != nil {
 		return err
 	}
-	rawdb.IterateDynamicProperties(gtron, func(name string, _ []byte) {
+	if err := rawdb.IterateDynamicPropertiesStrict(gtron, func(name string, _ []byte) error {
 		gtronKeys[name] = struct{}{}
-	})
+		return nil
+	}); err != nil {
+		return fmt.Errorf("iterate gtron dynamic properties: %w", err)
+	}
 	for name := range gtronKeys {
 		// block_hash_history_installed is a gtron-internal TIP-2935 installation
 		// sentinel; Java derives installation by checking contract/code presence

@@ -528,19 +528,54 @@ func TestStoreCheckpointInvalidationAndReuse(t *testing.T) {
 	})
 
 	// compareBlock must return non-absence I/O errors from java.BlockIndex.Has / Get
-	// rather than silently skipping genesis or reporting MissingJava and caching.
+	// during comparison itself (after buildCheckpointMetaBase succeeds with
+	// checkpointDisabled=false), rather than silently skipping genesis or caching.
 	t.Run("compareBlock-propagates-java-block-index-io-error", func(t *testing.T) {
-		altGtron, altJava, _ := seedCheckpointCompareFixture(t, 10, 1_700_000_000_000)
-		altJava.BlockIndex = failingKVStore{KeyValueStore: altJava.BlockIndex, err: io.ErrUnexpectedEOF}
-		opts := baseOpts
-		opts.OnlyStore = "block"
-		opts.CheckpointDir = filepath.Join(t.TempDir(), "java-io-err-cp")
-		if _, err := Compare(altGtron, altJava, opts); err == nil || !strings.Contains(err.Error(), io.ErrUnexpectedEOF.Error()) {
-			t.Fatalf("Compare(block) with failing java.BlockIndex = %v, want unexpected EOF", err)
-		}
-		if _, err := os.Stat(checkpointPath(opts.CheckpointDir, "block")); !os.IsNotExist(err) {
-			t.Fatalf("block checkpoint should not be saved on java.BlockIndex error: stat err=%v", err)
-		}
+		var zeroKey [8]byte
+		var heightKey [8]byte
+		binary.BigEndian.PutUint64(heightKey[:], 10)
+
+		t.Run("genesis-has-during-compareBlock", func(t *testing.T) {
+			altGtron, altJava, _ := seedCheckpointCompareFixture(t, 10, 1_700_000_000_000)
+			// 1st Has(zero) happens in buildCheckpointMetaBase (succeeds -> cacheable=true);
+			// 2nd Has(zero) happens inside compareBlock (injects error while target reads stay healthy).
+			altJava.BlockIndex = &targetedFailingKVStore{
+				KeyValueStore: altJava.BlockIndex,
+				failHasKey:    zeroKey[:],
+				failHasOnCall: 2,
+				err:           io.ErrUnexpectedEOF,
+			}
+			opts := baseOpts
+			opts.OnlyStore = "block"
+			opts.CheckpointDir = filepath.Join(t.TempDir(), "java-genesis-has-err-cp")
+			if _, err := Compare(altGtron, altJava, opts); err == nil || !strings.Contains(err.Error(), io.ErrUnexpectedEOF.Error()) {
+				t.Fatalf("Compare(block) with 2nd Has(zero) error = %v, want unexpected EOF", err)
+			}
+			if _, err := os.Stat(checkpointPath(opts.CheckpointDir, "block")); !os.IsNotExist(err) {
+				t.Fatalf("block checkpoint should not be saved on compareBlock Has(zero) error: stat err=%v", err)
+			}
+		})
+
+		t.Run("target-get-during-compareBlock", func(t *testing.T) {
+			altGtron, altJava, _ := seedCheckpointCompareFixture(t, 10, 1_700_000_000_000)
+			// 1st Get(heightKey) happens in buildCheckpointMetaBase (succeeds -> cacheable=true);
+			// 2nd Get(heightKey) happens inside compareBlock (injects error).
+			altJava.BlockIndex = &targetedFailingKVStore{
+				KeyValueStore: altJava.BlockIndex,
+				failGetKey:    heightKey[:],
+				failGetOnCall: 2,
+				err:           io.ErrUnexpectedEOF,
+			}
+			opts := baseOpts
+			opts.OnlyStore = "block"
+			opts.CheckpointDir = filepath.Join(t.TempDir(), "java-target-get-err-cp")
+			if _, err := Compare(altGtron, altJava, opts); err == nil || !strings.Contains(err.Error(), io.ErrUnexpectedEOF.Error()) {
+				t.Fatalf("Compare(block) with 2nd Get(height) error = %v, want unexpected EOF", err)
+			}
+			if _, err := os.Stat(checkpointPath(opts.CheckpointDir, "block")); !os.IsNotExist(err) {
+				t.Fatalf("block checkpoint should not be saved on compareBlock Get(height) error: stat err=%v", err)
+			}
+		})
 	})
 
 	// Adding duplicate physical aliases for latest_block_header_hash in java.Properties
@@ -592,19 +627,82 @@ func TestStoreCheckpointInvalidationAndReuse(t *testing.T) {
 					t.Fatalf("Compare(properties) with duplicate alias: %v", err)
 				}
 				if loadedFromCheckpoint(events, "properties") {
-					t.Fatal("stale passing properties checkpoint was reused despite duplicate latest_block_header_hash alias")
+					t.Fatal("properties must never load from checkpoint")
 				}
 				if len(rep2.Stores) != 1 || rep2.Stores[0].Different != 1 {
 					t.Fatalf("expected Different=1 for duplicate alias, got %+v diffs=%+v", rep2.Stores, rep2.Differences)
+				}
+
+				// Also verify the multi-alias JavaHeaderPropertyHash invalidates a cached store checkpoint.
+				contractCP := filepath.Join(t.TempDir(), "dup-prop-contract-cp")
+				baseGtron, baseJava, baseBlk := seedCheckpointCompareFixture(t, 10, 1_700_000_000_000)
+				rawdb.WriteDynamicProperty(baseGtron, "latest_block_header_number", heightBytes[:])
+				rawdb.WriteDynamicProperty(baseGtron, "latest_block_header_hash", baseBlk.Hash().Bytes())
+				cOpts := baseOpts
+				cOpts.OnlyStore = "contract"
+				cOpts.CheckpointDir = contractCP
+				if _, err := Compare(baseGtron, baseJava, cOpts); err != nil {
+					t.Fatalf("seed contract checkpoint: %v", err)
+				}
+				if err := baseJava.Properties.Put(tc.key, tc.value); err != nil {
+					t.Fatal(err)
+				}
+				var cEvents []ProgressEvent
+				cOpts.Progress = func(ev ProgressEvent) { cEvents = append(cEvents, ev) }
+				if _, err := Compare(baseGtron, baseJava, cOpts); err != nil {
+					t.Fatalf("re-run contract after duplicate java property alias: %v", err)
+				}
+				if loadedFromCheckpoint(cEvents, "contract") {
+					t.Fatal("cached contract checkpoint was reused despite duplicate java header hash property alias")
 				}
 			})
 		}
 	})
 
 	// Mutating only Gtron's flat latest_block_header_hash dynamic property must
-	// invalidate a cached passing properties checkpoint.
+	// invalidate a cached store checkpoint and be caught on properties.
 	t.Run("mutated-gtron-flat-header-hash-property-invalidates-checkpoint", func(t *testing.T) {
 		localCP := filepath.Join(t.TempDir(), "gtron-prop-cp")
+		altGtron, altJava, blk := seedCheckpointCompareFixture(t, 10, 1_700_000_000_000)
+		var heightBytes [8]byte
+		binary.BigEndian.PutUint64(heightBytes[:], 10)
+		rawdb.WriteDynamicProperty(altGtron, "latest_block_header_number", heightBytes[:])
+		rawdb.WriteDynamicProperty(altGtron, "latest_block_header_hash", blk.Hash().Bytes())
+
+		cOpts := baseOpts
+		cOpts.OnlyStore = "contract"
+		cOpts.CheckpointDir = localCP
+		if _, err := Compare(altGtron, altJava, cOpts); err != nil {
+			t.Fatalf("seed contract checkpoint: %v", err)
+		}
+
+		rawdb.WriteDynamicProperty(altGtron, "latest_block_header_hash", bytes.Repeat([]byte{0x77}, 32))
+		var cEvents []ProgressEvent
+		cOpts.Progress = func(ev ProgressEvent) { cEvents = append(cEvents, ev) }
+		if _, err := Compare(altGtron, altJava, cOpts); err != nil {
+			t.Fatalf("Compare(contract) after mutating gtron flat header hash: %v", err)
+		}
+		if loadedFromCheckpoint(cEvents, "contract") {
+			t.Fatal("cached contract checkpoint was reused after mutating gtron flat latest_block_header_hash")
+		}
+
+		pOpts := baseOpts
+		pOpts.OnlyStore = "properties"
+		pOpts.CheckpointDir = localCP
+		rep2, err := Compare(altGtron, altJava, pOpts)
+		if err != nil {
+			t.Fatalf("Compare(properties) after mutating gtron flat header hash: %v", err)
+		}
+		if len(rep2.Stores) != 1 || rep2.Stores[0].Different != 1 {
+			t.Fatalf("expected Different=1 after mutating gtron flat header hash, got %+v diffs=%+v", rep2.Stores, rep2.Differences)
+		}
+	})
+
+	// Mutating only Gtron's flat latest_block_header_number (or any flat derived
+	// property outside rooted state) must be caught because "properties" never
+	// loads or saves a checkpoint.
+	t.Run("properties-never-cached-catches-mutated-gtron-flat-header-number", func(t *testing.T) {
+		localCP := filepath.Join(t.TempDir(), "props-uncached-cp")
 		altGtron, altJava, blk := seedCheckpointCompareFixture(t, 10, 1_700_000_000_000)
 		var heightBytes [8]byte
 		binary.BigEndian.PutUint64(heightBytes[:], 10)
@@ -621,19 +719,61 @@ func TestStoreCheckpointInvalidationAndReuse(t *testing.T) {
 		if len(rep1.Stores) != 1 || rep1.Stores[0].Mismatches() != 0 {
 			t.Fatalf("initial properties result = %+v diffs=%+v", rep1.Stores, rep1.Differences)
 		}
+		if _, err := os.Stat(checkpointPath(localCP, "properties")); !os.IsNotExist(err) {
+			t.Fatalf("properties should never write a checkpoint file: stat err=%v", err)
+		}
 
-		rawdb.WriteDynamicProperty(altGtron, "latest_block_header_hash", bytes.Repeat([]byte{0x77}, 32))
+		// Mutate ONLY Gtron's flat latest_block_header_number (leaving canonical
+		// block and head block hash untouched so ReadGtronHead still returns 10).
+		var wrongNum [8]byte
+		binary.BigEndian.PutUint64(wrongNum[:], 9)
+		rawdb.WriteDynamicProperty(altGtron, "latest_block_header_number", wrongNum[:])
 		var events []ProgressEvent
 		opts.Progress = func(ev ProgressEvent) { events = append(events, ev) }
 		rep2, err := Compare(altGtron, altJava, opts)
 		if err != nil {
-			t.Fatalf("Compare(properties) after mutating gtron flat header hash: %v", err)
+			t.Fatalf("Compare(properties) after mutating gtron flat header number: %v", err)
 		}
 		if loadedFromCheckpoint(events, "properties") {
-			t.Fatal("stale passing properties checkpoint was reused after mutating gtron flat latest_block_header_hash")
+			t.Fatal("properties must never load from checkpoint")
 		}
 		if len(rep2.Stores) != 1 || rep2.Stores[0].Different != 1 {
-			t.Fatalf("expected Different=1 after mutating gtron flat header hash, got %+v diffs=%+v", rep2.Stores, rep2.Differences)
+			t.Fatalf("expected Different=1 after mutating gtron flat header number, got %+v diffs=%+v", rep2.Stores, rep2.Differences)
+		}
+	})
+
+	// Compare must propagate strict iterator errors from BOTH
+	// state.LoadDynamicPropertiesStrict (1st dp- scan) AND
+	// rawdb.IterateDynamicPropertiesStrict inside compareProperties (2nd dp- scan).
+	t.Run("compareProperties-propagates-dynamic-property-iterator-error", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			failOnCall int
+			wantSub    string
+		}{
+			{name: "load-dynamic-properties-strict", failOnCall: 1, wantSub: "load gtron dynamic properties"},
+			{name: "iterate-dynamic-properties-strict-in-compareProperties", failOnCall: 2, wantSub: "iterate gtron dynamic properties"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				altGtron, altJava, blk := seedCheckpointCompareFixture(t, 10, 1_700_000_000_000)
+				var heightBytes [8]byte
+				binary.BigEndian.PutUint64(heightBytes[:], 10)
+				rawdb.WriteDynamicProperty(altGtron, "latest_block_header_number", heightBytes[:])
+				rawdb.WriteDynamicProperty(altGtron, "latest_block_header_hash", blk.Hash().Bytes())
+
+				errGtron := &failingDynPropIterKVStore{
+					KeyValueStore: altGtron,
+					failOnCall:    tc.failOnCall,
+					err:           io.ErrUnexpectedEOF,
+				}
+				opts := baseOpts
+				opts.OnlyStore = "properties"
+				opts.CheckpointDir = ""
+				_, err := Compare(errGtron, altJava, opts)
+				if err == nil || !strings.Contains(err.Error(), tc.wantSub) || !strings.Contains(err.Error(), io.ErrUnexpectedEOF.Error()) {
+					t.Fatalf("Compare(properties) error = %v, want %q + unexpected EOF", err, tc.wantSub)
+				}
+			})
 		}
 	})
 
@@ -967,15 +1107,60 @@ func (r failingBlockAncientReader) HasAncient(kind string, _ uint64) (bool, erro
 	return false, nil
 }
 
-type failingKVStore struct {
+type targetedFailingKVStore struct {
 	ethdb.KeyValueStore
+	failHasKey    []byte
+	failHasOnCall int
+	hasCalls      int
+	failGetKey    []byte
+	failGetOnCall int
+	getCalls      int
+	err           error
+}
+
+func (f *targetedFailingKVStore) Has(key []byte) (bool, error) {
+	if len(f.failHasKey) > 0 && bytes.Equal(key, f.failHasKey) {
+		f.hasCalls++
+		if f.hasCalls == f.failHasOnCall {
+			return false, f.err
+		}
+	}
+	return f.KeyValueStore.Has(key)
+}
+
+func (f *targetedFailingKVStore) Get(key []byte) ([]byte, error) {
+	if len(f.failGetKey) > 0 && bytes.Equal(key, f.failGetKey) {
+		f.getCalls++
+		if f.getCalls == f.failGetOnCall {
+			return nil, f.err
+		}
+	}
+	return f.KeyValueStore.Get(key)
+}
+
+type failingDynPropIterKVStore struct {
+	ethdb.KeyValueStore
+	failOnCall int
+	calls      int
+	err        error
+}
+
+func (f *failingDynPropIterKVStore) NewIterator(prefix []byte, start []byte) ethdb.Iterator {
+	if string(prefix) == "dp-" {
+		f.calls++
+		if f.failOnCall == 0 || f.calls == f.failOnCall {
+			return failingIterator{err: f.err}
+		}
+	}
+	return f.KeyValueStore.NewIterator(prefix, start)
+}
+
+type failingIterator struct {
 	err error
 }
 
-func (f failingKVStore) Has([]byte) (bool, error) {
-	return false, f.err
-}
-
-func (f failingKVStore) Get([]byte) ([]byte, error) {
-	return nil, f.err
-}
+func (f failingIterator) Next() bool    { return false }
+func (f failingIterator) Error() error  { return f.err }
+func (f failingIterator) Key() []byte   { return nil }
+func (f failingIterator) Value() []byte { return nil }
+func (f failingIterator) Release()      {}
