@@ -3,6 +3,7 @@ package tronapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sort"
 
 	"github.com/tronprotocol/go-tron/common"
@@ -171,6 +172,10 @@ type TriggerResult struct {
 	InternalTransactions []*corepb.InternalTransaction `json:"internal_transactions,omitempty"`
 }
 
+// ErrDataWordOverflow mirrors java-tron DataWord.java:90-92 when a raw caller
+// or origin address exceeds 32 bytes.
+var ErrDataWordOverflow = errors.New("Data word can't exceed 32 bytes")
+
 // ContractCallOptions carries optional TRX value, TRC10 token transfer, and
 // fee/energy-limit overrides for smart-contract simulation and transaction
 // building.
@@ -183,6 +188,7 @@ type ContractCallOptions struct {
 	PermissionID            int32
 	InvalidOwnerAddress     bool   // caller supplied raw owner_address bytes failing DecodeUtil.addressValid
 	NonEmptyContractAddress bool   // caller supplied non-empty raw contract_address bytes (never treat zero as creation)
+	HasRawOwnerAddress      bool   // caller explicitly supplied raw owner_address bytes (distinguishes empty []byte{} from omitted option)
 	RawOwnerAddress         []byte // optional raw owner_address bytes preserved in unsigned/zero-value tx serialization
 }
 

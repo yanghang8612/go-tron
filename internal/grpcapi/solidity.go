@@ -764,7 +764,7 @@ func (s *SolidityServer) GetBrokerageInfo(_ context.Context, in *apipb.BytesMess
 // ── Contract execution ─────────────────────────────────────────────────────────
 
 func (s *SolidityServer) TriggerConstantContract(ctx context.Context, in *contractpb.TriggerSmartContract) (*apipb.TransactionExtention, error) {
-	if in == nil || len(in.OwnerAddress) == 0 {
+	if in == nil {
 		return &apipb.TransactionExtention{
 			Result: &apipb.Return{
 				Result:  false,
@@ -780,6 +780,15 @@ func (s *SolidityServer) TriggerConstantContract(ctx context.Context, in *contra
 				Result:  false,
 				Code:    apipb.Return_OTHER_ERROR,
 				Message: []byte(err.Error()),
+			},
+		}, nil
+	}
+	if len(in.ContractAddress) == 0 && len(in.Data) == 0 {
+		return &apipb.TransactionExtention{
+			Result: &apipb.Return{
+				Result:  false,
+				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
+				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("At least one of contract_address and data must be set.")),
 			},
 		}, nil
 	}
@@ -823,7 +832,7 @@ func (s *SolidityServer) TriggerConstantContract(ctx context.Context, in *contra
 }
 
 func (s *SolidityServer) EstimateEnergy(ctx context.Context, in *contractpb.TriggerSmartContract) (*apipb.EstimateEnergyMessage, error) {
-	if in == nil || len(in.OwnerAddress) == 0 {
+	if in == nil {
 		return &apipb.EstimateEnergyMessage{
 			Result: &apipb.Return{
 				Result:  false,
@@ -839,6 +848,15 @@ func (s *SolidityServer) EstimateEnergy(ctx context.Context, in *contractpb.Trig
 				Result:  false,
 				Code:    apipb.Return_OTHER_ERROR,
 				Message: []byte(err.Error()),
+			},
+		}, nil
+	}
+	if len(in.ContractAddress) == 0 && len(in.Data) == 0 {
+		return &apipb.EstimateEnergyMessage{
+			Result: &apipb.Return{
+				Result:  false,
+				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
+				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("At least one of contract_address and data must be set.")),
 			},
 		}, nil
 	}

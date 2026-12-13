@@ -1665,11 +1665,12 @@ func isValidRawTronAddress(raw []byte) bool {
 func triggerCallOptionsWithRawAddresses(in *contractpb.TriggerSmartContract, feeLimit int64) tronapi.ContractCallOptions {
 	opts := triggerCallOptionsFromPB(in, feeLimit)
 	if in != nil {
+		opts.HasRawOwnerAddress = true
 		if len(in.OwnerAddress) > 0 {
 			opts.RawOwnerAddress = append([]byte(nil), in.OwnerAddress...)
-			if !isValidRawTronAddress(in.OwnerAddress) {
-				opts.InvalidOwnerAddress = true
-			}
+		}
+		if !isValidRawTronAddress(in.OwnerAddress) {
+			opts.InvalidOwnerAddress = true
 		}
 		if len(in.ContractAddress) > 0 {
 			opts.NonEmptyContractAddress = true
@@ -1965,7 +1966,7 @@ func buildTriggerConstantExtention(in *contractpb.TriggerSmartContract, headBloc
 
 // TriggerContract builds a smart-contract trigger transaction (with simulation).
 func (s *Server) TriggerContract(ctx context.Context, in *contractpb.TriggerSmartContract) (*apipb.TransactionExtention, error) {
-	if in == nil || len(in.OwnerAddress) == 0 {
+	if in == nil {
 		return &apipb.TransactionExtention{
 			Result: &apipb.Return{
 				Result:  false,
@@ -1974,7 +1975,7 @@ func (s *Server) TriggerContract(ctx context.Context, in *contractpb.TriggerSmar
 			},
 		}, nil
 	}
-	if len(in.ContractAddress) > 0 && !isValidRawTronAddress(in.ContractAddress) {
+	if !isValidRawTronAddress(in.ContractAddress) {
 		return &apipb.TransactionExtention{
 			Result: &apipb.Return{
 				Result:  false,
@@ -2032,12 +2033,21 @@ func (s *Server) TriggerContract(ctx context.Context, in *contractpb.TriggerSmar
 
 // TriggerConstantContract simulates a smart-contract call (read-only).
 func (s *Server) TriggerConstantContract(ctx context.Context, in *contractpb.TriggerSmartContract) (*apipb.TransactionExtention, error) {
-	if in == nil || len(in.OwnerAddress) == 0 {
+	if in == nil {
 		return &apipb.TransactionExtention{
 			Result: &apipb.Return{
 				Result:  false,
 				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
 				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("owner_address is required")),
+			},
+		}, nil
+	}
+	if len(in.ContractAddress) == 0 && len(in.Data) == 0 {
+		return &apipb.TransactionExtention{
+			Result: &apipb.Return{
+				Result:  false,
+				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
+				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("At least one of contract_address and data must be set.")),
 			},
 		}, nil
 	}
@@ -2069,13 +2079,23 @@ func (s *Server) TriggerConstantContract(ctx context.Context, in *contractpb.Tri
 
 // EstimateEnergy estimates the energy required for a smart-contract call.
 func (s *Server) EstimateEnergy(ctx context.Context, in *contractpb.TriggerSmartContract) (*apipb.EstimateEnergyMessage, error) {
-	if in == nil || len(in.OwnerAddress) == 0 {
+	if in == nil {
 		return &apipb.EstimateEnergyMessage{
 			Result: &apipb.Return{
 				Result:  false,
 				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
 				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("owner_address is required")),
 			},
+		}, nil
+	}
+	if len(in.ContractAddress) == 0 && len(in.Data) == 0 {
+		return &apipb.EstimateEnergyMessage{
+			Result: &apipb.Return{
+				Result:  false,
+				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
+				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("At least one of contract_address and data must be set.")),
+			},
+			EnergyRequired: 0,
 		}, nil
 	}
 	if len(in.ContractAddress) > 0 && !isValidRawTronAddress(in.ContractAddress) {

@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
@@ -645,66 +647,11 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 	//     missing-contract / simulation failures take precedence over invalid
 	//     Permission_id or extra_data, and return Java's HTTP 200 OTHER_ERROR
 	//     envelope on JSON parse or post-simulation conversion failures.
-	req, parseErr := decodeHTTPTriggerRequest(rawBody, false)
+	start := time.Now()
+	req, visible, parseErr := decodeHTTPTriggerRequest(rawBody, false)
 	if parseErr != nil {
-		writeHTTPTriggerOtherError(w, detectVisibleFlagBestEffort(rawBody), parseErr)
+		writeHTTPTriggerOtherErrorWithResult(w, visible, parseErr, nil, time.Since(start).Microseconds(), true)
 		return
-	}
-
-	owner, rawOwner, ownerValid, err := parseHTTPTriggerAddress(req.ownerAddress, req.visible)
-	if err != nil {
-		httpFieldErr(w, "owner_address", err)
-		return
-	}
-	var (
-		contract         common.Address
-		nonEmptyContract bool
-	)
-	if strings.TrimSpace(req.contractAddress) != "" {
-		cAddr, rawContract, cValid, cErr := parseHTTPTriggerAddress(req.contractAddress, req.visible)
-		if cErr != nil {
-			httpFieldErr(w, "contract_address", cErr)
-			return
-		}
-		if len(rawContract) > 0 {
-			nonEmptyContract = true
-			if cValid {
-				contract = cAddr
-			}
-		}
-	} else {
-		if strings.TrimSpace(req.data) == "" {
-			httpFieldErr(w, "contract_address", errors.New("At least one of contract_address and data must be set."))
-			return
-		}
-		if strings.TrimSpace(req.functionSelector) != "" {
-			httpFieldErr(w, "function_selector", errors.New("While trying to deploy, function_selector and data can not be both set."))
-			return
-		}
-	}
-
-	// Build calldata matching java-tron TriggerConstantContractServlet.java:54-61:
-	// parse explicit hex data first, then apply function_selector + parameter if set.
-	var data []byte
-	if req.data != "" {
-		data, err = parseBytes(req.data, false)
-		if err != nil {
-			httpFieldErr(w, "data", err)
-			return
-		}
-	}
-	if req.functionSelector != "" {
-		// Hash the function selector to get the 4-byte selector
-		selectorHash := common.Keccak256([]byte(req.functionSelector))
-		data = selectorHash[:4]
-		if req.parameter != "" {
-			paramBytes, err := parseBytes(req.parameter, false)
-			if err != nil {
-				httpFieldErr(w, "parameter", err)
-				return
-			}
-			data = append(data, paramBytes...)
-		}
 	}
 
 	var (
@@ -712,47 +659,48 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		permErr error
 	)
 	if req.hasPermissionID {
-		permID, permErr = parsePermissionIDRaw(req.rawPermissionID)
+		permID, permErr = parseJavaPermissionIDNode(req.jsonObj)
 	}
 	callOpts := ContractCallOptions{
 		CallValue:               req.callValue,
 		TokenID:                 req.tokenID,
 		CallTokenValue:          req.callTokenValue,
-		InvalidOwnerAddress:     !ownerValid,
-		NonEmptyContractAddress: nonEmptyContract,
-		RawOwnerAddress:         rawOwner,
+		InvalidOwnerAddress:     !req.ownerValid,
+		NonEmptyContractAddress: req.nonEmptyContract,
+		HasRawOwnerAddress:      req.hasOwner,
+		RawOwnerAddress:         req.rawOwner,
 	}
 	if permErr == nil {
 		callOpts.PermissionID = permID
 	}
 
-	start := time.Now()
 	var result *TriggerResult
 	if boundFn == nil {
-		result, err = api.backend.TriggerConstantContractWithOptionsContext(r.Context(), owner, contract, data, callOpts)
+		result, err = api.backend.TriggerConstantContractWithOptionsContext(r.Context(), req.owner, req.contract, req.data, callOpts)
 	} else {
 		blockNum, ok := resolveBound(w, boundFn)
 		if !ok {
 			return
 		}
-		result, err = api.backend.TriggerConstantContractWithOptionsAtContext(r.Context(), owner, contract, data, callOpts, blockNum)
+		result, err = api.backend.TriggerConstantContractWithOptionsAtContext(r.Context(), req.owner, req.contract, req.data, callOpts, blockNum)
 	}
 
 	var infraErr *ContractInfraError
 	isRevert := !errors.As(err, &infraErr) && ((result != nil && result.Reverted) || errors.Is(err, vm.ErrExecutionReverted))
 	if err == nil || isRevert {
-		// Match java-tron TriggerConstantContractServlet.java:70-71: apply
-		// Permission_id and extra_data strictly AFTER simulation succeeds/reverts.
+		// Match java-tron TriggerConstantContractServlet.java:66-86: apply
+		// Permission_id and extra_data strictly AFTER simulation succeeds/reverts,
+		// preserving already-populated execution fields on conversion failure.
 		if req.hasPermissionID && permErr != nil {
-			writeHTTPTriggerOtherError(w, req.visible, permErr)
+			writeHTTPTriggerOtherErrorWithResult(w, req.visible, permErr, result, time.Since(start).Microseconds(), true)
 			return
 		}
 		var extraDataBytes []byte
 		if req.hasExtraData {
 			var edErr error
-			extraDataBytes, edErr = parseJavaExtraDataBytes(req.rawExtraData, req.visible)
+			extraDataBytes, edErr = parseJavaExtraDataNode(req.jsonObj, req.visible)
 			if edErr != nil {
-				writeHTTPTriggerOtherError(w, req.visible, edErr)
+				writeHTTPTriggerOtherErrorWithResult(w, req.visible, edErr, result, time.Since(start).Microseconds(), true)
 				return
 			}
 		}
@@ -771,11 +719,7 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 			"execution_time_us": time.Since(start).Microseconds(),
 		}
 		if result != nil {
-			resp["energy_used"] = result.EnergyUsed
-			if result.EnergyPenalty != 0 {
-				resp["energy_penalty"] = result.EnergyPenalty
-			}
-			resp["constant_result"] = []string{hex.EncodeToString(result.Result)}
+			populateHTTPTriggerResultFields(w, resp, result, req.visible)
 			if result.Transaction != nil {
 				txOut := result.Transaction
 				needClone := len(extraDataBytes) > 0 || (permID > 0 && txOut.GetRawData() != nil && len(txOut.RawData.Contract) > 0 && txOut.RawData.Contract[0].PermissionId == 0)
@@ -797,22 +741,6 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 				txResult["visible"] = req.visible
 				resp["transaction"] = txResult
 			}
-			if len(result.Logs) > 0 {
-				logs := make([]map[string]interface{}, len(result.Logs))
-				opts := responseTronJSON(w).withVisible(req.visible)
-				for i, l := range result.Logs {
-					logs[i] = opts.marshalMessage(l.ProtoReflect())
-				}
-				resp["logs"] = logs
-			}
-			if len(result.InternalTransactions) > 0 {
-				itxs := make([]map[string]interface{}, len(result.InternalTransactions))
-				opts := responseTronJSON(w).withVisible(req.visible)
-				for i, it := range result.InternalTransactions {
-					itxs[i] = opts.marshalMessage(it.ProtoReflect())
-				}
-				resp["internal_transactions"] = itxs
-			}
 		}
 		jsonData, _ := json.Marshal(resp)
 		w.Header().Set("Content-Type", "application/json")
@@ -820,8 +748,9 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	// Match java-tron JsonFormat.java:104-110,171-203: Return.result is proto3
+	// default false and omitted on error responses.
 	resultField := map[string]interface{}{
-		"result":  false,
 		"code":    httpConstantCallErrorCode(err),
 		"message": formatHTTPResultMessage(formatHTTPTriggerErrorMessage(err), req.visible),
 	}
@@ -942,44 +871,10 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 		writeReadBodyError(w, err)
 		return
 	}
-	req, parseErr := decodeHTTPTriggerRequest(rawBody, true)
+	req, visible, parseErr := decodeHTTPTriggerRequest(rawBody, true)
 	if parseErr != nil {
-		writeHTTPTriggerOtherError(w, detectVisibleFlagBestEffort(rawBody), parseErr)
+		writeHTTPTriggerOtherError(w, visible, parseErr)
 		return
-	}
-	owner, rawOwner, ownerValid, err := parseHTTPTriggerAddress(req.ownerAddress, req.visible)
-	if err != nil {
-		httpFieldErr(w, "owner_address", err)
-		return
-	}
-	contract, rawContract, contractValid, err := parseHTTPTriggerAddress(req.contractAddress, req.visible)
-	if err != nil {
-		httpFieldErr(w, "contract_address", err)
-		return
-	}
-	if !contractValid {
-		contract = common.Address{}
-	}
-
-	var data []byte
-	if req.data != "" {
-		data, err = parseBytes(req.data, false)
-		if err != nil {
-			httpFieldErr(w, "data", err)
-			return
-		}
-	}
-	if req.functionSelector != "" {
-		selectorHash := common.Keccak256([]byte(req.functionSelector))
-		data = selectorHash[:4]
-		if req.parameter != "" {
-			paramBytes, err := parseBytes(req.parameter, false)
-			if err != nil {
-				httpFieldErr(w, "parameter", err)
-				return
-			}
-			data = append(data, paramBytes...)
-		}
 	}
 
 	var (
@@ -987,27 +882,28 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 		permErr error
 	)
 	if req.hasPermissionID {
-		permID, permErr = parsePermissionIDRaw(req.rawPermissionID)
+		permID, permErr = parseJavaPermissionIDNode(req.jsonObj)
 	}
 	callOpts := ContractCallOptions{
 		CallValue:               req.callValue,
 		TokenID:                 req.tokenID,
 		CallTokenValue:          req.callTokenValue,
 		FeeLimit:                req.feeLimit,
-		InvalidOwnerAddress:     !ownerValid,
-		NonEmptyContractAddress: len(rawContract) > 0,
-		RawOwnerAddress:         rawOwner,
+		InvalidOwnerAddress:     !req.ownerValid,
+		NonEmptyContractAddress: req.nonEmptyContract,
+		HasRawOwnerAddress:      req.hasOwner,
+		RawOwnerAddress:         req.rawOwner,
 	}
 	if permErr == nil {
 		callOpts.PermissionID = permID
 	}
-	tx, triggerResult, err := api.backend.BuildTriggerContractTransactionWithOptionsContext(r.Context(), owner, contract, data, req.feeLimit, callOpts)
+	tx, triggerResult, err := api.backend.BuildTriggerContractTransactionWithOptionsContext(r.Context(), req.owner, req.contract, req.data, req.feeLimit, callOpts)
 
 	var infraErr *ContractInfraError
 	isRevert := !errors.As(err, &infraErr) && ((triggerResult != nil && triggerResult.Reverted) || errors.Is(err, vm.ErrExecutionReverted))
 	if err == nil || isRevert {
 		if req.hasPermissionID && permErr != nil {
-			writeHTTPTriggerOtherError(w, req.visible, permErr)
+			writeHTTPTriggerOtherErrorWithResult(w, req.visible, permErr, triggerResult, 0, false)
 			return
 		}
 		resultField := map[string]interface{}{
@@ -1036,27 +932,7 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 			resp["transaction"] = txResult
 		}
 		if triggerResult != nil {
-			resp["energy_used"] = triggerResult.EnergyUsed
-			if triggerResult.EnergyPenalty != 0 {
-				resp["energy_penalty"] = triggerResult.EnergyPenalty
-			}
-			resp["constant_result"] = []string{hex.EncodeToString(triggerResult.Result)}
-			if len(triggerResult.Logs) > 0 {
-				logs := make([]map[string]interface{}, len(triggerResult.Logs))
-				opts := responseTronJSON(w).withVisible(req.visible)
-				for i, l := range triggerResult.Logs {
-					logs[i] = opts.marshalMessage(l.ProtoReflect())
-				}
-				resp["logs"] = logs
-			}
-			if len(triggerResult.InternalTransactions) > 0 {
-				itxs := make([]map[string]interface{}, len(triggerResult.InternalTransactions))
-				opts := responseTronJSON(w).withVisible(req.visible)
-				for i, it := range triggerResult.InternalTransactions {
-					itxs[i] = opts.marshalMessage(it.ProtoReflect())
-				}
-				resp["internal_transactions"] = itxs
-			}
+			populateHTTPTriggerResultFields(w, resp, triggerResult, req.visible)
 		}
 		jsonData, _ := json.Marshal(resp)
 		w.Header().Set("Content-Type", "application/json")
@@ -1065,7 +941,6 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resultField := map[string]interface{}{
-		"result":  false,
 		"code":    httpConstantCallErrorCode(err),
 		"message": formatHTTPResultMessage(formatHTTPTriggerErrorMessage(err), req.visible),
 	}
@@ -1092,98 +967,50 @@ func (api *API) handleEstimateEnergy(w http.ResponseWriter, r *http.Request, bou
 		writeReadBodyError(w, err)
 		return
 	}
-	// Match java-tron EstimateEnergyServlet.java:40-82: run Java JsonFormat
-	// first-pass scanner (rejecting bare floats like "fee_limit":420.0, escaped
-	// keys, non-identifier keys, empty unknown collections, depth > 20, trailing
-	// tokens), ignore fee_limit & Permission_id values, and emit HTTP 200
-	// OTHER_ERROR envelope on parse failures.
-	req, parseErr := decodeHTTPTriggerRequest(rawBody, false)
+	// Match java-tron EstimateEnergyServlet.java:38-82: Jackson parse +
+	// Util.getVisiblePost + Util.validateParameter + JsonFormat.merge +
+	// Util.parseMethod, ignoring fee_limit & Permission_id values, and emitting
+	// HTTP 200 OTHER_ERROR envelope (without default "result":false) on errors.
+	req, visible, parseErr := decodeHTTPTriggerRequest(rawBody, false)
 	if parseErr != nil {
-		writeHTTPTriggerOtherError(w, detectVisibleFlagBestEffort(rawBody), parseErr)
+		writeHTTPTriggerOtherError(w, visible, parseErr)
 		return
-	}
-	owner, rawOwner, ownerValid, err := parseHTTPTriggerAddress(req.ownerAddress, req.visible)
-	if err != nil {
-		httpFieldErr(w, "owner_address", err)
-		return
-	}
-	var (
-		contract         common.Address
-		nonEmptyContract bool
-	)
-	if strings.TrimSpace(req.contractAddress) != "" {
-		cAddr, rawContract, cValid, cErr := parseHTTPTriggerAddress(req.contractAddress, req.visible)
-		if cErr != nil {
-			httpFieldErr(w, "contract_address", cErr)
-			return
-		}
-		if len(rawContract) > 0 {
-			nonEmptyContract = true
-			if cValid {
-				contract = cAddr
-			}
-		}
-	} else {
-		if strings.TrimSpace(req.data) == "" {
-			httpFieldErr(w, "contract_address", errors.New("At least one of contract_address and data must be set."))
-			return
-		}
-		if strings.TrimSpace(req.functionSelector) != "" {
-			httpFieldErr(w, "function_selector", errors.New("While trying to deploy, function_selector and data can not be both set."))
-			return
-		}
-	}
-
-	var data []byte
-	if req.data != "" {
-		data, err = parseBytes(req.data, false)
-		if err != nil {
-			httpFieldErr(w, "data", err)
-			return
-		}
-	}
-	if req.functionSelector != "" {
-		selectorHash := common.Keccak256([]byte(req.functionSelector))
-		data = selectorHash[:4]
-		if req.parameter != "" {
-			paramBytes, err := parseBytes(req.parameter, false)
-			if err != nil {
-				httpFieldErr(w, "parameter", err)
-				return
-			}
-			data = append(data, paramBytes...)
-		}
 	}
 
 	callOpts := ContractCallOptions{
 		CallValue:               req.callValue,
 		TokenID:                 req.tokenID,
 		CallTokenValue:          req.callTokenValue,
-		InvalidOwnerAddress:     !ownerValid,
-		NonEmptyContractAddress: nonEmptyContract,
-		RawOwnerAddress:         rawOwner,
+		InvalidOwnerAddress:     !req.ownerValid,
+		NonEmptyContractAddress: req.nonEmptyContract,
+		HasRawOwnerAddress:      req.hasOwner,
+		RawOwnerAddress:         req.rawOwner,
 	}
 	var energy int64
 	if boundFn == nil {
-		energy, err = api.backend.EstimateEnergyWithOptionsContext(r.Context(), owner, contract, data, callOpts)
+		energy, err = api.backend.EstimateEnergyWithOptionsContext(r.Context(), req.owner, req.contract, req.data, callOpts)
 	} else {
 		blockNum, ok := resolveBound(w, boundFn)
 		if !ok {
 			return
 		}
-		energy, err = api.backend.EstimateEnergyWithOptionsAtContext(r.Context(), owner, contract, data, callOpts, blockNum)
+		energy, err = api.backend.EstimateEnergyWithOptionsAtContext(r.Context(), req.owner, req.contract, req.data, callOpts, blockNum)
 	}
-	resp := map[string]interface{}{
-		"result": map[string]interface{}{
-			"result": err == nil,
-		},
-	}
+	var resp map[string]interface{}
 	if err == nil {
-		resp["energy_required"] = energy
+		resp = map[string]interface{}{
+			"result": map[string]interface{}{
+				"result": true,
+			},
+			"energy_required": energy,
+		}
 	} else {
-		resultMap := resp["result"].(map[string]interface{})
-		resultMap["code"] = httpEstimateEnergyErrorCode(err)
-		resultMap["message"] = formatHTTPResultMessage(FormatEstimateEnergyErrorMessage(err), req.visible)
+		resp = map[string]interface{}{
+			"result": map[string]interface{}{
+				"code":    httpEstimateEnergyErrorCode(err),
+				"message": formatHTTPResultMessage(FormatEstimateEnergyErrorMessage(err), req.visible),
+			},
+		}
 	}
 
 	jsonData, _ := json.Marshal(resp)
@@ -1197,18 +1024,6 @@ func formatHTTPResultMessage(msg string, visible bool) string {
 	}
 	return hex.EncodeToString([]byte(msg))
 }
-
-// jsonInt64 mirrors java-tron TriggerSmartContractServlet.java:62-77:
-//   - Bare JSON numbers pass through JsonFormat.handleMissingField -> consumeInt64(),
-//     so bare decimals/exponents (420.0, 4.2e2) are rejected and only exact int64
-//     integer tokens are accepted.
-//   - Quoted JSON strings pass through Util.getJsonLongValue -> FastJSON
-//     TypeUtils.castToBigDecimal + BigDecimal.longValueExact() with a 64 UTF-16
-//     code-unit limit (accepting "", "null", commas "4,200", BMP Unicode digits
-//     "４２０", exact decimals/exponents "420.0"/"4.2e2", and validating int32
-//     exponent/scale bounds even on zero mantissas like "0e2147483648").
-//   - Explicit JSON null yields 0.
-type jsonInt64 int64
 
 const maxJavaJSONIntValueLen = 64
 
@@ -1339,37 +1154,6 @@ func parseJavaFeeLimitString(s string) (int64, error) {
 	return num.Int64(), nil
 }
 
-func (v *jsonInt64) UnmarshalJSON(b []byte) error {
-	trimmed := bytes.TrimSpace(b)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		*v = 0
-		return nil
-	}
-	if trimmed[0] == '"' {
-		var s string
-		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return errors.New("invalid integer field")
-		}
-		n, err := parseJavaFeeLimitString(s)
-		if err != nil {
-			return err
-		}
-		*v = jsonInt64(n)
-		return nil
-	}
-	// Bare JSON numbers reach JsonFormat.handleMissingField -> consumeInt64(),
-	// rejecting bare decimals (420.0) and exponents (4.2e2).
-	if len(trimmed) > maxJavaJSONIntValueLen {
-		return errors.New("invalid integer field")
-	}
-	n, err := strconv.ParseInt(string(trimmed), 10, 64)
-	if err != nil {
-		return errors.New("invalid integer field")
-	}
-	*v = jsonInt64(n)
-	return nil
-}
-
 // javaDecimalDigit returns the base-10 value of any BMP ASCII or Unicode Nd
 // digit (matching Java Character.digit(char, 10) used by Integer.parseInt,
 // which iterates UTF-16 char values and rejects supplementary-plane digits).
@@ -1433,510 +1217,1480 @@ func parseJavaInt32(s string) (int32, error) {
 }
 
 const (
-	maxJavaJSONDepth  = 20      // java-tron Constant.MAX_NESTING_DEPTH
-	maxJavaJSONTokens = 100_000 // java-tron Constant.MAX_JSON_TOKEN_COUNT
+	maxJavaJSONDepth     = 20      // java-tron Constant.MAX_NESTING_DEPTH
+	maxJavaJSONTokens    = 100_000 // java-tron Constant.MAX_JSON_TOKEN_COUNT
+	maxJavaJSONIntTokLen = 256     // java-tron JsonFormat.MAX_INTEGER_TOKEN_LENGTH
 )
 
-type javaJSONFirstPassScanner struct {
-	src    []byte
-	pos    int
-	tokens int
+type javaHTTPException struct {
+	className string
+	msg       string
+	business  bool // true => Util.BUSINESS_ERROR_TYPES (exposed verbatim by Util.processError)
 }
 
-func (s *javaJSONFirstPassScanner) addToken() error {
-	s.tokens++
-	if s.tokens > maxJavaJSONTokens {
-		return errors.New("invalid request")
+func newJavaHTTPException(className, msg string, business bool) *javaHTTPException {
+	return &javaHTTPException{className: className, msg: msg, business: business}
+}
+
+func (e *javaHTTPException) Error() string {
+	return e.msg
+}
+
+func (e *javaHTTPException) formatForTriggerServlet() string {
+	sanitized := strings.ReplaceAll(e.msg, `"`, `'`)
+	if e.className != "" {
+		return "class " + e.className + " : " + sanitized
 	}
-	return nil
+	return sanitized
 }
 
-func (s *javaJSONFirstPassScanner) skipWS() {
-	for s.pos < len(s.src) {
-		switch s.src[s.pos] {
-		case ' ', '\t', '\r', '\n':
-			s.pos++
-		default:
-			return
+func formatHTTPExceptionMessage(err error) string {
+	if err == nil {
+		return "invalid request"
+	}
+	var jhe *javaHTTPException
+	if errors.As(err, &jhe) {
+		return jhe.formatForTriggerServlet()
+	}
+	msg := strings.ReplaceAll(err.Error(), `"`, `'`)
+	if msg == "" {
+		return "invalid request"
+	}
+	return msg
+}
+
+func writeHTTPProcessError(w http.ResponseWriter, err error) {
+	msg := "Internal server error"
+	if err != nil {
+		var jhe *javaHTTPException
+		if errors.As(err, &jhe) {
+			if jhe.business && strings.TrimSpace(jhe.msg) != "" {
+				msg = jhe.msg
+			}
+		} else if s := strings.TrimSpace(err.Error()); s != "" {
+			msg = s
 		}
 	}
+	data, _ := json.Marshal(map[string]string{"Error": msg})
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(data)
 }
 
 func isHexByte(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
-// isJavaIdentifierChar mirrors java-tron JsonFormat.Tokenizer.consumeIdentifier()
-// (JsonFormat.java:1585-1600): only ASCII letters, digits, '_', and '.' are allowed
-// inside unescaped JSON field names (rejecting escapes, '-', spaces, etc.).
-func isJavaIdentifierChar(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
+func hexNibble(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }
 
-func (s *javaJSONFirstPassScanner) parseIdentifierKey() (string, error) {
-	if err := s.addToken(); err != nil {
-		return "", err
+// javaFromHexString mirrors java-tron ByteArray.fromHexString (ByteArray.java:46-57):
+// strips only lowercase "0x", left-pads odd length with "0", then hex-decodes.
+func javaFromHexString(s string) ([]byte, error) {
+	if strings.HasPrefix(s, "0x") {
+		s = s[2:]
 	}
-	if s.pos >= len(s.src) || s.src[s.pos] != '"' {
-		return "", errors.New("invalid request")
+	if len(s)%2 != 0 {
+		s = "0" + s
 	}
-	s.pos++
-	start := s.pos
-	for s.pos < len(s.src) {
-		c := s.src[s.pos]
-		if c == '"' {
-			if s.pos == start {
-				return "", errors.New("invalid request")
+	return hex.DecodeString(s)
+}
+
+// ── Pass 1: Jackson-compatible JSONObject parser (java-tron JSON.java:28-111) ─
+
+type javaJSONKind uint8
+
+const (
+	jNull javaJSONKind = iota
+	jBool
+	jNumber
+	jString
+	jArray
+	jObject
+)
+
+type javaJSONNode struct {
+	kind    javaJSONKind
+	raw     []byte
+	str     string
+	boolVal bool
+	intVal  int64
+	isInt64 bool
+	isInt32 bool
+	elems   []*javaJSONNode
+	order   []string
+	fields  map[string]*javaJSONNode
+}
+
+func (n *javaJSONNode) getJavaString(key string) (string, bool) {
+	if n == nil || n.kind != jObject {
+		return "", false
+	}
+	child, ok := n.fields[key]
+	if !ok || child == nil {
+		return "", false
+	}
+	return child.asJavaString()
+}
+
+func (n *javaJSONNode) asJavaString() (string, bool) {
+	if n == nil || n.kind == jNull {
+		return "", false
+	}
+	switch n.kind {
+	case jString:
+		return n.str, true
+	case jBool:
+		if n.boolVal {
+			return "true", true
+		}
+		return "false", true
+	case jNumber:
+		return n.canonicalNumberText(), true
+	case jArray, jObject:
+		var sb strings.Builder
+		n.writeCompactJSON(&sb)
+		return sb.String(), true
+	default:
+		return "", false
+	}
+}
+
+func (n *javaJSONNode) canonicalNumberText() string {
+	if n.isInt64 {
+		return strconv.FormatInt(n.intVal, 10)
+	}
+	s := string(n.raw)
+	if strings.HasPrefix(s, "+") {
+		s = s[1:]
+	}
+	return s
+}
+
+func writeCompactJSONString(sb *strings.Builder, s string) {
+	sb.WriteByte('"')
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			switch b {
+			case '"':
+				sb.WriteString(`\"`)
+			case '\\':
+				sb.WriteString(`\\`)
+			case '\b':
+				sb.WriteString(`\b`)
+			case '\f':
+				sb.WriteString(`\f`)
+			case '\n':
+				sb.WriteString(`\n`)
+			case '\r':
+				sb.WriteString(`\r`)
+			case '\t':
+				sb.WriteString(`\t`)
+			default:
+				if b < 0x20 {
+					fmt.Fprintf(sb, `\u%04x`, b)
+				} else {
+					sb.WriteByte(b)
+				}
 			}
-			key := string(s.src[start:s.pos])
-			s.pos++
-			return key, nil
+			i++
+			continue
 		}
-		if !isJavaIdentifierChar(c) {
-			return "", errors.New("invalid request")
-		}
-		s.pos++
+		r, size := utf8.DecodeRuneInString(s[i:])
+		sb.WriteRune(r)
+		i += size
 	}
-	return "", errors.New("invalid request")
+	sb.WriteByte('"')
 }
 
-func (s *javaJSONFirstPassScanner) parseString() ([]byte, error) {
-	if err := s.addToken(); err != nil {
-		return nil, err
+func (n *javaJSONNode) writeCompactJSON(sb *strings.Builder) {
+	if n == nil {
+		sb.WriteString("null")
+		return
 	}
-	if s.pos >= len(s.src) || s.src[s.pos] != '"' {
-		return nil, errors.New("invalid request")
-	}
-	start := s.pos
-	s.pos++
-	for s.pos < len(s.src) {
-		c := s.src[s.pos]
-		if c == '"' {
-			s.pos++
-			return s.src[start:s.pos], nil
+	switch n.kind {
+	case jNull:
+		sb.WriteString("null")
+	case jBool:
+		if n.boolVal {
+			sb.WriteString("true")
+		} else {
+			sb.WriteString("false")
 		}
-		if c < 0x20 {
-			return nil, errors.New("invalid request")
+	case jNumber:
+		sb.WriteString(n.canonicalNumberText())
+	case jString:
+		writeCompactJSONString(sb, n.str)
+	case jArray:
+		sb.WriteByte('[')
+		for i, el := range n.elems {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			el.writeCompactJSON(sb)
+		}
+		sb.WriteByte(']')
+	case jObject:
+		sb.WriteByte('{')
+		for i, k := range n.order {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			writeCompactJSONString(sb, k)
+			sb.WriteByte(':')
+			n.fields[k].writeCompactJSON(sb)
+		}
+		sb.WriteByte('}')
+	}
+}
+
+func (n *javaJSONNode) getJavaVisible() bool {
+	s, ok := n.getJavaString("visible")
+	return ok && strings.EqualFold(s, "true")
+}
+
+type javaJacksonParser struct {
+	src    []byte
+	pos    int
+	tokens int
+}
+
+func invalidJSONBodyErr() error {
+	return newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException", "INVALID JSON body", true)
+}
+
+func (p *javaJacksonParser) addToken() error {
+	p.tokens++
+	if p.tokens > maxJavaJSONTokens {
+		return invalidJSONBodyErr()
+	}
+	return nil
+}
+
+func (p *javaJacksonParser) skipWSAndComments() error {
+	for p.pos < len(p.src) {
+		switch p.src[p.pos] {
+		case ' ', '\t', '\r', '\n':
+			p.pos++
+		case '/':
+			if p.pos+1 >= len(p.src) {
+				return nil
+			}
+			if p.src[p.pos+1] == '/' {
+				p.pos += 2
+				for p.pos < len(p.src) && p.src[p.pos] != '\n' {
+					p.pos++
+				}
+			} else if p.src[p.pos+1] == '*' {
+				p.pos += 2
+				closed := false
+				for p.pos+1 < len(p.src) {
+					if p.src[p.pos] == '*' && p.src[p.pos+1] == '/' {
+						p.pos += 2
+						closed = true
+						break
+					}
+					p.pos++
+				}
+				if !closed {
+					return invalidJSONBodyErr()
+				}
+			} else {
+				return nil
+			}
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func (p *javaJacksonParser) parseHex4() (rune, error) {
+	if p.pos+4 > len(p.src) {
+		return 0, invalidJSONBodyErr()
+	}
+	var v rune
+	for i := 0; i < 4; i++ {
+		nib, ok := hexNibble(p.src[p.pos+i])
+		if !ok {
+			return 0, invalidJSONBodyErr()
+		}
+		v = (v << 4) | rune(nib)
+	}
+	p.pos += 4
+	return v, nil
+}
+
+func (p *javaJacksonParser) parseQuotedString(quote byte) (string, []byte, error) {
+	start := p.pos
+	if p.pos >= len(p.src) || p.src[p.pos] != quote {
+		return "", nil, invalidJSONBodyErr()
+	}
+	p.pos++
+	var sb strings.Builder
+	for p.pos < len(p.src) {
+		c := p.src[p.pos]
+		if c == quote {
+			p.pos++
+			return sb.String(), p.src[start:p.pos], nil
 		}
 		if c == '\\' {
-			s.pos++
-			if s.pos >= len(s.src) {
-				return nil, errors.New("invalid request")
+			p.pos++
+			if p.pos >= len(p.src) {
+				return "", nil, invalidJSONBodyErr()
 			}
-			esc := s.src[s.pos]
+			esc := p.src[p.pos]
+			p.pos++
 			switch esc {
-			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
-				s.pos++
+			case '"', '\'', '\\', '/':
+				sb.WriteByte(esc)
+			case 'b':
+				sb.WriteByte('\b')
+			case 'f':
+				sb.WriteByte('\f')
+			case 'n':
+				sb.WriteByte('\n')
+			case 'r':
+				sb.WriteByte('\r')
+			case 't':
+				sb.WriteByte('\t')
 			case 'u':
-				if s.pos+4 >= len(s.src) {
-					return nil, errors.New("invalid request")
+				r1, err := p.parseHex4()
+				if err != nil {
+					return "", nil, err
 				}
-				for j := 1; j <= 4; j++ {
-					if !isHexByte(s.src[s.pos+j]) {
-						return nil, errors.New("invalid request")
+				if utf16.IsSurrogate(r1) && p.pos+2 <= len(p.src) && p.src[p.pos] == '\\' && p.src[p.pos+1] == 'u' {
+					save := p.pos
+					p.pos += 2
+					r2, err2 := p.parseHex4()
+					if err2 != nil {
+						return "", nil, err2
 					}
+					dec := utf16.DecodeRune(r1, r2)
+					if dec != unicode.ReplacementChar {
+						sb.WriteRune(dec)
+					} else {
+						p.pos = save
+						sb.WriteRune(r1)
+					}
+				} else {
+					sb.WriteRune(r1)
 				}
-				s.pos += 5
 			default:
-				return nil, errors.New("invalid request")
+				return "", nil, invalidJSONBodyErr()
 			}
 			continue
 		}
-		s.pos++
+		r, size := utf8.DecodeRune(p.src[p.pos:])
+		sb.WriteRune(r)
+		p.pos += size
 	}
-	return nil, errors.New("invalid request")
+	return "", nil, invalidJSONBodyErr()
 }
 
-func (s *javaJSONFirstPassScanner) parseBareInt64() ([]byte, error) {
-	if err := s.addToken(); err != nil {
-		return nil, err
+func (p *javaJacksonParser) parseFieldName() (string, error) {
+	if err := p.addToken(); err != nil {
+		return "", err
 	}
-	start := s.pos
-	if s.pos < len(s.src) && s.src[s.pos] == '-' {
-		s.pos++
+	if p.pos >= len(p.src) {
+		return "", invalidJSONBodyErr()
 	}
-	if s.pos >= len(s.src) {
-		return nil, errors.New("invalid request")
+	c := p.src[p.pos]
+	if c == '"' || c == '\'' {
+		s, _, err := p.parseQuotedString(c)
+		return s, err
 	}
-	if s.src[s.pos] == '0' {
-		s.pos++
-	} else if s.src[s.pos] >= '1' && s.src[s.pos] <= '9' {
-		for s.pos < len(s.src) && s.src[s.pos] >= '0' && s.src[s.pos] <= '9' {
-			s.pos++
-		}
-	} else {
-		return nil, errors.New("invalid request")
-	}
-	if s.pos < len(s.src) && s.src[s.pos] == '.' {
-		return nil, errors.New("invalid request")
-	}
-	if s.pos < len(s.src) && (s.src[s.pos] == 'e' || s.src[s.pos] == 'E') {
-		return nil, errors.New("invalid request")
-	}
-	tok := s.src[start:s.pos]
-	if _, err := strconv.ParseInt(string(tok), 10, 64); err != nil {
-		return nil, errors.New("invalid request")
-	}
-	return tok, nil
-}
-
-func (s *javaJSONFirstPassScanner) parseValue(depth int, allowEmptyArray bool) ([]byte, error) {
-	s.skipWS()
-	if s.pos >= len(s.src) {
-		return nil, errors.New("invalid request")
-	}
-	start := s.pos
-	switch s.src[s.pos] {
-	case '{':
-		if err := s.addToken(); err != nil {
-			return nil, err
-		}
-		// Match JsonFormat.Tokenizer.enterRecursion(): depth >= MAX_NESTING_DEPTH (20).
-		if depth >= maxJavaJSONDepth {
-			return nil, errors.New("Hit recursion limit.")
-		}
-		s.pos++
-		s.skipWS()
-		// Unknown nested JSON objects in JsonFormat.handleMissingField use do/while
-		// and reject empty `{}` collections.
-		if s.pos < len(s.src) && s.src[s.pos] == '}' {
-			return nil, errors.New("invalid request")
-		}
-		for {
-			s.skipWS()
-			if _, err := s.parseIdentifierKey(); err != nil {
-				return nil, err
-			}
-			s.skipWS()
-			if s.pos >= len(s.src) || s.src[s.pos] != ':' {
-				return nil, errors.New("invalid request")
-			}
-			if err := s.addToken(); err != nil {
-				return nil, err
-			}
-			s.pos++
-			if _, err := s.parseValue(depth+1, false); err != nil {
-				return nil, err
-			}
-			s.skipWS()
-			if s.pos >= len(s.src) {
-				return nil, errors.New("invalid request")
-			}
-			if s.src[s.pos] == '}' {
-				if err := s.addToken(); err != nil {
-					return nil, err
-				}
-				s.pos++
-				return s.src[start:s.pos], nil
-			}
-			if s.src[s.pos] != ',' {
-				return nil, errors.New("invalid request")
-			}
-			if err := s.addToken(); err != nil {
-				return nil, err
-			}
-			s.pos++
-		}
-	case '[':
-		if err := s.addToken(); err != nil {
-			return nil, err
-		}
-		if depth >= maxJavaJSONDepth {
-			return nil, errors.New("Hit recursion limit.")
-		}
-		s.pos++
-		s.skipWS()
-		if s.pos < len(s.src) && s.src[s.pos] == ']' {
-			if !allowEmptyArray {
-				// Unknown JSON arrays in JsonFormat.handleMissingField use do/while
-				// and reject empty `[]` collections.
-				return nil, errors.New("invalid request")
-			}
-			if err := s.addToken(); err != nil {
-				return nil, err
-			}
-			s.pos++
-			return s.src[start:s.pos], nil
-		}
-		for {
-			if _, err := s.parseValue(depth+1, false); err != nil {
-				return nil, err
-			}
-			s.skipWS()
-			if s.pos >= len(s.src) {
-				return nil, errors.New("invalid request")
-			}
-			if s.src[s.pos] == ']' {
-				if err := s.addToken(); err != nil {
-					return nil, err
-				}
-				s.pos++
-				return s.src[start:s.pos], nil
-			}
-			if s.src[s.pos] != ',' {
-				return nil, errors.New("invalid request")
-			}
-			if err := s.addToken(); err != nil {
-				return nil, err
-			}
-			s.pos++
-		}
-	case '"':
-		return s.parseString()
-	case 't':
-		if err := s.addToken(); err != nil {
-			return nil, err
-		}
-		if s.pos+4 <= len(s.src) && string(s.src[s.pos:s.pos+4]) == "true" {
-			s.pos += 4
-			return s.src[start:s.pos], nil
-		}
-		return nil, errors.New("invalid request")
-	case 'f':
-		if err := s.addToken(); err != nil {
-			return nil, err
-		}
-		if s.pos+5 <= len(s.src) && string(s.src[s.pos:s.pos+5]) == "false" {
-			s.pos += 5
-			return s.src[start:s.pos], nil
-		}
-		return nil, errors.New("invalid request")
-	case 'n':
-		if err := s.addToken(); err != nil {
-			return nil, err
-		}
-		if s.pos+4 <= len(s.src) && string(s.src[s.pos:s.pos+4]) == "null" {
-			s.pos += 4
-			return s.src[start:s.pos], nil
-		}
-		return nil, errors.New("invalid request")
-	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-		return s.parseBareInt64()
-	default:
-		return nil, errors.New("invalid request")
-	}
-}
-
-// scanJavaJSONFirstPass mirrors java-tron JsonFormat.merge / handleMissingField
-// (JsonFormat.java:591-605, 661-701, 1411-1415, 1585-1600, Constant.java:67-68):
-//   - Enforces max nesting depth 20 and max token count 100,000.
-//   - Rejects trailing non-whitespace bytes after the root JSON object.
-//   - Enforces Java consumeIdentifier() on every object key (rejecting escapes
-//     such as "Permiss\u0069on_id" and non-identifier keys such as "meta-data").
-//   - Rejects empty unknown `{}` / `[]` collections (except explicit known
-//     repeated fields in allowEmptyArrayKeys).
-//   - Recursively validates bare numeric tokens at any depth as exact int64.
-//   - Enforces bare int64 (or null) on every occurrence of keys in strictInt64Keys.
-//   - Returns the final exact-case raw JSON value for every top-level key.
-func scanJavaJSONFirstPass(rawBody []byte, allowEmptyArrayKeys, strictInt64Keys map[string]bool) (map[string][]byte, error) {
-	sc := javaJSONFirstPassScanner{src: rawBody}
-	sc.skipWS()
-	if sc.pos >= len(sc.src) || sc.src[sc.pos] != '{' {
-		return nil, errors.New("invalid request")
-	}
-	if err := sc.addToken(); err != nil {
-		return nil, err
-	}
-	sc.pos++
-	sc.skipWS()
-	fields := make(map[string][]byte)
-	if sc.pos < len(sc.src) && sc.src[sc.pos] == '}' {
-		if err := sc.addToken(); err != nil {
-			return nil, err
-		}
-		sc.pos++
-	} else {
-		for {
-			sc.skipWS()
-			key, err := sc.parseIdentifierKey()
-			if err != nil {
-				return nil, err
-			}
-			sc.skipWS()
-			if sc.pos >= len(sc.src) || sc.src[sc.pos] != ':' {
-				return nil, errors.New("invalid request")
-			}
-			if err := sc.addToken(); err != nil {
-				return nil, err
-			}
-			sc.pos++
-			allowEmpty := allowEmptyArrayKeys != nil && allowEmptyArrayKeys[key]
-			rawVal, err := sc.parseValue(0, allowEmpty)
-			if err != nil {
-				return nil, err
-			}
-			if strictInt64Keys != nil && strictInt64Keys[key] {
-				tr := bytes.TrimSpace(rawVal)
-				if !bytes.Equal(tr, []byte("null")) {
-					if len(tr) == 0 || tr[0] == '"' || tr[0] == '{' || tr[0] == '[' || tr[0] == 't' || tr[0] == 'f' {
-						return nil, errors.New("invalid integer field")
-					}
-					if _, err := strconv.ParseInt(string(tr), 10, 64); err != nil {
-						return nil, errors.New("invalid integer field")
-					}
-				}
-			}
-			fields[key] = rawVal
-			sc.skipWS()
-			if sc.pos >= len(sc.src) {
-				return nil, errors.New("invalid request")
-			}
-			if sc.src[sc.pos] == '}' {
-				if err := sc.addToken(); err != nil {
-					return nil, err
-				}
-				sc.pos++
+	// Jackson ALLOW_UNQUOTED_FIELD_NAMES (JSON.java:31)
+	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' {
+		start := p.pos
+		p.pos++
+		for p.pos < len(p.src) {
+			ch := p.src[p.pos]
+			if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '$' {
+				p.pos++
+			} else {
 				break
 			}
-			if sc.src[sc.pos] != ',' {
-				return nil, errors.New("invalid request")
-			}
-			if err := sc.addToken(); err != nil {
+		}
+		return string(p.src[start:p.pos]), nil
+	}
+	return "", invalidJSONBodyErr()
+}
+
+func (p *javaJacksonParser) parseNumber() (*javaJSONNode, error) {
+	if err := p.addToken(); err != nil {
+		return nil, err
+	}
+	start := p.pos
+	neg := false
+	if p.pos < len(p.src) && (p.src[p.pos] == '-' || p.src[p.pos] == '+') {
+		neg = p.src[p.pos] == '-'
+		p.pos++
+	}
+	intStart := p.pos
+	intDigits := 0
+	for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+		p.pos++
+		intDigits++
+	}
+	hasDot := false
+	fracDigits := 0
+	if p.pos < len(p.src) && p.src[p.pos] == '.' {
+		hasDot = true
+		p.pos++
+		for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+			p.pos++
+			fracDigits++
+		}
+	}
+	if intDigits == 0 && fracDigits == 0 {
+		return nil, invalidJSONBodyErr()
+	}
+	hasExp := false
+	if p.pos < len(p.src) && (p.src[p.pos] == 'e' || p.src[p.pos] == 'E') {
+		hasExp = true
+		p.pos++
+		if p.pos < len(p.src) && (p.src[p.pos] == '+' || p.src[p.pos] == '-') {
+			p.pos++
+		}
+		expDigits := 0
+		for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+			p.pos++
+			expDigits++
+		}
+		if expDigits == 0 {
+			return nil, invalidJSONBodyErr()
+		}
+	}
+	// Reject trailing identifier/hex suffixes glued directly onto a number (e.g. 0x10, 123abc).
+	if p.pos < len(p.src) {
+		next := p.src[p.pos]
+		if (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') || (next >= '0' && next <= '9') || next == '_' || next == '.' {
+			return nil, invalidJSONBodyErr()
+		}
+	}
+	raw := p.src[start:p.pos]
+	node := &javaJSONNode{kind: jNumber, raw: raw}
+	if !hasDot && !hasExp {
+		digits := string(p.src[intStart:p.pos])
+		digits = strings.TrimLeft(digits, "0")
+		if digits == "" {
+			digits = "0"
+		}
+		signed := digits
+		if neg && digits != "0" {
+			signed = "-" + digits
+		}
+		if iv, err := strconv.ParseInt(signed, 10, 64); err == nil {
+			node.intVal = iv
+			node.isInt64 = true
+			node.isInt32 = iv >= math.MinInt32 && iv <= math.MaxInt32
+		}
+	}
+	return node, nil
+}
+
+func (p *javaJacksonParser) parseObject(depth int) (*javaJSONNode, error) {
+	// Match Jackson StreamReadConstraints.maxNestingDepth(20) (JSON.java:68-71):
+	// root `{` counts as depth 1, permitting at most 19 nested containers inside it.
+	if depth >= maxJavaJSONDepth {
+		return nil, invalidJSONBodyErr()
+	}
+	if p.pos >= len(p.src) || p.src[p.pos] != '{' {
+		return nil, invalidJSONBodyErr()
+	}
+	if err := p.addToken(); err != nil {
+		return nil, err
+	}
+	p.pos++
+	node := &javaJSONNode{
+		kind:   jObject,
+		fields: make(map[string]*javaJSONNode),
+	}
+	for {
+		if err := p.skipWSAndComments(); err != nil {
+			return nil, err
+		}
+		if p.pos >= len(p.src) {
+			return nil, invalidJSONBodyErr()
+		}
+		if p.src[p.pos] == '}' {
+			if err := p.addToken(); err != nil {
 				return nil, err
 			}
-			sc.pos++
+			p.pos++
+			return node, nil
 		}
+		key, err := p.parseFieldName()
+		if err != nil {
+			return nil, err
+		}
+		if err := p.skipWSAndComments(); err != nil {
+			return nil, err
+		}
+		if p.pos >= len(p.src) || p.src[p.pos] != ':' {
+			return nil, invalidJSONBodyErr()
+		}
+		p.pos++ // ':' is NOT counted in token budget
+		val, err := p.parseValue(depth + 1)
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := node.fields[key]; !exists {
+			node.order = append(node.order, key)
+		}
+		node.fields[key] = val
+		if err := p.skipWSAndComments(); err != nil {
+			return nil, err
+		}
+		if p.pos >= len(p.src) {
+			return nil, invalidJSONBodyErr()
+		}
+		if p.src[p.pos] == '}' {
+			if err := p.addToken(); err != nil {
+				return nil, err
+			}
+			p.pos++
+			return node, nil
+		}
+		if p.src[p.pos] != ',' {
+			return nil, invalidJSONBodyErr()
+		}
+		p.pos++ // ',' is NOT counted in token budget; loop allows a single trailing comma before '}'
 	}
-	sc.skipWS()
-	if sc.pos != len(sc.src) {
-		return nil, errors.New("invalid request")
-	}
-	return fields, nil
 }
 
-func parsePermissionIDRaw(raw []byte) (int32, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return 0, errors.New("invalid Permission_id")
+func (p *javaJacksonParser) parseArray(depth int) (*javaJSONNode, error) {
+	if depth >= maxJavaJSONDepth {
+		return nil, invalidJSONBodyErr()
 	}
-	if trimmed[0] == '"' {
-		var s string
-		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return 0, errors.New("invalid Permission_id")
+	if p.pos >= len(p.src) || p.src[p.pos] != '[' {
+		return nil, invalidJSONBodyErr()
+	}
+	if err := p.addToken(); err != nil {
+		return nil, err
+	}
+	p.pos++
+	node := &javaJSONNode{kind: jArray}
+	for {
+		if err := p.skipWSAndComments(); err != nil {
+			return nil, err
 		}
-		return parseJavaInt32(s)
+		if p.pos >= len(p.src) {
+			return nil, invalidJSONBodyErr()
+		}
+		if p.src[p.pos] == ']' {
+			if err := p.addToken(); err != nil {
+				return nil, err
+			}
+			p.pos++
+			return node, nil
+		}
+		el, err := p.parseValue(depth + 1)
+		if err != nil {
+			return nil, err
+		}
+		node.elems = append(node.elems, el)
+		if err := p.skipWSAndComments(); err != nil {
+			return nil, err
+		}
+		if p.pos >= len(p.src) {
+			return nil, invalidJSONBodyErr()
+		}
+		if p.src[p.pos] == ']' {
+			if err := p.addToken(); err != nil {
+				return nil, err
+			}
+			p.pos++
+			return node, nil
+		}
+		if p.src[p.pos] != ',' {
+			return nil, invalidJSONBodyErr()
+		}
+		p.pos++ // ',' is NOT counted in token budget
 	}
-	v, err := strconv.ParseInt(string(trimmed), 10, 32)
+}
+
+func (p *javaJacksonParser) parseValue(depth int) (*javaJSONNode, error) {
+	if err := p.skipWSAndComments(); err != nil {
+		return nil, err
+	}
+	if p.pos >= len(p.src) {
+		return nil, invalidJSONBodyErr()
+	}
+	switch p.src[p.pos] {
+	case '{':
+		return p.parseObject(depth)
+	case '[':
+		return p.parseArray(depth)
+	case '"', '\'':
+		if err := p.addToken(); err != nil {
+			return nil, err
+		}
+		s, raw, err := p.parseQuotedString(p.src[p.pos])
+		if err != nil {
+			return nil, err
+		}
+		return &javaJSONNode{kind: jString, str: s, raw: raw}, nil
+	case 't':
+		if err := p.addToken(); err != nil {
+			return nil, err
+		}
+		if p.pos+4 <= len(p.src) && string(p.src[p.pos:p.pos+4]) == "true" {
+			p.pos += 4
+			return &javaJSONNode{kind: jBool, boolVal: true, raw: []byte("true")}, nil
+		}
+		return nil, invalidJSONBodyErr()
+	case 'f':
+		if err := p.addToken(); err != nil {
+			return nil, err
+		}
+		if p.pos+5 <= len(p.src) && string(p.src[p.pos:p.pos+5]) == "false" {
+			p.pos += 5
+			return &javaJSONNode{kind: jBool, boolVal: false, raw: []byte("false")}, nil
+		}
+		return nil, invalidJSONBodyErr()
+	case 'n':
+		if err := p.addToken(); err != nil {
+			return nil, err
+		}
+		if p.pos+4 <= len(p.src) && string(p.src[p.pos:p.pos+4]) == "null" {
+			p.pos += 4
+			return &javaJSONNode{kind: jNull, raw: []byte("null")}, nil
+		}
+		return nil, invalidJSONBodyErr()
+	case '-', '+', '.', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return p.parseNumber()
+	default:
+		return nil, invalidJSONBodyErr()
+	}
+}
+
+func parseJavaJSONObject(rawBody []byte) (*javaJSONNode, error) {
+	if len(bytes.TrimSpace(rawBody)) == 0 {
+		return nil, invalidJSONBodyErr()
+	}
+	p := javaJacksonParser{src: rawBody}
+	if err := p.skipWSAndComments(); err != nil {
+		return nil, err
+	}
+	if p.pos >= len(p.src) || p.src[p.pos] != '{' {
+		return nil, invalidJSONBodyErr()
+	}
+	obj, err := p.parseObject(0)
 	if err != nil {
-		return 0, errors.New("invalid Permission_id")
+		return nil, err
 	}
-	return int32(v), nil
+	if err := p.skipWSAndComments(); err != nil {
+		return nil, err
+	}
+	if p.pos != len(p.src) {
+		return nil, invalidJSONBodyErr()
+	}
+	return obj, nil
 }
 
-func extractExactPermissionID(rawBody []byte) (int32, error) {
-	fields, err := scanJavaJSONFirstPass(rawBody, map[string]bool{"parameters": true}, nil)
+// ── Pass 2: java-tron JsonFormat.Tokenizer + sequential merge ────────────────
+
+type javaJsonFormatTokenizer struct {
+	src        string
+	pos        int
+	cur        string
+	depth      int
+	tokenCount int
+}
+
+func newJavaJsonFormatTokenizer(raw []byte) (*javaJsonFormatTokenizer, error) {
+	t := &javaJsonFormatTokenizer{src: string(raw)}
+	t.skipWS()
+	if err := t.nextToken(); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+func jsonFormatParseErr(msg string) error {
+	return newJavaHTTPException("org.tron.core.services.http.servlets.JsonFormat$ParseException", msg, true)
+}
+
+func (t *javaJsonFormatTokenizer) skipWS() {
+	for t.pos < len(t.src) {
+		switch t.src[t.pos] {
+		case ' ', '\t', '\r', '\n', '\f', '\v':
+			t.pos++
+		case '#':
+			for t.pos < len(t.src) && t.src[t.pos] != '\n' {
+				t.pos++
+			}
+		default:
+			return
+		}
+	}
+}
+
+func isJFIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+func isJFIdentCont(c byte) bool {
+	return isJFIdentStart(c) || (c >= '0' && c <= '9') || c == '+' || c == '-'
+}
+
+func isJFNumStart(src string, pos int) bool {
+	c := src[pos]
+	if (c >= '0' && c <= '9') || c == '+' || c == '-' {
+		return true
+	}
+	if c == '.' && pos+1 < len(src) {
+		n := src[pos+1]
+		return (n >= '0' && n <= '9') || n == '+' || n == '-'
+	}
+	return false
+}
+
+func isJFNumCont(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '.' || c == '+' || c == '-'
+}
+
+func (t *javaJsonFormatTokenizer) nextToken() error {
+	if t.pos >= len(t.src) {
+		t.cur = ""
+		return nil
+	}
+	start := t.pos
+	c := t.src[t.pos]
+	switch {
+	case isJFIdentStart(c):
+		t.pos++
+		for t.pos < len(t.src) && isJFIdentCont(t.src[t.pos]) {
+			t.pos++
+		}
+		t.cur = t.src[start:t.pos]
+	case isJFNumStart(t.src, t.pos):
+		t.pos++
+		for t.pos < len(t.src) && isJFNumCont(t.src[t.pos]) {
+			t.pos++
+		}
+		t.cur = t.src[start:t.pos]
+	case c == '"' || c == '\'':
+		quote := c
+		t.pos++
+		for t.pos < len(t.src) {
+			ch := t.src[t.pos]
+			if ch == '\n' {
+				break
+			}
+			if ch == '\\' {
+				t.pos++
+				if t.pos < len(t.src) {
+					t.pos++
+				}
+				continue
+			}
+			t.pos++
+			if ch == quote {
+				break
+			}
+		}
+		t.cur = t.src[start:t.pos]
+	default:
+		t.pos++
+		t.cur = t.src[start:t.pos]
+	}
+
+	// Match JsonFormat.java:1508-1512: exclude ',' and ':' from the 100,000 token budget.
+	if t.cur != "," && t.cur != ":" {
+		t.tokenCount++
+		if t.tokenCount > maxJavaJSONTokens {
+			return jsonFormatParseErr(fmt.Sprintf("Token count exceeds the maximum allowed (%d).", maxJavaJSONTokens))
+		}
+	}
+	t.skipWS()
+	return nil
+}
+
+func (t *javaJsonFormatTokenizer) atEnd() bool { return len(t.cur) == 0 }
+
+func (t *javaJsonFormatTokenizer) enterRecursion() error {
+	if t.depth >= maxJavaJSONDepth {
+		return jsonFormatParseErr("Hit recursion limit.")
+	}
+	t.depth++
+	return nil
+}
+
+func (t *javaJsonFormatTokenizer) exitRecursion() { t.depth-- }
+
+func (t *javaJsonFormatTokenizer) tryConsume(tok string) (bool, error) {
+	if t.cur == tok {
+		return true, t.nextToken()
+	}
+	return false, nil
+}
+
+func (t *javaJsonFormatTokenizer) consume(tok string) error {
+	ok, err := t.tryConsume(tok)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return jsonFormatParseErr(fmt.Sprintf("Expected %q.", tok))
+	}
+	return nil
+}
+
+func (t *javaJsonFormatTokenizer) lookingAtInteger() bool {
+	if len(t.cur) == 0 {
+		return false
+	}
+	c := t.cur[0]
+	return (c >= '0' && c <= '9') || c == '-' || c == '+'
+}
+
+func (t *javaJsonFormatTokenizer) lookingAtBoolean() bool {
+	return t.cur == "true" || t.cur == "false"
+}
+
+// consumeIdentifier mirrors JsonFormat.Tokenizer.consumeIdentifier (JsonFormat.java:1585-1601).
+// Notably accepts "" (empty key) while rejecting backslash escapes and hyphens.
+func (t *javaJsonFormatTokenizer) consumeIdentifier() (string, error) {
+	if len(t.cur) == 0 {
+		return "", jsonFormatParseErr("Expected identifier.")
+	}
+	for i := 0; i < len(t.cur); i++ {
+		c := t.cur[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '"' {
+			continue
+		}
+		return "", jsonFormatParseErr("Expected identifier. -" + string(c))
+	}
+	res := strings.ReplaceAll(strings.ReplaceAll(t.cur, `"`, ""), `'`, "")
+	if err := t.nextToken(); err != nil {
+		return "", err
+	}
+	return res, nil
+}
+
+// parseJavaJsonFormatInt64 mirrors JsonFormat.parseInteger(text, true, true) (JsonFormat.java:1201-1288):
+// accepts optional leading '-', octal 0..., hex 0x..., decimal (including leading '+'),
+// rejects floats/exponents/overflow.
+func parseJavaJsonFormatInt64(tok string) (int64, error) {
+	if len(tok) == 0 || len(tok) > maxJavaJSONIntTokLen {
+		return 0, jsonFormatParseErr("Couldn't parse integer.")
+	}
+	pos := 0
+	negative := false
+	if tok[pos] == '-' {
+		negative = true
+		pos++
+	}
+	radix := 10
+	if strings.HasPrefix(tok[pos:], "0x") {
+		radix = 16
+		pos += 2
+	} else if pos < len(tok) && tok[pos] == '0' {
+		radix = 8
+	}
+	numText := tok[pos:]
+	if len(numText) == 0 {
+		return 0, jsonFormatParseErr("Couldn't parse integer.")
+	}
+	// Java Long.parseLong("+123", 10) accepts a leading '+' when radix == 10.
+	if radix == 10 && numText[0] == '+' {
+		numText = numText[1:]
+		if len(numText) == 0 {
+			return 0, jsonFormatParseErr("Couldn't parse integer.")
+		}
+	}
+	for i := 0; i < len(numText); i++ {
+		c := numText[i]
+		switch radix {
+		case 8:
+			if c < '0' || c > '7' {
+				return 0, jsonFormatParseErr("Couldn't parse integer.")
+			}
+		case 10:
+			if c < '0' || c > '9' {
+				return 0, jsonFormatParseErr("Couldn't parse integer.")
+			}
+		case 16:
+			if !isHexByte(c) {
+				return 0, jsonFormatParseErr("Couldn't parse integer.")
+			}
+		}
+	}
+	bi, ok := new(big.Int).SetString(numText, radix)
+	if !ok {
+		return 0, jsonFormatParseErr("Couldn't parse integer.")
+	}
+	if negative {
+		bi.Neg(bi)
+	}
+	if !bi.IsInt64() {
+		return 0, jsonFormatParseErr("Couldn't parse integer: Number out of range for 64-bit signed integer.")
+	}
+	return bi.Int64(), nil
+}
+
+func (t *javaJsonFormatTokenizer) consumeInt64() (int64, error) {
+	v, err := parseJavaJsonFormatInt64(t.cur)
 	if err != nil {
 		return 0, err
 	}
-	raw, ok := fields["Permission_id"]
+	if err := t.nextToken(); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+func (t *javaJsonFormatTokenizer) consumeBoolean() (bool, error) {
+	switch t.cur {
+	case "true":
+		return true, t.nextToken()
+	case "false":
+		return false, t.nextToken()
+	default:
+		return false, jsonFormatParseErr(`Expected "true" or "false".`)
+	}
+}
+
+func (t *javaJsonFormatTokenizer) consumeString() error {
+	if len(t.cur) == 0 {
+		return jsonFormatParseErr("Expected string.")
+	}
+	q := t.cur[0]
+	if q != '"' && q != '\'' {
+		return jsonFormatParseErr("Expected string.")
+	}
+	if len(t.cur) < 2 || t.cur[len(t.cur)-1] != q {
+		return jsonFormatParseErr("String missing ending quote.")
+	}
+	return t.nextToken()
+}
+
+// consumeByteString mirrors JsonFormat.Tokenizer.consumeByteString (JsonFormat.java:1771-1798)
+// and unescapeBytes / unescapeBytesSelfType (JsonFormat.java:1432-1464): operates on the RAW
+// substring inside quotes without JSON-unescaping \uXXXX so escaped raw hex is rejected.
+func (t *javaJsonFormatTokenizer) consumeByteString(fieldName string, isAddress, visible bool) ([]byte, error) {
+	if len(t.cur) == 0 {
+		return nil, jsonFormatParseErr("Expected string.")
+	}
+	q := t.cur[0]
+	if q != '"' && q != '\'' {
+		return nil, jsonFormatParseErr("Expected string.")
+	}
+	if len(t.cur) < 2 || t.cur[len(t.cur)-1] != q {
+		return nil, jsonFormatParseErr("String missing ending quote.")
+	}
+	rawInside := t.cur[1 : len(t.cur)-1]
+	var out []byte
+	if isAddress && visible {
+		addr, err := crypto.Base58ToAddress(rawInside)
+		if err != nil {
+			return nil, jsonFormatParseErr("invalid address for field: " + fieldName)
+		}
+		out = append([]byte(nil), addr[:]...)
+	} else {
+		decoded, err := javaFromHexString(rawInside)
+		if err != nil {
+			return nil, jsonFormatParseErr("INVALID hex String")
+		}
+		out = decoded
+	}
+	if err := t.nextToken(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// handleMissingField mirrors JsonFormat.handleMissingField (JsonFormat.java:661-702):
+// rejects empty `{}` / `[]` unknown collections, enforces recursion depth, and validates
+// bare numbers via consumeInt64().
+func (t *javaJsonFormatTokenizer) handleMissingField() error {
+	if _, err := t.tryConsume(":"); err != nil {
+		return err
+	}
+	switch t.cur {
+	case "{":
+		if err := t.consume("{"); err != nil {
+			return err
+		}
+		if err := t.enterRecursion(); err != nil {
+			return err
+		}
+		defer t.exitRecursion()
+		for {
+			if _, err := t.consumeIdentifier(); err != nil {
+				return err
+			}
+			if err := t.handleMissingField(); err != nil {
+				return err
+			}
+			more, err := t.tryConsume(",")
+			if err != nil {
+				return err
+			}
+			if !more {
+				break
+			}
+		}
+		return t.consume("}")
+	case "[":
+		if err := t.consume("["); err != nil {
+			return err
+		}
+		if err := t.enterRecursion(); err != nil {
+			return err
+		}
+		defer t.exitRecursion()
+		for {
+			if err := t.handleMissingField(); err != nil {
+				return err
+			}
+			more, err := t.tryConsume(",")
+			if err != nil {
+				return err
+			}
+			if !more {
+				break
+			}
+		}
+		return t.consume("]")
+	default:
+		if t.cur == "null" {
+			return t.consume("null")
+		}
+		if t.lookingAtInteger() {
+			_, err := t.consumeInt64()
+			return err
+		}
+		if t.lookingAtBoolean() {
+			_, err := t.consumeBoolean()
+			return err
+		}
+		return t.consumeString()
+	}
+}
+
+// mergeKnownField mirrors JsonFormat.java:642-658, 704-725: consumes ':', skips null
+// assignments (preserving earlier merged values), accepts array-form values, and invokes
+// applyOne for each non-null occurrence sequentially.
+func (t *javaJsonFormatTokenizer) mergeKnownField(applyOne func() error) error {
+	if err := t.consume(":"); err != nil {
+		return err
+	}
+	if isNull, err := t.tryConsume("null"); err != nil {
+		return err
+	} else if isNull {
+		return nil
+	}
+	isArr, err := t.tryConsume("[")
+	if err != nil {
+		return err
+	}
+	if isArr {
+		for {
+			closed, err := t.tryConsume("]")
+			if err != nil {
+				return err
+			}
+			if closed {
+				return nil
+			}
+			if isNull, err := t.tryConsume("null"); err != nil {
+				return err
+			} else if !isNull {
+				if err := applyOne(); err != nil {
+					return err
+				}
+			}
+			if _, err := t.tryConsume(","); err != nil {
+				return err
+			}
+		}
+	}
+	return applyOne()
+}
+
+type mergedTriggerContract struct {
+	hasOwner       bool
+	ownerRaw       []byte
+	hasContract    bool
+	contractRaw    []byte
+	data           []byte
+	callValue      int64
+	callTokenValue int64
+	tokenID        int64
+}
+
+func mergeTriggerSmartContractJSON(rawBody []byte, visible bool) (*mergedTriggerContract, error) {
+	t, err := newJavaJsonFormatTokenizer(rawBody)
+	if err != nil {
+		return nil, err
+	}
+	if err := t.consume("{"); err != nil {
+		return nil, err
+	}
+	out := &mergedTriggerContract{}
+	for {
+		closed, err := t.tryConsume("}")
+		if err != nil {
+			return nil, err
+		}
+		if closed {
+			break
+		}
+		key, err := t.consumeIdentifier()
+		if err != nil {
+			return nil, err
+		}
+		switch key {
+		case "owner_address":
+			err = t.mergeKnownField(func() error {
+				b, err := t.consumeByteString("protocol.TriggerSmartContract.owner_address", true, visible)
+				if err != nil {
+					return err
+				}
+				out.ownerRaw = b
+				out.hasOwner = true
+				return nil
+			})
+		case "contract_address":
+			err = t.mergeKnownField(func() error {
+				b, err := t.consumeByteString("protocol.TriggerSmartContract.contract_address", true, visible)
+				if err != nil {
+					return err
+				}
+				out.contractRaw = b
+				out.hasContract = true
+				return nil
+			})
+		case "data":
+			err = t.mergeKnownField(func() error {
+				b, err := t.consumeByteString("protocol.TriggerSmartContract.data", false, visible)
+				if err != nil {
+					return err
+				}
+				out.data = b
+				return nil
+			})
+		case "call_value":
+			err = t.mergeKnownField(func() error {
+				v, err := t.consumeInt64()
+				if err != nil {
+					return err
+				}
+				out.callValue = v
+				return nil
+			})
+		case "call_token_value":
+			err = t.mergeKnownField(func() error {
+				v, err := t.consumeInt64()
+				if err != nil {
+					return err
+				}
+				out.callTokenValue = v
+				return nil
+			})
+		case "token_id":
+			err = t.mergeKnownField(func() error {
+				v, err := t.consumeInt64()
+				if err != nil {
+					return err
+				}
+				out.tokenID = v
+				return nil
+			})
+		default:
+			err = t.handleMissingField()
+		}
+		if err != nil {
+			return nil, err
+		}
+		if _, err := t.tryConsume(","); err != nil {
+			return nil, err
+		}
+	}
+	if !t.atEnd() {
+		return nil, jsonFormatParseErr("Expecting the end of the stream, but there seems to be more data!  Check the input for a valid JSON format.")
+	}
+	return out, nil
+}
+
+type mergedProposalCreateContract struct {
+	hasOwner      bool
+	ownerRaw      []byte
+	params        map[int64]int64
+	orderedParams []orderedInt64MapEntry
+}
+
+func (m *mergedProposalCreateContract) putParam(k, v int64) {
+	if m.params == nil {
+		m.params = make(map[int64]int64)
+	}
+	if _, exists := m.params[k]; exists {
+		for i := range m.orderedParams {
+			if m.orderedParams[i].key == k {
+				m.orderedParams[i].value = v
+				break
+			}
+		}
+	} else {
+		m.orderedParams = append(m.orderedParams, orderedInt64MapEntry{key: k, value: v})
+	}
+	m.params[k] = v
+}
+
+func mergeProposalCreateContractJSON(rawBody []byte, visible bool) (*mergedProposalCreateContract, error) {
+	t, err := newJavaJsonFormatTokenizer(rawBody)
+	if err != nil {
+		return nil, err
+	}
+	if err := t.consume("{"); err != nil {
+		return nil, err
+	}
+	out := &mergedProposalCreateContract{params: make(map[int64]int64)}
+	for {
+		closed, err := t.tryConsume("}")
+		if err != nil {
+			return nil, err
+		}
+		if closed {
+			break
+		}
+		key, err := t.consumeIdentifier()
+		if err != nil {
+			return nil, err
+		}
+		switch key {
+		case "owner_address":
+			err = t.mergeKnownField(func() error {
+				b, err := t.consumeByteString("protocol.ProposalCreateContract.owner_address", true, visible)
+				if err != nil {
+					return err
+				}
+				out.ownerRaw = b
+				out.hasOwner = true
+				return nil
+			})
+		case "parameters":
+			err = t.mergeKnownField(func() error {
+				// Match JsonFormat.handleObject (JsonFormat.java:849-869):
+				// known ParametersEntry sub-message allows empty `{}` -> {key:0, value:0}.
+				if err := t.consume("{"); err != nil {
+					return err
+				}
+				if err := t.enterRecursion(); err != nil {
+					return err
+				}
+				defer t.exitRecursion()
+				var entryKey, entryVal int64
+				for {
+					endObj, err := t.tryConsume("}")
+					if err != nil {
+						return err
+					}
+					if endObj {
+						break
+					}
+					if t.atEnd() {
+						return jsonFormatParseErr(`Expected "}".`)
+					}
+					subKey, err := t.consumeIdentifier()
+					if err != nil {
+						return err
+					}
+					switch subKey {
+					case "key":
+						err = t.mergeKnownField(func() error {
+							v, err := t.consumeInt64()
+							if err != nil {
+								return err
+							}
+							entryKey = v
+							return nil
+						})
+					case "value":
+						err = t.mergeKnownField(func() error {
+							v, err := t.consumeInt64()
+							if err != nil {
+								return err
+							}
+							entryVal = v
+							return nil
+						})
+					default:
+						err = t.handleMissingField()
+					}
+					if err != nil {
+						return err
+					}
+					if _, err := t.tryConsume(","); err != nil {
+						return err
+					}
+				}
+				out.putParam(entryKey, entryVal)
+				return nil
+			})
+		default:
+			err = t.handleMissingField()
+		}
+		if err != nil {
+			return nil, err
+		}
+		if _, err := t.tryConsume(","); err != nil {
+			return nil, err
+		}
+	}
+	if !t.atEnd() {
+		return nil, jsonFormatParseErr("Expecting the end of the stream, but there seems to be more data!  Check the input for a valid JSON format.")
+	}
+	return out, nil
+}
+
+type mergedUnfreezeAssetContract struct {
+	hasOwner bool
+	ownerRaw []byte
+}
+
+func mergeUnfreezeAssetContractJSON(rawBody []byte, visible bool) (*mergedUnfreezeAssetContract, error) {
+	t, err := newJavaJsonFormatTokenizer(rawBody)
+	if err != nil {
+		return nil, err
+	}
+	if err := t.consume("{"); err != nil {
+		return nil, err
+	}
+	out := &mergedUnfreezeAssetContract{}
+	for {
+		closed, err := t.tryConsume("}")
+		if err != nil {
+			return nil, err
+		}
+		if closed {
+			break
+		}
+		key, err := t.consumeIdentifier()
+		if err != nil {
+			return nil, err
+		}
+		switch key {
+		case "owner_address":
+			err = t.mergeKnownField(func() error {
+				b, err := t.consumeByteString("protocol.UnfreezeAssetContract.owner_address", true, visible)
+				if err != nil {
+					return err
+				}
+				out.ownerRaw = b
+				out.hasOwner = true
+				return nil
+			})
+		default:
+			err = t.handleMissingField()
+		}
+		if err != nil {
+			return nil, err
+		}
+		if _, err := t.tryConsume(","); err != nil {
+			return nil, err
+		}
+	}
+	if !t.atEnd() {
+		return nil, jsonFormatParseErr("Expecting the end of the stream, but there seems to be more data!  Check the input for a valid JSON format.")
+	}
+	return out, nil
+}
+
+// ── Servlet-level Java JSONObject helpers (Util.java:537-633) ────────────────
+
+func parseJavaPermissionIDNode(obj *javaJSONNode) (int32, error) {
+	if obj == nil || obj.kind != jObject {
+		return 0, nil
+	}
+	node, ok := obj.fields["Permission_id"]
 	if !ok {
 		return 0, nil
 	}
-	return parsePermissionIDRaw(raw)
+	invalid := newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
+		"invalid Permission_id: expect a 32-bit integer", true)
+	if node == nil || node.kind == jNull {
+		return 0, invalid
+	}
+	switch node.kind {
+	case jNumber:
+		if !node.isInt32 {
+			return 0, invalid
+		}
+		return int32(node.intVal), nil
+	case jString:
+		v, err := parseJavaInt32(node.str)
+		if err != nil {
+			return 0, invalid
+		}
+		return v, nil
+	default:
+		return 0, invalid
+	}
 }
 
-func decodeJSONWithExactPermissionID(w http.ResponseWriter, r *http.Request, dst any) (int32, bool) {
-	rawBody, err := io.ReadAll(r.Body)
-	if err != nil {
-		writeReadBodyError(w, err)
-		return 0, false
-	}
-	// Run Java first-pass scanner BEFORE Go json.Unmarshal so identifier,
-	// depth, token, unknown-collection, and bare-number rules execute first.
-	permID, err := extractExactPermissionID(rawBody)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return 0, false
-	}
-	if err := json.Unmarshal(rawBody, dst); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
-		return 0, false
-	}
-	return permID, true
-}
-
-var triggerStrictInt64Keys = map[string]bool{
-	"call_value":       true,
-	"call_token_value": true,
-	"token_id":         true,
-}
-
-type httpTriggerRequest struct {
-	ownerAddress     string
-	contractAddress  string
-	functionSelector string
-	parameter        string
-	data             string
-	callValue        int64
-	callTokenValue   int64
-	tokenID          int64
-	feeLimit         int64
-	visible          bool
-	hasPermissionID  bool
-	rawPermissionID  []byte
-	hasExtraData     bool
-	rawExtraData     []byte
-}
-
-func decodeExactJSONString(raw []byte) (string, error) {
-	tr := bytes.TrimSpace(raw)
-	if len(tr) == 0 || bytes.Equal(tr, []byte("null")) {
-		return "", nil
-	}
-	var s string
-	if err := json.Unmarshal(tr, &s); err != nil {
-		return "", errors.New("invalid string field")
-	}
-	return s, nil
-}
-
-func decodeExactJSONInt64(raw []byte) (int64, error) {
-	tr := bytes.TrimSpace(raw)
-	if len(tr) == 0 || bytes.Equal(tr, []byte("null")) {
+func getJavaJSONLongValue(obj *javaJSONNode, key string) (int64, error) {
+	invalid := newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
+		"invalid key ["+key+"]: expect a 64-bit integer", true)
+	if obj == nil || obj.kind != jObject {
 		return 0, nil
 	}
-	n, err := strconv.ParseInt(string(tr), 10, 64)
-	if err != nil {
-		return 0, errors.New("invalid integer field")
+	node, ok := obj.fields[key]
+	if !ok || node == nil || node.kind == jNull {
+		return 0, nil
 	}
-	return n, nil
+	switch node.kind {
+	case jNumber:
+		if utf16CodeUnitLen(string(node.raw)) > maxJavaJSONIntValueLen {
+			return 0, invalid
+		}
+		if node.isInt64 {
+			return node.intVal, nil
+		}
+		n, err := parseJavaFeeLimitString(string(node.raw))
+		if err != nil {
+			return 0, invalid
+		}
+		return n, nil
+	case jString:
+		n, err := parseJavaFeeLimitString(node.str)
+		if err != nil {
+			return 0, invalid
+		}
+		return n, nil
+	default:
+		return 0, invalid
+	}
 }
 
-func decodeExactJSONBool(raw []byte) (bool, error) {
-	tr := bytes.TrimSpace(raw)
-	if len(tr) == 0 || bytes.Equal(tr, []byte("null")) {
-		return false, nil
-	}
-	if bytes.Equal(tr, []byte("true")) {
-		return true, nil
-	}
-	if bytes.Equal(tr, []byte("false")) {
-		return false, nil
-	}
-	return false, errors.New("invalid boolean field")
-}
-
-func parseJavaFeeLimitRaw(raw []byte) (int64, error) {
-	var v jsonInt64
-	if err := v.UnmarshalJSON(raw); err != nil {
-		return 0, err
-	}
-	return int64(v), nil
-}
-
-func parseJavaExtraDataBytes(raw []byte, visible bool) ([]byte, error) {
-	tr := bytes.TrimSpace(raw)
-	if len(tr) == 0 || bytes.Equal(tr, []byte("null")) {
+func parseJavaExtraDataNode(obj *javaJSONNode, visible bool) ([]byte, error) {
+	if obj == nil || obj.kind != jObject {
 		return nil, nil
 	}
-	var s string
-	if tr[0] == '"' {
-		if err := json.Unmarshal(tr, &s); err != nil {
-			return nil, errors.New("invalid extra_data")
-		}
-	} else {
-		// FastJSON JSONObject.getString converts primitive values to string.
-		s = string(tr)
+	node, ok := obj.fields["extra_data"]
+	if !ok {
+		return nil, nil
+	}
+	s, nonNull := node.asJavaString()
+	if !nonNull {
+		// Match java-tron Util.java:573-588: containsKey("extra_data") is true,
+		// getString("extra_data") returns null, and data.length() throws NPE.
+		return nil, newJavaHTTPException("java.lang.NullPointerException",
+			`Cannot invoke "String.length()" because "data" is null`, false)
 	}
 	if len(s) == 0 {
 		return nil, nil
@@ -1944,152 +2698,188 @@ func parseJavaExtraDataBytes(raw []byte, visible bool) ([]byte, error) {
 	if visible {
 		return []byte(s), nil
 	}
-	return parseBytes(s, false)
-}
-
-func decodeHTTPTriggerRequest(rawBody []byte, parseFeeLimit bool) (*httpTriggerRequest, error) {
-	fields, err := scanJavaJSONFirstPass(rawBody, nil, triggerStrictInt64Keys)
+	b, err := javaFromHexString(s)
 	if err != nil {
-		return nil, err
+		return nil, newJavaHTTPException("org.bouncycastle.util.encoders.DecoderException",
+			"exception decoding Hex string: invalid hex", false)
 	}
-	req := &httpTriggerRequest{}
-	if raw, ok := fields["visible"]; ok {
-		v, err := decodeExactJSONBool(raw)
-		if err != nil {
-			return nil, err
-		}
-		req.visible = v
-	}
-	if raw, ok := fields["owner_address"]; ok {
-		s, err := decodeExactJSONString(raw)
-		if err != nil {
-			return nil, err
-		}
-		req.ownerAddress = s
-	}
-	if raw, ok := fields["contract_address"]; ok {
-		s, err := decodeExactJSONString(raw)
-		if err != nil {
-			return nil, err
-		}
-		req.contractAddress = s
-	}
-	if raw, ok := fields["function_selector"]; ok {
-		s, err := decodeExactJSONString(raw)
-		if err != nil {
-			return nil, err
-		}
-		req.functionSelector = s
-	}
-	if raw, ok := fields["parameter"]; ok {
-		s, err := decodeExactJSONString(raw)
-		if err != nil {
-			return nil, err
-		}
-		req.parameter = s
-	}
-	if raw, ok := fields["data"]; ok {
-		s, err := decodeExactJSONString(raw)
-		if err != nil {
-			return nil, err
-		}
-		req.data = s
-	}
-	if raw, ok := fields["call_value"]; ok {
-		n, err := decodeExactJSONInt64(raw)
-		if err != nil {
-			return nil, err
-		}
-		req.callValue = n
-	}
-	if raw, ok := fields["call_token_value"]; ok {
-		n, err := decodeExactJSONInt64(raw)
-		if err != nil {
-			return nil, err
-		}
-		req.callTokenValue = n
-	}
-	if raw, ok := fields["token_id"]; ok {
-		n, err := decodeExactJSONInt64(raw)
-		if err != nil {
-			return nil, err
-		}
-		req.tokenID = n
-	}
-	if parseFeeLimit {
-		if raw, ok := fields["fee_limit"]; ok {
-			// Convert ONLY the final exact-case "fee_limit" token after pass-1
-			// succeeds (so {"fee_limit":"bad","fee_limit":420} -> 420 while
-			// {"fee_limit":420.0,"fee_limit":420} already failed pass-1).
-			n, err := parseJavaFeeLimitRaw(raw)
-			if err != nil {
-				return nil, err
-			}
-			req.feeLimit = n
-		}
-	}
-	if raw, ok := fields["Permission_id"]; ok {
-		req.hasPermissionID = true
-		req.rawPermissionID = raw
-	}
-	if raw, ok := fields["extra_data"]; ok {
-		req.hasExtraData = true
-		req.rawExtraData = raw
-	}
-	return req, nil
+	return b, nil
 }
 
-func detectVisibleFlagBestEffort(rawBody []byte) bool {
-	var m map[string]json.RawMessage
-	if err := json.Unmarshal(rawBody, &m); err != nil {
-		return false
+type httpTriggerRequest struct {
+	jsonObj          *javaJSONNode
+	owner            common.Address
+	rawOwner         []byte
+	hasOwner         bool
+	ownerValid       bool
+	contract         common.Address
+	nonEmptyContract bool
+	data             []byte
+	callValue        int64
+	callTokenValue   int64
+	tokenID          int64
+	feeLimit         int64
+	visible          bool
+	hasPermissionID  bool
+	hasExtraData     bool
+}
+
+// decodeHTTPTriggerRequest mirrors java-tron TriggerSmartContractServlet /
+// TriggerConstantContractServlet / EstimateEnergyServlet in exact stage order:
+//  1. Util.getVisiblePost -> JSON.parseObject (failure leaves visible=false)
+//  2. validateParameter on JSONObject (InvalidParameterException)
+//  3. JsonFormat.merge sequential protobuf field merging (ParseException)
+//  4. Util.parseMethod(selector, parameter) + single ByteArray.fromHexString
+//  5. On triggersmartcontract only: Util.getJsonLongValue for call_token_value,
+//     token_id, call_value, fee_limit.
+func decodeHTTPTriggerRequest(rawBody []byte, isSmartContract bool) (*httpTriggerRequest, bool, error) {
+	// Stage 1: Jackson JSON.parseObject + Util.getVisiblePost (visible stays false if this fails).
+	jsonObj, err := parseJavaJSONObject(rawBody)
+	if err != nil {
+		return nil, false, err
 	}
-	raw, ok := m["visible"]
-	return ok && bytes.Equal(bytes.TrimSpace(raw), []byte("true"))
+	visible := jsonObj.getJavaVisible()
+
+	// Stage 2: Servlet validateParameter on JSONObject.
+	ownerStr, hasOwnerStr := jsonObj.getJavaString("owner_address")
+	if !hasOwnerStr || ownerStr == "" {
+		return nil, visible, newJavaHTTPException("java.security.InvalidParameterException", "owner_address isn't set.", false)
+	}
+	contractStr, hasContractStr := jsonObj.getJavaString("contract_address")
+	if isSmartContract {
+		if !hasContractStr || contractStr == "" {
+			return nil, visible, newJavaHTTPException("java.security.InvalidParameterException", "contract_address isn't set.", false)
+		}
+	} else {
+		dataStr, hasDataStr := jsonObj.getJavaString("data")
+		if (!hasContractStr || contractStr == "") && (!hasDataStr || dataStr == "") {
+			return nil, visible, newJavaHTTPException("java.security.InvalidParameterException", "At least one of contract_address and data must be set.", false)
+		}
+		selStr, hasSelStr := jsonObj.getJavaString("function_selector")
+		if (!hasContractStr || contractStr == "") && hasSelStr && selStr != "" && hasDataStr && dataStr != "" {
+			return nil, visible, newJavaHTTPException("java.security.InvalidParameterException", "While trying to deploy, function_selector and data can not be both set.", false)
+		}
+	}
+
+	// Stage 3: JsonFormat.merge sequential protobuf parsing.
+	merged, err := mergeTriggerSmartContractJSON(rawBody, visible)
+	if err != nil {
+		return nil, visible, err
+	}
+
+	// Stage 4: Util.parseMethod(selector, parameter) + single ByteArray.fromHexString.
+	data := merged.data
+	if selector, ok := jsonObj.getJavaString("function_selector"); ok && selector != "" {
+		paramStr, _ := jsonObj.getJavaString("parameter")
+		selectorHash := common.Keccak256([]byte(selector))
+		combinedHex := hex.EncodeToString(selectorHash[:4]) + paramStr
+		parsedData, decErr := javaFromHexString(combinedHex)
+		if decErr != nil {
+			return nil, visible, newJavaHTTPException("org.bouncycastle.util.encoders.DecoderException", "exception decoding Hex string: invalid hex", false)
+		}
+		data = parsedData
+	}
+
+	callValue := merged.callValue
+	callTokenValue := merged.callTokenValue
+	tokenID := merged.tokenID
+	var feeLimit int64
+
+	// Stage 5: TriggerSmartContractServlet.java:74-77 overrides call_* / fee_limit from JSONObject.
+	if isSmartContract {
+		callTokenValue, err = getJavaJSONLongValue(jsonObj, "call_token_value")
+		if err != nil {
+			return nil, visible, err
+		}
+		tokenID, err = getJavaJSONLongValue(jsonObj, "token_id")
+		if err != nil {
+			return nil, visible, err
+		}
+		callValue, err = getJavaJSONLongValue(jsonObj, "call_value")
+		if err != nil {
+			return nil, visible, err
+		}
+		feeLimit, err = getJavaJSONLongValue(jsonObj, "fee_limit")
+		if err != nil {
+			return nil, visible, err
+		}
+	}
+
+	ownerValid := len(merged.ownerRaw) == common.AddressLength && merged.ownerRaw[0] == common.AddressPrefixMainnet
+	var contractAddr common.Address
+	nonEmptyContract := len(merged.contractRaw) > 0
+	if nonEmptyContract && len(merged.contractRaw) == common.AddressLength && merged.contractRaw[0] == common.AddressPrefixMainnet {
+		contractAddr = common.BytesToAddress(merged.contractRaw)
+	}
+	_, hasPerm := jsonObj.fields["Permission_id"]
+	_, hasExtra := jsonObj.fields["extra_data"]
+
+	return &httpTriggerRequest{
+		jsonObj:          jsonObj,
+		owner:            common.BytesToAddress(merged.ownerRaw),
+		rawOwner:         merged.ownerRaw,
+		hasOwner:         merged.hasOwner,
+		ownerValid:       ownerValid,
+		contract:         contractAddr,
+		nonEmptyContract: nonEmptyContract,
+		data:             data,
+		callValue:        callValue,
+		callTokenValue:   callTokenValue,
+		tokenID:          tokenID,
+		feeLimit:         feeLimit,
+		visible:          visible,
+		hasPermissionID:  hasPerm,
+		hasExtraData:     hasExtra,
+	}, visible, nil
+}
+
+func populateHTTPTriggerResultFields(w http.ResponseWriter, resp map[string]interface{}, result *TriggerResult, visible bool) {
+	if result == nil {
+		return
+	}
+	resp["energy_used"] = result.EnergyUsed
+	if result.EnergyPenalty != 0 {
+		resp["energy_penalty"] = result.EnergyPenalty
+	}
+	resp["constant_result"] = []string{hex.EncodeToString(result.Result)}
+	if len(result.Logs) > 0 {
+		logs := make([]map[string]interface{}, len(result.Logs))
+		opts := responseTronJSON(w).withVisible(visible)
+		for i, l := range result.Logs {
+			logs[i] = opts.marshalMessage(l.ProtoReflect())
+		}
+		resp["logs"] = logs
+	}
+	if len(result.InternalTransactions) > 0 {
+		itxs := make([]map[string]interface{}, len(result.InternalTransactions))
+		opts := responseTronJSON(w).withVisible(visible)
+		for i, it := range result.InternalTransactions {
+			itxs[i] = opts.marshalMessage(it.ProtoReflect())
+		}
+		resp["internal_transactions"] = itxs
+	}
 }
 
 func writeHTTPTriggerOtherError(w http.ResponseWriter, visible bool, err error) {
-	msg := "invalid request"
-	if err != nil && err.Error() != "" {
-		msg = err.Error()
-	}
+	writeHTTPTriggerOtherErrorWithResult(w, visible, err, nil, 0, false)
+}
+
+func writeHTTPTriggerOtherErrorWithResult(w http.ResponseWriter, visible bool, err error, result *TriggerResult, execTimeUs int64, includeExecTime bool) {
 	resp := map[string]interface{}{
 		"result": map[string]interface{}{
-			"result":  false,
 			"code":    "OTHER_ERROR",
-			"message": formatHTTPResultMessage(msg, visible),
+			"message": formatHTTPResultMessage(formatHTTPExceptionMessage(err), visible),
 		},
+	}
+	if includeExecTime {
+		resp["execution_time_us"] = execTimeUs
+	}
+	if result != nil {
+		populateHTTPTriggerResultFields(w, resp, result, visible)
 	}
 	jsonData, _ := json.Marshal(resp)
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(jsonData)
-}
-
-// parseHTTPTriggerAddress preserves raw hex address bytes when visible=false so
-// non-empty short/zero contract addresses (e.g. "00") never convert into
-// contract deployment and oversized hex owners are neither truncated nor
-// accepted as valid 21-byte 0x41 TRON addresses.
-func parseHTTPTriggerAddress(s string, visible bool) (addr common.Address, raw []byte, valid bool, err error) {
-	if s == "" {
-		return common.Address{}, nil, false, errors.New("empty address")
-	}
-	if visible {
-		a, err := crypto.Base58ToAddress(s)
-		if err != nil {
-			return common.Address{}, nil, false, err
-		}
-		return a, append([]byte(nil), a[:]...), true, nil
-	}
-	trimmed := strings.TrimPrefix(strings.TrimPrefix(s, "0X"), "0x")
-	if len(trimmed)%2 == 1 {
-		trimmed = "0" + trimmed
-	}
-	raw, err = hex.DecodeString(trimmed)
-	if err != nil {
-		return common.Address{}, nil, false, fmt.Errorf("decode hex address: %w", err)
-	}
-	valid = len(raw) == common.AddressLength && raw[0] == 0x41
-	return common.BytesToAddress(raw), raw, valid, nil
 }
 
 func javaVMExceptionClass(err error, msg string) string {
@@ -2126,7 +2916,8 @@ func javaVMExceptionClass(err error, msg string) string {
 	case errors.Is(err, vm.ErrLegacyEndowmentOutOfRange):
 		return "class java.lang.ArithmeticException"
 	case errors.Is(err, vm.ErrLegacyCreateEmptyCode),
-		errors.Is(err, vm.ErrPrecompileUnknown):
+		errors.Is(err, vm.ErrPrecompileUnknown),
+		errors.Is(err, ErrDataWordOverflow):
 		return "class java.lang.RuntimeException"
 	case errors.Is(err, vm.ErrValidateForSmartContract),
 		errors.Is(err, vm.ErrSelfDestructTransferFailure),
@@ -2194,7 +2985,7 @@ func FormatEstimateEnergyErrorMessage(err error) string {
 	if err == nil {
 		return ""
 	}
-	if errors.Is(err, vm.ErrAlreadyTimeOut) {
+	if errors.Is(err, vm.ErrAlreadyTimeOut) || errors.Is(err, ErrDataWordOverflow) {
 		return FormatTriggerVMErrorMessage(err)
 	}
 	var ie *ContractInfraError
@@ -2252,7 +3043,7 @@ func httpEstimateEnergyErrorCode(err error) string {
 	if errors.As(err, &ve) || errors.Is(err, vm.ErrInsufficientBalance) {
 		return "CONTRACT_VALIDATE_ERROR"
 	}
-	if errors.Is(err, vm.ErrAlreadyTimeOut) || isVMInfrastructureSentinel(err) {
+	if errors.Is(err, vm.ErrAlreadyTimeOut) || errors.Is(err, ErrDataWordOverflow) || isVMInfrastructureSentinel(err) {
 		return "OTHER_ERROR"
 	}
 	var ce *ContractExeError
@@ -3062,45 +3853,53 @@ func (api *API) proposalCreate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	var body struct {
-		OwnerAddress string `json:"owner_address"`
-		Parameters   []struct {
-			Key   int64 `json:"key"`
-			Value int64 `json:"value"`
-		} `json:"parameters"`
-		Visible bool `json:"visible"`
-	}
-	permID, ok := decodeJSONWithExactPermissionID(w, r, &body)
-	if !ok {
+	rawBody, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeReadBodyError(w, err)
 		return
 	}
-	owner, err := parseAddress(body.OwnerAddress, body.Visible)
+	// Match java-tron ProposalCreateServlet.java:31-48:
+	// JSON.parseObject + Util.getVisiblePost -> JsonFormat.merge -> build tx ->
+	// Util.setTransactionPermissionId AFTER tx construction, emitting HTTP 200
+	// Util.processError JSON envelope on parse/conversion failures.
+	jsonObj, err := parseJavaJSONObject(rawBody)
 	if err != nil {
-		httpFieldErr(w, "owner_address", err)
+		writeHTTPProcessError(w, err)
 		return
 	}
-	params := make(map[int64]int64, len(body.Parameters))
-	orderedParams := make([]orderedInt64MapEntry, 0, len(body.Parameters))
-	for _, p := range body.Parameters {
-		params[p.Key] = p.Value
-		orderedParams = append(orderedParams, orderedInt64MapEntry{key: p.Key, value: p.Value})
-	}
-	tx, err := api.backend.BuildProposalCreateTransaction(owner, params)
+	visible := jsonObj.getJavaVisible()
+	merged, err := mergeProposalCreateContractJSON(rawBody, visible)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeHTTPProcessError(w, err)
+		return
+	}
+	if len(merged.ownerRaw) != common.AddressLength || merged.ownerRaw[0] != common.AddressPrefixMainnet {
+		writeHTTPProcessError(w, errors.New("Invalid ownerAddress"))
+		return
+	}
+	owner := common.BytesToAddress(merged.ownerRaw)
+	tx, err := api.backend.BuildProposalCreateTransaction(owner, merged.params)
+	if err != nil {
+		writeHTTPProcessError(w, err)
+		return
+	}
+	// Apply Permission_id AFTER transaction construction (ProposalCreateServlet.java:43).
+	permID, err := parseJavaPermissionIDNode(jsonObj)
+	if err != nil {
+		writeHTTPProcessError(w, err)
 		return
 	}
 	// Preserve caller's exact parameter entry order in the protobuf wire bytes
 	// (matching Java LinkedHashMap) so txID and structured round-trips stay stable.
 	if tx.GetRawData() != nil && len(tx.RawData.Contract) > 0 {
-		if len(orderedParams) > 0 && tx.RawData.Contract[0].Parameter != nil {
-			tx.RawData.Contract[0].Parameter.Value = encodeOrderedProposalCreateContract(owner, orderedParams)
+		if len(merged.orderedParams) > 0 && tx.RawData.Contract[0].Parameter != nil {
+			tx.RawData.Contract[0].Parameter.Value = encodeOrderedProposalCreateContract(owner, merged.orderedParams)
 		}
 		if permID > 0 {
 			tx.RawData.Contract[0].PermissionId = permID
 		}
 	}
-	writeVisibleTransactionJSON(w, tx, body.Visible)
+	writeVisibleTransactionJSON(w, tx, visible)
 }
 
 func (api *API) proposalApprove(w http.ResponseWriter, r *http.Request) {

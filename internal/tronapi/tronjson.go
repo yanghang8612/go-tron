@@ -362,9 +362,6 @@ func computeCreateSmartContractAddress(rawMsg proto.Message, txHash []byte) (com
 		return common.Address{}, false
 	}
 	owner := deploy.GetOwnerAddress()
-	if len(owner) == 0 {
-		return common.Address{}, false
-	}
 	combined := make([]byte, len(txHash)+len(owner))
 	copy(combined, txHash)
 	copy(combined[len(txHash):], owner)

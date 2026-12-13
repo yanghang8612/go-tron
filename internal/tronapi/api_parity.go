@@ -519,35 +519,49 @@ func (api *API) unfreezeAsset(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	var body struct {
-		OwnerAddress string `json:"owner_address"`
-		Visible      bool   `json:"visible"`
-	}
-	permID, ok := decodeJSONWithExactPermissionID(w, r, &body)
-	if !ok {
-		return
-	}
-	if body.OwnerAddress == "" {
-		http.Error(w, "owner_address required", http.StatusBadRequest)
-		return
-	}
-	owner, err := parseAddress(body.OwnerAddress, body.Visible)
+	rawBody, err := io.ReadAll(r.Body)
 	if err != nil {
-		httpFieldErr(w, "owner_address", err)
+		writeReadBodyError(w, err)
 		return
 	}
+	// Match java-tron UnFreezeAssetServlet.java:30-44:
+	// JSON.parseObject + Util.getVisiblePost -> JsonFormat.merge -> build tx ->
+	// Util.setTransactionPermissionId AFTER tx construction, emitting HTTP 200
+	// Util.processError JSON envelope on parse/conversion failures.
+	jsonObj, err := parseJavaJSONObject(rawBody)
+	if err != nil {
+		writeHTTPProcessError(w, err)
+		return
+	}
+	visible := jsonObj.getJavaVisible()
+	merged, err := mergeUnfreezeAssetContractJSON(rawBody, visible)
+	if err != nil {
+		writeHTTPProcessError(w, err)
+		return
+	}
+	if len(merged.ownerRaw) != common.AddressLength || merged.ownerRaw[0] != common.AddressPrefixMainnet {
+		writeHTTPProcessError(w, errors.New("Invalid ownerAddress"))
+		return
+	}
+	owner := common.BytesToAddress(merged.ownerRaw)
 	contract := &contractpb.UnfreezeAssetContract{
 		OwnerAddress: owner[:],
 	}
 	tx, err := api.backend.BuildContractTransaction(corepb.Transaction_Contract_UnfreezeAssetContract, contract, 0)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeHTTPProcessError(w, err)
+		return
+	}
+	// Apply Permission_id AFTER transaction construction (UnFreezeAssetServlet.java:39).
+	permID, err := parseJavaPermissionIDNode(jsonObj)
+	if err != nil {
+		writeHTTPProcessError(w, err)
 		return
 	}
 	if permID > 0 && tx.RawData != nil && len(tx.RawData.Contract) > 0 {
 		tx.RawData.Contract[0].PermissionId = permID
 	}
-	writeVisibleTransactionJSON(w, tx, body.Visible)
+	writeVisibleTransactionJSON(w, tx, visible)
 }
 
 // ── /wallet/getmemofee ───────────────────────────────────────────────────────
