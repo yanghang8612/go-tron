@@ -581,6 +581,11 @@ func (b *solidTestBackend) TriggerConstantContractWithOptionsAt(owner, contract 
 }
 
 func (b *solidTestBackend) TriggerConstantContractWithOptionsAtContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (*tronapi.TriggerResult, error) {
+	if b.onCtxCall != nil {
+		if err := b.onCtxCall(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -598,6 +603,11 @@ func (b *solidTestBackend) EstimateEnergyWithOptions(owner, contract common.Addr
 }
 
 func (b *solidTestBackend) EstimateEnergyWithOptionsContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (int64, error) {
+	if b.onCtxCall != nil {
+		if err := b.onCtxCall(ctx); err != nil {
+			return 0, err
+		}
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
@@ -621,6 +631,11 @@ func (b *solidTestBackend) EstimateEnergyWithOptionsAt(owner, contract common.Ad
 }
 
 func (b *solidTestBackend) EstimateEnergyWithOptionsAtContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (int64, error) {
+	if b.onCtxCall != nil {
+		if err := b.onCtxCall(ctx); err != nil {
+			return 0, err
+		}
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return 0, ctx.Err()
 	}

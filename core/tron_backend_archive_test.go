@@ -3012,7 +3012,7 @@ func TestArchiveQuery_GatedOnHistoryEnabled(t *testing.T) {
 	if _, err := b.GetBalanceAt(recipient, head); err != nil {
 		t.Errorf("GetBalanceAt(recipient, head) with history disabled: %v", err)
 	}
-	if gas, err := b.EstimateGasAt(&witness, &recipient, nil, 0, head); err != nil || gas != 0 {
+	if gas, err := b.EstimateGasAt(&witness, &recipient, nil, 1, head); err != nil || gas != 0 {
 		t.Errorf("EstimateGasAt(recipient, empty data, head) = %d, err %v, want 0/nil", gas, err)
 	}
 	// A block past head must fail before the history-enabled gate; returning

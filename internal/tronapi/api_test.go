@@ -85,6 +85,8 @@ type stubBackend struct {
 	buildTriggerTx              *corepb.Transaction
 	buildTriggerErr             error
 	buildTransferTx             *corepb.Transaction
+	proposalCreateTx            *corepb.Transaction
+	txs                         map[common.Hash]*corepb.Transaction
 	// M9.7: controlled by test to simulate validate failure
 	validateErr error
 	// Proposal output divergence test (D-4): canned proposals returned
@@ -183,6 +185,9 @@ func (s *stubBackend) TriggerConstantContractWithOptionsAtContext(ctx context.Co
 func (s *stubBackend) GetTransactionByID(h common.Hash) (*corepb.Transaction, error) {
 	if s.txErr != nil {
 		return nil, s.txErr
+	}
+	if s.txs != nil {
+		return s.txs[h], nil
 	}
 	return nil, nil
 }
@@ -318,6 +323,9 @@ func (s *stubBackend) NextMaintenanceTimeAt(blockNum uint64) (int64, error) {
 	return 0, nil
 }
 func (s *stubBackend) BuildProposalCreateTransaction(owner common.Address, params map[int64]int64) (*corepb.Transaction, error) {
+	if s.proposalCreateTx != nil {
+		return proto.Clone(s.proposalCreateTx).(*corepb.Transaction), nil
+	}
 	return nil, nil
 }
 func (s *stubBackend) BuildProposalApproveTransaction(owner common.Address, proposalID int64, approve bool) (*corepb.Transaction, error) {

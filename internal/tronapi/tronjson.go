@@ -18,6 +18,9 @@ import (
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/crypto"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -206,7 +209,27 @@ func (opts tronJSON) marshalAny(msg protoreflect.Message) map[string]any {
 				*opts.anyUnpacks++
 				nested := opts
 				nested.anyDepth++
-				result["value"] = nested.marshalMessage(inner.ProtoReflect())
+				innerMap := nested.marshalMessage(inner.ProtoReflect())
+				if inner.ProtoReflect().Descriptor().FullName() == "protocol.ProposalCreateContract" {
+					if entries, ok := extractOrderedInt64MapEntries(valueBytes, 2); ok && len(entries) > 0 {
+						ordered := make([]any, len(entries))
+						for i, e := range entries {
+							if opts.int64AsString {
+								ordered[i] = map[string]any{
+									"key":   strconv.FormatInt(e.key, 10),
+									"value": strconv.FormatInt(e.value, 10),
+								}
+							} else {
+								ordered[i] = map[string]any{
+									"key":   e.key,
+									"value": e.value,
+								}
+							}
+						}
+						innerMap["parameters"] = ordered
+					}
+				}
+				result["value"] = innerMap
 				return result
 			}
 		}
@@ -305,19 +328,161 @@ func addTxIDsToBlock(result map[string]any, msg proto.Message) {
 	}
 }
 
-// addTxComputedFields adds txID and raw_data_hex to a transaction map.
+// addTxComputedFields adds txID, raw_data_hex, and (for CreateSmartContract)
+// contract_address to a transaction map, matching java-tron Util.printTransactionToJSON.
 func addTxComputedFields(txMap map[string]any, txMsg protoreflect.Message) {
 	rawFD := txMsg.Descriptor().Fields().ByName("raw_data")
 	if rawFD == nil || !txMsg.Has(rawFD) {
 		return
 	}
-	rawBytes, err := proto.Marshal(txMsg.Get(rawFD).Message().Interface())
+	rawMsg := txMsg.Get(rawFD).Message().Interface()
+	rawBytes, err := proto.Marshal(rawMsg)
 	if err != nil {
 		return
 	}
 	h := sha256.Sum256(rawBytes)
 	txMap["txID"] = hex.EncodeToString(h[:])
 	txMap["raw_data_hex"] = hex.EncodeToString(rawBytes)
+	if contractAddr, ok := computeCreateSmartContractAddress(rawMsg, h[:]); ok {
+		txMap["contract_address"] = hex.EncodeToString(contractAddr[:])
+	}
+}
+
+func computeCreateSmartContractAddress(rawMsg proto.Message, txHash []byte) (common.Address, bool) {
+	raw, ok := rawMsg.(*corepb.TransactionRaw)
+	if !ok || raw == nil || len(raw.Contract) == 0 {
+		return common.Address{}, false
+	}
+	c := raw.Contract[0]
+	if c == nil || c.Type != corepb.Transaction_Contract_CreateSmartContract || c.Parameter == nil {
+		return common.Address{}, false
+	}
+	var deploy contractpb.CreateSmartContract
+	if err := proto.Unmarshal(c.Parameter.Value, &deploy); err != nil {
+		return common.Address{}, false
+	}
+	owner := deploy.GetOwnerAddress()
+	if len(owner) == 0 {
+		return common.Address{}, false
+	}
+	combined := make([]byte, len(txHash)+len(owner))
+	copy(combined, txHash)
+	copy(combined[len(txHash):], owner)
+	h := crypto.Keccak256(combined)
+	var addr common.Address
+	addr[0] = common.AddressPrefixMainnet
+	copy(addr[1:], h[12:32])
+	return addr, true
+}
+
+type orderedInt64MapEntry struct {
+	key   int64
+	value int64
+}
+
+// extractOrderedInt64MapEntries parses a protobuf map<int64,int64> field directly
+// from raw protobuf wire bytes, preserving Java LinkedHashMap first-seen insertion
+// order (with last-wins value semantics on duplicate keys) so structured JSON
+// round-trips preserve exact wire bytes and SHA-256 transaction IDs.
+func extractOrderedInt64MapEntries(raw []byte, mapFieldNum protowire.Number) ([]orderedInt64MapEntry, bool) {
+	var (
+		entries []orderedInt64MapEntry
+		seenIdx map[int64]int
+	)
+	b := raw
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return nil, false
+		}
+		b = b[n:]
+		if num == mapFieldNum && typ == protowire.BytesType {
+			entryBytes, m := protowire.ConsumeBytes(b)
+			if m < 0 {
+				return nil, false
+			}
+			b = b[m:]
+			var k, v int64
+			eb := entryBytes
+			for len(eb) > 0 {
+				en, et, l := protowire.ConsumeTag(eb)
+				if l < 0 {
+					return nil, false
+				}
+				eb = eb[l:]
+				if en == 1 && et == protowire.VarintType {
+					val, vl := protowire.ConsumeVarint(eb)
+					if vl < 0 {
+						return nil, false
+					}
+					k = int64(val)
+					eb = eb[vl:]
+				} else if en == 2 && et == protowire.VarintType {
+					val, vl := protowire.ConsumeVarint(eb)
+					if vl < 0 {
+						return nil, false
+					}
+					v = int64(val)
+					eb = eb[vl:]
+				} else {
+					sl := protowire.ConsumeFieldValue(en, et, eb)
+					if sl < 0 {
+						return nil, false
+					}
+					eb = eb[sl:]
+				}
+			}
+			if seenIdx == nil {
+				seenIdx = make(map[int64]int, 4)
+			}
+			if idx, exists := seenIdx[k]; exists {
+				entries[idx].value = v
+			} else {
+				seenIdx[k] = len(entries)
+				entries = append(entries, orderedInt64MapEntry{key: k, value: v})
+			}
+			continue
+		}
+		skip := protowire.ConsumeFieldValue(num, typ, b)
+		if skip < 0 {
+			return nil, false
+		}
+		b = b[skip:]
+	}
+	return entries, true
+}
+
+// encodeOrderedProposalCreateContract marshals a ProposalCreateContract directly
+// in the caller's parameter order (first-seen dedup, matching Java LinkedHashMap)
+// so /wallet/proposalcreate produces deterministic wire bytes matching input order.
+func encodeOrderedProposalCreateContract(owner common.Address, params []orderedInt64MapEntry) []byte {
+	var out []byte
+	if owner != (common.Address{}) {
+		out = protowire.AppendTag(out, 1, protowire.BytesType)
+		out = protowire.AppendBytes(out, owner[:])
+	}
+	seenIdx := make(map[int64]int, len(params))
+	dedup := make([]orderedInt64MapEntry, 0, len(params))
+	for _, p := range params {
+		if idx, exists := seenIdx[p.key]; exists {
+			dedup[idx].value = p.value
+		} else {
+			seenIdx[p.key] = len(dedup)
+			dedup = append(dedup, p)
+		}
+	}
+	for _, p := range dedup {
+		// Protobuf map entries always serialize both key (field 1) and value (field 2),
+		// even when either is 0 (matching both protobuf-java MapEntryLite and Go proto.Marshal).
+		var eb []byte
+		eb = protowire.AppendTag(eb, 1, protowire.VarintType)
+		eb = protowire.AppendVarint(eb, uint64(p.key))
+		eb = protowire.AppendTag(eb, 2, protowire.VarintType)
+		eb = protowire.AppendVarint(eb, uint64(p.value))
+		out = protowire.AppendTag(out, 2, protowire.BytesType)
+		out = protowire.AppendBytes(out, eb)
+	}
+	return out
 }
 
 // MarshalBroadcastResult creates a java-tron compatible broadcast response.

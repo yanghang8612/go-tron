@@ -484,7 +484,7 @@ func TestHTTP_BroadcastTransactionStructuredRawDataAndPQAndMaxBytes(t *testing.T
 			}
 		}
 	}
-	// Empty bytes field ("") in structured tx must decode cleanly without null/error.
+	// Empty bytes field ("") in structured tx must decode to exact TriggerSmartContract raw_data and txID.
 	emptyDataStructured := fmt.Sprintf(`{
 		"raw_data": {
 			"contract": [{
@@ -499,9 +499,87 @@ func TestHTTP_BroadcastTransactionStructuredRawDataAndPQAndMaxBytes(t *testing.T
 		},
 		"visible": true
 	}`, crypto.AddressToBase58(owner), crypto.AddressToBase58(to))
+	wantEmptyAny, _ := anypb.New(&contractpb.TriggerSmartContract{
+		OwnerAddress:    owner[:],
+		ContractAddress: to[:],
+	})
+	wantEmptyAny.TypeUrl = "type.googleapis.com/protocol.TriggerSmartContract"
+	wantEmptyRaw, _ := proto.Marshal(&corepb.TransactionRaw{
+		Contract:   []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_TriggerSmartContract, Parameter: wantEmptyAny}},
+		Timestamp:  1700000000000,
+		Expiration: 1700000060000,
+	})
+	wantEmptyHash := common.Sha256(wantEmptyRaw).Hex()
 	resEmptyData := postJSON(t, srv.URL+"/wallet/broadcasttransaction", emptyDataStructured)
-	if resEmptyData["result"] != true {
-		t.Fatalf("empty bytes field structured broadcast = %+v, want result=true", resEmptyData)
+	if resEmptyData["result"] != true || resEmptyData["txid"] != wantEmptyHash {
+		t.Fatalf("empty bytes field structured broadcast = %+v, want result=true txid=%s", resEmptyData, wantEmptyHash)
+	}
+	gotEmptyRaw, _ := proto.Marshal(stub.lastBroadcastTx.Proto().GetRawData())
+	if !bytes.Equal(gotEmptyRaw, wantEmptyRaw) {
+		t.Fatalf("empty bytes field raw_data mismatch:\ngot:  %x\nwant: %x", gotEmptyRaw, wantEmptyRaw)
+	}
+
+	// P1-R3-02: End-to-end /wallet/proposalcreate([19,0]) -> /wallet/gettransactionbyid ->
+	// structured-only /wallet/broadcasttransaction (WITHOUT raw_data_hex!) MUST preserve exact
+	// wire bytes, [19,0] order, and SHA-256 txID!
+	stub.proposalCreateTx, _ = tronapi.BuildTransaction(10, bytes.Repeat([]byte{0x55}, 32), 1700000000000,
+		corepb.Transaction_Contract_ProposalCreateContract,
+		&contractpb.ProposalCreateContract{OwnerAddress: owner[:], Parameters: map[int64]int64{19: 100000, 0: 3600000}}, 0)
+	createdProp := postJSON(t, srv.URL+"/wallet/proposalcreate", fmt.Sprintf(
+		`{"owner_address":"%s","parameters":[{"key":19,"value":100000},{"key":0,"value":3600000}],"visible":true}`,
+		crypto.AddressToBase58(owner),
+	))
+	createdTxID, _ := createdProp["txID"].(string)
+	createdRawHex, _ := createdProp["raw_data_hex"].(string)
+	createdRawBytes, err := hex.DecodeString(createdRawHex)
+	if err != nil || len(createdRawBytes) == 0 {
+		t.Fatalf("proposalcreate raw_data_hex decode err=%v hex=%q", err, createdRawHex)
+	}
+	var createdRawPB corepb.TransactionRaw
+	if err := proto.Unmarshal(createdRawBytes, &createdRawPB); err != nil {
+		t.Fatalf("proposalcreate unmarshal raw_data: %v", err)
+	}
+	// Verify outbound JSON emitted [19, 0] (NOT lexicographically sorted [0, 19])!
+	createdParams := createdProp["raw_data"].(map[string]any)["contract"].([]any)[0].(map[string]any)["parameter"].(map[string]any)["value"].(map[string]any)["parameters"].([]any)
+	if len(createdParams) != 2 || createdParams[0].(map[string]any)["key"].(float64) != 19 || createdParams[1].(map[string]any)["key"].(float64) != 0 {
+		t.Fatalf("proposalcreate outbound parameters order = %+v, want [19, 0]", createdParams)
+	}
+	// Serve the created proposal tx through /wallet/gettransactionbyid AND /wallet/getblockbynum (streaming).
+	createdTxPB := &corepb.Transaction{RawData: &createdRawPB}
+	createdTxHash := common.HexToHash(createdTxID)
+	stub.txs = map[common.Hash]*corepb.Transaction{createdTxHash: createdTxPB}
+	stub.blocks = map[uint64]*types.Block{
+		99: types.NewBlockFromPB(&corepb.Block{
+			BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 99, Timestamp: 1700000000000}},
+			Transactions: []*corepb.Transaction{createdTxPB},
+		}),
+	}
+	fetchedTxResp, err := http.Get(srv.URL + "/wallet/gettransactionbyid?value=" + createdTxID + "&visible=true")
+	if err != nil {
+		t.Fatalf("GET gettransactionbyid: %v", err)
+	}
+	defer fetchedTxResp.Body.Close()
+	var fetchedTx map[string]any
+	if err := json.NewDecoder(fetchedTxResp.Body).Decode(&fetchedTx); err != nil {
+		t.Fatalf("decode gettransactionbyid: %v", err)
+	}
+	// Strip raw_data_hex so broadcasttransaction MUST reconstruct purely from structured raw_data!
+	delete(fetchedTx, "raw_data_hex")
+	delete(fetchedTx, "txID")
+	roundTripBody, _ := json.Marshal(fetchedTx)
+	rtRes := postJSON(t, srv.URL+"/wallet/broadcasttransaction", string(roundTripBody))
+	if rtRes["result"] != true || rtRes["txid"] != createdTxID {
+		t.Fatalf("gettransactionbyid -> structured-only broadcast txid = %+v, want exact %s", rtRes, createdTxID)
+	}
+	gotRTRaw, _ := proto.Marshal(stub.lastBroadcastTx.Proto().GetRawData())
+	if !bytes.Equal(gotRTRaw, createdRawBytes) {
+		t.Fatalf("structured round-trip raw_data mismatch:\ngot:  %x\nwant: %x", gotRTRaw, createdRawBytes)
+	}
+	// Also verify streaming getblockbynum preserves [19, 0] order!
+	blkResp := postJSON(t, srv.URL+"/wallet/getblockbynum", `{"num":99,"visible":true}`)
+	blkParams := blkResp["transactions"].([]any)[0].(map[string]any)["raw_data"].(map[string]any)["contract"].([]any)[0].(map[string]any)["parameter"].(map[string]any)["value"].(map[string]any)["parameters"].([]any)
+	if len(blkParams) != 2 || blkParams[0].(map[string]any)["key"].(float64) != 19 || blkParams[1].(map[string]any)["key"].(float64) != 0 {
+		t.Fatalf("streaming getblockbynum parameters order = %+v, want [19, 0]", blkParams)
 	}
 
 	// (b) raw_data_hex only.
@@ -1106,7 +1184,7 @@ func TestHTTP_StreamingChunkBoundedFlushAndEarlyAbortOnWriteError(t *testing.T) 
 	api.RegisterRoutes(mux)
 
 	// (a) Healthy stream emits multiple bounded chunks without retaining the body in the writer,
-	// with maxChunk <= 128 KiB and bounded peak live heap (well below total streamed payload).
+	// with maxChunk <= 128 KiB and bounded live heap growth (strictly below total streamed payload).
 	runtime.GC()
 	var msBefore runtime.MemStats
 	runtime.ReadMemStats(&msBefore)
@@ -1114,6 +1192,7 @@ func TestHTTP_StreamingChunkBoundedFlushAndEarlyAbortOnWriteError(t *testing.T) 
 	rec := &chunkRecordingWriter{captureBody: false, hasher: streamHash}
 	req := httptest.NewRequest(http.MethodPost, "/wallet/getblockbylimitnext", strings.NewReader(`{"startNum":1000,"endNum":1100}`))
 	mux.ServeHTTP(rec, req)
+	runtime.GC()
 	var msAfter runtime.MemStats
 	runtime.ReadMemStats(&msAfter)
 	if rec.writeCalls < 8 {
@@ -1124,6 +1203,15 @@ func TestHTTP_StreamingChunkBoundedFlushAndEarlyAbortOnWriteError(t *testing.T) 
 	}
 	if rec.totalBytes < 512<<10 {
 		t.Fatalf("expected large multi-chunk stream (>512KiB), got %d bytes", rec.totalBytes)
+	}
+	// Verify post-stream retained live heap did not grow by the full streamed payload size.
+	var retainedGrowth uint64
+	if msAfter.HeapAlloc > msBefore.HeapAlloc {
+		retainedGrowth = msAfter.HeapAlloc - msBefore.HeapAlloc
+	}
+	if retainedGrowth >= uint64(rec.totalBytes) {
+		t.Fatalf("streaming retained heap grew by %d bytes >= total streamed %d bytes (before=%d after=%d)",
+			retainedGrowth, rec.totalBytes, msBefore.HeapAlloc, msAfter.HeapAlloc)
 	}
 	// Verify streaming output digest equals a separately decoded valid JSON payload.
 	recVerify := &chunkRecordingWriter{captureBody: true, hasher: sha256.New()}
@@ -1137,8 +1225,6 @@ func TestHTTP_StreamingChunkBoundedFlushAndEarlyAbortOnWriteError(t *testing.T) 
 	if err := json.Unmarshal(recVerify.buf.Bytes(), &decoded); err != nil || len(decoded.Block) != 100 {
 		t.Fatalf("streamed JSON decode failed: err=%v blocks=%d", err, len(decoded.Block))
 	}
-	_ = msBefore
-	_ = msAfter
 
 	// (b) Write error on chunk #2 must immediately stop encoding/writing remaining blocks.
 	failRec := &chunkRecordingWriter{failOnWrite: 2}
@@ -1239,26 +1325,94 @@ func TestHTTP_Round3ParityVisibleStreamingPaginationAndContext(t *testing.T) {
 		t.Fatalf("explicit limit=0 returned %d proposals (err=%v): %s", len(zeroProps.Proposals), err, recPropZero.Body.String())
 	}
 
-	// 4. function_selector overrides data, Permission_id is forwarded, failure includes result.code + UTF-8 message when visible=true.
+	// 3b. P2-R3-10: GET /wallet/listproposals?visible=true returns HTTP 200 with Base58 proposer & approvals!
+	recListProp := httptest.NewRecorder()
+	mux.ServeHTTP(recListProp, httptest.NewRequest(http.MethodGet, "/wallet/listproposals?visible=true", nil))
+	if recListProp.Code != http.StatusOK || !strings.Contains(recListProp.Body.String(), ownerB58) || !strings.Contains(recListProp.Body.String(), toB58) {
+		t.Fatalf("GET /wallet/listproposals?visible=true status=%d body=%s, want 200 with Base58 %s & %s", recListProp.Code, recListProp.Body.String(), ownerB58, toB58)
+	}
+
+	// 4. function_selector overrides data, Permission_id is forwarded, non-REVERT failures emit exact
+	// Java HTTP codes (CONTRACT_VALIDATE_ERROR for validation/ErrInsufficientBalance; OTHER_ERROR for
+	// VM runtime exceptions) AND omit transaction/energy_used/constant_result/logs/internal_transactions.
 	selHash := common.Keccak256([]byte("balanceOf(address)"))
 	wantSel := selHash[:4]
-	stub.triggerErr = errors.New("Smart contract is not exist.")
-	recConst := httptest.NewRecorder()
-	mux.ServeHTTP(recConst, httptest.NewRequest(http.MethodPost, "/wallet/triggerconstantcontract", strings.NewReader(fmt.Sprintf(
-		`{"owner_address":"%s","contract_address":"%s","data":"deadbeef","function_selector":"balanceOf(address)","Permission_id":2,"visible":true}`,
-		ownerB58, toB58,
-	))))
-	var constResp map[string]any
-	_ = json.Unmarshal(recConst.Body.Bytes(), &constResp)
-	resMap := constResp["result"].(map[string]any)
-	if resMap["result"] != false || resMap["code"] != "CONTRACT_VALIDATE_ERROR" || resMap["message"] != "Smart contract is not exist." {
-		t.Fatalf("triggerconstantcontract error result = %+v", resMap)
+	stub.triggerResult = &tronapi.TriggerResult{
+		Result:      []byte{0x01},
+		EnergyUsed:  123,
+		Transaction: sampleTransferTx(owner, to, 1),
+	}
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantCode string
+	}{
+		{"validate", errors.New("Smart contract is not exist."), "CONTRACT_VALIDATE_ERROR"},
+		{"insufficient_balance", vm.ErrInsufficientBalance, "CONTRACT_VALIDATE_ERROR"},
+		{"vm_out_of_energy", vm.ErrOutOfEnergy, "OTHER_ERROR"},
+		{"vm_trace_timeout", vm.ErrTraceTimeout, "OTHER_ERROR"},
+	} {
+		stub.triggerErr = tc.err
+		recConst := httptest.NewRecorder()
+		mux.ServeHTTP(recConst, httptest.NewRequest(http.MethodPost, "/wallet/triggerconstantcontract", strings.NewReader(fmt.Sprintf(
+			`{"owner_address":"%s","contract_address":"%s","data":"deadbeef","function_selector":"balanceOf(address)","Permission_id":2,"visible":true}`,
+			ownerB58, toB58,
+		))))
+		var constResp map[string]any
+		_ = json.Unmarshal(recConst.Body.Bytes(), &constResp)
+		resMap := constResp["result"].(map[string]any)
+		if resMap["result"] != false || resMap["code"] != tc.wantCode || resMap["message"] != tc.err.Error() {
+			t.Fatalf("triggerconstantcontract/%s error result = %+v, want code=%s", tc.name, resMap, tc.wantCode)
+		}
+		for _, forbidden := range []string{"transaction", "energy_used", "constant_result", "logs", "internal_transactions"} {
+			if _, present := constResp[forbidden]; present {
+				t.Fatalf("triggerconstantcontract/%s leaked %q on non-REVERT failure: %+v", tc.name, forbidden, constResp)
+			}
+		}
 	}
 	if !bytes.Equal(stub.lastTriggerData, wantSel) {
 		t.Fatalf("function_selector did not override data: got %x want %x", stub.lastTriggerData, wantSel)
 	}
 	if stub.lastCallOpts.PermissionID != 2 {
 		t.Fatalf("Permission_id = %d, want 2", stub.lastCallOpts.PermissionID)
+	}
+
+	// 4b. Successful /wallet/triggersmartcontract & deployment /wallet/triggerconstantcontract:
+	// verify Permission_id=2 appears in wire output AND deployment includes transaction.contract_address (P2-R3-06)!
+	stub.triggerErr = nil
+	stub.txByBuilder = sampleTransferTx(owner, to, 1)
+	recSmartOK := httptest.NewRecorder()
+	mux.ServeHTTP(recSmartOK, httptest.NewRequest(http.MethodPost, "/wallet/triggersmartcontract", strings.NewReader(fmt.Sprintf(
+		`{"owner_address":"%s","contract_address":"%s","function_selector":"balanceOf(address)","Permission_id":2,"visible":true}`,
+		ownerB58, toB58,
+	))))
+	var smartOKResp map[string]any
+	_ = json.Unmarshal(recSmartOK.Body.Bytes(), &smartOKResp)
+	smartContract0 := smartOKResp["transaction"].(map[string]any)["raw_data"].(map[string]any)["contract"].([]any)[0].(map[string]any)
+	if smartContract0["Permission_id"].(float64) != 2 {
+		t.Fatalf("successful triggersmartcontract Permission_id = %v, want 2: %+v", smartContract0["Permission_id"], smartOKResp)
+	}
+
+	deployTx, _ := tronapi.BuildTransaction(42, bytes.Repeat([]byte{0x44}, 32), 1700000000000,
+		corepb.Transaction_Contract_CreateSmartContract,
+		&contractpb.CreateSmartContract{
+			OwnerAddress: owner[:],
+			NewContract:  &contractpb.SmartContract{OriginAddress: owner[:], Bytecode: []byte{0x60, 0x00, 0x60, 0x00, 0xf3}},
+		}, 0)
+	stub.triggerResult = &tronapi.TriggerResult{Result: []byte{0x01}, EnergyUsed: 50, Transaction: deployTx}
+	recDeploy := httptest.NewRecorder()
+	mux.ServeHTTP(recDeploy, httptest.NewRequest(http.MethodPost, "/wallet/triggerconstantcontract", strings.NewReader(fmt.Sprintf(
+		`{"owner_address":"%s","data":"60006000f3","visible":true}`, ownerB58,
+	))))
+	var deployResp map[string]any
+	_ = json.Unmarshal(recDeploy.Body.Bytes(), &deployResp)
+	deployTxObj := deployResp["transaction"].(map[string]any)
+	deployRawBytes, _ := proto.Marshal(deployTx.RawData)
+	deployTxHash := sha256.Sum256(deployRawBytes)
+	wantContractHash := common.Keccak256(append(deployTxHash[:], owner[:]...))
+	wantContractAddr := append([]byte{0x41}, wantContractHash[12:32]...)
+	if deployTxObj["contract_address"] != hex.EncodeToString(wantContractAddr) {
+		t.Fatalf("HTTP deploy transaction.contract_address = %v, want %x", deployTxObj["contract_address"], wantContractAddr)
 	}
 
 	// 5. Request context cancellation propagates into constant-call and estimate-energy handlers.

@@ -242,13 +242,14 @@ type tronExtraField struct {
 }
 
 var (
-	keyBlockID    = []byte(`"blockID":`)
-	keyRawDataHex = []byte(`"raw_data_hex":`)
-	keyTxID       = []byte(`"txID":`)
-	keyTypeURL    = []byte(`"type_url":`)
-	keyValue      = []byte(`"value":`)
-	keyMapKey     = []byte(`{"key":`)
-	keyMapValue   = []byte(`,"value":`)
+	keyBlockID         = []byte(`"blockID":`)
+	keyContractAddress = []byte(`"contract_address":`)
+	keyRawDataHex      = []byte(`"raw_data_hex":`)
+	keyTxID            = []byte(`"txID":`)
+	keyTypeURL         = []byte(`"type_url":`)
+	keyValue           = []byte(`"value":`)
+	keyMapKey          = []byte(`{"key":`)
+	keyMapValue        = []byte(`,"value":`)
 )
 
 func (opts tronJSON) marshalStream(msg proto.Message) ([]byte, error) {
@@ -457,27 +458,41 @@ func (enc *tronEncoder) appendBlockTransaction(txMsg protoreflect.Message) {
 	if rawFD == nil {
 		rawFD = txMsg.Descriptor().Fields().ByName("raw_data")
 	}
-	var extras [2]tronExtraField
+	var extras [3]tronExtraField
 	var extraSlice []tronExtraField
 	var hash [32]byte
+	var contractAddr common.Address
 	if rawFD != nil && txMsg.Has(rawFD) {
-		rawBytes, err := (proto.MarshalOptions{}).MarshalAppend(enc.rawScratch[:0], txMsg.Get(rawFD).Message().Interface())
+		rawMsg := txMsg.Get(rawFD).Message().Interface()
+		rawBytes, err := (proto.MarshalOptions{}).MarshalAppend(enc.rawScratch[:0], rawMsg)
 		if err == nil {
 			hash = sha256.Sum256(rawBytes)
 			// Preserve rawBytes slice while emitting extras inside appendMessage;
 			// nested messages inside a transaction never touch enc.rawScratch.
 			enc.rawScratch = rawBytes
-			extras[0] = tronExtraField{
+			idx := 0
+			if addr, ok := computeCreateSmartContractAddress(rawMsg, hash[:]); ok {
+				contractAddr = addr
+				extras[idx] = tronExtraField{
+					name:      "contract_address",
+					keyPrefix: keyContractAddress,
+					rawBytes:  contractAddr[:],
+				}
+				idx++
+			}
+			extras[idx] = tronExtraField{
 				name:      "raw_data_hex",
 				keyPrefix: keyRawDataHex,
 				rawBytes:  rawBytes,
 			}
-			extras[1] = tronExtraField{
+			idx++
+			extras[idx] = tronExtraField{
 				name:      "txID",
 				keyPrefix: keyTxID,
 				rawBytes:  hash[:],
 			}
-			extraSlice = extras[:2]
+			idx++
+			extraSlice = extras[:idx]
 		}
 	}
 	enc.appendMessage(txMsg, extraSlice, false)
@@ -702,6 +717,14 @@ func (enc *tronEncoder) appendAny(msg protoreflect.Message) {
 				if err := proto.Unmarshal(valueBytes, inner); err == nil {
 					enc.anyDepth++
 					enc.anyUnpacks++
+					if inner.ProtoReflect().Descriptor().FullName() == "protocol.ProposalCreateContract" {
+						if entries, ok := extractOrderedInt64MapEntries(valueBytes, 2); ok && len(entries) > 0 {
+							enc.appendOrderedProposalCreateMessage(inner.ProtoReflect(), entries)
+							enc.anyDepth--
+							enc.buf = append(enc.buf, '}')
+							return
+						}
+					}
 					enc.appendMessage(inner.ProtoReflect(), nil, false)
 					enc.anyDepth--
 					enc.buf = append(enc.buf, '}')
@@ -710,6 +733,52 @@ func (enc *tronEncoder) appendAny(msg protoreflect.Message) {
 			}
 		}
 		enc.buf = appendHexJSONString(enc.buf, valueBytes)
+	}
+	enc.buf = append(enc.buf, '}')
+}
+
+func (enc *tronEncoder) appendOrderedProposalCreateMessage(msg protoreflect.Message, entries []orderedInt64MapEntry) {
+	plan := getTronMsgPlan(msg.Descriptor())
+	enc.buf = append(enc.buf, '{')
+	first := true
+	for i := range plan.fields {
+		fp := &plan.fields[i]
+		if !msg.Has(fp.fd) {
+			continue
+		}
+		if !first {
+			enc.buf = append(enc.buf, ',')
+		}
+		first = false
+		enc.buf = append(enc.buf, fp.keyPrefix...)
+		if fp.name == "parameters" {
+			enc.buf = append(enc.buf, '[')
+			for j, e := range entries {
+				if j > 0 {
+					enc.buf = append(enc.buf, ',')
+				}
+				enc.buf = append(enc.buf, keyMapKey...)
+				if enc.opts.int64AsString {
+					enc.buf = append(enc.buf, '"')
+					enc.buf = strconv.AppendInt(enc.buf, e.key, 10)
+					enc.buf = append(enc.buf, '"')
+				} else {
+					enc.buf = strconv.AppendInt(enc.buf, e.key, 10)
+				}
+				enc.buf = append(enc.buf, keyMapValue...)
+				if enc.opts.int64AsString {
+					enc.buf = append(enc.buf, '"')
+					enc.buf = strconv.AppendInt(enc.buf, e.value, 10)
+					enc.buf = append(enc.buf, '"')
+				} else {
+					enc.buf = strconv.AppendInt(enc.buf, e.value, 10)
+				}
+				enc.buf = append(enc.buf, '}')
+			}
+			enc.buf = append(enc.buf, ']')
+			continue
+		}
+		enc.appendValue(fp, msg.Get(fp.fd), false)
 	}
 	enc.buf = append(enc.buf, '}')
 }

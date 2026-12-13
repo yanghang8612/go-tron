@@ -42,6 +42,7 @@ type testBackend struct {
 	accountErr              error
 	accountAtErr            error
 	accountIDErr            error
+	onCtxCall               func(context.Context) error
 	accountIDAtErr          error
 	assetErr                error
 	assetByName             *contractpb.AssetIssueContract
@@ -134,6 +135,11 @@ func (b *testBackend) TriggerConstantContractWithOptions(owner, contract common.
 	return b.TriggerConstantContract(owner, contract, data, opts.EnergyLimit)
 }
 func (b *testBackend) TriggerConstantContractWithOptionsContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (*tronapi.TriggerResult, error) {
+	if b.onCtxCall != nil {
+		if err := b.onCtxCall(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -235,6 +241,11 @@ func (b *testBackend) BuildTriggerContractTransactionWithOptions(owner, contract
 	return b.BuildTriggerContractTransaction(owner, contract, data, feeLimit, opts.CallValue)
 }
 func (b *testBackend) BuildTriggerContractTransactionWithOptionsContext(ctx context.Context, owner, contract common.Address, data []byte, feeLimit int64, opts tronapi.ContractCallOptions) (*corepb.Transaction, *tronapi.TriggerResult, error) {
+	if b.onCtxCall != nil {
+		if err := b.onCtxCall(ctx); err != nil {
+			return nil, nil, err
+		}
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, nil, ctx.Err()
 	}
@@ -252,6 +263,11 @@ func (b *testBackend) EstimateEnergyWithOptions(owner, contract common.Address, 
 	return b.EstimateEnergy(owner, contract, data)
 }
 func (b *testBackend) EstimateEnergyWithOptionsContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (int64, error) {
+	if b.onCtxCall != nil {
+		if err := b.onCtxCall(ctx); err != nil {
+			return 0, err
+		}
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
@@ -1741,9 +1757,12 @@ func TestDeployContract_InvalidArgument(t *testing.T) {
 
 func TestEstimateEnergy_InvalidArgument(t *testing.T) {
 	client := newTestClient(t, &testBackend{})
-	_, err := client.EstimateEnergy(context.Background(), &contractpb.TriggerSmartContract{})
-	if status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("want InvalidArgument, got %v", err)
+	resp, err := client.EstimateEnergy(context.Background(), &contractpb.TriggerSmartContract{})
+	if err != nil {
+		t.Fatalf("EstimateEnergy missing owner returned transport error %v, want CONTRACT_VALIDATE_ERROR envelope", err)
+	}
+	if resp.GetResult().GetResult() || resp.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR {
+		t.Fatalf("EstimateEnergy missing owner = %+v, want CONTRACT_VALIDATE_ERROR", resp)
 	}
 }
 

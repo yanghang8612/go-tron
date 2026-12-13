@@ -730,7 +730,10 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		"result":            resultField,
 		"execution_time_us": time.Since(start).Microseconds(),
 	}
-	if result != nil {
+	// Match java-tron Wallet.java:3367-3382 & TriggerConstantContractServlet.java:74-86:
+	// populate energy/constant_result/transaction/logs/internal_transactions only on
+	// success or REVERT (never on non-REVERT validation/execution/infrastructure failure).
+	if (err == nil || isRevert) && result != nil {
 		resp["energy_used"] = result.EnergyUsed
 		if result.EnergyPenalty != 0 {
 			resp["energy_penalty"] = result.EnergyPenalty
@@ -947,35 +950,39 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]interface{}{
 		"result": resultField,
 	}
-	if tx != nil {
-		txResult := responseTronJSON(w).withVisible(body.Visible).marshalMessage(tx.ProtoReflect())
-		addTxComputedFields(txResult, tx.ProtoReflect())
-		if body.Visible {
-			txResult["visible"] = true
-		}
-		resp["transaction"] = txResult
-	}
-	if triggerResult != nil {
-		resp["energy_used"] = triggerResult.EnergyUsed
-		if triggerResult.EnergyPenalty != 0 {
-			resp["energy_penalty"] = triggerResult.EnergyPenalty
-		}
-		resp["constant_result"] = []string{hex.EncodeToString(triggerResult.Result)}
-		if len(triggerResult.Logs) > 0 {
-			logs := make([]map[string]interface{}, len(triggerResult.Logs))
-			opts := responseTronJSON(w).withVisible(body.Visible)
-			for i, l := range triggerResult.Logs {
-				logs[i] = opts.marshalMessage(l.ProtoReflect())
+	// Match java-tron TriggerSmartContractServlet.java:86-104: populate transaction
+	// and simulation outputs only on success or REVERT, not on non-REVERT failure.
+	if err == nil || isRevert {
+		if tx != nil {
+			txResult := responseTronJSON(w).withVisible(body.Visible).marshalMessage(tx.ProtoReflect())
+			addTxComputedFields(txResult, tx.ProtoReflect())
+			if body.Visible {
+				txResult["visible"] = true
 			}
-			resp["logs"] = logs
+			resp["transaction"] = txResult
 		}
-		if len(triggerResult.InternalTransactions) > 0 {
-			itxs := make([]map[string]interface{}, len(triggerResult.InternalTransactions))
-			opts := responseTronJSON(w).withVisible(body.Visible)
-			for i, it := range triggerResult.InternalTransactions {
-				itxs[i] = opts.marshalMessage(it.ProtoReflect())
+		if triggerResult != nil {
+			resp["energy_used"] = triggerResult.EnergyUsed
+			if triggerResult.EnergyPenalty != 0 {
+				resp["energy_penalty"] = triggerResult.EnergyPenalty
 			}
-			resp["internal_transactions"] = itxs
+			resp["constant_result"] = []string{hex.EncodeToString(triggerResult.Result)}
+			if len(triggerResult.Logs) > 0 {
+				logs := make([]map[string]interface{}, len(triggerResult.Logs))
+				opts := responseTronJSON(w).withVisible(body.Visible)
+				for i, l := range triggerResult.Logs {
+					logs[i] = opts.marshalMessage(l.ProtoReflect())
+				}
+				resp["logs"] = logs
+			}
+			if len(triggerResult.InternalTransactions) > 0 {
+				itxs := make([]map[string]interface{}, len(triggerResult.InternalTransactions))
+				opts := responseTronJSON(w).withVisible(body.Visible)
+				for i, it := range triggerResult.InternalTransactions {
+					itxs[i] = opts.marshalMessage(it.ProtoReflect())
+				}
+				resp["internal_transactions"] = itxs
+			}
 		}
 	}
 
@@ -1096,16 +1103,24 @@ func formatHTTPResultMessage(msg string, visible bool) string {
 	return hex.EncodeToString([]byte(msg))
 }
 
+// httpConstantCallErrorCode mirrors java-tron TriggerConstantContractServlet.java:74-84,
+// TriggerSmartContractServlet.java:92-102, and EstimateEnergyServlet.java:68-78:
+// ContractValidateException (including VMActuator balance validation -> ErrInsufficientBalance)
+// maps to CONTRACT_VALIDATE_ERROR, while VM runtime/execution exceptions and infrastructure
+// errors map to OTHER_ERROR on HTTP trigger/estimate servlets.
 func httpConstantCallErrorCode(err error) string {
 	if err == nil {
 		return "SUCCESS"
 	}
-	if isVMExecutionSentinel(err) {
-		return "CONTRACT_EXE_ERROR"
+	if errors.Is(err, vm.ErrInsufficientBalance) {
+		return "CONTRACT_VALIDATE_ERROR"
+	}
+	if isVMExecutionSentinel(err) || isVMInfrastructureSentinel(err) {
+		return "OTHER_ERROR"
 	}
 	var coded interface{ ErrorCode() int }
 	if errors.As(err, &coded) && coded.ErrorCode() == 3 {
-		return "CONTRACT_EXE_ERROR"
+		return "OTHER_ERROR"
 	}
 	msg := strings.ToLower(err.Error())
 	switch {
@@ -1118,16 +1133,14 @@ func httpConstantCallErrorCode(err error) string {
 		strings.Contains(msg, "fee_limit") || strings.Contains(msg, "energy_limit") ||
 		strings.Contains(msg, "empty initcode") || strings.Contains(msg, "contract address required"):
 		return "CONTRACT_VALIDATE_ERROR"
-	case strings.Contains(msg, "revert") || strings.Contains(msg, "out of energy") ||
-		strings.Contains(msg, "not enough energy") || strings.Contains(msg, "out of gas") ||
-		strings.Contains(msg, "invalid opcode") || strings.Contains(msg, "invalid operation code") ||
-		strings.Contains(msg, "stack") || strings.Contains(msg, "contract execute") ||
-		strings.Contains(msg, "execution") || strings.Contains(msg, "cpu timeout") ||
-		strings.Contains(msg, "already time out") || strings.Contains(msg, "tvm") || strings.Contains(msg, "evm"):
-		return "CONTRACT_EXE_ERROR"
 	default:
 		return "OTHER_ERROR"
 	}
+}
+
+func isVMInfrastructureSentinel(err error) bool {
+	return errors.Is(err, vm.ErrTraceTimeout) ||
+		errors.Is(err, vm.ErrUnreproducibleJavaHashMapOrder)
 }
 
 func isVMExecutionSentinel(err error) bool {
@@ -1144,13 +1157,21 @@ func isVMExecutionSentinel(err error) bool {
 		errors.Is(err, vm.ErrTransferFailed) ||
 		errors.Is(err, vm.ErrTokenTransferFailed) ||
 		errors.Is(err, vm.ErrEndowmentOutOfRange) ||
+		errors.Is(err, vm.ErrLegacyEndowmentOutOfRange) ||
+		errors.Is(err, vm.ErrLegacyCreateEmptyCode) ||
+		errors.Is(err, vm.ErrInvalidTokenID) ||
 		errors.Is(err, vm.ErrInvalidTokenIDTransfer) ||
 		errors.Is(err, vm.ErrInvalidCode) ||
 		errors.Is(err, vm.ErrContractCodeTooLarge) ||
+		errors.Is(err, vm.ErrContractAlreadyExists) ||
 		errors.Is(err, vm.ErrPrecompiledContract) ||
+		errors.Is(err, vm.ErrPrecompileUnknown) ||
+		errors.Is(err, vm.ErrPrecompileTransferFailure) ||
 		errors.Is(err, vm.ErrWriteProtection) ||
 		errors.Is(err, vm.ErrReturnDataOutOfBounds) ||
-		errors.Is(err, vm.ErrPrecompileUnknown)
+		errors.Is(err, vm.ErrSelfDestructTransferFailure) ||
+		errors.Is(err, vm.ErrSelfDestructBalanceAllowanceOverflow) ||
+		errors.Is(err, vm.ErrValidateForSmartContract)
 }
 
 func (api *API) getTransactionByID(w http.ResponseWriter, r *http.Request) {
@@ -1894,13 +1915,20 @@ func (api *API) proposalCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	params := make(map[int64]int64, len(body.Parameters))
+	orderedParams := make([]orderedInt64MapEntry, 0, len(body.Parameters))
 	for _, p := range body.Parameters {
 		params[p.Key] = p.Value
+		orderedParams = append(orderedParams, orderedInt64MapEntry{key: p.Key, value: p.Value})
 	}
 	tx, err := api.backend.BuildProposalCreateTransaction(owner, params)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
+	}
+	// Preserve caller's exact parameter entry order in the protobuf wire bytes
+	// (matching Java LinkedHashMap) so txID and structured round-trips stay stable.
+	if len(orderedParams) > 0 && tx.GetRawData() != nil && len(tx.RawData.Contract) > 0 && tx.RawData.Contract[0].Parameter != nil {
+		tx.RawData.Contract[0].Parameter.Value = encodeOrderedProposalCreateContract(owner, orderedParams)
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
 }
@@ -1965,8 +1993,8 @@ func (api *API) listProposals(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) handleListProposals(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+	if r.Method != http.MethodPost && r.Method != http.MethodGet {
+		http.Error(w, "GET or POST required", http.StatusMethodNotAllowed)
 		return
 	}
 	visible := parseRequestVisible(r)

@@ -3933,6 +3933,18 @@ func TestTronBackend_ArchiveCachesReuseAndReorgReset(t *testing.T) {
 	b, witness, recipient := archiveBackend(t)
 	bc := b.chain
 
+	// Seed a real deployed contract at genesis (direct TriggerConstantContractAt requires an
+	// existing SmartContract per Java Wallet.java:3327-3331, not a bare EOA/precompile address).
+	contractAddr := testCoreAddr(0xaa)
+	commitHeadStateForBackendTest(t, bc, func(sdb *state.StateDB) {
+		sdb.CreateAccount(contractAddr, corepb.AccountType_Contract)
+		sdb.SetContract(contractAddr, &contractpb.SmartContract{
+			OriginAddress:   witness[:],
+			ContractAddress: contractAddr[:],
+		})
+		sdb.SetCode(contractAddr, []byte{0x00}) // STOP
+	})
+
 	// Also ensure lazy init works cleanly on struct-literal construction.
 	litBackend := &TronBackend{chain: bc}
 
@@ -3961,7 +3973,7 @@ func TestTronBackend_ArchiveCachesReuseAndReorgReset(t *testing.T) {
 				t.Fatalf("round %d litBackend GetBalanceAt(recipient, %d) = %d, err=%v, want %d", round, h, gotLit, err, want[h])
 			}
 		}
-		res, err := litBackend.TriggerConstantContractAt(witness, recipient, nil, 1_000_000, 2)
+		res, err := litBackend.TriggerConstantContractAt(witness, contractAddr, nil, 1_000_000, 2)
 		if err != nil || res == nil {
 			t.Fatalf("round %d TriggerConstantContractAt: res=%+v err=%v", round, res, err)
 		}

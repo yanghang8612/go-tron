@@ -393,9 +393,10 @@ func (b *TronBackend) headBlockAndStateRootStrict() (*types.Block, tcommon.Hash,
 
 // openPinnedHeadSession captures a single version-consistent view of the head
 // block, state root, and underlying KV store. When a blockbuffer is present it
-// delegates to historySessionAtContext (MVCC snapshot on Pebble or chainmu-pinned
-// view on non-MVCC backends) with reader cleared so callers stay on the fast
-// head path without mixing block N metadata with block N+1 flat latest rows.
+// prefers a lightweight head-only MVCC snapshot under archiveSnapshotMu.RLock()
+// without acquiring cold-history leases, constructing PersistentHistoryReader,
+// or stalling on WaitForCommitSettled() under async commit; non-MVCC backends
+// fall back to chainmu.
 func (b *TronBackend) openPinnedHeadSession(ctx context.Context) (*archiveStateSession, error) {
 	if b == nil || b.chain == nil {
 		return nil, errors.New("head state root: nil backend")
@@ -406,20 +407,101 @@ func (b *TronBackend) openPinnedHeadSession(ctx context.Context) (*archiveStateS
 		}
 	}
 	if b.chain.buffer != nil {
-		var session *archiveStateSession
-		var err error
-		if cur := b.chain.CurrentBlock(); cur != nil {
-			session, err = b.historySessionAtContext(ctx, cur.Number())
-		} else {
-			session, err = b.historySessionAtContext(ctx)
-		}
-		if err != nil {
+		if err := lockRWMutexReadContext(ctx, &b.chain.archiveSnapshotMu); err != nil {
 			return nil, err
 		}
-		// Keep session.kv / session.chainView / session.headBlock pinned, while
-		// leaving session.reader nil so head paths do not enter archive replay.
-		session.reader = nil
-		return session, nil
+		if b.chain.closed.Load() {
+			b.chain.archiveSnapshotMu.RUnlock()
+			return nil, ErrBlockChainClosed
+		}
+		if errPtr := b.chain.commitErr.Load(); errPtr != nil {
+			b.chain.archiveSnapshotMu.RUnlock()
+			return nil, fmt.Errorf("settle head state snapshot: %w", *errPtr)
+		}
+		var capturedHead *types.Block
+		snapshot, headNum, snapshotErr := b.chain.buffer.NewReadSnapshotThroughDynamic(func() (uint64, bool) {
+			h := b.chain.archiveReadableHead()
+			if h == nil {
+				return 0, false
+			}
+			capturedHead = h
+			return h.Number(), true
+		})
+		if snapshotErr == nil {
+			chainView := b.newPinnedChainView(snapshot, nil)
+			root, ok, err := stateRootForKnownBlockStrictInView(chainView, snapshot, capturedHead)
+			if err != nil {
+				_ = snapshot.Close()
+				b.chain.archiveSnapshotMu.RUnlock()
+				return nil, err
+			}
+			if !ok {
+				_ = snapshot.Close()
+				b.chain.archiveSnapshotMu.RUnlock()
+				return nil, fmt.Errorf("state root for head block %d not available", headNum)
+			}
+			solidified := b.fastSolidifiedBlockNum(headNum)
+			b.chain.archiveSnapshotMu.RUnlock()
+			return &archiveStateSession{
+				headNum:    headNum,
+				headHash:   capturedHead.Hash(),
+				headBlock:  capturedHead,
+				headRoot:   root,
+				solidified: solidified,
+				kv:         snapshot,
+				txRangeKV:  snapshot,
+				chainView:  chainView,
+				release:    func() { _ = snapshot.Close() },
+			}, nil
+		}
+		b.chain.archiveSnapshotMu.RUnlock()
+		if !errors.Is(snapshotErr, blockbuffer.ErrReadSnapshotUnsupported) {
+			return nil, fmt.Errorf("snapshot head state: %w", snapshotErr)
+		}
+
+		// Non-MVCC backend fallback (e.g. in-memory test DB): hold chainmu so
+		// head metadata and flat latest rows remain version-consistent.
+		if err := lockMutexContext(ctx, &b.chain.chainmu); err != nil {
+			return nil, err
+		}
+		if b.chain.closed.Load() {
+			b.chain.chainmu.Unlock()
+			return nil, ErrBlockChainClosed
+		}
+		if b.chain.commitPending != nil {
+			b.chain.WaitForCommitSettled()
+			if errPtr := b.chain.commitErr.Load(); errPtr != nil {
+				b.chain.chainmu.Unlock()
+				return nil, fmt.Errorf("settle head state snapshot: %w", *errPtr)
+			}
+		}
+		head := b.chain.archiveReadableHead()
+		if head == nil {
+			b.chain.chainmu.Unlock()
+			return nil, errors.New("head state root: no current block")
+		}
+		headNum = head.Number()
+		root, ok, err := b.chain.stateRootAtBlockStrict(headNum)
+		if err != nil {
+			b.chain.chainmu.Unlock()
+			return nil, err
+		}
+		if !ok {
+			b.chain.chainmu.Unlock()
+			return nil, fmt.Errorf("state root for head block %d not available", headNum)
+		}
+		solidified := b.fastSolidifiedBlockNum(headNum)
+		return &archiveStateSession{
+			headNum:    headNum,
+			headHash:   head.Hash(),
+			headBlock:  head,
+			headRoot:   root,
+			solidified: solidified,
+			kv:         b.chain.buffer,
+			txRangeKV:  b.chain.buffer,
+			chainView:  b.chain.chaindb,
+			release:    func() { b.chain.chainmu.Unlock() },
+		}, nil
 	}
 	current, root, _, err := b.headBlockAndStateRootWithSeqStrict()
 	if err != nil {
@@ -432,6 +514,42 @@ func (b *TronBackend) openPinnedHeadSession(ctx context.Context) (*archiveStateS
 		headRoot:  root,
 		release:   func() {},
 	}, nil
+}
+
+func (b *TronBackend) loadHeadDynamicPropertiesInSession(statedb *state.StateDB, session *archiveStateSession) (*state.DynamicProperties, error) {
+	if session != nil {
+		if cached, hit, dpErr := b.headDynamicPropertiesForRootStrict(session.headRoot); dpErr != nil {
+			return nil, dpErr
+		} else if hit {
+			return cached, nil
+		}
+	}
+	return state.LoadDynamicPropertiesStrict(session.kvReader(b), statedb)
+}
+
+func (b *TronBackend) getAccountInHeadSession(addr tcommon.Address, session *archiveStateSession, notFoundMsg string) (*types.Account, error) {
+	statedb, err := b.openStateInSession(session.headRoot, session)
+	if err != nil {
+		return nil, fmt.Errorf("open head state: %w", err)
+	}
+	acc := statedb.GetAccount(addr)
+	if err := statedb.Error(); err != nil {
+		return nil, fmt.Errorf("read account %s: %w", addr.Hex(), err)
+	}
+	if acc == nil {
+		return nil, errors.New(notFoundMsg)
+	}
+	if session.headBlock == nil {
+		return acc, nil
+	}
+	dp, err := b.loadHeadDynamicPropertiesInSession(statedb, session)
+	if err != nil {
+		return nil, fmt.Errorf("load account dynamic properties: %w", err)
+	}
+	if !accountNeedsUsageRecovery(acc, dp) {
+		return acc, nil
+	}
+	return recoverAccountUsagesClone(acc, session.headBlock.Timestamp(), b.chain.GenesisTimestamp(), dp), nil
 }
 
 func (b *TronBackend) openStateInSession(root tcommon.Hash, session *archiveStateSession) (*state.StateDB, error) {
@@ -469,50 +587,23 @@ func (b *TronBackend) GetAccount(addr tcommon.Address) (*types.Account, error) {
 		return nil, fmt.Errorf("open head state: %w", err)
 	}
 	defer session.Close()
-	current := session.headBlock
-	root := session.headRoot
-	statedb, err := b.openStateInSession(root, session)
-	if err != nil {
-		return nil, fmt.Errorf("open head state: %w", err)
-	}
-	acc := statedb.GetAccount(addr)
-	if err := statedb.Error(); err != nil {
-		return nil, fmt.Errorf("read account %s: %w", addr.Hex(), err)
-	}
-	if acc == nil {
-		return nil, fmt.Errorf("account not found")
-	}
-	if current == nil {
-		return acc, nil
-	}
-	var dp *state.DynamicProperties
-	if cached, hit, dpErr := b.headDynamicPropertiesForRootStrict(root); dpErr != nil {
-		return nil, fmt.Errorf("load account dynamic properties: %w", dpErr)
-	} else if hit {
-		dp = cached
-	} else {
-		dp, err = state.LoadDynamicPropertiesStrict(session.kvReader(b), statedb)
-		if err != nil {
-			return nil, fmt.Errorf("load account dynamic properties: %w", err)
-		}
-	}
-	if !accountNeedsUsageRecovery(acc, dp) {
-		return acc, nil
-	}
-	return recoverAccountUsagesClone(acc, current.Timestamp(), b.chain.GenesisTimestamp(), dp), nil
+	return b.getAccountInHeadSession(addr, session, "account not found")
 }
 
 // GetAccountAt returns the account as of the post-apply state of blockNum.
 // Flat latest roots are commitments, not historical MPT snapshots, so all
-// non-head reads go through flat temporal domain history. The live head is
-// served by the same history reader, which delegates to the current flat
-// StateDB.
+// non-head reads go through flat temporal domain history. When blockNum equals
+// the captured session head, read directly from the pinned head state so
+// account materialization errors propagate instead of appearing as absence.
 func (b *TronBackend) GetAccountAt(addr tcommon.Address, blockNum uint64) (*types.Account, error) {
 	session, err := b.archiveStateAt(blockNum)
 	if err != nil {
 		return nil, err
 	}
 	defer session.Close()
+	if blockNum == session.headNum {
+		return b.getAccountInHeadSession(addr, session, fmt.Sprintf("account not found at block %d", blockNum))
+	}
 	acc, err := session.reader.AccountAt(addr, blockNum)
 	if err != nil {
 		return nil, fmt.Errorf("reconstruct account at block %d: %w", blockNum, err)
@@ -533,13 +624,11 @@ func (b *TronBackend) recoverAccountAtSession(acc *types.Account, session *archi
 	}
 	var dp *state.DynamicProperties
 	if blockNum == session.headNum {
-		if cached, hit, dpErr := b.headDynamicPropertiesForRootStrict(session.headRoot); dpErr != nil {
-			return nil, fmt.Errorf("reconstruct dynamic properties at block %d: %w", blockNum, dpErr)
-		} else if hit {
-			dp = cached
-		} else {
-			dp, err = b.dynamicPropertiesAtRootStrict(session.headRoot)
+		statedb, openErr := b.openStateInSession(session.headRoot, session)
+		if openErr != nil {
+			return nil, fmt.Errorf("open head state at block %d: %w", blockNum, openErr)
 		}
+		dp, err = b.loadHeadDynamicPropertiesInSession(statedb, session)
 	} else {
 		dp, err = b.dynamicPropertiesAt(session.reader, blockNum)
 	}
@@ -590,11 +679,19 @@ func (b *TronBackend) PendingTransactionCount() int {
 }
 
 func (b *TronBackend) GetContract(addr tcommon.Address) (*contractpb.SmartContract, error) {
-	statedb, err := b.chain.openCurrentState()
+	session, err := b.openPinnedHeadSession(context.Background())
+	if err != nil {
+		return nil, fmt.Errorf("open head state: %w", err)
+	}
+	defer session.Close()
+	statedb, err := b.openStateInSession(session.headRoot, session)
 	if err != nil {
 		return nil, fmt.Errorf("open head state: %w", err)
 	}
 	sc := statedb.GetContract(addr)
+	if err := statedb.Error(); err != nil {
+		return nil, fmt.Errorf("read contract %s: %w", addr.Hex(), err)
+	}
 	if sc == nil {
 		return nil, fmt.Errorf("contract not found")
 	}
@@ -605,30 +702,33 @@ func (b *TronBackend) GetContract(addr tcommon.Address) (*contractpb.SmartContra
 // bytecode (distinct from creation initcode) and dynamic-energy ContractState,
 // matching java-tron's Wallet.getContractInfo.
 func (b *TronBackend) GetContractInfo(addr tcommon.Address) (*contractpb.SmartContractDataWrapper, error) {
-	root, err := b.headStateRootStrict()
+	session, err := b.openPinnedHeadSession(context.Background())
 	if err != nil {
 		return nil, fmt.Errorf("read head state root: %w", err)
 	}
-	statedb, err := b.chain.openState(root)
+	defer session.Close()
+	statedb, err := b.openStateInSession(session.headRoot, session)
 	if err != nil {
 		return nil, fmt.Errorf("open head state: %w", err)
 	}
 	sc := statedb.GetContract(addr)
+	if err := statedb.Error(); err != nil {
+		return nil, fmt.Errorf("read contract %s: %w", addr.Hex(), err)
+	}
 	if sc == nil {
 		return nil, fmt.Errorf("contract not found")
 	}
-	var dp *state.DynamicProperties
-	if cached, hit, dpErr := b.headDynamicPropertiesForRootStrict(root); dpErr != nil {
-		return nil, fmt.Errorf("load contract info dynamic properties: %w", dpErr)
-	} else if hit {
-		dp = cached
-	} else {
-		dp, err = state.LoadDynamicPropertiesStrict(b.dynamicPropertyReader(), statedb)
-		if err != nil {
-			return nil, fmt.Errorf("load contract info dynamic properties: %w", err)
-		}
+	dp, err := b.loadHeadDynamicPropertiesInSession(statedb, session)
+	if err != nil {
+		return nil, fmt.Errorf("load contract info dynamic properties: %w", err)
 	}
-	runtimeCode := statedb.GetCode(addr)
+	runtimeCode, codeErr := statedb.GetCodeStrict(addr)
+	if codeErr != nil {
+		return nil, fmt.Errorf("read contract code %s: %w", addr.Hex(), codeErr)
+	}
+	if err := statedb.Error(); err != nil {
+		return nil, fmt.Errorf("read contract code %s: %w", addr.Hex(), err)
+	}
 	wrapper := &contractpb.SmartContractDataWrapper{
 		SmartContract: sc,
 		Runtimecode:   append([]byte(nil), runtimeCode...),
@@ -710,10 +810,10 @@ func (b *TronBackend) TriggerConstantContractWithOptions(owner, contractAddr tco
 }
 
 func (b *TronBackend) TriggerConstantContractWithOptionsContext(ctx context.Context, owner, contractAddr tcommon.Address, data []byte, opts tronapi.ContractCallOptions) (*tronapi.TriggerResult, error) {
-	return b.triggerConstantContractContext(ctx, owner, optionalContractAddr(contractAddr), data, opts)
+	return b.triggerConstantContractContext(ctx, owner, optionalContractAddr(contractAddr), data, opts, true)
 }
 
-func (b *TronBackend) triggerConstantContractContext(ctx context.Context, owner tcommon.Address, contractAddr *tcommon.Address, data []byte, opts tronapi.ContractCallOptions) (*tronapi.TriggerResult, error) {
+func (b *TronBackend) triggerConstantContractContext(ctx context.Context, owner tcommon.Address, contractAddr *tcommon.Address, data []byte, opts tronapi.ContractCallOptions, captureRevertLogs bool) (*tronapi.TriggerResult, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -724,7 +824,7 @@ func (b *TronBackend) triggerConstantContractContext(ctx context.Context, owner 
 		return nil, fmt.Errorf("read head state root: %w", err)
 	}
 	defer session.Close()
-	return b.triggerConstantContractAtRoot(ctx, owner, contractAddr, data, opts, session.headRoot, session.headBlock, session, session.headNum)
+	return b.triggerConstantContractAtRootWithCapsule(ctx, owner, contractAddr, data, opts, session.headRoot, session.headBlock, session, session.headNum, nil, captureRevertLogs)
 }
 
 func (b *TronBackend) TriggerConstantContractAt(owner, contractAddr tcommon.Address, data []byte, energyLimit int64, blockNum uint64) (*tronapi.TriggerResult, error) {
@@ -740,6 +840,10 @@ func (b *TronBackend) TriggerConstantContractWithOptionsAt(owner, contractAddr t
 }
 
 func (b *TronBackend) TriggerConstantContractWithOptionsAtContext(ctx context.Context, owner, contractAddr tcommon.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (*tronapi.TriggerResult, error) {
+	return b.triggerConstantContractAtContext(ctx, owner, optionalContractAddr(contractAddr), data, opts, blockNum, true)
+}
+
+func (b *TronBackend) triggerConstantContractAtContext(ctx context.Context, owner tcommon.Address, contractAddr *tcommon.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64, captureRevertLogs bool) (*tronapi.TriggerResult, error) {
 	session, err := b.archiveStateAt(blockNum, ctx)
 	if err != nil {
 		return nil, err
@@ -756,7 +860,7 @@ func (b *TronBackend) TriggerConstantContractWithOptionsAtContext(ctx context.Co
 	if err != nil {
 		return nil, err
 	}
-	return b.triggerConstantContractAtRoot(ctx, owner, optionalContractAddr(contractAddr), data, opts, root, block, session, blockNum)
+	return b.triggerConstantContractAtRootWithCapsule(ctx, owner, contractAddr, data, opts, root, block, session, blockNum, nil, captureRevertLogs)
 }
 
 func (b *TronBackend) archiveExecutionRoot(blockNum uint64, session *archiveStateSession) (tcommon.Hash, error) {
@@ -807,18 +911,19 @@ func validateContractCallOptions(opts tronapi.ContractCallOptions) error {
 
 func resolveConstantCallEnergyLimit(opts tronapi.ContractCallOptions, dp *state.DynamicProperties) (int64, error) {
 	energyFee := int64(420)
-	var maxFeeLimit int64
 	if dp != nil {
 		if fee := dp.EnergyFee(); fee > 0 {
 			energyFee = fee
 		}
-		maxFeeLimit = dp.MaxFeeLimit()
+		maxFeeLimit := dp.MaxFeeLimit()
 		if dpErr := dp.LazyError(); dpErr != nil {
 			return 0, dpErr
 		}
-	}
-	if opts.FeeLimit > 0 && maxFeeLimit > 0 && opts.FeeLimit > maxFeeLimit {
-		return 0, fmt.Errorf("fee_limit %d exceeds max_fee_limit %d", opts.FeeLimit, maxFeeLimit)
+		// Match java-tron ProposalUtil.java:405-421 & VMActuator.java:379-383,528-532:
+		// a configured max_fee_limit of 0 is valid and rejects any explicit fee_limit > 0.
+		if opts.FeeLimit > 0 && opts.FeeLimit > maxFeeLimit {
+			return 0, fmt.Errorf("fee_limit %d exceeds max_fee_limit %d", opts.FeeLimit, maxFeeLimit)
+		}
 	}
 	// Match java-tron VMActuator.java:104,129-134,528-537:
 	// Omitted fee_limit defaults to maxEnergyLimitForConstant (100,000,000);
@@ -836,69 +941,32 @@ func resolveConstantCallEnergyLimit(opts tronapi.ContractCallOptions, dp *state.
 	return limit, nil
 }
 
-func isActivePrecompileAddress(addr tcommon.Address, cfg vm.TVMConfig, genesisHash tcommon.Hash) bool {
-	d, ok := vm.PrecompileDiscriminant(addr)
-	if !ok {
-		return false
-	}
-	switch {
-	case d >= 0x01 && d <= 0x08:
-		return true
-	case d == 0x09 || d == 0x0a:
-		return cfg.Solidity059
-	case d >= 0x01000001 && d <= 0x01000004:
-		return cfg.ShieldedToken
-	case d >= 0x01000005 && d <= 0x0100000a:
-		return cfg.Vote
-	case d >= 0x0100000b && d <= 0x01000015:
-		return cfg.StakingV2
-	case d == 0x020003 || d == 0x020009:
-		return cfg.Compatibility
-	case d == 0x02000a:
-		return cfg.Blob && genesisHash == params.NileGenesisHash
-	case d == 0x0100:
-		return cfg.Osaka
-	case d == 0x02000016 || d == 0x02000017:
-		return cfg.FnDsa512
-	case d == 0x02000018 || d == 0x02000019:
-		return cfg.MlDsa44
-	case d == 0x0200001a:
-		return cfg.FnDsa512 || cfg.MlDsa44
-	default:
-		return false
-	}
-}
-
-func validateConstantCallTargetForContext(statedb *state.StateDB, dp *state.DynamicProperties, block *types.Block, genesisHash tcommon.Hash, contractAddr *tcommon.Address, data []byte) error {
+// validateConstantCallTargetForContext mirrors java-tron Wallet.java:3327-3331
+// and VMActuator.java:498-504: direct TriggerSmartContract calls require
+// persisted contract metadata (precompiles execute via contract CALL/STATICCALL)
+// and strictly verify durable/cold runtime code so storage read failures cannot
+// silently degrade to empty output.
+func validateConstantCallTargetForContext(statedb *state.StateDB, contractAddr *tcommon.Address, data []byte) error {
 	if contractAddr == nil {
 		if len(data) == 0 {
 			return errors.New("At least one of contract_address and data must be set.")
 		}
 		return nil
 	}
-	if statedb.GetContract(*contractAddr) != nil || len(statedb.GetCode(*contractAddr)) > 0 {
-		if err := statedb.Error(); err != nil {
-			return err
-		}
-		return nil
+	sc := statedb.GetContract(*contractAddr)
+	if err := statedb.Error(); err != nil {
+		return err
+	}
+	if sc == nil {
+		return errors.New("Smart contract is not exist.")
+	}
+	if _, _, codeErr := statedb.GetCodeReadOnlyStrict(*contractAddr); codeErr != nil {
+		return fmt.Errorf("read contract code %s: %w", contractAddr.Hex(), codeErr)
 	}
 	if err := statedb.Error(); err != nil {
 		return err
 	}
-	var blockNum uint64
-	if block != nil {
-		blockNum = block.Number()
-	}
-	cfg := vm.NewTVMConfig(blockNum, dp)
-	if dp != nil {
-		if dpErr := dp.LazyError(); dpErr != nil {
-			return dpErr
-		}
-	}
-	if isActivePrecompileAddress(*contractAddr, cfg, genesisHash) {
-		return nil
-	}
-	return errors.New("Smart contract is not exist.")
+	return nil
 }
 
 func constantCallContractRetFromVMError(err error) corepb.Transaction_ResultContractResult {
@@ -1049,6 +1117,61 @@ func (t *constantRevertLogTracer) logs() []vm.Log {
 	return t.frames[0]
 }
 
+// constantTraceFanout composes an opt-in diagnostic fileTracer with
+// constantRevertLogTracer so GTRON_TVM_TRACE preserves constant-call REVERT
+// log capture without skipping or losing trace output.
+type constantTraceFanout struct {
+	primary vm.Tracer
+	logs    *constantRevertLogTracer
+}
+
+func (f *constantTraceFanout) CaptureStart(from, to tcommon.Address, create bool, input []byte, energy uint64, value int64) {
+	if f.primary != nil {
+		f.primary.CaptureStart(from, to, create, input, energy, value)
+	}
+	f.logs.CaptureStart(from, to, create, input, energy, value)
+}
+
+func (f *constantTraceFanout) CaptureEnd(output []byte, energyUsed uint64, err error) {
+	if f.primary != nil {
+		f.primary.CaptureEnd(output, energyUsed, err)
+	}
+	f.logs.CaptureEnd(output, energyUsed, err)
+}
+
+func (f *constantTraceFanout) CaptureEnter(typ vm.OpCode, from, to tcommon.Address, input []byte, energy uint64, value int64) {
+	if f.primary != nil {
+		f.primary.CaptureEnter(typ, from, to, input, energy, value)
+	}
+	f.logs.CaptureEnter(typ, from, to, input, energy, value)
+}
+
+func (f *constantTraceFanout) CaptureExit(output []byte, energyUsed uint64, err error) {
+	if f.primary != nil {
+		f.primary.CaptureExit(output, energyUsed, err)
+	}
+	f.logs.CaptureExit(output, energyUsed, err)
+}
+
+func (f *constantTraceFanout) CaptureState(pc uint64, op vm.OpCode, energy, cost uint64, scope *vm.ScopeContext, rData []byte, depth int, err error) {
+	if f.primary != nil {
+		f.primary.CaptureState(pc, op, energy, cost, scope, rData, depth, err)
+	}
+}
+
+func (f *constantTraceFanout) CaptureFault(pc uint64, op vm.OpCode, energy, cost uint64, scope *vm.ScopeContext, depth int, err error) {
+	if f.primary != nil {
+		f.primary.CaptureFault(pc, op, energy, cost, scope, depth, err)
+	}
+}
+
+func (f *constantTraceFanout) CaptureLog(addr tcommon.Address, topics []tcommon.Hash, data []byte) {
+	if lt, ok := f.primary.(vm.LogTracer); ok {
+		lt.CaptureLog(addr, topics, data)
+	}
+	f.logs.CaptureLog(addr, topics, data)
+}
+
 // generateSimulatedContractAddress mirrors java-tron WalletUtil.generateContractAddress
 // and actuator/vm_actuator.go:generateContractAddress: Keccak256(txHash || owner)[12:]
 // prefixed with the owner address network byte.
@@ -1103,10 +1226,14 @@ func buildSimulatedConstantCallTransactionUnsigned(block *types.Block, owner tco
 	if err != nil {
 		return nil
 	}
-	if opts.PermissionID != 0 && tx.GetRawData() != nil && len(tx.RawData.Contract) > 0 {
-		tx.RawData.Contract[0].PermissionId = opts.PermissionID
-	}
 	return tx
+}
+
+func applySimulatedTransactionPermissionID(tx *corepb.Transaction, permissionID int32) {
+	if permissionID == 0 || tx == nil || tx.GetRawData() == nil || len(tx.RawData.Contract) == 0 {
+		return
+	}
+	tx.RawData.Contract[0].PermissionId = permissionID
 }
 
 func populateSimulatedConstantCallRet(tx *corepb.Transaction, vmErr error) {
@@ -1169,7 +1296,7 @@ func (b *TronBackend) prepareConstantCallEnv(ctx context.Context, owner tcommon.
 	return statedbCopy, dp, forkFlags, nil
 }
 
-func (b *TronBackend) executeConstantCallPrepared(ctx context.Context, statedbCopy *state.StateDB, dp *state.DynamicProperties, forkFlags historicalTVMForkFlags, block *types.Block, session *archiveStateSession, owner tcommon.Address, contractAddr *tcommon.Address, data []byte, opts tronapi.ContractCallOptions, energyLimit int64, captureRevertLogs bool) (*tronapi.TriggerResult, error) {
+func (b *TronBackend) executeConstantCallPrepared(ctx context.Context, statedbCopy *state.StateDB, dp *state.DynamicProperties, forkFlags historicalTVMForkFlags, block *types.Block, session *archiveStateSession, owner tcommon.Address, contractAddr *tcommon.Address, data []byte, opts tronapi.ContractCallOptions, energyLimit int64, preBuiltTx *corepb.Transaction, captureRevertLogs bool) (*tronapi.TriggerResult, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -1219,20 +1346,25 @@ func (b *TronBackend) executeConstantCallPrepared(ctx context.Context, statedbCo
 	cfg.IsConstantCall = true
 	// Opt-in opcode trace for sync-stall diagnosis (GTRON_TVM_TRACE=<file>):
 	// install a FileLogger tracer when the env var is set; nil/zero overhead
-	// otherwise. Preserve any explicit caller context deadline even when tracing.
+	// otherwise. Preserve min(timeout, ctxDeadline) and compose with
+	// constantRevertLogTracer when REVERT log capture is requested.
 	fileTracer := tracers.FileLoggerFromEnv()
+	var inlineLogTracer constantRevertLogTracer
 	if fileTracer != nil {
-		if hasCtxDeadline {
-			cfg.Deadline = ctxDeadline
+		if captureRevertLogs {
+			cfg.Tracer = &constantTraceFanout{primary: fileTracer, logs: &inlineLogTracer}
 		} else {
-			cfg.Deadline = time.Time{}
+			cfg.Tracer = fileTracer
 		}
-		cfg.Tracer = fileTracer
 	}
 
-	// Build the simulated transaction BEFORE executing TVM so rootTxID and
-	// external deployment addresses match java-tron WalletUtil.generateContractAddress.
-	simTx := buildSimulatedConstantCallTransactionUnsigned(block, owner, contractAddr, data, opts)
+	// Use the caller's execution capsule when provided, otherwise construct one
+	// BEFORE executing TVM (without PermissionID yet, matching Java servlets) so
+	// rootTxID, internal tx IDs, and deployment address match the returned tx.
+	simTx := preBuiltTx
+	if simTx == nil {
+		simTx = buildSimulatedConstantCallTransactionUnsigned(block, owner, contractAddr, data, opts)
+	}
 	var simTxHash tcommon.Hash
 	if simTx != nil {
 		simTxHash = types.NewTransactionFromPB(simTx).Hash()
@@ -1307,18 +1439,32 @@ func (b *TronBackend) executeConstantCallPrepared(ctx context.Context, statedbCo
 	}
 
 	logs := evm.Logs
-	if captureRevertLogs && errors.Is(vmErr, vm.ErrExecutionReverted) && len(logs) == 0 && cap(logs) > 0 && fileTracer == nil {
-		if replayState, copyErr := statedbCopy.Copy(); copyErr == nil {
+	if captureRevertLogs && errors.Is(vmErr, vm.ErrExecutionReverted) && len(logs) == 0 {
+		if fileTracer != nil {
+			logs = inlineLogTracer.logs()
+		} else if cap(logs) > 0 {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			if !deadline.IsZero() && !time.Now().Before(deadline) {
+				if hasCtxDeadline && !time.Now().Before(ctxDeadline) {
+					return nil, context.DeadlineExceeded
+				}
+				return nil, vm.ErrAlreadyTimeOut
+			}
+			replayState, copyErr := statedbCopy.Copy()
+			if copyErr != nil {
+				return nil, fmt.Errorf("copy revert log replay state: %w", copyErr)
+			}
 			replayDP := dp.Copy()
 			if session != nil && session.reader != nil {
 				replayDP.AttachTVMLazyLoader(replayState)
 			}
+			// Preserve the exact remaining deadline budget (never start a fresh timeout).
 			replayCfg := cfg
-			replayDeadline := time.Now().Add(timeout)
-			if hasCtxDeadline && ctxDeadline.Before(replayDeadline) {
-				replayDeadline = ctxDeadline
-			}
-			replayCfg.Deadline = replayDeadline
+			replayCfg.Deadline = deadline
 			var logTracer constantRevertLogTracer
 			replayCfg.Tracer = &logTracer
 			replayEVM := vm.NewTVM(replayState, replayDP, owner, block.Number(), block.Timestamp(), tcommon.Address{}, 1, replayCfg)
@@ -1351,13 +1497,31 @@ func (b *TronBackend) executeConstantCallPrepared(ctx context.Context, statedbCo
 				_, _, replayErr = replayEVM.Call(owner, *contractAddr, data, uint64(energyLimit), opts.CallValue)
 			}
 			vm.ReleaseTVM(replayEVM)
-			if errors.Is(replayErr, vm.ErrExecutionReverted) && replayDP.LazyError() == nil && replayState.Error() == nil {
-				logs = logTracer.logs()
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if errors.Is(replayErr, vm.ErrAlreadyTimeOut) && hasCtxDeadline && !time.Now().Before(ctxDeadline) {
+					return nil, context.DeadlineExceeded
+				}
 			}
+			if dpErr := replayDP.LazyError(); dpErr != nil {
+				return nil, dpErr
+			}
+			if stateErr := replayState.Error(); stateErr != nil {
+				return nil, stateErr
+			}
+			if replayErr != nil && !errors.Is(replayErr, vm.ErrExecutionReverted) {
+				return nil, replayErr
+			}
+			logs = logTracer.logs()
 		}
 	}
 
 	populateSimulatedConstantCallRet(simTx, vmErr)
+	// Match java-tron TriggerConstantContractServlet.java:63-72 and
+	// TriggerSmartContractServlet.java:86-90: apply PermissionID after simulation.
+	applySimulatedTransactionPermissionID(simTx, opts.PermissionID)
 	var internalTxs []*corepb.InternalTransaction
 	if len(evm.InternalTransactions) > 0 {
 		internalTxs = make([]*corepb.InternalTransaction, len(evm.InternalTransactions))
@@ -1384,6 +1548,10 @@ func (b *TronBackend) executeConstantCallPrepared(ctx context.Context, statedbCo
 }
 
 func (b *TronBackend) triggerConstantContractAtRoot(ctx context.Context, owner tcommon.Address, contractAddr *tcommon.Address, data []byte, opts tronapi.ContractCallOptions, root tcommon.Hash, block *types.Block, session *archiveStateSession, historyBlock uint64) (*tronapi.TriggerResult, error) {
+	return b.triggerConstantContractAtRootWithCapsule(ctx, owner, contractAddr, data, opts, root, block, session, historyBlock, nil, true)
+}
+
+func (b *TronBackend) triggerConstantContractAtRootWithCapsule(ctx context.Context, owner tcommon.Address, contractAddr *tcommon.Address, data []byte, opts tronapi.ContractCallOptions, root tcommon.Hash, block *types.Block, session *archiveStateSession, historyBlock uint64, preBuiltTx *corepb.Transaction, captureRevertLogs bool) (*tronapi.TriggerResult, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -1399,14 +1567,14 @@ func (b *TronBackend) triggerConstantContractAtRoot(ctx context.Context, owner t
 	if err != nil {
 		return nil, err
 	}
-	if err := validateConstantCallTargetForContext(statedbCopy, dp, block, b.chain.effectiveGenesisHash(), contractAddr, data); err != nil {
+	if err := validateConstantCallTargetForContext(statedbCopy, contractAddr, data); err != nil {
 		return nil, err
 	}
 	energyLimit, err := resolveConstantCallEnergyLimit(opts, dp)
 	if err != nil {
 		return nil, err
 	}
-	return b.executeConstantCallPrepared(ctx, statedbCopy, dp, forkFlags, block, session, owner, contractAddr, data, opts, energyLimit, true)
+	return b.executeConstantCallPrepared(ctx, statedbCopy, dp, forkFlags, block, session, owner, contractAddr, data, opts, energyLimit, preBuiltTx, captureRevertLogs)
 }
 
 func (b *TronBackend) archiveExecutionState(root tcommon.Hash, blockNum uint64, history *state.PersistentHistoryReader, historyBlock uint64) (*state.StateDB, error) {
@@ -3315,6 +3483,9 @@ func (b *TronBackend) BuildTriggerContractTransactionWithOptionsContext(ctx cont
 	if abiErr != nil {
 		return nil, nil, fmt.Errorf("read contract abi: %w", abiErr)
 	}
+	if stateErr := statedb.Error(); stateErr != nil {
+		return nil, nil, fmt.Errorf("read contract abi: %w", stateErr)
+	}
 	abi := &contractpb.SmartContract_ABI{}
 	if ok && dedicatedABI != nil {
 		abi = dedicatedABI
@@ -3335,27 +3506,22 @@ func (b *TronBackend) BuildTriggerContractTransactionWithOptionsContext(ctx cont
 	if err != nil {
 		return nil, nil, err
 	}
-	if opts.PermissionID != 0 && tx.GetRawData() != nil && len(tx.RawData.Contract) > 0 {
-		tx.RawData.Contract[0].PermissionId = opts.PermissionID
-	}
 
 	if isContractMethodConstant(abi, data) {
 		simOpts := opts
 		if simOpts.FeeLimit == 0 && feeLimit > 0 {
 			simOpts.FeeLimit = feeLimit
 		}
-		triggerResult, simErr := b.triggerConstantContractAtRoot(ctx, owner, &contract, data, simOpts, root, current, session, current.Number())
-		if triggerResult != nil {
-			if triggerResult.Transaction != nil && len(triggerResult.Transaction.Ret) > 0 {
-				tx.Ret = triggerResult.Transaction.Ret
-			}
-			triggerResult.Transaction = tx
-		}
+		// Pass the single constructed capsule into execution so simulation
+		// RootTxID/internal tx IDs always match the returned transaction, and
+		// PermissionID is applied after simulation (TriggerSmartContractServlet.java:86-90).
+		triggerResult, simErr := b.triggerConstantContractAtRootWithCapsule(ctx, owner, &contract, data, simOpts, root, current, session, current.Number(), tx, true)
 		if simErr != nil {
 			return tx, triggerResult, simErr
 		}
 		return tx, triggerResult, nil
 	}
+	applySimulatedTransactionPermissionID(tx, opts.PermissionID)
 	return tx, nil, nil
 }
 
@@ -3448,30 +3614,32 @@ func (b *TronBackend) estimateEnergyAtRoot(ctx context.Context, owner tcommon.Ad
 	if err != nil {
 		return 0, nil, err
 	}
-	if err := validateConstantCallTargetForContext(baseState, dp, block, b.chain.effectiveGenesisHash(), contractAddr, data); err != nil {
+	if err := validateConstantCallTargetForContext(baseState, contractAddr, data); err != nil {
 		return 0, nil, err
 	}
 	isHistorical := session != nil && session.reader != nil
 
 	energyFee := int64(420)
-	high := int64(0)
+	high := defaultConstantCallEnergyLimit * energyFee
+	var maxFeeLimit int64
+	hasMaxFeeLimit := false
 	if dp != nil {
 		if fee := dp.EnergyFee(); fee > 0 {
 			energyFee = fee
 		}
-		if maxFee := dp.MaxFeeLimit(); maxFee > 0 {
-			high = maxFee
-		}
+		maxFeeLimit = dp.MaxFeeLimit()
+		hasMaxFeeLimit = true
 		if dpErr := dp.LazyError(); dpErr != nil {
 			return 0, nil, dpErr
 		}
-	}
-	if high <= 0 {
-		high = defaultConstantCallEnergyLimit * energyFee
+		high = maxFeeLimit
+		if high < 0 {
+			high = 0
+		}
 	}
 	if opts.FeeLimit > 0 {
-		if dp != nil && dp.MaxFeeLimit() > 0 && opts.FeeLimit > dp.MaxFeeLimit() {
-			return 0, nil, fmt.Errorf("fee_limit %d exceeds max_fee_limit %d", opts.FeeLimit, dp.MaxFeeLimit())
+		if hasMaxFeeLimit && opts.FeeLimit > maxFeeLimit {
+			return 0, nil, fmt.Errorf("fee_limit %d exceeds max_fee_limit %d", opts.FeeLimit, maxFeeLimit)
 		}
 		if opts.FeeLimit < high {
 			high = opts.FeeLimit
@@ -3521,6 +3689,9 @@ func (b *TronBackend) estimateEnergyAtRoot(ctx context.Context, owner tcommon.Ad
 		return res == nil
 	}
 
+	// Build one probe template capsule and update its FeeLimit per probe
+	// (matching java-tron Wallet.java:3286-3296 cleanContextAndTriggerConstantContract).
+	probeTemplateTx := buildSimulatedConstantCallTransactionUnsigned(block, owner, contractAddr, data, opts)
 	runProbe := func(feeSun int64) (*tronapi.TriggerResult, error) {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -3535,7 +3706,17 @@ func (b *TronBackend) estimateEnergyAtRoot(ctx context.Context, owner tcommon.Ad
 		if isHistorical {
 			probeDP.AttachTVMLazyLoader(freshState)
 		}
-		return b.executeConstantCallPrepared(ctx, freshState, probeDP, forkFlags, block, session, owner, contractAddr, data, opts, feeToEnergy(feeSun), false)
+		probeOpts := opts
+		probeOpts.FeeLimit = feeSun
+		var probeTx *corepb.Transaction
+		if probeTemplateTx != nil {
+			probeTx = proto.Clone(probeTemplateTx).(*corepb.Transaction)
+			if probeTx.RawData != nil {
+				probeTx.RawData.FeeLimit = feeSun
+			}
+			probeTx.Ret = nil
+		}
+		return b.executeConstantCallPrepared(ctx, freshState, probeDP, forkFlags, block, session, owner, contractAddr, data, probeOpts, feeToEnergy(feeSun), probeTx, false)
 	}
 	retriesLeft := estimateEnergyMaxRetry
 	runProbeWithTimeoutRetry := func(feeSun int64) (*tronapi.TriggerResult, error) {
@@ -3936,7 +4117,14 @@ func computeAccountAssetNet(acc *types.Account, nowSlot int64, hasSlot bool, dp 
 	for k := range keys {
 		u := usageMap[k]
 		if hasSlot {
-			u = recoverUsageForDP(u, opTimeMap[k], nowSlot, dp)
+			if useV2 {
+				u = recoverUsageForDP(u, opTimeMap[k], nowSlot, dp)
+			} else if _, inAsset := assetBalances[k]; inAsset {
+				// Mirror java-tron BandwidthProcessor.java:57-64: legacy recovery
+				// decays only keys present in pb.Asset, leaving orphan usage
+				// entries untouched so GetAccount/GetAccountNet/GetAccountResource agree.
+				u = recoverUsageForDP(u, opTimeMap[k], nowSlot, dp)
+			}
 		}
 		usedMap[k] = u
 		if lookupLimit != nil {
@@ -5375,13 +5563,10 @@ func paginateAssetsJavaOrder(all []*contractpb.AssetIssueContract, offset, limit
 	}
 	sorted := make([]*contractpb.AssetIssueContract, len(all))
 	copy(sorted, all)
-	// Match java-tron AssetIssueStore.java:49-58: sort by UTF-8 name, then order.
+	// Match java-tron AssetIssueStore.java:49-54: sort stably by UTF-8 name only
+	// (equal names preserve their original order without an Order tie-breaker).
 	sort.SliceStable(sorted, func(i, j int) bool {
-		ni, nj := string(sorted[i].GetName()), string(sorted[j].GetName())
-		if ni != nj {
-			return ni < nj
-		}
-		return sorted[i].GetOrder() < sorted[j].GetOrder()
+		return string(sorted[i].GetName()) < string(sorted[j].GetName())
 	})
 	start, end := paginateBounds(len(sorted), offset, limit)
 	if start == end {
@@ -6151,22 +6336,45 @@ func (b *TronBackend) BuildAccountPermissionUpdateTransaction(c *contractpb.Acco
 }
 
 func (b *TronBackend) GetAccountById(accountID []byte) (*types.Account, error) {
-	// The account-id index is rooted (SystemAccountIndex): resolve it from the
-	// system-KV at the head state root, mirroring ListWitnesses' rooted read.
-	sysKV, err := b.headSystemStateStrict()
+	session, err := b.openPinnedHeadSession(context.Background())
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open head state: %w", err)
 	}
-	addrBytes, ok, err := sysKV.ReadAccountIdIndexStrict(accountID)
+	defer session.Close()
+	statedb, err := b.openStateInSession(session.headRoot, session)
+	if err != nil {
+		return nil, fmt.Errorf("open head state: %w", err)
+	}
+	addrBytes, ok, err := statedb.ReadAccountIdIndexStrict(accountID)
 	if err != nil {
 		return nil, fmt.Errorf("read account id index: %w", err)
 	}
-	if !ok {
+	if stateErr := statedb.Error(); stateErr != nil {
+		return nil, fmt.Errorf("read account id index: %w", stateErr)
+	}
+	if !ok || len(addrBytes) == 0 {
 		return nil, fmt.Errorf("account not found")
 	}
 	var addr tcommon.Address
 	copy(addr[:], addrBytes)
-	return b.GetAccount(addr)
+	acc := statedb.GetAccount(addr)
+	if err := statedb.Error(); err != nil {
+		return nil, fmt.Errorf("read account %s: %w", addr.Hex(), err)
+	}
+	if acc == nil {
+		return nil, fmt.Errorf("account not found")
+	}
+	if session.headBlock == nil {
+		return acc, nil
+	}
+	dp, err := b.loadHeadDynamicPropertiesInSession(statedb, session)
+	if err != nil {
+		return nil, fmt.Errorf("load account dynamic properties: %w", err)
+	}
+	if !accountNeedsUsageRecovery(acc, dp) {
+		return acc, nil
+	}
+	return recoverAccountUsagesClone(acc, session.headBlock.Timestamp(), b.chain.GenesisTimestamp(), dp), nil
 }
 
 func (b *TronBackend) GetAccountByIdAt(accountID []byte, blockNum uint64) (*types.Account, error) {
@@ -6175,6 +6383,43 @@ func (b *TronBackend) GetAccountByIdAt(accountID []byte, blockNum uint64) (*type
 		return nil, err
 	}
 	defer session.Close()
+
+	if blockNum == session.headNum {
+		statedb, openErr := b.openStateInSession(session.headRoot, session)
+		if openErr != nil {
+			return nil, fmt.Errorf("open head state: %w", openErr)
+		}
+		addrBytes, ok, idxErr := statedb.ReadAccountIdIndexStrict(accountID)
+		if idxErr != nil {
+			return nil, fmt.Errorf("read account id index at block %d: %w", blockNum, idxErr)
+		}
+		if stateErr := statedb.Error(); stateErr != nil {
+			return nil, fmt.Errorf("read account id index at block %d: %w", blockNum, stateErr)
+		}
+		if !ok || len(addrBytes) == 0 {
+			return nil, fmt.Errorf("account not found")
+		}
+		var addr tcommon.Address
+		copy(addr[:], addrBytes)
+		acc := statedb.GetAccount(addr)
+		if stateErr := statedb.Error(); stateErr != nil {
+			return nil, fmt.Errorf("reconstruct account id at block %d: %w", blockNum, stateErr)
+		}
+		if acc == nil {
+			return nil, fmt.Errorf("account not found at block %d", blockNum)
+		}
+		if session.headBlock == nil {
+			return acc, nil
+		}
+		dp, dpErr := b.loadHeadDynamicPropertiesInSession(statedb, session)
+		if dpErr != nil {
+			return nil, fmt.Errorf("reconstruct dynamic properties at block %d: %w", blockNum, dpErr)
+		}
+		if !accountNeedsUsageRecovery(acc, dp) {
+			return acc, nil
+		}
+		return recoverAccountUsagesClone(acc, session.headBlock.Timestamp(), b.chain.GenesisTimestamp(), dp), nil
+	}
 
 	addrBytes, ok, err := session.reader.AccountIdIndexAt(accountID, blockNum)
 	if err != nil {
@@ -7185,15 +7430,23 @@ func (b *TronBackend) GetBlockBalanceTrace(id *contractpb.BlockBalanceTrace_Bloc
 }
 
 func (b *TronBackend) GetCode(addr tcommon.Address) ([]byte, error) {
-	root, err := b.headStateRootStrict()
+	session, err := b.openPinnedHeadSession(context.Background())
 	if err != nil {
 		return nil, fmt.Errorf("read head state root: %w", err)
 	}
-	statedb, err := b.chain.openState(root)
+	defer session.Close()
+	statedb, err := b.openStateInSession(session.headRoot, session)
 	if err != nil {
 		return nil, fmt.Errorf("open head state: %w", err)
 	}
-	return statedb.GetCode(addr), nil
+	code, err := statedb.GetCodeStrict(addr)
+	if err != nil {
+		return nil, fmt.Errorf("read code %s: %w", addr.Hex(), err)
+	}
+	if stateErr := statedb.Error(); stateErr != nil {
+		return nil, fmt.Errorf("read code %s: %w", addr.Hex(), stateErr)
+	}
+	return code, nil
 }
 
 func (b *TronBackend) GetStorageAt(addr tcommon.Address, slot tcommon.Hash) (tcommon.Hash, error) {
@@ -8392,7 +8645,7 @@ func validateEOATransferEstimate(from *tcommon.Address, to tcommon.Address, valu
 	if from != nil && *from == to {
 		return errors.New("Cannot transfer trx to the same account")
 	}
-	if value < 0 {
+	if value <= 0 {
 		return errors.New("Amount must be greater than 0.")
 	}
 	fromAddr := tcommon.Address{}
@@ -8405,9 +8658,6 @@ func validateEOATransferEstimate(from *tcommon.Address, to tcommon.Address, valu
 	}
 	if fromAcc == nil {
 		return errors.New("Validate TransferContract error, no OwnerAccount.")
-	}
-	if value == 0 {
-		return nil
 	}
 	toAcc, err := getAccount(to)
 	if err != nil {
@@ -8468,10 +8718,18 @@ func (b *TronBackend) EstimateGasContext(ctx context.Context, from, to *tcommon.
 	if err != nil {
 		return 0, fmt.Errorf("open head state: %w", err)
 	}
-	isContract := len(statedb.GetCode(*to)) > 0 || statedb.GetContract(*to) != nil
+	sc := statedb.GetContract(*to)
 	if stateErr := statedb.Error(); stateErr != nil {
 		return 0, fmt.Errorf("read target contract %s: %w", to.Hex(), stateErr)
 	}
+	code, codeErr := statedb.GetCodeStrict(*to)
+	if codeErr != nil {
+		return 0, fmt.Errorf("read target contract code %s: %w", to.Hex(), codeErr)
+	}
+	if stateErr := statedb.Error(); stateErr != nil {
+		return 0, fmt.Errorf("read target contract %s: %w", to.Hex(), stateErr)
+	}
+	isContract := sc != nil || len(code) > 0
 	// Mirror java-tron CallArguments.java:104-114 & TransferActuator.java:115-170:
 	// a non-contract target with explicit value (even with calldata) or empty
 	// calldata routes through TransferContract validation rather than TVM.
@@ -8540,10 +8798,18 @@ func (b *TronBackend) EstimateGasAtContext(ctx context.Context, from, to *tcommo
 				return 0, fmt.Errorf("open state: %w", openErr)
 			}
 			headState = statedb
-			isContract = len(statedb.GetCode(*to)) > 0 || statedb.GetContract(*to) != nil
+			sc := statedb.GetContract(*to)
 			if stateErr := statedb.Error(); stateErr != nil {
 				return 0, fmt.Errorf("read target contract %s at block %d: %w", to.Hex(), blockNum, stateErr)
 			}
+			code, codeErr := statedb.GetCodeStrict(*to)
+			if codeErr != nil {
+				return 0, fmt.Errorf("read target contract code %s at block %d: %w", to.Hex(), blockNum, codeErr)
+			}
+			if stateErr := statedb.Error(); stateErr != nil {
+				return 0, fmt.Errorf("read target contract %s at block %d: %w", to.Hex(), blockNum, stateErr)
+			}
+			isContract = sc != nil || len(code) > 0
 		} else {
 			code, codeErr := session.reader.CodeAt(*to, blockNum)
 			if codeErr != nil {
@@ -8630,7 +8896,7 @@ func (b *TronBackend) CallContext(ctx context.Context, from, to *tcommon.Address
 	}
 	result, err := b.triggerConstantContractContext(ctx, fromAddr, to, data, tronapi.ContractCallOptions{
 		CallValue: value,
-	})
+	}, false)
 	if err != nil {
 		return nil, wrapExecutionError(result, err)
 	}
@@ -8654,9 +8920,9 @@ func (b *TronBackend) CallAtContext(ctx context.Context, from, to *tcommon.Addre
 	if to == nil {
 		return nil, fmt.Errorf("eth_call: 'to' address is required")
 	}
-	result, err := b.TriggerConstantContractWithOptionsAtContext(ctx, fromAddr, *to, data, tronapi.ContractCallOptions{
+	result, err := b.triggerConstantContractAtContext(ctx, fromAddr, to, data, tronapi.ContractCallOptions{
 		CallValue: value,
-	}, blockNum)
+	}, blockNum, false)
 	if err != nil {
 		return nil, wrapExecutionError(result, err)
 	}
@@ -9148,6 +9414,9 @@ func scanHotLogsAtBlockWithBloomSeq(ctx context.Context, db *rawdb.ChainDB, num 
 				}
 				return nil, fmt.Errorf("concurrent canonical block change at height %d during log scan", num)
 			}
+			if filter.BlockHash != nil && num > 0 && len(hashes) > 0 {
+				return nil, fmt.Errorf("%w: block %d has %d transactions without persisted transaction infos", rawdb.ErrIncompleteTransactionInfoCoverage, num, len(hashes))
+			}
 			return nil, nil
 		}
 		if valErr := rawdb.ValidateTransactionInfosForHashes(num, hashes, readInfos, "log query"); valErr != nil {
@@ -9166,6 +9435,9 @@ func scanHotLogsAtBlockWithBloomSeq(ctx context.Context, db *rawdb.ChainDB, num 
 				return nil, fmt.Errorf("concurrent canonical block change at height %d during log scan", num)
 			}
 			if errors.Is(valErr, rawdb.ErrIncompleteTransactionInfoCoverage) {
+				if filter.BlockHash != nil && num > 0 && len(hashes) > 0 {
+					return nil, valErr
+				}
 				return nil, nil
 			}
 			return nil, valErr
