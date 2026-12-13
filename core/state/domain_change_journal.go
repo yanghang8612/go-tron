@@ -383,17 +383,18 @@ type ovSynthUndo struct {
 }
 
 type collectedOverlayFrame struct {
-	startMark       int
-	endMark         int
-	prevValidAtMark int
-	prevSeq         uint64
-	endSeq          uint64
-	physUndo        []ovPhysKVUndo
-	kvClearedUndo   []ovKVClearedUndo
-	slotUndo        []ovSlotUndo
-	slotClearedUndo []ovSlotClearedUndo
-	genUndo         []ovGenUndo
-	synthUndo       []ovSynthUndo
+	startMark         int
+	endMark           int
+	prevValidAtMark   int
+	prevSeq           uint64
+	endSeq            uint64
+	physUndo          []ovPhysKVUndo
+	kvClearedUndo     []ovKVClearedUndo
+	slotUndo          []ovSlotUndo
+	slotClearedUndo   []ovSlotClearedUndo
+	genUndo           []ovGenUndo
+	synthUndo         []ovSynthUndo
+	retiredDirtySynth []tcommon.Address
 }
 
 // domainChangeCollectedOverlay maintains an O(1) rollback-capable, per-mark
@@ -691,6 +692,10 @@ func (s *StateDB) clearPendingDomainChangeFlushState() {
 	s.changeSet.hasPendingCollected = false
 	s.changeSet.pendingCollectEndSeq = 0
 	s.changeSet.pendingCollectTxNum = 0
+	s.changeSet.hasPendingCollectTxNum = false
+	if len(s.changeSet.pendingProcessedDirtySynth) > 0 {
+		s.changeSet.pendingProcessedDirtySynth = s.changeSet.pendingProcessedDirtySynth[:0]
+	}
 	if len(s.changeSet.pendingFlushedPhysicalKV) > 0 {
 		clear(s.changeSet.pendingFlushedPhysicalKV)
 		s.changeSet.pendingFlushedPhysicalKV = s.changeSet.pendingFlushedPhysicalKV[:0]
@@ -731,7 +736,7 @@ func (s *StateDB) publishDomainChangesSince(publisher StateDomainChangePublisher
 	savedTxNum := s.changeSet.txNum
 	savedBeginTxNum := s.changeSet.beginTxNum
 	savedEndTxNum := s.changeSet.endTxNum
-	changes, err := s.appendDomainChangesSinceWithMode(nil, mark, txNum, false)
+	changes, err := s.appendDomainChangesSinceWithMode(nil, mark, txNum, false, true)
 	if err != nil {
 		return err
 	}
@@ -763,7 +768,7 @@ func (s *StateDB) collectDomainChangesSince(mark int, txNum uint64) ([]*rawdb.St
 	if s == nil || !s.changeSet.enabled || s.changeSet.captureAtCommit {
 		return nil, nil
 	}
-	changes, err := s.appendDomainChangesSinceWithMode(nil, mark, txNum, true)
+	changes, err := s.appendDomainChangesSinceWithMode(nil, mark, txNum, true, true)
 	if err != nil {
 		return nil, err
 	}
@@ -772,12 +777,14 @@ func (s *StateDB) collectDomainChangesSince(mark int, txNum uint64) ([]*rawdb.St
 		len(s.changeSet.pendingFlushedPhysicalKV) > 0 ||
 		len(s.changeSet.pendingFlushedSlots) > 0 ||
 		len(s.changeSet.pendingFlushedGenerations) > 0 ||
-		len(s.changeSet.pendingSyntheticOwners) > 0
-	if hasData || endMark > s.changeSet.lastCollectedStartMark {
+		len(s.changeSet.pendingSyntheticOwners) > 0 ||
+		len(s.changeSet.pendingProcessedDirtySynth) > 0
+	if hasData || len(changes) > 0 || endMark > s.changeSet.lastCollectedStartMark {
 		s.changeSet.hasPendingCollected = true
 		s.changeSet.pendingCollectStart = s.changeSet.lastCollectedStartMark
 		s.changeSet.pendingCollectEnd = endMark
 		s.changeSet.pendingCollectTxNum = txNum
+		s.changeSet.hasPendingCollectTxNum = true
 	}
 	return changes, nil
 }
@@ -972,6 +979,14 @@ func (s *StateDB) applyCurrentPendingToOverlay(ov *domainChangeCollectedOverlay,
 			}
 		}
 	}
+	if len(s.changeSet.pendingProcessedDirtySynth) > 0 && len(s.changeSet.dirtySyntheticOwners) > 0 {
+		for _, addr := range s.changeSet.pendingProcessedDirtySynth {
+			if _, present := s.changeSet.dirtySyntheticOwners[addr]; present {
+				delete(s.changeSet.dirtySyntheticOwners, addr)
+				frame.retiredDirtySynth = append(frame.retiredDirtySynth, addr)
+			}
+		}
+	}
 	ov.frames = append(ov.frames, frame)
 	ov.validAtMark = endMark
 	if endSeq > ov.seq {
@@ -979,7 +994,12 @@ func (s *StateDB) applyCurrentPendingToOverlay(ov *domainChangeCollectedOverlay,
 	}
 }
 
-func undoCollectedOverlayFrame(ov *domainChangeCollectedOverlay, f *collectedOverlayFrame) {
+func undoCollectedOverlayFrame(ov *domainChangeCollectedOverlay, f *collectedOverlayFrame, restoreDirtySynth map[tcommon.Address]struct{}) map[tcommon.Address]struct{} {
+	if len(f.retiredDirtySynth) > 0 && restoreDirtySynth != nil {
+		for _, addr := range f.retiredDirtySynth {
+			restoreDirtySynth[addr] = struct{}{}
+		}
+	}
 	for i := len(f.synthUndo) - 1; i >= 0; i-- {
 		u := f.synthUndo[i]
 		if u.hadVal {
@@ -1096,6 +1116,106 @@ func undoCollectedOverlayFrame(ov *domainChangeCollectedOverlay, f *collectedOve
 	}
 	ov.validAtMark = f.prevValidAtMark
 	ov.seq = f.prevSeq
+	return restoreDirtySynth
+}
+
+func cloneCollectedOverlay(src *domainChangeCollectedOverlay) *domainChangeCollectedOverlay {
+	if src == nil {
+		return nil
+	}
+	dst := &domainChangeCollectedOverlay{
+		validAtMark: src.validAtMark,
+		seq:         src.seq,
+		frames:      append([]collectedOverlayFrame(nil), src.frames...),
+	}
+	if len(src.physicalKV) > 0 {
+		dst.physicalKV = make(map[flushedPhysicalKVKey]flushedPhysicalKVState, len(src.physicalKV))
+		for k, v := range src.physicalKV {
+			dst.physicalKV[k] = v
+		}
+	}
+	if len(src.kvByAddrGen) > 0 {
+		dst.kvByAddrGen = make(map[flushedAddrGenKey]map[flushedPhysicalKVKey]struct{}, len(src.kvByAddrGen))
+		for ag, keys := range src.kvByAddrGen {
+			cp := make(map[flushedPhysicalKVKey]struct{}, len(keys))
+			for k := range keys {
+				cp[k] = struct{}{}
+			}
+			dst.kvByAddrGen[ag] = cp
+		}
+	}
+	if len(src.kvCleared) > 0 {
+		dst.kvCleared = make(map[flushedAddrGenKey]bool, len(src.kvCleared))
+		for ag, v := range src.kvCleared {
+			dst.kvCleared[ag] = v
+		}
+	}
+	if len(src.storageSlots) > 0 {
+		dst.storageSlots = make(map[flushedStorageSlotKey]tcommon.Hash, len(src.storageSlots))
+		for k, v := range src.storageSlots {
+			dst.storageSlots[k] = v
+		}
+	}
+	if len(src.storageSlotsDel) > 0 {
+		dst.storageSlotsDel = make(map[flushedStorageSlotKey]struct{}, len(src.storageSlotsDel))
+		for k := range src.storageSlotsDel {
+			dst.storageSlotsDel[k] = struct{}{}
+		}
+	}
+	if len(src.storageSlotsByAG) > 0 {
+		dst.storageSlotsByAG = make(map[flushedAddrGenKey]map[flushedStorageSlotKey]struct{}, len(src.storageSlotsByAG))
+		for ag, slots := range src.storageSlotsByAG {
+			cp := make(map[flushedStorageSlotKey]struct{}, len(slots))
+			for k := range slots {
+				cp[k] = struct{}{}
+			}
+			dst.storageSlotsByAG[ag] = cp
+		}
+	}
+	if len(src.storageSlotsCleared) > 0 {
+		dst.storageSlotsCleared = make(map[flushedAddrGenKey]struct{}, len(src.storageSlotsCleared))
+		for ag := range src.storageSlotsCleared {
+			dst.storageSlotsCleared[ag] = struct{}{}
+		}
+	}
+	if len(src.kvGenerations) > 0 {
+		dst.kvGenerations = make(map[tcommon.Address]flushedKVGenState, len(src.kvGenerations))
+		for addr, st := range src.kvGenerations {
+			dst.kvGenerations[addr] = st
+		}
+	}
+	if len(src.syntheticOwners) > 0 {
+		dst.syntheticOwners = make(map[tcommon.Address]flushedSyntheticOwnerState, len(src.syntheticOwners))
+		for addr, st := range src.syntheticOwners {
+			dst.syntheticOwners[addr] = st
+		}
+	}
+	if len(src.syntheticOwnersDel) > 0 {
+		dst.syntheticOwnersDel = make(map[tcommon.Address]struct{}, len(src.syntheticOwnersDel))
+		for addr := range src.syntheticOwnersDel {
+			dst.syntheticOwnersDel[addr] = struct{}{}
+		}
+	}
+	return dst
+}
+
+func rewindOverlayToMark(ov *domainChangeCollectedOverlay, targetMark int, restoreDirtySynth map[tcommon.Address]struct{}) (*domainChangeCollectedOverlay, map[tcommon.Address]struct{}) {
+	if ov == nil || targetMark >= ov.validAtMark {
+		return ov, restoreDirtySynth
+	}
+	for len(ov.frames) > 0 && ov.frames[len(ov.frames)-1].endMark > targetMark {
+		last := len(ov.frames) - 1
+		if len(ov.frames[last].retiredDirtySynth) > 0 && restoreDirtySynth == nil {
+			restoreDirtySynth = make(map[tcommon.Address]struct{}, len(ov.frames[last].retiredDirtySynth))
+		}
+		restoreDirtySynth = undoCollectedOverlayFrame(ov, &ov.frames[last], restoreDirtySynth)
+		ov.frames[last] = collectedOverlayFrame{}
+		ov.frames = ov.frames[:last]
+	}
+	if len(ov.frames) == 0 {
+		return nil, restoreDirtySynth
+	}
+	return ov, restoreDirtySynth
 }
 
 func (s *StateDB) rewindCollectedOverlayToMark(targetMark int) {
@@ -1103,18 +1223,14 @@ func (s *StateDB) rewindCollectedOverlayToMark(targetMark int) {
 	if ov == nil || targetMark >= ov.validAtMark {
 		return
 	}
-	for len(ov.frames) > 0 && ov.frames[len(ov.frames)-1].endMark > targetMark {
-		last := len(ov.frames) - 1
-		undoCollectedOverlayFrame(ov, &ov.frames[last])
-		ov.frames[last] = collectedOverlayFrame{}
-		ov.frames = ov.frames[:last]
-	}
-	if len(ov.frames) == 0 {
-		s.changeSet.collectedOverlay = nil
+	ov, restored := rewindOverlayToMark(ov, targetMark, s.changeSet.dirtySyntheticOwners)
+	s.changeSet.collectedOverlay = ov
+	if len(restored) > 0 && s.changeSet.dirtySyntheticOwners == nil {
+		s.changeSet.dirtySyntheticOwners = restored
 	}
 }
 
-func (s *StateDB) promotePendingCollectedIfAtOrBefore(mark int) {
+func (s *StateDB) promotePendingCollectedNow() {
 	if !s.changeSet.hasPendingCollected {
 		return
 	}
@@ -1122,9 +1238,6 @@ func (s *StateDB) promotePendingCollectedIfAtOrBefore(mark int) {
 	endMark := s.changeSet.pendingCollectEnd
 	endSeq := s.changeSet.pendingCollectEndSeq
 	s.changeSet.hasPendingCollected = false
-	if mark < endMark || mark <= startMark {
-		return
-	}
 	if s.changeSet.collectedOverlay != nil && startMark < s.changeSet.collectedOverlay.validAtMark {
 		s.rewindCollectedOverlayToMark(startMark)
 	}
@@ -1135,6 +1248,36 @@ func (s *StateDB) promotePendingCollectedIfAtOrBefore(mark int) {
 		}
 	}
 	s.applyCurrentPendingToOverlay(s.changeSet.collectedOverlay, startMark, endMark, endSeq)
+}
+
+func (s *StateDB) promotePendingCollectedIfAtOrBefore(mark int) {
+	if !s.changeSet.hasPendingCollected {
+		return
+	}
+	startMark := s.changeSet.pendingCollectStart
+	endMark := s.changeSet.pendingCollectEnd
+	if mark < endMark || mark <= startMark {
+		s.changeSet.hasPendingCollected = false
+		return
+	}
+	s.promotePendingCollectedNow()
+}
+
+// hasUnacceptedPreviewBefore reports whether advancing a staged flush to mark
+// (> journalMark) would skip over unaccepted provisional preview work.
+func (s *StateDB) hasUnacceptedPreviewBefore(mark int) bool {
+	if s == nil || mark <= s.changeSet.journalMark {
+		return false
+	}
+	if s.changeSet.hasPendingCollected &&
+		s.changeSet.pendingCollectEnd > s.changeSet.journalMark &&
+		s.changeSet.pendingCollectEnd <= mark {
+		return true
+	}
+	if ov := s.changeSet.collectedOverlay; ov != nil && ov.validAtMark > s.changeSet.journalMark {
+		return true
+	}
+	return false
 }
 
 func (s *StateDB) activeCollectedOverlay(mark int) *domainChangeCollectedOverlay {
@@ -1398,10 +1541,10 @@ type kvFinalDomainTouch struct {
 }
 
 func (s *StateDB) appendDomainChangesSince(dst []*rawdb.StateDomainChange, mark int, txNum uint64) ([]*rawdb.StateDomainChange, error) {
-	return s.appendDomainChangesSinceWithMode(dst, mark, txNum, false)
+	return s.appendDomainChangesSinceWithMode(dst, mark, txNum, false, false)
 }
 
-func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChange, mark int, txNum uint64, forPreview bool) ([]*rawdb.StateDomainChange, error) {
+func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChange, mark int, txNum uint64, forPreview, importOverlaySeq bool) ([]*rawdb.StateDomainChange, error) {
 	if s == nil || !s.changeSet.enabled || s.changeSet.captureAtCommit {
 		return dst, nil
 	}
@@ -1437,16 +1580,45 @@ func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChang
 	if mark > s.journal.length() {
 		mark = s.journal.length()
 	}
-	s.promotePendingCollectedIfAtOrBefore(mark)
-	s.rewindCollectedOverlayToMark(mark)
-	s.clearPendingDomainChangeFlushState()
-	s.changeSet.lastCollectedStartMark = mark
-	ov := s.activeCollectedOverlay(mark)
+	var (
+		ov                *domainChangeCollectedOverlay
+		previewDirtySynth map[tcommon.Address]struct{}
+	)
+	if forPreview {
+		// R13-P2-02: Before an earlier-mark throwaway preview clears pending state,
+		// promote any completed pending interval into the reversible overlay so
+		// discarding the preview and partially reverting still retains every
+		// surviving checkpoint frame.
+		if s.changeSet.hasPendingCollected &&
+			s.changeSet.pendingCollectEnd > s.changeSet.pendingCollectStart &&
+			s.changeSet.pendingCollectEnd <= s.journal.length() &&
+			mark < s.changeSet.pendingCollectEnd &&
+			(s.changeSet.pendingCollectStart > mark || s.changeSet.pendingCollectEnd < s.journal.length()) {
+			s.promotePendingCollectedNow()
+		} else {
+			s.promotePendingCollectedIfAtOrBefore(mark)
+		}
+		s.clearPendingDomainChangeFlushState()
+		s.changeSet.lastCollectedStartMark = mark
+		if curOv := s.changeSet.collectedOverlay; curOv != nil && mark < curOv.validAtMark {
+			// Non-destructive temporary rewind on a cloned overlay so an earlier
+			// throwaway preview never permanently destroys surviving frames.
+			ov, previewDirtySynth = rewindOverlayToMark(cloneCollectedOverlay(curOv), mark, nil)
+		} else {
+			ov = s.activeCollectedOverlay(mark)
+		}
+	} else {
+		s.promotePendingCollectedIfAtOrBefore(mark)
+		s.rewindCollectedOverlayToMark(mark)
+		s.clearPendingDomainChangeFlushState()
+		s.changeSet.lastCollectedStartMark = mark
+		ov = s.activeCollectedOverlay(mark)
+	}
 	savedSeq := s.changeSet.seq
 	savedTxNum := s.changeSet.txNum
 	savedBeginTxNum := s.changeSet.beginTxNum
 	savedEndTxNum := s.changeSet.endTxNum
-	if ov != nil && ov.seq > s.changeSet.seq {
+	if importOverlaySeq && ov != nil && ov.seq > s.changeSet.seq {
 		s.changeSet.seq = ov.seq
 	}
 	s.SetDomainChangeTxNum(txNum)
@@ -1455,14 +1627,28 @@ func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChang
 	var err error
 	switch {
 	case hasJournal && hasNoJournal:
-		dst, err = s.appendCombinedDomainChanges(dst, mark, s.journal.entries[mark:], s.domainChangeNoJournalAccounts, s.domainChangeNoJournalKVs, ov)
+		dst, err = s.appendCombinedDomainChanges(dst, mark, s.journal.entries[mark:], s.domainChangeNoJournalAccounts, s.domainChangeNoJournalKVs, ov, previewDirtySynth)
 	case hasJournal:
-		dst, err = s.appendJournalDomainChanges(dst, s.journal.entries[mark:], ov)
+		dst, err = s.appendJournalDomainChanges(dst, s.journal.entries[mark:], ov, previewDirtySynth)
 	case hasNoJournal:
-		dst, err = s.appendNoJournalDomainChanges(dst, s.domainChangeNoJournalAccounts, s.domainChangeNoJournalKVs, ov)
+		dst, err = s.appendNoJournalDomainChanges(dst, s.domainChangeNoJournalAccounts, s.domainChangeNoJournalKVs, ov, previewDirtySynth)
 	default:
-		if len(s.changeSet.dirtySyntheticOwners) > 0 && s.hasEffectiveFlushedSyntheticOwners(ov) {
-			dst, err = s.emitSyntheticOwnerDisappearances(dst, ov, s.changeSet.dirtySyntheticOwners, nil)
+		if (len(s.changeSet.dirtySyntheticOwners) > 0 || len(previewDirtySynth) > 0) && s.hasEffectiveFlushedSyntheticOwners(ov) {
+			cands := s.changeSet.dirtySyntheticOwners
+			if len(previewDirtySynth) > 0 {
+				cands = make(map[tcommon.Address]struct{}, len(s.changeSet.dirtySyntheticOwners)+len(previewDirtySynth))
+				for addr := range s.changeSet.dirtySyntheticOwners {
+					cands[addr] = struct{}{}
+				}
+				for addr := range previewDirtySynth {
+					cands[addr] = struct{}{}
+				}
+			}
+			for addr := range s.changeSet.dirtySyntheticOwners {
+				s.changeSet.dirtySynthCandidateVisits++
+				s.changeSet.pendingProcessedDirtySynth = append(s.changeSet.pendingProcessedDirtySynth, addr)
+			}
+			dst, err = s.emitSyntheticOwnerDisappearances(dst, ov, cands, nil)
 		}
 	}
 	if err != nil {
@@ -1500,22 +1686,25 @@ func (s *StateDB) finishDomainChangeFlush() {
 	}
 	if s.changeSet.hasPendingCollected {
 		// Caller followed collectDomainChangesSince with manual finishDomainChangeFlush:
-		// commit the preview's sequence and txNum range into accepted bookkeeping.
+		// commit the preview's sequence and txNum range into accepted bookkeeping
+		// (including txNum == 0 via hasPendingCollectTxNum, R13-P2-05).
 		if s.changeSet.pendingCollectEndSeq > s.changeSet.seq {
 			s.changeSet.seq = s.changeSet.pendingCollectEndSeq
 		}
-		if s.changeSet.pendingCollectTxNum != 0 {
+		if s.changeSet.hasPendingCollectTxNum {
 			s.SetDomainChangeTxNum(s.changeSet.pendingCollectTxNum)
 		}
 		s.changeSet.hasPendingCollected = false
 		s.changeSet.pendingCollectEndSeq = 0
 		s.changeSet.pendingCollectTxNum = 0
+		s.changeSet.hasPendingCollectTxNum = false
 	}
 	if ov := s.changeSet.collectedOverlay; ov != nil {
-		if s.changeSet.lastCollectedStartMark >= ov.validAtMark {
+		if s.changeSet.lastCollectedStartMark < ov.validAtMark {
+			s.rewindCollectedOverlayToMark(s.changeSet.lastCollectedStartMark)
+		}
+		if ov = s.changeSet.collectedOverlay; ov != nil {
 			s.applyCurrentPendingToOverlay(ov, s.changeSet.lastCollectedStartMark, s.journal.length(), s.changeSet.seq)
-		} else {
-			s.changeSet.collectedOverlay = nil
 		}
 	}
 	if len(s.changeSet.pendingResetClears) > 0 {
@@ -1650,6 +1839,9 @@ func (s *StateDB) finishDomainChangeFlush() {
 	if len(s.changeSet.dirtySyntheticOwners) > 0 {
 		clear(s.changeSet.dirtySyntheticOwners)
 	}
+	if len(s.changeSet.pendingProcessedDirtySynth) > 0 {
+		s.changeSet.pendingProcessedDirtySynth = s.changeSet.pendingProcessedDirtySynth[:0]
+	}
 	if len(s.domainChangeNoJournalAccounts) > 0 {
 		clear(s.domainChangeNoJournalAccounts)
 		s.domainChangeNoJournalAccounts = s.domainChangeNoJournalAccounts[:0]
@@ -1770,7 +1962,7 @@ func resetDomainChangeCollectScratch(scratch *domainChangeCollectScratch) {
 	}
 }
 
-func (s *StateDB) appendNoJournalDomainChanges(dst []*rawdb.StateDomainChange, accounts []accountFinalDomainTouch, kvs []kvFinalDomainTouch, ov *domainChangeCollectedOverlay) ([]*rawdb.StateDomainChange, error) {
+func (s *StateDB) appendNoJournalDomainChanges(dst []*rawdb.StateDomainChange, accounts []accountFinalDomainTouch, kvs []kvFinalDomainTouch, ov *domainChangeCollectedOverlay, extraDirtySynth map[tcommon.Address]struct{}) ([]*rawdb.StateDomainChange, error) {
 	if len(accounts) == 0 && len(kvs) == 0 {
 		return dst, nil
 	}
@@ -1784,15 +1976,16 @@ func (s *StateDB) appendNoJournalDomainChanges(dst []*rawdb.StateDomainChange, a
 	for i := range kvs {
 		s.collectKVJournalTouch(scratch, &kvs[i].change)
 	}
-	return s.emitDomainChangeScratch(dst, scratch)
+	return s.emitDomainChangeScratch(dst, scratch, extraDirtySynth)
 }
 
-func (s *StateDB) appendCombinedDomainChanges(dst []*rawdb.StateDomainChange, mark int, entries []journalChange, accounts []accountFinalDomainTouch, kvs []kvFinalDomainTouch, ov *domainChangeCollectedOverlay) ([]*rawdb.StateDomainChange, error) {
+func (s *StateDB) appendCombinedDomainChanges(dst []*rawdb.StateDomainChange, mark int, entries []journalChange, accounts []accountFinalDomainTouch, kvs []kvFinalDomainTouch, ov *domainChangeCollectedOverlay, extraDirtySynth map[tcommon.Address]struct{}) ([]*rawdb.StateDomainChange, error) {
 	scratch := s.ensureDomainChangeCollectScratch()
 	defer resetDomainChangeCollectScratch(scratch)
 	scratch.overlay = ov
 	ai, ki := 0, 0
 	for i, entry := range entries {
+		s.changeSet.journalScanEntries++
 		pos := mark + i
 		for ai < len(accounts) && accounts[ai].journalPos <= pos {
 			a := &accounts[ai]
@@ -1812,10 +2005,10 @@ func (s *StateDB) appendCombinedDomainChanges(dst []*rawdb.StateDomainChange, ma
 	for ; ki < len(kvs); ki++ {
 		s.collectKVJournalTouch(scratch, &kvs[ki].change)
 	}
-	return s.emitDomainChangeScratch(dst, scratch)
+	return s.emitDomainChangeScratch(dst, scratch, extraDirtySynth)
 }
 
-func (s *StateDB) appendJournalDomainChanges(dst []*rawdb.StateDomainChange, entries []journalChange, ov *domainChangeCollectedOverlay) ([]*rawdb.StateDomainChange, error) {
+func (s *StateDB) appendJournalDomainChanges(dst []*rawdb.StateDomainChange, entries []journalChange, ov *domainChangeCollectedOverlay, extraDirtySynth map[tcommon.Address]struct{}) ([]*rawdb.StateDomainChange, error) {
 	if len(entries) == 0 {
 		return dst, nil
 	}
@@ -1827,10 +2020,11 @@ func (s *StateDB) appendJournalDomainChanges(dst []*rawdb.StateDomainChange, ent
 	// change actually emits. The values must remain stable across later
 	// transactions until the complete block changeset is encoded by FlushFinal.
 	for _, entry := range entries {
+		s.changeSet.journalScanEntries++
 		s.collectJournalEntryTouch(scratch, entry)
 	}
 
-	return s.emitDomainChangeScratch(dst, scratch)
+	return s.emitDomainChangeScratch(dst, scratch, extraDirtySynth)
 }
 
 func findKVDomainTouch(scratch *domainChangeCollectScratch, addr tcommon.Address, mapKey string) (kvDomainJournalTouch, bool) {
@@ -2281,7 +2475,7 @@ func (s *StateDB) emitSyntheticOwnerDisappearances(dst []*rawdb.StateDomainChang
 	return dst, nil
 }
 
-func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratch *domainChangeCollectScratch) ([]*rawdb.StateDomainChange, error) {
+func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratch *domainChangeCollectScratch, extraDirtySynth map[tcommon.Address]struct{}) ([]*rawdb.StateDomainChange, error) {
 	s.clearPendingDomainChangeFlushState()
 	s.filterDiscardedScratchTouches(scratch)
 	ov := scratch.overlay
@@ -2419,6 +2613,12 @@ func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratc
 		recordSynthCandidate(addr)
 	}
 	for addr := range s.changeSet.dirtySyntheticOwners {
+		s.changeSet.dirtySynthCandidateVisits++
+		recordSynthCandidate(addr)
+		s.changeSet.pendingProcessedDirtySynth = append(s.changeSet.pendingProcessedDirtySynth, addr)
+	}
+	for addr := range extraDirtySynth {
+		s.changeSet.dirtySynthCandidateVisits++
 		recordSynthCandidate(addr)
 	}
 
@@ -2479,11 +2679,20 @@ func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratc
 			}
 			return
 		}
-		if _, wasFlushedSynth := s.effectiveFlushedSyntheticOwner(ov, addr); wasFlushedSynth {
+		if prevSynth, wasFlushedSynth := s.effectiveFlushedSyntheticOwner(ov, addr); wasFlushedSynth {
 			if explicitlyHandledAddrs == nil {
 				explicitlyHandledAddrs = make(map[tcommon.Address]struct{}, 2)
 			}
 			explicitlyHandledAddrs[addr] = struct{}{}
+			// R13-P1-04: If an explicit replacement accountChange superseded a
+			// published synthetic owner at an earlier generation (for instance,
+			// after non-material wrapper eviction removed the wrapper before
+			// CreateAccount without recording hiddenObjectDisplaceChange or
+			// kvResetChange), schedule the displaced synthetic generation for
+			// deduplicated physical KV inverse emission and secondary-index cleanup.
+			if obj := s.stateObjects[addr]; obj == nil || obj.accountKVGeneration != prevSynth.gen {
+				addScratchResetPrevGen(scratch, flushedAddrGenKey{addr: addr, gen: prevSynth.gen})
+			}
 			s.recordPendingSyntheticOwner(pendingSyntheticOwnerUpdate{
 				addr:   addr,
 				remove: true,

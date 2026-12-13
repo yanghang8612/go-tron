@@ -1130,7 +1130,11 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 			delete(s.dirtyContractMeta, addr)
 			continue
 		}
-		if !hasVersioned && !obj.deleted && !obj.selfDestructed && !obj.accountKVGenerationDirty && stateObjectHasMaterialLocalState(obj) {
+		// R13-P1-02: Restore effective durable-absent generation BEFORE applying
+		// versioned reader overrides so rollback under an empty active reader
+		// never leaves a reconstructed material wrapper on deleted generation 0,
+		// while explicit reader generation overrides still take precedence below.
+		if s.Error() == nil && !obj.deleted && !obj.selfDestructed && !obj.accountKVGenerationDirty && stateObjectHasMaterialLocalState(obj) {
 			if wantGen, ok := s.recomputeDurableAbsentGeneration(addr); ok {
 				obj.accountKVGeneration = wantGen
 			}
@@ -1156,8 +1160,17 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 			delete(s.transactionVersionedMissing, addr)
 			continue
 		}
-		delete(s.transactionVersionedMissing, addr)
+		// R13-P2-06: Apply the same pre- and post-hydration sticky-error guards
+		// during journal rollback so a poisoned StateDB or malformed versioned
+		// override never overwrites a cached wrapper or mutates hydration maps.
+		if s.Error() != nil {
+			continue
+		}
 		obj := s.hydrateTransactionVersionedAccount(addr, origObj)
+		if s.Error() != nil {
+			continue
+		}
+		delete(s.transactionVersionedMissing, addr)
 		s.transactionVersionedHydrated[addr] = struct{}{}
 		if obj == nil {
 			if stateObjectHasLocalState(origObj) {

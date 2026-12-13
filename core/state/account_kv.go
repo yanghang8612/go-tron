@@ -2334,6 +2334,14 @@ func (s *StateDB) nextAccountKVGeneration(owner tcommon.Address, prev *stateObje
 	if err != nil {
 		return 0, s.recordStateError(fmt.Sprintf("read account kv generation %s", owner.Hex()), err)
 	}
+	if s.transactionVersionedReader == nil {
+		if cg, okCG := s.copiedPublishedGens[owner]; okCG {
+			if !ok || cg.gen > gen {
+				gen = cg.gen
+				ok = true
+			}
+		}
+	}
 	if ok {
 		return gen + 1, nil
 	}

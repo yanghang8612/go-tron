@@ -611,11 +611,14 @@ func (s *StateDB) validateTransactionWriteSetApply(writes TransactionWriteSet, d
 		// durable account envelope exists (including counter 0 or malformed
 		// versioned generation rows) so reincarnated accounts fall back to
 		// serial execution instead of overwriting an allocated generation with 0.
-		if fg, ok := s.changeSet.flushedKVGenerations[key.Address]; ok && fg.curExists {
+		if fg, ok := s.effectiveCurrentKVGeneration(key.Address); ok && fg.curExists {
 			return nil, fmt.Errorf("apply transaction writes: account %s has existing flushed kv generation %d; fresh creation requires serial fallback", key.Address.Hex(), fg.curGen)
 		}
-		if st, ok := s.changeSet.flushedSyntheticOwners[key.Address]; ok {
+		if st, ok := s.effectiveCurrentSyntheticOwner(key.Address); ok {
 			return nil, fmt.Errorf("apply transaction writes: account %s has existing synthetic owner at generation %d; fresh creation requires serial fallback", key.Address.Hex(), st.gen)
+		}
+		if cg, ok := s.copiedPublishedGens[key.Address]; ok {
+			return nil, fmt.Errorf("apply transaction writes: account %s has inherited published generation %d; fresh creation requires serial fallback", key.Address.Hex(), cg.gen)
 		}
 		if durableGen, durableExists, err := s.readDurableStateKVGeneration(key.Address); err != nil {
 			return nil, fmt.Errorf("apply transaction writes: read durable kv generation %s: %w", key.Address.Hex(), err)

@@ -118,6 +118,9 @@ func (s *DomainChangeStage) CollectFinal() ([]*rawdb.StateDomainChange, StateDom
 }
 
 func (s *DomainChangeStage) collectPending(mark int, txNum uint64) error {
+	if s.state.changeSet.enabled && !s.state.changeSet.captureAtCommit && s.state.hasUnacceptedPreviewBefore(mark) {
+		return fmt.Errorf("state domain change stage: mark %d skips unaccepted preview past journalMark %d", mark, s.state.changeSet.journalMark)
+	}
 	origLen := len(s.pending)
 	pending, err := s.state.appendDomainChangesSince(s.pending, mark, txNum)
 	if err != nil {

@@ -93,6 +93,7 @@ func TestStateDBCopyTopLevelFieldPolicy(t *testing.T) {
 		"versionedUnbindPreimageVisits":      "reset-metrics",
 		"versionedBindJournalMark":           "reset-journal-buffer",
 		"versionedBindPreimageMark":          "reset-journal-buffer",
+		"copiedPublishedGens":                "deep-copy",
 		"trc10TokenKeyScratch":               "reset-scratch", "assetIDKeyScratch": "reset-scratch",
 		"assetBytesKeyScratch": "reset-scratch", "assetBandwidthKeyScratch": "reset-scratch",
 		"accountUint32KeyScratch": "reset-scratch", "witnessCapsuleKeys": "reset-cache",
@@ -1079,6 +1080,44 @@ func TestStateDBCopiesPreserveMultiplePreCopySpeculativeTransitions(t *testing.T
 		}
 		if gotGen, ok, err := rawdb.ReadStateKVGeneration(sdb.db.DiskDB(), addr); err != nil || !ok || gotGen != 7 {
 			t.Fatalf("committed KVGeneration=(%d,%v,%v), want 7", gotGen, ok, err)
+		}
+	})
+
+	t.Run("final_detach_clears_copied_reset_checkpoint_provenance", func(t *testing.T) {
+		sdb, addr, root, reader := newSeededEnv(t, 0x90)
+		source := reopenStateDB(t, root, sdb.db)
+		source.SetTransactionVersionedValueReader(reader, 2)
+		if err := source.ResetAccountKV(addr); err != nil { // 1 -> 2
+			t.Fatal(err)
+		}
+		cp, err := source.Copy()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp.BeginDomainChangeJournalCapture(sdb.db.DiskDB(), 2, tcommon.Hash{31: 2}, 2, 3)
+		snapS := cp.Snapshot()
+		if err := cp.ResetAccountKV(addr); err != nil { // 2 -> 3
+			t.Fatal(err)
+		}
+		// Direct rebind R1 -> empty R2 shifts current 3->7 and checkpoint 2->6.
+		cp.SetTransactionVersionedValueReader(testTransactionVersionedReader{}, 3)
+		// Untouched final detach must clear saved checkpoint speculative provenance.
+		cp.SetTransactionVersionedValueReader(nil, 0)
+		cp.RevertToSnapshot(snapS)
+		if obj := cp.stateObjects[addr]; obj == nil || obj.accountKVGeneration != 6 || obj.speculativeGenOrigin != speculativeGenOriginNone || obj.hasSpeculativeFirstGen {
+			t.Fatalf("reverted checkpoint leaked speculative provenance: %+v", obj)
+		}
+		m := cp.DomainChangeJournalMark()
+		if err := cp.ResetAccountKV(addr); err != nil { // 6 -> 7
+			t.Fatal(err)
+		}
+		if err := cp.FlushDomainChangesSince(m, 2); err != nil {
+			t.Fatal(err)
+		}
+		cp.SetTransactionVersionedValueReader(testTransactionVersionedReader{}, 4)
+		cp.SetTransactionVersionedValueReader(nil, 0)
+		if got := cp.stateObjects[addr].accountKVGeneration; got != 7 {
+			t.Fatalf("empty bind/detach mutated flushed gen 7 to %d", got)
 		}
 	})
 }
