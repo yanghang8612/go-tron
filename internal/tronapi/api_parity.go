@@ -808,6 +808,9 @@ func marshalSignReplyWithComputedTx(opts tronJSON, reply proto.Message, tx *core
 				h := sha256.Sum256(rawBytes)
 				innerTx["txID"] = hex.EncodeToString(h[:])
 				innerTx["raw_data_hex"] = hex.EncodeToString(rawBytes)
+				if contractAddr, ok := computeCreateSmartContractAddress(tx.GetRawData(), h[:]); ok {
+					innerTx["contract_address"] = hex.EncodeToString(contractAddr[:])
+				}
 			} else {
 				addTxComputedFields(innerTx, tx.ProtoReflect())
 			}

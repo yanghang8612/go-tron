@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -640,18 +641,34 @@ func (s *SolidityServer) TriggerConstantContract(ctx context.Context, in *contra
 			},
 		}, nil
 	}
+	solidNum := s.solidNum()
 	var origDeployTxID []byte
 	if len(in.GetContractAddress()) == 0 {
-		if refExt, refErr := s.getSolidBlockByNumber(s.solidNum(), false); refErr == nil && refExt != nil && refExt.GetBlockHeader().GetRawData() != nil {
-			raw := refExt.GetBlockHeader().GetRawData()
-			origDeployTxID = buildOriginalTriggerCapsuleTxIDFromRef(in, uint64(raw.GetNumber()), refExt.GetBlockid(), raw.GetTimestamp(), true)
-		} else {
-			origDeployTxID = buildOriginalTriggerCapsuleTxIDFromRef(in, 0, nil, 0, false)
+		refExt, refErr := s.getSolidBlockByNumber(solidNum, false)
+		if refErr != nil {
+			return &apipb.TransactionExtention{
+				Result: &apipb.Return{
+					Result:  false,
+					Code:    apipb.Return_OTHER_ERROR,
+					Message: []byte(refErr.Error()),
+				},
+			}, nil
 		}
+		if refExt == nil || refExt.GetBlockHeader().GetRawData() == nil {
+			return &apipb.TransactionExtention{
+				Result: &apipb.Return{
+					Result:  false,
+					Code:    apipb.Return_OTHER_ERROR,
+					Message: []byte(fmt.Sprintf("solidified block %d not found", solidNum)),
+				},
+			}, nil
+		}
+		raw := refExt.GetBlockHeader().GetRawData()
+		origDeployTxID = buildOriginalTriggerCapsuleTxIDFromRef(in, uint64(raw.GetNumber()), refExt.GetBlockid(), raw.GetTimestamp(), true)
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	contract := common.BytesToAddress(in.ContractAddress)
-	result, err := s.backend.TriggerConstantContractWithOptionsAtContext(ctx, owner, contract, in.Data, triggerCallOptionsFromPB(in, 0), s.solidNum())
+	result, err := s.backend.TriggerConstantContractWithOptionsAtContext(ctx, owner, contract, in.Data, triggerCallOptionsFromPB(in, 0), solidNum)
 	return buildTriggerConstantExtention(in, nil, origDeployTxID, result, err), nil
 }
 

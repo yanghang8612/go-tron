@@ -108,6 +108,7 @@ func TestSolidityServerArchiveCallsUseSolidBound(t *testing.T) {
 			continue
 		}
 		found := make(map[string]int)
+		solidIdents := solidityLocalSolidNumIdents(fn.Body)
 		ast.Inspect(fn.Body, func(node ast.Node) bool {
 			call, ok := node.(*ast.CallExpr)
 			if !ok {
@@ -121,7 +122,7 @@ func TestSolidityServerArchiveCallsUseSolidBound(t *testing.T) {
 				return true
 			}
 			found[sel.Sel.Name]++
-			if !solidityCallHasSolidNumArg(call) {
+			if !solidityCallHasSolidNumArg(call, solidIdents) {
 				lines = append(lines, fmt.Sprintf("%s.%s: archive backend call must use s.solidNum()",
 					fn.Name.Name, sel.Sel.Name))
 			}
@@ -387,9 +388,39 @@ func grpcAPISolidityDirectCallFun(parent ast.Node, expr ast.Expr) bool {
 	return ok && call.Fun == expr
 }
 
-func solidityCallHasSolidNumArg(call *ast.CallExpr) bool {
+func solidityLocalSolidNumIdents(body *ast.BlockStmt) map[string]bool {
+	idents := make(map[string]bool)
+	reassigned := make(map[string]bool)
+	ast.Inspect(body, func(node ast.Node) bool {
+		assign, ok := node.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for i, lhs := range assign.Lhs {
+			id, ok := lhs.(*ast.Ident)
+			if !ok {
+				continue
+			}
+			if assign.Tok == token.DEFINE && i < len(assign.Rhs) && solidityIsSolidNumCall(assign.Rhs[i]) {
+				idents[id.Name] = true
+			} else {
+				reassigned[id.Name] = true
+			}
+		}
+		return true
+	})
+	for name := range reassigned {
+		delete(idents, name)
+	}
+	return idents
+}
+
+func solidityCallHasSolidNumArg(call *ast.CallExpr, solidIdents map[string]bool) bool {
 	for _, arg := range call.Args {
 		if solidityIsSolidNumCall(arg) {
+			return true
+		}
+		if id, ok := arg.(*ast.Ident); ok && solidIdents[id.Name] {
 			return true
 		}
 	}

@@ -929,7 +929,7 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 		PermissionID:   body.PermissionID,
 	}
 	tx, triggerResult, err := api.backend.BuildTriggerContractTransactionWithOptionsContext(r.Context(), owner, contract, data, body.FeeLimit, callOpts)
-	if tx != nil && body.PermissionID != 0 && tx.GetRawData() != nil && len(tx.RawData.Contract) > 0 && tx.RawData.Contract[0].PermissionId == 0 {
+	if tx != nil && body.PermissionID > 0 && tx.GetRawData() != nil && len(tx.RawData.Contract) > 0 && tx.RawData.Contract[0].PermissionId == 0 {
 		tx.RawData.Contract[0].PermissionId = body.PermissionID
 	}
 
@@ -1087,7 +1087,7 @@ func (api *API) handleEstimateEnergy(w http.ResponseWriter, r *http.Request, bou
 		resp["energy_required"] = energy
 	} else {
 		resultMap := resp["result"].(map[string]interface{})
-		resultMap["code"] = httpConstantCallErrorCode(err)
+		resultMap["code"] = httpEstimateEnergyErrorCode(err)
 		resultMap["message"] = formatHTTPResultMessage(err.Error(), body.Visible)
 	}
 
@@ -1103,11 +1103,11 @@ func formatHTTPResultMessage(msg string, visible bool) string {
 	return hex.EncodeToString([]byte(msg))
 }
 
-// httpConstantCallErrorCode mirrors java-tron TriggerConstantContractServlet.java:74-84,
-// TriggerSmartContractServlet.java:92-102, and EstimateEnergyServlet.java:68-78:
-// ContractValidateException (including VMActuator balance validation -> ErrInsufficientBalance)
-// maps to CONTRACT_VALIDATE_ERROR, while VM runtime/execution exceptions and infrastructure
-// errors map to OTHER_ERROR on HTTP trigger/estimate servlets.
+// httpConstantCallErrorCode mirrors java-tron TriggerConstantContractServlet.java:74-84
+// and TriggerSmartContractServlet.java:92-102:
+// ContractValidateException (including VMActuator balance/self-transfer validation)
+// maps to CONTRACT_VALIDATE_ERROR, while VM runtime/execution exceptions and
+// infrastructure errors map to OTHER_ERROR on HTTP trigger servlets.
 func httpConstantCallErrorCode(err error) string {
 	if err == nil {
 		return "SUCCESS"
@@ -1122,20 +1122,51 @@ func httpConstantCallErrorCode(err error) string {
 	if errors.As(err, &coded) && coded.ErrorCode() == 3 {
 		return "OTHER_ERROR"
 	}
-	msg := strings.ToLower(err.Error())
-	switch {
-	case strings.Contains(msg, "no contract") || strings.Contains(msg, "contract not found") ||
+	if isContractValidationErrorMessage(err.Error()) {
+		return "CONTRACT_VALIDATE_ERROR"
+	}
+	return "OTHER_ERROR"
+}
+
+// httpEstimateEnergyErrorCode mirrors java-tron Wallet.java:3216-3221,3367-3397
+// and EstimateEnergyServlet.java:68-78:
+// ContractValidateException maps to CONTRACT_VALIDATE_ERROR, non-timeout VM
+// execution failures on the initial probe map to CONTRACT_EXE_ERROR, and
+// escaping timeouts / infrastructure errors map to OTHER_ERROR.
+func httpEstimateEnergyErrorCode(err error) string {
+	if err == nil {
+		return "SUCCESS"
+	}
+	if errors.Is(err, vm.ErrInsufficientBalance) {
+		return "CONTRACT_VALIDATE_ERROR"
+	}
+	if errors.Is(err, vm.ErrAlreadyTimeOut) || isVMInfrastructureSentinel(err) {
+		return "OTHER_ERROR"
+	}
+	if isVMExecutionSentinel(err) {
+		return "CONTRACT_EXE_ERROR"
+	}
+	var coded interface{ ErrorCode() int }
+	if errors.As(err, &coded) && coded.ErrorCode() == 3 {
+		return "CONTRACT_EXE_ERROR"
+	}
+	if isContractValidationErrorMessage(err.Error()) {
+		return "CONTRACT_VALIDATE_ERROR"
+	}
+	return "OTHER_ERROR"
+}
+
+func isContractValidationErrorMessage(raw string) bool {
+	msg := strings.ToLower(raw)
+	return strings.Contains(msg, "no contract") || strings.Contains(msg, "contract not found") ||
 		strings.Contains(msg, "not a valid smart contract") || strings.Contains(msg, "smart contract is not exist") ||
 		strings.Contains(msg, "at least one of") || strings.Contains(msg, "owner_address") ||
 		strings.Contains(msg, "validate") || strings.Contains(msg, "must be non-negative") ||
 		strings.Contains(msg, "invalid") || strings.Contains(msg, "token_id") ||
 		strings.Contains(msg, "call_value") || strings.Contains(msg, "call_token_value") ||
 		strings.Contains(msg, "fee_limit") || strings.Contains(msg, "energy_limit") ||
-		strings.Contains(msg, "empty initcode") || strings.Contains(msg, "contract address required"):
-		return "CONTRACT_VALIDATE_ERROR"
-	default:
-		return "OTHER_ERROR"
-	}
+		strings.Contains(msg, "empty initcode") || strings.Contains(msg, "contract address required") ||
+		strings.Contains(msg, "cannot transfer")
 }
 
 func isVMInfrastructureSentinel(err error) bool {
@@ -1903,7 +1934,8 @@ func (api *API) proposalCreate(w http.ResponseWriter, r *http.Request) {
 			Key   int64 `json:"key"`
 			Value int64 `json:"value"`
 		} `json:"parameters"`
-		Visible bool `json:"visible"`
+		PermissionID int32 `json:"Permission_id"`
+		Visible      bool  `json:"visible"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "invalid request", http.StatusBadRequest)
@@ -1927,8 +1959,13 @@ func (api *API) proposalCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	// Preserve caller's exact parameter entry order in the protobuf wire bytes
 	// (matching Java LinkedHashMap) so txID and structured round-trips stay stable.
-	if len(orderedParams) > 0 && tx.GetRawData() != nil && len(tx.RawData.Contract) > 0 && tx.RawData.Contract[0].Parameter != nil {
-		tx.RawData.Contract[0].Parameter.Value = encodeOrderedProposalCreateContract(owner, orderedParams)
+	if tx.GetRawData() != nil && len(tx.RawData.Contract) > 0 {
+		if len(orderedParams) > 0 && tx.RawData.Contract[0].Parameter != nil {
+			tx.RawData.Contract[0].Parameter.Value = encodeOrderedProposalCreateContract(owner, orderedParams)
+		}
+		if body.PermissionID > 0 {
+			tx.RawData.Contract[0].PermissionId = body.PermissionID
+		}
 	}
 	writeVisibleTransactionJSON(w, tx, body.Visible)
 }

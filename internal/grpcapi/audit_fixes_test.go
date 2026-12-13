@@ -26,7 +26,6 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/anypb"
 )
 
 type panicBackend struct {
@@ -622,14 +621,27 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 			}
 		}
 
-		// Deployment simulation (P2-R3-06): original TriggerSmartContract capsule is built BEFORE
-		// deployment conversion so Txid differs from replacement CreateSmartContract even when
-		// CreateSmartContract is built later with a shifted timestamp!
+		// Deployment simulation (P2-R3-06 + P2-R4-07):
+		// Verify AFFIRMATIVE expected pre-conversion TriggerSmartContract capsule hash for BOTH
+		// Wallet.TriggerConstantContract and Solidity.TriggerConstantContract (matching refBlock's
+		// exact RefBlockBytes, RefBlockHash, Expiration, TriggerSmartContract, and timestamp within
+		// [beforeMs, afterMs]), AND verify Solidity fails cleanly when the solidified ref block is
+		// missing or errors (NEVER fabricating a reference-free wall-clock Txid)!
 		backend.constantErr = nil
 		backend.constantAtErr = nil
 		backend.triggerErr = nil
 		backend.estimateErr = nil
-		deployCreateTx, _ := tronapi.BuildTransaction(10, bytes.Repeat([]byte{0x55}, 32), 1700000000000,
+		refBlock := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:    42,
+					Timestamp: 1700000000000,
+				},
+			},
+		})
+		backend.block = refBlock
+		backend.solidNum = 42
+		deployCreateTx, _ := tronapi.BuildTransaction(42, refBlock.Hash().Bytes(), refBlock.Timestamp(),
 			corepb.Transaction_Contract_CreateSmartContract,
 			&contractpb.CreateSmartContract{
 				OwnerAddress: owner,
@@ -648,33 +660,61 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 			OwnerAddress: owner,
 			Data:         []byte{0x60, 0x00, 0x60, 0x00, 0xf3},
 		}
+		assertMatchesExpectedTriggerHash := func(label string, gotTxid []byte, ref *types.Block, tBeforeMs, tAfterMs int64) {
+			t.Helper()
+			if len(gotTxid) != 32 {
+				t.Fatalf("%s deploy Txid len = %d, want 32", label, len(gotTxid))
+			}
+			baseTrig, err := tronapi.BuildTransaction(ref.Number(), ref.Hash().Bytes(), ref.Timestamp(),
+				corepb.Transaction_Contract_TriggerSmartContract, deployTrigReq, 0)
+			if err != nil {
+				t.Fatalf("BuildTransaction ref: %v", err)
+			}
+			matched := false
+			for ts := tBeforeMs; ts <= tAfterMs; ts++ {
+				baseTrig.RawData.Timestamp = ts
+				rb, _ := proto.Marshal(baseTrig.RawData)
+				h := common.Sha256(rb)
+				if bytes.Equal(gotTxid, h[:]) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				t.Fatalf("%s deploy Txid = %x did not match affirmative TriggerSmartContract capsule hash for block %d in [%d..%d]",
+					label, gotTxid, ref.Number(), tBeforeMs, tAfterMs)
+			}
+		}
+
+		tBeforeW := time.Now().UnixMilli()
 		deployExt, err := wallet.TriggerConstantContract(context.Background(), deployTrigReq)
+		tAfterW := time.Now().UnixMilli()
 		if err != nil || !deployExt.GetResult().GetResult() {
-			t.Fatalf("deploy TriggerConstantContract = (%+v, %v)", deployExt, err)
+			t.Fatalf("Wallet deploy TriggerConstantContract = (%+v, %v)", deployExt, err)
 		}
 		if deployExt.GetTransaction().GetRet()[0].GetContractRet() != corepb.Transaction_Result_DEFAULT {
 			t.Fatalf("successful simulation ContractRet = %v, want DEFAULT", deployExt.GetTransaction().GetRet()[0].GetContractRet())
 		}
-		// Txid must be 32 bytes, MUST NOT equal CreateSmartContract's hash, and MUST NOT equal
-		// a TriggerSmartContract hash reconstructed with CreateSmartContract's shifted timestamp!
-		createRawBytes, _ := proto.Marshal(deployCreateTx.RawData)
-		createHash := common.Sha256(createRawBytes)
-		trigAny, _ := anypb.New(deployTrigReq)
-		shiftedTrigRaw := &corepb.TransactionRaw{
-			RefBlockBytes: deployCreateTx.RawData.RefBlockBytes,
-			RefBlockNum:   deployCreateTx.RawData.RefBlockNum,
-			RefBlockHash:  deployCreateTx.RawData.RefBlockHash,
-			Expiration:    deployCreateTx.RawData.Expiration,
-			Timestamp:     deployCreateTx.RawData.Timestamp,
-			FeeLimit:      deployCreateTx.RawData.FeeLimit,
-			Contract:      []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_TriggerSmartContract, Parameter: trigAny}},
+		assertMatchesExpectedTriggerHash("Wallet", deployExt.GetTxid(), refBlock, tBeforeW, tAfterW)
+
+		tBeforeS := time.Now().UnixMilli()
+		solidDeployExt, err := solid.TriggerConstantContract(context.Background(), deployTrigReq)
+		tAfterS := time.Now().UnixMilli()
+		if err != nil || !solidDeployExt.GetResult().GetResult() {
+			t.Fatalf("Solidity deploy TriggerConstantContract = (%+v, %v)", solidDeployExt, err)
 		}
-		shiftedTrigBytes, _ := proto.Marshal(shiftedTrigRaw)
-		shiftedTrigHash := common.Sha256(shiftedTrigBytes)
-		if len(deployExt.GetTxid()) != 32 || bytes.Equal(deployExt.GetTxid(), createHash[:]) || bytes.Equal(deployExt.GetTxid(), shiftedTrigHash[:]) {
-			t.Fatalf("deploy Txid = %x must come from pre-conversion Trigger capsule (create=%x shifted=%x)",
-				deployExt.GetTxid(), createHash[:], shiftedTrigHash[:])
-		}
+		assertMatchesExpectedTriggerHash("Solidity", solidDeployExt.GetTxid(), refBlock, tBeforeS, tAfterS)
+
+		// P2-R4-07: Solidity deployment when solidified ref block errors or is nil MUST fail cleanly
+		// (NEVER silently fall back to a synthetic reference-free Trigger Txid!).
+		backend.blockErr = errors.New("solidified header lookup failed")
+		solidErrExt, err := solid.TriggerConstantContract(context.Background(), deployTrigReq)
+		assertEmptyFailureExt(t, "Solidity.TriggerConstantContract/ref-err", solidErrExt, err, apipb.Return_OTHER_ERROR)
+		backend.blockErr = nil
+		backend.block = nil
+		solidNilExt, err := solid.TriggerConstantContract(context.Background(), deployTrigReq)
+		assertEmptyFailureExt(t, "Solidity.TriggerConstantContract/ref-nil", solidNilExt, err, apipb.Return_OTHER_ERROR)
+		backend.block = refBlock
 
 		// Server-side in-flight cancellation test (Section 6): verify the gRPC server ACTUALLY
 		// dispatches into the backend and propagates client cancellation while the backend is blocked!

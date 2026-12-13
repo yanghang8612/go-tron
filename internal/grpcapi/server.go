@@ -1642,7 +1642,8 @@ func constantCallErrorCode(err error) apipb.ReturnResponseCode {
 		strings.Contains(msg, "invalid") || strings.Contains(msg, "token_id") ||
 		strings.Contains(msg, "call_value") || strings.Contains(msg, "call_token_value") ||
 		strings.Contains(msg, "fee_limit") || strings.Contains(msg, "energy_limit") ||
-		strings.Contains(msg, "empty initcode") || strings.Contains(msg, "contract address required"):
+		strings.Contains(msg, "empty initcode") || strings.Contains(msg, "contract address required") ||
+		strings.Contains(msg, "cannot transfer"):
 		return apipb.Return_CONTRACT_VALIDATE_ERROR
 	case strings.Contains(msg, "revert") || strings.Contains(msg, "out of energy") ||
 		strings.Contains(msg, "not enough energy") || strings.Contains(msg, "out of gas") ||

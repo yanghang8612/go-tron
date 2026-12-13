@@ -519,14 +519,15 @@ func TestHTTP_BroadcastTransactionStructuredRawDataAndPQAndMaxBytes(t *testing.T
 		t.Fatalf("empty bytes field raw_data mismatch:\ngot:  %x\nwant: %x", gotEmptyRaw, wantEmptyRaw)
 	}
 
-	// P1-R3-02: End-to-end /wallet/proposalcreate([19,0]) -> /wallet/gettransactionbyid ->
-	// structured-only /wallet/broadcasttransaction (WITHOUT raw_data_hex!) MUST preserve exact
-	// wire bytes, [19,0] order, and SHA-256 txID!
+	// P1-R3-02 + P2-R4-09: End-to-end /wallet/proposalcreate([19:0, 0:3600000], Permission_id:2) ->
+	// /wallet/gettransactionbyid -> structured-only /wallet/broadcasttransaction (WITHOUT raw_data_hex!)
+	// MUST preserve exact wire bytes, [19,0] order (including zero-value & key-0 MapEntry tags),
+	// Permission_id=2, and SHA-256 txID; negative Permission_id must be ignored!
 	stub.proposalCreateTx, _ = tronapi.BuildTransaction(10, bytes.Repeat([]byte{0x55}, 32), 1700000000000,
 		corepb.Transaction_Contract_ProposalCreateContract,
-		&contractpb.ProposalCreateContract{OwnerAddress: owner[:], Parameters: map[int64]int64{19: 100000, 0: 3600000}}, 0)
+		&contractpb.ProposalCreateContract{OwnerAddress: owner[:], Parameters: map[int64]int64{19: 0, 0: 3600000}}, 0)
 	createdProp := postJSON(t, srv.URL+"/wallet/proposalcreate", fmt.Sprintf(
-		`{"owner_address":"%s","parameters":[{"key":19,"value":100000},{"key":0,"value":3600000}],"visible":true}`,
+		`{"owner_address":"%s","parameters":[{"key":19,"value":0},{"key":0,"value":3600000}],"Permission_id":2,"visible":true}`,
 		crypto.AddressToBase58(owner),
 	))
 	createdTxID, _ := createdProp["txID"].(string)
@@ -539,10 +540,28 @@ func TestHTTP_BroadcastTransactionStructuredRawDataAndPQAndMaxBytes(t *testing.T
 	if err := proto.Unmarshal(createdRawBytes, &createdRawPB); err != nil {
 		t.Fatalf("proposalcreate unmarshal raw_data: %v", err)
 	}
-	// Verify outbound JSON emitted [19, 0] (NOT lexicographically sorted [0, 19])!
-	createdParams := createdProp["raw_data"].(map[string]any)["contract"].([]any)[0].(map[string]any)["parameter"].(map[string]any)["value"].(map[string]any)["parameters"].([]any)
-	if len(createdParams) != 2 || createdParams[0].(map[string]any)["key"].(float64) != 19 || createdParams[1].(map[string]any)["key"].(float64) != 0 {
-		t.Fatalf("proposalcreate outbound parameters order = %+v, want [19, 0]", createdParams)
+	if createdRawPB.GetContract()[0].GetPermissionId() != 2 {
+		t.Fatalf("proposalcreate raw_data Permission_id = %d, want 2", createdRawPB.GetContract()[0].GetPermissionId())
+	}
+	createdContract0 := createdProp["raw_data"].(map[string]any)["contract"].([]any)[0].(map[string]any)
+	if createdContract0["Permission_id"].(float64) != 2 {
+		t.Fatalf("proposalcreate JSON Permission_id = %v, want 2", createdContract0["Permission_id"])
+	}
+	// Verify outbound JSON emitted [19, 0] (NOT lexicographically sorted [0, 19]) with value=0 preserved!
+	createdParams := createdContract0["parameter"].(map[string]any)["value"].(map[string]any)["parameters"].([]any)
+	if len(createdParams) != 2 ||
+		createdParams[0].(map[string]any)["key"].(float64) != 19 || createdParams[0].(map[string]any)["value"].(float64) != 0 ||
+		createdParams[1].(map[string]any)["key"].(float64) != 0 || createdParams[1].(map[string]any)["value"].(float64) != 3600000 {
+		t.Fatalf("proposalcreate outbound parameters order = %+v, want [{19,0}, {0,3600000}]", createdParams)
+	}
+	// Negative Permission_id must NOT be written onto the transaction (P2-R4-09).
+	negPermProp := postJSON(t, srv.URL+"/wallet/proposalcreate", fmt.Sprintf(
+		`{"owner_address":"%s","parameters":[{"key":19,"value":100000}],"Permission_id":-1,"visible":true}`,
+		crypto.AddressToBase58(owner),
+	))
+	negPermContract0 := negPermProp["raw_data"].(map[string]any)["contract"].([]any)[0].(map[string]any)
+	if _, hasNegPerm := negPermContract0["Permission_id"]; hasNegPerm {
+		t.Fatalf("proposalcreate negative Permission_id must be ignored, got %+v", negPermContract0)
 	}
 	// Serve the created proposal tx through /wallet/gettransactionbyid AND /wallet/getblockbynum (streaming).
 	createdTxPB := &corepb.Transaction{RawData: &createdRawPB}
@@ -1377,8 +1396,9 @@ func TestHTTP_Round3ParityVisibleStreamingPaginationAndContext(t *testing.T) {
 		t.Fatalf("Permission_id = %d, want 2", stub.lastCallOpts.PermissionID)
 	}
 
-	// 4b. Successful /wallet/triggersmartcontract & deployment /wallet/triggerconstantcontract:
-	// verify Permission_id=2 appears in wire output AND deployment includes transaction.contract_address (P2-R3-06)!
+	// 4b. Successful /wallet/triggersmartcontract (positive Permission_id=2 applied; negative -1 ignored),
+	// deployment /wallet/triggerconstantcontract contract_address, AND P2-R4-08 raw-byte
+	// /wallet/getsignweight & /wallet/getapprovedlist deploy contract_address!
 	stub.triggerErr = nil
 	stub.txByBuilder = sampleTransferTx(owner, to, 1)
 	recSmartOK := httptest.NewRecorder()
@@ -1391,6 +1411,19 @@ func TestHTTP_Round3ParityVisibleStreamingPaginationAndContext(t *testing.T) {
 	smartContract0 := smartOKResp["transaction"].(map[string]any)["raw_data"].(map[string]any)["contract"].([]any)[0].(map[string]any)
 	if smartContract0["Permission_id"].(float64) != 2 {
 		t.Fatalf("successful triggersmartcontract Permission_id = %v, want 2: %+v", smartContract0["Permission_id"], smartOKResp)
+	}
+	// Negative Permission_id must be ignored on triggersmartcontract (P2-R4-09).
+	stub.txByBuilder = sampleTransferTx(owner, to, 1)
+	recSmartNegPerm := httptest.NewRecorder()
+	mux.ServeHTTP(recSmartNegPerm, httptest.NewRequest(http.MethodPost, "/wallet/triggersmartcontract", strings.NewReader(fmt.Sprintf(
+		`{"owner_address":"%s","contract_address":"%s","function_selector":"balanceOf(address)","Permission_id":-1,"visible":true}`,
+		ownerB58, toB58,
+	))))
+	var smartNegResp map[string]any
+	_ = json.Unmarshal(recSmartNegPerm.Body.Bytes(), &smartNegResp)
+	smartNegContract0 := smartNegResp["transaction"].(map[string]any)["raw_data"].(map[string]any)["contract"].([]any)[0].(map[string]any)
+	if _, hasNeg := smartNegContract0["Permission_id"]; hasNeg {
+		t.Fatalf("negative Permission_id must not be set on triggersmartcontract, got %+v", smartNegContract0)
 	}
 
 	deployTx, _ := tronapi.BuildTransaction(42, bytes.Repeat([]byte{0x44}, 32), 1700000000000,
@@ -1410,10 +1443,60 @@ func TestHTTP_Round3ParityVisibleStreamingPaginationAndContext(t *testing.T) {
 	deployRawBytes, _ := proto.Marshal(deployTx.RawData)
 	deployTxHash := sha256.Sum256(deployRawBytes)
 	wantContractHash := common.Keccak256(append(deployTxHash[:], owner[:]...))
-	wantContractAddr := append([]byte{0x41}, wantContractHash[12:32]...)
-	if deployTxObj["contract_address"] != hex.EncodeToString(wantContractAddr) {
-		t.Fatalf("HTTP deploy transaction.contract_address = %v, want %x", deployTxObj["contract_address"], wantContractAddr)
+	wantContractAddr := hex.EncodeToString(append([]byte{0x41}, wantContractHash[12:32]...))
+	if deployTxObj["contract_address"] != wantContractAddr {
+		t.Fatalf("HTTP deploy transaction.contract_address = %v, want %s", deployTxObj["contract_address"], wantContractAddr)
 	}
+
+	// P2-R4-08: /wallet/getsignweight and /wallet/getapprovedlist with raw_data_hex ONLY
+	// (len(rawBytes) > 0) MUST populate transaction.transaction.contract_address!
+	rawHexDeploy := hex.EncodeToString(deployRawBytes)
+	for _, endpoint := range []string{"/wallet/getsignweight", "/wallet/getapprovedlist"} {
+		for _, vis := range []bool{false, true} {
+			recSign := httptest.NewRecorder()
+			mux.ServeHTTP(recSign, httptest.NewRequest(http.MethodPost, endpoint, strings.NewReader(fmt.Sprintf(
+				`{"raw_data_hex":"%s","visible":%v}`, rawHexDeploy, vis,
+			))))
+			var signResp map[string]any
+			_ = json.Unmarshal(recSign.Body.Bytes(), &signResp)
+			innerTx, _ := signResp["transaction"].(map[string]any)["transaction"].(map[string]any)
+			if innerTx["contract_address"] != wantContractAddr || innerTx["txID"] != hex.EncodeToString(deployTxHash[:]) {
+				t.Fatalf("%s (visible=%v) raw_data_hex deploy innerTx = %+v, want contract_address=%s txID=%x",
+					endpoint, vis, innerTx, wantContractAddr, deployTxHash)
+			}
+		}
+	}
+
+	// P2-R4-03: HTTP /wallet/estimateenergy classifies non-timeout VM execution failures as
+	// CONTRACT_EXE_ERROR, validation/ErrInsufficientBalance as CONTRACT_VALIDATE_ERROR,
+	// and timeout/infra errors as OTHER_ERROR!
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantCode string
+	}{
+		{"validate", errors.New("Smart contract is not exist."), "CONTRACT_VALIDATE_ERROR"},
+		{"self_transfer", errors.New("Cannot transfer TRX to yourself."), "CONTRACT_VALIDATE_ERROR"},
+		{"insufficient_balance", vm.ErrInsufficientBalance, "CONTRACT_VALIDATE_ERROR"},
+		{"vm_revert", vm.ErrExecutionReverted, "CONTRACT_EXE_ERROR"},
+		{"vm_out_of_energy", vm.ErrOutOfEnergy, "CONTRACT_EXE_ERROR"},
+		{"vm_invalid_op", vm.ErrInvalidOpCode, "CONTRACT_EXE_ERROR"},
+		{"vm_timeout", vm.ErrAlreadyTimeOut, "OTHER_ERROR"},
+		{"vm_trace_timeout", vm.ErrTraceTimeout, "OTHER_ERROR"},
+	} {
+		stub.estimateErr = tc.err
+		recEst := httptest.NewRecorder()
+		mux.ServeHTTP(recEst, httptest.NewRequest(http.MethodPost, "/wallet/estimateenergy", strings.NewReader(fmt.Sprintf(
+			`{"owner_address":"%s","contract_address":"%s","data":"6000","visible":true}`, ownerB58, toB58,
+		))))
+		var estResp map[string]any
+		_ = json.Unmarshal(recEst.Body.Bytes(), &estResp)
+		resMap := estResp["result"].(map[string]any)
+		if resMap["result"] != false || resMap["code"] != tc.wantCode {
+			t.Fatalf("estimateenergy/%s result = %+v, want code=%s", tc.name, resMap, tc.wantCode)
+		}
+	}
+	stub.estimateErr = nil
 
 	// 5. Request context cancellation propagates into constant-call and estimate-energy handlers.
 	stub.triggerErr = nil
