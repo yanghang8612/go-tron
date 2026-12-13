@@ -1760,12 +1760,15 @@ func TestDeployContract_InvalidArgument(t *testing.T) {
 
 func TestEstimateEnergy_InvalidArgument(t *testing.T) {
 	client := newTestClient(t, &testBackend{})
-	resp, err := client.EstimateEnergy(context.Background(), &contractpb.TriggerSmartContract{})
+	resp, err := client.EstimateEnergy(context.Background(), &contractpb.TriggerSmartContract{
+		ContractAddress: []byte{0x01, 0x02},
+	})
 	if err != nil {
-		t.Fatalf("EstimateEnergy missing owner returned transport error %v, want CONTRACT_VALIDATE_ERROR envelope", err)
+		t.Fatalf("EstimateEnergy invalid contract address returned transport error %v, want CONTRACT_VALIDATE_ERROR envelope", err)
 	}
-	if resp.GetResult().GetResult() || resp.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR {
-		t.Fatalf("EstimateEnergy missing owner = %+v, want CONTRACT_VALIDATE_ERROR", resp)
+	if resp.GetResult().GetResult() || resp.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR ||
+		string(resp.GetResult().GetMessage()) != "Contract validate error : Smart contract is not exist." {
+		t.Fatalf("EstimateEnergy invalid contract address = %+v, want CONTRACT_VALIDATE_ERROR", resp)
 	}
 }
 

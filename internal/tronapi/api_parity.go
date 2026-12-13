@@ -524,6 +524,7 @@ func (api *API) unfreezeAsset(w http.ResponseWriter, r *http.Request) {
 		writeReadBodyError(w, err)
 		return
 	}
+	rawBody = normalizeJavaServletBody(rawBody)
 	// Match java-tron UnFreezeAssetServlet.java:30-44 & PostParams.java:23-30:
 	// form-urlencoded conversion (when Content-Type is application/x-www-form-urlencoded)
 	// -> Util.getVisiblePost (blank skips JSON parse) -> JsonFormat.merge ->

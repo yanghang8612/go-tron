@@ -705,7 +705,7 @@ func (b *TronBackend) GetAccountAt(addr tcommon.Address, blockNum uint64) (*type
 	if blockNum == session.headNum {
 		return b.getAccountInHeadSession(addr, session, fmt.Sprintf("account not found at block %d", blockNum))
 	}
-	acc, err := session.reader.AccountAt(addr, blockNum)
+	acc, err := b.readHistoricalAccountAt(session, addr, blockNum)
 	if err != nil {
 		return nil, fmt.Errorf("reconstruct account at block %d: %w", blockNum, err)
 	}
@@ -1710,7 +1710,13 @@ func readContractCodeChecked(statedb *state.StateDB, addr tcommon.Address, requi
 		return nil, wrapContractInfraError(fmt.Errorf("contract runtime code unavailable contract=%s codeHash=%s; active CodeDomain snapshot or hot state-code row is missing", addr.Hex(), codeHash.Hex()))
 	}
 	if requireNonEmpty && (len(code) == 0 || codeHash == (tcommon.Hash{}) || codeHash == backendEmptyCodeHash) {
-		return nil, wrapContractInfraError(fmt.Errorf("contract runtime code is empty for %s", addr.Hex()))
+		// Legitimate empty runtime on an existing contract mirrors java-tron
+		// VMActuator.java:526-570 (NullPointerException -> CONTRACT_EXE_ERROR on gRPC,
+		// OTHER_ERROR on HTTP), distinct from genuinely missing non-empty runtime above.
+		return nil, &tronapi.ContractExeError{
+			Err: tronapi.ErrEmptyContractRuntime,
+			Msg: fmt.Sprintf("contract runtime code is empty for %s", addr.Hex()),
+		}
 	}
 	return code, nil
 }
@@ -1771,9 +1777,6 @@ func (b *TronBackend) validateAndResolveConstantCall(statedb *state.StateDB, own
 	}
 
 	if contractAddr == nil {
-		if len(data) == 0 {
-			return 0, wrapContractValidateError(errors.New("At least one of contract_address and data must be set."))
-		}
 		if !supportVM {
 			return 0, wrapContractValidateError(errors.New("vm work is off, need to be opened by the committee"))
 		}
@@ -4982,7 +4985,7 @@ func (b *TronBackend) GetAccountResourceAt(addr tcommon.Address, blockNum uint64
 		}
 		return b.accountResourceAtSession(addr, session.headRoot, block, session)
 	}
-	acc, err := session.reader.AccountAt(addr, blockNum)
+	acc, err := b.readHistoricalAccountAt(session, addr, blockNum)
 	if err != nil {
 		return nil, fmt.Errorf("reconstruct account resource at block %d: %w", blockNum, err)
 	}
@@ -6541,7 +6544,7 @@ func (b *TronBackend) CanDelegateResourceAt(addr tcommon.Address, amount int64, 
 	}
 	defer session.Close()
 
-	acc, err := session.reader.AccountAt(addr, blockNum)
+	acc, err := b.readHistoricalAccountAt(session, addr, blockNum)
 	if err != nil {
 		return nil, fmt.Errorf("reconstruct account at block %d: %w", blockNum, err)
 	}
@@ -6648,7 +6651,7 @@ func (b *TronBackend) accountAtOrNil(addr tcommon.Address, blockNum uint64) (*ty
 		return nil, err
 	}
 	defer session.Close()
-	acc, err := session.reader.AccountAt(addr, blockNum)
+	acc, err := b.readHistoricalAccountAt(session, addr, blockNum)
 	if err != nil {
 		return nil, fmt.Errorf("reconstruct account at block %d: %w", blockNum, err)
 	}
@@ -6688,7 +6691,7 @@ func (b *TronBackend) GetRewardAt(addr tcommon.Address, blockNum uint64) (*trona
 		return nil, err
 	}
 	defer session.Close()
-	acc, err := session.reader.AccountAt(addr, blockNum)
+	acc, err := b.readHistoricalAccountAt(session, addr, blockNum)
 	if err != nil {
 		return nil, fmt.Errorf("reconstruct reward at block %d: %w", blockNum, err)
 	}
@@ -7860,7 +7863,7 @@ func (b *TronBackend) GetAccountByIdAt(accountID []byte, blockNum uint64) (*type
 	}
 	var addr tcommon.Address
 	copy(addr[:], addrBytes)
-	acc, err := session.reader.AccountAt(addr, blockNum)
+	acc, err := b.readHistoricalAccountAt(session, addr, blockNum)
 	if err != nil {
 		return nil, fmt.Errorf("reconstruct account id at block %d: %w", blockNum, err)
 	}
@@ -7892,7 +7895,7 @@ func (b *TronBackend) GetAccountNetAt(addr tcommon.Address, blockNum uint64) (*a
 		}
 		return b.accountNetAtSession(addr, session.headRoot, block, session)
 	}
-	acc, err := session.reader.AccountAt(addr, blockNum)
+	acc, err := b.readHistoricalAccountAt(session, addr, blockNum)
 	if err != nil {
 		return nil, fmt.Errorf("reconstruct account net at block %d: %w", blockNum, err)
 	}
@@ -9331,6 +9334,9 @@ func (b *TronBackend) historySessionAtContextOnce(ctx context.Context, requiredB
 	reader.SetContext(ctx)
 	return &archiveStateSession{
 		reader:      reader,
+		historyDB:   historyDB,
+		live:        live,
+		ctx:         ctx,
 		headNum:     headNum,
 		headHash:    head.Hash(),
 		headBlock:   head,
@@ -9436,6 +9442,9 @@ func (b *TronBackend) historySessionAtContextFastMVCC(ctx context.Context, requi
 	reader.SetContext(ctx)
 	return &archiveStateSession{
 		reader:      reader,
+		historyDB:   historyDB,
+		live:        live,
+		ctx:         ctx,
 		headNum:     headNum,
 		headHash:    capturedHead.Hash(),
 		headBlock:   capturedHead,
@@ -9524,6 +9533,9 @@ type archiveKVStore interface {
 
 type archiveStateSession struct {
 	reader      *state.PersistentHistoryReader
+	historyDB   rawdb.StateKVHistoryReader
+	live        *state.StateDB
+	ctx         context.Context
 	headNum     uint64
 	headHash    tcommon.Hash
 	headBlock   *types.Block
@@ -9534,6 +9546,175 @@ type archiveStateSession struct {
 	chainView   *rawdb.ChainDB
 	coldHistory state.StateDomainChangeColdHistory
 	release     func()
+}
+
+type emptyCodeSentinelHistoryDB struct {
+	rawdb.StateKVHistoryReader
+	emptyKey []byte
+}
+
+func (d *emptyCodeSentinelHistoryDB) Has(key []byte) (bool, error) {
+	if bytes.Equal(key, d.emptyKey) {
+		return true, nil
+	}
+	return d.StateKVHistoryReader.Has(key)
+}
+
+func (d *emptyCodeSentinelHistoryDB) Get(key []byte) ([]byte, error) {
+	if bytes.Equal(key, d.emptyKey) {
+		return []byte{0}, nil
+	}
+	return d.StateKVHistoryReader.Get(key)
+}
+
+func (d *emptyCodeSentinelHistoryDB) GetWithPresence(key []byte) ([]byte, bool, error) {
+	if bytes.Equal(key, d.emptyKey) {
+		return []byte{0}, true, nil
+	}
+	if reader, ok := d.StateKVHistoryReader.(interface {
+		GetWithPresence([]byte) ([]byte, bool, error)
+	}); ok {
+		return reader.GetWithPresence(key)
+	}
+	val, err := d.StateKVHistoryReader.Get(key)
+	if err == nil {
+		return val, true, nil
+	}
+	if d.IsKeyNotFound(err) {
+		return nil, false, nil
+	}
+	exists, hasErr := d.StateKVHistoryReader.Has(key)
+	if hasErr != nil {
+		return nil, false, hasErr
+	}
+	if !exists {
+		return nil, false, nil
+	}
+	return nil, false, err
+}
+
+func (d *emptyCodeSentinelHistoryDB) IsKeyNotFound(err error) bool {
+	if c, ok := d.StateKVHistoryReader.(interface{ IsKeyNotFound(error) bool }); ok {
+		return c.IsKeyNotFound(err)
+	}
+	return false
+}
+
+func (d *emptyCodeSentinelHistoryDB) IsPinnedKeyValueView() bool {
+	if m, ok := d.StateKVHistoryReader.(interface{ IsPinnedKeyValueView() bool }); ok {
+		return m.IsPinnedKeyValueView()
+	}
+	return false
+}
+
+type routedRangeHistoryDB interface {
+	RequireRoutedRange(uint64, uint64) error
+}
+
+type pinnedColdBindingHistoryDB interface {
+	PinnedColdBinding(uint64) (rawdb.HistoryStagingColdBinding, bool, error)
+}
+
+type emptyCodeSentinelRoutedHistoryDB struct {
+	*emptyCodeSentinelHistoryDB
+	routed routedRangeHistoryDB
+}
+
+func (d *emptyCodeSentinelRoutedHistoryDB) RequireRoutedRange(first, last uint64) error {
+	return d.routed.RequireRoutedRange(first, last)
+}
+
+type emptyCodeSentinelRoutedPinnedHistoryDB struct {
+	*emptyCodeSentinelHistoryDB
+	routed  routedRangeHistoryDB
+	binding pinnedColdBindingHistoryDB
+}
+
+func (d *emptyCodeSentinelRoutedPinnedHistoryDB) RequireRoutedRange(first, last uint64) error {
+	return d.routed.RequireRoutedRange(first, last)
+}
+
+func (d *emptyCodeSentinelRoutedPinnedHistoryDB) PinnedColdBinding(bucket uint64) (rawdb.HistoryStagingColdBinding, bool, error) {
+	return d.binding.PinnedColdBinding(bucket)
+}
+
+type emptyCodeSentinelPinnedHistoryDB struct {
+	*emptyCodeSentinelHistoryDB
+	binding pinnedColdBindingHistoryDB
+}
+
+func (d *emptyCodeSentinelPinnedHistoryDB) PinnedColdBinding(bucket uint64) (rawdb.HistoryStagingColdBinding, bool, error) {
+	return d.binding.PinnedColdBinding(bucket)
+}
+
+func wrapEmptyCodeSentinelHistoryDB(base rawdb.StateKVHistoryReader) rawdb.StateKVHistoryReader {
+	wrapped := &emptyCodeSentinelHistoryDB{
+		StateKVHistoryReader: base,
+		emptyKey:             rawdb.StateCodeKey(backendEmptyCodeHash),
+	}
+	routed, hasRouted := base.(routedRangeHistoryDB)
+	binding, hasBinding := base.(pinnedColdBindingHistoryDB)
+	switch {
+	case hasRouted && hasBinding:
+		return &emptyCodeSentinelRoutedPinnedHistoryDB{
+			emptyCodeSentinelHistoryDB: wrapped,
+			routed:                     routed,
+			binding:                    binding,
+		}
+	case hasRouted:
+		return &emptyCodeSentinelRoutedHistoryDB{
+			emptyCodeSentinelHistoryDB: wrapped,
+			routed:                     routed,
+		}
+	case hasBinding:
+		return &emptyCodeSentinelPinnedHistoryDB{
+			emptyCodeSentinelHistoryDB: wrapped,
+			binding:                    binding,
+		}
+	default:
+		return wrapped
+	}
+}
+
+// readHistoricalAccountAt reconstructs the complete historical account at blockNum.
+// When an account legitimately persists Keccak256(nil) without a state-code DB row,
+// PersistentHistoryReader.AccountAt fails on the canonical empty-code absence; fall
+// back to an ephemeral reader whose DB wrapper returns a sentinel byte ONLY for
+// rawdb.StateCodeKey(backendEmptyCodeHash) without touching session.reader's cache.
+func (b *TronBackend) readHistoricalAccountAt(session *archiveStateSession, addr tcommon.Address, blockNum uint64) (*types.Account, error) {
+	acc, err := session.reader.AccountAt(addr, blockNum)
+	if err == nil || err.Error() != fmt.Sprintf("state code %x at block %d is missing", backendEmptyCodeHash, blockNum) {
+		return acc, err
+	}
+	ctx := session.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	historyDB := session.historyDB
+	if historyDB == nil {
+		if baseKV, ok := session.kv.(rawdb.StateKVHistoryReader); ok {
+			hotCache, _ := b.archiveCaches()
+			historyDB = rawdb.WithStateHistoryQueryTailCacheWithHotCache(ctx, baseKV, hotCache, session.solidified)
+		}
+	}
+	if historyDB == nil {
+		return nil, err
+	}
+	live := session.live
+	if live == nil && b != nil && b.chain != nil {
+		opened, openErr := b.openStateInSession(session.headRoot, session)
+		if openErr != nil {
+			return nil, openErr
+		}
+		live = opened
+	}
+	ephemeralDB := wrapEmptyCodeSentinelHistoryDB(historyDB)
+	ephemeral := state.NewPersistentHistoryReaderWithColdHistory(ephemeralDB, live, session.headNum, session.coldHistory)
+	ephemeral.SetContext(ctx)
+	if rangeErr := ephemeral.SetHotHistoryBlockRange(blockNum, session.headNum); rangeErr != nil {
+		return nil, rangeErr
+	}
+	return ephemeral.AccountAt(addr, blockNum)
 }
 
 func (s *archiveStateSession) Close() {
@@ -9941,6 +10122,25 @@ func (b *TronBackend) GetCodeAtContext(ctx context.Context, addr tcommon.Address
 		return nil, err
 	}
 	defer session.Close()
+	if blockNum == session.headNum {
+		statedb, openErr := b.openStateInSession(session.headRoot, session)
+		if openErr != nil {
+			return nil, fmt.Errorf("open state: %w", openErr)
+		}
+		baseCodeKV, baseColdCode, coldCutoff, srcErr := b.resolveStrictStateCodeSources(blockNum, session)
+		if srcErr != nil {
+			return nil, srcErr
+		}
+		codeReader, coldCode := attachStrictStateCodeReaders(statedb, baseCodeKV, baseColdCode, coldCutoff)
+		code, codeErr := readContractCodeChecked(statedb, addr, false)
+		if checkErr := codeReader.Check(coldCode); checkErr != nil {
+			return nil, fmt.Errorf("read contract code %s at block %d: %w", addr.Hex(), blockNum, wrapContractInfraError(checkErr))
+		}
+		if codeErr != nil {
+			return nil, codeErr
+		}
+		return code, nil
+	}
 	return readHistoricalCodeAt(session, addr, blockNum)
 }
 
@@ -10303,18 +10503,7 @@ func (b *TronBackend) EstimateGasAtContext(ctx context.Context, from, to *tcommo
 						acc := headState.GetAccount(addr)
 						return acc, headState.Error()
 					}
-					acc, accErr := session.reader.AccountAt(addr, blockNum)
-					if accErr != nil && accErr.Error() == fmt.Sprintf("state code %x at block %d is missing", backendEmptyCodeHash, blockNum) {
-						bal, balErr := session.reader.BalanceAt(addr, blockNum)
-						if balErr != nil {
-							return nil, balErr
-						}
-						return types.NewAccountFromPB(&corepb.Account{
-							Address: append([]byte(nil), addr[:]...),
-							Balance: bal,
-						}), nil
-					}
-					return acc, accErr
+					return b.readHistoricalAccountAt(session, addr, blockNum)
 				},
 				func() (int64, error) {
 					if blockNum == session.headNum {

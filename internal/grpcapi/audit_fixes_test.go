@@ -536,41 +536,61 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 			string(wValErr.GetResult().GetMessage()) != "Contract validate error : No contract or not a valid smart contract" {
 			t.Fatalf("validation error = (%+v, %v), want CONTRACT_VALIDATE_ERROR with Java prefix", wValErr, err)
 		}
-		// Empty contract_address + empty data returns CONTRACT_VALIDATE_ERROR envelope with Java prefix
-		// across all 5 RPCs; empty OwnerAddress with valid ContractAddress is NOT rejected at the gRPC
-		// layer and forwards HasRawOwnerAddress=true, RawOwnerAddress=nil, InvalidOwnerAddress=true
-		// (matching java-tron RpcApiService.java:1511-1526 & Wallet.java:3158-3179).
+		// P2-R12-09: Non-constant Wallet.TriggerContract still rejects empty ContractAddress
+		// ("No contract or not a valid smart contract"), whereas all 4 constant/estimate gRPC
+		// entry points allow decoded empty initcode (ContractAddress==nil, Data==nil) to reach
+		// backend constant deployment (executing STOP per Wallet.java:3310-3325, VMActuator.java:411-426).
 		emptyReq := &contractpb.TriggerSmartContract{}
+		if r, e := wallet.TriggerContract(context.Background(), emptyReq); e != nil || r.GetResult().GetResult() ||
+			r.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR ||
+			string(r.GetResult().GetMessage()) != "Contract validate error : No contract or not a valid smart contract" {
+			t.Fatalf("Wallet.TriggerContract empty req = (%+v, %v), want CONTRACT_VALIDATE_ERROR", r, e)
+		}
+		backend.constantErr = nil
+		backend.constantAtErr = nil
+		backend.estimateErr = nil
+		backend.constantResult = &tronapi.TriggerResult{Result: []byte{}, EnergyUsed: 0, Transaction: proto.Clone(simTx).(*corepb.Transaction)}
+		backend.constantAt = backend.constantResult
 		for _, tc := range []struct {
-			name    string
-			wantMsg string
-			call    func() (*apipb.Return, error)
+			name string
+			call func() error
 		}{
-			{"Wallet.TriggerContract", "Contract validate error : No contract or not a valid smart contract", func() (*apipb.Return, error) {
-				r, e := wallet.TriggerContract(context.Background(), emptyReq)
-				return r.GetResult(), e
-			}},
-			{"Wallet.TriggerConstantContract", "Contract validate error : At least one of contract_address and data must be set.", func() (*apipb.Return, error) {
+			{"Wallet.TriggerConstantContract", func() error {
 				r, e := wallet.TriggerConstantContract(context.Background(), emptyReq)
-				return r.GetResult(), e
+				if e != nil || !r.GetResult().GetResult() {
+					return fmt.Errorf("got (%+v, %v)", r, e)
+				}
+				return nil
 			}},
-			{"Wallet.EstimateEnergy", "Contract validate error : At least one of contract_address and data must be set.", func() (*apipb.Return, error) {
+			{"Wallet.EstimateEnergy", func() error {
 				r, e := wallet.EstimateEnergy(context.Background(), emptyReq)
-				return r.GetResult(), e
+				if e != nil || !r.GetResult().GetResult() {
+					return fmt.Errorf("got (%+v, %v)", r, e)
+				}
+				return nil
 			}},
-			{"Solidity.TriggerConstantContract", "Contract validate error : At least one of contract_address and data must be set.", func() (*apipb.Return, error) {
+			{"Solidity.TriggerConstantContract", func() error {
 				r, e := solid.TriggerConstantContract(context.Background(), emptyReq)
-				return r.GetResult(), e
+				if e != nil || !r.GetResult().GetResult() {
+					return fmt.Errorf("got (%+v, %v)", r, e)
+				}
+				return nil
 			}},
-			{"Solidity.EstimateEnergy", "Contract validate error : At least one of contract_address and data must be set.", func() (*apipb.Return, error) {
+			{"Solidity.EstimateEnergy", func() error {
 				r, e := solid.EstimateEnergy(context.Background(), emptyReq)
-				return r.GetResult(), e
+				if e != nil || !r.GetResult().GetResult() {
+					return fmt.Errorf("got (%+v, %v)", r, e)
+				}
+				return nil
 			}},
 		} {
-			ret, err := tc.call()
-			if err != nil || ret.GetResult() || ret.GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR ||
-				string(ret.GetMessage()) != tc.wantMsg {
-				t.Fatalf("%s empty req = (%+v, %v), want CONTRACT_VALIDATE_ERROR %q", tc.name, ret, err, tc.wantMsg)
+			backend.lastCallOpts = tronapi.ContractCallOptions{}
+			if err := tc.call(); err != nil {
+				t.Fatalf("P2-R12-09 %s empty deploy req failed: %v", tc.name, err)
+			}
+			if !backend.lastCallOpts.HasRawOwnerAddress || len(backend.lastCallOpts.RawOwnerAddress) != 0 ||
+				backend.lastCallOpts.NonEmptyContractAddress {
+				t.Fatalf("P2-R12-09 %s opts = %+v, want HasRawOwnerAddress=true len=0 NonEmptyContractAddress=false", tc.name, backend.lastCallOpts)
 			}
 		}
 
@@ -673,6 +693,7 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 			{"ErrInvalidOpCode", &tronapi.ContractExeError{Err: vm.ErrInvalidOpCode, Msg: "Invalid operation code: opCode[fe];"}, apipb.Return_CONTRACT_EXE_ERROR, "class org.tron.core.vm.program.Program$IllegalOperationException : Invalid operation code: opCode[fe];", "Invalid operation code: opCode[fe];"},
 			{"ErrAlreadyTimeOut", &tronapi.ContractExeError{Err: vm.ErrAlreadyTimeOut, Msg: vm.ErrAlreadyTimeOut.Error()}, apipb.Return_CONTRACT_EXE_ERROR, "class org.tron.core.vm.program.Program$OutOfTimeException : Already Time Out", "class org.tron.core.vm.program.Program$OutOfTimeException : Already Time Out"},
 			{"ErrDataWordOverflow", &tronapi.ContractExeError{Err: tronapi.ErrDataWordOverflow, Msg: "Data word can't exceed 32 bytes: aa"}, apipb.Return_CONTRACT_EXE_ERROR, "class java.lang.RuntimeException : Data word can't exceed 32 bytes: aa", "class java.lang.RuntimeException : Data word can't exceed 32 bytes: aa"},
+			{"ErrEmptyContractRuntime", &tronapi.ContractExeError{Err: tronapi.ErrEmptyContractRuntime, Msg: "contract runtime code is empty for 4100"}, apipb.Return_CONTRACT_EXE_ERROR, "class java.lang.NullPointerException : contract runtime code is empty for 4100", "class java.lang.NullPointerException : contract runtime code is empty for 4100"},
 			{"ErrInvalidTokenIDTransfer", &tronapi.ContractExeError{Err: vm.ErrInvalidTokenIDTransfer, Msg: "validateForSmartContract failure:not valid token id"}, apipb.Return_CONTRACT_EXE_ERROR, "class org.tron.core.vm.program.Program$TransferException : validateForSmartContract failure:not valid token id", "validateForSmartContract failure:not valid token id"},
 			{"ErrInvalidTokenIDTransferBare", vm.ErrInvalidTokenIDTransfer, apipb.Return_CONTRACT_EXE_ERROR, "class org.tron.core.vm.program.Program$TransferException : validateForSmartContract failure:not valid token id", "validateForSmartContract failure:not valid token id"},
 			{"ErrContractAlreadyExists", vm.ErrContractAlreadyExists, apipb.Return_CONTRACT_EXE_ERROR, "", ""},

@@ -2042,15 +2042,6 @@ func (s *Server) TriggerConstantContract(ctx context.Context, in *contractpb.Tri
 			},
 		}, nil
 	}
-	if len(in.ContractAddress) == 0 && len(in.Data) == 0 {
-		return &apipb.TransactionExtention{
-			Result: &apipb.Return{
-				Result:  false,
-				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
-				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("At least one of contract_address and data must be set.")),
-			},
-		}, nil
-	}
 	if len(in.ContractAddress) > 0 && !isValidRawTronAddress(in.ContractAddress) {
 		return &apipb.TransactionExtention{
 			Result: &apipb.Return{
@@ -2086,16 +2077,6 @@ func (s *Server) EstimateEnergy(ctx context.Context, in *contractpb.TriggerSmart
 				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
 				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("owner_address is required")),
 			},
-		}, nil
-	}
-	if len(in.ContractAddress) == 0 && len(in.Data) == 0 {
-		return &apipb.EstimateEnergyMessage{
-			Result: &apipb.Return{
-				Result:  false,
-				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
-				Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, errors.New("At least one of contract_address and data must be set.")),
-			},
-			EnergyRequired: 0,
 		}, nil
 	}
 	if len(in.ContractAddress) > 0 && !isValidRawTronAddress(in.ContractAddress) {

@@ -10,7 +10,6 @@ import (
 	"io"
 	"math"
 	"math/big"
-	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -1348,10 +1347,12 @@ func javaFromHexString(s string) ([]byte, error) {
 		for i < end && isBCHexIgnored(s[i]) {
 			i++
 		}
-		if i >= end {
-			if !ok1 {
-				return nil, errors.New("exception decoding Hex string: invalid characters encountered in Hex string")
-			}
+		// Match Bouncy Castle HexEncoder.decode (HexEncoder.java:193-225):
+		// even when i == end, BC still reads s[i] from the original string when
+		// trailing whitespace existed (end < len(s)), so trailing whitespace
+		// fails with "invalid characters encountered in Hex string" instead of
+		// StringIndexOutOfBoundsException.
+		if i >= len(s) {
 			return nil, fmt.Errorf("exception decoding Hex string: String index out of range: %d", i)
 		}
 		b2, ok2 := hexNibble(s[i])
@@ -1646,20 +1647,23 @@ func (p *javaJacksonParser) parseQuotedString(quote byte) (string, []byte, error
 				if err != nil {
 					return "", nil, err
 				}
-				if utf16.IsSurrogate(r1) && p.pos+2 <= len(p.src) && p.src[p.pos] == '\\' && p.src[p.pos+1] == 'u' {
+				if r1 >= 0xD800 && r1 <= 0xDBFF && p.pos+2 <= len(p.src) && p.src[p.pos] == '\\' && p.src[p.pos+1] == 'u' {
 					save := p.pos
 					p.pos += 2
 					r2, err2 := p.parseHex4()
 					if err2 != nil {
 						return "", nil, err2
 					}
-					dec := utf16.DecodeRune(r1, r2)
-					if dec != unicode.ReplacementChar {
-						sb.WriteRune(dec)
+					if r2 >= 0xDC00 && r2 <= 0xDFFF {
+						sb.WriteRune(utf16.DecodeRune(r1, r2))
 					} else {
 						p.pos = save
-						sb.WriteRune(r1)
+						sb.WriteByte('?')
 					}
+				} else if utf16.IsSurrogate(r1) {
+					// Match Java String.getBytes(UTF_8) (Util.java:581-589): unpaired
+					// UTF-16 surrogates encode to '?' (0x3f), not Go's U+FFFD (efbfbd).
+					sb.WriteByte('?')
 				} else {
 					sb.WriteRune(r1)
 				}
@@ -1675,8 +1679,39 @@ func (p *javaJacksonParser) parseQuotedString(quote byte) (string, []byte, error
 	return "", nil, invalidJSONBodyErr()
 }
 
-func isJacksonUnquotedNameChar(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 0x80
+// isJacksonUnquotedASCIIByte mirrors Jackson CharTypes.sInputCodesJsNames
+// (CharTypes.java:76-95) for ASCII bytes permitted in unquoted JSON field names.
+func isJacksonUnquotedASCIIByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+		c == '_' || c == '$' || c == '@' || c == '#' || c == '*' || c == '-' || c == '+' || c == 0x7f
+}
+
+// isJavaIdentifierPartNonASCII mirrors Java Character.isJavaIdentifierPart(int)
+// for non-ASCII Unicode code points (Jackson ReaderBasedJsonParser.java:1912-1935).
+func isJavaIdentifierPartNonASCII(r rune) bool {
+	return (r >= 0x0080 && r <= 0x009F) ||
+		unicode.In(r, unicode.L, unicode.Sc, unicode.Pc, unicode.Nd, unicode.Nl, unicode.Mn, unicode.Mc, unicode.Cf)
+}
+
+func (p *javaJacksonParser) consumeJacksonUnquotedNameRune() (int, bool) {
+	if p.pos >= len(p.src) {
+		return 0, false
+	}
+	c := p.src[p.pos]
+	if c < utf8.RuneSelf {
+		if isJacksonUnquotedASCIIByte(c) {
+			return 1, true
+		}
+		return 0, false
+	}
+	r, size := utf8.DecodeRune(p.src[p.pos:])
+	if r == utf8.RuneError && size == 1 {
+		return 0, false
+	}
+	if isJavaIdentifierPartNonASCII(r) {
+		return size, true
+	}
+	return 0, false
 }
 
 func (p *javaJacksonParser) parseFieldName() (string, error) {
@@ -1692,17 +1727,23 @@ func (p *javaJacksonParser) parseFieldName() (string, error) {
 		return s, err
 	}
 	// Jackson ALLOW_UNQUOTED_FIELD_NAMES (JSON.java:31, ReaderBasedJsonParser.java:1912-1935,
-	// CharTypes.java:76-95) permits digits, letters, '_', '$', and non-ASCII identifier chars.
-	if isJacksonUnquotedNameChar(c) {
+	// CharTypes.java:76-95).
+	if size, ok := p.consumeJacksonUnquotedNameRune(); ok {
 		start := p.pos
-		p.pos++
-		for p.pos < len(p.src) && isJacksonUnquotedNameChar(p.src[p.pos]) {
-			p.pos++
+		p.pos += size
+		for p.pos < len(p.src) {
+			sz, ok := p.consumeJacksonUnquotedNameRune()
+			if !ok {
+				break
+			}
+			p.pos += sz
 		}
 		return string(p.src[start:p.pos]), nil
 	}
 	return "", invalidJSONBodyErr()
 }
+
+const maxJacksonNumberLen = 1000 // Jackson StreamReadConstraints.DEFAULT_MAX_NUM_LEN
 
 func (p *javaJacksonParser) parseNumber() (*javaJSONNode, error) {
 	if err := p.addToken(); err != nil {
@@ -1720,6 +1761,7 @@ func (p *javaJacksonParser) parseNumber() (*javaJSONNode, error) {
 		p.pos++
 		intDigits++
 	}
+	intEnd := p.pos
 	hasDot := false
 	fracDigits := 0
 	if p.pos < len(p.src) && p.src[p.pos] == '.' {
@@ -1734,13 +1776,13 @@ func (p *javaJacksonParser) parseNumber() (*javaJSONNode, error) {
 		return nil, invalidJSONBodyErr()
 	}
 	hasExp := false
+	expDigits := 0
 	if p.pos < len(p.src) && (p.src[p.pos] == 'e' || p.src[p.pos] == 'E') {
 		hasExp = true
 		p.pos++
 		if p.pos < len(p.src) && (p.src[p.pos] == '+' || p.src[p.pos] == '-') {
 			p.pos++
 		}
-		expDigits := 0
 		for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
 			p.pos++
 			expDigits++
@@ -1757,10 +1799,15 @@ func (p *javaJacksonParser) parseNumber() (*javaJSONNode, error) {
 		}
 	}
 	raw := p.src[start:p.pos]
+	// Enforce Jackson StreamReadConstraints.DEFAULT_MAX_NUM_LEN (1,000 normalized digits:
+	// leading-zero-trimmed intLen + fractLen + expLen).
+	intTrimmed := strings.TrimLeft(string(p.src[intStart:intEnd]), "0")
+	if len(intTrimmed)+fracDigits+expDigits > maxJacksonNumberLen {
+		return nil, invalidJSONBodyErr()
+	}
 	node := &javaJSONNode{kind: jNumber, raw: raw}
 	if !hasDot && !hasExp {
-		digits := string(p.src[intStart:p.pos])
-		digits = strings.TrimLeft(digits, "0")
+		digits := intTrimmed
 		if digits == "" {
 			digits = "0"
 		}
@@ -2003,6 +2050,19 @@ func isValidJavaJSON(rawBody []byte) bool {
 
 const defaultMaxJavaFormKeys = 1000 // Jetty ContextHandler.DEFAULT_MAX_FORM_KEYS
 
+// normalizeJavaServletBody mirrors java-tron servlet body reading:
+// request.getReader().lines().collect(Collectors.joining(System.lineSeparator())),
+// which normalizes CRLF/CR to LF and strips a single trailing line terminator.
+func normalizeJavaServletBody(raw []byte) []byte {
+	if len(raw) == 0 {
+		return raw
+	}
+	s := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	s = strings.TrimSuffix(s, "\n")
+	return []byte(s)
+}
+
 // decodeHTTPPostParams mirrors java-tron PostParams.getPostParams +
 // Util.getJsonString (PostParams.java:23-30, Util.java:842-886) for servlets
 // that accept application/x-www-form-urlencoded POST submissions.
@@ -2010,14 +2070,9 @@ func decodeHTTPPostParams(r *http.Request, rawBody []byte) ([]byte, error) {
 	if r == nil {
 		return rawBody, nil
 	}
-	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
-	isForm := strings.EqualFold(ct, "application/x-www-form-urlencoded")
-	if !isForm && ct != "" {
-		if mediaType, _, err := mime.ParseMediaType(ct); err == nil && strings.EqualFold(mediaType, "application/x-www-form-urlencoded") {
-			isForm = true
-		}
-	}
-	if !isForm {
+	// Match PostParams.java:26 exact case-sensitive Content-Type comparison:
+	// APPLICATION_FORM_URLENCODED.getMimeType().equals(request.getContentType()).
+	if r.Header.Get("Content-Type") != "application/x-www-form-urlencoded" {
 		return rawBody, nil
 	}
 	if len(rawBody) == 0 {
@@ -2031,7 +2086,8 @@ func decodeHTTPPostParams(r *http.Request, rawBody []byte) ([]byte, error) {
 	if pairs > defaultMaxJavaFormKeys {
 		return nil, jsonFormatParseErr(fmt.Sprintf("form has too many parameters, the limit is %d", defaultMaxJavaFormKeys))
 	}
-	// Parse application/x-www-form-urlencoded pairs in insertion order (Jetty UrlEncoded.decodeUtf8To).
+	// Parse application/x-www-form-urlencoded pairs in insertion order (Jetty UrlEncoded.decodeUtf8To),
+	// rejecting invalid UTF-8 sequences after percent-decoding (e.g. %FF) as "INVALID form body".
 	order := make([]string, 0, pairs)
 	values := make(map[string][]string, pairs)
 	for _, seg := range strings.Split(string(rawBody), "&") {
@@ -2045,11 +2101,11 @@ func decodeHTTPPostParams(r *http.Request, rawBody []byte) ([]byte, error) {
 			rawVal = seg[eq+1:]
 		}
 		k, err := url.QueryUnescape(rawKey)
-		if err != nil {
+		if err != nil || !utf8.ValidString(k) {
 			return nil, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException", "INVALID form body", true)
 		}
 		v, err := url.QueryUnescape(rawVal)
-		if err != nil {
+		if err != nil || !utf8.ValidString(v) {
 			return nil, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException", "INVALID form body", true)
 		}
 		if _, seen := values[k]; !seen {
@@ -2219,7 +2275,11 @@ func (t *javaJsonFormatTokenizer) nextToken() error {
 		}
 		t.cur = t.src[start:t.pos]
 	default:
-		t.pos++
+		_, size := utf8.DecodeRuneInString(t.src[t.pos:])
+		if size <= 0 {
+			size = 1
+		}
+		t.pos += size
 		t.cur = t.src[start:t.pos]
 	}
 
@@ -2283,12 +2343,11 @@ func (t *javaJsonFormatTokenizer) consumeIdentifier() (string, error) {
 	if len(t.cur) == 0 {
 		return "", t.parseException("Expected identifier.")
 	}
-	for i := 0; i < len(t.cur); i++ {
-		c := t.cur[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '"' {
+	for _, r := range t.cur {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '"' {
 			continue
 		}
-		return "", t.parseException("Expected identifier. -" + string(c))
+		return "", t.parseException("Expected identifier. -" + string(r))
 	}
 	res := strings.ReplaceAll(strings.ReplaceAll(t.cur, `"`, ""), `'`, "")
 	if err := t.nextToken(); err != nil {
@@ -2297,20 +2356,110 @@ func (t *javaJsonFormatTokenizer) consumeIdentifier() (string, error) {
 	return res, nil
 }
 
-func abbreviateJavaIntegerError(detail string) string {
-	const maxLen = maxJavaJSONIntTokLen
-	if len(detail) <= maxLen {
-		return detail
+// truncateJavaString mirrors JsonFormat.truncate (JsonFormat.java:1172-1186):
+// measures in UTF-16 code units, never splits a surrogate pair, and appends
+// "...(truncated)".
+func truncateJavaString(text string, maxPrefixUnits int) string {
+	if utf16CodeUnitLen(text) <= maxPrefixUnits {
+		return text
 	}
-	return detail[:maxLen] + "..."
+	units := 0
+	cutByte := 0
+	for i, r := range text {
+		u := 1
+		if r > 0xFFFF {
+			u = 2
+		}
+		if units+u > maxPrefixUnits {
+			break
+		}
+		units += u
+		cutByte = i + utf8.RuneLen(r)
+	}
+	return text[:cutByte] + "...(truncated)"
 }
 
-// parseJavaJsonFormatInt64 mirrors JsonFormat.parseInteger(text, true, true) (JsonFormat.java:1201-1288):
-// accepts optional leading '-', octal 0..., hex 0x..., decimal (including leading '+'),
-// rejects floats/exponents/overflow and returns bounded Java NumberFormatException detail.
+func abbreviateJavaIntegerError(detail string) string {
+	return truncateJavaString(detail, maxJavaJSONIntTokLen)
+}
+
+func formatJavaForInputString(raw string, radix int) string {
+	if radix == 10 {
+		return `For input string: "` + raw + `"`
+	}
+	return fmt.Sprintf(`For input string: "%s" under radix %d`, raw, radix)
+}
+
+func isValidRadixRune(r rune, radix int) bool {
+	if r < 0 || r >= utf8.RuneSelf {
+		// Java Character.digit also accepts Unicode Nd digits for radix >= 10,
+		// but JsonFormat tokens only reach digits via ASCII or non-ASCII rejection.
+		if radix == 10 {
+			_, ok := javaDecimalDigit(r)
+			return ok
+		}
+		return false
+	}
+	c := byte(r)
+	switch radix {
+	case 8:
+		return c >= '0' && c <= '7'
+	case 10:
+		return c >= '0' && c <= '9'
+	case 16:
+		return isHexByte(c)
+	default:
+		return false
+	}
+}
+
+func javaBigIntegerDigitsPerInt(radix int) int {
+	switch radix {
+	case 8:
+		return 10
+	case 16:
+		return 7
+	default:
+		return 9
+	}
+}
+
+// sliceUTF16Range returns the substring of s covering UTF-16 code units [startUnit, endUnit).
+func sliceUTF16Range(s string, startUnit, endUnit int) string {
+	unit := 0
+	startByte := len(s)
+	endByte := len(s)
+	foundStart := false
+	for i, r := range s {
+		if !foundStart && unit >= startUnit {
+			startByte = i
+			foundStart = true
+		}
+		if unit >= endUnit {
+			endByte = i
+			break
+		}
+		if r > 0xFFFF {
+			unit += 2
+		} else {
+			unit++
+		}
+	}
+	if !foundStart {
+		return ""
+	}
+	return s[startByte:endByte]
+}
+
+// parseJavaJsonFormatInt64 mirrors JsonFormat.parseInteger(text, true, true)
+// (JsonFormat.java:1201-1288): checks UTF-16 token length <= 256, parses <16
+// UTF-16 unit bodies via JDK Long.parseLong semantics and >=16 unit bodies via
+// JDK BigInteger(String, int) semantics (producing "Illegal embedded sign character",
+// raw unescaped For input string diagnostics, and 64-bit signed range errors).
 func parseJavaJsonFormatInt64(tok string) (int64, string, bool) {
-	if len(tok) > maxJavaJSONIntTokLen {
-		return 0, fmt.Sprintf("Integer token is too long: length %d, max %d", len(tok), maxJavaJSONIntTokLen), false
+	tokUnits := utf16CodeUnitLen(tok)
+	if tokUnits > maxJavaJSONIntTokLen {
+		return 0, fmt.Sprintf("Integer token is too long: length %d, max %d", tokUnits, maxJavaJSONIntTokLen), false
 	}
 	if len(tok) == 0 {
 		return 0, `For input string: ""`, false
@@ -2329,39 +2478,111 @@ func parseJavaJsonFormatInt64(tok string) (int64, string, bool) {
 		radix = 8
 	}
 	numText := tok[pos:]
-	if len(numText) == 0 {
-		return 0, fmt.Sprintf("For input string: %q", numText), false
-	}
-	parseText := numText
-	// Java Long.parseLong("+123", 10) accepts a leading '+' when radix == 10.
-	if radix == 10 && parseText[0] == '+' {
-		parseText = parseText[1:]
-		if len(parseText) == 0 {
-			return 0, fmt.Sprintf("For input string: %q", numText), false
+	numUnits := utf16CodeUnitLen(numText)
+
+	if numUnits < 16 {
+		// Short path: mirrors Java Long.parseLong(numText, radix).
+		if len(numText) == 0 {
+			return 0, formatJavaForInputString(numText, radix), false
 		}
-	}
-	for i := 0; i < len(parseText); i++ {
-		c := parseText[i]
-		switch radix {
-		case 8:
-			if c < '0' || c > '7' {
-				return 0, fmt.Sprintf("For input string: %q under radix 8", numText), false
-			}
-		case 10:
-			if c < '0' || c > '9' {
-				return 0, fmt.Sprintf("For input string: %q", numText), false
-			}
-		case 16:
-			if !isHexByte(c) {
-				return 0, fmt.Sprintf("For input string: %q under radix 16", numText), false
+		parseText := numText
+		innerNeg := false
+		if parseText[0] == '+' || parseText[0] == '-' {
+			innerNeg = parseText[0] == '-'
+			parseText = parseText[1:]
+			if len(parseText) == 0 {
+				return 0, formatJavaForInputString(numText, radix), false
 			}
 		}
+		for _, r := range parseText {
+			if !isValidRadixRune(r, radix) {
+				return 0, formatJavaForInputString(numText, radix), false
+			}
+		}
+		bi, ok := new(big.Int).SetString(parseText, radix)
+		if !ok {
+			return 0, formatJavaForInputString(numText, radix), false
+		}
+		if innerNeg {
+			bi.Neg(bi)
+		}
+		if !bi.IsInt64() {
+			return 0, formatJavaForInputString(numText, radix), false
+		}
+		res := bi.Int64()
+		if negative {
+			res = -res
+		}
+		return res, "", true
 	}
-	bi, ok := new(big.Int).SetString(parseText, radix)
+
+	// Long path (numUnits >= 16): mirrors Java new BigInteger(numText, radix).
+	lastMinus := strings.LastIndexByte(numText, '-')
+	lastPlus := strings.LastIndexByte(numText, '+')
+	cursor := 0
+	innerNeg := false
+	if lastMinus >= 0 {
+		if lastMinus != 0 || lastPlus >= 0 {
+			return 0, "Illegal embedded sign character", false
+		}
+		innerNeg = true
+		cursor = 1
+	} else if lastPlus >= 0 {
+		if lastPlus != 0 {
+			return 0, "Illegal embedded sign character", false
+		}
+		cursor = 1
+	}
+	if cursor == len(numText) {
+		return 0, "Zero length BigInteger", false
+	}
+	body := numText[cursor:]
+	// Skip leading zero digits matching BigInteger constructor.
+	nzByte := 0
+	for nzByte < len(body) {
+		r, sz := utf8.DecodeRuneInString(body[nzByte:])
+		if r == '0' {
+			nzByte += sz
+			continue
+		}
+		if radix == 10 {
+			if d, ok := javaDecimalDigit(r); ok && d == 0 {
+				nzByte += sz
+				continue
+			}
+		}
+		break
+	}
+	if nzByte == len(body) {
+		return 0, "", true
+	}
+	sig := body[nzByte:]
+	sigUnits := utf16CodeUnitLen(sig)
+	dpi := javaBigIntegerDigitsPerInt(radix)
+	firstLen := sigUnits % dpi
+	if firstLen == 0 {
+		firstLen = dpi
+	}
+	// Validate each BigInteger super-radix group so invalid characters match JDK's
+	// group-level Integer.parseInt error message.
+	for off := 0; off < sigUnits; {
+		gLen := dpi
+		if off == 0 {
+			gLen = firstLen
+		}
+		group := sliceUTF16Range(sig, off, off+gLen)
+		for _, r := range group {
+			if !isValidRadixRune(r, radix) {
+				return 0, formatJavaForInputString(group, radix), false
+			}
+		}
+		off += gLen
+	}
+	bi, ok := new(big.Int).SetString(sig, radix)
 	if !ok {
-		return 0, fmt.Sprintf("For input string: %q", numText), false
+		return 0, formatJavaForInputString(sig, radix), false
 	}
-	if negative {
+	if innerNeg != negative {
 		bi.Neg(bi)
 	}
 	if !bi.IsInt64() {
@@ -2976,6 +3197,7 @@ type httpTriggerRequest struct {
 //  5. On triggersmartcontract only: Util.getJsonLongValue for call_token_value,
 //     token_id, call_value, fee_limit.
 func decodeHTTPTriggerRequest(rawBody []byte, isSmartContract bool) (*httpTriggerRequest, bool, error) {
+	rawBody = normalizeJavaServletBody(rawBody)
 	// Stage 1: Jackson JSON.parseObject + Util.getVisiblePost (visible stays false if this fails;
 	// blank input skips getVisiblePost so Stage 2 validateParameter throws NullPointerException).
 	jsonObj, err := parseJavaJSONObjectForVisiblePost(rawBody)
@@ -2984,7 +3206,7 @@ func decodeHTTPTriggerRequest(rawBody []byte, isSmartContract bool) (*httpTrigge
 	}
 	if jsonObj == nil {
 		return nil, false, newJavaHTTPException("java.lang.NullPointerException",
-			`Cannot invoke "org.tron.common.utils.json.JSONObject.getString(String)" because "jsonObject" is null`, false)
+			`Cannot invoke "org.tron.json.JSONObject.getString(String)" because "jsonObject" is null`, false)
 	}
 	visible := jsonObj.getJavaVisible()
 
@@ -3174,6 +3396,8 @@ func javaVMExceptionClass(err error, msg string) string {
 		errors.Is(err, vm.ErrPrecompileUnknown),
 		errors.Is(err, ErrDataWordOverflow):
 		return "class java.lang.RuntimeException"
+	case errors.Is(err, ErrEmptyContractRuntime):
+		return "class java.lang.NullPointerException"
 	case errors.Is(err, vm.ErrValidateForSmartContract),
 		errors.Is(err, vm.ErrSelfDestructTransferFailure),
 		errors.Is(err, vm.ErrSelfDestructBalanceAllowanceOverflow),
@@ -3240,7 +3464,7 @@ func FormatEstimateEnergyErrorMessage(err error) string {
 	if err == nil {
 		return ""
 	}
-	if errors.Is(err, vm.ErrAlreadyTimeOut) || errors.Is(err, ErrDataWordOverflow) {
+	if errors.Is(err, vm.ErrAlreadyTimeOut) || errors.Is(err, ErrDataWordOverflow) || errors.Is(err, ErrEmptyContractRuntime) {
 		return FormatTriggerVMErrorMessage(err)
 	}
 	var ie *ContractInfraError
@@ -3298,7 +3522,7 @@ func httpEstimateEnergyErrorCode(err error) string {
 	if errors.As(err, &ve) || errors.Is(err, vm.ErrInsufficientBalance) {
 		return "CONTRACT_VALIDATE_ERROR"
 	}
-	if errors.Is(err, vm.ErrAlreadyTimeOut) || errors.Is(err, ErrDataWordOverflow) || isVMInfrastructureSentinel(err) {
+	if errors.Is(err, vm.ErrAlreadyTimeOut) || errors.Is(err, ErrDataWordOverflow) || errors.Is(err, ErrEmptyContractRuntime) || isVMInfrastructureSentinel(err) {
 		return "OTHER_ERROR"
 	}
 	var ce *ContractExeError
@@ -4113,6 +4337,7 @@ func (api *API) proposalCreate(w http.ResponseWriter, r *http.Request) {
 		writeReadBodyError(w, err)
 		return
 	}
+	rawBody = normalizeJavaServletBody(rawBody)
 	// Match java-tron ProposalCreateServlet.java:31-48:
 	// Util.getVisiblePost (blank skips JSON parse) -> JsonFormat.merge ->
 	// build tx -> Util.setTransactionPermissionId AFTER tx construction,
