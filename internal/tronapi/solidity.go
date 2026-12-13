@@ -756,23 +756,23 @@ func (api *API) transactionWithinBound(w http.ResponseWriter, hash common.Hash, 
 }
 
 func (api *API) handleGetTransactionByIDAtBound(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	hash, ok := parseTransactionIDRequest(w, r)
+	hash, visible, ok := parseTransactionIDRequest(w, r)
 	if !ok {
 		return
 	}
 	if !api.transactionWithinBound(w, hash, boundFn) {
 		return
 	}
-	api.writeTransactionByID(w, hash)
+	api.writeTransactionByIDVisible(w, hash, visible)
 }
 
 func (api *API) handleGetTransactionInfoByIDAtBound(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	hash, ok := parseTransactionIDRequest(w, r)
+	hash, visible, ok := parseTransactionIDRequest(w, r)
 	if !ok {
 		return
 	}
 	if !api.transactionWithinBound(w, hash, boundFn) {
 		return
 	}
-	api.writeTransactionInfoByID(w, hash)
+	api.writeTransactionInfoByIDVisible(w, hash, visible)
 }

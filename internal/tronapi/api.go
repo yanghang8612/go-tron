@@ -274,6 +274,7 @@ func parsePaginatedRequest(w http.ResponseWriter, r *http.Request) (offset int, 
 		}
 		visible = strings.EqualFold(q.Get("visible"), "true")
 	}
+	hasBodyLimit := false
 	if hasRequestBody(r) {
 		var body struct {
 			Offset  *int `json:"offset"`
@@ -289,6 +290,7 @@ func parsePaginatedRequest(w http.ResponseWriter, r *http.Request) (offset int, 
 			}
 			if !hasQueryLimit && body.Limit != nil {
 				limit = *body.Limit
+				hasBodyLimit = true
 			}
 			if body.Visible {
 				visible = true
@@ -303,8 +305,12 @@ func parsePaginatedRequest(w http.ResponseWriter, r *http.Request) (offset int, 
 		http.Error(w, "invalid limit", http.StatusBadRequest)
 		return 0, 0, false, false
 	}
-	if limit == 0 {
+	if !hasQueryLimit && !hasBodyLimit {
 		limit = 20
+	}
+	const maxJavaPaginationLimit = 1000
+	if limit > maxJavaPaginationLimit {
+		limit = maxJavaPaginationLimit
 	}
 	return offset, limit, visible, true
 }
@@ -631,6 +637,7 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		CallTokenValue   int64  `json:"call_token_value"`
 		TokenID          int64  `json:"token_id"`
 		FeeLimit         int64  `json:"fee_limit"`
+		PermissionID     int32  `json:"Permission_id"`
 		Visible          bool   `json:"visible"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -661,10 +668,8 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	// Build calldata: if data is provided directly, use it; otherwise
-	// build from function_selector + parameter. Calldata is always hex
-	// regardless of visible (java-tron parity: function_selector/parameter
-	// are explicitly hex on the wire).
+	// Build calldata matching java-tron TriggerConstantContractServlet.java:54-61:
+	// parse explicit hex data first, then apply function_selector + parameter if set.
 	var data []byte
 	if body.Data != "" {
 		data, err = parseBytes(body.Data, false)
@@ -672,7 +677,8 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 			httpFieldErr(w, "data", err)
 			return
 		}
-	} else if body.FunctionSelector != "" {
+	}
+	if body.FunctionSelector != "" {
 		// Hash the function selector to get the 4-byte selector
 		selectorHash := common.Keccak256([]byte(body.FunctionSelector))
 		data = selectorHash[:4]
@@ -691,18 +697,19 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		TokenID:        body.TokenID,
 		CallTokenValue: body.CallTokenValue,
 		FeeLimit:       body.FeeLimit,
+		PermissionID:   body.PermissionID,
 	}
 
 	start := time.Now()
 	var result *TriggerResult
 	if boundFn == nil {
-		result, err = api.backend.TriggerConstantContractWithOptions(owner, contract, data, callOpts)
+		result, err = api.backend.TriggerConstantContractWithOptionsContext(r.Context(), owner, contract, data, callOpts)
 	} else {
 		blockNum, ok := resolveBound(w, boundFn)
 		if !ok {
 			return
 		}
-		result, err = api.backend.TriggerConstantContractWithOptionsAt(owner, contract, data, callOpts, blockNum)
+		result, err = api.backend.TriggerConstantContractWithOptionsAtContext(r.Context(), owner, contract, data, callOpts, blockNum)
 	}
 
 	isRevert := (result != nil && result.Reverted) || errors.Is(err, vm.ErrExecutionReverted)
@@ -714,9 +721,10 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		if result != nil && result.RuntimeError != "" {
 			msg = result.RuntimeError
 		}
-		resultField["message"] = hex.EncodeToString([]byte(msg))
+		resultField["message"] = formatHTTPResultMessage(msg, body.Visible)
 	} else if err != nil {
-		resultField["message"] = hex.EncodeToString([]byte(err.Error()))
+		resultField["code"] = httpConstantCallErrorCode(err)
+		resultField["message"] = formatHTTPResultMessage(err.Error(), body.Visible)
 	}
 	resp := map[string]interface{}{
 		"result":            resultField,
@@ -871,6 +879,7 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 		CallValue        int64  `json:"call_value"`
 		CallTokenValue   int64  `json:"call_token_value"`
 		TokenID          int64  `json:"token_id"`
+		PermissionID     int32  `json:"Permission_id"`
 		Visible          bool   `json:"visible"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -895,7 +904,8 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 			httpFieldErr(w, "data", err)
 			return
 		}
-	} else if body.FunctionSelector != "" {
+	}
+	if body.FunctionSelector != "" {
 		selectorHash := common.Keccak256([]byte(body.FunctionSelector))
 		data = selectorHash[:4]
 		if body.Parameter != "" {
@@ -913,8 +923,12 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 		TokenID:        body.TokenID,
 		CallTokenValue: body.CallTokenValue,
 		FeeLimit:       body.FeeLimit,
+		PermissionID:   body.PermissionID,
 	}
-	tx, triggerResult, err := api.backend.BuildTriggerContractTransactionWithOptions(owner, contract, data, body.FeeLimit, callOpts)
+	tx, triggerResult, err := api.backend.BuildTriggerContractTransactionWithOptionsContext(r.Context(), owner, contract, data, body.FeeLimit, callOpts)
+	if tx != nil && body.PermissionID != 0 && tx.GetRawData() != nil && len(tx.RawData.Contract) > 0 && tx.RawData.Contract[0].PermissionId == 0 {
+		tx.RawData.Contract[0].PermissionId = body.PermissionID
+	}
 
 	isRevert := (triggerResult != nil && triggerResult.Reverted) || errors.Is(err, vm.ErrExecutionReverted)
 	resultField := map[string]interface{}{
@@ -925,9 +939,10 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 		if triggerResult != nil && triggerResult.RuntimeError != "" {
 			msg = triggerResult.RuntimeError
 		}
-		resultField["message"] = hex.EncodeToString([]byte(msg))
+		resultField["message"] = formatHTTPResultMessage(msg, body.Visible)
 	} else if err != nil {
-		resultField["message"] = hex.EncodeToString([]byte(err.Error()))
+		resultField["code"] = httpConstantCallErrorCode(err)
+		resultField["message"] = formatHTTPResultMessage(err.Error(), body.Visible)
 	}
 	resp := map[string]interface{}{
 		"result": resultField,
@@ -988,6 +1003,7 @@ func (api *API) handleEstimateEnergy(w http.ResponseWriter, r *http.Request, bou
 		CallTokenValue   int64  `json:"call_token_value"`
 		TokenID          int64  `json:"token_id"`
 		FeeLimit         int64  `json:"fee_limit"`
+		PermissionID     int32  `json:"Permission_id"`
 		Visible          bool   `json:"visible"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -1024,7 +1040,8 @@ func (api *API) handleEstimateEnergy(w http.ResponseWriter, r *http.Request, bou
 			httpFieldErr(w, "data", err)
 			return
 		}
-	} else if body.FunctionSelector != "" {
+	}
+	if body.FunctionSelector != "" {
 		selectorHash := common.Keccak256([]byte(body.FunctionSelector))
 		data = selectorHash[:4]
 		if body.Parameter != "" {
@@ -1042,16 +1059,17 @@ func (api *API) handleEstimateEnergy(w http.ResponseWriter, r *http.Request, bou
 		TokenID:        body.TokenID,
 		CallTokenValue: body.CallTokenValue,
 		FeeLimit:       body.FeeLimit,
+		PermissionID:   body.PermissionID,
 	}
 	var energy int64
 	if boundFn == nil {
-		energy, err = api.backend.EstimateEnergyWithOptions(owner, contract, data, callOpts)
+		energy, err = api.backend.EstimateEnergyWithOptionsContext(r.Context(), owner, contract, data, callOpts)
 	} else {
 		blockNum, ok := resolveBound(w, boundFn)
 		if !ok {
 			return
 		}
-		energy, err = api.backend.EstimateEnergyWithOptionsAt(owner, contract, data, callOpts, blockNum)
+		energy, err = api.backend.EstimateEnergyWithOptionsAtContext(r.Context(), owner, contract, data, callOpts, blockNum)
 	}
 	resp := map[string]interface{}{
 		"result": map[string]interface{}{
@@ -1061,7 +1079,9 @@ func (api *API) handleEstimateEnergy(w http.ResponseWriter, r *http.Request, bou
 	if err == nil {
 		resp["energy_required"] = energy
 	} else {
-		resp["result"].(map[string]interface{})["message"] = hex.EncodeToString([]byte(err.Error()))
+		resultMap := resp["result"].(map[string]interface{})
+		resultMap["code"] = httpConstantCallErrorCode(err)
+		resultMap["message"] = formatHTTPResultMessage(err.Error(), body.Visible)
 	}
 
 	jsonData, _ := json.Marshal(resp)
@@ -1069,25 +1089,96 @@ func (api *API) handleEstimateEnergy(w http.ResponseWriter, r *http.Request, bou
 	w.Write(jsonData)
 }
 
+func formatHTTPResultMessage(msg string, visible bool) string {
+	if visible {
+		return msg
+	}
+	return hex.EncodeToString([]byte(msg))
+}
+
+func httpConstantCallErrorCode(err error) string {
+	if err == nil {
+		return "SUCCESS"
+	}
+	if isVMExecutionSentinel(err) {
+		return "CONTRACT_EXE_ERROR"
+	}
+	var coded interface{ ErrorCode() int }
+	if errors.As(err, &coded) && coded.ErrorCode() == 3 {
+		return "CONTRACT_EXE_ERROR"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "no contract") || strings.Contains(msg, "contract not found") ||
+		strings.Contains(msg, "not a valid smart contract") || strings.Contains(msg, "smart contract is not exist") ||
+		strings.Contains(msg, "at least one of") || strings.Contains(msg, "owner_address") ||
+		strings.Contains(msg, "validate") || strings.Contains(msg, "must be non-negative") ||
+		strings.Contains(msg, "invalid") || strings.Contains(msg, "token_id") ||
+		strings.Contains(msg, "call_value") || strings.Contains(msg, "call_token_value") ||
+		strings.Contains(msg, "fee_limit") || strings.Contains(msg, "energy_limit") ||
+		strings.Contains(msg, "empty initcode") || strings.Contains(msg, "contract address required"):
+		return "CONTRACT_VALIDATE_ERROR"
+	case strings.Contains(msg, "revert") || strings.Contains(msg, "out of energy") ||
+		strings.Contains(msg, "not enough energy") || strings.Contains(msg, "out of gas") ||
+		strings.Contains(msg, "invalid opcode") || strings.Contains(msg, "invalid operation code") ||
+		strings.Contains(msg, "stack") || strings.Contains(msg, "contract execute") ||
+		strings.Contains(msg, "execution") || strings.Contains(msg, "cpu timeout") ||
+		strings.Contains(msg, "already time out") || strings.Contains(msg, "tvm") || strings.Contains(msg, "evm"):
+		return "CONTRACT_EXE_ERROR"
+	default:
+		return "OTHER_ERROR"
+	}
+}
+
+func isVMExecutionSentinel(err error) bool {
+	return errors.Is(err, vm.ErrExecutionReverted) ||
+		errors.Is(err, vm.ErrOutOfEnergy) ||
+		errors.Is(err, vm.ErrInvalidOpCode) ||
+		errors.Is(err, vm.ErrStackUnderflow) ||
+		errors.Is(err, vm.ErrStackOverflow) ||
+		errors.Is(err, vm.ErrInvalidJump) ||
+		errors.Is(err, vm.ErrOutOfMemory) ||
+		errors.Is(err, vm.ErrDepthExceeded) ||
+		errors.Is(err, vm.ErrJVMStackOverflow) ||
+		errors.Is(err, vm.ErrAlreadyTimeOut) ||
+		errors.Is(err, vm.ErrTransferFailed) ||
+		errors.Is(err, vm.ErrTokenTransferFailed) ||
+		errors.Is(err, vm.ErrEndowmentOutOfRange) ||
+		errors.Is(err, vm.ErrInvalidTokenIDTransfer) ||
+		errors.Is(err, vm.ErrInvalidCode) ||
+		errors.Is(err, vm.ErrContractCodeTooLarge) ||
+		errors.Is(err, vm.ErrPrecompiledContract) ||
+		errors.Is(err, vm.ErrWriteProtection) ||
+		errors.Is(err, vm.ErrReturnDataOutOfBounds) ||
+		errors.Is(err, vm.ErrPrecompileUnknown)
+}
+
 func (api *API) getTransactionByID(w http.ResponseWriter, r *http.Request) {
-	hash, ok := parseTransactionIDRequest(w, r)
+	hash, visible, ok := parseTransactionIDRequest(w, r)
 	if !ok {
 		return
 	}
-	api.writeTransactionByID(w, hash)
+	api.writeTransactionByIDVisible(w, hash, visible)
 }
 
-func parseTransactionIDRequest(w http.ResponseWriter, r *http.Request) (common.Hash, bool) {
+func parseTransactionIDRequest(w http.ResponseWriter, r *http.Request) (common.Hash, bool, bool) {
+	visible := r != nil && r.URL != nil && strings.EqualFold(r.URL.Query().Get("visible"), "true")
 	var body struct {
-		Value string `json:"value"`
+		Value   string `json:"value"`
+		Visible bool   `json:"visible"`
 	}
-	json.NewDecoder(r.Body).Decode(&body)
-	if body.Value == "" {
+	if hasRequestBody(r) {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Visible {
+			visible = true
+		}
+	}
+	if body.Value == "" && r != nil && r.URL != nil {
 		body.Value = r.URL.Query().Get("value")
 	}
 	if body.Value == "" {
 		http.Error(w, "value required", http.StatusBadRequest)
-		return common.Hash{}, false
+		return common.Hash{}, false, false
 	}
 	// tx hash is always hex on the wire — java-tron's HTTP doesn't support
 	// a visible variant for hashes. parseBytes still surfaces invalid-hex
@@ -1095,14 +1186,18 @@ func parseTransactionIDRequest(w http.ResponseWriter, r *http.Request) (common.H
 	hashBytes, err := parseBytes(body.Value, false)
 	if err != nil {
 		httpFieldErr(w, "value", err)
-		return common.Hash{}, false
+		return common.Hash{}, false, false
 	}
 	var hash common.Hash
 	copy(hash[:], hashBytes)
-	return hash, true
+	return hash, visible, true
 }
 
 func (api *API) writeTransactionByID(w http.ResponseWriter, hash common.Hash) {
+	api.writeTransactionByIDVisible(w, hash, false)
+}
+
+func (api *API) writeTransactionByIDVisible(w http.ResponseWriter, hash common.Hash, visible bool) {
 	tx, err := api.backend.GetTransactionByID(hash)
 	if err != nil {
 		if transactionLookupNotFound(err) {
@@ -1118,18 +1213,22 @@ func (api *API) writeTransactionByID(w http.ResponseWriter, hash common.Hash) {
 		w.Write([]byte("{}"))
 		return
 	}
-	writeTransactionJSON(w, tx)
+	writeVisibleTransactionJSON(w, tx, visible)
 }
 
 func (api *API) getTransactionInfoByID(w http.ResponseWriter, r *http.Request) {
-	hash, ok := parseTransactionIDRequest(w, r)
+	hash, visible, ok := parseTransactionIDRequest(w, r)
 	if !ok {
 		return
 	}
-	api.writeTransactionInfoByID(w, hash)
+	api.writeTransactionInfoByIDVisible(w, hash, visible)
 }
 
 func (api *API) writeTransactionInfoByID(w http.ResponseWriter, hash common.Hash) {
+	api.writeTransactionInfoByIDVisible(w, hash, false)
+}
+
+func (api *API) writeTransactionInfoByIDVisible(w http.ResponseWriter, hash common.Hash, visible bool) {
 	info, err := api.backend.GetTransactionInfoByID(hash)
 	if err != nil {
 		if transactionLookupNotFound(err) {
@@ -1143,7 +1242,7 @@ func (api *API) writeTransactionInfoByID(w http.ResponseWriter, hash common.Hash
 		writeEmptyJSON(w)
 		return
 	}
-	writeTronJSON(w, info)
+	writeTronJSONVisible(w, info, visible)
 }
 
 func transactionLookupNotFound(err error) bool {
@@ -1870,6 +1969,7 @@ func (api *API) handleListProposals(w http.ResponseWriter, r *http.Request, boun
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
+	visible := parseRequestVisible(r)
 	var (
 		proposals []*ProposalInfo
 		err       error
@@ -1888,7 +1988,7 @@ func (api *API) handleListProposals(w http.ResponseWriter, r *http.Request, boun
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	data, _ := responseTronJSON(w).marshalInt64Fields(map[string]any{"proposals": proposals})
+	data, _ := responseTronJSON(w).marshalInt64Fields(map[string]any{"proposals": formatProposalInfoListForVisibility(proposals, visible)})
 	w.Write(append(data, '\n'))
 }
 

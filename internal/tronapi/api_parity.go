@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -745,6 +746,9 @@ func decodeStructuredTransactionRaw(rawJSON []byte, visible bool) (*corepb.Trans
 			if err != nil {
 				return nil, err
 			}
+			var (
+				paramBytes []byte
+			)
 			switch val := paramObj["value"].(type) {
 			case map[string]any:
 				normVal, err := normalizeProtoJSONBytesFields(val, innerMsg.ProtoReflect().Descriptor(), visible)
@@ -758,6 +762,10 @@ func decodeStructuredTransactionRaw(rawJSON []byte, visible bool) (*corepb.Trans
 				if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(vb, innerMsg); err != nil {
 					return nil, fmt.Errorf("invalid contract parameter: %w", err)
 				}
+				paramBytes, err = marshalStructuredContractProto(innerMsg, val, visible)
+				if err != nil {
+					return nil, err
+				}
 			case string:
 				rawParam, err := hex.DecodeString(strings.TrimPrefix(strings.TrimPrefix(val, "0x"), "0X"))
 				if err != nil {
@@ -766,10 +774,12 @@ func decodeStructuredTransactionRaw(rawJSON []byte, visible bool) (*corepb.Trans
 				if err := proto.Unmarshal(rawParam, innerMsg); err != nil {
 					return nil, fmt.Errorf("invalid contract parameter proto: %w", err)
 				}
-			}
-			paramBytes, err := proto.Marshal(innerMsg)
-			if err != nil {
-				return nil, err
+				paramBytes = rawParam
+			default:
+				paramBytes, err = (proto.MarshalOptions{Deterministic: true}).Marshal(innerMsg)
+				if err != nil {
+					return nil, err
+				}
 			}
 			var permID int32
 			if pid, hasPID, err := parseJSONInt64Field(cm, "Permission_id"); err != nil {
@@ -1156,9 +1166,112 @@ func proto3ZeroJSONValue(fd protoreflect.FieldDescriptor) any {
 	}
 }
 
+// marshalStructuredContractProto deterministically serializes a contract
+// message reconstructed from structured TRON HTTP JSON. For protobuf map fields
+// supplied as TRON's ordered [{"key": k, "value": v}] array (such as
+// ProposalCreateContract.parameters), it preserves exact Java LinkedHashMap
+// insertion order in the wire bytes so the resulting Any.Value and SHA-256 txID
+// remain stable and identical to java-tron.
+func marshalStructuredContractProto(msg proto.Message, rawVal map[string]any, visible bool) ([]byte, error) {
+	refl := msg.ProtoReflect()
+	desc := refl.Descriptor()
+	fields := desc.Fields()
+
+	orderedMaps := make(map[protoreflect.FieldNumber][]any)
+	for k, v := range rawVal {
+		arr, ok := v.([]any)
+		if !ok || len(arr) <= 1 {
+			continue
+		}
+		fd := fields.ByName(protoreflect.Name(k))
+		if fd == nil {
+			fd = fields.ByJSONName(k)
+		}
+		if fd != nil && fd.IsMap() {
+			orderedMaps[fd.Number()] = arr
+		}
+	}
+	if len(orderedMaps) == 0 {
+		return (proto.MarshalOptions{Deterministic: true}).Marshal(msg)
+	}
+
+	sortedFields := make([]protoreflect.FieldDescriptor, fields.Len())
+	for i := 0; i < fields.Len(); i++ {
+		sortedFields[i] = fields.Get(i)
+	}
+	sort.Slice(sortedFields, func(i, j int) bool {
+		return sortedFields[i].Number() < sortedFields[j].Number()
+	})
+
+	detMarshal := proto.MarshalOptions{Deterministic: true}
+	var out []byte
+	for _, fd := range sortedFields {
+		if !refl.Has(fd) {
+			continue
+		}
+		if rawArr, isOrdered := orderedMaps[fd.Number()]; isOrdered {
+			// Deduplicate keys preserving first-seen insertion order with last
+			// value, matching Java LinkedHashMap.put semantics.
+			type orderedEntry struct {
+				key string
+				raw map[string]any
+			}
+			var dedup []orderedEntry
+			idxByKey := make(map[string]int, len(rawArr))
+			for _, item := range rawArr {
+				em, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				keyStr, err := formatProtoJSONMapKey(em["key"])
+				if err != nil {
+					return nil, err
+				}
+				if pos, exists := idxByKey[keyStr]; exists {
+					dedup[pos].raw = em
+				} else {
+					idxByKey[keyStr] = len(dedup)
+					dedup = append(dedup, orderedEntry{key: keyStr, raw: em})
+				}
+			}
+			fieldName := string(fd.Name())
+			for _, entry := range dedup {
+				singleRaw := map[string]any{fieldName: []any{entry.raw}}
+				normSingle, err := normalizeProtoJSONBytesFields(singleRaw, desc, visible)
+				if err != nil {
+					return nil, err
+				}
+				vb, err := json.Marshal(normSingle)
+				if err != nil {
+					return nil, err
+				}
+				entryMsg := refl.New().Interface()
+				if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(vb, entryMsg); err != nil {
+					return nil, fmt.Errorf("invalid contract parameter map entry: %w", err)
+				}
+				eb, err := detMarshal.Marshal(entryMsg)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, eb...)
+			}
+			continue
+		}
+		// Marshal non-ordered field deterministically in field-number order.
+		fieldMsg := refl.New()
+		fieldMsg.Set(fd, refl.Get(fd))
+		fb, err := detMarshal.Marshal(fieldMsg.Interface())
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, fb...)
+	}
+	return out, nil
+}
+
 func decodeTronBytesField(fd protoreflect.FieldDescriptor, val string, visible bool) ([]byte, error) {
 	if val == "" {
-		return nil, nil
+		return []byte{}, nil
 	}
 	fieldName := string(fd.Name())
 	lower := strings.ToLower(fieldName)

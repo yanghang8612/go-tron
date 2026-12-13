@@ -133,6 +133,12 @@ func (b *testBackend) TriggerConstantContractWithOptions(owner, contract common.
 	b.lastConstantContract = contract
 	return b.TriggerConstantContract(owner, contract, data, opts.EnergyLimit)
 }
+func (b *testBackend) TriggerConstantContractWithOptionsContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (*tronapi.TriggerResult, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return b.TriggerConstantContractWithOptions(owner, contract, data, opts)
+}
 func (b *testBackend) TriggerConstantContractAt(owner, contract common.Address, data []byte, energyLimit int64, blockNum uint64) (*tronapi.TriggerResult, error) {
 	if b.constantErr != nil {
 		return b.constantResult, b.constantErr
@@ -142,6 +148,12 @@ func (b *testBackend) TriggerConstantContractAt(owner, contract common.Address, 
 func (b *testBackend) TriggerConstantContractWithOptionsAt(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (*tronapi.TriggerResult, error) {
 	b.lastCallOpts = opts
 	return b.TriggerConstantContractAt(owner, contract, data, opts.EnergyLimit, blockNum)
+}
+func (b *testBackend) TriggerConstantContractWithOptionsAtContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (*tronapi.TriggerResult, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return b.TriggerConstantContractWithOptionsAt(owner, contract, data, opts, blockNum)
 }
 func (b *testBackend) GetTransactionByID(h common.Hash) (*corepb.Transaction, error) {
 	if b.txErr != nil {
@@ -222,6 +234,12 @@ func (b *testBackend) BuildTriggerContractTransactionWithOptions(owner, contract
 	b.lastCallOpts = opts
 	return b.BuildTriggerContractTransaction(owner, contract, data, feeLimit, opts.CallValue)
 }
+func (b *testBackend) BuildTriggerContractTransactionWithOptionsContext(ctx context.Context, owner, contract common.Address, data []byte, feeLimit int64, opts tronapi.ContractCallOptions) (*corepb.Transaction, *tronapi.TriggerResult, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	return b.BuildTriggerContractTransactionWithOptions(owner, contract, data, feeLimit, opts)
+}
 func (b *testBackend) EstimateEnergy(owner, contract common.Address, data []byte) (int64, error) {
 	b.lastEstimateContract = contract
 	if b.estimateErr != nil {
@@ -233,6 +251,12 @@ func (b *testBackend) EstimateEnergyWithOptions(owner, contract common.Address, 
 	b.lastCallOpts = opts
 	return b.EstimateEnergy(owner, contract, data)
 }
+func (b *testBackend) EstimateEnergyWithOptionsContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (int64, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	return b.EstimateEnergyWithOptions(owner, contract, data, opts)
+}
 func (b *testBackend) EstimateEnergyAt(owner, contract common.Address, data []byte, blockNum uint64) (int64, error) {
 	if b.estimateErr != nil {
 		return 0, b.estimateErr
@@ -242,6 +266,12 @@ func (b *testBackend) EstimateEnergyAt(owner, contract common.Address, data []by
 func (b *testBackend) EstimateEnergyWithOptionsAt(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (int64, error) {
 	b.lastCallOpts = opts
 	return b.EstimateEnergyAt(owner, contract, data, blockNum)
+}
+func (b *testBackend) EstimateEnergyWithOptionsAtContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (int64, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	return b.EstimateEnergyWithOptionsAt(owner, contract, data, opts, blockNum)
 }
 func (b *testBackend) GetAccountResourceAt(addr common.Address, blockNum uint64) (*tronapi.AccountResource, error) {
 	return nil, nil

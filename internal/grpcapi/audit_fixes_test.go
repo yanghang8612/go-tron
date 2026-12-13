@@ -26,6 +26,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 type panicBackend struct {
@@ -512,8 +513,8 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 			}
 		}
 
-		// Non-REVERT errors: validation -> CONTRACT_VALIDATE_ERROR, VM error -> CONTRACT_EXE_ERROR,
-		// and TriggerContract returns TransactionExtention (NEVER transport codes.Internal).
+		// Non-REVERT errors: validation -> CONTRACT_VALIDATE_ERROR, real formatted VM errors -> CONTRACT_EXE_ERROR,
+		// and TriggerContract returns TransactionExtention (NEVER transport codes.Internal or InvalidArgument on missing owner).
 		backend.constantResult = nil
 		backend.constantAt = nil
 		backend.constantErr = errors.New("No contract or not a valid smart contract")
@@ -521,25 +522,104 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 		if err != nil || wValErr.GetResult().GetResult() || wValErr.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR {
 			t.Fatalf("validation error = (%+v, %v), want CONTRACT_VALIDATE_ERROR", wValErr, err)
 		}
+		// TriggerContract with missing owner returns TransactionExtention (CONTRACT_VALIDATE_ERROR), not gRPC InvalidArgument.
+		tMissingOwner, err := wallet.TriggerContract(context.Background(), &contractpb.TriggerSmartContract{ContractAddress: contractAddr})
+		if err != nil || tMissingOwner.GetResult().GetResult() || tMissingOwner.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR {
+			t.Fatalf("TriggerContract missing owner = (%+v, %v), want TransactionExtention(CONTRACT_VALIDATE_ERROR)", tMissingOwner, err)
+		}
 		backend.triggerErr = errors.New("No contract or not a valid smart contract")
 		tValErr, err := wallet.TriggerContract(context.Background(), req)
 		if err != nil || tValErr.GetResult().GetResult() || tValErr.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR {
 			t.Fatalf("TriggerContract validation error = (%+v, %v), want TransactionExtention(CONTRACT_VALIDATE_ERROR)", tValErr, err)
 		}
-		backend.constantErr = vm.ErrOutOfEnergy
-		wExeErr, err := wallet.TriggerConstantContract(context.Background(), req)
-		if err != nil || wExeErr.GetResult().GetResult() || wExeErr.GetResult().GetCode() != apipb.Return_CONTRACT_EXE_ERROR {
-			t.Fatalf("out-of-energy = (%+v, %v), want CONTRACT_EXE_ERROR", wExeErr, err)
+		// Real formatted production TVM error messages wrapping VM sentinels must map to CONTRACT_EXE_ERROR!
+		realVMOutOfEnergy := fmt.Errorf("Not enough energy for 'PUSH1' operation executing: curInvokeEnergyLimit[10], curOpEnergy[3], usedEnergy[8]: %w", vm.ErrOutOfEnergy)
+		realVMInvalidOp := fmt.Errorf("Invalid operation code: opCode[fe]: %w", vm.ErrInvalidOpCode)
+		for _, vmErr := range []error{realVMOutOfEnergy, realVMInvalidOp} {
+			backend.constantErr = vmErr
+			wExeErr, err := wallet.TriggerConstantContract(context.Background(), req)
+			if err != nil || wExeErr.GetResult().GetResult() || wExeErr.GetResult().GetCode() != apipb.Return_CONTRACT_EXE_ERROR {
+				t.Fatalf("constant(%v) = (%+v, %v), want CONTRACT_EXE_ERROR", vmErr, wExeErr, err)
+			}
+			backend.constantAtErr = vmErr
+			sExeErr, err := solid.TriggerConstantContract(context.Background(), req)
+			if err != nil || sExeErr.GetResult().GetResult() || sExeErr.GetResult().GetCode() != apipb.Return_CONTRACT_EXE_ERROR {
+				t.Fatalf("solidity(%v) = (%+v, %v), want CONTRACT_EXE_ERROR", vmErr, sExeErr, err)
+			}
+			backend.triggerErr = vmErr
+			tExeErr, err := wallet.TriggerContract(context.Background(), req)
+			if err != nil || tExeErr.GetResult().GetResult() || tExeErr.GetResult().GetCode() != apipb.Return_CONTRACT_EXE_ERROR {
+				t.Fatalf("TriggerContract(%v) = (%+v, %v), want CONTRACT_EXE_ERROR", vmErr, tExeErr, err)
+			}
+			backend.estimateErr = vmErr
+			eExeErr, err := wallet.EstimateEnergy(context.Background(), req)
+			if err != nil || eExeErr.GetResult().GetResult() || eExeErr.GetResult().GetCode() != apipb.Return_CONTRACT_EXE_ERROR {
+				t.Fatalf("EstimateEnergy(%v) = (%+v, %v), want CONTRACT_EXE_ERROR", vmErr, eExeErr, err)
+			}
 		}
-		backend.constantAtErr = vm.ErrOutOfEnergy
-		sExeErr, err := solid.TriggerConstantContract(context.Background(), req)
-		if err != nil || sExeErr.GetResult().GetResult() || sExeErr.GetResult().GetCode() != apipb.Return_CONTRACT_EXE_ERROR {
-			t.Fatalf("solidity out-of-energy = (%+v, %v), want CONTRACT_EXE_ERROR", sExeErr, err)
+
+		// Deployment simulation: Transaction is CreateSmartContract (ContractRet == DEFAULT on success),
+		// while Txid matches the original TriggerSmartContract capsule hash (RpcApiService.java:1516-1525)!
+		backend.constantErr = nil
+		backend.constantAtErr = nil
+		backend.triggerErr = nil
+		backend.estimateErr = nil
+		deployCreateTx, _ := tronapi.BuildTransaction(10, bytes.Repeat([]byte{0x55}, 32), 1700000000000,
+			corepb.Transaction_Contract_CreateSmartContract,
+			&contractpb.CreateSmartContract{
+				OwnerAddress: owner,
+				NewContract:  &contractpb.SmartContract{OriginAddress: owner, Bytecode: []byte{0x60, 0x00, 0x60, 0x00, 0xf3}},
+			}, 0)
+		deployCreateTx.Ret = []*corepb.Transaction_Result{{Ret: corepb.Transaction_Result_SUCESS}}
+		backend.constantResult = &tronapi.TriggerResult{
+			Result:      []byte{0x01},
+			EnergyUsed:  120,
+			Transaction: deployCreateTx,
 		}
-		backend.triggerErr = vm.ErrOutOfEnergy
-		tExeErr, err := wallet.TriggerContract(context.Background(), req)
-		if err != nil || tExeErr.GetResult().GetResult() || tExeErr.GetResult().GetCode() != apipb.Return_CONTRACT_EXE_ERROR {
-			t.Fatalf("TriggerContract out-of-energy = (%+v, %v), want TransactionExtention(CONTRACT_EXE_ERROR)", tExeErr, err)
+		deployTrigReq := &contractpb.TriggerSmartContract{
+			OwnerAddress: owner,
+			Data:         []byte{0x60, 0x00, 0x60, 0x00, 0xf3},
+		}
+		deployExt, err := wallet.TriggerConstantContract(context.Background(), deployTrigReq)
+		if err != nil || !deployExt.GetResult().GetResult() {
+			t.Fatalf("deploy TriggerConstantContract = (%+v, %v)", deployExt, err)
+		}
+		if deployExt.GetTransaction().GetRet()[0].GetContractRet() != corepb.Transaction_Result_DEFAULT {
+			t.Fatalf("successful simulation ContractRet = %v, want DEFAULT", deployExt.GetTransaction().GetRet()[0].GetContractRet())
+		}
+		// Compute expected TriggerSmartContract capsule hash using deployCreateTx's raw ref fields.
+		trigAny, _ := anypb.New(deployTrigReq)
+		wantTrigRaw := &corepb.TransactionRaw{
+			RefBlockBytes: deployCreateTx.RawData.RefBlockBytes,
+			RefBlockNum:   deployCreateTx.RawData.RefBlockNum,
+			RefBlockHash:  deployCreateTx.RawData.RefBlockHash,
+			Expiration:    deployCreateTx.RawData.Expiration,
+			Timestamp:     deployCreateTx.RawData.Timestamp,
+			FeeLimit:      deployCreateTx.RawData.FeeLimit,
+			Contract:      []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_TriggerSmartContract, Parameter: trigAny}},
+		}
+		wantTrigBytes, _ := proto.Marshal(wantTrigRaw)
+		wantTrigHash := common.Sha256(wantTrigBytes)
+		if !bytes.Equal(deployExt.GetTxid(), wantTrigHash[:]) {
+			t.Fatalf("deploy TriggerConstantContract Txid = %x, want TriggerSmartContract capsule hash %x", deployExt.GetTxid(), wantTrigHash[:])
+		}
+
+		// Canceled gRPC contexts must fail cleanly without reaching backend success on all 5 RPCs.
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		for _, tc := range []struct {
+			name string
+			call func() error
+		}{
+			{"Wallet.TriggerConstantContract", func() error { _, err := wallet.TriggerConstantContract(canceledCtx, req); return err }},
+			{"Wallet.TriggerContract", func() error { _, err := wallet.TriggerContract(canceledCtx, req); return err }},
+			{"Wallet.EstimateEnergy", func() error { _, err := wallet.EstimateEnergy(canceledCtx, req); return err }},
+			{"Solidity.TriggerConstantContract", func() error { _, err := solid.TriggerConstantContract(canceledCtx, req); return err }},
+			{"Solidity.EstimateEnergy", func() error { _, err := solid.EstimateEnergy(canceledCtx, req); return err }},
+		} {
+			if err := tc.call(); status.Code(err) != codes.Canceled {
+				t.Fatalf("%s with canceled ctx err = %v (code=%v), want Canceled", tc.name, err, status.Code(err))
+			}
 		}
 	})
 

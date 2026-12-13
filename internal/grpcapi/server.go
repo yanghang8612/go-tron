@@ -1580,11 +1580,34 @@ func triggerCallOptionsFromPB(in *contractpb.TriggerSmartContract, energyLimit i
 	}
 }
 
+func isVMExecutionError(err error) bool {
+	return errors.Is(err, vm.ErrExecutionReverted) ||
+		errors.Is(err, vm.ErrOutOfEnergy) ||
+		errors.Is(err, vm.ErrInvalidOpCode) ||
+		errors.Is(err, vm.ErrStackUnderflow) ||
+		errors.Is(err, vm.ErrStackOverflow) ||
+		errors.Is(err, vm.ErrInvalidJump) ||
+		errors.Is(err, vm.ErrOutOfMemory) ||
+		errors.Is(err, vm.ErrDepthExceeded) ||
+		errors.Is(err, vm.ErrJVMStackOverflow) ||
+		errors.Is(err, vm.ErrAlreadyTimeOut) ||
+		errors.Is(err, vm.ErrTransferFailed) ||
+		errors.Is(err, vm.ErrTokenTransferFailed) ||
+		errors.Is(err, vm.ErrEndowmentOutOfRange) ||
+		errors.Is(err, vm.ErrInvalidTokenIDTransfer) ||
+		errors.Is(err, vm.ErrInvalidCode) ||
+		errors.Is(err, vm.ErrContractCodeTooLarge) ||
+		errors.Is(err, vm.ErrPrecompiledContract) ||
+		errors.Is(err, vm.ErrWriteProtection) ||
+		errors.Is(err, vm.ErrReturnDataOutOfBounds) ||
+		errors.Is(err, vm.ErrPrecompileUnknown)
+}
+
 func constantCallErrorCode(err error) apipb.ReturnResponseCode {
 	if err == nil {
 		return apipb.Return_SUCCESS
 	}
-	if errors.Is(err, vm.ErrExecutionReverted) {
+	if isVMExecutionError(err) {
 		return apipb.Return_CONTRACT_EXE_ERROR
 	}
 	var coded interface{ ErrorCode() int }
@@ -1595,7 +1618,7 @@ func constantCallErrorCode(err error) apipb.ReturnResponseCode {
 	switch {
 	case strings.Contains(msg, "no contract") || strings.Contains(msg, "contract not found") ||
 		strings.Contains(msg, "not a valid smart contract") || strings.Contains(msg, "smart contract is not exist") ||
-		strings.Contains(msg, "at least one of") ||
+		strings.Contains(msg, "at least one of") || strings.Contains(msg, "owner_address") ||
 		strings.Contains(msg, "validate") || strings.Contains(msg, "must be non-negative") ||
 		strings.Contains(msg, "invalid") || strings.Contains(msg, "token_id") ||
 		strings.Contains(msg, "call_value") || strings.Contains(msg, "call_token_value") ||
@@ -1603,9 +1626,11 @@ func constantCallErrorCode(err error) apipb.ReturnResponseCode {
 		strings.Contains(msg, "empty initcode") || strings.Contains(msg, "contract address required"):
 		return apipb.Return_CONTRACT_VALIDATE_ERROR
 	case strings.Contains(msg, "revert") || strings.Contains(msg, "out of energy") ||
-		strings.Contains(msg, "out of gas") || strings.Contains(msg, "invalid opcode") ||
+		strings.Contains(msg, "not enough energy") || strings.Contains(msg, "out of gas") ||
+		strings.Contains(msg, "invalid opcode") || strings.Contains(msg, "invalid operation code") ||
 		strings.Contains(msg, "stack") || strings.Contains(msg, "contract execute") ||
-		strings.Contains(msg, "execution") || strings.Contains(msg, "tvm") || strings.Contains(msg, "evm"):
+		strings.Contains(msg, "execution") || strings.Contains(msg, "cpu timeout") ||
+		strings.Contains(msg, "already time out") || strings.Contains(msg, "tvm") || strings.Contains(msg, "evm"):
 		return apipb.Return_CONTRACT_EXE_ERROR
 	default:
 		return apipb.Return_OTHER_ERROR
@@ -1623,6 +1648,37 @@ func transactionHashBytes(tx *corepb.Transaction) []byte {
 	rawBytes, err := proto.Marshal(tx.RawData)
 	if err != nil {
 		return nil
+	}
+	h := common.Sha256(rawBytes)
+	return h[:]
+}
+
+// triggerCapsuleTxID computes the SHA-256 transaction ID of the original
+// TriggerSmartContract capsule sharing the simulated transaction's header/ref
+// fields (matching java-tron RpcApiService.java:1516-1525 for deployment calls).
+func triggerCapsuleTxID(in *contractpb.TriggerSmartContract, simTx *corepb.Transaction) []byte {
+	if in == nil || simTx == nil || simTx.RawData == nil {
+		return transactionHashBytes(simTx)
+	}
+	paramAny, err := anypb.New(in)
+	if err != nil {
+		return transactionHashBytes(simTx)
+	}
+	raw := &corepb.TransactionRaw{
+		RefBlockBytes: simTx.RawData.RefBlockBytes,
+		RefBlockNum:   simTx.RawData.RefBlockNum,
+		RefBlockHash:  simTx.RawData.RefBlockHash,
+		Expiration:    simTx.RawData.Expiration,
+		Timestamp:     simTx.RawData.Timestamp,
+		FeeLimit:      simTx.RawData.FeeLimit,
+		Contract: []*corepb.Transaction_Contract{{
+			Type:      corepb.Transaction_Contract_TriggerSmartContract,
+			Parameter: paramAny,
+		}},
+	}
+	rawBytes, err := proto.Marshal(raw)
+	if err != nil {
+		return transactionHashBytes(simTx)
 	}
 	h := common.Sha256(rawBytes)
 	return h[:]
@@ -1680,9 +1736,11 @@ func buildSimulatedTriggerTransaction(in *contractpb.TriggerSmartContract, headB
 		}}
 	} else {
 		tx.Ret = []*corepb.Transaction_Result{{
-			Ret:         corepb.Transaction_Result_SUCESS,
-			ContractRet: corepb.Transaction_Result_SUCCESS,
+			Ret: corepb.Transaction_Result_SUCESS,
 		}}
+	}
+	if len(in.GetContractAddress()) == 0 {
+		return tx, triggerCapsuleTxID(in, tx)
 	}
 	return tx, transactionHashBytes(tx)
 }
@@ -1713,7 +1771,11 @@ func buildTriggerConstantExtention(in *contractpb.TriggerSmartContract, headBloc
 	)
 	if result != nil && result.Transaction != nil {
 		simTx = result.Transaction
-		txid = transactionHashBytes(simTx)
+		if len(in.GetContractAddress()) == 0 {
+			txid = triggerCapsuleTxID(in, simTx)
+		} else {
+			txid = transactionHashBytes(simTx)
+		}
 	} else {
 		simTx, txid = buildSimulatedTriggerTransaction(in, headBlock, isRevert)
 	}
@@ -1747,13 +1809,19 @@ func buildTriggerConstantExtention(in *contractpb.TriggerSmartContract, headBloc
 }
 
 // TriggerContract builds a smart-contract trigger transaction (with simulation).
-func (s *Server) TriggerContract(_ context.Context, in *contractpb.TriggerSmartContract) (*apipb.TransactionExtention, error) {
+func (s *Server) TriggerContract(ctx context.Context, in *contractpb.TriggerSmartContract) (*apipb.TransactionExtention, error) {
 	if in == nil || len(in.OwnerAddress) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+		return &apipb.TransactionExtention{
+			Result: &apipb.Return{
+				Result:  false,
+				Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
+				Message: []byte("owner_address is required"),
+			},
+		}, nil
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	contract := common.BytesToAddress(in.ContractAddress)
-	tx, result, err := s.backend.BuildTriggerContractTransactionWithOptions(owner, contract, in.Data, 0, triggerCallOptionsFromPB(in, 0))
+	tx, result, err := s.backend.BuildTriggerContractTransactionWithOptionsContext(ctx, owner, contract, in.Data, 0, triggerCallOptionsFromPB(in, 0))
 	isRevert := isTriggerRevert(result, err)
 	if err != nil && !isRevert {
 		ext := &apipb.TransactionExtention{
@@ -1808,13 +1876,13 @@ func (s *Server) TriggerContract(_ context.Context, in *contractpb.TriggerSmartC
 }
 
 // TriggerConstantContract simulates a smart-contract call (read-only).
-func (s *Server) TriggerConstantContract(_ context.Context, in *contractpb.TriggerSmartContract) (*apipb.TransactionExtention, error) {
+func (s *Server) TriggerConstantContract(ctx context.Context, in *contractpb.TriggerSmartContract) (*apipb.TransactionExtention, error) {
 	if in == nil || len(in.OwnerAddress) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	contract := common.BytesToAddress(in.ContractAddress)
-	result, err := s.backend.TriggerConstantContractWithOptions(owner, contract, in.Data, triggerCallOptionsFromPB(in, 0))
+	result, err := s.backend.TriggerConstantContractWithOptionsContext(ctx, owner, contract, in.Data, triggerCallOptionsFromPB(in, 0))
 	var headBlock *types.Block
 	if result == nil || result.Transaction == nil {
 		headBlock = s.backend.CurrentBlock()
@@ -1823,13 +1891,13 @@ func (s *Server) TriggerConstantContract(_ context.Context, in *contractpb.Trigg
 }
 
 // EstimateEnergy estimates the energy required for a smart-contract call.
-func (s *Server) EstimateEnergy(_ context.Context, in *contractpb.TriggerSmartContract) (*apipb.EstimateEnergyMessage, error) {
+func (s *Server) EstimateEnergy(ctx context.Context, in *contractpb.TriggerSmartContract) (*apipb.EstimateEnergyMessage, error) {
 	if in == nil || len(in.OwnerAddress) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	contract := common.BytesToAddress(in.ContractAddress)
-	energy, err := s.backend.EstimateEnergyWithOptions(owner, contract, in.Data, triggerCallOptionsFromPB(in, 0))
+	energy, err := s.backend.EstimateEnergyWithOptionsContext(ctx, owner, contract, in.Data, triggerCallOptionsFromPB(in, 0))
 	if err != nil {
 		return &apipb.EstimateEnergyMessage{
 			Result:         &apipb.Return{Result: false, Code: constantCallErrorCode(err), Message: []byte(err.Error())},

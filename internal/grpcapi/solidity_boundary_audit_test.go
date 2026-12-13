@@ -12,7 +12,7 @@ import (
 
 func TestSolidityServerBackendCallsAreAudited(t *testing.T) {
 	expected := map[string][]string{
-		"EstimateEnergy":                     {"EstimateEnergyWithOptionsAt"},
+		"EstimateEnergy":                     {"EstimateEnergyWithOptionsAtContext"},
 		"GetAccount":                         {"GetAccountAt"},
 		"GetAccountById":                     {"GetAccountAt", "GetAccountByIdAt"},
 		"GetAssetIssueById":                  {"GetAssetIssueByIDAt"},
@@ -50,7 +50,7 @@ func TestSolidityServerBackendCallsAreAudited(t *testing.T) {
 		"GetTransactionInfoById":             {"GetTransactionInfoByID"},
 		"ListExchanges":                      {"ListExchangesAt"},
 		"ListWitnesses":                      {"ListWitnessesAt"},
-		"TriggerConstantContract":            {"TriggerConstantContractWithOptionsAt"},
+		"TriggerConstantContract":            {"TriggerConstantContractWithOptionsAtContext"},
 		"getSolidBlockByNumber":              {"GetBlockByNumber"},
 		"solidNum":                           {"SolidifiedBlockNum"},
 		"transactionWithinSolid":             {"GetTransactionBlockNumByID"},
@@ -64,7 +64,7 @@ func TestSolidityServerBackendCallsAreAudited(t *testing.T) {
 
 func TestSolidityServerArchiveCallsUseSolidBound(t *testing.T) {
 	expectedArchive := map[string][]string{
-		"EstimateEnergy":                     {"EstimateEnergyWithOptionsAt"},
+		"EstimateEnergy":                     {"EstimateEnergyWithOptionsAtContext"},
 		"GetAccount":                         {"GetAccountAt"},
 		"GetAccountById":                     {"GetAccountAt", "GetAccountByIdAt"},
 		"GetAssetIssueById":                  {"GetAssetIssueByIDAt"},
@@ -93,7 +93,7 @@ func TestSolidityServerArchiveCallsUseSolidBound(t *testing.T) {
 		"GetRewardInfo":                      {"GetRewardAt"},
 		"ListExchanges":                      {"ListExchangesAt"},
 		"ListWitnesses":                      {"ListWitnessesAt"},
-		"TriggerConstantContract":            {"TriggerConstantContractWithOptionsAt"},
+		"TriggerConstantContract":            {"TriggerConstantContractWithOptionsAtContext"},
 	}
 
 	file := parseGRPCAPISoliditySource(t)

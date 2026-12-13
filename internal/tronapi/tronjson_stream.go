@@ -33,7 +33,10 @@ const (
 // for bytes fields rendered as UTF-8 text when visible=true.
 func isVisibleNameStringField(fullName protoreflect.FullName) bool {
 	switch fullName {
-	case "protocol.Account.account_name",
+	case "protocol.Return.message",
+		"protocol.TransactionInfo.resMessage",
+		"protocol.Transaction.Contract.ContractName",
+		"protocol.Account.account_name",
 		"protocol.Account.asset_issued_name",
 		"protocol.Account.asset_issued_ID",
 		"protocol.Account.account_id",
@@ -81,6 +84,7 @@ type tronFieldPlan struct {
 	isAssetID     bool
 	isAccountName bool
 	isVisibleAddr bool
+	isLogAddr     bool
 	isBlockTxs    bool
 	mapKeyPlan    *tronFieldPlan
 	mapValPlan    *tronFieldPlan
@@ -118,7 +122,8 @@ func buildFieldPlan(fd protoreflect.FieldDescriptor, isBlock bool) tronFieldPlan
 	if kind == protoreflect.BytesKind {
 		p.isAssetID = fullName == "protocol.Account.asset_issued_ID"
 		p.isAccountName = isVisibleNameStringField(fullName)
-		p.isVisibleAddr = name == "address" || strings.HasSuffix(name, "_address") || name == "vote_address" || name == "approved_list"
+		p.isLogAddr = fullName == "protocol.TransactionInfo.Log.address"
+		p.isVisibleAddr = name == "address" || strings.HasSuffix(name, "_address") || name == "vote_address" || name == "approved_list" || name == "approvals"
 	} else if kind == protoreflect.MessageKind || kind == protoreflect.GroupKind {
 		p.isAny = fd.Message().FullName() == "google.protobuf.Any"
 		p.isBlockTxs = isBlock && p.isList && name == "transactions"
@@ -593,6 +598,16 @@ func (enc *tronEncoder) appendSingular(fp *tronFieldPlan, val protoreflect.Value
 		if enc.opts.visible {
 			if fp.isAccountName && utf8.Valid(b) {
 				enc.buf = appendJSONStringBytes(enc.buf, b)
+				return
+			}
+			if fp.isLogAddr && len(b) > 0 && len(b) <= 20 {
+				var addr common.Address
+				addr[0] = common.AddressPrefixMainnet
+				copy(addr[common.AddressLength-len(b):], b)
+				b58 := crypto.AddressToBase58(addr)
+				enc.buf = append(enc.buf, '"')
+				enc.buf = append(enc.buf, b58...)
+				enc.buf = append(enc.buf, '"')
 				return
 			}
 			if fp.isVisibleAddr && len(b) == 21 && b[0] == 0x41 {

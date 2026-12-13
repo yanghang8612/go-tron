@@ -122,8 +122,14 @@ func (opts tronJSON) marshalSingular(fd protoreflect.FieldDescriptor, val protor
 			if isVisibleNameStringField(fd.FullName()) && utf8.Valid(b) {
 				return string(b)
 			}
+			if fd.FullName() == "protocol.TransactionInfo.Log.address" && len(b) > 0 && len(b) <= 20 {
+				var addr common.Address
+				addr[0] = common.AddressPrefixMainnet
+				copy(addr[common.AddressLength-len(b):], b)
+				return crypto.AddressToBase58(addr)
+			}
 			name := string(fd.Name())
-			if len(b) == 21 && b[0] == 0x41 && (name == "address" || strings.HasSuffix(name, "_address") || name == "vote_address" || name == "approved_list") {
+			if len(b) == 21 && b[0] == 0x41 && (name == "address" || strings.HasSuffix(name, "_address") || name == "vote_address" || name == "approved_list" || name == "approvals") {
 				return crypto.AddressToBase58(common.BytesToAddress(b))
 			}
 		}

@@ -1,6 +1,7 @@
 package tronapi
 
 import (
+	"context"
 	"encoding/json"
 	"sort"
 
@@ -104,6 +105,7 @@ type ContractCallOptions struct {
 	CallTokenValue int64
 	FeeLimit       int64
 	EnergyLimit    int64
+	PermissionID   int32
 }
 
 // DeployContractOptions carries CreateSmartContract parameters including ABI
@@ -274,7 +276,9 @@ type Backend interface {
 	TriggerConstantContract(owner, contract common.Address, data []byte, energyLimit int64) (*TriggerResult, error)
 	TriggerConstantContractAt(owner, contract common.Address, data []byte, energyLimit int64, blockNum uint64) (*TriggerResult, error)
 	TriggerConstantContractWithOptions(owner, contract common.Address, data []byte, opts ContractCallOptions) (*TriggerResult, error)
+	TriggerConstantContractWithOptionsContext(ctx context.Context, owner, contract common.Address, data []byte, opts ContractCallOptions) (*TriggerResult, error)
 	TriggerConstantContractWithOptionsAt(owner, contract common.Address, data []byte, opts ContractCallOptions, blockNum uint64) (*TriggerResult, error)
+	TriggerConstantContractWithOptionsAtContext(ctx context.Context, owner, contract common.Address, data []byte, opts ContractCallOptions, blockNum uint64) (*TriggerResult, error)
 
 	// Transaction queries
 	GetTransactionByID(txHash common.Hash) (*corepb.Transaction, error)
@@ -295,10 +299,14 @@ type Backend interface {
 		feeLimit int64, callValue int64) (*corepb.Transaction, *TriggerResult, error)
 	BuildTriggerContractTransactionWithOptions(owner, contract common.Address, data []byte,
 		feeLimit int64, opts ContractCallOptions) (*corepb.Transaction, *TriggerResult, error)
+	BuildTriggerContractTransactionWithOptionsContext(ctx context.Context, owner, contract common.Address, data []byte,
+		feeLimit int64, opts ContractCallOptions) (*corepb.Transaction, *TriggerResult, error)
 	EstimateEnergy(owner, contract common.Address, data []byte) (int64, error)
 	EstimateEnergyAt(owner, contract common.Address, data []byte, blockNum uint64) (int64, error)
 	EstimateEnergyWithOptions(owner, contract common.Address, data []byte, opts ContractCallOptions) (int64, error)
+	EstimateEnergyWithOptionsContext(ctx context.Context, owner, contract common.Address, data []byte, opts ContractCallOptions) (int64, error)
 	EstimateEnergyWithOptionsAt(owner, contract common.Address, data []byte, opts ContractCallOptions, blockNum uint64) (int64, error)
+	EstimateEnergyWithOptionsAtContext(ctx context.Context, owner, contract common.Address, data []byte, opts ContractCallOptions, blockNum uint64) (int64, error)
 
 	// Resource & chain queries
 	GetAccountResource(addr common.Address) (*AccountResource, error)

@@ -630,23 +630,23 @@ func (s *SolidityServer) GetBrokerageInfo(_ context.Context, in *apipb.BytesMess
 
 // ── Contract execution ─────────────────────────────────────────────────────────
 
-func (s *SolidityServer) TriggerConstantContract(_ context.Context, in *contractpb.TriggerSmartContract) (*apipb.TransactionExtention, error) {
+func (s *SolidityServer) TriggerConstantContract(ctx context.Context, in *contractpb.TriggerSmartContract) (*apipb.TransactionExtention, error) {
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	contract := common.BytesToAddress(in.ContractAddress)
-	result, err := s.backend.TriggerConstantContractWithOptionsAt(owner, contract, in.Data, triggerCallOptionsFromPB(in, 0), s.solidNum())
+	result, err := s.backend.TriggerConstantContractWithOptionsAtContext(ctx, owner, contract, in.Data, triggerCallOptionsFromPB(in, 0), s.solidNum())
 	return buildTriggerConstantExtention(in, nil, result, err), nil
 }
 
-func (s *SolidityServer) EstimateEnergy(_ context.Context, in *contractpb.TriggerSmartContract) (*apipb.EstimateEnergyMessage, error) {
+func (s *SolidityServer) EstimateEnergy(ctx context.Context, in *contractpb.TriggerSmartContract) (*apipb.EstimateEnergyMessage, error) {
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	contract := common.BytesToAddress(in.ContractAddress)
-	energy, err := s.backend.EstimateEnergyWithOptionsAt(owner, contract, in.Data, triggerCallOptionsFromPB(in, 0), s.solidNum())
+	energy, err := s.backend.EstimateEnergyWithOptionsAtContext(ctx, owner, contract, in.Data, triggerCallOptionsFromPB(in, 0), s.solidNum())
 	if err != nil {
 		return &apipb.EstimateEnergyMessage{
 			Result: &apipb.Return{Result: false, Code: constantCallErrorCode(err), Message: []byte(err.Error())},

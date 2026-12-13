@@ -1,6 +1,7 @@
 package tronapi_test
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1080,6 +1081,13 @@ func (s *isolationStubBackend) TriggerConstantContractWithOptions(owner, contrac
 	return s.TriggerConstantContract(owner, contract, data, opts.EnergyLimit)
 }
 
+func (s *isolationStubBackend) TriggerConstantContractWithOptionsContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (*tronapi.TriggerResult, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return s.TriggerConstantContractWithOptions(owner, contract, data, opts)
+}
+
 func (s *isolationStubBackend) TriggerConstantContractAt(owner, contract common.Address, data []byte, energyLimit int64, blockNum uint64) (*tronapi.TriggerResult, error) {
 	s.constantAtBlock = blockNum
 	if s.constantAtErr != nil {
@@ -1092,6 +1100,13 @@ func (s *isolationStubBackend) TriggerConstantContractWithOptionsAt(owner, contr
 	return s.TriggerConstantContractAt(owner, contract, data, opts.EnergyLimit, blockNum)
 }
 
+func (s *isolationStubBackend) TriggerConstantContractWithOptionsAtContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (*tronapi.TriggerResult, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return s.TriggerConstantContractWithOptionsAt(owner, contract, data, opts, blockNum)
+}
+
 func (s *isolationStubBackend) EstimateEnergy(owner, contract common.Address, data []byte) (int64, error) {
 	s.liveEstimateCalls++
 	return 1, nil
@@ -1099,6 +1114,13 @@ func (s *isolationStubBackend) EstimateEnergy(owner, contract common.Address, da
 
 func (s *isolationStubBackend) EstimateEnergyWithOptions(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (int64, error) {
 	return s.EstimateEnergy(owner, contract, data)
+}
+
+func (s *isolationStubBackend) EstimateEnergyWithOptionsContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (int64, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	return s.EstimateEnergyWithOptions(owner, contract, data, opts)
 }
 
 func (s *isolationStubBackend) EstimateEnergyAt(owner, contract common.Address, data []byte, blockNum uint64) (int64, error) {
@@ -1111,6 +1133,13 @@ func (s *isolationStubBackend) EstimateEnergyAt(owner, contract common.Address, 
 
 func (s *isolationStubBackend) EstimateEnergyWithOptionsAt(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (int64, error) {
 	return s.EstimateEnergyAt(owner, contract, data, blockNum)
+}
+
+func (s *isolationStubBackend) EstimateEnergyWithOptionsAtContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (int64, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	return s.EstimateEnergyWithOptionsAt(owner, contract, data, opts, blockNum)
 }
 
 func (s *isolationStubBackend) GetAccountById(accountID []byte) (*types.Account, error) {

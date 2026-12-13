@@ -21,6 +21,7 @@ import (
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
+	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/types"
 	tcrypto "github.com/tronprotocol/go-tron/crypto"
 	"github.com/tronprotocol/go-tron/internal/jsonrpc"
@@ -294,7 +295,7 @@ func TestTronBackend_HistoricalTraceUsesFreshVersionPassCache(t *testing.T) {
 	// 1b. Force prefix replay path explicitly: delete blk1 canonical txinfos so
 	// tryTraceTransactionAsOfTxNum cannot jump, forcing TraceTransactionContext on blk1 tx 1
 	// to replay tx 0 (ExchangeTransactionContract) without inheriting poisoned v33!
-	if err := bc.db.Delete(append([]byte("tib-"), binary.BigEndian.AppendUint64(nil, 1)...)); err != nil {
+	if err := rawdb.DeleteTransactionInfosByBlock(bc.db, 1); err != nil {
 		t.Fatalf("delete blk1 txinfos to force prefix replay: %v", err)
 	}
 	hitsBeforePrefix := traceTxAsOfJumpHitsCounter.Snapshot().Count()
@@ -492,6 +493,106 @@ func TestTronBackend_GetBlockByHashAndLogsRejectStaleHashMapping(t *testing.T) {
 	if !bloomRange.hasBlock(1) {
 		t.Fatal("consistent retry should populate recentLogBloom for block B")
 	}
+
+	// (5c) Solidified block ignores odd headSeq (never retries or fails on live head mutation).
+	seedBlock(blkA, infoA)
+	intercept.onGet = nil
+	var oddSeq atomic.Uint64
+	oddSeq.Store(7) // odd = live head transition in progress
+	solidLogs, err := scanHotLogsAtBlockWithBloomSeq(context.Background(), cdb, 1, jsonrpc.LogFilter{BlockHash: &hashA}, nil, true, oddSeq.Load)
+	if err != nil || len(solidLogs) != 1 || solidLogs[0].Data != "0xaa" {
+		t.Fatalf("solidified scan with odd headSeq = (%+v, %v), want 1 block-A log", solidLogs, err)
+	}
+
+	// (5d) Unsolidified hash-pinned block A with persistent odd headSeq while A remains canonical
+	// MUST return a transient-inconsistency error (NEVER silently return nil, nil!).
+	if gotLogs, err := scanHotLogsAtBlockWithBloomSeq(context.Background(), cdb, 1, jsonrpc.LogFilter{BlockHash: &hashA}, nil, false, oddSeq.Load); err == nil || len(gotLogs) != 0 {
+		t.Fatalf("unsolidified pinned scan with persistent odd headSeq = (%+v, %v), want error", gotLogs, err)
+	}
+
+	// (5e) Same-timestamp A -> B2 canonical replacement with headSeq bump:
+	// blkB2 has the EXACT SAME timestamp (3000) and same sharedTx as blkA, differing only in
+	// parent hash and log payload! Pinned A returns empty (0, nil); range retries and returns B2.
+	blkB2 := makeSignedBlockForAuditTest(t, 1, 3000, tcommon.Hash{0x03}, witness, sharedTx)
+	hashB2 := blkB2.Hash()
+	infoB2 := &corepb.TransactionInfo{
+		Id:             sharedTxHash[:],
+		BlockNumber:    1,
+		BlockTimeStamp: blkB2.Timestamp(),
+		Log: []*corepb.TransactionInfo_Log{{
+			Address: emitter[1:],
+			Topics:  [][]byte{topic0[:]},
+			Data:    []byte{0xcc},
+		}},
+	}
+	var curSeq atomic.Uint64
+	curSeq.Store(2)
+	seedBlock(blkA, infoA)
+	swapped = false
+	intercept.onGet = func(_ []byte, fam rawdb.PhysicalKeyFamily) error {
+		if fam == rawdb.PhysicalKeyFamilyTransactionHistory && !swapped {
+			swapped = true
+			curSeq.Store(3) // enter transition
+			seedBlock(blkB2, infoB2)
+			curSeq.Store(4) // publish B2
+		}
+		return nil
+	}
+	pinnedSameTS, err := scanHotLogsAtBlockWithBloomSeq(context.Background(), cdb, 1, jsonrpc.LogFilter{BlockHash: &hashA}, nil, false, curSeq.Load)
+	if err != nil || len(pinnedSameTS) != 0 {
+		t.Fatalf("same-timestamp swap pinned A = (%+v, %v), want (empty, nil)", pinnedSameTS, err)
+	}
+	curSeq.Store(2)
+	seedBlock(blkA, infoA)
+	swapped = false
+	rangeSameTS, err := scanHotLogsAtBlockWithBloomSeq(context.Background(), cdb, 1, jsonrpc.LogFilter{}, nil, false, curSeq.Load)
+	if err != nil || len(rangeSameTS) != 1 || rangeSameTS[0].BlockHash != "0x"+hashB2.Hex() || rangeSameTS[0].Data != "0xcc" {
+		t.Fatalf("same-timestamp swap range = (%+v, %v), want consistent block B2 (0xcc)", rangeSameTS, err)
+	}
+
+	// (5f) Differing-tx-set A -> C replacement causing ValidateTransactionInfosForHashes mismatch:
+	// range retries and returns consistent block C; pinned A returns empty (0, nil).
+	otherTx := makeAnyContractTx(t, corepb.Transaction_Contract_TransferContract, &contractpb.TransferContract{
+		OwnerAddress: witness[:],
+		ToAddress:    emitter[:],
+		Amount:       999,
+	}, 3000, 60_000)
+	otherTxHash := types.NewTransactionFromPB(otherTx).Hash()
+	blkC := makeSignedBlockForAuditTest(t, 1, 3000, tcommon.Hash{0x04}, witness, otherTx)
+	hashC := blkC.Hash()
+	infoC := &corepb.TransactionInfo{
+		Id:             otherTxHash[:],
+		BlockNumber:    1,
+		BlockTimeStamp: blkC.Timestamp(),
+		Log: []*corepb.TransactionInfo_Log{{
+			Address: emitter[1:],
+			Topics:  [][]byte{topic0[:]},
+			Data:    []byte{0xdd},
+		}},
+	}
+	curSeq.Store(2)
+	seedBlock(blkA, infoA)
+	swapped = false
+	intercept.onGet = func(_ []byte, fam rawdb.PhysicalKeyFamily) error {
+		if fam == rawdb.PhysicalKeyFamilyTransactionHistory && !swapped {
+			swapped = true
+			curSeq.Store(3)
+			seedBlock(blkC, infoC)
+			curSeq.Store(4)
+		}
+		return nil
+	}
+	rangeDiffTx, err := scanHotLogsAtBlockWithBloomSeq(context.Background(), cdb, 1, jsonrpc.LogFilter{}, nil, false, curSeq.Load)
+	if err != nil || len(rangeDiffTx) != 1 || rangeDiffTx[0].BlockHash != "0x"+hashC.Hex() || rangeDiffTx[0].Data != "0xdd" {
+		t.Fatalf("differing-tx swap range = (%+v, %v), want consistent block C (0xdd)", rangeDiffTx, err)
+	}
+	curSeq.Store(2)
+	seedBlock(blkA, infoA)
+	swapped = false
+	pinnedDiffTx, err := scanHotLogsAtBlockWithBloomSeq(context.Background(), cdb, 1, jsonrpc.LogFilter{BlockHash: &hashA}, nil, false, curSeq.Load)
+	if err != nil || len(pinnedDiffTx) != 0 {
+		t.Fatalf("differing-tx swap pinned A = (%+v, %v), want (empty, nil)", pinnedDiffTx, err)
+	}
 }
 
 // CHAIN-23: headDynamicPropertiesEntryStrict skips redundant DP loads while seq1&1 != 0.
@@ -543,8 +644,8 @@ func TestTronBackend_HeadDPCacheSkipsLoadDuringOddSeq(t *testing.T) {
 	if err != nil || entry == nil || entry.dp == nil {
 		t.Fatalf("odd-seq fallback failed: entry=%+v err=%v", entry, err)
 	}
-	if oddKVReads > baselineKVReads {
-		t.Fatalf("odd-seq performed %d KVLatest reads (baseline single load = %d); redundant DP loads were not skipped", oddKVReads, baselineKVReads)
+	if oddKVReads != baselineKVReads {
+		t.Fatalf("odd-seq performed %d KVLatest reads (baseline single load = %d); want exact single fallback load", oddKVReads, baselineKVReads)
 	}
 	if cached := backend.headDPCache.Load(); cached != nil {
 		t.Fatalf("odd-seq fallback must not publish to headDPCache, got %+v", cached)
@@ -620,16 +721,39 @@ func TestTronBackend_NileKZGPrecompileAndMainnetControl(t *testing.T) {
 		t.Fatalf("Nile TraceCallContext(0x02000a) frame = %+v, want gasUsed=0xc350 (50000) output=0x%s", tr, wantKZGOutHex)
 	}
 
-	// Mainnet negative control: 0x02000a is NOT a precompile on Mainnet (0 energy, empty output).
+	// Nile negative control with allow_tvm_blob=0: 0x02000a is NOT active yet -> missing contract error.
+	nilePreBlobBackend, nbOwner := newContractAuditChain(t, &nileCfg, map[string]int64{"allow_tvm_blob": 0}, nil)
+	if _, err := nilePreBlobBackend.TriggerConstantContract(nbOwner, kzgAddr, kzgInput, 100_000); err == nil || !strings.Contains(err.Error(), "Smart contract is not exist") {
+		t.Fatalf("Nile allow_tvm_blob=0 TriggerConstantContract(0x02000a) err = %v, want 'Smart contract is not exist.'", err)
+	}
+
+	// Mainnet negative control: 0x02000a is NOT an active precompile on Mainnet:
+	// (a) direct TriggerConstantContract rejects as nonexistent contract (Java Wallet.java:3329-3331), and
+	// (b) a Mainnet wrapper contract STATICCALLing 0x02000a observes RETURNDATASIZE == 0 (not 64-byte KZG output).
+	wrapperAddr := testProcessorAddr(0x8e)
+	wrapperCode := []byte{
+		byte(vm.CALLDATASIZE), byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.CALLDATACOPY),
+		byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.CALLDATASIZE), byte(vm.PUSH1), 0x00,
+		byte(vm.PUSH3), 0x02, 0x00, 0x0a, byte(vm.GAS), byte(vm.STATICCALL), byte(vm.POP),
+		byte(vm.RETURNDATASIZE), byte(vm.PUSH1), 0x00, byte(vm.MSTORE),
+		byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+	}
 	mainnetCfg := *params.MainnetChainConfig
 	mainnetCfg.GenesisHash = tcommon.Hash{0x99}
-	mainnetBackend, mOwner := newContractAuditChain(t, &mainnetCfg, map[string]int64{"allow_tvm_blob": 1}, nil)
-	mRes, err := mainnetBackend.TriggerConstantContract(mOwner, kzgAddr, kzgInput, 100_000)
-	if err != nil {
-		t.Fatalf("Mainnet TriggerConstantContract(0x02000a): %v", err)
+	mainnetBackend, mOwner := newContractAuditChain(t, &mainnetCfg, map[string]int64{"allow_tvm_blob": 1}, func(owner tcommon.Address, sdb *state.StateDB, dp *state.DynamicProperties) {
+		sdb.CreateAccount(wrapperAddr, corepb.AccountType_Contract)
+		sdb.SetContract(wrapperAddr, &contractpb.SmartContract{OriginAddress: owner[:], ContractAddress: wrapperAddr[:]})
+		sdb.SetCode(wrapperAddr, wrapperCode)
+	})
+	if _, err := mainnetBackend.TriggerConstantContract(mOwner, kzgAddr, kzgInput, 100_000); err == nil || !strings.Contains(err.Error(), "Smart contract is not exist") {
+		t.Fatalf("Mainnet direct TriggerConstantContract(0x02000a) err = %v, want 'Smart contract is not exist.'", err)
 	}
-	if mRes.EnergyUsed != 0 || len(mRes.Result) != 0 {
-		t.Fatalf("Mainnet unexpectedly treated 0x02000a as KZG precompile: energy=%d len=%d", mRes.EnergyUsed, len(mRes.Result))
+	mWrapRes, err := mainnetBackend.TriggerConstantContract(mOwner, wrapperAddr, kzgInput, 100_000)
+	if err != nil {
+		t.Fatalf("Mainnet wrapper TriggerConstantContract(0x02000a): %v", err)
+	}
+	if len(mWrapRes.Result) != 32 || new(big.Int).SetBytes(mWrapRes.Result).Int64() != 0 {
+		t.Fatalf("Mainnet STATICCALL(0x02000a) returndatasize = %x, want 0", mWrapRes.Result)
 	}
 }
 
@@ -931,12 +1055,17 @@ func TestTronBackend_ContractCallOptionsValueAndTokenAndFeeLimit(t *testing.T) {
 	if err := bc.InsertBlock(blk2); err != nil {
 		t.Fatalf("InsertBlock(2): %v", err)
 	}
+	balBeforeSim, err := b.GetBalance(owner)
+	if err != nil {
+		t.Fatalf("GetBalance before simulation: %v", err)
+	}
 
 	opts := tronapi.ContractCallOptions{
 		CallValue:      12_345,
 		TokenID:        1000007,
 		CallTokenValue: 6789,
 		FeeLimit:       50_000_000,
+		PermissionID:   3,
 	}
 	res, err := b.TriggerConstantContractWithOptions(owner, contractAddr, nil, opts)
 	if err != nil {
@@ -952,10 +1081,13 @@ func TestTronBackend_ContractCallOptionsValueAndTokenAndFeeLimit(t *testing.T) {
 	if gotVal != 12_345 || gotTokID != 1000007 || gotTokVal != 6789 || gotSlot != 222 {
 		t.Fatalf("head got (val=%d, tokID=%d, tokVal=%d, slot=%d), want (12345, 1000007, 6789, 222)", gotVal, gotTokID, gotTokVal, gotSlot)
 	}
-	// Simulated transaction must carry full RefBlockBytes/RefBlockHash/Expiration/Ret.
+	// Simulated transaction must carry full RefBlockBytes/RefBlockHash/Expiration/PermissionId/Ret
+	// with ContractRet == DEFAULT on success (matching Java Wallet.callConstantContract).
 	if res.Transaction == nil || len(res.Transaction.GetRawData().GetRefBlockBytes()) != 2 ||
 		len(res.Transaction.GetRawData().GetRefBlockHash()) != 8 || res.Transaction.GetRawData().GetExpiration() <= 0 ||
-		len(res.Transaction.GetRet()) != 1 || res.Transaction.GetRet()[0].GetRet() != corepb.Transaction_Result_SUCESS {
+		len(res.Transaction.GetRet()) != 1 || res.Transaction.GetRet()[0].GetRet() != corepb.Transaction_Result_SUCESS ||
+		res.Transaction.GetRet()[0].GetContractRet() != corepb.Transaction_Result_DEFAULT ||
+		res.Transaction.GetRawData().GetContract()[0].GetPermissionId() != 3 {
 		t.Fatalf("TriggerConstantContract simulated tx incomplete: %+v", res.Transaction)
 	}
 
@@ -999,10 +1131,12 @@ func TestTronBackend_ContractCallOptionsValueAndTokenAndFeeLimit(t *testing.T) {
 	}
 
 	// State was not mutated by simulation!
-	balAfter, _ := b.GetBalance(owner)
-	balBeforeSim := int64(100_000_000_000) - 111 - 222
-	if balAfter > balBeforeSim {
-		t.Fatalf("simulation unexpectedly changed owner balance: got %d", balAfter)
+	balAfter, err := b.GetBalance(owner)
+	if err != nil {
+		t.Fatalf("GetBalance after simulation: %v", err)
+	}
+	if balAfter != balBeforeSim {
+		t.Fatalf("simulation unexpectedly changed owner balance: got %d, want exact %d", balAfter, balBeforeSim)
 	}
 }
 
@@ -1065,14 +1199,25 @@ func TestTronBackend_EstimateGasCreationEmptyCalldataAndCancel(t *testing.T) {
 		t.Fatalf("EstimateGasAtContext(contract, empty data, 0) = (%d, %v), want %d", fallbackGasHist, err, fallbackGas)
 	}
 
-	// (c) Plain transfer to EOA with empty calldata returns 0, AND validates Java TransferContract
-	// rules (self-transfer, insufficient balance, missing owner, new-account creation fee).
+	// (c) Plain transfer to EOA returns 0 when value > 0 (even with non-empty calldata) or
+	// empty calldata with existing sender, AND validates Java TransferContract rules
+	// (self-transfer, insufficient balance, missing owner even when value==0, new-account creation fee).
 	eoaGas, err := b.EstimateGasContext(context.Background(), &owner, &eoaAddr, nil, 100)
 	if err != nil || eoaGas != 0 {
 		t.Fatalf("EstimateGasContext(EOA) = (%d, %v), want (0, nil)", eoaGas, err)
 	}
+	eoaWithDataGas, err := b.EstimateGasContext(context.Background(), &owner, &eoaAddr, []byte{0xde, 0xad, 0xbe, 0xef}, 100)
+	if err != nil || eoaWithDataGas != 0 {
+		t.Fatalf("EstimateGasContext(EOA, data!=nil, value>0) = (%d, %v), want (0, nil)", eoaWithDataGas, err)
+	}
+	if _, err := b.EstimateGasContext(context.Background(), &owner, &eoaAddr, []byte{0xde, 0xad, 0xbe, 0xef}, 0); err == nil {
+		t.Fatal("EstimateGasContext(EOA, data!=nil, value==0) expected contract validation error")
+	}
 	if _, err := b.EstimateGasContext(context.Background(), &owner, &owner, nil, 100); err == nil {
 		t.Fatal("EstimateGasContext(self-transfer) expected error")
+	}
+	if _, err := b.EstimateGasContext(context.Background(), &owner, &owner, nil, 0); err == nil {
+		t.Fatal("EstimateGasContext(self-transfer, value==0) expected error")
 	}
 	if _, err := b.EstimateGasAtContext(context.Background(), &owner, &owner, nil, 100, 0); err == nil {
 		t.Fatal("EstimateGasAtContext(self-transfer) expected error")
@@ -1087,9 +1232,15 @@ func TestTronBackend_EstimateGasCreationEmptyCalldataAndCancel(t *testing.T) {
 	if _, err := b.EstimateGasContext(context.Background(), &missingOwner, &eoaAddr, nil, 100); err == nil {
 		t.Fatal("EstimateGasContext(missing sender) expected error")
 	}
+	if _, err := b.EstimateGasContext(context.Background(), &missingOwner, &eoaAddr, nil, 0); err == nil {
+		t.Fatal("EstimateGasContext(missing sender, value==0) expected error")
+	}
 	uncreatedTo := testProcessorAddr(0xf2)
 	if _, err := b.EstimateGasContext(context.Background(), &owner, &uncreatedTo, nil, 100_000_000_000); err == nil {
 		t.Fatal("EstimateGasContext(exact balance without new-account fee) expected error")
+	}
+	if _, err := b.EstimateGasAtContext(context.Background(), &owner, &uncreatedTo, nil, 100_000_000_000, 0); err == nil {
+		t.Fatal("EstimateGasAtContext(exact balance without new-account fee) expected error")
 	}
 
 	// (d) API-19: Canceled ctx returns context.Canceled immediately, and an active
@@ -1245,16 +1396,41 @@ func TestTronBackend_BuildTriggerContractTransactionValidationAndConstancy(t *te
 		t.Fatalf("selector first-byte collision in test setup: %x %x %x", getValSel, setValSel, badViewSel)
 	}
 
+	inlineOnlyContract := testProcessorAddr(0x8d)
+	corruptABIContract := testProcessorAddr(0x8f)
 	b, owner := newContractAuditChain(t, params.MainnetChainConfig, map[string]int64{
 		"create_new_account_fee_in_system_contract": 1_000_000,
 	}, func(owner tcommon.Address, sdb *state.StateDB, dp *state.DynamicProperties) {
+		// Dedicated AbiStore contract (matches java-tron AbiStore / Wallet.java:3165-3171).
 		sdb.CreateAccount(constContract, corepb.AccountType_Contract)
 		sdb.SetContract(constContract, &contractpb.SmartContract{
 			OriginAddress:   owner[:],
 			ContractAddress: constContract[:],
+		})
+		if err := sdb.WriteContractABI(constContract, abi); err != nil {
+			t.Fatalf("WriteContractABI: %v", err)
+		}
+		sdb.SetCode(constContract, code)
+
+		// Inline-ABI-only contract (no dedicated AbiStore entry): Java treats absent AbiStore as empty ABI (non-constant).
+		sdb.CreateAccount(inlineOnlyContract, corepb.AccountType_Contract)
+		sdb.SetContract(inlineOnlyContract, &contractpb.SmartContract{
+			OriginAddress:   owner[:],
+			ContractAddress: inlineOnlyContract[:],
 			Abi:             abi,
 		})
-		sdb.SetCode(constContract, code)
+		sdb.SetCode(inlineOnlyContract, code)
+
+		// Corrupt dedicated AbiStore row: must fail closed with ABI decode error.
+		sdb.CreateAccount(corruptABIContract, corepb.AccountType_Contract)
+		sdb.SetContract(corruptABIContract, &contractpb.SmartContract{
+			OriginAddress:   owner[:],
+			ContractAddress: corruptABIContract[:],
+		})
+		if err := sdb.SetAccountKV(corruptABIContract, kvdomains.ContractABI, []byte("abi"), []byte{0xff, 0xff, 0xff}); err != nil {
+			t.Fatalf("SetAccountKV corrupt abi: %v", err)
+		}
+		sdb.SetCode(corruptABIContract, code)
 	})
 
 	// (a) Missing contract fails validation.
@@ -1283,6 +1459,18 @@ func TestTronBackend_BuildTriggerContractTransactionValidationAndConstancy(t *te
 	// (c2) Reverting constant ABI method (`badView`) surfaces the simulation error!
 	if _, _, err := b.BuildTriggerContractTransaction(owner, constContract, badViewSel, 1_000_000, 0); err == nil {
 		t.Fatal("reverting constant ABI method should surface simulation error")
+	}
+
+	// (d) Inline-ABI-only contract (absent from dedicated AbiStore) is treated as non-constant
+	// (no simulation even for `badView` which would REVERT!).
+	txInline, simInline, err := b.BuildTriggerContractTransaction(owner, inlineOnlyContract, badViewSel, 1_000_000, 0)
+	if err != nil || txInline == nil || simInline != nil {
+		t.Fatalf("inline-only ABI BuildTriggerContractTransaction = (%v, %+v, %v), want (tx, nil, nil)", txInline != nil, simInline, err)
+	}
+
+	// (e) Corrupt dedicated AbiStore row fails closed with ABI decode error.
+	if _, _, err := b.BuildTriggerContractTransaction(owner, corruptABIContract, getValSel, 1_000_000, 0); err == nil || !strings.Contains(err.Error(), "abi") {
+		t.Fatalf("corrupt dedicated ABI row err = %v, want abi decode error", err)
 	}
 }
 
@@ -1682,12 +1870,29 @@ func TestTronBackend_GetLogsWireIdentityAndColdBlockTimestamp(t *testing.T) {
 	if _, err := memoMissing.toRPCLogContext(context.Background(), missingRow); err == nil || !strings.Contains(err.Error(), "block not found") {
 		t.Fatalf("missing block cold timestamp err = %v, want block not found", err)
 	}
-	// (4d) Corrupt raw block bytes in DB.
+	// (4d) Corrupt raw block bytes in DB (using rawdb.WriteBlockEncoded, no raw prefix literal).
 	corruptMem := ethrawdb.NewMemoryDatabase()
-	_ = corruptMem.Put(append([]byte("b-"), binary.BigEndian.AppendUint64(nil, 1)...), []byte{0xff, 0xff, 0xff})
+	if err := rawdb.WriteBlockEncoded(corruptMem, blk1, []byte{0xff, 0xff, 0xff}); err != nil {
+		t.Fatalf("WriteBlockEncoded corrupt: %v", err)
+	}
 	memoCorrupt := coldEventLogHexMemo{db: rawdb.NewChainDB(corruptMem, nil)}
 	if _, err := memoCorrupt.toRPCLogContext(context.Background(), coldRow); err == nil {
 		t.Fatal("corrupt block raw bytes expected decode error, got nil")
+	}
+	// (4e) All-zero row.BlockHash MUST fail closed (never bypass header-hash check).
+	zeroHashRow := coldRow
+	zeroHashRow.BlockHash = tcommon.Hash{}
+	memoZeroHash := coldEventLogHexMemo{db: bc.chaindb}
+	if _, err := memoZeroHash.toRPCLogContext(context.Background(), zeroHashRow); err == nil || !strings.Contains(err.Error(), "missing block hash") {
+		t.Fatalf("all-zero cold BlockHash err = %v, want missing block hash error", err)
+	}
+	// (4f) Warm-memo cached timestamp MUST still observe canceled ctx!
+	memoWarm := coldEventLogHexMemo{db: bc.chaindb}
+	if _, err := memoWarm.toRPCLogContext(context.Background(), coldRow); err != nil {
+		t.Fatalf("warm memo seed row: %v", err)
+	}
+	if _, err := memoWarm.toRPCLogContext(canceled, coldRow); !errors.Is(err, context.Canceled) {
+		t.Fatalf("warm memo canceled ctx err = %v, want context.Canceled", err)
 	}
 }
 
@@ -1746,13 +1951,29 @@ func TestTronBackend_TraceResolvedTransactionAvoidsDuplicateLookup(t *testing.T)
 	}, 3000, 60_000)
 	tvmTx.RawData.FeeLimit = 10_000_000
 	tvmTx.Ret = []*corepb.Transaction_Result{{ContractRet: corepb.Transaction_Result_SUCCESS}}
-	blk1 := makeSignedBlockForAuditTest(t, 1, 3000, bc.CurrentBlock().Hash(), witness, tvmTx)
+	// Include 50 transactions in blk1 (TVM tx at index 0 + 49 transfers) so full block-body
+	// protobuf decoding produces a clear, measurable allocation/read gap vs TraceResolvedTransactionContext.
+	txs := make([]*corepb.Transaction, 50)
+	txs[0] = tvmTx
+	for i := 1; i < len(txs); i++ {
+		txs[i] = makeAnyContractTx(t, corepb.Transaction_Contract_TransferContract, &contractpb.TransferContract{
+			OwnerAddress: owner[:],
+			ToAddress:    witness[:],
+			Amount:       int64(i),
+		}, 3000+int64(i), 60_000)
+	}
+	blk1 := makeSignedBlockForAuditTest(t, 1, 3000, bc.CurrentBlock().Hash(), witness, txs...)
 	if err := bc.InsertBlock(blk1); err != nil {
 		t.Fatalf("InsertBlock(1): %v", err)
 	}
 	txHash := types.NewTransactionFromPB(tvmTx).Hash()
 	tracerName := "callTracer"
 	cfg := &tracers.TraceConfig{Tracer: &tracerName}
+
+	// Warm caches (e.g. solidified header cache) before measuring both paths fairly.
+	if _, err := b.TraceTransactionContext(context.Background(), txHash, cfg); err != nil {
+		t.Fatalf("warm TraceTransactionContext: %v", err)
+	}
 
 	counted.resetCounts()
 	resUnres, err := b.TraceTransactionContext(context.Background(), txHash, cfg)
@@ -1776,10 +1997,681 @@ func TestTronBackend_TraceResolvedTransactionAvoidsDuplicateLookup(t *testing.T)
 	if resolvedBlockReads >= unresBlockReads {
 		t.Fatalf("block-body reads: TraceResolved=%d not fewer than TraceTransaction=%d", resolvedBlockReads, unresBlockReads)
 	}
+	// Verify skipped 50-tx protobuf block-body decode saves substantial allocations.
+	unresAllocs := testing.AllocsPerRun(5, func() {
+		if _, err := b.TraceTransactionContext(context.Background(), txHash, cfg); err != nil {
+			t.Fatalf("TraceTransactionContext alloc check: %v", err)
+		}
+	})
+	resolvedAllocs := testing.AllocsPerRun(5, func() {
+		if _, err := b.TraceResolvedTransactionContext(context.Background(), txHash, blk1, 0, cfg); err != nil {
+			t.Fatalf("TraceResolvedTransactionContext alloc check: %v", err)
+		}
+	})
+	if resolvedAllocs >= unresAllocs {
+		t.Fatalf("allocs/run: TraceResolved=%.1f not lower than TraceTransaction=%.1f (50-tx body decode not skipped?)", resolvedAllocs, unresAllocs)
+	}
 	j1, _ := json.Marshal(resUnres)
 	j2, _ := json.Marshal(resResolved)
 	if !bytes.Equal(j1, j2) {
 		t.Fatalf("trace output mismatch:\nunres:    %s\nresolved: %s", j1, j2)
+	}
+}
+
+// P1-02 + P2-02: headBlockAndStateRootStrict fails closed during persistent odd HeadStateSeq
+// (never returning a torn block/root pair), and openPinnedHeadSession serves consistent reads.
+func TestTronBackend_Round3HeadConsistencyAndPinnedSnapshots(t *testing.T) {
+	b, witness, _ := archiveBackend(t)
+	bc := b.chain
+	blk1 := buildTransferBlock(t, 1, 3000, bc.CurrentBlock().Hash(), witness, 100)
+	if err := bc.InsertBlock(blk1); err != nil {
+		t.Fatalf("InsertBlock(1): %v", err)
+	}
+
+	// Persistent odd HeadStateSeq must fail closed rather than returning a torn head/root pair.
+	bc.beginHeadStateTransition()
+	blk, root, err := b.headBlockAndStateRootStrict()
+	bc.endHeadStateTransition()
+	if err == nil || blk != nil || root != (tcommon.Hash{}) {
+		t.Fatalf("headBlockAndStateRootStrict during persistent odd seq = (%v, %x, %v), want error", blk != nil, root, err)
+	}
+
+	// Even seq succeeds and pins a consistent head session.
+	session, err := b.openPinnedHeadSession(context.Background())
+	if err != nil {
+		t.Fatalf("openPinnedHeadSession: %v", err)
+	}
+	if session.headBlock == nil || session.headBlock.Number() != 1 || session.headRoot == (tcommon.Hash{}) {
+		session.Close()
+		t.Fatalf("unexpected pinned head session: block=%v root=%x", session.headBlock, session.headRoot)
+	}
+	// Release the pinned session (which holds chainmu on non-snapshot memory DBs)
+	// before opening a separate pinned session via GetAccount.
+	session.Close()
+	if acc, err := b.GetAccount(witness); err != nil || acc == nil {
+		t.Fatalf("GetAccount via pinned head session = (%v, %v), want non-nil", acc, err)
+	}
+}
+
+// P1-04 + P2-03 + P2-06: Deployment simulation derives per-owner contract address from txHash||owner,
+// omitted fee_limit exposes Java's 100M constant energy default while fee_limit > max_fee_limit rejects,
+// and constant-call REVERT retains committed outer/succeeded-child logs while dropping reverted child logs.
+func TestTronBackend_Round3DeployAddressEnergyCapsAndRevertLogs(t *testing.T) {
+	owner2 := testProcessorAddr(0x09)
+	gasContract := testProcessorAddr(0x95)
+	outerRevertAddr := testProcessorAddr(0x96)
+	childRevertAddr := testProcessorAddr(0x97)
+	childOKAddr := testProcessorAddr(0x98)
+
+	// GAS; PUSH1 0; MSTORE; PUSH1 32; PUSH1 0; RETURN
+	gasCode := []byte{
+		byte(vm.GAS), byte(vm.PUSH1), 0x00, byte(vm.MSTORE),
+		byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+	}
+	// Child 1: LOG1(topic=0xbb), REVERT(0, 0)
+	childRevertCode := []byte{
+		byte(vm.PUSH1), 0xbb, byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.LOG1),
+		byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.REVERT),
+	}
+	// Child 2: LOG1(topic=0xcc), STOP
+	childOKCode := []byte{
+		byte(vm.PUSH1), 0xcc, byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.LOG1),
+		byte(vm.STOP),
+	}
+	// Outer: LOG1(0xaa), CALL(childRevert), CALL(childOK), REVERT(0, 4)
+	outerRevertCode := []byte{
+		byte(vm.PUSH1), 0xaa, byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.LOG1),
+		byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00,
+		byte(vm.PUSH20),
+	}
+	outerRevertCode = append(outerRevertCode, childRevertAddr[1:]...)
+	outerRevertCode = append(outerRevertCode,
+		byte(vm.PUSH2), 0x27, 0x10, byte(vm.CALL), byte(vm.POP),
+		byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00,
+		byte(vm.PUSH20),
+	)
+	outerRevertCode = append(outerRevertCode, childOKAddr[1:]...)
+	outerRevertCode = append(outerRevertCode,
+		byte(vm.PUSH2), 0x27, 0x10, byte(vm.CALL), byte(vm.POP),
+		byte(vm.PUSH1), 0x04, byte(vm.PUSH1), 0x00, byte(vm.REVERT),
+	)
+
+	b, owner1 := newContractAuditChain(t, params.MainnetChainConfig, map[string]int64{
+		"energy_fee":    420,
+		"max_fee_limit": 15_000_000_000, // 15e9 / 420 == 35_714_285 (< Java's 100_000_000 default!)
+	}, func(owner tcommon.Address, sdb *state.StateDB, dp *state.DynamicProperties) {
+		sdb.CreateAccount(owner2, corepb.AccountType_Normal)
+		sdb.AddBalance(owner2, 100_000_000_000)
+		for _, pair := range []struct {
+			addr tcommon.Address
+			code []byte
+		}{
+			{gasContract, gasCode},
+			{childRevertAddr, childRevertCode},
+			{childOKAddr, childOKCode},
+			{outerRevertAddr, outerRevertCode},
+		} {
+			sdb.CreateAccount(pair.addr, corepb.AccountType_Contract)
+			sdb.SetContract(pair.addr, &contractpb.SmartContract{OriginAddress: owner[:], ContractAddress: pair.addr[:]})
+			sdb.SetCode(pair.addr, pair.code)
+		}
+	})
+
+	// 1. P1-04: Deployment simulation ADDRESS matches generateSimulatedContractAddress(simTxHash, owner)
+	// and differs across distinct owners (never hardcoded all-zero address).
+	// Initcode: ADDRESS; PUSH1 0; MSTORE; PUSH1 32; PUSH1 0; RETURN
+	addrInitCode := []byte{
+		byte(vm.ADDRESS), byte(vm.PUSH1), 0x00, byte(vm.MSTORE),
+		byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+	}
+	dep1, err := b.TriggerConstantContractWithOptions(owner1, tcommon.Address{}, addrInitCode, tronapi.ContractCallOptions{})
+	if err != nil || len(dep1.Result) != 32 || dep1.Transaction == nil {
+		t.Fatalf("deploy sim owner1 = (%+v, %v)", dep1, err)
+	}
+	dep2, err := b.TriggerConstantContractWithOptions(owner2, tcommon.Address{}, addrInitCode, tronapi.ContractCallOptions{})
+	if err != nil || len(dep2.Result) != 32 || dep2.Transaction == nil {
+		t.Fatalf("deploy sim owner2 = (%+v, %v)", dep2, err)
+	}
+	gotAddr1 := dep1.Result[12:32]
+	gotAddr2 := dep2.Result[12:32]
+	wantAddr1 := generateSimulatedContractAddress(types.NewTransactionFromPB(dep1.Transaction).Hash(), owner1)
+	wantAddr2 := generateSimulatedContractAddress(types.NewTransactionFromPB(dep2.Transaction).Hash(), owner2)
+	if !bytes.Equal(gotAddr1, wantAddr1[1:]) || !bytes.Equal(gotAddr2, wantAddr2[1:]) {
+		t.Fatalf("deploy ADDRESS mismatch: got1=%x want1=%x, got2=%x want2=%x", gotAddr1, wantAddr1[1:], gotAddr2, wantAddr2[1:])
+	}
+	if bytes.Equal(gotAddr1, gotAddr2) || bytes.Equal(gotAddr1, make([]byte, 20)) {
+		t.Fatalf("deploy addresses must be non-zero and distinct per owner: addr1=%x addr2=%x", gotAddr1, gotAddr2)
+	}
+
+	// 2. P2-03: Omitted fee_limit exposes ~100,000,000 energy (NOT 35,714,285);
+	// explicit fee_limit caps execution; explicit fee_limit > max_fee_limit rejects!
+	resOmitted, err := b.TriggerConstantContractWithOptions(owner1, gasContract, nil, tronapi.ContractCallOptions{})
+	if err != nil || len(resOmitted.Result) != 32 {
+		t.Fatalf("omitted fee_limit GAS call = (%+v, %v)", resOmitted, err)
+	}
+	gotGasOmitted := new(big.Int).SetBytes(resOmitted.Result).Int64()
+	if gotGasOmitted < 99_999_000 || gotGasOmitted > maxConstantCallEnergyLimit {
+		t.Fatalf("omitted fee_limit GAS = %d, want near Java default 100,000,000 (not 35,714,285)", gotGasOmitted)
+	}
+	resExplicit, err := b.TriggerConstantContractWithOptions(owner1, gasContract, nil, tronapi.ContractCallOptions{FeeLimit: 420 * 1_000_000})
+	if err != nil || len(resExplicit.Result) != 32 {
+		t.Fatalf("explicit fee_limit GAS call = (%+v, %v)", resExplicit, err)
+	}
+	gotGasExplicit := new(big.Int).SetBytes(resExplicit.Result).Int64()
+	if gotGasExplicit < 999_000 || gotGasExplicit > 1_000_000 {
+		t.Fatalf("explicit fee_limit GAS = %d, want in [999000, 1000000]", gotGasExplicit)
+	}
+	if _, err := b.TriggerConstantContractWithOptions(owner1, gasContract, nil, tronapi.ContractCallOptions{FeeLimit: 15_000_000_001}); err == nil {
+		t.Fatal("explicit fee_limit > dp.MaxFeeLimit() must be rejected")
+	}
+
+	// 3. P2-06: Reverting constant call retains outer (0xaa) + succeeded child (0xcc) logs
+	// and drops reverted child (0xbb) log!
+	revRes, revErr := b.TriggerConstantContractWithOptions(owner1, outerRevertAddr, nil, tronapi.ContractCallOptions{})
+	if !errors.Is(revErr, vm.ErrExecutionReverted) || revRes == nil || !revRes.Reverted {
+		t.Fatalf("reverting constant call = (%+v, %v), want vm.ErrExecutionReverted", revRes, revErr)
+	}
+	if len(revRes.Logs) != 2 {
+		t.Fatalf("reverting constant call retained %d logs (%+v), want 2 ([0xaa, 0xcc])", len(revRes.Logs), revRes.Logs)
+	}
+	if len(revRes.Logs[0].GetTopics()) != 1 || revRes.Logs[0].GetTopics()[0][31] != 0xaa ||
+		len(revRes.Logs[1].GetTopics()) != 1 || revRes.Logs[1].GetTopics()[0][31] != 0xcc {
+		t.Fatalf("reverting constant call log topics = [%x, %x], want [0x..aa, 0x..cc]",
+			revRes.Logs[0].GetTopics(), revRes.Logs[1].GetTopics())
+	}
+}
+
+// P1-03 + P2-04: Historical EstimateEnergyAt fails closed on corrupt max_fee_limit,
+// attaches historical lazy DP loader across every probe's dp.Copy() (getChainParameter(3)),
+// runs STOP (used==0) cleanly through final retry, and retries transient vm.ErrAlreadyTimeOut
+// up to estimateEnergyMaxRetry while terminating immediately on expired ctx deadline.
+func TestTronBackend_Round3EstimateEnergyHistoricalLazyDPAndTimeoutRetries(t *testing.T) {
+	// Subtest 1 (P1-03 Counterexample A): corrupt 7-byte historical max_fee_limit fails closed.
+	t.Run("historical_corrupt_max_fee_limit_fails_closed", func(t *testing.T) {
+		stopAddr := testProcessorAddr(0x99)
+		witness := testProcessorAddr(2)
+		histCfg := *params.MainnetChainConfig
+		histCfg.HistoryEnabled = true
+		b, owner := newContractAuditChain(t, &histCfg, nil, func(owner tcommon.Address, sdb *state.StateDB, dp *state.DynamicProperties) {
+			sdb.CreateAccount(stopAddr, corepb.AccountType_Contract)
+			sdb.SetContract(stopAddr, &contractpb.SmartContract{OriginAddress: owner[:], ContractAddress: stopAddr[:]})
+			sdb.SetCode(stopAddr, []byte{byte(vm.STOP)})
+			// Corrupt max_fee_limit to 7 bytes (non-8-byte int64 encoding) at genesis.
+			if err := sdb.SystemKVPut(kvdomains.SystemDynamicProperty, []byte("max_fee_limit"), []byte{1, 2, 3, 4, 5, 6, 7}); err != nil {
+				t.Fatalf("SystemKVPut corrupt max_fee_limit: %v", err)
+			}
+		})
+		// Insert block 1 (still has corrupt max_fee_limit in historical snapshot 0/1).
+		blk1 := makeSignedBlockForAuditTest(t, 1, 3000, b.chain.CurrentBlock().Hash(), witness)
+		if err := b.chain.InsertBlock(blk1); err != nil {
+			t.Fatalf("InsertBlock(1): %v", err)
+		}
+		if _, err := b.EstimateEnergyAt(owner, stopAddr, nil, 0); err == nil {
+			t.Fatal("EstimateEnergyAt(0) with corrupt 7-byte historical max_fee_limit expected error, got nil")
+		}
+	})
+
+	// Subtest 2 (P1-03 Counterexample B): probe 2+ historical lazy DP load via getChainParameter(3).
+	t.Run("historical_probe_lazy_dp_loader_getChainParameter", func(t *testing.T) {
+		const histEnergyLimit = int64(77_777_777_777)
+		const headEnergyLimit = int64(99_999_999_999)
+		probeContract := testProcessorAddr(0x9a)
+		witness := testProcessorAddr(2)
+
+		// Bytecode:
+		// If GAS > 10_000_000 (Probe 1 at max_fee_limit ~35.7M energy): jump straight to STOP
+		//   (so Probe 1 NEVER populates total_energy_current_limit on dp!).
+		// Else (Probe 2 + binary-search probes with GAS <= 10_000_000):
+		//   call getChainParameter(3) (0x0100000b) and verify output == histEnergyLimit (77_777_777_777),
+		//   else REVERT!
+		var limitBytes [8]byte
+		binary.BigEndian.PutUint64(limitBytes[:], uint64(histEnergyLimit))
+		code := []byte{
+			byte(vm.PUSH4), 0x00, 0x98, 0x96, 0x80, // 10_000_000
+			byte(vm.GAS),
+			byte(vm.GT),
+			byte(vm.PUSH1), 0x00, // placeholder for stopDest at index 8
+			byte(vm.JUMPI),
+			// Probe 2+ branch: call 0x0100000b(3)
+			byte(vm.PUSH1), 0x03, byte(vm.PUSH1), 0x00, byte(vm.MSTORE),
+			byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00,
+			byte(vm.PUSH4), 0x01, 0x00, 0x00, 0x0b, byte(vm.GAS), byte(vm.STATICCALL), byte(vm.POP),
+			byte(vm.PUSH1), 0x20, byte(vm.MLOAD),
+			byte(vm.PUSH8),
+		}
+		code = append(code, limitBytes[:]...)
+		eqJumpIdx := len(code) + 2
+		code = append(code,
+			byte(vm.EQ),
+			byte(vm.PUSH1), 0x00, // placeholder for stopDest at eqJumpIdx
+			byte(vm.JUMPI),
+			byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.REVERT),
+		)
+		stopDest := byte(len(code))
+		code = append(code, byte(vm.JUMPDEST), byte(vm.STOP))
+		code[8] = stopDest
+		code[eqJumpIdx] = stopDest
+
+		histCfg := *params.MainnetChainConfig
+		histCfg.HistoryEnabled = true
+		b, owner := newContractAuditChain(t, &histCfg, map[string]int64{
+			"unfreeze_delay_days":        14, // activates cfg.StakingV2 (0x0100000b)
+			"total_energy_current_limit": histEnergyLimit,
+			"energy_fee":                 420,
+			"max_fee_limit":              15_000_000_000,
+			"maintenance_time_interval":  6000,
+			"next_maintenance_time":      6000,
+		}, func(owner tcommon.Address, sdb *state.StateDB, dp *state.DynamicProperties) {
+			sdb.CreateAccount(probeContract, corepb.AccountType_Contract)
+			sdb.SetContract(probeContract, &contractpb.SmartContract{OriginAddress: owner[:], ContractAddress: probeContract[:]})
+			sdb.SetCode(probeContract, code)
+			// Pending Proposal #1 approved by sole active witness executes at Block 2 maintenance (ts=6000),
+			// mutating total_energy_current_limit on head (block 2) while block 1 retains histEnergyLimit!
+			_ = sdb.WriteProposal(1, &rawdb.Proposal{
+				ID:             1,
+				Proposer:       witness,
+				Parameters:     map[int64]int64{19: headEnergyLimit},
+				ExpirationTime: 6000,
+				CreateTime:     0,
+				Approvals:      []tcommon.Address{witness},
+				State:          rawdb.ProposalStatePending,
+			})
+			_ = sdb.WriteProposalIndex([]int64{1})
+		})
+		bc := b.chain
+		blk1 := makeSignedBlockForAuditTest(t, 1, 3000, bc.CurrentBlock().Hash(), witness)
+		if err := bc.InsertBlock(blk1); err != nil {
+			t.Fatalf("InsertBlock(1): %v", err)
+		}
+		blk2 := makeSignedBlockForAuditTest(t, 2, 6000, blk1.Hash(), witness)
+		if err := bc.InsertBlock(blk2); err != nil {
+			t.Fatalf("InsertBlock(2): %v", err)
+		}
+		// Sanity check: head (block 2) MUST have headEnergyLimit so reading head would fail!
+		headDP, err := b.headDynamicPropertiesStrict()
+		if err != nil || headDP.TotalEnergyCurrentLimit() != headEnergyLimit {
+			t.Fatalf("head TotalEnergyCurrentLimit = %d (err=%v), want %d after maintenance", headDP.TotalEnergyCurrentLimit(), err, headEnergyLimit)
+		}
+
+		est, err := b.EstimateEnergyAt(owner, probeContract, nil, 1)
+		if err != nil {
+			t.Fatalf("EstimateEnergyAt(1) failed (historical lazy DP loader missing on probe 2+?): %v", err)
+		}
+		// Without historical lazy DP loader, probe 2+ would REVERT for all GAS <= 10M, pushing est > 10M!
+		if est <= 0 || est > 10_000 {
+			t.Fatalf("EstimateEnergyAt(1) = %d, want in (0, 10000] (got wrong historical total_energy_current_limit?)", est)
+		}
+	})
+
+	// Subtest 3 (P2-04): STOP (used==0) + transient vm.ErrAlreadyTimeOut retry vs expired ctx deadline.
+	t.Run("stop_zero_and_transient_timeout_retries", func(t *testing.T) {
+		stopAddr := testProcessorAddr(0x9b)
+		sloadAddr := testProcessorAddr(0x9c)
+		// SLOAD(0); POP; STOP
+		sloadCode := []byte{byte(vm.PUSH1), 0x00, byte(vm.SLOAD), byte(vm.POP), byte(vm.STOP)}
+
+		mem := ethrawdb.NewMemoryDatabase()
+		intercept := &auditInterceptKV{Database: mem}
+		sdb := state.NewDatabase(intercept)
+		owner := testProcessorAddr(1)
+		witness := testProcessorAddr(2)
+		genesis := &params.Genesis{
+			Config:    params.MainnetChainConfig,
+			Timestamp: 0,
+			Accounts:  []params.GenesisAccount{{Address: owner, Balance: 100_000_000_000}},
+			Witnesses: []params.GenesisWitness{{Address: witness, VoteCount: 100}},
+			DynamicProperties: map[string]int64{
+				"allow_creation_of_contracts": 1,
+				"energy_fee":                  420,
+				"max_fee_limit":               15_000_000_000,
+			},
+		}
+		_, gHash, err := SetupGenesisBlock(intercept, genesis)
+		if err != nil {
+			t.Fatalf("SetupGenesisBlock: %v", err)
+		}
+		gRoot := rawdb.ReadGenesisStateRoot(intercept)
+		st, err := state.New(gRoot, sdb)
+		if err != nil {
+			t.Fatalf("state.New: %v", err)
+		}
+		for _, pair := range []struct {
+			addr tcommon.Address
+			code []byte
+		}{
+			{stopAddr, []byte{byte(vm.STOP)}},
+			{sloadAddr, sloadCode},
+		} {
+			st.CreateAccount(pair.addr, corepb.AccountType_Contract)
+			st.SetContract(pair.addr, &contractpb.SmartContract{OriginAddress: owner[:], ContractAddress: pair.addr[:]})
+			st.SetCode(pair.addr, pair.code)
+		}
+		st.SetState(sloadAddr, tcommon.Hash{}, tcommon.BytesToHash([]byte{0x01}))
+		newRoot, err := commitGenesisFixture(t, intercept, st)
+		if err != nil {
+			t.Fatalf("commitGenesisFixture: %v", err)
+		}
+		rawdb.WriteGenesisStateRoot(intercept, newRoot)
+		rawdb.WriteBlockStateRoot(intercept, gHash, newRoot)
+		bc, err := NewBlockChain(intercept, sdb, params.MainnetChainConfig)
+		if err != nil {
+			t.Fatalf("NewBlockChain: %v", err)
+		}
+		defer bc.Close()
+		b := NewTronBackend(bc, nil)
+
+		// (a) STOP contract (used == 0) succeeds cleanly through final retry and returns 0.
+		if estStop, err := b.EstimateEnergy(owner, stopAddr, nil); err != nil || estStop != 0 {
+			t.Fatalf("EstimateEnergy(STOP) = (%d, %v), want (0, nil)", estStop, err)
+		}
+
+		isSloadStorageKey := func(key []byte, fam rawdb.PhysicalKeyFamily) bool {
+			return fam == rawdb.PhysicalKeyFamilyKVLatest &&
+				bytes.Contains(key, sloadAddr[1:]) &&
+				!bytes.Contains(key, []byte("meta"))
+		}
+
+		// (b) Single transient TVM timeout on probe 1's SLOAD retries and succeeds!
+		b.constantCallTimeout = 15 * time.Millisecond
+		var sloadReads atomic.Int64
+		intercept.onGet = func(key []byte, fam rawdb.PhysicalKeyFamily) error {
+			if isSloadStorageKey(key, fam) {
+				if sloadReads.Add(1) == 1 {
+					time.Sleep(35 * time.Millisecond) // trigger vm.ErrAlreadyTimeOut on attempt 1 only
+				}
+			}
+			return nil
+		}
+		estRecovered, err := b.EstimateEnergy(owner, sloadAddr, nil)
+		if err != nil || estRecovered <= 0 {
+			t.Fatalf("single transient timeout EstimateEnergy = (%d, %v), want (>0, nil)", estRecovered, err)
+		}
+		if sloadReads.Load() < 2 {
+			t.Fatalf("expected retry after transient timeout, saw only %d storage reads", sloadReads.Load())
+		}
+
+		// (c) Persistent timeouts exhaust estimateEnergyMaxRetry (3 retries = 4 total attempts).
+		var exhaustReads atomic.Int64
+		intercept.onGet = func(key []byte, fam rawdb.PhysicalKeyFamily) error {
+			if isSloadStorageKey(key, fam) {
+				exhaustReads.Add(1)
+				time.Sleep(35 * time.Millisecond)
+			}
+			return nil
+		}
+		if _, err := b.EstimateEnergy(owner, sloadAddr, nil); !errors.Is(err, vm.ErrAlreadyTimeOut) {
+			t.Fatalf("exhausted timeout EstimateEnergy err = %v, want vm.ErrAlreadyTimeOut", err)
+		}
+		if got := exhaustReads.Load(); got != estimateEnergyMaxRetry+1 {
+			t.Fatalf("exhausted retries read count = %d, want %d (1 initial + %d retries)", got, estimateEnergyMaxRetry+1, estimateEnergyMaxRetry)
+		}
+
+		// (d) Expired caller ctx.Deadline() MUST NOT retry — terminates immediately after 1 attempt!
+		var dlReads atomic.Int64
+		intercept.onGet = func(key []byte, fam rawdb.PhysicalKeyFamily) error {
+			if isSloadStorageKey(key, fam) {
+				dlReads.Add(1)
+				time.Sleep(35 * time.Millisecond)
+			}
+			return nil
+		}
+		dlCtx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+		defer cancel()
+		_, dlErr := b.EstimateEnergyWithOptionsContext(dlCtx, owner, sloadAddr, nil, tronapi.ContractCallOptions{})
+		if !errors.Is(dlErr, context.DeadlineExceeded) {
+			t.Fatalf("expired ctx deadline EstimateEnergy err = %v, want context.DeadlineExceeded", dlErr)
+		}
+		if got := dlReads.Load(); got != 1 {
+			t.Fatalf("expired ctx deadline unexpectedly retried: reads=%d, want 1", got)
+		}
+	})
+}
+
+// P1-06 + P2-02: Historical EstimateGasAtContext enforces historical create_new_account_fee,
+// and injected state DB read errors propagate through EstimateGasContext & TraceCallContext.
+func TestTronBackend_Round3HistoricalEOACreateFeeAndStateErrors(t *testing.T) {
+	// 1. Historical create_new_account_fee_in_system_contract enforcement after head changes it to 0.
+	witness := testProcessorAddr(2)
+	uncreatedTo := testProcessorAddr(0xf3)
+	histCfg := *params.MainnetChainConfig
+	histCfg.HistoryEnabled = true
+	b, owner := newContractAuditChain(t, &histCfg, map[string]int64{
+		"create_new_account_fee_in_system_contract": 1_000_000,
+		"maintenance_time_interval":                 6000,
+		"next_maintenance_time":                     6000,
+	}, func(owner tcommon.Address, sdb *state.StateDB, dp *state.DynamicProperties) {
+		// Pending Proposal #1 lowers create_new_account_fee_in_system_contract (param 7) to 0
+		// at Block 2 maintenance (ts=6000), while Block 1 retains historical fee 1_000_000.
+		_ = sdb.WriteProposal(1, &rawdb.Proposal{
+			ID:             1,
+			Proposer:       witness,
+			Parameters:     map[int64]int64{7: 0},
+			ExpirationTime: 6000,
+			CreateTime:     0,
+			Approvals:      []tcommon.Address{witness},
+			State:          rawdb.ProposalStatePending,
+		})
+		_ = sdb.WriteProposalIndex([]int64{1})
+	})
+	bc := b.chain
+	blk1 := makeSignedBlockForAuditTest(t, 1, 3000, bc.CurrentBlock().Hash(), witness)
+	if err := bc.InsertBlock(blk1); err != nil {
+		t.Fatalf("InsertBlock(1): %v", err)
+	}
+	blk2 := makeSignedBlockForAuditTest(t, 2, 6000, blk1.Hash(), witness)
+	if err := bc.InsertBlock(blk2); err != nil {
+		t.Fatalf("InsertBlock(2): %v", err)
+	}
+	// At head (block 2, fee == 0), transferring exact balance succeeds; at block 1 (fee == 1_000_000), MUST reject!
+	if gasHead, err := b.EstimateGasContext(context.Background(), &owner, &uncreatedTo, nil, 100_000_000_000); err != nil || gasHead != 0 {
+		t.Fatalf("head EstimateGasContext(fee=0) = (%d, %v), want (0, nil)", gasHead, err)
+	}
+	if _, err := b.EstimateGasAtContext(context.Background(), &owner, &uncreatedTo, nil, 100_000_000_000, 1); err == nil {
+		t.Fatal("historical EstimateGasAtContext(block 1, fee=1_000_000) expected insufficient-balance error")
+	}
+
+	// 2. Injected DB read errors propagate in EstimateGasContext and TraceCallContext (never silently succeed).
+	sloadAddr := testProcessorAddr(0x9d)
+	sloadCode := []byte{byte(vm.PUSH1), 0x00, byte(vm.SLOAD), byte(vm.PUSH1), 0x00, byte(vm.MSTORE), byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN)}
+	mem := ethrawdb.NewMemoryDatabase()
+	intercept := &auditInterceptKV{Database: mem}
+	sdb := state.NewDatabase(intercept)
+	genesis := &params.Genesis{
+		Config:    params.MainnetChainConfig,
+		Timestamp: 0,
+		Accounts:  []params.GenesisAccount{{Address: owner, Balance: 100_000_000_000}},
+		Witnesses: []params.GenesisWitness{{Address: witness, VoteCount: 100}},
+		DynamicProperties: map[string]int64{
+			"allow_creation_of_contracts": 1,
+			"energy_fee":                  420,
+			"max_fee_limit":               15_000_000_000,
+		},
+	}
+	_, gHash, err := SetupGenesisBlock(intercept, genesis)
+	if err != nil {
+		t.Fatalf("SetupGenesisBlock: %v", err)
+	}
+	gRoot := rawdb.ReadGenesisStateRoot(intercept)
+	st, err := state.New(gRoot, sdb)
+	if err != nil {
+		t.Fatalf("state.New: %v", err)
+	}
+	st.CreateAccount(sloadAddr, corepb.AccountType_Contract)
+	st.SetContract(sloadAddr, &contractpb.SmartContract{OriginAddress: owner[:], ContractAddress: sloadAddr[:]})
+	st.SetCode(sloadAddr, sloadCode)
+	st.SetState(sloadAddr, tcommon.Hash{}, tcommon.BytesToHash([]byte{0x42}))
+	newRoot, err := commitGenesisFixture(t, intercept, st)
+	if err != nil {
+		t.Fatalf("commitGenesisFixture: %v", err)
+	}
+	rawdb.WriteGenesisStateRoot(intercept, newRoot)
+	rawdb.WriteBlockStateRoot(intercept, gHash, newRoot)
+	bcErr, err := NewBlockChain(intercept, sdb, params.MainnetChainConfig)
+	if err != nil {
+		t.Fatalf("NewBlockChain: %v", err)
+	}
+	defer bcErr.Close()
+	errBackend := NewTronBackend(bcErr, nil)
+
+	sentinelErr := errors.New("injected state DB read error")
+	// (2a) Account read failure during EstimateGasContext propagates error (never returns 0, nil).
+	intercept.onGet = func(_ []byte, fam rawdb.PhysicalKeyFamily) error {
+		if fam == rawdb.PhysicalKeyFamilyAccountLatest {
+			return sentinelErr
+		}
+		return nil
+	}
+	if _, err := errBackend.EstimateGasContext(context.Background(), &owner, &sloadAddr, nil, 0); !errors.Is(err, sentinelErr) {
+		t.Fatalf("EstimateGasContext account DB error = %v, want %v", err, sentinelErr)
+	}
+
+	// (2b) Storage read failure during TraceCallContext propagates sticky statedb.Error()!
+	intercept.onGet = func(key []byte, fam rawdb.PhysicalKeyFamily) error {
+		if fam == rawdb.PhysicalKeyFamilyKVLatest && bytes.Contains(key, sloadAddr[1:]) {
+			return sentinelErr
+		}
+		return nil
+	}
+	callTracer := "callTracer"
+	if _, err := errBackend.TraceCallContext(context.Background(), &owner, &sloadAddr, nil, 0, nil, &tracers.TraceConfig{Tracer: &callTracer}); !errors.Is(err, sentinelErr) {
+		t.Fatalf("TraceCallContext storage DB error = %v, want %v", err, sentinelErr)
+	}
+}
+
+// P2-09 + P2-10: TRC10 public free-asset-net usage decays on read without mutating DB,
+// legacy FreeAssetNetUsage ignores keys absent from pb.Asset, asset pagination sorts by UTF-8 name,
+// and pagination caps limit at Java's 1000 maximum.
+func TestTronBackend_Round3TRC10PublicNetRecoveryLegacyKeysAndJavaPagination(t *testing.T) {
+	b, witness, _ := archiveBackend(t)
+	bc := b.chain
+	issuer := testCoreAddr(0x71)
+	legacyUser := testCoreAddr(0x72)
+
+	commitHeadStateForBackendTest(t, bc, func(sdb *state.StateDB) {
+		dp, err := state.LoadDynamicPropertiesStrict(bc.db, sdb)
+		if err != nil {
+			t.Fatalf("LoadDynamicPropertiesStrict: %v", err)
+		}
+		dp.SetAllowSameTokenName(false) // exercise legacy FreeAssetNetUsage recovery path
+		dp.SetAllowHardenResourceCalculation(true)
+		dp.SetTokenIdNum(1000051)
+		if err := dp.FlushRooted(sdb); err != nil {
+			t.Fatalf("FlushRooted: %v", err)
+		}
+
+		// Issue ZETA (ID 1000050) BEFORE ALPHA (ID 1000051) so ID order != Java UTF-8 name order!
+		zeta := &contractpb.AssetIssueContract{
+			Id:                      "1000050",
+			OwnerAddress:            issuer[:],
+			Name:                    []byte("ZETA"),
+			TotalSupply:             1_000_000,
+			FreeAssetNetLimit:       5000,
+			PublicFreeAssetNetLimit: 2000,
+			PublicFreeAssetNetUsage: 500,
+			PublicLatestFreeNetTime: 10,
+		}
+		alpha := &contractpb.AssetIssueContract{
+			Id:                      "1000051",
+			OwnerAddress:            issuer[:],
+			Name:                    []byte("ALPHA"),
+			TotalSupply:             1_000_000,
+			FreeAssetNetLimit:       5000,
+			PublicFreeAssetNetLimit: 2000,
+			PublicFreeAssetNetUsage: 250,
+			PublicLatestFreeNetTime: 10,
+		}
+		_ = sdb.WriteAssetIssue(1000050, zeta)
+		_ = sdb.WriteAssetIssueByName([]byte("ZETA"), zeta)
+		_ = sdb.WriteAssetIssue(1000051, alpha)
+		_ = sdb.WriteAssetIssueByName([]byte("ALPHA"), alpha)
+		_ = sdb.WriteAssetOwnerIndex(issuer[:], 1000050)
+
+		// Legacy user with pb.Asset containing ONLY "ZETA", while FreeAssetNetUsage ALSO has
+		// an orphan key "ORPHAN_USAGE" absent from pb.Asset (BandwidthProcessor.java:57-64 skips it).
+		sdb.CreateAccount(legacyUser, corepb.AccountType_Normal)
+		sdb.SetTRC10BalanceByName(legacyUser, []byte("ZETA"), 100)
+		sdb.SetFreeAssetNetUsage(legacyUser, "ZETA", 300)
+		sdb.SetFreeAssetNetUsage(legacyUser, "ORPHAN_USAGE", 777)
+		sdb.SetLatestAssetOperationTime(legacyUser, "ZETA", 10)
+		sdb.SetLatestAssetOperationTime(legacyUser, "ORPHAN_USAGE", 10)
+
+		// Seed 1005 proposals to verify maxJavaPaginationLimit (1000).
+		ids := make([]int64, 1005)
+		for i := range ids {
+			id := int64(i + 1)
+			ids[i] = id
+			_ = sdb.WriteProposal(id, &rawdb.Proposal{ID: id})
+		}
+		_ = sdb.WriteProposalIndex(ids)
+	})
+
+	// Block 1 at slot 10 (ts = 30_000 ms).
+	blk1 := buildTransferBlock(t, 1, 30_000, bc.CurrentBlock().Hash(), witness, 100)
+	if err := bc.InsertBlock(blk1); err != nil {
+		t.Fatalf("InsertBlock(1): %v", err)
+	}
+	// Block 2 past full 24h window (slot 30_010) using empty signed block (no tx expiration constraint).
+	blk2 := makeSignedBlockForAuditTest(t, 2, 30_000+30_000*3000, blk1.Hash(), witness)
+	if err := bc.InsertBlock(blk2); err != nil {
+		t.Fatalf("InsertBlock(2): %v", err)
+	}
+
+	// 1. Head asset queries decay PublicFreeAssetNetUsage to 0, while historical At(1) returns 500.
+	byIDHead, err := b.GetAssetIssueByID(1000050)
+	if err != nil || byIDHead == nil || byIDHead.PublicFreeAssetNetUsage != 0 {
+		t.Fatalf("head GetAssetIssueByID(1000050) = (%+v, %v), want PublicFreeAssetNetUsage=0", byIDHead, err)
+	}
+	byIDAt1, err := b.GetAssetIssueByIDAt(1000050, 1)
+	if err != nil || byIDAt1 == nil || byIDAt1.PublicFreeAssetNetUsage != 500 {
+		t.Fatalf("historical GetAssetIssueByIDAt(1000050, 1) = (%+v, %v), want PublicFreeAssetNetUsage=500", byIDAt1, err)
+	}
+	byNameHead, err := b.GetAssetIssueByName([]byte("ZETA"))
+	if err != nil || byNameHead == nil || byNameHead.PublicFreeAssetNetUsage != 0 {
+		t.Fatalf("head GetAssetIssueByName(ZETA) = (%+v, %v), want PublicFreeAssetNetUsage=0", byNameHead, err)
+	}
+	byAcctHead, err := b.GetAssetIssueByAccount(issuer)
+	if err != nil || byAcctHead == nil || byAcctHead.PublicFreeAssetNetUsage != 0 {
+		t.Fatalf("head GetAssetIssueByAccount = (%+v, %v), want decayed usage == 0", byAcctHead, err)
+	}
+	byAcctAt1, err := b.GetAssetIssueByAccountAt(issuer, 1)
+	if err != nil || byAcctAt1 == nil || byAcctAt1.PublicFreeAssetNetUsage != 500 {
+		t.Fatalf("historical GetAssetIssueByAccountAt(1) = (%+v, %v), want usage == 500", byAcctAt1, err)
+	}
+	// Verify DB stored asset was NOT mutated!
+	sdbCheck, err := bc.openCurrentState()
+	if err != nil {
+		t.Fatalf("openCurrentState: %v", err)
+	}
+	if rawAsset := sdbCheck.ReadAssetIssue(1000050); rawAsset == nil || rawAsset.PublicFreeAssetNetUsage != 500 {
+		t.Fatalf("read-only asset decay mutated DB: got %+v", rawAsset)
+	}
+
+	// 2. Java AssetIssueStore UTF-8 name ordering: ALPHA before ZETA despite higher ID!
+	page1, err := b.GetAssetIssueListPaginated(0, 1)
+	if err != nil || len(page1) != 1 || string(page1[0].GetName()) != "ALPHA" || page1[0].PublicFreeAssetNetUsage != 0 {
+		t.Fatalf("GetAssetIssueListPaginated(0, 1) = (%+v, %v), want [ALPHA (decayed=0)]", page1, err)
+	}
+	page1At1, err := b.GetAssetIssueListPaginatedAt(0, 1, 1)
+	if err != nil || len(page1At1) != 1 || string(page1At1[0].GetName()) != "ALPHA" || page1At1[0].PublicFreeAssetNetUsage != 250 {
+		t.Fatalf("GetAssetIssueListPaginatedAt(0, 1, 1) = (%+v, %v), want [ALPHA (usage=250)]", page1At1, err)
+	}
+
+	// 3. Legacy FreeAssetNetUsage recovery decays ONLY keys present in pb.Asset ("ZETA"), leaving "ORPHAN_USAGE" untouched.
+	recAcc, err := b.GetAccount(legacyUser)
+	if err != nil || recAcc == nil {
+		t.Fatalf("GetAccount(legacyUser): %v, %v", recAcc, err)
+	}
+	if gotZeta := recAcc.Proto().GetFreeAssetNetUsage()["ZETA"]; gotZeta != 0 {
+		t.Fatalf("legacy ZETA usage = %d, want 0 (decayed)", gotZeta)
+	}
+	if gotOrphan := recAcc.Proto().GetFreeAssetNetUsage()["ORPHAN_USAGE"]; gotOrphan != 777 {
+		t.Fatalf("legacy ORPHAN_USAGE (absent from pb.Asset) = %d, want untouched 777", gotOrphan)
+	}
+
+	// 4. Java 1000 pagination limit cap enforced across ListProposalsPaginated (1005 seeded -> max 1000 returned).
+	props, err := b.ListProposalsPaginated(0, 2000)
+	if err != nil || len(props) != maxJavaPaginationLimit {
+		t.Fatalf("ListProposalsPaginated(0, 2000) len = %d (err=%v), want cap %d", len(props), err, maxJavaPaginationLimit)
 	}
 }
 

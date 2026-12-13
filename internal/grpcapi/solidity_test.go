@@ -580,6 +580,13 @@ func (b *solidTestBackend) TriggerConstantContractWithOptionsAt(owner, contract 
 	return b.TriggerConstantContractAt(owner, contract, data, opts.EnergyLimit, blockNum)
 }
 
+func (b *solidTestBackend) TriggerConstantContractWithOptionsAtContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (*tronapi.TriggerResult, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return b.TriggerConstantContractWithOptionsAt(owner, contract, data, opts, blockNum)
+}
+
 func (b *solidTestBackend) EstimateEnergy(owner, contract common.Address, data []byte) (int64, error) {
 	b.liveEstimate++
 	return b.testBackend.EstimateEnergy(owner, contract, data)
@@ -588,6 +595,13 @@ func (b *solidTestBackend) EstimateEnergy(owner, contract common.Address, data [
 func (b *solidTestBackend) EstimateEnergyWithOptions(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (int64, error) {
 	b.lastCallOpts = opts
 	return b.EstimateEnergy(owner, contract, data)
+}
+
+func (b *solidTestBackend) EstimateEnergyWithOptionsContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (int64, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	return b.EstimateEnergyWithOptions(owner, contract, data, opts)
 }
 
 func (b *solidTestBackend) EstimateEnergyAt(owner, contract common.Address, data []byte, blockNum uint64) (int64, error) {
@@ -604,6 +618,13 @@ func (b *solidTestBackend) EstimateEnergyAt(owner, contract common.Address, data
 func (b *solidTestBackend) EstimateEnergyWithOptionsAt(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (int64, error) {
 	b.lastCallOpts = opts
 	return b.EstimateEnergyAt(owner, contract, data, blockNum)
+}
+
+func (b *solidTestBackend) EstimateEnergyWithOptionsAtContext(ctx context.Context, owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (int64, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	return b.EstimateEnergyWithOptionsAt(owner, contract, data, opts, blockNum)
 }
 
 func newSolidityClient(t *testing.T, backend tronapi.Backend) apipb.WalletSolidityClient {
