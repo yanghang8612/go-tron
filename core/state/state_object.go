@@ -291,12 +291,16 @@ type stateObject struct {
 	// is retained in the envelope as EmptyKVRoot while the flat latest rows carry
 	// actual generic-KV content. speculativeGenOrigin tracks whether an unflushed
 	// creation/reset originated under a versioned reader (1=created, 2=reset,
-	// 3=inherited via Copy) so detaching a copy with an empty journal still
-	// validates and rebases against durable generations.
+	// 3=inherited via Copy), while speculativeFirstGen/hasSpeculativeFirstGen
+	// preserve the earliest pending speculative incarnation across multiple
+	// pre-copy resets/recreations so copies and originals reconcile identically
+	// (R12-P1-03).
 	accountKVRoot            tcommon.Hash
 	accountKVGeneration      uint64
 	accountKVGenerationDirty bool
 	speculativeGenOrigin     uint8
+	speculativeFirstGen      uint64
+	hasSpeculativeFirstGen   bool
 
 	// kvDirty holds pending generic-KV writes keyed by string(domainBE2||key).
 	kvDirty          map[string]kvEntry

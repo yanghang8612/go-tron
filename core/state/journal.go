@@ -268,6 +268,7 @@ type storageChange struct {
 	rowKey                 tcommon.Hash
 	hasRowKey              bool
 	needDurablePrev        bool
+	txFinalizeEpoch        uint64
 }
 
 func (e *storageChange) release() {
@@ -583,26 +584,28 @@ func (e kvChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tc
 // snapshots the prior root, generation, AND the dirty overlay, because the
 // reset clears the overlay and the post-reset overlay belongs to a new generation.
 type kvResetChange struct {
-	address                   tcommon.Address
-	prevRoot                  tcommon.Hash
-	prevGeneration            uint64
-	prevGenerationExists      bool
-	prevGenerationDirty       bool
-	prevSpeculativeGenOrigin  uint8
-	historyPrevGen            uint64
-	historyPrevGenExists      bool
-	hasHistoryPrevGen         bool
-	fromAccountCreate         bool
-	prevDirty                 map[string]kvEntry
-	prevKVDirtyLiveCount      int
-	prevContractMeta          *contractpb.SmartContract
-	prevContractMetaEncoded   []byte
-	prevContractMetaDirty     bool
-	prevStorage               map[tcommon.Hash]storageSlot
-	prevStorageHighWater      int
-	prevDirtyStorage          map[tcommon.Hash]storageOrigin
-	prevDirtyStorageHighWater int
-	resetAtFinalizeEpoch      uint64
+	address                    tcommon.Address
+	prevRoot                   tcommon.Hash
+	prevGeneration             uint64
+	prevGenerationExists       bool
+	prevGenerationDirty        bool
+	prevSpeculativeGenOrigin   uint8
+	prevSpeculativeFirstGen    uint64
+	prevHasSpeculativeFirstGen bool
+	historyPrevGen             uint64
+	historyPrevGenExists       bool
+	hasHistoryPrevGen          bool
+	fromAccountCreate          bool
+	prevDirty                  map[string]kvEntry
+	prevKVDirtyLiveCount       int
+	prevContractMeta           *contractpb.SmartContract
+	prevContractMetaEncoded    []byte
+	prevContractMetaDirty      bool
+	prevStorage                map[tcommon.Hash]storageSlot
+	prevStorageHighWater       int
+	prevDirtyStorage           map[tcommon.Hash]storageOrigin
+	prevDirtyStorageHighWater  int
+	resetAtFinalizeEpoch       uint64
 }
 
 func (e kvResetChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
@@ -619,6 +622,8 @@ func (e kvResetChange) revert(stateObjects map[tcommon.Address]*stateObject, _ m
 	obj.accountKVGeneration = e.prevGeneration
 	obj.accountKVGenerationDirty = e.prevGenerationDirty
 	obj.speculativeGenOrigin = e.prevSpeculativeGenOrigin
+	obj.speculativeFirstGen = e.prevSpeculativeFirstGen
+	obj.hasSpeculativeFirstGen = e.prevHasSpeculativeFirstGen
 	obj.releaseKVDirty()
 	obj.kvDirty = e.prevDirty
 	obj.kvDirtyHighWater = len(e.prevDirty)
@@ -968,6 +973,19 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 		// overlay-clear, reconciliation-marker revert, displaced hidden overlay,
 		// or recreated storage).
 		switch e := entry.(type) {
+		case *storageChange:
+			if e != nil && e.prevDirty {
+				if e.txFinalizeEpoch != s.txFinalizeEpoch && e.prev == (tcommon.Hash{}) && e.prevExists {
+					// R12-P2-01: Convert saved dirty present-zero slot to absent
+					// pending delete when reverting across a FinalizeTransaction boundary.
+					e.prevExists = false
+				}
+				if curObj := s.stateObjects[e.address]; curObj == nil {
+					s.needStorageOptReconcile = true
+				} else if origin, ok := curObj.dirtyStorage[e.key]; !ok || !origin.reconciledOpt {
+					s.needStorageOptReconcile = true
+				}
+			}
 		case storageOriginReconcileChange:
 			if !e.prevReconciledOpt {
 				s.needStorageOptReconcile = true
@@ -1010,14 +1028,6 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 						s.needStorageOptReconcile = true
 						break
 					}
-				}
-			}
-		case *storageChange:
-			if e != nil && e.prevDirty {
-				if curObj := s.stateObjects[e.address]; curObj == nil {
-					s.needStorageOptReconcile = true
-				} else if origin, ok := curObj.dirtyStorage[e.key]; !ok || !origin.reconciledOpt {
-					s.needStorageOptReconcile = true
 				}
 			}
 		}

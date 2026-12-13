@@ -99,6 +99,11 @@ type StateDB struct {
 	optConflictSlotVisits            uint64
 	versionedUnbindJournalScans      uint64
 	versionedUnbindPreimageVisits    uint64
+	// Journal and preimage lengths captured when the active
+	// transactionVersionedReader was bound, so implicit unbind preimage
+	// reconciliation never touches pre-binding records (R12-P2-02).
+	versionedBindJournalMark  int
+	versionedBindPreimageMark int
 
 	// Small encoded logical keys are borrowed only for the duration of a
 	// synchronous account-KV lookup/write. Keeping their backing arrays on the
@@ -1099,17 +1104,23 @@ type domainChangeSetCapture struct {
 	pendingFlushedPhysicalKV     []pendingFlushedPhysicalKV
 	pendingFlushedSlots          []pendingFlushedStorageSlot
 	pendingFlushedGenerations    []pendingFlushedKVGen
+	pendingFlushedGenMap         map[tcommon.Address]pendingFlushedKVGen
 	pendingResetClears           []pendingFlushedGenClear
 	pendingSyntheticOwners       []pendingSyntheticOwnerUpdate
+	pendingSyntheticOwnerMap     map[tcommon.Address]pendingSyntheticOwnerUpdate
 	flushedKVLookupVisits        uint64
 	flushedSlotSecondaryVisits   uint64
 	deletedGenDedupChecks        uint64
 	discardFilterVisits          uint64
 	synthDisappearChecks         uint64
+	synthDirtyLookupVisits       uint64
+	overlayPrefixScans           uint64
 	collectedOverlay             *domainChangeCollectedOverlay
 	hasPendingCollected          bool
 	pendingCollectStart          int
 	pendingCollectEnd            int
+	pendingCollectEndSeq         uint64
+	pendingCollectTxNum          uint64
 	lastCollectedStartMark       int
 }
 
@@ -1123,7 +1134,7 @@ func (s *StateDB) isUnpublishedSyntheticOwner(addr tcommon.Address, obj *stateOb
 	if obj.created || obj.accountDirty || obj.codeDirty || obj.accountKVGenerationDirty {
 		return false
 	}
-	if _, flushed := s.changeSet.flushedSyntheticOwners[addr]; flushed {
+	if _, published := s.effectiveCurrentSyntheticOwner(addr); published {
 		return false
 	}
 	return true
@@ -1133,17 +1144,25 @@ func (s *StateDB) markFlushedSyntheticOwnerDirty(addr tcommon.Address) {
 	if s == nil {
 		return
 	}
-	_, tracked := s.changeSet.flushedSyntheticOwners[addr]
-	if !tracked && s.changeSet.collectedOverlay != nil {
-		_, tracked = s.changeSet.collectedOverlay.syntheticOwners[addr]
-	}
-	if !tracked && s.changeSet.hasPendingCollected {
-		for _, item := range s.changeSet.pendingSyntheticOwners {
-			if item.addr == addr && !item.remove {
-				tracked = true
-				break
+	s.changeSet.synthDirtyLookupVisits++
+	tracked := false
+	if s.changeSet.hasPendingCollected && len(s.changeSet.pendingSyntheticOwnerMap) > 0 {
+		if item, ok := s.changeSet.pendingSyntheticOwnerMap[addr]; ok {
+			if item.remove {
+				return
 			}
+			tracked = true
 		}
+	}
+	if !tracked && s.changeSet.collectedOverlay != nil {
+		if _, ok := s.changeSet.collectedOverlay.syntheticOwners[addr]; ok {
+			tracked = true
+		} else if _, del := s.changeSet.collectedOverlay.syntheticOwnersDel[addr]; del {
+			return
+		}
+	}
+	if !tracked {
+		_, tracked = s.changeSet.flushedSyntheticOwners[addr]
 	}
 	if !tracked {
 		return
@@ -1940,13 +1959,23 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 	s.settleOversizedStorageSample(addr)
 	obj = s.newEmptyStateObject(addr)
 	obj.accountKVGeneration = nextGeneration
-	if prevObj != nil && prevObj.speculativeGenOrigin == speculativeGenOriginCopied {
-		// R11-P1-02: Preserve inherited copied generation provenance across
-		// recreation so rollback to a pre-delete snapshot still rebases the
-		// copied incarnation and every descendant generation together.
-		obj.speculativeGenOrigin = speculativeGenOriginCopied
+	if prevObj != nil && prevObj.speculativeGenOrigin != speculativeGenOriginNone {
+		// R11-P1-02 / R12-P1-03: Preserve inherited speculative provenance and
+		// earliest pending speculative generation across recreation so copies
+		// and originals reconcile identically and rollback still rebases every
+		// incarnation together.
+		obj.speculativeGenOrigin = prevObj.speculativeGenOrigin
+		if prevObj.hasSpeculativeFirstGen {
+			obj.speculativeFirstGen = prevObj.speculativeFirstGen
+			obj.hasSpeculativeFirstGen = true
+		} else {
+			obj.speculativeFirstGen = prevObj.accountKVGeneration
+			obj.hasSpeculativeFirstGen = true
+		}
 	} else if s.transactionVersionedReader != nil {
 		obj.speculativeGenOrigin = speculativeGenOriginCreated
+		obj.speculativeFirstGen = nextGeneration
+		obj.hasSpeculativeFirstGen = true
 	}
 	obj.blockStartLatest = prevStartLatest
 	obj.blockStartLatestExists = prevStartLatestExists
@@ -1975,6 +2004,8 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 		var prevKVDirtyLiveCount int
 		var prevGenerationDirty bool
 		var prevSpeculativeGenOrigin uint8
+		var prevSpeculativeFirstGen uint64
+		var prevHasSpeculativeFirstGen bool
 		var prevContractMeta *contractpb.SmartContract
 		var prevContractMetaEncoded []byte
 		var prevContractMetaDirty bool
@@ -1985,6 +2016,8 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 		if prevObj != nil {
 			prevGenerationDirty = prevObj.accountKVGenerationDirty
 			prevSpeculativeGenOrigin = prevObj.speculativeGenOrigin
+			prevSpeculativeFirstGen = prevObj.speculativeFirstGen
+			prevHasSpeculativeFirstGen = prevObj.hasSpeculativeFirstGen
 			if len(prevObj.kvDirty) > 0 {
 				prevDirty = make(map[string]kvEntry, len(prevObj.kvDirty))
 				for k, v := range prevObj.kvDirty {
@@ -2004,23 +2037,25 @@ func (s *StateDB) getOrCreateAccountLoaded(addr tcommon.Address, obj *stateObjec
 			prevDirty = make(map[string]kvEntry)
 		}
 		s.journal.append(kvResetChange{
-			address:                   addr,
-			prevRoot:                  EmptyKVRoot,
-			prevGeneration:            nextGeneration - 1,
-			prevGenerationExists:      true,
-			prevGenerationDirty:       prevGenerationDirty,
-			prevSpeculativeGenOrigin:  prevSpeculativeGenOrigin,
-			fromAccountCreate:         true,
-			prevDirty:                 prevDirty,
-			prevKVDirtyLiveCount:      prevKVDirtyLiveCount,
-			prevContractMeta:          prevContractMeta,
-			prevContractMetaEncoded:   prevContractMetaEncoded,
-			prevContractMetaDirty:     prevContractMetaDirty,
-			prevStorage:               prevStorage,
-			prevStorageHighWater:      prevStorageHighWater,
-			prevDirtyStorage:          prevDirtyStorage,
-			prevDirtyStorageHighWater: prevDirtyStorageHighWater,
-			resetAtFinalizeEpoch:      s.txFinalizeEpoch,
+			address:                    addr,
+			prevRoot:                   EmptyKVRoot,
+			prevGeneration:             nextGeneration - 1,
+			prevGenerationExists:       true,
+			prevGenerationDirty:        prevGenerationDirty,
+			prevSpeculativeGenOrigin:   prevSpeculativeGenOrigin,
+			prevSpeculativeFirstGen:    prevSpeculativeFirstGen,
+			prevHasSpeculativeFirstGen: prevHasSpeculativeFirstGen,
+			fromAccountCreate:          true,
+			prevDirty:                  prevDirty,
+			prevKVDirtyLiveCount:       prevKVDirtyLiveCount,
+			prevContractMeta:           prevContractMeta,
+			prevContractMetaEncoded:    prevContractMetaEncoded,
+			prevContractMetaDirty:      prevContractMetaDirty,
+			prevStorage:                prevStorage,
+			prevStorageHighWater:       prevStorageHighWater,
+			prevDirtyStorage:           prevDirtyStorage,
+			prevDirtyStorageHighWater:  prevDirtyStorageHighWater,
+			resetAtFinalizeEpoch:       s.txFinalizeEpoch,
 		})
 		obj.accountKVGenerationDirty = true
 	}
@@ -2810,10 +2845,18 @@ func (s *StateDB) RevertToSnapshot(id int) {
 		s.shieldedBest = shieldedBestCache{}
 	}
 	if s.changeSet.hasPendingCollected && s.journal.length() < s.changeSet.pendingCollectEnd {
-		s.changeSet.hasPendingCollected = false
+		s.clearPendingDomainChangeFlushState()
 	}
 	if s.changeSet.collectedOverlay != nil && s.journal.length() < s.changeSet.collectedOverlay.validAtMark {
-		s.changeSet.collectedOverlay = nil
+		// R12-P2-03: Rewind only superseded tail overlay frames above
+		// journalLen so surviving earlier collected prefix frames remain intact.
+		s.rewindCollectedOverlayToMark(s.journal.length())
+	}
+	if s.versionedBindJournalMark > s.journal.length() {
+		s.versionedBindJournalMark = s.journal.length()
+	}
+	if s.versionedBindPreimageMark > len(s.storagePreimages) {
+		s.versionedBindPreimageMark = len(s.storagePreimages)
 	}
 	// accountChange/codeChange/contractMetaChange may delete or replace an
 	// object in stateObjects. Never retain a pointer across journal replay.
@@ -4593,6 +4636,7 @@ func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
 	sc.hasPrevRaw = hasPrevRaw
 	sc.rowKey = resolvedRowKey
 	sc.hasRowKey = hasResolvedRowKey
+	sc.txFinalizeEpoch = s.txFinalizeEpoch
 	s.journal.append(sc)
 	obj.setStorageValue(key, value, true)
 	s.storageOverlayEpoch++
@@ -5624,8 +5668,14 @@ func (s *StateDB) cloneStateObjectForCopy(cp *StateDB, addr tcommon.Address, obj
 		dirtyStorageCopy = make(map[tcommon.Hash]storageOrigin, len(obj.dirtyStorage))
 	}
 	copiedGenOrigin := obj.speculativeGenOrigin
+	copiedFirstGen := obj.speculativeFirstGen
+	copiedHasFirstGen := obj.hasSpeculativeFirstGen
 	if copiedGenOrigin != speculativeGenOriginNone {
 		copiedGenOrigin = speculativeGenOriginCopied
+		if !copiedHasFirstGen {
+			copiedFirstGen = obj.accountKVGeneration
+			copiedHasFirstGen = true
+		}
 	}
 	newObj := acquireStateObject()
 	*newObj = stateObject{
@@ -5689,6 +5739,8 @@ func (s *StateDB) cloneStateObjectForCopy(cp *StateDB, addr tcommon.Address, obj
 		accountKVGeneration:            obj.accountKVGeneration,
 		accountKVGenerationDirty:       obj.accountKVGenerationDirty,
 		speculativeGenOrigin:           copiedGenOrigin,
+		speculativeFirstGen:            copiedFirstGen,
+		hasSpeculativeFirstGen:         copiedHasFirstGen,
 		blockStartLatest:               bytes.Clone(obj.blockStartLatest),
 		blockStartLatestExists:         obj.blockStartLatestExists,
 		blockStartLatestLoaded:         obj.blockStartLatestLoaded,
@@ -7262,8 +7314,16 @@ func (s *StateDB) getStateObjectWithoutAccess(addr tcommon.Address) *stateObject
 	if obj, ok := s.stateObjects[addr]; ok {
 		if s.transactionVersionedReader != nil {
 			if _, hydrated := s.transactionVersionedHydrated[addr]; !hydrated {
+				// R12-P2-06: Never hydrate or overwrite a cached wrapper after
+				// a sticky durable read/decode error has poisoned this StateDB.
+				if s.Error() != nil {
+					return nil
+				}
 				origObj := obj
 				obj = s.hydrateTransactionVersionedAccount(addr, obj)
+				if s.Error() != nil {
+					return nil
+				}
 				s.transactionVersionedHydrated[addr] = struct{}{}
 				if obj == nil {
 					if stateObjectHasLocalState(origObj) {
@@ -7300,6 +7360,9 @@ func (s *StateDB) getStateObjectWithoutAccess(addr tcommon.Address) *stateObject
 		s.touchStateObject(promoted)
 		stateObjectCacheCleanPromoteCounter.Inc(1)
 		return promoted
+	}
+	if s.Error() != nil {
+		return nil
 	}
 	data, ok, err := s.readStateAccountLatestForHydration(addr)
 	var obj *stateObject
@@ -7346,6 +7409,9 @@ func (s *StateDB) getStateObjectWithoutAccess(addr tcommon.Address) *stateObject
 	}
 	if s.transactionVersionedReader != nil {
 		obj = s.hydrateTransactionVersionedAccount(addr, obj)
+		if s.Error() != nil {
+			return nil
+		}
 		s.transactionVersionedHydrated[addr] = struct{}{}
 	}
 	if obj == nil {
@@ -7662,18 +7728,32 @@ func (s *StateDB) journalAccountScalarField(addr tcommon.Address, obj *stateObje
 	obj.invalidateAccountProto()
 }
 
+func (s *StateDB) effectiveCollectedWatermark() int {
+	mark := s.changeSet.journalMark
+	if s.changeSet.collectedOverlay != nil && s.changeSet.collectedOverlay.validAtMark > mark {
+		mark = s.changeSet.collectedOverlay.validAtMark
+	}
+	if s.changeSet.hasPendingCollected && s.changeSet.pendingCollectEnd > mark {
+		mark = s.changeSet.pendingCollectEnd
+	}
+	return mark
+}
+
 // accountJournalBoundary returns the earliest journal position whose account
 // pre-images still belong to the current rollback/history interval. Snapshot
-// boundaries protect nested TVM calls. The temporal-history mark advances
-// after each transaction is published, so a later mutation must append a new
-// accountChange even if an older live snapshot still covers the address.
+// boundaries protect nested TVM calls. The temporal-history mark (including
+// independent collection boundaries, R12-P2-04) advances after each transaction
+// is collected or published, so a later mutation must append a new accountChange
+// even if an older live snapshot still covers the address.
 func (s *StateDB) accountJournalBoundary() (int, bool) {
 	if len(s.snapshots) == 0 {
 		return 0, false
 	}
 	boundary := s.snapshots[len(s.snapshots)-1]
-	if s.changeSet.enabled && !s.changeSet.captureAtCommit && s.changeSet.journalMark > boundary {
-		boundary = s.changeSet.journalMark
+	if s.changeSet.enabled && !s.changeSet.captureAtCommit {
+		if watermark := s.effectiveCollectedWatermark(); watermark > boundary {
+			boundary = watermark
+		}
 	}
 	return boundary, true
 }

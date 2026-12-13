@@ -3167,26 +3167,30 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 	}
 	prevContractMetaEncoded := bytes.Clone(obj.contractMetaEncoded)
 	prevSpeculativeGenOrigin := obj.speculativeGenOrigin
+	prevSpeculativeFirstGen := obj.speculativeFirstGen
+	prevHasSpeculativeFirstGen := obj.hasSpeculativeFirstGen
 	s.journal.append(kvResetChange{
-		address:                   owner,
-		prevRoot:                  obj.accountKVRoot,
-		prevGeneration:            obj.accountKVGeneration,
-		prevGenerationExists:      prevGenerationExists,
-		prevGenerationDirty:       obj.accountKVGenerationDirty,
-		prevSpeculativeGenOrigin:  prevSpeculativeGenOrigin,
-		historyPrevGen:            historyPrevGen,
-		historyPrevGenExists:      historyPrevGenExists,
-		hasHistoryPrevGen:         hasHistoryPrevGen,
-		prevDirty:                 prevDirty,
-		prevKVDirtyLiveCount:      obj.kvDirtyLiveCount,
-		prevContractMeta:          prevContractMeta,
-		prevContractMetaEncoded:   prevContractMetaEncoded,
-		prevContractMetaDirty:     obj.contractMetaDirty,
-		prevStorage:               obj.storage,
-		prevStorageHighWater:      obj.storageHighWater,
-		prevDirtyStorage:          obj.dirtyStorage,
-		prevDirtyStorageHighWater: obj.dirtyStorageHighWater,
-		resetAtFinalizeEpoch:      s.txFinalizeEpoch,
+		address:                    owner,
+		prevRoot:                   obj.accountKVRoot,
+		prevGeneration:             obj.accountKVGeneration,
+		prevGenerationExists:       prevGenerationExists,
+		prevGenerationDirty:        obj.accountKVGenerationDirty,
+		prevSpeculativeGenOrigin:   prevSpeculativeGenOrigin,
+		prevSpeculativeFirstGen:    prevSpeculativeFirstGen,
+		prevHasSpeculativeFirstGen: prevHasSpeculativeFirstGen,
+		historyPrevGen:             historyPrevGen,
+		historyPrevGenExists:       historyPrevGenExists,
+		hasHistoryPrevGen:          hasHistoryPrevGen,
+		prevDirty:                  prevDirty,
+		prevKVDirtyLiveCount:       obj.kvDirtyLiveCount,
+		prevContractMeta:           prevContractMeta,
+		prevContractMetaEncoded:    prevContractMetaEncoded,
+		prevContractMetaDirty:      obj.contractMetaDirty,
+		prevStorage:                obj.storage,
+		prevStorageHighWater:       obj.storageHighWater,
+		prevDirtyStorage:           obj.dirtyStorage,
+		prevDirtyStorageHighWater:  obj.dirtyStorageHighWater,
+		resetAtFinalizeEpoch:       s.txFinalizeEpoch,
 	})
 	// Transfer the old namespace's maps to the journal instead of releasing
 	// them to pools: reset/revert must preserve pending SSTOREs and pre-images.
@@ -3201,9 +3205,6 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 	obj.contractMeta = nil
 	obj.contractMetaEncoded = nil
 	obj.contractMetaDirty = false
-	if s.transactionVersionedReader != nil && obj.speculativeGenOrigin == speculativeGenOriginNone {
-		obj.speculativeGenOrigin = speculativeGenOriginReset
-	}
 	obj.contractRuntime = ContractRuntimeMetadata{}
 	obj.contractRuntimeLoaded = false
 	obj.contractRuntimeExists = false
@@ -3212,6 +3213,11 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 	clearAccountFrozenV2PointCache(obj)
 	obj.accountKVRoot = EmptyKVRoot
 	obj.accountKVGeneration++
+	if s.transactionVersionedReader != nil && obj.speculativeGenOrigin == speculativeGenOriginNone {
+		obj.speculativeGenOrigin = speculativeGenOriginReset
+		obj.speculativeFirstGen = obj.accountKVGeneration
+		obj.hasSpeculativeFirstGen = true
+	}
 	s.storageOverlayEpoch++
 	clearAccountResourceRawCache(obj)
 	clearAccountFrozenBandwidthCache(obj)
