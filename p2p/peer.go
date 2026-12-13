@@ -92,7 +92,8 @@ func (b *writeBudget) release(p *Peer, sz int64) *Peer {
 	}
 	if cur == 0 {
 		delete(b.perPeer, p)
-		delete(b.closing, p)
+		// Preserve b.closing[p] until terminal releasePeer(p) runs so draining
+		// an earlier write cannot reopen a peer already selected for eviction.
 		if b.evicting == p {
 			b.evicting = nil
 		}
@@ -176,8 +177,9 @@ type Peer struct {
 	ctrlWriteCh     chan msgFrame
 	writeQueueBytes atomic.Int64
 	budget          *writeBudget
+	sendMu          sync.Mutex // serializes enqueue publication + writeQueueBytes against terminal writer cleanup (lock order: sendMu -> budget.mu)
 	writeMu         sync.Mutex
-	deadlineMu      sync.Mutex // serializes goodbye flag + conn.SetWriteDeadline against writeLoop
+	deadlineMu      sync.Mutex // serializes goodbye flag + goodbyeDone + conn.SetWriteDeadline against writeLoop
 	goodbye         atomic.Bool
 	goodbyeDone     chan struct{}
 	started         atomic.Bool
@@ -187,6 +189,7 @@ type Peer struct {
 	disconnectCause atomic.Pointer[string]
 	wg              sync.WaitGroup
 	peerWG          *sync.WaitGroup // optional server-level WaitGroup tracking loops through OnPeerDisconnected
+	preDeadlineHook func()          // optional test hook called under writeMu just before deadlineMu.Lock in writeLoop
 
 	// lastSeenNanos holds the UnixNano timestamp of the most recent valid
 	// inbound post-handshake frame (or the handshake completion time if no
@@ -397,6 +400,20 @@ func (p *Peer) Stop() {
 	p.wg.Wait()
 }
 
+func (p *Peer) finishWriterCleanup() {
+	if p == nil {
+		return
+	}
+	p.sendMu.Lock()
+	p.writerExited.Store(true)
+	p.writeQueueBytes.Store(0)
+	victim := p.budget.releasePeer(p)
+	p.sendMu.Unlock()
+	if victim != nil {
+		p.evictForWriteBudget(victim)
+	}
+}
+
 // Close closes the connection without waiting for goroutines.
 // Safe to call from within readLoop or keepaliveLoop (unlike Stop which would
 // deadlock).
@@ -410,10 +427,7 @@ func (p *Peer) Close() {
 			p.conn.Close()
 		}
 		if !p.started.Load() {
-			p.writeQueueBytes.Store(0)
-			if victim := p.budget.releasePeer(p); victim != nil {
-				p.evictForWriteBudget(victim)
-			}
+			p.finishWriterCleanup()
 		}
 	}
 }
@@ -442,35 +456,51 @@ func (p *Peer) evictForWriteBudget(victim *Peer) {
 	go victim.Close()
 }
 
+func (p *Peer) enqueue(ch chan msgFrame, frame msgFrame) bool {
+	if p == nil {
+		return false
+	}
+	sz := frame.queuedBytes
+	p.sendMu.Lock()
+	if p.closed.Load() || p.goodbye.Load() || p.writerExited.Load() {
+		p.sendMu.Unlock()
+		return false
+	}
+	ok, victim := p.budget.reserve(p, sz)
+	if !ok {
+		p.sendMu.Unlock()
+		p.evictForWriteBudget(victim)
+		return false
+	}
+	p.writeQueueBytes.Add(sz)
+	select {
+	case ch <- frame:
+		p.sendMu.Unlock()
+		if victim != nil {
+			p.evictForWriteBudget(victim)
+		}
+		return true
+	default:
+		p.writeQueueBytes.Add(-sz)
+		relVictim := p.budget.release(p, sz)
+		p.sendMu.Unlock()
+		if victim != nil {
+			p.evictForWriteBudget(victim)
+		}
+		if relVictim != nil {
+			p.evictForWriteBudget(relVictim)
+		}
+		p.reportWriteDrop(frame.code, time.Now())
+		return false
+	}
+}
+
 func (p *Peer) enqueueFrame(ch chan msgFrame, code byte, payload []byte) bool {
 	if p == nil || p.closed.Load() || p.goodbye.Load() || p.writerExited.Load() {
 		return false
 	}
 	sz := frameBudgetBytes(payload)
-	if ok, victim := p.budget.reserve(p, sz); !ok {
-		p.evictForWriteBudget(victim)
-		return false
-	} else if victim != nil {
-		p.evictForWriteBudget(victim)
-	}
-	p.writeQueueBytes.Add(sz)
-	select {
-	case ch <- msgFrame{code: code, payload: payload, queuedBytes: sz}:
-		return true
-	case <-p.quit:
-		p.writeQueueBytes.Add(-sz)
-		if victim := p.budget.release(p, sz); victim != nil {
-			p.evictForWriteBudget(victim)
-		}
-		return false
-	default:
-		p.writeQueueBytes.Add(-sz)
-		if victim := p.budget.release(p, sz); victim != nil {
-			p.evictForWriteBudget(victim)
-		}
-		p.reportWriteDrop(code, time.Now())
-		return false
-	}
+	return p.enqueue(ch, msgFrame{code: code, payload: payload, queuedBytes: sz})
 }
 
 func (p *Peer) sendPbft(code byte, payload []byte) bool {
@@ -515,31 +545,7 @@ func (p *Peer) enqueuePreparedFrame(ch chan msgFrame, msg *PreparedMsg) bool {
 	if p == nil || msg == nil || p.closed.Load() || p.goodbye.Load() || p.writerExited.Load() {
 		return false
 	}
-	sz := msg.queuedBytes
-	if ok, victim := p.budget.reserve(p, sz); !ok {
-		p.evictForWriteBudget(victim)
-		return false
-	} else if victim != nil {
-		p.evictForWriteBudget(victim)
-	}
-	p.writeQueueBytes.Add(sz)
-	select {
-	case ch <- msgFrame{code: msg.code, prepared: msg, queuedBytes: sz}:
-		return true
-	case <-p.quit:
-		p.writeQueueBytes.Add(-sz)
-		if victim := p.budget.release(p, sz); victim != nil {
-			p.evictForWriteBudget(victim)
-		}
-		return false
-	default:
-		p.writeQueueBytes.Add(-sz)
-		if victim := p.budget.release(p, sz); victim != nil {
-			p.evictForWriteBudget(victim)
-		}
-		p.reportWriteDrop(msg.code, time.Now())
-		return false
-	}
+	return p.enqueue(ch, msgFrame{code: msg.code, prepared: msg, queuedBytes: msg.queuedBytes})
 }
 
 // TrySendPrepared queues a pre-prepared message for sending and reports whether
@@ -805,10 +811,7 @@ func (p *Peer) writeLoop() {
 		if !p.goodbye.Load() {
 			p.Close()
 		}
-		p.writeQueueBytes.Store(0)
-		if victim := p.budget.releasePeer(p); victim != nil {
-			p.evictForWriteBudget(victim)
-		}
+		p.finishWriterCleanup()
 	}()
 	if p.conn == nil {
 		p.RecordDisconnectCause("write: nil connection")
@@ -859,6 +862,9 @@ func (p *Peer) writeLoop() {
 				return
 			}
 			p.writeMu.Lock()
+			if hook := p.preDeadlineHook; hook != nil {
+				hook()
+			}
 			p.deadlineMu.Lock()
 			if p.goodbye.Load() || p.closed.Load() {
 				p.deadlineMu.Unlock()
@@ -888,6 +894,9 @@ func (p *Peer) writeLoop() {
 				payload = msg.prepared.payload
 			}
 			p.writeMu.Lock()
+			if hook := p.preDeadlineHook; hook != nil {
+				hook()
+			}
 			p.deadlineMu.Lock()
 			if p.goodbye.Load() || p.closed.Load() {
 				p.deadlineMu.Unlock()
@@ -966,12 +975,18 @@ func (p *Peer) keepaliveLoop() {
 }
 
 func (p *Peer) disconnect() {
-	if p.closed.CompareAndSwap(false, true) {
-		close(p.quit)
-		if p.conn != nil {
-			p.conn.Close()
+	// If GoodbyeAndClose initiated graceful shutdown concurrently, wait for it
+	// to finish writing DISCONNECT and calling p.Close() before closing the
+	// socket or invoking OnPeerDisconnected.
+	if p.goodbye.Load() {
+		p.deadlineMu.Lock()
+		done := p.goodbyeDone
+		p.deadlineMu.Unlock()
+		if done != nil {
+			<-done
 		}
 	}
+	p.Close()
 	if p.handler != nil {
 		p.handler.OnPeerDisconnected(p)
 	}

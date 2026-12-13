@@ -121,8 +121,8 @@ func TestRateLimiter_PbftMsgAndCommitLimits(t *testing.T) {
 		t.Fatal("MsgPbftMsg: 11th attempt after 50ms @ 200/s should be throttled")
 	}
 
-	// MsgPbftCommitMsg (0x14): rate 300/s, burst 320 accommodates 3 consecutive
-	// 100-block + 1-SRL sync batches (303 msgs) without drops, then throttles floods.
+	// MsgPbftCommitMsg (0x14): rate 320/s, burst 320 sustains 3× (100-block + 1-SRL)
+	// = 303 msgs/s across consecutive seconds without drops, while throttling floods.
 	for i := 0; i < 320; i++ {
 		if !rl.allowAt(MsgPbftCommitMsg, base) {
 			t.Fatalf("MsgPbftCommitMsg: attempt %d should be allowed within 320 burst", i+1)
@@ -131,15 +131,15 @@ func TestRateLimiter_PbftMsgAndCommitLimits(t *testing.T) {
 	if rl.allowAt(MsgPbftCommitMsg, base) {
 		t.Fatal("MsgPbftCommitMsg: 321st attempt in immediate burst should be throttled")
 	}
-	// Deterministic refill: 100ms @ 300/s = 30 tokens; 2s clamps at burst=320.
+	// Deterministic refill: 100ms @ 320/s = 32 tokens; 2s clamps at burst=320.
 	t2 := base.Add(100 * time.Millisecond)
-	for i := 0; i < 30; i++ {
+	for i := 0; i < 32; i++ {
 		if !rl.allowAt(MsgPbftCommitMsg, t2) {
-			t.Fatalf("MsgPbftCommitMsg: refilled token %d should be allowed after 100ms @ 300/s", i+1)
+			t.Fatalf("MsgPbftCommitMsg: refilled token %d should be allowed after 100ms @ 320/s", i+1)
 		}
 	}
 	if rl.allowAt(MsgPbftCommitMsg, t2) {
-		t.Fatal("MsgPbftCommitMsg: 31st attempt after 100ms @ 300/s should be throttled")
+		t.Fatal("MsgPbftCommitMsg: 33rd attempt after 100ms @ 320/s should be throttled")
 	}
 	t3 := t2.Add(2 * time.Second)
 	for i := 0; i < 320; i++ {
@@ -149,6 +149,21 @@ func TestRateLimiter_PbftMsgAndCommitLimits(t *testing.T) {
 	}
 	if rl.allowAt(MsgPbftCommitMsg, t3) {
 		t.Fatal("MsgPbftCommitMsg: tokens must clamp at burst=320")
+	}
+
+	// Sustained multi-second contract: 20 consecutive seconds of 3×101 = 303 msgs/s
+	// must all pass without ever starving on later seconds.
+	rlSustained := NewRateLimiter()
+	rlSustained.mu.Lock()
+	rlSustained.buckets[MsgPbftCommitMsg].lastTick = base
+	rlSustained.mu.Unlock()
+	for sec := 0; sec < 20; sec++ {
+		now := base.Add(time.Duration(sec) * time.Second)
+		for i := 0; i < 303; i++ {
+			if !rlSustained.allowAt(MsgPbftCommitMsg, now) {
+				t.Fatalf("sustained sync commit dropped at second %d msg %d", sec, i+1)
+			}
+		}
 	}
 
 	// Concurrent Allow stress under -race.

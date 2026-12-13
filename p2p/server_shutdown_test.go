@@ -367,13 +367,14 @@ func TestDiscoveryAddDiscoveredPeerNonBlockingAndPromptShutdown(t *testing.T) {
 	udpWG.Wait()
 
 	// Wait until all 72 MsgPong handlers have invoked onNewPeer -> AddDiscoveredPeer
-	// AND tarpitted TCP handshakes have actually been accepted on the tarpit listeners.
+	// AND outbound handshakes are actively outstanding in srv.handshakeConns.
 	deadline := time.Now().Add(2 * time.Second)
+	var liveHandshakes int
 	for time.Now().Before(deadline) {
-		acceptedMu.Lock()
-		nAcc := len(acceptedConns)
-		acceptedMu.Unlock()
-		if discoveredCount.Load() >= tarpitCount && nAcc > 0 {
+		srv.mu.RLock()
+		liveHandshakes = len(srv.handshakeConns)
+		srv.mu.RUnlock()
+		if discoveredCount.Load() >= tarpitCount && liveHandshakes > 0 {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -381,15 +382,12 @@ func TestDiscoveryAddDiscoveredPeerNonBlockingAndPromptShutdown(t *testing.T) {
 	if got := discoveredCount.Load(); got < tarpitCount {
 		t.Fatalf("discoveredCount = %d, want %d (packetSem workers blocked!)", got, tarpitCount)
 	}
-	acceptedMu.Lock()
-	acceptedNow := len(acceptedConns)
-	acceptedMu.Unlock()
-	if acceptedNow == 0 {
-		t.Fatal("expected tarpit listeners to have accepted outbound TCP handshakes before Stop")
+	if liveHandshakes == 0 {
+		t.Fatal("expected outstanding tarpitted TCP handshakes in srv.handshakeConns before Stop")
 	}
 
-	// While tarpitted TCP handshakes are in flight, UDP Ping/Pong on discSvc must
-	// remain immediately responsive.
+	// While tarpitted TCP handshakes are actively outstanding, UDP Ping/Pong on
+	// discSvc must remain immediately responsive.
 	probeUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		t.Fatal(err)
@@ -419,11 +417,19 @@ func TestDiscoveryAddDiscoveredPeerNonBlockingAndPromptShutdown(t *testing.T) {
 	_ = probeUDP.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 	n, _, err := probeUDP.ReadFromUDP(buf)
 	if err != nil {
-		t.Fatalf("UDP discovery unresponsive while >64 tarpitted TCP dials in flight: %v", err)
+		t.Fatalf("UDP discovery unresponsive while tarpitted TCP dials in flight: %v", err)
 	}
 	msgType, _, err := discover.DecodeMessage(buf[:n])
 	if err != nil || (msgType != discover.MsgPong && msgType != discover.MsgPing) {
 		t.Fatalf("unexpected UDP reply: type=%#x err=%v", msgType, err)
+	}
+
+	// Verify handshakes are STILL outstanding right before Stop.
+	srv.mu.RLock()
+	stillOutstanding := len(srv.handshakeConns)
+	srv.mu.RUnlock()
+	if stillOutstanding == 0 {
+		t.Fatal("tarpitted TCP handshakes already exited before Server.Stop")
 	}
 
 	// Server.Stop() must cancel all in-flight dials and stalled handshakes promptly (< 1s).
@@ -432,81 +438,115 @@ func TestDiscoveryAddDiscoveredPeerNonBlockingAndPromptShutdown(t *testing.T) {
 		t.Fatalf("Server.Stop failed: %v", err)
 	}
 	if elapsed := time.Since(stopStart); elapsed > time.Second {
-		t.Fatalf("Server.Stop took %v with >64 tarpitted discovery dials, want < 1s", elapsed)
+		t.Fatalf("Server.Stop took %v with tarpitted discovery dials, want < 1s", elapsed)
 	}
 }
 
-// NET-38: Outbound seed, active, cached-peer, and maintainPeers dials are tracked
-// and cancelled promptly by Server.Stop() with zero lingering dial workers.
+// NET-38: Outbound seed, active, cached-peer, and maintainPeers dials are all
+// independently verified in flight before Stop and cancelled promptly with zero
+// lingering dial workers.
 func TestServerStopCancelsSeedCachedAndMaintainDials(t *testing.T) {
-	// Write unreachable/tarpitted cached peers to a temp file.
-	cachePath := filepath.Join(t.TempDir(), "peers.cache")
-	cachedContent := "192.0.2.10:18888\n192.0.2.11:18888\n192.0.2.12:18888\n"
-	if err := os.WriteFile(cachePath, []byte(cachedContent), 0o600); err != nil {
-		t.Fatal(err)
+	type tarpitSource struct {
+		name     string
+		ln       net.Listener
+		accepted chan net.Conn
 	}
-
-	// Also create a local TCP listener that accepts and hangs handshake.
-	hangLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var hangMu sync.Mutex
-	var hangConns []net.Conn
+	sources := make([]*tarpitSource, 4)
+	names := []string{"seed", "active", "cached", "maintain-bootstrap"}
+	var allMu sync.Mutex
+	var allConns []net.Conn
 	defer func() {
-		_ = hangLn.Close()
-		hangMu.Lock()
-		for _, c := range hangConns {
+		for _, src := range sources {
+			if src != nil && src.ln != nil {
+				_ = src.ln.Close()
+			}
+		}
+		allMu.Lock()
+		for _, c := range allConns {
 			_ = c.Close()
 		}
-		hangMu.Unlock()
+		allMu.Unlock()
 	}()
-	go func() {
-		for {
-			c, err := hangLn.Accept()
-			if err != nil {
-				return
-			}
-			hangMu.Lock()
-			hangConns = append(hangConns, c)
-			hangMu.Unlock()
+
+	for i, name := range names {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
 		}
-	}()
+		src := &tarpitSource{
+			name:     name,
+			ln:       ln,
+			accepted: make(chan net.Conn, 8),
+		}
+		sources[i] = src
+		go func(s *tarpitSource) {
+			for {
+				c, err := s.ln.Accept()
+				if err != nil {
+					return
+				}
+				allMu.Lock()
+				allConns = append(allConns, c)
+				allMu.Unlock()
+				select {
+				case s.accepted <- c:
+				default:
+				}
+			}
+		}(src)
+	}
+
+	cachePath := filepath.Join(t.TempDir(), "peers.cache")
+	if err := os.WriteFile(cachePath, []byte(sources[2].ln.Addr().String()+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	srv := NewServer(ServerConfig{
 		ListenAddr:           "127.0.0.1:0",
 		MaxPeers:             30,
 		NetworkID:            11111,
-		SeedNodes:            []string{hangLn.Addr().String(), "192.0.2.20:18888"},
-		ActiveNodes:          []string{"192.0.2.21:18888"},
-		BootstrapNodes:       []string{"192.0.2.22:18888", "192.0.2.23:18888"},
+		SeedNodes:            []string{sources[0].ln.Addr().String()},
+		ActiveNodes:          []string{sources[1].ln.Addr().String()},
 		PeerCachePath:        cachePath,
+		BootstrapNodes:       []string{sources[3].ln.Addr().String()},
 		DialTimeout:          5 * time.Second,
 		DialThrottleInterval: -1,
 	}, &testHandler{})
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
-	// Trigger maintainPeers as well so all 4 outbound dial sources are in flight.
+	// Trigger maintainPeers so BootstrapNodes is also dialed immediately.
 	srv.maintainPeers()
-	waitDeadline := time.Now().Add(2 * time.Second)
-	var acceptedHang int
-	var activeWorkers int
+
+	// Verify EVERY ONE of the 4 distinct outbound dial sources connected and is
+	// actively stalling in performLibp2pHandshake before Server.Stop().
+	acceptedPerSource := make([]net.Conn, len(sources))
+	for i, src := range sources {
+		select {
+		case c := <-src.accepted:
+			acceptedPerSource[i] = c
+		case <-time.After(2 * time.Second):
+			t.Fatalf("dial source %q never established TCP connection before Stop", src.name)
+		}
+	}
+
+	waitDeadline := time.Now().Add(time.Second)
+	var liveHandshakes, activeWorkers int
 	for time.Now().Before(waitDeadline) {
-		hangMu.Lock()
-		acceptedHang = len(hangConns)
-		hangMu.Unlock()
+		srv.mu.RLock()
+		liveHandshakes = len(srv.handshakeConns)
+		srv.mu.RUnlock()
 		srv.dialMu.Lock()
 		activeWorkers = srv.dialWorkers
 		srv.dialMu.Unlock()
-		if acceptedHang > 0 && activeWorkers > 0 {
+		if liveHandshakes >= 4 && activeWorkers > 0 {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if acceptedHang == 0 || activeWorkers == 0 {
-		t.Fatalf("expected active dial workers and accepted hang handshake before Stop (accepted=%d workers=%d)",
-			acceptedHang, activeWorkers)
+	if liveHandshakes < 4 || activeWorkers == 0 {
+		t.Fatalf("expected all 4 dial sources outstanding before Stop (handshakes=%d workers=%d)",
+			liveHandshakes, activeWorkers)
 	}
 
 	stopStart := time.Now()
@@ -514,7 +554,7 @@ func TestServerStopCancelsSeedCachedAndMaintainDials(t *testing.T) {
 		t.Fatalf("Server.Stop failed: %v", err)
 	}
 	if elapsed := time.Since(stopStart); elapsed > time.Second {
-		t.Fatalf("Server.Stop took %v with stalled seed/cache/maintain dials, want < 1s", elapsed)
+		t.Fatalf("Server.Stop took %v with stalled seed/active/cached/maintain dials, want < 1s", elapsed)
 	}
 
 	srv.dialMu.Lock()
@@ -523,6 +563,20 @@ func TestServerStopCancelsSeedCachedAndMaintainDials(t *testing.T) {
 	srv.dialMu.Unlock()
 	if remainingWorkers != 0 || remainingQueue != 0 {
 		t.Fatalf("lingering dial state after Stop: workers=%d queue=%d", remainingWorkers, remainingQueue)
+	}
+
+	// Verify all 4 server-side tarpit connections observe closure promptly after Stop.
+	buf := make([]byte, 256)
+	for i, c := range acceptedPerSource {
+		_ = c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		for {
+			if _, err := c.Read(buf); err != nil {
+				break
+			}
+		}
+		if _, err := c.Read(buf); err == nil {
+			t.Fatalf("dial source %q connection remained open after Server.Stop", sources[i].name)
+		}
 	}
 }
 
@@ -590,15 +644,16 @@ func TestServerStopBetweenListenBindAndPublishClosesListenerBeforeReturn(t *test
 }
 
 // NET-05/38 + NodeDetector: When NodeDetectEnable is true and a STATUS (0xFC)
-// probe is accepted by a socket that never replies, Server.Stop() must cancel
-// the post-connect probe immediately (< 500ms) instead of waiting out the 2s deadline.
+// request has been transmitted and decoded by the remote socket without reply,
+// Server.Stop() must cancel ReadMsgLimit immediately (< 500ms) instead of
+// waiting out the 2s probe deadline.
 func TestServerStopCancelsInFlightNodeDetectorStatusProbePromptly(t *testing.T) {
 	statusTarpit, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	probeAccepted := make(chan struct{})
-	var acceptOnce sync.Once
+	statusReceived := make(chan error, 1)
+	var recvOnce sync.Once
 	var tarpitMu sync.Mutex
 	var tarpitConns []net.Conn
 	defer func() {
@@ -618,7 +673,28 @@ func TestServerStopCancelsInFlightNodeDetectorStatusProbePromptly(t *testing.T) 
 			tarpitMu.Lock()
 			tarpitConns = append(tarpitConns, c)
 			tarpitMu.Unlock()
-			acceptOnce.Do(func() { close(probeAccepted) })
+			go func(conn net.Conn) {
+				_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+				code, payload, err := ReadMsgLimit(conn, MaxHandshakeMessageSize)
+				if err != nil {
+					return
+				}
+				if code != MsgLibp2pStatus {
+					recvOnce.Do(func() {
+						statusReceived <- fmt.Errorf("expected MsgLibp2pStatus (0xFC), got %#x", code)
+					})
+					return
+				}
+				if _, err := ParseStatus(payload); err != nil {
+					recvOnce.Do(func() {
+						statusReceived <- fmt.Errorf("ParseStatus failed: %w", err)
+					})
+					return
+				}
+				// Valid STATUS (0xFC) received — intentionally withhold reply so
+				// NodeDetector blocks in ReadMsgLimit awaiting STATUS response.
+				recvOnce.Do(func() { statusReceived <- nil })
+			}(c)
 		}
 	}()
 
@@ -634,20 +710,20 @@ func TestServerStopCancelsInFlightNodeDetectorStatusProbePromptly(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	// Wait until NodeDetector actually connected to statusTarpit and entered
-	// post-connect STATUS WriteMsg/ReadMsgLimit.
 	select {
-	case <-probeAccepted:
+	case err := <-statusReceived:
+		if err != nil {
+			t.Fatal(err)
+		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("NodeDetector never connected to statusTarpit")
+		t.Fatal("statusTarpit never received valid MsgLibp2pStatus (0xFC) from NodeDetector")
 	}
-	time.Sleep(20 * time.Millisecond)
 
 	stopStart := time.Now()
 	if err := srv.Stop(); err != nil {
 		t.Fatalf("Server.Stop failed: %v", err)
 	}
 	if elapsed := time.Since(stopStart); elapsed > 500*time.Millisecond {
-		t.Fatalf("Server.Stop took %v waiting on post-connect STATUS probe, want < 500ms", elapsed)
+		t.Fatalf("Server.Stop took %v waiting on post-STATUS ReadMsgLimit, want < 500ms", elapsed)
 	}
 }

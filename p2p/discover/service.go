@@ -1044,7 +1044,10 @@ func (s *Service) sendPingAndTrackOpts(target *net.UDPAddr, remoteEP *discoverpb
 	s.pendingPingsMu.Lock()
 	entry.activeSends--
 	if err == nil {
-		entry.succeeded = true
+		if !entry.succeeded {
+			entry.succeeded = true
+			entry.sentAt = time.Now()
+		}
 	} else {
 		if insertedRepl && s.pendingReplacements[key] == replacement {
 			delete(s.pendingReplacements, key)
@@ -1095,6 +1098,11 @@ func (s *Service) evictTimedOutPings() {
 	s.pendingPingsMu.Lock()
 	var expired []expiredPing
 	for k, p := range s.pendingPings {
+		// Never time out or promote replacement for an unconfirmed in-flight send;
+		// wait for SendPing to either confirm (starting the timeout window) or roll back.
+		if !p.succeeded && p.activeSends > 0 {
+			continue
+		}
 		if p.sentAt.Before(cutoff) {
 			repl := s.pendingReplacements[k]
 			delete(s.pendingReplacements, k)

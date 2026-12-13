@@ -12,7 +12,7 @@ import (
 //   - MsgFetchInvData:   3/s (burst 3; sync block fetches only; adv block/tx fetches are gated by advInvSpread)
 //   - MsgDisconnect:     1/s (burst 1)
 //   - MsgPbftMsg:        200/s (burst 200; generous ceiling well above 27-SR × 2 phases per 3s block + gossip relays)
-//   - MsgPbftCommitMsg:  300/s (burst 320; accommodates up to 3× 100-block + 1-SRL sync batches/s while throttling floods)
+//   - MsgPbftCommitMsg:  320/s (burst 320; sustains >= 3× 100-block + 1-SRL sync batches/s = 303/s while throttling floods)
 type RateLimiter struct {
 	mu      sync.Mutex
 	buckets map[byte]*tokenBucket
@@ -33,7 +33,7 @@ func NewRateLimiter() *RateLimiter {
 	rl.register(MsgFetchInvData, 3.0)
 	rl.register(MsgDisconnect, 1.0)
 	rl.registerWithBurst(MsgPbftMsg, 200.0, 200.0)
-	rl.registerWithBurst(MsgPbftCommitMsg, 300.0, 320.0)
+	rl.registerWithBurst(MsgPbftCommitMsg, 320.0, 320.0)
 	return rl
 }
 

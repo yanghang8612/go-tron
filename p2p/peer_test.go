@@ -1012,7 +1012,7 @@ func TestPeerBufferedReadLoopStopsAfterHandlerClosesPeer(t *testing.T) {
 }
 
 // NET-14/37: Concurrent TrySend/TrySendPrepared racing with GoodbyeAndClose and
-// writeLoop exit must never leak per-peer or global writeBudget accounting.
+// writeLoop exit must never leak per-peer writeQueueBytes or global writeBudget.
 func TestPeerWriteBudgetZeroLeakOnConcurrentGoodbye(t *testing.T) {
 	sharedBudget := newWriteBudget(defaultMaxPeerWriteBytes, defaultMaxGlobalWriteBytes)
 	pm := NewPreparedMsg(MsgBlock, bytes.Repeat([]byte{0x33}, 512))
@@ -1044,10 +1044,28 @@ func TestPeerWriteBudgetZeroLeakOnConcurrentGoodbye(t *testing.T) {
 				}
 			}()
 		}
-		go p.GoodbyeAndClose(p2ppb.DisconnectReason_PEER_QUITING)
+		var goodbyeWG sync.WaitGroup
+		goodbyeWG.Add(1)
+		go func() {
+			defer goodbyeWG.Done()
+			p.GoodbyeAndClose(p2ppb.DisconnectReason_PEER_QUITING)
+		}()
 		wg.Wait()
+		goodbyeWG.Wait()
 		p.Stop()
 		_ = c2.Close()
+
+		if got := p.writeQueueBytes.Load(); got != 0 {
+			t.Fatalf("round %d: writeQueueBytes = %d after Stop, want 0", round, got)
+		}
+		// Post-cleanup TrySend/TrySendPrepared must always return false and leave
+		// writeQueueBytes == 0 even when writeCh has free capacity.
+		if p.TrySend(MsgInventory, []byte{1, 2, 3}) || p.TrySendPrepared(pm) {
+			t.Fatalf("round %d: TrySend succeeded after terminal writer cleanup", round)
+		}
+		if got := p.writeQueueBytes.Load(); got != 0 {
+			t.Fatalf("round %d: post-cleanup TrySend mutated writeQueueBytes to %d", round, got)
+		}
 	}
 
 	sharedBudget.mu.Lock()
@@ -1060,5 +1078,266 @@ func TestPeerWriteBudgetZeroLeakOnConcurrentGoodbye(t *testing.T) {
 	if total != 0 || perPeerLen != 0 || closingLen != 0 || evicting != nil {
 		t.Fatalf("writeBudget leaked after concurrent goodbye: total=%d perPeer=%d closing=%d evicting=%v",
 			total, perPeerLen, closingLen, evicting)
+	}
+}
+
+// NET-33/37 (P1): Concurrent inbound traffic hammering readLoop during
+// GoodbyeAndClose must NEVER cause readLoop/disconnect to close p.conn before
+// GoodbyeAndClose finishes writing the outbound DISCONNECT frame.
+func TestPeerGoodbyeAndCloseDeliversDisconnectUnderInboundTraffic(t *testing.T) {
+	for round := 0; round < 20; round++ {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		serverConnCh := make(chan net.Conn, 1)
+		go func() {
+			c, err := ln.Accept()
+			if err == nil {
+				serverConnCh <- c
+			}
+		}()
+		cRemote, err := net.Dial("tcp4", ln.Addr().String())
+		if err != nil {
+			_ = ln.Close()
+			t.Fatal(err)
+		}
+		cLocal := <-serverConnCh
+		_ = ln.Close()
+
+		p := NewPeer(cLocal, "duplex-goodbye", true, &testHandler{})
+		p.Start()
+
+		// Continuously send inbound frames from remote -> local so readLoop is
+		// actively reading and observing p.goodbye concurrently with GoodbyeAndClose.
+		stopFlood := make(chan struct{})
+		floodDone := make(chan struct{})
+		go func() {
+			defer close(floodDone)
+			body, _ := WrapPostHandshake(MsgInventory, []byte{0x01, 0x02, 0x03, 0x04})
+			for {
+				select {
+				case <-stopFlood:
+					return
+				default:
+					if err := WriteFrameBody(cRemote, body); err != nil {
+						return
+					}
+				}
+			}
+		}()
+
+		// Remote reads outbound frames until it sees DISCONNECT.
+		gotDisconnect := make(chan p2ppb.DisconnectReason, 1)
+		readErrCh := make(chan error, 1)
+		go func() {
+			_ = cRemote.SetReadDeadline(time.Now().Add(2 * time.Second))
+			for {
+				code, payload, err := readWrappedFrameForPeerTest(cRemote)
+				if err != nil {
+					readErrCh <- err
+					return
+				}
+				if code == MsgLibp2pDisconnect {
+					dm, err := ParseDisconnect(payload)
+					if err != nil {
+						readErrCh <- err
+						return
+					}
+					gotDisconnect <- dm.Reason
+					return
+				}
+			}
+		}()
+
+		time.Sleep(time.Millisecond)
+		p.GoodbyeAndClose(p2ppb.DisconnectReason_RANDOM_ELIMINATION)
+
+		select {
+		case reason := <-gotDisconnect:
+			if reason != p2ppb.DisconnectReason_RANDOM_ELIMINATION {
+				t.Fatalf("round %d: disconnect reason = %v, want RANDOM_ELIMINATION", round, reason)
+			}
+		case err := <-readErrCh:
+			t.Fatalf("round %d: remote got %v before outbound DISCONNECT (readLoop closed socket prematurely)", round, err)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("round %d: timed out waiting for outbound DISCONNECT", round)
+		}
+
+		close(stopFlood)
+		_ = cRemote.Close()
+		<-floodDone
+		p.Stop()
+	}
+}
+
+// NET-37 deterministic pre-deadline barrier: pause writeLoop while it ALREADY
+// holds writeMu just before acquiring deadlineMu to set defaultWriteTimeout (10s),
+// invoke GoodbyeAndClose (which sets goodbye=true + 250ms deadline under deadlineMu),
+// then release writeLoop and assert it never overwrites the 250ms deadline to 10s
+// and GoodbyeAndClose delivers DISCONNECT cleanly.
+func TestPeerGoodbyeAndClosePreDeadlineBarrier(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+
+	shortSeen := make(chan struct{})
+	var shortOnce sync.Once
+	var mu sync.Mutex
+	var sawLongAfterShort bool
+
+	recConn := &deadlineRecordingConn{
+		Conn: c1,
+		onDeadline: func(dl time.Time) {
+			if dl.IsZero() {
+				return
+			}
+			rem := time.Until(dl)
+			mu.Lock()
+			if rem <= 500*time.Millisecond {
+				shortOnce.Do(func() { close(shortSeen) })
+			} else {
+				select {
+				case <-shortSeen:
+					sawLongAfterShort = true
+				default:
+				}
+			}
+			mu.Unlock()
+		},
+	}
+
+	inWriteMu := make(chan struct{})
+	releaseWriteLoop := make(chan struct{})
+	var hookOnce sync.Once
+
+	p := NewPeer(recConn, "pre-deadline-barrier", false, &testHandler{})
+	p.preDeadlineHook = func() {
+		hookOnce.Do(func() {
+			close(inWriteMu)
+			<-releaseWriteLoop
+		})
+	}
+	p.Start()
+	defer p.Stop()
+
+	p.Send(MsgBlock, []byte("queued-before-goodbye"))
+	select {
+	case <-inWriteMu:
+	case <-time.After(time.Second):
+		t.Fatal("writeLoop never reached preDeadlineHook under writeMu")
+	}
+
+	// Start reading from c2 so GoodbyeAndClose's DISCONNECT write succeeds once writeMu releases.
+	gotDisc := make(chan error, 1)
+	go func() {
+		_ = c2.SetReadDeadline(time.Now().Add(time.Second))
+		code, payload, err := readWrappedFrameForPeerTest(c2)
+		if err != nil {
+			gotDisc <- err
+			return
+		}
+		if code != MsgLibp2pDisconnect {
+			gotDisc <- errors.New("expected DISCONNECT, got another frame")
+			return
+		}
+		dm, err := ParseDisconnect(payload)
+		if err != nil || dm.Reason != p2ppb.DisconnectReason_PEER_QUITING {
+			gotDisc <- errors.New("unexpected DISCONNECT payload")
+			return
+		}
+		gotDisc <- nil
+	}()
+
+	goodbyeDone := make(chan struct{})
+	go func() {
+		p.GoodbyeAndClose(p2ppb.DisconnectReason_PEER_QUITING)
+		close(goodbyeDone)
+	}()
+
+	// Wait until GoodbyeAndClose has applied its 250ms deadline while writeLoop
+	// is still paused inside writeMu before deadlineMu.
+	select {
+	case <-shortSeen:
+	case <-time.After(time.Second):
+		t.Fatal("GoodbyeAndClose never set its 250ms deadline")
+	}
+
+	// Release writeLoop: it must see p.goodbye under deadlineMu and exit without
+	// setting defaultWriteTimeout (10s) or writing the queued MsgBlock.
+	close(releaseWriteLoop)
+
+	select {
+	case <-goodbyeDone:
+	case <-time.After(time.Second):
+		t.Fatal("GoodbyeAndClose did not complete")
+	}
+	if err := <-gotDisc; err != nil {
+		t.Fatalf("remote DISCONNECT verification failed: %v", err)
+	}
+	mu.Lock()
+	overwrote := sawLongAfterShort
+	mu.Unlock()
+	if overwrote {
+		t.Fatal("writeLoop overwrote GoodbyeAndClose's 250ms deadline with 10s defaultWriteTimeout")
+	}
+}
+
+type deadlineRecordingConn struct {
+	net.Conn
+	onDeadline func(time.Time)
+}
+
+func (d *deadlineRecordingConn) SetWriteDeadline(t time.Time) error {
+	if d.onDeadline != nil {
+		d.onDeadline(t)
+	}
+	return d.Conn.SetWriteDeadline(t)
+}
+
+// NET-14 (Item #6): Draining an earlier in-flight write via writeBudget.release
+// to cur == 0 BEFORE Close()/releasePeer executes must NOT clear b.closing[p]
+// or reopen a peer already selected for eviction.
+func TestWriteBudgetReleasePreservesClosingStateOnEvictedPeer(t *testing.T) {
+	b := newWriteBudget(2000, 1500)
+	pa := NewPeer(nil, "a", false, nil)
+	pb := NewPeer(nil, "b", false, nil)
+	pa.budget = b
+	pb.budget = b
+
+	// Reserve 400B for pa and 400B for pb (an earlier queued write).
+	if ok, victim := b.reserve(pa, 400); !ok || victim != nil {
+		t.Fatalf("reserve pa = (%v, %v), want (true, nil)", ok, victim)
+	}
+	if ok, victim := b.reserve(pb, 400); !ok || victim != nil {
+		t.Fatalf("reserve pb = (%v, %v), want (true, nil)", ok, victim)
+	}
+
+	// Second write on pb pushes total to 1600 >= 1500 -> global self-eviction of pb.
+	if ok, victim := b.reserve(pb, 800); ok || victim != pb {
+		t.Fatalf("self-eviction reserve pb = (%v, %v), want (false, pb)", ok, victim)
+	}
+
+	// Before asynchronous pb.Close()/releasePeer runs, pb's earlier 400B write drains to cur == 0.
+	_ = b.release(pb, 400)
+
+	// pb MUST remain marked closing and reject new reservations until terminal releasePeer(pb).
+	if ok, victim := b.reserve(pb, 100); ok || victim != nil {
+		t.Fatalf("reopened condemned pb after drain: reserve = (%v, %v), want (false, nil)", ok, victim)
+	}
+	b.mu.Lock()
+	stillClosing := b.closing[pb]
+	b.mu.Unlock()
+	if !stillClosing {
+		t.Fatal("expected b.closing[pb] to remain true after release to cur==0")
+	}
+
+	// Terminal releasePeer clears closing cleanly and leaves only pa's 400B.
+	_ = b.releasePeer(pb)
+	b.mu.Lock()
+	closingAfter := b.closing[pb]
+	totalAfter := b.total
+	b.mu.Unlock()
+	if closingAfter || totalAfter != 400 {
+		t.Fatalf("after releasePeer(pb): closing=%v total=%d, want false/400", closingAfter, totalAfter)
 	}
 }

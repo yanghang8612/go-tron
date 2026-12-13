@@ -467,6 +467,99 @@ func TestDiscoverOverlappingSendRollbackPreservesConcurrentReplacement(t *testin
 	}
 }
 
+// NET-39 (Item #4): evictTimedOutPings MUST NOT evict an incumbent or promote a
+// provisional replacement while the initial SendPing is still in flight and unconfirmed.
+func TestDiscoverEvictTimedOutPingsSkipsInFlightUnconfirmedSend(t *testing.T) {
+	localID := make([]byte, NodeIDLen)
+	svc, err := NewServiceWithIPv6("127.0.0.1:0", localID, 11111, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Stop()
+
+	base := make([]byte, NodeIDLen)
+	base[0] = 0x80
+	var oldest *Node
+	for i := 0; i < BucketSize; i++ {
+		id := append([]byte(nil), base...)
+		id[63] = byte(i + 1)
+		n := &Node{ID: id, IP: net.IPv4(127, 0, 0, 1), Port: 51000 + i}
+		if i == 0 {
+			oldest = n
+		}
+		svc.table.Add(n)
+	}
+
+	sendBlocked := make(chan struct{})
+	releaseSend := make(chan struct{})
+	svc.sendPingFn = func(_ *net.UDPAddr, _, _ *corepb.Endpoint, _ int32) error {
+		close(sendBlocked)
+		<-releaseSend
+		return errors.New("simulated local send error")
+	}
+
+	candID := append([]byte(nil), base...)
+	candID[63] = 0xFB
+	cand := &Node{ID: candID, IP: net.IPv4(127, 0, 0, 1), Port: 51999}
+
+	probeDone := make(chan struct{})
+	go func() {
+		defer close(probeDone)
+		svc.addOrProbeBucket(cand)
+	}()
+
+	select {
+	case <-sendBlocked:
+	case <-time.After(time.Second):
+		t.Fatal("addOrProbeBucket never entered sendPingFn")
+	}
+
+	// Age the provisional pendingPing past pingTimeout while the initial SendPing is still blocked.
+	key := addrKey(oldest.IP, oldest.Port)
+	svc.pendingPingsMu.Lock()
+	pp := svc.pendingPings[key]
+	if pp == nil {
+		svc.pendingPingsMu.Unlock()
+		t.Fatal("expected provisional pendingPing while SendPing is in flight")
+	}
+	pp.sentAt = time.Now().Add(-2 * pingTimeout)
+	svc.pendingPingsMu.Unlock()
+
+	// Run evictTimedOutPings while SendPing is still unconfirmed: incumbent must survive,
+	// provisional replacement must NOT be promoted.
+	svc.evictTimedOutPings()
+
+	hasOldest := false
+	hasCand := false
+	for _, n := range svc.table.Entries() {
+		if bytes.Equal(n.ID, oldest.ID) {
+			hasOldest = true
+		}
+		if bytes.Equal(n.ID, cand.ID) {
+			hasCand = true
+		}
+	}
+	if !hasOldest || hasCand {
+		t.Fatalf("evictTimedOutPings mutated table before SendPing confirmed: hasOldest=%v hasCand=%v", hasOldest, hasCand)
+	}
+
+	// Release SendPing to fail locally -> provisional entries roll back cleanly and incumbent stays.
+	close(releaseSend)
+	select {
+	case <-probeDone:
+	case <-time.After(time.Second):
+		t.Fatal("addOrProbeBucket did not exit after releasing sendPingFn")
+	}
+
+	svc.pendingPingsMu.Lock()
+	pLen := len(svc.pendingPings)
+	rLen := len(svc.pendingReplacements)
+	svc.pendingPingsMu.Unlock()
+	if pLen != 0 || rLen != 0 {
+		t.Fatalf("failed SendPing left stale entries: pendingPings=%d pendingReplacements=%d", pLen, rLen)
+	}
+}
+
 // NET-06: Verify out-of-order timestamps never move lastTick backwards and
 // random-IP floods under global saturation do not touch or prune perIP.
 func TestDiscoverInboundRateLimiterOutOfOrderAndGlobalSaturation(t *testing.T) {
