@@ -439,7 +439,26 @@ func writeLatestBinarySegmentWithCompanionsContext(ctx context.Context, dir stri
 }
 
 func readLatestBinarySegment(path string, ref SegmentRef) (*LatestSegment, error) {
-	data, err := os.ReadFile(path)
+	lstatPre, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !lstatPre.Mode().IsRegular() {
+		return nil, fmt.Errorf("snapshots: refusing non-regular latest binary segment %q", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	preStat, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !preStat.Mode().IsRegular() || !os.SameFile(lstatPre, preStat) {
+		return nil, fmt.Errorf("snapshots: latest binary segment %q changed identity while opening", path)
+	}
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return nil, err
 	}
@@ -504,9 +523,19 @@ func checkLatestBinarySegmentContext(ctx context.Context, dir string, ref Segmen
 	if err := contextError(ctx); err != nil {
 		return err
 	}
-	path := filepath.Join(dir, ref.Path)
+	canonRoot, err := resolveSnapshotRootStrict(dir)
+	if err != nil {
+		return err
+	}
+	_, _, path, err := resolveValidatedSnapshotPath(canonRoot, ref.Path)
+	if err != nil {
+		return err
+	}
 	if err := verifyLatestBinaryFileRefContext(ctx, path, ref); err != nil {
 		return err
+	}
+	if _, _, postPhys, postErr := resolveValidatedSnapshotPath(canonRoot, ref.Path); postErr != nil || postPhys != path {
+		return fmt.Errorf("snapshots: latest binary segment %q changed physical binding during verification (%q -> %q, err=%v)", ref.Path, path, postPhys, postErr)
 	}
 	file, header, err := openLatestBinaryReader(path, ref)
 	if err != nil {
@@ -569,9 +598,19 @@ func checkLatestBinaryAccessorContext(ctx context.Context, dir string, ref Segme
 	if err := contextError(ctx); err != nil {
 		return err
 	}
-	path := filepath.Join(dir, ref.Path)
+	canonRoot, err := resolveSnapshotRootStrict(dir)
+	if err != nil {
+		return err
+	}
+	_, _, path, err := resolveValidatedSnapshotPath(canonRoot, ref.Path)
+	if err != nil {
+		return err
+	}
 	if err := verifyLatestBinaryFileRefContext(ctx, path, ref); err != nil {
 		return err
+	}
+	if _, _, postPhys, postErr := resolveValidatedSnapshotPath(canonRoot, ref.Path); postErr != nil || postPhys != path {
+		return fmt.Errorf("snapshots: latest binary accessor %q changed physical binding during verification (%q -> %q, err=%v)", ref.Path, path, postPhys, postErr)
 	}
 	file, header, err := openLatestBinaryAccessorReader(dir, ref)
 	if err != nil {
@@ -2659,17 +2698,22 @@ func latestBinaryFileMetadataWithFingerprintContext(ctx context.Context, path st
 	if err != nil {
 		return 0, "", checksum, verifiedSnapshotFileFingerprint{}, false, err
 	}
+	if hook := testDuringImmutableFileHashHook; hook != nil {
+		hook(path)
+	}
 	sum := hash.Sum(nil)
 	copy(checksum[:], sum)
 	postStat, postErr := file.Stat()
 	lstatPost, lErr := os.Lstat(path)
-	var lFP verifiedSnapshotFileFingerprint
-	stable := false
-	if postErr == nil && lErr == nil {
-		postFP := snapshotFileFingerprint(postStat)
-		lFP = snapshotFileFingerprint(lstatPost)
-		stable = preFP.same(postFP) && postFP.same(lFP)
+	if postErr != nil || lErr != nil {
+		return 0, "", checksum, verifiedSnapshotFileFingerprint{}, false, fmt.Errorf("snapshots: file %q changed or disappeared during hashing: %w", path, errors.Join(postErr, lErr))
 	}
+	postFP := snapshotFileFingerprint(postStat)
+	lFP := snapshotFileFingerprint(lstatPost)
+	if !snapshotFileIdentityMatches(preFP, postFP) || !snapshotFileIdentityMatches(postFP, lFP) {
+		return 0, "", checksum, verifiedSnapshotFileFingerprint{}, false, fmt.Errorf("snapshots: file %q changed identity during hashing", path)
+	}
+	stable := preFP.hasChangeTime && postFP.hasChangeTime && lFP.hasChangeTime
 	return uint64(size), "sha256:" + hex.EncodeToString(sum), checksum, lFP, stable, nil
 }
 
@@ -2696,8 +2740,14 @@ func writeLatestBinaryFileInDir(dir, relPath string, data []byte, ownerScope *pe
 		return err
 	}
 	size, checksum := latestBinaryMetadata(data)
-	_, err = installImmutableSnapshotFile(dir, relPath, tmpName, size, checksum, ownerScope)
-	return err
+	outcome, err := installImmutableSnapshotFile(dir, relPath, tmpName, size, checksum, ownerScope)
+	if err != nil {
+		if outcome.Created && ownerScope == nil {
+			reclaimUnreferencedBuiltOutcome(dir, nil, SegmentRef{Path: relPath, Size: size, Checksum: checksum}, outcome)
+		}
+		return err
+	}
+	return nil
 }
 
 func writeLatestBinaryFile(path string, data []byte) error {

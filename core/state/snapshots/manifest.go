@@ -297,10 +297,9 @@ func checkStagedPublicationRetiredRetention(dir string, prior, next *Manifest, b
 	}
 	var nextPresent map[string]SegmentRef
 	var nextRetiredOnly map[string]SegmentRef
-	var retiredIDs map[string][32]byte
-	var retiredTrios map[[32]byte][3]SegmentRef
+	var retiredTriosByPath map[string]*historyStagingConcreteTrio
 	var retiredLoaded bool
-	var droppedTrios map[[32]byte]struct{}
+	var droppedTrios map[historyStagingTrioKey]*historyStagingConcreteTrio
 	for _, ref := range prior.Retired {
 		if ref.NormalizedDataset() != SegmentDatasetStateDomainChange || !isHistoryCoverageFamilyRef(ref) {
 			continue
@@ -328,17 +327,17 @@ func checkStagedPublicationRetiredRetention(dir string, prior, next *Manifest, b
 		}
 		if !retiredLoaded {
 			var err error
-			retiredIDs, retiredTrios, err = retiredHistoryStagingTrioMembers(prior)
+			retiredTriosByPath, err = retiredHistoryStagingConcreteTrios(prior)
 			if err != nil {
 				return fmt.Errorf("snapshots: verify retired staged history trios before publication: %w", err)
 			}
 			retiredLoaded = true
 		}
-		id, known := retiredIDs[ref.Path]
+		trio, known := retiredTriosByPath[ref.Path]
 		if !known {
 			return fmt.Errorf("snapshots: refusing uncoordinated publication that drops incomplete retired state-history segment %q", ref.Path)
 		}
-		canGC, err := binding.manager.CanGCCold(id)
+		canGC, err := binding.manager.CanGCCold(trio.contentID)
 		if err != nil {
 			return fmt.Errorf("snapshots: verify staging GC eligibility for retired segment %q: %w", ref.Path, err)
 		}
@@ -349,12 +348,12 @@ func checkStagedPublicationRetiredRetention(dir string, prior, next *Manifest, b
 			return fmt.Errorf("snapshots: refusing uncoordinated publication that drops retired state-history segment %q while file is still present on disk", ref.Path)
 		}
 		if droppedTrios == nil {
-			droppedTrios = make(map[[32]byte]struct{})
+			droppedTrios = make(map[historyStagingTrioKey]*historyStagingConcreteTrio)
 		}
-		droppedTrios[id] = struct{}{}
+		droppedTrios[trio.key] = trio
 	}
-	for id := range droppedTrios {
-		for _, leg := range retiredTrios[id] {
+	for _, trio := range droppedTrios {
+		for _, leg := range trio.refs {
 			if _, orphaned := nextRetiredOnly[leg.Path]; orphaned {
 				return fmt.Errorf("snapshots: refusing uncoordinated publication that partially drops retired state-history trio leaving orphaned segment %q", leg.Path)
 			}

@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 )
+
+var testBeforeRetiredPruneRemoveHook func(canonRoot, physPath string)
 
 type PruneRetiredSegmentFilesResult struct {
 	DeferredForReaders    bool
@@ -150,48 +153,11 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 	if len(inspection.PresentFiles) == 0 {
 		return result, nil
 	}
-	var retiredIDs map[string][32]byte
-	var stateHistoryPaths map[string]struct{}
-	var stateHistoryPhysIDs map[string][][32]byte
-	var stateHistoryPhysUnknown map[string]bool
-	if staging {
-		retiredIDs, _, err = retiredHistoryStagingTrios(snapshotManifest)
-		if err != nil {
-			return result, err
-		}
-		stateHistoryPaths = make(map[string]struct{})
-		stateHistoryPhysIDs = make(map[string][][32]byte)
-		stateHistoryPhysUnknown = make(map[string]bool)
-		dirCache := make(map[string]string, 8)
-		for _, ref := range snapshotManifest.Retired {
-			if ref.NormalizedDataset() == SegmentDatasetStateDomainChange && (ref.Kind == SegmentHistory || ref.Kind == SegmentInverted || ref.Kind == SegmentAccessor) {
-				stateHistoryPaths[ref.Path] = struct{}{}
-				phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, dirCache, nil)
-				if physErr != nil {
-					return result, fmt.Errorf("snapshots: resolve retired staged segment %q: %w", ref.Path, physErr)
-				}
-				if id, known := retiredIDs[ref.Path]; known {
-					dup := false
-					for _, existing := range stateHistoryPhysIDs[phys] {
-						if existing == id {
-							dup = true
-							break
-						}
-					}
-					if !dup {
-						stateHistoryPhysIDs[phys] = append(stateHistoryPhysIDs[phys], id)
-					}
-				} else {
-					stateHistoryPhysUnknown[phys] = true
-				}
-			}
-		}
-	}
 
 	// Reacquire binding.mu (when staged) BEFORE historyRetirement ->
 	// manifestPublicationMu (strictly preserving acyclic lock ordering),
-	// revalidate readiness, manifest identity, active paths, durability, and
-	// pending output reservations, then perform physical unlinks.
+	// revalidate readiness, manifest identity, durability, pending output
+	// reservations, and physical path protection maps, then perform unlinks.
 	if staging {
 		binding.mu.Lock()
 		defer binding.mu.Unlock()
@@ -222,23 +188,9 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 		result.DeferredForReaders = true
 		return result, nil
 	}
-	liveActive := make(map[string]struct{}, len(liveManifest.Segments))
-	liveActivePhys := make(map[string]struct{}, len(liveManifest.Segments))
-	liveDirCache := make(map[string]string, 8)
-	for _, ref := range liveManifest.Segments {
-		if ref.Path == "" {
-			continue
-		}
-		liveActive[ref.Path] = struct{}{}
-		phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, liveDirCache, nil)
-		if physErr != nil {
-			return result, fmt.Errorf("snapshots: resolve active segment %q before retired prune: %w", ref.Path, physErr)
-		}
-		liveActivePhys[phys] = struct{}{}
-	}
-	// Confirm the authoritative on-disk manifest is durably synced before
-	// unlinking any retired inputs, covering both staged and non-staged dirs
-	// after a prior post-rename syncDir failure.
+	// Confirm the authoritative on-disk manifest is durably synced BEFORE
+	// building physical-path protection maps and unlinking any retired inputs,
+	// covering both staged and non-staged dirs after a prior post-rename syncDir failure.
 	if err := syncDir(canonRoot); err != nil {
 		return result, err
 	}
@@ -249,25 +201,93 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 		result.DeferredForReaders = true
 		return result, nil
 	}
+	var allBindings []protectedManifestDirBinding
+	allDirCache := make(map[string]string, 8)
+	liveActive := make(map[string]struct{}, len(liveManifest.Segments))
+	liveActivePhys := make(map[string]struct{}, len(liveManifest.Segments))
+	for _, ref := range liveManifest.Segments {
+		if ref.Path == "" {
+			continue
+		}
+		liveActive[ref.Path] = struct{}{}
+		phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, allDirCache, &allBindings)
+		if physErr != nil {
+			return result, fmt.Errorf("snapshots: resolve active segment %q before retired prune: %w", ref.Path, physErr)
+		}
+		liveActivePhys[phys] = struct{}{}
+	}
 	publishedActive := make(map[string]struct{})
 	publishedActivePhys := make(map[string]struct{})
 	published, err := LoadPublishedSnapshotManifests(canonRoot)
 	if err != nil {
 		return result, fmt.Errorf("snapshots: recheck published manifest leases before retired prune: %w", err)
 	}
-	pubDirCache := make(map[string]string, 8)
 	for _, generation := range published {
 		for _, ref := range generation.Manifest.Segments {
 			if ref.Path == "" {
 				continue
 			}
 			publishedActive[ref.Path] = struct{}{}
-			phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, pubDirCache, nil)
+			phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, allDirCache, &allBindings)
 			if physErr != nil {
 				return result, fmt.Errorf("snapshots: resolve published segment %q before retired prune: %w", ref.Path, physErr)
 			}
 			publishedActivePhys[phys] = struct{}{}
 		}
+	}
+	var retiredIDs map[string][32]byte
+	var stateHistoryPaths map[string]struct{}
+	var stateHistoryPhysIDs map[string][][32]byte
+	var stateHistoryPhysUnknown map[string]bool
+	if staging {
+		retiredIDs, _, err = retiredHistoryStagingTrios(liveManifest)
+		if err != nil {
+			return result, err
+		}
+		stateHistoryPaths = make(map[string]struct{})
+		stateHistoryPhysIDs = make(map[string][][32]byte)
+		stateHistoryPhysUnknown = make(map[string]bool)
+		for _, ref := range liveManifest.Retired {
+			if ref.NormalizedDataset() == SegmentDatasetStateDomainChange && (ref.Kind == SegmentHistory || ref.Kind == SegmentInverted || ref.Kind == SegmentAccessor) {
+				stateHistoryPaths[ref.Path] = struct{}{}
+				phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, allDirCache, &allBindings)
+				if physErr != nil {
+					return result, fmt.Errorf("snapshots: resolve retired staged segment %q: %w", ref.Path, physErr)
+				}
+				if id, known := retiredIDs[ref.Path]; known {
+					dup := false
+					for _, existing := range stateHistoryPhysIDs[phys] {
+						if existing == id {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						stateHistoryPhysIDs[phys] = append(stateHistoryPhysIDs[phys], id)
+					}
+				} else {
+					stateHistoryPhysUnknown[phys] = true
+				}
+			}
+		}
+	}
+
+	deletedDirs := make(map[string]struct{})
+	recordDeletedDirs := func(normRel, physPath string) {
+		deletedDirs[filepath.Clean(filepath.Dir(physPath))] = struct{}{}
+		logParent := filepath.Clean(filepath.Dir(filepath.Join(canonRoot, filepath.FromSlash(normRel))))
+		deletedDirs[logParent] = struct{}{}
+	}
+	verifyBeforeRemove := func(relPath, wantPhys string) bool {
+		if hook := testBeforeRetiredPruneRemoveHook; hook != nil {
+			hook(canonRoot, wantPhys)
+		}
+		dirsOK, dirErr := verifySnapshotDirBindings(canonRoot, allBindings)
+		if dirErr != nil || !dirsOK {
+			return false
+		}
+		_, _, curPhys, pathErr := resolveValidatedSnapshotPath(canonRoot, relPath)
+		return pathErr == nil && curPhys == wantPhys
 	}
 
 	for _, file := range inspection.PresentFiles {
@@ -332,7 +352,12 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 						return nil
 					}
 					var missing bool
+					var bindingChanged bool
 					removed, err := withColdGCLeases(binding.manager, ids, func() error {
+						if !verifyBeforeRemove(file.Path, physPath) {
+							bindingChanged = true
+							return nil
+						}
 						finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
 						defer finishEvict()
 						if err := os.Remove(physPath); err != nil {
@@ -347,6 +372,10 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 					if err != nil {
 						return fmt.Errorf("snapshots: remove retired segment %q: %w", file.Path, err)
 					}
+					if bindingChanged {
+						result.DeferredForStaging = true
+						return nil
+					}
 					if missing {
 						result.FilesMissing++
 						return nil
@@ -355,11 +384,16 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 						result.DeferredForStaging = true
 						return nil
 					}
+					recordDeletedDirs(normRel, physPath)
 					result.FilesDeleted++
 					result.BytesDeleted += file.Size
 					result.DeletedPaths = append(result.DeletedPaths, file.Path)
 					return nil
 				}
+			}
+			if !verifyBeforeRemove(file.Path, physPath) {
+				result.DeferredForReaders = true
+				return nil
 			}
 			finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
 			defer finishEvict()
@@ -370,12 +404,25 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 				}
 				return fmt.Errorf("snapshots: remove retired segment %q: %w", file.Path, err)
 			}
+			recordDeletedDirs(normRel, physPath)
 			result.FilesDeleted++
 			result.BytesDeleted += file.Size
 			result.DeletedPaths = append(result.DeletedPaths, file.Path)
 			return nil
 		}(); err != nil {
 			return result, err
+		}
+	}
+	if len(deletedDirs) > 0 {
+		dirs := make([]string, 0, len(deletedDirs))
+		for d := range deletedDirs {
+			dirs = append(dirs, d)
+		}
+		sort.Strings(dirs)
+		for _, d := range dirs {
+			if err := syncDir(d); err != nil {
+				return result, fmt.Errorf("snapshots: sync retired prune directory %q: %w", d, err)
+			}
 		}
 	}
 	return result, nil

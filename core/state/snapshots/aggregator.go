@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"sync"
@@ -905,6 +906,77 @@ func writeEventLogBuildStageUpToMonotonic(db any, manifest *Manifest, maxBlock u
 }
 
 func writeEventLogBuildStageUpToMonotonicForDir(db any, dir string, manifest *Manifest, maxBlock uint64) error {
+	return writeEventLogBuildStageUpToMonotonicForDirValidated(db, dir, manifest, maxBlock, nil)
+}
+
+func sameEventLogRefsUpTo(a, b *Manifest, maxBlock uint64) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	collect := func(m *Manifest) []SegmentRef {
+		var out []SegmentRef
+		for i := range m.Segments {
+			ref := m.Segments[i]
+			if ref.Kind == SegmentEventLog && ref.normalizedDataset() == SegmentDatasetEventLog && ref.ToTxNum <= maxBlock {
+				out = append(out, SegmentRef{
+					Dataset:         SegmentDatasetEventLog,
+					Kind:            SegmentEventLog,
+					FromTxNum:       ref.FromTxNum,
+					ToTxNum:         ref.ToTxNum,
+					Path:            ref.Path,
+					Size:            ref.Size,
+					Checksum:        ref.Checksum,
+					SourceBlockHash: ref.SourceBlockHash,
+				})
+			}
+		}
+		sortSegmentRefsAscending(out)
+		return out
+	}
+	ra := collect(a)
+	rb := collect(b)
+	if len(ra) != len(rb) {
+		return false
+	}
+	for i := range ra {
+		if ra[i] != rb[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func verifyLiveEventSourceHashesFromDB(reader ethdb.KeyValueReader, live *Manifest, maxBlock uint64) (bool, error) {
+	if live == nil {
+		return false, nil
+	}
+	for i := range live.Segments {
+		ref := live.Segments[i]
+		if ref.Kind != SegmentEventLog || ref.normalizedDataset() != SegmentDatasetEventLog || ref.ToTxNum > maxBlock {
+			continue
+		}
+		if ref.SourceBlockHash == "" {
+			continue
+		}
+		wantHash, err := parseEventSourceBlockHash(ref.SourceBlockHash)
+		if err != nil {
+			return false, nil
+		}
+		gotHash, ok, err := rawdb.ReadBlockHashByNumberStrict(reader, ref.ToTxNum)
+		if err != nil {
+			return false, err
+		}
+		if !ok || gotHash != wantHash {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func writeEventLogBuildStageUpToMonotonicForDirValidated(db any, dir string, manifest *Manifest, maxBlock uint64, verifyLive func(live *Manifest, targetBlock uint64) (bool, error)) error {
 	writer, ok := db.(ethdb.KeyValueWriter)
 	if !ok {
 		return nil
@@ -944,7 +1016,37 @@ func writeEventLogBuildStageUpToMonotonicForDir(db any, dir string, manifest *Ma
 	if err != nil || !ok {
 		return err
 	}
-	return writeEventLogBuildStageRowMonotonicLocked(writer, row)
+	if dir != "" && !sameEventLogRefsUpTo(manifest, liveManifest, row.BlockNum) {
+		var verified bool
+		var verifyErr error
+		if verifyLive != nil {
+			verified, verifyErr = verifyLive(liveManifest, row.BlockNum)
+		} else {
+			verified, verifyErr = verifyLiveEventSourceHashesFromDB(reader, liveManifest, row.BlockNum)
+		}
+		if verifyErr != nil || !verified {
+			return verifyErr
+		}
+	}
+	existing, exists, err := rawdb.ReadStageProgressRow(reader, row.Stage)
+	if err != nil {
+		return err
+	}
+	if exists && existing.BlockNum > row.BlockNum {
+		return nil
+	}
+	if exists && existing.BlockNum == row.BlockNum && existing.HasBlockHash == row.HasBlockHash && existing.BlockHash == row.BlockHash {
+		return nil
+	}
+	if dir != "" {
+		// Reconfirm snapshot root directory durability before persisting
+		// recovered event-log stage progress so a crash cannot roll manifest.json
+		// back behind a monotonic DB stage row.
+		if err := syncSnapshotOutputDirWithSync(dir, filepath.Join(dir, ManifestFile), nil); err != nil {
+			return err
+		}
+	}
+	return rawdb.WriteStageProgressRows(writer, []rawdb.StageProgress{row})
 }
 
 func writeEventLogBuildStageRowMonotonicLocked(writer ethdb.KeyValueWriter, row rawdb.StageProgress) error {
@@ -1613,10 +1715,134 @@ func checkDBHistoryStagingResetEpoch(reader ethdb.KeyValueReader, manifest *Mani
 	return nil
 }
 
+func contiguousTxRangesEnd(ranges []TxRange, startTx uint64) uint64 {
+	if len(ranges) == 0 {
+		return 0
+	}
+	sort.Slice(ranges, func(i, j int) bool {
+		if ranges[i].From == ranges[j].From {
+			return ranges[i].To < ranges[j].To
+		}
+		return ranges[i].From < ranges[j].From
+	})
+	next := startTx
+	var visibleEnd uint64
+	for _, r := range ranges {
+		if r.To < next {
+			continue
+		}
+		if r.From > next {
+			break
+		}
+		visibleEnd = r.To
+		if r.To == ^uint64(0) {
+			break
+		}
+		next = r.To + 1
+	}
+	return visibleEnd
+}
+
+// contiguousCoverageBoundForManifest derives a gap-safe upper bound for every
+// Progress field from live's actual active segments and persisted Progress.
+// History and history-accessor coverage MUST be contiguous from VisibleTxStart
+// (default 1) so a manifest with discontinuous segments (e.g. [1,50]+[151,200])
+// never authorizes advancing StageSnapshotHistory / StageSnapshotAccessor past 50.
+func contiguousCoverageBoundForManifest(live *Manifest) *Progress {
+	if live == nil {
+		return nil
+	}
+	if len(live.Segments) == 0 {
+		return cloneProgress(live.Progress)
+	}
+	startTx := live.VisibleTxStart
+	if startTx == 0 {
+		startTx = 1
+	}
+	registry := DefaultDomainRegistry()
+	historyRanges := make(map[SegmentDataset][]TxRange)
+	histAccessorRanges := make(map[SegmentDataset][]TxRange)
+	var latestBound uint64
+	var commitBound uint64
+	var latestAccessorBound uint64
+	hasHistorySegments := false
+
+	for _, ref := range live.Segments {
+		cfg, ok := registry.ConfigForRef(ref)
+		switch ref.Kind {
+		case SegmentLatest:
+			latestBound = max(latestBound, ref.ToTxNum)
+			if ok && cfg.TracksCommitmentFlush {
+				commitBound = max(commitBound, ref.ToTxNum)
+			}
+		case SegmentHistory:
+			if ok && cfg.HasHistory {
+				hasHistorySegments = true
+				historyRanges[cfg.Dataset] = append(historyRanges[cfg.Dataset], TxRange{From: ref.FromTxNum, To: ref.ToTxNum})
+			}
+		case SegmentAccessor:
+			if ok && cfg.HasHistory && cfg.HasHistoryAccessor {
+				histAccessorRanges[cfg.Dataset] = append(histAccessorRanges[cfg.Dataset], TxRange{From: ref.FromTxNum, To: ref.ToTxNum})
+			} else if IsLatestAccessorRef(ref) {
+				latestAccessorBound = max(latestAccessorBound, ref.ToTxNum)
+			}
+		case SegmentBTree:
+			if IsLatestBTreeRef(ref) {
+				latestAccessorBound = max(latestAccessorBound, ref.ToTxNum)
+			}
+		}
+	}
+
+	var historyBound uint64
+	for _, ranges := range historyRanges {
+		historyBound = max(historyBound, contiguousTxRangesEnd(ranges, startTx))
+	}
+	var histAccessorBound uint64
+	for ds, ranges := range histAccessorRanges {
+		dsHistEnd := contiguousTxRangesEnd(historyRanges[ds], startTx)
+		dsAccEnd := min(contiguousTxRangesEnd(ranges, startTx), dsHistEnd)
+		histAccessorBound = max(histAccessorBound, dsAccEnd)
+	}
+	if latestBound > 0 && latestAccessorBound > latestBound {
+		latestAccessorBound = latestBound
+	} else if latestBound == 0 {
+		latestAccessorBound = 0
+	}
+	accessorBound := max(histAccessorBound, latestAccessorBound)
+	if commitBound > latestBound {
+		commitBound = latestBound
+	}
+
+	capWithPersisted := func(segBound, persisted uint64) uint64 {
+		if persisted > 0 {
+			return min(segBound, persisted)
+		}
+		return segBound
+	}
+	var p Progress
+	if live.Progress != nil {
+		p.LatestBuildTxNum = capWithPersisted(latestBound, live.Progress.LatestBuildTxNum)
+		p.HistoryBuildTxNum = capWithPersisted(historyBound, live.Progress.HistoryBuildTxNum)
+		p.AccessorBuildTxNum = capWithPersisted(accessorBound, live.Progress.AccessorBuildTxNum)
+		p.CommitmentFlushTxNum = capWithPersisted(commitBound, live.Progress.CommitmentFlushTxNum)
+		p.HotPruneTxNum = live.Progress.HotPruneTxNum
+		if hasHistorySegments {
+			p.HotPruneTxNum = min(p.HotPruneTxNum, p.HistoryBuildTxNum)
+		}
+		p.HotPruneBlockNum = live.Progress.HotPruneBlockNum
+		p.StateChangeIndexPruneBlockNum = live.Progress.StateChangeIndexPruneBlockNum
+	} else {
+		p.LatestBuildTxNum = latestBound
+		p.HistoryBuildTxNum = historyBound
+		p.AccessorBuildTxNum = accessorBound
+		p.CommitmentFlushTxNum = commitBound
+	}
+	return &p
+}
+
 // clampProgressToManifest bounds proposed progress fields to what live still
-// covers (its persisted Progress or active segments) so a same-epoch manifest
-// replacement with shorter coverage never allows a stale writer to persist
-// higher stage rows.
+// contiguously covers so a same-epoch manifest replacement with shorter or
+// gapped coverage never allows a stale writer to persist higher stage rows.
 func clampProgressToManifest(proposed *Progress, live *Manifest) *Progress {
 	if proposed == nil {
 		return nil
@@ -1624,7 +1850,7 @@ func clampProgressToManifest(proposed *Progress, live *Manifest) *Progress {
 	if live == nil {
 		return &Progress{}
 	}
-	liveBound := progressForInstalledManifest(live)
+	liveBound := contiguousCoverageBoundForManifest(live)
 	if liveBound == nil {
 		return &Progress{}
 	}

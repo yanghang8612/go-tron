@@ -2081,8 +2081,30 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 						return evErr
 					}
 					if hasEventRow {
-						if err := writeEventLogBuildStageRowMonotonicLocked(chainDB, eventRow); err != nil {
-							return err
+						eventVerified := true
+						if !sameEventLogRefsUpTo(manifest, current, eventRow.BlockNum) {
+							if r.cfg.EventLogIndependentFrontier {
+								evPolicy := eventCanonicalScopePolicy{
+									verify:              canonicalEventLogTerminalVerifier(r.chain, eventRow.BlockNum),
+									legacyStateBoundary: newLazyLegacyEventStateBoundary(r.chain, eventRow.BlockNum),
+								}
+								eventVerified, evErr = verifyManifestEventSourceRefsWithPolicy(current, 1, eventRow.BlockNum, evPolicy)
+							} else {
+								eventVerified, evErr = verifyLiveEventSourceHashesFromDB(chainDB, current, eventRow.BlockNum)
+							}
+							if evErr != nil {
+								return evErr
+							}
+						}
+						if eventVerified {
+							if current.Generation != manifest.Generation {
+								if err := syncSnapshotOutputDirWithSync(r.cfg.Dir, filepath.Join(r.cfg.Dir, ManifestFile), nil); err != nil {
+									return err
+								}
+							}
+							if err := writeEventLogBuildStageRowMonotonicLocked(chainDB, eventRow); err != nil {
+								return err
+							}
 						}
 					}
 				}
@@ -3301,7 +3323,9 @@ func (r *Runner) reconcileEventLogBuildStageWithHint(manifest *Manifest, skipIfS
 		if err != nil || !verified {
 			return err
 		}
-		return writeEventLogBuildStageUpToMonotonicForDir(chainDB, r.cfg.Dir, manifest, cap)
+		return writeEventLogBuildStageUpToMonotonicForDirValidated(chainDB, r.cfg.Dir, manifest, cap, func(live *Manifest, targetBlock uint64) (bool, error) {
+			return verifyManifestEventSourceRefsWithPolicy(live, 1, targetBlock, policy)
+		})
 	}
 	return writeEventLogBuildStageMonotonicForDir(chainDB, r.cfg.Dir, manifest)
 }
@@ -3782,13 +3806,21 @@ func (r *Runner) latestBuildStageSeed() (block uint64, ok bool, hadStage bool, e
 	if rangeErr != nil {
 		return 0, false, true, rangeErr
 	}
+	if hasRange && (txRange == nil || txRange.BlockHash != row.BlockHash) {
+		hasRange = false
+		txRange = nil
+	}
 	if !hasRange {
 		txRange, hasRange, rangeErr = stateTxRangeForBlockInManifest(context.Background(), r.cfg.Dir, manifest, row.BlockNum)
 		if rangeErr != nil {
 			return 0, false, true, rangeErr
 		}
+		if hasRange && (txRange == nil || txRange.BlockHash != row.BlockHash) {
+			hasRange = false
+			txRange = nil
+		}
 	}
-	if !hasRange || txRange == nil || manifest.LatestStateTxNum < txRange.EndTxNum {
+	if !hasRange || txRange == nil || txRange.BlockHash != row.BlockHash || manifest.LatestStateTxNum < txRange.EndTxNum {
 		return 0, false, true, nil
 	}
 	return row.BlockNum, true, true, nil

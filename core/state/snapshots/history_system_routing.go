@@ -281,15 +281,11 @@ func readSystemHistoryRoutingBytes(ctx context.Context, dir string, ref SegmentR
 	if image, ok := scope.get(key); ok {
 		return image.data, image.digest, contextError(ctx)
 	}
-	f, err := os.Open(filepath.Join(dir, ref.Path))
+	f, _, _, _, stat, err := openSnapshotRegularFileStrict(dir, ref.Path)
 	if err != nil {
 		return nil, [32]byte{}, err
 	}
 	defer f.Close()
-	stat, err := f.Stat()
-	if err != nil {
-		return nil, [32]byte{}, err
-	}
 	if stat.Size() != int64(ref.Size) {
 		return nil, [32]byte{}, errors.New("snapshots: system history routing size mismatch")
 	}

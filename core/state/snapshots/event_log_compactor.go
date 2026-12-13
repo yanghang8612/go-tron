@@ -918,12 +918,13 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 	keep := make(map[string]struct{}, len(manifest.Segments)+len(newRefs))
 	keepPhys := make(map[string]struct{}, len(manifest.Segments)+len(newRefs))
 	keepDirCache := make(map[string]string, 8)
+	var allBindings []protectedManifestDirBinding
 	addKeep := func(ref SegmentRef) error {
 		if ref.Path == "" {
 			return nil
 		}
 		keep[ref.Path] = struct{}{}
-		phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, keepDirCache, nil)
+		phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, keepDirCache, &allBindings)
 		if physErr != nil {
 			return fmt.Errorf("snapshots: resolve active segment %q before event-log cleanup: %w", ref.Path, physErr)
 		}
@@ -953,6 +954,7 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 	}
 
 	deleted := make(map[string]struct{}, len(sources)+len(replacedIndexes))
+	deletedDirs := make(map[string]struct{})
 	for _, ref := range append(append([]SegmentRef(nil), sources...), replacedIndexes...) {
 		if ref.Path == "" {
 			continue
@@ -973,15 +975,37 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 				return nil
 			}
 			defer endDelete()
+			dirsOK, bindErr := verifySnapshotDirBindings(canonRoot, allBindings)
+			_, _, curPhys, curErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
+			if bindErr != nil || !dirsOK || curErr != nil || curPhys != physPath {
+				return nil
+			}
 			finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
 			defer finishEvict()
-			if err := os.Remove(physPath); err != nil && !os.IsNotExist(err) {
+			if err := os.Remove(physPath); err != nil {
+				if os.IsNotExist(err) {
+					return nil
+				}
 				return fmt.Errorf("snapshots: remove obsolete event-log file %q: %w", ref.Path, err)
 			}
 			deleted[ref.Path] = struct{}{}
+			deletedDirs[filepath.Clean(filepath.Dir(physPath))] = struct{}{}
+			deletedDirs[filepath.Clean(filepath.Dir(filepath.Join(canonRoot, filepath.FromSlash(normRel))))] = struct{}{}
 			return nil
 		}(); err != nil {
 			return deleted, err
+		}
+	}
+	if len(deletedDirs) > 0 {
+		dirs := make([]string, 0, len(deletedDirs))
+		for d := range deletedDirs {
+			dirs = append(dirs, d)
+		}
+		sort.Strings(dirs)
+		for _, d := range dirs {
+			if err := syncDir(d); err != nil {
+				return deleted, fmt.Errorf("snapshots: sync event-log cleanup directory %q: %w", d, err)
+			}
 		}
 	}
 	return deleted, nil

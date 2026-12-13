@@ -739,19 +739,11 @@ func checkSegmentFileMetadataContext(ctx context.Context, dir string, ref Segmen
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	path := filepath.Join(dir, ref.Path)
-	file, err := os.Open(path)
+	file, canonRoot, normRel, physPath, stat, err := openSnapshotRegularFileStrict(dir, ref.Path)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-	stat, err := file.Stat()
-	if err != nil {
-		return err
-	}
-	if stat.IsDir() {
-		return fmt.Errorf("snapshots: segment %q is a directory", ref.Path)
-	}
 	preFP := snapshotFileFingerprint(stat)
 	if ref.Size != 0 && uint64(stat.Size()) != ref.Size {
 		return fmt.Errorf("snapshots: segment %q size %d, want %d", ref.Path, stat.Size(), ref.Size)
@@ -766,6 +758,9 @@ func checkSegmentFileMetadataContext(ctx context.Context, dir string, ref Segmen
 	if _, err := io.Copy(hash, contextReader{ctx: ctx, r: file}); err != nil {
 		return err
 	}
+	if hook := testDuringImmutableFileHashHook; hook != nil {
+		hook(physPath)
+	}
 	got := "sha256:" + hex.EncodeToString(hash.Sum(nil))
 	if !strings.EqualFold(got, ref.Checksum) {
 		return fmt.Errorf("snapshots: segment %q checksum %s, want %s", ref.Path, got, ref.Checksum)
@@ -778,20 +773,23 @@ func checkSegmentFileMetadataContext(ctx context.Context, dir string, ref Segmen
 	if !snapshotFileIdentityMatches(preFP, postFP) {
 		return fmt.Errorf("snapshots: segment %q changed identity during verification", ref.Path)
 	}
-	if canonRoot, rootErr := resolveSnapshotRootStrict(dir); rootErr == nil {
-		if normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, ref.Path); pathErr == nil {
-			lInfo, lErr := os.Lstat(physPath)
-			if lErr != nil {
-				return fmt.Errorf("snapshots: segment %q disappeared during verification: %w", ref.Path, lErr)
-			}
-			lFP := snapshotFileFingerprint(lInfo)
-			if !snapshotFileIdentityMatches(postFP, lFP) {
-				return fmt.Errorf("snapshots: segment %q replaced during verification", ref.Path)
-			}
-			if preFP.hasChangeTime && postFP.hasChangeTime && lFP.hasChangeTime {
-				recordVerifiedSnapshotFileFingerprint(canonRoot, normRel, uint64(postStat.Size()), got, lFP, true)
-			}
-		}
+	_, _, postPhys, pathErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
+	if pathErr != nil {
+		return fmt.Errorf("snapshots: segment %q failed strict path revalidation after verification: %w", ref.Path, pathErr)
+	}
+	if postPhys != physPath {
+		return fmt.Errorf("snapshots: segment %q changed physical binding during verification (%q -> %q)", ref.Path, physPath, postPhys)
+	}
+	lInfo, lErr := os.Lstat(physPath)
+	if lErr != nil {
+		return fmt.Errorf("snapshots: segment %q disappeared during verification: %w", ref.Path, lErr)
+	}
+	lFP := snapshotFileFingerprint(lInfo)
+	if !lInfo.Mode().IsRegular() || !snapshotFileIdentityMatches(postFP, lFP) {
+		return fmt.Errorf("snapshots: segment %q replaced during verification", ref.Path)
+	}
+	if preFP.hasChangeTime && postFP.hasChangeTime && lFP.hasChangeTime {
+		recordVerifiedSnapshotFileFingerprint(canonRoot, normRel, uint64(postStat.Size()), got, lFP, true)
 	}
 	return nil
 }

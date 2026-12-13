@@ -968,12 +968,13 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 	keep := make(map[string]struct{}, len(manifest.Segments)+len(newRefs))
 	keepPhys := make(map[string]struct{}, len(manifest.Segments)+len(newRefs))
 	keepDirCache := make(map[string]string, 8)
+	var allBindings []protectedManifestDirBinding
 	addKeep := func(ref SegmentRef) error {
 		if ref.Path == "" {
 			return nil
 		}
 		keep[ref.Path] = struct{}{}
-		phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, keepDirCache, nil)
+		phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, keepDirCache, &allBindings)
 		if physErr != nil {
 			return fmt.Errorf("snapshots: resolve active segment %q before compaction cleanup: %w", ref.Path, physErr)
 		}
@@ -1015,10 +1016,9 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 		}
 		stateHistoryPhysIDs = make(map[string][][32]byte)
 		stateHistoryPhysUnknown = make(map[string]bool)
-		retDirCache := make(map[string]string, 8)
 		for _, ref := range manifest.Retired {
 			if ref.NormalizedDataset() == SegmentDatasetStateDomainChange && (ref.Kind == SegmentHistory || ref.Kind == SegmentInverted || ref.Kind == SegmentAccessor) {
-				phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, retDirCache, nil)
+				phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, keepDirCache, &allBindings)
 				if physErr != nil {
 					return fmt.Errorf("snapshots: resolve retired staged segment %q before compaction cleanup: %w", ref.Path, physErr)
 				}
@@ -1038,6 +1038,19 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 				}
 			}
 		}
+	}
+	deletedDirs := make(map[string]struct{})
+	recordDeletedDirs := func(normRel, physPath string) {
+		deletedDirs[filepath.Clean(filepath.Dir(physPath))] = struct{}{}
+		deletedDirs[filepath.Clean(filepath.Dir(filepath.Join(canonRoot, filepath.FromSlash(normRel))))] = struct{}{}
+	}
+	verifyBeforeRemove := func(relPath, wantPhys string) bool {
+		dirsOK, dirErr := verifySnapshotDirBindings(canonRoot, allBindings)
+		if dirErr != nil || !dirsOK {
+			return false
+		}
+		_, _, curPhys, pathErr := resolveValidatedSnapshotPath(canonRoot, relPath)
+		return pathErr == nil && curPhys == wantPhys
 	}
 	for _, candidate := range candidates {
 		for _, ref := range append([]SegmentRef{candidate.history}, candidate.companions...) {
@@ -1084,30 +1097,57 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 					if len(ids) == 0 {
 						return nil
 					}
+					var unlinked bool
 					removed, err := withColdGCLeases(binding.manager, ids, func() error {
+						if !verifyBeforeRemove(ref.Path, physPath) {
+							return nil
+						}
 						finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
 						defer finishEvict()
-						if err := os.Remove(physPath); err != nil && !os.IsNotExist(err) {
+						if err := os.Remove(physPath); err != nil {
+							if os.IsNotExist(err) {
+								return nil
+							}
 							return err
 						}
+						unlinked = true
 						return nil
 					})
 					if err != nil {
 						return fmt.Errorf("snapshots: remove obsolete segment %q: %w", ref.Path, err)
 					}
-					if !removed {
-						return nil
+					if removed && unlinked {
+						recordDeletedDirs(normRel, physPath)
 					}
+					return nil
+				}
+				if !verifyBeforeRemove(ref.Path, physPath) {
 					return nil
 				}
 				finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
 				defer finishEvict()
-				if err := os.Remove(physPath); err != nil && !os.IsNotExist(err) {
+				if err := os.Remove(physPath); err != nil {
+					if os.IsNotExist(err) {
+						return nil
+					}
 					return fmt.Errorf("snapshots: remove obsolete segment %q: %w", ref.Path, err)
 				}
+				recordDeletedDirs(normRel, physPath)
 				return nil
 			}(); err != nil {
 				return err
+			}
+		}
+	}
+	if len(deletedDirs) > 0 {
+		dirs := make([]string, 0, len(deletedDirs))
+		for d := range deletedDirs {
+			dirs = append(dirs, d)
+		}
+		sort.Strings(dirs)
+		for _, d := range dirs {
+			if err := syncDir(d); err != nil {
+				return fmt.Errorf("snapshots: sync compaction cleanup directory %q: %w", d, err)
 			}
 		}
 	}

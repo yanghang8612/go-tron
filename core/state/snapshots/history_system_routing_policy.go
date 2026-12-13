@@ -326,6 +326,7 @@ func refreshSystemHistoryRoutingWithLimitsContext(ctx context.Context, dir strin
 	}
 	failedCleanup := &deferredFailedOutputCleanup{dir: dir}
 	defer failedCleanup.Run()
+	maybeDrainSaturatedAbandonedOutputs(dir)
 
 	if !historyReadLeaseGate.TryRLock() {
 		return false, nil

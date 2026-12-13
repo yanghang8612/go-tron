@@ -534,6 +534,7 @@ func refreshSmallSystemHistoryRoutingContext(ctx context.Context, dir string, bu
 func refreshSmallSystemHistoryRoutingWithMinTipContext(ctx context.Context, dir string, busy bool, minTipSources int) (bool, error) {
 	failedCleanup := &deferredFailedOutputCleanup{dir: dir}
 	defer failedCleanup.Run()
+	maybeDrainSaturatedAbandonedOutputs(dir)
 
 	if !historyReadLeaseGate.TryRLock() {
 		return false, nil

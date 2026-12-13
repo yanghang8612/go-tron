@@ -1045,7 +1045,7 @@ func writeLatestJSONSegmentFromIteratorContext(ctx context.Context, dir string, 
 	ownerScope := pendingOutputScopeFromContext(ctx)
 	if outcome, err := installImmutableSnapshotFile(dir, ref.Path, tmpName, ref.Size, ref.Checksum, ownerScope); err != nil {
 		if outcome.Created {
-			if ownerScope == nil && !hasPendingSnapshotBuild(dir) {
+			if ownerScope == nil {
 				queueOrReclaimUnreferencedBuiltOutcome(ctx, dir, nil, ref, outcome)
 			}
 			return ref, err
@@ -1084,14 +1084,23 @@ func OpenLatestSegment(dir string, ref SegmentRef) (*LatestSegment, error) {
 	if ref.Dataset == "" {
 		ref.Dataset = ref.normalizedDataset()
 	}
+	canonRoot, err := resolveSnapshotRootStrict(dir)
+	if err != nil {
+		return nil, err
+	}
+	_, _, physPath, err := resolveValidatedSnapshotPath(canonRoot, ref.Path)
+	if err != nil {
+		return nil, err
+	}
 	if isLatestBinarySegmentPath(ref.Path) {
-		return readLatestBinarySegment(filepath.Join(dir, ref.Path), ref)
+		return readLatestBinarySegment(physPath, ref)
 	}
-	fullPath := filepath.Join(dir, ref.Path)
-	if linfo, lerr := os.Lstat(fullPath); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("snapshots: refusing symlink leaf segment %q", ref.Path)
+	f, _, _, _, _, err := openSnapshotRegularFileStrict(dir, ref.Path)
+	if err != nil {
+		return nil, err
 	}
-	data, err := os.ReadFile(fullPath)
+	defer f.Close()
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return nil, err
 	}
@@ -1147,9 +1156,19 @@ func checkLatestBTreeSegmentContext(ctx context.Context, dir string, ref Segment
 	if err := contextError(ctx); err != nil {
 		return err
 	}
-	path := filepath.Join(dir, ref.Path)
+	canonRoot, err := resolveSnapshotRootStrict(dir)
+	if err != nil {
+		return err
+	}
+	_, _, path, err := resolveValidatedSnapshotPath(canonRoot, ref.Path)
+	if err != nil {
+		return err
+	}
 	if err := verifyLatestBinaryFileRefContext(ctx, path, ref); err != nil {
 		return err
+	}
+	if _, _, postPhys, postErr := resolveValidatedSnapshotPath(canonRoot, ref.Path); postErr != nil || postPhys != path {
+		return fmt.Errorf("snapshots: latest btree %q changed physical binding during verification (%q -> %q, err=%v)", ref.Path, path, postPhys, postErr)
 	}
 	file, header, err := openLatestBinaryBTreeReader(dir, ref)
 	if err != nil {

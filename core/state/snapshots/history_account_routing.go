@@ -830,7 +830,7 @@ func openAccountHistoryRouting(ctx context.Context, dir string, ref SegmentRef) 
 	if err = validateSegmentRef(ref); err != nil {
 		return nil, err
 	}
-	f, err := os.Open(filepath.Join(dir, ref.Path))
+	f, _, _, _, stat, err := openSnapshotRegularFileStrict(dir, ref.Path)
 	if err != nil {
 		return nil, err
 	}
@@ -839,10 +839,6 @@ func openAccountHistoryRouting(ctx context.Context, dir string, ref SegmentRef) 
 			f.Close()
 		}
 	}()
-	stat, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
 	if stat.Size() != int64(ref.Size) {
 		return nil, errAccountRoutingCorrupt
 	}
@@ -2350,6 +2346,7 @@ func refreshAccountHistoryRoutingWithExpansionContext(ctx context.Context, dir s
 func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir string, busy bool, permitExtra func() bool, limits accountRoutingRefreshLimits, policy accountRoutingShardPolicy) (bool, error) {
 	failedCleanup := &deferredFailedOutputCleanup{dir: dir}
 	defer failedCleanup.Run()
+	maybeDrainSaturatedAbandonedOutputs(dir)
 
 	if !historyReadLeaseGate.TryRLock() {
 		return false, nil

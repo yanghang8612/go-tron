@@ -151,64 +151,69 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 	}
 
 	missingByPath := make(map[string]bool, len(chunks))
+	parentsByPath := make(map[string][]string, len(chunks))
 	parentCache := make(map[string]os.FileInfo, len(chunks))
-	requiredParents := make(map[string]os.FileInfo, len(chunks))
-	checkMissingWithParents := func(relPath string) (bool, error) {
+	probeCount := 0
+	probeMissingWithParents := func(relPath string) (bool, []string, error) {
 		if relPath == "" {
-			return false, nil
+			return false, nil, nil
 		}
 		if missingByPath[relPath] {
-			return true, nil
+			return true, parentsByPath[relPath], nil
 		}
+		probeCount++
 		abs := filepath.Join(dir, filepath.FromSlash(relPath))
 		info, err := fs.lstat(abs)
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return false, ctxErr
+			return false, nil, ctxErr
 		}
 		if err == nil {
 			// Regular files, symlinks (including dangling ones), directories and
 			// every other existing object remain represented in retired metadata.
 			_ = info
-			return false, nil
+			return false, nil, nil
 		}
 		if !os.IsNotExist(err) {
-			return false, nil
+			return false, nil, nil
 		}
 		parents, ok := retiredMetadataParentsPresent(ctx, dir, relPath, fs.lstat, parentCache)
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return false, nil, err
 		}
 		if !ok {
-			return false, nil
+			return false, nil, nil
 		}
-		for _, parent := range parents {
-			requiredParents[parent] = parentCache[parent]
-		}
-		missingByPath[relPath] = true
-		return true, nil
+		return true, parents, nil
 	}
 
 	// On staging-bound directories, state-domain-change history retired metadata
-	// MUST be retired atomically by complete 3-leg trio so bounded sweeps never
-	// bisect a trio across sweep windows and wedge staged publication.
+	// MUST be retired atomically by concrete 3-path trio (using contentID solely
+	// for CanGCCold authorization) and charged against the SAME per-sweep budget
+	// as ordinary refs so bounded sweeps neither bisect trios nor exceed limit.
 	stagingBinding, staged := historyStagingRetentionFor(dir)
-	var stagedRetiredIDs map[string][32]byte
-	var stagedRetiredTrios map[[32]byte][3]SegmentRef
+	var stagedTriosByPath map[string]*historyStagingConcreteTrio
 	stagedReady := false
 	if staged && stagingBinding != nil && stagingBinding.manager != nil && stagingBinding.isReady() {
-		if ids, trios, trioErr := retiredHistoryStagingTrioMembers(old); trioErr == nil {
-			stagedRetiredIDs = ids
-			stagedRetiredTrios = trios
+		if trios, trioErr := retiredHistoryStagingConcreteTrios(old); trioErr == nil {
+			stagedTriosByPath = trios
 			stagedReady = true
 		}
 	}
-	stagedTrioCap := max(1, limit/3)
-	stagedEvaluatedTrios := make(map[[32]byte]bool)
-	stagedEligibleTrios := make(map[[32]byte]bool)
-	stagedPathToTrio := make(map[string][32]byte)
-	var firstDeferredStagedKey retiredMetadataSortKey
-	hasDeferredStagedKey := false
+	stagedEvaluatedTrios := make(map[historyStagingTrioKey]bool)
+	stagedEligibleTrios := make(map[historyStagingTrioKey]*historyStagingConcreteTrio)
+	stagedPathToTrio := make(map[string]historyStagingTrioKey)
+	canGCColdCache := make(map[[32]byte]bool)
+	var firstDeferredKey retiredMetadataSortKey
+	hasDeferredKey := false
+	noteDeferred := func(key retiredMetadataSortKey) {
+		if !hasDeferredKey {
+			firstDeferredKey = key
+			hasDeferredKey = true
+		}
+	}
 	hasNonStagedMissing := false
+	plannedRemovals := 0
+	probeLimit := max(3, limit)
 
 	for _, chunk := range chunks {
 		if err := ctx.Err(); err != nil {
@@ -220,30 +225,39 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 			if !stagedReady {
 				continue
 			}
-			trioID, known := stagedRetiredIDs[sampleRef.Path]
+			trio, known := stagedTriosByPath[sampleRef.Path]
 			if !known {
 				// Incomplete retired trio remains protected; never bisect or drop.
 				continue
 			}
-			if _, seen := stagedEvaluatedTrios[trioID]; seen {
+			if _, seen := stagedEvaluatedTrios[trio.key]; seen {
 				continue
 			}
-			if len(stagedEligibleTrios) >= stagedTrioCap {
-				if !hasDeferredStagedKey {
-					firstDeferredStagedKey = chunk.key
-					hasDeferredStagedKey = true
+			trioRows := trio.rowCount
+			if trioRows < 3 {
+				trioRows = 3
+			}
+			if (plannedRemovals > 0 && plannedRemovals+trioRows > limit) || (probeCount > 0 && probeCount+3 > probeLimit) {
+				noteDeferred(chunk.key)
+				continue
+			}
+			stagedEvaluatedTrios[trio.key] = true
+			canGC, cached := canGCColdCache[trio.contentID]
+			if !cached {
+				var gcErr error
+				canGC, gcErr = stagingBinding.manager.CanGCCold(trio.contentID)
+				if gcErr != nil {
+					canGC = false
 				}
+				canGCColdCache[trio.contentID] = canGC
+			}
+			if !canGC {
 				continue
 			}
-			stagedEvaluatedTrios[trioID] = true
-			canGC, gcErr := stagingBinding.manager.CanGCCold(trioID)
-			if gcErr != nil || !canGC {
-				continue
-			}
-			trio := stagedRetiredTrios[trioID]
+			var legParents [3][]string
 			allAbsent := true
-			for _, leg := range trio {
-				absent, checkErr := checkMissingWithParents(leg.Path)
+			for idx, leg := range trio.refs {
+				absent, parents, checkErr := probeMissingWithParents(leg.Path)
 				if checkErr != nil {
 					return retiredMetadataSweepResult{Manifest: old, Next: cursor, Scanned: result.Scanned}, checkErr
 				}
@@ -251,25 +265,40 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 					allAbsent = false
 					break
 				}
+				legParents[idx] = parents
 			}
 			if !allAbsent {
 				continue
 			}
-			stagedEligibleTrios[trioID] = true
-			for _, leg := range trio {
-				stagedPathToTrio[leg.Path] = trioID
+			stagedEligibleTrios[trio.key] = trio
+			for idx, leg := range trio.refs {
+				missingByPath[leg.Path] = true
+				parentsByPath[leg.Path] = legParents[idx]
+				stagedPathToTrio[leg.Path] = trio.key
 			}
+			plannedRemovals += trioRows
 			continue
 		}
-		absent, checkErr := checkMissingWithParents(sampleRef.Path)
+		chunkLen := chunk.end - chunk.start
+		if (plannedRemovals > 0 && plannedRemovals+chunkLen > limit) || (probeCount > 0 && probeCount+1 > probeLimit) {
+			noteDeferred(chunk.key)
+			continue
+		}
+		absent, parents, checkErr := probeMissingWithParents(sampleRef.Path)
 		if checkErr != nil {
 			return retiredMetadataSweepResult{Manifest: old, Next: cursor, Scanned: result.Scanned}, checkErr
 		}
 		if absent {
+			missingByPath[sampleRef.Path] = true
+			parentsByPath[sampleRef.Path] = parents
 			hasNonStagedMissing = true
+			plannedRemovals += chunkLen
 		}
 	}
 	if !hasNonStagedMissing && len(stagedEligibleTrios) == 0 {
+		if hasDeferredKey {
+			result.Next = retiredMetadataSweepCursor{Key: firstDeferredKey, Valid: true}
+		}
 		return result, nil
 	}
 	// Retired and active path uniqueness is not a Manifest.Validate invariant.
@@ -281,15 +310,28 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 		}
 		if missingByPath[ref.Path] {
 			delete(missingByPath, ref.Path)
-			if trioID, inTrio := stagedPathToTrio[ref.Path]; inTrio && stagedEligibleTrios[trioID] {
-				delete(stagedEligibleTrios, trioID)
-				for _, leg := range stagedRetiredTrios[trioID] {
-					delete(missingByPath, leg.Path)
+			delete(parentsByPath, ref.Path)
+			if trioKey, inTrio := stagedPathToTrio[ref.Path]; inTrio {
+				if trio, ok := stagedEligibleTrios[trioKey]; ok {
+					delete(stagedEligibleTrios, trioKey)
+					for _, leg := range trio.refs {
+						delete(missingByPath, leg.Path)
+						delete(parentsByPath, leg.Path)
+					}
 				}
 			}
 			if len(missingByPath) == 0 {
+				if hasDeferredKey {
+					result.Next = retiredMetadataSweepCursor{Key: firstDeferredKey, Valid: true}
+				}
 				return result, nil
 			}
+		}
+	}
+	requiredParents := make(map[string]os.FileInfo, len(parentsByPath))
+	for _, parents := range parentsByPath {
+		for _, parent := range parents {
+			requiredParents[parent] = parentCache[parent]
 		}
 	}
 	// Detect a root replacement/unmount between the leaf checks and forgetting
@@ -313,7 +355,7 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 		}
 	}
 
-	remove := make(map[int]struct{}, result.Scanned+len(stagedEligibleTrios)*3)
+	remove := make(map[int]struct{}, plannedRemovals)
 	for _, chunk := range chunks {
 		sampleRef := old.Retired[chunk.start]
 		if staged && sampleRef.NormalizedDataset() == SegmentDatasetStateDomainChange && isHistoryCoverageFamilyRef(sampleRef) {
@@ -336,12 +378,17 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 			if ref.NormalizedDataset() != SegmentDatasetStateDomainChange || !isHistoryCoverageFamilyRef(ref) {
 				continue
 			}
-			if trioID, known := stagedRetiredIDs[ref.Path]; known && stagedEligibleTrios[trioID] {
-				remove[i] = struct{}{}
+			if trio, known := stagedTriosByPath[ref.Path]; known {
+				if _, drop := stagedEligibleTrios[trio.key]; drop {
+					remove[i] = struct{}{}
+				}
 			}
 		}
 	}
 	if len(remove) == 0 {
+		if hasDeferredKey {
+			result.Next = retiredMetadataSweepCursor{Key: firstDeferredKey, Valid: true}
+		}
 		return result, nil
 	}
 	filtered := make([]SegmentRef, 0, len(old.Retired)-len(remove))
@@ -362,8 +409,8 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 	result.Removed = len(remove)
 
 	last := chunks[len(chunks)-1]
-	if hasDeferredStagedKey {
-		result.Next = retiredMetadataSweepCursor{Key: firstDeferredStagedKey, Valid: true}
+	if hasDeferredKey {
+		result.Next = retiredMetadataSweepCursor{Key: firstDeferredKey, Valid: true}
 	} else if last.end < last.groupEnd {
 		// Removed rows shift the remaining same-path group to its beginning.
 		// Recheck it next time rather than applying an offset to the new slice.

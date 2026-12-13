@@ -739,7 +739,7 @@ func (f *hashedRoutingFamily) open(ctx context.Context, dir string, ref SegmentR
 	if err = validateSegmentRef(ref); err != nil {
 		return nil, err
 	}
-	file, err := os.Open(filepath.Join(dir, ref.Path))
+	file, _, _, _, stat, err := openSnapshotRegularFileStrict(dir, ref.Path)
 	if err != nil {
 		return nil, err
 	}
@@ -748,10 +748,6 @@ func (f *hashedRoutingFamily) open(ctx context.Context, dir string, ref SegmentR
 			file.Close()
 		}
 	}()
-	stat, err := file.Stat()
-	if err != nil {
-		return nil, err
-	}
 	if stat.Size() != int64(ref.Size) {
 		return nil, f.corruptErr
 	}
@@ -2146,6 +2142,7 @@ func (f *hashedRoutingFamily) checkContext(ctx context.Context, dir string, mani
 func (f *hashedRoutingFamily) refreshContext(ctx context.Context, dir string, busy bool) (bool, error) {
 	failedCleanup := &deferredFailedOutputCleanup{dir: dir}
 	defer failedCleanup.Run()
+	maybeDrainSaturatedAbandonedOutputs(dir)
 
 	if !historyReadLeaseGate.TryRLock() {
 		return false, nil

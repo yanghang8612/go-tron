@@ -5229,8 +5229,14 @@ func writeStateDomainChangeBinaryFileInDir(dir, relPath string, data []byte, own
 	}
 	sum := sha256.Sum256(data)
 	checksum := "sha256:" + hex.EncodeToString(sum[:])
-	_, err = installImmutableSnapshotFile(dir, relPath, tmpName, uint64(len(data)), checksum, ownerScope)
-	return err
+	outcome, err := installImmutableSnapshotFile(dir, relPath, tmpName, uint64(len(data)), checksum, ownerScope)
+	if err != nil {
+		if outcome.Created && ownerScope == nil {
+			reclaimUnreferencedBuiltOutcome(dir, nil, SegmentRef{Path: relPath, Size: uint64(len(data)), Checksum: checksum}, outcome)
+		}
+		return err
+	}
+	return nil
 }
 
 func stateDomainChangeBinaryIndexPath(segmentPath string) string {

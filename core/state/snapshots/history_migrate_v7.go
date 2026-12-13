@@ -60,6 +60,21 @@ func MigrateHistoryV7(dir string, opts HistoryV7MigrationOptions) (*HistoryV7Mig
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	rootSyncFn := func(d string) error {
+		return syncSnapshotOutputDirWithSync(d, filepath.Join(d, ManifestFile), nil)
+	}
+	// If an earlier interrupted migration (e.g. post-rename manifest dir-sync
+	// failure on an earlier trio) left staging cold dependencies unreconciled
+	// (ready == false), reconcile and restore readiness BEFORE attempting any
+	// further trio migrations so multi-trio retries never stay blocked.
+	if bound, present := historyStagingRetentionFor(dir); present && !bound.isReady() {
+		if err := reconcileHistoryStagingColdDependenciesWithSync(ctx, dir, rootSyncFn); err != nil {
+			return nil, err
+		}
+		if !bound.isReady() {
+			return nil, errors.New("snapshots: history staging cold dependencies not reconciled")
+		}
+	}
 	manifest, err := LoadProductionManifest(dir)
 	if err != nil {
 		return nil, err
@@ -164,13 +179,11 @@ func MigrateHistoryV7(dir string, opts HistoryV7MigrationOptions) (*HistoryV7Mig
 					stagingBinding = bound
 				}
 				prevStagingReady := false
-				_, err := NewAggregator(dir).integrateWithPhysicalCheckCoordinatedAndSync(
+				publishedManifest, err := NewAggregator(dir).integrateWithPhysicalCheckCoordinatedAndSync(
 					selection.fromTxNum,
 					selection.toTxNum,
 					refs,
-					func(d string) error {
-						return syncSnapshotOutputDirWithSync(d, filepath.Join(d, ManifestFile), nil)
-					},
+					rootSyncFn,
 					stagingBinding != nil,
 					func(current *Manifest) error {
 						if stagingBinding == nil && historyStagingColdRetentionActive(dir) {
@@ -209,6 +222,9 @@ func MigrateHistoryV7(dir string, opts HistoryV7MigrationOptions) (*HistoryV7Mig
 						stagingBinding.setReadyLocked(prevStagingReady)
 					}
 					return err
+				}
+				if publishedManifest != nil {
+					manifest = publishedManifest
 				}
 				return nil
 			}()
@@ -255,9 +271,6 @@ func MigrateHistoryV7(dir string, opts HistoryV7MigrationOptions) (*HistoryV7Mig
 	}
 	// Reconfirm snapshot root directory durability before returning success on
 	// an already-current retry following an earlier post-rename sync failure.
-	rootSyncFn := func(d string) error {
-		return syncSnapshotOutputDirWithSync(d, filepath.Join(d, ManifestFile), nil)
-	}
 	if err := rootSyncFn(dir); err != nil {
 		return result, err
 	}

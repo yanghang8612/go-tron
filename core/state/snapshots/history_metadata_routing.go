@@ -597,15 +597,11 @@ func readMetadataHistoryRouting(ctx context.Context, dir string, ref SegmentRef)
 	if err := validateSegmentRef(ref); err != nil {
 		return nil, err
 	}
-	f, err := os.Open(filepath.Join(dir, ref.Path))
+	f, _, _, _, stat, err := openSnapshotRegularFileStrict(dir, ref.Path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	stat, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
 	if uint64(stat.Size()) != ref.Size {
 		return nil, errors.New("snapshots: metadata routing size mismatch")
 	}
@@ -1469,6 +1465,7 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 	// have been released (avoiding self-blocking tryHistoryRetirement).
 	failedCleanup := &deferredFailedOutputCleanup{dir: dir}
 	defer failedCleanup.Run()
+	maybeDrainSaturatedAbandonedOutputs(dir)
 
 	if !historyReadLeaseGate.TryRLock() {
 		return false, nil

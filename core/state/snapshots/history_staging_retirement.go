@@ -11,49 +11,75 @@ import (
 	"github.com/tronprotocol/go-tron/core/rawdb"
 )
 
+// historyStagingTrioKey uniquely identifies a concrete 3-file state-history trio
+// by its three manifest-relative paths, independently of its content-addressed
+// ContentID (two distinct paths with identical bytes share a ContentID but must
+// remain separate concrete trios for presence checks and metadata retirement).
+type historyStagingTrioKey [3]string
+
+type historyStagingConcreteTrio struct {
+	key       historyStagingTrioKey
+	contentID [32]byte
+	refs      [3]SegmentRef
+	rowCount  int
+}
+
 // retiredHistoryStagingTrios derives immutable ContentIDs from complete
 // retired state-history trios. An incomplete/legacy trio has no deletion
 // authorization and remains on disk until it can be inspected explicitly.
 func retiredHistoryStagingTrios(manifest *Manifest) (map[string][32]byte, [][32]byte, error) {
-	paths, ids, _, err := historyStagingTrioMembersFromSlice(manifest.Retired)
-	return paths, ids, err
+	return historyStagingTriosFromSlice(manifest.Retired)
 }
 
-func retiredHistoryStagingTrioMembers(manifest *Manifest) (map[string][32]byte, map[[32]byte][3]SegmentRef, error) {
+func retiredHistoryStagingConcreteTrios(manifest *Manifest) (map[string]*historyStagingConcreteTrio, error) {
 	if manifest == nil {
-		return nil, nil, nil
+		return nil, nil
 	}
-	paths, _, members, err := historyStagingTrioMembersFromSlice(manifest.Retired)
-	return paths, members, err
+	return historyStagingConcreteTriosFromSlice(manifest.Retired)
 }
 
 func activeHistoryStagingTrios(manifest *Manifest) (map[string][32]byte, [][32]byte, error) {
 	if manifest == nil {
 		return nil, nil, nil
 	}
-	paths, ids, _, err := historyStagingTrioMembersFromSlice(manifest.Segments)
-	return paths, ids, err
+	return historyStagingTriosFromSlice(manifest.Segments)
 }
 
 func historyStagingTriosFromSlice(refs []SegmentRef) (map[string][32]byte, [][32]byte, error) {
-	paths, ids, _, err := historyStagingTrioMembersFromSlice(refs)
-	return paths, ids, err
+	triosByPath, err := historyStagingConcreteTriosFromSlice(refs)
+	if err != nil {
+		return nil, nil, err
+	}
+	paths := make(map[string][32]byte, len(triosByPath))
+	seenIDs := make(map[[32]byte]struct{}, len(triosByPath)/3+1)
+	for path, trio := range triosByPath {
+		paths[path] = trio.contentID
+		seenIDs[trio.contentID] = struct{}{}
+	}
+	ids := make([][32]byte, 0, len(seenIDs))
+	for id := range seenIDs {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return string(ids[i][:]) < string(ids[j][:]) })
+	return paths, ids, nil
 }
 
-func historyStagingTrioMembersFromSlice(refs []SegmentRef) (map[string][32]byte, [][32]byte, map[[32]byte][3]SegmentRef, error) {
+func historyStagingConcreteTriosFromSlice(refs []SegmentRef) (map[string]*historyStagingConcreteTrio, error) {
 	byPath := make(map[string]SegmentRef, len(refs))
+	pathCounts := make(map[string]int, len(refs))
 	for _, ref := range refs {
 		if prior, exists := byPath[ref.Path]; exists && prior != ref {
-			return nil, nil, nil, fmt.Errorf("snapshots: path %q has conflicting metadata", ref.Path)
+			return nil, fmt.Errorf("snapshots: path %q has conflicting metadata", ref.Path)
 		}
 		byPath[ref.Path] = ref
+		pathCounts[ref.Path]++
 	}
-	paths := make(map[string][32]byte)
-	members := make(map[[32]byte][3]SegmentRef)
+	triosByPath := make(map[string]*historyStagingConcreteTrio)
 	cfg, ok := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
 	if !ok {
-		return nil, nil, nil, errors.New("snapshots: missing state history domain registry")
+		return nil, errors.New("snapshots: missing state history domain registry")
 	}
+	seenKeys := make(map[historyStagingTrioKey]struct{})
 	for _, history := range refs {
 		if history.NormalizedDataset() != SegmentDatasetStateDomainChange || history.Kind != SegmentHistory {
 			continue
@@ -63,25 +89,30 @@ func historyStagingTrioMembersFromSlice(refs []SegmentRef) (map[string][32]byte,
 		if !hasIdx || !hasAccessor || idx.Kind != SegmentInverted || accessor.Kind != SegmentAccessor || idx.FromTxNum != history.FromTxNum || idx.ToTxNum != history.ToTxNum || accessor.FromTxNum != history.FromTxNum || accessor.ToTxNum != history.ToTxNum {
 			continue // incomplete trio remains physically protected
 		}
-		trio := [3]SegmentRef{history, idx, accessor}
-		id, err := historyStagingTrioID(trio)
+		key := historyStagingTrioKey{history.Path, idx.Path, accessor.Path}
+		if _, dup := seenKeys[key]; dup {
+			continue
+		}
+		trioRefs := [3]SegmentRef{history, idx, accessor}
+		id, err := historyStagingTrioID(trioRefs)
 		if err != nil {
 			continue
 		} // missing checksum is not a GC proof
-		for _, ref := range trio {
-			if prior, present := paths[ref.Path]; present && prior != id {
-				return nil, nil, nil, fmt.Errorf("snapshots: path %q has conflicting content IDs", ref.Path)
-			}
-			paths[ref.Path] = id
+		seenKeys[key] = struct{}{}
+		trio := &historyStagingConcreteTrio{
+			key:       key,
+			contentID: id,
+			refs:      trioRefs,
+			rowCount:  pathCounts[history.Path] + pathCounts[idx.Path] + pathCounts[accessor.Path],
 		}
-		members[id] = trio
+		for _, ref := range trioRefs {
+			if prior, present := triosByPath[ref.Path]; present && prior.key != trio.key {
+				return nil, fmt.Errorf("snapshots: path %q belongs to conflicting concrete trios", ref.Path)
+			}
+			triosByPath[ref.Path] = trio
+		}
 	}
-	ids := make([][32]byte, 0, len(members))
-	for id := range members {
-		ids = append(ids, id)
-	}
-	sort.Slice(ids, func(i, j int) bool { return string(ids[i][:]) < string(ids[j][:]) })
-	return paths, ids, members, nil
+	return triosByPath, nil
 }
 
 // validateRemoteManifestStagingCompatibility verifies BEFORE replacing

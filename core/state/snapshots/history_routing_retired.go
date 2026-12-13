@@ -90,7 +90,12 @@ func pruneRetiredHistoryRoutingContext(ctx context.Context, dir string, cursor r
 			return result, nil
 		}
 	}
-	manifest, err := loadProductionManifestReadOnly(dir)
+	canonRoot, err := resolveSnapshotRootStrict(dir)
+	if err != nil {
+		result.Deferred = true
+		return result, err
+	}
+	manifest, err := loadProductionManifestReadOnly(canonRoot)
 	if os.IsNotExist(err) {
 		return result, nil
 	}
@@ -107,26 +112,47 @@ func pruneRetiredHistoryRoutingContext(ctx context.Context, dir string, cursor r
 			}
 		}
 	}
-	for _, ref := range manifest.Segments {
+	protectedPhys := make(map[string]struct{})
+	var protectedBindings []protectedManifestDirBinding
+	protDirCache := make(map[string]string, 8)
+	addProtected := func(ref SegmentRef) error {
+		if ref.Path == "" {
+			return nil
+		}
 		delete(candidates, ref.Path)
+		phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, protDirCache, &protectedBindings)
+		if physErr != nil {
+			return fmt.Errorf("snapshots: resolve protected segment %q before routing retirement: %w", ref.Path, physErr)
+		}
+		protectedPhys[phys] = struct{}{}
+		return nil
+	}
+	for _, ref := range manifest.Segments {
+		if err := addProtected(ref); err != nil {
+			result.Deferred = true
+			return result, err
+		}
 	}
 	// Even a malformed duplicate retired identity cannot authorize deletion of
-	// a canonical recovery object that happens to use the same path.
+	// a canonical recovery object that happens to use the same path or physical file.
 	for _, ref := range manifest.Retired {
 		if !historyRoutingRetiredObject(ref) {
-			delete(candidates, ref.Path)
+			if err := addProtected(ref); err != nil {
+				result.Deferred = true
+				return result, err
+			}
 		}
 	}
 	if len(candidates) == 0 {
 		result.Next = next
 		return result, nil
 	}
-	if ok, e := protectPublishedRoutingObjects(ctx, dir, candidates); e != nil || !ok {
+	if ok, e := protectPublishedRoutingObjects(ctx, canonRoot, candidates, protectedPhys, protDirCache, &protectedBindings); e != nil || !ok {
 		result.Deferred = true
 		return result, e
 	}
 	if len(candidates) > 0 {
-		if err := syncSnapshotDir(dir); err != nil {
+		if err := syncSnapshotDir(canonRoot); err != nil {
 			result.Deferred = true
 			return result, err
 		}
@@ -138,12 +164,19 @@ func pruneRetiredHistoryRoutingContext(ctx context.Context, dir string, cursor r
 		if err := contextError(ctx); err != nil {
 			return result, err
 		}
-		if isPendingSnapshotOutput(dir, path) {
+		normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, path)
+		if pathErr != nil {
+			result.Deferred = true
+			return result, fmt.Errorf("snapshots: validate retired routing %q before remove: %w", path, pathErr)
+		}
+		if _, keep := protectedPhys[physPath]; keep {
+			continue
+		}
+		if isPendingSnapshotOutput(canonRoot, normRel) {
 			result.Deferred = true
 			continue
 		}
-		full := filepath.Join(dir, path)
-		before, e := os.Lstat(full)
+		before, e := os.Lstat(physPath)
 		if os.IsNotExist(e) {
 			continue
 		}
@@ -153,7 +186,7 @@ func pruneRetiredHistoryRoutingContext(ctx context.Context, dir string, cursor r
 		if !before.Mode().IsRegular() || before.Size() < 8 || uint64(before.Size()) != ref.Size {
 			continue
 		}
-		f, e := os.Open(full)
+		f, e := os.Open(physPath)
 		if e != nil {
 			return result, e
 		}
@@ -164,10 +197,13 @@ func pruneRetiredHistoryRoutingContext(ctx context.Context, dir string, cursor r
 		if readErr != nil || statErr != nil || closeErr != nil || !os.SameFile(before, inspected) || !historyRoutingMagicMatches(ref.Kind, magic[:]) {
 			continue
 		}
-		after, e := os.Lstat(full)
+		after, e := os.Lstat(physPath)
 		currentRoot, re := os.Lstat(dir)
 		currentParent, de := os.Lstat(filepath.Join(dir, "history"))
-		if e != nil || re != nil || de != nil || !os.SameFile(before, after) || !os.SameFile(root, currentRoot) || !os.SameFile(parent, currentParent) {
+		dirsOK, bindErr := verifySnapshotDirBindings(canonRoot, protectedBindings)
+		_, _, curPhys, curPathErr := resolveValidatedSnapshotPath(canonRoot, path)
+		if e != nil || re != nil || de != nil || bindErr != nil || !dirsOK || curPathErr != nil || curPhys != physPath ||
+			!os.SameFile(before, after) || !os.SameFile(root, currentRoot) || !os.SameFile(parent, currentParent) {
 			result.Deferred = true
 			return result, nil
 		}
@@ -175,14 +211,14 @@ func pruneRetiredHistoryRoutingContext(ctx context.Context, dir string, cursor r
 			return result, err
 		}
 		deleted, e := func() (bool, error) {
-			endDelete, canDelete := beginPendingOutputDelete(dir, path)
+			endDelete, canDelete := beginPendingOutputDelete(canonRoot, normRel)
 			if !canDelete {
 				return false, nil
 			}
 			defer endDelete()
-			finishEvict := beginEvictImmutableReadCachesForPath(dir, path)
+			finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
 			defer finishEvict()
-			if err := os.Remove(full); err != nil {
+			if err := os.Remove(physPath); err != nil {
 				return false, err
 			}
 			return true, nil
@@ -210,9 +246,9 @@ func pruneRetiredHistoryRoutingContext(ctx context.Context, dir string, cursor r
 // and content-addressed name before trusting absence. A legacy mutable catalog
 // or an oversized collection defers this optional cleanup without weakening
 // the ordinary snapshot/retirement verifier.
-func protectPublishedRoutingObjects(ctx context.Context, dir string, candidates map[string]SegmentRef) (bool, error) {
+func protectPublishedRoutingObjects(ctx context.Context, canonRoot string, candidates map[string]SegmentRef, protectedPhys map[string]struct{}, dirCache map[string]string, bindings *[]protectedManifestDirBinding) (bool, error) {
 	catalogPath, catalogChecksum := "", ""
-	if data, within, err := readRoutingRetiredMetadata(ctx, filepath.Join(dir, SnapshotCatalogFile), 1<<20); err == nil {
+	if data, within, err := readRoutingRetiredMetadata(ctx, filepath.Join(canonRoot, SnapshotCatalogFile), 1<<20); err == nil {
 		if !within {
 			return false, nil
 		}
@@ -230,7 +266,7 @@ func protectPublishedRoutingObjects(ctx context.Context, dir string, candidates 
 	} else if !os.IsNotExist(err) {
 		return false, err
 	}
-	root := filepath.Join(dir, SnapshotPublishedDir)
+	root := filepath.Join(canonRoot, SnapshotPublishedDir)
 	rootInfo, err := os.Lstat(root)
 	if os.IsNotExist(err) {
 		return catalogPath == "", nil
@@ -238,7 +274,7 @@ func protectPublishedRoutingObjects(ctx context.Context, dir string, candidates 
 	if err != nil {
 		return false, err
 	}
-	if err := syncPublishedSnapshotManifestsDir(dir); err != nil {
+	if err := syncPublishedSnapshotManifestsDir(canonRoot); err != nil {
 		return false, err
 	}
 	if !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
@@ -303,7 +339,17 @@ func protectPublishedRoutingObjects(ctx context.Context, dir string, candidates 
 			catalogFound = true
 		}
 		for _, ref := range m.Segments {
+			if ref.Path == "" {
+				continue
+			}
 			delete(candidates, ref.Path)
+			if protectedPhys != nil {
+				phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, dirCache, bindings)
+				if physErr != nil {
+					return false, fmt.Errorf("snapshots: resolve published segment %q before routing retirement: %w", ref.Path, physErr)
+				}
+				protectedPhys[phys] = struct{}{}
+			}
 		}
 	}
 	return catalogFound, nil
@@ -352,138 +398,254 @@ func removeUnreferencedBuiltRoutingFile(dir string, manifest *Manifest, ref Segm
 	reclaimUnreferencedBuiltOutput(dir, manifest, builtOutputCleanupCandidate{ref: ref})
 }
 
+func isPermanentInvalidSnapshotPathError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "empty snapshot root or relative path") ||
+		strings.Contains(msg, "invalid relative snapshot path") ||
+		strings.Contains(msg, "escapes root")
+}
+
 func attemptRemoveUnreferencedBuiltOutput(dir string, manifest *Manifest, cand builtOutputCleanupCandidate) builtOutputReclaimOutcome {
-	ref := cand.ref
-	if dir == "" || ref.Path == "" {
+	outcomes := attemptRemoveUnreferencedBuiltOutputsBatch(dir, manifest, []builtOutputCleanupCandidate{cand})
+	if len(outcomes) == 0 {
 		return builtOutputReclaimDone
+	}
+	return outcomes[0]
+}
+
+// attemptRemoveUnreferencedBuiltOutputsBatch reclaims a batch of abandoned
+// output candidates under ONE retirement-gate + manifestPublicationMu
+// acquisition, ONE root/published dir sync, and ONE forced manifest index
+// refresh (avoiding O(Q * R) manifest re-indexing during saturation drains).
+func attemptRemoveUnreferencedBuiltOutputsBatch(dir string, manifest *Manifest, candidates []builtOutputCleanupCandidate) []builtOutputReclaimOutcome {
+	outcomes := make([]builtOutputReclaimOutcome, len(candidates))
+	if dir == "" || len(candidates) == 0 {
+		return outcomes
 	}
 	canonRoot, err := resolveSnapshotRootStrict(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return builtOutputReclaimDone
+			return outcomes
 		}
-		return builtOutputReclaimRetry
-	}
-	normRel, _, physPath, err := resolveValidatedSnapshotPath(canonRoot, ref.Path)
-	if err != nil {
-		return builtOutputReclaimDone
-	}
-	if cand.physKey != "" && physPath != cand.physKey {
-		// Directory symlink retargeted away from the originally created file.
-		return builtOutputReclaimDone
-	}
-	manifestReferencesPath := func(m *Manifest, relPath, targetPhys string) bool {
-		if m == nil {
-			return false
+		for i := range outcomes {
+			outcomes[i] = builtOutputReclaimRetry
 		}
-		dirCache := make(map[string]string, 4)
-		check := func(existing SegmentRef) bool {
+		return outcomes
+	}
+	if rootInfo, rootStatErr := os.Lstat(canonRoot); os.IsNotExist(rootStatErr) {
+		for _, cand := range candidates {
+			if cand.physKey != "" {
+				clearOutputOwnershipIfMatch(canonRoot, cand.physKey, cand.ownerEpoch)
+			}
+		}
+		return outcomes
+	} else if rootStatErr != nil || !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
+		for i := range outcomes {
+			outcomes[i] = builtOutputReclaimRetry
+		}
+		return outcomes
+	}
+
+	var preManifestPaths map[string]struct{}
+	var preManifestPhys map[string]struct{}
+	preManifestFailed := false
+	if manifest != nil {
+		preManifestPaths = make(map[string]struct{}, len(manifest.Segments)+len(manifest.Retired))
+		preManifestPhys = make(map[string]struct{}, len(manifest.Segments)+len(manifest.Retired))
+		preDirCache := make(map[string]string, 8)
+		addPre := func(existing SegmentRef) {
 			if existing.Path == "" {
-				return false
+				return
 			}
-			if existing.Path == relPath {
-				return true
-			}
-			existingPhys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, existing.Path, dirCache, nil)
-			if physErr != nil {
-				return true // fail closed
-			}
-			return existingPhys == targetPhys
-		}
-		for _, existing := range m.Segments {
-			if check(existing) {
-				return true
+			preManifestPaths[existing.Path] = struct{}{}
+			if existingPhys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, existing.Path, preDirCache, nil); physErr == nil {
+				preManifestPhys[existingPhys] = struct{}{}
+			} else {
+				preManifestFailed = true
 			}
 		}
-		for _, existing := range m.Retired {
-			if check(existing) {
-				return true
+		for _, existing := range manifest.Segments {
+			addPre(existing)
+		}
+		for _, existing := range manifest.Retired {
+			addPre(existing)
+		}
+	}
+
+	type preparedCandidate struct {
+		idx      int
+		cand     builtOutputCleanupCandidate
+		normRel  string
+		physPath string
+	}
+	prepared := make([]preparedCandidate, 0, len(candidates))
+	for i, cand := range candidates {
+		ref := cand.ref
+		if ref.Path == "" {
+			continue
+		}
+		normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, ref.Path)
+		if pathErr != nil {
+			if isPermanentInvalidSnapshotPathError(pathErr) {
+				outcomes[i] = builtOutputReclaimDone
+			} else {
+				outcomes[i] = builtOutputReclaimRetry
+			}
+			continue
+		}
+		if cand.physKey != "" && physPath != cand.physKey {
+			// Directory symlink retargeted away from the originally created file.
+			outcomes[i] = builtOutputReclaimDone
+			continue
+		}
+		if manifest != nil {
+			if preManifestFailed {
+				outcomes[i] = builtOutputReclaimRetry
+				continue
+			}
+			if _, ok := preManifestPaths[normRel]; ok {
+				outcomes[i] = builtOutputReclaimDone
+				continue
+			}
+			if _, ok := preManifestPhys[physPath]; ok {
+				outcomes[i] = builtOutputReclaimDone
+				continue
 			}
 		}
-		return false
+		if !isOutputOwnershipReclaimable(canonRoot, physPath, cand.ownerEpoch) {
+			outcomes[i] = builtOutputReclaimDone
+			continue
+		}
+		prepared = append(prepared, preparedCandidate{
+			idx:      i,
+			cand:     cand,
+			normRel:  normRel,
+			physPath: physPath,
+		})
 	}
-	if manifestReferencesPath(manifest, normRel, physPath) {
-		return builtOutputReclaimDone
+	if len(prepared) == 0 {
+		return outcomes
 	}
-	if !isOutputOwnershipReclaimable(canonRoot, physPath, cand.ownerEpoch) {
-		return builtOutputReclaimDone
-	}
+
 	// Require exclusive history retirement admission before inspecting/unlinking
 	// so pinned historical readers (PinHistoryReadView) cannot lose files after
 	// a complete-manifest replacement. Preserves historyRetirement -> manifestPublicationMu.
 	releaseRetirement, acquired := tryHistoryRetirement()
 	if !acquired {
-		return builtOutputReclaimRetry
+		for _, p := range prepared {
+			outcomes[p.idx] = builtOutputReclaimRetry
+		}
+		return outcomes
 	}
 	defer releaseRetirement()
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
-	// Confirm root manifest and published-manifest directory durability before
-	// trusting a visible replacement manifest or expiration's absence of normRel.
+
+	// Confirm root manifest and published-manifest directory durability ONCE
+	// before trusting absence of any candidate in the batch.
 	if err := syncSnapshotDir(canonRoot); err != nil {
-		return builtOutputReclaimRetry
+		if os.IsNotExist(err) {
+			for _, p := range prepared {
+				clearOutputOwnershipIfMatch(canonRoot, p.physPath, p.cand.ownerEpoch)
+			}
+			return outcomes
+		}
+		for _, p := range prepared {
+			outcomes[p.idx] = builtOutputReclaimRetry
+		}
+		return outcomes
 	}
 	if err := syncPublishedSnapshotManifestsDir(canonRoot); err != nil {
-		return builtOutputReclaimRetry
+		for _, p := range prepared {
+			outcomes[p.idx] = builtOutputReclaimRetry
+		}
+		return outcomes
 	}
-	if refs, err := lookupProtectedPathRefsLocked(canonRoot, normRel, true); err != nil {
-		return builtOutputReclaimRetry
-	} else if len(refs) > 0 {
-		return builtOutputReclaimDone
-	}
-	if !isOutputOwnershipReclaimable(canonRoot, physPath, cand.ownerEpoch) {
-		return builtOutputReclaimDone
-	}
-	endDelete, ok := beginPendingOutputDelete(canonRoot, normRel)
-	if !ok {
-		return builtOutputReclaimRetry
-	}
-	defer endDelete()
-	_, _, curPhys, pathErr := resolveValidatedSnapshotPath(canonRoot, normRel)
-	if pathErr != nil {
-		return builtOutputReclaimDone
-	}
-	if curPhys != physPath {
-		return builtOutputReclaimDone
-	}
-	// Authenticate on-disk file identity under beginPendingOutputDelete so an
-	// ownership ABA race (another writer installing replacement bytes at normRel
-	// between releasing this builder's pending pin and acquiring delete
-	// ownership) can never unlink the other writer's output.
-	info, statErr := os.Lstat(curPhys)
-	if os.IsNotExist(statErr) {
-		clearOutputOwnershipIfMatch(canonRoot, curPhys, cand.ownerEpoch)
-		return builtOutputReclaimDone
-	}
-	if statErr != nil {
-		return builtOutputReclaimRetry
-	}
-	if !info.Mode().IsRegular() {
-		return builtOutputReclaimDone
-	}
-	if ref.Size > 0 && uint64(info.Size()) != ref.Size {
-		return builtOutputReclaimDone
-	}
-	if strings.TrimSpace(ref.Checksum) != "" {
-		actualSize, actualChecksum, _, _, metaErr := hashImmutableSnapshotFileWithFingerprint(curPhys)
-		if metaErr != nil {
-			if os.IsNotExist(metaErr) {
+
+	refreshed := false
+	deletedDirs := make(map[string]struct{})
+	for _, p := range prepared {
+		cand := p.cand
+		ref := cand.ref
+		refs, lookupErr := lookupProtectedPathRefsLocked(canonRoot, p.normRel, !refreshed)
+		if lookupErr != nil {
+			outcomes[p.idx] = builtOutputReclaimRetry
+			continue
+		}
+		refreshed = true
+		if len(refs) > 0 {
+			outcomes[p.idx] = builtOutputReclaimDone
+			continue
+		}
+		if !isOutputOwnershipReclaimable(canonRoot, p.physPath, cand.ownerEpoch) {
+			outcomes[p.idx] = builtOutputReclaimDone
+			continue
+		}
+		outcomes[p.idx] = func() builtOutputReclaimOutcome {
+			endDelete, ok := beginPendingOutputDelete(canonRoot, p.normRel)
+			if !ok {
+				return builtOutputReclaimRetry
+			}
+			defer endDelete()
+			_, _, curPhys, pathErr := resolveValidatedSnapshotPath(canonRoot, p.normRel)
+			if pathErr != nil {
+				if isPermanentInvalidSnapshotPathError(pathErr) {
+					return builtOutputReclaimDone
+				}
+				return builtOutputReclaimRetry
+			}
+			if curPhys != p.physPath {
+				return builtOutputReclaimDone
+			}
+			// Authenticate on-disk file identity under beginPendingOutputDelete so an
+			// ownership ABA race (another writer installing replacement bytes at normRel
+			// between releasing this builder's pending pin and acquiring delete
+			// ownership) can never unlink the other writer's output.
+			info, statErr := os.Lstat(curPhys)
+			if os.IsNotExist(statErr) {
 				clearOutputOwnershipIfMatch(canonRoot, curPhys, cand.ownerEpoch)
 				return builtOutputReclaimDone
 			}
-			return builtOutputReclaimRetry
-		}
-		if (ref.Size > 0 && actualSize != ref.Size) || !strings.EqualFold(actualChecksum, ref.Checksum) {
+			if statErr != nil {
+				return builtOutputReclaimRetry
+			}
+			if !info.Mode().IsRegular() {
+				return builtOutputReclaimDone
+			}
+			if ref.Size > 0 && uint64(info.Size()) != ref.Size {
+				return builtOutputReclaimDone
+			}
+			if strings.TrimSpace(ref.Checksum) != "" {
+				actualSize, actualChecksum, _, _, metaErr := hashImmutableSnapshotFileWithFingerprint(curPhys)
+				if metaErr != nil {
+					if os.IsNotExist(metaErr) {
+						clearOutputOwnershipIfMatch(canonRoot, curPhys, cand.ownerEpoch)
+						return builtOutputReclaimDone
+					}
+					return builtOutputReclaimRetry
+				}
+				if (ref.Size > 0 && actualSize != ref.Size) || !strings.EqualFold(actualChecksum, ref.Checksum) {
+					return builtOutputReclaimDone
+				}
+			}
+			finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, p.normRel)
+			defer finishEvict()
+			if rmErr := os.Remove(curPhys); rmErr != nil && !os.IsNotExist(rmErr) {
+				return builtOutputReclaimRetry
+			}
+			deletedDirs[filepath.Clean(filepath.Dir(curPhys))] = struct{}{}
+			deletedDirs[filepath.Clean(filepath.Dir(filepath.Join(canonRoot, filepath.FromSlash(p.normRel))))] = struct{}{}
+			clearOutputOwnershipIfMatch(canonRoot, curPhys, cand.ownerEpoch)
 			return builtOutputReclaimDone
-		}
+		}()
 	}
-	finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
-	defer finishEvict()
-	if rmErr := os.Remove(curPhys); rmErr != nil && !os.IsNotExist(rmErr) {
-		return builtOutputReclaimRetry
+	for d := range deletedDirs {
+		_ = syncSnapshotDir(d)
 	}
-	clearOutputOwnershipIfMatch(canonRoot, curPhys, cand.ownerEpoch)
-	return builtOutputReclaimDone
+	return outcomes
 }
 
 func historyRoutingMagicMatches(kind SegmentKind, magic []byte) bool {
@@ -587,14 +749,18 @@ func CleanupOrphanRoutingFiles(ctx context.Context, dir string, olderThan time.D
 			return result, nil
 		}
 	}
-	manifestInfoBefore, me := os.Lstat(filepath.Join(dir, ManifestFile))
+	canonRoot, err := resolveSnapshotRootStrict(dir)
+	if err != nil {
+		return result, err
+	}
+	manifestInfoBefore, me := os.Lstat(filepath.Join(canonRoot, ManifestFile))
 	if os.IsNotExist(me) {
 		return result, nil
 	}
 	if me != nil {
 		return result, me
 	}
-	manifest, err := loadProductionManifestReadOnly(dir)
+	manifest, err := loadProductionManifestReadOnly(canonRoot)
 	if os.IsNotExist(err) {
 		return result, nil
 	}
@@ -602,11 +768,30 @@ func CleanupOrphanRoutingFiles(ctx context.Context, dir string, olderThan time.D
 		return result, err
 	}
 	protected := make(map[string]struct{}, len(manifest.Segments)+len(manifest.Retired))
-	for _, ref := range manifest.Segments {
+	protectedPhys := make(map[string]struct{}, len(manifest.Segments)+len(manifest.Retired))
+	var protectedBindings []protectedManifestDirBinding
+	protDirCache := make(map[string]string, 8)
+	addProtected := func(ref SegmentRef) error {
+		if ref.Path == "" {
+			return nil
+		}
 		protected[ref.Path] = struct{}{}
+		phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, protDirCache, &protectedBindings)
+		if physErr != nil {
+			return fmt.Errorf("snapshots: resolve protected segment %q before orphan routing cleanup: %w", ref.Path, physErr)
+		}
+		protectedPhys[phys] = struct{}{}
+		return nil
+	}
+	for _, ref := range manifest.Segments {
+		if err := addProtected(ref); err != nil {
+			return result, err
+		}
 	}
 	for _, ref := range manifest.Retired {
-		protected[ref.Path] = struct{}{}
+		if err := addProtected(ref); err != nil {
+			return result, err
+		}
 	}
 
 	entries, err := os.ReadDir(histDir)
@@ -651,11 +836,11 @@ func CleanupOrphanRoutingFiles(ctx context.Context, dir string, olderThan time.D
 	if len(candidates) == 0 {
 		return result, nil
 	}
-	if ok, e := protectPublishedRoutingObjects(ctx, dir, candidates); e != nil || !ok {
+	if ok, e := protectPublishedRoutingObjects(ctx, canonRoot, candidates, protectedPhys, protDirCache, &protectedBindings); e != nil || !ok {
 		return result, e
 	}
 	if len(candidates) > 0 {
-		if err := syncSnapshotDir(dir); err != nil {
+		if err := syncSnapshotDir(canonRoot); err != nil {
 			return result, err
 		}
 	}
@@ -663,11 +848,17 @@ func CleanupOrphanRoutingFiles(ctx context.Context, dir string, olderThan time.D
 		if err := contextError(ctx); err != nil {
 			return result, err
 		}
-		if isPendingSnapshotOutput(dir, rel) {
+		normRel, _, physPath, pathErr := resolveValidatedSnapshotPath(canonRoot, rel)
+		if pathErr != nil {
+			return result, fmt.Errorf("snapshots: validate orphan routing %q before remove: %w", rel, pathErr)
+		}
+		if _, keep := protectedPhys[physPath]; keep {
 			continue
 		}
-		full := filepath.Join(dir, rel)
-		before, e := os.Lstat(full)
+		if isPendingSnapshotOutput(canonRoot, normRel) {
+			continue
+		}
+		before, e := os.Lstat(physPath)
 		if os.IsNotExist(e) {
 			continue
 		}
@@ -677,7 +868,7 @@ func CleanupOrphanRoutingFiles(ctx context.Context, dir string, olderThan time.D
 		if !before.Mode().IsRegular() || before.Size() < 8 || uint64(before.Size()) != ref.Size {
 			continue
 		}
-		f, e := os.Open(full)
+		f, e := os.Open(physPath)
 		if e != nil {
 			if os.IsNotExist(e) {
 				continue
@@ -691,24 +882,26 @@ func CleanupOrphanRoutingFiles(ctx context.Context, dir string, olderThan time.D
 		if readErr != nil || statErr != nil || closeErr != nil || !os.SameFile(before, inspected) || !historyRoutingMagicMatches(ref.Kind, header[:]) {
 			continue
 		}
-		after, e := os.Lstat(full)
+		after, e := os.Lstat(physPath)
 		currentRoot, re := os.Lstat(dir)
 		currentParent, de := os.Lstat(histDir)
-		manifestInfoAfter, mie := os.Lstat(filepath.Join(dir, ManifestFile))
-		if e != nil || re != nil || de != nil || mie != nil ||
+		manifestInfoAfter, mie := os.Lstat(filepath.Join(canonRoot, ManifestFile))
+		dirsOK, bindErr := verifySnapshotDirBindings(canonRoot, protectedBindings)
+		_, _, curPhys, curPathErr := resolveValidatedSnapshotPath(canonRoot, rel)
+		if e != nil || re != nil || de != nil || mie != nil || bindErr != nil || !dirsOK || curPathErr != nil || curPhys != physPath ||
 			!os.SameFile(before, after) || !os.SameFile(root, currentRoot) || !os.SameFile(parent, currentParent) ||
 			!os.SameFile(manifestInfoBefore, manifestInfoAfter) || manifestInfoBefore.Size() != manifestInfoAfter.Size() || !manifestInfoBefore.ModTime().Equal(manifestInfoAfter.ModTime()) {
 			return result, nil
 		}
 		deleted, e := func() (bool, error) {
-			endDelete, canDelete := beginPendingOutputDelete(dir, rel)
+			endDelete, canDelete := beginPendingOutputDelete(canonRoot, normRel)
 			if !canDelete {
 				return false, nil
 			}
 			defer endDelete()
-			finishEvict := beginEvictImmutableReadCachesForPath(dir, rel)
+			finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
 			defer finishEvict()
-			if err := os.Remove(full); err != nil {
+			if err := os.Remove(physPath); err != nil {
 				if os.IsNotExist(err) {
 					return false, nil
 				}
