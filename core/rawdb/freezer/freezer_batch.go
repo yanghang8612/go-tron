@@ -76,6 +76,12 @@ func (batch *freezerBatch) reset() {
 	}
 }
 
+func (batch *freezerBatch) setBeforeEagerCommit(fn func() error) {
+	for _, tb := range batch.tables {
+		tb.beforeEagerCommit = fn
+	}
+}
+
 // commit is called at the end of a write operation and
 // writes all remaining data to tables.
 func (batch *freezerBatch) commit() (item uint64, writeSize int64, err error) {
@@ -102,11 +108,12 @@ func (batch *freezerBatch) commit() (item uint64, writeSize int64, err error) {
 type freezerTableBatch struct {
 	t *freezerTable
 
-	sb          *snappyBuffer
-	dataBuffer  []byte
-	indexBuffer []byte
-	curItem     uint64 // expected index of next append
-	totalBytes  int64  // counts written bytes since reset
+	sb                *snappyBuffer
+	dataBuffer        []byte
+	indexBuffer       []byte
+	curItem           uint64       // expected index of next append
+	totalBytes        int64        // counts written bytes since reset
+	beforeEagerCommit func() error // durable rollback marker hook invoked before eager disk flushes
 }
 
 // newBatch creates a new batch for the freezer table.
@@ -158,6 +165,11 @@ func (batch *freezerTableBatch) appendItem(data []byte) error {
 	}
 	if itemOffset > 0 && itemOffset+itemSize > int64(batch.t.maxFileSize) {
 		// It doesn't fit in the non-empty head shard, go to next file first.
+		if (len(batch.dataBuffer) > 0 || len(batch.indexBuffer) > 0) && batch.beforeEagerCommit != nil {
+			if err := batch.beforeEagerCommit(); err != nil {
+				return err
+			}
+		}
 		if err := batch.commit(); err != nil {
 			return err
 		}
@@ -182,6 +194,11 @@ func (batch *freezerTableBatch) appendItem(data []byte) error {
 // maybeCommit writes the buffered data if the buffer is full enough.
 func (batch *freezerTableBatch) maybeCommit() error {
 	if len(batch.dataBuffer) > freezerBatchBufferLimit {
+		if batch.beforeEagerCommit != nil {
+			if err := batch.beforeEagerCommit(); err != nil {
+				return err
+			}
+		}
 		return batch.commit()
 	}
 	return nil
@@ -193,6 +210,12 @@ func (batch *freezerTableBatch) maybeCommit() error {
 func (batch *freezerTableBatch) commit() error {
 	if len(batch.dataBuffer) == 0 && len(batch.indexBuffer) == 0 {
 		return nil
+	}
+	items := batch.curItem - batch.t.items.Load()
+	if batch.beforeEagerCommit != nil && batch.t.uncommitted+items > freezerTableFlushThreshold && time.Since(batch.t.lastSync) > 30*time.Second {
+		if err := batch.beforeEagerCommit(); err != nil {
+			return err
+		}
 	}
 	dataSize := int64(len(batch.dataBuffer))
 	_, err := batch.t.head.Write(batch.dataBuffer)
@@ -219,7 +242,6 @@ func (batch *freezerTableBatch) commit() error {
 
 	// Update headBytes of table.
 	batch.t.headBytes += dataSize
-	items := batch.curItem - batch.t.items.Load()
 	batch.t.items.Store(batch.curItem)
 
 	// Update metrics.

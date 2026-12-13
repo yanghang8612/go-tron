@@ -716,6 +716,11 @@ type Runner struct {
 	blockExpiryDirectHotExpired   atomic.Uint64
 	blockExpiryErrors             atomic.Uint64
 	v2ExpiryReconcilePending      atomic.Bool
+	v2ExpiryReconcileMu           sync.Mutex
+	v2ExpiryReconciledValid       bool
+	v2ExpiryReconciledV2Tail      uint64
+	v2ExpiryReconciledTxTail      uint64
+	v2ExpiryReconciledTxCov       uint64
 	lastV2CatchupMaintenance      atomic.Int64
 	lastTxIndexCatchupMaintenance atomic.Int64
 	lastV2MaintenanceError        atomic.Int64
@@ -2273,6 +2278,18 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 	}
 	directAppender, directLayout := r.freezer.(V2DirectAppender)
 	directLayout = directLayout && directAppender.CanAppendV2Direct(freezeFromN)
+	if directLayout {
+		expired, handled, expErr := r.reconcileStageAheadDirectExpiry(freezeFromN, uint64(solid), finishStage, hasFinishStage)
+		if expErr != nil {
+			if !errors.Is(expErr, errRunnerStopping) {
+				r.blockExpiryErrors.Add(1)
+			}
+			return 0, expErr
+		}
+		if handled {
+			return expired, nil
+		}
+	}
 	syncActive := r.cfg.SyncActive != nil && r.cfg.SyncActive()
 	txIndexSyncDeferred := false
 	if directLayout && !syncActive {

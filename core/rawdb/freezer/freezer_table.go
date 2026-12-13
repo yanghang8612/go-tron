@@ -739,6 +739,9 @@ func (t *freezerTable) truncateTail(items uint64) error {
 	if items <= hidden {
 		return nil
 	}
+	if err := t.ensureFlushCoversLocked(items); err != nil {
+		return err
+	}
 	oldSize, err := t.sizeNolock()
 	if err != nil {
 		return err
@@ -1455,6 +1458,55 @@ func (t *freezerTable) prepareForAppend() error {
 		return err
 	}
 	return t.doSync()
+}
+
+// ensureFlushCoversLocked guarantees that the durable index/data flush boundary
+// (metadata.flushOffset) covers at least items before persisting virtualTail.
+// Caller must hold t.lock.
+func (t *freezerTable) ensureFlushCoversLocked(items uint64) error {
+	if t.readonly {
+		return errReadOnly
+	}
+	if t.index == nil || t.head == nil || t.metadata == nil || t.metadata.file == nil {
+		return errClosed
+	}
+	offset := t.itemOffset.Load()
+	if items <= offset {
+		return nil
+	}
+	requiredOffset := int64((items - offset + 1) * indexEntrySize)
+	if t.metadata.flushOffset >= requiredOffset && !t.metadata.flushOffsetDirty && !t.tailDirSyncPending && !t.shardDirSyncPending {
+		return nil
+	}
+	if err := t.doSync(); err != nil {
+		return err
+	}
+	if t.metadata.flushOffset < requiredOffset {
+		return fmt.Errorf("freezer table %s durable flush offset %d does not cover virtual tail %d (need %d)", t.name, t.metadata.flushOffset, items, requiredOffset)
+	}
+	return nil
+}
+
+// prepareForTailTruncation validates that the table can advance its virtual
+// tail to items and ensures its durable flush boundary covers items before
+// cross-table virtual-tail mutation begins.
+func (t *freezerTable) prepareForTailTruncation(items uint64) error {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+
+	if t.readonly {
+		return errReadOnly
+	}
+	if !t.config.prunable {
+		return errors.New("tail truncation disabled")
+	}
+	if items > t.items.Load() {
+		return errors.New("tail truncation above head")
+	}
+	if items <= t.itemHidden.Load() {
+		return nil
+	}
+	return t.ensureFlushCoversLocked(items)
 }
 
 // restoreWritePositions rolls back any uncommitted physical writes to t.head

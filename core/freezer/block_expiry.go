@@ -914,9 +914,11 @@ func (r *Runner) expireDirectHotSegment(freezeFromN, capExclusive uint64) (uint6
 	}
 	if err := store.AdvanceExpiredV2Range(freezeFromN, capExclusive); err != nil {
 		r.v2ExpiryReconcilePending.Store(true)
+		r.clearReconciledV2ExpiryState()
 		return 0, fmt.Errorf("freezer: advance expired V2 range [%d,%d): %w", freezeFromN, capExclusive, err)
 	}
 	r.v2ExpiryReconcilePending.Store(false)
+	r.noteCleanV2ExpiryReconciliation(capExclusive)
 	compactLo := freezeFromN
 	if compactLo == 0 {
 		compactLo = 1
@@ -1001,9 +1003,144 @@ func (r *Runner) writeExpiredStageBounds(db ethdb.KeyValueStore, lastExpiredBloc
 	return syncKVStore(db)
 }
 
+func (r *Runner) clearReconciledV2ExpiryState() {
+	r.v2ExpiryReconcileMu.Lock()
+	r.v2ExpiryReconciledValid = false
+	r.v2ExpiryReconciledV2Tail = 0
+	r.v2ExpiryReconciledTxTail = 0
+	r.v2ExpiryReconciledTxCov = 0
+	r.v2ExpiryReconcileMu.Unlock()
+}
+
+func (r *Runner) isV2ExpiryStateReconciled(v2Tail, txTail, txCov uint64) bool {
+	r.v2ExpiryReconcileMu.Lock()
+	defer r.v2ExpiryReconcileMu.Unlock()
+	return r.v2ExpiryReconciledValid &&
+		r.v2ExpiryReconciledV2Tail == v2Tail &&
+		r.v2ExpiryReconciledTxTail == txTail &&
+		r.v2ExpiryReconciledTxCov == txCov
+}
+
+func (r *Runner) recordReconciledV2ExpiryState(v2Tail, txTail, txCov uint64) {
+	r.v2ExpiryReconcileMu.Lock()
+	r.v2ExpiryReconciledValid = true
+	r.v2ExpiryReconciledV2Tail = v2Tail
+	r.v2ExpiryReconciledTxTail = txTail
+	r.v2ExpiryReconciledTxCov = txCov
+	r.v2ExpiryReconcileMu.Unlock()
+}
+
+func (r *Runner) hasPendingV2ExpiryCleanup() bool {
+	checker, ok := r.freezer.(interface{ HasPendingV2ExpiryCleanup() bool })
+	return ok && checker.HasPendingV2ExpiryCleanup()
+}
+
+func (r *Runner) noteCleanV2ExpiryReconciliation(v2Tail uint64) {
+	if v2Tail == 0 || r.hasPendingV2ExpiryCleanup() {
+		r.clearReconciledV2ExpiryState()
+		return
+	}
+	var (
+		hasTxCov bool
+		txCov    uint64
+		txTail   uint64
+	)
+	if txIdx, ok := r.freezer.(TransactionIndexCompactor); ok {
+		hasTxCov = true
+		txCov = txIdx.TransactionIndexCoverage()
+	}
+	if txTailer, ok := r.freezer.(interface{ TransactionIndexTail() uint64 }); ok {
+		txTail = txTailer.TransactionIndexTail()
+	}
+	if hasTxCov && txCov < v2Tail {
+		r.clearReconciledV2ExpiryState()
+		return
+	}
+	r.recordReconciledV2ExpiryState(v2Tail, txTail, txCov)
+}
+
+// reconcileStageAheadDirectExpiry completes an interrupted direct hot-expiry
+// transaction whose durable StageChainBlockExpiry marker already advanced past
+// freezeFromN before AdvanceExpiredV2Range ran. Running this before
+// serviceDirectTransactionIndexDebt prevents a stage-ahead crash from stalling
+// on transaction-index prune/coverage checks, while preserving canonical
+// boundary verification, derived-stage guards, and hot deletion durability.
+func (r *Runner) reconcileStageAheadDirectExpiry(freezeFromN, solid, finishStage uint64, hasFinishStage bool) (uint64, bool, error) {
+	if !r.blockExpiryEnabled() || !r.cfg.V2Enabled || !r.cfg.DirectV2 {
+		return 0, false, nil
+	}
+	store, ok := r.freezer.(BlockExpiryStore)
+	if !ok {
+		return 0, false, nil
+	}
+	stageTail, hasStage, err := rawdb.ReadChainBlockExpiryTail(r.chain.DB())
+	if err != nil {
+		return 0, false, err
+	}
+	if !hasStage || stageTail <= freezeFromN {
+		return 0, false, nil
+	}
+	// Verify the persisted expiry boundary is hash-bound to the canonical chain
+	// before acting on it; corrupt or unverified markers fail closed.
+	verifiedTail, ok, err := r.verifiedStageBlock(rawdb.StageChainBlockExpiry)
+	if err != nil {
+		return 0, false, err
+	}
+	if !ok || verifiedTail <= freezeFromN {
+		return 0, false, nil
+	}
+	if verifiedTail > solid {
+		return 0, false, fmt.Errorf("freezer: stage-ahead direct expiry boundary %d exceeds solidified block %d", verifiedTail, solid)
+	}
+	if hasFinishStage && verifiedTail > finishStage+1 {
+		return 0, false, fmt.Errorf("freezer: stage-ahead direct expiry boundary %d exceeds verified finish stage %d", verifiedTail, finishStage)
+	}
+	txLookupBlock, hasTxLookup, err := r.verifiedStageBlock(rawdb.StageTxLookup)
+	if err != nil {
+		return 0, false, err
+	}
+	if hasTxLookup && txLookupBlock < verifiedTail {
+		return 0, false, fmt.Errorf("freezer: stage-ahead direct expiry boundary %d exceeds verified %s %d", verifiedTail, rawdb.StageTxLookup, txLookupBlock)
+	}
+	if !r.cfg.DisableStateHistoryIndexExpiryGuard {
+		histIdxBlock, hasHistIdx, err := r.verifiedStageBlock(rawdb.StageStateHistoryIndex)
+		if err != nil {
+			return 0, false, err
+		}
+		if hasHistIdx && histIdxBlock < verifiedTail {
+			return 0, false, fmt.Errorf("freezer: stage-ahead direct expiry boundary %d exceeds verified %s %d", verifiedTail, rawdb.StageStateHistoryIndex, histIdxBlock)
+		}
+	}
+	if curV2Tail := store.V2Tail(); curV2Tail < freezeFromN {
+		if curV2Tail == 0 {
+			if err := r.pinGenesisHot(); err != nil {
+				return 0, false, err
+			}
+		}
+		if err := r.cleanupHotRowsBeforeAncientExpiry(curV2Tail, freezeFromN); err != nil {
+			return 0, false, err
+		}
+		if err := syncKVStore(r.chain.DB()); err != nil {
+			return 0, false, fmt.Errorf("freezer: sync derived hot deletions [%d,%d) before stage-ahead direct expiry: %w", curV2Tail, freezeFromN, err)
+		}
+	}
+	capExclusive := verifiedTail
+	if r.cfg.V2SegmentBlocks > 0 && capExclusive-freezeFromN > r.cfg.V2SegmentBlocks {
+		capExclusive = freezeFromN + r.cfg.V2SegmentBlocks
+	}
+	expired, err := r.expireDirectHotSegment(freezeFromN, capExclusive)
+	if err != nil {
+		return 0, false, err
+	}
+	return expired, true, nil
+}
+
 // reconcilePendingV2Expiry retries expired V2 file cleanup and transaction-index
 // tail reconciliation whenever a prior expiry pass failed after advancing
-// V2Tail, or whenever the transaction-index tail/coverage still lags V2Tail.
+// V2Tail, startup recorded pending post-unlink cleanup, or the transaction-index
+// tail/coverage still lags V2Tail. Legitimate compacted runs straddling V2Tail
+// are reconciled once per (v2Tail, txTail, txCov) state so subsequent clean
+// passes avoid repeated ExpireV2Tail locks and manifest directory scans.
 func (r *Runner) reconcilePendingV2Expiry(store BlockExpiryStore) error {
 	if store == nil {
 		return nil
@@ -1011,13 +1148,28 @@ func (r *Runner) reconcilePendingV2Expiry(store BlockExpiryStore) error {
 	v2Tail := store.V2Tail()
 	if v2Tail == 0 {
 		r.v2ExpiryReconcilePending.Store(false)
+		r.clearReconciledV2ExpiryState()
 		return nil
 	}
-	needReconcile := r.v2ExpiryReconcilePending.Load()
+	var (
+		hasTxCov  bool
+		txCov     uint64
+		hasTxTail bool
+		txTail    uint64
+	)
+	if txIdx, ok := r.freezer.(TransactionIndexCompactor); ok {
+		hasTxCov = true
+		txCov = txIdx.TransactionIndexCoverage()
+	}
+	if txTailer, ok := r.freezer.(interface{ TransactionIndexTail() uint64 }); ok {
+		hasTxTail = true
+		txTail = txTailer.TransactionIndexTail()
+	}
+	needReconcile := r.v2ExpiryReconcilePending.Load() || r.hasPendingV2ExpiryCleanup()
 	if !needReconcile {
-		if txIdx, ok := r.freezer.(TransactionIndexCompactor); ok && txIdx.TransactionIndexCoverage() < v2Tail {
+		if hasTxCov && txCov < v2Tail {
 			needReconcile = true
-		} else if txTailer, ok := r.freezer.(interface{ TransactionIndexTail() uint64 }); ok && txTailer.TransactionIndexTail() < v2Tail {
+		} else if hasTxTail && txTail < v2Tail && !r.isV2ExpiryStateReconciled(v2Tail, txTail, txCov) {
 			needReconcile = true
 		}
 	}
@@ -1026,9 +1178,11 @@ func (r *Runner) reconcilePendingV2Expiry(store BlockExpiryStore) error {
 	}
 	if _, _, _, err := store.ExpireV2Tail(v2Tail); err != nil {
 		r.v2ExpiryReconcilePending.Store(true)
+		r.clearReconciledV2ExpiryState()
 		return fmt.Errorf("freezer: reconcile expired ancient V2 tail %d: %w", v2Tail, err)
 	}
 	r.v2ExpiryReconcilePending.Store(false)
+	r.noteCleanV2ExpiryReconciliation(v2Tail)
 	return nil
 }
 
@@ -1094,12 +1248,17 @@ func (r *Runner) expireRetainedAncient(solid, freezeTo uint64) (uint64, error) {
 		if err := r.cleanupHotRowsBeforeAncientExpiry(currentTail, alignedTarget); err != nil {
 			return 0, err
 		}
+		if err := syncKVStore(db); err != nil {
+			return 0, fmt.Errorf("freezer: sync derived hot deletions [%d,%d) before V2 tail expiry: %w", currentTail, alignedTarget, err)
+		}
 		oldTail, newTail, removedSegs, err := store.ExpireV2Tail(alignedTarget)
 		if err != nil {
 			r.v2ExpiryReconcilePending.Store(true)
+			r.clearReconciledV2ExpiryState()
 			return 0, fmt.Errorf("freezer: expire ancient V2 tail to %d: %w", alignedTarget, err)
 		}
 		r.v2ExpiryReconcilePending.Store(false)
+		r.noteCleanV2ExpiryReconciliation(newTail)
 		if newTail <= oldTail {
 			return 0, nil
 		}
@@ -1157,6 +1316,9 @@ func (r *Runner) expireRetainedAncient(solid, freezeTo uint64) (uint64, error) {
 	}
 	if err := r.cleanupHotRowsBeforeAncientExpiry(currentTail, targetTail); err != nil {
 		return 0, err
+	}
+	if err := syncKVStore(db); err != nil {
+		return 0, fmt.Errorf("freezer: sync derived hot deletions [%d,%d) before V1 tail expiry: %w", currentTail, targetTail, err)
 	}
 	oldTail, err := store.TruncateTail(targetTail)
 	if err != nil {

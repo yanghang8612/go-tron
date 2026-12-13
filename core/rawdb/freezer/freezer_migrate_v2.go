@@ -219,6 +219,13 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 			return result, fmt.Errorf("ancient V2: freezer table %s is not selected", kind)
 		}
 	}
+	tableSet := f.configuredTableSet()
+	f.v2Mu.RLock()
+	v2TableErr := validateV2StoreTableSet(f.v2, tableSet)
+	f.v2Mu.RUnlock()
+	if v2TableErr != nil {
+		return result, v2TableErr
+	}
 
 	started := time.Now()
 	start := f.V2Coverage()
@@ -574,6 +581,12 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 			options.CooperativeYield.Phase("commit")
 		}
 		if err := f.withRecoveryCheckReadLock(writeLocked, func() error {
+			f.v2Mu.RLock()
+			err := validateV2StoreTableSet(f.v2, tableSet)
+			f.v2Mu.RUnlock()
+			if err != nil {
+				return err
+			}
 			return publishV2Manifest(base, manifest)
 		}); err != nil {
 			return result, fmt.Errorf("publish ancient V2 segment %d: %w", start, err)
@@ -718,6 +731,10 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 		newStore, err := openV2Store(f.datadir)
 		if err != nil {
 			return result, fmt.Errorf("reload ancient V2: %w", err)
+		}
+		if err := validateV2StoreTableSet(newStore, tableSet); err != nil {
+			_ = newStore.Close()
+			return result, err
 		}
 		var newIndex *TransactionIndexStore
 		if result.TransactionIndexRuns > 0 {
@@ -1068,10 +1085,12 @@ func collectPublishedTransactionIndexSyncDirs(ancientDir string, index *Transact
 	}
 	txBase := filepath.Join(ancientDir, transactionIndexDirectoryName)
 	var entries []publishedSyncDirEntry
-	if len(index.runs) > 0 {
+	hasRuns := len(index.runs) > 0
+	if hasRuns || index.Tail() > 0 {
 		entries = append(entries, publishedSyncDirEntry{
-			path:  filepath.Join(txBase, transactionIndexRunsDirectory),
-			label: "transaction index runs directory",
+			path:          filepath.Join(txBase, transactionIndexRunsDirectory),
+			label:         "transaction index runs directory",
+			allowNotExist: !hasRuns,
 		})
 	}
 	entries = append(entries,
@@ -1091,12 +1110,14 @@ func collectPublishedV2SyncDirs(ancientDir string, tables []string, store *v2Sto
 	base := filepath.Join(ancientDir, "v2")
 	entries := make([]publishedSyncDirEntry, 0, len(tables)+5)
 	for _, kind := range tables {
-		if store == nil || len(store.segments[kind]) == 0 {
+		hasSegments := store != nil && len(store.segments[kind]) > 0
+		if !hasSegments && (store == nil || store.tail == 0) {
 			continue
 		}
 		entries = append(entries, publishedSyncDirEntry{
-			path:  filepath.Join(base, kind),
-			label: fmt.Sprintf("ancient V2 %s directory", kind),
+			path:          filepath.Join(base, kind),
+			label:         fmt.Sprintf("ancient V2 %s directory", kind),
+			allowNotExist: !hasSegments,
 		})
 	}
 	entries = append(entries,
@@ -1202,6 +1223,10 @@ func (f *Freezer) reconcilePublishedV2Locked(start uint64, tables []string) (uin
 	if err != nil {
 		return start, fmt.Errorf("reconcile published ancient V2: %w", err)
 	}
+	if err := validateV2StoreTableSet(newStore, f.configuredTableSet()); err != nil {
+		_ = newStore.Close()
+		return start, err
+	}
 	if newStore.coverage <= start {
 		_ = newStore.Close()
 		return start, nil
@@ -1268,6 +1293,10 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 	newStore, err := openV2Store(f.datadir)
 	if err != nil {
 		return start, false, fmt.Errorf("recover published ancient V2 segment %d: %w", start, err)
+	}
+	if err := validateV2StoreTableSet(newStore, f.configuredTableSet()); err != nil {
+		_ = newStore.Close()
+		return start, false, err
 	}
 	if newStore.coverage != expectedEnd {
 		_ = newStore.Close()
