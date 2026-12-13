@@ -199,7 +199,8 @@ type StateDB struct {
 	// a reverted object. It is therefore deliberately NOT cleared by
 	// RevertToSnapshot, matching dirtyWitnesses. It IS cleared at the end of
 	// every FinalizeTransaction (per-transaction scope).
-	txFinalizeDirty map[tcommon.Address]struct{}
+	txFinalizeDirty    map[tcommon.Address]struct{}
+	txZeroStorageSlots []txZeroStorageSlot
 
 	// dirtyObjects tracks the addresses of every stateObject marked dirty since
 	// the last commit. dirtyAccountCommitPlans iterates this set instead of
@@ -2685,28 +2686,30 @@ func (s *StateDB) RevertToSnapshot(id int) {
 // StateDB commits only once per block, so keep the zero value cached for the
 // eventual disk delete but make later SSTORE cost checks see the row as absent.
 func (s *StateDB) FinalizeTransaction() {
-	for addr := range s.txFinalizeDirty {
+	for _, item := range s.txZeroStorageSlots {
 		// Re-resolve the live object by address: a reverted create/recreate may
 		// have replaced or removed the object since it was recorded, so the
 		// stale-pointer it was recorded under must not be used.
-		obj := s.stateObjects[addr]
+		obj := s.stateObjects[item.addr]
 		if obj == nil {
 			continue
 		}
-		// Scope to slots written this block (dirtyStorage), not the whole cached
-		// storage map. A zero-valued cached slot can only come from SetState
-		// (reads never cache a zero row), which adds it to dirtyStorage, and
-		// the cached row-existence bit is NOT reset at commit — so a zero row from
-		// an earlier block already reads as absent and need not be re-marked. This
-		// is the same authoritative write set the commit path uses and keeps the scan
-		// O(writes-this-block) instead of O(accumulated storage cache).
-		for k := range obj.dirtyStorage {
-			if slot := obj.storage[k]; slot.value == (tcommon.Hash{}) {
-				slot.exists = false
-				obj.cacheStorageSlot(k, slot)
-			}
+		if slot, ok := obj.storage[item.key]; ok && slot.value == (tcommon.Hash{}) && slot.exists {
+			slot.exists = false
+			obj.cacheStorageSlot(item.key, slot)
 		}
-		if obj.selfDestructed && !obj.deleted {
+	}
+	if len(s.txZeroStorageSlots) > 0 {
+		clear(s.txZeroStorageSlots)
+		if cap(s.txZeroStorageSlots) > maxRetainedTxZeroStorageSlots {
+			s.txZeroStorageSlots = nil
+		} else {
+			s.txZeroStorageSlots = s.txZeroStorageSlots[:0]
+		}
+	}
+	for addr := range s.txFinalizeDirty {
+		obj := s.stateObjects[addr]
+		if obj != nil && obj.selfDestructed && !obj.deleted {
 			s.DeleteAccount(obj.address)
 		}
 	}
@@ -2716,6 +2719,13 @@ func (s *StateDB) FinalizeTransaction() {
 	// header so any journal entries still referencing it stay valid.
 	clear(s.transientStorage)
 	clear(s.selfDestructMarks)
+}
+
+const maxRetainedTxZeroStorageSlots = 4096
+
+type txZeroStorageSlot struct {
+	addr tcommon.Address
+	key  tcommon.Hash
 }
 
 // MarkTVMSelfDestruct records a successful SELFDESTRUCT in the current frame.
@@ -4161,9 +4171,12 @@ func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
 		}
 	}
 	// A write to zero leaves a present-zero row that FinalizeTransaction must
-	// flip to non-existent; record the address so the boundary scan can skip
-	// untouched objects. (Non-zero writes here are harmless no-ops there.)
-	s.txFinalizeDirty[addr] = struct{}{}
+	// flip to non-existent; track only zero-value writes so FinalizeTransaction
+	// stays O(zero writes in tx) rather than scanning block-wide dirtyStorage.
+	if value == (tcommon.Hash{}) {
+		s.txZeroStorageSlots = append(s.txZeroStorageSlots, txZeroStorageSlot{addr: addr, key: key})
+		s.txFinalizeDirty[addr] = struct{}{}
+	}
 }
 
 func (s *StateDB) clearConflictingDirtyStorageSlot(obj *stateObject, slot tcommon.Hash) {
@@ -4761,6 +4774,7 @@ func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 		// transaction boundary. Preserve the address set so zero-row existence
 		// and account deletion semantics remain identical on the copy.
 		txFinalizeDirty:            txFinalizeDirty,
+		txZeroStorageSlots:         slices.Clone(s.txZeroStorageSlots),
 		dirtyObjects:               make(map[tcommon.Address]struct{}, accountHint),
 		systemRewardCycleDataDirty: s.systemRewardCycleDataDirty,
 		journal:                    newJournal(),
@@ -5852,6 +5866,7 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	}
 	mark(&stats.AccountTrieUpdate)
 
+	flushedLatest := false
 	if opts.FlushLatestDomain != nil && scope != nil {
 		if err := opts.FlushLatestDomain(); err != nil {
 			scope.discard()
@@ -5866,6 +5881,7 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 			}
 			return tcommon.Hash{}, stats, err
 		}
+		flushedLatest = true
 	}
 	mark(&stats.FlatFlush)
 
@@ -5896,6 +5912,7 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	if touchBatch != nil {
 		stats.CommitmentUpdates = len(touchBatch.updates)
 	}
+	preMaterialized := flushedLatest && sameLatestStore(accountKVLatestWriter.index, accountKVIndex)
 	if s.deferFold {
 		// Async commit: capture the fold inputs and hand the fold to the commit
 		// worker. Reset the journal/snapshots now (the fold reads neither, so
@@ -5921,13 +5938,26 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 			preimageCache = s.db.storagePreimages
 			canonicalDisk = s.db.DiskDB()
 		}
-		s.capturedFold = &CapturedCommit{
+		captured := &CapturedCommit{
 			batch:            touchBatch,
 			identity:         statedomains.CommitmentIdentity{BlockNum: opts.BlockNumber, BlockHash: opts.BlockHash, ParentHash: opts.ParentHash, TxNum: opts.CommitmentTxNum},
 			storagePreimages: capturedPreimages,
 			preimageCache:    preimageCache,
 			canonicalDisk:    canonicalDisk,
 		}
+		if preMaterialized {
+			if buf, ok := accountKVIndex.(*blockbuffer.Buffer); ok {
+				if layer, active := buf.NewestInflight(); active {
+					captured.preMaterialized = true
+					captured.preMaterializedBuffer = buf
+					captured.preMaterializedLayer = layer
+				}
+			} else {
+				captured.preMaterialized = true
+				captured.preMaterializedTarget = accountKVIndex
+			}
+		}
+		s.capturedFold = captured
 		if scope != nil && scope.atomicBuffer != nil {
 			scope.atomicPending = true
 			s.capturedFold.privateScope = scope
@@ -5947,7 +5977,13 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 		touchUpdates = touchBatch.updates
 	}
 	commitTarget := s.accountKVIndex()
-	root, err := statedomains.ApplyMuHashCommitment(commitTarget, touchUpdates, statedomains.CommitmentIdentity{BlockNum: opts.BlockNumber, BlockHash: opts.BlockHash, ParentHash: opts.ParentHash, TxNum: opts.CommitmentTxNum})
+	commitID := statedomains.CommitmentIdentity{BlockNum: opts.BlockNumber, BlockHash: opts.BlockHash, ParentHash: opts.ParentHash, TxNum: opts.CommitmentTxNum}
+	var root tcommon.Hash
+	if preMaterialized && sameLatestStore(commitTarget, accountKVIndex) {
+		root, err = statedomains.ApplyMuHashCommitmentPreMaterialized(commitTarget, touchUpdates, commitID)
+	} else {
+		root, err = statedomains.ApplyMuHashCommitment(commitTarget, touchUpdates, commitID)
+	}
 	touchBatch.release()
 	if err != nil {
 		if scope != nil {
@@ -6011,11 +6047,15 @@ type CapturedCommit struct {
 	batch    *commitmentUpdateBatch
 	// Only bare-store captures retain a scope. Their owner must join Fold
 	// before another Commit/Flush/Close; canonical captures are fully severed.
-	privateScope     *CommitScope
-	privateLayer     blockbuffer.InflightHandle
-	storagePreimages []StoragePreimageRecord
-	preimageCache    *storagePreimageCache
-	canonicalDisk    ethdb.KeyValueWriter
+	privateScope          *CommitScope
+	privateLayer          blockbuffer.InflightHandle
+	preMaterialized       bool
+	preMaterializedTarget statedomains.CommitmentDB
+	preMaterializedBuffer *blockbuffer.Buffer
+	preMaterializedLayer  blockbuffer.InflightHandle
+	storagePreimages      []StoragePreimageRecord
+	preimageCache         *storagePreimageCache
+	canonicalDisk         ethdb.KeyValueWriter
 }
 
 // Fold runs the captured commitment fold against index and returns the root.
@@ -6036,7 +6076,36 @@ func (c *CapturedCommit) Fold(index statedomains.CommitmentDB) (tcommon.Hash, er
 			return tcommon.Hash{}, errors.New("captured standalone fold has a closed or wrong owner")
 		}
 	}
-	root, err := statedomains.ApplyMuHashCommitment(index, c.batch.updates, c.identity)
+	usePreMaterialized := false
+	if c.preMaterialized {
+		if c.preMaterializedBuffer != nil {
+			switch target := index.(type) {
+			case *blockbuffer.LayerView:
+				if target != nil {
+					var want blockbuffer.LayerView
+					c.preMaterializedBuffer.ViewLayerInto(c.preMaterializedLayer, &want)
+					usePreMaterialized = (*target == want)
+				}
+			case *blockbuffer.Buffer:
+				if target == c.preMaterializedBuffer {
+					if activeLayer, active := target.NewestInflight(); active && activeLayer == c.preMaterializedLayer {
+						usePreMaterialized = true
+					}
+				}
+			}
+		} else if c.preMaterializedTarget != nil && sameLatestStore(index, c.preMaterializedTarget) {
+			usePreMaterialized = true
+		}
+	}
+	var (
+		root tcommon.Hash
+		err  error
+	)
+	if usePreMaterialized {
+		root, err = statedomains.ApplyMuHashCommitmentPreMaterialized(index, c.batch.updates, c.identity)
+	} else {
+		root, err = statedomains.ApplyMuHashCommitment(index, c.batch.updates, c.identity)
+	}
 	if err == nil && len(c.storagePreimages) > 0 && c.preimageCache != nil {
 		useCache := c.canonicalDisk != nil && index == c.canonicalDisk
 		err = c.preimageCache.flushRecords(index, c.storagePreimages, useCache)
@@ -6050,6 +6119,17 @@ func (c *CapturedCommit) Fold(index statedomains.CommitmentDB) (tcommon.Hash, er
 	return root, err
 }
 
+func sameLatestStore(a, b any) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb || !ta.Comparable() {
+		return false
+	}
+	return a == b
+}
+
 // Release drops a captured fold without running it. It is idempotent so the
 // worker can defer it across early-failure paths while Fold also releases its
 // storage immediately after consumption.
@@ -6059,6 +6139,10 @@ func (c *CapturedCommit) Release() {
 	}
 	c.batch.release()
 	c.batch = nil
+	c.preMaterialized = false
+	c.preMaterializedTarget = nil
+	c.preMaterializedBuffer = nil
+	c.preMaterializedLayer = blockbuffer.InflightHandle{}
 	c.storagePreimages = nil
 	c.preimageCache = nil
 	c.canonicalDisk = nil

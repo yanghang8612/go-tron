@@ -153,17 +153,30 @@ func ApplyMuHashCommitment(db CommitmentDB, updates []rawdb.StateCommitmentUpdat
 	if err != nil {
 		return common.Hash{}, err
 	}
-	return applyMuHashDeltas(db, deltas, id, common.Hash{}, true)
+	return applyMuHashDeltas(db, deltas, id, common.Hash{}, true, true)
 }
+
+// ApplyMuHashCommitmentPreMaterialized folds MuHash3072 and updates HEAD and
+// LatestDomainCommitmentRoot without re-writing each delta's Key/After into db.
+// Callers must guarantee that the exact same updates cut has already been
+// flushed into the exact same db / active blockbuffer layer.
+func ApplyMuHashCommitmentPreMaterialized(db CommitmentDB, updates []rawdb.StateCommitmentUpdate, id CommitmentIdentity) (common.Hash, error) {
+	deltas, err := rawdb.StateCommitmentDeltasFromUpdatesBorrowed(updates)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	return applyMuHashDeltas(db, deltas, id, common.Hash{}, true, false)
+}
+
 func ApplyMuHashDeltas(db CommitmentDB, deltas []rawdb.StateCommitmentDelta, id CommitmentIdentity, expected common.Hash) (common.Hash, error) {
-	return applyMuHashDeltas(db, deltas, id, expected, false)
+	return applyMuHashDeltas(db, deltas, id, expected, false, true)
 }
 
 // ownedCanonical is only true for the private Updates path whose conversion
 // already validated and coalesced deltas (borrowing directly from updates).
 // Public Deltas callers retain HEAD/root-before-coalesce error order and
 // defensive ownership validation.
-func applyMuHashDeltas(db CommitmentDB, deltas []rawdb.StateCommitmentDelta, id CommitmentIdentity, expected common.Hash, ownedCanonical bool) (common.Hash, error) {
+func applyMuHashDeltas(db CommitmentDB, deltas []rawdb.StateCommitmentDelta, id CommitmentIdentity, expected common.Hash, ownedCanonical, materialize bool) (common.Hash, error) {
 	head, present, err := rawdb.ReadStateCommitmentHead(db)
 	if err != nil {
 		return common.Hash{}, err
@@ -215,17 +228,18 @@ func applyMuHashDeltas(db CommitmentDB, deltas []rawdb.StateCommitmentDelta, id 
 	if expected != (common.Hash{}) && root != expected {
 		return common.Hash{}, fmt.Errorf("MuHash inverse transition root mismatch: got%x want%x", root, expected)
 	}
-	// Materialize the captured source cut into the SAME bound layer. A scoped
-	// latest batch may still retain identical puts for deferred overlay pruning;
-	// canonical layer maps coalesce these, while HEAD never outruns its sources.
-	for _, d := range deltas {
-		if d.AfterExists {
-			err = db.Put(d.Key, d.After)
-		} else {
-			err = db.Delete(d.Key)
-		}
-		if err != nil {
-			return common.Hash{}, err
+	// Materialize the captured source cut into the SAME bound layer unless the
+	// caller already flushed the exact same latest-domain updates into db.
+	if materialize {
+		for _, d := range deltas {
+			if d.AfterExists {
+				err = db.Put(d.Key, d.After)
+			} else {
+				err = db.Delete(d.Key)
+			}
+			if err != nil {
+				return common.Hash{}, err
+			}
 		}
 	}
 	next := head
