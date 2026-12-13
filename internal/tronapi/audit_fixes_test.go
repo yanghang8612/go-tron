@@ -1,6 +1,7 @@
 package tronapi_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -11,6 +12,7 @@ import (
 	"hash"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -33,28 +35,47 @@ import (
 
 type auditHTTPStub struct {
 	solidStubBackend
-	curBlock           *types.Block
-	assets             []*contractpb.AssetIssueContract
-	assetByName        *contractpb.AssetIssueContract
-	txInfos            []*corepb.TransactionInfo
-	txByID             *corepb.Transaction
-	txInfoByID         *corepb.TransactionInfo
-	rangeBlocks        []*types.Block
-	txByBuilder        *corepb.Transaction
-	lastTriggerData    []byte
-	lastEstimateData   []byte
-	lastFeeLimit       int64
-	estimateVal        int64
-	useEstimateVal     bool
-	proposalBuildCalls int
-	lastProposalOwner  common.Address
-	lastProposalParams map[int64]int64
-	contractBuildCalls int
-	proposalBuildErr   error
-	contractBuildErr   error
+	curBlock            *types.Block
+	assets              []*contractpb.AssetIssueContract
+	assetByName         *contractpb.AssetIssueContract
+	txInfos             []*corepb.TransactionInfo
+	txByID              *corepb.Transaction
+	txInfoByID          *corepb.TransactionInfo
+	rangeBlocks         []*types.Block
+	blocksByNum         map[uint64]*types.Block
+	txByBuilder         *corepb.Transaction
+	proposalTxByBuilder *corepb.Transaction
+	contractTxByBuilder *corepb.Transaction
+	lastGetAccountAddr  common.Address
+	lastTriggerData     []byte
+	lastEstimateData    []byte
+	lastFeeLimit        int64
+	estimateVal         int64
+	useEstimateVal      bool
+	proposalBuildCalls  int
+	lastProposalOwner   common.Address
+	lastProposalParams  map[int64]int64
+	contractBuildCalls  int
+	proposalBuildErr    error
+	contractBuildErr    error
 }
 
 func (s *auditHTTPStub) CurrentBlock() *types.Block { return s.curBlock }
+
+func (s *auditHTTPStub) GetBlockByNumber(num uint64) (*types.Block, error) {
+	if s.blocksByNum != nil {
+		if b, ok := s.blocksByNum[num]; ok {
+			return b, nil
+		}
+		return nil, nil
+	}
+	return s.solidStubBackend.GetBlockByNumber(num)
+}
+
+func (s *auditHTTPStub) GetAccount(addr common.Address) (*types.Account, error) {
+	s.lastGetAccountAddr = addr
+	return s.solidStubBackend.GetAccount(addr)
+}
 
 func (s *auditHTTPStub) GetBlockByHash(h common.Hash) (*types.Block, error) {
 	if s.curBlock != nil && s.curBlock.Hash() == h {
@@ -181,6 +202,9 @@ func (s *auditHTTPStub) BuildProposalCreateTransaction(owner common.Address, par
 	if s.proposalBuildErr != nil {
 		return nil, s.proposalBuildErr
 	}
+	if s.proposalTxByBuilder != nil {
+		return proto.Clone(s.proposalTxByBuilder).(*corepb.Transaction), nil
+	}
 	return s.txByBuilder, nil
 }
 
@@ -192,6 +216,9 @@ func (s *auditHTTPStub) BuildContractTransaction(contractType corepb.Transaction
 	s.contractBuildCalls++
 	if s.contractBuildErr != nil {
 		return nil, s.contractBuildErr
+	}
+	if s.contractTxByBuilder != nil {
+		return proto.Clone(s.contractTxByBuilder).(*corepb.Transaction), nil
 	}
 	return s.txByBuilder, nil
 }
@@ -638,16 +665,29 @@ func TestHTTP_BroadcastTransactionStructuredRawDataAndPQAndMaxBytes(t *testing.T
 		t.Fatalf("streaming getblockbynum parameters order = %+v, want [19, 0]", blkParams)
 	}
 
-	// (b) raw_data_hex only.
+	// (b) P2-R17-05: raw_data_hex ONLY without structured raw_data is rejected matching Java Util.packTransaction.
 	resHexOnly := postJSON(t, srv.URL+"/wallet/broadcasttransaction", fmt.Sprintf(`{"raw_data_hex":"%s","signature":["%s"]}`, rawHex, sigHex))
-	if resHexOnly["result"] != true || resHexOnly["txid"] != wantHash {
-		t.Fatalf("raw_data_hex broadcast = %+v, want txid=%s", resHexOnly, wantHash)
+	if resHexOnly["Error"] != "Field 'raw_data' is missing" {
+		t.Fatalf("raw_data_hex-only broadcast = %+v, want Error=\"Field 'raw_data' is missing\"", resHexOnly)
 	}
 
-	// (c) Both raw_data_hex and raw_data: raw_data_hex takes precedence.
-	resBoth := postJSON(t, srv.URL+"/wallet/broadcasttransaction", fmt.Sprintf(`{"raw_data_hex":"%s","raw_data":{"timestamp":1},"signature":["%s"]}`, rawHex, sigHex))
-	if resBoth["result"] != true || resBoth["txid"] != wantHash {
-		t.Fatalf("both raw_data_hex+raw_data broadcast = %+v, want txid=%s", resBoth, wantHash)
+	// (c) P2-R17-05: Both raw_data and raw_data_hex: structured raw_data ALWAYS wins (matching Java Util.packTransaction).
+	resBoth := postJSON(t, srv.URL+"/wallet/broadcasttransaction", `{"raw_data":{"contract":[],"timestamp":2},"raw_data_hex":"7001"}`)
+	wantTS2Raw := []byte{0x70, 0x02}
+	wantTS2Hash := sha256.Sum256(wantTS2Raw)
+	wantTS2Hex := hex.EncodeToString(wantTS2Hash[:])
+	if resBoth["result"] != true || resBoth["txid"] != wantTS2Hex {
+		t.Fatalf("both raw_data+raw_data_hex broadcast = %+v, want txid=%s", resBoth, wantTS2Hex)
+	}
+	if _, hasCode := resBoth["code"]; hasCode {
+		t.Fatalf("P3-R17-04 successful broadcast must omit proto3 default code: %+v", resBoth)
+	}
+	if _, hasMsg := resBoth["message"]; hasMsg {
+		t.Fatalf("P3-R17-04 successful broadcast must omit empty message: %+v", resBoth)
+	}
+	gotBothRaw, _ := proto.Marshal(stub.lastBroadcastTx.Proto().GetRawData())
+	if !bytes.Equal(gotBothRaw, wantTS2Raw) {
+		t.Fatalf("P2-R17-05 broadcast selected raw bytes %x, want 7002", gotBothRaw)
 	}
 
 	// (d) Oversized body triggers HTTP 413 Request Entity Too Large.
@@ -1486,20 +1526,21 @@ func TestHTTP_Round3ParityVisibleStreamingPaginationAndContext(t *testing.T) {
 		t.Fatalf("HTTP deploy transaction.contract_address = %v, want %s", deployTxObj["contract_address"], wantContractAddr)
 	}
 
-	// P2-R4-08: /wallet/getsignweight and /wallet/getapprovedlist with raw_data_hex ONLY
-	// (len(rawBytes) > 0) MUST populate transaction.transaction.contract_address!
-	rawHexDeploy := hex.EncodeToString(deployRawBytes)
+	// P2-R4-08 + P2-R17-05: /wallet/getsignweight and /wallet/getapprovedlist with structured raw_data
+	// MUST populate transaction.transaction.contract_address and txID!
 	for _, endpoint := range []string{"/wallet/getsignweight", "/wallet/getapprovedlist"} {
 		for _, vis := range []bool{false, true} {
+			deployMap := tronapi.MarshalTransactionMap(deployTx, vis)
+			deployMap["visible"] = vis
+			delete(deployMap, "raw_data_hex")
+			bodyBytes, _ := json.Marshal(deployMap)
 			recSign := httptest.NewRecorder()
-			mux.ServeHTTP(recSign, httptest.NewRequest(http.MethodPost, endpoint, strings.NewReader(fmt.Sprintf(
-				`{"raw_data_hex":"%s","visible":%v}`, rawHexDeploy, vis,
-			))))
+			mux.ServeHTTP(recSign, httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader(bodyBytes)))
 			var signResp map[string]any
 			_ = json.Unmarshal(recSign.Body.Bytes(), &signResp)
 			innerTx, _ := signResp["transaction"].(map[string]any)["transaction"].(map[string]any)
 			if innerTx["contract_address"] != wantContractAddr || innerTx["txID"] != hex.EncodeToString(deployTxHash[:]) {
-				t.Fatalf("%s (visible=%v) raw_data_hex deploy innerTx = %+v, want contract_address=%s txID=%x",
+				t.Fatalf("%s (visible=%v) structured deploy innerTx = %+v, want contract_address=%s txID=%x",
 					endpoint, vis, innerTx, wantContractAddr, deployTxHash)
 			}
 		}
@@ -2412,24 +2453,29 @@ func TestHTTP_Round6PermissionIDErrorCodesAndNonCanonicalDeploy(t *testing.T) {
 	wantTxID := hex.EncodeToString(nonCanonHash[:])
 	nonCanonHex := hex.EncodeToString(nonCanonicalRaw)
 
+	// EvaluateTransactionSignWeightWithRawBytes & EvaluateTransactionApprovedListWithRawBytes
+	// preserve exact non-canonical rawBytes hash when invoked with explicit wire bytes.
+	nonCanonTx := &corepb.Transaction{RawData: &decodedRaw}
+	swReply := tronapi.EvaluateTransactionSignWeightWithRawBytes(stub, nonCanonTx, nonCanonicalRaw)
+	if !bytes.Equal(swReply.GetTransaction().GetTxid(), nonCanonHash[:]) {
+		t.Fatalf("EvaluateTransactionSignWeightWithRawBytes txid = %x, want %x", swReply.GetTransaction().GetTxid(), nonCanonHash[:])
+	}
+	alReply := tronapi.EvaluateTransactionApprovedListWithRawBytes(stub, nonCanonTx, nonCanonicalRaw)
+	if !bytes.Equal(alReply.GetTransaction().GetTxid(), nonCanonHash[:]) {
+		t.Fatalf("EvaluateTransactionApprovedListWithRawBytes txid = %x, want %x", alReply.GetTransaction().GetTxid(), nonCanonHash[:])
+	}
+	// And HTTP /wallet/getsignweight & /wallet/getapprovedlist reject raw_data_hex without raw_data (P2-R17-05).
 	for _, ep := range []string{"/wallet/getsignweight", "/wallet/getapprovedlist"} {
-		for _, vis := range []bool{false, true} {
-			rec := httptest.NewRecorder()
-			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, ep, strings.NewReader(fmt.Sprintf(
-				`{"raw_data_hex":"%s","visible":%v}`, nonCanonHex, vis,
-			))))
-			if rec.Code != http.StatusOK {
-				t.Fatalf("%s non-canonical raw_data_hex status=%d body=%s", ep, rec.Code, rec.Body.String())
-			}
-			var out map[string]any
-			_ = json.Unmarshal(rec.Body.Bytes(), &out)
-			innerTx := out["transaction"].(map[string]any)["transaction"].(map[string]any)
-			if innerTx["txID"] != wantTxID || innerTx["raw_data_hex"] != nonCanonHex || innerTx["contract_address"] != wantContractAddr {
-				t.Fatalf("%s (visible=%v) non-canonical raw_data_hex = %+v, want txID=%s contract_address=%s",
-					ep, vis, innerTx, wantTxID, wantContractAddr)
-			}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, ep, strings.NewReader(fmt.Sprintf(
+			`{"raw_data_hex":"%s"}`, nonCanonHex,
+		))))
+		if rec.Code != http.StatusOK || rec.Body.String() != "{\"Error\":\"Field 'raw_data' is missing\"}\n" {
+			t.Fatalf("%s raw_data_hex-only = (%d, %q), want 200 Field 'raw_data' is missing", ep, rec.Code, rec.Body.String())
 		}
 	}
+	_ = wantContractAddr
+	_ = wantTxID
 }
 
 type strictSolidHTTPStub struct {
@@ -3994,11 +4040,12 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 	}
 
 	// P3-R15-04 (§5.2 tightened): Servlet responses emit exact Content-Type "application/json;charset=utf-8",
-	// a SINGLE trailing LF (never duplicated "\n\n"), AND reach each expected success/validation branch.
+	// an EXACT single wire LF (rejecting CRLF "\r\n", duplicate "\n\n", and multi-line "\n \n"),
+	// AND reach each expected success/validation branch.
 	assertSingleTrailingLF := func(label, raw string) {
 		t.Helper()
-		if !strings.HasSuffix(raw, "\n") || strings.HasSuffix(raw, "\n\n") {
-			t.Fatalf("%s response body want exactly one trailing LF: %q", label, raw)
+		if !strings.HasSuffix(raw, "\n") || strings.HasSuffix(raw, "\r\n") || strings.Contains(raw[:len(raw)-1], "\n") {
+			t.Fatalf("%s response body want exact single trailing LF (no CRLF or extra newlines): %q", label, raw)
 		}
 	}
 	for _, wireCase := range []struct {
@@ -4311,20 +4358,55 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 	assertOtherErrExact("P3-R16-05 form-feed + U+2003", recCtrlWS, outCtrlWS, false,
 		"class org.tron.json.JSONException : Illegal character ((CTRL-CHAR, code 12)): only regular white space (\\r, \\n, \\t) is allowed between tokens\n at [Source: REDACTED (`StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION` disabled); line: 1, column: 2]")
 
-	// P3-R16-06:
-	//   (a) Top-level "visible":false present on successful builder responses (/wallet/unfreezeasset, /wallet/proposalcreate).
+	// P3-R16-06 (§5.2 tightened):
+	//   (a) Top-level "visible":false present on successful builder responses (/wallet/unfreezeasset, /wallet/proposalcreate),
+	//       with DISTINCT endpoint-specific transaction fixtures asserting builder invocation, contract type, and tx fields!
 	const ownerHexAddr = "411111111111111111111111111111111111111111"
+	ownerAddrBytes, _ := hex.DecodeString(ownerHexAddr)
+	unfreezeAny, _ := anypb.New(&contractpb.UnfreezeAssetContract{OwnerAddress: ownerAddrBytes})
+	unfreezeAny.TypeUrl = "type.googleapis.com/protocol.UnfreezeAssetContract"
+	stub.contractTxByBuilder = &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Timestamp: 1700000000001,
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_UnfreezeAssetContract,
+				Parameter: unfreezeAny,
+			}},
+		},
+	}
+	proposalAny, _ := anypb.New(&contractpb.ProposalCreateContract{
+		OwnerAddress: ownerAddrBytes,
+		Parameters:   map[int64]int64{0: 100000},
+	})
+	proposalAny.TypeUrl = "type.googleapis.com/protocol.ProposalCreateContract"
+	stub.proposalTxByBuilder = &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Timestamp: 1700000000002,
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_ProposalCreateContract,
+				Parameter: proposalAny,
+			}},
+		},
+	}
+	stub.contractBuildCalls = 0
 	recUnfVis, outUnfVis := postWithCT("/wallet/unfreezeasset", "application/json; charset=UTF-8",
 		fmt.Sprintf(`{"owner_address":"%s"}`, ownerHexAddr))
-	if v, hasVis := outUnfVis["visible"]; recUnfVis.Code != 200 || !hasVis || v != false {
-		t.Fatalf("P3-R16-06 /wallet/unfreezeasset visible=false = (code=%d, hasVis=%v, val=%v, out=%+v), want visible=false",
-			recUnfVis.Code, hasVis, v, outUnfVis)
+	unfContracts, _ := outUnfVis["raw_data"].(map[string]any)["contract"].([]any)
+	if v, hasVis := outUnfVis["visible"]; recUnfVis.Code != 200 || !hasVis || v != false ||
+		stub.contractBuildCalls != 1 || outUnfVis["txID"] == nil || outUnfVis["raw_data_hex"] == nil ||
+		len(unfContracts) != 1 || unfContracts[0].(map[string]any)["type"] != "UnfreezeAssetContract" {
+		t.Fatalf("P3-R16-06 /wallet/unfreezeasset visible=false = (code=%d, calls=%d, hasVis=%v, val=%v, out=%+v), want 1 UnfreezeAssetContract build + visible=false",
+			recUnfVis.Code, stub.contractBuildCalls, hasVis, v, outUnfVis)
 	}
+	stub.proposalBuildCalls = 0
 	recPropVis, outPropVis := postWithCT("/wallet/proposalcreate", "application/json; charset=UTF-8",
 		fmt.Sprintf(`{"owner_address":"%s","parameters":[{"key":0,"value":100000}]}`, ownerHexAddr))
-	if v, hasVis := outPropVis["visible"]; recPropVis.Code != 200 || !hasVis || v != false {
-		t.Fatalf("P3-R16-06 /wallet/proposalcreate visible=false = (code=%d, hasVis=%v, val=%v, out=%+v), want visible=false",
-			recPropVis.Code, hasVis, v, outPropVis)
+	propContracts, _ := outPropVis["raw_data"].(map[string]any)["contract"].([]any)
+	if v, hasVis := outPropVis["visible"]; recPropVis.Code != 200 || !hasVis || v != false ||
+		stub.proposalBuildCalls != 1 || outPropVis["txID"] == nil || outPropVis["raw_data_hex"] == nil ||
+		len(propContracts) != 1 || propContracts[0].(map[string]any)["type"] != "ProposalCreateContract" {
+		t.Fatalf("P3-R16-06 /wallet/proposalcreate visible=false = (code=%d, calls=%d, hasVis=%v, val=%v, out=%+v), want 1 ProposalCreateContract build + visible=false",
+			recPropVis.Code, stub.proposalBuildCalls, hasVis, v, outPropVis)
 	}
 	//   (b) Bodyless GET on all 5 POST servlets returns HTTP 200 empty body with application/json;charset=utf-8.
 	for _, getEP := range []string{
@@ -4365,5 +4447,324 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 		recEstLit.Body.String() != wantEstLit {
 		t.Fatalf("P3-R16-06 POST {} /wallet/estimateenergy = (code=%d, ct=%q, body=%q), want exact %q",
 			recEstLit.Code, recEstLit.Header().Get("Content-Type"), recEstLit.Body.String(), wantEstLit)
+	}
+
+	// 7o. Round-18 regressions (P2-R17-02..07, P3-R17-01..04):
+	// P2-R17-02: Remaining Java 17 charset mappings (including escaped ISO-2022-JP & GB18030 malformed 4-byte)
+	// and exact Corretto 17 alias accept/reject parity.
+	for _, cc := range []struct {
+		name     string
+		charset  string
+		rawInput []byte
+		wantUTF8 []byte
+	}{
+		{"GB2312_a1a4", "GB2312", []byte{0xa1, 0xa4}, []byte{0xe3, 0x83, 0xbb}},
+		{"GB2312_a1aa", "GB2312", []byte{0xa1, 0xaa}, []byte{0xe2, 0x80, 0x95}},
+		{"GB2312_a2e3", "GB2312", []byte{0xa2, 0xe3}, []byte{0xef, 0xbf, 0xbd, 0xef, 0xbf, 0xbd}},
+		{"GB18030_a8bc", "GB18030", []byte{0xa8, 0xbc}, []byte{0xe1, 0xb8, 0xbf}},
+		{"GB18030_malformed_81308030", "GB18030", []byte{0x81, 0x30, 0x80, 0x30}, []byte{0xef, 0xbf, 0xbd, 0x30}},
+		{"cp932_8160", "cp932", []byte{0x81, 0x60}, []byte{0xe3, 0x80, 0x9c}},
+		{"EUC-JP_ada1", "EUC-JP", []byte{0xad, 0xa1}, []byte{0xef, 0xbf, 0xbd}},
+		{"ISO-2022-JP_escaped_2141", "ISO-2022-JP", []byte{0x1b, 0x24, 0x42, 0x21, 0x41, 0x1b, 0x28, 0x42}, []byte{0xe3, 0x80, 0x9c}},
+		{"Big5_a145", "Big5", []byte{0xa1, 0x45}, []byte{0xe2, 0x80, 0xa2}},
+		{"Big5-HKSCS_a145", "Big5-HKSCS", []byte{0xa1, 0x45}, []byte{0xe2, 0x80, 0xa2}},
+		{"cp949_80", "cp949", []byte{0x80}, []byte{0xc2, 0xa2}},
+		{"IBM437_80", "IBM437", []byte{0x80}, []byte{0xc3, 0x87}},
+		{"CESU-8_surrogate_pair", "CESU-8", []byte{0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80}, []byte{0xf0, 0x9f, 0x98, 0x80}},
+	} {
+		payload := fmt.Sprintf(`{"owner_address":"%s","data":"00","visible":true,"extra_data":"%s"}`, ownerB58, string(cc.rawInput))
+		assertExtraDataBytes("P2-R17-02 "+cc.name, "application/json; charset="+cc.charset, payload, cc.wantUTF8)
+	}
+	for _, rejLabel := range []string{
+		"ISO_8859_2", "ISO_8859_3", "ISO_8859_4", "ISO_8859_5", "ISO_8859_6",
+		"ISO_8859_7", "ISO_8859_8", "ISO_8859_9", "ISO_8859_15", "ISO-8859-16:2001",
+	} {
+		recRej, outRej := postWithCT("/wallet/triggerconstantcontract", fmt.Sprintf(`application/json; charset=%q`, rejLabel), `{}`)
+		assertOtherErrExact("P2-R17-02 rejected alias "+rejLabel, recRej, outRej, false,
+			"class java.io.UnsupportedEncodingException : "+rejLabel)
+	}
+	for _, accLabel := range []string{
+		"cp949", "IBM437", "CESU-8", "Big5-HKSCS", "ISO_8859-2:1987", "ISO_8859-16:2001",
+	} {
+		recAcc, outAcc := postWithCT("/wallet/triggerconstantcontract", fmt.Sprintf(`application/json; charset=%q`, accLabel), `{}`)
+		assertOtherErrExact("P2-R17-02 accepted alias "+accLabel, recAcc, outAcc, false,
+			"class java.security.InvalidParameterException : owner_address isn't set.")
+	}
+
+	// P2-R17-03: Jackson >0x8000 StringReader + 4,000-char buffer refill fallback (_parseNumber2):
+	//   - 0 leading spaces + 1.<1000 zeros> -> rejected
+	//   - 35,000 leading spaces + 1.<1000 zeros> -> accepted ("1", 0x31)
+	//   - 36,000 leading spaces + 1.<1000 zeros> -> rejected
+	jacksonPadBody := func(spaces int) string {
+		return strings.Repeat(" ", spaces) +
+			fmt.Sprintf("{\"owner_address\":\"%s\",\"data\":\"00\",\"visible\":true,#x:7,\"extra_data\":1.%s\n}",
+				ownerB58, strings.Repeat("0", 1000))
+	}
+	assertExtraDataBytes("P2-R17-03 35000 leading spaces crosses 4000-char boundary -> 1",
+		"application/json; charset=UTF-8", jacksonPadBody(35000), []byte("1"))
+	for _, padRej := range []int{0, 36000} {
+		recPad, outPad := postWithCT("/wallet/triggerconstantcontract", "application/json; charset=UTF-8", jacksonPadBody(padRej))
+		assertOtherErrExact(fmt.Sprintf("P2-R17-03 %d leading spaces rejected", padRej), recPad, outPad, false,
+			"class org.tron.core.exception.InvalidHttpParameterException : INVALID JSON body")
+	}
+
+	// P2-R17-04: /wallet/broadcasthex MUST NOT enforce Util.checkBodySize on decoded UTF-8 expansion
+	// (89B ISO-8859-1 -> 149B UTF-8 at MaxRequestSize=128 reaches BroadcastTransaction!),
+	// while transport-level chunked 129B still returns body size error.
+	stub.lastBroadcastTx = nil
+	latin1BH := `{"transaction":"0a00","x":"` + strings.Repeat(string([]byte{0xe9}), 60) + `"}`
+	if len(latin1BH) != 89 {
+		t.Fatalf("P2-R17-04 fixture len(latin1BH) = %d, want 89", len(latin1BH))
+	}
+	recBHLatin1 := httptest.NewRecorder()
+	reqBHLatin1 := httptest.NewRequest(http.MethodPost, "/wallet/broadcasthex", strings.NewReader(latin1BH))
+	reqBHLatin1.Header.Set("Content-Type", "application/json; charset=ISO-8859-1")
+	srv128.Handler().ServeHTTP(recBHLatin1, reqBHLatin1)
+	var outBHLatin1 map[string]any
+	_ = json.Unmarshal(recBHLatin1.Body.Bytes(), &outBHLatin1)
+	if recBHLatin1.Code != http.StatusOK || outBHLatin1["result"] != true || stub.lastBroadcastTx == nil {
+		t.Fatalf("P2-R17-04 /wallet/broadcasthex 89B ISO-8859-1->149B UTF-8 = (code=%d, body=%q, broadcasted=%v), want 200 result=true reaching backend",
+			recBHLatin1.Code, recBHLatin1.Body.String(), stub.lastBroadcastTx != nil)
+	}
+	assertSingleTrailingLF("P2-R17-04 broadcasthex latin1", recBHLatin1.Body.String())
+
+	// P2-R17-05: Structured raw_data required and prioritized over raw_data_hex across
+	// /wallet/broadcasttransaction, /wallet/getsignweight, /wallet/getapprovedlist.
+	const conflictTxJSON = `{"raw_data":{"contract":[],"timestamp":2},"raw_data_hex":"7001"}`
+	const hexOnlyTxJSON = `{"raw_data_hex":"7001"}`
+	wantTS2Sum := sha256.Sum256([]byte{0x70, 0x02})
+	wantTS2ID := hex.EncodeToString(wantTS2Sum[:])
+	if !strings.HasPrefix(wantTS2ID, "a10e1d8b32f98c84") {
+		t.Fatalf("sanity: sha256(7002) = %s, want prefix a10e1d8b32f98c84", wantTS2ID)
+	}
+	stub.lastBroadcastTx = nil
+	recBCConf, outBCConf := postWithCT("/wallet/broadcasttransaction", "application/json", conflictTxJSON)
+	if recBCConf.Code != 200 || outBCConf["result"] != true || outBCConf["txid"] != wantTS2ID {
+		t.Fatalf("P2-R17-05 /wallet/broadcasttransaction conflict = (%d, %+v), want txid=%s", recBCConf.Code, outBCConf, wantTS2ID)
+	}
+	if _, hasCode := outBCConf["code"]; hasCode {
+		t.Fatalf("P3-R17-04 /wallet/broadcasttransaction success must omit code: %+v", outBCConf)
+	}
+	if _, hasMsg := outBCConf["message"]; hasMsg {
+		t.Fatalf("P3-R17-04 /wallet/broadcasttransaction success must omit message: %+v", outBCConf)
+	}
+	gotConfRaw, _ := proto.Marshal(stub.lastBroadcastTx.Proto().GetRawData())
+	if !bytes.Equal(gotConfRaw, []byte{0x70, 0x02}) {
+		t.Fatalf("P2-R17-05 broadcast selected raw bytes = %x, want 7002", gotConfRaw)
+	}
+	for _, signEP := range []string{"/wallet/getsignweight", "/wallet/getapprovedlist"} {
+		recSC, outSC := postWithCT(signEP, "application/json", conflictTxJSON)
+		innerTx, _ := outSC["transaction"].(map[string]any)["transaction"].(map[string]any)
+		if recSC.Code != 200 || innerTx["txID"] != wantTS2ID || innerTx["raw_data_hex"] != "7002" {
+			t.Fatalf("P2-R17-05 %s conflict = (%d, %+v), want txID=%s raw_data_hex=7002", signEP, recSC.Code, outSC, wantTS2ID)
+		}
+	}
+	for _, txEP := range []string{"/wallet/broadcasttransaction", "/wallet/getsignweight", "/wallet/getapprovedlist"} {
+		recMiss, outMiss := postWithCT(txEP, "application/json", hexOnlyTxJSON)
+		if recMiss.Code != 200 || outMiss["Error"] != "Field 'raw_data' is missing" ||
+			recMiss.Header().Get("Content-Type") != "application/json;charset=utf-8" {
+			t.Fatalf("P2-R17-05 %s hex-only = (code=%d, ct=%q, body=%q), want Field 'raw_data' is missing",
+				txEP, recMiss.Code, recMiss.Header().Get("Content-Type"), recMiss.Body.String())
+		}
+		assertSingleTrailingLF("P2-R17-05 "+txEP, recMiss.Body.String())
+	}
+
+	// P2-R17-06: /wallet/getaccount POST body overrides query param and supports form-urlencoded.
+	const addr11Hex = "411111111111111111111111111111111111111111"
+	const addr22Hex = "412222222222222222222222222222222222222222"
+	addr11Bytes, _ := hex.DecodeString(addr11Hex)
+	wantAddr11 := common.BytesToAddress(addr11Bytes)
+	stub.lastGetAccountAddr = common.Address{}
+	recGAOverride := httptest.NewRecorder()
+	reqGAOverride := httptest.NewRequest(http.MethodPost, "/wallet/getaccount?address="+addr22Hex,
+		strings.NewReader(`{"address":"`+addr11Hex+`"}`))
+	reqGAOverride.Header.Set("Content-Type", "application/json")
+	mux.ServeHTTP(recGAOverride, reqGAOverride)
+	if recGAOverride.Code != 200 || stub.lastGetAccountAddr != wantAddr11 {
+		t.Fatalf("P2-R17-06 POST /wallet/getaccount body override = (code=%d, queried=%s), want %s",
+			recGAOverride.Code, stub.lastGetAccountAddr.Hex(), wantAddr11.Hex())
+	}
+	stub.lastGetAccountAddr = common.Address{}
+	recGAForm := httptest.NewRecorder()
+	reqGAForm := httptest.NewRequest(http.MethodPost, "/wallet/getaccount",
+		strings.NewReader("address="+addr11Hex))
+	reqGAForm.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	mux.ServeHTTP(recGAForm, reqGAForm)
+	if recGAForm.Code != 200 || stub.lastGetAccountAddr != wantAddr11 {
+		t.Fatalf("P2-R17-06 POST /wallet/getaccount form-urlencoded = (code=%d, queried=%s, body=%q), want 200 + %s",
+			recGAForm.Code, stub.lastGetAccountAddr.Hex(), recGAForm.Body.String(), wantAddr11.Hex())
+	}
+
+	// P2-R17-07 (HTTP) & P3-R17-03 (absent block): /wallet/getblock selector parity (head=11, block 2 available).
+	blk2 := types.NewBlockFromPB(&corepb.Block{BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 2}}})
+	blk11 := types.NewBlockFromPB(&corepb.Block{BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 11}}})
+	savedCurBlock := stub.curBlock
+	stub.curBlock = blk11
+	stub.blocksByNum = map[uint64]*types.Block{2: blk2, 11: blk11}
+	defer func() {
+		stub.curBlock = savedCurBlock
+		stub.blocksByNum = nil
+	}()
+	blockNumOf := func(out map[string]any) float64 {
+		hdr, _ := out["block_header"].(map[string]any)
+		raw, _ := hdr["raw_data"].(map[string]any)
+		n, _ := raw["number"].(float64)
+		return n
+	}
+	recGBForm, outGBForm := postWithCT("/wallet/getblock", "application/x-www-form-urlencoded", "id_or_num=2")
+	if recGBForm.Code != 200 || blockNumOf(outGBForm) != 2 {
+		t.Fatalf("P2-R17-07 form id_or_num=2 = (%d, %+v), want block 2", recGBForm.Code, outGBForm)
+	}
+	recGBUpper, outGBUpper := postWithCT("/wallet/getblock", "application/json", `{"ID_OR_NUM":"2"}`)
+	if recGBUpper.Code != 200 || blockNumOf(outGBUpper) != 11 {
+		t.Fatalf("P2-R17-07 uppercase ID_OR_NUM = (%d, %+v), want head block 11", recGBUpper.Code, outGBUpper)
+	}
+	recGBNull, outGBNull := postWithCT("/wallet/getblock", "application/json", `null`)
+	if recGBNull.Code != 200 || outGBNull["Error"] != "INVALID JSON body" || recGBNull.Header().Get("Content-Type") != "application/json;charset=utf-8" {
+		t.Fatalf("P2-R17-07 null = (%d, ct=%q, %+v), want INVALID JSON body", recGBNull.Code, recGBNull.Header().Get("Content-Type"), outGBNull)
+	}
+	assertSingleTrailingLF("P2-R17-07 getblock null", recGBNull.Body.String())
+	recGBNumType, outGBNumType := postWithCT("/wallet/getblock", "application/json", `{"id_or_num":2}`)
+	if recGBNumType.Code != 200 || outGBNumType["Error"] != "1:14: Expected string." {
+		t.Fatalf("P2-R17-07 non-string id_or_num = (%d, %+v), want '1:14: Expected string.'", recGBNumType.Code, outGBNumType)
+	}
+	for _, badAlias := range []string{"latest", "earliest"} {
+		recAlias, outAlias := postWithCT("/wallet/getblock", "application/json", `{"id_or_num":"`+badAlias+`"}`)
+		if recAlias.Code != 200 || outAlias["Error"] != "id must be legal block hash." {
+			t.Fatalf("P2-R17-07 %s = (%d, %+v), want 'id must be legal block hash.'", badAlias, recAlias.Code, outAlias)
+		}
+	}
+	recGBPlus11, outGBPlus11 := postWithCT("/wallet/getblock", "application/json", `{"id_or_num":"+11"}`)
+	if recGBPlus11.Code != 200 || blockNumOf(outGBPlus11) != 11 {
+		t.Fatalf("P2-R17-07 +11 = (%d, %+v), want block 11", recGBPlus11.Code, outGBPlus11)
+	}
+	// P3-R17-03: absent block returns "{}\n" with application/json;charset=utf-8.
+	recGBAbsent := httptest.NewRecorder()
+	reqGBAbsent := httptest.NewRequest(http.MethodPost, "/wallet/getblock", strings.NewReader(`{"id_or_num":"999"}`))
+	reqGBAbsent.Header.Set("Content-Type", "application/json")
+	mux.ServeHTTP(recGBAbsent, reqGBAbsent)
+	if recGBAbsent.Code != 200 || recGBAbsent.Header().Get("Content-Type") != "application/json;charset=utf-8" ||
+		recGBAbsent.Body.String() != "{}\n" {
+		t.Fatalf("P3-R17-03 absent /wallet/getblock = (code=%d, ct=%q, body=%q), want 200 utf-8 '{}\\n'",
+			recGBAbsent.Code, recGBAbsent.Header().Get("Content-Type"), recGBAbsent.Body.String())
+	}
+
+	// P3-R17-01: Multi-chunk buffered wire input (81\r\n<129B>\r\n3\r\n   \r\n0\r\n\r\n) over real Server.Start()
+	// TCP listener MUST report exact chunk-1 received count "129>128" (NOT aggregated "132>128"),
+	// while single contiguous 600B chunk still reports "600>128".
+	tcpSrv128 := tronapi.NewServerWithOptions(stub, 0, tronapi.ServerOptions{MaxRequestSize: 128})
+	if err := tcpSrv128.Start(); err != nil {
+		t.Fatalf("P3-R17-01 tcpSrv128.Start: %v", err)
+	}
+	defer func() { _ = tcpSrv128.Stop() }()
+	sendRawHTTP := func(rawReq string) (int, string, []byte) {
+		t.Helper()
+		conn, err := net.Dial("tcp", tcpSrv128.ListenAddr())
+		if err != nil {
+			t.Fatalf("P3-R17-01 net.Dial: %v", err)
+		}
+		defer conn.Close()
+		if _, err := io.WriteString(conn, rawReq); err != nil {
+			t.Fatalf("P3-R17-01 write raw HTTP: %v", err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("P3-R17-01 ReadResponse: %v", err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("P3-R17-01 ReadAll: %v", err)
+		}
+		return resp.StatusCode, resp.Header.Get("Content-Type"), b
+	}
+	twoChunkRawReq := "POST /wallet/triggerconstantcontract HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json; charset=UTF-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" +
+		"81\r\n" + body129 + "\r\n3\r\n   \r\n0\r\n\r\n"
+	tcCode, tcCT, tcBody := sendRawHTTP(twoChunkRawReq)
+	var tcOut map[string]any
+	_ = json.Unmarshal(tcBody, &tcOut)
+	assertOtherErrExact("P3-R17-01 two-chunk buffered 129+3 -> 129>128", &httptest.ResponseRecorder{Code: tcCode}, tcOut, false,
+		"class org.eclipse.jetty.http.BadMessageException : 413: Request body is too large: 129>128")
+	if tcCT != "application/json;charset=utf-8" {
+		t.Fatalf("P3-R17-01 two-chunk ct=%q, want application/json;charset=utf-8", tcCT)
+	}
+	assertSingleTrailingLF("P3-R17-01 two-chunk", string(tcBody))
+
+	oneChunk600Req := "POST /wallet/triggerconstantcontract HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json; charset=UTF-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" +
+		fmt.Sprintf("%x\r\n%s\r\n0\r\n\r\n", len(body600), body600)
+	ocCode, _, ocBody := sendRawHTTP(oneChunk600Req)
+	var ocOut map[string]any
+	_ = json.Unmarshal(ocBody, &ocOut)
+	assertOtherErrExact("P3-R17-01 single-chunk 600B over TCP -> 600>128", &httptest.ResponseRecorder{Code: ocCode}, ocOut, false,
+		"class org.eclipse.jetty.http.BadMessageException : 413: Request body is too large: 600>128")
+
+	// P3-R17-02: /wallet/getblockbynum, /wallet/getblockbylimitnext, /wallet/getblockbylatestnum
+	// return HTTP 200 {"Error":"body size is too big, the limit is 128"}\n on chunked 129B body.
+	for _, blkEP := range []string{"/wallet/getblockbynum", "/wallet/getblockbylimitnext", "/wallet/getblockbylatestnum"} {
+		code, ct, rawResp := sendChunkedCustom(blkEP, "application/json", body129)
+		var out map[string]any
+		_ = json.Unmarshal(rawResp, &out)
+		if code != 200 || out["Error"] != "body size is too big, the limit is 128" || ct != "application/json;charset=utf-8" {
+			t.Fatalf("P3-R17-02 chunked 129B %s = (code=%d, ct=%q, body=%q), want 200 body size is too big",
+				blkEP, code, ct, rawResp)
+		}
+		assertSingleTrailingLF("P3-R17-02 "+blkEP, string(rawResp))
+	}
+
+	// P3-R17-03: POST [] across all 6 endpoints and trailing tokens "{} {}" on createCommonTransaction
+	// emit HTTP 200, application/json;charset=utf-8, exact body "{\"Error\":\"INVALID JSON body\"}\n".
+	for _, ep := range []string{
+		"/wallet/getaccount",
+		"/wallet/broadcasttransaction",
+		"/wallet/broadcasthex",
+		"/wallet/getsignweight",
+		"/wallet/getapprovedlist",
+		"/wallet/createCommonTransaction",
+	} {
+		recArr := httptest.NewRecorder()
+		reqArr := httptest.NewRequest(http.MethodPost, ep, strings.NewReader(`[]`))
+		reqArr.Header.Set("Content-Type", "application/json")
+		mux.ServeHTTP(recArr, reqArr)
+		if recArr.Code != 200 || recArr.Header().Get("Content-Type") != "application/json;charset=utf-8" ||
+			recArr.Body.String() != "{\"Error\":\"INVALID JSON body\"}\n" {
+			t.Fatalf("P3-R17-03 POST [] %s = (code=%d, ct=%q, body=%q), want exact INVALID JSON body + LF",
+				ep, recArr.Code, recArr.Header().Get("Content-Type"), recArr.Body.String())
+		}
+	}
+	recTrail := httptest.NewRecorder()
+	reqTrail := httptest.NewRequest(http.MethodPost, "/wallet/createCommonTransaction", strings.NewReader(`{} {}`))
+	reqTrail.Header.Set("Content-Type", "application/json")
+	mux.ServeHTTP(recTrail, reqTrail)
+	if recTrail.Code != 200 || recTrail.Header().Get("Content-Type") != "application/json;charset=utf-8" ||
+		recTrail.Body.String() != "{\"Error\":\"INVALID JSON body\"}\n" {
+		t.Fatalf("P3-R17-03 POST '{} {}' createCommonTransaction = (code=%d, ct=%q, body=%q), want exact INVALID JSON body + LF",
+			recTrail.Code, recTrail.Header().Get("Content-Type"), recTrail.Body.String())
+	}
+
+	// P3-R17-04: /wallet/broadcasthex odd-length hex padding ("a027002" -> "0a027002"),
+	// JsonFormat.printToString(tx, true) nested transaction (no txID/raw_data_hex), and UTF-8 message ("bad").
+	stub.lastBroadcastTx = nil
+	recOddBH, outOddBH := postWithCT("/wallet/broadcasthex", "application/json", `{"transaction":"a027002"}`)
+	if recOddBH.Code != 200 || outOddBH["result"] != true || outOddBH["txid"] != wantTS2ID || stub.lastBroadcastTx == nil {
+		t.Fatalf("P3-R17-04 /wallet/broadcasthex odd hex = (%d, %+v), want result=true txid=%s", recOddBH.Code, outOddBH, wantTS2ID)
+	}
+	var nestedOdd map[string]any
+	if err := json.Unmarshal([]byte(outOddBH["transaction"].(string)), &nestedOdd); err != nil {
+		t.Fatalf("P3-R17-04 nested transaction unmarshal: %v", err)
+	}
+	if _, hasTxID := nestedOdd["txID"]; hasTxID {
+		t.Fatalf("P3-R17-04 broadcasthex nested transaction must omit txID: %+v", nestedOdd)
+	}
+	if _, hasRawHex := nestedOdd["raw_data_hex"]; hasRawHex {
+		t.Fatalf("P3-R17-04 broadcasthex nested transaction must omit raw_data_hex: %+v", nestedOdd)
+	}
+	if rd, _ := nestedOdd["raw_data"].(map[string]any); rd["timestamp"] != float64(2) {
+		t.Fatalf("P3-R17-04 broadcasthex nested raw_data = %+v, want timestamp=2", nestedOdd)
+	}
+	stub.validateErr = errors.New("bad")
+	recBadBH, outBadBH := postWithCT("/wallet/broadcasthex", "application/json", `{"transaction":"0a027002"}`)
+	stub.validateErr = nil
+	if recBadBH.Code != 200 || outBadBH["result"] != false || outBadBH["message"] != "bad" {
+		t.Fatalf("P3-R17-04 /wallet/broadcasthex error message = (%d, %+v), want UTF-8 'bad' (not hex)", recBadBH.Code, outBadBH)
 	}
 }

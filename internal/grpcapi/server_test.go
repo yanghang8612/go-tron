@@ -980,12 +980,19 @@ func TestGetBlockByNum2_Found(t *testing.T) {
 func TestGetBlockLatestUsesCurrentBlock(t *testing.T) {
 	blk := makeBlock(8)
 	client := newTestClient(t, &testBackend{block: blk})
-	resp, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "latest", Detail: true})
+	resp, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "", Detail: true})
 	if err != nil {
-		t.Fatalf("GetBlock latest: %v", err)
+		t.Fatalf("GetBlock empty (head): %v", err)
 	}
 	if resp.GetBlockHeader().GetRawData().GetNumber() != 8 {
 		t.Fatalf("want block 8, got %d", resp.GetBlockHeader().GetRawData().GetNumber())
+	}
+	// P2-R17-07: "latest" and "earliest" are NOT valid block selectors in java-tron.
+	for _, badSel := range []string{"latest", "earliest"} {
+		_, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: badSel})
+		if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "id must be legal block hash.") {
+			t.Fatalf("GetBlock(%q) = %v, want InvalidArgument 'id must be legal block hash.'", badSel, err)
+		}
 	}
 }
 
@@ -1031,19 +1038,44 @@ func TestGetBlockDetailFalseOmitsTransactionBody(t *testing.T) {
 		}},
 	})
 	client := newTestClient(t, &testBackend{block: blk})
+
+	// P2-R17-07: detail=false clears transactions (Wallet.java:4836-4840).
 	resp, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "11"})
 	if err != nil {
 		t.Fatalf("GetBlock detail=false: %v", err)
 	}
-	txs := resp.GetTransactions()
-	if len(txs) != 1 {
-		t.Fatalf("transaction count = %d, want 1", len(txs))
+	if len(resp.GetTransactions()) != 0 {
+		t.Fatalf("detail=false transaction count = %d, want 0", len(resp.GetTransactions()))
 	}
-	if txs[0].GetTransaction() != nil {
-		t.Fatal("detail=false returned full transaction body")
+
+	// P2-R17-07: "+11" is accepted by Java WalletUtil.isLong, and detail=true (as well as
+	// GetNowBlock2 / GetBlockByNum2) populates Result{Result: true, Code: SUCCESS} on every tx!
+	respDetail, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "+11", Detail: true})
+	if err != nil {
+		t.Fatalf("GetBlock(+11, detail=true): %v", err)
 	}
-	if len(txs[0].GetTxid()) != common.HashLength {
-		t.Fatalf("txid length = %d, want %d", len(txs[0].GetTxid()), common.HashLength)
+	for label, ext := range map[string]*apipb.BlockExtention{
+		"GetBlock(+11, detail=true)": respDetail,
+	} {
+		txs := ext.GetTransactions()
+		if len(txs) != 1 || txs[0].GetTransaction() == nil || len(txs[0].GetTxid()) != common.HashLength ||
+			txs[0].GetResult() == nil || !txs[0].GetResult().GetResult() || txs[0].GetResult().GetCode() != apipb.Return_SUCCESS {
+			t.Fatalf("%s transactions = %+v, want 1 tx with Transaction, 32B Txid, and Result{true, SUCCESS}", label, txs)
+		}
+	}
+	now2, err := client.GetNowBlock2(context.Background(), &apipb.EmptyMessage{})
+	if err != nil || len(now2.GetTransactions()) != 1 || now2.GetTransactions()[0].GetResult() == nil ||
+		!now2.GetTransactions()[0].GetResult().GetResult() || now2.GetTransactions()[0].GetResult().GetCode() != apipb.Return_SUCCESS {
+		t.Fatalf("GetNowBlock2 = (%+v, %v), want tx Result{true, SUCCESS}", now2, err)
+	}
+	byNum2, err := client.GetBlockByNum2(context.Background(), &apipb.NumberMessage{Num: 11})
+	if err != nil || len(byNum2.GetTransactions()) != 1 || byNum2.GetTransactions()[0].GetResult() == nil ||
+		!byNum2.GetTransactions()[0].GetResult().GetResult() || byNum2.GetTransactions()[0].GetResult().GetCode() != apipb.Return_SUCCESS {
+		t.Fatalf("GetBlockByNum2 = (%+v, %v), want tx Result{true, SUCCESS}", byNum2, err)
+	}
+	if _, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "-1"}); status.Code(err) != codes.InvalidArgument ||
+		!strings.Contains(err.Error(), "num must be non-positive number.") {
+		t.Fatalf("GetBlock(-1) = %v, want InvalidArgument 'num must be non-positive number.'", err)
 	}
 }
 

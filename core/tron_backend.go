@@ -1501,6 +1501,18 @@ func (a stateCodeColdHistoryExactAdapter) GetCodeAtOrBefore(codeHash tcommon.Has
 	return a.base.GetCode(codeHash, txNum)
 }
 
+// errStateCodeColdHistory defers a missing-cutoff error until cold bytecode
+// lookup is actually required, so live-head EOA, absent-account, and valid
+// hot-code reads succeed without requiring historical tx-range metadata while
+// never invoking an underlying cold provider with a substituted block number.
+type errStateCodeColdHistory struct {
+	err error
+}
+
+func (e errStateCodeColdHistory) GetCodeAtOrBefore(codeHash tcommon.Hash, txNum uint64) ([]byte, bool, error) {
+	return nil, false, e.err
+}
+
 func resolveColdCodeProvider(ch state.StateDomainChangeColdHistory) (state.StateCodeColdHistoryAtOrBefore, bool) {
 	if ch == nil {
 		return nil, false
@@ -1527,10 +1539,14 @@ func (b *TronBackend) resolveStrictStateCodeSources(blockNum uint64, session *ar
 				return nil, nil, 0, wrapContractInfraError(fmt.Errorf("resolve archive code txnum for block %d: %w", blockNum, txErr))
 			}
 			if !found && blockNum > 0 {
-				return nil, nil, 0, wrapContractInfraError(fmt.Errorf("resolve archive code txnum for block %d: state tx range unavailable", blockNum))
+				baseColdCode = errStateCodeColdHistory{
+					err: wrapContractInfraError(fmt.Errorf("resolve archive code txnum for block %d: state tx range unavailable", blockNum)),
+				}
+				coldCutoff = 0
+			} else {
+				baseColdCode = ch
+				coldCutoff = txNum
 			}
-			baseColdCode = ch
-			coldCutoff = txNum
 		}
 	} else if b.chain != nil && b.chain.stateCodeColdHistory != nil {
 		baseColdCode = b.chain.stateCodeColdHistory
@@ -2746,9 +2762,12 @@ func (b *TronBackend) archiveExecutionStateInSession(root tcommon.Hash, blockNum
 			return nil, fmt.Errorf("resolve archive code txnum for block %d: %w", historyBlock, err)
 		}
 		if !found && historyBlock > 0 {
-			return nil, wrapContractInfraError(fmt.Errorf("resolve archive code txnum for block %d: state tx range unavailable", historyBlock))
+			statedbCopy.SetCodeColdHistory(errStateCodeColdHistory{
+				err: wrapContractInfraError(fmt.Errorf("resolve archive code txnum for block %d: state tx range unavailable", historyBlock)),
+			}, 0)
+		} else {
+			statedbCopy.SetCodeColdHistory(codeColdHistory, txNum)
 		}
-		statedbCopy.SetCodeColdHistory(codeColdHistory, txNum)
 	} else {
 		statedbCopy.SetCodeColdHistory(nil, 0)
 	}

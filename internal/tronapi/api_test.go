@@ -2376,10 +2376,9 @@ func buildBroadcastEnvelope(t *testing.T) string {
 	h := sha256.Sum256(rawBytes)
 	_ = h // txID used internally
 
-	body, err := json.Marshal(map[string]any{
-		"raw_data_hex": hex.EncodeToString(rawBytes),
-		"signature":    []string{},
-	})
+	txMap := tronapi.MarshalTransactionMap(&corepb.Transaction{RawData: rawData}, false)
+	txMap["signature"] = []string{}
+	body, err := json.Marshal(txMap)
 	if err != nil {
 		t.Fatalf("json.Marshal envelope: %v", err)
 	}
@@ -2432,8 +2431,13 @@ func TestBroadcastTransactionValidateSuccess(t *testing.T) {
 	if result["result"] != true {
 		t.Fatalf("expected result=true on success, got %v", result["result"])
 	}
-	if result["code"] != "SUCCESS" {
-		t.Fatalf("expected code=SUCCESS, got %v", result["code"])
+	// Mirror java-tron BroadcastServlet.java:58-61 (P3-R17-04): successful broadcast
+	// returns result + txid and omits proto3 default code/message.
+	if _, hasCode := result["code"]; hasCode {
+		t.Fatalf("expected omitted code on success, got %+v", result)
+	}
+	if _, hasMsg := result["message"]; hasMsg {
+		t.Fatalf("expected omitted message on success, got %+v", result)
 	}
 }
 

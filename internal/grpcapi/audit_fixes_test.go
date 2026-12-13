@@ -847,14 +847,14 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 		}
 		assertMatchesExpectedTriggerHash("Solidity", solidDeployExt.GetTxid(), refBlock, tBeforeS, tAfterS)
 
-		// P3-R5-01: Solidity.GetBlock("latest") and Solidity.GetBlock(hash) MUST sample SolidifiedBlockNum() EXACTLY ONCE!
+		// P3-R5-01 / P2-R17-07: Solidity.GetBlock("") and Solidity.GetBlock(hash) MUST sample SolidifiedBlockNum() EXACTLY ONCE!
 		backend.solidNumCalls.Store(0)
-		latestBlkExt, err := solid.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "latest"})
+		latestBlkExt, err := solid.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: ""})
 		if err != nil || latestBlkExt.GetBlockHeader().GetRawData().GetNumber() != 42 {
-			t.Fatalf("Solidity.GetBlock(latest) = (%+v, %v), want block 42", latestBlkExt, err)
+			t.Fatalf("Solidity.GetBlock(empty) = (%+v, %v), want block 42", latestBlkExt, err)
 		}
 		if gotCalls := backend.solidNumCalls.Load(); gotCalls != 1 {
-			t.Fatalf("Solidity.GetBlock(latest) called SolidifiedBlockNum() %d times, want 1", gotCalls)
+			t.Fatalf("Solidity.GetBlock(empty) called SolidifiedBlockNum() %d times, want 1", gotCalls)
 		}
 		backend.solidNumCalls.Store(0)
 		hashBlkExt, err := solid.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: refBlock.Hash().Hex()})
@@ -1177,7 +1177,7 @@ func TestGRPC_Round9MalformedAddressesAndStrictSolidBound(t *testing.T) {
 	if _, err := solidClient.GetNowBlock(context.Background(), &apipb.EmptyMessage{}); status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "injected sticky commit failure") {
 		t.Fatalf("Solidity.GetNowBlock = %v, want Internal with sticky commit error", err)
 	}
-	if _, err := solidClient.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "latest"}); status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "injected sticky commit failure") {
+	if _, err := solidClient.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: ""}); status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "injected sticky commit failure") {
 		t.Fatalf("Solidity.GetBlock = %v, want Internal with sticky commit error", err)
 	}
 	if _, err := solidClient.GetAccount(context.Background(), &corepb.Account{Address: validOwner}); status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "injected sticky commit failure") {

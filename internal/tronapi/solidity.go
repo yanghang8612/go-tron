@@ -552,7 +552,7 @@ func (api *API) getSolidNowBlock(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) getSolidBlockByNum(w http.ResponseWriter, r *http.Request) {
-	num, visible, ok := parseBlockNumRequest(w, r)
+	num, visible, ok := api.parseBlockNumRequest(w, r)
 	if !ok {
 		return
 	}
@@ -601,7 +601,7 @@ func (api *API) getSolidTransactionReceiptByID(w http.ResponseWriter, r *http.Re
 }
 
 func (api *API) getSolidTxInfoByBlockNum(w http.ResponseWriter, r *http.Request) {
-	num, visible, ok := parseBlockNumRequest(w, r)
+	num, visible, ok := api.parseBlockNumRequest(w, r)
 	if !ok {
 		return
 	}
@@ -642,7 +642,7 @@ func (api *API) getPbftNowBlock(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) getPbftBlockByNum(w http.ResponseWriter, r *http.Request) {
-	num, visible, ok := parseBlockNumRequest(w, r)
+	num, visible, ok := api.parseBlockNumRequest(w, r)
 	if !ok {
 		return
 	}
@@ -691,7 +691,7 @@ func (api *API) getPbftTransactionReceiptByID(w http.ResponseWriter, r *http.Req
 }
 
 func (api *API) getPbftTxInfoByBlockNum(w http.ResponseWriter, r *http.Request) {
-	num, visible, ok := parseBlockNumRequest(w, r)
+	num, visible, ok := api.parseBlockNumRequest(w, r)
 	if !ok {
 		return
 	}
@@ -729,7 +729,7 @@ func (api *API) handleGetBlockByIDAtBound(w http.ResponseWriter, r *http.Request
 }
 
 func (api *API) handleGetBlockByLimitNextAtBound(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc, _ string) {
-	rawStart, rawEnd, visible, ok := parseBlockRangeRequest(w, r)
+	rawStart, rawEnd, visible, ok := api.parseBlockRangeRequest(w, r)
 	if !ok {
 		return
 	}

@@ -483,15 +483,14 @@ func encodeOrderedProposalCreateContract(owner common.Address, params []orderedI
 }
 
 // MarshalBroadcastResult creates a java-tron compatible broadcast response.
+// Mirrors BroadcastServlet.java:58-61: successful broadcasts emit only
+// {"result":true,"txid":"..."} (proto3 omits default SUCCESS code and empty message).
 func MarshalBroadcastResult(success bool, txID string, errMsg string) ([]byte, error) {
 	result := map[string]any{
 		"result": success,
 		"txid":   txID,
 	}
-	if success {
-		result["code"] = "SUCCESS"
-		result["message"] = ""
-	} else {
+	if !success {
 		result["code"] = "OTHER_ERROR"
 		result["message"] = hex.EncodeToString([]byte(errMsg))
 	}

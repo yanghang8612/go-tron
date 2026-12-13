@@ -265,24 +265,31 @@ func parseRequestVisible(r *http.Request) bool {
 	return false
 }
 
-func parseBlockNumRequest(w http.ResponseWriter, r *http.Request) (uint64, bool, bool) {
+func (api *API) parseBlockNumRequest(w http.ResponseWriter, r *http.Request) (uint64, bool, bool) {
 	numStr := ""
 	visible := false
 	if r != nil && r.URL != nil {
 		numStr = r.URL.Query().Get("num")
 		visible = strings.EqualFold(r.URL.Query().Get("visible"), "true")
 	}
-	if (numStr == "" || !visible) && hasRequestBody(r) {
-		var body struct {
-			Num     int64 `json:"num"`
-			Visible bool  `json:"visible"`
+	if (r != nil && r.Method == http.MethodPost || numStr == "" || !visible) && hasRequestBody(r) {
+		raw, readErr := api.readDecodedJavaServletBody(r)
+		if readErr != nil {
+			writeReadBodyError(w, readErr)
+			return 0, false, false
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
-			if numStr == "" {
-				numStr = strconv.FormatInt(body.Num, 10)
+		if len(raw) > 0 {
+			var body struct {
+				Num     int64 `json:"num"`
+				Visible bool  `json:"visible"`
 			}
-			if body.Visible {
-				visible = true
+			if err := json.Unmarshal(raw, &body); err == nil {
+				if numStr == "" {
+					numStr = strconv.FormatInt(body.Num, 10)
+				}
+				if body.Visible {
+					visible = true
+				}
 			}
 		}
 	}
@@ -360,7 +367,7 @@ func parsePaginatedRequest(w http.ResponseWriter, r *http.Request) (offset int, 
 	return offset, limit, visible, true
 }
 
-func parseBlockRangeRequest(w http.ResponseWriter, r *http.Request) (startNum int64, endNum int64, visible bool, ok bool) {
+func (api *API) parseBlockRangeRequest(w http.ResponseWriter, r *http.Request) (startNum int64, endNum int64, visible bool, ok bool) {
 	hasQueryStart := false
 	hasQueryEnd := false
 	if r != nil && r.URL != nil {
@@ -386,15 +393,21 @@ func parseBlockRangeRequest(w http.ResponseWriter, r *http.Request) (startNum in
 		visible = strings.EqualFold(q.Get("visible"), "true")
 	}
 	if hasRequestBody(r) {
-		var body struct {
-			StartNum *int64 `json:"startNum"`
-			EndNum   *int64 `json:"endNum"`
-			Visible  bool   `json:"visible"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
-			http.Error(w, "invalid request", http.StatusBadRequest)
+		raw, readErr := api.readDecodedJavaServletBody(r)
+		if readErr != nil {
+			writeReadBodyError(w, readErr)
 			return 0, 0, false, false
-		} else if err == nil {
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			var body struct {
+				StartNum *int64 `json:"startNum"`
+				EndNum   *int64 `json:"endNum"`
+				Visible  bool   `json:"visible"`
+			}
+			if err := json.Unmarshal(raw, &body); err != nil {
+				http.Error(w, "invalid request", http.StatusBadRequest)
+				return 0, 0, false, false
+			}
 			if !hasQueryStart && body.StartNum != nil {
 				startNum = *body.StartNum
 			}
@@ -429,7 +442,7 @@ func isPrunedHistoryError(err error) bool {
 }
 
 func (api *API) getBlockByNum(w http.ResponseWriter, r *http.Request) {
-	num, visible, ok := parseBlockNumRequest(w, r)
+	num, visible, ok := api.parseBlockNumRequest(w, r)
 	if !ok {
 		return
 	}
@@ -459,23 +472,68 @@ func (api *API) getAccount(w http.ResponseWriter, r *http.Request) {
 // it calls Backend.GetAccountAt at the returned block number — the audit's
 // "Solidity API isolation" fix routes all read endpoints this way.
 func (api *API) handleGetAccount(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	addrStr := r.URL.Query().Get("address")
-	visible := r.URL.Query().Get("visible") == "true"
-	if (r.Method == http.MethodPost || addrStr == "") && r.Body != nil && r.Body != http.NoBody {
-		raw, readErr := api.readDecodedJavaServletBody(r)
-		if readErr != nil {
-			writeReadBodyError(w, readErr)
-			return
-		}
-		if addrStr == "" && len(raw) > 0 {
-			var body struct {
-				Address string `json:"address"`
-				Visible bool   `json:"visible"`
+	addrStr := ""
+	visible := false
+	if r.Method == http.MethodPost {
+		// Mirror java-tron GetAccountServlet.doPost (GetAccountServlet.java:38-46)
+		// + PostParams.getPostParams (PostParams.java:24-31): POST uses decoded body
+		// (supporting form-urlencoded and overriding URL query params) and rejects
+		// non-object JSON (e.g. "[]") with HTTP 200 {"Error":"INVALID JSON body"}\n.
+		if r.Body != nil && r.Body != http.NoBody {
+			raw, readErr := api.readDecodedJavaServletBody(r)
+			if readErr != nil {
+				writeReadBodyError(w, readErr)
+				return
 			}
-			if json.Unmarshal(raw, &body) == nil {
-				addrStr = body.Address
-				if body.Visible {
-					visible = true
+			bodyJSON, paramErr := decodeHTTPPostParams(r, raw)
+			if paramErr != nil {
+				writeHTTPProcessError(w, paramErr)
+				return
+			}
+			jsonObj, parseErr := parseJavaJSONObjectForVisiblePost(bodyJSON)
+			if parseErr != nil {
+				writeHTTPProcessError(w, parseErr)
+				return
+			}
+			if jsonObj != nil {
+				visible = jsonObj.getJavaVisible()
+				var body struct {
+					Address string `json:"address"`
+					Visible bool   `json:"visible"`
+				}
+				if json.Unmarshal(bodyJSON, &body) == nil {
+					addrStr = body.Address
+					if body.Visible {
+						visible = true
+					}
+				}
+			}
+		}
+		if addrStr == "" && r.URL != nil {
+			addrStr = r.URL.Query().Get("address")
+			if !visible {
+				visible = r.URL.Query().Get("visible") == "true"
+			}
+		}
+	} else {
+		addrStr = r.URL.Query().Get("address")
+		visible = r.URL.Query().Get("visible") == "true"
+		if addrStr == "" && r.Body != nil && r.Body != http.NoBody {
+			raw, readErr := api.readDecodedJavaServletBody(r)
+			if readErr != nil {
+				writeReadBodyError(w, readErr)
+				return
+			}
+			if len(raw) > 0 {
+				var body struct {
+					Address string `json:"address"`
+					Visible bool   `json:"visible"`
+				}
+				if json.Unmarshal(raw, &body) == nil {
+					addrStr = body.Address
+					if body.Visible {
+						visible = true
+					}
 				}
 			}
 		}
@@ -536,21 +594,18 @@ func (api *API) broadcastTransaction(w http.ResponseWriter, r *http.Request) {
 	// ValidateTransaction returns nil for unsupported contract types (no blocking).
 	if err := api.backend.ValidateTransaction(tx); err != nil {
 		data, _ := marshalValidateError(txID, err.Error())
-		w.Header().Set("Content-Type", "application/json")
-		w.Write(data)
+		writeJavaServletJSON(w, data)
 		return
 	}
 
 	if err := api.backend.BroadcastTransaction(tx); err != nil {
 		data, _ := MarshalBroadcastResult(false, txID, err.Error())
-		w.Header().Set("Content-Type", "application/json")
-		w.Write(data)
+		writeJavaServletJSON(w, data)
 		return
 	}
 
 	data, _ := MarshalBroadcastResult(true, txID, "")
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
+	writeJavaServletJSON(w, data)
 }
 
 // marshalValidateError builds a java-tron-compatible CONTRACT_VALIDATE_ERROR response.
@@ -2226,7 +2281,25 @@ func (p *javaJacksonParser) parseNumber() (*javaJSONNode, error) {
 	if hasDot || hasExp {
 		effectiveFrac := fracDigits
 		effectiveExp := expDigits
-		if intDigits > 0 && p.src[intStart] == '0' {
+		usesParseNumber2 := intDigits > 0 && p.src[intStart] == '0'
+		// Mirror Jackson JsonFactory.createParser(String) + ReaderBasedJsonParser._parseFloat:
+		// inputs longer than 0x8000 UTF-16 code units use StringReader with a fresh 4,000-char
+		// IOContext read buffer; when a numeric token spans a 4,000-char chunk boundary,
+		// _parseFloat falls back to _parseNumber2 where omitted fractLen/expLen default to -1.
+		const (
+			jacksonStringCharBufMax = 0x8000
+			jacksonReaderChunkChars = 4000
+		)
+		if !usesParseNumber2 && intLen+effectiveFrac+effectiveExp > maxJacksonNumberLen && len(p.src) > jacksonStringCharBufMax {
+			startU16 := utf16CodeUnitLen(string(p.src[:start]))
+			tokU16 := utf16CodeUnitLen(string(p.src[start:p.pos]))
+			restU16 := utf16CodeUnitLen(string(p.src[p.pos:]))
+			if startU16+tokU16+restU16 > jacksonStringCharBufMax &&
+				startU16/jacksonReaderChunkChars != (startU16+tokU16)/jacksonReaderChunkChars {
+				usesParseNumber2 = true
+			}
+		}
+		if usesParseNumber2 {
 			if !hasDot {
 				effectiveFrac = -1
 			}
@@ -2496,6 +2569,17 @@ func trimJavaASCII(b []byte) []byte {
 // is skipped (returns nil, nil so visible stays false and the servlet's next stage runs),
 // whereas non-blank invalid JSON (including U+00A0 NBSP) or top-level non-object
 // (including "null") raises InvalidHttpParameterException("INVALID JSON body").
+func parseJavaJSONObject(rawBody []byte) (*javaJSONNode, error) {
+	obj, err := parseJavaJSONObjectForVisiblePost(rawBody)
+	if err != nil {
+		return nil, err
+	}
+	if obj == nil {
+		return nil, invalidJSONBodyErr()
+	}
+	return obj, nil
+}
+
 func parseJavaJSONObjectForVisiblePost(rawBody []byte) (*javaJSONNode, error) {
 	if isJavaBlank(rawBody) {
 		return nil, nil
@@ -2892,8 +2976,42 @@ func decodeJavaShiftJIS(raw []byte) []byte {
 	return []byte(sb.String())
 }
 
+// javaCP932Overrides mirrors all 61 non-PUA 2-byte differences between Java 17
+// x-IBM942C (cp932) and WHATWG Shift_JIS (including 0x8160 -> U+301C).
+var javaCP932Overrides = map[uint16]rune{
+	0x815C: 0x2014, 0x8160: 0x301C, 0x8161: 0x2016, 0x817C: 0x2212,
+	0x88B1: 0x9C3A, 0x89A7: 0x9DAF, 0x8A61: 0x8823, 0x8A68: 0x652A,
+	0x8A96: 0x7AC8, 0x8AC1: 0x704C, 0x8AD0: 0x8AEB, 0x8BC4: 0x582F,
+	0x8C7A: 0x9838, 0x8D56: 0x663B, 0x8D7B: 0x7926, 0x8EC7: 0x8602,
+	0x9078: 0x9771, 0x9147: 0x8CE4, 0x92D9: 0x58FA, 0x9376: 0x792A,
+	0x938E: 0x6AAE, 0x9393: 0x6FE4, 0x93F4: 0x9087, 0x9488: 0x8805,
+	0x954F: 0x6A9C, 0x968A: 0x69C7, 0x9699: 0x5118, 0x96F7: 0x85EA,
+	0x9779: 0x9059, 0x9855: 0x7C60, 0x98D4: 0x4FAD, 0x9AE2: 0x58F7,
+	0x9D98: 0x64B9, 0x9E77: 0x6867, 0x9E8D: 0x68BC, 0x9FB7: 0x6D9B,
+	0x9FF3: 0x6F45, 0xE086: 0x7199, 0xE0F4: 0x7464, 0xE1E6: 0x783F,
+	0xE1E8: 0x783A, 0xE27D: 0x7AC3, 0xE2C4: 0x7BED, 0xE541: 0x854A,
+	0xE54D: 0x85AE, 0xE579: 0x86CE, 0xE5A2: 0x877F, 0xE67C: 0x8ACC,
+	0xE6CB: 0x8CCE, 0xE78E: 0x8FE9, 0xE8D5: 0x976D, 0xE8F2: 0x981A,
+	0xE9CB: 0x9BF5, 0xE9F2: 0x9D2C, 0xEA9F: 0x5C2D, 0xEAA0: 0x69D9,
+	0xEAA1: 0x9065, 0xEAA2: 0x7476, 0xEAA4: 0x7155, 0xFA55: 0x00A6,
+	0xFAD0: 0x6602,
+}
+
+func decodeShiftJISPUA(b1, b2 byte) (rune, bool) {
+	if b1 >= 0xF0 && b1 <= 0xF9 && ((b2 >= 0x40 && b2 <= 0x7E) || (b2 >= 0x80 && b2 <= 0xFC)) {
+		col := int(b2 - 0x40)
+		if b2 > 0x7F {
+			col--
+		}
+		return rune(0xE000 + int(b1-0xF0)*188 + col), true
+	}
+	return 0, false
+}
+
 // decodeJavaCP932 mirrors Java 17 x-IBM942C (cp932), including its 5 IBM single-byte
-// mappings (0x80 -> U+00A2, 0xA0 -> U+00A3, 0xFD -> U+00AC, 0xFE -> U+005C, 0xFF -> U+007E).
+// mappings (0x80 -> U+00A2, 0xA0 -> U+00A3, 0xFD -> U+00AC, 0xFE -> U+005C, 0xFF -> U+007E),
+// 61 exact 2-byte overrides (incl. 0x8160 -> U+301C), unmapped rows 0x87/0xED/0xEE,
+// and user-defined PUA rows 0xF0..0xF9.
 func decodeJavaCP932(raw []byte) []byte {
 	dec := japanese.ShiftJIS.NewDecoder()
 	var sb strings.Builder
@@ -2933,18 +3051,31 @@ func decodeJavaCP932(raw []byte) []byte {
 			i++
 			continue
 		}
-		isValidLead := (b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC)
+		isValidLead := (b >= 0x81 && b <= 0x9F && b != 0x87) || (b >= 0xE0 && b <= 0xFC && b != 0xED && b != 0xEE)
 		if isValidLead && i+1 < len(raw) {
 			b2 := raw[i+1]
 			if (b2 >= 0x40 && b2 <= 0x7E) || (b2 >= 0x80 && b2 <= 0xFC) {
-				pair[0], pair[1] = b, b2
-				dec.Reset()
-				if out, err := dec.Bytes(pair[:]); err == nil {
-					r, sz := utf8.DecodeRune(out)
-					if sz == len(out) && r != utf8.RuneError {
-						sb.WriteRune(r)
-						i += 2
-						continue
+				code := (uint16(b) << 8) | uint16(b2)
+				if r, ok := javaCP932Overrides[code]; ok {
+					sb.WriteRune(r)
+					i += 2
+					continue
+				}
+				if pua, ok := decodeShiftJISPUA(b, b2); ok {
+					sb.WriteRune(pua)
+					i += 2
+					continue
+				}
+				if code != 0x81CA && code != 0x81E6 {
+					pair[0], pair[1] = b, b2
+					dec.Reset()
+					if out, err := dec.Bytes(pair[:]); err == nil {
+						r, sz := utf8.DecodeRune(out)
+						if sz == len(out) && r != utf8.RuneError {
+							sb.WriteRune(r)
+							i += 2
+							continue
+						}
 					}
 				}
 			}
@@ -2961,7 +3092,7 @@ func decodeJavaCP932(raw []byte) []byte {
 }
 
 // decodeJavaWindows31J mirrors Java 17 windows-31j / MS932 (same as WHATWG
-// Shift_JIS except single byte 0x80 maps to U+FFFD rather than U+0080).
+// Shift_JIS except single byte 0x80 maps to U+FFFD and rows 0xF0..0xF9 map to PUA).
 func decodeJavaWindows31J(raw []byte) []byte {
 	dec := japanese.ShiftJIS.NewDecoder()
 	var sb strings.Builder
@@ -2983,6 +3114,11 @@ func decodeJavaWindows31J(raw []byte) []byte {
 		if isValidLead && i+1 < len(raw) {
 			b2 := raw[i+1]
 			if (b2 >= 0x40 && b2 <= 0x7E) || (b2 >= 0x80 && b2 <= 0xFC) {
+				if pua, ok := decodeShiftJISPUA(b, b2); ok {
+					sb.WriteRune(pua)
+					i += 2
+					continue
+				}
 				pair[0], pair[1] = b, b2
 				dec.Reset()
 				if out, err := dec.Bytes(pair[:]); err == nil {
@@ -3103,8 +3239,13 @@ func decodeJavaGBK(raw []byte, euro80 bool) []byte {
 		if b >= 0x81 && b <= 0xFE && i+1 < len(raw) {
 			b2 := raw[i+1]
 			if b2 >= 0x40 && b2 <= 0xFE && b2 != 0x7F {
-				if b == 0xA8 && b2 == 0x92 {
+				if !euro80 && b == 0xA8 && b2 == 0x92 {
 					sb.WriteRune(0x2641)
+					i += 2
+					continue
+				}
+				if euro80 && b == 0xA2 && b2 == 0xE3 {
+					sb.WriteRune(0xE76C)
 					i += 2
 					continue
 				}
@@ -3136,7 +3277,19 @@ func decodeJavaGBK(raw []byte, euro80 bool) []byte {
 	return []byte(sb.String())
 }
 
-// decodeJavaGB2312 mirrors Java 17 GB2312 / EUC-CN (strictly 0xA1..0xF7 x 0xA1..0xFE).
+func isJavaGB2312Lead(b byte) bool {
+	return (b >= 0xA1 && b <= 0xA9) || (b >= 0xB0 && b <= 0xF7)
+}
+
+func isJavaGB2312Unmapped(code uint16) bool {
+	return (code >= 0xA2A1 && code <= 0xA2AA) || code == 0xA2E3 ||
+		(code >= 0xA6E0 && code <= 0xA6EB) || (code >= 0xA6EE && code <= 0xA6F2) ||
+		code == 0xA6F4 || code == 0xA6F5 || code == 0xA8BB || (code >= 0xA8BD && code <= 0xA8C0)
+}
+
+// decodeJavaGB2312 mirrors Java 17 GB2312 / EUC-CN (leads 0xA1..0xA9, 0xB0..0xF7;
+// exact overrides 0xA1A4->U+30FB, 0xA1AA->U+2015; 35 unmapped exclusions; and
+// DoubleByte.Decoder MALFORMED[1] vs UNMAPPABLE[2] consumption rules).
 func decodeJavaGB2312(raw []byte) []byte {
 	dec := simplifiedchinese.GBK.NewDecoder()
 	var sb strings.Builder
@@ -3149,9 +3302,120 @@ func decodeJavaGB2312(raw []byte) []byte {
 			i++
 			continue
 		}
-		if b >= 0xA1 && b <= 0xF7 && i+1 < len(raw) {
+		if isJavaGB2312Lead(b) && i+1 < len(raw) {
 			b2 := raw[i+1]
 			if b2 >= 0xA1 && b2 <= 0xFE {
+				code := (uint16(b) << 8) | uint16(b2)
+				switch code {
+				case 0xA1A4:
+					sb.WriteRune(0x30FB)
+					i += 2
+					continue
+				case 0xA1AA:
+					sb.WriteRune(0x2015)
+					i += 2
+					continue
+				}
+				if !isJavaGB2312Unmapped(code) {
+					pair[0], pair[1] = b, b2
+					dec.Reset()
+					if out, err := dec.Bytes(pair[:]); err == nil {
+						r, sz := utf8.DecodeRune(out)
+						if sz == len(out) && r != utf8.RuneError {
+							sb.WriteRune(r)
+							i += 2
+							continue
+						}
+					}
+				}
+			}
+			// Match Java DoubleByte.Decoder.crMalformedOrUnmappable: if b2 is not
+			// a single-byte char and not a valid lead byte, consume both bytes (UNMAPPABLE[2]);
+			// otherwise consume 1 byte (MALFORMED[1], e.g. 0xA2E3 -> efbfbdefbfbd).
+			if b2 >= utf8.RuneSelf && !isJavaGB2312Lead(b2) {
+				sb.WriteRune(utf8.RuneError)
+				i += 2
+				continue
+			}
+		}
+		sb.WriteRune(utf8.RuneError)
+		i++
+	}
+	return []byte(sb.String())
+}
+
+// javaGB18030Overrides covers all 19 non-PUA 2-byte differences between Java 17
+// GB18030 and WHATWG GB18030 (including 0xA8BC -> U+1E3F).
+var javaGB18030Overrides = map[uint16]rune{
+	0xA6D9: 0xFE10, 0xA6DA: 0xFE12, 0xA6DB: 0xFE11, 0xA6DC: 0xFE13,
+	0xA6DD: 0xFE14, 0xA6DE: 0xFE15, 0xA6DF: 0xFE16, 0xA6EC: 0xFE17,
+	0xA6ED: 0xFE18, 0xA6F3: 0xFE19, 0xA8BC: 0x1E3F, 0xFE59: 0x9FB4,
+	0xFE61: 0x9FB5, 0xFE66: 0x9FB6, 0xFE67: 0x9FB7, 0xFE6D: 0x9FB8,
+	0xFE7E: 0x9FB9, 0xFE90: 0x9FBA, 0xFEA0: 0x9FBB,
+}
+
+// decodeJavaGB18030 mirrors Java 17 GB18030 (single byte 0x80 -> U+FFFD, strict
+// 4-byte bounds validation so malformed bytes like 81 30 80 30 never leak 0x80
+// as Euro, 19 exact 2-byte overrides including 0xA8BC -> U+1E3F, and PUA table).
+func decodeJavaGB18030(raw []byte) []byte {
+	dec := simplifiedchinese.GB18030.NewDecoder()
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	var quad [4]byte
+	var pair [2]byte
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b < utf8.RuneSelf {
+			sb.WriteByte(b)
+			i++
+			continue
+		}
+		if b == 0x80 || b == 0xFF {
+			sb.WriteRune(utf8.RuneError)
+			i++
+			continue
+		}
+		if b >= 0x81 && b <= 0xFE && i+1 < len(raw) {
+			b2 := raw[i+1]
+			if b2 >= 0x30 && b2 <= 0x39 {
+				if i+3 < len(raw) {
+					b3, b4 := raw[i+2], raw[i+3]
+					if b3 >= 0x81 && b3 <= 0xFE {
+						if b4 >= 0x30 && b4 <= 0x39 {
+							quad[0], quad[1], quad[2], quad[3] = b, b2, b3, b4
+							dec.Reset()
+							if out, err := dec.Bytes(quad[:]); err == nil {
+								sb.Write(out)
+								i += 4
+								continue
+							}
+						}
+						// Java 17 GB18030.Decoder: valid b1,b2,b3 + invalid b4 -> malformed(4).
+						sb.WriteRune(utf8.RuneError)
+						i += 4
+						continue
+					}
+					// Java 17 GB18030.Decoder: valid b1,b2 + invalid b3 (e.g. 81 30 80 30) -> malformed(3).
+					sb.WriteRune(utf8.RuneError)
+					i += 3
+					continue
+				}
+				sb.WriteRune(utf8.RuneError)
+				i = len(raw)
+				continue
+			}
+			if b2 >= 0x40 && b2 <= 0xFE && b2 != 0x7F {
+				code := (uint16(b) << 8) | uint16(b2)
+				if r, ok := javaGB18030Overrides[code]; ok {
+					sb.WriteRune(r)
+					i += 2
+					continue
+				}
+				if pua, ok := lookupJavaGBKPUA(b, b2); ok {
+					sb.WriteRune(pua)
+					i += 2
+					continue
+				}
 				pair[0], pair[1] = b, b2
 				dec.Reset()
 				if out, err := dec.Bytes(pair[:]); err == nil {
@@ -3175,60 +3439,51 @@ func decodeJavaGB2312(raw []byte) []byte {
 	return []byte(sb.String())
 }
 
-// decodeJavaGB18030 mirrors Java 17 GB18030 (unlike WHATWG, single byte 0x80 -> U+FFFD).
-func decodeJavaGB18030(raw []byte) []byte {
-	dec := simplifiedchinese.GB18030.NewDecoder()
-	var sb strings.Builder
-	sb.Grow(len(raw))
-	for i := 0; i < len(raw); {
-		if raw[i] == 0x80 {
-			sb.WriteRune(utf8.RuneError)
-			i++
-			continue
-		}
-		// Decode contiguous chunks that do not contain 0x80 as a standalone leading byte.
-		start := i
-		for i < len(raw) {
-			b := raw[i]
-			if b < utf8.RuneSelf {
-				i++
-				continue
-			}
-			if b == 0x80 {
-				break
-			}
-			if b >= 0x81 && b <= 0xFE && i+1 < len(raw) {
-				b2 := raw[i+1]
-				if b2 >= 0x30 && b2 <= 0x39 && i+3 < len(raw) {
-					i += 4
-					continue
-				}
-				if b2 >= 0x40 && b2 <= 0xFE && b2 != 0x7F {
-					i += 2
-					continue
-				}
-			}
-			i++
-		}
-		dec.Reset()
-		if out, err := dec.Bytes(raw[start:i]); err == nil {
-			sb.Write(out)
-		} else {
-			for j := start; j < i; j++ {
-				sb.WriteRune(utf8.RuneError)
-			}
+// decodeJavaJIS0208Pair mirrors Java 17 strict JIS X 0208 (rows 0xA1..0xA8 and
+// 0xB0..0xF4, excluding NEC row 0xAD and IBM rows 0xF9..0xFC, with Java's 7 exact
+// JIS X 0208 overrides such as 0xA1C1 -> U+301C). Shared by EUC-JP and ISO-2022-JP.
+func decodeJavaJIS0208Pair(dec interface {
+	Reset()
+	Bytes([]byte) ([]byte, error)
+}, b, b2 byte) (rune, bool) {
+	if !((b >= 0xA1 && b <= 0xA8) || (b >= 0xB0 && b <= 0xF4)) || b2 < 0xA1 || b2 > 0xFE {
+		return 0, false
+	}
+	code := (uint16(b) << 8) | uint16(b2)
+	switch code {
+	case 0xA1BD:
+		return 0x2014, true
+	case 0xA1C1:
+		return 0x301C, true
+	case 0xA1C2:
+		return 0x2016, true
+	case 0xA1DD:
+		return 0x2212, true
+	case 0xA1F1:
+		return 0x00A2, true
+	case 0xA1F2:
+		return 0x00A3, true
+	case 0xA2CC:
+		return 0x00AC, true
+	}
+	var pair [2]byte
+	pair[0], pair[1] = b, b2
+	dec.Reset()
+	if out, err := dec.Bytes(pair[:]); err == nil {
+		r, sz := utf8.DecodeRune(out)
+		if sz == len(out) && r != utf8.RuneError {
+			return r, true
 		}
 	}
-	return []byte(sb.String())
+	return 0, false
 }
 
-// decodeJavaEUCJP mirrors Java 17 EUC-JP with exact JIS X 0208 overrides
-// (e.g. 0xA1C1 -> U+301C instead of WHATWG U+FF5E).
+// decodeJavaEUCJP mirrors Java 17 EUC-JP with exact JIS X 0208 table (rows
+// 0xA1..0xA8, 0xB0..0xF4, so NEC 0xADA1 -> U+FFFD and 0xA1C1 -> U+301C).
 func decodeJavaEUCJP(raw []byte) []byte {
 	dec := japanese.EUCJP.NewDecoder()
 	var sb strings.Builder
 	sb.Grow(len(raw))
-	var pair [2]byte
 	for i := 0; i < len(raw); {
 		b := raw[i]
 		if b < utf8.RuneSelf {
@@ -3257,48 +3512,10 @@ func decodeJavaEUCJP(raw []byte) []byte {
 		}
 		if b >= 0xA1 && b <= 0xFE && i+1 < len(raw) {
 			b2 := raw[i+1]
-			if b2 >= 0xA1 && b2 <= 0xFE {
-				code := (uint16(b) << 8) | uint16(b2)
-				switch code {
-				case 0xA1BD:
-					sb.WriteRune(0x2014)
-					i += 2
-					continue
-				case 0xA1C1:
-					sb.WriteRune(0x301C)
-					i += 2
-					continue
-				case 0xA1C2:
-					sb.WriteRune(0x2016)
-					i += 2
-					continue
-				case 0xA1DD:
-					sb.WriteRune(0x2212)
-					i += 2
-					continue
-				case 0xA1F1:
-					sb.WriteRune(0x00A2)
-					i += 2
-					continue
-				case 0xA1F2:
-					sb.WriteRune(0x00A3)
-					i += 2
-					continue
-				case 0xA2CC:
-					sb.WriteRune(0x00AC)
-					i += 2
-					continue
-				}
-				pair[0], pair[1] = b, b2
-				dec.Reset()
-				if out, err := dec.Bytes(pair[:]); err == nil {
-					r, sz := utf8.DecodeRune(out)
-					if sz == len(out) && r != utf8.RuneError {
-						sb.WriteRune(r)
-						i += 2
-						continue
-					}
-				}
+			if r, ok := decodeJavaJIS0208Pair(dec, b, b2); ok {
+				sb.WriteRune(r)
+				i += 2
+				continue
 			}
 			if b2 >= utf8.RuneSelf {
 				sb.WriteRune(utf8.RuneError)
@@ -3312,8 +3529,104 @@ func decodeJavaEUCJP(raw []byte) []byte {
 	return []byte(sb.String())
 }
 
-// decodeJavaEUCKR mirrors Java 17 strict EUC-KR (KS X 1001: 0xA1..0xFE x 0xA1..0xFE,
-// excluding Windows-949 UHC lead bytes 0x81..0xA0 such as 0x8141).
+// decodeJavaISO2022JP mirrors Java 17 ISO-2022-JP, sharing the exact Java JIS X 0208
+// table with EUC-JP (e.g. 1b 24 42 21 41 1b 28 42 -> U+301C).
+func decodeJavaISO2022JP(raw []byte) []byte {
+	const (
+		isoModeASCII = iota
+		isoModeJIS0201Roman
+		isoModeJIS0201Kana
+		isoModeJIS0208
+	)
+	dec := japanese.EUCJP.NewDecoder()
+	mode := isoModeASCII
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b == 0x1B && i+2 < len(raw) {
+			b1, b2 := raw[i+1], raw[i+2]
+			if b1 == '(' {
+				switch b2 {
+				case 'B':
+					mode = isoModeASCII
+					i += 3
+					continue
+				case 'J':
+					mode = isoModeJIS0201Roman
+					i += 3
+					continue
+				case 'I':
+					mode = isoModeJIS0201Kana
+					i += 3
+					continue
+				}
+			} else if b1 == '$' && (b2 == '@' || b2 == 'B') {
+				mode = isoModeJIS0208
+				i += 3
+				continue
+			} else if b1 == '$' && b2 == '(' && i+3 < len(raw) && raw[i+3] == 'D' {
+				// JIS X 0212 not supported in standard ISO-2022-JP -> consume escape
+				i += 4
+				continue
+			}
+		}
+		if b >= utf8.RuneSelf {
+			sb.WriteRune(utf8.RuneError)
+			i++
+			continue
+		}
+		switch mode {
+		case isoModeASCII:
+			sb.WriteByte(b)
+			i++
+		case isoModeJIS0201Roman:
+			switch b {
+			case '\\':
+				sb.WriteRune(0x00A5)
+			case '~':
+				sb.WriteRune(0x203E)
+			default:
+				sb.WriteByte(b)
+			}
+			i++
+		case isoModeJIS0201Kana:
+			if b >= 0x21 && b <= 0x5F {
+				sb.WriteRune(rune(0xFF61 + int(b-0x21)))
+			} else {
+				sb.WriteRune(utf8.RuneError)
+			}
+			i++
+		case isoModeJIS0208:
+			if b < 0x21 || b > 0x7E {
+				sb.WriteByte(b)
+				i++
+				continue
+			}
+			if i+1 >= len(raw) {
+				sb.WriteRune(utf8.RuneError)
+				i++
+				continue
+			}
+			b2 := raw[i+1]
+			if b2 < 0x21 || b2 > 0x7E {
+				sb.WriteRune(utf8.RuneError)
+				i += 2
+				continue
+			}
+			if r, ok := decodeJavaJIS0208Pair(dec, b|0x80, b2|0x80); ok {
+				sb.WriteRune(r)
+			} else {
+				sb.WriteRune(utf8.RuneError)
+			}
+			i += 2
+		}
+	}
+	return []byte(sb.String())
+}
+
+// decodeJavaEUCKR mirrors Java 17 strict EUC-KR (KS X 1001: 0xA1..0xFE x 0xA1..0xFE
+// + 0xA2E8 -> U+327E, excluding Windows-949 UHC lead bytes 0x81..0xA0).
 func decodeJavaEUCKR(raw []byte) []byte {
 	dec := korean.EUCKR.NewDecoder()
 	var sb strings.Builder
@@ -3329,6 +3642,11 @@ func decodeJavaEUCKR(raw []byte) []byte {
 		if b >= 0xA1 && b <= 0xFE && i+1 < len(raw) {
 			b2 := raw[i+1]
 			if b2 >= 0xA1 && b2 <= 0xFE {
+				if b == 0xA2 && b2 == 0xE8 {
+					sb.WriteRune(0x327E)
+					i += 2
+					continue
+				}
 				pair[0], pair[1] = b, b2
 				dec.Reset()
 				if out, err := dec.Bytes(pair[:]); err == nil {
@@ -3352,8 +3670,204 @@ func decodeJavaEUCKR(raw []byte) []byte {
 	return []byte(sb.String())
 }
 
+// decodeJavaWindows949 mirrors Java 17 x-windows-949 (UHC + 0xC9/0xFE PUA blocks).
+func decodeJavaWindows949(raw []byte) []byte {
+	dec := korean.EUCKR.NewDecoder()
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	var pair [2]byte
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b < utf8.RuneSelf {
+			sb.WriteByte(b)
+			i++
+			continue
+		}
+		if b >= 0x81 && b <= 0xFE && i+1 < len(raw) {
+			b2 := raw[i+1]
+			if b == 0xC9 && b2 >= 0xA1 && b2 <= 0xFE {
+				sb.WriteRune(rune(0xE000 + int(b2-0xA1)))
+				i += 2
+				continue
+			}
+			if b == 0xFE && b2 >= 0xA1 && b2 <= 0xFE {
+				sb.WriteRune(rune(0xE05E + int(b2-0xA1)))
+				i += 2
+				continue
+			}
+			if b == 0xA2 && b2 == 0xE8 {
+				sb.WriteRune(0x327E)
+				i += 2
+				continue
+			}
+			if (b2 >= 0x41 && b2 <= 0x5A) || (b2 >= 0x61 && b2 <= 0x7A) || (b2 >= 0x81 && b2 <= 0xFE) {
+				pair[0], pair[1] = b, b2
+				dec.Reset()
+				if out, err := dec.Bytes(pair[:]); err == nil {
+					r, sz := utf8.DecodeRune(out)
+					if sz == len(out) && r != utf8.RuneError {
+						sb.WriteRune(r)
+						i += 2
+						continue
+					}
+				}
+			}
+			if b2 >= utf8.RuneSelf {
+				sb.WriteRune(utf8.RuneError)
+				i += 2
+				continue
+			}
+		}
+		sb.WriteRune(utf8.RuneError)
+		i++
+	}
+	return []byte(sb.String())
+}
+
+// decodeJavaCP949 mirrors Java 17 x-IBM949 (cp949): IBM single bytes 0x80..0x84
+// and KS X 1001 overrides.
+func decodeJavaCP949(raw []byte) []byte {
+	dec := korean.EUCKR.NewDecoder()
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	var pair [2]byte
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b < utf8.RuneSelf {
+			sb.WriteByte(b)
+			i++
+			continue
+		}
+		switch b {
+		case 0x80:
+			sb.WriteRune(0x00A2)
+			i++
+			continue
+		case 0x81:
+			sb.WriteRune(0x00AC)
+			i++
+			continue
+		case 0x82:
+			sb.WriteByte('\\')
+			i++
+			continue
+		case 0x83:
+			sb.WriteRune(0x203E)
+			i++
+			continue
+		case 0x84:
+			sb.WriteRune(0x00A6)
+			i++
+			continue
+		}
+		if b >= 0xA1 && b <= 0xFE && i+1 < len(raw) {
+			b2 := raw[i+1]
+			if b2 >= 0xA1 && b2 <= 0xFE {
+				if b == 0xC9 {
+					sb.WriteRune(rune(0xE000 + int(b2-0xA1)))
+					i += 2
+					continue
+				}
+				if b == 0xFE {
+					sb.WriteRune(rune(0xE05E + int(b2-0xA1)))
+					i += 2
+					continue
+				}
+				code := (uint16(b) << 8) | uint16(b2)
+				switch code {
+				case 0xA1A4:
+					sb.WriteRune(0x30FB)
+					i += 2
+					continue
+				case 0xA1A9:
+					sb.WriteRune(0x2010)
+					i += 2
+					continue
+				case 0xA1AA:
+					sb.WriteRune(0x2014)
+					i += 2
+					continue
+				case 0xA1AD:
+					sb.WriteRune(0x301C)
+					i += 2
+					continue
+				case 0xA2A6:
+					sb.WriteRune(0x02DC)
+					i += 2
+					continue
+				case 0xA2C1:
+					sb.WriteRune(0x25C9)
+					i += 2
+					continue
+				}
+				if b != 0xAD && b != 0xAE && b != 0xAF && !(b == 0xA2 && b2 >= 0xE6) {
+					pair[0], pair[1] = b, b2
+					dec.Reset()
+					if out, err := dec.Bytes(pair[:]); err == nil {
+						r, sz := utf8.DecodeRune(out)
+						if sz == len(out) && r != utf8.RuneError {
+							sb.WriteRune(r)
+							i += 2
+							continue
+						}
+					}
+				}
+			}
+			if b2 >= utf8.RuneSelf && b2 > 0x84 {
+				sb.WriteRune(utf8.RuneError)
+				i += 2
+				continue
+			}
+		}
+		sb.WriteRune(utf8.RuneError)
+		i++
+	}
+	return []byte(sb.String())
+}
+
+// javaBig5CommonOverrides covers the 14 shared A1/A2 differences between Java 17
+// Big5 / Big5-HKSCS and WHATWG Big5 (including 0xA145 -> U+2022).
+var javaBig5CommonOverrides = map[uint16]rune{
+	0xA145: 0x2022, 0xA14E: 0xFF64, 0xA15A: 0xFF3F, 0xA1C2: 0x203E,
+	0xA1E3: 0x223C, 0xA1F2: 0x2641, 0xA1F3: 0x2609, 0xA1FE: 0x2571,
+	0xA240: 0x2572, 0xA241: 0xFF0F, 0xA242: 0xFF3C, 0xA244: 0x00A5,
+	0xA246: 0x00A2, 0xA247: 0x00A3,
+}
+
+var javaBig5C6A1Table = [94]rune{
+	0x30FE, 0x309D, 0x309E, 0x3005, 0x3041, 0x3042, 0x3043, 0x3044, 0x3045, 0x3046,
+	0x3047, 0x3048, 0x3049, 0x304A, 0x304B, 0x304C, 0x304D, 0x304E, 0x304F, 0x3050,
+	0x3051, 0x3052, 0x3053, 0x3054, 0x3055, 0x3056, 0x3057, 0x3058, 0x3059, 0x305A,
+	0x305B, 0x305C, 0x305D, 0x305E, 0x305F, 0x3060, 0x3061, 0x3062, 0x3063, 0x3064,
+	0x3065, 0x3066, 0x3067, 0x3068, 0x3069, 0x306A, 0x306B, 0x306C, 0x306D, 0x306E,
+	0x306F, 0x3070, 0x3071, 0x3072, 0x3073, 0x3074, 0x3075, 0x3076, 0x3077, 0x3078,
+	0x3079, 0x307A, 0x307B, 0x307C, 0x307D, 0x307E, 0x307F, 0x3080, 0x3081, 0x3082,
+	0x3083, 0x3084, 0x3085, 0x3086, 0x3087, 0x3088, 0x3089, 0x308A, 0x308B, 0x308C,
+	0x308D, 0x308E, 0x308F, 0x3090, 0x3091, 0x3092, 0x3093, 0x30A1, 0x30A2, 0x30A3,
+	0x30A4, 0x30A5, 0x30A6, 0x30A7,
+}
+
+var javaBig5C7Table = [155]rune{
+	0x30A8, 0x30A9, 0x30AA, 0x30AB, 0x30AC, 0x30AD, 0x30AE, 0x30AF, 0x30B0, 0x30B1,
+	0x30B2, 0x30B3, 0x30B4, 0x30B5, 0x30B6, 0x30B7, 0x30B8, 0x30B9, 0x30BA, 0x30BB,
+	0x30BC, 0x30BD, 0x30BE, 0x30BF, 0x30C0, 0x30C1, 0x30C2, 0x30C3, 0x30C4, 0x30C5,
+	0x30C6, 0x30C7, 0x30C8, 0x30C9, 0x30CA, 0x30CB, 0x30CC, 0x30CD, 0x30CE, 0x30CF,
+	0x30D0, 0x30D1, 0x30D2, 0x30D3, 0x30D4, 0x30D5, 0x30D6, 0x30D7, 0x30D8, 0x30D9,
+	0x30DA, 0x30DB, 0x30DC, 0x30DD, 0x30DE, 0x30DF, 0x30E0, 0x30E1, 0x30E2, 0x30E3,
+	0x30E4, 0x30E5, 0x30E6, 0x30E7, 0x30E8, 0x30E9, 0x30EA, 0x30EB, 0x30EC, 0x30ED,
+	0x30EE, 0x30EF, 0x30F0, 0x30F1, 0x30F2, 0x30F3, 0x30F4, 0x30F5, 0x30F6, 0x0414,
+	0x0415, 0x0401, 0x0416, 0x0417, 0x0418, 0x0419, 0x041A, 0x041B, 0x041C, 0x0423,
+	0x0424, 0x0425, 0x0426, 0x0427, 0x0428, 0x0429, 0x042A, 0x042B, 0x042C, 0x042D,
+	0x042E, 0x042F, 0x0430, 0x0431, 0x0432, 0x0433, 0x0434, 0x0435, 0x0451, 0x0436,
+	0x0437, 0x0438, 0x0439, 0x043A, 0x043B, 0x043C, 0x043D, 0x043E, 0x043F, 0x0440,
+	0x0441, 0x0442, 0x0443, 0x0444, 0x0445, 0x0446, 0x0447, 0x0448, 0x0449, 0x044A,
+	0x044B, 0x044C, 0x044D, 0x044E, 0x044F, 0x2460, 0x2461, 0x2462, 0x2463, 0x2464,
+	0x2465, 0x2466, 0x2467, 0x2468, 0x2469, 0x2474, 0x2475, 0x2476, 0x2477, 0x2478,
+	0x2479, 0x247A, 0x247B, 0x247C, 0x247D,
+}
+
 // decodeJavaBig5 mirrors Java 17 standard Big5 (excluding HKSCS lead bytes
-// 0x81..0xA0, 0xC8, and 0xFA..0xFE such as 0xFA40).
+// 0x81..0xA0, 0xC8, 0xFA..0xFE; applying Java's A1/A2 overrides and C6/C7 table).
 func decodeJavaBig5(raw []byte) []byte {
 	dec := traditionalchinese.Big5.NewDecoder()
 	var sb strings.Builder
@@ -3370,20 +3884,179 @@ func decodeJavaBig5(raw []byte) []byte {
 		if isValidLead && i+1 < len(raw) {
 			b2 := raw[i+1]
 			if (b2 >= 0x40 && b2 <= 0x7E) || (b2 >= 0xA1 && b2 <= 0xFE) {
-				pair[0], pair[1] = b, b2
-				dec.Reset()
-				if out, err := dec.Bytes(pair[:]); err == nil {
-					r, sz := utf8.DecodeRune(out)
-					if sz == len(out) && r != utf8.RuneError {
-						sb.WriteRune(r)
-						i += 2
-						continue
+				code := (uint16(b) << 8) | uint16(b2)
+				if r, ok := javaBig5CommonOverrides[code]; ok {
+					sb.WriteRune(r)
+					i += 2
+					continue
+				}
+				if b == 0xC6 && b2 >= 0xA1 && b2 <= 0xFE {
+					sb.WriteRune(javaBig5C6A1Table[b2-0xA1])
+					i += 2
+					continue
+				}
+				if b == 0xC7 && ((b2 >= 0x40 && b2 <= 0x7E) || (b2 >= 0xA1 && b2 <= 0xFC)) {
+					idx := int(b2 - 0x40)
+					if b2 >= 0xA1 {
+						idx = 63 + int(b2-0xA1)
+					}
+					sb.WriteRune(javaBig5C7Table[idx])
+					i += 2
+					continue
+				}
+				unmapped := code == 0xA1C3 || code == 0xA1C5 ||
+					(code >= 0xA3C0 && code <= 0xA3E1) ||
+					code == 0xC7FD || code == 0xC7FE ||
+					(code >= 0xF9D6 && code <= 0xF9FE)
+				if !unmapped {
+					pair[0], pair[1] = b, b2
+					dec.Reset()
+					if out, err := dec.Bytes(pair[:]); err == nil {
+						r, sz := utf8.DecodeRune(out)
+						if sz == len(out) && r != utf8.RuneError {
+							sb.WriteRune(r)
+							i += 2
+							continue
+						}
 					}
 				}
 			}
 			if b2 >= utf8.RuneSelf {
 				sb.WriteRune(utf8.RuneError)
 				i += 2
+				continue
+			}
+		}
+		sb.WriteRune(utf8.RuneError)
+		i++
+	}
+	return []byte(sb.String())
+}
+
+// decodeJavaBig5HKSCS mirrors Java 17 Big5-HKSCS (full 0x81..0xFE lead space
+// with Java's 20 exact overrides including 0xA145 -> U+2022).
+func decodeJavaBig5HKSCS(raw []byte) []byte {
+	dec := traditionalchinese.Big5.NewDecoder()
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	var pair [2]byte
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b < utf8.RuneSelf {
+			sb.WriteByte(b)
+			i++
+			continue
+		}
+		if b >= 0x81 && b <= 0xFE && i+1 < len(raw) {
+			b2 := raw[i+1]
+			if (b2 >= 0x40 && b2 <= 0x7E) || (b2 >= 0xA1 && b2 <= 0xFE) {
+				code := (uint16(b) << 8) | uint16(b2)
+				if r, ok := javaBig5CommonOverrides[code]; ok {
+					sb.WriteRune(r)
+					i += 2
+					continue
+				}
+				switch code {
+				case 0xC6CF:
+					sb.WriteRune(0x306B)
+					i += 2
+					continue
+				case 0xC6D3:
+					sb.WriteRune(0x306F)
+					i += 2
+					continue
+				case 0xC6D5:
+					sb.WriteRune(0x3071)
+					i += 2
+					continue
+				case 0xC6D7:
+					sb.WriteRune(0x3073)
+					i += 2
+					continue
+				case 0xC6DE:
+					sb.WriteRune(0x307A)
+					i += 2
+					continue
+				case 0xC6DF:
+					sb.WriteRune(0x307B)
+					i += 2
+					continue
+				}
+				unmapped := code == 0xA1C3 || code == 0xA1C5 || (code >= 0xA3C0 && code <= 0xA3E1)
+				if !unmapped {
+					pair[0], pair[1] = b, b2
+					dec.Reset()
+					if out, err := dec.Bytes(pair[:]); err == nil {
+						r, sz := utf8.DecodeRune(out)
+						if sz == len(out) && r != utf8.RuneError {
+							sb.WriteRune(r)
+							i += 2
+							continue
+						}
+					}
+				}
+			}
+			if b2 >= utf8.RuneSelf {
+				sb.WriteRune(utf8.RuneError)
+				i += 2
+				continue
+			}
+		}
+		sb.WriteRune(utf8.RuneError)
+		i++
+	}
+	return []byte(sb.String())
+}
+
+// decodeJavaCESU8 mirrors Java 17 CESU-8 (UTF-8 without 4-byte sequences,
+// combining adjacent 3-byte UTF-16 surrogate pairs ED A0..AF 80..BF + ED B0..BF 80..BF).
+func decodeJavaCESU8(raw []byte) []byte {
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	decode3Surr := func(off int) (rune, bool) {
+		if off+2 >= len(raw) || raw[off] != 0xED {
+			return 0, false
+		}
+		b1, b2 := raw[off+1], raw[off+2]
+		if b1 < 0xA0 || b1 > 0xBF || (b2&0xC0) != 0x80 {
+			return 0, false
+		}
+		return rune(((int(raw[off]&0x0F) << 12) | (int(b1&0x3F) << 6) | int(b2&0x3F))), true
+	}
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b < utf8.RuneSelf {
+			sb.WriteByte(b)
+			i++
+			continue
+		}
+		if b >= 0xC2 && b <= 0xDF && i+1 < len(raw) && (raw[i+1]&0xC0) == 0x80 {
+			r, sz := utf8.DecodeRune(raw[i : i+2])
+			if sz == 2 && r != utf8.RuneError {
+				sb.WriteRune(r)
+				i += 2
+				continue
+			}
+		}
+		if b == 0xED {
+			if s1, ok := decode3Surr(i); ok {
+				if s1 >= 0xD800 && s1 <= 0xDBFF {
+					if s2, ok2 := decode3Surr(i + 3); ok2 && s2 >= 0xDC00 && s2 <= 0xDFFF {
+						sb.WriteRune(utf16.DecodeRune(s1, s2))
+						i += 6
+						continue
+					}
+				}
+				sb.WriteByte('?')
+				i += 3
+				continue
+			}
+		}
+		if b >= 0xE0 && b <= 0xEF && i+2 < len(raw) {
+			r, sz := utf8.DecodeRune(raw[i : i+3])
+			if sz == 3 && r != utf8.RuneError {
+				sb.WriteRune(r)
+				i += 3
 				continue
 			}
 		}
@@ -3561,7 +4234,7 @@ func canonicalJava17Charset(lower string) string {
 		return "utf-8"
 	case "iso-8859-1", "iso_8859-1", "iso8859-1", "iso8859_1", "iso_8859_1", "latin1", "l1", "ibm819", "ibm-819", "cp819", "csisolatin1", "8859_1", "819", "iso-ir-100", "iso_8859-1:1987":
 		return "iso-8859-1"
-	case "us-ascii", "ascii", "ansi_x3.4-1968", "ansi_x3.4-1986", "iso646-us", "cp367", "ibm367", "csascii", "iso-ir-6", "ascii7", "default", "646", "us":
+	case "us-ascii", "ascii", "ansi_x3.4-1968", "ansi_x3.4-1986", "iso646-us", "iso_646.irv:1983", "iso_646.irv:1991", "cp367", "ibm367", "csascii", "iso-ir-6", "ascii7", "default", "646", "us":
 		return "us-ascii"
 	case "windows-1252", "cp1252", "ibm1252", "ibm-1252", "cp5348":
 		return "windows-1252"
@@ -3581,21 +4254,21 @@ func canonicalJava17Charset(lower string) string {
 		return "windows-1257"
 	case "windows-1258", "cp1258":
 		return "windows-1258"
-	case "iso-8859-2", "iso_8859-2", "iso8859-2", "iso8859_2", "iso_8859_2", "latin2", "l2", "csisolatin2", "ibm912", "ibm-912", "cp912", "8859_2", "912", "iso-ir-101":
+	case "iso-8859-2", "iso_8859-2", "iso8859-2", "iso8859_2", "iso_8859-2:1987", "latin2", "l2", "csisolatin2", "ibm912", "ibm-912", "cp912", "8859_2", "912", "iso-ir-101":
 		return "iso-8859-2"
-	case "iso-8859-3", "iso_8859-3", "iso8859-3", "iso8859_3", "iso_8859_3", "latin3", "l3", "csisolatin3", "ibm913", "ibm-913", "cp913", "8859_3", "913", "iso-ir-109":
+	case "iso-8859-3", "iso_8859-3", "iso8859-3", "iso8859_3", "iso_8859-3:1988", "latin3", "l3", "csisolatin3", "ibm913", "ibm-913", "cp913", "8859_3", "913", "iso-ir-109":
 		return "iso-8859-3"
-	case "iso-8859-4", "iso_8859-4", "iso8859-4", "iso8859_4", "iso_8859_4", "latin4", "l4", "csisolatin4", "ibm914", "ibm-914", "cp914", "8859_4", "914", "iso-ir-110":
+	case "iso-8859-4", "iso_8859-4", "iso8859-4", "iso8859_4", "iso_8859-4:1988", "latin4", "l4", "csisolatin4", "ibm914", "ibm-914", "cp914", "8859_4", "914", "iso-ir-110":
 		return "iso-8859-4"
-	case "iso-8859-5", "iso_8859-5", "iso8859-5", "iso8859_5", "iso_8859_5", "cyrillic", "csisolatincyrillic", "ibm915", "ibm-915", "cp915", "8859_5", "915", "iso-ir-144":
+	case "iso-8859-5", "iso_8859-5", "iso8859-5", "iso8859_5", "iso_8859-5:1988", "cyrillic", "csisolatincyrillic", "ibm915", "ibm-915", "cp915", "8859_5", "915", "iso-ir-144":
 		return "iso-8859-5"
-	case "iso-8859-6", "iso_8859-6", "iso8859-6", "iso8859_6", "iso_8859_6", "arabic", "csisolatinarabic", "asmo-708", "ecma-114", "ibm1089", "ibm-1089", "cp1089", "8859_6", "1089", "iso-ir-127":
+	case "iso-8859-6", "iso_8859-6", "iso8859-6", "iso8859_6", "iso_8859-6:1987", "arabic", "csisolatinarabic", "asmo-708", "ecma-114", "ibm1089", "ibm-1089", "cp1089", "8859_6", "1089", "iso-ir-127":
 		return "iso-8859-6"
-	case "iso-8859-7", "iso_8859-7", "iso8859-7", "iso8859_7", "iso_8859_7", "greek", "greek8", "csisolatingreek", "elot_928", "ecma-118", "sun_eu_greek", "ibm813", "ibm-813", "cp813", "8859_7", "813", "iso-ir-126":
+	case "iso-8859-7", "iso_8859-7", "iso8859-7", "iso8859_7", "iso_8859-7:1987", "greek", "greek8", "csisolatingreek", "elot_928", "ecma-118", "sun_eu_greek", "ibm813", "ibm-813", "cp813", "8859_7", "813", "iso-ir-126":
 		return "iso-8859-7"
-	case "iso-8859-8", "iso_8859-8", "iso8859-8", "iso8859_8", "iso_8859_8", "hebrew", "csisolatinhebrew", "ibm916", "ibm-916", "cp916", "8859_8", "916", "iso-ir-138":
+	case "iso-8859-8", "iso_8859-8", "iso8859-8", "iso8859_8", "iso_8859-8:1988", "hebrew", "csisolatinhebrew", "ibm916", "ibm-916", "cp916", "8859_8", "916", "iso-ir-138":
 		return "iso-8859-8"
-	case "iso-8859-9", "iso_8859-9", "iso8859-9", "iso8859_9", "iso_8859_9", "latin5", "l5", "csisolatin5", "ibm920", "ibm-920", "cp920", "8859_9", "920", "iso-ir-148":
+	case "iso-8859-9", "iso_8859-9", "iso8859-9", "iso8859_9", "iso_8859-9:1989", "latin5", "l5", "csisolatin5", "ibm920", "ibm-920", "cp920", "8859_9", "920", "iso-ir-148":
 		return "iso-8859-9"
 	case "iso-8859-11", "iso8859_11", "x-iso-8859-11":
 		return "iso-8859-11"
@@ -3603,14 +4276,18 @@ func canonicalJava17Charset(lower string) string {
 		return "tis-620"
 	case "iso-8859-13", "iso_8859-13", "iso8859-13", "iso8859_13", "8859_13":
 		return "iso-8859-13"
-	case "iso-8859-15", "iso_8859-15", "iso8859-15", "iso8859_15", "iso_8859_15", "latin9", "latin-9", "l9", "latin0", "ibm923", "ibm-923", "cp923", "8859_15", "923", "csisolatin9", "csisolatin0", "csiso885915", "iso8859_15_fdis":
+	case "iso-8859-15", "iso_8859-15", "iso8859-15", "iso8859_15", "latin9", "latin-9", "l9", "latin0", "ibm923", "ibm-923", "cp923", "8859_15", "923", "csisolatin9", "csisolatin0", "csiso885915", "iso8859_15_fdis":
 		return "iso-8859-15"
-	case "iso-8859-16", "iso_8859-16", "iso8859_16", "latin10", "l10", "csiso885916", "iso-ir-226", "iso-8859-16:2001":
+	case "iso-8859-16", "iso_8859-16", "iso8859_16", "latin10", "l10", "csiso885916", "iso-ir-226", "iso_8859-16:2001":
 		return "iso-8859-16"
 	case "koi8-r", "koi8_r", "koi8", "cskoi8r":
 		return "koi8-r"
 	case "koi8-u", "koi8_u":
 		return "koi8-u"
+	case "ibm437", "437", "cp437", "cspc8codepage437", "ibm-437", "windows-437":
+		return "ibm437"
+	case "cesu-8", "cesu8", "cscesu-8":
+		return "cesu-8"
 	case "utf-16be", "utf_16be", "x-utf-16be", "iso-10646-ucs-2", "unicodebigunmarked":
 		return "utf-16be"
 	case "utf-16le", "utf_16le", "x-utf-16le", "unicodelittleunmarked":
@@ -3637,7 +4314,7 @@ func canonicalJava17Charset(lower string) string {
 		return "gb2312"
 	case "gb18030", "gb18030-2022":
 		return "gb18030"
-	case "euc-jp", "euc_jp", "eucjp", "x-euc-jp", "x-eucjp", "eucjis", "cseucpkdfmtjapanese":
+	case "euc-jp", "euc_jp", "eucjp", "x-euc-jp", "x-eucjp", "eucjis", "cseucpkdfmtjapanese", "extended_unix_code_packed_format_for_japanese":
 		return "euc-jp"
 	case "iso-2022-jp", "iso2022jp", "csiso2022jp", "jis", "jis_encoding", "csjisencoding":
 		return "iso-2022-jp"
@@ -3645,8 +4322,12 @@ func canonicalJava17Charset(lower string) string {
 		return "euc-kr"
 	case "x-windows-949", "windows-949", "windows949", "ms949", "ms_949":
 		return "windows-949"
+	case "cp949", "x-ibm949", "ibm949", "ibm-949", "949":
+		return "cp949"
 	case "big5", "csbig5":
 		return "big5"
+	case "big5-hkscs", "big5_hkscs", "big5hk", "big5hkscs":
+		return "big5-hkscs"
 	default:
 		return ""
 	}
@@ -3735,6 +4416,10 @@ func decodeJavaServletBodyWithCharset(cs javaServletCharset, raw []byte) []byte 
 		decoded = decodeJavaCharmap(raw, charmap.KOI8R)
 	case "koi8-u":
 		decoded = decodeJavaCharmap(raw, charmap.KOI8U)
+	case "ibm437":
+		decoded = decodeJavaCharmap(raw, charmap.CodePage437)
+	case "cesu-8":
+		decoded = decodeJavaCESU8(raw)
 	case "utf-16be":
 		decoded = decodeUTF16Bytes(raw, true)
 	case "utf-16le":
@@ -3775,13 +4460,17 @@ func decodeJavaServletBodyWithCharset(cs javaServletCharset, raw []byte) []byte 
 	case "euc-jp":
 		decoded = decodeJavaEUCJP(raw)
 	case "iso-2022-jp":
-		decoded, _ = japanese.ISO2022JP.NewDecoder().Bytes(raw)
+		decoded = decodeJavaISO2022JP(raw)
 	case "euc-kr":
 		decoded = decodeJavaEUCKR(raw)
 	case "windows-949":
-		decoded, _ = korean.EUCKR.NewDecoder().Bytes(raw)
+		decoded = decodeJavaWindows949(raw)
+	case "cp949":
+		decoded = decodeJavaCP949(raw)
 	case "big5":
 		decoded = decodeJavaBig5(raw)
+	case "big5-hkscs":
+		decoded = decodeJavaBig5HKSCS(raw)
 	default:
 		decoded = decodeJavaUTF8(raw)
 	}
@@ -4461,17 +5150,146 @@ func (t *javaJsonFormatTokenizer) consumeBoolean() (bool, error) {
 }
 
 func (t *javaJsonFormatTokenizer) consumeString() error {
+	_, err := t.consumeStringValue()
+	return err
+}
+
+func (t *javaJsonFormatTokenizer) consumeStringValue() (string, error) {
 	if len(t.cur) == 0 {
-		return t.parseException("Expected string.")
+		return "", t.parseException("Expected string.")
 	}
 	q := t.cur[0]
 	if q != '"' && q != '\'' {
-		return t.parseException("Expected string.")
+		return "", t.parseException("Expected string.")
 	}
 	if len(t.cur) < 2 || t.cur[len(t.cur)-1] != q {
-		return t.parseException("String missing ending quote.")
+		return "", t.parseException("String missing ending quote.")
 	}
-	return t.nextToken()
+	raw := t.cur[1 : len(t.cur)-1]
+	val, err := unescapeJavaJsonFormatString(raw)
+	if err != nil {
+		return "", t.parseException(err.Error())
+	}
+	if err := t.nextToken(); err != nil {
+		return "", err
+	}
+	return val, nil
+}
+
+func unescapeJavaJsonFormatString(raw string) (string, error) {
+	if !strings.ContainsRune(raw, '\\') {
+		return raw, nil
+	}
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c != '\\' {
+			sb.WriteByte(c)
+			continue
+		}
+		i++
+		if i >= len(raw) {
+			return "", errors.New("Invalid escape sequence: '\\' at end of string.")
+		}
+		switch raw[i] {
+		case 'b':
+			sb.WriteByte('\b')
+		case 'f':
+			sb.WriteByte('\f')
+		case 'n':
+			sb.WriteByte('\n')
+		case 'r':
+			sb.WriteByte('\r')
+		case 't':
+			sb.WriteByte('\t')
+		case '\\':
+			sb.WriteByte('\\')
+		case '/':
+			sb.WriteByte('/')
+		case '"':
+			sb.WriteByte('"')
+		case '\'':
+			sb.WriteByte('\'')
+		case 'u':
+			if i+4 >= len(raw) {
+				return "", errors.New("Invalid escape sequence: '\\u' too short.")
+			}
+			v, err := strconv.ParseUint(raw[i+1:i+5], 16, 16)
+			if err != nil {
+				return "", errors.New("Invalid escape sequence: '\\u'.")
+			}
+			sb.WriteRune(rune(v))
+			i += 4
+		default:
+			sb.WriteByte(raw[i])
+		}
+	}
+	return sb.String(), nil
+}
+
+type mergedBlockReq struct {
+	idOrNum string
+	detail  bool
+}
+
+// mergeBlockReqJSON mirrors java-tron GetBlockServlet.buildRequest -> JsonFormat.merge
+// onto protocol.BlockReq (exact-case "id_or_num" string and "detail" bool; unknown fields
+// such as "ID_OR_NUM" are skipped, and non-string "id_or_num" fails with "1:14: Expected string.").
+func mergeBlockReqJSON(rawBody []byte) (mergedBlockReq, error) {
+	t, err := newJavaJsonFormatTokenizer(rawBody)
+	if err != nil {
+		return mergedBlockReq{}, err
+	}
+	if err := t.consume("{"); err != nil {
+		return mergedBlockReq{}, err
+	}
+	var out mergedBlockReq
+	for {
+		closed, err := t.tryConsume("}")
+		if err != nil {
+			return mergedBlockReq{}, err
+		}
+		if closed {
+			break
+		}
+		fieldName, err := t.consumeIdentifier()
+		if err != nil {
+			return mergedBlockReq{}, err
+		}
+		switch fieldName {
+		case "id_or_num":
+			err = t.mergeKnownField(true, func() error {
+				s, err := t.consumeStringValue()
+				if err != nil {
+					return err
+				}
+				out.idOrNum = s
+				return nil
+			})
+		case "detail":
+			err = t.mergeKnownField(true, func() error {
+				b, err := t.consumeBoolean()
+				if err != nil {
+					return err
+				}
+				out.detail = b
+				return nil
+			})
+		default:
+			err = t.handleMissingField()
+		}
+		if err != nil {
+			return mergedBlockReq{}, err
+		}
+		if _, err := t.tryConsume(","); err != nil {
+			return mergedBlockReq{}, err
+		}
+	}
+	if !t.atEnd() {
+		return mergedBlockReq{}, t.parseException("Expecting the end of the stream, but there seems to be more data!  Check the input for a valid JSON format.")
+	}
+	return out, nil
 }
 
 // consumeByteString mirrors JsonFormat.Tokenizer.consumeByteString (JsonFormat.java:1771-1798)
@@ -5626,7 +6444,7 @@ func contractLookupNotFound(err error) bool {
 }
 
 func (api *API) getTransactionInfoByBlockNum(w http.ResponseWriter, r *http.Request) {
-	num, visible, ok := parseBlockNumRequest(w, r)
+	num, visible, ok := api.parseBlockNumRequest(w, r)
 	if !ok {
 		return
 	}
@@ -5718,7 +6536,7 @@ func (api *API) writeBlockByHashVisible(w http.ResponseWriter, hash common.Hash,
 }
 
 func (api *API) getBlockByLimitNext(w http.ResponseWriter, r *http.Request) {
-	startNum, endNum, visible, ok := parseBlockRangeRequest(w, r)
+	startNum, endNum, visible, ok := api.parseBlockRangeRequest(w, r)
 	if !ok {
 		return
 	}

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/tronprotocol/go-tron/common"
@@ -754,15 +755,22 @@ func TestSolidity_GetBlockLatestUsesSolidBound(t *testing.T) {
 	}
 	client := newSolidityClient(t, backend)
 
-	resp, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "latest", Detail: true})
+	resp, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "", Detail: true})
 	if err != nil {
-		t.Fatalf("GetBlock latest: %v", err)
+		t.Fatalf("GetBlock empty (solid head): %v", err)
 	}
 	if resp.GetBlockHeader().GetRawData().GetNumber() != 10 {
 		t.Fatalf("block number = %d, want 10", resp.GetBlockHeader().GetRawData().GetNumber())
 	}
 	if backend.lastNumQueried != 10 {
 		t.Fatalf("queried block %d, want solid block 10", backend.lastNumQueried)
+	}
+	// P2-R17-07: "latest" and "earliest" are rejected with InvalidArgument.
+	for _, badSel := range []string{"latest", "earliest"} {
+		_, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: badSel})
+		if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "id must be legal block hash.") {
+			t.Fatalf("Solidity GetBlock(%q) = %v, want InvalidArgument 'id must be legal block hash.'", badSel, err)
+		}
 	}
 }
 
@@ -832,19 +840,23 @@ func TestSolidity_GetBlockDetailFalseOmitsTransactionBody(t *testing.T) {
 	}
 	client := newSolidityClient(t, backend)
 
+	// P2-R17-07: detail=false clears transactions (Wallet.java:4836-4840).
 	resp, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "5"})
 	if err != nil {
 		t.Fatalf("GetBlock detail=false: %v", err)
 	}
-	txs := resp.GetTransactions()
-	if len(txs) != 1 {
-		t.Fatalf("transaction count = %d, want 1", len(txs))
+	if len(resp.GetTransactions()) != 0 {
+		t.Fatalf("detail=false transaction count = %d, want 0", len(resp.GetTransactions()))
 	}
-	if txs[0].GetTransaction() != nil {
-		t.Fatal("detail=false returned full transaction body")
+	// detail=true and "+5" selector populate TransactionExtention.Result{true, SUCCESS}.
+	respDetail, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "+5", Detail: true})
+	if err != nil {
+		t.Fatalf("GetBlock(+5, detail=true): %v", err)
 	}
-	if len(txs[0].GetTxid()) != common.HashLength {
-		t.Fatalf("txid length = %d, want %d", len(txs[0].GetTxid()), common.HashLength)
+	txs := respDetail.GetTransactions()
+	if len(txs) != 1 || txs[0].GetTransaction() == nil || len(txs[0].GetTxid()) != common.HashLength ||
+		txs[0].GetResult() == nil || !txs[0].GetResult().GetResult() || txs[0].GetResult().GetCode() != apipb.Return_SUCCESS {
+		t.Fatalf("Solidity GetBlock(+5, detail=true) transactions = %+v, want 1 tx with Result{true, SUCCESS}", txs)
 	}
 }
 

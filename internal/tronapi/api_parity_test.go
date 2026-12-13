@@ -297,11 +297,8 @@ func TestHTTPParityEndpoints(t *testing.T) {
 	}
 
 	// 11. /wallet/getsignweight & /wallet/getapprovedlist (real ECDSA signature!)
-	rawDataBytes, _ := proto.Marshal(signedTx.RawData)
-	txBody, _ := json.Marshal(map[string]any{
-		"raw_data_hex": hex.EncodeToString(rawDataBytes),
-		"signature":    []string{hex.EncodeToString(signedTx.Signature[0])},
-	})
+	txMap := tronapi.MarshalTransactionMap(signedTx, false)
+	txBody, _ := json.Marshal(txMap)
 	_, m = doJSON(http.MethodPost, "/wallet/getsignweight", string(txBody))
 	if m["current_weight"] != float64(1) {
 		t.Fatalf("/wallet/getsignweight expected current_weight=1, got %#v", m)
@@ -473,11 +470,10 @@ func TestHTTPParityAuditHardening(t *testing.T) {
 	sigV27[64] += 27              // standard TRON v = 27/28
 	sigV27 = append(sigV27, 0x00) // 66-byte signature accepted by java-tron
 	rawDataBytes, _ := proto.Marshal(signedTx.RawData)
-	bodyV27, _ := json.Marshal(map[string]any{
-		"raw_data_hex": hex.EncodeToString(rawDataBytes),
-		"signature":    []string{hex.EncodeToString(sigV27)},
-		"visible":      true,
-	})
+	txMapV27 := tronapi.MarshalTransactionMap(signedTx, true)
+	txMapV27["signature"] = []string{hex.EncodeToString(sigV27)}
+	txMapV27["visible"] = true
+	bodyV27, _ := json.Marshal(txMapV27)
 	recSW := httptest.NewRecorder()
 	handler.ServeHTTP(recSW, httptest.NewRequest(http.MethodPost, "/wallet/getsignweight", bytes.NewReader(bodyV27)))
 	var swOut map[string]any
@@ -573,7 +569,8 @@ func TestHTTPParityAuditHardening(t *testing.T) {
 	}
 	be.contractInfoErr = nil
 
-	// 7. broadcasthex encodes visible=false and hex-encodes error message (API-M5).
+	// 7. broadcasthex encodes JsonFormat.printToString(tx, true) (without computed txID/raw_data_hex)
+	//    and raw UTF-8 error message (BroadcastHexServlet.java:53-54, P3-R17-04).
 	be.validateErr = errors.New("bad tx")
 	txBytes, _ := proto.Marshal(signedTx)
 	recBH := httptest.NewRecorder()
@@ -583,11 +580,18 @@ func TestHTTPParityAuditHardening(t *testing.T) {
 	if err := json.Unmarshal(recBH.Body.Bytes(), &bhOut); err != nil {
 		t.Fatal(err)
 	}
-	if bhOut["message"] != hex.EncodeToString([]byte("bad tx")) {
-		t.Fatalf("broadcasthex message expected hex, got %#v", bhOut["message"])
+	if bhOut["message"] != "bad tx" {
+		t.Fatalf("broadcasthex message expected UTF-8 'bad tx', got %#v", bhOut["message"])
 	}
-	if strings.Contains(bhOut["transaction"].(string), `"visible":true`) {
-		t.Fatalf("broadcasthex transaction should use visible=false, got %s", bhOut["transaction"])
+	var nestedBH map[string]any
+	if err := json.Unmarshal([]byte(bhOut["transaction"].(string)), &nestedBH); err != nil {
+		t.Fatalf("broadcasthex nested transaction json: %v", err)
+	}
+	if _, hasTxID := nestedBH["txID"]; hasTxID {
+		t.Fatalf("broadcasthex transaction should omit computed txID, got %s", bhOut["transaction"])
+	}
+	if _, hasRawHex := nestedBH["raw_data_hex"]; hasRawHex {
+		t.Fatalf("broadcasthex transaction should omit computed raw_data_hex, got %s", bhOut["transaction"])
 	}
 	be.validateErr = nil
 
@@ -665,11 +669,14 @@ func TestHTTPPQAuthSig_SignWeightApprovedListAndBroadcast(t *testing.T) {
 	wantB58 := crypto.AddressToBase58(pqAddr)
 	pkHex := hex.EncodeToString(pkBytes)
 	sigHex := hex.EncodeToString(sig)
-	rawHex := hex.EncodeToString(rawBytes)
+
+	pqTxJSONMap := tronapi.MarshalTransactionMap(builtTx, true)
+	pqRawDataJSON, _ := json.Marshal(pqTxJSONMap["raw_data"])
+	rawDataField := string(pqRawDataJSON)
 
 	// 1. /wallet/getsignweight with string scheme "ML_DSA_44" and numeric scheme 2.
 	for _, schemeJSON := range []string{`"ML_DSA_44"`, `2`} {
-		body := `{"raw_data_hex":"` + rawHex + `","pq_auth_sig":[{"scheme":` + schemeJSON + `,"public_key":"` + pkHex + `","signature":"` + sigHex + `"}],"visible":true}`
+		body := `{"raw_data":` + rawDataField + `,"pq_auth_sig":[{"scheme":` + schemeJSON + `,"public_key":"` + pkHex + `","signature":"` + sigHex + `"}],"visible":true}`
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/wallet/getsignweight", strings.NewReader(body)))
 		if rec.Code != http.StatusOK {
@@ -693,7 +700,7 @@ func TestHTTPPQAuthSig_SignWeightApprovedListAndBroadcast(t *testing.T) {
 
 	// 2. /wallet/getapprovedlist with PQ signature.
 	recApp := httptest.NewRecorder()
-	appBody := `{"raw_data_hex":"` + rawHex + `","pq_auth_sig":[{"scheme":"ML_DSA_44","public_key":"` + pkHex + `","signature":"` + sigHex + `"}],"visible":true}`
+	appBody := `{"raw_data":` + rawDataField + `,"pq_auth_sig":[{"scheme":"ML_DSA_44","public_key":"` + pkHex + `","signature":"` + sigHex + `"}],"visible":true}`
 	handler.ServeHTTP(recApp, httptest.NewRequest(http.MethodPost, "/wallet/getapprovedlist", strings.NewReader(appBody)))
 	if recApp.Code != http.StatusOK {
 		t.Fatalf("getapprovedlist status=%d body=%s", recApp.Code, recApp.Body.String())
@@ -725,8 +732,8 @@ func TestHTTPPQAuthSig_SignWeightApprovedListAndBroadcast(t *testing.T) {
 
 	// 4. Invalid pq_auth_sig scheme or hex returns 400.
 	for _, bad := range []string{
-		`{"raw_data_hex":"` + rawHex + `","pq_auth_sig":[{"scheme":"NOT_A_SCHEME","public_key":"` + pkHex + `","signature":"` + sigHex + `"}]}`,
-		`{"raw_data_hex":"` + rawHex + `","pq_auth_sig":[{"scheme":"ML_DSA_44","public_key":"zzzz","signature":"` + sigHex + `"}]}`,
+		`{"raw_data":` + rawDataField + `,"pq_auth_sig":[{"scheme":"NOT_A_SCHEME","public_key":"` + pkHex + `","signature":"` + sigHex + `"}],"visible":true}`,
+		`{"raw_data":` + rawDataField + `,"pq_auth_sig":[{"scheme":"ML_DSA_44","public_key":"zzzz","signature":"` + sigHex + `"}],"visible":true}`,
 	} {
 		recBad := httptest.NewRecorder()
 		handler.ServeHTTP(recBad, httptest.NewRequest(http.MethodPost, "/wallet/getsignweight", strings.NewReader(bad)))

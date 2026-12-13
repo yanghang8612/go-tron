@@ -8,6 +8,9 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
@@ -71,7 +74,11 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 			return
 		}
 		if r.Body != nil {
-			r.Body = &requestSizeLimitReadCloser{rc: r.Body, limit: maxReqBytes}
+			var tracker *chunkBoundaryState
+			if r.ContentLength < 0 {
+				tracker, _ = r.Context().Value(chunkBoundaryCtxKey{}).(*chunkBoundaryState)
+			}
+			r.Body = &requestSizeLimitReadCloser{rc: r.Body, limit: maxReqBytes, tracker: tracker}
 		}
 		inner.ServeHTTP(w, r)
 	})
@@ -84,6 +91,12 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 			ReadTimeout:       defaultHTTPReadTimeout,
 			WriteTimeout:      defaultHTTPWriteTimeout,
 			IdleTimeout:       defaultHTTPIdleTimeout,
+			ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+				if cc, ok := c.(*chunkBoundaryConn); ok {
+					return context.WithValue(ctx, chunkBoundaryCtxKey{}, cc.state)
+				}
+				return ctx
+			},
 		},
 		api: api,
 	}
@@ -108,11 +121,11 @@ func (s *Server) Start() error {
 	if err != nil {
 		return fmt.Errorf("http listen: %w", err)
 	}
-	s.listener = ln
+	s.listener = &chunkObservingListener{Listener: ln}
 	addr := ln.Addr().String()
 	log.Info("HTTP API listening", "addr", addr)
 	go func() {
-		if err := s.httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := s.httpServer.Serve(s.listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("HTTP API serve failed", "addr", addr, "err", err)
 		}
 	}()
@@ -138,11 +151,223 @@ func (e *jettyBadMessageError) Error() string {
 	return fmt.Sprintf("%d: %s", e.code, e.reason)
 }
 
+type chunkBoundaryCtxKey struct{}
+
+type chunkObservingListener struct {
+	net.Listener
+}
+
+func (l *chunkObservingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &chunkBoundaryConn{Conn: c, state: &chunkBoundaryState{}}, nil
+}
+
+const (
+	chunkObsHeaders = iota
+	chunkObsFixedBody
+	chunkObsChunkSize
+	chunkObsChunkData
+	chunkObsChunkCRLF
+	chunkObsTrailers
+)
+
+// chunkBoundaryState passively observes HTTP/1.1 chunk sizes on a TCP connection
+// without modifying or buffering bytes, so requestSizeLimitReadCloser can bound
+// each chunked Read to exact wire chunk boundaries (matching Jetty HttpInput).
+type chunkBoundaryState struct {
+	mu           sync.Mutex
+	phase        int
+	lineBuf      []byte
+	reqChunked   bool
+	reqFixedCL   int64
+	bodyRem      int64
+	chunks       []int64 // wire chunk sizes for chunked bodies; 0 marks chunked EOF
+	desynced     bool
+	sawCR        bool
+	firstHdrLine bool
+}
+
+func (s *chunkBoundaryState) observe(p []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.desynced {
+		return
+	}
+	const maxObsLine = 16 * 1024
+	for i := 0; i < len(p); {
+		switch s.phase {
+		case chunkObsHeaders:
+			b := p[i]
+			i++
+			if b == '\n' {
+				line := s.lineBuf
+				if len(line) > 0 && line[len(line)-1] == '\r' {
+					line = line[:len(line)-1]
+				}
+				if len(line) == 0 {
+					s.lineBuf = s.lineBuf[:0]
+					if s.reqChunked {
+						s.phase = chunkObsChunkSize
+					} else if s.reqFixedCL > 0 {
+						s.bodyRem = s.reqFixedCL
+						s.phase = chunkObsFixedBody
+					}
+					s.reqChunked = false
+					s.reqFixedCL = 0
+					s.firstHdrLine = false
+				} else {
+					if !s.firstHdrLine {
+						s.firstHdrLine = true
+					} else if colon := strings.IndexByte(string(line), ':'); colon > 0 {
+						name := strings.ToLower(strings.TrimSpace(string(line[:colon])))
+						val := strings.TrimSpace(string(line[colon+1:]))
+						switch name {
+						case "transfer-encoding":
+							if strings.Contains(strings.ToLower(val), "chunked") {
+								s.reqChunked = true
+							}
+						case "content-length":
+							if n, err := strconv.ParseInt(val, 10, 64); err == nil && n >= 0 {
+								s.reqFixedCL = n
+							}
+						}
+					}
+					s.lineBuf = s.lineBuf[:0]
+				}
+			} else {
+				if len(s.lineBuf) >= maxObsLine {
+					s.desynced = true
+					return
+				}
+				s.lineBuf = append(s.lineBuf, b)
+			}
+		case chunkObsFixedBody:
+			avail := int64(len(p) - i)
+			if avail < s.bodyRem {
+				s.bodyRem -= avail
+				return
+			}
+			i += int(s.bodyRem)
+			s.bodyRem = 0
+			s.phase = chunkObsHeaders
+		case chunkObsChunkSize:
+			b := p[i]
+			i++
+			if b == '\n' {
+				line := strings.TrimSpace(string(s.lineBuf))
+				s.lineBuf = s.lineBuf[:0]
+				if semi := strings.IndexByte(line, ';'); semi >= 0 {
+					line = strings.TrimSpace(line[:semi])
+				}
+				sz, err := strconv.ParseInt(line, 16, 64)
+				if err != nil || sz < 0 {
+					s.desynced = true
+					return
+				}
+				s.chunks = append(s.chunks, sz)
+				if sz == 0 {
+					s.phase = chunkObsTrailers
+				} else {
+					s.bodyRem = sz
+					s.phase = chunkObsChunkData
+				}
+			} else {
+				if len(s.lineBuf) >= maxObsLine {
+					s.desynced = true
+					return
+				}
+				s.lineBuf = append(s.lineBuf, b)
+			}
+		case chunkObsChunkData:
+			avail := int64(len(p) - i)
+			if avail < s.bodyRem {
+				s.bodyRem -= avail
+				return
+			}
+			i += int(s.bodyRem)
+			s.bodyRem = 0
+			s.sawCR = false
+			s.phase = chunkObsChunkCRLF
+		case chunkObsChunkCRLF:
+			b := p[i]
+			i++
+			if b == '\n' {
+				s.phase = chunkObsChunkSize
+			}
+		case chunkObsTrailers:
+			b := p[i]
+			i++
+			if b == '\n' {
+				line := s.lineBuf
+				if len(line) > 0 && line[len(line)-1] == '\r' {
+					line = line[:len(line)-1]
+				}
+				s.lineBuf = s.lineBuf[:0]
+				if len(line) == 0 {
+					s.phase = chunkObsHeaders
+				}
+			} else {
+				if len(s.lineBuf) >= maxObsLine {
+					s.desynced = true
+					return
+				}
+				s.lineBuf = append(s.lineBuf, b)
+			}
+		}
+	}
+}
+
+func (s *chunkBoundaryState) popChunkSize() (int64, bool, bool) {
+	if s == nil {
+		return 0, false, true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.desynced {
+		return 0, false, true
+	}
+	if len(s.chunks) == 0 {
+		return 0, false, false
+	}
+	sz := s.chunks[0]
+	s.chunks = s.chunks[1:]
+	return sz, true, false
+}
+
+func (s *chunkBoundaryState) markDesynced() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.desynced = true
+	s.chunks = nil
+	s.mu.Unlock()
+}
+
+type chunkBoundaryConn struct {
+	net.Conn
+	state *chunkBoundaryState
+}
+
+func (c *chunkBoundaryConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.state.observe(p[:n])
+	}
+	return n, err
+}
+
 type requestSizeLimitReadCloser struct {
 	rc       io.ReadCloser
 	limit    int64
 	read     int64
 	exceeded *jettyBadMessageError
+	tracker  *chunkBoundaryState
+	chunkRem int64
+	chunkEOF bool
 }
 
 func (r *requestSizeLimitReadCloser) Read(p []byte) (int, error) {
@@ -161,7 +386,72 @@ func (r *requestSizeLimitReadCloser) Read(p []byte) (int, error) {
 	} else if len(buf) > int(maxOverreadWindow) {
 		buf = buf[:maxOverreadWindow]
 	}
-	n, err := r.rc.Read(buf)
+	var (
+		n   int
+		err error
+	)
+	if r.tracker != nil && !r.chunkEOF && len(buf) > 0 {
+		if r.chunkRem == 0 {
+			sz, ok, desynced := r.tracker.popChunkSize()
+			if desynced {
+				r.tracker = nil
+			} else if ok {
+				if sz == 0 {
+					r.chunkEOF = true
+				} else {
+					r.chunkRem = sz
+				}
+			} else {
+				// Chunks have not yet been read from the underlying net.Conn (e.g.
+				// headers arrived in an earlier TCP packet). Read 1 byte to trigger
+				// chunkedReader.beginChunk() so chunkBoundaryConn observes the wire
+				// chunk size before reading the rest of the chunk.
+				n1, err1 := r.rc.Read(buf[:1])
+				n = n1
+				err = err1
+				if n1 > 0 {
+					if sz2, ok2, desynced2 := r.tracker.popChunkSize(); desynced2 {
+						r.tracker = nil
+					} else if ok2 {
+						if sz2 == 0 {
+							r.chunkEOF = true
+						} else if sz2 > int64(n1) {
+							r.chunkRem = sz2 - int64(n1)
+						}
+					}
+					if err1 == nil && r.chunkRem > 0 && len(buf) > n1 {
+						rest := buf[n1:]
+						if int64(len(rest)) > r.chunkRem {
+							rest = rest[:r.chunkRem]
+						}
+						n2, err2 := r.rc.Read(rest)
+						n += n2
+						err = err2
+						if int64(n2) <= r.chunkRem {
+							r.chunkRem -= int64(n2)
+						} else {
+							r.chunkRem = 0
+						}
+					}
+				} else if sz2, ok2, _ := r.tracker.popChunkSize(); ok2 && sz2 == 0 {
+					r.chunkEOF = true
+				}
+				goto accountBytes
+			}
+		}
+		if r.chunkRem > 0 && int64(len(buf)) > r.chunkRem {
+			buf = buf[:r.chunkRem]
+		}
+	}
+	n, err = r.rc.Read(buf)
+	if n > 0 && r.chunkRem > 0 {
+		if int64(n) <= r.chunkRem {
+			r.chunkRem -= int64(n)
+		} else {
+			r.chunkRem = 0
+		}
+	}
+accountBytes:
 	if n > 0 {
 		if int64(n) > r.limit-r.read {
 			total := uint64(r.read) + uint64(n)
@@ -171,6 +461,7 @@ func (r *requestSizeLimitReadCloser) Read(p []byte) (int, error) {
 				reason: fmt.Sprintf("Request body is too large: %d>%d", total, r.limit),
 				limit:  r.limit,
 			}
+			r.tracker.markDesynced()
 			return 0, r.exceeded
 		}
 		r.read += int64(n)

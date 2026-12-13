@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/internal/tronapi"
@@ -57,59 +56,52 @@ func (s *SolidityServer) GetBlock(_ context.Context, in *apipb.BlockReq) (*apipb
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
-	idOrNum := strings.TrimSpace(in.GetIdOrNum())
-	if idOrNum == "" || strings.EqualFold(idOrNum, "latest") {
+	idOrNum := in.GetIdOrNum()
+	if idOrNum == "" {
 		solidNum, err := s.solidNum()
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
 		return s.getSolidBlockByNumber(solidNum, solidNum, in.GetDetail())
 	}
-	if strings.EqualFold(idOrNum, "earliest") {
-		solidNum, err := s.solidNum()
-		if err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
-		}
-		return s.getSolidBlockByNumber(0, solidNum, in.GetDetail())
-	}
 
-	if hash, hashBytes, ok, err := parseGRPCBlockID(idOrNum); ok || err != nil {
-		if err != nil {
-			return nil, status.Error(codes.InvalidArgument, "invalid block id")
-		}
-		num, ok := blockNumberFromGRPCBlockIDBytes(hashBytes)
-		if !ok {
-			return nil, status.Error(codes.InvalidArgument, "invalid block id")
+	if num, ok := parseJavaBlockLong(idOrNum); ok {
+		if num < 0 {
+			return nil, status.Error(codes.InvalidArgument, "num must be non-positive number.")
 		}
 		solidNum, err := s.solidNum()
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
-		if num > solidNum {
-			return nil, status.Error(codes.NotFound, "block not yet solidified")
-		}
-		block, err := s.backend.GetBlockByHash(hash)
-		if err != nil {
-			return nil, grpcBlockLookupError(err, "block not found")
-		}
-		if block == nil {
-			return nil, status.Error(codes.NotFound, "block not found")
-		}
-		if block.Number() > solidNum {
-			return nil, status.Error(codes.NotFound, "block not yet solidified")
-		}
-		return blockToExtentionWithDetail(block, in.GetDetail()), nil
+		return s.getSolidBlockByNumber(uint64(num), solidNum, in.GetDetail())
 	}
 
-	num, err := parseGRPCBlockNumber(idOrNum)
-	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, "invalid block number")
+	hash, hashBytes, ok, err := parseGRPCBlockID(idOrNum)
+	if !ok || err != nil {
+		return nil, status.Error(codes.InvalidArgument, "id must be legal block hash.")
+	}
+	num, ok := blockNumberFromGRPCBlockIDBytes(hashBytes)
+	if !ok {
+		return nil, status.Error(codes.InvalidArgument, "id must be legal block hash.")
 	}
 	solidNum, err := s.solidNum()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	return s.getSolidBlockByNumber(num, solidNum, in.GetDetail())
+	if num > solidNum {
+		return nil, status.Error(codes.NotFound, "block not yet solidified")
+	}
+	block, err := s.backend.GetBlockByHash(hash)
+	if err != nil {
+		return nil, grpcBlockLookupError(err, "block not found")
+	}
+	if block == nil {
+		return nil, status.Error(codes.NotFound, "block not found")
+	}
+	if block.Number() > solidNum {
+		return nil, status.Error(codes.NotFound, "block not yet solidified")
+	}
+	return blockToExtentionWithDetail(block, in.GetDetail()), nil
 }
 
 func (s *SolidityServer) getSolidBlockByNumber(num, solidBound uint64, detail bool) (*apipb.BlockExtention, error) {
@@ -126,32 +118,29 @@ func (s *SolidityServer) getSolidBlockByNumber(num, solidBound uint64, detail bo
 	return blockToExtentionWithDetail(block, detail), nil
 }
 
-func parseGRPCBlockID(value string) (common.Hash, []byte, bool, error) {
-	raw := value
-	if strings.HasPrefix(raw, "0x") || strings.HasPrefix(raw, "0X") {
-		raw = raw[2:]
+// parseJavaBlockLong mirrors java-tron WalletUtil.isLong (Java Long.parseLong):
+// optional leading '+' or '-' followed by ASCII decimal digits fitting in int64.
+func parseJavaBlockLong(value string) (int64, bool) {
+	if value == "" {
+		return 0, false
 	}
-	if len(raw) != common.HashLength*2 {
+	n, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+func parseGRPCBlockID(value string) (common.Hash, []byte, bool, error) {
+	// Mirror java-tron Wallet.java:4811: id must be exact 64 hex chars (no 0x prefix).
+	if len(value) != common.HashLength*2 {
 		return common.Hash{}, nil, false, nil
 	}
-	hashBytes, err := hex.DecodeString(raw)
+	hashBytes, err := hex.DecodeString(value)
 	if err != nil {
 		return common.Hash{}, nil, true, err
 	}
 	return common.BytesToHash(hashBytes), hashBytes, true, nil
-}
-
-func parseGRPCBlockNumber(value string) (uint64, error) {
-	raw := value
-	base := 10
-	if strings.HasPrefix(raw, "0x") || strings.HasPrefix(raw, "0X") {
-		raw = raw[2:]
-		base = 16
-	}
-	if raw == "" {
-		return 0, strconv.ErrSyntax
-	}
-	return strconv.ParseUint(raw, base, 64)
 }
 
 func blockNumberFromGRPCBlockIDBytes(hashBytes []byte) (uint64, bool) {

@@ -8851,7 +8851,8 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		defer bcReopen.Close()
 		b = NewTronBackend(bcReopen, nil)
 		var plainRangeCalls atomic.Int64
-		enteredCtx := make(chan struct{}, 1)
+		enteredCtx := make(chan bool, 1)
+		releaseUnbatched := make(chan struct{})
 		b.SetStateColdHistory(&mockColdTxRangeContextHistory{
 			plainFn: func(blockNum uint64) (*rawdb.StateTxRange, bool, error) {
 				plainRangeCalls.Add(1)
@@ -8860,11 +8861,15 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 			ctxFn: func(ctx context.Context, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
 				if blockNum == 1 {
 					select {
-					case enteredCtx <- struct{}{}:
+					case enteredCtx <- (ctx != nil && ctx.Done() != nil):
 					default:
 					}
-					<-ctx.Done()
-					return nil, false, ctx.Err()
+					select {
+					case <-ctx.Done():
+						return nil, false, ctx.Err()
+					case <-releaseUnbatched:
+						return nil, false, errors.New("released by test cleanup")
+					}
 				}
 				return nil, false, nil
 			},
@@ -8875,15 +8880,26 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 			_, callErr := b.GetCodeAtContext(cancelCtx, codeAddr, 1)
 			errCh <- callErr
 		}()
-		select {
-		case <-enteredCtx:
-		case <-time.After(3 * time.Second):
+		unbatchedDone := false
+		defer func() {
 			cancel()
+			close(releaseUnbatched)
+			if !unbatchedDone {
+				<-errCh
+			}
+		}()
+		select {
+		case hasDone := <-enteredCtx:
+			if !hasDone {
+				t.Fatal("P2-R14-03 contextual StateTxRangeForBlockContext received non-cancellable ctx")
+			}
+		case <-time.After(3 * time.Second):
 			t.Fatal("P2-R14-03 timed out waiting for contextual StateTxRangeForBlockContext(1)")
 		}
 		cancel()
 		select {
 		case gotErr := <-errCh:
+			unbatchedDone = true
 			if !errors.Is(gotErr, context.Canceled) {
 				t.Fatalf("P2-R14-03 GetCodeAtContext after cancel = %v, want context.Canceled", gotErr)
 			}
@@ -9240,16 +9256,18 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 			t.Fatalf("P2-R15-02 non-contextual StateTxRangeForBlock calls = %d, want 0", batchPlainCalls.Load())
 		}
 
-		// (c) P2-R16-01: Numeric-head (block 2, EndTxNum=7) cold-code lookup when hot StateTxRange(2)
-		//     and hot code row are absent and cold provider implements StateDomainChangeColdTxRangeContext
-		//     + StateCodeColdHistory WITHOUT StateDomainChangeColdTxRange MUST fail closed with
-		//     ContractInfraError ("state tx range unavailable") and 0 calls to GetCode (NEVER substituting
-		//     blockNum=2 as coldCutoff!). Control with dual-interface range provider resolves cutoff=7.
+		// (c) P2-R16-01 & P2-R17-01: Numeric-head (block 2, EndTxNum=7) cold-code lookup when
+		//     hot StateTxRange(2) is absent:
+		//     - First (P2-R17-01): while hot code is RETAINED, live-head hot-code, EOA, absent-account,
+		//       and ordinary EstimateGasAt reads MUST succeed with 0 cold calls!
+		//     - Also verify live-head EOA + EstimateGasAt on a HistoryEnabled=false chain with
+		//       mockColdGetCodeOnlyHistory succeeds with 0 cold calls!
+		//     - Then (P2-R16-01): once hot code is also absent and cold provider implements
+		//       StateDomainChangeColdTxRangeContext + StateCodeColdHistory WITHOUT
+		//       StateDomainChangeColdTxRange, GetCodeAtContext(2) MUST fail closed with
+		//       ContractInfraError ("state tx range unavailable") and 0 calls to GetCode!
 		if err := rawdb.DeleteStateTxRange(pDB, 2); err != nil {
 			t.Fatalf("P2-R16-01 DeleteStateTxRange(2): %v", err)
-		}
-		if err := pDB.Delete(rawdb.StateCodeKey(validCodeHash)); err != nil {
-			t.Fatalf("P2-R16-01 Delete StateCodeKey: %v", err)
 		}
 		pbc.stateDB = state.NewDatabase(pDB)
 
@@ -9275,6 +9293,97 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 			t.Fatal("P2-R16-01 mixedProvider must NOT implement StateDomainChangeColdTxRange")
 		}
 		pb.SetStateColdHistory(mixedProvider)
+
+		// P2-R17-01 hot-only + EOA + absent-account + EstimateGasAt controls (hot StateCodeKey still present!).
+		hotCode, hotErr := pb.GetCodeAtContext(context.Background(), codeAddr, 2)
+		if hotErr != nil || !bytes.Equal(hotCode, validCode) {
+			t.Fatalf("P2-R17-01 live-head hot-code control GetCodeAtContext(2) = (%x, %v), want (%x, nil)", hotCode, hotErr, validCode)
+		}
+		eoaCode, eoaErr := pb.GetCodeAtContext(context.Background(), witness, 2)
+		if eoaErr != nil || len(eoaCode) != 0 {
+			t.Fatalf("P2-R17-01 live-head EOA control GetCodeAtContext(2) = (%x, %v), want (nil, nil)", eoaCode, eoaErr)
+		}
+		absentAddr := tcommon.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x77}, 20)...))
+		absCode, absErr := pb.GetCodeAtContext(context.Background(), absentAddr, 2)
+		if absErr != nil || len(absCode) != 0 {
+			t.Fatalf("P2-R17-01 live-head absent-account GetCodeAtContext(2) = (%x, %v), want (nil, nil)", absCode, absErr)
+		}
+		eoaGas, eoaGasErr := pb.EstimateGasAt(&owner, &witness, nil, 1, 2)
+		if eoaGasErr != nil || eoaGas != 0 {
+			t.Fatalf("P2-R17-01 live-head EOA EstimateGasAt(2) = (%d, %v), want (0, nil)", eoaGas, eoaGasErr)
+		}
+		if mixedCodeCalls.Load() != 0 || mixedRangeCalls.Load() != 0 {
+			t.Fatalf("P2-R17-01 hot-only/EOA controls invoked cold provider: codeCalls=%d rangeCalls=%d, want 0/0",
+				mixedCodeCalls.Load(), mixedRangeCalls.Load())
+		}
+
+		// P2-R17-01 HistoryEnabled=false + mockColdGetCodeOnlyHistory live-head EOA & EstimateGasAt reproduction.
+		noHistKV := rawdb.NewMemoryDatabase()
+		noHistCfg := *params.MainnetChainConfig
+		noHistCfg.HistoryEnabled = false
+		recipient := tcommon.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x88}, 20)...))
+		_, _, err = SetupGenesisBlock(noHistKV, &params.Genesis{
+			Config:    &noHistCfg,
+			Timestamp: 0,
+			Accounts: []params.GenesisAccount{
+				{Address: witness, Balance: 1_000_000_000},
+				{Address: recipient, Balance: 500_000},
+			},
+			Witnesses: []params.GenesisWitness{{Address: witness, VoteCount: 100}},
+		})
+		if err != nil {
+			t.Fatalf("P2-R17-01 SetupGenesisBlock(HistoryEnabled=false): %v", err)
+		}
+		noHistDB := rawdb.WrapKeyValueStore(noHistKV)
+		noHistBC, err := NewBlockChain(noHistDB, state.NewDatabase(noHistDB), &noHistCfg)
+		if err != nil {
+			t.Fatalf("P2-R17-01 NewBlockChain(HistoryEnabled=false): %v", err)
+		}
+		for n := int64(1); n <= 3; n++ {
+			blk := types.NewBlockFromPB(&corepb.Block{
+				BlockHeader: &corepb.BlockHeader{
+					RawData: &corepb.BlockHeaderRaw{
+						Number:         n,
+						Timestamp:      n * 3000,
+						ParentHash:     noHistBC.CurrentBlock().Hash().Bytes(),
+						WitnessAddress: witness[:],
+					},
+				},
+			})
+			if err := noHistBC.InsertBlock(blk); err != nil {
+				noHistBC.Close()
+				t.Fatalf("P2-R17-01 InsertBlock(%d): %v", n, err)
+			}
+		}
+		noHistBackend := NewTronBackend(noHistBC, nil)
+		var noHistColdCalls atomic.Int64
+		noHistBackend.SetStateColdHistory(&mockColdGetCodeOnlyHistory{
+			codeFn: func(codeHash tcommon.Hash, txNum uint64) ([]byte, bool, error) {
+				noHistColdCalls.Add(1)
+				return nil, false, nil
+			},
+		})
+		nhCode, nhCodeErr := noHistBackend.GetCodeAtContext(context.Background(), recipient, 3)
+		if nhCodeErr != nil || len(nhCode) != 0 {
+			noHistBC.Close()
+			t.Fatalf("P2-R17-01 HistoryEnabled=false GetCodeAtContext(recipient, 3) = (%x, %v), want (nil, nil)", nhCode, nhCodeErr)
+		}
+		nhGas, nhGasErr := noHistBackend.EstimateGasAt(&witness, &recipient, nil, 1, 3)
+		if nhGasErr != nil || nhGas != 0 {
+			noHistBC.Close()
+			t.Fatalf("P2-R17-01 HistoryEnabled=false EstimateGasAt(3) = (%d, %v), want (0, nil)", nhGas, nhGasErr)
+		}
+		if noHistColdCalls.Load() != 0 {
+			noHistBC.Close()
+			t.Fatalf("P2-R17-01 HistoryEnabled=false cold calls = %d, want 0", noHistColdCalls.Load())
+		}
+		noHistBC.Close()
+
+		// Now remove hot StateCodeKey so cold lookup IS required -> MUST fail closed with 0 GetCode calls!
+		if err := pDB.Delete(rawdb.StateCodeKey(validCodeHash)); err != nil {
+			t.Fatalf("P2-R16-01 Delete StateCodeKey: %v", err)
+		}
+		pbc.stateDB = state.NewDatabase(pDB)
 		gotMixedCode, mixedErr := pb.GetCodeAtContext(context.Background(), codeAddr, 2)
 		var infraErr *tronapi.ContractInfraError
 		if !errors.As(mixedErr, &infraErr) || !strings.Contains(mixedErr.Error(), "state tx range unavailable") {
@@ -9287,19 +9396,18 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 			t.Fatalf("P2-R16-01 contextual-only range calls = %d, want 0", mixedRangeCalls.Load())
 		}
 
-		// Control: Dual-interface range provider (plain + contextual) + cold code resolves exact cutoff 7.
-		var dualCodeCalls atomic.Int64
+		// Control (§5.1 tightened): Dual-interface range provider MUST invoke StateTxRangeForBlockContext
+		// (NEVER plain StateTxRangeForBlock, which explicitly fails and increments counter) and resolve cutoff 7.
+		var dualPlainRangeCalls, dualCtxRangeCalls, dualCodeCalls atomic.Int64
 		var dualCodeCutoff atomic.Uint64
 		pb.SetStateColdHistory(&mockColdTxRangeAndCodeHistory{
 			plainRangeFn: func(blockNum uint64) (*rawdb.StateTxRange, bool, error) {
-				if blockNum == 2 {
-					copyRow := *pRange2
-					return &copyRow, true, nil
-				}
-				return nil, false, nil
+				dualPlainRangeCalls.Add(1)
+				return nil, false, errors.New("plain StateTxRangeForBlock must not be called when contextual is implemented")
 			},
 			ctxRangeFn: func(ctx context.Context, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
 				if blockNum == 2 {
+					dualCtxRangeCalls.Add(1)
 					copyRow := *pRange2
 					return &copyRow, true, nil
 				}
@@ -9318,8 +9426,9 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		if dualErr != nil || !bytes.Equal(gotDualCode, validCode) {
 			t.Fatalf("P2-R16-01 dual-interface control GetCodeAtContext(2) = (%x, %v), want (%x, nil)", gotDualCode, dualErr, validCode)
 		}
-		if dualCodeCalls.Load() != 1 || dualCodeCutoff.Load() != 7 {
-			t.Fatalf("P2-R16-01 dual-interface control cold code calls=%d cutoff=%d, want calls=1 cutoff=7", dualCodeCalls.Load(), dualCodeCutoff.Load())
+		if dualPlainRangeCalls.Load() != 0 || dualCtxRangeCalls.Load() < 1 || dualCodeCalls.Load() != 1 || dualCodeCutoff.Load() != 7 {
+			t.Fatalf("P2-R16-01 dual-interface control plainCalls=%d ctxCalls=%d codeCalls=%d cutoff=%d, want 0/>=1/1/7",
+				dualPlainRangeCalls.Load(), dualCtxRangeCalls.Load(), dualCodeCalls.Load(), dualCodeCutoff.Load())
 		}
 	})
 }

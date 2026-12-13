@@ -315,14 +315,22 @@ func blockToExtention(block *types.Block) *apipb.BlockExtention {
 
 func blockToExtentionWithDetail(block *types.Block, detail bool) *apipb.BlockExtention {
 	id := block.ID()
-	txs := block.Transactions()
-	txExts := make([]*apipb.TransactionExtention, len(txs))
-	for i, tx := range txs {
-		txExts[i] = &apipb.TransactionExtention{
-			Txid: tx.Hash().Bytes(),
-		}
-		if detail {
-			txExts[i].Transaction = tx.Proto()
+	var txExts []*apipb.TransactionExtention
+	if detail {
+		// Mirror java-tron Wallet.java:4836-4840 & RpcApiService.java:254-279:
+		// detail=false clears transactions; detail=true (and GetNowBlock2/GetBlockByNum2)
+		// populates every TransactionExtention with a successful Result.
+		txs := block.Transactions()
+		txExts = make([]*apipb.TransactionExtention, len(txs))
+		for i, tx := range txs {
+			txExts[i] = &apipb.TransactionExtention{
+				Transaction: tx.Proto(),
+				Txid:        tx.Hash().Bytes(),
+				Result: &apipb.Return{
+					Result: true,
+					Code:   apipb.Return_SUCCESS,
+				},
+			}
 		}
 	}
 	return &apipb.BlockExtention{
@@ -359,21 +367,26 @@ func (s *Server) GetBlockByNum2(_ context.Context, in *apipb.NumberMessage) (*ap
 	return blockToExtention(block), nil
 }
 
-// GetBlock returns a block extension by latest/head, earliest/genesis, number, or BlockID.
+// GetBlock returns a block extension by empty (head), signed decimal number (+N/N), or 64-hex BlockID.
+// Mirrors java-tron Wallet.java:4798-4840 & RpcApiService.java:2500-2513.
 func (s *Server) GetBlock(_ context.Context, in *apipb.BlockReq) (*apipb.BlockExtention, error) {
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
-	idOrNum := strings.TrimSpace(in.GetIdOrNum())
-	if idOrNum == "" || strings.EqualFold(idOrNum, "latest") {
+	idOrNum := in.GetIdOrNum()
+	if idOrNum == "" {
 		block := s.backend.CurrentBlock()
 		if block == nil {
 			return nil, status.Error(codes.NotFound, "no current block")
 		}
 		return blockToExtentionWithDetail(block, in.GetDetail()), nil
 	}
-	if strings.EqualFold(idOrNum, "earliest") {
-		block, err := s.backend.GetBlockByNumber(0)
+
+	if num, ok := parseJavaBlockLong(idOrNum); ok {
+		if num < 0 {
+			return nil, status.Error(codes.InvalidArgument, "num must be non-positive number.")
+		}
+		block, err := s.backend.GetBlockByNumber(uint64(num))
 		if err != nil {
 			return nil, grpcBlockLookupError(err, "block not found")
 		}
@@ -383,25 +396,11 @@ func (s *Server) GetBlock(_ context.Context, in *apipb.BlockReq) (*apipb.BlockEx
 		return blockToExtentionWithDetail(block, in.GetDetail()), nil
 	}
 
-	if hash, _, ok, err := parseGRPCBlockID(idOrNum); ok || err != nil {
-		if err != nil {
-			return nil, status.Error(codes.InvalidArgument, "invalid block id")
-		}
-		block, err := s.backend.GetBlockByHash(hash)
-		if err != nil {
-			return nil, grpcBlockLookupError(err, "block not found")
-		}
-		if block == nil {
-			return nil, status.Error(codes.NotFound, "block not found")
-		}
-		return blockToExtentionWithDetail(block, in.GetDetail()), nil
+	hash, _, ok, err := parseGRPCBlockID(idOrNum)
+	if !ok || err != nil {
+		return nil, status.Error(codes.InvalidArgument, "id must be legal block hash.")
 	}
-
-	num, err := parseGRPCBlockNumber(idOrNum)
-	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, "invalid block number")
-	}
-	block, err := s.backend.GetBlockByNumber(num)
+	block, err := s.backend.GetBlockByHash(hash)
 	if err != nil {
 		return nil, grpcBlockLookupError(err, "block not found")
 	}
