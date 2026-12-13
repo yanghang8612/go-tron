@@ -10,10 +10,12 @@ import (
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
 	defaultMaxPoolSize            = 10000
+	defaultMaxPoolBytes           = 64 * 1024 * 1024 // 64 MiB aggregate live protobuf cap
 	defaultPendingTimeout         = 60 * time.Second // matches java-tron NodeConfig.pendingTransactionTimeout (60000ms)
 	poolFullLogSummaryInterval    = 30 * time.Minute
 	poolFullOnDemandSweepInterval = time.Second
@@ -36,8 +38,20 @@ var (
 )
 
 type poolEntry struct {
-	tx      *types.Transaction
-	addedAt time.Time
+	tx        *types.Transaction
+	addedAt   time.Time
+	sizeBytes int
+}
+
+// Option configures a TxPool constructed via New or NewWithExchangePolicy.
+type Option func(*TxPool)
+
+// WithMaxBytes overrides the aggregate serialized byte cap enforced by Add.
+// Non-positive values disable the byte cap.
+func WithMaxBytes(maxBytes int64) Option {
+	return func(pool *TxPool) {
+		pool.maxBytes = maxBytes
+	}
 }
 
 // TxPool holds pending transactions waiting to be included in a block.
@@ -47,8 +61,12 @@ type TxPool struct {
 	recentMinedA   map[tcommon.Hash]struct{}
 	recentMinedB   map[tcommon.Hash]struct{}
 	maxSize        int
+	maxBytes       int64
+	totalBytes     int64
 	pendingTimeout time.Duration
 	lastHeadTimeMs int64
+	lastHeadNum    uint64
+	lastHeadHash   tcommon.Hash
 	lastSweepAt    time.Time
 	nowFunc        func() time.Time
 	allowExchange  func() bool
@@ -57,19 +75,45 @@ type TxPool struct {
 }
 
 // New creates a new transaction pool.
-func New() *TxPool {
-	return NewWithExchangePolicy(nil)
+func New(opts ...Option) *TxPool {
+	return NewWithExchangePolicy(nil, opts...)
 }
 
 // NewWithExchangePolicy uses the node's current exchange policy at admission.
-func NewWithExchangePolicy(allowExchange func() bool) *TxPool {
-	return &TxPool{
+func NewWithExchangePolicy(allowExchange func() bool, opts ...Option) *TxPool {
+	pool := &TxPool{
 		pending:        make(map[tcommon.Hash]poolEntry),
 		maxSize:        defaultMaxPoolSize,
+		maxBytes:       defaultMaxPoolBytes,
 		pendingTimeout: defaultPendingTimeout,
 		allowExchange:  allowExchange,
 		fullTracker:    gtronlog.NewDegradationTracker(poolFullLogSummaryInterval),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(pool)
+		}
+	}
+	return pool
+}
+
+// stripTransactionRet returns a Transaction with field-5 Ret cleared without
+// mutating tx or value-copying protobuf v2's DoNotCopy MessageState/sizeCache
+// (java-tron #7050).
+func stripTransactionRet(tx *types.Transaction) *types.Transaction {
+	if tx == nil || tx.Proto() == nil || len(tx.Proto().Ret) == 0 {
+		return tx
+	}
+	orig := tx.Proto()
+	cp := &corepb.Transaction{
+		RawData:   orig.RawData,
+		Signature: orig.Signature,
+		PqAuthSig: orig.PqAuthSig,
+	}
+	if unk := orig.ProtoReflect().GetUnknown(); len(unk) > 0 {
+		cp.ProtoReflect().SetUnknown(append([]byte(nil), unk...))
+	}
+	return types.NewTransactionFromPB(cp)
 }
 
 func (pool *TxPool) now() time.Time {
@@ -95,15 +139,14 @@ func (pool *TxPool) Add(tx *types.Transaction) error {
 		return ErrExchangeRejected
 	}
 	if len(tx.Proto().Ret) > 0 {
-		// Copy outer Transaction message before clearing Ret so callers
-		// retaining the original transaction (e.g., pending execution results
-		// or block assembly) are never mutated in place (java-tron #7050).
-		cp := *tx.Proto()
-		cp.Ret = nil
-		tx = types.NewTransactionFromPB(&cp)
+		tx = stripTransactionRet(tx)
 	}
 
 	hash := tx.Hash()
+	txSize := proto.Size(tx.Proto())
+	if txSize < 0 {
+		txSize = 0
+	}
 	now := pool.now()
 
 	pool.mu.Lock()
@@ -116,10 +159,10 @@ func (pool *TxPool) Add(tx *types.Transaction) error {
 		return ErrAlreadyKnown
 	}
 	evicted := 0
-	if len(pool.pending) >= pool.maxSize && (pool.lastSweepAt.IsZero() || now.Sub(pool.lastSweepAt) >= poolFullOnDemandSweepInterval) {
+	if pool.isFullForLocked(int64(txSize)) && (pool.lastSweepAt.IsZero() || now.Sub(pool.lastSweepAt) >= poolFullOnDemandSweepInterval) {
 		evicted = pool.evictExpiredLocked(pool.lastHeadTimeMs, now)
 	}
-	if len(pool.pending) >= pool.maxSize {
+	if pool.isFullForLocked(int64(txSize)) {
 		pendingCount := len(pool.pending)
 		capacity := pool.maxSize
 		var dec gtronlog.DegradationDecision
@@ -147,16 +190,63 @@ func (pool *TxPool) Add(tx *types.Transaction) error {
 		return ErrPoolFull
 	}
 
-	pool.pending[hash] = poolEntry{tx: tx, addedAt: now}
+	pool.pending[hash] = poolEntry{tx: tx, addedAt: now, sizeBytes: txSize}
+	pool.totalBytes += int64(txSize)
 	pendingCount := len(pool.pending)
 	capacity := pool.maxSize
 	var recovered gtronlog.DegradationDecision
-	if evicted > 0 && pool.fullTracker != nil && pendingCount < capacity {
+	if evicted > 0 && pool.fullTracker != nil && pool.isHealthyLocked() {
 		recovered = pool.fullTracker.ObserveHealthy(now)
 	}
 	pool.mu.Unlock()
 	logPoolRecovered(recovered, pendingCount, capacity)
 	return nil
+}
+
+func (pool *TxPool) isFullForLocked(extraBytes int64) bool {
+	if len(pool.pending) >= pool.maxSize {
+		return true
+	}
+	if pool.maxBytes > 0 && pool.totalBytes+extraBytes > pool.maxBytes {
+		return true
+	}
+	return false
+}
+
+func (pool *TxPool) isHealthyLocked() bool {
+	if len(pool.pending) >= pool.maxSize {
+		return false
+	}
+	if pool.maxBytes > 0 && pool.totalBytes >= pool.maxBytes {
+		return false
+	}
+	return true
+}
+
+func (pool *TxPool) deletePendingLocked(hash tcommon.Hash) bool {
+	entry, ok := pool.pending[hash]
+	if !ok {
+		return false
+	}
+	delete(pool.pending, hash)
+	pool.totalBytes -= int64(entry.sizeBytes)
+	if pool.totalBytes < 0 {
+		pool.totalBytes = 0
+	}
+	return true
+}
+
+// ResetHeadTime resets the pool's canonical head timestamp without altering
+// wall-clock residence timeouts. Used on fork switches when the replacement
+// canonical branch has an earlier tip timestamp than a discarded missed-slot
+// branch.
+func (pool *TxPool) ResetHeadTime(headBlockTimeMs int64) {
+	if pool == nil {
+		return
+	}
+	pool.mu.Lock()
+	pool.lastHeadTimeMs = headBlockTimeMs
+	pool.mu.Unlock()
 }
 
 // Get returns a transaction by hash, or nil if not found.
@@ -218,12 +308,25 @@ func (pool *TxPool) OnBlock(block *types.Block) {
 		}
 	}
 
+	blockNum := block.Number()
+	blockHash := block.Hash()
+	parentHash := block.ParentHash()
+
 	pool.mu.Lock()
-	if blockTimeMs > pool.lastHeadTimeMs {
+	isForkStep := blockNum > 0 && pool.lastHeadNum > 0 &&
+		(blockNum <= pool.lastHeadNum ||
+			(parentHash != (tcommon.Hash{}) && pool.lastHeadHash != (tcommon.Hash{}) && parentHash != pool.lastHeadHash))
+	if isForkStep {
+		pool.lastHeadTimeMs = blockTimeMs
+	} else if blockTimeMs > pool.lastHeadTimeMs {
 		pool.lastHeadTimeMs = blockTimeMs
 	}
+	if blockNum > 0 {
+		pool.lastHeadNum = blockNum
+		pool.lastHeadHash = blockHash
+	}
 	for _, h := range hashes {
-		delete(pool.pending, h)
+		pool.deletePendingLocked(h)
 		if !historicalBlock {
 			pool.recordRecentMinedLocked(h)
 		}
@@ -232,7 +335,7 @@ func (pool *TxPool) OnBlock(block *types.Block) {
 	pendingCount := len(pool.pending)
 	capacity := pool.maxSize
 	var dec gtronlog.DegradationDecision
-	if pool.fullTracker != nil && pendingCount < capacity {
+	if pool.fullTracker != nil && pool.isHealthyLocked() {
 		dec = pool.fullTracker.ObserveHealthy(now)
 	}
 	pool.mu.Unlock()
@@ -247,6 +350,37 @@ func (pool *TxPool) OnBlock(block *types.Block) {
 func (pool *TxPool) ReorgRePush(dropped, applied []*types.Block, validateFn func(*types.Transaction) error) int {
 	if pool == nil || len(dropped) == 0 {
 		return 0
+	}
+	// Reset canonical head timestamp to the replacement branch tip even when no
+	// dropped-only candidates exist, so missed-slot timestamps on the discarded
+	// branch never cause false expirations on the new canonical branch.
+	var newTip *types.Block
+	for _, b := range applied {
+		if b != nil && (newTip == nil || b.Number() >= newTip.Number()) {
+			newTip = b
+		}
+	}
+	if newTip != nil {
+		pool.mu.Lock()
+		// Guard against a delayed async ReorgRePush goroutine regressing the
+		// clock after OnBlock has already advanced past newTip on the new branch.
+		shouldReset := pool.lastHeadNum == 0 || newTip.Number() >= pool.lastHeadNum
+		if !shouldReset && pool.lastHeadHash != (tcommon.Hash{}) {
+			for _, b := range dropped {
+				if b != nil && b.Hash() == pool.lastHeadHash {
+					shouldReset = true
+					break
+				}
+			}
+		}
+		if shouldReset {
+			pool.lastHeadTimeMs = newTip.Timestamp()
+			if newTip.Number() > 0 {
+				pool.lastHeadNum = newTip.Number()
+				pool.lastHeadHash = newTip.Hash()
+			}
+		}
+		pool.mu.Unlock()
 	}
 	kept := make(map[tcommon.Hash]struct{})
 	for _, b := range applied {
@@ -299,12 +433,7 @@ func (pool *TxPool) ReorgRePush(dropped, applied []*types.Block, validateFn func
 
 	reAdded := 0
 	for _, tx := range candidates {
-		clean := tx
-		if tx.Proto() != nil && len(tx.Proto().Ret) > 0 {
-			cp := *tx.Proto()
-			cp.Ret = nil
-			clean = types.NewTransactionFromPB(&cp)
-		}
+		clean := stripTransactionRet(tx)
 		if validateFn != nil {
 			if err := validateFn(clean); err != nil {
 				continue
@@ -332,7 +461,7 @@ func (pool *TxPool) PruneExpired(headBlockTimeMs int64) int {
 	pendingCount := len(pool.pending)
 	capacity := pool.maxSize
 	var dec gtronlog.DegradationDecision
-	if pool.fullTracker != nil && pendingCount < capacity {
+	if pool.fullTracker != nil && pool.isHealthyLocked() {
 		dec = pool.fullTracker.ObserveHealthy(now)
 	}
 	pool.mu.Unlock()
@@ -350,13 +479,13 @@ func (pool *TxPool) evictExpiredLocked(headBlockTimeMs int64, now time.Time) int
 	for h, entry := range pool.pending {
 		if headBlockTimeMs > 0 {
 			if exp := entry.tx.Expiration(); exp > 0 && exp <= headBlockTimeMs {
-				delete(pool.pending, h)
+				pool.deletePendingLocked(h)
 				evicted++
 				continue
 			}
 		}
 		if timeout > 0 && !entry.addedAt.IsZero() && now.Sub(entry.addedAt) > timeout {
-			delete(pool.pending, h)
+			pool.deletePendingLocked(h)
 			evicted++
 		}
 	}
@@ -390,11 +519,11 @@ func (pool *TxPool) isRecentlyMinedLocked(hash tcommon.Hash) bool {
 func (pool *TxPool) Remove(hash tcommon.Hash) {
 	now := pool.now()
 	pool.mu.Lock()
-	delete(pool.pending, hash)
+	pool.deletePendingLocked(hash)
 	pendingCount := len(pool.pending)
 	capacity := pool.maxSize
 	var dec gtronlog.DegradationDecision
-	if pool.fullTracker != nil && pendingCount < capacity {
+	if pool.fullTracker != nil && pool.isHealthyLocked() {
 		dec = pool.fullTracker.ObserveHealthy(now)
 	}
 	pool.mu.Unlock()
@@ -406,16 +535,23 @@ func (pool *TxPool) RemoveBatch(hashes []tcommon.Hash) {
 	now := pool.now()
 	pool.mu.Lock()
 	for _, h := range hashes {
-		delete(pool.pending, h)
+		pool.deletePendingLocked(h)
 	}
 	pendingCount := len(pool.pending)
 	capacity := pool.maxSize
 	var dec gtronlog.DegradationDecision
-	if pool.fullTracker != nil && pendingCount < capacity {
+	if pool.fullTracker != nil && pool.isHealthyLocked() {
 		dec = pool.fullTracker.ObserveHealthy(now)
 	}
 	pool.mu.Unlock()
 	logPoolRecovered(dec, pendingCount, capacity)
+}
+
+// TotalBytes returns the aggregate serialized byte size of pending transactions.
+func (pool *TxPool) TotalBytes() int64 {
+	pool.mu.RLock()
+	defer pool.mu.RUnlock()
+	return pool.totalBytes
 }
 
 func logPoolRecovered(dec gtronlog.DegradationDecision, pendingCount, capacity int) {

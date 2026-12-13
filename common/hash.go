@@ -121,14 +121,19 @@ func (h Hash) TerminalString() string {
 	return string(buf[:])
 }
 
+type keccakState interface {
+	hash.Hash
+	Read([]byte) (int, error)
+}
+
 type pooledKeccak256 struct {
-	h   hash.Hash
+	h   keccakState
 	buf [HashLength]byte
 }
 
 var legacyKeccak256Pool = sync.Pool{
 	New: func() any {
-		return &pooledKeccak256{h: sha3.NewLegacyKeccak256()}
+		return &pooledKeccak256{h: sha3.NewLegacyKeccak256().(keccakState)}
 	},
 }
 
@@ -136,7 +141,7 @@ func Keccak256(data []byte) Hash {
 	p := legacyKeccak256Pool.Get().(*pooledKeccak256)
 	p.h.Reset()
 	_, _ = p.h.Write(data)
-	p.h.Sum(p.buf[:0])
+	_, _ = p.h.Read(p.buf[:])
 	result := Hash(p.buf)
 	legacyKeccak256Pool.Put(p)
 	return result

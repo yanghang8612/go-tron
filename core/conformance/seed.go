@@ -56,6 +56,13 @@ func LoadSeed(path string) (*Loaded, error) {
 		goKey := normalizeDPKey(k)
 		dp.Set(goKey, v)
 	}
+	for k, hexVal := range seed.DynamicPropsHex {
+		rawBytes, err := hex.DecodeString(hexVal)
+		if err != nil {
+			return nil, fmt.Errorf("dynamicPropertiesBytes %q: hex decode: %w", k, err)
+		}
+		dp.SetString(normalizeDPKey(k), string(rawBytes))
+	}
 	sdb.SetDynamicProperties(dp)
 
 	closure := make([]tcommon.Address, 0, len(seed.ClosureAddresses))

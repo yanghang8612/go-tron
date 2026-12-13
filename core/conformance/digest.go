@@ -40,7 +40,7 @@ func DigestB(sdb *state.StateDB, _ ethdb.KeyValueStore, addrs []tcommon.Address,
 		// missing accounts; write a length-0 marker in that case.
 		var accBytes []byte
 		if acc := sdb.GetAccount(a); acc != nil {
-			b, err := proto.Marshal(acc.Proto())
+			b, err := (proto.MarshalOptions{Deterministic: true}).Marshal(acc.Proto())
 			if err == nil {
 				accBytes = b
 			}

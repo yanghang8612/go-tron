@@ -29,6 +29,7 @@ type Snapshot struct {
 	Code           []SnapshotCode             `json:"code,omitempty"`
 	Witnesses      []SeedWitness              `json:"witnesses,omitempty"`
 	DP             map[string]int64           `json:"dp"`
+	DPStringHex    map[string]string          `json:"dpStringsHex,omitempty"`
 	Closure        []string                   `json:"closure"` // 41-hex; matches range-wide closure
 	Extra          map[string]json.RawMessage `json:"extra,omitempty"`
 }
@@ -71,6 +72,13 @@ func LoadSnapshot(r io.Reader) (*Loaded, *Snapshot, error) {
 	dp := state.NewDynamicProperties()
 	for k, v := range snap.DP {
 		dp.Set(normalizeDPKey(k), v)
+	}
+	for k, hexVal := range snap.DPStringHex {
+		rawBytes, err := hex.DecodeString(hexVal)
+		if err != nil {
+			return nil, nil, fmt.Errorf("dpStringsHex %q: hex decode: %w", k, err)
+		}
+		dp.SetString(normalizeDPKey(k), string(rawBytes))
 	}
 	sdb.SetDynamicProperties(dp)
 
@@ -185,7 +193,7 @@ func DumpSnapshot(l *Loaded, blockNum uint64) (*Snapshot, error) {
 	}
 	for _, a := range l.Closure {
 		if acc := l.StateDB.GetAccount(a); acc != nil {
-			b, err := proto.Marshal(acc.Proto())
+			b, err := (proto.MarshalOptions{Deterministic: true}).Marshal(acc.Proto())
 			if err != nil {
 				return nil, fmt.Errorf("marshal account %s: %w", hex.EncodeToString(a[:]), err)
 			}
@@ -226,6 +234,13 @@ func DumpSnapshot(l *Loaded, blockNum uint64) (*Snapshot, error) {
 	for _, k := range l.DynProps.Keys() {
 		v, _ := l.DynProps.Get(k)
 		snap.DP[k] = v
+	}
+	if stringKeys := l.DynProps.StringKeys(); len(stringKeys) > 0 {
+		snap.DPStringHex = make(map[string]string, len(stringKeys))
+		for _, k := range stringKeys {
+			v, _ := l.DynProps.GetString(k)
+			snap.DPStringHex[k] = hex.EncodeToString([]byte(v))
+		}
 	}
 	return snap, nil
 }

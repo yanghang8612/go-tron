@@ -60,3 +60,64 @@ func BenchmarkAccumulatorBlockUpdates(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkMuHashOps(b *testing.B) {
+	items := make([][32]byte, 64)
+	for i := range items {
+		var seed [8]byte
+		binary.BigEndian.PutUint64(seed[:], uint64(i+1))
+		items[i] = sha256.Sum256(seed[:])
+	}
+
+	b.Run("Insert", func(b *testing.B) {
+		a := NewAccumulator()
+		_ = a.Insert(items[0][:])
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if err := a.Insert(items[i%len(items)][:]); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("Remove", func(b *testing.B) {
+		a := NewAccumulator()
+		_ = a.Remove(items[0][:])
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if err := a.Remove(items[i%len(items)][:]); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("Combine", func(b *testing.B) {
+		a := NewAccumulator()
+		other := NewAccumulator()
+		_ = a.Insert(items[0][:])
+		_ = other.Insert(items[1][:])
+		_ = other.Remove(items[2][:])
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if err := a.Combine(other); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("Finalize", func(b *testing.B) {
+		a := NewAccumulator()
+		_ = a.Insert(items[0][:])
+		_ = a.Remove(items[1][:])
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := a.Finalize(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

@@ -3,6 +3,7 @@ package txpool
 import (
 	"bytes"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,6 +12,8 @@ import (
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
@@ -320,5 +323,357 @@ func TestTxPool_OnBlockHistoricalFastPathSkipsRecentMined(t *testing.T) {
 
 	if pool.IsKnown(tx.Hash()) {
 		t.Fatal("historical block with empty pool should fast-path without recording recentMined")
+	}
+}
+
+// TestTxPool_StripRetNoStaleSizeCacheAndRaceFree verifies CHAIN-08:
+// stripping Ret in Add and ReorgRePush never value-copies protoimpl.MessageState,
+// produces exact proto.Size == len(proto.Marshal), preserves Signature/PqAuthSig/
+// unknown fields, leaves orig.Ret untouched, and is race-free with concurrent
+// proto.Size/proto.Marshal on orig.
+func TestTxPool_StripRetNoStaleSizeCacheAndRaceFree(t *testing.T) {
+	tx := makeTx(7, 777)
+	pb := tx.Proto()
+	pb.Signature = [][]byte{bytes.Repeat([]byte{0xaa}, 65)}
+	pb.PqAuthSig = []*corepb.PQAuthSig{{Scheme: corepb.PQScheme_FN_DSA_512, Signature: bytes.Repeat([]byte{0xbb}, 32)}}
+	pb.Ret = []*corepb.Transaction_Result{{
+		Fee:         12345,
+		ContractRet: corepb.Transaction_Result_SUCCESS,
+	}}
+	// Attach an unknown protobuf field (field 99, varint 42) to verify preservation.
+	var unk []byte
+	unk = protowire.AppendTag(unk, 99, protowire.VarintType)
+	unk = protowire.AppendVarint(unk, 42)
+	pb.ProtoReflect().SetUnknown(unk)
+
+	// Populate orig's sizeCache before Add/ReorgRePush.
+	origSize := proto.Size(pb)
+	if origSize <= 0 {
+		t.Fatalf("unexpected orig size %d", origSize)
+	}
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = proto.Size(pb)
+					_, _ = proto.Marshal(pb)
+				}
+			}
+		}()
+	}
+
+	pool := New()
+	if err := pool.Add(tx); err != nil {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("pool.Add: %v", err)
+	}
+	stored := pool.Get(tx.Hash())
+	if stored == nil {
+		close(stop)
+		wg.Wait()
+		t.Fatal("stored tx missing")
+	}
+	marshaled, err := proto.Marshal(stored.Proto())
+	if err != nil {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("proto.Marshal(stored): %v", err)
+	}
+	if gotSize := proto.Size(stored.Proto()); gotSize != len(marshaled) {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("stale sizeCache after Add strip: proto.Size=%d != len(Marshal)=%d (origSize=%d)", gotSize, len(marshaled), origSize)
+	}
+	if len(stored.Proto().Ret) != 0 {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("stored Ret not cleared: len=%d", len(stored.Proto().Ret))
+	}
+	if len(stored.Proto().Signature) != 1 || len(stored.Proto().PqAuthSig) != 1 || !bytes.Equal(stored.Proto().ProtoReflect().GetUnknown(), unk) {
+		close(stop)
+		wg.Wait()
+		t.Fatal("stripped tx lost Signature, PqAuthSig, or unknown fields")
+	}
+	if len(pb.Ret) != 1 {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("orig.Ret mutated: len=%d", len(pb.Ret))
+	}
+
+	// Also exercise ReorgRePush strip path concurrently with orig sizing/marshaling.
+	droppedBlock := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 10, Timestamp: 10_000}},
+		Transactions: []*corepb.Transaction{pb},
+	})
+	appliedBlock := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 10, Timestamp: 10_000}},
+	})
+	pool.OnBlock(droppedBlock)
+	if reAdded := pool.ReorgRePush([]*types.Block{droppedBlock}, []*types.Block{appliedBlock}, nil); reAdded != 1 {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("ReorgRePush reAdded = %d, want 1", reAdded)
+	}
+	reStored := pool.Get(tx.Hash())
+	reBytes, err := proto.Marshal(reStored.Proto())
+	if err != nil {
+		close(stop)
+		wg.Wait()
+		t.Fatal(err)
+	}
+	if gotSize := proto.Size(reStored.Proto()); gotSize != len(reBytes) {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("stale sizeCache after ReorgRePush strip: proto.Size=%d != len(Marshal)=%d", gotSize, len(reBytes))
+	}
+
+	close(stop)
+	wg.Wait()
+}
+
+// TestTxPool_MissedSlotReorgResetsHeadTime verifies CHAIN-09:
+// switching from a discarded missed-slot branch at T+18s to a replacement
+// canonical branch at T+6s (both with and without dropped txs) must reset
+// lastHeadTimeMs so a tx expiring at T+15s is NOT falsely evicted.
+func TestTxPool_MissedSlotReorgResetsHeadTime(t *testing.T) {
+	baseMs := int64(1_796_300_000_000)
+	now := time.UnixMilli(baseMs + 20_000)
+
+	for _, withDroppedTx := range []bool{false, true} {
+		name := "no_dropped_txs"
+		if withDroppedTx {
+			name = "with_dropped_tx"
+		}
+		t.Run(name, func(t *testing.T) {
+			pool := New()
+			pool.nowFunc = func() time.Time { return now }
+
+			var droppedTxs []*corepb.Transaction
+			var droppedOnly *types.Transaction
+			if withDroppedTx {
+				droppedOnly = makeTxWithExpiration(10, 100, baseMs+15_000)
+				droppedTxs = []*corepb.Transaction{droppedOnly.Proto()}
+			}
+			// Discarded shorter branch at block 100 with missed-slot timestamp T+18s.
+			droppedBlock := types.NewBlockFromPB(&corepb.Block{
+				BlockHeader: &corepb.BlockHeader{
+					RawData: &corepb.BlockHeaderRaw{
+						Number:    100,
+						Timestamp: baseMs + 18_000,
+					},
+				},
+				Transactions: droppedTxs,
+			})
+			pool.OnBlock(droppedBlock)
+
+			// User submits tx expiring at T+15s (still valid on the replacement T+6s branch!).
+			txPending := makeTxWithExpiration(11, 200, baseMs+15_000)
+			if err := pool.Add(txPending); err != nil {
+				t.Fatalf("Add txPending: %v", err)
+			}
+
+			// Replacement longer canonical branch: #100' at T+3s, #101' at T+6s.
+			b100 := types.NewBlockFromPB(&corepb.Block{
+				BlockHeader: &corepb.BlockHeader{
+					RawData: &corepb.BlockHeaderRaw{
+						Number:    100,
+						Timestamp: baseMs + 3_000,
+					},
+				},
+			})
+			b101 := types.NewBlockFromPB(&corepb.Block{
+				BlockHeader: &corepb.BlockHeader{
+					RawData: &corepb.BlockHeaderRaw{
+						Number:     101,
+						Timestamp:  baseMs + 6_000,
+						ParentHash: b100.Hash().Bytes(),
+					},
+				},
+			})
+
+			// Simulate switchFork hook sequence: OnBlock(applied...) then ReorgRePush.
+			pool.OnBlock(b100)
+			pool.OnBlock(b101)
+			if pool.Get(txPending.Hash()) == nil {
+				t.Fatal("txPending (exp T+15s) was falsely evicted during OnBlock on replacement T+6s branch")
+			}
+
+			reAdded := pool.ReorgRePush([]*types.Block{droppedBlock}, []*types.Block{b100, b101}, nil)
+			if withDroppedTx && reAdded != 1 {
+				t.Fatalf("ReorgRePush reAdded = %d, want 1", reAdded)
+			}
+			if evicted := pool.PruneExpired(baseMs + 6_000); evicted != 0 {
+				t.Fatalf("PruneExpired(T+6s) falsely evicted %d txs", evicted)
+			}
+			if pool.Get(txPending.Hash()) == nil {
+				t.Fatal("txPending missing after reorg + PruneExpired")
+			}
+			if withDroppedTx && pool.Get(droppedOnly.Hash()) == nil {
+				t.Fatal("droppedOnly (exp T+15s) missing after ReorgRePush")
+			}
+		})
+	}
+
+	// Direct ReorgRePush (without prior OnBlock on applied) + ResetHeadTime path.
+	t.Run("direct_reorg_repush_and_reset_head_time", func(t *testing.T) {
+		pool := New()
+		pool.nowFunc = func() time.Time { return now }
+		dropped := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 50, Timestamp: baseMs + 18_000}},
+		})
+		applied := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 50, Timestamp: baseMs + 6_000}},
+		})
+		pool.OnBlock(dropped)
+		tx := makeTxWithExpiration(12, 300, baseMs+15_000)
+		if err := pool.Add(tx); err != nil {
+			t.Fatal(err)
+		}
+		// Zero candidates in dropped; ReorgRePush must STILL reset head time to T+6s.
+		_ = pool.ReorgRePush([]*types.Block{dropped}, []*types.Block{applied}, nil)
+		if evicted := pool.PruneExpired(baseMs + 6_000); evicted != 0 {
+			t.Fatalf("PruneExpired evicted %d after direct ReorgRePush, want 0", evicted)
+		}
+		if pool.Get(tx.Hash()) == nil {
+			t.Fatal("tx evicted despite ReorgRePush resetting head time")
+		}
+		// Explicit ResetHeadTime also lowers clock cleanly.
+		pool.PruneExpired(baseMs + 25_000) // advances lastHeadTimeMs, evicts tx
+		tx2 := makeTxWithExpiration(13, 400, baseMs+15_000)
+		if err := pool.Add(tx2); err != nil {
+			t.Fatal(err)
+		}
+		pool.ResetHeadTime(baseMs + 6_000)
+		if evicted := pool.PruneExpired(baseMs + 6_000); evicted != 0 {
+			t.Fatalf("PruneExpired after ResetHeadTime evicted %d, want 0", evicted)
+		}
+		if pool.Get(tx2.Hash()) == nil {
+			t.Fatal("tx2 missing after ResetHeadTime")
+		}
+	})
+
+	// Delayed async ReorgRePush after block N+1 already arrived must not regress head time.
+	t.Run("delayed_reorg_repush_does_not_regress_newer_head", func(t *testing.T) {
+		pool := New()
+		pool.nowFunc = func() time.Time { return now }
+		dropped := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 100, Timestamp: baseMs + 18_000}},
+		})
+		b100 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 100, Timestamp: baseMs + 3_000}},
+		})
+		b101 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 101, Timestamp: baseMs + 6_000, ParentHash: b100.Hash().Bytes()}},
+		})
+		b102 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 102, Timestamp: baseMs + 9_000, ParentHash: b101.Hash().Bytes()}},
+		})
+		pool.OnBlock(dropped)
+		pool.OnBlock(b100)
+		pool.OnBlock(b101)
+		pool.OnBlock(b102) // newer canonical block arrived before async ReorgRePush ran
+		_ = pool.ReorgRePush([]*types.Block{dropped}, []*types.Block{b100, b101}, nil)
+		// Tx expiring at T+8s must still be evicted since canonical head is at T+9s (b102).
+		txExp8 := makeTxWithExpiration(14, 500, baseMs+8_000)
+		if err := pool.Add(txExp8); err != nil {
+			t.Fatal(err)
+		}
+		if evicted := pool.PruneExpired(0); evicted != 1 {
+			t.Fatalf("delayed ReorgRePush regressed lastHeadTimeMs below b102 (T+9s): evicted=%d, want 1", evicted)
+		}
+	})
+}
+
+// TestTxPool_MaxBytesEnforcementAndAccounting verifies CHAIN-19:
+// aggregate byte cap enforcement, exact TotalBytes accounting across Add,
+// Remove, RemoveBatch, OnBlock, and expiration eviction, plus re-admission.
+func TestTxPool_MaxBytesEnforcementAndAccounting(t *testing.T) {
+	now := time.Unix(1_796_300_000, 0)
+	makeSizedTx := func(from byte, amount int64, padBytes int) *types.Transaction {
+		tx := makeTx(from, amount)
+		tx.Proto().RawData.Data = bytes.Repeat([]byte{from}, padBytes)
+		return types.NewTransactionFromPB(tx.Proto())
+	}
+
+	tx1 := makeSizedTx(1, 100, 400)
+	tx2 := makeSizedTx(2, 200, 400)
+	tx3 := makeSizedTx(3, 300, 400)
+	s1 := int64(proto.Size(tx1.Proto()))
+	s2 := int64(proto.Size(tx2.Proto()))
+	s3 := int64(proto.Size(tx3.Proto()))
+
+	// Cap allows any two of these ~450B txs, rejects a third.
+	pool := New(WithMaxBytes(s1 + s2 + 32))
+	pool.nowFunc = func() time.Time { return now }
+
+	if err := pool.Add(tx1); err != nil {
+		t.Fatalf("Add tx1: %v", err)
+	}
+	if err := pool.Add(tx2); err != nil {
+		t.Fatalf("Add tx2: %v", err)
+	}
+	if got := pool.TotalBytes(); got != s1+s2 {
+		t.Fatalf("TotalBytes = %d, want %d", got, s1+s2)
+	}
+	if err := pool.Add(tx3); err != ErrPoolFull {
+		t.Fatalf("Add tx3 over maxBytes = %v, want ErrPoolFull", err)
+	}
+
+	// Remove tx1 -> TotalBytes drops to s2 -> tx3 admitted.
+	pool.Remove(tx1.Hash())
+	if got := pool.TotalBytes(); got != s2 {
+		t.Fatalf("TotalBytes after Remove = %d, want %d", got, s2)
+	}
+	if err := pool.Add(tx3); err != nil {
+		t.Fatalf("Add tx3 after Remove: %v", err)
+	}
+	if got := pool.TotalBytes(); got != s2+s3 {
+		t.Fatalf("TotalBytes after tx3 = %d, want %d", got, s2+s3)
+	}
+
+	// OnBlock removes tx2 -> TotalBytes drops to s3.
+	blk := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 1, Timestamp: now.UnixMilli()}},
+		Transactions: []*corepb.Transaction{tx2.Proto()},
+	})
+	pool.OnBlock(blk)
+	if got := pool.TotalBytes(); got != s3 {
+		t.Fatalf("TotalBytes after OnBlock = %d, want %d", got, s3)
+	}
+
+	// RemoveBatch removes tx3 -> TotalBytes drops to 0.
+	pool.RemoveBatch([]tcommon.Hash{tx3.Hash()})
+	if got := pool.TotalBytes(); got != 0 {
+		t.Fatalf("TotalBytes after RemoveBatch = %d, want 0", got)
+	}
+
+	// Timeout eviction frees byte budget for on-demand re-admission.
+	tx4 := makeSizedTx(4, 400, 400)
+	tx5 := makeSizedTx(5, 500, 400)
+	tx6 := makeSizedTx(6, 600, 400)
+	if err := pool.Add(tx4); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Add(tx5); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Add(tx6); err != ErrPoolFull {
+		t.Fatalf("Add tx6 = %v, want ErrPoolFull", err)
+	}
+	now = now.Add(defaultPendingTimeout + 2*time.Second)
+	if err := pool.Add(tx6); err != nil {
+		t.Fatalf("Add tx6 after timeout sweep = %v, want nil", err)
+	}
+	if got, want := pool.TotalBytes(), int64(proto.Size(tx6.Proto())); got != want {
+		t.Fatalf("TotalBytes after eviction+readmit = %d, want %d", got, want)
 	}
 }

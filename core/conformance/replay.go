@@ -23,7 +23,8 @@ type ReplayConfig struct {
 	BlocksPath      string
 	OraclePath      string
 	AllowlistPath   string
-	GenesisTime     int64 // ms; forwarded to ProcessBlock
+	GenesisTime     int64        // ms; forwarded to ProcessBlock
+	GenesisHash     tcommon.Hash // optional; forwarded to ProcessBlock when non-zero (e.g. Nile fork gates)
 	ActiveWitnesses []tcommon.Address
 }
 
@@ -86,7 +87,13 @@ func ReplayRange(ctx context.Context, cfg ReplayConfig) (*Report, error) {
 
 		// validateEnvelope=false: conformance replay consumes pre-validated
 		// java-tron blocks; signatures have already been verified upstream.
-		if _, procErr := core.ProcessBlock(sdb, dp, blk, db, cfg.ActiveWitnesses, cfg.GenesisTime, false); procErr != nil {
+		var procErr error
+		if cfg.GenesisHash != (tcommon.Hash{}) {
+			_, procErr = core.ProcessBlock(sdb, dp, blk, db, cfg.ActiveWitnesses, cfg.GenesisTime, false, cfg.GenesisHash)
+		} else {
+			_, procErr = core.ProcessBlock(sdb, dp, blk, db, cfg.ActiveWitnesses, cfg.GenesisTime, false)
+		}
+		if procErr != nil {
 			div := &Divergence{
 				BlockNum:   blk.Number(),
 				FieldDiffs: []FieldDiff{{Field: "_processBlockError", Got: procErr.Error(), Want: "success"}},
@@ -151,6 +158,16 @@ func ReplayRange(ctx context.Context, cfg ReplayConfig) (*Report, error) {
 		return rep, nil
 	}
 
+	if extra, err := oracle.Next(); err != io.EOF {
+		if err != nil {
+			return nil, fmt.Errorf("read trailing oracle: %w", err)
+		}
+		return nil, fmt.Errorf("blocks stream ended early: unread oracle entry at block %d", extra.BlockNum)
+	}
+	if len(rep.BlockResults) == 0 {
+		return nil, fmt.Errorf("empty conformance range: zero blocks replayed")
+	}
+
 	rep.StaleAllowlistEntries = allowlist.Stale()
 	return rep, nil
 }
@@ -189,6 +206,9 @@ func (r *blockReader) Next() (*types.Block, error) {
 	}
 	buf := make([]byte, n)
 	if _, err := io.ReadFull(r.buf, buf); err != nil {
+		if err == io.EOF && n > 0 {
+			return nil, io.ErrUnexpectedEOF
+		}
 		return nil, err
 	}
 	return types.UnmarshalBlock(buf)
@@ -300,6 +320,7 @@ func diffC(got, want json.RawMessage) []FieldDiff {
 	var out []FieldDiff
 	out = append(out, diffSubtree("account", gotM["accounts"], wantM["accounts"])...)
 	out = append(out, diffMap("dp", gotM["dp"], wantM["dp"])...)
+	out = append(out, diffMap("dpStrings", gotM["dpStrings"], wantM["dpStrings"])...)
 	sort.Slice(out, func(i, j int) bool { return out[i].Field < out[j].Field })
 	return out
 }

@@ -946,8 +946,9 @@ type Buffer struct {
 	// maxInflight bounds how many layers may be in flight at once. Zero is
 	// treated as 1 (single-active, the default). BeginBlock panics past it,
 	// preserving the legacy double-Begin guard in the default configuration.
-	maxInflight   int
-	bufferedBytes atomic.Int64
+	maxInflight    int
+	committedBytes int64 // guarded by mu; exact sum of l.approxBytes for l in layers
+	bufferedBytes  atomic.Int64
 }
 
 // ReadSnapshot pins both halves of one logical Buffer view: the immutable
@@ -1718,12 +1719,8 @@ func (b *Buffer) publishReadViewLocked() {
 	b.readView.Store(view)
 	bufferedLayersGauge.Update(int64(len(b.layers)))
 	bufferedInflightGauge.Update(int64(len(b.inflight)))
-	var totalBytes int64
-	for _, l := range b.layers {
-		totalBytes += l.approxBytes.Load()
-	}
-	b.bufferedBytes.Store(totalBytes)
-	bufferedLayersBytesGauge.Update(totalBytes)
+	b.bufferedBytes.Store(b.committedBytes)
+	bufferedLayersBytesGauge.Update(b.committedBytes)
 }
 
 // BufferedLayersBytes returns the approximate heap byte size of all currently
@@ -2525,6 +2522,7 @@ func (b *Buffer) promoteOldestInflightLocked() {
 	}
 	l.state = layerCommitted
 	b.layers = append(b.layers, l)
+	b.committedBytes += l.approxBytes.Load()
 	b.buildNewestLayerBloomSegmentLocked()
 	b.publishReadViewLocked()
 }
@@ -2536,7 +2534,9 @@ func (b *Buffer) DiscardActive() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if n := len(b.inflight); n > 0 {
-		b.inflight[n-1].state = layerDetached
+		l := b.inflight[n-1]
+		l.state = layerDetached
+		b.invalidateLayerDurableWrites(l)
 		if n == 1 {
 			b.inflight = nil
 		} else {
@@ -2609,6 +2609,7 @@ func (b *Buffer) MarkInflightWritesDurable(h InflightHandle, keys ...[]byte) err
 }
 
 func markLayerWritesDurable(target *layer, cache *baseReadCache, keys ...[]byte) error {
+	versionAdvanced := false
 	for _, key := range keys {
 		k := string(key)
 		s := target.shardForString(k)
@@ -2625,12 +2626,19 @@ func markLayerWritesDurable(target *layer, cache *baseReadCache, keys ...[]byte)
 		s.durableWrites[k] = value
 		s.mu.Unlock()
 		// The caller invokes Mark*WritesDurable only after the out-of-band
-		// batch has committed. Treat that batch exactly like a successful
-		// canonical layer flush for cache-generation purposes. This must not be
-		// deferred to FlushUpTo: when several layers are coalesced,
-		// mergeLayers intentionally removes already-durable writes from its
-		// output map, so the flush observer cannot discover and promote them.
-		cache.setFlushedAt(k, value, layerShardIndexString(k))
+		// batch has committed. Advance the cache version once before promoting
+		// so version-pinned snapshots opened prior to this batch keep reading
+		// their pinned durable snapshot instead of observing newer values.
+		// Promotion must not be deferred to FlushUpTo: when several layers are
+		// coalesced, mergeLayers intentionally removes already-durable writes
+		// from its output map, so the flush observer cannot discover them.
+		if cache != nil {
+			if !versionAdvanced {
+				cache.advanceVersion()
+				versionAdvanced = true
+			}
+			cache.setFlushedAt(k, value, layerShardIndexString(k))
+		}
 	}
 	return nil
 }
@@ -2729,6 +2737,7 @@ func (b *Buffer) DiscardBlock(hash common.Hash) {
 	for _, l := range b.layers {
 		if l.blockHash == hash {
 			l.state = layerDetached
+			b.committedBytes -= l.approxBytes.Load()
 			b.invalidateLayerDurableWrites(l)
 			continue
 		}
@@ -2751,6 +2760,7 @@ func (b *Buffer) Discard() {
 		b.layers[i].state = layerDetached
 	}
 	b.layers = nil
+	b.committedBytes = 0
 	if b.baseReadCache != nil {
 		b.baseReadCache.clear()
 	}
@@ -3606,6 +3616,7 @@ func (b *Buffer) Flush(w ethdb.KeyValueWriter) error {
 		b.layers[i].state = layerDetached
 	}
 	b.layers = nil
+	b.committedBytes = 0
 	b.publishReadViewLocked()
 	return nil
 }
@@ -3743,9 +3754,11 @@ func (b *Buffer) dropFlushedPrefix(n int) {
 	}
 	for i := 0; i < n; i++ {
 		b.layers[i].state = layerDetached
+		b.committedBytes -= b.layers[i].approxBytes.Load()
 	}
 	if n == len(b.layers) {
 		b.layers = nil
+		b.committedBytes = 0
 	} else {
 		// Keep the suffix immutable and force the next append onto fresh storage,
 		// preserving any reader that still owns the pre-flush view.
