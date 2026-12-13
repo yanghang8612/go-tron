@@ -5,8 +5,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	ethcrypto "github.com/ethereum/go-ethereum/crypto"
@@ -84,7 +86,10 @@ type Client struct {
 	syncDelay    time.Duration
 	syncInterval time.Duration
 
-	deliveryMu sync.Mutex // serializes syncOnce provenance revalidation + onNodes delivery (lock order: deliveryMu -> mu; never held across DNS I/O)
+	deliveryMu        sync.Mutex    // coordinates fresh publication and syncOnce validate+onNodes delivery (lock order: deliveryMu -> mu; never held across DNS I/O)
+	deliveryGID       atomic.Uint64 // goroutine ID currently holding deliveryMu (0 when unlocked), allowing reentrant callbacks
+	beforeOnNodesHook func()        // optional test hook called under deliveryMu after final provenance validation and before onNodes
+	beforePublishHook func()        // optional test hook called right before lockDelivery in fresh tree publication
 
 	mu                 sync.Mutex
 	cache              map[string]Entry
@@ -299,6 +304,48 @@ func (c *Client) isActiveConfiguredChildLocked(canonKey string) bool {
 	return false
 }
 
+// currentGoroutineID parses the numeric goroutine ID from the first line of
+// runtime.Stack ("goroutine <id> ...") without heap allocation. Used solely
+// to detect reentrant deliveryMu acquisition from synchronous onNodes callbacks.
+func currentGoroutineID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	const prefix = "goroutine "
+	if n <= len(prefix) {
+		return 0
+	}
+	b := buf[len(prefix):n]
+	var id uint64
+	for i := 0; i < len(b); i++ {
+		ch := b[i]
+		if ch < '0' || ch > '9' {
+			if i == 0 {
+				return 0
+			}
+			return id
+		}
+		id = id*10 + uint64(ch-'0')
+	}
+	return id
+}
+
+// lockDelivery acquires deliveryMu unless the current goroutine already holds
+// it (so an onNodes callback synchronously calling SyncTree/syncOnce never
+// self-deadlocks, while other goroutines serialize fresh publication against
+// syncOnce validate+onNodes delivery). Always pair with `defer unlock()`.
+func (c *Client) lockDelivery() func() {
+	gid := currentGoroutineID()
+	if gid != 0 && c.deliveryGID.Load() == gid {
+		return func() {}
+	}
+	c.deliveryMu.Lock()
+	c.deliveryGID.Store(gid)
+	return func() {
+		c.deliveryGID.Store(0)
+		c.deliveryMu.Unlock()
+	}
+}
+
 // pruneSeqWatermarksLocked strictly bounds c.seqWatermarks to limit using the
 // client's latest generation while preserving active linked children of
 // configured roots across multi-root rotations:
@@ -306,8 +353,14 @@ func (c *Client) isActiveConfiguredChildLocked(canonKey string) bool {
 //  2. Oldest entry not in activeRootChildren (bounds overlapping non-configured syncs)
 //  3. Oldest entry overall (defensive cap)
 func (c *Client) pruneSeqWatermarksLocked(latestGen uint64) {
-	limit := c.seqWatermarkLimitLocked()
-	if len(c.seqWatermarks) <= limit {
+	c.evictSeqWatermarksToLocked(latestGen, c.seqWatermarkLimitLocked())
+}
+
+func (c *Client) evictSeqWatermarksToLocked(latestGen uint64, targetCap int) {
+	if targetCap < 0 {
+		targetCap = 0
+	}
+	if len(c.seqWatermarks) <= targetCap {
 		return
 	}
 	pick := func(allowActiveChild, allowLatestGen bool) (string, bool) {
@@ -329,7 +382,7 @@ func (c *Client) pruneSeqWatermarksLocked(latestGen uint64) {
 		}
 		return oldestKey, found
 	}
-	for len(c.seqWatermarks) > limit {
+	for len(c.seqWatermarks) > targetCap {
 		if key, ok := pick(false, false); ok {
 			delete(c.seqWatermarks, key)
 			continue
@@ -458,6 +511,7 @@ func uniqueChildCanonKeys(links []*LinkEntry) []string {
 func (c *Client) commitRootEdgesLocked(rootKey string, edges *rootEdgeTracker) map[string]struct{} {
 	const maxCarriedPerRoot = maxTreesPerSync - 1
 	prevEdges := c.activeRootEdges[rootKey]
+	prevChildren := c.activeRootChildren[rootKey]
 	newEdges := make(map[string][]string)
 	newChildren := make(map[string]struct{})
 
@@ -469,6 +523,33 @@ func (c *Client) commitRootEdgesLocked(rootKey string, edges *rootEdgeTracker) m
 	visited := map[string]struct{}{rootKey: {}}
 	carriedCount := 0
 
+	// tryAddChild adds kid to the BFS graph, charging the unique carry budget
+	// at most once per unique previously verified unreached non-root descendant.
+	tryAddChild := func(kid string, nextDepth int, allowCarry bool) bool {
+		if _, seen := visited[kid]; seen {
+			return true
+		}
+		_, isRoot := c.configuredRoots[kid]
+		_, wasReached := edges.reached[kid]
+		if !wasReached {
+			if !allowCarry {
+				return false
+			}
+			if !isRoot {
+				if carriedCount >= maxCarriedPerRoot {
+					return false
+				}
+				carriedCount++
+			}
+		}
+		visited[kid] = struct{}{}
+		if !isRoot {
+			newChildren[kid] = struct{}{}
+		}
+		queue = append(queue, bfsItem{key: kid, depth: nextDepth})
+		return true
+	}
+
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
@@ -476,20 +557,31 @@ func (c *Client) commitRootEdgesLocked(rootKey string, edges *rootEdgeTracker) m
 			continue
 		}
 		if resolvedKids, isResolved := edges.resolvedEdges[cur.key]; isResolved {
+			var prevEdgeSet map[string]struct{}
+			if pe := prevEdges[cur.key]; len(pe) > 0 {
+				prevEdgeSet = make(map[string]struct{}, len(pe))
+				for _, pk := range pe {
+					prevEdgeSet[pk] = struct{}{}
+				}
+			}
 			var kept []string
 			for _, kid := range resolvedKids {
-				if _, wasReached := edges.reached[kid]; !wasReached {
+				_, wasReached := edges.reached[kid]
+				wasPreviouslyVerified := false
+				if !wasReached {
+					if _, inPrevEdge := prevEdgeSet[kid]; inPrevEdge {
+						wasPreviouslyVerified = true
+					} else if _, inPrevChild := prevChildren[kid]; inPrevChild {
+						wasPreviouslyVerified = true
+					}
+				}
+				if !wasReached && !wasPreviouslyVerified {
+					continue
+				}
+				if !tryAddChild(kid, cur.depth+1, wasPreviouslyVerified) {
 					continue
 				}
 				kept = append(kept, kid)
-				if _, seen := visited[kid]; seen {
-					continue
-				}
-				visited[kid] = struct{}{}
-				if _, isRoot := c.configuredRoots[kid]; !isRoot {
-					newChildren[kid] = struct{}{}
-				}
-				queue = append(queue, bfsItem{key: kid, depth: cur.depth + 1})
 			}
 			if len(kept) > 0 {
 				newEdges[cur.key] = kept
@@ -499,7 +591,8 @@ func (c *Client) commitRootEdgesLocked(rootKey string, edges *rootEdgeTracker) m
 
 		// Reached node that failed transiently, had linksTruncated, or is a
 		// carried-over ancestor: combine any newly discovered partial edges
-		// with previously verified edges, bounded by maxCarriedPerRoot.
+		// with previously verified edges, charging maxCarriedPerRoot once per
+		// unique unreached descendant.
 		var candidates []string
 		seenCand := make(map[string]struct{})
 		for _, kid := range edges.partialEdges[cur.key] {
@@ -519,22 +612,10 @@ func (c *Client) commitRootEdgesLocked(rootKey string, edges *rootEdgeTracker) m
 		}
 		var kept []string
 		for _, kid := range candidates {
-			_, wasReached := edges.reached[kid]
-			if !wasReached {
-				if carriedCount >= maxCarriedPerRoot {
-					continue
-				}
-				carriedCount++
-			}
-			kept = append(kept, kid)
-			if _, seen := visited[kid]; seen {
+			if !tryAddChild(kid, cur.depth+1, true) {
 				continue
 			}
-			visited[kid] = struct{}{}
-			if _, isRoot := c.configuredRoots[kid]; !isRoot {
-				newChildren[kid] = struct{}{}
-			}
-			queue = append(queue, bfsItem{key: kid, depth: cur.depth + 1})
+			kept = append(kept, kid)
 		}
 		if len(kept) > 0 {
 			newEdges[cur.key] = kept
@@ -636,34 +717,41 @@ func (c *Client) syncOnce() {
 	if baseCtx.Err() != nil || len(results) == 0 {
 		return
 	}
-	// Serialize final provenance validation with onNodes delivery (lock order:
-	// deliveryMu -> mu; never held across DNS I/O) so concurrent refreshes
-	// cannot deliver superseded addresses out of order.
-	c.deliveryMu.Lock()
-	seen := make(map[string]struct{})
-	var addrs []string
-	c.mu.Lock()
-	for _, res := range results {
-		if c.validateProvenanceLocked(res.provenance) != nil {
-			continue
-		}
-		for _, n := range res.nodes {
-			addr := n.Addr(c.enableIPv6)
-			if addr == "" {
+	// Serialize final provenance validation + onNodes delivery against fresh
+	// publication (lock order: deliveryMu -> mu; reentrant on same goroutine;
+	// never held across DNS I/O) so concurrent refreshes cannot publish ahead
+	// of or out of order with onNodes.
+	func() {
+		unlockDelivery := c.lockDelivery()
+		defer unlockDelivery()
+
+		seen := make(map[string]struct{})
+		var addrs []string
+		c.mu.Lock()
+		for _, res := range results {
+			if c.validateProvenanceLocked(res.provenance) != nil {
 				continue
 			}
-			if _, ok := seen[addr]; ok {
-				continue
+			for _, n := range res.nodes {
+				addr := n.Addr(c.enableIPv6)
+				if addr == "" {
+					continue
+				}
+				if _, ok := seen[addr]; ok {
+					continue
+				}
+				seen[addr] = struct{}{}
+				addrs = append(addrs, addr)
 			}
-			seen[addr] = struct{}{}
-			addrs = append(addrs, addr)
 		}
-	}
-	c.mu.Unlock()
-	if baseCtx.Err() == nil && len(addrs) > 0 && c.onNodes != nil {
-		c.onNodes(addrs)
-	}
-	c.deliveryMu.Unlock()
+		c.mu.Unlock()
+		if hook := c.beforeOnNodesHook; hook != nil {
+			hook()
+		}
+		if baseCtx.Err() == nil && len(addrs) > 0 && c.onNodes != nil {
+			c.onNodes(addrs)
+		}
+	}()
 }
 
 func canonicalTreeKey(link *LinkEntry) string {
@@ -715,8 +803,10 @@ func (c *Client) syncTreeWithGen(ctx context.Context, treeURL string, gen uint64
 	if rootKey != "" {
 		newChildren := c.commitRootEdgesLocked(rootKey, edges)
 		// Restore watermarks for any newly committed active children whose
-		// staged watermark was evicted during overlapping rotations, using
-		// pinned/known monotonic max sequence before running final prune.
+		// staged watermark was evicted during overlapping rotations, evicting
+		// an unprotected entry before each new insert so len(c.seqWatermarks)
+		// never even momentarily exceeds seqWatermarkLimitLocked().
+		limit := c.seqWatermarkLimitLocked()
 		for _, ref := range provenance {
 			if _, isActive := newChildren[ref.canonKey]; !isActive {
 				continue
@@ -724,6 +814,9 @@ func (c *Client) syncTreeWithGen(ctx context.Context, treeURL string, gen uint64
 			seq := ref.seq
 			if curMin, haveMin := c.minSeqLocked(ref.canonKey); haveMin && curMin > seq {
 				seq = curMin
+			}
+			if _, exists := c.seqWatermarks[ref.canonKey]; !exists && limit > 0 {
+				c.evictSeqWatermarksToLocked(c.syncGen, limit-1)
 			}
 			c.setSeqWatermarkNoPruneLocked(ref.canonKey, seq, gen)
 		}
@@ -836,66 +929,78 @@ func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth in
 	publishLinks := links
 	linksComplete := !linksTruncated
 
-	c.mu.Lock()
-	if err := c.validateProvenanceLocked(*provenance); err != nil {
-		c.mu.Unlock()
-		return err
-	}
-	minSeq, haveMinSeq = c.minSeqLocked(canonKey)
-	if haveMinSeq && root.Seq < minSeq {
-		c.mu.Unlock()
-		return fmt.Errorf("dns: root seq rollback at %q: got %d < last %d", link.Domain, root.Seq, minSeq)
-	}
-	if c.treeState == nil {
-		c.treeState = make(map[string]cachedTreeSnapshot)
-	}
-	c.pinKeyLocked(pins, canonKey)
-	c.recordWatermarkLocked(canonKey, root.Seq, gen)
+	var pubErr error
+	func() {
+		if hook := c.beforePublishHook; hook != nil {
+			hook()
+		}
+		unlockDelivery := c.lockDelivery()
+		defer unlockDelivery()
+		c.mu.Lock()
+		defer c.mu.Unlock()
 
-	existing, hadExisting := c.treeState[canonKey]
-	if !hadExisting {
-		for len(c.treeState) >= maxTreeStateEntries {
-			if !c.evictOneTreeStateLocked(c.syncGen) {
-				break
+		if err := c.validateProvenanceLocked(*provenance); err != nil {
+			pubErr = err
+			return
+		}
+		minSeq, haveMinSeq = c.minSeqLocked(canonKey)
+		if haveMinSeq && root.Seq < minSeq {
+			pubErr = fmt.Errorf("dns: root seq rollback at %q: got %d < last %d", link.Domain, root.Seq, minSeq)
+			return
+		}
+		if c.treeState == nil {
+			c.treeState = make(map[string]cachedTreeSnapshot)
+		}
+		c.pinKeyLocked(pins, canonKey)
+		c.recordWatermarkLocked(canonKey, root.Seq, gen)
+
+		existing, hadExisting := c.treeState[canonKey]
+		if !hadExisting {
+			for len(c.treeState) >= maxTreeStateEntries {
+				if !c.evictOneTreeStateLocked(c.syncGen) {
+					break
+				}
 			}
 		}
-	}
-	lastSeen := gen
-	if hadExisting && existing.lastSeen > lastSeen {
-		lastSeen = existing.lastSeen
-	}
-	staleSnapshot := c.syncGen > lastSeen && c.syncGen-lastSeen >= treeSnapshotRetainGens
-	switch {
-	case hadExisting && existing.seq == root.Seq && !existing.incomplete && truncated:
-		existing.lastSeen = lastSeen
-		if staleSnapshot {
-			existing.nodes = nil
-			existing.links = nil
-			existing.incomplete = true
-		} else {
-			publishNodes = existing.nodes
-			publishLinks = existing.links
-			linksComplete = true
+		lastSeen := gen
+		if hadExisting && existing.lastSeen > lastSeen {
+			lastSeen = existing.lastSeen
 		}
-		c.treeState[canonKey] = existing
-	case truncated || staleSnapshot:
-		// Track root.Seq for rollback protection without freezing a truncated
-		// or already-stale snapshot payload into treeState.
-		c.treeState[canonKey] = cachedTreeSnapshot{
-			seq:        root.Seq,
-			incomplete: true,
-			lastSeen:   lastSeen,
+		staleSnapshot := c.syncGen > lastSeen && c.syncGen-lastSeen >= treeSnapshotRetainGens
+		switch {
+		case hadExisting && existing.seq == root.Seq && !existing.incomplete && truncated:
+			existing.lastSeen = lastSeen
+			if staleSnapshot {
+				existing.nodes = nil
+				existing.links = nil
+				existing.incomplete = true
+			} else {
+				publishNodes = existing.nodes
+				publishLinks = existing.links
+				linksComplete = true
+			}
+			c.treeState[canonKey] = existing
+		case truncated || staleSnapshot:
+			// Track root.Seq for rollback protection without freezing a truncated
+			// or already-stale snapshot payload into treeState.
+			c.treeState[canonKey] = cachedTreeSnapshot{
+				seq:        root.Seq,
+				incomplete: true,
+				lastSeen:   lastSeen,
+			}
+		default:
+			c.treeState[canonKey] = cachedTreeSnapshot{
+				seq:        root.Seq,
+				nodes:      append([]DNSNode(nil), nodes...),
+				links:      append([]*LinkEntry(nil), links...),
+				incomplete: false,
+				lastSeen:   lastSeen,
+			}
 		}
-	default:
-		c.treeState[canonKey] = cachedTreeSnapshot{
-			seq:        root.Seq,
-			nodes:      append([]DNSNode(nil), nodes...),
-			links:      append([]*LinkEntry(nil), links...),
-			incomplete: false,
-			lastSeen:   lastSeen,
-		}
+	}()
+	if pubErr != nil {
+		return pubErr
 	}
-	c.mu.Unlock()
 
 	if edges != nil {
 		if linksComplete {

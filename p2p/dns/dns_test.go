@@ -2128,7 +2128,27 @@ func TestDNSClientPartialTraversalPreservesGrandchildRollbackProtection(t *testi
 	attachLinks(roots[1], newR1, 11)
 	attachLinks(roots[2], newR2, 11)
 
+	deliveredMu.Lock()
+	lastDelivered = nil
+	deliveredMu.Unlock()
 	client.syncOnce()
+
+	deliveredMu.Lock()
+	gen2Set := make(map[string]struct{}, len(lastDelivered))
+	for _, addr := range lastDelivered {
+		gen2Set[addr] = struct{}{}
+	}
+	deliveredMu.Unlock()
+	for i, ch := range newR1 {
+		if _, ok := gen2Set[ch.ip+":18888"]; !ok {
+			t.Fatalf("gen2 syncOnce did not deliver newR1[%d] (%s:18888)", i, ch.ip)
+		}
+	}
+	for i, ch := range newR2 {
+		if _, ok := gen2Set[ch.ip+":18888"]; !ok {
+			t.Fatalf("gen2 syncOnce did not deliver newR2[%d] (%s:18888)", i, ch.ip)
+		}
+	}
 
 	client.mu.Lock()
 	_, gProtected := client.activeRootChildren[roots[0].key][grandchildG.key]
@@ -2155,13 +2175,17 @@ func TestDNSClientPartialTraversalPreservesGrandchildRollbackProtection(t *testi
 	client.syncOnce()
 
 	deliveredMu.Lock()
+	gen3Set := make(map[string]struct{}, len(lastDelivered))
 	for _, addr := range lastDelivered {
-		if addr == poisonIP+":18888" {
-			deliveredMu.Unlock()
-			t.Fatalf("gen3 syncOnce accepted rolled-back grandchild G@49 (%s)", addr)
-		}
+		gen3Set[addr] = struct{}{}
 	}
 	deliveredMu.Unlock()
+	if _, ok := gen3Set[intermP.ip+":18888"]; !ok {
+		t.Fatalf("gen3 syncOnce did not deliver recovered intermediate P (%s:18888)", intermP.ip)
+	}
+	if _, poisoned := gen3Set[poisonIP+":18888"]; poisoned {
+		t.Fatalf("gen3 syncOnce accepted rolled-back grandchild G@49 (%s:18888)", poisonIP)
+	}
 	if _, err := client.SyncTree(context.Background(), grandchildG.url); err == nil {
 		t.Fatal("expected direct SyncTree on recovered grandchild G to reject seq=49 < 50")
 	}
@@ -2299,18 +2323,41 @@ func TestDNSClientOverlappingConfiguredRootRotationsPreserveAllWatermarks(t *tes
 	}
 
 	// Confirm genuine eviction pressure evicted some of A's un-committed staged
-	// children from seqWatermarks while A was paused (and pinnedSeq kept them pinned).
+	// children from seqWatermarks while A was paused, AND verify pinnedSeq
+	// preserves seq=50 and rejects a mid-pause seq=49 rollback on an evicted child.
 	client.mu.Lock()
 	evictedMidPause := 0
+	var evictedSample *treeSpec
 	for i := 0; i < 30; i++ {
 		if _, inWM := client.seqWatermarks[childrenA[i].key]; !inWM {
 			evictedMidPause++
+			if evictedSample == nil {
+				ch := childrenA[i]
+				evictedSample = &ch
+			}
+			pe := client.pinnedSeq[childrenA[i].key]
+			if pe == nil || !pe.hasSeq || pe.seq != 50 {
+				client.mu.Unlock()
+				t.Fatalf("mid-pause evicted child %d missing pinnedSeq=50: %+v", i, pe)
+			}
 		}
 	}
 	client.mu.Unlock()
-	if evictedMidPause == 0 {
+	if evictedMidPause == 0 || evictedSample == nil {
 		t.Fatal("expected B/C rotations to evict some of A's staged children mid-pause to exercise restoration")
 	}
+
+	// Mid-pause rollback check on the evicted child (pinned solely via pinnedSeq):
+	res.mu.Lock()
+	savedSampleRoot := res.records[evictedSample.domain]
+	res.records[evictedSample.domain] = []string{makeSignedRootRecord(t, evictedSample.priv, evictedSample.nodesHash, emptyHash, 49)}
+	res.mu.Unlock()
+	if _, err := client.SyncTree(context.Background(), evictedSample.url); err == nil {
+		t.Fatal("expected mid-pause rollback seq=49 < 50 on evicted staged child to be rejected via pinnedSeq")
+	}
+	res.mu.Lock()
+	res.records[evictedSample.domain] = savedSampleRoot
+	res.mu.Unlock()
 
 	// Release A to complete child 31 and commit R0's active set.
 	unblockA()
@@ -2669,5 +2716,591 @@ func TestDNSClientSupersededProvenanceRejectedAfterFullEvictionPressure(t *testi
 	})
 	t.Run("syncOnce_paused_in_linked_child_after_eviction", func(t *testing.T) {
 		runLinkedChildEvictionCase(t, true)
+	})
+}
+
+// NET-36 (Round-6 Finding #1a): Multiple failing intermediate parents sharing
+// previously verified descendants must charge the 31-descendant carry budget
+// only once per unique descendant (never dropping any unique shared descendant).
+func TestDNSClientSharedDescendantsChargeUniqueCarryBudget(t *testing.T) {
+	emptyBranch := BranchPrefix
+	emptyHash := EntryHash(emptyBranch)
+	res := make(mockTXTResolver)
+
+	type treeSpec struct {
+		priv      *ecdsa.PrivateKey
+		domain    string
+		url       string
+		key       string
+		nodesHash string
+	}
+	makeTree := func(domain, ip string, seq int32) treeSpec {
+		priv, err := ethcrypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		url := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&priv.PublicKey)) + "@" + domain
+		l, _ := ParseLinkEntry(url)
+		nodesRec := makeNodesRecord(t, &corepb.Endpoint{Address: []byte(ip), Port: 18888, NodeId: make([]byte, 64)})
+		nodesHash := EntryHash(nodesRec)
+		res[nodesHash+"."+domain] = []string{nodesRec}
+		res[emptyHash+"."+domain] = []string{emptyBranch}
+		res[domain] = []string{makeSignedRootRecord(t, priv, nodesHash, emptyHash, seq)}
+		return treeSpec{priv: priv, domain: domain, url: url, key: canonicalTreeKey(l), nodesHash: nodesHash}
+	}
+	attachLinks := func(parent treeSpec, children []treeSpec, seq int32) {
+		var hashes []string
+		for _, ch := range children {
+			lh := EntryHash(ch.url)
+			res[lh+"."+parent.domain] = []string{ch.url}
+			hashes = append(hashes, lh)
+		}
+		lBranch := BranchPrefix + strings.Join(hashes, ",")
+		lBranchHash := EntryHash(lBranch)
+		res[lBranchHash+"."+parent.domain] = []string{lBranch}
+		res[parent.domain] = []string{makeSignedRootRecord(t, parent.priv, parent.nodesHash, lBranchHash, seq)}
+	}
+
+	// Build 13 unique grandchildren (10 shared by all 4 parents + 3 extra on parent 3 = 43 edges > 31 carry cap).
+	gPool := make([]treeSpec, 13)
+	for i := range gPool {
+		gPool[i] = makeTree(fmt.Sprintf("shared-g-%02d.trondisco.test", i), fmt.Sprintf("198.51.180.%d", i+1), 50)
+	}
+	parents := make([]treeSpec, 4)
+	for i := range parents {
+		parents[i] = makeTree(fmt.Sprintf("shared-p-%02d.trondisco.test", i), fmt.Sprintf("198.51.181.%d", i+1), 50)
+		if i < 3 {
+			attachLinks(parents[i], gPool[:10], 50)
+		} else {
+			attachLinks(parents[i], gPool[:13], 50)
+		}
+	}
+
+	var roots [3]treeSpec
+	var rootURLs []string
+	for r := 0; r < 3; r++ {
+		roots[r] = makeTree(fmt.Sprintf("shared-root-%d.trondisco.test", r), fmt.Sprintf("198.51.182.%d", r+1), 10)
+		rootURLs = append(rootURLs, roots[r].url)
+	}
+	attachLinks(roots[0], parents, 10)
+	for r := 1; r <= 2; r++ {
+		kids := make([]treeSpec, 31)
+		for k := range kids {
+			kids[k] = makeTree(fmt.Sprintf("shared-g1-r%d-c%02d.trondisco.test", r, k), fmt.Sprintf("198.51.%d.%d", 183+r, k+1), 50)
+		}
+		attachLinks(roots[r], kids, 10)
+	}
+
+	client := NewClient(rootURLs, false, nil)
+	client.resolver = res
+	client.syncOnce()
+
+	// Gen 2: all 4 intermediate parents P0..P3 fail transiently while R1 & R2 rotate 62 fresh children.
+	for _, p := range parents {
+		delete(res, p.domain)
+	}
+	for r := 1; r <= 2; r++ {
+		kids := make([]treeSpec, 31)
+		for k := range kids {
+			kids[k] = makeTree(fmt.Sprintf("shared-g2-r%d-c%02d.trondisco.test", r, k), fmt.Sprintf("198.51.%d.%d", 186+r, k+1), 50)
+		}
+		attachLinks(roots[r], kids, 11)
+	}
+	client.syncOnce()
+
+	client.mu.Lock()
+	for i, g := range gPool {
+		if _, ok := client.activeRootChildren[roots[0].key][g.key]; !ok {
+			client.mu.Unlock()
+			t.Fatalf("shared grandchild %d (%s) dropped from activeRootChildren[R0] due to duplicate carry count", i, g.domain)
+		}
+		if wm, ok := client.seqWatermarks[g.key]; !ok || wm.seq != 50 {
+			client.mu.Unlock()
+			t.Fatalf("shared grandchild %d lost seq=50 watermark: ok=%v seq=%d", i, ok, wm.seq)
+		}
+	}
+	client.mu.Unlock()
+
+	// Verify the last extra grandchild G12 (reached only after 30 duplicate edges!) rejects rollback seq=49.
+	g12 := gPool[12]
+	res[g12.domain] = []string{makeSignedRootRecord(t, g12.priv, g12.nodesHash, emptyHash, 49)}
+	if _, err := client.SyncTree(context.Background(), g12.url); err == nil {
+		t.Fatal("expected shared grandchild G12 to reject rollback seq=49 < 50")
+	}
+}
+
+// NET-36 (Round-6 Finding #1b): Truncated links subtree (linksTruncated == true)
+// must preserve previously verified unreached children via partialEdges + prevEdges
+// carry-over across intervening rotation pressure.
+func TestDNSClientTruncatedLinksSubtreePreservesUnreachedChildren(t *testing.T) {
+	emptyBranch := BranchPrefix
+	emptyHash := EntryHash(emptyBranch)
+	res := make(mockTXTResolver)
+
+	type treeSpec struct {
+		priv      *ecdsa.PrivateKey
+		domain    string
+		url       string
+		key       string
+		nodesHash string
+	}
+	makeTree := func(domain, ip string, seq int32) treeSpec {
+		priv, err := ethcrypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		url := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&priv.PublicKey)) + "@" + domain
+		l, _ := ParseLinkEntry(url)
+		nodesRec := makeNodesRecord(t, &corepb.Endpoint{Address: []byte(ip), Port: 18888, NodeId: make([]byte, 64)})
+		nodesHash := EntryHash(nodesRec)
+		res[nodesHash+"."+domain] = []string{nodesRec}
+		res[emptyHash+"."+domain] = []string{emptyBranch}
+		res[domain] = []string{makeSignedRootRecord(t, priv, nodesHash, emptyHash, seq)}
+		return treeSpec{priv: priv, domain: domain, url: url, key: canonicalTreeKey(l), nodesHash: nodesHash}
+	}
+	attachLinks := func(parent treeSpec, children []treeSpec, seq int32) {
+		var hashes []string
+		for _, ch := range children {
+			lh := EntryHash(ch.url)
+			res[lh+"."+parent.domain] = []string{ch.url}
+			hashes = append(hashes, lh)
+		}
+		lBranch := BranchPrefix + strings.Join(hashes, ",")
+		lBranchHash := EntryHash(lBranch)
+		res[lBranchHash+"."+parent.domain] = []string{lBranch}
+		res[parent.domain] = []string{makeSignedRootRecord(t, parent.priv, parent.nodesHash, lBranchHash, seq)}
+	}
+
+	// Gen 1: 3 configured roots, R0 has verified children [cKeep, cUnreached] at seq=50.
+	cPool := []treeSpec{
+		makeTree("trunclink-c0.trondisco.test", "198.51.190.1", 50),
+		makeTree("trunclink-c1.trondisco.test", "198.51.190.2", 50),
+	}
+	sort.Slice(cPool, func(i, j int) bool { return cPool[i].key < cPool[j].key })
+	cUnreached := cPool[0] // lexically smallest!
+	cKeep := cPool[1]
+
+	var roots [3]treeSpec
+	var rootURLs []string
+	for r := 0; r < 3; r++ {
+		roots[r] = makeTree(fmt.Sprintf("trunclink-root-%d.trondisco.test", r), fmt.Sprintf("198.51.191.%d", r+1), 10)
+		rootURLs = append(rootURLs, roots[r].url)
+	}
+	attachLinks(roots[0], []treeSpec{cKeep, cUnreached}, 10)
+	for r := 1; r <= 2; r++ {
+		kids := make([]treeSpec, 31)
+		for k := range kids {
+			kids[k] = makeTree(fmt.Sprintf("trunclink-g1-r%d-c%02d.trondisco.test", r, k), fmt.Sprintf("198.51.%d.%d", 192+r, k+1), 50)
+		}
+		attachLinks(roots[r], kids, 10)
+	}
+
+	client := NewClient(rootURLs, false, nil)
+	client.resolver = res
+	client.syncOnce()
+
+	// Gen 2: R0's LRoot becomes a >1024-entry link subtree (1 top + 65 mid + 1105 leaf links = 1171 > maxSubtreeVisits)
+	// with cKeep first and cUnreached at the very end (past the 1024-visit truncation limit!).
+	var midHashes []string
+	cKeepHash := EntryHash(cKeep.url)
+	res[cKeepHash+"."+roots[0].domain] = []string{cKeep.url}
+	cUnreachedHash := EntryHash(cUnreached.url)
+	res[cUnreachedHash+"."+roots[0].domain] = []string{cUnreached.url}
+	dummyPriv, err := ethcrypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dummyPub := b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&dummyPriv.PublicKey))
+	linkIdx := 0
+	for m := 0; m < 65; m++ {
+		var leafHashes []string
+		for l := 0; l < 17; l++ {
+			linkIdx++
+			if m == 0 && l == 0 {
+				leafHashes = append(leafHashes, cKeepHash)
+				continue
+			}
+			if m == 64 && l == 16 {
+				leafHashes = append(leafHashes, cUnreachedHash)
+				continue
+			}
+			dURL := fmt.Sprintf("%s%s@dummy-%04d.trondisco.test", LinkPrefix, dummyPub, linkIdx)
+			dh := EntryHash(dURL)
+			res[dh+"."+roots[0].domain] = []string{dURL}
+			leafHashes = append(leafHashes, dh)
+		}
+		midRec := BranchPrefix + strings.Join(leafHashes, ",")
+		midHash := EntryHash(midRec)
+		res[midHash+"."+roots[0].domain] = []string{midRec}
+		midHashes = append(midHashes, midHash)
+	}
+	topLRec := BranchPrefix + strings.Join(midHashes, ",")
+	topLHash := EntryHash(topLRec)
+	res[topLHash+"."+roots[0].domain] = []string{topLRec}
+	res[roots[0].domain] = []string{makeSignedRootRecord(t, roots[0].priv, roots[0].nodesHash, topLHash, 11)}
+
+	// Rotate R1 and R2 to 62 fresh children on Gen 2 as well.
+	for r := 1; r <= 2; r++ {
+		kids := make([]treeSpec, 31)
+		for k := range kids {
+			kids[k] = makeTree(fmt.Sprintf("trunclink-g2-r%d-c%02d.trondisco.test", r, k), fmt.Sprintf("198.51.%d.%d", 195+r, k+1), 50)
+		}
+		attachLinks(roots[r], kids, 11)
+	}
+	client.syncOnce()
+
+	client.mu.Lock()
+	r0Snap := client.treeState[roots[0].key]
+	_, unreachedProtected := client.activeRootChildren[roots[0].key][cUnreached.key]
+	wm, hasWM := client.seqWatermarks[cUnreached.key]
+	client.mu.Unlock()
+	if !r0Snap.incomplete {
+		t.Fatal("expected R0 Gen-2 snapshot to be marked incomplete due to linksTruncated")
+	}
+	if !unreachedProtected {
+		t.Fatal("linksTruncated dropped previously verified unreached child from activeRootChildren[R0]")
+	}
+	if !hasWM || wm.seq != 50 {
+		t.Fatalf("unreached child lost seq=50 watermark after linksTruncated: has=%v seq=%d", hasWM, wm.seq)
+	}
+
+	res[cUnreached.domain] = []string{makeSignedRootRecord(t, cUnreached.priv, cUnreached.nodesHash, emptyHash, 49)}
+	if _, err := client.SyncTree(context.Background(), cUnreached.url); err == nil {
+		t.Fatal("expected unreached child after linksTruncated to reject rollback seq=49 < 50")
+	}
+}
+
+// NET-36 (Round-6 Finding #1c): When a fully resolved parent still links to a
+// previously verified child that was skipped due to the 32-tree traversal budget
+// (maxTreesPerSync), that child must keep its rollback protection until the
+// parent authoritatively removes the link.
+func TestDNSClientTraversalBudgetExhaustionPreservesPreviouslyVerifiedChild(t *testing.T) {
+	emptyBranch := BranchPrefix
+	emptyHash := EntryHash(emptyBranch)
+	res := make(mockTXTResolver)
+
+	type treeSpec struct {
+		priv      *ecdsa.PrivateKey
+		domain    string
+		url       string
+		key       string
+		nodesHash string
+	}
+	makeTree := func(domain, ip string, seq int32) treeSpec {
+		priv, err := ethcrypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		url := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&priv.PublicKey)) + "@" + domain
+		l, _ := ParseLinkEntry(url)
+		nodesRec := makeNodesRecord(t, &corepb.Endpoint{Address: []byte(ip), Port: 18888, NodeId: make([]byte, 64)})
+		nodesHash := EntryHash(nodesRec)
+		res[nodesHash+"."+domain] = []string{nodesRec}
+		res[emptyHash+"."+domain] = []string{emptyBranch}
+		res[domain] = []string{makeSignedRootRecord(t, priv, nodesHash, emptyHash, seq)}
+		return treeSpec{priv: priv, domain: domain, url: url, key: canonicalTreeKey(l), nodesHash: nodesHash}
+	}
+	attachLinks := func(parent treeSpec, children []treeSpec, seq int32) {
+		if len(children) == 0 {
+			res[parent.domain] = []string{makeSignedRootRecord(t, parent.priv, parent.nodesHash, emptyHash, seq)}
+			return
+		}
+		var hashes []string
+		for _, ch := range children {
+			lh := EntryHash(ch.url)
+			res[lh+"."+parent.domain] = []string{ch.url}
+			hashes = append(hashes, lh)
+		}
+		lBranch := BranchPrefix + strings.Join(hashes, ",")
+		lBranchHash := EntryHash(lBranch)
+		res[lBranchHash+"."+parent.domain] = []string{lBranch}
+		res[parent.domain] = []string{makeSignedRootRecord(t, parent.priv, parent.nodesHash, lBranchHash, seq)}
+	}
+
+	// Gen 1: R0 -> [P, tailChild] and tailChild -> grandTail (all seq=50).
+	tailPool := []treeSpec{
+		makeTree("budget-tail.trondisco.test", "198.51.200.1", 50),
+		makeTree("budget-grandtail.trondisco.test", "198.51.200.2", 50),
+	}
+	sort.Slice(tailPool, func(i, j int) bool { return tailPool[i].key < tailPool[j].key })
+	tailChild := tailPool[0]
+	grandTail := tailPool[1]
+	attachLinks(tailChild, []treeSpec{grandTail}, 50)
+	parentP := makeTree("budget-p.trondisco.test", "198.51.200.3", 50)
+
+	var roots [3]treeSpec
+	var rootURLs []string
+	for r := 0; r < 3; r++ {
+		roots[r] = makeTree(fmt.Sprintf("budget-root-%d.trondisco.test", r), fmt.Sprintf("198.51.201.%d", r+1), 10)
+		rootURLs = append(rootURLs, roots[r].url)
+	}
+	attachLinks(roots[0], []treeSpec{parentP, tailChild}, 10)
+	for r := 1; r <= 2; r++ {
+		kids := make([]treeSpec, 31)
+		for k := range kids {
+			kids[k] = makeTree(fmt.Sprintf("budget-g1-r%d-c%02d.trondisco.test", r, k), fmt.Sprintf("198.51.%d.%d", 202+r, k+1), 50)
+		}
+		attachLinks(roots[r], kids, 10)
+	}
+
+	client := NewClient(rootURLs, false, nil)
+	client.resolver = res
+	client.syncOnce()
+
+	// Gen 2: P expands to 31 sub-children so DFS from R0 consumes all 32 tree
+	// visits (R0 + P + 30 sub-children) BEFORE reaching tailChild, while R0 is
+	// fully resolved and still links to tailChild; R1 & R2 rotate 62 fresh children.
+	subKids := make([]treeSpec, 31)
+	for k := range subKids {
+		subKids[k] = makeTree(fmt.Sprintf("budget-sub-%02d.trondisco.test", k), fmt.Sprintf("198.51.205.%d", k+1), 50)
+	}
+	attachLinks(parentP, subKids, 51)
+	for r := 1; r <= 2; r++ {
+		kids := make([]treeSpec, 31)
+		for k := range kids {
+			kids[k] = makeTree(fmt.Sprintf("budget-g2-r%d-c%02d.trondisco.test", r, k), fmt.Sprintf("198.51.%d.%d", 206+r, k+1), 50)
+		}
+		attachLinks(roots[r], kids, 11)
+	}
+	client.syncOnce()
+
+	client.mu.Lock()
+	_, tailProtected := client.activeRootChildren[roots[0].key][tailChild.key]
+	_, grandProtected := client.activeRootChildren[roots[0].key][grandTail.key]
+	tailWM, hasTailWM := client.seqWatermarks[tailChild.key]
+	grandWM, hasGrandWM := client.seqWatermarks[grandTail.key]
+	client.mu.Unlock()
+	if !tailProtected || !grandProtected {
+		t.Fatalf("traversal-budget skip dropped previously verified child protection: tail=%v grand=%v", tailProtected, grandProtected)
+	}
+	if !hasTailWM || tailWM.seq != 50 || !hasGrandWM || grandWM.seq != 50 {
+		t.Fatalf("traversal-budget skipped children lost seq=50 watermarks: tail=(%v,%d) grand=(%v,%d)",
+			hasTailWM, tailWM.seq, hasGrandWM, grandWM.seq)
+	}
+
+	res[tailChild.domain] = []string{makeSignedRootRecord(t, tailChild.priv, tailChild.nodesHash, emptyHash, 49)}
+	if _, err := client.SyncTree(context.Background(), tailChild.url); err == nil {
+		t.Fatal("expected traversal-budget-skipped tailChild to reject rollback seq=49 < 50")
+	}
+
+	// Gen 3: R0 authoritatively removes tailChild from its links -> both tailChild
+	// and grandTail must be dropped from activeRootChildren[R0].
+	attachLinks(roots[0], []treeSpec{parentP}, 11)
+	client.syncOnce()
+	client.mu.Lock()
+	_, tailStill := client.activeRootChildren[roots[0].key][tailChild.key]
+	_, grandStill := client.activeRootChildren[roots[0].key][grandTail.key]
+	client.mu.Unlock()
+	if tailStill || grandStill {
+		t.Fatalf("authoritatively unlinked tailChild/grandTail still protected: tail=%v grand=%v", tailStill, grandStill)
+	}
+}
+
+// NET-36 (Round-6 Finding #2): Reentrant deliveryMu coordinates fresh SyncTree
+// publication against syncOnce's final validation-to-onNodes delivery window
+// (preventing SyncTree(50) from publishing ahead of onNodes(49)) while allowing
+// an onNodes callback to synchronously call SyncTree without deadlocking.
+func TestDNSClientDeliveryMuCoordinatesPublicationAndReentrantCallback(t *testing.T) {
+	emptyBranch := BranchPrefix
+	emptyHash := EntryHash(emptyBranch)
+
+	t.Run("syncTree_blocks_publication_until_onNodes_finishes", func(t *testing.T) {
+		priv, err := ethcrypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		domain := "delivery-order.trondisco.test"
+		url := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&priv.PublicKey)) + "@" + domain
+		l, _ := ParseLinkEntry(url)
+		rootKey := canonicalTreeKey(l)
+
+		nodes49 := makeNodesRecord(t, &corepb.Endpoint{Address: []byte("198.51.210.49"), Port: 18888, NodeId: make([]byte, 64)})
+		nodes49Hash := EntryHash(nodes49)
+		nodes50 := makeNodesRecord(t, &corepb.Endpoint{Address: []byte("198.51.210.50"), Port: 18888, NodeId: make([]byte, 64)})
+		nodes50Hash := EntryHash(nodes50)
+
+		res := &controlledOverlapResolver{
+			records: map[string][]string{
+				domain:                     {makeSignedRootRecord(t, priv, nodes49Hash, emptyHash, 49)},
+				nodes49Hash + "." + domain: {nodes49},
+				nodes50Hash + "." + domain: {nodes50},
+				emptyHash + "." + domain:   {emptyBranch},
+			},
+		}
+
+		inHook := make(chan struct{})
+		releaseHook := make(chan struct{})
+		sync50AtPublish := make(chan struct{})
+		var hookOnce, releaseOnce, pubOnce sync.Once
+		var sync50SawUnlocked atomic.Bool
+		unblockHook := func() { releaseOnce.Do(func() { close(releaseHook) }) }
+		defer unblockHook()
+
+		var eventsMu sync.Mutex
+		var events []string
+		recordEvent := func(ev string) {
+			eventsMu.Lock()
+			events = append(events, ev)
+			eventsMu.Unlock()
+		}
+
+		client := NewClient([]string{url}, false, func(addrs []string) {
+			recordEvent("onNodes:" + strings.Join(addrs, ","))
+		})
+		client.resolver = res
+		client.beforeOnNodesHook = func() {
+			hookOnce.Do(func() {
+				close(inHook)
+				<-releaseHook
+			})
+		}
+
+		syncOnceDone := make(chan struct{})
+		go func() {
+			defer close(syncOnceDone)
+			client.syncOnce()
+		}()
+
+		// 1. Hold syncOnce right after final validateProvenanceLocked + c.mu.Unlock(),
+		// BEFORE onNodes(49) runs, while deliveryMu is held.
+		select {
+		case <-inHook:
+		case <-time.After(time.Second):
+			t.Fatal("syncOnce never reached beforeOnNodesHook")
+		}
+
+		// 2. Advance root to seq=50, install beforePublishHook, and start concurrent SyncTree(50).
+		res.mu.Lock()
+		res.records[domain] = []string{makeSignedRootRecord(t, priv, nodes50Hash, emptyHash, 50)}
+		res.mu.Unlock()
+		client.beforePublishHook = func() {
+			pubOnce.Do(func() {
+				// Deterministic contention proof on SyncTree(50)'s goroutine right before
+				// lockDelivery(): syncOnce must hold deliveryMu across validation->onNodes.
+				if client.deliveryMu.TryLock() {
+					client.deliveryMu.Unlock()
+					sync50SawUnlocked.Store(true)
+				}
+				close(sync50AtPublish)
+			})
+		}
+
+		sync50Done := make(chan error, 1)
+		go func() {
+			nodes, err := client.SyncTree(context.Background(), url)
+			if err == nil && (len(nodes) != 1 || nodes[0].Addr(false) != "198.51.210.50:18888") {
+				err = fmt.Errorf("unexpected SyncTree(50) nodes: %+v", nodes)
+			}
+			recordEvent("sync50Done")
+			sync50Done <- err
+		}()
+
+		// 3. Wait until SyncTree(50) finishes ALL DNS I/O and reaches lockDelivery().
+		select {
+		case <-sync50AtPublish:
+		case <-time.After(time.Second):
+			t.Fatal("SyncTree(50) never reached fresh-publication deliveryMu barrier")
+		}
+		if sync50SawUnlocked.Load() {
+			t.Fatal("deliveryMu was unlocked when SyncTree(50) arrived to publish during syncOnce validation->onNodes window")
+		}
+		select {
+		case err := <-sync50Done:
+			t.Fatalf("SyncTree(50) returned ahead of onNodes(49) (err=%v)", err)
+		default:
+		}
+		client.mu.Lock()
+		seqWhileHeld := client.rootSeq[rootKey]
+		client.mu.Unlock()
+		if seqWhileHeld != 49 {
+			t.Fatalf("SyncTree(50) published seq=%d while syncOnce still held deliveryMu before onNodes(49)", seqWhileHeld)
+		}
+
+		// 4. Release syncOnce: onNodes(49) MUST complete strictly BEFORE SyncTree(50) publishes & returns.
+		unblockHook()
+		select {
+		case <-syncOnceDone:
+		case <-time.After(time.Second):
+			t.Fatal("syncOnce did not finish after releasing hook")
+		}
+		select {
+		case err := <-sync50Done:
+			if err != nil {
+				t.Fatalf("SyncTree(50) failed: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("SyncTree(50) did not finish after onNodes(49) released deliveryMu")
+		}
+
+		eventsMu.Lock()
+		gotEvents := append([]string(nil), events...)
+		eventsMu.Unlock()
+		if len(gotEvents) != 2 || gotEvents[0] != "onNodes:198.51.210.49:18888" || gotEvents[1] != "sync50Done" {
+			t.Fatalf("unexpected delivery/publish ordering: got %v, want [onNodes:198.51.210.49:18888 sync50Done]", gotEvents)
+		}
+		client.mu.Lock()
+		finalSeq := client.rootSeq[rootKey]
+		client.mu.Unlock()
+		if finalSeq != 50 {
+			t.Fatalf("final rootSeq = %d, want 50", finalSeq)
+		}
+		if gid := client.deliveryGID.Load(); gid != 0 {
+			t.Fatalf("deliveryGID = %d after completion, want 0", gid)
+		}
+	})
+
+	t.Run("onNodes_reentrant_SyncTree_does_not_deadlock", func(t *testing.T) {
+		priv, err := ethcrypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		domain := "delivery-reentrant.trondisco.test"
+		url := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&priv.PublicKey)) + "@" + domain
+
+		nodes49 := makeNodesRecord(t, &corepb.Endpoint{Address: []byte("198.51.211.49"), Port: 18888, NodeId: make([]byte, 64)})
+		nodes49Hash := EntryHash(nodes49)
+		nodes50 := makeNodesRecord(t, &corepb.Endpoint{Address: []byte("198.51.211.50"), Port: 18888, NodeId: make([]byte, 64)})
+		nodes50Hash := EntryHash(nodes50)
+
+		res := &controlledOverlapResolver{
+			records: map[string][]string{
+				domain:                     {makeSignedRootRecord(t, priv, nodes49Hash, emptyHash, 49)},
+				nodes49Hash + "." + domain: {nodes49},
+				nodes50Hash + "." + domain: {nodes50},
+				emptyHash + "." + domain:   {emptyBranch},
+			},
+		}
+
+		var client *Client
+		var nestedNodes []DNSNode
+		var nestedErr error
+		client = NewClient([]string{url}, false, func(addrs []string) {
+			// Advance to seq=50 and call SyncTree synchronously on the callback goroutine.
+			res.mu.Lock()
+			res.records[domain] = []string{makeSignedRootRecord(t, priv, nodes50Hash, emptyHash, 50)}
+			res.mu.Unlock()
+			nestedNodes, nestedErr = client.SyncTree(context.Background(), url)
+		})
+		client.resolver = res
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			client.syncOnce()
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("reentrant SyncTree inside onNodes deadlocked on deliveryMu")
+		}
+		if nestedErr != nil {
+			t.Fatalf("reentrant SyncTree inside onNodes failed: %v", nestedErr)
+		}
+		if len(nestedNodes) != 1 || nestedNodes[0].Addr(false) != "198.51.211.50:18888" {
+			t.Fatalf("reentrant SyncTree nodes = %+v, want 198.51.211.50:18888", nestedNodes)
+		}
+		if gid := client.deliveryGID.Load(); gid != 0 {
+			t.Fatalf("deliveryGID = %d after reentrant callback, want 0", gid)
+		}
 	})
 }
