@@ -87,6 +87,9 @@ func (s *StateDB) BeginDomainChangeStageWithConfig(writer ethdb.KeyValueWriter, 
 	if s.domainCapturePublishedNoJournal {
 		return nil, fmt.Errorf("state domain change stage: block %d already finalized no-journal mutations; use BeginDomainChangeStageFromMark to continue", txRange.BlockNum)
 	}
+	if s.domainCaptureAdoptedCopiedPrefix {
+		return nil, fmt.Errorf("state domain change stage: block %d already adopted a pre-copy published prefix; use BeginDomainChangeStageFromMark to continue", txRange.BlockNum)
+	}
 	// R19-P2-01 / R20-P1-02 / R21-P1-01: Reject implicit same-block restarts
 	// when any accepted checkpoint exists for this block, and reject reusing a
 	// written checkpoint writer under a different block hash at the same height.

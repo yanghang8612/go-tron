@@ -701,7 +701,11 @@ func (s *StateDB) collectKVJournalTouch(scratch *domainChangeCollectScratch, e *
 		keyStr: keyStr,
 		seq:    nextScratchTouchSeq(scratch),
 	}
-	if e.hadEntry {
+	if e.hasHistoryPrev {
+		touch.prevLoaded = true
+		touch.prevExist = true
+		touch.prev = e.historyPrevVal
+	} else if e.hadEntry {
 		touch.prevLoaded = true
 		if !e.prevEntry.deleted {
 			touch.prevExist = true
@@ -3059,8 +3063,19 @@ func (s *StateDB) appendPreviewFinalContractABIDeletions(dst []*rawdb.StateDomai
 			prevExist = flushed.curExists
 			prevVal = flushed.curVal
 		} else if cur, dirty := obj.kvDirty[contractABICompositeKey]; dirty {
-			prevExist = !cur.deleted
-			prevVal = cur.val
+			if !cur.deleted {
+				prevExist = true
+				prevVal = cur.val
+			} else if !hasFreshAccountKVGeneration(obj) && !s.journalHasKVChangeSince(0, addr, contractABICompositeKey) {
+				// R25-P2-02: Mirror stageFinalContractABIHistoryFromMark for an
+				// inherited pre-copy dirty ABI tombstone over a durable-only ABI.
+				raw, ok, err := s.readAccountKVLatestBorrowed(addr, obj.accountKVGeneration, kvdomains.ContractABI, contractABIKVKey, false)
+				if err != nil {
+					return nil, false, err
+				}
+				prevExist = ok
+				prevVal = raw
+			}
 		} else if hasFreshAccountKVGeneration(obj) {
 			prevExist = false
 		} else {

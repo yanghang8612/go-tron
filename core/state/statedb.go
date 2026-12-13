@@ -138,6 +138,7 @@ type StateDB struct {
 	domainCaptureStaleFallback             map[uint64][]stalePublishedWriterInfo
 	domainCaptureStaleWorkVisits           uint64
 	domainCapturePublishedNoJournal        bool
+	domainCaptureAdoptedCopiedPrefix       bool
 	hasDisabledCaptureUnreplayableMark     bool
 	disabledCaptureUnreplayableMark        int
 	disabledCaptureUnreplayableNoJournal   bool
@@ -768,24 +769,35 @@ func (scope *CommitScope) Close() error {
 	return nil
 }
 
+func (scope *CommitScope) recordAtomicTerminalFailure(err error) error {
+	if scope == nil || err == nil {
+		return err
+	}
+	scope.markPendingHistoryStale()
+	if scope.atomicUnflushed && scope.state != nil {
+		scope.state.recordStateError("standalone commit scope flush failed", err)
+	}
+	return err
+}
+
 func (scope *CommitScope) checkAtomicParent() error {
 	if scope == nil || scope.atomicBuffer == nil {
 		return nil
 	}
 	if scope.atomicFlushErr != nil {
-		return scope.atomicFlushErr
+		return scope.recordAtomicTerminalFailure(scope.atomicFlushErr)
 	}
 	if scope.atomicParentErr != nil {
-		return scope.atomicParentErr
+		return scope.recordAtomicTerminalFailure(scope.atomicParentErr)
 	}
 	head, present, err := rawdb.ReadStateCommitmentHead(scope.atomicBase)
 	if err != nil {
 		scope.atomicParentErr = err
-		return err
+		return scope.recordAtomicTerminalFailure(err)
 	}
 	if !present || head != scope.atomicParent {
 		scope.atomicParentErr = errors.New("standalone commitment parent changed during scope")
-		return scope.atomicParentErr
+		return scope.recordAtomicTerminalFailure(scope.atomicParentErr)
 	}
 	return nil
 }
@@ -809,10 +821,6 @@ func (scope *CommitScope) FlushLatest() error {
 		return errors.New("standalone commit scope is closed")
 	}
 	if err := scope.checkAtomicParent(); err != nil {
-		scope.markPendingHistoryStale()
-		if scope.atomicUnflushed && scope.state != nil {
-			scope.state.recordStateError("standalone commit scope flush failed", err)
-		}
 		return err
 	}
 	if scope.atomicPending {
@@ -820,27 +828,15 @@ func (scope *CommitScope) FlushLatest() error {
 	}
 	scope.flushRequested = true
 	if err := scope.latestWriter.flush(); err != nil {
-		scope.markPendingHistoryStale()
-		if scope.atomicUnflushed && scope.state != nil {
-			scope.state.recordStateError("standalone commit scope flush failed", err)
-		}
-		return err
+		return scope.recordAtomicTerminalFailure(err)
 	}
 	if scope.atomicBuffer != nil && scope.atomicReady {
 		head, present, err := rawdb.ReadStateCommitmentHead(scope.atomicBuffer)
 		if err != nil {
-			scope.markPendingHistoryStale()
-			if scope.atomicUnflushed && scope.state != nil {
-				scope.state.recordStateError("standalone commit scope flush failed", err)
-			}
-			return err
+			return scope.recordAtomicTerminalFailure(err)
 		}
 		if !present {
-			scope.markPendingHistoryStale()
-			if scope.atomicUnflushed && scope.state != nil {
-				scope.state.recordStateError("standalone commit scope flush failed", rawdb.ErrStateCommitmentHead)
-			}
-			return rawdb.ErrStateCommitmentHead
+			return scope.recordAtomicTerminalFailure(rawdb.ErrStateCommitmentHead)
 		}
 		if !scope.atomicCommitted {
 			scope.atomicBuffer.CommitBlock()
@@ -849,23 +845,15 @@ func (scope *CommitScope) FlushLatest() error {
 		writer, ok := scope.atomicBase.(ethdb.KeyValueStore)
 		if !ok {
 			scope.atomicFlushErr = errors.New("standalone scope requires atomic backend batch")
-			scope.markPendingHistoryStale()
-			if scope.atomicUnflushed && scope.state != nil {
-				scope.state.recordStateError("standalone commit scope flush failed", scope.atomicFlushErr)
-			}
-			return scope.atomicFlushErr
+			return scope.recordAtomicTerminalFailure(scope.atomicFlushErr)
 		}
 		if err := scope.atomicBuffer.Flush(writer); err != nil {
-			// R23-P2-01 / R23-P1-02: Latch terminal flush error so a subsequent
-			// FlushLatest()/Close() never panics calling CommitBlock() a second
-			// time without an in-flight layer, and invalidate StateDB whenever
-			// finalized objects were already exposed against the unchanged parent.
+			// R23-P2-01 / R23-P1-02 / R25-P2-01: Latch terminal flush error so
+			// a subsequent FlushLatest()/Close() never panics calling CommitBlock()
+			// a second time without an in-flight layer, and invalidate StateDB
+			// whenever finalized objects were already exposed against the parent.
 			scope.atomicFlushErr = err
-			scope.markPendingHistoryStale()
-			if scope.atomicUnflushed && scope.state != nil {
-				scope.state.recordStateError("standalone commit scope flush failed", err)
-			}
-			return err
+			return scope.recordAtomicTerminalFailure(err)
 		}
 		if len(scope.pendingHistory) > 0 {
 			clear(scope.pendingHistory)
@@ -1217,35 +1205,45 @@ type copiedPublishedGenInfo struct {
 // CopyBlockExecutionBase (R15-P2-01, R15-P3-02). It is nil when empty so common
 // block-execution copies perform zero allocations.
 type copiedPublishedPrefix struct {
-	valid        bool
-	blockNum     uint64
-	blockHash    tcommon.Hash
-	writer       ethdb.KeyValueWriter
-	packedBlock  bool
-	packedRows   []*rawdb.StateDomainChange
-	publishedSeq uint64
-	beginTxNum   uint64
-	endTxNum     uint64
-	lastTxNum    uint64
-	hasLastTxNum bool
+	valid              bool
+	blockNum           uint64
+	blockHash          tcommon.Hash
+	writer             ethdb.KeyValueWriter
+	packedBlock        bool
+	packedRows         []*rawdb.StateDomainChange
+	publishedSeq       uint64
+	publishedNoJournal bool
+	beginTxNum         uint64
+	endTxNum           uint64
+	lastTxNum          uint64
+	hasLastTxNum       bool
 }
 
 func (p copiedPublishedPrefix) toCheckpoint() domainCapturePublishCheckpoint {
 	return domainCapturePublishCheckpoint{
-		valid:          true,
-		hasWrittenRows: true,
-		blockNum:       p.blockNum,
-		blockHash:      p.blockHash,
-		writer:         p.writer,
-		packedBlock:    p.packedBlock,
-		packedRows:     slices.Clone(p.packedRows),
-		publishedMark:  0,
-		publishedSeq:   p.publishedSeq,
-		beginTxNum:     p.beginTxNum,
-		endTxNum:       p.endTxNum,
-		lastTxNum:      p.lastTxNum,
-		hasLastTxNum:   p.hasLastTxNum,
+		valid:              true,
+		hasWrittenRows:     true,
+		blockNum:           p.blockNum,
+		blockHash:          p.blockHash,
+		writer:             p.writer,
+		packedBlock:        p.packedBlock,
+		packedRows:         slices.Clone(p.packedRows),
+		publishedMark:      0,
+		publishedSeq:       p.publishedSeq,
+		publishedNoJournal: p.publishedNoJournal,
+		fromCopiedPrefix:   true,
+		beginTxNum:         p.beginTxNum,
+		endTxNum:           p.endTxNum,
+		lastTxNum:          p.lastTxNum,
+		hasLastTxNum:       p.hasLastTxNum,
 	}
+}
+
+func checkpointSupersedesCopiedPrefix(cp domainCapturePublishCheckpoint, p copiedPublishedPrefix) bool {
+	return cp.valid && cp.hasWrittenRows &&
+		cp.blockNum == p.blockNum && cp.blockHash == p.blockHash &&
+		cp.writer != nil && p.writer != nil &&
+		compareKVWriters(cp.writer, p.writer) == kvWriterSame
 }
 
 type copiedPublishedState struct {
@@ -1746,6 +1744,7 @@ type domainCapturePublishCheckpoint struct {
 	publishedSeq       uint64
 	hasWrittenRows     bool
 	publishedNoJournal bool
+	fromCopiedPrefix   bool
 	packedBlock        bool
 	publishedBaseline  *domainPublishedBaseline
 	packedRows         []*rawdb.StateDomainChange
@@ -3472,6 +3471,7 @@ func (s *StateDB) recordDomainPublishCheckpoint(packed bool, wroteRows bool, new
 		publishedMark:      s.changeSet.flushedJournalMark,
 		publishedSeq:       s.changeSet.seq,
 		publishedNoJournal: publishedNoJournal,
+		fromCopiedPrefix:   sameBlock && prev.fromCopiedPrefix,
 		publishedBaseline:  baseline,
 	}
 	if sameBlock && prev.hasWrittenRows {
@@ -3520,6 +3520,14 @@ func (s *StateDB) recordDomainPublishCheckpoint(packed bool, wroteRows bool, new
 		if sameBlock && prev.hasWrittenRows && prev.writer != nil && cp.writer != nil &&
 			compareKVWriters(cp.writer, prev.writer) == kvWriterDifferent {
 			s.recordStalePublishedWriter(prev.blockNum, prev.writer)
+		}
+		// R25-P2-03: If a Copy() writes rows to a different writer/block/hash
+		// than its parent's copied published prefix, mark the parent's writer
+		// stale under its own block height so it can never later be accepted
+		// as a clean seq=0 writer.
+		if s.copiedPublished != nil && s.copiedPublished.prefix.valid && s.copiedPublished.prefix.writer != nil &&
+			!checkpointSupersedesCopiedPrefix(cp, s.copiedPublished.prefix) {
+			s.recordStalePublishedWriter(s.copiedPublished.prefix.blockNum, s.copiedPublished.prefix.writer)
 		}
 		if packed {
 			s.domainCapturePendingPackedTransfer = false
@@ -3693,10 +3701,16 @@ func (s *StateDB) clearStageRetainedNoJournalTouches() {
 // parent's published writer, reject mismatched hash/format/tx-range/unknown
 // writer identity and return inherit=true for valid same-writer continuation.
 func (s *StateDB) validateCopiedPublishedPrefixForInit(writer ethdb.KeyValueWriter, blockNum uint64, blockHash tcommon.Hash, beginTxNum, endTxNum uint64, checkFormat, wantPacked, enforceBeginRange bool) (bool, error) {
-	if s == nil || writer == nil || s.domainPublishCheckpoint.valid || s.copiedPublished == nil || !s.copiedPublished.prefix.valid {
+	if s == nil || writer == nil || s.copiedPublished == nil || !s.copiedPublished.prefix.valid {
 		return false, nil
 	}
 	p := s.copiedPublished.prefix
+	// R25-P2-03: Only treat s.domainPublishCheckpoint as superseding p when it
+	// already represents p's written publication (never skip on an unwritten
+	// empty checkpoint or a diverged checkpoint).
+	if checkpointSupersedesCopiedPrefix(s.domainPublishCheckpoint, p) {
+		return false, nil
+	}
 	if p.blockNum != blockNum || p.writer == nil {
 		return false, nil
 	}
@@ -3788,14 +3802,21 @@ func (s *StateDB) setDomainChangeSetWriterRangeInternal(writer ethdb.KeyValueWri
 		if s.domainCapturePublishedNoJournal && !sameBlockForCheck && implicitInitErr == nil {
 			implicitInitErr = fmt.Errorf("state domain change capture: cannot restart block %d implicitly across previously finalized no-journal mutations", blockNum)
 		}
+		if s.domainCaptureAdoptedCopiedPrefix && !sameBlockForCheck && implicitInitErr == nil {
+			implicitInitErr = fmt.Errorf("state domain change capture: cannot restart block %d implicitly across an adopted pre-copy published prefix", blockNum)
+		}
 		if implicitInitErr == nil && !sameBlockForCheck && hasSurvivingNoJournal {
 			if err := s.checkReconstructionReplayableFromMark(0); err != nil {
 				implicitInitErr = err
 			}
 		}
 	}
-	if inheritCopiedPrefix && implicitInitErr == nil && !s.domainPublishCheckpoint.valid {
+	if inheritCopiedPrefix && implicitInitErr == nil && (!s.domainPublishCheckpoint.valid || !s.domainPublishCheckpoint.hasWrittenRows) {
 		s.domainPublishCheckpoint = s.copiedPublished.prefix.toCheckpoint()
+		s.domainCaptureAdoptedCopiedPrefix = true
+		if s.domainPublishCheckpoint.publishedNoJournal {
+			s.domainCapturePublishedNoJournal = true
+		}
 	}
 	// R21-P1-03: Whenever any written checkpoint is displaced by an accepted
 	// switch to a different blockNum or blockHash without continuation,
@@ -3982,7 +4003,7 @@ func (s *StateDB) beginDomainChangeJournalCaptureFromMarkInternal(writer ethdb.K
 	// Validate checkpoint continuations, enforce writer & tx-range compatibility,
 	// and block unsafe replays across stale writers or drained no-journal work.
 	cp := s.domainPublishCheckpoint
-	if inheritCopiedPrefix && !cp.valid {
+	if inheritCopiedPrefix && (!cp.valid || !cp.hasWrittenRows) {
 		cp = s.copiedPublished.prefix.toCheckpoint()
 	}
 	if cp.valid && cp.hasWrittenRows && cp.blockNum == blockNum && cp.blockHash != blockHash &&
@@ -4007,6 +4028,9 @@ func (s *StateDB) beginDomainChangeJournalCaptureFromMarkInternal(writer ethdb.K
 			if cp.publishedNoJournal || s.domainCapturePublishedNoJournal {
 				return fmt.Errorf("state domain change capture: cannot replay block %d from mark 0 across previously published no-journal mutations", blockNum)
 			}
+			if cp.fromCopiedPrefix || s.domainCaptureAdoptedCopiedPrefix {
+				return fmt.Errorf("state domain change capture: cannot replay block %d from mark 0 across an adopted pre-copy published prefix absent from the copied journal", blockNum)
+			}
 			if cp.writer != nil && compareKVWriters(writer, cp.writer) != kvWriterDifferent {
 				return fmt.Errorf("state domain change capture: cannot replay block %d from mark 0 onto the same or unidentifiable writer containing published prefix up to mark %d; supply a fresh writer", blockNum, cp.publishedMark)
 			}
@@ -4016,11 +4040,14 @@ func (s *StateDB) beginDomainChangeJournalCaptureFromMarkInternal(writer ethdb.K
 		// safe to continue from mark 0 with the drained checkpoint.
 		continueCP = cp
 	}
-	// R20-P1-01: Sticky StateDB-level guard against replaying across previously
-	// published/finalized no-journal work after checkpoint invalidation or
-	// finalized zero-net ordinals.
+	// R20-P1-01 / R25-P2-04: Sticky StateDB-level guards against replaying
+	// across previously published/finalized no-journal work or an adopted
+	// pre-copy published prefix unavailable in the copied journal.
 	if s.domainCapturePublishedNoJournal && !continueCP.valid {
 		return fmt.Errorf("state domain change capture: cannot reconstruct block %d from mark %d across previously published no-journal mutations", blockNum, startMark)
+	}
+	if s.domainCaptureAdoptedCopiedPrefix && !continueCP.valid {
+		return fmt.Errorf("state domain change capture: cannot reconstruct block %d from mark %d across an adopted pre-copy published prefix absent from the copied journal", blockNum, startMark)
 	}
 	if continueCP.valid && continueCP.hasWrittenRows {
 		if continueCP.packedBlock && (!fromStage || !wantPacked) {
@@ -4065,8 +4092,12 @@ func (s *StateDB) beginDomainChangeJournalCaptureFromMarkInternal(writer ethdb.K
 	s.changeSet.captureAtCommit = false
 	s.changeSet.journalMark = startMark
 	if continueCP.valid {
-		if inheritCopiedPrefix && !s.domainPublishCheckpoint.valid {
+		if inheritCopiedPrefix && (!s.domainPublishCheckpoint.valid || !s.domainPublishCheckpoint.hasWrittenRows) {
 			s.domainPublishCheckpoint = continueCP
+			s.domainCaptureAdoptedCopiedPrefix = true
+			if continueCP.publishedNoJournal {
+				s.domainCapturePublishedNoJournal = true
+			}
 		}
 		s.changeSet.flushedJournalMark = startMark
 		s.changeSet.seq = continueCP.publishedSeq
@@ -7638,6 +7669,10 @@ func (s *StateDB) SetContract(addr tcommon.Address, contract *contractpb.SmartCo
 }
 
 func (s *StateDB) stageContractMetadataJournal(obj *stateObject, domain kvdomains.KVDomain, key, value []byte, deleted, prevMetaDirty bool, prevMetaBytes []byte, prevMeta *contractpb.SmartContract) error {
+	return s.stageContractMetadataJournalWithHistoryPrev(obj, domain, key, value, deleted, prevMetaDirty, prevMetaBytes, prevMeta, false, nil)
+}
+
+func (s *StateDB) stageContractMetadataJournalWithHistoryPrev(obj *stateObject, domain kvdomains.KVDomain, key, value []byte, deleted, prevMetaDirty bool, prevMetaBytes []byte, prevMeta *contractpb.SmartContract, hasHistoryPrev bool, historyPrevVal []byte) error {
 	mk := s.kvCompositeKeyString(domain, key)
 	previous, dirty := obj.kvDirty[mk]
 	// Capture rooted bytes before the transaction flush. GetContract's mutable
@@ -7646,7 +7681,14 @@ func (s *StateDB) stageContractMetadataJournal(obj *stateObject, domain kvdomain
 	if err != nil || !changed {
 		return err
 	}
-	change := kvChange{address: obj.address, mapKey: mk, hadEntry: dirty, prevEntry: previous}
+	change := kvChange{
+		address:        obj.address,
+		mapKey:         mk,
+		hadEntry:       dirty,
+		prevEntry:      previous,
+		hasHistoryPrev: hasHistoryPrev,
+		historyPrevVal: historyPrevVal,
+	}
 	if domain == kvdomains.ContractMetadata {
 		metaChange := contractMetadataKVChange{
 			kvChange:        change,
@@ -7785,18 +7827,23 @@ func (s *StateDB) stageFinalContractABIHistoryFromMark(mark int, ov *domainChang
 	// R11-P3-03: Sort eligible addresses deterministically before appending
 	// ABI history journal entries (matching reconcileDirtyContractMetadata).
 	addrs := make([]tcommon.Address, 0, len(s.dirtyContractMeta))
+	var durableABIPrev map[tcommon.Address][]byte
 	for addr := range s.dirtyContractMeta {
 		obj := s.stateObjects[addr]
 		if obj == nil || obj.deleted || obj.selfDestructed || !obj.contractMetaDirty || obj.contractMeta != nil {
 			continue
 		}
-		// R22-P2-03 / R23-P2-03 / R24-P2-03: Only skip an already-dirty ABI
-		// tombstone when:
+		// R22-P2-03 / R23-P2-03 / R24-P2-03 / R25-P2-02: Only skip an already-
+		// dirty ABI tombstone when:
 		// 1) published/flushed baseline already records ABI absent, OR
 		// 2) the deletion is already in the current interval [mark, len), OR
 		// 3) no published/flushed ABI exists and either no durable ABI exists
 		//    (zero-net insert+delete retry) or an earlier interval in this
 		//    capture already staged the ABI kvChange.
+		// When a durable-only ABI exists under an inherited dirty tombstone
+		// (Copy() after unflushed ABI deletion), preserve the durable bytes as
+		// a history-only before-image override while keeping prevEntry intact
+		// for snapshot revert.
 		if cur, dirty := obj.kvDirty[contractABICompositeKey]; dirty && cur.deleted {
 			fk := flushedPhysicalKVKey{
 				addr:   addr,
@@ -7815,7 +7862,7 @@ func (s *StateDB) stageFinalContractABIHistoryFromMark(mark int, ov *domainChang
 				if hasFreshAccountKVGeneration(obj) {
 					continue
 				}
-				_, durableOK, err := s.readAccountKVLatestBorrowed(addr, obj.accountKVGeneration, kvdomains.ContractABI, contractABIKVKey, false)
+				raw, durableOK, err := s.readAccountKVLatestBorrowed(addr, obj.accountKVGeneration, kvdomains.ContractABI, contractABIKVKey, false)
 				if err != nil {
 					return err
 				}
@@ -7825,6 +7872,10 @@ func (s *StateDB) stageFinalContractABIHistoryFromMark(mark int, ov *domainChang
 				if s.changeSet.flushedJournalMark > 0 && s.journalHasKVChangeSince(0, addr, contractABICompositeKey) {
 					continue
 				}
+				if durableABIPrev == nil {
+					durableABIPrev = make(map[tcommon.Address][]byte, 1)
+				}
+				durableABIPrev[addr] = bytes.Clone(raw)
 			}
 		}
 		if hasFreshAccountKVGeneration(obj) {
@@ -7842,7 +7893,8 @@ func (s *StateDB) stageFinalContractABIHistoryFromMark(mark int, ov *domainChang
 	}
 	for _, addr := range addrs {
 		obj := s.stateObjects[addr]
-		if err := s.stageContractMetadataJournal(obj, kvdomains.ContractABI, contractABIKVKey, nil, true, obj.contractMetaDirty, nil, nil); err != nil {
+		prevABI, hasHistPrev := durableABIPrev[addr]
+		if err := s.stageContractMetadataJournalWithHistoryPrev(obj, kvdomains.ContractABI, contractABIKVKey, nil, true, obj.contractMetaDirty, nil, nil, hasHistPrev, prevABI); err != nil {
 			return err
 		}
 	}
@@ -8248,6 +8300,53 @@ func (s *StateDB) CopyBlockExecutionBase() (*StateDB, error) {
 	return cp, nil
 }
 
+func cloneKVEntryForCopy(e kvEntry) kvEntry {
+	e.val = bytes.Clone(e.val)
+	e.wrapped = bytes.Clone(e.wrapped)
+	e.prev = bytes.Clone(e.prev)
+	return e
+}
+
+func cloneNoJournalAccountsForCopy(retained, active []accountFinalDomainTouch) []accountFinalDomainTouch {
+	n := len(retained) + len(active)
+	if n == 0 {
+		return nil
+	}
+	out := make([]accountFinalDomainTouch, 0, n)
+	for _, a := range retained {
+		a.journalPos = 0
+		a.prevLatest = bytes.Clone(a.prevLatest)
+		out = append(out, a)
+	}
+	for _, a := range active {
+		a.journalPos = 0
+		a.prevLatest = bytes.Clone(a.prevLatest)
+		out = append(out, a)
+	}
+	return out
+}
+
+func cloneNoJournalKVsForCopy(retained, active []kvFinalDomainTouch) []kvFinalDomainTouch {
+	n := len(retained) + len(active)
+	if n == 0 {
+		return nil
+	}
+	out := make([]kvFinalDomainTouch, 0, n)
+	for _, k := range retained {
+		k.journalPos = 0
+		k.change.prevEntry = cloneKVEntryForCopy(k.change.prevEntry)
+		k.change.historyPrevVal = bytes.Clone(k.change.historyPrevVal)
+		out = append(out, k)
+	}
+	for _, k := range active {
+		k.journalPos = 0
+		k.change.prevEntry = cloneKVEntryForCopy(k.change.prevEntry)
+		k.change.historyPrevVal = bytes.Clone(k.change.historyPrevVal)
+		out = append(out, k)
+	}
+	return out
+}
+
 func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 	witnesses := make(map[tcommon.Address]*types.Witness, len(s.witnesses))
 	for addr, witness := range s.witnesses {
@@ -8283,27 +8382,30 @@ func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 		// A copy may be taken after SetState/SELFDESTRUCT but before the
 		// transaction boundary. Preserve the address set so zero-row existence
 		// and account deletion semantics remain identical on the copy.
-		txFinalizeDirty:             txFinalizeDirty,
-		txZeroStorageSlots:          slices.Clone(s.txZeroStorageSlots),
-		needStorageOptReconcile:     s.needStorageOptReconcile,
-		needContractMetaReconcile:   s.needContractMetaReconcile,
-		dirtyObjects:                make(map[tcommon.Address]struct{}, accountHint),
-		systemRewardCycleDataDirty:  s.systemRewardCycleDataDirty,
-		journal:                     newJournal(),
-		transientStorage:            maps.Clone(s.transientStorage),
-		selfDestructMarks:           maps.Clone(s.selfDestructMarks),
-		dynProps:                    s.dynProps,
-		originRoot:                  s.originRoot,
-		accountKVIndexStore:         s.accountKVIndexStore,
-		accountKVLatestReader:       s.accountKVLatestReader,
-		accountKVLatestIterator:     s.accountKVLatestIterator,
-		flatLatestReader:            s.flatLatestReader,
-		codeStore:                   s.codeStore,
-		codeColdHistory:             s.codeColdHistory,
-		codeColdTxNum:               s.codeColdTxNum,
-		shortLivedReadView:          s.shortLivedReadView,
-		copiedPublished:             copiedPub,
-		copiedPublishedSnapshotWork: snapshotWork,
+		txFinalizeDirty:                      txFinalizeDirty,
+		txZeroStorageSlots:                   slices.Clone(s.txZeroStorageSlots),
+		needStorageOptReconcile:              s.needStorageOptReconcile,
+		needContractMetaReconcile:            s.needContractMetaReconcile,
+		dirtyObjects:                         make(map[tcommon.Address]struct{}, accountHint),
+		systemRewardCycleDataDirty:           s.systemRewardCycleDataDirty,
+		journal:                              newJournal(),
+		transientStorage:                     maps.Clone(s.transientStorage),
+		selfDestructMarks:                    maps.Clone(s.selfDestructMarks),
+		dynProps:                             s.dynProps,
+		originRoot:                           s.originRoot,
+		accountKVIndexStore:                  s.accountKVIndexStore,
+		accountKVLatestReader:                s.accountKVLatestReader,
+		accountKVLatestIterator:              s.accountKVLatestIterator,
+		flatLatestReader:                     s.flatLatestReader,
+		codeStore:                            s.codeStore,
+		codeColdHistory:                      s.codeColdHistory,
+		codeColdTxNum:                        s.codeColdTxNum,
+		shortLivedReadView:                   s.shortLivedReadView,
+		copiedPublished:                      copiedPub,
+		copiedPublishedSnapshotWork:          snapshotWork,
+		domainChangeNoJournalAccounts:        cloneNoJournalAccountsForCopy(s.domainStageRetainedNoJournalAccounts, s.domainChangeNoJournalAccounts),
+		domainChangeNoJournalKVs:             cloneNoJournalKVsForCopy(s.domainStageRetainedNoJournalKVs, s.domainChangeNoJournalKVs),
+		disabledCaptureUnreplayableNoJournal: s.disabledCaptureUnreplayableNoJournal,
 	}
 	// Clone commitScopeLatestReader per copy so concurrent shadow/speculative
 	// workers never race on the parent StateDB's stateObjects map (via r.state
@@ -8349,17 +8451,18 @@ func (s *StateDB) activeCopiedPublishedPrefix() copiedPublishedPrefix {
 	}
 	if cp := s.domainPublishCheckpoint; cp.valid && cp.hasWrittenRows {
 		return copiedPublishedPrefix{
-			valid:        true,
-			blockNum:     cp.blockNum,
-			blockHash:    cp.blockHash,
-			writer:       cp.writer,
-			packedBlock:  cp.packedBlock,
-			packedRows:   slices.Clone(cp.packedRows),
-			publishedSeq: cp.publishedSeq,
-			beginTxNum:   cp.beginTxNum,
-			endTxNum:     cp.endTxNum,
-			lastTxNum:    cp.lastTxNum,
-			hasLastTxNum: cp.hasLastTxNum,
+			valid:              true,
+			blockNum:           cp.blockNum,
+			blockHash:          cp.blockHash,
+			writer:             cp.writer,
+			packedBlock:        cp.packedBlock,
+			packedRows:         slices.Clone(cp.packedRows),
+			publishedSeq:       cp.publishedSeq,
+			publishedNoJournal: cp.publishedNoJournal || s.domainCapturePublishedNoJournal,
+			beginTxNum:         cp.beginTxNum,
+			endTxNum:           cp.endTxNum,
+			lastTxNum:          cp.lastTxNum,
+			hasLastTxNum:       cp.hasLastTxNum,
 		}
 	}
 	if prev := s.copiedPublished; prev != nil && prev.prefix.valid {
@@ -9094,7 +9197,7 @@ func (s *StateDB) releaseAccountCommitPlans(plans []*accountCommitPlan) {
 			if u.hadPrev {
 				obj.setKVDirty(u.mapKey, u.prev)
 			} else if obj.kvDirty != nil {
-				delete(obj.kvDirty, u.mapKey)
+				obj.deleteKVDirty(u.mapKey)
 			}
 		}
 	}
@@ -11210,6 +11313,7 @@ func (s *StateDB) resetJournal() {
 	s.domainCaptureStaleFallback = nil
 	s.domainCaptureStaleWorkVisits = 0
 	s.domainCapturePublishedNoJournal = false
+	s.domainCaptureAdoptedCopiedPrefix = false
 	s.hasDisabledCaptureUnreplayableMark = false
 	s.disabledCaptureUnreplayableMark = 0
 	s.disabledCaptureUnreplayableNoJournal = false
