@@ -283,6 +283,9 @@ func PublishTransactionIndexRun(ancientDir string, result TransactionIndexBuildR
 	if err := verifyTransactionIndexBuildResult(ancientDir, result); err != nil {
 		return err
 	}
+	if err := v2ReconcileSyncDir(filepath.Dir(result.Path)); err != nil {
+		return fmt.Errorf("transaction index publish: sync runs directory: %w", err)
+	}
 	manifest, err := readTransactionIndexManifest(base)
 	if errors.Is(err, os.ErrNotExist) {
 		manifest = transactionIndexManifest{Version: transactionIndexManifestVersion}

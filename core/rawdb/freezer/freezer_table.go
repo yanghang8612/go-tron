@@ -117,11 +117,12 @@ type freezerTable struct {
 	name        string
 	path        string
 
-	head   *os.File            // File descriptor for the data head of the table
-	index  *os.File            // File descriptor for the indexEntry file of the table
-	files  map[uint32]*os.File // open files
-	headId uint32              // number of the currently active head file
-	tailId uint32              // number of the earliest file
+	head               *os.File            // File descriptor for the data head of the table
+	index              *os.File            // File descriptor for the indexEntry file of the table
+	files              map[uint32]*os.File // open files
+	headId             uint32              // number of the currently active head file
+	tailId             uint32              // number of the earliest file
+	tailCleanupPending bool                // retry dir sync + shard cleanup after post-rename index sync failure
 
 	metadata    *freezerTableMeta // metadata of the table
 	uncommitted uint64            // Count of items written without flushing to file
@@ -752,7 +753,7 @@ func (t *freezerTable) pruneTailFiles() (uint64, error) {
 	items := t.items.Load()
 	hidden := t.itemHidden.Load()
 	physicalTail := t.itemOffset.Load()
-	if hidden <= physicalTail {
+	if hidden <= physicalTail && !t.tailCleanupPending {
 		return 0, nil
 	}
 	if hidden > items {
@@ -763,6 +764,42 @@ func (t *freezerTable) pruneTailFiles() (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
+	var pendingRemoved uint64
+	if t.tailCleanupPending {
+		if err := atomicRenameSyncDir(t.path); err != nil {
+			return 0, err
+		}
+		removed, err := t.releaseFilesBeforeWithError(t.tailId, true)
+		pendingRemoved += removed
+		if err != nil {
+			return pendingRemoved, err
+		}
+		if t.itemOffset.Load() == items && t.headBytes != 0 {
+			if err := truncateFreezerFile(t.head, 0); err != nil {
+				return pendingRemoved, err
+			}
+			t.headBytes = 0
+		}
+		if err := t.doSync(); err != nil {
+			return pendingRemoved, err
+		}
+		t.tailCleanupPending = false
+		newSize, err := t.sizeNolock()
+		if err != nil {
+			return pendingRemoved, err
+		}
+		switch {
+		case oldSize > newSize:
+			t.sizeGauge.Dec(int64(oldSize - newSize))
+		case newSize > oldSize:
+			t.sizeGauge.Inc(int64(newSize - oldSize))
+		}
+		physicalTail = t.itemOffset.Load()
+		if hidden <= physicalTail {
+			return pendingRemoved, nil
+		}
+		oldSize = newSize
+	}
 	oldTailID := t.tailId
 	retainedFile := t.headId
 	newPhysicalTail := items
@@ -770,38 +807,38 @@ func (t *freezerTable) pruneTailFiles() (uint64, error) {
 	if hidden == items {
 		stat, err := t.index.Stat()
 		if err != nil {
-			return 0, err
+			return pendingRemoved, err
 		}
 		copyOffset = stat.Size()
 	} else {
 		indices, err := t.getIndices(hidden, 1)
 		if err != nil {
-			return 0, err
+			return pendingRemoved, err
 		}
 		_, _, retainedFile = indices[0].bounds(indices[1])
 		if retainedFile <= oldTailID {
-			return 0, nil
+			return pendingRemoved, nil
 		}
 		firstEndIndex, err := t.firstIndexEntryInFile(retainedFile, hidden)
 		if err != nil {
-			return 0, err
+			return pendingRemoved, err
 		}
 		newPhysicalTail = physicalTail + firstEndIndex - 1
 		copyOffset = int64(firstEndIndex * indexEntrySize)
 	}
 	if newPhysicalTail <= physicalTail && hidden != items {
-		return 0, nil
+		return pendingRemoved, nil
 	}
 	if newPhysicalTail > uint64(^uint32(0)) {
-		return 0, errors.New("physical tail exceeds freezer index encoding")
+		return pendingRemoved, errors.New("physical tail exceeds freezer index encoding")
 	}
 
 	if err := t.doSync(); err != nil {
-		return 0, err
+		return pendingRemoved, err
 	}
 	indexPath := t.index.Name()
 	if err := t.index.Close(); err != nil {
-		return 0, err
+		return pendingRemoved, err
 	}
 	t.index = nil
 	header := indexEntry{filenum: retainedFile, offset: uint32(newPhysicalTail)}
@@ -810,29 +847,55 @@ func (t *freezerTable) pruneTailFiles() (uint64, error) {
 		return err
 	}); err != nil {
 		if reopenErr := t.reopenIndex(indexPath); reopenErr != nil {
-			return 0, errors.Join(err, reopenErr)
+			return pendingRemoved, errors.Join(err, reopenErr)
 		}
-		return 0, err
+		var hdr [indexEntrySize]byte
+		if _, readErr := t.index.ReadAt(hdr[:], 0); readErr != nil {
+			_ = t.index.Close()
+			t.index = nil
+			return pendingRemoved, errors.Join(err, readErr)
+		}
+		var reopenedHeader indexEntry
+		reopenedHeader.unmarshalBinary(hdr[:])
+		t.tailId = reopenedHeader.filenum
+		t.itemOffset.Store(uint64(reopenedHeader.offset))
+		if reopenedHeader.filenum == retainedFile && uint64(reopenedHeader.offset) == newPhysicalTail {
+			t.tailCleanupPending = true
+		}
+		if newSize, sizeErr := t.sizeNolock(); sizeErr == nil {
+			switch {
+			case oldSize > newSize:
+				t.sizeGauge.Dec(int64(oldSize - newSize))
+			case newSize > oldSize:
+				t.sizeGauge.Inc(int64(newSize - oldSize))
+			}
+		}
+		return pendingRemoved, err
 	}
 	if err := t.reopenIndex(indexPath); err != nil {
-		return 0, err
+		return pendingRemoved, err
 	}
 
 	t.tailId = retainedFile
 	t.itemOffset.Store(newPhysicalTail)
 	removedFiles, err := t.releaseFilesBeforeWithError(retainedFile, true)
+	removedFiles += pendingRemoved
 	if err != nil {
+		t.tailCleanupPending = true
 		return removedFiles, err
 	}
 	if hidden == items {
 		if err := truncateFreezerFile(t.head, 0); err != nil {
+			t.tailCleanupPending = true
 			return removedFiles, err
 		}
 		t.headBytes = 0
 	}
 	if err := t.doSync(); err != nil {
+		t.tailCleanupPending = true
 		return removedFiles, err
 	}
+	t.tailCleanupPending = false
 
 	newSize, err := t.sizeNolock()
 	if err != nil {

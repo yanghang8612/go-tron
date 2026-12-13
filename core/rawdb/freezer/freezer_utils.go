@@ -16,11 +16,13 @@ import (
 	"path/filepath"
 )
 
+var atomicRenameSyncDir = syncDir
+
 func atomicRename(src, dest string) error {
 	if err := os.Rename(src, dest); err != nil {
 		return err
 	}
-	return syncDir(filepath.Dir(src))
+	return atomicRenameSyncDir(filepath.Dir(src))
 }
 
 // copyFrom copies data from 'srcPath' at offset 'offset' into 'destPath'.

@@ -755,6 +755,140 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 	return result, nil
 }
 
+var errRecoveredTransactionIndexMismatch = errors.New("recovered transaction index run does not match current source")
+
+func verifyRecoveredTransactionIndexRunMatchesCollector(ctx context.Context, run *TransactionIndexRun, start, end, expectedRows uint64, collector *etl.Collector) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var (
+		hasBucket bool
+		curPrefix uint32
+		curIdx    int
+		curRows   int
+		fpData    []byte
+		locData   []byte
+		width     int
+		blockBits uint32
+		ordBits   uint32
+
+		seen     bool
+		previous [32]byte
+		matched  uint64
+	)
+	loadBucket := func(prefix uint32) error {
+		if hasBucket {
+			if curIdx != curRows {
+				return errRecoveredTransactionIndexMismatch
+			}
+		}
+		var err error
+		if run.version == transactionIndexVersionV3 {
+			fpData, locData, curRows, blockBits, ordBits, err = run.readEncodedV3Bucket(prefix)
+		} else {
+			fpData, locData, width, err = run.readEncodedBucket(prefix)
+			if err == nil {
+				curRows = len(fpData) / 8
+			}
+		}
+		if err != nil {
+			return err
+		}
+		curPrefix = prefix
+		curIdx = 0
+		hasBucket = true
+		return nil
+	}
+
+	_, err := collector.Iterate(func(key, _ []byte) error {
+		if matched&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if len(key) != 40 {
+			return fmt.Errorf("fused transaction-index ETL key length %d, want 40", len(key))
+		}
+		var entry TransactionIndexEntry
+		copy(entry.Hash[:], key[:32])
+		entry.Location = binary.BigEndian.Uint64(key[32:])
+		if seen && bytes.Equal(previous[:], entry.Hash[:]) {
+			return fmt.Errorf("duplicate transaction hash %x in ancient V2 range [%d,%d)", entry.Hash, start, end)
+		}
+		previous = entry.Hash
+		seen = true
+
+		var (
+			prefix uint32
+			wantFP uint64
+		)
+		if run.version == transactionIndexVersionV3 {
+			prefix, wantFP = transactionIndexV3PrefixSuffix(entry.Hash, run.prefixBits)
+		} else {
+			prefix, wantFP = transactionIndexPrefixFingerprint(entry.Hash, run.prefixBits)
+		}
+		if !hasBucket || prefix != curPrefix {
+			if err := loadBucket(prefix); err != nil {
+				return err
+			}
+		}
+		if curIdx >= curRows {
+			return errRecoveredTransactionIndexMismatch
+		}
+		var (
+			gotFP  uint64
+			gotLoc uint64
+			locErr error
+		)
+		if run.version == transactionIndexVersionV3 {
+			gotFP = readBitPackedUint64(fpData, uint64(curIdx)*uint64(run.fingerprintBits), run.fingerprintBits)
+			gotLoc, locErr = run.decodeV3Location(locData, curIdx, blockBits, ordBits)
+		} else {
+			gotFP = binary.BigEndian.Uint64(fpData[curIdx*8 : (curIdx+1)*8])
+			gotLoc, locErr = run.decodeLocation(locData[curIdx*width:(curIdx+1)*width], width)
+		}
+		if locErr != nil {
+			return errRecoveredTransactionIndexMismatch
+		}
+		if gotFP != wantFP || gotLoc != entry.Location {
+			return errRecoveredTransactionIndexMismatch
+		}
+		curIdx++
+		matched++
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if hasBucket && curIdx != curRows {
+		return fmt.Errorf("recovered transaction index run bucket %d consumed %d of %d rows", curPrefix, curIdx, curRows)
+	}
+	if matched != expectedRows {
+		return fmt.Errorf("recovered transaction index run matched %d rows from %d collected entries", matched, expectedRows)
+	}
+	return nil
+}
+
+func removeUnpublishedTransactionIndexRun(path string) error {
+	txBase := filepath.Dir(filepath.Dir(path))
+	manifest, err := readTransactionIndexManifest(txBase)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect transaction index manifest before replacing %q: %w", path, err)
+	}
+	if err == nil {
+		baseName := filepath.Base(path)
+		for _, run := range manifest.Runs {
+			if run.File == baseName {
+				return fmt.Errorf("transaction index run %q is referenced by published manifest", path)
+			}
+		}
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove stale uncommitted transaction index run %q: %w", path, err)
+	}
+	return nil
+}
+
 func buildOrRecoverTransactionIndexRun(ctx context.Context, path string, start, end uint64, prefixBits uint32, collector *etl.Collector) (TransactionIndexBuildResult, bool, error) {
 	expectedRows := collector.Stats().Collected
 	configuredMax := prefixBits
@@ -762,20 +896,52 @@ func buildOrRecoverTransactionIndexRun(ctx context.Context, path string, start, 
 		configuredMax = transactionIndexDefaultPrefixBits
 	}
 	prefixBits = AdaptiveTransactionIndexPrefixBits(expectedRows, prefixBits)
+	needReplace := false
 	if run, err := OpenTransactionIndexRun(path); err == nil {
-		defer run.Close()
-		if run.StartBlock() != start || run.EndBlock() != end || run.PrefixBits() > configuredMax || run.Rows() != expectedRows {
-			return TransactionIndexBuildResult{}, false, fmt.Errorf("existing run %q has incompatible metadata", path)
+		canRecover := run.StartBlock() == start && run.EndBlock() == end && run.PrefixBits() <= configuredMax && run.Rows() == expectedRows
+		if canRecover {
+			if err := run.VerifyContext(ctx); err != nil {
+				_ = run.Close()
+				if ctx != nil && ctx.Err() != nil {
+					return TransactionIndexBuildResult{}, false, ctx.Err()
+				}
+				canRecover = false
+			}
 		}
-		if err := run.VerifyContext(ctx); err != nil {
+		if canRecover {
+			matchErr := verifyRecoveredTransactionIndexRunMatchesCollector(ctx, run, start, end, expectedRows, collector)
+			if matchErr == nil {
+				syncErr := v2ReconcileSyncDir(filepath.Dir(path))
+				res := TransactionIndexBuildResult{Path: path, Rows: run.Rows(), StartBlock: start, EndBlock: end, PrefixBits: run.PrefixBits(), FileBytes: run.Size()}
+				_ = run.Close()
+				if syncErr != nil {
+					return TransactionIndexBuildResult{}, false, fmt.Errorf("sync recovered transaction index runs directory: %w", syncErr)
+				}
+				return res, true, nil
+			}
+			_ = run.Close()
+			if !errors.Is(matchErr, errRecoveredTransactionIndexMismatch) {
+				return TransactionIndexBuildResult{}, false, matchErr
+			}
+			// Uncommitted run at path does not match the current source (e.g.
+			// after TruncateHead and re-append); remove and rebuild cleanly.
+			needReplace = true
+		} else {
+			_ = run.Close()
+			needReplace = true
+		}
+	} else if !os.IsNotExist(err) {
+		// Uncommitted file at path is unreadable/corrupt; replace it unless
+		// the caller cancelled context.
+		if ctx != nil && ctx.Err() != nil {
+			return TransactionIndexBuildResult{}, false, ctx.Err()
+		}
+		needReplace = true
+	}
+	if needReplace {
+		if err := removeUnpublishedTransactionIndexRun(path); err != nil {
 			return TransactionIndexBuildResult{}, false, err
 		}
-		if err := v2ReconcileSyncDir(filepath.Dir(path)); err != nil {
-			return TransactionIndexBuildResult{}, false, fmt.Errorf("sync recovered transaction index runs directory: %w", err)
-		}
-		return TransactionIndexBuildResult{Path: path, Rows: run.Rows(), StartBlock: start, EndBlock: end, PrefixBits: run.PrefixBits(), FileBytes: run.Size()}, true, nil
-	} else if !os.IsNotExist(err) {
-		return TransactionIndexBuildResult{}, false, err
 	}
 	result, err := BuildTransactionIndexRun(path, TransactionIndexBuildOptions{
 		Context:    ctx,

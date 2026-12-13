@@ -3069,3 +3069,426 @@ func TestMigrateV2RecoveredTxIndexRunRequiresRunsSyncDir(t *testing.T) {
 		t.Fatalf("reopened v2=%d txIndex=%d, want 16/16", reopened.V2Coverage(), reopened.TransactionIndexCoverage())
 	}
 }
+
+func TestPruneTailFilesPostRenameIndexSyncFailureKeepsLiveOffsetsAligned(t *testing.T) {
+	distinctRoot := func(n uint64) []byte {
+		var root [32]byte
+		copy(root[:8], "root----")
+		binary.BigEndian.PutUint64(root[8:16], n)
+		binary.BigEndian.PutUint64(root[16:24], ^n)
+		binary.BigEndian.PutUint64(root[24:32], n*0x9e3779b97f4a7c15)
+		return root[:]
+	}
+	seedDistinct := func(t *testing.T, f *Freezer, count uint64) {
+		t.Helper()
+		if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
+			for n := uint64(0); n < count; n++ {
+				if err := op.AppendRaw("bodies", n, auditBodyPayload(n)); err != nil {
+					return err
+				}
+				if err := op.AppendRaw("tx_infos", n, []byte(fmt.Sprintf("tx-%04d", n))); err != nil {
+					return err
+				}
+				if err := op.AppendRaw("state_roots", n, distinctRoot(n)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("seedDistinct(%d): %v", count, err)
+		}
+	}
+
+	t.Run("48DistinctRowsOfflineKeepV1False", func(t *testing.T) {
+		dir := t.TempDir()
+		// 128-byte shards hold exactly four 32-byte uncompressed state_roots per shard.
+		f, err := NewFreezer(dir, "", false, 128, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("NewFreezer: %v", err)
+		}
+		seedDistinct(t, f, 48)
+
+		origSync := atomicRenameSyncDir
+		defer func() { atomicRenameSyncDir = origSync }()
+
+		cleanDir := filepath.Clean(dir)
+		syncFail := errors.New("injected post-rename V1 index syncDir failure")
+		var failedOnce atomic.Bool
+		atomicRenameSyncDir = func(name string) error {
+			if filepath.Clean(name) == cleanDir && failedOnce.CompareAndSwap(false, true) {
+				return syncFail
+			}
+			return origSync(name)
+		}
+
+		// Offline migration of [0,16) publishes V2 [0,16), reloads live V2, then
+		// reclaims V1 and fails post-rename syncDir on V1 index compaction.
+		_, err = f.MigrateV2(V2MigrationOptions{
+			Tables:        []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks: 16,
+			FrameBlocks:   8,
+			MaxSegments:   1,
+			Online:        false,
+			KeepV1:        false,
+		})
+		if !errors.Is(err, syncFail) {
+			_ = f.Close()
+			t.Fatalf("MigrateV2 err=%v, want %v", err, syncFail)
+		}
+
+		// Even after post-rename index sync failure, live itemOffset must stay
+		// aligned with the reopened index file so row 16 returns row 16 (not 32).
+		for n := uint64(16); n < 48; n++ {
+			got, rErr := f.tables["state_roots"].Retrieve(n)
+			if rErr != nil {
+				_ = f.Close()
+				t.Fatalf("state_roots.Retrieve(%d) after post-rename sync failure: %v", n, rErr)
+			}
+			if !bytes.Equal(got, distinctRoot(n)) {
+				_ = f.Close()
+				t.Fatalf("state_roots.Retrieve(%d) returned corrupted/shifted row: got %x want %x", n, got, distinctRoot(n))
+			}
+		}
+
+		// Clear sync failure and finish migrating [16,48) on the SAME freezer.
+		atomicRenameSyncDir = origSync
+		if _, err := f.MigrateV2(V2MigrationOptions{
+			Tables:        []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks: 16,
+			FrameBlocks:   8,
+			Online:        false,
+			KeepV1:        false,
+		}); err != nil {
+			_ = f.Close()
+			t.Fatalf("retry MigrateV2 [16,48): %v", err)
+		}
+		if f.V2Coverage() != 48 || f.V1Tail() != 48 {
+			_ = f.Close()
+			t.Fatalf("final state: v2=%d tail=%d, want 48/48", f.V2Coverage(), f.V1Tail())
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		reopened, err := NewFreezer(dir, "", false, 128, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("reopen NewFreezer: %v", err)
+		}
+		defer reopened.Close()
+		for n := uint64(0); n < 48; n++ {
+			got, rErr := reopened.Ancient("state_roots", n)
+			if rErr != nil || !bytes.Equal(got, distinctRoot(n)) {
+				t.Fatalf("reopened Ancient(state_roots, %d): err=%v match=%v", n, rErr, bytes.Equal(got, distinctRoot(n)))
+			}
+		}
+	})
+
+	t.Run("20RowsZeroSegmentSuffixReadable", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 128, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("NewFreezer: %v", err)
+		}
+		defer f.Close()
+		seedDistinct(t, f, 20)
+
+		origSync := atomicRenameSyncDir
+		defer func() { atomicRenameSyncDir = origSync }()
+
+		cleanDir := filepath.Clean(dir)
+		syncFail := errors.New("injected 20-row post-rename index syncDir failure")
+		var failedOnce atomic.Bool
+		atomicRenameSyncDir = func(name string) error {
+			if filepath.Clean(name) == cleanDir && failedOnce.CompareAndSwap(false, true) {
+				return syncFail
+			}
+			return origSync(name)
+		}
+
+		_, err = f.MigrateV2(V2MigrationOptions{
+			Tables:        []string{"bodies", "tx_infos", "state_roots"},
+			SegmentBlocks: 16,
+			FrameBlocks:   8,
+			MaxSegments:   1,
+			Online:        false,
+			KeepV1:        false,
+		})
+		if !errors.Is(err, syncFail) {
+			t.Fatalf("MigrateV2 err=%v, want %v", err, syncFail)
+		}
+		for n := uint64(16); n < 20; n++ {
+			got, rErr := f.Ancient("state_roots", n)
+			if rErr != nil || !bytes.Equal(got, distinctRoot(n)) {
+				t.Fatalf("Ancient(state_roots, %d) after failed prune: err=%v match=%v", n, rErr, bytes.Equal(got, distinctRoot(n)))
+			}
+		}
+		atomicRenameSyncDir = origSync
+		if _, err := f.PruneTailFiles(); err != nil {
+			t.Fatalf("retry PruneTailFiles: %v", err)
+		}
+		for n := uint64(16); n < 20; n++ {
+			got, rErr := f.Ancient("state_roots", n)
+			if rErr != nil || !bytes.Equal(got, distinctRoot(n)) {
+				t.Fatalf("Ancient(state_roots, %d) after retry PruneTailFiles: err=%v match=%v", n, rErr, bytes.Equal(got, distinctRoot(n)))
+			}
+		}
+	})
+
+	t.Run("allHiddenThenAppendNoCorruption", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 128, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("NewFreezer: %v", err)
+		}
+		seedDistinct(t, f, 16)
+
+		origSync := atomicRenameSyncDir
+		defer func() { atomicRenameSyncDir = origSync }()
+
+		cleanDir := filepath.Clean(dir)
+		syncFail := errors.New("injected all-hidden post-rename index syncDir failure")
+		atomicRenameSyncDir = func(name string) error {
+			if filepath.Clean(name) == cleanDir {
+				return syncFail
+			}
+			return origSync(name)
+		}
+
+		if _, err := f.TruncateTail(16); err != nil {
+			_ = f.Close()
+			t.Fatalf("TruncateTail(16): %v", err)
+		}
+		if _, err := f.PruneTailFiles(); !errors.Is(err, syncFail) {
+			_ = f.Close()
+			t.Fatalf("PruneTailFiles err=%v, want %v", err, syncFail)
+		}
+
+		// Restore syncDir and append row 16 immediately before retrying PruneTailFiles:
+		// must start a fresh shard at offset 0 so row 16 is never corrupted by
+		// pre-prune bytes left in the old head shard.
+		atomicRenameSyncDir = origSync
+		if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
+			if err := op.AppendRaw("bodies", 16, auditBodyPayload(16)); err != nil {
+				return err
+			}
+			if err := op.AppendRaw("tx_infos", 16, []byte("tx-0016")); err != nil {
+				return err
+			}
+			return op.AppendRaw("state_roots", 16, distinctRoot(16))
+		}); err != nil {
+			_ = f.Close()
+			t.Fatalf("ModifyAncients(16): %v", err)
+		}
+		got, err := f.Ancient("state_roots", 16)
+		if err != nil || !bytes.Equal(got, distinctRoot(16)) {
+			_ = f.Close()
+			t.Fatalf("Ancient(state_roots, 16) after all-hidden sync failure + append: err=%v len=%d match=%v",
+				err, len(got), bytes.Equal(got, distinctRoot(16)))
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		reopened, err := NewFreezer(dir, "", false, 128, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("reopen NewFreezer: %v", err)
+		}
+		defer reopened.Close()
+		got, err = reopened.Ancient("state_roots", 16)
+		if err != nil || !bytes.Equal(got, distinctRoot(16)) {
+			t.Fatalf("reopened Ancient(state_roots, 16): err=%v match=%v", err, bytes.Equal(got, distinctRoot(16)))
+		}
+	})
+}
+
+func TestPublishTransactionIndexRunRequiresRunsSyncDir(t *testing.T) {
+	dir := t.TempDir()
+	runPath := TransactionIndexRunPath(dir, 0, 16)
+	res, err := BuildTransactionIndexRun(runPath, TransactionIndexBuildOptions{
+		PrefixBits: AdaptiveTransactionIndexPrefixBits(16, 8),
+		StartBlock: 0,
+		EndBlock:   16,
+		Iterate: func(yield func(TransactionIndexEntry) error) error {
+			for n := uint64(0); n < 16; n++ {
+				var hash [32]byte
+				binary.BigEndian.PutUint64(hash[24:], n+1)
+				if err := yield(TransactionIndexEntry{
+					Hash:     hash,
+					Location: transactionLocationMarker | n<<transactionLocationOrdinalBits,
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildTransactionIndexRun: %v", err)
+	}
+
+	origSync := v2ReconcileSyncDir
+	defer func() { v2ReconcileSyncDir = origSync }()
+
+	runsDir := filepath.Clean(filepath.Join(dir, transactionIndexDirectoryName, transactionIndexRunsDirectory))
+	syncFail := errors.New("injected PublishTransactionIndexRun runs syncDir failure")
+	v2ReconcileSyncDir = func(name string) error {
+		if filepath.Clean(name) == runsDir {
+			return syncFail
+		}
+		return origSync(name)
+	}
+
+	if err := PublishTransactionIndexRun(dir, res); !errors.Is(err, syncFail) {
+		t.Fatalf("PublishTransactionIndexRun err=%v, want %v", err, syncFail)
+	}
+	manifestPath := filepath.Join(dir, transactionIndexDirectoryName, transactionIndexManifestName)
+	if _, statErr := os.Stat(manifestPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("tx-index manifest must not exist when runs syncDir fails, stat err=%v", statErr)
+	}
+
+	synced := make(map[string]int)
+	v2ReconcileSyncDir = func(name string) error {
+		synced[filepath.Clean(name)]++
+		return origSync(name)
+	}
+	if err := PublishTransactionIndexRun(dir, res); err != nil {
+		t.Fatalf("PublishTransactionIndexRun retry: %v", err)
+	}
+	if synced[runsDir] == 0 {
+		t.Fatalf("expected PublishTransactionIndexRun to sync %s, synced=%v", runsDir, synced)
+	}
+	store, err := OpenTransactionIndexStore(dir)
+	if err != nil {
+		t.Fatalf("OpenTransactionIndexStore: %v", err)
+	}
+	defer store.Close()
+	if store.Coverage() != 16 {
+		t.Fatalf("store.Coverage()=%d, want 16", store.Coverage())
+	}
+}
+
+func TestMigrateV2StaleRecoveredTxIndexRunAfterTruncateHeadIsRebuilt(t *testing.T) {
+	makeHash := func(tag byte, n uint64) [32]byte {
+		var h [32]byte
+		h[0] = tag
+		h[1] = byte(n)
+		binary.BigEndian.PutUint64(h[24:], n+1)
+		return h
+	}
+
+	for _, tc := range []struct {
+		name   string
+		etlBuf int
+	}{
+		{name: "inMemoryETL", etlBuf: 0},
+		{name: "spilledETL", etlBuf: 256},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+			if err != nil {
+				t.Fatalf("NewFreezer: %v", err)
+			}
+			auditSeedFreezerV1(t, f, 16)
+
+			// Build an uncommitted .gtxi run for [0,16) containing OLD hashes
+			// (tag 0xAA), simulating a run left behind before TruncateHead.
+			runPath := TransactionIndexRunPath(dir, 0, 16)
+			if _, err := BuildTransactionIndexRun(runPath, TransactionIndexBuildOptions{
+				PrefixBits: AdaptiveTransactionIndexPrefixBits(16, 8),
+				StartBlock: 0,
+				EndBlock:   16,
+				Iterate: func(yield func(TransactionIndexEntry) error) error {
+					for n := uint64(0); n < 16; n++ {
+						if err := yield(TransactionIndexEntry{
+							Hash:     makeHash(0xAA, n),
+							Location: transactionLocationMarker | n<<transactionLocationOrdinalBits,
+						}); err != nil {
+							return err
+						}
+					}
+					return nil
+				},
+			}); err != nil {
+				_ = f.Close()
+				t.Fatalf("pre-build stale .gtxi run: %v", err)
+			}
+
+			// TruncateHead(0) and re-append 16 replacement blocks (same cardinality!)
+			// whose transactions carry NEW hashes (tag 0xBB).
+			if _, err := f.TruncateHead(0); err != nil {
+				_ = f.Close()
+				t.Fatalf("TruncateHead(0): %v", err)
+			}
+			if _, err := f.ModifyAncients(func(op AncientWriteOp) error {
+				for n := uint64(0); n < 16; n++ {
+					body := append([]byte("replacement-"), auditBodyPayload(n)...)
+					if err := op.AppendRaw("bodies", n, body); err != nil {
+						return err
+					}
+					if err := op.AppendRaw("tx_infos", n, []byte(fmt.Sprintf("new-tx-%d", n))); err != nil {
+						return err
+					}
+					var root [32]byte
+					root[0] = 0xBB
+					binary.BigEndian.PutUint64(root[24:], n)
+					if err := op.AppendRaw("state_roots", n, root[:]); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				_ = f.Close()
+				t.Fatalf("re-append replacement blocks: %v", err)
+			}
+
+			res, err := f.MigrateV2(V2MigrationOptions{
+				Tables:                         []string{"bodies", "tx_infos", "state_roots"},
+				SegmentBlocks:                  16,
+				FrameBlocks:                    8,
+				Online:                         true,
+				KeepV1:                         true,
+				TransactionIndexPrefixBits:     8,
+				TransactionIndexETLBufferBytes: tc.etlBuf,
+				TransactionIndexEntries: func(number uint64, _ []byte) ([]TransactionIndexEntry, error) {
+					return []TransactionIndexEntry{{
+						Hash:     makeHash(0xBB, number),
+						Location: transactionLocationMarker | number<<transactionLocationOrdinalBits,
+					}}, nil
+				},
+			})
+			if err != nil {
+				_ = f.Close()
+				t.Fatalf("MigrateV2 over stale equal-cardinality .gtxi run: %v", err)
+			}
+			if res.End != 16 || res.TransactionIndexRuns != 1 || f.V2Coverage() != 16 || f.TransactionIndexCoverage() != 16 {
+				_ = f.Close()
+				t.Fatalf("unexpected MigrateV2 state: res=%+v v2=%d txIndex=%d", res, f.V2Coverage(), f.TransactionIndexCoverage())
+			}
+
+			verifyIndex := func(target *Freezer, label string) {
+				for n := uint64(0); n < 16; n++ {
+					wantLoc := transactionLocationMarker | n<<transactionLocationOrdinalBits
+					gotNew, err := target.TransactionIndexCandidates(makeHash(0xBB, n))
+					if err != nil || len(gotNew) != 1 || gotNew[0] != wantLoc {
+						t.Fatalf("%s: new hash[%d] candidates=%v err=%v, want [%d]", label, n, gotNew, err, wantLoc)
+					}
+					gotStale, err := target.TransactionIndexCandidates(makeHash(0xAA, n))
+					if err != nil || len(gotStale) != 0 {
+						t.Fatalf("%s: stale pre-TruncateHead hash[%d] leaked into published index: candidates=%v err=%v", label, n, gotStale, err)
+					}
+				}
+			}
+			verifyIndex(f, "live")
+			if err := f.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			reopened, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+			if err != nil {
+				t.Fatalf("reopen NewFreezer: %v", err)
+			}
+			defer reopened.Close()
+			verifyIndex(reopened, "reopened")
+		})
+	}
+}

@@ -561,6 +561,9 @@ func publishTransactionIndexMergeContext(ctx context.Context, ancientDir string,
 	if err := verifyTransactionIndexBuildResultContext(ctx, ancientDir, result); err != nil {
 		return zero, err
 	}
+	if err := v2ReconcileSyncDir(filepath.Dir(result.Path)); err != nil {
+		return zero, fmt.Errorf("transaction index merge: sync runs directory: %w", err)
+	}
 	manifest, err := readTransactionIndexManifest(base)
 	if err != nil {
 		return zero, err
