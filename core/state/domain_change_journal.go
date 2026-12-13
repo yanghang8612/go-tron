@@ -488,25 +488,26 @@ type storageLayoutSnapshot struct {
 const smallDomainChangeTouchThreshold = 8
 
 type domainChangeCollectScratch struct {
-	accounts            map[tcommon.Address]accountDomainJournalTouch
-	kvs                 map[kvDomainTouchKey]kvDomainJournalTouch
-	storages            map[storageDomainTouchKey]storageDomainJournalTouch
-	generations         map[tcommon.Address]generationDomainJournalTouch
-	layoutChangedAddrs  map[tcommon.Address]struct{}
-	overlay             *domainChangeCollectedOverlay
-	touchSeq            int
-	discardedBefore     map[tcommon.Address]int
-	accountList         []accountDomainJournalTouch
-	kvList              []kvDomainJournalTouch
-	accountKeys         []tcommon.Address
-	generationKeys      []tcommon.Address
-	kvKeys              []kvDomainTouchKey
-	storageKeys         []storageDomainTouchKey
-	extraStorageRows    []storagePhysicalKey
-	clearedStorageSlots []clearedStorageSlotTouch
-	overlayClears       []storageOverlayClearRecord
-	resetPrevGens       []flushedAddrGenKey
-	resetPrevGenSet     map[flushedAddrGenKey]struct{}
+	accounts              map[tcommon.Address]accountDomainJournalTouch
+	kvs                   map[kvDomainTouchKey]kvDomainJournalTouch
+	storages              map[storageDomainTouchKey]storageDomainJournalTouch
+	generations           map[tcommon.Address]generationDomainJournalTouch
+	layoutChangedAddrs    map[tcommon.Address]struct{}
+	overlay               *domainChangeCollectedOverlay
+	touchSeq              int
+	discardedBefore       map[tcommon.Address]int
+	accountList           []accountDomainJournalTouch
+	kvList                []kvDomainJournalTouch
+	accountKeys           []tcommon.Address
+	generationKeys        []tcommon.Address
+	kvKeys                []kvDomainTouchKey
+	storageKeys           []storageDomainTouchKey
+	extraStorageRows      []storagePhysicalKey
+	clearedStorageSlots   []clearedStorageSlotTouch
+	overlayClears         []storageOverlayClearRecord
+	resetPrevGens         []flushedAddrGenKey
+	resetPrevGenSet       map[flushedAddrGenKey]struct{}
+	nilObjSynthCandidates []tcommon.Address
 }
 
 type accountDomainJournalTouch struct {
@@ -684,6 +685,12 @@ func (s *StateDB) collectKVJournalTouch(scratch *domainChangeCollectScratch, e *
 	}
 	obj := s.stateObjects[e.address]
 	if obj == nil {
+		// R20-P1-04: Preserve evicted non-material synthetic owner addresses
+		// so emitSyntheticOwnerDisappearances still reconciles them against
+		// the restored checkpoint baseline even after FromMark resets changeSet.
+		if s.hasEffectiveFlushedSyntheticOwners(scratch.overlay) {
+			scratch.nilObjSynthCandidates = append(scratch.nilObjSynthCandidates, e.address)
+		}
 		return
 	}
 	touch := kvDomainJournalTouch{
@@ -817,6 +824,19 @@ func (s *StateDB) FlushDomainChangesSince(mark int, txNum uint64) error {
 }
 
 func (s *StateDB) publishDomainChangesSince(publisher StateDomainChangePublisher, mark int, txNum uint64) error {
+	if s.changeSet.implicitInitErr != nil {
+		return s.changeSet.implicitInitErr
+	}
+	if s.changeSet.invalidTxNumErr != nil {
+		return s.changeSet.invalidTxNumErr
+	}
+	destWriter := s.changeSet.writer
+	if runner, ok := publisher.(StateDomainChangeRunner); ok {
+		destWriter = runner.writer
+	}
+	if s.hasStalePublishedWriter(s.changeSet.blockNum, destWriter) {
+		return fmt.Errorf("state domain change capture: cannot publish to writer containing stale history for block %d; reconstruct onto a fresh writer", s.changeSet.blockNum)
+	}
 	// R19-P1-02: Never allow direct row publication to bypass an active or
 	// abandoned unpublished stage or mix rows into an already-published packed
 	// block checkpoint.
@@ -855,7 +875,19 @@ func (s *StateDB) publishDomainChangesSince(publisher StateDomainChangePublisher
 		s.clearPendingDomainChangeFlushState()
 		return fmt.Errorf("state domain change stage: nil publisher")
 	}
-	if err := publisher.PublishStateDomainChanges(changes); err != nil {
+	if runner, ok := publisher.(StateDomainChangeRunner); ok {
+		if attemptedWrite, err := runner.publishChanges(changes); err != nil {
+			if attemptedWrite {
+				s.recordStalePublishedWriter(s.changeSet.blockNum, runner.writer)
+			}
+			s.changeSet.seq = savedSeq
+			s.changeSet.txNum = savedTxNum
+			s.changeSet.beginTxNum = savedBeginTxNum
+			s.changeSet.endTxNum = savedEndTxNum
+			s.clearPendingDomainChangeFlushState()
+			return err
+		}
+	} else if err := publisher.PublishStateDomainChanges(changes); err != nil {
 		s.changeSet.seq = savedSeq
 		s.changeSet.txNum = savedTxNum
 		s.changeSet.beginTxNum = savedBeginTxNum
@@ -1055,76 +1087,45 @@ func (s *StateDB) applyCurrentPendingToOverlay(ov *domainChangeCollectedOverlay,
 		for _, item := range s.changeSet.pendingFlushedSlots {
 			ag := flushedAddrGenKey{addr: item.key.addr, gen: item.key.gen}
 			if item.remove {
-				// R18-P3-03: On the first unfolded overlay removal for ag,
-				// copy-on-write materialize remaining live lower-layer slots
-				// into ov.storageSlots and set ov.storageSlotsCleared[ag]
-				// (with full undo entries) so subsequent unfolded removals and
-				// lookups stay O(live_K) without rescanning inherited sets.
-				if _, cleared := ov.storageSlotsCleared[ag]; !cleared {
-					lowerFlushed := s.changeSet.flushedStorageSlotsByAddrGen[ag]
-					hasLowerCopied := s.hasCopiedStorageSlotsInAddrGen(ag, false)
-					if len(lowerFlushed) > 0 || hasLowerCopied {
-						if ov.storageSlotsCleared == nil {
-							ov.storageSlotsCleared = make(map[flushedAddrGenKey]struct{}, 4)
+				// R18-P3-03 / R20-P3-01: On the first unfolded overlay removal for ag,
+				// copy-on-write materialize remaining live lower-layer slots through
+				// the rollback-aware effective iterator so post-rollback previews
+				// never import reverted unpublished slots into ov.
+				if _, cleared := ov.storageSlotsCleared[ag]; !cleared && s.hasAnyEffectiveFlushedStorageSlots(nil) {
+					var materialized bool
+					_ = s.forEachEffectiveFlushedStorageSlotInAddrGen(nil, ag, func(lsk flushedStorageSlotKey, lRow tcommon.Hash) error {
+						if !materialized {
+							materialized = true
+							if ov.storageSlotsCleared == nil {
+								ov.storageSlotsCleared = make(map[flushedAddrGenKey]struct{}, 4)
+							}
+							frame.slotClearedUndo = append(frame.slotClearedUndo, ovSlotClearedUndo{ag: ag, hadPrev: false})
+							ov.storageSlotsCleared[ag] = struct{}{}
 						}
-						frame.slotClearedUndo = append(frame.slotClearedUndo, ovSlotClearedUndo{ag: ag, hadPrev: false})
-						ov.storageSlotsCleared[ag] = struct{}{}
-						hint := len(lowerFlushed)
-						if hasLowerCopied && s.copiedPublished != nil {
-							hint += len(s.copiedPublished.storageSlotsByAddrGen[ag])
+						if lsk == item.key {
+							return nil
+						}
+						if _, inOv := ov.storageSlots[lsk]; inOv {
+							return nil
+						}
+						if _, inDel := ov.storageSlotsDel[lsk]; inDel {
+							return nil
 						}
 						slots := ov.storageSlotsByAG[ag]
 						if slots == nil {
-							slots = make(map[flushedStorageSlotKey]struct{}, hint)
+							slots = make(map[flushedStorageSlotKey]struct{}, 4)
 							ov.storageSlotsByAG[ag] = slots
-							if ov.storageSlotsByAGCap == nil {
-								ov.storageSlotsByAGCap = make(map[flushedAddrGenKey]int, 4)
-							}
-							ov.storageSlotsByAGCap[ag] = hint
 						}
-						materialize := func(lsk flushedStorageSlotKey, lRow tcommon.Hash) {
-							if lsk == item.key {
-								return
-							}
-							if _, inOv := ov.storageSlots[lsk]; inOv {
-								return
-							}
-							if _, inDel := ov.storageSlotsDel[lsk]; inDel {
-								return
-							}
-							frame.slotUndo = append(frame.slotUndo, ovSlotUndo{key: lsk, hadVal: false, hadDel: false})
-							ov.storageSlots[lsk] = lRow
-							slots[lsk] = struct{}{}
+						frame.slotUndo = append(frame.slotUndo, ovSlotUndo{key: lsk, hadVal: false, hadDel: false})
+						ov.storageSlots[lsk] = lRow
+						slots[lsk] = struct{}{}
+						return nil
+					})
+					if slots := ov.storageSlotsByAG[ag]; len(slots) > ov.storageSlotsByAGCap[ag] {
+						if ov.storageSlotsByAGCap == nil {
+							ov.storageSlotsByAGCap = make(map[flushedAddrGenKey]int, 4)
 						}
-						for lsk := range lowerFlushed {
-							s.changeSet.flushedSlotSecondaryVisits++
-							if lRow, ok := s.changeSet.flushedStorageSlots[lsk]; ok {
-								materialize(lsk, lRow)
-							}
-						}
-						if hasLowerCopied && s.copiedPublished != nil {
-							for lsk := range s.copiedPublished.storageSlotsByAddrGen[ag] {
-								s.changeSet.flushedSlotSecondaryVisits++
-								if _, inFlushed := s.changeSet.flushedStorageSlots[lsk]; inFlushed {
-									continue
-								}
-								if _, del := s.changeSet.flushedStorageSlotsDel[lsk]; del {
-									continue
-								}
-								if lRow, ok := s.copiedPublished.storageSlots[lsk]; ok {
-									materialize(lsk, lRow)
-								}
-							}
-						}
-						if len(slots) == 0 {
-							delete(ov.storageSlotsByAG, ag)
-							delete(ov.storageSlotsByAGCap, ag)
-						} else if len(slots) > ov.storageSlotsByAGCap[ag] {
-							if ov.storageSlotsByAGCap == nil {
-								ov.storageSlotsByAGCap = make(map[flushedAddrGenKey]int, 4)
-							}
-							ov.storageSlotsByAGCap[ag] = len(slots)
-						}
+						ov.storageSlotsByAGCap[ag] = len(slots)
 					}
 				}
 				prevRow, hadVal := ov.storageSlots[item.key]
@@ -1783,15 +1784,22 @@ func (s *StateDB) rawAcceptedKVGeneration(addr tcommon.Address) (flushedKVGenSta
 
 // rollbackPublishedBaseline returns the surviving published checkpoint baseline
 // (or nil -> immutable copiedPublished fallback) whenever rollback invalidation
-// is active (R19-P1-01, R19-P3-01).
+// is active OR capture is temporarily disabled while a valid checkpoint exists
+// (R19-P1-01, R19-P3-01, R20-P2-02(B)).
 func (s *StateDB) rollbackPublishedBaseline() (*domainPublishedBaseline, bool) {
-	if s == nil || !s.captureInvalidatedByRollback() {
+	if s == nil {
 		return nil, false
 	}
-	if s.domainPublishCheckpoint.valid {
+	if s.captureInvalidatedByRollback() {
+		if s.domainPublishCheckpoint.valid {
+			return s.domainPublishCheckpoint.publishedBaseline, true
+		}
+		return nil, true
+	}
+	if s.domainPublishCheckpoint.valid && !s.changeSet.enabled {
 		return s.domainPublishCheckpoint.publishedBaseline, true
 	}
-	return nil, true
+	return nil, false
 }
 
 // useRollbackBaselineForPreview reports whether raw post-rollback previews
@@ -1799,7 +1807,13 @@ func (s *StateDB) rollbackPublishedBaseline() (*domainPublishedBaseline, bool) {
 // Preserves legacy historical disappearance cleanup when no unpublished stage
 // was buffered and no surviving published checkpoint exists (TestRound9_R8P301).
 func (s *StateDB) useRollbackBaselineForPreview() bool {
-	return s != nil && s.captureInvalidatedByRollback() && (s.domainPublishCheckpoint.valid || s.domainCaptureHasUnpublishedStage)
+	if s == nil {
+		return false
+	}
+	if s.captureInvalidatedByRollback() && (s.domainPublishCheckpoint.valid || s.domainCaptureHasUnpublishedStage) {
+		return true
+	}
+	return s.domainPublishCheckpoint.valid && !s.changeSet.enabled
 }
 
 // acceptedSyntheticOwner returns the accepted (committed-to-flush or inherited
@@ -2745,6 +2759,17 @@ func (s *StateDB) appendDomainChangesSinceWithMode(dst []*rawdb.StateDomainChang
 	if !forPreview && (s.domainCaptureRevertedPastAccepted || s.changeSet.revertedPastAccepted) {
 		return nil, fmt.Errorf("state domain change capture: invalidated by snapshot revert to journal mark %d below accepted mark %d; reconstruct capture via BeginDomainChangeJournalCaptureFromMark / BeginDomainChangeStageFromMark before publishing", s.domainCaptureRevertedToMark, s.domainCaptureRevertedAcceptedMark)
 	}
+	if !forPreview && s.changeSet.implicitInitErr != nil {
+		return nil, s.changeSet.implicitInitErr
+	}
+	if !forPreview && s.changeSet.invalidTxNumErr != nil {
+		return nil, s.changeSet.invalidTxNumErr
+	}
+	// R20-P2-05(A): Reject real publication marks preceding already-accepted
+	// flushedJournalMark while preserving intentional earlier raw previews.
+	if !forPreview && mark < s.changeSet.flushedJournalMark {
+		return nil, fmt.Errorf("state domain change capture: flush mark %d precedes already accepted journal mark %d", mark, s.changeSet.flushedJournalMark)
+	}
 	if !forPreview && (s.domainCaptureReconstructPending || s.changeSet.reconstructPrefixPending) && mark > s.domainCaptureReconstructStartMark {
 		return nil, fmt.Errorf("state domain change capture: flush mark %d skips surviving reconstructed journal prefix starting at mark %d", mark, s.domainCaptureReconstructStartMark)
 	}
@@ -3216,6 +3241,9 @@ func resetDomainChangeCollectScratch(scratch *domainChangeCollectScratch) {
 	if len(scratch.resetPrevGenSet) > 0 {
 		clear(scratch.resetPrevGenSet)
 	}
+	if len(scratch.nilObjSynthCandidates) > 0 {
+		scratch.nilObjSynthCandidates = scratch.nilObjSynthCandidates[:0]
+	}
 }
 
 func (s *StateDB) appendNoJournalDomainChanges(dst []*rawdb.StateDomainChange, accounts []accountFinalDomainTouch, kvs []kvFinalDomainTouch, ov *domainChangeCollectedOverlay, extraDirtySynth map[tcommon.Address]uint64) ([]*rawdb.StateDomainChange, error) {
@@ -3323,6 +3351,12 @@ func (s *StateDB) collectGenerationJournalTouch(scratch *domainChangeCollectScra
 func (s *StateDB) collectStorageOverlayClearTouch(scratch *domainChangeCollectScratch, e storageOverlayClearChange) {
 	obj := s.stateObjects[e.address]
 	if obj == nil {
+		// R20-P1-04: Preserve evicted non-material synthetic owner addresses
+		// so emitSyntheticOwnerDisappearances still reconciles them against
+		// the restored checkpoint baseline even after FromMark resets changeSet.
+		if s.hasEffectiveFlushedSyntheticOwners(scratch.overlay) {
+			scratch.nilObjSynthCandidates = append(scratch.nilObjSynthCandidates, e.address)
+		}
 		return
 	}
 	seq := nextScratchTouchSeq(scratch)
@@ -3878,6 +3912,9 @@ func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratc
 	for _, addr := range scratch.generationKeys {
 		recordSynthCandidate(addr)
 	}
+	for _, addr := range scratch.nilObjSynthCandidates {
+		recordSynthCandidate(addr)
+	}
 	for addr, rev := range s.changeSet.dirtySyntheticOwners {
 		s.changeSet.dirtySynthCandidateVisits++
 		recordSynthCandidate(addr)
@@ -4174,13 +4211,18 @@ func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratc
 		}
 		idx := obj.dirtyStoragePhysIdx
 		if idx == nil || idx.prefix != layout.prefix || idx.hashSlot != layout.hashSlot || idx.legacyByRow == nil {
-			if idx == nil {
-				idx = &dirtyStoragePhysicalIndex{}
+			addrHash, _, _, _ := s.resolveStorageLayoutForObject(obj)
+			if idx == nil || idx.addrHash != addrHash || idx.prefix != layout.prefix || idx.hashSlot != layout.hashSlot {
+				idx = &dirtyStoragePhysicalIndex{
+					addrHash: addrHash,
+					prefix:   layout.prefix,
+					hashSlot: layout.hashSlot,
+				}
 				obj.dirtyStoragePhysIdx = idx
 			}
-			idx.prefix = layout.prefix
-			idx.hashSlot = layout.hashSlot
 			idx.legacyByRow = make(map[tcommon.Hash]map[tcommon.Hash]struct{}, len(obj.dirtyStorage))
+			idx.legacyByRowCap = make(map[tcommon.Hash]int, len(obj.dirtyStorage))
+			idx.legacySingleton = nil
 			idx.legacyMaxHeap = nil
 			for slot := range obj.dirtyStorage {
 				s.changeSet.dirtyStorageScanVisits++
@@ -4191,6 +4233,17 @@ func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratc
 					idx.legacyByRow[resolved] = bucket
 				}
 				bucket[slot] = struct{}{}
+			}
+			for resolved, bucket := range idx.legacyByRow {
+				idx.legacyByRowCap[resolved] = len(bucket)
+				if len(bucket) == 1 {
+					if idx.legacySingleton == nil {
+						idx.legacySingleton = make(map[tcommon.Hash]tcommon.Hash, len(idx.legacyByRow))
+					}
+					for sl := range bucket {
+						idx.legacySingleton[resolved] = sl
+					}
+				}
 			}
 		}
 		if legacyIndexes == nil {
@@ -5205,6 +5258,12 @@ func (s *StateDB) prepareJournalDomainChange(change *rawdb.StateDomainChange) *r
 func (c *domainChangeSetCapture) publishCommitDomainChange(change *rawdb.StateDomainChange) error {
 	if c == nil || !c.enabled || !c.captureAtCommit || change == nil {
 		return nil
+	}
+	if c.implicitInitErr != nil {
+		return c.implicitInitErr
+	}
+	if c.invalidTxNumErr != nil {
+		return c.invalidTxNumErr
 	}
 	prepared := c.prepareDomainChange(change)
 	return defaultStateDomainChangeRunner(c.writer).PublishStateDomainChanges([]*rawdb.StateDomainChange{prepared})

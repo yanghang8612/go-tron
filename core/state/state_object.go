@@ -676,6 +676,8 @@ type dirtyStoragePhysicalIndex struct {
 	hashSlot        bool
 	optByHash       map[tcommon.Hash]tcommon.Hash              // Keccak256(addrHash || slot) -> logical slot
 	legacyByRow     map[tcommon.Hash]map[tcommon.Hash]struct{} // storageRowKeyWithLayout(slot, prefix, hashSlot) -> logical slots
+	legacyByRowCap  map[tcommon.Hash]int                       // peak bucket cardinality for geometric compaction (R20-P3-03)
+	legacySingleton map[tcommon.Hash]tcommon.Hash              // O(1) direct singleton logical slot cache (R20-P3-03)
 	legacyMaxHeap   map[tcommon.Hash][]tcommon.Hash            // lazy max-heap of logical slots per colliding legacy row (R19-P3-04)
 	legacyInsertOps uint64
 }
@@ -716,9 +718,10 @@ func siftDownSlotMaxHeap(h []tcommon.Hash, i int, visits *uint64) {
 }
 
 // maxLegacySlot returns the lexicographically largest logical slot currently
-// mapped to rowKey under Java TRON V0 storage semantics. Single-slot buckets
-// resolve in O(1); multi-slot colliding buckets use a lazily built max-heap
-// with amortized O(log B) winner updates and periodic compaction (R19-P3-04).
+// mapped to rowKey under Go logical dirty-storage commit ordering (bytes.Compare).
+// Single-slot buckets resolve in O(1) via legacySingleton; multi-slot colliding
+// buckets use a lazily built max-heap with amortized O(log B) winner updates
+// and bounded retention (R19-P3-04, R20-P3-03).
 func (idx *dirtyStoragePhysicalIndex) maxLegacySlot(rowKey tcommon.Hash, visits *uint64) (tcommon.Hash, bool) {
 	if idx == nil || idx.legacyByRow == nil {
 		return tcommon.Hash{}, false
@@ -728,10 +731,20 @@ func (idx *dirtyStoragePhysicalIndex) maxLegacySlot(rowKey tcommon.Hash, visits 
 	case 0:
 		return tcommon.Hash{}, false
 	case 1:
+		if sl, ok := idx.legacySingleton[rowKey]; ok {
+			if visits != nil {
+				*visits++
+			}
+			return sl, true
+		}
 		for sl := range bucket {
 			if visits != nil {
 				*visits++
 			}
+			if idx.legacySingleton == nil {
+				idx.legacySingleton = make(map[tcommon.Hash]tcommon.Hash, 2)
+			}
+			idx.legacySingleton[rowKey] = sl
 			return sl, true
 		}
 	}
@@ -804,9 +817,28 @@ func (s *stateObject) recordDirtyStorageOrigin(key tcommon.Hash, origin storageO
 			_, already := slots[key]
 			slots[key] = struct{}{}
 			idx.legacyInsertOps++
+			if len(slots) == 1 {
+				if idx.legacySingleton == nil {
+					idx.legacySingleton = make(map[tcommon.Hash]tcommon.Hash, 2)
+				}
+				idx.legacySingleton[rowKey] = key
+			} else {
+				delete(idx.legacySingleton, rowKey)
+			}
+			if len(slots) > idx.legacyByRowCap[rowKey] {
+				if idx.legacyByRowCap == nil {
+					idx.legacyByRowCap = make(map[tcommon.Hash]int, 2)
+				}
+				idx.legacyByRowCap[rowKey] = len(slots)
+			}
 			if !already && len(idx.legacyMaxHeap) > 0 {
 				if h := idx.legacyMaxHeap[rowKey]; len(h) > 0 {
-					idx.legacyMaxHeap[rowKey] = pushSlotMaxHeap(h, key)
+					h = pushSlotMaxHeap(h, key)
+					if len(h) > len(slots)*4 && len(h) >= 32 {
+						delete(idx.legacyMaxHeap, rowKey)
+					} else {
+						idx.legacyMaxHeap[rowKey] = h
+					}
 				}
 			}
 		}
@@ -833,9 +865,49 @@ func (s *stateObject) deleteDirtyStorageOrigin(key tcommon.Hash) {
 			rowKey := storageRowKeyWithLayout(key, idx.prefix, idx.hashSlot)
 			if bucket := idx.legacyByRow[rowKey]; len(bucket) > 0 {
 				delete(bucket, key)
-				if len(bucket) == 0 {
+				switch len(bucket) {
+				case 0:
 					delete(idx.legacyByRow, rowKey)
+					delete(idx.legacyByRowCap, rowKey)
+					delete(idx.legacySingleton, rowKey)
 					delete(idx.legacyMaxHeap, rowKey)
+				case 1:
+					// R20-P3-03(A): Compact sparse singleton buckets back to
+					// capacity 1 and cache the sole surviving slot directly for
+					// O(1) lookup; drop any stale multi-slot heap.
+					var sole tcommon.Hash
+					for sl := range bucket {
+						sole = sl
+					}
+					if idx.legacyByRowCap[rowKey] > 1 {
+						compact := make(map[tcommon.Hash]struct{}, 1)
+						compact[sole] = struct{}{}
+						idx.legacyByRow[rowKey] = compact
+						if idx.legacyByRowCap == nil {
+							idx.legacyByRowCap = make(map[tcommon.Hash]int, 2)
+						}
+						idx.legacyByRowCap[rowKey] = 1
+					}
+					if idx.legacySingleton == nil {
+						idx.legacySingleton = make(map[tcommon.Hash]tcommon.Hash, 2)
+					}
+					idx.legacySingleton[rowKey] = sole
+					delete(idx.legacyMaxHeap, rowKey)
+				default:
+					if capHint := idx.legacyByRowCap[rowKey]; capHint >= 16 && len(bucket)*4 <= capHint {
+						compact := make(map[tcommon.Hash]struct{}, len(bucket))
+						for sl := range bucket {
+							compact[sl] = struct{}{}
+						}
+						idx.legacyByRow[rowKey] = compact
+						idx.legacyByRowCap[rowKey] = len(compact)
+					}
+					// R20-P3-03(B): Enforce lazy-heap retention bound during
+					// deletion/revert so repeated insert+revert loops without
+					// querying maxLegacySlot cannot grow legacyMaxHeap unboundedly.
+					if h := idx.legacyMaxHeap[rowKey]; len(h) > len(bucket)*4 && len(h) >= 32 {
+						delete(idx.legacyMaxHeap, rowKey)
+					}
 				}
 			}
 		}

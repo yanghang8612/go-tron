@@ -965,13 +965,18 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 		(len(s.domainStageRetainedNoJournalAccounts) > 0 && s.domainStageRetainedNoJournalAccounts[len(s.domainStageRetainedNoJournalAccounts)-1].journalPos > to)
 	trackNoJournalKV := (len(s.domainChangeNoJournalKVs) > 0 && s.domainChangeNoJournalKVs[len(s.domainChangeNoJournalKVs)-1].journalPos > to) ||
 		(len(s.domainStageRetainedNoJournalKVs) > 0 && s.domainStageRetainedNoJournalKVs[len(s.domainStageRetainedNoJournalKVs)-1].journalPos > to)
+	type envUndoInfo struct {
+		idx                    int
+		fromCode               bool
+		prevSyntheticCandidate bool
+	}
 	var (
 		versionedRevertedAddrs     map[tcommon.Address]struct{}
 		clearAllStorageCheckedAddr map[tcommon.Address]struct{}
 		revertedDurableAbsentAddrs map[tcommon.Address]struct{}
 		revertedMetaAddrs          map[tcommon.Address]struct{}
 		minAccUndoIdx              map[tcommon.Address]int
-		minEnvUndoIdx              map[tcommon.Address]int
+		minEnvUndo                 map[tcommon.Address]envUndoInfo
 		minKVUndoIdx               map[noJournalKVKey]int
 		minKVResetUndoIdx          map[tcommon.Address]int
 	)
@@ -1161,17 +1166,21 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 				}
 			case codeChange:
 				if trackNoJournalAcc {
-					if minEnvUndoIdx == nil {
-						minEnvUndoIdx = make(map[tcommon.Address]int, 2)
+					if minEnvUndo == nil {
+						minEnvUndo = make(map[tcommon.Address]envUndoInfo, 2)
 					}
-					minEnvUndoIdx[e.address] = i
+					minEnvUndo[e.address] = envUndoInfo{
+						idx:                    i,
+						fromCode:               true,
+						prevSyntheticCandidate: e.prevSyntheticCandidate,
+					}
 				}
 			case kvResetChange:
 				if trackNoJournalAcc {
-					if minEnvUndoIdx == nil {
-						minEnvUndoIdx = make(map[tcommon.Address]int, 2)
+					if minEnvUndo == nil {
+						minEnvUndo = make(map[tcommon.Address]envUndoInfo, 2)
 					}
-					minEnvUndoIdx[e.address] = i
+					minEnvUndo[e.address] = envUndoInfo{idx: i}
 				}
 				if trackNoJournalKV {
 					if minKVResetUndoIdx == nil {
@@ -1256,17 +1265,28 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 				if minIdx, undone := minAccUndoIdx[item.address]; undone && minIdx < item.journalPos {
 					continue
 				}
-				// R19-P2-03(B): When an earlier codeChange or kvResetChange
-				// reverted codeHash / accountKVGeneration while leaving the
-				// no-journal reward alive, rebase the serialized V5 outer
-				// envelope with the restored post-revert generation & codeHash.
-				if minEnv, envUndone := minEnvUndoIdx[item.address]; envUndone && minEnv < item.journalPos && len(item.prevLatest) > 0 {
-					if obj := s.stateObjects[item.address]; obj != nil && !obj.deleted && !obj.selfDestructed {
-						if fields, err := splitStateAccountV3(item.prevLatest); err == nil {
-							size := stateAccountV5EncodedSize(fields.accountProto, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
-							buf := s.journalLatestArena.alloc(size)
-							out := appendStateAccountV2Fields(buf[:0], StateAccountVersion, fields.accountProto, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
-							item.prevLatest = out[:len(out):len(out)]
+				// R19-P2-03(B) / R20-P2-03: When an earlier codeChange or
+				// kvResetChange reverted codeHash / accountKVGeneration while
+				// leaving the no-journal reward alive, restore synthetic-owner
+				// candidate classification if SetCode had transitioned a
+				// durably absent synthetic account, or otherwise rebase the
+				// serialized V5 outer envelope with the restored gen & codeHash.
+				if envInfo, envUndone := minEnvUndo[item.address]; envUndone && envInfo.idx < item.journalPos {
+					if envInfo.fromCode && envInfo.prevSyntheticCandidate {
+						item.prevSyntheticCandidate = true
+						if st, ok := s.effectiveCurrentSyntheticOwner(item.address); ok && len(st.envelope) > 0 {
+							item.prevLatest = bytes.Clone(st.envelope)
+						} else {
+							item.prevLatest = nil
+						}
+					} else if len(item.prevLatest) > 0 {
+						if obj := s.stateObjects[item.address]; obj != nil && !obj.deleted && !obj.selfDestructed {
+							if fields, err := splitStateAccountV3(item.prevLatest); err == nil {
+								size := stateAccountV5EncodedSize(fields.accountProto, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
+								buf := s.journalLatestArena.alloc(size)
+								out := appendStateAccountV2Fields(buf[:0], StateAccountVersion, fields.accountProto, EmptyKVRoot, obj.accountKVGeneration, obj.codeHash)
+								item.prevLatest = out[:len(out):len(out)]
+							}
 						}
 					}
 				}
