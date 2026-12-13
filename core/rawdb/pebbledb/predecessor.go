@@ -36,6 +36,11 @@ func seekBefore(source reverseIterSource, prefix, upper []byte) (key, value []by
 	return
 }
 func (d *Database) SeekPrefixBefore(prefix, upper []byte) ([]byte, []byte, bool, error) {
+	d.quitLock.RLock()
+	defer d.quitLock.RUnlock()
+	if d.closed {
+		return nil, nil, false, pebble.ErrClosed
+	}
 	return seekBefore(d.db, prefix, upper)
 }
 func (s *keyValueSnapshot) SeekPrefixBefore(prefix, upper []byte) ([]byte, []byte, bool, error) {

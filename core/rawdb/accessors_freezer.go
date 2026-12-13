@@ -70,12 +70,7 @@ func ReadBlockRawStrict(db ethdb.KeyValueReader, number uint64) ([]byte, bool, e
 		}
 	}
 	key := blockKey(number)
-	kv := db
-	if cdb != nil && cdb.KeyValueStore != nil {
-		kv = cdb.KeyValueStore
-	} else if view, ok := db.(*ChainDBReadView); ok && view != nil && view.reader != nil {
-		kv = view.reader
-	}
+	kv := unwrapFreezerPresenceReader(db, cdb)
 	if reader, ok := kv.(interface {
 		GetWithPresence([]byte) ([]byte, bool, error)
 	}); ok {
@@ -135,6 +130,16 @@ func ReadTransactionInfosRaw(db ethdb.KeyValueReader, number uint64) []byte {
 	return data
 }
 
+func unwrapFreezerPresenceReader(db ethdb.KeyValueReader, cdb *ChainDB) ethdb.KeyValueReader {
+	if cdb != nil && cdb.KeyValueStore != nil {
+		return cdb.KeyValueStore
+	}
+	if view, ok := db.(*ChainDBReadView); ok && view != nil && view.reader != nil {
+		return view.reader
+	}
+	return db
+}
+
 // ReadTransactionInfosRawStrict returns the raw per-block TransactionRet row
 // and preserves freezer/hot-KV read errors. A missing row is not an error:
 // old empty-block fixtures and pre-backfill data can legitimately lack tx-info
@@ -144,25 +149,51 @@ func ReadTransactionInfosRawStrict(db ethdb.KeyValueReader, number uint64) ([]by
 	if db == nil {
 		return nil, false, fmt.Errorf("rawdb: nil database during read transaction infos raw")
 	}
-	if cdb, ok := db.(*ChainDB); ok {
-		if cdb == nil {
+	var cdb *ChainDB
+	if chainDB, ok := db.(*ChainDB); ok {
+		if chainDB == nil {
 			return nil, false, fmt.Errorf("rawdb: nil database during read transaction infos raw")
 		}
+		cdb = chainDB
 		data, ok, err := readAncientStrict(cdb, ancientTxInfos, number)
 		if err != nil || ok {
 			return data, ok, err
 		}
 	}
 	key := txInfoBlockKey(number)
+	kv := unwrapFreezerPresenceReader(db, cdb)
+	if reader, ok := kv.(interface {
+		GetWithPresence([]byte) ([]byte, bool, error)
+	}); ok {
+		data, found, err := reader.GetWithPresence(key)
+		if err != nil || found {
+			return data, found, err
+		}
+		// Close the concurrent freeze TOCTOU window where a background pass
+		// publishes an ancient segment and deletes hot `tib-<num>` between our
+		// initial ancient miss and the hot lookup above.
+		if cdb != nil {
+			return readAncientStrict(cdb, ancientTxInfos, number)
+		}
+		return nil, false, nil
+	}
 	exists, err := db.Has(key)
 	if err != nil {
 		return nil, false, err
 	}
 	if !exists {
+		if cdb != nil {
+			return readAncientStrict(cdb, ancientTxInfos, number)
+		}
 		return nil, false, nil
 	}
 	data, err := db.Get(key)
 	if err != nil {
+		if cdb != nil {
+			if ancientData, ok, ancientErr := readAncientStrict(cdb, ancientTxInfos, number); ancientErr != nil || ok {
+				return ancientData, ok, ancientErr
+			}
+		}
 		return nil, false, err
 	}
 	return data, true, nil
@@ -261,27 +292,46 @@ func ReadBlockStateRootRawStrict(db ethdb.KeyValueReader, hash common.Hash) ([]b
 	if db == nil {
 		return nil, false, fmt.Errorf("rawdb: nil database during read block state root")
 	}
-	if cdb, ok := db.(*ChainDB); ok && cdb == nil {
-		return nil, false, fmt.Errorf("rawdb: nil database during read block state root")
+	var cdb *ChainDB
+	if chainDB, ok := db.(*ChainDB); ok {
+		if chainDB == nil {
+			return nil, false, fmt.Errorf("rawdb: nil database during read block state root")
+		}
+		cdb = chainDB
 	}
 	key := blockStateRootKey(hash.Bytes())
-	exists, err := db.Has(key)
-	if err != nil {
-		return nil, false, err
-	}
-	if exists {
-		data, err := db.Get(key)
+	kv := unwrapFreezerPresenceReader(db, cdb)
+	if reader, ok := kv.(interface {
+		GetWithPresence([]byte) ([]byte, bool, error)
+	}); ok {
+		data, found, err := reader.GetWithPresence(key)
 		if err != nil {
 			return nil, false, err
 		}
-		if len(data) != common.HashLength {
-			return nil, true, fmt.Errorf("rawdb: block state root %x has length %d, want %d", hash.Bytes(), len(data), common.HashLength)
+		if found {
+			if len(data) != common.HashLength {
+				return nil, true, fmt.Errorf("rawdb: block state root %x has length %d, want %d", hash.Bytes(), len(data), common.HashLength)
+			}
+			return data, true, nil
 		}
-		return data, true, nil
+	} else {
+		exists, err := db.Has(key)
+		if err != nil {
+			return nil, false, err
+		}
+		if exists {
+			data, err := db.Get(key)
+			if err != nil {
+				return nil, false, err
+			}
+			if len(data) != common.HashLength {
+				return nil, true, fmt.Errorf("rawdb: block state root %x has length %d, want %d", hash.Bytes(), len(data), common.HashLength)
+			}
+			return data, true, nil
+		}
 	}
 
-	cdb, ok := db.(*ChainDB)
-	if !ok {
+	if cdb == nil {
 		return nil, false, nil
 	}
 	num, ok, err := ReadBlockNumberStrict(cdb, hash)
@@ -347,7 +397,7 @@ func DeleteFrozenBlockRange(db ethdb.KeyValueStore, lo, hi uint64) error {
 	}
 	if batcher, ok := db.(ethdb.Batcher); ok {
 		batch := batcher.NewBatch()
-		defer batch.Reset()
+		defer batch.Close()
 		if err := deleteFrozenBlockRows(batch, lo, hi); err != nil {
 			return err
 		}
@@ -412,7 +462,7 @@ func DeleteFrozenBlockRangeWithStateRoots(db ethdb.KeyValueStore, lo, hi uint64,
 	}
 	if batcher, ok := db.(ethdb.Batcher); ok {
 		batch := batcher.NewBatch()
-		defer batch.Reset()
+		defer batch.Close()
 		if err := deleteFrozenBlockRows(batch, lo, hi); err != nil {
 			return err
 		}
@@ -525,7 +575,7 @@ func DeleteFrozenBlockHashesInRange(db ethdb.KeyValueStore, lo, hi uint64) (dele
 	var pending int
 	if batcher, ok := db.(ethdb.Batcher); ok {
 		batch = batcher.NewBatch()
-		defer batch.Reset()
+		defer batch.Close()
 	}
 	flush := func() error {
 		if batch == nil || pending == 0 {
@@ -586,7 +636,7 @@ func DeleteFrozenBlockStateRoots(db ethdb.KeyValueStore, blockHashes []common.Ha
 	}
 	if batcher, ok := db.(ethdb.Batcher); ok {
 		batch := batcher.NewBatch()
-		defer batch.Reset()
+		defer batch.Close()
 		for _, hash := range blockHashes {
 			if err := batch.Delete(blockStateRootKey(hash.Bytes())); err != nil {
 				return err

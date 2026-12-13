@@ -1,0 +1,653 @@
+package rawdb
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/state/kvdomains"
+	"github.com/tronprotocol/go-tron/core/types"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
+)
+
+type changeSetDecodeCountingDB struct {
+	ethdb.KeyValueStore
+	changeSetIterCreates atomic.Int64
+	changeSetGetCalls    atomic.Int64
+}
+
+func (db *changeSetDecodeCountingDB) NewIterator(prefix, start []byte) ethdb.Iterator {
+	if bytes.HasPrefix(prefix, stateChangeSetPrefix) {
+		db.changeSetIterCreates.Add(1)
+	}
+	return db.KeyValueStore.NewIterator(prefix, start)
+}
+
+func (db *changeSetDecodeCountingDB) Get(key []byte) ([]byte, error) {
+	if bytes.HasPrefix(key, stateChangeSetPrefix) {
+		db.changeSetGetCalls.Add(1)
+	}
+	return db.KeyValueStore.Get(key)
+}
+
+// TestReadFirstStateDomainChangeSinglePassDecodeAndSemantics covers STORAGE-06:
+// verifies 1 packed-block decode per candidate (not 2), SHA-256 hash-collision
+// safety, out-of-window skippedTxWindow tracking (solid-posting cache safety),
+// and context cancellation.
+func TestReadFirstStateDomainChangeSinglePassDecodeAndSemantics(t *testing.T) {
+	base := NewMemoryDatabase()
+	counter := &changeSetDecodeCountingDB{KeyValueStore: base}
+
+	owner := common.BytesToAddress([]byte{0x41, 0x11, 0x22, 0x33})
+	otherOwner := common.BytesToAddress([]byte{0x41, 0x99, 0x88, 0x77})
+	key := []byte("slot-target")
+	latestKey := StateKVLatestCommitmentKey(owner, 0, kvdomains.ContractStorage, key)
+	targetHash := stateChangePostingHash(latestKey)
+
+	writePackedBlock := func(changes []*StateDomainChange) {
+		t.Helper()
+		if err := WriteStateDomainChangeBlockRows(base, changes); err != nil {
+			t.Fatal(err)
+		}
+		for _, ch := range changes {
+			if err := WriteStateDomainChangePostingIndex(base, ch); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Block 10: unrelated change (otherOwner), plus an injected colliding posting
+	// pointing targetHash -> block 10 to exercise SHA-256 collision rejection.
+	writePackedBlock([]*StateDomainChange{{
+		BlockNum:   10,
+		TxNum:      100,
+		Seq:        1,
+		FlatDomain: StateFlatDomainKVLatest,
+		Owner:      otherOwner,
+		Generation: 0,
+		Domain:     kvdomains.ContractStorage,
+		Key:        []byte("slot-other"),
+		PrevExists: true,
+		Prev:       []byte("other-old"),
+	}})
+	encoded10, err := encodeStateChangePosting([]uint64{10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := base.Put(stateChangePostingV4Key(targetHash, 10), encoded10); err != nil {
+		t.Fatal(err)
+	}
+
+	// Block 12: target key mutated at TxNum=120 (outside window (125, 200]).
+	writePackedBlock([]*StateDomainChange{{
+		BlockNum:   12,
+		TxNum:      120,
+		Seq:        1,
+		FlatDomain: StateFlatDomainKVLatest,
+		Owner:      owner,
+		Generation: 0,
+		Domain:     kvdomains.ContractStorage,
+		Key:        key,
+		PrevExists: true,
+		Prev:       []byte("old-12"),
+	}})
+
+	// Block 15: target key mutated at TxNum=150 (inside window (125, 200]).
+	writePackedBlock([]*StateDomainChange{{
+		BlockNum:   15,
+		TxNum:      150,
+		Seq:        1,
+		FlatDomain: StateFlatDomainKVLatest,
+		Owner:      owner,
+		Generation: 0,
+		Domain:     kvdomains.ContractStorage,
+		Key:        key,
+		PrevExists: true,
+		Prev:       []byte("old-15"),
+	}})
+
+	// Case 1: direct hit in block 15 starting from block 13 -> exactly 1 changeset decode!
+	counter.changeSetIterCreates.Store(0)
+	got, err := ReadFirstStateDomainChangeByKeyBlockRangeContext(
+		context.Background(), counter, 13, 20, 125, 200,
+		StateFlatDomainKVLatest, owner, 0, kvdomains.ContractStorage, key,
+	)
+	if err != nil {
+		t.Fatalf("direct hit lookup: %v", err)
+	}
+	if got == nil || got.BlockNum != 15 || got.TxNum != 150 || !bytes.Equal(got.Prev, []byte("old-15")) {
+		t.Fatalf("unexpected direct hit result: %+v", got)
+	}
+	if decodes := counter.changeSetIterCreates.Load(); decodes != 1 {
+		t.Fatalf("successful lookup decoded changeset blocks %d times, want 1", decodes)
+	}
+
+	// Case 2: scan starting from block 5 traverses:
+	//   - block 10 (hash collision -> 1 decode, rejected)
+	//   - block 12 (key match outside tx window (125, 200] -> 1 decode, skippedTxWindow=true)
+	//   - block 15 (key match inside tx window -> 1 decode, returned)
+	// Total = 3 decodes (was 5 before STORAGE-06: 1 collision + 2 for block 12 + 2 for block 15).
+	counter.changeSetIterCreates.Store(0)
+	got2, err := ReadFirstStateDomainChangeByKeyBlockRangeContext(
+		context.Background(), counter, 5, 20, 125, 200,
+		StateFlatDomainKVLatest, owner, 0, kvdomains.ContractStorage, key,
+	)
+	if err != nil {
+		t.Fatalf("collision+window lookup: %v", err)
+	}
+	if got2 == nil || got2.BlockNum != 15 || got2.TxNum != 150 {
+		t.Fatalf("unexpected collision+window result: %+v", got2)
+	}
+	if decodes := counter.changeSetIterCreates.Load(); decodes != 3 {
+		t.Fatalf("collision+window lookup decoded %d blocks, want 3 (1 per candidate)", decodes)
+	}
+
+	// Case 3: skippedTxWindow must be reported true so solid-posting cache does
+	// not record a window-filtered miss/hit as valid for other tx windows.
+	found, skipped, err := firstStateDomainChangeInPostingRangeContext(
+		context.Background(), counter, latestKey, 11, 20, 125, 200,
+		StateFlatDomainKVLatest, owner, 0, kvdomains.ContractStorage, key,
+	)
+	if err != nil || found == nil || found.BlockNum != 15 || !skipped {
+		t.Fatalf("firstStateDomainChangeInPostingRangeContext = (%+v, skipped=%v, err=%v), want block 15 / skipped=true", found, skipped, err)
+	}
+
+	// Case 4: context cancellation fails immediately.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := ReadFirstStateDomainChangeByKeyBlockRangeContext(
+		ctx, counter, 5, 20, 125, 200,
+		StateFlatDomainKVLatest, owner, 0, kvdomains.ContractStorage, key,
+	); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled lookup err = %v, want context.Canceled", err)
+	}
+}
+
+func BenchmarkReadFirstStateDomainChange(b *testing.B) {
+	db := NewMemoryDatabase()
+	owner := common.BytesToAddress([]byte{0x41, 0xaa, 0xbb, 0xcc})
+	targetKey := []byte("bench-slot-0")
+
+	// Write a realistic packed block with 64 changes including the target key.
+	changes := make([]*StateDomainChange, 0, 64)
+	for i := 0; i < 64; i++ {
+		k := []byte{byte(i), 's', 'l', 'o', 't'}
+		if i == 32 {
+			k = targetKey
+		}
+		changes = append(changes, &StateDomainChange{
+			BlockNum:   100,
+			TxNum:      uint64(1000 + i),
+			Seq:        uint64(i + 1),
+			FlatDomain: StateFlatDomainKVLatest,
+			Owner:      owner,
+			Generation: 0,
+			Domain:     kvdomains.ContractStorage,
+			Key:        k,
+			PrevExists: true,
+			Prev:       bytes.Repeat([]byte{byte(i)}, 32),
+		})
+	}
+	if err := WriteStateDomainChangeBlockRows(db, changes); err != nil {
+		b.Fatal(err)
+	}
+	for _, ch := range changes {
+		if err := WriteStateDomainChangePostingIndex(db, ch); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		got, err := ReadFirstStateDomainChangeByKeyBlockRangeContext(
+			context.Background(), db, 50, 200, 500, 2000,
+			StateFlatDomainKVLatest, owner, 0, kvdomains.ContractStorage, targetKey,
+		)
+		if err != nil || got == nil || got.BlockNum != 100 {
+			b.Fatalf("unexpected lookup result: %+v err=%v", got, err)
+		}
+	}
+}
+
+// TestReadTransactionInfosAndStateRootRawStrictPresence covers STORAGE-18:
+// verifies single GetWithPresence point lookup (0 Has/Get calls), missing-row
+// semantics, malformed state-root error, generic Has+Get fallback, and
+// concurrent freeze retry to ancient for tx_infos.
+func TestReadTransactionInfosAndStateRootRawStrictPresence(t *testing.T) {
+	t.Parallel()
+
+	spy := &freezerPresenceSpyReader{KeyValueStore: NewMemoryDatabase()}
+	cdb := NewChainDB(spy, nil)
+
+	txBlob := []byte("encoded-tx-ret-blob")
+	if err := cdb.Put(txInfoBlockKey(42), txBlob); err != nil {
+		t.Fatal(err)
+	}
+	gotTx, ok, err := ReadTransactionInfosRawStrict(cdb, 42)
+	if err != nil || !ok || !bytes.Equal(gotTx, txBlob) {
+		t.Fatalf("ReadTransactionInfosRawStrict present = %q/%v/%v", gotTx, ok, err)
+	}
+	if spy.presenceCalls != 1 || spy.hasCalls != 0 || spy.getCalls != 0 {
+		t.Fatalf("tx_infos present counts: presence=%d has=%d get=%d, want 1/0/0", spy.presenceCalls, spy.hasCalls, spy.getCalls)
+	}
+
+	// Missing tx_infos row -> single GetWithPresence, (nil, false, nil).
+	gotTx, ok, err = ReadTransactionInfosRawStrict(cdb, 43)
+	if err != nil || ok || gotTx != nil {
+		t.Fatalf("ReadTransactionInfosRawStrict missing = %q/%v/%v", gotTx, ok, err)
+	}
+	if spy.presenceCalls != 2 || spy.hasCalls != 0 || spy.getCalls != 0 {
+		t.Fatalf("tx_infos missing counts: presence=%d has=%d get=%d, want 2/0/0", spy.presenceCalls, spy.hasCalls, spy.getCalls)
+	}
+
+	// Present 32-byte state root -> single GetWithPresence.
+	blockHash := common.Hash{0x12, 0x34, 0x56, 0x78}
+	root := common.Hash{0xaa, 0xbb, 0xcc, 0xdd}
+	if err := WriteBlockStateRoot(cdb, blockHash, root); err != nil {
+		t.Fatal(err)
+	}
+	gotRoot, ok, err := ReadBlockStateRootRawStrict(cdb, blockHash)
+	if err != nil || !ok || !bytes.Equal(gotRoot, root.Bytes()) {
+		t.Fatalf("ReadBlockStateRootRawStrict present = %x/%v/%v", gotRoot, ok, err)
+	}
+	if spy.presenceCalls != 3 || spy.hasCalls != 0 || spy.getCalls != 0 {
+		t.Fatalf("state_root present counts: presence=%d has=%d get=%d, want 3/0/0", spy.presenceCalls, spy.hasCalls, spy.getCalls)
+	}
+
+	// Malformed state root length -> found=true + explicit error.
+	badHash := common.Hash{0x99, 0x88, 0x77, 0x66}
+	if err := cdb.Put(blockStateRootKey(badHash.Bytes()), []byte("too-short")); err != nil {
+		t.Fatal(err)
+	}
+	gotRoot, ok, err = ReadBlockStateRootRawStrict(cdb, badHash)
+	if err == nil || !ok || gotRoot != nil || !strings.Contains(err.Error(), "has length") {
+		t.Fatalf("malformed state root = %x/%v/%v, want nil/true/length error", gotRoot, ok, err)
+	}
+	if spy.presenceCalls != 4 || spy.hasCalls != 0 || spy.getCalls != 0 {
+		t.Fatalf("state_root malformed counts: presence=%d has=%d get=%d, want 4/0/0", spy.presenceCalls, spy.hasCalls, spy.getCalls)
+	}
+
+	// Missing state root -> (nil, false, nil) with 0 Has/Get calls on bsr key.
+	missingHash := common.Hash{0x77, 0x66, 0x55, 0x44}
+	gotRoot, ok, err = ReadBlockStateRootRawStrict(spy, missingHash)
+	if err != nil || ok || gotRoot != nil {
+		t.Fatalf("missing state root = %x/%v/%v, want nil/false/nil", gotRoot, ok, err)
+	}
+	if spy.presenceCalls != 5 || spy.hasCalls != 0 || spy.getCalls != 0 {
+		t.Fatalf("state_root missing counts: presence=%d has=%d get=%d, want 5/0/0", spy.presenceCalls, spy.hasCalls, spy.getCalls)
+	}
+
+	// Generic reader without GetWithPresence uses Has+Get fallback cleanly.
+	mem := NewMemoryDatabase()
+	if err := mem.Put(txInfoBlockKey(7), txBlob); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteBlockStateRoot(mem, blockHash, root); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := ReadTransactionInfosRawStrict(mem, 7); err != nil || !ok || !bytes.Equal(got, txBlob) {
+		t.Fatalf("fallback tx_infos = %q/%v/%v", got, ok, err)
+	}
+	if got, ok, err := ReadTransactionInfosRawStrict(mem, 8); err != nil || ok || got != nil {
+		t.Fatalf("fallback missing tx_infos = %q/%v/%v", got, ok, err)
+	}
+	if got, ok, err := ReadBlockStateRootRawStrict(mem, blockHash); err != nil || !ok || !bytes.Equal(got, root.Bytes()) {
+		t.Fatalf("fallback state_root = %x/%v/%v", got, ok, err)
+	}
+	if got, ok, err := ReadBlockStateRootRawStrict(mem, missingHash); err != nil || ok || got != nil {
+		t.Fatalf("fallback missing state_root = %x/%v/%v", got, ok, err)
+	}
+}
+
+func BenchmarkReadTransactionInfosAndStateRootRawStrict(b *testing.B) {
+	mem := NewMemoryDatabase()
+	txBlob := bytes.Repeat([]byte{0xab}, 256)
+	blockHash := common.Hash{0x12, 0x34, 0x56, 0x78}
+	root := common.Hash{0xbb, 0xcc, 0xdd, 0xee}
+	if err := mem.Put(txInfoBlockKey(42), txBlob); err != nil {
+		b.Fatal(err)
+	}
+	if err := WriteBlockStateRoot(mem, blockHash, root); err != nil {
+		b.Fatal(err)
+	}
+	spy := &freezerPresenceSpyReader{KeyValueStore: mem}
+	cdbPresence := NewChainDB(spy, nil)
+	cdbFallback := NewChainDB(mem, nil)
+
+	b.Run("TxInfos/GetWithPresence", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, ok, err := ReadTransactionInfosRawStrict(cdbPresence, 42); err != nil || !ok {
+				b.Fatalf("ok=%v err=%v", ok, err)
+			}
+		}
+	})
+	b.Run("TxInfos/HasPlusGetFallback", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, ok, err := ReadTransactionInfosRawStrict(cdbFallback, 42); err != nil || !ok {
+				b.Fatalf("ok=%v err=%v", ok, err)
+			}
+		}
+	})
+	b.Run("StateRoot/GetWithPresence", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, ok, err := ReadBlockStateRootRawStrict(cdbPresence, blockHash); err != nil || !ok {
+				b.Fatalf("ok=%v err=%v", ok, err)
+			}
+		}
+	})
+	b.Run("StateRoot/HasPlusGetFallback", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, ok, err := ReadBlockStateRootRawStrict(cdbFallback, blockHash); err != nil || !ok {
+				b.Fatalf("ok=%v err=%v", ok, err)
+			}
+		}
+	})
+}
+
+// TestStateChangePostingV4EpochPruneRangeAndCompactSlices covers STORAGE-19 (rawdb side):
+// verifies exact deleted half-open epoch range reporting on PruneStateChangePostingV4EpochsThroughRange,
+// StateChangePostingPruneResult, and StateChangePostingPruneChunkResult, plus bounded
+// schema-backed V4 epoch compaction slices that strictly exclude active epochs.
+func TestStateChangePostingV4EpochPruneRangeAndCompactSlices(t *testing.T) {
+	t.Parallel()
+
+	db := NewMemoryDatabase()
+	hash := stateChangePostingHash([]byte("acct-v4-compact"))
+	putEpoch := func(epoch uint64) {
+		t.Helper()
+		block := epoch*StateChangePostingEpochBlocks + 7
+		val, err := encodeStateChangePosting([]uint64{block})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Put(stateChangePostingV4Key(hash, block), val); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Populate epochs 0, 1, 2, 3, 4, 5.
+	for ep := uint64(0); ep < 6; ep++ {
+		putEpoch(ep)
+	}
+
+	// Prune through the end of epoch 1 -> wholly expired range is [0, 2).
+	prunedThrough := 2*StateChangePostingEpochBlocks - 1
+	firstEp, endEp, dropped, didRange, err := PruneStateChangePostingV4EpochsThroughRange(context.Background(), db, prunedThrough)
+	if err != nil {
+		t.Fatalf("PruneStateChangePostingV4EpochsThroughRange: %v", err)
+	}
+	if !didRange || firstEp != 0 || endEp != 2 || dropped != 2 {
+		t.Fatalf("got range=[%d,%d) dropped=%d didRange=%v, want [0,2) dropped=2 true", firstEp, endEp, dropped, didRange)
+	}
+
+	// Build bounded V4 epoch compaction slices strictly for [0, 2).
+	slices, err := StateHistoryPostingV4EpochCompactSlices(firstEp, endEp)
+	if err != nil {
+		t.Fatalf("StateHistoryPostingV4EpochCompactSlices: %v", err)
+	}
+	if len(slices) != 2 {
+		t.Fatalf("len(slices) = %d, want 2", len(slices))
+	}
+	epoch0Prefix := stateChangePostingV4EpochPrefix(0)
+	epoch1Prefix := stateChangePostingV4EpochPrefix(1)
+	epoch2Prefix := stateChangePostingV4EpochPrefix(2)
+	if !bytes.Equal(slices[0].Start, epoch0Prefix) || !bytes.Equal(slices[0].End, epoch1Prefix) {
+		t.Fatalf("slice[0] = [%x, %x), want [%x, %x)", slices[0].Start, slices[0].End, epoch0Prefix, epoch1Prefix)
+	}
+	if !bytes.Equal(slices[1].Start, epoch1Prefix) || !bytes.Equal(slices[1].End, epoch2Prefix) {
+		t.Fatalf("slice[1] = [%x, %x), want [%x, %x)", slices[1].Start, slices[1].End, epoch1Prefix, epoch2Prefix)
+	}
+	for i, s := range slices {
+		if !IsValidStateHistoryPostingCompactRange(s.Start, s.End) {
+			t.Fatalf("slice[%d] failed IsValidStateHistoryPostingCompactRange", i)
+		}
+		// Must never overlap retained epochs [2, 6).
+		for ep := uint64(2); ep < 6; ep++ {
+			activeKey := stateChangePostingV4Key(hash, ep*StateChangePostingEpochBlocks+7)
+			if bytes.Compare(activeKey, s.Start) >= 0 && bytes.Compare(activeKey, s.End) < 0 {
+				t.Fatalf("slice[%d] overlaps retained epoch %d key", i, ep)
+			}
+		}
+	}
+
+	// Coalesced single slice covers exact [epoch0Prefix, epoch2Prefix).
+	single, err := StateHistoryPostingV4EpochCompactSlice(firstEp, endEp)
+	if err != nil {
+		t.Fatalf("StateHistoryPostingV4EpochCompactSlice: %v", err)
+	}
+	if !bytes.Equal(single.Start, epoch0Prefix) || !bytes.Equal(single.End, epoch2Prefix) || !IsValidStateHistoryPostingCompactRange(single.Start, single.End) {
+		t.Fatalf("unexpected coalesced slice: [%x, %x)", single.Start, single.End)
+	}
+
+	// Next prune through end of epoch 3 -> epochs 0..1 already gone, so deleted range is [2, 4).
+	res, err := PruneStaleStateChangePostingIndexThroughContext(context.Background(), db, 4*StateChangePostingEpochBlocks-1)
+	if err != nil {
+		t.Fatalf("PruneStaleStateChangePostingIndexThroughContext: %v", err)
+	}
+	if res.PostingV4RangeDeletes != 1 || res.PostingV4EpochsDropped != 2 || res.PostingV4DeletedStartEpoch != 2 || res.PostingV4DeletedEndEpoch != 4 {
+		t.Fatalf("unexpected PruneResult: %+v, want [2,4) dropped=2", res)
+	}
+
+	// Chunked prune through end of epoch 4 -> deleted range is [4, 5).
+	chunkRes, err := PruneStaleStateChangePostingChunkContext(context.Background(), db, 5*StateChangePostingEpochBlocks-1, nil, StateChangePostingPruneLimits{
+		MaxScannedRows:  1000,
+		MaxScannedBytes: 1 << 20,
+		MaxDeleteBytes:  1 << 20,
+		MaxDuration:     time.Second,
+	})
+	if err != nil {
+		t.Fatalf("PruneStaleStateChangePostingChunkContext: %v", err)
+	}
+	if chunkRes.V4RangeDeletes != 1 || chunkRes.V4EpochsDropped != 1 || chunkRes.V4DeletedStartEpoch != 4 || chunkRes.V4DeletedEndEpoch != 5 {
+		t.Fatalf("unexpected ChunkResult: %+v, want [4,5) dropped=1", chunkRes)
+	}
+
+	// Invalid epoch bounds rejected; max-epoch upper bound capped cleanly.
+	if _, _, err := StateHistoryPostingV4EpochRangeBounds(3, 3); err == nil {
+		t.Fatal("expected error for start == end")
+	}
+	if _, _, err := StateHistoryPostingV4EpochRangeBounds(stateChangePostingMaxEpoch+1, stateChangePostingMaxEpoch+2); err == nil {
+		t.Fatal("expected error for start > maxEpoch")
+	}
+	maxStart, maxEnd, err := StateHistoryPostingV4EpochRangeBounds(stateChangePostingMaxEpoch, stateChangePostingMaxEpoch+5)
+	if err != nil || !IsValidStateHistoryPostingCompactRange(maxStart, maxEnd) {
+		t.Fatalf("max epoch range bounds failed: err=%v valid=%v", err, IsValidStateHistoryPostingCompactRange(maxStart, maxEnd))
+	}
+}
+
+type batchReservationSpyStore struct {
+	ethdb.KeyValueStore
+	sizedCalls []int
+	unsized    int
+	closed     int
+}
+
+type batchCloseSpy struct {
+	ethdb.Batch
+	onClose func()
+}
+
+func (b *batchCloseSpy) Close() {
+	if b.onClose != nil {
+		b.onClose()
+	}
+	b.Batch.Close()
+}
+
+func (s *batchReservationSpyStore) NewBatch() ethdb.Batch {
+	s.unsized++
+	return &batchCloseSpy{Batch: s.KeyValueStore.NewBatch(), onClose: func() { s.closed++ }}
+}
+
+func (s *batchReservationSpyStore) NewBatchWithSize(size int) ethdb.Batch {
+	s.sizedCalls = append(s.sizedCalls, size)
+	return &batchCloseSpy{Batch: s.KeyValueStore.NewBatchWithSize(size), onClose: func() { s.closed++ }}
+}
+
+func (s *batchReservationSpyStore) IsKeyNotFound(err error) bool {
+	if checker, ok := s.KeyValueStore.(interface{ IsKeyNotFound(error) bool }); ok {
+		return checker.IsKeyNotFound(err)
+	}
+	return false
+}
+
+func (s *batchReservationSpyStore) GetWithPresence(key []byte) ([]byte, bool, error) {
+	if reader, ok := s.KeyValueStore.(interface {
+		GetWithPresence([]byte) ([]byte, bool, error)
+	}); ok {
+		return reader.GetWithPresence(key)
+	}
+	return readPresentValue(s.KeyValueStore, key, "spy store")
+}
+
+func (s *batchReservationSpyStore) View(key []byte, fn func([]byte) error) error {
+	if viewer, ok := s.KeyValueStore.(interface {
+		View([]byte, func([]byte) error) error
+	}); ok {
+		return viewer.View(key, fn)
+	}
+	val, err := s.KeyValueStore.Get(key)
+	if err != nil {
+		return err
+	}
+	return fn(val)
+}
+
+func makeSyncStageTestBlockRaw(t testing.TB, number int64, payloadBytes int) (*types.Block, []byte) {
+	t.Helper()
+	pb := &corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:    number,
+				Timestamp: number * 3000,
+			},
+		},
+		Transactions: []*corepb.Transaction{{
+			RawData: &corepb.TransactionRaw{
+				Timestamp:  number*3000 + 1,
+				Expiration: number*3000 + 60000,
+				Data:       bytes.Repeat([]byte{0x5a}, payloadBytes),
+			},
+		}},
+	}
+	blk := types.NewBlockFromPB(pb)
+	raw, err := blk.Marshal()
+	if err != nil {
+		t.Fatalf("marshal block %d: %v", number, err)
+	}
+	return blk, raw
+}
+
+// TestWriteSyncStagedBlockSplitBatchAndCallerSliceIsolation covers NET-30 & NET-31:
+//   - DirectHistoryStore (directly and inside ChainDB) reserves hot batch capacity
+//     and 0 history batch capacity, and closes the batch via defer batch.Close();
+//   - passing raw directly without an extra full-block copy still isolates stored
+//     rows from subsequent caller mutations of the raw slice.
+func TestWriteSyncStagedBlockSplitBatchAndCallerSliceIsolation(t *testing.T) {
+	t.Parallel()
+
+	for _, wrapChainDB := range []bool{false, true} {
+		name := "DirectHistoryStore"
+		if wrapChainDB {
+			name = "ChainDBWrappingDirectHistoryStore"
+		}
+		t.Run(name, func(t *testing.T) {
+			hotDB, err := NewPebbleDB(t.TempDir(), 16, 16)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hotDB.Close()
+			histDB, err := NewPebbleDB(t.TempDir(), 16, 16)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer histDB.Close()
+
+			hotSpy := &batchReservationSpyStore{KeyValueStore: hotDB}
+			histSpy := &batchReservationSpyStore{KeyValueStore: histDB}
+			split := NewDirectHistoryStore(hotSpy, histSpy)
+			var target ethdb.KeyValueStore = split
+			if wrapChainDB {
+				target = NewChainDB(split, nil)
+			}
+
+			blk, raw := makeSyncStageTestBlockRaw(t, 42, 64<<10)
+			origRaw := bytes.Clone(raw)
+
+			res := WriteSyncStagedBlockRawIDAndProgress(target, blk.ID(), raw)
+			if res.StageError != nil || res.ProgressWriteError != nil || !res.Staged || !res.ProgressWritten {
+				t.Fatalf("WriteSyncStagedBlockRawIDAndProgress failed: %+v", res)
+			}
+
+			// Mutate caller's raw slice after return; stored bytes must remain intact.
+			for i := range raw {
+				raw[i] ^= 0xff
+			}
+			row, ok, err := ReadSyncStagedBlockRaw(target, 42)
+			if err != nil || !ok {
+				t.Fatalf("ReadSyncStagedBlockRaw = ok=%v err=%v", ok, err)
+			}
+			if !bytes.Equal(row.Raw, origRaw) {
+				t.Fatal("mutating caller raw slice corrupted stored sync staged block")
+			}
+
+			// NET-30: hot side received the sized reservation; history side received 0 sized reservations.
+			wantHotSize := len(origRaw) + 64 + common.HashLength
+			if len(hotSpy.sizedCalls) != 1 || hotSpy.sizedCalls[0] != wantHotSize {
+				t.Fatalf("hot sized batch calls = %v, want [%d]", hotSpy.sizedCalls, wantHotSize)
+			}
+			if len(histSpy.sizedCalls) != 0 || histSpy.unsized != 1 {
+				t.Fatalf("history batch calls = sized:%v unsized:%d, want sized:[] unsized:1", histSpy.sizedCalls, histSpy.unsized)
+			}
+			if hotSpy.closed != 1 || histSpy.closed != 1 {
+				t.Fatalf("batch Close counts: hot=%d history=%d, want 1/1", hotSpy.closed, histSpy.closed)
+			}
+		})
+	}
+}
+
+func BenchmarkWriteSyncStagedBlockRawIDAndProgress(b *testing.B) {
+	hot, err := NewPebbleDB(b.TempDir(), 16, 16)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer hot.Close()
+	history, err := NewPebbleDB(b.TempDir(), 16, 16)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer history.Close()
+
+	store := NewDirectHistoryStore(hot, history)
+	const blockCount = 64
+	type sample struct {
+		id  types.BlockID
+		raw []byte
+	}
+	samples := make([]sample, blockCount)
+	for i := 0; i < blockCount; i++ {
+		blk, raw := makeSyncStageTestBlockRaw(b, int64(i+1), 128<<10)
+		samples[i] = sample{id: blk.ID(), raw: raw}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		s := samples[i%blockCount]
+		res := WriteSyncStagedBlockRawIDAndProgress(store, s.id, s.raw)
+		if res.StageError != nil || !res.Staged {
+			b.Fatalf("stage write failed: %+v", res)
+		}
+	}
+}

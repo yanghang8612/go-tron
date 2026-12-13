@@ -61,6 +61,10 @@ type StateChangePostingPruneChunkResult struct {
 	BytesDeleted    uint64
 	V4EpochsDropped uint64
 	V4RangeDeletes  uint64
+	// Half-open epoch range [V4DeletedStartEpoch, V4DeletedEndEpoch) reclaimed
+	// by DeleteRange when V4RangeDeletes > 0.
+	V4DeletedStartEpoch uint64
+	V4DeletedEndEpoch   uint64
 	// Durations include attempted work on errors. Scan includes iterator
 	// creation/release and batch construction; Write measures batch.Write only.
 	// Neither is a latency bound or a count of device I/O.
@@ -129,6 +133,7 @@ func PruneStaleStateChangePostingChunkContext(ctx context.Context, db ethdb.KeyV
 	nextCursor := bytes.Clone(resumeKeyExclusive)
 	var deletedRows, deletedBytes uint64
 	var v4EpochsDropped, v4RangeDeletes uint64
+	var v4DeletedStartEpoch, v4DeletedEndEpoch uint64
 	var complete, stoppedByBudget bool
 	batch := db.NewBatch()
 	defer batch.Close()
@@ -151,12 +156,14 @@ func PruneStaleStateChangePostingChunkContext(ctx context.Context, db ethdb.KeyV
 				dropEnd = stopEpoch
 			}
 			if dropEnd > 0 {
-				dropped, didRange, dropErr := pruneStateChangePostingV4EpochRange(ctx, db, 0, dropEnd)
+				firstEpoch, endEpoch, dropped, didRange, dropErr := pruneStateChangePostingV4EpochRange(ctx, db, 0, dropEnd)
 				if dropErr != nil {
 					err = dropErr
 				} else if didRange {
 					v4EpochsDropped += dropped
 					v4RangeDeletes++
+					v4DeletedStartEpoch = firstEpoch
+					v4DeletedEndEpoch = endEpoch
 				}
 			}
 		}
@@ -325,9 +332,15 @@ func PruneStaleStateChangePostingChunkContext(ctx context.Context, db ethdb.KeyV
 		// scanning v3; preserve its telemetry if a later phase or batch fails.
 		result.V4EpochsDropped = v4EpochsDropped
 		result.V4RangeDeletes = v4RangeDeletes
+		result.V4DeletedStartEpoch = v4DeletedStartEpoch
+		result.V4DeletedEndEpoch = v4DeletedEndEpoch
 		return result, err
 	}
 	if err := ctx.Err(); err != nil {
+		result.V4EpochsDropped = v4EpochsDropped
+		result.V4RangeDeletes = v4RangeDeletes
+		result.V4DeletedStartEpoch = v4DeletedStartEpoch
+		result.V4DeletedEndEpoch = v4DeletedEndEpoch
 		return result, err
 	}
 	result.ScanDuration = time.Since(started)
@@ -336,6 +349,10 @@ func PruneStaleStateChangePostingChunkContext(ctx context.Context, db ethdb.KeyV
 	writeErr := batch.Write()
 	result.WriteDuration = time.Since(writeStarted)
 	if err := writeErr; err != nil {
+		result.V4EpochsDropped = v4EpochsDropped
+		result.V4RangeDeletes = v4RangeDeletes
+		result.V4DeletedStartEpoch = v4DeletedStartEpoch
+		result.V4DeletedEndEpoch = v4DeletedEndEpoch
 		return result, err
 	}
 	result.NextCursor = nextCursor
@@ -345,5 +362,7 @@ func PruneStaleStateChangePostingChunkContext(ctx context.Context, db ethdb.KeyV
 	result.BytesDeleted = deletedBytes
 	result.V4EpochsDropped = v4EpochsDropped
 	result.V4RangeDeletes = v4RangeDeletes
+	result.V4DeletedStartEpoch = v4DeletedStartEpoch
+	result.V4DeletedEndEpoch = v4DeletedEndEpoch
 	return result, nil
 }

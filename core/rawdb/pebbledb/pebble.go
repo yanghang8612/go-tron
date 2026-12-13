@@ -1370,6 +1370,11 @@ func upperBoundInto(dst, prefix []byte) (limit []byte) {
 // Stat returns the internal metrics of Pebble in a text format. It's a developer
 // method to read everything there is to read, independent of Pebble version.
 func (d *Database) Stat() (string, error) {
+	d.quitLock.RLock()
+	defer d.quitLock.RUnlock()
+	if d.closed {
+		return "", pebble.ErrClosed
+	}
 	return d.db.Metrics().String(), nil
 }
 
@@ -1381,6 +1386,11 @@ func (d *Database) Stat() (string, error) {
 // is treated as a key after all keys in the data store. If both is nil then it
 // will compact entire data store.
 func (d *Database) Compact(start []byte, limit []byte) error {
+	d.quitLock.RLock()
+	defer d.quitLock.RUnlock()
+	if d.closed {
+		return pebble.ErrClosed
+	}
 	// There is no special flag to represent the end of key range
 	// in pebble(nil in leveldb). Use an ugly hack to construct a
 	// large key to represent it.
@@ -1403,12 +1413,20 @@ func (d *Database) Path() string {
 // SyncKeyValue flushes all pending writes in the write-ahead-log to disk,
 // ensuring data durability up to that point.
 func (d *Database) SyncKeyValue() error {
+	d.quitLock.RLock()
+	defer d.quitLock.RUnlock()
+	if d.closed {
+		return pebble.ErrClosed
+	}
 	// The entry (value=nil) is not written to the database; it is only
 	// added to the WAL. Writing this special log entry in sync mode
 	// automatically flushes all previous writes, ensuring database
 	// durability up to this point.
 	b := d.db.NewBatch()
-	b.LogData(nil, nil)
+	defer b.Close()
+	if err := b.LogData(nil, nil); err != nil {
+		return err
+	}
 	return d.db.Apply(b, pebble.Sync)
 }
 
@@ -1539,12 +1557,15 @@ func (d *Database) meter(refresh time.Duration, namespace string) {
 	errc <- nil
 }
 
+var errBatchPutValueFuncPanicked = errors.New("pebbledb: batch poisoned by PutValueFunc panic")
+
 // batch is a write-only batch that commits changes to its host database
 // when Write is called. A batch cannot be used concurrently.
 type batch struct {
 	b               *pebble.Batch
 	db              *Database
 	size            int
+	poisonErr       error
 	pooledData      []byte
 	pooledDataClass int
 	pebbleData      []byte
@@ -1552,6 +1573,9 @@ type batch struct {
 
 // Put inserts the given value into the batch for later committing.
 func (b *batch) Put(key, value []byte) error {
+	if b.poisonErr != nil {
+		return b.poisonErr
+	}
 	if err := b.b.Set(key, value, nil); err != nil {
 		return err
 	}
@@ -1564,15 +1588,31 @@ func (b *batch) Put(key, value []byte) error {
 // structurally by rawdb's large composite-row writers, avoiding a full-sized
 // temporary payload followed by Batch.Set's copy. fill must initialize every
 // byte of value and must not retain the slice after returning.
+//
+// Because SetDeferred has already reserved a record inside the underlying
+// Pebble batch, any fill error, finish error, or panic poisons this batch
+// fail-closed until Reset() clears the half-written record.
 func (b *batch) PutValueFunc(key []byte, valueLen int, fill func([]byte) error) error {
+	if b.poisonErr != nil {
+		return b.poisonErr
+	}
 	op := b.b.SetDeferred(len(key), valueLen)
 	copy(op.Key, key)
+	completed := false
+	defer func() {
+		if !completed && b.poisonErr == nil {
+			b.poisonErr = errBatchPutValueFuncPanicked
+		}
+	}()
 	if err := fill(op.Value); err != nil {
-		return err
+		b.poisonErr = fmt.Errorf("pebbledb: batch poisoned by PutValueFunc: %w", err)
+		return b.poisonErr
 	}
 	if err := op.Finish(); err != nil {
-		return err
+		b.poisonErr = fmt.Errorf("pebbledb: batch poisoned by PutValueFunc finish: %w", err)
+		return b.poisonErr
 	}
+	completed = true
 	b.size += len(key) + valueLen
 	return nil
 }
@@ -1581,11 +1621,15 @@ func (b *batch) PutValueFunc(key []byte, valueLen int, fill func([]byte) error) 
 // It is discovered structurally by blockbuffer's layer flush path and avoids
 // allocating []byte(key) only to have Batch.Set copy it again.
 func (b *batch) PutString(key string, value []byte) error {
+	if b.poisonErr != nil {
+		return b.poisonErr
+	}
 	op := b.b.SetDeferred(len(key), len(value))
 	copy(op.Key, key)
 	copy(op.Value, value)
 	if err := op.Finish(); err != nil {
-		return err
+		b.poisonErr = fmt.Errorf("pebbledb: batch poisoned by PutString finish: %w", err)
+		return b.poisonErr
 	}
 	b.size += len(key) + len(value)
 	return nil
@@ -1593,6 +1637,9 @@ func (b *batch) PutString(key string, value []byte) error {
 
 // Delete inserts the key removal into the batch for later committing.
 func (b *batch) Delete(key []byte) error {
+	if b.poisonErr != nil {
+		return b.poisonErr
+	}
 	if err := b.b.Delete(key, nil); err != nil {
 		return err
 	}
@@ -1602,10 +1649,14 @@ func (b *batch) Delete(key []byte) error {
 
 // DeleteString is the delete counterpart of PutString.
 func (b *batch) DeleteString(key string) error {
+	if b.poisonErr != nil {
+		return b.poisonErr
+	}
 	op := b.b.DeleteDeferred(len(key))
 	copy(op.Key, key)
 	if err := op.Finish(); err != nil {
-		return err
+		b.poisonErr = fmt.Errorf("pebbledb: batch poisoned by DeleteString finish: %w", err)
+		return b.poisonErr
 	}
 	b.size += len(key)
 	return nil
@@ -1614,6 +1665,9 @@ func (b *batch) DeleteString(key string) error {
 // DeleteRange removes all keys in the range [start, end) from the batch for
 // later committing, inclusive on start, exclusive on end.
 func (b *batch) DeleteRange(start, end []byte) error {
+	if b.poisonErr != nil {
+		return b.poisonErr
+	}
 	// There is no special flag to represent the end of key range
 	// in pebble(nil in leveldb). Use an ugly hack to construct a
 	// large key to represent it.
@@ -1635,6 +1689,9 @@ func (b *batch) ValueSize() int {
 
 // Write flushes any accumulated data to disk.
 func (b *batch) Write() error {
+	if b.poisonErr != nil {
+		return b.poisonErr
+	}
 	b.db.quitLock.RLock()
 	defer b.db.quitLock.RUnlock()
 	if b.db.closed {
@@ -1675,10 +1732,14 @@ func (b *batch) Reset() {
 		}
 	}
 	b.size = 0
+	b.poisonErr = nil
 }
 
 // Replay replays the batch contents.
 func (b *batch) Replay(w ethdb.KeyValueWriter) error {
+	if b.poisonErr != nil {
+		return b.poisonErr
+	}
 	reader := b.b.Reader()
 	for {
 		kind, k, v, ok, err := reader.Next()
@@ -1713,6 +1774,7 @@ func (b *batch) Replay(w ethdb.KeyValueWriter) error {
 // Close closes the batch and releases all associated resources. After it is
 // closed, any subsequent operations on this batch are undefined.
 func (b *batch) Close() {
+	b.poisonErr = nil
 	data, class := b.pooledData, b.pooledDataClass
 	b.pooledData = nil
 	if b.pebbleData != nil {
@@ -1743,10 +1805,24 @@ type pebbleIterator struct {
 // of database content with a particular key prefix, starting at a particular
 // initial key (or after, if it does not exist).
 func (d *Database) NewIterator(prefix []byte, start []byte) ethdb.Iterator {
-	iter, _ := d.db.NewIter(&pebble.IterOptions{
-		LowerBound: append(prefix, start...),
+	d.quitLock.RLock()
+	defer d.quitLock.RUnlock()
+	if d.closed {
+		return &pebbleIterator{err: pebble.ErrClosed, released: true}
+	}
+	var lower []byte
+	if n := len(prefix) + len(start); n > 0 {
+		lower = make([]byte, n)
+		copy(lower, prefix)
+		copy(lower[len(prefix):], start)
+	}
+	iter, err := d.db.NewIter(&pebble.IterOptions{
+		LowerBound: lower,
 		UpperBound: upperBound(prefix),
 	})
+	if err != nil {
+		return &pebbleIterator{err: err, released: true}
+	}
 	iter.First()
 	return &pebbleIterator{iter: iter, moved: true, released: false}
 }

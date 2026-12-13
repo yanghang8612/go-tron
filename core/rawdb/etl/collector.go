@@ -17,11 +17,12 @@ import (
 )
 
 const (
-	defaultBufferLimit = 64 * 1024 * 1024
-	defaultBatchSize   = ethdb.IdealBatchSize
-	runFileMagic       = "gtronetl1"
-	runEntryHeaderSize = 17
-	runIOBufferSize    = 1 << 20
+	defaultBufferLimit   = 64 * 1024 * 1024
+	defaultBatchSize     = ethdb.IdealBatchSize
+	defaultMaxMergeFanIn = 64
+	runFileMagic         = "gtronetl1"
+	runEntryHeaderSize   = 17
+	runIOBufferSize      = 1 << 20
 	// Keep at most one default-buffer-sized entry array in each pool item.
 	// Larger one-off collectors are released to the garbage collector rather
 	// than pinning an unexpectedly large backing array for future work.
@@ -53,6 +54,10 @@ type Options struct {
 	TempDir     string
 	BufferLimit int
 	BatchSize   int
+	// MaxMergeFanIn caps how many spill run files are opened simultaneously
+	// during external merge. Values <= 0 default to defaultMaxMergeFanIn (64);
+	// values == 1 are clamped to 2 so multi-pass reduction always converges.
+	MaxMergeFanIn int
 	// Checkpoint runs only on the collector owner goroutine, outside locks and
 	// parallel radix workers. Charges estimate logical work, not device bytes.
 	// Sorting one BufferLimit-sized run remains an indivisible CPU operation.
@@ -77,17 +82,18 @@ type Stats struct {
 // It is intended for large snapshot restore/backfill/index builds where
 // key-ordered writes reduce Pebble write amplification.
 type Collector struct {
-	opts        Options
-	dir         string
-	rows        []entry
-	rowBuffer   *[]entry
-	arena       *collectorByteArena
-	bufferBytes int
-	runFiles    []string
-	seq         uint64
-	stats       Stats
-	loaded      bool
-	closed      bool
+	opts         Options
+	dir          string
+	rows         []entry
+	rowBuffer    *[]entry
+	arena        *collectorByteArena
+	bufferBytes  int
+	runFiles     []string
+	nextMergeRun int
+	seq          uint64
+	stats        Stats
+	loaded       bool
+	closed       bool
 }
 
 // Stats returns a snapshot of collector accounting. In particular,
@@ -121,6 +127,11 @@ func NewCollector(opts Options) (*Collector, error) {
 	}
 	if opts.BatchSize <= 0 {
 		opts.BatchSize = defaultBatchSize
+	}
+	if opts.MaxMergeFanIn <= 0 {
+		opts.MaxMergeFanIn = defaultMaxMergeFanIn
+	} else if opts.MaxMergeFanIn < 2 {
+		opts.MaxMergeFanIn = 2
 	}
 	parent := opts.TempDir
 	if parent == "" {
@@ -259,6 +270,11 @@ func (c *Collector) LoadInterruptible(writer ethdb.KeyValueWriter, interrupted f
 		if err := c.spillBufferInterruptible(interrupted); err != nil {
 			return c.stats, err
 		}
+		// All collected entries now reside durably in c.runFiles. Release the
+		// collection row slice and byte arena before mergeRuns opens readers so
+		// collection and merge peak heaps do not overlap. If mergeRuns is later
+		// interrupted, LoadInterruptible remains retryable from c.runFiles.
+		c.releaseRows()
 	}
 	if interrupted != nil && interrupted() {
 		return c.stats, ErrLoadInterrupted
@@ -495,6 +511,23 @@ func (c *Collector) releaseArena() {
 }
 
 func (c *Collector) mergeRuns(applier *applier, interrupted func() bool) error {
+	maxFanIn := c.opts.MaxMergeFanIn
+	if maxFanIn <= 0 {
+		maxFanIn = defaultMaxMergeFanIn
+	} else if maxFanIn < 2 {
+		maxFanIn = 2
+	}
+	for len(c.runFiles) > maxFanIn {
+		// Choose the first intermediate chunk size so subsequent full-fan-in
+		// passes terminate with exactly maxFanIn runs, minimizing extra I/O.
+		chunkLen := maxFanIn
+		if rem := (len(c.runFiles) - 1) % (maxFanIn - 1); rem != 0 {
+			chunkLen = rem + 1
+		}
+		if err := c.mergeRunChunkToFile(chunkLen, interrupted); err != nil {
+			return err
+		}
+	}
 	readers := make([]*runReader, 0, len(c.runFiles))
 	for i, path := range c.runFiles {
 		rr, err := openRunReaderCheckpoint(path, i, c.opts.Checkpoint)
@@ -592,6 +625,162 @@ func (c *Collector) mergeRuns(applier *applier, interrupted func() bool) error {
 		tournament.update(rr.index)
 	}
 	return applyGroup()
+}
+
+func (c *Collector) mergeRunChunkToFile(chunkLen int, interrupted func() bool) error {
+	chunk := c.runFiles[:chunkLen]
+	readers := make([]*runReader, 0, len(chunk))
+	for i, path := range chunk {
+		rr, err := openRunReaderCheckpoint(path, i, c.opts.Checkpoint)
+		if err != nil {
+			closeRunReaders(readers)
+			return err
+		}
+		readers = append(readers, rr)
+	}
+	closedReaders := false
+	defer func() {
+		if !closedReaders {
+			closeRunReaders(readers)
+		}
+	}()
+
+	for _, rr := range readers {
+		if err := c.checkpoint(0); err != nil {
+			return err
+		}
+		if interrupted != nil && interrupted() {
+			return ErrLoadInterrupted
+		}
+		if err := rr.next(); err != nil {
+			return err
+		}
+	}
+	tournament, err := newRunTournamentCheckpoint(readers, c.opts.Checkpoint)
+	if err != nil {
+		return err
+	}
+
+	c.nextMergeRun++
+	final := filepath.Join(c.dir, fmt.Sprintf("merge-%06d.dat", c.nextMergeRun))
+	tmp, err := os.CreateTemp(c.dir, ".merge-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	tmpClosed := false
+	ok := false
+	defer func() {
+		if !tmpClosed {
+			_ = tmp.Close()
+		}
+		if !ok {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	w := collectorRunWriterPool.Get().(*bufio.Writer)
+	if c.opts.Checkpoint == nil {
+		w.Reset(tmp)
+	} else {
+		w.Reset(checkpointWriter{w: tmp, checkpoint: c.opts.Checkpoint})
+	}
+	defer func() {
+		w.Reset(io.Discard)
+		collectorRunWriterPool.Put(w)
+	}()
+	if _, err := w.WriteString(runFileMagic); err != nil {
+		return err
+	}
+
+	var (
+		haveGroup   bool
+		groupKey    []byte
+		winnerValue []byte
+		winnerOp    opKind
+		winnerSeq   uint64
+	)
+	emitGroup := func() error {
+		if !haveGroup {
+			return nil
+		}
+		return writeRunEntry(w, entry{
+			key:   groupKey,
+			value: winnerValue,
+			op:    winnerOp,
+			seq:   winnerSeq,
+		})
+	}
+	setWinner := func(e entry) {
+		groupKey = append(groupKey[:0], e.key...)
+		winnerValue = append(winnerValue[:0], e.value...)
+		winnerOp = e.op
+		winnerSeq = e.seq
+	}
+	updateWinner := func(e entry) {
+		winnerValue = append(winnerValue[:0], e.value...)
+		winnerOp = e.op
+		winnerSeq = e.seq
+	}
+
+	var merged uint64
+	for tournament.winner() != nil {
+		if merged&1023 == 0 {
+			if err := c.checkpoint(0); err != nil {
+				return err
+			}
+		}
+		if merged&1023 == 0 && interrupted != nil && interrupted() {
+			return ErrLoadInterrupted
+		}
+		merged++
+		rr := tournament.winner()
+		e := rr.current
+		if !haveGroup {
+			haveGroup = true
+			setWinner(e)
+		} else if bytes.Equal(groupKey, e.key) {
+			if e.seq > winnerSeq {
+				updateWinner(e)
+			}
+		} else {
+			if err := emitGroup(); err != nil {
+				return err
+			}
+			setWinner(e)
+		}
+		if err := rr.next(); err != nil {
+			return err
+		}
+		tournament.update(rr.index)
+	}
+	if err := emitGroup(); err != nil {
+		return err
+	}
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	tmpClosed = true
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, final); err != nil {
+		return err
+	}
+	ok = true
+
+	closeRunReaders(readers)
+	closedReaders = true
+
+	consumed := append([]string(nil), chunk...)
+	remaining := make([]string, 0, len(c.runFiles)-chunkLen+1)
+	remaining = append(remaining, c.runFiles[chunkLen:]...)
+	remaining = append(remaining, final)
+	c.runFiles = remaining
+	for _, path := range consumed {
+		_ = os.Remove(path)
+	}
+	return nil
 }
 
 // loadRows is the Erigon-style final-buffer fast path: when collection never

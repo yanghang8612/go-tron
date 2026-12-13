@@ -910,45 +910,50 @@ func iterateStateChangePostingCandidatesContext(ctx context.Context, db ethdb.It
 	var lastBlock uint64
 	hasLast := false
 	for ok3 || ok4 {
-		var blockNum uint64
+		var (
+			blockNum  uint64
+			advanceV3 bool
+			advanceV4 bool
+		)
 		switch {
 		case ok3 && (!ok4 || b3 < b4):
 			blockNum = b3
-			b3, ok3, err = v3.Next()
-			if err != nil {
-				return err
-			}
+			advanceV3 = true
 		case ok4 && (!ok3 || b4 < b3):
 			blockNum = b4
-			b4, ok4, err = v4.Next()
-			if err != nil {
-				return err
-			}
+			advanceV4 = true
 		default:
 			blockNum = b3
-			b3, ok3, err = v3.Next()
-			if err != nil {
-				return err
-			}
-			b4, ok4, err = v4.Next()
-			if err != nil {
-				return err
-			}
+			advanceV3 = true
+			advanceV4 = true
 		}
 		// A steady-state ETL pass or v3->v4 upgrade can pack canonical blocks
 		// that already carry earlier inline singleton posting rows. Skip
-		// duplicates and enforce strictly increasing candidate order.
-		if hasLast && blockNum <= lastBlock {
-			continue
+		// duplicates and enforce strictly increasing candidate order. Invoke
+		// fn before advancing cursors so first-match callers do not eagerly
+		// open subsequent V4 epoch iterators after returning cont=false.
+		if !hasLast || blockNum > lastBlock {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			hasLast = true
+			lastBlock = blockNum
+			cont, err := fn(blockNum)
+			if err != nil || !cont {
+				return err
+			}
 		}
-		if err := ctx.Err(); err != nil {
-			return err
+		if advanceV3 {
+			b3, ok3, err = v3.Next()
+			if err != nil {
+				return err
+			}
 		}
-		hasLast = true
-		lastBlock = blockNum
-		cont, err := fn(blockNum)
-		if err != nil || !cont {
-			return err
+		if advanceV4 {
+			b4, ok4, err = v4.Next()
+			if err != nil {
+				return err
+			}
 		}
 	}
 	return ctx.Err()
@@ -1157,21 +1162,31 @@ func (w *stateChangePostingETLWriter) flushFrame() error {
 // one expired v4 key is present. When no expired v4 rows exist, no range
 // tombstone is written.
 func PruneStateChangePostingV4EpochsThrough(ctx context.Context, db ethdb.KeyValueStore, prunedThrough uint64) (epochsDropped uint64, rangeDeleted bool, err error) {
+	_, _, epochsDropped, rangeDeleted, err = pruneStateChangePostingV4EpochRange(ctx, db, 0, stateChangePostingExpiredEndEpoch(prunedThrough))
+	return epochsDropped, rangeDeleted, err
+}
+
+// PruneStateChangePostingV4EpochsThroughRange drops every wholly expired v4
+// posting epoch in [0, (prunedThrough+1)/65536) and returns the exact deleted
+// half-open epoch range [firstDeletedEpoch, endDeletedEpochExclusive) so
+// callers can schedule bounded manual compaction strictly over reclaimed epochs
+// instead of rewriting active epochs.
+func PruneStateChangePostingV4EpochsThroughRange(ctx context.Context, db ethdb.KeyValueStore, prunedThrough uint64) (firstDeletedEpoch, endDeletedEpochExclusive, epochsDropped uint64, rangeDeleted bool, err error) {
 	return pruneStateChangePostingV4EpochRange(ctx, db, 0, stateChangePostingExpiredEndEpoch(prunedThrough))
 }
 
-func pruneStateChangePostingV4EpochRange(ctx context.Context, db ethdb.KeyValueStore, startEpoch, endEpochExclusive uint64) (epochsDropped uint64, rangeDeleted bool, err error) {
+func pruneStateChangePostingV4EpochRange(ctx context.Context, db ethdb.KeyValueStore, startEpoch, endEpochExclusive uint64) (firstDeletedEpoch, endDeletedEpochExclusive, epochsDropped uint64, rangeDeleted bool, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, false, err
+		return 0, 0, 0, false, err
 	}
 	if db == nil {
-		return 0, false, errors.New("rawdb: nil database for v4 posting epoch prune")
+		return 0, 0, 0, false, errors.New("rawdb: nil database for v4 posting epoch prune")
 	}
 	if startEpoch >= endEpochExclusive {
-		return 0, false, nil
+		return 0, 0, 0, false, nil
 	}
 	var startSeek [8]byte
 	binary.BigEndian.PutUint64(startSeek[:], startEpoch)
@@ -1180,20 +1195,20 @@ func pruneStateChangePostingV4EpochRange(ctx context.Context, db ethdb.KeyValueS
 	if !hasNext {
 		err := probe.Error()
 		probe.Release()
-		return 0, false, err
+		return 0, 0, 0, false, err
 	}
 	firstKey := bytes.Clone(probe.Key())
 	probeErr := probe.Error()
 	probe.Release()
 	if probeErr != nil {
-		return 0, false, probeErr
+		return 0, 0, 0, false, probeErr
 	}
 	isV4, firstEpoch, _, _, valid := parseStateChangePostingKey(firstKey)
 	if !valid || !isV4 {
-		return 0, false, fmt.Errorf("rawdb: malformed v4 state change posting key length %d", len(firstKey))
+		return 0, 0, 0, false, fmt.Errorf("rawdb: malformed v4 state change posting key length %d", len(firstKey))
 	}
 	if firstEpoch >= endEpochExclusive {
-		return 0, false, nil
+		return 0, 0, 0, false, nil
 	}
 	startKey := stateChangePostingV4EpochPrefix(firstEpoch)
 	var endKey []byte
@@ -1208,16 +1223,16 @@ func pruneStateChangePostingV4EpochRange(ctx context.Context, db ethdb.KeyValueS
 		if err == nil {
 			postingV4EpochRangeDeletesCounter.Inc(1)
 			postingV4EpochsDroppedCounter.Inc(int64(span))
-			return span, true, nil
+			return firstEpoch, endEpochExclusive, span, true, nil
 		}
 		if !errors.Is(err, ethdb.ErrTooManyKeys) {
-			return 0, false, err
+			return 0, 0, 0, false, err
 		}
 	}
 	// Fallback for stores without DeleteRange support (e.g. test memorydb).
 	for {
 		if err := ctx.Err(); err != nil {
-			return 0, false, err
+			return 0, 0, 0, false, err
 		}
 		it := db.NewIterator(stateChangePostingV4Prefix, startKey[len(stateChangePostingV4Prefix):])
 		keys := make([][]byte, 0, resetScanBatch)
@@ -1234,7 +1249,7 @@ func pruneStateChangePostingV4EpochRange(ctx context.Context, db ethdb.KeyValueS
 		itErr := it.Error()
 		it.Release()
 		if itErr != nil {
-			return 0, false, itErr
+			return 0, 0, 0, false, itErr
 		}
 		if len(keys) == 0 {
 			break
@@ -1243,12 +1258,12 @@ func pruneStateChangePostingV4EpochRange(ctx context.Context, db ethdb.KeyValueS
 		for _, k := range keys {
 			if err := batch.Delete(k); err != nil {
 				batch.Close()
-				return 0, false, err
+				return 0, 0, 0, false, err
 			}
 		}
 		if err := batch.Write(); err != nil {
 			batch.Close()
-			return 0, false, err
+			return 0, 0, 0, false, err
 		}
 		batch.Close()
 		if len(keys) < resetScanBatch {
@@ -1257,7 +1272,7 @@ func pruneStateChangePostingV4EpochRange(ctx context.Context, db ethdb.KeyValueS
 	}
 	postingV4EpochRangeDeletesCounter.Inc(1)
 	postingV4EpochsDroppedCounter.Inc(int64(span))
-	return span, true, nil
+	return firstEpoch, endEpochExclusive, span, true, nil
 }
 
 // hasStateChangePostingForHash checks whether hash has at least one live
@@ -1371,8 +1386,12 @@ type StateChangePostingPruneResult struct {
 	PostingRowsDeleted     uint64
 	PostingV4EpochsDropped uint64
 	PostingV4RangeDeletes  uint64
-	DirectoryRowsScanned   uint64
-	DirectoryRowsDeleted   uint64
+	// Half-open epoch range [PostingV4DeletedStartEpoch, PostingV4DeletedEndEpoch)
+	// reclaimed by DeleteRange when PostingV4RangeDeletes > 0.
+	PostingV4DeletedStartEpoch uint64
+	PostingV4DeletedEndEpoch   uint64
+	DirectoryRowsScanned       uint64
+	DirectoryRowsDeleted       uint64
 }
 
 // StateChangePostingPruneProgress reports bounded checkpoints while pruning
@@ -1444,11 +1463,13 @@ func pruneStaleStateChangePostingIndex(ctx context.Context, db ethdb.KeyValueSto
 	var expiredEndEpoch uint64
 	if hasPruneWatermark {
 		expiredEndEpoch = stateChangePostingExpiredEndEpoch(prunedThrough)
-		if dropped, didRange, err := PruneStateChangePostingV4EpochsThrough(ctx, db, prunedThrough); err != nil {
+		if firstEpoch, endEpoch, dropped, didRange, err := PruneStateChangePostingV4EpochsThroughRange(ctx, db, prunedThrough); err != nil {
 			return result, err
 		} else if didRange {
 			result.PostingV4EpochsDropped += dropped
 			result.PostingV4RangeDeletes++
+			result.PostingV4DeletedStartEpoch = firstEpoch
+			result.PostingV4DeletedEndEpoch = endEpoch
 		}
 	}
 	batch := db.NewBatch()

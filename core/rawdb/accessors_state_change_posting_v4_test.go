@@ -11,6 +11,7 @@ import (
 	"time"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb/etl"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
@@ -676,7 +677,7 @@ func TestTruncateStateChangePostingsAbove(t *testing.T) {
 	// Target hash 1: mix of untouched, cross-boundary, singleton orphan, and packed orphan frames in both V4 and V3 across epochs.
 	lk1, h1 := makeHash("target-1")
 	k1V4Untouched := putV4(h1, 1, 5, 10)
-	k1V4Straddle := putV4(h1, 100, 65530, 65535) // keepThrough=65530 -> [100, 65530]
+	k1V4Straddle := putV4(h1, 100, 65530, 65535)  // keepThrough=65530 -> [100, 65530]
 	k1V4OrphanSingletonE0 := putV4(h1, 65532)     // deleted
 	k1V4OrphanPackedE1 := putV4(h1, 65536, 70000) // epoch 1 -> deleted
 	k1V4OrphanSparseE8 := putV4(h1, 8*StateChangePostingEpochBlocks+5)
@@ -762,4 +763,92 @@ func TestTruncateStateChangePostingsAbove(t *testing.T) {
 	assertFrame("kZeroV4Orphan", kZeroV4Orphan, 1, nil)
 	assertFrame("kZeroV3", kZeroV3, 0, []uint64{0})
 	assertFrame("kZeroV3Orphan", kZeroV3Orphan, 3, nil)
+}
+
+type v4IterCountingDB struct {
+	ethdb.KeyValueStore
+	v3Iters int
+	v4Iters int
+}
+
+func (db *v4IterCountingDB) NewIterator(prefix, start []byte) ethdb.Iterator {
+	switch {
+	case bytes.HasPrefix(prefix, stateChangePostingV4Prefix):
+		db.v4Iters++
+	case bytes.HasPrefix(prefix, stateChangePostingPrefix):
+		db.v3Iters++
+	}
+	return db.KeyValueStore.NewIterator(prefix, start)
+}
+
+// TestIterateStateChangePostingCandidatesLazyCursorAdvance covers STORAGE-22:
+// first-result callbacks stopping on epoch 0 across a 5-epoch window must open
+// only 1 V4 epoch iterator (not eagerly advancing through epochs 1..4), while
+// full multi-result & duplicate V3+V4 merges remain strictly increasing and complete.
+func TestIterateStateChangePostingCandidatesLazyCursorAdvance(t *testing.T) {
+	base := NewMemoryDatabase()
+	latestKey := StateKVLatestCommitmentKey(common.Address{0x41, 0x55}, 0, kvdomains.ContractStorage, []byte("lazy-slot"))
+	hash := stateChangePostingHash(latestKey)
+
+	// Place a single hit in epoch 0 (block 100); epochs 1..4 are empty.
+	valE0, err := encodeStateChangePosting([]uint64{100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := base.Put(stateChangePostingV4Key(hash, 100), valE0); err != nil {
+		t.Fatal(err)
+	}
+
+	counter := &v4IterCountingDB{KeyValueStore: base}
+	fromBlock := uint64(0)
+	toBlock := 4*StateChangePostingEpochBlocks + 1000 // spans 5 epochs [0..4]
+	var got []uint64
+	if err := iterateStateChangePostingCandidatesContext(context.Background(), counter, latestKey, fromBlock, toBlock, func(blockNum uint64) (bool, error) {
+		got = append(got, blockNum)
+		return false, nil
+	}); err != nil {
+		t.Fatalf("first-result scan: %v", err)
+	}
+	if !slices.Equal(got, []uint64{100}) {
+		t.Fatalf("first-result candidates = %v, want [100]", got)
+	}
+	if counter.v4Iters != 1 {
+		t.Fatalf("v4 epoch iterators opened = %d, want 1 (lazy advance)", counter.v4Iters)
+	}
+
+	// Add overlapping V3 and V4 entries across multiple epochs and verify
+	// full merge ordering, deduplication, and completeness.
+	valV3, err := encodeStateChangePosting([]uint64{50, 100, 70000, 150000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := base.Put(stateChangePostingKey(hash, 50), valV3); err != nil {
+		t.Fatal(err)
+	}
+	valE1, err := encodeStateChangePosting([]uint64{70000, 80000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := base.Put(stateChangePostingV4Key(hash, 70000), valE1); err != nil {
+		t.Fatal(err)
+	}
+	valE3, err := encodeStateChangePosting([]uint64{3*StateChangePostingEpochBlocks + 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := base.Put(stateChangePostingV4Key(hash, 3*StateChangePostingEpochBlocks+5), valE3); err != nil {
+		t.Fatal(err)
+	}
+
+	var merged []uint64
+	if err := iterateStateChangePostingCandidatesContext(context.Background(), base, latestKey, fromBlock, toBlock, func(blockNum uint64) (bool, error) {
+		merged = append(merged, blockNum)
+		return true, nil
+	}); err != nil {
+		t.Fatalf("full merge scan: %v", err)
+	}
+	wantMerged := []uint64{50, 100, 70000, 80000, 150000, 3*StateChangePostingEpochBlocks + 5}
+	if !slices.Equal(merged, wantMerged) {
+		t.Fatalf("merged V3+V4 candidates = %v, want %v", merged, wantMerged)
+	}
 }
