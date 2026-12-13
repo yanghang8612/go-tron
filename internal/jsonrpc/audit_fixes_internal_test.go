@@ -5,13 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	"github.com/gorilla/websocket"
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/internal/ratelimit"
@@ -669,98 +670,84 @@ type noopWSInternalBackend struct {
 func (*noopWSInternalBackend) SubscribeBlocks(chan<- *types.Block)   {}
 func (*noopWSInternalBackend) UnsubscribeBlocks(chan<- *types.Block) {}
 
-// TestAPI20_WSHandshakeRateLimitCancelledOnStopDeterministic verifies with
-// deterministic synchronization (no sleep) that a WS handshake blocked inside
-// AcquireJSONRPC unblocks promptly (<1s) on Server.Stop(), returns HTTP 503,
-// and genuinely exercised rate-limiter cancellation.
+// TestAPI20_WSHandshakeRateLimitCancelledOnStopDeterministic uses Go 1.27
+// testing/synctest to prove deterministically (with zero production hooks or
+// sleeps) that a WS handshake goroutine durably parked mid-wait inside
+// AcquireJSONRPC unblocks immediately on Server.Stop(), returns HTTP 503, and
+// records the rate-limiter cancellation.
 func TestAPI20_WSHandshakeRateLimitCancelledOnStopDeterministic(t *testing.T) {
-	rlCfg := ratelimit.DefaultConfig()
-	rlCfg.APINonBlocking = false
-	rlCfg.PreemptibleAcquireTimeout = 10 * time.Second
-	rlCfg.HTTPRules = []ratelimit.Rule{
-		{Component: ratelimit.JSONRPCComponentName, Strategy: ratelimit.AdapterGlobalPreemptible, ParamString: "permit=1"},
-	}
-	rlMgr, err := ratelimit.NewManager(rlCfg)
-	if err != nil {
-		t.Fatalf("ratelimit.NewManager: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		rlCfg := ratelimit.DefaultConfig()
+		rlCfg.APINonBlocking = false
+		rlCfg.PreemptibleAcquireTimeout = 10 * time.Second
+		rlCfg.HTTPRules = []ratelimit.Rule{
+			{Component: ratelimit.JSONRPCComponentName, Strategy: ratelimit.AdapterGlobalPreemptible, ParamString: "permit=1"},
+		}
+		rlMgr, err := ratelimit.NewManager(rlCfg)
+		if err != nil {
+			t.Fatalf("ratelimit.NewManager: %v", err)
+		}
 
-	enteredAcquire := make(chan struct{})
-	var enterOnce sync.Once
-	hsSrv := NewServerWithOptions(&noopWSInternalBackend{}, 0, ServerOptions{
-		RateLimiter: rlMgr,
+		hsSrv := NewServerWithOptions(&noopWSInternalBackend{}, 0, ServerOptions{
+			RateLimiter: rlMgr,
+		})
+
+		// Hold the sole GlobalPreemptible permit BEFORE the WS handshake begins.
+		holdRelease, _, ok := rlMgr.AcquireJSONRPC(context.Background(), "198.51.100.1")
+		if !ok {
+			t.Fatal("failed to acquire handshake test permit")
+		}
+		defer func() {
+			if holdRelease != nil {
+				holdRelease()
+			}
+		}()
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "websocket")
+		req.RemoteAddr = "127.0.0.1:12345"
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			hsSrv.Handler().ServeHTTP(rec, req)
+		}()
+
+		// Wait until every goroutine in the bubble is durably blocked — proving
+		// ServeWS is parked inside globalPreemptibleAdapter.Acquire's select.
+		synctest.Wait()
+
+		select {
+		case <-done:
+			t.Fatalf("WS handshake completed prematurely before Stop(): status=%d", rec.Code)
+		default:
+		}
+		if stats := rlMgr.Stats(); stats.RejectedEndpointTotal != 0 || stats.JSONRPCRejected != 0 {
+			t.Fatalf("expected 0 rejections while parked in AcquireJSONRPC, got %+v", stats)
+		}
+
+		stopStart := time.Now()
+		if err := hsSrv.Stop(); err != nil {
+			t.Fatalf("hsSrv.Stop: %v", err)
+		}
+		if elapsed := time.Since(stopStart); elapsed != 0 {
+			t.Fatalf("hsSrv.Stop took fake elapsed %v, expected immediate cancellation", elapsed)
+		}
+
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("WS handshake goroutine did not exit after hsSrv.Stop()")
+		}
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("WS handshake status on stop = %d, want %d", rec.Code, http.StatusServiceUnavailable)
+		}
+		stats := rlMgr.Stats()
+		if stats.RejectedEndpointTotal != 1 || stats.JSONRPCRejected != 1 {
+			t.Fatalf("expected handshake AcquireJSONRPC cancellation to record 1 endpoint/jsonrpc rejection, got %+v", stats)
+		}
 	})
-	hsSrv.subMgr.beforeHandshakeAcquire = func() {
-		enterOnce.Do(func() { close(enteredAcquire) })
-	}
-	if err := hsSrv.Start(); err != nil {
-		t.Fatalf("hsSrv.Start: %v", err)
-	}
-
-	// Hold the sole GlobalPreemptible permit BEFORE the WS dial begins.
-	holdRelease, _, ok := rlMgr.AcquireJSONRPC(context.Background(), "198.51.100.1")
-	if !ok {
-		t.Fatal("failed to acquire handshake test permit")
-	}
-	defer func() {
-		if holdRelease != nil {
-			holdRelease()
-		}
-	}()
-
-	type dialOutcome struct {
-		resp *http.Response
-		err  error
-	}
-	dialCh := make(chan dialOutcome, 1)
-	go func() {
-		c, httpResp, dialErr := websocket.DefaultDialer.Dial("ws://"+hsSrv.ListenAddr(), nil)
-		if c != nil {
-			_ = c.Close()
-		}
-		dialCh <- dialOutcome{resp: httpResp, err: dialErr}
-	}()
-
-	// Deterministically wait until ServeWS passes the pre-check and reaches AcquireJSONRPC.
-	select {
-	case <-enteredAcquire:
-	case <-time.After(2 * time.Second):
-		t.Fatal("WS handshake never reached AcquireJSONRPC")
-	}
-
-	// Verify the dial is still blocked waiting on the held permit before Stop().
-	select {
-	case out := <-dialCh:
-		t.Fatalf("WS dial completed prematurely before Stop(): %+v", out)
-	default:
-	}
-
-	stopStart := time.Now()
-	if err := hsSrv.Stop(); err != nil {
-		t.Fatalf("hsSrv.Stop: %v", err)
-	}
-	if elapsed := time.Since(stopStart); elapsed > time.Second {
-		t.Fatalf("hsSrv.Stop blocked for %v while WS handshake waited on rate limiter", elapsed)
-	}
-
-	select {
-	case out := <-dialCh:
-		if out.err == nil {
-			t.Fatal("expected WS handshake dial to fail on server stop")
-		}
-		if out.resp == nil {
-			t.Fatalf("expected non-nil HTTP 503 response on stop, got nil resp (err=%v)", out.err)
-		}
-		defer out.resp.Body.Close()
-		if out.resp.StatusCode != http.StatusServiceUnavailable {
-			t.Fatalf("WS handshake status on stop = %d, want %d", out.resp.StatusCode, http.StatusServiceUnavailable)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("WS handshake dial did not unblock after hsSrv.Stop()")
-	}
-
-	stats := rlMgr.Stats()
-	if stats.RejectedEndpointTotal != 1 || stats.JSONRPCRejected != 1 {
-		t.Fatalf("expected handshake AcquireJSONRPC cancellation to record 1 endpoint/jsonrpc rejection, got %+v", stats)
-	}
 }
