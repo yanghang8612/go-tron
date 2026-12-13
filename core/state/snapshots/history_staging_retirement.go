@@ -63,6 +63,13 @@ func retiredHistoryStagingTrios(manifest *Manifest) (map[string][32]byte, [][32]
 // normal cold building may subsequently publish new-epoch trios. This is an
 // idempotent startup phase, before ordinary queries or maintenance start.
 func IsolateHistoryStagingResetColdTail(ctx context.Context, dir string, manager *rawdb.HistoryStagingManager, expectedChain ChainIdentity) error {
+	return isolateHistoryStagingResetColdTailWithSync(ctx, dir, manager, expectedChain, syncSnapshotDir)
+}
+
+func isolateHistoryStagingResetColdTailWithSync(ctx context.Context, dir string, manager *rawdb.HistoryStagingManager, expectedChain ChainIdentity, syncDir func(string) error) error {
+	if syncDir == nil {
+		syncDir = syncSnapshotDir
+	}
 	if ctx == nil || dir == "" || manager == nil {
 		return errors.New("snapshots: missing reset cold isolation input")
 	}
@@ -113,6 +120,12 @@ func IsolateHistoryStagingResetColdTail(ctx context.Context, dir string, manager
 		return rawdb.ErrHistoryStagingConflict
 	}
 	if manifest != nil && manifest.HistoryStagingResetEpoch == epoch {
+		// A previous quarantine rename may have succeeded before directory fsync
+		// failed. Reconfirm manifest directory durability before restoring readiness.
+		if err := syncDir(dir); err != nil {
+			binding.ready = false
+			return err
+		}
 		binding.ready = true
 		return nil
 	}
@@ -149,7 +162,7 @@ func IsolateHistoryStagingResetColdTail(ctx context.Context, dir string, manager
 		next.Progress.HotPruneBlockNum = 0
 		next.Progress.StateChangeIndexPruneBlockNum = 0
 	}
-	if err := PublishManifest(dir, next); err != nil {
+	if err := publishManifestWithSync(dir, next, syncDir); err != nil {
 		return err
 	}
 	binding.ready = true
@@ -250,6 +263,16 @@ func reconcileHistoryStagingColdDependencies(ctx context.Context, dir string, ma
 // ReconcileHistoryStagingColdDependencies may be used by startup repair and
 // tests. It shares the publication/GC gate registered by Bind.
 func ReconcileHistoryStagingColdDependencies(ctx context.Context, dir string) error {
+	return reconcileHistoryStagingColdDependenciesWithSync(ctx, dir, syncSnapshotDir)
+}
+
+// reconcileHistoryStagingColdDependenciesWithSync accepts an explicit directory
+// sync dependency so fault tests can verify post-rename durability recovery
+// without mutable global hooks.
+func reconcileHistoryStagingColdDependenciesWithSync(ctx context.Context, dir string, syncDir func(string) error) error {
+	if syncDir == nil {
+		syncDir = syncSnapshotDir
+	}
 	binding, present := historyStagingRetentionFor(dir)
 	if !present {
 		return errors.New("snapshots: history staging manager not bound")
@@ -266,6 +289,13 @@ func ReconcileHistoryStagingColdDependencies(ctx context.Context, dir string) er
 		return err
 	}
 	binding.ready = false
+	// A previous manifest rename may have succeeded before directory fsync
+	// failed. Confirm directory durability BEFORE rebinding hot dependencies
+	// and restoring readiness so retired-file pruning cannot unlink inputs ahead
+	// of a durable manifest.
+	if err := syncDir(dir); err != nil {
+		return err
+	}
 	if err := reconcileHistoryStagingColdDependencies(ctx, dir, manifest, binding.manager); err != nil {
 		return err
 	}

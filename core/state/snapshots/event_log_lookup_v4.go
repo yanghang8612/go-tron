@@ -611,10 +611,7 @@ func readEventLogLookupV4RecordRowsInRange(file io.ReaderAt, offset, length uint
 	if crc32.ChecksumIEEE(raw) != record.checksum {
 		return nil, errors.New("snapshots: V5 compact lookup posting checksum mismatch")
 	}
-	capRows := uint64(0)
-	if fromRow < toRow {
-		capRows = min(record.postingCount, toRow-fromRow)
-	}
+	capRows := eventLogPostingRangeInitialCap(record.postingCount, maxRows, fromRow, toRow)
 	rows := make([]uint64, 0, capRows)
 	br := bytes.NewReader(raw)
 	var previous uint64
@@ -640,7 +637,7 @@ func readEventLogLookupV4RecordRowsInRange(file io.ReaderAt, offset, length uint
 	if br.Len() != 0 {
 		return nil, errors.New("snapshots: V5 compact lookup posting trailing bytes")
 	}
-	return rows, nil
+	return compactSparseUint64Slice(rows), nil
 }
 
 func readEventLogLookupV4Rows(file io.ReaderAt, offset, length, size uint64, keySize int, want []byte, maxRows uint64) ([]uint64, error) {

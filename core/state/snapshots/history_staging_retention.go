@@ -199,6 +199,13 @@ func (binding *historyStagingRetentionBinding) resetColdIsolated(manifest *Manif
 var historyStagingRetention sync.Map // absolute cold dir -> *historyStagingRetentionBinding
 
 func BindHistoryStagingColdRetention(dir string, manager *rawdb.HistoryStagingManager) error {
+	return bindHistoryStagingColdRetentionWithSync(dir, manager, syncSnapshotDir)
+}
+
+func bindHistoryStagingColdRetentionWithSync(dir string, manager *rawdb.HistoryStagingManager, syncDir func(string) error) error {
+	if syncDir == nil {
+		syncDir = syncSnapshotDir
+	}
 	if dir == "" || manager == nil {
 		return errors.New("snapshots: missing staging cold directory or manager")
 	}
@@ -224,6 +231,9 @@ func BindHistoryStagingColdRetention(dir string, manager *rawdb.HistoryStagingMa
 		return err
 	}
 	if err != nil {
+		return err
+	}
+	if err := syncDir(dir); err != nil {
 		return err
 	}
 	if err := reconcileHistoryStagingColdDependencies(context.Background(), dir, manifest, manager); err != nil {

@@ -2707,6 +2707,7 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 	if err != nil {
 		return false, err
 	}
+	baseManifest := manifest
 	if manifest == nil {
 		if !r.cfg.EventLogIndependentFrontier {
 			return false, nil
@@ -2865,7 +2866,13 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 		preEventBlock, preEventOK = eventLogBuildBlockFromManifest(manifest)
 	}
 	publishStarted := time.Now()
-	updated, err := NewAggregator(r.cfg.Dir).integrateWithManifest(manifest.VisibleTxStart, manifest.VisibleTxEnd, refs, manifest)
+	var validate func(*Manifest) error
+	if plan.event != nil {
+		validate = func(current *Manifest) error {
+			return validateEventLogRewriteTarget(current, plan.event.from, plan.event.to)
+		}
+	}
+	updated, err := NewAggregator(r.cfg.Dir).integrateWithManifestValidated(manifest.VisibleTxStart, manifest.VisibleTxEnd, refs, baseManifest, validate)
 	if err != nil {
 		return syncCriticalEventLog, err
 	}

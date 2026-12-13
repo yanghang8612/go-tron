@@ -224,9 +224,16 @@ func LoadProductionManifest(dir string) (*Manifest, error) {
 var manifestPublicationMu sync.Mutex
 
 func PublishManifest(dir string, manifest *Manifest) error {
+	return publishManifestWithSync(dir, manifest, syncSnapshotDir)
+}
+
+func publishManifestWithSync(dir string, manifest *Manifest, syncDir func(string) error) error {
+	if syncDir == nil {
+		syncDir = syncSnapshotDir
+	}
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
-	return publishManifestLocked(dir, manifest)
+	return publishManifestLockedWithSync(dir, manifest, syncDir)
 }
 
 func publishManifestLocked(dir string, manifest *Manifest) error {

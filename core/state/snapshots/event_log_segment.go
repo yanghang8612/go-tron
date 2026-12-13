@@ -3396,13 +3396,21 @@ func readEventLogLookupPostings(file io.ReaderAt, indexOffset, indexLength, file
 }
 
 func unionSortedUint64(a, b []uint64) []uint64 {
+	return unionSortedUint64Bounded(a, b, 0)
+}
+
+func unionSortedUint64Bounded(a, b []uint64, maxCap int) []uint64 {
 	if len(a) == 0 {
 		return append([]uint64(nil), b...)
 	}
 	if len(b) == 0 {
 		return append([]uint64(nil), a...)
 	}
-	out := make([]uint64, 0, len(a)+len(b))
+	prealloc := len(a) + len(b)
+	if maxCap > 0 && (prealloc > maxCap || prealloc < 0) {
+		prealloc = maxCap
+	}
+	out := make([]uint64, 0, prealloc)
 	i, j := 0, 0
 	for i < len(a) && j < len(b) {
 		switch {
@@ -3483,7 +3491,7 @@ func unionManySortedUint64Bounded(lists [][]uint64, maxCap int) []uint64 {
 	case 1:
 		return first
 	case 2:
-		return unionSortedUint64(first, second)
+		return unionSortedUint64Bounded(first, second, maxCap)
 	}
 
 	var stackHeap [16]uint64SliceCursor

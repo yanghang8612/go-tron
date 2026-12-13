@@ -122,6 +122,13 @@ func CompactHistoryDomainContext(ctx context.Context, dir string, dataset Segmen
 }
 
 func compactHistoryDomainContextWithOverride(ctx context.Context, dir string, dataset SegmentDataset, cfg CompactionConfig, overrideCfg *DomainCfg) (HistoryCompactionResult, error) {
+	return compactHistoryDomainContextWithSync(ctx, dir, dataset, cfg, overrideCfg, syncSnapshotDir)
+}
+
+func compactHistoryDomainContextWithSync(ctx context.Context, dir string, dataset SegmentDataset, cfg CompactionConfig, overrideCfg *DomainCfg, syncDir func(string) error) (HistoryCompactionResult, error) {
+	if syncDir == nil {
+		syncDir = syncSnapshotDir
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -138,7 +145,7 @@ func compactHistoryDomainContextWithOverride(ctx context.Context, dir string, da
 			// A prior G+1 publication may have survived while its hot binding
 			// Sync failed. Repair that transition before selecting or writing
 			// another merge; the published manifest is now the source of truth.
-			if err := ReconcileHistoryStagingColdDependencies(ctx, dir); err != nil {
+			if err := reconcileHistoryStagingColdDependenciesWithSync(ctx, dir, syncDir); err != nil {
 				return HistoryCompactionResult{}, err
 			}
 		}
@@ -375,7 +382,7 @@ func compactHistoryDomainContextWithOverride(ctx context.Context, dir string, da
 				stagingBinding = bound
 			}
 		}
-		mergedManifest, err := NewAggregator(dir).Integrate(selection.fromTxNum, selection.toTxNum, refs)
+		mergedManifest, err := NewAggregator(dir).integrateWithSync(selection.fromTxNum, selection.toTxNum, refs, syncDir)
 		if err != nil {
 			return err
 		}
@@ -904,7 +911,8 @@ func deleteObsoleteHistoryCompactionFiles(dir string, candidates []historyCompac
 					continue
 				}
 				removed, err := binding.manager.WithColdGCLease(id, func() error {
-					evictImmutableReadCachesForPath(dir, ref.Path)
+					finishEvict := beginEvictImmutableReadCachesForPath(dir, ref.Path)
+					defer finishEvict()
 					if err := os.Remove(filepath.Join(dir, ref.Path)); err != nil && !os.IsNotExist(err) {
 						return err
 					}
@@ -918,8 +926,10 @@ func deleteObsoleteHistoryCompactionFiles(dir string, candidates []historyCompac
 				}
 				continue
 			}
-			evictImmutableReadCachesForPath(dir, ref.Path)
-			if err := os.Remove(filepath.Join(dir, ref.Path)); err != nil && !os.IsNotExist(err) {
+			finishEvict := beginEvictImmutableReadCachesForPath(dir, ref.Path)
+			err := os.Remove(filepath.Join(dir, ref.Path))
+			finishEvict()
+			if err != nil && !os.IsNotExist(err) {
 				return fmt.Errorf("snapshots: remove obsolete segment %q: %w", ref.Path, err)
 			}
 		}

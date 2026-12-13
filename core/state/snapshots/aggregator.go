@@ -335,18 +335,20 @@ func (a *Aggregator) BuildEventLogsWithBuildOptions(chain *rawdb.ChainDB, fromBl
 	if toBlock < fromBlock {
 		return nil, fmt.Errorf("snapshots: event log block range [%d,%d] is inverted", fromBlock, toBlock)
 	}
+	initialOld, err := loadOptionalProductionManifest(a.dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateEventLogRewriteTarget(initialOld, fromBlock, toBlock); err != nil {
+		return nil, err
+	}
 	refs, err := buildEventLogPairFromChain(chain, a.dir, fromBlock, toBlock, opts)
 	if err != nil {
 		return nil, err
 	}
-	visibleStart, visibleEnd := uint64(0), uint64(0)
-	if old, err := LoadProductionManifest(a.dir); err == nil {
-		visibleStart = old.VisibleTxStart
-		visibleEnd = old.VisibleTxEnd
-	} else if !os.IsNotExist(err) {
-		return nil, err
-	}
-	manifest, err := a.Integrate(visibleStart, visibleEnd, refs)
+	manifest, err := a.integrateWithManifestValidated(0, 0, refs, initialOld, func(current *Manifest) error {
+		return validateEventLogRewriteTarget(current, fromBlock, toBlock)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -368,11 +370,11 @@ func (a *Aggregator) BuildEventLogsFromReaderWithBuildOptions(reader rawdb.Event
 	if a == nil || a.dir == "" {
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
 	}
-	old, err := loadOptionalProductionManifest(a.dir)
+	initialOld, err := loadOptionalProductionManifest(a.dir)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateEventLogRewriteTarget(old, fromBlock, toBlock); err != nil {
+	if err := validateEventLogRewriteTarget(initialOld, fromBlock, toBlock); err != nil {
 		return nil, err
 	}
 	reader, release, err := pinEventLogRewriteReader(reader)
@@ -384,20 +386,11 @@ func (a *Aggregator) BuildEventLogsFromReaderWithBuildOptions(reader rawdb.Event
 	if err != nil {
 		return nil, err
 	}
-	// Recheck the current target after construction as well. A crossing source
-	// or index cannot be retired just because another range was built meanwhile.
-	old, err = loadOptionalProductionManifest(a.dir)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateEventLogRewriteTarget(old, fromBlock, toBlock); err != nil {
-		return nil, err
-	}
-	visibleStart, visibleEnd := uint64(0), uint64(0)
-	if old != nil {
-		visibleStart, visibleEnd = old.VisibleTxStart, old.VisibleTxEnd
-	}
-	manifest, err := a.integrateWithManifestValidated(visibleStart, visibleEnd, refs, old, func(current *Manifest) error {
+	// Preserve initialOld as the reconciliation baseline through construction so
+	// concurrent generation rollbacks, reset-epoch transitions, or chain-identity
+	// conflicts fail closed under manifestPublicationMu. Passing visibleStart=0,
+	// visibleEnd=0 adopts the reconciled base manifest's VisibleTxStart/End.
+	manifest, err := a.integrateWithManifestValidated(0, 0, refs, initialOld, func(current *Manifest) error {
 		return validateEventLogRewriteTarget(current, fromBlock, toBlock)
 	})
 	if err != nil {
@@ -585,6 +578,15 @@ func (a *Aggregator) BuildDerivedIndexes(db AggregatorDB, fromBlock, toBlock uin
 			return nil, errors.New("snapshots: event log derived index build requires rawdb.ChainDB")
 		}
 	}
+	initialOld, err := loadOptionalProductionManifest(a.dir)
+	if err != nil {
+		return nil, err
+	}
+	if opts.EventLogs {
+		if err := validateEventLogRewriteTarget(initialOld, fromBlock, toBlock); err != nil {
+			return nil, err
+		}
+	}
 
 	refs := make([]SegmentRef, 0, 3)
 	if opts.BalanceTraces {
@@ -610,14 +612,13 @@ func (a *Aggregator) BuildDerivedIndexes(db AggregatorDB, fromBlock, toBlock uin
 	}
 	sortSegments(refs)
 
-	visibleStart, visibleEnd := uint64(0), uint64(0)
-	if old, err := LoadProductionManifest(a.dir); err == nil {
-		visibleStart = old.VisibleTxStart
-		visibleEnd = old.VisibleTxEnd
-	} else if !os.IsNotExist(err) {
-		return nil, err
+	var validate func(*Manifest) error
+	if opts.EventLogs {
+		validate = func(current *Manifest) error {
+			return validateEventLogRewriteTarget(current, fromBlock, toBlock)
+		}
 	}
-	manifest, err := a.Integrate(visibleStart, visibleEnd, refs)
+	manifest, err := a.integrateWithManifestValidated(0, 0, refs, initialOld, validate)
 	if err != nil {
 		return nil, err
 	}
@@ -677,7 +678,15 @@ func (a *Aggregator) Integrate(visibleStart, visibleEnd uint64, refs []SegmentRe
 	return a.integrateWithOptions(visibleStart, visibleEnd, refs, nil)
 }
 
+func (a *Aggregator) integrateWithSync(visibleStart, visibleEnd uint64, refs []SegmentRef, syncDir func(string) error) (*Manifest, error) {
+	return a.integrateWithOptionsAndSync(visibleStart, visibleEnd, refs, nil, syncDir)
+}
+
 func (a *Aggregator) integrateWithOptions(visibleStart, visibleEnd uint64, refs []SegmentRef, pagedDelegationCertified *bool) (*Manifest, error) {
+	return a.integrateWithOptionsAndSync(visibleStart, visibleEnd, refs, pagedDelegationCertified, syncSnapshotDir)
+}
+
+func (a *Aggregator) integrateWithOptionsAndSync(visibleStart, visibleEnd uint64, refs []SegmentRef, pagedDelegationCertified *bool, syncDir func(string) error) (*Manifest, error) {
 	if a == nil || a.dir == "" {
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
 	}
@@ -689,7 +698,7 @@ func (a *Aggregator) integrateWithOptions(visibleStart, visibleEnd uint64, refs 
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	return a.integrateWithManifestModeLocked(visibleStart, visibleEnd, refs, old, pagedDelegationCertified)
+	return a.integrateWithManifestModeLockedWithSync(visibleStart, visibleEnd, refs, old, pagedDelegationCertified, syncDir)
 }
 
 // integrateWithManifest publishes refs on top of an already authenticated
@@ -701,10 +710,20 @@ func (a *Aggregator) integrateWithOptions(visibleStart, visibleEnd uint64, refs 
 // fail-closed before publication so concurrent writers cannot be silently
 // overwritten or violate epoch/identity/rollback invariants.
 func (a *Aggregator) integrateWithManifest(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest) (*Manifest, error) {
-	return a.integrateWithManifestValidated(visibleStart, visibleEnd, refs, old, nil)
+	return a.integrateWithManifestInternal(visibleStart, visibleEnd, refs, old, false, nil)
 }
 
+// integrateWithManifestValidated publishes refs under manifestPublicationMu
+// while reconciling against the live on-disk manifest and executing validate
+// against the reconciled base before publication. When old != nil (the caller
+// observed an existing on-disk manifest), a missing manifest.json fails closed
+// instead of resurrecting old; when old == nil, ENOENT preserves intentional
+// first-publication behavior.
 func (a *Aggregator) integrateWithManifestValidated(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest, validate func(*Manifest) error) (*Manifest, error) {
+	return a.integrateWithManifestInternal(visibleStart, visibleEnd, refs, old, old != nil, validate)
+}
+
+func (a *Aggregator) integrateWithManifestInternal(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest, requireExisting bool, validate func(*Manifest) error) (*Manifest, error) {
 	if a == nil || a.dir == "" {
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
 	}
@@ -717,7 +736,11 @@ func (a *Aggregator) integrateWithManifestValidated(visibleStart, visibleEnd uin
 			return nil, err
 		}
 		base = reconciled
-	} else if !os.IsNotExist(err) {
+	} else if os.IsNotExist(err) {
+		if requireExisting {
+			return nil, fmt.Errorf("snapshots: on-disk manifest missing while updating base generation %d: %w", old.Generation, err)
+		}
+	} else {
 		return nil, err
 	}
 	if validate != nil {
@@ -725,7 +748,7 @@ func (a *Aggregator) integrateWithManifestValidated(visibleStart, visibleEnd uin
 			return nil, err
 		}
 	}
-	return a.integrateWithManifestModeLocked(visibleStart, visibleEnd, refs, base, nil)
+	return a.integrateWithManifestModeLockedWithSync(visibleStart, visibleEnd, refs, base, nil, syncSnapshotDir)
 }
 
 func reconcileIntegrateBaseManifest(old, disk *Manifest) (*Manifest, error) {
@@ -826,12 +849,78 @@ func segmentRefSlicesEqual(a, b []SegmentRef) bool {
 	return true
 }
 
+// validateEventLogCoveragePreserved ensures integrating event-log refs never
+// silently retires a wider active event-log or event-log-index segment without
+// incoming refs of the same kind completely covering its block range.
+func validateEventLogCoveragePreserved(old *Manifest, refs []SegmentRef) error {
+	if old == nil || len(refs) == 0 {
+		return nil
+	}
+	hasEventLog := false
+	for _, cand := range refs {
+		if cand.normalizedDataset() == SegmentDatasetEventLog && (cand.Kind == SegmentEventLog || cand.Kind == SegmentEventLogIndex) {
+			hasEventLog = true
+			break
+		}
+	}
+	if !hasEventLog {
+		return nil
+	}
+	for _, ref := range old.Segments {
+		if ref.normalizedDataset() != SegmentDatasetEventLog || (ref.Kind != SegmentEventLog && ref.Kind != SegmentEventLogIndex) {
+			continue
+		}
+		if !segmentOverlapsAnyFamily(ref, refs) {
+			continue
+		}
+		var covering []SegmentRef
+		for _, cand := range refs {
+			if cand.normalizedDataset() == SegmentDatasetEventLog && cand.Kind == ref.Kind && cand.FromTxNum <= ref.ToTxNum && ref.FromTxNum <= cand.ToTxNum {
+				covering = append(covering, cand)
+			}
+		}
+		sortSegments(covering)
+		coveredEnd := uint64(0)
+		started := false
+		for _, cand := range covering {
+			if !started {
+				if cand.FromTxNum > ref.FromTxNum {
+					return fmt.Errorf("snapshots: event-log integration would retire wider active %s [%d,%d] without covering [%d,%d]", ref.Kind, ref.FromTxNum, ref.ToTxNum, ref.FromTxNum, cand.FromTxNum-1)
+				}
+				coveredEnd = cand.ToTxNum
+				started = true
+				continue
+			}
+			if coveredEnd < ^uint64(0) && cand.FromTxNum > coveredEnd+1 {
+				return fmt.Errorf("snapshots: event-log integration would retire wider active %s [%d,%d] with uncovered gap [%d,%d]", ref.Kind, ref.FromTxNum, ref.ToTxNum, coveredEnd+1, cand.FromTxNum-1)
+			}
+			if cand.ToTxNum > coveredEnd {
+				coveredEnd = cand.ToTxNum
+			}
+		}
+		if !started || coveredEnd < ref.ToTxNum {
+			return fmt.Errorf("snapshots: event-log integration would retire wider active %s [%d,%d] without covering suffix beyond %d", ref.Kind, ref.FromTxNum, ref.ToTxNum, coveredEnd)
+		}
+	}
+	return nil
+}
+
 func (a *Aggregator) integrateWithManifestModeLocked(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest, pagedDelegationCertified *bool) (*Manifest, error) {
+	return a.integrateWithManifestModeLockedWithSync(visibleStart, visibleEnd, refs, old, pagedDelegationCertified, syncSnapshotDir)
+}
+
+func (a *Aggregator) integrateWithManifestModeLockedWithSync(visibleStart, visibleEnd uint64, refs []SegmentRef, old *Manifest, pagedDelegationCertified *bool, syncDir func(string) error) (*Manifest, error) {
 	if a == nil || a.dir == "" {
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
 	}
+	if syncDir == nil {
+		syncDir = syncSnapshotDir
+	}
 	if visibleEnd < visibleStart {
 		return nil, fmt.Errorf("snapshots: aggregate range [%d,%d] is inverted", visibleStart, visibleEnd)
+	}
+	if err := validateEventLogCoveragePreserved(old, refs); err != nil {
+		return nil, err
 	}
 	latestCut := uint64(0)
 	if old != nil {
@@ -933,7 +1022,7 @@ func (a *Aggregator) integrateWithManifestModeLocked(visibleStart, visibleEnd ui
 	manifest.Progress = mergeProgress(progress, progressFromRefs(refs, visibleEnd))
 	manifest.Retired = dedupeSegmentRefsInPlace(retired)
 
-	if err := publishManifestLocked(a.dir, manifest); err != nil {
+	if err := publishManifestLockedWithSync(a.dir, manifest, syncDir); err != nil {
 		return nil, err
 	}
 	return manifest, nil

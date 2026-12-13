@@ -3292,10 +3292,7 @@ func readEventLogV3LookupV2RecordRowsInRange(file io.ReaderAt, offset, length ui
 	if crc32.ChecksumIEEE(raw) != record.checksum {
 		return nil, errors.New("snapshots: V4 compact lookup posting checksum mismatch")
 	}
-	capRows := uint64(0)
-	if fromRow < toRow {
-		capRows = min(record.postingCount, toRow-fromRow)
-	}
+	capRows := eventLogPostingRangeInitialCap(record.postingCount, maxRows, fromRow, toRow)
 	rows := make([]uint64, 0, capRows)
 	br := bytes.NewReader(raw)
 	var previous uint64
@@ -3321,7 +3318,41 @@ func readEventLogV3LookupV2RecordRowsInRange(file io.ReaderAt, offset, length ui
 	if br.Len() != 0 {
 		return nil, errors.New("snapshots: V4 compact lookup posting trailing bytes")
 	}
-	return rows, nil
+	return compactSparseUint64Slice(rows), nil
+}
+
+const (
+	// eventLogSparseRangeInitialCap bounds speculative preallocation during
+	// range-filtered posting decodes so sparse subrange queries do not allocate
+	// large backing arrays per alternative before knowing how many rows fall
+	// inside [fromRow, toRow).
+	eventLogSparseRangeInitialCap = 64
+	eventLogSparseCompactMinSlack = 32
+)
+
+func eventLogPostingRangeInitialCap(postingCount, maxRows, fromRow, toRow uint64) uint64 {
+	if fromRow >= toRow || postingCount == 0 {
+		return 0
+	}
+	capRows := min(postingCount, toRow-fromRow)
+	// Full-segment decodes keep every posting, so exact preallocation avoids
+	// slice growth copies. Proper subrange queries start bounded and grow on demand.
+	if (fromRow > 0 || toRow < maxRows) && capRows > eventLogSparseRangeInitialCap {
+		capRows = eventLogSparseRangeInitialCap
+	}
+	return capRows
+}
+
+// compactSparseUint64Slice trims disproportionately over-provisioned posting
+// slices before multi-key union merges retain them simultaneously in memory.
+func compactSparseUint64Slice(rows []uint64) []uint64 {
+	if len(rows) == 0 {
+		return nil
+	}
+	if cap(rows) > len(rows)*4 && cap(rows)-len(rows) >= eventLogSparseCompactMinSlack {
+		return append([]uint64(nil), rows...)
+	}
+	return rows
 }
 
 func readEventLogV3LookupCounts(file io.ReaderAt, offset, length, size uint64, keySize int) (uint64, uint64, error) {

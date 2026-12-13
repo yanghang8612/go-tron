@@ -65,13 +65,20 @@ func PruneRetiredSegmentFilesContext(ctx context.Context, dir string) (*PruneRet
 // supply a content-addressed active-view verifier while preserving the same
 // all-or-nothing deletion boundary as the exhaustive default.
 func PruneRetiredSegmentFilesContextWithVerifier(ctx context.Context, dir string, verifyActive ActiveManifestVerifier) (*PruneRetiredSegmentFilesResult, error) {
+	return pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx, dir, verifyActive, syncSnapshotDir)
+}
+
+func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir string, verifyActive ActiveManifestVerifier, syncDir func(string) error) (*PruneRetiredSegmentFilesResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if syncDir == nil {
+		syncDir = syncSnapshotDir
 	}
 	binding, staging := historyStagingRetentionFor(dir)
 	if staging {
 		if !binding.isReady() {
-			if err := ReconcileHistoryStagingColdDependencies(ctx, dir); err != nil {
+			if err := reconcileHistoryStagingColdDependenciesWithSync(ctx, dir, syncDir); err != nil {
 				return &PruneRetiredSegmentFilesResult{DeferredForStaging: true}, err
 			}
 		}
@@ -178,7 +185,8 @@ func PruneRetiredSegmentFilesContextWithVerifier(ctx context.Context, dir string
 				}
 				var missing bool
 				removed, err := binding.manager.WithColdGCLease(id, func() error {
-					evictImmutableReadCachesForPath(dir, file.Path)
+					finishEvict := beginEvictImmutableReadCachesForPath(dir, file.Path)
+					defer finishEvict()
 					if err := os.Remove(filepath.Join(dir, file.Path)); err != nil {
 						if os.IsNotExist(err) {
 							missing = true
@@ -205,8 +213,10 @@ func PruneRetiredSegmentFilesContextWithVerifier(ctx context.Context, dir string
 				continue
 			}
 		}
-		evictImmutableReadCachesForPath(dir, file.Path)
-		if err := os.Remove(filepath.Join(dir, file.Path)); err != nil {
+		finishEvict := beginEvictImmutableReadCachesForPath(dir, file.Path)
+		err := os.Remove(filepath.Join(dir, file.Path))
+		finishEvict()
+		if err != nil {
 			if os.IsNotExist(err) {
 				result.FilesMissing++
 				continue

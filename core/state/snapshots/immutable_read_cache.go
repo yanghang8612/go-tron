@@ -371,9 +371,10 @@ type ImmutableReadCache struct {
 	dir string
 	cfg ImmutableReadCacheConfig
 
-	mu         sync.Mutex
-	closed     bool
-	evictEpoch uint64
+	mu            sync.Mutex
+	closed        bool
+	evictEpoch    uint64
+	retiringPaths map[string]int
 
 	metaEntries map[immutableMetadataRoutingKey]*list.Element
 	metaLRU     *list.List
@@ -452,8 +453,9 @@ type ImmutableReadCache struct {
 }
 
 var immutableReadCacheRegistry struct {
-	mu    sync.Mutex
-	byDir map[string]map[*ImmutableReadCache]struct{}
+	mu       sync.Mutex
+	byDir    map[string]map[*ImmutableReadCache]struct{}
+	retiring map[string]map[string]int
 }
 
 func registerImmutableReadCache(dir string, c *ImmutableReadCache) {
@@ -463,6 +465,11 @@ func registerImmutableReadCache(dir string, c *ImmutableReadCache) {
 	clean := filepath.Clean(dir)
 	immutableReadCacheRegistry.mu.Lock()
 	defer immutableReadCacheRegistry.mu.Unlock()
+	if active := immutableReadCacheRegistry.retiring[clean]; len(active) > 0 {
+		for relPath, count := range active {
+			c.retiringPaths[relPath] += count
+		}
+	}
 	if immutableReadCacheRegistry.byDir == nil {
 		immutableReadCacheRegistry.byDir = make(map[string]map[*ImmutableReadCache]struct{})
 	}
@@ -512,6 +519,63 @@ func evictImmutableReadCachesForPath(dir, relPath string) {
 	}
 }
 
+// beginEvictImmutableReadCachesForPath coordinates cache eviction with physical
+// os.Remove across every ImmutableReadCache registered for dir (including any
+// cache instantiated mid-unlink). Callers MUST invoke the returned finish func
+// after physical removal completes or fails.
+func beginEvictImmutableReadCachesForPath(dir, relPath string) func() {
+	if dir == "" || relPath == "" {
+		return func() {}
+	}
+	clean := filepath.Clean(dir)
+	immutableReadCacheRegistry.mu.Lock()
+	if immutableReadCacheRegistry.retiring == nil {
+		immutableReadCacheRegistry.retiring = make(map[string]map[string]int)
+	}
+	dirRetiring := immutableReadCacheRegistry.retiring[clean]
+	if dirRetiring == nil {
+		dirRetiring = make(map[string]int)
+		immutableReadCacheRegistry.retiring[clean] = dirRetiring
+	}
+	dirRetiring[relPath]++
+	set := immutableReadCacheRegistry.byDir[clean]
+	caches := make([]*ImmutableReadCache, 0, len(set))
+	for c := range set {
+		caches = append(caches, c)
+	}
+	immutableReadCacheRegistry.mu.Unlock()
+
+	for _, c := range caches {
+		c.beginEvictPath(relPath)
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			immutableReadCacheRegistry.mu.Lock()
+			if dirRetiring := immutableReadCacheRegistry.retiring[clean]; dirRetiring != nil {
+				if n := dirRetiring[relPath]; n <= 1 {
+					delete(dirRetiring, relPath)
+				} else {
+					dirRetiring[relPath] = n - 1
+				}
+				if len(dirRetiring) == 0 {
+					delete(immutableReadCacheRegistry.retiring, clean)
+				}
+			}
+			currentSet := immutableReadCacheRegistry.byDir[clean]
+			toEnd := make([]*ImmutableReadCache, 0, len(currentSet))
+			for c := range currentSet {
+				toEnd = append(toEnd, c)
+			}
+			immutableReadCacheRegistry.mu.Unlock()
+			for _, c := range toEnd {
+				c.endEvictPath(relPath)
+			}
+		})
+	}
+}
+
 func newImmutableReadCache(dir string, cfg ImmutableReadCacheConfig) *ImmutableReadCache {
 	norm := normalizeImmutableReadCacheConfig(cfg)
 	leafCap := 1
@@ -535,6 +599,7 @@ func newImmutableReadCache(dir string, cfg ImmutableReadCacheConfig) *ImmutableR
 	c := &ImmutableReadCache{
 		dir:           filepath.Clean(dir),
 		cfg:           norm,
+		retiringPaths: make(map[string]int),
 		metaEntries:   make(map[immutableMetadataRoutingKey]*list.Element),
 		metaLRU:       list.New(),
 		metaByPath:    make(map[string]map[immutableMetadataRoutingKey]struct{}),
@@ -643,6 +708,8 @@ func (c *ImmutableReadCache) Close() error {
 		return nil
 	}
 	c.closed = true
+	c.evictEpoch++
+	clear(c.retiringPaths)
 	clear(c.metaEntries)
 	c.metaLRU.Init()
 	c.metaBytes = 0
@@ -749,9 +816,67 @@ func (c *ImmutableReadCache) EvictPath(relPath string) {
 	if c == nil || relPath == "" {
 		return
 	}
-	var closers []func() error
 	c.mu.Lock()
 	c.evictEpoch++
+	closers := c.evictPathLocked(relPath)
+	c.updateGaugesLocked()
+	c.mu.Unlock()
+	for _, fn := range closers {
+		_ = fn()
+	}
+}
+
+// BeginEvictPath marks relPath as retiring, evicts every cached object or open
+// reader referencing relPath, and returns a finish callback to invoke after
+// physical unlink completes. While relPath is retiring, cache misses skip LRU
+// admission so an FD opened between eviction and os.Remove is never cached, and
+// finish bumps evictEpoch again so any open started before unlink completed
+// cannot be admitted afterwards.
+func (c *ImmutableReadCache) BeginEvictPath(relPath string) func() {
+	if c == nil || relPath == "" {
+		return func() {}
+	}
+	c.beginEvictPath(relPath)
+	var once sync.Once
+	return func() {
+		once.Do(func() { c.endEvictPath(relPath) })
+	}
+}
+
+func (c *ImmutableReadCache) beginEvictPath(relPath string) {
+	if c == nil || relPath == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.retiringPaths == nil {
+		c.retiringPaths = make(map[string]int)
+	}
+	c.retiringPaths[relPath]++
+	c.evictEpoch++
+	closers := c.evictPathLocked(relPath)
+	c.updateGaugesLocked()
+	c.mu.Unlock()
+	for _, fn := range closers {
+		_ = fn()
+	}
+}
+
+func (c *ImmutableReadCache) endEvictPath(relPath string) {
+	if c == nil || relPath == "" {
+		return
+	}
+	c.mu.Lock()
+	c.evictEpoch++
+	if n := c.retiringPaths[relPath]; n <= 1 {
+		delete(c.retiringPaths, relPath)
+	} else {
+		c.retiringPaths[relPath] = n - 1
+	}
+	c.mu.Unlock()
+}
+
+func (c *ImmutableReadCache) evictPathLocked(relPath string) []func() error {
+	var closers []func() error
 	if keys := c.metaByPath[relPath]; len(keys) > 0 {
 		for k := range keys {
 			if elem, ok := c.metaEntries[k]; ok {
@@ -828,11 +953,7 @@ func (c *ImmutableReadCache) EvictPath(relPath string) {
 		}
 		delete(c.evLogByPath, relPath)
 	}
-	c.updateGaugesLocked()
-	c.mu.Unlock()
-	for _, fn := range closers {
-		_ = fn()
-	}
+	return closers
 }
 
 // PruneToManifest evicts every cached entry whose exact manifest identity is no
@@ -861,10 +982,14 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 		hasKV := len(c.kvEntries) > 0
 		hasSeg := len(c.segEntries) > 0
 		hasEvLog := len(c.evLogEntries) > 0
-		c.mu.Unlock()
 		if !hasMeta && !hasSys && !hasAcc && !hasStor && !hasAux && !hasKV && !hasSeg && !hasEvLog {
+			// Advance evictEpoch even when maps are empty so concurrent in-flight
+			// opens for segments dropped from manifest skip LRU admission.
+			c.evictEpoch++
+			c.mu.Unlock()
 			return
 		}
+		c.mu.Unlock()
 		if hasMeta {
 			activeMeta = make(map[immutableMetadataRoutingKey]struct{})
 		}
@@ -929,6 +1054,7 @@ func (c *ImmutableReadCache) PruneToManifest(manifest *Manifest) {
 
 	var closers []func() error
 	c.mu.Lock()
+	c.evictEpoch++
 	for k, elem := range c.metaEntries {
 		if _, ok := activeMeta[k]; !ok {
 			c.removeMetaElemLocked(elem)
@@ -1047,14 +1173,15 @@ func (c *ImmutableReadCache) getMetadataRouting(ref SegmentRef) (map[[32]byte]me
 	}
 	key := makeImmutableMetadataRoutingKey(ref)
 	c.mu.Lock()
-	elem, ok := c.metaEntries[key]
-	if ok {
-		c.metaLRU.MoveToFront(elem)
-		rows := elem.Value.(*immutableMetadataRoutingEntry).rows
-		c.mu.Unlock()
-		c.statsMetaHits.Add(1)
-		immutableCacheMetaHits.Inc(1)
-		return rows, true
+	if !c.closed && c.retiringPaths[key.path] == 0 {
+		if elem, ok := c.metaEntries[key]; ok {
+			c.metaLRU.MoveToFront(elem)
+			rows := elem.Value.(*immutableMetadataRoutingEntry).rows
+			c.mu.Unlock()
+			c.statsMetaHits.Add(1)
+			immutableCacheMetaHits.Inc(1)
+			return rows, true
+		}
 	}
 	c.mu.Unlock()
 	c.statsMetaMisses.Add(1)
@@ -1073,7 +1200,7 @@ func (c *ImmutableReadCache) putMetadataRouting(ref SegmentRef, rows map[[32]byt
 	key := makeImmutableMetadataRoutingKey(ref)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed {
+	if c.closed || c.retiringPaths[key.path] > 0 {
 		return
 	}
 	if elem, exists := c.metaEntries[key]; exists {
@@ -1147,15 +1274,18 @@ func (c *ImmutableReadCache) loadSmallSystemRouting(ctx context.Context, dir str
 	}
 	key := makeImmutableSystemRoutingKey(ref)
 	c.mu.Lock()
-	if elem, ok := c.sysEntries[key]; ok {
-		entry := elem.Value.(*immutableSystemRoutingEntry)
-		if entry.decoded != nil {
-			c.sysLRU.MoveToFront(elem)
-			decoded := entry.decoded
-			c.mu.Unlock()
-			c.statsSysHits.Add(1)
-			immutableCacheSystemHits.Inc(1)
-			return decoded, nil
+	openEpoch := c.evictEpoch
+	if !c.closed && c.retiringPaths[key.path] == 0 {
+		if elem, ok := c.sysEntries[key]; ok {
+			entry := elem.Value.(*immutableSystemRoutingEntry)
+			if entry.decoded != nil {
+				c.sysLRU.MoveToFront(elem)
+				decoded := entry.decoded
+				c.mu.Unlock()
+				c.statsSysHits.Add(1)
+				immutableCacheSystemHits.Inc(1)
+				return decoded, nil
+			}
 		}
 	}
 	c.mu.Unlock()
@@ -1166,7 +1296,7 @@ func (c *ImmutableReadCache) loadSmallSystemRouting(ctx context.Context, dir str
 	if err != nil || decoded == nil {
 		return decoded, err
 	}
-	c.putSystemRoutingDecoded(key, decoded)
+	c.putSystemRoutingDecoded(key, decoded, openEpoch)
 	return decoded, nil
 }
 
@@ -1179,20 +1309,23 @@ func (c *ImmutableReadCache) loadSystemRoutingForKeys(ctx context.Context, dir s
 	}
 	key := makeImmutableSystemRoutingKey(ref)
 	c.mu.Lock()
+	openEpoch := c.evictEpoch
 	var cachedIndexed *systemHistoryRoutingIndex
 	var cachedRaw []byte
-	if elem, ok := c.sysEntries[key]; ok {
-		entry := elem.Value.(*immutableSystemRoutingEntry)
-		c.sysLRU.MoveToFront(elem)
-		if entry.decoded != nil {
-			decoded := entry.decoded
-			c.mu.Unlock()
-			c.statsSysHits.Add(1)
-			immutableCacheSystemHits.Inc(1)
-			return decoded, nil
+	if !c.closed && c.retiringPaths[key.path] == 0 {
+		if elem, ok := c.sysEntries[key]; ok {
+			entry := elem.Value.(*immutableSystemRoutingEntry)
+			c.sysLRU.MoveToFront(elem)
+			if entry.decoded != nil {
+				decoded := entry.decoded
+				c.mu.Unlock()
+				c.statsSysHits.Add(1)
+				immutableCacheSystemHits.Inc(1)
+				return decoded, nil
+			}
+			cachedIndexed = entry.indexed
+			cachedRaw = entry.raw
 		}
-		cachedIndexed = entry.indexed
-		cachedRaw = entry.raw
 	}
 	c.mu.Unlock()
 
@@ -1210,14 +1343,14 @@ func (c *ImmutableReadCache) loadSystemRoutingForKeys(ctx context.Context, dir s
 			if err != nil {
 				return nil, err
 			}
-			c.putSystemRoutingDecoded(key, decoded)
+			c.putSystemRoutingDecoded(key, decoded, openEpoch)
 			return decoded, nil
 		}
 		decoded, idx, err := decodeHistoryRoutingFamilyIndexed(ctx, cachedRaw, ref, false, wanted)
 		if err != nil {
 			return nil, err
 		}
-		c.putSystemRoutingIndexed(key, idx)
+		c.putSystemRoutingIndexed(key, idx, openEpoch)
 		return decoded, nil
 	}
 
@@ -1242,11 +1375,11 @@ func (c *ImmutableReadCache) loadSystemRoutingForKeys(ctx context.Context, dir s
 		if err != nil {
 			return nil, err
 		}
-		if !c.putSystemRoutingDecoded(key, decoded) {
-			if _, idx, idxErr := decodeHistoryRoutingFamilyIndexed(ctx, data, ref, false, map[string]bool{}); idxErr == nil && c.putSystemRoutingIndexed(key, idx) {
+		if !c.putSystemRoutingDecoded(key, decoded, openEpoch) {
+			if _, idx, idxErr := decodeHistoryRoutingFamilyIndexed(ctx, data, ref, false, map[string]bool{}); idxErr == nil && c.putSystemRoutingIndexed(key, idx, openEpoch) {
 				return decoded, nil
 			}
-			c.putSystemRoutingRaw(key, data)
+			c.putSystemRoutingRaw(key, data, openEpoch)
 		}
 		return decoded, nil
 	}
@@ -1254,13 +1387,13 @@ func (c *ImmutableReadCache) loadSystemRoutingForKeys(ctx context.Context, dir s
 	if err != nil {
 		return nil, err
 	}
-	if !c.putSystemRoutingIndexed(key, idx) {
-		c.putSystemRoutingRaw(key, data)
+	if !c.putSystemRoutingIndexed(key, idx, openEpoch) {
+		c.putSystemRoutingRaw(key, data, openEpoch)
 	}
 	return decoded, nil
 }
 
-func (c *ImmutableReadCache) putSystemRoutingDecoded(key immutableSystemRoutingKey, decoded *systemHistoryRouting) bool {
+func (c *ImmutableReadCache) putSystemRoutingDecoded(key immutableSystemRoutingKey, decoded *systemHistoryRouting, openEpoch uint64) bool {
 	if c == nil || c.cfg.SystemRoutingMaxBytes <= 0 || decoded == nil {
 		return false
 	}
@@ -1270,7 +1403,7 @@ func (c *ImmutableReadCache) putSystemRoutingDecoded(key immutableSystemRoutingK
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed {
+	if c.closed || c.evictEpoch != openEpoch || c.retiringPaths[key.path] > 0 {
 		return false
 	}
 	if elem, exists := c.sysEntries[key]; exists {
@@ -1305,7 +1438,7 @@ func systemHistoryRoutingIndexCharge(idx *systemHistoryRoutingIndex) int {
 	return charge
 }
 
-func (c *ImmutableReadCache) putSystemRoutingIndexed(key immutableSystemRoutingKey, idx *systemHistoryRoutingIndex) bool {
+func (c *ImmutableReadCache) putSystemRoutingIndexed(key immutableSystemRoutingKey, idx *systemHistoryRoutingIndex, openEpoch uint64) bool {
 	if c == nil || c.cfg.SystemRoutingMaxBytes <= 0 || idx == nil || len(idx.raw) == 0 {
 		return false
 	}
@@ -1315,7 +1448,7 @@ func (c *ImmutableReadCache) putSystemRoutingIndexed(key immutableSystemRoutingK
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed {
+	if c.closed || c.evictEpoch != openEpoch || c.retiringPaths[key.path] > 0 {
 		return false
 	}
 	if elem, exists := c.sysEntries[key]; exists {
@@ -1344,7 +1477,7 @@ func (c *ImmutableReadCache) putSystemRoutingIndexed(key immutableSystemRoutingK
 	return true
 }
 
-func (c *ImmutableReadCache) putSystemRoutingRaw(key immutableSystemRoutingKey, raw []byte) bool {
+func (c *ImmutableReadCache) putSystemRoutingRaw(key immutableSystemRoutingKey, raw []byte, openEpoch uint64) bool {
 	if c == nil || c.cfg.SystemRoutingMaxBytes <= 0 || len(raw) == 0 {
 		return false
 	}
@@ -1354,7 +1487,7 @@ func (c *ImmutableReadCache) putSystemRoutingRaw(key immutableSystemRoutingKey, 
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed {
+	if c.closed || c.evictEpoch != openEpoch || c.retiringPaths[key.path] > 0 {
 		return false
 	}
 	if elem, exists := c.sysEntries[key]; exists {
@@ -1616,7 +1749,8 @@ func (c *ImmutableReadCache) acquireAccountRouting(ctx context.Context, dir stri
 	}
 	key := makeImmutableAccountRoutingKey(ref)
 	c.mu.Lock()
-	if !c.closed {
+	openEpoch := c.evictEpoch
+	if !c.closed && c.retiringPaths[key.path] == 0 {
 		if elem, ok := c.accEntries[key]; ok {
 			entry := elem.Value.(*cachedAccountRouting)
 			if !entry.retired {
@@ -1640,7 +1774,7 @@ func (c *ImmutableReadCache) acquireAccountRouting(ctx context.Context, dir stri
 
 	var closers []func() error
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || c.evictEpoch != openEpoch || c.retiringPaths[key.path] > 0 {
 		c.mu.Unlock()
 		return opened, nil
 	}
@@ -1925,7 +2059,8 @@ func (c *ImmutableReadCache) acquireHashedRouting(ctx context.Context, family *h
 	}
 	key := makeImmutableAccountRoutingKey(ref)
 	c.mu.Lock()
-	if !c.closed {
+	openEpoch := c.evictEpoch
+	if !c.closed && c.retiringPaths[key.path] == 0 {
 		if elem, ok := entries[key]; ok {
 			entry := elem.Value.(*cachedHashedRouting)
 			if !entry.retired {
@@ -1949,7 +2084,7 @@ func (c *ImmutableReadCache) acquireHashedRouting(ctx context.Context, family *h
 
 	var closers []func() error
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || c.evictEpoch != openEpoch || c.retiringPaths[key.path] > 0 {
 		c.mu.Unlock()
 		return opened, nil
 	}
@@ -2169,7 +2304,7 @@ func (c *ImmutableReadCache) acquireHistorySegmentReader(ctx context.Context, di
 	key := makeImmutableAccessorKey(ref)
 	c.mu.Lock()
 	openEpoch := c.evictEpoch
-	if !c.closed {
+	if !c.closed && c.retiringPaths[key.path] == 0 {
 		if elem, ok := c.segEntries[key]; ok {
 			entry := elem.Value.(*cachedAccessorReader)
 			if !entry.retired {
@@ -2216,7 +2351,7 @@ func (c *ImmutableReadCache) acquireHistorySegmentReader(ctx context.Context, di
 
 	var closers []func() error
 	c.mu.Lock()
-	if c.closed || c.evictEpoch != openEpoch {
+	if c.closed || c.evictEpoch != openEpoch || c.retiringPaths[key.path] > 0 {
 		c.mu.Unlock()
 		return opened, logicalSize, header, nil
 	}
@@ -2288,7 +2423,7 @@ func (c *ImmutableReadCache) acquireAccessorReader(ctx context.Context, dir stri
 	key := makeImmutableAccessorKey(ref)
 	c.mu.Lock()
 	openEpoch := c.evictEpoch
-	if !c.closed {
+	if !c.closed && c.retiringPaths[key.path] == 0 {
 		if elem, ok := c.kvEntries[key]; ok {
 			entry := elem.Value.(*cachedAccessorReader)
 			if !entry.retired {
@@ -2325,7 +2460,7 @@ func (c *ImmutableReadCache) acquireAccessorReader(ctx context.Context, dir stri
 
 	var closers []func() error
 	c.mu.Lock()
-	if c.closed || c.evictEpoch != openEpoch {
+	if c.closed || c.evictEpoch != openEpoch || c.retiringPaths[key.path] > 0 {
 		c.mu.Unlock()
 		return reader, header, logicalSize, nil
 	}
@@ -2465,7 +2600,7 @@ func (c *ImmutableReadCache) acquireEventLogSegment(dir string, ref SegmentRef) 
 	key := makeImmutableAccessorKey(ref)
 	c.mu.Lock()
 	openEpoch := c.evictEpoch
-	if !c.closed {
+	if !c.closed && c.retiringPaths[key.path] == 0 {
 		if elem, ok := c.evLogEntries[key]; ok {
 			entry := elem.Value.(*cachedEventLogSegment)
 			if !entry.retired {
@@ -2505,10 +2640,10 @@ func (c *ImmutableReadCache) acquireEventLogSegment(dir string, ref SegmentRef) 
 
 	var closers []func() error
 	c.mu.Lock()
-	// If the cache closed or EvictPath ran while OpenEventLogSegment was
-	// opening outside c.mu, skip caching so an already-unlinked FD is never
-	// pinned inside evLogLRU.
-	if c.closed || c.evictEpoch != openEpoch {
+	// If the cache closed, EvictPath/PruneToManifest ran while OpenEventLogSegment
+	// was opening outside c.mu, or relPath is currently retiring for os.Remove,
+	// skip caching so an already-unlinked FD is never pinned inside evLogLRU.
+	if c.closed || c.evictEpoch != openEpoch || c.retiringPaths[key.path] > 0 {
 		c.mu.Unlock()
 		return seg, seg.Close, nil
 	}
