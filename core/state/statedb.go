@@ -1077,9 +1077,11 @@ type domainChangeSetCapture struct {
 	arena                    *domainChangeBlockArena
 	flushedPhysicalKV        map[flushedPhysicalKVKey]flushedPhysicalKVState
 	flushedStorageSlots      map[flushedStorageSlotKey]tcommon.Hash
+	flushedSyntheticOwners   map[tcommon.Address]struct{}
 	pendingFlushedPhysicalKV []pendingFlushedPhysicalKV
 	pendingFlushedSlots      []pendingFlushedStorageSlot
 	pendingResetClears       []flushedAddrGenKey
+	pendingSyntheticOwners   []tcommon.Address
 }
 
 func (c *domainChangeSetCapture) ensureArena() *domainChangeBlockArena {
@@ -4206,13 +4208,18 @@ func (s *StateDB) markDirtyStorageOriginReconciled(obj *stateObject, slot, addrH
 // reconcileDirtyStorageOnLayoutChange reconciles every pending dirtyStorage
 // slot on obj against the new contract metadata layout (journaled so reverts
 // restore prior 48-byte rows cleanly).
-func (s *StateDB) reconcileDirtyStorageOnLayoutChange(obj *stateObject) {
+func (s *StateDB) reconcileDirtyStorageOnLayoutChange(obj *stateObject) error {
 	if obj == nil || obj.deleted || len(obj.dirtyStorage) == 0 {
-		return
+		return nil
 	}
 	addrHash, _, _, okLayout := s.resolveStorageLayoutForObject(obj)
 	if !okLayout {
-		return
+		if err := s.Error(); err != nil {
+			return err
+		}
+		err := fmt.Errorf("reconcile dirty storage layout for %s: layout resolution failed", obj.address.Hex())
+		s.recordStateError("reconcile dirty storage layout", err)
+		return err
 	}
 	slots := make([]tcommon.Hash, 0, len(obj.dirtyStorage))
 	for slot := range obj.dirtyStorage {
@@ -4230,15 +4237,16 @@ func (s *StateDB) reconcileDirtyStorageOnLayoutChange(obj *stateObject) {
 			continue
 		}
 		if err := s.reconcileOptimizedStorageSlotForSetState(obj, obj.address, slot, addrHash, needDurable); err != nil {
-			return
+			return err
 		}
 		s.markDirtyStorageOriginReconciled(obj, slot, addrHash)
 	}
+	return nil
 }
 
-func (s *StateDB) reconcileUnreconciledDirtyStorage() {
+func (s *StateDB) reconcileUnreconciledDirtyStorage() error {
 	if s == nil || len(s.dirtyObjects) == 0 {
-		return
+		return nil
 	}
 	var addrs []tcommon.Address
 	for addr := range s.dirtyObjects {
@@ -4260,9 +4268,12 @@ func (s *StateDB) reconcileUnreconciledDirtyStorage() {
 	}
 	for _, addr := range addrs {
 		if obj := s.stateObjects[addr]; obj != nil {
-			s.reconcileDirtyStorageOnLayoutChange(obj)
+			if err := s.reconcileDirtyStorageOnLayoutChange(obj); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }
 
 // SetState sets a storage value on a contract.
@@ -4733,7 +4744,9 @@ func (s *StateDB) SetContract(addr tcommon.Address, contract *contractpb.SmartCo
 	delete(s.contractRuntimeCache, addr)
 	obj.markDirty()
 	if len(obj.dirtyStorage) > 0 {
-		s.reconcileDirtyStorageOnLayoutChange(obj)
+		if err := s.reconcileDirtyStorageOnLayoutChange(obj); err != nil {
+			s.needStorageOptReconcile = true
+		}
 	}
 }
 
@@ -5510,8 +5523,8 @@ func (s *StateDB) prepareAccountCommitPlanWithArena(addr tcommon.Address, obj *s
 		addr:               addr,
 		obj:                obj,
 		deleteAccount:      obj.deleted || obj.selfDestructed,
-		generationDirty:    obj.accountKVGenerationDirty,
-		accountLatestDirty: obj.accountDirty || obj.created || obj.codeDirty || obj.accountKVGenerationDirty,
+		generationDirty:    obj.accountKVGenerationDirty || needsDurableOwnerGeneration(obj),
+		accountLatestDirty: obj.accountDirty || obj.created || obj.codeDirty || obj.accountKVGenerationDirty || needsDurableOwnerEnvelope(obj),
 	}
 	if plan.deleteAccount {
 		// Mirror java-tron RepositoryImpl.deleteContract: ContractStateStore
@@ -5873,7 +5886,7 @@ func (s *StateDB) writeFlatAccountLatestWithPlan(plan *accountCommitPlan, commit
 		}
 		return nil
 	}
-	generationDirty := obj.accountKVGenerationDirty
+	generationDirty := plan.generationDirty
 	// Flat latest-domain layout keeps accountKVRoot fixed at EmptyKVRoot.
 	// Pure account-KV mutations are represented by KV latest rows, so they do
 	// not need to rewrite the account envelope or touch account commitment keys.

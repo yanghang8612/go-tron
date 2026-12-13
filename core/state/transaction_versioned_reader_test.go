@@ -296,6 +296,31 @@ func TestTransactionVersionedReaderHydratesFullAccountAndDeletion(t *testing.T) 
 	if deleted.AccountExists(addr) || deleted.GetBalance(addr) != 0 {
 		t.Fatal("later versioned deletion did not hide the full account")
 	}
+
+	// R7-P2-06: With a partial local mutation on top of durable state, a newer
+	// existence tombstone must suppress the superseded older full-account
+	// envelope instead of leaking its balance into the local object.
+	partialLocal := newTestStateDB(t)
+	partialLocal.CreateAccount(addr, corepb.AccountType_Normal)
+	partialLocal.AddBalance(addr, 100)
+	if _, err := partialLocal.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	partialLocal.SetAllowance(addr, 7)
+	partialLocal.SetTransactionVersionedValueReader(testTransactionVersionedReader{
+		{Kind: TransactionAccessAccount, Address: addr}: {
+			{txIndex: 1, value: full}, // Balance=25 from superseded writer 1
+		},
+		{Kind: TransactionAccessAccountField, Address: addr, AccountField: TransactionAccountFieldExistence}: {
+			{txIndex: 2, value: TransactionWriteValue{Exists: false}},
+		},
+	}, 3)
+	if got := partialLocal.GetBalance(addr); got != 100 {
+		t.Fatalf("newer existence tombstone leaked superseded full-account balance=%d, want durable 100", got)
+	}
+	if got := partialLocal.GetAllowance(addr); got != 7 {
+		t.Fatalf("newer existence tombstone lost local allowance=%d, want 7", got)
+	}
 }
 
 func TestTransactionVersionedReaderOverlaysStorage(t *testing.T) {

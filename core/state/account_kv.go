@@ -2313,6 +2313,10 @@ func (s *StateDB) readStateKVGeneration(owner tcommon.Address) (uint64, bool, er
 	if generation, exists, ok := s.readTransactionVersionedKVGeneration(owner); ok {
 		return generation, exists, nil
 	}
+	return s.readDurableStateKVGeneration(owner)
+}
+
+func (s *StateDB) readDurableStateKVGeneration(owner tcommon.Address) (uint64, bool, error) {
 	if s != nil && s.storageReadScope != nil {
 		return s.readCanonicalStateKVGeneration(owner)
 	}
@@ -2794,7 +2798,10 @@ func (s *StateDB) setAccountKVResolved(obj *stateObject, domain kvdomains.KVDoma
 	invalidateAccountKVMaterialization(obj, domain)
 	obj.markDirty()
 	if domain == kvdomains.ContractMetadata && len(obj.dirtyStorage) > 0 {
-		s.reconcileDirtyStorageOnLayoutChange(obj)
+		if err := s.reconcileDirtyStorageOnLayoutChange(obj); err != nil {
+			s.needStorageOptReconcile = true
+			return err
+		}
 	}
 	return nil
 }
@@ -3021,7 +3028,10 @@ func (s *StateDB) deleteAccountKVForObjectWithPrevOpts(obj *stateObject, domain 
 	invalidateAccountKVMaterialization(obj, domain)
 	obj.markDirty()
 	if domain == kvdomains.ContractMetadata && len(obj.dirtyStorage) > 0 {
-		s.reconcileDirtyStorageOnLayoutChange(obj)
+		if err := s.reconcileDirtyStorageOnLayoutChange(obj); err != nil {
+			s.needStorageOptReconcile = true
+			return err
+		}
 	}
 	return nil
 }

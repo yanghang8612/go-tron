@@ -313,16 +313,18 @@ type accountDomainJournalTouch struct {
 }
 
 type kvDomainJournalTouch struct {
-	addr              tcommon.Address
-	obj               *stateObject
-	mapKey            string
-	domain            kvdomains.KVDomain
-	keyStr            string
-	prev              []byte
-	prevExist         bool
-	prevLoaded        bool
-	allowMissingDirty bool
-	fromOverlayClear  bool
+	addr                  tcommon.Address
+	obj                   *stateObject
+	mapKey                string
+	domain                kvdomains.KVDomain
+	keyStr                string
+	prev                  []byte
+	prevExist             bool
+	prevLoaded            bool
+	allowMissingDirty     bool
+	fromOverlayClear      bool
+	overlayClearFromPrior bool
+	overlayClearSlot      tcommon.Hash
 }
 
 type storageDomainJournalTouch struct {
@@ -517,6 +519,9 @@ func (s *StateDB) clearPendingDomainChangeFlushState() {
 		clear(s.changeSet.pendingResetClears)
 		s.changeSet.pendingResetClears = s.changeSet.pendingResetClears[:0]
 	}
+	if len(s.changeSet.pendingSyntheticOwners) > 0 {
+		s.changeSet.pendingSyntheticOwners = s.changeSet.pendingSyntheticOwners[:0]
+	}
 }
 
 func (s *StateDB) FlushDomainChangesSince(mark int, txNum uint64) error {
@@ -569,9 +574,17 @@ func (s *StateDB) appendDomainChangesSince(dst []*rawdb.StateDomainChange, mark 
 		return dst, nil
 	}
 	s.clearPendingDomainChangeFlushState()
+	if err := s.Error(); err != nil {
+		return nil, err
+	}
 	if s.needStorageOptReconcile && s.transactionVersionedReader == nil {
-		s.reconcileUnreconciledDirtyStorage()
+		if err := s.reconcileUnreconciledDirtyStorage(); err != nil {
+			return nil, err
+		}
 		s.needStorageOptReconcile = false
+	}
+	if err := s.Error(); err != nil {
+		return nil, err
 	}
 	if txNum == s.changeSet.endTxNum {
 		if err := s.stageFinalContractABIHistory(); err != nil {
@@ -653,6 +666,15 @@ func (s *StateDB) finishDomainChangeFlush() {
 		}
 		clear(s.changeSet.pendingFlushedSlots)
 		s.changeSet.pendingFlushedSlots = s.changeSet.pendingFlushedSlots[:0]
+	}
+	if len(s.changeSet.pendingSyntheticOwners) > 0 {
+		if s.changeSet.flushedSyntheticOwners == nil {
+			s.changeSet.flushedSyntheticOwners = make(map[tcommon.Address]struct{}, len(s.changeSet.pendingSyntheticOwners))
+		}
+		for _, addr := range s.changeSet.pendingSyntheticOwners {
+			s.changeSet.flushedSyntheticOwners[addr] = struct{}{}
+		}
+		s.changeSet.pendingSyntheticOwners = s.changeSet.pendingSyntheticOwners[:0]
 	}
 	if len(s.domainChangeNoJournalAccounts) > 0 {
 		clear(s.domainChangeNoJournalAccounts)
@@ -917,31 +939,21 @@ func (s *StateDB) collectStorageOverlayClearTouch(scratch *domainChangeCollectSc
 		(hadFlushedSlot && oldFlushedRow != e.rowKey)
 	if hasFlushedRow || relocated {
 		prevLoaded = false
-	} else if sameTx {
-		if st.hasRowKey && st.rowKey != e.rowKey {
-			prevLoaded = false
-		} else if st.usePrevRaw {
-			if st.needDurablePrevRaw {
-				prevLoaded = false
-			} else {
-				prevExist = st.prevExist
-				prev = st.prevRaw
-			}
-		} else {
-			prevExist = st.prevExist
-			if prevExist {
-				prevCopy := st.prev
-				prev = prevCopy[:]
-			}
-		}
 	} else {
-		// Under V0 aliasing (when no flushedPhysicalKV record exists), e.key's
-		// logical value was the tx-entry physical winner only if no higher
-		// surviving dirtyStorage slot already occupied e.rowKey at tx entry.
+		// R7-P1-01: Under unflushed V0 aliasing, run the surviving entry-alias
+		// check for BOTH !sameTx and sameTx (whether st.prevDirty or fresh).
+		// If any surviving entry-dirty alias supersedes e.key (higher slot when
+		// priorAtTxStart, or any entry-dirty slot when !priorAtTxStart), do not
+		// install e.key's logical value so storageRowJournalDomainChange picks
+		// the surviving entry winner directly.
+		supersededBySurviving := false
 		if len(obj.dirtyStorage) > 0 {
 			_, prefix, hashSlot, okLayout := s.resolveStorageLayoutForObject(obj)
 			for other := range obj.dirtyStorage {
-				if bytes.Compare(other[:], e.key[:]) <= 0 {
+				if other == e.key {
+					continue
+				}
+				if priorAtTxStart && bytes.Compare(other[:], e.key[:]) <= 0 {
 					continue
 				}
 				if otherSt, touched := scratch.storages[storageDomainTouchKey{addr: e.address, slot: other}]; touched && !otherSt.prevDirty {
@@ -954,12 +966,31 @@ func (s *StateDB) collectStorageOverlayClearTouch(scratch *domainChangeCollectSc
 					otherRow = s.storageRowKey(e.address, other)
 				}
 				if otherRow == e.rowKey {
-					prevLoaded = false
+					supersededBySurviving = true
 					break
 				}
 			}
 		}
-		if prevLoaded {
+		if supersededBySurviving {
+			prevLoaded = false
+		} else if sameTx {
+			if st.hasRowKey && st.rowKey != e.rowKey {
+				prevLoaded = false
+			} else if st.usePrevRaw {
+				if st.needDurablePrevRaw {
+					prevLoaded = false
+				} else {
+					prevExist = st.prevExist
+					prev = st.prevRaw
+				}
+			} else {
+				prevExist = st.prevExist
+				if prevExist {
+					prevCopy := st.prev
+					prev = prevCopy[:]
+				}
+			}
+		} else {
 			prevExist = e.hadLogical
 			if prevExist {
 				prevCopy := e.prevLogical
@@ -967,18 +998,28 @@ func (s *StateDB) collectStorageOverlayClearTouch(scratch *domainChangeCollectSc
 			}
 		}
 	}
+	// R7-P1-01: When two prior-dirty V0 aliases are both cleared in the same tx
+	// (neither survives in obj.dirtyStorage), never let a lower cleared slot
+	// overwrite a higher cleared slot's authoritative tx-entry before-image.
+	if exists && existing.fromOverlayClear && existing.overlayClearFromPrior && existing.prevLoaded {
+		if !prevLoaded || bytes.Compare(e.key[:], existing.overlayClearSlot[:]) <= 0 {
+			return
+		}
+	}
 	overwrite := priorAtTxStart && (!exists || prevLoaded || !existing.prevLoaded)
 	s.addKVDomainTouch(scratch, kvDomainJournalTouch{
-		addr:              e.address,
-		obj:               obj,
-		mapKey:            mk,
-		domain:            kvdomains.ContractStorage,
-		keyStr:            mk[2:],
-		prev:              prev,
-		prevExist:         prevExist,
-		prevLoaded:        prevLoaded,
-		allowMissingDirty: true,
-		fromOverlayClear:  true,
+		addr:                  e.address,
+		obj:                   obj,
+		mapKey:                mk,
+		domain:                kvdomains.ContractStorage,
+		keyStr:                mk[2:],
+		prev:                  prev,
+		prevExist:             prevExist,
+		prevLoaded:            prevLoaded,
+		allowMissingDirty:     true,
+		fromOverlayClear:      true,
+		overlayClearFromPrior: priorAtTxStart,
+		overlayClearSlot:      e.key,
 	}, overwrite)
 }
 
@@ -1187,6 +1228,90 @@ func (s *StateDB) recordPendingFlushedKVChange(change *rawdb.StateDomainChange) 
 
 func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratch *domainChangeCollectScratch) ([]*rawdb.StateDomainChange, error) {
 	s.clearPendingDomainChangeFlushState()
+
+	// R7-P2-04: When an unbound or restored durable-absent object carries live
+	// KV/storage/metadata writes without an accountChange, Commit persists an
+	// owning account envelope (and bumped generation if durable gen existed).
+	// Stage the matching account-latest and generation history touches here so
+	// temporal history and unwind stay 100% consistent with Commit.
+	var checkedSynthetic map[tcommon.Address]struct{}
+	ensureSyntheticOwnerTouch := func(addr tcommon.Address) error {
+		obj := s.stateObjects[addr]
+		if obj == nil || obj.deleted || obj.selfDestructed || !obj.blockStartLatestLoaded || obj.blockStartLatestExists {
+			return nil
+		}
+		needOwner := needsDurableOwnerEnvelope(obj)
+		needGen := obj.accountKVGenerationDirty || needsDurableOwnerGeneration(obj)
+		if needGen {
+			if _, hasGen := scratch.generations[addr]; hasGen {
+				needGen = false
+			}
+		}
+		if !needOwner && !needGen {
+			return nil
+		}
+		if _, flushed := s.changeSet.flushedSyntheticOwners[addr]; flushed {
+			return nil
+		}
+		if checkedSynthetic != nil {
+			if _, seen := checkedSynthetic[addr]; seen {
+				return nil
+			}
+		} else {
+			checkedSynthetic = make(map[tcommon.Address]struct{}, 2)
+		}
+		checkedSynthetic[addr] = struct{}{}
+		if needOwner {
+			s.collectAccountJournalTouch(scratch, addr, nil, false)
+		}
+		s.changeSet.pendingSyntheticOwners = append(s.changeSet.pendingSyntheticOwners, addr)
+		if needGen {
+			prevGen, prevExists, err := s.readDurableStateKVGeneration(addr)
+			if err != nil {
+				return err
+			}
+			if scratch.generations == nil {
+				scratch.generations = make(map[tcommon.Address]generationDomainJournalTouch, 2)
+			}
+			scratch.generations[addr] = generationDomainJournalTouch{
+				addr:      addr,
+				prev:      prevGen,
+				prevExist: prevExists,
+			}
+			scratch.generationKeys = append(scratch.generationKeys, addr)
+		}
+		return nil
+	}
+	for i := range scratch.accountList {
+		if err := ensureSyntheticOwnerTouch(scratch.accountList[i].addr); err != nil {
+			return nil, err
+		}
+	}
+	for _, addr := range scratch.accountKeys {
+		if err := ensureSyntheticOwnerTouch(addr); err != nil {
+			return nil, err
+		}
+	}
+	for i := range scratch.kvList {
+		if err := ensureSyntheticOwnerTouch(scratch.kvList[i].addr); err != nil {
+			return nil, err
+		}
+	}
+	for _, id := range scratch.kvKeys {
+		if err := ensureSyntheticOwnerTouch(id.addr); err != nil {
+			return nil, err
+		}
+	}
+	for _, id := range scratch.storageKeys {
+		if err := ensureSyntheticOwnerTouch(id.addr); err != nil {
+			return nil, err
+		}
+	}
+	for _, pk := range scratch.extraStorageRows {
+		if err := ensureSyntheticOwnerTouch(pk.addr); err != nil {
+			return nil, err
+		}
+	}
 
 	if len(scratch.accountList) > 0 {
 		if len(scratch.accountList) > 1 {

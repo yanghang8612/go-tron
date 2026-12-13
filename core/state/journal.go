@@ -756,6 +756,37 @@ func stateObjectHasLocalState(obj *stateObject) bool {
 		obj.accountKVGenerationDirty || obj.selfDestructed
 }
 
+func stateObjectHasMaterialLocalState(obj *stateObject) bool {
+	if obj == nil {
+		return false
+	}
+	return obj.accountDirty || obj.created || obj.deleted ||
+		obj.contractMetaDirty || obj.codeDirty ||
+		obj.accountKVGenerationDirty || obj.selfDestructed ||
+		hasLiveKVDirtyEntry(obj.kvDirty) || hasLiveDirtyStorage(obj)
+}
+
+func needsDurableOwnerEnvelope(obj *stateObject) bool {
+	if obj == nil || obj.deleted || obj.selfDestructed || obj.created || obj.accountDirty || obj.codeDirty {
+		return false
+	}
+	if !obj.blockStartLatestLoaded || obj.blockStartLatestExists {
+		return false
+	}
+	return obj.contractMetaDirty || obj.accountKVGenerationDirty || hasLiveKVDirtyEntry(obj.kvDirty) || hasLiveDirtyStorage(obj)
+}
+
+func needsDurableOwnerGeneration(obj *stateObject) bool {
+	return obj != nil && !obj.deleted && !obj.selfDestructed &&
+		obj.blockStartLatestLoaded && !obj.blockStartLatestExists &&
+		stateObjectHasMaterialLocalState(obj) && obj.accountKVGeneration > 0
+}
+
+func kvMapKeyAffectsContractStorage(mapKey string) bool {
+	domain, _, ok := splitKVCompositeKeyString(mapKey)
+	return ok && (domain == kvdomains.ContractStorage || domain == kvdomains.ContractMetadata)
+}
+
 func journalEntryAddress(entry journalChange) (tcommon.Address, bool) {
 	switch e := entry.(type) {
 	case accountChange:
@@ -800,42 +831,107 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 	revertedShielded := false
 	checkShielded := s.shieldedBest.valid
 	hasVersioned := s.transactionVersionedReader != nil
-	var versionedRevertedAddrs map[tcommon.Address]struct{}
+	var (
+		versionedRevertedAddrs     map[tcommon.Address]struct{}
+		clearAllStorageCheckedAddr map[tcommon.Address]struct{}
+		restoredOwnerAddrs         map[tcommon.Address]struct{}
+	)
 	for i := len(j.entries) - 1; i >= to; i-- {
 		entry := j.entries[i]
 		if checkShielded && !revertedShielded && journalEntryTouchesShielded(entry) {
 			revertedShielded = true
 		}
 		addr, hasAddr := journalEntryAddress(entry)
-		if rec, ok := entry.(storageOriginReconcileChange); ok && !rec.prevReconciledOpt {
-			s.needStorageOptReconcile = true
+		// R7-P2-01: Schedule deferred optimized-row reconciliation whenever
+		// rollback can restore any unreconciled dirtyStorage origin (reset,
+		// overlay-clear, reconciliation-marker revert, or recreated storage).
+		switch e := entry.(type) {
+		case storageOriginReconcileChange:
+			if !e.prevReconciledOpt {
+				s.needStorageOptReconcile = true
+			}
+		case storageOverlayClearChange:
+			if !e.prevOrigin.reconciledOpt {
+				s.needStorageOptReconcile = true
+			}
+		case kvResetChange:
+			for _, origin := range e.prevDirtyStorage {
+				if !origin.reconciledOpt {
+					s.needStorageOptReconcile = true
+					break
+				}
+			}
+		case *storageChange:
+			if e != nil && e.prevDirty {
+				if curObj := s.stateObjects[e.address]; curObj == nil {
+					s.needStorageOptReconcile = true
+				} else if origin, ok := curObj.dirtyStorage[e.key]; !ok || !origin.reconciledOpt {
+					s.needStorageOptReconcile = true
+				}
+			}
 		}
-		var clearStorageSlot *tcommon.Hash
-		clearAllAddrStorage := false
+		// R7-P3-01: Delete single slots in O(1); accumulate addresses needing
+		// full storage-checked invalidation for one pass after the loop.
 		if hasVersioned && len(s.transactionVersionedStorageChecked) > 0 && hasAddr {
 			switch e := entry.(type) {
 			case *storageChange:
 				if e != nil {
-					k := e.key
-					clearStorageSlot = &k
+					delete(s.transactionVersionedStorageChecked, transactionVersionedStorageKey{address: addr, key: e.key})
 				}
 			case storageOverlayClearChange:
-				k := e.key
-				clearStorageSlot = &k
-			case kvResetChange, contractMetaChange, contractMetadataKVChange, kvChange, *kvChange:
-				clearAllAddrStorage = true
+				delete(s.transactionVersionedStorageChecked, transactionVersionedStorageKey{address: addr, key: e.key})
+			case kvResetChange, contractMetaChange, contractMetadataKVChange:
+				if clearAllStorageCheckedAddr == nil {
+					clearAllStorageCheckedAddr = make(map[tcommon.Address]struct{}, 2)
+				}
+				clearAllStorageCheckedAddr[addr] = struct{}{}
+			case kvChange:
+				if kvMapKeyAffectsContractStorage(e.mapKey) {
+					if clearAllStorageCheckedAddr == nil {
+						clearAllStorageCheckedAddr = make(map[tcommon.Address]struct{}, 2)
+					}
+					clearAllStorageCheckedAddr[addr] = struct{}{}
+				}
+			case *kvChange:
+				if e != nil && kvMapKeyAffectsContractStorage(e.mapKey) {
+					if clearAllStorageCheckedAddr == nil {
+						clearAllStorageCheckedAddr = make(map[tcommon.Address]struct{}, 2)
+					}
+					clearAllStorageCheckedAddr[addr] = struct{}{}
+				}
 			}
 		}
+		wasNil := hasAddr && s.stateObjects[addr] == nil
 		entry.revert(s.stateObjects, s.witnesses)
 		if hasAddr {
-			if obj := s.stateObjects[addr]; obj != nil {
-				if obj.blockStartLatestLoaded && !obj.blockStartLatestExists && !stateObjectHasLocalState(obj) {
+			if obj := s.stateObjects[addr]; obj == nil {
+				delete(s.dirtyObjects, addr)
+				delete(s.dirtyContractMeta, addr)
+			} else {
+				shouldEvict := false
+				if obj.blockStartLatestLoaded && !obj.blockStartLatestExists {
+					if hasVersioned {
+						shouldEvict = !stateObjectHasLocalState(obj)
+					} else {
+						shouldEvict = !stateObjectHasMaterialLocalState(obj)
+					}
+				}
+				if shouldEvict {
 					delete(s.stateObjects, addr)
 					delete(s.dirtyObjects, addr)
-				} else if obj.dirtySet == nil {
-					obj.dirtySet = s.dirtyObjects
-					if stateObjectHasLocalState(obj) || obj.dirty {
-						s.dirtyObjects[addr] = struct{}{}
+					delete(s.dirtyContractMeta, addr)
+				} else {
+					if obj.dirtySet == nil {
+						obj.dirtySet = s.dirtyObjects
+						if stateObjectHasLocalState(obj) || obj.dirty {
+							s.dirtyObjects[addr] = struct{}{}
+						}
+					}
+					if wasNil && !hasVersioned && needsDurableOwnerEnvelope(obj) && !obj.accountKVGenerationDirty {
+						if restoredOwnerAddrs == nil {
+							restoredOwnerAddrs = make(map[tcommon.Address]struct{}, 2)
+						}
+						restoredOwnerAddrs[addr] = struct{}{}
 					}
 				}
 			}
@@ -844,15 +940,6 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 					versionedRevertedAddrs = make(map[tcommon.Address]struct{}, 4)
 				}
 				versionedRevertedAddrs[addr] = struct{}{}
-				if clearStorageSlot != nil {
-					delete(s.transactionVersionedStorageChecked, transactionVersionedStorageKey{address: addr, key: *clearStorageSlot})
-				} else if clearAllAddrStorage {
-					for k := range s.transactionVersionedStorageChecked {
-						if k.address == addr {
-							delete(s.transactionVersionedStorageChecked, k)
-						}
-					}
-				}
 			}
 		}
 		if recyclable, ok := entry.(recyclableJournalChange); ok {
@@ -861,6 +948,27 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 		j.entries[i] = nil
 	}
 	j.entries = j.entries[:to]
+	if len(clearAllStorageCheckedAddr) > 0 && len(s.transactionVersionedStorageChecked) > 0 {
+		for k := range s.transactionVersionedStorageChecked {
+			if _, ok := clearAllStorageCheckedAddr[k.address]; ok {
+				delete(s.transactionVersionedStorageChecked, k)
+			}
+		}
+	}
+	for addr := range restoredOwnerAddrs {
+		obj := s.stateObjects[addr]
+		if obj == nil || !needsDurableOwnerEnvelope(obj) || obj.accountKVGenerationDirty {
+			continue
+		}
+		gen, exists, err := s.readDurableStateKVGeneration(addr)
+		if err != nil {
+			s.setError(err)
+			continue
+		}
+		if exists {
+			obj.accountKVGeneration = gen + 1
+		}
+	}
 	for addr := range versionedRevertedAddrs {
 		obj := s.stateObjects[addr]
 		if obj == nil {
@@ -874,6 +982,7 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 		if obj == nil {
 			delete(s.stateObjects, addr)
 			delete(s.dirtyObjects, addr)
+			delete(s.dirtyContractMeta, addr)
 			s.transactionVersionedMissing[addr] = struct{}{}
 		} else {
 			if obj.dirtySet == nil {
