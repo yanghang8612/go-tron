@@ -78,6 +78,7 @@ type testBackend struct {
 	constantErr             error
 	estimateErr             error
 	estimateEnergy          int64
+	estimateCalls           int
 	pendingTxs              []*corepb.Transaction
 	accountResource         *tronapi.AccountResource
 	proposals               []*tronapi.ProposalInfo
@@ -252,6 +253,7 @@ func (b *testBackend) BuildTriggerContractTransactionWithOptionsContext(ctx cont
 	return b.BuildTriggerContractTransactionWithOptions(owner, contract, data, feeLimit, opts)
 }
 func (b *testBackend) EstimateEnergy(owner, contract common.Address, data []byte) (int64, error) {
+	b.estimateCalls++
 	b.lastEstimateContract = contract
 	if b.estimateErr != nil {
 		return 0, b.estimateErr
@@ -1759,18 +1761,24 @@ func TestDeployContract_InvalidArgument(t *testing.T) {
 }
 
 func TestEstimateEnergy_InvalidArgument(t *testing.T) {
-	client := newTestClient(t, &testBackend{})
-	// Transport-level empty TriggerSmartContract (P2-R12-09): reaches backend constant
-	// deployment (no premature servlet-style CONTRACT_VALIDATE_ERROR).
+	backend := &testBackend{
+		estimateEnergy:       4242,
+		lastEstimateContract: common.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x11}, 20)...)),
+	}
+	client := newTestClient(t, backend)
+	// Transport-level empty TriggerSmartContract (P2-R12-09 / §5.3): reaches backend constant
+	// deployment (proving actual backend invocation via non-zero sentinel + call counter).
 	emptyResp, err := client.EstimateEnergy(context.Background(), &contractpb.TriggerSmartContract{})
 	if err != nil {
 		t.Fatalf("EstimateEnergy empty request returned transport error %v, want RPC response envelope", err)
 	}
-	if !emptyResp.GetResult().GetResult() || emptyResp.GetResult().GetCode() != apipb.Return_SUCCESS {
-		t.Fatalf("EstimateEnergy empty request = %+v, want SUCCESS envelope forwarded to backend", emptyResp)
+	if !emptyResp.GetResult().GetResult() || emptyResp.GetResult().GetCode() != apipb.Return_SUCCESS ||
+		emptyResp.GetEnergyRequired() != 4242 || backend.estimateCalls != 1 || backend.lastEstimateContract != (common.Address{}) {
+		t.Fatalf("EstimateEnergy empty request = (%+v, calls=%d, lastContract=%s), want SUCCESS + energy=4242 + 1 backend call with zero contract",
+			emptyResp, backend.estimateCalls, backend.lastEstimateContract.Hex())
 	}
 
-	// Malformed non-empty contract address is rejected with CONTRACT_VALIDATE_ERROR.
+	// Malformed non-empty contract address is rejected with CONTRACT_VALIDATE_ERROR BEFORE backend.
 	resp, err := client.EstimateEnergy(context.Background(), &contractpb.TriggerSmartContract{
 		ContractAddress: []byte{0x01, 0x02},
 	})
@@ -1778,8 +1786,9 @@ func TestEstimateEnergy_InvalidArgument(t *testing.T) {
 		t.Fatalf("EstimateEnergy invalid contract address returned transport error %v, want CONTRACT_VALIDATE_ERROR envelope", err)
 	}
 	if resp.GetResult().GetResult() || resp.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR ||
-		string(resp.GetResult().GetMessage()) != "Contract validate error : Smart contract is not exist." {
-		t.Fatalf("EstimateEnergy invalid contract address = %+v, want CONTRACT_VALIDATE_ERROR", resp)
+		string(resp.GetResult().GetMessage()) != "Contract validate error : Smart contract is not exist." ||
+		resp.GetEnergyRequired() != 0 || backend.estimateCalls != 1 {
+		t.Fatalf("EstimateEnergy invalid contract address = (%+v, calls=%d), want CONTRACT_VALIDATE_ERROR with 0 additional backend calls", resp, backend.estimateCalls)
 	}
 }
 

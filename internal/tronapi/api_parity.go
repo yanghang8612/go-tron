@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"sort"
@@ -49,8 +48,29 @@ func isMaxBytesError(err error) bool {
 	return errors.As(err, &bme) && bme.code == http.StatusRequestEntityTooLarge
 }
 
+func isJavaServletBodyError(err error) bool {
+	var jhe *javaHTTPException
+	if errors.As(err, &jhe) {
+		return true
+	}
+	var bme *jettyBadMessageError
+	return errors.As(err, &bme) && bme.code == http.StatusRequestEntityTooLarge
+}
+
 func writeReadBodyError(w http.ResponseWriter, err error) {
-	if isMaxBytesError(err) {
+	var jhe *javaHTTPException
+	if errors.As(err, &jhe) {
+		writeHTTPProcessError(w, jhe)
+		return
+	}
+	var bme *jettyBadMessageError
+	if errors.As(err, &bme) && bme.code == http.StatusRequestEntityTooLarge {
+		writeHTTPProcessError(w, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
+			fmt.Sprintf("body size is too big, the limit is %d", bme.limit), true))
+		return
+	}
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
 		writeJSONError(w, http.StatusRequestEntityTooLarge, errors.New("request body too large"))
 		return
 	}
@@ -89,14 +109,14 @@ func (api *API) handleGetBlockAtBound(w http.ResponseWriter, r *http.Request, bo
 			Visible bool   `json:"visible"`
 		}
 		if r.Body != nil {
-			raw, readErr := io.ReadAll(r.Body)
+			raw, readErr := api.readDecodedJavaServletBody(r)
 			if readErr != nil {
 				writeReadBodyError(w, readErr)
 				return
 			}
 			if len(strings.TrimSpace(string(raw))) > 0 {
 				if err := json.Unmarshal(raw, &body); err != nil {
-					writeJSONError(w, http.StatusOK, errors.New("INVALID JSON body"))
+					writeHTTPProcessError(w, invalidJSONBodyErr())
 					return
 				}
 			}
@@ -367,14 +387,15 @@ func (api *API) broadcastHex(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
+	rawBody, readErr := api.readDecodedJavaServletBody(r)
+	if readErr != nil {
+		writeReadBodyError(w, readErr)
+		return
+	}
 	var body struct {
 		Transaction string `json:"transaction"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Transaction) == "" {
-		if isMaxBytesError(err) {
-			writeJSONError(w, http.StatusRequestEntityTooLarge, errors.New("request body too large"))
-			return
-		}
+	if err := json.Unmarshal(rawBody, &body); err != nil || strings.TrimSpace(body.Transaction) == "" {
 		writeJSONError(w, http.StatusBadRequest, errors.New("transaction hex required"))
 		return
 	}
@@ -519,28 +540,18 @@ func (api *API) totalTransaction(w http.ResponseWriter, r *http.Request) {
 // ── /wallet/unfreezeasset ────────────────────────────────────────────────────
 
 func (api *API) unfreezeAsset(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		w.Header().Set("Content-Type", "application/json;charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	rawBody, err := io.ReadAll(r.Body)
+	rawBody, err := api.readDecodedJavaServletBody(r)
 	if err != nil {
-		var bme *jettyBadMessageError
-		if errors.As(err, &bme) && bme.code == http.StatusRequestEntityTooLarge {
-			writeHTTPProcessError(w, newJavaHTTPException("org.tron.core.exception.InvalidHttpParameterException",
-				fmt.Sprintf("body size is too big, the limit is %d", bme.limit), true))
-			return
-		}
 		writeReadBodyError(w, err)
-		return
-	}
-	rawBody, err = decodeJavaServletBody(r, rawBody)
-	if err != nil {
-		writeHTTPProcessError(w, err)
-		return
-	}
-	if err := checkJavaBodySize(rawBody, api.effectiveMaxBodySize()); err != nil {
-		writeHTTPProcessError(w, err)
 		return
 	}
 	// Match java-tron UnFreezeAssetServlet.java:30-44 & PostParams.java:23-30:
@@ -681,8 +692,8 @@ func parsePQAuthSigsJSON(raw []json.RawMessage) ([]*corepb.PQAuthSig, error) {
 	return out, nil
 }
 
-func decodeHTTPTransactionBody(r *http.Request) (*corepb.Transaction, []byte, bool, error) {
-	raw, err := io.ReadAll(r.Body)
+func (api *API) decodeHTTPTransactionBody(r *http.Request) (*corepb.Transaction, []byte, bool, error) {
+	raw, err := api.readDecodedJavaServletBody(r)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -867,10 +878,10 @@ func (api *API) getSignWeight(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("{}"))
 		return
 	}
-	pbTx, rawBytes, visible, err := decodeHTTPTransactionBody(r)
+	pbTx, rawBytes, visible, err := api.decodeHTTPTransactionBody(r)
 	if err != nil {
-		if isMaxBytesError(err) {
-			writeJSONError(w, http.StatusRequestEntityTooLarge, errors.New("request body too large"))
+		if isJavaServletBodyError(err) || isMaxBytesError(err) {
+			writeReadBodyError(w, err)
 			return
 		}
 		writeJSONError(w, http.StatusBadRequest, err)
@@ -892,10 +903,10 @@ func (api *API) getApprovedList(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("{}"))
 		return
 	}
-	pbTx, rawBytes, visible, err := decodeHTTPTransactionBody(r)
+	pbTx, rawBytes, visible, err := api.decodeHTTPTransactionBody(r)
 	if err != nil {
-		if isMaxBytesError(err) {
-			writeJSONError(w, http.StatusRequestEntityTooLarge, errors.New("request body too large"))
+		if isJavaServletBodyError(err) || isMaxBytesError(err) {
+			writeReadBodyError(w, err)
 			return
 		}
 		writeJSONError(w, http.StatusBadRequest, err)
@@ -946,7 +957,7 @@ func (api *API) createCommonTransaction(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	raw, err := io.ReadAll(r.Body)
+	raw, err := api.readDecodedJavaServletBody(r)
 	if err != nil {
 		writeReadBodyError(w, err)
 		return
@@ -1042,9 +1053,9 @@ func writeVisibleTransactionJSON(w http.ResponseWriter, tx *corepb.Transaction, 
 	opts := responseTronJSON(w).withVisible(visible)
 	result := opts.marshalMessage(tx.ProtoReflect())
 	addTxComputedFields(result, tx.ProtoReflect())
-	if visible {
-		result["visible"] = true
-	}
+	// Match java-tron Util.printCreateTransaction (Util.java:235-239):
+	// always include top-level "visible" (both true and false).
+	result["visible"] = visible
 	data, _ := json.Marshal(result)
 	writeJavaServletJSON(w, data)
 }

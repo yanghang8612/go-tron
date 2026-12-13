@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"time"
@@ -53,11 +54,16 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 	}
 	api.SetMaxRequestSize(int(maxReqBytes))
 
+	var inner http.Handler = mux
+	if opts.RateLimiter.Enabled() {
+		inner = opts.RateLimiter.HTTPMiddleware(inner)
+	}
+	// Mirror java-tron HttpService.java:113-122 + RequestSizeLimitHandler.java:29-53:
+	// enforce known Content-Length > maxReqBytes OUTSIDE servlet-level rate limiting
+	// (rejecting oversized fixed-length requests with Jetty's HTML 413 without consuming
+	// or blocking on rate-limiter permits), and install the chunked/streaming body size
+	// interceptor before dispatching through the rate limiter to the servlet.
 	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Mirror java-tron RequestSizeLimitHandler (RequestSizeLimitHandler.java:29-53):
-		// reject known Content-Length > maxReqBytes before servlet dispatch with Jetty's
-		// HTTP 413 HTML response, and enforce streaming/chunked bodies via an input
-		// interceptor that surfaces Jetty's BadMessageException (413) to the servlet.
 		if r.ContentLength > maxReqBytes {
 			w.Header().Set("Content-Type", "text/html;charset=iso-8859-1")
 			w.WriteHeader(http.StatusRequestEntityTooLarge)
@@ -67,11 +73,8 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 		if r.Body != nil {
 			r.Body = &requestSizeLimitReadCloser{rc: r.Body, limit: maxReqBytes}
 		}
-		mux.ServeHTTP(w, r)
+		inner.ServeHTTP(w, r)
 	})
-	if opts.RateLimiter.Enabled() {
-		handler = opts.RateLimiter.HTTPMiddleware(handler)
-	}
 
 	return &Server{
 		httpServer: &http.Server{
@@ -147,30 +150,58 @@ func (r *requestSizeLimitReadCloser) Read(p []byte) (int, error) {
 		return 0, r.exceeded
 	}
 	buf := p
-	const maxOverreadWindow = 64 * 1024
+	const maxOverreadWindow int64 = 64 * 1024
 	if remaining := r.limit - r.read; remaining >= 0 {
-		capLen := remaining + maxOverreadWindow
-		if int64(len(buf)) > capLen {
-			buf = buf[:capLen]
+		if remaining <= math.MaxInt64-maxOverreadWindow {
+			capLen := remaining + maxOverreadWindow
+			if int64(len(buf)) > capLen {
+				buf = buf[:capLen]
+			}
 		}
-	} else if len(buf) > maxOverreadWindow {
+	} else if len(buf) > int(maxOverreadWindow) {
 		buf = buf[:maxOverreadWindow]
 	}
 	n, err := r.rc.Read(buf)
 	if n > 0 {
-		r.read += int64(n)
-		if r.read > r.limit {
+		if int64(n) > r.limit-r.read {
+			total := uint64(r.read) + uint64(n)
+			r.read = r.limit
 			r.exceeded = &jettyBadMessageError{
 				code:   http.StatusRequestEntityTooLarge,
-				reason: fmt.Sprintf("Request body is too large: %d>%d", r.read, r.limit),
+				reason: fmt.Sprintf("Request body is too large: %d>%d", total, r.limit),
 				limit:  r.limit,
 			}
 			return 0, r.exceeded
 		}
+		r.read += int64(n)
 	}
 	return n, err
 }
 
 func (r *requestSizeLimitReadCloser) Close() error {
 	return r.rc.Close()
+}
+
+// readServletRequestBody reads r.Body using a 32 KiB initial buffer (rather than
+// io.ReadAll's 512 B buffer) so contiguous chunked payloads (e.g. a 600-byte chunk)
+// are counted in a single read matching Jetty HttpInput.getContentReceived().
+func readServletRequestBody(r *http.Request) ([]byte, error) {
+	if r == nil || r.Body == nil || r.Body == http.NoBody {
+		return nil, nil
+	}
+	const initBufSize = 32 * 1024
+	buf := make([]byte, 0, initBufSize)
+	for {
+		if len(buf) == cap(buf) {
+			buf = append(buf, 0)[:len(buf)]
+		}
+		n, err := r.Body.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return buf, nil
+			}
+			return nil, err
+		}
+	}
 }

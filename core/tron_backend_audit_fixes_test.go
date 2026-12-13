@@ -6679,6 +6679,32 @@ func (m *mockColdContextualOnlyTxRangeHistory) StateTxRangeForBlockContext(ctx c
 	return nil, false, nil
 }
 
+// mockColdContextualOnlyTxRangeAndExactCodeHistory implements StateDomainChangeColdHistory,
+// StateDomainChangeColdTxRangeContext, and StateCodeColdHistory (exact GetCode),
+// intentionally omitting StateDomainChangeColdTxRange to test P2-R16-01 numeric-head fail-closed.
+type mockColdContextualOnlyTxRangeAndExactCodeHistory struct {
+	ctxFn  func(ctx context.Context, blockNum uint64) (*rawdb.StateTxRange, bool, error)
+	codeFn func(codeHash tcommon.Hash, txNum uint64) ([]byte, bool, error)
+}
+
+func (m *mockColdContextualOnlyTxRangeAndExactCodeHistory) IterateStateDomainChanges(fromTxNum, toTxNum uint64, fn func(*rawdb.StateDomainChange) (bool, error)) error {
+	return nil
+}
+
+func (m *mockColdContextualOnlyTxRangeAndExactCodeHistory) StateTxRangeForBlockContext(ctx context.Context, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+	if m.ctxFn != nil {
+		return m.ctxFn(ctx, blockNum)
+	}
+	return nil, false, nil
+}
+
+func (m *mockColdContextualOnlyTxRangeAndExactCodeHistory) GetCode(codeHash tcommon.Hash, txNum uint64) ([]byte, bool, error) {
+	if m.codeFn != nil {
+		return m.codeFn(codeHash, txNum)
+	}
+	return nil, false, nil
+}
+
 // TestTronBackend_Round10AuditFixes covers Round-9->Round-11 Dual Re-Review items:
 //   - P2-R9-01: 2-CALL cold clean-miss-then-hit & empty-bytes-then-hit fail closed;
 //     hot DB error in strictStateCodeKVReader fails closed even with valid cold fallback;
@@ -9059,6 +9085,11 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 			pbc1.Close()
 			t.Fatalf("P2-R15 ReadStateTxRange(1) = (%+v, %v, %v), want EndTxNum=5", pRange1, okPR1, err)
 		}
+		pRange2, okPR2, err := rawdb.ReadStateTxRange(pbc1.BufferedDB(), 2)
+		if err != nil || !okPR2 || pRange2.EndTxNum != 7 {
+			pbc1.Close()
+			t.Fatalf("P2-R15 ReadStateTxRange(2) = (%+v, %v, %v), want EndTxNum=7", pRange2, okPR2, err)
+		}
 		pbc1.Close()
 		// Remove hot StateTxRange(1) so block 1's tx range is absent from hot DB while head block 2 stays hot.
 		if err := rawdb.DeleteStateTxRange(pDB, 1); err != nil {
@@ -9072,7 +9103,8 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		pb := NewTronBackend(pbc, nil)
 
 		// (a) P2-R15-01: Contextual-only provider (without StateDomainChangeColdTxRange) MUST be
-		//     rejected consistently (ArchiveHistoryPrunedError), NEVER returning wrong intra-block balance!
+		//     rejected consistently (ArchiveHistoryPrunedError) both unbatched and INSIDE
+		//     BeginBatchContext, NEVER returning wrong intra-block balance or invoking ctxFn!
 		var ctxOnlyRangeCalls atomic.Int64
 		ctxOnlyProvider := &mockColdContextualOnlyTxRangeHistory{
 			ctxFn: func(ctx context.Context, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
@@ -9098,15 +9130,39 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		if code1, err := pb.GetCodeAtContext(context.Background(), codeAddr, 1); !errors.As(err, &prunedErr) {
 			t.Fatalf("P2-R15-01 contextual-only GetCodeAtContext(1) = (%x, %v), want *ArchiveHistoryPrunedError", code1, err)
 		}
+		// Exercise contextual-only rejection INSIDE BeginBatchContext as well (§5.1).
+		ctxOnlyBatchCtx, releaseCtxOnlyBatch := pb.BeginBatchContext(context.Background())
+		if bal1B, err := pb.GetBalanceAtContext(ctxOnlyBatchCtx, owner, 1); !errors.As(err, &prunedErr) {
+			releaseCtxOnlyBatch()
+			t.Fatalf("P2-R15-01 batched contextual-only GetBalanceAtContext(1) = (%d, %v), want *ArchiveHistoryPrunedError", bal1B, err)
+		}
+		if code1B, err := pb.GetCodeAtContext(ctxOnlyBatchCtx, codeAddr, 1); !errors.As(err, &prunedErr) {
+			releaseCtxOnlyBatch()
+			t.Fatalf("P2-R15-01 batched contextual-only GetCodeAtContext(1) = (%x, %v), want *ArchiveHistoryPrunedError", code1B, err)
+		}
+		ctxOnlyBatch := archiveBatchFromContext(ctxOnlyBatchCtx)
+		if ctxOnlyBatch == nil {
+			releaseCtxOnlyBatch()
+			t.Fatal("P2-R15-01 batched contextual-only: archiveBatchFromContext returned nil")
+		}
+		ctxOnlyBatch.mu.Lock()
+		ctxOnlyBatchCaptured := ctxOnlyBatch.base != nil && ctxOnlyBatch.base.headNum == 2 && ctxOnlyBatch.refs == 0
+		ctxOnlyBatch.mu.Unlock()
+		releaseCtxOnlyBatch()
+		if !ctxOnlyBatchCaptured {
+			t.Fatal("P2-R15-01 batched contextual-only: expected shared batch snapshot to be captured (head=2) and refs released to 0")
+		}
 		if ctxOnlyRangeCalls.Load() != 0 {
 			t.Fatalf("P2-R15-01 contextual-only provider calls = %d, want 0", ctxOnlyRangeCalls.Load())
 		}
 
-		// (b) P2-R15-02: Initial (unprimed) batched request on real Pebble MVCC fixture with
-		//     dual-interface cold tx-range provider MUST propagate cancellable ctx into the
-		//     very first archiveStateFromBatch -> requireArchiveInSession lookup!
+		// (b) P2-R15-02 (§5.1 tightened): Initial (unprimed) batched request on real Pebble MVCC
+		//     fixture with dual-interface cold tx-range provider MUST acquire the shared batch
+		//     snapshot, propagate cancellable ctx into the very first archiveStateFromBatch ->
+		//     requireArchiveInSession lookup, and release deterministically even on failure!
 		var batchPlainCalls atomic.Int64
 		batchEntered := make(chan bool, 1)
+		releaseCallback := make(chan struct{})
 		pb.SetStateColdHistory(&mockColdTxRangeContextHistory{
 			plainFn: func(blockNum uint64) (*rawdb.StateTxRange, bool, error) {
 				batchPlainCalls.Add(1)
@@ -9118,8 +9174,12 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 					case batchEntered <- (ctx != nil && ctx.Done() != nil):
 					default:
 					}
-					<-ctx.Done()
-					return nil, false, ctx.Err()
+					select {
+					case <-ctx.Done():
+						return nil, false, ctx.Err()
+					case <-releaseCallback:
+						return nil, false, errors.New("released by test cleanup")
+					}
 				}
 				return nil, false, nil
 			},
@@ -9127,32 +9187,139 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		bReqCtx, bCancel := context.WithCancel(context.Background())
 		batchCtx, releaseBatch := pb.BeginBatchContext(bReqCtx)
 		defer releaseBatch()
+		batchState := archiveBatchFromContext(batchCtx)
+		if batchState == nil {
+			t.Fatal("P2-R15-02 archiveBatchFromContext returned nil")
+		}
 		bErrCh := make(chan error, 1)
 		go func() {
 			_, callErr := pb.GetCodeAtContext(batchCtx, codeAddr, 1)
 			bErrCh <- callErr
 		}()
+		workerDone := false
+		defer func() {
+			bCancel()
+			close(releaseCallback)
+			if !workerDone {
+				<-bErrCh
+			}
+		}()
 		select {
 		case hasDone := <-batchEntered:
+			// Prove the shared batch snapshot has ALREADY been acquired while blocked inside the callback!
+			batchState.mu.Lock()
+			hasSharedBase := batchState.base != nil && batchState.base.snapshot != nil && batchState.base.headNum == 2
+			activeRefs := batchState.refs
+			batchState.mu.Unlock()
+			if !hasSharedBase || activeRefs < 1 {
+				t.Fatalf("P2-R15-02 callback did not run under acquired shared batch snapshot: hasSharedBase=%v refs=%d", hasSharedBase, activeRefs)
+			}
 			if !hasDone {
-				bCancel()
 				t.Fatal("P2-R15-02 initial batched StateTxRangeForBlockContext received non-cancellable ctx (ctx.Done() == nil)")
 			}
 		case <-time.After(3 * time.Second):
-			bCancel()
 			t.Fatal("P2-R15-02 timed out waiting for initial batched StateTxRangeForBlockContext(1)")
 		}
 		bCancel()
 		select {
 		case gotErr := <-bErrCh:
+			workerDone = true
 			if !errors.Is(gotErr, context.Canceled) {
 				t.Fatalf("P2-R15-02 initial batched GetCodeAtContext after cancel = %v, want context.Canceled", gotErr)
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("P2-R15-02 initial batched GetCodeAtContext hung after cancel")
 		}
+		batchState.mu.Lock()
+		postCancelRefs := batchState.refs
+		batchState.mu.Unlock()
+		if postCancelRefs != 0 {
+			t.Fatalf("P2-R15-02 shared batch refs after cancel = %d, want 0", postCancelRefs)
+		}
 		if batchPlainCalls.Load() != 0 {
 			t.Fatalf("P2-R15-02 non-contextual StateTxRangeForBlock calls = %d, want 0", batchPlainCalls.Load())
+		}
+
+		// (c) P2-R16-01: Numeric-head (block 2, EndTxNum=7) cold-code lookup when hot StateTxRange(2)
+		//     and hot code row are absent and cold provider implements StateDomainChangeColdTxRangeContext
+		//     + StateCodeColdHistory WITHOUT StateDomainChangeColdTxRange MUST fail closed with
+		//     ContractInfraError ("state tx range unavailable") and 0 calls to GetCode (NEVER substituting
+		//     blockNum=2 as coldCutoff!). Control with dual-interface range provider resolves cutoff=7.
+		if err := rawdb.DeleteStateTxRange(pDB, 2); err != nil {
+			t.Fatalf("P2-R16-01 DeleteStateTxRange(2): %v", err)
+		}
+		if err := pDB.Delete(rawdb.StateCodeKey(validCodeHash)); err != nil {
+			t.Fatalf("P2-R16-01 Delete StateCodeKey: %v", err)
+		}
+		pbc.stateDB = state.NewDatabase(pDB)
+
+		var mixedRangeCalls, mixedCodeCalls atomic.Int64
+		mixedProvider := &mockColdContextualOnlyTxRangeAndExactCodeHistory{
+			ctxFn: func(ctx context.Context, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+				if blockNum == 2 {
+					mixedRangeCalls.Add(1)
+					copyRow := *pRange2
+					return &copyRow, true, nil
+				}
+				return nil, false, nil
+			},
+			codeFn: func(codeHash tcommon.Hash, txNum uint64) ([]byte, bool, error) {
+				mixedCodeCalls.Add(1)
+				if codeHash == validCodeHash && txNum == 7 {
+					return append([]byte(nil), validCode...), true, nil
+				}
+				return nil, false, nil
+			},
+		}
+		if _, hasPlain := any(mixedProvider).(state.StateDomainChangeColdTxRange); hasPlain {
+			t.Fatal("P2-R16-01 mixedProvider must NOT implement StateDomainChangeColdTxRange")
+		}
+		pb.SetStateColdHistory(mixedProvider)
+		gotMixedCode, mixedErr := pb.GetCodeAtContext(context.Background(), codeAddr, 2)
+		var infraErr *tronapi.ContractInfraError
+		if !errors.As(mixedErr, &infraErr) || !strings.Contains(mixedErr.Error(), "state tx range unavailable") {
+			t.Fatalf("P2-R16-01 numeric-head mixed provider GetCodeAtContext(2) = (%x, %v), want *ContractInfraError with 'state tx range unavailable'", gotMixedCode, mixedErr)
+		}
+		if mixedCodeCalls.Load() != 0 {
+			t.Fatalf("P2-R16-01 mixed provider GetCode calls = %d, want 0 (must never invoke cold code with substituted block number 2)", mixedCodeCalls.Load())
+		}
+		if mixedRangeCalls.Load() != 0 {
+			t.Fatalf("P2-R16-01 contextual-only range calls = %d, want 0", mixedRangeCalls.Load())
+		}
+
+		// Control: Dual-interface range provider (plain + contextual) + cold code resolves exact cutoff 7.
+		var dualCodeCalls atomic.Int64
+		var dualCodeCutoff atomic.Uint64
+		pb.SetStateColdHistory(&mockColdTxRangeAndCodeHistory{
+			plainRangeFn: func(blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+				if blockNum == 2 {
+					copyRow := *pRange2
+					return &copyRow, true, nil
+				}
+				return nil, false, nil
+			},
+			ctxRangeFn: func(ctx context.Context, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+				if blockNum == 2 {
+					copyRow := *pRange2
+					return &copyRow, true, nil
+				}
+				return nil, false, nil
+			},
+			codeFn: func(codeHash tcommon.Hash, txNum uint64) ([]byte, bool, error) {
+				dualCodeCalls.Add(1)
+				dualCodeCutoff.Store(txNum)
+				if codeHash == validCodeHash && txNum == 7 {
+					return append([]byte(nil), validCode...), true, nil
+				}
+				return nil, false, nil
+			},
+		})
+		gotDualCode, dualErr := pb.GetCodeAtContext(context.Background(), codeAddr, 2)
+		if dualErr != nil || !bytes.Equal(gotDualCode, validCode) {
+			t.Fatalf("P2-R16-01 dual-interface control GetCodeAtContext(2) = (%x, %v), want (%x, nil)", gotDualCode, dualErr, validCode)
+		}
+		if dualCodeCalls.Load() != 1 || dualCodeCutoff.Load() != 7 {
+			t.Fatalf("P2-R16-01 dual-interface control cold code calls=%d cutoff=%d, want calls=1 cutoff=7", dualCodeCalls.Load(), dualCodeCutoff.Load())
 		}
 	})
 }

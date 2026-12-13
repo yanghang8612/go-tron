@@ -1522,9 +1522,12 @@ func (b *TronBackend) resolveStrictStateCodeSources(blockNum uint64, session *ar
 	)
 	if session != nil && session.reader != nil {
 		if ch, ok := resolveColdCodeProvider(session.effectiveColdHistory(b)); ok {
-			txNum, _, txErr := session.txNumAtBlockEnd(b, blockNum)
+			txNum, found, txErr := session.txNumAtBlockEnd(b, blockNum)
 			if txErr != nil {
 				return nil, nil, 0, wrapContractInfraError(fmt.Errorf("resolve archive code txnum for block %d: %w", blockNum, txErr))
+			}
+			if !found && blockNum > 0 {
+				return nil, nil, 0, wrapContractInfraError(fmt.Errorf("resolve archive code txnum for block %d: state tx range unavailable", blockNum))
 			}
 			baseColdCode = ch
 			coldCutoff = txNum
@@ -2738,9 +2741,12 @@ func (b *TronBackend) archiveExecutionStateInSession(root tcommon.Hash, blockNum
 
 	statedbCopy.SetHistoricalLatestView(history, historyBlock)
 	if codeColdHistory, ok := resolveColdCodeProvider(session.effectiveColdHistory(b)); ok {
-		txNum, _, err := session.txNumAtBlockEnd(b, historyBlock)
+		txNum, found, err := session.txNumAtBlockEnd(b, historyBlock)
 		if err != nil {
 			return nil, fmt.Errorf("resolve archive code txnum for block %d: %w", historyBlock, err)
+		}
+		if !found && historyBlock > 0 {
+			return nil, wrapContractInfraError(fmt.Errorf("resolve archive code txnum for block %d: state tx range unavailable", historyBlock))
 		}
 		statedbCopy.SetCodeColdHistory(codeColdHistory, txNum)
 	} else {
@@ -10122,8 +10128,14 @@ func (b *TronBackend) archiveStateTxRangeAvailable(blockNum uint64) (bool, error
 }
 
 func (b *TronBackend) archiveStateTxNumAtBlockEnd(blockNum uint64) (uint64, error) {
-	txNum, _, err := (*archiveStateSession)(nil).txNumAtBlockEnd(b, blockNum)
-	return txNum, err
+	txNum, found, err := (*archiveStateSession)(nil).txNumAtBlockEnd(b, blockNum)
+	if err != nil {
+		return 0, err
+	}
+	if !found && blockNum > 0 {
+		return 0, wrapContractInfraError(fmt.Errorf("resolve archive code txnum for block %d: state tx range unavailable", blockNum))
+	}
+	return txNum, nil
 }
 
 // GetBalanceAt returns addr's TRX balance (in SUN) as it stood at the end of
