@@ -99,6 +99,9 @@ type accountChange struct {
 	prevDeleted      bool
 	prevCreated      bool
 	prevSelfDestruct bool
+	hasPrevDirty     bool
+	prevDirty        bool
+	prevAccountDirty bool
 }
 
 func (e *accountChange) release() {
@@ -131,6 +134,9 @@ type accountScalarChange struct {
 	latestConsumeFreeTime int64
 	netWindowSize         int64
 	netWindowOptimized    bool
+	hasPrevDirty          bool
+	prevDirty             bool
+	prevAccountDirty      bool
 }
 
 func (e *accountScalarChange) release() {
@@ -159,8 +165,13 @@ func (e *accountScalarChange) revert(stateObjects map[tcommon.Address]*stateObje
 	obj.accountResourceLoaded = false
 	clearAccountFrozenBandwidthCache(obj)
 	obj.accountTronPowerLoaded = false
-	obj.dirty = true
-	obj.accountDirty = true
+	if e.hasPrevDirty {
+		obj.dirty = e.prevDirty
+		obj.accountDirty = e.prevAccountDirty
+	} else {
+		obj.dirty = true
+		obj.accountDirty = true
+	}
 }
 
 func (e accountChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
@@ -201,8 +212,13 @@ func (e accountChange) revert(stateObjects map[tcommon.Address]*stateObject, _ m
 		obj.accountResourceLoaded = false
 		clearAccountResourceRawCache(obj)
 		obj.accountTronPowerLoaded = false
-		obj.dirty = true
-		obj.accountDirty = true
+		if e.hasPrevDirty {
+			obj.dirty = e.prevDirty
+			obj.accountDirty = e.prevAccountDirty
+		} else {
+			obj.dirty = true
+			obj.accountDirty = true
+		}
 		obj.deleted = e.prevDeleted
 		obj.created = e.prevCreated
 		obj.selfDestructed = e.prevSelfDestruct
@@ -225,12 +241,17 @@ func (e witnessChange) revert(_ map[tcommon.Address]*stateObject, witnesses map[
 
 // storageChange records a single storage slot change for revert.
 type storageChange struct {
-	address    tcommon.Address
-	key        tcommon.Hash
-	prev       tcommon.Hash
-	prevExists bool
-	prevDirty  bool
-	prevFromKV bool
+	address                tcommon.Address
+	key                    tcommon.Hash
+	prev                   tcommon.Hash
+	prevExists             bool
+	prevDirty              bool
+	prevFromKV             bool
+	prevPhysicalZero       uint8
+	prevPhysicalNonZeroLen uint8
+	prevRaw                []byte
+	prevRawExists          bool
+	hasPrevRaw             bool
 }
 
 func (e *storageChange) release() {
@@ -248,10 +269,15 @@ func (e *storageChange) revert(stateObjects map[tcommon.Address]*stateObject, _ 
 		// physical kvDirty row (which may itself be undone next in this revert)
 		// must be evicted from clean obj.storage so stale physical overlay bytes
 		// never poison future reads or MuHash before-images.
-		if !e.prevDirty && (e.prevFromKV || (e.prev == (tcommon.Hash{}) && !e.prevExists)) {
+		if !e.prevDirty && (e.prevFromKV || (e.prev == (tcommon.Hash{}) && !e.prevExists && e.prevPhysicalZero == 0)) {
 			delete(obj.storage, e.key)
 		} else {
-			obj.cacheStorageSlot(e.key, storageSlot{value: e.prev, exists: e.prevExists})
+			obj.cacheStorageSlot(e.key, storageSlot{
+				value:              e.prev,
+				exists:             e.prevExists,
+				physicalZero:       e.prevPhysicalZero,
+				physicalNonZeroLen: e.prevPhysicalNonZeroLen,
+			})
 		}
 		if e.prevDirty {
 			if _, ok := obj.dirtyStorage[e.key]; !ok {
@@ -403,11 +429,21 @@ func (e contractMetadataKVChange) revert(stateObjects map[tcommon.Address]*state
 			var sc contractpb.SmartContract
 			if err := statecodec.Unmarshal(e.prevEntry.val, &sc); err == nil {
 				obj.contractMeta = &sc
+			} else if e.prevMetaFallback != nil {
+				obj.contractMeta = proto.Clone(e.prevMetaFallback).(*contractpb.SmartContract)
+			} else {
+				// Leave dirty=false so subsequent loadContract surfaces the
+				// decode error instead of treating (nil, dirty=true) as SetContract(nil).
+				obj.contractMetaDirty = false
 			}
 		} else if !e.hadEntry && len(e.prevMetaBytes) > 0 {
 			var sc contractpb.SmartContract
 			if err := statecodec.Unmarshal(e.prevMetaBytes, &sc); err == nil {
 				obj.contractMeta = &sc
+			} else if e.prevMetaFallback != nil {
+				obj.contractMeta = proto.Clone(e.prevMetaFallback).(*contractpb.SmartContract)
+			} else {
+				obj.contractMetaDirty = false
 			}
 		} else if !e.hadEntry && e.prevMetaFallback != nil {
 			obj.contractMeta = proto.Clone(e.prevMetaFallback).(*contractpb.SmartContract)

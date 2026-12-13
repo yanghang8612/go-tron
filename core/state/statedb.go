@@ -4002,7 +4002,7 @@ func (s *StateDB) GetStateWithExist(addr tcommon.Address, key tcommon.Hash) (tco
 			return slot.value, slot.exists
 		}
 	}
-	if obj.created || obj.overrideClearedStorage {
+	if obj.created || obj.overrideClearedStorage || hasFreshAccountKVGeneration(obj) {
 		s.storageObservability.createdZero++
 		return tcommon.Hash{}, false
 	}
@@ -4052,6 +4052,11 @@ func (s *StateDB) GetStateWithExist(addr tcommon.Address, key tcommon.Hash) (tco
 		return tcommon.Hash{}, false
 	}
 	var h tcommon.Hash
+	if len(raw) > len(h) {
+		s.storageObservability.coldErrors++
+		s.recordStateError("read legacy contract storage", fmt.Errorf("storage value length %d exceeds %d", len(raw), len(h)))
+		return tcommon.Hash{}, false
+	}
 	copy(h[len(h)-len(raw):], raw)
 	if h == (tcommon.Hash{}) {
 		s.storageObservability.coldMissing++
@@ -4060,7 +4065,11 @@ func (s *StateDB) GetStateWithExist(addr tcommon.Address, key tcommon.Hash) (tco
 		return tcommon.Hash{}, false
 	}
 	s.storageObservability.coldFound++
-	obj.cacheStorageSlot(key, storageSlot{value: h, exists: true})
+	var nonZeroLen uint8
+	if len(raw) < len(h) {
+		nonZeroLen = uint8(len(raw))
+	}
+	obj.cacheStorageSlot(key, storageSlot{value: h, exists: true, physicalNonZeroLen: nonZeroLen})
 	s.recordOversizedStorageReload(obj, key)
 	return h, true
 }
@@ -4121,62 +4130,123 @@ func (s *StateDB) ReplaceContractStorageForOverride(addr tcommon.Address, slots 
 	}
 }
 
+// reconcileOptimizedStorageSlotForSetState ensures no dirty, versioned, or
+// durable 48-byte Proposal 99/102 row can shadow a logical SetState write under
+// addrHash. Dirty 48-byte rows are always reconciled (even under state overrides
+// or repeated SetState writes); durable/versioned probes run only when
+// needDurableProbe is true and the account is neither override-cleared nor on a
+// fresh generation.
+func (s *StateDB) reconcileOptimizedStorageSlotForSetState(obj *stateObject, addr tcommon.Address, key, addrHash tcommon.Hash, needDurableProbe bool) error {
+	if obj == nil {
+		return nil
+	}
+	optRow := appendOptimizedStorageRowKeyWithAddrHash(s.storageOptRowKeyScratch[:0], addrHash, key)
+	if len(obj.kvDirty) > 0 {
+		if optEntry, optDirty := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, optRow); optDirty {
+			if !optEntry.deleted {
+				return s.deleteAccountKVForObjectWithPrevOpts(obj, kvdomains.ContractStorage, optRow, nil, false, false, false)
+			}
+			return nil
+		}
+	}
+	if !needDurableProbe || obj.overrideClearedStorage || hasFreshAccountKVGeneration(obj) {
+		return nil
+	}
+	s.recordAccountKVRead(addr, kvdomains.ContractStorage, optRow)
+	optRaw, optExists, err := s.readAccountKVLatestBorrowed(addr, obj.accountKVGeneration, kvdomains.ContractStorage, optRow, false)
+	if err != nil {
+		s.recordStateError("reconcile optimized storage before SetState", err)
+		return err
+	}
+	if !optExists {
+		return nil
+	}
+	optPrev := bytes.Clone(optRaw)
+	return s.deleteAccountKVForObjectWithPrevOpts(obj, kvdomains.ContractStorage, optRow, optPrev, true, s.transactionVersionedReader == nil, false)
+}
+
+// reconcileDirtyStorageOnLayoutChange reconciles every pending dirtyStorage
+// slot on obj against the new contract metadata layout (journaled so reverts
+// restore prior 48-byte rows cleanly).
+func (s *StateDB) reconcileDirtyStorageOnLayoutChange(obj *stateObject) {
+	if obj == nil || obj.deleted || len(obj.dirtyStorage) == 0 {
+		return
+	}
+	addrHash, _, _, okLayout := s.resolveStorageLayoutForObject(obj)
+	if !okLayout {
+		return
+	}
+	slots := make([]tcommon.Hash, 0, len(obj.dirtyStorage))
+	for slot := range obj.dirtyStorage {
+		slots = append(slots, slot)
+	}
+	if len(slots) > 1 {
+		slices.SortFunc(slots, func(a, b tcommon.Hash) int {
+			return bytes.Compare(a[:], b[:])
+		})
+	}
+	for _, slot := range slots {
+		origin := obj.dirtyStorage[slot]
+		needDurable := !obj.overrideClearedStorage && !hasFreshAccountKVGeneration(obj) && (!origin.reconciledOpt || origin.reconciledAddrHash != addrHash)
+		if len(obj.kvDirty) == 0 && !needDurable {
+			continue
+		}
+		if err := s.reconcileOptimizedStorageSlotForSetState(obj, obj.address, slot, addrHash, needDurable); err != nil {
+			return
+		}
+		origin.reconciledOpt = true
+		origin.reconciledAddrHash = addrHash
+		obj.dirtyStorage[slot] = origin
+	}
+}
+
 // SetState sets a storage value on a contract.
 func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
 	s.recordContractMetadataRead(addr)
 	obj := s.getOrCreateAccountForField(addr, TransactionAccountFieldExistence)
-	_, prevDirty := obj.dirtyStorage[key]
-	if !prevDirty && !obj.overrideClearedStorage && (len(obj.kvDirty) > 0 || !hasFreshAccountKVGeneration(obj)) {
-		// Reconcile any same-block dirty, versioned, or durable 48-byte
-		// Proposal 99/102 optimized row in the authoritative mutation path so
-		// it can never shadow this direct logical write across GetStateStrict,
-		// history capture, Commit, or reopen (regardless of history mode or
-		// independent Database wrappers).
-		if addrHash, _, _, okLayout := s.resolveStorageLayoutForObject(obj); okLayout {
-			optRow := appendOptimizedStorageRowKeyWithAddrHash(s.storageOptRowKeyScratch[:0], addrHash, key)
-			optHandled := false
-			if len(obj.kvDirty) > 0 {
-				if optEntry, optDirty := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, optRow); optDirty {
-					optHandled = true
-					if !optEntry.deleted {
-						if err := s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, optRow, nil, false, false); err != nil {
-							return
-						}
-					}
+	prevOrigin, prevDirty := obj.dirtyStorage[key]
+	var (
+		layoutAddrHash tcommon.Hash
+		layoutPrefix   [storageKeyPrefixBytes]byte
+		layoutHashSlot bool
+		layoutResolved bool
+	)
+	needDurableOptProbe := !obj.overrideClearedStorage && !hasFreshAccountKVGeneration(obj)
+	if len(obj.kvDirty) > 0 || needDurableOptProbe {
+		if !layoutResolved {
+			layoutAddrHash, layoutPrefix, layoutHashSlot, layoutResolved = s.resolveStorageLayoutForObject(obj)
+		}
+		if layoutResolved {
+			needDurable := needDurableOptProbe && (!prevDirty || !prevOrigin.reconciledOpt || prevOrigin.reconciledAddrHash != layoutAddrHash)
+			if len(obj.kvDirty) > 0 || needDurable {
+				if err := s.reconcileOptimizedStorageSlotForSetState(obj, addr, key, layoutAddrHash, needDurable); err != nil {
+					return
 				}
-			}
-			if !optHandled && !hasFreshAccountKVGeneration(obj) {
-				if _, vExists, vOK := s.readTransactionVersionedAccountKV(addr, kvdomains.ContractStorage, optRow); vOK {
-					if vExists {
-						if err := s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, optRow, nil, false, false); err != nil {
-							return
-						}
-					}
-				} else {
-					optRaw, optExists, err := s.readAccountKVLatestBorrowed(addr, obj.accountKVGeneration, kvdomains.ContractStorage, optRow, false)
-					if err != nil {
-						s.recordStateError("reconcile optimized storage before SetState", err)
-						return
-					}
-					if optExists {
-						optPrev := bytes.Clone(optRaw)
-						if err := s.deleteAccountKVForObjectWithPrev(obj, kvdomains.ContractStorage, optRow, optPrev, true, true); err != nil {
-							return
-						}
-					}
+				if prevDirty && (!prevOrigin.reconciledOpt || prevOrigin.reconciledAddrHash != layoutAddrHash) {
+					prevOrigin.reconciledOpt = true
+					prevOrigin.reconciledAddrHash = layoutAddrHash
+					obj.dirtyStorage[key] = prevOrigin
 				}
 			}
 		}
 	}
 	var (
-		prev       tcommon.Hash
-		prevExists bool
-		cached     bool
+		prev               tcommon.Hash
+		prevExists         bool
+		cached             bool
+		hasDirtyLegacyKV   bool
+		dirtyLegacyKVEntry kvEntry
+		resolvedRowKey     tcommon.Hash
+		hasResolvedRowKey  bool
 	)
-	hasDirtyLegacyKV := false
 	if !prevDirty && len(obj.kvDirty) > 0 {
-		if rowKey, okKey := s.resolveStorageRowKeyForObject(obj, key); okKey {
-			_, hasDirtyLegacyKV = lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, rowKey[:])
+		if !layoutResolved {
+			layoutAddrHash, layoutPrefix, layoutHashSlot, layoutResolved = s.resolveStorageLayoutForObject(obj)
+		}
+		if layoutResolved {
+			resolvedRowKey = storageRowKeyWithLayout(key, layoutPrefix, layoutHashSlot)
+			hasResolvedRowKey = true
+			dirtyLegacyKVEntry, hasDirtyLegacyKV = lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, resolvedRowKey[:])
 		}
 	}
 	if !hasDirtyLegacyKV {
@@ -4192,45 +4262,103 @@ func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
 	if prevExists && prev == value {
 		return
 	}
+	cachedSlot := obj.storage[key]
+	var (
+		prevRaw       []byte
+		prevRawExists bool
+		hasPrevRaw    bool
+	)
 	if !prevDirty {
 		// SetState has already paid for the durable read needed by SSTORE. Keep
 		// that pre-image with the dirty slot so commit planning does not issue the
 		// same account-KV/Pebble lookup a second time.
-		origin := storageOrigin{value: prev, exists: prevExists, loaded: true}
-		// Java storage existence treats durable empty/encoded-zero as absent,
-		// whereas the commitment covers physical presence and exact bytes.
-		// Resolve that ambiguity before changing the row. Normal nonzero reads
-		// retain their already paid pre-image without this additional lookup.
-		if !prevExists && !hasFreshAccountKVGeneration(obj) && !hasDirtyLegacyKV {
-			if cached := obj.storage[key]; cached.physicalZero != 0 {
-				if cached.physicalZero > 1 {
-					origin.physical = &storagePhysicalBefore{value: make([]byte, int(cached.physicalZero-2)), exists: true}
+		if !hasResolvedRowKey {
+			if !layoutResolved {
+				layoutAddrHash, layoutPrefix, layoutHashSlot, layoutResolved = s.resolveStorageLayoutForObject(obj)
+			}
+			if layoutResolved {
+				resolvedRowKey = storageRowKeyWithLayout(key, layoutPrefix, layoutHashSlot)
+				hasResolvedRowKey = true
+			}
+		}
+		origin := storageOrigin{
+			value:              prev,
+			exists:             prevExists,
+			loaded:             true,
+			reconciledOpt:      layoutResolved,
+			reconciledAddrHash: layoutAddrHash,
+			rowKey:             resolvedRowKey,
+			hasRowKey:          hasResolvedRowKey,
+		}
+		if hasDirtyLegacyKV {
+			hasPrevRaw = true
+			prevRawExists = !dirtyLegacyKVEntry.deleted
+			if prevRawExists {
+				prevRaw = dirtyLegacyKVEntry.val
+			}
+		} else if !prevExists && !hasFreshAccountKVGeneration(obj) {
+			// Java storage existence treats durable empty/encoded-zero as absent,
+			// whereas the commitment covers physical presence and exact bytes.
+			// Resolve that ambiguity before changing the row.
+			if cachedSlot.physicalZero != 0 {
+				if cachedSlot.physicalZero > 1 {
+					rawZero := make([]byte, int(cachedSlot.physicalZero-2))
+					origin.physical = &storagePhysicalBefore{value: rawZero, exists: true}
+					hasPrevRaw = true
+					prevRawExists = true
+					prevRaw = rawZero
 				}
 			} else if obj.overrideClearedStorage {
 				origin.physical = &storagePhysicalBefore{exists: false}
-			} else {
-				row, okKey := s.resolveStorageRowKeyForObject(obj, key)
-				if !okKey {
-					return
-				}
-				raw, exists, err := s.readAccountKVLatest(addr, obj.accountKVGeneration, kvdomains.ContractStorage, row[:])
+			} else if hasResolvedRowKey {
+				raw, exists, err := s.readAccountKVLatest(addr, obj.accountKVGeneration, kvdomains.ContractStorage, resolvedRowKey[:])
 				if err != nil {
 					s.recordStateError("capture physical zero storage before-image", err)
 					return
 				}
-				origin.physical = &storagePhysicalBefore{value: bytes.Clone(raw), exists: exists}
+				rawCopy := bytes.Clone(raw)
+				origin.physical = &storagePhysicalBefore{value: rawCopy, exists: exists}
+				if exists {
+					hasPrevRaw = true
+					prevRawExists = true
+					prevRaw = rawCopy
+				}
 			}
+		} else if prevExists && cachedSlot.physicalNonZeroLen > 0 && cachedSlot.physicalNonZeroLen < tcommon.HashLength {
+			// Retain exact 1..31-byte nonzero physical before-image so MuHash
+			// removal and tx-boundary history match persisted row bytes.
+			rawShort := bytes.Clone(prev[tcommon.HashLength-int(cachedSlot.physicalNonZeroLen):])
+			origin.physical = &storagePhysicalBefore{value: rawShort, exists: true}
+			hasPrevRaw = true
+			prevRawExists = true
+			prevRaw = rawShort
 		}
 		obj.recordDirtyStorageOrigin(key, origin)
 	}
 	sc := s.journal.allocStorageChange(addr, key, prev, prevExists, prevDirty)
 	sc.prevFromKV = hasDirtyLegacyKV
+	if !hasDirtyLegacyKV {
+		sc.prevPhysicalZero = cachedSlot.physicalZero
+		sc.prevPhysicalNonZeroLen = cachedSlot.physicalNonZeroLen
+	}
+	sc.prevRaw = prevRaw
+	sc.prevRawExists = prevRawExists
+	sc.hasPrevRaw = hasPrevRaw
 	s.journal.append(sc)
 	obj.setStorageValue(key, value, true)
 	s.storageOverlayEpoch++
 	if s.shouldCaptureStoragePreimages() {
-		if rowKey, okKey := s.resolveStorageRowKeyForObject(obj, key); okKey {
-			s.recordStoragePreimage(addr, obj.accountKVGeneration, rowKey[:], key)
+		if !hasResolvedRowKey {
+			if !layoutResolved {
+				layoutAddrHash, layoutPrefix, layoutHashSlot, layoutResolved = s.resolveStorageLayoutForObject(obj)
+			}
+			if layoutResolved {
+				resolvedRowKey = storageRowKeyWithLayout(key, layoutPrefix, layoutHashSlot)
+				hasResolvedRowKey = true
+			}
+		}
+		if hasResolvedRowKey {
+			s.recordStoragePreimage(addr, obj.accountKVGeneration, resolvedRowKey[:], key)
 		}
 	}
 	// A write to zero leaves a present-zero row that FinalizeTransaction must
@@ -4539,6 +4667,9 @@ func (s *StateDB) SetContract(addr tcommon.Address, contract *contractpb.SmartCo
 	s.storageOverlayEpoch++
 	delete(s.contractRuntimeCache, addr)
 	obj.markDirty()
+	if len(obj.dirtyStorage) > 0 {
+		s.reconcileDirtyStorageOnLayoutChange(obj)
+	}
 }
 
 func (s *StateDB) stageContractMetadataJournal(obj *stateObject, domain kvdomains.KVDomain, key, value []byte, deleted, prevMetaDirty bool, prevMeta *contractpb.SmartContract) error {
@@ -5096,6 +5227,12 @@ func (s *StateDB) copyStateObjectInto(cp *StateDB, addr tcommon.Address, obj *st
 		}
 	}
 	for k, origin := range obj.dirtyStorage {
+		if origin.physical != nil {
+			origin.physical = &storagePhysicalBefore{
+				value:  bytes.Clone(origin.physical.value),
+				exists: origin.physical.exists,
+			}
+		}
 		newObj.dirtyStorage[k] = origin
 	}
 	newObj.dirtySet = cp.dirtyObjects
@@ -5374,7 +5511,14 @@ func (s *StateDB) prepareAccountCommitPlanWithArena(addr tcommon.Address, obj *s
 		slices.SortFunc(storageKeys, func(a, b tcommon.Hash) int {
 			return bytes.Compare(a[:], b[:])
 		})
-		_, prefix, hashSlot, okLayout := s.resolveStorageLayoutForObject(obj)
+		addrHash, prefix, hashSlot, okLayout := s.resolveStorageLayoutForObject(obj)
+		if (!okLayout || !hashSlot) && len(obj.storage) > 1 {
+			// Under V0 storage (hashSlot == false), distinct logical slots sharing
+			// their low 16 bytes map to the same physical 32-byte row. Clear clean
+			// logical storage observations after commit so a retained StateDB never
+			// serves a pre-collision value or feeds a wrong MuHash before-image.
+			plan.physicalStorageDirty = true
+		}
 		for _, key := range storageKeys {
 			value := obj.storage[key].value
 			origin := obj.dirtyStorage[key]
@@ -5384,10 +5528,21 @@ func (s *StateDB) prepareAccountCommitPlanWithArena(addr tcommon.Address, obj *s
 			} else {
 				rowKey = s.storageRowKey(addr, key)
 			}
+			// Final-layout safety guard: only probes disk if a pending logical
+			// slot was not already reconciled against the final layout's addrHash
+			// (zero extra reads on normal paths).
+			if okLayout && (!origin.reconciledOpt || origin.reconciledAddrHash != addrHash) && !obj.overrideClearedStorage && !hasFreshAccountKVGeneration(obj) {
+				optRow := appendOptimizedStorageRowKeyWithAddrHash(s.storageOptRowKeyScratch[:0], addrHash, key)
+				if _, optDirty := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, optRow); !optDirty {
+					if _, err := s.stageAccountKVCommit(obj, kvdomains.ContractStorage, optRow, nil, true); err != nil {
+						return err
+					}
+				}
+			}
 			if s.shouldCaptureStoragePreimages() {
 				s.recordStoragePreimageForCommit(addr, obj.accountKVGeneration, rowKey[:], key)
 			}
-			if origin.loaded {
+			if origin.loaded && (!origin.hasRowKey || origin.rowKey == rowKey) {
 				staged := s.stageStorageCommitWithPrevArena(obj, rowKey, value, value == (tcommon.Hash{}), origin, storageKeyArena)
 				if staged {
 					if value == (tcommon.Hash{}) {
@@ -6776,6 +6931,12 @@ func (s *StateDB) journalAccount(addr tcommon.Address, obj *stateObject) {
 // path when temporal history requires accountChange bytes but their exact
 // transaction field writes have already been recorded inline.
 func (s *StateDB) journalAccountPreimage(addr tcommon.Address, obj *stateObject) {
+	prevDirty := false
+	prevAccountDirty := false
+	if obj != nil {
+		prevDirty = obj.dirty
+		prevAccountDirty = obj.accountDirty
+	}
 	if obj != nil && obj.account != nil {
 		obj.accountDirty = true
 	}
@@ -6834,6 +6995,9 @@ func (s *StateDB) journalAccountPreimage(addr tcommon.Address, obj *stateObject)
 		obj != nil && obj.selfDestructed,
 	)
 	entry.prevArena = prevArena
+	entry.hasPrevDirty = true
+	entry.prevDirty = prevDirty
+	entry.prevAccountDirty = prevAccountDirty
 	s.journal.append(entry)
 	if len(s.snapshots) > 0 {
 		if s.accountJournalPos == nil {
@@ -6855,6 +7019,8 @@ func (s *StateDB) journalAccountScalars(addr tcommon.Address, obj *stateObject) 
 	if obj == nil || obj.account == nil {
 		return
 	}
+	prevDirty := obj.dirty
+	prevAccountDirty := obj.accountDirty
 	obj.accountDirty = true
 	if boundary, ok := s.accountJournalBoundary(); ok {
 		if pos, exists := s.accountJournalPos[addr]; exists && pos >= boundary && pos < s.journal.length() {
@@ -6893,6 +7059,9 @@ func (s *StateDB) journalAccountScalars(addr tcommon.Address, obj *stateObject) 
 	change.latestConsumeFreeTime = pb.LatestConsumeFreeTime
 	change.netWindowSize = pb.NetWindowSize
 	change.netWindowOptimized = pb.NetWindowOptimized
+	change.hasPrevDirty = true
+	change.prevDirty = prevDirty
+	change.prevAccountDirty = prevAccountDirty
 	pos := s.journal.length()
 	s.journal.append(change)
 	if len(s.snapshots) > 0 {

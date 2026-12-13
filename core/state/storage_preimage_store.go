@@ -3,6 +3,7 @@ package state
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"reflect"
 	"sync"
 
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -61,6 +62,27 @@ type storagePreimageCacheEntry struct {
 // collide on the same physical row key and overwrite each other across blocks
 // (slotA -> slotB -> slotA), updating the matching key slot in place prevents
 // stale fingerprints from falsely deduplicating a revert back to slotA.
+type storagePreimageDiskKey struct {
+	typ reflect.Type
+	ptr uintptr
+}
+
+var (
+	storagePreimagePeerMu sync.Mutex
+	storagePreimagePeers  = make(map[storagePreimageDiskKey]map[*storagePreimageCache]struct{})
+)
+
+func storagePreimageDiskKeyOf(diskdb ethdb.Database) (storagePreimageDiskKey, bool) {
+	if diskdb == nil {
+		return storagePreimageDiskKey{}, false
+	}
+	v := reflect.ValueOf(diskdb)
+	if v.Kind() != reflect.Ptr || v.IsNil() {
+		return storagePreimageDiskKey{}, false
+	}
+	return storagePreimageDiskKey{typ: v.Type(), ptr: v.Pointer()}, true
+}
+
 type storagePreimageCache struct {
 	mu           sync.Mutex
 	table        []storagePreimageCacheEntry
@@ -68,30 +90,57 @@ type storagePreimageCache struct {
 	bypassedKeys map[[2]uint64]struct{}
 	bypassAll    bool
 	closed       bool
+	diskKey      storagePreimageDiskKey
+	hasDiskKey   bool
 }
 
 func newStoragePreimageCache(sizeBytes int) *storagePreimageCache {
+	return newStoragePreimageCacheForDisk(nil, sizeBytes)
+}
+
+func newStoragePreimageCacheForDisk(diskdb ethdb.Database, sizeBytes int) *storagePreimageCache {
 	c := &storagePreimageCache{}
-	if sizeBytes <= 0 {
-		return c
+	if sizeBytes > 0 {
+		const setBytes = storagePreimageCacheWays * storagePreimageCacheEntryBytes
+		maxSets := uint64(sizeBytes / setBytes)
+		if maxSets == 0 {
+			maxSets = 1
+		}
+		numSets := uint64(1)
+		for (numSets << 1) <= maxSets {
+			numSets <<= 1
+		}
+		c.table = make([]storagePreimageCacheEntry, numSets*storagePreimageCacheWays)
+		c.setMask = numSets - 1
 	}
-	const setBytes = storagePreimageCacheWays * storagePreimageCacheEntryBytes
-	maxSets := uint64(sizeBytes / setBytes)
-	if maxSets == 0 {
-		maxSets = 1
+	if key, ok := storagePreimageDiskKeyOf(diskdb); ok {
+		c.diskKey = key
+		c.hasDiskKey = true
+		storagePreimagePeerMu.Lock()
+		peers := storagePreimagePeers[key]
+		if peers == nil {
+			peers = make(map[*storagePreimageCache]struct{})
+			storagePreimagePeers[key] = peers
+		}
+		peers[c] = struct{}{}
+		storagePreimagePeerMu.Unlock()
 	}
-	numSets := uint64(1)
-	for (numSets << 1) <= maxSets {
-		numSets <<= 1
-	}
-	c.table = make([]storagePreimageCacheEntry, numSets*storagePreimageCacheWays)
-	c.setMask = numSets - 1
 	return c
 }
 
 func (c *storagePreimageCache) close() {
 	if c == nil {
 		return
+	}
+	if c.hasDiskKey {
+		storagePreimagePeerMu.Lock()
+		if peers := storagePreimagePeers[c.diskKey]; peers != nil {
+			delete(peers, c)
+			if len(peers) == 0 {
+				delete(storagePreimagePeers, c.diskKey)
+			}
+		}
+		storagePreimagePeerMu.Unlock()
 	}
 	c.mu.Lock()
 	c.closed = true
@@ -100,6 +149,45 @@ func (c *storagePreimageCache) close() {
 	c.bypassedKeys = nil
 	c.bypassAll = false
 	c.mu.Unlock()
+}
+
+func (c *storagePreimageCache) markBypassed(toWrite []pendingStoragePreimageWrite) {
+	if c == nil || len(toWrite) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || len(c.table) == 0 || c.bypassAll {
+		return
+	}
+	// Strictly cap allocation and bypass-set size before allocating the map.
+	if len(toWrite) > storagePreimageMaxBypassedKeys {
+		c.bypassAll = true
+		c.bypassedKeys = nil
+		clear(c.table)
+		return
+	}
+	if c.bypassedKeys == nil {
+		hint := len(toWrite)
+		if hint > storagePreimageMaxBypassedKeys {
+			hint = storagePreimageMaxBypassedKeys
+		}
+		c.bypassedKeys = make(map[[2]uint64]struct{}, hint)
+	}
+	for _, item := range toWrite {
+		c.evictKeyLocked(item.entry.kLo, item.entry.kHi)
+		k := [2]uint64{item.entry.kLo, item.entry.kHi}
+		if _, exists := c.bypassedKeys[k]; exists {
+			continue
+		}
+		if len(c.bypassedKeys) >= storagePreimageMaxBypassedKeys {
+			c.bypassAll = true
+			c.bypassedKeys = nil
+			clear(c.table)
+			return
+		}
+		c.bypassedKeys[k] = struct{}{}
+	}
 }
 
 // storagePreimageDigestHook is an optional test-only instrumentation callback
@@ -311,45 +399,65 @@ func writeStoragePreimageRecords(target ethdb.KeyValueWriter, records []StorageP
 	return nil
 }
 
-func (c *storagePreimageCache) recordFlushed(toWrite []pendingStoragePreimageWrite, dedupHits int, admitCache bool) {
-	if c != nil && len(toWrite) > 0 {
-		c.mu.Lock()
-		if !c.closed && len(c.table) > 0 {
-			if admitCache {
-				if !c.bypassAll {
-					for _, item := range toWrite {
-						if c.bypassedKeys != nil {
-							if _, bypassed := c.bypassedKeys[[2]uint64{item.entry.kLo, item.entry.kHi}]; bypassed {
-								continue
-							}
-						}
-						c.insertLocked(item.entry)
-					}
-				}
-			} else {
-				// A buffered/deferred flush may publish a colliding V0 raw slot
-				// to canonical DiskDB() at a later time (even after an
-				// intervening standalone sync write). Evict any cached entry
-				// AND mark the key unadmittable until reset/close so delayed
-				// buffer publication can never be shadowed by cache re-admission.
-				for _, item := range toWrite {
-					c.evictKeyLocked(item.entry.kLo, item.entry.kHi)
-					if !c.bypassAll {
-						if c.bypassedKeys == nil {
-							c.bypassedKeys = make(map[[2]uint64]struct{}, len(toWrite))
-						}
-						if len(c.bypassedKeys) >= storagePreimageMaxBypassedKeys {
-							c.bypassAll = true
-							c.bypassedKeys = nil
-							clear(c.table)
-						} else {
-							c.bypassedKeys[[2]uint64{item.entry.kLo, item.entry.kHi}] = struct{}{}
-						}
-					}
-				}
+func (c *storagePreimageCache) evictKeys(toWrite []pendingStoragePreimageWrite) {
+	if c == nil || len(toWrite) == 0 {
+		return
+	}
+	c.mu.Lock()
+	if !c.closed && len(c.table) > 0 {
+		for _, item := range toWrite {
+			c.evictKeyLocked(item.entry.kLo, item.entry.kHi)
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *storagePreimageCache) siblingCaches() []*storagePreimageCache {
+	if c == nil || !c.hasDiskKey {
+		return nil
+	}
+	var siblings []*storagePreimageCache
+	storagePreimagePeerMu.Lock()
+	if peers := storagePreimagePeers[c.diskKey]; len(peers) > 1 {
+		siblings = make([]*storagePreimageCache, 0, len(peers)-1)
+		for peer := range peers {
+			if peer != c {
+				siblings = append(siblings, peer)
 			}
 		}
-		c.mu.Unlock()
+	}
+	storagePreimagePeerMu.Unlock()
+	return siblings
+}
+
+func (c *storagePreimageCache) recordFlushed(toWrite []pendingStoragePreimageWrite, dedupHits int, admitCache bool) {
+	if c != nil && len(toWrite) > 0 {
+		if admitCache {
+			c.mu.Lock()
+			if !c.closed && len(c.table) > 0 && !c.bypassAll {
+				for _, item := range toWrite {
+					if c.bypassedKeys != nil {
+						if _, bypassed := c.bypassedKeys[[2]uint64{item.entry.kLo, item.entry.kHi}]; bypassed {
+							continue
+						}
+					}
+					c.insertLocked(item.entry)
+				}
+			}
+			c.mu.Unlock()
+			for _, peer := range c.siblingCaches() {
+				peer.evictKeys(toWrite)
+			}
+		} else {
+			// A buffered/deferred flush may publish a colliding V0 raw slot to
+			// canonical DiskDB() at a later time (including across sibling
+			// Database wrappers sharing the same disk pointer). Evict and mark
+			// keys unadmittable on this cache and every active sibling wrapper.
+			c.markBypassed(toWrite)
+			for _, peer := range c.siblingCaches() {
+				peer.markBypassed(toWrite)
+			}
+		}
 	}
 	if len(toWrite) > 0 {
 		storagePreimageWritesCounter.Inc(int64(len(toWrite)))

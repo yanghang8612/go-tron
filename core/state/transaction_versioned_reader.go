@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
@@ -35,11 +36,20 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 			}
 			// Evict clean, unmutated objects that were hydrated from a
 			// speculative versioned reader so speculative account fields /
-			// KV generation cannot survive unbinding or rebinding.
+			// KV generation cannot survive unbinding or rebinding. If a
+			// hydrated object has surviving local KV/storage mutations while
+			// its base account scalars were NOT locally modified, reload the
+			// durable base account envelope while keeping those local writes.
 			if s.transactionVersionedHydrated != nil {
-				if _, hydrated := s.transactionVersionedHydrated[addr]; hydrated && !obj.dirty && len(obj.kvDirty) == 0 && len(obj.dirtyStorage) == 0 && !obj.contractMetaDirty {
-					delete(s.stateObjects, addr)
-					continue
+				if _, hydrated := s.transactionVersionedHydrated[addr]; hydrated {
+					hasLocalOverlay := len(obj.kvDirty) > 0 || len(obj.dirtyStorage) > 0 || obj.contractMetaDirty
+					if !obj.dirty && !obj.accountDirty && !hasLocalOverlay && !obj.created && !obj.deleted {
+						delete(s.stateObjects, addr)
+						continue
+					}
+					if !obj.accountDirty && !obj.created && !obj.deleted {
+						s.reloadDurableAccountFieldsForUnbind(addr, obj)
+					}
 				}
 			}
 			// Drop clean (non-dirty) storage cache entries that may hold
@@ -75,6 +85,62 @@ func (s *StateDB) SetTransactionVersionedValueReader(reader TransactionVersioned
 	s.transactionVersionedHydrated = make(map[tcommon.Address]struct{}, 16)
 	s.transactionVersionedMissing = make(map[tcommon.Address]struct{}, 4)
 	s.transactionVersionedStorageChecked = make(map[transactionVersionedStorageKey]struct{}, 16)
+}
+
+func (s *StateDB) reloadDurableAccountFieldsForUnbind(addr tcommon.Address, obj *stateObject) {
+	if s == nil || obj == nil {
+		return
+	}
+	raw, exists, err := s.readStateAccountLatestForHydration(addr)
+	if err != nil {
+		s.setError(fmt.Errorf("reload durable account %s on versioned reader unbind: %w", addr.Hex(), err))
+		return
+	}
+	if !exists || len(raw) == 0 {
+		obj.account = types.NewAccount(addr, corepb.AccountType_Normal)
+		obj.accountProto = nil
+		obj.accountProtoLoaded = false
+		obj.blockStartLatest = nil
+		obj.blockStartLatestExists = false
+		obj.blockStartLatestLoaded = true
+		obj.blockStartLatestAliased = false
+		if !obj.accountKVGenerationDirty {
+			obj.accountKVGeneration = 0
+		}
+		if !obj.codeDirty {
+			obj.codeHash = tcommon.Hash{}
+		}
+		obj.accountKVRoot = EmptyKVRoot
+		return
+	}
+	ownedData := bytes.Clone(raw)
+	fields, decodeErr := splitStateAccountV3(ownedData)
+	if decodeErr != nil {
+		s.setError(fmt.Errorf("decode durable account %s on versioned reader unbind: %w", addr.Hex(), decodeErr))
+		return
+	}
+	acc, decodeErr := types.UnmarshalAccountStorageCoreV4(fields.accountProto, addr)
+	if decodeErr != nil {
+		s.setError(fmt.Errorf("decode durable account core %s on versioned reader unbind: %w", addr.Hex(), decodeErr))
+		return
+	}
+	var kvRoot, codeHash tcommon.Hash
+	copy(kvRoot[:], fields.accountKVRoot)
+	copy(codeHash[:], fields.codeHash)
+	obj.account = acc
+	obj.accountProto = fields.accountProto[:len(fields.accountProto):len(fields.accountProto)]
+	obj.accountProtoLoaded = true
+	obj.blockStartLatest = ownedData
+	obj.blockStartLatestExists = true
+	obj.blockStartLatestLoaded = true
+	obj.blockStartLatestAliased = false
+	obj.accountKVRoot = kvRoot
+	if !obj.accountKVGenerationDirty {
+		obj.accountKVGeneration = fields.accountKVGeneration
+	}
+	if !obj.codeDirty {
+		obj.codeHash = codeHash
+	}
 }
 
 func (s *StateDB) readTransactionVersionedValue(key TransactionAccessKey) (TransactionWriteValue, int, bool) {
@@ -113,13 +179,28 @@ func (s *StateDB) hydrateTransactionVersionedAccount(addr tcommon.Address, obj *
 			s.setError(fmt.Errorf("transaction-versioned account address mismatch: key %s, value %s, writer %d", addr.Hex(), account.Address().Hex(), writer))
 			return nil
 		}
-		obj = s.newStateObject(addr, account)
-		obj.accountProto = envelope.AccountProto
-		obj.accountProtoLoaded = true
-		obj.accountKVRoot = envelope.AccountKVRoot
-		obj.accountKVGeneration = envelope.AccountKVGeneration
-		obj.codeHash = envelope.CodeHash
-		obj.dirtySet = s.dirtyObjects
+		if obj != nil && (obj.dirty || len(obj.kvDirty) > 0 || len(obj.dirtyStorage) > 0 || obj.contractMetaDirty) {
+			if !obj.accountDirty {
+				obj.account = account
+				obj.accountProto = envelope.AccountProto
+				obj.accountProtoLoaded = true
+			}
+			obj.accountKVRoot = envelope.AccountKVRoot
+			if !obj.accountKVGenerationDirty {
+				obj.accountKVGeneration = envelope.AccountKVGeneration
+			}
+			if !obj.codeDirty {
+				obj.codeHash = envelope.CodeHash
+			}
+		} else {
+			obj = s.newStateObject(addr, account)
+			obj.accountProto = envelope.AccountProto
+			obj.accountProtoLoaded = true
+			obj.accountKVRoot = envelope.AccountKVRoot
+			obj.accountKVGeneration = envelope.AccountKVGeneration
+			obj.codeHash = envelope.CodeHash
+			obj.dirtySet = s.dirtyObjects
+		}
 	}
 
 	// A later existence tombstone dominates both the durable base and a prior
@@ -143,57 +224,61 @@ func (s *StateDB) hydrateTransactionVersionedAccount(addr tcommon.Address, obj *
 	clearCleanSplitDomainCaches(obj)
 
 	overlaid := false
-	for _, field := range [...]TransactionAccountField{
-		TransactionAccountFieldAccountType,
-		TransactionAccountFieldBalance,
-		TransactionAccountFieldAllowance,
-		TransactionAccountFieldLatestWithdrawTime,
-		TransactionAccountFieldNetUsage,
-		TransactionAccountFieldLatestOperationTime,
-		TransactionAccountFieldLatestConsumeTime,
-		TransactionAccountFieldFreeNetUsage,
-		TransactionAccountFieldLatestConsumeFreeTime,
-		TransactionAccountFieldNetWindow,
-	} {
-		value, writer, ok := s.readTransactionVersionedValue(TransactionAccessKey{
-			Kind: TransactionAccessAccountField, Address: addr, AccountField: field,
-		})
-		if !ok || writer <= fullWriter || !value.Exists || len(value.Value) < 8 {
-			continue
-		}
-		amount := int64(binary.BigEndian.Uint64(value.Value[:8]))
-		switch field {
-		case TransactionAccountFieldAccountType:
-			obj.account.SetAccountType(corepb.AccountType(amount))
-		case TransactionAccountFieldBalance:
-			obj.account.SetBalance(amount)
-		case TransactionAccountFieldAllowance:
-			obj.account.SetAllowance(amount)
-		case TransactionAccountFieldLatestWithdrawTime:
-			obj.account.SetLatestWithdrawTime(amount)
-		case TransactionAccountFieldNetUsage:
-			obj.account.SetNetUsage(amount)
-		case TransactionAccountFieldLatestOperationTime:
-			obj.account.SetLatestOperationTime(amount)
-		case TransactionAccountFieldLatestConsumeTime:
-			obj.account.SetLatestConsumeTime(amount)
-		case TransactionAccountFieldFreeNetUsage:
-			obj.account.SetFreeNetUsage(amount)
-		case TransactionAccountFieldLatestConsumeFreeTime:
-			obj.account.SetLatestConsumeFreeTime(amount)
-		case TransactionAccountFieldNetWindow:
-			if len(value.Value) != 9 {
+	if !obj.accountDirty {
+		for _, field := range [...]TransactionAccountField{
+			TransactionAccountFieldAccountType,
+			TransactionAccountFieldBalance,
+			TransactionAccountFieldAllowance,
+			TransactionAccountFieldLatestWithdrawTime,
+			TransactionAccountFieldNetUsage,
+			TransactionAccountFieldLatestOperationTime,
+			TransactionAccountFieldLatestConsumeTime,
+			TransactionAccountFieldFreeNetUsage,
+			TransactionAccountFieldLatestConsumeFreeTime,
+			TransactionAccountFieldNetWindow,
+		} {
+			value, writer, ok := s.readTransactionVersionedValue(TransactionAccessKey{
+				Kind: TransactionAccessAccountField, Address: addr, AccountField: field,
+			})
+			if !ok || writer <= fullWriter || !value.Exists || len(value.Value) < 8 {
 				continue
 			}
-			obj.account.SetNetWindow(amount, value.Value[8] == 1)
+			amount := int64(binary.BigEndian.Uint64(value.Value[:8]))
+			switch field {
+			case TransactionAccountFieldAccountType:
+				obj.account.SetAccountType(corepb.AccountType(amount))
+			case TransactionAccountFieldBalance:
+				obj.account.SetBalance(amount)
+			case TransactionAccountFieldAllowance:
+				obj.account.SetAllowance(amount)
+			case TransactionAccountFieldLatestWithdrawTime:
+				obj.account.SetLatestWithdrawTime(amount)
+			case TransactionAccountFieldNetUsage:
+				obj.account.SetNetUsage(amount)
+			case TransactionAccountFieldLatestOperationTime:
+				obj.account.SetLatestOperationTime(amount)
+			case TransactionAccountFieldLatestConsumeTime:
+				obj.account.SetLatestConsumeTime(amount)
+			case TransactionAccountFieldFreeNetUsage:
+				obj.account.SetFreeNetUsage(amount)
+			case TransactionAccountFieldLatestConsumeFreeTime:
+				obj.account.SetLatestConsumeFreeTime(amount)
+			case TransactionAccountFieldNetWindow:
+				if len(value.Value) != 9 {
+					continue
+				}
+				obj.account.SetNetWindow(amount, value.Value[8] == 1)
+			}
+			overlaid = true
 		}
-		overlaid = true
 	}
-	if value, writer, ok := s.readTransactionVersionedValue(TransactionAccessKey{
-		Kind: TransactionAccessAccountKVGeneration, Address: addr,
-	}); ok && writer > fullWriter && value.Exists && len(value.Value) == 8 {
-		obj.accountKVGeneration = binary.BigEndian.Uint64(value.Value)
-		overlaid = true
+	if !obj.accountKVGenerationDirty {
+		if value, writer, ok := s.readTransactionVersionedValue(TransactionAccessKey{
+			Kind: TransactionAccessAccountKVGeneration, Address: addr,
+		}); ok && writer > fullWriter && value.Exists && len(value.Value) == 8 {
+			obj.accountKVGeneration = binary.BigEndian.Uint64(value.Value)
+			overlaid = true
+		}
 	}
 	if overlaid {
 		obj.invalidateAccountProto()
@@ -350,14 +435,30 @@ func (s *StateDB) overlayTransactionVersionedAccountKVEntries(owner tcommon.Addr
 		if len(prefix) != 0 {
 			return
 		}
-		// UnfrozenV2 entries use 8-byte big-endian uint64 sequences starting at 0
-		// (or maxExisting64+1 when appending after existing/withdrawn sequences).
+		// Compute the highest surviving 8-byte sequence AFTER versioned
+		// tombstones so sparse delete+append (e.g. {5, 9} -> delete 9 ->
+		// append 6) is discovered alongside 0-based and previous-max+1 appends.
+		var (
+			maxSurviving64 uint64
+			hasSurviving64 bool
+		)
+		for k := range entries {
+			if len(k) == 8 {
+				seq := binary.BigEndian.Uint64([]byte(k))
+				if !hasSurviving64 || seq > maxSurviving64 {
+					maxSurviving64 = seq
+					hasSurviving64 = true
+				}
+			}
+		}
+		// UnfrozenV2 entries use 8-byte big-endian uint64 sequences starting at 0,
+		// maxSurviving64+1, or maxExisting64+1.
 		probeRange := func(start uint64) {
 			for step := uint64(0); step < 64; step++ {
-				seq := start + step
-				if seq < start {
+				if step > math.MaxUint64-start {
 					break
 				}
+				seq := start + step
 				key := accountUnfrozenV2Key(seq)
 				kStr := string(key)
 				if _, already := entries[kStr]; already {
@@ -374,7 +475,10 @@ func (s *StateDB) overlayTransactionVersionedAccountKVEntries(owner tcommon.Addr
 			}
 		}
 		probeRange(0)
-		if hasExisting64 {
+		if hasSurviving64 && maxSurviving64 < math.MaxUint64 {
+			probeRange(maxSurviving64 + 1)
+		}
+		if hasExisting64 && maxExisting64 < math.MaxUint64 && (!hasSurviving64 || maxExisting64 != maxSurviving64) {
 			probeRange(maxExisting64 + 1)
 		}
 	case kvdomains.AccountFrozenV2Aux:

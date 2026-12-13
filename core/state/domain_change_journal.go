@@ -283,6 +283,7 @@ type storageDomainJournalTouch struct {
 	prev               tcommon.Hash
 	prevRaw            []byte
 	prevExist          bool
+	prevDirty          bool
 	usePrevRaw         bool
 	needDurablePrevRaw bool
 }
@@ -723,8 +724,9 @@ func (s *StateDB) collectStorageOverlayClearTouch(scratch *domainChangeCollectSc
 		prevLoaded = true
 	)
 	st, sameTx := scratch.storages[storageDomainTouchKey{addr: e.address, slot: e.key}]
+	priorAtTxStart := !sameTx || st.prevDirty
 	if existing, exists := findKVDomainTouch(scratch, e.address, mk); exists {
-		if !existing.fromOverlayClear || sameTx {
+		if !existing.fromOverlayClear || !priorAtTxStart {
 			return
 		}
 	}
@@ -761,7 +763,7 @@ func (s *StateDB) collectStorageOverlayClearTouch(scratch *domainChangeCollectSc
 		prevLoaded:        prevLoaded,
 		allowMissingDirty: true,
 		fromOverlayClear:  true,
-	}, !sameTx)
+	}, priorAtTxStart)
 }
 
 func (s *StateDB) collectJournalEntryTouch(scratch *domainChangeCollectScratch, entry journalChange) {
@@ -797,6 +799,11 @@ func (s *StateDB) collectJournalEntryTouch(scratch *domainChangeCollectScratch, 
 			usePrevRaw         bool
 			needDurablePrevRaw bool
 		)
+		if e.hasPrevRaw {
+			usePrevRaw = true
+			prevExist = e.prevRawExists
+			prevRaw = e.prevRaw
+		}
 		// If an earlier physical ContractStorage write or storageOverlayClearChange
 		// in this same transaction touched the same 32-byte legacy row, inherit
 		// that exact raw transaction-start before-image (preserving non-32B and
@@ -806,6 +813,7 @@ func (s *StateDB) collectJournalEntryTouch(scratch *domainChangeCollectScratch, 
 				mk := kvCompositeHashKeyString(kvdomains.ContractStorage, rowKey)
 				if kvTouch, hadKV := findKVDomainTouch(scratch, e.address, mk); hadKV {
 					usePrevRaw = true
+					needDurablePrevRaw = false
 					if kvTouch.prevLoaded {
 						prevExist = kvTouch.prevExist
 						prevRaw = kvTouch.prev
@@ -821,6 +829,7 @@ func (s *StateDB) collectJournalEntryTouch(scratch *domainChangeCollectScratch, 
 			prev:               prevHash,
 			prevRaw:            prevRaw,
 			prevExist:          prevExist,
+			prevDirty:          e.prevDirty,
 			usePrevRaw:         usePrevRaw,
 			needDurablePrevRaw: needDurablePrevRaw,
 		}

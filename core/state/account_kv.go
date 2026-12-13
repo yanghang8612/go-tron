@@ -2765,7 +2765,7 @@ func (s *StateDB) setAccountKVResolved(obj *stateObject, domain kvdomains.KVDoma
 	mk := s.kvCompositeKeyString(domain, key)
 	s.recordAccountKVWrite(obj.address, domain, key)
 	if journal {
-		s.journal.append(s.journal.allocKVChange(obj.address, mk, dirty, prevDirty))
+		s.appendAccountKVJournalChange(obj, domain, key, mk, dirty, prevDirty, prevValue, prevExists, prevLoaded)
 	} else if s.changeSet.enabled && !s.changeSet.captureAtCommit {
 		s.domainChangeNoJournalKVs = append(s.domainChangeNoJournalKVs, kvFinalDomainTouch{
 			journalPos: s.journal.length(),
@@ -2786,14 +2786,34 @@ func (s *StateDB) setAccountKVResolved(obj *stateObject, domain kvdomains.KVDoma
 	if domain == kvdomains.SystemShielded {
 		s.shieldedBest = shieldedBestCache{}
 	}
-	if domain == kvdomains.ContractStorage {
+	if domain == kvdomains.ContractStorage || domain == kvdomains.ContractMetadata {
 		s.storageOverlayEpoch++
 	}
 	s.invalidateDerivedKVKeyCache(obj.address, domain, key)
 	obj.setKVDirty(mk, entry)
 	invalidateAccountKVMaterialization(obj, domain)
 	obj.markDirty()
+	if domain == kvdomains.ContractMetadata && len(obj.dirtyStorage) > 0 {
+		s.reconcileDirtyStorageOnLayoutChange(obj)
+	}
 	return nil
+}
+
+func (s *StateDB) appendAccountKVJournalChange(obj *stateObject, domain kvdomains.KVDomain, key []byte, mk string, dirty bool, prevDirty kvEntry, prevValue []byte, prevExists, prevLoaded bool) {
+	if domain == kvdomains.ContractMetadata && bytes.Equal(key, contractMetaKVKey) {
+		change := kvChange{address: obj.address, mapKey: mk, hadEntry: dirty, prevEntry: prevDirty}
+		metaChange := contractMetadataKVChange{kvChange: change, prevMetaDirty: obj.contractMetaDirty}
+		if obj.contractMetaDirty && !dirty && obj.contractMeta != nil {
+			if prevLoaded && prevExists && len(prevValue) > 0 {
+				metaChange.prevMetaBytes = bytes.Clone(prevValue)
+			} else {
+				metaChange.prevMetaFallback = proto.Clone(obj.contractMeta).(*contractpb.SmartContract)
+			}
+		}
+		s.journal.append(metaChange)
+		return
+	}
+	s.journal.append(s.journal.allocKVChange(obj.address, mk, dirty, prevDirty))
 }
 
 func (s *StateDB) stageAccountKVCommit(obj *stateObject, domain kvdomains.KVDomain, key, value []byte, deleted bool) (bool, error) {
@@ -2893,7 +2913,7 @@ func (s *StateDB) stageAccountKVCommitWithPrev(obj *stateObject, domain kvdomain
 	if domain == kvdomains.SystemShielded {
 		s.shieldedBest = shieldedBestCache{}
 	}
-	if domain == kvdomains.ContractStorage {
+	if domain == kvdomains.ContractStorage || domain == kvdomains.ContractMetadata {
 		s.storageOverlayEpoch++
 	}
 	s.invalidateDerivedKVKeyCache(obj.address, domain, key)
@@ -2916,7 +2936,11 @@ func (s *StateDB) DeleteAccountKV(owner tcommon.Address, domain kvdomains.KVDoma
 	return s.deleteAccountKVForObjectWithPrev(obj, domain, key, nil, false, false)
 }
 
-func (s *StateDB) deleteAccountKVForObjectWithPrev(obj *stateObject, domain kvdomains.KVDomain, key, prevValue []byte, prevExists, prevLoaded bool) (err error) {
+func (s *StateDB) deleteAccountKVForObjectWithPrev(obj *stateObject, domain kvdomains.KVDomain, key, prevValue []byte, prevExists, prevLoaded bool) error {
+	return s.deleteAccountKVForObjectWithPrevOpts(obj, domain, key, prevValue, prevExists, prevLoaded, true)
+}
+
+func (s *StateDB) deleteAccountKVForObjectWithPrevOpts(obj *stateObject, domain kvdomains.KVDomain, key, prevValue []byte, prevExists, prevLoaded, reconcileLogical bool) (err error) {
 	owner := obj.address
 	defer func() {
 		if err != nil && s.Error() == nil {
@@ -2964,7 +2988,7 @@ func (s *StateDB) deleteAccountKVForObjectWithPrev(obj *stateObject, domain kvdo
 			}
 		}
 	}
-	if domain == kvdomains.ContractStorage && len(obj.dirtyStorage) > 0 {
+	if reconcileLogical && domain == kvdomains.ContractStorage && len(obj.dirtyStorage) > 0 {
 		s.reconcileConflictingDirtyStorageForPhysicalKey(obj, domain, key)
 	}
 	if noopDelete {
@@ -2972,7 +2996,7 @@ func (s *StateDB) deleteAccountKVForObjectWithPrev(obj *stateObject, domain kvdo
 	}
 	mk := s.kvCompositeKeyString(domain, key)
 	s.recordAccountKVWrite(owner, domain, key)
-	s.journal.append(s.journal.allocKVChange(owner, mk, dirty, prevDirty))
+	s.appendAccountKVJournalChange(obj, domain, key, mk, dirty, prevDirty, prevValue, prevExists, prevLoaded)
 	entry := s.newKVEntry(nil, true)
 	if dirty {
 		entry.inheritPrev(prevDirty)
@@ -2982,7 +3006,7 @@ func (s *StateDB) deleteAccountKVForObjectWithPrev(obj *stateObject, domain kvdo
 	if domain == kvdomains.SystemShielded {
 		s.shieldedBest = shieldedBestCache{}
 	}
-	if domain == kvdomains.ContractStorage {
+	if domain == kvdomains.ContractStorage || domain == kvdomains.ContractMetadata {
 		s.storageOverlayEpoch++
 	}
 	s.invalidateDerivedKVKeyCache(owner, domain, key)
@@ -2993,6 +3017,9 @@ func (s *StateDB) deleteAccountKVForObjectWithPrev(obj *stateObject, domain kvdo
 	obj.setKVDirty(mk, entry)
 	invalidateAccountKVMaterialization(obj, domain)
 	obj.markDirty()
+	if domain == kvdomains.ContractMetadata && len(obj.dirtyStorage) > 0 {
+		s.reconcileDirtyStorageOnLayoutChange(obj)
+	}
 	return nil
 }
 
@@ -3106,7 +3133,6 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 	obj.accountKVRoot = EmptyKVRoot
 	obj.accountKVGeneration++
 	s.storageOverlayEpoch++
-	s.storageTxEpoch++
 	clearAccountResourceRawCache(obj)
 	clearAccountFrozenBandwidthCache(obj)
 	if obj.account != nil {

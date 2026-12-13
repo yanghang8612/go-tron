@@ -153,6 +153,20 @@ func (s *stateObject) invalidateStorageKeyLayout() {
 	s.storageKeyLayoutCached = false
 	s.storageLayoutFromMeta = false
 	s.storageLayoutTrxHashLen = 0
+	// Clean logical storage observations depend on the active contract metadata
+	// layout (TrxHash / Version). Drop non-dirty slots so a temporary layout
+	// transition or rollback cannot leak stale observations across layouts.
+	if len(s.storage) > 0 {
+		if len(s.dirtyStorage) == 0 {
+			clear(s.storage)
+		} else {
+			for slot := range s.storage {
+				if _, dirty := s.dirtyStorage[slot]; !dirty {
+					delete(s.storage, slot)
+				}
+			}
+		}
+	}
 }
 
 func storageRowKeyFromFlatLatest(latest accountKVLatestGenerationReader, addr tcommon.Address, generation uint64, key tcommon.Hash) (tcommon.Hash, error) {

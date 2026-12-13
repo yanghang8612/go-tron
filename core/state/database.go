@@ -86,7 +86,7 @@ func NewDatabaseWithConfig(diskdb ethdb.Database, cfg DatabaseConfig) *Database 
 		} else if cacheBytes < 0 {
 			cacheBytes = 0
 		}
-		storagePreimages = newStoragePreimageCache(cacheBytes)
+		storagePreimages = newStoragePreimageCacheForDisk(diskdb, cacheBytes)
 	}
 	db := &Database{
 		disk:             diskdb,

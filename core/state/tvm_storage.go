@@ -20,15 +20,18 @@ type TVMStorage struct {
 }
 
 type storageOwnerKey struct {
-	address tcommon.Address
-	row     tcommon.Hash
+	address    tcommon.Address
+	generation uint64
+	txEpoch    uint64
+	row        tcommon.Hash
 }
 
 type tvmStorageSlotKey struct {
-	address  tcommon.Address
-	addrHash tcommon.Hash
-	slot     tcommon.Hash
-	hashSlot bool
+	address    tcommon.Address
+	generation uint64
+	addrHash   tcommon.Hash
+	slot       tcommon.Hash
+	hashSlot   bool
 }
 
 type tvmStorageSlot struct {
@@ -103,9 +106,14 @@ func (v *TVMStorage) syncOverlayEpoch(s *StateDB) {
 // and whether java-tron's storage alias guard requires OUT_OF_TIME.
 func (v *TVMStorage) Read(s *StateDB, addr tcommon.Address, slot tcommon.Hash) (tcommon.Hash, bool, bool, error) {
 	s.recordObservedStorageSlot(addr, slot)
+	obj := s.getStateObject(addr)
+	var gen uint64
+	if obj != nil {
+		gen = obj.accountKVGeneration
+	}
 	if !v.Optimize {
 		legacy := s.storageRowKey(addr, slot)
-		ownerKey := storageOwnerKey{address: addr, row: legacy}
+		ownerKey := storageOwnerKey{address: addr, generation: gen, txEpoch: s.storageTxEpoch, row: legacy}
 		owner, owned := v.owners[ownerKey]
 		if owned && owner != slot {
 			return tcommon.Hash{}, false, true, nil
@@ -117,7 +125,7 @@ func (v *TVMStorage) Read(s *StateDB, addr tcommon.Address, slot tcommon.Hash) (
 
 	v.syncOverlayEpoch(s)
 	addrHash, prefix, hashSlot := s.resolveStorageLayout(addr)
-	slotKey := tvmStorageSlotKey{address: addr, addrHash: addrHash, slot: slot, hashSlot: hashSlot}
+	slotKey := tvmStorageSlotKey{address: addr, generation: gen, addrHash: addrHash, slot: slot, hashSlot: hashSlot}
 	prevCached, hadPrevCached := v.slots[slotKey]
 	if hadPrevCached && prevCached.validEpoch == v.validEpoch {
 		return prevCached.value, prevCached.exists, false, nil
@@ -126,13 +134,12 @@ func (v *TVMStorage) Read(s *StateDB, addr tcommon.Address, slot tcommon.Hash) (
 	prevLegacyFound := prevTxAligned && prevCached.legacyFound
 	prevTxWritten := prevTxAligned && prevCached.txWritten
 	legacy := storageRowKeyWithLayout(slot, prefix, hashSlot)
-	ownerKey := storageOwnerKey{address: addr, row: legacy}
+	ownerKey := storageOwnerKey{address: addr, generation: gen, txEpoch: s.storageTxEpoch, row: legacy}
 	owner, owned := v.owners[ownerKey]
 	taken := owned && owner != slot
 
 	var newKey [OptimizedStorageRowKeyLength]byte
 	appendOptimizedStorageRowKeyWithAddrHash(newKey[:0], addrHash, slot)
-	obj := s.getStateObject(addr)
 	// Resolve an authoritative local logical write (SetState / obj.dirtyStorage)
 	// BEFORE checking durable rows or running Proposal 99 migration so a read
 	// can never destroy a newer logical write or expose stale durable bytes.
@@ -221,7 +228,7 @@ func (v *TVMStorage) Read(s *StateDB, addr tcommon.Address, slot tcommon.Hash) (
 		// Java leaves the underlying legacy row intact until root repository
 		// commit. Preserve that evidence after a journaled migration staged
 		// earlier in this execution removed the row from our dirty overlay.
-		ownerSlot := v.slots[tvmStorageSlotKey{address: addr, addrHash: addrHash, slot: owner, hashSlot: hashSlot}]
+		ownerSlot := v.slots[tvmStorageSlotKey{address: addr, generation: gen, addrHash: addrHash, slot: owner, hashSlot: hashSlot}]
 		if ownerSlot.legacyFound && ownerSlot.txEpoch == s.storageTxEpoch {
 			return tcommon.Hash{}, false, true, nil
 		}
@@ -283,8 +290,13 @@ func (v *TVMStorage) Write(s *StateDB, addr tcommon.Address, slot, value tcommon
 		return nil
 	}
 	v.syncOverlayEpoch(s)
+	obj := s.getStateObject(addr)
+	var gen uint64
+	if obj != nil {
+		gen = obj.accountKVGeneration
+	}
 	addrHash, prefix, hashSlot := s.resolveStorageLayout(addr)
-	slotKey := tvmStorageSlotKey{address: addr, addrHash: addrHash, slot: slot, hashSlot: hashSlot}
+	slotKey := tvmStorageSlotKey{address: addr, generation: gen, addrHash: addrHash, slot: slot, hashSlot: hashSlot}
 	cached, ok := v.slots[slotKey]
 	cachedValid := ok && cached.validEpoch == v.validEpoch
 	preserveLegacy := cachedValid && cached.preserveLegacy
@@ -300,7 +312,7 @@ func (v *TVMStorage) Write(s *StateDB, addr tcommon.Address, slot, value tcommon
 		legacy = storageRowKeyWithLayout(slot, prefix, hashSlot)
 		appendOptimizedStorageRowKeyWithAddrHash(newKey[:0], addrHash, slot)
 	}
-	v.own(s, storageOwnerKey{address: addr, row: legacy}, slot)
+	v.own(s, storageOwnerKey{address: addr, generation: gen, txEpoch: s.storageTxEpoch, row: legacy}, slot)
 	if err := writeOptimizedStorage(s, addr, slot, newKey[:], legacy, value, preserveLegacy); err != nil {
 		return err
 	}

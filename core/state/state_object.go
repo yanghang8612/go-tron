@@ -82,11 +82,15 @@ const maxDatabaseStateObjectPool = 4096
 // same flat-latest row again. loaded distinguishes a known absent row from the
 // fallback entries produced by direct stateObject tests/helpers.
 type storageOrigin struct {
-	value  tcommon.Hash
-	exists bool
-	loaded bool
-	// Only semantic-zero rows need a separate physical pre-image. Nonzero
-	// SSTORE reuses its already loaded hash without another source lookup.
+	value              tcommon.Hash
+	exists             bool
+	loaded             bool
+	reconciledOpt      bool
+	reconciledAddrHash tcommon.Hash
+	rowKey             tcommon.Hash
+	hasRowKey          bool
+	// Noncanonical-width (1..31B nonzero) and semantic-zero rows retain their
+	// exact physical pre-image so MuHash removal matches persisted bytes.
 	physical *storagePhysicalBefore
 }
 
@@ -107,6 +111,10 @@ type storageSlot struct {
 	// 2 present-empty, 3..34 present zero with length marker-2. This costs
 	// one byte per cached slot and avoids a second read for a known miss.
 	physicalZero uint8
+	// Nonzero physical width provenance: 0 means canonical 32 bytes (or
+	// unknown), 1..31 means the durable legacy row stored the exact big-endian
+	// suffix value[32-physicalNonZeroLen:]. Fits in existing struct padding.
+	physicalNonZeroLen uint8
 }
 
 // stateObject represents an in-memory account with dirty tracking.
