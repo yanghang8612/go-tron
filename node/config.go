@@ -73,8 +73,9 @@ type Config struct {
 	SaveFeaturedInternalTx         bool
 	SaveCancelAllUnfreezeV2Details bool
 
-	// NetworkID matches the value java-tron peers send in HelloMessage. Defaults
-	// to 1 (libp2p default). Mainnet/Nile should override via params.
+	// NetworkID matches the value java-tron peers send in HelloMessage.networkId
+	// (java-tron's p2p.version). Zero is preserved for private/custom chains;
+	// public networks set it via params (11111 = Mainnet, 201910292 = Nile, 1 = Shasta).
 	NetworkID int32
 
 	// PersistentNodeID is a 64-byte random node ID. If empty, the node will

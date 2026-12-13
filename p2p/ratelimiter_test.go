@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"sync"
 	"testing"
 	"time"
 )
@@ -85,4 +86,55 @@ func TestRateLimiter_DefaultRatesMatchJavaTron(t *testing.T) {
 	if rl3.Allow(MsgDisconnect) {
 		t.Fatal("Disconnect: 2nd attempt should be throttled")
 	}
+}
+
+func TestRateLimiter_PbftMsgAndCommitLimits(t *testing.T) {
+	rl := NewRateLimiter()
+
+	// MsgPbftMsg (0x34): 200/s burst accommodates a full 27-SR × 2-phase consensus burst
+	// with ample headroom for relays, then throttles floods.
+	for i := 0; i < 200; i++ {
+		if !rl.Allow(MsgPbftMsg) {
+			t.Fatalf("MsgPbftMsg: attempt %d should be allowed within 200/s burst", i+1)
+		}
+	}
+	if rl.Allow(MsgPbftMsg) {
+		t.Fatal("MsgPbftMsg: 201st attempt in immediate burst should be throttled")
+	}
+
+	// MsgPbftCommitMsg (0x14): 100/s burst accommodates a full 100-block sync batch
+	// without drops, then throttles unauthenticated floods.
+	rlCommit := NewRateLimiter()
+	for i := 0; i < 100; i++ {
+		if !rlCommit.Allow(MsgPbftCommitMsg) {
+			t.Fatalf("MsgPbftCommitMsg: attempt %d should be allowed within 100/s burst", i+1)
+		}
+	}
+	if rlCommit.Allow(MsgPbftCommitMsg) {
+		t.Fatal("MsgPbftCommitMsg: 101st attempt in immediate burst should be throttled")
+	}
+
+	// Both buckets refill cleanly over time.
+	time.Sleep(25 * time.Millisecond)
+	if !rl.Allow(MsgPbftMsg) {
+		t.Fatal("MsgPbftMsg should refill tokens after 25ms @ 200/s")
+	}
+	if !rlCommit.Allow(MsgPbftCommitMsg) {
+		t.Fatal("MsgPbftCommitMsg should refill tokens after 25ms @ 100/s")
+	}
+
+	// Concurrent Allow stress under -race.
+	rlConc := NewRateLimiter()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 64 {
+				rlConc.Allow(MsgPbftMsg)
+				rlConc.Allow(MsgPbftCommitMsg)
+			}
+		}()
+	}
+	wg.Wait()
 }

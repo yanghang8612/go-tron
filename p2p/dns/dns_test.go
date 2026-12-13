@@ -301,3 +301,221 @@ func (c countingTXTResolver) LookupTXT(ctx context.Context, name string) ([]stri
 	c.calls.Add(1)
 	return c.inner.LookupTXT(ctx, name)
 }
+
+func TestTreeStateBoundedAcrossLinkedTreeRotations(t *testing.T) {
+	privRoot, err := ethcrypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootPubB32 := b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&privRoot.PublicKey))
+	rootURL := LinkPrefix + rootPubB32 + "@root.trondisco.test"
+
+	epRoot := &corepb.Endpoint{Address: []byte("198.51.100.1"), Port: 18888, NodeId: make([]byte, 64)}
+	rootNodesRec := makeNodesRecord(t, epRoot)
+	rootNodesHash := EntryHash(rootNodesRec)
+	emptyBranch := BranchPrefix
+	emptyHash := EntryHash(emptyBranch)
+
+	res := make(mockTXTResolver)
+	res[rootNodesHash+".root.trondisco.test"] = []string{rootNodesRec}
+
+	client := NewClient([]string{rootURL}, false, nil)
+	client.resolver = res
+
+	var lastLinkedURL string
+	var lastLinkedPriv *ecdsa.PrivateKey
+	var lastLinkedDomain string
+	var lastLinkedNodesHash string
+	var firstLinkedKey string
+
+	// Simulate 100 successive linked-tree rotations (new signing key + domain each sync).
+	for i := 1; i <= 100; i++ {
+		privChild, err := ethcrypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		childDomain := fmt.Sprintf("child-%d.trondisco.test", i)
+		childPubB32 := b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&privChild.PublicKey))
+		childURL := LinkPrefix + childPubB32 + "@" + childDomain
+		childLink, err := ParseLinkEntry(childURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 {
+			firstLinkedKey = canonicalTreeKey(childLink)
+		}
+
+		epChild := &corepb.Endpoint{
+			Address: []byte(fmt.Sprintf("198.51.100.%d", (i%200)+10)),
+			Port:    int32(19000 + i),
+			NodeId:  make([]byte, 64),
+		}
+		childNodesRec := makeNodesRecord(t, epChild)
+		childNodesHash := EntryHash(childNodesRec)
+		childRoot := makeSignedRootRecord(t, privChild, childNodesHash, emptyHash, int32(i+10))
+
+		res[childDomain] = []string{childRoot}
+		res[childNodesHash+"."+childDomain] = []string{childNodesRec}
+		res[emptyHash+"."+childDomain] = []string{emptyBranch}
+
+		lRootBranch := BranchPrefix + EntryHash(childURL)
+		lRootHash := EntryHash(lRootBranch)
+		rootRec := makeSignedRootRecord(t, privRoot, rootNodesHash, lRootHash, int32(i))
+		res["root.trondisco.test"] = []string{rootRec}
+		res[lRootHash+".root.trondisco.test"] = []string{lRootBranch}
+		res[EntryHash(childURL)+".root.trondisco.test"] = []string{childURL}
+
+		nodes, err := client.SyncTree(context.Background(), rootURL)
+		if err != nil {
+			t.Fatalf("rotation %d SyncTree failed: %v", i, err)
+		}
+		if len(nodes) != 2 {
+			t.Fatalf("rotation %d got %d nodes, want 2", i, len(nodes))
+		}
+
+		client.mu.Lock()
+		stateLen := len(client.treeState)
+		client.mu.Unlock()
+		if stateLen > maxTreeStateEntries {
+			t.Fatalf("rotation %d: len(treeState) = %d exceeds maxTreeStateEntries=%d", i, stateLen, maxTreeStateEntries)
+		}
+
+		lastLinkedURL = childURL
+		lastLinkedPriv = privChild
+		lastLinkedDomain = childDomain
+		lastLinkedNodesHash = childNodesHash
+	}
+
+	client.mu.Lock()
+	finalLen := len(client.treeState)
+	_, hasFirst := client.treeState[firstLinkedKey]
+	staleSnapshotCount := 0
+	for _, st := range client.treeState {
+		if client.syncGen-st.lastSeen >= treeSnapshotRetainGens && (len(st.nodes) > 0 || len(st.links) > 0) {
+			staleSnapshotCount++
+		}
+	}
+	client.mu.Unlock()
+
+	if finalLen > maxTreeStateEntries {
+		t.Fatalf("final len(treeState) = %d, want <= %d", finalLen, maxTreeStateEntries)
+	}
+	if hasFirst {
+		t.Fatal("expected earliest rotated linked tree to be evicted from treeState")
+	}
+	if staleSnapshotCount != 0 {
+		t.Fatalf("found %d stale treeState entries still retaining nodes/links payloads", staleSnapshotCount)
+	}
+
+	// Active root and active linked tree must still enforce sequence rollback protection.
+	res["root.trondisco.test"] = []string{makeSignedRootRecord(t, privRoot, rootNodesHash, emptyHash, 99)}
+	if _, err := client.SyncTree(context.Background(), rootURL); err == nil {
+		t.Fatal("expected rollback rejection on active root tree")
+	}
+	res[lastLinkedDomain] = []string{makeSignedRootRecord(t, lastLinkedPriv, lastLinkedNodesHash, emptyHash, 109)}
+	if _, err := client.SyncTree(context.Background(), lastLinkedURL); err == nil {
+		t.Fatal("expected rollback rejection on active linked tree")
+	}
+}
+
+func TestWalkSubtreeTruncationDoesNotFreezeIncompleteSnapshot(t *testing.T) {
+	priv, err := ethcrypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := "large.trondisco.test"
+	pubB32 := b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&priv.PublicKey))
+	treeURL := LinkPrefix + pubB32 + "@" + domain
+
+	resMap := make(mockTXTResolver)
+	emptyBranch := BranchPrefix
+	emptyHash := EntryHash(emptyBranch)
+	resMap[emptyHash+"."+domain] = []string{emptyBranch}
+
+	// Build a tree with more than maxSubtreeVisits (1024) entries:
+	// 1 top branch -> 65 mid branches -> 17 leaf NodesEntries each = 1 + 65 + 1105 = 1171 entries > 1024.
+	var midHashes []string
+	leafCounter := 0
+	for m := 0; m < 65; m++ {
+		var leafHashes []string
+		for l := 0; l < 17; l++ {
+			leafCounter++
+			ep := &corepb.Endpoint{
+				Address: []byte(fmt.Sprintf("198.51.%d.%d", (leafCounter/250)+1, (leafCounter%250)+1)),
+				Port:    18888,
+				NodeId:  make([]byte, 64),
+			}
+			rec := makeNodesRecord(t, ep)
+			h := EntryHash(rec)
+			resMap[h+"."+domain] = []string{rec}
+			leafHashes = append(leafHashes, h)
+		}
+		midRec := BranchPrefix + strings.Join(leafHashes, ",")
+		midHash := EntryHash(midRec)
+		resMap[midHash+"."+domain] = []string{midRec}
+		midHashes = append(midHashes, midHash)
+	}
+	topRec := BranchPrefix + strings.Join(midHashes, ",")
+	topHash := EntryHash(topRec)
+	resMap[topHash+"."+domain] = []string{topRec}
+
+	rootSeq5 := makeSignedRootRecord(t, priv, topHash, emptyHash, 5)
+	resMap[domain] = []string{rootSeq5}
+
+	var calls atomic.Int32
+	client := NewClient([]string{treeURL}, false, nil)
+	client.resolver = countingTXTResolver{inner: resMap, calls: &calls}
+
+	// First sync hits maxSubtreeVisits truncation: still returns collected nodes,
+	// but marks treeState entry incomplete rather than caching it as complete.
+	nodes1, err := client.SyncTree(context.Background(), treeURL)
+	if err != nil {
+		t.Fatalf("first SyncTree failed: %v", err)
+	}
+	if len(nodes1) == 0 {
+		t.Fatal("expected partial collected nodes to be returned for immediate use")
+	}
+	link, _ := ParseLinkEntry(treeURL)
+	canonKey := canonicalTreeKey(link)
+
+	client.mu.Lock()
+	st, ok := client.treeState[canonKey]
+	client.mu.Unlock()
+	if !ok {
+		t.Fatal("expected treeState entry to track root.Seq")
+	}
+	if !st.incomplete {
+		t.Fatal("expected truncated treeState entry to be marked incomplete")
+	}
+	if st.seq != 5 {
+		t.Fatalf("treeState seq = %d, want 5", st.seq)
+	}
+	if len(st.nodes) != 0 {
+		t.Fatalf("truncated treeState should not retain cached nodes, got %d", len(st.nodes))
+	}
+
+	// Clear entry cache so we can verify a second sync at the same seq=5 actually
+	// re-walks the subtree instead of short-circuiting on cachedTreeSnapshot.
+	client.mu.Lock()
+	client.cache = make(map[string]Entry)
+	client.mu.Unlock()
+	beforeCalls := calls.Load()
+
+	nodes2, err := client.SyncTree(context.Background(), treeURL)
+	if err != nil {
+		t.Fatalf("second SyncTree failed: %v", err)
+	}
+	if len(nodes2) == 0 {
+		t.Fatal("expected second SyncTree to collect nodes on retry")
+	}
+	// A cached complete snapshot would have done only 1 LookupTXT (for the root).
+	if gotDelta := calls.Load() - beforeCalls; gotDelta <= 2 {
+		t.Fatalf("second SyncTree short-circuited on truncated snapshot (only %d LookupTXT calls)", gotDelta)
+	}
+
+	// Rollback protection must still reject seq 4 < seq 5 even when seq 5 was truncated.
+	resMap[domain] = []string{makeSignedRootRecord(t, priv, topHash, emptyHash, 4)}
+	if _, err := client.SyncTree(context.Background(), treeURL); err == nil {
+		t.Fatal("expected rollback rejection after truncated seq=5")
+	}
+}

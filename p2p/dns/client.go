@@ -16,14 +16,16 @@ import (
 var log = gtronlog.NewModule("p2p/dns")
 
 const (
-	defaultSyncDelay     = 5 * time.Second
-	defaultSyncInterval  = time.Hour
-	defaultLookupTimeout = 5 * time.Second
-	maxEntryCacheSize    = 2000
-	maxSubtreeVisits     = 1024
-	subtreeConcurrency   = 8
-	maxTreeDepth         = 4
-	maxTreesPerSync      = 32
+	defaultSyncDelay       = 5 * time.Second
+	defaultSyncInterval    = time.Hour
+	defaultLookupTimeout   = 5 * time.Second
+	maxEntryCacheSize      = 2000
+	maxSubtreeVisits       = 1024
+	subtreeConcurrency     = 8
+	maxTreeDepth           = 4
+	maxTreesPerSync        = 32
+	maxTreeStateEntries    = 64 // bounds retained treeState keys across linked-tree rotations
+	treeSnapshotRetainGens = 2  // drop cached node/link payloads for trees unseen for >= 2 syncs
 )
 
 // TXTResolver abstracts DNS TXT lookups for hermetic unit testing.
@@ -40,9 +42,11 @@ func (n netTXTResolver) LookupTXT(ctx context.Context, name string) ([]string, e
 }
 
 type cachedTreeSnapshot struct {
-	seq   int32
-	nodes []DNSNode
-	links []*LinkEntry
+	seq        int32
+	nodes      []DNSNode
+	links      []*LinkEntry
+	incomplete bool
+	lastSeen   uint64
 }
 
 // Client synchronizes EIP-1459 TRON node discovery DNS trees.
@@ -58,6 +62,7 @@ type Client struct {
 	mu        sync.Mutex
 	cache     map[string]Entry
 	treeState map[string]cachedTreeSnapshot
+	syncGen   uint64
 
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -142,6 +147,51 @@ func (c *Client) syncLoop() {
 	}
 }
 
+func (c *Client) nextSyncGen() uint64 {
+	c.mu.Lock()
+	c.syncGen++
+	gen := c.syncGen
+	c.mu.Unlock()
+	return gen
+}
+
+func (c *Client) pruneTreeState(currentGen uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.treeState) == 0 {
+		return
+	}
+	for k, st := range c.treeState {
+		if currentGen > st.lastSeen && currentGen-st.lastSeen >= treeSnapshotRetainGens {
+			if len(st.nodes) > 0 || len(st.links) > 0 || !st.incomplete {
+				st.nodes = nil
+				st.links = nil
+				st.incomplete = true
+				c.treeState[k] = st
+			}
+		}
+	}
+	for len(c.treeState) > maxTreeStateEntries {
+		c.evictOldestTreeStateLocked()
+	}
+}
+
+func (c *Client) evictOldestTreeStateLocked() {
+	var oldestKey string
+	var oldestGen uint64
+	first := true
+	for k, st := range c.treeState {
+		if first || st.lastSeen < oldestGen || (st.lastSeen == oldestGen && k < oldestKey) {
+			oldestKey = k
+			oldestGen = st.lastSeen
+			first = false
+		}
+	}
+	if !first {
+		delete(c.treeState, oldestKey)
+	}
+}
+
 func (c *Client) syncOnce() {
 	seen := make(map[string]struct{})
 	var addrs []string
@@ -149,12 +199,14 @@ func (c *Client) syncOnce() {
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
+	gen := c.nextSyncGen()
+	anySuccess := false
 	for _, url := range c.treeURLs {
 		if baseCtx.Err() != nil {
 			return
 		}
 		ctx, cancel := context.WithTimeout(baseCtx, 30*time.Second)
-		nodes, err := c.SyncTree(ctx, url)
+		nodes, err := c.syncTreeWithGen(ctx, url, gen)
 		cancel()
 		if baseCtx.Err() != nil {
 			return
@@ -163,6 +215,7 @@ func (c *Client) syncOnce() {
 			log.Debug("DNS tree sync failed", "url", url, "err", err)
 			continue
 		}
+		anySuccess = true
 		log.Info("DNS tree sync complete", "url", url, "nodes", len(nodes))
 		for _, n := range nodes {
 			addr := n.Addr(c.enableIPv6)
@@ -178,6 +231,9 @@ func (c *Client) syncOnce() {
 	}
 	if baseCtx.Err() != nil {
 		return
+	}
+	if anySuccess {
+		c.pruneTreeState(gen)
 	}
 	if len(addrs) > 0 && c.onNodes != nil {
 		c.onNodes(addrs)
@@ -197,16 +253,26 @@ func (c *Client) SyncTree(ctx context.Context, treeURL string) ([]DNSNode, error
 	if c == nil {
 		return nil, nil
 	}
+	gen := c.nextSyncGen()
+	out, err := c.syncTreeWithGen(ctx, treeURL, gen)
+	if err != nil {
+		return nil, err
+	}
+	c.pruneTreeState(gen)
+	return out, nil
+}
+
+func (c *Client) syncTreeWithGen(ctx context.Context, treeURL string, gen uint64) ([]DNSNode, error) {
 	var out []DNSNode
 	seenAddr := make(map[string]struct{})
 	seenTrees := make(map[string]struct{})
-	if err := c.syncTreeRecursive(ctx, treeURL, 0, seenTrees, seenAddr, &out); err != nil {
+	if err := c.syncTreeRecursive(ctx, treeURL, 0, gen, seenTrees, seenAddr, &out); err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth int, seenTrees, seenAddr map[string]struct{}, out *[]DNSNode) error {
+func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth int, gen uint64, seenTrees, seenAddr map[string]struct{}, out *[]DNSNode) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -230,12 +296,16 @@ func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth in
 
 	c.mu.Lock()
 	prev, havePrev := c.treeState[canonKey]
+	if havePrev && root.Seq == prev.seq && !prev.incomplete {
+		prev.lastSeen = gen
+		c.treeState[canonKey] = prev
+	}
 	c.mu.Unlock()
 	if havePrev {
 		if root.Seq < prev.seq {
 			return fmt.Errorf("dns: root seq rollback at %q: got %d < last %d", link.Domain, root.Seq, prev.seq)
 		}
-		if root.Seq == prev.seq {
+		if root.Seq == prev.seq && !prev.incomplete {
 			for _, n := range prev.nodes {
 				addr := n.Addr(c.enableIPv6)
 				if addr == "" {
@@ -250,13 +320,13 @@ func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth in
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				_ = c.syncTreeRecursive(ctx, linked.URL, depth+1, seenTrees, seenAddr, out)
+				_ = c.syncTreeRecursive(ctx, linked.URL, depth+1, gen, seenTrees, seenAddr, out)
 			}
 			return nil
 		}
 	}
 
-	nodes, _, err := c.walkSubtree(ctx, link.Domain, root.ERoot, false)
+	nodes, _, nodesTruncated, err := c.walkSubtree(ctx, link.Domain, root.ERoot, false)
 	if err != nil {
 		return err
 	}
@@ -271,18 +341,46 @@ func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth in
 		}
 	}
 
-	_, links, err := c.walkSubtree(ctx, link.Domain, root.LRoot, true)
+	_, links, linksTruncated, err := c.walkSubtree(ctx, link.Domain, root.LRoot, true)
 	if err != nil {
 		return err
+	}
+	truncated := nodesTruncated || linksTruncated
+	if truncated {
+		log.Warn("DNS subtree walk truncated at visit limit",
+			"domain", link.Domain, "seq", root.Seq, "limit", maxSubtreeVisits)
 	}
 	c.mu.Lock()
 	if c.treeState == nil {
 		c.treeState = make(map[string]cachedTreeSnapshot)
 	}
-	c.treeState[canonKey] = cachedTreeSnapshot{
-		seq:   root.Seq,
-		nodes: append([]DNSNode(nil), nodes...),
-		links: append([]*LinkEntry(nil), links...),
+	existing, hadExisting := c.treeState[canonKey]
+	if !hadExisting && len(c.treeState) >= maxTreeStateEntries {
+		c.evictOldestTreeStateLocked()
+	}
+	switch {
+	case hadExisting && existing.seq > root.Seq:
+		existing.lastSeen = gen
+		c.treeState[canonKey] = existing
+	case hadExisting && existing.seq == root.Seq && !existing.incomplete && truncated:
+		existing.lastSeen = gen
+		c.treeState[canonKey] = existing
+	case truncated:
+		// Track root.Seq for rollback protection without freezing a truncated
+		// snapshot as complete on subsequent refreshes.
+		c.treeState[canonKey] = cachedTreeSnapshot{
+			seq:        root.Seq,
+			incomplete: true,
+			lastSeen:   gen,
+		}
+	default:
+		c.treeState[canonKey] = cachedTreeSnapshot{
+			seq:        root.Seq,
+			nodes:      append([]DNSNode(nil), nodes...),
+			links:      append([]*LinkEntry(nil), links...),
+			incomplete: false,
+			lastSeen:   gen,
+		}
 	}
 	c.mu.Unlock()
 
@@ -290,7 +388,7 @@ func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth in
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		_ = c.syncTreeRecursive(ctx, linked.URL, depth+1, seenTrees, seenAddr, out)
+		_ = c.syncTreeRecursive(ctx, linked.URL, depth+1, gen, seenTrees, seenAddr, out)
 	}
 	return nil
 }
@@ -319,20 +417,27 @@ func (c *Client) resolveRoot(ctx context.Context, link *LinkEntry) (*RootEntry, 
 	return nil, fmt.Errorf("dns: no tree-root-v1 record at %q", link.Domain)
 }
 
-func (c *Client) walkSubtree(ctx context.Context, domain, rootHash string, expectLinks bool) ([]DNSNode, []*LinkEntry, error) {
-	queue := []string{rootHash}
+func (c *Client) walkSubtree(ctx context.Context, domain, rootHash string, expectLinks bool) ([]DNSNode, []*LinkEntry, bool, error) {
+	var queue []string
+	queued := make(map[string]struct{})
+	if rootHash != "" {
+		queue = []string{rootHash}
+		queued[rootHash] = struct{}{}
+	}
 	visited := make(map[string]struct{})
 	var nodes []DNSNode
 	var links []*LinkEntry
+	truncated := false
 
 	for len(queue) > 0 && len(visited) < maxSubtreeVisits {
 		if ctx.Err() != nil {
-			return nil, nil, ctx.Err()
+			return nil, nil, false, ctx.Err()
 		}
 		batch := make([]string, 0, subtreeConcurrency)
 		for len(queue) > 0 && len(batch) < subtreeConcurrency && len(visited) < maxSubtreeVisits {
 			h := queue[0]
 			queue = queue[1:]
+			delete(queued, h)
 			if h == "" {
 				continue
 			}
@@ -364,7 +469,7 @@ func (c *Client) walkSubtree(ctx context.Context, domain, rootHash string, expec
 
 		for i, r := range results {
 			if r.err != nil {
-				return nil, nil, r.err
+				return nil, nil, false, r.err
 			}
 			if r.entry == nil {
 				continue
@@ -372,28 +477,39 @@ func (c *Client) walkSubtree(ctx context.Context, domain, rootHash string, expec
 			switch e := r.entry.(type) {
 			case *BranchEntry:
 				for _, child := range e.Children {
+					if child == "" {
+						continue
+					}
 					if _, seen := visited[child]; seen {
 						continue
 					}
+					if _, inQueue := queued[child]; inQueue {
+						continue
+					}
 					if len(visited)+len(queue) >= maxSubtreeVisits {
+						truncated = true
 						break
 					}
+					queued[child] = struct{}{}
 					queue = append(queue, child)
 				}
 			case *NodesEntry:
 				if expectLinks {
-					return nil, nil, fmt.Errorf("dns: unexpected nodes entry in link subtree %s", batch[i])
+					return nil, nil, false, fmt.Errorf("dns: unexpected nodes entry in link subtree %s", batch[i])
 				}
 				nodes = append(nodes, e.Nodes...)
 			case *LinkEntry:
 				if !expectLinks {
-					return nil, nil, fmt.Errorf("dns: unexpected link entry in nodes subtree %s", batch[i])
+					return nil, nil, false, fmt.Errorf("dns: unexpected link entry in nodes subtree %s", batch[i])
 				}
 				links = append(links, e)
 			}
 		}
 	}
-	return nodes, links, nil
+	if len(queue) > 0 {
+		truncated = true
+	}
+	return nodes, links, truncated, nil
 }
 
 func (c *Client) resolveEntry(ctx context.Context, domain, hash string) (Entry, error) {
