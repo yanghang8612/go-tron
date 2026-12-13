@@ -420,10 +420,10 @@ func updateCommittedLegacyStorageRows(obj *stateObject, items []kvCommitItem) {
 // of once per dirty slot and skipping provably unchanged 32-byte writebacks
 // (e.g. ReentrancyGuard lock 1->2->1) when no OCC access recorder is attached.
 type LegacyTVMStorageCommitter struct {
-	s        *StateDB
-	addr     tcommon.Address
-	obj      *stateObject
-	fastNoOp bool
+	s         *StateDB
+	addr      tcommon.Address
+	obj       *stateObject
+	fastNoOp  bool
 	versioned bool
 }
 

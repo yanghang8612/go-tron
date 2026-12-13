@@ -1423,25 +1423,49 @@ func (w *accountKVLatestBatch) KVLatest(owner tcommon.Address, generation uint64
 	return w.readLatest(owner, generation, domain, key)
 }
 
-func (w *accountKVLatestBatch) iterateLatestPrefix(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte, fn func(logicalKey, value []byte) (bool, error)) error {
+type kvIterEntry struct {
+	value []byte
+	owned bool
+}
+
+type accountKVLatestGenerationPrefixCollector interface {
+	collectKVLatestPrefixInto(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte, entries map[string]kvIterEntry) error
+}
+
+func (w *accountKVLatestBatch) collectLatestPrefixInto(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte, entries map[string]kvIterEntry) error {
 	if w == nil || w.latestStore == nil {
 		return nil
 	}
-	entries := make(map[string][]byte)
 	if err := w.latestStore.IterateKVLatest(owner, generation, domain, prefix, func(key, value []byte) (bool, error) {
-		entries[string(key)] = append([]byte(nil), value...)
+		entries[string(key)] = kvIterEntry{value: append([]byte(nil), value...), owned: true}
 		return true, nil
 	}); err != nil {
 		return err
 	}
 	w.mergePendingPrefix(owner, generation, domain, prefix, entries)
+	return nil
+}
+
+func (w *accountKVLatestBatch) iterateLatestPrefix(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte, fn func(logicalKey, value []byte) (bool, error)) error {
+	if w == nil || w.latestStore == nil {
+		return nil
+	}
+	entries := make(map[string]kvIterEntry)
+	if err := w.collectLatestPrefixInto(owner, generation, domain, prefix, entries); err != nil {
+		return err
+	}
 	keys := make([]string, 0, len(entries))
 	for key := range entries {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		cont, err := fn([]byte(key), append([]byte(nil), entries[key]...))
+		item := entries[key]
+		val := item.value
+		if !item.owned {
+			val = append([]byte(nil), val...)
+		}
+		cont, err := fn([]byte(key), val)
 		if err != nil {
 			return err
 		}
@@ -1569,7 +1593,7 @@ func (w *accountKVLatestBatch) iterateLatestDomainGroup(owner tcommon.Address, g
 // mergePendingPrefix applies pending puts and tombstones over durable rows.
 // The presence hint only suppresses the pending search; callers still emit
 // the durable rows they collected before reaching this method.
-func (w *accountKVLatestBatch) mergePendingPrefix(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte, entries map[string][]byte) {
+func (w *accountKVLatestBatch) mergePendingPrefix(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte, entries map[string]kvIterEntry) {
 	if len(w.pending) == 0 {
 		return
 	}
@@ -1599,7 +1623,7 @@ func (w *accountKVLatestBatch) mergePendingPrefix(owner tcommon.Address, generat
 				delete(entries, key)
 				continue
 			}
-			entries[key] = append([]byte(nil), pending.value...)
+			entries[key] = kvIterEntry{value: pending.value, owned: false}
 		}
 	} else {
 		for key, pending := range w.pending {
@@ -1611,7 +1635,7 @@ func (w *accountKVLatestBatch) mergePendingPrefix(owner tcommon.Address, generat
 				delete(entries, mapKey)
 				continue
 			}
-			entries[mapKey] = append([]byte(nil), pending.value...)
+			entries[mapKey] = kvIterEntry{value: pending.value, owned: false}
 		}
 	}
 }
@@ -2202,6 +2226,10 @@ func (s *StateDB) readAccountKVLatest(owner tcommon.Address, generation uint64, 
 
 func (s *StateDB) readAccountKVLatestForDecoding(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, key []byte) ([]byte, bool, error) {
 	s.recordAccountKVRead(owner, domain, key)
+	return s.readAccountKVLatestForDecodingRecorded(owner, generation, domain, key)
+}
+
+func (s *StateDB) readAccountKVLatestForDecodingRecorded(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, key []byte) ([]byte, bool, error) {
 	return s.readAccountKVLatestBorrowed(owner, generation, domain, key, true)
 }
 
@@ -2242,6 +2270,22 @@ func (s *StateDB) iterateAccountKVLatest(owner tcommon.Address, generation uint6
 		return s.accountKVLatestIterator.DomainIterate(owner, domain, prefix, fn)
 	}
 	return s.accountKVPhysicalLatestStore().IterateKVLatest(owner, generation, domain, prefix, fn)
+}
+
+func (s *StateDB) collectAccountKVLatestInto(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte, entries map[string]kvIterEntry) error {
+	if s != nil && s.accountKVLatestIterator != nil {
+		if collector, ok := s.accountKVLatestIterator.(accountKVLatestGenerationPrefixCollector); ok {
+			return collector.collectKVLatestPrefixInto(owner, generation, domain, prefix, entries)
+		}
+		return s.iterateAccountKVLatest(owner, generation, domain, prefix, func(key, value []byte) (bool, error) {
+			entries[string(key)] = kvIterEntry{value: append([]byte(nil), value...), owned: true}
+			return true, nil
+		})
+	}
+	return s.accountKVPhysicalLatestStore().IterateKVLatest(owner, generation, domain, prefix, func(key, value []byte) (bool, error) {
+		entries[string(key)] = kvIterEntry{value: append([]byte(nil), value...), owned: true}
+		return true, nil
+	})
 }
 
 func (s *StateDB) readStateAccountLatest(owner tcommon.Address) ([]byte, bool, error) {
@@ -2334,12 +2378,19 @@ func (s *StateDB) getAccountKVForDecoding(owner tcommon.Address, domain kvdomain
 // current read. It preserves the generic dirty/fresh/versioned/latest order;
 // the caller must have recorded the owner's existence dependency.
 func (s *StateDB) getAccountKVForDecodingFromObject(obj *stateObject, owner tcommon.Address, domain kvdomains.KVDomain, key []byte) (value []byte, exists bool, err error) {
+	s.recordAccountKVRead(owner, domain, key)
+	return s.getAccountKVForDecodingFromObjectRecorded(obj, owner, domain, key)
+}
+
+// getAccountKVForDecodingFromObjectRecorded is the internal counterpart of
+// getAccountKVForDecodingFromObject for callers that already recorded the exact
+// (owner, domain, key) logical read before consulting an object/state cache.
+func (s *StateDB) getAccountKVForDecodingFromObjectRecorded(obj *stateObject, owner tcommon.Address, domain kvdomains.KVDomain, key []byte) (value []byte, exists bool, err error) {
 	defer func() {
 		if err != nil {
 			err = s.recordStateError(fmt.Sprintf("read rooted account kv %s domain=%d key=%x", owner.Hex(), domain, key), err)
 		}
 	}()
-	s.recordAccountKVRead(owner, domain, key)
 	if !kvdomains.IsRegistered(domain) {
 		return nil, false, fmt.Errorf("account kv: unregistered domain %#04x", uint16(domain))
 	}
@@ -2359,7 +2410,7 @@ func (s *StateDB) getAccountKVForDecodingFromObject(obj *stateObject, owner tcom
 		recordFreshAccountKVPointReadsAvoided(1)
 		return nil, false, nil
 	}
-	return s.readAccountKVLatestForDecoding(owner, obj.accountKVGeneration, domain, key)
+	return s.readAccountKVLatestForDecodingRecorded(owner, obj.accountKVGeneration, domain, key)
 }
 
 // GetAccountKVAsOf reconstructs owner's domain key at the end of targetBlock
@@ -2516,27 +2567,27 @@ func (s *StateDB) IterateAccountKV(owner tcommon.Address, domain kvdomains.KVDom
 	if obj == nil || obj.deleted {
 		return nil
 	}
-	entries := make(map[string][]byte)
+	entries := make(map[string]kvIterEntry)
 	if hasFreshAccountKVGeneration(obj) {
 		recordFreshAccountKVPrefixIteratorAvoided()
 	} else {
-		if err := s.iterateAccountKVLatest(owner, obj.accountKVGeneration, domain, prefix, func(key, value []byte) (bool, error) {
-			entries[string(key)] = append([]byte(nil), value...)
-			return true, nil
-		}); err != nil {
+		if err := s.collectAccountKVLatestInto(owner, obj.accountKVGeneration, domain, prefix, entries); err != nil {
 			return err
 		}
 	}
-	for mapKey, entry := range obj.kvDirty {
-		d, logicalKey, ok := splitKVCompositeKey(ownedStringBytes(mapKey))
-		if !ok || d != domain || !bytes.HasPrefix(logicalKey, prefix) {
-			continue
+	if len(obj.kvDirty) > 0 {
+		prefixStr := borrowedBytesString(prefix)
+		for mapKey, entry := range obj.kvDirty {
+			d, logicalKey, ok := splitKVCompositeKeyString(mapKey)
+			if !ok || d != domain || !strings.HasPrefix(logicalKey, prefixStr) {
+				continue
+			}
+			if entry.deleted {
+				delete(entries, logicalKey)
+				continue
+			}
+			entries[logicalKey] = kvIterEntry{value: entry.val, owned: false}
 		}
-		if entry.deleted {
-			delete(entries, string(logicalKey))
-			continue
-		}
-		entries[string(logicalKey)] = append([]byte(nil), entry.val...)
 	}
 	keys := make([]string, 0, len(entries))
 	for key := range entries {
@@ -2544,7 +2595,12 @@ func (s *StateDB) IterateAccountKV(owner tcommon.Address, domain kvdomains.KVDom
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		cont, err := fn([]byte(key), append([]byte(nil), entries[key]...))
+		item := entries[key]
+		val := item.value
+		if !item.owned {
+			val = append([]byte(nil), val...)
+		}
+		cont, err := fn([]byte(key), val)
 		if err != nil {
 			return err
 		}

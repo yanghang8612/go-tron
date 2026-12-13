@@ -287,7 +287,7 @@ func (s *StateDB) accountFrozenBandwidthRowAt(obj *stateObject, index uint32) (_
 			}
 		}
 	}
-	value, exists, err := s.getAccountKVForDecodingFromObject(obj, obj.address, kvdomains.AccountFrozenBandwidthAux, key)
+	value, exists, err := s.getAccountKVForDecodingFromObjectRecorded(obj, obj.address, kvdomains.AccountFrozenBandwidthAux, key)
 	if err != nil || !exists {
 		if err == nil && cacheable {
 			obj.accountFrozenBandwidthMissMask |= 1 << index

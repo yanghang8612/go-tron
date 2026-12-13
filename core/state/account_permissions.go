@@ -204,7 +204,7 @@ func (s *StateDB) accountPermissionByKeyFromObject(obj *stateObject, addr common
 		}
 	}
 
-	value, exists, err := s.getAccountKVForDecodingFromObject(obj, addr, kvdomains.AccountPermissionAux, key)
+	value, exists, err := s.getAccountKVForDecodingFromObjectRecorded(obj, addr, kvdomains.AccountPermissionAux, key)
 	if err != nil {
 		return nil, err
 	}

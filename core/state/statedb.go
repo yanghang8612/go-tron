@@ -949,6 +949,13 @@ func (r *commitScopeLatestReader) KVLatestPrefix(owner tcommon.Address, generati
 	return r.writer.iterateLatestPrefix(owner, generation, domain, prefix, fn)
 }
 
+func (r *commitScopeLatestReader) collectKVLatestPrefixInto(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte, entries map[string]kvIterEntry) error {
+	if r == nil || r.writer == nil {
+		return nil
+	}
+	return r.writer.collectLatestPrefixInto(owner, generation, domain, prefix, entries)
+}
+
 func (r *commitScopeLatestReader) KVLatestDomainGroup(owner tcommon.Address, generation uint64, domainHighByte byte, fn func(domain kvdomains.KVDomain, key, value []byte) (bool, error)) error {
 	if r == nil || r.writer == nil {
 		return nil
@@ -5298,8 +5305,18 @@ func (s *StateDB) applyAccountPlanFlat(plan *accountCommitPlan, accountKVIndex a
 // commit plans produced by dirtyAccountCommitPlans. Keeping the resolver on
 // that immutable slice avoids rebuilding an address->generation map for every
 // block while retaining logarithmic lookups and the same missing-owner check.
+// A single-entry last-owner cache eliminates repeated binary searches across
+// sequential mutations belonging to the same contract/account during commit.
 func accountCommitPlanGenerationResolver(plans []*accountCommitPlan) statedomains.GenerationResolver {
+	var (
+		lastAddr tcommon.Address
+		lastGen  uint64
+		hasLast  bool
+	)
 	return func(owner tcommon.Address) (uint64, error) {
+		if hasLast && owner == lastAddr {
+			return lastGen, nil
+		}
 		low, high := 0, len(plans)
 		for low < high {
 			mid := int(uint(low+high) >> 1)
@@ -5313,7 +5330,11 @@ func accountCommitPlanGenerationResolver(plans []*accountCommitPlan) statedomain
 			case 1:
 				high = mid
 			default:
-				return plan.obj.accountKVGeneration, nil
+				gen := plan.obj.accountKVGeneration
+				lastAddr = owner
+				lastGen = gen
+				hasLast = true
+				return gen, nil
 			}
 		}
 		return 0, fmt.Errorf("account kv generation for %s not in commit plan", owner.Hex())

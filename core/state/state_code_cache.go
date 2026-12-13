@@ -2,7 +2,6 @@ package state
 
 import (
 	"bytes"
-	"container/list"
 	"sync"
 	"sync/atomic"
 
@@ -16,7 +15,7 @@ const (
 	// modest cache is enough to retain the repeatedly executed working set.
 	DefaultStateCodeCacheSizeBytes = 64 * 1024 * 1024
 
-	// codeCacheEntryOverhead charges the cache for the hash, map/list links and
+	// codeCacheEntryOverhead charges the cache for the hash, map bucket and
 	// allocation headers in addition to the bytecode payload. Go's map bucket
 	// layout is implementation-specific; this conservative charge keeps the
 	// configured limit meaningful rather than treating metadata as free.
@@ -37,20 +36,27 @@ var (
 // short-lived StateDB execution views for that database share successfully
 // loaded code without allowing entries to leak into another chain/database.
 //
-// Values stored in the cache are never returned directly. get clones the
-// immutable canonical bytes so callers cannot mutate a slice shared by other
-// StateDBs or poison the cache. Misses and read errors are never cached.
+// Values stored in the cache are never returned directly by get (which clones
+// the immutable canonical bytes so callers cannot mutate a shared slice or
+// poison the cache). Misses and read errors are never cached.
+//
+// Internally the cache uses a two-generation (hot/warm) layout guarded by an
+// RWMutex: hot-generation hits acquire only RLock with zero mutations so
+// concurrent RPC handlers and parallel workers scale linearly on hot contracts,
+// while warm-generation hits promote into hot under Lock.
 type stateCodeCache struct {
-	mu       sync.Mutex
-	maxBytes int64
-	bytes    int64
-	entries  map[tcommon.Hash]*list.Element
-	lru      list.List
-	closed   bool
+	mu          sync.RWMutex
+	maxBytes    int64
+	hotMaxBytes int64
+	bytes       int64
+	hotBytes    int64
+	warmBytes   int64
+	hot         map[tcommon.Hash]stateCodeCacheEntry
+	warm        map[tcommon.Hash]stateCodeCacheEntry
+	closed      bool
 }
 
 type stateCodeCacheEntry struct {
-	hash   tcommon.Hash
 	code   []byte
 	charge int64
 }
@@ -59,35 +65,136 @@ func newStateCodeCache(maxBytes int) *stateCodeCache {
 	if maxBytes <= 0 {
 		return nil
 	}
-	return &stateCodeCache{
-		maxBytes: int64(maxBytes),
-		entries:  make(map[tcommon.Hash]*list.Element),
+	hotMax := int64(maxBytes) / 2
+	if hotMax < 1 {
+		hotMax = 1
 	}
+	return &stateCodeCache{
+		maxBytes:    int64(maxBytes),
+		hotMaxBytes: hotMax,
+		hot:         make(map[tcommon.Hash]stateCodeCacheEntry),
+	}
+}
+
+func (c *stateCodeCache) entryCountLocked() int {
+	return len(c.hot) + len(c.warm)
+}
+
+func (c *stateCodeCache) hasEntryLocked(hash tcommon.Hash) bool {
+	if _, ok := c.hot[hash]; ok {
+		return true
+	}
+	_, ok := c.warm[hash]
+	return ok
+}
+
+func (c *stateCodeCache) rotateLocked() (evicted, released int64) {
+	evicted = int64(len(c.warm))
+	released = c.warmBytes
+	c.warm = c.hot
+	c.warmBytes = c.hotBytes
+	c.hot = make(map[tcommon.Hash]stateCodeCacheEntry)
+	c.hotBytes = 0
+	c.bytes -= released
+	return evicted, released
+}
+
+func (c *stateCodeCache) makeRoomLocked(charge int64) (evicted, released int64) {
+	if c.hotBytes > 0 && c.hotBytes+charge > c.hotMaxBytes {
+		e, r := c.rotateLocked()
+		evicted += e
+		released += r
+	}
+	if c.bytes+charge > c.maxBytes {
+		if len(c.warm) > 0 {
+			evicted += int64(len(c.warm))
+			released += c.warmBytes
+			c.bytes -= c.warmBytes
+			c.warm = nil
+			c.warmBytes = 0
+		}
+		if c.bytes+charge > c.maxBytes && len(c.hot) > 0 {
+			evicted += int64(len(c.hot))
+			released += c.hotBytes
+			c.bytes -= c.hotBytes
+			c.hot = make(map[tcommon.Hash]stateCodeCacheEntry)
+			c.hotBytes = 0
+		}
+	}
+	return evicted, released
+}
+
+func (c *stateCodeCache) promoteLocked(hash tcommon.Hash) (evicted, released int64) {
+	entry, ok := c.warm[hash]
+	if !ok {
+		return 0, 0
+	}
+	delete(c.warm, hash)
+	c.warmBytes -= entry.charge
+	c.bytes -= entry.charge
+	evicted, released = c.makeRoomLocked(entry.charge)
+	if c.hot == nil {
+		c.hot = make(map[tcommon.Hash]stateCodeCacheEntry)
+	}
+	c.hot[hash] = entry
+	c.hotBytes += entry.charge
+	c.bytes += entry.charge
+	if released != 0 {
+		updateStateCodeCacheBytes(-released)
+	}
+	return evicted, released
+}
+
+func (c *stateCodeCache) promote(hash tcommon.Hash) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	if _, ok := c.hot[hash]; ok {
+		c.mu.Unlock()
+		return
+	}
+	evicted, _ := c.promoteLocked(hash)
+	c.mu.Unlock()
+	if evicted != 0 {
+		stateCodeCacheEvictCounter.Inc(evicted)
+	}
+}
+
+func (c *stateCodeCache) lookup(hash tcommon.Hash) (canonical []byte, hit bool, closed bool) {
+	c.mu.RLock()
+	if c.closed {
+		c.mu.RUnlock()
+		return nil, false, true
+	}
+	if entry, ok := c.hot[hash]; ok {
+		canonical = entry.code
+		c.mu.RUnlock()
+		return canonical, true, false
+	}
+	if entry, ok := c.warm[hash]; ok {
+		canonical = entry.code
+		c.mu.RUnlock()
+		c.promote(hash)
+		return canonical, true, false
+	}
+	c.mu.RUnlock()
+	return nil, false, false
 }
 
 func (c *stateCodeCache) get(hash tcommon.Hash) ([]byte, bool) {
 	if c == nil || hash == (tcommon.Hash{}) {
 		return nil, false
 	}
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
+	canonical, hit, closed := c.lookup(hash)
+	if closed {
 		return nil, false
 	}
-	elem := c.entries[hash]
-	if elem == nil {
-		c.mu.Unlock()
+	if !hit {
 		stateCodeCacheMissCounter.Inc(1)
 		return nil, false
 	}
-	if c.lru.Front() != elem {
-		c.lru.MoveToFront(elem)
-	}
-	// Keep only the LRU mutation under the mutex. Eviction drops the cache's
-	// reference but never mutates entry bytes, and this local slice keeps the
-	// backing allocation alive while the caller-owned copy is made.
-	canonical := elem.Value.(*stateCodeCacheEntry).code
-	c.mu.Unlock()
 	code := append([]byte(nil), canonical...)
 	stateCodeCacheHitCounter.Inc(1)
 	return code, true
@@ -101,22 +208,14 @@ func (c *stateCodeCache) getReadOnly(hash tcommon.Hash) ([]byte, bool) {
 	if c == nil || hash == (tcommon.Hash{}) {
 		return nil, false
 	}
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
+	canonical, hit, closed := c.lookup(hash)
+	if closed {
 		return nil, false
 	}
-	elem := c.entries[hash]
-	if elem == nil {
-		c.mu.Unlock()
+	if !hit {
 		stateCodeCacheMissCounter.Inc(1)
 		return nil, false
 	}
-	if c.lru.Front() != elem {
-		c.lru.MoveToFront(elem)
-	}
-	canonical := elem.Value.(*stateCodeCacheEntry).code
-	c.mu.Unlock()
 	stateCodeCacheHitCounter.Inc(1)
 	return canonical[:len(canonical):len(canonical)], true
 }
@@ -129,21 +228,10 @@ func (c *stateCodeCache) matches(hash tcommon.Hash, code []byte) bool {
 	if c == nil || hash == (tcommon.Hash{}) || len(code) == 0 {
 		return false
 	}
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
+	canonical, hit, _ := c.lookup(hash)
+	if !hit {
 		return false
 	}
-	elem := c.entries[hash]
-	if elem == nil {
-		c.mu.Unlock()
-		return false
-	}
-	if c.lru.Front() != elem {
-		c.lru.MoveToFront(elem)
-	}
-	canonical := elem.Value.(*stateCodeCacheEntry).code
-	c.mu.Unlock()
 	return bytes.Equal(code, canonical)
 }
 
@@ -177,17 +265,21 @@ func (c *stateCodeCache) admitVerified(hash tcommon.Hash, code []byte) bool {
 	if charge > c.maxBytes {
 		return false
 	}
-	c.mu.Lock()
+	c.mu.RLock()
 	if c.closed {
-		c.mu.Unlock()
+		c.mu.RUnlock()
 		return false
 	}
-	if elem := c.entries[hash]; elem != nil {
-		c.lru.MoveToFront(elem)
-		c.mu.Unlock()
+	if _, ok := c.hot[hash]; ok {
+		c.mu.RUnlock()
 		return false
 	}
-	c.mu.Unlock()
+	_, inWarm := c.warm[hash]
+	c.mu.RUnlock()
+	if inWarm {
+		c.promote(hash)
+		return false
+	}
 	// Object hits normally already reside in the cache. Copy only on a miss,
 	// outside the mutex, then recheck for concurrent admission or close.
 	owned := append([]byte(nil), code...)
@@ -196,29 +288,25 @@ func (c *stateCodeCache) admitVerified(hash tcommon.Hash, code []byte) bool {
 		c.mu.Unlock()
 		return false
 	}
-	if elem := c.entries[hash]; elem != nil {
-		c.lru.MoveToFront(elem)
+	if _, ok := c.hot[hash]; ok {
 		c.mu.Unlock()
 		return false
 	}
-	entry := &stateCodeCacheEntry{hash: hash, code: owned, charge: charge}
-	c.entries[hash] = c.lru.PushFront(entry)
-	c.bytes += charge
-
-	var evicted int64
-	var released int64
-	for c.bytes > c.maxBytes {
-		tail := c.lru.Back()
-		if tail == nil {
-			break
+	if _, ok := c.warm[hash]; ok {
+		evicted, _ := c.promoteLocked(hash)
+		c.mu.Unlock()
+		if evicted != 0 {
+			stateCodeCacheEvictCounter.Inc(evicted)
 		}
-		victim := tail.Value.(*stateCodeCacheEntry)
-		delete(c.entries, victim.hash)
-		c.lru.Remove(tail)
-		c.bytes -= victim.charge
-		released += victim.charge
-		evicted++
+		return false
 	}
+	evicted, released := c.makeRoomLocked(charge)
+	if c.hot == nil {
+		c.hot = make(map[tcommon.Hash]stateCodeCacheEntry)
+	}
+	c.hot[hash] = stateCodeCacheEntry{code: owned, charge: charge}
+	c.hotBytes += charge
+	c.bytes += charge
 	if delta := charge - released; delta != 0 {
 		updateStateCodeCacheBytes(delta)
 	}
@@ -242,8 +330,12 @@ func (c *stateCodeCache) close() {
 	c.closed = true
 	released := c.bytes
 	c.bytes = 0
-	clear(c.entries)
-	c.lru.Init()
+	c.hotBytes = 0
+	c.warmBytes = 0
+	clear(c.hot)
+	clear(c.warm)
+	c.hot = nil
+	c.warm = nil
 	c.mu.Unlock()
 	if released != 0 {
 		updateStateCodeCacheBytes(-released)

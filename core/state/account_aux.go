@@ -107,9 +107,6 @@ func invalidateAccountKVMaterialization(obj *stateObject, domain kvdomains.KVDom
 	for _, candidate := range accountAuxDomains {
 		if domain == candidate {
 			obj.accountMapsLoaded = false
-			if isTRC10BalanceDomain(domain) {
-				clearTRC10PointCache(obj)
-			}
 			return
 		}
 	}
@@ -277,7 +274,7 @@ func (s *StateDB) accountAuxValue(addr tcommon.Address, domain kvdomains.KVDomai
 			}
 			return 0, false, nil
 		}
-		value, exists, err := s.readAccountKVLatestForDecoding(addr, obj.accountKVGeneration, domain, key)
+		value, exists, err := s.readAccountKVLatestForDecodingRecorded(addr, obj.accountKVGeneration, domain, key)
 		if err != nil {
 			return 0, false, err
 		}
@@ -296,7 +293,7 @@ func (s *StateDB) accountAuxValue(addr tcommon.Address, domain kvdomains.KVDomai
 		}
 		return decoded, true, nil
 	}
-	raw, ok, err := s.getAccountKVForDecoding(addr, domain, key)
+	raw, ok, err := s.getAccountKVForDecodingFromObjectRecorded(nil, addr, domain, key)
 	if err != nil || !ok {
 		return 0, ok, err
 	}

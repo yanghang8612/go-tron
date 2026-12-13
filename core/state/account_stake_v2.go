@@ -251,7 +251,7 @@ func (s *StateDB) accountFrozenV2Amount(obj *stateObject, resource corepb.Resour
 			return amount, exists, nil
 		}
 	}
-	value, exists, err := s.getAccountKVForDecodingFromObject(obj, obj.address, kvdomains.AccountFrozenV2Aux, key)
+	value, exists, err := s.getAccountKVForDecodingFromObjectRecorded(obj, obj.address, kvdomains.AccountFrozenV2Aux, key)
 	if err != nil || !exists {
 		if err == nil && s.transactionVersionedReader == nil {
 			cacheAccountFrozenV2Point(obj, resource, 0, false)

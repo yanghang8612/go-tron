@@ -35,77 +35,83 @@ func (r *PersistentHistoryReader) materializeHistoricalAccountAux(pb *corepb.Acc
 	if err != nil {
 		return err
 	}
-	candidates := make(map[kvdomains.KVDomain]map[string]struct{}, len(accountSplitDomains))
-	for _, domain := range accountSplitDomains {
-		candidates[domain] = make(map[string]struct{})
-	}
-	if r.coldHistory != nil && targetTxNum < headTxNum {
-		if keyed, ok := r.coldHistory.(StateDomainChangeColdPrefixHistory); ok {
-			// Production cold history is key-oriented. Enumerate only this
-			// account/generation/domain prefix instead of decoding every state
-			// mutation between the requested block and head.
-			for _, domain := range accountSplitDomains {
-				if err := keyed.IterateStateDomainChangesByPrefix(targetTxNum+1, headTxNum, owner, generation, domain, nil, func(change *rawdb.StateDomainChange) (bool, error) {
-					if change != nil && change.FlatDomain == rawdb.StateFlatDomainKVLatest && change.Owner == owner && change.Generation == generation && change.Domain == domain {
-						candidates[domain][string(change.Key)] = struct{}{}
+	_, hasColdAsOf := r.coldHistory.(StateKVColdAsOf)
+	var candidates map[kvdomains.KVDomain]map[string]struct{}
+	if r.coldHistory != nil && !hasColdAsOf {
+		candidates = make(map[kvdomains.KVDomain]map[string]struct{}, len(accountSplitDomains))
+		for _, domain := range accountSplitDomains {
+			candidates[domain] = make(map[string]struct{})
+		}
+		if targetTxNum < headTxNum {
+			if keyed, ok := r.coldHistory.(StateDomainChangeColdPrefixHistory); ok {
+				// Production cold history is key-oriented. Enumerate only this
+				// account/generation/domain prefix instead of decoding every state
+				// mutation between the requested block and head.
+				for _, domain := range accountSplitDomains {
+					if err := keyed.IterateStateDomainChangesByPrefix(targetTxNum+1, headTxNum, owner, generation, domain, nil, func(change *rawdb.StateDomainChange) (bool, error) {
+						if change != nil && change.FlatDomain == rawdb.StateFlatDomainKVLatest && change.Owner == owner && change.Generation == generation && change.Domain == domain {
+							candidates[domain][string(change.Key)] = struct{}{}
+						}
+						return true, nil
+					}); err != nil {
+						return err
+					}
+				}
+			} else {
+				// Preserve the generic compatibility path for test or external cold
+				// readers that have not implemented owner-prefix history seeks.
+				if err := r.coldHistory.IterateStateDomainChanges(targetTxNum+1, headTxNum, func(change *rawdb.StateDomainChange) (bool, error) {
+					if change != nil && change.FlatDomain == rawdb.StateFlatDomainKVLatest && change.Owner == owner && change.Generation == generation && isAccountSplitDomain(change.Domain) {
+						candidates[change.Domain][string(change.Key)] = struct{}{}
 					}
 					return true, nil
 				}); err != nil {
 					return err
 				}
 			}
-		} else {
-			// Preserve the generic compatibility path for test or external cold
-			// readers that have not implemented owner-prefix history seeks.
-			if err := r.coldHistory.IterateStateDomainChanges(targetTxNum+1, headTxNum, func(change *rawdb.StateDomainChange) (bool, error) {
-				if change != nil && change.FlatDomain == rawdb.StateFlatDomainKVLatest && change.Owner == owner && change.Generation == generation && isAccountSplitDomain(change.Domain) {
-					candidates[change.Domain][string(change.Key)] = struct{}{}
+			// Include hot StateDomainChange entries in (targetTxNum, headTxNum] so
+			// split-domain keys mutated or deleted above the cold frontier are not
+			// missed when reconstructing historical account state.
+			if r.db != nil {
+				for _, domain := range accountSplitDomains {
+					if err := r.iterateHotStateDomainChangesByPrefix(targetTxNum, headTxNum, owner, generation, domain, nil, func(change *rawdb.StateDomainChange) (bool, error) {
+						if change != nil && change.FlatDomain == rawdb.StateFlatDomainKVLatest && change.Owner == owner && change.Generation == generation && change.Domain == domain {
+							candidates[domain][string(change.Key)] = struct{}{}
+						}
+						return true, nil
+					}); err != nil {
+						return err
+					}
 				}
-				return true, nil
-			}); err != nil {
-				return err
 			}
 		}
-		// Include hot StateDomainChange entries in (targetTxNum, headTxNum] so
-		// split-domain keys mutated or deleted above the cold frontier are not
-		// missed when reconstructing historical account state.
-		for _, domain := range accountSplitDomains {
-			if err := r.iterateHotStateDomainChangesByPrefix(targetTxNum, headTxNum, owner, generation, domain, nil, func(change *rawdb.StateDomainChange) (bool, error) {
-				if change != nil && change.FlatDomain == rawdb.StateFlatDomainKVLatest && change.Owner == owner && change.Generation == generation && change.Domain == domain {
-					candidates[domain][string(change.Key)] = struct{}{}
-				}
-				return true, nil
-			}); err != nil {
-				return err
-			}
-		}
-	}
-	if r.coldHistory != nil {
-		// Generation-0 accounts have no physical KVGeneration row; always scan
-		// hot StateKVLatest directly for the requested historical generation.
-		for _, domain := range accountSplitDomains {
-			if err := rawdb.IterateStateKVLatest(r.db, owner, generation, domain, nil, func(key, _ []byte) (bool, error) {
-				candidates[domain][string(key)] = struct{}{}
-				return true, nil
-			}); err != nil {
-				return err
-			}
-		}
-	}
-	if boundary, ok := r.coldHistory.(StateKVColdBoundary); ok {
-		for _, domain := range accountSplitDomains {
-			if err := boundary.IterateKVLatestPrefix(domain, owner, generation, nil, targetTxNum, func(key, _ []byte) (bool, error) {
-				candidates[domain][string(key)] = struct{}{}
-				return true, nil
-			}); err != nil {
-				return err
-			}
-			if headTxNum != targetTxNum {
-				if err := boundary.IterateKVLatestPrefix(domain, owner, generation, nil, headTxNum, func(key, _ []byte) (bool, error) {
+		if r.db != nil {
+			// Generation-0 accounts have no physical KVGeneration row; always scan
+			// hot StateKVLatest directly for the requested historical generation.
+			for _, domain := range accountSplitDomains {
+				if err := rawdb.IterateStateKVLatest(r.db, owner, generation, domain, nil, func(key, _ []byte) (bool, error) {
 					candidates[domain][string(key)] = struct{}{}
 					return true, nil
 				}); err != nil {
 					return err
+				}
+			}
+		}
+		if boundary, ok := r.coldHistory.(StateKVColdBoundary); ok {
+			for _, domain := range accountSplitDomains {
+				if err := boundary.IterateKVLatestPrefix(domain, owner, generation, nil, targetTxNum, func(key, _ []byte) (bool, error) {
+					candidates[domain][string(key)] = struct{}{}
+					return true, nil
+				}); err != nil {
+					return err
+				}
+				if headTxNum != targetTxNum {
+					if err := boundary.IterateKVLatestPrefix(domain, owner, generation, nil, headTxNum, func(key, _ []byte) (bool, error) {
+						candidates[domain][string(key)] = struct{}{}
+						return true, nil
+					}); err != nil {
+						return err
+					}
 				}
 			}
 		}

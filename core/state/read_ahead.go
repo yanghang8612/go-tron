@@ -864,11 +864,15 @@ func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
 			if !hasLayout {
 				continue
 			}
+			if storagePlanned >= maxStoragePrefetchRows {
+				storageCapped += countPredictedStorageSlots(tpl, trig.caller20, trig.arg0, trig.arg1)
+				continue
+			}
 			slots := appendPredictedStorageSlots(predicted[:0], tpl, trig.caller20, trig.arg0, trig.arg1)
-			for _, slot := range slots {
+			for i, slot := range slots {
 				if storagePlanned >= maxStoragePrefetchRows {
-					storageCapped++
-					continue
+					storageCapped += uint64(len(slots) - i)
+					break
 				}
 				legacyKey := storageRowKeyWithLayout(slot, layout.prefix, layout.hashSlot)
 				if id := storageRows.AddKV(trig.contract, gen, kvdomains.ContractStorage, legacyKey[:]); id == nextStorageID {
