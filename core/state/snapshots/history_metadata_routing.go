@@ -1240,6 +1240,7 @@ func writeMetadataHistoryRoutingPage(ctx context.Context, dir string, from, to u
 	if err = contextError(ctx); err != nil {
 		return SegmentRef{}, false, err
 	}
+	pinPendingOutputFromContext(ctx, dir, ref.Path)
 	if err = os.Rename(name, filepath.Join(dir, ref.Path)); err != nil {
 		return SegmentRef{}, false, err
 	}
@@ -1481,8 +1482,10 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 		return false, nil
 	}
 	runCoalesce := func() (bool, error) {
+		cctx, releaseCoalesce := withPendingOutputScope(ctx, dir)
+		defer releaseCoalesce()
 		coalesced, ok, err := coalesceMetadataHistoryRoutingContext(
-			ctx,
+			cctx,
 			dir,
 			m,
 			metadataRoutingCoalesceMaxShardsPerPass,
@@ -1492,13 +1495,15 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 		if err != nil || !ok {
 			return false, err
 		}
-		if err := contextError(ctx); err != nil {
+		if err := contextError(cctx); err != nil {
+			releaseCoalesce()
 			for _, ref := range coalesced {
 				removeUnreferencedBuiltRoutingFile(dir, m, ref)
 			}
 			return false, err
 		}
-		if _, err := NewAggregator(dir).Integrate(m.VisibleTxStart, m.VisibleTxEnd, coalesced); err != nil {
+		if _, err := NewAggregator(dir).integrateWithPhysicalCheck(m.VisibleTxStart, m.VisibleTxEnd, coalesced); err != nil {
+			releaseCoalesce()
 			for _, ref := range coalesced {
 				removeUnreferencedBuiltRoutingFile(dir, m, ref)
 			}
@@ -1533,6 +1538,8 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 		work = smallSystemRoutingWorkLimit{bytes: metadataRoutingIdleMaxBytes, duration: metadataRoutingIdleMaxDuration}
 		minTailRows = 0
 	}
+	ctx, releasePending := withPendingOutputScope(ctx, dir)
+	defer releasePending()
 	ref, built, tailMode, err := buildMetadataHistoryRoutingInternal(ctx, dir, m, maxNew, start, &next, work, minTailRows, !busy)
 	if err == nil {
 		metadataRoutingRefreshCursor.Lock()
@@ -1555,10 +1562,12 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 		return false, nil
 	}
 	if err := contextError(ctx); err != nil {
+		releasePending()
 		removeUnreferencedBuiltRoutingFile(dir, m, ref)
 		return false, err
 	}
-	if _, err = NewAggregator(dir).Integrate(m.VisibleTxStart, m.VisibleTxEnd, []SegmentRef{ref}); err != nil {
+	if _, err = NewAggregator(dir).integrateWithPhysicalCheck(m.VisibleTxStart, m.VisibleTxEnd, []SegmentRef{ref}); err != nil {
+		releasePending()
 		removeUnreferencedBuiltRoutingFile(dir, m, ref)
 		return false, err
 	}

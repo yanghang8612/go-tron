@@ -2030,6 +2030,7 @@ func (f *hashedRoutingFamily) buildShard(
 	}
 	ref.Checksum = fmt.Sprintf("sha256:%x", fileHash.Sum(nil))
 	ref.Path = fmt.Sprintf("history/%s-%d-%d-%x.route", f.fileStem, from, to, fileHash.Sum(nil))
+	pinPendingOutputFromContext(ctx, dir, ref.Path)
 	if err = os.Rename(name, filepath.Join(dir, ref.Path)); err != nil {
 		return ref, false, err
 	}
@@ -2232,15 +2233,19 @@ func (f *hashedRoutingFamily) refreshContext(ctx context.Context, dir string, bu
 	if f.defaultPolicy != nil {
 		policy = f.defaultPolicy()
 	}
+	ctx, releasePending := withPendingOutputScope(ctx, dir)
+	defer releasePending()
 	ref, built, err := f.buildWithPolicy(ctx, dir, manifest, maxNew, dictBudget, policy, !busy)
 	if err != nil || !built {
 		return false, err
 	}
 	if err := contextError(ctx); err != nil {
+		releasePending()
 		removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
 		return false, err
 	}
-	if _, err := NewAggregator(dir).Integrate(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
+	if _, err := NewAggregator(dir).integrateWithPhysicalCheck(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
+		releasePending()
 		removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
 		return false, err
 	}

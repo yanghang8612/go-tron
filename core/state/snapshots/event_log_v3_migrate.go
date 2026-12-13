@@ -81,18 +81,30 @@ func MigrateEventLogsV4(dir string, opts EventLogV4MigrationOptions) (*EventLogV
 		return nil, err
 	}
 	defer release()
+	pending := newPendingOutputScope(dir)
+	defer pending.Release()
+	endBuild := beginPendingSnapshotBuild(dir)
 	v4Ref, err := buildAnchoredEventLogV4FromReader(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock)
+	if err == nil {
+		pending.PinRefs(v4Ref)
+	}
 	if err != nil {
+		endBuild()
 		return nil, err
 	}
 	publishRefs := []SegmentRef{v4Ref}
 	var indexRef SegmentRef
 	if preserveIndexes {
+		endBuild()
 		if err := verifyEventLogSegmentCandidateKeysEqual(dir, sources[0], v4Ref); err != nil {
 			return nil, fmt.Errorf("snapshots: cannot preserve crossing event-log-index: %w", err)
 		}
 	} else {
 		indexRef, err = writeFreshEventLogV4Index(dir, v4Ref, EventLogIndexSegmentPath(fromBlock, toBlock))
+		if err == nil {
+			pending.PinRefs(indexRef)
+		}
+		endBuild()
 		if err != nil {
 			return nil, err
 		}
@@ -143,7 +155,7 @@ func MigrateEventLogsV4(dir string, opts EventLogV4MigrationOptions) (*EventLogV
 			}
 			return fmt.Errorf("snapshots: production manifest changed during V4 build (started generation %d, now %d); immutable outputs were left unreferenced and the migration is safe to rerun", manifest.Generation, curGen)
 		}
-		return nil
+		return verifyPhysicalSegmentRefsExist(dir, publishRefs)
 	})
 	if err != nil {
 		return nil, err

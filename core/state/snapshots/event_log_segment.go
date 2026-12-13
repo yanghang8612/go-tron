@@ -3537,50 +3537,106 @@ func unionManySortedUint64Bounded(lists [][]uint64, maxCap int) []uint64 {
 }
 
 const (
-	// eventLogUnionBatchMaxLists and eventLogUnionBatchMaxElems cap the number
-	// of posting lists and raw uint64 elements retained simultaneously before
-	// folding into the running bounded k-way union. This preserves O(N log K)
-	// throughput on multi-key queries while preventing peak-memory blowup when
-	// dozens of distinct keys all match dense overlapping postings (e.g. V2
-	// global indexes with 64 topics × 100k identical segment starts).
-	eventLogUnionBatchMaxLists = 15
+	// eventLogUnionBatchMaxLists and eventLogUnionBatchMaxElems cap the raw
+	// pending slice buffer before folding into a deduplicated balanced run.
+	eventLogUnionBatchMaxLists = 16
 	eventLogUnionBatchMaxElems = 65536
 )
 
+// eventLogPostingUnionAccumulator merges an arbitrary stream of sorted uint64
+// posting lists via balanced power-of-two size-tiered runs:
+//   - Dense overlapping inputs (e.g., 64 × 100k identical postings) land in the
+//     same size tier and immediately deduplicate in place, bounding live peak
+//     retention to at most ~2 runs instead of all K inputs.
+//   - Disjoint inputs (e.g., 64 × 65,536 disjoint postings) cascade up one tier
+//     per doubling so every element is copied O(log K) times (eliminating
+//     Θ(K²L) quadratic copy amplification).
 type eventLogPostingUnionAccumulator struct {
 	maxCap     int
-	merged     []uint64
 	pending    [][]uint64
 	pendingLen int
+	tiers      [][]uint64 // tiers[b] holds nil or a sorted run with len in [2^b, 2^(b+1))
 }
 
 func (u *eventLogPostingUnionAccumulator) add(rows []uint64) {
 	if len(rows) == 0 {
 		return
 	}
+	if len(rows) >= eventLogUnionBatchMaxElems {
+		u.pushRun(rows)
+		return
+	}
 	u.pending = append(u.pending, rows)
 	u.pendingLen += len(rows)
 	if len(u.pending) >= eventLogUnionBatchMaxLists || u.pendingLen >= eventLogUnionBatchMaxElems {
-		u.flush()
+		u.flushPending()
 	}
 }
 
-func (u *eventLogPostingUnionAccumulator) flush() {
+func (u *eventLogPostingUnionAccumulator) flushPending() {
 	if len(u.pending) == 0 {
 		return
 	}
-	if len(u.merged) > 0 {
-		u.pending = append(u.pending, u.merged)
-	}
-	u.merged = unionManySortedUint64Bounded(u.pending, u.maxCap)
+	run := unionManySortedUint64Bounded(u.pending, u.maxCap)
 	clear(u.pending)
 	u.pending = u.pending[:0]
 	u.pendingLen = 0
+	if len(run) > 0 {
+		u.pushRun(run)
+	}
+}
+
+func (u *eventLogPostingUnionAccumulator) pushRun(run []uint64) {
+	for len(run) > 0 {
+		tier := bits.Len(uint(len(run))) - 1
+		if tier >= len(u.tiers) {
+			grown := make([][]uint64, tier+1)
+			copy(grown, u.tiers)
+			u.tiers = grown
+		}
+		if len(u.tiers[tier]) == 0 {
+			u.tiers[tier] = run
+			return
+		}
+		other := u.tiers[tier]
+		u.tiers[tier] = nil
+		run = unionSortedUint64Bounded(other, run, u.maxCap)
+		// If deduplication kept the merged result inside the same size tier,
+		// place it back into that tier and stop cascading.
+		if bits.Len(uint(len(run)))-1 == tier {
+			u.tiers[tier] = run
+			return
+		}
+	}
 }
 
 func (u *eventLogPostingUnionAccumulator) finish() []uint64 {
-	u.flush()
-	return u.merged
+	u.flushPending()
+	nonEmpty := 0
+	var single []uint64
+	for _, r := range u.tiers {
+		if len(r) > 0 {
+			nonEmpty++
+			single = r
+		}
+	}
+	if nonEmpty == 0 {
+		return nil
+	}
+	if nonEmpty == 1 {
+		clear(u.tiers)
+		u.tiers = nil
+		return single
+	}
+	runs := make([][]uint64, 0, nonEmpty)
+	for _, r := range u.tiers {
+		if len(r) > 0 {
+			runs = append(runs, r)
+		}
+	}
+	clear(u.tiers)
+	u.tiers = nil
+	return unionManySortedUint64Bounded(runs, u.maxCap)
 }
 
 func intersectSortedUint64(a, b []uint64) []uint64 {

@@ -437,6 +437,8 @@ func refreshSystemHistoryRoutingWithLimitsContext(ctx context.Context, dir strin
 	if uncovered == 0 || busy && uncovered < limit {
 		return false, nil
 	}
+	ctx, releasePending := withPendingOutputScope(ctx, dir)
+	defer releasePending()
 	stats, ref, built, err := buildAdaptiveSystemHistoryRouting(ctx, dir, manifest, old, limit, startTx, limits)
 	if state != nil && state.metric != nil {
 		state.metric.attempts.Inc(int64(stats.attempts))
@@ -447,13 +449,15 @@ func refreshSystemHistoryRoutingWithLimitsContext(ctx context.Context, dir strin
 		return false, err
 	}
 	if err := contextError(ctx); err != nil {
+		releasePending()
 		if built {
 			removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
 		}
 		return false, err
 	}
 	if built {
-		if _, err := NewAggregator(dir).Integrate(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
+		if _, err := NewAggregator(dir).integrateWithPhysicalCheck(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
+			releasePending()
 			removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
 			return false, err
 		}

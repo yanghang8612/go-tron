@@ -311,6 +311,8 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 	}
 
 	outer.setPhase(historyCompactionOuterInner)
+	ctx, releasePending := withPendingOutputScope(ctx, dir)
+	defer releasePending()
 	var refs []SegmentRef
 	if historyCfg.CompactHistoryContext != nil {
 		refs, err = historyCfg.CompactHistoryContext(ctx, dir, historyCfg, selection)
@@ -318,7 +320,12 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 			return HistoryCompactionResult{}, err
 		}
 	} else if historyCfg.CompactHistory != nil {
+		endDirBuild := beginPendingSnapshotBuild(dir)
 		refs, err = historyCfg.CompactHistory(dir, historyCfg, selection)
+		if err == nil {
+			pendingOutputScopeFromContext(ctx).PinRefs(refs...)
+		}
+		endDirBuild()
 		if err != nil {
 			return HistoryCompactionResult{}, err
 		}
@@ -336,6 +343,7 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 				changes = append(changes, cloneStateDomainChangeForSegment(change))
 			}
 		}
+		endDirBuild := beginPendingSnapshotBuild(dir)
 		segRef, idxRef, accessorRef, err := historyCfg.WriteHistory(dir, SegmentRef{
 			Dataset:          historyCfg.Dataset,
 			Kind:             SegmentHistory,
@@ -344,15 +352,20 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 			AggregationSteps: selection.aggregationSteps,
 			Path:             historyCfg.HistoryPath(selection.fromTxNum, selection.toTxNum),
 		}, changes)
+		if err == nil {
+			refs = nonZeroSegmentRefs(segRef, accessorRef, idxRef)
+			pendingOutputScopeFromContext(ctx).PinRefs(refs...)
+		}
+		endDirBuild()
 		if err != nil {
 			return HistoryCompactionResult{}, err
 		}
-		refs = nonZeroSegmentRefs(segRef, accessorRef, idxRef)
 	}
 
 	if err := ctx.Err(); err != nil {
-		// The new immutable objects are not visible yet. Leave the original
-		// generation and all of its inputs intact for the next attempt.
+		// Release only THIS build's pending pins before coordinated cleanup so
+		// any peer holding the same deterministic path retains it.
+		releasePending()
 		for _, ref := range refs {
 			removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
 		}
@@ -382,7 +395,7 @@ func compactHistoryDomainContextWithSync(ctx context.Context, dir string, datase
 				stagingBinding = bound
 			}
 		}
-		mergedManifest, err := NewAggregator(dir).integrateWithSync(selection.fromTxNum, selection.toTxNum, refs, syncDir)
+		mergedManifest, err := NewAggregator(dir).integrateWithPhysicalCheckAndSync(selection.fromTxNum, selection.toTxNum, refs, syncDir)
 		if err != nil {
 			return err
 		}
@@ -887,6 +900,9 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 	if err := syncDir(dir); err != nil {
 		return err
 	}
+	if hasPendingSnapshotBuild(dir) {
+		return nil
+	}
 	keep := make(map[string]struct{}, len(manifest.Segments)+len(newRefs))
 	for _, ref := range manifest.Segments {
 		if ref.Path != "" {
@@ -921,6 +937,9 @@ func deleteObsoleteHistoryCompactionFilesWithSync(dir string, candidates []histo
 	for _, candidate := range candidates {
 		for _, ref := range append([]SegmentRef{candidate.history}, candidate.companions...) {
 			if _, ok := keep[ref.Path]; ok {
+				continue
+			}
+			if isPendingSnapshotOutput(dir, ref.Path) {
 				continue
 			}
 			if staging && ref.NormalizedDataset() == SegmentDatasetStateDomainChange {

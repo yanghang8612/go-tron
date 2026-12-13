@@ -151,14 +151,20 @@ func AcquireHistoryStagingQuarantineRetirement(ctx context.Context, dir string, 
 	if err != nil {
 		return nil, err
 	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			release()
+		}
+	}()
 	manifest, err := LoadProductionManifest(dir)
 	if err == nil {
 		err = verifyTail(ctx, manifest)
 	}
 	if err != nil {
-		release()
 		return nil, err
 	}
+	transferred = true
 	return release, nil
 }
 

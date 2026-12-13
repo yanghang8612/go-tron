@@ -342,12 +342,17 @@ func (a *Aggregator) BuildEventLogsWithBuildOptions(chain *rawdb.ChainDB, fromBl
 	if err := validateEventLogRewriteTarget(initialOld, fromBlock, toBlock); err != nil {
 		return nil, err
 	}
-	refs, err := buildEventLogPairFromChain(chain, a.dir, fromBlock, toBlock, opts)
+	pending := newPendingOutputScope(a.dir)
+	defer pending.Release()
+	refs, err := buildEventLogPairFromChainWithScope(chain, a.dir, fromBlock, toBlock, opts, pending)
 	if err != nil {
 		return nil, err
 	}
 	manifest, err := a.integrateWithManifestValidated(0, 0, refs, initialOld, func(current *Manifest) error {
-		return validateEventLogRewriteTarget(current, fromBlock, toBlock)
+		if err := validateEventLogRewriteTarget(current, fromBlock, toBlock); err != nil {
+			return err
+		}
+		return verifyPhysicalSegmentRefsExist(a.dir, refs)
 	})
 	if err != nil {
 		return nil, err
@@ -382,7 +387,9 @@ func (a *Aggregator) BuildEventLogsFromReaderWithBuildOptions(reader rawdb.Event
 		return nil, err
 	}
 	defer release()
-	refs, err := buildEventLogPairFromReader(reader, a.dir, fromBlock, toBlock, opts)
+	pending := newPendingOutputScope(a.dir)
+	defer pending.Release()
+	refs, err := buildEventLogPairFromReaderWithScope(reader, a.dir, fromBlock, toBlock, opts, pending)
 	if err != nil {
 		return nil, err
 	}
@@ -391,7 +398,10 @@ func (a *Aggregator) BuildEventLogsFromReaderWithBuildOptions(reader rawdb.Event
 	// conflicts fail closed under manifestPublicationMu. Passing visibleStart=0,
 	// visibleEnd=0 adopts the reconciled base manifest's VisibleTxStart/End.
 	manifest, err := a.integrateWithManifestValidated(0, 0, refs, initialOld, func(current *Manifest) error {
-		return validateEventLogRewriteTarget(current, fromBlock, toBlock)
+		if err := validateEventLogRewriteTarget(current, fromBlock, toBlock); err != nil {
+			return err
+		}
+		return verifyPhysicalSegmentRefsExist(a.dir, refs)
 	})
 	if err != nil {
 		return nil, err
@@ -429,6 +439,10 @@ func normalizedEventLogBuildVersion(version uint32) (uint32, error) {
 }
 
 func buildEventLogPairFromChain(chain *rawdb.ChainDB, dir string, fromBlock, toBlock uint64, opts EventLogBuildOptions) (refs []SegmentRef, buildErr error) {
+	return buildEventLogPairFromChainWithScope(chain, dir, fromBlock, toBlock, opts, nil)
+}
+
+func buildEventLogPairFromChainWithScope(chain *rawdb.ChainDB, dir string, fromBlock, toBlock uint64, opts EventLogBuildOptions, pending *pendingOutputScope) (refs []SegmentRef, buildErr error) {
 	anchor, err := requireSnapshotStageBoundaryHash(chain, rawdb.StageSnapshotEventLogBuild, toBlock)
 	if err != nil {
 		return nil, err
@@ -453,6 +467,13 @@ func buildEventLogPairFromChain(chain *rawdb.ChainDB, dir string, fromBlock, toB
 			}
 		}
 	}()
+	endDirBuild := beginPendingSnapshotBuild(dir)
+	defer endDirBuild()
+	pinAndReturn := func(built []SegmentRef) ([]SegmentRef, error) {
+		pending.PinRefs(built...)
+		endDirBuild()
+		return built, nil
+	}
 	version, err := normalizedEventLogBuildVersion(opts.Version)
 	if err != nil {
 		return nil, err
@@ -462,14 +483,14 @@ func buildEventLogPairFromChain(chain *rawdb.ChainDB, dir string, fromBlock, toB
 		if err != nil {
 			return nil, err
 		}
-		return []SegmentRef{ref, indexRef}, nil
+		return pinAndReturn([]SegmentRef{ref, indexRef})
 	}
 	if version == EventLogSegmentV5Version {
 		ref, indexRef, err := buildEventLogV5PairChainReplay(chain, dir, fromBlock, toBlock)
 		if err != nil {
 			return nil, err
 		}
-		return []SegmentRef{ref, indexRef}, nil
+		return pinAndReturn([]SegmentRef{ref, indexRef})
 	}
 	if version == EventLogSegmentV4Version {
 		ref, err := BuildEventLogV4SegmentFromChain(chain, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock)
@@ -480,7 +501,7 @@ func buildEventLogPairFromChain(chain *rawdb.ChainDB, dir string, fromBlock, toB
 		if err != nil {
 			return nil, err
 		}
-		return []SegmentRef{ref, indexRef}, nil
+		return pinAndReturn([]SegmentRef{ref, indexRef})
 	}
 	build, err := buildEventLogSegmentFromChainWithOptions(chain, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts.ETL)
 	if err != nil {
@@ -490,10 +511,14 @@ func buildEventLogPairFromChain(chain *rawdb.ChainDB, dir string, fromBlock, toB
 	if err != nil {
 		return nil, err
 	}
-	return []SegmentRef{build.Ref, indexRef}, nil
+	return pinAndReturn([]SegmentRef{build.Ref, indexRef})
 }
 
 func buildEventLogPairFromReader(reader rawdb.EventLogReader, dir string, fromBlock, toBlock uint64, opts EventLogBuildOptions) (refs []SegmentRef, buildErr error) {
+	return buildEventLogPairFromReaderWithScope(reader, dir, fromBlock, toBlock, opts, nil)
+}
+
+func buildEventLogPairFromReaderWithScope(reader rawdb.EventLogReader, dir string, fromBlock, toBlock uint64, opts EventLogBuildOptions, pending *pendingOutputScope) (refs []SegmentRef, buildErr error) {
 	version, err := normalizedEventLogBuildVersion(opts.Version)
 	if err != nil {
 		return nil, err
@@ -521,19 +546,26 @@ func buildEventLogPairFromReader(reader rawdb.EventLogReader, dir string, fromBl
 			}
 		}
 	}()
+	endDirBuild := beginPendingSnapshotBuild(dir)
+	defer endDirBuild()
+	pinAndReturn := func(built []SegmentRef) ([]SegmentRef, error) {
+		pending.PinRefs(built...)
+		endDirBuild()
+		return built, nil
+	}
 	if version == EventLogSegmentV6Version {
 		ref, indexRef, err := buildEventLogV6PairFromReaderWorkers(reader, dir, fromBlock, toBlock, eventLogPayloadWorkers())
 		if err != nil {
 			return nil, err
 		}
-		return []SegmentRef{ref, indexRef}, nil
+		return pinAndReturn([]SegmentRef{ref, indexRef})
 	}
 	if version == EventLogSegmentV5Version {
 		ref, indexRef, err := buildEventLogV5PairFromReaderWorkers(reader, dir, fromBlock, toBlock, eventLogPayloadWorkers())
 		if err != nil {
 			return nil, err
 		}
-		return []SegmentRef{ref, indexRef}, nil
+		return pinAndReturn([]SegmentRef{ref, indexRef})
 	}
 	if version == EventLogSegmentV4Version {
 		ref, err := BuildEventLogV4SegmentFromReader(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock)
@@ -544,7 +576,7 @@ func buildEventLogPairFromReader(reader rawdb.EventLogReader, dir string, fromBl
 		if err != nil {
 			return nil, err
 		}
-		return []SegmentRef{ref, indexRef}, nil
+		return pinAndReturn([]SegmentRef{ref, indexRef})
 	}
 	build, err := buildEventLogSegmentFromReaderWithOptions(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts.ETL)
 	if err != nil {
@@ -554,7 +586,7 @@ func buildEventLogPairFromReader(reader rawdb.EventLogReader, dir string, fromBl
 	if err != nil {
 		return nil, err
 	}
-	return []SegmentRef{build.Ref, indexRef}, nil
+	return pinAndReturn([]SegmentRef{build.Ref, indexRef})
 }
 
 func (a *Aggregator) BuildDerivedIndexes(db AggregatorDB, fromBlock, toBlock uint64, opts AggregatorBuildDerivedOptions) (*AggregatorBuildResult, error) {
@@ -588,23 +620,35 @@ func (a *Aggregator) BuildDerivedIndexes(db AggregatorDB, fromBlock, toBlock uin
 		}
 	}
 
+	pending := newPendingOutputScope(a.dir)
+	defer pending.Release()
 	refs := make([]SegmentRef, 0, 3)
 	if opts.BalanceTraces {
+		endBuild := beginPendingSnapshotBuild(a.dir)
 		ref, err := BuildBalanceTraceSegmentFromDBWithOptions(db, a.dir, BalanceTraceSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts.ETL)
+		if err == nil {
+			pending.PinRefs(ref)
+		}
+		endBuild()
 		if err != nil {
 			return nil, err
 		}
 		refs = append(refs, ref)
 	}
 	if opts.SectionBlooms {
+		endBuild := beginPendingSnapshotBuild(a.dir)
 		ref, err := BuildSectionBloomSegmentFromDBWithOptions(db, a.dir, SectionBloomSegmentPath(fromBlock, toBlock), fromBlock, toBlock, opts.ETL)
+		if err == nil {
+			pending.PinRefs(ref)
+		}
+		endBuild()
 		if err != nil {
 			return nil, err
 		}
 		refs = append(refs, ref)
 	}
 	if opts.EventLogs {
-		eventRefs, err := buildEventLogPairFromChain(chain, a.dir, fromBlock, toBlock, EventLogBuildOptions{Version: opts.EventLogVersion, ETL: opts.ETL})
+		eventRefs, err := buildEventLogPairFromChainWithScope(chain, a.dir, fromBlock, toBlock, EventLogBuildOptions{Version: opts.EventLogVersion, ETL: opts.ETL}, pending)
 		if err != nil {
 			return nil, err
 		}
@@ -612,13 +656,14 @@ func (a *Aggregator) BuildDerivedIndexes(db AggregatorDB, fromBlock, toBlock uin
 	}
 	sortSegments(refs)
 
-	var validate func(*Manifest) error
-	if opts.EventLogs {
-		validate = func(current *Manifest) error {
-			return validateEventLogRewriteTarget(current, fromBlock, toBlock)
+	manifest, err := a.integrateWithManifestValidated(0, 0, refs, initialOld, func(current *Manifest) error {
+		if opts.EventLogs {
+			if err := validateEventLogRewriteTarget(current, fromBlock, toBlock); err != nil {
+				return err
+			}
 		}
-	}
-	manifest, err := a.integrateWithManifestValidated(0, 0, refs, initialOld, validate)
+		return verifyPhysicalSegmentRefsExist(a.dir, refs)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -678,8 +723,30 @@ func (a *Aggregator) Integrate(visibleStart, visibleEnd uint64, refs []SegmentRe
 	return a.integrateWithOptions(visibleStart, visibleEnd, refs, nil)
 }
 
+func (a *Aggregator) integrateWithPhysicalCheck(visibleStart, visibleEnd uint64, refs []SegmentRef) (*Manifest, error) {
+	return a.integrateWithPhysicalCheckAndSync(visibleStart, visibleEnd, refs, syncSnapshotDir)
+}
+
 func (a *Aggregator) integrateWithSync(visibleStart, visibleEnd uint64, refs []SegmentRef, syncDir func(string) error) (*Manifest, error) {
 	return a.integrateWithOptionsAndSync(visibleStart, visibleEnd, refs, nil, syncDir)
+}
+
+func (a *Aggregator) integrateWithPhysicalCheckAndSync(visibleStart, visibleEnd uint64, refs []SegmentRef, syncDir func(string) error) (*Manifest, error) {
+	if a == nil || a.dir == "" {
+		return nil, errors.New("snapshots: nil aggregator or empty directory")
+	}
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
+	if err := verifyPhysicalSegmentRefsExist(a.dir, refs); err != nil {
+		return nil, err
+	}
+	var old *Manifest
+	if manifest, err := loadProductionManifestReadOnly(a.dir); err == nil {
+		old = manifest
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	return a.integrateWithManifestModeLockedWithSync(visibleStart, visibleEnd, refs, old, nil, syncDir)
 }
 
 func (a *Aggregator) integrateWithOptions(visibleStart, visibleEnd uint64, refs []SegmentRef, pagedDelegationCertified *bool) (*Manifest, error) {

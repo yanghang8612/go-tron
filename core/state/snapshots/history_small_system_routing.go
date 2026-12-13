@@ -455,6 +455,7 @@ func buildSmallSystemHistoryRoutingWithBudget(ctx context.Context, dir string, m
 	if err := contextError(ctx); err != nil {
 		return SegmentRef{}, false, err
 	}
+	pinPendingOutputFromContext(ctx, dir, ref.Path)
 	if err := os.Rename(name, filepath.Join(dir, ref.Path)); err != nil {
 		return SegmentRef{}, false, err
 	}
@@ -602,6 +603,8 @@ func refreshSmallSystemHistoryRoutingWithMinTipContext(ctx context.Context, dir 
 	}
 	smallSystemRoutingRefreshCursor.Unlock()
 	next := start
+	ctx, releasePending := withPendingOutputScope(ctx, dir)
+	defer releasePending()
 	ref, built, err := buildSmallSystemHistoryRoutingWithBudget(ctx, dir, manifest, 256, start, &next, smallSystemRoutingWorkLimit{bytes: 128 << 20, duration: 2 * time.Second})
 	if err == nil {
 		smallSystemRoutingRefreshCursor.Lock()
@@ -612,10 +615,12 @@ func refreshSmallSystemHistoryRoutingWithMinTipContext(ctx context.Context, dir 
 		return false, err
 	}
 	if err := contextError(ctx); err != nil {
+		releasePending()
 		removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
 		return false, err
 	}
-	if _, err = NewAggregator(dir).Integrate(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
+	if _, err = NewAggregator(dir).integrateWithPhysicalCheck(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
+		releasePending()
 		removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
 		return false, err
 	}

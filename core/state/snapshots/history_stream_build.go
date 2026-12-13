@@ -241,14 +241,22 @@ func buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution(ctx 
 	}
 
 	var segmentRef, indexRef, accessorRef SegmentRef
+	localPending := newPendingOutputScope(dir)
+	endBuild := beginPendingSnapshotBuild(dir)
 	published := false
 	defer func() {
+		endBuild()
 		if published {
+			localPending.Release()
 			return
 		}
+		// Release only THIS build's pending pin before coordinated ownership-aware
+		// cleanup so active, published-generation, or peer-pending outputs are
+		// never removed if a duplicate/concurrent build fails mid-finalization.
+		localPending.Release()
 		for _, output := range []SegmentRef{segmentRef, indexRef, accessorRef} {
 			if output.Path != "" {
-				_ = os.Remove(filepath.Join(dir, output.Path))
+				removeUnreferencedBuiltRoutingFile(dir, nil, output)
 			}
 		}
 	}()
@@ -257,7 +265,10 @@ func buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution(ctx 
 	if err != nil {
 		return result, err
 	}
+	localPending.PinRefs(segmentRef)
 	indexRef, accessorRef, result.accessorETL, err = finalizeStateDomainChangeBinaryCompanionsV6Context(ctx, dir, segmentRef, indexTmp, indexTmpName, v6Build, recordCount)
+	localPending.PinRefs(indexRef, accessorRef)
+	endBuild()
 	if err != nil {
 		return result, err
 	}
@@ -271,6 +282,11 @@ func buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContextExecution(ctx 
 	if err := validateBuiltStateDomainChangeBinaryFiles(dir, segmentRef, indexRef, accessorRef, recordWriter.segmentOff, recordWriter.indexWritten, recordCount, txRangeCount); err != nil {
 		return result, err
 	}
+	// Hand off pending pins to parent context scope (if any) BEFORE releasing
+	// localPending so protection overlaps with zero gap.
+	pinPendingOutputFromContext(ctx, dir, segmentRef.Path)
+	pinPendingOutputFromContext(ctx, dir, accessorRef.Path)
+	pinPendingOutputFromContext(ctx, dir, indexRef.Path)
 	published = true
 	result.refs = []SegmentRef{segmentRef, accessorRef, indexRef}
 	return result, nil

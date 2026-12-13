@@ -138,6 +138,10 @@ func pruneRetiredHistoryRoutingContext(ctx context.Context, dir string, cursor r
 		if err := contextError(ctx); err != nil {
 			return result, err
 		}
+		if isPendingSnapshotOutput(dir, path) {
+			result.Deferred = true
+			continue
+		}
 		full := filepath.Join(dir, path)
 		before, e := os.Lstat(full)
 		if os.IsNotExist(e) {
@@ -357,6 +361,9 @@ func removeUnreferencedBuiltRoutingFile(dir string, manifest *Manifest, ref Segm
 			return
 		}
 	}
+	if isPendingSnapshotOutput(dir, ref.Path) {
+		return
+	}
 	finishEvict := beginEvictImmutableReadCachesForPath(dir, ref.Path)
 	defer finishEvict()
 	_ = os.Remove(filepath.Join(dir, ref.Path))
@@ -538,6 +545,9 @@ func CleanupOrphanRoutingFiles(ctx context.Context, dir string, olderThan time.D
 	for rel, ref := range candidates {
 		if err := contextError(ctx); err != nil {
 			return result, err
+		}
+		if isPendingSnapshotOutput(dir, rel) {
+			continue
 		}
 		full := filepath.Join(dir, rel)
 		before, e := os.Lstat(full)

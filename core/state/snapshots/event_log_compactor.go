@@ -191,7 +191,14 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 	}
 	defer releaseReader()
 
+	pending := newPendingOutputScope(dir)
+	defer pending.Release()
+	endBuild := beginPendingSnapshotBuild(dir)
 	v5Ref, idxRef, err := buildAnchoredEventLogV6Pair(reader, dir, sel.fromBlock, sel.toBlock, sel.sources)
+	if err == nil {
+		pending.PinRefs(v5Ref, idxRef)
+	}
+	endBuild()
 	releaseReader()
 	if err != nil {
 		return EventLogCompactionResult{}, err
@@ -217,6 +224,7 @@ func CompactEventLogsContext(ctx context.Context, dir string, cfg EventLogCompac
 
 	publishRefs := []SegmentRef{v5Ref, idxRef}
 	published, pendingTrimmed, err := publishEventLogCompactionManifestWithPendingTrim(dir, sel, publishRefs, cfg.PendingRetiredTrim)
+	pending.Release()
 	if err != nil {
 		return EventLogCompactionResult{}, err
 	}
@@ -748,6 +756,9 @@ func publishEventLogCompactionManifestWithPendingTrim(dir string, sel eventLogCo
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
 
+	if err := verifyPhysicalSegmentRefsExist(dir, publishRefs); err != nil {
+		return nil, 0, err
+	}
 	current, err := loadProductionManifestReadOnly(dir)
 	if err != nil {
 		return nil, 0, err
@@ -874,6 +885,9 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 	if err := syncDir(dir); err != nil {
 		return nil, err
 	}
+	if hasPendingSnapshotBuild(dir) {
+		return nil, nil
+	}
 	keep := make(map[string]struct{}, len(manifest.Segments)+len(newRefs))
 	for _, ref := range manifest.Segments {
 		keep[ref.Path] = struct{}{}
@@ -899,6 +913,9 @@ func deleteObsoleteEventLogCompactionFilesWithSync(dir string, sources, replaced
 			continue
 		}
 		if _, protected := keep[ref.Path]; protected {
+			continue
+		}
+		if isPendingSnapshotOutput(dir, ref.Path) {
 			continue
 		}
 		finishEvict := beginEvictImmutableReadCachesForPath(dir, ref.Path)

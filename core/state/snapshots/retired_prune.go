@@ -82,9 +82,10 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 				return &PruneRetiredSegmentFilesResult{DeferredForStaging: true}, err
 			}
 		}
-		binding.mu.Lock()
-		defer binding.mu.Unlock()
-		if !binding.ready {
+		// Check readiness without holding binding.mu across caller-supplied
+		// active-manifest verification so a verifyActive callback calling
+		// AcquireHistoryStagingPublicationRead cannot self-deadlock.
+		if !binding.isReady() {
 			return &PruneRetiredSegmentFilesResult{DeferredForStaging: true}, nil
 		}
 	}
@@ -97,18 +98,23 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 	}
 	probeRelease()
 
-	var (
-		manifestDigest [32]byte
-		hasDigest      bool
-	)
-	if dir != "" {
-		if rawManifest, readErr := os.ReadFile(filepath.Join(dir, ManifestFile)); readErr == nil {
-			manifestDigest = sha256.Sum256(rawManifest)
-			hasDigest = true
-		}
+	if dir == "" {
+		return nil, errors.New("snapshots: retired segment prune directory is empty")
+	}
+	// Read manifest.json ONCE into a single immutable byte snapshot and derive
+	// the digest, inspected manifest, and staging retirement identities from
+	// that exact snapshot (eliminating multi-read A -> B -> A mismatch).
+	rawManifest, err := os.ReadFile(filepath.Join(dir, ManifestFile))
+	if err != nil {
+		return nil, err
+	}
+	manifestDigest := sha256.Sum256(rawManifest)
+	snapshotManifest, err := decodeProductionManifest(rawManifest)
+	if err != nil {
+		return nil, err
 	}
 
-	inspection, err := inspectRetiredSegmentFiles(ctx, dir, "retired prune", verifyActive)
+	inspection, err := inspectRetiredSegmentFilesFromManifest(ctx, dir, snapshotManifest, "retired prune", verifyActive)
 	if err != nil {
 		return nil, err
 	}
@@ -124,27 +130,30 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 	var retiredIDs map[string][32]byte
 	var stateHistoryPaths map[string]struct{}
 	if staging {
-		manifest, err := loadProductionManifestReadOnly(dir)
-		if err != nil {
-			return result, err
-		}
-		retiredIDs, _, err = retiredHistoryStagingTrios(manifest)
+		retiredIDs, _, err = retiredHistoryStagingTrios(snapshotManifest)
 		if err != nil {
 			return result, err
 		}
 		stateHistoryPaths = make(map[string]struct{})
-		for _, ref := range manifest.Retired {
+		for _, ref := range snapshotManifest.Retired {
 			if ref.NormalizedDataset() == SegmentDatasetStateDomainChange && (ref.Kind == SegmentHistory || ref.Kind == SegmentInverted || ref.Kind == SegmentAccessor) {
 				stateHistoryPaths[ref.Path] = struct{}{}
 			}
 		}
 	}
 
-	// Acquire the exclusive retirement gate and manifest publication lock only
-	// for durability confirmation, final manifest-identity recheck, and physical
-	// unlinks (obeying binding.mu -> historyRetirement -> manifestPublicationMu
-	// -> immutableReadCacheRegistry.mu -> cache.mu), never across active-view
-	// verification.
+	// Reacquire binding.mu (when staged) BEFORE historyRetirement ->
+	// manifestPublicationMu (strictly preserving acyclic lock ordering),
+	// revalidate readiness, manifest identity, active paths, durability, and
+	// pending output reservations, then perform physical unlinks.
+	if staging {
+		binding.mu.Lock()
+		defer binding.mu.Unlock()
+		if !binding.ready {
+			result.DeferredForStaging = true
+			return result, nil
+		}
+	}
 	release, ok := tryHistoryRetirement()
 	if !ok {
 		result.DeferredForReaders = true
@@ -153,20 +162,31 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 	defer release()
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
-	if !hasDigest {
-		result.DeferredForReaders = true
-		return result, nil
-	}
 	currentRawManifest, err := os.ReadFile(filepath.Join(dir, ManifestFile))
 	if err != nil || sha256.Sum256(currentRawManifest) != manifestDigest {
 		result.DeferredForReaders = true
 		return result, nil
+	}
+	liveManifest, err := decodeProductionManifest(currentRawManifest)
+	if err != nil {
+		result.DeferredForReaders = true
+		return result, nil
+	}
+	liveActive := make(map[string]struct{}, len(liveManifest.Segments))
+	for _, ref := range liveManifest.Segments {
+		if ref.Path != "" {
+			liveActive[ref.Path] = struct{}{}
+		}
 	}
 	// Confirm the authoritative on-disk manifest is durably synced before
 	// unlinking any retired inputs, covering both staged and non-staged dirs
 	// after a prior post-rename syncDir failure.
 	if err := syncDir(dir); err != nil {
 		return result, err
+	}
+	if hasPendingSnapshotBuild(dir) {
+		result.DeferredForReaders = true
+		return result, nil
 	}
 	publishedActive := make(map[string]struct{})
 	published, err := LoadPublishedSnapshotManifests(dir)
@@ -183,8 +203,16 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
+		if _, activeNow := liveActive[file.Path]; activeNow {
+			result.FilesSkippedActive++
+			continue
+		}
 		if _, protected := publishedActive[file.Path]; protected {
 			result.FilesSkippedPublished++
+			continue
+		}
+		if isPendingSnapshotOutput(dir, file.Path) {
+			result.DeferredForReaders = true
 			continue
 		}
 		if staging {
@@ -254,6 +282,22 @@ func inspectRetiredSegmentFiles(ctx context.Context, dir, operation string, veri
 	manifest, err := loadProductionManifestReadOnly(dir)
 	if err != nil {
 		return nil, err
+	}
+	return inspectRetiredSegmentFilesFromManifest(ctx, dir, manifest, operation, verifyActive)
+}
+
+func inspectRetiredSegmentFilesFromManifest(ctx context.Context, dir string, manifest *Manifest, operation string, verifyActive ActiveManifestVerifier) (*RetiredSegmentFileInspection, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if dir == "" {
+		return nil, errors.New("snapshots: retired segment prune directory is empty")
+	}
+	if manifest == nil {
+		return nil, errors.New("snapshots: nil manifest for retired inspection")
 	}
 	result := &RetiredSegmentFileInspection{RetiredSegments: len(manifest.Retired)}
 	if len(manifest.Retired) == 0 {

@@ -2161,6 +2161,7 @@ func buildAccountHistoryRoutingShard(
 	}
 	ref.Checksum = fmt.Sprintf("sha256:%x", hash.Sum(nil))
 	ref.Path = fmt.Sprintf("history/account-routing-%d-%d-%x.route", from, to, hash.Sum(nil))
+	pinPendingOutputFromContext(ctx, dir, ref.Path)
 	if err = os.Rename(name, filepath.Join(dir, ref.Path)); err != nil {
 		return ref, false, err
 	}
@@ -2351,6 +2352,8 @@ func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir stri
 		return false, nil
 	}
 	defer historyReadLeaseGate.RUnlock()
+	ctx, releasePending := withPendingOutputScope(ctx, dir)
+	defer releasePending()
 	manifest, err := loadProductionManifestReadOnly(dir)
 	if os.IsNotExist(err) {
 		return false, nil
@@ -2499,10 +2502,12 @@ func refreshAccountHistoryRoutingWithPolicyContext(ctx context.Context, dir stri
 		return false, nil
 	}
 	if err := contextError(ctx); err != nil {
+		releasePending()
 		removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
 		return false, err
 	}
-	if _, err = NewAggregator(dir).Integrate(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
+	if _, err = NewAggregator(dir).integrateWithPhysicalCheck(manifest.VisibleTxStart, manifest.VisibleTxEnd, []SegmentRef{ref}); err != nil {
+		releasePending()
 		removeUnreferencedBuiltRoutingFile(dir, manifest, ref)
 		return false, err
 	}

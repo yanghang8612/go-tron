@@ -921,6 +921,10 @@ func (c *ImmutableReadCache) evictPathLocked(relPath string) []func() error {
 		}
 		delete(c.accByPath, relPath)
 	}
+	c.accPageMu.Lock()
+	c.accDirPages.evictPath(relPath)
+	c.accLeafPages.evictPath(relPath)
+	c.accPageMu.Unlock()
 	if keys := c.storByPath[relPath]; len(keys) > 0 {
 		for k := range keys {
 			if elem, ok := c.storEntries[k]; ok {
@@ -931,6 +935,10 @@ func (c *ImmutableReadCache) evictPathLocked(relPath string) []func() error {
 		}
 		delete(c.storByPath, relPath)
 	}
+	c.storPageMu.Lock()
+	c.storDirPages.evictPath(relPath)
+	c.storLeafPages.evictPath(relPath)
+	c.storPageMu.Unlock()
 	if keys := c.auxByPath[relPath]; len(keys) > 0 {
 		for k := range keys {
 			if elem, ok := c.auxEntries[k]; ok {
@@ -941,6 +949,10 @@ func (c *ImmutableReadCache) evictPathLocked(relPath string) []func() error {
 		}
 		delete(c.auxByPath, relPath)
 	}
+	c.auxPageMu.Lock()
+	c.auxDirPages.evictPath(relPath)
+	c.auxLeafPages.evictPath(relPath)
+	c.auxPageMu.Unlock()
 	if keys := c.kvByPath[relPath]; len(keys) > 0 {
 		for k := range keys {
 			if elem, ok := c.kvEntries[k]; ok {
@@ -1615,6 +1627,37 @@ func (l *accountRoutingPageLRU) reset() {
 	clear(l.items)
 }
 
+func (l *accountRoutingPageLRU) evictPath(relPath string) {
+	if l == nil || len(l.items) == 0 || relPath == "" {
+		return
+	}
+	for elem := l.order.Front(); elem != nil; {
+		next := elem.Next()
+		entry := elem.Value.(*accountRoutingPageLRUEntry)
+		if entry.key.shard.path == relPath {
+			l.order.Remove(elem)
+			delete(l.items, entry.key)
+		}
+		elem = next
+	}
+}
+
+// putRoutingPageIfLive inserts a validated routing page only if the parent
+// cache is still open, the owning descriptor entry has not been retired, and
+// its path is not currently retiring. Acquires c.mu -> pageMu matching Close()
+// and evictPathLocked lock ordering.
+func (c *ImmutableReadCache) putRoutingPageIfLive(entryRetired *bool, pageMu *sync.Mutex, lru *accountRoutingPageLRU, key immutableAccountPageKey, page []byte) {
+	c.mu.Lock()
+	if c.closed || *entryRetired || c.retiringPaths[key.shard.path] > 0 {
+		c.mu.Unlock()
+		return
+	}
+	pageMu.Lock()
+	lru.put(key, page)
+	pageMu.Unlock()
+	c.mu.Unlock()
+}
+
 type cachedAccountRouting struct {
 	key      immutableAccountRoutingKey
 	file     *os.File
@@ -1666,9 +1709,7 @@ func (r *cachedAccountRouting) directory(ctx context.Context, index uint64) ([]b
 	if !allZeroRoutingBytes(page[n*accountRoutingDirectoryEntryBytes:]) || index+1 < h.directories && bytes.Compare(previous, r.metadata.rootEntry(index + 1)[:21]) >= 0 {
 		return nil, errAccountRoutingCorrupt
 	}
-	r.parent.accPageMu.Lock()
-	r.parent.accDirPages.put(pageKey, page)
-	r.parent.accPageMu.Unlock()
+	r.parent.putRoutingPageIfLive(&r.retired, &r.parent.accPageMu, r.parent.accDirPages, pageKey, page)
 	return page, nil
 }
 
@@ -1708,9 +1749,7 @@ func (r *cachedAccountRouting) pageWithDir(ctx context.Context, index uint64, di
 	if err := validateAccountRoutingDataPage(r.metadata, dir, index, page); err != nil {
 		return nil, err
 	}
-	r.parent.accPageMu.Lock()
-	r.parent.accLeafPages.put(pageKey, page)
-	r.parent.accPageMu.Unlock()
+	r.parent.putRoutingPageIfLive(&r.retired, &r.parent.accPageMu, r.parent.accLeafPages, pageKey, page)
 	return page, nil
 }
 
@@ -1935,9 +1974,7 @@ func (r *cachedHashedRouting) directory(ctx context.Context, index uint64) ([]by
 	if err := validateHashedRoutingDirectoryPage(r.metadata, index, page, r.family.corruptErr); err != nil {
 		return nil, err
 	}
-	r.pageMu.Lock()
-	r.dirPages.put(pageKey, page)
-	r.pageMu.Unlock()
+	r.parent.putRoutingPageIfLive(&r.retired, r.pageMu, r.dirPages, pageKey, page)
 	return page, nil
 }
 
@@ -1977,9 +2014,7 @@ func (r *cachedHashedRouting) pageWithDir(ctx context.Context, index uint64, dir
 	if err := validateHashedRoutingDataPage(r.metadata, dir, index, page, r.family.corruptErr); err != nil {
 		return nil, err
 	}
-	r.pageMu.Lock()
-	r.leafPages.put(pageKey, page)
-	r.pageMu.Unlock()
+	r.parent.putRoutingPageIfLive(&r.retired, r.pageMu, r.leafPages, pageKey, page)
 	return page, nil
 }
 

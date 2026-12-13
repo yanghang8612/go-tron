@@ -1741,6 +1741,9 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		}
 		return nil
 	}
+	ctx, releasePending := withPendingOutputScope(ctx, r.cfg.Dir)
+	defer releasePending()
+	pendingScope := pendingOutputScopeFromContext(ctx)
 	buildHistory := func() ([]SegmentRef, error) {
 		relPath := historyCfg.HistoryPath(fromTxNum, toTxNum)
 		if historyCfg.Dataset == SegmentDatasetStateDomainChange && productionManifest != nil && productionManifest.HistoryStagingResetEpoch != 0 {
@@ -1756,13 +1759,22 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		if readOptions.enabled() {
 			return nil, errors.New("snapshots: enhanced history reader requires a context-aware bounded builder")
 		}
+		endBuild := beginPendingSnapshotBuild(r.cfg.Dir)
+		defer endBuild()
+		var built []SegmentRef
+		var err error
 		if historyCfg.BuildHistoryBlockRange != nil {
-			return historyCfg.BuildHistoryBlockRange(historyDB, r.cfg.Dir, fromTxNum, toTxNum, startBlock, cutoffBlock, relPath)
+			built, err = historyCfg.BuildHistoryBlockRange(historyDB, r.cfg.Dir, fromTxNum, toTxNum, startBlock, cutoffBlock, relPath)
+		} else {
+			built, err = historyCfg.BuildHistory(historyDB, r.cfg.Dir, fromTxNum, toTxNum, relPath)
 		}
-		return historyCfg.BuildHistory(historyDB, r.cfg.Dir, fromTxNum, toTxNum, relPath)
+		if err == nil {
+			pendingScope.PinRefs(built...)
+		}
+		return built, err
 	}
 	buildEvents := func() ([]SegmentRef, error) {
-		return buildEventLogPairFromChain(chainDB, r.cfg.Dir, startBlock, cutoffBlock, EventLogBuildOptions{Version: r.cfg.EventLogVersion, ETL: r.cfg.ETL})
+		return buildEventLogPairFromChainWithScope(chainDB, r.cfg.Dir, startBlock, cutoffBlock, EventLogBuildOptions{Version: r.cfg.EventLogVersion, ETL: r.cfg.ETL}, pendingScope)
 	}
 	historyBuildStarted := time.Now()
 	if coldSnapshotLog.DebugEnabled() {
@@ -1924,11 +1936,13 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	buildProgress.SetPhase("publish")
 	publishStarted := time.Now()
 	metadataStarted = time.Now()
-	var validate func(*Manifest) error
-	if eventLogBuilt {
-		validate = func(current *Manifest) error {
-			return validateEventLogRewriteTarget(current, startBlock, cutoffBlock)
+	validate := func(current *Manifest) error {
+		if eventLogBuilt {
+			if err := validateEventLogRewriteTarget(current, startBlock, cutoffBlock); err != nil {
+				return err
+			}
 		}
+		return verifyPhysicalSegmentRefsExist(r.cfg.Dir, refs)
 	}
 	manifest, retiredSweep, err := r.integrateWithRetiredMetadataSweepValidated(ctx, aggregator, fromTxNum, toTxNum, refs, productionManifest, validate)
 	result.RetiredMetadataScanned = retiredSweep.Scanned
@@ -2811,9 +2825,16 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 			return syncCriticalEventLog, err
 		}
 	}
+	sidecarPending := newPendingOutputScope(r.cfg.Dir)
+	defer sidecarPending.Release()
 	if plan.balance != nil {
 		phaseStarted := time.Now()
+		endBuild := beginPendingSnapshotBuild(r.cfg.Dir)
 		traceRefs, buildErr := r.balanceTracePass(chainDB, db, plan.balance.from, plan.balance.to)
+		if buildErr == nil {
+			sidecarPending.PinRefs(traceRefs...)
+		}
+		endBuild()
 		if buildErr != nil {
 			return syncCriticalEventLog, buildErr
 		}
@@ -2826,10 +2847,10 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 	var eventLogRef, eventLogIndexRef SegmentRef
 	if plan.event != nil {
 		phaseStarted := time.Now()
-		eventRefs, buildErr := buildEventLogPairFromChain(chainDB, r.cfg.Dir, plan.event.from, plan.event.to, EventLogBuildOptions{
+		eventRefs, buildErr := buildEventLogPairFromChainWithScope(chainDB, r.cfg.Dir, plan.event.from, plan.event.to, EventLogBuildOptions{
 			Version: r.cfg.EventLogVersion,
 			ETL:     r.cfg.ETL,
-		})
+		}, sidecarPending)
 		if buildErr != nil {
 			return syncCriticalEventLog, buildErr
 		}
@@ -2843,8 +2864,13 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 	}
 	if plan.section != nil {
 		phaseStarted := time.Now()
+		endBuild := beginPendingSnapshotBuild(r.cfg.Dir)
 		ref, buildErr := BuildSectionBloomSegmentFromDBWithOptions(db, r.cfg.Dir,
 			SectionBloomSegmentPath(plan.section.from, plan.section.to), plan.section.from, plan.section.to, r.cfg.ETL)
+		if buildErr == nil {
+			sidecarPending.PinRefs(ref)
+		}
+		endBuild()
 		if buildErr != nil {
 			return syncCriticalEventLog, buildErr
 		}
@@ -2872,11 +2898,13 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 		preEventBlock, preEventOK = eventLogBuildBlockFromManifest(manifest)
 	}
 	publishStarted := time.Now()
-	var validate func(*Manifest) error
-	if plan.event != nil {
-		validate = func(current *Manifest) error {
-			return validateEventLogRewriteTarget(current, plan.event.from, plan.event.to)
+	validate := func(current *Manifest) error {
+		if plan.event != nil {
+			if err := validateEventLogRewriteTarget(current, plan.event.from, plan.event.to); err != nil {
+				return err
+			}
 		}
+		return verifyPhysicalSegmentRefsExist(r.cfg.Dir, refs)
 	}
 	updated, err := NewAggregator(r.cfg.Dir).integrateWithManifestValidated(manifest.VisibleTxStart, manifest.VisibleTxEnd, refs, baseManifest, validate)
 	if err != nil {

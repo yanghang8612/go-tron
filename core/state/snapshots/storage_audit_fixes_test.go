@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/rawdb/etl"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 )
@@ -2983,24 +2985,99 @@ func TestStorage20_TwoListUnionBoundedAndSparseRangePostingsCompacted(t *testing
 	})
 
 	t.Run("dense_overlapping_v2_index_bounded_batch_union", func(t *testing.T) {
-		// Unit verification of bounded batch-fold accumulator on dense 64 × 100k
-		// overlapping lists: pending never retains all 64 lists simultaneously,
+		// Unit verification of balanced size-tiered accumulator on 64 INDEPENDENTLY
+		// ALLOCATED 100k overlapping lists: total retained elements across pending
+		// and tiers never exceed 100,000 (1 deduplicated run, NOT 64 × 100k),
 		// and final merged result respects maxCap.
 		const nElems = 100000
-		dense := make([]uint64, nElems)
-		for i := range dense {
-			dense[i] = uint64(i + 1)
-		}
 		acc := eventLogPostingUnionAccumulator{maxCap: nElems}
 		for i := 0; i < 64; i++ {
-			acc.add(dense)
-			if len(acc.pending) > eventLogUnionBatchMaxLists || acc.pendingLen >= eventLogUnionBatchMaxElems {
-				t.Fatalf("step %d exceeded bounded pending batch: lists=%d elems=%d", i, len(acc.pending), acc.pendingLen)
+			list := make([]uint64, nElems)
+			for j := range list {
+				list[j] = uint64(j + 1)
+			}
+			acc.add(list)
+			retainedElems := acc.pendingLen
+			for _, tier := range acc.tiers {
+				retainedElems += len(tier)
+			}
+			if retainedElems > nElems {
+				t.Fatalf("step %d retained %d elements across pending/tiers, want <= %d", i, retainedElems, nElems)
 			}
 		}
 		merged := acc.finish()
 		if len(merged) != nElems || cap(merged) > nElems || merged[0] != 1 || merged[nElems-1] != nElems {
 			t.Fatalf("dense accumulator result len=%d cap=%d, want len=%d cap<=%d", len(merged), cap(merged), nElems, nElems)
+		}
+
+		// Disjoint 64 × 65,536 = 4,194,304 unique elements (32 MiB output):
+		// Balanced size-tiered merging must avoid Θ(K²L) quadratic copying
+		// (~192 MiB O(N log K) total merge allocs vs 1,039.5 MiB quadratic).
+		const kDisjoint = 64
+		const perList = 65536
+		disjointInputs := make([][]uint64, kDisjoint)
+		for i := 0; i < kDisjoint; i++ {
+			list := make([]uint64, perList)
+			base := uint64(i * perList)
+			for j := 0; j < perList; j++ {
+				list[j] = base + uint64(j)
+			}
+			disjointInputs[i] = list
+		}
+		var beforeStats, afterStats runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&beforeStats)
+		disjointAcc := eventLogPostingUnionAccumulator{maxCap: kDisjoint * perList}
+		for _, list := range disjointInputs {
+			disjointAcc.add(list)
+		}
+		disjointOut := disjointAcc.finish()
+		runtime.ReadMemStats(&afterStats)
+		allocDelta := afterStats.TotalAlloc - beforeStats.TotalAlloc
+		if len(disjointOut) != kDisjoint*perList || cap(disjointOut) > kDisjoint*perList {
+			t.Fatalf("disjoint union len=%d cap=%d, want len=%d cap<=%d", len(disjointOut), cap(disjointOut), kDisjoint*perList, kDisjoint*perList)
+		}
+		if disjointOut[0] != 0 || disjointOut[len(disjointOut)-1] != kDisjoint*perList-1 {
+			t.Fatalf("disjoint union endpoints = [%d..%d]", disjointOut[0], disjointOut[len(disjointOut)-1])
+		}
+		// Quadratic flat folding allocates ~1,039.5 MiB; O(N log K) balanced tiers allocates ~192 MiB.
+		const maxSubQuadraticBytes = 350 << 20
+		if allocDelta > maxSubQuadraticBytes {
+			t.Fatalf("disjoint 64x65536 union allocated %.1f MiB (> %d MiB sub-quadratic bound)", float64(allocDelta)/(1<<20), maxSubQuadraticBytes>>20)
+		}
+
+		// End-to-end production V5 candidate lookup with 32 disjoint topics.
+		disjointDir := t.TempDir()
+		dAddr := common.BytesToAddress(eventLogTestAddress(0x7a))
+		dRawAddr := eventLogV3PayloadAddress(dAddr)
+		dTopics := make([]common.Hash, 32)
+		dRows := make([]EventLog, 0, 32*10)
+		for ti := range dTopics {
+			binary.BigEndian.PutUint64(dTopics[ti][24:], uint64(0xa000+ti))
+			for j := 0; j < 10; j++ {
+				rowIdx := uint64(ti*10 + j)
+				var txH, blkH common.Hash
+				binary.BigEndian.PutUint64(txH[24:], rowIdx+1)
+				binary.BigEndian.PutUint64(blkH[24:], rowIdx+1)
+				dRows = append(dRows, EventLog{
+					BlockNum: rowIdx + 1, TxIndex: 0, LogIndex: 0,
+					TxHash: txH, BlockHash: blkH, Address: dAddr,
+					Log: &corepb.TransactionInfo_Log{Address: dRawAddr, Topics: [][]byte{dTopics[ti][:]}},
+				})
+			}
+		}
+		dRef, err := BuildEventLogV5SegmentFromReader(eventLogRowsReader{rows: dRows}, disjointDir, "event-logs/disjoint-32topics.evlog", 1, 320)
+		if err != nil {
+			t.Fatalf("build disjoint 32-topic segment: %v", err)
+		}
+		dSeg, err := OpenEventLogSegment(disjointDir, dRef)
+		if err != nil {
+			t.Fatalf("open disjoint segment: %v", err)
+		}
+		defer dSeg.Close()
+		gotDisjoint, have, err := dSeg.lookupEventLogV3CandidateRowsInRange(EventLogFilter{Topics: [][]common.Hash{dTopics}}, 0, dSeg.header.rowCount)
+		if err != nil || !have || len(gotDisjoint) != 320 || gotDisjoint[0] != 0 || gotDisjoint[319] != 319 {
+			t.Fatalf("disjoint 32-topic lookup len=%d have=%v err=%v", len(gotDisjoint), have, err)
 		}
 
 		// End-to-end V2 global EventLogIndexSegment with 32 distinct topics all
@@ -3218,11 +3295,24 @@ func TestStorage12_Round3_ColdBuilderAndMigrateEndToEnd(t *testing.T) {
 			t.Fatalf("normal cold-builder publish resurrected deleted manifest.json: statErr=%v", statErr)
 		}
 
-		// (d) Event-log range callback rejects narrower [1,5] over active [1,10].
+		// (d) Event-log range callback rejects crossing active SegmentEventLogIndex [1,10]
+		// even when incoming refs contain ONLY SegmentEventLog [1,5] covering active
+		// SegmentEventLog [1,5] (proving validateEventLogRewriteTarget callback itself
+		// rejects it rather than being masked by validateEventLogCoveragePreserved).
 		evDir := t.TempDir()
-		wideRef := buildTestEventLogV5SegmentWithData(t, evDir, "event-logs/wide-1-10.evlog", 1, 10)
-		wideRef.ToTxNum = 10
-		if err := PublishManifest(evDir, NewManifest(0, 0, []SegmentRef{wideRef})); err != nil {
+		ref15, err := BuildEventLogV5SegmentFromReader(eventLogRowsReader{rows: makeTestEventLogRows(1, 5)}, evDir, "event-logs/split-1-5.evlog", 1, 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref610, err := BuildEventLogV5SegmentFromReader(eventLogRowsReader{rows: makeTestEventLogRows(6, 10)}, evDir, "event-logs/split-6-10.evlog", 6, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wideIdx, err := BuildEventLogIndexSegmentFromEventLogSegments(evDir, []SegmentRef{ref15, ref610}, EventLogIndexSegmentPath(1, 10))
+		if err != nil {
+			t.Fatalf("BuildEventLogIndexSegmentFromEventLogSegments: %v", err)
+		}
+		if err := PublishManifest(evDir, NewManifest(0, 0, []SegmentRef{ref15, ref610, wideIdx})); err != nil {
 			t.Fatal(err)
 		}
 		evOld, err := LoadProductionManifest(evDir)
@@ -3230,12 +3320,19 @@ func TestStorage12_Round3_ColdBuilderAndMigrateEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 		evRunner := &Runner{cfg: Config{Dir: evDir}}
-		narrowRef := buildTestEventLogV5SegmentWithData(t, evDir, "event-logs/narrow-1-5.evlog", 1, 5)
-		narrowRef.ToTxNum = 5
-		if _, _, err := evRunner.integrateWithRetiredMetadataSweepValidated(ctx, NewAggregator(evDir), 0, 0, []SegmentRef{narrowRef}, evOld, func(current *Manifest) error {
+		narrowMainOnly, err := BuildEventLogV5SegmentFromReader(eventLogRowsReader{rows: makeTestEventLogRows(1, 5)}, evDir, "event-logs/replace-main-1-5.evlog", 1, 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Verify structural coverage guard alone WOULD allow narrowMainOnly (it covers ref15 and does not overlap wideIdx's Kind):
+		if err := validateEventLogCoveragePreserved(evOld, []SegmentRef{narrowMainOnly}); err != nil {
+			t.Fatalf("expected structural coverage guard alone to pass main-only [1,5] replacement, got: %v", err)
+		}
+		// Yet integrateWithRetiredMetadataSweepValidated with validateEventLogRewriteTarget MUST reject because wideIdx [1,10] crosses [1,5]!
+		if _, _, err := evRunner.integrateWithRetiredMetadataSweepValidated(ctx, NewAggregator(evDir), 0, 0, []SegmentRef{narrowMainOnly}, evOld, func(current *Manifest) error {
 			return validateEventLogRewriteTarget(current, 1, 5)
 		}); err == nil {
-			t.Fatal("expected validated cold-builder sweep to reject narrower [1,5] event-log replacement")
+			t.Fatal("expected validated cold-builder sweep callback to reject [1,5] replacement crossing active SegmentEventLogIndex [1,10]")
 		}
 	})
 }
@@ -3287,15 +3384,64 @@ func TestStorage11_Round3_RemoveUnreferencedRoutingAndNonStagedDurability(t *tes
 			t.Fatalf("removeUnreferencedBuiltRoutingFile deleted file despite unreadable manifest: %v", statErr)
 		}
 
-		// Restore valid manifest without orphanRef: genuinely unreferenced file IS removed
-		// and evicted from ImmutableReadCache.
-		if err := PublishManifest(dir, preBuild); err != nil {
+		// Restore valid manifest WITH storRef, publish a signed catalog retaining storRef,
+		// then revert live manifest to preBuild (so storRef is referenced ONLY by the
+		// published snapshot catalog): removeUnreferencedBuiltRoutingFile MUST retain storRef!
+		catChain := ChainIdentity{ChainID: 1, NetworkID: 1, GenesisHash: (common.Hash{0x11}).Hex(), ForkConfigHash: checksumBytes([]byte("cat-chain"))}
+		withStor := cloneManifest(preBuild)
+		withStor.Generation = preBuild.Generation + 10
+		withStor.Chain = &catChain
+		withStor.Segments = append(append([]SegmentRef(nil), preBuild.Segments...), storRef)
+		if err := PublishManifest(dir, withStor); err != nil {
 			t.Fatal(err)
 		}
-		cache := newImmutableReadCache(dir, DefaultImmutableReadCacheConfig())
+		_, privKey, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := PublishSignedSnapshotCatalog(dir, privKey); err != nil {
+			t.Fatalf("PublishSignedSnapshotCatalog: %v", err)
+		}
+		reverted := cloneManifest(preBuild)
+		reverted.Generation = withStor.Generation + 1
+		if err := PublishManifest(dir, reverted); err != nil {
+			t.Fatal(err)
+		}
+		removeUnreferencedBuiltRoutingFile(dir, preBuild, storRef)
+		if _, statErr := os.Stat(filepath.Join(dir, storRef.Path)); statErr != nil {
+			t.Fatalf("removeUnreferencedBuiltRoutingFile deleted file still pinned by published snapshot catalog: %v", statErr)
+		}
+
+		// Genuinely unreferenced routing file with an ACTUAL cached FD in ImmutableReadCache:
+		// removeUnreferencedBuiltRoutingFile MUST evict the cached descriptor AND remove the file!
+		dirEvict := t.TempDir()
+		histRefs2 := writeStorageRoutingTestSegment(t, dirEvict, 1, 1, storageRoutingTestChange(1, owner, storageRoutingTestSlot(1), "v1"))
+		if err := PublishManifest(dirEvict, NewManifest(1, 1, histRefs2)); err != nil {
+			t.Fatal(err)
+		}
+		base2, err := LoadProductionManifest(dirEvict)
+		if err != nil {
+			t.Fatal(err)
+		}
+		unpubStorRef, ok, err := buildStorageHistoryRoutingWithPolicy(ctx, dirEvict, base2, 1, storageRoutingIdleDictionaryKeys, storageRoutingShardPolicy{maxSources: 1, targetRows: 1000, targetBytes: 1 << 20}, true)
+		if err != nil || !ok {
+			t.Fatalf("buildStorageHistoryRoutingWithPolicy(dirEvict): ok=%v err=%v", ok, err)
+		}
+		cache := newImmutableReadCache(dirEvict, DefaultImmutableReadCacheConfig())
 		defer cache.Close()
-		removeUnreferencedBuiltRoutingFile(dir, preBuild, orphanRef)
-		if _, statErr := os.Stat(filepath.Join(dir, orphanRef.Path)); !os.IsNotExist(statErr) {
+		cachedStor, err := cache.acquireStorageRouting(ctx, dirEvict, unpubStorRef)
+		if err != nil {
+			t.Fatalf("acquireStorageRouting: %v", err)
+		}
+		_ = cachedStor.Close()
+		if st := cache.Stats(); st.StorageOpenFDs != 1 {
+			t.Fatalf("expected 1 cached storage routing FD before cleanup, got %+v", st)
+		}
+		removeUnreferencedBuiltRoutingFile(dirEvict, base2, unpubStorRef)
+		if st := cache.Stats(); st.StorageOpenFDs != 0 {
+			t.Fatalf("removeUnreferencedBuiltRoutingFile failed to evict cached routing FD: %+v", st)
+		}
+		if _, statErr := os.Stat(filepath.Join(dirEvict, unpubStorRef.Path)); !os.IsNotExist(statErr) {
 			t.Fatalf("expected genuinely unreferenced routing file to be removed, statErr=%v", statErr)
 		}
 	})
@@ -3354,6 +3500,537 @@ func TestStorage11_Round3_RemoveUnreferencedRoutingAndNonStagedDurability(t *tes
 		}
 		if pruned.FilesDeleted == 0 {
 			t.Fatalf("expected retired files to be pruned after durable sync, got: %+v", pruned)
+		}
+	})
+}
+
+// Round-4 re-review regression tests (P1-1, P1-2, P1-3, P2-2, P3).
+
+type anchorCallbackEventLogReader struct {
+	eventLogRowsReader
+	anchorCalls  atomic.Int32
+	onSecondCall func()
+}
+
+func (r *anchorCallbackEventLogReader) EventLogSourceBlockHash(fromBlock, toBlock uint64) (common.Hash, bool, error) {
+	if r.anchorCalls.Add(1) == 2 && r.onSecondCall != nil {
+		r.onSecondCall()
+	}
+	var h common.Hash
+	binary.BigEndian.PutUint64(h[24:], toBlock)
+	return h, true, nil
+}
+
+func TestStorage11_12_Round4_PendingOutputsProtectedFromPruneAndPeerCancel(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("non_manager_v2_rebuild_vs_retired_prune_verified_by_VerifyLoadedManifestFiles", func(t *testing.T) {
+		dir := t.TempDir()
+		rows := makeTestEventLogRows(1, 4)
+
+		// 1) Publish V2 [1,4] at content-addressed path P.
+		v2Init, err := NewAggregator(dir).BuildEventLogsFromReaderWithBuildOptions(
+			&anchorCallbackEventLogReader{eventLogRowsReader: eventLogRowsReader{rows: rows}},
+			1, 4, EventLogBuildOptions{Version: EventLogSegmentVersion},
+		)
+		if err != nil {
+			t.Fatalf("initial V2 build: %v", err)
+		}
+		origV2Path := eventLogRefs(v2Init.Manifest)[0].Path
+
+		// 2) Rewrite [1,4] into V4, retiring P (no published catalog).
+		if _, err := NewAggregator(dir).BuildEventLogsFromReaderWithBuildOptions(
+			&anchorCallbackEventLogReader{eventLogRowsReader: eventLogRowsReader{rows: rows}},
+			1, 4, EventLogBuildOptions{Version: EventLogSegmentV4Version},
+		); err != nil {
+			t.Fatalf("rewrite to V4: %v", err)
+		}
+
+		// 3-6) Rebuild original V2 contents via non-*Manager reader; pause on the 2nd
+		// EventLogSourceBlockHash call (AFTER both V2 outputs are finalized on disk!)
+		// and run PruneRetiredSegmentFiles(dir). Pending output pins MUST protect P
+		// so publication succeeds and VerifyLoadedManifestFiles passes!
+		var pruneRes *PruneRetiredSegmentFilesResult
+		var pruneErr error
+		rebuildReader := &anchorCallbackEventLogReader{
+			eventLogRowsReader: eventLogRowsReader{rows: rows},
+			onSecondCall: func() {
+				pruneRes, pruneErr = PruneRetiredSegmentFiles(dir)
+			},
+		}
+		rebuilt, err := NewAggregator(dir).BuildEventLogsFromReaderWithBuildOptions(
+			rebuildReader, 1, 4, EventLogBuildOptions{Version: EventLogSegmentVersion},
+		)
+		if err != nil {
+			t.Fatalf("rebuild V2 during concurrent retired prune: %v", err)
+		}
+		if pruneErr != nil {
+			t.Fatalf("PruneRetiredSegmentFiles during rebuild: %v", pruneErr)
+		}
+		if pruneRes == nil || !pruneRes.DeferredForReaders {
+			t.Fatalf("expected retired prune to defer/skip pending path %q, got %+v", origV2Path, pruneRes)
+		}
+		if gotPath := eventLogRefs(rebuilt.Manifest)[0].Path; gotPath != origV2Path {
+			t.Fatalf("rebuilt V2 path = %q, want deterministic %q", gotPath, origV2Path)
+		}
+		if _, err := VerifyLoadedManifestFiles(dir, rebuilt.Manifest, VerifyManifestOptions{Context: ctx}); err != nil {
+			t.Fatalf("VerifyLoadedManifestFiles failed after concurrent retired prune: %v", err)
+		}
+
+		// Also verify fail-closed physical existence check rejects publishing a missing file.
+		missingRef := eventLogRefs(rebuilt.Manifest)[0]
+		missingRef.Path = "log/definitely-missing-file.evlog"
+		if _, err := NewAggregator(dir).integrateWithPhysicalCheck(0, 0, []SegmentRef{missingRef}); err == nil {
+			t.Fatal("expected integrateWithPhysicalCheck to fail closed on missing physical file")
+		}
+	})
+
+	t.Run("concurrent_routing_builders_cancelled_peer_retains_surviving_peer_output", func(t *testing.T) {
+		dir := t.TempDir()
+		owner := coldBuilderOwner(0x68)
+		histRefs := writeStorageRoutingTestSegment(t, dir, 1, 1, storageRoutingTestChange(1, owner, storageRoutingTestSlot(1), "v1"))
+		if err := PublishManifest(dir, NewManifest(1, 1, histRefs)); err != nil {
+			t.Fatal(err)
+		}
+		preBuild, err := LoadProductionManifest(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Two peer routing builders concurrently build the identical deterministic routing path P.
+		ctxA, releaseA := withPendingOutputScope(ctx, dir)
+		defer releaseA()
+		ctxB, releaseB := withPendingOutputScope(ctx, dir)
+		defer releaseB()
+
+		refA, okA, err := buildStorageHistoryRoutingWithPolicy(ctxA, dir, preBuild, 1, storageRoutingIdleDictionaryKeys, storageRoutingShardPolicy{maxSources: 1, targetRows: 1000, targetBytes: 1 << 20}, true)
+		if err != nil || !okA {
+			t.Fatalf("peer A build: ok=%v err=%v", okA, err)
+		}
+		refB, okB, err := buildStorageHistoryRoutingWithPolicy(ctxB, dir, preBuild, 1, storageRoutingIdleDictionaryKeys, storageRoutingShardPolicy{maxSources: 1, targetRows: 1000, targetBytes: 1 << 20}, true)
+		if err != nil || !okB {
+			t.Fatalf("peer B build: ok=%v err=%v", okB, err)
+		}
+		if refA.Path != refB.Path {
+			t.Fatalf("expected deterministic identical routing path: A=%q B=%q", refA.Path, refB.Path)
+		}
+
+		// Peer A is cancelled: releases ONLY its own pending pin, then runs cleanup.
+		// Because Peer B still holds a pending pin on P, cleanup MUST retain P!
+		releaseA()
+		removeUnreferencedBuiltRoutingFile(dir, preBuild, refA)
+		if _, statErr := os.Stat(filepath.Join(dir, refB.Path)); statErr != nil {
+			t.Fatalf("cancelled peer A deleted surviving peer B's pending routing file: %v", statErr)
+		}
+
+		// Peer B publishes cleanly and passes VerifyLoadedManifestFiles!
+		published, err := NewAggregator(dir).integrateWithPhysicalCheck(preBuild.VisibleTxStart, preBuild.VisibleTxEnd, []SegmentRef{refB})
+		releaseB()
+		if err != nil {
+			t.Fatalf("peer B integrateWithPhysicalCheck: %v", err)
+		}
+		if _, err := VerifyLoadedManifestFiles(dir, published, VerifyManifestOptions{Context: ctx}); err != nil {
+			t.Fatalf("VerifyLoadedManifestFiles failed after peer A cancel + peer B publish: %v", err)
+		}
+	})
+}
+
+func TestStorage11_12_Round4_InnerHistoryBuilderFailureRetainsActiveAndPublished(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("duplicate_stream_build_failure_after_segment_finalize_retains_active_segment", func(t *testing.T) {
+		dir := t.TempDir()
+		owner := coldBuilderOwner(0x69)
+		change := storageRoutingTestChange(1, owner, storageRoutingTestSlot(1), "v1")
+		db := rawdb.NewMemoryDatabase()
+		defer db.Close()
+		if err := rawdb.WriteStateTxRange(db, 1, common.Hash{1}, 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStateDomainChange(db, change); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, ok := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
+		if !ok {
+			t.Fatal("missing state-domain-change domain cfg")
+		}
+		refTemplate := SegmentRef{
+			Dataset:          SegmentDatasetStateDomainChange,
+			Kind:             SegmentHistory,
+			FromTxNum:        1,
+			ToTxNum:          1,
+			AggregationSteps: 1,
+			Path:             stateDomainChangeHistorySegmentPath(1, 1),
+		}
+		// Measure exact ctx.Err() call count on a clean build so we cancel right
+		// after segment finalization (during companion build).
+		probeCtx := &cancelAtCallContext{Context: ctx, cancelAt: math.MaxInt32}
+		probeRes, err := buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContext(probeCtx, db, dir, refTemplate, cfg, etl.Options{}, nil)
+		if err != nil {
+			t.Fatalf("initial history build: %v", err)
+		}
+		totalChecks := probeCtx.calls.Load()
+		if err := PublishManifest(dir, NewManifest(1, 1, probeRes.refs)); err != nil {
+			t.Fatal(err)
+		}
+		var activeSegPath string
+		for _, r := range probeRes.refs {
+			if r.Kind == SegmentHistory {
+				activeSegPath = r.Path
+			}
+		}
+
+		// Re-run streaming builder on identical data, cancelling on the final check
+		// (after segmentTmp.FinalizeContext reproduced activeSegPath during companion build!).
+		cancelCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		cancelAt := totalChecks
+		if cancelAt < 1 {
+			cancelAt = 1
+		}
+		hookCtx := &cancelAtCallContext{Context: cancelCtx, cancel: cancel, cancelAt: cancelAt}
+		_, buildErr := buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContext(hookCtx, db, dir, refTemplate, cfg, etl.Options{}, nil)
+		if buildErr == nil {
+			t.Fatalf("expected cancelled duplicate build (at check %d/%d) to fail", cancelAt, totalChecks)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, activeSegPath)); statErr != nil {
+			t.Fatalf("failed duplicate build deleted active segment %q: %v", activeSegPath, statErr)
+		}
+		m, err := LoadProductionManifest(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := VerifyLoadedManifestFiles(dir, m, VerifyManifestOptions{Context: ctx}); err != nil {
+			t.Fatalf("VerifyLoadedManifestFiles failed after duplicate build failure: %v", err)
+		}
+	})
+
+	t.Run("duplicate_compaction_failure_retains_published_generation_file", func(t *testing.T) {
+		dir := t.TempDir()
+		owner := coldBuilderOwner(0x6a)
+		refs1 := writeStorageRoutingTestSegment(t, dir, 1, 1, storageRoutingTestChange(1, owner, storageRoutingTestSlot(1), "v1"))
+		refs2 := writeStorageRoutingTestSegment(t, dir, 2, 2, storageRoutingTestChange(2, owner, storageRoutingTestSlot(2), "v2"))
+		catChain := ChainIdentity{ChainID: 1, NetworkID: 1, GenesisHash: (common.Hash{0x12}).Hex(), ForkConfigHash: checksumBytes([]byte("comp-chain"))}
+		origManifest := NewManifestForChain(1, 2, append(append([]SegmentRef(nil), refs1...), refs2...), catChain)
+		if err := PublishManifest(dir, origManifest); err != nil {
+			t.Fatal(err)
+		}
+		// Compact [1,2] and pin that generation in a signed snapshot catalog.
+		res, err := CompactHistoryDomainContext(ctx, dir, SegmentDatasetStateDomainChange, CompactionConfig{MinSteps: 2, MaxSteps: 2})
+		if err != nil || !res.Merged {
+			t.Fatalf("initial compaction: merged=%v err=%v", res.Merged, err)
+		}
+		_, privKey, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := PublishSignedSnapshotCatalog(dir, privKey); err != nil {
+			t.Fatalf("PublishSignedSnapshotCatalog: %v", err)
+		}
+		var mergedSeg SegmentRef
+		for _, r := range res.Segments {
+			if r.Kind == SegmentHistory {
+				mergedSeg = r
+			}
+		}
+		// Restore manifest back to [1,1]+[2,2] so mergedSeg is referenced ONLY by the
+		// published snapshot catalog (not by live manifest.Segments or selection inputs).
+		restored := cloneManifest(origManifest)
+		restored.Generation = 10
+		if err := PublishManifest(dir, restored); err != nil {
+			t.Fatal(err)
+		}
+
+		// Measure exact ctx.Err() checks on compactStateDomainChangeBinaryHistoryRunContext,
+		// then cancel at the final check (after mergedSeg was finalized!) and prove
+		// inner failure defer retains the published-generation segment.
+		cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
+		cands := historyCompactionCandidates(restored, cfg)
+		sel, ok := selectHistoryCompactionCandidatesRunAtLeast(cands, 2, 2)
+		if !ok {
+			t.Fatal("failed to select compaction candidates")
+		}
+		probeCtx := &cancelAtCallContext{Context: ctx, cancelAt: math.MaxInt32}
+		if _, err := compactStateDomainChangeBinaryHistoryRunContext(probeCtx, dir, cfg, sel); err != nil {
+			t.Fatalf("probe compaction: %v", err)
+		}
+		totalChecks := probeCtx.calls.Load()
+
+		cancelCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		hookCtx := &cancelAtCallContext{Context: cancelCtx, cancel: cancel, cancelAt: totalChecks}
+		if _, compErr := compactStateDomainChangeBinaryHistoryRunContext(hookCtx, dir, cfg, sel); compErr == nil {
+			t.Fatalf("expected cancelled duplicate compaction (at check %d/%d) to fail", totalChecks, totalChecks)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, mergedSeg.Path)); statErr != nil {
+			t.Fatalf("failed duplicate compaction deleted published-generation segment %q: %v", mergedSeg.Path, statErr)
+		}
+	})
+}
+
+type cancelAtCallContext struct {
+	context.Context
+	cancel   context.CancelFunc
+	cancelAt int32
+	calls    atomic.Int32
+}
+
+func (c *cancelAtCallContext) Err() error {
+	if c.calls.Add(1) >= c.cancelAt {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestStorage11_12_Round4_RetiredPruneSingleSnapshotAndABAProtection(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	owner := coldBuilderOwner(0x6b)
+	refsP := writeStorageRoutingTestSegment(t, dir, 1, 1, storageRoutingTestChange(1, owner, storageRoutingTestSlot(1), "v1"))
+	refsQ := writeStorageRoutingTestSegment(t, dir, 2, 2, storageRoutingTestChange(2, owner, storageRoutingTestSlot(2), "v2"))
+
+	// Manifest B: Q is active, P is retired.
+	mB := NewManifest(2, 2, refsQ)
+	mB.Generation = 2
+	mB.Retired = append([]SegmentRef(nil), refsP...)
+	if err := PublishManifest(dir, mB); err != nil {
+		t.Fatal(err)
+	}
+
+	// Manifest A: P is active again (simulating complete-manifest restoration during verifyActive).
+	mA := NewManifest(1, 2, append(append([]SegmentRef(nil), refsP...), refsQ...))
+	mA.Generation = 1
+	mA.Retired = append([]SegmentRef(nil), refsP...)
+
+	// (a) Mid-prune manifest transition B -> A during verifyActive MUST defer and retain P!
+	pruneRes, err := PruneRetiredSegmentFilesContextWithVerifier(ctx, dir, func(ctx context.Context, d string, m *Manifest) error {
+		return PublishManifest(d, mA)
+	})
+	if err != nil {
+		t.Fatalf("PruneRetiredSegmentFilesContextWithVerifier(B->A): %v", err)
+	}
+	if !pruneRes.DeferredForReaders || pruneRes.FilesDeleted != 0 {
+		t.Fatalf("expected deferral on B->A manifest change, got %+v", pruneRes)
+	}
+	for _, ref := range refsP {
+		if _, statErr := os.Stat(filepath.Join(dir, ref.Path)); statErr != nil {
+			t.Fatalf("active segment %q deleted during B->A transition: %v", ref.Path, statErr)
+		}
+	}
+
+	// (b) Even when P appears in BOTH Segments and Retired of live manifest A,
+	// liveActive explicitly excludes P and preserves every file on disk.
+	pruneResA, err := PruneRetiredSegmentFilesContextWithVerifier(ctx, dir, func(context.Context, string, *Manifest) error { return nil })
+	if err != nil {
+		t.Fatalf("PruneRetiredSegmentFilesContextWithVerifier(A): %v", err)
+	}
+	if pruneResA.FilesDeleted != 0 || pruneResA.FilesSkippedActive < len(refsP) {
+		t.Fatalf("expected active-and-retired P to be skipped, got %+v", pruneResA)
+	}
+	for _, ref := range refsP {
+		if _, statErr := os.Stat(filepath.Join(dir, ref.Path)); statErr != nil {
+			t.Fatalf("active segment %q deleted: %v", ref.Path, statErr)
+		}
+	}
+}
+
+func TestStorage11_Round4_StagingVerifierReentryVerifyTailPanicAndPageCache(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("staging_verifyActive_reentering_publication_read_does_not_deadlock", func(t *testing.T) {
+		dir := t.TempDir()
+		owner := coldBuilderOwner(0x6c)
+		refs1 := writeStorageRoutingTestSegment(t, dir, 1, 1, storageRoutingTestChange(1, owner, storageRoutingTestSlot(1), "v1"))
+		refs2 := writeStorageRoutingTestSegment(t, dir, 2, 2, storageRoutingTestChange(2, owner, storageRoutingTestSlot(2), "v2"))
+		m := NewManifest(2, 2, refs2)
+		m.Retired = append([]SegmentRef(nil), refs1...)
+		if err := PublishManifest(dir, m); err != nil {
+			t.Fatal(err)
+		}
+
+		root := t.TempDir()
+		hot, err := rawdb.NewPebbleDB(filepath.Join(root, "hot"), 16, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hot.Close()
+		stage, err := rawdb.NewHistoryStagingPebbleDB(filepath.Join(root, "stage"), 16, 16, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stage.Close()
+		identity := rawdb.HistoryStagingIdentity{Version: rawdb.HistoryStagingFormatVersion, GenesisHash: common.Hash{1}, NetworkID: 1, SourceID: [32]byte{2}, TargetID: [32]byte{3}}
+		staging, err := rawdb.NewHistoryStagingManager(hot, stage, identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := staging.Initialize(ctx); err != nil {
+			t.Fatal(err)
+		}
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { historyStagingRetention.Delete(filepath.Clean(abs)) })
+		if err := BindHistoryStagingColdRetention(dir, staging); err != nil {
+			t.Fatal(err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := PruneRetiredSegmentFilesContextWithVerifier(ctx, dir, func(vctx context.Context, d string, _ *Manifest) error {
+				rel, err := AcquireHistoryStagingPublicationRead(vctx, d)
+				if err != nil {
+					return err
+				}
+				rel()
+				return nil
+			})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("staging verifier re-entry failed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("PruneRetiredSegmentFilesContextWithVerifier deadlocked when verifyActive called AcquireHistoryStagingPublicationRead")
+		}
+
+		// Verify AcquireHistoryStagingQuarantineRetirement releases its publication
+		// read admission if verifyTail panics, so a subsequent acquireWrite succeeds immediately!
+		const wantPanic = "verifyTail-panic-test"
+		var gotPanic any
+		func() {
+			defer func() { gotPanic = recover() }()
+			_, _ = AcquireHistoryStagingQuarantineRetirement(ctx, dir, func(context.Context, *Manifest) error {
+				panic(wantPanic)
+			})
+		}()
+		if gotPanic != wantPanic {
+			t.Fatalf("got panic %v, want %q", gotPanic, wantPanic)
+		}
+		binding, present := historyStagingRetentionFor(dir)
+		if !present {
+			t.Fatal("missing staging binding")
+		}
+		writeCtx, cancelWrite := context.WithTimeout(ctx, 2*time.Second)
+		defer cancelWrite()
+		relWrite, err := binding.publication.acquireWrite(writeCtx)
+		if err != nil {
+			t.Fatalf("publication write blocked after verifyTail panic (leaked read admission): %v", err)
+		}
+		relWrite()
+	})
+
+	t.Run("routing_page_cache_evicted_on_EvictPath_and_not_repopulated_after_retire_or_close", func(t *testing.T) {
+		dir := t.TempDir()
+		owner := coldBuilderOwner(0x6d)
+		acctChange := &rawdb.StateDomainChange{
+			BlockNum: 1, BlockHash: common.Hash{1}, TxNum: 1, Seq: 0,
+			FlatDomain: rawdb.StateFlatDomainAccountLatest, Owner: owner, PrevExists: true, Prev: []byte("acct-1"),
+		}
+		storChange := storageRoutingTestChange(1, owner, storageRoutingTestSlot(1), "slot-1")
+		storChange.Seq = 1
+		histRefs := writeStorageRoutingTestSegment(t, dir, 1, 1, acctChange, storChange)
+		if err := PublishManifest(dir, NewManifest(1, 1, histRefs)); err != nil {
+			t.Fatal(err)
+		}
+		m, err := LoadProductionManifest(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		acctRef, ok, err := buildAccountHistoryRoutingWithPolicy(ctx, dir, m, 1, accountRoutingDictionaryBudget{remaining: accountRoutingIdleDictionaryKeys}, defaultAccountRoutingShardPolicy(), true)
+		if err != nil || !ok {
+			t.Fatalf("buildAccountHistoryRoutingWithPolicy: ok=%v err=%v", ok, err)
+		}
+		storRef, ok, err := buildStorageHistoryRoutingWithPolicy(ctx, dir, m, 1, storageRoutingIdleDictionaryKeys, storageRoutingShardPolicy{maxSources: 1, targetRows: 1000, targetBytes: 1 << 20}, true)
+		if err != nil || !ok {
+			t.Fatalf("buildStorageHistoryRoutingWithPolicy: ok=%v err=%v", ok, err)
+		}
+
+		cache := newImmutableReadCache(dir, DefaultImmutableReadCacheConfig())
+		defer cache.Close()
+
+		acctLookup, err := cache.acquireAccountRouting(ctx, dir, acctRef)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer acctLookup.Close()
+		storLookup, err := cache.acquireStorageRouting(ctx, dir, storRef)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer storLookup.Close()
+
+		// Warm page caches via lookups (account routing uses 21-byte domain+owner key).
+		acctKey := stateDomainChangeBinaryAccessorLookupKey(rawdb.StateFlatDomainAccountLatest, owner, 0, 0, nil)
+		if _, _, _, err := acctLookup.lookup(ctx, acctKey); err != nil {
+			t.Fatalf("acct lookup: %v", err)
+		}
+		storKey := stateDomainChangeBinaryAccessorLookupKey(rawdb.StateFlatDomainKVLatest, owner, 1, kvdomains.ContractStorage, storageRoutingTestSlot(1))
+		if _, _, _, err := storLookup.lookup(ctx, storageHistoryRoutingKeyHash(storKey)); err != nil {
+			t.Fatalf("stor lookup: %v", err)
+		}
+		cache.accPageMu.Lock()
+		accPagesBefore := len(cache.accDirPages.items) + len(cache.accLeafPages.items)
+		cache.accPageMu.Unlock()
+		cache.storPageMu.Lock()
+		storPagesBefore := len(cache.storDirPages.items) + len(cache.storLeafPages.items)
+		cache.storPageMu.Unlock()
+		if accPagesBefore == 0 || storPagesBefore == 0 {
+			t.Fatalf("expected warmed routing pages: acc=%d stor=%d", accPagesBefore, storPagesBefore)
+		}
+
+		// EvictPath must clear matching page-cache entries immediately.
+		cache.EvictPath(acctRef.Path)
+		cache.EvictPath(storRef.Path)
+		cache.accPageMu.Lock()
+		accPagesAfterEvict := len(cache.accDirPages.items) + len(cache.accLeafPages.items)
+		cache.accPageMu.Unlock()
+		cache.storPageMu.Lock()
+		storPagesAfterEvict := len(cache.storDirPages.items) + len(cache.storLeafPages.items)
+		cache.storPageMu.Unlock()
+		if accPagesAfterEvict != 0 || storPagesAfterEvict != 0 {
+			t.Fatalf("EvictPath left stale routing pages: acc=%d stor=%d", accPagesAfterEvict, storPagesAfterEvict)
+		}
+
+		// Outstanding borrowed (now-retired) readers performing another lookup MUST NOT repopulate page caches!
+		if _, _, _, err := acctLookup.lookup(ctx, acctKey); err != nil {
+			t.Fatalf("retired acct lookup: %v", err)
+		}
+		if _, _, _, err := storLookup.lookup(ctx, storageHistoryRoutingKeyHash(storKey)); err != nil {
+			t.Fatalf("retired stor lookup: %v", err)
+		}
+		cache.accPageMu.Lock()
+		accPagesAfterRetiredRead := len(cache.accDirPages.items) + len(cache.accLeafPages.items)
+		cache.accPageMu.Unlock()
+		cache.storPageMu.Lock()
+		storPagesAfterRetiredRead := len(cache.storDirPages.items) + len(cache.storLeafPages.items)
+		cache.storPageMu.Unlock()
+		if accPagesAfterRetiredRead != 0 || storPagesAfterRetiredRead != 0 {
+			t.Fatalf("retired borrowed reader repopulated routing page cache: acc=%d stor=%d", accPagesAfterRetiredRead, storPagesAfterRetiredRead)
+		}
+
+		// Same guarantee after cache.Close() with an active borrowed reader.
+		cache2 := newImmutableReadCache(dir, DefaultImmutableReadCacheConfig())
+		borrowed2, err := cache2.acquireStorageRouting(ctx, dir, storRef)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer borrowed2.Close()
+		if err := cache2.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := borrowed2.lookup(ctx, storageHistoryRoutingKeyHash(storKey)); err != nil {
+			t.Fatalf("post-close borrowed lookup: %v", err)
+		}
+		cache2.storPageMu.Lock()
+		postClosePages := len(cache2.storDirPages.items) + len(cache2.storLeafPages.items)
+		cache2.storPageMu.Unlock()
+		if postClosePages != 0 {
+			t.Fatalf("borrowed reader repopulated closed cache's page cache: %d entries", postClosePages)
 		}
 	})
 }

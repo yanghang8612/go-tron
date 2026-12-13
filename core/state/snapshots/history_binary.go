@@ -519,9 +519,9 @@ func writeStateDomainChangeBinaryCompressedSegmentFiles(dir string, ref SegmentR
 	// catches any writer/codec edge case at build time (bounded memory: ReadAt
 	// decompresses one block at a time), so a bad segment never gets published.
 	if err := validateHistorySegmentReadable(dir, segRef); err != nil {
-		_ = os.Remove(finalAbs)
-		_ = os.Remove(accessorAbs)
-		_ = os.Remove(filepath.Join(dir, idxRef.Path))
+		removeUnreferencedBuiltRoutingFile(dir, nil, segRef)
+		removeUnreferencedBuiltRoutingFile(dir, nil, accessorRef)
+		removeUnreferencedBuiltRoutingFile(dir, nil, idxRef)
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, fmt.Errorf("snapshots: compressed history segment self-check failed: %w", err)
 	}
 	return segRef, idxRef, accessorRef, nil
@@ -1060,13 +1060,25 @@ func writeCompactedStateDomainChangeBinaryFiles(ctx context.Context, dir string,
 	}
 	defer tmp.Close()
 	var outputs []SegmentRef
+	localPending := newPendingOutputScope(dir)
+	endBuild := func() {}
 	defer func() {
+		endBuild()
 		if err == nil {
+			for _, output := range outputs {
+				pinPendingOutputFromContext(ctx, dir, output.Path)
+			}
+			localPending.Release()
 			return
 		}
+		// Release only this build's pin before coordinated ownership-aware cleanup
+		// so active sources, live generations, published catalogs, and concurrent
+		// peer pending outputs are never deleted on failure.
+		localPending.Release()
 		for _, output := range outputs {
-			// Deterministic one-trio rewrites may reproduce an active source
-			// path. Failure cleanup never owns those pre-existing artifacts.
+			if output.Path == "" {
+				continue
+			}
 			activeInput := false
 			for _, candidate := range selection.candidates {
 				activeInput = activeInput || output.Path == candidate.history.Path
@@ -1074,8 +1086,8 @@ func writeCompactedStateDomainChangeBinaryFiles(ctx context.Context, dir string,
 					activeInput = activeInput || output.Path == companion.Path
 				}
 			}
-			if output.Path != "" && !activeInput {
-				_ = os.Remove(filepath.Join(dir, output.Path))
+			if !activeInput {
+				removeUnreferencedBuiltRoutingFile(dir, nil, output)
 			}
 		}
 	}()
@@ -1131,8 +1143,10 @@ func writeCompactedStateDomainChangeBinaryFiles(ctx context.Context, dir string,
 	}
 	indexTmp, indexTmpName = rewritten, rewrittenName
 	progress.setPhase(historyCompactionPhaseFinalizeHistory)
+	endBuild = beginPendingSnapshotBuild(dir)
 	segRef, err = tmp.FinalizeContext(ctx, ref, true)
 	outputs = append(outputs, segRef)
+	localPending.PinRefs(segRef)
 	if err != nil {
 		return SegmentRef{}, SegmentRef{}, SegmentRef{}, err
 	}
@@ -1143,6 +1157,8 @@ func writeCompactedStateDomainChangeBinaryFiles(ctx context.Context, dir string,
 	progress.setPhase(historyCompactionPhaseBuildAccessor)
 	idxRef, accessorRef, _, err = finalizeStateDomainChangeBinaryCompanionsV6Context(ctx, dir, segRef, indexTmp, indexTmpName, v6Build, totalRecords)
 	outputs = append(outputs, idxRef, accessorRef)
+	localPending.PinRefs(idxRef, accessorRef)
+	endBuild()
 	if err != nil {
 		return segRef, idxRef, accessorRef, err
 	}
