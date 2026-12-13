@@ -364,8 +364,18 @@ func TestFetchInvDataBatchingTrxCacheSyncLimitAndPbftCommit(t *testing.T) {
 	if err := bc.InsertBlockWithoutVerify(b1); err != nil {
 		t.Fatal(err)
 	}
+	b1Raw, err := proto.Marshal(&corepb.PBFTMessage_Raw{
+		MsgType:  corepb.PBFTMessage_COMMIT,
+		DataType: corepb.PBFTMessage_BLOCK,
+		ViewN:    1,
+		Epoch:    6000,
+		Data:     b1.Hash().Bytes(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := rawdb.WriteBlockSignData(bc.DB(), 1, &corepb.PBFTCommitResult{
-		Data:      []byte{0x01},
+		Data:      b1Raw,
 		Signature: [][]byte{{0x02}},
 	}); err != nil {
 		t.Fatal(err)

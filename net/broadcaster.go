@@ -24,6 +24,12 @@ const (
 type cachedBlockEntry struct {
 	block   *types.Block
 	addedAt time.Time
+	seq     uint64
+}
+
+type blockCacheOrderEntry struct {
+	hash tcommon.Hash
+	seq  uint64
 }
 
 type spreadItem struct {
@@ -40,18 +46,21 @@ type spreadItem struct {
 type BroadcastService struct {
 	getPeers func() []*p2p.Peer
 
-	mu             sync.Mutex
-	seenA          map[tcommon.Hash]struct{} // current seen-generation
-	seenB          map[tcommon.Hash]struct{} // previous seen-generation (two-gen LRU)
-	txCacheA       map[tcommon.Hash]*types.Transaction
-	txCacheB       map[tcommon.Hash]*types.Transaction
-	blockCache     map[tcommon.Hash]cachedBlockEntry
-	blockCacheOrd  []tcommon.Hash
-	toSpreadBlocks []spreadItem
-	toSpreadTxs    []spreadItem
-	trxCount       trxBroadcastWindow
-	onSpread       func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash)
-	shouldSkip     func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hash tcommon.Hash) bool
+	mu                sync.Mutex
+	seenA             map[tcommon.Hash]struct{} // current seen-generation
+	seenB             map[tcommon.Hash]struct{} // previous seen-generation (two-gen LRU)
+	txCacheA          map[tcommon.Hash]*types.Transaction
+	txCacheB          map[tcommon.Hash]*types.Transaction
+	blockCache        map[tcommon.Hash]cachedBlockEntry
+	blockCacheOrd     []blockCacheOrderEntry
+	blockCacheNextSeq uint64
+	toSpreadBlocks    []spreadItem
+	toSpreadTxs       []spreadItem
+	trxCount          trxBroadcastWindow
+	onSpread          func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash)
+	shouldSkip        func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hash tcommon.Hash) bool
+	filterPeerBatch   func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, items []spreadItem, keepIdx []int) []int
+	nowFunc           func() time.Time
 
 	dispatchMu sync.RWMutex
 	stopped    atomic.Bool
@@ -103,7 +112,28 @@ func (bs *BroadcastService) SetShouldSkipFunc(fn func(peer *p2p.Peer, invType co
 	}
 	bs.mu.Lock()
 	bs.shouldSkip = fn
+	// Clear any batch filter so explicit per-item overrides always take effect.
+	bs.filterPeerBatch = nil
 	bs.mu.Unlock()
+}
+
+// SetFilterPeerBatchFunc registers an optional peer-outer batch filter invoked
+// once per (peer, invType) during flush, amortizing lock acquisitions across
+// all items in the batch.
+func (bs *BroadcastService) SetFilterPeerBatchFunc(fn func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, items []spreadItem, keepIdx []int) []int) {
+	if bs == nil {
+		return
+	}
+	bs.mu.Lock()
+	bs.filterPeerBatch = fn
+	bs.mu.Unlock()
+}
+
+func (bs *BroadcastService) now() time.Time {
+	if bs != nil && bs.nowFunc != nil {
+		return bs.nowFunc()
+	}
+	return time.Now()
 }
 
 // Start launches the spread goroutine.
@@ -169,25 +199,64 @@ func (bs *BroadcastService) BroadcastBlockFrom(block *types.Block, origin *p2p.P
 	}
 }
 
+func (bs *BroadcastService) trimBlockCacheOrderLocked() {
+	i := 0
+	for i < len(bs.blockCacheOrd) {
+		e := bs.blockCacheOrd[i]
+		cur, ok := bs.blockCache[e.hash]
+		if ok && cur.seq == e.seq {
+			break
+		}
+		i++
+	}
+	if i > 0 {
+		n := copy(bs.blockCacheOrd, bs.blockCacheOrd[i:])
+		clear(bs.blockCacheOrd[n:])
+		bs.blockCacheOrd = bs.blockCacheOrd[:n]
+	}
+	if len(bs.blockCache) == 0 {
+		clear(bs.blockCacheOrd)
+		bs.blockCacheOrd = bs.blockCacheOrd[:0]
+		return
+	}
+	if len(bs.blockCacheOrd) > 2*blockCacheMaxSize {
+		dst := bs.blockCacheOrd[:0]
+		for _, e := range bs.blockCacheOrd {
+			if cur, ok := bs.blockCache[e.hash]; ok && cur.seq == e.seq {
+				dst = append(dst, e)
+			}
+		}
+		clear(bs.blockCacheOrd[len(dst):])
+		bs.blockCacheOrd = dst
+	}
+}
+
 func (bs *BroadcastService) cacheBlock(block *types.Block) {
 	if bs == nil || block == nil {
 		return
 	}
 	hash := block.Hash()
-	now := time.Now()
+	now := bs.now()
 	bs.mu.Lock()
 	if bs.blockCache == nil {
 		bs.blockCache = make(map[tcommon.Hash]cachedBlockEntry, blockCacheMaxSize)
 	}
+	bs.blockCacheNextSeq++
+	seq := bs.blockCacheNextSeq
 	if _, exists := bs.blockCache[hash]; !exists {
-		bs.blockCacheOrd = append(bs.blockCacheOrd, hash)
-		for len(bs.blockCacheOrd) > blockCacheMaxSize {
+		bs.trimBlockCacheOrderLocked()
+		for len(bs.blockCache) >= blockCacheMaxSize && len(bs.blockCacheOrd) > 0 {
 			oldest := bs.blockCacheOrd[0]
+			bs.blockCacheOrd[0] = blockCacheOrderEntry{}
 			bs.blockCacheOrd = bs.blockCacheOrd[1:]
-			delete(bs.blockCache, oldest)
+			if cur, ok := bs.blockCache[oldest.hash]; ok && cur.seq == oldest.seq {
+				delete(bs.blockCache, oldest.hash)
+			}
 		}
 	}
-	bs.blockCache[hash] = cachedBlockEntry{block: block, addedAt: now}
+	bs.blockCache[hash] = cachedBlockEntry{block: block, addedAt: now, seq: seq}
+	bs.blockCacheOrd = append(bs.blockCacheOrd, blockCacheOrderEntry{hash: hash, seq: seq})
+	bs.trimBlockCacheOrderLocked()
 	// Mirror java-tron AdvService.broadcast: also cache the block's transactions
 	// so late FETCH_INV_DATA(TRX) requests succeed after the block mines them.
 	if bs.txCacheA == nil {
@@ -214,13 +283,19 @@ func (bs *BroadcastService) cacheBlock(block *types.Block) {
 // cleanTxForRelay returns a transaction safe to cache and serve on P2P
 // FETCH_INV_DATA(TRX) without retaining execution results (Ret) or mutating
 // the caller's original Transaction protobuf (java-tron #7050).
+// Constructs a fresh corepb.Transaction struct copying only wire data fields
+// to avoid shallow-copying protobuf v2 MessageState/sizeCache (DoNotCopy).
 func cleanTxForRelay(tx *types.Transaction) *types.Transaction {
 	if tx == nil || tx.Proto() == nil || len(tx.Proto().Ret) == 0 {
 		return tx
 	}
-	cp := *tx.Proto()
-	cp.Ret = nil
-	return types.NewTransactionFromPB(&cp)
+	orig := tx.Proto()
+	cp := &corepb.Transaction{
+		RawData:   orig.RawData,
+		Signature: orig.Signature,
+		PqAuthSig: orig.PqAuthSig,
+	}
+	return types.NewTransactionFromPB(cp)
 }
 
 // GetCachedBlock returns a recently broadcast block by hash so peers fetching a
@@ -230,7 +305,7 @@ func (bs *BroadcastService) GetCachedBlock(hash tcommon.Hash) *types.Block {
 	if bs == nil {
 		return nil
 	}
-	now := time.Now()
+	now := bs.now()
 	bs.mu.Lock()
 	defer bs.mu.Unlock()
 	entry, ok := bs.blockCache[hash]
@@ -239,6 +314,7 @@ func (bs *BroadcastService) GetCachedBlock(hash tcommon.Hash) *types.Block {
 	}
 	if now.Sub(entry.addedAt) > blockCacheTTL {
 		delete(bs.blockCache, hash)
+		bs.trimBlockCacheOrderLocked()
 		return nil
 	}
 	return entry.block
@@ -358,14 +434,14 @@ func (bs *BroadcastService) flush() {
 		bs.mu.Unlock()
 		return
 	}
-	items := make([]spreadItem, 0, len(bs.toSpreadBlocks)+len(bs.toSpreadTxs))
-	items = append(items, bs.toSpreadBlocks...)
-	items = append(items, bs.toSpreadTxs...)
+	blocks := bs.toSpreadBlocks
+	txs := bs.toSpreadTxs
 	bs.toSpreadBlocks = nil
 	bs.toSpreadTxs = nil
 	getPeers := bs.getPeers
 	onSpread := bs.onSpread
 	shouldSkip := bs.shouldSkip
+	filterPeerBatch := bs.filterPeerBatch
 	bs.mu.Unlock()
 
 	if getPeers == nil {
@@ -376,44 +452,143 @@ func (bs *BroadcastService) flush() {
 		return
 	}
 
-	now := time.Now()
-
-	// Build per-peer, per-type batches (mirrors java-tron InvSender).
-	type batchKey struct {
-		peer    *p2p.Peer
-		invType corepb.Inventory_InventoryType
-	}
-	batches := make(map[batchKey][][]byte)
-	batchHashes := make(map[batchKey][]tcommon.Hash)
-
-	for _, item := range items {
-		if item.invType == corepb.Inventory_BLOCK && now.Sub(item.addedAt) > blockProducedInterval {
-			continue // block advertisement expired
-		}
-		h := item.hash
-		for _, peer := range peers {
-			if peer == item.origin || (shouldSkip != nil && shouldSkip(peer, item.invType, h)) {
-				continue // don't echo back to sender or already-informed peer
+	now := bs.now()
+	if len(blocks) > 0 {
+		live := blocks[:0]
+		for _, item := range blocks {
+			if now.Sub(item.addedAt) <= blockProducedInterval {
+				live = append(live, item)
 			}
-			k := batchKey{peer: peer, invType: item.invType}
-			batches[k] = append(batches[k], h[:])
-			batchHashes[k] = append(batchHashes[k], h)
 		}
+		blocks = live
 	}
 
 	// Prioritize BLOCK inventory batches before TRX batches (java-tron #7106)
 	// so transaction bursts cannot delay block announcements in peer write queues.
-	for _, invType := range []corepb.Inventory_InventoryType{corepb.Inventory_BLOCK, corepb.Inventory_TRX} {
-		for k, ids := range batches {
-			if k.invType != invType {
+	if len(blocks) > 0 {
+		bs.flushType(corepb.Inventory_BLOCK, blocks, peers, filterPeerBatch, shouldSkip, onSpread)
+	}
+	if len(txs) > 0 {
+		bs.flushType(corepb.Inventory_TRX, txs, peers, filterPeerBatch, shouldSkip, onSpread)
+	}
+}
+
+func (bs *BroadcastService) flushType(
+	invType corepb.Inventory_InventoryType,
+	items []spreadItem,
+	peers []*p2p.Peer,
+	filterPeerBatch func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, items []spreadItem, keepIdx []int) []int,
+	shouldSkip func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hash tcommon.Hash) bool,
+	onSpread func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash),
+) {
+	n := len(items)
+	if n == 0 || len(peers) == 0 {
+		return
+	}
+
+	// Pre-materialize one contiguous hash backing buffer once per flush type so
+	// per-peer Inventory encoding never allocates per-(item, peer) hash slices.
+	rawBuf := make([]byte, n*tcommon.HashLength)
+	allIDs := make([][]byte, n)
+	allHashes := make([]tcommon.Hash, n)
+	for i := range items {
+		off := i * tcommon.HashLength
+		copy(rawBuf[off:off+tcommon.HashLength], items[i].hash[:])
+		allIDs[i] = rawBuf[off : off+tcommon.HashLength : off+tcommon.HashLength]
+		allHashes[i] = items[i].hash
+	}
+
+	var (
+		fullPayload      []byte
+		fullMarshaled    bool
+		fullMarshalOK    bool
+		minusOnePayloads map[int][]byte
+		keepIdx          = make([]int, 0, n)
+		peerIDs          = make([][]byte, 0, n)
+		peerHashes       = make([]tcommon.Hash, 0, n)
+	)
+
+	for _, peer := range peers {
+		if peer == nil {
+			continue
+		}
+		if filterPeerBatch != nil {
+			keepIdx = filterPeerBatch(peer, invType, items, keepIdx[:0])
+		} else {
+			keepIdx = keepIdx[:0]
+			for i := range items {
+				if peer == items[i].origin || (shouldSkip != nil && shouldSkip(peer, invType, items[i].hash)) {
+					continue
+				}
+				keepIdx = append(keepIdx, i)
+			}
+		}
+		if len(keepIdx) == 0 {
+			continue
+		}
+
+		if len(keepIdx) == n {
+			if !fullMarshaled {
+				fullMarshaled = true
+				inv := corepb.Inventory{Type: invType, Ids: allIDs}
+				if data, err := proto.Marshal(&inv); err == nil {
+					fullPayload = data
+					fullMarshalOK = true
+				}
+			}
+			if !fullMarshalOK {
 				continue
 			}
-			inv := &corepb.Inventory{Type: k.invType, Ids: ids}
-			if data, err := proto.Marshal(inv); err == nil {
+			if peerTrySend(peer, p2p.MsgInventory, fullPayload) {
 				if onSpread != nil {
-					onSpread(k.peer, k.invType, batchHashes[k])
+					onSpread(peer, invType, allHashes)
 				}
-				k.peer.Send(p2p.MsgInventory, data)
+			}
+			continue
+		}
+
+		peerIDs = peerIDs[:0]
+		peerHashes = peerHashes[:0]
+		var missingIdx int
+		singleMissing := len(keepIdx) == n-1
+		if singleMissing {
+			// Indices in keepIdx are strictly ascending in [0, n-1]; sum difference gives the lone omitted index.
+			expectedSum := n * (n - 1) / 2
+			actualSum := 0
+			for _, idx := range keepIdx {
+				actualSum += idx
+				peerIDs = append(peerIDs, allIDs[idx])
+				peerHashes = append(peerHashes, allHashes[idx])
+			}
+			missingIdx = expectedSum - actualSum
+		} else {
+			for _, idx := range keepIdx {
+				peerIDs = append(peerIDs, allIDs[idx])
+				peerHashes = append(peerHashes, allHashes[idx])
+			}
+		}
+
+		var data []byte
+		if singleMissing && minusOnePayloads != nil {
+			data = minusOnePayloads[missingIdx]
+		}
+		if data == nil {
+			inv := corepb.Inventory{Type: invType, Ids: peerIDs}
+			marshaled, err := proto.Marshal(&inv)
+			if err != nil {
+				continue
+			}
+			data = marshaled
+			if singleMissing {
+				if minusOnePayloads == nil {
+					minusOnePayloads = make(map[int][]byte, 4)
+				}
+				minusOnePayloads[missingIdx] = data
+			}
+		}
+		if peerTrySend(peer, p2p.MsgInventory, data) {
+			if onSpread != nil {
+				onSpread(peer, invType, peerHashes)
 			}
 		}
 	}
