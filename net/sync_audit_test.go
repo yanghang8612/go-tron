@@ -4588,6 +4588,47 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				t.Fatalf("P3-2(2g-6d2): restore StageBodies #6: %v", err)
 			}
 
+			// (b) P3-9: Persistent inconclusive canonical stage retires cleanly after
+			// bounded retries! Run BEFORE (2g-6e) imports #7 so BufferedDB() reads #4
+			// directly (explicitly verified below) instead of being shadowed by #7!
+			if err := rawdb.WriteStageProgressWithHash(baseDB2g6, rawdb.StageFinish, blk6Four.Number(), blk6Four.Hash()); err != nil {
+				t.Fatalf("P3-9(2g-6b): rewind StageFinish #4: %v", err)
+			}
+			if bufFin, okBufFin, errBufFin := rawdb.ReadStageProgressRow(bc2g6.BufferedDB(), rawdb.StageFinish); errBufFin != nil || !okBufFin || bufFin.BlockNum != 4 {
+				t.Fatalf("P3-9(2g-6b): expected BufferedDB StageFinish=#4 before retries, got (%+v, ok=%v, err=%v)", bufFin, okBufFin, errBufFin)
+			}
+			ss2g6.stageDiskMu.Lock()
+			ss2g6.handoffReconcileNeeded = true
+			ss2g6.handoffCommittedNum = 5
+			ss2g6.handoffCommittedHash = blk6Five.Hash()
+			ss2g6.handoffInconclusiveRetries = 0
+			ss2g6.handoffBlockRetries = 0
+			ss2g6.stageDiskMu.Unlock()
+			for pass := 1; pass < maxHandoffInconclusiveRetries; pass++ {
+				paused6b, retry6b := ss2g6.reconcileHandoffForEpoch(ep6, true)
+				ss2g6.stageDiskMu.Lock()
+				retCnt6b := ss2g6.handoffInconclusiveRetries
+				tgt6b := ss2g6.handoffCommittedNum
+				need6b := ss2g6.handoffReconcileNeeded
+				ss2g6.stageDiskMu.Unlock()
+				if paused6b || !retry6b || retCnt6b != pass || tgt6b != 5 || !need6b {
+					t.Fatalf("P3-9(2g-6b): pass %d expected bounded retention (paused=%v retry=%v retries=%d tgt=%d need=%v)",
+						pass, paused6b, retry6b, retCnt6b, tgt6b, need6b)
+				}
+			}
+			paused6bLast, retry6bLast := ss2g6.reconcileHandoffForEpoch(ep6, true)
+			ss2g6.stageDiskMu.Lock()
+			stillNeed := ss2g6.handoffReconcileNeeded
+			stillNum := ss2g6.handoffCommittedNum
+			ss2g6.stageDiskMu.Unlock()
+			if paused6bLast || retry6bLast || stillNeed || stillNum != 0 {
+				t.Fatalf("P3-9(2g-6b): persistent inconclusive target did not retire on pass %d: paused=%v retry=%v need=%v num=%d",
+					maxHandoffInconclusiveRetries, paused6bLast, retry6bLast, stillNeed, stillNum)
+			}
+			if err := rawdb.WriteStageProgressWithHash(baseDB2g6, rawdb.StageFinish, blk6Six.Number(), blk6Six.Hash()); err != nil {
+				t.Fatalf("P3-9(2g-6b): restore StageFinish #6: %v", err)
+			}
+
 			// (e) P2-3: Persistent above-head canonical StageFinish #7 at head #6 MUST
 			// route through bounded inconclusive retries (NOT transientCanonicalErr),
 			// retire cleanly on pass 3, and ADMIT the next import batch #7!
@@ -4614,6 +4655,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			ss2g6.handoffCommittedNum = 5
 			ss2g6.handoffCommittedHash = blk6Five.Hash()
 			ss2g6.handoffInconclusiveRetries = 0
+			ss2g6.handoffBlockRetries = 0
 			ss2g6.stageDiskMu.Unlock()
 			for pass := 1; pass < maxHandoffInconclusiveRetries; pass++ {
 				ss2g6.drainBufferedBlocksOnce()
@@ -4638,27 +4680,264 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 					need6e, tgt6e, bc2g6.CurrentBlock().Number())
 			}
 
-			// (b) Persistent inconclusive canonical stage retires cleanly after bounded retries!
-			if err := rawdb.WriteStageProgressWithHash(baseDB2g6, rawdb.StageFinish, blk6Four.Number(), blk6Four.Hash()); err != nil {
-				t.Fatalf("P3-3(2g-6b): rewind StageFinish #4: %v", err)
+			// (f) P2-1 R16: Persistent historical BlockIDByNumber(5) failure MUST
+			// NOT block import batch selection forever! After maxHandoffInconclusiveRetries
+			// drain passes, drainBufferedBlocksOnce yields to batch selection and
+			// imports ready #7 & #8 while PRESERVING durable #5, pendingAsyncDeletes[5],
+			// unresolvedHandoffDeletes[5], and handoffUnresolvedDiag[5]; once #5
+			// lookup recovers, the next drain deletes #5 and finishes reconciliation!
+			{
+				baseDB6f := ethrawdb.NewMemoryDatabase()
+				fdb6f := newFailingBatchDeleteDB(baseDB6f)
+				sdb6f := state.NewDatabase(fdb6f)
+				if _, _, err := core.SetupGenesisBlock(fdb6f, genesis); err != nil {
+					t.Fatalf("P2-1(2g-6f): setup genesis: %v", err)
+				}
+				bc6f, err := core.NewBlockChain(fdb6f, sdb6f, params.MainnetChainConfig)
+				if err != nil {
+					t.Fatalf("P2-1(2g-6f): new blockchain: %v", err)
+				}
+				defer func() { _ = bc6f.Close() }()
+				parent6f := bc6f.CurrentBlock().Hash()
+				var blk6f4, blk6f5, blk6f6 *types.Block
+				for n := int64(1); n <= 6; n++ {
+					blk := stubBlock(n, parent6f)
+					if err := bc6f.InsertBlock(blk); err != nil {
+						t.Fatalf("P2-1(2g-6f): insert #%d: %v", n, err)
+					}
+					switch n {
+					case 4:
+						blk6f4 = blk
+					case 5:
+						blk6f5 = blk
+					case 6:
+						blk6f6 = blk
+					}
+					parent6f = blk.Hash()
+				}
+				if err := rawdb.WriteCanonicalStageProgressWithHash(baseDB6f, blk6f6.Number(), blk6f6.Hash()); err != nil {
+					t.Fatalf("P2-1(2g-6f): write canonical #6: %v", err)
+				}
+				for _, st := range syncdl.SyncPipelineProgressStages() {
+					if err := rawdb.WriteStageProgressWithHash(baseDB6f, st, blk6f4.Number(), blk6f4.Hash()); err != nil {
+						t.Fatalf("P2-1(2g-6f): seed sync %s #4: %v", st, err)
+					}
+				}
+				blk6f7 := stubBlock(7, blk6f6.Hash())
+				blk6f8 := stubBlock(8, blk6f7.Hash())
+				for _, blk := range []*types.Block{blk6f7, blk6f8} {
+					if res := rawdb.WriteSyncStagedBlockRawAndProgress(baseDB6f, blk, rawOf(t, blk)); res.StageError != nil {
+						t.Fatalf("P2-1(2g-6f): stage #%d: %v", blk.Number(), res.StageError)
+					}
+				}
+				ss6f := NewSyncService(bc6f, nil)
+				defer ss6f.Stop()
+				p6f, close6f := testPeer(t, "r16-p21-persistent:18888")
+				defer close6f()
+				ss6f.mu.Lock()
+				if !ss6f.initSessionLocked(time.Now()) {
+					ss6f.mu.Unlock()
+					t.Fatal("P2-1(2g-6f): init failed")
+				}
+				ss6f.addPeerStateLocked(p6f)
+				ss6f.mu.Unlock()
+				// Restage #5 and install unresolved superseded-import protection + diag identity.
+				if res := rawdb.WriteSyncStagedBlockRawAndProgress(baseDB6f, blk6f5, rawOf(t, blk6f5)); res.StageError != nil {
+					t.Fatalf("P2-1(2g-6f): stage #5: %v", res.StageError)
+				}
+				del6f5 := rawdb.SyncStagedBlockDelete{Number: 5, Hash: blk6f5.Hash()}
+				ss6f.stageDiskMu.Lock()
+				ss6f.tryEnqueuePendingAsyncDeleteLocked(del6f5)
+				ss6f.markUnresolvedHandoffDeleteLocked(del6f5, true)
+				ss6f.recordHandoffUnresolvedDiagLocked(5, blk6f5.Hash())
+				ss6f.handoffReconcileNeeded = true
+				ss6f.handoffBlockRetries = 0
+				ss6f.stageDiskMu.Unlock()
+
+				failHist6f5 := func(key []byte) bool {
+					return !fdb6f.isStagedKey(key) && len(key) >= 8 && binary.BigEndian.Uint64(key[len(key)-8:]) == 5
+				}
+				fdb6f.failGetFilter.Store(&failHist6f5)
+				defer fdb6f.failGetFilter.Store(nil)
+				for pass := 1; pass < maxHandoffInconclusiveRetries; pass++ {
+					ss6f.drainBufferedBlocksOnce()
+					if bc6f.CurrentBlock().Number() != 6 {
+						t.Fatalf("P2-1(2g-6f): pass %d should still block within retry budget, got head=%d", pass, bc6f.CurrentBlock().Number())
+					}
+				}
+				// Pass 3 reaches blocking budget -> yields to batch selection and imports #7 & #8!
+				ss6f.drainBufferedBlocksOnce()
+				if bc6f.CurrentBlock().Number() < 7 {
+					t.Fatalf("P2-1(2g-6f): persistent #5 lookup failure indefinitely blocked ready #7! head=%d", bc6f.CurrentBlock().Number())
+				}
+				// Extra pass imports #8 if needed and proves subsequent passes never re-stall.
+				if bc6f.CurrentBlock().Number() < 8 {
+					ss6f.drainBufferedBlocksOnce()
+				}
+				if bc6f.CurrentBlock().Number() != 8 {
+					t.Fatalf("P2-1(2g-6f): expected head=8 after bounded yield, got %d", bc6f.CurrentBlock().Number())
+				}
+				// Durable #5 protection and diagnostic identity MUST remain intact while fault persists!
+				if _, ok5Disk, err5Disk := rawdb.ReadSyncStagedBlockMetadata(baseDB6f, 5); err5Disk != nil || !ok5Disk {
+					t.Fatalf("P2-1(2g-6f): durable #5 was deleted while unresolved! ok=%v err=%v", ok5Disk, err5Disk)
+				}
+				ss6f.stageDiskMu.Lock()
+				diagHash6f, hasDiag6f := ss6f.handoffUnresolvedDiag[5]
+				hasUnres6f := ss6f.hasUnresolvedHandoffDeleteLocked(5, blk6f5.Hash())
+				need6f := ss6f.handoffReconcileNeeded
+				ss6f.stageDiskMu.Unlock()
+				if !hasDiag6f || diagHash6f != blk6f5.Hash() || !hasUnres6f || !need6f {
+					t.Fatalf("P2-1(2g-6f): unresolved #5 protection/identity lost on yield: hasDiag=%v hasUnres=%v need=%v",
+						hasDiag6f, hasUnres6f, need6f)
+				}
+				// Clear persistent fault -> next drain cleans durable #5 and clears handoff obligation!
+				fdb6f.failGetFilter.Store(nil)
+				ss6f.drainBufferedBlocksOnce()
+				if _, ok5After, err5After := rawdb.ReadSyncStagedBlockMetadata(baseDB6f, 5); err5After != nil || ok5After {
+					t.Fatalf("P2-1(2g-6f): durable #5 remained after fault cleared: ok=%v err=%v", ok5After, err5After)
+				}
+				ss6f.stageDiskMu.Lock()
+				remDiag6f := len(ss6f.handoffUnresolvedDiag)
+				remNeed6f := ss6f.handoffReconcileNeeded
+				ss6f.stageDiskMu.Unlock()
+				if remDiag6f != 0 || remNeed6f || ss6f.pendingAsyncDeletesCount() != 0 {
+					t.Fatalf("P2-1(2g-6f): post-recovery residual: diag=%d need=%v pending=%d",
+						remDiag6f, remNeed6f, ss6f.pendingAsyncDeletesCount())
+				}
 			}
-			ss2g6.stageDiskMu.Lock()
-			ep6b := ss2g6.pendingAsyncDeleteEpoch
-			ss2g6.handoffReconcileNeeded = true
-			ss2g6.handoffCommittedNum = 5
-			ss2g6.handoffCommittedHash = blk6Five.Hash()
-			ss2g6.handoffInconclusiveRetries = 0
-			ss2g6.stageDiskMu.Unlock()
-			for i := 0; i < maxHandoffInconclusiveRetries; i++ {
-				_, _ = ss2g6.reconcileHandoffForEpoch(ep6b, true)
-			}
-			ss2g6.stageDiskMu.Lock()
-			stillNeed := ss2g6.handoffReconcileNeeded
-			stillNum := ss2g6.handoffCommittedNum
-			ss2g6.stageDiskMu.Unlock()
-			if stillNeed || stillNum != 0 {
-				t.Fatalf("P3-3(2g-6b): persistent inconclusive target did not retire after %d bounded retries: need=%v num=%d",
-					maxHandoffInconclusiveRetries, stillNeed, stillNum)
+
+			// (g) P3-4 R16: Competing canonical branches (#6A -> #6B -> #7B) during
+			// reconcileHandoffForEpoch MUST be detected via HeadStateSeq() and NEVER
+			// publish mixed-branch rows [6A, 6B, 6B, 5]!
+			{
+				baseDB6g := ethrawdb.NewMemoryDatabase()
+				sdb6g := state.NewDatabase(baseDB6g)
+				if _, _, err := core.SetupGenesisBlock(baseDB6g, genesis); err != nil {
+					t.Fatalf("P3-4(2g-6g): setup genesis: %v", err)
+				}
+				bc6g, err := core.NewBlockChain(baseDB6g, sdb6g, params.MainnetChainConfig)
+				if err != nil {
+					t.Fatalf("P3-4(2g-6g): new blockchain: %v", err)
+				}
+				parent6g := bc6g.CurrentBlock().Hash()
+				var blk6g5 *types.Block
+				for n := int64(1); n <= 5; n++ {
+					blk := stubBlock(n, parent6g)
+					if err := bc6g.InsertBlock(blk); err != nil {
+						t.Fatalf("P3-4(2g-6g): insert #%d: %v", n, err)
+					}
+					if n == 5 {
+						blk6g5 = blk
+					}
+					parent6g = blk.Hash()
+				}
+				blk6A := stubBlock(6, blk6g5.Hash())
+				// Branch B: distinct timestamp -> distinct hash, same parent #5, heavier tip #7B!
+				blk6B := types.NewBlockFromPB(&corepb.Block{
+					BlockHeader: &corepb.BlockHeader{
+						RawData: &corepb.BlockHeaderRaw{
+							Number:     6,
+							Timestamp:  6*3000 + 1,
+							ParentHash: blk6g5.Hash().Bytes(),
+						},
+						WitnessSignature: make([]byte, 65),
+					},
+				})
+				blk7B := types.NewBlockFromPB(&corepb.Block{
+					BlockHeader: &corepb.BlockHeader{
+						RawData: &corepb.BlockHeaderRaw{
+							Number:     7,
+							Timestamp:  7*3000 + 1,
+							ParentHash: blk6B.Hash().Bytes(),
+						},
+						WitnessSignature: make([]byte, 65),
+					},
+				})
+				if blk6A.Hash() == blk6B.Hash() {
+					t.Fatal("P3-4(2g-6g): branch A and branch B #6 hashes collided")
+				}
+				if err := bc6g.InsertBlock(blk6A); err != nil {
+					t.Fatalf("P3-4(2g-6g): insert #6A: %v", err)
+				}
+				defer func() { _ = bc6g.Close() }()
+				// Seed existing sync rows [6A, 5, 6B, 5] matching Codex's exact counterexample!
+				if err := rawdb.WriteStageProgressWithHash(baseDB6g, rawdb.StageSyncImport, 6, blk6A.Hash()); err != nil {
+					t.Fatalf("P3-4(2g-6g): seed SyncImport 6A: %v", err)
+				}
+				if err := rawdb.WriteStageProgressWithHash(baseDB6g, rawdb.StageSyncExecution, 5, blk6g5.Hash()); err != nil {
+					t.Fatalf("P3-4(2g-6g): seed SyncExecution 5: %v", err)
+				}
+				if err := rawdb.WriteStageProgressWithHash(baseDB6g, rawdb.StageSyncCommitment, 6, blk6B.Hash()); err != nil {
+					t.Fatalf("P3-4(2g-6g): seed SyncCommitment 6B: %v", err)
+				}
+				if err := rawdb.WriteStageProgressWithHash(baseDB6g, rawdb.StageSyncFinish, 5, blk6g5.Hash()); err != nil {
+					t.Fatalf("P3-4(2g-6g): seed SyncFinish 5: %v", err)
+				}
+				ss6g := NewSyncService(bc6g, nil)
+				defer ss6g.Stop()
+				ss6g.stageDiskMu.Lock()
+				ep6g := ss6g.pendingAsyncDeleteEpoch
+				ss6g.handoffReconcileNeeded = true
+				ss6g.handoffCommittedNum = 5
+				ss6g.handoffCommittedHash = blk6g5.Hash()
+				ss6g.stageDiskMu.Unlock()
+
+				// Fork-switch from #6A to #6B -> #7B right after SyncImport(6A) is validated!
+				var switchedMid atomic.Bool
+				var switchErr error
+				midSwitchHook := func(st rawdb.StageID) {
+					if st == rawdb.StageSyncImport && switchedMid.CompareAndSwap(false, true) {
+						if err := bc6g.InsertBlock(blk6B); err != nil {
+							switchErr = err
+							return
+						}
+						if err := bc6g.InsertBlock(blk7B); err != nil {
+							switchErr = err
+							return
+						}
+					}
+				}
+				ss6g.testMidHandoffRowValidate.Store(&midSwitchHook)
+				paused6g1, retry6g1 := ss6g.reconcileHandoffForEpoch(ep6g, true)
+				ss6g.testMidHandoffRowValidate.Store(nil)
+				if switchErr != nil || !switchedMid.Load() || bc6g.CurrentBlock().Hash() != blk7B.Hash() {
+					t.Fatalf("P3-4(2g-6g): fork switch to #7B did not occur mid-validation: err=%v switched=%v head=%x",
+						switchErr, switchedMid.Load(), bc6g.CurrentBlock().Hash())
+				}
+				if paused6g1 || !retry6g1 {
+					t.Fatalf("P3-4(2g-6g): reconciliation published across concurrent fork switch! paused=%v retry=%v", paused6g1, retry6g1)
+				}
+				// SyncExecution must NOT have been mutated to 6B alongside 6A!
+				execRow1, okExec1, _ := rawdb.ReadStageProgressRow(baseDB6g, rawdb.StageSyncExecution)
+				if !okExec1 || execRow1.BlockNum != 5 {
+					t.Fatalf("P3-4(2g-6g): mixed-branch write occurred during fork switch! SyncExecution=%+v", execRow1)
+				}
+
+				// Pass 2 on stable branch B (#7B): converges cleanly to single-branch [6B, 6B, 6B, 5]!
+				paused6g2, retry6g2 := ss6g.reconcileHandoffForEpoch(ep6g, true)
+				if paused6g2 || retry6g2 {
+					t.Fatalf("P3-4(2g-6g): stable pass 2 failed: paused=%v retry=%v", paused6g2, retry6g2)
+				}
+				for _, st := range []rawdb.StageID{rawdb.StageSyncImport, rawdb.StageSyncExecution, rawdb.StageSyncCommitment} {
+					row, okSt, errSt := rawdb.ReadStageProgressRow(baseDB6g, st)
+					if errSt != nil || !okSt || !row.HasBlockHash || row.BlockNum != 6 || row.BlockHash != blk6B.Hash() {
+						t.Fatalf("P3-4(2g-6g): stage %s = (%+v, ok=%v, err=%v), want single-branch #6B", st, row, okSt, errSt)
+					}
+				}
+				rowFin6g, okFin6g, errFin6g := rawdb.ReadStageProgressRow(baseDB6g, rawdb.StageSyncFinish)
+				if errFin6g != nil || !okFin6g || !rowFin6g.HasBlockHash || rowFin6g.BlockNum != 5 || rowFin6g.BlockHash != blk6g5.Hash() {
+					t.Fatalf("P3-4(2g-6g): stage SyncFinish = (%+v, ok=%v, err=%v), want #5", rowFin6g, okFin6g, errFin6g)
+				}
+				if ord6g := syncdl.CheckSyncPipelineProgressOrderFromDB(baseDB6g, syncdl.SyncPipelineProgressOrderOptions{}); len(ord6g.Issues) != 0 {
+					t.Fatalf("P3-4(2g-6g): pipeline order check failed: %+v", ord6g.Issues)
+				}
+				rep6g := syncdl.RepairSyncPipelineProgressWithResult(baseDB6g, bc6g.CurrentBlock().Number(), func(num uint64) (tcommon.Hash, bool) {
+					id, ok := bc6g.BlockIDByNumber(num)
+					return id.Hash, ok
+				})
+				if !rep6g.Complete || rep6g.Kept != 4 || rep6g.Deleted != 0 {
+					t.Fatalf("P3-4(2g-6g): startup repair rejected reconciled branch-B pipeline: %+v", rep6g)
+				}
 			}
 		}
 
@@ -5472,7 +5751,23 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				ss34.testBeforeReleaseImporting.Store(nil)
 				ss34.testDuringSupersededReleaseOffLock.Store(nil)
 
-				if !inactiveDuringRelease {
+				if inactiveDuringRelease {
+					if !offLockDisc34.Load() {
+						testPeerTrySendHook.Store(prevSend34)
+						t.Fatalf("P3-10(2h-c3/%s): off-lock disconnect hook did not execute!", label34)
+					}
+				} else {
+					// P3-10: verify exact queued-before-reset state while H1 is active!
+					ss34.stageDiskMu.Lock()
+					prePend34 := ss34.pendingAsyncDeleteCount
+					preUnres34 := ss34.unresolvedHandoffDeleteCount
+					preDiagHash34, preHasDiag34 := ss34.handoffUnresolvedDiag[5]
+					ss34.stageDiskMu.Unlock()
+					if !ss34.IsSyncing() || prePend34 != 1 || preUnres34 != 1 || !preHasDiag34 || preDiagHash34 != blk34Five.Hash() {
+						testPeerTrySendHook.Store(prevSend34)
+						t.Fatalf("P3-10(2h-c3/%s): expected active queued state before reset: syncing=%v pend=%d unres=%d hasDiag=%v",
+							label34, ss34.IsSyncing(), prePend34, preUnres34, preHasDiag34)
+					}
 					// Active H1 queued unresolved #5, then loses its last peer & runs
 					// deleteAllSyncBodiesForGen while lookup #5 is STILL failing!
 					ss34.PeerDisconnected(p34H1)
@@ -5486,10 +5781,22 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 						label34, hasDiag34, diagHash34, ss34.IsSyncing())
 				}
 
+				var h2ReconciledWhileFaulting chan struct{}
+				var h2ReconcileOnce sync.Once
 				if inactiveDuringRelease {
 					// Lookup recovers BEFORE H2 starts: initSessionLockedWithOptions
 					// revalidates & promotes #5, StartSyncWithReason wakes worker!
 					fdb34.failGetFilter.Store(nil)
+				} else {
+					// P3-10: deterministic barrier proving H2 attempted reconciliation
+					// while lookup #5 was STILL failing before clearing the fault!
+					h2ReconciledWhileFaulting = make(chan struct{})
+					recBarrier34 := func() {
+						h2ReconcileOnce.Do(func() {
+							close(h2ReconciledWhileFaulting)
+						})
+					}
+					ss34.testAfterHandoffReconcile.Store(&recBarrier34)
 				}
 				h34.mu.Lock()
 				h34.peers[p34H2.ID()] = &peerState{peer: p34H2, connState: peerStateHandshaked, headNum: 20}
@@ -5497,9 +5804,22 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				ss34.Start()
 				ss34.StartSyncWithReason(p34H2, "r16-p34-"+label34)
 				if !inactiveDuringRelease {
-					// Lookup recovers AFTER H2 already started & ran startup cleanup:
-					// re-trigger drain so reconcileHandoffForEpoch promotes #5!
-					time.Sleep(50 * time.Millisecond)
+					select {
+					case <-h2ReconciledWhileFaulting:
+					case <-time.After(3 * time.Second):
+						ss34.testAfterHandoffReconcile.Store(nil)
+						testPeerTrySendHook.Store(prevSend34)
+						t.Fatalf("P3-10(2h-c3/%s): timed out waiting for H2 reconciliation attempt while fault active", label34)
+					}
+					ss34.testAfterHandoffReconcile.Store(nil)
+					// Fault was active during H2's first reconciliation attempt -> #5 diag MUST still be retained!
+					ss34.stageDiskMu.Lock()
+					_, stillDiagDuringFault := ss34.handoffUnresolvedDiag[5]
+					ss34.stageDiskMu.Unlock()
+					if !stillDiagDuringFault {
+						testPeerTrySendHook.Store(prevSend34)
+						t.Fatalf("P3-10(2h-c3/%s): unresolved diag #5 disappeared during faulted H2 pass!", label34)
+					}
 					fdb34.failGetFilter.Store(nil)
 					ss34.triggerDrain()
 				}
@@ -5667,79 +5987,114 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			}
 		}
 
-		// (2h-e) P2-2: Validated stale-body deletion in deletePrunedStagedBodies
+		// (2h-e) P2-2 + P3-8: Validated stale-body deletion in deletePrunedStagedBodies
 		// MUST respect hard preservation activated between off-lock canonical
-		// classification and stageDiskMu acquisition (before sessionGen advances)!
-		{
+		// classification and stageDiskMu acquisition (before sessionGen advances)
+		// AFTER initial SYNC_BLOCK_CHAIN dispatch genuinely cleared owner.preserved
+		// & preserveStagedOnStop! Also run an identical unpaused control proving #5
+		// IS deleted without pause.
+		for _, injectPause := range []bool{true, false} {
+			mode2he := "paused"
+			if !injectPause {
+				mode2he = "unpaused-control"
+			}
 			baseDB2he := ethrawdb.NewMemoryDatabase()
 			sdb2he := state.NewDatabase(baseDB2he)
 			if _, _, err := core.SetupGenesisBlock(baseDB2he, genesis); err != nil {
-				t.Fatalf("P2-2(2h-e): setup genesis: %v", err)
+				t.Fatalf("P2-2(2h-e/%s): setup genesis: %v", mode2he, err)
 			}
 			bc2he, err := core.NewBlockChain(baseDB2he, sdb2he, params.MainnetChainConfig)
 			if err != nil {
-				t.Fatalf("P2-2(2h-e): new blockchain: %v", err)
+				t.Fatalf("P2-2(2h-e/%s): new blockchain: %v", mode2he, err)
 			}
 			defer func() { _ = bc2he.Close() }()
 			parent2he := bc2he.CurrentBlock().Hash()
 			for n := int64(1); n <= 4; n++ {
 				blk := stubBlock(n, parent2he)
 				if err := bc2he.InsertBlock(blk); err != nil {
-					t.Fatalf("P2-2(2h-e): insert #%d: %v", n, err)
+					t.Fatalf("P2-2(2h-e/%s): insert #%d: %v", mode2he, n, err)
 				}
 				parent2he = blk.Hash()
 			}
 			blk2he5 := stubBlock(5, parent2he)
 			if res := rawdb.WriteSyncStagedBlockRawAndProgress(baseDB2he, blk2he5, rawOf(t, blk2he5)); res.StageError != nil {
-				t.Fatalf("P2-2(2h-e): stage #5: %v", res.StageError)
+				t.Fatalf("P2-2(2h-e/%s): stage #5: %v", mode2he, res.StageError)
 			}
 			ss2he := NewSyncService(bc2he, nil)
 			defer ss2he.Stop()
-			p2he, close2he := testPeer(t, "r304b-p22-stale:18888")
+			p2he, close2he := testPeer(t, "r304b-p22-stale-"+mode2he+":18888")
 			defer close2he()
-			allowSync2he := func(_ *p2p.Peer, _ byte, _ []byte) bool { return true }
+			var syncDispatched2he atomic.Int32
+			allowSync2he := func(_ *p2p.Peer, code byte, _ []byte) bool {
+				if code == p2p.MsgSyncBlockChain {
+					syncDispatched2he.Add(1)
+				}
+				return true
+			}
 			prevSend2he := testPeerTrySendHook.Swap(&allowSync2he)
 			ss2he.mu.Lock()
 			if !ss2he.initSessionLockedWithOptions(time.Now(), true) {
 				ss2he.mu.Unlock()
 				testPeerTrySendHook.Store(prevSend2he)
-				t.Fatal("P2-2(2h-e): init H failed")
+				t.Fatalf("P2-2(2h-e/%s): init H failed", mode2he)
 			}
-			ss2he.addPeerStateLocked(p2he)
+			// P3-8: arm ps.chainRequested = true so sendSyncBlockChain actually
+			// dispatches SYNC_BLOCK_CHAIN and clears owner.preserved & preserveStagedOnStop!
+			ps2he, _ := ss2he.addPeerStateLocked(p2he)
+			if ps2he != nil {
+				ps2he.chainRequested = true
+			}
 			gen2he := ss2he.sessionGen
 			ss2he.mu.Unlock()
-			// Dispatch initial SYNC_BLOCK_CHAIN so owner.preserved & preserveStagedOnStop are false!
 			ss2he.sendSyncBlockChain(p2he)
 			testPeerTrySendHook.Store(prevSend2he)
 
+			// P3-8: strictly assert dispatch occurred and preservation cleared BEFORE pause!
+			ss2he.mu.Lock()
+			initReq2he := ps2he != nil && ps2he.initialSyncRequested
+			ss2he.stageDiskMu.Lock()
+			own5Pre, hasOwn5Pre := ss2he.stagedDiskOwner[5]
+			ss2he.stageDiskMu.Unlock()
+			ss2he.mu.Unlock()
+			if syncDispatched2he.Load() != 1 || !initReq2he || ss2he.preserveStagedOnStop.Load() || !hasOwn5Pre || own5Pre.preserved {
+				t.Fatalf("P3-8(2h-e/%s): initial dispatch did not clear preservation! sent=%d initReq=%v preserveStop=%v hasOwn=%v ownPreserved=%v",
+					mode2he, syncDispatched2he.Load(), initReq2he, ss2he.preserveStagedOnStop.Load(), hasOwn5Pre, own5Pre.preserved)
+			}
+
 			// Advance canonical head to #5 so #5 becomes a VALIDATED stale row!
 			if err := bc2he.InsertBlock(blk2he5); err != nil {
-				t.Fatalf("P2-2(2h-e): insert canonical #5: %v", err)
+				t.Fatalf("P2-2(2h-e/%s): insert canonical #5: %v", mode2he, err)
 			}
 			ss2he.mu.Lock()
 			prunedN, pruned2he := ss2he.pruneStaleBlockBufferLocked(5, time.Now(), true)
 			ss2he.mu.Unlock()
 			if prunedN != 1 || len(pruned2he) != 1 || pruned2he[0].Number != 5 {
-				t.Fatalf("P2-2(2h-e): expected 1 pruned stale row #5, got count=%d items=%+v", prunedN, pruned2he)
+				t.Fatalf("P2-2(2h-e/%s): expected 1 pruned stale row #5, got count=%d items=%+v", mode2he, prunedN, pruned2he)
 			}
 
-			// Activate hard pause (pause.Enter BEFORE doReset advances sessionGen!)
-			// between off-lock canonical classification and stageDiskMu deletion!
-			var pausedBetween atomic.Bool
-			afterClassifyHook := func() {
-				if pausedBetween.CompareAndSwap(false, true) {
-					ss2he.pause.Enter(5, errors.New("r16-p22-pause-before-reset"))
+			if injectPause {
+				// Activate hard pause (pause.Enter BEFORE doReset advances sessionGen!)
+				// between off-lock canonical classification and stageDiskMu deletion!
+				var pausedBetween atomic.Bool
+				afterClassifyHook := func() {
+					if pausedBetween.CompareAndSwap(false, true) {
+						ss2he.pause.Enter(5, errors.New("r16-p22-pause-before-reset"))
+					}
 				}
-			}
-			ss2he.testAfterPrunedStaleClassify.Store(&afterClassifyHook)
-			ss2he.deletePrunedStagedBodies(pruned2he, 5, gen2he)
-			ss2he.testAfterPrunedStaleClassify.Store(nil)
-
-			if !pausedBetween.Load() || !ss2he.pause.Paused() {
-				t.Fatalf("P2-2(2h-e): hook did not activate pause: ran=%v paused=%v", pausedBetween.Load(), ss2he.pause.Paused())
-			}
-			if _, ok5Disk, err5Disk := rawdb.ReadSyncStagedBlockMetadata(baseDB2he, 5); err5Disk != nil || !ok5Disk {
-				t.Fatalf("P2-2(2h-e): validated stale #5 was deleted after hard pause activated before sessionGen bumped! ok=%v err=%v", ok5Disk, err5Disk)
+				ss2he.testAfterPrunedStaleClassify.Store(&afterClassifyHook)
+				ss2he.deletePrunedStagedBodies(pruned2he, 5, gen2he)
+				ss2he.testAfterPrunedStaleClassify.Store(nil)
+				if !pausedBetween.Load() || !ss2he.pause.Paused() {
+					t.Fatalf("P2-2(2h-e/%s): hook did not activate pause: ran=%v paused=%v", mode2he, pausedBetween.Load(), ss2he.pause.Paused())
+				}
+				if _, ok5Disk, err5Disk := rawdb.ReadSyncStagedBlockMetadata(baseDB2he, 5); err5Disk != nil || !ok5Disk {
+					t.Fatalf("P2-2(2h-e/%s): validated stale #5 was deleted after hard pause activated before sessionGen bumped! ok=%v err=%v", mode2he, ok5Disk, err5Disk)
+				}
+			} else {
+				ss2he.deletePrunedStagedBodies(pruned2he, 5, gen2he)
+				if _, ok5Disk, err5Disk := rawdb.ReadSyncStagedBlockMetadata(baseDB2he, 5); err5Disk != nil || ok5Disk {
+					t.Fatalf("P3-8(2h-e/%s): unpaused control expected validated stale #5 deleted, got ok=%v err=%v", mode2he, ok5Disk, err5Disk)
+				}
 			}
 		}
 
@@ -5809,12 +6164,13 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			ss2hf.mu.Unlock()
 			ss2hf.deletePrunedStagedBodies(pruned2hf, 6, gen2hf)
 			ss2hf.stageDiskMu.Lock()
-			fromSup2hf := ss2hf.unresolvedHandoffDeletes[5][blk2hf5.Hash()]
+			fromSup2hf, hasFromSup2hf := ss2hf.unresolvedHandoffDeletes[5][blk2hf5.Hash()]
 			unresCnt2hf := ss2hf.unresolvedHandoffDeleteCount
 			ss2hf.stageDiskMu.Unlock()
-			if unresCnt2hf != 1 || fromSup2hf {
+			if unresCnt2hf != 1 || !hasFromSup2hf || fromSup2hf {
 				fdb2hf.failGetFilter.Store(nil)
-				t.Fatalf("P3-3(2h-f): expected ordinary stale entry (cnt=1, fromSuperseded=false), got cnt=%d fromSup=%v", unresCnt2hf, fromSup2hf)
+				t.Fatalf("P3-3/P3-10(2h-f): expected ordinary stale entry (cnt=1, has=true, fromSuperseded=false), got cnt=%d has=%v fromSup=%v",
+					unresCnt2hf, hasFromSup2hf, fromSup2hf)
 			}
 			// Lookup recovers -> flush deletes durable #5, MUST NOT promote diagnostics!
 			fdb2hf.failGetFilter.Store(nil)
@@ -5835,18 +6191,53 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 					t.Fatalf("P3-3(2h-f): sync stage %s moved from #4: (%+v, ok=%v, err=%v)", st, row, okSt, errSt)
 				}
 			}
-			// Verify monotonic merge attribution: false -> true upgrades, true -> false never downgrades!
-			del2hf5 := rawdb.SyncStagedBlockDelete{Number: 5, Hash: blk2hf5.Hash()}
+			// P3-10: End-to-end false -> true upgrade through real superseded
+			// release + flush + reconcileHandoffForEpoch promotion!
+			if res := rawdb.WriteSyncStagedBlockRawAndProgress(baseDB2hf, blk2hf5, rawOf(t, blk2hf5)); res.StageError != nil {
+				t.Fatalf("P3-10(2h-f): restage #5 for upgrade: %v", res.StageError)
+			}
+			fdb2hf.failGetFilter.Store(&failCanon2hf5)
+			ss2hf.deletePrunedStagedBodies([]rawdb.SyncStagedBlockDelete{{Number: 5, Hash: blk2hf5.Hash()}}, 6, gen2hf)
 			ss2hf.stageDiskMu.Lock()
-			ss2hf.markUnresolvedHandoffDeleteLocked(del2hf5, false)
-			ss2hf.markUnresolvedHandoffDeleteLocked(del2hf5, true)
-			afterUpgrade := ss2hf.unresolvedHandoffDeletes[5][blk2hf5.Hash()]
-			ss2hf.markUnresolvedHandoffDeleteLocked(del2hf5, false)
-			afterNoDowngrade := ss2hf.unresolvedHandoffDeletes[5][blk2hf5.Hash()]
-			ss2hf.clearUnresolvedHandoffDeletesLocked()
+			preUpVal, preUpHas := ss2hf.unresolvedHandoffDeletes[5][blk2hf5.Hash()]
 			ss2hf.stageDiskMu.Unlock()
-			if !afterUpgrade || !afterNoDowngrade {
-				t.Fatalf("P3-3(2h-f): monotonic merge attribution failed: upgrade=%v noDowngrade=%v", afterUpgrade, afterNoDowngrade)
+			if !preUpHas || preUpVal {
+				fdb2hf.failGetFilter.Store(nil)
+				t.Fatalf("P3-10(2h-f): expected pre-upgrade ordinary entry (has=true, false), got has=%v val=%v", preUpHas, preUpVal)
+			}
+			// Superseded drain (old session gen2hf finishing after replacement session gen2hf+1 took over)
+			// releases #5 while lookup STILL fails -> upgrades false -> true!
+			ss2hf.mu.Lock()
+			ss2hf.sessionGen = gen2hf + 1
+			ss2hf.sessionGenAtomic.Store(gen2hf + 1)
+			ss2hf.importingHash = map[tcommon.Hash]uint64{blk2hf5.Hash(): 5}
+			ss2hf.mu.Unlock()
+			ss2hf.releaseImportingBlocksForDrain(gen2hf, 0, false)
+			ss2hf.stageDiskMu.Lock()
+			postUpVal, postUpHas := ss2hf.unresolvedHandoffDeletes[5][blk2hf5.Hash()]
+			ss2hf.stageDiskMu.Unlock()
+			if !postUpHas || !postUpVal {
+				fdb2hf.failGetFilter.Store(nil)
+				t.Fatalf("P3-10(2h-f): superseded release did not upgrade false -> true! has=%v val=%v", postUpHas, postUpVal)
+			}
+			// Clear fault -> flush promotes #5 and reconciliation advances all 4 sync stages to #5!
+			fdb2hf.failGetFilter.Store(nil)
+			ss2hf.flushPendingAsyncStagedDeletes(nil, true)
+			ss2hf.stageDiskMu.Lock()
+			ep2hf := ss2hf.pendingAsyncDeleteEpoch
+			promAfterUp := ss2hf.handoffCommittedNum
+			ss2hf.stageDiskMu.Unlock()
+			if promAfterUp != 5 {
+				t.Fatalf("P3-10(2h-f): upgraded entry did not promote target #5 on flush, got %d", promAfterUp)
+			}
+			if pausedUp, retryUp := ss2hf.reconcileHandoffForEpoch(ep2hf, true); pausedUp || retryUp {
+				t.Fatalf("P3-10(2h-f): reconciliation after upgrade failed: paused=%v retry=%v", pausedUp, retryUp)
+			}
+			for _, st := range syncdl.SyncPipelineProgressStages() {
+				row, okSt, errSt := rawdb.ReadStageProgressRow(baseDB2hf, st)
+				if errSt != nil || !okSt || !row.HasBlockHash || row.BlockNum != 5 || row.BlockHash != blk2hf5.Hash() {
+					t.Fatalf("P3-10(2h-f): sync stage %s = (%+v, ok=%v, err=%v), want hash-bound #5 after upgrade promotion", st, row, okSt, errSt)
+				}
 			}
 		}
 
@@ -5964,6 +6355,214 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				if _, okDisk, errDisk := rawdb.ReadSyncStagedBlockMetadata(baseDB2hg, num); errDisk != nil || !okDisk {
 					t.Fatalf("P3-6(2h-g): durable #%d was lost under overflow! ok=%v err=%v", num, okDisk, errDisk)
 				}
+			}
+		}
+
+		// (2h-h) P3-5 + P3-6 R16:
+		// (1) Concurrent flush split keeps ALL in-flight candidates accounted in
+		//     pendingAsyncDeletes (never dropping count to 0 while off-lock!) so
+		//     concurrent stale-prune respects the unified 8,192 budget and
+		//     unresolvedHandoffDeletes ⊆ pendingAsyncDeletes holds at every instant.
+		// (2) When the flush finishes and frees capacity BEFORE deletePrunedStagedBodies
+		//     reacquires ss.mu -> stageDiskMu, overflow revalidation re-admits rejected
+		//     unresolved #6 AND deletes skipped validated #4 (zero lost work, no pause!).
+		// (3) Single-key removePendingAsyncDeleteLocked & removePendingAsyncDeleteByNumLocked
+		//     symmetrically remove unresolvedHandoffDeletes entries (zero orphans).
+		{
+			baseDB2hh := ethrawdb.NewMemoryDatabase()
+			fdb2hh := newFailingBatchDeleteDB(baseDB2hh)
+			sdb2hh := state.NewDatabase(fdb2hh)
+			if _, _, err := core.SetupGenesisBlock(fdb2hh, genesis); err != nil {
+				t.Fatalf("P3-5/P3-6(2h-h): setup genesis: %v", err)
+			}
+			bc2hh, err := core.NewBlockChain(fdb2hh, sdb2hh, params.MainnetChainConfig)
+			if err != nil {
+				t.Fatalf("P3-5/P3-6(2h-h): new blockchain: %v", err)
+			}
+			defer func() { _ = bc2hh.Close() }()
+			parent2hh := bc2hh.CurrentBlock().Hash()
+			var blk2hh4, blk2hh5, blk2hh6 *types.Block
+			for n := int64(1); n <= 7; n++ {
+				blk := stubBlock(n, parent2hh)
+				if err := bc2hh.InsertBlock(blk); err != nil {
+					t.Fatalf("P3-5/P3-6(2h-h): insert #%d: %v", n, err)
+				}
+				switch n {
+				case 4:
+					blk2hh4 = blk
+				case 5:
+					blk2hh5 = blk
+				case 6:
+					blk2hh6 = blk
+				}
+				parent2hh = blk.Hash()
+			}
+			ss2hh := NewSyncService(bc2hh, nil)
+			defer ss2hh.Stop()
+			ss2hh.mu.Lock()
+			if !ss2hh.initSessionLocked(time.Now()) {
+				ss2hh.mu.Unlock()
+				t.Fatal("P3-5/P3-6(2h-h): init failed")
+			}
+			gen2hh := ss2hh.sessionGen
+			ss2hh.mu.Unlock()
+			for _, blk := range []*types.Block{blk2hh4, blk2hh5, blk2hh6} {
+				if res := rawdb.WriteSyncStagedBlockRawAndProgress(baseDB2hh, blk, rawOf(t, blk)); res.StageError != nil {
+					t.Fatalf("P3-5/P3-6(2h-h): stage #%d: %v", blk.Number(), res.StageError)
+				}
+			}
+			// Seed 8,191 non-canonical entries (height 1 with fake hashes -> split
+			// classifies all 8,191 as nonCanonical and retires them on flush completion!).
+			ss2hh.stageDiskMu.Lock()
+			for i := 0; i < maxPendingAsyncStagedDeletes-1; i++ {
+				var fh tcommon.Hash
+				fh[0] = 0xfe
+				fh[1] = byte(i >> 8)
+				fh[2] = byte(i)
+				del := rawdb.SyncStagedBlockDelete{Number: 1, Hash: fh}
+				ss2hh.tryEnqueuePendingAsyncDeleteLocked(del)
+				ss2hh.markUnresolvedHandoffDeleteLocked(del, false)
+			}
+			ss2hh.stageDiskMu.Unlock()
+
+			// Start flush pausing off-lock right after splitSyncDeleteCandidates!
+			atSplit2hh := make(chan struct{})
+			relSplit2hh := make(chan struct{})
+			var splitOnce2hh sync.Once
+			splitHook2hh := func() {
+				splitOnce2hh.Do(func() {
+					close(atSplit2hh)
+					<-relSplit2hh
+				})
+			}
+			ss2hh.testAfterSplitAsyncDeletes.Store(&splitHook2hh)
+			flushDone2hh := make(chan struct{})
+			atReval2hh := make(chan struct{})
+			relReval2hh := make(chan struct{})
+			var revalOnce2hh sync.Once
+			revalHook2hh := func() {
+				revalOnce2hh.Do(func() {
+					close(atReval2hh)
+					<-relReval2hh
+				})
+			}
+			ss2hh.testBeforeStaleOverflowRevalidate.Store(&revalHook2hh)
+			pruneDone2hh := make(chan struct{})
+			var pruneStarted2hh atomic.Bool
+			defer func() {
+				fdb2hh.failGetFilter.Store(nil)
+				for _, ch := range []chan struct{}{relSplit2hh, relReval2hh} {
+					select {
+					case <-ch:
+					default:
+						close(ch)
+					}
+				}
+				<-flushDone2hh
+				if pruneStarted2hh.Load() {
+					<-pruneDone2hh
+				}
+				ss2hh.testAfterSplitAsyncDeletes.Store(nil)
+				ss2hh.testBeforeStaleOverflowRevalidate.Store(nil)
+			}()
+			go func() {
+				defer close(flushDone2hh)
+				ss2hh.flushPendingAsyncStagedDeletes(nil, false)
+			}()
+			select {
+			case <-atSplit2hh:
+			case <-time.After(3 * time.Second):
+				t.Fatal("P3-5(2h-h): timed out waiting for testAfterSplitAsyncDeletes")
+			}
+
+			// Verify P3-5: while flush is off-lock, all 8,191 remain accounted in pendingAsyncDeletes!
+			ss2hh.stageDiskMu.Lock()
+			midPend := ss2hh.pendingAsyncDeleteCount
+			midUnres := ss2hh.unresolvedHandoffDeleteCount
+			ss2hh.stageDiskMu.Unlock()
+			if midPend != maxPendingAsyncStagedDeletes-1 || midUnres != maxPendingAsyncStagedDeletes-1 {
+				t.Fatalf("P3-5(2h-h): pendingAsyncDeleteCount dropped during off-lock split! pend=%d unres=%d want=%d",
+					midPend, midUnres, maxPendingAsyncStagedDeletes-1)
+			}
+
+			// Concurrently run deletePrunedStagedBodies with validated #4 + unresolved #5 & #6!
+			// #5 takes slot 8,192 in BOTH maps; #6 hits capHit and pauses at testBeforeStaleOverflowRevalidate!
+			fail5And6hh := func(key []byte) bool {
+				if fdb2hh.isStagedKey(key) || len(key) < 8 {
+					return false
+				}
+				num := binary.BigEndian.Uint64(key[len(key)-8:])
+				return num == 5 || num == 6
+			}
+			fdb2hh.failGetFilter.Store(&fail5And6hh)
+			pruneStarted2hh.Store(true)
+			go func() {
+				defer close(pruneDone2hh)
+				ss2hh.deletePrunedStagedBodies([]rawdb.SyncStagedBlockDelete{
+					{Number: 4, Hash: blk2hh4.Hash()},
+					{Number: 5, Hash: blk2hh5.Hash()},
+					{Number: 6, Hash: blk2hh6.Hash()},
+				}, 7, gen2hh)
+			}()
+			select {
+			case <-atReval2hh:
+			case <-time.After(3 * time.Second):
+				t.Fatal("P3-5/P3-6(2h-h): timed out waiting for testBeforeStaleOverflowRevalidate")
+			}
+			// At cap: pend==8192, unres==8192, #5 admitted to BOTH, #6 not yet admitted, #4 not yet deleted!
+			ss2hh.stageDiskMu.Lock()
+			capPend := ss2hh.pendingAsyncDeleteCount
+			capUnres := ss2hh.unresolvedHandoffDeleteCount
+			hasUnres5AtCap := ss2hh.hasUnresolvedHandoffDeleteLocked(5, blk2hh5.Hash())
+			hasUnres6AtCap := ss2hh.hasUnresolvedHandoffDeleteLocked(6, blk2hh6.Hash())
+			ss2hh.stageDiskMu.Unlock()
+			if capPend != maxPendingAsyncStagedDeletes || capUnres != maxPendingAsyncStagedDeletes || !hasUnres5AtCap || hasUnres6AtCap {
+				t.Fatalf("P3-5(2h-h): unexpected cap-boundary state during split: pend=%d unres=%d has5=%v has6=%v",
+					capPend, capUnres, hasUnres5AtCap, hasUnres6AtCap)
+			}
+
+			// Release flush -> retires all 8,191 non-canonical entries, freeing capacity!
+			close(relSplit2hh)
+			select {
+			case <-flushDone2hh:
+			case <-time.After(3 * time.Second):
+				t.Fatal("P3-5/P3-6(2h-h): timed out waiting for flush completion")
+			}
+			// Now release deletePrunedStagedBodies -> P3-6 revalidation MUST re-admit #6
+			// AND delete skipped validated #4 without pausing!
+			close(relReval2hh)
+			select {
+			case <-pruneDone2hh:
+			case <-time.After(3 * time.Second):
+				t.Fatal("P3-6(2h-h): timed out waiting for prune revalidation")
+			}
+			fdb2hh.failGetFilter.Store(nil)
+			if ss2hh.IsPaused() {
+				t.Fatal("P3-6(2h-h): stale prune falsely paused after capacity reopened in same epoch")
+			}
+			if _, ok4Disk, err4Disk := rawdb.ReadSyncStagedBlockMetadata(baseDB2hh, 4); err4Disk != nil || ok4Disk {
+				t.Fatalf("P3-6(2h-h): skipped validated #4 was dropped instead of deleted on revalidation! ok=%v err=%v", ok4Disk, err4Disk)
+			}
+			ss2hh.stageDiskMu.Lock()
+			finalPend2hh := ss2hh.pendingAsyncDeleteCount
+			finalUnres2hh := ss2hh.unresolvedHandoffDeleteCount
+			has5Final := ss2hh.hasUnresolvedHandoffDeleteLocked(5, blk2hh5.Hash())
+			has6Final := ss2hh.hasUnresolvedHandoffDeleteLocked(6, blk2hh6.Hash())
+			// (3) Verify single-key & by-num removal symmetrically clean unresolvedHandoffDeletes!
+			ss2hh.removePendingAsyncDeleteLocked(5, blk2hh5.Hash())
+			afterRem5Unres := ss2hh.unresolvedHandoffDeleteCount
+			has5AfterRem := ss2hh.hasUnresolvedHandoffDeleteLocked(5, blk2hh5.Hash())
+			ss2hh.removePendingAsyncDeleteByNumLocked(6)
+			afterRem6Unres := ss2hh.unresolvedHandoffDeleteCount
+			afterRem6Pend := ss2hh.pendingAsyncDeleteCount
+			ss2hh.stageDiskMu.Unlock()
+			if finalPend2hh != 2 || finalUnres2hh != 2 || !has5Final || !has6Final {
+				t.Fatalf("P3-6(2h-h): rejected unresolved #6 lost on revalidation! pend=%d unres=%d has5=%v has6=%v",
+					finalPend2hh, finalUnres2hh, has5Final, has6Final)
+			}
+			if afterRem5Unres != 1 || has5AfterRem || afterRem6Unres != 0 || afterRem6Pend != 0 {
+				t.Fatalf("P3-5(2h-h): single-key/by-num removal orphaned unresolvedHandoffDeletes: after5=%d has5=%v after6Unres=%d after6Pend=%d",
+					afterRem5Unres, has5AfterRem, afterRem6Unres, afterRem6Pend)
 			}
 		}
 
