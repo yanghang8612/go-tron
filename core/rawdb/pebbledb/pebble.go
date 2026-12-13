@@ -348,9 +348,14 @@ type Database struct {
 	levelFlushBytesGauge   []*metrics.Gauge // Gauges for cumulative flush bytes written per level
 	levelFlushTablesGauge  []*metrics.Gauge // Gauges for cumulative flush tables written per level
 
-	quitLock sync.RWMutex    // Mutex protecting the quit channel and the closed flag
-	quitChan chan chan error // Quit channel to stop the metrics collection before closing the database
-	closed   bool            // keep track of whether we're Closed
+	closeMu     sync.Mutex      // Serializes concurrent Close() calls across iterator drain and quitLock shutdown
+	quitLock    sync.RWMutex    // Mutex protecting the quit channel and the closed flag
+	quitChan    chan chan error // Quit channel to stop the metrics collection before closing the database
+	closed      bool            // keep track of whether we're Closed
+	iterMu      sync.Mutex      // Protects iterClosed, activeIters, and iterDone; never held across I/O
+	iterClosed  bool            // Set by Close before draining active Database iterators
+	activeIters int             // Active iterators returned by (*Database).NewIterator awaiting Release
+	iterDone    chan struct{}   // Closed when iterClosed && activeIters == 0
 
 	log gtronlog.Module // Contextual module logger tracking the database name
 
@@ -1149,6 +1154,31 @@ func New(file string, cache int, handles int, namespace string, readonly bool, t
 // Close stops the metrics collection, flushes any pending data to disk and closes
 // all io accesses to the underlying key-value store.
 func (d *Database) Close() error {
+	d.closeMu.Lock()
+	defer d.closeMu.Unlock()
+
+	// Phase 1: block new Database.NewIterator calls and wait for active
+	// iterators to Release() BEFORE taking quitLock.Lock(). Draining iterators
+	// outside quitLock avoids self-deadlocking goroutines that perform Get/Put/
+	// batch.Write inside an active iteration loop while Close() is waiting.
+	d.iterMu.Lock()
+	if d.iterClosed {
+		d.iterMu.Unlock()
+		return nil
+	}
+	d.iterClosed = true
+	var iterWait chan struct{}
+	if d.activeIters > 0 {
+		iterWait = make(chan struct{})
+		d.iterDone = iterWait
+	}
+	d.iterMu.Unlock()
+	if iterWait != nil {
+		<-iterWait
+	}
+
+	// Phase 2: drain all remaining DB operations, views, and snapshots before
+	// closing the underlying Pebble DB.
 	d.quitLock.Lock()
 	defer d.quitLock.Unlock()
 	// Allow double closing, simplifies things
@@ -1171,6 +1201,16 @@ func (d *Database) Close() error {
 	d.maintenanceWork.publish(nil, true)
 	releaseSpaceMetrics(d)
 	return err
+}
+
+func (d *Database) releaseIterRef() {
+	d.iterMu.Lock()
+	d.activeIters--
+	if d.iterClosed && d.activeIters == 0 && d.iterDone != nil {
+		close(d.iterDone)
+		d.iterDone = nil
+	}
+	d.iterMu.Unlock()
 }
 
 // Has retrieves if a key is present in the key-value store.
@@ -1557,7 +1597,10 @@ func (d *Database) meter(refresh time.Duration, namespace string) {
 	errc <- nil
 }
 
-var errBatchPutValueFuncPanicked = errors.New("pebbledb: batch poisoned by PutValueFunc panic")
+var (
+	errBatchPutValueFuncPanicked = errors.New("pebbledb: batch poisoned by PutValueFunc panic")
+	errBatchDeferredOpPanicked   = errors.New("pebbledb: batch poisoned by deferred write panic")
+)
 
 // batch is a write-only batch that commits changes to its host database
 // when Write is called. A batch cannot be used concurrently.
@@ -1589,21 +1632,25 @@ func (b *batch) Put(key, value []byte) error {
 // temporary payload followed by Batch.Set's copy. fill must initialize every
 // byte of value and must not retain the slice after returning.
 //
-// Because SetDeferred has already reserved a record inside the underlying
-// Pebble batch, any fill error, finish error, or panic poisons this batch
-// fail-closed until Reset() clears the half-written record.
+// Because SetDeferred increments Pebble's record count before reserving space
+// in the batch arena, any invalid length, reservation panic, fill error,
+// finish error, or callback panic poisons this batch fail-closed until Reset().
 func (b *batch) PutValueFunc(key []byte, valueLen int, fill func([]byte) error) error {
 	if b.poisonErr != nil {
 		return b.poisonErr
 	}
-	op := b.b.SetDeferred(len(key), valueLen)
-	copy(op.Key, key)
+	if valueLen < 0 {
+		b.poisonErr = fmt.Errorf("pebbledb: batch poisoned by negative PutValueFunc valueLen %d", valueLen)
+		return b.poisonErr
+	}
 	completed := false
 	defer func() {
 		if !completed && b.poisonErr == nil {
 			b.poisonErr = errBatchPutValueFuncPanicked
 		}
 	}()
+	op := b.b.SetDeferred(len(key), valueLen)
+	copy(op.Key, key)
 	if err := fill(op.Value); err != nil {
 		b.poisonErr = fmt.Errorf("pebbledb: batch poisoned by PutValueFunc: %w", err)
 		return b.poisonErr
@@ -1624,6 +1671,12 @@ func (b *batch) PutString(key string, value []byte) error {
 	if b.poisonErr != nil {
 		return b.poisonErr
 	}
+	completed := false
+	defer func() {
+		if !completed && b.poisonErr == nil {
+			b.poisonErr = errBatchDeferredOpPanicked
+		}
+	}()
 	op := b.b.SetDeferred(len(key), len(value))
 	copy(op.Key, key)
 	copy(op.Value, value)
@@ -1631,6 +1684,7 @@ func (b *batch) PutString(key string, value []byte) error {
 		b.poisonErr = fmt.Errorf("pebbledb: batch poisoned by PutString finish: %w", err)
 		return b.poisonErr
 	}
+	completed = true
 	b.size += len(key) + len(value)
 	return nil
 }
@@ -1652,12 +1706,19 @@ func (b *batch) DeleteString(key string) error {
 	if b.poisonErr != nil {
 		return b.poisonErr
 	}
+	completed := false
+	defer func() {
+		if !completed && b.poisonErr == nil {
+			b.poisonErr = errBatchDeferredOpPanicked
+		}
+	}()
 	op := b.b.DeleteDeferred(len(key))
 	copy(op.Key, key)
 	if err := op.Finish(); err != nil {
 		b.poisonErr = fmt.Errorf("pebbledb: batch poisoned by DeleteString finish: %w", err)
 		return b.poisonErr
 	}
+	completed = true
 	b.size += len(key)
 	return nil
 }
@@ -1793,8 +1854,15 @@ func (b *batch) Close() {
 // pebbleIterator is a wrapper of underlying iterator in storage engine.
 // The purpose of this structure is to implement the missing APIs.
 //
+// When created from (*Database).NewIterator, db is non-nil and the iterator
+// holds an active-iterator reference until Release() so Database.Close waits
+// for iter.Close() before closing Pebble without blocking re-entrant DB calls
+// inside an active iteration loop. Snapshot iterators leave db nil because the
+// owning snapshot already holds quitLock.RLock().
+//
 // The pebble iterator is not thread-safe.
 type pebbleIterator struct {
+	db       *Database
 	iter     *pebble.Iterator
 	moved    bool
 	released bool
@@ -1805,18 +1873,32 @@ type pebbleIterator struct {
 // of database content with a particular key prefix, starting at a particular
 // initial key (or after, if it does not exist).
 func (d *Database) NewIterator(prefix []byte, start []byte) ethdb.Iterator {
-	d.quitLock.RLock()
-	defer d.quitLock.RUnlock()
-	if d.closed {
+	d.iterMu.Lock()
+	if d.iterClosed {
+		d.iterMu.Unlock()
 		return &pebbleIterator{err: pebble.ErrClosed, released: true}
 	}
+	d.activeIters++
+	d.iterMu.Unlock()
+
 	var lower []byte
 	if n := len(prefix) + len(start); n > 0 {
 		lower = make([]byte, n)
 		copy(lower, prefix)
 		copy(lower[len(prefix):], start)
 	}
-	iter, err := d.db.NewIter(&pebble.IterOptions{
+	var iter *pebble.Iterator
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			if iter != nil {
+				_ = iter.Close()
+			}
+			d.releaseIterRef()
+		}
+	}()
+	var err error
+	iter, err = d.db.NewIter(&pebble.IterOptions{
 		LowerBound: lower,
 		UpperBound: upperBound(prefix),
 	})
@@ -1824,7 +1906,8 @@ func (d *Database) NewIterator(prefix []byte, start []byte) ethdb.Iterator {
 		return &pebbleIterator{err: err, released: true}
 	}
 	iter.First()
-	return &pebbleIterator{iter: iter, moved: true, released: false}
+	handedOff = true
+	return &pebbleIterator{db: d, iter: iter, moved: true, released: false}
 }
 
 // Next moves the iterator to the next key/value pair. It returns whether the
@@ -1878,12 +1961,19 @@ func (iter *pebbleIterator) Value() []byte {
 // Release releases associated resources. Release should always succeed and can
 // be called multiple times without causing error.
 func (iter *pebbleIterator) Release() {
-	if iter != nil && !iter.released && iter.iter != nil {
-		if iter.err == nil {
-			iter.err = iter.iter.Error()
-		}
-		_ = iter.iter.Close()
-		iter.iter = nil
+	if iter != nil && !iter.released {
 		iter.released = true
+		if iter.db != nil {
+			db := iter.db
+			iter.db = nil
+			defer db.releaseIterRef()
+		}
+		if iter.iter != nil {
+			if iter.err == nil {
+				iter.err = iter.iter.Error()
+			}
+			_ = iter.iter.Close()
+			iter.iter = nil
+		}
 	}
 }

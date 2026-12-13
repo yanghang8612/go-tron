@@ -117,6 +117,9 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 	direct := options.Source != nil
 	f.v2Migrate.Lock()
 	defer f.v2Migrate.Unlock()
+	if f.closed.Load() {
+		return result, errClosed
+	}
 	f.tailMutation.Lock()
 	tailLocked, writeLocked := true, false
 	defer func() {
@@ -506,6 +509,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 			return result, fmt.Errorf("publish ancient V2 segment %d: %w", start, err)
 		}
 		end := start + count
+		f.recordDurableV2Coverage(end)
 		var canAppendTxIndex bool
 		var appendTxIndexTarget *TransactionIndexStore
 		if buildTransactionIndex {
@@ -698,6 +702,7 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 		return start, false, fmt.Errorf("recover transaction index coverage %d exceeds V2 coverage %d", newIndex.Coverage(), expectedEnd)
 	}
 
+	f.recordDurableV2Coverage(expectedEnd)
 	f.v2Mu.Lock()
 	oldStore, oldIndex := f.v2, f.txIndex
 	f.v2, f.txIndex = newStore, newIndex

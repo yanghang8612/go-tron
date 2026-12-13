@@ -169,15 +169,15 @@ func deletePrefixByScan(db ethdb.KeyValueStore, prefix []byte) error {
 		batch := db.NewBatch()
 		for _, key := range keys {
 			if err := batch.Delete(key); err != nil {
-				batch.Reset()
+				batch.Close()
 				return err
 			}
 		}
 		if err := batch.Write(); err != nil {
-			batch.Reset()
+			batch.Close()
 			return err
 		}
-		batch.Reset()
+		batch.Close()
 		if len(keys) < resetScanBatch {
 			return nil
 		}

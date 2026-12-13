@@ -291,6 +291,11 @@ func stagingIndexGCChunk(ctx context.Context, db ethdb.KeyValueStore, view Stagi
 		}
 	}
 	result.ScanDuration = time.Since(started)
+	// Phase 0 commits its O(1) expired v4 epoch DeleteRange directly before
+	// scanning/writing v4 frames; always report committed range-delete telemetry
+	// even if a subsequent scan, cancellation, or batch write fails.
+	result.V4EpochsDropped, result.V4RangeDeletes = v4EpochsDropped, v4RangeDeletes
+	result.V4DeletedStartEpoch, result.V4DeletedEndEpoch = v4DeletedStartEpoch, v4DeletedEndEpoch
 	if err != nil {
 		return result, err
 	}
@@ -307,7 +312,5 @@ func stagingIndexGCChunk(ctx context.Context, db ethdb.KeyValueStore, view Stagi
 	result.WriteDuration = time.Since(writeStarted)
 	result.NextCursor, result.Complete, result.StoppedByBudget = next, complete, bounded
 	result.RowsDeleted, result.BytesDeleted = deleted, deletedBytes
-	result.V4EpochsDropped, result.V4RangeDeletes = v4EpochsDropped, v4RangeDeletes
-	result.V4DeletedStartEpoch, result.V4DeletedEndEpoch = v4DeletedStartEpoch, v4DeletedEndEpoch
 	return result, nil
 }

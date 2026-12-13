@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/ethereum/go-ethereum/ethdb/memorydb"
@@ -104,6 +106,54 @@ func TestBatchPutValueFuncPoisonOnErrorAndPanic(t *testing.T) {
 	}
 	if has, err := db.Has([]byte("panic-key")); err != nil || has {
 		t.Fatalf("panic-key committed: has=%v err=%v", has, err)
+	}
+
+	// Negative valueLen must fail closed and poison the batch before touching SetDeferred.
+	b.Reset()
+	if err := b.Put([]byte("before-neg"), []byte("ok")); err != nil {
+		t.Fatalf("seed before negative valueLen: %v", err)
+	}
+	if err := b.PutValueFunc([]byte("neg-key"), -1, func(dst []byte) error { return nil }); err == nil {
+		t.Fatal("expected error for negative valueLen")
+	}
+	if err := b.Write(); err == nil {
+		t.Fatal("Write unexpectedly succeeded after negative valueLen")
+	}
+	if has, err := db.Has([]byte("before-neg")); err != nil || has {
+		t.Fatalf("before-neg committed after negative valueLen: has=%v err=%v", has, err)
+	}
+
+	// A recovered reservation panic inside Pebble's SetDeferred (e.g. ErrBatchTooLarge
+	// after Pebble has incremented batch count) must also poison the batch fail-closed.
+	b.Reset()
+	if err := b.Put([]byte("before-reserve-panic"), []byte("ok")); err != nil {
+		t.Fatalf("seed before reservation panic: %v", err)
+	}
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_ = b.PutValueFunc([]byte("too-large"), 4<<30, func(dst []byte) error {
+			return nil
+		})
+	}()
+	if recovered == nil {
+		t.Fatal("expected SetDeferred reservation panic for 4GiB valueLen")
+	}
+	if err := b.Write(); !errors.Is(err, errBatchPutValueFuncPanicked) {
+		t.Fatalf("Write after SetDeferred reservation panic = %v, want %v", err, errBatchPutValueFuncPanicked)
+	}
+	if err := b.Put([]byte("after-reserve-panic"), []byte("v")); !errors.Is(err, errBatchPutValueFuncPanicked) {
+		t.Fatalf("Put after SetDeferred reservation panic = %v, want %v", err, errBatchPutValueFuncPanicked)
+	}
+	if has, err := db.Has([]byte("before-reserve-panic")); err != nil || has {
+		t.Fatalf("before-reserve-panic committed after reservation panic: has=%v err=%v", has, err)
+	}
+	b.Reset()
+	if err := b.Put([]byte("recovered-after-reset"), []byte("ok")); err != nil {
+		t.Fatalf("Put after Reset: %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write after Reset: %v", err)
 	}
 }
 
@@ -213,7 +263,24 @@ func TestDatabaseConcurrentOpsWithCloseRace(t *testing.T) {
 
 		start := make(chan struct{})
 		var wg sync.WaitGroup
-		wg.Add(4)
+		wg.Add(5)
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := 0; i < 20; i++ {
+				it := db.NewIterator([]byte("p-"), []byte("000"))
+				for it.Next() {
+					_ = it.Key()
+					_ = it.Value()
+				}
+				err := it.Error()
+				it.Release()
+				if err != nil && !errors.Is(err, pebble.ErrClosed) {
+					t.Errorf("NewIterator unexpected err: %v", err)
+					return
+				}
+			}
+		}()
 		go func() {
 			defer wg.Done()
 			<-start
@@ -274,6 +341,99 @@ func TestDatabaseConcurrentOpsWithCloseRace(t *testing.T) {
 	}
 }
 
+// TestDatabaseCloseWaitsForActiveIteratorWithoutDeadlockingNestedOps verifies
+// STORAGE-03 iterator lifecycle safety:
+//   - Close() waits for an active Database.NewIterator to Release() before
+//     closing Pebble, so Pebble never sees a leaked iterator;
+//   - while Close() is waiting on activeIters == 0, re-entrant Get / batch.Write
+//     from the iterating goroutine succeed without deadlocking, and a nested
+//     NewIterator returns pebble.ErrClosed immediately instead of blocking.
+func TestDatabaseCloseWaitsForActiveIteratorWithoutDeadlockingNestedOps(t *testing.T) {
+	db, err := New(t.TempDir(), 16, 16, "", false, Options{})
+	if err != nil {
+		t.Fatalf("open pebble db: %v", err)
+	}
+	for i := 0; i < 16; i++ {
+		if err := db.Put([]byte(fmt.Sprintf("iter-%02d", i)), []byte("val")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	it := db.NewIterator([]byte("iter-"), nil)
+	if !it.Next() {
+		it.Release()
+		_ = db.Close()
+		t.Fatalf("expected iterator to see rows, err=%v", it.Error())
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- db.Close()
+	}()
+
+	// Wait deterministically until Close() has entered Phase 1 (iterClosed=true).
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		db.iterMu.Lock()
+		waiting := db.iterClosed && db.iterDone != nil
+		db.iterMu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			it.Release()
+			t.Fatal("timed out waiting for Close() to enter iterator-drain phase")
+		}
+		runtime.Gosched()
+	}
+
+	// Close must still be blocked until it.Release() runs.
+	select {
+	case err := <-closeDone:
+		it.Release()
+		t.Fatalf("Close() returned prematurely while iterator was active: err=%v", err)
+	default:
+	}
+
+	// Re-entrant DB calls from the iterating goroutine must NOT deadlock.
+	if val, err := db.Get([]byte("iter-00")); err != nil || string(val) != "val" {
+		it.Release()
+		t.Fatalf("nested Get while Close waits on iterator = %q/%v, want val/nil", val, err)
+	}
+	b := db.NewBatch()
+	if err := b.Put([]byte("iter-written"), []byte("ok")); err != nil {
+		b.Close()
+		it.Release()
+		t.Fatalf("nested batch Put: %v", err)
+	}
+	if err := b.Write(); err != nil {
+		b.Close()
+		it.Release()
+		t.Fatalf("nested batch Write while Close waits on iterator: %v", err)
+	}
+	b.Close()
+
+	// A nested NewIterator while Close is draining fails closed immediately.
+	it2 := db.NewIterator([]byte("iter-"), nil)
+	if !errors.Is(it2.Error(), pebble.ErrClosed) {
+		it2.Release()
+		it.Release()
+		t.Fatalf("nested NewIterator while Close waits err = %v, want ErrClosed", it2.Error())
+	}
+	it2.Release()
+
+	// Releasing the active iterator allows Close() to complete with nil error.
+	it.Release()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() failed after iterator release: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() did not complete after iterator release")
+	}
+}
+
 // TestBatchPoolReuseCloseVsReset covers STORAGE-23:
 // closing a sized batch returns its multi-MiB slab to the pool, whereas
 // Reset() alone discards it to GC when the batch leaves scope.
@@ -304,17 +464,36 @@ func TestBatchPoolReuseCloseVsReset(t *testing.T) {
 	_ = ptr1
 	b2.Close()
 
-	closeAllocs := testing.AllocsPerRun(20, func() {
-		b := db.NewBatchWithSize(size)
-		_ = b.Put([]byte("k"), []byte("v"))
-		b.Close()
+	closeRes := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			batch := db.NewBatchWithSize(size)
+			if err := batch.Put([]byte("k"), []byte("v")); err != nil {
+				b.Fatal(err)
+			}
+			batch.Close()
+		}
 	})
-	resetAllocs := testing.AllocsPerRun(20, func() {
-		b := db.NewBatchWithSize(size)
-		_ = b.Put([]byte("k"), []byte("v"))
-		b.Reset()
+	resetRes := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			batch := db.NewBatchWithSize(size)
+			if err := batch.Put([]byte("k"), []byte("v")); err != nil {
+				b.Fatal(err)
+			}
+			batch.Reset()
+		}
 	})
-	t.Logf("2MiB batch allocs/op: Close=%.1f Reset=%.1f", closeAllocs, resetAllocs)
+	t.Logf("2MiB batch Close: %d B/op (%d allocs/op), ResetOnly: %d B/op (%d allocs/op)",
+		closeRes.AllocedBytesPerOp(), closeRes.AllocsPerOp(),
+		resetRes.AllocedBytesPerOp(), resetRes.AllocsPerOp())
+	if resetRes.AllocedBytesPerOp() < size {
+		t.Fatalf("expected ResetOnly to allocate >= %d B/op, got %d", size, resetRes.AllocedBytesPerOp())
+	}
+	if closeRes.AllocedBytesPerOp() >= resetRes.AllocedBytesPerOp()/4 {
+		t.Fatalf("expected Close() pool reuse to reduce B/op by >4x: Close=%d B/op vs ResetOnly=%d B/op",
+			closeRes.AllocedBytesPerOp(), resetRes.AllocedBytesPerOp())
+	}
 }
 
 func BenchmarkBatchPoolReuseCloseVsReset(b *testing.B) {

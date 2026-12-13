@@ -8,7 +8,9 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -23,6 +25,8 @@ const (
 	expiryDeleteBatchBytes           = 2 << 20
 	defaultExpiryTxHashSpoolMemBytes = 4 << 20 // 4 MiB (~131k tx hashes) before spilling to temp file
 	expiryTxHashSpoolChunkBytes      = 256 << 10
+	expiryTxHashSpoolPrefix          = ".gtron-expiry-txspool-"
+	expiryTxHashSpoolSuffix          = ".tmp"
 )
 
 var (
@@ -70,7 +74,7 @@ func (s *expiryTxHashSpool) appendHashes(hashes []tcommon.Hash) {
 	for _, h := range hashes {
 		if !s.spilled {
 			if len(s.mem)+tcommon.HashLength > s.memLimit {
-				file, err := expiryTxHashSpoolCreateTemp(s.dir, ".gtron-expiry-txspool-*.tmp")
+				file, err := expiryTxHashSpoolCreateTemp(s.dir, expiryTxHashSpoolPrefix+"*"+expiryTxHashSpoolSuffix)
 				if err != nil {
 					s.fail()
 					return
@@ -231,6 +235,28 @@ func (s *expiryTxHashSpool) close() {
 		s.path = ""
 	}
 	s.mem = nil
+}
+
+// cleanupOrphanExpiryTxSpools removes any leftover direct-expiry spool temp
+// files from a prior killed process inside dir. Because Runner executes direct
+// expiry passes serially, no live spool exists at the start of a pass.
+func cleanupOrphanExpiryTxSpools(dir string) {
+	if dir == "" {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, expiryTxHashSpoolPrefix) && strings.HasSuffix(name, expiryTxHashSpoolSuffix) {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
 }
 
 // BlockExpiryStore is the optional ancient-store surface used by Erigon-aligned
@@ -828,6 +854,7 @@ func (r *Runner) expireDirectHotSegment(freezeFromN, capExclusive uint64) (uint6
 	if dirProvider, ok := r.freezer.(interface{ AncientDatadir() (string, error) }); ok {
 		if d, err := dirProvider.AncientDatadir(); err == nil && d != "" {
 			spoolDir = d
+			cleanupOrphanExpiryTxSpools(spoolDir)
 		}
 	}
 	spool := newExpiryTxHashSpool(spoolDir, expiryTxHashSpoolMemBytes)
@@ -877,6 +904,13 @@ func (r *Runner) expireDirectHotSegment(freezeFromN, capExclusive uint64) (uint6
 	spool.close()
 	if err != nil {
 		return 0, fmt.Errorf("freezer: delete expired hot block artifacts [%d,%d]: %w", freezeFromN, frozenHi, err)
+	}
+	// Durably flush async Pebble deletions before advancing V2Tail (tail.json
+	// fsync); otherwise a power loss after tail advance could lose derived
+	// deletions while restart reconciliation removes b-*/tib-* and permanently
+	// orphans tx-*/ti-*/bh-*/bsr-* rows.
+	if err := syncKVStore(db); err != nil {
+		return 0, fmt.Errorf("freezer: sync deleted hot block artifacts [%d,%d] before V2 tail advance: %w", freezeFromN, frozenHi, err)
 	}
 	if err := store.AdvanceExpiredV2Range(freezeFromN, capExclusive); err != nil {
 		return 0, fmt.Errorf("freezer: advance expired V2 range [%d,%d): %w", freezeFromN, capExclusive, err)

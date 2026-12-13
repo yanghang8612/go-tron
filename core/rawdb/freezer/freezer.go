@@ -108,15 +108,29 @@ type Freezer struct {
 	// uses truncateTailLocked for its own post-publication reclamation.
 	tailMutation sync.Mutex
 
-	readonly      bool
-	tables        map[string]*freezerTable // Data tables for storing everything
-	v2            *v2Store                 // Immutable Zstd segment prefix, if present
-	txIndex       *TransactionIndexStore   // Immutable transaction hash -> location runs
-	repairStats   RepairStats
-	repairMetrics freezerRepairMetrics
-	instanceLock  *flock.Flock // File-system lock to prevent double opens
-	closeOnce     sync.Once
-	closed        atomic.Bool
+	readonly              bool
+	tables                map[string]*freezerTable // Data tables for storing everything
+	v2                    *v2Store                 // Immutable Zstd segment prefix, if present
+	txIndex               *TransactionIndexStore   // Immutable transaction hash -> location runs
+	v2DurableCoverage     atomic.Uint64            // Monotonic high-water durable V2 coverage published on disk
+	txIndexCleanupPending atomic.Bool              // Retry pending orphan .gtxi cleanup on next tail expire
+	repairStats           RepairStats
+	repairMetrics         freezerRepairMetrics
+	instanceLock          *flock.Flock // File-system lock to prevent double opens
+	closeOnce             sync.Once
+	closed                atomic.Bool
+}
+
+func (f *Freezer) recordDurableV2Coverage(end uint64) {
+	for {
+		cur := f.v2DurableCoverage.Load()
+		if end <= cur {
+			return
+		}
+		if f.v2DurableCoverage.CompareAndSwap(cur, end) {
+			return
+		}
+	}
 }
 
 // Stats is a stable, read-only snapshot of freezer-wide and per-table bounds.
@@ -321,6 +335,9 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 		lock.Unlock()
 		return nil, fmt.Errorf("open ancient V2: %w", err)
 	}
+	if freezer.v2 != nil {
+		freezer.v2DurableCoverage.Store(freezer.v2.coverage)
+	}
 	if coverage := freezer.v2.coverage; coverage > freezer.head.Load() {
 		// Fresh-sync direct V2 leaves the legacy V1 tables fully reclaimed at
 		// their last head. The immutable manifest prefix is then the durable
@@ -385,6 +402,7 @@ func NewFreezer(datadir string, namespace string, readonly bool, maxTableSize ui
 			// Orphan cleanup is a space-reclamation repair. A transient unlink or
 			// directory-sync error must not make an otherwise valid index unusable;
 			// regular index maintenance retries the same cleanup.
+			freezer.txIndexCleanupPending.Store(true)
 			freezerLog.Warn("Orphan tx-index cleanup failed", "db", datadir, "err", cleanupErr)
 		} else if cleanup.Files > 0 {
 			freezerLog.Info("Cleaned orphan tx-index runs", "db", datadir, "files", cleanup.Files, "size", gtronlog.Bytes(cleanup.Bytes))
@@ -493,6 +511,9 @@ func (f *Freezer) TransactionIndexTail() uint64 {
 func (f *Freezer) PublishTransactionIndexRun(result TransactionIndexBuildResult) error {
 	f.v2Migrate.Lock()
 	defer f.v2Migrate.Unlock()
+	if f.closed.Load() {
+		return errClosed
+	}
 	if f.readonly {
 		return errReadOnly
 	}
@@ -616,6 +637,9 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 	}
 	f.v2Migrate.Lock()
 	defer f.v2Migrate.Unlock()
+	if f.closed.Load() {
+		return stats, errClosed
+	}
 	if f.readonly {
 		return stats, errReadOnly
 	}
@@ -713,8 +737,10 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 	postCleanup, err := cleanupUnreferencedTransactionIndexRunsContext(ctx, f.datadir, current)
 	stats.CleanedFiles += postCleanup.Files
 	if err != nil {
+		f.txIndexCleanupPending.Store(true)
 		return stats, err
 	}
+	f.txIndexCleanupPending.Store(false)
 	return stats, nil
 }
 
@@ -846,11 +872,15 @@ func (f *Freezer) AncientRange(kind string, start, count, maxBytes uint64) ([][]
 		f.v2Mu.RUnlock()
 
 		if leasedStore != nil {
-			v2Items, v2Err = leasedStore.readPinnedRange(pinnedSegs, next, remaining, remBytes, v2Coverage)
-			for _, seg := range pinnedSegs {
-				seg.unpin()
-			}
-			leasedStore.unpin()
+			v2Items, v2Err = func() ([][]byte, error) {
+				defer leasedStore.unpin()
+				defer func() {
+					for _, seg := range pinnedSegs {
+						seg.unpin()
+					}
+				}()
+				return leasedStore.readPinnedRange(pinnedSegs, next, remaining, remBytes, v2Coverage)
+			}()
 		}
 
 		if v2Covered {
@@ -1249,10 +1279,25 @@ func (f *Freezer) TruncateHead(items uint64) (uint64, error) {
 	// between the coverage check and V1 table truncation.
 	f.v2Migrate.Lock()
 	defer f.v2Migrate.Unlock()
+	if f.closed.Load() {
+		return 0, errClosed
+	}
 	f.writeLock.Lock()
 	defer f.writeLock.Unlock()
 
-	if coverage := f.V2Coverage(); items < coverage {
+	coverage := f.V2Coverage()
+	if recorded := f.v2DurableCoverage.Load(); recorded > coverage {
+		coverage = recorded
+	}
+	durableCoverage, err := durableV2CoverageOnDisk(f.datadir)
+	if err != nil {
+		return 0, fmt.Errorf("inspect durable ancient V2 coverage before head truncation: %w", err)
+	}
+	if durableCoverage > coverage {
+		coverage = durableCoverage
+		f.recordDurableV2Coverage(durableCoverage)
+	}
+	if items < coverage {
 		return 0, fmt.Errorf("head truncation %d is below immutable V2 coverage %d", items, coverage)
 	}
 	oitems := f.head.Load()
@@ -1362,6 +1407,9 @@ func (f *Freezer) ExpirableV2Tail(targetTail uint64) uint64 {
 func (f *Freezer) ExpireV2Tail(targetTail uint64) (uint64, uint64, int, error) {
 	f.v2Migrate.Lock()
 	defer f.v2Migrate.Unlock()
+	if f.closed.Load() {
+		return 0, 0, 0, errClosed
+	}
 	f.tailMutation.Lock()
 	defer f.tailMutation.Unlock()
 	f.writeLock.Lock()
@@ -1387,7 +1435,7 @@ func (f *Freezer) expireV2TailLocked(targetTail uint64) (uint64, uint64, int, er
 	if count == 0 || candidateTail <= oldTail {
 		if oldTail > 0 {
 			_, _ = cleanupExpiredV2Files(store.base, oldTail)
-			if f.TransactionIndexTail() < oldTail {
+			if f.TransactionIndexTail() < oldTail || f.txIndexCleanupPending.Load() {
 				if _, err := f.expireTransactionIndexTailLocked(oldTail); err != nil {
 					return oldTail, oldTail, 0, err
 				}
@@ -1428,6 +1476,9 @@ func (f *Freezer) expireV2TailLocked(targetTail uint64) (uint64, uint64, int, er
 func (f *Freezer) AdvanceExpiredV2Range(from, to uint64) error {
 	f.v2Migrate.Lock()
 	defer f.v2Migrate.Unlock()
+	if f.closed.Load() {
+		return errClosed
+	}
 	f.tailMutation.Lock()
 	defer f.tailMutation.Unlock()
 	f.writeLock.Lock()
@@ -1465,6 +1516,7 @@ func (f *Freezer) AdvanceExpiredV2Range(from, to uint64) error {
 	}); err != nil {
 		return err
 	}
+	f.recordDurableV2Coverage(to)
 	f.v2Mu.Lock()
 	store.tail = to
 	store.coverage = to
@@ -1482,6 +1534,9 @@ func (f *Freezer) AdvanceExpiredV2Range(from, to uint64) error {
 func (f *Freezer) ExpireTransactionIndexTail(targetTail uint64) (uint64, error) {
 	f.v2Migrate.Lock()
 	defer f.v2Migrate.Unlock()
+	if f.closed.Load() {
+		return 0, errClosed
+	}
 	if f.readonly {
 		return 0, errReadOnly
 	}
@@ -1500,16 +1555,24 @@ func (f *Freezer) expireTransactionIndexTailLocked(targetTail uint64) (uint64, e
 		return 0, err
 	}
 	f.v2Mu.RLock()
-	hasLiveTxIndex := f.txIndex != nil
+	liveStore := f.txIndex
+	hasLiveTxIndex := liveStore != nil
 	liveTxTail := uint64(0)
 	if hasLiveTxIndex {
-		liveTxTail = f.txIndex.Tail()
+		liveTxTail = liveStore.Tail()
 	}
 	f.v2Mu.RUnlock()
 	if !changed && hasLiveTxIndex && liveTxTail == newTail {
 		// Manifest did not change (e.g. a compacted .gtxi run straddles
 		// targetTail) and the live store already reflects newTail; avoid
-		// reopening and CRC-validating every run on disk.
+		// reopening and CRC-validating every run on disk, while still retrying
+		// any pending orphan-run cleanup from an earlier failed unlink.
+		if f.txIndexCleanupPending.Load() {
+			if _, err := cleanupUnreferencedTransactionIndexRuns(f.datadir, liveStore); err != nil {
+				return newTail, err
+			}
+			f.txIndexCleanupPending.Store(false)
+		}
 		return newTail, nil
 	}
 	store, err := OpenTransactionIndexStore(f.datadir)
@@ -1517,9 +1580,11 @@ func (f *Freezer) expireTransactionIndexTailLocked(targetTail uint64) (uint64, e
 		return newTail, err
 	}
 	f.replaceTransactionIndexStore(store)
+	f.txIndexCleanupPending.Store(true)
 	if _, err := cleanupUnreferencedTransactionIndexRuns(f.datadir, store); err != nil {
 		return newTail, err
 	}
+	f.txIndexCleanupPending.Store(false)
 	return newTail, nil
 }
 

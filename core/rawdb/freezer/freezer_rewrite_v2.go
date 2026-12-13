@@ -56,6 +56,9 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 	var result V2TxInfoRewriteResult
 	f.v2Migrate.Lock()
 	defer f.v2Migrate.Unlock()
+	if f.closed.Load() {
+		return result, errClosed
+	}
 	if f.readonly {
 		return result, errReadOnly
 	}

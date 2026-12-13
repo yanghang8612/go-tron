@@ -19,14 +19,40 @@ import (
 type changeSetDecodeCountingDB struct {
 	ethdb.KeyValueStore
 	changeSetIterCreates atomic.Int64
+	changeSetRowReads    atomic.Int64
+	changeSetValueReads  atomic.Int64
 	changeSetGetCalls    atomic.Int64
 }
 
+type changeSetCountingIter struct {
+	ethdb.Iterator
+	db *changeSetDecodeCountingDB
+}
+
+func (it *changeSetCountingIter) Next() bool {
+	if !it.Iterator.Next() {
+		return false
+	}
+	if bytes.HasPrefix(it.Iterator.Key(), stateChangeSetPrefix) {
+		it.db.changeSetRowReads.Add(1)
+	}
+	return true
+}
+
+func (it *changeSetCountingIter) Value() []byte {
+	if bytes.HasPrefix(it.Iterator.Key(), stateChangeSetPrefix) {
+		it.db.changeSetValueReads.Add(1)
+	}
+	return it.Iterator.Value()
+}
+
 func (db *changeSetDecodeCountingDB) NewIterator(prefix, start []byte) ethdb.Iterator {
+	it := db.KeyValueStore.NewIterator(prefix, start)
 	if bytes.HasPrefix(prefix, stateChangeSetPrefix) {
 		db.changeSetIterCreates.Add(1)
+		return &changeSetCountingIter{Iterator: it, db: db}
 	}
-	return db.KeyValueStore.NewIterator(prefix, start)
+	return it
 }
 
 func (db *changeSetDecodeCountingDB) Get(key []byte) ([]byte, error) {
@@ -112,8 +138,11 @@ func TestReadFirstStateDomainChangeSinglePassDecodeAndSemantics(t *testing.T) {
 		Prev:       []byte("old-15"),
 	}})
 
-	// Case 1: direct hit in block 15 starting from block 13 -> exactly 1 changeset decode!
+	// Case 1: direct hit in block 15 starting from block 13 -> exactly 1 changeset
+	// iterator and 1 physical changeset row/value decode!
 	counter.changeSetIterCreates.Store(0)
+	counter.changeSetRowReads.Store(0)
+	counter.changeSetValueReads.Store(0)
 	got, err := ReadFirstStateDomainChangeByKeyBlockRangeContext(
 		context.Background(), counter, 13, 20, 125, 200,
 		StateFlatDomainKVLatest, owner, 0, kvdomains.ContractStorage, key,
@@ -124,16 +153,19 @@ func TestReadFirstStateDomainChangeSinglePassDecodeAndSemantics(t *testing.T) {
 	if got == nil || got.BlockNum != 15 || got.TxNum != 150 || !bytes.Equal(got.Prev, []byte("old-15")) {
 		t.Fatalf("unexpected direct hit result: %+v", got)
 	}
-	if decodes := counter.changeSetIterCreates.Load(); decodes != 1 {
-		t.Fatalf("successful lookup decoded changeset blocks %d times, want 1", decodes)
+	if counter.changeSetIterCreates.Load() != 1 || counter.changeSetRowReads.Load() != 1 || counter.changeSetValueReads.Load() != 1 {
+		t.Fatalf("direct hit counts: iters=%d rows=%d values=%d, want 1/1/1",
+			counter.changeSetIterCreates.Load(), counter.changeSetRowReads.Load(), counter.changeSetValueReads.Load())
 	}
 
 	// Case 2: scan starting from block 5 traverses:
-	//   - block 10 (hash collision -> 1 decode, rejected)
-	//   - block 12 (key match outside tx window (125, 200] -> 1 decode, skippedTxWindow=true)
-	//   - block 15 (key match inside tx window -> 1 decode, returned)
-	// Total = 3 decodes (was 5 before STORAGE-06: 1 collision + 2 for block 12 + 2 for block 15).
+	//   - block 10 (hash collision -> 1 physical row decode, rejected)
+	//   - block 12 (key match outside tx window (125, 200] -> 1 physical row decode, skippedTxWindow=true)
+	//   - block 15 (key match inside tx window -> 1 physical row decode, returned)
+	// Total = 3 physical row decodes (was 5 before STORAGE-06).
 	counter.changeSetIterCreates.Store(0)
+	counter.changeSetRowReads.Store(0)
+	counter.changeSetValueReads.Store(0)
 	got2, err := ReadFirstStateDomainChangeByKeyBlockRangeContext(
 		context.Background(), counter, 5, 20, 125, 200,
 		StateFlatDomainKVLatest, owner, 0, kvdomains.ContractStorage, key,
@@ -144,8 +176,9 @@ func TestReadFirstStateDomainChangeSinglePassDecodeAndSemantics(t *testing.T) {
 	if got2 == nil || got2.BlockNum != 15 || got2.TxNum != 150 {
 		t.Fatalf("unexpected collision+window result: %+v", got2)
 	}
-	if decodes := counter.changeSetIterCreates.Load(); decodes != 3 {
-		t.Fatalf("collision+window lookup decoded %d blocks, want 3 (1 per candidate)", decodes)
+	if counter.changeSetIterCreates.Load() != 3 || counter.changeSetRowReads.Load() != 3 || counter.changeSetValueReads.Load() != 3 {
+		t.Fatalf("collision+window counts: iters=%d rows=%d values=%d, want 3/3/3",
+			counter.changeSetIterCreates.Load(), counter.changeSetRowReads.Load(), counter.changeSetValueReads.Load())
 	}
 
 	// Case 3: skippedTxWindow must be reported true so solid-posting cache does
@@ -158,7 +191,55 @@ func TestReadFirstStateDomainChangeSinglePassDecodeAndSemantics(t *testing.T) {
 		t.Fatalf("firstStateDomainChangeInPostingRangeContext = (%+v, skipped=%v, err=%v), want block 15 / skipped=true", found, skipped, err)
 	}
 
-	// Case 4: context cancellation fails immediately.
+	// Case 4: indexed standalone repaired row (seq > 0) alongside a packed seq=0
+	// block row in block 18 is decoded once per physical row (2 rows total: 1 packed
+	// + 1 repaired, instead of 4 before STORAGE-06) and returns the repaired value.
+	repairedKey := []byte("slot-repaired")
+	writePackedBlock([]*StateDomainChange{{
+		BlockNum:   18,
+		TxNum:      180,
+		Seq:        1,
+		FlatDomain: StateFlatDomainKVLatest,
+		Owner:      otherOwner,
+		Generation: 0,
+		Domain:     kvdomains.ContractStorage,
+		Key:        []byte("slot-unrelated-18"),
+		PrevExists: true,
+		Prev:       []byte("unrelated-18"),
+	}})
+	if err := WriteStateDomainChange(base, &StateDomainChange{
+		BlockNum:   18,
+		TxNum:      185,
+		Seq:        7,
+		FlatDomain: StateFlatDomainKVLatest,
+		Owner:      owner,
+		Generation: 0,
+		Domain:     kvdomains.ContractStorage,
+		Key:        repairedKey,
+		PrevExists: true,
+		Prev:       []byte("repaired-prev-18"),
+	}); err != nil {
+		t.Fatalf("WriteStateDomainChange repaired row: %v", err)
+	}
+	counter.changeSetIterCreates.Store(0)
+	counter.changeSetRowReads.Store(0)
+	counter.changeSetValueReads.Store(0)
+	gotRepaired, err := ReadFirstStateDomainChangeByKeyBlockRangeContext(
+		context.Background(), counter, 17, 20, 170, 200,
+		StateFlatDomainKVLatest, owner, 0, kvdomains.ContractStorage, repairedKey,
+	)
+	if err != nil {
+		t.Fatalf("repaired row lookup: %v", err)
+	}
+	if gotRepaired == nil || gotRepaired.BlockNum != 18 || gotRepaired.Seq != 7 || !bytes.Equal(gotRepaired.Prev, []byte("repaired-prev-18")) {
+		t.Fatalf("unexpected repaired row result: %+v", gotRepaired)
+	}
+	if counter.changeSetIterCreates.Load() != 1 || counter.changeSetRowReads.Load() != 2 || counter.changeSetValueReads.Load() != 2 {
+		t.Fatalf("repaired row counts: iters=%d rows=%d values=%d, want 1/2/2",
+			counter.changeSetIterCreates.Load(), counter.changeSetRowReads.Load(), counter.changeSetValueReads.Load())
+	}
+
+	// Case 5: context cancellation fails immediately.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := ReadFirstStateDomainChangeByKeyBlockRangeContext(
@@ -304,22 +385,93 @@ func TestReadTransactionInfosAndStateRootRawStrictPresence(t *testing.T) {
 	if got, ok, err := ReadBlockStateRootRawStrict(mem, missingHash); err != nil || ok || got != nil {
 		t.Fatalf("fallback missing state_root = %x/%v/%v", got, ok, err)
 	}
+
+	// Generic !GetWithPresence fallback must propagate genuine hot-KV I/O errors
+	// even if ancient becomes populated concurrently, and only retry ancient when
+	// the hot key genuinely vanished between Has and Get (concurrent freeze).
+	ancientTx9 := []byte("ancient-tx-info-9")
+	ioAncient := newFakeAncient()
+	ioErr := errors.New("injected hot disk EIO")
+	ioFailHot := &genericStrictFallbackKV{
+		KeyValueStore: NewMemoryDatabase(),
+		getErr:        ioErr,
+		onGet: func() {
+			// Populate ancient mid-flight (after the initial ancient miss) so an
+			// erroneous retry would mask the genuine hot I/O error.
+			ioAncient.put(ancientTxInfos, 9, ancientTx9)
+		},
+	}
+	if err := ioFailHot.Put(txInfoBlockKey(9), txBlob); err != nil {
+		t.Fatal(err)
+	}
+	cdbIOErr := NewChainDB(ioFailHot, ioAncient)
+	if got, ok, err := ReadTransactionInfosRawStrict(cdbIOErr, 9); !errors.Is(err, ioErr) || ok || got != nil {
+		t.Fatalf("generic fallback masked hot I/O error: got=%q ok=%v err=%v, want err=%v", got, ok, err, ioErr)
+	}
+
+	vanishAncient := newFakeAncient()
+	vanishingHot := &genericStrictFallbackKV{
+		KeyValueStore:   NewMemoryDatabase(),
+		deleteBeforeGet: true,
+		onGet: func() {
+			// Simulate concurrent freeze publishing to ancient right as the hot row vanishes.
+			vanishAncient.put(ancientTxInfos, 9, ancientTx9)
+		},
+	}
+	if err := vanishingHot.Put(txInfoBlockKey(9), txBlob); err != nil {
+		t.Fatal(err)
+	}
+	cdbVanish := NewChainDB(vanishingHot, vanishAncient)
+	if got, ok, err := ReadTransactionInfosRawStrict(cdbVanish, 9); err != nil || !ok || !bytes.Equal(got, ancientTx9) {
+		t.Fatalf("generic fallback vanished key = %q/%v/%v, want ancient row", got, ok, err)
+	}
+}
+
+type genericStrictFallbackKV struct {
+	ethdb.KeyValueStore
+	getErr          error
+	deleteBeforeGet bool
+	onGet           func()
+}
+
+func (kv *genericStrictFallbackKV) Get(key []byte) ([]byte, error) {
+	if kv.onGet != nil {
+		kv.onGet()
+	}
+	if kv.deleteBeforeGet {
+		_ = kv.KeyValueStore.Delete(key)
+	}
+	if kv.getErr != nil {
+		return nil, kv.getErr
+	}
+	return kv.KeyValueStore.Get(key)
+}
+
+// noPresenceKVStore intentionally hides Pebble's GetWithPresence method so
+// BenchmarkReadTransactionInfosAndStateRootRawStrict compares Pebble's single
+// native GetWithPresence lookup against the generic Has+Get two-lookup path.
+type noPresenceKVStore struct {
+	ethdb.KeyValueStore
 }
 
 func BenchmarkReadTransactionInfosAndStateRootRawStrict(b *testing.B) {
-	mem := NewMemoryDatabase()
+	pebbleDB, err := NewPebbleDB(b.TempDir(), 16, 16)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer pebbleDB.Close()
+
 	txBlob := bytes.Repeat([]byte{0xab}, 256)
 	blockHash := common.Hash{0x12, 0x34, 0x56, 0x78}
 	root := common.Hash{0xbb, 0xcc, 0xdd, 0xee}
-	if err := mem.Put(txInfoBlockKey(42), txBlob); err != nil {
+	if err := pebbleDB.Put(txInfoBlockKey(42), txBlob); err != nil {
 		b.Fatal(err)
 	}
-	if err := WriteBlockStateRoot(mem, blockHash, root); err != nil {
+	if err := WriteBlockStateRoot(pebbleDB, blockHash, root); err != nil {
 		b.Fatal(err)
 	}
-	spy := &freezerPresenceSpyReader{KeyValueStore: mem}
-	cdbPresence := NewChainDB(spy, nil)
-	cdbFallback := NewChainDB(mem, nil)
+	cdbPresence := NewChainDB(pebbleDB, nil)
+	cdbFallback := NewChainDB(&noPresenceKVStore{KeyValueStore: pebbleDB}, nil)
 
 	b.Run("TxInfos/GetWithPresence", func(b *testing.B) {
 		b.ReportAllocs()
@@ -464,6 +616,41 @@ func TestStateChangePostingV4EpochPruneRangeAndCompactSlices(t *testing.T) {
 	if err != nil || !IsValidStateHistoryPostingCompactRange(maxStart, maxEnd) {
 		t.Fatalf("max epoch range bounds failed: err=%v valid=%v", err, IsValidStateHistoryPostingCompactRange(maxStart, maxEnd))
 	}
+
+	// Staging GC Phase-0 V4 epoch DeleteRange telemetry MUST be preserved even
+	// when a subsequent V4 scan error or batch Write error occurs.
+	t.Run("stagingGCPreservesV4RangeTelemetryOnPostPhase0Error", func(t *testing.T) {
+		stageBase := NewMemoryDatabase()
+		for ep := uint64(0); ep < 4; ep++ {
+			blk := ep*StateChangePostingEpochBlocks + 7
+			val, err := encodeStateChangePosting([]uint64{blk})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := stageBase.Put(stateChangePostingV4Key(hash, blk), val); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Inject a malformed V4 key in epoch 3 (after wholly expired epochs [1,3)
+		// are deleted by Phase-0 DeleteRange) so the post-Phase-0 V4 scan fails.
+		badKey := append(stateChangePostingV4EpochPrefix(3), 0xff)
+		if err := stageBase.Put(badKey, []byte{0x01}); err != nil {
+			t.Fatal(err)
+		}
+		through := 3*StateChangePostingEpochBlocks - 1 // expires epochs [1,3)
+		stageRes, err := PruneStagingStateChangePostingChunk(context.Background(), stageBase, through, nil, StateChangePostingPruneLimits{
+			MaxScannedRows:  1000,
+			MaxScannedBytes: 1 << 20,
+			MaxDeleteBytes:  1 << 20,
+			MaxDuration:     time.Second,
+		})
+		if err == nil {
+			t.Fatal("expected staging GC scan error on malformed post-Phase-0 key")
+		}
+		if stageRes.V4RangeDeletes != 1 || stageRes.V4EpochsDropped != 2 || stageRes.V4DeletedStartEpoch != 1 || stageRes.V4DeletedEndEpoch != 3 {
+			t.Fatalf("staging GC lost Phase-0 telemetry on error return: %+v (err=%v)", stageRes, err)
+		}
+	})
 }
 
 type batchReservationSpyStore struct {
@@ -644,10 +831,20 @@ func BenchmarkWriteSyncStagedBlockRawIDAndProgress(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		s := samples[i%blockCount]
+		idx := i % blockCount
+		if idx == 0 && i > 0 {
+			// Reset StageSyncBodies progress outside timer so every measured
+			// iteration advances progress and executes the NET-30 split-batch path.
+			b.StopTimer()
+			if err := WriteStageProgressWithHash(store, StageSyncBodies, 0, common.Hash{}); err != nil {
+				b.Fatal(err)
+			}
+			b.StartTimer()
+		}
+		s := samples[idx]
 		res := WriteSyncStagedBlockRawIDAndProgress(store, s.id, s.raw)
-		if res.StageError != nil || !res.Staged {
-			b.Fatalf("stage write failed: %+v", res)
+		if res.StageError != nil || res.ProgressWriteError != nil || !res.Staged || !res.ProgressWritten {
+			b.Fatalf("stage write failed or skipped progress: %+v", res)
 		}
 	}
 }

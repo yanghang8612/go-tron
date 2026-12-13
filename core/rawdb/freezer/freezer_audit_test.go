@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -139,6 +140,57 @@ func TestFreezerTruncateHeadConcurrentMigrateV2ReopenRace(t *testing.T) {
 	}
 }
 
+// TestFreezerTruncateHeadRejectsBelowDurablePublishedV2AfterIndexFailure covers
+// STORAGE-04's failed-publication window: when MigrateV2 durably publishes a V2
+// manifest [0,64) and then fails BeforeTransactionIndexPublish (leaving live
+// V2Coverage() == 0), TruncateHead(32) must still reject truncation below
+// durable coverage 64 so reopening NewFreezer never bricks on coverage mismatch.
+func TestFreezerTruncateHeadRejectsBelowDurablePublishedV2AfterIndexFailure(t *testing.T) {
+	dir := t.TempDir()
+	f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+	if err != nil {
+		t.Fatalf("open freezer: %v", err)
+	}
+	auditSeedFreezerV1(t, f, 64)
+
+	injected := errors.New("injected tx-index publish failure")
+	_, err = f.MigrateV2(V2MigrationOptions{
+		Tables:                        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks:                 64,
+		FrameBlocks:                   8,
+		Online:                        true,
+		TransactionIndexPrefixBits:    8,
+		TransactionIndexEntries:       auditTxEntries,
+		BeforeTransactionIndexPublish: func() error { return injected },
+	})
+	if !errors.Is(err, injected) {
+		_ = f.Close()
+		t.Fatalf("MigrateV2 err = %v, want %v", err, injected)
+	}
+	if liveCov := f.V2Coverage(); liveCov != 0 {
+		_ = f.Close()
+		t.Fatalf("expected live V2Coverage == 0 after failed tx-index publish, got %d", liveCov)
+	}
+
+	// Truncating below the durably published V2 manifest coverage (64) MUST fail.
+	if _, err := f.TruncateHead(32); err == nil || !strings.Contains(err.Error(), "below immutable V2 coverage 64") {
+		_ = f.Close()
+		t.Fatalf("TruncateHead(32) = %v, want below immutable V2 coverage 64 error", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+	if err != nil {
+		t.Fatalf("NewFreezer reopen failed after rejected TruncateHead: %v", err)
+	}
+	defer reopened.Close()
+	if reopened.V2Coverage() != 64 {
+		t.Fatalf("reopened V2Coverage = %d, want 64", reopened.V2Coverage())
+	}
+}
+
 // TestFreezerExpireTransactionIndexTailBoundsAndStraddlingNoOp covers STORAGE-05:
 // (a) ExpireTransactionIndexTail(coverage+1) must fail without persisting an
 // out-of-bounds manifest that bricks NewFreezer reopen;
@@ -235,6 +287,131 @@ func TestFreezerExpireTransactionIndexTailBoundsAndStraddlingNoOp(t *testing.T) 
 	if err := reopened.Close(); err != nil {
 		t.Fatalf("reopened Close: %v", err)
 	}
+}
+
+// TestFreezerExpireTransactionIndexTailRetriesFailedCleanupWithoutReopen covers
+// STORAGE-05's retry edge case: if unlinking obsolete .gtxi files fails after
+// replacing the live store, retrying ExpireTransactionIndexTail or ExpireV2Tail
+// with the same target retries orphan cleanup without reopening f.txIndex.
+func TestFreezerExpireTransactionIndexTailRetriesFailedCleanupWithoutReopen(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0500 does not block unlink when running as root")
+	}
+	dir := t.TempDir()
+	f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+	if err != nil {
+		t.Fatalf("open freezer: %v", err)
+	}
+	defer f.Close()
+	auditSeedFreezerV1(t, f, 64)
+
+	if _, err := f.MigrateV2(V2MigrationOptions{
+		Tables:                  []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks:           16,
+		FrameBlocks:             8,
+		Online:                  true,
+		TransactionIndexEntries: auditTxEntries,
+	}); err != nil {
+		t.Fatalf("MigrateV2: %v", err)
+	}
+
+	runsDir := filepath.Join(dir, transactionIndexDirectoryName, transactionIndexRunsDirectory)
+	defer os.Chmod(runsDir, 0755)
+	countGTXI := func() int {
+		t.Helper()
+		entries, err := os.ReadDir(runsDir)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", runsDir, err)
+		}
+		n := 0
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".gtxi") {
+				n++
+			}
+		}
+		return n
+	}
+	if before := countGTXI(); before != 4 {
+		t.Fatalf("initial .gtxi count = %d, want 4", before)
+	}
+
+	// Block unlink in txindex/runs so ExpireTransactionIndexTail(16) updates the
+	// manifest and live store to tail=16, then fails orphan run cleanup.
+	if err := os.Chmod(runsDir, 0500); err != nil {
+		t.Fatalf("chmod 0500: %v", err)
+	}
+	if _, err := f.ExpireTransactionIndexTail(16); err == nil {
+		t.Fatal("expected ExpireTransactionIndexTail(16) cleanup error on read-only runs dir")
+	}
+	if f.TransactionIndexTail() != 16 {
+		t.Fatalf("TransactionIndexTail = %d, want 16", f.TransactionIndexTail())
+	}
+	if !f.txIndexCleanupPending.Load() {
+		t.Fatal("expected txIndexCleanupPending=true after failed cleanup")
+	}
+	if still := countGTXI(); still != 4 {
+		t.Fatalf("expected obsolete .gtxi file to still exist on disk, got %d files", still)
+	}
+
+	f.v2Mu.RLock()
+	storeBeforeRetry := f.txIndex
+	run0BeforeRetry := storeBeforeRetry.runs[0]
+	f.v2Mu.RUnlock()
+
+	// Restore permissions and retry ExpireTransactionIndexTail(16): must clean
+	// the obsolete run WITHOUT reopening or swapping f.txIndex.
+	if err := os.Chmod(runsDir, 0755); err != nil {
+		t.Fatalf("chmod 0755: %v", err)
+	}
+	if gotTail, err := f.ExpireTransactionIndexTail(16); err != nil || gotTail != 16 {
+		t.Fatalf("retry ExpireTransactionIndexTail(16) = (%d, %v), want (16, nil)", gotTail, err)
+	}
+	if after := countGTXI(); after != 3 {
+		t.Fatalf(".gtxi count after retry = %d, want 3", after)
+	}
+	if f.txIndexCleanupPending.Load() {
+		t.Fatal("expected txIndexCleanupPending=false after successful cleanup retry")
+	}
+	f.v2Mu.RLock()
+	storeAfterRetry := f.txIndex
+	run0AfterRetry := storeAfterRetry.runs[0]
+	f.v2Mu.RUnlock()
+	if storeAfterRetry != storeBeforeRetry || run0AfterRetry != run0BeforeRetry {
+		t.Fatal("retry ExpireTransactionIndexTail(16) unnecessarily reopened f.txIndex")
+	}
+
+	// Repeat the same cleanup-failure retry via ExpireV2Tail(32).
+	if err := os.Chmod(runsDir, 0500); err != nil {
+		t.Fatalf("chmod 0500 for ExpireV2Tail: %v", err)
+	}
+	if _, newTail, _, err := f.ExpireV2Tail(32); err == nil || newTail != 32 {
+		t.Fatalf("ExpireV2Tail(32) with read-only runs dir = tail=%d err=%v, want tail=32 non-nil err", newTail, err)
+	}
+	if !f.txIndexCleanupPending.Load() || countGTXI() != 3 {
+		t.Fatalf("expected pending cleanup and 3 .gtxi files, pending=%v count=%d", f.txIndexCleanupPending.Load(), countGTXI())
+	}
+	f.v2Mu.RLock()
+	v2StoreBeforeRetry := f.txIndex
+	f.v2Mu.RUnlock()
+
+	if err := os.Chmod(runsDir, 0755); err != nil {
+		t.Fatalf("chmod 0755 after ExpireV2Tail: %v", err)
+	}
+	if _, newTail, removed, err := f.ExpireV2Tail(32); err != nil || newTail != 32 || removed != 0 {
+		t.Fatalf("retry ExpireV2Tail(32) = tail=%d removed=%d err=%v, want 32/0/nil", newTail, removed, err)
+	}
+	if after := countGTXI(); after != 2 {
+		t.Fatalf(".gtxi count after ExpireV2Tail retry = %d, want 2", after)
+	}
+	if f.txIndexCleanupPending.Load() {
+		t.Fatal("expected txIndexCleanupPending=false after ExpireV2Tail retry")
+	}
+	f.v2Mu.RLock()
+	if f.txIndex != v2StoreBeforeRetry {
+		f.v2Mu.RUnlock()
+		t.Fatal("retry ExpireV2Tail(32) unnecessarily reopened f.txIndex")
+	}
+	f.v2Mu.RUnlock()
 }
 
 // TestFreezerTableCloseDoesNotLeakFDsOnSyncFailure covers STORAGE-15:
@@ -366,8 +543,8 @@ func TestFreezerV2DictDecoderLRUAndIncrementalTxIndexAppend(t *testing.T) {
 		if !bytes.Equal(got, auditBodyPayload(num)) {
 			t.Fatalf("Ancient(bodies, %d) payload mismatch", num)
 		}
-		if cacheLen := f.v2.dictDecoderCacheLen(); cacheLen > 3 {
-			t.Fatalf("dict decoder cache len = %d, exceeds limit 3", cacheLen)
+		if cacheLen := f.v2.dictDecoderCacheLen(); cacheLen == 0 || cacheLen > 3 {
+			t.Fatalf("dict decoder cache len = %d, want in [1, 3]", cacheLen)
 		}
 		// Also verify transaction index candidates resolve every segment's tx.
 		entries, _ := auditTxEntries(num, nil)
@@ -375,6 +552,9 @@ func TestFreezerV2DictDecoderLRUAndIncrementalTxIndexAppend(t *testing.T) {
 		if err != nil || len(cands) == 0 || cands[0] != num {
 			t.Fatalf("TransactionIndexCandidates(%d) = %v err=%v", num, cands, err)
 		}
+	}
+	if builds := f.v2.dictBuilds.Load(); builds < numSegs {
+		t.Fatalf("expected >= %d dictionary decoder builds across %d segments, got %d", numSegs, numSegs, builds)
 	}
 
 	// Expire leading 4 segments; shared base decoder must remain untouched and
@@ -394,6 +574,210 @@ func TestFreezerV2DictDecoderLRUAndIncrementalTxIndexAppend(t *testing.T) {
 		if err != nil || !bytes.Equal(got, auditBodyPayload(num)) {
 			t.Fatalf("post-expiry Ancient(bodies, %d) mismatch: err=%v", num, err)
 		}
+	}
+}
+
+// TestFreezerV2ExpiredPinnedReaderDoesNotRepopulateCaches covers STORAGE-09's
+// late-entering pinned reader race: a reader that already pinned a segment
+// before dropExpiredSegmentsLocked may still read it after expiry, but must NOT
+// repopulate either store.cacheItems or store.dictItems with the retired segment.
+func TestFreezerV2ExpiredPinnedReaderDoesNotRepopulateCaches(t *testing.T) {
+	dir := t.TempDir()
+	f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+	if err != nil {
+		t.Fatalf("open freezer: %v", err)
+	}
+	defer f.Close()
+	auditSeedFreezerV1(t, f, 32)
+	if _, err := f.MigrateV2(V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks: 16,
+		FrameBlocks:   8,
+		Online:        true,
+	}); err != nil {
+		t.Fatalf("MigrateV2: %v", err)
+	}
+
+	f.v2Mu.Lock()
+	store := f.v2
+	seg0 := store.segments["bodies"][0]
+	if seg0.dictionaryID == 0 {
+		f.v2Mu.Unlock()
+		t.Fatal("expected dictionary-compressed bodies segment")
+	}
+	seg0.pin()
+	removed, _, err := store.dropExpiredSegmentsLocked(16)
+	f.v2Mu.Unlock()
+	if err != nil {
+		seg0.unpin()
+		t.Fatalf("dropExpiredSegmentsLocked: %v", err)
+	}
+	if !seg0.expired.Load() {
+		seg0.unpin()
+		t.Fatal("expected expired flag set on removed segment")
+	}
+
+	// Simulate an already-pinned reader entering readFrame / acquireDictDecoder
+	// AFTER dropExpiredSegmentsLocked has already incremented eviction gens.
+	frame, err := store.readFrame(seg0, 0)
+	if err != nil || frame == nil || len(frame.records) == 0 {
+		seg0.unpin()
+		t.Fatalf("pinned readFrame on expired segment failed: frame=%v err=%v", frame, err)
+	}
+	bounds := frame.records[0]
+	if !bytes.Equal(frame.data[bounds.start:bounds.end], auditBodyPayload(0)) {
+		seg0.unpin()
+		t.Fatal("pinned readFrame payload mismatch")
+	}
+
+	store.cacheMu.Lock()
+	_, frameCached := store.cacheItems[v2FrameKey{segment: seg0, frame: 0}]
+	store.cacheMu.Unlock()
+	if frameCached {
+		seg0.unpin()
+		t.Fatal("expired segment frame repopulated store.cacheItems")
+	}
+
+	store.dictMu.Lock()
+	_, dictCached := store.dictItems[seg0]
+	store.dictMu.Unlock()
+	if dictCached {
+		seg0.unpin()
+		t.Fatal("expired segment dictionary repopulated store.dictItems")
+	}
+
+	seg0.unpin()
+	for _, r := range removed {
+		_ = r.Close()
+	}
+}
+
+// TestFreezerClosedGuardsRejectAllV2MutationsAndDirectRecovery covers STORAGE-10:
+// after Close(), every V2/tx-index mutation entry point (including direct
+// MigrateV2 recovery of a published manifest) returns errClosed and leaves
+// f.v2 and f.txIndex nil.
+func TestFreezerClosedGuardsRejectAllV2MutationsAndDirectRecovery(t *testing.T) {
+	dir := t.TempDir()
+	f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+	if err != nil {
+		t.Fatalf("open freezer: %v", err)
+	}
+	auditSeedFreezerV1(t, f, 32)
+	if _, err := f.MigrateV2(V2MigrationOptions{
+		Tables:                  []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks:           16,
+		FrameBlocks:             8,
+		MaxSegments:             1,
+		Online:                  true,
+		TransactionIndexEntries: auditTxEntries,
+	}); err != nil {
+		_ = f.Close()
+		t.Fatalf("MigrateV2: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Non-direct MigrateV2 must return errClosed.
+	if _, err := f.MigrateV2(V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks: 16,
+		FrameBlocks:   8,
+		Online:        true,
+	}); !errors.Is(err, errClosed) {
+		t.Fatalf("closed MigrateV2 = %v, want errClosed", err)
+	}
+	// Direct MigrateV2 (which would otherwise run recoverPublishedDirectV2 for the
+	// existing [0,16) manifest on disk) must also return errClosed and not attach stores.
+	if _, err := f.MigrateV2(V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks: 16,
+		FrameBlocks:   8,
+		Online:        true,
+		SourceHead:    16,
+		Source: func(kind string, number uint64) ([]byte, error) {
+			return auditBodyPayload(number), nil
+		},
+	}); !errors.Is(err, errClosed) {
+		t.Fatalf("closed direct MigrateV2 = %v, want errClosed", err)
+	}
+	if err := f.PublishTransactionIndexRun(TransactionIndexBuildResult{}); !errors.Is(err, errClosed) {
+		t.Fatalf("closed PublishTransactionIndexRun = %v, want errClosed", err)
+	}
+	if _, err := f.CompactTransactionIndexBoundedContext(context.Background(), 1000); !errors.Is(err, errClosed) {
+		t.Fatalf("closed CompactTransactionIndexBoundedContext = %v, want errClosed", err)
+	}
+	if _, err := f.TruncateHead(16); !errors.Is(err, errClosed) {
+		t.Fatalf("closed TruncateHead = %v, want errClosed", err)
+	}
+	if _, _, _, err := f.ExpireV2Tail(16); !errors.Is(err, errClosed) {
+		t.Fatalf("closed ExpireV2Tail = %v, want errClosed", err)
+	}
+	if err := f.AdvanceExpiredV2Range(16, 32); !errors.Is(err, errClosed) {
+		t.Fatalf("closed AdvanceExpiredV2Range = %v, want errClosed", err)
+	}
+	if _, err := f.ExpireTransactionIndexTail(16); !errors.Is(err, errClosed) {
+		t.Fatalf("closed ExpireTransactionIndexTail = %v, want errClosed", err)
+	}
+	if _, err := f.RewriteV2TransactionInfos(V2TxInfoRewriteOptions{
+		Transform: func(uint64, []byte, []byte) ([]byte, uint64, error) { return nil, 0, nil },
+	}); !errors.Is(err, errClosed) {
+		t.Fatalf("closed RewriteV2TransactionInfos = %v, want errClosed", err)
+	}
+
+	f.v2Mu.RLock()
+	v2After, txAfter := f.v2, f.txIndex
+	f.v2Mu.RUnlock()
+	if v2After != nil || txAfter != nil {
+		t.Fatalf("closed freezer attached leaked stores: v2=%v txIndex=%v", v2After, txAfter)
+	}
+}
+
+// TestFreezerAncientRangeUnpinsOnPanic covers STORAGE-10: a recovered panic
+// inside readPinnedRange must still unpin leasedStore and every pinned segment.
+func TestFreezerAncientRangeUnpinsOnPanic(t *testing.T) {
+	dir := t.TempDir()
+	f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+	if err != nil {
+		t.Fatalf("open freezer: %v", err)
+	}
+	defer f.Close()
+	auditSeedFreezerV1(t, f, 32)
+	if _, err := f.MigrateV2(V2MigrationOptions{
+		Tables:        []string{"bodies", "tx_infos", "state_roots"},
+		SegmentBlocks: 16,
+		FrameBlocks:   8,
+		Online:        true,
+	}); err != nil {
+		t.Fatalf("MigrateV2: %v", err)
+	}
+
+	f.v2Mu.RLock()
+	store := f.v2
+	seg0 := store.segments["bodies"][0]
+	f.v2Mu.RUnlock()
+
+	storeRefsBefore := store.refs.Load()
+	segRefsBefore := seg0.refs.Load()
+	origFrameBlocks := seg0.frameBlocks
+	seg0.frameBlocks = 0 // triggers divide-by-zero panic inside readPinnedRange
+
+	var panicked any
+	func() {
+		defer func() {
+			panicked = recover()
+			seg0.frameBlocks = origFrameBlocks
+		}()
+		_, _ = f.AncientRange("bodies", 0, 4, 0)
+	}()
+	if panicked == nil {
+		t.Fatal("expected panic inside readPinnedRange")
+	}
+	if got := store.refs.Load(); got != storeRefsBefore {
+		t.Fatalf("store.refs leaked on AncientRange panic: got %d, want %d", got, storeRefsBefore)
+	}
+	if got := seg0.refs.Load(); got != segRefsBefore {
+		t.Fatalf("seg0.refs leaked on AncientRange panic: got %d, want %d", got, segRefsBefore)
 	}
 }
 
@@ -489,8 +873,10 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	// (b) Concurrent Ancient / AncientNoCopy / AncientRange / MigrateV2 /
-	// ExpireV2Tail / Close stress test under -race.
+	// (b) Concurrent Ancient / AncientRange / MigrateV2 / ExpireV2Tail / Close
+	// stress test under -race. Only errOutOfBounds and errClosed are accepted
+	// (never os.ErrClosed), range payloads are verified byte-for-byte, and
+	// Close() races directly with active migrations and expiries.
 	dir2 := t.TempDir()
 	f2, err := NewFreezer(dir2, "", false, 2049, auditTableConfigs())
 	if err != nil {
@@ -515,13 +901,20 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 					t.Errorf("worker %d Ancient(%d) corrupted payload", workerID, n)
 					return
 				}
-				if err != nil && !errors.Is(err, errOutOfBounds) && !errors.Is(err, errClosed) && !errors.Is(err, os.ErrClosed) {
+				if err != nil && !errors.Is(err, errOutOfBounds) && !errors.Is(err, errClosed) {
 					t.Errorf("worker %d Ancient(%d) unexpected err: %v", workerID, n, err)
 					return
 				}
 				if workerID%2 == 0 {
-					_, rErr := f2.AncientRange("bodies", n, 6, 1<<20)
-					if rErr != nil && !errors.Is(rErr, errOutOfBounds) && !errors.Is(rErr, errClosed) && !errors.Is(rErr, os.ErrClosed) {
+					items, rErr := f2.AncientRange("bodies", n, 6, 1<<20)
+					if rErr == nil {
+						for idx, item := range items {
+							if !bytes.Equal(item, auditBodyPayload(n+uint64(idx))) {
+								t.Errorf("worker %d AncientRange(%d)[%d] corrupted payload", workerID, n, idx)
+								return
+							}
+						}
+					} else if !errors.Is(rErr, errOutOfBounds) && !errors.Is(rErr, errClosed) {
 						t.Errorf("worker %d AncientRange(%d) unexpected err: %v", workerID, n, rErr)
 						return
 					}
@@ -531,36 +924,68 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 	}
 
 	// Concurrently migrate segments online and expire leading segments while
-	// readers hammer Ancient & AncientRange, then Close() while readers race.
-	for seg := uint64(0); seg < 8; seg++ {
-		if _, err := f2.MigrateV2(V2MigrationOptions{
-			Tables:        []string{"bodies", "tx_infos", "state_roots"},
-			SegmentBlocks: 16,
-			FrameBlocks:   8,
-			MaxSegments:   1,
-			Online:        true,
-		}); err != nil {
-			stop.Store(true)
-			wg.Wait()
-			_ = f2.Close()
-			t.Fatalf("stress MigrateV2 seg %d: %v", seg, err)
-		}
-		if seg >= 2 {
-			if _, _, _, err := f2.ExpireV2Tail((seg - 1) * 16); err != nil {
-				stop.Store(true)
-				wg.Wait()
-				_ = f2.Close()
-				t.Fatalf("stress ExpireV2Tail seg %d: %v", seg, err)
+	// readers hammer Ancient & AncientRange, and race Close() while mutations
+	// are actively in flight.
+	firstSegDone := make(chan struct{})
+	mutDone := make(chan error, 1)
+	go func() {
+		for seg := uint64(0); seg < 8; seg++ {
+			if _, err := f2.MigrateV2(V2MigrationOptions{
+				Tables:        []string{"bodies", "tx_infos", "state_roots"},
+				SegmentBlocks: 16,
+				FrameBlocks:   8,
+				MaxSegments:   1,
+				Online:        true,
+			}); err != nil {
+				if errors.Is(err, errClosed) {
+					mutDone <- nil
+					return
+				}
+				mutDone <- fmt.Errorf("stress MigrateV2 seg %d: %w", seg, err)
+				return
+			}
+			if seg == 2 {
+				close(firstSegDone)
+			}
+			if seg >= 2 {
+				if _, _, _, err := f2.ExpireV2Tail((seg - 1) * 16); err != nil {
+					if errors.Is(err, errClosed) {
+						mutDone <- nil
+						return
+					}
+					mutDone <- fmt.Errorf("stress ExpireV2Tail seg %d: %w", seg, err)
+					return
+				}
 			}
 		}
-	}
+		mutDone <- nil
+	}()
 
-	// Close while readers are still active, then stop and join.
+	// Wait until at least 3 segments migrated + expiry started, then Close()
+	// while remaining migrations/expiries and all 4 readers are actively racing.
+	select {
+	case <-firstSegDone:
+	case mErr := <-mutDone:
+		stop.Store(true)
+		wg.Wait()
+		_ = f2.Close()
+		t.Fatalf("mutator exited early before Close race: %v", mErr)
+	}
 	closeErr := f2.Close()
+	mErr := <-mutDone
 	stop.Store(true)
 	wg.Wait()
 	if closeErr != nil {
 		t.Fatalf("stress Close: %v", closeErr)
+	}
+	if mErr != nil {
+		t.Fatalf("stress mutator error: %v", mErr)
+	}
+	f2.v2Mu.RLock()
+	leakedV2, leakedTx := f2.v2, f2.txIndex
+	f2.v2Mu.RUnlock()
+	if leakedV2 != nil || leakedTx != nil {
+		t.Fatalf("closed freezer retains stores after Close race: v2=%v tx=%v", leakedV2, leakedTx)
 	}
 }
 
@@ -636,6 +1061,9 @@ func BenchmarkV2SegmentInstallAndExpire(b *testing.B) {
 		store.tail = 0
 		store.coverage = baseSegments * segBlocks
 		for kind, segs := range baseSegmentsSnapshot {
+			for _, seg := range segs {
+				seg.expired.Store(false)
+			}
 			store.segments[kind] = append([]*v2SegmentReader(nil), segs...)
 		}
 		clear(store.dictRegistry)
@@ -669,9 +1097,11 @@ func BenchmarkV2ConcurrentReadUnderMutations(b *testing.B) {
 
 	const (
 		segBlocks = 16
-		total     = 16 * segBlocks
+		initSegs  = 16
+		extraSegs = 8
+		initTotal = initSegs * segBlocks
 	)
-	auditSeedFreezerV1(&testing.T{}, f, total)
+	auditSeedFreezerV1(&testing.T{}, f, initTotal)
 	if _, err := f.MigrateV2(V2MigrationOptions{
 		Tables:        []string{"bodies", "tx_infos", "state_roots"},
 		SegmentBlocks: segBlocks,
@@ -681,22 +1111,179 @@ func BenchmarkV2ConcurrentReadUnderMutations(b *testing.B) {
 		b.Fatal(err)
 	}
 
-	// Background goroutine periodically takes f.v2Mu.Lock() simulating segment
-	// install / expiry publication while parallel readers read across segments.
+	// Pre-build extra dictionary-compressed segments on disk so the background
+	// mutator performs real V2 segment installs and leading-segment expiries
+	// under f.v2Mu.Lock() while parallel readers hammer retained middle segments.
+	base := filepath.Join(dir, "v2")
+	readBody := func(n uint64) ([]byte, error) { return auditBodyPayload(n), nil }
+	readInfo := func(n uint64) ([]byte, error) {
+		var info [24]byte
+		binary.BigEndian.PutUint64(info[:8], n)
+		copy(info[8:], "tx-info-row-data")
+		return info[:], nil
+	}
+	readRoot := func(n uint64) ([]byte, error) {
+		var r [32]byte
+		binary.BigEndian.PutUint64(r[:8], n)
+		return r[:], nil
+	}
+	extraManifests := make([]v2Manifest, extraSegs)
+	for j := 0; j < extraSegs; j++ {
+		start := initTotal + uint64(j)*segBlocks
+		name := v2SegmentName(start, segBlocks)
+		if err := writeV2TableSegment(filepath.Join(base, "bodies", name), "bodies", start, segBlocks, 8, readBody, readBody); err != nil {
+			b.Fatal(err)
+		}
+		if err := writeV2Segment(filepath.Join(base, "tx_infos", name), start, segBlocks, 8, readInfo); err != nil {
+			b.Fatal(err)
+		}
+		if err := writeV2Segment(filepath.Join(base, "state_roots", name), start, segBlocks, 8, readRoot); err != nil {
+			b.Fatal(err)
+		}
+		extraManifests[j] = v2Manifest{
+			Version:     v2Version,
+			Start:       start,
+			Count:       segBlocks,
+			FrameBlocks: 8,
+			Tables: map[string]string{
+				"bodies":      name,
+				"tx_infos":    name,
+				"state_roots": name,
+			},
+		}
+	}
+
+	// Retained read window [readStart, initTotal) is never expired by the
+	// background mutator, which cycles real install + expiry on [0, readStart)
+	// and [initTotal, initTotal+extraSegs*segBlocks).
+	const readStart = extraSegs * segBlocks
+	const readSpan = initTotal - readStart
+
 	stop := make(chan struct{})
+	var mutations atomic.Uint64
+	var mutErr atomic.Value
 	var bg sync.WaitGroup
 	bg.Add(1)
 	go func() {
 		defer bg.Done()
-		ticker := time.NewTicker(200 * time.Microsecond)
+		f.v2Mu.RLock()
+		store := f.v2
+		f.v2Mu.RUnlock()
+		var baseLeadManifests []v2Manifest
+		for j := 0; j < extraSegs; j++ {
+			start := uint64(j) * segBlocks
+			name := v2SegmentName(start, segBlocks)
+			baseLeadManifests = append(baseLeadManifests, v2Manifest{
+				Version:     v2Version,
+				Start:       start,
+				Count:       segBlocks,
+				FrameBlocks: 8,
+				Tables: map[string]string{
+					"bodies":      name,
+					"tx_infos":    name,
+					"state_roots": name,
+				},
+			})
+		}
+
+		ticker := time.NewTicker(500 * time.Microsecond)
 		defer ticker.Stop()
+		installed := 0
+		expired := 0
 		for {
 			select {
 			case <-stop:
 				return
 			case <-ticker.C:
-				f.v2Mu.Lock()
-				f.v2Mu.Unlock()
+				if installed < extraSegs {
+					m := extraManifests[installed]
+					readers, err := openV2ManifestReaders(base, m)
+					if err != nil {
+						mutErr.Store(err)
+						return
+					}
+					f.v2Mu.Lock()
+					err = store.installManifestReaders(m, readers)
+					f.v2Mu.Unlock()
+					if err != nil {
+						closeV2SegmentReaders(readers)
+						mutErr.Store(err)
+						return
+					}
+					installed++
+					mutations.Add(1)
+				} else if expired < extraSegs {
+					targetTail := uint64(expired+1) * segBlocks
+					f.v2Mu.Lock()
+					removed, _, err := store.dropExpiredSegmentsLocked(targetTail)
+					f.v2Mu.Unlock()
+					if err != nil {
+						mutErr.Store(err)
+						return
+					}
+					for _, r := range removed {
+						_ = r.Close()
+					}
+					expired++
+					mutations.Add(1)
+				} else {
+					// Reset trailing and leading cycles with freshly opened readers
+					// so sustained benchmark runs continuously execute real mutations.
+					leadReaders := make([]map[string]*v2SegmentReader, extraSegs)
+					for j, m := range baseLeadManifests {
+						r, err := openV2ManifestReaders(base, m)
+						if err != nil {
+							for k := 0; k < j; k++ {
+								closeV2SegmentReaders(leadReaders[k])
+							}
+							mutErr.Store(err)
+							return
+						}
+						leadReaders[j] = r
+					}
+					f.v2Mu.Lock()
+					for j := 0; j < extraSegs; j++ {
+						if err := store.validateAndRegisterDictionariesLocked(leadReaders[j]); err != nil {
+							f.v2Mu.Unlock()
+							for k := 0; k < extraSegs; k++ {
+								closeV2SegmentReaders(leadReaders[k])
+							}
+							mutErr.Store(err)
+							return
+						}
+					}
+					var dropped []*v2SegmentReader
+					for kind, segs := range store.segments {
+						keep := make([]*v2SegmentReader, 0, initSegs)
+						for j := 0; j < extraSegs; j++ {
+							keep = append(keep, leadReaders[j][kind])
+						}
+						for _, seg := range segs {
+							if seg.start >= initTotal {
+								seg.expired.Store(true)
+								dropped = append(dropped, seg)
+							} else {
+								keep = append(keep, seg)
+							}
+						}
+						store.segments[kind] = keep
+					}
+					store.tail = 0
+					store.coverage = initTotal
+					store.unregisterDictionariesLocked(dropped)
+					droppedSet := make(map[*v2SegmentReader]struct{}, len(dropped))
+					for _, seg := range dropped {
+						droppedSet[seg] = struct{}{}
+					}
+					store.evictSegmentCache(droppedSet)
+					f.v2Mu.Unlock()
+					for _, r := range dropped {
+						_ = r.Close()
+					}
+					installed = 0
+					expired = 0
+					mutations.Add(1)
+				}
 			}
 		}
 	}()
@@ -706,7 +1293,7 @@ func BenchmarkV2ConcurrentReadUnderMutations(b *testing.B) {
 	var counter atomic.Uint64
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			n := counter.Add(1) % total
+			n := readStart + counter.Add(1)%readSpan
 			if _, err := f.Ancient("bodies", n); err != nil {
 				b.Error(fmt.Errorf("Ancient(%d): %w", n, err))
 				return
@@ -716,4 +1303,8 @@ func BenchmarkV2ConcurrentReadUnderMutations(b *testing.B) {
 	b.StopTimer()
 	close(stop)
 	bg.Wait()
+	if errVal := mutErr.Load(); errVal != nil {
+		b.Fatalf("background V2 mutation failed: %v", errVal)
+	}
+	b.ReportMetric(float64(mutations.Load()), "v2-mutations")
 }

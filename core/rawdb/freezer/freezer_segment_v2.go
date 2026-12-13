@@ -80,6 +80,7 @@ type v2SegmentReader struct {
 	frames        []v2FrameEntry
 	refs          atomic.Int32
 	ownerReleased atomic.Bool
+	expired       atomic.Bool
 }
 
 func (r *v2SegmentReader) pin() {
@@ -644,8 +645,8 @@ func (s *v2Store) acquireDictDecoder(segment *v2SegmentReader) (*v2DictDecoder, 
 			entry := &v2DictDecoder{decoder: dec}
 			// Grant 1 ref to the leader, 1 ref to each waiting goroutine, and
 			// 1 cache-resident ref only if neither store Close nor segment
-			// eviction raced with off-lock decoder construction.
-			shouldCache := !s.dictClosed && s.dictEvictGen == evictGen
+			// expiry/eviction raced with off-lock decoder construction.
+			shouldCache := !s.dictClosed && !segment.expired.Load() && s.dictEvictGen == evictGen
 			totalRefs := int32(1) + load.waiters
 			if shouldCache {
 				totalRefs++
@@ -1035,7 +1036,7 @@ func (s *v2Store) readFrame(segment *v2SegmentReader, frameIndex int) (*v2Decode
 	s.cacheMu.Lock()
 	load.frame, load.err = frame, err
 	delete(s.cacheLoads, key)
-	if err == nil && s.cacheEvictGen == evictGen && uint64(len(frame.data)) <= s.cacheLimit {
+	if err == nil && !segment.expired.Load() && s.cacheEvictGen == evictGen && uint64(len(frame.data)) <= s.cacheLimit {
 		value := v2CacheValue{key: key, frame: frame, size: uint64(len(frame.data))}
 		element := s.cacheList.PushFront(value)
 		s.cacheItems[key] = element
@@ -1807,9 +1808,60 @@ func (s *v2Store) dropExpiredSegmentsLocked(newTail uint64) ([]*v2SegmentReader,
 	if s.coverage < newTail {
 		s.coverage = newTail
 	}
+	for _, seg := range removedReaders {
+		seg.expired.Store(true)
+	}
 	s.unregisterDictionariesLocked(removedReaders)
 	s.evictSegmentCache(removedSet)
 	return removedReaders, ranges, nil
+}
+
+// durableV2CoverageOnDisk inspects durable V2 metadata (v2/tail.json and
+// v2/manifests/*.json) to determine the highest published V2 block coverage on
+// disk. TruncateHead checks this alongside live V2Coverage so a migration that
+// durably published a V2 manifest before failing a subsequent step (such as
+// tx-index publication) can never leave V1 truncated below durable V2 coverage.
+func durableV2CoverageOnDisk(ancientDir string) (uint64, error) {
+	base := filepath.Join(ancientDir, "v2")
+	tailState, hasTail, err := readV2TailState(base)
+	if err != nil {
+		return 0, err
+	}
+	var maxCoverage uint64
+	if hasTail {
+		maxCoverage = tailState.Head
+	}
+	manifestDir := filepath.Join(base, "manifests")
+	entries, err := os.ReadDir(manifestDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return maxCoverage, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read ancient V2 manifests: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(manifestDir, entry.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("read ancient V2 manifest %s: %w", entry.Name(), err)
+		}
+		var manifest v2Manifest
+		if err := json.Unmarshal(data, &manifest); err != nil {
+			return 0, fmt.Errorf("decode ancient V2 manifest %s: %w", entry.Name(), err)
+		}
+		if manifest.Version != v2Version || manifest.Count == 0 || len(manifest.Tables) == 0 {
+			return 0, fmt.Errorf("invalid ancient V2 manifest %s", entry.Name())
+		}
+		if end := manifest.Start + manifest.Count; end > maxCoverage {
+			maxCoverage = end
+		}
+	}
+	return maxCoverage, nil
 }
 
 type v2ExpiredRange struct {

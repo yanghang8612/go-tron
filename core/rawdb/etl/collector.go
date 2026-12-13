@@ -89,6 +89,7 @@ type Collector struct {
 	arena        *collectorByteArena
 	bufferBytes  int
 	runFiles     []string
+	nextSpillRun int
 	nextMergeRun int
 	seq          uint64
 	stats        Stats
@@ -377,7 +378,9 @@ func (c *Collector) spillBufferInterruptible(interrupted func() bool) error {
 	if err := c.checkpoint(0); err != nil {
 		return err
 	}
-	final := filepath.Join(c.dir, fmt.Sprintf("run-%06d.dat", len(c.runFiles)))
+	runID := c.nextSpillRun
+	c.nextSpillRun++
+	final := filepath.Join(c.dir, fmt.Sprintf("run-%06d.dat", runID))
 	tmp, err := os.CreateTemp(c.dir, ".run-*.tmp")
 	if err != nil {
 		return err

@@ -55,7 +55,8 @@ func (w *inspectingWriter) Delete(key []byte) error {
 
 // TestCollectorReleasesBuffersBeforeMergeAndRetriesOnInterrupt covers STORAGE-07(a):
 // disk-backed Load/Iterate must release c.rows, c.rowBuffer, and c.arena BEFORE
-// writer.Put is first invoked, while staying retryable if mergeRuns is interrupted.
+// writer.Put is first invoked, while staying retryable if mergeRuns is interrupted
+// after emission has already begun.
 func TestCollectorReleasesBuffersBeforeMergeAndRetriesOnInterrupt(t *testing.T) {
 	c, err := NewCollector(Options{
 		TempDir:       t.TempDir(),
@@ -67,7 +68,9 @@ func TestCollectorReleasesBuffersBeforeMergeAndRetriesOnInterrupt(t *testing.T) 
 	}
 	defer c.Close()
 
-	const total = 300
+	// Use >1024 entries so mergeRuns hits its merged&1023==0 interrupt check
+	// AFTER writer.Put has already been invoked.
+	const total = 1500
 	expected := make(map[string][]byte, total)
 	for i := 0; i < total; i++ {
 		idx := (i * 73) % total
@@ -83,17 +86,17 @@ func TestCollectorReleasesBuffersBeforeMergeAndRetriesOnInterrupt(t *testing.T) 
 		}
 		expected[string(k[:])] = append([]byte(nil), v[:]...)
 	}
-	if len(c.runFiles) < 2 {
-		t.Fatalf("expected spilled runs, got %d", len(c.runFiles))
+	if len(c.runFiles) < 8 {
+		t.Fatalf("expected spilled runs >= 8, got %d", len(c.runFiles))
 	}
 	if c.arena == nil {
 		t.Fatal("expected arena allocated before Load")
 	}
 
-	// First attempt: interrupt during mergeRuns, verifying rows/arena are already
-	// released even on the interrupted attempt.
+	// First attempt: interrupt ONLY AFTER writer.Put has fired inside mergeRuns,
+	// proving rows/rowBuffer/arena were already released before emission and
+	// that an interrupted final merge remains retryable.
 	interruptNow := false
-	checks := 0
 	w1 := newInspectingWriter(func() {
 		if c.rows != nil || c.rowBuffer != nil || c.arena != nil {
 			t.Errorf("collection buffers still retained during mergeRuns: rows=%v rowBuffer=%v arena=%v",
@@ -102,11 +105,13 @@ func TestCollectorReleasesBuffersBeforeMergeAndRetriesOnInterrupt(t *testing.T) 
 		interruptNow = true
 	})
 	_, err = c.LoadInterruptible(w1, func() bool {
-		checks++
-		return interruptNow || checks > 4
+		return interruptNow
 	})
 	if !errors.Is(err, ErrLoadInterrupted) {
 		t.Fatalf("first LoadInterruptible err = %v, want ErrLoadInterrupted", err)
+	}
+	if !w1.firstSeen {
+		t.Fatal("first LoadInterruptible interrupted before mergeRuns invoked writer.Put")
 	}
 	if c.rows != nil || c.rowBuffer != nil || c.arena != nil {
 		t.Fatalf("buffers not released after final spill: rows=%v rowBuffer=%v arena=%v",
@@ -140,6 +145,86 @@ func TestCollectorReleasesBuffersBeforeMergeAndRetriesOnInterrupt(t *testing.T) 
 	for k, want := range expected {
 		if got := w2.puts[k]; !bytes.Equal(got, want) {
 			t.Fatalf("key %x = %x, want %x", k, got, want)
+		}
+	}
+}
+
+// TestCollectorInterruptedIntermediateMergeAppendNoDataLoss covers the STORAGE-07
+// regression where an interrupted intermediate merge reduces len(c.runFiles) and
+// a subsequent Put spills a new run file: monotonic spill run numbering must
+// prevent overwriting an existing unmerged run file.
+func TestCollectorInterruptedIntermediateMergeAppendNoDataLoss(t *testing.T) {
+	c, err := NewCollector(Options{
+		TempDir:       t.TempDir(),
+		BufferLimit:   1,
+		MaxMergeFanIn: 2,
+	})
+	if err != nil {
+		t.Fatalf("NewCollector: %v", err)
+	}
+	defer c.Close()
+
+	want := map[string]string{
+		"A": "val-A",
+		"B": "val-B",
+		"C": "val-C",
+		"D": "val-D",
+	}
+	for _, k := range []string{"A", "B", "C"} {
+		if err := c.Put([]byte(k), []byte(want[k])); err != nil {
+			t.Fatalf("Put(%s): %v", k, err)
+		}
+	}
+	if len(c.runFiles) != 3 {
+		t.Fatalf("spilled run count before merge = %d, want 3", len(c.runFiles))
+	}
+
+	// Interrupt immediately after the first intermediate merge reduces 3 runs
+	// (run-000000, run-000001, run-000002) to 2 runs (run-000002, merge-000001).
+	w1 := newInspectingWriter(nil)
+	_, err = c.LoadInterruptible(w1, func() bool {
+		return len(c.runFiles) == 2
+	})
+	if !errors.Is(err, ErrLoadInterrupted) {
+		t.Fatalf("LoadInterruptible err = %v, want ErrLoadInterrupted", err)
+	}
+	if len(c.runFiles) != 2 {
+		t.Fatalf("run count after interrupted intermediate merge = %d, want 2", len(c.runFiles))
+	}
+
+	// Append D after interruption; its spill must NOT overwrite run-000002.dat.
+	if err := c.Put([]byte("D"), []byte(want["D"])); err != nil {
+		t.Fatalf("Put(D) after interrupted merge: %v", err)
+	}
+	if len(c.runFiles) != 3 {
+		t.Fatalf("run count after appending D = %d, want 3", len(c.runFiles))
+	}
+	seenPaths := make(map[string]struct{}, len(c.runFiles))
+	for _, p := range c.runFiles {
+		if _, dup := seenPaths[p]; dup {
+			t.Fatalf("duplicate run file path %q in %v", p, c.runFiles)
+		}
+		seenPaths[p] = struct{}{}
+	}
+
+	w2 := newInspectingWriter(nil)
+	stats, err := c.LoadInterruptible(w2, nil)
+	if err != nil {
+		t.Fatalf("retry LoadInterruptible: %v", err)
+	}
+	if stats.Applied != 4 || len(w2.puts) != 4 {
+		t.Fatalf("applied=%d puts=%d, want 4 (%v)", stats.Applied, len(w2.puts), w2.puts)
+	}
+	wantOrder := []string{"A", "B", "C", "D"}
+	if len(w2.order) != len(wantOrder) {
+		t.Fatalf("order=%v, want %v", w2.order, wantOrder)
+	}
+	for i, k := range wantOrder {
+		if w2.order[i] != k {
+			t.Fatalf("order[%d]=%q, want %q", i, w2.order[i], k)
+		}
+		if got := string(w2.puts[k]); got != want[k] {
+			t.Fatalf("key %q = %q, want %q", k, got, want[k])
 		}
 	}
 }
@@ -237,16 +322,18 @@ func TestCollectorMultiPassBoundedFanInMatchesSinglePass(t *testing.T) {
 func BenchmarkCollectorMerge(b *testing.B) {
 	const (
 		entries     = 80_000
-		bufferLimit = 512 << 10
+		bufferLimit = 64 << 10
+		fanIn       = 8
 	)
 	b.ReportAllocs()
-	var peakHeapAlloc uint64
+	var peakLiveHeap uint64
+	var spilledRuns int
 	for i := 0; i < b.N; i++ {
 		b.StopTimer()
 		c, err := NewCollector(Options{
 			TempDir:       b.TempDir(),
 			BufferLimit:   bufferLimit,
-			MaxMergeFanIn: 16,
+			MaxMergeFanIn: fanIn,
 		})
 		if err != nil {
 			b.Fatal(err)
@@ -264,22 +351,31 @@ func BenchmarkCollectorMerge(b *testing.B) {
 				b.Fatal(err)
 			}
 		}
+		spilledRuns = c.Stats().SpilledRuns
+		if spilledRuns <= fanIn {
+			b.Fatalf("expected multipass merge (spilledRuns > %d), got %d", fanIn, spilledRuns)
+		}
+		emitted := 0
 		b.StartTimer()
 		_, err = c.Iterate(func(key, value []byte) error {
+			emitted++
+			if emitted == 1 || emitted == entries/2 {
+				var ms runtime.MemStats
+				runtime.ReadMemStats(&ms)
+				if ms.HeapAlloc > peakLiveHeap {
+					peakLiveHeap = ms.HeapAlloc
+				}
+			}
 			return nil
 		})
 		b.StopTimer()
 		if err != nil {
 			b.Fatal(err)
 		}
-		var ms runtime.MemStats
-		runtime.ReadMemStats(&ms)
-		if ms.HeapAlloc > peakHeapAlloc {
-			peakHeapAlloc = ms.HeapAlloc
-		}
 		if err := c.Close(); err != nil {
 			b.Fatal(err)
 		}
 	}
-	b.ReportMetric(float64(peakHeapAlloc)/(1024*1024), "peak-heap-MiB")
+	b.ReportMetric(float64(spilledRuns), "spilled-runs/op")
+	b.ReportMetric(float64(peakLiveHeap)/(1024*1024), "live-merge-heap-MiB")
 }

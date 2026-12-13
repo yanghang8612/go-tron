@@ -189,7 +189,9 @@ func ReadTransactionInfosRawStrict(db ethdb.KeyValueReader, number uint64) ([]by
 	}
 	data, err := db.Get(key)
 	if err != nil {
-		if cdb != nil {
+		// Only retry ancient when the hot key genuinely vanished between Has
+		// and Get (concurrent freeze); never mask a genuine hot-KV I/O error.
+		if cdb != nil && isHotKeyVanishedOnGetError(db, key, err) {
 			if ancientData, ok, ancientErr := readAncientStrict(cdb, ancientTxInfos, number); ancientErr != nil || ok {
 				return ancientData, ok, ancientErr
 			}
@@ -197,6 +199,14 @@ func ReadTransactionInfosRawStrict(db ethdb.KeyValueReader, number uint64) ([]by
 		return nil, false, err
 	}
 	return data, true, nil
+}
+
+func isHotKeyVanishedOnGetError(db ethdb.KeyValueReader, key []byte, getErr error) bool {
+	if checker, ok := db.(interface{ IsKeyNotFound(error) bool }); ok && checker.IsKeyNotFound(getErr) {
+		return true
+	}
+	stillExists, hasErr := db.Has(key)
+	return hasErr == nil && !stillExists
 }
 
 // WriteTransactionInfosRaw stores a pre-marshalled `corepb.TransactionRet`

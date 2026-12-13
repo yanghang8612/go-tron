@@ -133,6 +133,7 @@ func (b *HistorySharingBenchmark) AddPack(ctx context.Context, block uint64, enc
 		return sample, err
 	}
 	tx := &historySharingReplayBatch{KeyValueStore: b.db, batch: b.db.NewBatch(), pending: make(map[string][]byte)}
+	defer tx.batch.Close()
 	started = startHistoryBenchmarkTiming()
 	if err := writeStateDomainChangeBlockRows(tx, changes, true, true); err != nil {
 		return sample, err
