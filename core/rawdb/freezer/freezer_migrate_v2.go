@@ -50,7 +50,12 @@ type V2MigrationOptions struct {
 	KeepV1     bool
 	Online     bool
 	Context    context.Context
-	Progress   func(V2MigrationProgress)
+	// Progress reports migration checkpoints. "complete" callbacks run after
+	// releasing v2Migrate, tailMutation, and writeLock (with only v2BuildMu
+	// held), so callers may invoke TruncateHead without deadlocking. Mid-segment
+	// "writing" callbacks run under the migration locks and must not re-enter
+	// mutating or closing Freezer methods.
+	Progress func(V2MigrationProgress)
 	// Source and SourceHead enable fresh-sync direct V2 publication. Source
 	// reads canonical hot rows without first copying them into V1; SourceHead is
 	// the exclusive, complete-segment boundary available from that source.
@@ -589,7 +594,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 		result.End = end
 		result.Segments++
 		if options.Progress != nil {
-			options.Progress(V2MigrationProgress{
+			progress := V2MigrationProgress{
 				Stage:         "complete",
 				Segment:       result.Segments,
 				Start:         manifest.Start,
@@ -597,7 +602,45 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (V2MigrationResult, erro
 				Head:          head,
 				Elapsed:       time.Since(segmentStarted),
 				PhysicalBytes: f.selectedPhysicalBytes(options.Tables),
-			})
+			}
+			// Release v2Migrate/tailMutation/writeLock around the inter-segment
+			// "complete" callback (keeping v2BuildMu held) so callbacks invoking
+			// TruncateHead cannot self-deadlock, then re-acquire and revalidate
+			// closed/layout state before any next segment.
+			if writeLocked {
+				f.writeLock.Unlock()
+				writeLocked = false
+			}
+			if tailLocked {
+				f.tailMutation.Unlock()
+				tailLocked = false
+			}
+			if v2MigrateLocked {
+				f.v2Migrate.Unlock()
+				v2MigrateLocked = false
+			}
+			options.Progress(progress)
+			f.v2Migrate.Lock()
+			v2MigrateLocked = true
+			f.tailMutation.Lock()
+			tailLocked = true
+			if direct {
+				f.writeLock.Lock()
+				writeLocked = true
+			}
+			if f.closed.Load() {
+				return result, errClosed
+			}
+			if direct {
+				if !f.canAppendV2DirectLocked(start) {
+					return result, errV2LayoutChanged
+				}
+				generation = f.mutationGeneration.Load()
+			} else {
+				head = f.head.Load()
+				result.Head = head
+				target = head / options.SegmentBlocks * options.SegmentBlocks
+			}
 		}
 	}
 	if result.End == 0 {

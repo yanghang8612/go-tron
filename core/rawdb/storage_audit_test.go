@@ -550,6 +550,7 @@ func TestReadTransactionInfosAndStateRootRawStrictPresence(t *testing.T) {
 	}{
 		{name: "genericRawPebbleErrNotFound", err: pebble.ErrNotFound, pebbleCls: false},
 		{name: "genericWrappedPebbleErrNotFound", err: fmt.Errorf("read hot txinfo: %w", pebble.ErrNotFound), pebbleCls: false},
+		{name: "genericWrappedMemoryDBNotFound", err: fmt.Errorf("read hot txinfo: %w", errors.New("not found")), pebbleCls: false},
 		{name: "pebbleClassifierRawPebbleErrNotFound", err: pebble.ErrNotFound, pebbleCls: true},
 		{name: "pebbleClassifierWrappedPebbleErrNotFound", err: fmt.Errorf("read hot txinfo: %w", pebble.ErrNotFound), pebbleCls: true},
 	} {
@@ -631,8 +632,10 @@ func TestReadTransactionInfosAndStateRootRawStrictPresence(t *testing.T) {
 	}{
 		{name: "genericJoinedNotFoundAndIO", err: errors.Join(pebble.ErrNotFound, ioErr), pebbleCls: false},
 		{name: "wrappedJoinedNotFoundAndIO", err: fmt.Errorf("read hot txinfo: %w", errors.Join(pebble.ErrNotFound, ioErr)), pebbleCls: false},
+		{name: "nonComparableSliceWrappedJoinedIO", err: nonComparableSliceErr{nonComparableSliceErr{errors.Join(pebble.ErrNotFound, ioErr)}}, pebbleCls: false},
 		{name: "pebbleClassifierJoinedNotFoundAndIO", err: errors.Join(pebble.ErrNotFound, ioErr), pebbleCls: true},
 		{name: "pebbleClassifierWrappedJoinedNotFoundAndIO", err: fmt.Errorf("read hot txinfo: %w", errors.Join(pebble.ErrNotFound, ioErr)), pebbleCls: true},
+		{name: "pebbleClassifierNonComparableSliceWrappedIO", err: nonComparableSliceErr{nonComparableSliceErr{ioErr}}, pebbleCls: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			joinAncient := newFakeAncient()
@@ -672,6 +675,25 @@ type pebbleStyleClassifierKV struct {
 
 func (*pebbleStyleClassifierKV) IsKeyNotFound(err error) bool {
 	return errors.Is(err, pebble.ErrNotFound)
+}
+
+// nonComparableSliceErr is a slice-backed error type implementing single-cause
+// Unwrap() error to ensure inspectSingleCauseErrorChain never panics on
+// interface equality comparison.
+type nonComparableSliceErr []error
+
+func (e nonComparableSliceErr) Error() string {
+	if len(e) == 0 || e[0] == nil {
+		return "empty slice err"
+	}
+	return "slice-wrap: " + e[0].Error()
+}
+
+func (e nonComparableSliceErr) Unwrap() error {
+	if len(e) == 0 {
+		return nil
+	}
+	return e[0]
 }
 
 type genericStrictFallbackKV struct {
@@ -1193,6 +1215,8 @@ type panickingHistoryStore struct {
 	ethdb.KeyValueStore
 	panicOnIter         bool
 	panicOnKVSnap       bool
+	panicOnKVSnapPinned bool
+	lastPinnedKVSnap    *panickingPinnedKVSnap
 	panicOnPointView    bool
 	panicOnPointSnap    bool
 	panicOnCursor       bool
@@ -1228,6 +1252,11 @@ func (s *panickingHistoryStore) NewKeyValueSnapshot() (pointread.KeyValueSnapsho
 	snap, err := s.KeyValueStore.(pointread.KeyValueSnapshotter).NewKeyValueSnapshot()
 	if err != nil {
 		return nil, err
+	}
+	if s.panicOnKVSnapPinned {
+		wrapped := &panickingPinnedKVSnap{KeyValueSnapshot: snap}
+		s.lastPinnedKVSnap = wrapped
+		return wrapped, nil
 	}
 	if s.panicOnCloseHandles {
 		return &panickingCloseKVSnap{KeyValueSnapshot: snap}, nil
@@ -1279,6 +1308,20 @@ type panickingCloseKVSnap struct{ pointread.KeyValueSnapshot }
 func (s *panickingCloseKVSnap) Close() error {
 	_ = s.KeyValueSnapshot.Close()
 	panic("injected history kvSnap Close panic")
+}
+
+type panickingPinnedKVSnap struct {
+	pointread.KeyValueSnapshot
+	closeCalls atomic.Int32
+}
+
+func (s *panickingPinnedKVSnap) IsPinnedKeyValueView() bool {
+	panic("injected IsPinnedKeyValueView panic after child snapshot creation")
+}
+
+func (s *panickingPinnedKVSnap) Close() error {
+	s.closeCalls.Add(1)
+	return s.KeyValueSnapshot.Close()
 }
 
 type panickingClosePointView struct{ pointread.View }
@@ -1368,6 +1411,22 @@ func TestDirectHistoryStorePanicRollbackAndConcurrentDoubleClose(t *testing.T) {
 		recoverPanic("NewStateHistoryReadSnapshot", func() { _, _ = store.NewStateHistoryReadSnapshot() })
 		recoverPanic("NewPointReadView", func() { _, _ = store.NewPointReadView() })
 		recoverPanic("NewPointReadSnapshot", func() { _, _ = store.NewPointReadSnapshot() })
+
+		// Also verify NewStateHistoryReadSnapshot closes an already-created child
+		// snapshot when IsPinnedKeyValueView() panics after child creation.
+		panicHist.panicOnKVSnap = false
+		panicHist.panicOnKVSnapPinned = true
+		recoverPanic("NewStateHistoryReadSnapshot/IsPinnedPanic", func() { _, _ = store.NewStateHistoryReadSnapshot() })
+		panicHist.panicOnKVSnapPinned = false
+		if panicHist.lastPinnedKVSnap == nil || panicHist.lastPinnedKVSnap.closeCalls.Load() != 1 {
+			t.Fatalf("expected child snapshot closed exactly once on IsPinnedKeyValueView panic, got snap=%v calls=%d",
+				panicHist.lastPinnedKVSnap != nil, func() int32 {
+					if panicHist.lastPinnedKVSnap == nil {
+						return 0
+					}
+					return panicHist.lastPinnedKVSnap.closeCalls.Load()
+				}())
+		}
 
 		// Also verify directHistoryPointSnapshot.NewCursor panic rollback.
 		panicHist.panicOnPointSnap = false

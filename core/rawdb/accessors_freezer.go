@@ -203,22 +203,30 @@ func ReadTransactionInfosRawStrict(db ethdb.KeyValueReader, number uint64) ([]by
 	return data, true, nil
 }
 
-func findMultiUnwrapError(err error) []error {
-	for cur := err; cur != nil; {
-		if multi, ok := cur.(interface{ Unwrap() []error }); ok {
-			return multi.Unwrap()
+func inspectSingleCauseErrorChain(err error) (multi []error, hasMulti bool, leaf error, truncated bool) {
+	const maxUnwrapDepth = 64
+	leaf = err
+	cur := err
+	for depth := 0; cur != nil && depth < maxUnwrapDepth; depth++ {
+		if m, ok := cur.(interface{ Unwrap() []error }); ok {
+			return m.Unwrap(), true, leaf, false
 		}
+		leaf = cur
 		wrapped, ok := cur.(interface{ Unwrap() error })
 		if !ok {
-			return nil
+			return nil, false, leaf, false
 		}
 		next := wrapped.Unwrap()
-		if next == cur {
-			return nil
+		if next == nil {
+			return nil, false, leaf, false
 		}
 		cur = next
 	}
-	return nil
+	return nil, false, leaf, cur != nil
+}
+
+func isGenericNotFoundMessage(msg string) bool {
+	return msg == "not found" || msg == "leveldb: not found" || msg == "pebble: not found"
 }
 
 func isHotKeyNotFoundError(kv ethdb.KeyValueReader, getErr error) bool {
@@ -228,7 +236,11 @@ func isHotKeyNotFoundError(kv ethdb.KeyValueReader, getErr error) bool {
 	// Reject multi-cause joined errors (e.g. errors.Join(pebble.ErrNotFound, ioErr),
 	// raw or wrapped) unless at least one non-nil cause is present and EVERY
 	// non-nil cause independently establishes key absence.
-	if errs := findMultiUnwrapError(getErr); errs != nil {
+	errs, hasMulti, leaf, truncated := inspectSingleCauseErrorChain(getErr)
+	if truncated {
+		return false
+	}
+	if hasMulti {
 		hasNonNil := false
 		for _, sub := range errs {
 			if sub == nil {
@@ -250,8 +262,10 @@ func isHotKeyNotFoundError(kv ethdb.KeyValueReader, getErr error) bool {
 	if errors.Is(getErr, pebble.ErrNotFound) {
 		return true
 	}
-	msg := getErr.Error()
-	return msg == "not found" || msg == "leveldb: not found" || msg == "pebble: not found"
+	if isGenericNotFoundMessage(getErr.Error()) {
+		return true
+	}
+	return leaf != nil && isGenericNotFoundMessage(leaf.Error())
 }
 
 // WriteTransactionInfosRaw stores a pre-marshalled `corepb.TransactionRet`

@@ -220,7 +220,6 @@ func TestFreezerMigrateV2CooperativeYieldTruncateHeadNoDeadlock(t *testing.T) {
 		if err != nil {
 			t.Fatalf("open freezer: %v", err)
 		}
-		defer f.Close()
 
 		var yieldCount atomic.Int32
 		done := make(chan error, 1)
@@ -247,16 +246,22 @@ func TestFreezerMigrateV2CooperativeYieldTruncateHeadNoDeadlock(t *testing.T) {
 		select {
 		case err := <-done:
 			if err != nil {
+				_ = f.Close()
 				t.Fatalf("MigrateV2 with no-op TruncateHead in Yield failed: %v", err)
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatal("MigrateV2 deadlocked on no-op TruncateHead inside CooperativeYield.Yield")
 		}
 		if yieldCount.Load() == 0 {
+			_ = f.Close()
 			t.Fatal("expected CooperativeYield.Yield to run")
 		}
 		if f.V2Coverage() != 16 {
+			_ = f.Close()
 			t.Fatalf("V2Coverage = %d, want 16", f.V2Coverage())
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
 		}
 	})
 
@@ -265,7 +270,6 @@ func TestFreezerMigrateV2CooperativeYieldTruncateHeadNoDeadlock(t *testing.T) {
 		if err != nil {
 			t.Fatalf("open freezer: %v", err)
 		}
-		defer f.Close()
 
 		var yieldCount atomic.Int32
 		done := make(chan error, 1)
@@ -304,13 +308,86 @@ func TestFreezerMigrateV2CooperativeYieldTruncateHeadNoDeadlock(t *testing.T) {
 		select {
 		case err := <-done:
 			if !errors.Is(err, errV2LayoutChanged) {
+				_ = f.Close()
 				t.Fatalf("MigrateV2 after mutating TruncateHead in Yield err = %v, want %v", err, errV2LayoutChanged)
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatal("MigrateV2 deadlocked on mutating TruncateHead inside CooperativeYield.Yield")
 		}
 		if yieldCount.Load() == 0 {
+			_ = f.Close()
 			t.Fatal("expected CooperativeYield.Yield to run")
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
+
+	t.Run("progressCompleteTruncateHeadNoDeadlock", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("open freezer: %v", err)
+		}
+		auditSeedFreezerV1(t, f, 64)
+
+		var (
+			progressCompleteSeen atomic.Int32
+			truncateErr          error
+		)
+		type migOut struct {
+			res V2MigrationResult
+			err error
+		}
+		done := make(chan migOut, 1)
+		go func() {
+			res, err := f.MigrateV2(V2MigrationOptions{
+				Tables:        []string{"bodies", "tx_infos", "state_roots"},
+				SegmentBlocks: 16,
+				FrameBlocks:   8,
+				Online:        true,
+				KeepV1:        true,
+				Progress: func(p V2MigrationProgress) {
+					if p.Stage == "complete" && p.Segment == 1 {
+						progressCompleteSeen.Add(1)
+						// Shrink V1 head from 64 to 32 (>= V2 coverage 16) inside
+						// the "complete" callback without deadlocking.
+						_, truncateErr = f.TruncateHead(32)
+					}
+				},
+			})
+			done <- migOut{res: res, err: err}
+		}()
+
+		var out migOut
+		select {
+		case out = <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("MigrateV2 deadlocked on TruncateHead inside Progress complete callback")
+		}
+		if out.err != nil {
+			_ = f.Close()
+			t.Fatalf("MigrateV2 with Progress complete TruncateHead failed: %v", out.err)
+		}
+		if progressCompleteSeen.Load() != 1 || truncateErr != nil {
+			_ = f.Close()
+			t.Fatalf("progressCompleteSeen=%d truncateErr=%v, want 1/nil", progressCompleteSeen.Load(), truncateErr)
+		}
+		if out.res.End != 32 || out.res.Head != 32 || f.V2Coverage() != 32 {
+			_ = f.Close()
+			t.Fatalf("post-truncate migration result End=%d Head=%d V2Coverage=%d, want 32/32/32",
+				out.res.End, out.res.Head, f.V2Coverage())
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		reopened, err := NewFreezer(dir, "", false, 2049, auditTableConfigs())
+		if err != nil {
+			t.Fatalf("reopen after Progress complete TruncateHead: %v", err)
+		}
+		defer reopened.Close()
+		if reopened.V2Coverage() != 32 {
+			t.Fatalf("reopened V2Coverage = %d, want 32", reopened.V2Coverage())
 		}
 	})
 }
@@ -1192,21 +1269,24 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 	}
 
 	// Concurrently migrate segments online and expire leading segments while
-	// readers hammer Ancient & AncientRange. Gate seg 3 on startCloseRace, and
-	// wait inside a deterministic PostSeg3Start hook so Close() is guaranteed
-	// to overlap actively executing migrations/expiries (forcing later segments
-	// to observe errClosed).
-	firstExpiryDone := make(chan struct{})
-	var firstExpiryOnce sync.Once
-	startCloseRace := make(chan struct{})
-	seg3Entering := make(chan struct{})
+	// readers hammer Ancient & AncientRange. Signal from inside seg 3's active
+	// Progress("complete") callback (while MigrateV2 still holds v2BuildMu) so
+	// Close() deterministically queues behind the active MigrateV2 and forces
+	// subsequent mutations to observe errClosed.
+	inSeg3Callback := make(chan struct{})
+	resumeSeg3Callback := make(chan struct{})
 	var sawClosedMutation atomic.Bool
 	mutDone := make(chan error, 1)
 	go func() {
 		for seg := uint64(0); seg < 16; seg++ {
+			var progressFn func(V2MigrationProgress)
 			if seg == 3 {
-				<-startCloseRace
-				close(seg3Entering)
+				progressFn = func(p V2MigrationProgress) {
+					if p.Stage == "complete" {
+						close(inSeg3Callback)
+						<-resumeSeg3Callback
+					}
+				}
 			}
 			if _, err := f2.MigrateV2(V2MigrationOptions{
 				Tables:        []string{"bodies", "tx_infos", "state_roots"},
@@ -1214,6 +1294,7 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 				FrameBlocks:   8,
 				MaxSegments:   1,
 				Online:        true,
+				Progress:      progressFn,
 			}); err != nil {
 				if errors.Is(err, errClosed) {
 					sawClosedMutation.Store(true)
@@ -1233,35 +1314,46 @@ func TestFreezerV2OffLockReadsDoNotBlockV2MuLock(t *testing.T) {
 					mutDone <- fmt.Errorf("stress ExpireV2Tail seg %d: %w", seg, err)
 					return
 				}
-				firstExpiryOnce.Do(func() { close(firstExpiryDone) })
 			}
 		}
 		mutDone <- nil
 	}()
 
-	// Wait until at least one ExpireV2Tail has completed, release seg 3..15,
-	// wait for the mutator goroutine to enter seg 3, and immediately invoke Close().
+	// Wait until seg 2 has migrated + expired and seg 3 is actively inside
+	// MigrateV2 holding v2BuildMu; launch Close() so it queues on v2BuildMu,
+	// then resume seg 3 so Close() takes v2BuildMu before remaining segments.
 	var (
 		mutatorJoined bool
 		mErr          error
+		closeErr      error
 	)
 	select {
-	case <-firstExpiryDone:
+	case <-inSeg3Callback:
 		closing.Store(true)
-		close(startCloseRace)
-		<-seg3Entering
+		closeStarted := make(chan struct{})
+		closeErrCh := make(chan error, 1)
+		go func() {
+			close(closeStarted)
+			closeErrCh <- f2.Close()
+		}()
+		<-closeStarted
+		// Yield briefly so Close() enters v2BuildMu.Lock() while seg 3 holds it.
+		for i := 0; i < 8; i++ {
+			runtime.Gosched()
+		}
+		close(resumeSeg3Callback)
+		closeErr = <-closeErrCh
 	case mErr = <-mutDone:
 		mutatorJoined = true
 		closing.Store(true)
-		close(startCloseRace)
+		close(resumeSeg3Callback)
+		closeErr = f2.Close()
 		if mErr != nil {
 			stop.Store(true)
 			wg.Wait()
-			_ = f2.Close()
 			t.Fatalf("mutator failed before Close race: %v", mErr)
 		}
 	}
-	closeErr := f2.Close()
 	if !mutatorJoined {
 		mErr = <-mutDone
 	}
