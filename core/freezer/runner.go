@@ -2218,24 +2218,30 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 				return 0, err
 			}
 			if leftoverBlock || leftoverTxInfos {
-				if leftoverLo == 0 {
-					genBody, bodyErr := r.freezer.Ancient(rawdbAncientBlocks, 0)
-					if bodyErr != nil {
-						if errors.Is(bodyErr, rawdb.ErrNotInAncient) || errors.Is(bodyErr, rawdbfreezer.ErrOutOfBounds) {
-							leftoverLo = 1
-						} else {
-							return 0, fmt.Errorf("freezer: verify ancient genesis block readability before crash-leftover sweep: %w", bodyErr)
-						}
-					} else if len(genBody) == 0 {
-						return 0, errors.New("freezer: ancient genesis block payload is empty before crash-leftover sweep")
-					}
+				verifiedUncached, verifyErr := r.verifyPersistentAncientRange(leftoverLo, leftoverHi+1, rawdbAncientBlocks, rawdbAncientTxInfos)
+				if verifyErr != nil {
+					return 0, fmt.Errorf("freezer: verify persistent ancient rows [%d,%d] before crash-leftover sweep: %w", leftoverLo, leftoverHi, verifyErr)
 				}
-				if leftoverLo == 0 {
-					if _, txErr := r.freezer.Ancient(rawdbAncientTxInfos, 0); txErr != nil {
-						if errors.Is(txErr, rawdb.ErrNotInAncient) || errors.Is(txErr, rawdbfreezer.ErrOutOfBounds) {
-							leftoverLo = 1
-						} else {
-							return 0, fmt.Errorf("freezer: verify ancient genesis tx_infos readability before crash-leftover sweep: %w", txErr)
+				if !verifiedUncached {
+					if leftoverLo == 0 {
+						leftoverLo = 1
+					}
+					for n := leftoverLo; n <= leftoverHi; n++ {
+						body, bodyErr := r.freezer.Ancient(rawdbAncientBlocks, n)
+						if bodyErr != nil {
+							if errors.Is(bodyErr, rawdb.ErrNotInAncient) || errors.Is(bodyErr, rawdbfreezer.ErrOutOfBounds) {
+								continue
+							}
+							return 0, fmt.Errorf("freezer: verify ancient block %d readability before crash-leftover sweep: %w", n, bodyErr)
+						}
+						if len(body) == 0 {
+							return 0, fmt.Errorf("freezer: ancient block %d payload is empty before crash-leftover sweep", n)
+						}
+						if _, txErr := r.freezer.Ancient(rawdbAncientTxInfos, n); txErr != nil {
+							if errors.Is(txErr, rawdb.ErrNotInAncient) || errors.Is(txErr, rawdbfreezer.ErrOutOfBounds) {
+								continue
+							}
+							return 0, fmt.Errorf("freezer: verify ancient tx_infos %d readability before crash-leftover sweep: %w", n, txErr)
 						}
 					}
 				}
@@ -2263,7 +2269,13 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 	var (
 		stageAheadPrecheckedCap uint64
 		hasStageAheadPrechecked bool
+		stageAheadLease         func()
 	)
+	defer func() {
+		if stageAheadLease != nil {
+			stageAheadLease()
+		}
+	}()
 	if r.blockExpiryEnabled() {
 		var freezerTail uint64
 		if store, ok := r.freezer.(BlockExpiryStore); ok {
@@ -2294,7 +2306,7 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 		// prerequisites BEFORE reconcilePendingV2Expiry / expireRetainedAncient
 		// can mutate hot rows or ancient segments.
 		var preflightErr error
-		stageAheadPrecheckedCap, hasStageAheadPrechecked, preflightErr = r.preflightDirectExpiryState(freezeFromN, uint64(solid), finishStage, hasFinishStage)
+		stageAheadPrecheckedCap, hasStageAheadPrechecked, stageAheadLease, preflightErr = r.preflightDirectExpiryState(freezeFromN, uint64(solid), finishStage, hasFinishStage)
 		if preflightErr != nil {
 			r.blockExpiryErrors.Add(1)
 			return 0, preflightErr
@@ -2400,6 +2412,10 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 	directLayout = directLayout && directAppender.CanAppendV2Direct(freezeFromN)
 	if directLayout {
 		expired, handled, expErr := r.reconcileStageAheadDirectExpiryWithPrecheck(freezeFromN, uint64(solid), finishStage, hasFinishStage, stageAheadPrecheckedCap, hasStageAheadPrechecked)
+		if stageAheadLease != nil {
+			stageAheadLease()
+			stageAheadLease = nil
+		}
 		if expErr != nil {
 			if !errors.Is(expErr, errRunnerStopping) {
 				r.blockExpiryErrors.Add(1)
@@ -2409,6 +2425,9 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 		if handled {
 			return expired, nil
 		}
+	} else if stageAheadLease != nil {
+		stageAheadLease()
+		stageAheadLease = nil
 	}
 	syncActive := r.cfg.SyncActive != nil && r.cfg.SyncActive()
 	txIndexSyncDeferred := false
@@ -2445,6 +2464,9 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 	}
 	var directLease *directV2Lease
 	if directV2 {
+		if err := rawdbfreezer.ValidateV2SegmentDimensions(freezeFromN, r.cfg.V2SegmentBlocks, r.cfg.V2FrameBlocks); err != nil {
+			return 0, fmt.Errorf("freezer: invalid direct V2 segment dimensions: %w", err)
+		}
 		if freezeFromN%r.cfg.V2SegmentBlocks != 0 {
 			return 0, fmt.Errorf("freezer: direct V2 head %d is not aligned to V2SegmentBlocks %d", freezeFromN, r.cfg.V2SegmentBlocks)
 		}
@@ -2460,7 +2482,8 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 				return 0, expTargetErr
 			}
 			if capExclusive <= expireTarget {
-				if eligErr := r.checkCanAdvanceExpiredV2Range(freezeFromN, capExclusive); eligErr != nil {
+				releaseExpiryLease, eligErr := r.checkCanAdvanceExpiredV2RangeWithLease(freezeFromN, capExclusive)
+				if eligErr != nil {
 					if errors.Is(eligErr, rawdbfreezer.ErrUnresolvedV2Publication) {
 						log.Warn("Deferring direct hot expiry until unresolved V2 publication is recovered", "from", freezeFromN, "to", capExclusive, "err", eligErr)
 					} else {
@@ -2468,6 +2491,7 @@ func (r *Runner) OnePass() (frozen uint64, err error) {
 						return 0, eligErr
 					}
 				} else {
+					defer releaseExpiryLease()
 					expired, expErr := r.expireDirectHotSegmentChecked(freezeFromN, capExclusive, true)
 					if expErr != nil && !errors.Is(expErr, errRunnerStopping) {
 						r.blockExpiryErrors.Add(1)
@@ -2795,6 +2819,9 @@ func (r *Runner) appendDirectV2Segment(ctx context.Context, appender V2DirectApp
 func (r *Runner) appendDirectV2SegmentWithWorkers(ctx context.Context, appender V2DirectAppender, start, end uint64, externalizeReceiptLogs, buildTransactionIndex bool, workers int, cooperative ...*rawdbfreezer.V2CooperativeYield) ([]tcommon.Hash, error) {
 	if appender == nil || end <= start {
 		return nil, errors.New("freezer: invalid direct V2 segment")
+	}
+	if err := rawdbfreezer.ValidateV2SegmentDimensions(start, end-start, r.cfg.V2FrameBlocks); err != nil {
+		return nil, fmt.Errorf("freezer: invalid direct V2 segment dimensions: %w", err)
 	}
 	if ctx == nil {
 		ctx = r.pauseCtx
@@ -3347,6 +3374,10 @@ func (r *Runner) pruneFrozenStateRoots(upTo uint64) error {
 	if limit := r.cfg.BatchBlocks; limit > 0 && end-start+1 > limit {
 		end = start + limit - 1
 	}
+	verifiedUncached, verifyErr := r.verifyPersistentAncientRange(start, end+1, rawdb.AncientStateRootsTable)
+	if verifyErr != nil {
+		return fmt.Errorf("freezer: verify persistent ancient state roots [%d,%d]: %w", start, end, verifyErr)
+	}
 	hashes := make([]tcommon.Hash, 0, end-start+1)
 	for number := start; ; number++ {
 		// No mutation occurs until the complete hash slice is validated, so an
@@ -3354,12 +3385,21 @@ func (r *Runner) pruneFrozenStateRoots(upTo uint64) error {
 		if err := r.checkStopping(); err != nil {
 			return err
 		}
-		hasRoot, err := r.freezer.HasAncient(rawdb.AncientStateRootsTable, number)
-		if err != nil {
-			return fmt.Errorf("freezer: check ancient state root %d: %w", number, err)
-		}
-		if !hasRoot {
-			return fmt.Errorf("freezer: ancient state root %d is missing below ChainFreezer stage", number)
+		if verifiedUncached {
+			hasRoot, err := r.freezer.HasAncient(rawdb.AncientStateRootsTable, number)
+			if err != nil {
+				return fmt.Errorf("freezer: check ancient state root %d: %w", number, err)
+			}
+			if !hasRoot {
+				return fmt.Errorf("freezer: ancient state root %d is missing below ChainFreezer stage", number)
+			}
+		} else {
+			if _, err := r.freezer.Ancient(rawdb.AncientStateRootsTable, number); err != nil {
+				if errors.Is(err, rawdb.ErrNotInAncient) || errors.Is(err, rawdbfreezer.ErrOutOfBounds) {
+					return fmt.Errorf("freezer: ancient state root %d is missing below ChainFreezer stage", number)
+				}
+				return fmt.Errorf("freezer: read ancient state root %d before prune: %w", number, err)
+			}
 		}
 		blockHash, ok, err := r.chain.ReadBlockHashByNumberStrict(number)
 		if err != nil {

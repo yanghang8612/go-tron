@@ -299,14 +299,30 @@ func readV2TailState(base string) (v2TailState, bool, error) {
 	return state, true, nil
 }
 
-const v2MaxFrameCount uint64 = 1 << 24
+const (
+	v2MaxFrameCount   uint64 = 1 << 24
+	v2MaxFrameRecords uint32 = 1 << 20
+)
+
+var v2SegmentTempCreateCount atomic.Uint64
+
+// ValidateV2SegmentDimensions validates V2 segment dimensions before any caller
+// allocates per-block buffers or temporary segment files.
+func ValidateV2SegmentDimensions(start, count uint64, frameBlocks uint32) error {
+	_, err := v2ValidatedFrameCount(start, count, frameBlocks)
+	return err
+}
 
 // v2ValidatedFrameCount computes ceil(count / frameBlocks) using overflow-safe
 // uint64 arithmetic and enforces the shared reader/writer segment dimensional
-// limits (non-empty, start+count <= MaxUint64, frameCount <= 1<<24).
+// limits (non-empty, start+count <= MaxUint64, frameBlocks <= 1<<20,
+// frameCount <= 1<<24).
 func v2ValidatedFrameCount(start, count uint64, frameBlocks uint32) (uint64, error) {
 	if count == 0 || frameBlocks == 0 {
 		return 0, errors.New("ancient V2: empty segment dimensions")
+	}
+	if frameBlocks > v2MaxFrameRecords {
+		return 0, fmt.Errorf("ancient V2: frame blocks %d exceeds maximum %d", frameBlocks, v2MaxFrameRecords)
 	}
 	if count > math.MaxUint64-start {
 		return 0, fmt.Errorf("ancient V2: segment range overflow start=%d count=%d", start, count)
@@ -319,14 +335,31 @@ func v2ValidatedFrameCount(start, count uint64, frameBlocks uint32) (uint64, err
 	return frameCount, nil
 }
 
-// validateV2FrameLimits enforces identical compressed and uncompressed frame
-// size caps across segment opening, reclamation verification, and live reads.
+// v2CheckCompressedSpan verifies [compressedStart, compressedStart+compressedLen)
+// fits within fileSize using subtraction-based arithmetic that cannot wrap uint64.
+func v2CheckCompressedSpan(compressedStart, compressedLen, fileSize uint64) error {
+	if compressedStart > fileSize || compressedLen > fileSize-compressedStart {
+		return fmt.Errorf("ancient V2 compressed span [%d,+%d) exceeds file size %d", compressedStart, compressedLen, fileSize)
+	}
+	return nil
+}
+
+// validateV2FrameLimits enforces identical compressed, uncompressed, and
+// per-frame record-count limits across segment opening, reclamation
+// verification, and live reads. Because every V2 record carries at least a
+// 1-byte uvarint length prefix, frame.records can never exceed uncompressedLen.
 func validateV2FrameLimits(path string, frame v2FrameEntry) error {
+	if frame.records == 0 || frame.records > v2MaxFrameRecords {
+		return fmt.Errorf("ancient V2 invalid record count %d in %s", frame.records, path)
+	}
 	if frame.compressedLen > v2MaxCompressedBytes ||
 		frame.uncompressedLen > v2MaxFrameBytes ||
 		frame.compressedLen > uint64(^uint(0)>>1) ||
 		frame.uncompressedLen > uint64(^uint(0)>>1) {
 		return fmt.Errorf("ancient V2 frame too large in %s", path)
+	}
+	if uint64(frame.records) > frame.uncompressedLen {
+		return fmt.Errorf("ancient V2 frame record count %d exceeds uncompressed length %d in %s", frame.records, frame.uncompressedLen, path)
 	}
 	return nil
 }
@@ -376,6 +409,9 @@ func validateV2ManifestIdentity(fileName string, m v2Manifest) (uint64, error) {
 			continue
 		}
 		if kind == "tx_infos" && segName == wantRewrittenTx {
+			if !m.TxInfoIDsCompacted {
+				return 0, fmt.Errorf("ancient V2 manifest [%d,%d) references rewritten tx_infos segment %q with tx_info_ids_compacted=false", m.Start, end, segName)
+			}
 			continue
 		}
 		return 0, fmt.Errorf("ancient V2 manifest [%d,%d) table %s references non-canonical segment %q (want %q)", m.Start, end, kind, segName, wantSeg)
@@ -1207,6 +1243,9 @@ func decodeV2Frame(segment *v2SegmentReader, frameIndex int, decoder *zstd.Decod
 	if uint64(len(decoded)) != frame.uncompressedLen {
 		return nil, fmt.Errorf("ancient V2 decoded length %d, want %d", len(decoded), frame.uncompressedLen)
 	}
+	if frame.records == 0 || frame.records > v2MaxFrameRecords || uint64(frame.records) > uint64(len(decoded)) {
+		return nil, fmt.Errorf("ancient V2 frame record count %d invalid for decoded length %d in %s frame %d", frame.records, len(decoded), segment.path, frameIndex)
+	}
 	records := make([]v2RecordBounds, 0, frame.records)
 	remaining := decoded
 	consumedBytes := 0
@@ -1289,6 +1328,13 @@ func (s *v2Store) size(kind string) uint64 {
 
 func openV2Segment(path, kind string) (*v2SegmentReader, error) {
 	v2OpenSegmentCount.Add(1)
+	lstatInfo, exists, err := lstatRegularFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrNotExist}
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -1296,6 +1342,13 @@ func openV2Segment(path, kind string) (*v2SegmentReader, error) {
 	fail := func(err error) (*v2SegmentReader, error) {
 		file.Close()
 		return nil, err
+	}
+	openInfo, err := file.Stat()
+	if err != nil {
+		return fail(err)
+	}
+	if !os.SameFile(lstatInfo, openInfo) {
+		return fail(fmt.Errorf("ancient V2 segment %s changed identity during open", path))
 	}
 	header := make([]byte, v2HeaderSize)
 	if _, err := io.ReadFull(file, header); err != nil {
@@ -1399,8 +1452,11 @@ func openV2Segment(path, kind string) (*v2SegmentReader, error) {
 		if err := validateV2FrameLimits(path, frame); err != nil {
 			return fail(err)
 		}
-		if frame.firstRecord != expectedRecord || frame.records == 0 || frame.records > frameBlocks || (i < len(reader.frames)-1 && frame.records != frameBlocks) || frame.compressedStart != expectedData || frame.compressedStart > fileSize || frame.compressedLen > fileSize-frame.compressedStart {
+		if frame.firstRecord != expectedRecord || frame.records > frameBlocks || (i < len(reader.frames)-1 && frame.records != frameBlocks) || frame.compressedStart != expectedData {
 			return fail(fmt.Errorf("invalid ancient V2 frame %d in %s", i, path))
+		}
+		if err := v2CheckCompressedSpan(frame.compressedStart, frame.compressedLen, fileSize); err != nil {
+			return fail(fmt.Errorf("invalid ancient V2 frame %d in %s: %w", i, path, err))
 		}
 		expectedRecord += uint64(frame.records)
 		expectedData += frame.compressedLen
@@ -1481,6 +1537,7 @@ func writeV2SegmentProfileWithCheckpoint(path string, start, count uint64, frame
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
+	v2SegmentTempCreateCount.Add(1)
 	file, err := os.CreateTemp(filepath.Dir(path), ".v2-segment-*.tmp")
 	if err != nil {
 		return err
@@ -1879,6 +1936,10 @@ func publishV2ManifestWithRenamed(base string, manifest v2Manifest) (renamed boo
 // and exact record-boundary framing) so no unreadable or corrupt segment can
 // ever pass V1 reclamation or restart cleanup.
 func verifyV2SegmentFileIntegrity(path, kind string, wantStart, wantCount uint64, wantFrameBlocks uint32) error {
+	return verifyV2SegmentFileIntegrityChecked(path, kind, wantStart, wantCount, wantFrameBlocks, false)
+}
+
+func verifyV2SegmentFileIntegrityChecked(path, kind string, wantStart, wantCount uint64, wantFrameBlocks uint32, requireNonEmptyRecordZero bool) error {
 	reader, err := openV2Segment(path, kind)
 	if err != nil {
 		return err
@@ -1915,6 +1976,9 @@ func verifyV2SegmentFileIntegrity(path, kind string, wantStart, wantCount uint64
 		}
 		if uint32(len(decoded.records)) != frame.records {
 			return fmt.Errorf("ancient V2 segment %s frame %d decoded %d records, want %d", path, i, len(decoded.records), frame.records)
+		}
+		if requireNonEmptyRecordZero && i == 0 && (len(decoded.records) == 0 || decoded.records[0].end == decoded.records[0].start) {
+			return fmt.Errorf("ancient V2 segment %s record 0 payload is empty", path)
 		}
 	}
 	return nil
@@ -2132,9 +2196,57 @@ func maxV2ManifestCoverageOnDisk(ancientDir string) (uint64, error) {
 	return maxCoverage, nil
 }
 
+// verifyAndRemoveSupersededTxInfoFile verifies regular-file identity (no
+// symlink or hardlink aliasing to oldName), full compressed-payload integrity
+// of the replacement newName, and directory durability barriers BEFORE
+// unlinking the superseded legacy tx_infos file oldName (R23-P1-1).
+func verifyAndRemoveSupersededTxInfoFile(base string, start, count uint64, frameBlocks uint32, oldName, newName string) (bool, error) {
+	if oldName == "" || oldName == newName {
+		return false, nil
+	}
+	expectedLegacy := v2SegmentName(start, count)
+	if oldName != expectedLegacy {
+		return false, fmt.Errorf("refuse to unlink non-legacy tx_infos file %q (want %q)", oldName, expectedLegacy)
+	}
+	txDir := filepath.Join(base, "tx_infos")
+	oldPath := filepath.Join(txDir, oldName)
+	oldInfo, err := os.Lstat(oldPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("stat superseded ancient V2 tx_infos segment %s: %w", oldPath, err)
+	}
+	newPath := filepath.Join(txDir, newName)
+	newInfo, exists, err := lstatRegularFile(newPath)
+	if err != nil {
+		return false, fmt.Errorf("verify replacement ancient V2 tx_infos segment %s: %w", newPath, err)
+	}
+	if !exists {
+		return false, fmt.Errorf("replacement ancient V2 tx_infos segment %s missing: %w", newPath, os.ErrNotExist)
+	}
+	if os.SameFile(newInfo, oldInfo) {
+		return false, fmt.Errorf("replacement ancient V2 tx_infos segment %s aliases legacy file %s", newPath, oldPath)
+	}
+	if err := verifyV2SegmentFileIntegrity(newPath, "tx_infos", start, count, frameBlocks); err != nil {
+		return false, fmt.Errorf("verify replacement ancient V2 tx_infos segment %s before legacy unlink: %w", newPath, err)
+	}
+	if err := syncRewrittenTxInfoDirs(base); err != nil {
+		return false, err
+	}
+	if err := os.Remove(oldPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("remove superseded ancient V2 tx_infos segment %s: %w", oldPath, err)
+	}
+	return true, nil
+}
+
 // cleanupSupersededTxInfoFiles removes any unreferenced legacy tx_infos
 // segment file left behind by a crash between manifest replacement and legacy
-// unlink after writable startup has verified and synced the active replacement.
+// unlink ONLY after verifying regular-file identity, non-aliasing, and full
+// compressed-payload integrity of the active replacement segment (R23-P1-1).
 func cleanupSupersededTxInfoFiles(base string, store *v2Store) (int, error) {
 	if store == nil {
 		return 0, nil
@@ -2151,14 +2263,13 @@ func cleanupSupersededTxInfoFiles(base string, store *v2Store) (int, error) {
 		if activeName == legacyName {
 			continue
 		}
-		legacyPath := filepath.Join(txDir, legacyName)
-		if err := os.Remove(legacyPath); err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				return removed, fmt.Errorf("remove superseded ancient V2 tx_infos segment %s: %w", legacyPath, err)
-			}
-			continue
+		ok, err := verifyAndRemoveSupersededTxInfoFile(base, seg.start, seg.count, seg.frameBlocks, legacyName, activeName)
+		if err != nil {
+			return removed, err
 		}
-		removed++
+		if ok {
+			removed++
+		}
 	}
 	if removed > 0 {
 		if err := v2ReconcileSyncDir(txDir); err != nil {
@@ -2166,6 +2277,84 @@ func cleanupSupersededTxInfoFiles(base string, store *v2Store) (int, error) {
 		}
 	}
 	return removed, nil
+}
+
+// AcquireV2ExpiryLeaseOnDisk acquires an expiry-transaction publication fence
+// on the live writable *Freezer owning ancientDir so concurrent rewrites or
+// migrations cannot publish between eligibility verification and raw expiry
+// (R23-P2-3).
+func AcquireV2ExpiryLeaseOnDisk(ancientDir string) (func(), error) {
+	if err := CheckAncientDatadirWritableLock(ancientDir); err != nil {
+		return nil, err
+	}
+	live := lookupOpenWritableFreezer(ancientDir)
+	if live == nil {
+		return nil, fmt.Errorf("ancient datadir %q has no active writable freezer instance: %w", filepath.Clean(ancientDir), errReadOnly)
+	}
+	return live.AcquireV2ExpiryLease()
+}
+
+// VerifyPersistentRangeOnDisk verifies uncached persistent readability for
+// every retained block in [from, to) across tables on ancientDir (delegating to
+// the live writable *Freezer when open in-process, or verifying on-disk V2
+// segments read-only otherwise).
+func VerifyPersistentRangeOnDisk(ancientDir string, from, to uint64, tables ...string) error {
+	if to <= from || len(tables) == 0 {
+		return nil
+	}
+	if live := lookupOpenWritableFreezer(ancientDir); live != nil && !live.closed.Load() {
+		return live.VerifyPersistentRange(from, to, tables...)
+	}
+	store, err := openV2Store(ancientDir)
+	if err != nil {
+		return fmt.Errorf("open ancient V2 store for persistent verification: %w", err)
+	}
+	defer store.Close()
+	if store == nil || store.coverage == 0 {
+		return nil
+	}
+	effFrom := from
+	if effFrom < store.tail {
+		effFrom = store.tail
+	}
+	effTo := to
+	if effTo > store.coverage {
+		effTo = store.coverage
+	}
+	if effTo <= effFrom {
+		return nil
+	}
+	for _, kind := range tables {
+		segs := store.segments[kind]
+		idx := sort.Search(len(segs), func(i int) bool {
+			s := segs[i]
+			if s.count > math.MaxUint64-s.start {
+				return true
+			}
+			return s.start+s.count > effFrom
+		})
+		covered := effFrom
+		for i := idx; i < len(segs); i++ {
+			seg := segs[i]
+			if seg.start >= effTo {
+				break
+			}
+			if seg.start > covered {
+				return fmt.Errorf("ancient V2 table %s missing segment covering [%d,%d)", kind, covered, seg.start)
+			}
+			reqNonEmptyZero := kind == "bodies" && from == 0 && seg.start == 0
+			if err := verifyV2SegmentFileIntegrityChecked(seg.path, kind, seg.start, seg.count, seg.frameBlocks, reqNonEmptyZero); err != nil {
+				return err
+			}
+			if seg.start+seg.count > covered {
+				covered = seg.start + seg.count
+			}
+		}
+		if covered < effTo {
+			return fmt.Errorf("ancient V2 table %s coverage %d falls short of verification target %d", kind, covered, effTo)
+		}
+	}
+	return nil
 }
 
 // CheckAncientDatadirWritableLock verifies that ancientDir holds a live
@@ -2284,7 +2473,7 @@ func CheckRetainedV2ExpiryOnDisk(ancientDir string, installedCov, installedTail,
 	if diskCov < installedCov {
 		return false, fmt.Errorf("cannot expire V2 tail while persisted V2 coverage %d is below installed %d: %w", diskCov, installedCov, ErrUnresolvedV2Publication)
 	}
-	if err := live.verifyLiveManifestStateAgainstDisk(activeManifests, installedTail, installedCov); err != nil {
+	if err := live.verifyLiveManifestStateAgainstDisk(activeManifests, installedTail, installedCov, v2DirectRetryContext{}); err != nil {
 		return false, err
 	}
 	if diskTail > installedTail {
@@ -2367,15 +2556,22 @@ func CheckDirectV2ExpiryOnDiskState(ancientDir string, installedCov, installedTa
 	if maxManifestCov > installedCov {
 		return false, fmt.Errorf("ancient V2: cannot advance expired range [%d,%d) while %w exists through %d (installed %d)", from, to, ErrUnresolvedV2Publication, maxManifestCov, installedCov)
 	}
-	if err := live.verifyLiveManifestStateAgainstDisk(activeManifests, installedTail, installedCov); err != nil {
-		return false, err
-	}
 	tailState, hasTail, err := readV2TailState(base)
 	if err != nil {
 		return false, err
 	}
 	if installedTail > 0 && !hasTail {
 		return false, fmt.Errorf("ancient V2: missing persisted tail state for installed tail %d: %w", installedTail, ErrUnresolvedV2Publication)
+	}
+	if err := live.verifyLiveManifestStateAgainstDisk(activeManifests, installedTail, installedCov, v2DirectRetryContext{
+		allowExactDirectRetry: true,
+		retryFrom:             from,
+		retryTo:               to,
+		hasDiskTail:           hasTail,
+		diskTail:              tailState.Tail,
+		diskHead:              tailState.Head,
+	}); err != nil {
+		return false, err
 	}
 	diskCov := maxManifestCov
 	if hasTail && tailState.Head > diskCov {

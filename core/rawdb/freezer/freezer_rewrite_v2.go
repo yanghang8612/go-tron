@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -63,6 +62,11 @@ type V2TxInfoRewriteResult struct {
 // the node so no process holds the manifest or segment files open.
 func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2TxInfoRewriteResult, error) {
 	var result V2TxInfoRewriteResult
+	endRewritePub, err := f.beginV2RewritePublication()
+	if err != nil {
+		return result, err
+	}
+	defer endRewritePub()
 	f.v2BuildMu.Lock()
 	defer f.v2BuildMu.Unlock()
 	f.v2Migrate.Lock()
@@ -120,7 +124,7 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 			return result, fmt.Errorf("ancient V2 tx_infos rewrite: %w tail %d conflicts with live tail %d", ErrUnresolvedV2Publication, diskTail, installedTail)
 		}
 	}
-	if f.v2RewriteManifestsSyncPending {
+	if f.v2RewriteManifestsSyncPending.Load() {
 		if err := f.withRecoveryCheckReadLock(false, func() error {
 			return f.flushPendingRewriteManifestsDirSync(base)
 		}); err != nil {
@@ -197,6 +201,17 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 						gotTail, gotCov := newStore.tail, newStore.coverage
 						_ = newStore.Close()
 						return fmt.Errorf("reload rewritten ancient V2 segment %d: store bounds [%d,%d) differ from installed [%d,%d)", manifest.Start, gotTail, gotCov, installedTail, installedCov)
+					}
+					if !v2StoreSegmentMatchesFile(newStore, "tx_infos", manifest.Start, manifest.Count, manifest.FrameBlocks, oldName) {
+						_ = newStore.Close()
+						return fmt.Errorf("reload rewritten ancient V2 segment %d: reopened store did not select expected tx_infos file %q", manifest.Start, oldName)
+					}
+					if oldName != v2SegmentName(manifest.Start, manifest.Count) {
+						replacementPath := filepath.Join(base, "tx_infos", oldName)
+						if err := verifyV2SegmentFileIntegrity(replacementPath, "tx_infos", manifest.Start, manifest.Count, manifest.FrameBlocks); err != nil {
+							_ = newStore.Close()
+							return fmt.Errorf("verify rewritten ancient V2 tx_infos segment %d before install: %w", manifest.Start, err)
+						}
 					}
 					f.replaceV2Store(newStore)
 					if active, _, _ := f.getPendingTailAdvance(); !active && f.v2DurableCoverage.Load() <= installedCov {
@@ -294,16 +309,16 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 				if err := checkPersistedTailConsistent(); err != nil {
 					return err
 				}
-				f.v2RewriteManifestsSyncPending = true
+				f.v2RewriteManifestsSyncPending.Store(true)
 				renamed, err := publishV2ManifestWithRenamed(base, manifest)
 				if err != nil {
 					f.v2OrphanTempsDirty.Store(true)
 					if !renamed {
-						f.v2RewriteManifestsSyncPending = false
+						f.v2RewriteManifestsSyncPending.Store(false)
 					}
 					return err
 				}
-				f.v2RewriteManifestsSyncPending = false
+				f.v2RewriteManifestsSyncPending.Store(false)
 				return nil
 			}); err != nil {
 				return result, fmt.Errorf("publish audited V2 manifest %d: %w", manifest.Start, err)
@@ -320,7 +335,10 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 			continue
 		}
 
-		newName := strings.TrimSuffix(v2SegmentName(manifest.Start, manifest.Count), ".gtv2") + "-txidless.gtv2"
+		newName := v2RewrittenTxInfoSegmentName(manifest.Start, manifest.Count)
+		if newName == oldName || f.v2SegmentMatchesFile("tx_infos", manifest.Start, newName) {
+			return result, fmt.Errorf("rewrite ancient V2 tx_infos segment %d: candidate path %q aliases currently selected segment %q", manifest.Start, newName, oldName)
+		}
 		newPath := filepath.Join(base, "tx_infos", newName)
 		err = func() error {
 			lastProgress := time.Now()
@@ -357,12 +375,16 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 		}()
 		if err != nil {
 			f.v2OrphanTempsDirty.Store(true)
-			_ = os.Remove(newPath)
+			if newName != oldName {
+				_ = os.Remove(newPath)
+			}
 			return result, fmt.Errorf("rewrite ancient V2 tx_infos segment %d: %w", manifest.Start, err)
 		}
 		if options.BeforePublish != nil {
 			if err := options.BeforePublish(); err != nil {
-				_ = os.Remove(newPath)
+				if newName != oldName {
+					_ = os.Remove(newPath)
+				}
 				return result, fmt.Errorf("prepare rewritten ancient V2 manifest %d: %w", manifest.Start, err)
 			}
 		}
@@ -379,13 +401,15 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 			wasPending := f.hasUnresolvedV2Publication()
 			wasPendingRewrite := f.hasPendingManifestRewrite()
 			f.setPendingManifestRewrite()
-			f.v2RewriteManifestsSyncPending = true
+			f.v2RewriteManifestsSyncPending.Store(true)
 			renamed, err := publishV2ManifestWithRenamed(base, manifest)
 			if err != nil {
 				f.v2OrphanTempsDirty.Store(true)
 				if !renamed {
-					f.v2RewriteManifestsSyncPending = false
-					_ = os.Remove(newPath)
+					f.v2RewriteManifestsSyncPending.Store(false)
+					if newName != oldName {
+						_ = os.Remove(newPath)
+					}
 					if !wasPending {
 						if active, _, _ := f.getPendingTailAdvance(); !active && f.v2DurableCoverage.Load() <= installedCov {
 							f.clearPendingV2Publication()
@@ -398,7 +422,7 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 				}
 				return fmt.Errorf("publish rewritten ancient V2 manifest %d: %w", manifest.Start, err)
 			}
-			f.v2RewriteManifestsSyncPending = false
+			f.v2RewriteManifestsSyncPending.Store(false)
 			newStore, err := openV2Store(f.datadir)
 			if err != nil {
 				return fmt.Errorf("reload rewritten ancient V2 segment %d: %w", manifest.Start, err)
@@ -412,12 +436,20 @@ func (f *Freezer) RewriteV2TransactionInfos(options V2TxInfoRewriteOptions) (V2T
 				_ = newStore.Close()
 				return fmt.Errorf("reload rewritten ancient V2 segment %d: store bounds [%d,%d) differ from installed [%d,%d)", manifest.Start, gotTail, gotCov, installedTail, installedCov)
 			}
+			if !v2StoreSegmentMatchesFile(newStore, "tx_infos", manifest.Start, manifest.Count, manifest.FrameBlocks, newName) {
+				_ = newStore.Close()
+				return fmt.Errorf("reload rewritten ancient V2 segment %d: reopened store did not select expected tx_infos file %q", manifest.Start, newName)
+			}
+			if err := verifyV2SegmentFileIntegrity(newPath, "tx_infos", manifest.Start, manifest.Count, manifest.FrameBlocks); err != nil {
+				_ = newStore.Close()
+				return fmt.Errorf("verify rewritten ancient V2 tx_infos segment %d before install: %w", manifest.Start, err)
+			}
 			f.replaceV2Store(newStore)
 			if active, _, _ := f.getPendingTailAdvance(); !active && f.v2DurableCoverage.Load() <= installedCov {
 				f.clearPendingV2Publication()
 			}
 			if oldName != newName {
-				return f.removeSupersededTxInfoFile(base, oldName, newName)
+				return f.removeSupersededTxInfoFile(base, manifest, oldName, newName)
 			}
 			return nil
 		}); err != nil {
@@ -502,8 +534,20 @@ func syncRewrittenTxInfoDirs(base string) error {
 	return nil
 }
 
+func v2StoreSegmentMatchesFile(store *v2Store, kind string, start, count uint64, frameBlocks uint32, fileName string) bool {
+	if store == nil {
+		return false
+	}
+	for _, seg := range store.segments[kind] {
+		if seg.start == start {
+			return seg.count == count && seg.frameBlocks == frameBlocks && filepath.Base(seg.path) == fileName
+		}
+	}
+	return false
+}
+
 func (f *Freezer) flushPendingRewriteManifestsDirSync(base string) error {
-	if !f.v2RewriteManifestsSyncPending {
+	if !f.v2RewriteManifestsSyncPending.Load() {
 		return nil
 	}
 	manifestsDir := filepath.Join(base, "manifests")
@@ -513,7 +557,7 @@ func (f *Freezer) flushPendingRewriteManifestsDirSync(base string) error {
 	if err := v2ReconcileSyncDir(manifestsDir); err != nil {
 		return fmt.Errorf("sync ancient V2 manifests directory: %w", err)
 	}
-	f.v2RewriteManifestsSyncPending = false
+	f.v2RewriteManifestsSyncPending.Store(false)
 	return nil
 }
 
@@ -531,27 +575,19 @@ func (f *Freezer) flushPendingRewriteTxInfoDirSync(base string) error {
 
 func (f *Freezer) removeSupersededTxInfoSegment(base string, manifest v2Manifest, current string) error {
 	legacy := v2SegmentName(manifest.Start, manifest.Count)
-	return f.removeSupersededTxInfoFile(base, legacy, current)
+	return f.removeSupersededTxInfoFile(base, manifest, legacy, current)
 }
 
-func (f *Freezer) removeSupersededTxInfoFile(base, legacy, current string) error {
+func (f *Freezer) removeSupersededTxInfoFile(base string, manifest v2Manifest, legacy, current string) error {
 	if legacy == "" || legacy == current {
 		return nil
 	}
-	txInfosDir := filepath.Join(base, "tx_infos")
-	legacyPath := filepath.Join(txInfosDir, legacy)
-	if _, err := os.Stat(legacyPath); errors.Is(err, os.ErrNotExist) {
-		return f.flushPendingRewriteTxInfoDirSync(base)
-	} else if err != nil {
-		return fmt.Errorf("stat superseded ancient V2 tx_infos segment %s: %w", legacyPath, err)
-	}
-	// Ensure both the replacement segment's directory and the updated manifest
-	// directory are durably synced before unlinking the superseded legacy file.
-	if err := syncRewrittenTxInfoDirs(base); err != nil {
+	removed, err := verifyAndRemoveSupersededTxInfoFile(base, manifest.Start, manifest.Count, manifest.FrameBlocks, legacy, current)
+	if err != nil {
 		return err
 	}
-	if err := os.Remove(legacyPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove superseded ancient V2 tx_infos segment %s: %w", legacyPath, err)
+	if !removed {
+		return f.flushPendingRewriteTxInfoDirSync(base)
 	}
 	f.v2RewriteTxInfoSyncPending = true
 	return f.flushPendingRewriteTxInfoDirSync(base)

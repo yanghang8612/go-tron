@@ -132,10 +132,12 @@ type freezerTable struct {
 	uncommitted uint64            // Count of items written without flushing to file
 	lastSync    time.Time         // Timestamp when the last sync was performed
 
-	headBytes  int64          // Number of bytes written to the head file
-	readMeter  *metrics.Meter // Meter for measuring the effective amount of data read
-	writeMeter *metrics.Meter // Meter for measuring the effective amount of data written
-	sizeGauge  *metrics.Gauge // Gauge for tracking the combined size of all freezer tables
+	headBytes        int64             // Number of bytes written to the head file
+	frozenShardSizes map[uint32]uint64 // Cached byte lengths of immutable shards in [tailId, headId)
+	frozenShardBytes uint64            // Exact running sum of frozenShardSizes
+	readMeter        *metrics.Meter    // Meter for measuring the effective amount of data read
+	writeMeter       *metrics.Meter    // Meter for measuring the effective amount of data written
+	sizeGauge        *metrics.Gauge    // Gauge for tracking the combined size of all freezer tables
 
 	logger gtronlog.Module // Contextual module logger with table name embedded
 	lock   sync.RWMutex    // Mutex protecting the data file descriptors
@@ -1167,14 +1169,56 @@ func (t *freezerTable) checkIndexItems(a, b indexEntry) error {
 // since it assumes that it doesn't have to bother with locking
 // The rationale for doing preopen is to not have to do it from within Retrieve, thus not needing to ever
 // obtain a write-lock within Retrieve.
+func (t *freezerTable) recordFrozenShardSize(id uint32, sz uint64) {
+	if t.frozenShardSizes == nil {
+		t.frozenShardSizes = make(map[uint32]uint64)
+	}
+	if prev, ok := t.frozenShardSizes[id]; ok {
+		if t.frozenShardBytes >= prev {
+			t.frozenShardBytes -= prev
+		} else {
+			t.frozenShardBytes = 0
+		}
+	}
+	t.frozenShardSizes[id] = sz
+	t.frozenShardBytes += sz
+}
+
+func (t *freezerTable) dropFrozenShardSize(id uint32) {
+	if t.frozenShardSizes == nil {
+		return
+	}
+	if prev, ok := t.frozenShardSizes[id]; ok {
+		if t.frozenShardBytes >= prev {
+			t.frozenShardBytes -= prev
+		} else {
+			t.frozenShardBytes = 0
+		}
+		delete(t.frozenShardSizes, id)
+	}
+}
+
 func (t *freezerTable) preopen() (err error) {
 	// The repair might have already opened (some) files
 	t.releaseFilesAfter(0, false)
+	t.frozenShardSizes = make(map[uint32]uint64)
+	t.frozenShardBytes = 0
 
-	// Open all except head in RDONLY
+	// Open all except head in RDONLY and seed incremental shard-size accounting
+	// once so ordinary sizeNolock() and pruneTailFiles() remain O(1).
 	for i := t.tailId; i < t.headId; i++ {
-		if _, err = t.openFile(i, openFreezerFileForReadOnly); err != nil {
-			return err
+		f, openErr := t.openFile(i, openFreezerFileForReadOnly)
+		if openErr != nil {
+			return openErr
+		}
+		st, statErr := f.Stat()
+		if statErr != nil {
+			return statErr
+		}
+		if st.Size() > 0 {
+			t.recordFrozenShardSize(i, uint64(st.Size()))
+		} else {
+			t.recordFrozenShardSize(i, 0)
 		}
 	}
 	if t.readonly {
@@ -1188,8 +1232,9 @@ func (t *freezerTable) preopen() (err error) {
 
 // prepareTruncateHead validates strictly without mutating index, metadata, or
 // data files that truncating this table back to items can reach a regular,
-// non-shortened target data shard (and settles any pending tail dir sync).
-// Called across every table before TruncateHead mutates any sibling.
+// non-shortened, writable target data shard whose pathname still matches the
+// open descriptor (and settles any pending tail dir sync).
+// Called across every table before TruncateHead mutates any sibling (R23-P2-4).
 func (t *freezerTable) prepareTruncateHead(items uint64) error {
 	t.lock.Lock()
 	defer t.lock.Unlock()
@@ -1215,24 +1260,45 @@ func (t *freezerTable) prepareTruncateHead(items uint64) error {
 		}
 		expected.unmarshalBinary(buffer)
 	}
+	targetPath := t.dataFilePath(expected.filenum)
+	pathInfo, exists, statErr := lstatRegularFile(targetPath)
+	if statErr != nil {
+		return statErr
+	}
+	if !exists {
+		return fmt.Errorf("freezer table %s data file %04d missing: %w", t.name, expected.filenum, os.ErrNotExist)
+	}
 	if expected.filenum != t.headId {
-		st, exists, statErr := lstatRegularFile(t.dataFilePath(expected.filenum))
-		if statErr != nil {
-			return statErr
+		if pathInfo.Size() < int64(expected.offset) {
+			return fmt.Errorf("freezer table %s data file %04d is truncated (%d bytes < target offset %d)", t.name, expected.filenum, pathInfo.Size(), expected.offset)
 		}
-		if !exists {
-			return fmt.Errorf("freezer table %s data file %04d missing: %w", t.name, expected.filenum, os.ErrNotExist)
+		// Verify writable access and regular-file identity BEFORE truncating
+		// any sibling's index or metadata (R23-P2-4).
+		probe, openErr := os.OpenFile(targetPath, os.O_RDWR, 0644)
+		if openErr != nil {
+			return fmt.Errorf("freezer table %s data file %04d is not writable: %w", t.name, expected.filenum, openErr)
 		}
-		if st.Size() < int64(expected.offset) {
-			return fmt.Errorf("freezer table %s data file %04d is truncated (%d bytes < target offset %d)", t.name, expected.filenum, st.Size(), expected.offset)
+		probeInfo, probeStatErr := probe.Stat()
+		_ = probe.Close()
+		if probeStatErr != nil {
+			return probeStatErr
+		}
+		if !os.SameFile(pathInfo, probeInfo) {
+			return fmt.Errorf("freezer table %s data file %04d changed identity during preflight", t.name, expected.filenum)
+		}
+		if probeInfo.Size() < int64(expected.offset) {
+			return fmt.Errorf("freezer table %s data file %04d is truncated (%d bytes < target offset %d)", t.name, expected.filenum, probeInfo.Size(), expected.offset)
 		}
 	} else {
-		st, statErr := t.head.Stat()
-		if statErr != nil {
-			return statErr
+		headStat, headStatErr := t.head.Stat()
+		if headStatErr != nil {
+			return headStatErr
 		}
-		if st.Size() < int64(expected.offset) {
-			return fmt.Errorf("freezer table %s data file %04d is truncated (%d bytes < target offset %d)", t.name, expected.filenum, st.Size(), expected.offset)
+		if !os.SameFile(pathInfo, headStat) {
+			return fmt.Errorf("freezer table %s head data file %04d no longer matches open descriptor", t.name, expected.filenum)
+		}
+		if headStat.Size() < int64(expected.offset) {
+			return fmt.Errorf("freezer table %s data file %04d is truncated (%d bytes < target offset %d)", t.name, expected.filenum, headStat.Size(), expected.offset)
 		}
 	}
 	return nil
@@ -1341,6 +1407,7 @@ func (t *freezerTable) truncateHead(items uint64) error {
 		// Release any files _after the current head -- both the previous head
 		// and any files which may have been opened for reading
 		t.releaseFilesAfter(expected.filenum, true)
+		t.dropFrozenShardSize(expected.filenum)
 
 		// Set back the historic head
 		t.head = newHead
@@ -1609,6 +1676,9 @@ func (t *freezerTable) pruneTailFiles() (uint64, error) {
 		var reopenedHeader indexEntry
 		reopenedHeader.unmarshalBinary(hdr[:])
 		t.tailId = reopenedHeader.filenum
+		for fnum := oldTailID; fnum < t.tailId; fnum++ {
+			t.dropFrozenShardSize(fnum)
+		}
 		t.itemOffset.Store(uint64(reopenedHeader.offset))
 		if reopenedHeader.filenum == retainedFile && uint64(reopenedHeader.offset) == newPhysicalTail {
 			t.tailDirSyncPending = true
@@ -1711,24 +1781,36 @@ func (t *freezerTable) shardSizeNolock(id uint32) (uint64, error) {
 		}
 		return uint64(t.headBytes), nil
 	}
+	if sz, ok := t.frozenShardSizes[id]; ok {
+		return sz, nil
+	}
+	v1ShardStatCallCount.Add(1)
 	if file := t.files[id]; file != nil {
 		st, err := file.Stat()
 		if err != nil {
 			return 0, err
 		}
-		if st.Size() <= 0 {
-			return 0, nil
+		var sz uint64
+		if st.Size() > 0 {
+			sz = uint64(st.Size())
 		}
-		return uint64(st.Size()), nil
+		if id < t.headId {
+			t.recordFrozenShardSize(id, sz)
+		}
+		return sz, nil
 	}
 	st, err := os.Stat(t.dataFilePath(id))
 	if err != nil {
 		return 0, err
 	}
-	if st.Size() <= 0 {
-		return 0, nil
+	var sz uint64
+	if st.Size() > 0 {
+		sz = uint64(st.Size())
 	}
-	return uint64(st.Size()), nil
+	if id < t.headId {
+		t.recordFrozenShardSize(id, sz)
+	}
+	return sz, nil
 }
 
 // sizeHidden returns the total data size of hidden items in the freezer table.
@@ -1805,6 +1887,8 @@ func (t *freezerTable) closeWithSync(sync bool) error {
 	}
 	t.index = nil
 	t.head = nil
+	t.frozenShardSizes = nil
+	t.frozenShardBytes = 0
 
 	return errors.Join(errs...)
 }
@@ -1859,6 +1943,7 @@ func (t *freezerTable) releaseFilesAfter(num uint32, remove bool) {
 	for fnum, f := range t.files {
 		if fnum > num {
 			delete(t.files, fnum)
+			t.dropFrozenShardSize(fnum)
 			f.Close()
 			if remove {
 				os.Remove(f.Name())
@@ -1872,7 +1957,11 @@ func (t *freezerTable) releaseFilesBefore(num uint32, remove bool) {
 	_, _ = t.releaseFilesBeforeWithError(num, remove)
 }
 
-var v1ShardRemoveCallCount atomic.Uint64
+var (
+	v1ShardRemoveCallCount atomic.Uint64
+	v1ShardMapVisitCount   atomic.Uint64
+	v1ShardStatCallCount   atomic.Uint64
+)
 
 func (t *freezerTable) recordPendingTailCleanupFrom(fromID uint32) {
 	if !t.tailCleanupPending || fromID < t.tailCleanupFromID {
@@ -1890,10 +1979,49 @@ func (t *freezerTable) releaseFilesInRangeWithError(fromID, toID uint32, remove 
 		removed uint64
 		errs    []error
 	)
+	if !scanDir {
+		// Bounded O(toID - fromID) ordinary pruning: look up ONLY newly
+		// superseded shard IDs in t.files instead of scanning the entire open
+		// descriptor map (R23-P2-5).
+		for fnum := fromID; fnum < toID; fnum++ {
+			v1ShardMapVisitCount.Add(1)
+			t.dropFrozenShardSize(fnum)
+			var path string
+			if f, exist := t.files[fnum]; exist {
+				delete(t.files, fnum)
+				path = f.Name()
+				if err := f.Close(); err != nil {
+					errs = append(errs, err)
+				}
+			}
+			if remove {
+				if path == "" {
+					path = t.dataFilePath(fnum)
+				}
+				v1ShardRemoveCallCount.Add(1)
+				if err := os.Remove(path); err != nil {
+					if !os.IsNotExist(err) {
+						errs = append(errs, err)
+					}
+				} else {
+					removed++
+				}
+			}
+		}
+		if remove && toID > fromID {
+			if err := syncDir(t.path); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return removed, errors.Join(errs...)
+	}
+
 	removedSet := make(map[uint32]struct{})
 	for fnum, f := range t.files {
+		v1ShardMapVisitCount.Add(1)
 		if fnum < toID {
 			delete(t.files, fnum)
+			t.dropFrozenShardSize(fnum)
 			if err := f.Close(); err != nil {
 				errs = append(errs, err)
 			}
@@ -1911,7 +2039,7 @@ func (t *freezerTable) releaseFilesInRangeWithError(fromID, toID uint32, remove 
 		}
 	}
 	if remove && toID > fromID {
-		if scanDir && toID-fromID > 16 {
+		if toID-fromID > 16 {
 			entries, err := os.ReadDir(t.path)
 			if err != nil {
 				errs = append(errs, err)
@@ -1927,6 +2055,7 @@ func (t *freezerTable) releaseFilesInRangeWithError(fromID, toID uint32, remove 
 					if fnum < fromID || fnum >= toID {
 						continue
 					}
+					t.dropFrozenShardSize(fnum)
 					if _, done := removedSet[fnum]; done {
 						continue
 					}
@@ -1942,6 +2071,7 @@ func (t *freezerTable) releaseFilesInRangeWithError(fromID, toID uint32, remove 
 			}
 		} else {
 			for fnum := fromID; fnum < toID; fnum++ {
+				t.dropFrozenShardSize(fnum)
 				if _, done := removedSet[fnum]; done {
 					continue
 				}
@@ -1960,12 +2090,70 @@ func (t *freezerTable) releaseFilesInRangeWithError(fromID, toID uint32, remove 
 		if err := syncDir(t.path); err != nil {
 			errs = append(errs, err)
 		}
-	} else if remove && len(removedSet) > 0 {
-		if err := syncDir(t.path); err != nil {
-			errs = append(errs, err)
-		}
 	}
 	return removed, errors.Join(errs...)
+}
+
+// verifyPersistentRows verifies that every V1 shard covering [from, to) still
+// exists as a regular file matching the open descriptor (catching unlinked or
+// replaced shards) and that every item in [from, to) decodes cleanly from disk.
+func (t *freezerTable) verifyPersistentRows(from, to uint64, requireNonEmptyZero bool) error {
+	if to <= from {
+		return nil
+	}
+	t.lock.RLock()
+	if t.index == nil || t.head == nil {
+		t.lock.RUnlock()
+		return errClosed
+	}
+	indices, err := t.getIndices(from, to-from)
+	if err != nil {
+		t.lock.RUnlock()
+		return err
+	}
+	checkedShards := make(map[uint32]struct{})
+	for i := 0; i < len(indices)-1; i++ {
+		_, _, filenum := indices[i].bounds(indices[i+1])
+		if _, done := checkedShards[filenum]; done {
+			continue
+		}
+		checkedShards[filenum] = struct{}{}
+		f := t.files[filenum]
+		if f == nil {
+			t.lock.RUnlock()
+			return fmt.Errorf("freezer table %s data file %04d is not open", t.name, filenum)
+		}
+		pathInfo, exists, stErr := lstatRegularFile(t.dataFilePath(filenum))
+		if stErr != nil {
+			t.lock.RUnlock()
+			return stErr
+		}
+		if !exists {
+			t.lock.RUnlock()
+			return fmt.Errorf("freezer table %s data file %04d missing: %w", t.name, filenum, os.ErrNotExist)
+		}
+		openInfo, openErr := f.Stat()
+		if openErr != nil {
+			t.lock.RUnlock()
+			return openErr
+		}
+		if !os.SameFile(pathInfo, openInfo) {
+			t.lock.RUnlock()
+			return fmt.Errorf("freezer table %s data file %04d no longer matches open descriptor", t.name, filenum)
+		}
+	}
+	t.lock.RUnlock()
+
+	for n := from; n < to; n++ {
+		data, err := t.Retrieve(n)
+		if err != nil {
+			return fmt.Errorf("verify persistent ancient V1 %s[%d]: %w", t.name, n, err)
+		}
+		if requireNonEmptyZero && n == 0 && len(data) == 0 {
+			return fmt.Errorf("verify persistent ancient V1 %s[0]: payload is empty", t.name)
+		}
+	}
+	return nil
 }
 
 // getIndices returns the index entries for the given from-item, covering 'count' items.
@@ -2197,9 +2385,9 @@ func (t *freezerTable) stats() (TableStats, error) {
 	}, nil
 }
 
-// sizeNolock returns the total visible data and index size in the freezer table.
-// It sums actual shard file lengths with checked subtraction so oversized
-// hidden shards (exceeding maxFileSize) can never underflow uint64.
+// sizeNolock returns the total visible data and index size in the freezer table
+// in O(1) using incremental frozen-shard byte accounting (with checked
+// subtraction so oversized hidden shards can never underflow uint64, R23-P2-5).
 // This function assumes the lock is already held.
 func (t *freezerTable) sizeNolock() (uint64, error) {
 	stat, err := t.index.Stat()
@@ -2211,12 +2399,16 @@ func (t *freezerTable) sizeNolock() (uint64, error) {
 		return 0, err
 	}
 	var totalData uint64
-	for id := t.tailId; id < t.headId; id++ {
-		sz, err := t.shardSizeNolock(id)
-		if err != nil {
-			return 0, err
+	if t.headId > t.tailId && uint64(len(t.frozenShardSizes)) == uint64(t.headId-t.tailId) {
+		totalData = t.frozenShardBytes
+	} else {
+		for id := t.tailId; id < t.headId; id++ {
+			sz, err := t.shardSizeNolock(id)
+			if err != nil {
+				return 0, err
+			}
+			totalData += sz
 		}
-		totalData += sz
 	}
 	if t.headBytes > 0 {
 		totalData += uint64(t.headBytes)
@@ -2261,7 +2453,12 @@ func (t *freezerTable) advanceHead() error {
 		return err
 	}
 
-	// Swap out the current head.
+	// Swap out the current head and record the frozen shard's immutable size.
+	var frozenSz uint64
+	if t.headBytes > 0 {
+		frozenSz = uint64(t.headBytes)
+	}
+	t.recordFrozenShardSize(t.headId, frozenSz)
 	t.head = newHead
 	t.headBytes = 0
 	t.headId = nextID
@@ -2416,6 +2613,7 @@ func (t *freezerTable) restoreWritePositions() error {
 			return err
 		}
 		t.releaseFilesAfter(expected.filenum, true)
+		t.dropFrozenShardSize(expected.filenum)
 		t.head = newHead
 		t.headId = expected.filenum
 	} else if length == 0 {
