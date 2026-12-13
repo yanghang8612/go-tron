@@ -447,20 +447,9 @@ func proposalLookupNotFound(err error) bool {
 	return strings.Contains(msg, "not found")
 }
 
-func (s *Server) GetProposalById(_ context.Context, in *apipb.BytesMessage) (*corepb.Proposal, error) {
-	id, err := parseProposalIDMessage(in)
-	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	p, err := s.backend.GetProposalByID(id)
-	if err != nil {
-		if proposalLookupNotFound(err) {
-			return nil, status.Error(codes.NotFound, "proposal not found")
-		}
-		return nil, status.Error(codes.Internal, err.Error())
-	}
+func proposalInfoToPB(p *tronapi.ProposalInfo) *corepb.Proposal {
 	if p == nil {
-		return nil, status.Error(codes.NotFound, "proposal not found")
+		return nil
 	}
 	approvals := make([][]byte, len(p.Approvals))
 	for i, a := range p.Approvals {
@@ -478,7 +467,25 @@ func (s *Server) GetProposalById(_ context.Context, in *apipb.BytesMessage) (*co
 		CreateTime:      p.CreateTime,
 		Approvals:       approvals,
 		State:           proposalStateFromString(p.State),
-	}, nil
+	}
+}
+
+func (s *Server) GetProposalById(_ context.Context, in *apipb.BytesMessage) (*corepb.Proposal, error) {
+	id, err := parseProposalIDMessage(in)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	p, err := s.backend.GetProposalByID(id)
+	if err != nil {
+		if proposalLookupNotFound(err) {
+			return nil, status.Error(codes.NotFound, "proposal not found")
+		}
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if p == nil {
+		return nil, status.Error(codes.NotFound, "proposal not found")
+	}
+	return proposalInfoToPB(p), nil
 }
 
 func (s *Server) GetTransactionApprovedList(_ context.Context, in *corepb.Transaction) (*apipb.TransactionApprovedList, error) {

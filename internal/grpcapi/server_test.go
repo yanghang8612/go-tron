@@ -72,6 +72,17 @@ type testBackend struct {
 	lastAccountBalanceReq   *contractpb.AccountBalanceRequest
 	lastBlockBalanceTraceID *contractpb.BlockBalanceTrace_BlockIdentifier
 	rangeErr                error
+	broadcastErr            error
+	constantErr             error
+	estimateErr             error
+	estimateEnergy          int64
+	pendingTxs              []*corepb.Transaction
+	accountResource         *tronapi.AccountResource
+	proposals               []*tronapi.ProposalInfo
+	lastDeployOpts          tronapi.DeployContractOptions
+	lastCallOpts            tronapi.ContractCallOptions
+	deployTx                *corepb.Transaction
+	triggerTx               *corepb.Transaction
 }
 
 func (b *testBackend) CurrentBlock() *types.Block { return b.block }
@@ -95,7 +106,7 @@ func (b *testBackend) GetAccountAt(addr common.Address, blockNum uint64) (*types
 	}
 	return b.account, nil
 }
-func (b *testBackend) BroadcastTransaction(tx *types.Transaction) error { return nil }
+func (b *testBackend) BroadcastTransaction(tx *types.Transaction) error { return b.broadcastErr }
 func (b *testBackend) GetNodeInfo() *tronapi.NodeInfo                   { return &tronapi.NodeInfo{} }
 func (b *testBackend) PendingTransactionCount() int                     { return 0 }
 func (b *testBackend) GetContract(addr common.Address) (*contractpb.SmartContract, error) {
@@ -108,10 +119,24 @@ func (b *testBackend) GetContractAt(addr common.Address, blockNum uint64) (*cont
 	return b.contract, nil
 }
 func (b *testBackend) TriggerConstantContract(owner, contract common.Address, data []byte, energyLimit int64) (*tronapi.TriggerResult, error) {
+	if b.constantErr != nil {
+		return b.constantResult, b.constantErr
+	}
 	return b.constantResult, nil
 }
+func (b *testBackend) TriggerConstantContractWithOptions(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (*tronapi.TriggerResult, error) {
+	b.lastCallOpts = opts
+	return b.TriggerConstantContract(owner, contract, data, opts.EnergyLimit)
+}
 func (b *testBackend) TriggerConstantContractAt(owner, contract common.Address, data []byte, energyLimit int64, blockNum uint64) (*tronapi.TriggerResult, error) {
+	if b.constantErr != nil {
+		return b.constantResult, b.constantErr
+	}
 	return b.constantResult, nil
+}
+func (b *testBackend) TriggerConstantContractWithOptionsAt(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (*tronapi.TriggerResult, error) {
+	b.lastCallOpts = opts
+	return b.TriggerConstantContractAt(owner, contract, data, opts.EnergyLimit, blockNum)
 }
 func (b *testBackend) GetTransactionByID(h common.Hash) (*corepb.Transaction, error) {
 	if b.txErr != nil {
@@ -176,16 +201,41 @@ func (b *testBackend) BuildTransferTransaction(owner, to common.Address, amount 
 	return nil, nil
 }
 func (b *testBackend) BuildDeployContractTransaction(owner common.Address, abi string, bytecode []byte, feeLimit, callValue int64, name string, consumePercent, originEnergyLimit int64) (*corepb.Transaction, error) {
-	return nil, nil
+	if b.deployTx != nil {
+		return b.deployTx, nil
+	}
+	return &corepb.Transaction{RawData: &corepb.TransactionRaw{}}, nil
+}
+func (b *testBackend) BuildDeployContractTransactionWithOptions(owner common.Address, opts tronapi.DeployContractOptions) (*corepb.Transaction, error) {
+	b.lastDeployOpts = opts
+	return b.BuildDeployContractTransaction(owner, opts.ABIJSON, opts.Bytecode, opts.FeeLimit, opts.CallValue, opts.Name, opts.ConsumeUserResourcePercent, opts.OriginEnergyLimit)
 }
 func (b *testBackend) BuildTriggerContractTransaction(owner, contract common.Address, data []byte, feeLimit, callValue int64) (*corepb.Transaction, *tronapi.TriggerResult, error) {
-	return nil, nil, nil
+	return b.triggerTx, b.constantResult, nil
+}
+func (b *testBackend) BuildTriggerContractTransactionWithOptions(owner, contract common.Address, data []byte, feeLimit int64, opts tronapi.ContractCallOptions) (*corepb.Transaction, *tronapi.TriggerResult, error) {
+	b.lastCallOpts = opts
+	return b.BuildTriggerContractTransaction(owner, contract, data, feeLimit, opts.CallValue)
 }
 func (b *testBackend) EstimateEnergy(owner, contract common.Address, data []byte) (int64, error) {
-	return 0, nil
+	if b.estimateErr != nil {
+		return 0, b.estimateErr
+	}
+	return b.estimateEnergy, nil
+}
+func (b *testBackend) EstimateEnergyWithOptions(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (int64, error) {
+	b.lastCallOpts = opts
+	return b.EstimateEnergy(owner, contract, data)
 }
 func (b *testBackend) EstimateEnergyAt(owner, contract common.Address, data []byte, blockNum uint64) (int64, error) {
-	return 0, nil
+	if b.estimateErr != nil {
+		return 0, b.estimateErr
+	}
+	return b.estimateEnergy, nil
+}
+func (b *testBackend) EstimateEnergyWithOptionsAt(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (int64, error) {
+	b.lastCallOpts = opts
+	return b.EstimateEnergyAt(owner, contract, data, blockNum)
 }
 func (b *testBackend) GetAccountResourceAt(addr common.Address, blockNum uint64) (*tronapi.AccountResource, error) {
 	return nil, nil
@@ -194,7 +244,7 @@ func (b *testBackend) GetRewardAt(addr common.Address, blockNum uint64) (*tronap
 	return nil, nil
 }
 func (b *testBackend) GetAccountResource(addr common.Address) (*tronapi.AccountResource, error) {
-	return nil, nil
+	return b.accountResource, nil
 }
 func (b *testBackend) GetAccountBalanceTrace(req *contractpb.AccountBalanceRequest) (*contractpb.AccountBalanceResponse, error) {
 	b.lastAccountBalanceReq = req
@@ -241,7 +291,7 @@ func (b *testBackend) ListProposals() ([]*tronapi.ProposalInfo, error) {
 	if b.proposalErr != nil {
 		return nil, b.proposalErr
 	}
-	return nil, nil
+	return b.proposals, nil
 }
 func (b *testBackend) ListProposalsAt(blockNum uint64) ([]*tronapi.ProposalInfo, error) {
 	if b.proposalErr != nil {
@@ -295,7 +345,9 @@ func (b *testBackend) GetReward(addr common.Address) (*tronapi.RewardInfo, error
 func (b *testBackend) GetTransactionFromPending(txID string) (*corepb.Transaction, error) {
 	return nil, nil
 }
-func (b *testBackend) GetTransactionListFromPending() ([]*corepb.Transaction, error) { return nil, nil }
+func (b *testBackend) GetTransactionListFromPending() ([]*corepb.Transaction, error) {
+	return b.pendingTxs, nil
+}
 func (b *testBackend) ListNodes() ([]*tronapi.PeerInfo, error)                       { return nil, nil }
 func (b *testBackend) GetAssetIssueByID(id int64) (*contractpb.AssetIssueContract, error) {
 	return nil, b.assetErr
@@ -449,7 +501,7 @@ func (b *testBackend) ListProposalsPaginated(offset, limit int) ([]*tronapi.Prop
 	if b.proposalErr != nil {
 		return nil, b.proposalErr
 	}
-	return nil, nil
+	return b.proposals, nil
 }
 func (b *testBackend) ListProposalsPaginatedAt(offset, limit int, blockNum uint64) ([]*tronapi.ProposalInfo, error) {
 	if b.proposalErr != nil {

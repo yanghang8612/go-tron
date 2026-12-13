@@ -559,6 +559,11 @@ func (b *solidTestBackend) TriggerConstantContract(owner, contract common.Addres
 	return b.testBackend.TriggerConstantContract(owner, contract, data, energyLimit)
 }
 
+func (b *solidTestBackend) TriggerConstantContractWithOptions(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (*tronapi.TriggerResult, error) {
+	b.lastCallOpts = opts
+	return b.TriggerConstantContract(owner, contract, data, opts.EnergyLimit)
+}
+
 func (b *solidTestBackend) TriggerConstantContractAt(owner, contract common.Address, data []byte, energyLimit int64, blockNum uint64) (*tronapi.TriggerResult, error) {
 	b.lastConstantAt = blockNum
 	if b.constantAtErr != nil {
@@ -570,9 +575,19 @@ func (b *solidTestBackend) TriggerConstantContractAt(owner, contract common.Addr
 	return b.testBackend.TriggerConstantContractAt(owner, contract, data, energyLimit, blockNum)
 }
 
+func (b *solidTestBackend) TriggerConstantContractWithOptionsAt(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (*tronapi.TriggerResult, error) {
+	b.lastCallOpts = opts
+	return b.TriggerConstantContractAt(owner, contract, data, opts.EnergyLimit, blockNum)
+}
+
 func (b *solidTestBackend) EstimateEnergy(owner, contract common.Address, data []byte) (int64, error) {
 	b.liveEstimate++
 	return b.testBackend.EstimateEnergy(owner, contract, data)
+}
+
+func (b *solidTestBackend) EstimateEnergyWithOptions(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions) (int64, error) {
+	b.lastCallOpts = opts
+	return b.EstimateEnergy(owner, contract, data)
 }
 
 func (b *solidTestBackend) EstimateEnergyAt(owner, contract common.Address, data []byte, blockNum uint64) (int64, error) {
@@ -584,6 +599,11 @@ func (b *solidTestBackend) EstimateEnergyAt(owner, contract common.Address, data
 		return b.estimateAt, nil
 	}
 	return b.testBackend.EstimateEnergyAt(owner, contract, data, blockNum)
+}
+
+func (b *solidTestBackend) EstimateEnergyWithOptionsAt(owner, contract common.Address, data []byte, opts tronapi.ContractCallOptions, blockNum uint64) (int64, error) {
+	b.lastCallOpts = opts
+	return b.EstimateEnergyAt(owner, contract, data, blockNum)
 }
 
 func newSolidityClient(t *testing.T, backend tronapi.Backend) apipb.WalletSolidityClient {
@@ -1429,7 +1449,7 @@ func TestSolidity_StakeResourceQueriesUseSolidBoundArchivePath(t *testing.T) {
 	addr := solidityTestAddress(0x78)
 	backend := &solidTestBackend{
 		solidNum:      87,
-		canDelegateAt: &tronapi.CanDelegateInfo{CanDelegateSize: 700},
+		canDelegateAt: &tronapi.CanDelegateInfo{CanDelegateSize: 7_000_000},
 		availableAt:   &tronapi.AvailableUnfreezeCountInfo{Count: 29},
 		canWithdrawAt: &tronapi.CanWithdrawUnfreezeInfo{Amount: 5000},
 	}
@@ -1442,8 +1462,8 @@ func TestSolidity_StakeResourceQueriesUseSolidBoundArchivePath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetCanDelegatedMaxSize: %v", err)
 	}
-	if maxSize.GetMaxSize() != 700 {
-		t.Fatalf("GetCanDelegatedMaxSize = %d, want solid-bound sentinel 700", maxSize.GetMaxSize())
+	if maxSize.GetMaxSize() != 7_000_000 {
+		t.Fatalf("GetCanDelegatedMaxSize = %d, want solid-bound sentinel 7000000", maxSize.GetMaxSize())
 	}
 	if backend.lastCanDelegateAt != 87 {
 		t.Fatalf("CanDelegateResourceAt block = %d, want solid block 87", backend.lastCanDelegateAt)

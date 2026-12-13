@@ -21,14 +21,20 @@ import (
 // archive/as-of path as the HTTP /walletsolidity endpoints.
 // Shielded and unimplemented-in-wallet methods return codes.Unimplemented via the
 // embedded stub.
+type pqCanDelegateAtBackend interface {
+	CanDelegateResourceWithPQAt(common.Address, int64, corepb.ResourceCode, corepb.PQScheme, uint64) (*tronapi.CanDelegateInfo, error)
+}
+
 type SolidityServer struct {
 	apipb.UnimplementedWalletSolidityServer
-	backend tronapi.Backend
+	backend         tronapi.Backend
+	pqCanDelegateAt pqCanDelegateAtBackend
 }
 
 // NewSolidityServer creates a WalletSolidity gRPC service adapter.
 func NewSolidityServer(backend tronapi.Backend) *SolidityServer {
-	return &SolidityServer{backend: backend}
+	pqAt, _ := backend.(pqCanDelegateAtBackend)
+	return &SolidityServer{backend: backend, pqCanDelegateAt: pqAt}
 }
 
 // solidNum returns the latest solidified block number.
@@ -158,6 +164,9 @@ func (s *SolidityServer) GetBlockByNum(_ context.Context, in *apipb.NumberMessag
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
+	if in.Num < 0 {
+		return nil, status.Error(codes.InvalidArgument, "block number must be non-negative")
+	}
 	if uint64(in.Num) > s.solidNum() {
 		return nil, status.Error(codes.NotFound, "block not yet solidified")
 	}
@@ -174,6 +183,9 @@ func (s *SolidityServer) GetBlockByNum(_ context.Context, in *apipb.NumberMessag
 func (s *SolidityServer) GetBlockByNum2(_ context.Context, in *apipb.NumberMessage) (*apipb.BlockExtention, error) {
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
+	}
+	if in.Num < 0 {
+		return nil, status.Error(codes.InvalidArgument, "block number must be non-negative")
 	}
 	if uint64(in.Num) > s.solidNum() {
 		return nil, status.Error(codes.NotFound, "block not yet solidified")
@@ -192,6 +204,9 @@ func (s *SolidityServer) GetTransactionInfoByBlockNum(_ context.Context, in *api
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
+	if in.Num < 0 {
+		return nil, status.Error(codes.InvalidArgument, "block number must be non-negative")
+	}
 	if uint64(in.Num) > s.solidNum() {
 		return &apipb.TransactionInfoList{}, nil
 	}
@@ -208,6 +223,9 @@ func (s *SolidityServer) GetTransactionInfoByBlockNum(_ context.Context, in *api
 func (s *SolidityServer) GetTransactionCountByBlockNum(_ context.Context, in *apipb.NumberMessage) (*apipb.NumberMessage, error) {
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
+	}
+	if in.Num < 0 {
+		return nil, status.Error(codes.InvalidArgument, "block number must be non-negative")
 	}
 	if uint64(in.Num) > s.solidNum() {
 		return nil, status.Error(codes.NotFound, "block not yet solidified")
@@ -309,10 +327,11 @@ func (s *SolidityServer) GetAssetIssueList(_ context.Context, _ *apipb.EmptyMess
 }
 
 func (s *SolidityServer) GetPaginatedAssetIssueList(_ context.Context, in *apipb.PaginatedMessage) (*apipb.AssetIssueList, error) {
-	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	offset, limit, err := parseGRPCPagination(in)
+	if err != nil {
+		return nil, err
 	}
-	assets, err := s.backend.GetAssetIssueListPaginatedAt(int(in.Offset), int(in.Limit), s.solidNum())
+	assets, err := s.backend.GetAssetIssueListPaginatedAt(offset, limit, s.solidNum())
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -439,14 +458,27 @@ func (s *SolidityServer) GetCanDelegatedMaxSize(_ context.Context, in *apipb.Can
 		return nil, status.Error(codes.InvalidArgument, "owner address required")
 	}
 	addr := common.BytesToAddress(in.OwnerAddress)
-	info, err := s.backend.CanDelegateResourceAt(addr, 0, corepb.ResourceCode(in.Type), s.solidNum())
+	resource := corepb.ResourceCode(in.Type)
+	var (
+		info *tronapi.CanDelegateInfo
+		err  error
+	)
+	if s.pqCanDelegateAt != nil && in.GetPqScheme() != corepb.PQScheme_UNKNOWN_PQ_SCHEME {
+		info, err = s.pqCanDelegateAt.CanDelegateResourceWithPQAt(addr, 0, resource, in.GetPqScheme(), s.solidNum())
+	} else {
+		info, err = s.backend.CanDelegateResourceAt(addr, 0, resource, s.solidNum())
+	}
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	if info == nil {
 		return &apipb.CanDelegatedMaxSizeResponseMessage{}, nil
 	}
-	return &apipb.CanDelegatedMaxSizeResponseMessage{MaxSize: info.CanDelegateSize}, nil
+	maxSize := info.CanDelegateSize
+	if maxSize < 1_000_000 {
+		maxSize = 0
+	}
+	return &apipb.CanDelegatedMaxSizeResponseMessage{MaxSize: maxSize}, nil
 }
 
 func (s *SolidityServer) GetAvailableUnfreezeCount(_ context.Context, in *apipb.GetAvailableUnfreezeCountRequestMessage) (*apipb.GetAvailableUnfreezeCountResponseMessage, error) {
@@ -600,19 +632,8 @@ func (s *SolidityServer) TriggerConstantContract(_ context.Context, in *contract
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	contract := common.BytesToAddress(in.ContractAddress)
-	result, err := s.backend.TriggerConstantContractAt(owner, contract, in.Data, 30_000_000, s.solidNum())
-	ext := &apipb.TransactionExtention{
-		Result: &apipb.Return{Result: err == nil},
-	}
-	if result != nil {
-		ext.ConstantResult = [][]byte{result.Result}
-		ext.EnergyUsed = result.EnergyUsed
-		ext.EnergyPenalty = result.EnergyPenalty
-	}
-	if err != nil {
-		ext.Result.Message = []byte(err.Error())
-	}
-	return ext, nil
+	result, err := s.backend.TriggerConstantContractWithOptionsAt(owner, contract, in.Data, triggerCallOptionsFromPB(in, 30_000_000), s.solidNum())
+	return buildTriggerConstantExtention(in, result, err), nil
 }
 
 func (s *SolidityServer) EstimateEnergy(_ context.Context, in *contractpb.TriggerSmartContract) (*apipb.EstimateEnergyMessage, error) {
@@ -621,14 +642,14 @@ func (s *SolidityServer) EstimateEnergy(_ context.Context, in *contractpb.Trigge
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	contract := common.BytesToAddress(in.ContractAddress)
-	energy, err := s.backend.EstimateEnergyAt(owner, contract, in.Data, s.solidNum())
+	energy, err := s.backend.EstimateEnergyWithOptionsAt(owner, contract, in.Data, triggerCallOptionsFromPB(in, 0), s.solidNum())
 	if err != nil {
 		return &apipb.EstimateEnergyMessage{
-			Result: &apipb.Return{Result: false, Message: []byte(err.Error())},
+			Result: &apipb.Return{Result: false, Code: constantCallErrorCode(err), Message: []byte(err.Error())},
 		}, nil
 	}
 	return &apipb.EstimateEnergyMessage{
-		Result:         &apipb.Return{Result: true},
+		Result:         &apipb.Return{Result: true, Code: apipb.Return_SUCCESS},
 		EnergyRequired: energy,
 	}, nil
 }

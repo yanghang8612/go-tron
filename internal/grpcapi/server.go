@@ -5,13 +5,16 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"net"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/tronprotocol/go-tron/common"
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
+	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/internal/ratelimit"
 	"github.com/tronprotocol/go-tron/internal/tronapi"
@@ -19,10 +22,12 @@ import (
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 	"github.com/tronprotocol/go-tron/version"
+	"github.com/tronprotocol/go-tron/vm"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 const DefaultMaxConcurrentStreams = 100
@@ -82,6 +87,67 @@ func (s *Server) ListenAddr() string {
 	return s.listener.Addr().String()
 }
 
+// unaryPanicRecoveryInterceptor isolates panics in unary gRPC handlers so a
+// faulty request or bug cannot crash the entire gtron process (API-01).
+func unaryPanicRecoveryInterceptor() grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp interface{}, err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Error("gRPC unary handler panicked", "method", info.FullMethod, "panic", r, "stack", string(debug.Stack()))
+				resp = nil
+				err = status.Error(codes.Internal, "internal server error")
+			}
+		}()
+		return handler(ctx, req)
+	}
+}
+
+// streamPanicRecoveryInterceptor isolates panics in streaming gRPC handlers (API-01).
+func streamPanicRecoveryInterceptor() grpc.StreamServerInterceptor {
+	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Error("gRPC stream handler panicked", "method", info.FullMethod, "panic", r, "stack", string(debug.Stack()))
+				err = status.Error(codes.Internal, "internal server error")
+			}
+		}()
+		return handler(srv, ss)
+	}
+}
+
+func registeredGRPCMethods(gs *grpc.Server) []string {
+	if gs == nil {
+		return nil
+	}
+	info := gs.GetServiceInfo()
+	var methods []string
+	for svc, svcInfo := range info {
+		for _, m := range svcInfo.Methods {
+			methods = append(methods, svc+"/"+m.Name)
+		}
+	}
+	return methods
+}
+
+func parseGRPCPagination(in *apipb.PaginatedMessage) (int, int, error) {
+	if in == nil {
+		return 0, 0, status.Error(codes.InvalidArgument, "request required")
+	}
+	if in.Offset < 0 || in.Limit < 0 {
+		return 0, 0, status.Error(codes.InvalidArgument, "offset and limit must be non-negative")
+	}
+	maxInt := int64(math.MaxInt)
+	offset := math.MaxInt
+	if in.Offset < maxInt {
+		offset = int(in.Offset)
+	}
+	limit := math.MaxInt
+	if in.Limit < maxInt {
+		limit = int(in.Limit)
+	}
+	return offset, limit, nil
+}
+
 // Start binds the listener and begins serving.
 func (s *Server) Start() error {
 	ln, err := net.Listen("tcp", s.addr)
@@ -89,19 +155,24 @@ func (s *Server) Start() error {
 		return fmt.Errorf("grpc listen %s: %w", s.addr, err)
 	}
 	s.listener = ln
+	unaryInterceptors := []grpc.UnaryServerInterceptor{unaryPanicRecoveryInterceptor()}
+	streamInterceptors := []grpc.StreamServerInterceptor{streamPanicRecoveryInterceptor()}
+	if s.rateLimiter.Enabled() {
+		unaryInterceptors = append(unaryInterceptors, s.rateLimiter.GRPCUnaryInterceptor())
+		streamInterceptors = append(streamInterceptors, s.rateLimiter.GRPCStreamInterceptor())
+	}
 	grpcOpts := []grpc.ServerOption{
 		grpc.MaxConcurrentStreams(s.maxConcurrentStreams),
-	}
-	if s.rateLimiter.Enabled() {
-		grpcOpts = append(grpcOpts,
-			grpc.UnaryInterceptor(s.rateLimiter.GRPCUnaryInterceptor()),
-			grpc.StreamInterceptor(s.rateLimiter.GRPCStreamInterceptor()),
-		)
+		grpc.ChainUnaryInterceptor(unaryInterceptors...),
+		grpc.ChainStreamInterceptor(streamInterceptors...),
 	}
 	s.grpc = grpc.NewServer(grpcOpts...)
 	apipb.RegisterWalletServer(s.grpc, s)
 	apipb.RegisterWalletSolidityServer(s.grpc, NewSolidityServer(s.backend))
 	apipb.RegisterDatabaseServer(s.grpc, NewDatabaseServer(s.backend))
+	if s.rateLimiter.Enabled() {
+		s.rateLimiter.RegisterKnownGRPCMethods(registeredGRPCMethods(s.grpc))
+	}
 	go func() {
 		if err := s.grpc.Serve(ln); err != nil {
 			log.Warn("gRPC server stopped", "err", err)
@@ -146,6 +217,9 @@ func (s *Server) GetNowBlock(_ context.Context, _ *apipb.EmptyMessage) (*corepb.
 func (s *Server) GetBlockByNum(_ context.Context, in *apipb.NumberMessage) (*corepb.Block, error) {
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
+	}
+	if in.Num < 0 {
+		return nil, status.Error(codes.InvalidArgument, "block number must be non-negative")
 	}
 	block, err := s.backend.GetBlockByNumber(uint64(in.Num))
 	if err != nil {
@@ -270,6 +344,9 @@ func (s *Server) GetNowBlock2(_ context.Context, _ *apipb.EmptyMessage) (*apipb.
 func (s *Server) GetBlockByNum2(_ context.Context, in *apipb.NumberMessage) (*apipb.BlockExtention, error) {
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
+	}
+	if in.Num < 0 {
+		return nil, status.Error(codes.InvalidArgument, "block number must be non-negative")
 	}
 	block, err := s.backend.GetBlockByNumber(uint64(in.Num))
 	if err != nil {
@@ -471,6 +548,9 @@ func (s *Server) GetTransactionCountByBlockNum(_ context.Context, in *apipb.Numb
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
+	if in.Num < 0 {
+		return nil, status.Error(codes.InvalidArgument, "block number must be non-negative")
+	}
 	block, err := s.backend.GetBlockByNumber(uint64(in.Num))
 	if err != nil {
 		return nil, grpcBlockLookupError(err, "block not found")
@@ -630,7 +710,7 @@ func (s *Server) GetAccountResource(_ context.Context, in *corepb.Account) (*api
 	if res == nil {
 		return &apipb.AccountResourceMessage{}, nil
 	}
-	return &apipb.AccountResourceMessage{
+	msg := &apipb.AccountResourceMessage{
 		FreeNetUsed:          res.FreeNetUsed,
 		FreeNetLimit:         res.FreeNetLimit,
 		NetUsed:              res.NetUsed,
@@ -646,7 +726,20 @@ func (s *Server) GetAccountResource(_ context.Context, in *corepb.Account) (*api
 		TotalEnergyWeight:    res.TotalEnergyWeight,
 		StorageUsed:          res.StorageUsed,
 		StorageLimit:         res.StorageLimit,
-	}, nil
+	}
+	if len(res.AssetNetUsed) > 0 {
+		msg.AssetNetUsed = make(map[string]int64, len(res.AssetNetUsed))
+		for k, v := range res.AssetNetUsed {
+			msg.AssetNetUsed[k] = v
+		}
+	}
+	if len(res.AssetNetLimit) > 0 {
+		msg.AssetNetLimit = make(map[string]int64, len(res.AssetNetLimit))
+		for k, v := range res.AssetNetLimit {
+			msg.AssetNetLimit[k] = v
+		}
+	}
+	return msg, nil
 }
 
 // GetDelegatedResourceV2 returns the delegation record from one address to another.
@@ -1013,22 +1106,7 @@ func (s *Server) ListProposals(_ context.Context, _ *apipb.EmptyMessage) (*apipb
 	}
 	result := make([]*corepb.Proposal, len(proposals))
 	for i, p := range proposals {
-		approvals := make([][]byte, len(p.Approvals))
-		for j, a := range p.Approvals {
-			approvals[j] = common.FromHex(a)
-		}
-		params := make(map[int64]int64, len(p.Parameters))
-		for _, e := range p.Parameters {
-			params[e.Key] = e.Value
-		}
-		result[i] = &corepb.Proposal{
-			ProposalId:      p.ProposalID,
-			ProposerAddress: common.FromHex(p.ProposerAddress),
-			Parameters:      params,
-			ExpirationTime:  p.ExpirationTime,
-			CreateTime:      p.CreateTime,
-			Approvals:       approvals,
-		}
+		result[i] = proposalInfoToPB(p)
 	}
 	return &apipb.ProposalList{Proposals: result}, nil
 }
@@ -1165,6 +1243,9 @@ func (s *Server) GetTransactionInfoByBlockNum(_ context.Context, in *apipb.Numbe
 	if in == nil {
 		return nil, status.Error(codes.InvalidArgument, "request required")
 	}
+	if in.Num < 0 {
+		return nil, status.Error(codes.InvalidArgument, "block number must be non-negative")
+	}
 	infos, err := s.backend.GetTransactionInfoByBlockNum(uint64(in.Num))
 	if err != nil {
 		if isPrunedHistoryError(err) {
@@ -1186,10 +1267,12 @@ func (s *Server) GetTransactionListFromPending(_ context.Context, _ *apipb.Empty
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	ids := make([]string, len(txs))
-	for i, tx := range txs {
-		h := common.BytesToHash(tx.RawData.GetRefBlockBytes())
-		ids[i] = h.Hex()
+	ids := make([]string, 0, len(txs))
+	for _, tx := range txs {
+		if tx == nil || tx.RawData == nil {
+			continue
+		}
+		ids = append(ids, types.NewTransactionFromPB(tx).Hash().Hex())
 	}
 	return &apipb.TransactionIdList{TxId: ids}, nil
 }
@@ -1256,6 +1339,46 @@ func (s *Server) CreateTransaction2(_ context.Context, in *contractpb.TransferCo
 	return txToExtention(tx), nil
 }
 
+func broadcastErrorCode(err error) apipb.ReturnResponseCode {
+	if err == nil {
+		return apipb.Return_SUCCESS
+	}
+	if errors.Is(err, txpool.ErrAlreadyKnown) {
+		return apipb.Return_DUP_TRANSACTION_ERROR
+	}
+	if errors.Is(err, txpool.ErrPoolFull) {
+		return apipb.Return_SERVER_BUSY
+	}
+	if errors.Is(err, txpool.ErrNoContract) || errors.Is(err, txpool.ErrTooManyContracts) ||
+		errors.Is(err, txpool.ErrAuthsNotAllowed) || errors.Is(err, txpool.ErrExchangeRejected) {
+		return apipb.Return_CONTRACT_VALIDATE_ERROR
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "already in pool") || strings.Contains(msg, "already exists") ||
+		strings.Contains(msg, "dup transaction") || strings.Contains(msg, "duplicate"):
+		return apipb.Return_DUP_TRANSACTION_ERROR
+	case strings.Contains(msg, "tapos"):
+		return apipb.Return_TAPOS_ERROR
+	case strings.Contains(msg, "expir"):
+		return apipb.Return_TRANSACTION_EXPIRATION_ERROR
+	case strings.Contains(msg, "too big") || strings.Contains(msg, "size exceed") || strings.Contains(msg, "max transaction size"):
+		return apipb.Return_TOO_BIG_TRANSACTION_ERROR
+	case strings.Contains(msg, "signature") || strings.Contains(msg, "sigerror") ||
+		strings.Contains(msg, "permission") || strings.Contains(msg, "weight"):
+		return apipb.Return_SIGERROR
+	case strings.Contains(msg, "bandwidth") || strings.Contains(msg, "net insufficient") || strings.Contains(msg, "resource insufficient"):
+		return apipb.Return_BANDWITH_ERROR
+	case strings.Contains(msg, "pool is full") || strings.Contains(msg, "server busy") || strings.Contains(msg, "too many pending"):
+		return apipb.Return_SERVER_BUSY
+	case strings.Contains(msg, "validate") || strings.Contains(msg, "contract") ||
+		strings.Contains(msg, "invalid") || strings.Contains(msg, "not exist") || strings.Contains(msg, "insufficient"):
+		return apipb.Return_CONTRACT_VALIDATE_ERROR
+	default:
+		return apipb.Return_OTHER_ERROR
+	}
+}
+
 // BroadcastTransaction submits a signed transaction to the network.
 func (s *Server) BroadcastTransaction(_ context.Context, in *corepb.Transaction) (*apipb.Return, error) {
 	if in == nil {
@@ -1265,7 +1388,7 @@ func (s *Server) BroadcastTransaction(_ context.Context, in *corepb.Transaction)
 	if err := s.backend.BroadcastTransaction(tx); err != nil {
 		return &apipb.Return{
 			Result:  false,
-			Code:    apipb.Return_SERVER_BUSY,
+			Code:    broadcastErrorCode(err),
 			Message: []byte(err.Error()),
 		}, nil
 	}
@@ -1418,20 +1541,119 @@ func (s *Server) DeployContract(_ context.Context, in *contractpb.CreateSmartCon
 	if newContract == nil {
 		return nil, status.Error(codes.InvalidArgument, "new_contract required")
 	}
-	tx, err := s.backend.BuildDeployContractTransaction(
+	tx, err := s.backend.BuildDeployContractTransactionWithOptions(
 		owner,
-		"", // ABI JSON — passed via NewContract.Abi in the caller
-		newContract.Bytecode,
-		0, // feeLimit set by client before signing
-		newContract.CallValue,
-		newContract.Name,
-		newContract.ConsumeUserResourcePercent,
-		newContract.OriginEnergyLimit,
+		tronapi.DeployContractOptions{
+			ABI:                        newContract.GetAbi(),
+			Bytecode:                   newContract.GetBytecode(),
+			FeeLimit:                   0, // feeLimit set by client before signing
+			CallValue:                  newContract.GetCallValue(),
+			Name:                       newContract.GetName(),
+			ConsumeUserResourcePercent: newContract.GetConsumeUserResourcePercent(),
+			OriginEnergyLimit:          newContract.GetOriginEnergyLimit(),
+			TokenID:                    in.GetTokenId(),
+			CallTokenValue:             in.GetCallTokenValue(),
+		},
 	)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	return txToExtention(tx), nil
+}
+
+func triggerCallOptionsFromPB(in *contractpb.TriggerSmartContract, energyLimit int64) tronapi.ContractCallOptions {
+	return tronapi.ContractCallOptions{
+		CallValue:      in.GetCallValue(),
+		TokenID:        in.GetTokenId(),
+		CallTokenValue: in.GetCallTokenValue(),
+		EnergyLimit:    energyLimit,
+	}
+}
+
+func constantCallErrorCode(err error) apipb.ReturnResponseCode {
+	if err == nil {
+		return apipb.Return_SUCCESS
+	}
+	if errors.Is(err, vm.ErrExecutionReverted) {
+		return apipb.Return_CONTRACT_EXE_ERROR
+	}
+	var coded interface{ ErrorCode() int }
+	if errors.As(err, &coded) && coded.ErrorCode() == 3 {
+		return apipb.Return_CONTRACT_EXE_ERROR
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "no contract") || strings.Contains(msg, "contract not found") ||
+		strings.Contains(msg, "not a valid smart contract") || strings.Contains(msg, "smart contract is not exist") ||
+		strings.Contains(msg, "validate") || strings.Contains(msg, "must be non-negative") ||
+		strings.Contains(msg, "invalid") || strings.Contains(msg, "token_id") ||
+		strings.Contains(msg, "call_value") || strings.Contains(msg, "call_token_value") ||
+		strings.Contains(msg, "fee_limit") || strings.Contains(msg, "energy_limit") ||
+		strings.Contains(msg, "empty initcode") || strings.Contains(msg, "contract address required"):
+		return apipb.Return_CONTRACT_VALIDATE_ERROR
+	case strings.Contains(msg, "revert") || strings.Contains(msg, "out of energy") ||
+		strings.Contains(msg, "out of gas") || strings.Contains(msg, "invalid opcode") ||
+		strings.Contains(msg, "stack") || strings.Contains(msg, "contract execute") ||
+		strings.Contains(msg, "execution") || strings.Contains(msg, "tvm") || strings.Contains(msg, "evm"):
+		return apipb.Return_CONTRACT_EXE_ERROR
+	default:
+		return apipb.Return_OTHER_ERROR
+	}
+}
+
+func buildSimulatedTriggerTransaction(in *contractpb.TriggerSmartContract) (*corepb.Transaction, []byte) {
+	paramBytes, err := proto.Marshal(in)
+	if err != nil {
+		return nil, nil
+	}
+	tx := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Contract: []*corepb.Transaction_Contract{{
+				Type: corepb.Transaction_Contract_TriggerSmartContract,
+				Parameter: &anypb.Any{
+					TypeUrl: "type.googleapis.com/protocol.TriggerSmartContract",
+					Value:   paramBytes,
+				},
+			}},
+			Timestamp: time.Now().UnixMilli(),
+		},
+		Ret: []*corepb.Transaction_Result{{
+			ContractRet: corepb.Transaction_Result_SUCCESS,
+		}},
+	}
+	rawBytes, _ := proto.Marshal(tx.RawData)
+	txid := common.Sha256(rawBytes)
+	return tx, txid[:]
+}
+
+func buildTriggerConstantExtention(in *contractpb.TriggerSmartContract, result *tronapi.TriggerResult, err error) *apipb.TransactionExtention {
+	if err != nil {
+		ext := &apipb.TransactionExtention{
+			Result: &apipb.Return{
+				Result:  false,
+				Code:    constantCallErrorCode(err),
+				Message: []byte(err.Error()),
+			},
+		}
+		if result != nil {
+			ext.EnergyUsed = result.EnergyUsed
+			ext.EnergyPenalty = result.EnergyPenalty
+			ext.ConstantResult = [][]byte{result.Result}
+		}
+		return ext
+	}
+	simTx, txid := buildSimulatedTriggerTransaction(in)
+	ext := &apipb.TransactionExtention{
+		Transaction: simTx,
+		Txid:        txid,
+		Result:      &apipb.Return{Result: true, Code: apipb.Return_SUCCESS},
+	}
+	if result != nil {
+		ext.EnergyUsed = result.EnergyUsed
+		ext.EnergyPenalty = result.EnergyPenalty
+		ext.ConstantResult = [][]byte{result.Result}
+	}
+	return ext
 }
 
 // TriggerContract builds a smart-contract trigger transaction (with simulation).
@@ -1441,7 +1663,7 @@ func (s *Server) TriggerContract(_ context.Context, in *contractpb.TriggerSmartC
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	contract := common.BytesToAddress(in.ContractAddress)
-	tx, result, err := s.backend.BuildTriggerContractTransaction(owner, contract, in.Data, 0, in.CallValue)
+	tx, result, err := s.backend.BuildTriggerContractTransactionWithOptions(owner, contract, in.Data, 0, triggerCallOptionsFromPB(in, 0))
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -1449,9 +1671,7 @@ func (s *Server) TriggerContract(_ context.Context, in *contractpb.TriggerSmartC
 	if result != nil {
 		ext.EnergyUsed = result.EnergyUsed
 		ext.EnergyPenalty = result.EnergyPenalty
-		if len(result.Result) > 0 {
-			ext.ConstantResult = [][]byte{result.Result}
-		}
+		ext.ConstantResult = [][]byte{result.Result}
 	}
 	return ext, nil
 }
@@ -1463,20 +1683,8 @@ func (s *Server) TriggerConstantContract(_ context.Context, in *contractpb.Trigg
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	contract := common.BytesToAddress(in.ContractAddress)
-	result, err := s.backend.TriggerConstantContract(owner, contract, in.Data, 0)
-	ret := &apipb.Return{Result: true, Code: apipb.Return_SUCCESS}
-	if err != nil {
-		ret = &apipb.Return{Result: false, Code: apipb.Return_SIGERROR, Message: []byte(err.Error())}
-	}
-	ext := &apipb.TransactionExtention{Result: ret}
-	if result != nil {
-		ext.EnergyUsed = result.EnergyUsed
-		ext.EnergyPenalty = result.EnergyPenalty
-		if len(result.Result) > 0 {
-			ext.ConstantResult = [][]byte{result.Result}
-		}
-	}
-	return ext, nil
+	result, err := s.backend.TriggerConstantContractWithOptions(owner, contract, in.Data, triggerCallOptionsFromPB(in, 0))
+	return buildTriggerConstantExtention(in, result, err), nil
 }
 
 // EstimateEnergy estimates the energy required for a smart-contract call.
@@ -1486,10 +1694,10 @@ func (s *Server) EstimateEnergy(_ context.Context, in *contractpb.TriggerSmartCo
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	contract := common.BytesToAddress(in.ContractAddress)
-	energy, err := s.backend.EstimateEnergy(owner, contract, in.Data)
+	energy, err := s.backend.EstimateEnergyWithOptions(owner, contract, in.Data, triggerCallOptionsFromPB(in, 0))
 	if err != nil {
 		return &apipb.EstimateEnergyMessage{
-			Result:         &apipb.Return{Result: false, Message: []byte(err.Error())},
+			Result:         &apipb.Return{Result: false, Code: constantCallErrorCode(err), Message: []byte(err.Error())},
 			EnergyRequired: 0,
 		}, nil
 	}
@@ -1513,41 +1721,28 @@ func (s *Server) GetTransactionSignWeight(_ context.Context, in *corepb.Transact
 
 // GetPaginatedProposalList returns a page of governance proposals.
 func (s *Server) GetPaginatedProposalList(_ context.Context, in *apipb.PaginatedMessage) (*apipb.ProposalList, error) {
-	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	offset, limit, err := parseGRPCPagination(in)
+	if err != nil {
+		return nil, err
 	}
-	proposals, err := s.backend.ListProposalsPaginated(int(in.Offset), int(in.Limit))
+	proposals, err := s.backend.ListProposalsPaginated(offset, limit)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	result := make([]*corepb.Proposal, len(proposals))
 	for i, p := range proposals {
-		approvals := make([][]byte, len(p.Approvals))
-		for j, a := range p.Approvals {
-			approvals[j] = common.FromHex(a)
-		}
-		params := make(map[int64]int64, len(p.Parameters))
-		for _, e := range p.Parameters {
-			params[e.Key] = e.Value
-		}
-		result[i] = &corepb.Proposal{
-			ProposalId:      p.ProposalID,
-			ProposerAddress: common.FromHex(p.ProposerAddress),
-			Parameters:      params,
-			ExpirationTime:  p.ExpirationTime,
-			CreateTime:      p.CreateTime,
-			Approvals:       approvals,
-		}
+		result[i] = proposalInfoToPB(p)
 	}
 	return &apipb.ProposalList{Proposals: result}, nil
 }
 
 // GetPaginatedAssetIssueList returns a page of TRC10 assets.
 func (s *Server) GetPaginatedAssetIssueList(_ context.Context, in *apipb.PaginatedMessage) (*apipb.AssetIssueList, error) {
-	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	offset, limit, err := parseGRPCPagination(in)
+	if err != nil {
+		return nil, err
 	}
-	assets, err := s.backend.GetAssetIssueListPaginated(int(in.Offset), int(in.Limit))
+	assets, err := s.backend.GetAssetIssueListPaginated(offset, limit)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -1556,10 +1751,11 @@ func (s *Server) GetPaginatedAssetIssueList(_ context.Context, in *apipb.Paginat
 
 // GetPaginatedExchangeList returns a page of Bancor exchanges.
 func (s *Server) GetPaginatedExchangeList(_ context.Context, in *apipb.PaginatedMessage) (*apipb.ExchangeList, error) {
-	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	offset, limit, err := parseGRPCPagination(in)
+	if err != nil {
+		return nil, err
 	}
-	exchanges, err := s.backend.ListExchangesPaginated(int(in.Offset), int(in.Limit))
+	exchanges, err := s.backend.ListExchangesPaginated(offset, limit)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
