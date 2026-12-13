@@ -168,6 +168,7 @@ type SyncService struct {
 	// staged-body Pebble mutations and disk ownership tracking across sessions.
 	stageDiskMu                 sync.Mutex
 	preserveStagedOnStop        atomic.Bool
+	sessionReconciled           atomic.Bool
 	preserveEpoch               uint64
 	recoveryPreserveGen         uint64
 	recoveryPreserveEpoch       uint64
@@ -614,7 +615,7 @@ func (ss *SyncService) Stop() {
 	if stopHeight, configured := ss.configuredStopHeight(); configured && ss.chain != nil && ss.chain.CurrentBlock() != nil && ss.chain.CurrentBlock().Number() >= stopHeight {
 		stopReached = true
 	}
-	preserve := ss.preserveStagedOnStop.Load() || ss.pause.Paused() || stopReached
+	preserve := ss.preserveStagedOnStop.Load() || ss.pause.Paused() || stopReached || !ss.sessionReconciled.Load()
 	if stopReached {
 		ss.markStagedDiskPreserved()
 		ss.stageDiskMu.Lock()
@@ -1199,6 +1200,12 @@ func (ss *SyncService) initSessionLockedWithOptions(now time.Time, deferClearPre
 	}
 	ss.sessionGen++
 	ss.sessionGenAtomic.Store(ss.sessionGen)
+	// Advance pendingAsyncDeleteEpoch at replacement-session startup before
+	// startup cleanup/restoration runs so any obsolete async delete flush from
+	// a prior session abandons its pre-reconciliation snapshot immediately.
+	ss.stageDiskMu.Lock()
+	ss.pendingAsyncDeleteEpoch++
+	ss.stageDiskMu.Unlock()
 	// Do not publish syncing=true or clear staged-disk preservation until
 	// startup reconciliation completes cleanly.
 	ss.syncing.Store(false)
@@ -1307,6 +1314,7 @@ func (ss *SyncService) initSessionLockedWithOptions(now time.Time, deferClearPre
 			}
 		}
 	}
+	ss.sessionReconciled.Store(true)
 	ss.syncing.Store(true)
 	ss.stageDiskMu.Unlock()
 	return true
@@ -1393,10 +1401,10 @@ func (a syncSessionStartupApplier) RestoreStagedBodies(from uint64, limit int, p
 func (a syncSessionStartupApplier) RefreshBodiesReady() syncdl.StagedBodyReadyProgressRefresh {
 	a.service.stageDiskMu.Lock()
 	defer a.service.stageDiskMu.Unlock()
-	// Use uncapped non-destructive refresh during startup so a stale or
-	// not-yet-raised targetHeadNum or transient metadata read error never
-	// deletes or downgrades a valid persisted StageSyncBodiesReady frontier.
-	return a.service.refreshPreservedSyncBodiesReadyProgressLocked()
+	// Use uncapped non-destructive refresh during startup, pruning confirmed
+	// corrupt staged rows beyond a bounded restore window while keeping
+	// transient storage I/O errors strictly non-destructive and fail-closed.
+	return a.service.refreshStartupSyncBodiesReadyProgressLocked()
 }
 
 func (a syncSessionStartupApplier) RepairSyncPipelineProgressOrder() syncdl.SyncPipelineProgressOrderRepairResult {
@@ -1836,7 +1844,6 @@ func (ss *SyncService) restoreSyncStagedBodiesLocked(start uint64, limit int, pr
 	}
 	ss.stageDiskMu.Lock()
 	defer ss.stageDiskMu.Unlock()
-	ss.pendingAsyncDeleteEpoch++
 	result := syncdl.RestoreStagedBodies(start, limit, ss.targetHeadNum.Load(), ss.blockBuffer, ss.bufferedHash, &ss.blockPath, func(start uint64, fn func(rawdb.SyncStagedBlockRow) (bool, error)) error {
 		return rawdb.IterateSyncStagedBlocksFrom(db, start, fn)
 	})
@@ -6045,9 +6052,25 @@ func (ss *SyncService) prepareBadSyncBlockRejection(peer *p2p.Peer, blockNum uin
 	return rej
 }
 
+// isDeferredRecoveryPreserveLocked reports whether active staged-disk
+// preservation belongs solely to ownerGen's initial startup recovery handoff
+// (before dispatch clears it and with no newer preservation, stop, or pause).
+// Caller must hold ss.stageDiskMu.
+func (ss *SyncService) isDeferredRecoveryPreserveLocked(ownerGen uint64) bool {
+	return ownerGen != 0 &&
+		ss.recoveryPreserveGen == ownerGen &&
+		ss.preserveEpoch == ss.recoveryPreserveEpoch &&
+		!ss.stopping.Load() &&
+		!ss.pause.Paused()
+}
+
 // deleteOneStagedBlockCheckedLocked removes one staged block row while holding
 // leaf ss.stageDiskMu. Unresolved storage I/O errors during metadata lookup
 // preserve the row and return an error so cleanup failures propagate.
+// Rows protected only by an active same-generation deferred recovery handoff
+// remain deletable when proven malformed or invalid; independently
+// hard-preserved rows are never deleted and return an error so callers do not
+// treat a skipped delete as successful removal.
 func (ss *SyncService) deleteOneStagedBlockCheckedLocked(db ethdb.KeyValueStore, num uint64, expectedHash tcommon.Hash, ownerGen uint64) error {
 	if db == nil || num == 0 {
 		return nil
@@ -6055,12 +6078,15 @@ func (ss *SyncService) deleteOneStagedBlockCheckedLocked(db ethdb.KeyValueStore,
 	if ownerGen != 0 && ss.sessionGenAtomic.Load() != ownerGen {
 		return nil
 	}
-	if expectedHash != (tcommon.Hash{}) {
-		if owner, ok := ss.stagedDiskOwner[num]; ok {
-			if (ownerGen != 0 && owner.sessionGen != ownerGen) || owner.hash != expectedHash || owner.preserved {
-				return nil
-			}
+	if owner, ok := ss.stagedDiskOwner[num]; ok {
+		if (ownerGen != 0 && owner.sessionGen != ownerGen) || (expectedHash != (tcommon.Hash{}) && owner.hash != expectedHash) {
+			return nil
 		}
+		if owner.preserved && !ss.isDeferredRecoveryPreserveLocked(ownerGen) {
+			return fmt.Errorf("staged block #%d is hard-preserved and cannot be deleted", num)
+		}
+	}
+	if expectedHash != (tcommon.Hash{}) {
 		row, ok, readErr := rawdb.ReadSyncStagedBlockMetadata(db, num)
 		if readErr != nil {
 			if !syncdl.IsCorruptStagedBlockRowError(readErr) {
@@ -6535,6 +6561,13 @@ func (ss *SyncService) flushPendingAsyncStagedDeletes(pending *[]rawdb.SyncStage
 		sampleNum     uint64
 	)
 	ss.stageDiskMu.Lock()
+	if ss.pendingAsyncDeleteEpoch != startEpoch {
+		// A replacement session startup or full staged-body reset reconciled disk
+		// while we were off stageDiskMu; abandon this obsolete flush before
+		// touching committed rows, retry maps, Ready progress, or overflow state.
+		ss.stageDiskMu.Unlock()
+		return false
+	}
 	var verifiedDeletes []rawdb.SyncStagedBlockDelete
 	var retryLater []rawdb.SyncStagedBlockDelete
 	if len(committed) > 0 {
@@ -6589,12 +6622,10 @@ func (ss *SyncService) flushPendingAsyncStagedDeletes(pending *[]rawdb.SyncStage
 			}
 		}
 	}
-	// Only re-merge uncommitted entries when no replacement startup or full
-	// staged-body reset reconciled disk while we were off stageDiskMu.
 	// ss.pendingAsyncDeletes is the sole authoritative retry store; do NOT copy
 	// it back into caller's *pending slice or an old drain resuming after
 	// replacement startup would resurrect cleared backlog.
-	if len(uncommitted) > 0 && ss.pendingAsyncDeleteEpoch == startEpoch {
+	if len(uncommitted) > 0 {
 		ss.mergePendingAsyncDeletesLocked(uncommitted)
 	}
 	if len(retryLater) > 0 {
@@ -6884,6 +6915,49 @@ func (ss *SyncService) writeSyncBodiesReadyProgressWithTarget(target uint64) syn
 	refresh := syncdl.RefreshStagedBodyReadyProgress(db, head.Number()+1, target)
 	ss.logSyncBodiesReadyRefresh(refresh)
 	return refresh
+}
+
+// refreshStartupSyncBodiesReadyProgressLocked runs the uncapped non-destructive
+// startup Ready refresh (caller holds ss.stageDiskMu). When the uncapped scan
+// encounters a confirmed corrupt staged row beyond a bounded restore window
+// (e.g. --sync.stop-at=5 with corrupt #6, or valid #1..#100 with corrupt #101),
+// it safely prunes the confirmed corrupt tail and publishes the verified prefix
+// frontier; transient non-corrupt storage I/O errors remain strictly
+// non-destructive and fail-closed.
+func (ss *SyncService) refreshStartupSyncBodiesReadyProgressLocked() syncdl.StagedBodyReadyProgressRefresh {
+	plan := ss.refreshPreservedSyncBodiesReadyProgressLocked()
+	if plan.Frontier.Error == nil || !syncdl.IsCorruptStagedBlockRowError(plan.Frontier.Error) {
+		return plan
+	}
+	if ss == nil || ss.chain == nil {
+		return plan
+	}
+	db := ss.chain.DB()
+	if db == nil {
+		return plan
+	}
+	pruneRes, pruneErr := rawdb.PruneSyncStagedBlocksFrom(
+		db,
+		plan.Frontier.ErrorAt,
+		plan.Frontier.Number,
+		plan.Frontier.Hash,
+		plan.Frontier.Have,
+	)
+	if pruneErr != nil {
+		syncLog.Warn("Prune confirmed corrupt sync staged block tail failed", "from", plan.Frontier.ErrorAt, "err", pruneErr)
+		plan.DeleteError = pruneErr
+		return plan
+	}
+	for num := range ss.stagedDiskOwner {
+		if num >= plan.Frontier.ErrorAt {
+			delete(ss.stagedDiskOwner, num)
+		}
+	}
+	ss.removePendingAsyncDeletesFromLocked(plan.Frontier.ErrorAt)
+	if pruneRes.Deleted > 0 {
+		ss.startupPruned += pruneRes.Deleted
+	}
+	return ss.refreshPreservedSyncBodiesReadyProgressLocked()
 }
 
 // refreshPreservedSyncBodiesReadyProgressLocked performs a single-scan,

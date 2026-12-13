@@ -84,14 +84,34 @@ func TestNET01_AdvReqOrderBoundedAndStaleEvictionSafe(t *testing.T) {
 	}
 
 	// Re-request target (gets a newer sequence number).
-	ps.recordAdvRequestForType(corepb.Inventory_BLOCK, target, now.Add(time.Second))
+	ps.recordAdvRequestForType(corepb.Inventory_BLOCK, target, now.Add(5*time.Second))
 
-	// Fill past advRequestedBlockMaxSize so eviction pops anchor AND walks right
-	// through target's stale interior entry without evicting live target.
-	for i := 0; i < advRequestedBlockMaxSize-1; i++ {
+	// Fill up to exact advRequestedBlockMaxSize with live entries; at capacity,
+	// provisional inserts must NOT evict any live accepted request, and once
+	// anchor expires (>= advReceiveTimeout), pruning pops expired anchor and
+	// walks right past target's stale interior entry without evicting live target.
+	for i := 0; i < advRequestedBlockMaxSize-2; i++ {
 		var h tcommon.Hash
 		binary.BigEndian.PutUint64(h[8:16], uint64(i+100))
-		ps.recordAdvRequestForType(corepb.Inventory_BLOCK, h, now.Add(2*time.Second))
+		if _, ok := ps.recordAdvRequestForType(corepb.Inventory_BLOCK, h, now.Add(6*time.Second)); !ok {
+			t.Fatalf("expected live capacity slot %d to succeed", i)
+		}
+	}
+	var overflowLive tcommon.Hash
+	overflowLive[31] = 0xfe
+	if _, ok := ps.recordAdvRequestForType(corepb.Inventory_BLOCK, overflowLive, now.Add(7*time.Second)); ok {
+		t.Fatal("provisional insert at full live capacity unexpectedly evicted an earlier live request")
+	}
+	if !ps.hasAdvRequestForType(corepb.Inventory_BLOCK, anchor) || !ps.hasAdvRequestForType(corepb.Inventory_BLOCK, target) {
+		t.Fatal("full-capacity refusal lost live anchor or target")
+	}
+	// Advance past anchor's advReceiveTimeout while target (at +5s) is still live:
+	// pruning pops expired anchor AND walks through target's stale interior slot!
+	if _, ok := ps.recordAdvRequestForType(corepb.Inventory_BLOCK, overflowLive, now.Add(advReceiveTimeout+time.Second)); !ok {
+		t.Fatal("expected insert after anchor expiry to prune expired anchor and succeed")
+	}
+	if ps.hasAdvRequestForType(corepb.Inventory_BLOCK, anchor) {
+		t.Fatal("expired anchor was not pruned at capacity")
 	}
 	if !ps.hasAdvRequestForType(corepb.Inventory_BLOCK, target) {
 		t.Fatal("stale interior order entry prematurely evicted newer live re-requested hash")
@@ -1525,15 +1545,20 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 		// Verify exclusive provisional ownership on h.inFlightBlock and 0 sends while parked.
 		h.fetchBlockMu.Lock()
 		fbParked := h.inFlightBlock
-		_, b2Prov := fbParked.provisionalPeers[peerHB2]
-		_, b2Tried := fbParked.triedPeers[peerHB2.ID()]
-		exclusiveOwner := fbParked != nil && fbParked.hash == hH2 && fbParked.peer == peerHB2 && b2Prov && b2Tried && len(fbParked.provisionalPeers) == 1
+		var exclusiveOwner bool
+		var eligibleHedgeAt time.Time
+		if fbParked != nil {
+			_, b2Prov := fbParked.provisionalPeers[peerHB2]
+			_, b2Tried := fbParked.triedPeers[peerHB2.ID()]
+			exclusiveOwner = fbParked.hash == hH2 && fbParked.peer == peerHB2 && b2Prov && b2Tried && len(fbParked.provisionalPeers) == 1
+			eligibleHedgeAt = fbParked.lastAttempt.Add(h.fetchBlockTimeout + time.Millisecond)
+		}
 		h.fetchBlockMu.Unlock()
 		if !exclusiveOwner {
 			t.Fatalf("Order H2: expected exclusive provisional ownership by peerHB2 while parked, got fb=%+v", fbParked)
 		}
 		_ = h.checkHedgedBlockFetch(now)
-		_ = h.checkHedgedBlockFetch(now.Add(time.Second))
+		_ = h.checkHedgedBlockFetch(eligibleHedgeAt)
 		if got := hb2Sends.Load(); got != 0 {
 			t.Fatalf("Order H2: hedge dispatched %d fetches to peerHB2 while primary held exclusive provisional ownership, want 0", got)
 		}
@@ -1650,6 +1675,141 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 			t.Fatal("R3-07 Order I (TRX): failed mixed-batch stranded advFetching[txY]")
 		}
 		h.clearAdvFetching(txY)
+
+		// Verify clearAdvRequestIfSeq rejects stale seqs AND opposite-type same-hash entries,
+		// and verify handleInventory drops nil peerState without sending or reserving!
+		sameHash := tcommon.BytesToHash([]byte("r307-same-hash-both-types"))
+		blkSeq1, okBlk1 := psMix.recordAdvRequestForType(corepb.Inventory_BLOCK, sameHash, now)
+		trxSeq1, okTrx1 := psMix.recordAdvRequestForType(corepb.Inventory_TRX, sameHash, now)
+		if !okBlk1 || !okTrx1 {
+			t.Fatalf("Order I same-hash setup failed: blk=%v trx=%v", okBlk1, okTrx1)
+		}
+		// Opposite type MUST NOT clear the other map even if passed its seq.
+		psMix.clearAdvRequestIfSeq(corepb.Inventory_TRX, sameHash, blkSeq1)
+		psMix.clearAdvRequestIfSeq(corepb.Inventory_BLOCK, sameHash, trxSeq1)
+		if !psMix.hasAdvRequestForType(corepb.Inventory_BLOCK, sameHash) || !psMix.hasAdvRequestForType(corepb.Inventory_TRX, sameHash) {
+			t.Fatal("R3-07 Order I: clearAdvRequestIfSeq crossed inventory type boundaries")
+		}
+		// Stale seq MUST NOT clear a newer re-registered entry.
+		psMix.clearAdvRequestIfSeq(corepb.Inventory_BLOCK, sameHash, blkSeq1)
+		blkSeq2, okBlk2 := psMix.recordAdvRequestForType(corepb.Inventory_BLOCK, sameHash, now)
+		if !okBlk2 || blkSeq2 <= blkSeq1 {
+			t.Fatalf("Order I re-register failed: ok=%v seq1=%d seq2=%d", okBlk2, blkSeq1, blkSeq2)
+		}
+		psMix.clearAdvRequestIfSeq(corepb.Inventory_BLOCK, sameHash, blkSeq1)
+		if !psMix.hasAdvRequestForType(corepb.Inventory_BLOCK, sameHash) {
+			t.Fatal("R3-07 Order I: clearAdvRequestIfSeq cleared newer seq using stale seq")
+		}
+		psMix.clearAdvRequestIfSeq(corepb.Inventory_BLOCK, sameHash, blkSeq2)
+		psMix.clearAdvRequestIfSeq(corepb.Inventory_TRX, sameHash, trxSeq1)
+
+		// Nil peerState MUST be dropped (0 sends, no advFetching reservation).
+		var nilPSSends atomic.Int32
+		countNilPS := func(p *p2p.Peer, code byte, _ []byte) bool {
+			if p == peerMix && code == p2p.MsgFetchInvData {
+				nilPSSends.Add(1)
+			}
+			return true
+		}
+		testPeerTrySendHook.Store(&countNilPS)
+		hNilPS := tcommon.BytesToHash([]byte("r307-nil-ps-block"))
+		nilPSInv, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{hNilPS[:]}})
+		h.handleInventory(peerMix, nil, nilPSInv)
+		if nilPSSends.Load() != 0 || !h.reserveAdvFetchForPeerInstance(hNilPS, peerMix, time.Now()) {
+			t.Fatalf("R3-07 Order I: nil peerState was not dropped cleanly: sends=%d", nilPSSends.Load())
+		}
+		h.clearAdvFetching(hNilPS)
+
+		// Order I2 (R3-07 capacity-boundary mixed-order [X, Y] and [Y, X] for BOTH
+		// successful and failed enqueue): at full live advRequestedMaxSize (12,000),
+		// provisional Y MUST NOT evict oldest live X; reversed [Y, X] MUST NOT re-admit X;
+		// at cap-1, Y takes the last slot on success and rolls back ONLY Y on failure!
+		for _, tc := range []struct {
+			name        string
+			atFullCap   bool
+			reverseXY   bool
+			sendSucceed bool
+		}{
+			{name: "full-cap-XY-fail", atFullCap: true, reverseXY: false, sendSucceed: false},
+			{name: "full-cap-YX-fail", atFullCap: true, reverseXY: true, sendSucceed: false},
+			{name: "full-cap-YX-succeed", atFullCap: true, reverseXY: true, sendSucceed: true},
+			{name: "cap-minus-1-XY-fail", atFullCap: false, reverseXY: false, sendSucceed: false},
+			{name: "cap-minus-1-YX-succeed", atFullCap: false, reverseXY: true, sendSucceed: true},
+		} {
+			pCap, closeCap := testPeer(t, "cap-mix-"+tc.name+":18888")
+			psCap := &peerState{peer: pCap, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+			capNow := time.Now()
+			txCapX := tcommon.BytesToHash([]byte("r307-cap-x-" + tc.name))
+			txCapY := tcommon.BytesToHash([]byte("r307-cap-y-" + tc.name))
+			// Seed oldest live accepted request X at capNow-11s (still within 15s advReceiveTimeout).
+			seqCapX, okCapX := psCap.recordAdvRequestForType(corepb.Inventory_TRX, txCapX, capNow.Add(-11*time.Second))
+			if !okCapX || seqCapX == 0 {
+				closeCap()
+				t.Fatalf("Order I2 %s: failed to seed X", tc.name)
+			}
+			fillCount := advRequestedMaxSize - 1
+			if !tc.atFullCap {
+				fillCount = advRequestedMaxSize - 2
+			}
+			for i := 0; i < fillCount; i++ {
+				var fh tcommon.Hash
+				binary.BigEndian.PutUint64(fh[:8], uint64(i+1))
+				fh[31] = 0x44
+				if _, ok := psCap.recordAdvRequestForType(corepb.Inventory_TRX, fh, capNow.Add(-time.Second)); !ok {
+					closeCap()
+					t.Fatalf("Order I2 %s: fill %d failed", tc.name, i)
+				}
+			}
+			var sentIDs []tcommon.Hash
+			capHook := func(p *p2p.Peer, code byte, data []byte) bool {
+				if p == pCap && code == p2p.MsgFetchInvData {
+					var inv corepb.Inventory
+					if err := proto.Unmarshal(data, &inv); err == nil {
+						for _, rawID := range inv.Ids {
+							sentIDs = append(sentIDs, tcommon.BytesToHash(rawID))
+						}
+					}
+					return tc.sendSucceed
+				}
+				return false
+			}
+			testPeerTrySendHook.Store(&capHook)
+			ids := [][]byte{txCapX[:], txCapY[:]}
+			if tc.reverseXY {
+				ids = [][]byte{txCapY[:], txCapX[:]}
+			}
+			capInv, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_TRX, Ids: ids})
+			h.handleInventory(pCap, psCap, capInv)
+
+			psCap.advReqMu.Lock()
+			entryX, hasX := psCap.advRequested[txCapX]
+			_, hasY := psCap.advRequested[txCapY]
+			psCap.advReqMu.Unlock()
+			if !hasX || entryX.seq != seqCapX {
+				closeCap()
+				t.Fatalf("Order I2 %s: oldest live accepted X was evicted or mutated! hasX=%v seq=%d want=%d",
+					tc.name, hasX, entryX.seq, seqCapX)
+			}
+			if tc.atFullCap {
+				if len(sentIDs) != 0 || hasY {
+					closeCap()
+					t.Fatalf("Order I2 %s: full live capacity admitted or sent items: sent=%d hasY=%v",
+						tc.name, len(sentIDs), hasY)
+				}
+			} else {
+				if len(sentIDs) != 1 || sentIDs[0] != txCapY {
+					closeCap()
+					t.Fatalf("Order I2 %s: expected only [Y] sent at cap-1, got %v", tc.name, sentIDs)
+				}
+				if hasY != tc.sendSucceed {
+					closeCap()
+					t.Fatalf("Order I2 %s: post-send hasY=%v want=%v", tc.name, hasY, tc.sendSucceed)
+				}
+			}
+			h.clearAdvFetching(txCapX)
+			h.clearAdvFetching(txCapY)
+			closeCap()
+		}
 	}
 
 	// Order J (R3-07 sync cancellation between provisional registration and failed peerTrySend):
@@ -1657,6 +1817,9 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 	// sync starts and checkHedgedBlockFetch cancels the tracker (cancelled=true, NOT completed=true),
 	// then peerTrySend returns false -> rollback MUST clear advFetching[hCancel] instead of
 	// stranding it for its 10s TTL!
+	// Order J2 extends this with an accepted hedge B that disconnects AFTER sync detaches
+	// the tracker and BEFORE primary A's peerTrySend fails: rollback MUST NOT transfer
+	// advFetching to dead peer B, so healthy peer C can immediately reserve the block!
 	{
 		var hCancel tcommon.Hash
 		binary.BigEndian.PutUint64(hCancel[:8], 1)
@@ -1671,16 +1834,21 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 		defer closeCancelA()
 		peerCancelB, closeCancelB := testPeer(t, "sync-cancel-b:18888")
 		defer closeCancelB()
+		peerCancelC, closeCancelC := testPeer(t, "sync-cancel-c:18888")
+		defer closeCancelC()
 		psCancelA := &peerState{peer: peerCancelA, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
 		psCancelB := &peerState{peer: peerCancelB, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+		psCancelC := &peerState{peer: peerCancelC, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
 		h.mu.Lock()
 		h.peers[peerCancelA.ID()] = psCancelA
 		h.peers[peerCancelB.ID()] = psCancelB
+		h.peers[peerCancelC.ID()] = psCancelC
 		h.mu.Unlock()
 		defer func() {
 			h.mu.Lock()
 			delete(h.peers, peerCancelA.ID())
 			delete(h.peers, peerCancelB.ID())
+			delete(h.peers, peerCancelC.ID())
 			h.mu.Unlock()
 		}()
 
@@ -1717,11 +1885,28 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 			t.Fatal("Order J: timed out waiting for peerCancelA peerTrySend")
 		}
 
-		// Sync starts while primary send is still provisional; checkHedgedBlockFetch cancels tracker.
+		// Capture tracker before sync cancellation and explicitly verify sync activation,
+		// fb.cancelled==true, and h.inFlightBlock==nil BEFORE releasing failed send!
+		h.fetchBlockMu.Lock()
+		fbCancel1 := h.inFlightBlock
+		h.fetchBlockMu.Unlock()
+		if fbCancel1 == nil || fbCancel1.hash != hCancel {
+			t.Fatalf("Order J: expected active tracker for hCancel before sync, got %+v", fbCancel1)
+		}
 		ssCancel.mu.Lock()
 		ssCancel.initSessionLocked(time.Now())
 		ssCancel.mu.Unlock()
+		if !ssCancel.IsSyncing() {
+			t.Fatal("Order J: expected ssCancel.IsSyncing() == true")
+		}
 		_ = h.checkHedgedBlockFetch(now)
+		h.fetchBlockMu.Lock()
+		j1Cancelled := fbCancel1.cancelled && !fbCancel1.completed && h.inFlightBlock == nil
+		h.fetchBlockMu.Unlock()
+		if !j1Cancelled {
+			t.Fatalf("Order J: sync cancellation did not mark tracker cancelled & detach cleanly: cancelled=%v completed=%v active=%v",
+				fbCancel1.cancelled, fbCancel1.completed, h.inFlightBlock != nil)
+		}
 
 		// Release peerCancelA's peerTrySend returning false!
 		close(releaseCancelSend)
@@ -1738,6 +1923,164 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 			t.Fatal("R3-07 Order J: sync cancellation stranded failed primary's advFetching reservation!")
 		}
 		h.clearAdvFetching(hCancel)
+
+		// Order J2: Primary A provisional (will fail), hedge B accepted, sync cancels
+		// & detaches tracker, hedge B disconnects, then A fails -> rollback MUST NOT
+		// transfer advFetching to dead peer B, and detachedInFlight MUST be cleaned up!
+		var hCancel2 tcommon.Hash
+		binary.BigEndian.PutUint64(hCancel2[:8], 1)
+		hCancel2[31] = 0x9f
+		atCancel2Send := make(chan struct{})
+		releaseCancel2Send := make(chan struct{})
+		var cancel2Once sync.Once
+		var hedgeBSends atomic.Int32
+		cancel2Hook := func(p *p2p.Peer, code byte, _ []byte) bool {
+			if code != p2p.MsgFetchInvData {
+				return false
+			}
+			if p == peerCancelA {
+				cancel2Once.Do(func() {
+					close(atCancel2Send)
+					<-releaseCancel2Send
+				})
+				return false
+			}
+			if p == peerCancelB {
+				hedgeBSends.Add(1)
+				return true
+			}
+			return false
+		}
+		testPeerTrySendHook.Store(&cancel2Hook)
+		defer func() {
+			select {
+			case <-releaseCancel2Send:
+			default:
+				close(releaseCancel2Send)
+			}
+		}()
+
+		invCancel2, _ := proto.Marshal(&corepb.Inventory{Type: corepb.Inventory_BLOCK, Ids: [][]byte{hCancel2[:]}})
+		cancel2Done := make(chan struct{})
+		go func() {
+			defer close(cancel2Done)
+			h.handleInventory(peerCancelA, psCancelA, invCancel2)
+		}()
+		select {
+		case <-atCancel2Send:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Order J2: timed out waiting for peerCancelA peerTrySend")
+		}
+		// Hedge B advertises hCancel2 and wins hedge attempt (accepted!).
+		psCancelB.recordAdvBlockOffer(hCancel2, 1, time.Now())
+		h.fetchBlockMu.Lock()
+		fbCancel2 := h.inFlightBlock
+		hedgeAt := fbCancel2.lastAttempt.Add(h.fetchBlockTimeout + time.Millisecond)
+		h.fetchBlockMu.Unlock()
+		_ = h.checkHedgedBlockFetch(hedgeAt)
+		if hedgeBSends.Load() != 1 {
+			t.Fatalf("Order J2: expected hedge B to send 1 fetch, got %d", hedgeBSends.Load())
+		}
+		// Sync starts -> checkHedgedBlockFetch cancels & detaches fbCancel2 (tracking it in detachedInFlight).
+		ssCancel.mu.Lock()
+		ssCancel.initSessionLocked(time.Now())
+		ssCancel.mu.Unlock()
+		_ = h.checkHedgedBlockFetch(hedgeAt.Add(time.Millisecond))
+		h.fetchBlockMu.Lock()
+		_, trackedDetached := h.detachedInFlight[fbCancel2]
+		j2DetachedOK := fbCancel2.cancelled && h.inFlightBlock == nil && trackedDetached
+		h.fetchBlockMu.Unlock()
+		if !j2DetachedOK {
+			t.Fatalf("Order J2: cancelled tracker not tracked in detachedInFlight: cancelled=%v active=%v tracked=%v",
+				fbCancel2.cancelled, h.inFlightBlock != nil, trackedDetached)
+		}
+		// Hedge B disconnects while primary A is still provisional!
+		h.OnPeerDisconnected(peerCancelB)
+		// Release primary A's failed peerTrySend!
+		close(releaseCancel2Send)
+		select {
+		case <-cancel2Done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Order J2: timed out waiting for primary A rollback")
+		}
+		h.fetchBlockMu.Lock()
+		remainingDetached := len(h.detachedInFlight)
+		h.fetchBlockMu.Unlock()
+		if remainingDetached != 0 {
+			t.Fatalf("Order J2: detachedInFlight leaked %d entries after settlement", remainingDetached)
+		}
+		ssCancel.mu.Lock()
+		ssCancel.doReset()
+		ssCancel.mu.Unlock()
+		if !h.reserveAdvFetchForPeerInstance(hCancel2, peerCancelC, time.Now()) {
+			t.Fatal("R3-07 Order J2: rollback transferred advFetching to disconnected hedge peer B, blocking healthy peer C!")
+		}
+		h.clearAdvFetching(hCancel2)
+
+		// P3 hedge capacity refusal: when bestPS is at full live advRequestedBlockMaxSize,
+		// checkHedgedBlockFetch MUST refuse before marshalling/sending without evicting any
+		// live accepted request on bestPS and restore bestPS's offer!
+		var hCapHedge tcommon.Hash
+		binary.BigEndian.PutUint64(hCapHedge[:8], 1)
+		hCapHedge[31] = 0xa1
+		pHedgeCap, closeHedgeCap := testPeer(t, "hedge-cap-refuse:18888")
+		defer closeHedgeCap()
+		psHedgeCap := &peerState{peer: pHedgeCap, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+		capHedgeNow := time.Now()
+		var oldestBlk tcommon.Hash
+		oldestBlk[31] = 0xa2
+		if _, ok := psHedgeCap.recordAdvRequestForType(corepb.Inventory_BLOCK, oldestBlk, capHedgeNow.Add(-5*time.Second)); !ok {
+			t.Fatal("hedge capacity test: failed to seed oldest live block request")
+		}
+		for i := 0; i < advRequestedBlockMaxSize-1; i++ {
+			var fh tcommon.Hash
+			binary.BigEndian.PutUint64(fh[:8], uint64(i+500))
+			fh[31] = 0xa3
+			if _, ok := psHedgeCap.recordAdvRequestForType(corepb.Inventory_BLOCK, fh, capHedgeNow.Add(-time.Second)); !ok {
+				t.Fatalf("hedge capacity test: fill %d failed", i)
+			}
+		}
+		psHedgeCap.recordAdvBlockOffer(hCapHedge, 1, capHedgeNow)
+		h.mu.Lock()
+		h.peers[pHedgeCap.ID()] = psHedgeCap
+		h.mu.Unlock()
+		defer func() {
+			h.mu.Lock()
+			delete(h.peers, pHedgeCap.ID())
+			h.mu.Unlock()
+		}()
+		var capHedgeSends atomic.Int32
+		capHedgeSendHook := func(p *p2p.Peer, code byte, _ []byte) bool {
+			if p == pHedgeCap && code == p2p.MsgFetchInvData {
+				capHedgeSends.Add(1)
+			}
+			return true
+		}
+		testPeerTrySendHook.Store(&capHedgeSendHook)
+		h.fetchBlockMu.Lock()
+		h.inFlightBlock = &inFlightNextBlock{
+			hash:             hCapHedge,
+			num:              1,
+			peer:             peerCancelA,
+			startedAt:        capHedgeNow.Add(-time.Second),
+			lastAttempt:      capHedgeNow.Add(-time.Second),
+			attempts:         1,
+			triedPeers:       map[string]struct{}{peerCancelA.ID(): {}},
+			provisionalPeers: map[*p2p.Peer]struct{}{},
+			acceptedPeers:    map[*p2p.Peer]struct{}{peerCancelA: {}},
+		}
+		h.fetchBlockMu.Unlock()
+		_ = h.checkHedgedBlockFetch(capHedgeNow)
+		h.completeNextBlockFetch(hCapHedge)
+		if capHedgeSends.Load() != 0 {
+			t.Fatalf("R3-07 P3: hedge sent %d frames to peer at full live block-request capacity, want 0", capHedgeSends.Load())
+		}
+		if !psHedgeCap.hasAdvRequestForType(corepb.Inventory_BLOCK, oldestBlk) {
+			t.Fatal("R3-07 P3: hedge at full capacity evicted oldest live accepted block request")
+		}
+		if !psHedgeCap.hasFreshAdvBlockOffer(hCapHedge, capHedgeNow, advReceiveTimeout) {
+			t.Fatal("R3-07 P3: hedge refused at full capacity did not restore peer offer")
+		}
 	}
 	testPeerTrySendHook.Store(&dropAll)
 

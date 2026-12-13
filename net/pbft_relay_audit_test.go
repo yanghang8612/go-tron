@@ -609,11 +609,13 @@ func TestNET27_PbftPersistOffLockAtomicAndErrorHandling(t *testing.T) {
 	h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[0], 7, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id.Hash[:]))
 
 	// Inject batch write failure first so we also test atomic failure behavior.
+	// Precompute signed payload on the main test goroutine (no t.Fatal in worker).
+	commit7Key1 := makePbftPayloadWithData(t, keys[1], 7, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id.Hash[:])
 	fdb.failBatch.Store(true)
 	doneCommit := make(chan struct{})
 	go func() {
 		defer close(doneCommit)
-		h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[1], 7, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id.Hash[:]))
+		h.HandlePbftMsg(nil, commit7Key1)
 	}()
 
 	select {
@@ -740,10 +742,12 @@ func TestNET27_PbftPersistOffLockAtomicAndErrorHandling(t *testing.T) {
 		}
 	})
 
+	commit8Key1 := makePbftPayloadWithData(t, keys[1], 8, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id8.Hash[:])
+	commit8Key2 := makePbftPayloadWithData(t, keys[2], 8, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id8.Hash[:])
 	done8 := make(chan struct{})
 	go func() {
 		defer close(done8)
-		h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[1], 8, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id8.Hash[:]))
+		h.HandlePbftMsg(nil, commit8Key1)
 	}()
 	select {
 	case <-attempt1Entered:
@@ -756,7 +760,7 @@ func TestNET27_PbftPersistOffLockAtomicAndErrorHandling(t *testing.T) {
 	sr2Done := make(chan struct{})
 	go func() {
 		defer close(sr2Done)
-		h.HandlePbftMsg(nil, makePbftPayloadWithData(t, keys[2], 8, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id8.Hash[:]))
+		h.HandlePbftMsg(nil, commit8Key2)
 	}()
 	select {
 	case <-sr2Done:
@@ -892,10 +896,11 @@ func TestNET27_PbftPersistOffLockAtomicAndErrorHandling(t *testing.T) {
 		}
 	}()
 
+	srlCommit1Payload := makeEpochPayload(keys[1], corepb.PBFTMessage_COMMIT)
 	srlCommitDone := make(chan struct{})
 	go func() {
 		defer close(srlCommitDone)
-		h.HandlePbftMsg(nil, makeEpochPayload(keys[1], corepb.PBFTMessage_COMMIT))
+		h.HandlePbftMsg(nil, srlCommit1Payload)
 	}()
 	select {
 	case <-srlPersistEntered:
@@ -1092,6 +1097,16 @@ func TestNET27_PbftPersistOffLockAtomicAndErrorHandling(t *testing.T) {
 		slotNo := pbftNo(tc.epoch, corepb.PBFTMessage_SRL)
 		genBeforeGuard := hGuard.slotGen[slotNo]
 		hGuard.smMu.Unlock()
+		defer func() {
+			hGuard.smMu.Lock()
+			hGuard.testBeforePersist = nil
+			hGuard.smMu.Unlock()
+			select {
+			case <-guardRelease:
+			default:
+				close(guardRelease)
+			}
+		}()
 		if genBeforeGuard == 0 {
 			t.Fatalf("NET-27 %s: expected non-zero slotGen before persist", tc.name)
 		}
